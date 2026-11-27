@@ -1,0 +1,290 @@
+# F-339: v0.12.0 の前に利用者向けの文書を見直す（親）
+
+**状態: 作業中（2026-11-27 起票、feat/v0120-docs-cleanup。同日に利用者が「決めること」を決めた〈下〉）**
+
+## 背景
+
+- 2026-11-27、利用者が外部の指摘 2 本を貼った。写しは `docs/artifacts/v0120-docs/input/`（git の管理外）。
+  - `checklist-1-facts.md`（D-01〜D-15）: 目次の欠け、無いファイルへのリンク、削除した依存（monoio）・古い既定値・古い版の記述、
+    同じ文書の中の数の食い違い。
+  - `checklist-2-cleanup.md`（C-01〜C-18）: 利用者向けの文書からチケット番号・経緯・内部実装の記述を除く、構成の再編
+    （routing ↔ security、重複の一本化、目次）、日本語の文体、直した後の検査。
+- 指摘は一部が古い版の文書に基づく（例: D-05 の「ディスクキャッシュに monoio」はもう無い、D-13 の wasmtime は 36.0.21、
+  C-01 が引いた migration-nginx の表の文は F-257 の後の今の文と違い、示された直した後の文は今の実装と合わない）。
+  そのまま当てずに、項目ごとに確かめてから起票した（下の「検証」）。
+- 利用者の予定: この見直しの後にセキュリティスキャン・ベンチマークを回し、問題が無ければ v0.12.0 として出す。
+  このチケットはリリースを含まない。
+
+## 目的
+
+- 初めて使う人と、運用中に設定・エラーを調べる人が、**今の版の使い方・既定値・制約**だけを短く正確に読めるようにする。
+- 事実の誤り・リンク切れ・日英の食い違いを無くし、再発を検査で止める。
+
+## 範囲（直す文書）
+
+利用者向けの文書: `README.md`・`docs/readme/README.ja.md`・`SECURITY.md`・`docs/guide/`（英 29・日 29 の md）・
+`examples/config.toml`・`contrib/config/config.toml`。事実の誤り（B-505）は、利用者向けの文書が指している開発者向けの文書
+（`packaging/README.md` 等）も直す。ファイルごとの対象は下の「文書の一覧」。
+
+### 文書の一覧（2026-11-27、main a8d0cccc で数えた）
+
+「番号」はチケット番号、「経緯」は `before v0.` 等の前の版との比較の言い回し、「内部」は関数・型・`src/` の候補（機械的に数えた概数。「日の敬体/常体」は本文の文末で、数え方は F-342。
+`library`・`library-kit` の値の大半はライブラリの公開 API の名前で、利用者の契約なので消さない）。F-340（番号・経緯・内部を除く）は
+番号か経緯か内部が 0 でないすべての文書、F-342（文体）は日本語版のすべてに当たる。数え方の台本と出力は `docs/artifacts/v0120-docs/verify/`（`docmetrics.py`・`linkcheck.py`・`ja_style_count.py`。git の管理外の手元の記録）。
+
+| ガイド | 行（英/日） | 番号（英/日） | 経緯（英/日） | 内部（英/日） | 日の敬体/常体 | B-505 | F-341 |
+|---|---|---|---|---|---|---|---|
+| `README`（索引） | 43/43 | 0/0 | 0/0 | 0/0 | 2/0 |  | 5 群に・冒頭の経緯の文を消す |
+| `running` | 399/389 | 5/5 | 0/0 | 0/0 | 88/9 |  |  |
+| `container` | 144/137 | 0/0 | 1/1 | 0/0 | 32/0 |  |  |
+| `configuration` | 639/623 | 10/11 | 5/5 | 0/0 | 42/3 | Server の既定 |  |
+| `migration-nginx` | 471/468 | 4/4 | 0/0 | 0/0 | 13/6 | リンク切れ（日） |  |
+| `migration-envoy` | 326/324 | 6/6 | 0/0 | 0/0 | 16/8 | リンク切れ（日） |  |
+| `routing` | 1153/1132 | 12/13 | 5/6 | 0/0 | 147/40 | strict・websocket_poll | `[security]` を移す |
+| `load-balancing` | 309/287 | 1/1 | 0/2 | 0/0 | 22/4 |  |  |
+| `protocols` | 356/352 | 9/9 | 0/2 | 0/0 | 57/2 |  | H2C の英日 |
+| `l4-proxy` | 166/151 | 4/4 | 1/3 | 3/3 | 33/0 |  |  |
+| `compression-cache` | 464/449 | 1/1 | 0/1 | 0/0 | 48/22 |  |  |
+| `tls` | 381/369 | 14/14 | 2/0 | 10/10 | 49/47 | monoio・kTLS の既定と対象 |  |
+| `acme` | 137/121 | 0/0 | 0/0 | 0/0 | 41/0 |  |  |
+| `wasm` | 573/543 | 16/16 | 5/7 | 11/11 | 14/124 | Pulley の対象 |  |
+| `vds` | 367/347 | 3/3 | 0/0 | 0/0 | 81/14 |  |  |
+| `security` | 524/509 | 6/6 | 5/3 | 5/5 | 63/41 | monoio・Landlock・手動インストール | `[security]` を受ける・監査を移す |
+| `observability` | 366/360 | 2/2 | 1/1 | 4/2 | 61/8 |  | 試験を移す |
+| `admin-api` | 115/116 | 1/1 | 1/1 | 0/0 | 13/0 |  |  |
+| `kubernetes` | 110/108 | 1/1 | 0/0 | 0/0 | 13/16 |  | k8s の試験を移す |
+| `mesh` | 210/197 | 7/7 | 1/1 | 1/1 | 0/68 | リンク切れ | 試験を移す |
+| `library` | 1560/1461 | 24/24 | 9/8 | 177/177 | 443/23 |  | 入口（分割は要確認） |
+| `library-kit` | 385/367 | 0/0 | 0/0 | 92/92 | 101/5 |  |  |
+| `library-production` | 266/256 | 0/0 | 0/0 | 12/12 | 98/0 | Swagger UI | 重複 |
+| `platforms` | 100/92 | 34/36 | 1/1 | 20/20 | 0/19 | NetBSD・名前 | 重複 |
+| `building` | 201/203 | 10/11 | 0/1 | 3/3 | 25/34 |  | メンテナの手順を移す |
+| `performance` | 443/390 | 18/11 | 2/2 | 6/6 | 86/8 | results_raw・kTLS の比較 | ハーネスを移す |
+| `features` | 120/120 | 38/38 | 10/11 | 16/16 | 6/74 | WebSocket のポーリング | 重複 |
+| `testing` | 247/253 | 1/7 | 0/0 | 6/6 | 3/16 | 数・`--lib`・パス・results_raw（日） | 移された節を受ける |
+| `references` | 74/74 | 0/0 | 0/0 | 2/2 | 0/0 | monoio・ctrlc |  |
+| `README.md` / `docs/readme/README.ja.md` | 199/200 | 0/0 | 0/0 | 7/7 | 16/3（日） | 目次の 7 本・ラベル | 5 群に |
+| `SECURITY.md` | 50 | 8 | 0 | 0 | — |  | 窓口だけに・言語（要確認） |
+| `examples/config.toml` | 3090 | 136 | 0 | 8 | — | monoio の行 |  |
+| `contrib/config/config.toml` | 2089 | 31 | 0 | 2 | — | monoio・Server（残すなら） | 扱い（要確認） |
+
+B-505 は他に `third_party/wasmtime/README.veil.md`・`packaging/README.md:696` を、F-341 は移す先の `packaging/README.md`・
+`tools/container_security/README.md` を変える。
+
+範囲の外（書き換えない）:
+
+- 経緯の記録: `docs/history/`・`docs/releases/`・`docs/backlog/`・`docs/perf/` の計測の記録。
+- 開発者向けの文書のチケット番号（`AGENTS.md`・`tools/*/README.md`・`packaging/README.md`・`third_party/*/README.veil.md`・
+  `tools/api-bench/README.md`・`crates/veil-tokio/README.md` 等）。番号は開発者には要る。事実の誤りだけ直す。
+  `docker/README.md`・`deploy/kubernetes/README.md`・C の README 等の利用者が読む文書は「決めること」の 5 で決める。
+- コードのコメント・rustdoc（rustdoc と Python の文書は `tools/release/check-docs.sh` が別に見ている）。
+- 外部の契約（設定のキー・既定値・CLI・メトリクス名）。この親と子は文書だけを変える。
+
+## 共通の決まり（子チケットすべてに効く）
+
+1. **今の版のことだけを書く。** 「v0.x より前は」「F-xxx の前は」「以前は」などの経緯、過去の既定値・過去の測定との比較は消す。
+   版をまたいで上げる人に要る注意はリリースノート（`docs/releases/`、v0.9.0 から。v0.8.0 までは GitHub Releases）に任せる
+   （消す前にそこにあることを確かめる）。ガイドに「上げるとき」の節は無く、上げる作業の手順そのもの（`running.md:99` の 0.8.x の
+   設定の置き場所）だけを残す。**まだ出していない変更**（v0.11.0 の後）の注意は、下の「v0.12.0 のリリースノートへ渡すもの」に
+   写してから消す。
+2. **チケット番号（F-xxx・B-xxx）を書かない。** AGENTS.md のコーディング規約（利用者に見える文字列に番号を入れない）と同じ考え。
+   番号は git の履歴とチケットの側にある。まだ無い機能は「まだ無い」とだけ書き、計画の番号を書かない。
+3. **内部実装を書かない。** 関数名・型名・ソースの場所（`src/…`）、開発機の事情（カーネルの版・使った負荷ツール・測った機械）、
+   開発の検証の台本の使い方は消すか開発者向けの文書へ移す（F-341）。設定のキー・環境変数・メトリクス名・ログの文言・ファイルの
+   パスは利用者の契約なので残す。
+4. **運用に要る事実は消さない。** 制約（例: ハードウェアのオフロードの無い FreeBSD ではソフトウェアの kTLS を無効のまま、
+   自分で作った NetBSD のバイナリには `paxctl +m`、Windows の HTTP/3 はリスナーに 1 ワーカー）・既定値・再起動が要るか・
+   エラーになる条件は残す。消す前に「これが無いと利用者が困るか」を確かめる。ファイルごとの「残す事実」は F-340 の表。
+5. **見出しのアンカーを保つ。** 外から URL で指されている見出し（下の表）は変えない。外から指されない見出しを変えるときは、
+   文書の中のリンクを同じ変更で直す（`<a id="…"></a>` で旧アンカーを残すのは、外から指される見出しをやむを得ず変えるときだけ）。
+6. **日英を揃える。** 同じ構成・同じ事実にする（新しい方の内容をもう一方へ移す）。片方だけ直さない。
+7. `tools/release/bump-version.sh` が書き換える「今の版の例」（`building.md`・`vds.md`・`library.md` の英日。表は同台本の DOC_FILES）
+   の形を崩さない。ファイルを分けるときは DOC_FILES も直す。この台本は正規表現（`:112-122`。`veil_<版>_amd64.deb`・
+   `"user_agent_version": "<版>"`・`リリースのタグ（例: v<版>）` 等）が 1 つも当たらなくても何も言わずに終わる（`:128`）ので、周りの文言を
+   変えたら正規表現も同じ変更で直し、当たるファイルの数が減っていないことを確かめる（Gemini の ans-02）。
+8. `tools/lint/check-guide-configs.py` が検査する設定の例（CI は移行ガイドの英日）を壊さない。この検査は `<!-- not-a-full-config -->` の
+   無い ```toml を全部 `veil -t` に通すので、断片の例しか無い文書（routing.md は 28 個、security.md は 5 個）には当てられない。
+   全体の設定の例を触ったら手元でこの検査を通し、断片の例を触ったらキーの名前と置き場所（どの表か）を `examples/config.toml` と
+   `src/config/` で確かめる（`[wasm.defaults]` の表のように、置き場所を誤ったキーは黙って無視される。B-505）。
+9. **試験・配布物が読む文書の形を保つ。** `library-production.md`（英日）の最初の ```toml は `examples/api/production/config.toml` と
+   1 バイトも違わないことを `tests/api/library_e2e.sh:1226-1235` が確かめる（変えるなら両方を同じ変更で）。`library.md`（英日）と
+   `crates/veil-capi/README.md`・`crates/veil-capi-helpers/README.md` はライブラリの zip に入る（`packaging/scripts/assemble-lib-zip.sh:24-25,33-34`。`crates/veil-python/README.md` も `:110` で入る）。
+10. 文体のコミットと内容のコミットを分ける（F-342）。
+
+外から URL で指されている見出し（変えない）:
+
+| 見出し（アンカー） | 指している所 |
+|---|---|
+| `running.md#configuration-file` | `src/config/cli.rs`・`src/entry.rs`（バイナリが出す文言）・`tools/release/release-notes.sh`・`packaging/archive/README.md`・`Cargo.toml`・`docs/releases/v0.9.0.md:29`・`v0.9.1.md:36`・`v0.9.2.md:26`・`v0.10.0.md:30`（公開済みのリリースノート。書き換えない）・`README.md:56`・`migration-nginx.md:442` |
+| `running.md#installing` | `packaging/README.md` |
+| `running.md#apt-and-dnf-repositories` | `tools/release/build-repos.sh`（リポジトリの案内のページ）・`README.md:46` |
+| `kubernetes.md#helm` | `deploy/helm/veil/templates/NOTES.txt`（Helm が利用者に出す文言） |
+| `tls.md#certificates-and-keys-in-containers` | `docker/README.md`・`examples/container/README.md` |
+| `library.md#grpc` | `crates/veil-build/README.md`（crates.io に出る） |
+| `wasm.md#default-settings` | `docs/releases/v0.10.0.md`・`v0.10.1.md`（GitHub Release の本文。記録なので書き換えない） |
+| `library.md#cargotoml`、日 `running.md#設定ファイル`・`running.md#aptdnf-のリポジトリ`・`library.md#cargotoml` | `README.md:143`・`docs/readme/README.ja.md:48,57,144`（利用者向けの文書の中なので、変えるなら同じ変更で直す） |
+
+ファイル名も変えない。GitHub の絶対 URL で、`running.md`・`README.md`・`container.md`・`observability.md`・`security.md`・`routing.md`・
+`migration-nginx.md`・`migration-envoy.md`・`configuration.md`・`tls.md`・`protocols.md`・`library-production.md`・`library-kit.md`・
+`kubernetes.md`・`wasm.md` が、リリースノート・パッケージの文言（`quickstart.html`・`pkg-message`・`veil.wxs`・winget・AppStream）・
+Helm・Grafana のダッシュボード・crates の README・バイナリの文言（`src/config/cli.rs`・`src/entry.rs`）から指されている
+（`git grep 'github.com/aofusa/veil-proxy/(blob|tree)/main/docs/guide/'`、2026-11-27。リポジトリのファイルを指す絶対 URL は 65 個〈`docs/guide` 47・`examples` 9・`packaging` 6・`docs/perf` 2・`LICENSE-MIT` 1〉で、今はすべて解決する。相対リンクの検査では見えないので [F-343](F-343-user-docs-lint.md) の検査 7 で守る）。
+
+見出しにチケット番号を含む見出しは英日で 22 個あり、文書の中から 12 本のリンクが指す（英 7・日 5。外からは指されていない。F-340 の表）。
+
+### v0.12.0 のリリースノートへ渡すもの
+
+まだ出していない変更（v0.11.0 の後。2026-11-27 の main で 185 コミット、どのタグにも入っていない）について、ガイドが「以前は」と
+書いている注意。F-340 で消す前にここへ写し、リリースの作業で `docs/releases/v0.12.0.md` に書く（そのファイルはリリースの作業で作る。
+このチケットでは作らない）。F-340 の作業で見つけたら足す。
+
+| 変更 | 今の書き場所 |
+|---|---|
+| ワーカーを CPU に固定しなくなった（HTTP・HTTP/3・L4 のワーカー。v0.11.0 には `cpu_affinity` のキーが無く、常に固定していた。前と同じにするには `[performance] cpu_affinity = "cores"`） | `configuration.md:40`・`performance.md:203-204`・`examples/config.toml:489`（日本語版も） |
+| Proxy-Wasm の AOT のキャッシュの名前が中身の印付き（`<module>.wasm.<hash>.cwasm`、Pulley は `<module>.wasm.<hash>.pulley.cwasm`）になった。旧名の `<module>.wasm.cwasm` と `<module>.wasm.pulley.cwasm` は読まず消さない（設定で名指ししていなければ消してよい） | `wasm.md:12`（日本語版も。今は Pulley の旧名が無い。B-505） |
+| `[http3] gso_gro_enabled` の既定が true になった | `examples/config.toml:1549` |
+| Python のハンドラで `threading.local` の値がハンドラのスレッドに残り、同じスレッドの後の要求から見える（v0.11 までは要求ごとに空だった）。要求ごとの状態は `contextvars` を使う | `library.md:1316-1317`、`ja/library.md:1247` |
+
+参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
+`git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約
+（`[performance] concentrate_connections`、既定 true。F-303）、QUIC のパケット番号を飛ばす頻度（`[http3] skip_packet_numbers`、既定
+`"on_growth"`。F-306）、Proxy-Wasm の計量（`[wasm] metering`、既定 `"clock"`、Pulley は `"fuel"`。F-319）、API ライブラリの応答の圧縮の順
+（gzip → br。F-296）、Proxy-Wasm のローカル応答の要求で `proxy_on_log`・`proxy_on_delete` が応答を書き終える前に走り、veil が応答を返して
+終える経路（HTTP/1.1 の本文のエラー等）でも `proxy_on_log` が呼ばれる（F-329・B-504）、クライアントの TLS の接続を閉じる前に `close_notify`
+を送る（本文が途中で切れた HTTP/1.1 の応答は送らずに閉じる。B-401・F-284）。Gemini の ans-02 が挙げ、Claude Code が
+`git log v0.11.0..HEAD --grep` で、どれも v0.11.0 の後のコミットだと確かめた（F-284 の名前が v0.11.0 の前に出るのは起票のコミットだけ）。
+
+## 子チケット（この順に進める）
+
+| 順 | チケット | 内容 | 元の指摘 |
+|---|---|---|---|
+| 1 | [B-505](../bugs/B-505-user-docs-factual-errors.md) | 事実の誤り・リンク切れ・古い記述・日英の食い違い（文の削り方の方針に関わらず直す） | D-01〜D-15・C-17・検証で見つけた分 |
+| 2 | [F-343](F-343-user-docs-lint.md) | 利用者向けの文書の検査（チケット番号・リンク・アンカー・日英の構成）。報告だけのモードで作って CI に入れ、今の数を出す | C-18 |
+| 3 | [F-341](F-341-user-docs-structure.md) | 構成の見直し: サーバ全体の `[security]` を routing から security へ、重複の一本化、開発者向けの手順の移動、目次 | C-04・C-05・C-09・C-10・C-12〜C-14 |
+| 4 | [F-340](F-340-user-docs-remove-tickets-history-internals.md) | チケット番号・経緯・内部実装の記述を除く（ファイルの対ごとに内容のコミット） | C-01〜C-03・C-06〜C-09・C-11・C-15 |
+| 4 | [F-342](F-342-japanese-guide-style.md) | 日本語の文体を揃える（同じ対の F-340 のコミットの直後に、文末だけのコミット） | C-16 |
+| 5 | F-343 | CI の検査を厳しいモードへ切り替える | C-18 |
+| 6 | — | 全体の確かめ（下の「受け入れ条件」）と Gemini の差分のレビュー | — |
+
+- B-505 は構成の方針（F-341 の決めること）に関わらず、事実の誤りを先に直す。そのため、B-505 で直した段落を F-341 が移し、F-340 が
+  縮めることがある（`README.md:166-186`・`README.ja.md:167-187` の目次〈B-505 で 7 本を足し、F-341 で 5 群に組み直す〉・`routing.md` の Global Security・
+  `performance.md` の計測のハーネス・`features.md`・`platforms.md` の表のセル）。
+  後のチケットは、B-505 で直した事実を持ち越す（直した事実を元に戻さない）。F-340・F-342 の「同じ段落をもう一度開かない」は、
+  F-340・F-342 の回の中の決まり。
+- F-340 は「決めること」1（文体）が決まってから始める（F-340 で書き直す日本語の文を、決めた文体で書くため）。
+
+## 決めること（利用者に確かめる）
+
+**2026-11-27 に利用者が決めた**: 1 は敬体に揃える。2 は分けない。3 は消す。4 は英語を先・日本語を後に併記する。5 は推奨のとおり
+番号と事実の誤りを直し、加えて C の README 2 本を英語にし、日本語の README（`README.ja.md`）も用意する（別のチケットにせず今回の範囲に入れる）。
+以下は決める前の選択肢の記録。
+
+
+1. 日本語の文体（F-342）: 敬体（です・ます）に揃えるか、常体に揃えるか、揃えないか。
+2. `library.md` の分割（F-341）: 分けるか、今回は分けずに目次だけ足すか。
+3. `contrib/config/config.toml` の扱い（B-505・F-340）: 消すか、`examples/config.toml` と揃えて残すか、指摘の 2 か所だけ直すか。
+4. `SECURITY.md` の言語（F-341）: 英日の併記にするか、今の日本語だけのままか。
+5. 他の利用者向けの文書を範囲に入れるか。多くは日本語だけで書かれ、チケット番号か経緯の言い回しを含む（2026-11-27）:
+
+   | 文書 | 番号 | 読む人 |
+   |---|---|---|
+   | `crates/veil-capi/README.md`・`crates/veil-capi-helpers/README.md` | 15・1 | C の利用者（ライブラリの zip に入る） |
+   | `docker/README.md` | 18 | コンテナのイメージの利用者 |
+   | `deploy/kubernetes/README.md` | 9 | Kubernetes のサイドカーの例の利用者 |
+   | `examples/container/README.md`・`examples/wasm-filters/README.md`・`examples/wasm-filters/baseline-filter/README.md` | 2・2・1 | 例の利用者 |
+   | `deploy/helm/veil/values.yaml` | 1 | Helm の利用者（コメント） |
+   | 例の設定・マニフェスト（`deploy/kubernetes/base/config.toml`・`deployment.yaml`・`vds.yaml`、`examples/container/config.toml`・`compose.secrets.yaml`、`examples/grafana/veil.toml`・`docker-compose.yml`） | 6・3・1・1・2・1・1 | 写して使う利用者（コメント。`tls.md:363`・`vds.md:353`・`observability.md:109` が指す。`deploy/kubernetes/base/config.toml:55` に「長輪詢」も残る） |
+   | インストールされるサービスの台本と見本（`contrib/systemd/veil.service`、`packaging/bsd/{freebsd,netbsd,openbsd}/veil.rc`、`packaging/bsd/freebsd/jail.conf.sample`） | 1・1・2・2・1 | パッケージの利用者（コメント） |
+   | `packaging/bsd/ports/README.md` | 1（見出しの `(F-253)`。`:8` の例も `v0.9.0`） | BSD の port を自分で作る人（リポジトリの文書。GitHub Release の `veil-<版>-bsd-ports.tar.gz` には入らない〈`release.yml:553-554` は `freebsd`・`openbsd`・`netbsd` だけを固める〉。Gemini の ans-02 は「tarball の案内」と書いたが誤り） |
+   | `deploy/helm/veil/templates/_helpers.tpl` | 1 | Helm の利用者（テンプレートのコメント） |
+   | `crates/veil-python/docs/*.md`（Read the Docs に出る Python の利用者の文書） | 0（経緯は `async.md:45` の「before 0.10」が 1 行） | Python の利用者（英語。番号は無いので経緯の 1 行だけ） |
+
+   推奨: 上の表の全部で、チケット番号と事実の誤りだけを直す（F-340 の決まり 1〜4 を当てる。構成・言語は変えない）。ライブラリの zip に入る C の
+   README 2 本（`assemble-lib-zip.sh:33-34`）は AGENTS.md・F-241 の「利用者が読む API の文書は英語」に合わないので、英語にするチケットを別に起こす
+   （v0.12.0 の後でよい）。`examples/wasm-filters` のフィルタのソース・`Cargo.toml` のコメント（24）はコードのコメントとして範囲の外。
+   開発者向けの `crates/veil-tokio/README.md`（2）・`tools/api-bench/README.md`（5）と、既定のページの HTML のコメント
+   （`packaging/defaults/www/index.html` の 2。表示されない）は範囲の外のまま。ライブラリの zip の `rust/README.md` は台本の中の
+   heredoc で作る（`packaging/scripts/assemble-lib-zip.sh:126-139`、`:133` に `F-172`）ので、推奨どおりなら同じ回に番号を消す。
+
+## 受け入れ条件
+
+- B-505 の誤りがすべて直っている（英日とも）。
+- F-343 の検査が通る: 利用者向けの文書にチケット番号が無い・相対リンクの先がある・アンカーがある・日英のファイルが対になっている。
+  報告だけの検査（英日の見出しと既定値の表・経緯の言い回し・日本語の文末）の出力を見て、残すものに理由がある。
+- `python3 tools/lint/check-guide-configs.py <veil> <全体の設定の例を持つ文書>`（今は移行ガイドの英日。`docker run` で debian を動かすので、
+  CI か Docker を使える機械で回す）と `cargo test --lib --features full shipped_config_toml_parses_and_validates`（`examples/config.toml`）が通る。
+  断片の例しか無い文書は決まり 8 の通り、キーと置き場所を `examples/config.toml`・`src/config/` と突き合わせる（F-343 の検査 6 の報告）。
+  `packaging/defaults/` を触ったときだけ `tools/release/render-defaults.sh --check <veil>` も通す。
+- `tools/release/check-docs.sh --python` が通る（文書の変更で壊していない）。
+- 外から指されているアンカー（上の表）が残っている。
+- Gemini が差分を読み、must-fix が残っていない。
+
+## 検証（2026-11-27）
+
+3 通りで確かめた: Claude Code の手元の確かめ、Claude Code のワークフローの 4 本の独立の検証（A: D-01〜D-15、B: C-01〜C-03・C-06〜C-08、
+C: C-04・C-05・C-09〜C-15、D: C-16〜C-18 とリンク）、Gemini の独立の検証（`docs/artifacts/v0120-docs/gemini/ans-01-crosscheck-claims.md`）。
+判定は「事象（指摘の中身）」と「案（示された直し方の文）」を分けた。行番号のずれ（指摘は古い版の行を引いている）は数えていない。
+食い違ったのは判定の付け方だけで（Gemini は事象が正しくても漏れがあれば「一部誤り」にした）、事実の食い違いは無かった。
+
+| 項目 | 事象 | 案 | 主な違い・漏れ（確かめた事実） | 載せた先 |
+|---|---|---|---|---|
+| D-01・D-02 | 正しい | 正しい | 目次が 21 本で 7 本欠ける。ラベルのずれも | B-505 の 1 |
+| D-03・D-04 | 正しい | 一部誤り | 「過去の計測は docs/perf」「gRPC・WebSocket・L4 を含む」は誤り | B-505 の 2・当てないもの |
+| D-05 | 誤り | 誤り | F-257（1f8468dd）で消えている。案はディスク層を機能として載せ直す | B-505 の当てないもの |
+| D-06 | 正しい | 正しい（漏れ） | 同じ節の「既定のビルドは kTLS 非対応」（`tls.md:107-110,120-122`）と `:27-36` も古い | B-505 の 3・4 |
+| D-07 | 正しい | 一部誤り | パニックを捕るのは `spawn_with_panic_catch` 系の接続のタスクだけ（素の `runtime::spawn` は捕らない） | B-505 の 3 |
+| D-08 | 正しい | 一部誤り（行ごと消す） | 案は独自のランタイムの説明に置き換えるが、参考文献の一覧に自分の実装を載せる意味が無いので行ごと消す。同じ文書の ctrlc も古い（Windows だけ） | B-505 の 3 |
+| D-09 | 正しい | 誤り | 行ごと消す | B-505 の 3・当てないもの |
+| D-10〜D-12 | 正しい | 正しい | D-12 は contrib を残すときだけ | B-505 の 3・F-341 の 7 |
+| D-13 | 一部誤り | 一部誤り | 版は 36.0.21、`:40` は直っている。`:113`・`:170`・パッケージの名前・差分の数（3）が古い | B-505 の 3・当てないもの |
+| D-14 | 正しい | 正しい（漏れ） | 冒頭の表の数、`--bin veil`（0 件を走らせる。`--lib`）、ツリーの `main.rs` | B-505 の 3 |
+| D-15 | 正しい | 正しい | 開発の環境の文と番号を消し、`paxctl +m` は残す | B-505 の 3 |
+| C-01 | 正しい（数は古い） | 一部誤り | 番号は 458 + SECURITY.md 8、リンクは英 7・日 5。`proxy_cache`・`auth_request`・`proxy_next_upstream` の案が誤り | F-340 |
+| C-02 | 正しい | 一部誤り | kTLS（FreeBSD のソフトウェアは逆）・0-RTT（要求はハンドシェイクの後）・GSO（Linux だけ）・pacing・アロケータの案 | F-340・B-505 |
+| C-03 | 正しい | 一部誤り | kTLS の条件（ハードウェアのオフロードが無いとき）、`paxctl` は自分で作ったバイナリに要る | F-340 |
+| C-06 | 正しい | 一部誤り | mimalloc の対象のビルド、CBPF はカーネルの classic BPF、3 タプルの誤り、集約が有効な間は効かない | F-340・B-505 |
+| C-07 | 正しい | 一部誤り | `cc_algorithm` の選び方・圧縮のキャッシュの無効化・Windows の `recv_drain_max` を落とす。`cpu_affinity` の変更は未リリース | F-340・この親の「リリースノートへ渡すもの」 |
+| C-08 | 正しい | 一部誤り | 鍵のゼロ化は HTTP/3 だけ、capsicum は HTTP/1.1・2 だけ、`.pulley.cwasm`、`tickets` が既定の理由 | F-340・B-505 |
+| C-04 | 正しい | 一部誤り | 案も「既定のビルドは cmake が要らない」を残す（cmake・libclang は常に、nasm は Windows x86_64 だけ）。同じ節の `full` の列挙が 7 つ欠ける、移す先の `packaging/README.md:510` も FreeBSD を誤る。アイコンの表・`VEIL_REQUIRE_WIN_RESOURCES` は残す | F-341 の 3・B-505・F-340 |
+| C-05 | 正しい | 一部誤り | 監査の手順の移す先が無いと手順が消える（移す先を決めた）。`openat2` の案の文が不正確、`:82-83` の版の履歴が漏れ、GHSA の番号と `forwarded_headers = "passthrough"` は残す | F-341 の 3・F-340 |
+| C-09 | 正しい | 一部誤り | `kubernetes.md:4` の `appProtocol` の注意は残す。`tools/k8s`・`tools/grafana` に README は無く、他に書かれていない台本がある。`tools/vds` は利用者の参照用のコントロールプレーン（消さない）。不正な `websocket_poll_mode` は今もエラー | F-340・F-341 の 3・B-505 |
+| C-10 | 正しい | 一部誤り | `SECURITY.md:30-51` と `tools/container_security/README.md:327,372` が指し合う（両方を消すと対応の流れが無くなる）。例外の基準が AGENTS.md の今の方針と合わず、`veil:glibc` も古い | F-341 の 3・6 |
+| C-11 | 正しい（行数は古い） | 一部誤り | 1,560・1,461 行。GraphQL・gRPC の案の文は前の段落の繰り返しで、gRPC は codec の引数と prost の依存を落とす。`docs/artifacts` で消すのは 2 か所（2 か所は出力先の説明） | F-340 |
+| C-12 | 正しい（行数は古い） | 一部誤り | 移すと初めて `security.md` に載るキーが 19 個（4 個とサンドボックスの 15 個） | F-341 の 1 |
+| C-13 | 正しい（数は古い） | 一部誤り | seccomp・Landlock は 21・22 本。AWS_LC を全部消すと `library.md:103-107` も消える。`VEIL_H3_BUFRING` は消さずに移す | F-341 の 2 |
+| C-14 | 正しい | 一部誤り | 分けるとライブラリの zip・`bump-version.sh`・外から指すアンカー（crates.io は相対リンクを HEAD で解決するので公開済みの版も）・約 30 本のリンクが壊れる | F-341 の 4・5 |
+| C-15 | 正しい（数は古い） | 一部誤り | 136・31。理由の説明（`cc_algorithm` 等）は残す | F-340 |
+| C-16 | 正しい（数は少なく数えている） | 一部誤り | 本文の敬体 1,597・常体 591（敬体が約 73%）。常体の多いファイルの漏れ（testing・kubernetes）、例の行のずれ、引用の文が無い。「短い箇条書きは常体」の決まりは同じ一覧の中で割れる | F-342 |
+| C-17 | 正しい | 一部誤り | README の `version = "0.11"` は `bump-version.sh` が書き換える（食い違いではない）。`contrib:463`・`wasm.md:281` の漏れ。routing.md の Landlock の v4 も「veil がネットワークを制限する」と読める（veil は使わない） | B-505 の 4 |
+| C-18 | 正しい | 一部誤り | 「0 件」は成り立たない（誤検出・残す廃止の注記）。リンクの検査の台本は無い。`check-guide-configs.py` は断片の例に当てられず、知らないキーは黙って無視され `veil -t` も通る。リンクの先は git の追跡下かを見る（`docs/artifacts` は手元にある）。外からの絶対 URL 65 個も見る | F-343 |
+
+指摘に無く、検証で見つけたもの（B-505 の「見つけた分」）: `[wasm.defaults]` の表に `[wasm]` のキーが混ざる、migration-nginx の
+`[open_file_cache]`（無い節で黙って無視される）・`ssl_ciphers`、cmake・nasm、0-RTT、3 タプル、日本語版の既定値の表の 2 行の欠け、
+`examples/config.toml` の Pulley の注記、`/__admin/stats` が返すもの、`building.md` の `full` の列挙と依存の表（libclang）、メトリクスの切り替えを内部の Rust API で示す、日本語版の欠け（l4-proxy の gRPC の例・load-balancing の例の親の表）、中国語の「長輪詢」、`packaging/README.md` の古い版・名前・経路・FreeBSD の値ほか。
+
+### チケットのクロスレビュー（2026-11-27）
+
+起票したチケット 6 本と backlog の行を、さらに 2 通りで読み直した（記録は `docs/artifacts/v0120-docs/verify/ticket-review/` と
+`docs/artifacts/v0120-docs/gemini/ans-02-ticket-review.md`）。
+
+- Claude Code のワークフローの 3 本の独立のレビュー（事実・決まりの安全性・網羅性）: 71 件。全部を手元でコードと突き合わせてから当てた。
+  主なもの: 手動インストールで `contrib/config/config.toml` を消すと root のままサンドボックス無しで動く（F-341 の 7 に `[security]` の注意）、
+  アロケータの一本化でライブラリだけの事実（`library.md:1108-1130`・`library-production.md:224-250`）が消える（F-341 の 2）、
+  `render-defaults.sh` は `examples/config.toml` を読まない（F-340 の進め方 4）、D-07 のパニックの範囲、経緯の言い回しの正規表現が狭い（F-343 の検査 8）、
+  日本語の文末の種類ごとの扱い（F-342 の改修案 2）、英日の構成の検査（F-343 の検査 10）。
+- Gemini（ans-02）: must-fix 4・should-fix 9・nit 6。当てたもの: `examples/config.toml` の `gso_gro_enabled` が `[http3.compression]` の後ろに
+  あって黙って無視される（B-505）、パニックの範囲（B-505）、wasmtime の README の `:79`・`:154`（B-505）、Linux 以外は C++ が要る（B-505）、
+  `bump-version.sh` が何も言わずに飛ばす（決まり 7）、メモリの表の扱い（F-340）、`packaging/README.md` へ移すときに落ちる事実（F-341 の 3）、
+  断片の `[security]`（F-341 の 1）、見出しの slug の細則・検査 6 の誤検出・公開の文書の検査（F-343）、リリースノートの参考の一覧、C の README の
+  英語化を別のチケットにする（決めること 5）。Gemini が読んだのは途中の版（06:14 UTC）で、`check-guide-configs.py` の受け入れ条件・
+  `threading.local`・C-05 の `faccessat2`・`deploy/kubernetes/base/config.toml` は、その後の版で直っていた。当てなかった誤り: aws-lc-sys の版
+  （`Cargo.lock` は 0.45.0。Gemini は 0.46.0 と書いた）、`packaging/bsd/ports/README.md` が tarball に入るという読み（入らない）。
+- Gemini（ans-03。ans-02 を入れた後の 07:41 UTC の版の最終確認）: **must-fix 0**。当てなかった 2 点も Claude Code の判定どおりと確かめた。
+  足したもの（コードで確かめた）: `examples/config.toml` で子の表の見出しの後ろに親のキーがある所があと 2 つ（上流の `health_check` の後ろの
+  TLS のキー・`[wasm.modules.configuration]` の後ろのモジュールのキー。B-505）、`tls.md` の `tls_insecure` の優先の食い違い（B-505）、
+  `library.md` の「## Testing」を `testing.md` へ移す行（F-341 の 3）、検査 6・10 の細則（F-343）。
+
+## 関連
+
+- [AGENTS.md](../../../AGENTS.md)（行動指針 3・コーディング規約・禁止事項）、[F-241](F-241-docsrs-english-only.md)（rustdoc・Python の文書は英語でチケット番号を入れない）
+- 外部の指摘の写しと検証の記録: `docs/artifacts/v0120-docs/`（git の管理外）
