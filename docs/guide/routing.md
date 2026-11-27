@@ -666,7 +666,7 @@ How the tunnel behaves:
 | Option (`[route.security]`) | Description | Default |
 |--------|-------------|---------|
 | `websocket_idle_timeout_secs` | Close the tunnel when no data has flowed in either direction for this long; 0 = no limit | 0 |
-| `websocket_poll_mode`, `websocket_poll_timeout_ms`, `websocket_poll_max_timeout_ms`, `websocket_poll_backoff_multiplier` | Deprecated since v0.11.0 and ignored (the relay no longer polls). Still accepted so existing configurations load | — |
+| `websocket_poll_mode`, `websocket_poll_timeout_ms`, `websocket_poll_max_timeout_ms`, `websocket_poll_backoff_multiplier` | Deprecated since v0.11.0 and ignored (the relay no longer polls). Still accepted so existing configurations load, but a `websocket_poll_mode` other than `"fixed"` or `"adaptive"` is a configuration error | — |
 
 ### Global Security Configuration
 
@@ -758,7 +758,7 @@ enable_landlock = true
 | `disabled` | Disabled |
 | `log` | Log violations (no blocking, recommended for initial deployment) |
 | `filter` | Reject violations with EPERM (**recommended for production**) |
-| `strict` | SIGKILL on violation (most strict) |
+| `strict` | Terminate the whole process with SIGSYS on violation (most strict) |
 
 #### Landlock Configuration (Linux 5.13+)
 
@@ -775,7 +775,7 @@ enable_landlock = true
 | v1 | 5.13+ | Basic filesystem access control |
 | v2 | 5.19+ | File reference permission (REFER) |
 | v3 | 6.2+ | TRUNCATE permission |
-| v4 | 6.7+ | Network restriction (no FS changes) |
+| v4 | 6.7+ | TCP bind/connect rules added by the kernel (not used by veil); filesystem permissions as in v3 |
 | v5+ | 6.10+ | IOCTL_DEV permission |
 
 #### Sandbox Configuration (bubblewrap equivalent)
@@ -854,11 +854,7 @@ Add a `security` subsection to each route for fine-grained security settings.
 | | `remove_request_headers` | Headers to remove before forwarding to backend | none |
 | | `add_response_headers` | Headers to add before sending to client | none |
 | | `remove_response_headers` | Headers to remove before sending to client | none |
-| WebSocket | `websocket_poll_mode` | Polling mode (`"fixed"` / `"adaptive"`) | `"adaptive"` |
-| | `websocket_poll_timeout_ms` | Initial timeout (milliseconds) | 1 |
-| | `websocket_poll_max_timeout_ms` | Maximum timeout (milliseconds) *adaptive only | 100 |
-| | `websocket_poll_backoff_multiplier` | Backoff multiplier *adaptive only | 2.0 |
-| | `websocket_idle_timeout_secs` | Idle timeout of the tunnel after `101` (0 = no limit) | 0 |
+| WebSocket | `websocket_idle_timeout_secs` | Idle timeout of the tunnel after `101` (0 = no limit) | 0 |
 
 #### Security Configuration Examples
 

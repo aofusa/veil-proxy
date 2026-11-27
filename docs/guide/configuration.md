@@ -36,7 +36,7 @@ The following table lists default values for major configuration options:
 | `[prometheus]` | `enabled` | `false` | Enable Prometheus metrics |
 | `[prometheus]` | `path` | `"/__metrics"` | Metrics endpoint path |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT balancing |
-| `[performance]` | `concentrate_connections` | `true` | Linux TCP listeners: send new connections to only as many workers as the load needs, adjusted every 100 ms (see [Performance](performance.md#connection-concentration-linux)). `false` = spread over all workers |
+| `[performance]` | `concentrate_connections` | `true` | HTTP TCP listeners (Linux): send new connections to only as many workers as the load needs, adjusted every 100 ms (see [Performance](performance.md#connection-concentration-linux)). `false` = spread over all workers |
 | `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = pin worker *i* to the *i*-th CPU the process may use (the default of earlier versions); `"off"` = let the OS schedule the workers (see [Performance](performance.md#cpu-affinity)) |
 | `[performance]` | `huge_pages_enabled` | `false` | Enable Huge Pages |
 | `[performance]` | `via_header_enabled` | `false` | Add `Via: <version> <via_header_hostname>` to requests sent upstream (RFC 9110 §7.6.3) for every client protocol, WebSocket included. `<version>` is the protocol veil received the request in (`1.1`, `2` or `3`). Responses are not changed |
@@ -46,7 +46,7 @@ The following table lists default values for major configuration options:
 | `[performance]` | `open_file_cache_valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[performance]` | `open_file_cache_max_entries` | `10000` | Max cache entries (`0` caches nothing) |
 | `[performance]` | `open_file_cache_watch` | `false` | Follow disk changes by change notification (default for routes; see [Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)) |
-| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (F-146/F-150; HTTP/2/HTTP/3, and HTTP/1.1 when kTLS is disabled) |
+| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (F-146/F-150; used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 on Linux) |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[static_file_cache]` | `max_entries` | `1024` | Max cache entries |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes) |
@@ -144,7 +144,7 @@ http2_enabled = true
 # Recommended to disable in production environments
 # server_header_enabled = false
 # Custom Server header value (only effective when server_header_enabled = true)
-# Default: "veil" (protocol-specific values: "veil/http1.1", "veil/http2", "veil/http3")
+# Default: "veil" (the same value on HTTP/1.1, HTTP/2 and HTTP/3)
 # server_header_value = "MyServer/1.0"
 
 [logging]
@@ -197,7 +197,7 @@ landlock_write_paths = ["/var/log/veil"]
 
 [performance]
 # SO_REUSEPORT distribution method
-# "kernel" = kernel default (3-tuple hash) [default]
+# "kernel" = kernel default (4-tuple hash of source/destination address and port) [default]
 # "cbpf"   = flow hash-based CBPF (4-tuple; pins each connection to a fixed
 #            worker for cache/session-reuse efficiency, requires Linux 4.6+)
 reuseport_balancing = "cbpf"
@@ -250,7 +250,7 @@ huge_pages_enabled = true
 [tls]
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
-ktls_enabled = true         # Enable kTLS (Linux 5.15+ or FreeBSD 13.0+, requires feature flag; F-126)
+ktls_enabled = true         # Enable kTLS (Linux 5.15+ or FreeBSD 13.0+; included in the default build and used only when this is true; F-126)
                             # On FreeBSD **without hardware kTLS offload, set this to false** (F-155):
                             # software kTLS dispatches every 16KB TLS record to a kernel worker
                             # thread, serializing throughput. Disabling it flipped the 54KB

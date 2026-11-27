@@ -1,6 +1,6 @@
 # B-505: 利用者向けの文書の事実の誤り・リンク切れ・古い記述・食い違い（v0.12.0 の前の見直し）
 
-**状態: 未着手（2026-11-27 起票、feat/v0120-docs-cleanup。親は [F-339](../features/F-339-v0120-user-docs-review.md)）**
+**状態: 作業中（2026-11-27 起票、feat/v0120-docs-cleanup。親は [F-339](../features/F-339-v0120-user-docs-review.md)）**
 
 ## 出典
 

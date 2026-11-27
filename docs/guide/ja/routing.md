@@ -654,7 +654,7 @@ upstream = "websocket-pool"
 | オプション（`[route.security]`） | 説明 | デフォルト |
 |-----------|------|-----------|
 | `websocket_idle_timeout_secs` | どちらの向きにもこの時間データが流れなければトンネルを閉じる。0 は無制限 | 0 |
-| `websocket_poll_mode`・`websocket_poll_timeout_ms`・`websocket_poll_max_timeout_ms`・`websocket_poll_backoff_multiplier` | v0.11.0 で廃止し、無視します（中継はポーリングしなくなりました）。既存の設定が読めるようキーは受け付けます | — |
+| `websocket_poll_mode`・`websocket_poll_timeout_ms`・`websocket_poll_max_timeout_ms`・`websocket_poll_backoff_multiplier` | v0.11.0 で廃止し、無視します（中継はポーリングしなくなりました）。既存の設定が読めるようキーは受け付けます。ただし `websocket_poll_mode` に `"fixed"`・`"adaptive"` 以外の値を書くと設定のエラーになります | — |
 
 ### グローバルセキュリティ設定
 
@@ -746,7 +746,7 @@ enable_landlock = true
 | `disabled` | 無効 |
 | `log` | 違反をログに記録（ブロックしない、導入時推奨） |
 | `filter` | 違反をEPERMで拒否（**本番推奨**） |
-| `strict` | 違反したプロセスをSIGKILL（最も厳格） |
+| `strict` | 違反するとプロセス全体をSIGSYSで終了（最も厳格） |
 
 #### Landlock 設定 (Linux 5.13+)
 
@@ -763,7 +763,7 @@ enable_landlock = true
 | v1 | 5.13+ | 基本的なファイルシステムアクセス制御 |
 | v2 | 5.19+ | ファイル参照権限 (REFER) |
 | v3 | 6.2+ | TRUNCATE権限 |
-| v4 | 6.7+ | ネットワーク制限（FSは変更なし） |
+| v4 | 6.7+ | カーネルが TCP の bind・connect の規則を追加（veil は未使用）。FS の権限は v3 と同じ |
 | v5+ | 6.10+ | IOCTL_DEV権限 |
 
 #### サンドボックス設定（bubblewrap相当）
@@ -841,11 +841,7 @@ sandbox_tmpfs_mounts = ["/tmp"]
 | | `remove_request_headers` | バックエンドに転送前に削除するヘッダー | なし |
 | | `add_response_headers` | クライアントに返送前に追加するヘッダー | なし |
 | | `remove_response_headers` | クライアントに返送前に削除するヘッダー | なし |
-| WebSocket | `websocket_poll_mode` | ポーリングモード（`"fixed"` / `"adaptive"`） | `"adaptive"` |
-| | `websocket_poll_timeout_ms` | 初期タイムアウト（ミリ秒） | 1 |
-| | `websocket_poll_max_timeout_ms` | 最大タイムアウト（ミリ秒）※adaptiveのみ | 100 |
-| | `websocket_poll_backoff_multiplier` | バックオフ倍率 ※adaptiveのみ | 2.0 |
-| | `websocket_idle_timeout_secs` | `101` の後のトンネルのアイドルタイムアウト（0 は無制限） | 0 |
+| WebSocket | `websocket_idle_timeout_secs` | `101` の後のトンネルのアイドルタイムアウト（0 は無制限） | 0 |
 
 #### セキュリティ設定例
 

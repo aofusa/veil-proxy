@@ -146,7 +146,7 @@ http2_enabled = true
 # HTTP/3 は [http3] enabled = true で有効化します（QUIC/UDP ベース。下の [http3] セクション）。
 #
 # 効果:
-# - 0-RTT 接続確立
+# - 1-RTT の接続確立（0-RTT のデータは受け取りますが、要求はハンドシェイクの完了後に処理します）
 # - Head-of-Line ブロッキング解消
 # - 接続マイグレーション
 #
@@ -247,7 +247,6 @@ server_header_enabled = true
 #
 # tokio::sync::mpscを使った追加の非同期化層は不要であり、
 # むしろオーバーヘッドを増やす可能性があります。
-# また、tokioのチャネルはmonoioランタイムと互換性がありません。
 #
 [logging]
 # ログレベル: "trace", "debug", "info", "warn", "error", "off"
@@ -350,7 +349,7 @@ level = "info"
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
 
-# kTLS有効化（Linux 5.15+ または FreeBSD 13.0+、feature flag必須。F-126）
+# kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、ktls_enabled = true のときだけ使います。F-126）
 # FreeBSD では別途 `sysctl kern.ipc.tls.enable=1` が必要（既定 0）。
 #
 # 【FreeBSD の注意】**大きなレスポンスを扱う用途では有効にしないこと**。
@@ -359,7 +358,6 @@ key_path = "/path/to/key.pem"
 # 1.2 GB/s で直列化により張り付く（コンテキストスイッチ約 400,000 回/秒 =
 # 1 リクエストあたり約 17 回。CPU は 51% アイドルのまま接続数を 64→512 に
 # 増やしても伸びない）。小さなレスポンス主体なら有意差は無い。
-# 詳細は docs/perf/README.md の「FreeBSD の kTLS は大きな応答で不利」節。
 #
 # 【F-155 の実測（2026-08-17、FreeBSD 14.3 aarch64）】上記は「26% 低下」どころでは
 # なかった。同一 VM・同一セッションで ktls_enabled を false にするだけで、
@@ -469,17 +467,17 @@ ktls_fallback_enabled = true
 [performance]
 
 # SO_REUSEPORT の振り分け方式
-# "kernel" = カーネルデフォルト（3元タプルハッシュ）【既定】
+# "kernel" = カーネルデフォルト（送信元・宛先のアドレスとポートの4タプルのハッシュ）【既定】
 # "cbpf"   = フローハッシュ（4タプル）ベースのCBPF。同一接続を固定ワーカーへ振り分けたい
 #            場合の選択肢（キャッシュ・セッション再利用効率向上、Linux 4.6+必須）
 reuseport_balancing = "cbpf"
 
-# 接続を負荷に見合う本数のワーカーへ集める（Linux の TCP リスナー）【既定 true】
+# 接続を負荷に見合う本数のワーカーへ集める（Linux の HTTP の TCP リスナー）【既定 true】
 # ワーカーごとの使用率と要求レートを 100ms ごとに見て、新しい接続を受けるワーカーの本数を変える
 # （SO_REUSEPORT のグループの CBPF プログラムを差し替える。有効な間は reuseport_balancing より優先）。
 # 集めると要求の間に眠るワーカーが減り、1 要求あたりの CPU が下がる。負荷が上がると広げ、
 # HTTP/1.1 のキープアライブの接続は応答の区切りで Connection: close を返して張り直させる（HTTP/2 は動かさない）。
-# false: 常に全ワーカーへ振り分ける。UDS のリスナー・HTTP/3 は対象外
+# false: 常に全ワーカーへ振り分ける。UDS のリスナー・HTTP/3・[[l4]] のリスナーは対象外
 # concentrate_connections = true
 
 # ワーカーを CPU に固定するか（F-310）
@@ -845,7 +843,8 @@ watch = false
 #   v1 (Linux 5.13+): 基本的なファイルシステムアクセス制御
 #   v2 (Linux 5.19+): ファイル参照権限 (REFER)
 #   v3 (Linux 6.2+):  TRUNCATE権限
-#   v4 (Linux 6.7+):  ioctl権限
+#   v4 (Linux 6.7+):  カーネルが TCP の bind・connect の規則を追加（veil は未使用）。FS の権限は v3 と同じ
+#   v5 (Linux 6.10+): IOCTL_DEV権限
 #
 # enable_landlock = true
 
@@ -909,7 +908,7 @@ watch = false
 # ディレクトリ fd から読み直す。ただし cap_enter 後に動かない変更を含むリロードは拒否して
 # 前の設定を保つ（再起動で反映）: 起動時の File ルートのディレクトリ配下にないパスを指す
 # File ルート、許可リストに無い上流（新しい Proxy ルートの URL・[upstreams] のサーバ）、
-# 上記の L4/平文リスナー/HTTP/3、アクセスログの有効化・file_path の変更。同じパスのアクセスログの開き直し（logrotate の mv + SIGHUP）はできる。
+# 上記の L4/HTTP/3、アクセスログの有効化・file_path の変更。同じパスのアクセスログの開き直し（logrotate の mv + SIGHUP）はできる。
 # capsicum_capability_mode = true
 
 # 起動時に attach する jail 名（FreeBSD専用、root 前提）。
@@ -1496,28 +1495,6 @@ watch = false
 # enable_connect_protocol = false
 
 # ------------------------------------------
-# HTTP/3 専用圧縮設定
-# ------------------------------------------
-# HTTP/3接続時のみ圧縮を常に有効化できます。
-# compression_enabled = true はパスごとの設定の enabled = false より優先されます（その経路も HTTP/3 では圧縮する）。
-#
-# compression_enabled = true  # HTTP/3接続時は常に圧縮を有効化
-#
-# # HTTP/3専用の圧縮パラメータ（パス設定より優先）
-# [http3.compression]
-# preferred_encodings = ["zstd", "br", "gzip"]  # Zstd最優先
-# gzip_level = 6           # HTTP/3は帯域節約が重要なためやや高めに
-# brotli_level = 5         # Brotli圧縮レベル
-# zstd_level = 3           # Zstd圧縮レベル (1-22)
-# min_size = 512           # 小さいレスポンスも圧縮（HTTP/3では効果的）
-# compressible_types = [
-#     "text/",
-#     "application/json",
-#     "application/javascript",
-#     "application/xml",
-# ]
-
-# ------------------------------------------
 # GSO/GRO 設定（UDP パフォーマンス最適化）
 # ------------------------------------------
 # GSO (Generic Segmentation Offload) / GRO (Generic Receive Offload) は
@@ -1548,7 +1525,29 @@ watch = false
 #
 # デフォルト: true（F-305。以前は false）
 #
-# gso_gro_enabled = false
+# gso_gro_enabled = true
+
+# ------------------------------------------
+# HTTP/3 専用圧縮設定
+# ------------------------------------------
+# HTTP/3接続時のみ圧縮を常に有効化できます。
+# compression_enabled = true はパスごとの設定の enabled = false より優先されます（その経路も HTTP/3 では圧縮する）。
+#
+# compression_enabled = true  # HTTP/3接続時は常に圧縮を有効化
+#
+# # HTTP/3専用の圧縮パラメータ（パス設定より優先）
+# [http3.compression]
+# preferred_encodings = ["zstd", "br", "gzip"]  # Zstd最優先
+# gzip_level = 6           # HTTP/3は帯域節約が重要なためやや高めに
+# brotli_level = 5         # Brotli圧縮レベル
+# zstd_level = 3           # Zstd圧縮レベル (1-22)
+# min_size = 512           # 小さいレスポンスも圧縮（HTTP/3では効果的）
+# compressible_types = [
+#     "text/",
+#     "application/json",
+#     "application/javascript",
+#     "application/xml",
+# ]
 
 
 
@@ -1656,7 +1655,10 @@ watch = false
 # 注意: OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの値は常に
 # 無視され、常に Pulley インタープリタが使われる（B-52: OpenBSD は SIGSEGV を避ける
 # 必須対応。B-55: NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は third_party/wasmtime
-# （veil-wasmtime）を使うため Pulley 専用。false を指定すると起動時に警告ログが出る）。
+# （veil-proxy-wasmtime）を使うため Pulley 専用）。
+# OpenBSD・NetBSD では、[wasm] enabled = true のとき interpreter = true を書かない限り
+# （既定の false を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。
+# FreeBSD aarch64 では出ません。
 # interpreter = false
 
 # CPU の量（max_execution_time_ms）と yield の間隔（yield_interval_us）の測り方
@@ -1723,14 +1725,6 @@ watch = false
 # path = "/etc/veil/wasm/auth.wasm"  # .wasm または .cwasm ファイルパス
 # configuration = '{"key": "value"}'  # プラグイン設定（JSON文字列。後方互換の従来方式）
 #
-# # F-148: configuration は TOML テーブルでも記述できる。JSON オブジェクトへ変換して
-# # からモジュールへ渡す（モジュール側の実装は変更不要）。上の文字列方式と併用不可
-# # （同じ [[wasm.modules]] ブロックではどちらか一方のみ）。
-# # [wasm.modules.configuration]
-# # mode = "block"
-# # max_body_size = 65536
-# # patterns = ["union select", "<script"]
-#
 # # F-271: VM の文脈を要求をまたいで使い回す（既定 false）。true なら `_start`・`proxy_on_vm_start`・
 # # `proxy_on_configure` はインスタンスを作るときに 1 回だけ走り、要求ごとは http context の作成
 # # （`proxy_on_context_create`）とコールバックだけになる（Envoy と同じ寿命。フィルタのグローバル変数・
@@ -1743,6 +1737,14 @@ watch = false
 # # F-271: 起動時（と設定のリロード時）に読むファイル。値はプロパティ `plugin_data.<名前>` で読める
 # # （capabilities の allowed_properties に "plugin_data.*" 等を含めたときだけ読める）。要求ごとのファイルの読み取りは無い。
 # # data_files = { dataset = "/etc/veil/data/dataset.json" }
+#
+# # F-148: configuration は TOML テーブルでも記述できる。JSON オブジェクトへ変換して
+# # からモジュールへ渡す（モジュール側の実装は変更不要）。上の文字列方式と併用不可
+# # （同じ [[wasm.modules]] ブロックではどちらか一方のみ）。
+# # [wasm.modules.configuration]
+# # mode = "block"
+# # max_body_size = 65536
+# # patterns = ["union select", "<script"]
 #
 # # F-148: ルート単位で configuration を上書きしたい場合は [[route]] 側の
 # # [route.module_configuration.<モジュール名>] を使う（下記 [[route]] セクション参照）。
@@ -1976,17 +1978,6 @@ watch = false
 #   "https://api.example.com:443"  # 通常のドメイン名指定（sni_name不要）
 # ]
 # 
-#   [upstreams."https-pool".health_check]
-#   interval_secs = 10
-#   path = "/health"
-#   timeout_secs = 5
-#   healthy_statuses = [200]
-#   unhealthy_threshold = 3
-#   healthy_threshold = 2
-#   # HTTPSバックエンドの場合はTLSヘルスチェックを有効化
-#   use_tls = true
-#   verify_cert = true  # 自己署名証明書の場合は false に設定
-#
 # # TLS証明書検証を無効化（自己署名証明書対応、デフォルト: false）
 # # 注意: 本番環境では false を推奨
 # tls_insecure = false
@@ -2012,6 +2003,17 @@ watch = false
 # #   "off" : ALPN は http/1.1 のみ（v0.7 までの挙動）
 # # サーバー単位（{ url = "https://...", http2 = "off" }）やルートの url 指定でも書ける
 # http2 = "auto"
+#
+#   [upstreams."https-pool".health_check]
+#   interval_secs = 10
+#   path = "/health"
+#   timeout_secs = 5
+#   healthy_statuses = [200]
+#   unhealthy_threshold = 3
+#   healthy_threshold = 2
+#   # HTTPSバックエンドの場合はTLSヘルスチェックを有効化
+#   use_tls = true
+#   verify_cert = true  # 自己署名証明書の場合は false に設定
 
 
 
@@ -2988,7 +2990,7 @@ watch = false
 # ==========================================
 # 制御プレーンからルート（[[route]]）とアップストリーム（[upstreams.<name>]）を動的に配信します。
 # xDS の State-of-the-World 相当（version_info・nonce・ACK/NACK）。転送は gRPC の双方向ストリーム
-# （既定、F-199。proto/veil/vds/v1/vds.proto）か REST-JSON の長輪詢。
+# （既定、F-199。proto/veil/vds/v1/vds.proto）か REST-JSON のロングポーリング。
 # 受け取ったスナップショットは route 配列と upstreams 表を丸ごと置き換え（config.toml のルートは
 # マージされません）、通常のリロード経路（検証 → ArcSwap）で無停止に適用されます。検証に失敗した
 # スナップショットは拒否（NACK）され、前の設定のまま動きます。listen・TLS・[[l4]] など
@@ -3006,7 +3008,7 @@ watch = false
 # # 制御プレーンを複数（冗長化、F-211）。指定すると server より優先。つながらない・ストリームが失敗したら
 # # 次を試し、全部を 1 周したら retry_* のバックオフ
 # servers = ["http://cp-1:18000", "http://cp-2:18000"]
-# # 転送: "grpc"（双方向ストリーム。版が変わるとすぐ届く）または "rest"（長輪詢）
+# # 転送: "grpc"（双方向ストリーム。版が変わるとすぐ届く）または "rest"（ロングポーリング）
 # transport = "grpc"
 # # gRPC の接続の TCP キープアライブ（秒、0 で無効）。押し出しが無い間の相手の消失を検知する
 # keepalive_secs = 30
@@ -3020,7 +3022,7 @@ watch = false
 # # 相互 TLS 用のクライアント証明書・鍵（PEM。両方指定したときだけ使う）
 # client_cert = ""
 # client_key = ""
-# # 長輪詢の保留時間の上限（秒、REST）。HTTP のタイムアウトはこの値 + 15 秒
+# # ロングポーリングの保留時間の上限（秒、REST）。HTTP のタイムアウトはこの値 + 15 秒
 # poll_timeout_secs = 30
 # # エラー後の再試行待ち（ミリ秒、倍々で retry_max_ms まで）
 # retry_initial_ms = 500

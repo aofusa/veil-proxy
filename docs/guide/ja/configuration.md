@@ -29,13 +29,15 @@
 | `[logging]` | `format` | `"text"` | ログ形式 |
 | `[logging]` | `channel_size` | `16384` | ログチャネルバッファサイズ（全スロットを起動時に確保して常駐。1 件 約 88 バイト。満杯時はブロックせず破棄） |
 | `[logging]` | `flush_interval_ms` | `1000` | フラッシュ間隔（ミリ秒） |
+| `[logging]` | `app_file_path` | なし（標準出力） | アプリ本体ログ（INFO/WARN/DEBUG）の出力先パス |
+| `[logging]` | `error_file_path` | なし（標準エラー出力） | エラーログ（ERROR）の出力先パス |
 | `[vds]` | `enabled` | `false` | 制御プレーンからルート・アップストリームを受け取る（[VDS](vds.md)を参照） |
 | `[acme]` | `enabled` | `false` | 証明書の自動発行・更新（[ACME](acme.md)を参照） |
 | `[prometheus]` | `enabled` | `false` | Prometheusメトリクスを有効化 |
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT振り分け方式 |
 | `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定する（以前の版の既定）。`"off"` = OS のスケジューラに任せる（[パフォーマンス](performance.md#cpu-アフィニティ)） |
-| `[performance]` | `concentrate_connections` | `true` | Linux の TCP リスナー: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分ける（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分ける |
+| `[performance]` | `concentrate_connections` | `true` | HTTP の TCP リスナー（Linux）: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分ける（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分ける |
 | `[performance]` | `huge_pages_enabled` | `false` | Huge Pagesを有効化 |
 | `[performance]` | `via_header_enabled` | `false` | 上流へ送る要求に `Via: <版> <via_header_hostname>`（RFC 9110 §7.6.3）を付ける。どのクライアントのプロトコル（WebSocket を含む）でも付く。`<版>` は veil が要求を受けたプロトコル（`1.1`・`2`・`3`）。応答は変えない |
 | `[performance]` | `via_header_hostname` | `"veil"` | `Via` に入れる名前（token か host[:port]。それ以外は起動エラー） |
@@ -44,7 +46,7 @@
 | `[performance]` | `open_file_cache_valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[performance]` | `open_file_cache_max_entries` | `10000` | 最大キャッシュエントリ数（`0` は何もキャッシュしない） |
 | `[performance]` | `open_file_cache_watch` | `false` | ディスクの変更を通知で追従する（ルートの既定値。[圧縮・キャッシュ](compression-cache.md#静的配信のキャッシュがディスクの変更に追従する)） |
-| `[static_file_cache]` | `enabled` | `false` | 静的ファイル本体キャッシュ（F-146/F-150。HTTP/2・HTTP/3、および kTLS 無効時の HTTP/1.1）を有効化 |
+| `[static_file_cache]` | `enabled` | `false` | 静的ファイル本体キャッシュ（F-146/F-150。対象は HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、Linux の平文の HTTP/1.1）を有効化 |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[static_file_cache]` | `max_entries` | `1024` | 最大キャッシュエントリ数 |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | キャッシュ対象の最大ファイルサイズ（バイト） |
@@ -140,7 +142,7 @@ http2_enabled = true
 # 本番環境では無効化を推奨
 # server_header_enabled = false
 # カスタムServerヘッダー値（server_header_enabled = true時のみ有効）
-# デフォルト: "veil"（プロトコル固有の値: "veil/http1.1", "veil/http2", "veil/http3"）
+# デフォルト: "veil"（HTTP/1.1・HTTP/2・HTTP/3 で同じ値）
 # server_header_value = "MyServer/1.0"
 
 [logging]
@@ -191,7 +193,7 @@ landlock_write_paths = ["/var/log/veil"]
 
 [performance]
 # SO_REUSEPORT の振り分け方式
-# "kernel" = カーネルデフォルト（3元タプルハッシュ）【既定】
+# "kernel" = カーネルデフォルト（送信元・宛先のアドレスとポートの4タプルのハッシュ）【既定】
 # "cbpf"   = フローハッシュ（4タプル）ベースのCBPF（同一接続を固定ワーカーへ振り分け、
 #            キャッシュ・セッション再利用効率向上、Linux 4.6+必須）
 reuseport_balancing = "cbpf"
@@ -244,7 +246,7 @@ huge_pages_enabled = true
 [tls]
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
-ktls_enabled = true         # kTLS有効化（Linux 5.15+ または FreeBSD 13.0+、feature flag必須。F-126）
+ktls_enabled = true         # kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、この値が true のときだけ使います。F-126）
                             # FreeBSD で **HW kTLS オフロードが無い場合は false を推奨**（F-155）:
                             # software kTLS は 16KB の TLS レコードごとにカーネルワーカースレッドへ
                             # 暗号処理をディスパッチし、スループットが直列化する。無効化するだけで
