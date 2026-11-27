@@ -40,7 +40,7 @@ openssl req -x509 -newkey EC -pkeyopt ec_paramgen_curve:secp384r1 -nodes \
 リポジトリルートから:
 
 ```bash
-# 既定（libFuzzer / cargo-audit / cargo-deny はスキップ）
+# 既定（libFuzzer / cargo-audit / cargo-deny と重いフェーズはスキップ。既定値は「スキップ制御」の表）
 ./tools/container_security/run.sh
 ```
 
@@ -80,6 +80,8 @@ SKIP_TRIVY=1 SKIP_H2SPEC=1 SKIP_TESTSSL=1 ./tools/container_security/run.sh
 SKIP_LIBFUZZER=0 SKIP_CARGO_AUDIT=0 SKIP_CARGO_DENY=0 SKIP_TRIVY=0 \
   ./tools/container_security/run.sh
 ```
+
+nightly の `suite` ジョブ（`.github/workflows/container-security-nightly.yml`）は、これに `H2SPEC_FULL=1`・`H3SPEC_REQUIRED=1`・`FUZZ_MAX_TIME=300` と、vendoring 版を GitHub の勧告と照合する API の上限を広げる `GITHUB_TOKEN` を足して回します。
 
 ### libFuzzer のみ
 
@@ -121,6 +123,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | 1c libFuzzer(ASAN) | `fuzz/run_libfuzzer_asan.sh` | 上記を AddressSanitizer + 永続 corpus で実行（F-71、既定 SKIP） |
 | 1d libFuzzer(TSAN) | `fuzz/run_libfuzzer_tsan.sh` | ThreadSanitizer でデータ競合検出（F-71、既定 SKIP） |
 | 2 h2spec | `harness/scripts/h2spec_run.sh` | HTTP/2 プロトコル準拠（TLS + H2C） |
+| 2b h3spec | `harness/scripts/h3spec_run.sh` | HTTP/3・QUIC のプロトコル準拠（h3spec のエラーケース）。既定は記録と事後のヘルス確認だけで、`H3SPEC_STRICT=1` で h3spec の失敗を、`H3SPEC_REQUIRED=1` でバイナリが無いことを失敗に数える（F-94・F-95） |
 | 3 カオス負荷 | `harness/scripts/chaos_load.sh` | 高並行 HTTP/HTTPS、接続チャーン、SIGHUP リロード |
 | 3b Toxiproxy | `toxiproxy_chaos.sh` | 遅延注入・回復、`limit_data` による接続リセット |
 | 3c サーキットブレーカー | `circuit_breaker_chaos.sh` | upstream 障害 → CB 発火 → 回復（Prometheus + 5xx カウント） |
@@ -162,7 +165,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | `http_response_parse` | 上流の応答のヘッダの解析と chunked の復号（一括と 1 バイトずつ・厳格と緩いの一致。F-279） |
 | `path_norm` | パスの正規化（ドットのセグメントが残らない・クエリを保つ。F-279） |
 | `h3_field_section` | HTTP/3 の要求のフィールドセクションの検査（RFC 9114 §4.3.1。F-279） |
-| `wasm_abi` | WASM モジュール/ABI 境界（`fuzz_api::wasm_module_smoke`、F-70。`--features wasm` で有効化） |
+| `wasm_abi` | WASM モジュール/ABI 境界（`fuzz_api::wasm_module_smoke`、F-70。`--features wasm` で有効化。手元では `cargo fuzz run wasm_abi --features wasm`） |
 | `wasm_host_abi` | WASM ホスト ABI 境界＝ゲスト→ホスト マップ復元の冪等性（`fuzz_api::wasm_host_abi_map_smoke`、F-70。`--features wasm`。`RUN_WASM_FUZZ=1` で有効化） |
 
 環境変数:
@@ -194,6 +197,7 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 |------|------|------|
 | `SKIP_LIBFUZZER` | `1` | libFuzzer フェーズ |
 | `SKIP_H2SPEC` | `0` | h2spec |
+| `SKIP_H3SPEC` | `0` | h3spec（HTTP/3・QUIC の準拠。F-94） |
 | `SKIP_TOXIPROXY` | `0` | Toxiproxy 系カオス（3b〜3d） |
 | `SKIP_TRIVY` | `0` | Trivy イメージスキャン |
 | `SKIP_TESTSSL` | `0` | testssl.sh |
@@ -324,7 +328,31 @@ Toxiproxy 起動後、`prepare_veil_test_config()` が Docker DNS ホスト名 `
 | `suite_summary_junit.xml` | CI 向けサマリ |
 | `container_inspect.json` | Veil コンテナ inspect |
 
-HIGH/CRITICAL 脆弱性の対応フローはリポジトリ直下の [SECURITY.md](../../SECURITY.md) を参照してください。
+---
+
+## HIGH / CRITICAL の脆弱性の対応
+
+外部からの脆弱性の報告の窓口は、リポジトリ直下の [SECURITY.md](../../SECURITY.md) です。この節は、検査で見つかった HIGH / CRITICAL の脆弱性への対応の流れと、例外（ignore）の基準です。
+
+### 対応の流れ
+
+1. **検知**: 次の結果を見ます。
+   - `run.sh`（nightly の `suite` ジョブも同じ）: `results/` の `trivy_report.txt`（イメージ）と `cargo_audit_report.txt`・`cargo_deny_report.txt`（依存）。Trivy は検出があると `trivy: findings detected — triage required` を書きます。musl のイメージ（scratch）には Trivy が調べる物が無く、`trivy: skipped` になります（Rust の依存は cargo-audit・cargo-deny が見ます）。
+   - grype: nightly の `sbom` ジョブ（`security/run_sbom.sh` が作るソースの SBOM と `veil:glibc` のイメージの SBOM を照合し、High 以上で失敗）と、`release.yml` の `image-test`（公開する前の musl・glibc のイメージを照合し、High 以上があれば公開しない）。`release-sbom.yml` はリリースの公開時にソースの SBOM を照合して表を出すだけで、失敗にしません。
+   - `release.yml` の `advisories`: cargo-audit・cargo-deny（失敗すると何も公開しない）。
+2. **トリアージ**: 配布物に入る依存か、試験・ビルド・計測だけで使う依存かを切り分けます。配布物は ghcr のイメージ（`latest`・`vX.Y.Z`・`musl` 系は musl、`glibc` 系は glibc。どちらも `full-container` でビルド。[docker/README.md](../../docker/README.md)）、GitHub Release に付ける各 OS のパッケージとアーカイブ、crates.io のクレート、PyPI のパッケージです。`run.sh`（既定の `VEIL_IMAGE` は `veil:glibc`）と nightly が調べる `veil:glibc`・`veil:musl` は `full` を入れてビルドする試験用のイメージで、公開するイメージ（`full-container`）とは feature が違います。
+3. **修正**: 直した版への更新、feature の無効化、別のクレートへの置き換え、土台のイメージの差し替えのいずれかで取り除きます。
+4. **検証**: `SKIP_TRIVY=0 SKIP_CARGO_AUDIT=0 SKIP_CARGO_DENY=0 ./tools/container_security/run.sh` をもう一度回し、同じ ID が出ないことを確かめます。依存だけなら、`release.yml` の `advisories` と同じく `./tools/container_security/security/run_cargo_audit.sh` と `SKIP_CARGO_DENY=0 ./tools/container_security/security/run_cargo_deny.sh` を単独で回せます。grype は `run.sh` に無いので、`container-security-nightly.yml` を手動で起動して（`sbom` ジョブも走ります）確かめます。
+5. **記録**: 対応の内容を PR の説明かリリースノートに書きます。
+
+### 例外（ignore）の基準
+
+[AGENTS.md](../../AGENTS.md) の「プロトコル準拠・サンドボックス」の方針（B-158）に従います。
+
+- 直す版の無いもの・保守終了（unmaintained）・unsound・yanked も失敗に数えます。Trivy に `--ignore-unfixed` を、grype に `only-fixed` を戻しません（cargo-audit は `--deny warnings`、cargo-deny は `unmaintained = "all"`・`yanked = "deny"`）。
+- cargo-audit はリポジトリ内のすべての `Cargo.lock`（例・試験用のクレート・計測ツール・VDS の参照サーバ。`target`・`third_party` の下は除く）を見ます。試験・計測だけで使う依存も失敗に数えます。
+- 直せないものは、土台のイメージや依存を替えて取り除きます。
+- それでも取り除けないときだけ、理由を付けて ignore に書きます。書く場所は、grype が `.grype.yaml`、cargo-audit が `.cargo/audit.toml`、cargo-deny が `deny.toml` の `[advisories]` の `ignore` です（vendoring 版の差分で直した勧告は、フェーズ 4b のとおり `third_party/*/README.veil.md` の `advisory-ignore`）。理由には、どこで使うか（配布物に入るか）、なぜ直す版を選べないか、いつ外すか（直す版が出たら、など）を書きます。直す版が出たら上げて、ignore から消します。
 
 ---
 
@@ -369,7 +397,7 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 | パス | 内容 |
 |------|------|
 | [docker/README.md](../../docker/README.md) | イメージビルド・単体コンテナ実行 |
-| [SECURITY.md](../../SECURITY.md) | 脆弱性報告・スキャン対応フロー |
+| [SECURITY.md](../../SECURITY.md) | 脆弱性の報告の窓口（検査で見つかったものの対応は上の「HIGH / CRITICAL の脆弱性の対応」） |
 | [docs/backlog/features/fuzzing-chaos-security.md](../../docs/backlog/features/fuzzing-chaos-security.md) | バックログ親チケット（F-07） |
 | [fuzz/](../../fuzz/) | cargo-fuzz ターゲット定義 |
 
@@ -377,10 +405,9 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 
 ## 残作業（バックログ）
 
+F-52〜F-57 は完了しています。このスイートに関わる未着手のチケット（2026-11-27 時点。状態は [docs/backlog/backlog.md](../../docs/backlog/backlog.md)）:
+
 | ID | 残件 |
 |----|------|
-| F-52 | ASAN/TSAN ビルド、corpus Artifact 保存 |
-| F-53 | Pumba / tc パケットロス |
-| F-54 | OWASP ZAP / Nuclei、SBOM |
-| F-55 | GitHub Actions matrix（glibc/musl） |
-| F-57 | CI/nightly への統合 |
+| F-79 | ファジングのカバレッジ計測の常設化（cargo llvm-cov、suite のサマリへの統合） |
+| F-83 | Nuclei（DAST のテンプレートスキャン）と、Landlock 違反を意図的に起こすコンテナの試験 |

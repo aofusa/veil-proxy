@@ -1,6 +1,6 @@
 # F-341: 利用者向けの文書の構成を見直す（重複の一本化・開発者向けの手順の移動・目次）
 
-**状態: 未着手（2026-11-27 起票、feat/v0120-docs-cleanup。同日に利用者が決めた: `library.md` は分けない・`SECURITY.md` は英語を先・
+**状態: 作業中（2026-11-27 起票、feat/v0120-docs-cleanup。同日に利用者が決めた: `library.md` は分けない・`SECURITY.md` は英語を先・
 日本語を後に併記・`contrib/config/config.toml` は消す。親は [F-339](F-339-v0120-user-docs-review.md)）**
 
 ## 背景

@@ -1,51 +1,48 @@
 # Security Policy
 
-## 脆弱性の報告
+[English](#english) | [日本語](#日本語)
 
-セキュリティ上の問題は GitHub Security Advisories またはメンテナへ非公開で連絡してください。
+## English
 
-## container_security スイート
+### Reporting a vulnerability
 
-`tools/container_security/run.sh` は Docker のみで以下を実行します。
+Please report security problems privately. Do not describe them in public issues or pull requests.
 
-| フェーズ | ツール | スキップ環境変数 |
-|----------|--------|------------------|
-| イメージ | Trivy | `SKIP_TRIVY=1` |
-| HTTP/2 | h2spec | `SKIP_H2SPEC=1` |
-| ファジング | libFuzzer | `SKIP_LIBFUZZER=1`（既定） |
-| ファジング（ASAN+corpus） | libFuzzer + AddressSanitizer | `SKIP_LIBFUZZER_ASAN=1`（既定, F-71） |
-| TLS | testssl.sh | `SKIP_TESTSSL=1` |
-| SAST | semgrep（`p/rust`+`p/security-audit`） | `SKIP_SEMGREP=1`（F-64） |
-| SBOM | syft（CycloneDX/SPDX） | `SKIP_SBOM=1`（F-65） |
-| DAST | OWASP ZAP baseline | `SKIP_ZAP=1`（既定, F-66） |
-| カオス（プロトコル違反） | bad_backend モック | `SKIP_BAD_BACKEND=1`（既定, F-67） |
-| カオス（netem） | Pumba / tc | `SKIP_PUMBA=1`（既定, F-69） |
-| カオス（リソース枯渇） | cgroup 制約 | `SKIP_RESOURCE_EXHAUSTION=1`（既定, F-68） |
-| 依存関係 | cargo-audit | `SKIP_CARGO_AUDIT=1`（既定） |
-| ライセンス | cargo-deny | `SKIP_CARGO_DENY=1`（既定） |
+- **GitHub private vulnerability reporting**: open the **Security** tab of this repository and choose
+  **Report a vulnerability** (<https://github.com/aofusa/veil-proxy/security/advisories/new>).
+- **Private contact with the maintainer**: if you cannot use GitHub's private reporting, open an issue that only
+  asks the maintainer for a private contact. Do not include any details of the problem in that issue.
 
-WASM モジュール/ABI 境界のファジングターゲット `wasm_abi` は
-`cargo fuzz run wasm_abi --features wasm` で実行する（F-70）。
+### What to include in a report
 
-## HIGH / CRITICAL 対応フロー
+- Steps to reproduce the problem (if possible, a minimal configuration and the requests that trigger it).
+- The veil version (the output of `veil --version`).
+- Your OS and CPU architecture, and how you installed veil: an OS package, a container image, a release archive,
+  or a build from source (with the Cargo features you enabled).
+- The relevant part of your configuration, with secrets such as private keys, tokens and passwords removed.
 
-1. **検知**: Trivy / cargo-audit / cargo-deny のレポートを `tools/container_security/results/` で確認する。
-2. **トリアージ**: 本番バイナリ（`veil:glibc`）に実際にバンドルされる依存か、ビルド専用かを切り分ける。
-3. **修正**: パッチ版への更新、feature 無効化、代替クレートへの置換のいずれかで解消する。
-4. **検証**: `SKIP_TRIVY=0 SKIP_CARGO_AUDIT=0 ./tools/container_security/run.sh` を再実行し、同一 ID が再出しないことを確認する。
-5. **記録**: 対応内容を PR 説明またはリリースノートに記載する。
+### Automated security checks
 
-### 例外（許容）の判断基準
+Automated security checks run before every release (dependency advisories and container image vulnerability
+scans) and nightly (also fuzzing, protocol conformance and chaos tests). See
+[tools/container_security/README.md](tools/container_security/README.md) (in Japanese) for details.
 
-- 修正版が未リリースで、当該コードパスが無効 feature またはテスト専用のみに限定される場合は、チケット化して期限付きで追跡する。
-- コンテナベースイメージ由来で Veil バイナリに影響しない場合は、ベースイメージ更新 PR を別途起票する。
+## 日本語
 
-## 定期実行（推奨）
+### 脆弱性の報告
 
-```bash
-# 既定（重いフェーズはスキップ）
-./tools/container_security/run.sh
+セキュリティ上の問題は非公開で報告してください。公開の issue やプルリクエストには書かないでください。
 
-# nightly / リリース前
-SKIP_LIBFUZZER=0 SKIP_CARGO_AUDIT=0 SKIP_CARGO_DENY=0 SKIP_TRIVY=0 ./tools/container_security/run.sh
-```
+- **GitHub の非公開の脆弱性報告**: このリポジトリの **Security** タブを開き、**Report a vulnerability** を選んでください（<https://github.com/aofusa/veil-proxy/security/advisories/new>）。
+- **メンテナへの非公開の連絡**: GitHub の非公開の報告を使えないときは、メンテナに非公開の連絡先を尋ねるだけの issue を開いてください。問題の中身はその issue に書かないでください。
+
+### 報告に書いてほしいこと
+
+- 再現の手順（できれば、問題が起きる最小の設定と要求）
+- veil の版（`veil --version` の出力）
+- OS と CPU のアーキテクチャ、veil の入手経路（OS のパッケージ・コンテナイメージ・リリースのアーカイブ・ソースからのビルド。ソースからビルドしたときは有効にした Cargo の feature も）
+- 関係する部分の設定（秘密鍵・トークン・パスワードなどの秘密は除いてください）
+
+### 自動のセキュリティ検査
+
+リリースの前（依存の勧告とコンテナイメージの脆弱性の検査）と毎晩（加えてファジング・プロトコル準拠・カオスの試験）に、自動のセキュリティ検査を回しています。詳しくは [tools/container_security/README.md](tools/container_security/README.md) を参照してください。
