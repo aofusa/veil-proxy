@@ -55,7 +55,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | 平文のポートでの `http2 on`（h2c） | `listen_cleartext`（HTTP/1.1 と h2c の prior knowledge） | ≈ nginx は同じポートで h2c の prior knowledge を受けない |
 | `ssl_certificate` / `ssl_certificate_key` | `[tls] cert_path` / `key_path` | = 自動で読み直す（`auto_reload`） |
 | `ssl_protocols TLSv1.2 TLSv1.3;` | — | ≈ rustls は TLS 1.2・1.3 だけ、新しい暗号だけ。下げられない |
-| `ssl_ciphers` | — | ≈ 決まった安全な組（rustls） |
+| `ssl_ciphers` | `[tls] cipher_suites`（[tls.md](tls.md#暗号スイートと-http3)） | = |
 | `ssl_session_cache` / `ssl_session_tickets` | `[tls] session_resumption` | = 全ワーカーで共有（[tls.md](tls.md)） |
 | `ssl_verify_client on; ssl_client_certificate` | クライアント証明書（[tls.md](tls.md)） | = |
 | `ssl_stapling` | — | — 対応していない |
@@ -76,7 +76,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `return 301 https://$host$request_uri;` | `type = "Redirect"`、`redirect_url = "https://$host$request_uri"` | = |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `path = "/old/*"` で `type = "Redirect"`、`redirect_url = "/new"`、`preserve_path = true` | ≈ 接頭辞の書き換えだけ |
 | `rewrite ... last;`（内部） | — | — 内部の書き換えは無い。Proxy・File の接頭辞の除去でよくある場合は足りる |
-| `open_file_cache` | `[open_file_cache]` と `[static_file_cache]`（ルートごとにも書ける） | = （[performance.md](performance.md)） |
+| `open_file_cache` | `[performance] open_file_cache_*`（全体）・`[route.open_file_cache]`（ルートごと）と `[static_file_cache]` | = （[performance.md](performance.md)） |
 | `sendfile on;` | `type = "File"` の既定（`mode = "sendfile"`） | = |
 | `error_page 404 /404.html;` | — | — 無い |
 
@@ -90,7 +90,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` | 既定（`[route.security] forwarded_headers = "append"`。前段は `trusted_proxies`） | ≈ 信頼しないクライアントの値には足さずに捨てる |
 | `proxy_hide_header` / `add_header` | `remove_response_headers` / `add_response_headers` | = 静的ファイルにも効く |
 | `proxy_http_version 1.1;` + 上流への keepalive | 既定（接続をプールする） | = `max_idle_connections_per_host`・`idle_connection_timeout_secs` |
-| 上流への HTTP/2 | `use_h2c = true`（平文）・`https://` は ALPN | = 多重化（[routing.md](routing.md#h2c-http2-over-cleartext-proxy)） |
+| 上流への HTTP/2 | `use_h2c = true`（平文）・`https://` は ALPN | = 多重化（[routing.md](routing.md#h2c-http2-over-cleartext-プロキシ)） |
 | `grpc_pass` | h2c・h2 の上流への `type = "Proxy"` | = gRPC、多重化（[routing.md](routing.md)） |
 | WebSocket（`Upgrade` ヘッダ） | 自動 | = HTTP/1.1。HTTP/2・HTTP/3 の上は `enable_connect_protocol = true` で（[protocols.md](protocols.md)） |
 | `proxy_connect_timeout` | `backend_connect_timeout_secs` | = |
@@ -453,7 +453,7 @@ veil は起動・読み直しの前にファイル全体を検証します。不
 | `reuseport` | 既定（`reuseport_balancing = "cbpf"`） | = |
 | `worker_connections` / `worker_rlimit_nofile` | ハードリミットまで自動で上げる | = |
 | `sendfile on; tcp_nopush on;` | 静的ファイルの既定 | = |
-| `open_file_cache max=...` | `[static_file_cache]` + `[open_file_cache]` | = 静的配信で offload を無くすには両方が要る |
+| `open_file_cache max=...` | `[static_file_cache]` + `[performance] open_file_cache_*`（ルートごとは `[route.open_file_cache]`） | = 静的配信で offload を無くすには両方が要る |
 | `ssl_conf_command Options KTLS` | `[tls] ktls_enabled = true` | = |
 | `http3_stream_buffer_size` など | `[http3] mmsg_batch_size` / `recv_drain_max` | ≈ HTTP/3 の主な調整項目（[performance.md](performance.md)） |
 

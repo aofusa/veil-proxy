@@ -3,7 +3,7 @@
 [← ドキュメント目次](README.md) · [English](../vds.md)
 
 VDS（Veil Discovery Service）は、**制御プレーン** から稼働中の veil のルートとアップストリームを配信する仕組みです。
-Envoy の xDS（State-of-the-World）の最小サブセットで、同じ意味論（バージョン・nonce・ACK/NACK）を gRPC の双方向ストリーム（既定）か REST-JSON の長輪詢で運びます。
+Envoy の xDS（State-of-the-World）の最小サブセットで、同じ意味論（バージョン・nonce・ACK/NACK）を gRPC の双方向ストリーム（既定）か REST-JSON のロングポーリングで運びます。
 制御プレーンが新しいスナップショットを公開すると、veil はそれを検証し、通常のホットリロード経路で（無停止で）差し替えて応答（ACK）します。
 検証に失敗したスナップショットは拒否（NACK）され、前の設定のまま動き続けます。
 
@@ -33,7 +33,7 @@ token_file = "/etc/veil/vds/token"
 | `enabled` | `false` | VDS クライアントのスレッドを起動する |
 | `server` | `""` | 制御プレーンのベース URL: `http://host:port[/base]` または `https://...`（有効時は必須。`servers` を指定したときは不要） |
 | `servers` | `[]` | 冗長化のための複数の制御プレーン（F-211）。`server` より優先。接続・ストリームが失敗したらすぐ次を試し、全部を 1 周したら再試行のバックオフで待つ |
-| `transport` | `"grpc"` | `"grpc"`: 双方向ストリーム（h2c または TLS + ALPN h2）、`"rest"`: `{server}/v1/discovery` の長輪詢 |
+| `transport` | `"grpc"` | `"grpc"`: 双方向ストリーム（h2c または TLS + ALPN h2）、`"rest"`: `{server}/v1/discovery` のロングポーリング |
 | `keepalive_secs` | `30` | gRPC の接続の TCP キープアライブ（`0` で無効） |
 | `node_id` | `""` | 制御プレーンへ送るノード ID。空ならホスト名 |
 | `cluster` | `""` | 制御プレーンへ送るクラスタ（グループ）名 |
@@ -99,7 +99,7 @@ config.toml  <  VDS スナップショット  <  環境変数 VEIL_OVERRIDE_<n> 
 同じメッセージと意味論を 2 種類の転送で運べます（`[vds] transport`）。
 
 - **gRPC**（既定）: 長寿命の双方向ストリーム 1 本。制御プレーンはスナップショットが変わった時点で押し出すので、輪詢はありません。
-- **REST**: JSON の長輪詢（下記）。HTTP/2 を話せない制御プレーン向けです。
+- **REST**: JSON のロングポーリング（下記）。HTTP/2 を話せない制御プレーン向けです。
 
 ### gRPC（既定）
 
@@ -201,7 +201,7 @@ JSON の `null` は取り除かれます（TOML に null は無いため）。�
 `config.toml` のルート・アップストリームに書けるものはすべて使えます。[設定リファレンス](configuration.md)・
 [ルーティング](routing.md)・[ロードバランシング](load-balancing.md)・[examples/config.toml](../../../examples/config.toml)を参照してください。
 
-#### 長輪詢・304・ACK・NACK
+#### ロングポーリング・304・ACK・NACK
 
 1. veil が現在の `version_info` を付けて要求を送る。
 2. 制御プレーンに新しいものが無ければ、変化があるか `poll_timeout_secs` が過ぎるまで要求を **保留** し、過ぎたら

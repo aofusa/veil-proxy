@@ -148,6 +148,13 @@ url = "http://localhost:8080"
 HTTPリクエストを送信してレスポンスのステータスコードを検証します。
 
 ```toml
+[upstreams."api-servers"]
+algorithm = "least_conn"
+servers = [
+  "http://api1.internal:8080",
+  "http://api2.internal:8080"
+]
+
   [upstreams."api-servers".health_check]
   check_type = "http"      # デフォルトのため省略可
   interval_secs = 10
@@ -163,6 +170,13 @@ HTTPリクエストを送信してレスポンスのステータスコードを�
 TCP接続の確立可否のみを確認します。HTTP通信は行いません。データベースやメッセージブローカーなど、非HTTPバックエンドに適しています。
 
 ```toml
+[upstreams."db-servers"]
+algorithm = "round_robin"
+servers = [
+  "http://db1.internal:5432",
+  "http://db2.internal:5432"
+]
+
   [upstreams."db-servers".health_check]
   check_type = "tcp"
   interval_secs = 15
@@ -178,6 +192,13 @@ TCP接続の確立可否のみを確認します。HTTP通信は行いません�
 > **注意**: HTTP/1.1 でしか応えないバックエンド（gRPC-Web 互換のモック）には、`Content-Type: application/grpc` の HTTP/1.1 POST で確かめます（平文は h2c が失敗したとき、TLS は ALPN で `http/1.1` が選ばれたとき）。
 
 ```toml
+[upstreams."grpc-servers"]
+algorithm = "least_conn"
+servers = [
+  "http://grpc1.internal:50051",
+  "http://grpc2.internal:50051"
+]
+
   [upstreams."grpc-servers".health_check]
   check_type = "grpc"
   interval_secs = 10

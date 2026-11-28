@@ -84,6 +84,27 @@ lb = "round_robin"
 ```
 
 ```toml
+# gRPC TCPプロキシ（gRPCヘルスチェック付き）
+[[l4]]
+name = "grpc-proxy"
+listen = "0.0.0.0:50051"
+lb = "least_conn"
+max_connections = 500
+
+  [[l4.upstreams]]
+  addr = "grpc1.internal:50051"
+
+  [[l4.upstreams]]
+  addr = "grpc2.internal:50051"
+
+  [l4.health_check]
+  check_type = "grpc"
+  path = "grpc.health.v1.Health"
+  interval_secs = 15
+  timeout_secs = 5
+```
+
+```toml
 # DNS UDPプロキシ（セッションテーブル方式、--features l4-proxy が必要）
 [[l4]]
 name = "dns-udp-proxy"

@@ -56,7 +56,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `http2 on` on a plaintext port (h2c) | `listen_cleartext` (HTTP/1.1 and h2c prior knowledge) | ≈ nginx has no h2c prior knowledge on the same port |
 | `ssl_certificate` / `ssl_certificate_key` | `[tls] cert_path` / `key_path` | = reloaded automatically (`auto_reload`) |
 | `ssl_protocols TLSv1.2 TLSv1.3;` | — | ≈ rustls: TLS 1.2 and 1.3 only, modern ciphers only; not configurable down |
-| `ssl_ciphers` | — | ≈ fixed safe set (rustls) |
+| `ssl_ciphers` | `[tls] cipher_suites` ([tls.md](tls.md#cipher-suites-and-http3)) | = |
 | `ssl_session_cache` / `ssl_session_tickets` | `[tls] session_resumption` | = shared by all workers ([tls.md](tls.md)) |
 | `ssl_verify_client on; ssl_client_certificate` | client certificates ([tls.md](tls.md#client-certificates-and-upstream-mtls-f-217)) | = |
 | `ssl_stapling` | — | — not supported |
@@ -77,7 +77,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `return 301 https://$host$request_uri;` | `type = "Redirect"`, `redirect_url = "https://$host$request_uri"` | = |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `type = "Redirect"`, `redirect_url = "/new"`, `preserve_path = true` on `path = "/old/*"` | ≈ prefix rewrites only |
 | `rewrite ... last;` (internal) | — | — no internal rewrite; the prefix removal of Proxy/File covers the common cases |
-| `open_file_cache` | `[open_file_cache]` and `[static_file_cache]` (also per route) | = ([performance.md](performance.md)) |
+| `open_file_cache` | `[performance] open_file_cache_*` (global), `[route.open_file_cache]` (per route) and `[static_file_cache]` | = ([performance.md](performance.md)) |
 | `sendfile on;` | default for `type = "File"` (`mode = "sendfile"`) | = |
 | `error_page 404 /404.html;` | — | — not available |
 
@@ -455,7 +455,7 @@ configuration.
 | `reuseport` | default, with `reuseport_balancing = "cbpf"` | = |
 | `worker_connections` / `worker_rlimit_nofile` | raised automatically to the hard limit | = |
 | `sendfile on; tcp_nopush on;` | default for static files | = |
-| `open_file_cache max=...` | `[static_file_cache]` + `[open_file_cache]` | = both are needed for zero-offload static serving |
+| `open_file_cache max=...` | `[static_file_cache]` + `[performance] open_file_cache_*` (per route: `[route.open_file_cache]`) | = both are needed for zero-offload static serving |
 | `ssl_conf_command Options KTLS` | `[tls] ktls_enabled = true` | = |
 | `http3_stream_buffer_size` etc. | `[http3] mmsg_batch_size` / `recv_drain_max` | ≈ the main HTTP/3 knob ([performance.md](performance.md)) |
 

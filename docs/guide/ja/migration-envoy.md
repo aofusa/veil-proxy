@@ -299,7 +299,7 @@ VDS は xDS の意味（version・nonce・ACK/NACK、State-of-the-World）を保
 制御プレーンを移すときは:
 
 1. `RouteConfiguration`・`Cluster`・`ClusterLoadAssignment` の代わりに veil の `Route`・`Upstream` を作る
-   （JSON の形は TOML と同じ。[vds.md](vds.md#resource-types)）。
+   （JSON の形は TOML と同じ。[vds.md](vds.md#リソースの種類)）。
 2. リスナー・TLS・`[[l4]]` は `config.toml` に残す（VDS では変わらない）。
 3. 参照の実装（Rust の `tools/vds/server`、Python の `tools/vds/vds_server.py`）から始める。
 
