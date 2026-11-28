@@ -182,13 +182,13 @@ HTTP/3（RFC 9114）をQUIC/UDPベースでサポートします。Cloudflare製
 
 | 項目 | 効果 |
 |------|------|
-| 1-RTT の接続確立 | QUIC はトランスポートと TLS のハンドシェイクを 1 往復にまとめる。0-RTT のデータは受け取るが、要求はハンドシェイクの完了後に処理する（再送攻撃を受けない） |
+| 1-RTT の接続確立 | QUIC はトランスポートと TLS のハンドシェイクを 1 往復にまとめます。0-RTT のデータは受け取るが、要求はハンドシェイクの完了後に処理する（再送攻撃を受けない） |
 | Head-of-Lineブロッキング解消 | パケットロスが他ストリームに影響しない |
-| NAT の付け替え | クライアントのポートが変わっても接続を続ける。別の IP へは移らない（`disable_active_migration` を送り、ハンドシェイクした IP 以外から届いたパケットは捨てる。IP で見る検査（`blocked_ips`・`allowed_ips`・`source_ip`・レート制限・`X-Forwarded-For`）は常に要求を送っているアドレスを見る）。ネットワークを替えたクライアントは新しい接続を開く |
+| NAT の付け替え | クライアントのポートが変わっても接続を続けます。別の IP へは移りません（`disable_active_migration` を送り、ハンドシェイクした IP 以外から届いたパケットは捨てます。IP で見る検査（`blocked_ips`・`allowed_ips`・`source_ip`・レート制限・`X-Forwarded-For`）は常に要求を送っているアドレスを見ます）。ネットワークを替えたクライアントは新しい接続を開きます |
 | GSO/GRO最適化 | 高パフォーマンスUDP処理（UDP_SEGMENT / UDP_GRO） |
 | 輻輳制御・ペーシング | `[http3]`（`cc_algorithm`・`pacing`・`hystart` 等）で設定。既定は cubic + ペーシング |
-| TLS の設定 | `[tls] cipher_suites`（その TLS 1.3 の名前）・`session_resumption`・`tls13_tickets` は HTTP/3 にも効く。セッションチケットの鍵は全部の HTTP/3 のワーカーで共有する（[TLS](tls.md#暗号スイートと-http3) 参照） |
-| クライアント証明書 | `[tls] client_auth` は HTTP/3 にも効く。ハンドシェイクの直後、要求を読む前に TCP と同じ規則で確かめる（[TLS](tls.md#クライアント証明書を要求する) 参照） |
+| TLS の設定 | `[tls] cipher_suites`（その TLS 1.3 の名前）・`session_resumption`・`tls13_tickets` は HTTP/3 にも効きます。セッションチケットの鍵は全部の HTTP/3 のワーカーで共有します（[TLS](tls.md#暗号スイートと-http3) 参照） |
+| クライアント証明書 | `[tls] client_auth` は HTTP/3 にも効きます。ハンドシェイクの直後、要求を読む前に TCP と同じ規則で確かめます（[TLS](tls.md#クライアント証明書を要求する) 参照） |
 | 楽観的 ACK の検出 | 輻輳窓が前回確かめた窓の 2 倍になるたびにパケット番号を 1 つ飛ばし、クライアントがその番号を ACK したら接続を閉じる（`[http3] skip_packet_numbers`、既定 `"on_growth"`） |
 | io_uring のパイプライン化した UDP I/O | 受信・送信のホットパスはパイプライン化した `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG`（バッチ幅は `mmsg_batch_size`、既定 64）。ホットパスで libc の `recvmmsg`/`sendmmsg` を使わない |
 
@@ -348,8 +348,8 @@ enable_connect_protocol = true   # SETTINGS_ENABLE_CONNECT_PROTOCOL を広告す
 1. クライアントからの Upgrade リクエストを検出（`Proxy` のルートへの HTTP/1.1 の `GET`、または HTTP/2・HTTP/3 の拡張 `CONNECT`）
 2. バックエンドに Upgrade リクエストを転送（常に HTTP/1.1）
 3. 101 Switching Protocols を受信（それ以外の応答は全体を返して接続を閉じる）
-4. 両方向にバイトを中継する。中継は両側を同時に待ち、データの届いた側からコピーする（ユーザー空間のバッファを通す。
-   アイドルのトンネルは CPU を使わない）
+4. 両方向にバイトを中継します。中継は両側を同時に待ち、データの届いた側からコピーします（ユーザー空間のバッファを通します。
+   アイドルのトンネルは CPU を使いません）
 5. どちらかの接続が閉じる・アイドルの上限（`websocket_idle_timeout_secs`）を過ぎる・graceful shutdown が始まるまで継続
 
 `websocket_poll_*` は廃止済みで、無視します。詳細は「[WebSocket設定](routing.md#websocket設定)」を参照してください。

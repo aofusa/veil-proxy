@@ -37,7 +37,7 @@ token_file = "/etc/veil/vds/token"
 | `keepalive_secs` | `30` | gRPC の接続の TCP キープアライブ（`0` で無効） |
 | `node_id` | `""` | 制御プレーンへ送るノード ID。空ならホスト名 |
 | `cluster` | `""` | 制御プレーンへ送るクラスタ（グループ）名 |
-| `token_file` | `""` | Bearer トークンを書いたファイル。要求（REST）・接続（gRPC）のたびに読み直すのでローテーションできる。空なら `Authorization` を送らない |
+| `token_file` | `""` | Bearer トークンを書いたファイル。要求（REST）・接続（gRPC）のたびに読み直すのでローテーションできます。空なら `Authorization` を送らない |
 | `ca_cert` | `""` | `https` の追加の信頼 CA（PEM）。空なら組み込みの web PKI ルートだけ |
 | `client_cert` / `client_key` | `""` | 相互 TLS 用のクライアント証明書・鍵（PEM）。両方指定したときだけ使う |
 | `poll_timeout_secs` | `30` | REST: 変化が無いときに制御プレーンが要求を保留してよい時間（`poll_timeout_secs` として送る）。HTTP のタイムアウトはこの値 + 15 秒 |
@@ -45,7 +45,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | 再試行待ちの上限 |
 | `max_response_bytes` | `16777216` | これを超える応答（gRPC はメッセージ）は拒否する（16 MiB） |
 | `max_resources` | `10000` | これを超える数のリソースを持つスナップショットは拒否する |
-| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始する。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
+| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
 
 VDS も設定の一部なので、`VEIL_OVERRIDE_<n>` と `--override` が使えます
 （[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）。例: `VEIL_OVERRIDE_1='vds.server = "http://cp:18000"'`。
@@ -121,11 +121,11 @@ TLS + ALPN `h2`（`https://`）で開きます（veil 自身の HTTP/2 クライ
 `authorization: Bearer <token>` を付けます（接続のたびに読み直す）。各フィールドの意味は REST と同じです。`Resource` は REST の
 `resources` 配列の 1 要素で、`@type` を `type_url` に、`name` を `name` に移し、残りのオブジェクトを JSON にして `json` に入れたものです。
 
-1. 接続したら veil は `version_info = ""`（再接続なら最後に適用した版）の要求を送る。
-2. 制御プレーンは、スナップショットがそのノードの版と違えば（かつ拒否されていなければ）`DiscoveryResponse` を送る。
+1. 接続したら veil は `version_info = ""`（再接続なら最後に適用した版）の要求を送ります。
+2. 制御プレーンは、スナップショットがそのノードの版と違えば（かつ拒否されていなければ）`DiscoveryResponse` を送ります。
 3. veil は適用し、同じストリームで次の要求を送る: **ACK**（新しい `version_info` と応答の `nonce`）か **NACK**（古い `version_info`・`nonce`・`error_detail`）。
-4. ストリームが終わる・失敗する・`grpc-status` が 0 以外なら、指数バックオフで張り直し、最後に適用した版から再開する。
-   `keepalive_secs`（TCP キープアライブ）で、押し出しの無い長い間に制御プレーンが消えたことを検知する。
+4. ストリームが終わる・失敗する・`grpc-status` が 0 以外なら、指数バックオフで張り直し、最後に適用した版から再開します。
+   `keepalive_secs`（TCP キープアライブ）で、押し出しの無い長い間に制御プレーンが消えたことを検知します。
 
 ### REST
 
@@ -203,16 +203,16 @@ JSON の `null` は取り除かれます（TOML に null は無いため）。�
 
 #### ロングポーリング・304・ACK・NACK
 
-1. veil が現在の `version_info` を付けて要求を送る。
+1. veil が現在の `version_info` を付けて要求を送ります。
 2. 制御プレーンに新しいものが無ければ、変化があるか `poll_timeout_secs` が過ぎるまで要求を **保留** し、過ぎたら
-   **`304 Not Modified`**（本文なし）を返す。veil はすぐに次の要求を送る。
-3. 違うバージョンがあれば、制御プレーンは **`200`** で `DiscoveryResponse` を返す。
-4. veil はスナップショットを検証・適用する（リソースの検査 → 設定全体の検証とリロード）。
-   - **ACK** — 成功: 次の要求に新しい `version_info` とその応答の `nonce` を付ける。
-   - **NACK** — 失敗: 前の設定のまま動き続け、次の要求に **古い** `version_info`・その応答の `nonce`・`error_detail` を付ける（1 回だけ送る）。
-     制御プレーンは、拒否されたバージョンを内容が変わるまで送り直さないようにする（参照実装はそうしている）。
-5. それ以外のステータスやネットワークエラー: 警告をログに出し、指数バックオフ（`retry_initial_ms` から `retry_max_ms` まで倍々）で待って再試行する。
-   最後に正常だった設定は動き続ける。
+   **`304 Not Modified`**（本文なし）を返します。veil はすぐに次の要求を送ります。
+3. 違うバージョンがあれば、制御プレーンは **`200`** で `DiscoveryResponse` を返します。
+4. veil はスナップショットを検証・適用します（リソースの検査 → 設定全体の検証とリロード）。
+   - **ACK** — 成功: 次の要求に新しい `version_info` とその応答の `nonce` を付けます。
+   - **NACK** — 失敗: 前の設定のまま動き続け、次の要求に **古い** `version_info`・その応答の `nonce`・`error_detail` を付けます（1 回だけ送ります）。
+     制御プレーンは、拒否されたバージョンを内容が変わるまで送り直さないようにします（参照実装はそうしています）。
+5. それ以外のステータスやネットワークエラー: 警告をログに出し、指数バックオフ（`retry_initial_ms` から `retry_max_ms` まで倍々）で待って再試行します。
+   最後に正常だった設定は動き続けます。
 
 ## セキュリティ
 
@@ -339,7 +339,7 @@ spec:
 |------|--------------|
 | 何も起きない | `[vds] enabled = true`、正しい `server` の URL、ログの `[VDS]` 行（`subscribing to ...`） |
 | どの版で動いているか・なぜ拒否されたか | `GET /__admin/vds` か `veil_proxy_vds_*` のメトリクス |
-| 起動に `initial_fetch_timeout_ms` かかる | 期限内に制御プレーンが応答しなかった（ログに `no snapshot within initial_fetch_timeout_ms`）。ファイルの設定で開始しています |
+| 起動に `initial_fetch_timeout_ms` かかる | 期限内に制御プレーンが応答しませんでした（ログに `no snapshot within initial_fetch_timeout_ms`）。ファイルの設定で開始しています |
 | `rejected snapshot` の警告 | メッセージが検証エラーです。スナップショットを直してください（前の設定は動き続けています） |
 | `control plane returned 401` / `grpc-status 16` | `token_file` の内容が制御プレーンのトークンと一致していない |
 | `stream ... failed` で `HTTP 404`・`did not negotiate h2` | 制御プレーンが gRPC を話さない: `transport = "rest"` にする（例: `tools/vds/vds_server.py`） |
