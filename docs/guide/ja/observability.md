@@ -72,7 +72,7 @@ GET /__metrics
 | `veil_grpc_stream_duration_seconds` | Histogram | method | 中継した gRPC の呼び出しの始まりから `grpc-status` のトレーラーまでの時間 |
 | `veil_wasm_filter_duration_seconds` | Histogram | filter, phase | WASMフィルター実行時間 |
 | `veil_wasm_fuel_consumed_total` | Counter | filter, phase | WASMフィルターの wasmtime fuel 累積消費量（`[wasm] metering` が `fuel` のとき〈Pulley インタープリタの既定〉だけ記録する） |
-| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm フィルタの失敗（`reason`: trap・fuel（コールバックが `max_execution_time_ms` を使い切った。どちらの `metering` でも）・timeout・instantiate・lifecycle・http_call_resume・unsupported_pause、`action`: `failure_policy` による rejected・continued） |
+| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm フィルタの失敗（`reason`: trap・fuel（コールバックが `max_execution_time_ms` を使い切ったことです。どちらの `metering` でも記録します）・timeout・instantiate・lifecycle・http_call_resume・unsupported_pause、`action`: `failure_policy` による rejected・continued） |
 
 ラベルの値は決まった範囲に収めます。クライアントが自由な値を送っても、新しい系列は増えません（系列はメモリとスクレイプの
 応答に残り続けるため）。
@@ -82,9 +82,9 @@ GET /__metrics
   無ければ、すべて `other` になります。
 - `method` は `GET`・`HEAD`・`POST`・`PUT`・`DELETE`・`CONNECT`・`OPTIONS`・`TRACE`・`PATCH` のどれか、ほかは `OTHER` です。
 - gRPC の `method` は要求のパス（`/package.Service/Method`）です。次の場合は `other` になります。
-  - 上流が `UNIMPLEMENTED`（12）を返した。
-  - パスがこの形でない。
-  - 種類が 1024 を超えた。
+  - 上流が `UNIMPLEMENTED`（12）を返した場合です。
+  - パスがこの形でない場合です。
+  - 種類が 1024 を超えた場合です。
 
   `status_code` は `0`〜`16`、ほかは `other` です。
 
@@ -99,7 +99,7 @@ GET /__metrics
 Proxy-Wasm、VDS のパネルがあります。変数は `datasource`・`job`・`instance`・`host`・`upstream` です。使っていない機能の
 パネルは空のままです。
 
-- **読み込む:** Grafana → Dashboards → New → Import で JSON を読み込み、Prometheus のデータソースを選ぶ。
+- **読み込む:** Grafana → Dashboards → New → Import で JSON を読み込み、Prometheus のデータソースを選びます。
 - **手元で試す:** `examples/grafana/docker-compose.yml` が、veil・小さな上流・負荷・Prometheus・ダッシュボードを読み込んだ
   Grafana を立ち上げます（ポートはすべて `127.0.0.1`）。
 
@@ -211,7 +211,7 @@ batch_interval_secs = 30             # エクスポート間隔（デフォル�
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `enabled` | OTLPエクスポートを有効化 | `false` |
-| `endpoint` | OTLP/HTTPエンドポイントURL。`http://` だけ（エクスポータは TLS を持たないので、`https://` は起動時・リロード時に拒否する。ローカルのコレクタ・サイドカーへ送る） | `http://localhost:4318` |
+| `endpoint` | OTLP/HTTPエンドポイントURL。`http://` だけ（エクスポータは TLS を持たないので、`https://` は起動時・リロード時に拒否します。ローカルのコレクタ・サイドカーへ送ります） | `http://localhost:4318` |
 | `service_name` | `service.name` リソース属性 | `veil-proxy` |
 | `batch_interval_secs` | エクスポート間隔（秒） | `30` |
 
@@ -348,11 +348,11 @@ flush_interval_ms = 1000  # BufWriter のフラッシュ間隔（ミリ秒、デ
 ## サービスメッシュのデータプレーン
 
 veil をメッシュのプロキシとして動かすとき（[mesh.md](mesh.md)）は、上の `[prometheus]` のメトリクスではなく、メッシュ
-自身の観測を出す。メッシュの道具はそのまま使える。
+自身の観測を出します。メッシュの道具はそのまま使えます。
 
 | メッシュ | veil が出すもの | 使える道具 |
 |----------|-----------------|------------|
-| Istio | `istio_requests_total`・`istio_request_duration_milliseconds`・`istio_request_bytes`・`istio_response_bytes`・`istio_tcp_*`（Istio のラベル。peer metadata の交換、`connection_security_policy`）を pilot-agent が `:15020/stats/prometheus` にまとめる。Telemetry API の Envoy 書式のアクセスログ。Zipkin / B3 のスパン | Prometheus、Kiali（mTLS の鍵マーク付きのグラフ）、Grafana の Istio のダッシュボード、Jaeger |
+| Istio | `istio_requests_total`・`istio_request_duration_milliseconds`・`istio_request_bytes`・`istio_response_bytes`・`istio_tcp_*`（Istio のラベル。peer metadata の交換、`connection_security_policy`）を pilot-agent が `:15020/stats/prometheus` にまとめます。Telemetry API の Envoy 書式のアクセスログ。Zipkin / B3 のスパン | Prometheus、Kiali（mTLS の鍵マーク付きのグラフ）、Grafana の Istio のダッシュボード、Jaeger |
 | Linkerd | 管理ポート 4191 の `request_total`・`response_total`・`response_latency_ms`・`tcp_*`・`control_identity_cert_expiration_timestamp_seconds`、4190 の tap | `linkerd viz stat / edges / top / tap`、Prometheus |
 
-ラベルは要求ごとではなく接続ごと（相手の ID と metadata）に決める。
+ラベルは要求ごとではなく接続ごと（相手の ID と metadata）に決めます。

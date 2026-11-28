@@ -1,8 +1,8 @@
 # Kubernetes（サイドカー、Istio / Linkerd）
 
 veil はアプリと同じ Pod に置く **サイドカーコンテナ** として動き、Service の入口になります。**Istio**・
-**Linkerd** のメッシュ内でもそのまま動く。Pod 間はメッシュのプロキシが mTLS で暗号化し、veil は Pod 内の平文
-HTTP/1.1・h2c を受ける。マニフェストは [`deploy/kubernetes/`](../../../deploy/kubernetes/README.md)。
+**Linkerd** のメッシュ内でもそのまま動きます。Pod 間はメッシュのプロキシが mTLS で暗号化し、veil は Pod 内の平文
+HTTP/1.1・h2c を受けます。マニフェストは [`deploy/kubernetes/`](../../../deploy/kubernetes/README.md)。
 
 ```
 client Pod ──(メッシュ mTLS)──▶ [istio-proxy / linkerd-proxy] ─▶ veil :8080 (HTTP/1.1 + h2c) ─▶ app 127.0.0.1:9000
@@ -32,8 +32,8 @@ Landlock を足します。設定を変えると Pod が入れ替わります（
 | `tls.secretName` | — | `kubernetes.io/tls` の Secret。TLS のリスナー（8443 番、Service は `service.tlsPort`）を足す |
 | `http3.enabled` | `false` | UDP 8443 の QUIC。別の Service `<release>-veil-h3`（`tls.secretName` が要る） |
 | `metrics.enabled` / `metrics.serviceMonitor.enabled` | `false` | `/__metrics` と Prometheus Operator の ServiceMonitor |
-| `metrics.allowedIps` | `[]` | `/__metrics` を読めるアドレス。空はループバックだけ（`kubectl port-forward`）。ServiceMonitor には Prometheus の Pod のアドレス（Pod の CIDR。port-forward も使うなら `127.0.0.1/32` も）が要る。ノード・ロードバランサ・イングレスのアドレスは書かない（クラスタの外からの要求はそこから届く） |
-| `grafanaDashboard.enabled` | `false` | [ダッシュボードの例](observability.md) を Grafana の sidecar 向けの ConfigMap にする |
+| `metrics.allowedIps` | `[]` | `/__metrics` を読めるアドレス。空はループバックだけ（`kubectl port-forward`）。ServiceMonitor には Prometheus の Pod のアドレス（Pod の CIDR。port-forward も使うなら `127.0.0.1/32` も）が要ります。ノード・ロードバランサ・イングレスのアドレスは書かないでください（クラスタの外からの要求はそこから届きます） |
+| `grafanaDashboard.enabled` | `false` | [ダッシュボードの例](observability.md) を Grafana の sidecar 向けの ConfigMap にします |
 | `extraVolumes` / `extraVolumeMounts` | — | 自分のファイル。例: `/var/www` にマウントした ConfigMap |
 | `autoscaling` / `podDisruptionBudget` / `networkPolicy` | 無効 | |
 
@@ -42,12 +42,12 @@ Landlock を足します。設定を変えると Pod が入れ替わります（
 
 ## イメージ
 
-公開イメージ `ghcr.io/aofusa/veil:latest`（musl 版。`:glibc` も同等。どちらも `linux/amd64`・`linux/arm64`）はそのまま使える。
-`full-container`（epoll の readiness リアクタ）のビルドなので、Pod の seccomp（`RuntimeDefault` は io_uring を禁じる）のまま動く
+公開イメージ `ghcr.io/aofusa/veil:latest`（musl 版。`:glibc` も同等。どちらも `linux/amd64`・`linux/arm64`）はそのまま使えます。
+`full-container`（epoll の readiness リアクタ）のビルドなので、Pod の seccomp（`RuntimeDefault` は io_uring を禁じる）のまま動きます
 （[docker/README.md](../../../docker/README.md)）。
 
-自分でビルドするときも同じ `full-container` でビルドする。
-**musl 版をメイン**にし、glibc 版も同等に使える。
+自分でビルドするときも同じ `full-container` でビルドします。
+**musl 版をメイン**にし、glibc 版も同等に使えます。
 
 ```bash
 docker build -f docker/Dockerfile.musl  --build-arg CARGO_FEATURES=full-container -t veil:musl-k8s .
@@ -73,19 +73,19 @@ docker build -f docker/Dockerfile.glibc --build-arg CARGO_FEATURES=full-containe
 | TLS 証明書 | Secret をディレクトリでマウント（`subPath` は使わない）し `[tls] auto_reload = true`。Secret の更新（`..data` の付け替え）に追従する（[tls.md](tls.md#コンテナでの証明書秘密鍵)） |
 | 動的なルート | [VDS](vds.md)。`veil-vds-snapshot` ConfigMap を更新すると、kubelet が 1 分程度で制御プレーンへ同期し、制御プレーンが gRPC のストリームで veil へ押し出して veil が適用する |
 | 停止 | SIGTERM で受付を止め、アイドルなキープアライブ接続はすぐ閉じ、残りを `graceful_shutdown_timeout_secs` 内に終える（`terminationGracePeriodSeconds` より短くする） |
-| 堅牢化 | 非 root（65532）・読み取り専用ルート FS・全 capability を落とし・`RuntimeDefault` seccomp で動く。veil 自身の seccomp・Landlock も有効のまま |
+| 堅牢化 | 非 root（65532）・読み取り専用ルート FS・全 capability を落とし・`RuntimeDefault` seccomp で動きます。veil 自身の seccomp・Landlock も有効のまま |
 
 ## メッシュでの注意
 
-- **Service のポートに `appProtocol` を付けない。** Linkerd は `appProtocol: http` を HTTP/1.1 固定と解釈するため、
-  同じポートの h2c（HTTP/2 prior knowledge）が壊れる。付けなければ両メッシュともプロトコルを検出する
+- **Service のポートに `appProtocol` を付けません。** Linkerd は `appProtocol: http` を HTTP/1.1 固定と解釈するため、
+  同じポートの h2c（HTTP/2 prior knowledge）が壊れます。付けなければ両メッシュともプロトコルを検出します
   （Istio はポート名の接頭辞 `http`・`https` も使う）。
-- Istio 1.2x 以降と最近の Linkerd はプロキシを **ネイティブサイドカー**（`restartPolicy: Always` の `initContainers`）で注入する。
+- Istio 1.2x 以降と最近の Linkerd はプロキシを **ネイティブサイドカー**（`restartPolicy: Always` の `initContainers`）で注入します。
 - メッシュが付ける身元のヘッダ（Istio の `X-Forwarded-Client-Cert`、Linkerd の `l5d-client-id`）を veil はアプリへ
-  転送するので、アプリはワークロードの身元で認可できる。
-- 8443（veil 自身の TLS）はメッシュからは不透明な TLS。メッシュ外のクライアント向けに使う。
-- アプリのコンテナは自分で SIGTERM を処理すること。処理しないと veil が止まっていても Pod は猶予いっぱい待つ
-  （デモの `traefik/whoami` は PID 1 で SIGTERM を無視する）。
+  転送するので、アプリはワークロードの身元で認可できます。
+- 8443（veil 自身の TLS）はメッシュからは不透明な TLS です。メッシュ外のクライアント向けに使います。
+- アプリのコンテナは自分で SIGTERM を処理してください。処理しないと veil が止まっていても Pod は猶予いっぱい待ちます
+  （デモの `traefik/whoami` は PID 1 で SIGTERM を無視します）。
 
 ## E2E 試験（kind）
 
