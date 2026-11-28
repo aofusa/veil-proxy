@@ -110,20 +110,20 @@ Docker コンテナでのインストール・起動・curl 動作確認（両�
 > 主な注意点：
 > - **デフォルトフィーチャー**: `ktls`、`http2`、`mimalloc`
 > - **`full`**: 全フィーチャーを有効化（`ktls`、`http2`、`http3`、`grpc-full`、`wasm`、`opentelemetry`、`compression`、`cache`、`metrics`、`websocket`（互換のためだけに残す。何も切り替えず、WebSocket のプロキシは常にビルドされる）、`rate-limit`、`buffering`、`veil-alloc`、`admin`、`access-log`、`l4-proxy`、`vds`、`acme`、`jwt`）。unix ではグローバルアロケータが **veil-alloc**、veil-alloc をビルドしない Windows では default の mimalloc（`--no-default-features` ならシステムアロケータ）になる。Windows・macOS の配布ビルドは下記の `full-windows` / `full-macos` を使う
-> - **`full-freebsd` / `full-openbsd` / `full-netbsd`**: `full` と機能セットは同一でアロケータのみ異なる BSD 向けセット。3 者とも mimalloc を使わず**システムアロケータ**を使う（`aio` は B-63 により既定から除外）。FreeBSD の `malloc(3)` は元から jemalloc で、tikv-jemalloc を同梱すると libthr の malloc フックを上書きして libc のアロケータを壊すため、FreeBSD では `jemalloc` feature 自体をコンパイルエラーにしている（B-89）。3 者とも `wasm` を含み、`full-openbsd`/`full-netbsd` は wasmtime の **Pulley インタープリタ**経由で動作する（B-52/B-55）。TLS はいずれも同梱構成（FreeBSD は rustls+aws_lc_rs、OpenBSD/NetBSD は rustls+ring。quiche は 3 者とも同梱 BoringSSL）。これらの feature セットは**アーキテクチャ非依存**である（旧 `full-freebsd-aarch64`/`full-openbsd-aarch64`/`full-netbsd-aarch64` は基底セットと完全同一だったため廃止した。x86_64・aarch64 とも `--features full-freebsd` 等をそのまま使う）。NetBSD（全アーキ）・FreeBSD aarch64・OpenBSD aarch64 では `wasm` が crates.io wasmtime の代わりに vendoring 版 `third_party/wasmtime`（Pulley 専用、詳細は `third_party/wasmtime/README.veil.md`）を使う（crates.io wasmtime（36 / 40 とも）がこの 3 ターゲットのシグナルハンドリングに対応していないため）。それ以外のプラットフォームは無影響で crates.io wasmtime のまま。cargo にターゲット別 default features が無いため、packaging のスクリプトが `--no-default-features` と併せて明示指定する（`tools/qemu/bsd-vm.sh <os> <arch> build|e2e`）。素の `--features full` の挙動は従来どおり変わらない。
-> - **`full-windows` / `full-macos`**（F-184）: `full` と機能セットは同一で、veil-alloc の代わりに Windows は **mimalloc**、macOS は**システムアロケータ**（libmalloc）を使う。BSD 向けセットと同じく cargo にターゲット別の default features が無いため、`packaging/scripts/build-cross.sh --target windows|macos`（`docker/Dockerfile.windows` / `docker/Dockerfile.macos`）が `--no-default-features` と併せて指定する
-> - **`full-container`**（F-144）: `full` と機能セットは同一で、加えて `epoll` を有効化する。デフォルトの io_uring 完了ベースランタイム（`veil_rt_uring`）の代わりに、明示的に epoll ベースの readiness ランタイム（`veil_rt_reactor`、Linux 専用）を選ぶ。コンテナ・オーケストレーション環境（Docker/Kubernetes/gVisor 等）では seccomp プロファイルやコンテナランタイムのシステムコールエミュレーションにより io_uring がしばしばブロック・制限されるための対応。`default` は不変。`cargo build --features full-container`（アロケータも差し替えたい場合は `--no-default-features --features full-container` を併用）でビルドする。
-> - **`alloc-stats`**（F-165、診断専用・既定オフ）: 選択中のアロケータ（mimalloc/jemalloc/システム）を
+> - **`full-freebsd` / `full-openbsd` / `full-netbsd`**: `full` と機能セットは同一でアロケータのみ異なる BSD 向けセットです。3 者とも mimalloc を使わず**システムアロケータ**を使います。FreeBSD の `malloc(3)` は元から jemalloc で、tikv-jemalloc を同梱すると libthr の malloc フックを上書きして libc のアロケータを壊すため、FreeBSD では `jemalloc` feature 自体をコンパイルエラーにしています。3 者とも `wasm` を含み、OpenBSD・NetBSD・FreeBSD aarch64 では wasmtime の **Pulley インタープリタ**で動作します（[WASM 拡張](wasm.md)を参照）。TLS はいずれも同梱構成です（FreeBSD は rustls+aws_lc_rs、OpenBSD/NetBSD は rustls+ring。HTTP/3 の quiche は 3 者とも同梱 BoringSSL）。これらの feature セットは**アーキテクチャ非依存**です。x86_64・aarch64 とも `--features full-freebsd` 等をそのまま使います。cargo にターゲット別 default features が無いため、packaging のスクリプトが `--no-default-features` と併せて明示指定します（`tools/qemu/bsd-vm.sh <os> <arch> build|e2e`）。
+> - **`full-windows` / `full-macos`**: `full` と機能セットは同一で、veil-alloc の代わりに Windows は **mimalloc**、macOS は**システムアロケータ**（libmalloc）を使います。BSD 向けセットと同じく cargo にターゲット別の default features が無いため、`packaging/scripts/build-cross.sh --target windows|macos`（`docker/Dockerfile.windows` / `docker/Dockerfile.macos`）が `--no-default-features` と併せて指定します。
+> - **`full-container`**: `full` と機能セットは同一で、加えて `epoll` を有効化します。デフォルトの io_uring 完了ベースランタイムの代わりに、明示的に epoll ベースの readiness ランタイム（Linux 専用）を選びます。コンテナ・オーケストレーション環境（Docker/Kubernetes/gVisor 等）では seccomp プロファイルやコンテナランタイムのシステムコールエミュレーションにより io_uring がしばしばブロック・制限されるための対応です。`default` は不変です。`cargo build --features full-container`（アロケータも差し替えたい場合は `--no-default-features --features full-container` を併用）でビルドします。
+> - **`alloc-stats`**（診断専用・既定オフ）: 選択中のアロケータ（mimalloc/jemalloc/システム）を
 >   カウンティングアロケータで包み、`veil_alloc_allocs_total` / `veil_alloc_deallocs_total` /
 >   `veil_alloc_reallocs_total` / `veil_alloc_bytes_total` と、生存中のバイト数・アロケーション数
->   `veil_alloc_live_bytes` / `veil_alloc_live_allocs`（F-185）を Prometheus ゲージとして公開する
+>   `veil_alloc_live_bytes` / `veil_alloc_live_allocs` を Prometheus ゲージとして公開します
 >   （`metrics` feature と `[prometheus] enabled = true` が必要）。**1 リクエストあたりの
 >   ヒープ確保回数**の実測（`tools/perf/alloc_measure.sh`）と、接続・リロードの反復でリークしないかの
->   試験（`tools/perf/leak_check.sh`）に使う。
->   確保ごとにアトミック加算が乗るため、本番ビルドでは有効にしないこと。
-> - **`veil-alloc`**（F-183）: veil 専用アロケータ（`src/veil_alloc/`、依存は `libc` のみ、unix 専用）。排他的なアロケータフィーチャーの 1 つで、default の `mimalloc` と同時に有効な場合（`cargo build --features full`）は veil-alloc を優先する。チューニングと計測は [メモリアロケータ](performance.md#メモリアロケータf-183)
+>   試験（`tools/perf/leak_check.sh`）に使います。
+>   確保ごとにアトミック加算が乗るため、本番ビルドでは有効にしないでください。
+> - **`veil-alloc`**: veil 専用アロケータです（依存は `libc` のみ、unix 専用）。排他的なアロケータフィーチャーの 1 つで、default の `mimalloc` と同時に有効な場合（`cargo build --features full`）は veil-alloc を優先します。チューニングは [メモリアロケータ](performance.md#メモリアロケータ) を参照してください。
 > - **アロケータフィーチャー**（`veil-alloc`、`mimalloc`、`jemalloc`、`system-allocator`）は排他的 — 1 つだけ有効にする（default の `mimalloc` 以外を選ぶときは `--no-default-features` を併用。複数有効な場合の優先順は veil-alloc > mimalloc > jemalloc）
-> - HTTP/3 は UDP ベースのため kTLS と併用不可
+> - kTLS が効くのは TCP の TLS だけです。`http3` と `ktls` を両方有効にしても、QUIC の接続には kTLS が効きません
 
 
 

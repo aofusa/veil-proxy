@@ -24,38 +24,38 @@ threads = 0  # If unspecified or 0, uses same number as CPU cores
 - Recommend setting lower in memory-constrained environments
 - `0` / unspecified honors the cgroup CPU quota (`cpu.max` / `cpu.cfs_quota_us`): a container started with `--cpus 0.25` gets 1 worker, not one per host core
 
-### Memory Footprint (B-101)
+### Memory Footprint
 
-Measured in a 1-worker TLS container (`--cpus 0.25`):
+Typical figures in a 1-worker TLS container (`--cpus 0.25`; measured with v0.8.0):
 
-| | v0.7.0 | v0.8.0 |
-|---|---|---|
-| Idle process (anon) | ~25 MB | ~10 MB |
-| Idle keep-alive TLS connection | ~100 KB | ~33 KB |
-| Peak under `wrk -c400` (static, TLS) | ~100 MB | ~58 MB |
+| | Typical |
+|---|---|
+| Idle process (anon) | ~10 MB |
+| Idle keep-alive TLS connection | ~33 KB |
+| Peak under `wrk -c400` (static, TLS) | ~58 MB |
 
 - A keep-alive connection waiting for its next request holds no read buffer: it waits for readiness first and borrows the 64 KB buffer only when data has arrived. The request accumulation buffer starts at 8 KB and is returned to a per-thread pool while the connection is idle.
-- With io_uring, right after a response on a plaintext HTTP/1.1 connection, veil reads the next request directly into the 8 KB accumulation buffer for up to `[performance] keepalive_direct_read_ms` (default 20 ms; F-205). A client that sends its next request within that window is served with one `RECV` instead of `POLL_ADD` + `RECV`, without copying from a read buffer (+7–8% requests/s for small API responses). After the window the read is cancelled, the buffer goes back to the pool and the connection waits without a buffer as above. `0` turns this off. TLS connections and the reactor backends (epoll, kqueue, WSAPoll) always wait first.
+- With io_uring, right after a response on a plaintext HTTP/1.1 connection, veil reads the next request directly into the 8 KB accumulation buffer for up to `[performance] keepalive_direct_read_ms` (default 20 ms). A client that sends its next request within that window is served with one `RECV` instead of `POLL_ADD` + `RECV`, without copying from a read buffer (+7–8% requests/s for small API responses). After the window the read is cancelled, the buffer goes back to the pool and the connection waits without a buffer as above. `0` turns this off. TLS connections and the reactor backends (epoll, kqueue, WSAPoll) always wait first.
 - Per-thread buffer pools are allocated lazily and capped (64 entries each).
-- mimalloc arenas are not eagerly committed (`arena_eager_commit = 0`, set before `main`), which removes ~15 MB of resident memory with no measurable throughput change. Set `MIMALLOC_ARENA_EAGER_COMMIT` in the environment to override. See [Memory Allocators](#memory-allocators-f-183) for the F-183 changes.
+- In the default-feature Linux build, mimalloc arenas are not eagerly committed (`arena_eager_commit = 0`, set before `main`), which keeps ~15 MB less memory resident with no measurable throughput cost. Set `MIMALLOC_ARENA_EAGER_COMMIT` in the environment to override. See [Memory Allocators](#memory-allocators) for the allocator in each build.
 - Sizing guide: a 64 MB container sustains 600 idle TLS connections plus 400 active ones. Use `[security] max_concurrent_connections` to bound memory in smaller containers.
 
-### Memory Allocators (F-183)
+### Memory Allocators
 
 | Platform / build | Global allocator | Tuning |
 |---|---|---|
-| Linux, `--features full` (and `full-container`) | **veil-alloc** (`src/veil_alloc/`, recommended) | built for veil's thread-per-core workers, see below |
+| Linux, `--features full` (and `full-container`) | **veil-alloc** (recommended) | built for veil's thread-per-core workers, see below |
 | Linux, default features | mimalloc v3 | `arena_eager_commit = 0`, `purge_delay = 250` ms (set before `main`; `MIMALLOC_*` env vars override) |
 | FreeBSD (`full-freebsd`) | libc `malloc(3)` (jemalloc) | `dirty_decay_ms:1000,muzzy_decay_ms:0,retain:false,lg_tcache_max:16` via the `malloc_conf` symbol (`MALLOC_CONF` / `/etc/malloc.conf` override) |
 | OpenBSD / NetBSD | libc `malloc(3)` | — |
-| Windows (`full-windows`, F-184) | mimalloc v3 | idle hook (`mi_collect`) |
-| macOS release builds (`full-macos`, F-184) | system allocator (libmalloc) | — |
+| Windows (`full-windows`) | mimalloc v3 | idle hook (`mi_collect`) |
+| macOS release builds (`full-macos`) | system allocator (libmalloc) | — |
 
 All allocators are driven by an **idle hook**: a worker's accept loop times out every second when no
 connection arrives (and the HTTP/3 loop times out when idle), and at that point veil asks the active
-allocator to return freed memory to the OS (`veil_alloc::collect`, `mi_collect`, or jemalloc
+allocator to return freed memory to the OS (veil-alloc's collect, mimalloc's `mi_collect`, or jemalloc
 `thread.tcache.flush` + `arena.<all>.decay`). Without it, mimalloc and jemalloc only purge when they
-are called again, so a worker that goes idle after a burst kept its peak RSS forever.
+are called again, so a worker that goes idle after a burst would keep its peak RSS.
 
 **veil-alloc** is a thread-local, size-class, per-page free-list allocator:
 
@@ -93,12 +93,10 @@ When multiple worker threads listen on the same port using SO_REUSEPORT, the Lin
 | CPU Cache Efficiency | Medium | Comparable (both keep a connection on one worker) |
 | TLS Session Resumption | Medium | Comparable |
 
-> **Note (B-76):** the kernel default already hashes the 4-tuple, so in practice `"cbpf"`
-> now behaves very close to `"kernel"`. The mode exists so that the selection policy is
-> expressed by a program you control (and so it can fall back to the receiving CPU when
-> `skb->hash` is unavailable). Before B-76 this mode was broken: the program always
-> returned index 0, so **every connection landed on worker 0** and multi-worker
-> parallelism was lost entirely.
+> **Note:** the kernel default already hashes the 4-tuple, so in practice `"cbpf"`
+> behaves very close to `"kernel"`. The mode exists so that the selection policy is
+> expressed by a classic BPF program you control (attached to the SO_REUSEPORT group and run by the kernel), and so it can fall back to the receiving CPU when
+> `skb->hash` is unavailable.
 
 On an HTTP TCP listener, connection concentration (on by default, see below) replaces the CBPF program of `reuseport_balancing` while it is active. `reuseport_balancing` takes effect when `concentrate_connections = false`, on `[[l4]]` listeners, and when the concentration program could not be attached.
 
@@ -177,8 +175,7 @@ cpu_affinity = "off"
 ```
 
 With `"cores"`, worker *i* of every listener (HTTP, HTTP/3 and L4) is pinned to the *i*-th CPU in the process's
-CPU set (`taskset`, `docker --cpuset-cpus`), wrapping around when there are more workers than CPUs. Earlier
-versions always did this.
+CPU set (`taskset`, `docker --cpuset-cpus`), wrapping around when there are more workers than CPUs.
 
 Unpinned is the default because pinning hurts whenever the CPUs are shared. In container-to-container benchmarks
 where the load generator and the upstream run on the same machine, unpinned workers were 9–12% faster for HTTP/2,
@@ -289,13 +286,12 @@ or for chunked bodies. HTTPS upstreams (even with kTLS on both ends), WebSocket 
 HTTP/2 and HTTP/3 always copy: each DATA frame or QUIC packet needs its own framing, and one
 `writev` of copied data is cheaper than several system calls per frame.
 
-### FreeBSD: zero-copy h2c static files (F-240)
+### FreeBSD: zero-copy h2c static files
 
 On FreeBSD, the static content cache (`[static_file_cache]` + `[route.open_file_cache]`) keeps file bodies of 16 KB
 or more in anonymous shared memory. Cleartext h2c responses then send each DATA frame body with `sendfile(2)` (the
 9-byte frame header goes in `sf_hdtr`) under `TCP_NOPUSH`, instead of copying it into a write buffer. TLS
-connections keep the copy path. Measured on FreeBSD 14.3 aarch64 (54 KB, one server core): 1.33x nginx, 6.2 µs of
-server CPU per request (nginx 8.6 µs).
+connections keep the copy path.
 
 ### Buffer Sizes and Timeouts
 

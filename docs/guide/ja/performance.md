@@ -24,38 +24,38 @@ threads = 0  # 未指定または0の場合はCPUコア数と同じ
 - メモリ制約がある環境では少なめに設定することを推奨
 - `0`／未指定は cgroup の CPU 割り当て（`cpu.max` / `cpu.cfs_quota_us`）を反映します（`--cpus 0.25` のコンテナではホストのコア数ではなく 1 ワーカー）
 
-### メモリ使用量（B-101）
+### メモリ使用量
 
-1 ワーカーの TLS コンテナ（`--cpus 0.25`）での実測です。
+1 ワーカーの TLS コンテナ（`--cpus 0.25`）での目安です（v0.8.0 で計測）。
 
-| | v0.7.0 | v0.8.0 |
-|---|---|---|
-| アイドル時のプロセス（anon） | 約 25MB | 約 10MB |
-| キープアライブ待ちの TLS 接続 1 本 | 約 100KB | 約 33KB |
-| `wrk -c400`（静的配信・TLS）中のピーク | 約 100MB | 約 58MB |
+| | 目安 |
+|---|---|
+| アイドル時のプロセス（anon） | 約 10MB |
+| キープアライブ待ちの TLS 接続 1 本 | 約 33KB |
+| `wrk -c400`（静的配信・TLS）中のピーク | 約 58MB |
 
 - 次の要求を待つキープアライブ接続は読み取りバッファを持ちません。readiness を待ってから、データが届いた時点で 64KB のバッファを借ります。要求の蓄積バッファは初期 8KB で、待機中はスレッドローカルのプールへ返します。
-- io_uring では、平文の HTTP/1.1 の接続で応答を返した直後に、次の要求を 8KB の蓄積バッファへ `[performance] keepalive_direct_read_ms`（既定 20ms、F-205）の間だけ直接読みにいきます。その間に次の要求を送るクライアントは、`POLL_ADD` + `RECV` の代わりに `RECV` 1 回で、読み取りバッファからの写しも無しに処理されます（小さな API の応答で req/s +7〜8%）。期限を過ぎると読みを取り消し、バッファをプールへ返して上のとおりバッファを持たずに待ちます。`0` で無効。TLS の接続と reactor（epoll・kqueue・WSAPoll）は常に先に待ちます。
+- io_uring では、平文の HTTP/1.1 の接続で応答を返した直後に、次の要求を 8KB の蓄積バッファへ `[performance] keepalive_direct_read_ms`（既定 20ms）の間だけ直接読みにいきます。その間に次の要求を送るクライアントは、`POLL_ADD` + `RECV` の代わりに `RECV` 1 回で、読み取りバッファからの写しも無しに処理されます（小さな API の応答で req/s +7〜8%）。期限を過ぎると読みを取り消し、バッファをプールへ返して上のとおりバッファを持たずに待ちます。`0` で無効。TLS の接続と reactor（epoll・kqueue・WSAPoll）は常に先に待ちます。
 - スレッドローカルのバッファプールは遅延確保で、保持数に上限（各 64）があります。
-- mimalloc のアリーナを一括コミットしません（`arena_eager_commit = 0` を `main` より前に設定）。スループット差なしで常駐メモリが約 15MB 減ります。環境変数 `MIMALLOC_ARENA_EAGER_COMMIT` を指定するとそちらが優先されます。
+- 既定の feature の Linux ビルドでは、mimalloc のアリーナを一括コミットしません（`arena_eager_commit = 0` を `main` より前に設定）。スループットを落とさずに常駐メモリが約 15MB 少なくなります。環境変数 `MIMALLOC_ARENA_EAGER_COMMIT` を指定するとそちらが優先されます。ビルドごとのアロケータは [メモリアロケータ](#メモリアロケータ) を参照してください。
 - 目安: 64MB のコンテナで TLS のアイドル接続 600 本と処理中の 400 接続を維持できます。さらに小さなコンテナでは `[security] max_concurrent_connections` で上限を設けてください。
 
-### メモリアロケータ（F-183）
+### メモリアロケータ
 
 | プラットフォーム / ビルド | グローバルアロケータ | チューニング |
 |---|---|---|
-| Linux、`--features full`（と `full-container`） | **veil-alloc**（`src/veil_alloc/`、推奨） | veil の thread-per-core ワーカー向けの専用設計（下記） |
+| Linux、`--features full`（と `full-container`） | **veil-alloc**（推奨） | veil の thread-per-core ワーカー向けの専用設計（下記） |
 | Linux、既定 feature | mimalloc v3 | `arena_eager_commit = 0`・`purge_delay = 250` ms（`main` 前に設定。`MIMALLOC_*` 環境変数が優先） |
 | FreeBSD（`full-freebsd`） | libc の `malloc(3)`（jemalloc） | `malloc_conf` シンボルで `dirty_decay_ms:1000,muzzy_decay_ms:0,retain:false,lg_tcache_max:16`（`MALLOC_CONF`・`/etc/malloc.conf` が優先） |
 | OpenBSD / NetBSD | libc の `malloc(3)` | — |
-| Windows（`full-windows`。F-184） | mimalloc v3 | アイドル時回収（`mi_collect`） |
-| macOS の配布ビルド（`full-macos`。F-184） | システムアロケータ（libmalloc） | — |
+| Windows（`full-windows`） | mimalloc v3 | アイドル時回収（`mi_collect`） |
+| macOS の配布ビルド（`full-macos`） | システムアロケータ（libmalloc） | — |
 
 どのアロケータにも **アイドル時回収** をかけます。ワーカーの accept ループは接続が来ないと 1 秒で
 タイムアウトし（HTTP/3 はアイドル時のタイムアウト）、そこで使用中のアロケータに空き領域を OS へ
-返させます（`veil_alloc::collect`、`mi_collect`、jemalloc の `thread.tcache.flush` +
+返させます（veil-alloc の回収、mimalloc の `mi_collect`、jemalloc の `thread.tcache.flush` +
 `arena.<all>.decay`）。これが無いと mimalloc・jemalloc は次に呼ばれるまで返却しないため、負荷の
-後にアイドルになったワーカーはピーク時の RSS を持ち続けていました。
+後にアイドルになったワーカーはピーク時の RSS を持ち続けます。
 
 **veil-alloc** はスレッドローカル・サイズクラス・ページ単位フリーリストのアロケータです。
 
@@ -93,12 +93,10 @@ SO_REUSEPORTを使用して複数のワーカースレッドが同一ポート�
 | CPUキャッシュ効率 | 中 | 同等（どちらも接続を 1 ワーカーへ固定する） |
 | TLSセッション再開 | 中 | 同等 |
 
-> **注記（B-76）**: カーネル既定も 4 タプルをハッシュするため、実際には `"cbpf"` は
-> `"kernel"` とほぼ同じ挙動になる。本モードの意義は「振り分けポリシーを自前の
-> プログラムとして持てること」と「`skb->hash` が使えない場合に受信 CPU へ
-> フォールバックできること」にある。**B-76 以前の本モードは壊れており、
-> プログラムが常に 0 を返していたため全接続がワーカー 0 に固定され、
-> マルチワーカーの並列性が完全に失われていた。**
+> **注記**: カーネル既定も 4 タプルをハッシュするため、実際には `"cbpf"` は
+> `"kernel"` とほぼ同じ挙動になります。本モードの意義は「振り分けポリシーを自前の
+> classic BPF プログラム（SO_REUSEPORT のグループに付けてカーネルが実行する）として持てること」と
+> 「`skb->hash` が使えない場合に受信 CPU へフォールバックできること」にあります。
 
 HTTP の TCP リスナーでは、接続の集約（既定で有効。後述）が有効な間は、集約のプログラムが `reuseport_balancing` のプログラムに代わります。`reuseport_balancing` が効くのは、`concentrate_connections = false` のとき、`[[l4]]` のリスナー、集約のプログラムを付けられなかったときです。
 
@@ -171,8 +169,7 @@ cpu_affinity = "off"
 ```
 
 `"cores"` では、すべてのリスナー（HTTP・HTTP/3・L4）のワーカー *i* を、プロセスの CPU の集合（`taskset`・
-`docker --cpuset-cpus`）の *i* 番目の CPU に固定します（ワーカーが CPU より多ければ先頭へ戻ります）。以前の版は常に
-こうしていました。
+`docker --cpuset-cpus`）の *i* 番目の CPU に固定します（ワーカーが CPU より多ければ先頭へ戻ります）。
 
 固定しないのが既定なのは、CPU を分け合う配置では固定が遅くなるからです。負荷ツールと上流が同じ機械で動くコンテナ間の
 計測で、固定しないワーカーは HTTP/2 で 9〜12%、HTTP/3 で 5〜13% 速く、HTTP/1.1 の p99 も低くなりました（静的配信で
@@ -281,12 +278,11 @@ HTTPS の上流（両端が kTLS でも）・WebSocket・kTLS の上の HTTP/2 �
 HTTP/2・HTTP/3 は常にコピーする（DATA フレーム・QUIC のパケットごとに枠が要り、フレームごとの複数のシステムコールより、
 コピーした本文の `writev` 1 回のほうが安い）。
 
-### FreeBSD: h2c の静的配信のゼロコピー（F-240）
+### FreeBSD: h2c の静的配信のゼロコピー
 
 FreeBSD では、静的コンテンツキャッシュ（`[static_file_cache]` + `[route.open_file_cache]`）は 16KB 以上のファイルの本体を
 無名の共有メモリに置きます。平文の h2c の応答は、DATA フレームの本体を書き込みバッファへコピーせず、`sendfile(2)`（9 バイトの
-フレームのヘッダは `sf_hdtr`）で `TCP_NOPUSH` を立てて送ります。TLS の接続は従来どおりコピーします。FreeBSD 14.3 aarch64 の
-実測（54KB、計測対象 1 コア）で nginx の 1.33 倍、サーバの CPU は 1 要求あたり 6.2µs（nginx 8.6µs）。
+フレームのヘッダは `sf_hdtr`）で `TCP_NOPUSH` を立てて送ります。TLS の接続はコピーする経路のままです。
 
 ### バッファサイズとタイムアウト
 
