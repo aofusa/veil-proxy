@@ -101,7 +101,7 @@ cargo test --test e2e_tests --features full -- --test-threads=1
 
 **コンテナモード** — 同じ E2E のスイート・設定・トポロジーを、プロキシだけ **veil のコンテナイメージ**から起動して回します
 （配布するイメージの検証）。`container`（と、任意で `glibc` / `musl`。既定は `glibc`）を渡します。バックエンドはホストで動き、
-`--network host` でポートと設定は同じです。`container` を付けなければ従来のホストのバイナリで回します。
+`--network host` でポートと設定は同じです。`container` を付けなければホスト上のバイナリで回します。
 
 ```bash
 # veil:glibc（既定のイメージ）でのコンテナ E2E
@@ -232,7 +232,7 @@ veil-proxy/
 │   └── ...
 ├── tests/
 │   ├── integration_tests.rs  # 統合テスト
-│   ├── e2e_tests/            # E2E テスト（main.rs が共通のヘルパー、機能ごとに 1 ファイル。F-233）
+│   ├── e2e_tests/            # E2E テスト（main.rs が共通のヘルパー、機能ごとに 1 ファイル）
 │   ├── e2e_setup.sh          # E2E環境セットアップ
 │   ├── run_bench.sh          # ベンチマーク自動化
 │   └── common/
