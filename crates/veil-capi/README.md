@@ -52,8 +52,9 @@ veil_run(cfg);                                      /* blocks until shutdown; cf
   port (one `[[listener]]` entry each). A zero-filled struct means defaults: `http2`, `allow_http`, `allow_h2c` and
   `secure_redirect` use `VEIL_DEFAULT` (0) for the default, `VEIL_ON` (positive) for true and `VEIL_OFF` (negative) for
   false; strings use `NULL` to omit. The leading `size` is `sizeof(veil_listener_t)` (set by `VEIL_LISTENER_INIT`; 0 is also
-  accepted), so a program built against an older header keeps working when later versions append fields. As soon as you add
-  one listener, the default `127.0.0.1:8080` is no longer opened unless you call `veil_config_listen_cleartext`.
+  accepted), so a program built against an older header keeps working when later versions append fields. Once you add a
+  listener, the default cleartext listener (`127.0.0.1:8080`) is not opened; call `veil_config_listen_cleartext` if
+  you also want one.
 
   ```c
   veil_listener_t tls = VEIL_LISTENER_INIT;
