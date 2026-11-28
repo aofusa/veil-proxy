@@ -68,7 +68,7 @@ GraphQL・依存性注入・バックグラウンドタスクを足します。
 | `handler` | ネイティブ `Handler` ルート、`Request`/`Response`、設定ビルダ、ライブラリ既定設定（`http2` を含意） |
 | `macro` | `#[veil::route]`・`#[veil::main]`・`#[veil::l4_handler]`・`#[derive(veil::Schema)]`（`handler` を含意） |
 | `openapi` | OpenAPI 3.1 の生成、`/openapi.json` と Swagger UI（`macro` を含意） |
-| `openapi-ui-embedded` | Swagger UI の資産を同梱し、`/docs` をオフラインで使えるようにする（約 0.8 MB。`api`・`api-core`・C のライブラリ・Python の wheel に含む。`openapi` を含意） |
+| `openapi-ui-embedded` | Swagger UI の資産を同梱し、`/docs` をオフラインで使えるようにします（約 0.8 MB。`api`・`api-core`・C のライブラリ・Python の wheel に含みます。`openapi` を含意します） |
 | `tokio-compat` | tokio 無しの tokio 互換レイヤー（`veil::tokio`・`App::tokio_service`・`veil::api::tokio_compat`）。[tokio 互換](#tokio-互換) を参照 |
 | `tokio-compat-bridge` | `tokio-compat` の代わりに、本物の tokio ランタイムを同梱して Future をその上で動かす（`tokio-compat` と排他） |
 | `l4-handler` | `[[l4]]` リスナーの TCP/UDP を Rust 関数で処理（`l4-proxy` を含意） |
@@ -196,7 +196,7 @@ Python の `veil.run(listen_cleartext="0.0.0.0:8080")`、または `VEIL_OVERRID
 設定は次の順（下ほど優先）で合成されます。
 
 1. 上記のライブラリ既定設定
-2. カレントディレクトリの `config.toml`（あれば。`Config::load()` / `App::new()`）、または `Config::from_file(path)` で渡したファイル、
+2. カレントディレクトリの `config.toml`（あれば読みます。`Config::load()` / `App::new()`）、または `Config::from_file(path)` で渡したファイル、
    または `Config::from_toml_str(..)` で渡した文字列。既定設定の上に深くマージされるので、変えたいキーだけ書けば足ります
 3. 環境変数 `VEIL_OVERRIDE_<n>`（プロキシと同じ規則。[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）
 4. Rust コードでのビルダ（`ConfigBuilder`）による上書き
@@ -268,7 +268,7 @@ let config = Config::load()?            // または Config::new()（既定設�
 | `multipart_max_header_size` | `8192` | 1 パートのヘッダの大きさの上限 |
 | `multipart_spool_threshold` | `1048576` | Python の `UploadFile`・C の `VEIL_ROUTE_FORM`: これより大きいファイルはメモリでなく一時ファイルに書く |
 | `upload_tmp_dir` | OS の一時ディレクトリ | アップロードの名前の無い一時ファイルを置くディレクトリ（Landlock・unveil の書き込み許可に足す） |
-| `compression` | `false` | クライアントが受け付けるときハンドラの応答を gzip・br で圧縮する。自前の `[route.compression]` の無いハンドラのルートに `{ preferred_encodings = ["gzip", "br"], min_size = 256, compressible_types = ["application/json", "text/", "application/javascript", "image/svg+xml"] }` を入れる（`compression` feature が必要。[応答の圧縮](#応答の圧縮)） |
+| `compression` | `false` | クライアントが受け付けるときハンドラの応答を gzip・br で圧縮します。自前の `[route.compression]` の無いハンドラのルートに `{ preferred_encodings = ["gzip", "br"], min_size = 256, compressible_types = ["application/json", "text/", "application/javascript", "image/svg+xml"] }` を入れます（`compression` feature が必要です。[応答の圧縮](#応答の圧縮)） |
 
 ## ルーティングマクロ
 
@@ -322,7 +322,7 @@ host・正規化したパス（パラメータ名は無視）・その他の条�
 ## Request・Response・エラー
 
 `Request` には `method()`・`path()`・`query()`・`query_param(name)`・`header(name)`・`headers()`・`body()`（`&Bytes`）・`text()`・
-`json::<T>()`・`param(name)`・`param_as::<T>(name)`・`client_ip()`・`version()`（HTTP/1.1・2・3）・`is_tls()`（TLS で受けたか。HTTP/3 は常に真）・`state::<T>()` があります。
+`json::<T>()`・`param(name)`・`param_as::<T>(name)`・`client_ip()`・`version()`（HTTP/1.1・2・3）・`is_tls()`（TLS で受けたかを返します。HTTP/3 は常に真）・`state::<T>()` があります。
 
 ハンドラは `IntoResponse` を実装する型なら何でも返せます。
 
@@ -352,7 +352,7 @@ HTTP/3 も同様（打ち切りはストリームのリセット）です。す�
 届いた順に要求本文を受け取りたいルートは `streaming = true`（`#[veil::route(..., streaming = true)]` または
 `App::route_fn_streaming`）にして、`req.take_body_stream()`（`Stream<Item = Bytes>`）で読みます。HTTP/2・HTTP/3 では
 ヘッダが届いた時点でハンドラが動き、要求と応答が同時に流れます（全二重）。HTTP/1.1 でもヘッダが届いた時点でハンドラが動き、
-本文は届いた順に渡します（`Content-Length` でも chunked でも。chunked は読みながら枠を解き、読み取りごとに 1 断片）が、
+本文は届いた順に渡します（`Content-Length` でも chunked でも可。chunked は読みながら枠を解き、読み取りごとに 1 断片）が、
 応答は要求本文を読み終えてから書きます。ストリーミング受信のルートにはどのプロトコルでも `max_body_size` が掛からないので、
 読みながら制限してください。chunked の枠が壊れていたら、途中で切れた終わり（`is_aborted`）になります。
 どちらの向きも tower の層をそのまま通ります。
@@ -375,7 +375,7 @@ async fn upper(req: &Request) -> Response {
 ### プロトコルアップグレード（HTTP/1.1）
 
 ハンドラは `101 Switching Protocols` で接続を引き取れます。`Request::upgrade_protocol()` は要求がアップグレードを求めているとき
-（`Connection: upgrade` と `Upgrade` がある。HTTP/2・HTTP/3 では拡張 CONNECT の `:protocol`。下記）に `Upgrade` の値を返し、
+（`Connection: upgrade` と `Upgrade` があります。HTTP/2・HTTP/3 では拡張 CONNECT の `:protocol`。下記）に `Upgrade` の値を返し、
 `Response::switching_protocols(protocol, f)` は 101 を書いてから `veil::api::upgrade::Upgraded` の接続で `f` を呼びます。
 
 ```rust
@@ -400,9 +400,9 @@ async fn echo(req: Request) -> Response {
 }
 ```
 
-- `Upgraded` は平文・rustls・kTLS で同じ型です: `read(BytesMut)`、`readable()`（途中で捨ててよい。`read` は io_uring では
+- `Upgraded` は平文・rustls・kTLS で同じ型です: `read(BytesMut)`、`readable()`（途中で捨ててかまいません。`read` は io_uring では
   捨てると読んだデータを失うので、`select` には `readable` を使います）、`write_all(Bytes)`、`write_vectored_all(&[Bytes])`
-  （ヘッダと本文を 1 回で書く）、`shutdown()`、`client_ip()`、`shutdown_signal()`（graceful shutdown の開始で解決。
+  （ヘッダと本文を 1 回で書きます）、`shutdown()`、`client_ip()`、`shutdown_signal()`（graceful shutdown の開始で解決します。
   `[server] graceful_shutdown_timeout_secs` を過ぎても開いている接続は drop されます）。
 - 要求ヘッダの直後にクライアントが送ったバイト列（同じパケットでも）は最初の `read` で返ります。
 - 101 には `Connection: Upgrade`・`Upgrade: <protocol>` と `with_header` で足したヘッダが付きます。`Content-Length` は付かず、
@@ -452,7 +452,7 @@ async fn ws(upgrade: WebSocketUpgrade) -> Response {
   `Bytes` の包み（検査は 1 回、複製は参照カウントだけ）です。
 - `WebSocket`: `recv()`・`send(msg)`・`send_batch(&[msg])`（1 回の書き込み）・`flush()`・`ping(bytes)`・`close(code, reason)`・
   `protocol()`・`client_ip()`・`split()`。`split` は `WsReceiver`（接続を進める側。`recv` を呼び続ける）と `WsSender`
-  （`Clone + Send`。どのタスク・スレッドからも待たずに積めるキュー。ブロードキャスト等に。積める量は 16 MiB まで）を返します。
+  （`Clone + Send`。どのタスク・スレッドからも待たずに積めるキュー。ブロードキャスト等に使えます。積める量は 16 MiB まで）を返します。
 - プロトコルの処理は veil が行います: 断片化したメッセージの組み立て（途中の制御フレームも可）、断片をまたぐ UTF-8 の検査
   （1007）、マスクの無いクライアントのフレーム・予約ビット・未知の opcode・不正な制御フレームは 1002、上限超えは 1009、
   受けた Close には同じコードを返します。関数が戻ると未送信を送り、閉じる手順を終えます（1000）。graceful shutdown では
@@ -487,7 +487,7 @@ tower の橋渡しでは動きません。`veil::api::ws` か tokio-tungstenite 
 
 **C.** ルートのコールバックの中で `veil_ws_accept(req, resp, &callbacks, ud)` を呼ぶと応答が 101 になります（正しくなければ
 400 / 426 で `VEIL_ERR_STATE`）。`on_open`・`on_message(ws, opcode, data, len, ud)`・`on_close(ws, code, ud)` はハンドラ用プールで
-接続ごとに 1 つずつ順に呼ばれます。`veil_ws_send(ws, VEIL_WS_TEXT | VEIL_WS_BINARY, data, len)`（コピーする。どのスレッドからでも）と
+接続ごとに 1 つずつ順に呼ばれます。`veil_ws_send(ws, VEIL_WS_TEXT | VEIL_WS_BINARY, data, len)`（コピーします。どのスレッドからでも）と
 `veil_ws_close(ws, code)` はフレームを積みます。OpenAPI には `x-veil-websocket` を含む操作の JSON を `veil_register_route_ex` に渡して載せます。
 
 例: [examples/api/rust-websocket/](../../../examples/api/rust-websocket/)（`/ws` のエコー、`split` を使う `/chat` のブロードキャスト、
@@ -549,12 +549,12 @@ async fn upload(mut form: Multipart) -> Result<Json<Value>, ApiError> {
 
 ## 応答の圧縮
 
-ハンドラの応答は、プロキシの応答と同じ `[route.compression]` の表（[compression-cache.md](compression-cache.md)）で圧縮する。
-HTTP/1.1・HTTP/2・HTTP/3、バッファの本文・ストリーミングの本文のどちらも対象（`compression` feature が必要。`full` には入り、
-`api` には入らない）。`[api] compression = true`（ビルダの `.compression(true)`、Python の `veil.run(compression=True)`、C の
+ハンドラの応答は、プロキシの応答と同じ `[route.compression]` の表（[compression-cache.md](compression-cache.md)）で圧縮します。
+HTTP/1.1・HTTP/2・HTTP/3、バッファの本文・ストリーミングの本文のどちらも対象です（`compression` feature が必要です。`full` には入り、
+`api` には入りません）。`[api] compression = true`（ビルダの `.compression(true)`、Python の `veil.run(compression=True)`、C の
 `veil_config_set(cfg, "api.compression", "true")`）にすると、自前の `[route.compression]` の無いハンドラのルートに JSON の API 向けの
-既定（gzip、次に br、256 バイト以上、`application/json`・`text/*`・`application/javascript`・`image/svg+xml`）が入る。
-応答ごとに圧縮するので gzip を先にしている。JSON では gzip 4 と brotli 4 の大きさがほぼ同じで、gzip の CPU が約 3 割少ない。
+既定（gzip、次に br、256 バイト以上、`application/json`・`text/*`・`application/javascript`・`image/svg+xml`）が入ります。
+応答ごとに圧縮するので gzip を先にしています。JSON では gzip 4 と brotli 4 の大きさがほぼ同じで、gzip の CPU が約 3 割少なくなります。
 
 ```toml
 [api]
@@ -572,19 +572,19 @@ preferred_encodings = ["br", "gzip"]
 brotli_level = 5
 ```
 
-- 方式は `Accept-Encoding` の q 値で選び、同じ q 値なら `preferred_encodings` の順（`q=0`・`*` も扱う）。`Accept-Encoding` が無い、
-  または受け付ける方式が無いときはそのまま送る。
-- 圧縮した応答には `Content-Encoding`・`Vary: Accept-Encoding` を付け、`Content-Length` を付け直す（強い `ETag` は弱い ETag にする）。
-  `HEAD` には本文無しで `GET` と同じヘッダを付ける。
+- 方式は `Accept-Encoding` の q 値で選び、同じ q 値なら `preferred_encodings` の順（`q=0`・`*` も扱います）。`Accept-Encoding` が無い、
+  または受け付ける方式が無いときはそのまま送ります。
+- 圧縮した応答には `Content-Encoding`・`Vary: Accept-Encoding` を付け、`Content-Length` を付け直します（強い `ETag` は弱い ETag にします）。
+  `HEAD` には本文無しで `GET` と同じヘッダを付けます。
 - 圧縮しないもの: `min_size` 未満の本文、`compressible_types` に無い（または `skip_types` にある）型、既に `Content-Encoding` がある応答、
   `Cache-Control: no-transform`、`Content-Range`、状態 1xx・204・206・304、プロトコルのアップグレード・WebSocket・gRPC。
-  ストリーミングの本文（`Response::stream`・Python のジェネレータ・C の `veil_response_stream`）は断片ごとに圧縮して毎回 flush する。
-  `text/event-stream` は `compressible_types` に書いたときだけ圧縮する。
+  ストリーミングの本文（`Response::stream`・Python のジェネレータ・C の `veil_response_stream`）は断片ごとに圧縮して毎回 flush します。
+  `text/event-stream` は `compressible_types` に書いたときだけ圧縮します。
 - 止め方: ルートは `#[veil::route(..., compress = false)]`・`App::route_compression(false)`、応答ごとは `Response::no_compression()`。
   Python は `@app.get(..., compress=False)`・`veil.Response(..., compress=False)`（`JSONResponse`・`StreamingResponse` も）、
   C は `VEIL_ROUTE_NO_COMPRESS`・`veil_response_no_compression(resp)`。
-- 圧縮しないルート・応答は確保を増やさない。エンコーダの作業領域はスレッドごとに使い回す。`[http3] compression*` のキーは
-  プロキシの HTTP/3 の応答だけに効く。
+- 圧縮しないルート・応答は確保を増やしません。エンコーダの作業領域はスレッドごとに使い回します。`[http3] compression*` のキーは
+  プロキシの HTTP/3 の応答だけに効きます。
 
 例: [examples/api/rust-showcase/](../../../examples/api/rust-showcase/) の `/dataset/{count}`・`/dataset-raw/{count}`・`/stream-big`、
 [examples/api/python-features/](../../../examples/api/python-features/) の `/data`・`/data-raw`・`/data-nc`・`/lines`、
@@ -749,7 +749,7 @@ veil のランタイム（current-thread または multi-thread）を起動し�
   `lookup_host`）、`sync`（mpsc・oneshot・watch・broadcast・`Mutex`・`RwLock`・`Semaphore`・`Notify`・`Barrier`・
   `OnceCell`・`SetOnce`）、`signal`、`fs`、`select!`/`join!`/`try_join!`/`pin!`、`runtime::{Runtime, Builder, Handle}`。
 - 非対応: `process`、ランタイムのメトリクス、タスクダンプ・トレースのフック、io_uring を使う `fs`、Windows の名前付きパイプ。
-  **Windows** の `net` は TCP・UDP・`lookup_host`（Unix ドメインソケットと `AsyncFd` は tokio と同じく unix だけ。
+  **Windows** の `net` は TCP・UDP・`lookup_host`（Unix ドメインソケットと `AsyncFd` は tokio と同じく unix だけです。
   `net::windows::named_pipe` は参照するクレートがビルドできるように型だけあり、パイプは開けません）、`signal` は `ctrl_c` と
   `signal::windows::{ctrl_c, ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown}`（`SetConsoleCtrlHandler`。受け手のいない
   イベントは次のハンドラ、たとえば veil 本体の Ctrl-C での停止へ回します）。
@@ -819,7 +819,7 @@ graphql::graphql(App::new(), "/graphql", schema).run()?;
 ```
 
 `POST` は JSON 本文（単発またはバッチ。`Content-Type: application/json` 以外は 415）、`GET` は `?query=...&variables=...`
-（問い合わせ・サブスクリプションだけ。mutation は 405）を受け、クエリの無い `GET` でブラウザ
+（問い合わせ・サブスクリプションだけです。mutation は 405）を受け、クエリの無い `GET` でブラウザ
 （`Accept: text/html`）なら GraphiQL を返します。クライアントが求めたときは `application/graphql-response+json`、
 それ以外は `application/json` で応答します。`Accept: text/event-stream` の要求はサブスクリプションを SSE
 （GraphQL over SSE の distinct connections モード）で返します（結果ごとに `event: next`、最後に `event: complete`）。
@@ -924,19 +924,19 @@ App::new()
 |------|------|
 | `Request<T>` | `get_ref()`・`into_inner()`・`metadata()` / `metadata_value(name)`（`content-type`・`te`・`grpc-timeout`・`grpc-encoding` を除く要求ヘッダ）・`deadline()`・`client_ip()` |
 | `Response<T>` | `with_metadata(name, value)`（応答ヘッダ）・`with_trailer(name, value)`（`grpc-status: 0` の後ろ） |
-| `Status` | `Status::new(Code::X, msg)` や `Status::not_found(msg)` 等。`with_metadata` はトレーラに足す。最初のメッセージより前のエラーは Trailers-Only 応答 |
-| エラーの詳細 | `Status::with_details(bytes)` が符号化済みの `google.rpc.Status`（`BadRequest`・`ErrorInfo` 等を入れたもの）を `grpc-status-details-bin` で送る。符号化は利用者の protobuf ライブラリで行う |
-| インターセプタ | `App::grpc_interceptor(prefix, \|req: &Request<()>\| -> Result<(), Status>)` が `prefix`（`"/"` や `"/pkg.Svc/"`）以下の gRPC のメソッドの前に、メタデータ・期限・クライアントのアドレス・`method()` を渡して呼ばれる。`Err` ならその状態で終える（認証・クォータ）。同じ前置きの gRPC 以外の要求は素通し |
+| `Status` | `Status::new(Code::X, msg)` や `Status::not_found(msg)` 等。`with_metadata` はトレーラに足します。最初のメッセージより前のエラーは Trailers-Only 応答 |
+| エラーの詳細 | `Status::with_details(bytes)` が符号化済みの `google.rpc.Status`（`BadRequest`・`ErrorInfo` 等を入れたもの）を `grpc-status-details-bin` で送ります。符号化は利用者の protobuf ライブラリで行います |
+| インターセプタ | `App::grpc_interceptor(prefix, \|req: &Request<()>\| -> Result<(), Status>)` が `prefix`（`"/"` や `"/pkg.Svc/"`）以下の gRPC のメソッドの前に、メタデータ・期限・クライアントのアドレス・`method()` を渡して呼ばれます。`Err` ならその状態で終えます（認証・クォータ）。同じ前置きの gRPC 以外の要求は素通し |
 | 送信の上限 | `[api] grpc_max_send_message_size`（既定 0 = 無制限）。超える応答メッセージは `RESOURCE_EXHAUSTED` で終える |
 | `Streaming<T>` | `Stream<Item = Result<T, Status>>` と `message().await` |
 | 期限 | `grpc-timeout` を veil のタイマーで強制し、ハンドラを取り消して `DEADLINE_EXCEEDED` で終える（ストリームはメッセージの間で確認） |
 | 取り消し | クライアントの RST_STREAM・切断でハンドラの Future と応答ストリームを drop する |
-| 圧縮 | `grpc-encoding: gzip`・`deflate` の要求を戻す（`compression` feature が必要。`full` に含まれる。無いビルドは `identity` だけを受け、他は `UNIMPLEMENTED`）。応答は `[api] grpc_response_compression`（1 回の呼び出しだけなら `Response::with_compression(Compression::Gzip)`）の方式をクライアントが `grpc-accept-encoding` で受けるとき、`grpc_response_compression_min_size` バイト以上のメッセージを圧縮する。それ以外は非圧縮 |
+| 圧縮 | `grpc-encoding: gzip`・`deflate` の要求を戻します（`compression` feature が必要で、`full` に含まれます。無いビルドは `identity` だけを受け、他は `UNIMPLEMENTED` です）。応答は `[api] grpc_response_compression`（1 回の呼び出しだけなら `Response::with_compression(Compression::Gzip)`）の方式をクライアントが `grpc-accept-encoding` で受けるとき、`grpc_response_compression_min_size` バイト以上のメッセージを圧縮します。それ以外は非圧縮です |
 | 上限 | 受信メッセージ 1 つあたり `[api] grpc_max_message_size`（既定 4MiB）。超えたら `RESOURCE_EXHAUSTED`。圧縮されたメッセージは解凍後の大きさに掛かり、超えた時点で解凍を打ち切る |
-| gRPC-Web | `application/grpc-web`・`application/grpc-web+proto` と base64 の `application/grpc-web-text(+proto)` を同じメソッドで受ける（HTTP/1.1・HTTP/2・HTTP/3）。トレーラは本文の最後の枠（フラグ `0x80`）で返すので、ブラウザ（grpc-web・Connect）から変換用のプロキシ無しで veil を直接呼べる。`OPTIONS` のプリフライトは `[api] grpc_web_cors_origins` で答える |
+| gRPC-Web | `application/grpc-web`・`application/grpc-web+proto` と base64 の `application/grpc-web-text(+proto)` を同じメソッドで受けます（HTTP/1.1・HTTP/2・HTTP/3）。トレーラは本文の最後の枠（フラグ `0x80`）で返すので、ブラウザ（grpc-web・Connect）から変換用のプロキシ無しで veil を直接呼べます。`OPTIONS` のプリフライトは `[api] grpc_web_cors_origins` で答えます |
 | エラー | `content-type` が `application/grpc*` 以外は 415、HTTP/1.1 の gRPC（gRPC-Web を除く）は `grpc-status: 13`、登録済みサービスの未定義メソッドと、どのルートにも当たらないパスへの gRPC は `UNIMPLEMENTED` |
-| ヘルスチェック | `App::grpc_health()` が `grpc.health.v1.Health`（`Check`・`Watch`）を登録する。サーバ全体（`""`）は `SERVING`、`veil::api::grpc::health::set_serving_status(service, status)` で変える。`Watch` は 1024 バイトより長いサービス名を `INVALID_ARGUMENT` で断り、アプリが置いていない名前は待つ相手が居なくなれば忘れる |
-| リフレクション | `App::grpc_reflection(&[hello::greeter_server::FILE_DESCRIPTOR_SET])` で `grpc.reflection.v1` と `v1alpha`（`ServerReflectionInfo`）を登録する。grpcurl・Postman・grpcui が `.proto` 無しでサービスの一覧と型を取得できる。`FILE_DESCRIPTOR_SET` は `veil-build` が生成する（コンパイルしたパッケージごとに渡す）。`list_services` は登録したすべての gRPC サービスを返す。組み込みのヘルスチェックとリフレクション自身の型は返さない |
+| ヘルスチェック | `App::grpc_health()` が `grpc.health.v1.Health`（`Check`・`Watch`）を登録します。サーバ全体（`""`）は `SERVING` で、`veil::api::grpc::health::set_serving_status(service, status)` で変えます。`Watch` は 1024 バイトより長いサービス名を `INVALID_ARGUMENT` で断り、アプリが置いていない名前は待つ相手が居なくなれば忘れます |
+| リフレクション | `App::grpc_reflection(&[hello::greeter_server::FILE_DESCRIPTOR_SET])` で `grpc.reflection.v1` と `v1alpha`（`ServerReflectionInfo`）を登録します。grpcurl・Postman・grpcui が `.proto` 無しでサービスの一覧と型を取得できます。`FILE_DESCRIPTOR_SET` は `veil-build` が生成します（コンパイルしたパッケージごとに渡します）。`list_services` は登録したすべての gRPC サービスを返します。組み込みのヘルスチェックとリフレクション自身の型は返しません |
 
 完全なサンプルは `examples/api/rust-grpc`（単項・3 種のストリーミング・期限・エラー・ヘルスチェック）で、
 `tests/api/library_e2e.sh grpc` が tonic のクライアントと HTTP/3 のクライアントで試験します。
@@ -1118,7 +1118,7 @@ Operation Object を JSON で渡すと説明が反映されます）。設定は
 
 - 応答のストリーミング: `veil_stream_t *s = veil_response_stream(resp)` はそれまでに設定したステータスとヘッダを送り、
   コールバックから戻った後も使えるハンドルを返します（別スレッドで書き続けてもかまいません）。`veil_stream_write`
-  （複製する。満杯なら待つ。切断後は `VEIL_ERR_CLOSED`）・`veil_stream_set_trailer`・`veil_stream_close`（必須。本文を終えて解放）。
+  （複製します。満杯なら待ちます。切断後は `VEIL_ERR_CLOSED`）・`veil_stream_set_trailer`・`veil_stream_close`（必須。本文を終えて解放）。
 - 要求本文: `veil_request_body_read(req, buf, cap)` で次の断片を読みます（0 で終わり）。ルートのフラグ
   `VEIL_ROUTE_STREAM_BODY` を付けると、本文が届く前にコールバックを呼び、届いた順に返します。
 - gRPC: `veil_register_grpc(cfg, "/pkg.Svc/Method", VEIL_GRPC_UNARY | ..._SERVER_STREAMING | ..._CLIENT_STREAMING | ..._BIDI, fn, ud)`。
@@ -1142,7 +1142,7 @@ Operation Object を JSON で渡すと説明が反映されます）。設定は
 
 **ミドルウェア・フック・アプリの補助。** 次も `libveil` にあります:
 
-- ヘッダ: `veil_response_add_header`（同じ名前のヘッダをもう 1 つ足す。2 個目の `Set-Cookie` など）、
+- ヘッダ: `veil_response_add_header`（同じ名前のヘッダをもう 1 つ足します。2 個目の `Set-Cookie` など）、
   `veil_request_header_count` / `veil_request_header_at` / `veil_request_header_next`（繰り返されたヘッダの全部の値）、
   `veil_request_version`（`VEIL_HTTP_1_1`・`VEIL_HTTP_2`・`VEIL_HTTP_3`）、`veil_request_is_tls`。
 - 要求ごとの値: `veil_request_set_local(req, key, ptr, free_fn)` / `veil_request_get_local(req, key)`（要求の終わりで解放）。
@@ -1154,7 +1154,7 @@ Operation Object を JSON で渡すと説明が反映されます）。設定は
 - ライフサイクル: `veil_config_on_startup`（リスナーを開く前。0 以外を返すと起動を止め、`veil_run` は `VEIL_ERR_RUNTIME` を返す）、`veil_config_on_worker_start`
   （`veil_worker_info_t`）、`veil_config_on_shutdown`（サーバが止まり、その要求のハンドラ用プールの仕事が終わった後。
   `[server] graceful_shutdown_timeout_secs`（最低 1 秒）を過ぎても仕事が残っていれば、解放する状態を使い続けられる
-  ように停止の関数は呼ばない）。
+  ように停止の関数は呼びません）。
 - `veil_config_cors(cfg, &veil_cors_t)`（プリフライトにも答える CORS）、`veil_config_serve_dir(cfg, prefix, dir,
   &veil_serve_options_t)`（veil のファイルサーバ）、`veil_grpc_reflection(cfg, data, len)`（`FileDescriptorSet` からの
   gRPC サーバリフレクション）。
@@ -1257,11 +1257,11 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   が効く）、Python は組み立て済みのメッセージだけを見ます。WebSocket のルートは `x-veil-websocket` 付きで OpenAPI に載ります（`receive=` /
   `send=` に pydantic のモデル、`validate=True` で型に合わなければ 1007）。`veil.Response.switching_protocols(protocol, factory)` で任意の
   プロトコルへアップグレードできます（`veil.Protocol` か `veil.AsyncProtocol`）。
-- **ストリーミング。** ジェネレータ・非同期ジェネレータを返す（`text/plain` で断片ごとに送る）か、
+- **ストリーミング。** ジェネレータ・非同期ジェネレータを返す（`text/plain` で断片ごとに送ります）か、
   `veil.StreamingResponse(iterable, media_type=..., trailers=[...])`、Server-Sent Events なら `veil.EventSourceResponse(iterable)`
   （要素は文字列・JSON にできる値・`{"event", "data", "id", "retry"}` の dict。CR・LF・CRLF のどれも `data:` の行の終わりに
-  なり、改行を含む `event`・`id` と負でない整数でない `retry` は `ValueError`。中継した文字列でフィールドやイベントを
-  差し込ませない）。`@veil.post(..., stream_body=True)` は本文が
+  なり、改行を含む `event`・`id` と負でない整数でない `retry` は `ValueError` になります。中継した文字列でフィールドやイベントを
+  差し込まれないようにしています）。`@veil.post(..., stream_body=True)` は本文が
   届く前にハンドラを呼び、`for chunk in request.stream()` で届いた順に読みます（`async def` でも使えます。断片ごとにプールの
   スレッドで待ちます）。
 - **gRPC** は `veil.grpc`（依存なし）: `@veil.grpc.unary_unary("/pkg.Svc/Method",
@@ -1300,7 +1300,7 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   ハンドシェイクを `Host` と同じホストか `mount(..., origins=[...])` からだけ受けます。
 - 設定: `veil.run(config_path=None, *, listen_cleartext, listen, tls_cert, tls_key, http3, listeners, threads, overrides={"server.threads": 4}, openapi=True)`。`VEIL_OVERRIDE_<n>` も通常どおり効きます。
 
-文書全体（入門・FastAPI からの移行の対応表・API 一覧）は <https://veil-api.readthedocs.io> にあります（英語が正。日本語版は gettext で作る。手順は crates/veil-python/docs/conf.py の冒頭）。
+文書全体（入門・FastAPI からの移行の対応表・API 一覧）は <https://veil-api.readthedocs.io> にあります（英語が正。日本語版は gettext で作ります。手順は crates/veil-python/docs/conf.py の冒頭）。
 詳細は [crates/veil-python/README.md](../../../crates/veil-python/README.md)、サンプルは
 [examples/api/python-hello/](../../../examples/api/python-hello/)・
 [examples/api/python-fastapi-like/](../../../examples/api/python-fastapi-like/)・
@@ -1403,7 +1403,7 @@ uvicorn のワーカーはプロセス、veil は 1 プロセスです。veil �
 約 10 分の 1 の 1 要求あたり CPU と約 4 分の 1 のメモリで処理します。HTTP の解析・ルーティング・応答の生成を Rust で行い、Python で
 動くのはハンドラ本体だけだからです（要求のオブジェクトは Rust 側にあり、ハンドラが読んだ属性だけが Python のオブジェクトになります）。
 Python を呼ぶスレッドはスレッド状態を要求ごとに作らずに持ち続け、`offload=True` のハンドラの
-スレッドは交代で動き（1 本が GIL を握ったまま要求を続けて処理し、もう 1 本が GIL を待ち、残りは眠る。全スレッドで GIL を奪い合わない）、
+スレッドは交代で動き（1 本が GIL を握ったまま要求を続けて処理し、もう 1 本が GIL を待ち、残りは眠ります。全スレッドで GIL を奪い合いません）、
 完了は 1 回の通知でネットワークのワーカーへ届きます。それでも Python のハンドラは GIL で直列化されるので、1 プロセスではコア数に
 比例して伸びません。`offload=True` は GIL を待つ間もイベントループを止めませんが、ハンドラのスレッドへの受け渡しが入ります。
 
