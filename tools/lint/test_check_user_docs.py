@@ -189,9 +189,12 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(self.hist("| a used |\n| to b |\n"), [])
 
     def test_japanese_false_positives(self):
-        for s in ["クエリより前に", "より前段のフィルタ", "より前に適用する", "32 バイトまでは読む"]:
+        for s in ["クエリより前に", "より前段のフィルタ", "より前に適用する", "32 バイトまでは読む",
+                  "`/api/` は `/` より前に書きます", "1MiB まではスロット単位", "以前の有効な設定で動作を継続します",
+                  "最初のメッセージより前のエラー"]:
             self.assertEqual(self.hist(s, "docs/guide/ja/x.md"), [], s)
-        for s in ["v0.8.0 より前は", "以前の版では", "従来は", "かつて"]:
+        for s in ["v0.8.0 より前は", "以前の版では", "従来は", "かつて", "これまでは", "以前の挙動", "0.12 より前は",
+                  "この変更より前は"]:
             self.assertEqual(len(self.hist(s, "docs/guide/ja/x.md")), 1, s)
 
     def test_allowlist_example_for_remaining_deprecation_note(self):
@@ -203,10 +206,10 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(self.hist(text, "docs/guide/other.md", allow)), 1)
 
     def test_default_allowlist_has_the_kept_notes(self):
-        rel = "docs/guide/routing.md"
-        self.assertEqual(cu.check_history("Deprecated since v0.11.0 and ignored.", rel), [])
-        rel = "docs/guide/protocols.md"
-        self.assertEqual(cu.check_history("options of older versions are deprecated and ignored", rel), [])
+        self.assertEqual(cu.check_history("Landlock works on earlier versions too.", "docs/guide/tls.md"), [])
+        rel = "docs/guide/ja/wasm.md"
+        self.assertEqual(cu.check_history("Rust 1.87 から wasm32 のターゲットは bulk memory が有効です。", rel), [])
+        self.assertEqual(len(cu.check_history("1.87 から有効です。", rel)), 1)
 
 
 EXAMPLE = """\

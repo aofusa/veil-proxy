@@ -44,9 +44,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: python3 tools/lint/test_check_messages.py
       - run: python3 tools/lint/check-messages.py
-      # F-343: 利用者向けの文書の検査。今は報告だけ（B-505・F-341・F-340 の後に厳しいモードへ切り替える）
+      # F-343: 利用者向けの文書の検査。チケット番号・リンクとアンカーの切れ・英日の対・開発の記録への参照・
+      # リポジトリへの絶対 URL は失敗にする（設定のキーの置き場所・経緯の言い回し・日本語の文体・英日の構成は報告だけ）
       - run: python3 tools/lint/test_check_user_docs.py
-      - run: python3 tools/lint/check-user-docs.py --report
+      - run: python3 tools/lint/check-user-docs.py
       # B-400: vendoring 版の勧告の照合が版の範囲を読み違えて該当を見逃さないこと
       - run: python3 tools/container_security/security/test_vendored_ghsa_audit.py
       # B-208: 公開の状態の判定（API の失敗を「無い」と見なさない）

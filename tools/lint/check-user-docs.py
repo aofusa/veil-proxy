@@ -70,12 +70,10 @@ ALLOW_5: list[tuple[str, str]] = []
 
 # 検査 8 の許可リスト: (ファイル or "*", 段落に含まれる部分文字列)。
 ALLOW_8: list[tuple[str, str]] = [
-    # 残す廃止の注記
-    ("docs/guide/routing.md", "Deprecated since v0.11.0 and ignored"),
-    ("docs/guide/protocols.md", "options of older versions are deprecated and ignored"),
-    # 経緯ではない一般の言い回し・カーネルの版
+    # 経緯ではない一般の言い回し・カーネルやツールチェーンの版
     ("*", "used to resolve"),
     ("docs/guide/tls.md", "works on earlier versions"),
+    ("docs/guide/ja/wasm.md", "Rust 1.87 から"),
 ]
 
 HIST_EN = re.compile(
@@ -83,9 +81,10 @@ HIST_EN = re.compile(
     r"\bas before [0-9]|\bversions? before\b|\bearlier versions?\b|\bolder versions?\b|\bno longer\b|\bused to ",
     re.I,
 )
+# 「より前に」（順序）・「1MiB までは」（範囲）・「以前の設定を維持」（リロードの失敗）は経緯ではないので見ない。
 HIST_JA = re.compile(
-    r"v?[0-9]+\.[0-9]+(?:\.[0-9]+)?\s*(?:より前|以前|まで|から)|以前の版|以前は|以前の|"
-    r"(?<!バイト)までは|(?<!クエリ)より前(?!段|に適用)|かつて|従来"
+    r"v?[0-9]+\.[0-9]+(?:\.[0-9]+)?\s*(?:より前|以前|まで|から)|以前の(?:版|挙動|動作|既定|実装|バイナリ)|以前は|"
+    r"(?:これ|今|以前)までは|より前(?:は|の版)|かつて|従来"
 )
 
 # 検査 6 の規則（誤検出を減らす）。
