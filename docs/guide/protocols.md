@@ -11,7 +11,7 @@ Supports HTTP/2 (RFC 7540) via TLS ALPN negotiation.
 | Feature | Effect |
 |---------|--------|
 | Stream Multiplexing | Parallel processing of multiple requests on a single connection |
-| HPACK Header Compression | Significantly reduces header overhead. Decode uses a **4-bit LUT state machine** (F-121; 256 states × 16 peeks, 16 KiB L1-resident packed table) instead of scanning the encode table per symbol — release microbench ~12× vs the prior linear decoder; EOS padding and B-21 invalid-input safety retained |
+| HPACK Header Compression | Significantly reduces header overhead. Decode uses a **4-bit LUT state machine** (256 states × 16 peeks, 16 KiB L1-resident packed table) instead of scanning the encode table per symbol; EOS padding is checked and invalid input never panics |
 | Flow Control | Stream and connection level control |
 
 Server push is not implemented: veil never sends `PUSH_PROMISE` and advertises `SETTINGS_ENABLE_PUSH = 0`
@@ -194,10 +194,10 @@ Supports HTTP/3 (RFC 9114) based on QUIC/UDP. Uses Cloudflare's [quiche](https:/
 | NAT rebinding | A connection follows a change of the client's port. It does not move to another client IP: veil sends `disable_active_migration` and drops packets from an IP other than the one that completed the handshake, so IP-based checks (`blocked_ips`, `allowed_ips`, `source_ip`, rate limits, `X-Forwarded-For`) always see the address actually sending the requests. A client that changes networks opens a new connection |
 | GSO/GRO Optimization | High-performance UDP processing (UDP_SEGMENT / UDP_GRO) |
 | Congestion control / pacing | Configurable via `[http3]` (`cc_algorithm`, `pacing`, `hystart`, …); default cubic + pacing |
-| TLS settings | `[tls] cipher_suites` (its TLS 1.3 names), `session_resumption` and `tls13_tickets` apply to HTTP/3; the session ticket key is shared by all HTTP/3 workers (F-314; see [TLS](tls.md#cipher-suites-and-http3)) |
-| Client certificates | `[tls] client_auth` applies to HTTP/3 too: the certificate is checked with the same rules as TCP right after the handshake, before any request is read (F-312; see [TLS](tls.md#requiring-client-certificates)) |
+| TLS settings | `[tls] cipher_suites` (its TLS 1.3 names), `session_resumption` and `tls13_tickets` apply to HTTP/3; the session ticket key is shared by all HTTP/3 workers (see [TLS](tls.md#cipher-suites-and-http3)) |
+| Client certificates | `[tls] client_auth` applies to HTTP/3 too: the certificate is checked with the same rules as TCP right after the handshake, before any request is read (see [TLS](tls.md#requiring-client-certificates)) |
 | Optimistic ACK detection | Skips a packet number whenever the congestion window has doubled since the last check and closes the connection if the client acknowledges it (`[http3] skip_packet_numbers`, default `"on_growth"`) |
-| io_uring pipelined UDP I/O | Receive/send hot path uses pipelined `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG` (batch via `mmsg_batch_size`, default 64); no libc `recvmmsg`/`sendmmsg` on the hot path (F-130) |
+| io_uring pipelined UDP I/O | Receive/send hot path uses pipelined `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG` (batch via `mmsg_batch_size`, default 64); no libc `recvmmsg`/`sendmmsg` on the hot path |
 
 ### Streaming and Upstream Connections
 
@@ -285,8 +285,8 @@ initial_max_streams_uni = 100
 #     default backend: one IORING_OP_RECVMSG waiting on the empty socket plus up to
 #     `mmsg_batch_size` - 1 non-blocking ones draining queued datagrams for receive,
 #     and multiple IORING_OP_SENDMSG SQEs per io_uring_enter for send
-#     (F-130; batch size = mmsg_batch_size, default 64). Falls back to a single
-#     recvmmsg(2)/sendmmsg(2) syscall per sweep (F-115) on reactor builds or when
+#     (batch size = mmsg_batch_size, default 64). Falls back to a single
+#     recvmmsg(2)/sendmmsg(2) syscall per sweep on reactor builds or when
 #     the io_uring pipeline is disabled (VEIL_H3_MULTISHOT=0).
 #     Container deployments need recvmmsg/sendmmsg in the seccomp allowlist for
 #     this fallback path and for DNS resolution
@@ -304,7 +304,7 @@ initial_max_streams_uni = 100
 # Default: true
 gso_gro_enabled = true
 
-# Alt-Svc (HTTP/3 advertisement on HTTP/1.1 and HTTP/2 responses; F-94)
+# Alt-Svc (HTTP/3 advertisement on HTTP/1.1 and HTTP/2 responses)
 # All Alt-Svc keys live under [http3]. Effective only when [http3] enabled = true.
 alt_svc_enabled = true          # default: true; set false to suppress advertising
 # alt_svc = "h3=\":443\"; ma=86400"  # optional full override (auto from listen port if omitted)
@@ -371,7 +371,7 @@ enable_connect_protocol = true   # advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (R
    (through a userspace buffer; idle tunnels cost no CPU)
 5. Continue until either connection closes, the idle limit (`websocket_idle_timeout_secs`) passes, or graceful shutdown starts
 
-The `websocket_poll_*` options of older versions are deprecated and ignored. See
+The `websocket_poll_*` options are deprecated and ignored. See
 "[WebSocket Configuration](routing.md#websocket-configuration)" for the details.
 
 ### Configuration Examples

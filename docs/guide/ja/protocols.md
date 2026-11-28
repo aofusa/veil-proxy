@@ -11,7 +11,7 @@ HTTP/2（RFC 7540）をTLS ALPNネゴシエーションによりサポートし�
 | 項目 | 効果 |
 |------|------|
 | ストリーム多重化 | 単一接続で複数リクエストを並列処理 |
-| HPACKヘッダー圧縮 | ヘッダーオーバーヘッドを大幅削減。デコードは符号化表の線形探索ではなく **4-bit LUT 状態機械**（F-121: 256 状態 × 16 peek、16 KiB・L1 常駐のパック表）。release マイクロベンチで旧線形デコーダ比約 12 倍。EOS パディング検査と B-21（不正入力で panic しない）は維持 |
+| HPACKヘッダー圧縮 | ヘッダーオーバーヘッドを大幅削減。デコードは符号化表の線形探索ではなく **4-bit LUT 状態機械**（256 状態 × 16 peek、16 KiB・L1 常駐のパック表）。EOS パディングを検査し、不正な入力でも panic しません |
 | フロー制御 | ストリーム・コネクションレベルの制御 |
 
 サーバープッシュは実装していません（`PUSH_PROMISE` を送らず、`SETTINGS_ENABLE_PUSH` は 0 を広告します。主要なブラウザも
@@ -187,10 +187,10 @@ HTTP/3（RFC 9114）をQUIC/UDPベースでサポートします。Cloudflare製
 | NAT の付け替え | クライアントのポートが変わっても接続を続ける。別の IP へは移らない（`disable_active_migration` を送り、ハンドシェイクした IP 以外から届いたパケットは捨てる。IP で見る検査（`blocked_ips`・`allowed_ips`・`source_ip`・レート制限・`X-Forwarded-For`）は常に要求を送っているアドレスを見る）。ネットワークを替えたクライアントは新しい接続を開く |
 | GSO/GRO最適化 | 高パフォーマンスUDP処理（UDP_SEGMENT / UDP_GRO） |
 | 輻輳制御・ペーシング | `[http3]`（`cc_algorithm`・`pacing`・`hystart` 等）で設定。既定は cubic + ペーシング |
-| TLS の設定 | `[tls] cipher_suites`（その TLS 1.3 の名前）・`session_resumption`・`tls13_tickets` は HTTP/3 にも効く。セッションチケットの鍵は全部の HTTP/3 のワーカーで共有する（F-314。[TLS](tls.md#暗号スイートと-http3) 参照） |
-| クライアント証明書 | `[tls] client_auth` は HTTP/3 にも効く。ハンドシェイクの直後、要求を読む前に TCP と同じ規則で確かめる（F-312。[TLS](tls.md#クライアント証明書を要求する) 参照） |
+| TLS の設定 | `[tls] cipher_suites`（その TLS 1.3 の名前）・`session_resumption`・`tls13_tickets` は HTTP/3 にも効く。セッションチケットの鍵は全部の HTTP/3 のワーカーで共有する（[TLS](tls.md#暗号スイートと-http3) 参照） |
+| クライアント証明書 | `[tls] client_auth` は HTTP/3 にも効く。ハンドシェイクの直後、要求を読む前に TCP と同じ規則で確かめる（[TLS](tls.md#クライアント証明書を要求する) 参照） |
 | 楽観的 ACK の検出 | 輻輳窓が前回確かめた窓の 2 倍になるたびにパケット番号を 1 つ飛ばし、クライアントがその番号を ACK したら接続を閉じる（`[http3] skip_packet_numbers`、既定 `"on_growth"`） |
-| io_uring のパイプライン化した UDP I/O | 受信・送信のホットパスはパイプライン化した `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG`（バッチ幅は `mmsg_batch_size`、既定 64）。ホットパスで libc の `recvmmsg`/`sendmmsg` を使わない（F-130） |
+| io_uring のパイプライン化した UDP I/O | 受信・送信のホットパスはパイプライン化した `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG`（バッチ幅は `mmsg_batch_size`、既定 64）。ホットパスで libc の `recvmmsg`/`sendmmsg` を使わない |
 
 ### ストリーミングと上流の接続
 
@@ -274,9 +274,9 @@ initial_max_streams_uni = 100
 #     送受信する。既定のバックエンドでは io_uring の op をパイプライン化し、受信は空のソケットで待つ
 #     IORING_OP_RECVMSG 1 本と、溜まったデータグラムを掻き出す非ブロッキングの RECVMSG 最大
 #     `mmsg_batch_size` - 1 本、送信は 1 回の io_uring_enter に複数の IORING_OP_SENDMSG を積む
-#     （F-130。バッチ幅 = mmsg_batch_size、既定 64）。reactor ビルドと io_uring のパイプラインを
+#     （バッチ幅 = mmsg_batch_size、既定 64）。reactor ビルドと io_uring のパイプラインを
 #     無効にしたとき（VEIL_H3_MULTISHOT=0）は、1 スイープあたり 1 回の recvmmsg(2)/sendmmsg(2) に
-#     まとめる（F-115）。コンテナ実行時は、このフォールバックと DNS の解決のために seccomp 許可リストに
+#     まとめる。コンテナ実行時は、このフォールバックと DNS の解決のために seccomp 許可リストに
 #     recvmmsg/sendmmsg が必要（docker/assets/security/seccomp.json は対応済み）。
 #   - 受け手が GRO で受けるとき（Linux のクライアント等）は受け手の CPU も下がる。
 #
@@ -289,7 +289,7 @@ initial_max_streams_uni = 100
 # デフォルト: true
 gso_gro_enabled = true
 
-# Alt-Svc（HTTP/1.1・HTTP/2 応答での HTTP/3 広告、F-94）
+# Alt-Svc（HTTP/1.1・HTTP/2 応答での HTTP/3 広告）
 # 関連キーはすべて [http3] に集約。[http3] enabled = true のときのみ有効。
 alt_svc_enabled = true          # 既定: true。false で広告を抑制
 # alt_svc = "h3=\":443\"; ma=86400"  # 任意の全文上書き（未指定時は listen ポートから自動生成）
@@ -339,7 +339,7 @@ enable_connect_protocol = true   # SETTINGS_ENABLE_CONNECT_PROTOCOL を広告す
 - トンネルのストリームには `stream_idle_timeout_secs`・要求本文のタイムアウトを適用しません（そもそもアイドルになるため）。
   ルートの `websocket_idle_timeout_secs` を使ってください。トンネルは接続の `max_concurrent_streams` に数えます。
 - `Proxy` のルートで `:protocol` が `websocket` 以外なら 501、`Proxy` 以外のルート（ライブラリのハンドラを除く）は 400 です。
-  `:protocol` の無い素の `CONNECT` は従来どおり 405 で断ります。
+  `:protocol` の無い素の `CONNECT` は 405 で断ります。
 - `:protocol` は `CONNECT` にだけ、かつ設定を広告しているときだけ受け付けます。それ以外はストリーム（HTTP/2）・要求（HTTP/3）を
   不正として拒否します。
 
@@ -352,7 +352,7 @@ enable_connect_protocol = true   # SETTINGS_ENABLE_CONNECT_PROTOCOL を広告す
    アイドルのトンネルは CPU を使わない）
 5. どちらかの接続が閉じる・アイドルの上限（`websocket_idle_timeout_secs`）を過ぎる・graceful shutdown が始まるまで継続
 
-以前の版の `websocket_poll_*` は廃止し、無視します。詳細は「[WebSocket設定](routing.md#websocket設定)」を参照してください。
+`websocket_poll_*` は廃止済みで、無視します。詳細は「[WebSocket設定](routing.md#websocket設定)」を参照してください。
 
 ### 設定例
 

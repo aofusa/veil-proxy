@@ -34,7 +34,7 @@ token_file = "/etc/veil/vds/token"
 |-----|---------|-------------|
 | `enabled` | `false` | start the VDS client thread |
 | `server` | `""` | control plane base URL: `http://host:port[/base]` or `https://...` (required when enabled, unless `servers` is set) |
-| `servers` | `[]` | several control planes for redundancy (F-211). Takes precedence over `server`. When a connection or stream fails veil tries the next one right away; after a full round it waits with the retry backoff |
+| `servers` | `[]` | several control planes for redundancy. Takes precedence over `server`. When a connection or stream fails veil tries the next one right away; after a full round it waits with the retry backoff |
 | `transport` | `"grpc"` | `"grpc"`: bidirectional stream (h2c or TLS with ALPN h2); `"rest"`: long polling of `{server}/v1/discovery` |
 | `keepalive_secs` | `30` | TCP keepalive of the gRPC connection (`0` = off) |
 | `node_id` | `""` | identity sent to the control plane; empty = the host name |
@@ -47,7 +47,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | maximum retry delay |
 | `max_response_bytes` | `16777216` | reject responses (gRPC: messages) larger than this (16 MiB) |
 | `max_resources` | `10000` | reject snapshots with more resources than this |
-| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. Useful for a Kubernetes sidecar that must not serve stale routes (F-211) |
+| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. Useful for a Kubernetes sidecar that must not serve stale routes |
 
 Because VDS is just configuration, it also accepts `VEIL_OVERRIDE_<n>` and `--override`
 (see [Running](running.md#configuration-override-via-environment-variables-veil_override_n)), for example
@@ -55,7 +55,7 @@ Because VDS is just configuration, it also accepts `VEIL_OVERRIDE_<n>` and `--ov
 
 ## Status: metrics and admin API
 
-The state of the client (F-211) is exported to Prometheus (`[prometheus] enabled = true`) when VDS is enabled:
+The state of the client is exported to Prometheus (`[prometheus] enabled = true`) when VDS is enabled:
 
 | Metric | Type | Meaning |
 |--------|------|---------|

@@ -32,7 +32,7 @@ token_file = "/etc/veil/vds/token"
 |------|--------|------|
 | `enabled` | `false` | VDS クライアントのスレッドを起動する |
 | `server` | `""` | 制御プレーンのベース URL: `http://host:port[/base]` または `https://...`（有効時は必須。`servers` を指定したときは不要） |
-| `servers` | `[]` | 冗長化のための複数の制御プレーン（F-211）。`server` より優先。接続・ストリームが失敗したらすぐ次を試し、全部を 1 周したら再試行のバックオフで待つ |
+| `servers` | `[]` | 冗長化のための複数の制御プレーン。`server` より優先。接続・ストリームが失敗したらすぐ次を試し、全部を 1 周したら再試行のバックオフで待つ |
 | `transport` | `"grpc"` | `"grpc"`: 双方向ストリーム（h2c または TLS + ALPN h2）、`"rest"`: `{server}/v1/discovery` のロングポーリング |
 | `keepalive_secs` | `30` | gRPC の接続の TCP キープアライブ（`0` で無効） |
 | `node_id` | `""` | 制御プレーンへ送るノード ID。空ならホスト名 |
@@ -45,14 +45,14 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | 再試行待ちの上限 |
 | `max_response_bytes` | `16777216` | これを超える応答（gRPC はメッセージ）は拒否する（16 MiB） |
 | `max_resources` | `10000` | これを超える数のリソースを持つスナップショットは拒否する |
-| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始する。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け（F-211） |
+| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始する。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
 
 VDS も設定の一部なので、`VEIL_OVERRIDE_<n>` と `--override` が使えます
 （[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）。例: `VEIL_OVERRIDE_1='vds.server = "http://cp:18000"'`。
 
 ## 状態: メトリクスと管理 API
 
-VDS が有効なとき、クライアントの状態（F-211）を Prometheus（`[prometheus] enabled = true`）に出します。
+VDS が有効なとき、クライアントの状態を Prometheus（`[prometheus] enabled = true`）に出します。
 
 | メトリクス | 種類 | 意味 |
 |-----------|------|------|
