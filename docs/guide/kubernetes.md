@@ -39,7 +39,7 @@ restarts the pods (a checksum annotation). The chart is signed with cosign (keyl
 | `autoscaling` / `podDisruptionBudget` / `networkPolicy` | off | |
 
 Every value is described in [deploy/helm/veil/values.yaml](../../deploy/helm/veil/values.yaml). The Service has no
-`appProtocol` (see the mesh notes below). The chart is tested on kind with `tools/release/helm-kind-test.sh`.
+`appProtocol` (see the mesh notes below). The chart is tested on kind with `tools/release/helm-kind-test.sh` ([Testing](testing.md#feature-specific-end-to-end-scripts)).
 
 ## Image
 
@@ -95,12 +95,8 @@ tools/k8s/kind-e2e.sh musl all     # plain, Istio, Linkerd
 tools/k8s/kind-e2e.sh glibc all
 ```
 
-The script creates a kind cluster, loads the image, installs the mesh, deploys the overlay and checks:
-connectivity (HTTP/1.1 and h2c), mTLS evidence (Istio XFCC SPIFFE ID / Linkerd `l5d-client-id`), rejection of
-a client outside the mesh (Istio STRICT), veil's TLS from the Secret and its hot reload on Secret update,
-`VEIL_OVERRIDE_<n>`, a route added through VDS (gRPC stream through the mesh, reconnect after the control plane restarts), and graceful shutdown after SIGTERM. It needs docker, kind,
-kubectl, istioctl, linkerd and openssl. With snap-packaged docker the script keeps temporary files under
-`target/tmp` (snap docker cannot read `/tmp`).
+It needs docker, kind, kubectl, istioctl, linkerd and openssl. What it checks and the other `tools/k8s/` scripts are in
+[Testing](testing.md#feature-specific-end-to-end-scripts).
 
 ## veil as the mesh proxy
 

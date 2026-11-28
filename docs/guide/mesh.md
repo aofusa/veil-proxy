@@ -187,21 +187,6 @@ rounds, 4-core node, proxy concurrency 2):
 
 ## Tests
 
-```bash
-tools/k8s/mesh-e2e.sh    <stock|veil|mixed> <smoke|tasks|gateway|telemetry|wasm|ambient|observe|chaos|all>   # Istio
-tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|all>                                  # Linkerd
-tools/k8s/mesh-bench.sh  [rounds] [duration]                                     # Istio sidecar benchmark
-tools/k8s/linkerd-bench.sh [rounds] [duration]                                   # Linkerd sidecar benchmark
-tools/k8s/mesh-gateway-conformance.sh <stock|veil>                               # Gateway API conformance (GATEWAY-HTTP)
-tools/k8s/mesh-fixtures.sh                                                       # capture istiod's xDS into tests/fixtures/istio/<version>/
-tools/k8s/mesh-syscalls.sh [image] [connections]                                 # syscalls per intercepted connection (strace)
-cargo test --test mesh_istio_fixtures --features mesh-istio                      # translate the captured xDS (no NACK, key settings)
-```
-
-`observe` runs bookinfo with Prometheus, Kiali, Grafana and Jaeger (Istio's samples/addons) and checks the Kiali
-graph (every edge with the mTLS lock), the Istio dashboards' panel queries, a trace across all four services,
-`istioctl analyze`, Pod start-up time and SIGTERM draining. `chaos` restarts and stops istiod under load, deletes
-destination Pods and kills the proxy process.
-
-`stock` runs the same checks with the stock proxies (to validate the script), `mixed` makes some workloads veil and
-the rest stock so traffic crosses both ways. They need kind, kubectl, istioctl and linkerd.
+The end-to-end scripts under `tools/k8s/` (Istio and Linkerd suites with `stock`, `veil` and `mixed` modes, the benchmarks,
+Gateway API conformance, captured-xDS fixtures) and how to run them are in [Testing](testing.md#feature-specific-end-to-end-scripts).
+They need kind, kubectl, istioctl and linkerd.

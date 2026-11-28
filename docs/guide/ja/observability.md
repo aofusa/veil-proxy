@@ -113,8 +113,8 @@ Proxy-Wasm、VDS のパネルがあります。変数は `datasource`・`job`・
 - **Kubernetes:** Helm chart が Grafana の sidecar 向けの ConfigMap として作ります
   （`--set grafanaDashboard.enabled=true`、[kubernetes.md](kubernetes.md)）。
 
-JSON は `tools/grafana/gen_dashboard.py` で作ります。`tools/grafana/test-dashboard.sh` は compose の例を立ち上げ、全パネルの式が
-結果を返すことを確かめます（メトリクスの名前を変えると試験が落ちます）。
+JSON は `tools/grafana/gen_dashboard.py` で作ります。作り直す手順と、全パネルの式が結果を返すことの確かめ方は
+[テスト](testing.md#機能別の-e2e-スクリプト)にあります。
 
 単独の式の例:
 
@@ -355,6 +355,4 @@ veil をメッシュのプロキシとして動かすとき（[mesh.md](mesh.md)
 | Istio | `istio_requests_total`・`istio_request_duration_milliseconds`・`istio_request_bytes`・`istio_response_bytes`・`istio_tcp_*`（Istio のラベル。peer metadata の交換、`connection_security_policy`）を pilot-agent が `:15020/stats/prometheus` にまとめる。Telemetry API の Envoy 書式のアクセスログ。Zipkin / B3 のスパン | Prometheus、Kiali（mTLS の鍵マーク付きのグラフ）、Grafana の Istio のダッシュボード、Jaeger |
 | Linkerd | 管理ポート 4191 の `request_total`・`response_total`・`response_latency_ms`・`tcp_*`・`control_identity_cert_expiration_timestamp_seconds`、4190 の tap | `linkerd viz stat / edges / top / tap`、Prometheus |
 
-ラベルは要求ごとではなく接続ごと（相手の ID と metadata）に決める。Istio 側は `tools/k8s/mesh-e2e.sh <mode> observe`
-が bookinfo で確かめ（Kiali のグラフ・Grafana のパネルの式・Jaeger のトレース）、Linkerd 側は
-`tools/k8s/linkerd-e2e.sh <mode> viz` が emojivoto と booksapp で確かめる。
+ラベルは要求ごとではなく接続ごと（相手の ID と metadata）に決める。

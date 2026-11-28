@@ -55,7 +55,8 @@ recv/send/accept/timer Future をランダムに Drop する `runtime_cancellati
   QUIC 対応 h2load（`docker build -t local/h2load-h3:latest tools/perf/h2load-http3`。未ビルド時は
   スキップ）、gRPC/WebSocket は `moul/grpcbin` / `jmalloc/echo-server` を上流に `grafana/k6` で計測する。
   結果は [docs/perf/README.md](../../perf/README.md) を参照してください。ローカルで計測した出力は
-  `tools/perf/results/results_raw.tsv` に書かれます。
+  `tools/perf/results/results_raw.tsv` に書かれます（詳細は [`tools/perf/README.md`](../../../tools/perf/README.md)）。
+  自分の環境を測るには [ベンチマーク](performance.md#ベンチマーク) を参照してください。
   なお HTTP/3 の mmsg バッチングは Docker seccomp 許可リストに `recvmmsg`/`sendmmsg` が必要
   （`docker/assets/security/seccomp.json` は対応済み）。
 
@@ -98,6 +99,21 @@ cargo test --test e2e_tests --features full -- --test-threads=1
 ./tests/e2e_setup.sh clean
 ```
 
+**コンテナモード** — 同じ E2E のスイート・設定・トポロジーを、プロキシだけ **veil のコンテナイメージ**から起動して回します
+（配布するイメージの検証）。`container`（と、任意で `glibc` / `musl`。既定は `glibc`）を渡します。バックエンドはホストで動き、
+`--network host` でポートと設定は同じです。`container` を付けなければ従来のホストのバイナリで回します。
+
+```bash
+# veil:glibc（既定のイメージ）でのコンテナ E2E
+./tests/e2e_setup.sh test container
+
+# veil:musl でのコンテナ E2E
+./tests/e2e_setup.sh test container musl
+```
+
+> コンテナイメージは先に full features でビルドしておく必要があります
+> （`docker build -f docker/Dockerfile.glibc -t veil:glibc --build-arg CARGO_FEATURES='full' .`）。
+
 #### ベンチマーク
 
 ```bash
@@ -134,15 +150,22 @@ cargo bench --bench wasm --features wasm
 | 対象 | コマンド | 内容 |
 |------|---------|------|
 | プロセス単位の挙動 | `cargo test --test standalone_e2e --features full` | `VEIL_OVERRIDE_<n>`（SIGHUP・CLI 優先含む）、Kubernetes Secret 形式の証明書差し替え、平文専用サーバと `allow_http` / `allow_h2c` / `enable_secure_redirect`（`listen_cleartext`）、削除されたキーのエラー、リスナーの検証規則、参照制御プレーンを使った VDS |
-| API ライブラリ | `tests/api/library_e2e.sh [rust\|grpc\|c\|python\|nonregression\|all]` | Rust の総合例（マクロ・検証・OpenAPI・tower 層・GraphQL・L4 ハンドラ・config.toml 無しの既定）、gRPC の相互運用（Linux は io_uring と epoll）、C（共有・静的）、Python、`full` バイナリにライブラリのコードが無いこと。Linux・macOS・BSD・Windows（Git Bash）で動く（[対応プラットフォーム](library.md#対応プラットフォーム)） |
+| API ライブラリ | `tests/api/library_e2e.sh [rust\|grpc\|upgrade\|websocket\|c\|c-kit\|python\|nonregression\|all]`（既定 `all`） | Rust のショーケース、C のサンプル（動的・静的）、Python のサンプルをビルド・起動し、curl で叩く（ルーティング・検証・OpenAPI・tower 層・L4 エコー・ストリーミング・HTTP/1.1 と h2c・config.toml 無しの既定、`examples/api/rust-graphql` で GraphQL と SSE のサブスクリプション）。`grpc`: `examples/api/rust-grpc` に対する gRPC の相互運用（Linux は io_uring と epoll の両方のビルド）。`websocket`: ハンドシェイク・エコー・断片化・まとめ送り・プロトコル違反・2,000 接続（`WS_E2E_CONNS=16384` で増やせる）・繋ぎ直しの繰り返し・graceful shutdown の 1001、平文・TLS・kTLS。docker と `crossbario/autobahn-testsuite` があれば Autobahn TestSuite の fuzzingclient も。`upgrade`: ハンドラの HTTP/1.1 のアップグレード（`examples/api/rust-websocket`。h2c・HTTP/2 の同じ要求は 400）。`c-kit`: C の helpers kit（`examples/api/c-kit`）。`python`: `examples/api/python-websocket` に同じ WebSocket の試験と Autobahn の 1.*〜7.*、`await asyncio.sleep(1)` の要求 2,000 本の同時実行（`PY_E2E_SLEEPERS` で増やせる）・lifespan・アップグレード。`nonregression`: `full` バイナリにライブラリのコードが無いこと。Linux・macOS・FreeBSD・OpenBSD・NetBSD・Windows（Git Bash）で動き、OS の `full*` feature を選ぶ。cargo・C コンパイラと make（BSD は GNU make、Windows は MSVC）・HTTP/2 対応の curl・openssl・protoc（gRPC 用）・python3 が要る（python3 の名前が違うときは `PY3` で指定。Windows では `PY3=python`）。[対応プラットフォーム](library.md#対応プラットフォーム)も参照。単体テスト: `cargo test --lib --features full,api`、`cargo test -p veil-capi-core -p veil-capi-helpers`、Python は `tests/test_binding.py` と `tests/test_aio.py` |
 | ACME | `tests/acme/pebble_e2e.sh` | Pebble から HTTP-01 で発行してホットリロード（docker が必要） |
 | コンテナ | `examples/container/e2e.sh` | Docker secrets・環境変数の上書き・証明書の差し替え・graceful stop（ビルド済みイメージが必要） |
-| Kubernetes | `tools/k8s/kind-e2e.sh <musl\|glibc> <plain\|istio\|linkerd\|all>` | kind 上の Istio / Linkerd メッシュ内のサイドカー（[kubernetes.md](kubernetes.md)） |
-| サービスメッシュ（Istio） | `tools/k8s/mesh-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|gateway\|telemetry\|wasm\|ambient\|observe\|chaos\|all>` | Envoy の代わりの veil: サイドカー・ゲートウェイ・waypoint・bookinfo と Kiali / Grafana / Jaeger・カオス（[mesh.md](mesh.md)） |
-| サービスメッシュ（Linkerd） | `tools/k8s/linkerd-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|ops\|certs\|viz\|all>` | linkerd2-proxy の代わりの veil（[mesh.md](mesh.md)） |
+| Kubernetes | `tools/k8s/kind-e2e.sh <musl\|glibc> <plain\|istio\|linkerd\|all>` | kind 上の Istio / Linkerd メッシュ内のサイドカー（[kubernetes.md](kubernetes.md)）。kind のクラスタを作り、イメージを読み込み、メッシュを導入して overlay をデプロイし、疎通（HTTP/1.1・h2c）、mTLS の証拠（Istio の XFCC の SPIFFE ID・Linkerd の `l5d-client-id`）、メッシュ外クライアントの拒否（Istio STRICT）、Secret の証明書での TLS と Secret 更新での差し替え、`VEIL_OVERRIDE_<n>`、VDS でのルート追加（メッシュ越しの gRPC ストリーム、制御プレーン再起動後の再接続）、SIGTERM 後の graceful shutdown を確かめる。docker・kind・kubectl・istioctl・linkerd・openssl が要る。snap 版 docker は `/tmp` を読めないため、一時ファイルは `target/tmp` に置く |
+| Helm chart | `tools/release/helm-kind-test.sh <veil-image>`（例: `ghcr.io/aofusa/veil:musl-v<版>`） | kind に `deploy/helm/veil` を入れて試験する。既定の values（`helm test`、port-forward で `/` と h2c が 200、アクセスログ、Pod の `securityContext`）、TLS・HTTP/3・metrics・ServiceMonitor・ダッシュボードの values への upgrade（Pod が入れ替わり、HTTPS と `/__metrics` が返る）、自分の設定（`--set-file config`）への upgrade |
+| Grafana のダッシュボード | `tools/grafana/test-dashboard.sh [veil-image]`、`python3 tools/grafana/gen_dashboard.py [--check]` | 台本は `gen_dashboard.py --check` を回し、`examples/grafana` の compose の例を起動し（docker が要る）、負荷を掛けて全パネルの式を Prometheus に問い合わせる。有効な機能のパネルは結果が空でないこと（メトリクスやラベルの名前を変えると落ちる）。`examples/grafana/veil-overview.json`（と `deploy/helm/veil/dashboards/` の写し）は `gen_dashboard.py` が作る。JSON を直さず、生成側を直して作り直す |
+| サービスメッシュ（Istio） | `tools/k8s/mesh-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|gateway\|telemetry\|wasm\|ambient\|observe\|chaos\|all>` | Envoy の代わりの veil: サイドカー・ゲートウェイ・waypoint・bookinfo と Kiali / Grafana / Jaeger・カオス（[mesh.md](mesh.md)）。`observe` は bookinfo を Prometheus・Kiali・Grafana・Jaeger（Istio の samples/addons）と動かし、Kiali のグラフ（全部の辺に mTLS の鍵マーク）、Istio のダッシュボードのパネルの式、4 つのサービスにまたがるトレース、`istioctl analyze`、Pod の起動時間、SIGTERM の排出を確かめる。`chaos` は負荷を掛けたまま istiod を再起動・停止し、宛先の Pod を消し、プロキシのプロセスを殺す |
+| サービスメッシュ（Linkerd） | `tools/k8s/linkerd-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|ops\|certs\|viz\|all>` | linkerd2-proxy の代わりの veil（[mesh.md](mesh.md)）。`viz` は emojivoto と booksapp で `linkerd viz` を確かめる |
 | Gateway API の conformance | `tools/k8s/mesh-gateway-conformance.sh <stock\|veil>` | Istio の GatewayClass で GATEWAY-HTTP（コアと Istio が対応する拡張機能） |
 | istiod の xDS のフィクスチャ | `cargo test --test mesh_istio_fixtures --features mesh-istio` | `tools/k8s/mesh-fixtures.sh` で保存した xDS の変換（NACK が無い・主な設定） |
-| サービスメッシュの性能 | `tools/k8s/mesh-bench.sh [rounds] [duration]` | fortio で veil と Envoy のサイドカーを比べる（[mesh.md](mesh.md)） |
+| サービスメッシュの性能 | `tools/k8s/mesh-bench.sh [rounds] [duration]`、`tools/k8s/linkerd-bench.sh [rounds] [duration]` | fortio で veil と Envoy（Istio）・linkerd2-proxy（Linkerd）のサイドカーを比べる。クライアントとサーバの両側のプロキシ、交互のラウンド（[mesh.md](mesh.md)） |
+| 透過転送の syscall | `tools/k8s/mesh-syscalls.sh [image] [connections]` | 透過転送した接続あたりに veil が出す syscall を数える（strace） |
+
+メッシュの台本は最初の引数が動かし方です。`stock` は同じ試験を本家のプロキシで回し（台本の確認）、`veil` は veil で回し、`mixed` は一部の
+ワークロードを veil、残りを本家にして両方向の通信を通します。kind・kubectl・istioctl・linkerd が要ります。
+`tools/k8s/mesh-fixtures.sh` は istiod の xDS を `tests/fixtures/istio/<版>/` に保存し、`mesh_istio_fixtures` がそれを変換します。
 
 ### テストカバレッジ
 

@@ -103,8 +103,7 @@ serde_json = "1"
 
 Nothing else is needed — no `.cargo/config.toml` settings, also for HTTP/3 on Linux. quiche and rustls share
 one `aws-lc-sys`; quiche calls it through `aws-lc-sys`'s Rust bindings, so the build works whether `aws-lc-sys`
-uses its default symbol prefix or not. (An `AWS_LC_SYS_NO_PREFIX_<triple>` entry that you added for earlier
-versions is harmless and can be removed.) Building `aws-lc-sys` needs a C compiler, CMake and libclang (bindgen).
+uses its default symbol prefix or not. Building `aws-lc-sys` needs a C compiler, CMake and libclang (bindgen).
 
 The vendored quiche that packs STREAM frames of several streams into one packet (F-172) is a normal dependency
 (`veil-proxy-quiche`), so no `[patch]` is needed.
@@ -1524,25 +1523,8 @@ and `tests/standalone_e2e.rs` (F-203, 2026-10):
 
 ## Testing
 
-```bash
-tests/api/library_e2e.sh [rust|grpc|upgrade|websocket|c|c-kit|python|nonregression|all]     # default: all
-```
-
-builds and starts the Rust showcase, the C example (dynamic and static) and the Python examples and calls them
-with curl (routing, validation, OpenAPI, tower, L4 echo, streaming, HTTP/1.1 and h2c, and GraphQL with SSE
-subscriptions through `examples/api/rust-graphql`), runs the gRPC
-interoperability checks against `examples/api/rust-grpc` (`grpc`; on Linux against both io_uring and epoll builds),
-the WebSocket checks (`websocket`: handshake, echo, fragmentation, pipelining, protocol errors, 2,000 connections —
-`WS_E2E_CONNS=16384` for more —, reconnect churn, graceful shutdown with 1001, plaintext, TLS and kTLS, and the
-Autobahn TestSuite fuzzingclient when docker and `crossbario/autobahn-testsuite` are available; the `python` step
-runs the same checks and Autobahn 1.*–7.* against `examples/api/python-websocket`, plus 2,000 concurrent
-`await asyncio.sleep(1)` requests — `PY_E2E_SLEEPERS` for more —, lifespan and the upgrade),
-and the `nonregression` step checks that the proxy binary is unaffected. It runs on Linux, macOS, FreeBSD, OpenBSD,
-NetBSD and Windows (Git Bash) and picks the `full*` feature set of the system. Needs cargo, a C compiler and make
-(GNU make on BSD; MSVC on Windows), curl with HTTP/2, openssl, protoc (for gRPC) and python3 (set `PY3` when it has
-another name, e.g. `PY3=python` on Windows). Unit tests: `cargo test
---lib --features full,api`, `cargo test -p veil-capi-core -p veil-capi-helpers`, and `tests/test_binding.py` and `tests/test_aio.py` for Python. See also
-[Testing](testing.md).
+How to run the library's end-to-end script (`tests/api/library_e2e.sh`, its steps, environment variables and
+requirements) and its unit tests is in [Testing](testing.md#feature-specific-end-to-end-scripts).
 
 ## Limitations
 

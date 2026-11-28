@@ -44,8 +44,22 @@ two Docker-based external-verification harnesses are provided:
   against the **full-features** container image. Fuzzing and the malformed-backend mock are
   Rust binaries (no Python); TLS/plaintext probes use `openssl` / bash `/dev/tcp`.
 - **[`tools/perf/`](../../tools/perf/)** — `veil:glibc` / `veil:musl` (full features) vs `nginx`
-  throughput/latency/CPU/memory comparison, covering both default+http2 tuning and the
-  full-only features (compression / cache / buffering / reverse-proxy). See [docs/perf](../perf/).
+  throughput/latency/CPU/memory comparison over container-to-container networking. The clients are
+  HTTP/1.1 (`wrk`), HTTP/2 (`h2load`), **HTTP/3 (QUIC-enabled `h2load`)** and **gRPC / WebSocket
+  (`grafana/k6`)**. Besides the default+http2 tuning matrix (2⁴ = 16 orthogonal configs), per-feature
+  showcase configs layer a single feature on a shared baseline to measure its overhead
+  (compression / cache / buffering / reverse-proxy / **wasm / metrics / access-log / rate-limit / admin /
+  opentelemetry / l4-proxy / http3 / grpc / websocket**, `h2_1_feat_*` / `h2_0_feat_l4`). A **full protocol ×
+  feature matrix** (`h2_1_proxy_*` / `h3_file_*` / `h3_proxy*` / `grpc_h2_*` / `grpc_h3*`) layers each feature
+  onto Proxy / HTTP/3 / gRPC (over H2/H3) routes; scope a run with `CONFIG_GLOB` (e.g. `CONFIG_GLOB='h3_*'`).
+  gRPC over HTTP/3 is skipped (`NA`) because k6 has no native client for it. The HTTP/3 client needs a
+  QUIC-enabled h2load (`docker build -t local/h2load-h3:latest tools/perf/h2load-http3`; http3 is skipped if
+  absent); gRPC / WebSocket use `grafana/k6` against `moul/grpcbin` / `jmalloc/echo-server` upstreams. HTTP/3
+  mmsg batching requires `recvmmsg` / `sendmmsg` in the Docker seccomp allowlist
+  (`docker/assets/security/seccomp.json` ships with them). Results are summarized in
+  [docs/perf/README.md](../perf/README.md); a local run writes `tools/perf/results/results_raw.tsv`
+  (see [`tools/perf/README.md`](../../tools/perf/README.md)). To measure your own deployment,
+  see [Benchmarking](performance.md#benchmarking).
 
 ### Running Tests
 
@@ -138,15 +152,23 @@ Self-contained checks that start their own processes (no shared `e2e_setup.sh` e
 | What | Command | Covers |
 |------|---------|--------|
 | Process-level behavior | `cargo test --test standalone_e2e --features full` | `VEIL_OVERRIDE_<n>` (incl. SIGHUP and CLI priority), Kubernetes-Secret style certificate swap, plaintext-only server and `allow_http` / `allow_h2c` / `enable_secure_redirect` (`listen_cleartext`), removed-key errors, listener validation rules, VDS against the reference control plane |
-| API library | `tests/api/library_e2e.sh [rust\|grpc\|c\|python\|nonregression\|all]` | Rust showcase (macros, validation, OpenAPI, tower layers, GraphQL, L4 handlers, defaults without config.toml), gRPC interop (Linux: io_uring and epoll), C (shared + static), Python, and that the `full` binary contains no library code. Runs on Linux, macOS, BSD and Windows (Git Bash); see [Platforms](library.md#platforms) |
+| API library | `tests/api/library_e2e.sh [rust\|grpc\|upgrade\|websocket\|c\|c-kit\|python\|nonregression\|all]` (default `all`) | Builds and starts the Rust showcase, the C example (shared and static) and the Python examples and calls them with curl: routing, validation, OpenAPI, tower layers, L4 echo, streaming, HTTP/1.1 and h2c, defaults without `config.toml`, and GraphQL with SSE subscriptions (`examples/api/rust-graphql`). `grpc`: gRPC interoperability against `examples/api/rust-grpc` (Linux: io_uring and epoll builds). `websocket`: handshake, echo, fragmentation, pipelining, protocol errors, 2,000 connections (`WS_E2E_CONNS=16384` for more), reconnect churn, graceful shutdown with 1001, plaintext, TLS and kTLS, and the Autobahn TestSuite fuzzingclient when docker and `crossbario/autobahn-testsuite` are available. `upgrade`: HTTP/1.1 protocol upgrade of a handler (`examples/api/rust-websocket`; the same request on h2c and HTTP/2 gets 400). `c-kit`: the C helpers kit (`examples/api/c-kit`). `python`: the same WebSocket checks and Autobahn 1.*–7.* against `examples/api/python-websocket`, plus 2,000 concurrent `await asyncio.sleep(1)` requests (`PY_E2E_SLEEPERS` for more), lifespan and the upgrade. `nonregression`: the `full` binary contains no library code. Runs on Linux, macOS, FreeBSD, OpenBSD, NetBSD and Windows (Git Bash) and picks the `full*` feature set of the system; needs cargo, a C compiler and make (GNU make on BSD; MSVC on Windows), curl with HTTP/2, openssl, protoc (for gRPC) and python3 (set `PY3` when it has another name, e.g. `PY3=python` on Windows). See [Platforms](library.md#platforms). Unit tests: `cargo test --lib --features full,api`, `cargo test -p veil-capi-core -p veil-capi-helpers`, and `tests/test_binding.py` and `tests/test_aio.py` for Python |
 | ACME | `tests/acme/pebble_e2e.sh` | issuance from Pebble via HTTP-01 and hot reload (needs docker) |
 | Containers | `examples/container/e2e.sh` | Docker secrets, environment overrides, certificate rotation, graceful stop (needs a built image) |
-| Kubernetes | `tools/k8s/kind-e2e.sh <musl\|glibc> <plain\|istio\|linkerd\|all>` | sidecar in Istio / Linkerd meshes on kind ([kubernetes.md](kubernetes.md)) |
-| Service mesh (Istio) | `tools/k8s/mesh-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|gateway\|telemetry\|wasm\|ambient\|observe\|chaos\|all>` | veil as Envoy: sidecars, gateways, waypoint, bookinfo with Kiali / Grafana / Jaeger, chaos ([mesh.md](mesh.md)) |
-| Service mesh (Linkerd) | `tools/k8s/linkerd-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|ops\|certs\|viz\|all>` | veil as linkerd2-proxy ([mesh.md](mesh.md)) |
+| Kubernetes | `tools/k8s/kind-e2e.sh <musl\|glibc> <plain\|istio\|linkerd\|all>` | sidecar in Istio / Linkerd meshes on kind ([kubernetes.md](kubernetes.md)). Creates a kind cluster, loads the image, installs the mesh, deploys the overlay and checks connectivity (HTTP/1.1 and h2c), mTLS evidence (Istio XFCC SPIFFE ID / Linkerd `l5d-client-id`), rejection of a client outside the mesh (Istio STRICT), veil's TLS from the Secret and its hot reload on Secret update, `VEIL_OVERRIDE_<n>`, a route added through VDS (gRPC stream through the mesh, reconnect after the control plane restarts) and graceful shutdown after SIGTERM. Needs docker, kind, kubectl, istioctl, linkerd and openssl; with snap-packaged docker the script keeps temporary files under `target/tmp` (snap docker cannot read `/tmp`) |
+| Helm chart | `tools/release/helm-kind-test.sh <veil-image>` (e.g. `ghcr.io/aofusa/veil:musl-v<version>`) | installs `deploy/helm/veil` on kind: default values (`helm test`, `/` and h2c return 200 through port-forward, access log, the Pod's `securityContext`); an upgrade with TLS, HTTP/3, metrics, ServiceMonitor and dashboard values (the Pod is replaced, HTTPS and `/__metrics` answer); an upgrade with your own config (`--set-file config`) |
+| Grafana dashboard | `tools/grafana/test-dashboard.sh [veil-image]`; `python3 tools/grafana/gen_dashboard.py [--check]` | the script runs `gen_dashboard.py --check`, starts the `examples/grafana` compose example (needs docker), sends traffic and queries every panel's expression in Prometheus: the panels of the enabled features must return data, so a renamed metric or label fails it. `examples/grafana/veil-overview.json` (and the copy under `deploy/helm/veil/dashboards/`) is generated by `gen_dashboard.py`: edit the generator and rerun it instead of editing the JSON |
+| Service mesh (Istio) | `tools/k8s/mesh-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|gateway\|telemetry\|wasm\|ambient\|observe\|chaos\|all>` | veil as Envoy: sidecars, gateways, waypoint, bookinfo with Kiali / Grafana / Jaeger, chaos ([mesh.md](mesh.md)). `observe` runs bookinfo with Prometheus, Kiali, Grafana and Jaeger (Istio's samples/addons) and checks the Kiali graph (every edge with the mTLS lock), the Istio dashboards' panel queries, a trace across all four services, `istioctl analyze`, Pod start-up time and SIGTERM draining. `chaos` restarts and stops istiod under load, deletes destination Pods and kills the proxy process |
+| Service mesh (Linkerd) | `tools/k8s/linkerd-e2e.sh <stock\|veil\|mixed> <smoke\|tasks\|ops\|certs\|viz\|all>` | veil as linkerd2-proxy ([mesh.md](mesh.md)). `viz` checks `linkerd viz` with emojivoto and booksapp |
 | Gateway API conformance | `tools/k8s/mesh-gateway-conformance.sh <stock\|veil>` | GATEWAY-HTTP profile with Istio's GatewayClass (core and the extended features Istio supports) |
 | istiod xDS fixtures | `cargo test --test mesh_istio_fixtures --features mesh-istio` | translates xDS captured with `tools/k8s/mesh-fixtures.sh` (no NACK, key settings) |
-| Service mesh benchmark | `tools/k8s/mesh-bench.sh [rounds] [duration]` | veil vs Envoy sidecars with fortio ([mesh.md](mesh.md)) |
+| Service mesh benchmark | `tools/k8s/mesh-bench.sh [rounds] [duration]`, `tools/k8s/linkerd-bench.sh [rounds] [duration]` | veil vs Envoy (Istio) and vs linkerd2-proxy (Linkerd) sidecars with fortio, client and server proxies, alternating rounds ([mesh.md](mesh.md)) |
+| Syscalls per intercepted connection | `tools/k8s/mesh-syscalls.sh [image] [connections]` | counts the syscalls veil makes per transparently intercepted connection (strace) |
+
+The mesh scripts take a mode as their first argument: `stock` runs the same checks with the stock proxies (to validate
+the script), `veil` with veil, and `mixed` makes some workloads veil and the rest stock so traffic crosses both ways.
+They need kind, kubectl, istioctl and linkerd. `tools/k8s/mesh-fixtures.sh` captures istiod's xDS into
+`tests/fixtures/istio/<version>/`, which `mesh_istio_fixtures` translates.
 
 ### Test Coverage
 

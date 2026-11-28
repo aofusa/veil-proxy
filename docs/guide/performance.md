@@ -73,35 +73,10 @@ are called again, so a worker that goes idle after a burst kept its peak RSS for
 - Prometheus (with `metrics`): `veil_allocator_bytes{state="active|dirty|huge|purged_total"}` and
   `veil_allocator_count{kind="segments|cached_segments|heaps|abandoned_heaps|remote_frees_total"}`.
 
-Measured with `tools/perf/alloc_ab.sh` (Linux, 2 workers pinned to 2 cores, load from the other 2 cores,
-interleaved A/B, median of 5 rounds; HTTP/1.1 and HTTP/2 over TLS, static and proxied, plus connection churn;
-no failed requests anywhere):
-
-| | mimalloc (before F-183) | mimalloc (tuned) | veil-alloc |
-|---|---|---|---|
-| Throughput | baseline | −0.1 to +1.1% | −0.3 to **+4.2%** (HTTP/2 TLS 3 B) |
-| veil CPU time per request | baseline | −1.0 to +1.1% | **−1.6 to −4.1%** |
-| Idle RSS | 24.0 MB | 17.1 MB | 16.8 MB (anonymous: 3.5 MB) |
-| Peak RSS under load | baseline | −12 to −17% | −13 to −21% |
-| RSS 30 s after the load | 87.4 MB | 75.0 MB | 73.8 MB |
-
-A 40-minute soak with the same seeded load sequence for both (`tools/perf/alloc_soak.sh`: random mixes of all
-workloads, up to two at once, with 15 s idle gaps) finished with zero failed requests. The post-idle RSS floor
-rises while veil's capped pools and caches fill to the peak-load size and then stays bounded (veil-alloc
-85 MB at the end, mimalloc 87 MB; the steady-state trend is downward for both). With FreeBSD's default
-jemalloc settings the same kind of soak kept rising (+27 MB/h); the tuned `malloc_conf` stays flat.
-
-Later, the io_uring timer heap was found to hold cancelled timeouts until their deadline, growing with
-request rate × timeout (B-117). With that fixed, peak RSS under the loads above dropped 19–40% and RSS after
-the load went from 75 MB to 45 MB (throughput and CPU per request unchanged). `tools/perf/leak_check.sh`
-checks that repeated connection churn, aborted connections and config reloads do not keep growing memory or
-file descriptors (F-185).
-
-The idle drop comes mostly from `[logging] channel_size` (ftlog preallocates every slot; the default
-went from 100000 to 16384, −7 MB). `tools/perf/alloc_bench` compares the allocators directly: veil-alloc
-is 18–60% faster than mimalloc on small-object, request-batch, 64 KiB-buffer, cross-thread and
-`realloc` patterns and on par for a 4-thread mixed live set. On FreeBSD the tuned `malloc_conf` cut RSS
-after load from 102 MB to 52 MB with equal or lower CPU time per request.
+The idle RSS depends mostly on `[logging] channel_size`: ftlog preallocates every slot of the channel, so a larger
+value raises resident memory in proportion (the default is 16384). To compare allocators or allocator settings on
+your own workload, use the interleaved A/B, soak and leak scripts in [`tools/perf/`](../../tools/perf/README.md)
+(see [Testing](testing.md)); compare RSS over time and CPU time per request as well as throughput.
 
 ### SO_REUSEPORT CBPF Load Balancing
 
@@ -384,41 +359,23 @@ large_request_buffer_size = 4096
 
 ## Benchmarking
 
-Veil ships a reproducible Docker-based performance harness in
-[`tools/perf/`](../../tools/perf/) that compares `veil:glibc` / `veil:musl` (built with
-**full features**) against `nginx:alpine` over container-to-container networking, across
-HTTP/1.1 (`wrk`), HTTP/2 (`h2load`), **HTTP/3 (QUIC-enabled `h2load`)**, and
-**gRPC / WebSocket (`grafana/k6`)**. It covers the default+http2 tuning matrix
-(http2 × kTLS × SO_REUSEPORT balancing × open_file_cache) **and** per-feature showcase
-configs that layer a single full-only feature on a shared baseline — compression / cache /
-buffering / reverse-proxy / **wasm / metrics / access-log / rate-limit / admin /
-opentelemetry / l4-proxy / http3 / grpc / websocket** (`h2_1_feat_*` / `h2_0_feat_l4`).
-It also generates a **full protocol × feature matrix** (`h2_1_proxy_*` / `h3_file_*` /
-`h3_proxy*` / `grpc_h2_*` / `grpc_h3*`) layering each feature onto Proxy / HTTP/3 / gRPC
-(over H2/H3) routes; scope a run with `CONFIG_GLOB` (e.g. `CONFIG_GLOB='h3_*'`). gRPC over
-HTTP/3 is failsafe-skipped (`NA`) as k6 lacks a native client.
-The HTTP/3 client needs a QUIC-enabled h2load (`docker build -t local/h2load-h3:latest
-tools/perf/h2load-http3`; http3 is skipped if absent); gRPC/WebSocket use `grafana/k6`
-against `moul/grpcbin` / `jmalloc/echo-server` upstreams. Full data and a summary are in
-[**docs/perf**](../perf/); the latest results are in [docs/perf/README.md](../perf/README.md).
-Note: HTTP/3 mmsg batching requires `recvmmsg`/`sendmmsg` in the Docker seccomp allowlist
-(`docker/assets/security/seccomp.json` ships with them).
+Veil ships a reproducible Docker-based harness in [`tools/perf/`](../../tools/perf/) that compares it with nginx
+across HTTP/1.1, HTTP/2, HTTP/3, gRPC and WebSocket; how it works and how to run it is in [Testing](testing.md),
+and the latest results are in [docs/perf/README.md](../perf/README.md).
 
-```bash
-# Generate configs, run the comparison, and aggregate (median±stdev)
-bash tools/perf/gen_configs.sh
-bash tools/perf/run_perf.sh
-# Results: tools/perf/results/results_raw.tsv and results_summary.md
-```
-
-Ad-hoc single-target benchmarking:
+To measure your own environment:
 
 ```bash
 # Benchmark using wrk
 wrk -t4 -c100 -d30s https://localhost/
 
-# Comparison with kTLS enabled/disabled
+# HTTP/2 with h2load (100 connections, 10 concurrent streams each)
+h2load -n 100000 -c 100 -m 10 -t 4 https://localhost/
+```
 
+Comparison with kTLS enabled/disabled:
+
+```bash
 # The default build includes kTLS; the same binary is used for both runs.
 # 1. kTLS disabled (using rustls): [tls] ktls_enabled = false (the default)
 cargo build --release

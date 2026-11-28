@@ -176,20 +176,5 @@ kind の上で fortio で測った（`tools/k8s/mesh-bench.sh`・`linkerd-bench.
 
 ## 試験
 
-```bash
-tools/k8s/mesh-e2e.sh    <stock|veil|mixed> <smoke|tasks|gateway|telemetry|wasm|ambient|observe|chaos|all>   # Istio
-tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|all>                                  # Linkerd
-tools/k8s/mesh-bench.sh  [rounds] [duration]                                     # Istio のサイドカーの性能
-tools/k8s/linkerd-bench.sh [rounds] [duration]                                   # Linkerd のサイドカーの性能
-tools/k8s/mesh-gateway-conformance.sh <stock|veil>                               # Gateway API の conformance（GATEWAY-HTTP）
-tools/k8s/mesh-fixtures.sh                                                       # istiod の xDS を tests/fixtures/istio/<版>/ に保存
-tools/k8s/mesh-syscalls.sh [image] [connections]                                 # 透過転送の接続あたりの syscall（strace）
-cargo test --test mesh_istio_fixtures --features mesh-istio                      # 保存した xDS の変換（NACK が無い・主な設定）
-```
-
-`observe` は bookinfo を Prometheus・Kiali・Grafana・Jaeger（Istio の samples/addons）と動かし、Kiali のグラフ（全部の辺に
-mTLS の鍵マーク）、Istio のダッシュボードのパネルの式、4 つのサービスにまたがるトレース、`istioctl analyze`、Pod の起動時間、
-SIGTERM の排出を確かめる。`chaos` は負荷を掛けたまま istiod を再起動・停止し、宛先の Pod を消し、プロキシのプロセスを殺す。
-
-`stock` は同じ試験を本家のプロキシで回す（台本の確認）。`mixed` は一部のワークロードを veil、残りを本家にして両方向の
-通信を通す。kind・kubectl・istioctl・linkerd が要る。
+`tools/k8s/` の E2E の台本（Istio・Linkerd の試験の `stock`・`veil`・`mixed` の動かし方、性能の計測、Gateway API の conformance、
+保存した xDS のフィクスチャ）と回し方は [テスト](testing.md#機能別の-e2e-スクリプト) にあります。kind・kubectl・istioctl・linkerd が要ります。

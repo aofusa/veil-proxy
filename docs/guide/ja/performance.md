@@ -73,33 +73,10 @@ threads = 0  # 未指定または0の場合はCPUコア数と同じ
 - Prometheus（`metrics`）: `veil_allocator_bytes{state="active|dirty|huge|purged_total"}`、
   `veil_allocator_count{kind="segments|cached_segments|heaps|abandoned_heaps|remote_frees_total"}`。
 
-`tools/perf/alloc_ab.sh` での計測（Linux、2 ワーカーを 2 コアに固定、負荷は別の 2 コアから、交互 A/B
-5 ラウンドの中央値。TLS 上の HTTP/1.1・HTTP/2 の静的配信とプロキシ、接続チャーン。失敗要求はすべて 0）:
-
-| | mimalloc（F-183 前） | mimalloc（チューニング後） | veil-alloc |
-|---|---|---|---|
-| スループット | 基準 | -0.1〜+1.1% | -0.3〜**+4.2%**（HTTP/2 TLS 3B） |
-| 要求あたりの veil の CPU 時間 | 基準 | -1.0〜+1.1% | **-1.6〜-4.1%** |
-| アイドル RSS | 24.0 MB | 17.1 MB | 16.8 MB（匿名メモリ 3.5 MB） |
-| 負荷中のピーク RSS | 基準 | -12〜-17% | -13〜-21% |
-| 負荷の 30 秒後の RSS | 87.4 MB | 75.0 MB | 73.8 MB |
-
-両者に同じ乱数の種の負荷列を与えた 40 分のソーク（`tools/perf/alloc_soak.sh`: 全種の負荷をランダムに
-最大 2 本同時 + 15 秒アイドルの反復）は、どちらも失敗要求 0 でした。アイドル後の RSS の底は、上限付きの
-プール・キャッシュが最大負荷の規模まで埋まる間だけ上がり、その後は頭打ちです（最後の底は veil-alloc
-85 MB、mimalloc 87 MB。定常状態の傾きはどちらも下向き）。FreeBSD の既定の jemalloc 設定では同種の
-ソークで底が上がり続け（+27 MB/h）、チューニングした `malloc_conf` では横ばいでした。
-
-その後、io_uring のタイマーヒープがキャンセル済みのタイムアウトを期限まで抱え、「要求レート × タイムアウト秒数」に
-比例して膨らんでいたのを直しました（B-117）。上の負荷列で負荷中のピーク RSS が 19〜40% 下がり、負荷後の RSS は
-75 MB から 45 MB になりました（スループット・要求あたり CPU は同等）。接続チャーン・異常切断・設定リロードの反復で
-メモリや fd が増え続けないことは `tools/perf/leak_check.sh` で確かめています（F-185）。
-
-アイドル時の減少の大半は `[logging] channel_size` によるものです（ftlog は全スロットを事前確保する。
-既定を 100000 から 16384 に変更、-7 MB）。`tools/perf/alloc_bench` でアロケータを直接比べると、
-veil-alloc は小物・要求単位のバッチ・64KiB バッファ・スレッド間解放・`realloc` で mimalloc より
-18〜60% 速く、4 スレッドの混合した生存集合では同等です。FreeBSD ではチューニングした `malloc_conf`
-で負荷後の RSS が 102 MB から 52 MB になり、要求あたりの CPU 時間は同等以下でした。
+アイドル時の RSS を左右するのは主に `[logging] channel_size` です（ftlog は全スロットを事前確保するので、大きくすると
+常駐メモリがそれに比例して増えます。既定は 16384）。アロケータやその設定を自分の負荷で比べるには、
+[`tools/perf/`](../../../tools/perf/README.md) の交互 A/B・ソーク・リークの台本を使います（[テスト](testing.md)も参照）。
+スループットだけでなく、RSS の推移と要求あたりの CPU 時間も見てください。
 
 ### SO_REUSEPORT CBPFロードバランシング
 
@@ -373,12 +350,22 @@ large_request_buffer_size = 4096
 
 ## ベンチマーク
 
+`tools/perf/` には nginx と比べる再現可能な Docker ベースのハーネスがあります。仕組みと回し方は [テスト](testing.md)、
+最新の結果は [docs/perf/README.md](../../perf/README.md) を参照してください。
+
+自分の環境で測るには:
+
 ```bash
 # wrk を使用したベンチマーク
 wrk -t4 -c100 -d30s https://localhost/
 
-# kTLS有効/無効での比較
+# h2load を使用した HTTP/2 のベンチマーク（100 接続、接続ごとに同時 10 ストリーム）
+h2load -n 100000 -c 100 -m 10 -t 4 https://localhost/
+```
 
+kTLS 有効/無効での比較:
+
+```bash
 # 既定のビルドに kTLS が入っているので、2 回とも同じバイナリを使う
 # 1. kTLS無効（rustls使用）: [tls] ktls_enabled = false（既定）
 cargo build --release

@@ -26,7 +26,7 @@
 
 - TLS 証明書: `docker/assets/ssl/{cert.pem,key.pem}`
 - 配信コンテンツ: `docker/assets/www/index.html`
-- seccomp 許可リスト: `docker/assets/security/seccomp.json`（io_uring 許可のため必須）
+- seccomp 許可リスト: `docker/assets/security/seccomp.json`（io_uring 許可のため必須）。HTTP/3 の mmsg バッチングのため `recvmmsg` / `sendmmsg` も許可に入れてある
 
 ---
 
@@ -481,6 +481,43 @@ SERVER_CPUS=0-3 LOAD_CPUS=4-7 bash tools/perf/ktls_h2_repro.sh target-uring/rele
 ```
 
 h2load が 30 秒で終わらない・失敗が出る・kTLS が有効にならない、のどれかで FAILED になる。
+
+## アロケータの比較（`alloc_ab.sh`・`alloc_soak.sh`・`alloc_bench`、F-183）
+
+アロケータ・メモリの変更や設定（`VEIL_ALLOC_*`・`MIMALLOC_*`・`[logging] channel_size` 等）は、時間をまたがず交互 A/B で比べる。
+スループットだけでなく RSS の推移と要求あたりの CPU 時間（`*_cpu_us_per_req`）も見る。
+
+- **`alloc_ab.sh`**（Linux。メモリアロケータや設定の交互 A/B）: veil をホストでネイティブ起動し（イメージを作り直さずにバイナリと環境変数だけを
+  差し替えられる）、負荷は `local/h2load` などのコンテナを `--network host` で別コアから掛ける。ラウンドごとに全バリアントを交互に 1 回ずつ
+  起動して同じ負荷列を流し、アイドル RSS・負荷ごとの rps・失敗数・期間中のピーク RSS・負荷後のアイドル RSS の推移（0 / 5 / 15 / 30 / 60 秒後）を採る。
+  負荷列の既定は TLS の HTTP/1.1（54KB・3B）、HTTP/2 の 3B、プロキシ（HTTP/1.1・h2c）、ハンドシェイク（wrk・OpenSSL 3 の wrk による TLS 1.3 の再開）。
+  ```bash
+  VARIANTS_FILE=variants.txt bash tools/perf/alloc_ab.sh
+  python3 tools/perf/alloc_ab_summary.py tools/perf/results/alloc_ab/<日時>.tsv
+  ```
+  `variants.txt` は 1 行 1 バリアント（`#` 始まりは無視）: `<名前> <veil バイナリのパス> [ENV=VAL ...] [OPT:<設定キー>=<値> ...]`（`OPT:` は `veil -o` に渡す）。
+  環境変数は `ROUNDS`（3）・`DURATION`（10 秒）・`THREADS`（2）・`VEIL_CPUS`（`0,1`）・`LOAD_CPUS`（`2,3`）・`WORKLOADS`・`IDLE_POINTS`・`OUT`。
+- **`alloc_soak.sh`**（長時間の RSS の安定性）: veil を 1 プロセス起動したまま、負荷（全種をランダムな順・接続数で、同時に最大 2 本）とアイドルを
+  交互に繰り返し、RSS を一定間隔で採る。負荷の山を越えるたびに RSS の底が上がっていく（断片化・保持の蓄積）ことを見つける。終了時に失敗要求の合計、
+  各アイドル区間の末尾の RSS（底）の推移と回帰の傾き（MB/時）、前半と後半の底の平均の差を出す。アイドル後の底は、上限付きのプール・キャッシュが
+  最大負荷の規模まで埋まる間だけ上がってその後は頭打ちになるので、傾きは後半で判断する。
+  ```bash
+  BIN=/path/to/veil MINUTES=60 bash tools/perf/alloc_soak.sh [ENV=VAL ...] [OPT:<key>=<value> ...]
+  ```
+  環境変数は `BIN`（必須）・`MINUTES`（30）・`LOAD_SECS`（20）・`IDLE_SECS`（15）・`SAMPLE_SECS`（2）・`SEED`（42。同じ乱数の種の負荷列を両方に与える）・
+  `THREADS`・`VEIL_CPUS`・`LOAD_CPUS`・`OUT`。`alloc_ab.sh` と同じ作業ディレクトリ・設定・上流（nginx）を使う。
+- **`alloc_bench`**（アロケータのマイクロベンチ）: veil-alloc・mimalloc・システムアロケータを `GlobalAlloc` 経由で直接呼び、データプレーンに近い確保パターン
+  （小物・要求単位のバッチ・64KiB バッファ・スレッド間解放・`realloc`・生存集合）を全アロケータで交互に 5 回ずつ走らせて ns/op の中央値を出す。
+  veil 本体のワークスペースからは除外した独立クレート。
+  ```bash
+  cargo run --release --manifest-path tools/perf/alloc_bench/Cargo.toml            # 全シナリオ
+  cargo run --release --manifest-path tools/perf/alloc_bench/Cargo.toml -- live_set  # シナリオ名で絞る
+  ```
+- **BSD**: ゲストの中で `VARIANTS_FILE=variants.txt sh tools/perf/bsd/alloc_ab_bsd.sh`（`alloc_ab.sh` の BSD 版）と
+  `BIN=./target/release/veil MINUTES=40 sh tools/perf/bsd/alloc_soak_bsd.sh`（先に `alloc_ab_bsd.sh` を 1 回回して作業ディレクトリを作る）。
+  FreeBSD は VM では `cpu_us_per_req` で比べる。
+
+リーク（接続チャーン・異常切断・リロードの反復でメモリや fd が増え続けないこと）は次の `leak_check.sh` で見る。
 
 ## リーク試験（`leak_check.sh`、F-185）
 

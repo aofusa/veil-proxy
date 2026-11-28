@@ -102,7 +102,6 @@ serde_json = "1"
 
 - quiche と rustls は 1 つの `aws-lc-sys` を共有します。
 - quiche は `aws-lc-sys` の Rust のバインディング経由で呼ぶので、`aws-lc-sys` のシンボルの接頭辞の有無にかかわらずビルドできます。
-- 以前の版のために足した `AWS_LC_SYS_NO_PREFIX_<triple>` は、あっても害はなく、消して構いません。
 - `aws-lc-sys` のビルドには C コンパイラ・CMake・libclang（bindgen）が要ります。
 
 複数ストリームの STREAM フレームを 1 パケットへ詰める vendoring 版 quiche（F-172）は通常の依存（`veil-proxy-quiche`）なので、
@@ -1438,16 +1437,8 @@ v0.11.0 と比べると、`offload=True` は 3.0 倍（plaintext）・2.4 倍（
 
 ## テスト
 
-```bash
-tests/api/library_e2e.sh [rust|grpc|upgrade|websocket|c|c-kit|python|nonregression|all]     # 既定: all
-```
-
-Rust のショーケース、C のサンプル（動的・静的）、Python のサンプルをビルド・起動し、curl で叩きます（ルーティング・検証・
-OpenAPI・tower・L4 エコー・ストリーミング・HTTP/1.1 と h2c、`examples/api/rust-graphql` で GraphQL と SSE のサブスクリプション）。`grpc` は `examples/api/rust-grpc` に対して gRPC の相互運用試験を行います（Linux では io_uring と epoll の両方のビルド）。`websocket` は WebSocket の試験（ハンドシェイク・エコー・断片化・まとめ送り・プロトコル違反・2,000 接続〈`WS_E2E_CONNS=16384` で増やせる〉・繋ぎ直しの繰り返し・graceful shutdown の 1001、平文・TLS・kTLS。docker と `crossbario/autobahn-testsuite` があれば Autobahn TestSuite の fuzzingclient も）です。`python` は `examples/api/python-websocket` に同じ試験と Autobahn の 1.*〜7.* を行い、`await asyncio.sleep(1)` の要求 2,000 本の同時実行（`PY_E2E_SLEEPERS` で増やせる）・lifespan・アップグレードも確かめます。`nonregression` はプロキシ本体のバイナリにライブラリのコードが入っていないことを確認します。
-Linux・macOS・FreeBSD・OpenBSD・NetBSD・Windows（Git Bash）で動き、OS の `full*` feature を選びます。
-cargo・C コンパイラと make（BSD は GNU make、Windows は MSVC）・HTTP/2 対応の curl・openssl・protoc（gRPC 用）・python3 が必要です
-（python3 の名前が違うときは `PY3` で指定。Windows では `PY3=python`）。単体テストは `cargo test --lib --features full,api`、`cargo test -p veil-capi-core -p veil-capi-helpers`、Python は `tests/test_binding.py` と `tests/test_aio.py` です。
-[テスト](testing.md)も参照してください。
+ライブラリの E2E の台本（`tests/api/library_e2e.sh`。段・環境変数・要るもの）と単体テストの回し方は
+[テスト](testing.md#機能別の-e2e-スクリプト)にあります。
 
 ## 制限事項
 

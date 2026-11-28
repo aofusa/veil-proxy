@@ -38,7 +38,7 @@ Landlock を足します。設定を変えると Pod が入れ替わります（
 | `autoscaling` / `podDisruptionBudget` / `networkPolicy` | 無効 | |
 
 すべての値の説明は [deploy/helm/veil/values.yaml](../../../deploy/helm/veil/values.yaml) にあります。Service に `appProtocol` は
-付けません（下のメッシュの注意）。chart は kind で `tools/release/helm-kind-test.sh` を回して試験しています。
+付けません（下のメッシュの注意）。chart は kind で `tools/release/helm-kind-test.sh` を回して試験しています（[テスト](testing.md#機能別の-e2e-スクリプト)）。
 
 ## イメージ
 
@@ -94,11 +94,8 @@ tools/k8s/kind-e2e.sh musl all     # plain・Istio・Linkerd
 tools/k8s/kind-e2e.sh glibc all
 ```
 
-kind のクラスタを作り、イメージを読み込み、メッシュを導入して overlay をデプロイし、疎通（HTTP/1.1・h2c）、mTLS の
-証拠（Istio の XFCC の SPIFFE ID・Linkerd の `l5d-client-id`）、メッシュ外クライアントの拒否（Istio STRICT）、
-Secret の証明書での TLS と Secret 更新での差し替え、`VEIL_OVERRIDE_<n>`、VDS でのルート追加（メッシュ越しの gRPC ストリーム、制御プレーン再起動後の再接続）、SIGTERM 後の
-graceful shutdown を確かめる。docker・kind・kubectl・istioctl・linkerd・openssl が必要。snap 版 docker は `/tmp` を
-読めないため、一時ファイルは `target/tmp` に置く。
+docker・kind・kubectl・istioctl・linkerd・openssl が必要です。確かめる内容と、ほかの `tools/k8s/` の台本は
+[テスト](testing.md#機能別の-e2e-スクリプト)にあります。
 
 ## veil をメッシュのプロキシにする
 
