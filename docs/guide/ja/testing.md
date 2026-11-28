@@ -8,16 +8,18 @@ Veilには、ユニットテスト、統合テスト、エンドツーエンド�
 
 ### テスト概要
 
-| テスト種別 | テスト数 | 状態 |
-|-----------|---------|------|
-| **ユニットテスト**（lib） | 1044 | ✅ すべて成功 |
-| **統合テスト**（`integration_tests` + プロパティ + キャンセル安全性） | 55+ | ✅ すべて成功 |
-| **E2Eテスト**（`e2e_tests`） | 565 | ✅ すべて成功 |
-| **Fuzz ターゲット**（`cargo fuzz`） | 17 | ✅ クラッシュなし |
-| **ベンチマーク** | 13ファイル | ✅ 準備完了 |
+| テスト種別 | 回し方 |
+|-----------|--------|
+| **ユニットテスト**（lib） | `cargo test --lib --features full` |
+| **統合テスト**（`integration_tests` + プロパティ + キャンセル安全性） | `cargo test --test integration_tests --features full`（`tests/` の他のテストターゲットも同様） |
+| **E2Eテスト**（`e2e_tests`） | `./tests/e2e_setup.sh test` |
+| **Fuzz ターゲット**（`cargo fuzz`） | `fuzz/` で `cargo fuzz run <ターゲット>` |
+| **ベンチマーク** | `cargo bench --features full` |
+
+テストの数は、一覧で数えます: `cargo test --lib --features full -- --list`。
 
 Fuzz ターゲットには `io_uring_executor` が含まれる。ランタイムの完了ディスパッチ経路
-（`src/runtime/executor.rs`）へ任意の擬似 CQE 列を注入し、op テーブルが panic せず・スロットを
+（`src/runtime/uring/executor.rs`）へ任意の擬似 CQE 列を注入し、op テーブルが panic せず・スロットを
 リークせず・drop ガードを二重実行しないことを検証する（実リング上で in-flight な
 recv/send/accept/timer Future をランダムに Drop する `runtime_cancellation_test` 統合テストと補完関係）。
 このモデルでは drop ガードが op テーブルを再入し、テーブルを借りたままガードを走らせると失敗する。
@@ -31,8 +33,8 @@ recv/send/accept/timer Future をランダムに Drop する `runtime_cancellati
 拒否し、正当な利用箇所（offload 閉包・専用スレッド・起動/リロードのコールドパス・テスト/ベンチ）
 には理由付き `#[allow]` を付与する。
 
-ユニットテスト数はリリースイメージビルド（`docker/Dockerfile.musl` が
-`cargo test --lib --features full` を実行 = 883 passed）で検証している。
+ユニットテストはリリースイメージビルドの中でも実行している（`docker/Dockerfile.musl` が
+`cargo test --lib --features "${CARGO_FEATURES}"`（既定は `full`）を実行し、失敗したら直列で 1 回だけやり直す）。
 リポジトリ内テストに加え、Docker ベースの外形検証ハーネスを 2 つ用意している。
 
 - **[`tools/container_security/`](../../../tools/container_security/)** — ファジング・カオス・
@@ -52,19 +54,8 @@ recv/send/accept/timer Future をランダムに Drop する `runtime_cancellati
   （`CONFIG_GLOB` で対象を絞り込み可。gRPC over H3 は k6 非対応のためフェイルセーフで `NA`）。HTTP/3 は
   QUIC 対応 h2load（`docker build -t local/h2load-h3:latest tools/perf/h2load-http3`。未ビルド時は
   スキップ）、gRPC/WebSocket は `moul/grpcbin` / `jmalloc/echo-server` を上流に `grafana/k6` で計測する。
-  結果のサマリと生データ（TSV）は
-  [docs/perf/README.md](../../perf/README.md) / [docs/perf/results_raw.tsv](../../perf/results_raw.tsv) を参照
-  （TLS 終端が支配的コストで平文 L4 は最大 2.2 倍、L7 機能ロジックはノイズ範囲内・全構成 Non-2xx=0）。
-  最新結果（2026-07-16、v0.5.0 向けフルスイート。全 105 構成×プロトコルで Non-2xx=0、同 README）:
-  HTTP/1.1 3213 req/s（nginx 比 1.47 倍）/ HTTP/2 2763 req/s（nginx 比 1.18 倍。
-  マルチスレッド h2load では 3646 req/s で **F-116 多重化により HTTP/1.1 超え**）/
-  **HTTP/3 835 req/s（F-115 recvmmsg/sendmmsg バッチング + B-43 StreamBlocked 修正で 2 倍化。
-  `--net=host` 参考値 ~906 req/s）** / gRPC 中継 1609 req/s
-  （k6→grpcbin 直行の対照計測でプロキシホップのオーバーヘッドは実質ゼロ）/
-  L4 平文素通し 5074 req/s。
-  v0.5.0 フルスイート計測では B-44（起動時 RLIMIT_NOFILE 引き上げ + バックエンド接続
-  チャーン）・B-45（L4 半クローズ伝搬）・B-46（HTTP/3 バッファ経路の content-length 重複）も
-  検出・修正した。
+  結果は [docs/perf/README.md](../../perf/README.md) を参照してください。ローカルで計測した出力は
+  `tools/perf/results/results_raw.tsv` に書かれます。
   なお HTTP/3 の mmsg バッチングは Docker seccomp 許可リストに `recvmmsg`/`sendmmsg` が必要
   （`docker/assets/security/seccomp.json` は対応済み）。
 
@@ -74,13 +65,13 @@ recv/send/accept/timer Future をランダムに Drop する `runtime_cancellati
 
 ```bash
 # すべてのユニットテストを実行
-cargo test --features full --bin veil
+cargo test --lib --features full
 
 # 特定のテストモジュールを実行
-cargo test --features full --bin veil wasm::tests
+cargo test --lib --features full wasm::tests
 
 # 出力付きで実行
-cargo test --features full --bin veil -- --nocapture
+cargo test --lib --features full -- --nocapture
 ```
 
 #### 統合テスト
@@ -155,7 +146,7 @@ cargo bench --bench wasm --features wasm
 
 ### テストカバレッジ
 
-#### ユニットテスト (469テスト)
+#### ユニットテストの範囲
 
 - **CIDR/IPフィルタリング**: IPアドレスフィルタリング、CIDR範囲検証
 - **レート制限**: スライディングウィンドウレート制限、エントリ管理
@@ -169,7 +160,7 @@ cargo bench --bench wasm --features wasm
 - **WASM**: Proxy-Wasm ABI、フィルターライフサイクル、ホスト関数コールバック
 - **ユーティリティ**: 各種ヘルパー関数
 
-#### 統合テスト (12テスト)
+#### 統合テストの範囲
 
 - TCP接続処理
 - HTTPサーバーレスポンス
@@ -179,7 +170,7 @@ cargo bench --bench wasm --features wasm
 - 設定ファイル生成
 - ポート可用性ユーティリティ
 
-#### E2Eテスト (24テスト)
+#### E2Eテストの範囲
 
 - **プロキシコア**: 基本リクエスト、ヘルスエンドポイント
 - **ヘッダー操作**: ヘッダーの追加/削除、バックエンドID
@@ -212,13 +203,12 @@ cargo bench --bench wasm --features wasm
 ```
 veil-proxy/
 ├── src/
-│   ├── main.rs          # 103ユニットテスト
-│   ├── security.rs      # 26ユニットテスト
-│   ├── cache/           # 50+ユニットテスト
-│   ├── http2/           # 30+ユニットテスト
+│   ├── security.rs      # ユニットテスト
+│   ├── cache/           # ユニットテスト
+│   ├── http2/           # ユニットテスト
 │   └── ...
 ├── tests/
-│   ├── integration_tests.rs  # 13統合テスト
+│   ├── integration_tests.rs  # 統合テスト
 │   ├── e2e_tests/            # E2E テスト（main.rs が共通のヘルパー、機能ごとに 1 ファイル。F-233）
 │   ├── e2e_setup.sh          # E2E環境セットアップ
 │   ├── run_bench.sh          # ベンチマーク自動化
@@ -229,6 +219,7 @@ veil-proxy/
     ├── latency.rs         # レイテンシベンチマーク
     ├── http2.rs           # HTTP/2ベンチマーク
     ├── http3.rs           # HTTP/3ベンチマーク
+    ├── wasm.rs            # WASM フィルターのベンチマーク
     ├── tls.rs             # TLSベンチマーク
     ├── compression.rs     # 圧縮ベンチマーク
     ├── connection_pool.rs # コネクションプールベンチマーク

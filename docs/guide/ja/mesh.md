@@ -174,8 +174,6 @@ kind の上で fortio で測った（`tools/k8s/mesh-bench.sh`・`linkerd-bench.
 | Istio のゲートウェイ（Gateway API）、HTTP/1.1 の最大（rps） | 5,597 | 11,125 |
 | Linkerd のサイドカー、HTTP/1.1 の最大（rps） / gRPC の最大（rps） | 4,109 / 2,835 | 7,261 / 4,814 |
 
-遅延の分位・RSS・起動・排出を含む表は [docs/perf/README.md](../../perf/README.md#service-mesh)。
-
 ## 試験
 
 ```bash

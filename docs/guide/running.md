@@ -364,7 +364,7 @@ Existing connections are not interrupted, and new settings apply to new connecti
 
 > **Note**: On reload, the path specified with `-c` option at startup (or default `/etc/veil/config.toml`) is used.
 
-> **FreeBSD capsicum capability mode — fail-closed** (F-181): when `capsicum_capability_mode = true` is set but capability mode cannot be entered — the configuration needs `bind(2)` after startup (`[[l4]]`, h2c, HTTP/3, the HTTP redirect listener), the connect broker cannot be started, `cap_enter(2)` fails, or the workers do not finish binding — veil logs the reason and **exits with status 1**. It does not silently fall back to the weaker rights-limited sandbox. Set `[security] allow_security_failures = true` to continue in rights-limited mode with a warning instead, as with the other sandboxes.
+> **FreeBSD capsicum capability mode — fail-closed** (F-181): when `capsicum_capability_mode = true` is set but capability mode cannot be entered — the configuration needs `bind(2)` after startup (`[[l4]]`, HTTP/3), the connect broker cannot be started, `cap_enter(2)` fails, or the workers do not finish binding — veil logs the reason and **exits with status 1**. It does not silently fall back to the weaker rights-limited sandbox. Set `[security] allow_security_failures = true` to continue in rights-limited mode with a warning instead, as with the other sandboxes.
 
 > **FreeBSD capsicum capability mode — proxying through the connect broker** (F-182): `Proxy` routes and `[upstreams]` work in capability mode. Before `cap_enter` (and after dropping privileges), veil starts a **connect broker**: a child process (veil re-executed, running as the same user) that stays outside the sandbox. The broker accepts only an index into an **allowlist fixed at startup** — every server in `[upstreams]`, every `Proxy` route URL, and the OpenTelemetry endpoint — starts a non-blocking `connect(2)`, and hands the socket back over `SCM_RIGHTS`; TLS and HTTP stay in the sandboxed process. A compromised worker therefore cannot use the broker to reach anything but the configured upstreams. Host names are resolved by the broker (re-resolved every 30 seconds). The extra cost applies only when a new upstream connection is opened (connections are pooled and multiplexed). The broker hardens itself (no ptrace or core dumps, cannot fork, cannot write files, dies with veil). If the broker exits, veil exits with status 1 so that the service manager restarts both.
 
@@ -374,7 +374,7 @@ Existing connections are not interrupted, and new settings apply to new connecti
 >
 > - a `File` route whose path is not under a directory that was a `File` route at startup (single-file routes outside such a directory included);
 > - an upstream that is not in the connect broker's allowlist fixed at startup (a new `Proxy` route URL or `[upstreams]` server; changing routes, weights, or health checks for the same upstreams is fine);
-> - `[[l4]]`, the plaintext listener (`listen_cleartext`), or HTTP/3 (the same rules decide at startup whether capability mode is entered at all);
+> - `[[l4]]` or HTTP/3 (the same rules decide at startup whether capability mode is entered at all);
 > - enabling the access log or changing `[access_log] file_path`.
 >
 > Reopening the same access log path works, so `logrotate`-style "move, then SIGHUP" rotation is supported. The configuration directory stays readable to the process, so keep the configuration in a dedicated directory.

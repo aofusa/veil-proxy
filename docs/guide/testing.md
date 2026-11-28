@@ -8,16 +8,18 @@ Veil includes comprehensive test suites covering unit tests, integration tests, 
 
 ### Test Overview
 
-| Test Type | Count | Status |
-|-----------|-------|--------|
-| **Unit Tests** (lib) | 1044 | ✅ All passing |
-| **Integration Tests** (`integration_tests` + property + cancellation-safety) | 55+ | ✅ All passing |
-| **E2E Tests** (`e2e_tests`) | 565 | ✅ All passing |
-| **Fuzz Targets** (`cargo fuzz`) | 17 | ✅ No crashes |
-| **Benchmarks** | 13 files | ✅ Ready |
+| Test Type | How to run |
+|-----------|------------|
+| **Unit Tests** (lib) | `cargo test --lib --features full` |
+| **Integration Tests** (`integration_tests` + property + cancellation-safety) | `cargo test --test integration_tests --features full` (and the other test targets under `tests/`) |
+| **E2E Tests** (`e2e_tests`) | `./tests/e2e_setup.sh test` |
+| **Fuzz Targets** (`cargo fuzz`) | `cargo fuzz run <target>` in `fuzz/` |
+| **Benchmarks** | `cargo bench --features full` |
+
+To count the tests, list them: `cargo test --lib --features full -- --list`.
 
 The fuzz targets include `io_uring_executor`, which injects arbitrary pseudo-CQE sequences
-into the runtime's completion-dispatch path (`src/runtime/executor.rs`) to assert the op-table
+into the runtime's completion-dispatch path (`src/runtime/uring/executor.rs`) to assert the op-table
 never panics, leaks slots, or runs a drop guard more than once — complementing the
 `runtime_cancellation_test` integration test that randomly drops in-flight recv/send/accept/timer
 futures on a live ring. Its model also lets a drop guard re-enter the op table, which fails if a guard
@@ -33,8 +35,8 @@ by clippy `disallowed-methods` in [`clippy.toml`](../../clippy.toml): synchronou
 reason-annotated `#[allow]` at the legitimate call sites (offload closures, dedicated threads,
 startup/reload cold paths, tests/benches).
 
-The unit-test count is verified inside the release image build (`docker/Dockerfile.musl`
-runs `cargo test --lib --features full` — 883 passed). In addition to the in-repo tests,
+The unit tests are run inside the release image build (`docker/Dockerfile.musl` runs
+`cargo test --lib --features "${CARGO_FEATURES}"`, `full` by default, and retries once serially if it fails). In addition to the in-repo tests,
 two Docker-based external-verification harnesses are provided:
 
 - **[`tools/container_security/`](../../tools/container_security/)** — fuzzing, chaos, h2spec HTTP/2
@@ -51,13 +53,13 @@ two Docker-based external-verification harnesses are provided:
 
 ```bash
 # Run all unit tests
-cargo test --features full --bin veil
+cargo test --lib --features full
 
 # Run specific test module
-cargo test --features full --bin veil wasm::tests
+cargo test --lib --features full wasm::tests
 
 # Run with output
-cargo test --features full --bin veil -- --nocapture
+cargo test --lib --features full -- --nocapture
 ```
 
 #### Integration Tests
@@ -148,7 +150,7 @@ Self-contained checks that start their own processes (no shared `e2e_setup.sh` e
 
 ### Test Coverage
 
-#### Unit Tests (469 tests)
+#### Unit test coverage
 
 - **CIDR/IP Filtering**: IP address filtering, CIDR range validation
 - **Rate Limiting**: Sliding window rate limiting, entry management
@@ -162,7 +164,7 @@ Self-contained checks that start their own processes (no shared `e2e_setup.sh` e
 - **WASM**: Proxy-Wasm ABI, filter lifecycle, host function callbacks
 - **Utilities**: Various helper functions
 
-#### Integration Tests (12 tests)
+#### Integration test coverage
 
 - TCP connection handling
 - HTTP server responses
@@ -172,7 +174,7 @@ Self-contained checks that start their own processes (no shared `e2e_setup.sh` e
 - Configuration file generation
 - Port availability utilities
 
-#### E2E Tests (23 tests)
+#### E2E test coverage
 
 - **Proxy Core**: Basic requests, health endpoints
 - **Header Manipulation**: Add/remove headers, backend ID
@@ -205,13 +207,12 @@ The cleanup mechanism ensures a clean state after test execution, regardless of 
 ```
 veil-proxy/
 ├── src/
-│   ├── main.rs          # 103 unit tests
-│   ├── security.rs      # 26 unit tests
-│   ├── cache/           # 50+ unit tests
-│   ├── http2/           # 30+ unit tests
+│   ├── security.rs      # unit tests
+│   ├── cache/           # unit tests
+│   ├── http2/           # unit tests
 │   └── ...
 ├── tests/
-│   ├── integration_tests.rs  # 13 integration tests
+│   ├── integration_tests.rs  # integration tests
 │   ├── e2e_tests/            # E2E tests (main.rs = shared helpers, one file per feature area; F-233)
 │   ├── e2e_setup.sh         # E2E environment setup
 │   ├── run_bench.sh         # Benchmark automation
@@ -222,6 +223,7 @@ veil-proxy/
     ├── latency.rs         # Latency benchmarks
     ├── http2.rs           # HTTP/2 benchmarks
     ├── http3.rs           # HTTP/3 benchmarks
+    ├── wasm.rs            # WASM filter benchmarks
     ├── tls.rs             # TLS benchmarks
     ├── compression.rs     # Compression benchmarks
     ├── connection_pool.rs # Connection pool benchmarks

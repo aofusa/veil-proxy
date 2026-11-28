@@ -6,7 +6,6 @@
 
 ### コアライブラリ
 
-- [monoio](https://github.com/bytedance/monoio): io_uringベースの非同期ランタイム
 - [rustls](https://github.com/rustls/rustls): Pure Rust TLS実装
 - [kTLS（独自実装）](https://docs.kernel.org/networking/tls.html): `src/ktls.rs` および `src/ktls_rustls.rs` として実装したカーネルTLSモジュール
 - [httparse](https://crates.io/crates/httparse): 高速HTTPパーサー
@@ -28,8 +27,8 @@
 
 - [clap](https://crates.io/crates/clap): コマンドライン引数パーサー
 - [arc-swap](https://crates.io/crates/arc-swap): ロックフリーなArc交換（設定ホットリロード用）
-- [ctrlc](https://crates.io/crates/ctrlc): シグナルハンドリング（Graceful Shutdown用）
-- [signal-hook](https://crates.io/crates/signal-hook): SIGHUPハンドリング（Graceful Reload用）
+- [ctrlc](https://crates.io/crates/ctrlc): Windows の Ctrl-C・Ctrl-Break の処理（Graceful Shutdown用）
+- [signal-hook](https://crates.io/crates/signal-hook): Unix の SIGINT・SIGTERM・SIGHUP の処理（Graceful Shutdown・Reload用）
 - [core_affinity](https://crates.io/crates/core_affinity): CPUアフィニティ設定
 
 ### カーネル機能

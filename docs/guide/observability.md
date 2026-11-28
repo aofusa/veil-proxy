@@ -88,15 +88,9 @@ Label values are kept to a fixed set, so a client cannot create new time series 
 
 ### Runtime Enable/Disable
 
-Prometheus metrics can be toggled at runtime without restarting:
+Prometheus metrics can be toggled at runtime without restarting: change `[prometheus] enabled` and reload the configuration (SIGHUP).
 
-```rust
-// Internal API (used by admin/config reload)
-veil::metrics::set_metrics_runtime_enabled(false);  // Disable → endpoint returns 404
-veil::metrics::set_metrics_runtime_enabled(true);   // Re-enable
-```
-
-When disabled, the `/__metrics` endpoint returns `404 Not Found`. All recording functions become no-ops.
+While disabled, the `/__metrics` endpoint returns `404 Not Found` and nothing is recorded.
 
 ### Grafana dashboard
 

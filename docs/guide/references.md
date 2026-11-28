@@ -6,7 +6,6 @@
 
 ### Core Libraries
 
-- [monoio](https://github.com/bytedance/monoio): io_uring-based async runtime
 - [rustls](https://github.com/rustls/rustls): Pure Rust TLS implementation
 - [kTLS (custom)](https://docs.kernel.org/networking/tls.html): Custom kernel TLS module implemented in `src/ktls.rs` and `src/ktls_rustls.rs`
 - [httparse](https://crates.io/crates/httparse): Fast HTTP parser
@@ -28,8 +27,8 @@
 
 - [clap](https://crates.io/crates/clap): Command line argument parser
 - [arc-swap](https://crates.io/crates/arc-swap): Lock-free Arc swapping (for config hot reload)
-- [ctrlc](https://crates.io/crates/ctrlc): Signal handling (for Graceful Shutdown)
-- [signal-hook](https://crates.io/crates/signal-hook): SIGHUP handling (for Graceful Reload)
+- [ctrlc](https://crates.io/crates/ctrlc): Ctrl-C / Ctrl-Break handling on Windows (for Graceful Shutdown)
+- [signal-hook](https://crates.io/crates/signal-hook): SIGINT / SIGTERM / SIGHUP handling on Unix (for Graceful Shutdown and Reload)
 - [core_affinity](https://crates.io/crates/core_affinity): CPU affinity configuration
 
 ### Kernel Features
