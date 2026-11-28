@@ -91,7 +91,8 @@ Python handlers run while holding the GIL.
 - By default (`offload=True`) a handler runs on veil's handler thread pool (`[api] handler_threads`), so the
   I/O worker threads never wait for the GIL and keep serving connections. `async def` handlers run on the
   persistent event loop (`[api] python_event_loops`, default 1); the workers queue calls for it without taking
-  the GIL. `async_mode="pool"` keeps the previous behaviour (one event loop per pool thread).
+  the GIL. `async_mode="pool"` runs the coroutine to completion on a handler-pool thread (one event loop per
+  pool thread).
 - With `offload=False` the handler runs directly on the I/O worker thread. Use it only for trivially cheap
   handlers: blocking I/O or long GIL holds stall every connection that worker owns.
 - Pure Python handlers are limited by the GIL; for CPU-bound work consider a multi-process deployment.

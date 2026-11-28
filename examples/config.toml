@@ -4,20 +4,20 @@
 # ==========================================
 #
 # 補足: 以下のどのキーも、ファイルを編集せず起動時のコマンドラインから
-# `-o "path.to.key = value"`（`--override`、繰り返し指定可）で上書きできる
-# （F-143）。例: `veil -o "server.threads = 4"` や
+# `-o "path.to.key = value"`（`--override`、繰り返し指定可）で上書きできる。
+# 例: `veil -o "server.threads = 4"` や
 # `veil -o "[server].threads = 4"`（ブラケット記法も等価）。
 # 起動時・`-t` 検証時・SIGHUP によるホットリロード時のすべてに同じ上書きが
 # 適用される。構文の詳細は README.md / docs/readme/README.ja.md を参照。
 #
 # 同じ書式は環境変数 `VEIL_OVERRIDE_<n>`（<n> は 10 進の正整数、数値の昇順に適用）でも
-# 指定できる（F-179）。例: VEIL_OVERRIDE_1='server.listen = "0.0.0.0:8443"'
+# 指定できる。例: VEIL_OVERRIDE_1='server.listen = "0.0.0.0:8443"'
 # 優先順位は config.toml < 環境変数 < コマンドラインの -o。環境変数は起動時の値で固定され、
 # SIGHUP でも同じ上書きが当て直される。秘密鍵等の機密値は環境変数で渡さないこと。
 
 [server]
 # ====================
-# 待ち受け（F-200）
+# 待ち受け
 # ====================
 #
 # 待ち受けは 2 種類のリスナーと HTTP/3 で整理されています。少なくとも一方の
@@ -79,13 +79,13 @@ listen_cleartext = "127.0.0.1:80"
 # （allow_http と allow_h2c が両方 false だと何も受けないので設定エラー）
 # allow_h2c = true
 
-# Unix ドメインソケット（UDS）リスナー（F-164、`cfg(unix)` のみ）
+# Unix ドメインソケット（UDS）リスナー（unix 系のみ）
 #
 # listen / listen_cleartext は "unix:<path>" 形式でも指定できます。
 #   listen = "unix:/run/veil/https.sock"
 # リスナー側の対象は listen / listen_cleartext のみです（[[l4]].listen・[http3].listen は非対応。
 # HTTP/3 は QUIC/UDP のため UDS では動作しません）。
-# **上流バックエンドへの UDS 接続は F-170 で対応済みです**（下の
+# **上流バックエンドへの UDS 接続にも対応しています**（下の
 # 「Unix ドメインソケット（UDS）バックエンド」節を参照）。
 #
 # 注意事項:
@@ -134,7 +134,7 @@ http2_enabled = true
 # シャットダウン時の動作:
 #   1. 新規接続の受付を停止
 #   2. 次の要求を待っているだけのキープアライブ接続はすぐ閉じる
-#      （HTTP/2・HTTP/3 は GOAWAY を送る。F-187）
+#      （HTTP/2・HTTP/3 は GOAWAY を送る）
 #   3. 処理中の要求の完了を待機（最大graceful_shutdown_timeout_secs秒。HTTP/3 にも適用）
 #   4. タイムアウト後、残りの接続を強制終了
 #
@@ -175,7 +175,7 @@ server_header_enabled = true
 
 
 # ====================
-# 複数のリスナー（[[listener]]、F-260）
+# 複数のリスナー（[[listener]]）
 # ====================
 #
 # プロトコルの違う TCP ポートを 1 プロセスで複数開くときは、[[listener]] を並べます。
@@ -265,7 +265,7 @@ level = "info"
 
 # ログチャネルサイズ（内部バッファ）。満杯時はブロックせず破棄する。
 # 全スロットが起動時に確保・常駐する（1 件 約 88 バイト）ため、大きくするほどアイドル時の
-# RSS が増える（100000 で約 8.8MB。F-183 で既定を 16384 = 約 1.4MB に変更）。
+# RSS が増える（100000 で約 8.8MB。既定の 16384 は約 1.4MB）。
 # 推奨範囲: 4096 - 1000000
 # channel_size = 16384
 
@@ -300,7 +300,7 @@ level = "info"
 
 
 # ==========================================
-# 構造化アクセスログ（F-21）
+# 構造化アクセスログ
 # ==========================================
 #
 # HTTP リクエストのアクセスログを JSON / テキスト形式で出力する。
@@ -309,7 +309,7 @@ level = "info"
 # スレッドローカルバッファを使用してヒープアロケーションを最小化。
 #
 [access_log]
-# プロキシのバイナリの既定は無効。API ライブラリとして使う場合の既定は enabled = true・format = "text"（標準出力。F-244）
+# プロキシのバイナリの既定は無効。API ライブラリとして使う場合の既定は enabled = true・format = "text"（標準出力）
 # enabled = true
 # format = "json"              # "json" または "text"
 # file_path = "/var/log/veil/access.log"  # 省略時は標準出力 (stdout)。指定時は親ディレクトリを landlock_write_paths へ自動追加
@@ -325,7 +325,7 @@ level = "info"
 
 
 # ==========================================
-# 外向きの TLS の信頼アンカー（F-259）
+# 外向きの TLS の信頼アンカー
 # ==========================================
 # veil が TLS のクライアントになる全経路（tls_ca を書かない HTTPS 上流、ヘルスチェック、VDS・ACME、
 # Proxy-Wasm の dispatch_http_call と gRPC 呼び出し）の既定の信頼アンカー。
@@ -341,7 +341,7 @@ level = "info"
 # TLS設定
 # ==========================================
 # 注意: [tls] が必要なのは TLS のリスナー（[server] listen）または HTTP/3（[http3] enabled = true）が
-# あるときだけです。listen_cleartext だけの平文専用サーバ構成（F-200）では省略できます。
+# あるときだけです。listen_cleartext だけの平文専用サーバ構成では省略できます。
 # それ以外の構成で cert_path / key_path が無いと起動時の検証で "TLS certificate is required" の
 # エラーになります。
 [tls]
@@ -349,7 +349,7 @@ level = "info"
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
 
-# kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、ktls_enabled = true のときだけ使います。F-126）
+# kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、ktls_enabled = true のときだけ使います）
 # FreeBSD では別途 `sysctl kern.ipc.tls.enable=1` が必要（既定 0）。
 #
 # 【FreeBSD の注意】**大きなレスポンスを扱う用途では有効にしないこと**。
@@ -359,10 +359,8 @@ key_path = "/path/to/key.pem"
 # 1 リクエストあたり約 17 回。CPU は 51% アイドルのまま接続数を 64→512 に
 # 増やしても伸びない）。小さなレスポンス主体なら有意差は無い。
 #
-# 【F-155 の実測（2026-08-17、FreeBSD 14.3 aarch64）】上記は「26% 低下」どころでは
-# なかった。同一 VM・同一セッションで ktls_enabled を false にするだけで、
-# 54KB 応答の対 nginx 比が HTTP/1.1 TLS で 0.51 → 1.09、HTTP/2 TLS で 0.56 → 1.16 と
-# **逆転**する（veil が nginx を上回る）。**HW kTLS オフロードが無い FreeBSD では
+# 【FreeBSD】ソフトウェアの kTLS は、上記の低下では済まず、54KB 応答で
+# ユーザー空間の TLS（ktls_enabled = false）より大きく遅くなることがある。**HW kTLS オフロードが無い FreeBSD では
 # ktls_enabled = false を強く推奨する。**
 ktls_enabled = true
 
@@ -380,10 +378,10 @@ ktls_fallback_enabled = true
 # false: TCP_CORK無効（特定の低遅延要件がある場合）
 # tcp_cork_enabled = true
 
-# 利用を許可する TLS 暗号スイート（nginx の ssl_ciphers 相当、F-50）
+# 利用を許可する TLS 暗号スイート（nginx の ssl_ciphers 相当）
 #
 # 記載順 = サーバ優先度順（HTTP/1.1・HTTP/2。クライアントが送ったもののうち一覧の先に書いたものを選ぶ。
-# nginx の ssl_prefer_server_ciphers on と同じ。B-498）。HTTP/3 は一覧の中からクライアントの順で選ぶ
+# nginx の ssl_prefer_server_ciphers on と同じ）。HTTP/3 は一覧の中からクライアントの順で選ぶ
 # （HTTP/3 の TLS ライブラリは TLS 1.3 でサーバの順を持たない）。
 # 未指定（空・コメントアウト）の場合は rustls 既定の全スイートを使用し、クライアントの順で選ぶ。
 # 不正なスイート名は起動時にエラーとなる。
@@ -405,7 +403,7 @@ ktls_fallback_enabled = true
 # - kTLS オフロードは AES-GCM 系のみ対応。kTLS 有効時に CHACHA20 系を含めると、
 #   そのスイートでネゴシエートした接続は kTLS へオフロードされず rustls で処理される
 #   （ktls_fallback_enabled = false の場合は接続拒否）。
-# - HTTP/1.1・HTTP/2 に加え HTTP/3 にも効く（F-314）。HTTP/3 は TLS 1.3 だけなので一覧の TLS13_* の名前を使い、
+# - HTTP/1.1・HTTP/2 に加え HTTP/3 にも効く。HTTP/3 は TLS 1.3 だけなので一覧の TLS13_* の名前を使い、
 #   TLS 1.3 の名前が 1 つも無い一覧は HTTP/3 が有効なら起動エラー。Linux 以外の HTTP/3（BoringSSL）は TLS 1.3 の
 #   暗号を絞れないので、TLS13_ の 3 つを全部並べないと HTTP/3 が有効なら起動エラー。
 # cipher_suites = [
@@ -417,7 +415,7 @@ ktls_fallback_enabled = true
 #     "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
 # ]
 
-# 証明書の0ダウンタイム自動リロード（F-03 / HTTP/3 は F-105）
+# 証明書の0ダウンタイム自動リロード（HTTP/3 にも効く）
 # auto_reload = true で証明書/秘密鍵ファイルの mtime 変化を検知し、
 # 新しいハンドシェイクのみ新証明書を使用する（既存接続は影響なし）。
 # SIGHUP でも即時リロードされる。
@@ -430,7 +428,7 @@ ktls_fallback_enabled = true
 # auto_reload = false
 # reload_interval_secs = 60
 
-# TLS セッション再開（F-183。HTTP/3 にも効く。F-314）
+# TLS セッション再開（HTTP/3 にも効く）
 # HTTP/3 は "cache" でもチケットで再開する（鍵は全部の HTTP/3 のワーカーで共有し、6 時間ごとに作り直す）。
 # "tickets" = ステートレスなセッションチケット【既定】。鍵はプロセス共有で自動ローテーション
 #             （証明書リロードでも維持）。TLS 1.3 の再開はサーバ側の状態を持たず、ワーカー間の
@@ -445,17 +443,17 @@ ktls_fallback_enabled = true
 # session_cache_size = 4096     # セッションキャッシュの件数（"cache"、"tickets" の TLS 1.2 session ID 用）
 # tls13_tickets = 1             # TLS 1.3 でハンドシェイクごとに送るチケット数（"off" では 0）
 
-# クライアント証明書（mTLS の受け側。F-217）
+# クライアント証明書（mTLS の受け側）
 # "none"     = 要求しない（既定）
 # "optional" = 要求するが、無くても受ける（出されたものは client_ca で検証する）
 # "require"  = 必須（無い・client_ca で検証できないクライアントはハンドシェイクで拒否）
 # client_ca はクライアント証明書の信頼アンカー（PEM、none 以外では必須）。
 # HTTP/1.1・HTTP/2（TCP）と HTTP/3 の全部に効く（HTTP/3 は QUIC のハンドシェイクの直後、要求を読む前に同じ規則で
-# 確かめ、通らなければ接続を閉じる。F-312）。
+# 確かめ、通らなければ接続を閉じる）。
 # 変更の反映には再起動が必要（証明書リロードでは起動時の設定を引き継ぐ）。
 # client_auth = "none"
 # client_ca = "/path/to/client-ca.pem"
-# 受けるクライアント証明書の SAN（DNS 名・URI・IP。どれかが一致すれば受ける。F-220）。空なら client_ca が
+# 受けるクライアント証明書の SAN（DNS 名・URI・IP。どれかが一致すれば受ける）。空なら client_ca が
 # 発行したもの全部。ハンドシェイクで 1 回だけ照合する。client_auth が none 以外のときだけ書ける。
 # client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]
 
@@ -480,11 +478,11 @@ reuseport_balancing = "cbpf"
 # false: 常に全ワーカーへ振り分ける。UDS のリスナー・HTTP/3・[[l4]] のリスナーは対象外
 # concentrate_connections = true
 
-# ワーカーを CPU に固定するか（F-310）
+# ワーカーを CPU に固定するか
 # "off"   = 固定しない（OS のスケジューラに任せる）【既定】。負荷ツール・上流・他のプロセスと
 #           CPU を分け合う配置では固定すると HTTP/2・HTTP/3 が遅くなり、同じ機械の複数の
 #           インスタンス（サイドカー等）は全部が先頭のコアに固定される
-# "cores" = ワーカー i をプロセスが使える i 番目の CPU に固定する（以前の版の既定。
+# "cores" = ワーカー i をプロセスが使える i 番目の CPU に固定する（
 #           isolcpus で隔離したコア等、CPU を専有させる場合）
 # cpu_affinity = "off"
 
@@ -513,7 +511,7 @@ reuseport_balancing = "cbpf"
 # 上流へ送る要求に Via ヘッダーを追加します（応答には付けません）。
 # Viaヘッダーはリクエストがどのプロキシを経由したかを示し、
 # ループ検出やデバッグに使用されます。
-# HTTP/1.1・HTTP/2・HTTP/3 のどのクライアントの要求（WebSocket を含む）にも付きます（B-484）。
+# HTTP/1.1・HTTP/2・HTTP/3 のどのクライアントの要求（WebSocket を含む）にも付きます。
 #
 # 形式: Via: <版> <hostname>（<版> は veil が要求を受けたプロトコル: 1.1 / 2 / 3）
 #
@@ -556,11 +554,11 @@ reuseport_balancing = "cbpf"
 # per_stream_pipe_enabled = false
 
 # ------------------------------------------
-# キープアライブの次の要求の直接読み（F-205）
+# キープアライブの次の要求の直接読み
 # ------------------------------------------
 # io_uring で、平文の HTTP/1.1 の応答を返した直後、次の要求を要求の蓄積バッファ（8KB）へこの時間（ミリ秒）
 # だけ直接読みにいきます。届けば RECV 1 回（POLL_ADD + RECV の代わり）で処理し、読み取りバッファからの写しも
-# しません。期限を過ぎたら読みを取り消してバッファを返し、バッファを持たずに待ちます（B-101）。0 で無効。
+# しません。期限を過ぎたら読みを取り消してバッファを返し、バッファを持たずに待ちます。0 で無効。
 # TLS の接続と reactor（epoll・kqueue・WSAPoll）は常に先に待ちます。
 # keepalive_direct_read_ms = 20
 
@@ -597,7 +595,7 @@ reuseport_balancing = "cbpf"
 # デフォルト: 10000（[performance] を書かない設定でも同じ）
 # open_file_cache_max_entries = 10000
 
-# OpenFileCacheがディスクの変更を通知で追従するか（グローバルデフォルト、F-272）
+# OpenFileCacheがディスクの変更を通知で追従するか（グローバルデフォルト）
 # true にすると File ルートの `path` の配下を監視し（専用スレッド。Linux は inotify、
 # BSD・macOS は kqueue、Windows は ReadDirectoryChangesW）、
 # ファイルの差し替え（同じサイズの mv・cp の上書き・ディレクトリごとの差し替え）を
@@ -605,7 +603,7 @@ reuseport_balancing = "cbpf"
 # 監視の上限（Linux の fs.inotify.max_user_watches、kqueue は監視するファイル・ディレクトリごとに fd を 1 つ持ち、
 # RLIMIT_NOFILE の 4 分の 1 と、RLIMIT_NOFILE から [security] max_concurrent_connections の 2 倍 + 1024 を
 # 引いた数の小さい方まで。使える数は起動時に info で出る）に当たったときは警告して
-# 従来どおり有効期間だけで追従する（有効期間の確認は watch = true でも残る）。
+# 有効期間だけで追従する（有効期間の確認は watch = true でも残る）。
 # ルーティングごとの `[route.open_file_cache] watch` で上書きできる。
 # デフォルト: false
 # open_file_cache_watch = false
@@ -613,14 +611,14 @@ reuseport_balancing = "cbpf"
 
 
 # ==========================================
-# 静的ファイル本体キャッシュ（F-146/F-150、グローバルデフォルト）
+# 静的ファイル本体キャッシュ（グローバルデフォルト）
 # ==========================================
 # HTTP/2・HTTP/3 の静的配信（SendFile バックエンド）は DATA フレーム/QUIC
-# ストリームへの再フレーミングが必須で sendfile(2) を使えないため、リクエストごとに
-# ファイル全体をオフロード経由で読み直していた（F-146）。また kTLS 無効（ユーザー空間
+# ストリームへの再フレーミングが必須で sendfile(2) を使えないため、キャッシュが無いとリクエストごとに
+# ファイル全体をオフロード経由で読み直す。kTLS 無効（ユーザー空間
 # rustls）の HTTP/1.1 静的配信も sendfile(2) のゼロコピー経路に乗らず、リクエストごとに
-# pread(2) でファイルを読み直していた（F-150）。本キャッシュはファイル本体を
-# ユーザ空間メモリ（bytes::Bytes）に保持し、参照カウントクローンで配信することで
+# pread(2) でファイルを読み直す。本キャッシュはファイル本体を
+# ユーザ空間メモリに保持し、参照カウントクローンで配信することで
 # この読み込みコストを削減する。
 #
 # 効果:
@@ -632,7 +630,7 @@ reuseport_balancing = "cbpf"
 #     使うため本キャッシュの対象外。Linux の平文の HTTP/1.1 はキャッシュにある本体を
 #     ここから送り、それ以外は sendfile(2) で送る
 #   - kTLS 無効（ユーザー空間 rustls）の HTTP/1.1 は sendfile(2) を使えないため
-#     本キャッシュの対象になる（F-150）。FreeBSD の推奨構成（kTLS は大きな応答で
+#     本キャッシュの対象になる。FreeBSD の推奨構成（kTLS は大きな応答で
 #     不利なため ktls_enabled = false）がこれに該当する
 #   - revalidate_mtime を有効にしない限り、ファイル更新は valid_duration_secs が
 #     切れるまで反映されない
@@ -641,7 +639,7 @@ reuseport_balancing = "cbpf"
 #   - 各ルーティングで `[route.static_file_cache]` セクションを指定可能
 #   - ルーティング設定がない場合は、このグローバル設定が使用される
 #
-# ★重要（F-157）: **`[route.open_file_cache]` と必ずセットで有効にすること。**
+# ★重要: **`[route.open_file_cache]` と必ずセットで有効にすること。**
 #   本体キャッシュのヒット判定は「メタデータキャッシュ（open_file_cache）が
 #   ヒットしたときに限り本体キャッシュを参照する」構造になっているため、
 #   本セクションだけを有効にしても経路が素通りし、**リクエストごとに
@@ -679,7 +677,7 @@ max_total_bytes = 67108864
 # デフォルト: false
 revalidate_mtime = false
 
-# ディスクの変更を通知で追従するか（F-272。`[performance] open_file_cache_watch` と同じ仕組み）
+# ディスクの変更を通知で追従するか（`[performance] open_file_cache_watch` と同じ仕組み）
 # revalidate_mtime と違いヒット時に syscall を出さない（原子変数の読み取り 1 回だけ）。
 # 圧縮結果キャッシュも同じく作り直す。open_file_cache と同じ値にすること（片方だけ追従すると
 # もう片方の古い内容が残る）。ルーティングごとの `[route.static_file_cache] watch` で上書きできる。
@@ -687,7 +685,7 @@ revalidate_mtime = false
 watch = false
 
 # ------------------------------------------
-# 圧縮結果キャッシュ（F-169、専用の設定キーは無い）
+# 圧縮結果キャッシュ（専用の設定キーは無い）
 # ------------------------------------------
 # File ルートの静的配信で `[route.compression]`（または HTTP/3 専用 `[http3.compression]`）
 # が有効な場合、上の `static_file_cache`（本セクション）が有効なときに限り、
@@ -701,9 +699,9 @@ watch = false
 #
 # 挙動:
 #   - 有効化条件は本体キャッシュ（`static_file_cache.enabled`）と完全に同じ。
-#     本体キャッシュが無効なら圧縮結果キャッシュも一切使わず、従来どおり
+#     本体キャッシュが無効なら圧縮結果キャッシュも一切使わず、
 #     毎リクエスト再圧縮する（本体・圧縮結果の 2 段キャッシュを別々に
-#     on/off できるようにすると F-157 と同種の「片方だけ有効で素通り」を
+#     on/off できるようにすると「片方だけ有効で素通り」を
 #     招くため、依存関係をあえて単純にしている）。
 #   - メモリ上限は本セクションの `max_entries`/`max_total_bytes` の考え方を
 #     そのまま使う（圧縮結果ぶんのメモリも青天井にはならない）。
@@ -738,7 +736,7 @@ watch = false
 # グローバル同時接続上限（0 = 無制限）
 # max_concurrent_connections = 10000
 
-# 最前線 IP ブロックリスト（DDoS 防御、F-35）
+# 最前線 IP ブロックリスト（DDoS 防御）
 # accept 直後（TLS ハンドシェイク前・ハンドラ生成前）に評価し、マッチした接続を即座に切断する。
 # HTTP の TLS・平文のリスナー、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、
 # L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（l4-handler）へのデータグラムのすべてに掛かる。
@@ -748,13 +746,13 @@ watch = false
 # 例: blocked_ips = ["203.0.113.0/24", "198.51.100.7", "2001:db8::/32"]
 # blocked_ips = []
 
-# 要求のパスの正規化（HTTP/1.1・HTTP/2・HTTP/3。v0.8.0、F-236）
+# 要求のパスの正規化（HTTP/1.1・HTTP/2・HTTP/3）
 # ルートの照合・[route.security] の検査の前に 1 回だけ行い、正規化したパスを上流へも送る
 # （veil と上流でパスの解釈がずれて、ルートの制限を素通りされないようにする）。
 # "base"（既定）: 予約されていない文字の %XX を戻し、16 進 2 桁の続かない "%" を %25 にし、"\" を "/" にし、
 #   "." と ".." のセグメントを取り除く
 # "merge_slashes": base + 連続する "/" を 1 つにする
-# "off": 正規化しない（v0.8.0 より前の動作）
+# "off": 正規化しない
 # %2F・%5C はそのまま残す。絶対形式の要求先（http://host/path）は origin 形式に直し、
 # それ以外の origin 形式でない要求先（CONNECT と OPTIONS の * を除く）は 400 にする。
 # "#" を含む要求先・UTF-8 でないバイトを含む要求先も 400 にする（"off" を含むどのモードでも）。
@@ -871,7 +869,7 @@ watch = false
 # landlock_write_paths = ["/var/log/veil", "/var/cache/veil", "/var/tmp/veil"]
 
 # ============================================
-# capsicum設定 (FreeBSD専用、F-120 Phase 4)
+# capsicum設定 (FreeBSD専用)
 # ============================================
 #
 # FreeBSD の capability mode + fd 単位の権利制限（Linux の seccomp/Landlock 相当）。
@@ -886,25 +884,25 @@ watch = false
 # capability mode（cap_enter(2)、不可逆）への降格（FreeBSD専用、オプトイン）。
 # capability mode ではグローバル名前空間操作（bind/connect/パス指定の open 等）が
 # 全面禁止されるため、次をすべて満たす構成でのみ適用される。満たさない構成・cap_enter の
-# 失敗・リスナー bind 待ちのタイムアウトでは、既定で起動を中止する（F-181。fail-closed）。
+# 失敗・リスナー bind 待ちのタイムアウトでは、既定で起動を中止する（fail-closed）。
 # allow_security_failures = true のときだけ、警告して rights 制限のみで続行する:
 #   - L4 リスナー（[[l4]]）と HTTP/3（[http3] enabled・[[listener]] の http3）が無い
 #     （cap_enter 後の bind が要るため）
 # 平文リスナー（listen_cleartext・[[listener]] の平文）と複数の TCP リスナーは阻害要因ではない
-# （全リスナーの全ワーカーの bind をバリアで待ってから入る。B-163）。
+# （全リスナーの全ワーカーの bind をバリアで待ってから入る）。
 # 適用タイミングは全ワーカーの listener bind 完了後（bind は capability mode で不可）。
-# 上流へのプロキシ（F-182）: Proxy ルート・[upstreams] があっても capability mode に入れる。
+# 上流へのプロキシ: Proxy ルート・[upstreams] があっても capability mode に入れる。
 # cap_enter の前（特権降格の後）にサンドボックス外の接続ブローカー（veil 自身を再実行した
 # 子プロセス。同じ利用者で動く）を起動し、起動時の設定に書かれた上流（[upstreams] の全サーバ・
 # Proxy ルートの URL・OpenTelemetry のエンドポイント）だけを許可リストにする。本体は許可リストの
 # 添字でしか接続を依頼できず、ブローカーが connect したソケットを SCM_RIGHTS で受け取る。
 # ホスト名はブローカーが 30 秒ごとに解決し直す。代行のコストは新規の上流接続のときだけ。
 # ブローカーを起動できない・ブローカーが終了した場合は終了コード 1 で終わる（fail-closed）。
-# 静的ファイル配信（F-123）: capability mode 下でも完全動作する。起動時（cap_enter 前）
+# 静的ファイル配信: capability mode 下でも完全動作する。起動時（cap_enter 前）
 # に各 File ルートのディレクトリ fd を確保し、配信時の open/stat を fd 相対の
 # openat(2)/fstatat(2) + O_RESOLVE_BENEATH（FreeBSD 13+、パストラバーサル封じ込め）へ
 # 切り替えるため、絶対パス open が禁止される capability mode でも 404 にならない。
-# SIGHUP の設定リロード（F-178）: capability mode 中も、cap_enter 前に開いた設定ファイルの
+# SIGHUP の設定リロード: capability mode 中も、cap_enter 前に開いた設定ファイルの
 # ディレクトリ fd から読み直す。ただし cap_enter 後に動かない変更を含むリロードは拒否して
 # 前の設定を保つ（再起動で反映）: 起動時の File ルートのディレクトリ配下にないパスを指す
 # File ルート、許可リストに無い上流（新しい Proxy ルートの URL・[upstreams] のサーバ）、
@@ -913,11 +911,11 @@ watch = false
 
 # 起動時に attach する jail 名（FreeBSD専用、root 前提）。
 # 未設定なら jail_attach は行わない。失敗時は明確なエラーで起動を中止する。
-# jail.conf / rc.d 連携のサンプルは packaging（F-120 Phase 6）で提供予定。
+# jail.conf / rc.d 連携のサンプルは packagingで提供予定。
 # jail_name = "veil-jail"
 
 # ============================================
-# pledge / unveil 設定 (OpenBSD専用、F-120 Phase 5)
+# pledge / unveil 設定 (OpenBSD専用)
 # ============================================
 #
 # OpenBSD ネイティブのプロセスサンドボックス（Linux の seccomp/Landlock、FreeBSD の
@@ -942,19 +940,19 @@ watch = false
 # enable_pledge = true
 
 # ============================================
-# sandbox_init / Seatbelt 設定 (macOS専用、F-125)
+# sandbox_init / Seatbelt 設定 (macOS専用)
 # ============================================
 #
 # macOS ネイティブのプロセスサンドボックス（Linux の seccomp/Landlock、FreeBSD の
 # capsicum、OpenBSD の pledge/unveil 相当）。本キーは全 OS で受理されるが、macOS 以外
 # では警告ログのみで無視される。kTLS は非対応（macOS ビルドは常に simple_tls =
-# ユーザ空間 rustls、暗号プロバイダは ring。F-125: aws-lc-sys は zig クロスリンク不可）。
+# ユーザ空間 rustls、暗号プロバイダは ring）。
 #
 # enable_sandbox_macos = true にすると:
 #   - 設定から導出したパスを基に SBPL プロファイルを生成し、全リスナーの bind 完了後に
 #     sandbox_init(3) で適用する（不可逆）。`(deny default)` 起点で、子プロセス（fork・exec）は許さない。
 #   - 読めるのは設定が指すファイル（設定ファイル・証明書・鍵・CA・トークン・JWKS・WASM モジュール。
-#     ファイルはディレクトリごと）・静的ルートと、システムのパス（/usr/lib・/System・/private/etc 等）だけ（F-282）。
+#     ファイルはディレクトリごと）・静的ルートと、システムのパス（/usr/lib・/System・/private/etc 等）だけ。
 #   - 書けるのはログ・ディスクキャッシュ・ACME の保存先・upload_tmp_dir・UDS だけ。
 #   - 許すパスは起動時に決まる。リロードで新しい場所を指すと、証明書・鍵はリロードが失敗し（稼働中の設定のまま）、
 #     静的ルートは 404 になる（場所を変えるときは再起動）。
@@ -964,7 +962,7 @@ watch = false
 # enable_sandbox_macos = true
 
 # ============================================
-# Job Object 設定 (Windows専用、v0.6.0)
+# Job Object 設定 (Windows専用)
 # ============================================
 #
 # Windows ネイティブのプロセス制限機構（Linux の seccomp/Landlock、FreeBSD の
@@ -982,7 +980,7 @@ watch = false
 # enable_job_object_windows = true
 
 # ============================================
-# chroot 設定 (NetBSD専用、F-140)
+# chroot 設定 (NetBSD専用)
 # ============================================
 #
 # NetBSD には OpenBSD の pledge/unveil に相当するランタイム API が無い
@@ -1242,7 +1240,7 @@ watch = false
 #
 [http2]
 # SETTINGS_HEADER_TABLE_SIZE (HPACK動的テーブルサイズ)
-# 注: Huffman デコード自体は RFC 7541 固定符号の 4-bit LUT（F-121）で行い、
+# 注: Huffman デコード自体は RFC 7541 固定符号の 4-bit LUTで行い、
 # 本設定は動的テーブル（文字列リテラルの参照圧縮）のサイズ上限を制御する。
 # デフォルト: 65536 (64KB) - high-performance設定
 # RFC 7540標準: 4096 (4KB)
@@ -1341,14 +1339,14 @@ watch = false
 #   - quiche (Cloudflare製) を使用
 #
 [http3]
-# HTTP/3 を有効化する（F-200。既定: false）。listen と [tls] が必要
+# HTTP/3 を有効化する（既定: false）。listen と [tls] が必要
 # enabled = true
 # HTTP/3リッスンアドレス（UDP）
 # 未指定の場合は server.listen と同じアドレスを使用
 # listen = "127.0.0.1:443"
 
 # ====================
-# Alt-Svc（HTTP/3 広告、F-94）— [http3] に集約
+# Alt-Svc（HTTP/3 広告）— [http3] に集約
 # ====================
 # [http3] enabled = true のとき、HTTP/1.1・HTTP/2 応答へ Alt-Svc を付与する。
 # 既定: true（広告する）。false で抑制。
@@ -1365,7 +1363,7 @@ watch = false
 # max_idle_timeout = 30000
 
 # 最大UDPペイロードサイズ（経路 MTU の探索の上限）
-# デフォルト: 1452（v0.8.0 で 1350 から変更。MTU 1500 の IPv6 で載る最大）
+# デフォルト: 1452（MTU 1500 の IPv6 で載る最大）
 # ジャンボフレーム環境: 9000
 # max_udp_payload_size = 1452
 
@@ -1399,12 +1397,12 @@ watch = false
 # initial_max_streams_uni = 100
 
 # ------------------------------------------
-# quiche 輻輳制御 / Pacing / バッチ（F-124）
+# quiche 輻輳制御 / Pacing / バッチ
 # ------------------------------------------
 # QUIC 輻輳制御アルゴリズム（quiche set_cc_algorithm_name）
 # 受け付ける値: "reno" | "cubic" | "bbr" | "bbr2" | "bbr2_gcongestion"
-# v0.8.0 で既定を "bbr" から "cubic" に変えた（veil は pacing の送出時刻を守らずに送るため、BBR は
-# 送出が一気になって受け手で捨てられ再送が増えた。CUBIC で HTTP/3 の 54KB が FreeBSD +8〜20%・Linux +4〜6%）。
+# 既定は "cubic"（veil は pacing の送出時刻を守らずに送るため、BBR は
+# 送出が一気になって受け手で捨てられ再送が増える）。
 # デフォルト: "cubic"
 # cc_algorithm = "cubic"
 
@@ -1420,7 +1418,7 @@ watch = false
 # デフォルト: true
 # hystart = true
 
-# 楽観的 ACK（届いていないパケットの ACK。RFC 9000 §21.4）を見つけるためにパケット番号を飛ばす頻度（F-306）
+# 楽観的 ACK（届いていないパケットの ACK。RFC 9000 §21.4）を見つけるためにパケット番号を飛ばす頻度
 #   "on_growth"  : 輻輳窓が最後に確かめた窓（確かめるまでの間の最小の窓）の 2 倍に達したときだけ飛ばす。
 #                  窓が伸びる間（スロースタート）はおよそ 1 往復に 1 回確かめ、伸びなくなった接続には穴を足さない。
 #                  損失を隠す相手は、次に確かめるまでに窓を確かめた窓の 2 倍までしか広げられない
@@ -1439,28 +1437,26 @@ watch = false
 # 【環境変数による受信バックエンドの切替（設定キーではない）】
 #   VEIL_H3_MULTISHOT=0 … io_uring の RECVMSG バックエンドを無効化し POLL + recvmmsg へ落とす
 #   VEIL_H3_BUFRING=1   … 実験的。真の IORING_RECV_MULTISHOT + provided buffer ring を使う。
-#                         **既定は無効**（試したカーネルが IORING_REGISTER_PBUF_RING を拒否し、
-#                         実機で検証できていないため）。登録・アームに失敗した場合は自動的に
-#                         従来のパイプライン受信へフォールバックする。
+#                         **既定は無効**（IORING_REGISTER_PBUF_RING を拒否するカーネルがあるため）。登録・アームに失敗した場合は自動的に
+#                         パイプライン受信へフォールバックする。
 
-# 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096、F-152）
+# 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096）
 #
 # **reactor バックエンド専用**（FreeBSD / OpenBSD / NetBSD / macOS、および Linux の
 # `--features epoll` ビルド）。Linux 既定の io_uring バックエンドは、空のソケットで待つ
 # IORING_OP_RECVMSG を 1 本と、溜まったデータグラムを掻き出す MSG_DONTWAIT の
-# IORING_OP_RECVMSG を最大 mmsg_batch_size - 1 本使うパイプライン方式（F-130・F-311）のため
+# IORING_OP_RECVMSG を最大 mmsg_batch_size - 1 本使うパイプライン方式のため
 # 本設定は参照しない（指定しても無視される）。
 #
 # reactor 経路は「読み込み可能になったら recv を繰り返して掻き出す」形をとる。本設定は
 # その 1 イテレーションあたりの合計データグラム数の上限で、**大きくするほど
 # select/タイマー往復と接続スイープの固定費を多くのデータグラムへ償却できる**。
-# F-151 の実験では、1 イテレーションで扱うデータグラム数を増やすとスループットが
-# 3.2 倍になった（128 接続・小レスポンス）。
+# 1 イテレーションで扱うデータグラム数を増やすと、小レスポンスが多い負荷ではスループットが
+# 大きく伸びる。
 #
 # ただし drain 中は送信・タイムアウト処理・バックエンド通知が待たされるため、
 # 大きくしすぎるとレイテンシ（特に p99）が悪化する。スループット重視なら 256〜1024、
-# レイテンシ重視なら 64 付近を推奨する（v0.8.0 より前の既定は 64。1024 で FreeBSD の
-# HTTP/3 3B が 37% 伸び、p99 は 11 → 14ms）。
+# レイテンシ重視なら 64 付近を推奨する。
 # 受信バッファは mmsg_batch_size 個ぶんを使い回すだけなので、本値を大きくしても
 # メモリ使用量は増えない。
 #
@@ -1505,13 +1501,13 @@ watch = false
 #   - システムコール回数の削減
 #   - CPU使用率の低減
 #
-# 実装メモ（F-33）:
+# 実装メモ:
 #   - 送信は同一宛先・同一サイズの QUIC パケットを連結し 1 回の sendmsg(UDP_SEGMENT) で送出。
 #   - 受信は recvmsg(2) + UDP_GRO で同一フローの複数データグラムを集約受信し、受信バッファを
 #     再利用してデータグラム毎のヒープ確保とコピーを排除（ゼロコピー受信）。
 #   - 非対応カーネルでは単発データグラム送受信に自動フォールバックする（false 相当の挙動）。
 #   - 本設定と独立に、HTTP/3 データプレーンは recvmmsg(2)/sendmmsg(2) で複数データグラム
-#     （異なる接続宛も含む）を 1 システムコールにバッチングする（F-115。常時有効）。
+#     （異なる接続宛も含む）を 1 システムコールにバッチングする（常時有効）。
 #     コンテナ実行時は seccomp 許可リストに recvmmsg/sendmmsg が必要
 #     （docker/assets/security/seccomp.json は対応済み）。
 #
@@ -1521,9 +1517,9 @@ watch = false
 #   - Linux 5.0+ でサポート（他の OS では無視）
 #   - 経路のデバイスが GSO で送れない（チェックサムのオフロードが無い・IPsec 等でカーネルが
 #     EIO / EINVAL を返す）ときは、そのソケットの GSO を自動で切り、拒まれた束を 1 パケットずつ
-#     送り直す（warn を 1 回出す。F-305）
+#     送り直す（warn を 1 回出す）
 #
-# デフォルト: true（F-305。以前は false）
+# デフォルト: true
 #
 # gso_gro_enabled = true
 
@@ -1552,7 +1548,7 @@ watch = false
 
 
 # ==========================================
-# 管理 API（F-20: キャッシュ Purge）
+# 管理 API（キャッシュ Purge）
 # ==========================================
 #
 # キャッシュの無効化（Purge）を行う管理エンドポイント。
@@ -1569,7 +1565,7 @@ watch = false
 # enabled = true
 # path_prefix = "/__admin"
 # secret = "changeme"
-# # アクセスを許可するIPアドレス/CIDR（空の場合は loopback と UDS のリスナーだけ。v0.10.0 より前は全IP。
+# # アクセスを許可するIPアドレス/CIDR（空の場合は loopback と UDS のリスナーだけ。
 # # 全許可は ["0.0.0.0/0", "::/0"]）
 # # 秘密は定数時間で比べ、認証の失敗が IP ごとに 1 分 10 回を超えるとその IP は正しい秘密でも 401 になる
 # allowed_ips = ["127.0.0.1", "::1", "10.0.0.0/8"]
@@ -1594,9 +1590,9 @@ watch = false
 #   veil_uring_cq_overflow_total            io_uring の完了キューが溢れた回数（io_uring のバックエンドのみ。0 以外ならリングが小さい）
 #   veil_allocator_bytes{state}             veil-alloc のメモリ量（active / dirty / huge / purged_total。veil-alloc ビルドのみ）
 #   veil_allocator_count{kind}              veil-alloc の構造数（segments / cached_segments / heaps / abandoned_heaps / remote_frees_total）
-#   veil_proxy_vds_connected 等             VDS の状態（[vds] 有効時のみ。F-211、[vds] の節を参照）
+#   veil_proxy_vds_connected 等             VDS の状態（[vds] 有効時のみ。[vds] の節を参照）
 #
-# ラベルの値は決まった範囲に収める（でたらめな Host・メソッド・gRPC のパスで系列を増やされないように。B-158）:
+# ラベルの値は決まった範囲に収める（でたらめな Host・メソッド・gRPC のパスで系列を増やされないように）:
 #   host   … 要求の Host が当たったルートの host 条件（設定に書いたまま。"*.example.com" など）。当たらなければ "other"
 #            （host 条件の無い設定では全部 "other"）
 #   method … GET / HEAD / POST / PUT / DELETE / CONNECT / OPTIONS / TRACE / PATCH、ほかは "OTHER"
@@ -1605,7 +1601,7 @@ watch = false
 # # メトリクスエンドポイントのパス（デフォルト: "/__metrics"）
 # path = "/metrics"
 #
-# # アクセスを許可するIPアドレス/CIDR（空の場合は loopback と UDS のリスナーだけ。v0.10.0 より前は全IP。
+# # アクセスを許可するIPアドレス/CIDR（空の場合は loopback と UDS のリスナーだけ。
 # # 全許可は ["0.0.0.0/0", "::/0"]）
 # # 例: 内部ネットワークとlocalhostのみ許可
 # allowed_ips = [
@@ -1619,7 +1615,7 @@ watch = false
 
 
 # ==========================================
-# OpenTelemetry（F-10 Phase 1: OTLP/HTTP メトリクス）
+# OpenTelemetry（OTLP/HTTP メトリクス）
 # ==========================================
 #
 # opentelemetry feature 有効時のみ動作。専用の std スレッドで
@@ -1647,15 +1643,14 @@ watch = false
 # WASM拡張を有効化（デフォルト: false）
 # enabled = true
 
-# Wasm を Cranelift ネイティブ JIT ではなく Pulley インタープリタで実行する（F-135）
+# Wasm を Cranelift ネイティブ JIT ではなく Pulley インタープリタで実行する
 # デフォルト: false（= Cranelift JIT でネイティブコードを生成・実行）
 # true にすると `Config::target("pulley64"/"pulley32")` を指定し、ネイティブコードを
 # 一切生成しない。W^X 制約のある環境・実行可能 mmap を許可できない環境向け。
 # ネイティブ JIT より実行速度は低下する。
 # 注意: OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの値は常に
-# 無視され、常に Pulley インタープリタが使われる（B-52: OpenBSD は SIGSEGV を避ける
-# 必須対応。B-55: NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は third_party/wasmtime
-# （veil-proxy-wasmtime）を使うため Pulley 専用）。
+# 無視され、常に Pulley インタープリタが使われる（OpenBSD は SIGSEGV を避けるため必須。NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は
+# JIT に対応しない wasmtime を使うため Pulley 専用）。
 # OpenBSD・NetBSD では、[wasm] enabled = true のとき interpreter = true を書かない限り
 # （既定の false を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。
 # FreeBSD aarch64 では出ません。
@@ -1703,7 +1698,6 @@ watch = false
 # フィルタが失敗した（トラップ・CPU や時間の上限・インスタンスを作れない・起動時のコールバックの失敗・
 # 待てない Pause）ときの扱い。"fail_closed"（503）・"fail_open"（そのモジュールを飛ばして続ける）・
 # "fail_reload"（503 にして使い回しているインスタンスを作り直す）。[[wasm.modules]] の failure_policy で上書きできる。
-# 0.11.0 より前は常に fail_open 相当だった
 # デフォルト: "fail_closed"
 # failure_policy = "fail_closed"
 
@@ -1723,22 +1717,22 @@ watch = false
 # [[wasm.modules]]
 # name = "auth_filter"         # モジュール名（一意識別子）
 # path = "/etc/veil/wasm/auth.wasm"  # .wasm または .cwasm ファイルパス
-# configuration = '{"key": "value"}'  # プラグイン設定（JSON文字列。後方互換の従来方式）
+# configuration = '{"key": "value"}'  # プラグイン設定（JSON文字列。TOML テーブルでも書ける。下記）
 #
-# # F-271: VM の文脈を要求をまたいで使い回す（既定 false）。true なら `_start`・`proxy_on_vm_start`・
+# # VM の文脈を要求をまたいで使い回す（既定 false）。true なら `_start`・`proxy_on_vm_start`・
 # # `proxy_on_configure` はインスタンスを作るときに 1 回だけ走り、要求ごとは http context の作成
 # # （`proxy_on_context_create`）とコールバックだけになる（Envoy と同じ寿命。フィルタのグローバル変数・
 # # root context の状態が要求をまたいで残る）。トラップしたインスタンスは捨てて作り直す。
 # instance_reuse = false
 #
-# # F-293: このモジュールが失敗したときの扱い（[wasm.defaults] の failure_policy を上書き）
+# # このモジュールが失敗したときの扱い（[wasm.defaults] の failure_policy を上書き）
 # # failure_policy = "fail_open"
 #
-# # F-271: 起動時（と設定のリロード時）に読むファイル。値はプロパティ `plugin_data.<名前>` で読める
+# # 起動時（と設定のリロード時）に読むファイル。値はプロパティ `plugin_data.<名前>` で読める
 # # （capabilities の allowed_properties に "plugin_data.*" 等を含めたときだけ読める）。要求ごとのファイルの読み取りは無い。
 # # data_files = { dataset = "/etc/veil/data/dataset.json" }
 #
-# # F-148: configuration は TOML テーブルでも記述できる。JSON オブジェクトへ変換して
+# # configuration は TOML テーブルでも記述できる。JSON オブジェクトへ変換して
 # # からモジュールへ渡す（モジュール側の実装は変更不要）。上の文字列方式と併用不可
 # # （同じ [[wasm.modules]] ブロックではどちらか一方のみ）。
 # # [wasm.modules.configuration]
@@ -1746,7 +1740,7 @@ watch = false
 # # max_body_size = 65536
 # # patterns = ["union select", "<script"]
 #
-# # F-148: ルート単位で configuration を上書きしたい場合は [[route]] 側の
+# # ルート単位で configuration を上書きしたい場合は [[route]] 側の
 # # [route.module_configuration.<モジュール名>] を使う（下記 [[route]] セクション参照）。
 # # 両方 TOML テーブルならディープマージ（同名キーはルート優先）、
 # # どちらかが文字列（JSON）の場合はルート側の値で完全置換される。
@@ -1814,8 +1808,8 @@ watch = false
 #   - round_robin: ラウンドロビン（順番に振り分け、デフォルト）
 #   - least_conn: Least Connections（接続数が最小のサーバーを選択）
 #   - ip_hash: クライアントIPハッシュ（同一クライアントは同一サーバーへ）
-#   - weighted: 重み付きラウンドロビン（F-19、servers の weight に比例）
-#   - consistent_hash: コンシステントハッシュ（F-19、150 vnode リング）
+#   - weighted: 重み付きラウンドロビン（servers の weight に比例）
+#   - consistent_hash: コンシステントハッシュ（150 vnode リング）
 #       hash_key で "ip"(既定) / "header:X-User-Id" / "cookie:session_id" を指定
 #
 # Weighted / Consistent Hash / レジリエンス設定の例:
@@ -1831,7 +1825,7 @@ watch = false
 # hash_key = "header:X-User-Id"   # 省略時は "ip"
 # servers = ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
 #
-#   # サーキットブレーカー（F-06、サーバー単位）
+#   # サーキットブレーカー（サーバー単位）
 #   [upstreams."ch-pool".circuit_breaker]
 #   enabled = true
 #   failure_threshold = 5       # この失敗回数で Open
@@ -1841,7 +1835,7 @@ watch = false
 #   success_threshold = 2       # HalfOpen でこの成功回数で Closed
 #   trip_on_timeout = true
 #
-#   # 異常検知（F-06、パッシブ Outlier Detection）
+#   # 異常検知（パッシブ Outlier Detection）
 #   [upstreams."ch-pool".outlier_detection]
 #   enabled = true
 #   error_rate_threshold = 0.5  # エラー率がこれを超えると排除
@@ -1884,7 +1878,7 @@ watch = false
 #   verify_cert = true
 
 # ------------------------------------------
-# TCPヘルスチェック（F-22）
+# TCPヘルスチェック
 # ------------------------------------------
 # TCP接続確立の可否のみを確認。データベースなど非HTTPバックエンド向け。
 #
@@ -1900,7 +1894,7 @@ watch = false
 #   healthy_threshold = 1
 
 # ------------------------------------------
-# gRPCヘルスチェック（F-22）
+# gRPCヘルスチェック
 # ------------------------------------------
 # gRPC Health Checking Protocol (grpc.health.v1.Health/Check) でチェック。
 # path にサービス名を指定（空文字 = サーバー全体チェック）。
@@ -1919,7 +1913,7 @@ watch = false
 #   healthy_threshold = 2
 
 # ------------------------------------------
-# Unix ドメインソケット（UDS）バックエンド（F-170、`cfg(unix)` のみ）
+# Unix ドメインソケット（UDS）バックエンド（unix 系のみ）
 # ------------------------------------------
 # 上流バックエンドへ AF_UNIX で接続できます。表記は nginx の
 # `proxy_pass http://unix:/path/to.sock:/uri;` と同じです。
@@ -1982,9 +1976,9 @@ watch = false
 # # 注意: 本番環境では false を推奨
 # tls_insecure = false
 #
-# # 上流の mTLS（F-217）。Proxy の action（type = "Proxy"）にも同じキーを書ける
+# # 上流の mTLS。Proxy の action（type = "Proxy"）にも同じキーを書ける
 # #   tls_client_cert / tls_client_key: 上流へ出すクライアント証明書と秘密鍵（PEM、組で指定）
-# #   tls_ca:       上流の証明書の信頼アンカー（F-259）。"builtin"（組み込みの公開 CA）・"system"（OS の信頼ストア）・
+# #   tls_ca:       上流の証明書の信頼アンカー。"builtin"（組み込みの公開 CA）・"system"（OS の信頼ストア）・
 # #                 PEM のパスのどれか、またはその配列（和集合）。書くと [tls_client] ca を置き換える。
 # #                 省略時は [tls_client] ca。ファイル名が system・builtin のときは "./system" と書く
 # #   expected_san: 上流の証明書の SAN の期待値（DNS 名・URI・IP。どれかが一致すれば受ける。
@@ -1995,12 +1989,12 @@ watch = false
 # tls_ca = "/etc/veil/upstream-ca.pem"       # 例: tls_ca = "system" / ["system", "/etc/veil/upstream-ca.pem"]
 # expected_san = ["spiffe://cluster.local/ns/default/sa/backend"]
 #
-# # HTTPS 上流で HTTP/2 を使うか（F-175、デフォルト: "auto"）
+# # HTTPS 上流で HTTP/2 を使うか（デフォルト: "auto"）
 # #   "auto": HTTP/2・HTTP/3 で受けた要求は ALPN で h2, http/1.1 を提示し、上流が選んだ方で話す
-# #           （h2 なら多重化接続 F-174）。HTTP/1.1 で受けた要求は HTTP/1.1 のまま（その方が速い）。
+# #           （h2 なら多重化接続）。HTTP/1.1 で受けた要求は HTTP/1.1 のまま（その方が速い）。
 # #           上流が http/1.1 を選んだ結果はワーカーごとに 5 分間覚える
 # #   "on"  : HTTP/2 を必須にする（HTTP/1.1 で受けた要求も。上流が h2 を選ばなければ 502）
-# #   "off" : ALPN は http/1.1 のみ（v0.7 までの挙動）
+# #   "off" : ALPN は http/1.1 のみ
 # # サーバー単位（{ url = "https://...", http2 = "off" }）やルートの url 指定でも書ける
 # http2 = "auto"
 #
@@ -2083,10 +2077,9 @@ watch = false
 # 静的ディレクトリ配信
 # ------------------------------------------
 #
-# 【mode = "memory" の注意（F-159）】
+# 【mode = "memory" の注意】
 # memory モードのファイルは **設定ロード時に 1 回だけ読み込まれ**、以降はメモリから配信される。
 # ディスク上のファイルを差し替えた場合は設定リロード（SIGHUP）が必要。
-# （F-159 以前はリクエストごとに読み直しており、memory モードの意味を成していなかった。）
 
 # デフォルトインデックス (index.html)
 # [[route]]
@@ -2104,17 +2097,17 @@ watch = false
 # enabled = true
 # valid_duration_secs = 300  # 5分（静的ファイルは変更頻度が低い）
 # max_entries = 50000
-# watch = true  # ディスクの変更を通知で追従する（F-272。既定は [performance] open_file_cache_watch）
-# # 静的ファイル本体キャッシュ設定（F-146、ルーティングごと、グローバル設定を上書き）
+# watch = true  # ディスクの変更を通知で追従する（既定は [performance] open_file_cache_watch）
+# # 静的ファイル本体キャッシュ設定（ルーティングごと、グローバル設定を上書き）
 # # ファイル本体をユーザ空間メモリに保持し、リクエストごとのオフロード読み込みを削減します。
 # # HTTP/1.1 は kTLS と FreeBSD の平文では sendfile(2) で送るので対象外（Linux の平文・rustls は使う）
 # [route.static_file_cache]
 # enabled = true
 # valid_duration_secs = 300
 # max_file_size_bytes = 2097152  # 2 MiB
-# watch = true  # ディスクの変更を通知で追従する（F-272。既定は [static_file_cache] watch）
+# watch = true  # ディスクの変更を通知で追従する（既定は [static_file_cache] watch）
 
-# 事前圧縮したファイル（F-294。nginx の gzip_static / brotli_static 相当）
+# 事前圧縮したファイル（nginx の gzip_static / brotli_static 相当）
 # app.js の隣の app.js.br・app.js.gz・app.js.zst を圧縮せずに返す（sendfile・kTLS のまま）。
 # 値は "br"（.br）・"gzip"（.gz）・"zstd"（.zst）。並びは同じ q のときの優先順。
 # 元のファイルより古い兄弟は使わない。このルートの応答には常に Vary: Accept-Encoding を付ける。
@@ -2181,7 +2174,7 @@ watch = false
 # type = "Proxy"
 # url = "https://192.168.1.100:443"
 # sni_name = "api.internal.example.com"
-# http2 = "auto"  # HTTPS 上流の HTTP/2（F-175）: "auto"（デフォルト）/ "on" / "off"
+# http2 = "auto"  # HTTPS 上流の HTTP/2: "auto"（デフォルト）/ "on" / "off"
 # 
 # セキュリティ設定付きプロキシ
 # - 許可メソッド: GET, POST, PUT のみ
@@ -2199,7 +2192,7 @@ watch = false
 # allowed_methods = ["GET", "POST", "PUT"]
 # max_request_body_size = 5_242_880
 # backend_connect_timeout_secs = 10
-# # クライアント IP・ルートごと、全ワーカー共通の分間上限（B-31。0 = 無制限）
+# # クライアント IP・ルートごと、全ワーカー共通の分間上限（0 = 無制限）
 # rate_limit_requests_per_min = 60
 
 # --- [route.security] のその他の設定キー（デフォルト値と説明） ---
@@ -2221,7 +2214,7 @@ watch = false
 # max_request_header_size = 8192
 #
 # バックエンド接続プール: ホストごとの最大アイドル接続数（HTTP/1.1・HTTPS。HTTP/3 ワーカーの
-# HTTP/1.1 上流プール〈B-104〉にも適用）。HTTP/2 上流〈use_h2c〉は接続を多重化する（F-174）ため
+# HTTP/1.1 上流プールにも適用）。HTTP/2 上流〈use_h2c〉は接続を多重化するため
 # 本数の上限は持たず、相手の SETTINGS_MAX_CONCURRENT_STREAMS が埋まったときだけ接続を足す
 # max_idle_connections_per_host = 256
 #
@@ -2235,8 +2228,8 @@ watch = false
 # remove_response_headers = ["Server", "X-Powered-By"]
 #
 # WebSocket のポーリングの設定（websocket_poll_mode・websocket_poll_timeout_ms・websocket_poll_max_timeout_ms・
-# websocket_poll_backoff_multiplier）は v0.11.0 で廃止し、無視する（中継は両方向を同時に待つのでポーリングしない。B-306）。
-# 既存の設定が読めるようキーは受け付ける。
+# websocket_poll_backoff_multiplier）は廃止済みで、無視する（中継は両方向を同時に待つのでポーリングしない）。
+# 既存の設定が読めるようキーは受け付ける（websocket_poll_mode に "fixed"・"adaptive" 以外を書くと設定のエラー）。
 # アップグレード（101）の後のトンネルで、どちらの向きにもこの秒数データが流れなければ閉じる（0 = 無制限。デフォルト: 0）
 # websocket_idle_timeout_secs = 0
 
@@ -2308,7 +2301,7 @@ watch = false
 # [[route]]
 # # WASMモジュール名のリスト（このルートに適用するWASMモジュール）
 # modules = ["header_filter", "waf_filter"]
-# # F-148: ルート単位でモジュール設定を上書きする（モジュール名 → 設定値）。
+# # ルート単位でモジュール設定を上書きする（モジュール名 → 設定値）。
 # # 値の型は [[wasm.modules]] の configuration と同じ（文字列 or テーブル）。
 # # ここに書けるのは上の modules に列挙したモジュール名のみ（それ以外は設定エラー）。
 # [route.module_configuration.waf_filter]
@@ -2461,12 +2454,12 @@ watch = false
 #   
 #   # インメモリキャッシュ最大サイズ（バイト）
 #   # デフォルト: 100MB (104857600)
-#   # まだルートごとには効かない（全ルートで 100MB のメモリのキャッシュ 1 つを共有する。B-494）。
+#   # まだルートごとには効かない（全ルートで 100MB のメモリのキャッシュ 1 つを共有する）。
 #   # このルートが保存する応答 1 つの大きさの上限にだけ使う（10MB を超える応答は保存しない）
 #   max_memory_size = 104857600
 #   
 #   # ディスクキャッシュパス（大きいレスポンス用）
-#   # まだ使わない（B-494。下の max_disk_size・memory_threshold も同じ）
+#   # まだ使わない（下の max_disk_size・memory_threshold も同じ）
 #   disk_path = "/var/cache/veil/api"
 #   
 #   # ディスクキャッシュ最大サイズ（バイト）
@@ -2531,7 +2524,7 @@ watch = false
 #   # バッファリング設定
 #   [route.buffering]
 #   # バッファリングモード: "streaming", "full", "adaptive"
-#   # - streaming: ストリーミング転送（従来の動作、デフォルト）
+#   # - streaming: ストリーミング転送（デフォルト）
 #   # - full: フルバッファリング（全レスポンスをバッファ後に転送）
 #   # - adaptive: 適応型（小さいレスポンスはフル、大きいレスポンスはストリーミング）
 #   # 注: mode は HTTP/2 リクエスト（アップロード）方向にも適用される。
@@ -2539,7 +2532,7 @@ watch = false
 #   #     chunked でストリーミングし、full ではアップロードを全バッファしてから転送する。
 #   # 注: HTTP/3 でも mode が適用される。streaming/adaptive では適格な Proxy リクエスト/
 #   #     レスポンスをアクターモデル（メインループ⇔バックエンドタスク）で双方向ストリーミング
-#   #     転送し、full では従来どおり全バッファする（TLS バックエンドは当面バッファ経路）。
+#   #     転送し、full では全バッファする（TLS バックエンドは当面バッファ経路）。
 #   mode = "adaptive"
 #   
 #   # 適応型モードの閾値（バイト）
@@ -2640,11 +2633,11 @@ watch = false
 #   add_request_headers = { "X-Real-IP" = "$client_ip", "X-Forwarded-Proto" = "https" }
 #   # バックエンドに転送前にヘッダーを削除
 #   remove_request_headers = ["X-Debug-Token"]
-#   # 転送ヘッダ（X-Forwarded-For・X-Real-IP・X-Forwarded-Proto・Forwarded）の扱い（v0.10.0）
+#   # 転送ヘッダ（X-Forwarded-For・X-Real-IP・X-Forwarded-Proto・Forwarded）の扱い
 #   #   "append"（既定）: trusted_proxies に入らないクライアントが送ったこれらは送らず、
 #   #                     X-Forwarded-For にクライアントの IP を入れる。trusted_proxies からは受けた値を残し、
 #   #                     クライアントの IP を X-Forwarded-For の別の行として足す
-#   #   "passthrough"   : 受けたまま送り、何も足さない（v0.10.0 より前の動き）
+#   #   "passthrough"   : 受けたまま送り、何も足さない
 #   # add_request_headers に X-Forwarded-For があればそちらを使う。X-Real-IP は既定では足さない
 #   forwarded_headers = "append"
 #   # 転送ヘッダを信頼する送信元（前段のロードバランサ等）
@@ -2674,7 +2667,7 @@ watch = false
 # # /legacy/users → https://example.com/v2/users
 
 # ------------------------------------------
-# 固定応答・ルート単位のトラフィック制御（F-219）
+# 固定応答・ルート単位のトラフィック制御
 # ------------------------------------------
 # 固定応答（Envoy の direct_response 相当）
 # [route.action]
@@ -2683,7 +2676,7 @@ watch = false
 # body = "ok"
 # content_type = "text/plain"  # 任意
 #
-# F-271: Respond のルートにも [[route]] の modules を付けられる。フィルタが send_local_response で応答すれば
+# Respond のルートにも [[route]] の modules を付けられる。フィルタが send_local_response で応答すれば
 # それを返し、しなければこの固定応答を返す（上流の無い、フィルタだけで答えるルート）。要求本文のフェーズ
 # （on_http_request_body）も HTTP/1.1・HTTP/2・HTTP/3 の全部で走る（allow_request_body_read のモジュールがあるとき）。
 # [[route]]
@@ -2706,7 +2699,7 @@ watch = false
 # [route.traffic.fault]
 # abort_status = 503
 # abort_percent = 5.0          # 0〜100、既定 100
-# # CORS（F-273）: プリフライト（OPTIONS + Origin + Access-Control-Request-Method）に 200 で答え、
+# # CORS: プリフライト（OPTIONS + Origin + Access-Control-Request-Method）に 200 で答え、
 # # 実際の応答（File・Proxy・Handler・Redirect・Respond）にも許可したオリジンなら Access-Control-Allow-Origin 等を足す
 # [route.traffic.cors]
 # allow_origins = ["https://app.example.com"]   # 完全一致、または "*"
@@ -2719,7 +2712,7 @@ watch = false
 #                              # veil が足すときは上流の Allow-Credentials・Expose-Headers をいつも除く）
 # reject_disallowed = false    # true: 許可しない Origin の要求に 403（既定は処理して CORS のヘッダを付けないだけ）
 #
-# JWT の検証（F-220、`jwt` feature）。トークン無し・検証できない → 401、require_claims を満たさない → 403
+# JWT の検証（`jwt` feature）。トークン無し・検証できない → 401、require_claims を満たさない → 403
 # [route.jwt]
 # issuer = "https://auth.example.com"      # "iss"（空なら見ない）
 # audiences = ["api"]                      # どれかが "aud" に入っていること（空なら見ない）
@@ -2769,7 +2762,7 @@ watch = false
 # use_h2c = true  # gRPC は H2C が必要
 
 # ==========================================
-# L4 ストリームプロキシ設定（F-18、UDP は F-124）
+# L4 ストリームプロキシ設定
 # ==========================================
 #
 # TCP/UDPレイヤーのロードバランシングプロキシ。
@@ -2778,23 +2771,20 @@ watch = false
 # 注意: --features l4-proxy でビルドする必要があります（full に含まれます）
 # 注意: L4リスナーは起動時にバインドするため SIGHUP でのホットリロードは不可
 #
-# スレッドモデル（F-156）:
+# スレッドモデル:
 #   TCP リスナーは [server].threads と同じ数のワーカースレッドで起動し、各ワーカーが
 #   SO_REUSEPORT（FreeBSD は SO_REUSEPORT_LB）でリスナーソケットを複製して
 #   独立したイベントループで accept・転送する（HTTP/H2C ワーカーと同じ方式）。
-#   F-156 より前は threads の値に関わらず **1 スレッドでしか動作していなかった**ため、
-#   マルチコア環境では L4 のスループットが頭打ちになっていた
-#   （FreeBSD 実測で対 nginx 0.58 → 1.09 に改善）。
 #   ロードバランシング状態（ラウンドロビン位置・上流ごとの接続数）と max_connections の
 #   カウンタは全ワーカーで共有されるため、ワーカー数を増やしても分散精度と上限は保たれる。
 #
-#   UDP リスナーは従来どおりシングルスレッド（セッションテーブルがワーカー間で
+#   UDP リスナーはシングルスレッド（セッションテーブルがワーカー間で
 #   分断されるため。マルチワーカー化には別途設計が必要）。
 #
 # 設定項目:
 #   name: リスナー名（ログ・メトリクス識別用）
 #   listen: バインドアドレス（例: "0.0.0.0:3306"）
-#   protocol: トランスポートプロトコル（"tcp"（デフォルト）/ "udp"、F-124）
+#   protocol: トランスポートプロトコル（"tcp"（デフォルト）/ "udp"）
 #     省略時は既存構成との後方互換のため "tcp" のまま。
 #   lb: ロードバランシング方式（"round_robin"（デフォルト）/ "least_conn"）
 #   tls: TLSモード（"none"（デフォルト）/ "passthrough" / "terminate"）
@@ -2825,14 +2815,14 @@ watch = false
 # max_connections = 200
 # connect_timeout_secs = 5
 # idle_timeout_secs = 600
-# # WASM network filter モジュール名一覧（F-133、wasm feature 必須）。
+# # WASM network filter モジュール名一覧（wasm feature 必須）。
 # # 省略時・空リストの場合は WASM 無効で splice/ゼロコピー転送のまま
 # # （ホットパス絶対規則: コスト増なし）。指定すると splice を使わず
 # # ユーザー空間バッファ経由の転送へ切り替わる。参照するモジュール名は
 # # 有効な [wasm] の modules で定義済みであること。TCP のみ（protocol = "udp"
 # # のリスナーに書くと設定を拒否する）。
 # wasm_modules = ["network_filter"]
-# # F-148: L4 リスナー単位のモジュール設定上書き（HTTP route と同じ合成規則）。
+# # L4 リスナー単位のモジュール設定上書き（HTTP route と同じ合成規則）。
 # # ここに書けるのは上の wasm_modules に列挙したモジュール名のみ。
 # # [l4.module_configuration.network_filter]
 # # mode = "log_only"
@@ -2904,7 +2894,7 @@ watch = false
 #   addr = "mysql2.internal:3306"
 
 # ------------------------------------------
-# 例5: DNS UDPプロキシ（F-124）
+# 例5: DNS UDPプロキシ
 # ------------------------------------------
 # UDPはセッションテーブル方式（クライアントアドレスをキーにした疑似セッション）で
 # 転送します。idle_timeout_secs 無通信でセッションを自動的に退去します。
@@ -2946,7 +2936,7 @@ watch = false
 # [api]
 # openapi_enabled = true            # /openapi.json と Swagger UI を公開する
 # openapi_path = "/docs"            # Swagger UI のパス
-# openapi_docs_ui = "embedded"      # Swagger UI の配り方（F-264）: "embedded"（同梱の資産。外へ通信しない。
+# openapi_docs_ui = "embedded"      # Swagger UI の配り方: "embedded"（同梱の資産。外へ通信しない。
 #                                   # openapi-ui-embedded feature が要る）・"cdn"・"off"（/openapi.json だけ）
 # openapi_docs_cdn_url = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.34.0"  # "cdn" のときの URL
 # openapi_json_path = "/openapi.json"
@@ -2956,41 +2946,41 @@ watch = false
 # max_body_size = 10485760          # ハンドラへ渡す本文の上限（バイト）
 # handler_threads = 0               # 同期関数・C 用ハンドラプールと Python のハンドラのスレッド数（0 = 既定）
 # tokio_threads = 2                 # tokio-compat-bridge で同梱する tokio ランタイムのワーカー数
-# grpc_max_message_size = 4194304   # 受信する gRPC メッセージ 1 つの上限（grpc-handler、F-197）
-# grpc_max_send_message_size = 0    # 送信する gRPC メッセージ 1 つの上限（0 = 無制限。超えたら RESOURCE_EXHAUSTED。F-209）
+# grpc_max_message_size = 4194304   # 受信する gRPC メッセージ 1 つの上限（grpc-handler）
+# grpc_max_send_message_size = 0    # 送信する gRPC メッセージ 1 つの上限（0 = 無制限。超えたら RESOURCE_EXHAUSTED）
 # grpc_response_compression = "none"   # gRPC の応答の圧縮: "none"・"gzip"・"deflate"（クライアントの grpc-accept-encoding が
-#                                      # 受けるときだけ。compression feature が必要。F-209）
+#                                      # 受けるときだけ。compression feature が必要）
 # grpc_response_compression_min_size = 1024   # これ未満の gRPC メッセージは圧縮しない（バイト）
-# grpc_web_cors_origins = []      # ブラウザから gRPC-Web で呼んでよい Origin（["*"] で全部。空ならプリフライトは 403。F-209）
-# upgrade_idle_timeout_secs = 300  # アップグレードした HTTP/1.1 の接続で読み取りが待てる秒数（0 = 無制限。F-261、既定は B-197）
-# websocket_max_message_size = 16777216   # 組み立て後の WebSocket のメッセージの上限（超えたら 1009 で閉じる。F-262）
+# grpc_web_cors_origins = []      # ブラウザから gRPC-Web で呼んでよい Origin（["*"] で全部。空ならプリフライトは 403）
+# upgrade_idle_timeout_secs = 300  # アップグレードした HTTP/1.1 の接続で読み取りが待てる秒数（0 = 無制限）
+# websocket_max_message_size = 16777216   # 組み立て後の WebSocket のメッセージの上限（超えたら 1009 で閉じる）
 # websocket_max_frame_size = 16777216     # WebSocket の 1 フレームの上限
-# websocket_ping_interval_secs = 30       # 黙った WebSocket にサーバから Ping を送るまでの秒数（0 = 送らない。B-197）
-# websocket_idle_timeout_secs = 120       # フレーム（Pong を含む）を受けない WebSocket を 1001 で閉じるまでの秒数（0 = 無制限。B-197）
+# websocket_ping_interval_secs = 30       # 黙った WebSocket にサーバから Ping を送るまでの秒数（0 = 送らない）
+# websocket_idle_timeout_secs = 120       # フレーム（Pong を含む）を受けない WebSocket を 1001 で閉じるまでの秒数（0 = 無制限）
 # websocket_compression = false           # permessage-deflate（RFC 7692）を交渉する（compression feature が必要）
 # openapi_websocket = true                # WebSocket のルートを OpenAPI に載せる
-# openapi_grpc = true                     # gRPC のメソッドを OpenAPI に載せる（POST /pkg.Svc/Method・x-grpc。F-265）
+# openapi_grpc = true                     # gRPC のメソッドを OpenAPI に載せる（POST /pkg.Svc/Method・x-grpc）
 # openapi_grpc_builtin = false            # grpc.health.v1・grpc.reflection.* も載せる
-# python_event_loops = 1                  # Python: async def・WebSocket を動かす常駐のイベントループの数（F-263）
+# python_event_loops = 1                  # Python: async def・WebSocket を動かす常駐のイベントループの数
 # python_event_loop = "auto"              # Python: "auto"（uvloop があれば使う）・"asyncio"・"uvloop"
 # python_event_loop_queue = 65536         # Python: 1 つのループで待てる呼び出しの数（一杯なら 503）
-# python_async_mode = "loop"              # Python: async def の実行先（"loop" = 常駐のループ、"pool" = 0.10 より前と同じ）
-# multipart_max_parts = 100               # multipart/form-data のパート数の上限（超えたら 413。F-266）
+# python_async_mode = "loop"              # Python: async def の実行先（"loop" = 常駐のループ、"pool" = ハンドラのプールのスレッドで完了まで動かす）
+# multipart_max_parts = 100               # multipart/form-data のパート数の上限（超えたら 413）
 # multipart_max_field_size = 1048576      # ファイルでないパートの大きさの上限
 # multipart_max_file_size = 0             # ファイルのパートの大きさの上限（0 = max_body_size）
-# multipart_max_total_size = 0            # 本文全体の上限。ストリーミングのルートにも効く（0 = max_body_size、multipart_max_file_size の方が大きければそちら。B-195）
+# multipart_max_total_size = 0            # 本文全体の上限。ストリーミングのルートにも効く（0 = max_body_size、multipart_max_file_size の方が大きければそちら）
 # multipart_max_header_size = 8192        # 1 パートのヘッダの大きさの上限
 # multipart_spool_threshold = 1048576     # Python の UploadFile・C の VEIL_ROUTE_FORM: これを超えるファイルは一時ファイルへ
 # upload_tmp_dir = "/var/tmp/veil"        # アップロードの名前の無い一時ファイルの置き場（既定は OS の一時ディレクトリ）
 # compression = false                     # ハンドラの応答を gzip・br で圧縮する（[route.compression] の無いハンドラのルートに
-#                                         # gzip・br、256 バイト以上、JSON・text/*・JavaScript・SVG の既定を入れる。compression feature が必要。F-270）
+#                                         # gzip・br、256 バイト以上、JSON・text/*・JavaScript・SVG の既定を入れる。compression feature が必要）
 
 # ==========================================
-# VDS（Veil Discovery Service、F-04）
+# VDS（Veil Discovery Service）
 # ==========================================
 # 制御プレーンからルート（[[route]]）とアップストリーム（[upstreams.<name>]）を動的に配信します。
 # xDS の State-of-the-World 相当（version_info・nonce・ACK/NACK）。転送は gRPC の双方向ストリーム
-# （既定、F-199。proto/veil/vds/v1/vds.proto）か REST-JSON のロングポーリング。
+# （既定。proto/veil/vds/v1/vds.proto）か REST-JSON のロングポーリング。
 # 受け取ったスナップショットは route 配列と upstreams 表を丸ごと置き換え（config.toml のルートは
 # マージされません）、通常のリロード経路（検証 → ArcSwap）で無停止に適用されます。検証に失敗した
 # スナップショットは拒否（NACK）され、前の設定のまま動きます。listen・TLS・[[l4]] など
@@ -3005,7 +2995,7 @@ watch = false
 # # 制御プレーンの URL（http://host:port[/base] または https://...）。gRPC は h2c / TLS（ALPN h2）で
 # # {server}/veil.vds.v1.VeilDiscoveryService/StreamSnapshots、REST は {server}/v1/discovery へ POST する
 # server = ""
-# # 制御プレーンを複数（冗長化、F-211）。指定すると server より優先。つながらない・ストリームが失敗したら
+# # 制御プレーンを複数（冗長化）。指定すると server より優先。つながらない・ストリームが失敗したら
 # # 次を試し、全部を 1 周したら retry_* のバックオフ
 # servers = ["http://cp-1:18000", "http://cp-2:18000"]
 # # 転送: "grpc"（双方向ストリーム。版が変わるとすぐ届く）または "rest"（ロングポーリング）
@@ -3030,16 +3020,16 @@ watch = false
 # # 応答本文（gRPC は 1 メッセージ）の上限（バイト）とリソース数の上限
 # max_response_bytes = 16777216
 # max_resources = 10000
-# # 起動時に最初のスナップショットを適用するまでリスナーを開かずに待つ上限（ミリ秒、0 = 待たない。F-211）。
+# # 起動時に最初のスナップショットを適用するまでリスナーを開かずに待つ上限（ミリ秒、0 = 待たない）。
 # # 期限を過ぎたら config.toml の設定で開始する（k8s のサイドカーで古い設定のまま要求を受けないため）
 # initial_fetch_timeout_ms = 0
 #
 # 状態は Prometheus（veil_proxy_vds_connected・veil_proxy_vds_applied_info{version_info}・
 # veil_proxy_vds_updates_total{result="applied|rejected"}・veil_proxy_vds_last_update_timestamp_seconds）と
-# 管理 API の GET {[admin] path_prefix}/vds（JSON）で見られます（F-211）。
+# 管理 API の GET {[admin] path_prefix}/vds（JSON）で見られます。
 
 # ==========================================
-# ACME（F-05）: 証明書の自動発行・更新（HTTP-01）
+# ACME: 証明書の自動発行・更新（HTTP-01）
 # ==========================================
 # Let's Encrypt 等から証明書を自動で発行・更新します。初回起動で [tls] の cert_path / key_path が
 # 無ければ仮の自己署名証明書を置き（特権降格・サンドボックスの前）、HTTP-01 の応答リスナーを
