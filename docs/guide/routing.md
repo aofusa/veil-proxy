@@ -29,7 +29,7 @@ Routes are evaluated in array order (first-match). All routes use the unified `[
 | `Proxy` | HTTPS proxy (with SNI) | `{ type = "Proxy", url = "https://192.168.1.100", sni_name = "api.example.com" }` |
 | `File` | Static file serving | `{ type = "File", path = "/var/www", mode = "sendfile" }` |
 | `Redirect` | HTTP redirect | `{ type = "Redirect", redirect_url = "https://new.example.com", redirect_status = 301 }` |
-| `Respond` | Fixed response (F-219) | `{ type = "Respond", status = 200, body = "ok", content_type = "text/plain" }` |
+| `Respond` | Fixed response | `{ type = "Respond", status = 200, body = "ok", content_type = "text/plain" }` |
 
 > **Note**: `Proxy` type uses either `url` (single backend) or `upstream` (load balancing). WebSocket is automatically supported for both. When connecting to HTTPS backends via IP, you can specify the SNI name with `sni_name`.
 
@@ -276,7 +276,7 @@ WASM modules are configured at the route level (not under `route.action`):
 # WASM module names to apply to this route (directly under [[route]], NOT under [route.action])
 modules = ["header_filter", "waf_filter"]
 
-# Optional (F-148): override each module's plugin configuration for this route only.
+# Optional: override each module's plugin configuration for this route only.
 # Only names listed in `modules` above may appear here.
 [route.module_configuration.waf_filter]
 mode = "log_only"
@@ -289,7 +289,7 @@ type = "Proxy"
 url = "http://localhost:8080/"
 ```
 
-See [Plugin Configuration](wasm.md#plugin-configuration-f-148) for the value types and merge rules.
+See [Plugin Configuration](wasm.md#plugin-configuration) for the value types and merge rules.
 
 ### File Serving Mode
 
@@ -311,10 +311,9 @@ mode = "sendfile"
 
 # Single file serving (memory mode)
 #
-# NOTE (F-159): the file is read **once at configuration load time** and served from
+# NOTE: the file is read **once at configuration load time** and served from
 # memory afterwards. Replacing the file on disk therefore requires a config reload
-# (SIGHUP). Before F-159 this path re-read the file on every request, which defeated
-# the whole point of "memory" mode.
+# (SIGHUP).
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -410,21 +409,20 @@ type = "Proxy"
 url = "https://backend.example.com"
 ```
 
-**HTTP/2 to HTTPS backends (F-175)**: the `http2` option controls the upstream ALPN for
+**HTTP/2 to HTTPS backends**: the `http2` option controls the upstream ALPN for
 `https://` backends. It can be set on `[upstreams.X]` (group default), on a server entry
 (`{ url = "https://...", http2 = "off" }`) or on a route's `url = "https://..."` action.
 
 | `http2` | Behavior |
 |---------|----------|
-| `"auto"` (default) | Offer `h2, http/1.1` (for requests from HTTP/2 and HTTP/3 clients; see below). If the backend picks `h2`, requests go over a **multiplexed** HTTP/2 connection (F-174: many requests share one connection, both flow-control windows honored); if it picks `http/1.1`, the negotiated connection is used for HTTP/1.1 and the worker remembers the choice for 5 minutes (new connections then offer only `http/1.1`) |
+| `"auto"` (default) | Offer `h2, http/1.1` (for requests from HTTP/2 and HTTP/3 clients; see below). If the backend picks `h2`, requests go over a **multiplexed** HTTP/2 connection (many requests share one connection, both flow-control windows honored); if it picks `http/1.1`, the negotiated connection is used for HTTP/1.1 and the worker remembers the choice for 5 minutes (new connections then offer only `http/1.1`) |
 | `"on"` | Require HTTP/2; a backend that does not pick `h2` gets a 502 |
-| `"off"` | Offer only `http/1.1` (the v0.7 behavior) |
+| `"off"` | Offer only `http/1.1` |
 
 With `"auto"`, requests received over **HTTP/2 and HTTP/3** use the backend's HTTP/2 (full-duplex,
-so gRPC streaming works; measured +80% / +55% for 3-byte responses from HTTP/2 / HTTP/3 clients
-against nginx). Requests received over **HTTP/1.1** keep HTTP/1.1 to the backend under `"auto"`:
+so gRPC streaming works). Requests received over **HTTP/1.1** keep HTTP/1.1 to the backend under `"auto"`:
 each client connection already has its own pooled backend connection, so going through the
-multiplexed connection only adds a hop (measured −12% at 3 B, −13.5% at 54 KB). With `"on"` they use
+multiplexed connection only adds a hop. With `"on"` they use
 HTTP/2 too: this applies to requests whose body has been fully received (no body, or a
 `Content-Length` body already read), and the response is streamed back (`Transfer-Encoding: chunked`
 unless the backend sent `content-length`). Requests still uploading a body, WASM-filtered routes and
@@ -467,7 +465,7 @@ A request received over HTTP/1.1 is sent to an H2C backend with its whole body: 
 `chunked`; 413 above it). If the client already sent its next request behind the body, the connection is closed
 after the response.
 
-**H2C Backend Connection Multiplexing (F-174)**: each worker keeps a pool of upstream HTTP/2 connections keyed by backend address, and **many requests share one connection concurrently** (one actor task per connection writes HEADERS/DATA and dispatches received frames to per-stream channels). A new connection is opened only when every pooled connection has reached the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` or received GOAWAY. Request bodies respect both the connection and the stream flow-control windows (B-106), and received DATA is acknowledged with WINDOW_UPDATE only after the downstream has consumed it. A connection with no streams is closed with GOAWAY after `idle_connection_timeout_secs` (`0` disables pooling); the actor notices an upstream close immediately, so stale connections are not handed out. Streams refused by the upstream (REFUSED_STREAM, or above GOAWAY's `last_stream_id`) and idempotent requests that fail before the response head are retried once on a fresh stream. This is what makes gRPC relaying (`client → veil (TLS h2/h3) → backend (h2c)`) avoid a handshake per call and per-call upstream connections.
+**H2C Backend Connection Multiplexing**: each worker keeps a pool of upstream HTTP/2 connections keyed by backend address, and **many requests share one connection concurrently** (one actor task per connection writes HEADERS/DATA and dispatches received frames to per-stream channels). A new connection is opened only when every pooled connection has reached the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` or received GOAWAY. Request bodies respect both the connection and the stream flow-control windows, and received DATA is acknowledged with WINDOW_UPDATE only after the downstream has consumed it. A connection with no streams is closed with GOAWAY after `idle_connection_timeout_secs` (`0` disables pooling); the actor notices an upstream close immediately, so stale connections are not handed out. Streams refused by the upstream (REFUSED_STREAM, or above GOAWAY's `last_stream_id`) and idempotent requests that fail before the response head are retried once on a fresh stream. This is what makes gRPC relaying (`client → veil (TLS h2/h3) → backend (h2c)`) avoid a handshake per call and per-call upstream connections.
 
 > **Note**: H2C cannot be used with HTTPS backends (TLS connections). Use only in environments where TLS is not required, such as gRPC communication within internal networks.
 
@@ -608,7 +606,7 @@ Notes and limitations:
 - Windows rejects `unix:` upstream URLs at config validation time.
 - On OpenBSD, backend socket paths are added to the `unveil(2)` allow-list automatically
   and the `unix` pledge promise is requested. On FreeBSD capability mode (capsicum),
-  upstream connections — UDS included — go through the connect broker (F-182; see
+  upstream connections — UDS included — go through the connect broker (see
   [Running](running.md)): only the upstreams written in the configuration at startup can be
   reached.
 
@@ -666,7 +664,7 @@ How the tunnel behaves:
 | Option (`[route.security]`) | Description | Default |
 |--------|-------------|---------|
 | `websocket_idle_timeout_secs` | Close the tunnel when no data has flowed in either direction for this long; 0 = no limit | 0 |
-| `websocket_poll_mode`, `websocket_poll_timeout_ms`, `websocket_poll_max_timeout_ms`, `websocket_poll_backoff_multiplier` | Deprecated since v0.11.0 and ignored (the relay no longer polls). Still accepted so existing configurations load, but a `websocket_poll_mode` other than `"fixed"` or `"adaptive"` is a configuration error | — |
+| `websocket_poll_mode`, `websocket_poll_timeout_ms`, `websocket_poll_max_timeout_ms`, `websocket_poll_backoff_multiplier` | Deprecated and ignored (the relay does not poll). Still accepted so existing configurations load, but a `websocket_poll_mode` other than `"fixed"` or `"adaptive"` is a configuration error | — |
 
 ### Global Security Configuration
 
@@ -689,7 +687,7 @@ Add a `security` subsection to each route for fine-grained security settings.
 | | `client_body_timeout_secs` | How long the request body may stop arriving before the request is aborted (until the response starts). HTTP/1.1 returns `408`; HTTP/2 resets the stream with `RST_STREAM(CANCEL)`; HTTP/3 resets it with `H3_REQUEST_CANCELLED`. Applies to streamed uploads, buffered bodies and gRPC client streaming | 30s |
 | | `backend_connect_timeout_secs` | Backend connection timeout | 10s |
 | Access Control | `allowed_methods` | Allowed HTTP methods (array). Without it, HTTP/1.1, HTTP/2 and HTTP/3 accept any method that is a token (RFC 9110 §9.1), including extension methods such as WebDAV's `PROPFIND`; a method that is not a token gets `400` | all allowed |
-| | `rate_limit_requests_per_min` | Request limit per minute **per client IP and route, shared by all workers** (B-31: sliding window over a process-wide 65,536-slot atomic table; requests to one route do not consume another route's limit, and all `[route.traffic] split` targets of a route share its limit; keys that hash to the same slot share a count, which can only make the limit stricter) | 0 (unlimited) |
+| | `rate_limit_requests_per_min` | Request limit per minute **per client IP and route, shared by all workers** (sliding window over a process-wide 65,536-slot atomic table; requests to one route do not consume another route's limit, and all `[route.traffic] split` targets of a route share its limit; keys that hash to the same slot share a count, which can only make the limit stricter) | 0 (unlimited) |
 | | `allowed_ips` | Allowed IP/CIDR (array) | all allowed |
 | | `denied_ips` | Denied IP/CIDR (array, takes priority) | none |
 | Connection Pool | `max_idle_connections_per_host` | Max idle connections per host | 256 |
@@ -776,7 +774,7 @@ IPv4-mapped IPv6 addresses (`::ffff:192.0.2.1`, how an IPv4 client appears on a 
 matched as IPv4, so `192.0.2.0/24` covers them. A range written in mapped form (`::ffff:192.0.2.0/120`) is treated as
 the IPv4 range.
 
-## Per-Route Traffic Control (F-219)
+## Per-Route Traffic Control
 
 `type = "Respond"` returns a fixed response, and `[route.traffic]` adds weighted splits, fault injection (abort) and
 CORS (preflight answers and the headers of actual responses) to any route. They are resolved when the configuration is loaded; per request veil only picks
@@ -848,7 +846,7 @@ reject_disallowed = false    # true: answer 403 to requests whose Origin is not 
   responses on a CORS route take the user-space path (the `splice(2)` relay cannot add headers).
 - When the fault abort applies to a route, its requests take the buffered path on HTTP/2 and HTTP/3 (the decision
   is made once, when the request is dispatched).
-- Not available on TOML routes yet (F-226): per-route request timeouts, conditional retries, mirroring and fault delays.
+- Not available on TOML routes: per-route request timeouts, conditional retries, mirroring and fault delays.
   The mesh data plane implements them from Istio / Linkerd policies ([mesh.md](mesh.md)); for TOML routes use the
   upstream timeouts and the idempotent retry ([load-balancing.md](load-balancing.md)).
 
@@ -938,7 +936,7 @@ requests. Header values that would contain CR, LF or NUL after variable expansio
 |--------|-------------|---------|
 | `add_request_headers` | Headers to add (table format) | `{ "X-Real-IP" = "$client_ip" }` |
 | `remove_request_headers` | Headers to remove (array) | `["X-Debug-Token"]` |
-| `forwarded_headers` | `"append"` (default): `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `Forwarded` sent by clients outside `trusted_proxies` are dropped, and `X-Forwarded-For` is set to the client IP. From `trusted_proxies` the received values are kept and the client IP is added as another `X-Forwarded-For` line. `"passthrough"`: forward what the client sent and add nothing (the behavior before v0.10.0). An `add_request_headers` entry for `X-Forwarded-For` replaces veil's own | `"append"` |
+| `forwarded_headers` | `"append"` (default): `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `Forwarded` sent by clients outside `trusted_proxies` are dropped, and `X-Forwarded-For` is set to the client IP. From `trusted_proxies` the received values are kept and the client IP is added as another `X-Forwarded-For` line. `"passthrough"`: forward what the client sent and add nothing. An `add_request_headers` entry for `X-Forwarded-For` replaces veil's own | `"append"` |
 | `trusted_proxies` | Sources (IP/CIDR) whose forwarded headers are kept, such as a load balancer in front of veil | `["10.0.0.0/8"]` |
 
 #### Special Variables

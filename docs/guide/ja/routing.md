@@ -29,7 +29,7 @@
 | `Proxy` | HTTPSプロキシ（SNI指定） | `{ type = "Proxy", url = "https://192.168.1.100", sni_name = "api.example.com" }` |
 | `File` | 静的ファイル配信 | `{ type = "File", path = "/var/www", mode = "sendfile" }` |
 | `Redirect` | HTTPリダイレクト | `{ type = "Redirect", redirect_url = "https://new.example.com", redirect_status = 301 }` |
-| `Respond` | 固定応答（F-219） | `{ type = "Respond", status = 200, body = "ok", content_type = "text/plain" }` |
+| `Respond` | 固定応答 | `{ type = "Respond", status = 200, body = "ok", content_type = "text/plain" }` |
 
 > **Note**: `Proxy` タイプは `url`（単一バックエンド）または `upstream`（ロードバランシング）のいずれかを指定します。WebSocketは両方で自動サポートされます。HTTPSバックエンドへのIP直打ち時は `sni_name` でSNI名を指定可能です。
 
@@ -57,7 +57,7 @@ path = "/var/www/robots.txt"
 **末尾スラッシュの有無は問いません**（どちらでも同じ動作）。
 
 ```toml
-# 末尾スラッシュあり（従来の書き方）
+# 末尾スラッシュあり
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -276,7 +276,7 @@ WASMモジュールはroute直下で設定します（`route.action`配下では
 # このルートに適用するWASMモジュール名のリスト（[route.action] 配下ではなく [[route]] 直下）
 modules = ["header_filter", "waf_filter"]
 
-# 任意（F-148）: このルートだけモジュールのプラグイン設定を上書きする。
+# 任意: このルートだけモジュールのプラグイン設定を上書きする。
 # ここに書けるのは上の modules に列挙したモジュール名のみ。
 [route.module_configuration.waf_filter]
 mode = "log_only"
@@ -289,7 +289,7 @@ type = "Proxy"
 url = "http://localhost:8080/"
 ```
 
-値の型と合成規則は「[プラグイン設定の記述方法（F-148）](wasm.md#プラグイン設定の記述方法f-148)」を参照。
+値の型と合成規則は「[プラグイン設定の記述方法](wasm.md#プラグイン設定の記述方法)」を参照。
 
 ### ファイル配信モード
 
@@ -311,9 +311,8 @@ mode = "sendfile"
 
 # 単一ファイル配信（memoryモード）
 #
-# 注意（F-159）: ファイルは**設定ロード時に 1 回だけ**読み込まれ、以降はメモリから配信される。
+# 注意: ファイルは**設定ロード時に 1 回だけ**読み込まれ、以降はメモリから配信される。
 # ディスク上のファイルを差し替えた場合は設定リロード（SIGHUP）が必要。
-# F-159 以前はリクエストごとにファイルを読み直しており、memory モードの意味を成していなかった。
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -406,20 +405,20 @@ type = "Proxy"
 url = "https://backend.example.com"
 ```
 
-**HTTPS バックエンドへの HTTP/2（F-175）**: `https://` バックエンドへの ALPN は `http2` で制御する。
+**HTTPS バックエンドへの HTTP/2**: `https://` バックエンドへの ALPN は `http2` で制御する。
 `[upstreams.X]`（グループの既定）、サーバーエントリ（`{ url = "https://...", http2 = "off" }`）、
 ルートの `url = "https://..."` のいずれにも書ける。
 
 | `http2` | 動作 |
 |---------|------|
-| `"auto"`（既定） | `h2, http/1.1` を提示する（HTTP/2・HTTP/3 で受けた要求。下記参照）。バックエンドが `h2` を選べば**多重化した** HTTP/2 接続（F-174: 1 本の接続を複数の要求で共有し、両方のフロー制御ウィンドウに従う）で送る。`http/1.1` を選べばその接続を HTTP/1.1 で使い、ワーカーは 5 分間その結果を覚える（その間の新しい接続は `http/1.1` だけを提示する） |
+| `"auto"`（既定） | `h2, http/1.1` を提示する（HTTP/2・HTTP/3 で受けた要求。下記参照）。バックエンドが `h2` を選べば**多重化した** HTTP/2 接続（1 本の接続を複数の要求で共有し、両方のフロー制御ウィンドウに従う）で送る。`http/1.1` を選べばその接続を HTTP/1.1 で使い、ワーカーは 5 分間その結果を覚える（その間の新しい接続は `http/1.1` だけを提示する） |
 | `"on"` | HTTP/2 を必須にする。バックエンドが `h2` を選ばなければ 502 |
-| `"off"` | `http/1.1` だけを提示する（v0.7 までの挙動） |
+| `"off"` | `http/1.1` だけを提示する |
 
 `"auto"` では、**HTTP/2・HTTP/3** で受けた要求がバックエンドの HTTP/2 を使う（全二重なので gRPC の
-ストリーミングが成立する。nginx 相手の 3B 応答で HTTP/2 クライアント +80%・HTTP/3 クライアント +55%）。
+ストリーミングが成立する）。
 **HTTP/1.1** で受けた要求は `"auto"` ではバックエンドへ HTTP/1.1 のまま送る（クライアント接続ごとに
-プールの上流接続を持てるので、多重化接続を経由すると 1 段増えるだけで、3B で −12%・54KB で −13.5% だった）。
+プールの上流接続を持てるので、多重化接続を経由すると 1 段増えるだけです）。
 `"on"` なら HTTP/1.1 の要求も HTTP/2 で送る。対象は本文を受信し終えた要求（本文なし、または読み終えた
 `Content-Length` の本文）で、応答は届いた順に返す（バックエンドが `content-length` を返さなければ
 `Transfer-Encoding: chunked`）。本文をアップロード中の要求・WASM 適用ルート・`buffering` 指定のルートは
@@ -460,7 +459,7 @@ HTTP/1.1 で受けた要求は、本文の全量を H2C のバックエンドへ
 上限は `max_request_body_size`、`chunked` は `max_chunked_body_size`。超えれば 413）。クライアントが本文の後ろに次の要求を
 続けて送っていた場合は、応答の後に接続を閉じます。
 
-**H2C バックエンド接続の多重化（F-174）**: ワーカーごとにバックエンドのアドレス単位で上流 HTTP/2 接続をプールし、**1 本の接続を複数の要求が同時に共有**します（接続ごとに 1 つのアクタータスクが HEADERS/DATA を書き出し、受信フレームをストリームごとのチャネルへ振り分けます）。新しい接続を張るのは、プール内のすべての接続が相手の `SETTINGS_MAX_CONCURRENT_STREAMS` に達したか GOAWAY を受けたときだけです。要求本文は接続・ストリーム両方のフロー制御ウィンドウに従い（B-106）、受信した DATA は下流が受け取ってから WINDOW_UPDATE します。ストリームの無い接続は `idle_connection_timeout_secs` 後に GOAWAY で閉じます（`0` でプール無効）。アクターは上流からの切断を即座に検知するため、切れた接続を割り当てることはありません。上流に拒否されたストリーム（REFUSED_STREAM、GOAWAY の `last_stream_id` より後）と、応答 head より前に失敗した冪等な要求は、新しいストリームで 1 回だけ再送します。これにより gRPC 中継（`クライアント → veil (TLS h2/h3) → バックエンド (h2c)`）で呼び出しごとのハンドシェイクと上流接続を回避できます。
+**H2C バックエンド接続の多重化**: ワーカーごとにバックエンドのアドレス単位で上流 HTTP/2 接続をプールし、**1 本の接続を複数の要求が同時に共有**します（接続ごとに 1 つのアクタータスクが HEADERS/DATA を書き出し、受信フレームをストリームごとのチャネルへ振り分けます）。新しい接続を張るのは、プール内のすべての接続が相手の `SETTINGS_MAX_CONCURRENT_STREAMS` に達したか GOAWAY を受けたときだけです。要求本文は接続・ストリーム両方のフロー制御ウィンドウに従い、受信した DATA は下流が受け取ってから WINDOW_UPDATE します。ストリームの無い接続は `idle_connection_timeout_secs` 後に GOAWAY で閉じます（`0` でプール無効）。アクターは上流からの切断を即座に検知するため、切れた接続を割り当てることはありません。上流に拒否されたストリーム（REFUSED_STREAM、GOAWAY の `last_stream_id` より後）と、応答 head より前に失敗した冪等な要求は、新しいストリームで 1 回だけ再送します。これにより gRPC 中継（`クライアント → veil (TLS h2/h3) → バックエンド (h2c)`）で呼び出しごとのハンドシェイクと上流接続を回避できます。
 
 > **Note**: H2CはHTTPSバックエンド（TLS接続）では使用できません。内部ネットワークでのgRPC通信など、TLSが不要な環境でのみ使用してください。
 
@@ -547,7 +546,7 @@ type = "Proxy"
 upstream = "https-pool"
 ```
 
-> **Note**: 文字列形式と構造体形式は同一配列内で混在可能です。従来の文字列形式は後方互換性のためそのまま動作します。
+> **Note**: 文字列形式と構造体形式は同一配列内で混在可能です。文字列形式もそのまま使えます。
 
 #### Unix ドメインソケット（UDS）バックエンド
 
@@ -601,7 +600,7 @@ url = "http://unix:/run/app1.sock"
 - Windows では設定検証エラーになります。
 - OpenBSD ではバックエンドのソケットパスが `unveil(2)` の許可リストへ自動追加され、
   `unix` pledge promise が要求されます。FreeBSD の capability mode（capsicum）では、
-  UDS を含む上流への接続は接続ブローカー経由になります（F-182。[実行](running.md) を参照）。
+  UDS を含む上流への接続は接続ブローカー経由になります（[実行](running.md) を参照）。
   接続できるのは起動時の設定に書かれた上流だけです。
 
 ### WebSocket設定
@@ -654,7 +653,7 @@ upstream = "websocket-pool"
 | オプション（`[route.security]`） | 説明 | デフォルト |
 |-----------|------|-----------|
 | `websocket_idle_timeout_secs` | どちらの向きにもこの時間データが流れなければトンネルを閉じる。0 は無制限 | 0 |
-| `websocket_poll_mode`・`websocket_poll_timeout_ms`・`websocket_poll_max_timeout_ms`・`websocket_poll_backoff_multiplier` | v0.11.0 で廃止し、無視します（中継はポーリングしなくなりました）。既存の設定が読めるようキーは受け付けます。ただし `websocket_poll_mode` に `"fixed"`・`"adaptive"` 以外の値を書くと設定のエラーになります | — |
+| `websocket_poll_mode`・`websocket_poll_timeout_ms`・`websocket_poll_max_timeout_ms`・`websocket_poll_backoff_multiplier` | 廃止済みで、無視します（中継はポーリングしなくなりました）。既存の設定が読めるようキーは受け付けます。ただし `websocket_poll_mode` に `"fixed"`・`"adaptive"` 以外の値を書くと設定のエラーになります | — |
 
 ### グローバルセキュリティ設定
 
@@ -677,7 +676,7 @@ upstream = "websocket-pool"
 | | `client_body_timeout_secs` | 要求本文が届かなくなってから要求を打ち切るまでの秒数（応答を始めるまで）。HTTP/1.1 は `408`、HTTP/2 は `RST_STREAM(CANCEL)`、HTTP/3 は `H3_REQUEST_CANCELLED` でストリームを打ち切ります。ストリーミングのアップロード・バッファする本文・gRPC のクライアントストリーミングに効きます | 30秒 |
 | | `backend_connect_timeout_secs` | バックエンド接続タイムアウト | 10秒 |
 | アクセス制御 | `allowed_methods` | 許可するHTTPメソッド（配列）。書かなければ HTTP/1.1・HTTP/2・HTTP/3 ともトークン（RFC 9110 §9.1）であるメソッドを全部受けます（WebDAV の `PROPFIND` 等の拡張メソッドを含む）。トークンでないメソッドは `400` | すべて許可 |
-| | `rate_limit_requests_per_min` | **クライアント IP・ルートごと、全ワーカー共通**の分間リクエスト数上限（B-31: プロセス共有の 65,536 スロットのアトミック表によるスライディングウィンドウ。あるルートへの要求は別のルートの上限を消費せず、ルートの `[route.traffic] split` の分割先はすべてそのルートの上限を分け合う。同じスロットに入ったキーはカウントを共有するため、上限は厳しくなる方向にしかずれない） | 0（無制限） |
+| | `rate_limit_requests_per_min` | **クライアント IP・ルートごと、全ワーカー共通**の分間リクエスト数上限（プロセス共有の 65,536 スロットのアトミック表によるスライディングウィンドウ。あるルートへの要求は別のルートの上限を消費せず、ルートの `[route.traffic] split` の分割先はすべてそのルートの上限を分け合う。同じスロットに入ったキーはカウントを共有するため、上限は厳しくなる方向にしかずれない） | 0（無制限） |
 | | `allowed_ips` | 許可するIP/CIDR（配列） | すべて許可 |
 | | `denied_ips` | 拒否するIP/CIDR（配列、優先） | なし |
 | コネクションプール | `max_idle_connections_per_host` | ホストごとの最大アイドル接続数 | 256 |
@@ -762,7 +761,7 @@ IP制限は **deny → allow** の順で評価されます（denyが優先）。
 IPv4 射影の IPv6 のアドレス（`::ffff:192.0.2.1`。デュアルスタックの `[::]` のリスナーで IPv4 のクライアントがこう見える）は
 IPv4 として照合するので、`192.0.2.0/24` に含まれる。射影の形で書いた範囲（`::ffff:192.0.2.0/120`）は IPv4 の範囲として扱う。
 
-## ルート単位のトラフィック制御（F-219）
+## ルート単位のトラフィック制御
 
 `type = "Respond"` は固定応答を返す。`[route.traffic]` は任意のルートに重み付き分割・フォルト注入（中断）・CORS
 （プリフライトへの応答と、実際の応答のヘッダ）を足す。どれも設定のロード時に解決し、要求のたびには作っておいたバックエンドから 1 つ選ぶだけ
@@ -831,7 +830,7 @@ reject_disallowed = false    # true: 許可しない Origin の要求に 403 を
   Upgrade には付かない。HTTP/1.1 で kTLS のとき、CORS のあるルートのプロキシ応答はユーザー空間の経路を通る
   （`splice(2)` の中継ではヘッダを足せないため）。
 - フォルトの中断を設定したルートの要求は、HTTP/2・HTTP/3 ではバッファ経路を通る（判定は要求をディスパッチするときの 1 回）。
-- TOML のルートにはまだ無いもの（F-226）: ルート単位の要求のタイムアウト、条件付きのリトライ、ミラー、フォルトの遅延。
+- TOML のルートにはまだ無いもの: ルート単位の要求のタイムアウト、条件付きのリトライ、ミラー、フォルトの遅延。
   メッシュのデータプレーンは Istio / Linkerd のポリシーからこれらを実装している（[mesh.md](mesh.md)）。TOML のルートでは
   上流のタイムアウトと冪等な要求の再送（[load-balancing.md](load-balancing.md)）を使う。
 
@@ -919,7 +918,7 @@ redirect_status = 301
 |-----------|------|-----|
 | `add_request_headers` | 追加するヘッダー（テーブル形式） | `{ "X-Real-IP" = "$client_ip" }` |
 | `remove_request_headers` | 削除するヘッダー（配列） | `["X-Debug-Token"]` |
-| `forwarded_headers` | `"append"`（既定）: `trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・`Forwarded` は上流へ送らず、`X-Forwarded-For` にクライアントの IP を入れる。`trusted_proxies` からは受けた値を残し、クライアントの IP を `X-Forwarded-For` の別の行として足す。`"passthrough"`: 受けたまま送り何も足さない（v0.10.0 より前の動き）。`add_request_headers` に `X-Forwarded-For` があればそちらを使う | `"append"` |
+| `forwarded_headers` | `"append"`（既定）: `trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・`Forwarded` は上流へ送らず、`X-Forwarded-For` にクライアントの IP を入れる。`trusted_proxies` からは受けた値を残し、クライアントの IP を `X-Forwarded-For` の別の行として足す。`"passthrough"`: 受けたまま送り何も足しません。`add_request_headers` に `X-Forwarded-For` があればそちらを使う | `"append"` |
 | `trusted_proxies` | 転送ヘッダを信頼する送信元（IP/CIDR）。veil の前段のロードバランサなど | `["10.0.0.0/8"]` |
 
 #### 特殊変数
