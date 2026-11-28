@@ -61,7 +61,15 @@ USER_DOC_GLOBS = [
 # 利用者向けの文書から指される開発者向けの文書（相対リンクだけ見る）。
 DEV_DOC_GLOBS = ["tools/*/README.md", "crates/*/README.md", "packaging/README.md", "docker/README.md"]
 
-JA_GLOBS = ["docs/guide/ja/*.md", "docs/readme/README.ja.md"]
+JA_GLOBS = [
+    "docs/guide/ja/*.md", "docs/readme/README.ja.md",
+    "crates/veil-capi/README.ja.md", "crates/veil-capi-helpers/README.ja.md",
+]
+# 英語版と日本語版が同じ並びの見出しを持つ対（検査 10。docs/guide は名前で組むのでここには無い）。
+EXTRA_PAIRS = [
+    ("crates/veil-capi/README.md", "crates/veil-capi/README.ja.md"),
+    ("crates/veil-capi-helpers/README.md", "crates/veil-capi-helpers/README.ja.md"),
+]
 
 TICKET = re.compile(r"(?<![A-Za-z0-9_-])[FB]-[0-9]+(?![0-9])")
 
@@ -122,7 +130,8 @@ def iter_lines(text: str):
 
 def keep_char(ch: str) -> bool:
     cat = unicodedata.category(ch)
-    return cat[0] in ("L", "M", "N") or cat == "Pc" or ch in " -"
+    # GitHub の見出しの slug は \p{Word}（文字・結合文字・10 進の数字・文字の数 Nl・連結の句読点）だけを残す。
+    return cat[0] in ("L", "M") or cat in ("Nd", "Nl", "Pc") or ch in " -"
 
 
 def slugify(text: str) -> str:
@@ -619,11 +628,14 @@ def check_structure(root: Path):
     out = []
     en = {Path(p).name for p in list_files(root, ["docs/guide/*.md"])}
     ja = {Path(p).name for p in list_files(root, ["docs/guide/ja/*.md"])}
-    for name in sorted(en & ja):
-        te = read_text(root, f"docs/guide/{name}") or ""
-        tj = read_text(root, f"docs/guide/ja/{name}") or ""
+    pairs = [(f"docs/guide/{n}", f"docs/guide/ja/{n}") for n in sorted(en & ja)] + list(EXTRA_PAIRS)
+    for pe_, pj_ in pairs:
+        te = read_text(root, pe_)
+        tj = read_text(root, pj_)
+        if te is None or tj is None:
+            continue
         he, hj = headings(te), headings(tj)
-        rel = f"docs/guide/ja/{name}"
+        rel = pj_
         if len(he) != len(hj):
             out.append((rel, 1, 10, f"{len(hj)} headings, but {len(he)} in the English file"))
         else:
@@ -998,8 +1010,13 @@ def main(argv=None) -> int:
         print(f"{len(fs)} Japanese heading change(s) since {a.headings}", file=sys.stderr)
         return 1 if fs else 0
 
-    only = {int(x) for x in a.only.split(",") if x.strip()} if a.only else (
-        set(range(1, 11)) if a.report else set(STRICT))
+    try:
+        only = {int(x) for x in a.only.split(",") if x.strip()} if a.only else (
+            set(range(1, 11)) if a.report else set(STRICT))
+    except ValueError:
+        ap.error("--only takes comma-separated check numbers")
+    if only - set(range(1, 11)):
+        ap.error("--only numbers must be between 1 and 10")
     res = run_checks(root, only - {9})
     stats7 = res.pop("stats7", {})  # type: ignore[arg-type]
     for n in sorted(res):

@@ -56,6 +56,13 @@ class SlugTests(unittest.TestCase):
         self.assertEqual(cu.slugify("Nginx *（試験済み）*"), "nginx-試験済み")
         self.assertEqual(cu.slugify("**Bold** and _em_"), "bold-and-em")
 
+    def test_only_word_characters_are_kept(self):
+        # GitHub は 10 進の数字（Nd）・文字の数（Nl）だけを残し、上付き・分数・丸数字（No）は消す。
+        self.assertEqual(cu.slugify("x\u00b2 \u2460"), "x-")
+        self.assertEqual(cu.slugify("a\u00bd b"), "a-b")
+        self.assertEqual(cu.slugify("Step 2"), "step-2")
+        self.assertEqual(cu.slugify("\u2167 end"), "\u2177-end")
+
     def test_link_heading_uses_text(self):
         self.assertEqual(cu.slugify("See [the guide](guide.md#x) now"), "see-the-guide-now")
 
@@ -304,6 +311,28 @@ class PairTests(unittest.TestCase):
         msgs = " ".join(f[3] for f in fs)
         self.assertIn("1 headings, but 2", msgs)
         self.assertIn("app_file_path", msgs)
+
+
+    def test_readme_pair_is_compared(self):
+        root = make({
+            "crates/veil-capi/README.md": "# A\n## B\n",
+            "crates/veil-capi/README.ja.md": "# A\n",
+        })
+        fs = cu.check_structure(root)
+        self.assertEqual([f[0] for f in fs], ["crates/veil-capi/README.ja.md"])
+
+    def test_readme_ja_files_are_counted(self):
+        self.assertIn("crates/veil-capi/README.ja.md", cu.JA_GLOBS)
+        self.assertIn("crates/veil-capi-helpers/README.ja.md", cu.JA_GLOBS)
+
+
+class OnlyArgTests(unittest.TestCase):
+    def test_out_of_range_only_is_an_argument_error(self):
+        root = make({"README.md": "x\n"})
+        for bad in ("11", "0", "abc"):
+            with self.assertRaises(SystemExit) as cm:
+                cu.main(["--root", str(root), "--only", bad])
+            self.assertEqual(cm.exception.code, 2)
 
 
 class AbsUrlTests(unittest.TestCase):
