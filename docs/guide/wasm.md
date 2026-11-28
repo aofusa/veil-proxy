@@ -520,7 +520,7 @@ filter's own code. What helps:
   call but other hosts do); export `proxy_on_delete` only to drop state kept per context.
 - **Read a value once and keep it in the HTTP context.** Reading a property or a header again in a later phase is
   another host call and another copy into the guest. What a later phase can see also differs between hosts: Envoy, for
-  example, no longer shows the request headers (nor properties such as `request.path`) to the body phase once the
+  example, does not show the request headers (nor properties such as `request.path`) to the body phase once the
   headers phase has returned `Continue`, so a filter that needs them there has to keep them.
 - **Do not allocate in every callback.** The Rust SDK allocates for each property path, header list and returned
   value. Keep buffers in the instance (a global or a thread-local) and reuse them: with `instance_reuse` the module's

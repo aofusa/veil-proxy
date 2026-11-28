@@ -287,7 +287,7 @@ Authentication:
   `token_file` and set its `node_id` to match.
 - Without either, the servers listen only on a loopback address unless you pass `--allow-unauthenticated`. The
   `docker/Dockerfile.vds-server` image reads its token from `/etc/vds/token`.
-- A node that acknowledged a version before and then asks with an empty `version_info` (a restarted veil) gets the
+- A node that has acknowledged a version and then asks with an empty `version_info` (a restarted veil) gets the
   current version again even if it rejected it earlier, and acknowledging a rejected version clears the rejection.
 
 Run veil with:
