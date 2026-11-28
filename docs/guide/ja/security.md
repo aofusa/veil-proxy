@@ -33,7 +33,8 @@ landlock_write_paths = ["/var/log/veil"]
 | v1 | 5.13+ | 基本的なファイルシステムアクセス制御 |
 | v2 | 5.19+ | ファイル参照権限 (REFER) |
 | v3 | 6.2+ | TRUNCATE権限 |
-| v4 | 6.7+ | ioctl権限 |
+| v4 | 6.7+ | カーネルが TCP の bind・connect の規則を足す（veil は使わない）。ファイルシステムの権限は v3 と同じ |
+| v5 | 6.10+ | デバイスの ioctl 権限（IOCTL_DEV） |
 
 列挙したパスの外では、読み書きに加えてシンボリックリンク・ソケット・FIFO・デバイスノードの作成とファイルの実行も拒否する。
 `landlock_write_paths` の中では通常のファイル・ディレクトリ・Unix ソケットを作れるが、シンボリックリンク・FIFO・デバイスノードの
@@ -219,7 +220,7 @@ io_uringは強力な非同期I/Oインターフェースですが、悪用され
 
 | カテゴリ | システムコール | 用途 |
 |---------|---------------|------|
-| **io_uring** | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | monoio ランタイム |
+| **io_uring** | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | io_uring のランタイム（Linux の既定。`--features epoll` のビルドでは epoll のシステムコールに替わります） |
 | **ネットワーク** | `socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt` | TCP/UDP ソケット |
 | **ファイルI/O** | `openat`, `read`, `write`, `close`, `fstat`, `readv`, `writev` | 設定、証明書、ログ |
 | **ファイル・ディレクトリ** | `dup`, `dup3`, `unlink(at)`, `mkdir(at)`, `rename(at)`, `renameat2`, `chmod`, `fchmod(at)` | Unix ソケットのリスナー、要求の本文のディスクへの退避、ACME の証明書の保存 |
@@ -237,25 +238,21 @@ io_uringは強力な非同期I/Oインターフェースですが、悪用され
 #### インストール
 
 自動セットアップには `.deb` パッケージ（[packaging/README.md](../../../packaging/README.md)）を使用してください。
-以下は手動インストール手順です。
+以下は手動インストール手順で、リポジトリのルートで実行します。deb・rpm のパッケージと同じ設定とページを入れます。
 
 ```bash
 # 1. 専用ユーザーを作成
 sudo useradd -r -s /sbin/nologin veil
 
 # 2. ディレクトリを作成
-sudo mkdir -p /var/etc/veil/ssl
+sudo mkdir -p /etc/veil /usr/share/veil/www
 sudo mkdir -p /var/log/veil /var/cache/veil /var/tmp/veil
 sudo chown -R veil:veil /var/log/veil /var/cache/veil /var/tmp/veil
 
-# 3. 設定ファイルをコピー
-sudo cp contrib/config/config.toml /var/etc/veil/config.toml
-sudo cp server.crt /var/etc/veil/ssl/cert.pem
-sudo cp server.key /var/etc/veil/ssl/key.pem
-sudo chown veil:veil /var/etc/veil/ssl/key.pem
-sudo chmod 600 /var/etc/veil/ssl/key.pem
-sudo chown -R root:veil /var/etc/veil
-sudo chmod 0640 /var/etc/veil/config.toml
+# 3. deb・rpm のパッケージと同じ設定とページを作る
+tools/release/render-defaults.sh linux-package /tmp/veil-defaults
+sudo install -m 0640 -o root -g veil /tmp/veil-defaults/config.toml /etc/veil/config.toml
+sudo cp -R /tmp/veil-defaults/www/. /usr/share/veil/www/
 
 # 4. バイナリをインストール
 sudo cp target/release/veil /usr/bin/veil
@@ -269,18 +266,56 @@ sudo systemctl enable veil
 sudo systemctl start veil
 ```
 
+unit は `-c` を付けずに root で veil を起動するので、veil は `/etc/veil/config.toml`（`/etc/default/veil` または
+`/etc/sysconfig/veil` に書いた `VEIL_CONFIG` があればそちら）を読み、その設定のとおりに特権を落とします。作られた設定の
+`[security]` セクションは残してください。`veil` ユーザー・グループへの降格（`drop_privileges_user`、`drop_privileges_group`）、
+seccomp フィルタ（`enable_seccomp = true`、`seccomp_mode = "filter"`）、Landlock（`enable_landlock = true` と
+`landlock_read_paths`・`landlock_write_paths`）が入っています。[実行](running.md)の最小の設定のように `[security]` が無い設定では、
+veil は root のまま、seccomp も Landlock も無しで動き続けます。作られた設定は `/usr/share/veil/www/` を配信します。
+`render-defaults.sh` の出力先の後に `--www-dir DIR` を付けると、ルートと Landlock の読み取りのパスが別のディレクトリになります。
+
+作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
+置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
+読めるようにしてください（リロードのとき、veil は特権を落とした後で読み直します）。
+
+```bash
+sudo mkdir -p /etc/veil/ssl
+sudo install -m 0644 -o root -g veil server.crt /etc/veil/ssl/cert.pem
+sudo install -m 0640 -o root -g veil server.key /etc/veil/ssl/key.pem
+```
+
+次に、`/etc/veil/config.toml` の `[server]` セクションに TLS のリスナーを足し（例: `listen = "0.0.0.0:8443"`）、下の `[tls]` セクションを
+足して、`sudo systemctl restart veil` で再起動します（リロードではリスナーは増えません）。
+
+```toml
+[tls]
+cert_path = "/etc/veil/ssl/cert.pem"
+key_path = "/etc/veil/ssl/key.pem"
+```
+
 #### 重要な設定項目
 
 ```ini
 [Service]
+# -c なし: これらのファイルの VEIL_CONFIG、無ければ既定のパス /etc/veil/config.toml
+EnvironmentFile=-/etc/default/veil
+EnvironmentFile=-/etc/sysconfig/veil
+ExecStartPre=/usr/bin/veil -t
+ExecStart=/usr/bin/veil
+ExecReload=/bin/kill -HUP $MAINPID
+
 # === ユーザー ===
-User=veil
-Group=veil
+# User=/Group= なし: veil は root で起動し、config.toml の drop_privileges_user /
+# drop_privileges_group へ降格する
 
 # === リソース制限 ===
+LimitNOFILE=1048576
 # io_uring 登録バッファにはメモリロックが必要
 LimitMEMLOCK=infinity
-LimitNOFILE=1048576
+
+# === ケーパビリティ ===
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
 
 # === ファイルシステム隔離 ===
 ProtectSystem=strict
@@ -289,25 +324,28 @@ PrivateTmp=yes
 PrivateDevices=yes
 LogsDirectory=veil
 CacheDirectory=veil
-ReadOnlyPaths=/var/etc/veil
+ReadOnlyPaths=/etc/veil
+ReadOnlyPaths=-/var/etc/veil
 
 # === 名前空間隔離 ===
-RestrictNamespaces=yes
+# RestrictNamespaces は設定しない（config.toml のサンドボックスが unshare を使う）
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
 
 # === ネットワーク ===
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 # === セキュリティ強化 ===
-NoNewPrivileges=yes
+# NoNewPrivileges と RestrictSUIDSGID は設定しない（特権の降格に setuid/setgid が要る）
 # MemoryDenyWriteExecute=yes  # WASM（full ビルド）のため無効
-RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
 
 # === システムコール制限 ===
-# config.toml の seccomp/Landlock に委譲（SystemCallFilter は使用しない）
-SystemCallErrorNumber=EPERM
+# config.toml の seccomp/Landlock に委譲（SystemCallFilter は使用しない。付けると veil が seccomp・Landlock を適用できない）
 ```
 
 ### Huge Pages の有効化
@@ -406,7 +444,7 @@ ExecStart=/usr/bin/bwrap \
 
 ## パニックリカバリー
 
-Veilは接続レベルのパニックキャッチを実装し、高可用性を確保しています。
+Veilは TCP リスナーの接続ごとのタスクでパニックをキャッチし、高可用性を確保しています。
 
 ### 動作
 
@@ -415,11 +453,11 @@ Veilは接続レベルのパニックキャッチを実装し、高可用性を�
 | シナリオ | 影響 |
 |---------|------|
 | **パニックリカバリーなし** | ワーカースレッドがクラッシュし、そのワーカー上の全接続が終了 |
-| **Veilのパニックリカバリー** | 影響を受けた接続のみ終了、他の接続は正常に継続 |
+| **Veilのパニックリカバリー** | 保護される接続ごとのタスクのパニックなら、影響を受けた接続のみ終了し、他の接続は正常に継続（保護されないタスクは注意事項を参照） |
 
 ### 実装
 
-- `std::panic::catch_unwind` を使用して各接続の非同期タスクをラップ
+- `std::panic::catch_unwind` を使用して各 TCP 接続の非同期タスク（HTTP/1.1・HTTP/2 の接続、L4 のセッション、メッシュの接続）をラップ
 - パニックはポーリングレベルでキャッチされ、エラーとしてログに記録
 - `ConnectionGuard` によりパニック時も接続カウンターが正しくデクリメント
 - ワーカースレッドは生存し続け、新しい接続を受け付けを継続
@@ -434,8 +472,8 @@ Veilは接続レベルのパニックキャッチを実装し、高可用性を�
 ### 注意事項
 
 - この機能は自動的に有効化されます（設定不要）
-- `monoio::spawn` タスク内のパニックのみを保護
-- accept ループやランタイム初期化時のパニックはワーカースレッドを終了させます
+- 保護するのは TCP の接続ごとのタスク（HTTP/1.1・HTTP/2 の接続、L4 のセッション、メッシュの接続）です。API のハンドラと offload のジョブは別に捕まえます
+- それ以外の素のタスクのパニックは、accept ループやランタイム初期化時のパニックと同じくワーカースレッドを終了させます。HTTP/3 のワーカー、HTTP/2 のストリームのタスク（2 回目からの poll）、上流の HTTP/2 の多重化のアクターなどです
 
 ## セキュリティ監査（F-236）
 

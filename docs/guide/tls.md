@@ -32,23 +32,23 @@ key_path = "./server.key"
 - No additional dependencies
 - Default when not using kTLS
 
-### rustls + custom kTLS module (`--features ktls`)
+### rustls + custom kTLS module (`ktls_enabled = true`)
 
 - Performs TLS handshake with rustls
 - After handshake completion, offloads to kTLS via the custom kernel TLS module (`src/ktls.rs`, `src/ktls_rustls.rs`)
 - No additional external dependencies (pure Rust implementation)
-
-```bash
-# Build
-cargo build --release --features ktls
-```
+- Included in the default build on Linux and FreeBSD (the `ktls` feature, also part of every `full*` feature set;
+  only a `--no-default-features` build can leave it out). Turn it on with `[tls] ktls_enabled = true` (see
+  Enabling Procedure below)
 
 ## kTLS (Kernel TLS) Support
 
 ### Overview
 
-kTLS is a Linux kernel feature that performs TLS data transfer phase encryption/decryption at the kernel level.
+kTLS is a Linux and FreeBSD kernel feature that performs TLS data transfer phase encryption/decryption at the kernel level.
 This project supports kTLS using rustls and a custom kernel TLS module (`src/ktls.rs`, `src/ktls_rustls.rs`).
+The default build includes it, and veil uses it only with `[tls] ktls_enabled = true` (default `false`). On FreeBSD,
+read the kTLS notes in [Platforms](platforms.md) before enabling it.
 
 ### Performance Improvements
 
@@ -62,13 +62,10 @@ This project supports kTLS using rustls and a custom kernel TLS module (`src/ktl
 ### Enabling Procedure
 
 ```bash
-# 1. Load kernel module
+# 1. Load kernel module (Linux; on FreeBSD: sudo sysctl kern.ipc.tls.enable=1)
 sudo modprobe tls
 
-# 2. Build with ktls feature
-cargo build --release --features ktls
-
-# 3. Enable in config file (config.toml)
+# 2. Enable in config file (config.toml); the default build already includes kTLS
 # [tls]
 # ktls_enabled = true
 # ktls_fallback_enabled = true  # optional
@@ -92,7 +89,7 @@ Control behavior when kTLS activation fails with `ktls_fallback_enabled`:
 | Early Environment Detection | Immediate failure when kTLS unavailable |
 
 **Note:** When fallback is disabled, connections will fail in environments where kTLS is unavailable.
-Verify the kernel module is loaded with `modprobe tls` beforehand.
+On Linux, verify the kernel module is loaded with `modprobe tls` beforehand (on FreeBSD, `kern.ipc.tls.enable=1`).
 
 ```toml
 [tls]
@@ -104,22 +101,23 @@ ktls_fallback_enabled = false  # kTLS required mode
 
 ### Requirements
 
-- Linux 5.15 or higher (recommended, but works on earlier versions)
-- `tls` kernel module loaded
+- Linux: 5.15 or higher (recommended, but works on earlier versions) with the `tls` kernel module loaded
+- FreeBSD: 13.0 or higher with `sysctl kern.ipc.tls.enable=1`
 - AES-GCM cipher suites (TLS 1.2/1.3)
-- Built with ktls feature (`--features ktls`)
+- The `ktls` feature, which the default build includes
 
 ### Implementation Status
 
-**With ktls feature enabled (`--features ktls`):**
+**With `ktls_enabled = true`:**
 - ✅ kTLS kernel module availability check
 - ✅ Automatic kTLS activation after TLS handshake completion
 - ✅ kTLS offload for both TX and RX
-- ✅ Full async integration with monoio (io_uring)
+- ✅ Works on Linux (both the default io_uring build and `--features epoll`) and FreeBSD
 
-**Default build (using rustls):**
-- ❌ kTLS is not supported
-- 👉 Build with `--features ktls` to use kTLS
+**Without kTLS:**
+- With `ktls_enabled = false` (the default), rustls encrypts and decrypts the records in user space
+- On macOS, Windows, OpenBSD and NetBSD, and in a build without the `ktls` feature, `ktls_enabled = true` only logs
+  a warning at startup and rustls handles the records
 
 ### Security Considerations
 
@@ -283,7 +281,9 @@ servers = ["https://billing.internal:8443"]
 tls_ca = ["system", "/etc/veil/billing-ca.pem"]
 ```
 
-`[vds] ca_cert` is still added on top of `[tls_client] ca`. `tls_insecure = true` still wins over everything.
+`[vds] ca_cert` is still added on top of `[tls_client] ca`. `tls_insecure = true` takes precedence over
+`[tls_client] ca` (if the upstream sets `tls_client_cert`, `tls_ca` or `expected_san`, those take precedence instead,
+as described above).
 Without `[tls_client]` nothing changes: the built-in roots are used.
 
 Where the OS trust store comes from:
@@ -324,7 +324,7 @@ Zero-downtime certificate rotation without restarting the proxy.
 - **Existing TLS connections** continue using the old certificate (no disruption).
 - **New TLS handshakes** automatically pick up the new certificate.
 - A `SIGHUP` signal also triggers an immediate reload of both config and certificates.
-- **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC/quiche) are all hot-reloadable** (F-105). Because each HTTP/3 worker owns its own `quiche::Config`, the reload thread publishes the raw cert/key PEM atomically via an `ArcSwap` — gated by a cheap per-iteration generation check so the event loop hot path is untouched. On **Linux** each worker swaps the PEM into its config through a `memfd` (Landlock-compatible, no filesystem access). On **FreeBSD/OpenBSD/macOS/Windows** (F-136) each worker rebuilds its `quiche::Config` entirely in memory via `Config::with_boring_ssl_ctx_builder`, feeding the PEM bytes straight into a `boring::ssl::SslContextBuilder` — no file, path, or memfd involved, which is what keeps reload working under FreeBSD capsicum capability mode (path-based `open`/`stat` — including the internal `fopen(3)` a path-based quiche API would perform — fails with `ECAPMODE` there). Existing QUIC connections keep the old certificate; only new handshakes present the new one. Once every worker has applied the update, the private-key plaintext is zeroed in memory (`secure_zero`).
+- **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC/quiche) are all hot-reloadable** (F-105). Because each HTTP/3 worker owns its own `quiche::Config`, the reload thread publishes the raw cert/key PEM atomically via an `ArcSwap` — gated by a cheap per-iteration generation check so the event loop hot path is untouched. On **Linux** each worker swaps the PEM into its config through a `memfd` (Landlock-compatible, no filesystem access). On **FreeBSD/OpenBSD/NetBSD/macOS/Windows** (F-136) each worker rebuilds its `quiche::Config` entirely in memory via `Config::with_boring_ssl_ctx_builder`, feeding the PEM bytes straight into a `boring::ssl::SslContextBuilder` — no file, path, or memfd involved. Existing QUIC connections keep the old certificate; only new handshakes present the new one. Once every worker has applied the update, the private-key plaintext is zeroed in memory (`secure_zero`).
 - **Capability-mode / sandboxed reload for HTTP/1.1 and HTTP/2** (F-136): under FreeBSD capsicum capability mode, the mtime poll and PEM read for rustls's `ServerConfig` go through a single choke point (`tls_reload::pem_mtime`/`read_pem`) that switches to a dirfd opened before `cap_enter` (`security::capsicum::init_tls_cert_dirfds`) and reads via `openat`/`fstatat` with `O_RESOLVE_BENEATH`. Linux/macOS/Windows/OpenBSD are byte-for-byte unchanged (still plain `std::fs`).
 
 ### Configuration

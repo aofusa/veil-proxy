@@ -32,23 +32,22 @@ key_path = "./server.key"
 - 追加の依存関係なし
 - kTLSを使用しない場合のデフォルト
 
-### rustls + 独自kTLSモジュール（`--features ktls`）
+### rustls + 独自kTLSモジュール（`ktls_enabled = true`）
 
 - rustls でTLSハンドシェイクを実行
 - ハンドシェイク完了後、独自のカーネルTLSモジュール（`src/ktls.rs`、`src/ktls_rustls.rs`）経由でkTLSへオフロード
 - 追加の外部依存関係なし（純Rust実装）
-
-```bash
-# ビルド
-cargo build --release --features ktls
-```
+- Linux・FreeBSD の既定のビルドに入っています（`ktls` フィーチャー。`full*` のフィーチャーセットもすべて含み、外せるのは
+  `--no-default-features` のビルドだけです）。`[tls] ktls_enabled = true` で有効にします（下の「有効化手順」）。
 
 ## kTLS（Kernel TLS）サポート
 
 ### 概要
 
-kTLSはLinuxカーネルの機能で、TLSデータ転送フェーズの暗号化/復号化をカーネルレベルで行います。
+kTLSはLinux・FreeBSDのカーネルの機能で、TLSデータ転送フェーズの暗号化/復号化をカーネルレベルで行います。
 本プロジェクトでは、rustls と独自実装のカーネルTLSモジュール（`src/ktls.rs`、`src/ktls_rustls.rs`）を使用してkTLSをサポートしています。
+既定のビルドに入っており、veil が使うのは `[tls] ktls_enabled = true`（既定は `false`）のときだけです。FreeBSD では、
+有効にする前に [プラットフォーム](platforms.md) の kTLS の注意を読んでください。
 
 ### パフォーマンス向上
 
@@ -62,13 +61,10 @@ kTLSはLinuxカーネルの機能で、TLSデータ転送フェーズの暗号�
 ### 有効化手順
 
 ```bash
-# 1. カーネルモジュールのロード
+# 1. カーネルモジュールのロード（Linux。FreeBSD は sudo sysctl kern.ipc.tls.enable=1）
 sudo modprobe tls
 
-# 2. ktlsフィーチャー付きでビルド
-cargo build --release --features ktls
-
-# 3. 設定ファイルで有効化（config.toml）
+# 2. 設定ファイルで有効化（config.toml）。既定のビルドは kTLS を含みます
 # [tls]
 # ktls_enabled = true
 # ktls_fallback_enabled = true  # オプション
@@ -92,7 +88,7 @@ kTLSの有効化に失敗した場合の動作を `ktls_fallback_enabled` で制
 | 環境問題の早期発見 | kTLS利用不可時に即座に失敗 |
 
 **注意:** フォールバック無効時は、kTLSが利用できない環境で接続が失敗します。
-事前に `modprobe tls` でカーネルモジュールがロードされていることを確認してください。
+Linux では事前に `modprobe tls` でカーネルモジュールがロードされていることを確認してください（FreeBSD では `kern.ipc.tls.enable=1`）。
 
 ```toml
 [tls]
@@ -104,22 +100,23 @@ ktls_fallback_enabled = false  # kTLS必須モード
 
 ### 要件
 
-- Linux 5.15以上（推奨、5.15未満でも動作可能）
-- `tls`カーネルモジュールがロード済み
+- Linux: 5.15以上（推奨、5.15未満でも動作可能）で、`tls`カーネルモジュールがロード済み
+- FreeBSD: 13.0以上で、`sysctl kern.ipc.tls.enable=1`
 - AES-GCM暗号スイート（TLS 1.2/1.3）
-- ktlsフィーチャーでビルド（`--features ktls`）
+- `ktls` フィーチャー（既定のビルドに入っています）
 
 ### 実装状況
 
-**ktlsフィーチャー有効時（`--features ktls`）:**
+**`ktls_enabled = true` のとき:**
 - ✅ kTLSカーネルモジュールの可用性チェック
 - ✅ TLSハンドシェイク完了後の自動kTLS有効化
 - ✅ 送信（TX）と受信（RX）の両方でkTLSオフロード
-- ✅ monoio (io_uring) との完全な非同期統合
+- ✅ Linux（既定の io_uring と `--features epoll` の両方）と FreeBSD で動きます
 
-**デフォルトビルド（rustls使用）:**
-- ❌ kTLSはサポートされていない
-- 👉 kTLSを使用するには `--features ktls` でビルドしてください
+**kTLS を使わないとき:**
+- `ktls_enabled = false`（既定）では、rustls がユーザー空間でレコードを暗号化・復号します。
+- macOS・Windows・OpenBSD・NetBSD と、`ktls` フィーチャーの無いビルドでは、`ktls_enabled = true` は起動時に警告を出すだけで、
+  レコードは rustls が扱います。
 
 ### セキュリティ考慮事項
 
@@ -274,7 +271,8 @@ servers = ["https://billing.internal:8443"]
 tls_ca = ["system", "/etc/veil/billing-ca.pem"]
 ```
 
-`[vds] ca_cert` は今までどおり `[tls_client] ca` に足す。`tls_insecure = true` はすべてに優先する。
+`[vds] ca_cert` は今までどおり `[tls_client] ca` に足す。`tls_insecure = true` は `[tls_client] ca` より優先します
+（上流ごとの `tls_client_cert`・`tls_ca`・`expected_san` があれば、上の節のとおりそちらが優先します）。
 `[tls_client]` を書かなければ何も変わらない（組み込みの CA を使う）。
 
 OS の信頼ストアの読み先:
@@ -313,7 +311,7 @@ OS の信頼ストアの読み先:
 - **既存のTLS接続**は旧証明書を使い続ける（接続断なし）。
 - **新しいTLSハンドシェイク**は自動的に新証明書を使用。
 - SIGHUPシグナルでも設定リロードと同時に即時更新。
-- **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロード対応**（F-105）。HTTP/3 は各ワーカーが自身の `quiche::Config` を保持するため、リロードスレッドが cert/key の生 PEM を `ArcSwap` でアトミックに配信し、各ワーカーがイベントループ先頭の安価な世代ゲート（差分検知時のみ）で反映する。**Linux** は `memfd` 経由（Landlock 互換・FS 非経由）に差し替える。**FreeBSD/OpenBSD/macOS/Windows**（F-136）は `Config::with_boring_ssl_ctx_builder` で `quiche::Config` を丸ごと in-memory 再構築し、PEM バイト列を直接 `boring::ssl::SslContextBuilder` へ渡す（ファイル・パス・memfd を一切介さない）。これにより FreeBSD capsicum capability mode 下（パス指定の `open`/`stat` が `ECAPMODE` になる環境）でも証明書リロードが継続動作する。既存 QUIC 接続は影響を受けず、新規ハンドシェイクのみ新証明書を提示する。全ワーカーの適用完了後、秘密鍵の平文はメモリ上でゼロ化（`secure_zero`）される。
+- **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロード対応**（F-105）。HTTP/3 は各ワーカーが自身の `quiche::Config` を保持するため、リロードスレッドが cert/key の生 PEM を `ArcSwap` でアトミックに配信し、各ワーカーがイベントループ先頭の安価な世代ゲート（差分検知時のみ）で反映する。**Linux** は `memfd` 経由（Landlock 互換・FS 非経由）に差し替える。**FreeBSD/OpenBSD/NetBSD/macOS/Windows**（F-136）は `Config::with_boring_ssl_ctx_builder` で `quiche::Config` を丸ごと in-memory 再構築し、PEM バイト列を直接 `boring::ssl::SslContextBuilder` へ渡す（ファイル・パス・memfd を一切介さない）。既存 QUIC 接続は影響を受けず、新規ハンドシェイクのみ新証明書を提示する。全ワーカーの適用完了後、秘密鍵の平文はメモリ上でゼロ化（`secure_zero`）される。
 - **capability mode 下の H1/H2 リロード**（F-136）: FreeBSD capsicum capability mode では、rustls `ServerConfig` 用の cert/key 読み取り（mtime 検査 + PEM 読み込み）を単一チョークポイント `tls_reload::pem_mtime`/`read_pem` に集約し、`cap_enter` 前に確保した dirfd（`security::capsicum::init_tls_cert_dirfds`）経由の `openat`/`fstatat`（`O_RESOLVE_BENEATH`）へ切り替える。Linux/macOS/Windows/OpenBSD は挙動不変（引き続き `std::fs`）。
 
 ### 設定

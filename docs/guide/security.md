@@ -33,7 +33,8 @@ landlock_write_paths = ["/var/log/veil"]
 | v1 | 5.13+ | Basic filesystem access control |
 | v2 | 5.19+ | File reference permission (REFER) |
 | v3 | 6.2+ | TRUNCATE permission |
-| v4 | 6.7+ | ioctl permission |
+| v4 | 6.7+ | The kernel adds TCP bind and connect rules (veil does not use them); filesystem permissions are the same as v3 |
+| v5 | 6.10+ | Device ioctl permission (IOCTL_DEV) |
 
 Everywhere outside the listed paths, veil denies reading and writing as well as creating symlinks, sockets, FIFOs
 and device nodes and executing files. Inside `landlock_write_paths` it allows regular files, directories and Unix
@@ -228,7 +229,7 @@ Minimum system calls required for this server to operate:
 
 | Category | System Calls | Purpose |
 |----------|--------------|---------|
-| **io_uring** | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | monoio runtime |
+| **io_uring** | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | io_uring runtime (the Linux default; a `--features epoll` build uses the epoll system calls instead) |
 | **Network** | `socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt` | TCP/UDP sockets |
 | **File I/O** | `openat`, `read`, `write`, `close`, `fstat`, `readv`, `writev` | Config, certificates, logs |
 | **Files and directories** | `dup`, `dup3`, `unlink(at)`, `mkdir(at)`, `rename(at)`, `renameat2`, `chmod`, `fchmod(at)` | Unix socket listeners, disk spill-over of request bodies, ACME certificate storage |
@@ -246,25 +247,22 @@ A sandbox-enabled service file is provided at `contrib/systemd/veil.service`.
 #### Installation
 
 For automated setup, use the `.deb` package ([packaging/README.md](../../packaging/README.md)).
-The steps below are for manual installation.
+The steps below are for manual installation, run from the root of the repository. They install the same
+configuration and page as the deb and rpm packages.
 
 ```bash
 # 1. Create dedicated user
 sudo useradd -r -s /sbin/nologin veil
 
 # 2. Create directories
-sudo mkdir -p /var/etc/veil/ssl
+sudo mkdir -p /etc/veil /usr/share/veil/www
 sudo mkdir -p /var/log/veil /var/cache/veil /var/tmp/veil
 sudo chown -R veil:veil /var/log/veil /var/cache/veil /var/tmp/veil
 
-# 3. Copy configuration files
-sudo cp contrib/config/config.toml /var/etc/veil/config.toml
-sudo cp server.crt /var/etc/veil/ssl/cert.pem
-sudo cp server.key /var/etc/veil/ssl/key.pem
-sudo chown veil:veil /var/etc/veil/ssl/key.pem
-sudo chmod 600 /var/etc/veil/ssl/key.pem
-sudo chown -R root:veil /var/etc/veil
-sudo chmod 0640 /var/etc/veil/config.toml
+# 3. Create the configuration and the page of the deb and rpm packages
+tools/release/render-defaults.sh linux-package /tmp/veil-defaults
+sudo install -m 0640 -o root -g veil /tmp/veil-defaults/config.toml /etc/veil/config.toml
+sudo cp -R /tmp/veil-defaults/www/. /usr/share/veil/www/
 
 # 4. Install binary
 sudo cp target/release/veil /usr/bin/veil
@@ -278,18 +276,59 @@ sudo systemctl enable veil
 sudo systemctl start veil
 ```
 
+The unit starts veil as root without `-c`, so veil reads `/etc/veil/config.toml` (or the `VEIL_CONFIG` set in
+`/etc/default/veil` or `/etc/sysconfig/veil`) and drops privileges as that file says. Keep the `[security]` section of
+the generated configuration: it drops to the `veil` user and group (`drop_privileges_user`, `drop_privileges_group`)
+and turns on the seccomp filter (`enable_seccomp = true`, `seccomp_mode = "filter"`) and Landlock
+(`enable_landlock = true` with `landlock_read_paths` and `landlock_write_paths`). With a configuration that has no
+`[security]` section, such as the minimal one in [Running](running.md), veil keeps running as root without seccomp or
+Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir DIR` after the output directory of
+`render-defaults.sh` makes the route and the Landlock read path use another directory.
+
+The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
+certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
+`landlock_read_paths` already let veil read, and make them readable by the `veil` group (veil reads them again on a
+reload, after it has dropped privileges):
+
+```bash
+sudo mkdir -p /etc/veil/ssl
+sudo install -m 0644 -o root -g veil server.crt /etc/veil/ssl/cert.pem
+sudo install -m 0640 -o root -g veil server.key /etc/veil/ssl/key.pem
+```
+
+Then add a TLS listener to the `[server]` section of `/etc/veil/config.toml` (for example
+`listen = "0.0.0.0:8443"`), add the `[tls]` section below, and restart veil with `sudo systemctl restart veil`
+(a reload does not add listeners):
+
+```toml
+[tls]
+cert_path = "/etc/veil/ssl/cert.pem"
+key_path = "/etc/veil/ssl/key.pem"
+```
+
 #### Important Configuration Items
 
 ```ini
 [Service]
+# No -c: VEIL_CONFIG from these files, otherwise the default path /etc/veil/config.toml
+EnvironmentFile=-/etc/default/veil
+EnvironmentFile=-/etc/sysconfig/veil
+ExecStartPre=/usr/bin/veil -t
+ExecStart=/usr/bin/veil
+ExecReload=/bin/kill -HUP $MAINPID
+
 # === User ===
-User=veil
-Group=veil
+# No User=/Group=: veil starts as root and drops to drop_privileges_user /
+# drop_privileges_group of config.toml
 
 # === Resource Limits ===
+LimitNOFILE=1048576
 # io_uring registered buffers require memory lock
 LimitMEMLOCK=infinity
-LimitNOFILE=1048576
+
+# === Capabilities ===
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
 
 # === Filesystem Isolation ===
 ProtectSystem=strict
@@ -298,25 +337,28 @@ PrivateTmp=yes
 PrivateDevices=yes
 LogsDirectory=veil
 CacheDirectory=veil
-ReadOnlyPaths=/var/etc/veil
+ReadOnlyPaths=/etc/veil
+ReadOnlyPaths=-/var/etc/veil
 
 # === Namespace Isolation ===
-RestrictNamespaces=yes
+# RestrictNamespaces is not set (the sandbox of config.toml uses unshare)
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
 
 # === Network ===
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 # === Security Hardening ===
-NoNewPrivileges=yes
+# NoNewPrivileges and RestrictSUIDSGID are not set (the privilege drop needs setuid/setgid)
 # MemoryDenyWriteExecute=yes  # disabled for WASM (full build)
-RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
 
 # === System Call Restriction ===
-# Delegated to config.toml seccomp/Landlock (SystemCallFilter omitted)
-SystemCallErrorNumber=EPERM
+# Delegated to config.toml seccomp/Landlock (SystemCallFilter omitted: with it, veil fails to apply them)
 ```
 
 ### Enabling Huge Pages
@@ -415,7 +457,7 @@ In this configuration, systemd creates the outer "container" and bubblewrap prov
 
 ## Panic Recovery
 
-Veil implements connection-level panic catching to ensure high availability.
+Veil catches panics in the per-connection tasks of the TCP listeners to ensure high availability.
 
 ### Behavior
 
@@ -424,11 +466,11 @@ When a panic occurs during request processing:
 | Scenario | Impact |
 |----------|--------|
 | **Without panic recovery** | Worker thread crashes, all connections on that worker are terminated |
-| **With Veil's panic recovery** | Only the affected connection terminates, other connections continue normally |
+| **With Veil's panic recovery** | For a panic in a protected per-connection task, only the affected connection terminates and other connections continue normally (see Notes for the tasks that are not protected) |
 
 ### Implementation
 
-- Uses `std::panic::catch_unwind` to wrap each connection's async task
+- Uses `std::panic::catch_unwind` to wrap the async task of each TCP connection (HTTP/1.1 and HTTP/2 connections, L4 sessions and mesh connections)
 - Panics are caught at the poll level and logged as errors
 - `ConnectionGuard` ensures the connection counter is correctly decremented even on panic
 - Worker threads remain alive and continue accepting new connections
@@ -443,8 +485,8 @@ When a panic is caught:
 ### Notes
 
 - This feature is automatically enabled; no configuration required
-- Only protects against panics inside `monoio::spawn` tasks
-- Panics in the accept loop or runtime initialization still terminate the worker thread
+- Protects the per-connection tasks of TCP connections (HTTP/1.1 and HTTP/2 connections, L4 sessions, mesh connections). API handlers and offload jobs are caught separately
+- Panics in other plain tasks still terminate the worker thread, as do panics in the accept loop and runtime initialization: the HTTP/3 worker, the HTTP/2 stream tasks (from their second poll) and the upstream HTTP/2 multiplexing actors
 
 ## Security Audit (F-236)
 
