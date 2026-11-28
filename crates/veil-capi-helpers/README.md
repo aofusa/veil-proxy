@@ -1,60 +1,64 @@
-# veil-capi-helpers — C の helpers kit `libveil_kit`（F-291）
+# veil-capi-helpers: the C helpers kit `libveil_kit`
 
-Rust の [`veil-proxy-kit`](../veil-kit/)・Python の `veil-api-kit` と同じ補助（Cookie・署名付き/暗号化 Cookie・セッション・
-Basic / API キー / JWT の認証・主体と scope の検査・リダイレクト・ファイル・定期タスクと cron・依存性注入・HTTP クライアントの
-JSON と再試行・gRPC の Balanced・GraphQL のトランスポート・Cookie を覚える試験のクライアント・ヘッダだけの JSON の書き出し）を
-C から使うためのライブラリです。
-ヘッダは [include/veil_kit.h](include/veil_kit.h)（`veil.h` を include する）。関数の接頭辞は `veil_kit_`。
+[Japanese](README.ja.md)
 
-`libveil_kit` は [`libveil`](../veil-capi/README.md) の C API を全部含む上位集合です。プログラムは **どちらか 1 つ** とリンクします
-（両方をリンクすると同じ記号が 2 つになる）。プロキシ本体・veil の既定の feature・`full*` には入りません。
+This library gives C the same helpers as the Rust [`veil-proxy-kit`](../veil-kit/) and the Python `veil-api-kit`: cookies,
+signed and encrypted cookies, sessions, Basic / API key / JWT authentication, principal and scope checks, redirects, files,
+periodic tasks and cron, dependency injection, an HTTP client with JSON and retries, a balanced gRPC channel, a GraphQL
+transport, a test client that remembers cookies, and a header-only JSON writer.
+The header is [include/veil_kit.h](include/veil_kit.h) (it includes `veil.h`). Function names start with `veil_kit_`.
 
-## ビルドとリンク
+`libveil_kit` is a superset that contains the whole C API of [`libveil`](../veil-capi/README.md). A program links
+**exactly one** of the two (linking both defines the same symbols twice). It is not part of the proxy binary, of veil's
+default features, or of the `full*` feature sets.
+
+## Build and linking
 
 ```bash
 cargo build -p veil-capi-helpers --release
-# 成果物: target/release/libveil_kit.so（動的）と target/release/libveil_kit.a（静的）
+# Output: target/release/libveil_kit.so (shared) and target/release/libveil_kit.a (static)
 gcc app.c -Icrates/veil-capi/include -Icrates/veil-capi-helpers/include -Ltarget/release -lveil_kit \
     -lpthread -ldl -lm -Wl,-rpath,$PWD/target/release -o app
 ```
 
-動くサンプルは [examples/api/c-kit/](../../examples/api/c-kit/)（`make`）。`tests/api/library_e2e.sh c-kit` が動かし、
-Cookie の署名と HS256 のトークンを Python の標準ライブラリだけの独立した実装とも突き合わせます。
+A working example is [examples/api/c-kit/](../../examples/api/c-kit/) (`make`). `tests/api/library_e2e.sh c-kit` runs it and
+also cross-checks cookie signatures and HS256 tokens against an independent implementation that uses only the Python
+standard library.
 
-## Rust の kit との互換
+## Compatibility with the Rust kit
 
-- Cookie の鍵 `veil_kit_key_derive(secret)` は Rust の `Key::derive_from(secret)`、`veil_kit_key_from(64 バイト)` は `Key::from`
-  と同じ鍵になります。署名付き Cookie（`base64url(HMAC-SHA256)` + `.` + 値）と暗号化 Cookie（`base64url(nonce || AES-256-GCM)`、
-  名前が関連データ）は 1 バイトも違わない形式なので、Rust と C のサービスが互いの Cookie を読めます。
-- セッションは Rust の kit の `Sessions` をそのまま入れるので、Cookie の形式・メモリ保存の扱いも同じです。
-- JWT は Rust の kit の `JwtVerifier` / `encode_hmac` を使います（Rust の kit の `Algorithm` の全部: HS・RS・PS・ES 系、JWKS）。
+- The cookie key from `veil_kit_key_derive(secret)` is the same as Rust's `Key::derive_from(secret)`, and
+  `veil_kit_key_from(64 bytes)` is the same as `Key::from`. Signed cookies (`base64url(HMAC-SHA256)` + `.` + value) and
+  encrypted cookies (`base64url(nonce || AES-256-GCM)`, with the cookie name as associated data) are byte-for-byte
+  identical formats, so Rust and C services can read each other's cookies.
+- Sessions wrap the Rust kit's `Sessions` directly, so the cookie format and the in-memory store behave the same.
+- JWT uses the Rust kit's `JwtVerifier` / `encode_hmac` (every `Algorithm` of the Rust kit: HS, RS, PS and ES families, and JWKS).
 
-## 規則
+## Rules
 
-| 対象 | 規則 |
-|------|------|
-| `veil_kit_free` で解放しない文字列（`veil_kit_cookie_get`・`veil_kit_session_get`・`veil_kit_form_get` など） | NUL 終端ではない（長さを使う）。コールバックが戻るまで有効。 |
-| 「`veil_kit_free` で解放する」文字列 | NUL 終端。呼び出し側のもの。 |
-| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | `_free` で解放する。設定に渡したもの（セッション・JWT のガード）は設定が自分の参照を持つので、`veil_run` の後に解放してよい。 |
-| ガード（`veil_kit_jwt_authenticate`・`veil_kit_require_scope`） | C のミドルウェアとして動く。後に登録したものが先に動くので、同じ接頭辞では `require_scope` を先に登録する。 |
-| `veil_kit_send_file` | ハンドラ用プールのルートだけ（`VEIL_ROUTE_INLINE` では `VEIL_ERR_STATE`）。 |
-| タスク（`veil_kit_every`・`veil_kit_cron`） | 予定は 1 個のワーカーが数え、C の関数はハンドラ用プールで呼ぶ。前の回が終わってから次を数え、停止が始まったら次を始めない。 |
+| Object | Rule |
+|--------|------|
+| Strings you do not release with `veil_kit_free` (`veil_kit_cookie_get`, `veil_kit_session_get`, `veil_kit_form_get`, ...) | Not NUL-terminated (use the length). Valid until the callback returns. |
+| Strings you release with `veil_kit_free` | NUL-terminated. They belong to the caller. |
+| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | Release with `_free`. For objects handed to the configuration (sessions, JWT guards), the configuration keeps its own reference, so you may release yours after `veil_run`. |
+| Guards (`veil_kit_jwt_authenticate`, `veil_kit_require_scope`) | Run as C middleware. The one registered later runs first, so for the same prefix register `require_scope` first. |
+| `veil_kit_send_file` | Only in routes that run on the handler pool (`VEIL_ERR_STATE` for `VEIL_ROUTE_INLINE`). |
+| Tasks (`veil_kit_every`, `veil_kit_cron`) | One worker keeps the schedule and the C function runs on the handler pool. The next run is counted after the previous one finishes, and no new run starts once shutdown has begun. |
+| Dependency injection (`veil_kit_di_*`) | Keys are strings; values are a `void *` plus a release function. Singletons and plain values live as long as the container; scoped and transient values are released at the end of the request. A factory may fetch other keys (a cycle is an error). |
+| Clients and `Balanced` | The blocking forms return `VEIL_ERR_STATE` on a worker; the `_async` forms call back on the handler pool (the same as `veil_client_*` and `veil_grpc_*` in the core). |
+| GraphQL (`veil_kit_graphql`) | The executor is a C callback (on the handler pool). Subscriptions hand the WebSocket to a C handler through `upgrade`. |
 
-エラーコードは `libveil` と同じ（理由は `veil_last_error()`）。加えて `VEIL_KIT_ERR_TOKEN`（-20）はトークンが不正なとき。
+Error codes are the same as in `libveil` (the reason is available from `veil_last_error()`). In addition,
+`VEIL_KIT_ERR_TOKEN` (-20) means the token is invalid. `VEIL_KIT_ERR_STATUS` (-21, a non-2xx status) and
+`VEIL_KIT_ERR_JSON` (-22, the body is not JSON) come from the client helpers; the response is left in `*out`.
 
-| 依存性注入（`veil_kit_di_*`） | 鍵は文字列、値は `void *` と解放関数。singleton と値はコンテナと同じだけ生き、scoped・transient は要求の終わりに解放。工場は他の鍵を取り出してよい（循環は誤り）。 |
-| クライアント・`Balanced` | 待つ形はワーカーでは `VEIL_ERR_STATE`、`_async` はハンドラ用プールで呼び返す（コアの `veil_client_*`・`veil_grpc_*` と同じ）。 |
-| GraphQL（`veil_kit_graphql`） | 実行器は C のコールバック（ハンドラ用プール）。サブスクリプションは `upgrade` で WebSocket を C のハンドラへ回す。 |
+## Distribution
 
-加えて `VEIL_KIT_ERR_STATUS`（-21。2xx でない）・`VEIL_KIT_ERR_JSON`（-22。本文が JSON でない）はクライアントの補助で、
-応答は `*out` に残ります。
+The archive built by `packaging/scripts/build-lib.sh` (`c/`) contains `libveil_kit.{so,a}`, `veil_kit.h`, the pkg-config file
+`veil-kit.pc` (it does not `Requires: veil`) and the CMake package (`veil::kit` and `veil::kit_static` for
+`find_package(veil CONFIG)`) next to `libveil`.
 
-## 配布
-
-`packaging/scripts/build-lib.sh` のアーカイブ（`c/`）に `libveil` と並べて `libveil_kit.{so,a}`・`veil_kit.h`・pkg-config の
-`veil-kit.pc`（`Requires: veil` にしない）・CMake のパッケージ（`find_package(veil CONFIG)` の `veil::kit`・`veil::kit_static`）を入れます。
-
-## テスト
+## Tests
 
 ```bash
 cargo test -p veil-capi-helpers

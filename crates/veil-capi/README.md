@@ -1,54 +1,59 @@
-# veil-capi — veil API サーバ基盤ライブラリの C API（F-193）
+# veil-capi: C API of the veil API server library
 
-C（および C ABI を話せる言語）から veil の HTTP/1.1・HTTP/2・HTTP/3 サーバを使うための共有/静的ライブラリです。
-C のコールバックを HTTP ハンドラとして登録し、`veil_run()` で起動します。ヘッダは [include/veil.h](include/veil.h)。
+[Japanese](README.ja.md)
 
-実装は [`veil-capi-core`](../veil-capi-core/)（rlib）にあり、このクレートはそれを `libveil` として書き出すだけです。
-Cookie・セッション・認証・JWT などの補助を足した上位集合 `libveil_kit` は [`veil-capi-helpers`](../veil-capi-helpers/README.md)
-（`libveil` とは一緒にリンクしない）。
+A shared/static library that lets C (and any language that speaks the C ABI) use veil's HTTP/1.1, HTTP/2 and HTTP/3
+server. You register C callbacks as HTTP handlers and start the server with `veil_run()`. The header is
+[include/veil.h](include/veil.h).
 
-## ビルド
+The implementation lives in [`veil-capi-core`](../veil-capi-core/) (an rlib); this crate only exports it as `libveil`.
+`libveil_kit` is a superset that adds helpers for cookies, sessions, authentication, JWT and more; it is provided by
+[`veil-capi-helpers`](../veil-capi-helpers/README.md) (never link it together with `libveil`).
+
+## Build
 
 ```bash
 cargo build -p veil-capi --release
-# 成果物: target/release/libveil.so（動的）と target/release/libveil.a（静的）
+# Output: target/release/libveil.so (shared) and target/release/libveil.a (static)
 ```
 
-配布向けは `--profile dist`（fat LTO）を使います。ホストプロセスのアロケータは置き換えません
-（`veil-alloc` / `mimalloc` を含めない）。
+For distribution use `--profile dist` (fat LTO). The library does not replace the host process's allocator
+(it does not include `veil-alloc` or `mimalloc`).
 
-## リンク
+## Linking
 
 ```bash
 gcc hello.c -Icrates/veil-capi/include -Ltarget/release -lveil -lpthread -ldl -lm \
     -Wl,-rpath,$PWD/target/release -o hello
 ```
 
-静的リンクは `libveil.a` を直接指定します（`-lpthread -ldl -lm` は必要）。
-動くサンプルは [examples/api/c-hello/](../../examples/api/c-hello/)（`make` で作れます）。
+For static linking, pass `libveil.a` directly (`-lpthread -ldl -lm` are still required).
+A working example is [examples/api/c-hello/](../../examples/api/c-hello/) (build it with `make`).
 
-## 使い方の流れ
+## Basic flow
 
 ```c
-veil_config_t *cfg = veil_config_new();            /* または veil_config_from_file("config.toml") */
-veil_config_listen_cleartext(cfg, "0.0.0.0:8080");   /* 平文 HTTP/1.1 + h2c を外部に公開（既定は 127.0.0.1:8080）。TLS は veil_config_listen + veil_config_tls */
+veil_config_t *cfg = veil_config_new();            /* or veil_config_from_file("config.toml") */
+veil_config_listen_cleartext(cfg, "0.0.0.0:8080");   /* expose plain HTTP/1.1 + h2c externally (default: 127.0.0.1:8080). For TLS use veil_config_listen + veil_config_tls */
 veil_register_route(cfg, "/users/{id}", "GET", get_user, NULL);
-veil_run(cfg);                                      /* 停止までブロック。cfg は消費される */
+veil_run(cfg);                                      /* blocks until shutdown; cfg is consumed */
 ```
 
-- ルートのパスは `/users/{id}` のようにパラメータを取れます。`veil_request_param(req, "id", &len)` で取得します。
-- OpenAPI は `/openapi.json`・`/docs` に自動で公開されます。`veil_register_route_ex` の `openapi_json` に
-  OpenAPI の Operation Object（JSON）を渡すと説明が反映されます。
-- 任意の設定は `veil_config_set(cfg, "server.threads", "4")` のように `--override` と同じ構文で上書きできます。
-  文字列値は引用符込みで渡します（`"\"warn\""`）。環境変数 `VEIL_OVERRIDE_<n>` も本体と同じ規則で効きます。
-- アクセスログは既定で標準出力に出ます（`[access_log] enabled = true`・`format = "text"`）。止めるときは
-  `veil_config_set(cfg, "access_log.enabled", "false")`。
-- 停止は SIGINT / SIGTERM、または別スレッドからの `veil_shutdown()`。
-- プロトコルの違うポートを複数開くときは `veil_listener_t` を埋めてポートごとに `veil_config_add_listener` を呼びます
-  （`[[listener]]` の 1 項目）。0 で埋めたものが既定です: `http2`・`allow_http`・`allow_h2c`・`secure_redirect` は
-  `VEIL_DEFAULT`（0）で既定、`VEIL_ON`（正）で true、`VEIL_OFF`（負）で false、文字列は `NULL` で省略です。先頭の `size` は
-  `sizeof(veil_listener_t)`（`VEIL_LISTENER_INIT` が入れる。0 でもよい）で、後の版でフィールドを足しても古いヘッダでビルドした
-  プログラムはそのまま動きます。1 個でも足すと、既定の `127.0.0.1:8080` は `veil_config_listen_cleartext` を呼ばない限り開きません。
+- Route paths can take parameters such as `/users/{id}`; read them with `veil_request_param(req, "id", &len)`.
+- OpenAPI is published automatically at `/openapi.json` and `/docs`. Pass an OpenAPI Operation Object (JSON) as
+  `openapi_json` to `veil_register_route_ex` to have it reflected in the description.
+- Any setting can be overridden with the same syntax as `--override`, for example `veil_config_set(cfg, "server.threads", "4")`.
+  Pass string values with their quotes (`"\"warn\""`). The environment variables `VEIL_OVERRIDE_<n>` are honored with the
+  same rules as the proxy binary.
+- The access log goes to standard output by default (`[access_log] enabled = true`, `format = "text"`). To turn it off, call
+  `veil_config_set(cfg, "access_log.enabled", "false")`.
+- Shut down with SIGINT / SIGTERM, or with `veil_shutdown()` from another thread.
+- To open several ports with different protocols, fill a `veil_listener_t` and call `veil_config_add_listener` once per
+  port (one `[[listener]]` entry each). A zero-filled struct means defaults: `http2`, `allow_http`, `allow_h2c` and
+  `secure_redirect` use `VEIL_DEFAULT` (0) for the default, `VEIL_ON` (positive) for true and `VEIL_OFF` (negative) for
+  false; strings use `NULL` to omit. The leading `size` is `sizeof(veil_listener_t)` (set by `VEIL_LISTENER_INIT`; 0 is also
+  accepted), so a program built against an older header keeps working when later versions append fields. As soon as you add
+  one listener, the default `127.0.0.1:8080` is no longer opened unless you call `veil_config_listen_cleartext`.
 
   ```c
   veil_listener_t tls = VEIL_LISTENER_INIT;
@@ -56,47 +61,47 @@ veil_run(cfg);                                      /* 停止までブロック�
   tls.tls = 1;
   tls.http3 = 1;
   veil_config_add_listener(cfg, &tls);
-  veil_listener_t plain = { .listen = "0.0.0.0:8080", .allow_h2c = VEIL_OFF };  /* HTTP/1.1 だけ */
+  veil_listener_t plain = { .listen = "0.0.0.0:8080", .allow_h2c = VEIL_OFF };  /* HTTP/1.1 only */
   veil_config_add_listener(cfg, &plain);
   ```
 
-## スレッドモデル
+## Threading model
 
-- **既定**: コールバックは **ハンドラ用プール**（`[api] handler_threads`）のスレッドで実行されます。
-  ワーカースレッド（ネットワーク I/O を担当）をブロックしないため、DB 呼び出しなど時間のかかる処理も書けます。
-  ただしコールバックは **複数スレッドから同時に呼ばれます**。
-- **`VEIL_ROUTE_INLINE`**: ワーカースレッド上で直接実行します（スレッド切り替えのコストが無い）。
-  ブロックや長い CPU 処理をするとそのワーカーの全接続が止まります。短時間で終わる処理だけに使ってください。
-- ハンドラが非 0 を返す、またはコールバック内で panic 相当の異常があると、500 を返します。
+- **Default**: callbacks run on threads of the **handler pool** (`[api] handler_threads`). They do not block the worker
+  threads (which handle network I/O), so slow work such as database calls is fine. Callbacks are, however, **called
+  concurrently from multiple threads**.
+- **`VEIL_ROUTE_INLINE`**: runs directly on the worker thread (no thread hand-off cost). Blocking or long CPU work stalls
+  every connection of that worker, so use it only for short operations.
+- If a handler returns non-zero, or something panic-like happens inside the callback, the response is 500.
 
-## 所有権とライフタイム
+## Ownership and lifetimes
 
-| 対象 | 規則 |
-|------|------|
-| `veil_config_t *` | `veil_config_new` / `veil_config_from_file` で得て、`veil_run` に渡す（**消費される**）か `veil_config_free` で解放する。両方はしない。 |
-| `veil_request_t` / `veil_response_t` | コールバックの引数としてのみ有効。保持・別スレッドへ渡さない。 |
-| リクエストアクセサの戻り値 | **NUL 終端ではない**。長さは `size_t *len`。コールバックから戻るまで有効。見つからなければ `NULL` と長さ 0。コピーが必要なら自分で行う。 |
-| `veil_response_set_*` の引数 | ライブラリがコピーする（呼び出し後に解放してよい）。ヘッダ名・値の CR/LF 等は拒否（`VEIL_ERR_INVALID_ARG`）。 |
-| `user_data` | ライブラリは解釈せずそのまま返す。**サーバ稼働中ずっと有効で、複数スレッドから同時に使っても安全**であること（呼び出し側が保証する）。 |
-| `veil_last_error()` | スレッドローカル。次のエラーまで有効。解放しない。 |
+| Object | Rule |
+|--------|------|
+| `veil_config_t *` | Obtained from `veil_config_new` / `veil_config_from_file`; either pass it to `veil_run` (it is **consumed**) or release it with `veil_config_free`, never both. |
+| `veil_request_t` / `veil_response_t` | Valid only as callback arguments. Do not keep them or hand them to another thread. |
+| Return values of request accessors | **Not NUL-terminated**; the length is returned through `size_t *len`. Valid until the callback returns. If not found, `NULL` and length 0. Copy them yourself if you need them longer. |
+| Arguments of `veil_response_set_*` | Copied by the library (you may free them after the call). Header names and values containing CR/LF are rejected (`VEIL_ERR_INVALID_ARG`). |
+| `user_data` | Passed back untouched. It must stay valid for as long as the server runs and be **safe to use from multiple threads at once** (the caller guarantees this). |
+| `veil_last_error()` | Thread-local. Valid until the next error. Do not free it. |
 
-## ストリーミング・gRPC・L4（F-210）
+## Streaming, gRPC and L4
 
-veil はバイト列を運ぶだけで、メッセージの直列化（protobuf-c・nanopb・upb 等）は利用者が行います。
-動くサンプルは [examples/api/c-features/](../../examples/api/c-features/)（`make` で作れます）。
+veil only carries bytes; message serialization (protobuf-c, nanopb, upb, ...) is up to you.
+A working example is [examples/api/c-features/](../../examples/api/c-features/) (build it with `make`).
 
-### 応答と要求本文のストリーミング
+### Streaming responses and request bodies
 
 ```c
 static int events(const veil_request_t *req, veil_response_t *resp, void *ud) {
     veil_response_set_header(resp, "content-type", "text/event-stream");
-    veil_stream_t *s = veil_response_stream(resp);      /* ステータス・ヘッダを送る */
+    veil_stream_t *s = veil_response_stream(resp);      /* sends the status and headers */
     for (int i = 0; i < 3; i++)
         if (veil_stream_write(s, (const uint8_t *)"data: tick\n\n", 12) == VEIL_ERR_CLOSED) break;
-    veil_stream_close(s);                                /* 必須。別スレッドに渡して後で閉じてもよい */
+    veil_stream_close(s);                                /* required; may be handed to another thread and closed later */
     return 0;
 }
-/* 要求本文を届いた順に読む: veil_register_route_ex(..., VEIL_ROUTE_STREAM_BODY) と */
+/* To read the request body as it arrives: register with veil_register_route_ex(..., VEIL_ROUTE_STREAM_BODY) and */
 int64_t n; uint8_t buf[16384];
 while ((n = veil_request_body_read(req, buf, sizeof buf)) > 0) { /* ... */ }
 ```
@@ -110,22 +115,22 @@ static int say_hello(veil_grpc_call_t *call, void *ud) {
         veil_grpc_set_status(call, 3, "missing request");     /* INVALID_ARGUMENT */
         return 0;
     }
-    /* msg を復号して応答を符号化 */
+    /* decode msg and encode the response */
     veil_grpc_send(call, out, out_len);
-    return 0;                                            /* veil_grpc_set_status の状態（未設定なら OK）で終える */
+    return 0;                                            /* the call ends with the status set by veil_grpc_set_status (OK if unset) */
 }
 veil_register_grpc(cfg, "/demo.v1.Demo/SayHello", VEIL_GRPC_UNARY, say_hello, NULL);
 veil_register_grpc_health(cfg);                          /* grpc.health.v1.Health */
-veil_grpc_descriptors(cfg, set, set_len);                /* 任意: OpenAPI にメッセージの型を載せる */
+veil_grpc_descriptors(cfg, set, set_len);                /* optional: show message types in OpenAPI */
 ```
 
-- `veil_grpc_recv`: 1 = 受け取った（ポインタは次の recv かコールバックの終わりまで有効）、0 = 終わり、負 = エラー。
-- 単項・クライアントストリーミングの `veil_grpc_send` は 1 回だけ（2 回目は `VEIL_ERR_STATE`）。
-- メタデータ・期限: `veil_grpc_metadata`・`veil_grpc_method`・`veil_grpc_deadline_ms`。応答ヘッダ・トレーラ:
-  `veil_grpc_set_header`・`veil_grpc_set_trailer`。
-- 圧縮・期限・gRPC-Web・`[api] grpc_*` の設定は Rust のハンドラと同じで、HTTP/2・HTTP/3 の両方で動きます。
+- `veil_grpc_recv`: 1 = received (the pointer is valid until the next recv or the end of the callback), 0 = end, negative = error.
+- For unary and client-streaming calls, `veil_grpc_send` may be called only once (the second call returns `VEIL_ERR_STATE`).
+- Metadata and deadline: `veil_grpc_metadata`, `veil_grpc_method`, `veil_grpc_deadline_ms`. Response headers and trailers:
+  `veil_grpc_set_header`, `veil_grpc_set_trailer`.
+- Compression, deadlines, gRPC-Web and the `[api] grpc_*` settings behave as for Rust handlers, over both HTTP/2 and HTTP/3.
 
-### L4（TCP・UDP）
+### L4 (TCP and UDP)
 
 ```c
 static int on_data(veil_l4_conn_t *c, const uint8_t *d, size_t n, void *ud) { return veil_l4_write(c, d, n); }
@@ -133,160 +138,166 @@ static const veil_l4_tcp_callbacks_t cb = { .on_data = on_data };
 veil_register_l4_tcp(cfg, "echo", "127.0.0.1:7000", &cb, NULL);
 ```
 
-コールバックはハンドラ用プールで、接続ごとに 1 つずつ順に呼ばれます（`veil_l4_write`・`veil_l4_close` はコールバックの中でだけ）。
-接続ごとのデータは `veil_l4_set_conn_data` / `veil_l4_conn_data`。UDP は `veil_register_l4_udp` のコールバックで
-`veil_l4_reply` を呼ぶと応答します。
+Callbacks run on the handler pool, one at a time per connection, in order (`veil_l4_write` and `veil_l4_close` may be
+called only inside a callback). Per-connection data is kept with `veil_l4_set_conn_data` / `veil_l4_conn_data`. For UDP,
+call `veil_l4_reply` in the callback registered with `veil_register_l4_udp` to answer.
 
-### HTTP/1.1 のプロトコルアップグレード（F-261）
+### HTTP/1.1 protocol upgrade
 
 ```c
 static int on_data(veil_l4_conn_t *c, const uint8_t *d, size_t n, void *ud) { return veil_l4_write(c, d, n); }
 static const veil_l4_tcp_callbacks_t cb = { .on_data = on_data };
 
 static int upgrade(const veil_request_t *req, veil_response_t *resp, void *ud) {
-    return veil_response_upgrade(resp, "x-echo", &cb, NULL);   /* 101 → 以後は L4 と同じコールバック */
+    return veil_response_upgrade(resp, "x-echo", &cb, NULL);   /* 101, then the same callbacks as L4 */
 }
 ```
 
-`veil_response_upgrade` は応答を `101 Switching Protocols`（`Upgrade: x-echo`）にし、101 を書いた後の接続を L4 の TCP と同じ
-コールバック（`on_connect` → `on_data` … → `on_close`、`veil_l4_write`・`veil_l4_close`）で受けます。ヘッダの直後に届いていた
-バイト列も最初の `on_data` に渡ります。要求に `Connection: upgrade` と `Upgrade` が無い・本文付き・HTTP/1.0・HTTP/2・HTTP/3 なら
-veil が 400 に置き換えます（`h2c` は予約済みで 500）。
+`veil_response_upgrade` turns the response into `101 Switching Protocols` (`Upgrade: x-echo`) and, after writing the 101,
+serves the connection with the same callbacks as L4 TCP (`on_connect`, `on_data`, ..., `on_close`, with `veil_l4_write` and
+`veil_l4_close`). Bytes that arrived right after the headers are delivered to the first `on_data`. If the request lacks
+`Connection: upgrade` and `Upgrade`, has a body, or is HTTP/1.0, HTTP/2 or HTTP/3, veil replaces the response with 400
+(`h2c` is reserved and yields 500).
 
-### WebSocket（F-262）
+### WebSocket
 
 ```c
 static int on_message(veil_ws_t *ws, int opcode, const uint8_t *d, size_t n, void *ud) {
-    return veil_ws_send(ws, opcode, d, n);                     /* エコー */
+    return veil_ws_send(ws, opcode, d, n);                     /* echo */
 }
 static const veil_ws_callbacks_t wcb = { .on_message = on_message };
 
 static int ws(const veil_request_t *req, veil_response_t *resp, void *ud) {
-    veil_ws_accept(req, resp, &wcb, NULL);   /* 101（ハンドシェイクが正しくなければ 400 / 426 のまま） */
+    veil_ws_accept(req, resp, &wcb, NULL);   /* 101 (the response stays 400 / 426 if the handshake is invalid) */
     return 0;
 }
 ```
 
-`veil_ws_accept` はハンドシェイクを検査して応答を 101（`Sec-WebSocket-Accept` 付き）にし、その後のメッセージを
-`on_open` → `on_message`（`VEIL_WS_TEXT`・`VEIL_WS_BINARY`。テキストは UTF-8 検査済み、断片は組み立て済み）… → `on_close`
-（相手の Close のコード。無ければ 1005、切断は 1006、サーバの停止で接続を捨てたときは 1001）で渡します。`on_open` が
-0 を返した接続では `on_close` が必ず 1 回呼ばれます（停止中でも。B-206）。コールバックはハンドラ用プールで接続ごとに 1 つずつ順に呼ばれ、
-非 0 を返すと 1000 で閉じます。`veil_ws_send`（コピーして送信キューに積む。キューは 16 MiB まで）・`veil_ws_close` は
-`on_open` から `on_close` が戻るまでの間ならどのスレッドからでも呼べます。Ping・閉じる手順・プロトコル違反（1002・1007・1009）は
-veil が処理します。HTTP/1.1 だけです（HTTP/2・HTTP/3 では 400）。接続ごとのデータは `veil_ws_set_data` / `veil_ws_data`、
-相手の IP は `veil_ws_peer`。
+`veil_ws_accept` validates the handshake, turns the response into 101 (with `Sec-WebSocket-Accept`), and then delivers
+messages as `on_open`, `on_message` (`VEIL_WS_TEXT` or `VEIL_WS_BINARY`; text is UTF-8 validated and fragments are
+reassembled), ..., `on_close` (the peer's Close code; 1005 if there is none, 1006 for an abnormal disconnect, 1001 when the
+connection is dropped because the server is stopping). For a connection whose `on_open` returned 0, `on_close` is always
+called exactly once (even during shutdown). Callbacks run on the handler pool, one at a time per connection, and a non-zero
+return closes the connection with 1000. `veil_ws_send` (copies the data and queues it; the queue holds up to 16 MiB) and
+`veil_ws_close` may be called from any thread from `on_open` until `on_close` returns. Ping, the closing handshake and
+protocol violations (1002, 1007, 1009) are handled by veil. HTTP/1.1 only (HTTP/2 and HTTP/3 get 400). Per-connection data
+is kept with `veil_ws_set_data` / `veil_ws_data`; the peer's IP is available from `veil_ws_peer`.
 
-### フォームとファイルのアップロード（F-266）
+### Forms and file uploads
 
 ```c
 static int upload(const veil_request_t *req, veil_response_t *resp, void *ud) {
     veil_part_t p;
     int rc;
     while ((rc = veil_multipart_next(req, &p)) == 1) {
-        if (p.fd >= 0) { /* 一時ファイル（先頭から read する。コールバックから戻ると閉じる） */ }
+        if (p.fd >= 0) { /* temporary file (read from the start; closed when the callback returns) */ }
         else { /* p.data / p.data_len */ }
     }
     if (rc < 0) { veil_response_set_status(resp, rc == VEIL_ERR_TOO_LARGE ? 413 : 400); }
     return 0;
 }
-/* VEIL_ROUTE_FORM: 本文をコールバックの前に読み、大きなファイルは一時ファイルへ（本文全体を溜めない） */
+/* VEIL_ROUTE_FORM: read the body before the callback; large files go to temporary files (the whole body is not buffered) */
 veil_register_route_ex(cfg, "/upload", "POST", upload, NULL, VEIL_ROUTE_FORM, NULL);
 ```
 
-`veil_multipart_next` は `multipart/form-data` のパートを 1 つずつ返します（1 = 返した、0 = 終わり）。`name`・`filename`（ファイルでなければ
-NULL）・`content_type` と、中身の `data`/`data_len` か一時ファイルの `fd`（Windows は HANDLE。メモリなら -1）・`size` を持ちます。
-`VEIL_ROUTE_FORM` を付けたルートは本文をコールバックの前に読み、`[api] multipart_spool_threshold` を超えるファイルを `[api] upload_tmp_dir`
-の名前の無い一時ファイルに書きます（壊れた本文の 400・上限超えの 413 はコールバックの前に返す）。付けないルートは溜めた本文
-（`[api] max_body_size` まで）を解析します。上限は `[api] multipart_*`（`veil_config_set(cfg, "api.multipart_max_file_size", "209715200")`）。本文全体は
-`multipart_max_total_size`（既定 = `max_body_size`。`multipart_max_file_size` の方が大きければそちら）までです。
+`veil_multipart_next` returns the parts of a `multipart/form-data` body one at a time (1 = returned a part, 0 = no more
+parts). A part has `name`, `filename` (NULL if it is not a file), `content_type`, `size`, and either `data`/`data_len` or the
+`fd` of a temporary file (a HANDLE on Windows; -1 for in-memory parts). A route registered with `VEIL_ROUTE_FORM` has its
+body read before the callback, and files larger than `[api] multipart_spool_threshold` are written to an unnamed temporary
+file in `[api] upload_tmp_dir` (a malformed body gets 400 and an over-limit body gets 413, both before the callback). A route
+without the flag parses the buffered body (up to `[api] max_body_size`). The limits are the `[api] multipart_*` settings
+(for example `veil_config_set(cfg, "api.multipart_max_file_size", "209715200")`). The whole body is limited by
+`multipart_max_total_size` (default: `max_body_size`, or `multipart_max_file_size` if that is larger).
 
-### 応答の圧縮（F-270）
+### Response compression
 
 ```c
-/* [route.compression] の無いハンドラのルートに既定（br・gzip、256 バイト以上、JSON・text/*・JavaScript・SVG）を入れる */
+/* Apply the defaults (br and gzip, 256 bytes or more; JSON, text/*, JavaScript, SVG) to handler routes without [route.compression] */
 veil_config_set(cfg, "api.compression", "true");
-/* このルートは圧縮しない */
+/* Do not compress this route */
 veil_register_route_ex(cfg, "/raw", "GET", raw, NULL, VEIL_ROUTE_NO_COMPRESS, NULL);
-/* コールバックの中で、この応答だけ圧縮しない */
+/* Inside a callback, do not compress this response only */
 veil_response_no_compression(resp);
 ```
 
-クライアントの `Accept-Encoding` に応じて br・gzip を選び、`Content-Encoding`・`Vary` を付けます（無ければ圧縮しない）。
-`veil_response_stream` のストリーミングの応答は書くたびに圧縮して flush します（`text/event-stream` は圧縮しない）。HTTP/1.1・
-HTTP/2・HTTP/3 のどれでも同じです。規則の全体はガイドの `library.md` の「応答の圧縮」。
+veil picks br or gzip according to the client's `Accept-Encoding` and adds `Content-Encoding` and `Vary` (no compression
+if the client does not accept any). A streaming response from `veil_response_stream` is compressed and flushed on every
+write (`text/event-stream` is never compressed). This is the same over HTTP/1.1, HTTP/2 and HTTP/3. The full rules are in
+the "Response compression" section of the [library guide](../../docs/guide/library.md).
 
-### ミドルウェア・フック・アプリの補助（F-291）
+### Middleware, hooks and application helpers
 
-| 関数 | 内容 |
-|------|------|
-| `veil_response_add_header` | 同名を置き換えずにヘッダを足す（2 個目の `Set-Cookie` など） |
-| `veil_request_header_count` / `_at` / `_next` | 要求ヘッダの列挙・同名の全部の値 |
-| `veil_request_version` / `veil_request_is_tls` | `VEIL_HTTP_1_1`・`VEIL_HTTP_2`・`VEIL_HTTP_3`、TLS で受けたか |
-| `veil_request_set_local` / `_get_local` | 要求ごとの値（要求の終わりに `free` を呼ぶ） |
-| `veil_register_middleware` | `prefix` の下の C のルートに掛かる前処理・後処理（`VEIL_MW_CONTINUE` / `VEIL_MW_STOP`、後に登録したものほど外側） |
-| `veil_response_after_send` | 応答を送った後にハンドラ用プールで呼ぶ |
-| `veil_config_on_startup` / `_on_shutdown` / `_on_worker_start` | 起動前（非 0 で起動を止める）・停止後（逆順）・各ワーカーの開始 |
-| `veil_config_cors`（`veil_cors_t`） | プリフライトにも答える CORS |
-| `veil_config_serve_dir`（`veil_serve_options_t`） | 本体のファイル配信でディレクトリを出す |
-| `veil_grpc_reflection` | `FileDescriptorSet` から gRPC サーバリフレクション |
-| `veil_ws_accept_ex`（`veil_ws_options_t`） / `veil_ws_protocol` | サブプロトコルの選択・Origin の検査・メッセージの上限 |
+| Function | Purpose |
+|----------|---------|
+| `veil_response_add_header` | Add a header without replacing one of the same name (for example a second `Set-Cookie`) |
+| `veil_request_header_count` / `_at` / `_next` | Enumerate request headers; all values of a same-named header |
+| `veil_request_version` / `veil_request_is_tls` | `VEIL_HTTP_1_1`, `VEIL_HTTP_2`, `VEIL_HTTP_3`; whether the request arrived over TLS |
+| `veil_request_set_local` / `_get_local` | Per-request values (a `free` function is called at the end of the request) |
+| `veil_register_middleware` | Pre/post-processing applied to C routes under `prefix` (`VEIL_MW_CONTINUE` / `VEIL_MW_STOP`; the later one registered is the outer one) |
+| `veil_response_after_send` | Called on the handler pool after the response has been sent |
+| `veil_config_on_startup` / `_on_shutdown` / `_on_worker_start` | Before start (a non-zero return stops startup), after shutdown (in reverse order), and at the start of each worker |
+| `veil_config_cors` (`veil_cors_t`) | CORS, including preflight responses |
+| `veil_config_serve_dir` (`veil_serve_options_t`) | Serve a directory with the proxy's static file serving |
+| `veil_grpc_reflection` | gRPC server reflection from a `FileDescriptorSet` |
+| `veil_ws_accept_ex` (`veil_ws_options_t`) / `veil_ws_protocol` | Subprotocol selection, Origin check and message size limits |
 
-### 外向きの呼び出し・遅延応答・本文の検証・試験（F-291）
+### Outgoing calls, deferred responses, body validation and testing
 
-| 関数 | 内容 |
-|------|------|
-| `veil_client_new`（`veil_client_options_t`） / `_free` | HTTP クライアント（接続プール。スレッド間で共有する） |
-| `veil_client_send` / `veil_client_send_async`（`veil_client_request_t`） | 待つ形・ハンドラ用プールで `done` を呼ぶ形 |
-| `veil_client_response_status / header / header_count / header_at / body / free` | 応答 |
-| `veil_grpc_channel_new`（`veil_grpc_channel_options_t`） / `_free` | gRPC のチャネル（h2c・TLS） |
-| `veil_grpc_channel_unary` / `_unary_async` / `veil_grpc_channel_call`（`veil_grpc_call_options_t`） | 単項・全種類のメソッド |
-| `veil_grpc_client_send / close_send / recv / finish / status_message / metadata / cancel / call_free` | 呼び出しの操作 |
-| `veil_response_defer` / `veil_deferred_response / complete / is_closed / free` | 遅延応答（任意のスレッドから後で返す） |
-| `veil_register_route_ex2`（`veil_route_options_t.body_schema_json`） | JSON Schema で本文を検証し、合わなければ 422（Content-Type が JSON でなければ 415） |
-| `veil_test_new / request / free`（`veil_test_request_t`）、`veil_test_response_*` | ソケットを開かずにルートを呼ぶ試験 |
+| Function | Purpose |
+|----------|---------|
+| `veil_client_new` (`veil_client_options_t`) / `_free` | HTTP client (connection pool; share it between threads) |
+| `veil_client_send` / `veil_client_send_async` (`veil_client_request_t`) | Blocking form; form that calls `done` on the handler pool |
+| `veil_client_response_status / header / header_count / header_at / body / free` | Response access |
+| `veil_grpc_channel_new` (`veil_grpc_channel_options_t`) / `_free` | gRPC channel (h2c and TLS) |
+| `veil_grpc_channel_unary` / `_unary_async` / `veil_grpc_channel_call` (`veil_grpc_call_options_t`) | Unary calls; calls of every method type |
+| `veil_grpc_client_send / close_send / recv / finish / status_message / metadata / cancel / call_free` | Operating on a call |
+| `veil_response_defer` / `veil_deferred_response / complete / is_closed / free` | Deferred responses (completed later from any thread) |
+| `veil_register_route_ex2` (`veil_route_options_t.body_schema_json`) | Validate the body against a JSON Schema; 422 on mismatch (415 if Content-Type is not JSON) |
+| `veil_test_new / request / free` (`veil_test_request_t`), `veil_test_response_*` | Test routes without opening a socket |
 
-呼び出しは veil の専用スレッド（Python の gRPC クライアントと共有）で動きます。待つ形をワーカー（`VEIL_ROUTE_INLINE` の
-ルート・ワーカー開始の関数）で呼ぶと `VEIL_ERR_STATE` です（イベントループを止めない）。そこでは `_async` の形を使います。
+Outgoing calls run on a dedicated veil thread (shared with the Python gRPC client). Calling the blocking forms on a worker
+(a `VEIL_ROUTE_INLINE` route or a worker-start function) returns `VEIL_ERR_STATE`, so the event loop is never stalled; use
+the `_async` forms there.
 
-大きさ付きの構造体（`veil_cors_t` など）は `VEIL_CORS_INIT` のような初期化子で 0 埋めし、必要な項目だけ設定します。
-C のミドルウェアはハンドラと同じ呼び出しの中でハンドラ用プール（INLINE のルートはワーカー）で動き、gRPC・静的配信・Rust の
-プラグインには掛かりません。
+Structures with a size field (such as `veil_cors_t`) should be zero-filled with an initializer such as `VEIL_CORS_INIT`,
+and only the fields you need should be set. C middleware runs inside the same call as the handler, on the handler pool
+(on the worker for INLINE routes), and does not apply to gRPC, static file serving or Rust plugins.
 
-### 所有権
+### Ownership (streaming and extensions)
 
-| 対象 | 規則 |
-|------|------|
-| `veil_stream_t *` | `veil_stream_close` で必ず閉じる（閉じるまで応答は終わらない）。コールバックの後も別スレッドで使える。 |
-| `veil_grpc_call_t *` / `veil_l4_conn_t *` / `veil_l4_reply_t *` | コールバックの中でだけ有効。 |
-| `veil_ws_t *` | `on_open` から `on_close` が戻るまで有効（その間はどのスレッドからでも `veil_ws_send`・`veil_ws_close` を呼べる）。 |
-| `veil_part_t` の中身・`fd` | コールバックの中でだけ有効（`fd` は veil が閉じる。残すなら dup する）。 |
-| `VEIL_ROUTE_INLINE` のルート | ストリーミング・本文の読み取り・遅延応答・待つ形の外向きの呼び出しは使えない（`VEIL_ERR_STATE` / `NULL`）。 |
-| `veil_deferred_t *` | `veil_deferred_complete` か `veil_deferred_free`（500 を返す）で 1 回だけ手放す。どのスレッドからでもよい。 |
-| `veil_client_response_t *` / `veil_grpc_client_call_t *` | 受け取った側が `_free` で解放する（非同期の `done` に渡されたものも）。 |
+| Object | Rule |
+|--------|------|
+| `veil_stream_t *` | Always close it with `veil_stream_close` (the response does not end until then). It may be used from another thread after the callback returns. |
+| `veil_grpc_call_t *` / `veil_l4_conn_t *` / `veil_l4_reply_t *` | Valid only inside the callback. |
+| `veil_ws_t *` | Valid from `on_open` until `on_close` returns (`veil_ws_send` and `veil_ws_close` may be called from any thread in that time). |
+| Contents and `fd` of `veil_part_t` | Valid only inside the callback (veil closes the `fd`; dup it to keep it). |
+| `VEIL_ROUTE_INLINE` routes | Streaming, body reading, deferred responses and blocking outgoing calls are unavailable (`VEIL_ERR_STATE` / `NULL`). |
+| `veil_deferred_t *` | Release exactly once with `veil_deferred_complete` or `veil_deferred_free` (which returns 500). Any thread may do it. |
+| `veil_client_response_t *` / `veil_grpc_client_call_t *` | The receiver releases them with `_free` (including those passed to an asynchronous `done`). |
 
-## エラーコード
+## Error codes
 
-| 値 | 名前 | 意味 |
-|----|------|------|
-| 0 | `VEIL_OK` | 成功 |
-| -1 | `VEIL_ERR_INVALID_ARG` | NULL・不正な引数 |
-| -2 | `VEIL_ERR_CONFIG` | 設定の読み込み・上書きの失敗 |
-| -3 | `VEIL_ERR_RUNTIME` | 起動・実行時のエラー（ルート衝突、ポート使用中 など） |
-| -4 | `VEIL_ERR_UTF8` | 文字列が UTF-8 ではない |
-| -5 | `VEIL_ERR_CLOSED` | 相手が切断した・ストリームが閉じている（F-210） |
-| -6 | `VEIL_ERR_STATE` | 呼べない状態（INLINE でのストリーミング・単項の 2 回目の送信・multipart でない本文での `veil_multipart_next` 等） |
-| -7 | `VEIL_ERR_FORM` | フォームの本文が壊れている（400 を返す。F-266） |
-| -8 | `VEIL_ERR_TOO_LARGE` | フォームの本文が `[api] multipart_*` の上限を超えた（413 を返す。F-266） |
-| -9 | `VEIL_ERR_CLIENT` | 外向きの呼び出しの失敗（URL・接続・TLS・プロトコル・大きすぎる応答。F-291） |
-| -10 | `VEIL_ERR_TIMEOUT` | 外向きの呼び出しの時間切れ（F-291） |
+| Value | Name | Meaning |
+|-------|------|---------|
+| 0 | `VEIL_OK` | Success |
+| -1 | `VEIL_ERR_INVALID_ARG` | NULL or invalid argument |
+| -2 | `VEIL_ERR_CONFIG` | Failed to load or override the configuration |
+| -3 | `VEIL_ERR_RUNTIME` | Startup or runtime error (route conflict, port in use, ...) |
+| -4 | `VEIL_ERR_UTF8` | A string is not UTF-8 |
+| -5 | `VEIL_ERR_CLOSED` | The peer disconnected or the stream is closed |
+| -6 | `VEIL_ERR_STATE` | The call is not allowed in this state (streaming on INLINE, a second send on a unary call, `veil_multipart_next` on a non-multipart body, ...) |
+| -7 | `VEIL_ERR_FORM` | The form body is malformed (400 is returned) |
+| -8 | `VEIL_ERR_TOO_LARGE` | The form body exceeds an `[api] multipart_*` limit (413 is returned) |
+| -9 | `VEIL_ERR_CLIENT` | An outgoing call failed (URL, connection, TLS, protocol, response too large) |
+| -10 | `VEIL_ERR_TIMEOUT` | An outgoing call timed out |
 
-理由は `veil_last_error()` で取れます。
+The reason is available from `veil_last_error()`.
 
-## テスト
+## Tests
 
 ```bash
 cargo test -p veil-capi-core
 cargo clippy -p veil-capi-core -p veil-capi --all-targets
-tests/api/library_e2e.sh c        # c-hello・c-features
-tests/api/library_e2e.sh c-kit    # libveil_kit と F-291 の関数の書き出し
+tests/api/library_e2e.sh c        # c-hello and c-features
+tests/api/library_e2e.sh c-kit    # libveil_kit and the exported helper functions
 ```

@@ -2,7 +2,7 @@
 # F-241: 利用者が読む API の文書が英語だけで、チケット番号（F-123・B-45 など）を含まないことを確かめる。
 #
 #   tools/release/check-docs.sh            # Rust（docs.rs と同じ構成の rustdoc の HTML）+ Python のソース
-#   tools/release/check-docs.sh --python   # Python のソースだけ（veil-api と veil-api-kit の README・docstring・PyO3 の doc・.pyi）
+#   tools/release/check-docs.sh --python   # Python のソースと C の英語版 README だけ（veil-api と veil-api-kit の README・docstring・PyO3 の doc・.pyi、veil-capi と veil-capi-helpers の README.md）
 #   tools/release/check-docs.sh --wheel    # 入れた veil-api の help() に出る __doc__（wheel の試験の後に。PYTHON で python を選ぶ）
 #
 # Rust は `cargo +nightly doc`（docs.rs と同じ --cfg docsrs）で作った target/doc の HTML の本文と検索の索引を見る。
@@ -30,6 +30,10 @@ py = root / "crates/veil-python"
 for n, line in enumerate((py / "README.md").read_text(encoding="utf-8").splitlines(), 1):
     chk(f"crates/veil-python/README.md:{n}", line)
 kit = root / "crates/veil-python-kit"
+# C の README の英語版（日本語版は README.ja.md で、ここでは見ない）
+for rel in ("crates/veil-capi/README.md", "crates/veil-capi-helpers/README.md"):
+    for n, line in enumerate((root / rel).read_text(encoding="utf-8").splitlines(), 1):
+        chk(f"{rel}:{n}", line)
 for n, line in enumerate((kit / "README.md").read_text(encoding="utf-8").splitlines(), 1):
     chk(f"crates/veil-python-kit/README.md:{n}", line)
 for f in sorted((py / "python/veil").glob("*.py*")) + sorted((kit / "src/veil_kit").glob("*.py")):

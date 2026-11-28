@@ -6,6 +6,7 @@
 # zip の中身（既存の veil バイナリの成果物と混ざらないよう、名前は veil-lib-* で始める）:
 #   veil-lib-<ver>-<arch>-linux-gnu/
 #     README.md  LICENSE-APACHE  LICENSE-MIT  MANIFEST.txt
+#     c/README.md  c/README.ja.md  c/README-kit.md  c/README-kit.ja.md
 #     c/include/veil.h  c/include/veil_kit.h  c/lib/libveil.{so,a}  c/lib/libveil_kit.{so,a}
 #     c/lib/pkgconfig/veil.pc  c/lib/pkgconfig/veil-kit.pc  c/lib/cmake/veil/veil-config.cmake  c/examples/...
 #     python/veil_api-<ver>-cp38-abi3-<platform>.whl  python/examples/...
@@ -30,8 +31,26 @@ if has c; then
   # F-291: libveil_kit は libveil の上位集合（プログラムはどちらか一方だけをリンクする）
   cp "$TGT/$PROF/libveil.so" "$TGT/$PROF/libveil.a" \
      "$TGT/$PROF/libveil_kit.so" "$TGT/$PROF/libveil_kit.a" "$STAGE/c/lib/"
-  cp "$ROOT/crates/veil-capi/README.md" "$STAGE/c/README.md"
-  cp "$ROOT/crates/veil-capi-helpers/README.md" "$STAGE/c/README-kit.md"
+  # README は英語 (README*.md) と日本語 (README*.ja.md)。リポジトリ内の相対リンクを zip の中の名前へ書き換える
+  # （sed は GNU・BSD の両方で動く BRE と -e だけ。-i は使わない）。
+  #   veil-capi: README.md / README.ja.md      veil-capi-helpers: README-kit.md / README-kit.ja.md
+  # zip に入らないもの（veil-capi-core・veil-kit・c-features）はリンクを外して名前だけにする。
+  for lang in "" ".ja"; do
+    if [ -n "$lang" ]; then guide='../docs/ja/library.md'; else guide='../docs/library.md'; fi
+    sed -e 's|\[`veil-capi-core`\](\.\./veil-capi-core/)|`veil-capi-core`|' \
+        -e 's|\[examples/api/c-features/\](\.\./\.\./examples/api/c-features/)|examples/api/c-features/|' \
+        -e 's|(\.\./veil-capi-helpers/README\(\.ja\)\{0,1\}\.md)|(README-kit\1.md)|' \
+        -e 's|(\.\./\.\./examples/api/\(c-hello\)/)|(examples/\1/)|' \
+        -e "s|(\\.\\./\\.\\./docs/guide/\\(ja/\\)\\{0,1\\}library\\.md)|($guide)|" \
+        "$ROOT/crates/veil-capi/README$lang.md" > "$STAGE/c/README$lang.md"
+    sed -e 's|\[`veil-proxy-kit`\](\.\./veil-kit/)|`veil-proxy-kit`|' \
+        -e 's|(\.\./\.\./examples/api/\(c-kit\)/)|(examples/\1/)|' \
+        -e 's|(README\.ja\.md)|(README-kit.ja.md)|' \
+        -e 's|(README\.md)|(README-kit.md)|' \
+        -e 's|(\.\./veil-capi/README\.ja\.md)|(README.ja.md)|' \
+        -e 's|(\.\./veil-capi/README\.md)|(README.md)|' \
+        "$ROOT/crates/veil-capi-helpers/README$lang.md" > "$STAGE/c/README-kit$lang.md"
+  done
   cp -r "$ROOT/examples/api/c-hello" "$ROOT/examples/api/c-kit" "$STAGE/c/examples/"
   rm -f "$STAGE/c/examples/c-hello/hello" "$STAGE/c/examples/c-hello/hello-static" \
         "$STAGE/c/examples/c-kit/kit" "$STAGE/c/examples/c-kit/kit-static"
