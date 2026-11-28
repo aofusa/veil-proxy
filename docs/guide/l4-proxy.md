@@ -27,13 +27,13 @@ UDP is connectionless, so the UDP path uses a session-table design similar to ng
 - Client → upstream: forwarded directly from the listener's receive loop.
 - Upstream → client: a per-session task receives from the upstream socket and sends back through the shared listener socket.
 - Sessions are evicted after `idle_timeout_secs` of no traffic in either direction.
-- The custom async UDP socket (`runtime/udp.rs`) works identically on both the io_uring and reactor (epoll/kqueue) backends and adds **no new io_uring opcodes** — it does try-first `recvfrom`/`sendto`/`send`/`recv` and falls back to the existing generic-fd readiness wait (`wait_readable_fd`/`wait_writable_fd`) on `EAGAIN`.
+- UDP I/O works identically on both the io_uring and reactor (epoll/kqueue) backends.
 
 ### Configuration
 
 L4 listeners are defined using `[[l4]]` sections (separate from HTTP routes). L4 listeners are started at launch and **cannot be hot-reloaded** via SIGHUP.
 
-**Threading (F-156)**: TCP listeners run on `[server].threads` worker threads, each replicating the listener socket with `SO_REUSEPORT` (`SO_REUSEPORT_LB` on FreeBSD) and accepting on its own event loop — the same model as the HTTP/H2C workers. Before F-156 the L4 listener ran on a **single thread regardless of `threads`**, capping throughput on multi-core hosts (measured on FreeBSD: 0.58 → 1.09 relative to nginx). Load-balancing state (round-robin position, per-upstream connection counts) and the `max_connections` counter are shared across all workers, so distribution accuracy and the limit are preserved. UDP listeners remain single-threaded (the session table would be partitioned across workers).
+**Threading**: TCP listeners run on `[server].threads` worker threads, each replicating the listener socket with `SO_REUSEPORT` (`SO_REUSEPORT_LB` on FreeBSD) and accepting on its own event loop — the same model as the HTTP/H2C workers. Load-balancing state (round-robin position, per-upstream connection counts) and the `max_connections` counter are shared across all workers, so distribution accuracy and the limit are preserved. UDP listeners remain single-threaded (the session table would be partitioned across workers).
 
 ```toml
 # TCP proxy for PostgreSQL (requires --features l4-proxy)
@@ -125,8 +125,8 @@ idle_timeout_secs = 30          # evict a client session after 30s of no traffic
 | `max_connections` | Max simultaneous connections/sessions (0 = unlimited) | `0` |
 | `connect_timeout_secs` | Upstream connect timeout in seconds (TCP only) | `10` |
 | `idle_timeout_secs` | Idle timeout in seconds before closing a connection/session | `600` |
-| `wasm_modules` | WASM network filter module names (requires `wasm` feature, F-133). Empty (default) = WASM disabled and the zero-copy `splice` path (Linux; other platforms copy) is used unchanged. When non-empty, `splice` is bypassed and data is routed through a userspace buffer so WASM modules can inspect/rewrite it (`proxy_on_downstream_data`/`proxy_on_upstream_data`); this switch is decided once per connection. TCP only: a `protocol = "udp"` listener with `wasm_modules` or `module_configuration` is rejected, and every name must be defined in an enabled `[wasm]` section. | `[]` |
-| `module_configuration` | Per-listener Proxy-Wasm plugin configuration override (module name → string or TOML table, F-148). Same merge rules as `[[route]]`; only names listed in `wasm_modules` are accepted. | (none) |
+| `wasm_modules` | WASM network filter module names (requires `wasm` feature). Empty (default) = WASM disabled and the zero-copy `splice` path (Linux; other platforms copy) is used. When non-empty, `splice` is bypassed and data is routed through a userspace buffer so WASM modules can inspect/rewrite it (`proxy_on_downstream_data`/`proxy_on_upstream_data`); this switch is decided once per connection. TCP only: a `protocol = "udp"` listener with `wasm_modules` or `module_configuration` is rejected, and every name must be defined in an enabled `[wasm]` section. | `[]` |
+| `module_configuration` | Per-listener Proxy-Wasm plugin configuration override (module name → string or TOML table). Same merge rules as `[[route]]`; only names listed in `wasm_modules` are accepted. | (none) |
 | `upstreams[].addr` | Upstream address (`"host:port"`) | required |
 | `upstreams[].weight` | Weight (reserved for weighted RR) | `1` |
 | `handler` | Name of a native Rust handler (requires the `l4-handler` feature; `upstreams` is then optional). See [Native Handlers](#native-handlers) | (none) |

@@ -98,17 +98,17 @@ servers = ["http://node1:8080", "http://node2:8080"]
 ### Splitting Between Upstream Groups and Retries
 
 Weights on servers balance inside one group. To send a share of a route's traffic to a different group (a canary
-release), use `[route.traffic] split` ([routing.md](routing.md#per-route-traffic-control-f-219)).
+release), use `[route.traffic] split` ([routing.md](routing.md#per-route-traffic-control)).
 
 When a pooled upstream connection turns out to be closed before any response byte, veil resends an idempotent
-request whose body it has fully received once on a new connection (F-177). Other requests are not retried.
+request whose body it has fully received once on a new connection Other requests are not retried.
 
 ### Compatibility with Single Backend
 
-The traditional `url` specification continues to work:
+A single backend can still be given with `url`:
 
 ```toml
-# Traditional single backend specification
+# Single backend specification
 [[route]]
 [route.conditions]
 host = "example.com"

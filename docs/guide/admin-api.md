@@ -14,7 +14,7 @@ The endpoints and the `PURGE` method are answered the same way on HTTP/1.1, HTTP
 |--------|------|-------------|
 | `GET` | `/__admin/config` | Dump current config as JSON (secrets masked) |
 | `GET` | `/__admin/stats` | Runtime stats (`{"uptime_secs":N}`: seconds since start) |
-| `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts (F-211; `{"enabled":false}` without VDS) |
+| `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts (`{"enabled":false}` without VDS) |
 | `POST` | `/__admin/reload` | Trigger config hot-reload |
 | `POST` | `/__admin/tls/reload` | Trigger TLS certificate hot-reload |
 | `POST` | `/__admin/cache/purge` | Cache purge (see Cache Purge section) |
@@ -100,7 +100,7 @@ curl -X POST "https://proxy.example.com/__admin/cache/purge?all=true" \
 | Success | `200 OK` with `{"purged": N}` |
 
 IP filtering is checked before authentication. When `allowed_ips` is empty (default), only loopback clients (and
-Unix-socket listeners) are allowed; before v0.10.0 every IP was. Write `["0.0.0.0/0", "::/0"]` to allow everyone.
+Unix-socket listeners) are allowed. Write `["0.0.0.0/0", "::/0"]` to allow everyone.
 
 The secret is compared in constant time. After 10 failed authentications from one IP within a minute, that IP gets
 `401 Unauthorized` even with the right secret until the rate drops again. IPv6 clients are counted per /64 (changing

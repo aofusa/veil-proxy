@@ -14,7 +14,7 @@ Admin APIは設定可能なプレフィックス（デフォルト: `/__admin`�
 |---------|------|------|
 | `GET` | `/__admin/config` | 現在の設定をJSONダンプ（secretはマスク） |
 | `GET` | `/__admin/stats` | ランタイム統計（`{"uptime_secs":N}`: 起動からの秒数） |
-| `GET` | `/__admin/vds` | VDS クライアントの状態: 接続・制御プレーン・適用中の版・最後の NACK の理由・回数（F-211。VDS 無効時は `{"enabled":false}`） |
+| `GET` | `/__admin/vds` | VDS クライアントの状態: 接続・制御プレーン・適用中の版・最後の NACK の理由・回数（VDS 無効時は `{"enabled":false}`） |
 | `POST` | `/__admin/reload` | 設定ホットリロードをトリガー |
 | `POST` | `/__admin/tls/reload` | TLS証明書ホットリロードをトリガー |
 | `POST` | `/__admin/cache/purge` | キャッシュPurge（詳細は下記参照） |
@@ -99,8 +99,7 @@ curl -X POST "https://proxy.example.com/__admin/cache/purge?all=true" \
 | 管理API無効 | `404 Not Found` |
 | 成功 | `200 OK`、`{"purged": N}` |
 
-IP制限は認証より先にチェックされます。`allowed_ips` が空（デフォルト）の場合は loopback（と UDS のリスナー）だけを許可します
-（v0.10.0 より前はすべての IP）。すべてを許可するには `["0.0.0.0/0", "::/0"]` と書きます。
+IP制限は認証より先にチェックされます。`allowed_ips` が空（デフォルト）の場合は loopback（と UDS のリスナー）だけを許可します。すべてを許可するには `["0.0.0.0/0", "::/0"]` と書きます。
 
 秘密は定数時間で比べます。1 つの IP から 1 分間に 10 回認証に失敗すると、そのレートが下がるまでその IP は正しい秘密でも
 `401 Unauthorized` になります。

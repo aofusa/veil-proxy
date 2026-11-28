@@ -27,20 +27,18 @@ UDPはコネクションレスのため、nginx stream の UDP / Envoy UDP proxy
 - クライアント → upstream: リスナーの受信ループが直接転送します。
 - upstream → クライアント: セッションごとの専用タスクが upstream ソケットを受信し、共有リスナーソケット経由でクライアントへ返送します。
 - どちらの方向にも `idle_timeout_secs` 秒間トラフィックがなければセッションを退去します。
-- 独自の非同期 UDP ソケット（`runtime/udp.rs`）は io_uring / reactor（epoll/kqueue）の両バックエンドで同一コードで動作し、**新規 io_uring オペコードを一切追加しません**。`recvfrom`/`sendto`/`send`/`recv` を try-first で発行し、`EAGAIN` の場合のみ既存の汎用 fd readiness 待機（`wait_readable_fd`/`wait_writable_fd`）にフォールバックします。
+- UDP の I/O は io_uring / reactor（epoll/kqueue）の両バックエンドで同じように動作します。
 
 ### 設定
 
 L4リスナーは `[[l4]]` セクションで定義します（HTTPルートとは独立）。L4リスナーは起動時にポートをバインドするため、**SIGHUPによるホットリロードはできません**。
 
-**スレッドモデル（F-156）**: TCP リスナーは `[server].threads` と同じ数のワーカースレッドで
+**スレッドモデル**: TCP リスナーは `[server].threads` と同じ数のワーカースレッドで
 起動し、各ワーカーが `SO_REUSEPORT`（FreeBSD は `SO_REUSEPORT_LB`）でリスナーソケットを
 複製して独立したイベントループで accept・転送します（HTTP/H2C ワーカーと同じ方式）。
-F-156 より前は **`threads` の値に関わらず 1 スレッドでしか動作しておらず**、マルチコア環境で
-L4 のスループットが頭打ちになっていました（FreeBSD 実測で対 nginx 0.58 → 1.09）。
 ロードバランシング状態（ラウンドロビン位置・上流ごとの接続数）と `max_connections` の
 カウンタは全ワーカーで共有されるため、ワーカー数を増やしても分散精度と上限は保たれます。
-UDP リスナーは従来どおりシングルスレッドです（セッションテーブルがワーカー間で分断されるため）。
+UDP リスナーはシングルスレッドです（セッションテーブルがワーカー間で分断されるため）。
 
 ```toml
 # PostgreSQL TCPプロキシ（--features l4-proxy が必要）
@@ -132,8 +130,8 @@ idle_timeout_secs = 30          # 30秒無通信でクライアントセッシ�
 | `max_connections` | 最大同時接続数/セッション数（0 = 無制限） | `0` |
 | `connect_timeout_secs` | upstream接続タイムアウト（秒、TCPのみ） | `10` |
 | `idle_timeout_secs` | アイドルタイムアウト（秒）。この時間通信がなければ接続/セッションを切断 | `600` |
-| `wasm_modules` | WASM network filter モジュール名一覧（`wasm` feature 必須、F-133）。空（既定）なら WASM 無効で従来どおり `splice` のゼロコピー経路（Linux。他の OS はコピー）を使う。指定すると `splice` を使わずユーザー空間バッファ経由の転送へ切り替わり、`proxy_on_downstream_data`/`proxy_on_upstream_data` でデータを検査・書き換えできる（切替判定は接続確立時に1回のみ）。TCP のみ: `protocol = "udp"` のリスナーに `wasm_modules`・`module_configuration` を書くと設定を拒否する。名前はすべて有効な `[wasm]` で定義したものであること | `[]` |
-| `module_configuration` | リスナー単位の Proxy-Wasm プラグイン設定上書き（モジュール名 → 文字列 or TOML テーブル、F-148）。合成規則は `[[route]]` と同じで、`wasm_modules` に列挙した名前のみ指定可 | （なし） |
+| `wasm_modules` | WASM network filter モジュール名一覧（`wasm` feature 必須）。空（既定）なら WASM 無効で `splice` のゼロコピー経路（Linux。他の OS はコピー）を使います。指定すると `splice` を使わずユーザー空間バッファ経由の転送へ切り替わり、`proxy_on_downstream_data`/`proxy_on_upstream_data` でデータを検査・書き換えできる（切替判定は接続確立時に1回のみ）。TCP のみ: `protocol = "udp"` のリスナーに `wasm_modules`・`module_configuration` を書くと設定を拒否する。名前はすべて有効な `[wasm]` で定義したものであること | `[]` |
+| `module_configuration` | リスナー単位の Proxy-Wasm プラグイン設定上書き（モジュール名 → 文字列 or TOML テーブル）。合成規則は `[[route]]` と同じで、`wasm_modules` に列挙した名前のみ指定可 | （なし） |
 | `upstreams[].addr` | upstreamアドレス（`"host:port"` 形式） | 必須 |
 | `upstreams[].weight` | 重み（weighted RR用、現在予約） | `1` |
 | `handler` | ネイティブ Rust ハンドラの名前（`l4-handler` feature が必要。指定すると `upstreams` は省略可）。[ネイティブハンドラ](#ネイティブハンドラ)を参照 | なし |
@@ -167,6 +165,6 @@ protocol = "udp"
 handler = "udp_echo"
 ```
 
-`handler` の無いリスナーは従来の `splice(2)`・セッションテーブルの経路のまま変わりません。ハンドラの I/O は同じ io_uring / リアクタのイベントループ上で動きます
+`handler` の無いリスナーは通常どおり `splice(2)`・セッションテーブルの経路で転送します。ハンドラの I/O は同じ io_uring / リアクタのイベントループ上で動きます
 （`read`/`write` は `await` され、`idle_timeout_secs` で打ち切られます）。他の `[[l4]]` と同様、SIGHUP では再読み込みされません。
 詳しくは [API サーバライブラリ](library.md#l4tcpudpハンドラ)を参照してください。
