@@ -41,12 +41,12 @@ landlock_write_paths = ["/var/log/veil"]
 | v1 | 5.13+ | 基本的なファイルシステムアクセス制御 |
 | v2 | 5.19+ | ファイル参照権限 (REFER) |
 | v3 | 6.2+ | TRUNCATE権限 |
-| v4 | 6.7+ | カーネルが TCP の bind・connect の規則を足す（veil は使わない）。ファイルシステムの権限は v3 と同じ |
+| v4 | 6.7+ | カーネルが TCP の bind・connect の規則を足します（veil は使いません）。ファイルシステムの権限は v3 と同じです |
 | v5 | 6.10+ | デバイスの ioctl 権限（IOCTL_DEV） |
 
-列挙したパスの外では、読み書きに加えてシンボリックリンク・ソケット・FIFO・デバイスノードの作成とファイルの実行も拒否する。
-`landlock_write_paths` の中では通常のファイル・ディレクトリ・Unix ソケットを作れるが、シンボリックリンク・FIFO・デバイスノードの
-作成と実行は拒否する。開けないパスやカーネルが拒否したルールは起動時に警告を出す（そのパスへのアクセスは拒否のまま）。
+列挙したパスの外では、読み書きに加えてシンボリックリンク・ソケット・FIFO・デバイスノードの作成とファイルの実行も拒否します。
+`landlock_write_paths` の中では通常のファイル・ディレクトリ・Unix ソケットを作れますが、シンボリックリンク・FIFO・デバイスノードの
+作成と実行は拒否します。開けないパスやカーネルが拒否したルールは起動時に警告を出します（そのパスへのアクセスは拒否のままです）。
 
 #### 2. seccomp システムコール制限
 
@@ -99,7 +99,7 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 | `ioctl` | `FIONBIO`・`FIONREAD`・`FIOCLEX`・`FIONCLEX`・`TCGETS`・`TIOCGWINSZ` |
 | `prctl` | `PR_SET_NAME`・`PR_GET_NAME`・`PR_SET_NO_NEW_PRIVS`・`PR_GET_NO_NEW_PRIVS`・`PR_GET_SECCOMP`・`PR_SET_SECCOMP`・`PR_CAPBSET_READ`・`PR_GET_DUMPABLE`・`PR_SET_VMA` |
 | `clone` | 名前空間のフラグ（`CLONE_NEWUSER`・`CLONE_NEWNS`・`CLONE_NEWNET` など）を含まないもの |
-| `clone3` | 許可しない。`ENOSYS` を返し、C ライブラリが `clone` へ戻る（フラグがフィルタから見えないため） |
+| `clone3` | 許可しません。`ENOSYS` を返し、C ライブラリが `clone` へ戻ります（フラグがフィルタから見えないため） |
 | `tgkill` | veil のプロセスのスレッド宛てだけ |
 
 `setuid`・`setgid`・`setgroups`・`setresuid`・`setresgid` は許可しません（veil はフィルタを掛ける前に権限を降格します）。
@@ -164,7 +164,7 @@ enable_sandbox_macos = true
 
 - プロファイルは `(deny default)` が起点です。子プロセス（`process-fork`・`process-exec`）は許しません。
 - 読めるのは、設定が指すパス（設定ファイル・証明書・秘密鍵・CA・トークン・JWKS・Proxy-Wasm のモジュール・静的ルート。
-  ファイルはディレクトリごと。シンボリックリンクの付け替えで差し替えるシークレットも読めます）と、動的リンカ・名前解決・
+  ファイルはディレクトリごとです。シンボリックリンクの付け替えで差し替えるシークレットも読めます）と、動的リンカ・名前解決・
   信頼ストア・タイムゾーンが使うシステムのパス（`/usr/lib`・`/usr/share`・`/System`・`/Library/Keychains`・`/private/etc`・
   `/private/var/db/dyld`・`/private/var/db/timezone`・`/dev`）の下だけです。メタデータ（`stat`）はどこでも読めます。
 - 書けるのは、ログ・ディスクキャッシュのディレクトリ、ACME の保存先（`[acme]` があれば証明書のディレクトリも）、
@@ -188,7 +188,7 @@ enable_sandbox_macos = true
 | `sandbox_unshare_pid` | PID namespace分離 | `false` |
 | `sandbox_unshare_user` | User namespace分離 | `false` |
 | `sandbox_unshare_net` | Network namespace分離（**警告: 通信不可**） | `false` |
-| `sandbox_keep_capabilities` | 保持するケイパビリティ（それ以外を全て落とす。優先） | `[]` |
+| `sandbox_keep_capabilities` | 保持するケイパビリティ（それ以外は全て落とします。優先されます） | `[]` |
 | `sandbox_drop_capabilities` | 落とすケイパビリティ | `[]` |
 | `sandbox_ro_bind_mounts` | 読み取り専用バインドマウント（`source:dest` 形式） | `/usr`・`/lib`・`/lib64`・`/etc/ssl`・`/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf`・`/etc/gai.conf`・`/run/systemd/resolve`・`/etc/passwd`・`/etc/group`（それぞれ同じパスへ） |
 | `sandbox_rw_bind_mounts` | 読み書きバインドマウント（`source:dest` 形式） | `[]` |
@@ -249,9 +249,9 @@ enable_landlock = true
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `max_concurrent_connections` | 同時接続数の上限 | 0（無制限） |
-| `blocked_ips` | 最前線 IP/CIDR ブロックリスト。`accept` 直後（TLS ハンドシェイク・ハンドラ生成の前）にマッチした接続を切断し、既知の不正 IP への高コスト処理を回避する。全部のリスナーに掛かる（HTTP の TLS・平文、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（`l4-handler`）へのデータグラムごと）。CIDR は起動時に一度だけパースされ（accept ホットパスはゼロアロケーション判定）、SIGHUP でホットリロード可能。ルート単位の `denied_ips`（[ルーティング](routing.md#ip制限の評価順序)）より前段で評価される。 | `[]` |
-| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送る。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除く。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは 400 | `"base"` |
-| `escaped_slashes` | パスのエスケープされたスラッシュ（`%2F`・`%5C`）の扱い。`"keep"`: エスケープしたまま送る。ただし `path_normalization` が有効なとき、エスケープされたスラッシュがドットのセグメントを作るパス（`/public/..%2Fadmin`）は 400。`"reject"`: `%2F`・`%5C` を含むパスはすべて 400。`"unescape"`: `/` に戻してから正規化する | `"keep"` |
+| `blocked_ips` | 最前線 IP/CIDR ブロックリスト。`accept` 直後（TLS ハンドシェイク・ハンドラ生成の前）にマッチした接続を切断し、既知の不正 IP への高コスト処理を回避します。全部のリスナーに掛かります（HTTP の TLS・平文、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（`l4-handler`）へのデータグラムごと）。CIDR は起動時に一度だけパースされ（accept ホットパスはゼロアロケーション判定）、SIGHUP でホットリロードできます。ルート単位の `denied_ips`（[ルーティング](routing.md#ip制限の評価順序)）より前段で評価されます。 | `[]` |
+| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送ります。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除きます。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは 400 を返します | `"base"` |
+| `escaped_slashes` | パスのエスケープされたスラッシュ（`%2F`・`%5C`）の扱いです。`"keep"`: エスケープしたまま送ります。ただし `path_normalization` が有効なとき、エスケープされたスラッシュがドットのセグメントを作るパス（`/public/..%2Fadmin`）は 400。`"reject"`: `%2F`・`%5C` を含むパスはすべて 400。`"unescape"`: `/` に戻してから正規化します | `"keep"` |
 
 ```toml
 [security]
@@ -270,7 +270,7 @@ escaped_slashes = "keep"
 
 ## JWT の認証
 
-`[route.jwt]` はルートの要求ごとに JSON Web Token を検証してから action へ渡す（`jwt` feature が必要で `full*` に含まれる）。
+`[route.jwt]` はルートの要求ごとに JSON Web Token を検証してから action へ渡します（`jwt` feature が必要で、`full*` に含まれます）。
 トークンの無い要求は `401`（`Jwt is missing`）、検証できないトークンは `401`（`Jwt verification fails`）、検証できたが
 `require_claims` を満たさないトークンは `403`（`RBAC: access denied`）。
 
@@ -295,10 +295,10 @@ require_claims = { scope = ["read"] }     # 全部の claim がどれかの値�
 ```
 
 - 署名: JWKS の RSA・EC（P-256・P-384）の鍵で RS256/384/512・PS256/384/512・ES256/384。`exp`・`nbf` は時刻のずれを
-  見込んで確かめる。
-- 文字列の claim は空白で区切る（OAuth の `scope`）。配列はどれかの要素、真偽値・数値は文字列にして照合する。
-- JWKS は設定のロード時に読む。鍵の更新はファイルを差し替えて `SIGHUP`。リモートの JWKS の URI は取りに行かない。
-- `[route.traffic.cors]` が答える CORS のプリフライトにはトークンが要らない。
+  見込んで確かめます。
+- 文字列の claim は空白で区切ります（OAuth の `scope`）。配列はどれかの要素、真偽値・数値は文字列にして照合します。
+- JWKS は設定のロード時に読みます。鍵の更新はファイルを差し替えて `SIGHUP` を送ります。リモートの JWKS の URI は取りに行きません。
+- `[route.traffic.cors]` が答える CORS のプリフライトにはトークンが要りません。
 - TLS のクライアントの ID による認可は `[tls] client_allowed_sans`（[TLS](tls.md)）。
 
 ## セキュリティ強化（systemd サンドボックス化）
@@ -598,49 +598,49 @@ Veilは TCP リスナーの接続ごとのタスクでパニックをキャッ�
 
 - HTTP/2・HTTP/3 のフィールドの名前は token、値は NUL・CR・LF を含まず空白で始まらず終わらないこと。`:method` は token、
   `:path` は空白・制御文字を含まないこと（RFC 9113 §8.2.1・RFC 9114 §4.2）。違反はストリームのエラーなので、HTTP/1.1 の上流に
-  届かない。
-- `remove_request_headers`・`add_request_headers` は、すべてのクライアント・上流のプロトコルに効く。
+  届きません。
+- `remove_request_headers`・`add_request_headers` は、すべてのクライアント・上流のプロトコルに効きます。
 - `[route.security] trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・
-  `Forwarded` は上流へ送らず、`X-Forwarded-For` にはクライアントの IP を入れる（`forwarded_headers = "passthrough"` で
-  そのまま送らせることもできる）。
+  `Forwarded` は上流へ送らず、`X-Forwarded-For` にはクライアントの IP を入れます（`forwarded_headers = "passthrough"` で
+  そのまま送らせることもできます）。
 - 応答のキャッシュは、`Set-Cookie` の応答・`key_headers` に無いヘッダで `Vary` する応答・`no-cache` の応答・`Authorization` の
-  要求への応答（`key_headers` に `Authorization` が無いとき）を保存しない。ルートの `[route.jwt]` がトークンを読むヘッダも
-  `Authorization` と同じ扱い。`Cookie` の要求への応答は `public` か `s-maxage` のときだけ保存する。エントリはルートごとに分かれる。
-- IP の許可・拒否リストは、IPv4 射影の IPv6 のアドレスを IPv4 として照合する。
-- 要求のパスは、ルートの照合・`[route.security]` の検査の前に正規化し、正規化したまま上流へ送る
-  （`[security] path_normalization`）。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないものは 400。
-  `#`（フラグメント）を含む要求先・UTF-8 でないバイトを含む要求先も 400（HTTP/2・HTTP/3 はストリームのエラー）。
-  フラグメントを捨てる上流は、ルートの照合・検査が見ていないパスを返すため。
-  エスケープされたスラッシュ（`%2F`・`%5C`）は既定でエスケープしたまま送るが、それがドットのセグメントを作るパス
-  （`/public/..%2Fadmin`）は 400。`[security] escaped_slashes = "reject"` はエスケープされたスラッシュをすべて断り、
-  `"unescape"` はルートの照合の前に戻す。
-- chunked の要求の本文は厳格に読み（RFC 9112 §7.1。不正なフレーミングは断る）、終端のチャンクより後ろを
-  その要求の一部として上流へ送らない。チャンクの大きさの行は 64 バイトまで、チャンクの拡張とトレーラは 1 要求で
-  それぞれ 16 KiB まで。
-- WebSocket のアップグレードにも `remove_request_headers`・`add_request_headers` が効く。ハンドシェイクの後ろの
-  クライアントのバイトは、上流が `101` を返したときだけ送る。
+  要求への応答（`key_headers` に `Authorization` が無いとき）を保存しません。ルートの `[route.jwt]` がトークンを読むヘッダも
+  `Authorization` と同じ扱いです。`Cookie` の要求への応答は `public` か `s-maxage` のときだけ保存します。エントリはルートごとに分かれます。
+- IP の許可・拒否リストは、IPv4 射影の IPv6 のアドレスを IPv4 として照合します。
+- 要求のパスは、ルートの照合・`[route.security]` の検査の前に正規化し、正規化したまま上流へ送ります
+  （`[security] path_normalization`）。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないものは 400 を返します。
+  `#`（フラグメント）を含む要求先・UTF-8 でないバイトを含む要求先も 400 です（HTTP/2・HTTP/3 はストリームのエラー）。
+  フラグメントを捨てる上流は、ルートの照合・検査が見ていないパスを返すためです。
+  エスケープされたスラッシュ（`%2F`・`%5C`）は既定でエスケープしたまま送りますが、それがドットのセグメントを作るパス
+  （`/public/..%2Fadmin`）は 400 です。`[security] escaped_slashes = "reject"` はエスケープされたスラッシュをすべて断り、
+  `"unescape"` はルートの照合の前に戻します。
+- chunked の要求の本文は厳格に読み（RFC 9112 §7.1。不正なフレーミングは断ります）、終端のチャンクより後ろを
+  その要求の一部として上流へ送りません。チャンクの大きさの行は 64 バイトまで、チャンクの拡張とトレーラは 1 要求で
+  それぞれ 16 KiB までです。
+- WebSocket のアップグレードにも `remove_request_headers`・`add_request_headers` が効きます。ハンドシェイクの後ろの
+  クライアントのバイトは、上流が `101` を返したときだけ送ります。
 - HTTP/3 はワーカーごとの接続数に上限を持ち（`[http3] max_connections`）、ハンドシェイク中の接続が `retry_threshold` に
-  達したら Initial にステートレスな Retry を返し、`handshake_timeout` までに確立しない接続を捨てる。送信元を偽装した
-  Initial の洪水で接続を際限なく確保させない。
-- HTTP/3 のフレームは宣言された長さで先に確保しない。大きなフレームは届いた分だけバッファを伸ばし、ヘッダは
+  達したら Initial にステートレスな Retry を返し、`handshake_timeout` までに確立しない接続を捨てます。送信元を偽装した
+  Initial の洪水で接続を際限なく確保させません。
+- HTTP/3 のフレームは宣言された長さで先に確保しません。大きなフレームは届いた分だけバッファを伸ばし、ヘッダは
   `[http3] max_field_section_size` で上限を見て（長さの宣言の時点と QPACK の復号中）、パスのイベントは取り出して捨てるので、
-  送信元のポートを変え続ける相手にキューを伸ばさせない（quiche 0.29.3 の GHSA-4fgf-9xrr-88gf・GHSA-4q5x-gp38-rfp4 の修正の取り込み）。
+  送信元のポートを変え続ける相手にキューを伸ばさせません（quiche 0.29.3 の GHSA-4fgf-9xrr-88gf・GHSA-4q5x-gp38-rfp4 の修正の取り込みです）。
 - HTTP/2・HTTP/3 のバッファ経路の要求本文は、溜める途中で上限（全ルートの `max_request_body_size` の最大。
-  最低 10MB）を見て、超えたストリームを断る。
-- Linkerd の管理ポートの `/shutdown`・`/env.json` はループバックからだけ受ける。
-- メッシュは、ルート・RBAC・JWT の前にパスを正規化し、`remoteIpBlocks` を Envoy の「元のクライアントのアドレス」で判定する。
-- メッシュは、`Host` ヘッダが 2 つ以上ある HTTP/1.1 の要求に 400 を返し、要求のミラーのヘッダも本来の要求と同じに扱う
+  最低 10MB）を見て、超えたストリームを断ります。
+- Linkerd の管理ポートの `/shutdown`・`/env.json` はループバックからだけ受けます。
+- メッシュは、ルート・RBAC・JWT の前にパスを正規化し、`remoteIpBlocks` を Envoy の「元のクライアントのアドレス」で判定します。
+- メッシュは、`Host` ヘッダが 2 つ以上ある HTTP/1.1 の要求に 400 を返し、要求のミラーのヘッダも本来の要求と同じに扱います
   （クライアントが送った `X-Forwarded-Client-Cert`・peer metadata・`l5d-client-id`、`forward = false` の JWT のプロバイダの
   トークン、ルートのヘッダの削除）。chunked の要求・応答の本文は厳格に、フレーミングに上限を持って読み、上流の HTTP/1.1 の
-  応答ヘッダの大きさにも上限を持つ。Linkerd の管理ポートは、正しい `Content-Length` の付いた 64 KiB までの本文だけを受ける。
-- HTTP/2 の上流の応答は、先頭に `:status` がちょうど 1 つあり、トレーラに疑似ヘッダが無く、トレーラでストリームが終わること。
-  それ以外はストリームをリセットする。
-- `$request_uri`・`$path` から作るリダイレクト（`type = "Redirect"`）の転送先は、プロトコル相対（`//host`）にならない
-  （差し込んだパスの先頭に続く `/`・`\` は 1 つの `/` にまとめる）。
-- Proxy-Wasm: ルート・L4 のリスナーが挙げられるのは有効な `[wasm]` のモジュールだけ。リロードはエンジンを作り直すので、
-  リロードで足した・変えたフィルタは次の要求から効く（読み込めないリロードは断る）。共有キューは登録したモジュールのもので、
-  他のモジュールは `allow_shared_data` が要り、`vm_id` で引いたキューに積むことしかできない。UDP の L4 のリスナーは
-  `wasm_modules` を断る。
-- Windows では、`:`・`\` を含む静的配信のパスに、ファイルシステムに渡す前に 403 を返す（代替データストリーム・ドライブ相対のパス）。
-- ACME: ディレクトリ・API の URL に空白・制御文字を含められず、`https://` のディレクトリから `http://` の URL へ下げられない。
-  保存先の一時ファイルは、一意の名前で、シンボリックリンクをたどらずに作る。
+  応答ヘッダの大きさにも上限を持ちます。Linkerd の管理ポートは、正しい `Content-Length` の付いた 64 KiB までの本文だけを受けます。
+- HTTP/2 の上流の応答は、先頭に `:status` がちょうど 1 つあり、トレーラに疑似ヘッダが無く、トレーラでストリームが終わることが必要です。
+  それ以外はストリームをリセットします。
+- `$request_uri`・`$path` から作るリダイレクト（`type = "Redirect"`）の転送先は、プロトコル相対（`//host`）になりません
+  （差し込んだパスの先頭に続く `/`・`\` は 1 つの `/` にまとめます）。
+- Proxy-Wasm: ルート・L4 のリスナーが挙げられるのは有効な `[wasm]` のモジュールだけです。リロードはエンジンを作り直すので、
+  リロードで足した・変えたフィルタは次の要求から効きます（読み込めないリロードは断ります）。共有キューは登録したモジュールのもので、
+  他のモジュールは `allow_shared_data` が要り、`vm_id` で引いたキューに積むことしかできません。UDP の L4 のリスナーは
+  `wasm_modules` を断ります。
+- Windows では、`:`・`\` を含む静的配信のパスに、ファイルシステムに渡す前に 403 を返します（代替データストリーム・ドライブ相対のパス）。
+- ACME: ディレクトリ・API の URL に空白・制御文字を含められず、`https://` のディレクトリから `http://` の URL へ下げられません。
+  保存先の一時ファイルは、一意の名前で、シンボリックリンクをたどらずに作ります。

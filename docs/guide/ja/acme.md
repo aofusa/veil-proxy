@@ -36,7 +36,7 @@ storage_dir = "/var/lib/veil/acme"
 | `contact` | `[]` | アカウントの連絡先 URL。例: `["mailto:admin@example.com"]` |
 | `domains` | `[]` | 証明書に入れるドメイン名（必須で 1 個以上。1 個目が CN で、すべてが SAN になる） |
 | `storage_dir` | `"/var/lib/veil/acme"` | アカウント鍵や状態の保存先。モード 0700（Windows は SYSTEM・Administrators・所有者だけの DACL）で作成され、書き込み可能であること |
-| `accept_terms_of_service` | `false` | CA の利用規約に同意する。**`true` が必須**で、そうでないと veil は起動しない |
+| `accept_terms_of_service` | `false` | CA の利用規約に同意します。**`true` が必須**で、そうでないと veil は起動しません |
 | `challenge_listen` | `"0.0.0.0:80"` | HTTP-01 応答用の平文リスナーのアドレス。空なら起動しない（後述） |
 | `renew_before_days` | `30` | 有効期限がこの日数以内になったら更新する |
 | `check_interval_secs` | `43200` | 証明書を確認する間隔（12 時間。最小 60） |
