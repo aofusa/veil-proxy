@@ -107,13 +107,13 @@ after load from 102 MB to 52 MB with equal or lower CPU time per request.
 
 #### Overview
 
-When multiple worker threads listen on the same port using SO_REUSEPORT, the Linux kernel distributes connections by default using a 3-tuple hash (protocol + source IP + source port). In CBPF mode, a custom BPF program is attached to the kernel that selects a worker based on the flow hash (`skb->hash`, computed from the 4-tuple: source/destination IP and port), falling back to the receiving CPU when the hash is not yet computed. This is an option for pinning connections from many clients to a fixed worker; it is not a default recommendation — the default remains `kernel`.
+When multiple worker threads listen on the same port using SO_REUSEPORT, the Linux kernel distributes connections by default using a 4-tuple hash (source/destination IP and port). In CBPF mode, a custom BPF program is attached to the kernel that selects a worker based on the flow hash (`skb->hash`, computed from the 4-tuple: source/destination IP and port), falling back to the receiving CPU when the hash is not yet computed. This is an option for pinning connections from many clients to a fixed worker; it is not a default recommendation — the default remains `kernel`.
 
 #### Effects
 
 | Aspect | Kernel (default) | CBPF |
 |--------|------------------|------|
-| Distribution Key | protocol + src IP + src port | flow hash (4-tuple), falls back to receiving CPU |
+| Distribution Key | 4-tuple hash (src/dst IP and port) | flow hash (4-tuple), falls back to receiving CPU |
 | Same Connection | Fixed for the connection's lifetime | Always same worker |
 | CPU Cache Efficiency | Medium | Comparable (both keep a connection on one worker) |
 | TLS Session Resumption | Medium | Comparable |
@@ -124,6 +124,8 @@ When multiple worker threads listen on the same port using SO_REUSEPORT, the Lin
 > `skb->hash` is unavailable). Before B-76 this mode was broken: the program always
 > returned index 0, so **every connection landed on worker 0** and multi-worker
 > parallelism was lost entirely.
+
+On an HTTP TCP listener, connection concentration (on by default, see below) replaces the CBPF program of `reuseport_balancing` while it is active. `reuseport_balancing` takes effect when `concentrate_connections = false`, on `[[l4]]` listeners, and when the concentration program could not be attached.
 
 #### Configuration
 
@@ -146,7 +148,7 @@ reuseport_balancing = "cbpf"
 When every worker receives connections, each one handles a few requests and then sleeps until the next one
 arrives. Waking up and going back to sleep costs more than the request itself on small responses: with 100
 HTTP/1.1 connections spread over 16 workers, more than half of the CPU per request was spent there. Veil therefore
-sends new connections to only as many workers as the load needs (Linux TCP listeners, on by default).
+sends new connections to only as many workers as the load needs (HTTP TCP listeners on Linux, on by default).
 
 Every 100 ms a control thread reads each worker's busy time and request rate and decides how many workers
 (N) receive new connections. It replaces the CBPF program of the listener's SO_REUSEPORT group, so new
@@ -176,12 +178,12 @@ connections (when they cannot move, the change is undone). The number of active 
 
 ```toml
 [performance]
-# true = concentrate connections (Linux TCP listeners) [default]
+# true = concentrate connections (HTTP TCP listeners on Linux) [default]
 # false = always spread new connections over all workers
 concentrate_connections = true
 ```
 
-While enabled, the listener's steering program replaces `reuseport_balancing`. UDS listeners and HTTP/3 (UDP) are
+While enabled, the listener's steering program replaces `reuseport_balancing`. UDS listeners, `[[l4]]` listeners and HTTP/3 (UDP) are
 not affected. If the program cannot be attached (for example a seccomp profile that denies it), veil logs a
 warning and keeps spreading connections over all workers.
 
@@ -398,20 +400,7 @@ HTTP/3 is failsafe-skipped (`NA`) as k6 lacks a native client.
 The HTTP/3 client needs a QUIC-enabled h2load (`docker build -t local/h2load-h3:latest
 tools/perf/h2load-http3`; http3 is skipped if absent); gRPC/WebSocket use `grafana/k6`
 against `moul/grpcbin` / `jmalloc/echo-server` upstreams. Full data and a summary are in
-[**docs/perf**](../perf/); the summary and raw TSV are in
-[docs/perf/README.md](../perf/README.md) / [docs/perf/results_raw.tsv](../perf/results_raw.tsv)
-(TLS termination is the dominant cost — plaintext L4 is up to 2.2× faster — while L7 feature
-logic stays within noise, all configs Non-2xx=0).
-Latest results (2026-07-16 full-suite for v0.5.0, all 105 config×proto rows Non-2xx=0,
-[docs/perf/README.md](../perf/README.md)):
-HTTP/1.1 3213 req/s (nginx ×1.47) / HTTP/2 2763 req/s (nginx ×1.18; 3646 req/s with a
-multi-threaded h2load — HTTP/2 now beats HTTP/1.1 thanks to the F-116 stream multiplexing) /
-**HTTP/3 835 req/s (doubled by F-115 recvmmsg/sendmmsg batching + the B-43 StreamBlocked
-fix; ~906 req/s as a host-network reference)** / gRPC relay 1609 req/s (a k6→grpcbin control
-run shows the proxy hop adds effectively zero overhead) / plaintext L4 passthrough 5074 req/s.
-The v0.5.0 full-suite run also uncovered and fixed B-44 (startup RLIMIT_NOFILE raise +
-backend-connection churn), B-45 (L4 half-close propagation) and B-46 (HTTP/3 buffered-proxy
-duplicate content-length).
+[**docs/perf**](../perf/); the latest results are in [docs/perf/README.md](../perf/README.md).
 Note: HTTP/3 mmsg batching requires `recvmmsg`/`sendmmsg` in the Docker seccomp allowlist
 (`docker/assets/security/seccomp.json` ships with them).
 
@@ -430,14 +419,14 @@ wrk -t4 -c100 -d30s https://localhost/
 
 # Comparison with kTLS enabled/disabled
 
-# 1. kTLS disabled (using rustls)
+# The default build includes kTLS; the same binary is used for both runs.
+# 1. kTLS disabled (using rustls): [tls] ktls_enabled = false (the default)
 cargo build --release
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 
-# 2. kTLS enabled (using rustls + custom kTLS module)
-cargo build --release --features ktls
-# Set ktls_enabled = true in config.toml
+# 2. kTLS enabled (using rustls + custom kTLS module):
+#    stop veil, set [tls] ktls_enabled = true in config.toml, and start the same binary again
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 ```

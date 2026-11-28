@@ -10,7 +10,7 @@
 - **kTLS**: rustls + 独自実装のカーネルTLSモジュールによるカーネルTLSオフロード対応（Linux 5.15+ / FreeBSD 13.0+ — F-126）
 - **HTTP/2**: TLS ALPNネゴシエーションによるHTTP/2サポート（ストリーム多重化、HPACK圧縮・**4-bit LUT Huffman デコード** — F-121）
 - **H2Cサーバー**: TLSなしのHTTP/2 Cleartext (H2C) サーバーサポート（Prior Knowledgeモード、RFC 7540 Section 3.4）
-- **HTTP/3**: QUIC/UDPベースのHTTP/3サポート（quiche 低レベル sans-IO API: `Connection::recv`/`send`、輻輳制御・Pacing は `[http3]` で設定可能）。Linux io_uring バックエンドでは UDP データプレーンをパイプライン化: 受信は空のソケットで待つ **`IORING_OP_RECVMSG`** を 1 本だけにし、溜まったデータグラムは非ブロッキング（`MSG_DONTWAIT`）の RECVMSG 最大 `mmsg_batch_size` − 1 本で 1 回の `io_uring_enter` にまとめて掻き出す。送信は **`IORING_OP_SENDMSG`**（GSO `UDP_SEGMENT` cmsg 付き）を複数 SQE で 1 回の `io_uring_enter` にまとめる（F-130。ホットパスに libc `recvmmsg`/`sendmmsg` なし。reactor ビルドや `VEIL_H3_MULTISHOT=0` 時は POLL + `recvmmsg`/`sendmmsg` にフォールバック）。真の `IORING_RECV_MULTISHOT` + 登録済み **provided buffer ring**（`IORING_REGISTER_PBUF_RING`）による受信も実装済み（F-130 C2）だが、**`VEIL_H3_BUFRING=1` のオプトイン**である: 開発・検証機のカーネル（Linux 6.8.0-137-generic）は `IORING_REGISTER_PBUF_RING` をクリーンなリングでも liburing 経由でも `-EINVAL` で拒否するため、multishot 受信経路を実機で一度も動かせておらず、既定では有効にしない。オプトインした場合も登録・アーム失敗時は自動的にパイプライン受信へフォールバックする。0-RTT接続確立
+- **HTTP/3**: QUIC/UDPベースのHTTP/3サポート（quiche 低レベル sans-IO API: `Connection::recv`/`send`、輻輳制御・Pacing は `[http3]` で設定可能）。Linux io_uring バックエンドでは UDP データプレーンをパイプライン化: 受信は空のソケットで待つ **`IORING_OP_RECVMSG`** を 1 本だけにし、溜まったデータグラムは非ブロッキング（`MSG_DONTWAIT`）の RECVMSG 最大 `mmsg_batch_size` − 1 本で 1 回の `io_uring_enter` にまとめて掻き出す。送信は **`IORING_OP_SENDMSG`**（GSO `UDP_SEGMENT` cmsg 付き）を複数 SQE で 1 回の `io_uring_enter` にまとめる（F-130。ホットパスに libc `recvmmsg`/`sendmmsg` なし。reactor ビルドや `VEIL_H3_MULTISHOT=0` 時は POLL + `recvmmsg`/`sendmmsg` にフォールバック）。真の `IORING_RECV_MULTISHOT` + 登録済み **provided buffer ring**（`IORING_REGISTER_PBUF_RING`）による受信も実装済み（F-130 C2）だが、**`VEIL_H3_BUFRING=1` のオプトイン**である: 開発・検証機のカーネル（Linux 6.8.0-137-generic）は `IORING_REGISTER_PBUF_RING` をクリーンなリングでも liburing 経由でも `-EINVAL` で拒否するため、multishot 受信経路を実機で一度も動かせておらず、既定では有効にしない。オプトインした場合も登録・アーム失敗時は自動的にパイプライン受信へフォールバックする。1-RTT接続確立（0-RTT のデータは受け付けますが、要求の処理はハンドシェイクの完了後です）
 - **高速アロケータ**: veil 専用の thread-per-core アロケータ **veil-alloc**（unix の `full`。ワーカーがアイドルになると空き領域を OS へ返す）、チューニングした mimalloc（既定 feature と Windows の `full-windows`）、システムアロケータ（macOS の `full-macos`）、チューニングした libc の jemalloc（FreeBSD）。[メモリアロケータ](performance.md#メモリアロケータf-183) を参照
 - **高速ルーティング**: Radix Tree (matchit) によるO(log n)パスマッチング
 
@@ -23,7 +23,7 @@
 - **プロキシキャッシュ**: HTTP/1.1・HTTP/2・HTTP/3 のクライアントで共有するメモリのレスポンスキャッシュ（ETag/304、stale-while-revalidate、stale-if-error。ディスクのキャッシュはまだ使わない）
 - **キャッシュPurge管理API**: HTTPでキャッシュ無効化（`PURGE`メソッド または `POST /__admin/cache/purge`）、exact/prefix/glob/all モードとBearerトークン認証
 - **バッファリング制御**: 低速クライアントによるバックエンド占有防止のためのレスポンスバッファリング（Streaming/Full/Adaptiveモード）
-- **WebSocketサポート**: Upgradeヘッダー検知による双方向プロキシ（Fixed/Adaptiveポーリングモード）
+- **WebSocketサポート**: Upgradeヘッダー検知による双方向プロキシ
 - **H2C (HTTP/2 over cleartext)**: TLSなしのHTTP/2バックエンド接続（gRPC対応）
 - **H2Cサーバー**: HTTP/2 Cleartextサーバーサポート（Prior Knowledgeモード、内部ネットワーク向け）
 - **ヘッダー操作**: リクエスト/レスポンスヘッダーの追加・削除（X-Real-IP, HSTS等）
@@ -71,7 +71,7 @@
 - **Prometheusメトリクス**: メトリクスエンドポイントでリクエスト数、レイテンシ、アクティブ接続数、アップストリーム健康状態、サーキットブレーカー状態、コネクションプール統計、gRPC/WASM実行時間等を出力（要設定、デフォルト無効）。再起動なしでランタイム有効/無効切り替え対応
 - **OpenTelemetry（OTLP/HTTP）**: Prometheusメトリクスを任意のOTLPコレクタ（Grafana Tempo, Jaeger等）へプッシュ配信。専用 std スレッドで完全tokio-free（`opentelemetry` feature が必要）
 
-- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式の長輪詢・バージョン・ACK/NACK でルートとアップストリームを配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれる。[VDS](vds.md) を参照）
+- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式のロングポーリング・バージョン・ACK/NACK でルートとアップストリームを配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれる。[VDS](vds.md) を参照）
 - **ACME**: HTTP-01 による TLS 証明書の自動発行・更新（Let's Encrypt など）。初回起動は仮の自己署名証明書で、発行後は無停止でホットリロード（`acme` feature が必要で `full*` に含まれる。[ACME](acme.md) を参照）
 
 ### セキュリティ

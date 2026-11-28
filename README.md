@@ -161,27 +161,56 @@ See the [library guide](docs/guide/library.md) (Rust, C API, Python, building ar
 
 ## Documentation
 
+### Getting started
+
 | Topic | Guide |
 |-------|-------|
-| Feature overview | [docs/guide/features.md](docs/guide/features.md) |
-| Platforms & runtime backends | [docs/guide/platforms.md](docs/guide/platforms.md) |
-| Building & packaging | [docs/guide/building.md](docs/guide/building.md) |
-| Running, validation, reload & shutdown | [docs/guide/running.md](docs/guide/running.md) |
+| Install, configuration file, validation, reload & shutdown | [docs/guide/running.md](docs/guide/running.md) |
+| Container image (try it, your own config and files) | [docs/guide/container.md](docs/guide/container.md) |
 | Configuration reference | [docs/guide/configuration.md](docs/guide/configuration.md) |
-| TLS, kTLS & certificate reload | [docs/guide/tls.md](docs/guide/tls.md) |
+| Migrating from nginx | [docs/guide/migration-nginx.md](docs/guide/migration-nginx.md) |
+| Migrating from Envoy | [docs/guide/migration-envoy.md](docs/guide/migration-envoy.md) |
+
+### Routing, protocols & traffic
+
+| Topic | Guide |
+|-------|-------|
 | Routing, redirects & headers | [docs/guide/routing.md](docs/guide/routing.md) |
 | Load balancing, health checks & resilience | [docs/guide/load-balancing.md](docs/guide/load-balancing.md) |
-| L4 stream proxy | [docs/guide/l4-proxy.md](docs/guide/l4-proxy.md) |
 | HTTP/2, HTTP/3 & WebSocket | [docs/guide/protocols.md](docs/guide/protocols.md) |
+| L4 stream proxy | [docs/guide/l4-proxy.md](docs/guide/l4-proxy.md) |
 | Compression, cache & buffering | [docs/guide/compression-cache.md](docs/guide/compression-cache.md) |
-| WASM extensions | [docs/guide/wasm.md](docs/guide/wasm.md) |
-| API server library (Rust, C, Python) | [docs/guide/library.md](docs/guide/library.md) |
-| VDS: dynamic routes from a control plane | [docs/guide/vds.md](docs/guide/vds.md) |
+| TLS, kTLS & certificate reload | [docs/guide/tls.md](docs/guide/tls.md) |
 | ACME: automatic certificates | [docs/guide/acme.md](docs/guide/acme.md) |
-| Metrics, tracing & logging | [docs/guide/observability.md](docs/guide/observability.md) |
-| Admin & cache purge APIs | [docs/guide/admin-api.md](docs/guide/admin-api.md) |
+| WASM extensions | [docs/guide/wasm.md](docs/guide/wasm.md) |
+| VDS: dynamic routes from a control plane | [docs/guide/vds.md](docs/guide/vds.md) ([schema](docs/guide/vds-schema.json)) |
+
+### Operations & security
+
+| Topic | Guide |
+|-------|-------|
 | Security & sandboxing | [docs/guide/security.md](docs/guide/security.md) |
+| Metrics, Grafana dashboard, tracing & logging | [docs/guide/observability.md](docs/guide/observability.md) |
+| Admin & cache purge APIs | [docs/guide/admin-api.md](docs/guide/admin-api.md) |
+| Kubernetes (Helm chart, sidecar, Istio / Linkerd) | [docs/guide/kubernetes.md](docs/guide/kubernetes.md) |
+| Service mesh data plane (veil as Envoy / linkerd2-proxy) | [docs/guide/mesh.md](docs/guide/mesh.md) |
+
+### API server library
+
+| Topic | Guide |
+|-------|-------|
+| API server library (Rust, C, Python) | [docs/guide/library.md](docs/guide/library.md) |
+| Rust helper crate `veil-proxy-kit` (cookies, CORS, JWT, sessions, DI, tasks) | [docs/guide/library-kit.md](docs/guide/library-kit.md) |
+| API library in production (recommended settings) | [docs/guide/library-production.md](docs/guide/library-production.md) |
+
+### Platforms, building, performance & development
+
+| Topic | Guide |
+|-------|-------|
+| Platforms & runtime backends | [docs/guide/platforms.md](docs/guide/platforms.md) |
+| Building & packaging | [docs/guide/building.md](docs/guide/building.md) |
 | Performance tuning & benchmarks | [docs/guide/performance.md](docs/guide/performance.md) |
+| Feature overview | [docs/guide/features.md](docs/guide/features.md) |
 | Testing (developers) | [docs/guide/testing.md](docs/guide/testing.md) |
 | References & logos | [docs/guide/references.md](docs/guide/references.md) |
 

@@ -23,7 +23,7 @@ HTTP/1.1・HTTP/2（TLS / h2c）・HTTP/3（QUIC）・gRPC・WebSocket・生の 
   ヘルスチェック、サーキットブレーカー、リトライ、レスポンス圧縮、プロキシキャッシュ、
   バッファリング、ヘッダー書き換え。
 - **拡張性** — 全プロトコルで Proxy-Wasm フィルタ（Wasmtime）。
-- **動的設定** — [VDS](../guide/ja/vds.md) で制御プレーンからルート・アップストリームを配信（xDS 方式の長輪詢・ACK/NACK）、
+- **動的設定** — [VDS](../guide/ja/vds.md) で制御プレーンからルート・アップストリームを配信（xDS 方式のロングポーリング・ACK/NACK）、
   組み込みの [ACME](../guide/ja/acme.md) で証明書を自動発行・更新（HTTP-01、Let's Encrypt）。
 - **組み込み可能** — veil を[ライブラリ](../guide/ja/library.md)として使い、同じ io_uring データプレーン上で Rust（マクロ・OpenAPI・tower・GraphQL・WebSocket・multipart・L4 ハンドラ）・
   C（`libveil`）・Python（FastAPI 互換・ASGI）の API サーバを書けます。ヘルパーのパッケージ `veil-proxy-kit`・`veil-api-kit` と
@@ -162,27 +162,56 @@ async fn main() -> Result<(), veil::api::Error> {
 
 ## ドキュメント
 
+### はじめる
+
 | トピック | ガイド |
 |----------|--------|
-| 機能一覧 | [docs/guide/ja/features.md](../guide/ja/features.md) |
-| プラットフォーム・ランタイムバックエンド | [docs/guide/ja/platforms.md](../guide/ja/platforms.md) |
-| ビルドとパッケージ | [docs/guide/ja/building.md](../guide/ja/building.md) |
-| 起動・設定検証・リロード・停止 | [docs/guide/ja/running.md](../guide/ja/running.md) |
+| 入れ方・設定ファイル・検証・リロード・停止 | [docs/guide/ja/running.md](../guide/ja/running.md) |
+| コンテナイメージ（すぐ試す・自分の設定とファイル） | [docs/guide/ja/container.md](../guide/ja/container.md) |
 | 設定リファレンス | [docs/guide/ja/configuration.md](../guide/ja/configuration.md) |
-| TLS・kTLS・証明書リロード | [docs/guide/ja/tls.md](../guide/ja/tls.md) |
+| nginx からの移行 | [docs/guide/ja/migration-nginx.md](../guide/ja/migration-nginx.md) |
+| Envoy からの移行 | [docs/guide/ja/migration-envoy.md](../guide/ja/migration-envoy.md) |
+
+### ルーティング・プロトコル・トラフィック
+
+| トピック | ガイド |
+|----------|--------|
 | ルーティング・リダイレクト・ヘッダー | [docs/guide/ja/routing.md](../guide/ja/routing.md) |
 | ロードバランシング・ヘルスチェック・レジリエンス | [docs/guide/ja/load-balancing.md](../guide/ja/load-balancing.md) |
-| L4 ストリームプロキシ | [docs/guide/ja/l4-proxy.md](../guide/ja/l4-proxy.md) |
 | HTTP/2・HTTP/3・WebSocket | [docs/guide/ja/protocols.md](../guide/ja/protocols.md) |
+| L4 ストリームプロキシ | [docs/guide/ja/l4-proxy.md](../guide/ja/l4-proxy.md) |
 | 圧縮・キャッシュ・バッファリング | [docs/guide/ja/compression-cache.md](../guide/ja/compression-cache.md) |
-| WASM 拡張 | [docs/guide/ja/wasm.md](../guide/ja/wasm.md) |
-| API サーバライブラリ（Rust・C・Python） | [docs/guide/ja/library.md](../guide/ja/library.md) |
-| VDS: 制御プレーンからの動的ルート配信 | [docs/guide/ja/vds.md](../guide/ja/vds.md) |
+| TLS・kTLS・証明書リロード | [docs/guide/ja/tls.md](../guide/ja/tls.md) |
 | ACME: 証明書の自動発行・更新 | [docs/guide/ja/acme.md](../guide/ja/acme.md) |
-| メトリクス・トレーシング・ログ | [docs/guide/ja/observability.md](../guide/ja/observability.md) |
-| 管理 API・キャッシュ Purge API | [docs/guide/ja/admin-api.md](../guide/ja/admin-api.md) |
+| WASM 拡張 | [docs/guide/ja/wasm.md](../guide/ja/wasm.md) |
+| VDS: 制御プレーンからの動的ルート配信 | [docs/guide/ja/vds.md](../guide/ja/vds.md)（[スキーマ](../guide/vds-schema.json)） |
+
+### 運用とセキュリティ
+
+| トピック | ガイド |
+|----------|--------|
 | セキュリティとサンドボックス | [docs/guide/ja/security.md](../guide/ja/security.md) |
+| メトリクス・Grafana のダッシュボード・トレーシング・ログ | [docs/guide/ja/observability.md](../guide/ja/observability.md) |
+| 管理 API・キャッシュ Purge API | [docs/guide/ja/admin-api.md](../guide/ja/admin-api.md) |
+| Kubernetes（Helm chart、サイドカー、Istio / Linkerd） | [docs/guide/ja/kubernetes.md](../guide/ja/kubernetes.md) |
+| サービスメッシュのデータプレーン（Envoy・linkerd2-proxy の代わりに veil） | [docs/guide/ja/mesh.md](../guide/ja/mesh.md) |
+
+### API ライブラリ
+
+| トピック | ガイド |
+|----------|--------|
+| API サーバライブラリ（Rust・C・Python） | [docs/guide/ja/library.md](../guide/ja/library.md) |
+| Rust のヘルパークレート `veil-proxy-kit`（Cookie・CORS・JWT・セッション・DI・タスク） | [docs/guide/ja/library-kit.md](../guide/ja/library-kit.md) |
+| API ライブラリを本番で動かす（推奨の設定） | [docs/guide/ja/library-production.md](../guide/ja/library-production.md) |
+
+### プラットフォーム・ビルド・性能・開発
+
+| トピック | ガイド |
+|----------|--------|
+| プラットフォーム・ランタイムバックエンド | [docs/guide/ja/platforms.md](../guide/ja/platforms.md) |
+| ビルドとパッケージ | [docs/guide/ja/building.md](../guide/ja/building.md) |
 | パフォーマンスチューニングとベンチマーク | [docs/guide/ja/performance.md](../guide/ja/performance.md) |
+| 機能一覧 | [docs/guide/ja/features.md](../guide/ja/features.md) |
 | テスト（開発者向け） | [docs/guide/ja/testing.md](../guide/ja/testing.md) |
 | 参考資料・ロゴ | [docs/guide/ja/references.md](../guide/ja/references.md) |
 

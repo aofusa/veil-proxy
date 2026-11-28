@@ -105,13 +105,13 @@ veil-alloc は小物・要求単位のバッチ・64KiB バッファ・スレッ
 
 #### 概要
 
-SO_REUSEPORTを使用して複数のワーカースレッドが同一ポートをリッスンする際、デフォルトではLinuxカーネルが3元タプルハッシュ（protocol + source IP + source port）で接続を振り分けます。CBPFモードでは、フローハッシュ（`skb->hash`。送信元/宛先IP・ポートの4タプルから計算）に基づいてワーカーを選択するカスタムBPFプログラムをカーネルにアタッチします（ハッシュが未計算の場合は受信CPU番号にフォールバック）。多数のクライアントからの接続を固定ワーカーへ振り分けたい場合の選択肢であり、既定は `kernel` のままです。
+SO_REUSEPORTを使用して複数のワーカースレッドが同一ポートをリッスンする際、デフォルトではLinuxカーネルが4タプルのハッシュ（送信元/宛先IP・ポート）で接続を振り分けます。CBPFモードでは、フローハッシュ（`skb->hash`。送信元/宛先IP・ポートの4タプルから計算）に基づいてワーカーを選択するカスタムBPFプログラムをカーネルにアタッチします（ハッシュが未計算の場合は受信CPU番号にフォールバック）。多数のクライアントからの接続を固定ワーカーへ振り分けたい場合の選択肢であり、既定は `kernel` のままです。
 
 #### 効果
 
 | 項目 | Kernel（デフォルト） | CBPF |
 |------|---------------------|------|
-| 振り分けキー | protocol + src IP + src port | フローハッシュ（4タプル）。未計算時は受信CPUへフォールバック |
+| 振り分けキー | 4タプルのハッシュ（送信元/宛先IP・ポート） | フローハッシュ（4タプル）。未計算時は受信CPUへフォールバック |
 | 同一接続 | 接続中は固定 | 常に同じワーカー |
 | CPUキャッシュ効率 | 中 | 同等（どちらも接続を 1 ワーカーへ固定する） |
 | TLSセッション再開 | 中 | 同等 |
@@ -122,6 +122,8 @@ SO_REUSEPORTを使用して複数のワーカースレッドが同一ポート�
 > フォールバックできること」にある。**B-76 以前の本モードは壊れており、
 > プログラムが常に 0 を返していたため全接続がワーカー 0 に固定され、
 > マルチワーカーの並列性が完全に失われていた。**
+
+HTTP の TCP リスナーでは、接続の集約（既定で有効。後述）が有効な間は、集約のプログラムが `reuseport_balancing` のプログラムに代わります。`reuseport_balancing` が効くのは、`concentrate_connections = false` のとき、`[[l4]]` のリスナー、集約のプログラムを付けられなかったときです。
 
 #### 設定
 
@@ -144,7 +146,7 @@ reuseport_balancing = "cbpf"
 全ワーカーが接続を受けると、各ワーカーは数件の要求を処理するたびに眠り、次の要求で起きます。小さな応答では、
 この起床と眠りの費用が要求そのものより大きくなります（HTTP/1.1 の 100 接続を 16 本へ散らすと、1 要求あたりの CPU の
 半分以上がここに使われていました）。そこで veil は、新しい接続を負荷に見合う本数のワーカーへだけ振り分けます
-（Linux の TCP リスナー。既定で有効）。
+（Linux の HTTP の TCP リスナー。既定で有効）。
 
 制御スレッドが 100ms ごとに各ワーカーの使用率と要求レートを読み、新しい接続を受けるワーカーの本数（N）を決めます。
 リスナーの SO_REUSEPORT のグループの CBPF プログラムを差し替えて、新しい接続を先頭の N 本へ振り分けます（受理は止まりません）。
@@ -168,12 +170,12 @@ reuseport_balancing = "cbpf"
 
 ```toml
 [performance]
-# true = 接続を集約する（Linux の TCP リスナー）【既定】
+# true = 接続を集約する（Linux の HTTP の TCP リスナー）【既定】
 # false = 新しい接続を常に全ワーカーへ振り分ける
 concentrate_connections = true
 ```
 
-有効な間は、リスナーの振り分けのプログラムが `reuseport_balancing` に代わります。UDS のリスナーと HTTP/3（UDP）は
+有効な間は、リスナーの振り分けのプログラムが `reuseport_balancing` に代わります。UDS のリスナー、`[[l4]]` のリスナー、HTTP/3（UDP）は
 対象外です。プログラムを付けられないとき（それを拒む seccomp のプロファイル等）は、警告を出して全ワーカーへの
 振り分けのままにします。
 
@@ -377,14 +379,14 @@ wrk -t4 -c100 -d30s https://localhost/
 
 # kTLS有効/無効での比較
 
-# 1. kTLS無効（rustls使用）
+# 既定のビルドに kTLS が入っているので、2 回とも同じバイナリを使う
+# 1. kTLS無効（rustls使用）: [tls] ktls_enabled = false（既定）
 cargo build --release
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 
-# 2. kTLS有効（rustls + 独自kTLSモジュール使用）
-cargo build --release --features ktls
-# config.tomlでktls_enabled = true
+# 2. kTLS有効（rustls + 独自kTLSモジュール使用）:
+#    veil を止め、config.toml の [tls] で ktls_enabled = true にして同じバイナリを起動し直す
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 ```
