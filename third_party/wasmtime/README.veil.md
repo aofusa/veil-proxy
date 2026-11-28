@@ -43,11 +43,11 @@ crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（
 （veil のワークスペースビルドには不要で、`tests/` は crates.io 公開物とは無関係の
 統合テスト専用コードのため）。
 
-## 差分は 2 点だけ（+ tests/ 非取り込みに伴う後始末 1 点）
+## 差分は 4 点（+ tests/ 非取り込みに伴う後始末 1 点）
 
 ### 1. `Cargo.toml`
 
-- `[package] name = "wasmtime"` → `name = "veil-wasmtime"`。
+- `[package] name = "wasmtime"` → `name = "veil-proxy-wasmtime"`。
   **`[lib] name = "wasmtime"` は変更していない。**
 - `[lints.rust]` に `dead_code = "allow"` と `unused_variables = "allow"` を追加
   （no-signals ビルドで cfg により使われなくなる項目・引数の警告。36.0.17 で後者が増えた）。
@@ -76,7 +76,18 @@ crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（
 - `openbsd` × `aarch64`
 - `freebsd` × `aarch64`
 
-これ以外のファイルは一切変更していない。
+### 3. `src/runtime/vm/stack_switching/stack/unix.rs`（警告修正のみ・挙動不変）
+
+`wasmtime_continuation_start as usize` を `wasmtime_continuation_start as *const () as usize` に
+した（新しい rustc の `function_casts_as_integer` lint が警告する関数アイテムの直接キャスト。
+lint 名で allow すると、この lint を知らない古い rustc（BSD の pkg 版など）で `unknown lint`
+警告になるため、lint の提案どおりにソースを直した。得られるアドレスは同じ）。
+
+### 4. `rustfmt.toml`
+
+`disable_all_formatting = true` だけを書いたファイルを追加した（理由は下の「`[workspace] exclude` が実際には効かないことについて」）。
+
+この 4 点以外のファイルは変更していない。
 
 ### 付随的な後始末: `Cargo.toml` の `[[test]]` 削除
 
@@ -110,7 +121,7 @@ wasmtime 36 / 40 の `signals.rs` には（OpenBSD aarch64・NetBSD 向けの）
 ## なぜパッケージ名だけ変えて `[lib] name` は変えないのか
 
 Linux / Windows / macOS / FreeBSD(x86_64) / OpenBSD(x86_64) は crates.io の
-`wasmtime` 36.0.18 をそのまま使い、ソースも依存も一切変えない設計（B-55 の影響範囲限定）。
+`wasmtime`（同じ版）をそのまま使い、ソースも依存も一切変えない設計（B-55 の影響範囲限定）。
 `[target.'cfg(...)'.dependencies]` でターゲット別に依存を出し分けているが、
 もし依存キーを両方とも `wasmtime` のままにすると、cargo は
 
@@ -119,8 +130,8 @@ error: Dependency 'wasmtime' has different source paths depending on the build t
 ```
 
 で解決を拒否する（同一キーに対し crates.io と path の 2 つの source が衝突するため）。
-これを避けるため vendoring 側だけパッケージ名を `veil-wasmtime` に変え、
-依存キーを `wasmtime`（crates.io 版）と `veil-wasmtime`（path 版）に分離した。
+これを避けるため vendoring 側だけパッケージ名を `veil-proxy-wasmtime` に変え、
+依存キーを `wasmtime`（crates.io 版）と `veil-proxy-wasmtime`（path 版）に分離した。
 
 ## `[workspace] exclude` が実際には効かないことについて
 
@@ -134,13 +145,13 @@ veil の `members` は `["."]`（ルート自身）なので、配下の `third_
 
 それでも実害は無い。`cargo build` / `cargo clippy`（`--workspace` 無指定）は
 デフォルトでカレントパッケージ（`veil`）のみを対象にし、依存クレートである
-`veil-wasmtime` は通常の rustc コンパイルのみ（clippy lint は掛からない）。
+`veil-proxy-wasmtime` は通常の rustc コンパイルのみ（clippy lint は掛からない）。
 
 ただし `cargo fmt` は**ワークスペース全体**が既定対象なので、暗黙メンバである
 本 vendoring も整形対象に入ってしまう（第三者コードを rustfmt のバージョン差で
-書き換えてしまうと「差分は build.rs と Cargo.toml だけ」という不変条件が壊れる）。
+書き換えてしまうと「差分は上の 4 点だけ」という不変条件が壊れる）。
 これを防ぐため本ディレクトリに **`rustfmt.toml`（`disable_all_formatting = true`）**
-を置いている（差分 3 点目。ルート側の `cargo fmt --check` がゼロ差分で通ることを確認済み）。
+を置いている（差分の 4 点目。ルート側の `cargo fmt --check` がゼロ差分で通ることを確認済み）。
 
 このため vendoring 先を独立ワークスペース化する（`third_party/wasmtime/Cargo.toml` に
 空の `[workspace]` を追加する）対処は**あえて行っていない**: 試したところ
@@ -151,7 +162,7 @@ cargo が `error: multiple workspace roots found in the same workspace` を返�
 
 一方 cargo が `rustc --extern` に渡すのは **パッケージ名ではなく lib ターゲット名**
 なので、`[lib] name = "wasmtime"` さえ据え置けば、どちらの経路でも Rust コード側からは
-`use wasmtime::...;` のまま参照できる。そのため `src/` 以下は 1 行も変更していない。
+`use wasmtime::...;` のまま参照できる。そのため `src/` 以下は、上の 3 の `stack_switching/stack/unix.rs` の警告修正を除いて変更していない。
 
 ## 新しい wasmtime バージョンへ追従する手順
 
@@ -161,24 +172,19 @@ cargo が `error: multiple workspace roots found in the same workspace` を返�
 2. `third_party/wasmtime/` の中身を新バージョンのコピーで丸ごと置き換える
    （`Cargo.toml` / `Cargo.toml.orig` / `LICENSE` / `README.md` / `build.rs` / `src/` のみ。
    `Cargo.lock` / `.cargo-ok` / `tests/` / `proptest-regressions/` は取り込まない）。
-3. 上記「差分は 2 点だけ」を再適用する。
-   - `Cargo.toml`: `name = "veil-wasmtime"` への変更 + `[lints.rust] dead_code = "allow"`
+3. 上記「差分は 4 点」を再適用する。
+   - `Cargo.toml`: `name = "veil-proxy-wasmtime"` への変更 + `[lints.rust] dead_code = "allow"`
      （既存の `[lints.rust]` セクションがあればそこに追記、無ければ新設）+ ハイフン表記の
-     lint 名（`unused-lifetimes` 等）のアンダースコア化。
+     lint 名（`unused-lifetimes` 等）のアンダースコア化。`[[test]]` の削除。
    - `build.rs`: `has_native_signals` 算出への `veil_force_no_native_signals` の AND。
-4. ルート `Cargo.toml` の `wasmtime` / `veil-wasmtime` 依存のバージョン指定
-   （`version = "40.0.0"` 等）も新バージョンに合わせて更新する。
-5. `git diff` で「差分は 2 点だけ」から逸脱していないか確認し
+   - `src/runtime/vm/stack_switching/stack/unix.rs`: 上の 3 の書き換え（新しい版で必要なければ不要）。
+   - `rustfmt.toml`: 上の 4 のファイルを置く。
+4. ルート `Cargo.toml` の `wasmtime` / `veil-proxy-wasmtime` 依存のバージョン指定も
+   新バージョンに合わせて更新する。
+5. `git diff` で「差分は 4 点」から逸脱していないか確認し
    （新バージョンで `build.rs` の周辺コードが変わっている場合は手動でマージ）、
    Linux ホストでの `cargo build --features full` / `cargo clippy` / `cargo fmt --check` が
    ゼロ警告で通ることを確認する。
-
-### 3. `src/runtime/vm/stack_switching/stack/unix.rs`（警告修正のみ・挙動不変）
-
-`wasmtime_continuation_start as usize` を `wasmtime_continuation_start as *const () as usize` に
-した（新しい rustc の `function_casts_as_integer` lint が警告する関数アイテムの直接キャスト。
-lint 名で allow すると、この lint を知らない古い rustc（BSD の pkg 版など）で `unknown lint`
-警告になるため、lint の提案どおりにソースを直した。得られるアドレスは同じ）。
 
 ## 照合する勧告（F-277）
 

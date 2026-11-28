@@ -148,14 +148,14 @@ packaging/
 | ツール | 用途 |
 |--------|------|
 | `cargo` | veil バイナリビルド |
-| `cmake`, `nasm` | `full` フィーチャー（[docs/guide/ja/building.md](../docs/guide/ja/building.md) 参照） |
+| C コンパイラ, `cmake`, `libclang` | 常に必要（`nasm` は Windows x86_64 向けのビルドだけ。[docs/guide/ja/building.md](../docs/guide/ja/building.md) 参照） |
 | `dpkg-deb` | `.deb` 生成 |
 | `rpmbuild` | `.rpm` 生成（`rpm` パッケージ） |
 
 Debian/Ubuntu:
 
 ```bash
-apt-get install -y cmake nasm dpkg-dev rpm
+apt-get install -y build-essential cmake libclang-dev dpkg-dev rpm
 ```
 
 ### Docker ビルド（推奨）
@@ -259,8 +259,8 @@ NetBSD 向けの feature セット（`full-netbsd`、TLS プロバイダの
 target 別分岐、kqueue reactor の `struct kevent` 型差吸収）は **コード側は完成済み**。
 `tools/qemu/bsd-vm.sh`（`netbsd` os として追加）・`packaging/scripts/build-bsd.sh`・
 `packaging/bsd/netbsd/veil.rc` の組み込みも完了しており、以下の FreeBSD/OpenBSD 節と
-同じインタフェースで NetBSD も扱える。2026-07-29 に NetBSD 10.1 amd64 の実機（QEMU）で
-setup/provision まで確認済み。詳細・既知の不確実点は
+同じインタフェースで NetBSD も扱える。今は FreeBSD・OpenBSD・NetBSD の x86_64・aarch64 の 6 通りの VM
+でビルドと E2E が回り、`.github/workflows/dist.yml` が NetBSD 10.1 x86_64 のバイナリをビルドする。詳細・既知の不確実点は
 [`docs/backlog/features/F-140-netbsd-support.md`](../docs/backlog/features/F-140-netbsd-support.md)
 と [`tools/qemu/README.md`](../tools/qemu/README.md) を参照。
 
@@ -269,8 +269,8 @@ setup/provision まで確認済み。詳細・既知の不確実点は
 > 一切無く、実機（NetBSD 10.1 amd64）で確認したところ **x86_64 ですら**
 > `compile_error!("unsupported platform")` でビルドできなかった（FreeBSD/OpenBSD は
 > aarch64 のみ非対応、NetBSD はアーキテクチャ不問で非対応）。これを解消するため
-> crates.io wasmtime 36.0.17（LTS、B-79 で 40.0.4 から移行）を `third_party/wasmtime`（パッケージ名のみ
-> `veil-wasmtime`）として vendoring し、対象ターゲット（NetBSD 全アーキ・FreeBSD/
+> crates.io wasmtime（LTS、B-79 で 40.0.4 から移行）を `third_party/wasmtime`（パッケージ名のみ
+> `veil-proxy-wasmtime`）として vendoring し、対象ターゲット（NetBSD 全アーキ・FreeBSD/
 > OpenBSD aarch64）だけ `build.rs` の `has_native_signals` を強制的に `false` にした
 > ものを Cargo のターゲット別依存で選択させ、常に Pulley インタープリタで実行する
 > ようにした。`full-netbsd` は `wasm` を含む。それ以外の
@@ -379,9 +379,9 @@ FreeBSD 専用 I/O 経路だけが異なる**。cargo にはターゲット別�
 | `full`（既定） | veil-alloc（F-183。Windows では default の mimalloc） | — | Linux |
 | `full-macos` | **システムアロケータ**（libmalloc。F-184） | — | `build-cross.sh --target macos` |
 | `full-windows` | mimalloc（F-184） | — | `build-cross.sh --target windows` |
-| `full-freebsd` | **システムアロケータ**（libc の jemalloc。tikv-jemalloc は B-89 で廃止） | — | `build-cross.sh --target freebsd` / `bsd-vm.sh freebsd …` |
+| `full-freebsd` | **システムアロケータ**（libc の jemalloc。tikv-jemalloc は B-89 で廃止） | — | `bsd-vm.sh freebsd …` |
 | `full-openbsd` | **システムアロケータ**（`global_allocator` を差し替えない） | 同梱 rustls(ring)/quiche(BoringSSL) | `bsd-vm.sh openbsd …`（既定） |
-| `full-netbsd` | システムアロケータ | 同梱 rustls(ring)/quiche(BoringSSL)。**`wasm` を含む**（`third_party/wasmtime` 経由の Pulley 実行、B-55 解消） | `bsd-vm.sh netbsd …`（既定。実 VM 検証は未実施、上記「NetBSD 対応の現状」参照） |
+| `full-netbsd` | システムアロケータ | 同梱 rustls(ring)/quiche(BoringSSL)。**`wasm` を含む**（`third_party/wasmtime` 経由の Pulley 実行、B-55 解消） | `bsd-vm.sh netbsd …`（既定） |
 
 通常の `cargo build --features full` の挙動は従来どおり（unix は veil-alloc、Windows は default の mimalloc、AIO 無効）で変わらない。
 `CARGO_FEATURES` 環境変数で上書きもできる。
@@ -442,7 +442,7 @@ OpenBSD の TLS は rustls ring プロバイダ + quiche 同梱 BoringSSL 構成
 macOS は Docker（`messense/cargo-zigbuild`）で **universal2（x86_64 + aarch64 の
 fat binary）をクロスビルド**できる。FreeBSD/OpenBSD と異なり VM ネイティブビルドは
 不要。QEMU 実行・実機検証は行っていない（クロスビルドが通ることのみを合格基準と
-する。設計は `docs/artifacts/f125_windows_macos_design.md`）。
+する。設計は `docs/backlog/features/F-125-windows-macos.md`）。
 デフォルトで `--features full-macos`（`full` と同じ HTTP/3 + WASM 含む全機能で、アロケータは
 システムの libmalloc。F-184）でビルドされる。
 
@@ -472,7 +472,7 @@ Windows は Docker（`messense/cargo-xwin`）で **x86_64-pc-windows-msvc** と
 **aarch64-pc-windows-msvc** を個別にクロスビルドできる（FreeBSD/OpenBSD と異なり
 VM ネイティブビルドは不要）。QEMU 実行・実機検証は行っていない
 （クロスビルドが通ることのみを合格基準とする。設計は
-`docs/artifacts/f125_windows_macos_design.md`）。
+`docs/backlog/features/F-125-windows-macos.md`）。
 デフォルトで `--features full-windows`（`full` と同じ HTTP/3 + WASM 含む全機能で、アロケータは
 mimalloc。F-184）でビルドされる。
 
@@ -507,7 +507,7 @@ Docker Hub・ghcr.io のリポジトリのロゴはレジストリの画面で�
 **`AWS_LC_SYS_NO_PREFIX` について（B-47）**: `http3` / `full` ビルドで
 `aws-lc-sys` と `quiche` のシンボルをどう扱うかは
 **`.cargo/config.toml` の `[env]`（ターゲット接尾辞付き変数）が唯一の設定箇所**である
-（Linux/FreeBSD = `1`、Windows/macOS/OpenBSD/NetBSD = `0`）。cargo にターゲット別 env の仕組みが
+（Linux = `1`、FreeBSD/Windows/macOS/OpenBSD/NetBSD = `0`）。cargo にターゲット別 env の仕組みが
 無いため（`[target.<triple>.env]` は黙って無視される）、`aws-lc-sys` が優先して読む
 `AWS_LC_SYS_NO_PREFIX_<triple_with_underscores>` を列挙している。
 packaging のスクリプトや Dockerfile 側でこの変数を設定してはならない。
@@ -693,7 +693,6 @@ sudo tail -50 /var/log/veil/veil.error-*.log
 
 | パス | 役割 |
 |------|------|
-| [contrib/config/config.toml](../contrib/config/config.toml) | パッケージ用デフォルト設定 |
 | [contrib/systemd/veil.service](../contrib/systemd/veil.service) | systemd ユニット |
 | [docker/Dockerfile.glibc](../docker/Dockerfile.glibc) | glibc 配布バイナリビルド（x86_64） |
 | [docker/Dockerfile.musl](../docker/Dockerfile.musl) | musl 配布バイナリビルド（x86_64） |
