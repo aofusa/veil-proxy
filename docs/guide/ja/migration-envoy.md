@@ -51,9 +51,9 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `weighted_clusters` | `[route.traffic] split` | = |
 | `direct_response` | `type = "Respond"` | = |
 | `redirect`（`https_redirect`・`path_redirect`） | `type = "Redirect"` / `listen_cleartext` と `enable_secure_redirect` | = |
-| `timeout`・`idle_timeout` | TOML のルートには無い | ≈ 全体の I/O のタイムアウト。ルートごとは予定（F-226。メッシュのデータプレーンにはある） |
-| `retry_policy` | 閉じていたプールの接続での冪等な要求の 1 回の再送 | ≈ 条件付きの再試行は予定（F-226） |
-| `request_mirror_policies` | — | — 予定（F-226） |
+| `timeout`・`idle_timeout` | TOML のルートには無い | ≈ 全体の I/O のタイムアウト。ルートごとのタイムアウトは無い（メッシュのデータプレーンにはある） |
+| `retry_policy` | 閉じていたプールの接続での冪等な要求の 1 回の再送 | ≈ 条件付きの再試行は無い（メッシュのデータプレーンにはある） |
+| `request_mirror_policies` | — | — TOML のルートには無い（メッシュのデータプレーンにはある） |
 | `request_headers_to_add` / `response_headers_to_add` / `*_to_remove` | `add_request_headers` / `add_response_headers` / `remove_*` | = |
 
 ## HTTP のフィルタ
@@ -63,14 +63,14 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `router` | 組み込み | = |
 | `cors` | `[route.traffic.cors]` | = preflight に答え、実際の応答にもヘッダを足す（`expose_headers`・`allow_credentials`。上流のヘッダは `override_upstream` でなければ残す） |
 | `fault`（abort） | `[route.traffic.fault]` | = |
-| `fault`（delay） | — | — 予定（F-226） |
+| `fault`（delay） | — | — TOML のルートには無い（メッシュのデータプレーンにはある） |
 | `local_ratelimit` | `rate_limit_requests_per_min` | ≈ クライアントの IP とルートごと |
 | `ratelimit`（全体のサービス） | — | — 無い |
 | `jwt_authn` | `[route.jwt]` | = 手元の JWKS のファイルかインライン。リモートの JWKS の URI は取りに行かない |
 | `rbac` | `allowed_ips` / `denied_ips` / `allowed_methods`、`[tls] client_allowed_sans` | ≈ |
-| `ext_authz` | — | — 予定（F-229） |
+| `ext_authz` | — | — 未対応 |
 | `compressor`（gzip・brotli・zstd） | `[route.compression]` | = |
-| `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。全ルートで共有する 1 つのメモリのキャッシュ（ルートごとの保存先は B-494） |
+| `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。全ルートで共有する 1 つのメモリのキャッシュ（100 MB。大きさと保存先はルートごとではない） |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | プロキシのルートには無い | — API ライブラリは gRPC-Web を自分で受ける（[library.md](library.md)）。プロキシのルートでは上流で変換する |
 | `wasm` | Proxy-Wasm の `modules` | = |

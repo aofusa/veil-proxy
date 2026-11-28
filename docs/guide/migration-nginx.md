@@ -58,7 +58,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `ssl_protocols TLSv1.2 TLSv1.3;` | — | ≈ rustls: TLS 1.2 and 1.3 only, modern ciphers only; not configurable down |
 | `ssl_ciphers` | `[tls] cipher_suites` ([tls.md](tls.md#cipher-suites-and-http3)) | = |
 | `ssl_session_cache` / `ssl_session_tickets` | `[tls] session_resumption` | = shared by all workers ([tls.md](tls.md)) |
-| `ssl_verify_client on; ssl_client_certificate` | client certificates ([tls.md](tls.md#client-certificates-and-upstream-mtls-f-217)) | = |
+| `ssl_verify_client on; ssl_client_certificate` | client certificates ([tls.md](tls.md#client-certificates-and-upstream-mtls)) | = |
 | `ssl_stapling` | — | — not supported |
 | `proxy_ssl_certificate` (mTLS upstream) | `tls_client_cert` / `tls_client_key` / `tls_ca` on the Proxy action | = |
 | `proxy_ssl_server_name` / `proxy_ssl_name` | `sni_name` | = |
@@ -95,8 +95,8 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `grpc_pass` | `type = "Proxy"` to an h2c / h2 upstream | = gRPC, multiplexed ([routing.md](routing.md#h2c-http2-over-cleartext-proxy)) |
 | WebSocket (`Upgrade` headers) | automatic | = on HTTP/1.1; over HTTP/2 and HTTP/3 with `enable_connect_protocol = true` ([protocols.md](protocols.md#websocket-over-http2-and-http3-extended-connect)) |
 | `proxy_connect_timeout` | `backend_connect_timeout_secs` | = |
-| `proxy_read_timeout` / `proxy_send_timeout` | — on TOML routes | ≈ global I/O timeouts; per-route request timeouts are planned (F-226) |
-| `proxy_next_upstream` | idempotent retry once on a closed pooled connection | ≈ no conditional retries on status codes yet (F-226) |
+| `proxy_read_timeout` / `proxy_send_timeout` | — on TOML routes | ≈ global I/O timeouts; per-route request timeouts are not available |
+| `proxy_next_upstream` | idempotent retry once on a closed pooled connection | ≈ no conditional retries on status codes (the mesh data plane has them) |
 | `proxy_buffering on/off` | `[route.buffering] mode` | = `streaming` / `full` / `adaptive` ([compression-cache.md](compression-cache.md)) |
 | `client_max_body_size` | `[route.security] max_request_body_size` | = |
 | `client_header_timeout` | — | ≈ request headers are bounded by the listener's read timeout (the route key `client_header_timeout_secs` is not used) |
@@ -107,7 +107,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `ip_hash;` / `hash $cookie_x consistent;` | `algorithm = "ip_hash"` / `"consistent_hash"` + `hash_key` | = |
 | `max_fails=` / `fail_timeout=` (passive) | `[upstreams.X.outlier_detection]` / `circuit_breaker` | ≈ plus active `health_check` (nginx Plus only) |
 | `split_clients` (canary) | `[route.traffic] split` | = |
-| `proxy_cache` | `[route.cache]` | ≈ memory only (the disk cache and per-route sizes: B-494), `stale_while_revalidate`, `stale_if_error`; every client protocol and upstream |
+| `proxy_cache` | `[route.cache]` | ≈ memory only (one 100 MB cache shared by all routes; disk settings have no effect), `stale_while_revalidate`, `stale_if_error`; every client protocol and upstream |
 | `proxy_cache_key` | `include_query`, `key_headers` | ≈ |
 | unix socket upstream (`unix:/run/app.sock`) | `url = "http://unix:/run/app.sock"` | = |
 
@@ -120,7 +120,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `limit_conn` | `[security] max_concurrent_connections` | ≈ global, not per key |
 | `limit_except GET { deny all; }` | `allowed_methods = ["GET", "HEAD"]` | = |
 | `auth_basic` | — | — not available; use `[route.jwt]` or a Proxy-Wasm filter |
-| `auth_request` (subrequest) | — | — not on TOML routes; ext_authz is planned (F-229); JWT verification is built in (`[route.jwt]`) |
+| `auth_request` (subrequest) | — | — not on TOML routes; ext_authz is not supported; JWT verification is built in (`[route.jwt]`) |
 | `add_header Strict-Transport-Security ...` | `add_response_headers` | = |
 | `server_tokens off;` | default (no `Server` header) | = `server_header_enabled` turns it on |
 | CORS (`add_header Access-Control-*`) | `[route.traffic.cors]` (preflight and actual responses) | = |

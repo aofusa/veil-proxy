@@ -57,7 +57,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `ssl_protocols TLSv1.2 TLSv1.3;` | — | ≈ rustls は TLS 1.2・1.3 だけ、新しい暗号だけ。下げられない |
 | `ssl_ciphers` | `[tls] cipher_suites`（[tls.md](tls.md#暗号スイートと-http3)） | = |
 | `ssl_session_cache` / `ssl_session_tickets` | `[tls] session_resumption` | = 全ワーカーで共有（[tls.md](tls.md)） |
-| `ssl_verify_client on; ssl_client_certificate` | クライアント証明書（[tls.md](tls.md)） | = |
+| `ssl_verify_client on; ssl_client_certificate` | クライアント証明書（[tls.md](tls.md#クライアント証明書と上流の-mtls)） | = |
 | `ssl_stapling` | — | — 対応していない |
 | `proxy_ssl_certificate`（上流の mTLS） | Proxy の action の `tls_client_cert` / `tls_client_key` / `tls_ca` | = |
 | `proxy_ssl_server_name` / `proxy_ssl_name` | `sni_name` | = |
@@ -91,11 +91,11 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `proxy_hide_header` / `add_header` | `remove_response_headers` / `add_response_headers` | = 静的ファイルにも効く |
 | `proxy_http_version 1.1;` + 上流への keepalive | 既定（接続をプールする） | = `max_idle_connections_per_host`・`idle_connection_timeout_secs` |
 | 上流への HTTP/2 | `use_h2c = true`（平文）・`https://` は ALPN | = 多重化（[routing.md](routing.md#h2c-http2-over-cleartext-プロキシ)） |
-| `grpc_pass` | h2c・h2 の上流への `type = "Proxy"` | = gRPC、多重化（[routing.md](routing.md)） |
-| WebSocket（`Upgrade` ヘッダ） | 自動 | = HTTP/1.1。HTTP/2・HTTP/3 の上は `enable_connect_protocol = true` で（[protocols.md](protocols.md)） |
+| `grpc_pass` | h2c・h2 の上流への `type = "Proxy"` | = gRPC、多重化（[routing.md](routing.md#h2c-http2-over-cleartext-プロキシ)） |
+| WebSocket（`Upgrade` ヘッダ） | 自動 | = HTTP/1.1。HTTP/2・HTTP/3 の上は `enable_connect_protocol = true` で（[protocols.md](protocols.md#http2http3-の上の-websocket拡張-connect)） |
 | `proxy_connect_timeout` | `backend_connect_timeout_secs` | = |
-| `proxy_read_timeout` / `proxy_send_timeout` | TOML のルートには無い | ≈ 全体の I/O のタイムアウト。ルートごとの要求のタイムアウトは予定（F-226） |
-| `proxy_next_upstream` | 閉じていたプールの接続での冪等な要求の 1 回の再送 | ≈ 状態コードによる再試行はまだ無い（F-226） |
+| `proxy_read_timeout` / `proxy_send_timeout` | TOML のルートには無い | ≈ 全体の I/O のタイムアウト。ルートごとの要求のタイムアウトは無い |
+| `proxy_next_upstream` | 閉じていたプールの接続での冪等な要求の 1 回の再送 | ≈ 状態コードによる再試行は無い（メッシュのデータプレーンにはある） |
 | `proxy_buffering on/off` | `[route.buffering] mode` | = `streaming`・`full`・`adaptive`（[compression-cache.md](compression-cache.md)） |
 | `client_max_body_size` | `[route.security] max_request_body_size` | = |
 | `client_header_timeout` | — | ≈ 要求のヘッダはリスナーの読み込みタイムアウトで抑える（ルートの `client_header_timeout_secs` は使われない） |
@@ -106,7 +106,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `ip_hash;` / `hash $cookie_x consistent;` | `algorithm = "ip_hash"` / `"consistent_hash"` + `hash_key` | = |
 | `max_fails=` / `fail_timeout=`（受動的） | `[upstreams.X.outlier_detection]` / `circuit_breaker` | ≈ 能動的な `health_check` もある（nginx は Plus のみ） |
 | `split_clients`（カナリア） | `[route.traffic] split` | = |
-| `proxy_cache` | `[route.cache]` | ≈ メモリだけ（ディスクのキャッシュとルートごとの大きさは B-494）、`stale_while_revalidate`、`stale_if_error`。すべてのクライアントのプロトコルと上流 |
+| `proxy_cache` | `[route.cache]` | ≈ メモリだけ（全ルートで共有する 100 MB の 1 つのキャッシュ。ディスクの設定は効かない）、`stale_while_revalidate`、`stale_if_error`。すべてのクライアントのプロトコルと上流 |
 | `proxy_cache_key` | `include_query`・`key_headers` | ≈ |
 | UNIX ソケットの上流（`unix:/run/app.sock`） | `url = "http://unix:/run/app.sock"` | = |
 
@@ -119,7 +119,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `limit_conn` | `[security] max_concurrent_connections` | ≈ 全体で数える（キーごとではない） |
 | `limit_except GET { deny all; }` | `allowed_methods = ["GET", "HEAD"]` | = |
 | `auth_basic` | — | — 無い。`[route.jwt]` か Proxy-Wasm のフィルタ |
-| `auth_request`（サブリクエスト） | — | — TOML のルートには無い。ext_authz は予定（F-229）。JWT の検証は組み込み（`[route.jwt]`） |
+| `auth_request`（サブリクエスト） | — | — TOML のルートには無い。ext_authz は未対応。JWT の検証は組み込み（`[route.jwt]`） |
 | `add_header Strict-Transport-Security ...` | `add_response_headers` | = |
 | `server_tokens off;` | 既定（`Server` ヘッダを出さない） | = `server_header_enabled` で出す |
 | CORS（`add_header Access-Control-*`） | `[route.traffic.cors]`（preflight と実際の応答） | = |
@@ -465,4 +465,4 @@ veil は起動・読み直しの前にファイル全体を検証します。不
 1. `veil -t -c config.toml` が通るまで直す。
 2. nginx の横の別のポートで veil を起動し、実際の要求の一部を両方へ送る。状態コードと、クライアントが頼っているヘッダを比べる。
 3. ログの集計が期待するアクセスログの形式（`format = "json"` と `fields`）を確かめる。
-4. リスナー（またはロードバランサの宛先）を移し、`/__metrics` を見る（[Grafana のダッシュボード](observability.md)）。
+4. リスナー（またはロードバランサの宛先）を移し、`/__metrics` を見る（[Grafana のダッシュボード](observability.md#grafana-のダッシュボード)）。

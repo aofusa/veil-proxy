@@ -51,9 +51,9 @@ routes first. veil has no separate virtual-host level: write the `host` conditio
 | `weighted_clusters` | `[route.traffic] split` | = |
 | `direct_response` | `type = "Respond"` | = |
 | `redirect` (`https_redirect`, `path_redirect`) | `type = "Redirect"` / `listen_cleartext` with `enable_secure_redirect` | = |
-| `timeout`, `idle_timeout` | — on TOML routes | ≈ global I/O timeouts; per-route timeouts are planned (F-226; the mesh data plane has them) |
-| `retry_policy` | idempotent retry once on a closed pooled connection | ≈ conditional retries are planned (F-226) |
-| `request_mirror_policies` | — | — planned (F-226) |
+| `timeout`, `idle_timeout` | — on TOML routes | ≈ global I/O timeouts; per-route timeouts are not available (the mesh data plane has them) |
+| `retry_policy` | idempotent retry once on a closed pooled connection | ≈ conditional retries are not available (the mesh data plane has them) |
+| `request_mirror_policies` | — | — not available on TOML routes (the mesh data plane has it) |
 | `request_headers_to_add` / `response_headers_to_add` / `*_to_remove` | `add_request_headers` / `add_response_headers` / `remove_*` | = |
 
 ## HTTP filters
@@ -63,14 +63,14 @@ routes first. veil has no separate virtual-host level: write the `host` conditio
 | `router` | built in | = |
 | `cors` | `[route.traffic.cors]` | = preflight answers and the headers of actual responses (`expose_headers`, `allow_credentials`; the upstream's own headers are kept unless `override_upstream`) |
 | `fault` (abort) | `[route.traffic.fault]` | = |
-| `fault` (delay) | — | — planned (F-226) |
+| `fault` (delay) | — | — not available on TOML routes (the mesh data plane has it) |
 | `local_ratelimit` | `rate_limit_requests_per_min` | ≈ per client IP and route |
 | `ratelimit` (global service) | — | — not available |
 | `jwt_authn` | `[route.jwt]` | = local JWKS file or inline; remote JWKS URIs are not fetched |
 | `rbac` | `allowed_ips` / `denied_ips` / `allowed_methods`, `[tls] client_allowed_sans` | ≈ |
-| `ext_authz` | — | — planned (F-229) |
+| `ext_authz` | — | — not supported |
 | `compressor` (gzip, brotli, zstd) | `[route.compression]` | = |
-| `cache` | `[route.cache]` | ≈ every client protocol and upstream; one in-memory cache shared by all routes (per-route storage: B-494) |
+| `cache` | `[route.cache]` | ≈ every client protocol and upstream; one in-memory cache shared by all routes (100 MB; the size and storage are not per route) |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | — on proxy routes | — the API library serves gRPC-Web itself ([library.md](library.md)); on proxy routes translate in the backend |
 | `wasm` | Proxy-Wasm `modules` | = |
