@@ -1,6 +1,6 @@
 # Baseline Filter
 
-要求をフィルタだけで返す Proxy-Wasm フィルタ（F-271）。`type = "Respond"` のルートにモジュールを付ける使い方、
+要求をフィルタだけで返す Proxy-Wasm フィルタ。`type = "Respond"` のルートにモジュールを付ける使い方、
 HTTP/1.1・HTTP/2・HTTP/3 の要求本文のフェーズ、`data_files`、`instance_reuse` の例で、`tests/fixtures/wasm/baseline_filter.wasm`
 として E2E・適合試験でも使う。
 

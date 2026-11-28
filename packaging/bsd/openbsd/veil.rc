@@ -1,6 +1,6 @@
 #!/bin/ksh
 #
-# OpenBSD rc.d サービススクリプト（veil、F-120 Phase 6）
+# OpenBSD rc.d サービススクリプト（veil）
 #
 # インストール:
 #   install -m 0555 veil.rc /etc/rc.d/veil
@@ -12,7 +12,7 @@
 # 注意: veil のアプリ内 pledge/unveil（[security] enable_pledge / enable_unveil）は
 # veil 自身のプロセスを制限する。OpenBSD ネイティブのセキュリティを最大限使うには
 # config.toml で enable_pledge = true / enable_unveil = true を設定すること。
-# TLS は rustls の ring プロバイダで動作する（F-122）。HTTPS 静的配信/プロキシとも
+# TLS は rustls の ring プロバイダで動作する。HTTPS 静的配信/プロキシとも
 # pledge+unveil 有効のまま 200 で動作することを検証済み。
 
 daemon="/usr/local/bin/veil"

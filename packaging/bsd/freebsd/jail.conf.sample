@@ -1,4 +1,4 @@
-# FreeBSD jail 設定サンプル（veil、F-120 Phase 6）
+# FreeBSD jail 設定サンプル（veil）
 #
 # veil を jail 内で稼働させるための最小サンプル。veil はアプリ内 capsicum
 # （[security] enable_capsicum）と併用でき、jail による名前空間隔離 + capsicum に

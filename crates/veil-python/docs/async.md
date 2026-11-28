@@ -42,7 +42,7 @@ Settings (`[api]` in the configuration, or arguments of `run`):
   loop; the worker's queue applies backpressure.
 
 **`async_mode="pool"`** (per route, `@app.get(..., async_mode="pool")`, or for all routes with
-`python_async_mode = "pool"`) keeps the behaviour of veil before 0.10: the coroutine is run to completion on a
+`python_async_mode = "pool"`) runs the coroutine to completion on a
 handler-pool thread with an event loop per thread, so it holds that thread while it waits. Routes with
 `stream_body=True` always run this way (`request.stream()` reads the body synchronously).
 

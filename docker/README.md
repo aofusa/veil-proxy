@@ -2,23 +2,22 @@
 
 Dockerイメージのビルドとコンテナの実行
 
-## 公開イメージ（F-237）
+## 公開イメージ
 
 タグ `vX.Y.Z` の push で `ghcr.io/aofusa/veil` に公開する（`.github/workflows/release.yml`、手順は
 [packaging/README.md](../packaging/README.md) の「公開」）。`linux/amd64`・`linux/arm64` のマルチアーキ。
 
 | タグ | 中身 |
 |---|---|
-| `latest`・`musl`・`musl-vX.Y.Z` | musl 版（`Dockerfile.musl`、scratch） |
-| `glibc`・`glibc-vX.Y.Z` | glibc 版（`Dockerfile.glibc`、Wolfi の `cgr.dev/chainguard/glibc-dynamic`。v0.8.3 までは distroless。B-158） |
+| `latest`・`vX.Y.Z`・`musl`・`musl-vX.Y.Z` | musl 版（`Dockerfile.musl`、scratch。`vX.Y.Z` は `musl-vX.Y.Z` と同じイメージ） |
+| `glibc`・`glibc-vX.Y.Z` | glibc 版（`Dockerfile.glibc`、Wolfi の `cgr.dev/chainguard/glibc-dynamic`） |
 
 どちらも `/veil` は `full-container`（epoll の readiness reactor）の 1 本だけ。Docker の既定の seccomp・Kubernetes の
-`RuntimeDefault` は io_uring を拒否するので、そのまま動く epoll 版を公開する（v0.8.2 から。v0.8.0・v0.8.1 のイメージは
-`/veil` = `full`（io_uring）と、io_uring を作れないときに切り替える `/veil.epoll` = `full-container` の 2 本）。
+`RuntimeDefault` は io_uring を拒否するので、そのまま動く epoll 版を公開する。
 
 何もマウントしなければ、内蔵の設定（`packaging/container/config.toml`）で `/var/www` の内蔵のページ
 （`packaging/defaults/www/`。`/` と `/quickstart.html`）を 8080 番（平文の HTTP/1.1・h2c）で配り、アクセスログを標準出力に出す
-（v0.8.3 から。F-246）。使い方は [docs/guide/container.md](../docs/guide/container.md)（[日本語](../docs/guide/ja/container.md)）。
+。使い方は [docs/guide/container.md](../docs/guide/container.md)（[日本語](../docs/guide/ja/container.md)）。
 ghcr.io のページの説明は `packaging/container/description.txt`（index の注釈。512 文字まで）。
 
 ```sh
@@ -54,7 +53,7 @@ docker build -f Dockerfile.glibc -t "veil:glibc" --build-arg CARGO_FEATURES='ful
 docker build -f Dockerfile.musl -t "veil:musl" --build-arg CARGO_FEATURES='full' ..
 ```
 
-### `AWS_LC_SYS_NO_PREFIX` について（B-47）
+### `AWS_LC_SYS_NO_PREFIX` について
 
 `http3` / `full` ビルドで `aws-lc-sys` と `quiche` のシンボルをどう扱うかは
 **`.cargo/config.toml` の `[env]`（ターゲット接尾辞付き変数）が唯一の設定箇所**である。
@@ -69,24 +68,24 @@ Dockerfile 側で `ENV AWS_LC_SYS_NO_PREFIX=...` を設定してはならない�
 cargo には**ターゲット別の環境変数設定が存在しない**（`[target.<triple>.env]` は
 黙って無視される）ため、`aws-lc-sys` が優先して読む
 `AWS_LC_SYS_NO_PREFIX_<triple_with_underscores>` をグローバル `[env]` に列挙している。
-詳細は [`docs/backlog/bugs/B-47-...`](../docs/backlog/bugs/B-47-awslc-no-prefix-not-applied-cross-build.md) を参照。
+ターゲット別の値は `.cargo/config.toml` の `[env]` 1 箇所だけで決める。
 
 ### 非 Linux 向けクロスビルド（macOS / Windows）
 
 `Dockerfile.glibc` と同じ **cacher（依存だけ先にビルド）→ builder（実ソース）** の
 2 段構成にしてあるため、ソースだけを変更した再ビルドでは `aws-lc-sys` /
 `boring-sys`（quiche 内蔵 BoringSSL）の重い C ビルドがレイヤキャッシュから再利用される。
-cacher 段も builder 段と同じ `--profile dist` でビルドする（全 Dockerfile 共通。F-184。
-以前は cacher 段だけ `--release` で、出力先が別のため builder 段で依存を全部ビルドし直していた）。
+cacher 段も builder 段と同じ `--profile dist` でビルドする（全 Dockerfile 共通。
+出力先が揃うので、builder 段で依存を再ビルドしない）。
 
 | Dockerfile | ターゲット | ベースイメージ | 既定の `CARGO_FEATURES` |
 |---|---|---|---|
-| `Dockerfile.macos` | `universal2-apple-darwin`（x86_64 + aarch64 fat） | `messense/cargo-zigbuild` | `full-macos`（システムアロケータ。F-184） |
-| `Dockerfile.windows` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `messense/cargo-xwin` | `full-windows`（mimalloc。F-184） |
+| `Dockerfile.macos` | `universal2-apple-darwin`（x86_64 + aarch64 fat） | `messense/cargo-zigbuild` | `full-macos`（システムアロケータ） |
+| `Dockerfile.windows` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `messense/cargo-xwin` | `full-windows`（mimalloc） |
 
 ベースイメージはタグを固定していない。cargo-zigbuild 0.23.4（zig 0.16）で quiche の cdylib の
 リンクが失敗するようになったため、vendoring 版 quiche は rlib だけをビルドする
-（`third_party/quiche/README.veil.md`。F-184）。
+（`third_party/quiche/README.veil.md`）。
 
 いずれもランタイムステージを持たない（生成物を Linux コンテナで実行できないため）。
 最終ステージ `artifact` は scratch にバイナリだけを置くので、`--output type=local` で
@@ -103,7 +102,7 @@ docker build -f Dockerfile.windows --target artifact \
 通常は `packaging/scripts/build-cross.sh --target {macos|windows}` から
 呼び出す（tar.gz / zip 化まで行う）。
 
-**FreeBSD 向けの `Dockerfile.freebsd` は B-49（未解決）により削除した**: aws-lc-sys の
+**FreeBSD 向けの `Dockerfile.freebsd` は無い**: aws-lc-sys の
 s2n-bignum アセンブリが FreeBSD クロス構成で 1 つも組み立てられずリンクエラーになる
 経路を残しておくと誤用を招くため撤去した。`build-cross.sh --target freebsd` を
 実行すると案内を出して終了する。`aarch64-unknown-freebsd` はそもそも
@@ -112,7 +111,7 @@ Rust Tier 3（prebuilt std 無し）で Docker では扱えない。**FreeBSD �
 <arch> build` → `fetch` → `packaging/scripts/build-bsd.sh`）。
 OpenBSD も同様に `tools/qemu/bsd-vm.sh openbsd {x86_64,aarch64}` を使う。
 
-### aarch64-unknown-linux クロスビルド（F-120 Phase 3）
+### aarch64-unknown-linux クロスビルド
 
 x86_64 ホスト上で aarch64-unknown-linux-{gnu,musl} バイナリをクロスビルドする。
 `Dockerfile.glibc.aarch64` は `messense/cargo-zigbuild`（zig cc 経由のクロスリンク）、
@@ -138,8 +137,8 @@ x86_64 ホスト上での実行には QEMU user-mode エミュレーション（
 > syscall（425 io_uring_setup / 426 io_uring_enter / 427 io_uring_register）を
 > 実装しておらず ENOSYS を返す。そのためデフォルト（io_uring バックエンド）ビルドは
 > QEMU 上で起動はするもののワーカーが ring 初期化に失敗して要求を処理できない。
-> **QEMU で動作させる場合は `--build-arg CARGO_FEATURES='full,epoll'`（F-120 Phase 2 の
-> epoll バックエンド）でビルドすること**（seccomp の扱いは次の注意も参照）。
+> **QEMU で動作させる場合は `--build-arg CARGO_FEATURES='full,epoll'`（epoll
+> バックエンド）でビルドすること**（seccomp の扱いは次の注意も参照）。
 > 実 aarch64 ハードウェアではデフォルト（io_uring）ビルドをそのまま使える。
 
 ```sh
@@ -189,22 +188,20 @@ seccomp は Docker デフォルトプロファイルを使う。上記のとお�
 ./tests/e2e_setup.sh test container glibc-aarch64
 ```
 
-QEMU user-mode エミュレーション実測（F-120 Phase 3、4 コア x86_64 ホスト）:
-フル E2E は約 90 秒で完走し **530/531 通過**。唯一 `test_concurrent_connection_stress`
+QEMU user-mode エミュレーションでは、フル E2E のうち `test_concurrent_connection_stress`
 （200 並行 TLS 接続、クライアント側 5s タイムアウト）はエミュレーションのスループット
-不足で恒常的に失敗するため、QEMU 検証の合格基準からは除外する（ネイティブ x86_64 の
-epoll ビルドでは同テストを含む 531/531 全通過を確認済み。実 aarch64 ハードウェアでの
-確認を推奨）。また QEMU 実行では `-p` ポート公開との組み合わせで応答しない事例があり、
+不足で恒常的に失敗する（ほかは通る）。このテストは QEMU 検証の合格基準から除外する（ネイティブ x86_64 の
+epoll ビルドでは通る。実 aarch64 ハードウェアでの確認を推奨）。また QEMU 実行では `-p` ポート公開との組み合わせで応答しない事例があり、
 E2E コンテナモードと同じ `--network host` での実行を推奨する。
 
 io_uringはdockerではデフォルトで禁止されている。そのため [seccomp許可リスト](./assets/security/seccomp.json) を作成しコンテナ実行時に `--security-opt seccomp=<seccomp.json>` で許可する必要がある
 
-> 許可リストには io_uring 系に加え、HTTP/3 データグラムバッチング（F-115）が使う
+> 許可リストには io_uring 系に加え、HTTP/3 データグラムバッチングが使う
 > `recvmmsg` / `sendmmsg` も含まれる。独自の seccomp プロファイルを使う場合はこれらを
 > 許可しないと HTTP/3 の送受信が EPERM で全滅する（defaultAction=ERRNO のため無音で失敗する）
 > ので注意。
 
-`--features epoll`（reactor バックエンド、F-120 Phase 2）でビルドしたイメージには io_uring
+`--features epoll`（reactor バックエンド）でビルドしたイメージには io_uring
 系 3 syscall を含まない [seccomp-epoll.json](./assets/security/seccomp-epoll.json) を使う
 （`--security-opt seccomp=./assets/security/seccomp-epoll.json`）。
 
@@ -244,7 +241,7 @@ docker kill --signal=SIGHUP veil-container
 docker logs --tail -f veil-container
 ```
 
-### 設定の上書きと証明書の受け渡し（F-179 / F-180）
+### 設定の上書きと証明書の受け渡し
 
 - 設定値は環境変数 `VEIL_OVERRIDE_<n>`（`--override` と同じ書式、`<n>` の昇順に適用）で上書きできる。
   優先順位は config.toml < 環境変数 < コマンドラインの `-o`。

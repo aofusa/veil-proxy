@@ -1,4 +1,4 @@
-# Veil コンテナ用設定（Docker secrets / Kubernetes Secret で証明書・秘密鍵を受け取る例、F-180）
+# Veil コンテナ用設定（Docker secrets / Kubernetes Secret で証明書・秘密鍵を受け取る例）
 #
 # 証明書と秘密鍵はイメージに焼き込まず、実行時にファイルとしてマウントする:
 #   - Docker secrets          : /run/secrets/<name>（compose.secrets.yaml 参照）

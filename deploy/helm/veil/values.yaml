@@ -1,4 +1,4 @@
-# Default values for the veil chart (F-254). `helm install veil oci://ghcr.io/aofusa/charts/veil` with these
+# Default values for the veil chart. `helm install veil oci://ghcr.io/aofusa/charts/veil` with these
 # values serves the page built into the image on port 8080:
 #   kubectl port-forward svc/veil 8080:8080 && curl http://127.0.0.1:8080/
 

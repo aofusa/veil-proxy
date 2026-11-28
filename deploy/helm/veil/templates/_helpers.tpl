@@ -43,7 +43,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
-The default configuration (F-254): the same as the container image's default (packaging/defaults), adapted to a
+The default configuration: the same as the container image's default (packaging/defaults), adapted to a
 pod that runs as non-root from the start (no privilege dropping) with a read-only root filesystem.
 */}}
 {{- define "veil.defaultConfig" -}}

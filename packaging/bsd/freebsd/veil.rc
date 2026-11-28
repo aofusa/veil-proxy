@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# FreeBSD rc.d サービススクリプト（veil、F-120 Phase 6）
+# FreeBSD rc.d サービススクリプト（veil）
 #
 # インストール:
 #   install -m 0555 veil.rc /usr/local/etc/rc.d/veil

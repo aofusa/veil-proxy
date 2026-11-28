@@ -149,7 +149,7 @@ Extract \`veil-src-$VER.tar.gz\` and depend on it by path (or use the git reposi
 [dependencies]
 veil = { path = "veil-$VER", default-features = false, features = ["full", "api"] }
 
-# Recommended for HTTP/3 performance (veil's vendored quiche, F-172)
+# Recommended for HTTP/3 performance (veil's vendored quiche)
 [patch.crates-io]
 quiche = { path = "veil-$VER/third_party/quiche" }
 \`\`\`

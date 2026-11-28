@@ -1,4 +1,4 @@
-# F-256: veil + Prometheus + Grafana + a small load, with the example dashboard provisioned.
+# veil + Prometheus + Grafana + a small load, with the example dashboard provisioned.
 #
 #   cp .env.example .env   # and set GRAFANA_ADMIN_PASSWORD
 #   docker compose up -d

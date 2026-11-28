@@ -1,4 +1,4 @@
-# BSD ports for veil (F-253)
+# BSD ports for veil
 
 Templates of the port of veil for **FreeBSD ports** (`www/veil`), **OpenBSD ports** (`www/veil`) and **NetBSD
 pkgsrc** (`www/veil`). Until they are in the official trees, use the generated port directories attached to each

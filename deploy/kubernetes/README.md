@@ -1,4 +1,4 @@
-# veil を Kubernetes のサイドカーとして動かす（F-196）
+# veil を Kubernetes のサイドカーとして動かす
 
 アプリのコンテナ（例: `traefik/whoami` を 127.0.0.1:9000）と同じ Pod に veil を置き、Service の入口にする構成。
 Istio・Linkerd のメッシュ内でもそのまま動く（メッシュのプロキシが Pod 間を mTLS で暗号化し、veil は Pod 内の
@@ -16,15 +16,15 @@ client Pod ──(mesh mTLS)──▶ [istio-proxy / linkerd-proxy] ─▶ veil 
 | `overlays/istio` | `istio-injection=enabled` の名前空間 + `PeerAuthentication` STRICT（`veil-istio`） |
 | `overlays/linkerd` | `linkerd.io/inject: enabled` の名前空間（`veil-linkerd`） |
 
-各 overlay は `VEIL_OVERRIDE_3='vds.enabled = true'`（F-179）で VDS（F-04）を有効にする。veil は制御プレーン
-（`tools/vds/server`）を gRPC の双方向ストリームで購読する（F-199）。
+各 overlay は `VEIL_OVERRIDE_3='vds.enabled = true'` で VDS を有効にする。veil は制御プレーン
+（`tools/vds/server`）を gRPC の双方向ストリームで購読する。
 
 ## 前提として作るもの（リポジトリに置かない）
 
 ```bash
 NS=veil-istio
 kubectl apply -f overlays/istio/namespace.yaml
-kubectl -n $NS create secret tls veil-tls --cert=tls.crt --key=tls.key          # veil の TLS（F-180）
+kubectl -n $NS create secret tls veil-tls --cert=tls.crt --key=tls.key          # veil の TLS
 kubectl -n $NS create secret generic veil-vds-token --from-literal=token=$(openssl rand -hex 16)
 kubectl apply -k overlays/istio
 ```
@@ -35,12 +35,12 @@ glibc 版を使う場合は `docker/Dockerfile.glibc` でビルドし、イメ�
 
 ## 運用のポイント
 
-- 設定は ConfigMap（`config.toml`）。環境ごとの差分は `VEIL_OVERRIDE_<n>` で入れる（F-179）。
+- 設定は ConfigMap（`config.toml`）。環境ごとの差分は `VEIL_OVERRIDE_<n>` で入れる。
 - 証明書は Secret をディレクトリでマウントする（`subPath` は更新が届かない）。`[tls] auto_reload = true` で
-  Secret の更新（`..data` の付け替え）に追従する（F-180）。
-- ルートは VDS で配信できる（`veil-vds-snapshot` ConfigMap を更新すると数十秒で反映、F-04）。
+  Secret の更新（`..data` の付け替え）に追従する。
+- ルートは VDS で配信できる（`veil-vds-snapshot` ConfigMap を更新すると数十秒で反映）。
 - `terminationGracePeriodSeconds` 内に graceful shutdown する（SIGTERM で新規受付を止め、アイドルな接続は
-  すぐ閉じる。F-187）。
+  すぐ閉じる）。
 - ルートファイルシステムは読み取り専用・非 root（65532）・全 capability を落としても動く。
 
 ## 試験

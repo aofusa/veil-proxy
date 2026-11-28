@@ -1,5 +1,5 @@
 # VDS の参照制御プレーン（tools/vds/server、gRPC + REST。イメージは docker/Dockerfile.vds-server）。
-# スナップショットは ConfigMap（veil-vds-snapshot）。veil は gRPC の双方向ストリームで購読する（F-199）。
+# スナップショットは ConfigMap（veil-vds-snapshot）。veil は gRPC の双方向ストリームで購読する。
 apiVersion: apps/v1
 kind: Deployment
 metadata:

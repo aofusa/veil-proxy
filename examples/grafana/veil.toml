@@ -1,4 +1,4 @@
-# veil for the Grafana example (F-256): a page, a load-balanced proxy with health checks, a circuit breaker and
+# veil for the Grafana example: a page, a load-balanced proxy with health checks, a circuit breaker and
 # a cache, and metrics on /__metrics. One of the two upstream servers does not exist, so the upstream panels move.
 [server]
 listen_cleartext = "0.0.0.0:8080"

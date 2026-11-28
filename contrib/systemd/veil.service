@@ -16,7 +16,7 @@
 #   sudo systemctl enable veil
 #   sudo systemctl start veil
 #
-# 設定ファイル: /etc/veil/config.toml（veil の既定のパス。F-251）。0.8.x 以前の /var/etc/veil を使い続ける場合は
+# 設定ファイル: /etc/veil/config.toml（veil の既定のパス）。0.8.x 以前の /var/etc/veil を使い続ける場合は
 # パッケージが /etc/default/veil（deb）・/etc/sysconfig/veil（rpm）に VEIL_CONFIG を書く。
 #
 # ============================================
