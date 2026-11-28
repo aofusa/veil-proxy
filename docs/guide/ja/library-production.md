@@ -115,7 +115,7 @@ secure_redirect = true               # https のリスナーへ 301
 
 `/openapi.json` と `/docs` は全ルートと引数を説明します。公開の API では無効にし（`[api] openapi_enabled = false`、
 Python は `veil.run(openapi=False)`）、役に立つ場所だけで有効にします（例: ステージングで
-`VEIL_OVERRIDE_1='api.openapi_enabled = true'`）。Swagger UI のページはブラウザで unpkg.com からスクリプトを読みます。
+`VEIL_OVERRIDE_1='api.openapi_enabled = true'`）。Swagger UI のページは、既定（`openapi_docs_ui = "embedded"`）では同梱のファイルを配り、外へ通信しません。`"cdn"` にすると、ブラウザが `openapi_docs_cdn_url`（既定は jsDelivr）から `swagger-ui-dist` を読みます。`openapi-ui-embedded` の無いビルドは既定が `"cdn"` です。
 
 ## 圧縮
 

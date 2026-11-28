@@ -9,11 +9,11 @@ VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供
 ### 特徴
 
 - **Proxy-Wasm v0.2.1準拠**: Nginx/Envoyと100%互換
-- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。`.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動する。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読まない。新しいキャッシュを書いたら前の中身のキャッシュは消す。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックする。以前の名前 `<モジュール>.wasm.cwasm` はもう読まず、消しもしない（設定で指定していなければ消してよい）。明示的な `.cwasm` パス指定も可。
+- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。`.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動する。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読まない。新しいキャッシュを書いたら前の中身のキャッシュは消す。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックする。以前の名前 `<モジュール>.wasm.cwasm` と `<モジュール>.wasm.pulley.cwasm` はもう読まず、消しもしない（設定で指定していなければ消してよい）。明示的な `.cwasm` パス指定も可。
 - **Pooling Allocator**: 高速なインスタンス化
 - **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごと。`yield_interval_us`。`metering = "clock"` では最初の yield は始めてから約 10ms 以内）で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせない。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測る（`[wasm] metering = "clock"`。ゲストのコードに命令ごとの計量を入れない）
 - **Capability制限**: モジュールごとの細かい権限制御（デフォルト全て無効）
-- **Pulley インタープリタ選択**（`[wasm] interpreter = true`、F-135）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しない。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向け。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避ける。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われる**（B-52/B-55。`interpreter = false` を明示指定すると起動時に警告ログが出るが無視される）
+- **Pulley インタープリタ選択**（`[wasm] interpreter = true`、F-135）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しない。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向け。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避ける。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われる**（B-52/B-55）。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません
 - **HTTP/3 が HTTP/1.1・HTTP/2 と同等のライフサイクルに対応**（F-132）: HTTP/3 経路でも `on_log` がすべての離脱点（`LocalResponse` による早期 return を含む）から確実に呼ばれるようになり、`Backend::File`（静的配信）ルートにも `on_response_headers` フィルタが適用される。`Backend::Proxy` ルートではリクエスト/レスポンスボディフィルタ（`on_request_body`/`on_response_body`）も動作する（HTTP/3 は WASM 適用時に本文全体を既にバッファしているため `end_of_stream=true` の1回呼びで実装）。レスポンス本文を書き換えた場合は `content-length` を新しい長さへ更新し、nghttp3 の `H3_MESSAGE_ERROR`（本文長不一致・重複)を回避する。
 - **gRPC トレイラーフィルタ**（F-133・F-313）: HTTP/2 と HTTP/3 のどちらでも `on_request_trailers`/`on_response_trailers` が実行され、HTTP/2 の上流（h2c・TLS 上の h2）の応答のトレイラーの `grpc-status`/`grpc-message` を書き換えたり、クライアント送信のリクエストトレイラーを見て `LocalResponse` でリクエストを拒否できる。リクエストトレイラーは観測のみ（バックエンドへの転送機構は無い）。レスポンストレイラーの `Pause`/`LocalResponse` はどちらのプロトコルでも適用せず（HTTP/2 は HEADERS/DATA が送出済み）、元のトレイラーをそのまま通して警告ログを出す。
 - **L4 network filter（Proxy-Wasm `StreamContext` ABI）**（F-133）: `[[l4]]` TCP リスナーに `wasm_modules = ["name"]` を指定すると、生バイト列を検査・書き換えできる（`proxy_on_new_connection`、`proxy_on_downstream_data`、`proxy_on_upstream_data`、`proxy_on_downstream_connection_close`、`proxy_on_upstream_connection_close`）。データは `BufferType::DownstreamData`/`UpstreamData`（値 `2`/`3`）として `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes` 経由でアクセスし、`proxy_close_stream` で接続をクローズできる。**未設定時はコスト増なし**: `wasm_modules` が空（既定）なら従来どおり `splice`/ゼロコピー経路のまま `is_empty()` 判定 1 つだけが追加コスト。モジュールを設定すると（接続確立時に1回だけ）`splice` を使わないユーザー空間バッファ経由の転送へ切り替わる（WASM にデータを見せる必要があるため）。
@@ -31,7 +31,7 @@ cargo build --release --features wasm
 enabled = true
 
 # Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する（F-135）。
-# デフォルト: false。OpenBSD では常に true 相当（B-52、この設定値は無視される）。
+# デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く。
 # interpreter = false
 
 # CPU の量と yield の間隔の測り方: "clock"（wasmtime のエポックとスレッドの CPU 時間）か
@@ -257,19 +257,26 @@ allowed_properties = ["plugin_data.*"]
 （`get_property(["plugin_data", "dataset"])`）。要求ごとのディスクの読み取りは無い。ファイルが無ければ設定のエラー。
 他のプロパティと同じく、モジュールの `allowed_properties` に含めたときだけ読める（`"plugin_data.*"` か `"plugin_data.dataset"`）。
 
+### ランタイム設定
+
+次のキーは `[wasm.defaults]` ではなく `[wasm]` に直接書きます。
+
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `interpreter` | Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する（F-135）。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く | false |
+| `metering` | `max_execution_time_ms` と `yield_interval_us` の測り方。`clock`: フィルタが走っている間はスレッドが 10ms ごとに wasmtime のエポックを進め、コールバックが 5ms を超えて走り続けている間は `yield_interval_us` ごと、しばらくフィルタが走っていなければ 100ms ごとに進める（どの周期も `max_execution_time_ms` の 4 分の 1 まで）。走っているコールバックが関数の入口とループの戻りでそれを見て、前に見たときからそのスレッドが使った CPU 時間を足す。混んだ機械で他のスレッドに CPU を取られていた時間・ページフォールトでディスクを待った時間は数えない（スレッドの CPU 時間を細かく読めない Windows は、見るまでの実時間を 1 回につき 10ms まで数える）。スレッドが起きるたびにワーカーの CPU を 1 つ奪うので、`yield_interval_us` の周期で回すのは長く走るコールバックがいる間だけにしている（要求が流れている間ずっと 1ms ごとに起こすと、veil の計測で epoll のバックエンドの Wasm の 1 要求の CPU が約 15% 多かった）。`fuel`: wasmtime の fuel でゲストの命令を数える。ゲストのコードが遅くなり（veil の計測で Wasm の 1 要求の CPU が 3〜14% 多い）、`veil_wasm_fuel_consumed_total` はこちらでだけ記録する。既定はネイティブ JIT では `clock`、Pulley インタープリタ（`interpreter = true`。OpenBSD・NetBSD・FreeBSD aarch64 は常に）では `fuel`（ゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていたモジュールが上限を超える）。エンジンの設定なので、`.cwasm` を直接指定するモジュールは同じ方式でコンパイルしたものに限り、変えるとサイドカーのキャッシュを作り直す | `clock`（Pulley では `fuel`） |
+| `grpc_connect_timeout_ms` | `proxy_grpc_call`・`proxy_grpc_stream` で gRPC の上流へ接続する（TCP と TLS）時間の上限。ゲストの `timeout_ms` が長くても接続はこの時間で諦める（到達できない上流で全プラグインの gRPC が止まらないように）。gRPC のスレッドが取り込む前の呼び出し・ストリームのメッセージはそれぞれ 4096 件までで、超えるとホスト関数は `InternalFailure` を返す | 5000 |
+| `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす） | 60000 |
+| `shared_data_max_keys` | 1 モジュールの shared data のキーの数の上限。超える新しいキーの `proxy_set_shared_data` は `InternalFailure` を返す（既存のキーは更新できる） | 100000 |
+
 ### デフォルト設定
 
-`[wasm.defaults]` セクションでは、WASMランタイムのグローバル設定を行えます：
+`[wasm.defaults]` セクションでは、WASMランタイムのグローバル設定を行えます。次のキーは `[wasm.defaults]` に書きます（前の表のキーは `[wasm]` に直接書きます）。
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `max_execution_time_ms` | 1 回のコールバックの CPU の量（ミリ秒）。使ってよい CPU 時間で、他の要求へ譲っていた時間・他のスレッドを待っていた時間は数えない（`metering = "fuel"` では fuel で数え、1ms は約 100 万）。新しいインスタンスの起動時のコールバック（`_start`・`proxy_on_vm_start`・`proxy_on_configure`）は別の枠で、この値の 10 倍 | 100 |
 | `yield_interval_us` | 実行中のコールバックが同じワーカーの他の要求へ制御を返す間隔（マイクロ秒の目安）。既定の `metering = "clock"` では、コールバックが 5ms を超えて走り続けている間にエポックを進めるスレッドの周期でもあり、100µs〜100ms に収める。そこまで長く走るコールバックが無い間はスレッドが 10ms ごとにエポックを進めるので、長く走るコールバックが最初に yield するのは始めてから約 10ms 以内、そのあとは `yield_interval_us` ごと。`"fuel"` では fuel で数える。小さくすると CPU を長く使うフィルタの後ろで待つ他の要求の待ちが短くなるが、どのコールバックも頻繁に止まり、`instance_reuse` のインスタンスが同時に多く開き、要求ごとの費用が増える | 1000 |
-| `interpreter` | Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する（F-135）。OpenBSD では常に `true` 相当（B-52） | false |
-| `metering` | `max_execution_time_ms` と `yield_interval_us` の測り方。`clock`: フィルタが走っている間はスレッドが 10ms ごとに wasmtime のエポックを進め、コールバックが 5ms を超えて走り続けている間は `yield_interval_us` ごと、しばらくフィルタが走っていなければ 100ms ごとに進める（どの周期も `max_execution_time_ms` の 4 分の 1 まで）。走っているコールバックが関数の入口とループの戻りでそれを見て、前に見たときからそのスレッドが使った CPU 時間を足す。混んだ機械で他のスレッドに CPU を取られていた時間・ページフォールトでディスクを待った時間は数えない（スレッドの CPU 時間を細かく読めない Windows は、見るまでの実時間を 1 回につき 10ms まで数える）。スレッドが起きるたびにワーカーの CPU を 1 つ奪うので、`yield_interval_us` の周期で回すのは長く走るコールバックがいる間だけにしている（要求が流れている間ずっと 1ms ごとに起こすと、veil の計測で epoll のバックエンドの Wasm の 1 要求の CPU が約 15% 多かった）。`fuel`: wasmtime の fuel でゲストの命令を数える。ゲストのコードが遅くなり（veil の計測で Wasm の 1 要求の CPU が 3〜14% 多い）、`veil_wasm_fuel_consumed_total` はこちらでだけ記録する。既定はネイティブ JIT では `clock`、Pulley インタープリタ（`interpreter = true`。OpenBSD・NetBSD・FreeBSD aarch64 は常に）では `fuel`（ゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていたモジュールが上限を超える）。エンジンの設定なので、`.cwasm` を直接指定するモジュールは同じ方式でコンパイルしたものに限り、変えるとサイドカーのキャッシュを作り直す | `clock`（Pulley では `fuel`） |
-| `grpc_connect_timeout_ms` | `proxy_grpc_call`・`proxy_grpc_stream` で gRPC の上流へ接続する（TCP と TLS）時間の上限。ゲストの `timeout_ms` が長くても接続はこの時間で諦める（到達できない上流で全プラグインの gRPC が止まらないように）。gRPC のスレッドが取り込む前の呼び出し・ストリームのメッセージはそれぞれ 4096 件までで、超えるとホスト関数は `InternalFailure` を返す | 5000 |
-| `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす） | 60000 |
-| `shared_data_max_keys` | 1 モジュールの shared data のキーの数の上限。超える新しいキーの `proxy_set_shared_data` は `InternalFailure` を返す（既存のキーは更新できる） | 100000 |
 | `failure_policy` | フィルタが失敗したときの扱い。`fail_closed`・`fail_open`・`fail_reload`（[失敗の扱い](#失敗の扱い)）。`[[wasm.modules]]` の `failure_policy` で上書きできる | `fail_closed` |
 
 ### 失敗の扱い

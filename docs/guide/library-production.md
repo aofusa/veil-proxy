@@ -117,8 +117,9 @@ secure_redirect = true               # 301 to the https listener
 
 `/openapi.json` and `/docs` describe every route and its parameters. On a public API turn them off
 (`[api] openapi_enabled = false`, Python `veil.run(openapi=False)`), and turn them on where they are useful, for
-example in staging with `VEIL_OVERRIDE_1='api.openapi_enabled = true'`. The Swagger UI page loads its scripts from
-unpkg.com in the browser.
+example in staging with `VEIL_OVERRIDE_1='api.openapi_enabled = true'`. By default (`openapi_docs_ui = "embedded"`) the Swagger UI page is served from
+files bundled in the binary and makes no outside request; with `"cdn"` the browser loads `swagger-ui-dist` from
+`openapi_docs_cdn_url` (jsDelivr by default). Without the `openapi-ui-embedded` feature the default is `"cdn"`.
 
 ## Compression
 

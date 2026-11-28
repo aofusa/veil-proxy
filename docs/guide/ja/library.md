@@ -810,7 +810,7 @@ veil は GraphQL のライブラリに依存しません。利用者が好きな
 読み、結果を JSON で返します。サブスクリプションは `Response::stream` で Server-Sent Events として送れます。
 
 [`examples/api/rust-graphql`](../../../examples/api/rust-graphql/) が async-graphql でこれを行う例で、コピーして使える
-1 ファイル（`src/graphql.rs`、約 100 行）にまとめています:
+1 ファイル（`src/graphql.rs`）にまとめています:
 
 ```rust
 mod graphql;   // examples/api/rust-graphql/src/graphql.rs をコピー

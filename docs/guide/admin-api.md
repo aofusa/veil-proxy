@@ -13,7 +13,7 @@ The endpoints and the `PURGE` method are answered the same way on HTTP/1.1, HTTP
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/__admin/config` | Dump current config as JSON (secrets masked) |
-| `GET` | `/__admin/stats` | Runtime stats (uptime, circuit breaker state) |
+| `GET` | `/__admin/stats` | Runtime stats (`{"uptime_secs":N}`: seconds since start) |
 | `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts (F-211; `{"enabled":false}` without VDS) |
 | `POST` | `/__admin/reload` | Trigger config hot-reload |
 | `POST` | `/__admin/tls/reload` | Trigger TLS certificate hot-reload |

@@ -855,7 +855,7 @@ handler with `App::route_fn` (`GET` and `POST` on one path). The handler reads t
 `Response::stream`.
 
 [`examples/api/rust-graphql`](../../examples/api/rust-graphql/) does this for async-graphql in one file you can copy
-(`src/graphql.rs`, about 100 lines):
+(`src/graphql.rs`):
 
 ```rust
 mod graphql;   // copied from examples/api/rust-graphql/src/graphql.rs
