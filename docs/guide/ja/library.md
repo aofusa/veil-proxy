@@ -11,7 +11,7 @@ veil はリバースプロキシとして使えるだけでなく、自分のプ
 | フロントエンド | 場所 | 主な用途 |
 |----------------|------|----------|
 | Rust ライブラリ | `veil` クレート（`api` feature 群） | 最速。マクロ・OpenAPI・tower・gRPC・任意の GraphQL ライブラリ |
-| C API | [`crates/veil-capi`](../../../crates/veil-capi/README.md)（`libveil.so` / `libveil.a`、`veil.h`） | C・C++ など C FFI を持つ言語 |
+| C API | [`crates/veil-capi`](../../../crates/veil-capi/README.ja.md)（`libveil.so` / `libveil.a`、`veil.h`） | C・C++ など C FFI を持つ言語 |
 | Python | [`crates/veil-python`](../../../crates/veil-python/README.md)（wheel、`import veil`） | FastAPI 風のデコレータ |
 
 Rust では、別のクレート [`veil-proxy-kit`](library-kit.md) が Cookie・リダイレクト・静的ファイル・CORS・認証（JWT）・セッション・
@@ -55,7 +55,7 @@ GraphQL・依存性注入・バックグラウンドタスクを足します。
   他の接続を止めることはありません。
 - **リリースバイナリにライブラリのコードは入りません。** `handler`・`macro`・`openapi`・`tokio-compat`・
   `tokio-compat-bridge`・`l4-handler`・`grpc-handler`・`api-core`・`api` の各 feature は `default` にも `full*` にも含まれません。`cargo build --features full` で作るプロキシは
-  従来とまったく同じです。
+  ライブラリのコードを含みません。
 - プロキシで使えるものはそのまま使えます。`[server]`・`[tls]`・`[security]`・`[logging]`・`[prometheus]` などのセクション、
   SIGHUP リロード、graceful shutdown（SIGINT/SIGTERM または `veil::shutdown()`）です。
 
@@ -104,7 +104,7 @@ serde_json = "1"
 - quiche は `aws-lc-sys` の Rust のバインディング経由で呼ぶので、`aws-lc-sys` のシンボルの接頭辞の有無にかかわらずビルドできます。
 - `aws-lc-sys` のビルドには C コンパイラ・CMake・libclang（bindgen）が要ります。
 
-複数ストリームの STREAM フレームを 1 パケットへ詰める vendoring 版 quiche（F-172）は通常の依存（`veil-proxy-quiche`）なので、
+複数ストリームの STREAM フレームを 1 パケットへ詰める vendoring 版 quiche は通常の依存（`veil-proxy-quiche`）なので、
 `[patch]` は要りません。
 
 平文 HTTP の API だけなら `default-features = false` と `features = ["api"]` で足ります（TLS・HTTP/3 なし）。
@@ -260,7 +260,7 @@ let config = Config::load()?            // または Config::new()（既定設�
 | `python_event_loops` | `1` | Python: `async def` のハンドラと WebSocket を動かす常駐のイベントループの数 |
 | `python_event_loop` | `"auto"` | Python: `"auto"`（uvloop が入っていれば使う）・`"asyncio"`・`"uvloop"` |
 | `python_event_loop_queue` | `65536` | Python: 1 つのループで待てる呼び出しの数（一杯なら 503） |
-| `python_async_mode` | `"loop"` | Python: `async def` の実行先。`"loop"`（常駐のループ）か `"pool"`（0.10 より前と同じ） |
+| `python_async_mode` | `"loop"` | Python: `async def` の実行先。`"loop"`（常駐のループ）か `"pool"`（ハンドラ用プールのスレッドごとにイベントループ） |
 | `multipart_max_parts` | `100` | `multipart/form-data` の本文のパート数の上限（超えたら 413） |
 | `multipart_max_field_size` | `1048576` | ファイルでないパートの大きさの上限 |
 | `multipart_max_file_size` | `0` | ファイルのパートの大きさの上限（`0` = `max_body_size`） |
@@ -352,7 +352,7 @@ HTTP/3 も同様（打ち切りはストリームのリセット）です。す�
 届いた順に要求本文を受け取りたいルートは `streaming = true`（`#[veil::route(..., streaming = true)]` または
 `App::route_fn_streaming`）にして、`req.take_body_stream()`（`Stream<Item = Bytes>`）で読みます。HTTP/2・HTTP/3 では
 ヘッダが届いた時点でハンドラが動き、要求と応答が同時に流れます（全二重）。HTTP/1.1 でもヘッダが届いた時点でハンドラが動き、
-本文は届いた順に渡します（`Content-Length` でも chunked でも。chunked は読みながら枠を解き、読み取りごとに 1 断片。F-315）が、
+本文は届いた順に渡します（`Content-Length` でも chunked でも。chunked は読みながら枠を解き、読み取りごとに 1 断片）が、
 応答は要求本文を読み終えてから書きます。ストリーミング受信のルートにはどのプロトコルでも `max_body_size` が掛からないので、
 読みながら制限してください。chunked の枠が壊れていたら、途中で切れた終わり（`is_aborted`）になります。
 どちらの向きも tower の層をそのまま通ります。
@@ -415,7 +415,7 @@ async fn echo(req: Request) -> Response {
 - `tokio-compat` では `up.into_tokio_io()` が `veil::tokio::io::{AsyncRead, AsyncWrite}` を実装したものを返し、tokio 前提の
   プロトコル実装を載せられます（同じワーカーのタスクを経由するので 1 回余分に写します）。HTTP/1.1 のアップグレードでも、
   HTTP/2・HTTP/3 の拡張 CONNECT のストリームでも同じに動きます。ストリームでは `shutdown` がストリームの終わり（END_STREAM・FIN）
-  です（F-316）。
+  です。
 - C: `veil_response_upgrade(resp, "x-echo", &callbacks, ud)`。L4 の TCP と同じコールバック（`on_connect` / `on_data` /
   `on_close`、`veil_l4_write`）で受けます。Rust でも `Upgraded::serve_blocking`（`l4-handler`）で同じ形にできます。
 
@@ -653,7 +653,7 @@ Swagger UI は既定で **同梱** です。ライブラリは `swagger-ui-dist`
 `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
 font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'` を付けます
 （インラインのスクリプトは無く、初期化も同じオリジンのファイル）。オンラインの検証器のバッジは止めています。
-`openapi_docs_ui = "cdn"` で以前の CDN のページ（同梱と同じ版に固定）、`"off"` で JSON だけになります。プロキシ本体の
+`openapi_docs_ui = "cdn"` で CDN から読み込むページ（同梱と同じ版に固定）、`"off"` で JSON だけになります。プロキシ本体の
 バイナリ（`full` など `full*`）にはこれらの資産は入りません。
 
 ## 共有状態
@@ -749,7 +749,7 @@ veil のランタイム（current-thread または multi-thread）を起動し�
   `lookup_host`）、`sync`（mpsc・oneshot・watch・broadcast・`Mutex`・`RwLock`・`Semaphore`・`Notify`・`Barrier`・
   `OnceCell`・`SetOnce`）、`signal`、`fs`、`select!`/`join!`/`try_join!`/`pin!`、`runtime::{Runtime, Builder, Handle}`。
 - 非対応: `process`、ランタイムのメトリクス、タスクダンプ・トレースのフック、io_uring を使う `fs`、Windows の名前付きパイプ。
-  **Windows**（F-204）の `net` は TCP・UDP・`lookup_host`（Unix ドメインソケットと `AsyncFd` は tokio と同じく unix だけ。
+  **Windows** の `net` は TCP・UDP・`lookup_host`（Unix ドメインソケットと `AsyncFd` は tokio と同じく unix だけ。
   `net::windows::named_pipe` は参照するクレートがビルドできるように型だけあり、パイプは開けません）、`signal` は `ctrl_c` と
   `signal::windows::{ctrl_c, ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown}`（`SetConsoleCtrlHandler`。受け手のいない
   イベントは次のハンドラ、たとえば veil 本体の Ctrl-C での停止へ回します）。
@@ -776,7 +776,7 @@ tokio 自身のテスト（tokio 1.53.2 の `tokio/tests/*.rs`）をシムに対
 `task` の残りの失敗は、タスク API を通じて tokio のランタイム内部を確かめるもの（`Handle` をまたぐタスク ID、
 `JoinSet` が伝える panic、ランタイム外から動かす `LocalSet` など）が中心です。`io` の未達は `AsyncFd` の
 `Interest::ERROR`/`PRIORITY` の準備待ちと、ランタイムを drop した時点で待っていた Future の起床です。ファイルごとの結果は
-スクリプトを実行すると `docs/artifacts/tokio_compat_results.md` に出力されます。
+スクリプトが `--out` で指定したパスに書き出します。
 
 実ライブラリは `tools/tokio-compat/ecosystem` で確認しています（Linux の io_uring と epoll、macOS・FreeBSD・OpenBSD・NetBSD の
 kqueue のリアクタ。[対応プラットフォーム](#対応プラットフォーム)）: hyper のサーバ（HTTP/1.1 + h2c）と
@@ -826,9 +826,6 @@ graphql::graphql(App::new(), "/graphql", schema).run()?;
 
 [`veil-proxy-kit`](library-kit.md#graphql) のクレートには同じ橋渡しが `veil_kit::graphql::mount` としてあり、WebSocket
 （`graphql-transport-ws`・`graphql-ws`）のサブスクリプションも使えます。
-
-> v0.7 までは `graphql` feature が `App::graphql(path, schema)` を提供していました。API ライブラリが async-graphql を
-> 引き込まないように廃止しました（F-207）。同じ動作はサンプルの `src/graphql.rs` をコピーすれば得られます。
 
 ## gRPC
 
@@ -918,9 +915,8 @@ App::new()
 `veil::api::grpc::BytesCodec` は符号化されたメッセージを `Bytes` のまま渡します（`Request<Bytes>`・`Response<Bytes>`）。
 自分で復号する場合や、そのまま転送する場合に使います。
 
-> v0.7 までは codec を取らず prost のメッセージだけを受け、`veil::api::grpc::prost` で prost を再エクスポートしていました。
-> F-208 以降、`veil-build` の生成コードは自分で `ProstCodec` を登録します（再ビルドするだけで移行できます）。手で登録している
-> コードは上のように codec の引数を足し、`prost` に直接依存してください。
+> `veil-build` の生成コードは自分で `ProstCodec` を登録します。手で登録しているコードは上のように codec の引数を足し、
+> `prost` に直接依存してください。
 
 ### 型と挙動
 
@@ -968,7 +964,7 @@ OpenAPI は REST の記述なので、呼び出し方ではなくメソッドと
 ## L4（TCP/UDP）ハンドラ
 
 `l4-handler` が必要です。`handler` キーを持つ `[[l4]]` リスナーは上流へ転送せず、TCP 接続（または UDP データグラム）を Rust 関数へ渡します。
-`handler` の無いリスナーは従来の `splice(2)` 転送経路のままです。[L4 プロキシ](l4-proxy.md#ネイティブハンドラ)も参照してください。
+`handler` の無いリスナーは `splice(2)` による通常の転送経路のままです。[L4 プロキシ](l4-proxy.md#ネイティブハンドラ)も参照してください。
 
 ```rust
 #[veil::l4_handler(name = "tcp_echo", protocol = "tcp")]
@@ -1065,11 +1061,11 @@ static GLOBAL: veil::veil_alloc::VeilAlloc = veil::veil_alloc::VeilAlloc;
 // static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 ```
 
-何も宣言しなければ Rust のシステムアロケータになります（Windows では上の例もこれになります）。`veil` バイナリ（`handler` 無しのビルド）は従来どおり
+何も宣言しなければ Rust のシステムアロケータになります（Windows では上の例もこれになります）。`veil` バイナリ（`handler` 無しのビルド）は自身で
 アロケータを選びます。`examples/api/rust-showcase` は `VeilAlloc` を宣言しています。
 
-アロケータ feature は排他です（[メモリアロケータ](performance.md#メモリアロケータf-183)を参照）。
-C と Python のビルド（[`veil-capi`](../../../crates/veil-capi/README.md)・[`veil-python`](../../../crates/veil-python/README.md)）は
+アロケータ feature は排他です（[メモリアロケータ](performance.md#メモリアロケータ)を参照）。
+C と Python のビルド（[`veil-capi`](../../../crates/veil-capi/README.ja.md)・[`veil-python`](../../../crates/veil-python/README.md)）は
 アロケータ feature を一切有効にしないので、ホストプロセス（C プログラムや Python インタプリタ）のアロケータを置き換えません。
 Linux では io_uring ではなく epoll（readiness リアクタ）バックエンドでビルドされ、他の OS は既定のリアクタ（kqueue・WSAPoll）です。
 gRPC・WASM・VDS・ACME は含みません。
@@ -1113,11 +1109,11 @@ gcc hello.c -Icrates/veil-capi/include target/release/libveil.a -lpthread -ldl -
 NUL 終端ではなく、コールバックから戻るまで有効です。OpenAPI は C のルートにも生成されます（`veil_register_route_ex` に
 Operation Object を JSON で渡すと説明が反映されます）。設定は `veil_config_set(cfg, "server.threads", "4")` で上書きでき、
 `VEIL_OVERRIDE_<n>` も通常どおり効きます。詳細（所有権の表・エラーコード・API 一覧）は
-[crates/veil-capi/README.md](../../../crates/veil-capi/README.md)、サンプルは [examples/api/c-hello/](../../../examples/api/c-hello/) です。
+[crates/veil-capi/README.ja.md](../../../crates/veil-capi/README.ja.md)、サンプルは [examples/api/c-hello/](../../../examples/api/c-hello/) です。
 `veil_run`（Rust の `App::run` も）はプロセス全体で `SIGPIPE` を無視する設定にします（ファイルやプロキシの本文を送っている間に
 クライアントが接続を閉じても、プログラムが落ちないようにするため）。
 
-**ストリーミング・gRPC・L4（F-210）。** C API も Rust と同じ機能を持ちます。veil はバイト列を運ぶだけで、メッセージの
+**ストリーミング・gRPC・L4。** C API も Rust と同じ機能を持ちます。veil はバイト列を運ぶだけで、メッセージの
 直列化は好きなライブラリ（protobuf-c・nanopb・upb 等）で行います。
 
 - 応答のストリーミング: `veil_stream_t *s = veil_response_stream(resp)` はそれまでに設定したステータスとヘッダを送り、
@@ -1243,17 +1239,17 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   取り（上の交代はありません）、スレッドを増やすと遅くなります（計測では 4 CPU で 4 スレッドにすると 2 スレッドの 42〜70%）。
   純 Python のハンドラの並列度は GIL に制限されるので、CPU バウンドな処理は複数プロセス構成にしてください。要求は毎回新しい
   `contextvars.Context` で呼ばれるので、ある要求で設定したコンテキスト変数は次の要求から見えません。`threading.local` の値は
-  ハンドラのスレッドに残り、同じスレッドの後の要求から見えます（0.12 より前は要求ごとに空になっていました）。
-- **サーバの中では**、ハンドラに Rust 側の要求（`veil._veil.NativeRequest`。`isinstance` では `veil.Request`）が渡ります。属性・メソッドは同じで、ハンドラが読んだ属性だけを作ります。よくある戻り値（`str`・`bytes`・`dict`/`list`・`None`・`veil.Response`）は Rust で本文を複製せずに応答にします（F-212）。Python 3.9 以上が必要です。
-- **async def とイベントループ（F-263）。** `async def` のハンドラは **常駐の asyncio のイベントループ**（uvicorn と同じく専用のスレッド。
+  ハンドラのスレッドに残り、同じスレッドの後の要求から見えます。
+- **サーバの中では**、ハンドラに Rust 側の要求（`veil._veil.NativeRequest`。`isinstance` では `veil.Request`）が渡ります。属性・メソッドは同じで、ハンドラが読んだ属性だけを作ります。よくある戻り値（`str`・`bytes`・`dict`/`list`・`None`・`veil.Response`）は Rust で本文を複製せずに応答にします。Python 3.9 以上が必要です。
+- **async def とイベントループ。** `async def` のハンドラは **常駐の asyncio のイベントループ**（uvicorn と同じく専用のスレッド。
   uvloop が入っていれば uvloop）で動きます。`await` の間はスレッドを握らないので、数千の要求が同時に待て、`asyncio.create_task` の
   タスクは要求の後も動き続けます。中でブロックするとループ全体が止まるので、`await veil.run_in_threadpool(f, ...)` か普通の `def`
   にしてください。クライアントが切断するとハンドラのタスクはキャンセルされます。`[api] python_event_loops`・`python_event_loop`・
-  `python_event_loop_queue` でループを調整し、`async_mode="pool"`（ルートごと、または `[api] python_async_mode = "pool"`）で 0.10 より
-  前の動き（ハンドラ用プールのスレッドごとのイベントループ）に戻せます。`veil.App(lifespan=...)`・`@app.on_startup` / `@app.on_shutdown`・
+  `python_event_loop_queue` でループを調整し、`async_mode="pool"`（ルートごと、または `[api] python_async_mode = "pool"`）で `async def` を
+  ハンドラ用プールのスレッドごとのイベントループで動かせます。`veil.App(lifespan=...)`・`@app.on_startup` / `@app.on_shutdown`・
   `@app.on_event("startup" | "shutdown")` はリスナーを開く前とサーバが止まった後にループで走ります（開始で失敗すると終了コード 1）。
   lifespan が yield した dict は `app.state` に入ります。
-- **WebSocket（F-263）** は Starlette / FastAPI と同じ名前です。`@app.websocket("/ws")` を `async def f(websocket: veil.WebSocket)`
+- **WebSocket** は Starlette / FastAPI と同じ名前です。`@app.websocket("/ws")` を `async def f(websocket: veil.WebSocket)`
   に付けます（`accept`・`receive_text/bytes/json`・`iter_text/bytes/json`・`send_text/bytes/json`・`close`・`veil.WebSocketDisconnect`）。
   `veil.WebSocketEndpoint` のクラスも使えます。どちらもルートの依存（`App`・`APIRouter`・`@app.websocket(dependencies=...)`）は
   ハンドシェイクに答える前に解き、`HTTPException` を投げた依存はそのステータスでアップグレードを断ります（引数の誤りは 422）。
@@ -1261,14 +1257,14 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   が効く）、Python は組み立て済みのメッセージだけを見ます。WebSocket のルートは `x-veil-websocket` 付きで OpenAPI に載ります（`receive=` /
   `send=` に pydantic のモデル、`validate=True` で型に合わなければ 1007）。`veil.Response.switching_protocols(protocol, factory)` で任意の
   プロトコルへアップグレードできます（`veil.Protocol` か `veil.AsyncProtocol`）。
-- **ストリーミング（F-210）。** ジェネレータ・非同期ジェネレータを返す（`text/plain` で断片ごとに送る）か、
+- **ストリーミング。** ジェネレータ・非同期ジェネレータを返す（`text/plain` で断片ごとに送る）か、
   `veil.StreamingResponse(iterable, media_type=..., trailers=[...])`、Server-Sent Events なら `veil.EventSourceResponse(iterable)`
   （要素は文字列・JSON にできる値・`{"event", "data", "id", "retry"}` の dict。CR・LF・CRLF のどれも `data:` の行の終わりに
   なり、改行を含む `event`・`id` と負でない整数でない `retry` は `ValueError`。中継した文字列でフィールドやイベントを
   差し込ませない）。`@veil.post(..., stream_body=True)` は本文が
   届く前にハンドラを呼び、`for chunk in request.stream()` で届いた順に読みます（`async def` でも使えます。断片ごとにプールの
   スレッドで待ちます）。
-- **gRPC（F-210）** は `veil.grpc`（依存なし）: `@veil.grpc.unary_unary("/pkg.Svc/Method",
+- **gRPC** は `veil.grpc`（依存なし）: `@veil.grpc.unary_unary("/pkg.Svc/Method",
   request_deserializer=Req.FromString, response_serializer=Resp.SerializeToString)` と `unary_stream`・`stream_unary`・
   `stream_stream`。引数名は grpcio と同じなので直列化は何でも使えます（protobuf・betterproto・JSON、省略すると `bytes` のまま）。
   `context` は grpcio の `ServicerContext` の主要なメソッド（`abort`・`set_code`・`set_details`・`invocation_metadata`・
@@ -1277,22 +1273,22 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   `server.add_insecure_port(...)`・`server.wait_for_termination()`。`veil.grpc.add_health()` で `grpc.health.v1.Health`。
   `async def` のメソッドと非同期ジェネレータも使えます。自分で `app = veil.App()` を作るときは `veil.grpc.Server(app)`・
   `veil.grpc.add_health(app)` と渡します（渡さないとモジュールの既定の App に登録され、`app.run()` が「配信されない」と警告します）。
-- **L4（F-210）:** `veil.Protocol` のサブクラスに `@veil.l4_tcp(name, listen)`（asyncio と同じ `connection_made` /
+- **L4:** `veil.Protocol` のサブクラスに `@veil.l4_tcp(name, listen)`（asyncio と同じ `connection_made` /
   `data_received` / `connection_lost`。`self.transport.write` はコールバックの中で）、`def f(data, peer) -> bytes | None` に
   `@veil.l4_udp(name, listen)`。
-- **フォームとファイル（F-266）:** FastAPI と同じ `veil.Form()`・`veil.File()`・`veil.UploadFile`（`python-multipart` は要りません。
+- **フォームとファイル:** FastAPI と同じ `veil.Form()`・`veil.File()`・`veil.UploadFile`（`python-multipart` は要りません。
   [フォームとファイルのアップロード](#フォームとファイルのアップロード)）。
-- **FastAPI と同じ書き方の依存（F-268）:** `veil.Depends`（入れ子・1 要求で 1 回のキャッシュ・`yield` の後始末・`async`）、
+- **FastAPI と同じ書き方の依存:** `veil.Depends`（入れ子・1 要求で 1 回のキャッシュ・`yield` の後始末・`async`）、
   `veil.Security`・`SecurityScopes`、引数の印 `Query()`・`Path()`・`Header()`・`Cookie()`・`Body()` と検査（FastAPI と同じ形の 422）、
   `BackgroundTasks`（応答を送り終えた後に実行）、`APIRouter`・`include_router`、`app.dependency_overrides`、`response_model`、
   `request.cookies`・`response.set_cookie()`、`veil.testclient.TestClient`。ルートの依存の木は署名から 1 回だけ作り、
   これらを使わないルートの束縛は今までと同じです。
-- **ASGI（F-268）:** `veil.asgi.run(fastapi_app)` で uvicorn の代わりに FastAPI・Starlette のアプリを動かし、
+- **ASGI:** `veil.asgi.run(fastapi_app)` で uvicorn の代わりに FastAPI・Starlette のアプリを動かし、
   `app.mount("/legacy", fastapi_app)` で veil のアプリのパスの下に載せます（`http`（trailers・pathsend の拡張）・`websocket`・
   `lifespan`）。HTTP/1.1・HTTP/2・HTTP/3・TLS・圧縮は veil が受け持ち、アプリは常駐のイベントループで動きます。
   ASGI の `scheme` は接続の TLS（`Request.is_tls`）で決め、`X-Forwarded-Proto` は `forwarded_allow_ips`（既定は
   `FORWARDED_ALLOW_IPS` か `127.0.0.1`）から来たときだけ使います。
-- **`veil-api-kit`（F-268）:** 純 Python のパッケージ（`pip install veil-api-kit`、`import veil_kit`、版は `veil-api` と同じ）。
+- **`veil-api-kit`:** 純 Python のパッケージ（`pip install veil-api-kit`、`import veil_kit`、版は `veil-api` と同じ）。
   署名付き Cookie とセッション、`CORSMiddleware`（サーバが答える）、`fastapi.security` と同じ認証の方式と JWT（PyJWT）、
   `safe_redirect`、`StaticFiles`（サーバのファイル配信）、strawberry の GraphQL（HTTP・SSE・WebSocket）、`grpc_tools` の
   生成スタブを veil の HTTP/2 クライアントで使う gRPC のチャネル（同期と `grpc.aio` 風。grpcio は不要）、DI のコンテナ、
@@ -1336,7 +1332,7 @@ packaging/scripts/build-lib.sh [--kind all|rust|c|python] [--docker]
 `wrk -t2 -c64 -d10s`、対象の順番を入れ替えながら 3 ラウンド交互に測った中央値です。サーバは物理コア 1 つ（ハイパースレッド 2 本、
 CPU 0-1、サーバのスレッド・ワーカーは 2）、wrk はもう 1 つの物理コア（CPU 2-3）で、Intel i5-3320M（2 コア 4 スレッド、2012 年の
 ノート PC）です。絶対値は小さいので比率で見てください。「CPU µs/req」はサーバのコアの busy 時間（カーネルのループバック処理を含む）を
-要求数で割った値です。生データはスクリプトの実行後に `docs/artifacts/api_bench_{rust,python}.tsv`。
+要求数で割った値です。
 
 ### Rust: tokio 上の axum・`veil::tokio` 上の axum・veil のハンドラ
 
@@ -1352,10 +1348,8 @@ CPU 0-1、サーバのスレッド・ワーカーは 2）、wrk はもう 1 つ�
 | veil のネイティブハンドラ（`#[veil::route]`） | 68,832 | 63,069 | 2.83 | 29.4 | 11.4 |
 | veil のネイティブハンドラ（epoll） | 67,013 | 61,303 | 2.78 | 30.2 | 10.0 |
 
-`App` + `Router` の行は F-202（ハンドラ経路の 1 要求あたりの確保 14 → 4、応答のヘッダと小さな本文を 1 回で書く）の後に、
-tokio 上の axum（スレッドごと、68,343 / 61,675 req/s）と同じ回で交互に測った値です（F-202 の前は 33,349 / 36,702 req/s）。
-ネイティブの 2 行は F-205 の後に測り直した値です（同じ回の tokio 上の axum（スレッドごと）66,980 / 61,184 req/s と
-5 ラウンド交互。`docs/artifacts/f206_final_h1.tsv`）。
+`App` + `Router` の行は、tokio 上の axum（スレッドごと、68,343 / 61,675 req/s）と同じ回で交互に測った値です。
+ネイティブの 2 行は、同じ回の tokio 上の axum（スレッドごと）66,980 / 61,184 req/s と 5 ラウンド交互に測った値です。
 
 - **axum は `veil::tokio` の上でそのまま動きます**（同じソースで、`tokio` クレートを shim に置き換えただけ）。コアあたりでは
   tokio 上の axum の **約 80%（io_uring）〜84%（epoll）** で、1 要求あたりの CPU は 20〜25% 多くなります。
@@ -1365,17 +1359,17 @@ tokio 上の axum（スレッドごと、68,343 / 61,675 req/s）と同じ回で
   `run_percore`）か、ワーカーごとに受理する veil の `App` に Router を載せます。
 - **veil のネイティブハンドラは tokio 上の axum の 103%（io_uring）/ 100%（epoll）**（両エンドポイント）で、1 要求あたりの
   CPU は同じか少ない（29.4 / 30.2 µs、axum は 30.5 µs）です。io_uring では、すぐ次の要求を送ってくるキープアライブの接続を
-  readiness の確認 → 読み取りの 2 段ではなく期限付きの `RECV` 1 回で読みます（F-205、`[performance] keepalive_direct_read_ms`）。
-  アイドル接続は今まで通り読み取りバッファを持ちません。axum の `Router` を載せる場合は `http::Request`/`http::Response`
-  との変換が加わります。F-235 で、変換は要求のパスとヘッダの値（`Bytes`）を複製せずに共有し、応答の本文をキューに集めずに受け取り、
-  載せたサービスの extensions に veil の `Request` を入れなくなりました。1 要求あたりの確保は 30 → 22 回（ネイティブは 4 回）、
-  ネイティブハンドラに対する比は 67% → 76% です（同じ回の交互の計測で 49,960 対 65,945 req/s、2026-10-16）。22 回のうち
+  readiness の確認 → 読み取りの 2 段ではなく期限付きの `RECV` 1 回で読みます（`[performance] keepalive_direct_read_ms`）。
+  アイドル接続は読み取りバッファを持ちません。axum の `Router` を載せる場合は `http::Request`/`http::Response`
+  との変換が加わります。変換は要求のパスとヘッダの値（`Bytes`）を複製せずに共有し、応答の本文をキューに集めずに受け取り、
+  載せたサービスの extensions に veil の `Request` を入れません。1 要求あたりの確保は 22 回（ネイティブは 4 回）で、
+  ネイティブハンドラに対する比は 76% です（同じ回の交互の計測で 49,960 対 65,945 req/s）。22 回のうち
   約 12 回は axum の中（ルーティング・extensions・Box の Future）です。
 
 ### HTTP/2（h2c）と HTTP/3
 
 `h2load -t2 -c64 -m10 -D10`（h2c。HTTP/3 は ngtcp2 付きでビルドした h2load）、同じマシン・エンドポイントで 3 ラウンド交互の
-中央値です（`docs/artifacts/f206_final_{h2c,h3}.tsv`）。axum に HTTP/3 は無いので HTTP/3 の行は比較相手が無く、退行の監視に使います。
+中央値です。axum に HTTP/3 は無いので HTTP/3 の行は比較相手が無く、退行の監視に使います。
 
 | 対象 | プロトコル | plaintext req/s | json req/s | CPU µs/req（plaintext） |
 |---|---|---:|---:|---:|
@@ -1393,7 +1387,7 @@ h2c では veil は **tokio 上の axum の 1.4 倍**の要求を、1 要求あ�
 この表は上の表とは別の機械で測りました。AMD Ryzen AI Z2 Extreme（8 コア・16 スレッド、WSL2 の Linux 6.6）で、配置は同じです
 （サーバを 1 つの物理コア＝CPU 0-1 に置き、サーバのスレッド・ワーカーは 2。wrk 4.1 は CPU 2-3）。`wrk -t2 -c64 -d10s`、対象の順を
 入れ替えながら 3 ラウンド、中央値（2026-11-08）。Python 3.12、FastAPI 0.162・uvicorn 0.54（uvloop・httptools）・pydantic 2.14。
-v0.11.0 の行は、同じ交互の回で測った前のバインディングです。生データ:
+生データ:
 [`docs/perf/linux_python_bench_raw.tsv`](../../perf/linux_python_bench_raw.tsv)。
 
 | 対象 | plaintext req/s | json req/s | p99 ms（plaintext） | CPU µs/req（plaintext） | RSS MB |
@@ -1404,15 +1398,11 @@ v0.11.0 の行は、同じ交互の回で測った前のバインディングで
 | veil、`offload=True`（既定）、2 スレッド | 206,599 | 168,852 | 0.76 | 9.5 | 36.6 |
 | veil、`offload=False`、2 スレッド | 236,838 | 161,223 | 0.74 | 7.5 | 35.1 |
 | veil、`async def`、2 スレッド | 153,451 | 132,653 | 1.02 | 11.2 | 36.5 |
-| veil v0.11.0、`offload=True`、2 スレッド | 69,245 | 70,802 | 2.71 | 27.1 | 33.9 |
-| veil v0.11.0、`offload=False`、2 スレッド | 26,157 | 21,047 | 5.19 | 65.2 | 32.4 |
-| veil v0.11.0、`async def`、2 スレッド | 88,731 | 92,418 | 2.41 | 19.8 | 33.9 |
 
 uvicorn のワーカーはプロセス、veil は 1 プロセスです。veil は **2 ワーカーの FastAPI の 7〜11 倍**（1 ワーカーの 15〜24 倍）の要求を、
 約 10 分の 1 の 1 要求あたり CPU と約 4 分の 1 のメモリで処理します。HTTP の解析・ルーティング・応答の生成を Rust で行い、Python で
 動くのはハンドラ本体だけだからです（要求のオブジェクトは Rust 側にあり、ハンドラが読んだ属性だけが Python のオブジェクトになります）。
-v0.11.0 と比べると、`offload=True` は 3.0 倍（plaintext）・2.4 倍（json）、`offload=False` は 9.1 倍・7.7 倍、`async def` は 1.7 倍・
-1.4 倍で、p99 は半分未満です。Python を呼ぶスレッドはスレッド状態を要求ごとに作らずに持ち続け、`offload=True` のハンドラの
+Python を呼ぶスレッドはスレッド状態を要求ごとに作らずに持ち続け、`offload=True` のハンドラの
 スレッドは交代で動き（1 本が GIL を握ったまま要求を続けて処理し、もう 1 本が GIL を待ち、残りは眠る。全スレッドで GIL を奪い合わない）、
 完了は 1 回の通知でネットワークのワーカーへ届きます。それでも Python のハンドラは GIL で直列化されるので、1 プロセスではコア数に
 比例して伸びません。`offload=True` は GIL を待つ間もイベントループを止めませんが、ハンドラのスレッドへの受け渡しが入ります。
@@ -1420,7 +1410,7 @@ v0.11.0 と比べると、`offload=True` は 3.0 倍（plaintext）・2.4 倍（
 ## 対応プラットフォーム
 
 ライブラリ（Rust・C・Python）と gRPC サーバ・VDS を、各 OS で `tests/api/library_e2e.sh` と `tests/standalone_e2e.rs` により
-確認しました（F-203、2026-10）。
+試験しています。
 
 | OS | プロキシと VDS（`standalone_e2e`） | Rust の API | gRPC（h2c・h3） | C | Python | `veil::tokio` の実ライブラリ |
 |---|---|---|---|---|---|---|
@@ -1429,10 +1419,10 @@ v0.11.0 と比べると、`offload=True` は 3.0 倍（plaintext）・2.4 倍（
 | FreeBSD 14.3 x86_64（kqueue） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | OpenBSD 7.9 x86_64（kqueue） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | NetBSD 10.1 x86_64（kqueue） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Windows 11 x86_64（WSAPoll） | ✓（SIGHUP・Secret の差し替えの試験を除く） | ✓（SIGHUP を除く） | ✓ | ✓（MSVC） | ✓ | ✓（F-204） |
+| Windows 11 x86_64（WSAPoll） | ✓（SIGHUP・Secret の差し替えの試験を除く） | ✓（SIGHUP を除く） | ✓ | ✓（MSVC） | ✓ | ✓ |
 
 - **Windows** にはシグナルがありません。SIGHUP による設定の再読み込みと SIGTERM による graceful shutdown は使えません
-  （Ctrl-C で止まります）。`veil::tokio` には Windows ではまだ `net`・`signal` がありません（[tokio 互換](#tokio-互換)）。
+  （Ctrl-C で止まります）。Windows の `veil::tokio` には TCP・UDP とコンソールの制御イベントがあり、Unix のシグナルはありません（[tokio 互換](#tokio-互換)）。
 - C のライブラリは OS のツールチェーン（cc/clang、Windows は MSVC）でビルドします。リンクは [C API](#c-api) を参照してください。
 
 ## テスト

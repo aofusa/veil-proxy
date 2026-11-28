@@ -56,7 +56,7 @@ shutdown, metrics), see [library-production.md](library-production.md).
   call does not stall other connections.
 - **The release binary contains no library code.** The `handler`, `macro`, `openapi`, `tokio-compat`,
   `tokio-compat-bridge`, `l4-handler`, `grpc-handler`, `api-core` and `api` features are in neither `default` nor `full*`. `cargo build --features full`
-  produces exactly the same proxy as before.
+  builds the proxy only.
 - Everything that works for the proxy still works: the `[server]`, `[tls]`, `[security]`, `[logging]`,
   `[prometheus]`, ... sections, SIGHUP reload, graceful shutdown (SIGINT/SIGTERM or `veil::shutdown()`).
 
@@ -105,7 +105,7 @@ Nothing else is needed — no `.cargo/config.toml` settings, also for HTTP/3 on 
 one `aws-lc-sys`; quiche calls it through `aws-lc-sys`'s Rust bindings, so the build works whether `aws-lc-sys`
 uses its default symbol prefix or not. Building `aws-lc-sys` needs a C compiler, CMake and libclang (bindgen).
 
-The vendored quiche that packs STREAM frames of several streams into one packet (F-172) is a normal dependency
+The vendored quiche that packs STREAM frames of several streams into one packet is a normal dependency
 (`veil-proxy-quiche`), so no `[patch]` is needed.
 
 A minimal feature set for plain HTTP APIs is `features = ["api"]` with `default-features = false` (no TLS,
@@ -270,7 +270,7 @@ for debugging.
 | `python_event_loops` | `1` | Python: number of persistent event loops for `async def` handlers and WebSockets |
 | `python_event_loop` | `"auto"` | Python: `"auto"` (uvloop when installed), `"asyncio"` or `"uvloop"` |
 | `python_event_loop_queue` | `65536` | Python: calls that may wait for one loop (503 when full) |
-| `python_async_mode` | `"loop"` | Python: where `async def` handlers run: `"loop"` (persistent loop) or `"pool"` (as before 0.10) |
+| `python_async_mode` | `"loop"` | Python: where `async def` handlers run: `"loop"` (persistent loop) or `"pool"` (an event loop per handler-pool thread) |
 | `multipart_max_parts` | `100` | maximum number of parts of a `multipart/form-data` body (more gives 413) |
 | `multipart_max_field_size` | `1048576` | maximum size of a part that is not a file |
 | `multipart_max_file_size` | `0` | maximum size of a file part (`0` = `max_body_size`) |
@@ -368,7 +368,7 @@ A route that needs the request body as it arrives sets `streaming = true` (`#[ve
 or `App::route_fn_streaming`) and reads it with `req.take_body_stream()` (a `Stream<Item = Bytes>`). Over HTTP/2
 and HTTP/3 the handler runs as soon as the headers arrive and request and response flow in both directions at once.
 Over HTTP/1.1 the handler also runs as soon as the headers arrive and reads the body as it arrives (with a
-`Content-Length` or chunked; a chunked body is unframed as it is read, one piece per read, F-315), but the response
+`Content-Length` or chunked; a chunked body is unframed as it is read, one piece per read), but the response
 is written after the request body has been read. `max_body_size` does not apply to a streaming route on any protocol
 (limit it while reading). A chunked body with broken framing ends the stream as cut off (`is_aborted`).
 Both directions pass through tower layers unchanged.
@@ -434,7 +434,7 @@ async fn echo(req: Request) -> Response {
 - With `tokio-compat`, `up.into_tokio_io()` returns an object implementing `veil::tokio::io::{AsyncRead, AsyncWrite}`
   for tokio-based protocol libraries (one extra copy through a task on the same worker). It works on an HTTP/1.1
   upgrade and on an HTTP/2 or HTTP/3 extended CONNECT stream alike; on a stream, `shutdown` ends the stream
-  (END_STREAM / FIN) (F-316).
+  (END_STREAM / FIN).
 - C: `veil_response_upgrade(resp, "x-echo", &callbacks, ud)` with the L4 TCP callbacks (`on_connect` / `on_data` /
   `on_close`, `veil_l4_write`). Rust can do the same with `Upgraded::serve_blocking` (`l4-handler`).
 
@@ -792,7 +792,7 @@ Code that names `veil::tokio` directly (`use veil::tokio as tokio;`) works witho
   `sync` (mpsc, oneshot, watch, broadcast, `Mutex`, `RwLock`, `Semaphore`, `Notify`, `Barrier`, `OnceCell`,
   `SetOnce`), `signal`, `fs`, `select!`/`join!`/`try_join!`/`pin!`, `runtime::{Runtime, Builder, Handle}`.
 - Not supported: `process`, runtime metrics, task dumps/tracing hooks, io_uring-backed `fs`, Windows named pipes.
-  On **Windows** (F-204), `net` has TCP, UDP and `lookup_host` (Unix sockets and `AsyncFd` are unix-only, as in
+  On **Windows**, `net` has TCP, UDP and `lookup_host` (Unix sockets and `AsyncFd` are unix-only, as in
   tokio; `net::windows::named_pipe` exists so that crates referring to it build, but pipes cannot be opened), and
   `signal` has `ctrl_c` and `signal::windows::{ctrl_c, ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown}`
   (`SetConsoleCtrlHandler`; an event nobody listens for goes on to the next handler, e.g. veil's own Ctrl-C shutdown).
@@ -819,7 +819,7 @@ stealing, io_uring fs) are excluded; the script lists them.
 Most of the remaining `task` failures check tokio's runtime internals through the task API (task IDs across
 `Handle`s, panics propagated by `JoinSet`, `LocalSet` driven from outside a runtime). The `io` misses are
 `AsyncFd` readiness for `Interest::ERROR`/`PRIORITY` and wake-ups of futures that were pending when the runtime was
-dropped. Results per file: `docs/artifacts/tokio_compat_results.md` after running the script.
+dropped. The script writes the results per file to the path given with `--out`.
 
 Real libraries checked by `tools/tokio-compat/ecosystem` (Linux io_uring and epoll, and the kqueue reactor on macOS,
 FreeBSD, OpenBSD and NetBSD; see [Platforms](#platforms)): hyper server (HTTP/1.1 + h2c) and
@@ -871,9 +871,6 @@ request has `Accept: text/event-stream`: one `event: next` per result and a fina
 
 The [`veil-proxy-kit`](library-kit.md#graphql) crate has the same bridge as `veil_kit::graphql::mount`, plus
 subscriptions over WebSocket (`graphql-transport-ws`, `graphql-ws`).
-
-> Up to v0.7 the `graphql` feature provided `App::graphql(path, schema)`. It was removed (F-207) so that the API
-> library does not pull in async-graphql; copy `src/graphql.rs` from the example to keep the same behaviour.
 
 ## gRPC
 
@@ -966,9 +963,8 @@ App::new()
 `veil::api::grpc::BytesCodec` passes the encoded message through as `Bytes` (`Request<Bytes>`, `Response<Bytes>`),
 for example to decode it yourself or to forward it.
 
-> Up to v0.7 the methods took no codec and required prost messages, and `veil::api::grpc::prost` re-exported prost.
-> Since F-208 code generated by `veil-build` registers `ProstCodec` itself (rebuild to update); hand-written
-> registrations add a codec argument as above, and depend on `prost` directly.
+> Code generated by `veil-build` registers `ProstCodec` itself; hand-written registrations pass a codec argument as
+> above, and depend on `prost` directly.
 
 ### Types and behaviour
 
@@ -1121,10 +1117,10 @@ static GLOBAL: veil::veil_alloc::VeilAlloc = veil::veil_alloc::VeilAlloc;
 // static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 ```
 
-Without any declaration the Rust system allocator is used (on Windows the example above falls back to it). The `veil` binary (built without `handler`) keeps
-selecting its allocator as before. `examples/api/rust-showcase` declares `VeilAlloc`.
+Without any declaration the Rust system allocator is used (on Windows the example above falls back to it). The `veil` binary (built without `handler`) selects
+its own allocator. `examples/api/rust-showcase` declares `VeilAlloc`.
 
-Allocator features are mutually exclusive (see [Memory allocators](performance.md#memory-allocators-f-183)).
+Allocator features are mutually exclusive (see [Memory allocators](performance.md#memory-allocators)).
 The C and Python builds ([`veil-capi`](../../crates/veil-capi/README.md), [`veil-python`](../../crates/veil-python/README.md))
 enable no allocator feature, so they never replace the allocator of the host process (a C program or the Python
 interpreter). On Linux they are built on the epoll (readiness reactor) backend rather than io_uring; other systems
@@ -1176,7 +1172,7 @@ its connection while a file or proxied body is being sent does not kill the prog
 Details (ownership table, error codes, API list): [crates/veil-capi/README.md](../../crates/veil-capi/README.md).
 Example: [examples/api/c-hello/](../../examples/api/c-hello/).
 
-**Streaming, gRPC and L4 (F-210).** The C API has the same features as the Rust one; veil only moves bytes, and
+**Streaming, gRPC and L4.** The C API has the same features as the Rust one; veil only moves bytes, and
 you serialize messages with the library of your choice (protobuf-c, nanopb, upb, ...):
 
 - Streaming response: `veil_stream_t *s = veil_response_stream(resp)` sends the status and headers set so far and
@@ -1312,22 +1308,21 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # blocks (exposed; defau
   threads make it slower (on 4 CPUs, 4 threads served 42–70% of the requests of 2 threads in our measurement).
   Pure-Python handlers are limited to the GIL's parallelism; for CPU-bound work use several processes. Each request
   runs in a new `contextvars.Context`, so a context variable set by one request is not seen by the next;
-  `threading.local` values stay with the handler thread and are seen by later requests on it (before 0.12 they were
-  cleared on every request).
+  `threading.local` values stay with the handler thread and are seen by later requests on it.
 - **Inside the server** a handler receives a Rust-backed request (`veil._veil.NativeRequest`, an instance of
   `veil.Request` for `isinstance`) with the same attributes and methods; attributes are created only when the
   handler reads them, and common return values (`str`, `bytes`, `dict`/`list`, `None`, `veil.Response`) are turned
-  into the response in Rust without copying the body (F-212). Python 3.9 or later is required.
-- **async def and the event loop (F-263).** `async def` handlers run on a **persistent asyncio event loop** (a
+  into the response in Rust without copying the body. Python 3.9 or later is required.
+- **async def and the event loop.** `async def` handlers run on a **persistent asyncio event loop** (a
   thread of its own, as with uvicorn; uvloop when installed): an `await` does not hold a thread, so thousands of
   requests can wait at once and `asyncio.create_task` tasks outlive the request. Blocking code inside them stalls the
   loop: use `await veil.run_in_threadpool(f, ...)` or a plain `def`. A disconnected client cancels the handler's
   task. `[api] python_event_loops` / `python_event_loop` / `python_event_loop_queue` tune the loops, and
-  `async_mode="pool"` (per route, or `[api] python_async_mode = "pool"`) restores the behaviour before 0.10 (an event
-  loop per handler-pool thread). `veil.App(lifespan=...)`, `@app.on_startup` / `@app.on_shutdown` and
+  `async_mode="pool"` (per route, or `[api] python_async_mode = "pool"`) runs `async def` handlers with an event
+  loop per handler-pool thread. `veil.App(lifespan=...)`, `@app.on_startup` / `@app.on_shutdown` and
   `@app.on_event("startup" | "shutdown")` run on the loop before the listeners open and after the server stopped
   (a failing startup exits with status 1); a dict yielded by the lifespan is merged into `app.state`.
-- **WebSocket (F-263)** with the names of Starlette / FastAPI: `@app.websocket("/ws")` on
+- **WebSocket** with the names of Starlette / FastAPI: `@app.websocket("/ws")` on
   `async def f(websocket: veil.WebSocket)` (`accept`, `receive_text/bytes/json`, `iter_text/bytes/json`,
   `send_text/bytes/json`, `close`, `veil.WebSocketDisconnect`) and `veil.WebSocketEndpoint` classes. The route's
   dependencies (`App`, `APIRouter` and `@app.websocket(dependencies=...)`) run before the handshake is answered for
@@ -1336,14 +1331,14 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # blocks (exposed; defau
   Python only sees complete messages. WebSocket routes are listed in OpenAPI with `x-veil-websocket` (`receive=` /
   `send=` pydantic models, `validate=True` closes with 1007 on a mismatch). `veil.Response.switching_protocols(protocol,
   factory)` upgrades to any other protocol (`veil.Protocol` or `veil.AsyncProtocol`).
-- **Streaming (F-210).** Return a generator or async generator (sent chunk by chunk as `text/plain`), a
+- **Streaming.** Return a generator or async generator (sent chunk by chunk as `text/plain`), a
   `veil.StreamingResponse(iterable, media_type=..., trailers=[...])`, or a `veil.EventSourceResponse(iterable)` for
   Server-Sent Events (items are strings, JSON-able values or `{"event", "data", "id", "retry"}` dicts; CR, LF and
   CRLF all end a `data:` line, and an `event` or `id` with a line break or a `retry` that is not a non-negative integer
   raises `ValueError`, so relayed text cannot inject fields or events).
   `@veil.post(..., stream_body=True)` calls the handler before the body has arrived; `for chunk in request.stream()`
   reads it as it comes (it also works in `async def` handlers, blocking the pool thread for each chunk).
-- **gRPC (F-210)** in `veil.grpc`, with no dependency: `@veil.grpc.unary_unary("/pkg.Svc/Method",
+- **gRPC** in `veil.grpc`, with no dependency: `@veil.grpc.unary_unary("/pkg.Svc/Method",
   request_deserializer=Req.FromString, response_serializer=Resp.SerializeToString)` and `unary_stream`,
   `stream_unary`, `stream_stream` (the same argument names as grpcio, so any serializer works: protobuf,
   betterproto, JSON, or raw `bytes` when omitted). The `context` has the main methods of grpcio's
@@ -1354,24 +1349,24 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # blocks (exposed; defau
   `grpc.health.v1.Health`. `async def` methods and async generators work. With your own `app = veil.App()`, pass it:
   `veil.grpc.Server(app)`, `veil.grpc.add_health(app)` (without it they go to the module-level app, and `app.run()`
   warns that they are not served).
-- **L4 (F-210):** `@veil.l4_tcp(name, listen)` on a `veil.Protocol` subclass (`connection_made` /
+- **L4:** `@veil.l4_tcp(name, listen)` on a `veil.Protocol` subclass (`connection_made` /
   `data_received` / `connection_lost`, like asyncio; `self.transport.write` inside a callback) and
   `@veil.l4_udp(name, listen)` on `def f(data, peer) -> bytes | None`.
-- **Forms and files (F-266):** `veil.Form()`, `veil.File()` and `veil.UploadFile`, as in FastAPI (no
+- **Forms and files:** `veil.Form()`, `veil.File()` and `veil.UploadFile`, as in FastAPI (no
   `python-multipart` needed; see [Forms and file uploads](#forms-and-file-uploads)).
-- **FastAPI-style dependencies (F-268):** `veil.Depends` (nested, cached per request, `yield` cleanup, `async`),
+- **FastAPI-style dependencies:** `veil.Depends` (nested, cached per request, `yield` cleanup, `async`),
   `veil.Security` / `SecurityScopes`, the markers `Query()` / `Path()` / `Header()` / `Cookie()` / `Body()` with their
   checks (422 in FastAPI's shape), `BackgroundTasks` (run after the response is sent), `APIRouter` /
   `include_router`, `app.dependency_overrides`, `response_model`, `request.cookies`, `response.set_cookie()` and
   `veil.testclient.TestClient`. The dependency tree of a route is built from the signatures once; routes that do not
   use these features keep the binding they had.
-- **ASGI (F-268):** `veil.asgi.run(fastapi_app)` serves a FastAPI / Starlette application in place of uvicorn, and
+- **ASGI:** `veil.asgi.run(fastapi_app)` serves a FastAPI / Starlette application in place of uvicorn, and
   `app.mount("/legacy", fastapi_app)` puts one under a path of a veil application (`http` with the trailers and
   pathsend extensions, `websocket`, `lifespan`). veil does HTTP/1.1, HTTP/2, HTTP/3, TLS and compression; the
   application runs on the persistent event loop. The ASGI `scheme` follows the TLS of the connection
   (`Request.is_tls`); `X-Forwarded-Proto` counts only from `forwarded_allow_ips` (default `FORWARDED_ALLOW_IPS` or
   `127.0.0.1`).
-- **`veil-api-kit` (F-268)**, a pure-Python package (`pip install veil-api-kit`, `import veil_kit`, same version as
+- **`veil-api-kit`**, a pure-Python package (`pip install veil-api-kit`, `import veil_kit`, same version as
   `veil-api`): signed cookies and sessions, `CORSMiddleware` (answered by the server), the security schemes of
   `fastapi.security` and JWT (PyJWT), `safe_redirect`, `StaticFiles` (served by the server's file backend),
   strawberry GraphQL over HTTP / SSE / WebSocket, a gRPC channel for `grpc_tools` stubs on veil's HTTP/2 client
@@ -1416,8 +1411,7 @@ Measured with [tools/api-bench](../../tools/api-bench/README.md): the same two e
 `wrk -t2 -c64 -d10s`, 3 rounds alternating the order of the targets, median. The server runs on one physical core
 (2 hyperthreads, CPUs 0-1, 2 server threads / workers) and wrk on the other (CPUs 2-3) of an Intel i5-3320M
 (2 cores / 4 threads, 2012 laptop), so the absolute numbers are small; compare the ratios. "CPU µs/req" is the busy
-time of the server's cores (including the kernel's loopback processing) divided by the requests. Raw data:
-`docs/artifacts/api_bench_{rust,python}.tsv` after running the script.
+time of the server's cores (including the kernel's loopback processing) divided by the requests.
 
 ### Rust: axum on tokio, axum on `veil::tokio`, veil handlers
 
@@ -1433,10 +1427,9 @@ time of the server's cores (including the kernel's loopback processing) divided 
 | veil native handler (`#[veil::route]`) | 68,832 | 63,069 | 2.83 | 29.4 | 11.4 |
 | veil native handler (epoll) | 67,013 | 61,303 | 2.78 | 30.2 | 10.0 |
 
-The `App` + `Router` rows were measured after F-202 (handler path: 14 → 4 allocations per request, the response head
-and a small body written at once), in the same alternating run as axum + tokio per-core at 68,343 / 61,675 req/s;
-before F-202 they were 33,349 / 36,702 req/s. The two native rows were re-measured after F-205 (5 alternating rounds
-against axum + tokio per-core at 66,980 / 61,184 req/s in the same run; `docs/artifacts/f206_final_h1.tsv`).
+The `App` + `Router` rows were measured in the same alternating run as axum + tokio per-core at 68,343 / 61,675 req/s.
+The two native rows were measured in 5 alternating rounds against axum + tokio per-core at 66,980 / 61,184 req/s in
+the same run.
 
 - **axum runs on `veil::tokio` unchanged** (the same source, with the `tokio` crate patched to the shim). Per core it
   reaches about **80% (io_uring) to 84% (epoll)** of axum on tokio, and uses 20–25% more CPU per request.
@@ -1446,19 +1439,18 @@ against axum + tokio per-core at 66,980 / 61,184 req/s in the same run; `docs/ar
   `run_percore` in `tools/api-bench/common.rs`), or mount the router in a veil `App`, whose workers each accept.
 - **veil's native handler reaches 103% (io_uring) / 100% (epoll) of axum on tokio** for both endpoints, with less or
   equal CPU per request (29.4 / 30.2 µs against 30.5 µs). On io_uring a keep-alive connection that sends its next
-  request quickly is read with one bounded `RECV` instead of a readiness poll followed by a read (F-205,
-  `[performance] keepalive_direct_read_ms`); idle connections still hold no read buffer. Mounting an axum `Router`
-  adds a conversion to and from `http::Request`/`http::Response`. Since F-235 the conversion shares the request's
+  request quickly is read with one bounded `RECV` instead of a readiness poll followed by a read (`[performance] keepalive_direct_read_ms`); idle connections still hold no read buffer. Mounting an axum `Router`
+  adds a conversion to and from `http::Request`/`http::Response`. The conversion shares the request's
   path and header values (`Bytes`) instead of copying them, takes the response body without collecting it into a
-  queue, and no longer puts the veil `Request` into the extensions of a mounted service: 30 → 22 allocations per
-  request (the native handler: 4), and the mount went from 67% to 76% of the native handler (49,960 against
-  65,945 req/s in the same alternating run, 2026-10-16). Of the 22, about 12 are inside axum (routing, extensions,
+  queue, and does not put the veil `Request` into the extensions of a mounted service: 22 allocations per request
+  (the native handler: 4), and the mount reaches 76% of the native handler (49,960 against 65,945 req/s in the same
+  alternating run). Of the 22, about 12 are inside axum (routing, extensions,
   boxed futures).
 
 ### HTTP/2 (h2c) and HTTP/3
 
 `h2load -t2 -c64 -m10 -D10` (h2c; HTTP/3 with an h2load built with ngtcp2), same machine and endpoints, 3 alternating
-rounds, median (`docs/artifacts/f206_final_{h2c,h3}.tsv`). axum has no HTTP/3, so the HTTP/3 rows have nothing to
+rounds, median. axum has no HTTP/3, so the HTTP/3 rows have nothing to
 compare against and are kept to watch for regressions.
 
 | Target | protocol | plaintext req/s | json req/s | CPU µs/req (plaintext) |
@@ -1477,8 +1469,7 @@ streams of a connection that are ready in one loop iteration go out in one write
 This table comes from another machine than the ones above: an AMD Ryzen AI Z2 Extreme (8 cores / 16 threads, Linux 6.6
 under WSL2) with the same layout (the server on one physical core, CPUs 0-1, 2 server threads / workers; wrk 4.1 on
 CPUs 2-3), `wrk -t2 -c64 -d10s`, 3 rounds alternating the order of the targets, median (2026-11-08). Python 3.12,
-FastAPI 0.162 / uvicorn 0.54 with uvloop and httptools, pydantic 2.14. The v0.11.0 rows are the previous binding in the
-same alternating run. Raw data: [`docs/perf/linux_python_bench_raw.tsv`](../perf/linux_python_bench_raw.tsv).
+FastAPI 0.162 / uvicorn 0.54 with uvloop and httptools, pydantic 2.14. Raw data: [`docs/perf/linux_python_bench_raw.tsv`](../perf/linux_python_bench_raw.tsv).
 
 | Target | plaintext req/s | json req/s | p99 ms (plaintext) | CPU µs/req (plaintext) | RSS MB |
 |---|---:|---:|---:|---:|---:|
@@ -1488,25 +1479,20 @@ same alternating run. Raw data: [`docs/perf/linux_python_bench_raw.tsv`](../perf
 | veil, `offload=True` (default), 2 threads | 206,599 | 168,852 | 0.76 | 9.5 | 36.6 |
 | veil, `offload=False`, 2 threads | 236,838 | 161,223 | 0.74 | 7.5 | 35.1 |
 | veil, `async def`, 2 threads | 153,451 | 132,653 | 1.02 | 11.2 | 36.5 |
-| veil v0.11.0, `offload=True`, 2 threads | 69,245 | 70,802 | 2.71 | 27.1 | 33.9 |
-| veil v0.11.0, `offload=False`, 2 threads | 26,157 | 21,047 | 5.19 | 65.2 | 32.4 |
-| veil v0.11.0, `async def`, 2 threads | 88,731 | 92,418 | 2.41 | 19.8 | 33.9 |
 
 uvicorn's workers are processes, veil runs one process. veil serves **7–11× the requests of FastAPI with 2 workers**
 (15–24× of one worker) with about a tenth of the CPU per request and about a quarter of the memory, because HTTP
 parsing, routing and the response are done in Rust and only the handler body runs in Python (the request object is
-created in Rust and only the attributes the handler reads become Python objects). Against v0.11.0, `offload=True` is
-3.0× (plaintext) / 2.4× (json), `offload=False` 9.1× / 7.7× and `async def` 1.7× / 1.4×, with less than half the
-p99: each thread that calls Python keeps its Python thread state instead of creating it for every request, the
-handler threads of `offload=True` take turns (one runs requests back to back while it holds the GIL, one more waits
-for it and the rest sleep, instead of all of them competing for the GIL), and completions reach each network worker
-through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
+created in Rust and only the attributes the handler reads become Python objects). The speed comes from keeping a Python thread state per thread that calls Python instead of creating it for every
+request, from the handler threads of `offload=True` taking turns (one runs requests back to back while it holds the
+GIL, one more waits for it and the rest sleep, instead of all of them competing for the GIL), and from completions
+reaching each network worker through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
 cores; `offload=True` keeps the event loop free of the GIL at the cost of a handoff to the handler threads.
 
 ## Platforms
 
-The library (Rust, C, Python), its gRPC server and VDS were checked on each system with `tests/api/library_e2e.sh`
-and `tests/standalone_e2e.rs` (F-203, 2026-10):
+The library (Rust, C, Python), its gRPC server and VDS are tested on each system below with `tests/api/library_e2e.sh`
+and `tests/standalone_e2e.rs`:
 
 | System | Proxy and VDS (`standalone_e2e`) | Rust API | gRPC (h2c, h3) | C | Python | `veil::tokio` ecosystem |
 |---|---|---|---|---|---|---|
@@ -1515,10 +1501,11 @@ and `tests/standalone_e2e.rs` (F-203, 2026-10):
 | FreeBSD 14.3 x86_64 (kqueue) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | OpenBSD 7.9 x86_64 (kqueue) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | NetBSD 10.1 x86_64 (kqueue) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Windows 11 x86_64 (WSAPoll) | ✓ (no SIGHUP/secret-swap tests) | ✓ (no SIGHUP) | ✓ | ✓ (MSVC) | ✓ | ✓ (F-204) |
+| Windows 11 x86_64 (WSAPoll) | ✓ (no SIGHUP/secret-swap tests) | ✓ (no SIGHUP) | ✓ | ✓ (MSVC) | ✓ | ✓ |
 
 - **Windows** has no signals: configuration reload with SIGHUP and graceful shutdown on SIGTERM are not available
-  (Ctrl-C stops the process). `veil::tokio` has no `net`/`signal` there yet (see [tokio compatibility](#tokio-compatibility)).
+  (Ctrl-C stops the process). `veil::tokio` on Windows has TCP, UDP and console control events, not Unix signals (see
+  [tokio compatibility](#tokio-compatibility)).
 - The C library is built with the system's toolchain (cc/clang, MSVC on Windows); see [C API](#c-api) for linking.
 
 ## Testing
