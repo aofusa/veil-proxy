@@ -2,85 +2,54 @@
 
 [← ドキュメント目次](README.md) · [English](../platforms.md)
 
-## プラットフォーム対応・ランタイムバックエンド（F-120 / F-125）
+## 対応の一覧
 
-データプレーンのランタイムバックエンドは**コンパイル時**に選択される（動的ディスパッチ・
-ホットパスコストなし）。デフォルト（Linux io_uring）は不変。
+データプレーンのランタイムバックエンドは**コンパイル時**に選択されます（動的ディスパッチ・
+ホットパスコストなし）。既定は Linux の io_uring です。
 
 | プラットフォーム | ランタイムバックエンド | ネイティブセキュリティ | kTLS | 備考 |
 |---|---|---|---|---|
-| **Linux（デフォルト）** | io_uring（`src/runtime/uring/`） | seccomp + Landlock + CBPF | ✅（Linux 5.15+） | デフォルト features 不変・性能非劣化 |
-| **Linux `--features epoll`** | epoll readiness reactor（`src/runtime/reactor/`） | seccomp（epoll 系許可・io_uring 系除外）+ Landlock | ✅ | io_uring 非対応ホスト向けフォールバック |
-| **FreeBSD（x86_64/aarch64）** | kqueue readiness reactor（`--features aio` で POSIX AIO 経路にも切替可・F-127） | capsicum（`cap_rights_limit` / `cap_enter`）+ jail | ✅（FreeBSD 13.0+、`TCP_TXTLS_ENABLE`/`TCP_RXTLS_ENABLE`; F-126）。**ただし大きな応答では有効化しないこと**: FreeBSD の software kTLS は TLS レコードごとにカーネルワーカースレッドへ暗号処理をディスパッチするため、54KB 応答の実測でスループットが **26% 低下**し 1.2 GB/s で直列化により張り付く（既定は false。詳細は [docs/perf/README.md](../../perf/README.md)） | `[security] enable_capsicum` / `capsicum_capability_mode` / `jail_name`。TLS 証明書ホットリロードは、HTTP/1.1・HTTP/2 なら capsicum capability mode 下でも動作する（HTTP/3 を含む設定は capability mode に入らない）（F-136）: cert/key の親ディレクトリ fd を `cap_enter` 前に確保し `openat`/`fstatat`（`O_RESOLVE_BENEATH`）で読む。`http3`（quiche）は rustls との `aws-lc-sys` 共有をやめ **`boringssl-boring-crate`**（外部 `boring` crate）へ切替済みで、パスを一切介さない in-memory `SSL_CTX` API で HTTP/3 の証明書を再構築できる |
-| **OpenBSD（x86_64/aarch64）** | kqueue readiness reactor | pledge + unveil | ✗（ユーザ空間 rustls） | `[security] enable_pledge` / `enable_unveil`。TLS は rustls の **ring** プロバイダを使用（aws-lc-rs は OpenBSD でハンドシェイク未完・F-122）。**Proxy-Wasm は Pulley インタープリタで動作**（ネイティブ JIT より低速。Pulley はネイティブコードを生成しないので `wxallowed` なファイルシステムは不要。[Wasm](wasm.md) を参照）。x86_64 と aarch64 で挙動は同じです。静的配信/プロキシとも HTTPS 200 検証済み |
-| **NetBSD（x86_64/aarch64）** | kqueue readiness reactor | **chroot(2) + 特権降格のみ（pledge/unveil 相当は無い）**（F-140） | ✗（ユーザ空間 rustls） | `[security] chroot_dir`（opt-in、`chroot(2)` + `chdir("/")`。`drop_privileges_user`/`drop_privileges_group` による setuid/setgid より前に適用）。NetBSD には OpenBSD の pledge/unveil に相当するランタイム API が無い（Veriexec はカーネル設定・ロード時整合性検証機構でプロセス自身が呼べる syscall フィルタではなく、`secmodel_securelevel` はシステム全体の起動時設定）。veil は非対応であることを起動時ログで正直に報告する（`security::netbsd::report_security_support`）。TLS は OpenBSD と同じ rustls **ring** + quiche **boringssl-boring-crate**。**NetBSD（アーキテクチャ不問）・FreeBSD aarch64・OpenBSD aarch64 でも Proxy-Wasm が使えます**。この 3 つでは常に Pulley インタープリタで実行します（ネイティブ JIT より低速。[Wasm](wasm.md) を参照）。**NetBSD はさらに `paxctl +m <バイナリ>` を実行しないと Wasm フィルタが動きません**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗するためです。`packaging/scripts/build-bsd.sh` は NetBSD ホストでパッケージ化するときに自動で適用します。それ以外はインストール後に実行してください。実機 NetBSD 10.1（x86_64・evbarm-aarch64 とも）で検証済み |
-| **macOS（x86_64/aarch64、universal2）** | kqueue readiness reactor（FreeBSD/OpenBSD/NetBSD と共通実装を再利用） | `sandbox_init`（Seatbelt） | ✗（ユーザ空間 rustls） | `[security] enable_sandbox_macos`。TLS は rustls の **aws_lc_rs** プロバイダ、`http3`（quiche）は内蔵 BoringSSL を使用（F-131）。`docker/Dockerfile.macos`（`cargo zigbuild --target universal2-apple-darwin --features full-macos`。`full` のアロケータをシステムアロケータにしたセット、F-184）でクロスビルドし、実機で動作確認済み |
-| **Windows（x86_64-pc-windows-msvc / aarch64-pc-windows-msvc）** | WSAPoll readiness reactor（`src/runtime/reactor/wsapoll.rs`、`src/runtime/reactor/tcp/windows.rs`、Winsock） | Job Object（best-effort） | ✗（ユーザ空間 rustls） | `[security] enable_job_object_windows`。HTTP/3 は **リスナーごとに 1 ワーカー**（Windows は UDP のポートを複数のソケットで共有できない）。リスナーの TCP のワーカーは `SO_EXCLUSIVEADDRUSE` で bind した 1 本の待ち受けのソケットを共有するので、veil が動いている間は他のプログラムが同じアドレスとポートへ bind できません。TLS は両 arch とも rustls の **aws_lc_rs** プロバイダ、`http3`（quiche）は内蔵 BoringSSL を使用（F-131）。`docker/Dockerfile.windows`（`cargo xwin build --target <target> --features full-windows`。`full` のアロケータを mimalloc にしたセット、F-184。`packaging/scripts/build-cross.sh --target windows` で両 arch を一括ビルド）でクロスビルドし、実機で動作確認済み |
+| **Linux（デフォルト）** | io_uring | seccomp + Landlock + CBPF | ✅（Linux 5.15+） | デフォルト features |
+| **Linux `--features epoll`** | epoll readiness reactor | seccomp（epoll 系許可・io_uring 系除外）+ Landlock | ✅ | io_uring 非対応ホスト（seccomp のプロファイルが io_uring を拒否するコンテナなど）向けフォールバック |
+| **FreeBSD（x86_64/aarch64）** | kqueue readiness reactor（`--features aio` で POSIX AIO 経路にも切替可。推奨しません） | capsicum（`cap_rights_limit` / `cap_enter`）+ jail | ソフトウェアの kTLS は使えますが、**ハードウェアの TLS オフロードの無い FreeBSD では `ktls_enabled` を既定（false）のままにしてください**: ソフトウェアの kTLS は TLS レコードごとにカーネルのワーカースレッドへ暗号処理をディスパッチするため、54KB の応答の実測でスループットが 26% 低下しました（[docs/perf/README.md](../../perf/README.md) を参照） | `[security] enable_capsicum` / `capsicum_capability_mode` / `jail_name`。TLS 証明書ホットリロードは、HTTP/1.1・HTTP/2 なら capsicum capability mode 下でも動作します（HTTP/3 を含む設定は capability mode に入りません）: 証明書と鍵のディレクトリを `cap_enter` の前に開いておき、`openat`/`fstatat`（`O_RESOLVE_BENEATH`）で読みます。HTTP/3 の証明書は、メモリに持つ PEM のバイト列から、パスを開かずに作り直します |
+| **OpenBSD（x86_64/aarch64）** | kqueue readiness reactor | pledge + unveil | ✗（ユーザ空間 rustls） | `[security] enable_pledge` / `enable_unveil`。TLS は rustls の **ring** プロバイダを使います（aws-lc-rs は OpenBSD でハンドシェイクを完了できません）。**Proxy-Wasm は Pulley インタープリタで動作します**（ネイティブ JIT より低速。Pulley はネイティブコードを生成しないので `wxallowed` なファイルシステムは不要です。[Wasm](wasm.md) を参照）。x86_64 と aarch64 で挙動は同じです |
+| **NetBSD（x86_64/aarch64）** | kqueue readiness reactor | **chroot(2) + 特権降格のみ（pledge/unveil 相当は無い）** | ✗（ユーザ空間 rustls） | `[security] chroot_dir`（opt-in。`chroot(2)` + `chdir("/")`。`drop_privileges_user`/`drop_privileges_group` による特権降格より前に適用します）。NetBSD には OpenBSD の pledge/unveil に相当するランタイム API が無いので、veil はシステムコールを制限できないことを起動時のログに出します。TLS は OpenBSD と同じ rustls **ring**、quiche は **boringssl-boring-crate** です。**NetBSD（アーキテクチャ不問）・FreeBSD aarch64・OpenBSD aarch64 でも Proxy-Wasm が使えます**。この 3 つでは常に Pulley インタープリタで実行します（ネイティブ JIT より低速。[Wasm](wasm.md) を参照）。**NetBSD では、自分でビルドした・コピーした veil のバイナリに `paxctl +m <バイナリ>` が必要です**。これを実行しないと Wasm フィルタが動きません: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗するためです。`packaging/scripts/build-bsd.sh` が自動で適用するのは、NetBSD のホストで実行したときだけです |
+| **macOS（x86_64/aarch64、universal2）** | kqueue readiness reactor | `sandbox_init`（Seatbelt） | ✗（ユーザ空間 rustls） | `[security] enable_sandbox_macos`。TLS は rustls の **aws_lc_rs** プロバイダ、`http3`（quiche）は内蔵 BoringSSL を使います。`docker/Dockerfile.macos` でクロスビルドします（`--features full-macos`: `full` のアロケータをシステムアロケータにしたセット） |
+| **Windows（x86_64-pc-windows-msvc / aarch64-pc-windows-msvc）** | WSAPoll readiness reactor（Winsock） | Job Object（best-effort） | ✗（ユーザ空間 rustls） | `[security] enable_job_object_windows`。HTTP/3 は **リスナーごとに 1 ワーカー**です（Windows は UDP のポートを複数のソケットで共有できません）。リスナーの TCP のワーカーは `SO_EXCLUSIVEADDRUSE` で bind した 1 本の待ち受けのソケットを共有するので、veil が動いている間は他のプログラムが同じアドレスとポートへ bind できません。TLS は両アーキテクチャとも rustls の **aws_lc_rs** プロバイダ、`http3`（quiche）は内蔵 BoringSSL を使います。`docker/Dockerfile.windows` でクロスビルドします（`--features full-windows`: `full` のアロケータを mimalloc にしたセット） |
 
-- バックエンドは `build.rs` 発行の cfg（`veil_rt_uring` / `veil_rt_reactor`、
-  `veil_poller_epoll` / `veil_poller_kqueue`）で選択され、公開ランタイム API パス
-  （`runtime::tcp` / `runtime::executor` / `runtime::timer` 等）は全バックエンドで不変。
-- `--features epoll` は Linux 専用（他ターゲットでは build.rs がエラー。BSD/macOS は
-  kqueue が自動選択）。非対象 OS のセキュリティ設定キーは受理し警告して無視する。
-- **aarch64-linux**: `docker/Dockerfile.{glibc,musl}.aarch64` でクロスビルド（QEMU
-  user-mode 検証済み。QEMU は io_uring 非対応のため QEMU 実行は `epoll` ビルドを使用）。
-- **FreeBSD/OpenBSD/NetBSD** は対応する QEMU VM 内でビルドする。`tools/qemu/bsd-vm.sh <os> <arch>`
-  が FreeBSD/OpenBSD/NetBSD × x86_64/aarch64 の 6 通りについて、VM 作成 → ビルド →
-  `tests/e2e_setup.sh test` → バイナリ取得までを一括で扱う（x86_64 ゲストはホストに
-  `/dev/kvm` があれば KVM 加速される）。tar.gz + rc.d/jail.conf のパッケージングは
-  `packaging/scripts/build-bsd.sh` 参照。NetBSD も VM 内のネイティブビルドが公式の経路です。
-  **FreeBSD には Docker クロスビルド経路が無い** — `docker/Dockerfile.freebsd` と
-  `build-cross.sh --target freebsd` はリンク段で失敗する（aws-lc-sys の s2n-bignum
-  アセンブリが FreeBSD クロス構成で 1 つも組み立てられず
-  `undefined symbol: curve25519_x25519_byte` などが多数出る、
-  `docs/backlog/bugs/B-49-...` 未解決）ため削除した（チケットに削除の経緯を記録）。
-  **QEMU VM 内ネイティブビルドが FreeBSD の唯一の公式経路**であり、x86_64 /
-  aarch64 とも同じ手順を使う（`aarch64-unknown-freebsd` はさらに Rust Tier 3 で
-  prebuilt std が無いため、そもそも Docker を使えない）:
-  `tools/qemu/bsd-vm.sh freebsd <arch> build` → `fetch` →
-  `packaging/scripts/build-bsd.sh --os freebsd --arch <arch> --binary <パス>`。
-- **FreeBSD POSIX AIO（`--features aio`、F-127）**: ビルド時オプトイン切替。**推奨しない**（FreeBSD 専用。
-  他ターゲットで指定すると `epoll` と同様 build.rs がエラーにする）。既定の kqueue
-  readiness 経路の代わりに `TcpStream::read`/`write` を `aio_read(2)`/`aio_write(2)` の
-  完了通知ベースへ切り替える。完了は同じ kqueue ループへ `EVFILT_AIO`
-  （`aio_sigevent.sigev_notify = SIGEV_KEVENT`）として届く。`EAGAIN`（AIO デーモンプール/
-  キュー上限）時は当該 I/O だけ readiness 経路へフォールバックする。`--features full` には
-  含まれず、**`full-freebsd` からも除外した（B-63）**: FreeBSD 14.3
-  aarch64 実測で readiness 経路より一貫して劣るため。POSIX AIO は 1 I/O あたり 3 syscall
-  （submit + `aio_error` + `aio_return`）を要し（readiness は 1）、小レスポンスの
-  HTTP/1.1 TLS で 105,520 rps 対 187,374 rps（**+77.6%**）、L4 TCP で約 37k 対約 202k rps と
-  大差がつく一方、54KB の大きなレスポンスでは有意差が無い。さらに HTTP/2 で小さな
-  レスポンスを高並行に返すとサーバが完全に停止する（B-63）。設計・検証結果は
-  `docs/backlog/bugs/B-63-freebsd-aio-h2-stall.md`、
-  `docs/artifacts/f127_freebsd_aio_design.md`、
-  `docs/backlog/features/F-127-freebsd-aio.md` を参照。
-- **macOS（F-125/F-131）**: クロスビルドのみ対応。Docker（`docker/Dockerfile.macos`、
-  `messense/cargo-zigbuild` ベース）でビルドする
-  （`packaging/scripts/build-cross.sh --target macos` 参照）。TLS 暗号は
-  **aws_lc_rs** プロバイダを使用する（`src/tls_provider.rs` 参照）。macOS には
-  `accept4`/`MSG_NOSIGNAL`/`pipe2`/`SOCK_NONBLOCK|SOCK_CLOEXEC` が無いため、
-  `reactor/tcp.rs`・`runtime/udp.rs` は素の `socket`/`accept` + `fcntl`・`SO_NOSIGPIPE` へ、
-  `runtime/offload.rs` は `pipe` + `fcntl` へそれぞれフォールバックする。
-  `build-cross.sh --target macos` の既定は `--features full-macos`（`full` と同じく `http3`・`wasm` を含み、アロケータはシステムアロケータ。F-184）で、
-  実機で動作確認済み（F-131）。
-- **Windows（F-125/F-131、v0.6.0）**: クロスビルドのみ対応。Docker
-  （`docker/Dockerfile.windows`、`messense/cargo-xwin` ベース）で
-  x86_64-pc-windows-msvc / aarch64-pc-windows-msvc を個別にビルドする
-  （`packaging/scripts/build-cross.sh --target windows` 参照）。TLS 暗号プロバイダは
-  両 arch とも **aws_lc_rs**、`http3`（quiche）は内蔵 BoringSSL を使用する。
-  既定は `--features full-windows`（`full` と同じく `http3`・`wasm`・`l4-proxy` を含み、アロケータは mimalloc。F-184）で、実機で動作確認済み。
-  `ktls` は Linux/FreeBSD 専用のため対象外。
-- **TLS 暗号プロバイダ / quiche 暗号バックエンドのターゲット分割（F-122/F-131/F-136/F-140）**:
-  rustls のプロバイダは **OpenBSD/NetBSD のみ `ring`**（NetBSD は未検証だが OpenBSD と
-  同じ Tier 3 サポート不足の懸念があるため保守的に合わせた）、それ以外
-  （Linux/FreeBSD/macOS/Windows）は `aws_lc_rs`（`src/tls_provider.rs` と `Cargo.toml` の
-  target 別依存を一致させること）。
-  `http3` の quiche は **Linux でのみ `aws-lc-sys` を共有**し（memfd 経由の従来証明書ロード、
-  無変更）、**FreeBSD/macOS/Windows/OpenBSD/NetBSD では `boringssl-boring-crate`**（外部
-  `boring` crate）を使う。FreeBSD は F-136（パスを介さない HTTP/3 の証明書のリロード）で
-  `aws-lc-sys` 共有から切り替えた: `Config::with_boring_ssl_ctx_builder` という
-  パスを一切介さない in-memory `SSL_CTX` 構築 API が `boringssl-boring-crate` でしか
-  提供されないため。`aws-lc-sys`（`NO_PREFIX=1`）と外部 `boring` crate を同一バイナリに
-  同居させるとリンク時に重複シンボルエラーになることを実験で確認済み
-  （`docs/artifacts/f136_platform_design.md`）。この切り替えが `AWS_LC_SYS_NO_PREFIX` であり、
-  値は [`.cargo/config.toml`](../../../.cargo/config.toml) の `[env]` のみで設定する（B-47）。
+- ランタイムバックエンドは veil をビルドするときに選びます。Linux の既定は io_uring、`--features epoll` で epoll の
+  reactor、FreeBSD/OpenBSD/NetBSD/macOS は kqueue、Windows は WSAPoll です。
+- `--features epoll` は Linux 専用です（他のターゲットではビルドがエラーになります。BSD/macOS は kqueue が自動で選ばれます）。
+  他の OS 向けのセキュリティ設定キーは受理し、警告を出して無視します。
+- **メモリアロケータ**はプラットフォームごとに違います。[メモリアロケータ](performance.md#メモリアロケータ) を参照してください。
+- **aarch64-linux**: `docker/Dockerfile.{glibc,musl}.aarch64` でクロスビルドします。QEMU は io_uring に非対応なので、
+  QEMU では `epoll` ビルドを使ってください。
+- **FreeBSD/OpenBSD/NetBSD** は対象の OS 上でネイティブにビルドします（x86_64・aarch64 とも）。
+  `packaging/scripts/build-bsd.sh --os <os> --arch <arch> --binary <パス>` が、バイナリを rc.d/jail.conf 付きの tar.gz にします。
+  **FreeBSD には Docker のクロスビルドがありません**: FreeBSD のクロス構成では `aws-lc-sys` の s2n-bignum の `.S` が 1 つも
+  組み立てられず、リンクで失敗するためです（`aarch64-unknown-freebsd` は Rust の Tier 3 で、ビルド済みの std もありません）。
+- **FreeBSD の POSIX AIO（`--features aio`）**: ビルド時にオプトインします。**推奨しません**（FreeBSD 専用です。他のターゲットでは
+  `epoll` と同様にビルドがエラーになります）。既定の kqueue の readiness による `read`/`write` を `aio_read(2)`/`aio_write(2)` に替え、
+  完了は同じ kqueue のループへ `EVFILT_AIO` で届きます。`EAGAIN` のときは、その呼び出しだけ readiness の経路へ戻ります。
+  `--features full` にも `full-freebsd` にも含みません: POSIX AIO は 1 回の I/O に 3 回のシステムコール（submit・`aio_error`・
+  `aio_return`）が要り（readiness は 1 回）、小さな応答の HTTP/1.1 TLS と L4 TCP のスループットが数分の 1 に下がる一方、大きな
+  （54KB）応答では差が無く、HTTP/2 で小さな応答を高い並行度で返すとサーバが止まることがあります。
+- **macOS**: Docker（`docker/Dockerfile.macos`、`messense/cargo-zigbuild` ベース）でクロスビルドします
+  （`packaging/scripts/build-cross.sh --target macos`）。既定は `--features full-macos`（`full` と同じく `http3`・`wasm` を含み、
+  アロケータはシステムアロケータ）です。
+- **Windows**: Docker（`docker/Dockerfile.windows`、`messense/cargo-xwin` ベース）でクロスビルドします
+  （`packaging/scripts/build-cross.sh --target windows`）。x86_64-pc-windows-msvc と aarch64-pc-windows-msvc の両方を
+  `--features full-windows`（`full` と同じ構成でアロケータは mimalloc。`http3` は内蔵 BoringSSL、`wasm` と `l4-proxy` を含む）で
+  ビルドします。`ktls` は Linux/FreeBSD 専用です。
+- **TLS 暗号プロバイダ**はターゲットごとに選びます。**OpenBSD/NetBSD だけ rustls の `ring`** を使い（aws-lc-rs は OpenBSD で
+  TLS のハンドシェイクを完了できません。NetBSD は OpenBSD に合わせた保守的な選択です）、**それ以外
+  （Linux/FreeBSD/macOS/Windows）は `aws_lc_rs`** です。
+- **HTTP/3（quiche）の暗号バックエンド**もターゲットごとに分かれます。**Linux** は rustls と**同じ `aws-lc-sys` を共有**する
+  構成で quiche をビルドし（証明書は `memfd` 経由で読みます）、**FreeBSD/macOS/Windows/OpenBSD/NetBSD** は
+  **`boringssl-boring-crate`**（外部の `boring` crate。BoringSSL を同梱）でビルドします。`aws-lc-sys` と外部の `boring` crate を
+  同じバイナリに入れると、リンクで BoringSSL/AWS-LC のシンボルが重複して失敗します。これに伴う `AWS_LC_SYS_NO_PREFIX` の値は、
+  [`.cargo/config.toml`](../../../.cargo/config.toml) の `[env]` だけで設定します。
+- **サンドボックス下の HTTP/3 の証明書のリロード**: FreeBSD/OpenBSD/NetBSD/macOS/Windows では、HTTP/3 の証明書の
+  （再）読み込みは、メモリにある PEM のバイト列をそのまま BoringSSL へ渡し、ファイル・パス・memfd を使いません。FreeBSD の
+  capsicum の capability mode 下ではパスを介した `open`/`stat` が `ECAPMODE` で失敗するので、リロードはファイルシステムに
+  触れないようにしています。Linux は `memfd` 経由で証明書を読みます。

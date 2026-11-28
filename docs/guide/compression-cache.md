@@ -304,6 +304,22 @@ Cache keys are generated from:
 > [!CAUTION]
 > **stale_if_error**: When enabled, veil-proxy may serve outdated cached content (up to 1 hour past its expiry) when the backend fails or returns 502/504 errors. This improves availability but may cause **data consistency issues** for applications where real-time accuracy is critical (e.g., financial data, medical records, inventory systems). Evaluate your use case carefully before enabling this feature.
 
+## Static Content Cache and Compressed Variants
+
+HTTP/2 and HTTP/3 static serving, and HTTP/1.1 over userspace TLS (rustls without kTLS), cannot use `sendfile(2)`, so
+without a cache every request reads the whole file again. `[static_file_cache]` (or `[route.static_file_cache]`, off by
+default) keeps the file body in memory: a hit costs no system call, no allocation and no offload round trip. Plaintext
+HTTP/1.1 on Linux serves cached bodies from it and sends other files with `sendfile(2)`. HTTP/1.1 with kTLS, and
+plaintext HTTP/1.1 on FreeBSD, always use `sendfile(2)` and are unaffected. Enable `open_file_cache` together with it:
+both are needed for HTTP/2 and HTTP/3 static serving to avoid offloaded system calls.
+
+With `[static_file_cache]` enabled and `[route.compression]` on, the compressed result of a File route is cached too,
+keyed by path, encoding and compression level (a level changed by a reload never serves an old result). It has no
+switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]`, and is dropped together with
+the body entry whenever that entry is invalidated or replaced (mtime revalidation, expiry, a failed read), so a
+request never gets a compressed copy of old content. HTTP/1.1 uses the same cache and recompresses a file that was
+replaced. Proxied responses are never cached this way.
+
 ## Static File Caches Follow Disk Changes
 
 The static file caches (`open_file_cache` for file metadata and open fds, `static_file_cache` for file bodies,

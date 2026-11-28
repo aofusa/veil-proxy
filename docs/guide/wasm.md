@@ -282,6 +282,12 @@ These keys go directly under `[wasm]`, not under `[wasm.defaults]`:
 | `http_call_max_timeout_ms` | Upper bound on the `timeout_ms` a plugin passes to `proxy_http_call` (a negative value counts as 0) | 60000 |
 | `shared_data_max_keys` | Maximum number of keys in one module's shared data; `proxy_set_shared_data` with a new key beyond it returns `InternalFailure` (existing keys can still be updated) | 100000 |
 
+Plugin gRPC calls (`proxy_grpc_call`, `proxy_grpc_stream`, `proxy_grpc_send`) run on a dedicated thread, never on a
+worker. veil keeps a pool of HTTP/2 connections per upstream (keyed by host, port and TLS; one active stream per
+connection; closed after 60 seconds idle and discarded on GOAWAY or when stream IDs run out). `proxy_grpc_send`
+sends each message at once, and each response message reaches `proxy_on_grpc_receive` as it arrives. Connecting on
+a pool miss blocks only that thread.
+
 ### Default Settings
 
 The `[wasm.defaults]` section allows you to configure global WASM runtime settings. These keys go under `[wasm.defaults]` (the keys of the table above go directly under `[wasm]`):

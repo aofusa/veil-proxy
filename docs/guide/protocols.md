@@ -17,6 +17,19 @@ Supports HTTP/2 (RFC 7540) via TLS ALPN negotiation.
 Server push is not implemented: veil never sends `PUSH_PROMISE` and advertises `SETTINGS_ENABLE_PUSH = 0`
 (major browsers have removed push as well).
 
+### Streaming Requests and Responses
+
+- **Responses**: a response that is not compressed is forwarded to the client as DATA frames while the upstream body
+  arrives (both `Content-Length` and `Transfer-Encoding: chunked`). Each DATA frame obeys the connection and stream
+  flow-control windows, so a slow client slows the upstream down and memory does not grow with the payload size.
+- **Uploads**: for a `Proxy` route whose upstream speaks HTTP/1.1 (not h2c), with `buffering` other than `full`, no
+  Proxy-Wasm body filter and a non-gRPC request, veil opens the upstream connection as soon as the request HEADERS
+  arrive and forwards each DATA frame as a `Transfer-Encoding: chunked` chunk without buffering the body. The receive
+  window is replenished only as chunks are handed to the upstream, so a slow upstream throttles the client.
+  `max_request_body_size` is enforced during the transfer (413 and `RST_STREAM`). Other requests are buffered.
+- **Concurrency**: the requests on one connection are processed concurrently, so one slow upstream response does not
+  stall the other streams of the connection.
+
 ### Enabling
 
 ```bash
@@ -185,6 +198,22 @@ Supports HTTP/3 (RFC 9114) based on QUIC/UDP. Uses Cloudflare's [quiche](https:/
 | Client certificates | `[tls] client_auth` applies to HTTP/3 too: the certificate is checked with the same rules as TCP right after the handshake, before any request is read (F-312; see [TLS](tls.md#requiring-client-certificates)) |
 | Optimistic ACK detection | Skips a packet number whenever the congestion window has doubled since the last check and closes the connection if the client acknowledges it (`[http3] skip_packet_numbers`, default `"on_growth"`) |
 | io_uring pipelined UDP I/O | Receive/send hot path uses pipelined `IORING_OP_RECVMSG`/`IORING_OP_SENDMSG` (batch via `mmsg_batch_size`, default 64); no libc `recvmmsg`/`sendmmsg` on the hot path (F-130) |
+
+### Streaming and Upstream Connections
+
+- **Streaming**: a request streams in both directions when the route is a `Proxy` whose upstream is HTTP/1.1 (plain or
+  TLS) or h2c, `buffering` is not `full` (gRPC ignores `full`), no Proxy-Wasm module applies and the request passes the
+  security checks. A slow client pauses the upstream read and a slow upstream pauses the request body, so memory does
+  not grow with the payload size. A response that is eligible for compression is buffered and then compressed.
+- **h2c upstreams** (HTTP/2 and HTTP/3 front ends): the request opens a stream on the multiplexed upstream connection
+  and is relayed full duplex, so client-streaming and bidirectional gRPC work. gRPC trailers become HTTP/3 or HTTP/2
+  trailers, and a trailers-only response stays a single HEADERS frame.
+- **Buffered requests**: static files, metrics, gRPC to an HTTP/1.1 upstream, routes with a Proxy-Wasm module and
+  `buffering = "full"` are buffered. They never block the connections of the worker, so a slow upstream, file read or
+  Wasm call affects only its own request.
+- **Upstream keep-alive**: HTTP/1.1 upstream connections from HTTP/3 workers (plain and TLS, streaming and buffered)
+  are pooled per worker. `[security] max_idle_connections_per_host` and `idle_connection_timeout_secs` apply, and an
+  idle connection is checked for liveness before it is reused, as for HTTP/1.1 and HTTP/2.
 
 ### Enabling
 

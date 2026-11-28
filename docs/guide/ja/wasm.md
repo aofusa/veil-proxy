@@ -269,6 +269,12 @@ allowed_properties = ["plugin_data.*"]
 | `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす） | 60000 |
 | `shared_data_max_keys` | 1 モジュールの shared data のキーの数の上限。超える新しいキーの `proxy_set_shared_data` は `InternalFailure` を返す（既存のキーは更新できる） | 100000 |
 
+プラグインの gRPC 呼び出し（`proxy_grpc_call`・`proxy_grpc_stream`・`proxy_grpc_send`）は専用のスレッドで動き、ワーカーでは動きません。
+veil は上流ごとに HTTP/2 の接続をプールします（キーはホスト・ポート・TLS の有無。1 接続につき動いているストリームは 1 本。
+アイドルが 60 秒続くと閉じ、GOAWAY を受けたときやストリーム ID を使い切ったときは捨てます）。`proxy_grpc_send` は
+メッセージを受け取るたびにすぐ送り、応答のメッセージは届くたびに `proxy_on_grpc_receive` へ渡します。プールに無くて接続を張る間も、
+止まるのはそのスレッドだけです。
+
 ### デフォルト設定
 
 `[wasm.defaults]` セクションでは、WASMランタイムのグローバル設定を行えます。次のキーは `[wasm.defaults]` に書きます（前の表のキーは `[wasm]` に直接書きます）。
