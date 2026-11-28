@@ -9,14 +9,14 @@ Veil provides a WASM extension system fully compliant with Proxy-Wasm ABI v0.2.1
 ### Features
 
 - **Proxy-Wasm v0.2.1 Compliant**: 100% compatible with Nginx/Envoy
-- **AOT Compilation & Auto-Cache**: Modules are AOT-compiled; a sidecar named after the module's content (`<module>.wasm.<hash>.cwasm`, the xxh3-128 of the `.wasm`) is generated next to each `.wasm` on first load and reused via `deserialize` on subsequent startups. A changed `.wasm` gets a new cache whatever its mtime, so restoring an older module (`cp -p`, tar, a package downgrade) never loads the newer module's native code; the cache of the previous content is removed once the new one is written. A cache from another wasmtime version is recompiled, and any error falls back to recompilation. veil does not read the old `<module>.wasm.cwasm` and `<module>.wasm.pulley.cwasm` names and does not remove them; delete them unless the configuration names them. Explicit `.cwasm` paths are also supported.
+- **AOT Compilation & Auto-Cache**: Modules are AOT-compiled; a sidecar named after the module's content (`<module>.wasm.<hash>.cwasm`, the xxh3-128 of the `.wasm`) is generated next to each `.wasm` on first load and reused via `deserialize` on subsequent startups. A changed `.wasm` gets a new cache whatever its mtime, so restoring an older module (`cp -p`, tar, a package downgrade) never loads the newer module's native code; the cache of the previous content is removed once the new one is written. A cache from another wasmtime version is recompiled, and any error falls back to recompilation. Explicit `.cwasm` paths are also supported.
 - **Pooling Allocator**: High-speed instance creation
 - **Async Execution (no Head-of-Line blocking)**: Modules run on wasmtime async support with cooperative yielding (a callback that keeps running yields about every millisecond of run time, `yield_interval_us`; with `metering = "clock"` the first yield comes within about 10 ms of its start), so a CPU-heavy filter cannot stall the io_uring worker's other I/O. With the native JIT the run time is measured with wasmtime epochs and the thread's CPU time (`[wasm] metering = "clock"`), which adds no per-instruction accounting to the guest code
 - **Capability Restrictions**: Fine-grained per-module permission control (all disabled by default)
-- **Optional Pulley Interpreter** (`[wasm] interpreter = true`, F-135): runs Wasm through wasmtime's Pulley portable-bytecode interpreter instead of the Cranelift native JIT, emitting no native code at all. Useful on hosts with W^X constraints or where executable `mmap` cannot be granted. Slower than the native JIT. Default is `false` (Cranelift JIT). The AOT sidecar cache uses a distinct filename (`.pulley.cwasm`) so JIT and Pulley builds never fight over — or invalidate — the same cache file. **On OpenBSD (any arch), NetBSD (any arch), and FreeBSD aarch64 this setting is always ignored and Pulley is always used** (B-52/B-55). On OpenBSD and NetBSD, with `[wasm] enabled = true`, every configuration load (startup and reload) logs a warning unless `interpreter = true` is set (the default `false` included); FreeBSD aarch64 logs none. **On NetBSD, run `paxctl +m <binary>` on the veil binary first**: NetBSD enforces PaX MPROTECT system-wide, so the runtime `mmap`/`mprotect` of executable memory fails with `EACCES` even under Pulley (see [Platform Support](platforms.md))
-- **HTTP/3 parity with HTTP/1.1/HTTP/2** (F-132): the HTTP/3 path now runs the full filter lifecycle — `on_log` fires from every exit point (including early `LocalResponse` returns), `Backend::File` static-serving routes also get the `on_response_headers` filter applied, and `Backend::Proxy` routes run request/response body filters (`on_request_body`/`on_response_body`, applied once with `end_of_stream=true` since HTTP/3 already buffers the whole body when a WASM module is configured). A response body rewrite updates `content-length` to match, avoiding the H3 message-framing error nghttp3 raises on a mismatch/duplicate.
-- **gRPC trailer filtering** (F-133, F-313): `on_request_trailers`/`on_response_trailers` run over HTTP/2 and HTTP/3 alike, so a module can rewrite `grpc-status`/`grpc-message` on the trailers of a response from an HTTP/2 upstream (h2c, or h2 over TLS), or reject a request based on client-sent request trailers (via `LocalResponse`). Request trailers are only observed this way (there is no client-trailer forwarding to the backend); response trailer `Pause`/`LocalResponse` is not applied on either protocol (over HTTP/2 the HEADERS/DATA are already sent by that point), so the original trailers are kept and a warning is logged.
-- **L4 network filter (Proxy-Wasm `StreamContext` ABI)** (F-133): `[[l4]]` TCP listeners can attach WASM modules via `wasm_modules = ["name"]` to inspect/rewrite raw bytes (`proxy_on_new_connection`, `proxy_on_downstream_data`, `proxy_on_upstream_data`, `proxy_on_downstream_connection_close`, `proxy_on_upstream_connection_close`), using `BufferType::DownstreamData`/`UpstreamData` (values `2`/`3`) via `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes`, and can close the connection via `proxy_close_stream`. **Zero cost when unset**: an empty `wasm_modules` list (the default) takes the same `splice`/zero-copy path as before with one added `is_empty()` branch per connection. When modules are configured, the listener switches (once, at connection setup) to a userspace-buffer copy loop instead of `splice`, since the data must be visible to WASM.
+- **Optional Pulley Interpreter** (`[wasm] interpreter = true`): runs Wasm through wasmtime's Pulley portable-bytecode interpreter instead of the Cranelift native JIT, emitting no native code at all. Useful on hosts with W^X constraints or where executable `mmap` cannot be granted. Slower than the native JIT. Default is `false` (Cranelift JIT). The AOT sidecar cache uses a distinct filename (`.pulley.cwasm`) so JIT and Pulley builds never fight over — or invalidate — the same cache file. **On OpenBSD (any arch), NetBSD (any arch), and FreeBSD aarch64 this setting is always ignored and Pulley is always used**. On OpenBSD and NetBSD, with `[wasm] enabled = true`, every configuration load (startup and reload) logs a warning unless `interpreter = true` is set (the default `false` included); FreeBSD aarch64 logs none. **On NetBSD, run `paxctl +m <binary>` on the veil binary first**: NetBSD enforces PaX MPROTECT system-wide, so the runtime `mmap`/`mprotect` of executable memory fails with `EACCES` even under Pulley (see [Platform Support](platforms.md))
+- **HTTP/3 parity with HTTP/1.1/HTTP/2**: the HTTP/3 path now runs the full filter lifecycle — `on_log` fires from every exit point (including early `LocalResponse` returns), static-file routes also get the `on_response_headers` filter applied, and proxy routes run request/response body filters (`on_request_body`/`on_response_body`, applied once with `end_of_stream=true` since HTTP/3 already buffers the whole body when a WASM module is configured). A response body rewrite updates `content-length` to match, so the HTTP/3 message framing stays valid.
+- **gRPC trailer filtering**: `on_request_trailers`/`on_response_trailers` run over HTTP/2 and HTTP/3 alike, so a module can rewrite `grpc-status`/`grpc-message` on the trailers of a response from an HTTP/2 upstream (h2c, or h2 over TLS), or reject a request based on client-sent request trailers (via `LocalResponse`). Request trailers are only observed this way (there is no client-trailer forwarding to the backend); response trailer `Pause`/`LocalResponse` is not applied on either protocol (over HTTP/2 the HEADERS/DATA are already sent by that point), so the original trailers are kept and a warning is logged.
+- **L4 network filter (Proxy-Wasm `StreamContext` ABI)**: `[[l4]]` TCP listeners can attach WASM modules via `wasm_modules = ["name"]` to inspect/rewrite raw bytes (`proxy_on_new_connection`, `proxy_on_downstream_data`, `proxy_on_upstream_data`, `proxy_on_downstream_connection_close`, `proxy_on_upstream_connection_close`), using `BufferType::DownstreamData`/`UpstreamData` (values `2`/`3`) via `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes`, and can close the connection via `proxy_close_stream`. **Zero cost when unset**: an empty `wasm_modules` list (the default) takes the `splice`/zero-copy path with no added cost. When modules are configured, the listener switches (once, at connection setup) to a userspace-buffer copy loop instead of `splice`, since the data must be visible to WASM.
 
 ### Build
 
@@ -30,7 +30,7 @@ cargo build --release --features wasm
 [wasm]
 enabled = true
 
-# Run Wasm via the Pulley interpreter instead of the Cranelift native JIT (F-135).
+# Run Wasm via the Pulley interpreter instead of the Cranelift native JIT.
 # Default: false. On OpenBSD, NetBSD and FreeBSD aarch64 Pulley is used whatever this value is.
 # interpreter = false
 
@@ -71,7 +71,7 @@ allowed_upstreams = ["webdis"]  # Allowed HTTP call destinations
 
 **Note**: To apply WASM modules to specific routes, use the `modules` field in the route configuration (see Routing section).
 
-### Plugin Configuration (F-148)
+### Plugin Configuration
 
 `configuration` is the byte string handed to the module as its Proxy-Wasm *plugin configuration*
 (`proxy_on_configure` / `proxy_get_buffer(PluginConfiguration)`). It can be written **either** as a
@@ -159,7 +159,7 @@ The request-body phase runs when the request has a body and at least one of the 
 `on_http_request_body` once with `end_of_stream = true`. The callback can read the request path, method
 and headers as well. If the module replaces the body, veil sends the new body upstream with a matching
 `Content-Length` (a chunked request is forwarded with `Content-Length`, without `Expect`). Routes without such a
-module keep streaming the body upstream as before. For a chunked request with `Expect: 100-continue`, veil sends
+module keep streaming the body upstream. For a chunked request with `Expect: 100-continue`, veil sends
 `100 Continue` before reading the body (a request with `Content-Length` already gets it before the filters run).
 
 The response-body phase runs when at least one of the route's modules has `allow_response_body_read = true`. veil
@@ -276,7 +276,7 @@ These keys go directly under `[wasm]`, not under `[wasm.defaults]`:
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `interpreter` | Run Wasm via the Pulley interpreter instead of the Cranelift native JIT (F-135). On OpenBSD, NetBSD and FreeBSD aarch64 Pulley is used whatever this value is | false |
+| `interpreter` | Run Wasm via the Pulley interpreter instead of the Cranelift native JIT. On OpenBSD, NetBSD and FreeBSD aarch64 Pulley is used whatever this value is | false |
 | `metering` | How `max_execution_time_ms` and `yield_interval_us` are measured. `clock`: a thread advances the wasmtime epoch every 10 ms while filters run, every `yield_interval_us` while a callback has been running for more than 5 ms, and every 100 ms when no filter has run for a while (each period at most a quarter of `max_execution_time_ms`); a running callback checks it at function entries and loop back-edges and adds the CPU time its thread used since the last check, so time taken by other threads on a busy machine or spent waiting for the disk on a page fault is not charged (on Windows, which has no precise thread CPU clock, the wall time between checks, up to 10 ms per check). Each wake of the thread takes a CPU from a worker, which is why it runs at `yield_interval_us` only for long callbacks: waking it every millisecond while requests flow cost about 15% more CPU per Wasm request with the epoll backend in veil's measurements. `fuel`: wasmtime fuel counts guest instructions, which makes the guest code run slower (3–14% more CPU per Wasm request in veil's measurements) and is needed for `veil_wasm_fuel_consumed_total`. The default is `clock` with the native JIT and `fuel` on the Pulley interpreter (`interpreter = true`, and always on OpenBSD, NetBSD and FreeBSD aarch64), where guest code is 10–30 times slower and a time budget would cut off modules that fit in fuel. An engine setting: a module given as an explicit `.cwasm` must be compiled with the same metering, and changing it recompiles the sidecar caches | `clock` (`fuel` on Pulley) |
 | `grpc_connect_timeout_ms` | Upper bound on connecting (TCP and TLS) to a gRPC upstream for `proxy_grpc_call`/`proxy_grpc_stream`. A longer guest `timeout_ms` still gives up connecting after this time, so an unreachable upstream does not stall every plugin's gRPC calls. At most 4096 calls and 4096 stream messages wait for the gRPC thread; beyond that the host call returns `InternalFailure` | 5000 |
 | `http_call_max_timeout_ms` | Upper bound on the `timeout_ms` a plugin passes to `proxy_http_call` (a negative value counts as 0) | 60000 |
@@ -328,7 +328,7 @@ when `on_http_request_headers` returns `Pause` before the body (`end_of_stream =
 or that has nothing to wait for, is an `unsupported_pause` failure. After a `dispatch_http_call`, the request goes on
 only when `proxy_on_http_call_response` resumes it (`resume_http_request`, i.e. `proxy_continue_stream`) or sends a
 local response; a filter that does neither, or that still has calls pending after `max_http_calls` rounds, stays paused
-and is handled as above (before 0.11.0 such a request went on). WebSocket upgrades (HTTP/1.1 and the extended CONNECT of
+and is handled as above. WebSocket upgrades (HTTP/1.1 and the extended CONNECT of
 HTTP/2 and HTTP/3) run no body phase, so `on_http_request_headers` sees `end_of_stream = true` there.
 
 L4 network filters (`[[l4]] wasm_modules`) follow the same `failure_policy`: under `fail_closed` (the default) a failing
@@ -336,7 +336,7 @@ L4 network filters (`[[l4]] wasm_modules`) follow the same `failure_policy`: und
 `new_connection`, `downstream_data` or `upstream_data`); under `fail_open` the module is skipped. When
 `proxy_on_downstream_data`/`proxy_on_upstream_data` returns `Pause`, veil does not forward the bytes: it holds them and
 passes them again, followed by the next bytes read, on the next call. If more than 1 MiB is held, the connection is
-closed. Before 0.11.0, L4 filters always continued after a failure and forwarded the bytes on `Pause`.
+closed.
 
 At startup and on reload veil runs each module's `_start`, `proxy_on_vm_start` and `proxy_on_configure` once. If one
 traps or returns `false` (for example the plugin rejects its configuration), the configuration is rejected: startup
@@ -357,8 +357,8 @@ executable memory, so such a reload works as usual. With `seccomp_mode = "log"` 
 a reload that has to compile modules through and logs a warning, so the kernel log shows only the compilations that
 `filter` and `strict` would reject.
 
-Versions before 0.11.0 always continued after a failure (as `fail_open` does now, without the metric). Set
-`failure_policy = "fail_open"` in `[wasm.defaults]` to keep that behavior.
+With `failure_policy = "fail_open"` (set it in `[wasm.defaults]`) a failing filter never rejects a request or
+connection: the module is skipped and processing continues.
 
 #### Pooling Allocator Settings
 
@@ -385,10 +385,10 @@ The `[wasm.defaults.pooling]` section configures the pooling allocator for high-
 | `allow_response_headers_write` | Modify response headers | false |
 | `allow_response_body_read` | Read response body | false |
 | `allow_response_body_write` | Modify response body | false |
-| `allow_downstream_data_read` | Read L4 downstream (client → proxy) connection data (F-133) | false |
-| `allow_downstream_data_write` | Modify L4 downstream connection data (F-133) | false |
-| `allow_upstream_data_read` | Read L4 upstream (proxy → backend) connection data (F-133) | false |
-| `allow_upstream_data_write` | Modify L4 upstream connection data (F-133) | false |
+| `allow_downstream_data_read` | Read L4 downstream (client → proxy) connection data | false |
+| `allow_downstream_data_write` | Modify L4 downstream connection data | false |
+| `allow_upstream_data_read` | Read L4 upstream (proxy → backend) connection data | false |
+| `allow_upstream_data_write` | Modify L4 upstream connection data | false |
 | `allow_send_local_response` | Send local response | false |
 | `allow_http_calls` | HTTP external calls | false |
 | `allowed_upstreams` | Upstreams `proxy_http_call`/`proxy_grpc_call` may call. Empty allows every upstream group | [] |

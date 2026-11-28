@@ -9,14 +9,14 @@ VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供
 ### 特徴
 
 - **Proxy-Wasm v0.2.1準拠**: Nginx/Envoyと100%互換
-- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。`.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動する。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読まない。新しいキャッシュを書いたら前の中身のキャッシュは消す。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックする。以前の名前 `<モジュール>.wasm.cwasm` と `<モジュール>.wasm.pulley.cwasm` はもう読まず、消しもしない（設定で指定していなければ消してよい）。明示的な `.cwasm` パス指定も可。
+- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。`.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動する。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読まない。新しいキャッシュを書いたら前の中身のキャッシュは消す。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックする。明示的な `.cwasm` パス指定も可。
 - **Pooling Allocator**: 高速なインスタンス化
 - **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごと。`yield_interval_us`。`metering = "clock"` では最初の yield は始めてから約 10ms 以内）で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせない。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測る（`[wasm] metering = "clock"`。ゲストのコードに命令ごとの計量を入れない）
 - **Capability制限**: モジュールごとの細かい権限制御（デフォルト全て無効）
-- **Pulley インタープリタ選択**（`[wasm] interpreter = true`、F-135）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しない。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向け。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避ける。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われる**（B-52/B-55）。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません。**NetBSD では先に veil のバイナリへ `paxctl +m <バイナリ>` を実行してください**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗します（[プラットフォーム対応](platforms.md)を参照）
-- **HTTP/3 が HTTP/1.1・HTTP/2 と同等のライフサイクルに対応**（F-132）: HTTP/3 経路でも `on_log` がすべての離脱点（`LocalResponse` による早期 return を含む）から確実に呼ばれるようになり、`Backend::File`（静的配信）ルートにも `on_response_headers` フィルタが適用される。`Backend::Proxy` ルートではリクエスト/レスポンスボディフィルタ（`on_request_body`/`on_response_body`）も動作する（HTTP/3 は WASM 適用時に本文全体を既にバッファしているため `end_of_stream=true` の1回呼びで実装）。レスポンス本文を書き換えた場合は `content-length` を新しい長さへ更新し、nghttp3 の `H3_MESSAGE_ERROR`（本文長不一致・重複)を回避する。
-- **gRPC トレイラーフィルタ**（F-133・F-313）: HTTP/2 と HTTP/3 のどちらでも `on_request_trailers`/`on_response_trailers` が実行され、HTTP/2 の上流（h2c・TLS 上の h2）の応答のトレイラーの `grpc-status`/`grpc-message` を書き換えたり、クライアント送信のリクエストトレイラーを見て `LocalResponse` でリクエストを拒否できる。リクエストトレイラーは観測のみ（バックエンドへの転送機構は無い）。レスポンストレイラーの `Pause`/`LocalResponse` はどちらのプロトコルでも適用せず（HTTP/2 は HEADERS/DATA が送出済み）、元のトレイラーをそのまま通して警告ログを出す。
-- **L4 network filter（Proxy-Wasm `StreamContext` ABI）**（F-133）: `[[l4]]` TCP リスナーに `wasm_modules = ["name"]` を指定すると、生バイト列を検査・書き換えできる（`proxy_on_new_connection`、`proxy_on_downstream_data`、`proxy_on_upstream_data`、`proxy_on_downstream_connection_close`、`proxy_on_upstream_connection_close`）。データは `BufferType::DownstreamData`/`UpstreamData`（値 `2`/`3`）として `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes` 経由でアクセスし、`proxy_close_stream` で接続をクローズできる。**未設定時はコスト増なし**: `wasm_modules` が空（既定）なら従来どおり `splice`/ゼロコピー経路のまま `is_empty()` 判定 1 つだけが追加コスト。モジュールを設定すると（接続確立時に1回だけ）`splice` を使わないユーザー空間バッファ経由の転送へ切り替わる（WASM にデータを見せる必要があるため）。
+- **Pulley インタープリタ選択**（`[wasm] interpreter = true`）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しない。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向け。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避ける。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われる**。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません。**NetBSD では先に veil のバイナリへ `paxctl +m <バイナリ>` を実行してください**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗します（[プラットフォーム対応](platforms.md)を参照）
+- **HTTP/3 が HTTP/1.1・HTTP/2 と同等のライフサイクルに対応**: HTTP/3 経路でも `on_log` がすべての離脱点（`LocalResponse` による早期 return を含む）から確実に呼ばれるようになり、静的配信のルートにも `on_response_headers` フィルタが適用される。プロキシのルートではリクエスト/レスポンスボディフィルタ（`on_request_body`/`on_response_body`）も動作する（HTTP/3 は WASM 適用時に本文全体を既にバッファしているため `end_of_stream=true` の1回呼びで実装）。レスポンス本文を書き換えた場合は `content-length` を新しい長さへ更新し、HTTP/3 のメッセージのフレーミングが不正になるのを避ける。
+- **gRPC トレイラーフィルタ**: HTTP/2 と HTTP/3 のどちらでも `on_request_trailers`/`on_response_trailers` が実行され、HTTP/2 の上流（h2c・TLS 上の h2）の応答のトレイラーの `grpc-status`/`grpc-message` を書き換えたり、クライアント送信のリクエストトレイラーを見て `LocalResponse` でリクエストを拒否できる。リクエストトレイラーは観測のみ（バックエンドへの転送機構は無い）。レスポンストレイラーの `Pause`/`LocalResponse` はどちらのプロトコルでも適用せず（HTTP/2 は HEADERS/DATA が送出済み）、元のトレイラーをそのまま通して警告ログを出す。
+- **L4 network filter（Proxy-Wasm `StreamContext` ABI）**: `[[l4]]` TCP リスナーに `wasm_modules = ["name"]` を指定すると、生バイト列を検査・書き換えできる（`proxy_on_new_connection`、`proxy_on_downstream_data`、`proxy_on_upstream_data`、`proxy_on_downstream_connection_close`、`proxy_on_upstream_connection_close`）。データは `BufferType::DownstreamData`/`UpstreamData`（値 `2`/`3`）として `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes` 経由でアクセスし、`proxy_close_stream` で接続をクローズできる。**未設定時はコスト増なし**: `wasm_modules` が空（既定）なら`splice`/ゼロコピー経路のままで、追加のコストはない。モジュールを設定すると（接続確立時に1回だけ）`splice` を使わないユーザー空間バッファ経由の転送へ切り替わる（WASM にデータを見せる必要があるため）。
 
 ### ビルド
 
@@ -30,7 +30,7 @@ cargo build --release --features wasm
 [wasm]
 enabled = true
 
-# Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する（F-135）。
+# Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する。
 # デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く。
 # interpreter = false
 
@@ -71,16 +71,16 @@ allowed_upstreams = ["webdis"]  # HTTP呼び出し許可先
 
 **注意**: 特定のルートにWASMモジュールを適用するには、ルート設定の`modules`フィールドを使用してください（ルーティングセクションを参照）。
 
-### プラグイン設定の記述方法（F-148）
+### プラグイン設定の記述方法
 
 `configuration` は、モジュールへ Proxy-Wasm の *plugin configuration*
 （`proxy_on_configure` / `proxy_get_buffer(PluginConfiguration)`）として渡されるバイト列です。
-**文字列**（従来方式。バイト列をそのまま渡す。多くは JSON）と
+**文字列**（バイト列をそのまま渡す。多くは JSON）と
 **TOML テーブル**（JSON オブジェクトへ変換してから渡すため、モジュール側の実装は変更不要）の
 どちらでも記述できます。
 
 ```toml
-# 1. 文字列形式（従来どおり。バイト列は 1 バイトも変わらない）
+# 1. 文字列形式（バイト列は 1 バイトも変わらない）
 [[wasm.modules]]
 name = "header_filter"
 path = "/etc/veil/wasm/header_filter.wasm"
@@ -157,7 +157,7 @@ Proxy-Wasm の順（ヘッダ → 本文 → トレーラ）で走る。
 veil は本文を全部読んでから（Content-Length・chunked。上限は `max_request_body_size`・`max_chunked_body_size`、超えたら
 `413`）`on_http_request_body` を `end_of_stream = true` で 1 回呼ぶ。コールバックからは要求のパス・メソッド・ヘッダも読める。
 モジュールが本文を書き換えたら、新しい本文を合った `Content-Length` で上流へ送る（chunked の要求も `Content-Length` で送り、
-`Expect` は外す）。そういうモジュールの無いルートは、今までどおり本文を上流へ流す。`Expect: 100-continue` の chunked の要求には、
+`Expect` は外す）。そういうモジュールの無いルートは、本文をそのまま上流へ流す。`Expect: 100-continue` の chunked の要求には、
 本文を読む前に `100 Continue` を返す（`Content-Length` の要求にはフィルタより前に返している）。
 
 応答本文のフェーズは、ルートのモジュールのどれかが `allow_response_body_read = true` のときに走る。veil は上流の応答を全部読んでから
@@ -165,7 +165,7 @@ veil は本文を全部読んでから（Content-Length・chunked。上限は `m
 `disk_buffer_path` があればフィルタを通さずに送る）`on_http_response_body` を `end_of_stream = true` で 1 回呼ぶ。書き換えた本文は
 合った `Content-Length` で送り、`[route.compression]` はフィルタの後の本文を圧縮する。このフェーズのローカル応答は上流の応答の代わりに返す。
 `HEAD`・`1xx`・`204`・`304`・gRPC の応答では呼ばない。そういうルートの応答は `[route.cache]` に保存しない（キャッシュに当たるとフィルタを
-通らないため）。そういうモジュールの無いルートは今までどおり応答を流す。
+通らないため）。そういうモジュールの無いルートは応答をそのまま流す。
 
 HTTP/1.1 では、フィルタのローカル応答（`send_local_response`）の後も接続を続け、本文の後ろにパイプラインで届いた要求を
 続けて処理する。ローカル応答の本文は、`HEAD` の要求（`Content-Length` は本文の長さのまま）と `1xx`・`204`・`304` では送らない。
@@ -263,7 +263,7 @@ allowed_properties = ["plugin_data.*"]
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
-| `interpreter` | Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する（F-135）。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く | false |
+| `interpreter` | Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く | false |
 | `metering` | `max_execution_time_ms` と `yield_interval_us` の測り方。`clock`: フィルタが走っている間はスレッドが 10ms ごとに wasmtime のエポックを進め、コールバックが 5ms を超えて走り続けている間は `yield_interval_us` ごと、しばらくフィルタが走っていなければ 100ms ごとに進める（どの周期も `max_execution_time_ms` の 4 分の 1 まで）。走っているコールバックが関数の入口とループの戻りでそれを見て、前に見たときからそのスレッドが使った CPU 時間を足す。混んだ機械で他のスレッドに CPU を取られていた時間・ページフォールトでディスクを待った時間は数えない（スレッドの CPU 時間を細かく読めない Windows は、見るまでの実時間を 1 回につき 10ms まで数える）。スレッドが起きるたびにワーカーの CPU を 1 つ奪うので、`yield_interval_us` の周期で回すのは長く走るコールバックがいる間だけにしている（要求が流れている間ずっと 1ms ごとに起こすと、veil の計測で epoll のバックエンドの Wasm の 1 要求の CPU が約 15% 多かった）。`fuel`: wasmtime の fuel でゲストの命令を数える。ゲストのコードが遅くなり（veil の計測で Wasm の 1 要求の CPU が 3〜14% 多い）、`veil_wasm_fuel_consumed_total` はこちらでだけ記録する。既定はネイティブ JIT では `clock`、Pulley インタープリタ（`interpreter = true`。OpenBSD・NetBSD・FreeBSD aarch64 は常に）では `fuel`（ゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていたモジュールが上限を超える）。エンジンの設定なので、`.cwasm` を直接指定するモジュールは同じ方式でコンパイルしたものに限り、変えるとサイドカーのキャッシュを作り直す | `clock`（Pulley では `fuel`） |
 | `grpc_connect_timeout_ms` | `proxy_grpc_call`・`proxy_grpc_stream` で gRPC の上流へ接続する（TCP と TLS）時間の上限。ゲストの `timeout_ms` が長くても接続はこの時間で諦める（到達できない上流で全プラグインの gRPC が止まらないように）。gRPC のスレッドが取り込む前の呼び出し・ストリームのメッセージはそれぞれ 4096 件までで、超えるとホスト関数は `InternalFailure` を返す | 5000 |
 | `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす） | 60000 |
@@ -310,15 +310,14 @@ Envoy の `FAIL_CLOSED` と違い、1 つの要求の失敗で後の要求は失
 待つ `Pause` や、待つものの無い `Pause` は `unsupported_pause` の失敗になる。`dispatch_http_call` の後は、
 `proxy_on_http_call_response` が要求を再開する（`resume_http_request`、つまり `proxy_continue_stream`）かローカル応答を返したときだけ
 要求を続ける。どちらもしないフィルタや、`max_http_calls` 回を過ぎてもコールが残るフィルタは Pause のままで、上と同じに扱う
-（0.11.0 より前は続けていた）。WebSocket のアップグレード（HTTP/1.1 と HTTP/2・HTTP/3 の拡張 CONNECT）は本文の段を走らせないので、
+。WebSocket のアップグレード（HTTP/1.1 と HTTP/2・HTTP/3 の拡張 CONNECT）は本文の段を走らせないので、
 `on_http_request_headers` には `end_of_stream = true` を渡す。
 
 L4 のネットワークフィルタ（`[[l4]] wasm_modules`）も同じ `failure_policy` に従う: `fail_closed`（既定）では
 `proxy_on_new_connection`・`proxy_on_downstream_data`・`proxy_on_upstream_data` が失敗すると接続を閉じる（`phase` は
 `new_connection`・`downstream_data`・`upstream_data`）。`fail_open` ではそのモジュールを飛ばす。
 `proxy_on_downstream_data`・`proxy_on_upstream_data` が `Pause` を返すと、veil はそのバイトを転送せずに持ち、次に読んだ
-バイトを後ろに付けて次の呼び出しでもう一度渡す。持つ量が 1 MiB を超えると接続を閉じる。0.11.0 より前の L4 のフィルタは
-失敗しても常に続け、`Pause` でもバイトを転送していた。
+バイトを後ろに付けて次の呼び出しでもう一度渡す。持つ量が 1 MiB を超えると接続を閉じる。
 
 起動時とリロード時に、各モジュールの `_start`・`proxy_on_vm_start`・`proxy_on_configure` を 1 回走らせる。トラップしたり `false` を
 返したり（プラグインが設定を拒否した等）したら設定を拒否する（起動は失敗し、リロードは前の設定のまま）。
@@ -332,11 +331,11 @@ Linux で `[security] seccomp_mode = "filter"`・`"strict"` のときは、起�
 ネイティブのコードへコンパイルできない。リロードの `[wasm]` とモジュール・`data_files` のファイルが変わっていなければ、動いている
 モジュールをそのまま使い（`_start`・`proxy_on_configure` は走らせ直さない）、残りの設定を反映する。`[wasm]` かそれらのファイルを
 変えたリロードは拒否し、前の設定のまま動く（変更は再起動で反映する）。`interpreter = true` のモジュールは実行可能なメモリが
-要らないので、そのようなリロードも従来どおり反映する。`seccomp_mode = "log"` も同じように判断し、コンパイルが要るリロードは
+要らないので、そのようなリロードもそのまま反映する。`seccomp_mode = "log"` も同じように判断し、コンパイルが要るリロードは
 通して警告を出す（カーネルの記録には `filter`・`strict` で拒否されるコンパイルだけが残る）。
 
-0.11.0 より前は失敗しても常に続けていた（今の `fail_open` と同じ。メトリクスは無かった）。`[wasm.defaults]` に
-`failure_policy = "fail_open"` を書くと以前と同じになる。
+`failure_policy = "fail_open"`（`[wasm.defaults]` に書きます）では、失敗したフィルタは要求も接続も拒否せず、
+そのモジュールを飛ばして処理を続けます。
 
 #### Poolingアロケータ設定
 
@@ -363,10 +362,10 @@ Linux で `[security] seccomp_mode = "filter"`・`"strict"` のときは、起�
 | `allow_response_headers_write` | レスポンスヘッダー書き換え | false |
 | `allow_response_body_read` | レスポンスボディ読み取り | false |
 | `allow_response_body_write` | レスポンスボディ書き換え | false |
-| `allow_downstream_data_read` | L4 downstream（クライアント→proxy）接続データ読み取り（F-133） | false |
-| `allow_downstream_data_write` | L4 downstream 接続データ書き換え（F-133） | false |
-| `allow_upstream_data_read` | L4 upstream（proxy→バックエンド）接続データ読み取り（F-133） | false |
-| `allow_upstream_data_write` | L4 upstream 接続データ書き換え（F-133） | false |
+| `allow_downstream_data_read` | L4 downstream（クライアント→proxy）接続データ読み取り | false |
+| `allow_downstream_data_write` | L4 downstream 接続データ書き換え | false |
+| `allow_upstream_data_read` | L4 upstream（proxy→バックエンド）接続データ読み取り | false |
+| `allow_upstream_data_write` | L4 upstream 接続データ書き換え | false |
 | `allow_send_local_response` | ローカルレスポンス送信 | false |
 | `allow_http_calls` | HTTP外部呼び出し | false |
 | `allowed_upstreams` | `proxy_http_call`・`proxy_grpc_call` が呼べる上流。空なら全上流グループを許す | [] |
