@@ -125,7 +125,15 @@ Clients that don't support HTTP/2 automatically fall back to HTTP/1.1.
 ### H2C (HTTP/2 Cleartext) Server
 
 Veil can also serve h2c (HTTP/2 cleartext, prior knowledge mode, RFC 7540 §3.4) without TLS. h2c and plaintext
-HTTP/1.1 are accepted on the plaintext listener `[server].listen_cleartext`, told apart by protocol detection (F-200).
+HTTP/1.1 are accepted on the plaintext listener `[server].listen_cleartext`, told apart by protocol detection.
+
+#### Features
+
+- **Prior knowledge mode**: h2c connections per RFC 7540 Section 3.4
+- **Automatic protocol detection**: the plaintext listener tells h2c and plaintext HTTP/1.1 apart (TLS goes on the separate `listen` listener)
+- **For internal networks**: the traffic is plaintext, so use it in production only on internal networks
+
+#### Enabling
 
 ```bash
 # Build with the HTTP/2 feature
@@ -141,16 +149,20 @@ enable_secure_redirect = false      # serve plaintext (the default is a 301 to H
 # allow_h2c = true                  # accept h2c (GOAWAY when false)
 ```
 
+#### Usage
+
 ```bash
+# Test an h2c connection with curl
 curl --http2-prior-knowledge http://localhost:8080/
 ```
 
-Notes:
+#### Notes
 
 - Requires `--features http2`.
 - The TLS listener (`[server].listen`) never accepts plaintext; put h2c / plaintext HTTP/1.1 on `listen_cleartext`
   (a separate port). With no `listen`, the server is plaintext-only and needs no `[tls]`.
 - There is no ALPN negotiation (prior knowledge). Do not expose plaintext listeners to untrusted networks.
+- Protocol detection is done on the first few bytes of the connection.
 - See [Listeners](configuration.md#listeners-listen-and-listen_cleartext) for the full rules and the migration table.
 - To run several TLS and plaintext listeners in one process (for example HTTP/1.1-only TLS, h2c-only and
   HTTP/2 + HTTP/3 on different ports), use `[[listener]]`; each listener sets its own `http2`, `http3`, `allow_http`
@@ -274,6 +286,9 @@ alt_svc_enabled = true          # default: true; set false to suppress advertisi
 
 - HTTP/3 is UDP-based, so **kTLS cannot be used** (doesn't use TCP)
 - UDP port 443 must be opened in the firewall
+- On the Linux io_uring backend the UDP receive path can be switched with two environment variables (they are not config keys):
+  - `VEIL_H3_MULTISHOT=0` turns off the pipelined `IORING_OP_RECVMSG` receive and falls back to POLL + `recvmmsg`/`sendmmsg` (the reactor backends always use that path).
+  - `VEIL_H3_BUFRING=1` (**experimental**, off by default) receives with `IORING_RECV_MULTISHOT` backed by a registered provided buffer ring (`IORING_REGISTER_PBUF_RING`). It has not been verified on real hardware, because the kernels it was tried on rejected the ring registration with `EINVAL`. If registration or arming fails, veil falls back to the pipelined receive automatically.
 - When `[http3] enabled = true`, HTTP/1.1 and HTTP/2 responses advertise HTTP/3 via `Alt-Svc` (all options under `[http3]`: `alt_svc_enabled`, optional `alt_svc` / `alt_svc_ma_secs`)
 
 ## WebSocket Support

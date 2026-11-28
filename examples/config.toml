@@ -1438,10 +1438,10 @@ watch = false
 #
 # 【環境変数による受信バックエンドの切替（設定キーではない）】
 #   VEIL_H3_MULTISHOT=0 … io_uring の RECVMSG バックエンドを無効化し POLL + recvmmsg へ落とす
-#   VEIL_H3_BUFRING=1   … 真の IORING_RECV_MULTISHOT + provided buffer ring（F-130 C2）を試す。
-#                         **既定は無効**（開発・検証機のカーネルが IORING_REGISTER_PBUF_RING を
-#                         拒否し、受信ハッピーパスを実機検証できていないため）。登録・アームに
-#                         失敗した場合は自動的に従来のパイプライン受信（C1）へフォールバックする。
+#   VEIL_H3_BUFRING=1   … 実験的。真の IORING_RECV_MULTISHOT + provided buffer ring を使う。
+#                         **既定は無効**（試したカーネルが IORING_REGISTER_PBUF_RING を拒否し、
+#                         実機で検証できていないため）。登録・アームに失敗した場合は自動的に
+#                         従来のパイプライン受信へフォールバックする。
 
 # 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096、F-152）
 #

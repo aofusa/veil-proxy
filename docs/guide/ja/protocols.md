@@ -119,7 +119,7 @@ HTTP/2をサポートしないクライアントは自動的にHTTP/1.1にフォ
 ### H2C (HTTP/2 Cleartext) サーバー
 
 VeilはH2C（HTTP/2 Cleartext、Prior Knowledgeモード）サーバーとしても動作できます。TLSなしでHTTP/2接続を受け付けます。
-h2c と平文 HTTP/1.1 は平文リスナー `[server].listen_cleartext` で受け、プロトコル検出で判別します（F-200）。
+h2c と平文 HTTP/1.1 は平文リスナー `[server].listen_cleartext` で受け、プロトコル検出で判別します。
 
 #### 特徴
 
@@ -275,6 +275,9 @@ alt_svc_enabled = true          # 既定: true。false で広告を抑制
 
 - HTTP/3はUDPベースのため、**kTLSは使用不可**です（TCPを使用しないため）
 - UDPポート443をファイアウォールで開放する必要があります
+- Linux の io_uring バックエンドでは、UDP の受信経路を 2 つの環境変数で切り替えられます（設定キーではありません）。
+  - `VEIL_H3_MULTISHOT=0`: パイプライン化した `IORING_OP_RECVMSG` の受信を無効にし、POLL + `recvmmsg`/`sendmmsg` へ落とします（reactor バックエンドは常にこの経路です）。
+  - `VEIL_H3_BUFRING=1`（**実験的**・既定は無効）: 登録済みの provided buffer ring（`IORING_REGISTER_PBUF_RING`）を使う `IORING_RECV_MULTISHOT` で受信します。試したカーネルが ring の登録を `EINVAL` で拒否したため、実機では検証できていません。登録・アームに失敗したときは自動でパイプライン受信へフォールバックします。
 - `[http3] enabled = true` のとき、HTTP/1.1・HTTP/2 応答に `Alt-Svc` で HTTP/3 を広告します（設定はすべて `[http3]`：`alt_svc_enabled`、任意で `alt_svc` / `alt_svc_ma_secs`）
 
 ## WebSocketサポート
