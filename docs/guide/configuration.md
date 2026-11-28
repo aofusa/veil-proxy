@@ -46,7 +46,7 @@ The following table lists default values for major configuration options:
 | `[performance]` | `open_file_cache_valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[performance]` | `open_file_cache_max_entries` | `10000` | Max cache entries (`0` caches nothing) |
 | `[performance]` | `open_file_cache_watch` | `false` | Follow disk changes by change notification (default for routes; see [Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)) |
-| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (F-146/F-150; used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 on Linux) |
+| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (F-146/F-150; used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD) |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[static_file_cache]` | `max_entries` | `1024` | Max cache entries |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes) |
@@ -303,7 +303,7 @@ valid_duration_secs = 300  # 5 minutes (static files change infrequently)
 max_entries = 50000
 watch = true  # follow disk changes by change notification
 # Static content cache configuration (route-specific, overrides global setting).
-# Used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 on Linux.
+# Used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD.
 # HTTP/1.1 with kTLS, and plaintext HTTP/1.1 on FreeBSD, always send files with sendfile(2).
 [route.static_file_cache]
 enabled = true

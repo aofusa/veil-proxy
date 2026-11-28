@@ -123,7 +123,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | 1c libFuzzer(ASAN) | `fuzz/run_libfuzzer_asan.sh` | 上記を AddressSanitizer + 永続 corpus で実行（F-71、既定 SKIP） |
 | 1d libFuzzer(TSAN) | `fuzz/run_libfuzzer_tsan.sh` | ThreadSanitizer でデータ競合検出（F-71、既定 SKIP） |
 | 2 h2spec | `harness/scripts/h2spec_run.sh` | HTTP/2 プロトコル準拠（TLS + H2C） |
-| 2b h3spec | `harness/scripts/h3spec_run.sh` | HTTP/3・QUIC のプロトコル準拠（h3spec のエラーケース）。既定は記録と事後のヘルス確認だけで、`H3SPEC_STRICT=1` で h3spec の失敗を、`H3SPEC_REQUIRED=1` でバイナリが無いことを失敗に数える（F-94・F-95） |
+| 2b h3spec | `harness/scripts/h3spec_run.sh` | HTTP/3・QUIC のプロトコル準拠（h3spec のエラーケース）。既定は記録と事後のヘルス確認だけで、`H3SPEC_STRICT=1` で h3spec の失敗を、`H3SPEC_REQUIRED=1` でバイナリが無いことを `h3spec_report.txt` の FAIL として書く。ただし `h3spec_report.txt` は今は `lib/report.sh` の集計に入っておらず、`run.sh` の終了コードに効かない（B-506）（F-94・F-95） |
 | 3 カオス負荷 | `harness/scripts/chaos_load.sh` | 高並行 HTTP/HTTPS、接続チャーン、SIGHUP リロード |
 | 3b Toxiproxy | `toxiproxy_chaos.sh` | 遅延注入・回復、`limit_data` による接続リセット |
 | 3c サーキットブレーカー | `circuit_breaker_chaos.sh` | upstream 障害 → CB 発火 → 回復（Prometheus + 5xx カウント） |
@@ -221,7 +221,7 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 | `SKIP_LIBFUZZER_TSAN` | `1` | libFuzzer + TSAN（データ競合、F-71） |
 | `SKIP_PUMBA_COMPOUND` | `0` | Pumba の複合障害（tc で loss+delay 同時、F-69） |
 | `FUZZ_CMIN` | `0` | `1` で ASAN libFuzzer の各ターゲット実行後に `cargo fuzz cmin` で永続コーパスを最小化（F-82。nightly の `sanitizers` ジョブが使用） |
-| `H3SPEC_STRICT` / `H3SPEC_REQUIRED` | `0` / `0` | h3spec の失敗 / バイナリ未導入をゲート失敗にする（F-95。ハーネスコンテナへ渡す） |
+| `H3SPEC_STRICT` / `H3SPEC_REQUIRED` | `0` / `0` | h3spec の失敗 / バイナリ未導入を `h3spec_report.txt` の FAIL にする（F-95。ハーネスコンテナへ渡す。集計に入らない間は終了コードに効かない: B-506） |
 | `SEED_REGRESSION_CORPUS` | `1` | `fuzz/regression_corpus/` の既知クラッシュ seed をコーパスへ複製（F-80） |
 | `SEMGREP_CUSTOM_RULES` | `1` | `.semgrep/` の Veil カスタムルールを併用（F-64） |
 | `SKIP_CHAOS_LOAD` | `0` | 高並行負荷 + SIGHUP（`KERNEL_REQUIRE_IO_URING=1` 時は自動） |
@@ -342,7 +342,7 @@ Toxiproxy 起動後、`prepare_veil_test_config()` が Docker DNS ホスト名 `
    - `release.yml` の `advisories`: cargo-audit・cargo-deny（失敗すると何も公開しない）。
 2. **トリアージ**: 配布物に入る依存か、試験・ビルド・計測だけで使う依存かを切り分けます。配布物は ghcr のイメージ（`latest`・`vX.Y.Z`・`musl` 系は musl、`glibc` 系は glibc。どちらも `full-container` でビルド。[docker/README.md](../../docker/README.md)）、GitHub Release に付ける各 OS のパッケージとアーカイブ、crates.io のクレート、PyPI のパッケージです。`run.sh`（既定の `VEIL_IMAGE` は `veil:glibc`）と nightly が調べる `veil:glibc`・`veil:musl` は `full` を入れてビルドする試験用のイメージで、公開するイメージ（`full-container`）とは feature が違います。
 3. **修正**: 直した版への更新、feature の無効化、別のクレートへの置き換え、土台のイメージの差し替えのいずれかで取り除きます。
-4. **検証**: `SKIP_TRIVY=0 SKIP_CARGO_AUDIT=0 SKIP_CARGO_DENY=0 ./tools/container_security/run.sh` をもう一度回し、同じ ID が出ないことを確かめます。依存だけなら、`release.yml` の `advisories` と同じく `./tools/container_security/security/run_cargo_audit.sh` と `SKIP_CARGO_DENY=0 ./tools/container_security/security/run_cargo_deny.sh` を単独で回せます。grype は `run.sh` に無いので、`container-security-nightly.yml` を手動で起動して（`sbom` ジョブも走ります）確かめます。
+4. **検証**: `SKIP_TRIVY=0 SKIP_CARGO_AUDIT=0 SKIP_CARGO_DENY=0 ./tools/container_security/run.sh` をもう一度回し、同じ ID が出ないことを確かめます。依存だけなら、`release.yml` の `advisories` と同じく `./tools/container_security/security/run_cargo_audit.sh` と `SKIP_CARGO_DENY=0 ./tools/container_security/security/run_cargo_deny.sh` を単独で回せます（vendoring 版の照合は GitHub の API を使うので、上限に当たるときは `release.yml` と同じく `GITHUB_TOKEN` を渡します）。grype は `run.sh` に無いので、`container-security-nightly.yml` を手動で起動して（`sbom` ジョブも走ります）確かめます。
 5. **記録**: 対応の内容を PR の説明かリリースノートに書きます。
 
 ### 例外（ignore）の基準
@@ -350,7 +350,7 @@ Toxiproxy 起動後、`prepare_veil_test_config()` が Docker DNS ホスト名 `
 [AGENTS.md](../../AGENTS.md) の「プロトコル準拠・サンドボックス」の方針（B-158）に従います。
 
 - 直す版の無いもの・保守終了（unmaintained）・unsound・yanked も失敗に数えます。Trivy に `--ignore-unfixed` を、grype に `only-fixed` を戻しません（cargo-audit は `--deny warnings`、cargo-deny は `unmaintained = "all"`・`yanked = "deny"`）。
-- cargo-audit はリポジトリ内のすべての `Cargo.lock`（例・試験用のクレート・計測ツール・VDS の参照サーバ。`target`・`third_party` の下は除く）を見ます。試験・計測だけで使う依存も失敗に数えます。
+- cargo-audit はリポジトリ内のすべての `Cargo.lock`（例・試験用のクレート・計測ツール・VDS の参照サーバ。`target`・`third_party` の下は除く）を見ます。`third_party` の vendoring 版は `README.veil.md` に書いた元の版で、同梱の Swagger UI は `tools/release/update-swagger-ui.sh --audit` で、別に照合します。試験・計測だけで使う依存も失敗に数えます。
 - 直せないものは、土台のイメージや依存を替えて取り除きます。
 - それでも取り除けないときだけ、理由を付けて ignore に書きます。書く場所は、grype が `.grype.yaml`、cargo-audit が `.cargo/audit.toml`、cargo-deny が `deny.toml` の `[advisories]` の `ignore` です（vendoring 版の差分で直した勧告は、フェーズ 4b のとおり `third_party/*/README.veil.md` の `advisory-ignore`）。理由には、どこで使うか（配布物に入るか）、なぜ直す版を選べないか、いつ外すか（直す版が出たら、など）を書きます。直す版が出たら上げて、ignore から消します。
 

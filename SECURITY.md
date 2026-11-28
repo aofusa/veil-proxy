@@ -10,8 +10,9 @@ Please report security problems privately. Do not describe them in public issues
 
 - **GitHub private vulnerability reporting**: open the **Security** tab of this repository and choose
   **Report a vulnerability** (<https://github.com/aofusa/veil-proxy/security/advisories/new>).
-- **Private contact with the maintainer**: if you cannot use GitHub's private reporting, open an issue that only
-  asks the maintainer for a private contact. Do not include any details of the problem in that issue.
+- **If you cannot use GitHub's private reporting**: open an issue that only asks for a private channel. Do not
+  write the problem, the affected feature or version, or any symptom in that issue (including its title). The
+  maintainer will create a draft security advisory and invite you to it, and the report continues there in private.
 
 ### What to include in a report
 
@@ -34,7 +35,7 @@ scans) and nightly (also fuzzing, protocol conformance and chaos tests). See
 セキュリティ上の問題は非公開で報告してください。公開の issue やプルリクエストには書かないでください。
 
 - **GitHub の非公開の脆弱性報告**: このリポジトリの **Security** タブを開き、**Report a vulnerability** を選んでください（<https://github.com/aofusa/veil-proxy/security/advisories/new>）。
-- **メンテナへの非公開の連絡**: GitHub の非公開の報告を使えないときは、メンテナに非公開の連絡先を尋ねるだけの issue を開いてください。問題の中身はその issue に書かないでください。
+- **GitHub の非公開の報告を使えないとき**: 非公開でやり取りする場を求めるだけの issue を開いてください。問題の中身・対象の機能や版・症状は、その issue に（件名にも）書かないでください。メンテナが非公開のセキュリティアドバイザリの下書きを作ってあなたを招待し、以降のやり取りはそこで非公開で行います。
 
 ### 報告に書いてほしいこと
 
