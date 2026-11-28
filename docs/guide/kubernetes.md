@@ -1,7 +1,7 @@
 # Kubernetes (sidecar, Istio / Linkerd)
 
 veil runs as a **sidecar container** next to an application in the same Pod and becomes the entry point of the
-Service (F-196). It works unchanged inside an **Istio** or **Linkerd** mesh: the mesh proxies encrypt Pod-to-Pod
+Service. It works unchanged inside an **Istio** or **Linkerd** mesh: the mesh proxies encrypt Pod-to-Pod
 traffic with mTLS, and veil receives plaintext HTTP/1.1 and h2c inside the Pod. Manifests are in
 [`deploy/kubernetes/`](../../deploy/kubernetes/README.md).
 
@@ -39,7 +39,7 @@ restarts the pods (a checksum annotation). The chart is signed with cosign (keyl
 | `autoscaling` / `podDisruptionBudget` / `networkPolicy` | off | |
 
 Every value is described in [deploy/helm/veil/values.yaml](../../deploy/helm/veil/values.yaml). The Service has no
-`appProtocol` (see the mesh notes below). The chart is tested on kind with `tools/release/helm-kind-test.sh` ([Testing](testing.md#feature-specific-end-to-end-scripts)).
+`appProtocol` (see the mesh notes below). The chart is tested on kind ([Testing](testing.md#feature-specific-end-to-end-scripts)).
 
 ## Image
 

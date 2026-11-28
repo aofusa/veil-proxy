@@ -47,7 +47,7 @@ included.
 | `veil_proxy_http_active_connections` | Gauge | host | Active connection count |
 | `veil_proxy_active_workers` | Gauge | listener | Workers that receive new connections on each Linux TCP listener (`[performance] concentrate_connections`; `listener` = the listener name, `tls` / `cleartext` for the implicit ones) |
 | `veil_proxy_http_upstream_health` | Gauge | upstream, server | Upstream health status (1=healthy, 0=unhealthy) |
-| `veil_proxy_vds_connected` | Gauge | - | VDS: 1 while a control plane answers (only with `[vds] enabled`, F-211) |
+| `veil_proxy_vds_connected` | Gauge | - | VDS: 1 while a control plane answers (only with `[vds] enabled`) |
 | `veil_proxy_vds_applied_info` | Gauge | version_info | VDS: the snapshot version being served (always 1) |
 | `veil_proxy_vds_updates_total` | Counter | result | VDS: snapshots `applied` / `rejected` |
 | `veil_proxy_vds_last_update_timestamp_seconds` | Gauge | - | VDS: Unix time of the last snapshot applied or rejected |
@@ -161,7 +161,7 @@ sees the TCP peer. Behind a reverse proxy, an ingress, or a Kubernetes LoadBalan
 `externalTrafficPolicy: Cluster`, requests from the Internet arrive from the proxy's or the node's private address, so
 a private range such as `10.0.0.0/8` lets them through: list the scraper's addresses (for Kubernetes, the pod CIDR
 of the Prometheus pods) and keep the metrics path from being forwarded by the proxy.
-When empty (the default), only loopback clients (and Unix-socket listeners) can access it; before v0.10.0 every IP could. Write `["0.0.0.0/0", "::/0"]` to allow everyone. `[admin] allowed_ips` behaves the same way.
+When empty (the default), only loopback clients (and Unix-socket listeners) can access it. Write `["0.0.0.0/0", "::/0"]` to allow everyone. `[admin] allowed_ips` behaves the same way.
 
 | Format | Example |
 |--------|---------|
@@ -345,7 +345,7 @@ escapes, and the text format writes control characters, `\` and bytes 0x7f and a
 {"timestamp":"2026-01-01T00:00:00Z","type":"access","method":"GET","host":"example.com","path":"/api/data","status":200,"duration_ms":12,"client_ip":"10.0.0.1","upstream":"192.168.1.10:8080","req_body_size":0,"resp_body_size":1024,"user_agent":"curl/8.0"}
 ```
 
-## Service Mesh Data Plane (F-221)
+## Service Mesh Data Plane
 
 When veil runs as the mesh proxy ([mesh.md](mesh.md)), it exposes the mesh's own telemetry instead of the
 `[prometheus]` metrics above, so the mesh tooling works unchanged:

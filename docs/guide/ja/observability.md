@@ -46,7 +46,7 @@ GET /__metrics
 | `veil_proxy_http_active_connections` | Gauge | host | アクティブな接続数 |
 | `veil_proxy_active_workers` | Gauge | listener | Linux の TCP リスナーごとの、新しい接続を受けるワーカーの数（`[performance] concentrate_connections`。`listener` はリスナーの名前、暗黙のリスナーは `tls`・`cleartext`） |
 | `veil_proxy_http_upstream_health` | Gauge | upstream, server | アップストリーム健康状態（1=healthy, 0=unhealthy） |
-| `veil_proxy_vds_connected` | Gauge | - | VDS: 制御プレーンが応答している間 1（`[vds] enabled` のときだけ。F-211） |
+| `veil_proxy_vds_connected` | Gauge | - | VDS: 制御プレーンが応答している間 1（`[vds] enabled` のときだけ） |
 | `veil_proxy_vds_applied_info` | Gauge | version_info | VDS: 適用中のスナップショットの版（値は常に 1） |
 | `veil_proxy_vds_updates_total` | Counter | result | VDS: `applied`（適用）・`rejected`（拒否）したスナップショットの数 |
 | `veil_proxy_vds_last_update_timestamp_seconds` | Gauge | - | VDS: 最後にスナップショットを適用・拒否した時刻（UNIX 秒） |
@@ -161,7 +161,7 @@ allowed_ips = [
 LoadBalancer/NodePort の Service の後ろでは、インターネットからの要求もプロキシやノードのプライベートなアドレスから届くので、
 `10.0.0.0/8` のようなプライベートの範囲はそれを通します。スクレイパーのアドレス（Kubernetes なら Prometheus の Pod の
 CIDR）を書き、メトリクスのパスはプロキシに転送させないでください。
-空の場合（デフォルト）は loopback（と UDS のリスナー）からだけアクセスできます（v0.10.0 より前は全ての IP）。全てを許可するには `["0.0.0.0/0", "::/0"]` と書きます。`[admin] allowed_ips` も同じです。
+空の場合（デフォルト）は loopback（と UDS のリスナー）からだけアクセスできます。全てを許可するには `["0.0.0.0/0", "::/0"]` と書きます。`[admin] allowed_ips` も同じです。
 
 | 形式 | 例 |
 |------|-----|
@@ -345,7 +345,7 @@ flush_interval_ms = 1000  # BufWriter のフラッシュ間隔（ミリ秒、デ
 {"timestamp":"2026-01-01T00:00:00Z","type":"access","method":"GET","host":"example.com","path":"/api/data","status":200,"duration_ms":12,"client_ip":"10.0.0.1","upstream":"192.168.1.10:8080","req_body_size":0,"resp_body_size":1024,"user_agent":"curl/8.0"}
 ```
 
-## サービスメッシュのデータプレーン（F-221）
+## サービスメッシュのデータプレーン
 
 veil をメッシュのプロキシとして動かすとき（[mesh.md](mesh.md)）は、上の `[prometheus]` のメトリクスではなく、メッシュ
 自身の観測を出す。メッシュの道具はそのまま使える。

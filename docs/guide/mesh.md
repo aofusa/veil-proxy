@@ -5,7 +5,7 @@
 veil can **replace the mesh proxy itself**: the Envoy that Istio injects (sidecars, ingress / egress gateways and the
 ambient waypoint) and the linkerd2-proxy that Linkerd injects. The control planes (istiod, Linkerd's destination /
 identity / policy controllers) are used unchanged, and veil-proxied Pods interoperate with stock-proxied Pods in the
-same mesh (F-215 to F-225). This is different from [running veil next to the mesh proxy](kubernetes.md), where the
+same mesh. This is different from [running veil next to the mesh proxy](kubernetes.md), where the
 mesh keeps its own proxy.
 
 ```
@@ -19,10 +19,9 @@ mesh keeps its own proxy.
 
 ## How it works
 
-- **Separate engine.** The mesh data plane is its own module (`src/mesh/`, features `mesh`, `mesh-istio`,
-  `mesh-linkerd`). The existing proxy paths are not changed (the only shared piece is the HTTP/2 server driver,
-  which is generic over the per-stream service and monomorphized), so a build without the mesh features is the
-  same binary as before, and `default` / `full*` do not include the mesh.
+- **Separate engine.** The mesh data plane is its own module (features `mesh`, `mesh-istio`,
+  `mesh-linkerd`). The existing proxy paths are not changed: a build without the mesh features has no mesh code,
+  and `default` / `full*` do not include the mesh.
 - **Same binary, chosen by how it is started.** When `argv[0]` is `envoy` (Istio's pilot-agent starts
   `/usr/local/bin/envoy`), veil reads the Envoy bootstrap and speaks Delta ADS / SDS over pilot-agent's Unix
   sockets. When `argv[0]` is `linkerd2-proxy`, veil reads the `LINKERD2_PROXY_*` environment variables and
@@ -47,7 +46,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 `epoll` selects the readiness reactor because the default container seccomp profile rejects io_uring. `wasm` is needed
 for Istio's WasmPlugin. A build without `epoll` uses io_uring: it works for Istio sidecars (the injected `istio-proxy`
 container has no seccomp profile; checked with the smoke and tasks suites), but not for Linkerd, whose injector sets
-`seccompProfile: RuntimeDefault` on the proxy (veil then exits at start-up with a message saying so; F-227). The versions tested are Istio 1.31.1 and Linkerd edge-26.10.1 (proxy v2.370.0).
+`seccompProfile: RuntimeDefault` on the proxy (veil then exits at start-up with a message saying so). The versions tested are Istio 1.31.1 and Linkerd edge-26.10.1 (proxy v2.370.0).
 
 ## Istio
 
@@ -57,7 +56,7 @@ container has no seccomp profile; checked with the smoke and tasks suites), but 
 | Ingress / egress gateway (Istio Gateway) | gateway Deployment with `inject.istio.io/templates: gateway` and the same annotation |
 | Gateway API gateway, ambient waypoint | `spec.infrastructure.parametersRef` pointing to a ConfigMap whose `deployment` overlay sets the `istio-proxy` container image |
 
-Supported (checked with `tools/k8s/mesh-e2e.sh`, stock / veil / mixed):
+Supported (checked with stock, veil and mixed proxies in one mesh):
 
 - Sidecar inbound / outbound (virtualInbound / virtualOutbound, original destination, protocol detection), HTTP/1.1,
   HTTP/2 (h2c, gRPC), TCP, passthrough, `PERMISSIVE` / `STRICT` mTLS (Istio's ALPN, SAN checks, XFCC,
@@ -103,7 +102,7 @@ Supported (checked with `tools/k8s/mesh-e2e.sh`, stock / veil / mixed):
 
 The init container (`linkerd-init`) runs from the same image, so tag the veil image with the stock version.
 
-Supported (checked with `tools/k8s/linkerd-e2e.sh`, stock / veil / mixed):
+Supported (checked with stock, veil and mixed proxies in one mesh):
 
 - Identity: CSR from `linkerd2-proxy-identity`, `Identity.Certify`, renewal at 70% of the certificate lifetime;
   `/ready` turns 200 once the certificate arrives.
@@ -135,7 +134,7 @@ Supported (checked with `tools/k8s/linkerd-e2e.sh`, stock / veil / mixed):
 |----------|---------|
 | `VEIL_MESH_LOG` | log level of the mesh data plane (`trace` … `error`); overrides Envoy's `-l` and `LINKERD2_PROXY_LOG` |
 | `VEIL_MESH_KTLS` | `1` enables kTLS for mesh mTLS (off by default: nodes without the `tls` module would log a fallback per connection) |
-| `VEIL_MESH_XDS_RECORD` | directory where veil saves every Delta ADS response it receives (`NNNN-<type>.pb`; SDS responses, which carry keys, are not saved). Used to capture istiod's xDS as test fixtures. Set it through `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` (the root filesystem is read-only) |
+| `VEIL_MESH_XDS_RECORD` | directory where veil saves every Delta ADS response it receives (`NNNN-<type>.pb`; SDS responses, which carry keys, are not saved). Use it to capture istiod's xDS configuration. Set it through `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` (the root filesystem is read-only) |
 
 ## Differences and limitations
 
@@ -143,7 +142,7 @@ Supported (checked with `tools/k8s/linkerd-e2e.sh`, stock / veil / mixed):
   configuration stays in effect, as with Envoy. `config_dump` contains what istioctl reads, not every field.
 - X.509 v1 client certificates are rejected (webpki); Envoy (BoringSSL) accepts them. Certificates issued by the
   meshes are v3.
-- ztunnel (ambient L4) is not replaced (F-228). Linkerd's multicluster gateways (`authority_override`) and the legacy
+- ztunnel (ambient L4) is not replaced. Linkerd's multicluster gateways (`authority_override`) and the legacy
   `ServiceProfile` routes (`GetProfile`) are not used; Linkerd's current `HTTPRoute`-based policies are.
 - Peer certificates are always checked against the mesh's trust bundle. When the xDS TLS context has no
   `match_subject_alt_names` (Linkerd: no expected identity), any certificate from that bundle is accepted: the
@@ -167,15 +166,15 @@ Supported (checked with `tools/k8s/linkerd-e2e.sh`, stock / veil / mixed):
 - Linkerd: when the inbound port policy has not arrived within 3 seconds, the connection is authorized with the
   default policy (`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`), never relayed without a policy.
 - Tap events are emitted when a request completes (the three events of a request carry the same timing).
-- `ext_authz` (Istio's `CUSTOM` AuthorizationPolicy action) is not implemented; a listener that needs it is rejected (F-229).
+- `ext_authz` (Istio's `CUSTOM` AuthorizationPolicy action) is not implemented; a listener that needs it is rejected.
 - The ambient waypoint was tested with whoami workloads, not with bookinfo. Transparent interception was tested inside
-  kind pods (istio-init / linkerd-init iptables), not in a local network namespace (F-230).
+  kind pods (istio-init / linkerd-init iptables), not in a local network namespace.
 - The per-route request timeout, conditional retries, mirroring and fault delay exist in the mesh only; plain TOML
-  routes do not have them yet (F-226).
+  routes do not have them yet.
 
 ## Performance
 
-Measured on kind with fortio (`tools/k8s/mesh-bench.sh` and `linkerd-bench.sh`: client and server proxies, alternating
+Measured on kind with fortio (client and server proxies, alternating
 rounds, 4-core node, proxy concurrency 2):
 
 | Path | Stock | veil |

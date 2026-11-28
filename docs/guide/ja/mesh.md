@@ -5,7 +5,7 @@
 veil は**メッシュのプロキシそのもの**を置き換えられる。Istio が注入する Envoy（サイドカー・ingress / egress
 ゲートウェイ・ambient の waypoint）と、Linkerd が注入する linkerd2-proxy。制御プレーン（istiod、Linkerd の
 destination・identity・policy）は無改造のまま使い、veil の Pod と本家のプロキシの Pod が同じメッシュで相互に
-通信する（F-215〜F-225）。メッシュのプロキシを残して[その横で veil を動かす構成](kubernetes.md)とは別のもの。
+通信します。メッシュのプロキシを残して[その横で veil を動かす構成](kubernetes.md)とは別のものです。
 
 ```
                  istiod / Linkerd の制御プレーン（無改造）
@@ -18,10 +18,9 @@ destination・identity・policy）は無改造のまま使い、veil の Pod と
 
 ## 仕組み
 
-- **別のエンジン。** メッシュのデータプレーンは独立したモジュール（`src/mesh/`、feature は `mesh`・`mesh-istio`・
-  `mesh-linkerd`）。既存のプロキシの経路は変えていない（共有するのは HTTP/2 のサーバの駆動部だけで、ストリームごとの
-  処理を総称化して単相化している）。メッシュの feature を付けないビルドは従来と同じバイナリで、`default`・`full*` には
-  入らない。
+- **別のエンジン。** メッシュのデータプレーンは独立したモジュールです（feature は `mesh`・`mesh-istio`・
+  `mesh-linkerd`）。既存のプロキシの経路は変えていません。メッシュの feature を付けないビルドにメッシュのコードは入らず、
+  `default`・`full*` にも入りません。
 - **起動のされ方で切り替わる同じバイナリ。** `argv[0]` が `envoy`（Istio の pilot-agent は `/usr/local/bin/envoy` を
   起動する）なら Envoy のブートストラップを読み、pilot-agent の UDS で Delta ADS・SDS を話す。`argv[0]` が
   `linkerd2-proxy` なら環境変数 `LINKERD2_PROXY_*` を読み、Linkerd の制御プレーンと gRPC で話す。
@@ -44,7 +43,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 `epoll` は readiness reactor を選ぶ（コンテナの既定の seccomp は io_uring を拒否する）。`wasm` は Istio の WasmPlugin に
 要る。`epoll` を付けないビルドは io_uring を使う。Istio のサイドカーでは動く（注入される `istio-proxy` のコンテナには seccomp の
 指定が無い。smoke と tasks のスイートで確認）が、Linkerd では動かない（注入がプロキシに `seccompProfile: RuntimeDefault` を
-付ける。veil はその旨を出して起動時に終わる。F-227）。試験した版は Istio 1.31.1 と Linkerd edge-26.10.1（proxy v2.370.0）。
+付ける。veil はその旨を出して起動時に終わります）。試験した版は Istio 1.31.1 と Linkerd edge-26.10.1（proxy v2.370.0）。
 
 ## Istio
 
@@ -54,7 +53,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 | ingress / egress ゲートウェイ（Istio の Gateway） | ゲートウェイの Deployment に `inject.istio.io/templates: gateway` と同じ注釈 |
 | Gateway API のゲートウェイ・ambient の waypoint | `spec.infrastructure.parametersRef` で ConfigMap を指し、その `deployment` のオーバーレイで `istio-proxy` コンテナのイメージを指定する |
 
-対応しているもの（`tools/k8s/mesh-e2e.sh` の stock / veil / mixed で確認）:
+対応しているもの（同じメッシュの中で、本家のプロキシ・veil・両者の混在で確認）:
 
 - サイドカーの inbound / outbound（virtualInbound / virtualOutbound・元の宛先・プロトコルの検出）、HTTP/1.1・
   HTTP/2（h2c・gRPC）・TCP・パススルー、`PERMISSIVE` / `STRICT` の mTLS（Istio の ALPN・SAN の検証・XFCC・
@@ -97,7 +96,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 
 init コンテナ（`linkerd-init`）も同じイメージで動くので、veil のイメージには本家と同じ版のタグを付ける。
 
-対応しているもの（`tools/k8s/linkerd-e2e.sh` の stock / veil / mixed で確認）:
+対応しているもの（同じメッシュの中で、本家のプロキシ・veil・両者の混在で確認）:
 
 - identity: `linkerd2-proxy-identity` の CSR で `Identity.Certify`、証明書の有効期間の 70% で更新。証明書が届くと
   `/ready` が 200 になる。
@@ -127,7 +126,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 |------|------|
 | `VEIL_MESH_LOG` | メッシュのデータプレーンのログの水準（`trace` … `error`）。Envoy の `-l` と `LINKERD2_PROXY_LOG` より優先 |
 | `VEIL_MESH_KTLS` | `1` でメッシュの mTLS に kTLS を使う（既定は無効。ノードに `tls` モジュールが無いと接続ごとにフォールバックのログが出る） |
-| `VEIL_MESH_XDS_RECORD` | 受け取った Delta ADS の応答を 1 つずつ保存するディレクトリ（`NNNN-<型>.pb`。鍵を含む SDS の応答は保存しない）。istiod の xDS を試験のフィクスチャにするのに使う。ルートのファイルシステムは読み取り専用なので `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` で指定する |
+| `VEIL_MESH_XDS_RECORD` | 受け取った Delta ADS の応答を 1 つずつ保存するディレクトリ（`NNNN-<型>.pb`。鍵を含む SDS の応答は保存しない）。istiod の xDS の設定を保存するのに使います。ルートのファイルシステムは読み取り専用なので `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` で指定します |
 
 ## 違い・制限
 
@@ -153,18 +152,18 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 - veil が実装していない Envoy のフィルタは、任意（optional）の指定が無ければ拒否（NACK）する。Envoy と同じく前の設定の
   まま動く。`config_dump` は istioctl が読む項目を返し、全項目ではない。
 - X.509 v1 のクライアント証明書は受け付けない（webpki）。Envoy（BoringSSL）は受け付ける。メッシュが発行する証明書は v3。
-- ztunnel（ambient の L4）は置き換えない（F-228）。Linkerd のマルチクラスタのゲートウェイ（`authority_override`）と、古い
+- ztunnel（ambient の L4）は置き換えません。Linkerd のマルチクラスタのゲートウェイ（`authority_override`）と、古い
   `ServiceProfile` のルート（`GetProfile`）は使わない（現在の `HTTPRoute` のポリシーを使う）。
 - tap のイベントは要求が終わったときに出す（1 本の要求の 3 つのイベントは同じ時刻を持つ）。
-- `ext_authz`（Istio の AuthorizationPolicy の `CUSTOM`）は未対応。それを要るリスナーは拒否する（F-229）。
+- `ext_authz`（Istio の AuthorizationPolicy の `CUSTOM`）は未対応。それを要るリスナーは拒否します。
 - ambient の waypoint は whoami のワークロードで試した（bookinfo ではない）。透過転送は kind の Pod の中（istio-init /
-  linkerd-init の iptables）で試した（手元の network namespace ではない。F-230）。
+  linkerd-init の iptables）で試した（手元の network namespace ではありません）。
 - ルート単位の要求のタイムアウト・条件付きリトライ・ミラー・フォルトの遅延はメッシュだけにある。メッシュ無しの TOML の
-  ルートにはまだ無い（F-226）。
+  ルートにはまだありません。
 
 ## 性能
 
-kind の上で fortio で測った（`tools/k8s/mesh-bench.sh`・`linkerd-bench.sh`。クライアントとサーバの両側のプロキシ、
+kind の上で fortio で測りました（クライアントとサーバの両側のプロキシ、
 交互のラウンド、4 コアのノード、プロキシの concurrency は 2）。
 
 | 経路 | 本家 | veil |

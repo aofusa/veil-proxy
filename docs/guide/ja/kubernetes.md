@@ -1,6 +1,6 @@
 # Kubernetes（サイドカー、Istio / Linkerd）
 
-veil はアプリと同じ Pod に置く **サイドカーコンテナ** として動き、Service の入口になる（F-196）。**Istio**・
+veil はアプリと同じ Pod に置く **サイドカーコンテナ** として動き、Service の入口になります。**Istio**・
 **Linkerd** のメッシュ内でもそのまま動く。Pod 間はメッシュのプロキシが mTLS で暗号化し、veil は Pod 内の平文
 HTTP/1.1・h2c を受ける。マニフェストは [`deploy/kubernetes/`](../../../deploy/kubernetes/README.md)。
 
@@ -38,7 +38,7 @@ Landlock を足します。設定を変えると Pod が入れ替わります（
 | `autoscaling` / `podDisruptionBudget` / `networkPolicy` | 無効 | |
 
 すべての値の説明は [deploy/helm/veil/values.yaml](../../../deploy/helm/veil/values.yaml) にあります。Service に `appProtocol` は
-付けません（下のメッシュの注意）。chart は kind で `tools/release/helm-kind-test.sh` を回して試験しています（[テスト](testing.md#機能別の-e2e-スクリプト)）。
+付けません（下のメッシュの注意）。chart は kind で試験しています（[テスト](testing.md#機能別の-e2e-スクリプト)）。
 
 ## イメージ
 
