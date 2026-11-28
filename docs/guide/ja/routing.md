@@ -10,15 +10,15 @@
 
 1. **ルート条件** (`[route.conditions]`): ホスト、パス、ヘッダー、メソッド、クエリパラメータ、またはソースIPでマッチ
    - `host`: ホストヘッダーマッチ（ワイルドカード対応、例: "api.example.com", "*.example.com"）
-   - `path`: パスパターンマッチ（ワイルドカード対応、例: "/api/*", "/static/*"）。セグメントの境界での前方一致で、"/api"・"/api/"・"/api/*" はどれも `/api`・`/api/` と `/api/` の下のすべてに一致する（`/apix` には一致しない）
+   - `path`: パスパターンマッチ（ワイルドカード対応、例: "/api/*", "/static/*"）。セグメントの境界での前方一致で、"/api"・"/api/"・"/api/*" はどれも `/api`・`/api/` と `/api/` の下のすべてに一致します（`/apix` には一致しません）。
    - `header`: HTTPヘッダーマッチ（マップで複数ヘッダー指定可能、例: `{ "X-Version" = "v2" }`）
    - `method`: HTTPリクエストメソッドマッチ（配列で複数メソッド指定可能、例: `["GET", "POST"]`）
    - `query`: クエリパラメータマッチ（マップで複数クエリ指定可能、例: `{ "token" = "secret" }`）
-   - `source_ip`: ソースIPマッチ（CIDR表記、配列で複数CIDR指定可能、例: `["192.168.0.0/16", "10.0.0.0/8"]`）。デュアルスタックのリスナーで受けた IPv4 のクライアント（`::ffff:a.b.c.d`）は IPv4 として照合する。項目はすべて IP アドレスか CIDR の範囲でなければならず、読めない項目（`192.168.1.*` のようなワイルドカード、ホスト名、IPv4 の `/33` のようなアドレスより長い接頭辞）は設定の誤りになる。空の一覧のルートはどのクライアントにも一致しない
+   - `source_ip`: ソースIPマッチ（CIDR表記、配列で複数CIDR指定可能、例: `["192.168.0.0/16", "10.0.0.0/8"]`）。デュアルスタックのリスナーで受けた IPv4 のクライアント（`::ffff:a.b.c.d`）は IPv4 として照合します。項目はすべて IP アドレスか CIDR の範囲でなければならず、読めない項目（`192.168.1.*` のようなワイルドカード、ホスト名、IPv4 の `/33` のようなアドレスより長い接頭辞）は設定の誤りになります。空の一覧のルートはどのクライアントにも一致しません。
    - すべての条件はANDで結合されます。条件が指定されていない場合は、すべてのリクエストにマッチします（デフォルトルート）。
 2. **ルートアクション** (`[route.action]`): バックエンドアクション（File、Proxy、Redirectなど）
 3. **ルートレベルの設定** (`[route.security]`, `[route.cache]`, `[route.compression]`, `[route.buffering]`, `[route.open_file_cache]`): actionレベルの設定をオーバーライド
-4. **ルートレベルのWASMモジュール** (`modules`): このルートに適用するWASMモジュール名のリスト（route直下で設定、`route.action`配下ではない）
+4. **ルートレベルのWASMモジュール** (`modules`): このルートに適用するWASMモジュール名のリスト（route直下で設定、`route.action`配下ではありません）
 
 ### バックエンドタイプ
 
@@ -405,26 +405,26 @@ type = "Proxy"
 url = "https://backend.example.com"
 ```
 
-**HTTPS バックエンドへの HTTP/2**: `https://` バックエンドへの ALPN は `http2` で制御する。
+**HTTPS バックエンドへの HTTP/2**: `https://` バックエンドへの ALPN は `http2` で制御します。
 `[upstreams.X]`（グループの既定）、サーバーエントリ（`{ url = "https://...", http2 = "off" }`）、
-ルートの `url = "https://..."` のいずれにも書ける。
+ルートの `url = "https://..."` のいずれにも書けます。
 
 | `http2` | 動作 |
 |---------|------|
-| `"auto"`（既定） | `h2, http/1.1` を提示する（HTTP/2・HTTP/3 で受けた要求。下記参照）。バックエンドが `h2` を選べば**多重化した** HTTP/2 接続（1 本の接続を複数の要求で共有し、両方のフロー制御ウィンドウに従う）で送る。`http/1.1` を選べばその接続を HTTP/1.1 で使い、ワーカーは 5 分間その結果を覚える（その間の新しい接続は `http/1.1` だけを提示する） |
-| `"on"` | HTTP/2 を必須にする。バックエンドが `h2` を選ばなければ 502 |
+| `"auto"`（既定） | `h2, http/1.1` を提示します（HTTP/2・HTTP/3 で受けた要求。下記参照）。バックエンドが `h2` を選べば**多重化した** HTTP/2 接続（1 本の接続を複数の要求で共有し、両方のフロー制御ウィンドウに従います）で送ります。`http/1.1` を選べばその接続を HTTP/1.1 で使い、ワーカーは 5 分間その結果を覚えます（その間の新しい接続は `http/1.1` だけを提示します） |
+| `"on"` | HTTP/2 を必須にします。バックエンドが `h2` を選ばなければ 502 です |
 | `"off"` | `http/1.1` だけを提示する |
 
-`"auto"` では、**HTTP/2・HTTP/3** で受けた要求がバックエンドの HTTP/2 を使う（全二重なので gRPC の
-ストリーミングが成立する）。
-**HTTP/1.1** で受けた要求は `"auto"` ではバックエンドへ HTTP/1.1 のまま送る（クライアント接続ごとに
+`"auto"` では、**HTTP/2・HTTP/3** で受けた要求がバックエンドの HTTP/2 を使います（全二重なので gRPC の
+ストリーミングが成立します）。
+**HTTP/1.1** で受けた要求は `"auto"` ではバックエンドへ HTTP/1.1 のまま送ります（クライアント接続ごとに
 プールの上流接続を持てるので、多重化接続を経由すると 1 段増えるだけです）。
-`"on"` なら HTTP/1.1 の要求も HTTP/2 で送る。対象は本文を受信し終えた要求（本文なし、または読み終えた
-`Content-Length` の本文）で、応答は届いた順に返す（バックエンドが `content-length` を返さなければ
+`"on"` なら HTTP/1.1 の要求も HTTP/2 で送ります。対象は本文を受信し終えた要求（本文なし、または読み終えた
+`Content-Length` の本文）で、応答は届いた順に返します（バックエンドが `content-length` を返さなければ
 `Transfer-Encoding: chunked`）。本文をアップロード中の要求・WASM 適用ルート・`buffering` 指定のルートは
-HTTP/1.1 のまま。応答圧縮は HTTP/1.1 バックエンドと同じく適用する（gRPC は圧縮しない）。
+HTTP/1.1 のままです。応答圧縮は HTTP/1.1 バックエンドと同じく適用します（gRPC は圧縮しません）。
 HTTP/2 の実装を信用できないバックエンドや、1 本の TCP 接続に多重化したくない巨大な応答を返すバックエンドには
-`http2 = "off"` を指定する。
+`http2 = "off"` を指定します。
 
 ### H2C (HTTP/2 over cleartext) プロキシ
 
@@ -453,9 +453,9 @@ gRPC の要求（`content-type: application/grpc*`）はフルパス（`/package
 **H2Cの用途：**
 - gRPCバックエンドへの接続（内部ネットワーク）
 - HTTP/2の多重化とヘッダー圧縮をバックエンド通信でも活用
-- Prior Knowledgeモードを使用（Upgrade経由ではない）
+- Prior Knowledgeモードを使用（Upgrade 経由ではありません）
 
-HTTP/1.1 で受けた要求は、本文の全量を H2C のバックエンドへ送ります（残りの本文を読み、`chunked` は復号してから送る。
+HTTP/1.1 で受けた要求は、本文の全量を H2C のバックエンドへ送ります（残りの本文を読み、`chunked` は復号してから送ります。
 上限は `max_request_body_size`、`chunked` は `max_chunked_body_size`。超えれば 413）。クライアントが本文の後ろに次の要求を
 続けて送っていた場合は、応答の後に接続を閉じます。
 
@@ -593,7 +593,7 @@ url = "http://unix:/run/app1.sock"
   `unix:<socket-path>` で識別されます（TCP バックエンドの識別子は不変）。
 - ヘルスチェック（`http` / `tcp` / `grpc`）も `unix:` 上流に対応します。ただし
   `timeout_secs` は UDS の connect には適用されません（read/write のみ）。
-- `[[l4]].upstreams` は `unix:<socket-path>`（スキーム無し。`[[l4]].listen` と同じ表記）
+- `[[l4]].upstreams` は `unix:<socket-path>`（スキームは付けません。`[[l4]].listen` と同じ表記です）
   で TCP ストリームプロキシの上流を UDS にできます。L4 UDP 上流は非対応です。
 - HTTP/3 を **上流** に使う場合は UDS 不可です（QUIC は UDP のため）。
   下流 HTTP/3 → 上流 UDS の中継は対応します。
@@ -652,7 +652,7 @@ upstream = "websocket-pool"
 
 | オプション（`[route.security]`） | 説明 | デフォルト |
 |-----------|------|-----------|
-| `websocket_idle_timeout_secs` | どちらの向きにもこの時間データが流れなければトンネルを閉じる。0 は無制限 | 0 |
+| `websocket_idle_timeout_secs` | どちらの向きにもこの時間データが流れなければトンネルを閉じます。0 は無制限です | 0 |
 | `websocket_poll_mode`・`websocket_poll_timeout_ms`・`websocket_poll_max_timeout_ms`・`websocket_poll_backoff_multiplier` | 廃止済みで、無視します（中継はポーリングしなくなりました）。既存の設定が読めるようキーは受け付けます。ただし `websocket_poll_mode` に `"fixed"`・`"adaptive"` 以外の値を書くと設定のエラーになります | — |
 
 ### グローバルセキュリティ設定
@@ -676,7 +676,7 @@ upstream = "websocket-pool"
 | | `client_body_timeout_secs` | 要求本文が届かなくなってから要求を打ち切るまでの秒数（応答を始めるまで）。HTTP/1.1 は `408`、HTTP/2 は `RST_STREAM(CANCEL)`、HTTP/3 は `H3_REQUEST_CANCELLED` でストリームを打ち切ります。ストリーミングのアップロード・バッファする本文・gRPC のクライアントストリーミングに効きます | 30秒 |
 | | `backend_connect_timeout_secs` | バックエンド接続タイムアウト | 10秒 |
 | アクセス制御 | `allowed_methods` | 許可するHTTPメソッド（配列）。書かなければ HTTP/1.1・HTTP/2・HTTP/3 ともトークン（RFC 9110 §9.1）であるメソッドを全部受けます（WebDAV の `PROPFIND` 等の拡張メソッドを含む）。トークンでないメソッドは `400` | すべて許可 |
-| | `rate_limit_requests_per_min` | **クライアント IP・ルートごと、全ワーカー共通**の分間リクエスト数上限（プロセス共有の 65,536 スロットのアトミック表によるスライディングウィンドウ。あるルートへの要求は別のルートの上限を消費せず、ルートの `[route.traffic] split` の分割先はすべてそのルートの上限を分け合う。同じスロットに入ったキーはカウントを共有するため、上限は厳しくなる方向にしかずれない） | 0（無制限） |
+| | `rate_limit_requests_per_min` | **クライアント IP・ルートごと、全ワーカー共通**の分間リクエスト数上限（プロセス共有の 65,536 スロットのアトミック表によるスライディングウィンドウ。あるルートへの要求は別のルートの上限を消費せず、ルートの `[route.traffic] split` の分割先はすべてそのルートの上限を分け合います。同じスロットに入ったキーはカウントを共有するため、上限は厳しくなる方向にしかずれません） | 0（無制限） |
 | | `allowed_ips` | 許可するIP/CIDR（配列） | すべて許可 |
 | | `denied_ips` | 拒否するIP/CIDR（配列、優先） | なし |
 | コネクションプール | `max_idle_connections_per_host` | ホストごとの最大アイドル接続数 | 256 |
@@ -726,21 +726,21 @@ url = "http://localhost:9000/"
 
 #### 検査の順
 
-`[route.security]` はすべてのルートの種類に効く（`Respond`・`Redirect`、`[route.traffic]` が返す応答〈フォルトの中断・
+`[route.security]` はすべてのルートの種類に効きます（`Respond`・`Redirect`、`[route.traffic]` が返す応答〈フォルトの中断・
 CORS のプリフライト〉と `[route.jwt]` の応答も含む）。HTTP/1.1・HTTP/2・HTTP/3 は同じ順で検査し、最初に失敗した検査で
-応答が決まる。
+応答が決まります。
 
 1. IP 制限（`allowed_ips` / `denied_ips`）→ 403
 2. `allowed_methods` → 405
-3. `max_request_body_size` → 413（HTTP/3・HTTP/2 は `content-length` が無くても受け取った本文の長さで数える）
+3. `max_request_body_size` → 413（HTTP/3・HTTP/2 は `content-length` が無くても受け取った本文の長さで数えます）
 4. `rate_limit_requests_per_min` → 429
 
-状態を持たない検査を先にするので、大きさで拒否する要求はレート制限の枠を使わない。
+状態を持たない検査を先にするので、大きさで拒否する要求はレート制限の枠を使いません。
 
-レート制限の表は固定の大きさ（65,536 スロット・512KB。最初に使うときに確保）なので、クライアントの数でメモリは増えない。
-スロットはプロセスごとの乱数を鍵にしたハッシュで選ぶので、クライアントが同じスロットの相手を選ぶことはできない。
-同じ分に多数（数万）のクライアントが来ると無関係なクライアントがスロットを共有し、自分の上限の前に 429 を受けることがある
-（設定より多く通すことはない）。
+レート制限の表は固定の大きさ（65,536 スロット・512KB。最初に使うときに確保）なので、クライアントの数でメモリは増えません。
+スロットはプロセスごとの乱数を鍵にしたハッシュで選ぶので、クライアントが同じスロットの相手を選ぶことはできません。
+同じ分に多数（数万）のクライアントが来ると無関係なクライアントがスロットを共有し、自分の上限の前に 429 を受けることがあります
+（設定より多く通すことはありません）。
 
 #### IP制限の評価順序
 
@@ -759,13 +759,13 @@ IP制限は **deny → allow** の順で評価されます（denyが優先）。
 | IPv6 CIDR | `2001:db8::/32` |
 
 IPv4 射影の IPv6 のアドレス（`::ffff:192.0.2.1`。デュアルスタックの `[::]` のリスナーで IPv4 のクライアントがこう見える）は
-IPv4 として照合するので、`192.0.2.0/24` に含まれる。射影の形で書いた範囲（`::ffff:192.0.2.0/120`）は IPv4 の範囲として扱う。
+IPv4 として照合するので、`192.0.2.0/24` に含まれます。射影の形で書いた範囲（`::ffff:192.0.2.0/120`）は IPv4 の範囲として扱います。
 
 ## ルート単位のトラフィック制御
 
-`type = "Respond"` は固定応答を返す。`[route.traffic]` は任意のルートに重み付き分割・フォルト注入（中断）・CORS
-（プリフライトへの応答と、実際の応答のヘッダ）を足す。どれも設定のロード時に解決し、要求のたびには作っておいたバックエンドから 1 つ選ぶだけ
-（分割と中断は乱数 1 個）。`[route.traffic]` の無いルートには影響しない。HTTP/1.1・HTTP/2・HTTP/3 のどれでも効く。
+`type = "Respond"` は固定応答を返します。`[route.traffic]` は任意のルートに重み付き分割・フォルト注入（中断）・CORS
+（プリフライトへの応答と、実際の応答のヘッダ）を足します。どれも設定のロード時に解決し、要求のたびには作っておいたバックエンドから 1 つ選ぶだけです
+（分割と中断は乱数 1 個）。`[route.traffic]` の無いルートには影響しません。HTTP/1.1・HTTP/2・HTTP/3 のどれでも効きます。
 
 ```toml
 # 固定応答（Envoy の direct_response 相当）
@@ -809,30 +809,30 @@ override_upstream = false    # true: 上流が返した Access-Control-* を vei
 reject_disallowed = false    # true: 許可しない Origin の要求に 403 を返す
 ```
 
-- 分割先にもルートの `security`・`compression`・`buffering`・`modules` が効く（action と同じ）。
+- 分割先にもルートの `security`・`compression`・`buffering`・`modules` が効く（action と同じ）です。
 - **プリフライト**: 許可したオリジンからの `Origin` と `Access-Control-Request-Method` の付いた `OPTIONS` には、`200` と
-  `Access-Control-Allow-*` のヘッダで答え、一致したオリジンをそのまま返す（`Vary: Origin`）。他のオリジンからの
-  プリフライトは action へ行く。
+  `Access-Control-Allow-*` のヘッダで答え、一致したオリジンをそのまま返します（`Vary: Origin`）。他のオリジンからの
+  プリフライトは action へ行きます。
 - **実際の応答**（それ以外の要求。File・Proxy・Handler・Redirect・Respond のルート、HTTP/1.1・HTTP/2・HTTP/3）: 要求の
   `Origin` が許可したものなら、`Access-Control-Allow-Origin`（そのオリジン。`"*"` の項に当たったときは `*`）・
   `Access-Control-Allow-Credentials: true`（`allow_credentials` のとき）・`Access-Control-Expose-Headers`（`expose_headers`
-  のとき）・`Vary: Origin`（項が `"*"` だけのときは付けない。既存の `Vary` の隣に足す）を足す。`Origin` の無い要求と
-  許可しないオリジンの要求は普通に処理し、`Vary: Origin` だけを付ける（ブラウザが拒否する。`reject_disallowed = true`
-  なら 403 で返す）。
+  のとき）・`Vary: Origin`（項が `"*"` だけのときは付けません。既存の `Vary` の隣に足します）。`Origin` の無い要求と
+  許可しないオリジンの要求は普通に処理し、`Vary: Origin` だけを付けます（ブラウザが拒否します。`reject_disallowed = true`
+  なら 403 で返します）。
 - 上流（ハンドラ、`Respond` の action のヘッダも同じ）が既に `Access-Control-Allow-Origin` を返したら、上流の CORS の
-  ヘッダを残して何も足さない。`override_upstream = true` なら上流の `Access-Control-Allow-Origin`・`-Allow-Credentials`・
-  `-Expose-Headers` を除いて veil のものを足す。veil が足すときは、いつも上流の `Access-Control-Allow-Credentials`・
-  `-Expose-Headers` を除く（上流が `Access-Control-Allow-Origin` 無しで返したものが veil の値と重なったり、ルートが許可して
-  いない credentials を有効にしたりしない）。
-- ヘッダは設定のロード時に組み立てる（許可したオリジンごとにルートのバックエンドの写しを 1 つ作る）。要求のたびには
-  `Origin` を 1 回照合し、組み立て済みのヘッダを足すだけ。`[route.traffic.cors]` の無いルートには影響しない。ルートを
+  ヘッダを残して何も足しません。`override_upstream = true` なら上流の `Access-Control-Allow-Origin`・`-Allow-Credentials`・
+  `-Expose-Headers` を除いて veil のものを足します。veil が足すときは、いつも上流の `Access-Control-Allow-Credentials`・
+  `-Expose-Headers` を除きます（上流が `Access-Control-Allow-Origin` 無しで返したものが veil の値と重なったり、ルートが許可して
+  いない credentials を有効にしたりしません）。
+- ヘッダは設定のロード時に組み立てます（許可したオリジンごとにルートのバックエンドの写しを 1 つ作ります）。要求のたびには
+  `Origin` を 1 回照合し、組み立て済みのヘッダを足すだけです。`[route.traffic.cors]` の無いルートには影響しません。ルートを
   選ぶ前に veil が返す応答（未知のパスの `404`、セキュリティの拒否、フォルトの中断、JWT のエラー）と WebSocket の
-  Upgrade には付かない。HTTP/1.1 で kTLS のとき、CORS のあるルートのプロキシ応答はユーザー空間の経路を通る
+  Upgrade には付きません。HTTP/1.1 で kTLS のとき、CORS のあるルートのプロキシ応答はユーザー空間の経路を通ります
   （`splice(2)` の中継ではヘッダを足せないため）。
-- フォルトの中断を設定したルートの要求は、HTTP/2・HTTP/3 ではバッファ経路を通る（判定は要求をディスパッチするときの 1 回）。
+- フォルトの中断を設定したルートの要求は、HTTP/2・HTTP/3 ではバッファ経路を通ります（判定は要求をディスパッチするときの 1 回）。
 - TOML のルートにはまだ無いもの: ルート単位の要求のタイムアウト、条件付きのリトライ、ミラー、フォルトの遅延。
-  メッシュのデータプレーンは Istio / Linkerd のポリシーからこれらを実装している（[mesh.md](mesh.md)）。TOML のルートでは
-  上流のタイムアウトと冪等な要求の再送（[load-balancing.md](load-balancing.md)）を使う。
+  メッシュのデータプレーンは Istio / Linkerd のポリシーからこれらを実装しています（[mesh.md](mesh.md)）。TOML のルートでは
+  上流のタイムアウトと冪等な要求の再送（[load-balancing.md](load-balancing.md)）を使います。
 
 ## リダイレクト
 
@@ -918,7 +918,7 @@ redirect_status = 301
 |-----------|------|-----|
 | `add_request_headers` | 追加するヘッダー（テーブル形式） | `{ "X-Real-IP" = "$client_ip" }` |
 | `remove_request_headers` | 削除するヘッダー（配列） | `["X-Debug-Token"]` |
-| `forwarded_headers` | `"append"`（既定）: `trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・`Forwarded` は上流へ送らず、`X-Forwarded-For` にクライアントの IP を入れる。`trusted_proxies` からは受けた値を残し、クライアントの IP を `X-Forwarded-For` の別の行として足す。`"passthrough"`: 受けたまま送り何も足しません。`add_request_headers` に `X-Forwarded-For` があればそちらを使う | `"append"` |
+| `forwarded_headers` | `"append"`（既定）: `trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・`Forwarded` は上流へ送らず、`X-Forwarded-For` にクライアントの IP を入れます。`trusted_proxies` からは受けた値を残し、クライアントの IP を `X-Forwarded-For` の別の行として足します。`"passthrough"`: 受けたまま送り何も足しません。`add_request_headers` に `X-Forwarded-For` があればそちらを使います | `"append"` |
 | `trusted_proxies` | 転送ヘッダを信頼する送信元（IP/CIDR）。veil の前段のロードバランサなど | `["10.0.0.0/8"]` |
 
 #### 特殊変数
