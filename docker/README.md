@@ -16,8 +16,8 @@ Dockerイメージのビルドとコンテナの実行
 `RuntimeDefault` は io_uring を拒否するので、そのまま動く epoll 版を公開する。
 
 何もマウントしなければ、内蔵の設定（`packaging/container/config.toml`）で `/var/www` の内蔵のページ
-（`packaging/defaults/www/`。`/` と `/quickstart.html`）を 8080 番（平文の HTTP/1.1・h2c）で配り、アクセスログを標準出力に出す
-。使い方は [docs/guide/container.md](../docs/guide/container.md)（[日本語](../docs/guide/ja/container.md)）。
+（`packaging/defaults/www/`。`/` と `/quickstart.html`）を 8080 番（平文の HTTP/1.1・h2c）で配り、アクセスログを標準出力に出す。
+使い方は [docs/guide/container.md](../docs/guide/container.md)（[日本語](../docs/guide/ja/container.md)）。
 ghcr.io のページの説明は `packaging/container/description.txt`（index の注釈。512 文字まで）。
 
 ```sh

@@ -290,5 +290,5 @@ C のミドルウェアはハンドラと同じ呼び出しの中でハンドラ
 cargo test -p veil-capi-core
 cargo clippy -p veil-capi-core -p veil-capi --all-targets
 tests/api/library_e2e.sh c        # c-hello・c-features
-tests/api/library_e2e.sh c-kit    # libveil_kit と補助関数の書き出し
+tests/api/library_e2e.sh c-kit    # libveil_kit とコアに足した関数（クライアント・ミドルウェア・遅延応答など）の書き出し
 ```

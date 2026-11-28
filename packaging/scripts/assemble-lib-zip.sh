@@ -36,9 +36,13 @@ if has c; then
   #   veil-capi: README.md / README.ja.md      veil-capi-helpers: README-kit.md / README-kit.ja.md
   # zip に入らないもの（veil-capi-core・veil-kit・c-features）はリンクを外して名前だけにする。
   for lang in "" ".ja"; do
-    if [ -n "$lang" ]; then guide='../docs/ja/library.md'; else guide='../docs/library.md'; fi
+    if [ -n "$lang" ]; then
+      guide='../docs/ja/library.md'; feat='ソースのリポジトリの examples/api/c-features/'
+    else
+      guide='../docs/library.md'; feat='examples/api/c-features/ in the source repository'
+    fi
     sed -e 's|\[`veil-capi-core`\](\.\./veil-capi-core/)|`veil-capi-core`|' \
-        -e 's|\[examples/api/c-features/\](\.\./\.\./examples/api/c-features/)|examples/api/c-features/|' \
+        -e 's|\[examples/api/c-features/\](\.\./\.\./examples/api/c-features/)|'"$feat"'|' \
         -e 's|(\.\./veil-capi-helpers/README\(\.ja\)\{0,1\}\.md)|(README-kit\1.md)|' \
         -e 's|(\.\./\.\./examples/api/\(c-hello\)/)|(examples/\1/)|' \
         -e "s|(\\.\\./\\.\\./docs/guide/\\(ja/\\)\\{0,1\\}library\\.md)|($guide)|" \

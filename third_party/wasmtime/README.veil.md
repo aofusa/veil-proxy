@@ -43,7 +43,7 @@ crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（
 （veil のワークスペースビルドには不要で、`tests/` は crates.io 公開物とは無関係の
 統合テスト専用コードのため）。
 
-## 差分は 4 点（+ tests/ 非取り込みに伴う後始末 1 点）
+## 差分は 4 点
 
 ### 1. `Cargo.toml`
 
@@ -51,7 +51,9 @@ crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（
   **`[lib] name = "wasmtime"` は変更していない。**
 - `[lints.rust]` に `dead_code = "allow"` と `unused_variables = "allow"` を追加
   （no-signals ビルドで cfg により使われなくなる項目・引数の警告。36.0.17 で後者が増えた）。
-- `[[test]]`（crates.io 版の統合テスト宣言。`tests/` を取り込んでいないため）を削除。
+- `[[test]]`（crates.io 版の統合テスト宣言。`tests/` を取り込んでいないため）を削除（詳細は下の「`[[test]]` の削除」）。
+- 公開用のメタデータを書き換えた: `description`・`repository`（veil-proxy のリポジトリ）・`homepage`（上流のリポジトリ）と、
+  `exclude = ["/Cargo.toml.orig"]`（`Cargo.toml.orig` は cargo の予約名なので公開物に入れない）。
 - `profiling`・`profile-pulley` の feature（perf の jitdump・VTune・Pulley のプロファイラ）と、それだけが使う任意の依存 `fxprof-processed-profile`・`ittapi` を
   消した（36.0.19、B-158）。veil は使わず、`fxprof-processed-profile` が保守終了の `fxhash`（RUSTSEC-2025-0057）を
   `Cargo.lock` に持ち込むため（このクレートはワークスペースの暗黙のメンバーなので、使わない任意の依存も `Cargo.lock` に
@@ -89,14 +91,14 @@ lint 名で allow すると、この lint を知らない古い rustc（BSD の 
 
 この 4 点以外のファイルは変更していない。
 
-### 付随的な後始末: `Cargo.toml` の `[[test]]` 削除
+### `[[test]]` の削除（差分 1 の補足）
 
 `tests/` を取り込んでいないため（上記「由来」参照）、crates.io 版の `Cargo.toml` に
-残っていた `[[test]]`（`custom_signal_handler` / `engine_across_forks` /
-`host_segfault` / `pooling_alloc_near_oom` / `unload-engine`）はそのままだと
+残っていた `[[test]]`（`custom_signal_handler` /
+`host_segfault` / `pooling_alloc_near_oom` / `unload-engine` の 4 つ）はそのままだと
 存在しないファイルを指す target 宣言になる。`cargo build`（lib のみ参照）は
 これでも問題ないが、`cargo fmt` や `cargo clippy --all-targets` はターゲット列挙時に
-ファイル存在チェックでハードエラーになるため、この 5 つの `[[test]]` ブロックを
+ファイル存在チェックでハードエラーになるため、この 4 つの `[[test]]` ブロックを
 削除している。実装（コンパイル対象になるソース）には一切影響しない、
 純粋にマニフェスト上の後始末。
 
@@ -162,7 +164,7 @@ cargo が `error: multiple workspace roots found in the same workspace` を返�
 
 一方 cargo が `rustc --extern` に渡すのは **パッケージ名ではなく lib ターゲット名**
 なので、`[lib] name = "wasmtime"` さえ据え置けば、どちらの経路でも Rust コード側からは
-`use wasmtime::...;` のまま参照できる。そのため `src/` 以下は、上の 3 の `stack_switching/stack/unix.rs` の警告修正を除いて変更していない。
+`use wasmtime::...;` のまま参照できる。そのため veil 本体の `src/` は 1 行も変更していない（vendoring 側の `src/` の変更は上の 3 だけ）。
 
 ## 新しい wasmtime バージョンへ追従する手順
 
@@ -173,9 +175,12 @@ cargo が `error: multiple workspace roots found in the same workspace` を返�
    （`Cargo.toml` / `Cargo.toml.orig` / `LICENSE` / `README.md` / `build.rs` / `src/` のみ。
    `Cargo.lock` / `.cargo-ok` / `tests/` / `proptest-regressions/` は取り込まない）。
 3. 上記「差分は 4 点」を再適用する。
-   - `Cargo.toml`: `name = "veil-proxy-wasmtime"` への変更 + `[lints.rust] dead_code = "allow"`
-     （既存の `[lints.rust]` セクションがあればそこに追記、無ければ新設）+ ハイフン表記の
-     lint 名（`unused-lifetimes` 等）のアンダースコア化。`[[test]]` の削除。
+   - `Cargo.toml`: `name = "veil-proxy-wasmtime"` への変更 + `[lints.rust]` の `dead_code = "allow"`・
+     `unused_variables = "allow"`（既存の `[lints.rust]` セクションがあればそこに追記、無ければ新設）+
+     ハイフン表記の lint 名（`unused-lifetimes` 等）のアンダースコア化。`[[test]]` の削除。
+     `profiling`・`profile-pulley`・`cache` の feature と、それだけが使う任意の依存（`fxprof-processed-profile`・
+     `ittapi`・`wasmtime-cache`）の削除と、`check-cfg` への追加。`description`・`repository`・`homepage`・
+     `exclude = ["/Cargo.toml.orig"]` の書き換え。
    - `build.rs`: `has_native_signals` 算出への `veil_force_no_native_signals` の AND。
    - `src/runtime/vm/stack_switching/stack/unix.rs`: 上の 3 の書き換え（新しい版で必要なければ不要）。
    - `rustfmt.toml`: 上の 4 のファイルを置く。
