@@ -148,17 +148,16 @@ moment veil does not wait for it, except after an HTTP/2 GOAWAY, where it waits 
 
 The exception is an HTTP/1.1 response whose body was cut short: the upstream stopped or failed before the end of the
 body, or a TLS upstream closed a response that ends with the connection without close_notify. veil then closes the
-client connection without close_notify (F-284), so a client that checks for it (rustls, OpenSSL 3, Go) reports the
+client connection without close_notify, so a client that checks for it (rustls, OpenSSL 3, Go) reports the
 response as incomplete instead of taking the truncated body as the whole response. A response that ends with the
 connection is otherwise indistinguishable from a cut one. nginx also closes without close_notify after an error.
 
 ## Cipher Suites and HTTP/3
 
-`[tls] cipher_suites` (names in `examples/config.toml`) restricts the cipher suites of HTTP/1.1, HTTP/2 and HTTP/3
-(F-314):
+`[tls] cipher_suites` (names in `examples/config.toml`) restricts the cipher suites of HTTP/1.1, HTTP/2 and HTTP/3:
 
 - HTTP/1.1 and HTTP/2 pick, among the suites the client offers, the first one **in the listed order** (server
-  preference, like nginx's `ssl_prefer_server_ciphers on`; B-498). Without a list, the client's order decides (so a
+  preference, like nginx's `ssl_prefer_server_ciphers on`). Without a list, the client's order decides (so a
   client without AES instructions can pick ChaCha20).
 - HTTP/3 runs TLS 1.3 only and uses the `TLS13_*` names of the list. Its TLS library has no server preference for
   TLS 1.3, so it picks among the listed suites **in the client's order** (preferring ChaCha20 on a machine without
@@ -170,9 +169,9 @@ connection is otherwise indistinguishable from a cut one. nginx also closes with
 - QUIC always protects its Initial packets with AES-128-GCM (RFC 9001 §5.2); the list applies to the handshake and
   the application data.
 
-## TLS Session Resumption (F-183)
+## TLS Session Resumption
 
-`[tls] session_resumption` selects how clients resume TLS sessions, on HTTP/1.1, HTTP/2 and HTTP/3 (F-314).
+`[tls] session_resumption` selects how clients resume TLS sessions, on HTTP/1.1, HTTP/2 and HTTP/3.
 
 | Value | Behavior |
 |---|---|
@@ -193,11 +192,10 @@ clients present, so there is no resumption and no 0-RTT. The HTTP/3 ticket key i
 returning client resumes whichever worker its new connection reaches), kept across certificate reloads and replaced
 every 6 hours; tickets issued before a replacement need one full handshake.
 
-Before F-183 veil used the rustls defaults: a 256-entry cache shared by all workers and two
-TLS 1.3 tickets per handshake, each inserted into the cache. At a few thousand handshakes per
-second that cache turns over in well under a second, so clients returning later could not
-resume. Measured with `tools/perf/alloc_ab.sh` (TLS 1.3, OpenSSL 3 `wrk`, a new connection per
-request): tickets 1,908 req/s vs the old default 1,839 req/s; without resumption 532 req/s.
+`"tickets"` is the default because tickets keep the session state on the client and do not depend on the size of a
+cache. With `"cache"` every full handshake puts its tickets into the shared cache, so at a few thousand handshakes per
+second even the default 4,096 entries (`session_cache_size`) turn over in about a second and clients that return
+later cannot resume.
 
 Changing these keys requires a restart (certificate reloads keep the mode chosen at startup).
 
@@ -207,7 +205,7 @@ Changing these keys requires a restart (certificate reloads keep the mode chosen
 > with `"cache"`. Current OpenSSL, BoringSSL, NSS, Go and rustls clients resume normally; if a
 > fleet of such legacy clients matters more than unbounded TLS 1.3 resumption, use `"cache"`.
 
-## Client Certificates and Upstream mTLS (F-217)
+## Client Certificates and Upstream mTLS
 
 ### Requiring client certificates
 
@@ -217,13 +215,13 @@ cert_path = "/etc/veil/cert.pem"
 key_path  = "/etc/veil/key.pem"
 client_auth = "require"            # "none" (default) | "optional" | "require"
 client_ca   = "/etc/veil/client-ca.pem"
-client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]   # optional (F-220)
+client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]   # optional
 ```
 
 - `"require"` rejects clients that send no certificate, or one that does not chain to `client_ca`, during the
   handshake. `"optional"` asks for a certificate but also accepts clients without one (a certificate that is
   sent is still verified).
-- Applies to every TLS listener: HTTP/1.1 and HTTP/2 over TCP, and HTTP/3 (F-312). HTTP/3 checks the certificate
+- Applies to every TLS listener: HTTP/1.1 and HTTP/2 over TCP, and HTTP/3. HTTP/3 checks the certificate
   with the same rules (only `client_ca` is trusted, plus `client_allowed_sans` and `"require"`) as soon as the QUIC
   handshake completes, before any request on the connection is read (0-RTT requests included). A rejected HTTP/3
   client gets a `CONNECTION_CLOSE` carrying the TLS alert as a crypto error (`certificate_required`,
@@ -319,13 +317,13 @@ Zero-downtime certificate rotation without restarting the proxy.
 
 ### How It Works
 
-- A background thread polls the certificate and key files every `reload_interval_secs` seconds and reloads when their `mtime`, file identity (device + inode after following symlinks) or size **changes** — not only when they get newer. This also catches Kubernetes Secret updates, which swap a `..data` symlink to a new directory whose files may carry the same or an older `mtime` (F-180).
+- A background thread polls the certificate and key files every `reload_interval_secs` seconds and reloads when their `mtime`, file identity (device + inode after following symlinks) or size **changes** — not only when they get newer. This also catches Kubernetes Secret updates, which swap a `..data` symlink to a new directory whose files may carry the same or an older `mtime`.
 - When a change is detected, the new certificate is loaded into an `ArcSwap`.
 - **Existing TLS connections** continue using the old certificate (no disruption).
 - **New TLS handshakes** automatically pick up the new certificate.
 - A `SIGHUP` signal also triggers an immediate reload of both config and certificates.
-- **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC/quiche) are all hot-reloadable** (F-105). Because each HTTP/3 worker owns its own `quiche::Config`, the reload thread publishes the raw cert/key PEM atomically via an `ArcSwap` — gated by a cheap per-iteration generation check so the event loop hot path is untouched. On **Linux** each worker swaps the PEM into its config through a `memfd` (Landlock-compatible, no filesystem access). On **FreeBSD/OpenBSD/NetBSD/macOS/Windows** (F-136) each worker rebuilds its `quiche::Config` entirely in memory via `Config::with_boring_ssl_ctx_builder`, feeding the PEM bytes straight into a `boring::ssl::SslContextBuilder` — no file, path, or memfd involved. Existing QUIC connections keep the old certificate; only new handshakes present the new one. Once every worker has applied the update, the private-key plaintext is zeroed in memory (`secure_zero`).
-- **Capability-mode / sandboxed reload for HTTP/1.1 and HTTP/2** (F-136): under FreeBSD capsicum capability mode, the mtime poll and PEM read for rustls's `ServerConfig` go through a single choke point (`tls_reload::pem_mtime`/`read_pem`) that switches to a dirfd opened before `cap_enter` (`security::capsicum::init_tls_cert_dirfds`) and reads via `openat`/`fstatat` with `O_RESOLVE_BENEATH`. Linux/macOS/Windows/OpenBSD are byte-for-byte unchanged (still plain `std::fs`).
+- **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC/quiche) are all hot-reloadable.** Each HTTP/3 worker applies the new certificate and key at the start of its event loop, so the request path is untouched. On **Linux** the new PEM is loaded through a `memfd` (compatible with Landlock, no filesystem access). On **FreeBSD/OpenBSD/NetBSD/macOS/Windows** each worker rebuilds its QUIC TLS configuration in memory from the PEM bytes, with no file or path involved. Existing QUIC connections keep the old certificate; only new handshakes present the new one. Once every worker has applied the update, veil zeroes its in-memory copy of the HTTP/3 private-key PEM.
+- **Reload under FreeBSD capsicum capability mode (HTTP/1.1 and HTTP/2)**: the certificate and key files are checked and read through a directory descriptor opened before entering capability mode, confined to that directory (`O_RESOLVE_BENEATH`). On the other platforms the files are read directly.
 
 ### Configuration
 
@@ -354,7 +352,7 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 ## Certificates and Keys in Containers
 
 Mount certificates and private keys as **files** at run time instead of baking them into the image
-or passing them through environment variables (F-180). The environment of a process is readable via
+or passing them through environment variables. The environment of a process is readable via
 `/proc/<pid>/environ` and is hard to wipe from memory; files can be permission-restricted and rotated.
 
 | Platform | How the files appear | Notes |

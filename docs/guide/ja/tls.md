@@ -143,16 +143,16 @@ close_notify 無しの終わりを切り詰められたかもしれないもの�
 ハンドシェイクになります。そのときソケットの送信バッファが一杯なら待ちません（HTTP/2 の GOAWAY の後だけは 500ms まで待ちます）。
 
 例外は、本文が途中で切れた HTTP/1.1 の応答です（上流が本文の終わりの前に止まった・失敗した、または接続の終わりで区切る
-応答を TLS の上流が close_notify 無しで閉じた）。このとき veil はクライアントの接続を close_notify を送らずに閉じます（F-284）。
+応答を TLS の上流が close_notify 無しで閉じた）。このとき veil はクライアントの接続を close_notify を送らずに閉じます。
 close_notify を確かめるクライアント（rustls・OpenSSL 3・Go）は、切れた本文を応答の全部と取り違えず、不完全と分かります。
 接続の終わりで区切る応答は、そうしないと切れた応答と見分けられません。nginx も誤りの後は close_notify を送らずに閉じます。
 
 ## 暗号スイートと HTTP/3
 
-`[tls] cipher_suites`（名前は `examples/config.toml`）は HTTP/1.1・HTTP/2・HTTP/3 の暗号スイートを絞ります（F-314）。
+`[tls] cipher_suites`（名前は `examples/config.toml`）は HTTP/1.1・HTTP/2・HTTP/3 の暗号スイートを絞ります。
 
 - HTTP/1.1・HTTP/2 は、一覧のうちクライアントが送ったものを**一覧の順**で選びます（サーバの優先。nginx の
-  `ssl_prefer_server_ciphers on` と同じ。B-498）。一覧を書かないときはクライアントの順で選びます（AES の命令を持たない
+  `ssl_prefer_server_ciphers on` と同じ）。一覧を書かないときはクライアントの順で選びます（AES の命令を持たない
   クライアントが ChaCha20 を選べる）。
 - HTTP/3 は TLS 1.3 だけなので、一覧の `TLS13_*` の名前を使います。HTTP/3 の TLS ライブラリは TLS 1.3 でサーバの順を
   持たないので、一覧のうちクライアントが送ったものを**クライアントの順**で選びます（AES の命令の無い機械では ChaCha20 を
@@ -164,9 +164,9 @@ close_notify を確かめるクライアント（rustls・OpenSSL 3・Go）は�
 - QUIC の Initial パケットは一覧に関係なく常に AES-128-GCM で守ります（RFC 9001 §5.2）。一覧はハンドシェイクと
   アプリケーションのデータに効きます。
 
-## TLS セッション再開（F-183）
+## TLS セッション再開
 
-`[tls] session_resumption` で、クライアントのセッション再開の方式を選びます。HTTP/1.1・HTTP/2・HTTP/3 に効きます（F-314）。
+`[tls] session_resumption` で、クライアントのセッション再開の方式を選びます。HTTP/1.1・HTTP/2・HTTP/3 に効きます。
 
 | 値 | 動作 |
 |---|---|
@@ -187,11 +187,9 @@ HTTP/3（quiche）は `"cache"` でも常にステートレスなチケットで
 ワーカーで共有し（戻ってきたクライアントの新しい接続がどのワーカーへ着いても再開できる）、証明書のリロードでも
 引き継ぎ、6 時間ごとに作り直します（作り直す前に出したチケットは 1 回だけフルハンドシェイクになる）。
 
-F-183 より前は rustls の既定（全ワーカー共有の 256 件のキャッシュと、ハンドシェイクごとに
-キャッシュへ入れる TLS 1.3 チケット 2 枚）でした。毎秒数千ハンドシェイクではキャッシュが 1 秒
-足らずで入れ替わり、後から戻ってきたクライアントは再開できません。`tools/perf/alloc_ab.sh`
-（TLS 1.3、OpenSSL 3 の `wrk`、要求ごとに新しい接続）で、チケット 1,908 req/s、旧既定
-1,839 req/s、再開なし 532 req/s でした。
+`"tickets"` が既定なのは、チケットはセッションの状態をクライアントに持たせるので、キャッシュの大きさに左右されないためです。
+`"cache"` ではフルハンドシェイクのたびにチケットを共有のキャッシュに入れるので、毎秒数千ハンドシェイクでは既定の 4,096 件
+（`session_cache_size`）でも 1 秒ほどで入れ替わり、後から戻ってきたクライアントは再開できません。
 
 これらのキーの変更には再起動が必要です（証明書のリロードでは起動時の方式を引き継ぎます）。
 
@@ -201,7 +199,7 @@ F-183 より前は rustls の既定（全ワーカー共有の 256 件のキャ�
 > OpenSSL・BoringSSL・NSS・Go・rustls のクライアントは問題なく再開します。こうした古い
 > クライアントが TLS 1.3 の無制限な再開より重要なら `"cache"` を使ってください。
 
-## クライアント証明書と上流の mTLS（F-217）
+## クライアント証明書と上流の mTLS
 
 ### クライアント証明書を要求する
 
@@ -211,12 +209,12 @@ cert_path = "/etc/veil/cert.pem"
 key_path  = "/etc/veil/key.pem"
 client_auth = "require"            # "none"（既定） | "optional" | "require"
 client_ca   = "/etc/veil/client-ca.pem"
-client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]   # 任意（F-220）
+client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]   # 任意
 ```
 
 - `"require"` は証明書を出さないクライアントと、`client_ca` で検証できない証明書のクライアントをハンドシェイクで
   拒否する。`"optional"` は証明書を求めるが、出さないクライアントも受ける（出された証明書は検証する）。
-- TLS のリスナーの全部に効く: TCP の HTTP/1.1・HTTP/2 と HTTP/3（F-312）。HTTP/3 は QUIC のハンドシェイクが終わった直後、
+- TLS のリスナーの全部に効く: TCP の HTTP/1.1・HTTP/2 と HTTP/3。HTTP/3 は QUIC のハンドシェイクが終わった直後、
   その接続の要求を 1 つも読む前（0-RTT の要求も含む）に同じ規則（`client_ca` だけを信頼し、`client_allowed_sans`・`"require"` も見る）
   で証明書を確かめる。拒否した HTTP/3 のクライアントには TLS のアラートを暗号のエラーとして載せた `CONNECTION_CLOSE` を送る
   （`certificate_required`、`client_allowed_sans` の外の SAN は `access_denied`、それ以外は `bad_certificate`）。
@@ -306,13 +304,13 @@ OS の信頼ストアの読み先:
 
 ### 動作原理
 
-- バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードする（新しくなったときだけではない）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため（F-180）。
+- バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードする（新しくなったときだけではない）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため。
 - 変化を検出すると新しい証明書を `ArcSwap` にロード。
 - **既存のTLS接続**は旧証明書を使い続ける（接続断なし）。
 - **新しいTLSハンドシェイク**は自動的に新証明書を使用。
 - SIGHUPシグナルでも設定リロードと同時に即時更新。
-- **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロード対応**（F-105）。HTTP/3 は各ワーカーが自身の `quiche::Config` を保持するため、リロードスレッドが cert/key の生 PEM を `ArcSwap` でアトミックに配信し、各ワーカーがイベントループ先頭の安価な世代ゲート（差分検知時のみ）で反映する。**Linux** は `memfd` 経由（Landlock 互換・FS 非経由）に差し替える。**FreeBSD/OpenBSD/NetBSD/macOS/Windows**（F-136）は `Config::with_boring_ssl_ctx_builder` で `quiche::Config` を丸ごと in-memory 再構築し、PEM バイト列を直接 `boring::ssl::SslContextBuilder` へ渡す（ファイル・パス・memfd を一切介さない）。既存 QUIC 接続は影響を受けず、新規ハンドシェイクのみ新証明書を提示する。全ワーカーの適用完了後、秘密鍵の平文はメモリ上でゼロ化（`secure_zero`）される。
-- **capability mode 下の H1/H2 リロード**（F-136）: FreeBSD capsicum capability mode では、rustls `ServerConfig` 用の cert/key 読み取り（mtime 検査 + PEM 読み込み）を単一チョークポイント `tls_reload::pem_mtime`/`read_pem` に集約し、`cap_enter` 前に確保した dirfd（`security::capsicum::init_tls_cert_dirfds`）経由の `openat`/`fstatat`（`O_RESOLVE_BENEATH`）へ切り替える。Linux/macOS/Windows/OpenBSD は挙動不変（引き続き `std::fs`）。
+- **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロードに対応しています。** HTTP/3 は各ワーカーがイベントループの先頭で新しい証明書と秘密鍵を反映するので、要求の経路には手が入りません。**Linux** は新しい PEM を `memfd` 経由で読み込みます（Landlock と両立し、ファイルシステムには触れません）。**FreeBSD/OpenBSD/NetBSD/macOS/Windows** は、各ワーカーが PEM のバイト列から QUIC 用の TLS 設定をメモリ上で作り直します（ファイルやパスは介しません）。既存の QUIC 接続は古い証明書のまま続き、新しいハンドシェイクから新しい証明書を提示します。全ワーカーが反映し終えると、メモリ上の HTTP/3 用の秘密鍵の PEM の写しをゼロで消します。
+- **FreeBSD の capsicum capability mode 下のリロード（HTTP/1.1・HTTP/2）**: 証明書と秘密鍵の確認と読み込みは、capability mode に入る前に開いておいたディレクトリのディスクリプタ経由で、そのディレクトリの配下に限って行います（`O_RESOLVE_BENEATH`）。ほかのプラットフォームはファイルを直接読みます。
 
 ### 設定
 
@@ -340,7 +338,7 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 
 ## コンテナでの証明書・秘密鍵
 
-証明書と秘密鍵はイメージに焼き込まず、環境変数でも渡さず、実行時に**ファイル**としてマウントする（F-180）。
+証明書と秘密鍵はイメージに焼き込まず、環境変数でも渡さず、実行時に**ファイル**としてマウントする。
 プロセスの環境変数は `/proc/<pid>/environ` から読めるうえメモリからの消去も難しい。ファイルなら権限で守れて、差し替えもできる。
 
 | 基盤 | ファイルの見え方 | 注意 |

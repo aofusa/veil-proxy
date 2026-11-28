@@ -272,7 +272,7 @@ Cache keys are generated from:
   and a response whose end is marked only by the upstream closing the connection. Cache hits are served without the
   Proxy-Wasm response phases
 - Storage settings are not applied per route yet: every route stores into one in-memory cache of 100 MB, and
-  `disk_path`, `max_disk_size` and `memory_threshold` have no effect (B-494). A route's `max_memory_size` only limits
+  `disk_path`, `max_disk_size` and `memory_threshold` have no effect. A route's `max_memory_size` only limits
   the size of a single response it stores (responses over 10 MB are never stored)
 - `stale_while_revalidate`: an entry is kept for 60 seconds after it expires. A request in that window gets the
   expired entry at once, and veil refreshes it with one background request to the upstream
@@ -365,7 +365,7 @@ watch = true                    # keep both caches on the same setting
   - Windows: `ReadDirectoryChangesW` on `path` with its subtree, plus the parent directory, on a dedicated
     thread per route.
 - **Fallback**: `valid_duration_secs` still applies. If watching cannot be set up, veil logs a warning and the
-  route follows disk changes after `valid_duration_secs` as before. Limits that trigger this: the inotify
+  route follows disk changes after `valid_duration_secs`. Limits that trigger this: the inotify
   watch limit `fs.inotify.max_user_watches` (and `fs.inotify.max_user_instances`) on Linux, and on kqueue
   platforms a budget for the watcher's fds: a quarter of the soft `RLIMIT_NOFILE`, and no more than what is left
   after reserving two fds per `[security] max_concurrent_connections` plus 1024 for connections (so watching a

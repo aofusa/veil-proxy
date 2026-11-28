@@ -268,7 +268,7 @@ url = "http://localhost:8080"
   受ける応答（`on_http_response_body`）、トレーラのある応答、上流が接続を閉じることでしか終わりが分からない応答。
   キャッシュから返す応答は Proxy-Wasm の応答のフェーズを通りません
 - 保存先の設定はまだルートごとには効きません: どのルートも 100 MB のメモリのキャッシュ 1 つへ保存し、`disk_path`・
-  `max_disk_size`・`memory_threshold` は効きません（B-494）。ルートの `max_memory_size` は、そのルートが保存する応答 1 つの
+  `max_disk_size`・`memory_threshold` は効きません。ルートの `max_memory_size` は、そのルートが保存する応答 1 つの
   大きさの上限にだけ使います（10 MB を超える応答は保存しません）
 - `stale_while_revalidate`: エントリを期限の後 60 秒持ちます。その間の要求には期限の切れたエントリをすぐ返し、裏で上流へ
   1 回要求して更新します
@@ -351,11 +351,11 @@ watch = true                    # 2 つのキャッシュは同じ設定にす�
     ロード時（サンドボックスに入る前）に開き、後の変更は持っているディレクトリの fd からの相対の `openat`・`fstatat`
     で辿るので、Capsicum の capability mode・`unveil`・Seatbelt の下でも動く。
   - Windows: `path` の配下ごとの `ReadDirectoryChangesW` と親ディレクトリを、ルートごとの専用スレッドで待つ。
-- **戻り先**: `valid_duration_secs` は今までどおり効く。監視を付けられないときは警告を出し、そのルートは従来どおり
+- **戻り先**: `valid_duration_secs` は引き続き効く。監視を付けられないときは警告を出し、そのルートは
   `valid_duration_secs` の後に追従する。当たる上限は、Linux の inotify の `fs.inotify.max_user_watches`
   （と `fs.inotify.max_user_instances`）、kqueue の OS では監視の fd の予算（ソフトの `RLIMIT_NOFILE` の 4 分の 1 で、
   接続の分として `[security] max_concurrent_connections` の 2 倍 + 1024 を残した残りを超えない。大きな木を監視しても、
-  接続の上限より前に `accept` が `EMFILE` で失敗しないようにする。予算は起動時にログに出す）。
+  接続の上限に達する前に `accept` が `EMFILE` で失敗しないようにする。予算は起動時にログに出す）。
   後から作られたディレクトリ・ファイルで上限に当たったときはルートごとに 1 回警告し、その部分は
   `valid_duration_secs` の後に追従する。
 - **対応 OS**: Linux（io_uring・epoll のビルド）・FreeBSD・OpenBSD・NetBSD・macOS・Windows。
