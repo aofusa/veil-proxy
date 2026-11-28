@@ -12,7 +12,7 @@ TCP/UDPレイヤー（L4）のロードバランシングプロキシです。HT
 
 - **RoundRobin / LeastConn** ロードバランシング
 - **TCP / UDP 両対応**: リスナーごとに `protocol = "tcp"`（デフォルト）または `protocol = "udp"` を指定
-- **TLSパススルー**: 復号なしでTLS接続をそのまま転送（TCPのみ。UDPはTLS/DTLS非対応）
+- **TLSパススルー**: 復号なしでTLS接続をそのまま転送します（対象は TCP のみで、UDP は TLS/DTLS 非対応です）
 - **接続数制限**: `max_connections` を超えた接続を拒否（UDPでは同時セッション数の上限として扱う）
 - **接続タイムアウト**: upstream への接続タイムアウト設定（TCPのみ）
 - **ヘルスチェック連携**: L4リスナーごとにTCPまたはgRPCヘルスチェックを設定可能（UDPバックエンドも既存のTCP connectベースのヘルスチェックを流用。UDP到達性そのものの確認はscope外）
@@ -130,7 +130,7 @@ idle_timeout_secs = 30          # 30秒無通信でクライアントセッシ�
 | `max_connections` | 最大同時接続数/セッション数（0 = 無制限） | `0` |
 | `connect_timeout_secs` | upstream接続タイムアウト（秒、TCPのみ） | `10` |
 | `idle_timeout_secs` | アイドルタイムアウト（秒）。この時間通信がなければ接続/セッションを切断 | `600` |
-| `wasm_modules` | WASM network filter モジュール名一覧（`wasm` feature 必須）。空（既定）なら WASM 無効で `splice` のゼロコピー経路（Linux。他の OS はコピー）を使います。指定すると `splice` を使わずユーザー空間バッファ経由の転送へ切り替わり、`proxy_on_downstream_data`/`proxy_on_upstream_data` でデータを検査・書き換えできる（切替判定は接続確立時に1回のみ）。TCP のみ: `protocol = "udp"` のリスナーに `wasm_modules`・`module_configuration` を書くと設定を拒否する。名前はすべて有効な `[wasm]` で定義したものであること | `[]` |
+| `wasm_modules` | WASM network filter モジュール名一覧（`wasm` feature 必須）。空（既定）なら WASM 無効で `splice` のゼロコピー経路（Linux。他の OS はコピー）を使います。指定すると `splice` を使わずユーザー空間バッファ経由の転送へ切り替わり、`proxy_on_downstream_data`/`proxy_on_upstream_data` でデータを検査・書き換えできます（切り替えの判定は接続確立時に 1 回だけです）。TCP のみ: `protocol = "udp"` のリスナーに `wasm_modules`・`module_configuration` を書くと設定を拒否します。名前はすべて有効な `[wasm]` で定義したものでなければなりません。 | `[]` |
 | `module_configuration` | リスナー単位の Proxy-Wasm プラグイン設定上書き（モジュール名 → 文字列 or TOML テーブル）。合成規則は `[[route]]` と同じで、`wasm_modules` に列挙した名前のみ指定可 | （なし） |
 | `upstreams[].addr` | upstreamアドレス（`"host:port"` 形式） | 必須 |
 | `upstreams[].weight` | 重み（weighted RR用、現在予約） | `1` |
