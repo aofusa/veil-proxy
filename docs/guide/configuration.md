@@ -37,23 +37,23 @@ The following table lists default values for major configuration options:
 | `[prometheus]` | `path` | `"/__metrics"` | Metrics endpoint path |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT balancing |
 | `[performance]` | `concentrate_connections` | `true` | HTTP TCP listeners (Linux): send new connections to only as many workers as the load needs, adjusted every 100 ms (see [Performance](performance.md#connection-concentration-linux)). `false` = spread over all workers |
-| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = pin worker *i* to the *i*-th CPU the process may use (the default of earlier versions); `"off"` = let the OS schedule the workers (see [Performance](performance.md#cpu-affinity)) |
+| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = pin worker *i* to the *i*-th CPU the process may use ; `"off"` = let the OS schedule the workers (see [Performance](performance.md#cpu-affinity)) |
 | `[performance]` | `huge_pages_enabled` | `false` | Enable Huge Pages |
 | `[performance]` | `via_header_enabled` | `false` | Add `Via: <version> <via_header_hostname>` to requests sent upstream (RFC 9110 §7.6.3) for every client protocol, WebSocket included. `<version>` is the protocol veil received the request in (`1.1`, `2` or `3`). Responses are not changed |
 | `[performance]` | `via_header_hostname` | `"veil"` | Name used in `Via` (a token or host[:port]; anything else is a startup error) |
-| `[performance]` | `keepalive_direct_read_ms` | `20` | io_uring, plaintext HTTP/1.1 keep-alive: read the next request directly for this long before waiting without a buffer (`0` = always wait first; F-205) |
+| `[performance]` | `keepalive_direct_read_ms` | `20` | io_uring, plaintext HTTP/1.1 keep-alive: read the next request directly for this long before waiting without a buffer (`0` = always wait first) |
 | `[performance]` | `open_file_cache_enabled` | `false` | Enable OpenFileCache |
 | `[performance]` | `open_file_cache_valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[performance]` | `open_file_cache_max_entries` | `10000` | Max cache entries (`0` caches nothing) |
 | `[performance]` | `open_file_cache_watch` | `false` | Follow disk changes by change notification (default for routes; see [Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)) |
-| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (F-146/F-150; used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD) |
+| `[static_file_cache]` | `enabled` | `false` | Enable static content cache (used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD) |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[static_file_cache]` | `max_entries` | `1024` | Max cache entries |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes) |
 | `[static_file_cache]` | `max_total_bytes` | `67108864` | Max total cached bytes |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | Re-stat mtime on hit (true reintroduces a syscall on the hot path) |
 | `[static_file_cache]` | `watch` | `false` | Follow disk changes by change notification (one atomic load on a hit; default for routes) |
-| `[static_file_cache]` | *(no separate key)* | — | F-169: when this section is enabled, compressed variants of File-route static responses (per path/encoding/level) are also cached, reusing this section's `max_entries`/`max_total_bytes`; invalidated together with the body cache entry |
+| `[static_file_cache]` | *(no separate key)* | — | When this section is enabled, compressed variants of File-route static responses (per path/encoding/level) are also cached, reusing this section's `max_entries`/`max_total_bytes`; invalidated together with the body cache entry |
 | `[tls]` | `ktls_enabled` | `false` | Enable kTLS |
 | `[tls]` | `ktls_fallback_enabled` | `true` | kTLS fallback to rustls |
 | `[tls]` | `tcp_cork_enabled` | `true` | Enable TCP_CORK |
@@ -79,7 +79,7 @@ The following table lists default values for major configuration options:
 | `[http2]` | `stream_idle_timeout_secs` | `60` | Stream idle timeout (seconds) |
 | `[http2]` | `enable_connect_protocol` | `false` | Advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accept WebSocket over HTTP/2 (extended CONNECT, RFC 8441) |
 | `[http3]` | `max_idle_timeout` | `30000` | Max idle timeout (ms, 30s) |
-| `[http3]` | `max_udp_payload_size` | `1452` | Max UDP payload size: the upper bound of path MTU discovery (`1350` before v0.8.0; a fixed 1350 needed 42 packets per 54 KB response vs nginx's 39 and was 6.7% slower on Linux) |
+| `[http3]` | `max_udp_payload_size` | `1452` | Max UDP payload size: the upper bound of path MTU discovery |
 | `[http3]` | `discover_pmtu` | `true` | Path MTU discovery (quiche, RFC 8899 DPLPMTUD). Starts at 1200 bytes and only uses sizes whose probes arrived, so small-MTU paths keep working; the UDP sockets set DF (Linux `IP_PMTUDISC_PROBE`, BSD/macOS `IP_DONTFRAG`/`IPV6_DONTFRAG`) |
 | `[http3]` | `initial_max_data` | `10000000` | Initial max data (10MB) |
 | `[http3]` | `initial_max_stream_data_bidi_local` | `1000000` | Stream data bidi local (1MB) |
@@ -87,7 +87,7 @@ The following table lists default values for major configuration options:
 | `[http3]` | `initial_max_stream_data_uni` | `1000000` | Stream data uni (1MB) |
 | `[http3]` | `initial_max_streams_bidi` | `100` | Max bidirectional streams |
 | `[http3]` | `initial_max_streams_uni` | `100` | Max unidirectional streams |
-| `[http3]` | `cc_algorithm` | `"cubic"` | QUIC congestion control (`reno`/`cubic`/`bbr`/`bbr2`/`bbr2_gcongestion`). The default was `"bbr"` before v0.8.0; veil does not hold packets until quiche's pacing time, so unpaced BBR bursts were dropped at the receiver and retransmitted (cubic: FreeBSD HTTP/3 54KB +8–20%, Linux +4–6%) |
+| `[http3]` | `cc_algorithm` | `"cubic"` | QUIC congestion control (`reno`/`cubic`/`bbr`/`bbr2`/`bbr2_gcongestion`). veil does not hold packets until quiche's pacing time, so unpaced BBR bursts are dropped at the receiver and retransmitted; cubic avoids this |
 | `[http3]` | `pacing` | `true` | Enable packet pacing |
 | `[http3]` | `max_pacing_rate` | *(none)* | Max pacing rate (bytes/s); omit for unlimited |
 | `[http3]` | `hystart` | `true` | Enable HyStart++ |
@@ -98,7 +98,7 @@ The following table lists default values for major configuration options:
 | `[http3]` | `handshake_timeout` | `10000` | Milliseconds a connection may spend handshaking before it is dropped (instead of lingering until `max_idle_timeout`) |
 | `[http3]` | `enable_connect_protocol` | `false` | Advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accept WebSocket over HTTP/3 (extended CONNECT, RFC 9220) |
 | `[http3]` | `max_field_section_size` | `65536` | Largest request header section in bytes, advertised as `SETTINGS_MAX_FIELD_SECTION_SIZE` and checked when a HEADERS frame announces its length and while QPACK decodes it (32 bytes added per field, RFC 9114 §4.2.2). A larger section closes the connection; a section over veil's request header limit (8 KB or 64 fields) but within this one gets 431. Same default as `[http2] max_header_list_size` |
-| `[http3]` | `recv_drain_max` | `1024` | **reactor backends only** (FreeBSD/OpenBSD/NetBSD/macOS, and Linux `--features epoll`): max UDP datagrams drained per event-loop iteration (1..=4096). Larger values amortize the per-iteration fixed cost (select/timer round-trip + connection sweep) over more datagrams — F-151 measured a 3.2x throughput swing from this quantity alone — at the cost of delaying sends/timeouts/backend wakeups (p99 latency). The default was 64 before v0.8.0; 1024 raised FreeBSD HTTP/3 3B throughput by 37% (p99 11 → 14 ms). The Linux io_uring default backend uses the `mmsg_batch_size` RECVMSG pipeline instead and ignores this key |
+| `[http3]` | `recv_drain_max` | `1024` | **reactor backends only** (FreeBSD/OpenBSD/NetBSD/macOS/Windows, and Linux `--features epoll`): max UDP datagrams drained per event-loop iteration (1..=4096). Larger values amortize the per-iteration fixed cost (select/timer round-trip + connection sweep) over more datagrams — this value alone can change throughput several-fold — at the cost of delaying sends/timeouts/backend wakeups (p99 latency). The Linux io_uring default backend uses the `mmsg_batch_size` RECVMSG pipeline instead and ignores this key |
 | `[http3]` | `compression_enabled` | `false` | Enable compression |
 | `[http3]` | `gso_gro_enabled` | `true` | Enable GSO/GRO (turned off per socket automatically when the kernel rejects a segmented send) |
 | `[http3]` | `alt_svc_enabled` | `true` | Advertise HTTP/3 via Alt-Svc on H1/H2 responses (when `[http3] enabled = true`) |
@@ -126,7 +126,7 @@ listen = "0.0.0.0:443"
 # The peer address of a UDS connection is reported as the placeholder 127.0.0.1:0
 # (IP blocklist and access logs see this value).
 # unix_socket_permissions = "0660"   # mode applied to the socket file (octal string)
-# Plaintext listener: HTTP/1.1 + h2c, auto-detected (optional, F-200)
+# Plaintext listener: HTTP/1.1 + h2c, auto-detected (optional)
 # By default (enable_secure_redirect = true) every request on this port is answered with a
 # 301 to https://<Host>[:<listen port>]. See "Listeners" below.
 listen_cleartext = "0.0.0.0:80"
@@ -238,12 +238,10 @@ huge_pages_enabled = true
 [tls]
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
-ktls_enabled = true         # Enable kTLS (Linux 5.15+ or FreeBSD 13.0+; included in the default build and used only when this is true; F-126)
-                            # On FreeBSD **without hardware kTLS offload, set this to false** (F-155):
+ktls_enabled = true         # Enable kTLS (Linux 5.15+ or FreeBSD 13.0+; included in the default build and used only when this is true)
+                            # On FreeBSD **without hardware kTLS offload, set this to false**:
                             # software kTLS dispatches every 16KB TLS record to a kernel worker
-                            # thread, serializing throughput. Disabling it flipped the 54KB
-                            # veil/nginx ratio from 0.51 to 1.09 (HTTP/1.1) and 0.56 to 1.16 (HTTP/2)
-                            # on the same VM. See docs/perf/README.md.
+                            # thread, serializing throughput. See docs/perf/README.md.
 ktls_fallback_enabled = true # Fallback to rustls on kTLS failure (default: true)
 tcp_cork_enabled = true     # Use TCP_CORK during kTLS setup (default: true)
 
@@ -351,8 +349,8 @@ path = "/var/www/index.html"
 
 ## Listeners (`listen` and `listen_cleartext`)
 
-Listening is configured by two listeners and HTTP/3 (F-200). At least one of `listen` and `listen_cleartext` is
-required, and they must not use the same address (a single port no longer auto-detects TLS vs. plaintext).
+Listening is configured by two listeners and HTTP/3. At least one of `listen` and `listen_cleartext` is
+required, and they must not use the same address (a single port does not auto-detect TLS vs. plaintext).
 
 | Key | Protocols | Requires |
 |-----|-----------|----------|
@@ -381,9 +379,8 @@ Validation rules (`veil -t` reports them):
 
 For more than one TLS or plaintext port, add [`[[listener]]`](#multiple-listeners-listener) entries.
 
-`listen_cleartext` is served by every worker thread, like `listen` (the old `http` redirect listener ran on one
-thread). An idle worker set costs roughly 2 MB of RSS per worker, so a TLS + redirect setup uses a few MB more than
-before; throughput on `listen` is unchanged.
+`listen_cleartext` is served by every worker thread, like `listen`. An idle worker thread costs roughly 2 MB of RSS;
+throughput on `listen` is unchanged.
 
 ### Migrating from the old keys
 
@@ -405,8 +402,8 @@ keep one as `listen_cleartext` and add the other as a [`[[listener]]`](#multiple
 ### Multiple listeners (`[[listener]]`)
 
 `[[listener]]` (a top-level array, like `[[route]]`) opens more ports in the same process, each with its own protocol
-settings (F-260). `[server].listen` and `listen_cleartext` keep working: veil turns them into implicit listeners named
-`"tls"` and `"cleartext"` (same threads and code path as before) and opens them first, followed by the
+settings. `[server].listen` and `listen_cleartext` keep working: veil turns them into implicit listeners named
+`"tls"` and `"cleartext"` (same threads and code path as explicit listeners) and opens them first, followed by the
 `[[listener]]` entries in order. A configuration may use either form or both; `[server]` itself may be omitted.
 
 | Key | Default | Meaning |

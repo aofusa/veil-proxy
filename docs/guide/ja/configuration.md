@@ -37,23 +37,23 @@
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT振り分け方式 |
 | `[performance]` | `concentrate_connections` | `true` | HTTP の TCP リスナー（Linux）: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分ける（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分ける |
-| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定する（以前の版の既定）。`"off"` = OS のスケジューラに任せる（[パフォーマンス](performance.md#cpu-アフィニティ)） |
+| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定する。`"off"` = OS のスケジューラに任せる（[パフォーマンス](performance.md#cpu-アフィニティ)） |
 | `[performance]` | `huge_pages_enabled` | `false` | Huge Pagesを有効化 |
 | `[performance]` | `via_header_enabled` | `false` | 上流へ送る要求に `Via: <版> <via_header_hostname>`（RFC 9110 §7.6.3）を付ける。どのクライアントのプロトコル（WebSocket を含む）でも付く。`<版>` は veil が要求を受けたプロトコル（`1.1`・`2`・`3`）。応答は変えない |
 | `[performance]` | `via_header_hostname` | `"veil"` | `Via` に入れる名前（token か host[:port]。それ以外は起動エラー） |
-| `[performance]` | `keepalive_direct_read_ms` | `20` | io_uring・平文 HTTP/1.1 のキープアライブで、次の要求をこの時間だけ直接読みにいき、その後はバッファを持たずに待つ（`0` = 常に先に待つ。F-205） |
+| `[performance]` | `keepalive_direct_read_ms` | `20` | io_uring・平文 HTTP/1.1 のキープアライブで、次の要求をこの時間だけ直接読みにいき、その後はバッファを持たずに待つ（`0` = 常に先に待つ） |
 | `[performance]` | `open_file_cache_enabled` | `false` | OpenFileCacheを有効化 |
 | `[performance]` | `open_file_cache_valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[performance]` | `open_file_cache_max_entries` | `10000` | 最大キャッシュエントリ数（`0` は何もキャッシュしない） |
 | `[performance]` | `open_file_cache_watch` | `false` | ディスクの変更を通知で追従する（ルートの既定値。[圧縮・キャッシュ](compression-cache.md#静的配信のキャッシュがディスクの変更に追従する)） |
-| `[static_file_cache]` | `enabled` | `false` | 静的ファイル本体キャッシュ（F-146/F-150。対象は HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、FreeBSD 以外の平文の HTTP/1.1）を有効化 |
+| `[static_file_cache]` | `enabled` | `false` | 静的ファイル本体キャッシュ（対象は HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、FreeBSD 以外の平文の HTTP/1.1）を有効化 |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[static_file_cache]` | `max_entries` | `1024` | 最大キャッシュエントリ数 |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | キャッシュ対象の最大ファイルサイズ（バイト） |
 | `[static_file_cache]` | `max_total_bytes` | `67108864` | キャッシュ全体の最大バイト数 |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | ヒット時に mtime を再検証するか（true でホットパスに syscall が復活） |
 | `[static_file_cache]` | `watch` | `false` | ディスクの変更を通知で追従する（ヒット時は原子変数の読み取り 1 回。ルートの既定値） |
-| `[static_file_cache]` | *(専用キー無し)* | — | F-169: 本セクションが有効なとき、File ルート静的配信の圧縮結果（パス/エンコーディング/レベル単位）もキャッシュする。上限は本セクションの `max_entries`/`max_total_bytes` を共用し、本体キャッシュのエントリと連動して無効化される |
+| `[static_file_cache]` | *(専用キー無し)* | — | 本セクションが有効なとき、File ルート静的配信の圧縮結果（パス/エンコーディング/レベル単位）もキャッシュする。上限は本セクションの `max_entries`/`max_total_bytes` を共用し、本体キャッシュのエントリと連動して無効化される |
 | `[tls]` | `ktls_enabled` | `false` | kTLSを有効化 |
 | `[tls]` | `ktls_fallback_enabled` | `true` | kTLS失敗時のrustlsフォールバック |
 | `[tls]` | `tcp_cork_enabled` | `true` | TCP_CORKを有効化 |
@@ -79,7 +79,7 @@
 | `[http2]` | `stream_idle_timeout_secs` | `60` | ストリームアイドルタイムアウト（秒） |
 | `[http2]` | `enable_connect_protocol` | `false` | `SETTINGS_ENABLE_CONNECT_PROTOCOL` を広告し、HTTP/2 の上の WebSocket（拡張 CONNECT。RFC 8441）を受ける |
 | `[http3]` | `max_idle_timeout` | `30000` | 最大アイドルタイムアウト（ミリ秒、30秒） |
-| `[http3]` | `max_udp_payload_size` | `1452` | 最大UDPペイロードサイズ。経路 MTU の探索の上限（v0.8.0 より前は `1350`。1350 固定だと 54KB の応答に 42 パケット（nginx 39）で、Linux で 6.7% 遅かった） |
+| `[http3]` | `max_udp_payload_size` | `1452` | 最大UDPペイロードサイズ。経路 MTU の探索の上限 |
 | `[http3]` | `discover_pmtu` | `true` | 経路 MTU の探索（quiche、RFC 8899 の DPLPMTUD）。1200 バイトから始め、探索のパケットが届いた大きさだけを使うので、MTU の小さい経路でも動く。UDP のソケットに DF を立てる（Linux は `IP_PMTUDISC_PROBE`、BSD・macOS は `IP_DONTFRAG`/`IPV6_DONTFRAG`） |
 | `[http3]` | `initial_max_data` | `10000000` | 初期最大データ（10MB） |
 | `[http3]` | `initial_max_stream_data_bidi_local` | `1000000` | ストリームデータ双方向ローカル（1MB） |
@@ -87,7 +87,7 @@
 | `[http3]` | `initial_max_stream_data_uni` | `1000000` | ストリームデータ単方向（1MB） |
 | `[http3]` | `initial_max_streams_bidi` | `100` | 最大双方向ストリーム数 |
 | `[http3]` | `initial_max_streams_uni` | `100` | 最大単方向ストリーム数 |
-| `[http3]` | `cc_algorithm` | `"cubic"` | QUIC 輻輳制御（`reno`/`cubic`/`bbr`/`bbr2`/`bbr2_gcongestion`）。v0.8.0 より前の既定は `"bbr"`。veil は quiche の pacing の送出時刻まで待たずに送るので、BBR は送出が一気になって受け手で捨てられ再送が増えていた（CUBIC で HTTP/3 の 54KB が FreeBSD +8〜20%・Linux +4〜6%） |
+| `[http3]` | `cc_algorithm` | `"cubic"` | QUIC 輻輳制御（`reno`/`cubic`/`bbr`/`bbr2`/`bbr2_gcongestion`）。veil は quiche の pacing の送出時刻まで待たずに送るので、BBR は送出が一気になって受け手で捨てられて再送が増えます（CUBIC ではこれを避けられます） |
 | `[http3]` | `pacing` | `true` | Packet Pacing を有効化 |
 | `[http3]` | `max_pacing_rate` | （なし） | 最大 pacing レート（バイト/秒）。未指定で制限なし |
 | `[http3]` | `hystart` | `true` | HyStart++ を有効化 |
@@ -98,7 +98,7 @@
 | `[http3]` | `handshake_timeout` | `10000` | ハンドシェイクの期限（ミリ秒）。これまでに確立しない接続は捨てる（`max_idle_timeout` まで残さない） |
 | `[http3]` | `enable_connect_protocol` | `false` | `SETTINGS_ENABLE_CONNECT_PROTOCOL` を広告し、HTTP/3 の上の WebSocket（拡張 CONNECT。RFC 9220）を受ける |
 | `[http3]` | `max_field_section_size` | `65536` | 要求のヘッダの大きさの上限（バイト）。`SETTINGS_MAX_FIELD_SECTION_SIZE` として広告し、HEADERS フレームの長さの宣言の時点と QPACK の復号（1 フィールドにつき 32 バイトを足す。RFC 9114 §4.2.2）で検査する。超えた接続は閉じる。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http2] max_header_list_size` と同じ |
-| `[http3]` | `recv_drain_max` | `1024` | **reactor バックエンド専用**（FreeBSD/OpenBSD/NetBSD/macOS、Linux の `--features epoll`）: 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096）。大きくするほど 1 イテレーションあたりの固定費（select/タイマー往復 + 接続スイープ）を多くのデータグラムへ償却できる（F-151 でこの量だけで 3.2 倍の差を実測）が、drain 中は送信・タイムアウト・バックエンド通知が待たされるため p99 レイテンシとのトレードオフ。v0.8.0 より前の既定は 64。1024 で FreeBSD の HTTP/3 3B が 37% 伸びた（p99 は 11 → 14ms）。Linux 既定の io_uring バックエンドは `mmsg_batch_size` の RECVMSG パイプラインを使うため本キーを参照しない |
+| `[http3]` | `recv_drain_max` | `1024` | **reactor バックエンド専用**（FreeBSD/OpenBSD/NetBSD/macOS/Windows、Linux の `--features epoll`）: 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096）。大きくするほど 1 イテレーションあたりの固定費（select/タイマー往復 + 接続スイープ）を多くのデータグラムへ償却できる（この値だけでスループットが数倍変わることがあります）が、drain 中は送信・タイムアウト・バックエンド通知が待たされるため p99 レイテンシとのトレードオフ。Linux 既定の io_uring バックエンドは `mmsg_batch_size` の RECVMSG パイプラインを使うため本キーを参照しない |
 | `[http3]` | `compression_enabled` | `false` | 圧縮を有効化 |
 | `[http3]` | `gso_gro_enabled` | `true` | GSO/GROを有効化（カーネルが GSO の送信を拒んだらそのソケットだけ自動で切る） |
 | `[http3]` | `alt_svc_enabled` | `true` | H1/H2 応答へ Alt-Svc で HTTP/3 を広告（`[http3] enabled = true` 時のみ） |
@@ -124,7 +124,7 @@ listen = "0.0.0.0:443"
 # UDS 接続の peer アドレスはプレースホルダ 127.0.0.1:0 になる
 # （IP ブロックリスト・アクセスログの送信元 IP もこの値）。
 # unix_socket_permissions = "0660"   # ソケットファイルのパーミッション（8 進数文字列）
-# 平文リスナー: HTTP/1.1 + h2c をプロトコル検出で判別（オプション、F-200）
+# 平文リスナー: HTTP/1.1 + h2c をプロトコル検出で判別（オプション）
 # 既定（enable_secure_redirect = true）ではこのポートへの要求をすべて
 # https://<Host>[:<listen のポート>] へ 301 で返す。下の「リスナー」節を参照。
 listen_cleartext = "0.0.0.0:80"
@@ -234,12 +234,11 @@ huge_pages_enabled = true
 [tls]
 cert_path = "/path/to/cert.pem"
 key_path = "/path/to/key.pem"
-ktls_enabled = true         # kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、この値が true のときだけ使います。F-126）
-                            # FreeBSD で **HW kTLS オフロードが無い場合は false を推奨**（F-155）:
+ktls_enabled = true         # kTLS有効化（Linux 5.15+ または FreeBSD 13.0+。既定のビルドに含まれ、この値が true のときだけ使います）
+                            # FreeBSD で **HW kTLS オフロードが無い場合は false を推奨**:
                             # software kTLS は 16KB の TLS レコードごとにカーネルワーカースレッドへ
-                            # 暗号処理をディスパッチし、スループットが直列化する。無効化するだけで
-                            # 54KB の対 nginx 比が HTTP/1.1 で 0.51 → 1.09、HTTP/2 で 0.56 → 1.16 と
-                            # 逆転した（同一 VM 実測）。詳細は docs/perf/README.md。
+                            # 暗号処理をディスパッチし、スループットが直列化する。
+                            # 詳細は docs/perf/README.md。
 ktls_fallback_enabled = true # kTLS失敗時のrustlsフォールバック（デフォルト: true）
 tcp_cork_enabled = true     # kTLS設定時にTCP_CORKを使用（デフォルト: true）
 
@@ -285,7 +284,7 @@ enabled = true
 valid_duration_secs = 300  # 5分（静的ファイルは変更頻度が低い）
 max_entries = 50000
 watch = true  # ディスクの変更を通知で追従する
-# 静的ファイル本体キャッシュ設定（F-146、ルーティングごと、グローバル設定を上書き。
+# 静的ファイル本体キャッシュ設定（ルーティングごと、グローバル設定を上書き。
 # HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、FreeBSD 以外の平文の HTTP/1.1 が使う。
 # kTLS の HTTP/1.1 と FreeBSD の平文の HTTP/1.1 は常に sendfile(2) で送る）
 [route.static_file_cache]
@@ -345,7 +344,7 @@ path = "/var/www/index.html"
 
 ## リスナー（`listen` と `listen_cleartext`）
 
-待ち受けは 2 種類のリスナーと HTTP/3 で構成します（F-200）。`listen` と `listen_cleartext` の少なくとも一方が必須で、
+待ち受けは 2 種類のリスナーと HTTP/3 で構成します。`listen` と `listen_cleartext` の少なくとも一方が必須で、
 同じアドレスにはできません（1 つのポートで TLS と平文を自動判別することはなくなりました）。
 
 | キー | プロトコル | 必要なもの |
@@ -375,9 +374,8 @@ path = "/var/www/index.html"
 
 TLS や平文のポートを 2 つ以上開くときは [`[[listener]]`](#複数のリスナーlistener) を足します。
 
-`listen_cleartext` は `listen` と同じく全ワーカースレッドで受け付けます（旧 `http` のリダイレクト専用リスナーは
-1 スレッドでした）。待機中のワーカーはおよそ 1 つあたり 2 MB の RSS を使うので、TLS + リダイレクトの構成は以前より
-数 MB 多くなります。`listen` のスループットは変わりません。
+`listen_cleartext` は `listen` と同じく全ワーカースレッドで受け付けます。
+待機中のワーカーはおよそ 1 つあたり 2 MB の RSS を使います。`listen` のスループットは変わりません。
 
 ### 旧キーからの移行
 
@@ -398,8 +396,8 @@ TLS や平文のポートを 2 つ以上開くときは [`[[listener]]`](#複数
 ### 複数のリスナー（`[[listener]]`）
 
 `[[listener]]`（`[[route]]` と同じ最上位の表の配列）で、同じプロセスにポートを足し、ポートごとにプロトコルの設定を
-変えられます（F-260）。`[server].listen`・`listen_cleartext` はそのまま使えます。veil はこれを `"tls"`・`"cleartext"`
-という名前の暗黙のリスナーにして（スレッド数・経路は今までと同じ）先に開き、続けて `[[listener]]` を書いた順に開きます。
+変えられます。`[server].listen`・`listen_cleartext` はそのまま使えます。veil はこれを `"tls"`・`"cleartext"`
+という名前の暗黙のリスナーにして（スレッド数・経路は明示したリスナーと同じ）先に開き、続けて `[[listener]]` を書いた順に開きます。
 どちらの書き方でも、両方を混ぜても構いません。`[server]` 自体も省略できます。
 
 | キー | 既定 | 意味 |
