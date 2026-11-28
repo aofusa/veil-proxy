@@ -14,7 +14,7 @@
 | C++ コンパイラ | Linux 以外 | `boring-sys` が BoringSSL（C++）をビルドする |
 | `cmake` | 常に必要 | `aws-lc-sys`（Linux）または BoringSSL（Linux 以外）のビルド。ビルド前にインストールが必要 |
 | `libclang` | 常に必要 | `aws-lc-sys` と `boring-sys` の `bindgen` が使う |
-| `nasm` | Windows x86_64 向けのビルドのみ | 暗号処理のアセンブリ。`AWS_LC_SYS_PREBUILT_NASM=1` を設定すれば不要にできる。Windows aarch64（MSVC）では代わりに `clang-cl` が要る |
+| `nasm` | Windows x86_64 向けのビルドのみ | 暗号処理のアセンブリ。`AWS_LC_SYS_PREBUILT_NASM=1` を設定すれば不要にできます。Windows aarch64（MSVC）では代わりに `clang-cl` が要る |
 
 Debian/Ubuntu の場合：
 
@@ -109,7 +109,7 @@ Docker コンテナでのインストール・起動・curl 動作確認（両�
 > **Cargo フィーチャー**: 利用可能なフィーチャーフラグの一覧は [`Cargo.toml` の `[features]` セクション](../../../Cargo.toml) を参照してください。
 > 主な注意点：
 > - **デフォルトフィーチャー**: `ktls`、`http2`、`mimalloc`
-> - **`full`**: 全フィーチャーを有効化（`ktls`、`http2`、`http3`、`grpc-full`、`wasm`、`opentelemetry`、`compression`、`cache`、`metrics`、`websocket`（互換のためだけに残す。何も切り替えず、WebSocket のプロキシは常にビルドされる）、`rate-limit`、`buffering`、`veil-alloc`、`admin`、`access-log`、`l4-proxy`、`vds`、`acme`、`jwt`）。unix ではグローバルアロケータが **veil-alloc**、veil-alloc をビルドしない Windows では default の mimalloc（`--no-default-features` ならシステムアロケータ）になる。Windows・macOS の配布ビルドは下記の `full-windows` / `full-macos` を使う
+> - **`full`**: 全フィーチャーを有効化（`ktls`、`http2`、`http3`、`grpc-full`、`wasm`、`opentelemetry`、`compression`、`cache`、`metrics`、`websocket`（互換のためだけに残しています。何も切り替えず、WebSocket のプロキシは常にビルドされます）、`rate-limit`、`buffering`、`veil-alloc`、`admin`、`access-log`、`l4-proxy`、`vds`、`acme`、`jwt`）。unix ではグローバルアロケータが **veil-alloc**、veil-alloc をビルドしない Windows では default の mimalloc（`--no-default-features` ならシステムアロケータ）になります。Windows・macOS の配布ビルドは下記の `full-windows` / `full-macos` を使います。
 > - **`full-freebsd` / `full-openbsd` / `full-netbsd`**: `full` と機能セットは同一でアロケータのみ異なる BSD 向けセットです。3 者とも mimalloc を使わず**システムアロケータ**を使います。FreeBSD の `malloc(3)` は元から jemalloc で、tikv-jemalloc を同梱すると libthr の malloc フックを上書きして libc のアロケータを壊すため、FreeBSD では `jemalloc` feature 自体をコンパイルエラーにしています。3 者とも `wasm` を含み、OpenBSD・NetBSD・FreeBSD aarch64 では wasmtime の **Pulley インタープリタ**で動作します（[WASM 拡張](wasm.md)を参照）。TLS はいずれも同梱構成です（FreeBSD は rustls+aws_lc_rs、OpenBSD/NetBSD は rustls+ring。HTTP/3 の quiche は 3 者とも同梱 BoringSSL）。これらの feature セットは**アーキテクチャ非依存**です。x86_64・aarch64 とも `--features full-freebsd` 等をそのまま使います。cargo にターゲット別 default features が無いため、packaging のスクリプトが `--no-default-features` と併せて明示指定します（`tools/qemu/bsd-vm.sh <os> <arch> build|e2e`）。
 > - **`full-windows` / `full-macos`**: `full` と機能セットは同一で、veil-alloc の代わりに Windows は **mimalloc**、macOS は**システムアロケータ**（libmalloc）を使います。BSD 向けセットと同じく cargo にターゲット別の default features が無いため、`packaging/scripts/build-cross.sh --target windows|macos`（`docker/Dockerfile.windows` / `docker/Dockerfile.macos`）が `--no-default-features` と併せて指定します。
 > - **`full-container`**: `full` と機能セットは同一で、加えて `epoll` を有効化します。デフォルトの io_uring 完了ベースランタイムの代わりに、明示的に epoll ベースの readiness ランタイム（Linux 専用）を選びます。コンテナ・オーケストレーション環境（Docker/Kubernetes/gVisor 等）では seccomp プロファイルやコンテナランタイムのシステムコールエミュレーションにより io_uring がしばしばブロック・制限されるための対応です。`default` は不変です。`cargo build --features full-container`（アロケータも差し替えたい場合は `--no-default-features --features full-container` を併用）でビルドします。
@@ -144,7 +144,7 @@ ELF・Mach-O のコマンドラインのプログラムにはアイコンを置�
 
 Windows の target では、`build.rs` が [packaging/windows/veil.rc](../../../packaging/windows/veil.rc) をリソースコンパイラで
 コンパイルし、`veil` のバイナリだけにリンクします（veil をライブラリとして使うプログラムには付きません）。リソースコンパイラは
-`RC_<target>`・`RC` の環境変数、`llvm-rc`（`llvm-rc-<版>` も。cargo-xwin のクロスビルドが使う）、Windows のホストでは
+`RC_<target>`・`RC` の環境変数、`llvm-rc`（`llvm-rc-<版>` を含みます。cargo-xwin のクロスビルドが使います）、Windows のホストでは
 `PATH` か Windows SDK の `rc.exe` の順に探します。見つからなければ警告を出してアイコン無しでビルドを続けます。
 `VEIL_REQUIRE_WIN_RESOURCES=1` でエラーにできます（[docker/Dockerfile.windows](../../../docker/Dockerfile.windows) はそうしています）。
 
