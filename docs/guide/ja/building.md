@@ -103,11 +103,8 @@ Docker コンテナでのインストール・起動・curl 動作確認（両�
 
 > **注意**: TLS が CMake で `aws-lc-sys`（Linux 以外は `boring-sys` 経由の BoringSSL も）をビルドするため、デフォルトビルドを含むすべてのビルドで `cmake`（と `libclang`）がコンテナ内にインストールされている必要があります。`nasm` が要るのは Windows x86_64 向けのビルドだけです。
 >
-> **`AWS_LC_SYS_NO_PREFIX`（ターゲット別、B-47）**: `http3` / `full` ビルドでのこの値は [`.cargo/config.toml`](../../../.cargo/config.toml) の `[env]` テーブル**のみ**で設定します。aws-lc-sys がターゲット別に優先して読む変数名（`AWS_LC_SYS_NO_PREFIX_<トリプルの - を _ にしたもの>`）を列挙する方式です。値が変えるのはシンボルの名前だけです。Linux の quiche は `aws-lc-sys` の Rust のバインディング経由で呼ぶ（`third_party/quiche/src/veil_ffi.rs`）ので、接頭辞の有無にかかわらず正しい名前にリンクされます。そのため、veil を依存にするプロジェクトは `[env]` を書く必要がありません。リポジトリの値は、veil 自身のビルドを今のまま保つために残しています。
-> - **Linux → `1`**: quiche が rustls と同じ**非プレフィックス**の AWS-LC シンボルへリンクする（`aws-lc-sys` を 1 つ共有）。
-> - **FreeBSD / NetBSD / Windows / macOS / OpenBSD → `0`**: quiche は外部 `boringssl-boring-crate`（`boring`）を使うため、`aws-lc-sys` 側はプレフィックスを維持して共存させる。FreeBSD は F-136 で capsicum capability mode 下の証明書ホットリロード（quiche の in-memory `SSL_CTX` API が `boringssl-boring-crate` 限定）のためここへ移った。
->
-> cargo には**ターゲット別の環境変数設定が存在せず**（`[target.<triple>.env]` は警告もなく無視される）、`build.rs` から依存クレートのビルドスクリプトへ環境変数を渡すこともできません（依存側が先に別プロセスで実行されるため）。この変数を Dockerfile や packaging スクリプトで設定してはいけません（設定箇所は `.cargo/config.toml` 1 箇所）。
+> `AWS_LC_SYS_NO_PREFIX` などの環境変数を設定する必要はありません（veil をライブラリとして別のプロジェクトから使うときも同じです）。
+> `cargo` はリポジトリの中で実行してください。ビルドの設定は、そこにある `.cargo/config.toml` から読まれます。
 
 > **Cargo フィーチャー**: 利用可能なフィーチャーフラグの一覧は [`Cargo.toml` の `[features]` セクション](../../../Cargo.toml) を参照してください。
 > 主な注意点：
@@ -151,13 +148,8 @@ Windows の target では、`build.rs` が [packaging/windows/veil.rc](../../../
 `PATH` か Windows SDK の `rc.exe` の順に探します。見つからなければ警告を出してアイコン無しでビルドを続けます。
 `VEIL_REQUIRE_WIN_RESOURCES=1` でエラーにできます（[docker/Dockerfile.windows](../../../docker/Dockerfile.windows) はそうしています）。
 
-[packaging/icons/](../../../packaging/icons/) のアイコンはロゴから作ってコミットしたものです（veil のビルドに画像の道具は要りません）。
-ロゴを差し替えたら ImageMagick で作り直してコミットします。CI が確認を回します。
-
-```bash
-tools/release/render-icons.sh            # ImageMagick（magick か convert。WebP を読めること）が要る
-tools/release/render-icons.sh --check    # アイコンが今のロゴから作られているか・AppStream のファイルが正しいか
-```
+[packaging/icons/](../../../packaging/icons/) のアイコンはロゴから作ってコミットしたものなので、veil のビルドに画像の道具は要りません。
+ロゴを差し替えたあとの作り直しはメンテナの作業です。[packaging/README.md](../../../packaging/README.md) を参照してください。
 
 ### ライブラリ成果物（Rust ソース・C ライブラリ・Python wheel）
 
@@ -174,34 +166,14 @@ packaging/scripts/build-lib.sh --local --profile release   # ホストのツー�
 
 ### ビルドプロファイル
 
-- **`cargo build --release`** は cargo 既定（`lto = false` / `codegen-units = 16`）。
-  Linux x86_64 と FreeBSD aarch64 の両方で実測した結果、veil のワークロードでは
-  **LTO によるスループット差は誤差範囲**だった（ホットパスは syscall・TLS 暗号処理・
-  コンテキストスイッチが支配的で、クレート跨ぎ呼び出しのコストは相対的に小さい）。
-  そのため開発・E2E・perf 計測のビルドを遅くしてまで有効にしない
-  （fat LTO は FreeBSD の増分ビルドで実測 26 秒 → 4 分 25 秒）。release はシンボルを
-  残すので、DTrace のスタックや panic のバックトレースを関数名で読める。
-- **`cargo build --profile dist`** が配布用（`inherits = "release"` +
-  `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）。実測 36.8MB → 25.3MB
-  （**-31%**）。packaging のみが使う（`docker/Dockerfile.*`、
-  `packaging/scripts/build.sh`、`tools/qemu/bsd-vm.sh` は `CARGO_PROFILE=dist`）。
-- **`panic = "abort"` は意図的に使わない。** `src/system.rs` がコネクションのタスクを
-  `catch_unwind` で包み、1 リクエストの panic をログに記録してワーカーを生かす設計。
-  abort にすると 1 本の不正リクエストでプロキシ全体が落ち、`ConnectionGuard` の
-  `Drop`（接続数の計上）も走らない。
+- **`cargo build --release`** は cargo 既定（LTO なし・codegen-units 16）です。release はシンボルを残すので、スタックや panic の
+  バックトレースを関数名で読めます。
+- **`cargo build --profile dist`** が配布用です（`release` に fat LTO・codegen-units 1・シンボルの除去を加えたもの）。packaging だけが使います。
+- **`panic = "abort"` は意図的に使いません。** 1 リクエストの panic は捕まえてログに記録し、ワーカーは生き残ります。abort にすると
+  1 本の不正なリクエストでプロキシ全体が落ちます。
 
 ### 版とリリース
 
-版はルートの `Cargo.toml` の `[workspace.package] version` の 1 箇所で決める。ルートのクレートと `crates/*` はそれを継ぎ
-（`version.workspace = true`）、Python の wheel は `crates/veil-python` の版を使う（`pyproject.toml` の `dynamic = ["version"]`）。
-変えるときは次を実行する。
-
-```bash
-tools/release/bump-version.sh 0.8.0
-```
-
-台本は `veil-macros` への依存の版、ワークスペースとワークスペース外のクレート（`examples/api/*`・`tools/*`）の `Cargo.lock`、
-文書の中で今の版を例として書いた箇所も揃える。計測の基準として書いた版（`docs/perf/`・`docs/guide/performance.md`・`tools/perf/`）は
-変えない。同じ版で 2 回実行しても差分は出ない。
-
-リリースは、`main` に入ったコミットに打つタグ `vX.Y.Z` である。公開の workflow は、タグとワークスペースの版が違えば何も公開しない。
+版はルートの `Cargo.toml` の `[workspace.package] version` の 1 箇所で決め、`tools/release/bump-version.sh <版>` が全体を揃えます。
+リリースは、`main` に入ったコミットに打つタグ `vX.Y.Z` です。タグとワークスペースの版が違えば、公開の workflow は何も公開しません。
+手順は [packaging/README.md](../../../packaging/README.md#公開リリース) にあります。

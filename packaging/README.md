@@ -502,6 +502,8 @@ llvm-rc で `.res` にして `veil.exe` にリンクする。Dockerfile は `VEI
 `tools/release/check-pe-resources.py` でリソースがあることを、`windows-test` の job がエクスプローラと同じ API で版の情報を確かめる。
 MSI は同じ ico を `ARPPRODUCTICON` に使う。deb・rpm・ports は `packaging/icons/hicolor/` と AppStream のメタデータを入れる。
 ロゴを差し替えたら `tools/release/render-icons.sh` で作り直してコミットする（CI の `--check` が検出する）。
+作り直しには WebP を読める ImageMagick（`magick` か `convert`）が要る。`--check` はアイコンが今のロゴから作られたものかに加えて、
+AppStream のメタデータが正しいかも確かめる。
 Docker Hub・ghcr.io のリポジトリのロゴはレジストリの画面で人が設定する（`packaging/icons/hicolor/256x256/apps/veil.png`）。
 
 **`AWS_LC_SYS_NO_PREFIX` について（B-47）**: `http3` / `full` ビルドで
@@ -569,7 +571,7 @@ packaging/output/veil-0.11.0-x86_64-unknown-linux-musl.tar.gz
 5. `dpkg-deb` で `.deb` を生成
 6. `rpmbuild` で `.rpm` を生成
 
-## 公開（リリース。F-237・F-238・F-247〜F-254）
+## 公開（リリース）
 
 タグ `vX.Y.Z` を push すると `.github/workflows/release.yml` が次を行う。版はタグの版で、タグ（`v` を除く）と
 `Cargo.toml` の `[workspace.package] version` が違えば何も公開しない。`docs/releases/v<版>.md`（リリースノート）が無くても
@@ -603,9 +605,33 @@ git tag v0.9.0-rc.1 && git push origin v0.9.0-rc.1   # rc で通しを確かめ�
 git tag v0.9.0      && git push origin v0.9.0        # 本番の draft を作る → 人が確かめて公開する
 ```
 
+- 版の正本は、ルートの `Cargo.toml` の `[workspace.package] version` の 1 か所。`crates/*` は `version.workspace = true` で、
+  Python の wheel は `pyproject.toml` の `dynamic = ["version"]` で、それを引き継ぐ。`bump-version.sh` は、`veil-macros` への依存の版と、
+  ワークスペースの外（`examples/api/*`・`tools/*`）の `Cargo.lock` も直す。同じ版で 2 回実行しても何も変わらない。
+  計測の基準として書いた版（`docs/perf/`・`docs/guide/performance.md`・`tools/perf/`）は書き換えない。
 - プレリリースのタグ（`-` を含む）は、`-` より前（`v0.9.0-rc.1` なら `0.9.0`）を `Cargo.toml` の版と比べる。成果物の版は
   `0.9.0`。イメージは版のタグだけ、crates は検証だけ、PyPI は TestPyPI、GitHub Release は draft の pre-release。
 - 版のタグのイメージは上書きしない（同じタグがあれば失敗する）。crates は既にある版を飛ばす。
+
+### リリースの前のセキュリティ走査
+
+リリースの前に、Anthropic の
+[claude-security](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/claude-security)
+プラグインでリポジトリを走査する。確認された指摘は、`docs/backlog/bugs/` の `B-` チケットと同じ変更で直す。
+
+走査のやり直し方（未コミットのファイルを読ませないよう、監査する版のきれいな worktree で行う）:
+
+```bash
+git worktree add ../veil-secscan <revision>
+cd ../veil-secscan
+CLAUDE_CODE_WORKFLOWS=1 claude -p \
+  "/claude-security:claude-security Scan codebase at medium effort. I understand it will use a lot of tokens." \
+  --permission-mode auto
+```
+
+結果（`CLAUDE-SECURITY-RESULTS.md`・`.jsonl`・`.sarif`）は worktree に書かれる。指摘を直すまでは
+`docs/artifacts/claude-security/`（コミットしない）に置く。前回との比較は `claudeSecurityPluginFindingId` で行い、誤検出と
+判断した指摘は理由を `docs/artifacts/claude-security/triage.md` に書く。
 
 ### 最初の 1 回だけ人が行う準備
 

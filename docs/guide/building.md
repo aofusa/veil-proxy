@@ -103,11 +103,8 @@ See [packaging/README.md](../../packaging/README.md) for details (Docker build, 
 
 > **Note**: `cmake` (and `libclang`) must be installed inside the container for every build, including the default one, because TLS builds `aws-lc-sys` (and, on platforms other than Linux, BoringSSL through `boring-sys`) with CMake. `nasm` is needed only for Windows x86_64 targets.
 >
-> **`AWS_LC_SYS_NO_PREFIX` (per-target, B-47)**: for `http3` / `full` builds the value is set **only** in the `[env]` table of [`.cargo/config.toml`](../../.cargo/config.toml), using aws-lc-sys' target-suffixed variable names (`AWS_LC_SYS_NO_PREFIX_<triple_with_underscores>`). It only affects the symbol names: on Linux quiche calls `aws-lc-sys` through its Rust bindings (`third_party/quiche/src/veil_ffi.rs`), which link the right name with or without the prefix, so projects that depend on veil need no `[env]` at all. The repository keeps the values so that its own builds stay as they are:
-> - **Linux → `1`**: quiche and rustls share one `aws-lc-sys` (unprefixed symbol names in veil's own builds; a dependent project's build uses the default prefixed names and works the same way).
-> - **FreeBSD / NetBSD / Windows / macOS / OpenBSD → `0`**: quiche uses the external `boringssl-boring-crate` (`boring`), so `aws-lc-sys` must keep its symbol prefix to coexist. FreeBSD moved here in F-136 so that HTTP/3 certificate hot reload can use quiche's in-memory `SSL_CTX` API (`with_boring_ssl_ctx_builder`, only available with `boringssl-boring-crate`) under capsicum capability mode; sharing `aws-lc-sys` with the `boring` crate in one binary fails at link time with duplicate BoringSSL symbols.
->
-> Cargo has no per-target environment mechanism (`[target.<triple>.env]` is silently ignored), and a `build.rs` cannot set env vars for its dependencies' build scripts (those run first, in separate processes). Do not set this variable in Dockerfiles or packaging scripts — the single source of truth is `.cargo/config.toml`.
+> Setting environment variables such as `AWS_LC_SYS_NO_PREFIX` is not needed, also when you use veil as a library from
+> another project. Run `cargo` inside the repository: it reads the build settings from `.cargo/config.toml` there.
 
 > **Cargo features**: The complete list of available feature flags is defined in the [`[features]` section of `Cargo.toml`](../../Cargo.toml).
 > Key notes:
@@ -145,14 +142,9 @@ none is found the build continues with a warning and the executable has no icon;
 `VEIL_REQUIRE_WIN_RESOURCES=1` to make that an error ([docker/Dockerfile.windows](../../docker/Dockerfile.windows)
 does).
 
-The icons in [packaging/icons/](../../packaging/icons/) are generated from the logo and committed (no image tools
-are needed to build veil). After replacing the logo, regenerate them with ImageMagick and commit the result;
-CI runs the check:
-
-```bash
-tools/release/render-icons.sh            # needs ImageMagick (magick or convert) with WebP support
-tools/release/render-icons.sh --check    # the logo is the one the icons were made from; validates the AppStream file
-```
+The icons in [packaging/icons/](../../packaging/icons/) are generated from the logo and committed, so building veil
+needs no image tools. Regenerating them after a logo change is a maintainer task; see
+[packaging/README.md](../../packaging/README.md).
 
 ### Library artifacts (Rust source, C library, Python wheel)
 
@@ -170,36 +162,16 @@ Output: `veil-lib-<version>-<arch>-linux-gnu.zip` with `c/` (`libveil.so`, `libv
 
 ### Build profiles
 
-- **`cargo build --release`** uses Cargo's defaults (`lto = false`, `codegen-units = 16`).
-  Measured on Linux x86_64 and FreeBSD aarch64, LTO makes **no measurable throughput
-  difference** for veil's workload — the hot path is dominated by syscalls, TLS crypto and
-  context switches, not cross-crate call overhead — so it is not worth slowing every
-  development/E2E/perf build down (fat LTO took a FreeBSD incremental build from 26s to 4m25s).
-  Release binaries keep their symbol table, which is what makes DTrace stacks and panic
-  backtraces readable during performance work.
-- **`cargo build --profile dist`** is the distribution profile: `inherits = "release"` plus
-  `lto = "fat"`, `codegen-units = 1` and `strip = "symbols"`. Measured 36.8MB → 25.3MB
-  (**-31%**). Only the packaging path uses it (`docker/Dockerfile.*`,
-  `packaging/scripts/build.sh`, and `tools/qemu/bsd-vm.sh` via `CARGO_PROFILE=dist`).
-- **`panic = "abort"` is deliberately not used.** `src/system.rs` wraps connection tasks in
-  `catch_unwind` so a panic in one request is logged and the worker survives; aborting would
-  turn a single malformed request into a full proxy outage, and `ConnectionGuard`'s `Drop`
-  (connection accounting) would not run either.
+- **`cargo build --release`** uses Cargo's defaults (no LTO, 16 codegen units). Release binaries keep their symbol
+  table, so stack traces and panic backtraces are readable.
+- **`cargo build --profile dist`** is the distribution profile (`release` plus fat LTO, one codegen unit and stripped
+  symbols). Only the packaging path uses it.
+- **`panic = "abort"` is deliberately not used.** A panic in one request is caught, logged and the worker survives;
+  aborting would turn a single malformed request into a full proxy outage.
 
 ### Versions and releases
 
-The version is defined once, in `[workspace.package] version` of the root `Cargo.toml`. The root crate and
-`crates/*` inherit it (`version.workspace = true`), and the Python wheel takes it from `crates/veil-python`
-(`dynamic = ["version"]` in `pyproject.toml`). To change it:
-
-```bash
-tools/release/bump-version.sh 0.8.0
-```
-
-The script also updates the `veil-macros` dependency version, `Cargo.lock` of the workspace and of the crates
-outside it (`examples/api/*`, `tools/*`), and the places in the docs that show the current version as an example.
-Versions written as a measurement baseline (`docs/perf/`, `docs/guide/performance.md`, `tools/perf/`) are left as
-they are. Running it twice with the same version changes nothing.
-
-A release is a tag `vX.Y.Z` on a commit that is on `main`. The release workflow refuses to publish anything when
-the tag and the workspace version differ.
+The version is defined once, in `[workspace.package] version` of the root `Cargo.toml`, and
+`tools/release/bump-version.sh <version>` changes it everywhere. A release is a tag `vX.Y.Z` on a commit that is on
+`main`; the release workflow publishes nothing when the tag and the workspace version differ. The steps are in
+[packaging/README.md](../../packaging/README.md#公開リリース).

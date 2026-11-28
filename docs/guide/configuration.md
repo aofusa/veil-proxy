@@ -167,21 +167,9 @@ drop_privileges_user = "nobody"
 drop_privileges_group = "nogroup"
 # Global concurrent connection limit (0 = unlimited)
 max_concurrent_connections = 10000
-# Request path normalization before routing and [route.security] checks; the normalized path is
-# also sent upstream, so veil and the backend agree on it (HTTP/1.1, HTTP/2, HTTP/3).
-# "base" (default): decode %XX of unreserved characters, turn "\" into "/", remove "." / ".." segments
-# "merge_slashes": base + collapse repeated "/"
-# "off": match and forward the raw path (pre-v0.8.0 behavior)
-# %2F / %5C are kept encoded. Absolute-form targets (http://host/path) are converted to origin form;
-# other non-origin targets (except CONNECT and OPTIONS *) get 400, and so do targets that contain "#"
-# or bytes that are not UTF-8 (in every mode, "off" included).
-# path_normalization = "base"
-# Encoded slashes (%2F / %5C) in the path (Envoy's path_with_escaped_slashes_action):
-# "keep" (default): forward them encoded, but answer 400 when an encoded slash forms a dot segment
-#   (/public/..%2Fadmin matches /public/* while a backend that decodes %2F first serves /admin)
-# "reject": answer 400 to every path with %2F / %5C
-# "unescape": decode them to "/" before normalizing (routing and the upstream see the same path)
-# escaped_slashes = "keep"
+# Request path normalization and encoded slashes (see Security & Sandboxing: security.md)
+# path_normalization = "base"   # "base" / "merge_slashes" / "off"
+# escaped_slashes = "keep"      # "keep" / "reject" / "unescape"
 
 # seccomp system call restriction (Linux only)
 # Recommended to verify with log mode first, then switch to filter mode

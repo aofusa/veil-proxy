@@ -26,6 +26,14 @@ landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 ```
 
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `enable_landlock` | Landlockを有効化 | `false` |
+| `landlock_read_paths` | 読み取り専用パス | `["/etc", "/usr", "/lib", "/lib64"]` |
+| `landlock_write_paths` | 読み書き可能パス | `["/var/log", "/tmp"]` |
+
+`enable_landlock = true` で、一覧を省いたときはそのデフォルトが使われます。
+
 **対応ABIバージョン:**
 
 | ABI | カーネル | 機能 |
@@ -49,6 +57,18 @@ landlock_write_paths = ["/var/log/veil"]
 enable_seccomp = true
 seccomp_mode = "filter"  # "log" / "filter" / "strict"
 ```
+
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `enable_seccomp` | seccompフィルタを有効化 | `false` |
+| `seccomp_mode` | `"disabled"`・`"log"`・`"filter"`・`"strict"` | `"disabled"` |
+
+| `seccomp_mode` | 動作 |
+|----------------|------|
+| `disabled` | フィルタなし |
+| `log` | 違反をログに記録（ブロックしない、導入時推奨） |
+| `filter` | 違反を `EPERM` で拒否（**本番推奨**） |
+| `strict` | 違反するとプロセス全体を `SIGSYS` で終了（最も厳格） |
 
 `log` は違反を記録するだけ、`filter` は許可されない呼び出しを `EPERM` で失敗させ、`strict` はどのスレッドが呼んでも
 プロセス全体を `SIGSYS` で終了させます（v0.10.0 より前は違反したスレッドだけが消え、残りは動き続けていました）。
@@ -99,15 +119,15 @@ v0.10.0 より前は seccomp も、メインスレッドとその後に作るス
 **推奨導入手順:**
 
 ```bash
-# 1. まずログモードで動作確認
-enable_seccomp = true
-seccomp_mode = "log"
+# 1. まず [security] セクションでログモードにして動作確認
+#      enable_seccomp = true
+#      seccomp_mode = "log"
 
 # 2. ブロックされるシステムコールを確認
 journalctl -f | grep -i seccomp
 
 # 3. 問題なければfilterモードに変更
-seccomp_mode = "filter"
+#      seccomp_mode = "filter"
 ```
 
 #### 3. 権限降格 (Privilege Dropping)
@@ -120,8 +140,17 @@ drop_privileges_user = "veil"
 drop_privileges_group = "veil"
 ```
 
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `drop_privileges_user` | 起動後に降格するユーザー名（Linux で、root で起動したときに有効） | なし |
+| `drop_privileges_group` | 起動後に降格するグループ名 | なし |
+
 `drop_privileges_group` を指定しなければ、その利用者の主グループへ下ろします。補助グループ（root の `wheel`・
-`operator` 等）は常に外します。外せないときや、降格の後も root に戻れるときは起動しません。
+`operator` 等）は常に外します。外せないときや、降格の後も root に戻れるときは起動しません。権限降格の失敗は、
+`allow_security_failures` の設定に関係なく常に起動を中止します。
+
+リスナーが特権ポート（1024未満）を使い、veil を root で起動しない場合は、バイナリにケイパビリティを付与するか
+（`sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil`）、非特権ポートを使ってください。
 
 #### 4. macOS の Seatbelt（`sandbox_init`）
 
@@ -144,12 +173,100 @@ enable_sandbox_macos = true
   （稼働中の設定のまま動き続けます）、新しい場所の静的ルートは 404 を返します。場所を変えるときは再起動してください。
 - ネットワーク・`mach-lookup`・自分へのシグナルは許します。
 
+#### 5. namespace サンドボックス（bubblewrap 相当、Linux）
+
+`enable_sandbox = true` で、Linux の namespace 分離・bind mount・ケイパビリティの制限を適用し、bubblewrap と同等の分離を
+実現します。root または `CAP_SYS_ADMIN` が必要です。適用の順は、サンドボックス、権限降格、Landlock、seccomp です。
+サンドボックスと Landlock は併用できます。
+
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `enable_sandbox` | サンドボックスを有効化 | `false` |
+| `sandbox_unshare_mount` | Mount namespace分離 | `true` |
+| `sandbox_unshare_uts` | UTS namespace分離（ホスト名隔離） | `true` |
+| `sandbox_unshare_ipc` | IPC namespace分離 | `true` |
+| `sandbox_unshare_pid` | PID namespace分離 | `false` |
+| `sandbox_unshare_user` | User namespace分離 | `false` |
+| `sandbox_unshare_net` | Network namespace分離（**警告: 通信不可**） | `false` |
+| `sandbox_keep_capabilities` | 保持するケイパビリティ（それ以外を全て落とす。優先） | `[]` |
+| `sandbox_drop_capabilities` | 落とすケイパビリティ | `[]` |
+| `sandbox_ro_bind_mounts` | 読み取り専用バインドマウント（`source:dest` 形式） | `/usr`・`/lib`・`/lib64`・`/etc/ssl`・`/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf`・`/etc/gai.conf`・`/run/systemd/resolve`・`/etc/passwd`・`/etc/group`（それぞれ同じパスへ） |
+| `sandbox_rw_bind_mounts` | 読み書きバインドマウント（`source:dest` 形式） | `[]` |
+| `sandbox_tmpfs_mounts` | tmpfsマウント先 | `["/tmp"]`（systemd-resolved での名前解決に `/run` が要るので含めません） |
+| `sandbox_mount_proc` | `/proc` をマウント | `true` |
+| `sandbox_mount_dev` | 最小限の `/dev` を作成 | `true` |
+| `sandbox_hostname` | サンドボックス内のホスト名 | `"veil-sandbox"` |
+| `sandbox_no_new_privs` | `PR_SET_NO_NEW_PRIVS` を設定 | `true` |
+
+既定の `sandbox_ro_bind_mounts` にある名前解決のファイルは、上流のホスト名の解決に要ります。`sandbox_ro_bind_mounts` を
+指定すると一覧は既定を置き換えるので、それらと静的ルート・設定のディレクトリを自分で含めてください。
+
+bind・tmpfs・`/proc`・`/dev` のマウントに失敗すると、`allow_security_failures = true` でない限り起動を止めます。ソースが無い
+bind（環境によっては `/lib64` など）は飛ばします。起動時のセキュリティの状態に失敗したマウントが出ます。`sandbox_mount_dev` は
+`/dev` に tmpfs を被せ、`null`・`zero`・`random`・`urandom` をホストのデバイスから bind します。
+
+```toml
+[security]
+enable_sandbox = true
+sandbox_unshare_mount = true
+sandbox_unshare_uts = true
+sandbox_unshare_ipc = true
+sandbox_keep_capabilities = ["CAP_NET_BIND_SERVICE"]
+sandbox_ro_bind_mounts = ["/usr:/usr", "/lib:/lib", "/lib64:/lib64"]
+sandbox_tmpfs_mounts = ["/tmp"]
+```
+
+落とすケイパビリティは bounding set だけでなく、プロセスの全スレッドの effective・permitted・inheritable・ambient から
+落とします（`drop_privileges_user` を使わずに root で起動しても持ち続けません）。結果は起動時のログ
+（`Capabilities: effective=… bounding=…`）に出ます。落とせないスレッドがあると、`allow_security_failures = true` で
+なければ起動を止めます。
+
+> **注意**: `sandbox_unshare_net = true` にするとネットワーク通信ができなくなります。リバースプロキシでは `false` のままにしてください。
+
+### セキュリティ機能失敗時の動作
+
+`allow_security_failures` は、セキュリティ機能（サンドボックス・seccomp・Landlock。FreeBSD の capsicum と macOS の Seatbelt も）の
+有効化に失敗したときの動作を決めます。
+
+| 設定値 | 動作 | 用途 |
+|--------|------|------|
+| `false`（デフォルト） | 詳細なエラーメッセージと対処法を出して、サーバーの起動を中止する | **本番環境推奨**。セキュリティ機能が確実に有効になる |
+| `true` | 警告を出して起動を続行する | セキュリティ機能が使えない環境（カーネルのバージョン不足・権限不足など）での開発・デバッグ |
+
+```toml
+[security]
+# デフォルト: false（失敗時に起動を中止）。開発環境でだけ true にする。
+# allow_security_failures = false
+enable_sandbox = true
+enable_seccomp = true
+enable_landlock = true
+```
+
+権限降格の失敗は、この設定に関係なく起動を中止します。
+
+### 接続数の上限・IP ブロックリスト・パスの正規化
+
+| オプション | 説明 | デフォルト |
+|-----------|------|-----------|
+| `max_concurrent_connections` | 同時接続数の上限 | 0（無制限） |
+| `blocked_ips` | 最前線 IP/CIDR ブロックリスト。`accept` 直後（TLS ハンドシェイク・ハンドラ生成の前）にマッチした接続を切断し、既知の不正 IP への高コスト処理を回避する。全部のリスナーに掛かる（HTTP の TLS・平文、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（`l4-handler`）へのデータグラムごと）。CIDR は起動時に一度だけパースされ（accept ホットパスはゼロアロケーション判定）、SIGHUP でホットリロード可能。ルート単位の `denied_ips`（[ルーティング](routing.md#ip制限の評価順序)）より前段で評価される。 | `[]` |
+| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送る。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除く。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは 400 | `"base"` |
+| `escaped_slashes` | パスのエスケープされたスラッシュ（`%2F`・`%5C`）の扱い。`"keep"`: エスケープしたまま送る。ただし `path_normalization` が有効なとき、エスケープされたスラッシュがドットのセグメントを作るパス（`/public/..%2Fadmin`）は 400。`"reject"`: `%2F`・`%5C` を含むパスはすべて 400。`"unescape"`: `/` に戻してから正規化する | `"keep"` |
+
+```toml
+[security]
+max_concurrent_connections = 10000
+blocked_ips = ["203.0.113.0/24", "198.51.100.7", "2001:db8::/32"]
+path_normalization = "base"
+escaped_slashes = "keep"
+```
+
 ### Namespace隔離について
 
 > **注意**: `unshare(CLONE_NEWNET)` などのNamespace隔離は、リバースプロキシでは**非推奨**です。
-> ネットワーク名前空間を分離するとプロキシ機能が失われます。
+> ネットワーク名前空間を分離するとプロキシ機能が失われます（`sandbox_unshare_net` は `false` のままにします）。
 > 
-> Namespace隔離が必要な場合は、**systemdレベル**で行うことを推奨します（下記参照）。
+> 上のサンドボックスの既定より多くのNamespace隔離が必要な場合は、**systemdレベル**で行うことを推奨します（下記参照）。
 
 ## JWT の認証（F-220）
 
@@ -475,27 +592,9 @@ Veilは TCP リスナーの接続ごとのタスクでパニックをキャッ�
 - 保護するのは TCP の接続ごとのタスク（HTTP/1.1・HTTP/2 の接続、L4 のセッション、メッシュの接続）です。API のハンドラと offload のジョブは別に捕まえます
 - それ以外の素のタスクのパニックは、accept ループやランタイム初期化時のパニックと同じくワーカースレッドを終了させます。HTTP/3 のワーカー、HTTP/2 のストリームのタスク（2 回目からの poll）、上流の HTTP/2 の多重化のアクターなどです
 
-## セキュリティ監査（F-236）
+## 組み込みの要求・プロトコルの防御
 
-リリースの前に、Anthropic の [claude-security](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/claude-security)
-プラグインでリポジトリを走査します。確認された指摘は、`docs/backlog/bugs/` の `B-` チケットと同じ変更で直します。v0.8.0 の監査では
-B-135〜B-151 を直しました（最初の走査と再走査）。
-
-走査のやり直し方（未コミットのファイルを読ませないよう、監査する版のきれいな worktree で行う）:
-
-```bash
-git worktree add ../veil-secscan <revision>
-cd ../veil-secscan
-CLAUDE_CODE_WORKFLOWS=1 claude -p \
-  "/claude-security:claude-security Scan codebase at medium effort. I understand it will use a lot of tokens." \
-  --permission-mode auto
-```
-
-結果（`CLAUDE-SECURITY-RESULTS.md`・`.jsonl`・`.sarif`）は worktree に書かれます。指摘を直すまでは
-`docs/artifacts/claude-security/`（コミットしない）に置きます。前回との比較は `claudeSecurityPluginFindingId` で行い、誤検出と
-判断した指摘は理由を `docs/artifacts/claude-security/triage.md` に書きます。
-
-監査から入った要求の検査:
+次の検査は、キーの名前があるものを除いて、設定なしで効きます。
 
 - HTTP/2・HTTP/3 のフィールドの名前は token、値は NUL・CR・LF を含まず空白で始まらず終わらないこと。`:method` は token、
   `:path` は空白・制御文字を含まないこと（RFC 9113 §8.2.1・RFC 9114 §4.2）。違反はストリームのエラーなので、HTTP/1.1 の上流に
@@ -503,7 +602,7 @@ CLAUDE_CODE_WORKFLOWS=1 claude -p \
 - `remove_request_headers`・`add_request_headers` は、すべてのクライアント・上流のプロトコルに効く。
 - `[route.security] trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・
   `Forwarded` は上流へ送らず、`X-Forwarded-For` にはクライアントの IP を入れる（`forwarded_headers = "passthrough"` で
-  以前の素通しに戻せる）。
+  そのまま送らせることもできる）。
 - 応答のキャッシュは、`Set-Cookie` の応答・`key_headers` に無いヘッダで `Vary` する応答・`no-cache` の応答・`Authorization` の
   要求への応答（`key_headers` に `Authorization` が無いとき）を保存しない。ルートの `[route.jwt]` がトークンを読むヘッダも
   `Authorization` と同じ扱い。`Cookie` の要求への応答は `public` か `s-maxage` のときだけ保存する。エントリはルートごとに分かれる。

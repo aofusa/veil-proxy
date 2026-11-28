@@ -26,6 +26,14 @@ landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 ```
 
+| Option | Description | Default |
+|--------|-------------|---------|
+| `enable_landlock` | Enable Landlock | `false` |
+| `landlock_read_paths` | Read-only paths | `["/etc", "/usr", "/lib", "/lib64"]` |
+| `landlock_write_paths` | Read-write paths | `["/var/log", "/tmp"]` |
+
+When `enable_landlock = true` and a list is left out, its default applies.
+
 **Supported ABI Versions:**
 
 | ABI | Kernel | Features |
@@ -50,6 +58,18 @@ Restricts system calls based on an allow list.
 enable_seccomp = true
 seccomp_mode = "filter"  # "log" / "filter" / "strict"
 ```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `enable_seccomp` | Enable the seccomp filter | `false` |
+| `seccomp_mode` | `"disabled"`, `"log"`, `"filter"` or `"strict"` | `"disabled"` |
+
+| `seccomp_mode` | Behavior |
+|----------------|----------|
+| `disabled` | No filter |
+| `log` | Records violations without blocking (recommended for the first deployment) |
+| `filter` | Rejects violations with `EPERM` (**recommended for production**) |
+| `strict` | Terminates the whole process with `SIGSYS` on a violation (most strict) |
 
 `log` only records violations, `filter` makes the disallowed call fail with `EPERM`, and `strict` terminates the
 whole process with `SIGSYS`, whichever thread made the call (before v0.10.0 only that thread was killed and the
@@ -101,15 +121,15 @@ after it.
 **Recommended Deployment Procedure:**
 
 ```bash
-# 1. First verify with log mode
-enable_seccomp = true
-seccomp_mode = "log"
+# 1. First verify with log mode, in the [security] section
+#      enable_seccomp = true
+#      seccomp_mode = "log"
 
 # 2. Check blocked system calls
 journalctl -f | grep -i seccomp
 
 # 3. Switch to filter mode if no issues
-seccomp_mode = "filter"
+#      seccomp_mode = "filter"
 ```
 
 #### 3. Privilege Dropping
@@ -122,9 +142,17 @@ drop_privileges_user = "veil"
 drop_privileges_group = "veil"
 ```
 
+| Option | Description | Default |
+|--------|-------------|---------|
+| `drop_privileges_user` | User to drop to after startup (effective on Linux when veil starts as root) | none |
+| `drop_privileges_group` | Group to drop to after startup | none |
+
 Without `drop_privileges_group`, veil switches to the user's primary group. Supplementary groups (root's `wheel`,
 `operator` and so on) are always cleared. veil does not start if it cannot clear them or if it could still switch
-back to root after the drop.
+back to root after the drop. A failed privilege drop always aborts startup, whatever `allow_security_failures` says.
+
+When the listeners use privileged ports (below 1024) and veil is not started as root, grant the capability to the
+binary (`sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil`) or use unprivileged ports.
 
 #### 4. macOS Seatbelt (`sandbox_init`)
 
@@ -150,12 +178,103 @@ enable_sandbox_macos = true
   answers 404. Restart veil to move files to a new location.
 - Network access, `mach-lookup` and signals to itself stay allowed.
 
+#### 5. Namespace Sandbox (bubblewrap equivalent, Linux)
+
+`enable_sandbox = true` applies Linux namespace isolation, bind mounts and a capability restriction, which gives
+isolation equivalent to bubblewrap. It needs root or `CAP_SYS_ADMIN`. veil applies the layers in this order: the
+sandbox, the privilege drop, Landlock, seccomp. The sandbox and Landlock can be used together.
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `enable_sandbox` | Enable the sandbox | `false` |
+| `sandbox_unshare_mount` | Mount namespace isolation | `true` |
+| `sandbox_unshare_uts` | UTS namespace isolation (hostname isolation) | `true` |
+| `sandbox_unshare_ipc` | IPC namespace isolation | `true` |
+| `sandbox_unshare_pid` | PID namespace isolation | `false` |
+| `sandbox_unshare_user` | User namespace isolation | `false` |
+| `sandbox_unshare_net` | Network namespace isolation (**warning: disables networking**) | `false` |
+| `sandbox_keep_capabilities` | Capabilities to keep (all others are dropped; takes precedence) | `[]` |
+| `sandbox_drop_capabilities` | Capabilities to drop | `[]` |
+| `sandbox_ro_bind_mounts` | Read-only bind mounts (`source:dest`) | `/usr`, `/lib`, `/lib64`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/gai.conf`, `/run/systemd/resolve`, `/etc/passwd` and `/etc/group`, each onto itself |
+| `sandbox_rw_bind_mounts` | Read-write bind mounts (`source:dest`) | `[]` |
+| `sandbox_tmpfs_mounts` | tmpfs mount destinations | `["/tmp"]` (`/run` is left out because systemd-resolved name resolution needs it) |
+| `sandbox_mount_proc` | Mount `/proc` | `true` |
+| `sandbox_mount_dev` | Create a minimal `/dev` | `true` |
+| `sandbox_hostname` | Hostname inside the sandbox | `"veil-sandbox"` |
+| `sandbox_no_new_privs` | Set `PR_SET_NO_NEW_PRIVS` | `true` |
+
+The name resolution files in the default `sandbox_ro_bind_mounts` are needed for upstream host names. If you set
+`sandbox_ro_bind_mounts`, the list replaces the default, so include them (and the directories of your static roots
+and configuration) yourself.
+
+A bind, tmpfs, `/proc` or `/dev` mount that fails stops start-up unless `allow_security_failures = true`; a bind mount
+whose source does not exist (such as `/lib64` on some systems) is skipped. The start-up security status lists the
+mounts that failed. `sandbox_mount_dev` mounts a tmpfs on `/dev` with `null`, `zero`, `random` and `urandom` bound
+from the host devices.
+
+```toml
+[security]
+enable_sandbox = true
+sandbox_unshare_mount = true
+sandbox_unshare_uts = true
+sandbox_unshare_ipc = true
+sandbox_keep_capabilities = ["CAP_NET_BIND_SERVICE"]
+sandbox_ro_bind_mounts = ["/usr:/usr", "/lib:/lib", "/lib64:/lib64"]
+sandbox_tmpfs_mounts = ["/tmp"]
+```
+
+Dropped capabilities are removed from the effective, permitted, inheritable and ambient sets of every thread of
+the process (not only from the bounding set), so a veil started as root without `drop_privileges_user` no longer
+keeps them. The start-up log shows the result (`Capabilities: effective=… bounding=…`). If a thread cannot drop
+them, start-up fails unless `allow_security_failures = true`.
+
+> **Note**: `sandbox_unshare_net = true` disables network communication. For reverse proxies, leave it `false`.
+
+### Security Feature Failure Handling
+
+`allow_security_failures` controls what happens when a security feature (the sandbox, seccomp, Landlock; capsicum on
+FreeBSD and Seatbelt on macOS) fails to activate.
+
+| Value | Behavior | Use Case |
+|-------|----------|----------|
+| `false` (default) | Aborts server startup, with a detailed error message and troubleshooting hints | **Recommended for production**: the security features are reliably enabled |
+| `true` | Continues startup with warnings | Development and debugging where the features are unavailable (insufficient kernel version, missing privileges) |
+
+```toml
+[security]
+# Default: false (abort on failure). Set to true only in development.
+# allow_security_failures = false
+enable_sandbox = true
+enable_seccomp = true
+enable_landlock = true
+```
+
+Privilege drop failures abort startup whatever this option says.
+
+### Connection Limits, IP Blocklist and Path Normalization
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `max_concurrent_connections` | Maximum concurrent connections | 0 (unlimited) |
+| `blocked_ips` | Front-line IP/CIDR blocklist; matching connections are dropped right after `accept` (before the TLS handshake / handler spawn), avoiding expensive work for known-bad IPs. Applies to every listener: HTTP (TLS and cleartext), L4 TCP, the Initial packet of a new HTTP/3 connection (no Retry is sent), new L4 UDP sessions, and each datagram to a library UDP handler (`l4-handler`). CIDRs are parsed once at startup (zero-alloc check on the accept hot path) and hot-reloadable via SIGHUP. Evaluated earlier than per-route `denied_ips` ([Routing](routing.md#ip-restriction-evaluation-order)). | `[]` |
+| `path_normalization` | Request path normalization before routing and `[route.security]` checks; the normalized path is forwarded upstream. `"base"`: decode `%XX` of unreserved characters, re-encode a `%` not followed by two hex digits as `%25`, `\` → `/`, remove dot segments. `"merge_slashes"`: base + collapse repeated `/`. `"off"`: raw path. Absolute-form targets become origin-form; other non-origin targets (except `CONNECT`, `OPTIONS *`) and targets with `#` or non-UTF-8 bytes get 400 | `"base"` |
+| `escaped_slashes` | Encoded slashes (`%2F`, `%5C`) in the path. `"keep"`: forwarded encoded, but a path where an encoded slash forms a dot segment (`/public/..%2Fadmin`) gets 400 while `path_normalization` is on. `"reject"`: every path with `%2F` / `%5C` gets 400. `"unescape"`: decoded to `/` before normalization | `"keep"` |
+
+```toml
+[security]
+max_concurrent_connections = 10000
+blocked_ips = ["203.0.113.0/24", "198.51.100.7", "2001:db8::/32"]
+path_normalization = "base"
+escaped_slashes = "keep"
+```
+
 ### About Namespace Isolation
 
 > **Note**: Namespace isolation like `unshare(CLONE_NEWNET)` is **not recommended** for reverse proxies.
-> Isolating the network namespace will break proxy functionality.
+> Isolating the network namespace will break proxy functionality (`sandbox_unshare_net` stays `false`).
 > 
-> If namespace isolation is required, we recommend doing it at the **systemd level** (see below).
+> If you need more namespace isolation than the defaults of the sandbox above, we recommend doing it at the
+> **systemd level** (see below).
 
 ## JWT Authentication (F-220)
 
@@ -488,28 +607,9 @@ When a panic is caught:
 - Protects the per-connection tasks of TCP connections (HTTP/1.1 and HTTP/2 connections, L4 sessions, mesh connections). API handlers and offload jobs are caught separately
 - Panics in other plain tasks still terminate the worker thread, as do panics in the accept loop and runtime initialization: the HTTP/3 worker, the HTTP/2 stream tasks (from their second poll) and the upstream HTTP/2 multiplexing actors
 
-## Security Audit (F-236)
+## Built-in Request and Protocol Defenses
 
-Before each release the repository is scanned with Anthropic's
-[claude-security](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/claude-security) plugin.
-Confirmed findings are fixed together with a `B-` ticket in `docs/backlog/bugs/`; the v0.8.0 audit and its re-scan produced B-135 to B-151.
-
-How to re-run the scan (from a clean worktree of the revision to audit, so the scan cannot see uncommitted files):
-
-```bash
-git worktree add ../veil-secscan <revision>
-cd ../veil-secscan
-CLAUDE_CODE_WORKFLOWS=1 claude -p \
-  "/claude-security:claude-security Scan codebase at medium effort. I understand it will use a lot of tokens." \
-  --permission-mode auto
-```
-
-The report (`CLAUDE-SECURITY-RESULTS.md`, `.jsonl`, `.sarif`) is written to the worktree. Keep it under
-`docs/artifacts/claude-security/` (not committed) until the findings are fixed. Compare a re-scan with the previous
-one by `claudeSecurityPluginFindingId`; findings judged to be false positives are recorded with the reason in
-`docs/artifacts/claude-security/triage.md`.
-
-Request-level hardening that came out of the audit:
+veil enforces these checks on requests and protocols without any configuration, unless a key is named.
 
 - HTTP/2 and HTTP/3 field names must be tokens and values must not contain NUL, CR or LF or start/end with
   whitespace; `:method` must be a token and `:path` must not contain spaces or control characters (RFC 9113 §8.2.1,
@@ -517,7 +617,7 @@ Request-level hardening that came out of the audit:
 - `remove_request_headers` / `add_request_headers` apply to every client and upstream protocol.
 - `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `Forwarded` from clients outside
   `[route.security] trusted_proxies` are not forwarded; `X-Forwarded-For` carries the client IP instead
-  (`forwarded_headers = "passthrough"` restores the old pass-through).
+  (`forwarded_headers = "passthrough"` forwards them unchanged).
 - The response cache does not store `Set-Cookie` responses, responses that `Vary` on headers outside `key_headers`,
   `no-cache` responses, or responses to `Authorization` requests (unless `key_headers` includes `Authorization`);
   the header a route's `[route.jwt]` reads the token from counts the same way. Responses to `Cookie` requests are
