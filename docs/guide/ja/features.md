@@ -52,9 +52,9 @@
 - **HTTP/2 レスポンスストリーミング**: 圧縮しない応答は、バックエンドの本文が届くのに合わせて DATA フレームで HTTP/2 クライアントへ転送します（`Content-Length` も `Transfer-Encoding: chunked` も同じです）。各 DATA フレームは HTTP/2 のフロー制御に従うので、クライアントの受信速度に応じたバックプレッシャが効き、メモリは本文の大きさに比例して増えません
 - **HTTP/2 送信フレーム連結（コアレッシング）**: 1 レスポンス分の全フレーム（HEADERS・DATA・gRPC トレーラ）を接続ごとの 1 つのバッファに追記して 1 回の書き込みで送ります。最小構成のレスポンスでも書き込みは 1 回で、HEADERS が最初の DATA より先にワイヤへ出ることもありません
 - **HTTP/2 リクエストストリーミング（アップロード）**: 条件を満たすプロキシのアップロードは、要求の HEADERS が届いた時点でバックエンドへ接続し、本文を溜めずに DATA フレームを 1 つずつ転送します。遅いバックエンドはフロー制御でクライアントを絞ります（[要求と応答のストリーミング](protocols.md#要求と応答のストリーミング) を参照）
-- **HTTP/2 ストリーム多重化**: 1 つの HTTP/2 接続の要求は並行に処理するので、遅いバックエンドの応答が 1 つあっても、同じ接続の他のストリームは止まりません
-- **io_uring の提出の束ね**: Linux の io_uring バックエンドでは、ワーカーの 1 周回で積んだ操作を、ワーカーが待ちに入る 1 回の `io_uring_enter` でまとめて提出します
-- **WASM gRPC 呼び出し**: `proxy_grpc_call` / `proxy_grpc_stream` / `proxy_grpc_send` は専用スレッドで、上流ごとの HTTP/2 接続プールを使って動き、メッセージは届くたびに配送します（[Wasm](wasm.md) を参照）
+- **HTTP/2 ストリーム多重化**: 1 つの HTTP/2 接続の要求は並行に処理するので、遅いバックエンドの応答が 1 つあっても、同じ接続の他のストリームは止まりません。
+- **io_uring の提出の束ね**: Linux の io_uring バックエンドでは、ワーカーの 1 周回で積んだ操作を、ワーカーが待ちに入る 1 回の `io_uring_enter` でまとめて提出します。
+- **WASM gRPC 呼び出し**: `proxy_grpc_call` / `proxy_grpc_stream` / `proxy_grpc_send` は専用スレッドで、上流ごとの HTTP/2 接続プールを使って動き、メッセージは届くたびに配送します（[Wasm](wasm.md) を参照）。
 - **HTTP/3 ストリーミング（双方向）**: 条件を満たすプロキシの要求は双方向にバックプレッシャ付きでストリーミングし、h2c の上流は全二重で中継します（クライアントストリーミングと双方向の gRPC が使えます）。溜める要求がワーカーの他の接続を止めることはありません（[ストリーミングと上流の接続](protocols.md#ストリーミングと上流の接続) を参照）
 
 ### 運用機能
@@ -67,16 +67,16 @@
 - **Prometheusメトリクス**: メトリクスエンドポイントでリクエスト数、レイテンシ、アクティブ接続数、アップストリーム健康状態、サーキットブレーカー状態、コネクションプール統計、gRPC/WASM実行時間等を出力（要設定、デフォルト無効）。再起動なしでランタイム有効/無効切り替え対応
 - **OpenTelemetry（OTLP/HTTP）**: Prometheusメトリクスを任意のOTLPコレクタ（Grafana Tempo, Jaeger等）へプッシュ配信。専用 std スレッドで完全tokio-free（`opentelemetry` feature が必要）
 
-- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式のロングポーリング・バージョン・ACK/NACK でルートとアップストリームを配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれる。[VDS](vds.md) を参照）
-- **ACME**: HTTP-01 による TLS 証明書の自動発行・更新（Let's Encrypt など）。初回起動は仮の自己署名証明書で、発行後は無停止でホットリロード（`acme` feature が必要で `full*` に含まれる。[ACME](acme.md) を参照）
+- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式のロングポーリング・バージョン・ACK/NACK でルートとアップストリームを配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれます。[VDS](vds.md) を参照）
+- **ACME**: HTTP-01 による TLS 証明書の自動発行・更新（Let's Encrypt など）。初回起動は仮の自己署名証明書で、発行後は無停止でホットリロード（`acme` feature が必要で `full*` に含まれます。[ACME](acme.md) を参照）
 
 ### セキュリティ
 - **HTTP to HTTPSリダイレクト**: HTTPアクセスを自動的にHTTPSへ301リダイレクト
 - **同時接続数制限**: グローバルな接続数上限設定
 - **レートリミッター**: スライディングウィンドウ方式のレート制限
 - **IP制限**: CIDR対応のIPアドレスフィルタリング
-- **クライアント証明書**: `[tls] client_auth`・`client_ca`、一覧の ID だけを受ける `client_allowed_sans`。HTTP/1.1・HTTP/2・HTTP/3 で効く（[TLS](tls.md) 参照）
-- **JWT**: `[route.jwt]` でトークン（RS/PS/ES、`iss`・`aud`・`exp`）と claim の条件を検証し、通らなければ 401 / 403（`jwt` feature が必要で `full*` に含まれる。[セキュリティ](security.md) 参照）
+- **クライアント証明書**: `[tls] client_auth`・`client_ca`、一覧の ID だけを受ける `client_allowed_sans`。HTTP/1.1・HTTP/2・HTTP/3 で効きます（[TLS](tls.md) を参照）。
+- **JWT**: `[route.jwt]` でトークン（RS/PS/ES、`iss`・`aud`・`exp`）と claim の条件を検証し、通らなければ 401 / 403（`jwt` feature が必要で `full*` に含まれます。[セキュリティ](security.md) 参照）
 - **権限降格**: root起動後の非特権ユーザーへの降格
 - **seccompフィルタ**: BPFベースのシステムコール制限 + 引数の検査（mmap/mprotect の PROT_EXEC・socket のファミリ・ioctl・prctl・clone の名前空間）（オプション）
 - **io_uringオペコード制限**: リング作成時に `IORING_REGISTER_RESTRICTIONS` を適用し、必要なオペコード（ACCEPT/RECV/SEND/SENDMSG/CONNECT/TIMEOUT/SPLICE/POLL_ADD）のみ許可
