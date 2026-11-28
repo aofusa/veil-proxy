@@ -18,11 +18,11 @@
 | `[server]` | `http2_enabled` | `false` | HTTP/2を有効化 |
 | `[server]` | `listen` | なし | TLS リスナー（HTTP/1.1 + h2 ALPN）。`listen` / `listen_cleartext` の少なくとも一方が必須（[リスナー](#リスナーlisten-と-listen_cleartext)を参照） |
 | `[server]` | `listen_cleartext` | なし | 平文リスナー（HTTP/1.1 + h2c をプロトコル検出で判別） |
-| `[server]` | `enable_secure_redirect` | `true` | `listen_cleartext` の要求をすべて HTTPS へ 301 で返す（`listen` が要る。`false` で平文のまま配信） |
+| `[server]` | `enable_secure_redirect` | `true` | `listen_cleartext` の要求をすべて HTTPS へ 301 で返します（`listen` が要ります。`false` で平文のまま配信します） |
 | `[server]` | `allow_http` | `true` | `listen_cleartext` で平文 HTTP/1.1 を受ける（false なら 426） |
 | `[server]` | `allow_h2c` | `true` | `listen_cleartext` で h2c を受ける（false なら GOAWAY） |
 | `[http3]` | `enabled` | `false` | `listen` と同じアドレス（UDP）、または `[http3].listen` で HTTP/3 を有効化 |
-| `[[listener]]` | `tls` | 必須 | 待ち受けのポートを足す。`true` = TLS、`false` = 平文（[複数のリスナー](#複数のリスナーlistener)を参照） |
+| `[[listener]]` | `tls` | 必須 | 待ち受けのポートを足します。`true` = TLS、`false` = 平文（[複数のリスナー](#複数のリスナーlistener)を参照） |
 | `[[listener]]` | `http2` | `[server].http2_enabled` | TLS: ALPN で h2 を出す |
 | `[[listener]]` | `secure_redirect` | `false` | 平文: HTTPS へ 301 で返す（`[server].enable_secure_redirect` の既定は `true` なので注意） |
 | `[logging]` | `level` | `"info"` | ログレベル |
@@ -37,9 +37,9 @@
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT振り分け方式 |
 | `[performance]` | `concentrate_connections` | `true` | HTTP の TCP リスナー（Linux）: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分ける（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分ける |
-| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定する。`"off"` = OS のスケジューラに任せる（[パフォーマンス](performance.md#cpu-アフィニティ)） |
+| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定します。`"off"` = OS のスケジューラに任せます（[パフォーマンス](performance.md#cpu-アフィニティ)） |
 | `[performance]` | `huge_pages_enabled` | `false` | Huge Pagesを有効化 |
-| `[performance]` | `via_header_enabled` | `false` | 上流へ送る要求に `Via: <版> <via_header_hostname>`（RFC 9110 §7.6.3）を付ける。どのクライアントのプロトコル（WebSocket を含む）でも付く。`<版>` は veil が要求を受けたプロトコル（`1.1`・`2`・`3`）。応答は変えない |
+| `[performance]` | `via_header_enabled` | `false` | 上流へ送る要求に `Via: <版> <via_header_hostname>`（RFC 9110 §7.6.3）を付けます。どのクライアントのプロトコル（WebSocket を含む）でも付きます。`<版>` は veil が要求を受けたプロトコル（`1.1`・`2`・`3`）です。応答は変えません |
 | `[performance]` | `via_header_hostname` | `"veil"` | `Via` に入れる名前（token か host[:port]。それ以外は起動エラー） |
 | `[performance]` | `keepalive_direct_read_ms` | `20` | io_uring・平文 HTTP/1.1 のキープアライブで、次の要求をこの時間だけ直接読みにいき、その後はバッファを持たずに待つ（`0` = 常に先に待つ） |
 | `[performance]` | `open_file_cache_enabled` | `false` | OpenFileCacheを有効化 |
@@ -53,11 +53,11 @@
 | `[static_file_cache]` | `max_total_bytes` | `67108864` | キャッシュ全体の最大バイト数 |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | ヒット時に mtime を再検証するか（true でホットパスに syscall が復活） |
 | `[static_file_cache]` | `watch` | `false` | ディスクの変更を通知で追従する（ヒット時は原子変数の読み取り 1 回。ルートの既定値） |
-| `[static_file_cache]` | *(専用キー無し)* | — | 本セクションが有効なとき、File ルート静的配信の圧縮結果（パス/エンコーディング/レベル単位）もキャッシュする。上限は本セクションの `max_entries`/`max_total_bytes` を共用し、本体キャッシュのエントリと連動して無効化される |
+| `[static_file_cache]` | *(専用キー無し)* | — | 本セクションが有効なとき、File ルート静的配信の圧縮結果（パス/エンコーディング/レベル単位）もキャッシュします。上限は本セクションの `max_entries`/`max_total_bytes` を共用し、本体キャッシュのエントリと連動して無効化されます |
 | `[tls]` | `ktls_enabled` | `false` | kTLSを有効化 |
 | `[tls]` | `ktls_fallback_enabled` | `true` | kTLS失敗時のrustlsフォールバック |
 | `[tls]` | `tcp_cork_enabled` | `true` | TCP_CORKを有効化 |
-| `[tls]` | `cipher_suites` | `[]`（rustls 既定） | 許可する TLS 暗号スイート（nginx の `ssl_ciphers` 相当。HTTP/1.1・HTTP/2 は記載順 = サーバ優先度順で、一覧が無いときはクライアントの順。不正名は起動エラー。詳細は examples/config.toml 参照）。HTTP/3 は一覧の TLS 1.3 の名前を使う（Linux。他の OS の HTTP/3 は TLS 1.3 の 3 つを全部並べる必要がある。[TLS](tls.md#暗号スイートと-http3) 参照） |
+| `[tls]` | `cipher_suites` | `[]`（rustls 既定） | 許可する TLS 暗号スイート（nginx の `ssl_ciphers` 相当。HTTP/1.1・HTTP/2 は記載順 = サーバ優先度順で、一覧が無いときはクライアントの順。不正名は起動エラー。詳細は examples/config.toml 参照）。HTTP/3 は一覧の TLS 1.3 の名前を使う（Linux。他の OS の HTTP/3 は TLS 1.3 の 3 つを全部並べる必要があります。[TLS](tls.md#暗号スイートと-http3) 参照） |
 | `[tls]` | `auto_reload` | `false` | 証明書の自動リロード（mtime 検知 + SIGHUP） |
 | `[tls]` | `reload_interval_secs` | `60` | 証明書変更チェック間隔（秒） |
 | `[buffer_pool]` | `read_buffer_size` | `65536` | 読み込みバッファサイズ（64KB） |
@@ -70,7 +70,7 @@
 | `[http2]` | `max_concurrent_streams` | `256` | 最大同時ストリーム数 |
 | `[http2]` | `initial_window_size` | `1048576` | ストリームウィンドウサイズ（1MB） |
 | `[http2]` | `max_frame_size` | `65536` | 最大フレームサイズ（64KB） |
-| `[http2]` | `max_header_list_size` | `65536` | 復号した要求のヘッダリストの大きさの上限（バイト）。`SETTINGS_MAX_HEADER_LIST_SIZE` として広告し、HPACK の復号（1 フィールドにつき 32 バイトを足す。RFC 7541 §4.1）で検査する。超えた接続は `COMPRESSION_ERROR` で閉じる。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http3] max_field_section_size` と同じ |
+| `[http2]` | `max_header_list_size` | `65536` | 復号した要求のヘッダリストの大きさの上限（バイト）。`SETTINGS_MAX_HEADER_LIST_SIZE` として広告し、HPACK の復号（1 フィールドにつき 32 バイトを足します。RFC 7541 §4.1）で検査します。超えた接続は `COMPRESSION_ERROR` で閉じます。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http3] max_field_section_size` と同じ |
 | `[http2]` | `connection_window_size` | `1048576` | コネクションウィンドウ（1MB） |
 | `[http2]` | `max_rst_stream_per_second` | `100` | RST_STREAMレート制限 |
 | `[http2]` | `max_control_frames_per_second` | `500` | 制御フレームレート制限 |
@@ -80,7 +80,7 @@
 | `[http2]` | `enable_connect_protocol` | `false` | `SETTINGS_ENABLE_CONNECT_PROTOCOL` を広告し、HTTP/2 の上の WebSocket（拡張 CONNECT。RFC 8441）を受ける |
 | `[http3]` | `max_idle_timeout` | `30000` | 最大アイドルタイムアウト（ミリ秒、30秒） |
 | `[http3]` | `max_udp_payload_size` | `1452` | 最大UDPペイロードサイズ。経路 MTU の探索の上限 |
-| `[http3]` | `discover_pmtu` | `true` | 経路 MTU の探索（quiche、RFC 8899 の DPLPMTUD）。1200 バイトから始め、探索のパケットが届いた大きさだけを使うので、MTU の小さい経路でも動く。UDP のソケットに DF を立てる（Linux は `IP_PMTUDISC_PROBE`、BSD・macOS は `IP_DONTFRAG`/`IPV6_DONTFRAG`） |
+| `[http3]` | `discover_pmtu` | `true` | 経路 MTU の探索（quiche、RFC 8899 の DPLPMTUD）。1200 バイトから始め、探索のパケットが届いた大きさだけを使うので、MTU の小さい経路でも動きます。UDP のソケットに DF を立てる（Linux は `IP_PMTUDISC_PROBE`、BSD・macOS は `IP_DONTFRAG`/`IPV6_DONTFRAG`） |
 | `[http3]` | `initial_max_data` | `10000000` | 初期最大データ（10MB） |
 | `[http3]` | `initial_max_stream_data_bidi_local` | `1000000` | ストリームデータ双方向ローカル（1MB） |
 | `[http3]` | `initial_max_stream_data_bidi_remote` | `1000000` | ストリームデータ双方向リモート（1MB） |
@@ -91,13 +91,13 @@
 | `[http3]` | `pacing` | `true` | Packet Pacing を有効化 |
 | `[http3]` | `max_pacing_rate` | （なし） | 最大 pacing レート（バイト/秒）。未指定で制限なし |
 | `[http3]` | `hystart` | `true` | HyStart++ を有効化 |
-| `[http3]` | `skip_packet_numbers` | `"on_growth"` | 楽観的 ACK（届いていないパケットの ACK。RFC 9000 §21.4）を見つけるためにパケット番号を飛ばす頻度。`"on_growth"`: 輻輳窓が最後に確かめた窓（確かめるまでの間の最小の窓）の 2 倍に達したときだけ飛ばす。窓が伸びる間はおよそ 1 往復に 1 回確かめ、損失を隠す相手は次に確かめるまでに窓を 2 倍までしか広げられない。`"every_round"`: 確かめるたびに次を飛ばす（およそ 1 往復に 1 回。quiche の挙動）。`"off"`: 飛ばさない。飛ばした番号はクライアントの記録に接続の終わりまで穴として残り、ngtcp2 系のクライアント（curl・h2load）はパケットごとにその穴を探すので、`"every_round"` では長い接続で 1 要求あたりの CPU を 1〜2 割多く使わせていた |
+| `[http3]` | `skip_packet_numbers` | `"on_growth"` | 楽観的 ACK（届いていないパケットの ACK。RFC 9000 §21.4）を見つけるためにパケット番号を飛ばす頻度。`"on_growth"`: 輻輳窓が最後に確かめた窓（確かめるまでの間の最小の窓）の 2 倍に達したときだけ飛ばします。窓が伸びる間はおよそ 1 往復に 1 回確かめ、損失を隠す相手は次に確かめるまでに窓を 2 倍までしか広げられません。`"every_round"`: 確かめるたびに次を飛ばします（およそ 1 往復に 1 回。quiche の挙動）。`"off"`: 飛ばしません。飛ばした番号はクライアントの記録に接続の終わりまで穴として残り、ngtcp2 系のクライアント（curl・h2load）はパケットごとにその穴を探すので、`"every_round"` では長い接続で 1 要求あたりの CPU を 1〜2 割多く使わせます |
 | `[http3]` | `mmsg_batch_size` | `64` | UDP mmsg / io_uring パイプライン化 RECVMSG/SENDMSG バッチ幅（1..=128） |
-| `[http3]` | `max_connections` | `10000` | ワーカーごとの QUIC 接続数の上限。達している間は新しい接続の Initial を捨てる。`0` は上限なし |
-| `[http3]` | `retry_threshold` | `1000` | ワーカーでハンドシェイク中の接続がこの数に達したら、トークンの無い Initial にステートレスな Retry を返し、クライアントが送信元のアドレスを持つことを確かめてから接続を作る（1 往復増える）。`0` は常に Retry |
+| `[http3]` | `max_connections` | `10000` | ワーカーごとの QUIC 接続数の上限。達している間は新しい接続の Initial を捨てます。`0` は上限なし |
+| `[http3]` | `retry_threshold` | `1000` | ワーカーでハンドシェイク中の接続がこの数に達したら、トークンの無い Initial にステートレスな Retry を返し、クライアントが送信元のアドレスを持つことを確かめてから接続を作ります（1 往復増えます）。`0` は常に Retry |
 | `[http3]` | `handshake_timeout` | `10000` | ハンドシェイクの期限（ミリ秒）。これまでに確立しない接続は捨てる（`max_idle_timeout` まで残さない） |
 | `[http3]` | `enable_connect_protocol` | `false` | `SETTINGS_ENABLE_CONNECT_PROTOCOL` を広告し、HTTP/3 の上の WebSocket（拡張 CONNECT。RFC 9220）を受ける |
-| `[http3]` | `max_field_section_size` | `65536` | 要求のヘッダの大きさの上限（バイト）。`SETTINGS_MAX_FIELD_SECTION_SIZE` として広告し、HEADERS フレームの長さの宣言の時点と QPACK の復号（1 フィールドにつき 32 バイトを足す。RFC 9114 §4.2.2）で検査する。超えた接続は閉じる。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http2] max_header_list_size` と同じ |
+| `[http3]` | `max_field_section_size` | `65536` | 要求のヘッダの大きさの上限（バイト）。`SETTINGS_MAX_FIELD_SECTION_SIZE` として広告し、HEADERS フレームの長さの宣言の時点と QPACK の復号（1 フィールドにつき 32 バイトを足します。RFC 9114 §4.2.2）で検査します。超えた接続は閉じます。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http2] max_header_list_size` と同じ |
 | `[http3]` | `recv_drain_max` | `1024` | **reactor バックエンド専用**（FreeBSD/OpenBSD/NetBSD/macOS/Windows、Linux の `--features epoll`）: 1 イテレーションあたりに掻き出す UDP データグラム数の上限（1..=4096）。大きくするほど 1 イテレーションあたりの固定費（select/タイマー往復 + 接続スイープ）を多くのデータグラムへ償却できる（この値だけでスループットが数倍変わることがあります）が、drain 中は送信・タイムアウト・バックエンド通知が待たされるため p99 レイテンシとのトレードオフ。Linux 既定の io_uring バックエンドは `mmsg_batch_size` の RECVMSG パイプラインを使うため本キーを参照しない |
 | `[http3]` | `compression_enabled` | `false` | 圧縮を有効化 |
 | `[http3]` | `gso_gro_enabled` | `true` | GSO/GROを有効化（カーネルが GSO の送信を拒んだらそのソケットだけ自動で切る） |
@@ -357,8 +357,8 @@ path = "/var/www/index.html"
 
 | キー | 既定 | 意味 |
 |------|------|------|
-| `allow_http` | `true` | 平文 HTTP/1.1 を受ける。`false` なら HTTP/1.1 は `426 Upgrade Required` |
-| `allow_h2c` | `true` | h2c を受ける。`false` なら h2c は `GOAWAY(PROTOCOL_ERROR)` |
+| `allow_http` | `true` | 平文 HTTP/1.1 を受けます。`false` なら HTTP/1.1 は `426 Upgrade Required` |
+| `allow_h2c` | `true` | h2c を受けます。`false` なら h2c は `GOAWAY(PROTOCOL_ERROR)` |
 | `enable_secure_redirect` | `true` | 要求（HTTP/1.1・h2c とも）を `https://<Host>[:<listen のポート>]` へ `301` で返す（443 ならポート省略。h2c には HTTP/2 の 301）。`listen` が無いのに `true` は設定エラー（リダイレクト先が無い）。平文で配信したいときは `false` |
 
 検証規則（`veil -t` で報告されます）:
@@ -430,8 +430,8 @@ TLS や平文のポートを 2 つ以上開くときは [`[[listener]]`](#複数
   `0.0.0.0:p`（`[::]:p`）は任意の `addr:p` と重なるとみなします（`SO_REUSEPORT` では 2 回目の bind が失敗せず、接続が黙って分かれるため）。
 - 平文のリスナーに TLS のキー（`http2`・`http3`）、TLS のリスナーに平文のキー（`allow_http`・`allow_h2c`・`secure_redirect`・
   `redirect_to`）を書くとエラー。知らないキーもエラー。
-- `redirect_to` は TLS のリスナーの名前であること。`secure_redirect = true` には TLS のリスナーが 1 個以上要る。
-- `[http3] enabled`・`[http3].listen` は `[server].listen` にだけ効く。`[[listener]]` では `http3 = true` を使う。
+- `redirect_to` は TLS のリスナーの名前であること。`secure_redirect = true` には TLS のリスナーが 1 個以上要ります。
+- `[http3] enabled`・`[http3].listen` は `[server].listen` にだけ効きます。`[[listener]]` では `http3 = true` を使います。
 
 リロード（SIGHUP）では `allow_http`・`allow_h2c`・`secure_redirect`・`redirect_to` が反映されます。リスナーの追加・削除・変更
 （名前・アドレス・`tls`・`http2`・`http3`・`threads` など）は警告を出して起動時の待ち受けのままにします。反映には再起動が要ります
@@ -471,7 +471,7 @@ tls = true
 http3 = true
 ```
 
-80 番を 443 へリダイレクトし、社内向けに別ポートで h2c を配る:
+80 番を 443 へリダイレクトし、社内向けに別ポートで h2c を配ります:
 
 ```toml
 [[listener]]
@@ -559,7 +559,7 @@ server_header_value = "MyServer/1.0"
 
 | 設定 | 動作 |
 |------|------|
-| `server_header_enabled = false` | どのプロトコルでも veil は Server ヘッダーを足さない（デフォルト、本番環境推奨）。上流の `Server` はそのまま返す |
+| `server_header_enabled = false` | どのプロトコルでも veil は Server ヘッダーを足しません（デフォルト、本番環境推奨）。上流の `Server` はそのまま返す |
 | `server_header_enabled = true`、`server_header_value`未指定 | すべてのプロトコルで `Server: veil`（上流の `Server` を置き換える） |
 | `server_header_enabled = true`、`server_header_value = "Custom"` | すべてのプロトコルでカスタム値を使用: `Server: Custom` |
 | ルートの `remove_response_headers` に `Server` がある | そのルートの応答には `Server` を付けない（veil のものも上流のものも） |
