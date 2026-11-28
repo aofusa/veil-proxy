@@ -21,7 +21,7 @@ HTTP/1.1・HTTP/2（TLS / h2c）・HTTP/3（QUIC）・gRPC・WebSocket・生の 
   プロキシ・1 プロセスで複数ポートの待ち受け（`[[listener]]`）・Unix ドメインソケットのリスナーとバックエンド。
 - **プロキシ機能** — パス/ホスト/ヘッダーによるルーティング、ロードバランシング、
   ヘルスチェック、サーキットブレーカー、リトライ、レスポンス圧縮、プロキシキャッシュ、
-  バッファリング、ヘッダー書き換え。
+  バッファリング、ヘッダーの書き換えなどがあります。
 - **拡張性** — 全プロトコルで Proxy-Wasm フィルタ（Wasmtime）。
 - **動的設定** — [VDS](../guide/ja/vds.md) で制御プレーンからルート・アップストリームを配信（xDS 方式のロングポーリング・ACK/NACK）、
   組み込みの [ACME](../guide/ja/acme.md) で証明書を自動発行・更新（HTTP-01、Let's Encrypt）。
@@ -111,8 +111,8 @@ BSD/macOS/Windows 向けビルドは [docs/guide/ja/building.md](../guide/ja/bui
    curl -k https://localhost/static/index.html
    ```
 
-   コンテナイメージでも動かせる（`latest` は musl 版。glibc 版もある。`linux/amd64` と `linux/arm64`）。
-   何もマウントしなければ、内蔵のページを 8080 番で配る:
+   コンテナイメージでも動かせる（`latest` は musl 版。glibc 版もあります。`linux/amd64` と `linux/arm64`）。
+   何もマウントしなければ、内蔵のページを 8080 番で配ります。
 
    ```bash
    docker run --rm -p 8080:8080 ghcr.io/aofusa/veil      # http://localhost:8080/ を開く
@@ -128,7 +128,7 @@ BSD/macOS/Windows 向けビルドは [docs/guide/ja/building.md](../guide/ja/bui
    ```
 
    イメージは `full-container`（epoll の readiness reactor）のビルドなので、コンテナ既定の seccomp（Docker の既定・
-   Kubernetes の `RuntimeDefault` は io_uring を禁じる）のまま動く。
+   Kubernetes の `RuntimeDefault` は io_uring を禁じる）のまま動きます。
 
 全設定キーをコメント付きで網羅したリファレンスは [examples/config.toml](../../examples/config.toml) です。
 
@@ -141,7 +141,7 @@ veil = { package = "veil-proxy", version = "0.11", default-features = false, fea
 serde_json = "1"
 ```
 
-`.cargo/config.toml` の設定は要らない（[ライブラリのガイド](../guide/ja/library.md#cargotoml)）。
+`.cargo/config.toml` の設定は要りません（[ライブラリのガイド](../guide/ja/library.md#cargotoml)）。
 Python は `pip install veil-api`（`import veil`）。
 
 ```rust

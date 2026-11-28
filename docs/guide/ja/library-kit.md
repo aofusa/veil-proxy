@@ -143,9 +143,9 @@ App::new()
 - `Jwt<C>`（feature `jwt`）は `App::state` の `JwtVerifier` で `Authorization: Bearer` を検証します: `HS256/384/512`・
   `RS256/384/512`・`PS256/384/512`・`ES256`・`ES384`・`EdDSA`。鍵ごとにアルゴリズムが決まり（`alg` が違うトークンは拒否。`none` は
   通らない）、`kid` で鍵を選び、`exp`・`nbf` は 60 秒の猶予、`iss` は設定したときに検査し、`aud` は設定した受け手を含むこと（受け手を設定していなければ `aud` の付いた
-  トークンは別のサービス向けとして `BadAudience`。PyJWT と同じ。`.verify_audience(false)` で検査を外す）。
+  トークンは別のサービス向けとして `BadAudience`。PyJWT と同じです。`.verify_audience(false)` で検査を外せます）。
   `exp` は必須（無ければ `JwtError::MissingClaim("exp")`。`.require_exp(false)` で受ける）で、数値でない `exp`・`nbf` は `Malformed` です。鍵は秘密・PEM（`PUBLIC KEY`・
-  `RSA PUBLIC KEY`）・JWK・JWK Set から作れ、`verifier.refresh_jwks(&client, url).await` で入れ替えます（`Tasks::every` で定期に）。
+  `RSA PUBLIC KEY`）・JWK・JWK Set から作れ、`verifier.refresh_jwks(&client, url).await` で入れ替えます（定期に行うには `Tasks::every` を使います）。
   `encode_hmac` は HMAC のトークンを発行します。`jsonwebtoken` に依存せず、検証は TLS のプロバイダの crate で行います。
 - `OAuth2PasswordBearer::new("/token")` はベアラートークンを読み、OpenAPI の `securitySchemes` の項目（`security_scheme()`）を返します。
   veil が生成する OpenAPI へ自動では入りません。
@@ -189,13 +189,13 @@ let created: Item = res.error_for_status()?.json()?;
   `client_cert(cert, key)`）、HTTP/2 は多重化された上流の接続。
 - `Http2::Auto`（既定）: HTTPS は ALPN で `h2` と `http/1.1` を申し出、平文の HTTP は HTTP/1.1。`Http2::On`: TLS の上の h2、
   平文の TCP は prior knowledge の h2c。`Http2::Off`: HTTP/1.1。
-- `ClientBuilder::unix_sockets(true)` で作ったクライアントは `http://unix:/run/app.sock:/path` で Unix ソケットへ（既定は無効。
-  利用者から受けた URL でローカルのソケットへ届かないように）。制御文字（CR・LF 等）を含むメソッド・ヘッダ・URL は要求に書かず、
+- `ClientBuilder::unix_sockets(true)` で作ったクライアントは `http://unix:/run/app.sock:/path` で Unix ソケットへ届きます（既定は無効です。
+  利用者から受けた URL でローカルのソケットへ届かないようにするためです）。制御文字（CR・LF 等）を含むメソッド・ヘッダ・URL は要求に書かず、
   `ErrorKind::Encode`・`ErrorKind::Url` の失敗にします。
 - HTTP/1.1 の接続はワーカーごとにプールします（`pool_idle_timeout`、既定 60 秒）。プールの接続が切れていた冪等な要求は、新しい接続で
   1 回だけ送り直します。
 - 本文は全部読みます（`max_response_size`、既定 64 MiB）。エラーには `kind()`（`Connect`・`Timeout`・`Protocol`・`Status` 等）があり、
-  502・504 の `Response` に変換できます（本文は `Bad Gateway` / `Gateway Timeout` だけ。詳細はエラー自体をログに出してください。
+  502・504 の `Response` に変換できます（本文は `Bad Gateway` / `Gateway Timeout` だけです。詳細はエラー自体をログに出してください。
   エラーの文に URL のクエリ・userinfo は入りません）。
 - クライアントは起動時に作ってください。独自の CA・クライアント証明書はクライアントを作るときにディスクから読みます。
 
@@ -228,7 +228,7 @@ App::new().with(veil_kit::graphql::mount("/graphql", schema))
 ```
 
 `POST`（単発とバッチ。`Content-Type` は `application/json` に限り、他は 415）と `GET`（問い合わせとサブスクリプション。
-`GET` の mutation は `Allow: POST` 付きの 405。他サイトのリンクや `SameSite=Lax` の Cookie で mutation を実行させない。
+`GET` の mutation は `Allow: POST` 付きの 405。他サイトのリンクや `SameSite=Lax` の Cookie で mutation を実行させません。
 解析できる文書の無い `GET` は 400 なので、persisted query のハッシュは `POST` で送る）、受け付けるなら
 `application/graphql-response+json`、SSE（`Accept: text/event-stream`）と WebSocket（`graphql-transport-ws`・
 `graphql-ws`、HTTP/1.1）のサブスクリプション、`graphiql` feature ではブラウザの `GET` に GraphiQL（ページはスクリプトを CDN から
@@ -236,7 +236,7 @@ App::new().with(veil_kit::graphql::mount("/graphql", schema))
 
 ブラウザは別のサイトの WebSocket のハンドシェイクにも Cookie を付け、ページは結果を読めるので、`Origin` の付いた WebSocket の
 ハンドシェイクは `Host` と同じホスト・ポートからだけ受けます（他は 403。`Origin` を送らないブラウザ以外のクライアントは
-受ける）。別のオリジンのフロントエンドは `veil_kit::graphql::mount_with_origins("/graphql", schema, &["https://app.example"])`
+受けます）。別のオリジンのフロントエンドは `veil_kit::graphql::mount_with_origins("/graphql", schema, &["https://app.example"])`
 で並べます。`Cors` のプラグインは WebSocket のハンドシェイクには効きません。
 
 ## 依存性注入
@@ -324,7 +324,7 @@ cc app.c -Icrates/veil-capi/include -Icrates/veil-capi-helpers/include -Ltarget/
 | 依存性注入 | `veil_kit_di_new / free / register / value / override / override_value / get`（文字列の鍵。`VEIL_KIT_DI_SINGLETON`・`_SCOPED`（要求ごと）・`_TRANSIENT`。工場は他の鍵を取り出せ、循環は誤り） |
 | HTTP クライアント | `veil_kit_client_get_json`、`veil_kit_client_post_json`（2xx と JSON の本文。違えば応答を残したまま `VEIL_KIT_ERR_STATUS`・`VEIL_KIT_ERR_JSON`）、`veil_kit_client_send_retry` / `_async`（`veil_kit_retry_t`: 回数・指数バックオフ・502/503/504） |
 | gRPC | `veil_kit_grpc_balanced_new / pick / unary / unary_async / free`（順番に回し、単項が `UNAVAILABLE` で失敗したら次のサーバ） |
-| GraphQL | `veil_kit_graphql`（トランスポートだけ。実行器は C のコールバック）、`veil_kit_graphql_query / operation_name / variables / extensions / request / set_result` |
+| GraphQL | `veil_kit_graphql`（トランスポートだけです。実行器は C のコールバック）、`veil_kit_graphql_query / operation_name / variables / extensions / request / set_result` |
 | 試験 | `veil_kit_test_new / free / request / get / post_json / header / set_cookie / cookie / clear_cookies`（`veil_test_*` + Cookie の入れ物・既定のヘッダ） |
 | JSON の書き出し | `veil_kit_jw_t`、`veil_kit_jw_object / array / end / key / string / string_n / int / double / bool / null / json`（ヘッダだけ） |
 
@@ -358,8 +358,8 @@ CORS・静的ディレクトリ・ミドルウェア・要求ごとの値・ラ�
   `application/graphql-response+json` を選び、`text/event-stream` には GraphQL over SSE で結果を返し、有効にすれば
   GraphiQL を出します。サブスクリプションには実行器からの結果の列が要るので、いちばん近いものとして `upgrade` を
   用意しました: そのパスの WebSocket のアップグレードを C のハンドラへ回し、`veil_ws_accept_ex` で
-  `graphql-transport-ws` を受けて結果を送ります（Cookie で認証するならオプションの `origins` を設定する。ブラウザは
-  別のサイトのハンドシェイクにも Cookie を付ける）。
+  `graphql-transport-ws` を受けて結果を送ります（Cookie で認証するならオプションの `origins` を設定します。ブラウザは
+  別のサイトのハンドシェイクにも Cookie を付けます）。
 - JSON の書き出しはヘッダだけ（ライブラリは確保しない）で、文字列をエスケープし、カンマを入れ、確保の失敗・深すぎる入れ子・
   対応しない `end` を `failed` で知らせます。
 - 配布: ライブラリのアーカイブ（`packaging/scripts/build-lib.sh`）は `libveil` の隣に `libveil_kit` と `veil_kit.h` を入れ、
