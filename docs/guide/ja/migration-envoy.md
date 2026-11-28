@@ -4,10 +4,10 @@
 
 Envoy を veil に置き換える方法は 2 つあります。
 
-1. **プロキシそのものとして置き換える。** 静的な `envoy.yaml`（エッジのプロキシ・API ゲートウェイ）や自前の xDS の
+1. **プロキシそのものとして置き換えます。** 静的な `envoy.yaml`（エッジのプロキシ・API ゲートウェイ）や自前の xDS の
    制御プレーンで動かしている Envoy を、veil と `config.toml`、必要なら制御プレーンからルートと上流を受け取る
    [VDS](vds.md) に置き換えます。このガイドはこちらを扱います。
-2. **サービスメッシュのデータプレーンとして置き換える。** Istio・Linkerd の下では、veil が Envoy の xDS（Delta ADS・SDS）と
+2. **サービスメッシュのデータプレーンとして置き換えます。** Istio・Linkerd の下では、veil が Envoy の xDS（Delta ADS・SDS）と
    Linkerd のポリシーを直接話すので、設定の置き換えは要りません。プロキシのイメージを替えます。[mesh.md](mesh.md) を参照してください。
 
 Envoy 1.36 と veil 0.9 で確かめました。下の完全な設定例はすべて CI で `veil -t` を通します
@@ -18,19 +18,19 @@ Envoy 1.36 と veil 0.9 で確かめました。下の完全な設定例はす�
 
 | Envoy | veil | 補足 |
 |---|---|---|
-| `static_resources.listeners[]` | `[server] listen`（TLS）・`listen_cleartext`（平文）、`[http3]`、`[[l4]]` | HTTP のリスナーは TLS と平文が 1 つずつ。他のポートは `[[l4]]` の TCP・UDP。 |
+| `static_resources.listeners[]` | `[server] listen`（TLS）・`listen_cleartext`（平文）、`[http3]`、`[[l4]]` | HTTP のリスナーは TLS と平文が 1 つずつです。他のポートは `[[l4]]` の TCP・UDP。 |
 | `filter_chains[].transport_socket`（`DownstreamTlsContext`） | `[tls]` | 証明書は 1 組（TOML のリスナーでは、複数の証明書を SNI で選べない）。 |
 | `http_connection_manager` | 組み込み | 上のリスナーで HTTP/1.1・HTTP/2・h2c・HTTP/3。 |
 | `route_config.virtual_hosts[].domains` | `[route.conditions] host` | 完全一致と `*.example.com`。 |
-| `routes[].match` | `[route.conditions]` | `prefix` → `path = "/x/*"`、`path` → `path = "/x"`（完全一致）、`headers` → `header`、`query_parameters` → `query`。`safe_regex` は無い。 |
+| `routes[].match` | `[route.conditions]` | `prefix` → `path = "/x/*"`、`path` → `path = "/x"`（完全一致）、`headers` → `header`、`query_parameters` → `query`。`safe_regex` はありません。 |
 | `routes[].route.cluster` | `[route.action] type = "Proxy"`、`upstream = "<cluster>"` | |
 | `clusters[]` | `[upstreams."<name>"]` | `lb_policy`、ヘルスチェック、外れ値の検出、サーキットブレーカー。 |
 | `load_assignment.endpoints` | `servers = [...]` | 重み付きの URL。 |
 | HTTP のフィルタ（`envoy.filters.http.*`） | ルートの設定と Proxy-Wasm のモジュール | 下の表。 |
-| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動く（`:path` 等の疑似ヘッダも読める。疑似ヘッダの書き換えはできない。[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。 |
-| xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルートと上流だけ、State-of-the-World。リスナーと TLS の変更は再起動が要る。 |
+| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動きます（`:path` 等の疑似ヘッダも読めます。疑似ヘッダの書き換えはできません。[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。 |
+| xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルートと上流だけ、State-of-the-World。リスナーと TLS の変更は再起動が要ります。 |
 | `admin` | `[admin]`、`[prometheus]` | 読み直しの状態、`/__metrics` のメトリクス。 |
-| hot restart | `SIGHUP` | 同じプロセスのまま止めずに読み直す。リスナーはそのまま。 |
+| hot restart | `SIGHUP` | 同じプロセスのまま止めずに読み直します。リスナーはそのままです。 |
 
 ルートは**書いた順に**試します（Envoy の virtual host の中のルートと同じ）。具体的なルートを先に書いてください。veil には
 virtual host の階層が無いので、各ルートに `host` 条件を書きます。
@@ -46,7 +46,7 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `query_parameters` | `query = { "token" = "..." }` | ≈ 完全一致の値 |
 | 送信元の IP（`rbac`・`remote_ip` の matcher） | `source_ip = ["10.0.0.0/8"]` か `[route.security] allowed_ips` | = |
 | `route: { cluster }` | `type = "Proxy"`、`upstream` | = |
-| `prefix_rewrite: "/"` | 当たった接頭辞は常に外す。足すときは上流の URL にパスを書く | ≈（[routing.md](routing.md)） |
+| `prefix_rewrite: "/"` | 当たった接頭辞は常に外します。足すときは上流の URL にパスを書いてください | ≈（[routing.md](routing.md)） |
 | `host_rewrite_literal` | `add_request_headers = { "Host" = "..." }` | ≈ |
 | `weighted_clusters` | `[route.traffic] split` | = |
 | `direct_response` | `type = "Respond"` | = |
@@ -72,7 +72,7 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `compressor`（gzip・brotli・zstd） | `[route.compression]` | = |
 | `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。全ルートで共有する 1 つのメモリのキャッシュ（100 MB。大きさと保存先はルートごとではない） |
 | `buffer` | `[route.buffering] mode = "full"` | = |
-| `grpc_web` | プロキシのルートには無い | — API ライブラリは gRPC-Web を自分で受ける（[library.md](library.md)）。プロキシのルートでは上流で変換する |
+| `grpc_web` | プロキシのルートには無い | — API ライブラリは gRPC-Web を自分で受けます（[library.md](library.md)）。プロキシのルートでは上流で変換します。 |
 | `wasm` | Proxy-Wasm の `modules` | = |
 | `lua` | Proxy-Wasm（Lua のフィルタの例がある） | ≈ |
 | `health_check`（素通し・固定の応答） | ヘルスチェックのパスに `type = "Respond"` | ≈ |
@@ -85,7 +85,7 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | エンドポイントの `load_balancing_weight` | `algorithm = "weighted"` と `{ url = "...", weight = 3 }` | = |
 | `health_checks`（HTTP・TCP・gRPC） | `[upstreams.X.health_check] check_type = "http"` / `"tcp"` / `"grpc"` | = |
 | `outlier_detection` | `[upstreams.X.outlier_detection]` | = エラー率で外す |
-| `circuit_breakers`（接続数・要求数の上限） | `[upstreams.X.circuit_breaker]` | ≈ **意味が違う**: veil のブレーカーは失敗で開く（Envoy は同時数を制限する）。接続数は `max_idle_connections_per_host` と `[security] max_concurrent_connections` で抑える |
+| `circuit_breakers`（接続数・要求数の上限） | `[upstreams.X.circuit_breaker]` | ≈ **意味が違う**: veil のブレーカーは失敗で開きます（Envoy は同時数を制限します）。接続数は `max_idle_connections_per_host` と `[security] max_concurrent_connections` で抑えます。 |
 | `transport_socket`（`UpstreamTlsContext`） | `https://` の URL、`sni_name`、`tls_client_cert` / `tls_client_key` / `tls_ca` | = |
 | `http2_protocol_options` | `use_h2c = true` / ALPN | = 多重化 |
 | `STRICT_DNS` / `LOGICAL_DNS` | `servers` のホスト名（データプレーンの外で引いてキャッシュする） | ≈ |
@@ -299,9 +299,9 @@ VDS は xDS の意味（version・nonce・ACK/NACK、State-of-the-World）を保
 制御プレーンを移すときは:
 
 1. `RouteConfiguration`・`Cluster`・`ClusterLoadAssignment` の代わりに veil の `Route`・`Upstream` を作る
-   （JSON の形は TOML と同じ。[vds.md](vds.md#リソースの種類)）。
-2. リスナー・TLS・`[[l4]]` は `config.toml` に残す（VDS では変わらない）。
-3. 参照の実装（Rust の `tools/vds/server`、Python の `tools/vds/vds_server.py`）から始める。
+   （JSON の形は TOML と同じです。[vds.md](vds.md#リソースの種類)）。
+2. リスナー・TLS・`[[l4]]` は `config.toml` に残します（VDS では変わらない）。
+3. 参照の実装（Rust の `tools/vds/server`、Python の `tools/vds/vds_server.py`）から始めます。
 
 Delta xDS、リソースの種類をまたぐ ADS、on-demand（VHDS）は VDS にはありません。Istio・Linkerd の下では、Delta ADS を
 そのまま話すメッシュのデータプレーンを使ってください（[mesh.md](mesh.md)）。
@@ -318,7 +318,7 @@ Delta xDS、リソースの種類をまたぐ ADS、on-demand（VHDS）は VDS �
 
 ## 移した後に
 
-1. `veil -t -c config.toml` が通るまで直す。
-2. Envoy の横で veil を動かし、実際の要求の一部を両方へ送り、状態コードと、クライアントが頼っているヘッダを比べる。
-3. ダッシュボードとアラートを veil のメトリクスの名前に合わせる（[observability.md](observability.md)、Grafana のダッシュボード）。
-4. トラフィックを移す。
+1. `veil -t -c config.toml` が通るまで直します。
+2. Envoy の横で veil を動かし、実際の要求の一部を両方へ送り、状態コードと、クライアントが頼っているヘッダを比べます。
+3. ダッシュボードとアラートを veil のメトリクスの名前に合わせます（[observability.md](observability.md)、Grafana のダッシュボード）。
+4. トラフィックを移します。

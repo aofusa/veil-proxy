@@ -18,18 +18,18 @@ nginx の設定を veil の `config.toml` に置き換えるためのガイド�
 
 | nginx | veil | 補足 |
 |---|---|---|
-| `http { server { ... } }` | `config.toml` 全体 | 1 つのファイル。`[server]` が全ホストのリスナーを持つ。 |
-| `listen 443 ssl; listen 80;` | `[server] listen`（TLS）と `listen_cleartext`（平文） | TLS のリスナーと平文のリスナーが 1 つずつ。バーチャルホストは `host` 条件の付いたルート。 |
-| `server_name` | `[route.conditions] host` | 完全一致と `*.example.com`。正規表現は無い。 |
-| `location` | `[[route]]` | **書いた順に**試し、最初に当たったものを使う（nginx は最長の前方一致・最初の正規表現）。具体的なルートを先に書く。 |
-| `location /static/` | `path = "/static/*"` | 前方一致（`/static` にも当たる）。`*` の無い `path` は完全一致（`"/"` だけは全パスに当たる）。正規表現の location は無い。 |
-| `root` / `alias` | `type = "File"`、`path = "/var/www/..."` | 常に **alias** の意味。当たった接頭辞を外し、残りを `path` に繋ぐ。 |
-| `proxy_pass` | `type = "Proxy"`、`url` か `upstream` | 当たった接頭辞を外し、URL のパスに繋ぐ（[プロキシのパス](#プロキシのパス)）。 |
-| `upstream { server ...; }` | `[upstreams."name"] servers = [...]` | 能動的なヘルスチェック・サーキットブレーカー・外れ値の検出もある。 |
+| `http { server { ... } }` | `config.toml` 全体 | 1 つのファイル。`[server]` が全ホストのリスナーを持ちます。 |
+| `listen 443 ssl; listen 80;` | `[server] listen`（TLS）と `listen_cleartext`（平文） | TLS のリスナーと平文のリスナーが 1 つずつです。バーチャルホストは `host` 条件の付いたルート。 |
+| `server_name` | `[route.conditions] host` | 完全一致と `*.example.com`。正規表現はありません。 |
+| `location` | `[[route]]` | **書いた順に**試し、最初に当たったものを使います（nginx は最長の前方一致・最初の正規表現）。具体的なルートを先に書いてください。 |
+| `location /static/` | `path = "/static/*"` | 前方一致（`/static` にも当たる）。`*` の無い `path` は完全一致（`"/"` だけは全パスに当たる）。正規表現の location はありません。 |
+| `root` / `alias` | `type = "File"`、`path = "/var/www/..."` | 常に **alias** の意味。当たった接頭辞を外し、残りを `path` に繋ぎます。 |
+| `proxy_pass` | `type = "Proxy"`、`url` か `upstream` | 当たった接頭辞を外し、URL のパスに繋ぎます（[プロキシのパス](#プロキシのパス)）。 |
+| `upstream { server ...; }` | `[upstreams."name"] servers = [...]` | 能動的なヘルスチェック・サーキットブレーカー・外れ値の検出もあります。 |
 | `return 301 ...;` | `type = "Redirect"` | `redirect_url`・`redirect_status`・`preserve_path`。 |
 | `return 200 "ok";` | `type = "Respond"` | `status`・`body`・`content_type`。 |
-| `include` | — | 1 つのファイル。生成するか、環境ごとの値は `-o`・`VEIL_OVERRIDE_<n>` で渡す（[running.md](running.md)）。 |
-| OpenResty・njs のスクリプト | Proxy-Wasm のフィルタ | [wasm.md](wasm.md)。Lua のインタプリタのフィルタの例がある（`examples/wasm-filters/lua-filter`）。 |
+| `include` | — | 1 つのファイル。生成するか、環境ごとの値は `-o`・`VEIL_OVERRIDE_<n>` で渡します（[running.md](running.md)）。 |
+| OpenResty・njs のスクリプト | Proxy-Wasm のフィルタ | [wasm.md](wasm.md)。Lua のインタプリタのフィルタの例があります（`examples/wasm-filters/lua-filter`）。 |
 
 ### プロキシのパス
 
@@ -43,7 +43,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 
 ## ディレクティブ
 
-記号: **=** 同じ意味、**≈** 近い（補足を参照）、**—** 無い（代わりの方法を書く）。
+記号: **=** 同じ意味、**≈** 近い（補足を参照）、**—** 無い（代わりの方法を書く）を表します。
 
 ### 待ち受け・TLS・プロトコル
 
@@ -71,11 +71,11 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `location = /x` | `path = "/x"` | = 完全一致 |
 | `location ~ \.php$`（正規表現） | — | — 前方一致・完全一致で書くか、Proxy-Wasm のフィルタ |
 | `root` / `alias` / `index` | `type = "File"`、`path`、`index` | = alias の意味 |
-| `try_files $uri $uri/ /index.html;`（SPA） | — | — 無い。資産の接頭辞ごとのルートと、最後に `index.html` を返す `type = "File"` のルートを置くか、フィルタ |
+| `try_files $uri $uri/ /index.html;`（SPA） | — | — ありません。資産の接頭辞ごとのルートと、最後に `index.html` を返す `type = "File"` のルートを置くか、フィルタを使います。 |
 | `autoindex on;` | — | — ディレクトリの一覧は作らない |
 | `return 301 https://$host$request_uri;` | `type = "Redirect"`、`redirect_url = "https://$host$request_uri"` | = |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `path = "/old/*"` で `type = "Redirect"`、`redirect_url = "/new"`、`preserve_path = true` | ≈ 接頭辞の書き換えだけ |
-| `rewrite ... last;`（内部） | — | — 内部の書き換えは無い。Proxy・File の接頭辞の除去でよくある場合は足りる |
+| `rewrite ... last;`（内部） | — | — 内部の書き換えはありません。Proxy・File の接頭辞の除去でよくある場合は足ります。 |
 | `open_file_cache` | `[performance] open_file_cache_*`（全体）・`[route.open_file_cache]`（ルートごと）と `[static_file_cache]` | = （[performance.md](performance.md)） |
 | `sendfile on;` | `type = "File"` の既定（`mode = "sendfile"`） | = |
 | `error_page 404 /404.html;` | — | — 無い |
@@ -118,8 +118,8 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `limit_req zone=... rate=60r/m;` | `rate_limit_requests_per_min = 60` | ≈ クライアントの IP とルートごと、スライディングウィンドウ、burst の設定は無い |
 | `limit_conn` | `[security] max_concurrent_connections` | ≈ 全体で数える（キーごとではない） |
 | `limit_except GET { deny all; }` | `allowed_methods = ["GET", "HEAD"]` | = |
-| `auth_basic` | — | — 無い。`[route.jwt]` か Proxy-Wasm のフィルタ |
-| `auth_request`（サブリクエスト） | — | — TOML のルートには無い。ext_authz は未対応。JWT の検証は組み込み（`[route.jwt]`） |
+| `auth_basic` | — | — ありません。`[route.jwt]` か Proxy-Wasm のフィルタを使います。 |
+| `auth_request`（サブリクエスト） | — | — TOML のルートにはありません。ext_authz は未対応です。JWT の検証は組み込みです（`[route.jwt]`）。 |
 | `add_header Strict-Transport-Security ...` | `add_response_headers` | = |
 | `server_tokens off;` | 既定（`Server` ヘッダを出さない） | = `server_header_enabled` で出す |
 | CORS（`add_header Access-Control-*`） | `[route.traffic.cors]`（preflight と実際の応答） | = |
@@ -436,7 +436,7 @@ protocol = "udp"
 | nginx | veil |
 |---|---|
 | `nginx -t` | `veil -t`（`-c FILE`） |
-| `nginx -s reload` / `systemctl reload nginx` | `kill -HUP <pid>` / `systemctl reload veil`: 止めずに読み直す。リスナーはそのまま |
+| `nginx -s reload` / `systemctl reload nginx` | `kill -HUP <pid>` / `systemctl reload veil`: 止めずに読み直します。リスナーはそのままです。 |
 | `nginx -s quit` | `SIGTERM` / `SIGINT`: 処理中の要求を終えてから止める（`graceful_shutdown_timeout_secs`） |
 | `-c /etc/nginx/nginx.conf` | `-c FILE`、`VEIL_CONFIG`、または既定のパス（[running.md](running.md#設定ファイル)） |
 | 環境ごとの `include`・envsubst | `-o "key = value"` / `VEIL_OVERRIDE_<n>` |
@@ -462,7 +462,7 @@ veil は起動・読み直しの前にファイル全体を検証します。不
 
 ## 移した後に
 
-1. `veil -t -c config.toml` が通るまで直す。
-2. nginx の横の別のポートで veil を起動し、実際の要求の一部を両方へ送る。状態コードと、クライアントが頼っているヘッダを比べる。
-3. ログの集計が期待するアクセスログの形式（`format = "json"` と `fields`）を確かめる。
-4. リスナー（またはロードバランサの宛先）を移し、`/__metrics` を見る（[Grafana のダッシュボード](observability.md#grafana-のダッシュボード)）。
+1. `veil -t -c config.toml` が通るまで直します。
+2. nginx の横の別のポートで veil を起動し、実際の要求の一部を両方へ送ります。状態コードと、クライアントが頼っているヘッダを比べます。
+3. ログの集計が期待するアクセスログの形式（`format = "json"` と `fields`）を確かめます。
+4. リスナー（またはロードバランサの宛先）を移し、`/__metrics` を見ます（[Grafana のダッシュボード](observability.md#grafana-のダッシュボード)）。
