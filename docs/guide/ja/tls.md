@@ -151,8 +151,8 @@ close_notify を確かめるクライアント（rustls・OpenSSL 3・Go）は�
 
 `[tls] cipher_suites`（名前は `examples/config.toml`）は HTTP/1.1・HTTP/2・HTTP/3 の暗号スイートを絞ります。
 
-- HTTP/1.1・HTTP/2 は、一覧のうちクライアントが送ったものを**一覧の順**で選びます（サーバの優先。nginx の
-  `ssl_prefer_server_ciphers on` と同じ）。一覧を書かないときはクライアントの順で選びます（AES の命令を持たない
+- HTTP/1.1・HTTP/2 は、一覧のうちクライアントが送ったものを**一覧の順**で選びます（サーバの優先です。nginx の
+  `ssl_prefer_server_ciphers on` と同じです）。一覧を書かないときはクライアントの順で選びます（AES の命令を持たない
   クライアントが ChaCha20 を選べる）。
 - HTTP/3 は TLS 1.3 だけなので、一覧の `TLS13_*` の名前を使います。HTTP/3 の TLS ライブラリは TLS 1.3 でサーバの順を
   持たないので、一覧のうちクライアントが送ったものを**クライアントの順**で選びます（AES の命令の無い機械では ChaCha20 を
@@ -171,8 +171,8 @@ close_notify を確かめるクライアント（rustls・OpenSSL 3・Go）は�
 | 値 | 動作 |
 |---|---|
 | `"tickets"`（既定） | ステートレスなセッションチケット。チケット鍵は全ワーカーで共有し、自動でローテーションし、証明書のリロード後も維持します。TLS 1.3 の再開はサーバ側に状態を持たず共有ロックも取らないので、再訪するクライアントがどれだけ多くてもメモリ一定で再開できます。チケットではなく session ID で再開する TLS 1.2 クライアント向けに `session_cache_size` 件のキャッシュも併用します。 |
-| `"cache"` | サーバ側のセッションキャッシュのみ（`session_cache_size` 件、全ワーカー共有）。 |
-| `"off"` | 再開しない（チケットを送らない）。 |
+| `"cache"` | サーバ側のセッションキャッシュだけを使います（`session_cache_size` 件、全ワーカー共有）。 |
+| `"off"` | 再開しません（チケットを送りません）。 |
 
 ```toml
 [tls]
@@ -213,24 +213,24 @@ client_allowed_sans = ["spiffe://cluster.local/ns/web/sa/frontend"]   # 任意
 ```
 
 - `"require"` は証明書を出さないクライアントと、`client_ca` で検証できない証明書のクライアントをハンドシェイクで
-  拒否する。`"optional"` は証明書を求めるが、出さないクライアントも受ける（出された証明書は検証する）。
-- TLS のリスナーの全部に効く: TCP の HTTP/1.1・HTTP/2 と HTTP/3。HTTP/3 は QUIC のハンドシェイクが終わった直後、
+  拒否します。`"optional"` は証明書を求めますが、出さないクライアントも受けます（出された証明書は検証します）。
+- TLS のリスナーの全部に効きます: TCP の HTTP/1.1・HTTP/2 と HTTP/3。HTTP/3 は QUIC のハンドシェイクが終わった直後、
   その接続の要求を 1 つも読む前（0-RTT の要求も含む）に同じ規則（`client_ca` だけを信頼し、`client_allowed_sans`・`"require"` も見る）
-  で証明書を確かめる。拒否した HTTP/3 のクライアントには TLS のアラートを暗号のエラーとして載せた `CONNECTION_CLOSE` を送る
+  で証明書を確かめます。拒否した HTTP/3 のクライアントには TLS のアラートを暗号のエラーとして載せた `CONNECTION_CLOSE` を送ります
   （`certificate_required`、`client_allowed_sans` の外の SAN は `access_denied`、それ以外は `bad_certificate`）。
-- `client_allowed_sans` は一覧の SAN（DNS 名・URI・IP）のどれかを持つ証明書だけを受ける。ハンドシェイクで 1 回だけ照合し、
-  同じ CA が発行した別の ID は拒否する。`client_auth = "optional"` か `"require"` が要る。
-- 証明書のホットリロードは起動時の `client_auth`・`client_ca`・`client_allowed_sans` を引き継ぐ。これらの変更には再起動が要る。
+- `client_allowed_sans` は一覧の SAN（DNS 名・URI・IP）のどれかを持つ証明書だけを受けます。ハンドシェイクで 1 回だけ照合し、
+  同じ CA が発行した別の ID は拒否します。`client_auth = "optional"` か `"require"` が要ります。
+- 証明書のホットリロードは起動時の `client_auth`・`client_ca`・`client_allowed_sans` を引き継ぎます。これらの変更には再起動が要ります。
 
 ### 上流へクライアント証明書を出す
 
-`[upstreams.<name>]` と `Proxy` の action に書ける:
+`[upstreams.<name>]` と `Proxy` の action に書けます。
 
 | キー | 意味 |
 |------|------|
 | `tls_client_cert` / `tls_client_key` | 上流へ出すクライアント証明書と秘密鍵（PEM、組で指定） |
 | `tls_ca` | 上流の証明書の信頼アンカー。`"builtin"`・`"system"`・PEM のパス、またはその配列（[上流の信頼アンカー](#上流の信頼アンカー)）。省略時は `[tls_client] ca` |
-| `expected_san` | 上流の証明書の SAN の期待値（DNS 名・URI・IP。どれかが一致すれば受ける）。指定するとホスト名の照合の代わりにこれを使う（SPIFFE ID 等） |
+| `expected_san` | 上流の証明書の SAN の期待値（DNS 名・URI・IP。どれかが一致すれば受けます）。指定するとホスト名の照合の代わりにこれを使います（SPIFFE ID 等） |
 
 ```toml
 [upstreams.backend]
@@ -241,14 +241,14 @@ tls_ca          = "/etc/veil/upstream-ca.pem"
 expected_san    = ["spiffe://cluster.local/ns/default/sa/backend"]
 ```
 
-TLS の設定は設定のロード時に作る（接続ごとには作らない）。プールの接続はこの設定ごとに分けるので、クライアント
-証明書の違う上流が接続を共有することはない。証明書のファイルを差し替えたら `SIGHUP` の設定リロードで反映する。
-`tls_insecure` より優先する。
+TLS の設定は設定のロード時に作ります（接続ごとには作りません）。プールの接続はこの設定ごとに分けるので、クライアント
+証明書の違う上流が接続を共有することはありません。証明書のファイルを差し替えたら `SIGHUP` の設定リロードで反映します。
+`tls_insecure` より優先します。
 
 ### 上流の信頼アンカー
 
 veil が TLS のクライアントになる全経路（HTTPS の上流、ヘルスチェック、VDS・ACME、Proxy-Wasm の
-`dispatch_http_call` と gRPC 呼び出し）は、相手の証明書を信頼アンカーで検証する。出どころは次のどれか。
+`dispatch_http_call` と gRPC 呼び出し）は、相手の証明書を信頼アンカーで検証します。出どころは次のどれかです。
 
 | 値 | 意味 |
 |----|------|
@@ -256,7 +256,7 @@ veil が TLS のクライアントになる全経路（HTTPS の上流、ヘル�
 | `"system"` | OS の信頼ストア |
 | それ以外 | PEM ファイルのパス。`system`・`builtin` という名前のファイルを指すときは `./system` と書く |
 
-文字列 1 個か、文字列の配列（出どころの和集合）で書く。
+文字列 1 個か、文字列の配列（出どころの和集合）で書きます。
 
 ```toml
 # 外向きの TLS 全体の既定（tls_ca の無い上流、ヘルスチェック、VDS・ACME、Wasm の呼び出し）
@@ -269,9 +269,9 @@ servers = ["https://billing.internal:8443"]
 tls_ca = ["system", "/etc/veil/billing-ca.pem"]
 ```
 
-`[vds] ca_cert` は今までどおり `[tls_client] ca` に足す。`tls_insecure = true` は `[tls_client] ca` より優先します
+`[vds] ca_cert` は `[tls_client] ca` に足されます。`tls_insecure = true` は `[tls_client] ca` より優先します
 （上流ごとの `tls_client_cert`・`tls_ca`・`expected_san` があれば、上の節のとおりそちらが優先します）。
-`[tls_client]` を書かなければ何も変わらない（組み込みの CA を使う）。
+`[tls_client]` を書かなければ組み込みの CA を使います。
 
 OS の信頼ストアの読み先:
 
@@ -283,19 +283,19 @@ OS の信頼ストアの読み先:
 | Windows | `ROOT` 証明書ストア（ローカルマシンと現在のユーザー） |
 
 - ストアは起動時に、サンドボックス（seccomp・Landlock・capsicum・pledge/unveil・Seatbelt・chroot）を掛ける前に
-  1 回だけ読み、プロセスの終わりまで持つ。`landlock_read_paths` に足す必要はない。`SIGHUP` のリロードでは
-  読み直さない。OS が CA を更新したら veil を再起動する。
+  1 回だけ読み、プロセスの終わりまで持ちます。`landlock_read_paths` に足す必要はありません。`SIGHUP` のリロードでは
+  読み直しません。OS が CA を更新したら veil を再起動してください。
 - 起動時に `"system"` を使っていなかった設定へ、リロードで `"system"` を足したとき: サンドボックスが無効なら
-  そこで読む。有効ならリロードを拒否してエラーにする（再起動が要る）。黙って組み込みの CA に切り替えることはない。
-- 使える証明書が 0 個（ストアが無い場合を含む）は設定のエラー（`veil -t` も失敗する）。解析できない証明書は
-  件数つきの警告を出して飛ばす。起動時に読み込んだ件数を `info` で 1 行出す。
-- `[tls_client] ca`（や、それが指す PEM）を変えてリロードすると、新しい接続から新しい信頼アンカーを使う。
-  古いもので確立したプールの接続は使い回さない。
-- パッケージ・アーカイブの既定の設定は `ca = "system"`。コンテナイメージと Helm チャートは `ca = "builtin"`
-  （イメージは OS のストアを当てにしない）。既に使っている設定ファイルは書き換えない。
-- `tls_ca` にディレクトリ無しで `system`・`builtin` という名前だけを書いていた場合は、キーワードの意味になる。
-  ファイルを指すなら `./system` と書く。
-- Rust・Python の API ライブラリの既定は `"builtin"`。`tls_client.ca` で選ぶ
+  そこで読みます。有効ならリロードを拒否してエラーにします（再起動が要ります）。黙って組み込みの CA に切り替えることはありません。
+- 使える証明書が 0 個（ストアが無い場合を含む）は設定のエラーです（`veil -t` も失敗します）。解析できない証明書は
+  件数つきの警告を出して飛ばします。起動時に読み込んだ件数を `info` で 1 行出します。
+- `[tls_client] ca`（や、それが指す PEM）を変えてリロードすると、新しい接続から新しい信頼アンカーを使います。
+  古いもので確立したプールの接続は使い回しません。
+- パッケージ・アーカイブの既定の設定は `ca = "system"` です。コンテナイメージと Helm チャートは `ca = "builtin"`
+  （イメージは OS のストアを当てにしません）。既に使っている設定ファイルは書き換えません。
+- `tls_ca` にディレクトリ無しで `system`・`builtin` という名前だけを書くと、キーワードの意味になります。
+  ファイルを指すなら `./system` と書いてください。
+- Rust・Python の API ライブラリの既定は `"builtin"` です。`tls_client.ca` で選びます
   （`App::builder().set("tls_client.ca", "system")`、`overrides={"tls_client.ca": "system"}`）。
 
 ## TLS証明書ホットリロード
@@ -304,9 +304,9 @@ OS の信頼ストアの読み先:
 
 ### 動作原理
 
-- バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードする（新しくなったときだけではない）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため。
+- バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードします（新しくなったときだけではありません）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため。
 - 変化を検出すると新しい証明書を `ArcSwap` にロード。
-- **既存のTLS接続**は旧証明書を使い続ける（接続断なし）。
+- **既存のTLS接続**は旧証明書を使い続けます（接続断はありません）。
 - **新しいTLSハンドシェイク**は自動的に新証明書を使用。
 - SIGHUPシグナルでも設定リロードと同時に即時更新。
 - **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロードに対応しています。** HTTP/3 は各ワーカーがイベントループの先頭で新しい証明書と秘密鍵を反映するので、要求の経路には手が入りません。**Linux** は新しい PEM を `memfd` 経由で読み込みます（Landlock と両立し、ファイルシステムには触れません）。**FreeBSD/OpenBSD/NetBSD/macOS/Windows** は、各ワーカーが PEM のバイト列から QUIC 用の TLS 設定をメモリ上で作り直します（ファイルやパスは介しません）。既存の QUIC 接続は古い証明書のまま続き、新しいハンドシェイクから新しい証明書を提示します。全ワーカーが反映し終えると、メモリ上の HTTP/3 用の秘密鍵の PEM の写しをゼロで消します。
@@ -338,13 +338,13 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 
 ## コンテナでの証明書・秘密鍵
 
-証明書と秘密鍵はイメージに焼き込まず、環境変数でも渡さず、実行時に**ファイル**としてマウントする。
-プロセスの環境変数は `/proc/<pid>/environ` から読めるうえメモリからの消去も難しい。ファイルなら権限で守れて、差し替えもできる。
+証明書と秘密鍵はイメージに焼き込まず、環境変数でも渡さず、実行時に**ファイル**としてマウントします。
+プロセスの環境変数は `/proc/<pid>/environ` から読めるうえメモリからの消去も難しいためです。ファイルなら権限で守れて、差し替えもできます。
 
 | 基盤 | ファイルの見え方 | 注意 |
 |------|----------------|------|
-| Docker secrets（`docker compose` / Swarm） | `/run/secrets/<name>` | [`examples/container/compose.secrets.yaml`](../../../examples/container/compose.secrets.yaml) を参照。compose の `file:` は bind mount なので、更新はファイルをその場で上書きする。 |
-| Kubernetes Secret ボリューム | `<mountPath>/tls.crt`・`tls.key`（`..data/` へのシンボリックリンク） | kubelet は `..data` リンクを新しいディレクトリへ原子的に付け替えて更新する。veil はこれに追従する（ファイルの実体で比較）。[`deploy/kubernetes/`](../../../deploy/kubernetes/) を参照。`subPath` でマウントすると更新が届かないので使わない。 |
+| Docker secrets（`docker compose` / Swarm） | `/run/secrets/<name>` | [`examples/container/compose.secrets.yaml`](../../../examples/container/compose.secrets.yaml) を参照。compose の `file:` は bind mount なので、更新はファイルをその場で上書きします。 |
+| Kubernetes Secret ボリューム | `<mountPath>/tls.crt`・`tls.key`（`..data/` へのシンボリックリンク） | kubelet は `..data` リンクを新しいディレクトリへ原子的に付け替えて更新します。veil はこれに追従します（ファイルの実体で比較します）。[`deploy/kubernetes/`](../../../deploy/kubernetes/) を参照。`subPath` でマウントすると更新が届かないので使わないでください。 |
 
 ```toml
 [tls]
@@ -359,7 +359,7 @@ reload_interval_secs = 10
 landlock_read_paths = ["/run/secrets", "/etc/veil", "/var/www"]
 ```
 
-環境変数 `VEIL_OVERRIDE_<n>` で変えてよいのは証明書の**場所**だけ（例:
-`VEIL_OVERRIDE_1='tls.cert_path = "/etc/veil/tls/tls.crt"'`）。PEM の中身は入れない。
+環境変数 `VEIL_OVERRIDE_<n>` で変えてよいのは証明書の**場所**だけです（例:
+`VEIL_OVERRIDE_1='tls.cert_path = "/etc/veil/tls/tls.crt"'`）。PEM の中身は入れないでください。
 `examples/container/e2e.sh` はビルド済みイメージで一連の流れ（Secret での TLS、環境変数の上書き、
-証明書の差し替え、graceful stop）を確認する。
+証明書の差し替え、graceful stop）を確認します。

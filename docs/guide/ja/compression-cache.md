@@ -36,10 +36,10 @@ url = "http://localhost:8080"
 ```
 
 この表は HTTP/1.1・HTTP/2・HTTP/3 のプロキシの応答（上流は HTTP/1.1・h2c・HTTPS、ストリーミング・バッファ）と静的ファイル
-（`type = "File"` の `sendfile`・`memory`）に効く。圧縮と `ETag`・`Range` の関係は [routing.md](routing.md#条件付き要求範囲要求) を参照。
+（`type = "File"` の `sendfile`・`memory`）に効きます。圧縮と `ETag`・`Range` の関係は [routing.md](routing.md#条件付き要求範囲要求) を参照。
 
-同じ表は API ライブラリの `type = "Handler"` のルートにも効く（HTTP/1.1・HTTP/2・HTTP/3、バッファ・ストリーミングの応答）。
-`[api] compression = true` でハンドラのルートに JSON の API 向けの既定が入る。[library.md](library.md#応答の圧縮) を参照。
+同じ表は API ライブラリの `type = "Handler"` のルートにも効きます（HTTP/1.1・HTTP/2・HTTP/3、バッファ・ストリーミングの応答）。
+`[api] compression = true` でハンドラのルートに JSON の API 向けの既定が入ります。[library.md](library.md#応答の圧縮) を参照。
 
 ### 設定オプション
 
@@ -173,7 +173,7 @@ compression_enabled = true
 
 | 機能 | 説明 |
 |------|------|
-| **全プロトコル** | HTTP/1.1・HTTP/2（h2c・TLS）・HTTP/3 のクライアントが同じエントリを共有する。`http://`・`https://` の上流（上流へは HTTP/1.1 でも HTTP/2 でも） |
+| **全プロトコル** | HTTP/1.1・HTTP/2（h2c・TLS）・HTTP/3 のクライアントが同じエントリを共有します。`http://`・`https://` の上流（上流へは HTTP/1.1 でも HTTP/2 でも） |
 | **メモリキャッシュ** | 全ルートで共有する高速インメモリLRUキャッシュ（100 MB。[注意事項](#注意事項)） |
 | **ETag/If-None-Match** | 条件付きリクエストに対する304 Not Modifiedレスポンス |
 | **If-Modified-Since** | 日付ベースの条件付きリクエスト検証 |
@@ -204,8 +204,8 @@ url = "http://localhost:8080"
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `enabled` | キャッシュを有効化 | false |
-| `max_memory_size` | まだルートごとには効かない（[注意事項](#注意事項)）。ルートが保存する応答 1 つの大きさの上限にだけ使う（最大 10 MB） | 100MB |
-| `disk_path` | ディスクキャッシュディレクトリ（まだ使わない。[注意事項](#注意事項)） | なし |
+| `max_memory_size` | まだルートごとには効きません（[注意事項](#注意事項)）。ルートが保存する応答 1 つの大きさの上限にだけ使います（最大 10 MB） | 100MB |
+| `disk_path` | ディスクキャッシュディレクトリ（まだ使いません。[注意事項](#注意事項)） | なし |
 | `max_disk_size` | ディスクキャッシュ最大サイズ（バイト。まだ使わない） | 1GB |
 | `memory_threshold` | これより大きいレスポンスはディスクへ（バイト。まだ使わない） | 64KB |
 | `default_ttl_secs` | Cache-Controlがない場合のデフォルトTTL | 300 |
@@ -315,9 +315,9 @@ HTTP/2・HTTP/3 の静的配信と、ユーザー空間の TLS（kTLS 無しの 
 
 静的配信のキャッシュ（ファイルのメタデータと開いた fd の `open_file_cache`、本体の `static_file_cache`、圧縮結果の
 キャッシュ）は、通常 `valid_duration_secs`（既定 60 秒）が切れるまでエントリを持ち続けるので、ディスクで差し替えた
-ファイルもそれまで古いまま返す。`watch = true` にすると、veil は File ルートの `path` を監視し、変更の後の最初の要求で
-エントリを作り直す。対象は `mv` によるファイルの差し替え（同じサイズでも）、中身の上書き（`cp`）、ファイル・
-ディレクトリの作成・削除・移動、ディレクトリごとの差し替え（ルートの `path` の `mv`・シンボリックリンクの付け替え）。
+ファイルもそれまで古いまま返します。`watch = true` にすると、veil は File ルートの `path` を監視し、変更の後の最初の要求で
+エントリを作り直します。対象は `mv` によるファイルの差し替え（同じサイズでも）、中身の上書き（`cp`）、ファイル・
+ディレクトリの作成・削除・移動、ディレクトリごとの差し替え（ルートの `path` の `mv`・シンボリックリンクの付け替え）です。
 
 ```toml
 [performance]
@@ -341,30 +341,30 @@ watch = true                    # 2 つのキャッシュは同じ設定にす�
 ```
 
 - **キャッシュに当たった要求の費用**: 原子変数の読み取り 1 回（ルートごとの世代番号）。`revalidate_mtime = true` と違い
-  `stat` を出さないので、HTTP/2・HTTP/3 の静的配信は offload ゼロのまま。
-- **仕組み**: 専用のスレッドが変更の通知を受け、ルートの世代を 1 増やす。エントリはファイルを開く前に読んだ世代を
-  持つので、読み込みの途中で差し替えられても古い中身が新しい世代で残ることは無い。
-  - Linux: `path` の配下の全ディレクトリの inotify と、`path` そのものの差し替えを捉える親ディレクトリの inotify。
-    通知が溢れたら監視している全ルートを作り直す。
+  `stat` を出さないので、HTTP/2・HTTP/3 の静的配信は offload ゼロのままです。
+- **仕組み**: 専用のスレッドが変更の通知を受け、ルートの世代を 1 増やします。エントリはファイルを開く前に読んだ世代を
+  持つので、読み込みの途中で差し替えられても古い中身が新しい世代で残ることはありません。
+  - Linux: `path` の配下の全ディレクトリの inotify と、`path` そのものの差し替えを捉える親ディレクトリの inotify を使います。
+    通知が溢れたら監視している全ルートを作り直します。
   - FreeBSD・OpenBSD・NetBSD・macOS: `path` の配下の全ディレクトリと通常ファイルの kqueue `EVFILT_VNODE`（監視の
-    スレッドがそれぞれの fd を 1 つ持つ。ファイルの fd で同じ inode への上書きを捉える）と、親ディレクトリ。木は設定の
+    スレッドがそれぞれの fd を 1 つ持ちます。ファイルの fd で同じ inode への上書きを捉える）と、親ディレクトリを使います。木は設定の
     ロード時（サンドボックスに入る前）に開き、後の変更は持っているディレクトリの fd からの相対の `openat`・`fstatat`
-    で辿るので、Capsicum の capability mode・`unveil`・Seatbelt の下でも動く。
-  - Windows: `path` の配下ごとの `ReadDirectoryChangesW` と親ディレクトリを、ルートごとの専用スレッドで待つ。
-- **戻り先**: `valid_duration_secs` は引き続き効く。監視を付けられないときは警告を出し、そのルートは
-  `valid_duration_secs` の後に追従する。当たる上限は、Linux の inotify の `fs.inotify.max_user_watches`
+    で辿るので、Capsicum の capability mode・`unveil`・Seatbelt の下でも動きます。
+  - Windows: `path` の配下ごとの `ReadDirectoryChangesW` と親ディレクトリを、ルートごとの専用スレッドで待ちます。
+- **戻り先**: `valid_duration_secs` は引き続き効きます。監視を付けられないときは警告を出し、そのルートは
+  `valid_duration_secs` の後に追従します。当たる上限は、Linux の inotify の `fs.inotify.max_user_watches`
   （と `fs.inotify.max_user_instances`）、kqueue の OS では監視の fd の予算（ソフトの `RLIMIT_NOFILE` の 4 分の 1 で、
-  接続の分として `[security] max_concurrent_connections` の 2 倍 + 1024 を残した残りを超えない。大きな木を監視しても、
-  接続の上限に達する前に `accept` が `EMFILE` で失敗しないようにする。予算は起動時にログに出す）。
+  接続の分として `[security] max_concurrent_connections` の 2 倍 + 1024 を残した残りを超えません。大きな木を監視しても、
+  接続の上限に達する前に `accept` が `EMFILE` で失敗しないようにします。予算は起動時にログに出します）。
   後から作られたディレクトリ・ファイルで上限に当たったときはルートごとに 1 回警告し、その部分は
-  `valid_duration_secs` の後に追従する。
+  `valid_duration_secs` の後に追従します。
 - **対応 OS**: Linux（io_uring・epoll のビルド）・FreeBSD・OpenBSD・NetBSD・macOS・Windows。
 - **サンドボックス**: seccomp の許可リストに `inotify_init1`・`inotify_add_watch`・`inotify_rm_watch`・`getdents64` を
-  含む（[セキュリティ](security.md)）。Landlock では今までどおり静的配信のルートを `landlock_read_paths` に書く
-  （監視のスレッドがディレクトリを辿る）。監視のスレッドは seccomp・Landlock を掛けた後に作るので、ワーカーと同じ制限の
-  下で動く。
-- リロードで足したルートはそのリロードから監視する。リロードで外したルートの監視はプロセスを再起動するまで残る
-  （一度でも設定したルートの数で抑えられる）。
+  含みます（[セキュリティ](security.md)）。Landlock では静的配信のルートを `landlock_read_paths` に書きます
+  （監視のスレッドがディレクトリを辿ります）。監視のスレッドは seccomp・Landlock を掛けた後に作るので、ワーカーと同じ制限の
+  下で動きます。
+- リロードで足したルートはそのリロードから監視します。リロードで外したルートの監視はプロセスを再起動するまで残ります
+  （一度でも設定したルートの数で抑えられます）。
 
 ## バッファリング制御
 
@@ -415,7 +415,7 @@ url = "http://localhost:8080"
 | `adaptive_threshold` | adaptiveモードのサイズ閾値（バイト） | 1MB |
 | `disk_buffer_path` | ディスクスピルオーバーディレクトリ（オプション） | なし |
 | `max_disk_buffer` | ディスクバッファ最大サイズ（バイト） | 100MB |
-| `client_write_timeout_secs` | 溜めた応答をクライアントへ送れない状態がこの秒数続いたら打ち切る（HTTP/1.1 は接続を閉じ、HTTP/2・HTTP/3 はストリームをリセット）。ほかの応答は固定の 30 秒の書き込みの時間切れ | 60 |
+| `client_write_timeout_secs` | 溜めた応答をクライアントへ送れない状態がこの秒数続いたら打ち切ります（HTTP/1.1 は接続を閉じ、HTTP/2・HTTP/3 はストリームをリセットします）。ほかの応答は固定の 30 秒の書き込みの時間切れ | 60 |
 | `buffer_headers` | ヘッダーもボディと一緒にバッファリング | true |
 
 応答は本文が最後まで届いてから送ります。上流が本文の途中で止まったらクライアントへは 502 を返します。本文が
