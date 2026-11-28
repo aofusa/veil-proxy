@@ -5,7 +5,7 @@ veil is published as a multi-arch (amd64, arm64) container image at **`ghcr.io/a
 | Tag | Contents |
 |-----|----------|
 | `latest`, `vX.Y.Z`, `musl`, `musl-vX.Y.Z` | static musl binary on `scratch` (`vX.Y.Z` is the same image as `musl-vX.Y.Z`) |
-| `glibc`, `glibc-vX.Y.Z` | glibc binary on Wolfi ([Chainguard `glibc-dynamic`](https://images.chainguard.dev/directory/image/glibc-dynamic/overview); distroless up to v0.8.3) |
+| `glibc`, `glibc-vX.Y.Z` | glibc binary on Wolfi ([Chainguard `glibc-dynamic`](https://images.chainguard.dev/directory/image/glibc-dynamic/overview)) |
 
 Both run under Docker's default seccomp profile and Kubernetes `RuntimeDefault`: the binary is the
 `full-container` build (epoll readiness reactor; see [Building](building.md)). Versioned tags are never

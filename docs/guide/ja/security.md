@@ -71,15 +71,17 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 | `strict` | 違反するとプロセス全体を `SIGSYS` で終了（最も厳格） |
 
 `log` は違反を記録するだけ、`filter` は許可されない呼び出しを `EPERM` で失敗させ、`strict` はどのスレッドが呼んでも
-プロセス全体を `SIGSYS` で終了させます（v0.10.0 より前は違反したスレッドだけが消え、残りは動き続けていました）。
+プロセス全体を `SIGSYS` で終了させます。
 
 > 許可リストには静的ファイル配信に必要な `faccessat2`（glibc 2.33+ / musl が
 > `access()`/`faccessat()` の実体として発行）を含みます。これが無いと seccomp 有効時に
 > ファイル解決が `EPERM` で失敗し、静的配信が 404 になります（コンテナ用
 > `docker/assets/security/seccomp.json` にも同システムコールを含めています）。
-> 静的配信のパス解決（`RESOLVE_BENEATH` での封じ込め、F-153）に使う `openat2` も含みます。
-> コンテナ用のプロファイルには v0.8.0 で足しました（無いと毎回 `canonicalize()` の経路に戻ります。
-> 以前は起動後最初の静的配信の要求だけが 404 になっていました。B-154）。
+> 静的配信のパス解決（`RESOLVE_BENEATH` での封じ込め）に使う `openat2` も含みます。
+> コンテナ用のプロファイル（`seccomp.json`・`seccomp-epoll.json`）は両方を含みます。独自の seccomp のプロファイルにも
+> 両方の許可を入れてください。`openat2` が無いと、静的配信のパス解決は遅い経路になります（`open_file_cache` がそのファイルを
+> 持っていないとき、offload のスレッドで `canonicalize()` と 1 段ずつの `openat(O_NOFOLLOW)` を行います）。このとき警告を
+> 1 回ログに出します。
 >
 > 静的配信のキャッシュの `watch = true`（[圧縮・キャッシュ](compression-cache.md#静的配信のキャッシュがディスクの変更に追従する)）の
 > ために、許可リストと両方のコンテナ用のプロファイルに `inotify_init1`・`inotify_add_watch`・`inotify_rm_watch` を
@@ -101,7 +103,6 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 | `tgkill` | veil のプロセスのスレッド宛てだけ |
 
 `setuid`・`setgid`・`setgroups`・`setresuid`・`setresgid` は許可しません（veil はフィルタを掛ける前に権限を降格します）。
-これらの検査は v0.10.0 で足しました。
 
 `filter`・`strict` では `PROT_EXEC` を拒否するので、設定のリロードは Proxy-Wasm のモジュールをネイティブのコードへ
 コンパイルできません。`[wasm]` とモジュールのファイルが変わっていなければ動いているモジュールを使い続け、変わっていれば
@@ -114,7 +115,6 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 ワーカー・静的配信の監視）に効きます。先に作ったスレッドのうち、ヘルスチェック・Proxy-Wasm の tick・Proxy-Wasm の gRPC の
 スレッドは同じルールセットを自分に掛けます。設定のリロード・証明書のリロード・VDS・ACME のスレッドは Landlock の外です
 （設定・証明書・Proxy-Wasm のモジュールを読み、ACME は証明書を書くため）。これらには seccomp だけが掛かります。
-v0.10.0 より前は seccomp も、メインスレッドとその後に作るスレッドにしか掛かっていませんでした。
 
 **推奨導入手順:**
 
@@ -268,7 +268,7 @@ escaped_slashes = "keep"
 > 
 > 上のサンドボックスの既定より多くのNamespace隔離が必要な場合は、**systemdレベル**で行うことを推奨します（下記参照）。
 
-## JWT の認証（F-220）
+## JWT の認証
 
 `[route.jwt]` はルートの要求ごとに JSON Web Token を検証してから action へ渡す（`jwt` feature が必要で `full*` に含まれる）。
 トークンの無い要求は `401`（`Jwt is missing`）、検証できないトークンは `401`（`Jwt verification fails`）、検証できたが

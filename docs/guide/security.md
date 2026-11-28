@@ -72,14 +72,15 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 | `strict` | Terminates the whole process with `SIGSYS` on a violation (most strict) |
 
 `log` only records violations, `filter` makes the disallowed call fail with `EPERM`, and `strict` terminates the
-whole process with `SIGSYS`, whichever thread made the call (before v0.10.0 only that thread was killed and the
-rest kept running).
+whole process with `SIGSYS`, whichever thread made the call.
 
 > The allowlist includes `faccessat2` (issued by glibc 2.33+/musl for `access()`/`faccessat()`) and
-> `openat2` (used to resolve static files with `RESOLVE_BENEATH`, F-153). The container profiles
-> (`docker/assets/security/seccomp.json` / `seccomp-epoll.json`) include both; `openat2` was added in
-> v0.8.0 (without it veil falls back to `canonicalize()` on every request, and before B-154 the first
-> static request after startup returned 404).
+> `openat2` (used to resolve static files with `RESOLVE_BENEATH`). The container profiles
+> (`docker/assets/security/seccomp.json` / `seccomp-epoll.json`) include both. A custom seccomp profile must allow
+> both as well. Without `openat2`, static file path resolution takes the slower path (`canonicalize()` and
+> `openat(O_NOFOLLOW)` one component at a time, in an offload thread, whenever `open_file_cache` does not already
+> hold the file) and veil logs a warning once. Without `faccessat2`, file lookups for static files fail with `EPERM`
+> and the requests get 404.
 >
 > For `watch = true` on the static file caches ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)),
 > the allowlist and both container profiles also include `inotify_init1`, `inotify_add_watch` and
@@ -100,8 +101,8 @@ listed values is handled like a disallowed call (`log` / `EPERM` / `SIGSYS`):
 | `clone3` | never; it fails with `ENOSYS` so the C library falls back to `clone` (its flags are not visible to the filter) |
 | `tgkill` | threads of the veil process only |
 
-`setuid`, `setgid`, `setgroups`, `setresuid` and `setresgid` are no longer allowed: veil drops privileges before it
-installs the filter. These checks were added in v0.10.0.
+`setuid`, `setgid`, `setgroups`, `setresuid` and `setresgid` are not allowed: veil drops privileges before it
+installs the filter.
 
 Because `PROT_EXEC` is refused under `filter` and `strict`, a configuration reload cannot compile Proxy-Wasm modules
 to native code: it keeps the running modules when `[wasm]` and the module files are unchanged and is rejected
@@ -115,8 +116,7 @@ applies to the thread that installs it and to threads created afterwards: the ma
 file watcher. Of the threads started earlier, the health check, Proxy-Wasm tick and Proxy-Wasm gRPC threads restrict
 themselves with the same ruleset; the configuration reload, certificate reload, VDS and ACME threads stay outside
 Landlock (they read the configuration, certificates and Proxy-Wasm modules, and ACME writes certificates) and are
-covered by seccomp only. Before v0.10.0 the seccomp filter, too, covered only the main thread and the threads created
-after it.
+covered by seccomp only.
 
 **Recommended Deployment Procedure:**
 
@@ -224,8 +224,8 @@ sandbox_tmpfs_mounts = ["/tmp"]
 ```
 
 Dropped capabilities are removed from the effective, permitted, inheritable and ambient sets of every thread of
-the process (not only from the bounding set), so a veil started as root without `drop_privileges_user` no longer
-keeps them. The start-up log shows the result (`Capabilities: effective=… bounding=…`). If a thread cannot drop
+the process (not only from the bounding set), so a veil started as root without `drop_privileges_user` does not
+keep them. The start-up log shows the result (`Capabilities: effective=… bounding=…`). If a thread cannot drop
 them, start-up fails unless `allow_security_failures = true`.
 
 > **Note**: `sandbox_unshare_net = true` disables network communication. For reverse proxies, leave it `false`.
@@ -276,7 +276,7 @@ escaped_slashes = "keep"
 > If you need more namespace isolation than the defaults of the sandbox above, we recommend doing it at the
 > **systemd level** (see below).
 
-## JWT Authentication (F-220)
+## JWT Authentication
 
 `[route.jwt]` verifies a JSON Web Token on every request of the route before it reaches the action (requires the
 `jwt` feature, included in `full*`). Requests without a token get `401` (`Jwt is missing`), tokens that do not verify
