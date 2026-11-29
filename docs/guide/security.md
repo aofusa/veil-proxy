@@ -134,7 +134,7 @@ journalctl -f | grep -i seccomp
 
 #### 3. Privilege Dropping
 
-After starting as root and creating listeners, drop to unprivileged user.
+After starting as root, drop to an unprivileged user. veil binds its listeners (TCP, Unix domain sockets and the UDP sockets of HTTP/3) after it has dropped privileges, so the dropped user must be able to bind them.
 
 ```toml
 [security]
@@ -144,15 +144,19 @@ drop_privileges_group = "veil"
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `drop_privileges_user` | User to drop to after startup (effective on Linux when veil starts as root) | none |
+| `drop_privileges_user` | User to drop to after startup (Unix only, when veil starts as root; ignored on Windows) | none |
 | `drop_privileges_group` | Group to drop to after startup | none |
 
 Without `drop_privileges_group`, veil switches to the user's primary group. Supplementary groups (root's `wheel`,
 `operator` and so on) are always cleared. veil does not start if it cannot clear them or if it could still switch
 back to root after the drop. A failed privilege drop always aborts startup, whatever `allow_security_failures` says.
 
-When the listeners use privileged ports (below 1024) and veil is not started as root, grant the capability to the
-binary (`sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil`) or use unprivileged ports.
+The privilege drop from root clears all capabilities. For ports below 1024 (TCP, and UDP for HTTP/3 on 443), start
+veil as an unprivileged user that has `CAP_NET_BIND_SERVICE` (`sudo setcap 'cap_net_bind_service=+ep'` on the binary,
+or `User=` with `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd; `drop_privileges_user` is not needed then),
+leave `drop_privileges_user` unset, or use unprivileged ports. The BSDs have no `CAP_NET_BIND_SERVICE`: leave
+`drop_privileges_user` unset, use unprivileged ports, or use the OS's own setting for reserved ports (for example
+`mac_portacl(4)` on FreeBSD).
 
 #### 4. macOS Seatbelt (`sandbox_init`)
 
@@ -182,7 +186,7 @@ enable_sandbox_macos = true
 
 `enable_sandbox = true` applies Linux namespace isolation, bind mounts and a capability restriction, which gives
 isolation equivalent to bubblewrap. It needs root or `CAP_SYS_ADMIN`. veil applies the layers in this order: the
-sandbox, the privilege drop, Landlock, seccomp. The sandbox and Landlock can be used together.
+sandbox namespaces and mounts, the privilege drop, the sandbox lockdown (`PR_SET_NO_NEW_PRIVS`, capabilities), Landlock, seccomp. The sandbox and Landlock can be used together.
 
 | Option | Description | Default |
 |--------|-------------|---------|
@@ -203,9 +207,9 @@ sandbox, the privilege drop, Landlock, seccomp. The sandbox and Landlock can be 
 | `sandbox_hostname` | Hostname inside the sandbox | `"veil-sandbox"` |
 | `sandbox_no_new_privs` | Set `PR_SET_NO_NEW_PRIVS` | `true` |
 
-The name resolution files in the default `sandbox_ro_bind_mounts` are needed for upstream host names. If you set
-`sandbox_ro_bind_mounts`, the list replaces the default, so include them (and the directories of your static roots
-and configuration) yourself.
+The sandbox does not change the root directory: each `sandbox_ro_bind_mounts` entry is remounted read-only in place,
+and paths that are not listed stay as they are on the host. Setting the key replaces the default list. To restrict
+which paths veil can read or write at all, use Landlock.
 
 A bind, tmpfs, `/proc` or `/dev` mount that fails stops start-up unless `allow_security_failures = true`; a bind mount
 whose source does not exist (such as `/lib64` on some systems) is skipped. The start-up security status lists the
@@ -233,7 +237,7 @@ them, start-up fails unless `allow_security_failures = true`.
 ### Security Feature Failure Handling
 
 `allow_security_failures` controls what happens when a security feature (the sandbox, seccomp, Landlock; capsicum on
-FreeBSD and Seatbelt on macOS) fails to activate.
+FreeBSD, Seatbelt on macOS, pledge/unveil on OpenBSD, chroot on NetBSD and the Job Object on Windows) fails to activate.
 
 | Value | Behavior | Use Case |
 |-------|----------|----------|
@@ -257,7 +261,7 @@ Privilege drop failures abort startup whatever this option says.
 |--------|-------------|---------|
 | `max_concurrent_connections` | Maximum concurrent connections | 0 (unlimited) |
 | `blocked_ips` | Front-line IP/CIDR blocklist; matching connections are dropped right after `accept` (before the TLS handshake / handler spawn), avoiding expensive work for known-bad IPs. Applies to every listener: HTTP (TLS and cleartext), L4 TCP, the Initial packet of a new HTTP/3 connection (no Retry is sent), new L4 UDP sessions, and each datagram to a library UDP handler (`l4-handler`). CIDRs are parsed once at startup (zero-alloc check on the accept hot path) and hot-reloadable via SIGHUP. Evaluated earlier than per-route `denied_ips` ([Routing](routing.md#ip-restriction-evaluation-order)). | `[]` |
-| `path_normalization` | Request path normalization before routing and `[route.security]` checks; the normalized path is forwarded upstream. `"base"`: decode `%XX` of unreserved characters, re-encode a `%` not followed by two hex digits as `%25`, `\` → `/`, remove dot segments. `"merge_slashes"`: base + collapse repeated `/`. `"off"`: raw path. Absolute-form targets become origin-form; other non-origin targets (except `CONNECT`, `OPTIONS *`) and targets with `#` or non-UTF-8 bytes get 400 | `"base"` |
+| `path_normalization` | Request path normalization before routing and `[route.security]` checks; the normalized path is forwarded upstream. `"base"`: decode `%XX` of unreserved characters, re-encode a `%` not followed by two hex digits as `%25`, `\` → `/`, remove dot segments. `"merge_slashes"`: base + collapse repeated `/`. `"off"`: raw path. Absolute-form targets become origin-form; other non-origin targets (except `CONNECT`, `OPTIONS *`) and targets with `#` or non-UTF-8 bytes get 400 (in every mode, `"off"` included) | `"base"` |
 | `escaped_slashes` | Encoded slashes (`%2F`, `%5C`) in the path. `"keep"`: forwarded encoded, but a path where an encoded slash forms a dot segment (`/public/..%2Fadmin`) gets 400 while `path_normalization` is on. `"reject"`: every path with `%2F` / `%5C` gets 400. `"unescape"`: decoded to `/` before normalization | `"keep"` |
 
 ```toml
@@ -371,7 +375,8 @@ configuration and page as the deb and rpm packages.
 
 ```bash
 # 1. Create dedicated user
-sudo useradd -r -s /sbin/nologin veil
+sudo groupadd --system veil
+sudo useradd --system --gid veil --home-dir /nonexistent --shell /usr/sbin/nologin veil
 
 # 2. Create directories
 sudo mkdir -p /etc/veil /usr/share/veil/www
@@ -402,12 +407,13 @@ and turns on the seccomp filter (`enable_seccomp = true`, `seccomp_mode = "filte
 (`enable_landlock = true` with `landlock_read_paths` and `landlock_write_paths`). With a configuration that has no
 `[security]` section, such as the minimal one in [Running](running.md), veil keeps running as root without seccomp or
 Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir DIR` after the output directory of
-`render-defaults.sh` makes the route and the Landlock read path use another directory.
+`render-defaults.sh` makes the route and the Landlock read path use another directory (then copy `www/` into DIR instead of `/usr/share/veil/www/`).
 
 The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
 certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
-`landlock_read_paths` already let veil read, and make them readable by the `veil` group (veil reads them again on a
-reload, after it has dropped privileges):
+`landlock_read_paths` already let veil read, and make them readable by the `veil` group: with `auto_reload = true`, veil reads them again after it has dropped
+privileges (on SIGHUP and when the files change). Without it, a reload keeps the old certificate, so restart veil
+after replacing it:
 
 ```bash
 sudo mkdir -p /etc/veil/ssl
@@ -423,6 +429,7 @@ Then add a TLS listener to the `[server]` section of `/etc/veil/config.toml` (fo
 [tls]
 cert_path = "/etc/veil/ssl/cert.pem"
 key_path = "/etc/veil/ssl/key.pem"
+auto_reload = true
 ```
 
 #### Important Configuration Items
@@ -537,12 +544,16 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 #### Cannot Bind to Privileged Ports (443/80)
 
 ```bash
-# Cause: Missing CAP_NET_BIND_SERVICE
-# Solution 1: Configure in systemd
+# Cause: Missing CAP_NET_BIND_SERVICE (veil binds its listeners after the privilege drop,
+#        and the drop from root clears all capabilities; this applies to HTTP/3's UDP port too)
+# Solution 1: Start veil as an unprivileged user in systemd, without drop_privileges_user
+#   User=veil
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
 
-# Solution 2: Grant capability to binary
+# Solution 2: Grant capability to binary and start it as an unprivileged user
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
+
+# Solution 3: Leave drop_privileges_user unset, or use ports of 1024 and above
 ```
 
 ### Alternative: Using with bubblewrap
@@ -576,7 +587,7 @@ In this configuration, systemd creates the outer "container" and bubblewrap prov
 
 ## Panic Recovery
 
-Veil catches panics in the per-connection tasks of the TCP listeners to ensure high availability.
+Veil catches panics in the per-connection tasks of the TCP listeners and L4 UDP sessions to ensure high availability.
 
 ### Behavior
 
@@ -589,7 +600,7 @@ When a panic occurs during request processing:
 
 ### Implementation
 
-- Uses `std::panic::catch_unwind` to wrap the async task of each TCP connection (HTTP/1.1 and HTTP/2 connections, L4 sessions and mesh connections)
+- Uses `std::panic::catch_unwind` to wrap the async task of each connection (HTTP/1.1 and HTTP/2 connections, L4 TCP connections, the upstream-to-client task of L4 UDP sessions and mesh connections), and the background revalidation task of the proxy cache (`stale_while_revalidate`)
 - Panics are caught at the poll level and logged as errors
 - `ConnectionGuard` ensures the connection counter is correctly decremented even on panic
 - Worker threads remain alive and continue accepting new connections

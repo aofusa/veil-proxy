@@ -85,7 +85,7 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 >
 > 静的配信のキャッシュの `watch = true`（[圧縮・キャッシュ](compression-cache.md#静的配信のキャッシュがディスクの変更に追従する)）の
 > ために、許可リストと両方のコンテナ用のプロファイルに `inotify_init1`・`inotify_add_watch`・`inotify_rm_watch` を
-> 含みます。プロセス内の許可リストには `getdents64` も足しました（監視のスレッドが静的配信のルートを辿る）。
+> 含みます。プロセス内の許可リストには `getdents64` も含みます（監視のスレッドが静的配信のルートを辿る）。
 > これらを出すのは監視の専用スレッドだけで、起動時・リロード時・ディレクトリが作られたときに限ります。
 > veil は監視のスレッドを（ワーカーと同じく）サンドボックスを掛けた後に作ります。
 
@@ -132,7 +132,7 @@ journalctl -f | grep -i seccomp
 
 #### 3. 権限降格 (Privilege Dropping)
 
-root起動後、リスナー作成後に非特権ユーザーへ降格します。
+root で起動した後、非特権ユーザーへ降格します。veil はリスナー（TCP、Unix ドメインソケット、HTTP/3 の UDP ソケット）を降格の後で bind するので、降格先のユーザーがそれらを bind できる必要があります。
 
 ```toml
 [security]
@@ -142,15 +142,18 @@ drop_privileges_group = "veil"
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
-| `drop_privileges_user` | 起動後に降格するユーザー名（Linux で、root で起動したときに有効） | なし |
+| `drop_privileges_user` | 起動後に降格するユーザー名（Unix 系の OS で、root で起動したときに有効。Windows では無視されます） | なし |
 | `drop_privileges_group` | 起動後に降格するグループ名 | なし |
 
 `drop_privileges_group` を指定しなければ、その利用者の主グループへ下ろします。補助グループ（root の `wheel`・
 `operator` 等）は常に外します。外せないときや、降格の後も root に戻れるときは起動しません。権限降格の失敗は、
 `allow_security_failures` の設定に関係なく常に起動を中止します。
 
-リスナーが特権ポート（1024未満）を使い、veil を root で起動しない場合は、バイナリにケイパビリティを付与するか
-（`sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil`）、非特権ポートを使ってください。
+root からの降格ではケイパビリティがすべて消えます。1024 未満のポート（TCP と、443 の HTTP/3 の UDP）には、
+`CAP_NET_BIND_SERVICE` を持たせた非特権のユーザーで veil を起動してください（バイナリへの
+`sudo setcap 'cap_net_bind_service=+ep'`、または systemd の `User=` と `AmbientCapabilities=CAP_NET_BIND_SERVICE`。
+このとき `drop_privileges_user` は要りません）。`drop_privileges_user` を設定しない、または非特権ポートを使う方法もあります。BSD には `CAP_NET_BIND_SERVICE` が無いので、
+`drop_privileges_user` を設定しないか、非特権ポートを使うか、OS の予約ポートの設定（FreeBSD の `mac_portacl(4)` など）を使ってください。
 
 #### 4. macOS の Seatbelt（`sandbox_init`）
 
@@ -176,7 +179,7 @@ enable_sandbox_macos = true
 #### 5. namespace サンドボックス（bubblewrap 相当、Linux）
 
 `enable_sandbox = true` で、Linux の namespace 分離・bind mount・ケイパビリティの制限を適用し、bubblewrap と同等の分離を
-実現します。root または `CAP_SYS_ADMIN` が必要です。適用の順は、サンドボックス、権限降格、Landlock、seccomp です。
+実現します。root または `CAP_SYS_ADMIN` が必要です。適用の順は、サンドボックスの namespace とマウント、権限降格、サンドボックスの締め付け（`PR_SET_NO_NEW_PRIVS`・ケイパビリティ）、Landlock、seccomp です。
 サンドボックスと Landlock は併用できます。
 
 | オプション | 説明 | デフォルト |
@@ -225,7 +228,7 @@ sandbox_tmpfs_mounts = ["/tmp"]
 
 ### セキュリティ機能失敗時の動作
 
-`allow_security_failures` は、セキュリティ機能（サンドボックス・seccomp・Landlock。FreeBSD の capsicum と macOS の Seatbelt も）の
+`allow_security_failures` は、セキュリティ機能（サンドボックス・seccomp・Landlock。FreeBSD の capsicum、macOS の Seatbelt、OpenBSD の pledge・unveil、NetBSD の chroot、Windows の Job Object も）の
 有効化に失敗したときの動作を決めます。
 
 | 設定値 | 動作 | 用途 |
@@ -250,7 +253,7 @@ enable_landlock = true
 |-----------|------|-----------|
 | `max_concurrent_connections` | 同時接続数の上限 | 0（無制限） |
 | `blocked_ips` | 最前線 IP/CIDR ブロックリスト。`accept` 直後（TLS ハンドシェイク・ハンドラ生成の前）にマッチした接続を切断し、既知の不正 IP への高コスト処理を回避します。全部のリスナーに掛かります（HTTP の TLS・平文、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（`l4-handler`）へのデータグラムごと）。CIDR は起動時に一度だけパースされ（accept ホットパスはゼロアロケーション判定）、SIGHUP でホットリロードできます。ルート単位の `denied_ips`（[ルーティング](routing.md#ip制限の評価順序)）より前段で評価されます。 | `[]` |
-| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送ります。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除きます。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは 400 を返します | `"base"` |
+| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送ります。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除きます。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは（`"off"` を含むどのモードでも）400 を返します | `"base"` |
 | `escaped_slashes` | パスのエスケープされたスラッシュ（`%2F`・`%5C`）の扱いです。`"keep"`: エスケープしたまま送ります。ただし `path_normalization` が有効なとき、エスケープされたスラッシュがドットのセグメントを作るパス（`/public/..%2Fadmin`）は 400。`"reject"`: `%2F`・`%5C` を含むパスはすべて 400。`"unescape"`: `/` に戻してから正規化します | `"keep"` |
 
 ```toml
@@ -359,7 +362,8 @@ io_uringは強力な非同期I/Oインターフェースですが、悪用され
 
 ```bash
 # 1. 専用ユーザーを作成
-sudo useradd -r -s /sbin/nologin veil
+sudo groupadd --system veil
+sudo useradd --system --gid veil --home-dir /nonexistent --shell /usr/sbin/nologin veil
 
 # 2. ディレクトリを作成
 sudo mkdir -p /etc/veil /usr/share/veil/www
@@ -389,11 +393,11 @@ unit は `-c` を付けずに root で veil を起動するので、veil は `/e
 seccomp フィルタ（`enable_seccomp = true`、`seccomp_mode = "filter"`）、Landlock（`enable_landlock = true` と
 `landlock_read_paths`・`landlock_write_paths`）が入っています。[実行](running.md)の最小の設定のように `[security]` が無い設定では、
 veil は root のまま、seccomp も Landlock も無しで動き続けます。作られた設定は `/usr/share/veil/www/` を配信します。
-`render-defaults.sh` の出力先の後に `--www-dir DIR` を付けると、ルートと Landlock の読み取りのパスが別のディレクトリになります。
+`render-defaults.sh` の出力先の後に `--www-dir DIR` を付けると、ルートと Landlock の読み取りのパスが別のディレクトリになります（そのときはページを `/usr/share/veil/www/` ではなく DIR へコピーします）。
 
 作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
 置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
-読めるようにしてください（リロードのとき、veil は特権を落とした後で読み直します）。
+読めるようにしてください。`auto_reload = true` のとき、veil は特権を落とした後で、SIGHUP のときとファイルが変わったときに読み直します。無いとリロードでは証明書は替わらないので、差し替えたら再起動してください。
 
 ```bash
 sudo mkdir -p /etc/veil/ssl
@@ -408,6 +412,7 @@ sudo install -m 0640 -o root -g veil server.key /etc/veil/ssl/key.pem
 [tls]
 cert_path = "/etc/veil/ssl/cert.pem"
 key_path = "/etc/veil/ssl/key.pem"
+auto_reload = true
 ```
 
 #### 重要な設定項目
@@ -522,12 +527,16 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 #### 特権ポート (443/80) にバインドできない
 
 ```bash
-# 原因: CAP_NET_BIND_SERVICE がない
-# 解決 1: systemd で設定
+# 原因: CAP_NET_BIND_SERVICE がない（veil は権限降格の後でリスナーを bind し、root からの降格で
+#       ケイパビリティはすべて消える。HTTP/3 の UDP ポートも同じ）
+# 解決 1: systemd で非特権のユーザーとして起動する（drop_privileges_user は設定しない）
+#   User=veil
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
 
-# 解決 2: バイナリにケイパビリティを付与
+# 解決 2: バイナリにケイパビリティを付与し、非特権のユーザーで起動する
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
+
+# 解決 3: drop_privileges_user を設定しない、または 1024 以上のポートを使う
 ```
 
 ### 代替: bubblewrap との併用
@@ -561,7 +570,7 @@ ExecStart=/usr/bin/bwrap \
 
 ## パニックリカバリー
 
-Veilは TCP リスナーの接続ごとのタスクでパニックをキャッチし、高可用性を確保しています。
+Veilは TCP リスナーの接続ごとのタスクと L4 の UDP のセッションでパニックをキャッチし、高可用性を確保しています。
 
 ### 動作
 
@@ -574,7 +583,7 @@ Veilは TCP リスナーの接続ごとのタスクでパニックをキャッ�
 
 ### 実装
 
-- `std::panic::catch_unwind` を使用して各 TCP 接続の非同期タスク（HTTP/1.1・HTTP/2 の接続、L4 のセッション、メッシュの接続）をラップ
+- `std::panic::catch_unwind` を使用して各接続の非同期タスク（HTTP/1.1・HTTP/2 の接続、L4 の TCP 接続、L4 の UDP のセッションの上流からクライアントへのタスク、メッシュの接続）と、プロキシのキャッシュのバックグラウンドの再検証のタスク（`stale_while_revalidate`）をラップ
 - パニックはポーリングレベルでキャッチされ、エラーとしてログに記録
 - `ConnectionGuard` によりパニック時も接続カウンターが正しくデクリメント
 - ワーカースレッドは生存し続け、新しい接続を受け付けを継続
