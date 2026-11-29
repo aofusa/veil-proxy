@@ -482,8 +482,8 @@ reuseport_balancing = "cbpf"
 # "off"   = 固定しない（OS のスケジューラに任せる）【既定】。負荷ツール・上流・他のプロセスと
 #           CPU を分け合う配置では固定すると HTTP/2・HTTP/3 が遅くなり、同じ機械の複数の
 #           インスタンス（サイドカー等）は全部が先頭のコアに固定される
-# "cores" = ワーカー i をプロセスが使える i 番目の CPU に固定する（
-#           isolcpus で隔離したコア等、CPU を専有させる場合）
+# "cores" = ワーカー i をプロセスが使える i 番目の CPU に固定する
+#           （isolcpus で隔離したコア等、CPU を専有させる場合）
 # cpu_affinity = "off"
 
 # Huge Pages (Large OS Pages) の使用
@@ -722,7 +722,7 @@ watch = false
 # ==========================================
 [security]
 
-# 権限降格設定（Linux専用）
+# 権限降格設定（Unix 系の OS で有効。Windows では警告して無視される）
 # rootで起動した場合、リスナー作成後に指定ユーザー/グループへ降格
 # 
 # 注意: 特権ポート（1024未満）を使用する場合は、以下のいずれかが必要:
@@ -911,7 +911,7 @@ watch = false
 
 # 起動時に attach する jail 名（FreeBSD専用、root 前提）。
 # 未設定なら jail_attach は行わない。失敗時は明確なエラーで起動を中止する。
-# jail.conf / rc.d 連携のサンプルは packagingで提供予定。
+# jail.conf / rc.d 連携のサンプルは packaging/bsd/freebsd/ にある（packaging/scripts/build-bsd.sh の tar.gz に入る）。
 # jail_name = "veil-jail"
 
 # ============================================
@@ -946,7 +946,7 @@ watch = false
 # macOS ネイティブのプロセスサンドボックス（Linux の seccomp/Landlock、FreeBSD の
 # capsicum、OpenBSD の pledge/unveil 相当）。本キーは全 OS で受理されるが、macOS 以外
 # では警告ログのみで無視される。kTLS は非対応（macOS ビルドは常に simple_tls =
-# ユーザ空間 rustls、暗号プロバイダは ring）。
+# ユーザ空間 rustls、暗号プロバイダは aws_lc_rs）。
 #
 # enable_sandbox_macos = true にすると:
 #   - 設定から導出したパスを基に SBPL プロファイルを生成し、全リスナーの bind 完了後に
@@ -2531,8 +2531,8 @@ watch = false
 #   #     streaming/adaptive では適格なアップロードを受信しながらバックエンドへ
 #   #     chunked でストリーミングし、full ではアップロードを全バッファしてから転送する。
 #   # 注: HTTP/3 でも mode が適用される。streaming/adaptive では適格な Proxy リクエスト/
-#   #     レスポンスをアクターモデル（メインループ⇔バックエンドタスク）で双方向ストリーミング
-#   #     転送し、full では全バッファする（TLS バックエンドは当面バッファ経路）。
+#   #     レスポンス（平文・TLS の HTTP/1.1 と h2c の上流）をアクターモデル（メインループ⇔バックエンドタスク）で双方向ストリーミング
+#   #     転送し、full では全バッファする。
 #   mode = "adaptive"
 #   
 #   # 適応型モードの閾値（バイト）

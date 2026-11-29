@@ -10,7 +10,7 @@
 - **kTLS**: rustls + 独自実装のカーネル TLS モジュールによるカーネル TLS オフロード（Linux 5.15+ と FreeBSD。既定は無効。[プラットフォーム対応](platforms.md)と [TLS](tls.md) を参照）
 - **HTTP/2**: TLS ALPN ネゴシエーションによる HTTP/2 サポート（ストリーム多重化、HPACK 圧縮）
 - **H2Cサーバー**: TLSなしのHTTP/2 Cleartext (H2C) サーバーサポート（Prior Knowledgeモード、RFC 7540 Section 3.4）
-- **HTTP/3**: QUIC/UDP ベースの HTTP/3 サポート（quiche。輻輳制御とペーシングは `[http3]` で設定。Linux では GSO/GRO）。Linux io_uring バックエンドでは、受信は空のソケットで待つ `IORING_OP_RECVMSG` を 1 本だけにし、溜まったデータグラムは非ブロッキング（`MSG_DONTWAIT`）の RECVMSG 最大 `mmsg_batch_size` − 1 本で 1 回の `io_uring_enter` にまとめて掻き出します。送信は `IORING_OP_SENDMSG`（GSO 付き）を複数の SQE にまとめます。reactor ビルドと `VEIL_H3_MULTISHOT=0` のときは POLL + `recvmmsg`/`sendmmsg` を使います。[HTTP/3サポート](protocols.md#http3サポート) を参照。1-RTT 接続確立（0-RTT のデータは受け付けますが、要求の処理はハンドシェイクの完了後です）
+- **HTTP/3**: QUIC/UDP ベースの HTTP/3 サポート（quiche。輻輳制御は `[http3]` で設定。Linux では GSO/GRO）。Linux io_uring バックエンドでは、受信は空のソケットで待つ `IORING_OP_RECVMSG` を 1 本だけにし、溜まったデータグラムは非ブロッキング（`MSG_DONTWAIT`）の RECVMSG 最大 `mmsg_batch_size` − 1 本で 1 回の `io_uring_enter` にまとめて掻き出します。送信は `IORING_OP_SENDMSG`（GSO 付き）を複数の SQE にまとめます。Linux の `epoll` ビルドと `VEIL_H3_MULTISHOT=0` のときは POLL + `recvmmsg`/`sendmmsg` を使います。[HTTP/3サポート](protocols.md#http3サポート) を参照してください。1-RTT 接続確立（0-RTT のデータは受け付けますが、要求の処理はハンドシェイクの完了後です）
 - **高速アロケータ**: veil 専用の thread-per-core アロケータ **veil-alloc**（unix の `full`。ワーカーがアイドルになると空き領域を OS へ返す）、チューニングした mimalloc（既定 feature と Windows の `full-windows`）、システムアロケータ（macOS の `full-macos`）、チューニングした libc の jemalloc（FreeBSD）。[メモリアロケータ](performance.md#メモリアロケータ) を参照
 - **高速ルーティング**: Radix Tree (matchit) によるO(log n)パスマッチング
 

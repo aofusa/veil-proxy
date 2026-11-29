@@ -22,10 +22,11 @@ Server push is not implemented: veil never sends `PUSH_PROMISE` and advertises `
 - **Responses**: a response that is not compressed is forwarded to the client as DATA frames while the upstream body
   arrives (both `Content-Length` and `Transfer-Encoding: chunked`). Each DATA frame obeys the connection and stream
   flow-control windows, so a slow client slows the upstream down and memory does not grow with the payload size.
-- **Uploads**: for a `Proxy` route whose upstream speaks HTTP/1.1 (not h2c), with `buffering` other than `full`, no
-  Proxy-Wasm body filter and a non-gRPC request, veil opens the upstream connection as soon as the request HEADERS
-  arrive and forwards each DATA frame as a `Transfer-Encoding: chunked` chunk without buffering the body. The receive
-  window is replenished only as chunks are handed to the upstream, so a slow upstream throttles the client.
+- **Uploads**: for a `Proxy` route with `buffering` other than `full` (gRPC ignores `full`), no Proxy-Wasm module, and a
+  request that the proxy cache does not handle, veil opens the upstream connection as soon as the request HEADERS
+  arrive and forwards the body without buffering it: as `Transfer-Encoding: chunked` to an HTTP/1.1 upstream, or full
+  duplex on a stream of the multiplexed connection to an h2c upstream. gRPC to an HTTP/1.1 upstream is buffered. The
+  receive window is replenished only as data is handed to the upstream, so a slow upstream throttles the client.
   `max_request_body_size` is enforced during the transfer (413 and `RST_STREAM`). Other requests are buffered.
 - **Concurrency**: the requests on one connection are processed concurrently, so one slow upstream response does not
   stall the other streams of the connection.
@@ -316,7 +317,7 @@ alt_svc_enabled = true          # default: true; set false to suppress advertisi
 - HTTP/3 is UDP-based, so **kTLS cannot be used** (doesn't use TCP)
 - UDP port 443 must be opened in the firewall
 - On the Linux io_uring backend the UDP receive path can be switched with two environment variables (they are not config keys):
-  - `VEIL_H3_MULTISHOT=0` turns off the pipelined `IORING_OP_RECVMSG` receive and falls back to POLL + `recvmmsg`/`sendmmsg` (the reactor backends always use that path).
+  - `VEIL_H3_MULTISHOT=0` turns off the pipelined `IORING_OP_RECVMSG` receive and falls back to POLL + `recvmmsg`/`sendmmsg` (the Linux `epoll` build always uses that path). It also turns off the pipelined `IORING_OP_SENDMSG` send, and `VEIL_H3_BUFRING` has no effect while it is set.
   - `VEIL_H3_BUFRING=1` (**experimental**, off by default) receives with `IORING_RECV_MULTISHOT` backed by a registered provided buffer ring (`IORING_REGISTER_PBUF_RING`). It has not been verified on real hardware, because the kernels it was tried on rejected the ring registration with `EINVAL`. If registration or arming fails, veil falls back to the pipelined receive automatically.
 - When `[http3] enabled = true`, HTTP/1.1 and HTTP/2 responses advertise HTTP/3 via `Alt-Svc` (all options under `[http3]`: `alt_svc_enabled`, optional `alt_svc` / `alt_svc_ma_secs`)
 
@@ -357,7 +358,7 @@ enable_connect_protocol = true   # advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (R
   use `websocket_idle_timeout_secs` on the route instead. Each tunnel counts toward the connection's
   `max_concurrent_streams`.
 - `:protocol` values other than `websocket` are answered with 501 on `Proxy` routes, and routes that are not `Proxy`
-  (or a library handler) answer 400. A plain `CONNECT` without `:protocol` is still refused with 405.
+  (or a library handler) answer 400. A plain `CONNECT` without `:protocol` is refused with 405.
 - `:protocol` is accepted only on `CONNECT` and only when the setting is advertised; otherwise the stream (HTTP/2) or
   the request (HTTP/3) is rejected as malformed.
 

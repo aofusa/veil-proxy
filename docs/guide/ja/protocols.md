@@ -22,10 +22,11 @@ HTTP/2（RFC 7540）をTLS ALPNネゴシエーションによりサポートし�
 - **応答**: 圧縮しない応答は、上流の本文が届くのに合わせて DATA フレームでクライアントへ転送します（`Content-Length` も
   `Transfer-Encoding: chunked` も同じです）。DATA フレームは接続とストリームのフロー制御ウィンドウに従うので、遅いクライアントには
   上流の読み取りが追従して遅くなり、メモリは本文の大きさに比例して増えません。
-- **アップロード**: 上流が HTTP/1.1（h2c ではない）の `Proxy` ルートで、`buffering` が `full` 以外・Proxy-Wasm の本文フィルタ無し・
-  gRPC ではない要求は、要求の HEADERS が届いた時点で上流へ接続し、DATA フレームを 1 つずつ `Transfer-Encoding: chunked` の
-  チャンクとして、本文を溜めずに転送します。受信ウィンドウは、チャンクを上流へ渡した分だけ補充するので、遅い上流はクライアントを
-  絞ります。`max_request_body_size` は転送の途中でも検査します（413 と `RST_STREAM`）。それ以外の要求は溜めてから処理します。
+- **アップロード**: `Proxy` ルートで `buffering` が `full` 以外（gRPC は `full` を無視します）、Proxy-Wasm のモジュールが無く、
+  プロキシのキャッシュの対象でない要求は、HEADERS が届いた時点で上流へ接続し、本文を溜めずに転送します。HTTP/1.1 の上流へは
+  `Transfer-Encoding: chunked` で、h2c の上流へは多重化した接続のストリームで全二重に転送します。HTTP/1.1 の上流への gRPC は
+  溜めてから処理します。受信ウィンドウは、データを上流へ渡した分だけ補充するので、遅い上流はクライアントを絞ります。
+  `max_request_body_size` は転送の途中でも検査します（413 と `RST_STREAM`）。それ以外の要求は溜めてから処理します。
 - **並行処理**: 1 つの接続の要求は並行に処理するので、遅い上流の応答が 1 つあっても、同じ接続の他のストリームは止まりません。
 
 ### 有効化
@@ -301,7 +302,7 @@ alt_svc_enabled = true          # 既定: true。false で広告を抑制
 - HTTP/3はUDPベースのため、**kTLSは使用不可**です（TCPを使用しないため）
 - UDPポート443をファイアウォールで開放する必要があります
 - Linux の io_uring バックエンドでは、UDP の受信経路を 2 つの環境変数で切り替えられます（設定キーではありません）。
-  - `VEIL_H3_MULTISHOT=0`: パイプライン化した `IORING_OP_RECVMSG` の受信を無効にし、POLL + `recvmmsg`/`sendmmsg` へ落とします（reactor バックエンドは常にこの経路です）。
+  - `VEIL_H3_MULTISHOT=0`: パイプライン化した `IORING_OP_RECVMSG` の受信を無効にし、POLL + `recvmmsg`/`sendmmsg` へ落とします（Linux の `epoll` ビルドは常にこの経路です）。送信の `IORING_OP_SENDMSG` のパイプラインも止まり、このとき `VEIL_H3_BUFRING` は効きません。
   - `VEIL_H3_BUFRING=1`（**実験的**・既定は無効）: 登録済みの provided buffer ring（`IORING_REGISTER_PBUF_RING`）を使う `IORING_RECV_MULTISHOT` で受信します。試したカーネルが ring の登録を `EINVAL` で拒否したため、実機では検証できていません。登録・アームに失敗したときは自動でパイプライン受信へフォールバックします。
 - `[http3] enabled = true` のとき、HTTP/1.1・HTTP/2 応答に `Alt-Svc` で HTTP/3 を広告します（設定はすべて `[http3]`：`alt_svc_enabled`、任意で `alt_svc` / `alt_svc_ma_secs`）
 
