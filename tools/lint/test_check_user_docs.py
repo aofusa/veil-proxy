@@ -325,11 +325,14 @@ class PairTests(unittest.TestCase):
         self.assertIn("crates/veil-capi/README.ja.md", cu.JA_GLOBS)
         self.assertIn("crates/veil-capi-helpers/README.ja.md", cu.JA_GLOBS)
 
+    def test_top_readme_pair_is_compared(self):
+        self.assertIn(("README.md", "docs/readme/README.ja.md"), cu.EXTRA_PAIRS)
+
 
 class OnlyArgTests(unittest.TestCase):
     def test_out_of_range_only_is_an_argument_error(self):
         root = make({"README.md": "x\n"})
-        for bad in ("11", "0", "abc"):
+        for bad in ("11", "0", "abc", ",", " "):
             with self.assertRaises(SystemExit) as cm:
                 cu.main(["--root", str(root), "--only", bad])
             self.assertEqual(cm.exception.code, 2)

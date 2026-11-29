@@ -67,6 +67,7 @@ JA_GLOBS = [
 ]
 # 英語版と日本語版が同じ並びの見出しを持つ対（検査 10。docs/guide は名前で組むのでここには無い）。
 EXTRA_PAIRS = [
+    ("README.md", "docs/readme/README.ja.md"),
     ("crates/veil-capi/README.md", "crates/veil-capi/README.ja.md"),
     ("crates/veil-capi-helpers/README.md", "crates/veil-capi-helpers/README.ja.md"),
 ]
@@ -1015,6 +1016,8 @@ def main(argv=None) -> int:
             set(range(1, 11)) if a.report else set(STRICT))
     except ValueError:
         ap.error("--only takes comma-separated check numbers")
+    if not only:
+        ap.error("--only takes at least one check number")
     if only - set(range(1, 11)):
         ap.error("--only numbers must be between 1 and 10")
     res = run_checks(root, only - {9})

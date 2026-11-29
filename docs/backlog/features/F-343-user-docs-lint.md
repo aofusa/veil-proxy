@@ -27,7 +27,7 @@
      2. 相対リンクの先が **git の追跡下に**ある（`git ls-files` で見る。`docs/artifacts/` は手元にはあるが `.gitignore` で除かれ、
         GitHub に無いので、ファイルがあるかだけを見ると手元で通ってしまう）。ディレクトリへのリンク（例: `../../tools/perf/`。利用者向けの
         文書に 65 本）は、その下に追跡下のファイルがあれば在るとみなす。`http(s):`・`mailto:` は見ない（下の 7 を除く）。
-     3. `#アンカー` が、GitHub の見出しの規則（小文字にし、Unicode の L・M・N・Pc〈`_`〉と空白・`-` 以外を落とし、空白を `-` にする。
+     3. `#アンカー` が、GitHub の見出しの規則（小文字にし、Unicode の L・M・Nd・Nl・Pc〈`_`〉と空白・`-` 以外を落とし、空白を `-` にする。
         全角の `（）`・`「」`・`・` は落ち、`ー` は残る。同じ見出しの 2 つ目からは `-1`・`-2`。インラインのコードは中身を残す〈`<n>` は `n`〉）か
         `<a id="…">` で、先の文書にある。GitHub と合わせるための細かい規則（Gemini の ans-02 と Claude Code の検証）: 見出しの文字列は先に
         Markdown のインラインを展開する（`[文字](URL)` は文字だけ、強調の `*`・語の境界の `_` は外す。`tcp_proxy` の `_` は残す。今ある例:
@@ -52,7 +52,7 @@
         （コメントを外すと子の表に入って黙って無視される。Gemini の ans-03 の試走で B-505 の 3 か所〈`gso_gro_enabled`・`https-pool` の
         `health_check`・`[wasm.modules.configuration]`〉が出た）を報告する。
      7. リポジトリのどこか（`src/`・`deploy/`・`packaging/`・`tools/`・`crates/`・`docs/releases/` 等。記録の `docs/backlog/`・`docs/history/` は除く）にある
-        `https://github.com/aofusa/veil-proxy/(blob|tree)/main/…` の絶対 URL の先のファイル（git の追跡下）とアンカーがある（2026-11-27 に 65 個。`docs/guide` 47・`examples` 9・`packaging` 6・`docs/perf` 2・`LICENSE-MIT` 1。
+        `https://github.com/aofusa/veil-proxy/(blob|tree)/main/…` の絶対 URL の先のファイル（git の追跡下）とアンカーがある（2026-11-27 に 65 個〈`docs/guide` 47・`examples` 9・`packaging` 6・`docs/perf` 2・`LICENSE-MIT` 1〉、2026-11-28 の F-340・F-341 の後は 64 個〈`docs/guide` 46〉。
         すべて解決する。相対リンクの検査では見えず、F-339 の「外から指される見出し」をここで守る）。変数で組み立てた URL
         （`$REPO/blob/main/…`）は見ない（今それが指すアンカーは他の URL も指すので困らない）。
      8. （報告だけ）経緯の言い回しを出す。大文字と小文字を区別せず、段落（箇条書きは 1 項目、表は 1 行）を 1 行につないでから照合する
