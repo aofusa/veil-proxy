@@ -300,5 +300,5 @@ The reason is available from `veil_last_error()`.
 cargo test -p veil-capi-core
 cargo clippy -p veil-capi-core -p veil-capi --all-targets
 tests/api/library_e2e.sh c        # c-hello and c-features
-tests/api/library_e2e.sh c-kit    # libveil_kit and the exports of the core's newer FFI (clients, middleware, deferred responses)
+tests/api/library_e2e.sh c-kit    # libveil_kit and the C kit example (exports, headers, middleware, CORS, cookies, sessions, JWT, clients, deferred responses)
 ```

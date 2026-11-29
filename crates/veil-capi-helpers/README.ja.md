@@ -37,7 +37,7 @@ Cookie の署名と HS256 のトークンを Python の標準ライブラリだ�
 |------|------|
 | `veil_kit_free` で解放しない文字列（`veil_kit_cookie_get`・`veil_kit_session_get`・`veil_kit_form_get` など） | NUL 終端ではありません（長さを使います）。コールバックが戻るまで有効。 |
 | `veil_kit_free` で解放する文字列 | NUL 終端。呼び出し側のもの。 |
-| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | `_free` で解放します。設定に渡したもの（セッション・JWT のガード）は設定が自分の参照を持つので、`veil_run` の後に解放して構いません。 |
+| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | `_free` で解放してください。設定に渡したもの（セッション・JWT のガード）は設定が自分の参照を持つので、`veil_run` の後に解放して構いません。 |
 | ガード（`veil_kit_jwt_authenticate`・`veil_kit_require_scope`） | C のミドルウェアとして動きます。後に登録したものが先に動くので、同じ接頭辞では `require_scope` を先に登録してください。 |
 | `veil_kit_send_file` | ハンドラ用プールのルートだけ（`VEIL_ROUTE_INLINE` では `VEIL_ERR_STATE`）。 |
 | タスク（`veil_kit_every`・`veil_kit_cron`） | 予定は 1 個のワーカーが数え、C の関数はハンドラ用プールで呼びます。前の回が終わってから次を数え、停止が始まったら次を始めません。 |

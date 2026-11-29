@@ -776,7 +776,7 @@ tokio 自身のテスト（tokio 1.53.2 の `tokio/tests/*.rs`）をシムに対
 `task` の残りの失敗は、タスク API を通じて tokio のランタイム内部を確かめるもの（`Handle` をまたぐタスク ID、
 `JoinSet` が伝える panic、ランタイム外から動かす `LocalSet` など）が中心です。`io` の未達は `AsyncFd` の
 `Interest::ERROR`/`PRIORITY` の準備待ちと、ランタイムを drop した時点で待っていた Future の起床です。ファイルごとの結果は、
-スクリプトが `--out` で指定したファイル（省略時は既定のパス）に書き出します。
+スクリプトが `--out FILE` で指定したファイルに書き出します（省略すると、リポジトリの中の git の管理外のファイルに書きます）。
 
 実ライブラリは `tools/tokio-compat/ecosystem` で確認しています（Linux の io_uring と epoll、macOS・FreeBSD・OpenBSD・NetBSD の
 kqueue のリアクタ。[対応プラットフォーム](#対応プラットフォーム)）: hyper のサーバ（HTTP/1.1 + h2c）と
@@ -964,7 +964,7 @@ OpenAPI は REST の記述なので、呼び出し方ではなくメソッドと
 ## L4（TCP/UDP）ハンドラ
 
 `l4-handler` が必要です。`handler` キーを持つ `[[l4]]` リスナーは上流へ転送せず、TCP 接続（または UDP データグラム）を Rust 関数へ渡します。
-`handler` の無いリスナーは `splice(2)` による通常の転送経路のままです。[L4 プロキシ](l4-proxy.md#ネイティブハンドラ)も参照してください。
+`handler` の無いリスナーは `splice(2)` による通常の経路で転送します。[L4 プロキシ](l4-proxy.md#ネイティブハンドラ)も参照してください。
 
 ```rust
 #[veil::l4_handler(name = "tcp_echo", protocol = "tcp")]

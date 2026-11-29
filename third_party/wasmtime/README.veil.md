@@ -104,9 +104,10 @@ lint 名で allow すると、この lint を知らない古い rustc（BSD の 
 
 ## なぜこの vendoring が必要か（B-55）
 
-wasmtime 36 / 40 の `signals.rs` には（OpenBSD aarch64・NetBSD 向けの）上記 3 ターゲット向けの `ucontext` ベースのシグナルハンドラ
-実装が存在せず、`has_native_signals = true` のままビルドすると
-`compile_error!("unsupported platform")` になる。
+wasmtime 36 / 40 の `signals.rs` には、NetBSD（全アーキ）と OpenBSD aarch64 向けの `ucontext` ベースのシグナルハンドラ実装が
+存在しない。FreeBSD aarch64 向けは 36 にはあるが、40 では `store_handler_in_ucontext` に無い。`has_native_signals = true` のまま
+ビルドすると、これらのターゲット（40 では FreeBSD aarch64 も）は `compile_error!("unsupported platform")` になる。veil は上記
+3 ターゲットとも Pulley で動かす。
 
 `has_native_signals` は **wasmtime 自身の `build.rs`** が
 `CARGO_CFG_TARGET_OS` / `CARGO_CFG_TARGET_ARCH` から導出する cfg であり、

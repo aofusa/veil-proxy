@@ -25,8 +25,10 @@ Server push is not implemented: veil never sends `PUSH_PROMISE` and advertises `
 - **Uploads**: for a `Proxy` route with `buffering` other than `full` (gRPC ignores `full`), no Proxy-Wasm module, and a
   request that the proxy cache does not handle, veil opens the upstream connection as soon as the request HEADERS
   arrive and forwards the body without buffering it: as `Transfer-Encoding: chunked` to an HTTP/1.1 upstream, or full
-  duplex on a stream of the multiplexed connection to an h2c upstream. gRPC to an HTTP/1.1 upstream is buffered. The
-  receive window is replenished only as data is handed to the upstream, so a slow upstream throttles the client.
+  duplex on a stream of the multiplexed connection to an h2c upstream or an HTTPS upstream that negotiates HTTP/2.
+  gRPC is streamed only when every server of the upstream group speaks HTTP/2 (h2c, or HTTPS with `http2` other than
+  `"off"`); otherwise it is buffered. The receive window is replenished only as data is handed to the upstream, so a
+  slow upstream throttles the client.
   `max_request_body_size` is enforced during the transfer (413 and `RST_STREAM`). Other requests are buffered.
 - **Concurrency**: the requests on one connection are processed concurrently, so one slow upstream response does not
   stall the other streams of the connection.
@@ -203,15 +205,16 @@ Supports HTTP/3 (RFC 9114) based on QUIC/UDP. Uses Cloudflare's [quiche](https:/
 ### Streaming and Upstream Connections
 
 - **Streaming**: a request streams in both directions when the route is a `Proxy` whose upstream is HTTP/1.1 (plain or
-  TLS) or h2c, `buffering` is not `full` (gRPC ignores `full`), no Proxy-Wasm module applies and the request passes the
-  security checks. A slow client pauses the upstream read and a slow upstream pauses the request body, so memory does
-  not grow with the payload size. A response that is eligible for compression is buffered and then compressed.
-- **h2c upstreams** (HTTP/2 and HTTP/3 front ends): the request opens a stream on the multiplexed upstream connection
-  and is relayed full duplex, so client-streaming and bidirectional gRPC work. gRPC trailers become HTTP/3 or HTTP/2
-  trailers, and a trailers-only response stays a single HEADERS frame.
-- **Buffered requests**: static files, metrics, gRPC to an HTTP/1.1 upstream, routes with a Proxy-Wasm module and
-  `buffering = "full"` are buffered. They never block the connections of the worker, so a slow upstream, file read or
-  Wasm call affects only its own request.
+  TLS), h2c, or HTTPS that negotiates HTTP/2, `buffering` is not `full` (gRPC ignores `full`), no Proxy-Wasm module
+  applies and the request passes the security checks. A slow client pauses the upstream read and a slow upstream pauses
+  the request body, so memory does not grow with the payload size. A response that is eligible for compression is
+  buffered and then compressed.
+- **HTTP/2 upstreams** (h2c, or HTTPS that negotiates HTTP/2; HTTP/2 and HTTP/3 front ends): the request opens a stream
+  on the multiplexed upstream connection and is relayed full duplex, so client-streaming and bidirectional gRPC work.
+  gRPC trailers become HTTP/3 or HTTP/2 trailers, and a trailers-only response stays a single HEADERS frame.
+- **Buffered requests**: static files, metrics, gRPC unless every server of the upstream group speaks HTTP/2 (h2c, or
+  HTTPS with `http2` other than `"off"`), routes with a Proxy-Wasm module and `buffering = "full"` are buffered. They
+  never block the connections of the worker, so a slow upstream, file read or Wasm call affects only its own request.
 - **Upstream keep-alive**: HTTP/1.1 upstream connections from HTTP/3 workers (plain and TLS, streaming and buffered)
   are pooled per worker. `[security] max_idle_connections_per_host` and `idle_connection_timeout_secs` apply, and an
   idle connection is checked for liveness before it is reused, as for HTTP/1.1 and HTTP/2.

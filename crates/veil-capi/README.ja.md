@@ -75,12 +75,12 @@ veil_run(cfg);                                      /* 停止までブロック�
 
 | 対象 | 規則 |
 |------|------|
-| `veil_config_t *` | `veil_config_new` / `veil_config_from_file` で得て、`veil_run` に渡す（**消費されます**）か `veil_config_free` で解放します。両方はしません。 |
+| `veil_config_t *` | `veil_config_new` / `veil_config_from_file` で得て、`veil_run` に渡す（**消費されます**）か `veil_config_free` で解放してください。両方はしないでください。 |
 | `veil_request_t` / `veil_response_t` | コールバックの引数としてのみ有効。保持・別スレッドへ渡してはいけません。 |
 | リクエストアクセサの戻り値 | **NUL 終端ではありません**。長さは `size_t *len`。コールバックから戻るまで有効です。見つからなければ `NULL` と長さ 0 を返します。コピーが必要なら自分で行ってください。 |
 | `veil_response_set_*` の引数 | ライブラリがコピーします（呼び出し後に解放して構いません）。ヘッダ名・値の CR/LF 等は拒否します（`VEIL_ERR_INVALID_ARG`）。 |
 | `user_data` | ライブラリは解釈せずそのまま返します。**サーバ稼働中ずっと有効で、複数スレッドから同時に使っても安全**であることを呼び出し側が保証してください。 |
-| `veil_last_error()` | スレッドローカルです。次のエラーまで有効です。解放しません。 |
+| `veil_last_error()` | スレッドローカルです。次のエラーまで有効です。解放しないでください。 |
 
 ## ストリーミング・gRPC・L4
 
@@ -258,13 +258,13 @@ C のミドルウェアはハンドラと同じ呼び出しの中でハンドラ
 
 | 対象 | 規則 |
 |------|------|
-| `veil_stream_t *` | `veil_stream_close` で必ず閉じます（閉じるまで応答は終わりません）。コールバックの後も別スレッドで使えます。 |
+| `veil_stream_t *` | `veil_stream_close` で必ず閉じてください（閉じるまで応答は終わりません）。コールバックの後も別スレッドで使えます。 |
 | `veil_grpc_call_t *` / `veil_l4_conn_t *` / `veil_l4_reply_t *` | コールバックの中でだけ有効です。 |
 | `veil_ws_t *` | `on_open` から `on_close` が戻るまで有効です（その間はどのスレッドからでも `veil_ws_send`・`veil_ws_close` を呼べます）。 |
 | `veil_part_t` の中身・`fd` | コールバックの中でだけ有効です（`fd` は veil が閉じます。残すなら dup してください）。 |
 | `VEIL_ROUTE_INLINE` のルート | ストリーミング・本文の読み取り・遅延応答・待つ形の外向きの呼び出しは使えません（`VEIL_ERR_STATE` / `NULL`）。 |
-| `veil_deferred_t *` | `veil_deferred_complete` か `veil_deferred_free`（500 を返します）で 1 回だけ手放します。どのスレッドからでも構いません。 |
-| `veil_client_response_t *` / `veil_grpc_client_call_t *` | 受け取った側が `_free` で解放します（非同期の `done` に渡されたものも）。 |
+| `veil_deferred_t *` | `veil_deferred_complete` か `veil_deferred_free`（500 を返します）で 1 回だけ手放してください。どのスレッドからでも構いません。 |
+| `veil_client_response_t *` / `veil_grpc_client_call_t *` | 受け取った側が `_free` で解放してください（非同期の `done` に渡されたものも）。 |
 
 ## エラーコード
 
@@ -290,5 +290,5 @@ C のミドルウェアはハンドラと同じ呼び出しの中でハンドラ
 cargo test -p veil-capi-core
 cargo clippy -p veil-capi-core -p veil-capi --all-targets
 tests/api/library_e2e.sh c        # c-hello・c-features
-tests/api/library_e2e.sh c-kit    # libveil_kit とコアに足した関数（クライアント・ミドルウェア・遅延応答など）の書き出し
+tests/api/library_e2e.sh c-kit    # libveil_kit と C の kit の例（書き出し・ヘッダ・ミドルウェア・CORS・Cookie・セッション・JWT・クライアント・遅延応答など）
 ```

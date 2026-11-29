@@ -76,7 +76,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `return 301 https://$host$request_uri;` | `type = "Redirect"`、`redirect_url = "https://$host$request_uri"` | = |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `path = "/old/*"` で `type = "Redirect"`、`redirect_url = "/new"`、`preserve_path = true` | ≈ 接頭辞の書き換えだけ |
 | `rewrite ... last;`（内部） | — | — 内部の書き換えはありません。Proxy・File の接頭辞の除去でよくある場合は足ります。 |
-| `open_file_cache` | `[performance] open_file_cache_*`（全体）と `[static_file_cache]`（ルートごとは `[route.open_file_cache]`・`[route.static_file_cache]`） | = （[performance.md](performance.md)） |
+| `open_file_cache` | `[performance] open_file_cache_*` と `[static_file_cache]`（全体）。ルートごとは `[route.open_file_cache]`・`[route.static_file_cache]` | = （[performance.md](performance.md)） |
 | `sendfile on;` | `type = "File"` の既定（`mode = "sendfile"`） | = |
 | `error_page 404 /404.html;` | — | — 無い |
 

@@ -606,9 +606,13 @@ git tag v0.9.0      && git push origin v0.9.0        # 本番の draft を作る
 ```
 
 - 版の正本は、ルートの `Cargo.toml` の `[workspace.package] version` の 1 か所。`crates/*` は `version.workspace = true` で、
-  Python の wheel は `pyproject.toml` の `dynamic = ["version"]` で、それを引き継ぐ。`bump-version.sh` は、`veil-macros` への依存の版と、
-  ワークスペースとその外（`examples/api/*`・`tools/*`）の `Cargo.lock`、文書の中で今の版を例として書いた箇所も直す。同じ版で 2 回実行しても何も変わらない。
-  計測の基準として書いた版（`docs/perf/`・`docs/guide/performance.md`・`tools/perf/`）は書き換えない。
+  veil-api の wheel は `crates/veil-python/pyproject.toml` の `dynamic = ["version"]`（maturin が `crates/veil-python` の版を読む）で、
+  それを引き継ぐ。`bump-version.sh` はそこを書き換え、版を書き写した次の場所も揃える（同じ版で 2 回実行しても何も変わらない）:
+  `veil-macros` への依存の版と `crates/veil-kit` の veil への依存の版、`crates/veil-python-kit/pyproject.toml`（veil-api-kit。
+  `dynamic` ではなく版を書く）の版と veil-api への依存の版と `crates/veil-python-kit/src/veil_kit/__init__.py` の `__version__`、ワークスペースの `Cargo.lock` とワークスペースの外の `Cargo.lock`
+  （`examples/api/*`・`tools/api-bench/*`・`tools/tokio-compat/*`・`tests/*`・`tests/api/*`・`crates/veil-tokio/tokio-shim`）の veil 系の版、
+  文書の中で今の版を例として書いた箇所、導入例の依存の版（`package = "veil-proxy…", version = "X.Y"`）、Helm の chart の
+  `version`・`appVersion`。計測の基準として書いた版（`docs/perf/`・`docs/guide/performance.md`・`tools/perf/`）は書き換えない。
 - プレリリースのタグ（`-` を含む）は、`-` より前（`v0.9.0-rc.1` なら `0.9.0`）を `Cargo.toml` の版と比べる。成果物の版は
   `0.9.0`。イメージは版のタグだけ、crates は検証だけ、PyPI は TestPyPI、GitHub Release は draft の pre-release。
 - 版のタグのイメージは上書きしない（同じタグがあれば失敗する）。crates は既にある版を飛ばす。

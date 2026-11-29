@@ -77,7 +77,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `return 301 https://$host$request_uri;` | `type = "Redirect"`, `redirect_url = "https://$host$request_uri"` | = |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `type = "Redirect"`, `redirect_url = "/new"`, `preserve_path = true` on `path = "/old/*"` | ≈ prefix rewrites only |
 | `rewrite ... last;` (internal) | — | — no internal rewrite; the prefix removal of Proxy/File covers the common cases |
-| `open_file_cache` | `[performance] open_file_cache_*` (global), and `[static_file_cache]` (per route: `[route.open_file_cache]` / `[route.static_file_cache]`) | = ([performance.md](performance.md)) |
+| `open_file_cache` | `[performance] open_file_cache_*` and `[static_file_cache]` (global); per route `[route.open_file_cache]` / `[route.static_file_cache]` | = ([performance.md](performance.md)) |
 | `sendfile on;` | default for `type = "File"` (`mode = "sendfile"`) | = |
 | `error_page 404 /404.html;` | — | — not available |
 

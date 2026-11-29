@@ -363,13 +363,14 @@ kTLS 有効/無効での比較:
 
 ```bash
 # 既定のビルドに kTLS が入っているので、2 回とも同じバイナリを使う
-# 1. kTLS無効（rustls使用）: [tls] ktls_enabled = false（既定。examples/config.toml は true）
+# 1. kTLS無効（rustls使用）: examples/config.toml を ./config.toml に写し、[tls] の ktls_enabled = false にする
+#    （既定は false だが、examples/config.toml は true にしている）
 cargo build --release
-./veil -c ./examples/config.toml &
+./target/release/veil -c ./config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 
 # 2. kTLS有効（rustls + 独自kTLSモジュール使用）:
-#    veil を止め、config.toml の [tls] で ktls_enabled = true にして同じバイナリを起動し直す
-./veil -c ./examples/config.toml &
+#    veil を止め、./config.toml の [tls] で ktls_enabled = true にして同じバイナリを起動し直す
+./target/release/veil -c ./config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 ```

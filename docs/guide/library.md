@@ -819,7 +819,8 @@ stealing, io_uring fs) are excluded; the script lists them.
 Most of the remaining `task` failures check tokio's runtime internals through the task API (task IDs across
 `Handle`s, panics propagated by `JoinSet`, `LocalSet` driven from outside a runtime). The `io` misses are
 `AsyncFd` readiness for `Interest::ERROR`/`PRIORITY` and wake-ups of futures that were pending when the runtime was
-dropped. The script writes a per-file summary to the file given with `--out` (a default path is used when it is omitted).
+dropped. The script writes a per-file summary to the file given with `--out FILE` (without it, to a git-ignored file
+inside the repository).
 
 Real libraries checked by `tools/tokio-compat/ecosystem` (Linux io_uring and epoll, and the kqueue reactor on macOS,
 FreeBSD, OpenBSD and NetBSD; see [Platforms](#platforms)): hyper server (HTTP/1.1 + h2c) and
@@ -1483,10 +1484,10 @@ FastAPI 0.162 / uvicorn 0.54 with uvloop and httptools, pydantic 2.14. Raw data:
 uvicorn's workers are processes, veil runs one process. veil serves **7–11× the requests of FastAPI with 2 workers**
 (15–24× of one worker) with about a tenth of the CPU per request and about a quarter of the memory, because HTTP
 parsing, routing and the response are done in Rust and only the handler body runs in Python (the request object is
-created in Rust and only the attributes the handler reads become Python objects). It also keeps a Python thread state per thread that calls Python instead of creating it for every
-request, the handler threads of `offload=True` take turns (one runs requests back to back while it holds the
-GIL, one more waits for it and the rest sleep, instead of all of them competing for the GIL), and completions
-reach each network worker through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
+created in Rust and only the attributes the handler reads become Python objects). Each thread that calls Python keeps
+its Python thread state instead of creating one for every request. The handler threads of `offload=True` take turns:
+one runs requests back to back while it holds the GIL, one more waits for it and the rest sleep, instead of all of
+them competing for the GIL. Completions reach each network worker through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
 cores; `offload=True` keeps the event loop free of the GIL at the cost of a handoff to the handler threads.
 
 ## Platforms

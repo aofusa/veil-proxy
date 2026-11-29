@@ -373,13 +373,14 @@ Comparison with kTLS enabled/disabled:
 
 ```bash
 # The default build includes kTLS; the same binary is used for both runs.
-# 1. kTLS disabled (using rustls): [tls] ktls_enabled = false (the default; examples/config.toml sets it to true)
+# 1. kTLS disabled (using rustls): copy examples/config.toml to ./config.toml and set
+#    [tls] ktls_enabled = false in it (false is the default, but examples/config.toml sets it to true)
 cargo build --release
-./veil -c ./examples/config.toml &
+./target/release/veil -c ./config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 
 # 2. kTLS enabled (using rustls + custom kTLS module):
-#    stop veil, set [tls] ktls_enabled = true in config.toml, and start the same binary again
-./veil -c ./examples/config.toml &
+#    stop veil, set [tls] ktls_enabled = true in ./config.toml, and start the same binary again
+./target/release/veil -c ./config.toml &
 wrk -t4 -c100 -d30s https://localhost/
 ```
