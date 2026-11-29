@@ -532,12 +532,13 @@ listen_cleartext = "0.0.0.0:80"  # redirects to HTTPS (the default behavior)
 
 ### Notes
 
-- Using privileged port (80) requires one of the following:
-  1. Start as root (recommend using with privilege dropping)
-  2. Grant `CAP_NET_BIND_SERVICE` capability
+- On Linux, the privileged port 80 needs one of the following, because veil binds its listeners after it has dropped
+  privileges and the drop from root clears all capabilities (see [Privilege Dropping](security.md#3-privilege-dropping)):
+  1. Start veil as an unprivileged user that has the `CAP_NET_BIND_SERVICE` capability, without `drop_privileges_user`
+  2. Start veil as root without `drop_privileges_user`
 
 ```bash
-# To grant capability
+# To grant the capability (then start veil as an unprivileged user)
 sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil
 ```
 

@@ -68,7 +68,11 @@ LimitCORE=0
 # ケイパビリティ設定
 # ============================================
 # 起動時: CAP_SYS_ADMIN（sandbox）+ CAP_SETUID/CAP_SETGID（drop_privileges）が必要
-# 権限降格後: config.toml の sandbox_keep_capabilities で CAP_NET_BIND_SERVICE のみ保持
+# root から drop_privileges_user へ降格するとケイパビリティは全部消え、veil は降格の後でリスナーを bind する。
+# そのため同梱の設定（drop_privileges_user = "veil"）で使えるのは 1024 以上のポート（降格の前に bind する ACME の
+# HTTP-01 のリスナー〈既定 80 番〉を除く）。1024 未満の扱いはガイドの
+# security.md（Privilege Dropping）を参照（User= の非特権のユーザーで起動するなら、下の 2 行を
+# CAP_NET_BIND_SERVICE だけにする）
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
 

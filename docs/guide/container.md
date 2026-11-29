@@ -118,10 +118,11 @@ add its PEM file, e.g. `ca = ["builtin", "/etc/veil/internal-ca.pem"]`
 - **Reload** the configuration and certificates without dropping connections:
   `docker kill -s HUP <container>` ([Running](running.md)).
 - **Stop** gracefully with `docker stop` (SIGTERM).
-- **Privileges**: veil starts as root, binds its listeners and then drops to the `nonroot` user
-  (uid/gid 65532). It installs its own seccomp filter and Landlock rules. Mounted files must be readable
-  by uid 65532. Directories outside the built-in Landlock list must be added to
-  `[security] landlock_read_paths` ([Security](security.md)).
+- **Privileges**: veil starts as root, drops to the `nonroot` user (uid/gid 65532) and then binds its
+  listeners. Ports below 1024 (such as 443 in the TLS example above) still work, because Docker lets any user bind
+  them in the container's own network namespace (`net.ipv4.ip_unprivileged_port_start=0`); with `--network host`,
+  use ports of 1024 and above. It installs its own seccomp filter and Landlock rules. Mounted files must be readable by uid 65532. Directories outside the built-in Landlock
+  list must be added to `[security] landlock_read_paths` ([Security](security.md)).
 - **Read-only root filesystem** works. Give `/var/cache/veil` and `/var/tmp/veil` a `tmpfs` if you use the
   cache or request buffering.
 - **Logs**: the application log and the access log go to standard output, errors to standard error

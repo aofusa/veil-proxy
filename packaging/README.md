@@ -698,8 +698,11 @@ TLS の証明書は作らない（既定の設定は `127.0.0.1:8080` の平文�
 - **SystemCallFilter なし** — `config.toml` の seccomp / Landlock と競合するため
 - **MemoryDenyWriteExecute なし** — `full` ビルドの WASM 実行に必要
 - **LogsDirectory / CacheDirectory** — `/var/log/veil`, `/var/cache/veil`
-- **ReadOnlyPaths=/var/etc/veil** — 設定・証明書は読み取り専用
-- **AmbientCapabilities=CAP_NET_BIND_SERVICE** — 特権ポート（80/443）を `veil` ユーザーでバインド
+- **ReadOnlyPaths=/etc/veil**（0.8.x 以前の `/var/etc/veil` もあれば） — 設定・証明書は読み取り専用
+- **User= なし（root で起動）・CapabilityBoundingSet / AmbientCapabilities** — 起動時の sandbox（`CAP_SYS_ADMIN`）と
+  `drop_privileges`（`CAP_SETUID`・`CAP_SETGID`）のため。root から降格するとケイパビリティは全部消え、veil は降格の後で
+  リスナーを bind するので、同梱の設定（`drop_privileges_user = "veil"`）で使えるのは 1024 以上のポート（降格の前に bind する
+  ACME の HTTP-01 のリスナーを除く。1024 未満は [docs/guide/security.md](../docs/guide/security.md) の Privilege Dropping）
 
 ## トラブルシューティング
 

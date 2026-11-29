@@ -1,5 +1,5 @@
-# rc.d starts veil as root; it binds its listeners, then drops to the www user and enters capability mode
-# (capsicum).
+# rc.d starts veil as root; it drops to the www user, binds its listeners (so use ports of 1024 and above; only
+# the ACME HTTP-01 listener is bound before the drop), then enters capability mode (capsicum).
 allow_security_failures = false
 drop_privileges_user = "www"
 drop_privileges_group = "www"

@@ -148,7 +148,7 @@ listen = "0.0.0.0:443"</code></pre>
   <ul>
     <li>The container image works under Docker's default seccomp profile and Kubernetes <code>RuntimeDefault</code>
       (it uses the epoll backend, not io_uring).</li>
-    <li>In the container, veil starts as root, binds its listeners, then drops to the <code>nonroot</code> user, with its own
+    <li>In the container, veil starts as root, drops to the <code>nonroot</code> user, then binds its listeners, with its own
       seccomp filter and Landlock. Paths you mount must be readable by uid/gid 65532. Paths outside the
       default Landlock list need to be added to <code>[security] landlock_read_paths</code>.</li>
     <li>Reload the configuration without downtime: <code>docker kill -s HUP &lt;container&gt;</code>.</li>

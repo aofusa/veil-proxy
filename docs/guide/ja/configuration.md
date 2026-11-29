@@ -522,12 +522,13 @@ listen_cleartext = "0.0.0.0:80"  # HTTPS へリダイレクト（既定の動作
 
 ### 注意事項
 
-- 特権ポート（80番）を使用するため、以下のいずれかが必要です：
-  1. rootで起動（権限降格機能と併用を推奨）
-  2. `CAP_NET_BIND_SERVICE`ケイパビリティを付与
+- Linux で特権ポート（80 番）を使うには、次のどちらかが必要です。veil は権限降格の後でリスナーを bind し、root からの降格では
+  ケイパビリティがすべて消えるためです（[権限降格](security.md#3-権限降格-privilege-dropping)）。
+  1. `CAP_NET_BIND_SERVICE` ケイパビリティを持たせた非特権のユーザーで起動します（`drop_privileges_user` は設定しません）
+  2. root で起動します（`drop_privileges_user` は設定しません）
 
 ```bash
-# ケイパビリティを付与する場合
+# ケイパビリティを付与する場合（その後、非特権のユーザーで起動する）
 sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil
 ```
 

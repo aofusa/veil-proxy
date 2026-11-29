@@ -723,12 +723,15 @@ watch = false
 [security]
 
 # 権限降格設定（Unix 系の OS で有効。Windows では警告して無視される）
-# rootで起動した場合、リスナー作成後に指定ユーザー/グループへ降格
+# rootで起動した場合、指定ユーザー/グループへ降格してからリスナーを作る（root からの降格でケイパビリティは
+# すべて消える。降格の前に作るのは ACME の HTTP-01 のリスナーだけ）
 # 
-# 注意: 特権ポート（1024未満）を使用する場合は、以下のいずれかが必要:
-#   1. CAP_NET_BIND_SERVICEケイパビリティを付与:
+# 注意: Linux で特権ポート（1024未満）を使用する場合は、以下のいずれかが必要（docs/guide/security.md の権限降格）:
+#   1. CAP_NET_BIND_SERVICE ケイパビリティを持たせた非特権のユーザーで起動する（drop_privileges_user は設定しない）:
 #      sudo setcap 'cap_net_bind_service=+ep' ./target/release/veil
-#   2. または非特権ポート（1024以上）を使用
+#   2. root のまま動かす（drop_privileges_user を設定しない）
+#   3. または非特権ポート（1024以上）を使用
+# Docker のコンテナの中（--network host を除く）は、どの利用者も 1024 未満を bind できる
 #
 # drop_privileges_user = "veil"
 # drop_privileges_group = "veil"
