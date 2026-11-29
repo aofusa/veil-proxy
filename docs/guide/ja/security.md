@@ -132,7 +132,9 @@ journalctl -f | grep -i seccomp
 
 #### 3. 権限降格 (Privilege Dropping)
 
-root で起動した後、非特権ユーザーへ降格します。veil はリスナー（TCP、Unix ドメインソケット、HTTP/3 の UDP ソケット）を降格の後で bind するので、降格先のユーザーがそれらを bind できる必要があります。
+root で起動した後、非特権ユーザーへ降格します。veil はリスナー（HTTP の TCP・Unix ドメインソケット・HTTP/3 の UDP ソケットと、
+`[[l4]]` の TCP・UDP）を降格の後で bind するので、降格先のユーザーがそれらを bind できる必要があります。降格の前に bind するのは
+ACME の HTTP-01 のチャレンジ用のリスナー（`[acme] challenge_listen`。既定は 80 番）だけです。
 
 ```toml
 [security]
@@ -149,11 +151,23 @@ drop_privileges_group = "veil"
 `operator` 等）は常に外します。外せないときや、降格の後も root に戻れるときは起動しません。権限降格の失敗は、
 `allow_security_failures` の設定に関係なく常に起動を中止します。
 
-root からの降格ではケイパビリティがすべて消えます。1024 未満のポート（TCP と、443 の HTTP/3 の UDP）には、
-`CAP_NET_BIND_SERVICE` を持たせた非特権のユーザーで veil を起動してください（バイナリへの
-`sudo setcap 'cap_net_bind_service=+ep'`、または systemd の `User=` と `AmbientCapabilities=CAP_NET_BIND_SERVICE`。
-このとき `drop_privileges_user` は要りません）。`drop_privileges_user` を設定しない、または非特権ポートを使う方法もあります。BSD には `CAP_NET_BIND_SERVICE` が無いので、
-`drop_privileges_user` を設定しないか、非特権ポートを使うか、OS の予約ポートの設定（FreeBSD の `mac_portacl(4)` など）を使ってください。
+root からの降格ではケイパビリティがすべて消えます。1024 未満のポート（TCP と、HTTP/3・`[[l4]]` の UDP）を使うには、Linux では
+次のどれかにしてください。
+
+- `CAP_NET_BIND_SERVICE` を持たせた非特権のユーザーで veil を起動し、`drop_privileges_user` は設定しません（バイナリへの
+  `sudo setcap 'cap_net_bind_service=+ep'`、または systemd の `User=` と `AmbientCapabilities=CAP_NET_BIND_SERVICE`）。
+  systemd では `CapabilityBoundingSet=` と `AmbientCapabilities=` を `CAP_NET_BIND_SERVICE` だけにします。同梱の unit は root で
+  起動するために `CAP_SYS_ADMIN`・`CAP_SETUID`・`CAP_SETGID` を渡すので、root で起動しない veil はそれらを持ったままになります。
+  この方法でも seccomp と Landlock は使えますが、`enable_sandbox` は使えません（`CAP_SYS_ADMIN` が要ります）。
+- veil を root のまま動かします（`drop_privileges_user` を設定しません）。`enable_sandbox` を使うときは、`sandbox_keep_capabilities` を
+  指定するならそこに `CAP_NET_BIND_SERVICE` を入れ、`sandbox_drop_capabilities` には入れないでください。
+- 1024 以上のポートを使います。
+
+コンテナの中では、多くの場合これは要りません。Docker はコンテナのネットワークの名前空間に `net.ipv4.ip_unprivileged_port_start=0` を
+設定する（`--network host` を除く）ので、そこではどの利用者も 1024 未満のポートを bind できます。
+
+BSD には `CAP_NET_BIND_SERVICE` が無いので、`drop_privileges_user` を設定しないか、1024 以上のポートを使うか、OS の予約ポートの
+設定（FreeBSD の `mac_portacl(4)` など）を使ってください。
 
 #### 4. macOS の Seatbelt（`sandbox_init`）
 
@@ -201,8 +215,10 @@ enable_sandbox_macos = true
 | `sandbox_hostname` | サンドボックス内のホスト名 | `"veil-sandbox"` |
 | `sandbox_no_new_privs` | `PR_SET_NO_NEW_PRIVS` を設定 | `true` |
 
-既定の `sandbox_ro_bind_mounts` にある名前解決のファイルは、上流のホスト名の解決に要ります。`sandbox_ro_bind_mounts` を
-指定すると一覧は既定を置き換えるので、それらと静的ルート・設定のディレクトリを自分で含めてください。
+サンドボックスはルートディレクトリを変えません。`sandbox_ro_bind_mounts` の各エントリ（`パス` か `source:dest`）は、行き先に
+読み取り専用で bind マウントします（既定のエントリはどれも同じパスなので、その場で読み取り専用にマウントし直します）。載せない
+パスはホストのままです。マウントするのは `sandbox_unshare_mount = true`（既定）のときだけで、`false` では bind・tmpfs・`/proc`・`/dev` の
+どれもマウントしません。キーを指定すると既定の一覧を置き換えます。読み書きできるパスそのものを絞るには Landlock を使ってください。
 
 bind・tmpfs・`/proc`・`/dev` のマウントに失敗すると、`allow_security_failures = true` でない限り起動を止めます。ソースが無い
 bind（環境によっては `/lib64` など）は飛ばします。起動時のセキュリティの状態に失敗したマウントが出ます。`sandbox_mount_dev` は
@@ -253,7 +269,7 @@ enable_landlock = true
 |-----------|------|-----------|
 | `max_concurrent_connections` | 同時接続数の上限 | 0（無制限） |
 | `blocked_ips` | 最前線 IP/CIDR ブロックリスト。`accept` 直後（TLS ハンドシェイク・ハンドラ生成の前）にマッチした接続を切断し、既知の不正 IP への高コスト処理を回避します。全部のリスナーに掛かります（HTTP の TLS・平文、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（`l4-handler`）へのデータグラムごと）。CIDR は起動時に一度だけパースされ（accept ホットパスはゼロアロケーション判定）、SIGHUP でホットリロードできます。ルート単位の `denied_ips`（[ルーティング](routing.md#ip制限の評価順序)）より前段で評価されます。 | `[]` |
-| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送ります。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除きます。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`CONNECT`・`OPTIONS *` を除く）と `#`・UTF-8 でないバイトを含むものは（`"off"` を含むどのモードでも）400 を返します | `"base"` |
+| `path_normalization` | ルートの照合・`[route.security]` の検査の前の要求のパスの正規化。正規化したパスを上流へ送ります。`"base"`: 予約されていない文字の `%XX` を戻し、16 進 2 桁の続かない `%` を `%25` にし、`\` を `/` に、ドットのセグメントを除きます。`"merge_slashes"`: base + 連続する `/` を 1 つに。`"off"`: 生のパス。HTTP/1.1 では、絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないもの（`OPTIONS *` は除き、`CONNECT` は含みます）と `#`・UTF-8 でないバイトを含むものは（`"off"` を含むどのモードでも）400 を返します。HTTP/2・HTTP/3 は origin 形式（か `*`）の `:path` だけを受け、それ以外（`#`・UTF-8 でないバイトを含むものも）は、HTTP/2 はストリームのエラー（`PROTOCOL_ERROR` の `RST_STREAM`）で、HTTP/3 は `H3_MESSAGE_ERROR` で接続ごと閉じて断ります | `"base"` |
 | `escaped_slashes` | パスのエスケープされたスラッシュ（`%2F`・`%5C`）の扱いです。`"keep"`: エスケープしたまま送ります。ただし `path_normalization` が有効なとき、エスケープされたスラッシュがドットのセグメントを作るパス（`/public/..%2Fadmin`）は 400。`"reject"`: `%2F`・`%5C` を含むパスはすべて 400。`"unescape"`: `/` に戻してから正規化します | `"keep"` |
 
 ```toml
@@ -397,7 +413,8 @@ veil は root のまま、seccomp も Landlock も無しで動き続けます。
 
 作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
 置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
-読めるようにしてください。`auto_reload = true` のとき、veil は特権を落とした後で、SIGHUP のときとファイルが変わったときに読み直します。無いとリロードでは証明書は替わらないので、差し替えたら再起動してください。
+読めるようにしてください。`auto_reload = true` のとき（と ACME を有効にしたとき）、veil は特権を落とした後で、SIGHUP のときと
+ファイルが変わったときに読み直します。どちらも無いとリロードでは証明書は替わらないので、差し替えたら再起動してください。
 
 ```bash
 sudo mkdir -p /etc/veil/ssl
@@ -529,14 +546,17 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 ```bash
 # 原因: CAP_NET_BIND_SERVICE がない（veil は権限降格の後でリスナーを bind し、root からの降格で
 #       ケイパビリティはすべて消える。HTTP/3 の UDP ポートも同じ）
-# 解決 1: systemd で非特権のユーザーとして起動する（drop_privileges_user は設定しない）
+# 解決 1: systemd で非特権のユーザーとして起動する（drop_privileges_user は設定しない。同梱の unit の
+#   ケイパビリティの行を置き換える。enable_sandbox は CAP_SYS_ADMIN が要るのでこの方法では使えない）
 #   User=veil
+#   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 # 解決 2: バイナリにケイパビリティを付与し、非特権のユーザーで起動する
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
 
-# 解決 3: drop_privileges_user を設定しない、または 1024 以上のポートを使う
+# 解決 3: drop_privileges_user を設定しない（enable_sandbox で sandbox_keep_capabilities を指定するなら
+#        CAP_NET_BIND_SERVICE を入れる）、または 1024 以上のポートを使う
 ```
 
 ### 代替: bubblewrap との併用
@@ -583,7 +603,7 @@ Veilは TCP リスナーの接続ごとのタスクと L4 の UDP のセッシ�
 
 ### 実装
 
-- `std::panic::catch_unwind` を使用して各接続の非同期タスク（HTTP/1.1・HTTP/2 の接続、L4 の TCP 接続、L4 の UDP のセッションの上流からクライアントへのタスク、メッシュの接続）と、プロキシのキャッシュのバックグラウンドの再検証のタスク（`stale_while_revalidate`）をラップ
+- `std::panic::catch_unwind` を使用して各接続の非同期タスク（HTTP/1.1・HTTP/2 の接続、L4 の TCP 接続、L4 の UDP のセッションの上流からクライアントへのタスク、メッシュの接続）、ライブラリの L4 のハンドラ（`l4-handler`）のタスクと、プロキシのキャッシュのバックグラウンドの再検証のタスク（`stale_while_revalidate`）をラップ
 - パニックはポーリングレベルでキャッチされ、エラーとしてログに記録
 - `ConnectionGuard` によりパニック時も接続カウンターが正しくデクリメント
 - ワーカースレッドは生存し続け、新しい接続を受け付けを継続
@@ -606,8 +626,8 @@ Veilは TCP リスナーの接続ごとのタスクと L4 の UDP のセッシ�
 次の検査は、キーの名前があるものを除いて、設定なしで効きます。
 
 - HTTP/2・HTTP/3 のフィールドの名前は token、値は NUL・CR・LF を含まず空白で始まらず終わらないこと。`:method` は token、
-  `:path` は空白・制御文字を含まないこと（RFC 9113 §8.2.1・RFC 9114 §4.2）。違反はストリームのエラーなので、HTTP/1.1 の上流に
-  届きません。
+  `:path` は空白・制御文字を含まないこと（RFC 9113 §8.2.1・RFC 9114 §4.2）。違反は、HTTP/2 はストリームのエラーで断り、HTTP/3 は
+  `H3_MESSAGE_ERROR` で接続ごと閉じるので、HTTP/1.1 の上流に届きません。
 - `remove_request_headers`・`add_request_headers` は、すべてのクライアント・上流のプロトコルに効きます。
 - `[route.security] trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・
   `Forwarded` は上流へ送らず、`X-Forwarded-For` にはクライアントの IP を入れます（`forwarded_headers = "passthrough"` で
@@ -618,7 +638,8 @@ Veilは TCP リスナーの接続ごとのタスクと L4 の UDP のセッシ�
 - IP の許可・拒否リストは、IPv4 射影の IPv6 のアドレスを IPv4 として照合します。
 - 要求のパスは、ルートの照合・`[route.security]` の検査の前に正規化し、正規化したまま上流へ送ります
   （`[security] path_normalization`）。絶対形式の要求先は origin 形式に直し、それ以外の origin 形式でないものは 400 を返します。
-  `#`（フラグメント）を含む要求先・UTF-8 でないバイトを含む要求先も 400 です（HTTP/2・HTTP/3 はストリームのエラー）。
+  `#`（フラグメント）を含む要求先・UTF-8 でないバイトを含む要求先も 400 です（HTTP/2 はストリームのエラー、HTTP/3 は
+  `H3_MESSAGE_ERROR` で接続ごと閉じます）。
   フラグメントを捨てる上流は、ルートの照合・検査が見ていないパスを返すためです。
   エスケープされたスラッシュ（`%2F`・`%5C`）は既定でエスケープしたまま送りますが、それがドットのセグメントを作るパス
   （`/public/..%2Fadmin`）は 400 です。`[security] escaped_slashes = "reject"` はエスケープされたスラッシュをすべて断り、

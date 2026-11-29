@@ -134,7 +134,10 @@ journalctl -f | grep -i seccomp
 
 #### 3. Privilege Dropping
 
-After starting as root, drop to an unprivileged user. veil binds its listeners (TCP, Unix domain sockets and the UDP sockets of HTTP/3) after it has dropped privileges, so the dropped user must be able to bind them.
+After starting as root, drop to an unprivileged user. veil binds its listeners after it has dropped privileges (the HTTP
+listeners on TCP, Unix domain sockets and the UDP sockets of HTTP/3, and the `[[l4]]` TCP and UDP listeners), so the
+dropped user must be able to bind them. Only the ACME HTTP-01 challenge listener (`[acme] challenge_listen`, port 80 by
+default) is bound before the drop.
 
 ```toml
 [security]
@@ -151,12 +154,23 @@ Without `drop_privileges_group`, veil switches to the user's primary group. Supp
 `operator` and so on) are always cleared. veil does not start if it cannot clear them or if it could still switch
 back to root after the drop. A failed privilege drop always aborts startup, whatever `allow_security_failures` says.
 
-The privilege drop from root clears all capabilities. For ports below 1024 (TCP, and UDP for HTTP/3 on 443), start
-veil as an unprivileged user that has `CAP_NET_BIND_SERVICE` (`sudo setcap 'cap_net_bind_service=+ep'` on the binary,
-or `User=` with `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd; `drop_privileges_user` is not needed then),
-leave `drop_privileges_user` unset, or use unprivileged ports. The BSDs have no `CAP_NET_BIND_SERVICE`: leave
-`drop_privileges_user` unset, use unprivileged ports, or use the OS's own setting for reserved ports (for example
-`mac_portacl(4)` on FreeBSD).
+The privilege drop from root clears all capabilities. For ports below 1024 (TCP, and UDP for HTTP/3 and `[[l4]]`),
+choose one of these on Linux:
+
+- Start veil as an unprivileged user that has `CAP_NET_BIND_SERVICE`, without `drop_privileges_user`:
+  `sudo setcap 'cap_net_bind_service=+ep'` on the binary, or `User=` with `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+  in systemd. Set `CapabilityBoundingSet=` and `AmbientCapabilities=` to `CAP_NET_BIND_SERVICE` only: the bundled unit
+  grants `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` for a root start, and a veil that does not start as root keeps
+  them. seccomp and Landlock work this way; `enable_sandbox` does not (it needs `CAP_SYS_ADMIN`).
+- Keep veil running as root (leave `drop_privileges_user` unset). With `enable_sandbox`, a `sandbox_keep_capabilities`
+  list must include `CAP_NET_BIND_SERVICE`, and `sandbox_drop_capabilities` must not list it.
+- Use ports of 1024 and above.
+
+Inside a container this is often not needed: Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the container's
+own network namespace (not with `--network host`), so any user can bind ports below 1024 there.
+
+The BSDs have no `CAP_NET_BIND_SERVICE`: leave `drop_privileges_user` unset, use ports of 1024 and above, or use the
+OS's own setting for reserved ports (for example `mac_portacl(4)` on FreeBSD).
 
 #### 4. macOS Seatbelt (`sandbox_init`)
 
@@ -207,9 +221,11 @@ sandbox namespaces and mounts, the privilege drop, the sandbox lockdown (`PR_SET
 | `sandbox_hostname` | Hostname inside the sandbox | `"veil-sandbox"` |
 | `sandbox_no_new_privs` | Set `PR_SET_NO_NEW_PRIVS` | `true` |
 
-The sandbox does not change the root directory: each `sandbox_ro_bind_mounts` entry is remounted read-only in place,
-and paths that are not listed stay as they are on the host. Setting the key replaces the default list. To restrict
-which paths veil can read or write at all, use Landlock.
+The sandbox does not change the root directory: each `sandbox_ro_bind_mounts` entry (`path`, or `source:dest`) is
+bind-mounted read-only at its destination (the default entries use the same path, so they are remounted read-only in
+place), and paths that are not listed stay as they are on the host. The mounts are made only with
+`sandbox_unshare_mount = true` (the default); without it, no bind, tmpfs, `/proc` or `/dev` mount is made. Setting the key replaces the default list. To
+restrict which paths veil can read or write at all, use Landlock.
 
 A bind, tmpfs, `/proc` or `/dev` mount that fails stops start-up unless `allow_security_failures = true`; a bind mount
 whose source does not exist (such as `/lib64` on some systems) is skipped. The start-up security status lists the
@@ -261,7 +277,7 @@ Privilege drop failures abort startup whatever this option says.
 |--------|-------------|---------|
 | `max_concurrent_connections` | Maximum concurrent connections | 0 (unlimited) |
 | `blocked_ips` | Front-line IP/CIDR blocklist; matching connections are dropped right after `accept` (before the TLS handshake / handler spawn), avoiding expensive work for known-bad IPs. Applies to every listener: HTTP (TLS and cleartext), L4 TCP, the Initial packet of a new HTTP/3 connection (no Retry is sent), new L4 UDP sessions, and each datagram to a library UDP handler (`l4-handler`). CIDRs are parsed once at startup (zero-alloc check on the accept hot path) and hot-reloadable via SIGHUP. Evaluated earlier than per-route `denied_ips` ([Routing](routing.md#ip-restriction-evaluation-order)). | `[]` |
-| `path_normalization` | Request path normalization before routing and `[route.security]` checks; the normalized path is forwarded upstream. `"base"`: decode `%XX` of unreserved characters, re-encode a `%` not followed by two hex digits as `%25`, `\` → `/`, remove dot segments. `"merge_slashes"`: base + collapse repeated `/`. `"off"`: raw path. Absolute-form targets become origin-form; other non-origin targets (except `CONNECT`, `OPTIONS *`) and targets with `#` or non-UTF-8 bytes get 400 (in every mode, `"off"` included) | `"base"` |
+| `path_normalization` | Request path normalization before routing and `[route.security]` checks; the normalized path is forwarded upstream. `"base"`: decode `%XX` of unreserved characters, re-encode a `%` not followed by two hex digits as `%25`, `\` → `/`, remove dot segments. `"merge_slashes"`: base + collapse repeated `/`. `"off"`: raw path. HTTP/1.1: absolute-form targets become origin-form; other targets that are not origin-form (except `OPTIONS *`; `CONNECT` included) and targets with `#` or non-UTF-8 bytes get 400 in every mode, `"off"` included. HTTP/2 and HTTP/3 accept only an origin-form `:path` (or `*`); any other, including one with `#` or non-UTF-8 bytes, gets a stream error on HTTP/2 (`RST_STREAM` with `PROTOCOL_ERROR`) and closes the connection with `H3_MESSAGE_ERROR` on HTTP/3 | `"base"` |
 | `escaped_slashes` | Encoded slashes (`%2F`, `%5C`) in the path. `"keep"`: forwarded encoded, but a path where an encoded slash forms a dot segment (`/public/..%2Fadmin`) gets 400 while `path_normalization` is on. `"reject"`: every path with `%2F` / `%5C` gets 400. `"unescape"`: decoded to `/` before normalization | `"keep"` |
 
 ```toml
@@ -411,9 +427,9 @@ Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir 
 
 The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
 certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
-`landlock_read_paths` already let veil read, and make them readable by the `veil` group: with `auto_reload = true`, veil reads them again after it has dropped
-privileges (on SIGHUP and when the files change). Without it, a reload keeps the old certificate, so restart veil
-after replacing it:
+`landlock_read_paths` already let veil read, and make them readable by the `veil` group: with `auto_reload = true`
+(and whenever ACME is enabled), veil reads them again after it has dropped privileges (on SIGHUP and when the files
+change). Without either, a reload keeps the old certificate, so restart veil after replacing it:
 
 ```bash
 sudo mkdir -p /etc/veil/ssl
@@ -547,13 +563,16 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 # Cause: Missing CAP_NET_BIND_SERVICE (veil binds its listeners after the privilege drop,
 #        and the drop from root clears all capabilities; this applies to HTTP/3's UDP port too)
 # Solution 1: Start veil as an unprivileged user in systemd, without drop_privileges_user
+#   (replace the bundled unit's capability lines; enable_sandbox needs CAP_SYS_ADMIN and is not available this way)
 #   User=veil
+#   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 # Solution 2: Grant capability to binary and start it as an unprivileged user
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
 
-# Solution 3: Leave drop_privileges_user unset, or use ports of 1024 and above
+# Solution 3: Leave drop_privileges_user unset (with enable_sandbox, keep CAP_NET_BIND_SERVICE in
+#             sandbox_keep_capabilities when you set it), or use ports of 1024 and above
 ```
 
 ### Alternative: Using with bubblewrap
@@ -600,7 +619,7 @@ When a panic occurs during request processing:
 
 ### Implementation
 
-- Uses `std::panic::catch_unwind` to wrap the async task of each connection (HTTP/1.1 and HTTP/2 connections, L4 TCP connections, the upstream-to-client task of L4 UDP sessions and mesh connections), and the background revalidation task of the proxy cache (`stale_while_revalidate`)
+- Uses `std::panic::catch_unwind` to wrap the async task of each connection (HTTP/1.1 and HTTP/2 connections, L4 TCP connections, the upstream-to-client task of L4 UDP sessions and mesh connections), the tasks of the library's L4 handlers (`l4-handler`), and the background revalidation task of the proxy cache (`stale_while_revalidate`)
 - Panics are caught at the poll level and logged as errors
 - `ConnectionGuard` ensures the connection counter is correctly decremented even on panic
 - Worker threads remain alive and continue accepting new connections
@@ -624,7 +643,8 @@ veil enforces these checks on requests and protocols without any configuration, 
 
 - HTTP/2 and HTTP/3 field names must be tokens and values must not contain NUL, CR or LF or start/end with
   whitespace; `:method` must be a token and `:path` must not contain spaces or control characters (RFC 9113 §8.2.1,
-  RFC 9114 §4.2). Violations are stream errors, so they can never reach an HTTP/1.1 upstream.
+  RFC 9114 §4.2). HTTP/2 refuses a violation with a stream error and HTTP/3 closes the connection with
+  `H3_MESSAGE_ERROR`, so a violation can never reach an HTTP/1.1 upstream.
 - `remove_request_headers` / `add_request_headers` apply to every client and upstream protocol.
 - `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `Forwarded` from clients outside
   `[route.security] trusted_proxies` are not forwarded; `X-Forwarded-For` carries the client IP instead
@@ -636,7 +656,8 @@ veil enforces these checks on requests and protocols without any configuration, 
 - IP allow/deny lists match IPv4-mapped IPv6 addresses as IPv4.
 - Request paths are normalized before routing and `[route.security]` checks and forwarded normalized
   (`[security] path_normalization`); absolute-form targets become origin-form, other non-origin targets get 400.
-  Targets that contain `#` (a fragment) or bytes that are not UTF-8 get 400 (HTTP/2 and HTTP/3: a stream error),
+  Targets that contain `#` (a fragment) or bytes that are not UTF-8 get 400 (HTTP/2: a stream error; HTTP/3: the
+  connection is closed with `H3_MESSAGE_ERROR`),
   because backends that drop the fragment would serve a path the routes and checks did not see.
   Encoded slashes (`%2F`, `%5C`) stay encoded by default, but a path where one forms a dot segment
   (`/public/..%2Fadmin`) gets 400; `[security] escaped_slashes = "reject"` refuses every encoded slash and
