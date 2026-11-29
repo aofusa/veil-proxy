@@ -1,6 +1,6 @@
 # F-339: v0.12.0 の前に利用者向けの文書を見直す（親）
 
-**状態: 作業中（2026-11-27 起票、feat/v0120-docs-cleanup。同日に利用者が「決めること」を決めた〈下〉）**
+**状態: 完了（2026-11-29、feat/v0120-docs-cleanup。2026-11-27 起票、同日に利用者が「決めること」を決めた〈下〉。子の B-505・F-340〜F-343 も完了。見直しの中で起票した [B-506](../bugs/B-506-container-security-summary-misses-phases.md)・[B-507](../bugs/B-507-privileged-port-bind-after-privilege-drop.md)・[B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md) は未着手。下の「結果」）**
 
 ## 背景
 
@@ -145,6 +145,9 @@ Helm・Grafana のダッシュボード・crates の README・バイナリの文
 | `[http3] gso_gro_enabled` の既定が true になった | `examples/config.toml:1549` |
 | Python のハンドラで `threading.local` の値がハンドラのスレッドに残り、同じスレッドの後の要求から見える（v0.11 までは要求ごとに空だった）。要求ごとの状態は `contextvars` を使う | `library.md:1316-1317`、`ja/library.md:1247` |
 
+既知の問題として書くもの（v0.11.0 にもある）: root で起動して `drop_privileges_user` で降格する構成では、降格の後にリスナーを bind するので
+1024 未満のポートを開けない（[B-507](../bugs/B-507-privileged-port-bind-after-privilege-drop.md)。直すまでの方法は `security.md` の Privilege Dropping）。
+
 参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
 `git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約
 （`[performance] concentrate_connections`、既定 true。F-303）、QUIC のパケット番号を飛ばす頻度（`[http3] skip_packet_numbers`、既定
@@ -283,6 +286,24 @@ C: C-04・C-05・C-09〜C-15、D: C-16〜C-18 とリンク）、Gemini の独立
   足したもの（コードで確かめた）: `examples/config.toml` で子の表の見出しの後ろに親のキーがある所があと 2 つ（上流の `health_check` の後ろの
   TLS のキー・`[wasm.modules.configuration]` の後ろのモジュールのキー。B-505）、`tls.md` の `tls_insecure` の優先の食い違い（B-505）、
   `library.md` の「## Testing」を `testing.md` へ移す行（F-341 の 3）、検査 6・10 の細則（F-343）。
+
+## 結果（2026-11-29）
+
+- feat/v0120-docs-cleanup の bef0fe85（起票）から完了の印のコミットまで。B-505 → F-343（報告だけ）→ F-341 → F-340・F-342（ファイルの対ごとに
+  内容と文体を別のコミット）→ F-343（厳しいモード）→ レビューの指摘、の順に進めた。
+- 確かめたこと（2026-11-29 の作業ツリー）: `check-user-docs.py` の厳しい検査（1〜5・7）が 0、報告だけの検査 8・10 が 0、検査 9 の文末の列
+  （`prose_plain`・`table_pl`・`prose_other`・`untermP_pl`・`untermB_pl`・`para_pl`・`bullet_pl`）が全ファイルで 0。`test_check_user_docs.py`・
+  `check-messages.py`・`check-docs.sh --python`・`render-defaults.sh --check`（全 12 経路と `packaging/container/config.toml`）が通る。
+  `examples/config.toml` と移行ガイドの全体の設定の例は main と値が同じ（tomllib。`check-guide-configs.py` は Docker が要るので CI で回す）。
+  文体のコミット（F-342 の 15 本）は見出しを 1 つも変えていない。
+- レビュー: Gemini は 2026-11-28 にクォータが尽きた（全モデル共通で、戻るのは約 106 時間後）ので、それ以後の差分のクロスレビューは
+  Claude Code のワークフローの独立のレビュー（読むだけ・コードで確かめる）で代えた。受け入れ条件の「Gemini が差分を読み」はこれで代えた。
+  当てなかった指摘: features.md から HTTP/3 の pacing を消したのを戻す案（F-340 の C-02 の決めどおり。キーはあるが veil は送出時刻を
+  守らないので機能の一覧には書かない。キーは `configuration.md`・`protocols.md` の表に残る）。
+- 見直しの中で見つけた不具合: [B-506](../bugs/B-506-container-security-summary-misses-phases.md)（container_security の集計の漏れ）、
+  [B-507](../bugs/B-507-privileged-port-bind-after-privilege-drop.md)（降格の後に bind する。文書は今の挙動に合わせた）、
+  [B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md)（`tls.md` の Landlock の注記を E2E で確かめる）。
+- 人の作業: GitHub の private vulnerability reporting を有効にする（`SECURITY.md` は有効を前提に書いている）。
 
 ## 関連
 

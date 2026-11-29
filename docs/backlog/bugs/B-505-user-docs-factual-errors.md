@@ -1,6 +1,6 @@
 # B-505: 利用者向けの文書の事実の誤り・リンク切れ・古い記述・食い違い（v0.12.0 の前の見直し）
 
-**状態: 作業中（2026-11-27 起票、feat/v0120-docs-cleanup。親は [F-339](../features/F-339-v0120-user-docs-review.md)）**
+**状態: 完了（2026-11-29、feat/v0120-docs-cleanup。2026-11-27 起票。親は [F-339](../features/F-339-v0120-user-docs-review.md)。表の `tls.md:352` の「要確認」の行は [B-508](B-508-landlock-cert-dir-note-unverified.md) へ分けた。レビューで見つけた「降格の後に bind する」は [B-507](B-507-privileged-port-bind-after-privilege-drop.md)）**
 
 ## 出典
 
@@ -94,7 +94,7 @@ F-341 で索引を目的別に組み直すときは、README の表も同じ形�
 | `performance.md:106-140`、`ja/performance.md` の同じ節（見つけた分） | CBPF の節に、接続の集約（`concentrate_connections`、既定 true。`src/config/mod.rs:1786-1789`）が有効な間は集約の CBPF が `reuseport_balancing` を置き換えることが無い（`:184` の集約の節にだけある） | HTTP の TCP リスナーだけが集約の対象（`src/listener_workers.rs:265-271`）。`[[l4]]` の TCP リスナーは `concentrate_connections` に関わらず `reuseport_balancing` の CBPF を付ける（`src/l4/server.rs:201-206`、`src/server.rs:845-856`）。集約のプログラムを付けられないとき（seccomp のプロファイル等）は警告して `reuseport_balancing` のままになる（`src/active_workers.rs:859-867`） | 1 文足す: 「HTTP の TCP リスナーでは、接続の集約（既定 true）が有効な間は集約のプログラムが `reuseport_balancing` に代わる。`reuseport_balancing` が効くのは、`concentrate_connections = false` のとき・`[[l4]]` のリスナー・集約のプログラムを付けられなかったとき」 |
 | `performance.md:149,184`、`ja/performance.md:147,176`、`configuration.md:39`、`ja/configuration.md:38`、`examples/config.toml:477,482`（見つけた分） | 集約の対象を「Linux の TCP リスナー」と書き、対象外に UDS と HTTP/3 だけを挙げる | `[[l4]]` の TCP リスナーも対象外（上の行） | 対象を「HTTP の TCP リスナー（Linux）」にし、対象外に `[[l4]]` を足す |
 | `tls.md:327`、`ja/tls.md:316`、`platforms.md:14,89-95`、`ja/platforms.md:14,79-86`（見つけた分） | HTTP/3 の設定をメモリの上で作り直すことを「capsicum の capability mode でもリロードが動く理由」と書く | HTTP/3 があると capability mode に入らない（`src/config/loaded.rs:1416-1424`、`running.md:367`）。capability mode の下の再読み込みは HTTP/1.1・HTTP/2 の dirfd の経路（`src/tls_reload.rs:45,65`） | capability mode の説明は HTTP/1.1・HTTP/2 に限る |
-| `tls.md:352`、`ja/tls.md:341`（見つけた分。**要確認**） | 「Landlock を有効にするなら証明書のディレクトリを `landlock_read_paths` に入れる」 | リロードのスレッドは Landlock より前に起動し（`src/entry.rs:511` → `:871`）、Landlock は呼んだスレッドにしか掛からない（`src/security.rs:1706-1709`）ので、要らない見込み | Landlock を有効にし、証明書を `landlock_read_paths` の外に置いて自動リロードが動くかを E2E で確かめてから、注記を消すか直す（`src/entry.rs:481-484` の同じコメントは範囲の外） |
+| `tls.md:352`、`ja/tls.md:341`（見つけた分。**要確認**） | 「Landlock を有効にするなら証明書のディレクトリを `landlock_read_paths` に入れる」 | リロードのスレッドは Landlock より前に起動し（`src/entry.rs:511` → `:871`）、Landlock は呼んだスレッドにしか掛からない（`src/security.rs:1706-1709`）ので、要らない見込み | Landlock を有効にし、証明書を `landlock_read_paths` の外に置いて自動リロードが動くかを E2E で確かめてから、注記を消すか直す（`src/entry.rs:481-484` の同じコメントは範囲の外）。E2E は [B-508](B-508-landlock-cert-dir-note-unverified.md) へ分けた |
 | `configuration.md:49`、`ja/configuration.md:47`（見つけた分。nit） | `static_file_cache` の対象を「HTTP/2・HTTP/3 と kTLS 無効の HTTP/1.1」 | FreeBSD の平文 HTTP/1.1 は常に `sendfile(2)` で送る（同じ文書の `:305-307`） | `:305-307` と同じ範囲に揃える |
 | `observability.md:90-96`、`ja/observability.md:91-93`（見つけた分） | メトリクスの実行時の切り替えを内部の Rust API（`veil::metrics::set_metrics_runtime_enabled`）で示す（日本語版は文だけ） | 利用者が切り替えるのは `[prometheus] enabled` を変えて設定を再読み込みする（SIGHUP。`src/config/loaded.rs:322,1055`、`src/entry.rs:558`） | 英日とも「`[prometheus] enabled` を変えて再読み込みする（無効の間は `/__metrics` が 404 で、記録もしない）」にし、Rust の例を消す |
 | `ja/l4-proxy.md`（見つけた分） | gRPC の TCP プロキシ（gRPC のヘルスチェック付き）の例が無い（英語版は `l4-proxy.md:80-98`） | — | 日本語版に足す |
@@ -143,6 +143,9 @@ F-341 で索引を目的別に組み直すときは、README の表も同じ形�
 - `src/config/mod.rs:1782`、`src/config/log_config.rs:36`: カーネルの既定の振り分けを 3 タプルと書く（4 タプル）。
 - `src/config/mod.rs:1793`: `cpu_affinity = "cores"` を「0.12 までの既定」と書く（v0.11.0 にはキーが無く、常に固定していた。「0.11 までの動き」）。
 - `deploy/kubernetes/base/config.toml:55`: 「長輪詢」（例の設定のコメント。F-339 の決めること 5 で例の設定を範囲に入れるなら、4 の「長輪詢」の行に足す）。
+- `contrib/systemd/veil.service`（確かめていない気づき）: `User=` の無い unit の `LogsDirectory=veil`・`CacheDirectory=veil` は、起動のたびに
+  ディレクトリの所有者を unit の利用者（root）に揃え直し得る（降格した veil が書けなくなるか、パッケージの `chown` と合うかを実機の systemd で見る）。
+  `PrivateTmp=yes` の下の `/var/tmp/veil` は unit だけの場所で、ホストの `/var/tmp/veil` とは別（`:98` のコメントはこの前提を書いていない）。
 - 挙動の気づき（文書ではない）: HTTP/3 のイベントループと HTTP/2 のストリームのタスク（2 回目からの poll）はパニックを捕まえないので、そこでのパニックはワーカーを止める（上の D-07）。文書は今の挙動の通りに直す。守る範囲を広げるかは別のチケットで決める。
 
 ## 確かめ方
