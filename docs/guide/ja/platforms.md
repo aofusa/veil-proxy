@@ -25,7 +25,7 @@
 - **aarch64-linux**: `docker/Dockerfile.{glibc,musl}.aarch64` でクロスビルドします。QEMU は io_uring に非対応なので、
   QEMU では `epoll` ビルドを使ってください。
 - **FreeBSD/OpenBSD/NetBSD** は対象の OS 上でネイティブにビルドします（x86_64・aarch64 とも）。
-  `packaging/scripts/build-bsd.sh --os <os> --arch <arch> --binary <パス>` が、バイナリを rc.d/jail.conf 付きの tar.gz にします。
+  `packaging/scripts/build-bsd.sh --os <os> --arch <arch> --binary <パス>` が、バイナリを rc.d 付き（FreeBSD は jail.conf のサンプルも）の tar.gz にします。
   **FreeBSD には Docker のクロスビルドがありません**: FreeBSD のクロス構成では `aws-lc-sys` の s2n-bignum の `.S` が 1 つも
   組み立てられず、リンクで失敗するためです（`aarch64-unknown-freebsd` は Rust の Tier 3 で、ビルド済みの std もありません）。
 - **FreeBSD の POSIX AIO（`--features aio`）**: ビルド時にオプトインします。**推奨しません**（FreeBSD 専用です。他のターゲットでは

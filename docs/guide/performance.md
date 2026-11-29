@@ -75,8 +75,8 @@ are called again, so a worker that goes idle after a burst would keep its peak R
 
 The idle RSS depends mostly on `[logging] channel_size`: ftlog preallocates every slot of the channel, so a larger
 value raises resident memory in proportion (the default is 16384). To compare allocators or allocator settings on
-your own workload, use the interleaved A/B, soak and leak scripts in [`tools/perf/`](../../tools/perf/README.md)
-(see [Testing](testing.md)); compare RSS over time and CPU time per request as well as throughput.
+your own workload, use the interleaved A/B, soak and leak scripts in [`tools/perf/`](../../tools/perf/README.md);
+compare RSS over time and CPU time per request as well as throughput.
 
 ### SO_REUSEPORT CBPF Load Balancing
 
@@ -98,7 +98,7 @@ When multiple worker threads listen on the same port using SO_REUSEPORT, the Lin
 > expressed by a classic BPF program you control (attached to the SO_REUSEPORT group and run by the kernel), and so it can fall back to the receiving CPU when
 > `skb->hash` is unavailable.
 
-On an HTTP TCP listener, connection concentration (on by default, see below) replaces the CBPF program of `reuseport_balancing` while it is active. `reuseport_balancing` takes effect when `concentrate_connections = false`, on `[[l4]]` listeners, and when the concentration program could not be attached.
+On an HTTP TCP listener, connection concentration (on by default, see below) replaces the CBPF program of `reuseport_balancing` while it is active. `reuseport_balancing` takes effect when `concentrate_connections = false`, when the listener has fewer than three workers, on `[[l4]]` listeners, and when the concentration program could not be attached.
 
 #### Configuration
 
@@ -356,7 +356,7 @@ large_request_buffer_size = 4096
 ## Benchmarking
 
 Veil ships a reproducible Docker-based harness in [`tools/perf/`](../../tools/perf/) that compares it with nginx
-across HTTP/1.1, HTTP/2, HTTP/3, gRPC and WebSocket; how it works and how to run it is in [Testing](testing.md),
+across HTTP/1.1, HTTP/2, HTTP/3, gRPC and WebSocket; how it works is in [Testing](testing.md) and how to run it in [tools/perf/README.md](../../tools/perf/README.md),
 and the latest results are in [docs/perf/README.md](../perf/README.md).
 
 To measure your own environment:
@@ -373,7 +373,7 @@ Comparison with kTLS enabled/disabled:
 
 ```bash
 # The default build includes kTLS; the same binary is used for both runs.
-# 1. kTLS disabled (using rustls): [tls] ktls_enabled = false (the default)
+# 1. kTLS disabled (using rustls): [tls] ktls_enabled = false (the default; examples/config.toml sets it to true)
 cargo build --release
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/

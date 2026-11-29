@@ -75,7 +75,7 @@ threads = 0  # 未指定または0の場合はCPUコア数と同じ
 
 アイドル時の RSS を左右するのは主に `[logging] channel_size` です（ftlog は全スロットを事前確保するので、大きくすると
 常駐メモリがそれに比例して増えます。既定は 16384）。アロケータやその設定を自分の負荷で比べるには、
-[`tools/perf/`](../../../tools/perf/README.md) の交互 A/B・ソーク・リークの台本を使います（[テスト](testing.md)も参照）。
+[`tools/perf/`](../../../tools/perf/README.md) の交互 A/B・ソーク・リークの台本を使います。
 スループットだけでなく、RSS の推移と要求あたりの CPU 時間も見てください。
 
 ### SO_REUSEPORT CBPFロードバランシング
@@ -98,7 +98,7 @@ SO_REUSEPORTを使用して複数のワーカースレッドが同一ポート�
 > classic BPF プログラム（SO_REUSEPORT のグループに付けてカーネルが実行する）として持てること」と
 > 「`skb->hash` が使えない場合に受信 CPU へフォールバックできること」にあります。
 
-HTTP の TCP リスナーでは、接続の集約（既定で有効。後述）が有効な間は、集約のプログラムが `reuseport_balancing` のプログラムに代わります。`reuseport_balancing` が効くのは、`concentrate_connections = false` のとき、`[[l4]]` のリスナー、集約のプログラムを付けられなかったときです。
+HTTP の TCP リスナーでは、接続の集約（既定で有効。後述）が有効な間は、集約のプログラムが `reuseport_balancing` のプログラムに代わります。`reuseport_balancing` が効くのは、`concentrate_connections = false` のとき、ワーカーが 2 本以下のとき、`[[l4]]` のリスナー、集約のプログラムを付けられなかったときです。
 
 #### 設定
 
@@ -346,7 +346,7 @@ large_request_buffer_size = 4096
 
 ## ベンチマーク
 
-`tools/perf/` には nginx と比べる再現可能な Docker ベースのハーネスがあります。仕組みと回し方は [テスト](testing.md)、
+`tools/perf/` には nginx と比べる再現可能な Docker ベースのハーネスがあります。仕組みは [テスト](testing.md)、回し方は [tools/perf/README.md](../../../tools/perf/README.md)、
 最新の結果は [docs/perf/README.md](../../perf/README.md) を参照してください。
 
 自分の環境で測るには:
@@ -363,7 +363,7 @@ kTLS 有効/無効での比較:
 
 ```bash
 # 既定のビルドに kTLS が入っているので、2 回とも同じバイナリを使う
-# 1. kTLS無効（rustls使用）: [tls] ktls_enabled = false（既定）
+# 1. kTLS無効（rustls使用）: [tls] ktls_enabled = false（既定。examples/config.toml は true）
 cargo build --release
 ./veil -c ./examples/config.toml &
 wrk -t4 -c100 -d30s https://localhost/

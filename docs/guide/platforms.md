@@ -25,7 +25,7 @@ hot-path cost). The default is Linux io_uring.
 - **aarch64-linux**: cross-built with `docker/Dockerfile.{glibc,musl}.aarch64`. QEMU has no io_uring, so use the
   `epoll` build there.
 - **FreeBSD/OpenBSD/NetBSD** are built natively on the target OS (x86_64 and aarch64), and
-  `packaging/scripts/build-bsd.sh --os <os> --arch <arch> --binary <path>` turns the binary into a tar.gz with rc.d/jail.conf.
+  `packaging/scripts/build-bsd.sh --os <os> --arch <arch> --binary <path>` turns the binary into a tar.gz with an rc.d script (and, on FreeBSD, a jail.conf sample).
   **There is no Docker cross-build for FreeBSD**: the link fails because `aws-lc-sys` assembles none of its s2n-bignum
   `.S` files under a FreeBSD cross configuration (and `aarch64-unknown-freebsd` is Rust Tier 3 with no prebuilt std).
 - **FreeBSD POSIX AIO (`--features aio`)**: opt-in at build time, **not recommended** (FreeBSD only; the build fails on

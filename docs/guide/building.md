@@ -11,8 +11,8 @@ The following system libraries are required depending on enabled features:
 | Dependency | Required for | Notes |
 |------------|-------------|-------|
 | C compiler | Always | Builds the C code of the TLS libraries |
-| C++ compiler | Platforms other than Linux | `boring-sys` builds BoringSSL (C++) |
-| `cmake` | Always | Builds `aws-lc-sys` (Linux) or BoringSSL (other platforms); must be installed before building |
+| C++ compiler | Always | AWS-LC's libssl (Linux, used by HTTP/3) and BoringSSL (other platforms) are C++ |
+| `cmake` | Always | Builds `aws-lc-sys` (all but OpenBSD/NetBSD) and BoringSSL (all but Linux); must be installed before building |
 | `libclang` | Always | Used by `bindgen` in `aws-lc-sys` and `boring-sys` |
 | `nasm` | Windows x86_64 targets only | Assembly for crypto. Can be skipped by setting `AWS_LC_SYS_PREBUILT_NASM=1`. Windows aarch64 (MSVC) needs `clang-cl` instead |
 
@@ -172,6 +172,6 @@ Output: `veil-lib-<version>-<arch>-linux-gnu.zip` with `c/` (`libveil.so`, `libv
 ### Versions and releases
 
 The version is defined once, in `[workspace.package] version` of the root `Cargo.toml`, and
-`tools/release/bump-version.sh <version>` changes it everywhere. A release is a tag `vX.Y.Z` on a commit that is on
+`tools/release/bump-version.sh <version>` changes it everywhere it is copied. A release is a tag `vX.Y.Z` on a commit that is on
 `main`; the release workflow publishes nothing when the tag and the workspace version differ. The steps are in
 [packaging/README.md](../../packaging/README.md#公開リリース).

@@ -11,8 +11,8 @@
 | 依存ライブラリ | 必要なフィーチャー | 備考 |
 |--------------|----------------|------|
 | C コンパイラ | 常に必要 | TLS ライブラリの C コードのビルド |
-| C++ コンパイラ | Linux 以外 | `boring-sys` が BoringSSL（C++）をビルドする |
-| `cmake` | 常に必要 | `aws-lc-sys`（Linux）または BoringSSL（Linux 以外）のビルド。ビルド前にインストールが必要 |
+| C++ コンパイラ | 常に必要 | AWS-LC の libssl（Linux。HTTP/3 が使う）と BoringSSL（Linux 以外）は C++ |
+| `cmake` | 常に必要 | `aws-lc-sys`（OpenBSD・NetBSD 以外）と BoringSSL（Linux 以外）のビルド。ビルド前にインストールが必要 |
 | `libclang` | 常に必要 | `aws-lc-sys` と `boring-sys` の `bindgen` が使う |
 | `nasm` | Windows x86_64 向けのビルドのみ | 暗号処理のアセンブリ。`AWS_LC_SYS_PREBUILT_NASM=1` を設定すれば不要にできます。Windows aarch64（MSVC）では代わりに `clang-cl` が要る |
 
@@ -174,6 +174,6 @@ packaging/scripts/build-lib.sh --local --profile release   # ホストのツー�
 
 ### 版とリリース
 
-版はルートの `Cargo.toml` の `[workspace.package] version` の 1 箇所で決め、`tools/release/bump-version.sh <版>` が全体を揃えます。
+版はルートの `Cargo.toml` の `[workspace.package] version` の 1 箇所で決め、`tools/release/bump-version.sh <版>` が書き写した箇所を揃えます。
 リリースは、`main` に入ったコミットに打つタグ `vX.Y.Z` です。タグとワークスペースの版が違えば、公開の workflow は何も公開しません。
 手順は [packaging/README.md](../../../packaging/README.md#公開リリース) にあります。

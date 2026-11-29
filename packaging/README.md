@@ -148,7 +148,7 @@ packaging/
 | ツール | 用途 |
 |--------|------|
 | `cargo` | veil バイナリビルド |
-| C コンパイラ, `cmake`, `libclang` | 常に必要（`nasm` は Windows x86_64 向けのビルドだけ。[docs/guide/ja/building.md](../docs/guide/ja/building.md) 参照） |
+| C・C++ のコンパイラ, `cmake`, `libclang` | 常に必要（`nasm` は Windows x86_64 向けのビルドだけ。[docs/guide/ja/building.md](../docs/guide/ja/building.md) 参照） |
 | `dpkg-deb` | `.deb` 生成 |
 | `rpmbuild` | `.rpm` 生成（`rpm` パッケージ） |
 
@@ -607,7 +607,7 @@ git tag v0.9.0      && git push origin v0.9.0        # 本番の draft を作る
 
 - 版の正本は、ルートの `Cargo.toml` の `[workspace.package] version` の 1 か所。`crates/*` は `version.workspace = true` で、
   Python の wheel は `pyproject.toml` の `dynamic = ["version"]` で、それを引き継ぐ。`bump-version.sh` は、`veil-macros` への依存の版と、
-  ワークスペースの外（`examples/api/*`・`tools/*`）の `Cargo.lock` も直す。同じ版で 2 回実行しても何も変わらない。
+  ワークスペースとその外（`examples/api/*`・`tools/*`）の `Cargo.lock`、文書の中で今の版を例として書いた箇所も直す。同じ版で 2 回実行しても何も変わらない。
   計測の基準として書いた版（`docs/perf/`・`docs/guide/performance.md`・`tools/perf/`）は書き換えない。
 - プレリリースのタグ（`-` を含む）は、`-` より前（`v0.9.0-rc.1` なら `0.9.0`）を `Cargo.toml` の版と比べる。成果物の版は
   `0.9.0`。イメージは版のタグだけ、crates は検証だけ、PyPI は TestPyPI、GitHub Release は draft の pre-release。
