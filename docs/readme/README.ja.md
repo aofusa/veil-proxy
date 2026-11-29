@@ -111,7 +111,7 @@ BSD/macOS/Windows 向けビルドは [docs/guide/ja/building.md](../guide/ja/bui
    curl -k https://localhost/static/index.html
    ```
 
-   コンテナイメージでも動かせる（`latest` は musl 版。glibc 版もあります。`linux/amd64` と `linux/arm64`）。
+   コンテナイメージでも動かせます（`latest` は musl 版。glibc 版もあります。`linux/amd64` と `linux/arm64`）。
    何もマウントしなければ、内蔵のページを 8080 番で配ります。
 
    ```bash

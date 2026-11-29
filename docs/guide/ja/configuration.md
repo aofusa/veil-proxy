@@ -36,7 +36,7 @@
 | `[prometheus]` | `enabled` | `false` | Prometheusメトリクスを有効化 |
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT振り分け方式 |
-| `[performance]` | `concentrate_connections` | `true` | HTTP の TCP リスナー（Linux）: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分ける（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分ける |
+| `[performance]` | `concentrate_connections` | `true` | HTTP の TCP リスナー（Linux）: 新しい接続を、負荷に見合う本数のワーカーへだけ振り分けます（100ms ごとに調整。[パフォーマンス](performance.md#接続の集約linux)）。`false` = 全ワーカーへ振り分けます |
 | `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = ワーカー *i* をプロセスが使える *i* 番目の CPU に固定します。`"off"` = OS のスケジューラに任せます（[パフォーマンス](performance.md#cpu-アフィニティ)） |
 | `[performance]` | `huge_pages_enabled` | `false` | Huge Pagesを有効化 |
 | `[performance]` | `via_header_enabled` | `false` | 上流へ送る要求に `Via: <版> <via_header_hostname>`（RFC 9110 §7.6.3）を付けます。どのクライアントのプロトコル（WebSocket を含む）でも付きます。`<版>` は veil が要求を受けたプロトコル（`1.1`・`2`・`3`）です。応答は変えません |
@@ -359,7 +359,7 @@ path = "/var/www/index.html"
 |------|------|------|
 | `allow_http` | `true` | 平文 HTTP/1.1 を受けます。`false` なら HTTP/1.1 は `426 Upgrade Required` |
 | `allow_h2c` | `true` | h2c を受けます。`false` なら h2c は `GOAWAY(PROTOCOL_ERROR)` |
-| `enable_secure_redirect` | `true` | 要求（HTTP/1.1・h2c とも）を `https://<Host>[:<listen のポート>]` へ `301` で返す（443 ならポート省略。h2c には HTTP/2 の 301）。`listen` が無いのに `true` は設定エラー（リダイレクト先が無い）。平文で配信したいときは `false` |
+| `enable_secure_redirect` | `true` | 要求（HTTP/1.1・h2c とも）を `https://<Host>[:<listen のポート>]` へ `301` で返します（443 ならポート省略。h2c には HTTP/2 の 301）。`listen` が無いのに `true` は設定エラー（リダイレクト先が無い）。平文で配信したいときは `false` |
 
 検証規則（`veil -t` で報告されます）:
 

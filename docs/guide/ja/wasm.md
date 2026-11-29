@@ -31,7 +31,7 @@ cargo build --release --features wasm
 enabled = true
 
 # Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する。
-# デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動きます。
+# デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く。
 # interpreter = false
 
 # CPU の量と yield の間隔の測り方: "clock"（wasmtime のエポックとスレッドの CPU 時間）か
