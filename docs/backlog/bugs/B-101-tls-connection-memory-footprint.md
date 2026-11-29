@@ -81,3 +81,5 @@ container_security の `resource_exhaustion`（2026-10-10、HEAD 20053dc、`wrk 
 wrk 400 接続中の peak は 56〜59MB なので 32MB 上限での kill は想定どおりで、上記「当面の運用」の目安
 （同時接続数に見合う上限、または `max_concurrent_connections` で絞る）の範囲。ハーネスは 32MB の kill を
 findings として数えるため、このフェーズは今後も failed と表示される。
+
+（2026-11-29 追記: その後は 32MB も通る回が続き、速いランナーに当たった回だけ落ちた〈13 回中 2 回〉。[B-509](B-509-resource-exhaustion-floor-runner-speed.md) で、利用者向けの目安〈64MB〉より小さい段の、負荷をさばいた後の OOM kill は合否に数えないことにした）

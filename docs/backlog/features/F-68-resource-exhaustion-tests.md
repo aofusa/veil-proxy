@@ -32,6 +32,18 @@ Graceful Degradation（接続拒否/エラー応答）に留まり、panic/OOM-K
   （runtime=oomkill/panic/ok）を切り分けてレポート**するよう拡張。panic/oomkill 検出時は
   findings として警告する。
 
+## 合否の下限（2026-11-29、[B-509](../bugs/B-509-resource-exhaustion-floor-runner-speed.md)）
+
+- 下限 `RX_MEMORY_FLOOR`（既定 `64m`。`docs/guide/performance.md` の目安）より小さい段で合否に数えない（境目の記録の `NOTE:` にする）のは、
+  負荷をさばいた後（wrk の要求が 1 以上）のメモリの枯渇だけ: OOM kill と、cgroup の上限に当たったうえで負荷の後に応答しないこと
+  （`--cpus 0.25` で回せる量はランナーの CPU で変わり〈2026-11-29 は同じコミットで 2.7 倍〉、32m の段の OOM kill は速いランナーに当たった
+  回だけ起きた）。panic・起動の失敗・それ以外の終了・メモリの割り当ての失敗・要求を 1 件もさばかずに止まる・負荷を掛けられない・負荷の後の
+  確認を走らせられない・コンテナを作れないことは段によらず findings。
+- 負荷の後に `RX_SETTLE_SECS`（既定 3 秒）待ってから状態を決め、負荷をさばいてまだ動いていれば 1 本の接続で応答を確かめる（ハングを見るのは
+  ここから。前は見ていなかった）。panic の痕跡は Rust の panic・異常終了の文と segfault の語で探す（前の `abort` は veil の起動の拒否
+  〈"Server startup aborted"〉にも当たった）。
+- 起動した段の行に wrk の要求の数・rps と、cgroup v2 の `anon`・`sock` の最大・`memory.events` の `max`・`oom_kill` を書く。
+
 ## 残件
 
 - 実 docker 環境での `SKIP_RESOURCE_EXHAUSTION=0` フル実行（外部インフラ・環境負荷のため

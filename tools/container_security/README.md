@@ -130,7 +130,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | 3d slowloris | `slowloris_chaos.sh` | 部分リクエストによる backpressure、事後ヘルス |
 | 3e bad_backend | `chaos/bad_backend_chaos.sh` | バックエンドのプロトコル違反（F-67、既定 SKIP。B-16/B-17 検出実績） |
 | 3f Pumba netem | `chaos/pumba_chaos.sh` | パケットロス/遅延/重複/破損/順序逆転 + 複合(loss+delay)の注入と回復（F-69、既定 SKIP） |
-| 3g リソース枯渇 | `chaos/resource_exhaustion_chaos.sh` | cgroup 制約下の高並行負荷で panic/OOM 回避（F-68、既定 SKIP） |
+| 3g リソース枯渇 | `chaos/resource_exhaustion_chaos.sh` | cgroup 制約下の高並行負荷で panic/OOM/ハング回避（F-68、既定 SKIP。`RX_MEMORY_FLOOR` より小さい段の、負荷をさばいた後のメモリの枯渇は境目の記録で、合否に数えない。B-509） |
 | 3h syscall 障害注入 | `chaos/syscall_chaos.sh` | strace inject で io_uring_enter/setup に EBUSY/ENOMEM/EINTR/EFAULT を注入し panic/segfault なしを検証（F-86、既定 SKIP。CAP_SYS_PTRACE 必要） |
 | 3i E2E sanitizer | `chaos/e2e_sanitizer_chaos.sh` | ASAN/TSAN ビルドの Veil にカオス負荷 + SIGHUP を与え UAF/リーク/データ競合を実行検出（F-85、既定 SKIP。`RUN_E2E_ASAN=1`/`RUN_E2E_TSAN=1`。両方 1 なら address → thread の順に別々に回し、`e2e_sanitizer_<sanitizer>_report.txt` に分ける。B-241）。LeakSanitizer は終了時に走るので SIGTERM 後の終了（`SAN_EXIT_WAIT` 秒以内・終了コード 0）まで確かめ、ptrace を妨げる seccomp・Landlock・特権降格は外して起動する（B-116） |
 | 4 セキュリティ | `security_scan.sh` | TLS ハンドシェイク、メソッド制限、TRACE、パストラバーサル |
@@ -214,6 +214,9 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 | `SKIP_BAD_BACKEND` | `1` | バックエンドプロトコル違反カオス（F-67） |
 | `SKIP_PUMBA` | `1` | Pumba netem カオス（F-69） |
 | `SKIP_RESOURCE_EXHAUSTION` | `1` | リソース枯渇カオス（F-68） |
+| `RX_MEMORY_SWEEP` | `128m 96m 64m 48m 32m` | リソース枯渇カオスのメモリの段（空白区切り。`SKIP_RESOURCE_EXHAUSTION_SWEEP=1` で `RX_MEMORY`〈既定 `48m`〉の 1 段だけ） |
+| `RX_MEMORY_FLOOR` | `64m`（単発では `RX_MEMORY`） | この値より小さい段で合否に数えない（`NOTE:` の行と、GitHub Actions では警告の注記だけにする）のは、負荷をさばいた後（wrk の要求が 1 以上）のメモリの枯渇だけ: OOM kill と、cgroup の上限に当たった（`memory.events` の `max` が 1 以上）うえで負荷の後に応答しないこと。既定は利用者向けの目安（`docs/guide/performance.md` の 64MB）。それ以外（panic・起動の失敗・それ以外の終了・メモリの割り当ての失敗・要求を 1 件もさばかずに止まる・負荷を掛けられない・負荷の後の確認を走らせられない・コンテナを作れない）は段によらず失敗。起動した段の行には wrk の要求の数（`reqs`）・`rps` と、cgroup v2 から採ったメモリの最大（`anon_max`・`sock_max`、`memory.events` の `max` の `limit_hits`・`oom_kill`、cgroup が残っている段だけ `cg_peak`。cgroup が見つからなければ `mem=n/a`）を書く。OOM kill の段は cgroup が先に消えるので、最後に採れた値（下限）になる（B-509） |
+| `RX_SETTLE_SECS` | `3` | リソース枯渇カオスで、負荷の後に状態を決める前に見続ける秒数（整数。OOM kill が負荷の終わりの後に来ることがある。その後、負荷をさばいてまだ動いていれば 1 本の接続の wrk で応答を確かめ、応えなければ 1 回だけやり直す。B-509） |
 | `SKIP_SYSCALL_CHAOS` | `1` | syscall 障害注入カオス（F-86。strace inject。`SC_INJECTIONS`/`SC_WHEN_FIRST`/`SC_WHEN_STEP`、`SYSCALL_CHAOS_BLOCKING=1` で panic 検出時 fail） |
 | `RUN_E2E_ASAN` | `0` | `1` で ASAN ビルドの Veil に E2E カオス負荷（F-85。nightly + -Zbuild-std。`E2E_SANITIZER_BLOCKING=1` で検出時 fail） |
 | `RUN_E2E_TSAN` | `0` | `1` で TSAN ビルドの Veil に E2E カオス負荷（F-85。データ競合検出） |
