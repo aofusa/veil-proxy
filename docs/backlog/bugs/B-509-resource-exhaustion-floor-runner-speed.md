@@ -1,7 +1,7 @@
 # B-509: container_security の resource_exhaustion が、文書の目安（64MB）より小さい 32m の段の OOM kill も失敗に数え、速いランナーに当たった回だけ、このフェーズで chaos-extended が落ちる
 
-**状態: 作業中（2026-11-29 起票、fix/b509-resource-exhaustion-floor。週次の chaos-extended が a8d0cccc で落ち〈run 46205456350 の 1 回目〉、
-失敗したジョブだけを再実行すると通った）**
+**状態: 完了（2026-11-29 起票・完了。main 11312fca〈fix/b509-resource-exhaustion-floor〉。週次の chaos-extended が a8d0cccc で落ち
+〈run 46205456350 の 1 回目〉、失敗したジョブだけを再実行すると通った。直した後の nightly〈run 46268480621〉で確かめた）**
 
 ## 事象
 
@@ -42,6 +42,9 @@
   2.7 倍）。32m の段の OOM kill は、速いランナーに当たった回だけ起きた。何がメモリを押し上げたか（仕組み）はまだ測っていない。wrk の
   rps と平均の遅れから見た処理中の要求は、11-29 の速い回も遅い回も約 240 で（11-21 も同じ。10-31・11-07 は約 130〜150）、同じコミットで
   処理中のデータが増えたとは言えない。この修正で段ごとに書くようにした cgroup の内訳（`anon`・`sock`・`memory.events`）で見る。
+  直した後の実行（2026-11-29 13:52、11312fca、rps 6,250〜6,873 のさらに速いランナー）では 32m も ok で、`anon` は全段 20MiB 前後、
+  `sock` は 128m・96m の約 15MiB に対して 64m 以下は 2.7〜7.9MiB、32m の `memory.peak` は 28.0MiB（上限まで 4MiB）で、上限には当たって
+  いなかった（`limit_hits=0`）。速いランナーでも毎回は落ちない。
 - コードの退行ではない（同じコミットの再実行と 11-21 の 192edb00 は、rps も結果も同じ）。
 - 判定（`tools/container_security/chaos/resource_exhaustion_chaos.sh`）は、どの段の OOM kill も findings に数えていた。一方、利用者向けの
   目安（`docs/guide/ja/performance.md` の「64MB のコンテナで TLS のアイドル接続 600 本と処理中の 400 接続を維持できます」。英語は
@@ -109,7 +112,12 @@
   `cg_peak=27.1MiB` を書いた。返す ID をパスに無いものにすると `/proc` の方を使わず `mem=n/a` になった。
 - 変更は Claude のレビューのワークフロー（2 回。シェルの挙動・合否の方針・事実と文書の突き合わせ）で見て、指摘はコードと GitHub で
   確かめてから当てた（Gemini はクォータ切れ）。
-- GitHub のランナー: （main へ入れた後に container-security-nightly を `run_extended=true` で手で回して書く）
+- GitHub のランナー: main へ入れた後に container-security-nightly を `run_extended=true` で手で回した（run 46268480621、11312fca。
+  chaos-extended は job 141363766823 で success）。5 段とも ok で `resource_exhaustion: ok`、suite_summary も passed（19 passed・0 failed）。
+  イメージのビルドは 599 秒、rps は 6,250〜6,873（11-29 の 1 回目より速い）で、32m も ok だった。各段の行に `reqs`・`rps`・`anon_max`
+  （19.6〜21.1MiB）・`sock_max`（2.7〜14.9MiB）・`limit_hits=0`・`oom_kill=0`・`cg_peak`（28.0〜38.3MiB）が出て、`/actions_job` の下の
+  コンテナの cgroup を `/proc/<PID>/cgroup` で引けた（`mem=n/a` の注記は出なかった）。探りは全段で 1 回目に応え、フェーズは 145 秒
+  （直す前の 11-29 の再実行は 120 秒）。NOTE と注記の経路は全段 ok なので通らず、模擬の場合でだけ確かめた。
 
 ## 受け入れ条件
 
