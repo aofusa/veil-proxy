@@ -90,7 +90,7 @@ Label values are kept to a fixed set, so a client cannot create new time series 
 
 Prometheus metrics can be toggled at runtime without restarting: change `[prometheus] enabled` and reload the configuration (SIGHUP).
 
-While disabled, the `/__metrics` endpoint returns `404 Not Found` and nothing is recorded.
+While disabled, the metrics path (`/__metrics` by default) is not answered by veil: the request goes through normal routing, so it gets `404 Not Found` unless a route such as a catch-all `/` matches it. Nothing is recorded.
 
 ### Grafana dashboard
 

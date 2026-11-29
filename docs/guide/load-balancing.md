@@ -101,7 +101,7 @@ Weights on servers balance inside one group. To send a share of a route's traffi
 release), use `[route.traffic] split` ([routing.md](routing.md#per-route-traffic-control)).
 
 When a pooled upstream connection turns out to be closed before any response byte, veil resends an idempotent
-request whose body it has fully received once on a new connection Other requests are not retried.
+request whose body it has fully received once on a new connection. Other requests are not retried.
 
 ### Compatibility with Single Backend
 

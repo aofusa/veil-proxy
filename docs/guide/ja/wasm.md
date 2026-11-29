@@ -9,11 +9,11 @@ VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供
 ### 特徴
 
 - **Proxy-Wasm v0.2.1準拠**: Nginx/Envoyと100%互換
-- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。`.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動します。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読みません。新しいキャッシュを書いたら前の中身のキャッシュは消します。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックします。明示的な `.cwasm` パス指定も可。
+- **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。Pulley では `<モジュール>.wasm.<ハッシュ>.pulley.cwasm`。ハッシュは `.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動します。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読みません。新しいキャッシュを書いたら前の中身のキャッシュは消します。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックします。明示的な `.cwasm` パス指定も可。
 - **Pooling Allocator**: 高速なインスタンス化
 - **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごとで、`yield_interval_us` で変えられます。`metering = "clock"` では最初の yield は始めてから約 10ms 以内）で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせません。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測ります（`[wasm] metering = "clock"`）。ゲストのコードに命令ごとの計量は入れません。
 - **Capability制限**: モジュールごとの細かい権限制御（デフォルト全て無効）
-- **Pulley インタープリタ選択**（`[wasm] interpreter = true`）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しません。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向けです。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避けます。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われます**。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません。**NetBSD では先に veil のバイナリへ `paxctl +m <バイナリ>` を実行してください**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗します（[プラットフォーム対応](platforms.md)を参照）
+- **Pulley インタープリタ選択**（`[wasm] interpreter = true`）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しません。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向けです。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.<ハッシュ>.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避けます。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われます**。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません。**NetBSD では先に veil のバイナリへ `paxctl +m <バイナリ>` を実行してください**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗します（[プラットフォーム対応](platforms.md)を参照）
 - **HTTP/3 が HTTP/1.1・HTTP/2 と同等のライフサイクルに対応**: HTTP/3 経路でも `on_log` がすべての離脱点（`LocalResponse` による早期 return を含む）から確実に呼ばれるようになり、静的配信のルートにも `on_response_headers` フィルタが適用されます。プロキシのルートではリクエスト/レスポンスボディフィルタ（`on_request_body`/`on_response_body`）も動作します（HTTP/3 は WASM 適用時に本文全体を既にバッファしているため `end_of_stream=true` の1回呼びで実装）。レスポンス本文を書き換えた場合は `content-length` を新しい長さへ更新し、HTTP/3 のメッセージのフレーミングが不正になるのを避けます。
 - **gRPC トレイラーフィルタ**: HTTP/2 と HTTP/3 のどちらでも `on_request_trailers`/`on_response_trailers` が実行され、HTTP/2 の上流（h2c・TLS 上の h2）の応答のトレイラーの `grpc-status`/`grpc-message` を書き換えたり、クライアント送信のリクエストトレイラーを見て `LocalResponse` でリクエストを拒否できます。リクエストトレイラーは観測のみです（バックエンドへの転送機構はありません）。レスポンストレイラーの `Pause`/`LocalResponse` はどちらのプロトコルでも適用せず（HTTP/2 は HEADERS/DATA が送出済み）、元のトレイラーをそのまま通して警告ログを出します。
 - **L4 network filter（Proxy-Wasm `StreamContext` ABI）**: `[[l4]]` TCP リスナーに `wasm_modules = ["name"]` を指定すると、生バイト列を検査・書き換えできます（`proxy_on_new_connection`、`proxy_on_downstream_data`、`proxy_on_upstream_data`、`proxy_on_downstream_connection_close`、`proxy_on_upstream_connection_close`）。データは `BufferType::DownstreamData`/`UpstreamData`（値 `2`/`3`）として `proxy_get_buffer_bytes`/`proxy_set_buffer_bytes` 経由でアクセスし、`proxy_close_stream` で接続をクローズできます。**未設定時はコスト増なし**: `wasm_modules` が空（既定）なら`splice`/ゼロコピー経路のままで、追加のコストはありません。モジュールを設定すると（接続確立時に1回だけ）`splice` を使わないユーザー空間バッファ経由の転送へ切り替わります（WASM にデータを見せる必要があるため）。
@@ -31,7 +31,7 @@ cargo build --release --features wasm
 enabled = true
 
 # Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行する。
-# デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動く。
+# デフォルト: false。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動きます。
 # interpreter = false
 
 # CPU の量と yield の間隔の測り方: "clock"（wasmtime のエポックとスレッドの CPU 時間）か
@@ -333,8 +333,8 @@ Linux で `[security] seccomp_mode = "filter"`・`"strict"` のときは、起�
 要らないので、そのようなリロードもそのまま反映します。`seccomp_mode = "log"` も同じように判断し、コンパイルが要るリロードは
 通して警告を出します（カーネルの記録には `filter`・`strict` で拒否されるコンパイルだけが残る）。
 
-`failure_policy = "fail_open"`（`[wasm.defaults]` に書きます）では、失敗したフィルタは要求も接続も拒否せず、
-そのモジュールを飛ばして処理を続けます。
+`failure_policy = "fail_open"`（`[wasm.defaults]`、またはモジュールごとに `[[wasm.modules]]` に書きます）では、
+失敗したモジュールを飛ばして処理を続けます。失敗の前に設定したローカル応答は返します。
 
 #### Poolingアロケータ設定
 
