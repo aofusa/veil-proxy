@@ -199,11 +199,9 @@ later cannot resume.
 
 Changing these keys requires a restart (certificate reloads keep the mode chosen at startup).
 
-> Note on the bundled `williamyeh/wrk` image (LibreSSL 2.7, TLS 1.2 only, 2018): with
-> `"tickets"` it resumes only every other connection (the client does not keep the ticket
-> issued on a resumed handshake), so `h1tls_hs` drops from ~5,500 to ~1,300 req/s compared
-> with `"cache"`. Current OpenSSL, BoringSSL, NSS, Go and rustls clients resume normally; if a
-> fleet of such legacy clients matters more than unbounded TLS 1.3 resumption, use `"cache"`.
+> Some legacy TLS 1.2 clients (for example LibreSSL 2.7) do not keep the ticket issued on a resumed handshake and
+> resume only every other connection with `"tickets"`; if many such clients matter more than unbounded TLS 1.3
+> resumption, use `"cache"`.
 
 ## Client Certificates and Upstream mTLS
 

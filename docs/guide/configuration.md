@@ -37,7 +37,7 @@ The following table lists default values for major configuration options:
 | `[prometheus]` | `path` | `"/__metrics"` | Metrics endpoint path |
 | `[performance]` | `reuseport_balancing` | `"kernel"` | SO_REUSEPORT balancing |
 | `[performance]` | `concentrate_connections` | `true` | HTTP TCP listeners (Linux): send new connections to only as many workers as the load needs, adjusted every 100 ms (see [Performance](performance.md#connection-concentration-linux)). `false` = spread over all workers |
-| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = pin worker *i* to the *i*-th CPU the process may use ; `"off"` = let the OS schedule the workers (see [Performance](performance.md#cpu-affinity)) |
+| `[performance]` | `cpu_affinity` | `"off"` | `"cores"` = pin worker *i* to the *i*-th CPU the process may use; `"off"` = let the OS schedule the workers (see [Performance](performance.md#cpu-affinity)) |
 | `[performance]` | `huge_pages_enabled` | `false` | Enable Huge Pages |
 | `[performance]` | `via_header_enabled` | `false` | Add `Via: <version> <via_header_hostname>` to requests sent upstream (RFC 9110 §7.6.3) for every client protocol, WebSocket included. `<version>` is the protocol veil received the request in (`1.1`, `2` or `3`). Responses are not changed |
 | `[performance]` | `via_header_hostname` | `"veil"` | Name used in `Via` (a token or host[:port]; anything else is a startup error) |
@@ -379,7 +379,8 @@ Validation rules (`veil -t` reports them):
 
 For more than one TLS or plaintext port, add [`[[listener]]`](#multiple-listeners-listener) entries.
 
-`listen_cleartext` is served by every worker thread, like `listen`. An idle worker thread costs roughly 2 MB of RSS;
+`listen_cleartext` runs its own set of worker threads, as many as `listen` (`[server] threads`). An idle worker costs
+roughly 2 MB of RSS, so adding `listen_cleartext` (for example for the https redirect) adds about 2 MB per worker;
 throughput on `listen` is unchanged.
 
 ### Migrating from the old keys

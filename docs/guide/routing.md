@@ -57,7 +57,7 @@ If `path` in the configuration is a directory, the remaining path after removing
 **Trailing slash is optional** (both behave the same).
 
 ```toml
-# With trailing slash (traditional style)
+# With trailing slash
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -552,7 +552,7 @@ type = "Proxy"
 upstream = "https-pool"
 ```
 
-> **Note**: String and struct formats can be mixed within the same array. The traditional string format continues to work for backward compatibility.
+> **Note**: String and struct formats can be mixed within the same array. The string format is also accepted.
 
 #### Unix Domain Socket Backends
 

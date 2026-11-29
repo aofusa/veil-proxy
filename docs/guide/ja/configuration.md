@@ -345,7 +345,7 @@ path = "/var/www/index.html"
 ## リスナー（`listen` と `listen_cleartext`）
 
 待ち受けは 2 種類のリスナーと HTTP/3 で構成します。`listen` と `listen_cleartext` の少なくとも一方が必須で、
-同じアドレスにはできません（1 つのポートで TLS と平文を自動判別することはなくなりました）。
+同じアドレスにはできません（1 つのポートで TLS と平文を自動判別しません）。
 
 | キー | プロトコル | 必要なもの |
 |------|-----------|-----------|
@@ -374,8 +374,8 @@ path = "/var/www/index.html"
 
 TLS や平文のポートを 2 つ以上開くときは [`[[listener]]`](#複数のリスナーlistener) を足します。
 
-`listen_cleartext` は `listen` と同じく全ワーカースレッドで受け付けます。
-待機中のワーカーはおよそ 1 つあたり 2 MB の RSS を使います。`listen` のスループットは変わりません。
+`listen_cleartext` は `listen` と同じ数（`[server] threads`）のワーカースレッドを別に持ちます。
+待機中のワーカーは 1 つあたりおよそ 2 MB の RSS を使うので、`listen_cleartext` を足すと（https へのリダイレクト用など）ワーカー 1 つあたり約 2 MB 増えます。`listen` のスループットは変わりません。
 
 ### 旧キーからの移行
 

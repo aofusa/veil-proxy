@@ -33,7 +33,7 @@ UDP is connectionless, so the UDP path uses a session-table design similar to ng
 
 L4 listeners are defined using `[[l4]]` sections (separate from HTTP routes). L4 listeners are started at launch and **cannot be hot-reloaded** via SIGHUP.
 
-**Threading**: TCP listeners run on `[server].threads` worker threads, each replicating the listener socket with `SO_REUSEPORT` (`SO_REUSEPORT_LB` on FreeBSD) and accepting on its own event loop — the same model as the HTTP/H2C workers. Load-balancing state (round-robin position, per-upstream connection counts) and the `max_connections` counter are shared across all workers, so distribution accuracy and the limit are preserved. UDP listeners remain single-threaded (the session table would be partitioned across workers).
+**Threading**: TCP listeners run on `[server].threads` worker threads, each replicating the listener socket with `SO_REUSEPORT` (`SO_REUSEPORT_LB` on FreeBSD) and accepting on its own event loop — the same model as the HTTP/H2C workers. Load-balancing state (round-robin position, per-upstream connection counts) and the `max_connections` counter are shared across all workers, so distribution accuracy and the limit are preserved. UDP listeners are single-threaded (the session table would be partitioned across workers).
 
 ```toml
 # TCP proxy for PostgreSQL (requires --features l4-proxy)
@@ -161,6 +161,6 @@ protocol = "udp"
 handler = "udp_echo"
 ```
 
-Listeners without `handler` keep the unchanged `splice(2)` / session-table paths. Handler I/O runs on the same io_uring /
+Listeners without `handler` use the `splice(2)` / session-table paths. Handler I/O runs on the same io_uring /
 reactor event loop (`read`/`write` are `await`ed and bounded by `idle_timeout_secs`). Like all `[[l4]]` listeners they
 are not reloaded by SIGHUP. See [API server library](library.md#l4-tcpudp-handlers).

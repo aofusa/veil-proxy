@@ -695,7 +695,7 @@ neither). The page makes no request to another origin, so `/docs` works on a clo
 `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
 font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'` (no inline
 script; the initializer is also a same-origin file). The online validator badge is turned off. `openapi_docs_ui =
-"cdn"` restores the previous CDN page (pinned to the bundled version) and `"off"` serves only the JSON. The proxy
+"cdn"` serves a page that loads Swagger UI from the CDN (pinned to the bundled version) and `"off"` serves only the JSON. The proxy
 binary (`full` and the other `full*` sets) contains none of these assets.
 
 ## Shared state
@@ -819,7 +819,7 @@ stealing, io_uring fs) are excluded; the script lists them.
 Most of the remaining `task` failures check tokio's runtime internals through the task API (task IDs across
 `Handle`s, panics propagated by `JoinSet`, `LocalSet` driven from outside a runtime). The `io` misses are
 `AsyncFd` readiness for `Interest::ERROR`/`PRIORITY` and wake-ups of futures that were pending when the runtime was
-dropped. The script writes the results per file to the path given with `--out`.
+dropped. The script writes a per-file summary to the file given with `--out` (a default path is used when it is omitted).
 
 Real libraries checked by `tools/tokio-compat/ecosystem` (Linux io_uring and epoll, and the kqueue reactor on macOS,
 FreeBSD, OpenBSD and NetBSD; see [Platforms](#platforms)): hyper server (HTTP/1.1 + h2c) and
@@ -1017,7 +1017,7 @@ and on reload; requests are not affected.
 ## L4 (TCP/UDP) handlers
 
 Requires `l4-handler`. A `[[l4]]` listener with a `handler` key does not forward to upstreams; it passes each
-TCP connection (or UDP datagram) to a Rust function. Listeners without `handler` keep the unchanged `splice(2)`
+TCP connection (or UDP datagram) to a Rust function. Listeners without `handler` use the normal `splice(2)`
 forwarding path. See also [L4 proxy](l4-proxy.md#native-handlers).
 
 ```rust
@@ -1483,10 +1483,10 @@ FastAPI 0.162 / uvicorn 0.54 with uvloop and httptools, pydantic 2.14. Raw data:
 uvicorn's workers are processes, veil runs one process. veil serves **7–11× the requests of FastAPI with 2 workers**
 (15–24× of one worker) with about a tenth of the CPU per request and about a quarter of the memory, because HTTP
 parsing, routing and the response are done in Rust and only the handler body runs in Python (the request object is
-created in Rust and only the attributes the handler reads become Python objects). The speed comes from keeping a Python thread state per thread that calls Python instead of creating it for every
-request, from the handler threads of `offload=True` taking turns (one runs requests back to back while it holds the
-GIL, one more waits for it and the rest sleep, instead of all of them competing for the GIL), and from completions
-reaching each network worker through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
+created in Rust and only the attributes the handler reads become Python objects). It also keeps a Python thread state per thread that calls Python instead of creating it for every
+request, the handler threads of `offload=True` take turns (one runs requests back to back while it holds the
+GIL, one more waits for it and the rest sleep, instead of all of them competing for the GIL), and completions
+reach each network worker through one notification. Python handlers are still serialized by the GIL, so a single process does not scale with
 cores; `offload=True` keeps the event loop free of the GIL at the cost of a handoff to the handler threads.
 
 ## Platforms
