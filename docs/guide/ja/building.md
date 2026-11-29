@@ -153,7 +153,7 @@ Windows の target では、`build.rs` が [packaging/windows/veil.rc](../../../
 
 ### ライブラリ成果物（Rust ソース・C ライブラリ・Python wheel）
 
-API サーバライブラリ（[library.md](library.md)）は `veil` バイナリとは別に、`packaging/output/lib/` に 1 個の zip で出す:
+API サーバライブラリ（[library.md](library.md)）は `veil` バイナリとは別に、`packaging/output/lib/` に 1 個の zip で出します:
 
 ```bash
 packaging/scripts/build-lib.sh                       # 全種類を docker で（manylinux_2_28、glibc 2.28 以上で動く）

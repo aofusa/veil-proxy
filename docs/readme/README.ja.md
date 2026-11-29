@@ -68,14 +68,14 @@ BSD/macOS/Windows 向けビルドは [docs/guide/ja/building.md](../guide/ja/bui
 
 ## クイックスタート
 
-1. 証明書を用意する（テスト用の自己署名）:
+1. 証明書を用意します（テスト用の自己署名）:
 
    ```bash
    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes \
      -keyout key.pem -out cert.pem -days 365 -subj "/CN=localhost"
    ```
 
-2. `config.toml` を書く — `/static/` はディスクから配信し、それ以外はアプリへプロキシする:
+2. `config.toml` を書く — `/static/` はディスクから配信し、それ以外はアプリへプロキシします:
 
    ```toml
    [server]
@@ -103,7 +103,7 @@ BSD/macOS/Windows 向けビルドは [docs/guide/ja/building.md](../guide/ja/bui
    url = "http://127.0.0.1:8080"
    ```
 
-3. 検証して起動する:
+3. 検証して起動します:
 
    ```bash
    veil -t -c config.toml   # 設定の検証

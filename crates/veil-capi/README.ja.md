@@ -49,7 +49,7 @@ veil_run(cfg);                                      /* 停止までブロック�
 - プロトコルの違うポートを複数開くときは `veil_listener_t` を埋めてポートごとに `veil_config_add_listener` を呼びます
   （`[[listener]]` の 1 項目）。0 で埋めたものが既定です: `http2`・`allow_http`・`allow_h2c`・`secure_redirect` は
   `VEIL_DEFAULT`（0）で既定、`VEIL_ON`（正）で true、`VEIL_OFF`（負）で false、文字列は `NULL` で省略です。先頭の `size` は
-  `sizeof(veil_listener_t)`（`VEIL_LISTENER_INIT` が入れる。0 でもよい）で、後の版でフィールドを足しても古いヘッダでビルドした
+  `sizeof(veil_listener_t)`（`VEIL_LISTENER_INIT` が入れます。0 でも構いません）で、後の版でフィールドを足しても古いヘッダでビルドした
   プログラムはそのまま動きます。1 個でも足すと、既定の `127.0.0.1:8080` は `veil_config_listen_cleartext` を呼ばない限り開きません。
 
   ```c
@@ -75,12 +75,12 @@ veil_run(cfg);                                      /* 停止までブロック�
 
 | 対象 | 規則 |
 |------|------|
-| `veil_config_t *` | `veil_config_new` / `veil_config_from_file` で得て、`veil_run` に渡す（**消費される**）か `veil_config_free` で解放する。両方はしない。 |
-| `veil_request_t` / `veil_response_t` | コールバックの引数としてのみ有効。保持・別スレッドへ渡さない。 |
-| リクエストアクセサの戻り値 | **NUL 終端ではない**。長さは `size_t *len`。コールバックから戻るまで有効。見つからなければ `NULL` と長さ 0。コピーが必要なら自分で行う。 |
-| `veil_response_set_*` の引数 | ライブラリがコピーする（呼び出し後に解放してよい）。ヘッダ名・値の CR/LF 等は拒否（`VEIL_ERR_INVALID_ARG`）。 |
-| `user_data` | ライブラリは解釈せずそのまま返す。**サーバ稼働中ずっと有効で、複数スレッドから同時に使っても安全**であること（呼び出し側が保証する）。 |
-| `veil_last_error()` | スレッドローカル。次のエラーまで有効。解放しない。 |
+| `veil_config_t *` | `veil_config_new` / `veil_config_from_file` で得て、`veil_run` に渡す（**消費されます**）か `veil_config_free` で解放します。両方はしません。 |
+| `veil_request_t` / `veil_response_t` | コールバックの引数としてのみ有効。保持・別スレッドへ渡してはいけません。 |
+| リクエストアクセサの戻り値 | **NUL 終端ではありません**。長さは `size_t *len`。コールバックから戻るまで有効です。見つからなければ `NULL` と長さ 0 を返します。コピーが必要なら自分で行ってください。 |
+| `veil_response_set_*` の引数 | ライブラリがコピーします（呼び出し後に解放して構いません）。ヘッダ名・値の CR/LF 等は拒否します（`VEIL_ERR_INVALID_ARG`）。 |
+| `user_data` | ライブラリは解釈せずそのまま返します。**サーバ稼働中ずっと有効で、複数スレッドから同時に使っても安全**であることを呼び出し側が保証してください。 |
+| `veil_last_error()` | スレッドローカルです。次のエラーまで有効です。解放しません。 |
 
 ## ストリーミング・gRPC・L4
 
@@ -122,7 +122,7 @@ veil_grpc_descriptors(cfg, set, set_len);                /* 任意: OpenAPI に�
 ```
 
 - `veil_grpc_recv`: 1 = 受け取った（ポインタは次の recv かコールバックの終わりまで有効）、0 = 終わり、負 = エラー。
-- 単項・クライアントストリーミングの `veil_grpc_send` は 1 回だけ（2 回目は `VEIL_ERR_STATE`）。
+- 単項・クライアントストリーミングの `veil_grpc_send` は 1 回だけ呼べます（2 回目は `VEIL_ERR_STATE`）。
 - メタデータ・期限: `veil_grpc_metadata`・`veil_grpc_method`・`veil_grpc_deadline_ms`。応答ヘッダ・トレーラ:
   `veil_grpc_set_header`・`veil_grpc_set_trailer`。
 - 圧縮・期限・gRPC-Web・`[api] grpc_*` の設定は Rust のハンドラと同じで、HTTP/2・HTTP/3 の両方で動きます。
@@ -135,7 +135,7 @@ static const veil_l4_tcp_callbacks_t cb = { .on_data = on_data };
 veil_register_l4_tcp(cfg, "echo", "127.0.0.1:7000", &cb, NULL);
 ```
 
-コールバックはハンドラ用プールで、接続ごとに 1 つずつ順に呼ばれます（`veil_l4_write`・`veil_l4_close` はコールバックの中でだけ）。
+コールバックはハンドラ用プールで、接続ごとに 1 つずつ順に呼ばれます（`veil_l4_write`・`veil_l4_close` はコールバックの中でだけ使えます）。
 接続ごとのデータは `veil_l4_set_conn_data` / `veil_l4_conn_data`。UDP は `veil_register_l4_udp` のコールバックで
 `veil_l4_reply` を呼ぶと応答します。
 
@@ -173,7 +173,7 @@ static int ws(const veil_request_t *req, veil_response_t *resp, void *ud) {
 `on_open` → `on_message`（`VEIL_WS_TEXT`・`VEIL_WS_BINARY`。テキストは UTF-8 検査済み、断片は組み立て済み）… → `on_close`
 （相手の Close のコード。無ければ 1005、切断は 1006、サーバの停止で接続を捨てたときは 1001）で渡します。`on_open` が
 0 を返した接続では `on_close` が必ず 1 回呼ばれます（停止中でも）。コールバックはハンドラ用プールで接続ごとに 1 つずつ順に呼ばれ、
-非 0 を返すと 1000 で閉じます。`veil_ws_send`（コピーして送信キューに積む。キューは 16 MiB まで）・`veil_ws_close` は
+非 0 を返すと 1000 で閉じます。`veil_ws_send`（コピーして送信キューに積みます。キューは 16 MiB まで）・`veil_ws_close` は
 `on_open` から `on_close` が戻るまでの間ならどのスレッドからでも呼べます。Ping・閉じる手順・プロトコル違反（1002・1007・1009）は
 veil が処理します。HTTP/1.1 だけです（HTTP/2・HTTP/3 では 400）。接続ごとのデータは `veil_ws_set_data` / `veil_ws_data`、
 相手の IP は `veil_ws_peer`。
@@ -258,13 +258,13 @@ C のミドルウェアはハンドラと同じ呼び出しの中でハンドラ
 
 | 対象 | 規則 |
 |------|------|
-| `veil_stream_t *` | `veil_stream_close` で必ず閉じる（閉じるまで応答は終わらない）。コールバックの後も別スレッドで使える。 |
-| `veil_grpc_call_t *` / `veil_l4_conn_t *` / `veil_l4_reply_t *` | コールバックの中でだけ有効。 |
-| `veil_ws_t *` | `on_open` から `on_close` が戻るまで有効（その間はどのスレッドからでも `veil_ws_send`・`veil_ws_close` を呼べる）。 |
-| `veil_part_t` の中身・`fd` | コールバックの中でだけ有効（`fd` は veil が閉じる。残すなら dup する）。 |
-| `VEIL_ROUTE_INLINE` のルート | ストリーミング・本文の読み取り・遅延応答・待つ形の外向きの呼び出しは使えない（`VEIL_ERR_STATE` / `NULL`）。 |
-| `veil_deferred_t *` | `veil_deferred_complete` か `veil_deferred_free`（500 を返す）で 1 回だけ手放す。どのスレッドからでもよい。 |
-| `veil_client_response_t *` / `veil_grpc_client_call_t *` | 受け取った側が `_free` で解放する（非同期の `done` に渡されたものも）。 |
+| `veil_stream_t *` | `veil_stream_close` で必ず閉じます（閉じるまで応答は終わりません）。コールバックの後も別スレッドで使えます。 |
+| `veil_grpc_call_t *` / `veil_l4_conn_t *` / `veil_l4_reply_t *` | コールバックの中でだけ有効です。 |
+| `veil_ws_t *` | `on_open` から `on_close` が戻るまで有効です（その間はどのスレッドからでも `veil_ws_send`・`veil_ws_close` を呼べます）。 |
+| `veil_part_t` の中身・`fd` | コールバックの中でだけ有効です（`fd` は veil が閉じます。残すなら dup してください）。 |
+| `VEIL_ROUTE_INLINE` のルート | ストリーミング・本文の読み取り・遅延応答・待つ形の外向きの呼び出しは使えません（`VEIL_ERR_STATE` / `NULL`）。 |
+| `veil_deferred_t *` | `veil_deferred_complete` か `veil_deferred_free`（500 を返します）で 1 回だけ手放します。どのスレッドからでも構いません。 |
+| `veil_client_response_t *` / `veil_grpc_client_call_t *` | 受け取った側が `_free` で解放します（非同期の `done` に渡されたものも）。 |
 
 ## エラーコード
 

@@ -35,15 +35,15 @@ Cookie の署名と HS256 のトークンを Python の標準ライブラリだ�
 
 | 対象 | 規則 |
 |------|------|
-| `veil_kit_free` で解放しない文字列（`veil_kit_cookie_get`・`veil_kit_session_get`・`veil_kit_form_get` など） | NUL 終端ではない（長さを使う）。コールバックが戻るまで有効。 |
+| `veil_kit_free` で解放しない文字列（`veil_kit_cookie_get`・`veil_kit_session_get`・`veil_kit_form_get` など） | NUL 終端ではありません（長さを使います）。コールバックが戻るまで有効。 |
 | `veil_kit_free` で解放する文字列 | NUL 終端。呼び出し側のもの。 |
-| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | `_free` で解放する。設定に渡したもの（セッション・JWT のガード）は設定が自分の参照を持つので、`veil_run` の後に解放してよい。 |
-| ガード（`veil_kit_jwt_authenticate`・`veil_kit_require_scope`） | C のミドルウェアとして動く。後に登録したものが先に動くので、同じ接頭辞では `require_scope` を先に登録する。 |
+| `veil_kit_key_t *` / `veil_kit_jwt_verifier_t *` / `veil_kit_principal_t *` | `_free` で解放します。設定に渡したもの（セッション・JWT のガード）は設定が自分の参照を持つので、`veil_run` の後に解放して構いません。 |
+| ガード（`veil_kit_jwt_authenticate`・`veil_kit_require_scope`） | C のミドルウェアとして動きます。後に登録したものが先に動くので、同じ接頭辞では `require_scope` を先に登録してください。 |
 | `veil_kit_send_file` | ハンドラ用プールのルートだけ（`VEIL_ROUTE_INLINE` では `VEIL_ERR_STATE`）。 |
-| タスク（`veil_kit_every`・`veil_kit_cron`） | 予定は 1 個のワーカーが数え、C の関数はハンドラ用プールで呼ぶ。前の回が終わってから次を数え、停止が始まったら次を始めない。 |
-| 依存性注入（`veil_kit_di_*`） | 鍵は文字列、値は `void *` と解放関数。singleton と値はコンテナと同じだけ生き、scoped・transient は要求の終わりに解放。工場は他の鍵を取り出してよい（循環は誤り）。 |
-| クライアント・`Balanced` | 待つ形はワーカーでは `VEIL_ERR_STATE`、`_async` はハンドラ用プールで呼び返す（コアの `veil_client_*`・`veil_grpc_*` と同じ）。 |
-| GraphQL（`veil_kit_graphql`） | 実行器は C のコールバック（ハンドラ用プール）。サブスクリプションは `upgrade` で WebSocket を C のハンドラへ回す。 |
+| タスク（`veil_kit_every`・`veil_kit_cron`） | 予定は 1 個のワーカーが数え、C の関数はハンドラ用プールで呼びます。前の回が終わってから次を数え、停止が始まったら次を始めません。 |
+| 依存性注入（`veil_kit_di_*`） | 鍵は文字列、値は `void *` と解放関数。singleton と値はコンテナと同じだけ生き、scoped・transient は要求の終わりに解放。工場は他の鍵を取り出して構いません（循環は誤りです）。 |
+| クライアント・`Balanced` | 待つ形はワーカーでは `VEIL_ERR_STATE`、`_async` はハンドラ用プールで呼び返します（コアの `veil_client_*`・`veil_grpc_*` と同じです）。 |
+| GraphQL（`veil_kit_graphql`） | 実行器は C のコールバック（ハンドラ用プール）。サブスクリプションは `upgrade` で WebSocket を C のハンドラへ回します。 |
 
 エラーコードは `libveil` と同じです（理由は `veil_last_error()`）。加えて `VEIL_KIT_ERR_TOKEN`（-20）はトークンが不正なときです。
 `VEIL_KIT_ERR_STATUS`（-21。2xx でない）・`VEIL_KIT_ERR_JSON`（-22。本文が JSON でない）はクライアントの補助で、
