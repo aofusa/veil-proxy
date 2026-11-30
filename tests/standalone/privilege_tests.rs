@@ -274,7 +274,8 @@ fn proc_status(pid: i32, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// `/proc/net/tcp`・`/proc/net/udp` から、`127.0.0.1:port` のソケットの持ち主の uid を集める
+/// `/proc/net/tcp`・`/proc/net/udp` から、`127.0.0.1:port` で待ち受けているソケットの持ち主の uid を集める
+/// （TCP は LISTEN のものだけ。確立済み・TIME_WAIT の接続のソケットも同じローカルのアドレスで並ぶ）
 #[cfg(target_os = "linux")]
 fn socket_owner_uids(table: &str, port: u16) -> Vec<u32> {
     let want = format!("0100007F:{port:04X}");
@@ -285,24 +286,18 @@ fn socket_owner_uids(table: &str, port: u16) -> Vec<u32> {
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...
-            (f.get(1) == Some(&want.as_str())).then(|| f[7].parse().unwrap())
+            let listening = table != "tcp" || f.get(3) == Some(&"0A");
+            (f.get(1) == Some(&want.as_str()) && listening).then(|| f[7].parse().unwrap())
         })
         .collect()
 }
 
-/// root で起動して `drop_privileges_user` で降格する構成で、1024 未満の TCP・UDP（HTTPS・平文・HTTP/3・`[[l4]]`）を
-/// 開けて応答し、降格の後のプロセスに capability が残っていない。
-#[cfg(all(target_os = "linux", feature = "http3", feature = "l4-proxy"))]
-#[test]
-fn privileged_ports_are_bound_before_privileges_are_dropped() {
+/// HTTPS（HTTP/1.1・h2）・平文・HTTP/3・`[[l4]]` の TCP と UDP を全部持つ veil を起動し、全部が応答することを確かめて
+/// プロセスを返す。`security` は `[security]` に足す行。root の試験（1024 未満のポートと降格）と、root の要らない
+/// 試験（空いている高いポート）が同じ手順を通る。
+#[cfg(all(feature = "http3", feature = "l4-proxy"))]
+fn spawn_with_every_listener_kind(https: u16, http: u16, l4: u16, security: &str) -> VeilProcess {
     use std::io::{Read, Write};
-    const HTTPS: u16 = 443;
-    const HTTP: u16 = 80;
-    const L4: u16 = 853;
-    if !privileged_ready(&[HTTP, HTTPS, L4]) {
-        return;
-    }
-
     // L4 の TCP の上流（1 接続を受けて 4 バイトを返す）と UDP の上流（届いたデータグラムをそのまま返す）
     let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let echo_port = echo.local_addr().unwrap().port();
@@ -328,12 +323,13 @@ fn privileged_ports_are_bound_before_privileges_are_dropped() {
     let config = format!(
         r#"
 [server]
-listen = "127.0.0.1:{HTTPS}"
-listen_cleartext = "127.0.0.1:{HTTP}"
+listen = "127.0.0.1:{https}"
+listen_cleartext = "127.0.0.1:{http}"
 enable_secure_redirect = false
+http2_enabled = true
 threads = 3
 [security]
-drop_privileges_user = "nobody"
+{security}
 [tls]
 cert_path = "{cert}"
 key_path = "{key}"
@@ -351,13 +347,13 @@ body = "ok"
 
 [[l4]]
 name = "tcp-low"
-listen = "127.0.0.1:{L4}"
+listen = "127.0.0.1:{l4}"
   [[l4.upstreams]]
   addr = "127.0.0.1:{echo_port}"
 
 [[l4]]
 name = "udp-low"
-listen = "127.0.0.1:{L4}"
+listen = "127.0.0.1:{l4}"
 protocol = "udp"
   [[l4.upstreams]]
   addr = "127.0.0.1:{udp_echo_port}"
@@ -369,24 +365,29 @@ protocol = "udp"
     std::fs::write(&cfg_path, config).unwrap();
     let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
     assert!(
-        wait_for_port(HTTP, Duration::from_secs(30))
-            && wait_for_port(HTTPS, Duration::from_secs(30))
-            && wait_for_port(L4, Duration::from_secs(30)),
+        wait_for_port(http, Duration::from_secs(30))
+            && wait_for_port(https, Duration::from_secs(30))
+            && wait_for_port(l4, Duration::from_secs(30)),
         "{}",
         veil.log()
     );
 
     // 平文・HTTPS（HTTP/1.1 と、ALPN で h2 が選ばれること）・HTTP/3
-    assert_eq!(http1_get(HTTP, "/").unwrap().status, 200, "{}", veil.log());
-    let (alpn, resp) = tls_alpn_get(HTTPS, &[b"http/1.1"], "/").unwrap();
-    assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+    assert_eq!(http1_get(http, "/").unwrap().status, 200, "{}", veil.log());
+    let (alpn, resp) = tls_alpn_get(https, &[b"http/1.1"], "/").unwrap();
+    assert_eq!(
+        alpn.as_deref(),
+        Some(b"http/1.1".as_slice()),
+        "{}",
+        veil.log()
+    );
     assert_eq!(resp.unwrap().status, 200);
-    let (alpn, _) = tls_alpn_get(HTTPS, &[b"h2", b"http/1.1"], "/").unwrap();
+    let (alpn, _) = tls_alpn_get(https, &[b"h2", b"http/1.1"], "/").unwrap();
     assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()));
-    assert_eq!(h3_get_status(HTTPS, "/"), Ok(200), "{}", veil.log());
+    assert_eq!(h3_get_status(https, "/"), Ok(200), "{}", veil.log());
 
     // `[[l4]]` の TCP と UDP
-    let mut c = connect_local(L4, Duration::from_secs(5)).unwrap();
+    let mut c = connect_local(l4, Duration::from_secs(5)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(b"ping").unwrap();
     let mut got = [0u8; 4];
@@ -394,12 +395,62 @@ protocol = "udp"
     assert_eq!(&got, b"ping");
     let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    u.send_to(b"pong", ("127.0.0.1", L4)).unwrap();
+    u.send_to(b"pong", ("127.0.0.1", l4)).unwrap();
     let mut got = [0u8; 16];
     let (n, _) = u
         .recv_from(&mut got)
         .unwrap_or_else(|e| panic!("{e}\n{}", veil.log()));
     assert_eq!(&got[..n], b"pong");
+
+    let log = veil.log();
+    assert!(!log.contains("Bind error"), "{log}");
+    // 設定の置き場所（tempdir）は起動の後は要らない
+    drop(dir);
+    veil
+}
+
+/// 起動のスレッドが bind して渡したリスナーで、全部の種類（HTTPS・平文・HTTP/3・`[[l4]]` の TCP と UDP）が応答する
+/// （root の要らない確かめ。下の root の試験と同じ手順を、空いている高いポートで通す）。
+#[cfg(all(feature = "http3", feature = "l4-proxy"))]
+#[test]
+fn b507_every_listener_kind_serves_on_prebound_sockets() {
+    let (https, http, l4) = (free_port(), free_port(), free_port());
+    let veil = spawn_with_every_listener_kind(https, http, l4, "");
+    // root の試験が使う /proc の読み方を、ここでも通しておく（降格しないので、どれも起動した利用者のまま）
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: 引数の無い読み取りだけの呼び出し
+        let me = unsafe { libc::getuid() };
+        assert_eq!(proc_status(veil.pid(), "Uid"), vec![me.to_string(); 4]);
+        for (table, port, at_least) in [
+            ("tcp", http, 3),
+            ("tcp", https, 3),
+            ("tcp", l4, 3),
+            ("udp", https, 3),
+            ("udp", l4, 1),
+        ] {
+            let owners = socket_owner_uids(table, port);
+            assert!(
+                owners.len() >= at_least && owners.iter().all(|uid| *uid == me),
+                "{table} port {port}: socket owners {owners:?}"
+            );
+        }
+    }
+    drop(veil);
+}
+
+/// root で起動して `drop_privileges_user` で降格する構成で、1024 未満の TCP・UDP（HTTPS・平文・HTTP/3・`[[l4]]`）を
+/// 開けて応答し、降格の後のプロセスに capability が残っていない。
+#[cfg(all(target_os = "linux", feature = "http3", feature = "l4-proxy"))]
+#[test]
+fn privileged_ports_are_bound_before_privileges_are_dropped() {
+    const HTTPS: u16 = 443;
+    const HTTP: u16 = 80;
+    const L4: u16 = 853;
+    if !privileged_ready(&[HTTP, HTTPS, L4]) {
+        return;
+    }
+    let veil = spawn_with_every_listener_kind(HTTPS, HTTP, L4, "drop_privileges_user = \"nobody\"");
 
     // 降格している（実・実効・保存・ファイルシステムの uid が全部 nobody）。capability は残っていない
     let pid = veil.pid();
@@ -433,7 +484,6 @@ protocol = "udp"
         );
     }
     let log = veil.log();
-    assert!(!log.contains("Bind error"), "{log}");
     assert!(log.contains("Dropped user privileges to 'nobody'"), "{log}");
 }
 
