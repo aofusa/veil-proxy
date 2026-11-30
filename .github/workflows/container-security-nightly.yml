@@ -322,6 +322,13 @@ jobs:
             "ip link set lo up && exec '$bin' privileged_ --test-threads=1 --nocapture" | tee "$RUNNER_TEMP/privileged.log"
           # 走った試験が 0 件なら失敗にする（名前の変更で空振りしたまま緑にしない）
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/privileged.log"
+      # ACME（Pebble）を、root で起動して降格する構成で回す: veil が root で作った置き場所が降格先の持ち物になり、
+      # 降格後のスレッドが発行まで進むこと
+      - name: ACME with a privilege drop (Pebble)
+        run: |
+          set -o pipefail
+          sudo env VEIL_ACME_E2E_DROP_USER=nobody tests/acme/pebble_e2e.sh "$PWD/target/debug/veil" | tee "$RUNNER_TEMP/acme-drop.log"
+          grep -qx PASS "$RUNNER_TEMP/acme-drop.log"
 
   sbom:
     name: SBOM + vulnerability scan (F-65 / F-81)

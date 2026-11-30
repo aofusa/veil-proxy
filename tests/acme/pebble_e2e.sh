@@ -6,6 +6,11 @@
 #
 # 必要なもの: docker（ghcr.io/letsencrypt/pebble）、openssl、curl。Pebble はホストのネットワークで動かし、
 # veil.localhost（= ループバック）の :5002 に HTTP-01 の検証を送る。
+#
+# VEIL_ACME_E2E_DROP_USER=<利用者>（root で回す）: root で起動して `drop_privileges_user` で降格する構成で確かめる。
+# 証明書のディレクトリと `storage_dir` は先に作らず、veil に作らせる。veil が root で作った置き場所・仮の証明書・目印が
+# 降格先の持ち物になり、降格後の発行のスレッドが発行まで進むこと（以前は root の 0700 のまま残って読めず、仮の
+# 証明書のまま黙って動き続けた）。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VEIL="${1:-$ROOT/target/debug/veil}"
@@ -35,7 +40,19 @@ docker run -d --name "$PEBBLE" --network host -e PEBBLE_VA_NOSLEEP=1 \
   ghcr.io/letsencrypt/pebble:latest -config /test/config/pebble-config.json >/dev/null
 for _ in $(seq 1 50); do curl -s --cacert "$WORK/pebble.minica.pem" https://localhost:14000/dir >/dev/null && break; sleep 0.2; done
 
-mkdir -p "$WORK/www" "$WORK/tls"
+DROP_USER="${VEIL_ACME_E2E_DROP_USER:-}"
+SECURITY=""
+if [ -n "$DROP_USER" ]; then
+  [ "$(id -u)" = 0 ] || { echo "FAIL: VEIL_ACME_E2E_DROP_USER needs root"; exit 1; }
+  id "$DROP_USER" >/dev/null 2>&1 || { echo "FAIL: no user $DROP_USER"; exit 1; }
+  # 降格先の利用者が作業ディレクトリを辿れるようにする（mktemp は 0700）。証明書のディレクトリは veil に作らせる
+  chmod 755 "$WORK"
+  mkdir -p "$WORK/www"
+  SECURITY="[security]
+drop_privileges_user = \"$DROP_USER\""
+else
+  mkdir -p "$WORK/www" "$WORK/tls"
+fi
 echo "acme ok" > "$WORK/www/index.html"
 cat > "$WORK/config.toml" <<TOML
 [server]
@@ -43,6 +60,7 @@ listen = "127.0.0.1:$PORT"
 threads = 1
 [logging]
 level = "info"
+$SECURITY
 [tls]
 cert_path = "$WORK/tls/cert.pem"
 key_path = "$WORK/tls/key.pem"
@@ -90,4 +108,14 @@ perm=$(stat -c %a "$WORK/tls/key.pem"); [ "$perm" = 600 ] || { echo "FAIL: key m
 echo "ok: account key stored, placeholder removed, private key mode 600"
 curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" "http://127.0.0.1:5002/some/path" -H "Host: $DOMAIN" | grep -q "301 https://$DOMAIN/some/path" \
   && echo "ok: challenge listener redirects other paths to https"
+if [ -n "$DROP_USER" ]; then
+  owner="$(ps -o user= -p "$VEIL_PID" | tr -d ' ')"
+  [ "$owner" = "$DROP_USER" ] || { echo "FAIL: veil runs as '$owner', not $DROP_USER"; exit 1; }
+  for f in "$WORK/acme" "$WORK/acme/account.key" "$WORK/tls" "$WORK/tls/key.pem" "$WORK/tls/cert.pem"; do
+    o="$(stat -c %U "$f")"
+    [ "$o" = "$DROP_USER" ] || { echo "FAIL: $f is owned by $o, not $DROP_USER"; ls -la "$WORK/acme" "$WORK/tls"; exit 1; }
+  done
+  if grep -q "issuance failed" "$WORK/veil.log"; then echo "FAIL: an issuance attempt failed"; grep "ACME" "$WORK/veil.log"; exit 1; fi
+  echo "ok: veil dropped to $DROP_USER, owns the storage and certificate directories it created, and issued the certificate"
+fi
 echo PASS

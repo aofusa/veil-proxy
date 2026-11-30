@@ -609,12 +609,6 @@ pub fn run_server(opts: ServerOptions) {
     #[cfg(feature = "vds")]
     crate::vds::spawn_if_enabled(config_path.clone());
 
-    // F-05: ACME の発行・更新スレッド。
-    #[cfg(feature = "acme")]
-    if acme_enabled {
-        crate::acme::spawn();
-    }
-
     // グローバルプロキシキャッシュの初期化
     // デフォルト設定でグローバルキャッシュを初期化（各ルートのcache設定で有効化される）
     let global_cache_config = crate::cache::CacheConfig {
@@ -886,11 +880,27 @@ pub fn run_server(opts: ServerOptions) {
         }
     };
 
+    // ACME: 起動の準備（bootstrap）で root が作った置き場所・仮の証明書・目印を、降格先の利用者の持ち物にする
+    // （降格しないなら控えを手放すだけ）。そのままだと、降格後の発行のスレッドが読めず・書けない
+    #[cfg(all(unix, feature = "acme"))]
+    if let Err(e) = crate::acme::hand_over_created(privilege_ids.drop_target()) {
+        error!("ACME setup error: {}", e);
+        return;
+    }
+
     // 権限降格（設定されている場合）。INET のリスナーは上で bind 済みなので、降格後の利用者に
     // CAP_NET_BIND_SERVICE は要らない（1024 未満のポートもそのまま使える）。
     if let Err(e) = drop_privileges(&privilege_ids) {
         error!("Failed to drop privileges: {}", e);
         return;
+    }
+
+    // F-05: ACME の発行・更新スレッド。降格の後に起こす（降格の前に起こすと、root のまま発行を始めて、鍵・証明書・
+    // アカウントの鍵を root の持ち物で書くことがあった）。Landlock・seccomp より前なので、その外で動く（証明書と
+    // 置き場所を読み書きする制御のスレッド）
+    #[cfg(feature = "acme")]
+    if acme_enabled {
+        crate::acme::spawn();
     }
 
     if let Some(ref sandbox_config) = sandbox_config {

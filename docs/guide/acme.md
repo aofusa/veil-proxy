@@ -52,11 +52,14 @@ storage_dir = "/var/lib/veil/acme"
 ## How it works
 
 1. **Startup (before privilege drop and the sandbox).** If `[tls] cert_path`/`key_path` do not exist, veil writes a
-   **temporary self-signed certificate** for `domains` there, so the TLS listener can start immediately, and marks it
-   as a placeholder in `storage_dir`. Then the HTTP-01 responder is bound on `challenge_listen`
-   (port 80 needs root or `CAP_NET_BIND_SERVICE`; binding happens before veil drops privileges).
-   Certificate hot reload is switched on automatically, whatever `[tls] auto_reload` says.
-2. **Issuance (ACME thread).** While the certificate is a placeholder, unreadable, or expires within
+   **temporary self-signed certificate** for `domains` there (valid for 7 days), so the TLS listener can start
+   immediately, and marks it as a placeholder in `storage_dir`. Then the HTTP-01 responder is bound on
+   `challenge_listen` (port 80 needs root or `CAP_NET_BIND_SERVICE`; binding happens before veil drops privileges).
+   Certificate hot reload is switched on automatically, whatever `[tls] auto_reload` says. When veil then drops
+   privileges, the directories and files it created in this step (`storage_dir`, the certificate directory, the
+   temporary certificate and key, the placeholder marker) are handed over to the user and group it drops to;
+   directories that already existed keep their owner.
+2. **Issuance (ACME thread, started after the privilege drop).** While the certificate is a placeholder, unreadable, or expires within
    `renew_before_days`, the thread creates (or loads) the ACME account key (`storage_dir/account.key`, mode 0600),
    places an order for `domains`, publishes the HTTP-01 token on the responder, waits for the CA to validate it,
    generates a new certificate key and CSR, finalizes, and downloads the chain.
@@ -84,8 +87,11 @@ If something else already serves port 80 (a load balancer, another proxy, a Kube
 - The names in `domains` must point at this server, and **TCP port 80 must be reachable from the internet**
   (the CA connects to port 80 of each name, regardless of `challenge_listen`).
 - `cert_path`'s and `key_path`'s directories and `storage_dir` must be writable by the user veil runs as after
-  dropping privileges. Make `storage_dir` persistent (a volume in containers), otherwise a new account is created on every
-  start and rate limits apply.
+  dropping privileges. Directories that veil creates itself at start-up are handed over to that user. A directory
+  that already exists is left as it is, so make it writable for that user yourself (for example a volume mounted at
+  `storage_dir`); if it is not, veil logs `[ACME] issuance failed` or `[ACME] cannot check …` and keeps retrying.
+  Make `storage_dir` persistent (a volume in containers), otherwise a new account is created on every start and rate
+  limits apply.
 - If the **Landlock** sandbox is enabled, add the certificate directory and `storage_dir` to
   `landlock_write_paths` (and the certificate directory to `landlock_read_paths`). seccomp must allow the usual
   network syscalls (it does by default). For containers, see
@@ -116,7 +122,9 @@ tests/acme/pebble_e2e.sh [path/to/veil]      # needs docker, openssl, curl
 
 It uses `directory_url = "https://localhost:14000/dir"`, `directory_ca_cert` (Pebble's minica) and
 `challenge_listen = "[::]:5002"`, and verifies the temporary certificate, the issuance, the content served over HTTPS, the
-account key / placeholder state and the key file mode (0600).
+account key / placeholder state and the key file mode (0600). Run as root with `VEIL_ACME_E2E_DROP_USER=<user>`, it
+starts veil as root with `drop_privileges_user`, lets veil create the directories, and also checks that they belong
+to that user after the issuance.
 
 ## Alternative: certbot
 

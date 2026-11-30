@@ -1,7 +1,8 @@
 # B-513: 降格と ACME を組み合わせ、`storage_dir` を先に用意しないと、veil が root で作った置き場所を降格の後に読めず、発行が要らないと判断して仮の自己署名の証明書のまま黙って動く見込み
 
-**状態: 未着手（2026-11-30 起票。[B-507](B-507-privileged-port-bind-after-privilege-drop.md)・[B-508](B-508-landlock-cert-dir-note-unverified.md) の
-確かめ〈2026-11-29〉の批評で見つけ、コードで確かめた。推測を含む。root で起動して確かめる必要がある）**
+**状態: 実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。単体試験まで。root と Pebble での確かめ〈nightly の
+`privileged-e2e` の「ACME with a privilege drop」〉が残る。2026-11-30 起票。[B-507](B-507-privileged-port-bind-after-privilege-drop.md)・
+[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめの批評で見つけ、コードで確かめた）**
 
 ## 事象
 
@@ -47,6 +48,36 @@
   （直した後の挙動）を書く。
 - 試験: root で起動する E2E（B-507 の root の E2E と同じ置き場所）で、`drop_privileges_user` と `[acme]`（Pebble。`docs/guide/acme.md` の
   「Testing with Pebble」）を組み合わせ、`storage_dir` を用意しないまま起動して、本物の証明書に替わることを確かめる。
+
+## 対応（2026-11-30）
+
+- 起動の準備（`acme::bootstrap`。root のまま動く）の間に veil が作ったディレクトリとファイルを fd で控え、降格の直前に降格先の
+  利用者・グループへ `fchown` する（`acme::hand_over_created`。`src/entry.rs` の `drop_privileges` の直前）。降格しないなら控えを
+  手放すだけ。`fchown` に失敗したら起動を止める。
+  - **改修案の「作った時点で fchown する」はできない**: `bootstrap` の時点では降格先の ID がまだ分からない（`resolve_privilege_ids` は
+    設定の読み込みと FreeBSD の `jail_attach` の後）。先に解決すると jail の外の passwd で引くことになる。fd で控えておけば、
+    chroot・jail_attach の後でも使え、パスを辿り直さない（B-398 と同じ考え方）。
+  - `create_dir_all` では「どの段を作ったか」が分からないので、無い段を 1 段ずつ作って、作った段だけを控える
+    （`create_missing_dirs`。`storage_dir` と、証明書・鍵のディレクトリの両方）。既にあった段の持ち主は変えない。
+  - 控えるのは準備の間だけ（降格の後に発行のスレッドが書くファイルは、もともと降格先の持ち物）。unix だけ。
+- 発行のスレッド（`veil-acme`）は降格の後に起こす（Landlock・seccomp より前なので、その外で動くのは今までどおり）。root のまま発行を
+  始めて、鍵・証明書・アカウントの鍵を root の持ち物で書く競争が無くなる。
+- 目印（`placeholder`）の確かめを `Path::exists` から `symlink_metadata` にし、NotFound 以外の誤り（置き場所を読めない）は警告を出して
+  「発行が要る」と見る。以前は「無い」と答えて、仮の証明書のまま黙って動き続けた。
+- 仮の証明書の有効期間を 7 日にした（rcgen の既定は 4096 年まで）。既定の `renew_before_days`（30 日）より短いので、目印を読めなくても
+  期限の確かめで発行に入る。
+- 試験:
+  - 単体（`src/acme/mod.rs`）: 作った段と書いたファイルだけを控え、渡した後は控えないこと。持ち主を変えられないときのエラー。
+    仮の証明書の期限。読めない置き場所で「発行が要る」になること（直す前は期限の遠い証明書だと発行に入らない）。
+  - E2E: `tests/acme/pebble_e2e.sh` に `VEIL_ACME_E2E_DROP_USER`（root で回す。降格する構成で、ディレクトリを veil に作らせ、発行の後に
+    持ち主と実行の利用者を確かめる）。nightly の `privileged-e2e` に段を足した。
+- 文書: `acme.md`（英日。起動時に作った物の持ち主、既にあるディレクトリの扱い、仮の証明書の期限、発行のスレッドが動き始める時点）。
+- 挙動の変更（リリースノートに書く）: 仮の証明書の期限が 7 日。降格する構成で veil が作った ACME の置き場所は降格先の持ち物になる。
+
+残り（確かめ）:
+
+- [ ] nightly の `privileged-e2e` の「ACME with a privilege drop (Pebble)」が通ること
+- [ ] FreeBSD の VM（www へ降格して ACME の置き場所を作る。任意）
 
 ## 関連
 

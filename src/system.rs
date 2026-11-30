@@ -523,6 +523,20 @@ pub(crate) struct PrivilegeIds {
     user: Option<(String, libc::uid_t)>,
 }
 
+#[cfg(unix)]
+impl PrivilegeIds {
+    /// 降格先の（uid, gid）。降格しない（root でない・降格先の指定が無い）なら `None`
+    pub(crate) fn drop_target(&self) -> Option<(Option<libc::uid_t>, Option<libc::gid_t>)> {
+        if self.user.is_none() && self.group.is_none() {
+            return None;
+        }
+        Some((
+            self.user.as_ref().map(|(_, uid)| *uid),
+            self.group.as_ref().map(|(_, gid)| *gid),
+        ))
+    }
+}
+
 /// 降格先の名前を ID へ解決する。root でなければ降格しないので何もしない。
 #[cfg(unix)]
 pub(crate) fn resolve_privilege_ids(

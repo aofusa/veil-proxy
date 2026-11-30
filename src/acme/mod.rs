@@ -87,6 +87,62 @@ static STATE: OnceLock<State> = OnceLock::new();
 
 const PLACEHOLDER: &str = "placeholder";
 
+/// 仮の自己署名証明書の有効期間（秒）。既定の `renew_before_days` より短くして、目印（`placeholder`）を読めなくても
+/// 期限の確かめだけで発行に入るようにする（以前は rcgen の既定で 4096 年まで有効で、目印を読めないと発行に入らなかった）
+const PLACEHOLDER_VALIDITY_SECS: i64 = 7 * 86_400;
+
+/// 起動の準備（`bootstrap`。root のまま動く）の間に veil が作ったディレクトリとファイル。`None` は控えていない
+/// （準備の外）。降格する構成では、降格の直前に降格先の持ち物にする（[`hand_over_created`]）。fd で持つので、
+/// 後でパスを辿り直さない（置き換えられたシンボリックリンクの先を root が chown しない。B-398 と同じ考え方）
+#[cfg(unix)]
+static CREATED: std::sync::Mutex<Option<Vec<std::fs::File>>> = std::sync::Mutex::new(None);
+
+/// 準備の間に作った物を控える（準備の外では何もしない）
+#[cfg(unix)]
+fn track_created(f: std::fs::File) {
+    if let Some(list) = CREATED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        list.push(f);
+    }
+}
+
+/// 起動の準備で veil が作ったディレクトリとファイルを、降格先の利用者・グループの持ち物にして、控えを手放す。
+///
+/// root で起動して `drop_privileges_user` で降格する構成では、`bootstrap` が root で作った `storage_dir`・証明書の
+/// ディレクトリ・仮の証明書・目印が root の持ち物（0700・0600）のまま残り、降格後の発行のスレッドが読めず・書けずに、
+/// 黙って仮の証明書のまま動き続けていた。`owner` は降格先の（uid, gid）。降格しないなら `None`（控えを手放すだけ）。
+/// 既にあったディレクトリ・ファイルは控えていないので、持ち主は変わらない。特権の降格の直前に 1 回呼ぶ。
+#[cfg(unix)]
+pub fn hand_over_created(
+    owner: Option<(Option<libc::uid_t>, Option<libc::gid_t>)>,
+) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let created = CREATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    for f in &created {
+        // SAFETY: f は生きている File の fd。uid・gid の「変えない」は -1（全ビット 1）
+        let ret = unsafe {
+            libc::fchown(
+                f.as_raw_fd(),
+                uid.unwrap_or(libc::uid_t::MAX),
+                gid.unwrap_or(libc::gid_t::MAX),
+            )
+        };
+        if ret != 0 {
+            return Err(format!(
+                "cannot hand the ACME files created at startup over to the user veil drops to: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 起動時の準備。ACME が有効なら `Ok(true)`（呼び出し側は証明書ホットリロードを必ず有効にする）。
 pub fn bootstrap(config_path: &Path) -> Result<bool, String> {
     let text = crate::config::read_config_text(config_path).map_err(|e| e.to_string())?;
@@ -106,17 +162,16 @@ pub fn bootstrap(config_path: &Path) -> Result<bool, String> {
     }
     let cert_path = PathBuf::from(&root.tls.cert_path);
     let key_path = PathBuf::from(&root.tls.key_path);
+    // ここから作るディレクトリ・ファイルを控える（降格する構成では、降格の直前に降格先の持ち物にする）
+    #[cfg(unix)]
+    {
+        *CREATED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    }
     create_dir(Path::new(&cfg.storage_dir))?;
     if !cert_path.exists() || !key_path.exists() {
-        let mut params =
-            rcgen::CertificateParams::new(cfg.domains.clone()).map_err(|e| e.to_string())?;
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, cfg.domains[0].clone());
-        let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
-        let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
-        write_atomic(&cert_path, cert.pem().as_bytes(), false)?;
-        write_atomic(&key_path, key.serialize_pem().as_bytes(), true)?;
+        let (cert_pem, key_pem) = placeholder_certificate(&cfg.domains)?;
+        write_atomic(&cert_path, cert_pem.as_bytes(), false)?;
+        write_atomic(&key_path, key_pem.as_bytes(), true)?;
         write_atomic(&Path::new(&cfg.storage_dir).join(PLACEHOLDER), b"1", false)?;
         info!(
             "[ACME] wrote a temporary self-signed certificate for {:?} until the first issuance",
@@ -132,6 +187,20 @@ pub fn bootstrap(config_path: &Path) -> Result<bool, String> {
         key_path,
     });
     Ok(true)
+}
+
+/// 最初の発行までの仮の自己署名証明書（証明書の PEM, 鍵の PEM）。有効期間は [`PLACEHOLDER_VALIDITY_SECS`]
+fn placeholder_certificate(domains: &[String]) -> Result<(String, String), String> {
+    let mut params = rcgen::CertificateParams::new(domains.to_vec()).map_err(|e| e.to_string())?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, domains[0].clone());
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = now + time::Duration::seconds(PLACEHOLDER_VALIDITY_SECS);
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
 }
 
 /// 発行・更新の専用スレッドを起動する（`bootstrap` が `Ok(true)` のときだけ呼ぶ）。
@@ -150,7 +219,7 @@ pub fn spawn() {
 // 理由付き allow: ACME 専用スレッド・起動時のファイル操作（データプレーン外）。
 #[allow(clippy::disallowed_methods)]
 fn create_dir(p: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(p).map_err(|e| format!("create {}: {}", p.display(), e))?;
+    create_missing_dirs(p)?;
     // B-398: 権限は O_NOFOLLOW で開いたディレクトリへ付ける（パスで chmod するとシンボリックリンクを辿り、置き換えた
     // 先のファイルの権限を root が変えた）。シンボリックリンクのディレクトリ（運用で置いたもの）はそのまま使う
     #[cfg(unix)]
@@ -167,6 +236,53 @@ fn create_dir(p: &Path) -> Result<(), String> {
     // B-325: Windows は親の DACL を継承して Users が読めることがあるので、SYSTEM・Administrators・所有者だけにする
     #[cfg(windows)]
     restrict_to_owner(p)?;
+    Ok(())
+}
+
+/// `p` までの無いディレクトリを上から 1 段ずつ作る（`create_dir_all` と同じ結果）。作った段だけを控える
+/// （[`hand_over_created`]。既にあった段の持ち主は変えない）。
+// 理由付き allow: ACME 専用スレッド・起動時のファイル操作（データプレーン外）。
+#[allow(clippy::disallowed_methods)]
+fn create_missing_dirs(p: &Path) -> Result<(), String> {
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cur = p;
+    loop {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(format!("create {}: {}", p.display(), e)),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // 作った段を fd で控える（開けなければ控えないだけ。起動は止めない）
+                    if let Ok(d) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .open(dir)
+                    {
+                        track_created(d);
+                    }
+                }
+            }
+            // 並行して作られた
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("create {}: {}", dir.display(), e)),
+        }
+    }
     Ok(())
 }
 
@@ -250,7 +366,7 @@ fn write_atomic(path: &Path, data: &[u8], secret: bool) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     if !dir.as_os_str().is_empty() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
+        create_missing_dirs(dir)?;
     }
     let (tmp, mut f) = create_temp(dir, path, secret)?;
     // B-325: 秘密は書く前に所有者だけの DACL にする（unix は create_temp の 0600）
@@ -262,8 +378,13 @@ fn write_atomic(path: &Path, data: &[u8], secret: bool) -> Result<(), String> {
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     // B-462: Windows では共有しないハンドル（create_temp）なので、閉じてから rename する
+    #[cfg(not(unix))]
     drop(f);
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))?;
+    // 起動の準備の間に書いたファイルは控える（rename の後も fd は同じファイルを指す）
+    #[cfg(unix)]
+    track_created(f);
+    Ok(())
 }
 
 /// `path` の隣に一時ファイルを新しく作る。
@@ -337,12 +458,40 @@ fn now_secs() -> i64 {
 /// 発行が必要か（仮証明書・証明書が読めない・期限が近い）。
 fn needs_issue(st: &State) -> bool {
     let placeholder = Path::new(&st.cfg.storage_dir).join(PLACEHOLDER);
-    if placeholder.exists() {
-        return true;
+    match placeholder_state(&placeholder) {
+        PlaceholderState::Present => return true,
+        PlaceholderState::Absent => {}
+        PlaceholderState::Unreadable(e) => {
+            // 目印があるかを確かめられない（置き場所を読めない）。無いと見なすと、仮の証明書のまま黙って動き続ける
+            warn!(
+                "[ACME] cannot check {}: {}; treating the certificate as not issued yet",
+                placeholder.display(),
+                e
+            );
+            return true;
+        }
     }
     match read(&st.cert_path).and_then(|p| x509::pem_not_after(&p)) {
         Some(na) => na - now_secs() < (st.cfg.renew_before_days as i64) * 86_400,
         None => true,
+    }
+}
+
+/// 目印（`placeholder`）の有無
+enum PlaceholderState {
+    Present,
+    Absent,
+    /// 確かめられない（権限が無い等。`Path::exists` はこれを「無い」と答える）
+    Unreadable(std::io::Error),
+}
+
+// 理由付き allow: ACME 専用スレッドのファイル操作（データプレーン外）。
+#[allow(clippy::disallowed_methods)]
+fn placeholder_state(placeholder: &Path) -> PlaceholderState {
+    match std::fs::symlink_metadata(placeholder) {
+        Ok(_) => PlaceholderState::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlaceholderState::Absent,
+        Err(e) => PlaceholderState::Unreadable(e),
     }
 }
 
@@ -509,5 +658,142 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- B-513: 降格する構成で、起動の準備が作った物を降格先へ渡す ----
+
+    /// `CREATED`（プロセスに 1 つ）を使う試験を直列にする
+    #[cfg(unix)]
+    static CREATED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn tracked_count() -> Option<usize> {
+        CREATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|v| v.len())
+    }
+
+    // 作った段と書いたファイルだけを控え、降格先（ここでは自分自身）へ渡したら控えを手放す
+    // 理由付き allow: 試験でディレクトリを作る（データプレーン外）
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn created_dirs_and_files_are_tracked_and_handed_over() {
+        let _guard = CREATED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("veil-acme-b513-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        *CREATED.lock().unwrap() = Some(Vec::new());
+
+        // base は既にある。その下の 3 段だけを作る
+        let storage = base.join("a").join("b").join("storage");
+        create_dir(&storage).unwrap();
+        assert_eq!(tracked_count(), Some(3));
+        // もう一度呼んでも、既にある段は控えない
+        create_dir(&storage).unwrap();
+        assert_eq!(tracked_count(), Some(3));
+        // 証明書のディレクトリ（新しく 1 段）とファイル 1 つ
+        let cert = base.join("tls").join("cert.pem");
+        write_atomic(&cert, b"pem", false).unwrap();
+        assert_eq!(tracked_count(), Some(5));
+        assert_eq!(read(&cert).as_deref(), Some(&b"pem"[..]));
+
+        // SAFETY: 引数の無い読み取りだけの呼び出し
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        hand_over_created(Some((Some(uid), Some(gid)))).unwrap();
+        assert_eq!(tracked_count(), None);
+        // 準備の外で書いたファイルは控えない
+        write_atomic(&base.join("tls").join("key.pem"), b"key", true).unwrap();
+        assert_eq!(tracked_count(), None);
+        // 降格しないときは控えを手放すだけ
+        *CREATED.lock().unwrap() = Some(Vec::new());
+        create_dir(&base.join("c")).unwrap();
+        hand_over_created(None).unwrap();
+        assert_eq!(tracked_count(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 持ち主を変えられないとき（root でない利用者が他人の uid へ）は、起動の失敗にできるようエラーを返す
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn hand_over_reports_a_failed_chown() {
+        // SAFETY: 引数の無い読み取りだけの呼び出し
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root は chown できる
+        }
+        let _guard = CREATED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("veil-acme-b513c-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        *CREATED.lock().unwrap() = Some(Vec::new());
+        create_dir(&base.join("storage")).unwrap();
+        let e = hand_over_created(Some((Some(1), None))).unwrap_err();
+        assert!(e.contains("cannot hand the ACME files"), "{e}");
+        assert_eq!(tracked_count(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 仮の証明書は短い期限で作る（目印を読めなくても、期限の確かめで発行に入る）
+    #[test]
+    fn placeholder_certificate_expires_within_the_renewal_window() {
+        let (cert_pem, key_pem) = placeholder_certificate(&["veil.example".to_string()]).unwrap();
+        assert!(key_pem.contains("PRIVATE KEY"));
+        let not_after = x509::pem_not_after(cert_pem.as_bytes()).unwrap();
+        let left = not_after - now_secs();
+        assert!(
+            (PLACEHOLDER_VALIDITY_SECS - 120..=PLACEHOLDER_VALIDITY_SECS + 120).contains(&left),
+            "not_after is {left}s away"
+        );
+        // 既定の更新の猶予（30 日）より短い
+        assert!(left < (AcmeConfig::default().renew_before_days as i64) * 86_400);
+    }
+
+    // 目印を確かめられない（置き場所を読めない）ときは「発行が要る」と見る。以前は `Path::exists` が「無い」と答え、
+    // 期限の遠い仮の証明書のまま、発行に入らなかった
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn unreadable_placeholder_means_issue_is_needed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: 引数の無い読み取りだけの呼び出し
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root は権限の無いディレクトリも読める
+        }
+        let base = std::env::temp_dir().join(format!("veil-acme-b513p-{}", std::process::id()));
+        let storage = base.join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        // 期限の遠い証明書（rcgen の既定）と、読めない置き場所
+        let params = rcgen::CertificateParams::new(vec!["veil.example".to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_path = base.join("cert.pem");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        let st = State {
+            cfg: AcmeConfig {
+                storage_dir: storage.display().to_string(),
+                ..Default::default()
+            },
+            cert_path,
+            key_path: base.join("key.pem"),
+        };
+        // 目印が無く、証明書の期限が遠い → 発行は要らない
+        assert!(matches!(
+            placeholder_state(&storage.join(PLACEHOLDER)),
+            PlaceholderState::Absent
+        ));
+        assert!(!needs_issue(&st));
+        // 置き場所を読めない → 確かめられないので、発行が要る
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            placeholder_state(&storage.join(PLACEHOLDER)),
+            PlaceholderState::Unreadable(_)
+        ));
+        assert!(needs_issue(&st));
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // 目印がある → 発行が要る
+        std::fs::write(storage.join(PLACEHOLDER), b"1").unwrap();
+        assert!(needs_issue(&st));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

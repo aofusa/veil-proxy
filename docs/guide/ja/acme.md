@@ -49,11 +49,13 @@ storage_dir = "/var/lib/veil/acme"
 
 ## 動作の流れ
 
-1. **起動時（特権降格・サンドボックスの前）。** `[tls] cert_path`/`key_path` が無ければ、`domains` 用の **仮の自己署名証明書** を書き込み、
-   TLS リスナーがすぐ起動できるようにして、`storage_dir` に仮証明書であることを示す印を置きます。続いて HTTP-01 の応答リスナーを
-   `challenge_listen` で bind します（ポート 80 には root か `CAP_NET_BIND_SERVICE` が必要で、bind は特権を降格する前に行われます）。
-   証明書のホットリロードは `[tls] auto_reload` の値にかかわらず自動で有効になります。
-2. **発行（ACME スレッド）。** 証明書が仮のもの・読めない・有効期限が `renew_before_days` 以内のいずれかの間、スレッドは ACME アカウント鍵
+1. **起動時（特権降格・サンドボックスの前）。** `[tls] cert_path`/`key_path` が無ければ、`domains` 用の **仮の自己署名証明書**（有効期間は
+   7 日）を書き込み、TLS リスナーがすぐ起動できるようにして、`storage_dir` に仮証明書であることを示す印を置きます。続いて HTTP-01 の
+   応答リスナーを `challenge_listen` で bind します（ポート 80 には root か `CAP_NET_BIND_SERVICE` が必要で、bind は特権を降格する前に
+   行われます）。証明書のホットリロードは `[tls] auto_reload` の値にかかわらず自動で有効になります。その後で特権を降格するとき、
+   この段で veil が作ったディレクトリとファイル（`storage_dir`・証明書のディレクトリ・仮の証明書と鍵・印）は、降格先のユーザーと
+   グループの持ち物になります。既にあったディレクトリの持ち主は変えません。
+2. **発行（ACME スレッド。特権降格の後に動き始めます）。** 証明書が仮のもの・読めない・有効期限が `renew_before_days` 以内のいずれかの間、スレッドは ACME アカウント鍵
    （`storage_dir/account.key`、モード 0600。無ければ生成）を用意し、`domains` で注文し、HTTP-01 のトークンを応答リスナーに公開し、CA の検証を待ち、
    新しい証明書の鍵と CSR を作って finalize し、チェーンをダウンロードします。
 3. **反映。** 秘密鍵、続いて証明書チェーンを `key_path`・`cert_path` へ **原子的に** 書き込みます（同じディレクトリの一時ファイル → `fsync` → `rename`。
@@ -74,8 +76,11 @@ storage_dir = "/var/lib/veil/acme"
 ## 要件と運用
 
 - `domains` の名前がこのサーバを指し、**インターネットからポート 80（TCP）に到達できる** こと（CA は `challenge_listen` に関係なく各名前のポート 80 に接続します）。
-- `cert_path`・`key_path` のディレクトリと `storage_dir` が、特権降格後の実行ユーザで書き込めること。`storage_dir` は永続化してください
-  （コンテナならボリューム）。さもないと起動のたびに新しいアカウントが作られ、レート制限に掛かります。
+- `cert_path`・`key_path` のディレクトリと `storage_dir` が、特権降格後の実行ユーザで書き込めること。veil が起動時に自分で作った
+  ディレクトリは、降格先のユーザーの持ち物になります。既にあるディレクトリはそのままにするので、そのユーザーが書き込めるように
+  しておいてください（`storage_dir` にマウントしたボリュームなど）。書き込めないと、veil は `[ACME] issuance failed` か
+  `[ACME] cannot check …` をログに出して、やり直しを続けます。`storage_dir` は永続化してください（コンテナならボリューム）。
+  さもないと起動のたびに新しいアカウントが作られ、レート制限に掛かります。
 - **Landlock** サンドボックスが有効なら、証明書のディレクトリと `storage_dir` を `landlock_write_paths` に（証明書のディレクトリは
   `landlock_read_paths` にも）含めてください。seccomp は通常のネットワーク系 syscall を許可している必要があります（既定で許可されています）。
   コンテナについては[コンテナでの証明書・秘密鍵](tls.md#コンテナでの証明書秘密鍵)を参照してください。
@@ -100,7 +105,9 @@ tests/acme/pebble_e2e.sh [path/to/veil]      # docker・openssl・curl が必要
 ```
 
 `directory_url = "https://localhost:14000/dir"`、`directory_ca_cert`（Pebble の minica）、`challenge_listen = "[::]:5002"` を使い、
-仮証明書・発行・HTTPS で配信される内容・アカウント鍵と仮証明書の印の状態・鍵ファイルのモード（0600）を検証します。
+仮証明書・発行・HTTPS で配信される内容・アカウント鍵と仮証明書の印の状態・鍵ファイルのモード（0600）を検証します。root で
+`VEIL_ACME_E2E_DROP_USER=<ユーザー>` を付けて回すと、veil を root で起動して `drop_privileges_user` で降格させ、ディレクトリを veil に
+作らせて、発行の後にそれらが降格先のユーザーの持ち物であることも確かめます。
 
 ## 代替: certbot
 

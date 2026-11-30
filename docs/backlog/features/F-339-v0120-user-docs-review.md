@@ -153,6 +153,7 @@ Helm・Grafana のダッシュボード・crates の README・バイナリの文
 | リスナーを bind できないとき、`Bind error on …` を出して終了コード 1 で終わる（v0.11.0 までは残りのリスナーだけで動き続けるか、全部失敗すると終了コード 0 で終わった。解析できない `[[l4]] listen` も起動の失敗になる。B-507） | `security.md` の Privilege Dropping・トラブルシュート（英日）、`examples/config.toml` の `[security]` |
 | `enable_sandbox = true` の名前空間が、プロセスの全部のスレッドに効くようになった（起動の最初に作る。v0.11.0 まではワーカー等の後から作るスレッドだけで、ログ・リロード・VDS・ACME・ヘルスチェックのスレッドは外に残っていた）。マウントも全スレッドで共有するので、`sandbox_tmpfs_mounts`（既定 `/tmp`）の下の設定・証明書はリロードで読めない。`sandbox_unshare_net` では ACME・VDS・OpenTelemetry・ヘルスチェックも通信できない（[B-512](../bugs/B-512-sandbox-namespaces-after-threads.md)） | `security.md` の Namespace Sandbox（英日） |
 | `sandbox_unshare_user = true`・`sandbox_unshare_pid = true`（`enable_sandbox = true` のとき）は設定の誤りになる（`veil -t` と起動。v0.11.0 までは検証を通り、起動の途中で止まった。B-512） | `security.md` の表（英日）、`examples/config.toml` |
+| ACME: root で起動して降格する構成で、veil が起動時に作った `storage_dir`・証明書のディレクトリ・仮の証明書が降格先の利用者の持ち物になる（v0.11.0 までは root の 0700 のまま残り、発行に進まず仮の証明書のまま動き続けた）。仮の証明書の有効期間は 7 日になった（[B-513](../bugs/B-513-acme-storage-unreadable-after-privilege-drop.md)） | `acme.md` の How it works・Requirements and operations（英日） |
 
 参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
 `git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約
