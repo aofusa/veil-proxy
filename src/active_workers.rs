@@ -9,7 +9,8 @@
 //!
 //! - **振り分け**: `SO_REUSEPORT` のグループへ「4 タプルのハッシュ % N」の CBPF を付ける。N の変更は
 //!   プログラムの差し替えだけ（カーネルが入れ替える。接続の受理は止まらない）。
-//!   ワーカーの順とグループの添字を一致させるため、リスナーの `bind` は [`ActiveSet::wait_bind_turn`] で順に行う。
+//!   ワーカーの順とグループの添字を一致させるため、リスナーは起動のスレッドがワーカーの順に `bind` してからワーカーへ
+//!   渡す（`listener_workers::bind_tcp_workers`。特権の降格の前に行う）。
 //! - **既存の接続を動かす**: CBPF は新しい接続にしか効かない。ワーカーへ「閉じる接続の割り当て」（[`take_shed`]）を
 //!   渡し、HTTP/1.1 の応答の区切りで `Connection: close` を返して閉じる（クライアントは張り直して、新しいプログラムで
 //!   振り分けられる）。HTTP/2 の接続は動かさない（GOAWAY を受けて張り直さないクライアントがある。h2load は残りの
@@ -782,8 +783,6 @@ mod imp {
             active: AtomicUsize,
             /// reuseport グループのソケットの複製（-1 = まだ。CBPF の差し替えに使う）
             group_fd: AtomicI32,
-            /// `bind` の順番（ワーカーの順とグループの添字を一致させる）
-            bind_turn: AtomicUsize,
         }
 
         static SETS: Mutex<Vec<&'static ActiveSet>> = Mutex::new(Vec::new());
@@ -800,40 +799,16 @@ mod imp {
                     meters: (0..workers).map(|_| WorkerMeter::default()).collect(),
                     active: AtomicUsize::new(workers),
                     group_fd: AtomicI32::new(-1),
-                    bind_turn: AtomicUsize::new(0),
                 }));
                 SETS.lock().unwrap_or_else(|e| e.into_inner()).push(set);
                 Some(set)
             }
 
-            /// このワーカーの `bind` の順番が来るまで待つ（起動時に 1 回。同時に `bind` するとグループの添字の順が定まらない）
-            pub(crate) fn wait_bind_turn(&self, worker: usize) {
-                let start = Instant::now();
-                while self.bind_turn.load(Ordering::Acquire) != worker {
-                    // 前のワーカーの起動に失敗しても起動を止めない
-                    if start.elapsed() > std::time::Duration::from_secs(10) {
-                        warn!(
-                            "[{}] worker {} gave up waiting for its bind turn",
-                            self.label, worker
-                        );
-                        return;
-                    }
-                    thread::yield_now();
-                }
-            }
-
-            /// ワーカーの `bind` が終わった（`fd` はリスナーのソケット。失敗したら `None`）
-            pub(crate) fn on_bound(&self, worker: usize, fd: Option<RawFd>) {
-                if worker == 0 {
-                    if let Some(fd) = fd {
-                        self.register_group(fd);
-                    }
-                }
-                self.bind_turn.fetch_add(1, Ordering::Release);
-            }
-
-            /// グループの先頭のソケット（最初のワーカーのリスナー）を複製して保持し、全ワーカーへの振り分けを付ける
-            fn register_group(&self, fd: RawFd) {
+            /// グループの先頭のソケット（最初のワーカーのリスナー）を複製して保持し、全ワーカーへの振り分けを付ける。
+            ///
+            /// 起動のスレッドが、グループの全部のソケットをワーカーの順に作った後、ワーカーを起こす前に 1 回呼ぶ
+            /// （グループの添字とワーカーの順が一致している前提）
+            pub(crate) fn register_group(&self, fd: RawFd) {
                 // ワーカーのソケットの寿命と切り離す（複製は制御スレッドと同じくプロセスの終わりまで持つ）
                 // SAFETY: fd は呼び出し側のリスナーの有効な fd。複製を作るだけ
                 let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };

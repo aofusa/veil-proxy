@@ -749,10 +749,70 @@ pub fn run_server(opts: ServerOptions) {
         }
     }
 
-    // 権限降格（設定されている場合）
-    // 注意: 特権ポート（1024未満）を使用する場合は、
-    // CAP_NET_BIND_SERVICEケイパビリティを付与するか、
-    // 権限降格を無効にする必要があります。
+    // ====================
+    // INET のリスナーの bind（B-507）
+    // ====================
+    //
+    // HTTP の TCP・HTTP/3 の UDP・`[[l4]]` の TCP と UDP は、特権の降格の前にこのスレッドで全部 bind する
+    // （降格すると capability が消え、1024 未満のポートを開けない。以前は降格の後に各ワーカーが bind していた）。
+    // ワーカーの順に作って渡すので、reuseport のグループの添字とワーカーの番号が一致する（F-303）。グループの
+    // 持ち主は降格の前の利用者になり、降格後の利用者の別のプロセスは同じグループへ入れない。
+    // 1 本でも失敗したら起動を止める（`STARTUP_COMPLETED` の前なので終了コード 1。一部のリスナーだけで黙って
+    // 動かさない）。UDS は、ソケットのファイルの持ち主を降格後の利用者にするため、降格の後に bind する。
+    let mut bound_tcp: Vec<Vec<crate::runtime::tcp::TcpListener>> =
+        Vec::with_capacity(loaded_config.listeners.len());
+    for spec in loaded_config.listeners.iter() {
+        match crate::listener_workers::bind_tcp_workers(
+            spec,
+            spec.worker_count(num_threads),
+            reuseport_balancing,
+        ) {
+            Ok(listeners) => bound_tcp.push(listeners),
+            Err(e) => {
+                error!(
+                    "Bind error on listener \"{}\" {}: {}",
+                    spec.name, spec.addr, e
+                );
+                return;
+            }
+        }
+    }
+    #[cfg(feature = "http3")]
+    let mut bound_http3: Vec<Vec<crate::udp::QuicUdpSocket>> = Vec::new();
+    #[cfg(feature = "http3")]
+    for spec in loaded_config.listeners.iter() {
+        let Some(addr) = spec.http3 else { continue };
+        match crate::listener_workers::bind_http3_sockets(
+            spec,
+            addr,
+            spec.worker_count(num_threads),
+            loaded_config.http3_config.gso_gro_enabled,
+        ) {
+            Ok(sockets) => bound_http3.push(sockets),
+            Err(e) => {
+                error!(
+                    "Bind error on listener \"{}\" HTTP/3 {} (UDP): {}",
+                    spec.name, addr, e
+                );
+                return;
+            }
+        }
+    }
+    #[cfg(feature = "l4-proxy")]
+    let bound_l4 = match crate::l4::server::bind_l4_listeners(
+        &loaded_config.l4_listeners,
+        num_threads,
+        reuseport_balancing,
+    ) {
+        Ok(sockets) => sockets,
+        Err(e) => {
+            error!("Bind error on {}", e);
+            return;
+        }
+    };
+
+    // 権限降格（設定されている場合）。INET のリスナーは上で bind 済みなので、降格後の利用者に
+    // CAP_NET_BIND_SERVICE は要らない（1024 未満のポートもそのまま使える）。
     if let Err(e) = drop_privileges(&privilege_ids) {
         error!("Failed to drop privileges: {}", e);
         return;
@@ -1076,7 +1136,6 @@ pub fn run_server(opts: ServerOptions) {
     // TCP のリスナー（TLS・平文）を `[server] listen` → `listen_cleartext` → `[[listener]]` の順に起動する（F-260）。
     let worker_env = crate::listener_workers::WorkerEnv {
         core_ids: core_ids.clone(),
-        balancing: reuseport_balancing,
         #[cfg(target_os = "linux")]
         concentrate_connections: loaded_config.concentrate_connections,
         max_conn: max_connections,
@@ -1086,7 +1145,7 @@ pub fn run_server(opts: ServerOptions) {
     // veil 自身が bind した UDS のソケットファイル（グレースフルシャットダウン時に unlink する。F-164）
     #[cfg(unix)]
     let mut unix_socket_paths: Vec<std::path::PathBuf> = Vec::new();
-    for (id, spec) in loaded_config.listeners.iter().enumerate() {
+    for ((id, spec), bound) in loaded_config.listeners.iter().enumerate().zip(bound_tcp) {
         let workers = spec.worker_count(num_threads);
         let listener_acceptor = spec.alpn_profile().map(|p| {
             let config = loaded_config.tls_profiles[p.index()]
@@ -1098,6 +1157,7 @@ pub fn run_server(opts: ServerOptions) {
             id,
             spec,
             workers,
+            bound,
             listener_acceptor,
             &worker_env,
             &mut handles,
@@ -1402,11 +1462,12 @@ pub fn run_server(opts: ServerOptions) {
             let http3_server_base = loaded_config
                 .http3_config
                 .to_http3_config(&loaded_config.tls_cert_path, &loaded_config.tls_key_path);
-            for (spec, addr) in h3_listeners {
+            // ソケットは降格の前に bind 済み（`bound_http3` は HTTP/3 を持つリスナーの順。B-507）
+            for ((spec, addr), sockets) in h3_listeners.into_iter().zip(bound_http3) {
                 total += crate::listener_workers::spawn_http3_listener(
                     spec,
                     addr,
-                    spec.worker_count(num_threads),
+                    sockets,
                     &http3_server_base,
                     &loaded_config.tls_cert_pem,
                     &loaded_config.tls_key_pem,
@@ -1431,10 +1492,10 @@ pub fn run_server(opts: ServerOptions) {
             info!("L4 Stream Proxy");
             info!("Listeners: {}", loaded_config.l4_listeners.len());
             info!("============================================");
+            // ソケットは降格の前に bind 済み（B-507）
             crate::l4::server::spawn_l4_listeners(
                 &loaded_config.l4_listeners,
-                num_threads,
-                loaded_config.reuseport_balancing,
+                bound_l4,
                 loaded_config.performance.cpu_affinity,
             );
         }

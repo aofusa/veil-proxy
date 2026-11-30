@@ -35,6 +35,10 @@ mod pipeline_tests;
 #[path = "standalone/accept_burst_tests.rs"]
 mod accept_burst_tests;
 
+// B-507: INET のリスナーを特権の降格の前に bind する・bind の失敗は起動の失敗
+#[path = "standalone/privilege_tests.rs"]
+mod privilege_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]

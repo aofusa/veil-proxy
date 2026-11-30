@@ -509,16 +509,16 @@ pub(crate) async fn serve_tcp(
 }
 
 /// Serves a listener with a UDP handler (called once per datagram; the reply goes out from the same socket).
-pub(crate) async fn serve_udp(handler: L4UdpFn, listen_addr: SocketAddr, listener: Arc<str>) {
+/// `socket` is already bound to `listen_addr` (the startup thread binds it before privileges are dropped).
+pub(crate) async fn serve_udp(
+    handler: L4UdpFn,
+    socket: crate::runtime::udp::UdpSocket,
+    listen_addr: SocketAddr,
+    listener: Arc<str>,
+) {
     use crate::config::SHUTDOWN_FLAG;
     use std::sync::atomic::Ordering;
-    let socket = match crate::runtime::udp::UdpSocket::bind(listen_addr) {
-        Ok(s) => std::rc::Rc::new(s),
-        Err(e) => {
-            ftlog::error!("[L4:{}] UDP bind error on {}: {}", listener, listen_addr, e);
-            return;
-        }
-    };
+    let socket = std::rc::Rc::new(socket);
     ftlog::info!("[L4:{}] UDP handler listening on {}", listener, listen_addr);
     let mut buf = vec![0u8; 65536];
     let pool = crate::runtime::TaskPool::new();

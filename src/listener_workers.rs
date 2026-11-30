@@ -49,13 +49,24 @@ where
 
 /// リスナーのワーカーがそれぞれ自分専用の `runtime::TcpListener` を得る手段（F-164）。
 ///
-/// - TCP: 各ワーカーが `SO_REUSEPORT` で個別に bind する（従来どおり）。
+/// - TCP: 起動のスレッドが特権の降格の前に、ワーカーの順に `SO_REUSEPORT` で bind・listen したリスナー
+///   （[`bind_tcp_workers`]）を 1 本ずつ受け取る（B-507。降格の後では 1024 未満のポートを開けない）。
 /// - UDS（`cfg(unix)` のみ）: AF_UNIX に `SO_REUSEPORT` は無いため、ワーカー spawn 前に
 ///   `server::bind_unix_listener` で 1 度だけ bind し、各ワーカーはその fd を
-///   `dup(2)` して使う（カーネルが accept を分散する）。
-#[derive(Clone)]
+///   `dup(2)` して使う（カーネルが accept を分散する）。ソケットのファイルの持ち主を降格後の利用者に
+///   するため、こちらは降格の後に bind する。
 enum WorkerListenerSource {
-    Tcp(SocketAddr),
+    /// ワーカーの順に並んだ bind 済みのリスナー（添字 = reuseport グループの添字）
+    Tcp(Vec<TcpListener>),
+    #[cfg(unix)]
+    Unix(Arc<crate::server::OwnedListenerFd>),
+}
+
+/// ワーカー 1 本に渡すリスナー
+enum WorkerListener {
+    /// 起動のスレッドが作った TCP のリスナー
+    Bound(TcpListener),
+    /// ワーカーが `dup(2)` して使う UDS のリスナー
     #[cfg(unix)]
     Unix(Arc<crate::server::OwnedListenerFd>),
 }
@@ -63,12 +74,25 @@ enum WorkerListenerSource {
 impl WorkerListenerSource {
     /// `ListenAddr` から、ワーカー spawn 前の準備（UDS の場合は bind）まで済ませて作る。
     /// `unix_socket_permissions` はリスナーの UDS のパーミッション（8 進数表記の文字列）。
+    /// `bound` は TCP のリスナーの bind 済みのソケット（[`bind_tcp_workers`] の結果。UDS では空）。
     fn prepare(
         addr: &crate::listen_addr::ListenAddr,
         #[cfg_attr(not(unix), allow(unused_variables))] unix_socket_permissions: &str,
+        bound: Vec<TcpListener>,
+        workers: usize,
     ) -> std::io::Result<Self> {
         match addr {
-            crate::listen_addr::ListenAddr::Tcp(a) => Ok(Self::Tcp(*a)),
+            crate::listen_addr::ListenAddr::Tcp(_) => {
+                // 起動の配線の誤りを黙って縮退させない（ワーカーの数だけ bind 済みのはず）
+                if bound.len() != workers {
+                    return Err(std::io::Error::other(format!(
+                        "{} listening sockets were prepared for {} workers",
+                        bound.len(),
+                        workers
+                    )));
+                }
+                Ok(Self::Tcp(bound))
+            }
             #[cfg(unix)]
             crate::listen_addr::ListenAddr::Unix(path) => {
                 let mode = crate::config::parse_unix_socket_permissions(unix_socket_permissions)
@@ -89,19 +113,50 @@ impl WorkerListenerSource {
         }
     }
 
-    /// このワーカー専用の `runtime::TcpListener` を取得する。
-    fn obtain(
-        &self,
-        balancing: ReuseportBalancing,
-        workers: usize,
-        thread_id: usize,
-    ) -> std::io::Result<TcpListener> {
+    /// ワーカーごとのリスナーの列にする（添字 = ワーカーの番号）
+    fn into_workers(self, workers: usize) -> Vec<WorkerListener> {
         match self {
-            Self::Tcp(addr) => create_listener(*addr, balancing, workers, thread_id),
+            Self::Tcp(bound) => bound.into_iter().map(WorkerListener::Bound).collect(),
+            #[cfg(unix)]
+            Self::Unix(fd) => (0..workers)
+                .map(|_| WorkerListener::Unix(Arc::clone(&fd)))
+                .collect(),
+        }
+    }
+}
+
+impl WorkerListener {
+    /// このワーカー専用の `runtime::TcpListener` にする（UDS は共有の fd を複製する）。
+    fn obtain(self) -> std::io::Result<TcpListener> {
+        match self {
+            Self::Bound(listener) => Ok(listener),
             #[cfg(unix)]
             Self::Unix(fd) => fd.dup_listener(),
         }
     }
+}
+
+/// TCP のリスナー 1 個の `workers` 本のソケットを、ワーカーの順に bind・listen する（B-507）。
+///
+/// 起動のスレッドが特権の降格の前に呼ぶ（root で起動して降格する構成でも 1024 未満のポートを開ける。
+/// reuseport のグループの持ち主も降格の前の利用者になる）。ワーカーの順に作るので、グループの添字と
+/// ワーカーの番号が一致する（接続の集約の前提。F-303）。1 本でも失敗したら、作った分を閉じてエラーを返す
+/// （一部のワーカーだけで黙って動かさない）。UDS のリスナーは降格の後に bind するので空を返す。
+pub(crate) fn bind_tcp_workers(
+    spec: &ListenerSpec,
+    workers: usize,
+    balancing: ReuseportBalancing,
+) -> std::io::Result<Vec<TcpListener>> {
+    let addr = match &spec.addr {
+        crate::listen_addr::ListenAddr::Tcp(addr) => *addr,
+        #[cfg(unix)]
+        crate::listen_addr::ListenAddr::Unix(_) => return Ok(Vec::new()),
+    };
+    let mut listeners = Vec::with_capacity(workers);
+    for thread_id in 0..workers {
+        listeners.push(create_listener(addr, balancing, workers, thread_id)?);
+    }
+    Ok(listeners)
 }
 
 /// 全リスナーのワーカーで共有する起動時の値
@@ -109,7 +164,6 @@ impl WorkerListenerSource {
 pub(crate) struct WorkerEnv {
     /// CPU アフィニティのコア（リスナーごとに先頭のコアから割り当てる。今までと同じ）
     pub core_ids: Option<Vec<core_affinity::CoreId>>,
-    pub balancing: ReuseportBalancing,
     /// 接続を負荷に見合う本数のワーカーへ集約する（Linux の TCP リスナーのみ。F-303・B-363）
     #[cfg(target_os = "linux")]
     pub concentrate_connections: bool,
@@ -192,18 +246,21 @@ pub(crate) fn pin_to_core(label: &str, thread_id: usize, core: Option<core_affin
 /// TCP のリスナー 1 個（TLS か平文）の `workers` 本のワーカーを起動する。
 ///
 /// `id` はリスナーの id（`RuntimeConfig::cleartext` の添字）。`acceptor` は TLS のリスナーのとき
-/// （そのリスナーの ALPN のプロファイルのもの）。UDS を bind したらそのパスを返す（終了時に消す）。
+/// （そのリスナーの ALPN のプロファイルのもの）。`bound` は [`bind_tcp_workers`] が作った bind 済みのソケット
+/// （UDS では空）。UDS を bind したらそのパスを返す（終了時に消す）。
 pub(crate) fn spawn_tcp_listener(
     id: usize,
     spec: &ListenerSpec,
     workers: usize,
+    bound: Vec<TcpListener>,
     acceptor: Option<TlsAcceptor>,
     env: &WorkerEnv,
     handles: &mut Vec<thread::JoinHandle<()>>,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
     // F-164: UDS の場合はワーカー spawn 前に 1 度だけ bind する
     // （AF_UNIX には SO_REUSEPORT が無いため）。
-    let source = WorkerListenerSource::prepare(&spec.addr, &spec.unix_socket_permissions)?;
+    let source =
+        WorkerListenerSource::prepare(&spec.addr, &spec.unix_socket_permissions, bound, workers)?;
     #[cfg(unix)]
     let unix_path = source.unix_socket_path().map(|p| p.to_path_buf());
     #[cfg(not(unix))]
@@ -215,7 +272,7 @@ pub(crate) fn spawn_tcp_listener(
         Some(acceptor) => spawn_workers(
             &label,
             workers,
-            &source,
+            source,
             env,
             handles,
             move |stream: TcpStream, peer_addr: SocketAddr| {
@@ -229,7 +286,7 @@ pub(crate) fn spawn_tcp_listener(
             spawn_workers(
                 &label,
                 workers,
-                &source,
+                source,
                 env,
                 handles,
                 move |stream: TcpStream, peer_addr: SocketAddr| {
@@ -239,7 +296,7 @@ pub(crate) fn spawn_tcp_listener(
             // 平文のリスナーは http2 feature が要る（設定の検証で止めている）
             #[cfg(not(feature = "http2"))]
             {
-                let _ = id;
+                let _ = (id, source);
                 return Err(std::io::Error::other(
                     "plaintext listeners need a build with the http2 feature",
                 ));
@@ -254,7 +311,7 @@ pub(crate) fn spawn_tcp_listener(
 fn spawn_workers<S, Fut>(
     label: &Arc<str>,
     workers: usize,
-    source: &WorkerListenerSource,
+    source: WorkerListenerSource,
     env: &WorkerEnv,
     handles: &mut Vec<thread::JoinHandle<()>>,
     serve: S,
@@ -264,17 +321,22 @@ fn spawn_workers<S, Fut>(
 {
     // Linux の TCP リスナーは接続を負荷に見合う本数のワーカーへ集約する（UDS は SO_REUSEPORT が無い。F-303）
     #[cfg(target_os = "linux")]
-    let active_set =
-        if env.concentrate_connections && matches!(source, WorkerListenerSource::Tcp(_)) {
-            crate::active_workers::ActiveSet::new(label, workers)
-        } else {
-            None
-        };
-    for thread_id in 0..workers {
-        let source = source.clone();
+    let active_set = match &source {
+        WorkerListenerSource::Tcp(bound) if env.concentrate_connections => {
+            let set = crate::active_workers::ActiveSet::new(label, workers);
+            // グループの全部のソケットはワーカーの順に作ってある（`bind_tcp_workers`）。先頭のソケットで
+            // グループへ振り分けを付ける（F-303。ワーカーを起こす前に 1 回）
+            if let (Some(set), Some(first)) = (set, bound.first()) {
+                use crate::runtime::handle::AsRawFd as _;
+                set.register_group(first.as_raw_fd());
+            }
+            set
+        }
+        _ => None,
+    };
+    for (thread_id, worker_listener) in source.into_workers(workers).into_iter().enumerate() {
         let serve = serve.clone();
         let label = label.clone();
-        let balancing = env.balancing;
         let max_conn = env.max_conn;
         let assigned_core = env.core_for(thread_id);
         #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
@@ -284,29 +346,20 @@ fn spawn_workers<S, Fut>(
             pin_to_core(&label, thread_id, assigned_core);
 
             crate::runtime::block_on(async move {
-                // グループの添字とワーカーの順を一致させる（F-303。アクティブセットはグループの先頭の N 本）
-                #[cfg(target_os = "linux")]
-                if let Some(set) = active_set {
-                    set.wait_bind_turn(thread_id);
-                }
-                let listener = match source.obtain(balancing, workers, thread_id) {
+                // TCP は起動のスレッドが bind 済み（B-507）。ここで失敗し得るのは UDS の fd の複製だけ
+                let listener = match worker_listener.obtain() {
                     Ok(l) => l,
                     Err(e) => {
                         error!("[{} {}] Bind error: {}", label, thread_id, e);
-                        #[cfg(target_os = "linux")]
-                        if let Some(set) = active_set {
-                            set.on_bound(thread_id, None);
-                        }
                         return;
                     }
                 };
+                // アクティブセットはグループの先頭の N 本（F-303。添字 = ワーカーの番号）
                 #[cfg(target_os = "linux")]
                 if let Some(set) = active_set {
-                    use crate::runtime::handle::AsRawFd as _;
-                    set.on_bound(thread_id, Some(listener.as_raw_fd()));
                     set.attach_current_worker(thread_id);
                 }
-                // capability mode・pledge・sandbox_init のバリア: bind 完了を通知（コールドパス。B-163）
+                // capability mode・pledge・sandbox_init のバリア: リスナーを受け取ったことを通知（コールドパス。B-163）
                 #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
                 listeners_ready.fetch_add(1, std::sync::atomic::Ordering::Release);
 
@@ -535,7 +588,42 @@ fn http3_worker_count(requested: usize) -> usize {
     }
 }
 
-/// HTTP/3（QUIC/UDP）のリスナー 1 個の `workers` 本のワーカーを起動し、起動した本数を返す。
+/// HTTP/3 のリスナー 1 個の全ワーカーの UDP ソケットを、ワーカーの順に続けて bind する。
+///
+/// B-402: 全ワーカーのソケットは、ワーカーを起こす前に続けて bind する。UDP は SO_REUSEPORT の振り分けが受信の
+/// たびに掛かり（TCP は確立した接続を振り分け直さない）、グループのソケットの数が変わるとフローの振り先が変わる。
+/// 以前は各ワーカーが QUIC の設定を組んでから自分で bind していたので、その間に始まった QUIC の接続は、後から
+/// 加わったソケットへ続きのパケットが振り分けられ、接続を知らないワーカーに捨てられて止まった。
+///
+/// B-507: 起動のスレッドが特権の降格の前に呼ぶ（降格の後では 1024 未満の UDP のポートを開けない）。1 本でも
+/// 失敗したら、作った分を閉じてエラーを返す（以前は残りのソケットだけで動き続けた）。
+#[cfg(feature = "http3")]
+pub(crate) fn bind_http3_sockets(
+    spec: &ListenerSpec,
+    addr: SocketAddr,
+    workers: usize,
+    gso_gro_enabled: bool,
+) -> std::io::Result<Vec<crate::udp::QuicUdpSocket>> {
+    let requested = workers;
+    let workers = http3_worker_count(requested);
+    if workers != requested {
+        info!(
+            "listener \"{}\" HTTP/3 runs one worker on this platform ({} configured): a UDP port cannot be shared between sockets here",
+            spec.name, requested
+        );
+    }
+    let mut sockets = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        sockets.push(crate::udp::QuicUdpSocket::bind_reuseport_with_gso(
+            addr,
+            gso_gro_enabled,
+        )?);
+    }
+    Ok(sockets)
+}
+
+/// HTTP/3（QUIC/UDP）のリスナー 1 個のワーカーを、bind 済みのソケット（[`bind_http3_sockets`]）の数だけ起動し、
+/// 起動した本数を返す。
 ///
 /// TCP 側と同様に thread-per-core: 各ワーカーが SO_REUSEPORT UDP ソケットを持ち、カーネルがフロー（5-tuple）
 /// 単位でパケットを分散する。QUIC 状態はワーカー内で完結する（スレッドローカルの `H3_SEND_SCRATCH` 等は
@@ -548,7 +636,7 @@ fn http3_worker_count(requested: usize) -> usize {
 pub(crate) fn spawn_http3_listener(
     spec: &ListenerSpec,
     addr: SocketAddr,
-    workers: usize,
+    sockets: Vec<crate::udp::QuicUdpSocket>,
     base: &crate::http3_server::Http3ServerConfig,
     cert_pem: &Arc<Vec<u8>>,
     key_pem: &Arc<Vec<u8>>,
@@ -556,27 +644,7 @@ pub(crate) fn spawn_http3_listener(
     env: &WorkerEnv,
     handles: &mut Vec<thread::JoinHandle<()>>,
 ) -> usize {
-    let requested = workers;
-    let workers = http3_worker_count(requested);
-    if workers != requested {
-        info!(
-            "listener \"{}\" HTTP/3 runs one worker on this platform ({} configured): a UDP port cannot be shared between sockets here",
-            spec.name, requested
-        );
-    }
     let label = format!("{} HTTP/3", spec.name);
-    // B-402: 全ワーカーの UDP ソケットを、ワーカーを起こす前にここで続けて bind する。UDP は SO_REUSEPORT の
-    // 振り分けが受信のたびに掛かり（TCP は確立した接続を振り分け直さない）、グループのソケットの数が変わると
-    // フローの振り先が変わる。以前は各ワーカーが QUIC の設定を組んでから自分で bind していたので、その間に
-    // 始まった QUIC の接続は、後から加わったソケットへ続きのパケットが振り分けられ、接続を知らないワーカーに
-    // 捨てられて止まった（並列の試験の起動直後に応答の待ちが時間切れになった）。
-    let mut sockets = Vec::with_capacity(workers);
-    for thread_id in 0..workers {
-        match crate::udp::QuicUdpSocket::bind_reuseport_with_gso(addr, base.gso_gro_enabled) {
-            Ok(socket) => sockets.push(socket),
-            Err(e) => error!("[{} {}] Server error: {}", label, thread_id, e),
-        }
-    }
     info!(
         "listener \"{}\" HTTP/3 {} (UDP) workers={}",
         spec.name,

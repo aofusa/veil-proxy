@@ -49,7 +49,7 @@ use crate::l4::proxy::{
 use crate::runtime::time::timeout;
 use crate::runtime::udp::UdpSocket;
 use crate::runtime::TaskPool;
-use ftlog::{debug, error, info, warn};
+use ftlog::{debug, info, warn};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -77,12 +77,13 @@ struct UdpSession {
 
 /// L4 UDP リスナーを処理する（server.rs から呼ぶ）。
 ///
-/// リスナー UDP ソケットを bind し、`recvfrom` ループでクライアントパケットを
-/// セッションテーブルへ振り分ける。TCP の accept ループと異なり、コネクションレスの
+/// bind 済みのリスナーの UDP ソケット（起動のスレッドが特権の降格の前に作る。B-507）の `recvfrom` ループで、
+/// クライアントパケットをセッションテーブルへ振り分ける。TCP の accept ループと異なり、コネクションレスの
 /// ため単一の UDP ソケットに対する受信ループのみで完結する。
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_l4_udp_listener(
     listen_addr: SocketAddr,
+    socket: UdpSocket,
     config: Arc<L4ListenerConfig>,
     upstream_targets: Arc<Vec<L4UpstreamTarget>>,
     rr_state: Arc<RoundRobinState>,
@@ -90,16 +91,7 @@ pub async fn handle_l4_udp_listener(
     listener_counter: Arc<L4ConnectionCounter>,
     health_state: L4HealthState,
 ) {
-    let listener = match UdpSocket::bind(listen_addr) {
-        Ok(s) => Rc::new(s),
-        Err(e) => {
-            error!(
-                "[L4:{}] UDP bind error on {}: {}",
-                config.name, listen_addr, e
-            );
-            return;
-        }
-    };
+    let listener = Rc::new(socket);
 
     info!("[L4:{}] UDP listening on {}", config.name, listen_addr);
 

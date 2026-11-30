@@ -15,7 +15,97 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// L4（TCP/UDP）リスナー群を起動する。
+/// 起動のスレッドが特権の降格の前に作った、`[[l4]]` のリスナー 1 個ぶんのソケット（B-507）
+pub enum L4Sockets {
+    /// 起動しないリスナー（上流が無い）
+    Skipped,
+    /// TCP: ワーカーの順に並んだ `SO_REUSEPORT` のリスナー（添字 = ワーカーの番号）
+    Tcp {
+        addr: SocketAddr,
+        listeners: Vec<crate::runtime::tcp::TcpListener>,
+    },
+    /// UDP: 1 本のソケット（受信は 1 スレッド）
+    Udp {
+        addr: SocketAddr,
+        socket: crate::runtime::udp::UdpSocket,
+    },
+}
+
+/// `[[l4]]` のリスナーのソケットを `listeners` の順に bind する（結果も同じ並び。B-507）。
+///
+/// 起動のスレッドが特権の降格の前に呼ぶ（降格の後では 1024 未満のポートを開けない）。listen の解析・bind の
+/// 失敗はエラーで返す（以前は各スレッドがログを出すだけで、残りのリスナーで動き続けた）。エラーにはリスナーの
+/// 名前とアドレスを付ける。
+pub fn bind_l4_listeners(
+    listeners: &[L4ListenerConfig],
+    num_threads: usize,
+    balancing: crate::config::ReuseportBalancing,
+) -> std::io::Result<Vec<L4Sockets>> {
+    let mut bound = Vec::with_capacity(listeners.len());
+    for config in listeners {
+        bound.push(
+            bind_l4_listener(config, num_threads, balancing).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("L4 listener \"{}\" {}: {}", config.name, config.listen, e),
+                )
+            })?,
+        );
+    }
+    Ok(bound)
+}
+
+fn bind_l4_listener(
+    config: &L4ListenerConfig,
+    num_threads: usize,
+    balancing: crate::config::ReuseportBalancing,
+) -> std::io::Result<L4Sockets> {
+    // F-192: ネイティブハンドラのリスナーは上流を使わず、ソケットの種類はハンドラが決める
+    #[cfg(feature = "l4-handler")]
+    let (protocol, has_handler) = match &config.handler {
+        Some(name) => match crate::api::l4::lookup(name) {
+            Some(crate::api::l4::L4Handler::Udp(_)) => (L4Protocol::Udp, true),
+            Some(crate::api::l4::L4Handler::Tcp(_)) => (L4Protocol::Tcp, true),
+            None => return Err(std::io::Error::other(format!("unknown handler '{}'", name))),
+        },
+        None => (config.protocol, false),
+    };
+    #[cfg(not(feature = "l4-handler"))]
+    let (protocol, has_handler) = (config.protocol, false);
+
+    if !has_handler && config.upstreams.is_empty() {
+        warn!("[L4:{}] no upstreams configured, skipping", config.name);
+        return Ok(L4Sockets::Skipped);
+    }
+    let addr: SocketAddr = config.listen.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid listen address: {}", e),
+        )
+    })?;
+    match protocol {
+        L4Protocol::Udp => Ok(L4Sockets::Udp {
+            addr,
+            socket: crate::runtime::udp::UdpSocket::bind(addr)?,
+        }),
+        L4Protocol::Tcp => {
+            // F-156: 全リスナー作成経路を `create_listener` に統一する（SO_REUSEPORT(_LB) の分散と
+            // FreeBSD capsicum のリスナー fd の権利の制限を L4 にも適用する）。ワーカーの順に作る
+            let mut listeners = Vec::with_capacity(num_threads);
+            for thread_id in 0..num_threads {
+                listeners.push(crate::server::create_listener(
+                    addr,
+                    balancing,
+                    num_threads,
+                    thread_id,
+                )?);
+            }
+            Ok(L4Sockets::Tcp { addr, listeners })
+        }
+    }
+}
+
+/// L4（TCP/UDP）リスナー群を、bind 済みのソケット（[`bind_l4_listeners`] の結果）で起動する。
 ///
 /// # マルチワーカー化（F-156）について
 ///
@@ -40,22 +130,21 @@ use std::time::Duration;
 /// では見送る。
 pub fn spawn_l4_listeners(
     listeners: &[L4ListenerConfig],
-    num_threads: usize,
-    balancing: crate::config::ReuseportBalancing,
+    sockets: Vec<L4Sockets>,
     cpu_affinity: crate::config::CpuAffinity,
 ) {
     // CPU コアピン留め用のコア ID 一覧（HTTP のワーカーと同じ `[performance] cpu_affinity`。F-310）
     let core_ids = crate::listener_workers::worker_core_ids(cpu_affinity);
 
-    for config in listeners {
+    for (config, sockets) in listeners.iter().zip(sockets) {
         // F-192: ネイティブハンドラのリスナーは上流を使わない（別ループで処理する）。
         #[cfg(feature = "l4-handler")]
         if let Some(name) = &config.handler {
-            spawn_l4_handler_listener(config, name, num_threads, balancing);
+            spawn_l4_handler_listener(config, name, sockets);
             continue;
         }
-        if config.upstreams.is_empty() {
-            warn!("[L4:{}] no upstreams configured, skipping", config.name);
+        // 上流の無いリスナーは bind の段で飛ばしてある（警告も出してある）
+        if matches!(sockets, L4Sockets::Skipped) {
             continue;
         }
 
@@ -88,8 +177,12 @@ pub fn spawn_l4_listeners(
         let health_state = new_health_state(n_upstreams);
         spawn_l4_health_checker(config.clone(), health_state.clone());
 
-        match config.protocol {
-            L4Protocol::Udp => {
+        match sockets {
+            L4Sockets::Skipped => {}
+            L4Sockets::Udp {
+                addr: listen_addr,
+                socket,
+            } => {
                 // UDP は現状維持でシングルスレッドのまま（上のドキュメントコメント参照）。
                 info!(
                     "[L4:{}] starting {:?} listener on {} ({} upstreams, lb={:?}, idle_timeout={}s)",
@@ -109,20 +202,10 @@ pub fn spawn_l4_listeners(
                 let health_state = health_state.clone();
 
                 thread::spawn(move || {
-                    let listen_addr: SocketAddr = match config.listen.parse() {
-                        Ok(addr) => addr,
-                        Err(e) => {
-                            error!(
-                                "[L4:{}] invalid listen address '{}': {}",
-                                config.name, config.listen, e
-                            );
-                            return;
-                        }
-                    };
-
                     crate::runtime::block_on(async move {
                         handle_l4_udp_listener(
                             listen_addr,
+                            socket,
                             config,
                             upstream_targets,
                             rr_state,
@@ -134,17 +217,11 @@ pub fn spawn_l4_listeners(
                     });
                 });
             }
-            L4Protocol::Tcp => {
-                let listen_addr: SocketAddr = match config.listen.parse() {
-                    Ok(addr) => addr,
-                    Err(e) => {
-                        error!(
-                            "[L4:{}] invalid listen address '{}': {}",
-                            config.name, config.listen, e
-                        );
-                        continue;
-                    }
-                };
+            L4Sockets::Tcp {
+                addr: listen_addr,
+                listeners: bound,
+            } => {
+                let num_threads = bound.len();
 
                 info!(
                     "[L4:{}] starting {:?} listener on {} ({} upstreams, lb={:?}, idle_timeout={}s, {} workers)",
@@ -164,15 +241,13 @@ pub fn spawn_l4_listeners(
                     num_threads,
                 );
 
-                for thread_id in 0..num_threads {
+                for (thread_id, listener) in bound.into_iter().enumerate() {
                     let config = config.clone();
                     let upstream_targets = upstream_targets.clone();
                     let rr_state = rr_state.clone();
                     let conn_counters = conn_counters.clone();
                     let listener_counter = listener_counter.clone();
                     let health_state = health_state.clone();
-                    // `ReuseportBalancing` は `Copy` なので、move クロージャは値コピーを
-                    // 取り込む（明示的な再束縛は不要）。
                     let assigned_core = core_ids.as_ref().map(|ids| ids[thread_id % ids.len()]);
 
                     // spawn 失敗時のログ用にリスナー名だけ先に控える（`config` は
@@ -195,25 +270,7 @@ pub fn spawn_l4_listeners(
                                 );
 
                                 crate::runtime::block_on(async move {
-                                    // F-156: 全リスナー作成経路を `create_listener` に統一する
-                                    // ことで SO_REUSEPORT(_LB) 分散と FreeBSD capsicum の
-                                    // リスナー fd 権利制限を L4 にも適用する。
-                                    let listener = match crate::server::create_listener(
-                                        listen_addr,
-                                        balancing,
-                                        num_threads,
-                                        thread_id,
-                                    ) {
-                                        Ok(l) => l,
-                                        Err(e) => {
-                                            error!(
-                                                "[L4:{} Worker {}] bind error on {}: {}",
-                                                config.name, thread_id, listen_addr, e
-                                            );
-                                            return;
-                                        }
-                                    };
-
+                                    // リスナーは起動のスレッドが `create_listener` で bind 済み（B-507）
                                     info!(
                                         "[L4:{} Worker {}] listening on {}",
                                         config.name, thread_id, listen_addr
@@ -333,50 +390,54 @@ pub fn spawn_l4_listeners(
 /// ネイティブ L4 ハンドラのリスナーを起動する（F-192、`l4-handler` feature）。
 ///
 /// TCP はワーカーごとに SO_REUSEPORT のリスナーを持ち（`create_listener`）、接続を登録した
-/// ハンドラで処理する。UDP は従来の L4 UDP と同じく 1 スレッド。
+/// ハンドラで処理する。UDP は従来の L4 UDP と同じく 1 スレッド。ソケットは起動のスレッドが bind 済み
+/// （[`bind_l4_listeners`]。種類はハンドラの種類に合わせて作ってある）。
 #[cfg(feature = "l4-handler")]
-fn spawn_l4_handler_listener(
-    config: &L4ListenerConfig,
-    name: &str,
-    num_threads: usize,
-    balancing: crate::config::ReuseportBalancing,
-) {
+fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4Sockets) {
     use crate::api::l4::L4Handler;
     let Some(handler) = crate::api::l4::lookup(name) else {
         error!("[L4:{}] unknown handler '{}'", config.name, name);
         return;
     };
-    let listen_addr: SocketAddr = match config.listen.parse() {
-        Ok(a) => a,
-        Err(e) => {
-            error!(
-                "[L4:{}] invalid listen address '{}': {}",
-                config.name, config.listen, e
-            );
-            return;
-        }
-    };
     let listener_name: Arc<str> = Arc::from(config.name.as_str());
     let idle = Duration::from_secs(config.idle_timeout_secs.max(1));
     let max_conn = config.max_connections;
-    match handler {
-        L4Handler::Udp(h) => {
+    match (handler, sockets) {
+        (
+            L4Handler::Udp(h),
+            L4Sockets::Udp {
+                addr: listen_addr,
+                socket,
+            },
+        ) => {
             info!(
                 "[L4:{}] starting UDP native handler '{}' on {}",
                 config.name, name, listen_addr
             );
             thread::spawn(move || {
-                crate::runtime::block_on(crate::api::l4::serve_udp(h, listen_addr, listener_name));
+                crate::runtime::block_on(crate::api::l4::serve_udp(
+                    h,
+                    socket,
+                    listen_addr,
+                    listener_name,
+                ));
                 crate::runtime::shutdown_thread();
             });
         }
-        L4Handler::Tcp(h) => {
+        (
+            L4Handler::Tcp(h),
+            L4Sockets::Tcp {
+                addr: listen_addr,
+                listeners: bound,
+            },
+        ) => {
+            let num_threads = bound.len();
             info!(
                 "[L4:{}] starting TCP native handler '{}' on {} ({} workers)",
                 config.name, name, listen_addr, num_threads
             );
             let counter = Arc::new(L4ConnectionCounter::new());
-            for thread_id in 0..num_threads {
+            for (thread_id, listener) in bound.into_iter().enumerate() {
                 let h = h.clone();
                 let listener_name = listener_name.clone();
                 let counter = counter.clone();
@@ -384,21 +445,6 @@ fn spawn_l4_handler_listener(
                     .stack_size(8 * 1024 * 1024)
                     .spawn(move || {
                         crate::runtime::block_on(async move {
-                            let listener = match crate::server::create_listener(
-                                listen_addr,
-                                balancing,
-                                num_threads,
-                                thread_id,
-                            ) {
-                                Ok(l) => l,
-                                Err(e) => {
-                                    error!(
-                                        "[L4:{} Worker {}] bind error on {}: {}",
-                                        listener_name, thread_id, listen_addr, e
-                                    );
-                                    return;
-                                }
-                            };
                             let conn_pool = crate::runtime::TaskPool::new();
                             let mut backoff = crate::listener_workers::AcceptBackoff::new();
                             let backoff_label = format!("L4:{} Worker", listener_name);
@@ -469,5 +515,10 @@ fn spawn_l4_handler_listener(
                 }
             }
         }
+        // bind の段はハンドラの種類に合わせてソケットを作るので、ここには来ない
+        _ => error!(
+            "[L4:{}] handler '{}' does not match the sockets prepared for the listener",
+            config.name, name
+        ),
     }
 }

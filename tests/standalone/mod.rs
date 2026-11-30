@@ -173,6 +173,23 @@ impl VeilProcess {
         }
     }
 
+    /// シグナルを送らずに、プロセスが自分で終わるのを待つ（最大 `wait`）。終わっていれば終了コードを返す
+    /// （起動の失敗で終わることを確かめる試験用。終わらなければ None で、プロセスはそのまま残る）。
+    pub fn wait_exit(&mut self, wait: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Ok(Some(st)) = self.child.as_mut()?.try_wait() {
+                // 回収済みの pid へ Drop がシグナルを送らないようにする
+                self.child = None;
+                return Some(st);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// SIGTERM を送り、終了を待つ（最大 `wait`）。終了コードを返す（タイムアウトなら None）。
     pub fn terminate(&mut self, wait: Duration) -> Option<std::process::ExitStatus> {
         let mut child = self.child.take()?;
