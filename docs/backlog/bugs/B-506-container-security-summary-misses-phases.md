@@ -157,7 +157,7 @@ Docker での負の確かめが残る。2026-11-28 起票、feat/v0120-docs-clea
 
 残り（確かめ）:
 
-- [ ] suite（musl）の結果（run 46481584826。実行中）
+- [x] suite（musl）の結果（run 46481584826。成功）
 - [ ] 負の確かめ（aofish の Docker）: syscall_chaos に検出を作ると failed になり `run.sh` が 1 で終わる、h3spec を消したハーネスで
   `REQUIRED=1` が failed になる、サニタイザのビルドを失敗させると e2e_sanitizer が failed になる
 
