@@ -196,8 +196,10 @@ enable_sandbox_macos = true
 #### 5. namespace サンドボックス（bubblewrap 相当、Linux）
 
 `enable_sandbox = true` で、Linux の namespace 分離・bind mount・ケイパビリティの制限を適用し、bubblewrap と同等の分離を
-実現します。root または `CAP_SYS_ADMIN` が必要です。適用の順は、サンドボックスの namespace とマウント、権限降格、サンドボックスの締め付け（`PR_SET_NO_NEW_PRIVS`・ケイパビリティ）、Landlock、seccomp です。
-サンドボックスと Landlock は併用できます。
+実現します。root または `CAP_SYS_ADMIN` が必要です。namespace は起動の最初、スレッドを 1 本も作る前に作るので、プロセスの
+全部のスレッド（ワーカーのほか、ログ・リロード・ACME・VDS・ヘルスチェックのスレッドも）がその中に入ります。残りは設定を
+読み込んだ後に、サンドボックスのマウントとホスト名、リスナー、権限降格、サンドボックスの締め付け（`PR_SET_NO_NEW_PRIVS`・
+ケイパビリティ）、Landlock、seccomp の順で適用します。サンドボックスと Landlock は併用できます。
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
@@ -205,9 +207,9 @@ enable_sandbox_macos = true
 | `sandbox_unshare_mount` | Mount namespace分離 | `true` |
 | `sandbox_unshare_uts` | UTS namespace分離（ホスト名隔離） | `true` |
 | `sandbox_unshare_ipc` | IPC namespace分離 | `true` |
-| `sandbox_unshare_pid` | PID namespace分離 | `false` |
-| `sandbox_unshare_user` | User namespace分離 | `false` |
-| `sandbox_unshare_net` | Network namespace分離（**警告: 通信不可**） | `false` |
+| `sandbox_unshare_pid` | 使えません。`true` は設定のエラーになります（PID namespace を分けたプロセスは、その後スレッドを作れません）。PID namespace が要るときは、その最初のプロセスとして veil を起動します（コンテナ、または `unshare --pid --fork`） | `false` |
+| `sandbox_unshare_user` | 使えません。`true` は設定のエラーになります（veil は新しい user namespace にユーザー ID を対応付けません）。user namespace が要るときは、コンテナか bubblewrap の中で veil を動かします | `false` |
+| `sandbox_unshare_net` | Network namespace分離（**警告: 通信不可**。リスナーに namespace の外から届かず、veil から上流・ACME・VDS・OpenTelemetry の送り先にも届きません） | `false` |
 | `sandbox_keep_capabilities` | 保持するケイパビリティ（それ以外は全て落とします。優先されます） | `[]` |
 | `sandbox_drop_capabilities` | 落とすケイパビリティ | `[]` |
 | `sandbox_ro_bind_mounts` | 読み取り専用バインドマウント（`source:dest` 形式） | `/usr`・`/lib`・`/lib64`・`/etc/ssl`・`/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf`・`/etc/gai.conf`・`/run/systemd/resolve`・`/etc/passwd`・`/etc/group`（それぞれ同じパスへ） |
@@ -222,6 +224,13 @@ enable_sandbox_macos = true
 読み取り専用で bind マウントします（既定のエントリはどれも同じパスなので、その場で読み取り専用にマウントし直します）。載せない
 パスはホストのままです。マウントするのは `sandbox_unshare_mount = true`（既定）のときだけで、`false` では bind・tmpfs・`/proc`・`/dev` の
 どれもマウントしません。キーを指定すると既定の一覧を置き換えます。読み書きできるパスそのものを絞るには Landlock を使ってください。
+
+マウントの namespace は全部のスレッドで共有するので、リロードのスレッドもワーカーと同じマウントを見ます。
+`sandbox_tmpfs_mounts` のパス（既定は `/tmp`）の下に置いた設定ファイル・証明書・ACME のディレクトリは、起動時にはマウントの前に
+読めますが、リロードでは読み直せません。そうしたファイルは、これらのパスの外に置いてください。
+
+namespace を作れるのは、プロセスのスレッドが 1 本のうちだけです。既にスレッドを起動しているプログラムに veil をライブラリとして
+組み込んだ場合は、起動が失敗します。`allow_security_failures = true` なら警告を出して、namespace・マウント・ホスト名なしで動きます。
 
 bind・tmpfs・`/proc`・`/dev` のマウントに失敗すると、`allow_security_failures = true` でない限り起動を止めます。ソースが無い
 bind（環境によっては `/lib64` など）は飛ばします。起動時のセキュリティの状態に失敗したマウントが出ます。`sandbox_mount_dev` は

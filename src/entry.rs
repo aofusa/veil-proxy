@@ -178,10 +178,43 @@ pub fn run_server(opts: ServerOptions) {
             .expect("Failed to install rustls crypto provider");
     }
 
-    // ログ設定を先に読み込む（ログ初期化前）
-    // 設定ファイルが読めない場合はデフォルト設定を使用
-    let logging_config =
-        load_logging_config(&config_path).unwrap_or_else(|_| LoggingConfigSection::default());
+    // ログの設定と [security] を先に読み込む（ログ初期化前）
+    // 設定ファイルが読めない場合はデフォルト設定を使用（誤りは後の load_config が報告する）
+    let early = load_early_sections(&config_path).ok();
+    let logging_config = early
+        .as_ref()
+        .map(|e| e.logging.clone())
+        .unwrap_or_default();
+
+    // サンドボックスの名前空間は、最初のスレッド（下の init_logging が作るログのスレッド）より前に作る。
+    // `unshare(2)` は呼んだスレッドにだけ効くので、スレッドを作った後では、先に作ったスレッド（ログ・リロード・
+    // VDS・ACME・ヘルスチェック等）が名前空間の外に残る。マウントとホスト名は設定を読み込んだ後に行う
+    // （既定の tmpfs の /tmp を、設定・証明書を読む前に掛けない）。ログの前なので、結果は控えておいて後で出す。
+    #[cfg(target_os = "linux")]
+    let early_namespaces = match early
+        .as_ref()
+        .filter(|e| e.wants_sandbox_namespaces())
+        .map(|e| &e.security)
+    {
+        Some(sec) => {
+            let requested = NamespaceRequest::from(sec);
+            match crate::security::unshare_sandbox_namespaces(&build_namespace_only_config(sec)) {
+                Ok(created) => EarlyNamespaces::Created { requested, created },
+                Err(e) if sec.allow_security_failures => EarlyNamespaces::Failed(e.to_string()),
+                Err(e) => {
+                    use std::io::Write as _;
+                    let mut err = std::io::stderr();
+                    let _ = writeln!(err, "veil: failed to create the sandbox namespaces: {}", e);
+                    let _ = writeln!(
+                        err,
+                        "veil: server startup aborted; to allow failures, set allow_security_failures = true in the [security] section"
+                    );
+                    return;
+                }
+            }
+        }
+        _ => EarlyNamespaces::NotRequested,
+    };
 
     // ftlogを設定に基づいて初期化
     // ftlogは内部でバックグラウンドスレッドとチャネルを使用した非同期ログライブラリ
@@ -712,7 +745,54 @@ pub fn run_server(opts: ServerOptions) {
         None
     };
 
-    if let Some(ref sandbox_config) = sandbox_config {
+    // 名前空間は起動の最初に作ってある（`early_namespaces`）。ここではその中でマウントとホスト名を適用する。
+    // 作れていない名前空間に対してマウント・ホスト名を適用すると、ホストの側を書き換えるので、作れたときだけ行う
+    #[cfg(target_os = "linux")]
+    let sandbox_setup_allowed = match (&sandbox_config, &early_namespaces) {
+        (None, _) => false,
+        (Some(_), EarlyNamespaces::Created { requested, created }) => {
+            if *requested != NamespaceRequest::from(&loaded_config.global_security) {
+                // 先読みと読み込みで設定が違う（起動の途中でファイルが差し替えられた等）
+                error!("The [security] sandbox_unshare_* settings changed while veil was starting; restart veil");
+                return;
+            }
+            match created {
+                Some(flags) => info!(
+                    "Sandbox: namespaces created before any other thread started: {}",
+                    flags
+                ),
+                None => info!("Sandbox: no namespace isolation was requested"),
+            }
+            if requested.net {
+                warn!(
+                    "Sandbox: the network namespace is isolated: listeners are not reachable from outside it, and \
+                     upstreams, ACME, VDS and OpenTelemetry endpoints cannot be reached"
+                );
+            }
+            true
+        }
+        (Some(_), EarlyNamespaces::Failed(e)) => {
+            warn!(
+                "Failed to create the sandbox namespaces: {} - continuing without namespaces, mounts and hostname",
+                e
+            );
+            false
+        }
+        (Some(_), EarlyNamespaces::NotRequested) => {
+            // 先読みでは無効・読めなかったのに、読み込みでは有効になっている
+            if loaded_config.global_security.allow_security_failures {
+                warn!("The sandbox was not enabled when veil started creating threads - continuing without namespaces, mounts and hostname");
+                false
+            } else {
+                error!("The [security] enable_sandbox setting changed while veil was starting; restart veil");
+                return;
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let sandbox_setup_allowed = sandbox_config.is_some();
+
+    if let Some(sandbox_config) = sandbox_config.as_ref().filter(|_| sandbox_setup_allowed) {
         match crate::security::apply_sandbox_setup(sandbox_config) {
             Ok(()) => {
                 info!("Sandbox restrictions applied successfully");
@@ -728,9 +808,6 @@ pub fn run_server(opts: ServerOptions) {
                 if sandbox_config.unshare_ipc {
                     info!("Sandbox: IPC namespace isolated");
                 }
-                if sandbox_config.unshare_pid {
-                    info!("Sandbox: PID namespace isolated");
-                }
             }
             Err(e) => {
                 if loaded_config.global_security.allow_security_failures {
@@ -738,11 +815,9 @@ pub fn run_server(opts: ServerOptions) {
                         "Failed to apply sandbox restrictions: {} - continuing without sandbox",
                         e
                     );
-                    warn!("Hint: Sandbox may require root privileges or CAP_SYS_ADMIN");
                 } else {
                     error!("Failed to apply sandbox restrictions: {}", e);
                     error!("Server startup aborted. To allow failures, set allow_security_failures = true in config.toml");
-                    error!("Hint: Sandbox may require root privileges or CAP_SYS_ADMIN");
                     return;
                 }
             }

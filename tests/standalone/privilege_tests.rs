@@ -474,3 +474,190 @@ body = "ok"
     assert!(log.contains("Bind error on listener"), "{log}");
     assert!(!log.contains("Dropped user privileges"), "{log}");
 }
+
+// ===================== B-512: サンドボックスの名前空間 =====================
+
+/// 平文のリスナー 1 つに `[security]` の行を足した設定を書く
+fn sandbox_config(dir: &std::path::Path, port: u16, security: &str) -> std::path::PathBuf {
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 2
+[security]
+{security}
+
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#
+    );
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, config).unwrap();
+    cfg_path
+}
+
+/// 働かない名前空間の設定（`sandbox_unshare_user`・`sandbox_unshare_pid`）は、`veil -t` でも起動でも設定の誤りに
+/// なる（以前は検証を通り、起動の途中で的外れなヒントの付いた EINVAL や、スレッドを作れない panic になった）。
+#[cfg(target_os = "linux")]
+#[test]
+fn b512_unsupported_namespaces_are_configuration_errors() {
+    for key in ["sandbox_unshare_user", "sandbox_unshare_pid"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sandbox_config(
+            dir.path(),
+            free_port(),
+            &format!("enable_sandbox = true\n{key} = true"),
+        );
+        let out = std::process::Command::new(veil_bin())
+            .arg("-t")
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{key}: {text}");
+        assert!(
+            text.contains(&format!("[security] {key} = true is not supported")),
+            "{key}: {text}"
+        );
+        // 起動も同じ理由で終了コード 1
+        let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+        let status = veil.wait_exit(Duration::from_secs(30));
+        let log = veil.log();
+        assert_eq!(status.and_then(|s| s.code()), Some(1), "{key}: {log}");
+        assert!(log.contains("is not supported"), "{key}: {log}");
+    }
+}
+
+/// 名前空間を作れないとき（root でも CAP_SYS_ADMIN でもない）は、ログの初期化の前でも理由を標準エラーに出して
+/// 終了コード 1 で止まる。`allow_security_failures = true` なら、名前空間・マウント無しで動き続ける。
+#[cfg(target_os = "linux")]
+#[test]
+fn b512_namespace_failure_is_reported_before_logging_starts() {
+    // SAFETY: 引数の無い読み取りだけの呼び出し
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root (unshare would succeed)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let cfg = sandbox_config(dir.path(), port, "enable_sandbox = true");
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    let status = veil.wait_exit(Duration::from_secs(30));
+    let log = veil.log();
+    assert_eq!(status.and_then(|s| s.code()), Some(1), "{log}");
+    assert!(
+        log.contains("veil: failed to create the sandbox namespaces")
+            && log.contains("needs root or CAP_SYS_ADMIN"),
+        "{log}"
+    );
+
+    let cfg = sandbox_config(
+        dir.path(),
+        port,
+        "enable_sandbox = true\nallow_security_failures = true",
+    );
+    let veil = VeilProcess::spawn(&cfg, &[], &[]);
+    assert!(
+        wait_for_port(port, Duration::from_secs(20)),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(http1_get(port, "/").unwrap().status, 200);
+    let log = veil.log();
+    assert!(
+        log.contains("continuing without namespaces, mounts and hostname"),
+        "{log}"
+    );
+    // 作れなかった名前空間に対して、マウント・ホスト名を適用していない
+    assert!(
+        !log.contains("Sandbox restrictions applied successfully"),
+        "{log}"
+    );
+}
+
+/// `/proc/<pid>/task/<tid>/ns/<kind>` の指す先を全スレッドぶん集める
+#[cfg(target_os = "linux")]
+fn thread_namespaces(pid: i32, kind: &str) -> Vec<String> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .map(|e| {
+            let link = e.unwrap().path().join("ns").join(kind);
+            std::fs::read_link(&link)
+                .unwrap_or_else(|e| panic!("{}: {e}", link.display()))
+                .display()
+                .to_string()
+        })
+        .collect()
+}
+
+/// root で `enable_sandbox = true`（既定の mount・UTS・IPC）と降格を組み合わせて起動すると、veil の全部の
+/// スレッド（ログ・シグナル・リロード等の、ワーカーより先に作られるスレッドも含む）が同じ新しい名前空間に入る。
+/// 以前は名前空間をスレッドの後に作っていて、先に作ったスレッドは元の名前空間に残っていた。
+#[cfg(target_os = "linux")]
+#[test]
+fn privileged_sandbox_namespaces_cover_every_thread() {
+    const PORT: u16 = 80;
+    if !privileged_ready(&[PORT]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = sandbox_config(
+        dir.path(),
+        PORT,
+        "enable_sandbox = true\ndrop_privileges_user = \"nobody\"",
+    );
+    let veil = VeilProcess::spawn(&cfg, &[], &[]);
+    assert!(
+        wait_for_port(PORT, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(http1_get(PORT, "/").unwrap().status, 200, "{}", veil.log());
+
+    let pid = veil.pid();
+    for kind in ["mnt", "uts", "ipc"] {
+        let ours = std::fs::read_link(format!("/proc/self/ns/{kind}"))
+            .unwrap()
+            .display()
+            .to_string();
+        let theirs = thread_namespaces(pid, kind);
+        assert!(theirs.len() >= 4, "{kind}: only {} threads", theirs.len());
+        assert!(
+            theirs.iter().all(|ns| *ns == theirs[0]),
+            "{kind}: threads are in different namespaces: {theirs:?}"
+        );
+        assert_ne!(
+            theirs[0], ours,
+            "{kind}: veil is still in the namespace of the test"
+        );
+    }
+    // ネットワークの名前空間は既定では分けない（試験のプロセスと同じ）
+    let net = thread_namespaces(pid, "net");
+    let ours = std::fs::read_link("/proc/self/ns/net")
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(net.iter().all(|ns| *ns == ours), "net: {net:?}");
+
+    let log = veil.log();
+    assert!(
+        log.contains("Sandbox: namespaces created before any other thread started"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Sandbox restrictions applied successfully"),
+        "{log}"
+    );
+    assert_eq!(proc_status(pid, "CapEff"), ["0000000000000000"]);
+}

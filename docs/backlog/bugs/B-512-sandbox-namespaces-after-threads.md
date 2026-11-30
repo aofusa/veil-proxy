@@ -1,7 +1,8 @@
 # B-512: サンドボックスの名前空間（`sandbox_unshare_*`）を背景のスレッドを作った後に main のスレッドで作るので、`sandbox_unshare_user`・`sandbox_unshare_pid` は起動を止め、ほかの名前空間は先に作ったスレッドに効かない
 
-**状態: 未着手（2026-11-30 起票。[B-507](B-507-privileged-port-bind-after-privilege-drop.md) の確かめ〈2026-11-29〉の批評で `sandbox_unshare_user`
-を見つけ、2026-11-30 に PID の名前空間の実験を足した。root では動かしていない）**
+**状態: 実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。Linux の非 root の試験まで。root での確かめ〈nightly の
+`privileged-e2e`〉が残る。2026-11-30 起票。[B-507](B-507-privileged-port-bind-after-privilege-drop.md) の確かめ〈2026-11-29〉の批評で
+`sandbox_unshare_user` を見つけ、2026-11-30 に PID の名前空間の実験を足した）**
 
 ## 事象
 
@@ -56,6 +57,42 @@
 - `sandbox_unshare_net` の文書に、名前空間の中のリスナーには外から届かないこと（ワーカーは空のネットワークの名前空間にいる）を書く。
 - 試験: root で起動する E2E（B-507 の root の E2E と同じ置き場所）で、`enable_sandbox = true` の既定（mount・UTS・IPC）で起動でき、
   `/proc/<pid>/task/*/ns/mnt` が全スレッドで同じであることを確かめる。`sandbox_unshare_user`・`sandbox_unshare_pid` の扱いも確かめる。
+
+## 対応（2026-11-30）
+
+- 名前空間の作成（`unshare(2)` だけ）を、起動の最初、ログの初期化（最初のスレッド）より前へ動かした
+  （`security::unshare_sandbox_namespaces`。`src/entry.rs` の先読みの直後）。`[logging]` と `[security]` は 1 回の解析で先読みする
+  （`config::load_early_sections`）。ログより前なので、失敗は標準エラーへ書き、成功の文はログの初期化の後に出す。
+- **改修案の「名前空間を作るのを最初のスレッドの前へ動かす」は、`apply_sandbox_setup` ごと動かすと壊れる**: マウントまで
+  `load_config` より前になり、既定の `sandbox_tmpfs_mounts = ["/tmp"]` と最小の `/dev` が、設定・証明書・静的ルートの読み込みより前に
+  掛かる。早めたのは `unshare` だけで、マウントとホスト名は今の位置（設定の読み込みの後、bind・降格の前）に残した。後から作った
+  スレッドも同じマウントの名前空間を指すので、後のマウントも全スレッドから見える。
+- マウントとホスト名は、最初の段で名前空間を作れたときだけ適用する（作れていない名前空間に適用すると、ホストのマウント・ホスト名を
+  書き換える）。先読みと読み込みで `sandbox_unshare_*` が食い違えば起動を止める。
+- スレッドが 2 本以上あるプロセス（スレッドを起動済みのプログラムへのライブラリの組み込み）では、名前空間を作らずにエラーにする。
+  `allow_security_failures = true` なら警告して、名前空間・マウント・ホスト名なしで続ける。
+- `sandbox_unshare_user = true`・`sandbox_unshare_pid = true` は設定の検証で止める（`veil -t` と起動。Linux で `enable_sandbox = true` の
+  とき。`config::validate::validate_sandbox_namespaces`）。先読みの段も同じ検証を通してから作る（通らない設定では `unshare` を試みず、
+  `load_config` の検証に設定の誤りとして報告させる）。
+  - `sandbox_unshare_user`: 1 本のスレッドのうちに呼べても、uid の対応付けを書かないので名前空間の中で root でなくなり、降格が黙って
+    飛ばされ、/proc のマウントと 1024 未満の bind が失敗する（推測。動かしていない）。今も EINVAL で起動しないので、壊れる利用者は
+    いない。
+  - `sandbox_unshare_pid`: 呼んだスレッドがその後スレッドを作れない（2026-11-30 の実験）。
+- `unshare` の失敗のヒントを errno で分ける（EPERM は root か CAP_SYS_ADMIN、EINVAL はスレッドの数か組み合わせ）。
+- `sandbox_unshare_net = true` のときは、起動時に警告を出す（リスナーに外から届かず、上流・ACME・VDS・OpenTelemetry にも届かない）。
+- 試験: 単体（検証・フラグ・スレッドの数・複数スレッドの拒否・ヒント）、自己完結型 E2E（`tests/standalone/privilege_tests.rs` の
+  `b512_`: `-t` と起動での設定の誤り、非 root で作れないときの標準エラーと終了コード 1・`allow_security_failures` での継続）、
+  root の E2E（`privileged_sandbox_namespaces_cover_every_thread`: 既定の mount・UTS・IPC と降格で、全スレッドの
+  `/proc/<pid>/task/*/ns/{mnt,uts,ipc}` が同じで試験のプロセスと違う）。
+- 文書: `security.md`（英日。順・表・マウントの共有・ライブラリ）、`examples/config.toml`。
+- 挙動の変更（リリースノートに書く）: 名前空間が全スレッドに効く（`sandbox_tmpfs_mounts` の下の設定・証明書はリロードで読めない。
+  `sandbox_unshare_net` では ACME・VDS・OpenTelemetry・ヘルスチェックも通信できない）。`sandbox_unshare_user`・`sandbox_unshare_pid` は
+  設定の誤りになる。
+
+残り（確かめ）:
+
+- [ ] root の E2E を実際に走らせる（nightly の `privileged-e2e`）
+- [ ] Windows・macOS・BSD のビルド（Linux だけの分岐の cfg）
 
 ## 関連
 

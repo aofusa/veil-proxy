@@ -2101,26 +2101,20 @@ impl Capability {
     }
 }
 
-/// サンドボックスを適用
-///
-/// bubblewrapと同等のプロセス分離を実現します。
+/// サンドボックスのマウントとホスト名を適用する（bubblewrap と同等のプロセス分離の 2 段目）。
 ///
 /// # 適用順序
 ///
-/// 1. PR_SET_NO_NEW_PRIVS設定
-/// 2. Namespace分離（unshare）
-/// 3. Mount namespace内でのbind mounts
-/// 4. Capabilities制限
+/// 1. 名前空間の作成（[`unshare_sandbox_namespaces`]。プロセスにスレッドが 1 本しか無い起動の最初に行う）
+/// 2. **この関数**: マウントの名前空間の中のマウント（bind・tmpfs・/proc・/dev）とホスト名
+/// 3. 権限の降格の後に [`apply_sandbox_lockdown`]（PR_SET_NO_NEW_PRIVS・ケイパビリティ）
 ///
 /// # 注意事項
 ///
-/// - この関数は一度だけ呼び出してください
-/// - 適用後は設定を変更できません
-/// - Network namespaceを分離するとネットワーク通信ができなくなります
-///
-/// # 引数
-///
-/// * `config` - サンドボックス設定
+/// - 先に [`unshare_sandbox_namespaces`] が成功していること。作れていない名前空間に対してこの関数を呼ぶと、
+///   ホストのマウント・ホスト名を書き換える（呼び出し側が、作れたときだけ呼ぶ）
+/// - マウントの名前空間は全スレッドで共有するので、後から作ったスレッドにもここでのマウントが見える
+/// - この関数は一度だけ呼び出してください。適用後は設定を変更できません
 ///
 /// # エラー
 ///
@@ -2133,9 +2127,6 @@ pub fn apply_sandbox_setup(config: &SandboxConfig) -> io::Result<()> {
     }
 
     info!("Applying sandbox restrictions (bubblewrap-compatible)...");
-
-    // Namespace分離
-    apply_namespaces(config)?;
 
     // Mount namespace内でのbind mounts（F-282: 失敗しても残りの設定は済ませてからエラーを返す）
     let mounts = if config.unshare_mount {
@@ -2182,8 +2173,13 @@ pub fn apply_sandbox_lockdown(config: &SandboxConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// サンドボックスの全部（名前空間 → マウントとホスト名 → 権限の制限）を続けて適用する。
+///
+/// プロセスにスレッドが 1 本しか無いうちに呼ぶこと（[`unshare_sandbox_namespaces`] の条件）。権限の降格を
+/// 挟まない使い方向け。veil の起動は 3 つを別々の時点で呼ぶ。
 #[cfg(target_os = "linux")]
 pub fn apply_sandbox(config: &SandboxConfig) -> io::Result<()> {
+    unshare_sandbox_namespaces(config)?;
     apply_sandbox_setup(config)?;
     apply_sandbox_lockdown(config)?;
     info!("Sandbox restrictions applied successfully");
@@ -2206,60 +2202,112 @@ pub fn apply_sandbox(config: &SandboxConfig) -> io::Result<()> {
     apply_sandbox_setup(config)
 }
 
-/// Namespace分離を適用
+/// Linux 以外には名前空間のサンドボックスが無い（何もしない）
+#[cfg(not(target_os = "linux"))]
+pub fn unshare_sandbox_namespaces(_config: &SandboxConfig) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// 設定が求める名前空間の `unshare(2)` のフラグ（無効・何も求めていなければ空）
 #[cfg(target_os = "linux")]
-fn apply_namespaces(config: &SandboxConfig) -> io::Result<()> {
-    use nix::sched::{unshare, CloneFlags};
+fn sandbox_clone_flags(config: &SandboxConfig) -> nix::sched::CloneFlags {
+    use nix::sched::CloneFlags;
 
     let mut flags = CloneFlags::empty();
-
+    if !config.enabled {
+        return flags;
+    }
     if config.unshare_pid {
         flags |= CloneFlags::CLONE_NEWPID;
-        debug!("Will unshare PID namespace");
     }
-
     if config.unshare_mount {
         flags |= CloneFlags::CLONE_NEWNS;
-        debug!("Will unshare Mount namespace");
     }
-
     if config.unshare_uts {
         flags |= CloneFlags::CLONE_NEWUTS;
-        debug!("Will unshare UTS namespace");
     }
-
     if config.unshare_ipc {
         flags |= CloneFlags::CLONE_NEWIPC;
-        debug!("Will unshare IPC namespace");
     }
-
     if config.unshare_user {
         flags |= CloneFlags::CLONE_NEWUSER;
-        debug!("Will unshare User namespace");
     }
-
     if config.unshare_net {
         flags |= CloneFlags::CLONE_NEWNET;
-        warn!("Will unshare Network namespace - network access will be blocked!");
     }
+    flags
+}
 
-    if flags.is_empty() {
-        debug!("No namespaces to unshare");
-        return Ok(());
-    }
-
-    unshare(flags).map_err(|e| {
+/// このプロセスのスレッドの数（`/proc/self/status` の `Threads:`）
+// 理由付き allow: 起動の最初に 1 回だけ読む（データプレーン外）
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)]
+fn current_thread_count() -> io::Result<usize> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    parse_thread_count(&status).ok_or_else(|| {
         io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Failed to unshare namespaces: {} (may require root or CAP_SYS_ADMIN)",
-                e
-            ),
+            io::ErrorKind::InvalidData,
+            "no Threads: line in /proc/self/status",
         )
-    })?;
+    })
+}
 
-    info!("Namespace separation applied: {:?}", flags);
-    Ok(())
+/// `/proc/<pid>/status` の中身からスレッドの数を読む
+#[cfg(target_os = "linux")]
+fn parse_thread_count(status: &str) -> Option<usize> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Threads:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// `unshare(2)` の失敗に、原因の見当を付けた文を足す（権限が無いのか、スレッド・組み合わせの問題か）
+#[cfg(target_os = "linux")]
+fn unshare_error(errno: nix::errno::Errno) -> io::Error {
+    use nix::errno::Errno;
+    let hint = match errno {
+        Errno::EPERM => "needs root or CAP_SYS_ADMIN",
+        Errno::EINVAL => {
+            "the process already has more than one thread, or this combination of namespaces is not supported"
+        }
+        Errno::ENOSPC | Errno::EUSERS => "the limit on the number of namespaces was reached",
+        _ => "see unshare(2)",
+    };
+    io::Error::new(
+        if errno == Errno::EPERM {
+            io::ErrorKind::PermissionDenied
+        } else {
+            io::ErrorKind::Other
+        },
+        format!("Failed to unshare namespaces: {} ({})", errno, hint),
+    )
+}
+
+/// サンドボックスの名前空間を作る（`unshare(2)` を 1 回呼ぶだけ。マウントとホスト名は [`apply_sandbox_setup`]）。
+///
+/// **プロセスにスレッドが 1 本しか無いうちに呼ぶ。** `unshare(2)` は呼んだスレッドにだけ効き、既にある
+/// スレッドは元の名前空間に残る（後から作るスレッドだけが引き継ぐ）。veil は起動の最初、ログのスレッドを
+/// 作る前に呼ぶので、全部のスレッドが同じ名前空間に入る。以前はリロード・VDS・ACME・ヘルスチェック等の
+/// スレッドを作った後に呼んでいて、それらは名前空間の外に残っていた。スレッドが 2 本以上あればエラーにする
+/// （一部のスレッドにしか効かないのに、効いたように見せない）。
+///
+/// ログの初期化より前に呼ぶので、この関数はログを出さない。作ったら、その名前空間の一覧の文を返す
+/// （無効・何も求めていなければ `None`）。呼び出し側がログの初期化の後に出す。
+#[cfg(target_os = "linux")]
+pub fn unshare_sandbox_namespaces(config: &SandboxConfig) -> io::Result<Option<String>> {
+    let flags = sandbox_clone_flags(config);
+    if flags.is_empty() {
+        return Ok(None);
+    }
+    let threads = current_thread_count()?;
+    if threads != 1 {
+        return Err(io::Error::other(format!(
+            "the sandbox namespaces must be created while the process has a single thread, but it already has {}",
+            threads
+        )));
+    }
+    nix::sched::unshare(flags).map_err(unshare_error)?;
+    Ok(Some(format!("{:?}", flags)))
 }
 
 /// マウント設定を適用
@@ -6158,5 +6206,104 @@ mod capabilities_b250_tests {
             "child failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+// B-512: 名前空間は、スレッドが 1 本のうちに作る
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::disallowed_methods)] // 理由: 試験（/proc を読む）
+mod sandbox_namespace_b512_tests {
+    use super::*;
+    use nix::sched::CloneFlags;
+
+    #[test]
+    fn thread_count_is_parsed_from_proc_status() {
+        assert_eq!(
+            parse_thread_count("Name:\tveil\nThreads:\t1\nSigQ:\t0/1\n"),
+            Some(1)
+        );
+        assert_eq!(parse_thread_count("Name:\tveil\nThreads:\t17\n"), Some(17));
+        assert_eq!(parse_thread_count("Name:\tveil\n"), None);
+        // 試験のプロセスは少なくとも 1 本
+        assert!(current_thread_count().unwrap() >= 1);
+    }
+
+    #[test]
+    fn clone_flags_follow_the_configuration() {
+        let disabled = SandboxConfig {
+            enabled: false,
+            unshare_mount: true,
+            unshare_uts: true,
+            ..Default::default()
+        };
+        assert!(sandbox_clone_flags(&disabled).is_empty());
+        let cfg = SandboxConfig {
+            enabled: true,
+            unshare_mount: true,
+            unshare_uts: true,
+            unshare_ipc: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            sandbox_clone_flags(&cfg),
+            CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWUTS | CloneFlags::CLONE_NEWIPC
+        );
+        let net = SandboxConfig {
+            enabled: true,
+            unshare_net: true,
+            ..Default::default()
+        };
+        assert_eq!(sandbox_clone_flags(&net), CloneFlags::CLONE_NEWNET);
+    }
+
+    // 何も求めていなければ、何もしない（スレッドの数も見ない）
+    #[test]
+    fn nothing_requested_is_a_no_op() {
+        let none = SandboxConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(unshare_sandbox_namespaces(&none).unwrap(), None);
+        let disabled = SandboxConfig::default();
+        assert_eq!(unshare_sandbox_namespaces(&disabled).unwrap(), None);
+    }
+
+    // スレッドが 2 本以上あるプロセスでは、名前空間を作らずにエラーにする（一部のスレッドにしか効かない）。
+    // 試験のプロセスは複数のスレッドを持つ（試験ごとのスレッドと main）ので、unshare は呼ばれない
+    #[test]
+    fn a_multi_threaded_process_is_refused() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let cfg = SandboxConfig {
+            enabled: true,
+            unshare_uts: true,
+            ..Default::default()
+        };
+        let before = std::fs::read_link("/proc/thread-self/ns/uts").unwrap();
+        let e = unshare_sandbox_namespaces(&cfg).unwrap_err();
+        assert!(
+            e.to_string().contains("single thread"),
+            "unexpected error: {e}"
+        );
+        // 名前空間は変わっていない
+        assert_eq!(
+            std::fs::read_link("/proc/thread-self/ns/uts").unwrap(),
+            before
+        );
+        drop(tx);
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn unshare_errors_carry_a_cause_hint() {
+        use nix::errno::Errno;
+        let perm = unshare_error(Errno::EPERM);
+        assert_eq!(perm.kind(), io::ErrorKind::PermissionDenied);
+        assert!(perm.to_string().contains("root or CAP_SYS_ADMIN"));
+        let inval = unshare_error(Errno::EINVAL).to_string();
+        assert!(inval.contains("more than one thread"), "{inval}");
+        assert!(!inval.contains("CAP_SYS_ADMIN"), "{inval}");
     }
 }

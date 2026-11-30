@@ -1041,8 +1041,12 @@ watch = false
 #
 # 注意:
 #   - rootまたはCAP_SYS_ADMINが必要です
+#   - namespace は起動の最初（スレッドを作る前）に作るので、全部のスレッドに効く。マウントは全スレッドで共有するので、
+#     sandbox_tmpfs_mounts のパス（既定 /tmp）の下の設定・証明書は、リロードでは読み直せない
 #   - namespace分離とLandlockの両方が使用可能です（相互補完）
-#   - sandbox_unshare_net = true にするとネットワークが使用不可になります
+#   - sandbox_unshare_net = true にするとネットワークが使用不可になります（リスナーに外から届かず、上流・ACME・VDS・
+#     OpenTelemetry にも届かない）
+#   - sandbox_unshare_pid・sandbox_unshare_user は使えない（true は設定のエラー）
 #
 # ============================================
 
@@ -1051,7 +1055,8 @@ watch = false
 
 # Namespace分離設定
 # -------------------
-# PID namespace分離（プロセス一覧の隔離）
+# PID namespace分離: 使えない（true は設定のエラー。PID namespace を分けたプロセスはスレッドを作れない。
+# 要るときは、その最初のプロセスとして veil を起動する: コンテナ、または unshare --pid --fork）
 # sandbox_unshare_pid = false
 
 # Mount namespace分離（ファイルシステムの隔離）
@@ -1066,8 +1071,8 @@ watch = false
 # デフォルト: true（サンドボックス有効時）
 # sandbox_unshare_ipc = true
 
-# User namespace分離（UID/GIDマッピングの隔離）
-# 複雑なケースがあるためデフォルト: false
+# User namespace分離: 使えない（true は設定のエラー。veil は UID/GID の対応付けをしない。要るときは、コンテナか
+# bubblewrap の中で veil を動かす）
 # sandbox_unshare_user = false
 
 # Network namespace分離（警告: ネットワークが使用不可になる）

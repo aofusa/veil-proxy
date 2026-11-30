@@ -202,8 +202,11 @@ enable_sandbox_macos = true
 #### 5. Namespace Sandbox (bubblewrap equivalent, Linux)
 
 `enable_sandbox = true` applies Linux namespace isolation, bind mounts and a capability restriction, which gives
-isolation equivalent to bubblewrap. It needs root or `CAP_SYS_ADMIN`. veil applies the layers in this order: the
-sandbox namespaces and mounts, the privilege drop, the sandbox lockdown (`PR_SET_NO_NEW_PRIVS`, capabilities), Landlock, seccomp. The sandbox and Landlock can be used together.
+isolation equivalent to bubblewrap. It needs root or `CAP_SYS_ADMIN`. veil creates the namespaces first thing at
+start-up, before it starts any thread, so every thread of the process is inside them (the logging, reload, ACME, VDS
+and health-check threads as well as the workers). The other layers follow once the configuration is loaded, in this
+order: the sandbox mounts and hostname, the listeners, the privilege drop, the sandbox lockdown
+(`PR_SET_NO_NEW_PRIVS`, capabilities), Landlock, seccomp. The sandbox and Landlock can be used together.
 
 | Option | Description | Default |
 |--------|-------------|---------|
@@ -211,9 +214,9 @@ sandbox namespaces and mounts, the privilege drop, the sandbox lockdown (`PR_SET
 | `sandbox_unshare_mount` | Mount namespace isolation | `true` |
 | `sandbox_unshare_uts` | UTS namespace isolation (hostname isolation) | `true` |
 | `sandbox_unshare_ipc` | IPC namespace isolation | `true` |
-| `sandbox_unshare_pid` | PID namespace isolation | `false` |
-| `sandbox_unshare_user` | User namespace isolation | `false` |
-| `sandbox_unshare_net` | Network namespace isolation (**warning: disables networking**) | `false` |
+| `sandbox_unshare_pid` | Not supported: `true` is a configuration error (a process cannot create threads after it unshares its PID namespace). For a PID namespace, start veil as the first process of one (a container, or `unshare --pid --fork`) | `false` |
+| `sandbox_unshare_user` | Not supported: `true` is a configuration error (veil does not map user IDs into a new user namespace). For a user namespace, run veil in a container or under bubblewrap | `false` |
+| `sandbox_unshare_net` | Network namespace isolation (**warning: disables networking**: the listeners cannot be reached from outside the namespace, and veil cannot reach upstreams, ACME, VDS or OpenTelemetry endpoints) | `false` |
 | `sandbox_keep_capabilities` | Capabilities to keep (all others are dropped; takes precedence) | `[]` |
 | `sandbox_drop_capabilities` | Capabilities to drop | `[]` |
 | `sandbox_ro_bind_mounts` | Read-only bind mounts (`source:dest`) | `/usr`, `/lib`, `/lib64`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/gai.conf`, `/run/systemd/resolve`, `/etc/passwd` and `/etc/group`, each onto itself |
@@ -229,6 +232,14 @@ bind-mounted read-only at its destination (the default entries use the same path
 place), and paths that are not listed stay as they are on the host. The mounts are made only with
 `sandbox_unshare_mount = true` (the default); without it, no bind, tmpfs, `/proc` or `/dev` mount is made. Setting the key replaces the default list. To
 restrict which paths veil can read or write at all, use Landlock.
+
+The mount namespace is shared by every thread, so the reload threads see the same mounts as the workers. A
+configuration file, certificate or ACME directory under a `sandbox_tmpfs_mounts` path (`/tmp` by default) is read at
+start-up, before the mounts are made, but cannot be read again on a reload: keep such files outside those paths.
+
+The namespaces can only be created while the process has a single thread. When veil is embedded as a library in a
+program that has already started threads, start-up fails; with `allow_security_failures = true` veil logs a warning
+and runs without the namespaces, the mounts and the hostname.
 
 A bind, tmpfs, `/proc` or `/dev` mount that fails stops start-up unless `allow_security_failures = true`; a bind mount
 whose source does not exist (such as `/lib64` on some systems) is skipped. The start-up security status lists the

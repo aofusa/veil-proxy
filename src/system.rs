@@ -739,6 +739,64 @@ pub(crate) fn build_sandbox_config(
     }
 }
 
+/// 設定が求めるサンドボックスの名前空間（起動の最初に作ったものと、設定の読み込みの後の値を比べるのに使う）
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NamespaceRequest {
+    pub mount: bool,
+    pub uts: bool,
+    pub ipc: bool,
+    pub pid: bool,
+    pub user: bool,
+    pub net: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl From<&crate::GlobalSecurityConfig> for NamespaceRequest {
+    fn from(sec: &crate::GlobalSecurityConfig) -> Self {
+        Self {
+            mount: sec.sandbox_unshare_mount,
+            uts: sec.sandbox_unshare_uts,
+            ipc: sec.sandbox_unshare_ipc,
+            pid: sec.sandbox_unshare_pid,
+            user: sec.sandbox_unshare_user,
+            net: sec.sandbox_unshare_net,
+        }
+    }
+}
+
+/// 起動の最初（最初のスレッドより前）に名前空間を作った結果
+#[cfg(target_os = "linux")]
+pub(crate) enum EarlyNamespaces {
+    /// サンドボックスが無効（または設定を先読みできなかった）
+    NotRequested,
+    /// 作った。`created` は作った名前空間の一覧の文（何も求めていなければ `None`）
+    Created {
+        requested: NamespaceRequest,
+        created: Option<String>,
+    },
+    /// 作れなかったが `allow_security_failures = true` なので続ける（マウントとホスト名も行わない）
+    Failed(String),
+}
+
+/// 名前空間を作るのに要る項目だけを入れた `SandboxConfig`（起動の最初は設定の先読みしか無い。マウント等は
+/// 設定を読み込んだ後に [`build_sandbox_config`] で作る）
+#[cfg(target_os = "linux")]
+pub(crate) fn build_namespace_only_config(
+    global_security: &crate::GlobalSecurityConfig,
+) -> crate::security::SandboxConfig {
+    crate::security::SandboxConfig {
+        enabled: global_security.enable_sandbox,
+        unshare_pid: global_security.sandbox_unshare_pid,
+        unshare_mount: global_security.sandbox_unshare_mount,
+        unshare_uts: global_security.sandbox_unshare_uts,
+        unshare_ipc: global_security.sandbox_unshare_ipc,
+        unshare_user: global_security.sandbox_unshare_user,
+        unshare_net: global_security.sandbox_unshare_net,
+        ..Default::default()
+    }
+}
+
 // ====================
 // セキュアなメモリ操作
 // ====================

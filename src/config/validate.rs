@@ -231,9 +231,43 @@ pub(super) fn warn_unbuilt_sections(_config: &Config) {
     }
 }
 
+/// 名前空間のサンドボックスの設定のうち、veil の作りでは働かないものを止める（Linux で `enable_sandbox = true` の
+/// とき。ほかの OS はサンドボックスのキーを警告して無視する）。
+///
+/// - `sandbox_unshare_user`: uid の対応付けを書かないので、名前空間に入った時点で root でなくなる。権限の降格が
+///   黙って飛ばされ、/proc のマウントと 1024 未満の bind は失敗する。
+/// - `sandbox_unshare_pid`: `unshare(CLONE_NEWPID)` を呼んだスレッドは、その後スレッドを作れない（新しい PID の
+///   名前空間に入るのは fork した子だけ）。veil は起動の後でワーカーのスレッドを作る。
+///
+/// 以前はどちらも検証を通り、起動の途中の `unshare(2)` の EINVAL（「root か CAP_SYS_ADMIN が要る」という的外れな
+/// 文）や、スレッドを作れない panic になっていた。
+pub(super) fn validate_sandbox_namespaces(security: &GlobalSecurityConfig) -> io::Result<()> {
+    if !cfg!(target_os = "linux") || !security.enable_sandbox {
+        return Ok(());
+    }
+    if security.sandbox_unshare_user {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "[security] sandbox_unshare_user = true is not supported: veil does not map user IDs into a new user \
+             namespace, so it would stop being root there before it can mount, bind ports below 1024 or drop \
+             privileges; for a user namespace, run veil in a container or under a tool such as bubblewrap",
+        ));
+    }
+    if security.sandbox_unshare_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "[security] sandbox_unshare_pid = true is not supported: a process cannot create threads after it \
+             unshares its PID namespace, and veil starts its worker threads later; for a PID namespace, start \
+             veil as the first process of one (a container, or `unshare --pid --fork`)",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_config(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_ip_list("[security] blocked_ips", &config.security.blocked_ips)?;
+    validate_sandbox_namespaces(&config.security)?;
     // B-322: OTLP のエクスポータは TLS を持たない（https:// を平文で送らない。F37）
     if config.opentelemetry.enabled
         && config
@@ -835,5 +869,64 @@ mod b422_tests {
             let e = validate_config(&cfg(bad)).unwrap_err();
             assert!(e.to_string().contains("conditions.source_ip"), "{bad}: {e}");
         }
+    }
+}
+
+// B-512: 働かない名前空間の設定は検証で止める（Linux で enable_sandbox = true のとき）
+#[cfg(test)]
+mod sandbox_namespace_tests {
+    use super::*;
+
+    fn cfg(security: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [security]\n{security}\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n\
+             [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"ok\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn default_namespaces_pass() {
+        validate_config(&cfg("enable_sandbox = true")).unwrap();
+        validate_config(&cfg("enable_sandbox = true\nsandbox_unshare_net = true")).unwrap();
+    }
+
+    // サンドボックスが無効なら、キーは使われないので止めない
+    #[test]
+    fn unused_keys_pass_when_the_sandbox_is_disabled() {
+        validate_config(&cfg(
+            "enable_sandbox = false\nsandbox_unshare_user = true\nsandbox_unshare_pid = true",
+        ))
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_and_pid_namespaces_are_rejected() {
+        for (key, word) in [
+            ("sandbox_unshare_user", "user namespace"),
+            ("sandbox_unshare_pid", "PID namespace"),
+        ] {
+            let e =
+                validate_config(&cfg(&format!("enable_sandbox = true\n{key} = true"))).unwrap_err();
+            let msg = e.to_string();
+            assert!(
+                msg.contains(&format!("[security] {key} = true is not supported")),
+                "{msg}"
+            );
+            assert!(msg.contains(word), "{msg}");
+        }
+    }
+
+    // Linux 以外はサンドボックスのキーを警告して無視するので、検証では止めない
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn user_and_pid_namespaces_are_ignored_off_linux() {
+        validate_config(&cfg(
+            "enable_sandbox = true\nsandbox_unshare_user = true\nsandbox_unshare_pid = true",
+        ))
+        .unwrap();
     }
 }

@@ -1197,14 +1197,38 @@ pub(super) fn resolve_l4_wasm_modules(
     l4.resolved_wasm_modules = Arc::new(resolved);
 }
 
-/// 設定ファイルからログ設定のみを読み込む（ログ初期化前用）
+/// 起動の最初（ログの初期化・最初のスレッドより前）に要る設定
+pub struct EarlySections {
+    /// ログの設定（ログの初期化に使う）
+    pub logging: LoggingConfigSection,
+    /// `[security]`（サンドボックスの名前空間は、スレッドが 1 本のうちに作る）
+    pub security: GlobalSecurityConfig,
+}
+
+impl EarlySections {
+    /// サンドボックスの名前空間を起動の最初に作ってよいか（有効で、検証を通る組み合わせのとき）。
+    /// 検証を通らない設定（`sandbox_unshare_user`・`sandbox_unshare_pid`）では作らず、後の `load_config` の
+    /// 検証に設定の誤りとして報告させる（先に `unshare(2)` を試みると、権限のエラーが先に出てしまう）
+    pub fn wants_sandbox_namespaces(&self) -> bool {
+        self.security.enable_sandbox
+            && super::validate::validate_sandbox_namespaces(&self.security).is_ok()
+    }
+}
+
+/// 設定ファイルから、起動の最初に要る節（`[logging]`・`[security]`）だけを読む。
+///
+/// 設定の全体の読み込み（`load_config`）と検証はログの初期化の後に行う。ここでは解析できるかだけを見て、
+/// 読めなければ呼び出し側が既定値で進む（誤りは後の `load_config` が報告する）。
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]
-pub fn load_logging_config(path: &Path) -> io::Result<LoggingConfigSection> {
+pub fn load_early_sections(path: &Path) -> io::Result<EarlySections> {
     let config_str = read_config_text(path)?;
     let config: Config = crate::config_override::apply_to_toml_str(&config_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(config.logging)
+    Ok(EarlySections {
+        logging: config.logging,
+        security: config.security,
+    })
 }
 
 // JSON形式ログフォーマッタ（JsonLogFormat 等）と init_logging は
