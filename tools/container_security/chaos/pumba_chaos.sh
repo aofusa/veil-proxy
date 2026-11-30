@@ -24,8 +24,9 @@ if [[ "${SKIP_PUMBA:-1}" == "1" ]]; then
     exit 0
 fi
 
+# 有効にしたのに走れないときは失敗にする（飛ばした扱いにしない）
 docker inspect "${VEIL_CONTAINER}" >/dev/null 2>&1 || {
-    echo "pumba: skipped (Veil コンテナ未起動)" | tee "${REPORT}"; exit 0; }
+    echo "pumba: FAIL (cannot run: the veil container is not running)" | tee "${REPORT}"; exit 0; }
 
 veil_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${VEIL_CONTAINER}")
 : >"${REPORT}"
@@ -65,6 +66,11 @@ h3_probe() {
         ' 2>/dev/null || echo fail
 }
 
+# ヘルスが戻らなかった段・HTTP/3 が戻らなかった段の数（最後の判定の行に使う）
+unhealthy=0
+h3_unrecovered=0
+compound="skipped"
+
 # netem シナリオ: ロス10% → 遅延100ms±20ms → 重複5% → 破損2% → 順序逆転（F-69）。
 for scenario in \
     "netem --duration ${DURATION} loss --percent 10" \
@@ -92,10 +98,14 @@ for scenario in \
     echo "  health after recovery: ${ok}" | tee -a "${REPORT}"
     h3_after=$(h3_probe)
     echo "  http3 after recovery: ${h3_after}" | tee -a "${REPORT}"
-    [[ "${ok}" == up ]] || echo "  WARNING: ${scenario} 後にヘルス復帰せず（backlog 起票対象）" | tee -a "${REPORT}"
+    if [[ "${ok}" != up ]]; then
+        echo "  WARNING: ${scenario} 後にヘルス復帰せず（backlog 起票対象）" | tee -a "${REPORT}"
+        unhealthy=$((unhealthy + 1))
+    fi
     # HTTP/3 は UDP のため netem 下で fail し得る。復帰後 ok または skip なら合格。
     if [[ "${h3_after}" == "fail" ]]; then
         echo "  WARNING: ${scenario} 後に HTTP/3 復帰せず（UDP 劣化・要観察）" | tee -a "${REPORT}"
+        h3_unrecovered=$((h3_unrecovered + 1))
     fi
 done
 
@@ -106,24 +116,39 @@ IPROUTE2_IMAGE="${IPROUTE2_IMAGE:-gaiadocker/iproute2:latest}"
 COMPOUND_IFACE="${COMPOUND_IFACE:-eth0}"
 if [[ "${SKIP_PUMBA_COMPOUND:-0}" != "1" ]]; then
     echo "== compound delay 80ms + loss 8% (simultaneous) ==" | tee -a "${REPORT}"
+    # イメージの ENTRYPOINT が tc なので、引数は tc のサブコマンドから書く（以前は「tc qdisc …」を渡して
+    # 「Object "tc" is unknown」になり、この段はどの環境でも一度も走っていなかった）
     if docker run --rm --net "container:${VEIL_CONTAINER}" --cap-add NET_ADMIN \
         "${IPROUTE2_IMAGE}" \
-        tc qdisc add dev "${COMPOUND_IFACE}" root netem delay 80ms loss 8% \
+        qdisc add dev "${COMPOUND_IFACE}" root netem delay 80ms loss 8% \
         >>"${REPORT}" 2>&1; then
+        echo "  compound: applied (delay 80ms loss 8% on ${COMPOUND_IFACE})" | tee -a "${REPORT}"
+        compound="applied"
         sleep 3
         echo "  health during compound: $(health)" | tee -a "${REPORT}"
         # qdisc を除去して回復。
         docker run --rm --net "container:${VEIL_CONTAINER}" --cap-add NET_ADMIN \
             "${IPROUTE2_IMAGE}" \
-            tc qdisc del dev "${COMPOUND_IFACE}" root >>"${REPORT}" 2>&1 || true
+            qdisc del dev "${COMPOUND_IFACE}" root >>"${REPORT}" 2>&1 || true
         ok=down
         for _ in 1 2 3 4 5; do [[ "$(health)" == up ]] && { ok=up; break; }; sleep 2; done
         echo "  health after recovery: ${ok}" | tee -a "${REPORT}"
-        [[ "${ok}" == up ]] || echo "  WARNING: compound 後にヘルス復帰せず（backlog 起票対象）" | tee -a "${REPORT}"
+        if [[ "${ok}" != up ]]; then
+            echo "  WARNING: compound 後にヘルス復帰せず（backlog 起票対象）" | tee -a "${REPORT}"
+            unhealthy=$((unhealthy + 1))
+        fi
     else
-        # tc 適用に失敗（イメージ非対応・権限不足等）はスキップ扱い（suite を止めない）。
-        echo "  compound: skipped (tc 適用不可: ${IPROUTE2_IMAGE} / NET_ADMIN)" | tee -a "${REPORT}"
+        # 有効な段なのに tc を適用できない（イメージ・権限）のは、飛ばした扱いにせず失敗にする
+        echo "  compound: not applied (tc failed: ${IPROUTE2_IMAGE} / NET_ADMIN)" | tee -a "${REPORT}"
+        compound="failed"
     fi
 fi
 
-echo "pumba: ok" | tee -a "${REPORT}"
+# 集計（lib/report.sh）が見る判定の行。以前はヘルスが戻らなくても「pumba: ok」を書いていた
+if [[ "${unhealthy}" -gt 0 || "${compound}" == "failed" ]]; then
+    echo "pumba: FAIL (unhealthy_after_recovery=${unhealthy} compound=${compound})" | tee -a "${REPORT}"
+elif [[ "${h3_unrecovered}" -gt 0 ]]; then
+    echo "pumba: ok (WARN: http3 did not recover after ${h3_unrecovered} scenarios; compound=${compound})" | tee -a "${REPORT}"
+else
+    echo "pumba: ok (compound=${compound})" | tee -a "${REPORT}"
+fi

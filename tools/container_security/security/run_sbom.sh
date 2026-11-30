@@ -38,7 +38,17 @@ docker run --rm \
     scan "docker:${VEIL_IMAGE}" --source-name "${VEIL_IMAGE}" \
     -o spdx-json=/results/sbom_image.spdx.json 2>&1 | tee -a "${REPORT}" || true
 
+# 集計（lib/report.sh）が見る判定の行。以前は SBOM を作れなくても「sbom: ok」を書いていた
+missing=""
 for f in sbom_source.cdx.json sbom_image.spdx.json; do
-    [[ -s "${RESULTS_DIR}/${f}" ]] && echo "sbom generated: ${f}" | tee -a "${REPORT}"
+    if [[ -s "${RESULTS_DIR}/${f}" ]]; then
+        echo "sbom generated: ${f}" | tee -a "${REPORT}"
+    else
+        missing="${missing} ${f}"
+    fi
 done
-echo "sbom: ok" | tee -a "${REPORT}"
+if [[ -n "${missing}" ]]; then
+    echo "sbom: FAIL (not generated:${missing})" | tee -a "${REPORT}"
+else
+    echo "sbom: ok" | tee -a "${REPORT}"
+fi

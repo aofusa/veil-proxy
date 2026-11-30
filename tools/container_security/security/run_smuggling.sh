@@ -26,7 +26,8 @@ fi
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
     "${VEIL_CONTAINER}" 2>/dev/null || true)
 if [[ -z "${ip}" ]]; then
-    echo "smuggling: skipped (Veil コンテナ未起動)" | tee "${REPORT}"
+    # 有効にしたのに走れないときは失敗にする（飛ばした扱いにしない）
+    echo "smuggling: FAIL (cannot run: the veil container is not running)" | tee "${REPORT}"
     exit 0
 fi
 

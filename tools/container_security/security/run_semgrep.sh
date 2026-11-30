@@ -45,8 +45,21 @@ docker run --rm \
         . 2>&1 | tee -a "${REPORT}" || true
 
 # findings 件数を要約（SARIF から results 配列長を素朴に数える）
-if [[ -f "${SARIF}" ]]; then
+# 集計（lib/report.sh）が見る判定の行。以前は SARIF が無くても、独自の規則に検出があっても「semgrep: ok」を書いていた。
+# - SARIF が無い・壊れている（道具の失敗）→ FAIL
+# - .semgrep/ の独自の規則（ruleId に veil- を含む）の検出 → FAIL（veil の決まりごとの違反）
+# - レジストリの規則（p/rust 等）の検出 → ok に件数を添える（unsafe の使用の一覧など。件数が増えれば行で分かる）
+if [[ ! -s "${SARIF}" ]] || ! grep -q '"runs"' "${SARIF}"; then
+    echo "semgrep: FAIL (no SARIF output: semgrep did not run to the end)" | tee -a "${REPORT}"
+else
     n=$(grep -o '"ruleId"' "${SARIF}" | wc -l | tr -d ' ')
-    echo "semgrep findings=${n} (詳細: ${SARIF})" | tee -a "${REPORT}"
+    custom=$(grep -oE '"ruleId": *"[^"]*veil-[^"]*"' "${SARIF}" | wc -l | tr -d ' ')
+    echo "semgrep findings=${n} custom_rule_findings=${custom} (詳細: ${SARIF})" | tee -a "${REPORT}"
+    if [[ "${custom}" != "0" ]]; then
+        echo "semgrep: FAIL (${custom} findings of the veil rules in .semgrep/)" | tee -a "${REPORT}"
+    elif [[ "${n}" != "0" ]]; then
+        echo "semgrep: ok (WARN: ${n} findings of registry rules, see semgrep.sarif)" | tee -a "${REPORT}"
+    else
+        echo "semgrep: ok" | tee -a "${REPORT}"
+    fi
 fi
-echo "semgrep: ok" | tee -a "${REPORT}"

@@ -113,8 +113,16 @@ done
 # 判定: Veil がクラッシュ/OOM していないこと
 state=$(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' "${BB_VEIL}" 2>/dev/null || echo absent)
 echo "veil state after probes: ${state}" | tee -a "${REPORT}"
+findings=""
 if docker logs "${BB_VEIL}" 2>&1 | grep -qiE 'panic|RUST_BACKTRACE|segfault'; then
     echo "WARNING: Veil に panic/segfault 痕跡（backlog 起票対象）" | tee -a "${REPORT}"
     docker logs "${BB_VEIL}" 2>&1 | grep -iE 'panic|segfault' | head -5 | tee -a "${REPORT}"
+    findings="${findings} panic"
 fi
-echo "bad_backend: ok" | tee -a "${REPORT}"
+[[ "${state}" == running* ]] || findings="${findings} veil-not-running(${state})"
+# 集計（lib/report.sh）が見る判定の行。以前は panic の痕跡があっても、veil が落ちていても「bad_backend: ok」を書いていた
+if [[ -n "${findings}" ]]; then
+    echo "bad_backend: FAIL (${findings# })" | tee -a "${REPORT}"
+else
+    echo "bad_backend: ok" | tee -a "${REPORT}"
+fi

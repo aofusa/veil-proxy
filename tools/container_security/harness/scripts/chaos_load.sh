@@ -101,5 +101,7 @@ if /scripts/health_check.sh; then
     echo "chaos: ok" | tee -a "${RESULTS}"
 else
     log "chaos: health_check failed after load (run.sh の最終 health で再検証)"
+    # 集計（lib/report.sh）が見る判定の行
+    echo "chaos: FAIL (health check failed after the load)" | tee -a "${RESULTS}"
     exit 0
 fi
