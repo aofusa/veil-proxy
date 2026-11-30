@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the verdict lines of the tool phases (semgrep・sbom・zap・gitleaks。docker は要らない)。
+"""Tests for the verdict lines of the tool phases (semgrep・sbom・zap・gitleaks・pumba。docker は要らない)。
 
 偽の docker（道具の出力ファイルと終了コードだけを真似る）を PATH の先頭に置いて、本物の台本を回す。台本が
 結果どおりの判定の行を書くこと（結果によらず ok を書かない・途中で止まって判定の行を書きそびれない）と、
@@ -20,13 +20,28 @@ ROOT = HERE.parent
 REPORT_SH = HERE / "report.sh"
 
 # 偽の docker: `-v <dir>:/results…`・`-v <dir>:/zap/wrk…` の <dir> を探し、FAKE_WRITE の「名前=中身のファイル」を
-# そこへ写して、FAKE_STDOUT を印字し、FAKE_RC で終わる。inspect は FAKE_INSPECT を印字する
+# そこへ写して、FAKE_STDOUT を印字し、FAKE_RC で終わる。inspect は FAKE_INSPECT を印字する。
+# 引数で見分けられる呼び出し（pumba の台本の 4 種類）は、FAKE_<役> の「終了コード[:印字]」で振る舞いを決める:
+# TC（`qdisc …`）・PROBE（`--entrypoint bash …`）・HEALTH（ハーネスの `health`）・PUMBA（`netem …`）
 FAKE_DOCKER = r'''#!/usr/bin/env bash
 case "$1" in
     inspect) [ -n "${FAKE_INSPECT:-}" ] && { echo "${FAKE_INSPECT}"; exit 0; }; exit 1 ;;
     run) ;;
     *) exit 0 ;;
 esac
+role=""
+for a in "$@"; do [ "$a" = "netem" ] && role=PUMBA; done
+for a in "$@"; do [ "$a" = "health" ] && role=HEALTH; done
+for a in "$@"; do [ "$a" = "--entrypoint" ] && role=PROBE; done
+for a in "$@"; do [ "$a" = "qdisc" ] && role=TC; done
+if [ -n "$role" ]; then
+    var="FAKE_${role}"
+    spec="${!var:-}"
+    if [ -n "$spec" ]; then
+        case "$spec" in *:*) printf '%s\n' "${spec#*:}" ;; esac
+        exit "${spec%%:*}"
+    fi
+fi
 out=""
 prev=""
 for a in "$@"; do
@@ -65,6 +80,11 @@ def run_script(script, env_extra, files=None):
         docker = bindir / "docker"
         docker.write_text(FAKE_DOCKER, encoding="utf-8")
         docker.chmod(docker.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if env_extra.pop("_no_sleep", None):
+            # 台本の待ち（netem の適用の間・回復の確かめの間隔）を飛ばす
+            nosleep = bindir / "sleep"
+            nosleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nosleep.chmod(nosleep.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         (d / "state").mkdir()
         results = d / "results"
         results.mkdir()
@@ -218,6 +238,51 @@ class GitleaksTests(unittest.TestCase):
         # GITLEAKS_BLOCKING=1 は台本の終了コードも 1 にする
         *_, rc = self.run_gitleaks(FAKE_RC="1", GITLEAKS_BLOCKING="1")
         self.assertEqual(rc, 1)
+
+
+class PumbaTests(unittest.TestCase):
+    """pumba の台本: ヘルスが戻らない・複合の段を適用できないときは FAIL、HTTP/3 が戻らないだけなら件数を添えた ok。"""
+
+    def run_pumba(self, **env):
+        env.setdefault("SKIP_PUMBA", "0")
+        env.setdefault("FAKE_INSPECT", "172.18.0.2")
+        env.update(_phase="pumba", _report="pumba_chaos_report.txt", _no_sleep="1")
+        return run_script("chaos/pumba_chaos.sh", env)
+
+    def test_healthy_run_applies_the_compound_stage(self):
+        last, status, report, _, rc = self.run_pumba(FAKE_HEALTH="0", FAKE_PROBE="0:ok", FAKE_PUMBA="0", FAKE_TC="0")
+        self.assertEqual((last, status, rc), ("pumba: ok (compound=applied)", "passed", 0), report)
+        self.assertIn("compound: applied (delay 80ms loss 8% on eth0)", report)
+        self.assertEqual(report.count("health after recovery: up"), 6, report)
+
+    def test_veil_down_fails(self):
+        # veil が止まってヘルスが戻らない（以前は結果によらず「pumba: ok」を書いていた）
+        last, status, report, _, rc = self.run_pumba(FAKE_HEALTH="1", FAKE_PROBE="0:fail", FAKE_PUMBA="0", FAKE_TC="0")
+        self.assertEqual(last, "pumba: FAIL (unhealthy_after_recovery=6 compound=applied)", report)
+        self.assertEqual((status, rc), ("failed", 0))
+        self.assertIn("health during chaos: down", report)
+
+    def test_compound_stage_that_cannot_be_applied_fails(self):
+        last, status, report, _, _ = self.run_pumba(FAKE_HEALTH="0", FAKE_PROBE="0:ok", FAKE_PUMBA="0", FAKE_TC="1")
+        self.assertEqual(last, "pumba: FAIL (unhealthy_after_recovery=0 compound=failed)", report)
+        self.assertEqual(status, "failed")
+
+    def test_http3_not_recovering_is_a_warning(self):
+        last, status, report, _, _ = self.run_pumba(FAKE_HEALTH="0", FAKE_PROBE="0:fail", FAKE_PUMBA="0", FAKE_TC="0")
+        self.assertEqual(
+            last, "pumba: ok (WARN: http3 did not recover after 5 scenarios; compound=applied)", report)
+        self.assertEqual(status, "passed")
+
+    def test_cannot_run_and_skipped(self):
+        last, status, _, _, _ = self.run_pumba(FAKE_INSPECT="")
+        self.assertEqual(last, "pumba: FAIL (cannot run: the veil container is not running)")
+        self.assertEqual(status, "failed")
+        last, status, _, _, _ = self.run_pumba(SKIP_PUMBA="1")
+        self.assertEqual((last, status), ("pumba: skipped (SKIP_PUMBA=1)", "skipped"))
+        # 複合の段だけを飛ばす
+        last, status, report, _, _ = self.run_pumba(
+            FAKE_HEALTH="0", FAKE_PROBE="0:ok", FAKE_PUMBA="0", SKIP_PUMBA_COMPOUND="1")
+        self.assertEqual((last, status), ("pumba: ok (compound=skipped)", "passed"), report)
 
 
 if __name__ == "__main__":

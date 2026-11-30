@@ -1,7 +1,7 @@
 # B-506: container_security の集計（`lib/report.sh`）に h3spec・syscall カオス・E2E サニタイザのレポートが入っておらず、失敗しても `run.sh` が成功で終わる
 
-**状態: 実装済み・確かめの途中（2026-11-30、fix/container-security-verdicts。自己試験と手動の nightly〈run 46481584826〉で確かめた。
-Docker での負の確かめが残る。2026-11-28 起票、feat/v0120-docs-cleanup。[F-341](../features/F-341-user-docs-structure.md) で `SECURITY.md` の
+**状態: 修正済み（2026-11-30、fix/container-security-verdicts。自己試験・手動の nightly〈run 46481584826〉・Docker での負の確かめ
+〈aofish〉で確かめた。2026-11-28 起票、feat/v0120-docs-cleanup。[F-341](../features/F-341-user-docs-structure.md) で `SECURITY.md` の
 手順を `tools/container_security/README.md` へ移したときに見つけた。2026-11-29 にコードと nightly の成果物〈run 46268480621〉で確かめ直し、
 改修案と受け入れ条件を書き直した）**
 
@@ -158,8 +158,15 @@ Docker での負の確かめが残る。2026-11-28 起票、feat/v0120-docs-clea
 残り（確かめ）:
 
 - [x] suite（musl）の結果（run 46481584826。成功）
-- [ ] 負の確かめ（aofish の Docker）: syscall_chaos に検出を作ると failed になり `run.sh` が 1 で終わる、h3spec を消したハーネスで
-  `REQUIRED=1` が failed になる、サニタイザのビルドを失敗させると e2e_sanitizer が failed になる
+- [x] 負の確かめ（aofish の Docker、2026-11-30、8f25ec11 と veil a4cef160 の `full` のイメージ）:
+  - 対照（syscall_chaos の既定の注入だけを有効にした `run.sh`）: 終了コード 0、syscall_chaos は passed
+    （`injected=114`・`118`・`122`、`syscall_chaos: ok (findings=0)`）。
+  - veil を落とす注入（`SC_INJECTIONS='io_uring_enter:signal=SIGKILL'`）: レポートは
+    `runtime=exited(137) recovered=n/a injected=?`・`syscall_chaos: FAIL (findings=1)`、集計は failed（`phase failed`）、
+    `run.sh` は終了コード 1。
+  - h3spec のバイナリを消したハーネスで `H3SPEC_REQUIRED=1`: `FAIL h3spec: binary not installed (H3SPEC_REQUIRED=1)`、終了コード 1。
+  - サニタイザのビルドができない（存在しないイメージを指定）で `E2E_SANITIZER_BLOCKING=1`:
+    `e2e_sanitizer: FAIL (cannot run: the address sanitizer build failed (see the log above))`、終了コード 1。
 
 ## 関連
 

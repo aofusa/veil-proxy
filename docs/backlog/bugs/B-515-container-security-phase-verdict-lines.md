@@ -1,7 +1,6 @@
 # B-515: container_security の各フェーズの判定の行が結果を表さない（結果によらず ok を書く台本・missing を失敗に数えない集計・前回のレポート・残らない証拠）
 
-**状態: 実装済み・確かめの途中（2026-11-30、fix/container-security-verdicts。自己試験と手動の nightly〈run 46524810912〉で確かめた。
-Docker での負の確かめが残る。2026-11-30 起票。[B-506](B-506-container-security-summary-misses-phases.md) の確かめ〈2026-11-29、コードと nightly の
+**状態: 修正済み（2026-11-30、fix/container-security-verdicts。自己試験と手動の nightly〈run 46524810912〉で確かめた。2026-11-30 起票。[B-506](B-506-container-security-summary-misses-phases.md) の確かめ〈2026-11-29、コードと nightly の
 run 46268480621 の成果物〉で見つけた。B-506 の改修の案のうち、全フェーズに判定の行の決まりを入れるものを分けた）**
 
 ## 事象
@@ -82,7 +81,8 @@ run 46268480621 の成果物〉で見つけた。B-506 の改修の案のうち�
   nightly で `injected=0`。strace は veil が応答してから attach するので、リングを作る `io_uring_setup` は呼ばれない）ので、
   既定の注入から外した。`io_uring_enter` の 3 つは 75〜81 回注入されている。
 - 自己試験（docker 不要。ci.yml の messages ジョブ）: `lib/test_report.py`（16 本）を新しい決まりに合わせ、`lib/test_phase_verdicts.py`
-  （13 本）を足した。偽の docker（道具の出力ファイルと終了コードだけを真似る）で本物の semgrep・sbom・zap・gitleaks の台本を回す。
+  （18 本）を足した。偽の docker（道具の出力ファイルと終了コードだけを真似る）で本物の semgrep・sbom・zap・gitleaks・pumba の
+  台本を回す。
 - 手動の nightly:
   - 1 回目（run 46488994883、23fe9e9f）: suite の semgrep が `no verdict line` で failed。独自の規則の検出を数える `grep` が 0 件のとき
     1 で終わり、`pipefail` で台本が判定の行を書く前に止まっていた（このチケットの実装の誤り）。集計が「判定の行が無い」を失敗に
@@ -95,7 +95,11 @@ run 46268480621 の成果物〉で見つけた。B-506 の改修の案のうち�
 
 残り（確かめ）:
 
-- [ ] 負の確かめ（aofish の Docker）: pumba の最中に veil を止めると FAIL になること等
+- [x] 負の確かめ: pumba の台本は、偽の docker の自己試験で確かめる形にした（`PumbaTests` の 5 本。Docker Desktop の WSL では
+  netem を試せないため）。ヘルスが戻らない（veil が止まった）と `pumba: FAIL (unhealthy_after_recovery=6 compound=applied)`、
+  複合の段の tc を適用できないと `pumba: FAIL (… compound=failed)`、HTTP/3 だけが戻らないと件数を添えた ok、veil のコンテナが
+  無いと `FAIL (cannot run: …)`。適用できる側は nightly（run 46524810912）で確かめた。syscall_chaos・h3spec・サニタイザの負の
+  確かめは [B-506](B-506-container-security-summary-misses-phases.md) の「残り」（aofish の Docker で確かめた）。
 
 ## 関連
 
