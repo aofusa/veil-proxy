@@ -12,15 +12,23 @@ REPORT="${RESULTS_DIR}/full_features_security_report.txt"
 
 mkdir -p "${RESULTS_DIR}"
 
+# 集計に別のフェーズとして入るプローブ（<名前>_report.txt に「<名前>: ok|FAILURES」を書く）
+CHILD_PHASES=(admin_security compression_cache http3 l4_flood h3_flood websocket grpc rate_limit wasm_security metrics_probe otel_probe)
+
 if [[ "${SKIP_FULL_FEATURES_SECURITY:-0}" == "1" ]]; then
     echo "full_features_security: skipped (SKIP_FULL_FEATURES_SECURITY=1)" | tee "${REPORT}"
+    # 子のフェーズも飛ばしたことを残す（レポートが無いフェーズは集計で失敗になる）
+    for child in "${CHILD_PHASES[@]}"; do
+        echo "${child}: skipped (SKIP_FULL_FEATURES_SECURITY=1)" >"${RESULTS_DIR}/${child}_report.txt"
+    done
     exit 0
 fi
 
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
     "${VEIL_CONTAINER}" 2>/dev/null || true)
 if [[ -z "${ip}" ]]; then
-    echo "full_features_security: skipped (Veil コンテナ未起動)" | tee "${REPORT}"
+    # 有効にしたのに走れないときは失敗にする（飛ばした扱いにしない。子のフェーズはレポートが無いので失敗になる）
+    echo "full_features_security: FAIL (cannot run: the veil container is not running)" | tee "${REPORT}"
     exit 0
 fi
 

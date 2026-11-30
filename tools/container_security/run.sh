@@ -67,6 +67,7 @@ validate_veil_image_security() {
 run_trivy_scan() {
     if [[ "${SKIP_TRIVY}" == "1" ]]; then
         log "Trivy スキャンをスキップ (SKIP_TRIVY=1)"
+        write_skipped trivy_report.txt trivy "SKIP_TRIVY=1"
         return 0
     fi
 
@@ -109,6 +110,8 @@ run_trivy_scan() {
     else
         echo "trivy: findings detected — triage required (severity=${TRIVY_SEVERITY})" \
             | tee -a "${report}"
+        # 集計（lib/report.sh）が見る判定の行（検出があるか、Trivy が最後まで走らなかった）
+        echo "trivy: FAIL (${TRIVY_SEVERITY} vulnerabilities found, or the scan did not finish)" | tee -a "${report}"
     fi
     rm -f "${image_tar}"
 }
@@ -152,6 +155,7 @@ main() {
     trap cleanup EXIT
     require_docker
     mkdir -p "${RESULTS_DIR}"
+    clear_previous_reports
     cleanup || true
 
     log "=== Veil コンテナセキュリティテスト開始 ==="
@@ -179,12 +183,8 @@ main() {
         "${SCRIPT_DIR}/fuzz/run_libfuzzer.sh" || log "libFuzzer で警告（レポート参照）"
     else
         log "libFuzzer をスキップ (SKIP_LIBFUZZER=1)"
-        # スキップした旨をレポートへ**上書き**で残す。これを書かないと、
-        # 以前の実行で残った古い libfuzzer_report.txt を集計が読み取り、
-        # 「今回スキップしたのに failed」と誤って分類される（results/ は
-        # 実行ごとにクリアされないため実際に発生した）。
-        mkdir -p "${RESULTS_DIR}"
-        echo "libfuzzer: skipped (SKIP_LIBFUZZER=1)" > "${RESULTS_DIR}/libfuzzer_report.txt"
+        # 飛ばしたことをレポートへ残す（レポートの無いフェーズは集計で失敗になる）
+        write_skipped libfuzzer_report.txt libfuzzer "SKIP_LIBFUZZER=1"
     fi
 
     # フェーズ 1c: libFuzzer + ASAN（F-71、既定 SKIP。永続 corpus）
@@ -198,6 +198,7 @@ main() {
         run_harness h2spec h2spec
     else
         log "h2spec をスキップ (SKIP_H2SPEC=1)"
+        write_skipped h2spec_report.txt h2spec "SKIP_H2SPEC=1"
     fi
 
     # フェーズ 2b: h3spec（F-94。CI 必須化は F-95）
@@ -205,9 +206,7 @@ main() {
         run_harness h3spec h3spec || log "h3spec で警告（レポート参照）"
     else
         log "h3spec をスキップ (SKIP_H3SPEC=1)"
-        # 飛ばしたことをレポートへ上書きで残す（libfuzzer と同じ。前回の実行のレポートを集計に読ませない）
-        mkdir -p "${RESULTS_DIR}"
-        echo "h3spec: skipped (SKIP_H3SPEC=1)" > "${RESULTS_DIR}/h3spec_report.txt"
+        write_skipped h3spec_report.txt h3spec "SKIP_H3SPEC=1"
     fi
 
     # フェーズ 3: カオス負荷 + SIGHUP（タイムアウト付き）
@@ -229,6 +228,11 @@ main() {
         run_harness toxiproxy toxiproxy || log "Toxiproxy カオスで警告（レポート参照）"
         run_harness circuit_breaker circuit_breaker || log "サーキットブレーカーカオスで警告（レポート参照）"
         run_harness slowloris slowloris || log "slowloris カオスで警告（レポート参照）"
+    else
+        log "Toxiproxy・サーキットブレーカー・slowloris をスキップ (SKIP_TOXIPROXY=1)"
+        write_skipped toxiproxy_chaos_report.txt toxiproxy_chaos "SKIP_TOXIPROXY=1"
+        write_skipped circuit_breaker_chaos_report.txt circuit_breaker_chaos "SKIP_TOXIPROXY=1"
+        write_skipped slowloris_chaos_report.txt slowloris_chaos "SKIP_TOXIPROXY=1"
     fi
 
     # フェーズ 3c: 拡充カオス（F-67 プロトコル違反 / F-68 リソース枯渇 / F-69 Pumba netem）
@@ -256,6 +260,7 @@ main() {
         "${SCRIPT_DIR}/security/run_cargo_audit.sh" || log "cargo-audit で警告"
     else
         log "cargo-audit をスキップ (SKIP_CARGO_AUDIT=1)"
+        write_skipped cargo_audit_report.txt cargo_audit "SKIP_CARGO_AUDIT=1"
     fi
 
     # フェーズ 4c: cargo-deny
@@ -263,6 +268,7 @@ main() {
         "${SCRIPT_DIR}/security/run_cargo_deny.sh" || log "cargo-deny で警告"
     else
         log "cargo-deny をスキップ (SKIP_CARGO_DENY=1)"
+        write_skipped cargo_deny_report.txt cargo_deny "SKIP_CARGO_DENY=1"
     fi
 
     # フェーズ 4d: SAST（semgrep、F-64）

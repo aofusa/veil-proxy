@@ -30,6 +30,21 @@ die() {
     exit 1
 }
 
+# 飛ばしたフェーズの判定の行を、レポートへ上書きで書く（集計 lib/report.sh は「<判定の名前>: ok|FAIL|skipped (…)」の
+# 行だけを見る。レポートの無いフェーズは失敗になるので、飛ばす分岐は必ずこれを呼ぶ）
+write_skipped() { # write_skipped <レポートのファイル名> <判定の名前> <理由>
+    mkdir -p "${RESULTS_DIR}"
+    echo "$2: skipped ($3)" >"${RESULTS_DIR}/$1"
+}
+
+# 前回の実行のレポートを片付ける（results/ の最上位のファイルだけ。.gitkeep と、ビルドのキャッシュ・コーパス等の
+# ディレクトリは残す）。results/ は実行ごとに空にならないので、片付けないと、今回走らなかったフェーズの前回の
+# レポートを集計が読む
+clear_previous_reports() {
+    mkdir -p "${RESULTS_DIR}"
+    find "${RESULTS_DIR}" -maxdepth 1 -type f ! -name .gitkeep -delete
+}
+
 require_docker() {
     command -v docker >/dev/null 2>&1 || die "docker が見つかりません"
     docker info >/dev/null 2>&1 || die "docker daemon に接続できません"

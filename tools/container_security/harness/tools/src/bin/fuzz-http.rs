@@ -224,6 +224,12 @@ fn main() {
     lines.push(format!(
         "sent={sent} transport_errors={errors} healthy_after_fuzz={healthy}"
     ));
+    // 集計（lib/report.sh）が見る判定の行
+    lines.push(if healthy {
+        "fuzz: ok".to_string()
+    } else {
+        "fuzz: FAIL (veil did not respond after fuzzing)".to_string()
+    });
 
     let report = "/results/fuzz_report.txt";
     if let Some(parent) = Path::new(report).parent() {
