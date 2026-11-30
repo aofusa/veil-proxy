@@ -12,6 +12,10 @@ mkdir -p "${RESULTS_DIR}"
 
 echo "cargo_audit start" | tee "${REPORT}"
 
+# 集計（lib/report.sh）が見る判定の行: どの段で止まっても（Swagger UI・GHSA の照合・cargo audit）、「cargo_audit: ok」を
+# 書けずに終わったら失敗の行を残す
+trap 'grep -q "^cargo_audit: ok" "${REPORT}" 2>/dev/null || echo "cargo_audit: FAIL (an advisory matched or the audit did not finish; see above)" >>"${REPORT}"' EXIT
+
 # F-264: ライブラリが同梱する Swagger UI（third_party/swagger-ui-dist。crate ではないので cargo-audit は見ない）を
 # npm の advisory で照合する。該当があれば直す版の有無にかかわらず失敗（判定マーカーを書く前に止める）
 "${REPO_ROOT}/tools/release/update-swagger-ui.sh" --audit 2>&1 | tee -a "${REPORT}"
@@ -34,7 +38,8 @@ docker run --rm \
         if ! command -v cargo-audit >/dev/null 2>&1; then
             cargo install cargo-audit --locked --quiet
         fi
-        timeout 300 cargo audit --color never --deny warnings 2>&1 | tee /results/cargo_audit_report.txt
+        # 追記にする（上書きすると、ホストで書いた Swagger UI と GHSA の照合の結果が消える）
+        timeout 300 cargo audit --color never --deny warnings 2>&1 | tee -a /results/cargo_audit_report.txt
         # 本体以外の Cargo.lock（例・試験用のクレート・計測ツール・VDS の参照サーバ）も見る（B-158。本体だけを
         # 見ていたので、例の rustls-webpki などが修正前のまま残っていた）
         for lock in $(find . -name target -prune -o -path ./third_party -prune -o -name Cargo.lock -print | sort); do

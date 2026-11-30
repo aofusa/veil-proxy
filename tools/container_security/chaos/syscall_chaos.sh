@@ -94,8 +94,8 @@ DOCKERFILE
 build_strace_image
 
 # 単一の注入設定で 1 回検証する。
-# 出力: "<injection> runtime=<ok|panic|exited|…> recovered=<yes|no|n/a>"（n/a = 回復を確かめる前に止まった。
-# 集計が「skip」の語で飛ばした扱いにしないよう、skip とは書かない）
+# 出力: "<injection> runtime=<ok|panic|exited|…> recovered=<yes|no|n/a> injected=<N|?>"
+# （recovered=n/a は回復を確かめる前に止まった。injected は strace が実際に注入した回数で、? は数えられなかった）
 run_one_injection() {
     local inject="$1"
     cleanup_sc
@@ -114,7 +114,7 @@ run_one_injection() {
         "${SC_RUN_IMAGE}" \
         -c /etc/veil/conf.d/config.toml \
         >/dev/null 2>>"${REPORT}"; then
-        echo "${inject} runtime=start-error recovered=n/a"
+        echo "${inject} runtime=start-error recovered=n/a injected=0"
         return
     fi
 
@@ -130,12 +130,16 @@ run_one_injection() {
         sleep 1
     done
     if [[ "${ready}" != yes ]]; then
-        echo "${inject} runtime=start-error recovered=n/a"
+        echo "${inject} runtime=start-error recovered=n/a injected=0"
         return
     fi
-    # 注入を始める（attach 後の syscall から数える）
-    if ! docker exec -d "${SC_CONTAINER}" strace -f -p 1 -o /dev/null -e "inject=${inject}:${when}" 2>>"${REPORT}"; then
-        echo "${inject} runtime=attach-error recovered=n/a"
+    # 注入を始める（attach 後の syscall から数える）。strace の出力はコンテナの中に残し、後で注入の回数を数える
+    # （以前は -o /dev/null で、注入が一度も起きなくても分からなかった）。trace は注入する syscall だけに絞る
+    # （全部の syscall を書くと出力が大きくなる）
+    local syscall="${inject%%:*}"
+    if ! docker exec -d "${SC_CONTAINER}" strace -f -p 1 -o /tmp/strace.out \
+        -e "trace=${syscall}" -e "inject=${inject}:${when}" 2>>"${REPORT}"; then
+        echo "${inject} runtime=attach-error recovered=n/a injected=0"
         return
     fi
     sleep 2
@@ -179,13 +183,18 @@ run_one_injection() {
         recovered="n/a"
     fi
 
+    # strace が実際に注入した回数（出力の「(INJECTED)」の行）。コンテナが止まっていると読めない
+    local injected
+    injected="$(docker exec "${SC_CONTAINER}" sh -c 'grep -c "(INJECTED)" /tmp/strace.out 2>/dev/null' 2>/dev/null || true)"
+    [[ "${injected}" =~ ^[0-9]+$ ]] || injected="?"
+
     if [[ "${runtime}" == graceful-exit || "${runtime}" == exited* ]]; then
         {
             echo "  --- ${inject} container exited; last logs ---"
             docker logs --tail 8 "${SC_CONTAINER}" 2>&1 | sed 's/^/  | /'
         } >>"${REPORT}"
     fi
-    echo "${inject} runtime=${runtime} recovered=${recovered}"
+    echo "${inject} runtime=${runtime} recovered=${recovered} injected=${injected}"
 }
 
 echo "== io_uring syscall フォールトインジェクション ==" | tee -a "${REPORT}"
@@ -199,6 +208,16 @@ for inject in ${SC_INJECTIONS}; do
         echo "  WARNING: ${inject} で ${line#* } を検出（backlog 起票対象）" | tee -a "${REPORT}"
         docker logs "${SC_CONTAINER}" 2>&1 | grep -iE 'panic|abort|segfault' | head -5 | tee -a "${REPORT}" || true
         fail=$((fail + 1))
+    elif echo "${line}" | grep -q 'recovered=no'; then
+        # 動いてはいるが、注入の後に応答しなくなった（ハング）
+        echo "  WARNING: ${inject} の後に応答が戻らない（backlog 起票対象）" | tee -a "${REPORT}"
+        fail=$((fail + 1))
+    elif [[ "${inject%%:*}" == io_uring_enter ]] && echo "${line}" | grep -q 'injected=0$'; then
+        # io_uring_enter は運転中に必ず呼ばれる。注入が 0 回なら、試験したつもりで何もしていない
+        echo "  WARNING: ${inject} は一度も注入されなかった（strace の attach・書式を確認）" | tee -a "${REPORT}"
+        fail=$((fail + 1))
+    elif echo "${line}" | grep -q 'injected=0$'; then
+        echo "  NOTE: ${inject} は attach の後に一度も呼ばれなかった（注入は起きていない）" | tee -a "${REPORT}"
     fi
 done
 

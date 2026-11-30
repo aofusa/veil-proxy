@@ -17,6 +17,9 @@ fi
 
 echo "cargo_deny start" | tee "${REPORT}"
 
+# 集計（lib/report.sh）が見る判定の行: 「cargo_deny: ok」を書けずに終わったら失敗の行を残す
+trap 'grep -q "^cargo_deny: ok" "${REPORT}" 2>/dev/null || echo "cargo_deny: FAIL (a check failed or cargo deny did not finish; see above)" >>"${REPORT}"' EXIT
+
 docker run --rm \
     -v "${REPO_ROOT}:/app:ro" \
     -v "${RESULTS_DIR}:/results:rw" \
@@ -31,7 +34,7 @@ docker run --rm \
             cargo install cargo-deny --locked --quiet
         fi
         timeout 300 cargo deny --color never check advisories licenses 2>&1 \
-            | tee /results/cargo_deny_report.txt
+            | tee -a /results/cargo_deny_report.txt
         # 判定マーカーはレポートファイルへ書く（lib/report.sh がファイルを grep する）。
         echo "cargo_deny: ok" | tee -a /results/cargo_deny_report.txt
     '
