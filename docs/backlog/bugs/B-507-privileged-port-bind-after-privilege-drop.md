@@ -18,7 +18,7 @@
   - `[[l4]]` の TCP・UDP: `src/entry.rs:1434` の `spawn_l4_listeners`（TCP は各ワーカーの `create_listener`〈`src/l4/server.rs:201`〉、UDP は
     `src/l4/udp.rs:93`）。
   - UDS: `spawn_tcp_listener` の中の prepare（`src/listener_workers.rs:66-80`）で main のスレッドが 1 回 bind する。
-- `drop_privileges`（`src/system.rs:580-641`）は `setgroups(0)`・`setgid`・`setuid` だけで、`PR_SET_KEEPCAPS` も capability の付け直しもしない
+- `drop_privileges`（`src/system.rs:580-637`）は `setgroups(0)`・`setgid`・`setuid` だけで、`PR_SET_KEEPCAPS` も capability の付け直しもしない
   （`git log -S KEEPCAPS -- src/` は 0 件）。root から全 UID を非 0 にすると、カーネル（`security/commoncap.c` の `cap_emulate_setxuid`）は
   permitted・effective・ambient の capability を全部消す。glibc・musl の `setuid` は全スレッドへ配られる。systemd の `AmbientCapabilities` で
   入れた `CAP_NET_BIND_SERVICE` もここで消える。
@@ -34,19 +34,19 @@
   `veil -t`（unit の `ExecStartPre`、BSD の rc の configtest）は bind しないので通り、`contrib/systemd/veil.service:38` の `Restart=on-failure`
   は終了コード 0 では働かない。B-507 に限らず、ポートの重複やアドレスの誤りでも同じ（[B-161](B-161-startup-failure-exit-zero.md) の修正は
   `STARTUP_COMPLETED` の前の return だけが対象）。
-- 誰に出るか（今の既定の設定は全入手経路が `127.0.0.1:8080` の平文〈`tools/release/render-defaults.sh:16-28`〉なので、そのままでは出ない）:
+- 誰に出るか（今の既定の設定は全入手経路が 8080 の平文〈コンテナは `0.0.0.0:8080`、ほかは `127.0.0.1:8080`。`tools/release/render-defaults.sh:16-28`〉なので、そのままでは出ない）:
   - 出る: root で起動して降格する入手経路で、1024 未満のポートを足したとき。deb・rpm（`packaging/defaults/security/linux-package.toml:5`。
     unit は root で起動し `AmbientCapabilities=… CAP_NET_BIND_SERVICE` を付ける）、FreeBSD の port（`www`。`freebsd-package.toml:4`）・
     OpenBSD の port（`_veil`。`openbsd-package.toml:5`）・NetBSD の pkgsrc（`veil`。`netbsd-package.toml:4`）。BSD は capability が無いので、
     root から降格すると 1024 未満を bind できない（FreeBSD の `mac_portacl(4)` や `sysctl net.inet.ip.portrange.reservedhigh` 等の OS の設定を
     除く。OpenBSD・NetBSD に同じような設定があるかと、BSD で 443 が実際に失敗するかは、VM でまだ確かめていない）。
   - 出る見込み（推測。動かしていない）: コンテナのイメージ（root で起動して `nonroot` へ降格。`linux-container.toml:3`）を `--network host`
-    か、sysctl を置かないランタイム（Podman は既定で置かない見込み〈`containers.conf` の `default_sysctls` の既定は空〉、containerd 1.7 の CRI
+    か、sysctl を置かないランタイム（Podman は既定で置かない見込み〈`default_sysctls` の組み込みの既定は空で、同梱の `containers.conf` も `net.ipv4.ping_group_range` しか置かない〉、containerd 1.7 の CRI
     も置かない）で動かして 443 にしたとき。
   - 出ない: Docker 20.10 以降の私的な netns（bridge 等）。moby の `daemon/oci_linux.go` の `withCommonOptions` が
     `net.ipv4.ip_unprivileged_port_start=0` を置く（moby PR #41030。`--privileged` とは関係なく、`--sysctl` で上書きできる）。
     `tools/release/image-smoke.sh` は `drop_privileges_user = "nonroot"` で 80・443 を確かめて通る。containerd 2.0 の CRI も既定で Pod の
-    netns に 0 を置く（hostNetwork・user namespace の Pod を除く）。同梱の Kubernetes のマニフェスト（uid 65532 の非 root で起動するので、
+    netns に 0 を置く（hostNetwork の Pod を除く。user namespace の Pod を除くのは `ping_group_range` の方だけ）。同梱の Kubernetes のマニフェスト（uid 65532 の非 root で起動するので、
     降格は何もしない）、archive-*・winget（降格を設定しない）、Windows（降格はスタブ）、ACME の HTTP-01（降格の前に開く）、mesh の入口
     （`drop_privileges` を呼ばない）。
 - 案内が 443 を勧めている: 雛形（`packaging/defaults/config.toml.in:33-40`。全入手経路の生成物に入る）、既定のページ
@@ -57,8 +57,8 @@
   降格 → `3748`・`3765` のスレッドで `create_listener`、v0.5.0 は `entry.rs:454` → `631`・`954`・`1063`、v0.11.0 は `749` → `1088`・`1376`・
   `1405`）。c98f3176（2026-07-06、v0.5.0）で unit を root で起動して veil へ降格する形にし、そのコメントに「降格後は
   `sandbox_keep_capabilities` で `CAP_NET_BIND_SERVICE` だけを残す」と書いたが、一度も成り立っていない（今の unit の注記〈`veil.service:70-75`〉は
-  直っている）。v0.5.0・v0.6.0・v0.8.0 の deb・rpm は、既定の設定が `listen = "127.0.0.1:443"`（v0.8.0 は `listen_cleartext = "127.0.0.1:80"`・
-  `[http3] enabled = true` も）・`drop_privileges_user = "veil"`・`enable_sandbox = true` だったので、ホストに入れると起動直後に終了コード 0 で
+  直っている）。v0.5.0・v0.6.0・v0.8.0 の deb・rpm は、既定の設定が `listen = "127.0.0.1:443"` と 80 番の平文（v0.5.0・v0.6.0 は
+  `http = "127.0.0.1:80"` のリダイレクト、v0.8.0 は `listen_cleartext = "127.0.0.1:80"`。v0.8.0 は `[http3] enabled = true` も）・`drop_privileges_user = "veil"`・`enable_sandbox = true` だったので、ホストに入れると起動直後に終了コード 0 で
   終わっていたとみられる（推測。古い版は動かしていない。当時のパッケージの試験〈v0.8.4 までの `packaging/scripts/test-deb.sh`〉は
   `--privileged` の bridge の Docker で 80・443 を見て通っていた）。[F-247](../features/F-247-distribution-foundation.md) で既定が 8080 になり
   （最初の公開は v0.9.1）、既定の設定では隠れた。
@@ -69,10 +69,10 @@
 
 ## 確かめたこと（2026-11-29）
 
-- HEAD と同じ内容の release ビルド（2026-11-26 のビルド。起動の経路のファイルの最後の変更は 2026-11-25 で、ログの行番号も HEAD と合う）を
+- 起動の経路が HEAD と同じ release ビルド（2026-11-26 のビルド。起動の経路のファイルの最後の変更は 2026-11-25 で、ログの行番号も HEAD と合う）を
   uid 1000（`net.ipv4.ip_unprivileged_port_start=1024`）で動かした。降格の後の状態（非 root・capability 無し）は、bind の検査では非 root の
   起動と同じ。
-  - `127.0.0.1:443` だけ: `[cleartext 0] Bind error: Permission denied (os error 13)` が 2 行 → `Server shutdown complete` → 終了コード 0。
+  - `127.0.0.1:443` だけ: `[cleartext 0]`・`[cleartext 1]` の `Bind error: Permission denied (os error 13)` がワーカーごとに 1 行ずつ → `Server shutdown complete` → 終了コード 0。
     `veil -t` は 0。
   - 443 と 38080: 38080 で 200 を返し続け、SIGTERM で終了コード 0。
   - HTTP/3 の 443: `[tls HTTP/3 0] Server error: Permission denied (os error 13)` の後、`workers=0` のまま 38080 を配り続けた。

@@ -16,16 +16,20 @@
   - ドライバのある背景のスレッドは、gRPC の VDS（`veil-vds`。`src/vds.rs:367-372` で Landlock より前に作り、`src/vds_grpc.rs:163` で
     `runtime::block_on`）だけ。接続先をホスト名で書くと、`TcpStream::connect_str`（`src/vds_grpc.rs:277`）→ `runtime::dns` の名前の解決
     （`src/runtime/dns.rs:44-58`。IP のリテラル以外は offload）で、`veil-vds` が最初に offload を呼ぶ。`initial_fetch_timeout_ms` > 0 なら main が
-    最初のスナップショットを待つ（`src/vds.rs:376`・`:419-434`）ので、プールは必ずサンドボックスより前に Landlock の外にできる。既定の 0 でも、
+    最初のスナップショットを待つ（`src/vds.rs:376`・`:419-434`）ので、最初のスナップショットが期限内に届けば、プールは必ずサンドボックスより前に
+    Landlock の外にできる（届かなくても、`veil-vds` が TLS の準備〈`src/vds_grpc.rs:183-190`〉で止まらなければ、接続の前の名前の解決でまず作る
+    見込み。推測）。既定の 0 でも、
     `veil-vds` がワーカーより先に offload する見込みが高い（競争なので推測）。
-  - その結果、ワーカーが offload する静的配信・キャッシュのファイル操作（例: `src/proxy/cache_lookup.rs:435`、`src/proxy/buffered.rs:657`）が
+  - その結果、ワーカーが offload する静的配信・キャッシュのファイル操作（例: 静的配信の `src/cache/static_file.rs:203`〈ワーカーの上の `RESOLVE_CACHED` で
+    開けないとき。`src/cache/resolve.rs:993-997`〉、ディスクのキャッシュの `src/proxy/cache_lookup.rs:435`。ディスクバッファの
+    `src/proxy/buffered.rs:657` も同じ）が
     Landlock を通らない。静的配信の封じ込めは `openat2` の `RESOLVE_BENEATH`（[F-153](../features/F-153-static-open-resolve-beneath.md)）でも
     掛かるので、失うのは多層の守りのうちの Landlock の層。
   - REST の VDS は `ctrl_http` のブロッキングで、ドライバが無く offload しないので起きない。
 - ACME の HTTP-01 の応答のスレッド（`veil-acme-http01` と、接続ごとの `veil-acme-conn`。`src/acme/challenge.rs:81-126`）は、インターネットからの
   要求を受けて解析するのに、Landlock の外にいる（`acme::bootstrap` で、降格・Landlock の前に作る。`src/entry.rs:208`）。ファイルを使わないので、
   ヘルスチェックと同じく自分に掛けられる。
-- `docs/guide/security.md:112-119`（英日）の「どのスレッドに掛かるか」は、Landlock の外のスレッドとして設定・証明書のリロード・VDS・ACME だけを
+- `docs/guide/security.md:112-119`・ja `:112-117` の「どのスレッドに掛かるか」は、Landlock の外のスレッドとして設定・証明書のリロード・VDS・ACME だけを
   挙げ、ログ（ftlog）・OpenTelemetry・アクセスログの書き出し・シグナル・キャッシュの掃除（`src/server.rs:471-516` は呼ばない）・ACME の HTTP-01・
   offload のプール（上の条件のとき）を書いていない。
 

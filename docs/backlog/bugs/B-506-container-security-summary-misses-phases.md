@@ -44,18 +44,20 @@
 - 集計の判定（`report.sh:59-77`）は、明示の失敗の印（`^FAIL`・`: FAILURES`・`: FAIL`・`: fail`。直後が空白か行末）→ どこかの行の
   「: ok」等 → 大文字小文字を問わない部分一致の `skip` → それ以外は failed、の順。レポートが無ければ missing で、skipped に数える。
   このため次の取りこぼしが起きる（本物の `aggregate_reports` を source して、作った例で確かめた）。
-  - syscall_chaos の検出（runtime≠ok）は `syscall_chaos.sh:171-172` で必ず `recovered=skip` を書き、FAIL の印も無いので、足しても
-    skipped になる。
+  - syscall_chaos の検出（runtime≠ok）は `syscall_chaos.sh:110`・`126`・`131`・`171-172` で必ず `recovered=skip` を書き、FAIL の印も無いので、
+    足しても skipped になる。
   - 今 `phases` にある gitleaks・trivy でも、検出の本文に `skip` の語があると skipped になり、`run.sh` が 0 で終わる。e2e_sanitizer の
     ASAN の報告に `skip_close_notify`（`src/ktls_rustls.rs:100`）のような関数名が出ても同じ。
   - kernel は `lib/capabilities.sh:36` の `skip_reason=` の行のせいで、全ジョブで毎回 skipped。
   - 小文字の「<名前>: failed」（e2e_sanitizer・h2spec のゲート・toxiproxy・circuit_breaker・slowloris）は明示の失敗の印に当たらず、else に
     頼る。h2spec のゲートの失敗は、同じレポートの「h2c_preface: ok」の行で passed になる（今は `run.sh:198` の `set -e` で止まるので表に出ない）。
   - 「findings detected」は印に無い。足すと、Trivy の凡例の「Clean (no security findings detected)」で trivy が常に failed になる。
-- JUnit（`report.sh:86-106`）は失敗の印を見ず、「: ok」→ skip → failure の順で判定し、見出しの failures には JSON の数を使う。FAIL と
-  SKIP の行を持つレポート（http3・websocket）は JSON が failed で JUnit が skipped、FAIL と別の行の「: ok」を持つもの
-  （full_features_security・metrics_probe）は JUnit が pass になり、見出しの failures と `<failure>` の数が合わない。JSON だけに失敗の印を
-  足した 6f5db9b1（[B-158](B-158-unfixed-image-vulns-and-advisory-gaps.md)）からのずれで、`suite_summary_junit.xml` を読む CI は無い。
+- JUnit（`report.sh:86-106`）は失敗の印を見ず、「: ok」→ skip → failure の順で判定し、見出しの failures には JSON の数を使う。FAIL の行が
+  あっても、別の行に「: ok」があれば JUnit は pass（full_features_security・metrics_probe のほか、http3 の「udp_reachability: ok」
+  「http3_client: ok」や websocket の「post_probe_health: ok」が残る失敗）、「: ok」が無く skip の語（http3 の `SKIP` の行、websocket の
+  `WARN … skip` の行）があれば skipped（http3 で UDP の到達と GET がともに失敗したとき等）になる。どちらも JSON の failed と食い違い、
+  見出しの failures と `<failure>` の数が合わない。JSON だけに失敗の印を足した 6f5db9b1（[B-159](B-159-metrics-label-cardinality.md)。
+  見つけたのは B-158 の確かめ）からのずれで、`suite_summary_junit.xml` を読む CI は無い。
   [B-509](B-509-resource-exhaustion-floor-runner-speed.md) の resource_exhaustion も、`resource_exhaustion_chaos.sh:379` が写す veil の
   ログの行に `skip` の語が入ると、JUnit だけ skipped になり得る。
 - `h3spec_run.sh` は `STRICT=0` だとタイムアウトでも「h3spec: ok」を書き、実行した件数も確かめない（`:64-77`・`83-85`）。`STRICT=1` は
@@ -67,9 +69,9 @@
   nightly の `H3SPEC_REQUIRED=1`・`*_BLOCKING=1` は、足した 40440bd2（2026-10-05）から効いていない。
 - 見つからなかった理由: `lib/report.sh` を試す試験が無い（CI が回す container_security の試験は `test_vendored_ghsa_audit.py` だけ）。
   nightly の Job Summary（yml:122-128）は `h3spec_report.txt` の末尾 20 行だけを出すので、上書きの後の「h3spec: ok」しか見えない。
-- 確かめていないこと: 成果物は 14 日で消える（yml:110）ので、それより前の nightly で 3 つのフェーズに失敗が隠れていなかったかは見ていない
-  （ジョブのログは残る）。musl のジョブの成果物は再集計していない（ログの h3spec の 2 回の実行だけ見た）。下の改修案の効き目は、手元の写しでの
-  試算だけ。
+- 確かめていないこと: 確かめたのは run 46268480621 の 1 回だけで、それより前の nightly で 3 つのフェーズに失敗が隠れていなかったかは
+  見ていない（成果物は suite が 14 日〈yml:110〉、chaos-extended・sanitizers が 30 日〈yml:178・242〉で消える。ジョブのログは残る）。
+  下の改修案の効き目は、手元の写しでの試算だけ。
 - 確かめの全文・集計の写し・作った例は `docs/artifacts/v0120-docs/verify-tickets/`（`b506.txt`・`B-506/exp/`）。
 
 ## 改修案
@@ -86,7 +88,7 @@
   - kernel は `lib/capabilities.sh` で「kernel: ok (…)」を書く（または `phases` から外す）。今は `skip_reason=` の偶然で skipped なので、
     忘れると全ジョブが赤になる。
 - `syscall_chaos.sh`: 最後の行を「syscall_chaos: ok (findings=0)」/「syscall_chaos: FAIL (findings=N)」にし（B-509 の resource_exhaustion
-  と同じ形）、`:172` の `recovered=skip` を `n/a` にする。有効なのに走れない `:71`・`84` は FAIL にする。
+  と同じ形）、`:110`・`126`・`131`・`172` の `recovered=skip` を `n/a` にする。有効なのに走れない `:71`・`84` は FAIL にする。
 - `e2e_sanitizer_chaos.sh`: `:256-272` を「e2e_sanitizer: ok (<san>: no errors)」/「e2e_sanitizer: FAIL (…)」にし、`:105`・`111`・`132`・
   `168` の「スキップ」と `:53` のレポートの欠けは FAIL にする。
 - h3spec:
@@ -108,7 +110,8 @@
   - `h3spec_run.sh` の照合の自己試験: 実物の出力 → ok、一覧から 1 件消す → FAIL、「2 examples」に切り詰める → FAIL、タイムアウト → FAIL。
   - 直した後に `run_extended=true` の手動の nightly（約 35 分）で、suite の `h3spec_report.txt` の 1 行目が 2b（`required=1`）であることと、
     4 ジョブが緑で 3 つのフェーズが passed（SKIP を指定したジョブでは skipped）になることを確かめる。負の確かめとして、syscall_chaos を
-    検出ありにする（起動の失敗になる注入）と chaos-extended 相当の `run.sh` が 1 で終わること、h3spec を消したハーネスで `REQUIRED=1` が
+    検出ありにする（veil を落とす注入。例: `io_uring_enter:signal=SIGKILL`。注入は応答の後に attach するので、起動の失敗は注入では
+    作れない。効くかは直すときに確かめる）と chaos-extended 相当の `run.sh` が 1 で終わること、h3spec を消したハーネスで `REQUIRED=1` が
     failed になることも見る。
 - 全フェーズに判定の行の決まりを入れること（判定の行を結果によらず ok で書く台本・missing を失敗に数えない扱い・古いレポート・残らない証拠）は
   [B-515](B-515-container-security-phase-verdict-lines.md) で扱う。

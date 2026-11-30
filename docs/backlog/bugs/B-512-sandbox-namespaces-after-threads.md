@@ -6,8 +6,10 @@
 ## 事象
 
 - `src/entry.rs:716` の `apply_sandbox_setup`（`src/security.rs:2129`）→ `apply_namespaces`（`src/security.rs:2211-2262`）は、設定の
-  `sandbox_unshare_*` のフラグを 1 回の `unshare(2)` にまとめ、main のスレッドで呼ぶ。この時点で、設定・証明書のリロード、VDS、ACME、
-  シグナル、ヘルスチェック、キャッシュの掃除、Wasm の tick・gRPC のスレッドが既に動いている（`src/entry.rs:511`・`577`・`582`・`663-680`）。
+  `sandbox_unshare_*` のフラグを 1 回の `unshare(2)` にまとめ、main のスレッドで呼ぶ。この時点で、ログ（ftlog。`src/entry.rs:191` の
+  `init_logging`）、ACME の HTTP-01 の応答（`:208`）、OpenTelemetry のエクスポータ（`:464-468`）、設定・証明書のリロード、VDS、ACME の発行、
+  アクセスログの書き出し（`:659`）、シグナル、ヘルスチェック、キャッシュの掃除、Wasm の tick・gRPC のスレッドが既に動いている（ほかは
+  `:511`・`577`・`582`・`663-680`）。
 - `sandbox_unshare_user = true`: `unshare(CLONE_NEWUSER)` は、呼んだプロセスが複数のスレッドを持つと EINVAL になる（unshare(2)。カーネルは
   `CLONE_NEWUSER` に `CLONE_THREAD` を足して確かめる）。
   - 非 root の veil に `enable_sandbox = true`・`sandbox_unshare_user = true` を与えると、`Failed to apply sandbox restrictions: Failed to
@@ -17,9 +19,9 @@
   - 添えるヒント「may require root or CAP_SYS_ADMIN」（`src/security.rs:2255`）と「Sandbox may require root privileges or CAP_SYS_ADMIN」
     （`src/entry.rs:741`・`745`）は、この場合は的外れ。
 - `sandbox_unshare_pid = true`: `unshare(CLONE_NEWPID)` の後、呼んだスレッドは新しいスレッドを作れない（カーネルの `copy_process` は、子の
-  PID の名前空間が自分と違うときの `CLONE_THREAD` を EINVAL で断る）。root ではこの `unshare` が通るので、その後の main のスレッドの作成
-  （静的配信の監視〈`src/entry.rs:912`〉、ワーカー〈`src/listener_workers.rs:36-44` の `expect("failed to spawn I/O worker thread")`〉）が
-  失敗し、起動の途中で panic する見込み（veil では動かしていない）。
+  PID の名前空間が自分と違うときの `CLONE_THREAD` を EINVAL で断る）。root ではこの `unshare` が通るので、その後の main のスレッドの作成が
+  失敗し、ワーカー（`src/listener_workers.rs:36-44` の `expect("failed to spawn I/O worker thread")`）で起動の途中で panic する見込み
+  （veil では動かしていない。静的配信の監視〈`src/entry.rs:912`〉は作れなくても `src/cache/watch.rs:196-204` で警告を出すだけ）。
 - マウント・UTS・IPC・ネットワークの名前空間は、呼んだ main のスレッドと、その後に作るスレッド（ワーカー・静的配信の監視）にしか効かない
   見込み（推測。名前空間はスレッドごとに持ち、`unshare` は呼んだスレッドの分を変える）。先に作った背景のスレッドは元の名前空間に残る。
   - `sandbox_unshare_mount` の bind mount（`sandbox_ro_bind_mounts` 等）は、背景のスレッドには見えない。
@@ -36,15 +38,18 @@
   同じ `NEWUSER|NEWNS|NEWUTS|NEWIPC` でも EINVAL になった。このカーネル（6.8）で、スレッドの検査で EINVAL になるのは `NEWUSER` だけ
   （`NEWPID`・`NEWNS`・`NEWUTS`・`NEWIPC`・`NEWNET` は非 root で EPERM）。非 root の veil で上の終了コード 1 を確かめた。
 - 2026-11-30: 子プロセスで `unshare(CLONE_NEWUSER | CLONE_NEWPID)` の後に `pthread_create` を呼ぶと 22（EINVAL）を返し、対照の
-  `unshare(CLONE_NEWUSER)` だけでは作れた（Python から libc を直接呼んだ。台本と、確かめの全文は `docs/artifacts/v0120-docs/verify-tickets/`）。
+  `unshare(CLONE_NEWUSER)` だけでは作れた（Python から libc を直接呼んだ。台本は `docs/artifacts/v0120-docs/verify-tickets/ns2/pthread_rc.py`、同じ日に回し直した出力は
+  `ns2/pthread_rc.out`）。
 - スレッドごとの名前空間（先に作ったスレッドが元の名前空間に残ること）は、この端末では試せなかった（`kernel.apparmor_restrict_unprivileged_userns = 1`
   のため、特権の無い user namespace の中で `unshare(CLONE_NEWNET | CLONE_NEWNS)` が EPERM になる）。root か VM で確かめる。
 
 ## 改修案
 
-- 名前空間を作るのを、背景のスレッドを作る前（`src/entry.rs:511` の TLS のリロードのスレッドより前）へ動かす。背景のスレッドは名前空間の中で
-  作られ、同じ名前空間と bind mount を見る。`sandbox_unshare_user` も 1 本のスレッドのうちに呼べる（その後の資格情報の扱い〈uid の写像〉は
-  別に決める）。ACME の HTTP-01 の bind（`src/entry.rs:208`）と設定の読み込みとの順を確かめる。
+- 名前空間を作るのを、最初のスレッドを作る前へ動かす。最初のスレッドは `src/entry.rs:191` の `init_logging` で ftlog が作り、ACME の
+  HTTP-01 の応答（`:208`）と OpenTelemetry のエクスポータ（`:464-468`）も `:511` より前にスレッドを作るので、ログの初期化より前に置く
+  （設定は `:224` で読むので、`:183` のログの設定と同じように、サンドボックスの設定だけを先に読む。そこでの誤りは標準エラーへ書く）。
+  背景のスレッドは名前空間の中で作られ、同じ名前空間と bind mount を見る。`sandbox_unshare_user` も 1 本のスレッドのうちに呼べる（その後の
+  資格情報の扱い〈uid の写像〉は別に決める）。ACME の HTTP-01 の bind（`:208`）・B-507 の降格の前の bind との順を確かめる。
 - `sandbox_unshare_pid` は、veil がスレッドを作る形とは合わない（呼んだスレッドがスレッドを作れなくなる）。設定から外すか、指定されたら起動を
   止めて理由を出す（PID の名前空間には fork した子を入れる必要がある）。
 - EINVAL のときのヒントを直す（権限ではなく、スレッドの数か設定の組み合わせが原因であることを出す）。

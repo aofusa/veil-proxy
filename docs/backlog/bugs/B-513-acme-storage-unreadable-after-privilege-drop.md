@@ -11,13 +11,16 @@
   - `[tls] cert_path`・`key_path` が無ければ、仮の自己署名の証明書（0644）と鍵（0600）と、仮であることの目印（`storage_dir/placeholder`）を
     書く（`:110-125`。`write_atomic` は親のディレクトリが無ければ root で作る。`:249-267`）。
   - 同梱のパッケージ・unit・マニフェストは `/var/lib/veil` を作らない（`packaging/`・`contrib/`・`deploy/` に `/var/lib/veil` は無い）。
+    deb・rpm の unit は `ProtectSystem=strict`（`contrib/systemd/veil.service:83`）で `/var/lib` に書けないので、`create_dir` が失敗して
+    `ACME setup error` で終了コード 1 になる見込み（推測。下の黙って動く形にはならない）。黙って動くのは、root で起動して降格し、veil が
+    置き場所を作れる構成（コンテナのイメージ〈`nonroot` へ降格〉・BSD のパッケージ・自前の unit）。
 - 発行・更新のスレッド（`veil-acme`。`src/acme/mod.rs:138-148`）は、`src/entry.rs:581-582` で降格（`:756`）の前に作られ、降格の後は降格後の
   利用者で動く（glibc・musl の `setuid` は全スレッドへ配られる）。
   - 発行が要るかの判断（`needs_issue`。`:338-347`）は、目印を `Path::exists` で見る。`Path::exists` は metadata を読めないとき（権限の
     誤りを含む）false を返す（std の文書）。0700 の root のディレクトリの中の目印は、降格後の利用者から stat できないので false になる。
   - 次に証明書の期限を読む（`:343-345`）。仮の証明書は 0644 で読めるが、`rcgen`（0.14.8）の `CertificateParams::new` の既定の期限は
     4096-01-01 なので、更新の期限（`renew_before_days`）に入らず、発行は要らないと判断する。
-  - その結果、警告を出さずに仮の自己署名の証明書のまま動き続ける見込み（`run_loop`〈`:398-425`〉は、`needs_issue` が false なら何も出さずに
+  - その結果、警告を出さずに仮の自己署名の証明書のまま動き続ける見込み（`run_loop`〈`:398-422`〉は、`needs_issue` が false なら何も出さずに
     `check_interval_secs` 眠る）。
 - `veil-acme` が main の降格より先に `needs_issue` を root のまま見ると（スレッドの起動と降格は競争）、発行を始める。途中で降格すると、
   `account.key` の読み書き（`:349-357`）、鍵・証明書の書き換え（`:375-376`）、目印の削除（`:377`）を降格後の利用者で行うので、置き場所の
