@@ -50,10 +50,17 @@ if [[ "${RUN_E2E_ASAN}" == "1" && "${RUN_E2E_TSAN}" == "1" ]]; then
         sub="${RESULTS_DIR}/e2e_sanitizer_${san}_report.txt"
         if [[ "${san}" == address ]]; then asan=1 tsan=0; else asan=0 tsan=1; fi
         RUN_E2E_ASAN="${asan}" RUN_E2E_TSAN="${tsan}" E2E_SANITIZER_REPORT="${sub}" bash "$0" || rc=1
-        cat "${sub}" >>"${REPORT}" 2>/dev/null || echo "e2e_sanitizer: ${san} report missing" | tee -a "${REPORT}"
+        cat "${sub}" >>"${REPORT}" 2>/dev/null || echo "e2e_sanitizer: FAIL (${san} report missing)" | tee -a "${REPORT}"
     done
     exit "${rc}"
 fi
+# 有効にしたのに走れないときは失敗にする（以前は「スキップ」と書いて 0 で終わり、サニタイザが一度も走らないまま
+# 緑になっていた）。集計（lib/report.sh）は「e2e_sanitizer: FAIL」の行で failed にする
+cannot_run() {
+    echo "e2e_sanitizer: FAIL (cannot run: $1)" | tee -a "${REPORT}"
+    [[ "${E2E_SANITIZER_BLOCKING:-0}" == "1" ]] && exit 1
+    exit 0
+}
 if [[ "${RUN_E2E_TSAN}" == "1" ]]; then
     SANITIZER="thread"
     SAN_ERROR_RE='ThreadSanitizer|data race|WARNING: ThreadSanitizer'
@@ -102,14 +109,12 @@ if ! docker run --rm \
         cargo build -Zbuild-std --target ${SAN_TARGET} \
             --no-default-features --features '${SAN_CARGO_FEATURES}' --bin veil 2>&1 | tail -20
     " >>"${REPORT}" 2>&1; then
-    echo "e2e_sanitizer: sanitizer ビルドに失敗しスキップ（ログ: ${REPORT}）" | tee -a "${REPORT}"
-    exit 0
+    cannot_run "the ${SANITIZER} sanitizer build failed (see the log above)"
 fi
 
 SAN_BIN="${SAN_BUILD_OUT}/${SAN_TARGET}/debug/veil"
 if [[ ! -f "${SAN_BIN}" ]]; then
-    echo "e2e_sanitizer: sanitizer バイナリが見つからずスキップ (${SAN_BIN})" | tee -a "${REPORT}"
-    exit 0
+    cannot_run "the sanitizer binary is missing (${SAN_BIN})"
 fi
 
 # --- パッケージング: バイナリ + sanitizer ランタイム依存を含む実行イメージ ---
@@ -129,8 +134,7 @@ RUN chmod +x /usr/local/bin/veil
 ENTRYPOINT ["/usr/local/bin/veil"]
 DOCKERFILE
 if ! docker build -q -t "${SAN_RUN_IMAGE}" "${SAN_CTX}" >>"${REPORT}" 2>&1; then
-    echo "e2e_sanitizer: 実行イメージのビルドに失敗しスキップ" | tee -a "${REPORT}"
-    exit 0
+    cannot_run "the run image could not be built"
 fi
 rm -rf "${SAN_CTX}"
 
@@ -165,8 +169,7 @@ if ! docker run -d --name "${SAN_CONTAINER}" --network "${NET_NAME}" \
     -v "${DOCKER_DIR}/assets/www:/var/www:ro" \
     "${SAN_RUN_IMAGE}" -c /etc/veil/conf.d/config.toml \
     >/dev/null 2>>"${REPORT}"; then
-    echo "e2e_sanitizer: コンテナ起動に失敗しスキップ" | tee -a "${REPORT}"
-    exit 0
+    cannot_run "the ${SANITIZER} sanitizer container did not start"
 fi
 
 SAN_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${SAN_CONTAINER}" 2>/dev/null || true)
@@ -251,22 +254,25 @@ LOGS="$(docker logs "${SAN_CONTAINER}" 2>&1 || true)"
 echo "--- sanitizer container logs (tail) ---" >>"${REPORT}"
 echo "${LOGS}" | tail -40 >>"${REPORT}"
 
+# 集計（lib/report.sh）が見る判定の行は「e2e_sanitizer: ok (…)」「e2e_sanitizer: FAIL (…)」（以前は小文字の failed と
+# 「エラーなし」で、どの印にも当たらず集計に入っていなかった）
 fail=0
 if [[ "${started}" != "1" ]]; then
-    echo "e2e_sanitizer: failed (veil が起動しなかったため未検証)" | tee -a "${REPORT}"
+    echo "e2e_sanitizer: FAIL (${SANITIZER}: veil が起動しなかったため未検証)" | tee -a "${REPORT}"
     fail=1
 elif echo "${LOGS}" | grep -qE "${SAN_ERROR_RE}"; then
     echo "e2e_sanitizer: ${SANITIZER}Sanitizer エラーを検出（backlog 起票対象）" | tee -a "${REPORT}"
     echo "${LOGS}" | grep -E "${SAN_ERROR_RE}" | head -10 | tee -a "${REPORT}"
+    echo "e2e_sanitizer: FAIL (${SANITIZER}: sanitizer errors detected)" | tee -a "${REPORT}"
     fail=1
 elif [[ "${exited}" != "1" ]]; then
-    echo "e2e_sanitizer: failed (TERM 後 ${SAN_EXIT_WAIT}s で終了せず、終了時の検査が走っていないため未検証)" | tee -a "${REPORT}"
+    echo "e2e_sanitizer: FAIL (${SANITIZER}: TERM 後 ${SAN_EXIT_WAIT}s で終了せず、終了時の検査が走っていないため未検証)" | tee -a "${REPORT}"
     fail=1
 elif [[ "${exit_code}" != "0" ]]; then
-    echo "e2e_sanitizer: failed (終了コード ${exit_code}。sanitizer の報告か異常終了。ログ確認)" | tee -a "${REPORT}"
+    echo "e2e_sanitizer: FAIL (${SANITIZER}: 終了コード ${exit_code}。sanitizer の報告か異常終了。ログ確認)" | tee -a "${REPORT}"
     fail=1
 else
-    echo "e2e_sanitizer: ${SANITIZER} エラーなし（カオス負荷 + SIGHUP を通過）" | tee -a "${REPORT}"
+    echo "e2e_sanitizer: ok (${SANITIZER}: no errors, exit_code=0; カオス負荷 + SIGHUP を通過)" | tee -a "${REPORT}"
 fi
 
 echo "e2e_sanitizer: done (findings=${fail})" | tee -a "${REPORT}"
