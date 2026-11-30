@@ -1,0 +1,57 @@
+# B-514: 要求の仕事をする offload のプールと、インターネットからの要求を受ける ACME の HTTP-01 のスレッドが、Landlock の外で動くことがある
+
+**状態: 未着手（2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で見つけ、批評とコードで確かめた。veil を
+動かしての確かめはまだ）**
+
+## 事象
+
+- Landlock は `landlock_restrict_self` を呼んだスレッド（`src/security.rs:1699` の main。`src/entry.rs:871`）と、その後に作るスレッドにしか掛から
+  ない。先に作ったスレッドは、自分で `landlock_restrict_current_thread`（`src/security.rs:1724-1748`）を呼ばない限り外にいる（呼ぶのは
+  ヘルスチェック・Wasm の tick・Wasm の gRPC だけ。`src/server.rs:721`・`:549`・`:678`）。設定・証明書のリロード、VDS、ACME の発行のスレッドを
+  外に置くのは [B-219](B-219-seccomp-landlock-worker-threads-only.md) で決めたこと（ファイルを読み書きするため。seccomp は TSYNC で全スレッドに
+  掛かる）。
+- offload のプール（`veil-fs-offload`）は、最初に `offload()` を呼んだドライバのあるスレッドが、Lazy の初期化で作る（`src/runtime/offload.rs:86-87`・
+  `:339-364`。ドライバの無いスレッドはその場で実行する）。Linux では前もって作らない（`offload::warmup()` を呼ぶのは FreeBSD の capsicum の分岐の
+  `src/entry.rs:1178` だけ）。作られたスレッドは、作ったスレッドの Landlock を継ぐ。
+  - ドライバのある背景のスレッドは、gRPC の VDS（`veil-vds`。`src/vds.rs:367-372` で Landlock より前に作り、`src/vds_grpc.rs:163` で
+    `runtime::block_on`）だけ。接続先をホスト名で書くと、`TcpStream::connect_str`（`src/vds_grpc.rs:277`）→ `runtime::dns` の名前の解決
+    （`src/runtime/dns.rs:44-58`。IP のリテラル以外は offload）で、`veil-vds` が最初に offload を呼ぶ。`initial_fetch_timeout_ms` > 0 なら main が
+    最初のスナップショットを待つ（`src/vds.rs:376`・`:419-434`）ので、プールは必ずサンドボックスより前に Landlock の外にできる。既定の 0 でも、
+    `veil-vds` がワーカーより先に offload する見込みが高い（競争なので推測）。
+  - その結果、ワーカーが offload する静的配信・キャッシュのファイル操作（例: `src/proxy/cache_lookup.rs:435`、`src/proxy/buffered.rs:657`）が
+    Landlock を通らない。静的配信の封じ込めは `openat2` の `RESOLVE_BENEATH`（[F-153](../features/F-153-static-open-resolve-beneath.md)）でも
+    掛かるので、失うのは多層の守りのうちの Landlock の層。
+  - REST の VDS は `ctrl_http` のブロッキングで、ドライバが無く offload しないので起きない。
+- ACME の HTTP-01 の応答のスレッド（`veil-acme-http01` と、接続ごとの `veil-acme-conn`。`src/acme/challenge.rs:81-126`）は、インターネットからの
+  要求を受けて解析するのに、Landlock の外にいる（`acme::bootstrap` で、降格・Landlock の前に作る。`src/entry.rs:208`）。ファイルを使わないので、
+  ヘルスチェックと同じく自分に掛けられる。
+- `docs/guide/security.md:112-119`（英日）の「どのスレッドに掛かるか」は、Landlock の外のスレッドとして設定・証明書のリロード・VDS・ACME だけを
+  挙げ、ログ（ftlog）・OpenTelemetry・アクセスログの書き出し・シグナル・キャッシュの掃除（`src/server.rs:471-516` は呼ばない）・ACME の HTTP-01・
+  offload のプール（上の条件のとき）を書いていない。
+
+## 確かめたこと
+
+- コードを読んで流れを追った（上の行）。作ったスレッドの Landlock を子のスレッドが継ぐこと（掛ける前に作ったスレッドが、掛けた後に作った子も
+  許可の外を読めること）は、B-508 の実験（Linux 6.8・ABI 4）で確かめた。
+- veil を gRPC の VDS（ホスト名の接続先）と Landlock で動かして、プールのスレッドが許可の外を開けることは確かめていない。
+
+## 改修案
+
+- offload のプールのスレッドが、仕事の前に一度だけ `landlock_restrict_current_thread()` を呼ぶ（ruleset ができるまでは何もしない今の形を使う。
+  スレッドローカルの印で 2 度目を省く）。または main が Landlock を掛けた直後にプールを作る（`offload::warmup()` を Linux でも呼ぶ）。後者だけでは、
+  先に `veil-vds` が作った場合に効かないので、前者を入れる。
+- ACME の HTTP-01 のスレッドも、受理の周回の始めに `landlock_restrict_current_thread()` を呼ぶ（接続のスレッドはそれを継ぐ）。
+- リロード（と ACME の発行）のスレッドに専用の狭い ruleset（証明書・鍵・`client_ca` のディレクトリの読み取り、ACME は証明書のディレクトリと
+  `storage_dir` の書き込みも）を掛けるかを決める（ruleset は seccomp の前に main で作る。`landlock_create_ruleset`・`landlock_add_rule` は seccomp の
+  許可に無い。Kubernetes の `..data` の付け替えのため、ディレクトリ単位にする）。設定のリロード・VDS のスレッドは設定しだいでどこでも読むので、
+  同じ方法では封じにくい。
+- `security.md`（英日）の「どのスレッドに掛かるか」に、外のスレッドを全部書く。
+- 試験: Landlock の掛かり方を確かめる試験は `tests/` に無い（B-219 の試験は seccomp だけ）。自己完結型 E2E で、gRPC の VDS（試験の参照サーバ）を
+  ホスト名で指し、Landlock を有効にして、許可の外のファイルを静的配信のルートで開けないこと（offload の経路を通す設定で）を確かめる。
+
+## 関連
+
+- [B-219](B-219-seccomp-landlock-worker-threads-only.md)（seccomp・Landlock を背景のスレッドにも掛けた）
+- [B-508](B-508-landlock-cert-dir-note-unverified.md)（リロードのスレッドが Landlock の外なので、証明書のディレクトリを許可に入れなくてよい）
+- [B-512](B-512-sandbox-namespaces-after-threads.md)（名前空間も先に作ったスレッドに効かない）
+- [F-153](../features/F-153-static-open-resolve-beneath.md)（静的配信の封じ込め）
