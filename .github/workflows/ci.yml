@@ -53,6 +53,7 @@ jobs:
       # container_security の集計（JSON・JUnit の判定）と h3spec の照合の自己試験（docker は要らない）
       - run: python3 tools/container_security/lib/test_report.py
       - run: python3 tools/container_security/lib/test_h3spec_verdict.py
+      - run: python3 tools/container_security/lib/test_phase_verdicts.py
       # B-208: 公開の状態の判定（API の失敗を「無い」と見なさない）
       - run: tools/release/release-state.sh --self-test
 

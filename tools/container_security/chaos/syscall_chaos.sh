@@ -18,9 +18,10 @@ DOCKER_DIR="${REPO_ROOT}/docker"
 NET_NAME="${NET_NAME:-veil-sec-test-net}"
 VEIL_IMAGE="${VEIL_IMAGE:-veil:glibc}"
 SC_CONTAINER="${SC_CONTAINER:-veil-sec-syscall}"
-# 注入対象の syscall とエラーコード（空白区切り。io_uring_enter を主軸に、submit/complete
-# 経路に効く EBUSY/ENOMEM/EFAULT/EINTR を順に試す）。
-SC_INJECTIONS="${SC_INJECTIONS:-io_uring_enter:error=EBUSY io_uring_enter:error=ENOMEM io_uring_enter:error=EINTR io_uring_setup:error=EFAULT}"
+# 注入対象の syscall とエラーコード（空白区切り。io_uring_enter の submit/complete 経路に効く EBUSY/ENOMEM/EINTR を
+# 順に試す）。io_uring_setup は既定に入れない: strace は veil が応答してから attach するので、リングを作る
+# io_uring_setup は attach の後に一度も呼ばれず、注入は 0 回だった（何も試験していなかった）。
+SC_INJECTIONS="${SC_INJECTIONS:-io_uring_enter:error=EBUSY io_uring_enter:error=ENOMEM io_uring_enter:error=EINTR}"
 # 注入開始オフセット（when=<first>+<step>）。B-242: strace は veil が要求に応答してから `-p 1` で attach する
 # （起動時から strace で包むと、起動の I/O がオフセットを使い切って運転中の注入を試験できなかった）。
 # attach 後の回数なので既定は 1 回目から。
