@@ -205,6 +205,9 @@ main() {
         run_harness h3spec h3spec || log "h3spec で警告（レポート参照）"
     else
         log "h3spec をスキップ (SKIP_H3SPEC=1)"
+        # 飛ばしたことをレポートへ上書きで残す（libfuzzer と同じ。前回の実行のレポートを集計に読ませない）
+        mkdir -p "${RESULTS_DIR}"
+        echo "h3spec: skipped (SKIP_H3SPEC=1)" > "${RESULTS_DIR}/h3spec_report.txt"
     fi
 
     # フェーズ 3: カオス負荷 + SIGHUP（タイムアウト付き）
@@ -306,7 +309,7 @@ main() {
     # 失敗したフェーズがあれば終了コードで返す（B-217: 各フェーズは `|| log` で続行するので、集計で failed でも
     # run.sh は 0 で終わり、CI のジョブが成功に見えていた）
     local failed_phases
-    failed_phases=$(sed -n 's/.*"name": "\([^"]*\)".*"status": "failed".*/\1/p' "${RESULTS_DIR}/suite_summary.json" | tr '\n' ' ')
+    failed_phases=$(report_failed_phases "${RESULTS_DIR}/suite_summary.json")
     if [[ -n "${failed_phases// /}" ]]; then
         log "failed phases: ${failed_phases}(see ${RESULTS_DIR}/suite_summary.json)"
         exit 1

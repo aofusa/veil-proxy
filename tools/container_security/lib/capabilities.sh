@@ -34,6 +34,8 @@ check_kernel_capabilities() {
         echo "io_uring_available=${iouring}"
         echo "ktls_module_loaded=${ktls}"
         echo "skip_reason=${skip_reason}"
+        # 集計（lib/report.sh）が見る判定の行。能力の確かめは情報を残すだけで、非対応でも失敗にしない
+        echo "kernel: ok (io_uring_available=${iouring} ktls_module_loaded=${ktls})"
     } | tee "${report}"
 
     export KERNEL_IO_URING_AVAILABLE="${iouring}"
