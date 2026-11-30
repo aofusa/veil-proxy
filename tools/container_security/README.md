@@ -46,7 +46,26 @@ openssl req -x509 -newkey EC -pkeyopt ec_paramgen_curve:secp384r1 -nodes \
 
 所要時間の目安: 10〜20 分（h2spec・Toxiproxy カオス含む）
 
-レポート出力先: `tools/container_security/results/`
+レポート出力先: `tools/container_security/results/`。`run.sh` は始めに、この最上位の前回のレポート（ファイル）を消します
+（`.gitkeep` と、ビルドのキャッシュ等のディレクトリは残します）。前回の結果を残したいときは、先に別の場所へ写してください。
+
+### 判定の行の決まり
+
+各フェーズの台本は、自分のレポートに判定の行を 1 行書きます。集計（`lib/report.sh`）はその行だけで決めます。
+
+| 行 | 集計 |
+|---|---|
+| `<判定の名前>: ok` / `<判定の名前>: ok (WARN: …)` | passed（`WARN` は、赤にしない指摘の件数を添えた ok） |
+| `<判定の名前>: FAIL (…)` / `: FAILURES (…)` / `: failed (…)`、行頭の `FAIL <項目>` | failed |
+| `<判定の名前>: skipped (…)` | skipped（飛ばしたフェーズも必ず書く） |
+| 判定の行が無い・レポートが無い | failed（`no verdict line`・`report missing`。途中で終わった・書かずに終わった） |
+
+- 判定の名前はフェーズの名前と同じです。違うものは toxiproxy（`toxiproxy_chaos`）・circuit_breaker（`circuit_breaker_chaos`）・
+  slowloris（`slowloris_chaos`）・security（`security_scan`）で、`lib/report.sh` の一覧に書いてあります。
+- 有効にしたのに走れない（veil のコンテナが無い・イメージを作れない・道具が動かない）ときは、飛ばした扱いにせず
+  `FAIL (cannot run: …)` を書きます。
+- 赤にしない指摘: ZAP の WARN-NEW と、semgrep のレジストリの規則（`p/rust` 等）の検出は、件数を添えた ok です。ZAP の FAIL-NEW、
+  semgrep の独自の規則（`.semgrep/`）の検出、gitleaks の検出、SBOM を作れないこと、pumba でヘルスが戻らないことは failed です。
 
 ---
 
@@ -145,7 +164,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | 4i differential | `security/run_differential.sh` | Veil vs nginx の応答差分比較（曖昧解釈検出、F-77、専用トポロジ・既定 SKIP） |
 | 4j full features | `security/run_full_features_security.sh` | admin/compression+cache/http3/l4/ws/grpc/rate-limit/wasm/metrics/otel プローブ（F-90） |
 | 5 Trivy | `run_trivy_scan` | イメージ脆弱性（HIGH/CRITICAL） |
-| 6 レポート集約 | `lib/report.sh` | `suite_summary.json` / `suite_summary_junit.xml`（同じ判定から書く）。failed のフェーズが 1 つでもあれば `run.sh` は終了コード 1 で終わる（B-217。各フェーズは失敗しても続行し、最後にまとめて判定する）。判定はレポートの印で決める: 失敗の印（行頭の `FAIL `、`: FAIL`・`: FAILURES`、`<判定の名前>: failed`）→ `: ok` → 行頭の `SKIP ` か `<判定の名前>: skipped` の順で、どれも無ければ failed。`run.sh` の終了コードを決めるのはこの集計だけで、各台本の `*_BLOCKING` は台本の終了コードにしか効かない。自己試験は `python3 tools/container_security/lib/test_report.py`（docker 不要） |
+| 6 レポート集約 | `lib/report.sh` | `suite_summary.json` / `suite_summary_junit.xml`（同じ判定から書く。失敗には理由が付く）。failed のフェーズが 1 つでもあれば `run.sh` は終了コード 1 で終わる（B-217。各フェーズは失敗しても続行し、最後にまとめて判定する）。判定は各レポートの判定の行だけで決める（上の「判定の行の決まり」）。`run.sh` の終了コードを決めるのはこの集計だけで、各台本の `*_BLOCKING` は台本の終了コードにしか効かない。自己試験は `python3 tools/container_security/lib/test_report.py`（docker 不要） |
 | 最終 | `health_check.sh` | 全フェーズ後の応答確認（最大 10 回リトライ） |
 
 ---
@@ -203,26 +222,26 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 | `SKIP_TESTSSL` | `0` | testssl.sh |
 | `SKIP_CARGO_AUDIT` | `1` | cargo-audit |
 | `SKIP_CARGO_DENY` | `1` | cargo-deny |
-| `SKIP_SEMGREP` | `0` | semgrep（SAST、F-64） |
-| `SKIP_SBOM` | `0` | SBOM 生成（syft、F-65） |
-| `SKIP_ZAP` | `1` | OWASP ZAP baseline（DAST、F-66） |
+| `SKIP_SEMGREP` | `0` | semgrep（SAST、F-64。独自の規則の検出・SARIF が無いことは failed、レジストリの規則の検出は件数を添えた ok） |
+| `SKIP_SBOM` | `0` | SBOM 生成（syft、F-65。ソースとイメージのどちらかを作れなければ failed） |
+| `SKIP_ZAP` | `1` | OWASP ZAP baseline（DAST、F-66。FAIL-NEW・レポートを作れないことは failed、WARN-NEW は件数を添えた ok。`zap_baseline_report.html`・`.xml` を `results/` に残す） |
 | `SKIP_GITLEAKS` | `0` | gitleaks シークレットスキャン（F-75。`GITLEAKS_MODE=dir\|git`、`GITLEAKS_BLOCKING=1` で検出時 fail） |
 | `SKIP_SMUGGLING` | `0` | HTTP リクエストスマグリング能動テスト（F-76。`SMUGGLING_BLOCKING=1` で退行時 fail） |
 | `SKIP_DIFFERENTIAL` | `1` | Veil vs nginx 差分テスト（F-77。専用トポロジ。`DIFFERENTIAL_BLOCKING=1` で差分時 fail） |
 | `SKIP_FULL_FEATURES_SECURITY` | `0` | full features セキュリティプローブ群（F-90。`FULL_FEATURES_SECURITY_BLOCKING=1` で失敗時 fail） |
 | `RUN_WASM_FUZZ` | `0` | `1` で WASM 系 libFuzzer ターゲット（`wasm_abi`/`wasm_host_abi`、`--features wasm`）を実行 |
 | `SKIP_BAD_BACKEND` | `1` | バックエンドプロトコル違反カオス（F-67） |
-| `SKIP_PUMBA` | `1` | Pumba netem カオス（F-69） |
+| `SKIP_PUMBA` | `1` | Pumba netem カオス（F-69。どれかの段の後にヘルスが戻らなければ failed。HTTP/3 が戻らないのは件数を添えた ok） |
 | `SKIP_RESOURCE_EXHAUSTION` | `1` | リソース枯渇カオス（F-68） |
 | `RX_MEMORY_SWEEP` | `128m 96m 64m 48m 32m` | リソース枯渇カオスのメモリの段（空白区切り。`SKIP_RESOURCE_EXHAUSTION_SWEEP=1` で `RX_MEMORY`〈既定 `48m`〉の 1 段だけ） |
 | `RX_MEMORY_FLOOR` | `64m`（単発では `RX_MEMORY`） | この値より小さい段で合否に数えない（`NOTE:` の行と、GitHub Actions では警告の注記だけにする）のは、負荷をさばいた後（wrk の要求が 1 以上）のメモリの枯渇だけ: OOM kill と、cgroup の上限に当たった（`memory.events` の `max` が 1 以上）うえで負荷の後に応答しないこと。既定は利用者向けの目安（`docs/guide/performance.md` の 64MB）。それ以外（panic・起動の失敗・それ以外の終了・メモリの割り当ての失敗・要求を 1 件もさばかずに止まる・負荷を掛けられない・負荷の後の確認を走らせられない・コンテナを作れない）は段によらず失敗。起動した段の行には wrk の要求の数（`reqs`）・`rps` と、cgroup v2 から採ったメモリの最大（`anon_max`・`sock_max`、`memory.events` の `max` の `limit_hits`・`oom_kill`、cgroup が残っている段だけ `cg_peak`。cgroup が見つからなければ `mem=n/a`）を書く。OOM kill の段は cgroup が先に消えるので、最後に採れた値（下限）になる（B-509） |
 | `RX_SETTLE_SECS` | `3` | リソース枯渇カオスで、負荷の後に状態を決める前に見続ける秒数（整数。OOM kill が負荷の終わりの後に来ることがある。その後、負荷をさばいてまだ動いていれば 1 本の接続の wrk で応答を確かめ、応えなければ 1 回だけやり直す。B-509） |
-| `SKIP_SYSCALL_CHAOS` | `1` | syscall 障害注入カオス（F-86。strace inject。`SC_INJECTIONS`/`SC_WHEN_FIRST`/`SC_WHEN_STEP`。検出があるか、有効にしたのに走れなければ、レポートに `syscall_chaos: FAIL` を書いて集計で failed になる。`SYSCALL_CHAOS_BLOCKING=1` は台本の終了コードも 1 にする） |
+| `SKIP_SYSCALL_CHAOS` | `1` | syscall 障害注入カオス（F-86。strace inject。`SC_INJECTIONS`/`SC_WHEN_FIRST`/`SC_WHEN_STEP`。注入ごとに strace が実際に注入した回数（`injected=N`）を残す。検出（panic・終了・注入の後に応答が戻らない・`io_uring_enter` への注入が 0 回）があるか、有効にしたのに走れなければ、レポートに `syscall_chaos: FAIL` を書いて集計で failed になる。`SYSCALL_CHAOS_BLOCKING=1` は台本の終了コードも 1 にする） |
 | `RUN_E2E_ASAN` | `0` | `1` で ASAN ビルドの Veil に E2E カオス負荷（F-85。nightly + -Zbuild-std。検出があるか、有効にしたのにビルド・起動できなければ、レポートに `e2e_sanitizer: FAIL` を書いて集計で failed になる。`E2E_SANITIZER_BLOCKING=1` は台本の終了コードも 1 にする） |
 | `RUN_E2E_TSAN` | `0` | `1` で TSAN ビルドの Veil に E2E カオス負荷（F-85。データ競合検出） |
 | `SKIP_LIBFUZZER_ASAN` | `1` | libFuzzer + ASAN（F-71） |
 | `SKIP_LIBFUZZER_TSAN` | `1` | libFuzzer + TSAN（データ競合、F-71） |
-| `SKIP_PUMBA_COMPOUND` | `0` | Pumba の複合障害（tc で loss+delay 同時、F-69） |
+| `SKIP_PUMBA_COMPOUND` | `0` | Pumba の複合障害（tc で loss+delay 同時、F-69。適用できたら「compound: applied」を残し、できなければ failed） |
 | `FUZZ_CMIN` | `0` | `1` で ASAN libFuzzer の各ターゲット実行後に `cargo fuzz cmin` で永続コーパスを最小化（F-82。nightly の `sanitizers` ジョブが使用） |
 | `H3SPEC_STRICT` / `H3SPEC_REQUIRED` | `0` / `0` | 既知の失敗の一覧の外の h3spec の失敗・件数の不足・タイムアウト / バイナリ未導入を `h3spec_report.txt` の FAIL にする（F-95。ハーネスコンテナへ渡す。集計で failed になる） |
 | `H3SPEC_REPORT` / `H3SPEC_KNOWN_FAILURES` | `/results/h3spec_report.txt` / `harness/scripts/h3spec_known_failures.txt` | h3spec のレポートの出力先と、既知の失敗の一覧（自己試験 `lib/test_h3spec_verdict.py` が差し替える） |
