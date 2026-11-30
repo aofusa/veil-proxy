@@ -134,10 +134,14 @@ journalctl -f | grep -i seccomp
 
 #### 3. Privilege Dropping
 
-After starting as root, drop to an unprivileged user. veil binds its listeners after it has dropped privileges (the HTTP
-listeners on TCP, Unix domain sockets and the UDP sockets of HTTP/3, and the `[[l4]]` TCP and UDP listeners), so the
-dropped user must be able to bind them. Only the ACME HTTP-01 challenge listener (`[acme] challenge_listen`, port 80 by
-default) is bound before the drop.
+After starting as root, drop to an unprivileged user. veil binds its network listeners before it drops privileges: the
+HTTP listeners on TCP, the UDP sockets of HTTP/3, the `[[l4]]` TCP and UDP listeners and the ACME HTTP-01 challenge
+listener (`[acme] challenge_listen`). Ports below 1024 therefore work together with `drop_privileges_user`, and the
+dropped user needs no capability. Unix domain socket listeners are bound after the drop, so the socket file belongs to
+the dropped user.
+
+If a listener cannot be bound (the port is in use, or the address does not exist on the host), veil logs
+`Bind error on …` and exits with status 1. It does not keep running on the remaining listeners.
 
 ```toml
 [security]
@@ -154,23 +158,22 @@ Without `drop_privileges_group`, veil switches to the user's primary group. Supp
 `operator` and so on) are always cleared. veil does not start if it cannot clear them or if it could still switch
 back to root after the drop. A failed privilege drop always aborts startup, whatever `allow_security_failures` says.
 
-The privilege drop from root clears all capabilities. For ports below 1024 (TCP, and UDP for HTTP/3 and `[[l4]]`),
-choose one of these on Linux:
+The privilege drop from root clears all capabilities; the listeners keep working because they are already bound. A
+veil that stays root with `enable_sandbox` does not need `CAP_NET_BIND_SERVICE` in `sandbox_keep_capabilities` either,
+because the listeners are bound before the capabilities are restricted.
 
-- Start veil as an unprivileged user that has `CAP_NET_BIND_SERVICE`, without `drop_privileges_user`:
-  `sudo setcap 'cap_net_bind_service=+ep'` on the binary, or `User=` with `AmbientCapabilities=CAP_NET_BIND_SERVICE`
-  in systemd. Set `CapabilityBoundingSet=` and `AmbientCapabilities=` to `CAP_NET_BIND_SERVICE` only: the bundled unit
-  grants `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` for a root start, and a veil that does not start as root keeps
-  them. seccomp and Landlock work this way; `enable_sandbox` does not (it needs `CAP_SYS_ADMIN`).
-- Keep veil running as root (leave `drop_privileges_user` unset). With `enable_sandbox`, a `sandbox_keep_capabilities`
-  list must include `CAP_NET_BIND_SERVICE`, and `sandbox_drop_capabilities` must not list it.
-- Use ports of 1024 and above.
+To use ports below 1024 (TCP, and UDP for HTTP/3 and `[[l4]]`) on Linux without starting veil as root, start it as an
+unprivileged user that has `CAP_NET_BIND_SERVICE`, without `drop_privileges_user`:
+`sudo setcap 'cap_net_bind_service=+ep'` on the binary, or `User=` with `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+in systemd. Set `CapabilityBoundingSet=` and `AmbientCapabilities=` to `CAP_NET_BIND_SERVICE` only: the bundled unit
+grants `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` for a root start, and a veil that does not start as root keeps
+them. seccomp and Landlock work this way; `enable_sandbox` does not (it needs `CAP_SYS_ADMIN`).
 
-Inside a container this is often not needed: Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the container's
-own network namespace (not with `--network host`), so any user can bind ports below 1024 there.
+Inside a container even this is often not needed: Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the
+container's own network namespace (not with `--network host`), so any user can bind ports below 1024 there.
 
-The BSDs have no `CAP_NET_BIND_SERVICE`: leave `drop_privileges_user` unset, use ports of 1024 and above, or use the
-OS's own setting for reserved ports (for example `mac_portacl(4)` on FreeBSD).
+On the BSDs only root can bind ports below 1024 (unless the OS's own setting for reserved ports allows more, for
+example `mac_portacl(4)` on FreeBSD), so start veil as root with `drop_privileges_user` there as well.
 
 #### 4. macOS Seatbelt (`sandbox_init`)
 
@@ -528,12 +531,13 @@ How to verify the service's security state:
 systemd-analyze security veil.service
 
 # Check running security state
-cat /proc/$(pgrep veil)/status | grep -E "Seccomp|NoNewPrivs|CapBnd"
+cat /proc/$(pgrep veil)/status | grep -E "Seccomp|NoNewPrivs|CapEff|CapBnd"
 
-# Expected output:
+# Expected output with the bundled unit and the package's default configuration:
 # Seccomp:        2                    # seccomp filter enabled
 # NoNewPrivs:     1                    # Cannot gain new privileges
-# CapBnd:         0000000000000c00     # Only CAP_NET_BIND_SERVICE
+# CapEff:         0000000000000000     # No capability is left after the privilege drop
+# CapBnd:         00000000002024c0     # The unit's CapabilityBoundingSet
 ```
 
 ### Troubleshooting
@@ -560,19 +564,22 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 #### Cannot Bind to Privileged Ports (443/80)
 
 ```bash
-# Cause: Missing CAP_NET_BIND_SERVICE (veil binds its listeners after the privilege drop,
-#        and the drop from root clears all capabilities; this applies to HTTP/3's UDP port too)
-# Solution 1: Start veil as an unprivileged user in systemd, without drop_privileges_user
+# veil logs "Bind error on listener ..." and exits with status 1.
+# Cause 1 ("Address already in use" / "Cannot assign requested address"): another process has the port,
+#   or the address is not configured on this host
+ss -ltnp | grep -E ':(80|443)\b'      # TCP; use ss -lunp for the UDP port of HTTP/3
+
+# Cause 2 ("Permission denied"): veil was not started as root and has no CAP_NET_BIND_SERVICE.
+#   A veil started as root binds its listeners before it drops privileges, so drop_privileges_user is fine.
+# Solution 1: Start veil as root and let it drop privileges (the bundled unit and package configuration do this)
+# Solution 2: Start veil as an unprivileged user in systemd, without drop_privileges_user
 #   (replace the bundled unit's capability lines; enable_sandbox needs CAP_SYS_ADMIN and is not available this way)
 #   User=veil
 #   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-# Solution 2: Grant capability to binary and start it as an unprivileged user
+# Solution 3: Grant the capability to the binary and start it as an unprivileged user
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
-
-# Solution 3: Leave drop_privileges_user unset (with enable_sandbox, keep CAP_NET_BIND_SERVICE in
-#             sandbox_keep_capabilities when you set it), or use ports of 1024 and above
+# Solution 4: Use ports of 1024 and above
 ```
 
 ### Alternative: Using with bubblewrap

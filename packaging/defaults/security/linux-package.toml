@@ -1,6 +1,5 @@
-# systemd starts veil as root; it drops to the veil user and then binds its listeners (so use ports of 1024
-# and above; only the ACME HTTP-01 listener is bound before the drop), with its own seccomp filter and Landlock
-# (only the paths below are readable / writable afterwards).
+# systemd starts veil as root; it binds its listeners (ports below 1024 work), drops to the veil user and then
+# applies its own seccomp filter and Landlock (only the paths below are readable / writable afterwards).
 allow_security_failures = false
 drop_privileges_user = "veil"
 drop_privileges_group = "veil"

@@ -162,7 +162,7 @@ flush_interval_ms = 1000
 # error_file_path = "/var/log/veil/veil.error.log"
 
 [security]
-# Privilege dropping settings (Linux only)
+# Privilege dropping settings (Unix; veil binds its listeners, port 443 included, before it drops privileges)
 drop_privileges_user = "nobody"
 drop_privileges_group = "nogroup"
 # Global concurrent connection limit (0 = unlimited)
@@ -532,10 +532,9 @@ listen_cleartext = "0.0.0.0:80"  # redirects to HTTPS (the default behavior)
 
 ### Notes
 
-- On Linux, the privileged port 80 needs one of the following, because veil binds its listeners after it has dropped
-  privileges and the drop from root clears all capabilities (see [Privilege Dropping](security.md#3-privilege-dropping)):
-  1. Start veil as an unprivileged user that has the `CAP_NET_BIND_SERVICE` capability, without `drop_privileges_user`
-  2. Start veil as root without `drop_privileges_user`
+- The privileged port 80 needs veil to start as root (with or without `drop_privileges_user`: veil binds its
+  listeners before it drops privileges) or, on Linux, as an unprivileged user that has the `CAP_NET_BIND_SERVICE`
+  capability (see [Privilege Dropping](security.md#3-privilege-dropping)).
 
 ```bash
 # To grant the capability (then start veil as an unprivileged user)

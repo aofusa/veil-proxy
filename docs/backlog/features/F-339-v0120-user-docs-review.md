@@ -145,8 +145,12 @@ Helm・Grafana のダッシュボード・crates の README・バイナリの文
 | `[http3] gso_gro_enabled` の既定が true になった | `examples/config.toml:1549` |
 | Python のハンドラで `threading.local` の値がハンドラのスレッドに残り、同じスレッドの後の要求から見える（v0.11 までは要求ごとに空だった）。要求ごとの状態は `contextvars` を使う | `library.md:1316-1317`、`ja/library.md:1247` |
 
-既知の問題として書くもの（v0.11.0 にもある）: root で起動して `drop_privileges_user` で降格する構成では、降格の後にリスナーを bind するので
-1024 未満のポートを開けない（[B-507](../bugs/B-507-privileged-port-bind-after-privilege-drop.md)。直すまでの方法は `security.md` の Privilege Dropping）。
+修正として書くもの（2026-11-30 から。fix/v0120-startup-config で直した分をここへ足していく）:
+
+| 変更 | 今の書き場所 |
+|---|---|
+| root で起動して `drop_privileges_user` で降格する構成でも 1024 未満のポート（HTTP の TCP・HTTP/3 の UDP・`[[l4]]`）を開けるようになった（リスナーを降格の前に bind する。v0.11.0 までは降格の後に bind して EACCES。[B-507](../bugs/B-507-privileged-port-bind-after-privilege-drop.md)） | `security.md` の Privilege Dropping（英日） |
+| リスナーを bind できないとき、`Bind error on …` を出して終了コード 1 で終わる（v0.11.0 までは残りのリスナーだけで動き続けるか、全部失敗すると終了コード 0 で終わった。解析できない `[[l4]] listen` も起動の失敗になる。B-507） | `security.md` の Privilege Dropping・トラブルシュート（英日）、`examples/config.toml` の `[security]` |
 
 参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
 `git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約

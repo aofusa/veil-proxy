@@ -1,6 +1,5 @@
-# rc.d starts veil as root; it restricts file access with unveil(2), drops to the _veil user, binds its listeners
-# (so use ports of 1024 and above; only the ACME HTTP-01 listener is bound before the drop), then restricts itself
-# with pledge(2).
+# rc.d starts veil as root; it restricts file access with unveil(2), binds its listeners (ports below 1024 work),
+# drops to the _veil user, then restricts itself with pledge(2).
 allow_security_failures = false
 drop_privileges_user = "_veil"
 drop_privileges_group = "_veil"

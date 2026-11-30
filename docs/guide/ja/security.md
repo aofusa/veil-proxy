@@ -132,9 +132,13 @@ journalctl -f | grep -i seccomp
 
 #### 3. 権限降格 (Privilege Dropping)
 
-root で起動した後、非特権ユーザーへ降格します。veil はリスナー（HTTP の TCP・Unix ドメインソケット・HTTP/3 の UDP ソケットと、
-`[[l4]]` の TCP・UDP）を降格の後で bind するので、降格先のユーザーがそれらを bind できる必要があります。降格の前に bind するのは
-ACME の HTTP-01 のチャレンジ用のリスナー（`[acme] challenge_listen`。既定は 80 番）だけです。
+root で起動した後、非特権ユーザーへ降格します。veil はネットワークのリスナー（HTTP の TCP・HTTP/3 の UDP ソケット・`[[l4]]` の
+TCP と UDP・ACME の HTTP-01 のチャレンジ用のリスナー〈`[acme] challenge_listen`〉）を、降格の前に bind します。そのため
+`drop_privileges_user` を設定していても 1024 未満のポートを使え、降格先のユーザーにケイパビリティは要りません。Unix ドメインソケットの
+リスナーは降格の後に bind するので、ソケットのファイルは降格先のユーザーの持ち物になります。
+
+リスナーを bind できないとき（ポートが使用中、アドレスがそのホストに無い）は、`Bind error on …` をログに出して終了コード 1 で
+終わります。残りのリスナーだけで動き続けることはありません。
 
 ```toml
 [security]
@@ -151,23 +155,22 @@ drop_privileges_group = "veil"
 `operator` 等）は常に外します。外せないときや、降格の後も root に戻れるときは起動しません。権限降格の失敗は、
 `allow_security_failures` の設定に関係なく常に起動を中止します。
 
-root からの降格ではケイパビリティがすべて消えます。1024 未満のポート（TCP と、HTTP/3・`[[l4]]` の UDP）を使うには、Linux では
-次のどれかにしてください。
+root からの降格ではケイパビリティがすべて消えますが、リスナーは bind 済みなのでそのまま使えます。root のまま動かして
+`enable_sandbox` を使う場合も、`sandbox_keep_capabilities` に `CAP_NET_BIND_SERVICE` を入れる必要はありません（リスナーは
+ケイパビリティを絞る前に bind します）。
 
-- `CAP_NET_BIND_SERVICE` を持たせた非特権のユーザーで veil を起動し、`drop_privileges_user` は設定しません（バイナリへの
-  `sudo setcap 'cap_net_bind_service=+ep'`、または systemd の `User=` と `AmbientCapabilities=CAP_NET_BIND_SERVICE`）。
-  systemd では `CapabilityBoundingSet=` と `AmbientCapabilities=` を `CAP_NET_BIND_SERVICE` だけにします。同梱の unit は root で
-  起動するために `CAP_SYS_ADMIN`・`CAP_SETUID`・`CAP_SETGID` を渡すので、root で起動しない veil はそれらを持ったままになります。
-  この方法でも seccomp と Landlock は使えますが、`enable_sandbox` は使えません（`CAP_SYS_ADMIN` が要ります）。
-- veil を root のまま動かします（`drop_privileges_user` を設定しません）。`enable_sandbox` を使うときは、`sandbox_keep_capabilities` を
-  指定するならそこに `CAP_NET_BIND_SERVICE` を入れ、`sandbox_drop_capabilities` には入れないでください。
-- 1024 以上のポートを使います。
+Linux で、root で起動せずに 1024 未満のポート（TCP と、HTTP/3・`[[l4]]` の UDP）を使うには、`CAP_NET_BIND_SERVICE` を持たせた
+非特権のユーザーで veil を起動し、`drop_privileges_user` は設定しません（バイナリへの `sudo setcap 'cap_net_bind_service=+ep'`、
+または systemd の `User=` と `AmbientCapabilities=CAP_NET_BIND_SERVICE`）。systemd では `CapabilityBoundingSet=` と
+`AmbientCapabilities=` を `CAP_NET_BIND_SERVICE` だけにします。同梱の unit は root で起動するために `CAP_SYS_ADMIN`・`CAP_SETUID`・
+`CAP_SETGID` を渡すので、root で起動しない veil はそれらを持ったままになります。この方法でも seccomp と Landlock は使えますが、
+`enable_sandbox` は使えません（`CAP_SYS_ADMIN` が要ります）。
 
-コンテナの中では、多くの場合これは要りません。Docker はコンテナのネットワークの名前空間に `net.ipv4.ip_unprivileged_port_start=0` を
+コンテナの中では、多くの場合これも要りません。Docker はコンテナのネットワークの名前空間に `net.ipv4.ip_unprivileged_port_start=0` を
 設定する（`--network host` を除く）ので、そこではどの利用者も 1024 未満のポートを bind できます。
 
-BSD には `CAP_NET_BIND_SERVICE` が無いので、`drop_privileges_user` を設定しないか、1024 以上のポートを使うか、OS の予約ポートの
-設定（FreeBSD の `mac_portacl(4)` など）を使ってください。
+BSD では 1024 未満のポートを bind できるのは root だけです（OS の予約ポートの設定〈FreeBSD の `mac_portacl(4)` など〉で広げた場合を
+除きます）。BSD でも、root で起動して `drop_privileges_user` で降格してください。
 
 #### 4. macOS の Seatbelt（`sandbox_init`）
 
@@ -512,12 +515,13 @@ sudo sysctl -p /etc/sysctl.d/99-veil.conf
 systemd-analyze security veil.service
 
 # 実行中のセキュリティ状態を確認
-cat /proc/$(pgrep veil)/status | grep -E "Seccomp|NoNewPrivs|CapBnd"
+cat /proc/$(pgrep veil)/status | grep -E "Seccomp|NoNewPrivs|CapEff|CapBnd"
 
-# 期待される出力:
+# 同梱の unit とパッケージの既定の設定で期待される出力:
 # Seccomp:        2                    # seccomp フィルタが有効
 # NoNewPrivs:     1                    # 新規特権取得不可
-# CapBnd:         0000000000000c00     # CAP_NET_BIND_SERVICE のみ
+# CapEff:         0000000000000000     # 権限降格の後、ケイパビリティは残らない
+# CapBnd:         00000000002024c0     # unit の CapabilityBoundingSet
 ```
 
 ### トラブルシューティング
@@ -544,19 +548,22 @@ cat /proc/$(pgrep veil)/limits | grep "locked memory"
 #### 特権ポート (443/80) にバインドできない
 
 ```bash
-# 原因: CAP_NET_BIND_SERVICE がない（veil は権限降格の後でリスナーを bind し、root からの降格で
-#       ケイパビリティはすべて消える。HTTP/3 の UDP ポートも同じ）
-# 解決 1: systemd で非特権のユーザーとして起動する（drop_privileges_user は設定しない。同梱の unit の
+# veil は "Bind error on listener ..." をログに出して、終了コード 1 で終わります。
+# 原因 1（"Address already in use"・"Cannot assign requested address"）: ほかのプロセスがポートを使っているか、
+#   そのアドレスがホストに無い
+ss -ltnp | grep -E ':(80|443)\b'      # TCP。HTTP/3 の UDP ポートは ss -lunp
+
+# 原因 2（"Permission denied"）: root で起動しておらず、CAP_NET_BIND_SERVICE も無い。
+#   root で起動した veil は権限降格の前にリスナーを bind するので、drop_privileges_user を設定していても開けます。
+# 解決 1: root で起動して veil に降格させる（同梱の unit とパッケージの設定はこの形）
+# 解決 2: systemd で非特権のユーザーとして起動する（drop_privileges_user は設定しない。同梱の unit の
 #   ケイパビリティの行を置き換える。enable_sandbox は CAP_SYS_ADMIN が要るのでこの方法では使えない）
 #   User=veil
 #   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-# 解決 2: バイナリにケイパビリティを付与し、非特権のユーザーで起動する
+# 解決 3: バイナリにケイパビリティを付与し、非特権のユーザーで起動する
 sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/veil
-
-# 解決 3: drop_privileges_user を設定しない（enable_sandbox で sandbox_keep_capabilities を指定するなら
-#        CAP_NET_BIND_SERVICE を入れる）、または 1024 以上のポートを使う
+# 解決 4: 1024 以上のポートを使う
 ```
 
 ### 代替: bubblewrap との併用

@@ -1,9 +1,10 @@
 # B-507: 特権の降格の後にリスナーを bind するので、root で起動して `drop_privileges_user` で降格すると 1024 未満のポートを開けない（しかも起動の失敗にならない）
 
-**状態: 未着手（2026-11-28 起票、feat/v0120-docs-cleanup。[F-341](../features/F-341-user-docs-structure.md) で `[security]` の説明を
-`security.md` へ移した後の独立のレビュー〈Gemini のクォータが尽きたので Claude のレビュー〉の指摘を、コードで確かめた。2026-11-29 に、
-降格の後と同じ状態〈非 root・capability 無し〉の release ビルドで、443 の bind が EACCES になり、全リスナーが失敗すると終了コード 0 で
-終わることを確かめた。root で起動して降格する形そのものは、まだ動かしていない）**
+**状態: 実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。案 A と案 C。Linux の非 root の試験〈io_uring・epoll〉まで通した。
+root・Docker・BSD・Windows・macOS での確かめは下の「対応」の「残り」。2026-11-28 起票、feat/v0120-docs-cleanup。
+[F-341](../features/F-341-user-docs-structure.md) で `[security]` の説明を `security.md` へ移した後の独立のレビューの指摘を、コードで確かめた。
+2026-11-29 に、降格の後と同じ状態〈非 root・capability 無し〉の release ビルドで、443 の bind が EACCES になり、全リスナーが失敗すると
+終了コード 0 で終わることを確かめた）**
 
 ## 事象
 
@@ -130,7 +131,50 @@
   `veil -t` は bind しない。bind の失敗が終了コード 0 になる。BSD の security の E2E は 9443。[B-250](B-250-sandbox-capabilities-bounding-set-only.md)
   の確認は降格しない構成（root のまま keep で 0x400）だった。`tests/` に `drop_privileges` を使う試験が無い。
 
-## 文書の今の扱い
+## 対応（2026-11-30）
+
+案 A（降格の前に起動のスレッドが bind する）と案 C（bind の失敗は終了コード 1）を入れた。
+
+- 起動の順: サンドボックスの準備の後、`drop_privileges` の前に、起動のスレッドが INET のリスナーを全部 bind する（`src/entry.rs` の
+  「INET のリスナーの bind」）。HTTP の TCP は `listener_workers::bind_tcp_workers`（ワーカーの順に `server::create_listener`）、HTTP/3 の UDP は
+  `listener_workers::bind_http3_sockets`、`[[l4]]` は `l4::server::bind_l4_listeners`（TCP はワーカーの順、UDP は 1 本。ネイティブハンドラの
+  リスナーはハンドラの種類に合わせる）。1 本でも失敗したら `Bind error on …` を出して戻る（`STARTUP_COMPLETED` の前なので終了コード 1）。
+  解析できない `[[l4]] listen` も同じ扱いになった（以前は L4 のスレッドがログを出すだけ）。
+- ワーカーは bind 済みのリスナーを受け取る（`WorkerListenerSource::Tcp(Vec<TcpListener>)`）。**改修案の「fd から runtime の `TcpListener` を
+  作る関数を 3 つの実装に足す」は要らなかった**: `TcpListener` は fd と印だけの値（Windows は fd と共有ソケットの `Arc`）で、起動のスレッドで
+  作ったものをそのままワーカーへ move できる（HTTP/3 の `QuicUdpSocket` は B-402 から同じ形）。既存の `from_raw_fd_unix` は UDS の印を
+  立てるので TCP には使えない。reactor の fd 表はワーカーの `block_on` が作るので、作ったスレッドに縛られない。
+- 接続の集約（F-303）: グループの全部のソケットを起動のスレッドがワーカーの順に作るので、添字とワーカーの番号が一致する。
+  `ActiveSet::register_group` は起動のスレッドが 1 回呼ぶ。`wait_bind_turn`・`on_bound`・`bind_turn` は消した。`WorkerEnv::balancing` も消した
+  （ワーカーは bind しない）。
+- UDS は今までどおり降格の後に bind する（ファイルの持ち主を降格先にする）。BSD・macOS の待ち合わせ（`listeners_ready`）は数え方を
+  変えていない（数えるのは「ワーカーがリスナーを受け取った数」）。
+- 試験（`tests/standalone/privilege_tests.rs`）:
+  - どこでも回るもの: 塞いだポートで起動が終了コード 1 と `Bind error on …` で止まり、残りのリスナーも受けない（HTTP の TCP・HTTP/3 の
+    UDP・`[[l4]]` の TCP と UDP）。接続の集約の回帰（4 ワーカーで起動し、振り分けが付き、64 接続が全部応答を受ける）。直す前の
+    release ビルド（2026-11-26）は同じ条件で動き続けた（`[second 0] Bind error` を出して残りのリスナーで受ける）。
+  - root で回るもの（Linux。`privileged_`）: 443・80・853 と `drop_privileges_user = "nobody"` で、HTTPS（HTTP/1.1・h2）・平文・HTTP/3・
+    `[[l4]]` の TCP と UDP が通り、`/proc/<pid>/status` の Uid が全部 nobody、CapPrm・CapEff が 0、リスナーのソケットの持ち主が root。
+    塞いだ 80 番では降格に進まず終了コード 1。root でない・1024 未満が特権でない netns では飛ばし、`VEIL_E2E_REQUIRE_ROOT=1` では失敗させる。
+  - 改修案の「root のときだけ走る子プロセスの単体試験」は足していない（同じ環境でしか走らず、E2E が配線と仕組みの両方を見る）。
+- CI・道具: nightly に `privileged-e2e`（io_uring・epoll。試験のバイナリを root で新しい netns の中で走らせる）。`image-smoke.sh` の
+  `container` に `--sysctl net.ipv4.ip_unprivileged_port_start=1024` の段。`test-package.sh` に 80 番の段（コンテナの中で sysctl を 1024 に戻す）。
+  `bsd-security-e2e-guest.sh` に 443 番と降格の段（FreeBSD・OpenBSD は `www`、NetBSD は `nobody`）。
+- 文書: `security.md`（英日。Privilege Dropping・確かめ方の例・トラブルシュート）、`configuration.md`（英日）、`container.md`（英日）、
+  `examples/config.toml`、`packaging/defaults/security/*.toml` と生成物の `packaging/container/config.toml`、`quickstart.html`、
+  `contrib/systemd/veil.service`・`packaging/README.md` の注記、AGENTS.md（リスナー・ワーカーの節）。
+- 挙動の変更（リリースノートに書く）: bind の失敗で起動が止まる（今までは残りのリスナーで動き続けるか、全部失敗すると終了コード 0）。
+  起動のログの `[name id] Bind error` と HTTP/3 の bind の `Server error` は、`Bind error on listener …` の 1 行になる。
+
+残り（確かめ）:
+
+- [ ] root の E2E を実際に走らせる（nightly の `privileged-e2e` か aofish の Docker）
+- [ ] `image-smoke.sh container`・`test-package.sh`（aofish の Docker）
+- [ ] BSD の VM（`bsd-security-e2e` の 443 番の段。FreeBSD・OpenBSD・NetBSD）
+- [ ] Windows・macOS の実機（`cargo test` と自己完結型 E2E。起動のスレッドが作ったリスナーをワーカーへ渡す経路）
+- [ ] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）
+
+## 文書の今の扱い（直す前の記録）
 
 `docs/guide/security.md`（英日）は今の挙動を書く（feat/v0120-docs-cleanup）: veil は降格の後でリスナー（HTTP の TCP・UDS・HTTP/3 の
 UDP と `[[l4]]` の TCP・UDP）を bind する（降格の前は ACME の HTTP-01 のリスナーだけ）。1024 未満のポートには、Linux では次のどれか。

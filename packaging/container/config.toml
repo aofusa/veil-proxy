@@ -37,7 +37,7 @@ enabled = true
 format = "text"
 
 [security]
-# veil starts as root, drops to nonroot, then binds its listeners, with its own seccomp filter and Landlock.
+# veil starts as root, binds its listeners, then drops to nonroot, with its own seccomp filter and Landlock.
 allow_security_failures = false
 drop_privileges_user = "nonroot"
 drop_privileges_group = "nonroot"

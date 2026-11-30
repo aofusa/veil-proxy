@@ -116,9 +116,8 @@ docker run --rm -p 8080:8080 -p 443:443/tcp -p 443:443/udp \
 - **リロード**: `docker kill -s HUP <container>` で、接続を切らずに設定と証明書を読み直します（[起動と運用](running.md)）。
 - **停止**: `docker stop`（SIGTERM）で正常に止まります。
 - **権限**:
-  - veil は root で起動し、`nonroot`（uid/gid 65532）に権限を落としてからリスナーを bind します。Docker はコンテナのネットワークの
-    名前空間でどの利用者にも 1024 未満のポートの bind を許す（`net.ipv4.ip_unprivileged_port_start=0`）ので、上の TLS の例の 443 番も
-    使えます。`--network host` のときは 1024 以上のポートを使ってください。自分の seccomp と Landlock も掛けます。
+  - veil は root で起動し、リスナーを bind してから `nonroot`（uid/gid 65532）に権限を落とします。そのため、上の TLS の例の
+    443 番のような 1024 未満のポートも使えます（`--network host` のときも同じです）。自分の seccomp と Landlock も掛けます。
   - マウントするファイルは uid 65532 が読めるようにします。
   - 内蔵の Landlock の一覧に無いディレクトリは、`[security] landlock_read_paths` に足します（[セキュリティ](security.md)）。
 - **読み取り専用のルート**: 動きます。キャッシュやリクエストのバッファリングを使うときは、`/var/cache/veil` と `/var/tmp/veil` に `tmpfs` を与えます。

@@ -160,7 +160,7 @@ flush_interval_ms = 1000
 # error_file_path = "/var/log/veil/veil.error.log"
 
 [security]
-# 権限降格設定（Linux専用）
+# 権限降格設定（Unix 系の OS。443 番を含め、リスナーは降格の前に bind します）
 drop_privileges_user = "nobody"
 drop_privileges_group = "nogroup"
 # グローバル同時接続上限（0 = 無制限）
@@ -522,10 +522,9 @@ listen_cleartext = "0.0.0.0:80"  # HTTPS へリダイレクト（既定の動作
 
 ### 注意事項
 
-- Linux で特権ポート（80 番）を使うには、次のどちらかが必要です。veil は権限降格の後でリスナーを bind し、root からの降格では
-  ケイパビリティがすべて消えるためです（[権限降格](security.md#3-権限降格-privilege-dropping)）。
-  1. `CAP_NET_BIND_SERVICE` ケイパビリティを持たせた非特権のユーザーで起動します（`drop_privileges_user` は設定しません）
-  2. root で起動します（`drop_privileges_user` は設定しません）
+- 特権ポート（80 番）を使うには、root で起動するか（`drop_privileges_user` を設定していても構いません。veil は権限降格の前に
+  リスナーを bind します）、Linux では `CAP_NET_BIND_SERVICE` ケイパビリティを持たせた非特権のユーザーで起動します
+  （[権限降格](security.md#3-権限降格-privilege-dropping)）。
 
 ```bash
 # ケイパビリティを付与する場合（その後、非特権のユーザーで起動する）
