@@ -40,6 +40,14 @@ fi
 cleanup_sc() { docker rm -f "${SC_CONTAINER}" >/dev/null 2>&1 || true; }
 trap cleanup_sc EXIT
 
+# 有効にしたのに走れないときは失敗にする（以前は「スキップ」と書いて 0 で終わり、集計の外で見えなかった）。
+# 集計（lib/report.sh）は「syscall_chaos: FAIL」の行で failed にする
+cannot_run() {
+    echo "syscall_chaos: FAIL (cannot run: $1)" | tee -a "${REPORT}"
+    [[ "${SYSCALL_CHAOS_BLOCKING:-0}" == "1" ]] && exit 1
+    exit 0
+}
+
 : >"${REPORT}"
 echo "syscall_chaos start when=${SC_WHEN_FIRST}+${SC_WHEN_STEP} load=${SC_LOAD_SECONDS}s" | tee -a "${REPORT}"
 
@@ -68,8 +76,7 @@ build_strace_image() {
     fi
     if [[ ! -f "${ctx}/veil" ]]; then
         rm -rf "${ctx}"
-        echo "syscall_chaos: veil バイナリを取得できずスキップ" | tee -a "${REPORT}"
-        exit 0
+        cannot_run "the veil binary could not be extracted from ${VEIL_IMAGE}"
     fi
     cat >"${ctx}/Dockerfile" <<'DOCKERFILE'
 FROM debian:bookworm-slim
@@ -80,15 +87,15 @@ COPY veil /usr/local/bin/veil
 RUN chmod +x /usr/local/bin/veil
 ENTRYPOINT ["/usr/local/bin/veil"]
 DOCKERFILE
-    docker build -q -t "${SC_RUN_IMAGE}" "${ctx}" >>"${REPORT}" 2>&1 || {
-        echo "syscall_chaos: strace イメージのビルドに失敗しスキップ" | tee -a "${REPORT}"; exit 0;
-    }
+    docker build -q -t "${SC_RUN_IMAGE}" "${ctx}" >>"${REPORT}" 2>&1 \
+        || cannot_run "the strace image could not be built"
     rm -rf "${ctx}"
 }
 build_strace_image
 
 # 単一の注入設定で 1 回検証する。
-# 出力: "<injection> runtime=<ok|panic|exited> recovered=<yes|no|skip>"
+# 出力: "<injection> runtime=<ok|panic|exited|…> recovered=<yes|no|n/a>"（n/a = 回復を確かめる前に止まった。
+# 集計が「skip」の語で飛ばした扱いにしないよう、skip とは書かない）
 run_one_injection() {
     local inject="$1"
     cleanup_sc
@@ -107,7 +114,7 @@ run_one_injection() {
         "${SC_RUN_IMAGE}" \
         -c /etc/veil/conf.d/config.toml \
         >/dev/null 2>>"${REPORT}"; then
-        echo "${inject} runtime=start-error recovered=skip"
+        echo "${inject} runtime=start-error recovered=n/a"
         return
     fi
 
@@ -123,12 +130,12 @@ run_one_injection() {
         sleep 1
     done
     if [[ "${ready}" != yes ]]; then
-        echo "${inject} runtime=start-error recovered=skip"
+        echo "${inject} runtime=start-error recovered=n/a"
         return
     fi
     # 注入を始める（attach 後の syscall から数える）
     if ! docker exec -d "${SC_CONTAINER}" strace -f -p 1 -o /dev/null -e "inject=${inject}:${when}" 2>>"${REPORT}"; then
-        echo "${inject} runtime=attach-error recovered=skip"
+        echo "${inject} runtime=attach-error recovered=n/a"
         return
     fi
     sleep 2
@@ -169,7 +176,7 @@ run_one_injection() {
             sleep 1
         done
     else
-        recovered="skip"
+        recovered="n/a"
     fi
 
     if [[ "${runtime}" == graceful-exit || "${runtime}" == exited* ]]; then
@@ -191,11 +198,18 @@ for inject in ${SC_INJECTIONS}; do
     if echo "${line}" | grep -qE 'runtime=(panic|exited|graceful-exit|start-error|attach-error)'; then
         echo "  WARNING: ${inject} で ${line#* } を検出（backlog 起票対象）" | tee -a "${REPORT}"
         docker logs "${SC_CONTAINER}" 2>&1 | grep -iE 'panic|abort|segfault' | head -5 | tee -a "${REPORT}" || true
-        fail=1
+        fail=$((fail + 1))
     fi
 done
 
 echo "syscall_chaos: done (findings=${fail}; SQ 満杯ハングは B-24 で修正済み)" | tee -a "${REPORT}"
+# 集計（lib/report.sh）が見る判定の行（resource_exhaustion と同じ形。以前は「done」の行だけで、どの印にも
+# 当たらず集計に入っていなかった）
+if [[ "${fail}" != "0" ]]; then
+    echo "syscall_chaos: FAIL (findings=${fail})" | tee -a "${REPORT}"
+else
+    echo "syscall_chaos: ok (findings=0)" | tee -a "${REPORT}"
+fi
 if [[ "${SYSCALL_CHAOS_BLOCKING:-0}" == "1" && "${fail}" != "0" ]]; then
     exit 1
 fi
