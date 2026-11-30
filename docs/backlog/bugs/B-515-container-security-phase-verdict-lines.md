@@ -1,7 +1,8 @@
 # B-515: container_security の各フェーズの判定の行が結果を表さない（結果によらず ok を書く台本・missing を失敗に数えない集計・前回のレポート・残らない証拠）
 
-**状態: 未着手（2026-11-30 起票。[B-506](B-506-container-security-summary-misses-phases.md) の確かめ〈2026-11-29、コードと nightly の run 46268480621 の
-成果物〉で見つけた。B-506 の改修の案のうち、全フェーズに判定の行の決まりを入れるものを分けた。B-506 を先に直す）**
+**状態: 実装済み・確かめの途中（2026-11-30、fix/container-security-verdicts。自己試験と手動の nightly〈run 46524810912〉で確かめた。
+Docker での負の確かめが残る。2026-11-30 起票。[B-506](B-506-container-security-summary-misses-phases.md) の確かめ〈2026-11-29、コードと nightly の
+run 46268480621 の成果物〉で見つけた。B-506 の改修の案のうち、全フェーズに判定の行の決まりを入れるものを分けた）**
 
 ## 事象
 
@@ -50,6 +51,51 @@
 - 前回の実行のレポートが集計に入らない。
 - `cargo_audit_report.txt` に Swagger UI と GHSA の照合の結果が残る。
 - `syscall_chaos_report.txt` に注入が起きた回数が残り、注入の後に応答しないと failed になる。
+
+## 対応（2026-11-30）
+
+決めたこと（利用者の「推奨で」に従う）: 非ブロッキングの検査は検査ごとに扱いを決める。前回のレポートは `run.sh` の始めに消す。
+判定の行に加えて、行頭の `FAIL <項目>` も失敗に数える。
+
+- 集計（`lib/report.sh`）: 各フェーズの判定の行（`<判定の名前>: ok|FAIL|FAILURES|failed|skipped`）と、行頭の `FAIL <項目>` だけで決める。
+  レポートが無い・判定の行が無いフェーズは failed にし、理由（`report missing`・`no verdict line`）を JSON と JUnit に書く。
+  本文のどこかの `: ok` や `healthy_after_fuzz=true` では passed にしない。
+- 飛ばす分岐は必ず `skipped` の行を書く（`lib/common.sh` の `write_skipped`）: h2spec・toxiproxy の 3 つ（`else` の枝が無かった）・
+  cargo_audit・cargo_deny・trivy・libfuzzer・h3spec、full_features_security を飛ばしたときの子のフェーズ 11 個、h3spec のバイナリが
+  無いとき。`run.sh` は始めに `results/` の最上位の前回のレポートを消す（`clear_previous_reports`。`.gitkeep` とディレクトリは残す）。
+- 結果によらず ok を書いていた台本:
+  - pumba: ヘルスが戻らない段があれば `pumba: FAIL`。HTTP/3 が戻らないのは件数を添えた ok。compound の段は引数から `tc` を外し
+    （イメージの ENTRYPOINT が `tc`）、適用できたら「compound: applied」を残す。適用できなければ失敗。
+  - zap: `-I` と `|| true` をやめ、終了コードで見分ける（0 = ok、2 = WARN だけ → `ok (WARN: n)`、1 = FAIL-NEW → FAIL、それ以外 → FAIL）。
+    html・xml は、コンテナの中の利用者が `results/` に書けずに作られていなかった（事象に無かった欠け。AccessDeniedException）。
+    書ける作業ディレクトリを渡して `results/` へ写し、xml が無ければ FAIL。
+  - semgrep: SARIF が無い・壊れていれば FAIL、独自の規則（`.semgrep/`）の検出は FAIL、レジストリの規則の検出は `ok (WARN: n)`
+    （今の 2,616 件は `p/rust` の unsafe の使用の一覧などで、独自の規則の検出は 0 件）。
+  - sbom: ソースとイメージのどちらかを作れなければ FAIL。gitleaks: 検出・道具の失敗に FAIL の行。bad_backend: panic の痕跡・veil が
+    止まっていれば FAIL。chaos・testssl・differential・trivy・fuzz にも結果どおりの判定の行を足した。
+- 有効なのに走れないとき（veil のコンテナが無い等。zap・pumba・smuggling・full_features_security・differential）は、`skipped` ではなく
+  `FAIL (cannot run: …)`。
+- cargo_audit: コンテナの中の最初の `tee` を追記にした（Swagger UI と GHSA の照合の結果が残る）。どの段で止まっても
+  `cargo_audit: FAIL` を残す（cargo_deny も同じ）。
+- syscall_chaos: strace の出力をコンテナの中に残し、注入ごとに `injected=N` を書く（trace は注入する syscall だけ）。`recovered=no` と、
+  `io_uring_enter` への注入が 0 回のものを findings に数える。**`io_uring_setup` への注入は空振りだった**（事象の推測のとおり。
+  nightly で `injected=0`。strace は veil が応答してから attach するので、リングを作る `io_uring_setup` は呼ばれない）ので、
+  既定の注入から外した。`io_uring_enter` の 3 つは 75〜81 回注入されている。
+- 自己試験（docker 不要。ci.yml の messages ジョブ）: `lib/test_report.py`（16 本）を新しい決まりに合わせ、`lib/test_phase_verdicts.py`
+  （13 本）を足した。偽の docker（道具の出力ファイルと終了コードだけを真似る）で本物の semgrep・sbom・zap・gitleaks の台本を回す。
+- 手動の nightly:
+  - 1 回目（run 46488994883、23fe9e9f）: suite の semgrep が `no verdict line` で failed。独自の規則の検出を数える `grep` が 0 件のとき
+    1 で終わり、`pipefail` で台本が判定の行を書く前に止まっていた（このチケットの実装の誤り）。集計が「判定の行が無い」を失敗に
+    したので見つかった。`|| true` で受け、同じ入力を `test_phase_verdicts.py` に入れた（直す前の台本では 2 本が失敗する）。
+  - 2 回目（run 46524810912、8f25ec11）: suite（glibc・musl）は成功。glibc は passed 30・skipped 9・failed 0 で、レポートの無い
+    フェーズは 0。semgrep は「ok (WARN: 2616 …)」。chaos-extended は passed 21・skipped 18・failed 0（1 つ前の版では missing が 7）。
+    pumba は「compound: applied (delay 80ms loss 8% on eth0)」「health during compound: up」「pumba: ok (compound=applied)」。
+    zap は「zap: ok (WARN: 9 WARN-NEW alerts …)」で、`zap_baseline_report.html`・`.xml` が成果物にある。`cargo_audit_report.txt` に
+    「cargo_audit start」・Swagger UI・GHSA の照合の行が残る。syscall_chaos は `injected=80`・`81`・`78`。e2e の 4 つ・sbom も成功。
+
+残り（確かめ）:
+
+- [ ] 負の確かめ（aofish の Docker）: pumba の最中に veil を止めると FAIL になること等
 
 ## 関連
 
