@@ -93,9 +93,11 @@ jobs:
           SKIP_GITLEAKS: "0"
           # h2spec はフル、fuzz は長め。
           H2SPEC_FULL: "1"
-          # F-95: h3spec は必須（バイナリ未導入なら失敗）。結果は h3spec_report.txt。
+          # F-95: h3spec は必須（バイナリ未導入なら失敗）。既知の失敗の一覧（h3spec_known_failures.txt）の外の失敗・
+          # 件数の不足・タイムアウトも失敗にする（STRICT）。結果は h3spec_report.txt で、集計に入る。
           SKIP_H3SPEC: "0"
           H3SPEC_REQUIRED: "1"
+          H3SPEC_STRICT: "1"
           FUZZ_MAX_TIME: "300"
         run: ./tools/container_security/run.sh
 

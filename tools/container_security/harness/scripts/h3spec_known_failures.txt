@@ -1,0 +1,19 @@
+# h3spec の既知の失敗（veil が使う quiche の制約。B-100）。h3spec_verdict.sh が h3spec の出力と照らす。
+#
+#   examples=<数>  走るはずのケースの数（少なければ途中で止まったと見る）
+#   それ以外の行   h3spec の「Failures:」の節の「  N) 」に続く説明と完全に一致する行（順は問わない）
+#
+# 一覧の外の失敗・件数の不足・要約の行が無いことを、H3SPEC_STRICT=1 のとき失敗にする。
+# h3spec か quiche を上げたら見直す（一覧にあるケースが通るようになったら、h3spec_run.sh が WARN で知らせる）。
+examples=49
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if initial_source_connection_id is missing [Transport 7.3]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if original_destination_connection_id is received [Transport 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if preferred_address, is received [Transport 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if retry_source_connection_id is received [Transport 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if stateless_reset_token is received [Transport 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if max_udp_payload_size < 1200 [Transport 7.4 and 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if ack_delay_exponen > 20 [Transport 7.4 and 18.2]
+QUIC servers MUST send TRANSPORT_PARAMETER_ERROR if max_ack_delay >= 2^14 [Transport 7.4 and 18.2]
+QUIC servers MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]
+HTTP/3 servers MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.1.3]
+HTTP/3 servers MUST send QPACK_DECODER_STREAM_ERROR if Insert Count Increment is 0 [QPACK 4.4.3]
