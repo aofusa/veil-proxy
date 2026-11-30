@@ -7,6 +7,8 @@
 # 必要なもの: docker（ghcr.io/letsencrypt/pebble）、openssl、curl。Pebble はホストのネットワークで動かし、
 # veil.localhost（= ループバック）の :5002 に HTTP-01 の検証を送る。
 #
+# VEIL_ACME_E2E_TMPDIR=<ディレクトリ>: 作業ディレクトリを作る場所（既定は target/tmp）。
+#
 # VEIL_ACME_E2E_DROP_USER=<利用者>（root で回す）: root で起動して `drop_privileges_user` で降格する構成で確かめる。
 # 証明書のディレクトリと `storage_dir` は先に作らず、veil に作らせる。veil が root で作った置き場所・仮の証明書・目印が
 # 降格先の持ち物になり、降格後の発行のスレッドが発行まで進むこと（以前は root の 0700 のまま残って読めず、仮の
@@ -14,9 +16,10 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VEIL="${1:-$ROOT/target/debug/veil}"
-# snap 版 docker は /tmp をマウントできないので target/ 配下に作る
-mkdir -p "$ROOT/target/tmp"
-WORK="$(mktemp -d -p "$ROOT/target/tmp")"
+# snap 版 docker は /tmp をマウントできないので target/ 配下に作る（VEIL_ACME_E2E_TMPDIR で変えられる）
+TMP_BASE="${VEIL_ACME_E2E_TMPDIR:-$ROOT/target/tmp}"
+mkdir -p "$TMP_BASE"
+WORK="$(mktemp -d -p "$TMP_BASE")"
 PEBBLE="veil-pebble-$$"
 DOMAIN="veil.localhost"
 PORT="${VEIL_ACME_E2E_PORT:-18443}"
@@ -47,6 +50,12 @@ if [ -n "$DROP_USER" ]; then
   id "$DROP_USER" >/dev/null 2>&1 || { echo "FAIL: no user $DROP_USER"; exit 1; }
   # 降格先の利用者が作業ディレクトリを辿れるようにする（mktemp は 0700）。証明書のディレクトリは veil に作らせる
   chmod 755 "$WORK"
+  # 親のディレクトリを降格先が辿れない場所（0750 のホームの下など）では、veil が正しく動いても設定・CA の証明書・
+  # 置き場所を読めず、発行に進めない。試験の置き場所の誤りとして先に止める
+  runuser -u "$DROP_USER" -- test -x "$WORK" || {
+    echo "FAIL: $DROP_USER cannot reach $WORK (set VEIL_ACME_E2E_TMPDIR to a directory every user can traverse, e.g. /tmp)"
+    exit 1
+  }
   mkdir -p "$WORK/www"
   SECURITY="[security]
 drop_privileges_user = \"$DROP_USER\""
