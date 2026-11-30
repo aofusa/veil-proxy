@@ -52,8 +52,9 @@ docker run --rm \
 if [[ ! -s "${SARIF}" ]] || ! grep -q '"runs"' "${SARIF}"; then
     echo "semgrep: FAIL (no SARIF output: semgrep did not run to the end)" | tee -a "${REPORT}"
 else
-    n=$(grep -o '"ruleId"' "${SARIF}" | wc -l | tr -d ' ')
-    custom=$(grep -oE '"ruleId": *"[^"]*veil-[^"]*"' "${SARIF}" | wc -l | tr -d ' ')
+    # grep は 1 件も無いと 1 で終わる（pipefail で台本ごと止まり、判定の行を書けなくなる）ので、|| true で受ける
+    n=$({ grep -o '"ruleId"' "${SARIF}" || true; } | wc -l | tr -d ' ')
+    custom=$({ grep -oE '"ruleId": *"[^"]*veil-[^"]*"' "${SARIF}" || true; } | wc -l | tr -d ' ')
     echo "semgrep findings=${n} custom_rule_findings=${custom} (詳細: ${SARIF})" | tee -a "${REPORT}"
     if [[ "${custom}" != "0" ]]; then
         echo "semgrep: FAIL (${custom} findings of the veil rules in .semgrep/)" | tee -a "${REPORT}"
