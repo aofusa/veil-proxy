@@ -13,6 +13,7 @@
 #   e2e             毎日。tests/e2e_setup.sh の全 E2E（io_uring / epoll、それぞれ seccomp strict 有り・無し）。PR CI では
 #                   重いため走らせない（F-119）が、F-97〜F-112 で追加した E2E は
 #                   ここで毎日実行される（F-98 / F-100 / F-102 / F-104 / F-108 / F-110 / F-113）
+#   privileged-e2e  毎日。root で起動して降格する構成の自己完結型 E2E（1024 未満のポート。io_uring / epoll）
 #   sbom            毎日。SBOM 生成 + grype による SBOM ベースの脆弱性照合（F-81）
 name: container-security-nightly
 
@@ -282,6 +283,45 @@ jobs:
           name: e2e-logs-${{ matrix.backend }}${{ matrix.seccomp && format('-seccomp-{0}', matrix.seccomp) || '' }}
           path: /tmp/*.log
           retention-days: 7
+
+  # root で起動して降格する構成の E2E（1024 未満のポート。名前が privileged_ で始まる自己完結型 E2E）。
+  # 試験のバイナリは普通の利用者でビルドし、root で新しい netns の中で走らせる（新しい netns は
+  # net.ipv4.ip_unprivileged_port_start が既定の 1024 で、80・443・853 も空いている）。
+  # VEIL_E2E_REQUIRE_ROOT=1: 前提（root・特権ポート）を満たさないときは飛ばさずに失敗させる
+  privileged-e2e:
+    name: privileged e2e (${{ matrix.backend }})
+    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: io_uring
+            features: full
+          - backend: epoll
+            features: full,epoll
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm protobuf-compiler jq
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the standalone E2E
+        run: |
+          set -o pipefail
+          cargo test --test standalone_e2e --features "${{ matrix.features }}" --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "standalone_e2e" and .executable != null) | .executable' \
+            | tail -1 > "$RUNNER_TEMP/standalone_e2e.path"
+          test -x "$(cat "$RUNNER_TEMP/standalone_e2e.path")"
+      - name: Run the privileged tests as root in a new network namespace
+        run: |
+          set -o pipefail
+          bin="$(cat "$RUNNER_TEMP/standalone_e2e.path")"
+          sudo env VEIL_E2E_REQUIRE_ROOT=1 unshare --net sh -c \
+            "ip link set lo up && exec '$bin' privileged_ --test-threads=1 --nocapture" | tee "$RUNNER_TEMP/privileged.log"
+          # 走った試験が 0 件なら失敗にする（名前の変更で空振りしたまま緑にしない）
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/privileged.log"
 
   sbom:
     name: SBOM + vulnerability scan (F-65 / F-81)

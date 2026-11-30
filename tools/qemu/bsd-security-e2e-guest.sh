@@ -16,6 +16,7 @@
 #   - panic しない
 #   - SIGHUP で証明書をリロードできる（[tls] auto_reload。サンドボックス下でも新しい証明書を読める）
 #   - netbsd: ワーカーが root 以外の利用者で動く
+#   - root で起動して降格する構成でも 443 番を開ける（リスナーは降格の前に bind する。B-507）
 #   - 静的配信のキャッシュがディスクの変更に追従する（F-272 の監視。差し替え・起動後に作ったディレクトリ）
 #   - freebsd: capability mode 下でも接続ブローカー経由で上流へプロキシできる（F-182。TCP・ホスト名・
 #     UDS・upstream グループ + ヘルスチェック）。許可リスト外の上流を足すリロードは拒否し、ブローカーが
@@ -479,6 +480,30 @@ error_file_path = \"$WORK/applog/veil.error.log\""
   grep -q 'panicked at' "$WORK/veil-lf.log" "$WORK/applog/"* 2>/dev/null && { echo "FAIL: panic (log files)"; ok=0; }
   LOGGING_EXTRA=""
 fi
+# B-507: root で起動して降格する構成でも 1024 未満のポートを開ける（リスナーは降格の前に bind する。以前は降格の後に
+# bind していて EACCES になり、終了コード 0 で終わっていた）。OS のサンドボックスはそのまま掛ける
+case "$OS" in
+  netbsd) LOW_USER="$USER_NAME"; LOW_SEC="$SEC" ;;
+  *) LOW_USER=www; LOW_SEC="$SEC
+drop_privileges_user = \"www\"" ;;
+esac
+SEC_SAVED="$SEC"; PORT_SAVED="$PORT"
+SEC="$LOW_SEC"; PORT=443; SERVER_EXTRA=""; LOGGING_EXTRA=""
+write_cfg ""
+"$BIN" --config "$WORK/veil.toml" > "$WORK/veil-low.log" 2>&1 &
+LOWPID=$!
+lowc=000
+for i in $(seq 1 30); do
+  lowc=$(curl -sk -o /dev/null -w '%{http_code}' "https://localhost:443/" || echo 000)
+  [ "$lowc" = "200" ] && break; sleep 1
+done
+lowuser=$(ps -o user= -p "$LOWPID" 2>/dev/null | tr -d ' ')
+echo "LOW-PORT http=$lowc user=[$lowuser]"
+[ "$lowc" = "200" ] || { echo "FAIL: port 443 with a privilege drop did not serve"; tail -8 "$WORK/veil-low.log"; ok=0; }
+[ "$lowuser" = "$LOW_USER" ] || { echo "FAIL: not running as $LOW_USER after the privilege drop ($lowuser)"; ok=0; }
+kill "$LOWPID" 2>/dev/null; sleep 1
+grep -q 'panicked at' "$WORK/veil-low.log" && { echo "FAIL: panic (low port)"; ok=0; }
+SEC="$SEC_SAVED"; PORT="$PORT_SAVED"
 if grep -q 'panicked at' "$WORK/veil.log"; then echo "FAIL: panic"; grep -A5 'panicked at' "$WORK/veil.log"; ok=0; fi
 grep -iE 'capability mode|pledge|unveil|chroot|privilege' "$WORK/veil.log" | head -12
 [ "$OS" = "netbsd" ] && rm -f "$DATA"

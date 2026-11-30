@@ -11,6 +11,7 @@
 #   1. 新しく入れる: deb は入れただけで有効・起動、rpm は enable --now の後に起動。/・/quickstart.html・h2c が 200、
 #      アクセスログが journald に出る、既定の設定が /etc/veil/config.toml（root:veil 0640）
 #   2. 設定を書き換えて入れ直す（上げるのと同じ扱い）: 書き換えが残り、サービスが動いている
+#   2b. 1024 未満のポート: 同梱の設定（root で起動して veil へ降格する）のまま 80 番を開ける
 #   3. 消す: サービスが止まる。deb の purge で設定が消える
 #   4. 前の版の /var/etc/veil/config.toml がある状態で入れる: それを使い続ける（VEIL_CONFIG）
 set -euo pipefail
@@ -98,6 +99,21 @@ if [ "$KIND" = deb ]; then x 'DEBIAN_FRONTEND=noninteractive apt-get install -y 
 else x "dnf reinstall -y -q $([ "$SRC" = --repo ] && echo veil || echo /root/veil.rpm)"; fi
 x 'grep -q "# edited" /etc/veil/config.toml' && ok "reinstall keeps the edited configuration" || bad "reinstall overwrote the configuration"
 check_serving "after reinstall"
+
+# 2b. 1024 未満のポート: 同梱の設定（root で起動して veil へ降格する）のまま 80 番を開けること。
+#     Docker は私的な netns の net.ipv4.ip_unprivileged_port_start を 0 にするので、ホストと同じ 1024 に戻してから確かめる
+#     （戻さないと、降格の後に bind していた頃でも通ってしまう）
+x 'echo 1024 > /proc/sys/net/ipv4/ip_unprivileged_port_start'
+x 'sed -i "s|^listen_cleartext = .*|listen_cleartext = \"127.0.0.1:80\"|" /etc/veil/config.toml && systemctl restart veil'
+if wait_active; then
+    code="$(x "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:80/" || true)"
+    [ "$code" = 200 ] && ok "privileged port: GET / on port 80" || { bad "privileged port: GET / on port 80 -> $code"; x 'journalctl -u veil --no-pager -n 20' || true; }
+    x 'ps -o user= -C veil | sort -u | grep -qx veil' && ok "privileged port: runs as the veil user" || bad "privileged port: not running as veil"
+else
+    bad "privileged port: service not active with listen_cleartext on port 80"; x 'journalctl -u veil --no-pager -n 40' || true
+fi
+x 'sed -i "s|^listen_cleartext = .*|listen_cleartext = \"127.0.0.1:8080\"|" /etc/veil/config.toml && systemctl restart veil'
+wait_active || bad "privileged port: service did not come back on port 8080"
 
 # 3. 消す
 if [ "$KIND" = deb ]; then

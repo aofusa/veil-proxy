@@ -5,7 +5,8 @@
 #
 # expect（既定 auto）:
 #   container … 公開イメージ（full-container の /veil の 1 本、/veil.epoll は無い）。io_uring を拒否する seccomp と
-#               Docker の既定の seccomp で起動し、そのまま動くこと（io_uring 版への依存も切り替えも無いこと）を確かめる
+#               Docker の既定の seccomp で起動し、そのまま動くこと（io_uring 版への依存も切り替えも無いこと）を確かめる。
+#               1024 未満を特権ポートに戻した netns でも、降格する設定のまま 80・443 を開けることを確かめる
 #   epoll  … io_uring を拒否する seccomp で起動し、io_uring 版から epoll 版へ切り替わることを確かめる
 #            （Docker の既定の seccomp が io_uring を許すホスト・版もあるので、拒否するプロファイルを明示する）
 #   uring  … seccomp を外して起動し、io_uring のまま動くことを確かめる
@@ -162,6 +163,10 @@ case "$EXPECT" in
         # io_uring を拒否しても（io_uring 版なら起動できない）、Docker の既定の seccomp でも動くこと
         run_case container-no-uring --security-opt "seccomp=$WORK/no-uring.json"
         run_case container-default
+        # Docker は私的な netns の net.ipv4.ip_unprivileged_port_start を 0 にするので、上の 2 つでは 80・443 が
+        # 特権ポートにならない。ホストのネットワーク（--network host・Kubernetes の hostNetwork）と同じ 1024 に戻して、
+        # root で起動して nonroot へ降格する設定のまま 80・443（TCP と UDP）を開けることを確かめる
+        run_case container-privileged-ports --sysctl net.ipv4.ip_unprivileged_port_start=1024
         ;;
     defaults)
         run_defaults defaults-default
