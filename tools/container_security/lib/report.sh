@@ -46,31 +46,40 @@ REPORT_PHASES=(
     "kernel:kernel_capabilities.txt"
 )
 
-# レポート 1 つの判定を標準出力に書く: passed・failed・skipped・missing（レポートが無い）。
-# JSON と JUnit は必ずこの 1 つの判定から書く（別々に判定すると食い違う。以前の JUnit は失敗の印を見ず、
-# 「: ok」の行が残る失敗を pass にしていた）
-phase_status() { # phase_status <判定の名前> <レポートのパス>
+# レポート 1 つの判定と理由を「<判定> <理由>」で標準出力に書く。判定は passed・failed・skipped。
+#
+# 決まり: 各フェーズの台本は、レポートに判定の行「<判定の名前>: ok|FAIL|skipped (…)」を書く（飛ばしたときも書く）。
+# 集計はその行だけで決める。本文のどこかの「: ok」や skip の語では決めない（結果によらず ok を書く台本や、
+# 道具の出力・veil のログの語で、失敗が passed・skipped に化けていた）。
+#
+# 1. レポートが無い → failed（走るはずのフェーズが何も書かずに終わった。飛ばしたフェーズは skipped の行を書く）
+# 2. 行頭の「FAIL <項目>」か、判定の行の FAIL・FAILURES・failed → failed（B-158: 小さな検査の FAIL を、別の行の ok で
+#    打ち消さない）
+# 3. 判定の行の ok → passed（「ok (WARN: …)」は、赤にしない指摘の件数を添えた ok）
+# 4. 判定の行の skipped → skipped
+# 5. 判定の行が無い → failed（途中で終わった）
+#
+# JSON と JUnit は必ずこの 1 つの判定から書く（別々に判定すると食い違う）
+phase_verdict() { # phase_verdict <判定の名前> <レポートのパス>
     local verdict="$1" path="$2"
     if [[ ! -f "${path}" ]]; then
-        echo missing
-        return 0
-    fi
-    # 1. 明示の失敗の印を先に見る（B-158: metrics_probe の FAIL が、同じレポートの別の行の「post_flood_health: ok」で
-    #    passed に数えられ、full_features_security も同じだった）。小文字の「<判定の名前>: failed」も失敗の印
-    #    （h2spec のゲート・toxiproxy 等は小文字で書き、別の行に「: ok」が残る）
-    if grep -qE "^FAIL([[:space:]]|\$)|: FAILURES|: FAIL([[:space:]]|\$)|: fail([[:space:]]|\$)|^${verdict}: failed([[:space:]]|\$)" "${path}" 2>/dev/null; then
-        echo failed
-    # 2. 成功の印
-    elif grep -qE ': ok([[:space:]]|$)|healthy_after_fuzz=true|security_scan: ok|testssl: ok|cargo_audit: ok|cargo_deny: ok|libfuzzer: ok' "${path}" 2>/dev/null; then
-        echo passed
-    # 3. 飛ばした印は行頭の判定の行だけ（「SKIP <項目>」か「<判定の名前>: skipped」）。本文のどこかの skip の語では
-    #    数えない（道具の出力・veil のログ・関数名の skip_close_notify で、失敗が skipped に化けていた）
-    elif grep -qE "^SKIP[[:space:]]|^${verdict}: skipped([[:space:]]|\$)" "${path}" 2>/dev/null; then
-        echo skipped
-    # 4. どの印も無いレポートは失敗（途中で終わった・判定の行を書かなかった）
+        echo "failed report missing"
+    elif grep -qE "^FAIL([[:space:]]|\$)|^${verdict}: (FAIL|FAILURES|failed)([[:space:]]|\$)" "${path}" 2>/dev/null; then
+        echo "failed phase failed"
+    elif grep -qE "^${verdict}: ok([[:space:]]|\$)" "${path}" 2>/dev/null; then
+        echo "passed -"
+    elif grep -qE "^${verdict}: skipped([[:space:]]|\$)" "${path}" 2>/dev/null; then
+        echo "skipped -"
     else
-        echo failed
+        echo "failed no verdict line"
     fi
+}
+
+# 判定だけを書く（passed・failed・skipped）
+phase_status() { # phase_status <判定の名前> <レポートのパス>
+    local v
+    v="$(phase_verdict "$1" "$2")"
+    echo "${v%% *}"
 }
 
 # suite_summary.json から failed のフェーズの名前を空白区切りで書く（run.sh の終了コードはこれで決まる）
@@ -85,25 +94,26 @@ aggregate_reports() {
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     # 判定はフェーズごとに 1 回だけ決め、JSON と JUnit を同じ配列から書く
-    local -a names=() files=() statuses=()
+    local -a names=() files=() statuses=() reasons=()
     local passed=0 failed=0 skipped=0
-    local entry name rest file verdict status
+    local entry name rest file verdict result status
     for entry in "${REPORT_PHASES[@]}"; do
         name="${entry%%:*}"
         rest="${entry#*:}"
         file="${rest%%:*}"
         verdict="${name}"
         [[ "${rest}" == *:* ]] && verdict="${rest#*:}"
-        status="$(phase_status "${verdict}" "${RESULTS_DIR}/${file}")"
+        result="$(phase_verdict "${verdict}" "${RESULTS_DIR}/${file}")"
+        status="${result%% *}"
         case "${status}" in
             passed) passed=$((passed + 1)) ;;
             failed) failed=$((failed + 1)) ;;
-            # レポートの無いフェーズ（走らせなかった）は skipped に数える
             *) skipped=$((skipped + 1)) ;;
         esac
         names+=("${name}")
         files+=("${file}")
         statuses+=("${status}")
+        reasons+=("${result#* }")
     done
 
     local i
@@ -111,7 +121,9 @@ aggregate_reports() {
         printf '{\n  "generated_at": "%s",\n  "phases": [\n' "${ts}"
         for ((i = 0; i < ${#names[@]}; i++)); do
             [[ "${i}" -eq 0 ]] || printf ',\n'
-            printf '    {"name": "%s", "report": "%s", "status": "%s"}' "${names[$i]}" "${files[$i]}" "${statuses[$i]}"
+            printf '    {"name": "%s", "report": "%s", "status": "%s"' "${names[$i]}" "${files[$i]}" "${statuses[$i]}"
+            [[ "${statuses[$i]}" == failed ]] && printf ', "reason": "%s"' "${reasons[$i]}"
+            printf '}'
         done
         printf '\n  ],\n  "summary": {"passed": %d, "failed": %d, "skipped": %d}\n}\n' \
             "${passed}" "${failed}" "${skipped}"
@@ -124,8 +136,7 @@ aggregate_reports() {
         for ((i = 0; i < ${#names[@]}; i++)); do
             case "${statuses[$i]}" in
                 passed) printf '  <testcase classname="container_security" name="%s"/>\n' "${names[$i]}" ;;
-                failed) printf '  <testcase classname="container_security" name="%s"><failure message="phase failed"/></testcase>\n' "${names[$i]}" ;;
-                missing) printf '  <testcase classname="container_security" name="%s"><skipped message="report missing"/></testcase>\n' "${names[$i]}" ;;
+                failed) printf '  <testcase classname="container_security" name="%s"><failure message="%s"/></testcase>\n' "${names[$i]}" "${reasons[$i]}" ;;
                 *) printf '  <testcase classname="container_security" name="%s"><skipped/></testcase>\n' "${names[$i]}" ;;
             esac
         done

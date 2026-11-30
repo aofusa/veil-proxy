@@ -51,6 +51,8 @@ if ! command -v h3spec >/dev/null 2>&1; then
         exit 1
     fi
     log "SKIP h3spec: binary not installed (set H3SPEC_REQUIRED=1 to gate; see F-94 Dockerfile)"
+    # 集計（lib/report.sh）が見る判定の行
+    log "h3spec: skipped (binary not installed)"
     exit 0
 fi
 
