@@ -115,21 +115,9 @@ check_tls_health "post_h3_amplification_check" || true
 run_h3_mode early_data_replay "h3_early_data_replay" || true
 check_tls_health "post_h3_early_data_replay" || true
 
-# S-H3-09 (F-94): h3spec — 専用スクリプトへ委譲（H3SPEC_STRICT / H3SPEC_REQUIRED）
-if [[ -x /scripts/h3spec_run.sh ]]; then
-    set +e
-    /scripts/h3spec_run.sh
-    h3spec_rc=$?
-    set -e
-    if [[ "${h3spec_rc}" -eq 0 ]]; then
-        log "PASS h3spec_run"
-    else
-        log "FAIL h3spec_run: rc=${h3spec_rc}"
-        fails=$((fails + 1))
-    fi
-else
-    log "SKIP h3spec_run: script missing"
-fi
+# S-H3-09 (F-94): h3spec はここでは回さない。フェーズ 2b（run.sh が H3SPEC_STRICT / H3SPEC_REQUIRED を渡して
+# h3spec_run.sh を回す）だけにする。以前はここでも既定（strict=0 required=0）でもう一度回し、2b のレポート
+# （h3spec_report.txt）を上書きしていた
 
 # ---------------------------------------------------------------------------
 # F-96: レポート §5.2 HTTP/3 エッジ / DoS

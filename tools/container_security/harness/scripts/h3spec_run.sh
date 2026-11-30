@@ -11,11 +11,17 @@ VEIL_HTTPS_PORT="${VEIL_HTTPS_PORT:-443}"
 # 正しい挙動のものを含む）1 件で全体が打ち切られ、残りのケースが一度も走らない。
 H3SPEC_TIMEOUT="${H3SPEC_TIMEOUT:-300}"
 H3SPEC_CASE_TIMEOUT_MS="${H3SPEC_CASE_TIMEOUT_MS:-3000}"
-# H3SPEC_STRICT=1: h3spec 失敗をゲート失敗にする（既定 0 = 観測＋post-health のみ）
+# H3SPEC_STRICT=1: 既知の失敗の一覧（h3spec_known_failures.txt）の外の失敗・件数の不足・要約の行が無いこと・
+# タイムアウトをゲート失敗にする（既定 0 = 観測＋post-health のみ）
 H3SPEC_STRICT="${H3SPEC_STRICT:-0}"
 # H3SPEC_REQUIRED=1: バイナリ未導入を失敗にする（既定 0 = SKIP）
 H3SPEC_REQUIRED="${H3SPEC_REQUIRED:-0}"
-RESULTS="/results/h3spec_report.txt"
+# 出力先と既知の失敗の一覧（自己試験が差し替える）
+RESULTS="${H3SPEC_REPORT:-/results/h3spec_report.txt}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+H3SPEC_KNOWN_FAILURES="${H3SPEC_KNOWN_FAILURES:-${SCRIPT_DIR}/h3spec_known_failures.txt}"
+# shellcheck source=h3spec_verdict.sh
+source "${SCRIPT_DIR}/h3spec_verdict.sh"
 
 mkdir -p "$(dirname "${RESULTS}")"
 : >"${RESULTS}"
@@ -61,18 +67,39 @@ timeout "${H3SPEC_TIMEOUT}" h3spec \
 rc=$?
 set -e
 
-if [[ "${rc}" -eq 0 ]]; then
-    log "PASS h3spec: exit=0"
-elif [[ "${rc}" -eq 124 ]]; then
+if [[ "${rc}" -eq 124 ]]; then
     log "WARN h3spec: timeout after ${H3SPEC_TIMEOUT}s"
     if [[ "${H3SPEC_STRICT}" == "1" ]]; then
+        log "FAIL h3spec: timed out before the last example (strict)"
         fails=$((fails + 1))
     fi
 else
-    log "WARN h3spec: exit=${rc} (see h3spec_report.txt)"
-    if [[ "${H3SPEC_STRICT}" == "1" ]]; then
-        log "FAIL h3spec: strict mode treats non-zero as failure"
+    # h3spec は 1 件でも失敗すると 0 以外で終わる。既知の失敗（B-100）があるので、終了コードではなく
+    # 失敗したケースと件数を一覧と照らして決める（以前は 0 以外を丸ごと失敗にするしかなく、strict を使えなかった）
+    if [[ "${rc}" -eq 0 ]]; then
+        log "PASS h3spec: exit=0"
+    else
+        log "WARN h3spec: exit=${rc} (see h3spec_report.txt)"
+    fi
+    verdict_rc=0
+    verdict="$(h3spec_verdict "${RESULTS}" "${H3SPEC_KNOWN_FAILURES}")" || verdict_rc=$?
+    while IFS= read -r line; do
+        [[ -z "${line}" ]] && continue
+        case "${line}" in
+            UNEXPECTED*)
+                if [[ "${H3SPEC_STRICT}" == "1" ]]; then
+                    log "FAIL h3spec: ${line#UNEXPECTED } (strict)"
+                else
+                    log "WARN h3spec: ${line#UNEXPECTED }"
+                fi
+                ;;
+            NOTE*) log "WARN h3spec: ${line#NOTE }" ;;
+        esac
+    done <<<"${verdict}"
+    if [[ "${verdict_rc}" -ne 0 && "${H3SPEC_STRICT}" == "1" ]]; then
         fails=$((fails + 1))
+    elif [[ "${verdict_rc}" -eq 0 ]]; then
+        log "PASS h3spec: every failure is a known one and all examples ran"
     fi
 fi
 
