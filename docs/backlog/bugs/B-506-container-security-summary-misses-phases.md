@@ -1,9 +1,9 @@
 # B-506: container_security の集計（`lib/report.sh`）に h3spec・syscall カオス・E2E サニタイザのレポートが入っておらず、失敗しても `run.sh` が成功で終わる
 
-**状態: 未着手（2026-11-28 起票、feat/v0120-docs-cleanup。[F-341](../features/F-341-user-docs-structure.md) で `SECURITY.md` の手順を
-`tools/container_security/README.md` へ移したときに見つけ、Gemini のレビュー〈`docs/artifacts/v0120-docs/gemini/ans-04-review-b505-security.md` の指摘 3〉
-で確かめた。2026-11-29 にコードと nightly の成果物〈run 46268480621〉で確かめ直した。起票の時の改修案〈`phases` に足すだけ〉では受け入れ条件を
-満たせず、検出の無い週次の 2 ジョブが赤くなるので、改修案と受け入れ条件を書き直した。直すのは v0.12.0 の前のセキュリティスキャンのとき）**
+**状態: 実装済み・確かめの途中（2026-11-30、fix/container-security-verdicts。自己試験と手動の nightly〈run 46481584826〉で確かめた。
+Docker での負の確かめが残る。2026-11-28 起票、feat/v0120-docs-cleanup。[F-341](../features/F-341-user-docs-structure.md) で `SECURITY.md` の
+手順を `tools/container_security/README.md` へ移したときに見つけた。2026-11-29 にコードと nightly の成果物〈run 46268480621〉で確かめ直し、
+改修案と受け入れ条件を書き直した）**
 
 ## 事象
 
@@ -126,6 +126,40 @@
 - 既定（飛ばす）の実行で、足したフェーズが failed にならない。
 - 検出の本文に `skip` の語があっても skipped にならない。
 - `suite_summary.json` と `suite_summary_junit.xml` の判定が全フェーズで一致し、見出しの failures が `<failure>` の数と一致する。
+
+## 対応（2026-11-30）
+
+- `lib/report.sh`: フェーズの一覧に h3spec・syscall_chaos・e2e_sanitizer を足した（39 個）。判定はフェーズごとに 1 回だけ決め
+  （`phase_status`）、JSON と JUnit を同じ配列から書く。飛ばした印は行頭の判定の行（`SKIP <項目>`・`<判定の名前>: skipped`）だけ。
+  失敗の印に小文字の `<判定の名前>: failed` を足した。判定の名前がフェーズの名前と違う台本（toxiproxy・circuit_breaker・slowloris・
+  security）は一覧に書く（改修案の「`^<名前>: failed`」は、任意の名前だと道具の出力の `error: failed to …` で誤って失敗になり、
+  フェーズの名前だけだと `toxiproxy_chaos: failed` に当たらないので、判定の名前の欄にした）。`run.sh` の failed の取り出しは
+  `report_failed_phases` にした。レポートが無い（missing）を skipped に数える扱いと、本文の `: ok` の印は [B-515](B-515-container-security-phase-verdict-lines.md) で直す。
+- `lib/capabilities.sh`: 判定の行「kernel: ok (…)」を書く。
+- `syscall_chaos.sh`・`e2e_sanitizer_chaos.sh`: 判定の行を `ok (…)` / `FAIL (…)` にし、有効なのに走れないときは
+  `FAIL (cannot run: …)`（`*_BLOCKING=1` なら 1 で終わる）。`recovered=skip` は `recovered=n/a`。findings は検出のあった注入の数。
+- h3spec: `http3_probe.sh` の再実行（S-H3-09）を外した。`run.sh` は `SKIP_H3SPEC=1` で「h3spec: skipped」を上書きで書く。
+  `h3spec_run.sh` は、失敗したケースと件数を `h3spec_known_failures.txt`（件数 49 と 11 件）と照らす（`h3spec_verdict.sh`）。一覧の外の
+  失敗・件数の不足・要約の行が無いこと・一覧と要約の食い違い・タイムアウトを `H3SPEC_STRICT=1` で FAIL にする。一覧のケースが通るように
+  なったら WARN。nightly の suite に `H3SPEC_STRICT=1` を入れた。
+- 自己試験（docker 不要。ci.yml の messages ジョブ）: `lib/test_report.py`（13 本）、`lib/test_h3spec_verdict.py`（8 本。偽の h3spec と
+  偽の curl で本物の `h3spec_run.sh` を回す。フィクスチャは run 46268480621 の glibc の h3spec の出力）。
+- 実物の成果物（run 46268480621 の 4 ジョブ）を新しい集計で集計し直すと、変わるのは h3spec・syscall_chaos・e2e_sanitizer が入ることと
+  kernel が skipped → passed になることだけ（新しい台本が書く判定の行を足した場合）。
+- 手動の nightly（run 46481584826、`run_extended=true`、2026-11-30）:
+  - suite（glibc）: 39 フェーズ、passed 30・skipped 9・failed 0。h3spec は passed で、`h3spec_report.txt` の 1 行目は
+    `strict=1 required=1`（2b のもの。上書きされていない）、「PASS h3spec: every failure is a known one and all examples ran」。kernel は passed。
+    JUnit は tests=39・failures=0・skipped=9 で JSON と一致。
+  - chaos-extended: syscall_chaos は passed（「syscall_chaos: ok (findings=0)」）、h3spec は skipped（「h3spec: skipped (SKIP_H3SPEC=1)」）。
+    missing は 7 つ（h2spec・toxiproxy・circuit_breaker・slowloris・cargo_audit・cargo_deny・trivy。B-515 で直す）。
+  - sanitizers: e2e_sanitizer は passed（address・thread の両方の「e2e_sanitizer: ok (…)」）。
+  - e2e の 4 つと sbom も成功。
+
+残り（確かめ）:
+
+- [ ] suite（musl）の結果（run 46481584826。実行中）
+- [ ] 負の確かめ（aofish の Docker）: syscall_chaos に検出を作ると failed になり `run.sh` が 1 で終わる、h3spec を消したハーネスで
+  `REQUIRED=1` が failed になる、サニタイザのビルドを失敗させると e2e_sanitizer が failed になる
 
 ## 関連
 
