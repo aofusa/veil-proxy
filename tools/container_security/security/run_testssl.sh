@@ -51,4 +51,7 @@ if grep -qE '^ *TLS 1\.[23] +offered' "${REPORT}" \
     echo "testssl: ok" | tee -a "${REPORT}"
 else
     echo "testssl: completed with review recommended" | tee -a "${REPORT}"
+    # 集計（lib/report.sh）が見る判定の行（TLS 1.2・1.3 を提供していないか、古い版を提供している。testssl が走らなかった
+    # ときもここへ来る）
+    echo "testssl: FAIL (TLS 1.2/1.3 not offered, or SSLv2/SSLv3/TLS 1.0/1.1 offered; see the report)" | tee -a "${REPORT}"
 fi

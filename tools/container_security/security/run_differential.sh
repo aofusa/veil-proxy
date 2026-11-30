@@ -48,7 +48,7 @@ docker run -d --name "${DF_BACKEND}" --network "${NET_NAME}" \
 
 be_ip=""
 for _ in $(seq 1 20); do be_ip="$(resolve_ip "${DF_BACKEND}")"; [[ -n "${be_ip}" ]] && break; sleep 0.5; done
-[[ -n "${be_ip}" ]] || { echo "differential: backend IP 未解決" | tee -a "${REPORT}"; exit 0; }
+[[ -n "${be_ip}" ]] || { echo "differential: FAIL (cannot run: the backend container has no address)" | tee -a "${REPORT}"; exit 0; }
 
 # 2) nginx リバースプロキシ → backend
 cat >"${RESULTS_DIR}/diff-nginx.conf" <<EOF
@@ -108,7 +108,7 @@ for _ in $(seq 1 20); do
     [[ -n "${nginx_ip}" && -n "${veil_ip}" ]] && break; sleep 0.5
 done
 sleep 4
-[[ -n "${nginx_ip}" && -n "${veil_ip}" ]] || { echo "differential: proxy IP 未解決" | tee -a "${REPORT}"; exit 0; }
+[[ -n "${nginx_ip}" && -n "${veil_ip}" ]] || { echo "differential: FAIL (cannot run: a proxy container has no address)" | tee -a "${REPORT}"; exit 0; }
 
 # 4) 差分プローブ: 同一リクエスト集合を両プロキシへ送りステータスを比較。
 #    harness イメージ内の differential_probe.sh（bash /dev/tcp + openssl s_client）で実施。
@@ -122,6 +122,8 @@ set -e
 
 if [[ "${rc}" -ne 0 ]]; then
     echo "differential: WARNING 予期しない差分あり（backlog 要確認）" | tee -a "${REPORT}"
+    # 集計（lib/report.sh）が見る判定の行
+    echo "differential: FAIL (unexpected divergences from nginx, or the probe did not finish)" | tee -a "${REPORT}"
     [[ "${DIFFERENTIAL_BLOCKING:-0}" == "1" ]] && exit 1
 fi
 echo "differential 完了: ${REPORT}"

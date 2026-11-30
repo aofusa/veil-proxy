@@ -28,7 +28,8 @@ target="${VEIL_TARGET_URL:-}"
 if [[ -z "${target}" ]]; then
     ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
         "${VEIL_CONTAINER}" 2>/dev/null || true)
-    [[ -n "${ip}" ]] || { echo "zap: skipped (Veil コンテナ未起動・VEIL_TARGET_URL 未指定)" | tee "${REPORT}"; exit 0; }
+    # 有効にしたのに走れないときは失敗にする（飛ばした扱いにしない）
+    [[ -n "${ip}" ]] || { echo "zap: FAIL (cannot run: the veil container is not running and VEIL_TARGET_URL is not set)" | tee "${REPORT}"; exit 0; }
     target="https://${ip}:443/"
 fi
 
@@ -36,13 +37,40 @@ echo "zap baseline start target=${target}" | tee "${REPORT}"
 
 # baseline: 受動スキャンのみ（-I: 警告があっても exit 0 で継続、backlog 起票用）
 # 自己署名証明書のため TLS 検証は ZAP の既定挙動に委ねる。
+# レポートの出力先: ZAP はコンテナの中の zap（uid 1000）で動くので、ホストの利用者の results/ へは書けず、
+# 「AccessDeniedException /zap/wrk/zap_baseline_report.html」で html・xml が作られていなかった。誰でも書ける
+# 作業ディレクトリを渡し、終わったら results/ へ写す
+ZAP_WRK="${RESULTS_DIR}/zap-wrk"
+rm -rf "${ZAP_WRK}"
+mkdir -p "${ZAP_WRK}"
+chmod 777 "${ZAP_WRK}"
+
+# -I（警告で失敗にしない）は付けず、終了コードで見分ける: 0 = 指摘なし、2 = WARN だけ、1 = FAIL あり、それ以外 = 道具の失敗
+set +e
 docker run --rm \
     --network "${NET_NAME}" \
-    -v "${RESULTS_DIR}:/zap/wrk:rw" \
+    -v "${ZAP_WRK}:/zap/wrk:rw" \
     "${ZAP_IMAGE}" \
-    zap-baseline.py -t "${target}" -I \
+    zap-baseline.py -t "${target}" \
         -r zap_baseline_report.html \
         -x zap_baseline_report.xml \
-        2>&1 | tee -a "${REPORT}" || true
+        2>&1 | tee -a "${REPORT}"
+rc="${PIPESTATUS[0]}"
+set -e
+cp "${ZAP_WRK}"/zap_baseline_report.* "${RESULTS_DIR}/" 2>/dev/null || true
+rm -rf "${ZAP_WRK}"
 
-echo "zap: ok" | tee -a "${REPORT}"
+warn_new="$(sed -n 's/.*WARN-NEW: \([0-9][0-9]*\).*/\1/p' "${REPORT}" | tail -1)"
+fail_new="$(sed -n 's/.*FAIL-NEW: \([0-9][0-9]*\).*/\1/p' "${REPORT}" | tail -1)"
+# 集計（lib/report.sh）が見る判定の行。以前は結果によらず「zap: ok」を書いていた
+if [[ ! -s "${RESULTS_DIR}/zap_baseline_report.xml" ]]; then
+    echo "zap: FAIL (the report was not generated; rc=${rc})" | tee -a "${REPORT}"
+elif [[ "${rc}" == "0" ]]; then
+    echo "zap: ok" | tee -a "${REPORT}"
+elif [[ "${rc}" == "2" ]]; then
+    echo "zap: ok (WARN: ${warn_new:-?} WARN-NEW alerts, see zap_baseline_report.html)" | tee -a "${REPORT}"
+elif [[ "${rc}" == "1" ]]; then
+    echo "zap: FAIL (${fail_new:-?} FAIL-NEW alerts, see zap_baseline_report.html)" | tee -a "${REPORT}"
+else
+    echo "zap: FAIL (zap-baseline.py failed; rc=${rc})" | tee -a "${REPORT}"
+fi

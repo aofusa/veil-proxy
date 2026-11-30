@@ -58,6 +58,8 @@ case "${rc}" in
         count="$(grep -c '"ruleId"' "${SARIF}" 2>/dev/null || echo '?')"
         echo "gitleaks: findings detected (count=${count}) — triage required, see ${SARIF}" \
             | tee -a "${REPORT}"
+        # 集計（lib/report.sh）が見る判定の行
+        echo "gitleaks: FAIL (findings=${count})" | tee -a "${REPORT}"
         # 非ブロッキング: suite を止めない（exit 0）。ブロッキングにしたい場合は
         # GITLEAKS_BLOCKING=1 で失敗させる。
         if [[ "${GITLEAKS_BLOCKING:-0}" == "1" ]]; then
@@ -65,8 +67,8 @@ case "${rc}" in
         fi
         ;;
     *)
-        echo "gitleaks: error (rc=${rc})" | tee -a "${REPORT}"
-        # 実行エラーは suite をブロックしない（ツール障害を機能失敗と区別）。
+        # 道具の失敗（走っていない）は、台本の終了コードは 0 のままにするが、集計では失敗にする
+        echo "gitleaks: FAIL (gitleaks did not run to the end; rc=${rc})" | tee -a "${REPORT}"
         ;;
 esac
 
