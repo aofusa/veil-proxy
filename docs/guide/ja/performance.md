@@ -260,6 +260,9 @@ sysctl kern.somaxconn=1024           # OpenBSD
 sysctl -w kern.somaxconn=1024        # NetBSD
 ```
 
+Windows では設定は要りません。veil は `SOMAXCONN_HINT` で 1024 を求めます。普通に渡した長さは Windows では 200 で切られ、
+溢れた SYN にはリセットが返ります。クライアントは約 2 秒送り直してから接続を諦めます。
+
 OpenBSD では既定のログインクラスが root でもファイル数を 1024 に制限します。`/etc/login.conf` の `openfiles-max` を上げてください。
 
 ### HTTP/1.1 の本文のゼロコピー

@@ -148,6 +148,9 @@ pub(crate) fn create_nonblocking_socket(domain: i32) -> io::Result<RawFd> {
     Ok(win::from_socket(sock))
 }
 
+/// 待ち受けの列の長さ（unix の `listen(fd, 1024)` と同じ）
+const LISTEN_BACKLOG: i32 = 1024;
+
 /// 待ち受けのソケットを作る（`SO_EXCLUSIVEADDRUSE` → bind → listen）。
 ///
 /// B-460: 以前は `SO_REUSEADDR` を付けてワーカーごとに同じポートへ bind していた。Windows では `SO_REUSEADDR` を
@@ -183,8 +186,15 @@ fn listen_exclusive(addr: &SocketAddr) -> io::Result<SOCKET> {
         unsafe { closesocket(sock) };
         return Err(e);
     }
+    // B-534: Windows は `listen` に渡した backlog を 200 で頭打ちにする（`SOMAXCONN` を渡しても 200）。溢れた SYN は
+    // RST で断られ、クライアントは約 0.5・1・2 秒後に送り直して約 2 秒で接続を諦める。`SOMAXCONN_HINT(n)`（= -n。
+    // Windows 8 以降）を渡すと n 本まで並ぶので、unix と同じ 1024 本にする。断られたら従来の値で listen し直す
     // SAFETY: sock は bind 済みの有効なソケット
-    let ret = unsafe { WinSock::listen(sock, 1024) };
+    let mut ret = unsafe { WinSock::listen(sock, -LISTEN_BACKLOG) };
+    if ret == SOCKET_ERROR {
+        // SAFETY: 同上（listen に失敗したソケットは bind 済みのまま）
+        ret = unsafe { WinSock::listen(sock, LISTEN_BACKLOG) };
+    }
     if ret == SOCKET_ERROR {
         let e = last_wsa_error();
         // SAFETY: 同上
@@ -777,6 +787,14 @@ impl Future for Connect {
             self.registered = true;
             return Poll::Pending;
         }
+        // B-535: 書き込み可能だけが返ったら接続できている（失敗は POLLERR・POLLHUP で返る）ので、SO_ERROR を読まずに返す。
+        // Windows の `getsockopt(SO_ERROR)` は、非ブロッキングの connect を終えたソケットで 3〜7 割がスケジューラの刻み
+        // （約 15 ms）戻らず、その間ワーカーが止まる（ブロッキングの connect の後は 0 ms）。誤りの番号は失敗のときだけ読む
+        if pfd.revents & (WinSock::POLLERR | WinSock::POLLHUP) == 0 {
+            let fd = self.fd;
+            self.fd = crate::runtime::handle::INVALID_FD;
+            return Poll::Ready(Ok(TcpStream { fd }));
+        }
 
         let mut err: i32 = 0;
         let mut len = std::mem::size_of::<i32>() as i32;
@@ -1180,6 +1198,48 @@ mod tests {
             again.is_some(),
             "the port is free after every listener closed"
         );
+    }
+
+    /// B-534: 受理しないまま 200 本を超える接続が並ぶ（`listen(sock, 1024)` だと Windows は 200 本で頭打ちにし、
+    /// 201 本目の SYN を断る。クライアントは約 2 秒送り直してから接続を諦める）
+    // 理由付き allow: 試験で空いているポートを探し、受け手の無い同期の接続を張る（データプレーン外）
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn listener_queues_more_than_200_connections() {
+        const CONNS: usize = 300;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let listener = TcpListener::bind(addr).expect("listener");
+        let conns: Vec<std::net::TcpStream> = (0..CONNS)
+            .map(|i| {
+                std::net::TcpStream::connect(addr)
+                    .unwrap_or_else(|e| panic!("connection {i} was not queued: {e}"))
+            })
+            .collect();
+        assert_eq!(conns.len(), CONNS);
+        drop(listener);
+    }
+
+    /// B-535: つながった接続は（SO_ERROR を読まずに）ストリームを返し、断られた接続は `ConnectionRefused` を返す
+    // 理由付き allow: 試験の待ち受けと同期の受理（データプレーン外）
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn connect_returns_the_stream_or_the_refusal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = crate::runtime::block_on(TcpStream::connect(addr)).expect("connected");
+        let (_peer, from) = listener.accept().unwrap();
+        assert_eq!(from, stream.local_addr().unwrap());
+        drop(listener);
+        // 誰も待ち受けていないポート（Windows は断られた SYN を約 2 秒送り直してから失敗を返す）
+        match crate::runtime::block_on(TcpStream::connect(addr)) {
+            Ok(_) => panic!("connected although nobody listens"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}"),
+        }
     }
 
     /// B-480: 同じ待ち受けのソケットの複製で複数のスレッドが同時に受理しても、`accept` の中で止まらない。ワーカーと

@@ -268,6 +268,9 @@ sysctl kern.somaxconn=1024           # OpenBSD
 sysctl -w kern.somaxconn=1024        # NetBSD
 ```
 
+Windows needs no setting: veil asks for the 1024 with `SOMAXCONN_HINT`. A plain backlog is capped at 200 there, and
+the SYNs beyond it are reset; the client retries for about 2 seconds and then gives up.
+
 On OpenBSD the default login class limits even root to 1024 open files; raise `openfiles-max` in `/etc/login.conf`.
 
 ### Zero-copy HTTP/1.1 bodies
