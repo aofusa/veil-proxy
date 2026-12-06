@@ -47,6 +47,10 @@ mod http3_group_tests;
 #[path = "standalone/admin_reload_tests.rs"]
 mod admin_reload_tests;
 
+// B-516: 組み立てられないルートは `veil -t`・起動・リロードの誤り（要求を後ろのルートへ流さない）
+#[path = "standalone/route_build_tests.rs"]
+mod route_build_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]
