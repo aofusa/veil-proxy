@@ -20,10 +20,8 @@ drop_privileges_group = "nonroot"
 enable_seccomp = true
 enable_landlock = true
 seccomp_mode = "filter"
-# 証明書の置き場所（/run/secrets・/etc/veil/tls）を読めるようにする。
-# Kubernetes Secret の更新は ..data シンボリックリンクの付け替えで行われ、
-# 新しい中身はこのディレクトリ配下の別ディレクトリに置かれるため、ファイルではなく
-# ディレクトリ単位で許可する。
+# 証明書と鍵のリロードは Landlock の外のスレッドが行うので、置き場所をこの許可に入れなくても差し替えは動く。
+# この設定は /run/secrets と /etc/veil を入れているので、ワーカーも鍵を読める。
 landlock_read_paths = [
   "/var/www",
   "/etc/veil",

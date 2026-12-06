@@ -1845,6 +1845,188 @@ fn f314_http3_session_resumption_across_workers() {
     }
 }
 
+/// B-508 の試験の veil。Landlock を有効にし（seccomp は切る）、`landlock_read_paths` は既定のまま、
+/// `landlock_write_paths` は空にする（既定の `/tmp` は読み取りも許すので、証明書が `/tmp` の下にあると素通りで通る）。
+/// 証明書のディレクトリは許可のどこにも入れない。ログは標準出力へ出す（ファイルへ出すと親のディレクトリが書き込みの許可に足される）。
+/// 戻り値は veil と `Ports`。Landlock が使えない環境では `None`
+#[cfg(all(feature = "http3", target_os = "linux"))]
+fn start_b508(dir: &std::path::Path, tls_extra: &str) -> Option<(VeilProcess, Ports)> {
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+threads = 2
+[logging]
+level = "info"
+[tls]
+cert_path = "{p}/server.pem"
+key_path = "{p}/server.key"
+ktls_enabled = false
+{tls_extra}
+[http3]
+enabled = true
+[security]
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64"]
+landlock_write_paths = []
+[[route]]
+[route.conditions]
+path = "/certdir/*"
+[route.action]
+type = "File"
+path = "{p}"
+[[route]]
+[route.conditions]
+path = "/etcdir/*"
+[route.action]
+type = "File"
+path = "/etc"
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        tls = ports.tls,
+        clear = ports.clear,
+        p = tp(dir),
+    );
+    let cfg = dir.join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    if !super::privilege_tests::landlock_started(&mut veil, ports.clear) {
+        return None;
+    }
+    assert!(
+        wait_for_port(ports.tls, Duration::from_secs(10)),
+        "{}",
+        veil.log()
+    );
+    Some((veil, ports))
+}
+
+/// B-508: Landlock が有効でも、証明書と鍵を `landlock_read_paths` に入れなくてよい。起動はサンドボックスの前に読み、
+/// リロードは Landlock の外のスレッドが読む。ワーカーは証明書のディレクトリを読めない（対照）。
+/// `sighup` が偽なら `auto_reload`（ファイルの変更の検知）、真なら `auto_reload` 無しの SIGHUP で差し替える
+#[cfg(all(feature = "http3", target_os = "linux"))]
+fn b508_landlock_reload(sighup: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+        if dir.path().starts_with(allowed) {
+            eprintln!(
+                "skipped: the temporary directory {} is under the allowed path {allowed}",
+                dir.path().display()
+            );
+            return;
+        }
+    }
+    replace_server_cert(dir.path());
+    let extra = if sighup {
+        "reload_interval_secs = 3600"
+    } else {
+        "auto_reload = true\nreload_interval_secs = 1"
+    };
+    let Some((veil, ports)) = start_b508(dir.path(), extra) else {
+        return;
+    };
+    assert!(
+        veil.log()
+            .contains("Landlock filesystem restrictions applied"),
+        "Landlock was not applied\n{}",
+        veil.log()
+    );
+
+    // 対照: ワーカーは Landlock の中にいるので、証明書のディレクトリのファイルは返せない。ファイルを返す経路そのものは
+    // 許可の中（/etc）で動く
+    let denied = http1_get(ports.clear, "/certdir/server.key").unwrap();
+    assert!(
+        denied.status != 200 && !String::from_utf8_lossy(&denied.body).contains("PRIVATE KEY"),
+        "a worker read the private key under Landlock: {} {}\n{}",
+        denied.status,
+        String::from_utf8_lossy(&denied.body),
+        veil.log()
+    );
+    if std::path::Path::new("/etc/hosts").exists() {
+        let allowed = http1_get(ports.clear, "/etcdir/hosts").unwrap();
+        assert_eq!(allowed.status, 200, "{}", veil.log());
+    }
+    assert_eq!(http1_get(ports.clear, "/").unwrap().status, 200);
+
+    let first_tls = tls_peer_cert(ports.tls, "localhost").unwrap();
+    let first_h3 = h3_get_tls(ports.tls, "/", Arc::new(tls_client_config(b"h3")))
+        .unwrap_or_else(|e| panic!("{e}\n{}", veil.log()));
+    assert_eq!(first_h3.status, 200);
+
+    replace_server_cert(dir.path());
+    if sighup {
+        // 定期の確かめは 3600 秒ごとなので、確かめの前に自然には変わらない
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            tls_peer_cert(ports.tls, "localhost").unwrap(),
+            first_tls,
+            "the certificate changed without a reload request\n{}",
+            veil.log()
+        );
+        veil.sighup();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let (mut tls_done, mut h3_done) = (false, false);
+    while !(tls_done && h3_done) {
+        if !tls_done {
+            tls_done = tls_peer_cert(ports.tls, "localhost").is_ok_and(|c| c != first_tls);
+        }
+        if !h3_done {
+            // 毎回新しいクライアント（セッションの再開で古い証明書が見えないように）
+            h3_done = matches!(
+                h3_get_tls(ports.tls, "/", Arc::new(tls_client_config(b"h3"))),
+                Ok(g) if g.status == 200 && g.server_cert != first_h3.server_cert
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline || (tls_done && h3_done),
+            "the certificate was not reloaded under Landlock (TLS: {tls_done}, HTTP/3: {h3_done})\n{}",
+            veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let log = veil.log();
+    // `replace_server_cert` は鍵、証明書の順に 2 回に分けて差し替える。定期の確かめがその間に当たると、対にならない
+    // 組を読んで "reload failed" を出し、次の周期で成功する（リロード自体は動いている）。そのため `auto_reload`
+    // の版は Landlock の拒否が出す "Permission denied" だけを禁じる。SIGHUP の版は、シグナルの前に差し替えが終わっていて
+    // 定期の確かめも 3600 秒ごとなので、3 つとも禁じてよい
+    let forbidden: &[&str] = if sighup {
+        &[
+            "TLS certificate reload failed",
+            "TLS certificate reload (SIGHUP) failed",
+            "Permission denied",
+        ]
+    } else {
+        &["Permission denied"]
+    };
+    for &bad in forbidden {
+        assert!(!log.contains(bad), "the log contains {bad:?}\n{log}");
+    }
+}
+
+/// B-508: Landlock 有効（`landlock_read_paths` に証明書のディレクトリ無し）でも、`auto_reload` で TLS と HTTP/3 の証明書が替わる
+#[cfg(all(feature = "http3", target_os = "linux"))]
+#[test]
+fn b508_landlock_does_not_need_the_certificate_directory() {
+    b508_landlock_reload(false);
+}
+
+/// B-508: 同じ条件で、`auto_reload` 無しの SIGHUP でも替わる
+#[cfg(all(feature = "http3", target_os = "linux"))]
+#[test]
+fn b508_landlock_does_not_need_the_certificate_directory_sighup() {
+    b508_landlock_reload(true);
+}
+
 /// F-314: `[tls] cipher_suites` の TLS 1.3 の暗号が HTTP/3 にも効く（Linux。他の OS は TLS 1.3 の暗号を絞る設定を
 /// 起動時に拒否する）。AES-256 だけに絞ったサーバは、AES-128 しか出さないクライアントを HTTP/3 でも断り、AES-256 を
 /// 出すクライアントには答える

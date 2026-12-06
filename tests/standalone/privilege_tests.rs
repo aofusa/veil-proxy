@@ -751,19 +751,44 @@ landlock_write_paths = ["{paths}"]
     )
 }
 
-/// カーネルが Landlock を持たない環境では確かめられない（起動が止まる）。そのときは理由を出して飛ばす
+/// カーネルが Landlock を持たない環境では確かめられない（起動が止まる）。そのときは理由を出して飛ばす。
+///
+/// INET の待ち受けはサンドボックスより前に bind されるので、ポートに繋がることは Landlock が掛かった証拠にならない
+/// （Landlock が無いカーネルでは、繋がった直後に veil が止まる）。判定はログの行で行う（`info!` なので、
+/// 呼び出す設定のログのレベルは info 以下にしておく）。
 #[cfg(target_os = "linux")]
-fn landlock_started(veil: &mut VeilProcess, port: u16) -> bool {
-    if wait_for_port(port, Duration::from_secs(30)) {
-        return true;
-    }
+pub(crate) fn landlock_started(veil: &mut VeilProcess, port: u16) -> bool {
+    landlock_started_within(veil, port, Duration::from_secs(30))
+}
+
+/// `landlock_started` の待ち時間を指定する版（Wasm のコンパイルが遅い debug ビルド用）
+#[cfg(target_os = "linux")]
+pub(crate) fn landlock_started_within(
+    veil: &mut VeilProcess,
+    port: u16,
+    timeout: Duration,
+) -> bool {
+    const APPLIED: &str = "Landlock filesystem restrictions applied";
+    const FAILED: &str = "Failed to apply security restrictions";
+    wait_until(timeout, || {
+        let log = veil.log();
+        log.contains(APPLIED) || log.contains(FAILED)
+    });
     let log = veil.log();
+    if log.contains(FAILED) {
+        eprintln!("skipped: Landlock is not available here\n{log}");
+        return false;
+    }
     assert!(
-        log.contains("Failed to apply security restrictions"),
-        "veil did not start for a reason other than Landlock:\n{log}"
+        log.contains(APPLIED),
+        "veil logged neither the Landlock result nor a failure:\n{log}"
     );
-    eprintln!("skipped: Landlock is not available here\n{log}");
-    false
+    assert!(
+        wait_for_port(port, Duration::from_secs(30)),
+        "veil does not listen on port {port}:\n{}",
+        veil.log()
+    );
+    true
 }
 
 /// ACME の HTTP-01 の応答のスレッドは、サンドボックスを掛けた後に作られて Landlock を継ぐ（インターネットからの
@@ -897,7 +922,7 @@ body = "ok"
     std::fs::write(&cfg, config).unwrap();
     let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
     // debug ビルドの veil は Wasm のコンパイルに時間がかかる
-    if !wait_for_port(port, Duration::from_secs(90)) && !landlock_started(&mut veil, port) {
+    if !landlock_started_within(&mut veil, port, Duration::from_secs(90)) {
         return;
     }
     assert_eq!(http1_get(port, "/").unwrap().status, 200, "{}", veil.log());
@@ -917,6 +942,150 @@ body = "ok"
         }),
         "the Wasm epoch thread stays outside Landlock: {:?}\n{}",
         thread_no_new_privs(pid),
+        veil.log()
+    );
+}
+
+/// B-508: VDS のスレッド（`veil-vds`）は、特権の降格・サンドボックスの前に起動し、自分に Landlock を掛けないので、
+/// Landlock の外で動く。したがって `token_file` の置き場所を `landlock_read_paths` に入れなくても、要求ごとの
+/// 読み直しが効く。ワーカーは Landlock の中にいる（対照）。制御プレーンは 503 を返すだけの代役で、受け取った
+/// `Authorization` を記録する（veil は警告を出して間隔を空けて繰り返し、そのたびにトークンを読み直す）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn b508_vds_thread_reads_its_files_outside_landlock() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+        if dir.path().starts_with(allowed) {
+            eprintln!(
+                "skipped: the temporary directory {} is under the allowed path {allowed}",
+                dir.path().display()
+            );
+            return;
+        }
+    }
+    let d = tp(dir.path());
+    std::fs::create_dir(dir.path().join("vds")).unwrap();
+    let token = dir.path().join("vds/token");
+    std::fs::write(&token, "first-token").unwrap();
+
+    // 代役の制御プレーン
+    let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stub_port = stub.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen = Arc::clone(&seen);
+        // テストの終了でプロセスごと消えるので、止める手順は持たない
+        std::thread::spawn(move || {
+            for conn in stub.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                for line in text.lines() {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            seen.lock().unwrap().push(value.trim().to_string());
+                        }
+                    }
+                }
+                let _ = conn.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+    }
+
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 2
+[logging]
+level = "info"
+[vds]
+enabled = true
+transport = "rest"
+server = "http://127.0.0.1:{stub_port}"
+token_file = "{d}/vds/token"
+retry_initial_ms = 100
+retry_max_ms = 200
+initial_fetch_timeout_ms = 0
+[security]
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64"]
+landlock_write_paths = []
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    if !landlock_started(&mut veil, port) {
+        return;
+    }
+    let wait_for_token = |want: &str| {
+        wait_until(Duration::from_secs(15), || {
+            seen.lock().unwrap().iter().any(|a| a == want)
+        })
+    };
+    // サンドボックスが掛かった後の要求だけを数える
+    seen.lock().unwrap().clear();
+    assert!(
+        wait_for_token("Bearer first-token"),
+        "the VDS thread did not send the token after Landlock was applied: {:?}\n{}",
+        seen.lock().unwrap(),
+        veil.log()
+    );
+    // 要求ごとに読み直す
+    std::fs::write(&token, "second-token").unwrap();
+    assert!(
+        wait_for_token("Bearer second-token"),
+        "the VDS thread did not re-read the token file: {:?}\n{}",
+        seen.lock().unwrap(),
+        veil.log()
+    );
+
+    let threads = thread_no_new_privs(veil.pid());
+    let vds: Vec<&str> = threads
+        .iter()
+        .filter(|(comm, _)| comm == "veil-vds")
+        .map(|(_, nnp)| nnp.as_str())
+        .collect();
+    assert_eq!(
+        vds,
+        ["0"],
+        "the VDS thread must stay outside Landlock: {threads:?}\n{}",
+        veil.log()
+    );
+    assert!(
+        // ワーカーは名前を付けていないので、実行ファイルの名前（`veil`）のまま
+        threads
+            .iter()
+            .any(|(comm, nnp)| comm == "veil" && nnp == "1"),
+        "no worker thread is inside Landlock, so the check proves nothing: {threads:?}"
+    );
+    assert!(
+        !veil.log().contains("cannot read token_file"),
+        "{}",
         veil.log()
     );
 }

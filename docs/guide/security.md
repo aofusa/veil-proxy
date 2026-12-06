@@ -125,6 +125,12 @@ The threads outside Landlock read or write files that the ruleset is not meant t
 certificates and Proxy-Wasm modules (reload, VDS), certificates and the ACME account (ACME issuance) and log files.
 None of them accepts client connections or parses requests.
 
+Because of this, the certificate and key (and `client_ca`) do not need to be in `landlock_read_paths`: veil reads them
+before the sandbox at startup and a reload reads them outside Landlock. Leaving them out keeps the private key
+unreadable from the workers. After a privilege drop these threads run as the drop user, so the files must be readable
+by that user. A key under a directory that `landlock_read_paths` already lists (such as the default `/etc`) stays
+readable by the workers.
+
 Name resolution (upstream host names, and the VDS server when it is given by host name) runs on the file offload pool,
 so it needs `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be readable under Landlock. `/etc` is in the
 default `landlock_read_paths`; keep it, or list those files, when you narrow the paths.
@@ -452,7 +458,7 @@ Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir 
 
 The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
 certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
-`landlock_read_paths` already let veil read, and make them readable by the `veil` group. veil reads them
+`landlock_read_paths` already let veil read, and make them readable by the `veil` group (that also lets the workers read the key, because `/etc/veil` is in the allow-list; the reload itself does not need it). veil reads them
 again after it has dropped privileges: on SIGHUP and on `POST /__admin/tls/reload` in every TLS configuration, and
 periodically (when the files change) with `auto_reload = true` or whenever ACME is enabled. Replace the files and
 send SIGHUP:

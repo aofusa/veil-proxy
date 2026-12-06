@@ -81,8 +81,10 @@ storage_dir = "/var/lib/veil/acme"
   しておいてください（`storage_dir` にマウントしたボリュームなど）。書き込めないと、veil は `[ACME] issuance failed` か
   `[ACME] cannot check …` をログに出して、やり直しを続けます。`storage_dir` は永続化してください（コンテナならボリューム）。
   さもないと起動のたびに新しいアカウントが作られ、レート制限に掛かります。
-- **Landlock** サンドボックスが有効なら、証明書のディレクトリと `storage_dir` を `landlock_write_paths` に（証明書のディレクトリは
-  `landlock_read_paths` にも）含めてください。seccomp は通常のネットワーク系 syscall を許可している必要があります（既定で許可されています）。
+- **Landlock** サンドボックスが有効でも、証明書のディレクトリと `storage_dir` を `landlock_read_paths`・`landlock_write_paths` に
+  入れる必要はありません。発行のスレッドはサンドボックスの前に起動し、Landlock の外で動きます。
+  入れなければ、秘密鍵をワーカーから読めないままにできます。ただし、`landlock_read_paths` が既に挙げているディレクトリの下に鍵を置くと、
+  ワーカーからも読めます（既定の一覧には `/etc` が入っているので、上の例の `/etc/veil/tls` は読めます）。seccomp は通常のネットワーク系 syscall を許可している必要があります（既定で許可されています）。
   コンテナについては[コンテナでの証明書・秘密鍵](tls.md#コンテナでの証明書秘密鍵)を参照してください。
 - 設定中は staging ディレクトリ（`https://acme-staging-v02.api.letsencrypt.org/directory`）を使ってください。本番の CA は厳しいレート制限を設けています。
   staging の証明書はブラウザに信頼されません。veil は証明書が仮のもの・期限間近のときしか再発行しないので、`directory_url` を本番へ切り替えるときは、

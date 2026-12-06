@@ -124,6 +124,11 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 Landlock の外のスレッドは、ルールセットの対象にしないファイルを読み書きします。設定・証明書・Proxy-Wasm のモジュール
 （リロード・VDS）、証明書と ACME のアカウント（ACME の発行）、ログのファイルです。どれもクライアントの接続を受けず、要求を解析しません。
 
+そのため、証明書・鍵（と `client_ca`）を `landlock_read_paths` に入れる必要はありません。veil は起動時にはサンドボックスの前に読み、
+リロードでは Landlock の外で読みます。入れなければ、ワーカーから秘密鍵を読めないままにできます。特権を落とした後、これらの
+スレッドは降格先の利用者で動くので、ファイルをその利用者が読める必要があります。`landlock_read_paths` が既に挙げているディレクトリ
+（既定の `/etc` など）の下に鍵を置くと、ワーカーからも読めます。
+
 名前解決（上流のホスト名と、ホスト名で書いた VDS のサーバ）はファイルの offload のプールで行うので、Landlock の下で
 `/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf` を読める必要があります。`/etc` は `landlock_read_paths` の既定に
 入っています。パスを絞るときは、`/etc` を残すか、これらのファイルを書いてください。
@@ -437,7 +442,7 @@ veil は root のまま、seccomp も Landlock も無しで動き続けます。
 
 作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
 置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
-読めるようにしてください。veil は特権を落とした後でも、TLS の構成ならいつでも SIGHUP と
+読めるようにしてください（`/etc/veil` が許可に入っているのでワーカーも鍵を読めます。リロード自体にはその許可は要りません）。veil は特権を落とした後でも、TLS の構成ならいつでも SIGHUP と
 `POST /__admin/tls/reload` のときに読み直します。`auto_reload = true` のとき（と ACME を有効にしたとき）は、ファイルが変わったときにも
 定期的に読み直します。差し替えたら SIGHUP を送ってください。
 

@@ -92,9 +92,11 @@ If something else already serves port 80 (a load balancer, another proxy, a Kube
   `storage_dir`); if it is not, veil logs `[ACME] issuance failed` or `[ACME] cannot check …` and keeps retrying.
   Make `storage_dir` persistent (a volume in containers), otherwise a new account is created on every start and rate
   limits apply.
-- If the **Landlock** sandbox is enabled, add the certificate directory and `storage_dir` to
-  `landlock_write_paths` (and the certificate directory to `landlock_read_paths`). seccomp must allow the usual
-  network syscalls (it does by default). For containers, see
+- If the **Landlock** sandbox is enabled, you do not need to add the certificate directory or `storage_dir` to
+  `landlock_read_paths` or `landlock_write_paths`: the issuance thread starts before the sandbox and runs outside
+  Landlock. Leaving the directories out also lets you keep the private key unreadable from the workers, unless the
+  key is under a directory that `landlock_read_paths` already lists (the default list contains `/etc`, which covers
+  the `/etc/veil/tls` of the example above). seccomp must allow the usual network syscalls (it does by default). For containers, see
   [TLS in containers](tls.md#certificates-and-keys-in-containers).
 - Use the staging directory (`https://acme-staging-v02.api.letsencrypt.org/directory`) while setting up: the
   production CA enforces strict rate limits. Staging certificates are not trusted by browsers. veil only issues again when

@@ -347,7 +347,12 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 # veil detects the mtime change and reloads automatically
 ```
 
-> **Note**: If Landlock sandbox is enabled, the certificate directory must be included in `landlock_read_paths`.
+> **Note**: With the Landlock sandbox enabled, the certificate and key do **not** need to be in `landlock_read_paths`.
+> veil reads them before the sandbox at startup, and a reload reads them in a thread that runs outside Landlock
+> (see [Which threads are sandboxed](security.md)). Leaving them out keeps the private key unreadable from the worker
+> threads that handle network traffic. Two conditions still apply: when veil drops privileges, the reload runs as the
+> drop user, so the files must be readable by that user; and the built-in `landlock_read_paths` already contains
+> `/etc`, so a key under `/etc` stays readable by the workers unless you narrow that list. Landlock is off by default.
 
 ## Certificates and Keys in Containers
 
@@ -368,9 +373,10 @@ auto_reload = true
 reload_interval_secs = 10
 
 [security]
-# Allow the whole secret directory, not the individual files: on Kubernetes the new contents live in
-# a new directory under the mount point.
-landlock_read_paths = ["/run/secrets", "/etc/veil", "/var/www"]
+# The certificate and key do not need to be listed here: the reload runs outside Landlock. With /run/secrets
+# left out, the workers cannot read the key. List only what the workers themselves read. A key under a listed
+# directory (such as /etc/veil/tls on Kubernetes) stays readable by the workers.
+landlock_read_paths = ["/etc/veil", "/var/www"]   # plus the system paths: see examples/container/config.toml
 ```
 
 Only the *location* of a certificate may be set through `VEIL_OVERRIDE_<n>` (for example

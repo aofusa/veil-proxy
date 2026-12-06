@@ -333,7 +333,12 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 # veilがmtimeの変化を検知して自動リロード
 ```
 
-> **注意**: Landlockサンドボックスが有効な場合、証明書ディレクトリを `landlock_read_paths` に含める必要があります。
+> **注意**: Landlock サンドボックスを有効にしても、証明書と鍵を `landlock_read_paths` に入れる必要は**ありません**。
+> veil は起動時にはサンドボックスの前に読み、リロードでは Landlock の外のスレッドが読みます
+> （[どのスレッドがサンドボックスの中か](security.md)）。入れなければ、ネットワークの要求を処理するワーカーのスレッドから
+> 秘密鍵を読めないままにできます。次の 2 つの条件は残ります。特権を落とす構成では、リロードは降格先の利用者で動くので、
+> ファイルをその利用者が読める必要があります。また、組み込みの `landlock_read_paths` には `/etc` が入っているので、
+> 鍵を `/etc` の下に置くと、その一覧を狭めない限りワーカーからも読めます。Landlock は既定では無効です。
 
 ## コンテナでの証明書・秘密鍵
 
@@ -353,9 +358,10 @@ auto_reload = true
 reload_interval_secs = 10
 
 [security]
-# ファイルではなく Secret のディレクトリごと許可する（Kubernetes では新しい中身がマウント先の
-# 別ディレクトリに置かれるため）。
-landlock_read_paths = ["/run/secrets", "/etc/veil", "/var/www"]
+# 証明書と鍵はここに入れなくてよい（リロードは Landlock の外で動く）。/run/secrets を入れなければ、ワーカーは鍵を
+# 読めない。ワーカー自身が読むものだけを並べる。並べたディレクトリの下に置いた鍵（Kubernetes の /etc/veil/tls など）は、
+# ワーカーからも読める。
+landlock_read_paths = ["/etc/veil", "/var/www"]   # ほかにシステムのパス（examples/container/config.toml を参照）
 ```
 
 環境変数 `VEIL_OVERRIDE_<n>` で変えてよいのは証明書の**場所**だけです（例:

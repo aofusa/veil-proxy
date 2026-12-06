@@ -286,7 +286,7 @@ pub async fn run_http3_server_async(
         info!("[HTTP/3] Loading certificates from file path (legacy mode)");
         #[cfg(target_os = "linux")]
         {
-            warn!("[HTTP/3] Note: When using Landlock, add cert/key paths to landlock_read_paths");
+            warn!("[HTTP/3] Note: The legacy path-based loading reads the files from the worker thread; under Landlock they must be readable there");
             let mut cfg = Config::new(quiche::PROTOCOL_VERSION)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             cfg.load_cert_chain_from_pem_file(&config.cert_path)

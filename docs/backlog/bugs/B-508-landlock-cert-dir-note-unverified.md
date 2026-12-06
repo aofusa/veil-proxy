@@ -1,8 +1,6 @@
 # B-508: `tls.md` 等の「Landlock を有効にするなら証明書のディレクトリを `landlock_read_paths` に入れる」は要らず、従うとワーカーから秘密鍵を読めるようになる
 
-**状態: 未着手（2026-11-29 起票、feat/v0120-docs-cleanup。[B-505](B-505-user-docs-factual-errors.md) の表の「要確認」の行〈`tls.md:352`〉を
-分けた。2026-11-29 にコードとカーネルの実験で確かめ、注記は要らず、従うと守りが弱くなることが分かった。veil を Landlock 付きで起動して
-証明書を差し替える E2E はまだ。文書はまだ変えていない）**
+**状態: 修正済み（2026-12-06、fix/v0120-startup-config。2026-11-29 起票、feat/v0120-docs-cleanup。[B-505](B-505-user-docs-factual-errors.md) の表の「要確認」の行〈`tls.md:352`〉を分けた。2026-11-29 にコードとカーネルの実験で確かめ、注記は要らず、従うと守りが弱くなることが分かった。2026-12-06 に文書を直し、Landlock 付きで証明書を差し替える自己完結型 E2E を足した）**
 
 ## 事象
 
@@ -107,6 +105,71 @@
   （stat は通るので変化は見え、間隔ごとに error が出る。`src/tls_reload.rs:451-459`・`:489`）、入れるとワーカーにも鍵を見せる。掛けるなら
   リロードの専用の狭い ruleset にする（`landlock_create_ruleset`・`landlock_add_rule` は seccomp の許可に無いので、seccomp の前に main で
   作る）。これは Landlock の外のスレッドの見直し（[B-514](B-514-landlock-outside-threads-offload-pool.md)）で扱う。
+
+## 対応（2026-12-06）
+
+依存していた [B-514](B-514-landlock-outside-threads-offload-pool.md)（リロード・VDS・ACME の発行は Landlock の外、offload のプールと HTTP-01 の応答は中）と
+[B-511](B-511-tls-reload-ok-without-reloader.md)（`[tls]` があれば常にリロードのスレッドを作る）は直済み。挙動は変えず、文書・コメント・試験を直した。
+
+- 文書（英日を同じ変更で）:
+  - `docs/guide/tls.md`・`ja/tls.md`: ホットリロードの節の注記を「入れなくてよい。入れなければワーカーから秘密鍵を読めない」に書き直し、条件
+    （降格する構成ではリロードが降格先の利用者で動くのでファイルの権限、既定の `/etc` の許可、Landlock は既定で無効）を添えた。コンテナの節の
+    設定の例の `[security]` のコメントも、証明書と鍵は入れなくてよい旨に直し、例の `landlock_read_paths` から `/run/secrets` を外した
+    （コメントと例が食い違っていた）。並べたディレクトリの下に鍵を置くとワーカーからも読める旨も添えた。
+  - `docs/guide/acme.md`・`ja/acme.md`: 証明書のディレクトリと `storage_dir` を Landlock の許可に足す、という文を、要らない（発行のスレッドは
+    Landlock の外）に直した。鍵をワーカーから読めないままにできるのは、`landlock_read_paths` が既に挙げているディレクトリの下に鍵を置かないとき
+    だけで、既定の一覧の `/etc` が例の `/etc/veil/tls` を含む、と英日で同じ内容にした。
+  - `docs/guide/vds.md`・`ja/vds.md`: セキュリティの節の最後の項目「サンドボックスが有効なら VDS のスレッドもその中で動くので、ファイルは
+    `landlock_read_paths` で読める必要がある」は、Landlock については誤りだった。`vds::spawn_if_enabled`（`src/entry.rs` で特権の降格と Landlock の
+    前に呼ぶ）が作る `veil-vds` スレッドは自分に Landlock を掛けない（`src/vds.rs` に Landlock の呼び出しは無い）。名前空間・capability mode・
+    unveil・Seatbelt は全スレッドに掛かるので、それらは従来どおり、Landlock だけ許可に入れなくてよい、降格後は降格先の利用者が読める必要がある、
+    に直した。
+  - `docs/guide/security.md`・`ja/security.md`: 「どのスレッドが掛かるか」の表の後に、証明書・鍵・`client_ca` を `landlock_read_paths` に入れなくてよい
+    理由と条件を足し、パッケージの節の `/etc/veil` の文に「許可に入っているのでワーカーも鍵を読める。リロード自体には要らない」を足した。
+  - `examples/config.toml`: 証明書のホットリロードの注記（「証明書ディレクトリを landlock_read_paths に含めるか、サンドボックスを無効化する必要」）を、
+    入れなくてよいに直し、鍵を読めないままにできるのは既定の `/etc` や書き込みの許可の下に置かないときだけ、と条件を足した。
+    `examples/container/config.toml`: `landlock_read_paths` の前のコメントを、事実だけ（リロードは Landlock の外のスレッドが行うので許可に入れなくても動く、
+    この設定は `/run/secrets` と `/etc/veil` を入れているのでワーカーも鍵を読める）に直した。許可の一覧は変えていない
+    （外す案は [F-344](../features/F-344-bundled-config-landlock-exclude-key-dir.md)）。
+- コード・コメント: `src/entry.rs`・`src/config/loaded.rs` のコメントと `loaded.rs` のリロードのログの文は B-511 の変更で直済みで、今回は
+  変えていない。`src/http3_server/upstream.rs` の古い経路（パスから読む。実際には呼ばれない）の警告「add cert/key paths to landlock_read_paths」だけ、
+  事実に合う文に直した。
+- 触らなかったもの: `packaging/defaults/security/*.toml`・生成物 `packaging/container/config.toml` の許可の一覧（外すかどうかは
+  [F-344](../features/F-344-bundled-config-landlock-exclude-key-dir.md)）。コメントに誤りは無かった。
+  `packaging/defaults/www/quickstart.html` と `docs/guide/container.md` の「一覧に無いディレクトリは `landlock_read_paths` に足す」は、
+  ワーカーが読むディレクトリの話で正しい。
+- [B-219](B-219-seccomp-landlock-worker-threads-only.md) の受け入れ条件: 「制御プレーンのスレッドから許可外のパスを開いて EACCES（例: TLS リローダ）」を、
+  修正の節（リロード等は Landlock の外）に合わせ、スレッドごとの確かめは `no_new_privs`、証明書のリロードは本チケットの E2E で、と書き直した。
+- 起票: [F-344](../features/F-344-bundled-config-landlock-exclude-key-dir.md)（同梱の設定の許可から鍵の置き場所を外す）、
+  [F-345](../features/F-345-landlock-narrow-ruleset-for-outside-threads.md)（外のスレッドに専用の狭い ruleset）。
+- 試験（自己完結型 E2E。`tests/standalone/protocol_parity_tests.rs`。`landlock_started` は `privilege_tests.rs` から共有）:
+  `b508_landlock_does_not_need_the_certificate_directory`（`auto_reload = true`、`reload_interval_secs = 1`）と
+  `b508_landlock_does_not_need_the_certificate_directory_sighup`（`auto_reload` 無し、`reload_interval_secs = 3600`、SIGHUP）。
+  Landlock だけを有効にし（seccomp は切る）、`landlock_read_paths` は既定、`landlock_write_paths = []`、証明書は許可の外の tempdir、ログは標準出力。
+  確かめること: ログに "Landlock filesystem restrictions applied"、証明書のディレクトリを根にした File のルートが秘密鍵を返さない（対照。
+  `/etc` を根にした File のルートは `hosts` を 200 で返す）、差し替えの後 20 秒以内に TLS（`[server] listen`）と HTTP/3（毎回新しいクライアント）の
+  証明書が新しくなる、SIGHUP の変種は SIGHUP の前には変わらない、ログに "TLS certificate reload failed"・"TLS certificate reload (SIGHUP) failed"・
+  "Permission denied" が無い。Landlock が無いカーネルと、tempdir が許可の下にある環境は、理由を出して飛ばす。
+  - 実測: `cargo test --test standalone_e2e --features full -- b508_ --test-threads=2` は 2 本とも合格（飛ばしなし）、続けて 3 回合格。
+    `--features full,epoll` も 2 本とも合格。
+  - 管理 API の経路と `enable_seccomp = true` の組み合わせは、この試験では回していない。
+- VDS の試験（`tests/standalone/privilege_tests.rs`。`#[cfg(all(target_os = "linux", feature = "vds"))]`）:
+  `b508_vds_thread_reads_its_files_outside_landlock`。代役の制御プレーン（試験の中の `TcpListener`）は 503 を返して `Authorization` を記録する。
+  veil は `[vds] transport = "rest"`、`token_file` は許可の外の tempdir、`retry_initial_ms = 100`・`retry_max_ms = 200`、Landlock だけを有効にする。
+  確かめること: Landlock が掛かった後に代役が `Bearer first-token` を受ける（掛かった後の記録だけを数える）、ファイルを `second-token` に書き換えると
+  15 秒以内に `Bearer second-token` を受ける、`/proc/<pid>/task` で `veil-vds` の `NoNewPrivs` が `0`（外）・ワーカー（名前は実行ファイルの `veil`）の
+  どれかが `1`（中）、ログに "cannot read token_file" が無い。
+- 試験の補強:
+  - `landlock_started` を、ポートに繋がるかではなくログで判定するようにした（待ち受けはサンドボックスより前に bind されるので、Landlock が無い
+    カーネルでも、veil が止まる前の数ミリ秒は繋がる）。"Landlock filesystem restrictions applied" か "Failed to apply security restrictions" が出るまで
+    待ち、後者なら理由を出して飛ばし、どちらも出なければ失敗にし、前者ならポートを待つ。呼ぶ側の設定のログのレベルは info 以下（`info!` の行を使う）。
+    待ち時間を指定する `landlock_started_within` を足し、Wasm の試験（debug ビルドで遅い）が使う。
+  - `auto_reload` の版（`b508_landlock_does_not_need_the_certificate_directory`）のログの検査を "Permission denied" だけにした。
+    `replace_server_cert` は鍵、証明書の順に 2 回で差し替えるので、定期の確かめがその間に当たると対にならない組を読んで "TLS certificate reload failed" を
+    出し、次の周期で成功する（試験が誤って落ちる）。SIGHUP の版は差し替えがシグナルの前に終わっているので 3 つとも禁じたまま。
+  - 実測（2026-12-06）: `cargo fmt --all -- --check`・`cargo clippy --all-targets --features full -- -D warnings` は通った。
+    `cargo test --test standalone_e2e --features full -- b508_ b514_ --test-threads=2` は 5 本（上の 2 本、VDS の 1 本、B-514 の 2 本）とも合格・飛ばしなしで、
+    続けて 3 回合格。`--features full,epoll` も 5 本とも合格。
 
 ## 関連
 

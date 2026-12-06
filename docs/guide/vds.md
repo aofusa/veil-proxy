@@ -236,8 +236,11 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
   file needs no restart.
 - A snapshot can route traffic anywhere, so treat the control plane like the configuration itself: restrict who can
   publish, and authenticate the channel.
-- If the sandbox is on (`[security]`), the VDS thread runs inside it, so the files above must be readable
-  (`landlock_read_paths`).
+- If the sandbox is on (`[security]`), the files above must stay readable to the VDS thread. The namespace
+  sandbox and the sandboxes of the other platforms (capability mode, unveil, Seatbelt) apply to every thread. Landlock
+  is the exception: the VDS thread starts before it and runs outside it (see the table of threads in
+  [Security](security.md)), so the files do not need to be in `landlock_read_paths`. After a privilege drop the thread
+  runs as the drop user, so the files must be readable by that user.
 
 ## Reference control planes
 

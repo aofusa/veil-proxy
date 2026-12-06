@@ -423,9 +423,11 @@ ktls_fallback_enabled = true
 # HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）の quiche::Config も
 # memfd 経由で無停止差し替えされる（各ワーカーが差分検知時のみ反映。
 # 秘密鍵の平文は全ワーカー適用後にゼロ化）。
-# 注意: Landlock サンドボックス有効時は、リロードスレッドが cert/key ファイルを
-#       再読込するため、証明書ディレクトリを landlock_read_paths に含めるか、
-#       サンドボックスを無効化する必要がある（HTTP/3 も同条件）。
+# Landlock サンドボックス有効時も、証明書と鍵を landlock_read_paths に入れなくてよい
+# （起動時はサンドボックスの前に読み、リロードは Landlock の外のスレッドが読む。HTTP/3 も同じ）。
+# 入れなければワーカーから秘密鍵を読めないままにできる（既定の landlock_read_paths の /etc や、読み取りも許す
+# landlock_write_paths の下に置いた鍵は、ワーカーからも読める）。特権を落とす構成では、リロードは降格先の利用者で
+# 読むので、ファイルがその利用者に読める必要がある。
 # auto_reload = false
 # reload_interval_secs = 60
 

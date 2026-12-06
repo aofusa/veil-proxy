@@ -36,8 +36,12 @@ seccomp・Landlock は多層防御の 1 層で、これ自体で侵害が成立�
 ## 受け入れ条件
 
 - E2E（`tests/e2e_tests/security_audit.rs`）で、起動した veil の `/proc/<pid>/task/*/status` の `Seccomp:` が**全スレッド**で 2 であること。
-  Landlock は `/proc/<pid>/task/*/status` に出ないので、制御プレーンのスレッドから許可外のパスを開いて EACCES になることを確かめる
-  （例: TLS リローダの経路で許可外のファイルを読ませる）。
+  Landlock は `/proc/<pid>/task/*/status` に出ないので、スレッドごとに確かめるには、Landlock だけを有効にした構成で
+  `no_new_privs`（Landlock を掛けたスレッドと、その後に作ったスレッドだけが持つ）を見る。設定・証明書のリロード・VDS・ACME の発行のスレッドは
+  意図して Landlock の外に置くので、これらのスレッドが許可の外のパスを開けることが正しい（2026-12-06 に
+  [B-508](B-508-landlock-cert-dir-note-unverified.md) で直した。以前の文は「制御プレーンのスレッドから許可外のパスを開いて EACCES」と書き、
+  下の修正と食い違っていた）。許可の外のパスを開いて EACCES になるのは、ワーカー側。Landlock を有効にして証明書のリロードが
+  証明書のディレクトリを許可に入れずに動くことは、自己完結型 E2E `b508_landlock_does_not_need_the_certificate_directory` が確かめる。
 - 既存の E2E・`tests/e2e_setup.sh` の seccomp 有効の試験が通ること（F-279 で追加する）。
 
 ## 修正（v0.10.0）
