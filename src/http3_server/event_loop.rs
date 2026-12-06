@@ -12,6 +12,84 @@ use super::*;
 /// 上限クランプにも使う（従来のタイムアウト粒度 100ms から挙動を変えない）。
 pub(super) const H3_DEFAULT_TIMER: Duration = Duration::from_millis(100);
 
+/// HTTP/3 の停止の猶予の共有状態（プロセス全体。B-524）。[`DrainTicket`] だけが触る。
+pub(super) struct DrainState {
+    /// まだ終われないワーカーの数
+    pub(super) busy: std::sync::atomic::AtomicUsize,
+    /// 「全員の接続が無くなった」を誰かが見た印（一度立ったら、次のサーバの起動まで下ろさない）
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl DrainState {
+    pub(super) const fn new() -> Self {
+        Self {
+            busy: std::sync::atomic::AtomicUsize::new(0),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+pub(super) static H3_DRAIN: DrainState = DrainState::new();
+
+/// HTTP/3 のワーカー 1 本の「まだ終われない」の印（B-524）。
+///
+/// UDP の SO_REUSEPORT は受信のたびに振り分け先を決めるので、グループのソケットの数が変わると、続いている接続の
+/// パケットが別のワーカーのソケットへ届く。停止の猶予の間に、接続の無くなったワーカーが先に抜けてソケットを
+/// 閉じると、ほかのワーカーで処理中の接続（クライアントの ACK・要求の本文）がそのワーカーへ届かなくなり、応答の
+/// 途中で止まって猶予の期限で切られていた。ワーカーは自分の接続が無くなっても、全ワーカーの接続が無くなる
+/// （か、猶予の期限が来る）までソケットを持ったまま回り続ける。
+///
+/// 起動したワーカーは「まだ終われない」に数える（停止にまだ気づいていないワーカーを、先に気づいたワーカーが
+/// 待つ）。数を書き換えるのは、停止中に自分の接続の有無が変わったときと、ワーカーが抜けるときだけ（通常の
+/// 運用中は共有の値に触れない）。
+///
+/// 誰かが一度「全員が空になった」を見たら、その後は全ワーカーが次の周回で抜ける（その間に新しい接続が届いても、
+/// その接続は GOAWAY で去るよう言われるだけで、揃って抜ければグループは最後まで欠けない）。
+pub(super) struct DrainTicket<'a> {
+    state: &'a DrainState,
+    busy: bool,
+}
+
+impl<'a> DrainTicket<'a> {
+    /// ワーカーの起動時に 1 回呼ぶ。新しいサーバの実行の始まりなので、前の実行の「済み」の印は下ろす
+    /// （前の実行のワーカーは全員抜けている）。
+    pub(super) fn register(state: &'a DrainState) -> Self {
+        state.busy.fetch_add(1, Ordering::AcqRel);
+        state.done.store(false, Ordering::Release);
+        Self { state, busy: true }
+    }
+
+    /// 停止中の周回ごとに、自分の接続の有無を知らせる。自分にも、ほかのどのワーカーにも接続が無ければ `true`
+    /// （抜けてよい）。一度 `true` になったら、全ワーカーにとって `true` のまま。
+    pub(super) fn report(&mut self, has_connections: bool) -> bool {
+        if self.state.done.load(Ordering::Acquire) {
+            return true;
+        }
+        if has_connections != self.busy {
+            if has_connections {
+                self.state.busy.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.state.busy.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.busy = has_connections;
+        }
+        if !has_connections && self.state.busy.load(Ordering::Acquire) == 0 {
+            self.state.done.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for DrainTicket<'_> {
+    fn drop(&mut self) {
+        // 接続を抱えたまま抜ける（猶予の期限・エラー）ワーカーを、ほかのワーカーが待ち続けないようにする
+        if self.busy {
+            self.state.busy.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// 接続 ID の共有ハンドル（`ConnKey` = `Rc<ConnectionId<'static>>`）。ダーティキュー/
 /// タイマーヒープ/送出対象リストはすべてこの型を使い、`clone()` を `Rc::clone`
 /// （参照カウント +1 のみ）に落として `ConnectionId` 本体のヒープ確保を避ける

@@ -484,6 +484,8 @@ pub async fn run_http3_server_async(
     let mut dirty_queue: VecDeque<ConnKey> = VecDeque::new();
     // F-187: graceful shutdown の期限（SHUTDOWN_FLAG を最初に見たときに決める）。
     let mut shutdown_deadline: Option<Instant> = None;
+    // B-524: 停止の猶予の間、全ワーカーの接続が無くなるまでこのワーカーも抜けない（ソケットを閉じない）
+    let mut drain_ticket = DrainTicket::register(&H3_DRAIN);
     let mut timers: BinaryHeap<Reverse<TimerKey>> = BinaryHeap::new();
     // F-151: バックエンドタスクが per-connection に積む起床キュー（`Http3Handler` 生成時に
     // `ConnWaker` へ `Rc` で共有する）。
@@ -498,6 +500,10 @@ pub async fn run_http3_server_async(
         // 止めて quiche のアイドルタイムアウトを待つだけで、GOAWAY も送っていなかった）。
         // 各接続に GOAWAY を送って新しい要求を断り、処理中の要求が終わった接続から
         // CONNECTION_CLOSE を出す。全接続が閉じるか `graceful_shutdown_timeout_secs` で抜ける。
+        // B-524: 「全接続」は全ワーカーの接続。自分の接続が無くなっても、ほかのワーカーに残っている間はソケットを
+        // 閉じずに回り続ける（先に閉じると SO_REUSEPORT のグループの数が変わり、ほかのワーカーの処理中の接続の
+        // パケットが別のソケットへ届いて、その接続が止まる）。その間に届いた新しい接続は今までどおり受けて、
+        // GOAWAY の後に閉じる。
         if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             let now = Instant::now();
             let mut conns = connections.borrow_mut();
@@ -510,16 +516,26 @@ pub async fn run_http3_server_async(
                     crate::config::GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed),
                 )
             });
-            if conns.is_empty() {
-                info!("[HTTP/3] All connections drained");
+            if drain_ticket.report(!conns.is_empty()) {
+                if conns.is_empty() {
+                    info!("[HTTP/3] All connections drained");
+                } else {
+                    info!(
+                        "[HTTP/3] Leaving with {} connection(s) opened after the drain finished",
+                        conns.len()
+                    );
+                }
                 info!("[HTTP/3] Shutdown complete");
                 break Ok(());
             }
             if now >= deadline {
-                warn!(
-                    "[HTTP/3] Drain timeout, {} connections still active",
-                    conns.len()
-                );
+                // 自分の接続は無く、ほかのワーカーを待っていただけなら警告にしない
+                if !conns.is_empty() {
+                    warn!(
+                        "[HTTP/3] Drain timeout, {} connections still active",
+                        conns.len()
+                    );
+                }
                 info!("[HTTP/3] Shutdown complete");
                 break Ok(());
             }

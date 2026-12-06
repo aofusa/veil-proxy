@@ -3872,6 +3872,50 @@ mod tests {
         assert!(timer_entry_is_current(second_popped, Some(new_deadline)));
     }
 
+    /// B-524: 停止の猶予の間、ワーカーは全ワーカーの接続が無くなるまで抜けない。
+    #[test]
+    fn drain_ticket_waits_for_every_worker() {
+        let state = DrainState::new();
+        let busy = &state.busy;
+        let mut a = DrainTicket::register(&state);
+        let mut b = DrainTicket::register(&state);
+        let c = DrainTicket::register(&state);
+        // c は停止にまだ気づいていない（起動時から「まだ終われない」に数えられている）
+        assert_eq!(busy.load(Ordering::Acquire), 3);
+
+        // a は接続が無いが、b と c が残っているので抜けない
+        assert!(!a.report(false));
+        assert_eq!(busy.load(Ordering::Acquire), 2);
+        // 同じ報告を繰り返しても数は変わらない
+        assert!(!a.report(false));
+        assert_eq!(busy.load(Ordering::Acquire), 2);
+        // b は接続を抱えている
+        assert!(!b.report(true));
+        assert_eq!(busy.load(Ordering::Acquire), 2);
+
+        // 停止中に a へ新しい接続が来たら数え直し、閉じたらまた外す
+        assert!(!a.report(true));
+        assert_eq!(busy.load(Ordering::Acquire), 3);
+        assert!(!a.report(false));
+        assert_eq!(busy.load(Ordering::Acquire), 2);
+
+        // c が接続を抱えたまま抜ける（猶予の期限・エラー）と、数から外れる
+        drop(c);
+        assert_eq!(busy.load(Ordering::Acquire), 1);
+        // b の接続が無くなれば、b も a も抜けてよい
+        assert!(b.report(false));
+        assert!(a.report(false));
+        // 一度「全員が空」になったら、その後に接続を持ったワーカーも抜ける（グループを揃って最後まで保つ）
+        assert!(a.report(true));
+        drop(a);
+        drop(b);
+        assert_eq!(busy.load(Ordering::Acquire), 0);
+        // 新しいサーバの実行が始まれば、印は下りる
+        let mut d = DrainTicket::register(&state);
+        assert!(!d.report(true));
+        assert_eq!(busy.load(Ordering::Acquire), 1);
+    }
+
     /// F-151: `select` の sleep 時間算出。ヒープ空 → 100ms、先頭が未来 → その差分、
     /// 先頭が過去 → 0、上限 100ms クランプ。
     #[test]

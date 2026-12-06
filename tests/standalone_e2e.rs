@@ -39,6 +39,10 @@ mod accept_burst_tests;
 #[path = "standalone/privilege_tests.rs"]
 mod privilege_tests;
 
+// B-524: HTTP/3 のワーカーの UDP ソケット（SO_REUSEPORT のグループ）の数が変わるとき
+#[path = "standalone/http3_group_tests.rs"]
+mod http3_group_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]
