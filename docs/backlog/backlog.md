@@ -921,6 +921,7 @@
 | B-524 | P2 | 修正済み（2026-11-30、fix/v0120-startup-config。B-523 の調べでコードから見つけ、自己完結型 E2E で確かめた） | [bugs/B-524-http3-graceful-shutdown-closes-reuseport-sockets-early.md](bugs/B-524-http3-graceful-shutdown-closes-reuseport-sockets-early.md) | 停止の猶予の間、接続の無くなった HTTP/3 のワーカーが先に抜けて UDP ソケットを閉じると、SO_REUSEPORT のグループの数が変わり、ほかのワーカーで処理中の接続のパケットが別のソケットへ届いて、応答が途中で止まる（ワーカー 3 本以上。ワーカー 6・接続 3 の試験で 1 本が止まった）。全ワーカーの接続が無くなるまで、どのワーカーもソケットを閉じない |
 | B-525 | P2 | 修正済み（2026-12-01、fix/v0120-startup-config。自己完結型 E2E の時間切れを調べて見つけ、release ビルドの計測で確かめた） | [bugs/B-525-rng-first-use-on-worker.md](bugs/B-525-rng-first-use-on-worker.md) | 乱数生成器の最初の利用（AWS-LC が CPU のジッタから種を集める。空いた機械で約 150ms、混んだ機械で 1 秒）が、`session_resumption = "off"` では待ち受けを開いた後のワーカーで起き、最初の TLS ハンドシェイクの間ワーカーが止まる（release ビルドで最初のハンドシェイク 147〜151ms、2 回目から 4〜6ms。HTTP/3 のワーカーは起動の途中で止まる）。起動のスレッドが待ち受けを bind する前に済ませる |
 | B-527 | P2 | 修正済み（2026-12-06、fix/v0120-startup-config。main の定期 nightly の失敗を調べて見つけた） | [bugs/B-527-pin-project-lite-yanked-nightly.md](bugs/B-527-pin-project-lite-yanked-nightly.md) | pin-project-lite 0.2.14〜0.2.18 が 2026-12-02 に yank され、0.2.17 を指す全 `Cargo.lock` で nightly の cargo_audit・cargo_deny が落ちる。全 18 ファイルを 0.2.19 に上げた |
+| B-528 | P1 | 修正済み（2026-12-06、fix/v0120-startup-config。B-527 の確かめの cargo audit で見つけた） | [bugs/B-528-wasmtime-36-0-24-advisories.md](bugs/B-528-wasmtime-36-0-24-advisories.md) | wasmtime 36.0.21 に 2026-12-04 公開の 9 件の勧告（うち Cranelift の誤コンパイル 2 件が critical）。vendoring（`third_party/wasmtime`）と crates.io の wasmtime、本体と `examples/api/*` の 9 つの `Cargo.lock` を 36.0.24 へ上げた |
 
 ---
 

@@ -2,8 +2,23 @@
 
 ## 由来
 
-crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（LTS）をそのままコピー
+crates.io の [`wasmtime` 36.0.24](https://crates.io/crates/wasmtime/36.0.24)（LTS）をそのままコピー
 （36.0.19 までは `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wasmtime-<版>/` から）。
+
+> **2026-12-06: 36.0.21 → 36.0.24（B-528）。** 2026-12-04 公開の 9 件の勧告（RUSTSEC-2026-0633・0634・0637・0638・0639・0640・
+> 0642・0646・0648。0634〈Cranelift の spill slot の番号が 2^24 で折り返す〉と 0637〈Cranelift の飛び先の距離が 2GiB の端で
+> 桁あふれする〉が critical）の修正版。Cranelift の修正は `cranelift-codegen` 0.123.24・`wasmtime-internal-cranelift`・
+> `wasmtime-environ` にあり、`wasmtime` クレート自体の差は 15 ファイル（+341 −59）: `Cargo.toml`（依存の版）・`src/engine.rs`・
+> `src/runtime/func.rs`・`src/runtime/instance.rs`・`src/runtime/vm.rs`・`src/runtime/vm/instance.rs`・
+> `src/runtime/component/func/options.rs`・`src/runtime/component/matching.rs`・`src/runtime/gc/enabled/{anyref,eqref,rooting}.rs` と、
+> 新しい `src/runtime/vm/spectre_guard.rs`・`src/runtime/vm/spectre_guard/imp/{x86_64,aarch64,fallback}.rs`
+> （`memory.copy`・`memory.fill`・`memory.init` の Spectre 対策）。crates.io の `wasmtime-36.0.21.crate`・`wasmtime-36.0.24.crate`
+> （sha256 が crates.io の API の `checksum`・索引の `cksum` と一致することを確かめた。36.0.21 は `Cargo.lock` の値とも一致）を
+> 展開し、取り込む範囲（`Cargo.toml`・`Cargo.toml.orig`・`LICENSE`・`README.md`・`build.rs`・`src/`）の `diff -ruN` を
+> `patch -p1` で当てた。`src/` は全部ずれ無く当たり、`Cargo.toml` の 2 か所（文脈にパッケージ名の行と、消した
+> `wasmtime-cache` の固定を含むもの）だけを手で当てた（版 `36.0.24`・内部のクレートの `=36.0.24` の固定 14 個・`description`）。
+> 上流の 36.0.24 との差は、上流の 36.0.21 との差（変更前のこのディレクトリ）と、版の数字を含む 4 行のほかは同じ
+> （ハンクの位置も同じ）であることを確かめた。下の差分はそのまま残っている。
 
 > **2026-11-18: 36.0.20 → 36.0.21（B-479）。** GHSA-hj27-mpw9-ff4c（low、2026-11-16 公開。WebAssembly から呼ばれて
 > いないホスト関数で `Caller::get_module_export` が panic する）の修正版。veil は `get_module_export` を呼ばないが、同じ LTS の
@@ -37,7 +52,7 @@ crates.io の [`wasmtime` 36.0.21](https://crates.io/crates/wasmtime/36.0.21)（
 > MSRV 1.86 の LTS 36 系を選んだ。veil が使う API（core module・async + fuel yield・
 > epoch 割り込み・プーリングアロケータ・Cranelift / Pulley）は 36 でもそのまま使える。
 > 本体の crates.io 依存（Linux / macOS / Windows / FreeBSD x86_64 / OpenBSD x86_64）も
-> 同じ版に揃えてある（現在 36.0.21）。
+> 同じ版に揃えてある（現在 36.0.24）。
 `Cargo.toml` / `Cargo.toml.orig` / `LICENSE` / `README.md` / `build.rs` / `src/` を取り込み、
 `Cargo.lock` / `.cargo-ok` / `tests/` / `proptest-regressions/` は取り込んでいない
 （veil のワークスペースビルドには不要で、`tests/` は crates.io 公開物とは無関係の
