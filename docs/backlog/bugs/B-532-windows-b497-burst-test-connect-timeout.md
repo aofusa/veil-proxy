@@ -65,7 +65,8 @@
     3 件（`f217_toml_mtls_server_client_auth_and_upstream_client_cert`・`matrix_tests::feature_protocol_matrix`・
     `parity_tests::b266_f286_f287_static_responses_match_across_protocols`）が `no port is free for both TCP and UDP` で落ち、69 件が通った。
     試験の空きポートの探し方（TCP で空いた番号が UDP でも空いているか 64 回まで試す）が、この機械の UDP の除外範囲
-    （52610〜53209 の 600 番。TCP には無い）に当たると抜けられない（環境と試験の補助関数。修正とは関係しない）。続けて 2 回回すと
+    （52610〜53209 の 600 番。TCP には無い）に当たると抜けられない（環境と試験の補助関数。修正とは関係しない。[B-537](B-537-standalone-free-port-udp-excluded-range.md)
+    で直した）。続けて 2 回回すと
     72 件が通り、落ちる 0 件。3 件だけを回しても通る。`--skip vds` は名前に `vds` を含む 6 件を外す（protoc が要る VDS の 5 件を含む）。
 - Linux（WSL2 の clone、72e53b96 に同じ修正）: `cargo test --test standalone_e2e --features full -- accept_burst` と `--features full,epoll` が通る（`connect_local` は unix では変えていない）。
 
@@ -73,7 +74,8 @@
 
 - `getsockopt(SO_ERROR)` が止まる仕組み（Winsock の内部）は調べていない。
 - 同じ呼び出しが、データプレーンの外の `upstream::tcp_connect_timeout`（ヘルスチェック等の専用スレッド。NetBSD のため）・`ctrl_http`
-  （VDS・ACME の専用スレッド）・ライブラリ用の tokio 互換層（`src/tokio/net/sys_windows.rs` の `sock_err`）にもある。変えていない。
+  （VDS・ACME の専用スレッド）・ライブラリ用の tokio 互換層（`src/tokio/net/sys_windows.rs` の `sock_err`）にもある。前の 2 つは
+  変えていない。tokio 互換層の `TcpStream::connect` は [B-536](B-536-windows-tokio-compat-connect-so-error-stall.md) で直した。
 
 ## 関連
 

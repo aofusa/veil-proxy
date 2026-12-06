@@ -508,6 +508,13 @@ impl TcpStream {
         r?;
         // tokio と同じく、すぐ繋がっても一度ランタイムの準備待ちを通して SO_ERROR を見る
         poll_fn(|cx| s.io.poll_write_ready(cx)).await?;
+        // B-536: Windows は書き込み可能だけが返ったら接続できている（失敗は POLLERR・POLLHUP で返る）ので、SO_ERROR を
+        // 読まずに返す。非ブロッキングの接続の直後の getsockopt(SO_ERROR) はスケジューラの刻み（約 15 ms）止まることがある
+        // （reactor の `Connect` と同じ。B-535）。失敗が示されたときは下で読む
+        #[cfg(windows)]
+        if sys::connected(s.io.raw()) {
+            return Ok(s);
+        }
         if let Some(e) = sock_err(s.io.raw())? {
             return Err(e);
         }
@@ -1721,5 +1728,31 @@ pub mod windows {
         }
         no_io!(NamedPipeClient);
         no_io!(NamedPipeServer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokio::runtime::Builder;
+
+    // B-536: 接続できたら stream を、拒否されたら ConnectionRefused を返す（Windows は前者で SO_ERROR を読まず、
+    // 後者で読む）
+    #[test]
+    fn connect_returns_the_stream_or_the_refusal() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let any = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = TcpListener::bind(any).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let s = TcpStream::connect(addr).await.unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            assert_eq!(s.peer_addr().unwrap(), addr);
+            assert_eq!(peer.peer_addr().unwrap(), s.local_addr().unwrap());
+            // 受け手だけ閉じる（繋いだ 2 本は最後まで持ち、この番号が他の試験の bind に渡らないようにする）
+            drop(listener);
+            let e = TcpStream::connect(addr).await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        });
     }
 }

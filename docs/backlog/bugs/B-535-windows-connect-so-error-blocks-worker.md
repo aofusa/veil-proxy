@@ -43,7 +43,8 @@
 ## 残り
 
 - 失敗の知らせ方（`POLLERR`・`POLLHUP`）は aofish（Windows 10.0.26300）でだけ確かめた。
-- データプレーンの外の同じ呼び出し（`upstream::tcp_connect_timeout`・`ctrl_http`・tokio 互換層の `sock_err`）は変えていない（B-532）。
+- データプレーンの外の同じ呼び出し（`upstream::tcp_connect_timeout`・`ctrl_http`）は変えていない（B-532）。ライブラリ用の tokio 互換層の
+  `TcpStream::connect` の同じ止まりは [B-536](B-536-windows-tokio-compat-connect-so-error-stall.md) で直した（利用者が呼ぶ `take_error` は変えていない）。
 - 上流の接続の時間を Windows で計測（`tools/perf`）したことはまだ無い。
 
 ## 関連

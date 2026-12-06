@@ -14,10 +14,10 @@ use std::net::SocketAddr;
 use std::os::windows::io::{AsRawSocket, FromRawSocket, IntoRawSocket, OwnedSocket, RawSocket};
 use windows_sys::Win32::Networking::WinSock::{
     self as ws, AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
-    IPV6_TCLASS, IP_TOS, LINGER, MSG_PEEK, POLLERR, POLLHUP, POLLRDNORM, SOCKADDR, SOCKADDR_IN,
-    SOCKADDR_IN6, SOCKADDR_STORAGE, SOCKET_ERROR, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
-    SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, TCP_NODELAY, WSABUF, WSAEINPROGRESS, WSAEMSGSIZE,
-    WSAPOLLFD,
+    IPV6_TCLASS, IP_TOS, LINGER, MSG_PEEK, POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SOCKADDR,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_STORAGE, SOCKET_ERROR, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE,
+    SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, TCP_NODELAY, WSABUF, WSAEINPROGRESS,
+    WSAEMSGSIZE, WSAPOLLFD,
 };
 
 /// An owned socket.
@@ -186,8 +186,8 @@ fn from_storage(ss: &SOCKADDR_STORAGE) -> io::Result<SocketAddr> {
     }
 }
 
-/// Starts a non-blocking connect (`Ok` while in progress; check the result with `sock_err` once it is writable).
-/// WSAPoll can report a failed connect as `POLLHUP|POLLERR`, so `SO_ERROR` is always read.
+/// Starts a non-blocking connect (`Ok` while in progress). Once it is writable, check the result with `connected`,
+/// and read `SO_ERROR` with `sock_err` only when that returns `false` (WSAPoll reports a failed connect as `POLLHUP|POLLERR`).
 pub(crate) fn connect(fd: Raw, addr: &SocketAddr) -> io::Result<()> {
     let (ss, len) = to_storage(addr);
     let r = unsafe { ws::connect(sock(fd), &ss as *const _ as *const SOCKADDR, len) };
@@ -286,6 +286,21 @@ pub(crate) fn setopt(fd: Raw, opt: Opt, v: i32) -> io::Result<()> {
         )
     })
     .map(drop)
+}
+
+// B-536: reactor の `Connect`（B-535）と同じ判定。getsockopt(SO_ERROR) は非ブロッキングの接続の直後にスケジューラの
+// 刻み（約 15 ms）止まることがあるので、接続できたときは読まない。
+/// Whether a connect started with `connect` has completed without error: the socket is writable and WSAPoll reports
+/// neither `POLLERR` nor `POLLHUP` (checked without waiting). When this returns `false`, read the result with `sock_err`.
+pub(crate) fn connected(fd: Raw) -> bool {
+    let mut pfd = WSAPOLLFD {
+        fd: sock(fd),
+        events: POLLWRNORM,
+        revents: 0,
+    };
+    // SAFETY: 1 要素の配列を渡し、待たない（タイムアウト 0）
+    let polled = unsafe { ws::WSAPoll(&mut pfd, 1, 0) } > 0;
+    polled && pfd.revents & POLLWRNORM != 0 && pfd.revents & (POLLERR | POLLHUP) == 0
 }
 
 pub(crate) fn sock_err(fd: Raw) -> io::Result<Option<io::Error>> {
