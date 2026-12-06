@@ -237,10 +237,12 @@ pub fn check_security(
     content_length: usize,
     is_chunked: bool,
 ) -> SecurityCheckResult {
-    // IP制限チェック
-    let ip_filter = security.ip_filter();
-    if ip_filter.is_configured() && !ip_filter.is_allowed(client_ip) {
-        return SecurityCheckResult::IpDenied;
+    // IP制限チェック（F-337: 設定のロードで作った IpFilter を読むだけ。一覧の無いルートは分岐だけで抜ける）
+    if security.has_ip_rules() {
+        let ip_filter = security.ip_filter();
+        if ip_filter.is_configured() && !ip_filter.is_allowed(client_ip) {
+            return SecurityCheckResult::IpDenied;
+        }
     }
 
     // 許可メソッドチェック
@@ -417,6 +419,45 @@ mod tests {
             assert!(!d.stalled_tick(false));
         }
         assert!(d.stalled_tick(false));
+    }
+
+    /// F-337: IP 制限（許可だけ・拒否だけ・両方・無し）。一覧の無いルートは IpFilter を作らない
+    #[test]
+    fn check_security_ip_allow_and_deny() {
+        use SecurityCheckResult::{Allowed, IpDenied};
+        let allow_only = SecurityConfig {
+            allowed_ips: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let deny_only = SecurityConfig {
+            denied_ips: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let both = SecurityConfig {
+            allowed_ips: vec!["10.0.0.0/8".into()],
+            denied_ips: vec!["10.0.1.0/24".into()],
+            ..Default::default()
+        };
+        let none = SecurityConfig::default();
+        for (sec, ip, want) in [
+            (&allow_only, "10.1.2.3", Allowed),
+            (&allow_only, "::ffff:10.1.2.3", Allowed),
+            (&allow_only, "11.1.2.3", IpDenied),
+            (&allow_only, "bogus", IpDenied),
+            (&deny_only, "10.1.2.3", IpDenied),
+            (&deny_only, "::ffff:10.1.2.3", IpDenied),
+            (&deny_only, "11.1.2.3", Allowed),
+            (&deny_only, "bogus", Allowed),
+            (&both, "10.0.0.1", Allowed),
+            (&both, "10.0.1.1", IpDenied),
+            (&both, "11.0.0.1", IpDenied),
+            (&none, "10.0.0.1", Allowed),
+            (&none, "bogus", Allowed),
+        ] {
+            assert_eq!(check_security(sec, ip, b"GET", 0, 0, false), want, "{ip}");
+        }
+        assert!(none.ip_filter_resolved.get().is_none());
+        assert!(allow_only.ip_filter_resolved.get().is_some());
     }
 
     /// B-482: ルートの `max_request_header_size` を超えた要求は 431 で、レート制限の枠を使わない

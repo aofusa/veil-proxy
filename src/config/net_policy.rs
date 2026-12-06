@@ -255,28 +255,25 @@ impl IpFilter {
 
     /// IPアドレスが許可されているかチェック
     /// 評価順序: deny → allow（denyが優先）
+    ///
+    /// アドレスとして読めない文字列は、どの範囲にも含まれない（拒否リストには当たらず、許可リストがあれば拒否。
+    /// [`CidrRange::contains`] と同じ）。F-337: 文字列は 1 回だけ読む（以前は範囲ごとに読み直していた）
     pub fn is_allowed(&self, ip: &str) -> bool {
+        match ip.parse::<std::net::IpAddr>() {
+            Ok(addr) => self.is_allowed_addr(addr),
+            Err(_) => self.allowed.is_empty(),
+        }
+    }
+
+    /// [`IpFilter::is_allowed`] の `IpAddr` 版（評価順序は同じ。確保も文字列の解析もしない）
+    pub fn is_allowed_addr(&self, ip: std::net::IpAddr) -> bool {
         // denyリストにマッチしたら拒否
-        for cidr in &self.denied {
-            if cidr.contains(ip) {
-                return false;
-            }
+        if self.denied.iter().any(|cidr| cidr.contains_addr(ip)) {
+            return false;
         }
 
-        // allowリストが空なら許可
-        if self.allowed.is_empty() {
-            return true;
-        }
-
-        // allowリストにマッチしたら許可
-        for cidr in &self.allowed {
-            if cidr.contains(ip) {
-                return true;
-            }
-        }
-
-        // どちらにもマッチしない場合は拒否
-        false
+        // allowリストが空なら許可。allowリストにマッチしたら許可。どちらにもマッチしない場合は拒否
+        self.allowed.is_empty() || self.allowed.iter().any(|cidr| cidr.contains_addr(ip))
     }
 
     /// フィルターが設定されているか（空でないか）
@@ -428,6 +425,10 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub denied_ips: Vec<String>,
 
+    /// `allowed_ips`・`denied_ips` を解析したもの（[`SecurityConfig::ip_filter`]。設定のロードで作る。F-337）
+    #[serde(skip)]
+    pub ip_filter_resolved: std::sync::OnceLock<IpFilter>,
+
     // ====================
     // ヘッダー操作設定
     // ====================
@@ -568,9 +569,24 @@ impl SecurityConfig {
         }
     }
 
-    /// IP制限フィルターを構築
-    pub fn ip_filter(&self) -> IpFilter {
-        IpFilter::from_lists(&self.allowed_ips, &self.denied_ips)
+    /// IP 制限（`allowed_ips`・`denied_ips`）を書いたか（どちらも空なら [`SecurityConfig::ip_filter`] を見ずに済む）
+    #[inline]
+    pub fn has_ip_rules(&self) -> bool {
+        !self.allowed_ips.is_empty() || !self.denied_ips.is_empty()
+    }
+
+    /// IP制限フィルター（`allowed_ips`・`denied_ips` を解析したもの）
+    ///
+    /// F-337: 最初の呼び出しで 1 回だけ作り、以後は同じものを返す（以前は要求ごとに作り直し、IP 制限のあるルートでは
+    /// 一覧の要素ごとに確保と解析をしていた）。設定のロード（`config::loaded::build_backend`）で作っておくので、
+    /// 要求の経路は読むだけ（共有の `Arc` の中の `OnceLock` を最初の要求で作ると、同時に来たワーカーが作り終わるまで
+    /// 待つ）。作るのは [`IpFilter::from_lists`] のまま（B-322 の全部拒否も同じ）。
+    ///
+    /// 不変条件: `allowed_ips`・`denied_ips` は最初に呼んだ後で書き換えない（作った値と食い違う）。リロードは
+    /// `SecurityConfig` ごと作り直し、`clone` は作った値ごと写す。
+    pub fn ip_filter(&self) -> &IpFilter {
+        self.ip_filter_resolved
+            .get_or_init(|| IpFilter::from_lists(&self.allowed_ips, &self.denied_ips))
     }
 
     /// `add_response_headers`・`remove_response_headers` のどちらかがあるか
@@ -675,6 +691,7 @@ impl Default for SecurityConfig {
             max_request_header_size: default_max_header_size(),
             allowed_ips: Vec::new(),
             denied_ips: Vec::new(),
+            ip_filter_resolved: std::sync::OnceLock::new(),
             add_request_headers: HashMap::new(),
             remove_request_headers: Vec::new(),
             forwarded_headers: ForwardedHeadersMode::default(),
@@ -725,6 +742,149 @@ mod tests {
         let r = CidrRange::parse("2001:db8::/32").unwrap();
         assert!(!r.contains("2001:db8:1:2:3:4:5::6:7"));
         assert!(r.contains("2001:db8:1:2:3:4:6:7"));
+    }
+
+    /// 以前の `IpFilter::is_allowed`（範囲ごとにクライアントの IP の文字列を読み直していた）。1 回だけ読む今の形と
+    /// 結果が同じことを確かめる（F-337）
+    fn is_allowed_per_range(f: &IpFilter, ip: &str) -> bool {
+        if f.denied.iter().any(|c| c.contains(ip)) {
+            return false;
+        }
+        f.allowed.is_empty() || f.allowed.iter().any(|c| c.contains(ip))
+    }
+
+    /// 照合に使うクライアントの IP（読めない文字列・空・射影・CIDR の境界を含む）
+    const CLIENT_IPS: &[&str] = &[
+        "10.0.0.0",
+        "10.0.0.1",
+        "10.0.1.5",
+        "10.255.255.255",
+        "11.0.0.0",
+        "9.255.255.255",
+        "0.0.0.0",
+        "255.255.255.255",
+        "127.0.0.1",
+        "172.16.0.1",
+        "172.16.0.2",
+        "192.168.3.4",
+        "192.169.0.1",
+        "::",
+        "::1",
+        "2001:db8::1",
+        "2001:db8::dead",
+        "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:db9::1",
+        "::ffff:10.0.0.1",
+        "::ffff:10.0.1.1",
+        "::ffff:11.0.0.1",
+        "::ffff:192.168.0.1",
+        "::ffff:0:0",
+        "",
+        " 10.0.0.1",
+        "10.0.0.1 ",
+        "bogus",
+        "10.0.0.1/8",
+        "10.0.0.1:443",
+        "1:2:3:4:5:6:7::8:9",
+        "fe80::1%eth0",
+    ];
+
+    /// 試す一覧の組（許可・拒否）。B-322 の全部拒否・`/0`・`/32`・`/128`・射影の範囲・前後の空白を含む
+    fn list_cases() -> Vec<(Vec<String>, Vec<String>)> {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        vec![
+            (v(&[]), v(&[])),
+            (v(&["10.0.0.0/8"]), v(&[])),
+            (v(&[]), v(&["10.0.0.0/8"])),
+            (
+                v(&["10.0.0.0/8", "2001:db8::/32"]),
+                v(&["10.0.1.0/24", "2001:db8::dead"]),
+            ),
+            (v(&["::ffff:192.168.0.0/112", " 172.16.0.1 "]), v(&[])),
+            (v(&["0.0.0.0/0"]), v(&["::/0"])),
+            (v(&["::/0"]), v(&["0.0.0.0/0"])),
+            (v(&["10.0.0.1/32", "::1/128"]), v(&[])),
+            (v(&["10.0.0.0/33", "bogus"]), v(&[])),
+            (v(&["bogus"]), v(&["10.0.0.0/8"])),
+            (v(&[]), v(&["bogus", "::ffff:10.0.0.0/104"])),
+        ]
+    }
+
+    /// F-337: 1 回だけ読む `is_allowed`・`is_allowed_addr` は、範囲ごとに読み直していた以前の形と同じ結果を返す
+    #[test]
+    fn single_parse_matches_per_range_parse() {
+        for (allowed, denied) in list_cases() {
+            let f = IpFilter::from_lists(&allowed, &denied);
+            for ip in CLIENT_IPS {
+                let want = is_allowed_per_range(&f, ip);
+                assert_eq!(f.is_allowed(ip), want, "{allowed:?} {denied:?} {ip:?}");
+                if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+                    assert_eq!(
+                        f.is_allowed_addr(addr),
+                        want,
+                        "{allowed:?} {denied:?} {ip:?}"
+                    );
+                }
+            }
+        }
+        // 読めない文字列は、許可リストが無ければ許可・あれば拒否（拒否リストには当たらない）
+        let deny_only = IpFilter::from_lists(&[], &["0.0.0.0/0".to_string()]);
+        assert!(deny_only.is_allowed("bogus"));
+        assert!(!deny_only.is_allowed("10.0.0.1"));
+        let allow_only = IpFilter::from_lists(&["0.0.0.0/0".to_string()], &[]);
+        assert!(!allow_only.is_allowed("bogus"));
+        assert!(!allow_only.is_allowed(""));
+        // CIDR の境界と射影
+        let f = IpFilter::from_lists(&["10.0.0.0/8".to_string()], &["10.0.1.0/24".to_string()]);
+        assert!(f.is_allowed("10.255.255.255"));
+        assert!(!f.is_allowed("11.0.0.0"));
+        assert!(!f.is_allowed("10.0.1.255"));
+        assert!(f.is_allowed("::ffff:10.0.2.1"));
+        assert!(!f.is_allowed("::ffff:10.0.1.1"));
+    }
+
+    /// F-337: `ip_filter()` は最初の呼び出しで 1 回だけ作り、以後は同じものを返す。結果は `from_lists` と同じで、
+    /// `clone` は作った値ごと写る。一覧の無い設定は IP 制限を持たない
+    #[test]
+    fn ip_filter_is_resolved_once() {
+        for (allowed, denied) in list_cases() {
+            let sec = SecurityConfig {
+                allowed_ips: allowed.clone(),
+                denied_ips: denied.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                sec.has_ip_rules(),
+                !allowed.is_empty() || !denied.is_empty()
+            );
+            assert!(sec.ip_filter_resolved.get().is_none());
+            let unresolved_copy = sec.clone();
+            let first = sec.ip_filter();
+            assert!(std::ptr::eq(first, sec.ip_filter()));
+            let fresh = IpFilter::from_lists(&allowed, &denied);
+            assert_eq!(first.is_configured(), fresh.is_configured());
+            let copy = sec.clone();
+            assert!(copy.ip_filter_resolved.get().is_some());
+            assert!(unresolved_copy.ip_filter_resolved.get().is_none());
+            for ip in CLIENT_IPS {
+                let want = fresh.is_allowed(ip);
+                assert_eq!(first.is_allowed(ip), want, "{allowed:?} {denied:?} {ip:?}");
+                assert_eq!(copy.ip_filter().is_allowed(ip), want, "{ip:?}");
+                assert_eq!(unresolved_copy.ip_filter().is_allowed(ip), want, "{ip:?}");
+            }
+        }
+        // B-322: 許可リストが 1 つも読めなければ全部拒否（作り置いても同じ）
+        let bad = SecurityConfig {
+            allowed_ips: vec!["10.0.0.0/33".to_string(), "bogus".to_string()],
+            ..Default::default()
+        };
+        assert!(bad.ip_filter().is_configured());
+        for ip in ["10.0.0.1", "1.2.3.4", "::1", "::ffff:10.0.0.1"] {
+            assert!(!bad.ip_filter().is_allowed(ip), "{ip}");
+        }
+        let none = SecurityConfig::default();
+        assert!(!none.has_ip_rules());
+        assert!(!none.ip_filter().is_configured());
     }
 
     #[test]

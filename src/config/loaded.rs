@@ -1902,6 +1902,12 @@ pub(super) fn build_backend(
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
     ktls: bool,
 ) -> io::Result<Backend> {
+    // F-337: IP 制限の IpFilter をここで作る（要求の経路は読むだけにする。全ワーカーが共有する設定の `OnceLock` を
+    // 最初の要求で作ると、同時に来たワーカーが待つ）。ルートの設定そのものに作るので、下の写し（File の分岐の写し・
+    // トラフィック制御〈`route_traffic::resolve`〉の写し・CORS の写しを含む）は作った値ごと写る
+    if let Some(sec) = &route.security {
+        sec.ip_filter();
+    }
     // Routeレベルの設定を取得（route直下の設定のみを使用）
     let security = route.security.clone().unwrap_or_default();
     let compression = route.compression.clone().unwrap_or_default();
@@ -2843,5 +2849,55 @@ mod b383_wasm_section_tests {
         let mut pulley = start.clone();
         pulley.interpreter = true;
         assert!(compiled_wasm_engine(Some(&current), Some(&pulley)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod f337_ip_filter_tests {
+    use super::*;
+
+    /// F-337: 読み込みの組み立て（`build_backend` → `route_traffic::resolve`。`resolve_routes` と同じ順）で IP 制限の
+    /// IpFilter を作り終え、Backend・トラフィック制御の応答（フォルトの中断）・File の分岐の写しはどれも作った値を
+    /// 持つ（要求の経路で作らない）
+    #[test]
+    fn ip_filter_is_resolved_when_routes_are_built() {
+        let groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().to_string_lossy().replace('\\', "/");
+        for action in [
+            "type = \"Proxy\"\nurl = \"http://127.0.0.1:1/\"".to_string(),
+            "type = \"Respond\"\nstatus = 200\nbody = \"x\"".to_string(),
+            "type = \"Redirect\"\nredirect_url = \"https://example.com/\"\nredirect_status = 301"
+                .to_string(),
+            format!("type = \"File\"\npath = {www:?}\nmode = \"sendfile\""),
+        ] {
+            let mut route: Route = toml::from_str(&format!(
+                "[conditions]\npath = \"/*\"\n[action]\n{action}\n\
+                 [security]\nallowed_ips = [\"10.0.0.0/8\"]\ndenied_ips = [\"10.0.1.0/24\"]\n\
+                 [traffic.fault]\nabort_status = 503\nabort_percent = 100.0\n"
+            ))
+            .unwrap();
+            let backend = build_backend(&route, &groups, false).unwrap();
+            let sec = backend.security();
+            assert!(sec.ip_filter_resolved.get().is_some(), "{action}");
+            assert!(sec.ip_filter().is_allowed("10.0.0.1"), "{action}");
+            assert!(!sec.ip_filter().is_allowed("10.0.1.1"), "{action}");
+            route.resolved_backend = Some(backend);
+            let policy =
+                crate::route_traffic::resolve(&route, &groups, |r, g| build_backend(r, g, false))
+                    .unwrap()
+                    .expect("the route has a traffic policy");
+            let abort = policy
+                .select(b"GET", &[], true)
+                .expect("the fault aborts every request");
+            assert!(
+                abort.security().ip_filter_resolved.get().is_some(),
+                "{action}"
+            );
+            assert!(
+                !abort.security().ip_filter().is_allowed("11.0.0.1"),
+                "{action}"
+            );
+        }
     }
 }
