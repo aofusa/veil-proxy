@@ -112,15 +112,24 @@ aofish（WSL2、16 CPU）で、`f314_http3_session_resumption_across_workers` �
 - `cargo clippy --all-targets --features full -- -D warnings`・`--features full,epoll`、`cargo check --no-default-features`
   （`http3_server` は `http3` の feature が無いとコンパイルされないので、この変更は対象に入らない）、`cargo fmt --all -- --check`。
 
+2026-12-06、コミットした版（72e53b96。main のコミットと同じ内容）を、問題の起きる aofish（WSL2、16 CPU。壁時計が約 32 秒ごとに
+約 1 秒戻る）で繰り返した。
+
+- `cargo test --lib --features full -- http3_server::tests::test_b526 --test-threads=8` を 30 回: 30 回とも通った（落ちる 0 回）。
+- `cargo test --test standalone_e2e --features full -- f314_http3_session_resumption_across_workers` を 80 回続けて: 80 回とも通った
+  （落ちる 0 回。349 秒。壁時計が戻ったのは約 10 回）。直す前は同じ試験が約 7%（40 回中 3 回・30 回中 2 回）落ちた。
+- Windows（10.0.26300。BoringSSL の経路、`libc::timeval` は c_long・c_long）: `cargo test --lib --no-default-features --features full-windows`
+  で `test_b526_*` の 3 件が通った（lib の試験は全部で 1334 件が通った）。macOS（arm64）と Windows のビルドは bindings の workflow も通った。
+- 「確かめたこと」の表（直した後）は試しの clone の、時計を quiche の中に置いた版（起動時の壁時計＋単調な経過）で取った。コミットした版
+  （時計の関数を veil から渡し、戻らない壁時計）の結果は、この節の上の 3 項目。
+
 ## 残り
 
-- Linux 以外のビルド（BoringSSL の経路。同じ関数・同じ判定がある）と、Windows の `libc::timeval` の並びは確かめていない。
+- Linux 以外: Windows はコンパイルでき、3 件の単体試験が通った。macOS は bindings の workflow でコンパイルできただけで、単体試験は
+  回していない。BSD はビルドも試験もしていない。
 - 壁時計が大きく戻ったとき（60 秒を超える戻り）は、追い付くまで時計が止まり、その間に出したチケット・またいだチケットの年齢を
   サーバは短く数えるので、0-RTT は年齢の検査で断られ得る（再開はできる。ライブラリの既定の壁時計では、その間のチケットは再開も
   できなかった）。
-- 調べの表（直した後）は試しの clone の、時計を quiche の中に置いた版（時計は起動時の壁時計＋単調な経過）で取った。コミットした
-  版は時計の関数を veil から渡し、時計も戻らない壁時計に変えた（どちらも「未来のチケット」を作らない）。コミットした版を
-  aofish（WSL2）で繰り返す確かめはまだ。
 - `test_f280_zero_rtt_request_waits_for_handshake`（quiche 同士の単体試験。セッションの時計を入れない設定）も理屈の上では同じ理由で
   落ち得るが、窓がミリ秒なので見込みは低い。
 
