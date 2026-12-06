@@ -516,12 +516,17 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
     let spawned = std::thread::Builder::new()
         .name("veil-wasm-epoch".into())
         .spawn(move || {
-            let advance = || match weak.upgrade() {
-                Some(engine) => {
-                    engine.increment_epoch();
-                    true
+            let advance = || {
+                // B-514: ファイルを使わないスレッドなので、サンドボックスができたら自分にも Landlock を掛ける
+                // （設定の読み込みで、サンドボックスより前に作られる。掛けた後はスレッドローカルの印を見るだけ）
+                crate::security::landlock_restrict_current_thread();
+                match weak.upgrade() {
+                    Some(engine) => {
+                        engine.increment_epoch();
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
             };
             match metering {
                 Metering::Fuel => loop {

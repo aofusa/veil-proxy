@@ -857,7 +857,7 @@ watch = false
 #   # "/var/cache/veil",
 #   # "/var/tmp/veil",
 #   
-#   # プロキシ機能の名前解決に必要（ファイル配信のみであれば不要）
+#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ。ファイル配信のみであれば不要）
 #   "/etc/veil",
 #   "/etc/resolv.conf",
 #   "/etc/hosts",
@@ -1087,7 +1087,7 @@ watch = false
 #   # ファイル配信ディレクトリ（プロキシ機能のみであれば不要）
 #   "/var/www:/var/www",
 # 
-#   # プロキシ機能の名前解決に必要（ファイル配信のみであれば不要）
+#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ。ファイル配信のみであれば不要）
 #   "/etc/veil:/etc/veil",
 #   "/etc/resolv.conf:/etc/resolv.conf",
 #   "/etc/hosts:/etc/hosts",

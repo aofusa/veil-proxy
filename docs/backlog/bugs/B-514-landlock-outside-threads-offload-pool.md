@@ -1,7 +1,7 @@
 # B-514: 要求の仕事をする offload のプールと、インターネットからの要求を受ける ACME の HTTP-01 のスレッドが、Landlock の外で動くことがある
 
-**状態: 未着手（2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で見つけ、批評とコードで確かめた。veil を
-動かしての確かめはまだ）**
+**状態: 修正済み（2026-12-01、fix/v0120-startup-config。2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ
+〈2026-11-29〉で見つけ、批評とコードで確かめた）**
 
 ## 事象
 
@@ -52,6 +52,38 @@
 - `security.md`（英日）の「どのスレッドに掛かるか」に、外のスレッドを全部書く。
 - 試験: Landlock の掛かり方を確かめる試験は `tests/` に無い（B-219 の試験は seccomp だけ）。自己完結型 E2E で、gRPC の VDS（試験の参照サーバ）を
   ホスト名で指し、Landlock を有効にして、許可の外のファイルを静的配信のルートで開けないこと（offload の経路を通す設定で）を確かめる。
+
+## 対応（2026-12-01）
+
+- offload の FS のプール（`veil-fs-offload`）: プールの各スレッドが、ジョブの前に `security::landlock_restrict_current_thread()` を呼ぶ
+  （`OffloadPool::spawn` の `sandboxed`）。ruleset ができるまでは何もせず、掛けた後はスレッドローカルの印を見るだけ。誰がプールを
+  作っても（Landlock の外の `veil-vds` が先に作っても）、サンドボックスの後のジョブは Landlock の中で実行される。Landlock の中の
+  スレッドが作ったプールでは同じ ruleset が 2 層になるが、許可は変わらない。ハンドラのプール（`veil-handler`。アプリケーションの
+  コード）は対象にしない。
+  - 名前解決（上流のホスト名・ホスト名で書いた VDS のサーバ）は、このプールで行うので Landlock の中になる。既定の
+    `landlock_read_paths` は `/etc` を含むので通る。パスを絞っていて VDS だけがホスト名を使う構成は、`/etc/resolv.conf`・
+    `/etc/hosts`・`/etc/nsswitch.conf` を足す必要がある（今までは、プールが Landlock の外にできていれば通っていた。挙動の変更として
+    リリースノートに書く）。
+- ACME の HTTP-01 の応答: 待ち受けの bind（起動の準備。1024 未満のポートのため降格の前）と、応答の開始（`acme::serve_challenges`）を
+  分けた。応答のスレッド（`veil-acme-http01`・接続ごとの `veil-acme-conn`）は、サンドボックスを掛けた後に起動のスレッドが作るので、
+  Landlock を継ぐ。それまでに届いた接続はカーネルの待ち行列で待つ（発行のスレッドは降格の後・サンドボックスの前に起こすが、検証の
+  要求が先に届いても、数ミリ秒後に応答が始まる）。
+- Proxy-Wasm のエポックのスレッド（`veil-wasm-epoch`。設定の読み込み・リロードで作られる）: エポックを進めるたびに
+  `landlock_restrict_current_thread()` を呼ぶ。
+- 専用の狭い ruleset をリロード・ACME の発行のスレッドに掛ける案は、ここでは入れていない（別のチケットにする）。
+- 文書: `docs/guide/security.md`（英日）の「サンドボックスが掛かるスレッド」を表にし、中のスレッド・外のスレッド（ログ・シグナル・
+  設定と証明書のリロード・VDS・ACME の発行・キャッシュの掃除・アクセスログの書き出し・OpenTelemetry の送信）を全部書いた。名前解決に
+  要るファイルも書いた。`examples/config.toml` の注記、`AGENTS.md` の規則。
+- 試験:
+  - 単体（子プロセス）: `security::landlock_b514_tests::fs_offload_pool_created_before_the_sandbox_is_restricted`（プールを先に作り、
+    その後で Landlock を掛ける。プールのジョブ 64 個が、許可の外のファイルを EACCES で読めず、許可の中は読める）。
+    2026-12-05 の否定の確認: プールの側のフラグを切ると、試験は `FAILED: job 63 read a file outside the allowed paths: Ok(())` のような行を出して失敗する。
+  - 単体: `acme::challenge::tests::bound_listener_answers_only_after_serve`（bind しただけでは応答せず、serve の後に応答する）。
+  - 自己完結型 E2E（seccomp を切って Landlock だけを有効にした構成。この構成では、Landlock を掛けたスレッドと、その後に作られた
+    スレッドだけが no_new_privs を持つので、`/proc/<pid>/task/*/status` でスレッドごとに見分けられる）:
+    `privilege_tests::b514_acme_http01_responder_starts_inside_the_sandbox`（`veil-acme-http01` は no_new_privs が 1、発行の
+    `veil-acme` は 0）、`b514_wasm_epoch_thread_restricts_itself`（`veil-wasm-epoch` が 1 になる）。
+  - gRPC の VDS をホスト名で指す構成の E2E（プールが実際に Landlock の外にできる経路）は入れていない（単体の試験が同じ状態を作る）。
 
 ## 関連
 

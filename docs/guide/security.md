@@ -110,13 +110,24 @@ otherwise (see [Proxy-Wasm](wasm.md#failure-handling)). `log` keeps the running 
 reload that has to compile them through with a warning.
 
 **Which threads are sandboxed.** veil installs the seccomp filter with `SECCOMP_FILTER_FLAG_TSYNC`, so it applies to
-every thread of the process, including the control-plane threads started before it (logging, configuration and
-certificate reload, VDS, ACME, health checks, cache cleanup, Proxy-Wasm tick and gRPC). Landlock has no such flag and
-applies to the thread that installs it and to threads created afterwards: the main thread, the workers and the static
-file watcher. Of the threads started earlier, the health check, Proxy-Wasm tick and Proxy-Wasm gRPC threads restrict
-themselves with the same ruleset; the configuration reload, certificate reload, VDS and ACME threads stay outside
-Landlock (they read the configuration, certificates and Proxy-Wasm modules, and ACME writes certificates) and are
-covered by seccomp only.
+every thread of the process, including the control-plane threads started before it. Landlock has no such flag and
+applies to the thread that installs it and to the threads that thread creates afterwards.
+
+| Threads | Landlock |
+|---------|----------|
+| Main thread, workers (HTTP, HTTP/3, `[[l4]]`), static file watcher, connection concentration controller | Inside: created by the main thread after the sandbox |
+| ACME HTTP-01 challenge responder | Inside: the listener is bound at startup, the threads that read requests are created after the sandbox |
+| File offload pool (the workers' blocking file operations and name resolution) | Inside: each pool thread applies the ruleset to itself before a job, whichever thread created the pool |
+| Health checks, Proxy-Wasm tick, Proxy-Wasm gRPC and Proxy-Wasm epoch threads | Inside: started earlier, they apply the ruleset to themselves once it exists |
+| Logging, signal handling, configuration reload, certificate reload, VDS, ACME issuance, cache cleanup, access log writer, OpenTelemetry exporter | Outside: covered by seccomp only |
+
+The threads outside Landlock read or write files that the ruleset is not meant to cover: the configuration,
+certificates and Proxy-Wasm modules (reload, VDS), certificates and the ACME account (ACME issuance) and log files.
+None of them accepts client connections or parses requests.
+
+Name resolution (upstream host names, and the VDS server when it is given by host name) runs on the file offload pool,
+so it needs `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be readable under Landlock. `/etc` is in the
+default `landlock_read_paths`; keep it, or list those files, when you narrow the paths.
 
 **Recommended Deployment Procedure:**
 

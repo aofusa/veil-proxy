@@ -76,13 +76,31 @@ pub(crate) fn respond(request: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `listen` で応答を始める（bind は呼び出し元のスレッドで行うので、特権降格の前に呼ぶこと）。
-// 理由付き allow: ACME チャレンジ専用スレッドのブロッキングなソケット I/O（データプレーン外）。
-#[allow(clippy::disallowed_methods)]
-pub fn start(listen: &str) -> Result<(), String> {
+/// bind 済みで、まだ応答を始めていないリスナー（[`bind`] が置き、[`serve`] が取り出す）。
+static LISTENER: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
+
+/// `listen` を bind する（1024 未満のポートを開けるよう、特権降格の前に呼ぶ）。応答は [`serve`] を呼ぶまで始めない
+/// （それまでに届いた接続はカーネルの待ち行列で待つ）。
+pub fn bind(listen: &str) -> Result<(), String> {
     let listener = std::net::TcpListener::bind(listen)
         .map_err(|e| format!("ACME challenge listener bind {}: {}", listen, e))?;
     info!("[ACME] HTTP-01 challenge listener on {}", listen);
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    Ok(())
+}
+
+/// [`bind`] したリスナーで応答を始める（bind していなければ何もしない）。
+///
+/// B-514: インターネットからの要求を読んで解析するスレッドなので、サンドボックス（Landlock・seccomp）を掛けた後に、
+/// 掛けたスレッドから呼ぶ。Landlock は、掛けたスレッドがその後に作るスレッドにしか継がれない。以前は bind と一緒に
+/// 特権降格・サンドボックスの前にスレッドを作っていたので、受理のスレッドも接続ごとのスレッドも Landlock の外に
+/// いた。ファイルは使わない（トークンはメモリの表）。
+// 理由付き allow: ACME チャレンジ専用スレッドのブロッキングなソケット I/O（データプレーン外）。
+#[allow(clippy::disallowed_methods)]
+pub fn serve() -> Result<(), String> {
+    let Some(listener) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return Ok(());
+    };
     std::thread::Builder::new()
         .name("veil-acme-http01".into())
         .spawn(move || {
@@ -130,6 +148,51 @@ pub fn start(listen: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // B-514: bind しただけでは応答せず（接続はカーネルの待ち行列で待つ）、serve の後に応答する
+    // 理由付き allow: 試験のブロッキングなソケット I/O
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn bound_listener_answers_only_after_serve() {
+        bind("127.0.0.1:0").unwrap();
+        let addr = LISTENER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("bind keeps the listener until serve")
+            .local_addr()
+            .unwrap();
+        publish("tok-b514", "tok-b514.thumb");
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(
+            b"GET /.well-known/acme-challenge/tok-b514 HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        )
+        .unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let early = c.read(&mut buf);
+        assert!(
+            matches!(&early, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "nothing may answer before serve(): {early:?}"
+        );
+
+        serve().unwrap();
+        assert!(LISTENER.lock().unwrap().is_none());
+        // 2 回目は何もしない
+        serve().unwrap();
+        // 受理のスレッドは停止の印が立っていると抜ける（同じプロセスのほかの試験が立てることがある）
+        if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+            return;
+        }
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.ends_with("tok-b514.thumb"), "{text}");
+        withdraw("tok-b514");
+    }
 
     #[test]
     fn serves_tokens_and_redirects_others() {

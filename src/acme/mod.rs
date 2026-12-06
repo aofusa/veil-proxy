@@ -178,8 +178,9 @@ pub fn bootstrap(config_path: &Path) -> Result<bool, String> {
             cfg.domains
         );
     }
+    // bind だけを先に行う（1024 未満のポート）。応答は、サンドボックスを掛けた後に `serve_challenges` で始める
     if !cfg.challenge_listen.is_empty() {
-        challenge::start(&cfg.challenge_listen)?;
+        challenge::bind(&cfg.challenge_listen)?;
     }
     let _ = STATE.set(State {
         cfg,
@@ -201,6 +202,17 @@ fn placeholder_certificate(domains: &[String]) -> Result<(String, String), Strin
     let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
     let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// HTTP-01 の応答を始める（`bootstrap` がリスナーを bind していれば）。サンドボックスを掛けた後に、掛けた
+/// スレッドから呼ぶ（B-514。応答のスレッドを Landlock の中に置く）。
+pub fn serve_challenges() {
+    if let Err(e) = challenge::serve() {
+        error!(
+            "[ACME] failed to start the HTTP-01 challenge responder: {}",
+            e
+        );
+    }
 }
 
 /// 発行・更新の専用スレッドを起動する（`bootstrap` が `Ok(true)` のときだけ呼ぶ）。

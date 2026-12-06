@@ -5984,6 +5984,95 @@ mod landlock_b230_tests {
     }
 }
 
+// B-514: offload の FS のプールは、Landlock より前に（Landlock の外のスレッドに）作られていても、ruleset が
+// できた後のジョブを Landlock の中で実行する。Landlock は外せないので、子プロセスの中で確かめる。
+#[cfg(all(test, target_os = "linux"))]
+mod landlock_b514_tests {
+    use super::*;
+
+    const CHILD_ENV: &str = "VEIL_LANDLOCK_B514_CHILD";
+
+    // 理由: 試験の子プロセス（データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn child() -> i32 {
+        let base = std::env::var(CHILD_ENV).unwrap();
+        let allowed = format!("{base}/allowed/f");
+        let other = format!("{base}/other/f");
+        // プールのスレッドでファイルを読む（少し眠って、続けて積んだジョブがプールの全スレッドへ散るようにする）
+        let read_on_pool = |path: &str| -> io::Result<()> {
+            let path = path.to_string();
+            crate::runtime::offload::run_on_fs_pool(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::fs::read(&path).map(|_| ())
+            })
+        };
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+
+        // サンドボックスより前にプールを作る（Landlock の外のスレッドが先に offload を使った場合と同じ）。
+        // ruleset ができる前は、プールのスレッドはどこでも読める
+        crate::runtime::offload::warmup();
+        check(read_on_pool(&allowed).is_ok(), "allowed before the sandbox");
+        check(read_on_pool(&other).is_ok(), "other before the sandbox");
+
+        let config = SecurityConfig {
+            landlock_read_paths: vec![format!("{base}/allowed")],
+            landlock_write_paths: Vec::new(),
+            ..SecurityConfig::default()
+        };
+        if let Err(e) = apply_landlock(&config) {
+            eprintln!("landlock unavailable: {e}");
+            return 0;
+        }
+        // ruleset ができた後は、どのスレッドが拾ったジョブも Landlock の中（スレッドは最大 8 本）
+        for i in 0..64 {
+            let r = read_on_pool(&other);
+            check(
+                matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES)),
+                &format!("job {i} read a file outside the allowed paths: {r:?}"),
+            );
+            check(read_on_pool(&allowed).is_ok(), &format!("job {i} allowed"));
+        }
+        fails
+    }
+
+    #[test]
+    fn fs_offload_pool_created_before_the_sandbox_is_restricted() {
+        if std::env::var(CHILD_ENV).is_ok() {
+            std::process::exit(child());
+        }
+        let base = std::env::temp_dir().join(format!("veil-b514-{}", std::process::id()));
+        for d in ["allowed", "other"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            // 理由: 試験
+            #[allow(clippy::disallowed_methods)]
+            std::fs::write(base.join(d).join("f"), b"x").unwrap();
+        }
+        // 理由: 試験。Landlock を掛ける子プロセスとして自分を起動する
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "security::landlock_b514_tests::fs_offload_pool_created_before_the_sandbox_is_restricted",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &base)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            out.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 // F-282・B-260: マウントの失敗はエラーにし、/dev のノードは元のデバイスのまま
 #[cfg(all(test, target_os = "linux"))]
 mod sandbox_mount_tests {

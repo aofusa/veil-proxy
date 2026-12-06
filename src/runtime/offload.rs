@@ -53,7 +53,14 @@ impl OffloadPool {
 
 impl OffloadPool {
     /// `workers` 本のスレッド（名前 `name`）を持つプールを起動する。
-    fn spawn(name: &str, workers: usize) -> Arc<OffloadPool> {
+    ///
+    /// `sandboxed` のプールのスレッドは、ジョブの前に自分へ Landlock を掛ける（B-514）。Landlock は
+    /// `landlock_restrict_self` を呼んだスレッドと、その後にそのスレッドが作るスレッドにしか掛からない。プールは
+    /// 最初に `offload()` を呼んだスレッドが作るので、それが Landlock の外のスレッド（サンドボックスより前に動き出す
+    /// gRPC の VDS のスレッドの名前解決）だと、ワーカーの静的配信・キャッシュのファイル操作まで Landlock の外で
+    /// 実行されていた。誰が作っても、ruleset ができた後のジョブは Landlock の中で実行する（ruleset ができるまでは
+    /// 何もしない。掛けた後はスレッドローカルの印を見るだけ）。
+    fn spawn(name: &str, workers: usize, sandboxed: bool) -> Arc<OffloadPool> {
         let pool = Arc::new(OffloadPool {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -71,6 +78,9 @@ impl OffloadPool {
                         q.pop_front()
                     };
                     if let Some(job) = job {
+                        if sandboxed {
+                            crate::security::landlock_restrict_current_thread();
+                        }
                         // B-226: 閉包の panic でプールのスレッドを失わない（`offload` の閉包は自分で捕まえるが、
                         // 他の投入口の閉包にも効くようにここでも捕まえる）
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -83,8 +93,9 @@ impl OffloadPool {
 }
 
 // FS の syscall は短時間なので少数のワーカーで十分。最低 2、最大 8。
+// B-514: ワーカーの要求のファイル操作と名前解決を実行するので、Landlock の中で動かす。
 static POOL: Lazy<Arc<OffloadPool>> =
-    Lazy::new(|| OffloadPool::spawn("veil-fs-offload", num_cpus::get().clamp(2, 8)));
+    Lazy::new(|| OffloadPool::spawn("veil-fs-offload", num_cpus::get().clamp(2, 8), true));
 
 /// オフロードワーカープールを事前生成する（スレッド spawn を前倒しする）。
 ///
@@ -94,6 +105,17 @@ static POOL: Lazy<Arc<OffloadPool>> =
 /// 冪等（`Lazy` の初回参照のみが生成を行う）。
 pub fn warmup() {
     Lazy::force(&POOL);
+}
+
+/// テスト専用: FS のプールのスレッドで `f` を実行し、結果を待つ（ドライバの無いスレッドからも呼べる。`offload()` は
+/// ドライバが無いとその場で実行する）。
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_on_fs_pool<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    POOL.submit(Box::new(move || {
+        let _ = tx.send(f());
+    }));
+    rx.recv().expect("the fs pool job must send its result")
 }
 
 thread_local! {
@@ -863,8 +885,10 @@ static HANDLER_POOL_THREADS: std::sync::atomic::AtomicUsize =
 /// API ライブラリのブロッキングなハンドラ（Python・C・`offload = true` の Rust）を実行する専用プール。
 /// FS 用プール（2〜8 本）と分けるのは、重いハンドラで静的配信のオフロードを枯渇させないため。
 #[cfg(feature = "handler-pool")]
+// ハンドラはアプリケーションのコードで、どのファイルを使うかは veil には分からない。自分では Landlock を掛けない
+// （プールを作ったスレッドの Landlock は継ぐ）。
 static HANDLER_POOL: Lazy<Arc<OffloadPool>> =
-    Lazy::new(|| OffloadPool::spawn("veil-handler", handler_pool_threads()));
+    Lazy::new(|| OffloadPool::spawn("veil-handler", handler_pool_threads(), false));
 
 /// ハンドラ用プールのスレッド数を設定する（最初のハンドラ実行より前に呼ぶこと。以後は無効）。
 #[cfg(feature = "handler-pool")]

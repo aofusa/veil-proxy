@@ -1056,6 +1056,13 @@ pub fn run_server(opts: ServerOptions) {
     #[cfg(feature = "cache")]
     crate::cache::watch::release_threads();
 
+    // B-514: ACME の HTTP-01 の応答も、サンドボックスの後に始める（リスナーは起動の準備で bind 済み。インターネット
+    // からの要求を読むスレッドを Landlock の中に置く。それまでに届いた接続はカーネルの待ち行列で待つ）
+    #[cfg(feature = "acme")]
+    if acme_enabled {
+        crate::acme::serve_challenges();
+    }
+
     // FreeBSD: capsicum（F-120 Phase 4）。
     //
     // リスナー fd の rights 制限（`enable_capsicum`）は `server::create_listener`
