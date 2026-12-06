@@ -98,6 +98,10 @@ io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操
 - io_uring の HTTP/3 の受信で、空のソケットに並べて待つ RECVMSG は 1 本だけにする。溜まった分は `MSG_DONTWAIT` の RECVMSG で
   掻き出す（RECVMSG の内部 poll の待ちは排他でないので、並べた全部がデータグラム 1 つごとに起こされ、1 本以外は空振りして積み直す。
   起こす費用はデータグラムを送った側の CPU が払う。F-311）。
+- HTTP/3 のワーカーの UDP ソケット（SO_REUSEPORT のグループ）の数は、接続がある間は変えない。UDP は受信のたびにグループの
+  ソケットの数で振り分け先を決めるので、数が変わると続いている接続のパケットが別のワーカーへ届いて捨てられる。起動では全部
+  bind した後に溜まったデータグラムを読み捨て（`discard_pending_datagrams`。B-523）、停止では全ワーカーの接続が無くなるまで
+  どのワーカーも主ループを抜けない（`DrainTicket`。数を書き換えるのは停止中だけ。B-524）。
 - HTTP/3 のストリーミング経路で本文途中のエラーは fin ではなくストリームリセットにする（切り詰めを成功に見せない。B-86）。
 - HTTP/3 の送信は GSO が既定（`gso_gro_enabled = true`）。ソケット単位の `UDP_SEGMENT` は 0 のままにし、束のセグメント長は
   cmsg で渡す（ソケットに値を置くと cmsg の無い単発の送信まで分割され、経路 MTU の探索が壊れる。B-361）。カーネルが束を
@@ -211,6 +215,9 @@ io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操
   `enable_secure_redirect = false` を付けて使う（既定の `true` は https への 301 だけを返す。F-163/B-80/F-200）。
 - `SO_ATTACH_REUSEPORT_CBPF` は classic BPF。使えるのは ancillary ロードのみ（B-76）。
 - WASM の gRPC 呼び出しは専用スレッドで駆動する（tick スレッドへ戻さない。F-139）。
+- 乱数生成器の最初の利用は、起動のスレッドが待ち受けを bind する前に済ませる（`tls_provider::warm_up_rng`）。AWS-LC は
+  プロセスで最初に乱数を引くときに CPU のジッタから種を集め、空いた機械で約 150ms・混んだ機械で 1 秒掛かる。ワーカーで
+  起きると、その間イベントループが止まる（`session_resumption = "off"` の最初の TLS ハンドシェイクで起きていた。B-525）。
 - キープアライブ待ちの接続は読み取りバッファを持たない（readiness を待ってから借りる）。mimalloc の
   `arena_eager_commit` は `main` 前（`.init_array`）で 0 にする（実行時に設定すると最初のアリーナに効かない。B-101）。
 - 終了シグナルは unix では signal-hook で SIGINT / SIGTERM を受ける（ctrlc は termination feature 無しでは SIGTERM を
@@ -287,6 +294,10 @@ io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操
   それ以外は h2c の不正なプリフェースとして GOAWAY(PROTOCOL_ERROR) で閉じる（トークン + SP だけで決めると h2spec 3.5/2 に 400 を返す。B-503）。
 - seccomp の `ALLOWED_SYSCALLS` に syscall を足すときは番号を `libc::SYS_*` で確かめ、
   `test_allowed_syscalls_match_libc_numbers` にも足す（コメントと番号のずれで x86_64 の prctl が拒否されていた。B-103）。
+- Landlock は、掛けたスレッドと、その後にそのスレッドが作るスレッドにしか掛からない（seccomp は TSYNC で全スレッド）。外からの
+  入力を読むスレッド（ACME の HTTP-01 の応答）は、サンドボックスの後に起動のスレッドが作る。先に作るスレッドのうちファイルを
+  使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の FS のプール（誰が先に作るか決まらない）は、
+  `security::landlock_restrict_current_thread` を自分に掛ける。外に残すスレッドは `docs/guide/security.md` の表に書く（B-219/B-514）。
 - FreeBSD capability mode 下の上流接続は `connect_broker`（サンドボックス外の子プロセス）経由。本体が渡すのは
   起動時に確定した許可リストの **添字だけ**（アドレス・ホスト名・パスの文字列を受け付けるプロトコルにしない）。
   新しい接続経路を足すときは reactor の `connect*` か `connect_broker::connect_std_*` を通す（F-182）。
