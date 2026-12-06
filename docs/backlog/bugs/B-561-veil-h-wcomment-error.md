@@ -1,6 +1,6 @@
 # B-561: `veil.h` のコメントの `application/*+json` が `-Wall -Werror` の C のプログラムのビルドを止める
 
-**状態: 未着手（2026-12-06 起票。[B-517](B-517-library-run-returns-ok-on-startup-failure.md) の作業で `tests/api/library_e2e.sh c` の警告から見つけた）**
+**状態: 修正済み（2026-12-06、fix/v0120-startup-config。2026-12-06 起票。[B-517](B-517-library-run-returns-ok-on-startup-failure.md) の作業で `tests/api/library_e2e.sh c` の警告から見つけた）**
 
 ## 事象
 
@@ -17,6 +17,19 @@
 - コメントの書き方を替える（`application/json` か `+json` で終わる `application/` の型、のように `/*` を書かない）。
 - `tests/api/library_e2e.sh c-kit` の「ヘッダだけを C99 と C++ でコンパイルする」検査（`veil_kit.h` を `-Wall -Wextra -pedantic`）に
   `-Werror` を付けるか、`veil.h` だけの同じ検査を足して、警告の出るヘッダを失敗にする。
+
+## 修正（2026-12-06）
+
+- `veil.h` のコメントから `/*` を消した（`application/*+json` → `an application type with a "+json" suffix`）。
+- `tests/api/library_e2e.sh c-kit` の「ヘッダだけを C99 と C++ でコンパイルする」検査に `-Werror` を付けた（`veil_kit.h` は
+  `veil.h` を取り込むので、両方のヘッダの警告が失敗になる）。
+
+## 確認
+
+- この機械（gcc・g++・clang、Linux）で、ヘッダだけの 1 ファイルを `-std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only`
+  （C）と `-x c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only`（C++）でコンパイルした。直す前は
+  `veil.h:485:56: error: "/*" within comment [-Werror=comment]` で止まり、直した後は通る（C11・C++17 の `-pedantic` と clang も通る）。
+- macOS（Apple clang）・Windows のコンパイラでは、bindings のワークフロー（`library_e2e.sh c-kit` を回す）で確かめる。
 
 ## 関連
 

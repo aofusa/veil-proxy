@@ -1561,13 +1561,14 @@ run_c_kit() { # F-291: C の helpers kit（libveil_kit・examples/api/c-kit）�
     n=$(grep -c '^veil_kit_' "$TMPD/syms-veil") || true
     [ "$n" = 0 ] && ok "libveil has no veil_kit_ symbols" || bad "libveil exports veil_kit_ symbols ($n)"
   fi
-  # ヘッダだけを C99 と C++ でコンパイルする
+  # ヘッダだけを C99 と C++ でコンパイルする。警告も失敗にする（`-Werror` を付ける利用者のプログラムが `#include` だけで
+  # 止まらないように。コメントの中の `/*` が `-Wcomment` に掛かっていた。B-561）
   local INC=(-I"$ROOT/crates/veil-capi/include" -I"$ROOT/crates/veil-capi-helpers/include")
   echo '#include "veil_kit.h"' > "$TMPD/h.c"
-  "${CC:-cc}" -std=c99 -Wall -Wextra -pedantic -fsyntax-only "${INC[@]}" "$TMPD/h.c" 2>"$TMPD/h.err" \
+  "${CC:-cc}" -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only "${INC[@]}" "$TMPD/h.c" 2>"$TMPD/h.err" \
     && ok "veil_kit.h compiles as C99" || bad "veil_kit.h as C99: $(head -3 "$TMPD/h.err")"
   if command -v "${CXX:-c++}" >/dev/null; then
-    "${CXX:-c++}" -x c++ -std=c++11 -Wall -Wextra -fsyntax-only "${INC[@]}" "$TMPD/h.c" 2>"$TMPD/h.err" \
+    "${CXX:-c++}" -x c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only "${INC[@]}" "$TMPD/h.c" 2>"$TMPD/h.err" \
       && ok "veil_kit.h compiles as C++" || bad "veil_kit.h as C++: $(head -3 "$TMPD/h.err")"
   fi
   local CK="$ROOT/examples/api/c-kit"
