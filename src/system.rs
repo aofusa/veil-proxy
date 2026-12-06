@@ -526,6 +526,7 @@ pub(crate) struct PrivilegeIds {
 #[cfg(unix)]
 impl PrivilegeIds {
     /// 降格先の（uid, gid）。降格しない（root でない・降格先の指定が無い）なら `None`
+    #[cfg(feature = "acme")]
     pub(crate) fn drop_target(&self) -> Option<(Option<libc::uid_t>, Option<libc::gid_t>)> {
         if self.user.is_none() && self.group.is_none() {
             return None;

@@ -168,8 +168,15 @@ root・Docker・BSD・Windows・macOS での確かめは下の「対応」の「
 
 残り（確かめ）:
 
-- [ ] root の E2E を実際に走らせる（nightly の `privileged-e2e` か aofish の Docker）
-- [ ] `image-smoke.sh container`・`test-package.sh`（aofish の Docker）
+- [x] root の E2E を実際に走らせる（nightly の `privileged-e2e`）: run 46524869437 で 3 本のうち 2 本が通り、1 本は試験の期待値の
+  誤り（`[server] listen` は `http2_enabled = true` を書かないと ALPN に h2 を出さない・待ち受け以外のソケットの持ち主まで
+  数えていた）。直した版（run 46527522427・46531333712、io_uring・epoll）で 3 本とも通った: 443・80・`[[l4]]` の 53 を root で
+  bind して nobody へ降格し、全プロトコルで応答する／bind の失敗は降格の前に終了コード 1 で止まる／（B-512）全スレッドが同じ
+  新しい名前空間にいる。
+- [x] `image-smoke.sh container`・`test-package.sh`（aofish の Docker、2026-11-30、a4cef160）: full-container のイメージの
+  image-smoke は 14 項目とも ok（足した `container-privileged-ports`〈1024 未満を特権に戻したコンテナ〉で HTTP/1.1・HTTP/2・HTTP/3 が
+  応答する）。そのバイナリで作った deb の test-package（debian:13）は 22 項目とも ok（足した「privileged port: GET / on port 80」
+  「runs as the veil user」を含む）。
 - [ ] BSD の VM（`bsd-security-e2e` の 443 番の段。FreeBSD・OpenBSD・NetBSD）
 - [ ] Windows・macOS の実機（`cargo test` と自己完結型 E2E。起動のスレッドが作ったリスナーをワーカーへ渡す経路）
 - [ ] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）

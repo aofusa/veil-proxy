@@ -76,7 +76,14 @@
 
 残り（確かめ）:
 
-- [ ] nightly の `privileged-e2e` の「ACME with a privilege drop (Pebble)」が通ること
+- [x] nightly の `privileged-e2e` の「ACME with a privilege drop (Pebble)」が通ること: run 46531333712（779dff75、io_uring・epoll）で
+  通った（root で起動して nobody へ降格し、veil が作った証明書のディレクトリと `storage_dir` が nobody の持ち物になり、Pebble から
+  証明書が発行される）。1 つ前の run 46527522427 は、試験の作業ディレクトリがランナーのホーム（0750）の下にあって nobody が辿れずに
+  落ちた（veil は「cannot check …/placeholder: Permission denied」「issuance failed … CA certificate …: Permission denied」と警告して
+  仮の証明書で動き続けた。製品の挙動は正しく、試験の置き場所の誤り。`VEIL_ACME_E2E_TMPDIR=/tmp` で回すようにした）。
+- 単体試験の直し（2026-11-30）: `created_dirs_and_files_are_tracked_and_handed_over` が、コンテナのイメージのビルドの中の
+  `cargo test --lib`（並列）で落ちた（直列の再試行では通る）。控え（`CREATED`。プロセスに 1 つ）を使う試験の間に、ほかの試験が
+  `create_dir`・`write_atomic` を呼ぶと、その分まで控えに入る。ディレクトリ・ファイルを作る試験の全部に同じロックを取らせた。
 - [ ] FreeBSD の VM（www へ降格して ACME の置き場所を作る。任意）
 
 ## 関連

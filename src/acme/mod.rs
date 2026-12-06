@@ -579,6 +579,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn secret_files_are_owner_only() {
+        let _guard = created_lock();
         let dir = std::env::temp_dir().join(format!("veil-acme-b325-{}", std::process::id()));
         create_dir(&dir).unwrap();
         let key = dir.join("key.pem");
@@ -605,6 +606,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn temp_files_are_not_shared_on_windows() {
+        let _guard = created_lock();
         let dir = std::env::temp_dir().join(format!("veil-acme-b462-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         create_dir(&dir).unwrap();
@@ -622,6 +624,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn temp_files_do_not_follow_planted_symlinks() {
+        let _guard = created_lock();
         let dir = std::env::temp_dir().join(format!("veil-acme-b398-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         create_dir(&dir).unwrap();
@@ -662,9 +665,14 @@ mod tests {
 
     // ---- B-513: 降格する構成で、起動の準備が作った物を降格先へ渡す ----
 
-    /// `CREATED`（プロセスに 1 つ）を使う試験を直列にする
-    #[cfg(unix)]
+    /// ディレクトリ・ファイルを作る試験を直列にする。`CREATED`（準備の間に作った物の控え。プロセスに 1 つ）を使う
+    /// 試験の間に、ほかの試験が `create_dir`・`write_atomic` を呼ぶと、その分まで控えに入って数が合わなくなる
+    /// （並列に回すコンテナのビルドの中の単体試験で落ちた）
     static CREATED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn created_lock() -> std::sync::MutexGuard<'static, ()> {
+        CREATED_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[cfg(unix)]
     fn tracked_count() -> Option<usize> {
@@ -681,7 +689,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn created_dirs_and_files_are_tracked_and_handed_over() {
-        let _guard = CREATED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = created_lock();
         let base = std::env::temp_dir().join(format!("veil-acme-b513-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         *CREATED.lock().unwrap() = Some(Vec::new());
@@ -723,7 +731,7 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return; // root は chown できる
         }
-        let _guard = CREATED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = created_lock();
         let base = std::env::temp_dir().join(format!("veil-acme-b513c-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         *CREATED.lock().unwrap() = Some(Vec::new());

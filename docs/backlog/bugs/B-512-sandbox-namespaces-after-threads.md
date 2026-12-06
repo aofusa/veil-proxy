@@ -91,7 +91,9 @@
 
 残り（確かめ）:
 
-- [ ] root の E2E を実際に走らせる（nightly の `privileged-e2e`）
+- [x] root の E2E を実際に走らせる（nightly の `privileged-e2e`）: run 46524869437・46527522427・46531333712（io_uring・epoll）で
+  `privileged_sandbox_namespaces_cover_every_thread` が通った（root で `enable_sandbox = true` と降格を組み合わせ、veil の全スレッドが
+  同じ新しい mount・UTS・IPC の名前空間にいる）。
 - [ ] Windows・macOS・BSD のビルド（Linux だけの分岐の cfg）
 
 ## 関連
