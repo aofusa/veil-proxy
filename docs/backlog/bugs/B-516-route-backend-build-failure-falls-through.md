@@ -1,7 +1,8 @@
 # B-516: ルートのバックエンドを組み立てられない設定（存在しない upstream の名前・ルートに書いた上流の mTLS のファイルの誤り）が `veil -t`・起動・リロードで弾かれず、要求は黙って次のルートへ流れ、要求ごとに組み立て直して warn・info を出す
 
-**状態: 未着手（2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で見つけた端のケース（読み込みで組み立てられ
-なかったルートの上流 TLS を、要求ごとにワーカーで読み直す）から、コードと release ビルドの実験で確かめた）**
+**状態: 修正済み（2026-12-06、fix/v0120-startup-config。2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で
+見つけた端のケース（読み込みで組み立てられなかったルートの上流 TLS を、要求ごとにワーカーで読み直す）から、コードと release ビルドの実験で確かめた。
+ルートの mTLS の kTLS の値は [B-520](B-520-route-mtls-ktls-from-previous-config.md) で直す）**
 
 ## 事象
 
@@ -60,6 +61,52 @@
   リロードが拒んで前の設定のまま動くこと（自己完結型 E2E）。要求の時の失敗が 502 になり、次のルートへ流れないこと。
 - 文書: `examples/config.toml` と `docs/guide/`（英日）の upstream・上流の mTLS の節に、誤りは読み込みで失敗になることを書く（外部契約の変更。
   今まで動いていた誤った設定が起動しなくなるので、リリースノートにも書く）。
+
+## 修正
+
+- 起動（`load_config`）とリロード（`load_config_without_tls`。SIGHUP・管理 API・VDS が通る）のルートの解決を 1 つの関数にした
+  （`src/config/loaded.rs` の `resolve_routes`。`LoadStage` の `Startup`・`Reload`・`Test` でログの文と監視の有無だけが変わる）。
+  - 組み立てられないルートは読み込みの誤り（`?`）。文は `route[N] (host "…", path "…", method A|B): <理由>`（条件の無いルートは
+    `any host, path and method`）。`[route.traffic]` の解決の誤りにも同じ接頭辞を付けた。起動は終了コード 1、リロードは拒否して
+    今の設定のまま（拒否したリロードは既定の信頼アンカー・キャッシュの全体設定を変えない。単体で確かめた）。
+  - 上流の TLS のファイルの誤りの文にキーとパスを付けた（`src/upstream_tls.rs` の `intern`。`tls_ca <path>: …`・`tls_client_cert …`・
+    `tls_client_key …`）。`[upstreams.<名前>]` の誤りは `[upstreams.<名前>]: …`。
+  - `mode = "memory"` のディレクトリの文にパスを付け、読めないファイルは `fs::read` の誤りをパス付きで返す（FreeBSD の分岐は変えていない）。
+- `veil -t`（`src/config/cli.rs` の `test_config_for_startup`）は、`[tls_client] ca` を起動と同じく解決し（コミットはしない。
+  `PendingGuard`）、TLS の組み立ての後に同じ `resolve_routes`（`LoadStage::Test`。監視を付けず、ログも出さない）を呼ぶ。
+  `validate.rs` も `[route.action] upstream` と `[route.traffic] split` の全部の分割先（重み 0 を含む）の名前を `[upstreams]` で確かめる
+  （I/O 無し）。ルートの `handler` の登録の検査は F-188 から既にあった。
+- 要求の経路は組み立てない（`load_backend(route)` は `resolved_backend` の複製か誤りだけ）。ワーカーの表を作るとき（ワーカー・表の世代ごとに 1 回）に
+  組み立て済みの無いルートは 502 の固定応答（`text/plain`・`Bad Gateway`）を表に置き、次のルートへ流さない（`src/upstream.rs` の
+  `route_match` は失敗しない。`select_route`・`find_backend_linear` の誤りの分岐〈warn・`dynamic_before`・`continue`〉を消した）。警告は全ワーカーで
+  表の世代ごとに 1 回（`UNBUILT_ROUTE_WARNED_GEN`）。読み込んだ設定ではこの経路を通らない（読み込みを通さずに作ったルートの安全網）。
+- `build_backend` の中の info（H2C・圧縮・バッファリング・キャッシュが有効）を読み込みの経路（`build_backend_loaded` の
+  `log_backend_features`）へ移した（`veil -t` と chroot の後の解決し直しでは出さない）。
+- NetBSD の chroot の後の解決し直し（`reresolve_routes_after_chroot`）は、組み立てられないルートがあれば起動を止める（`src/entry.rs`。
+  `Config load error inside chroot("…"): …`）。
+
+## 確認
+
+- 単体（`cargo test --lib --features full`、1570 件成功）:
+  - `config::loaded::b516_route_resolution_tests`: 存在しない upstream・ルートの `tls_ca` が無い・PEM でない・`memory` のディレクトリ・`memory` の
+    読めないファイル（mode 000 でも読める root では飛ばす）を起動とリロードの両方が拒む、`[upstreams.X]` の TLS の誤りに上流とファイルの名前が付く、
+    拒否したリロードが既定の信頼アンカーとキャッシュの全体設定を変えない、chroot の後の解決し直しが組み立てられないルートを報告する。
+  - `config::cli::tests::b516_*`: `veil -t` の関数が上の誤り・`[upstreams.mesh]` の `tls_ca`・split の誤った名前・`[tls_client] ca` の無いファイルで失敗し、
+    既定の信頼アンカーをコミットしない。`test_config_file`（構文だけ）は今どおり通す。
+  - `config::validate::b516_tests`（upstream・split の名前。`full,handler` で handler も）。
+  - `upstream::tests::test_b516_*`: 組み立て済みの無いルートが 502 で次の `/*` へ流れない（候補の経路・キャッシュに当たった経路・線形の安全網）、
+    同じ世代で同じ値・`clear_cache` の後に作り直す、警告が世代ごとに 1 回。`test_b172`・`test_f321` は読み込みと同じく組み立てたルートで今どおり通る。
+  - `config::f159_resolved_backend_tests::load_backend_never_builds_at_request_time`。
+- 自己完結型 E2E `route_build_tests`（`full` と `full,epoll` で各 2 件成功）: 上の 4 つの設定で `veil -t` と起動が理由を出して終了コード 1、
+  動いている veil へ SIGHUP したリロードが拒まれて前のルートで応え続け、その後の正しいリロードは通る。
+- `veil -t` を起票時の設定（`docs/artifacts/v0120-backlog/b516/configs/`）に掛けた出力は `docs/artifacts/v0120-backlog/b516/veil-t-outputs.txt`
+  （4 つとも終了コード 1 と理由）。
+- `tools/release/render-defaults.sh --check`（12 の入手経路の既定の設定が `-t` を通る）。
+
+## 残り
+
+- NetBSD の chroot の後の解決し直しの起動の停止は Linux でコンパイルされない（`cfg(target_os = "netbsd")`）。VM では確かめていない。
+- 誤った設定で今まで動いていた環境は、アップグレードで起動しなくなる（リリースノートに書く。F-339 の表）。
 
 ## 関連
 

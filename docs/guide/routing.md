@@ -313,7 +313,8 @@ mode = "sendfile"
 #
 # NOTE: the file is read **once at configuration load time** and served from
 # memory afterwards. Replacing the file on disk therefore requires a config reload
-# (SIGHUP).
+# (SIGHUP). `path` must be a file veil can read: a directory or an unreadable file
+# is a configuration error (`veil -t` fails, a start stops, a reload is rejected).
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -524,6 +525,10 @@ path = "/api/*"
 type = "Proxy"
 upstream = "api-pool"
 ```
+
+`upstream` must name an `[upstreams]` entry (the name is case-sensitive). A route that names an undefined upstream is
+a configuration error (`Unknown upstream 'api-pol' for route ...`): `veil -t` fails, a start stops and a reload is
+rejected. The same applies to the `upstream` of every `[route.traffic] split` entry.
 
 #### SNI Configuration in Upstream
 

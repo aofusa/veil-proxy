@@ -1994,6 +1994,8 @@ watch = false
 # #   expected_san: 上流の証明書の SAN の期待値（DNS 名・URI・IP。どれかが一致すれば受ける。
 # #                 指定するとホスト名の代わりにこれで照合する。SPIFFE ID 等）
 # # 設定のロード時に読み込む（証明書の差し替えは SIGHUP の設定リロードで反映）。tls_insecure より優先
+# # ファイルが無い・読めない・PEM として正しくないときは設定の誤り（起動・リロード〈SIGHUP・管理 API・VDS〉・
+# # veil -t が失敗する。リロードは拒否して以前の設定のまま動く）
 # tls_client_cert = "/etc/veil/upstream-client.pem"
 # tls_client_key = "/etc/veil/upstream-client.key"
 # tls_ca = "/etc/veil/upstream-ca.pem"       # 例: tls_ca = "system" / ["system", "/etc/veil/upstream-ca.pem"]
@@ -2090,6 +2092,8 @@ watch = false
 # 【mode = "memory" の注意】
 # memory モードのファイルは **設定ロード時に 1 回だけ読み込まれ**、以降はメモリから配信される。
 # ディスク上のファイルを差し替えた場合は設定リロード（SIGHUP）が必要。
+# path がディレクトリか読めないファイルのときは設定の誤り（起動・リロード〈SIGHUP・管理 API・VDS〉・
+# veil -t が失敗する。リロードは拒否して以前の設定のまま動く）
 
 # デフォルトインデックス (index.html)
 # [[route]]
@@ -2742,6 +2746,8 @@ watch = false
 # ------------------------------------------
 # upstreams セクションで定義したグループを参照
 # url の代わりに upstream を指定
+# [upstreams] に無い名前は設定の誤り（起動・リロード〈SIGHUP・管理 API・VDS〉・veil -t が失敗する。
+# リロードは拒否して以前の設定のまま動く。[route.traffic] split の upstream も同じ）
 #
 # [route.action]
 # type = "Proxy"

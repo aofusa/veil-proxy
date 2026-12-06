@@ -253,6 +253,14 @@ VEIL_OVERRIDE_2='route.0.action.path = "/srv/www"' \
 - 設定値のバリデーション
 - TLS証明書・秘密鍵ファイルの存在確認と、起動時と同じ TLS の設定の組み立て（読めない PEM・証明書に合わない鍵・
   不明な `cipher_suites`・読めない `client_ca` で失敗する）
+- `[tls_client] ca` を起動時と同じく解決します（`"system"` は OS の信頼ストアを読むので、ストアの無いホストでは起動と
+  同じく `-t` も失敗します）。
+- `[upstreams]` と全部の `[[route]]`（`[route.action]`・`[route.traffic]`・`[route.jwt]`）を起動時と同じく組み立てます。
+  起動が断る設定は `-t` も失敗します。ルートが参照する `upstream` が `[upstreams]` に無い（`[route.action]` でも
+  `[route.traffic] split` の分割先でも）、ルートまたはその `[upstreams.<名前>]` に書いた上流の mTLS のファイル
+  （`tls_ca`・`tls_client_cert`・`tls_client_key`）が無い・読めない・PEM として正しくない、`mode = "memory"` のルートの
+  `path` がディレクトリか読めないファイル、のどれかでそのルートは失敗し、メッセージにルートが出ます
+  （`route[0] (path "/api/*"): ...`）。`mode = "memory"` のファイルは起動時と同じく読みます。
 - `[wasm]` のモジュールを起動時と同じく読み込み、各モジュールの起動時のコールバック（`_start`・`proxy_on_vm_start`・
   `proxy_on_configure`）を走らせます（起動を止めるモジュールがあれば失敗します）。モジュールのコンパイルは起動と同じく
   `.wasm` の隣へ AOT キャッシュを書きます。
@@ -267,9 +275,13 @@ veil: configuration file config.toml test is successful
 # 失敗（TLS証明書が見つからない）
 veil: configuration file config.toml test failed
 veil: TLS certificate not found: /path/to/cert.pem
+
+# 失敗（ルートの上流の CA のファイルが無い）
+veil: configuration file config.toml test failed
+veil: route[0] (path "/secure/*"): tls_ca /etc/veil/upstream-ca.pem: No such file or directory (os error 2)
 ```
 
-**注意**: SIGHUPによる設定リロード時、新しい設定が不正な場合はリロードが拒否され、サーバーは以前の有効な設定で動作を継続します。
+**注意**: SIGHUPによる設定リロード時、新しい設定が不正な場合はリロードが拒否され、サーバーは以前の有効な設定で動作を継続します。`-t` が組み立てるルートとアップストリームも同じです。組み立てられないルートのあるリロードは `Failed to reload configuration: route[0] (...): ...` を出して拒否され、以前のルートのまま動きます。同じ設定での起動は終了コード 1 で止まります（`Config load error: ...`）。リロードやアップグレードの前に `veil -t` で確かめてください。
 
 ### リロードで変えられない設定
 
@@ -348,7 +360,7 @@ SIGHUPを受信すると、サーバーは設定ファイルを再読み込み�
 
 1. SIGHUPシグナルを受信
 2. 起動時に指定した設定ファイルを再読み込み
-3. 設定のバリデーション
+3. 設定のバリデーションと、アップストリーム・ルートの組み立て（誤りがあればリロードを拒否し、以前の設定のまま動きます）
 4. `ArcSwap` によるロックフリーな設定更新
 5. 新規接続は新しい設定を使用
 

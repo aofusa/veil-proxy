@@ -253,6 +253,12 @@ The TLS configuration is built when the configuration is loaded (not per connect
 keyed by it, so upstreams with different client certificates never share a connection. A `SIGHUP` reload picks up
 replaced certificate files. These keys take precedence over `tls_insecure`.
 
+A file named by these keys that is missing, unreadable or not valid PEM (or a certificate and key that do not form a
+usable client certificate) is a configuration error that names the route or the upstream and the file, for example
+`route[0] (path "/secure/*"): tls_ca /etc/veil/upstream-ca.pem: No such file or directory (os error 2)` or
+`[upstreams.backend]: tls_client_key /etc/veil/upstream-client.key: ...`. `veil -t` reports it, a start exits with
+status 1, and a reload (SIGHUP, the admin API, VDS) is rejected and keeps the previous configuration.
+
 ### Upstream trust anchors
 
 veil verifies the certificates of every TLS server it connects to as a client (HTTPS upstreams, health checks,
@@ -297,8 +303,8 @@ Where the OS trust store comes from:
 - If a reload adds `"system"` to a configuration that did not use it at startup, veil reads the store when no
   sandbox is active. With a sandbox active the reload is rejected with an error (restart veil); it never silently
   falls back to the built-in roots.
-- Zero usable certificates (or no store at all) is a configuration error (`veil -t` fails). Certificates that cannot
-  be parsed are skipped with a warning that shows the count. One `info` line at startup shows how many were loaded.
+- Zero usable certificates (or no store at all) is a configuration error (`veil -t` resolves `[tls_client] ca` as a
+  start does, so it fails too). Certificates that cannot be parsed are skipped with a warning that shows the count. One `info` line at startup shows how many were loaded.
 - Changing `[tls_client] ca` (or a PEM file it names) and reloading makes new connections use the new anchors;
   pooled connections made with the old ones are not reused.
 - The default configuration shipped in packages and archives sets `ca = "system"`. The container image and the Helm

@@ -261,6 +261,15 @@ Test your configuration file before deploying or reloading:
 - Configuration value validation
 - TLS certificate and key file existence, then the TLS server configuration built as a start builds it (unparsable
   PEM, a key that does not match the certificate, unknown `cipher_suites`, an unreadable `client_ca`)
+- `[tls_client] ca` resolved as a start resolves it (`"system"` reads the OS trust store, so `-t` fails on a host
+  without one, as the start would)
+- `[upstreams]` and every `[[route]]` built as a start builds them (`[route.action]`, `[route.traffic]`,
+  `[route.jwt]`), so a configuration that the start would refuse fails the test. A route fails, and the message
+  names it (`route[0] (path "/api/*"): ...`), when it refers to an `upstream` that no `[upstreams]` entry defines
+  (in `[route.action]` or in a `[route.traffic] split` entry), when an upstream mTLS file (`tls_ca`,
+  `tls_client_cert`, `tls_client_key`) of the route or of its `[upstreams.<name>]` entry is missing, unreadable or
+  not valid PEM, or when a `mode = "memory"` route points at a directory or an unreadable file. `mode = "memory"`
+  files are read, as a start reads them
 - `[wasm]` modules loaded as a start loads them, running each module's startup callbacks (`_start`,
   `proxy_on_vm_start`, `proxy_on_configure`), so a module that would stop the start fails the test. Compiling a
   module writes its AOT cache next to the `.wasm`, as a start does
@@ -275,9 +284,13 @@ veil: configuration file config.toml test is successful
 # Failure (TLS cert not found)
 veil: configuration file config.toml test failed
 veil: TLS certificate not found: /path/to/cert.pem
+
+# Failure (a route whose upstream CA file is missing)
+veil: configuration file config.toml test failed
+veil: route[0] (path "/secure/*"): tls_ca /etc/veil/upstream-ca.pem: No such file or directory (os error 2)
 ```
 
-**Note**: When reloading configuration via SIGHUP, if the new configuration is invalid, the reload is rejected and the server continues running with the previous valid configuration.
+**Note**: When reloading configuration via SIGHUP, if the new configuration is invalid, the reload is rejected and the server continues running with the previous valid configuration. This includes the routes and upstreams that `-t` builds: a reload whose route cannot be built logs `Failed to reload configuration: route[0] (...): ...` and keeps serving with the previous routes. The same configuration stops a start with exit status 1 (`Config load error: ...`). Run `veil -t` before reloading or upgrading.
 
 ### Settings that reload cannot change
 
@@ -358,7 +371,7 @@ Existing connections are not interrupted, and new settings apply to new connecti
 
 1. Receive SIGHUP signal
 2. Reload config file specified at startup
-3. Validate configuration
+3. Validate the configuration and build the upstreams and routes (any error rejects the reload and keeps the previous configuration)
 4. Lock-free configuration update via `ArcSwap`
 5. New connections use new settings
 

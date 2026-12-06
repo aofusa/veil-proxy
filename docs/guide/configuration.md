@@ -347,6 +347,22 @@ type = "File"
 path = "/var/www/index.html"
 ```
 
+### Routes and upstreams are built when the configuration is loaded
+
+veil builds every `[upstreams]` entry and every `[[route]]` when it loads the configuration: at startup, on a reload
+(SIGHUP, the admin API, a VDS snapshot) and with `veil -t`. A route that cannot be built is a configuration error that
+names the route (`route[2] (host "example.com", path "/api/*"): ...`), so `veil -t` fails, a start exits with status 1
+and a reload is rejected (the previous configuration keeps serving). Requests never fall through to a later route
+because an earlier one could not be built. The errors are:
+
+- `upstream = "<name>"` (in `[route.action]` or in a `[route.traffic] split` entry, including entries with weight 0)
+  with no `[upstreams."<name>"]` entry.
+- An upstream mTLS file (`tls_ca`, `tls_client_cert`, `tls_client_key`) of a `Proxy` route or of an
+  `[upstreams.<name>]` entry that is missing, unreadable or not valid PEM (see
+  [Client certificates towards upstreams](tls.md#client-certificates-towards-upstreams)).
+- A `File` route with `mode = "memory"` whose `path` is a directory or a file veil cannot read (see
+  [File Serving Mode](routing.md#file-serving-mode)).
+
 ## Listeners (`listen` and `listen_cleartext`)
 
 Listening is configured by two listeners and HTTP/3. At least one of `listen` and `listen_cleartext` is

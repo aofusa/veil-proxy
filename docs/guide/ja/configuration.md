@@ -342,6 +342,22 @@ type = "File"
 path = "/var/www/index.html"
 ```
 
+### ルートとアップストリームは設定の読み込みで組み立てます
+
+veil は設定を読み込むとき（起動・リロード〈SIGHUP・管理 API・VDS のスナップショット〉・`veil -t`）に、全部の
+`[upstreams]` と `[[route]]` を組み立てます。組み立てられないルートは設定の誤りで、メッセージにルートが出ます
+（`route[2] (host "example.com", path "/api/*"): ...`）。`veil -t` は失敗し、起動は終了コード 1 で止まり、リロードは
+拒否されます（以前の設定のまま動きます）。前のルートを組み立てられなかったために、要求が後ろのルートへ流れることは
+ありません。誤りになるのは次のものです。
+
+- `upstream = "<名前>"`（`[route.action]` でも、`[route.traffic] split` の分割先でも。重み 0 の分割先を含みます）に
+  対応する `[upstreams."<名前>"]` が無い。
+- `Proxy` のルートまたは `[upstreams.<名前>]` に書いた上流の mTLS のファイル（`tls_ca`・`tls_client_cert`・
+  `tls_client_key`）が無い・読めない・PEM として正しくない（[上流へクライアント証明書を出す](tls.md#上流へクライアント証明書を出す)を
+  参照）。
+- `mode = "memory"` の `File` のルートの `path` が、ディレクトリか veil の読めないファイル
+  （[ファイル配信モード](routing.md#ファイル配信モード)を参照）。
+
 ## リスナー（`listen` と `listen_cleartext`）
 
 待ち受けは 2 種類のリスナーと HTTP/3 で構成します。`listen` と `listen_cleartext` の少なくとも一方が必須で、

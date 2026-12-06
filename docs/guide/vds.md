@@ -223,7 +223,12 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
    - **ACK** — success: the next request carries the new `version_info` and the response's `nonce`.
    - **NACK** — failure: the previous configuration stays in effect, and the next request carries the **old**
      `version_info`, the response's `nonce` and `error_detail` (sent once). A control plane should not resend the
-     rejected version until its content changes (the reference server does this).
+     rejected version until its content changes (the reference server does this). Besides the resource checks, a
+     snapshot is rejected when a route cannot be built, as a reload from the file would be: a route whose `upstream`
+     is not defined in the resulting configuration (a snapshot with `Upstream` resources replaces the `[upstreams]`
+     of `config.toml`), an upstream mTLS file (`tls_ca`, `tls_client_cert`, `tls_client_key`) that is missing or not
+     valid PEM, or a `mode = "memory"` route whose `path` is a directory or unreadable. `error_detail.message` is the
+     reload error, which names the route (for example `route[3] (path "/api/*"): ...`).
 5. Any other status or a network error: veil logs a warning, waits with exponential backoff
    (`retry_initial_ms` doubling up to `retry_max_ms`) and tries again. The last good configuration keeps serving.
 

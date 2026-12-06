@@ -312,7 +312,9 @@ mode = "sendfile"
 # 単一ファイル配信（memoryモード）
 #
 # 注意: ファイルは**設定ロード時に 1 回だけ**読み込まれ、以降はメモリから配信される。
-# ディスク上のファイルを差し替えた場合は設定リロード（SIGHUP）が必要。
+# ディスク上のファイルを差し替えた場合は設定リロード（SIGHUP）が必要。`path` は veil の
+# 読めるファイルにする。ディレクトリや読めないファイルは設定の誤り（`veil -t` は失敗し、
+# 起動は止まり、リロードは拒否される）。
 [[route]]
 [route.conditions]
 host = "example.com"
@@ -518,6 +520,10 @@ path = "/api/*"
 type = "Proxy"
 upstream = "api-pool"
 ```
+
+`upstream` には `[upstreams]` にある名前を書きます（大文字と小文字を区別します）。無い名前を書いたルートは設定の誤り
+（`Unknown upstream 'api-pol' for route ...`）で、`veil -t` は失敗し、起動は止まり、リロードは拒否されます。
+`[route.traffic] split` の分割先の `upstream` も同じです。
 
 #### UpstreamでのSNI設定
 
