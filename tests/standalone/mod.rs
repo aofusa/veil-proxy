@@ -68,21 +68,73 @@ fn raise_nofile_limit() {
 #[cfg(not(unix))]
 fn raise_nofile_limit() {}
 
-/// TCP と UDP の両方で空いているポートを 1 つ返す（bind して即解放）。
+/// TCP と UDP の両方で空いているポートを 1 つ返す。
 ///
-/// HTTP/3 は TLS と同じ番号の UDP で待ち受ける。Windows では Hyper-V などが UDP だけ予約する範囲があり
-/// （`netsh int ipv4 show excludedportrange protocol=udp`）、TCP で空いていても UDP の bind が `WSAEACCES` で失敗する（B-352）。
+/// `bind(0)` で選んだ番号を閉じて返す方式は、閉じてから試験対象のプロセスが bind するまでの間に、同じ番号がカーネルの
+/// エフェメラルポートの範囲にあるせいで、並列の試験が張る外向きの接続や `bind(0)` に割り当てられることがあった
+/// （接続のローカルポートになった番号へは listen できず、veil が `Address already in use` で起動に失敗する。B-545）。
+/// そこで、エフェメラルの範囲（Linux の既定は 32768-60999、BSD・macOS・Windows は 49152-65535）より下の
+/// 20000 以上から順に探す。範囲の下限は Linux では `/proc/sys/net/ipv4/ip_local_port_range` から実行時に読み、
+/// 32000 と小さい方を上限にする（候補が 2000 に満たなければ従来の `bind(0)` に戻る）。
 ///
-/// このプロセスで一度返した番号は返さない。Windows の `bind(0)` は閉じたばかりの番号をまた返すことがあり、1 つの試験の
-/// 平文と TLS のポートが同じ番号になって設定の検査で落ちた（B-403）。並列に走る別の試験との衝突も避けられる。
-///
-/// TCP で取った番号が UDP で使えなければ、逆に UDP で取った番号を TCP でも試す（B-537）。Windows の `bind(0)` は
-/// プロトコルごとに番号を 1 つずつ順に配り、そのプロトコルの除外の範囲は飛ばす。TCP から取るだけだと、TCP の配る番号が
-/// UDP だけの除外の範囲（600 番続くこともある）に入っている間は何回試しても UDP で使えなかった。
+/// 探す起点はプロセス番号から決めるので、同じ機械で複数の試験プロセスが走っても別の場所から始まる。各候補は
+/// 127.0.0.1 の TCP と UDP の両方で bind できたものだけを採る（HTTP/3 は TLS と同じ番号の UDP で待ち受ける。Windows では
+/// Hyper-V などが UDP だけ予約する範囲があり bind が `WSAEACCES` で失敗するが、その候補は読み飛ばす。B-352）。
+/// このプロセスで一度返した番号は返さない（1 つの試験の平文と TLS のポートが同じ番号になって設定の検査で落ちた。B-403）。
 pub fn free_port() -> u16 {
+    raise_nofile_limit();
+    let (lo, hi) = port_pool_range();
+    if hi - lo < MIN_POOL {
+        return free_port_ephemeral();
+    }
+    static CURSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    raise_nofile_limit();
+    let size = hi - lo;
+    // 最初の呼び出しだけ、プロセス番号から起点を決める
+    let _ = CURSOR.compare_exchange(
+        u32::MAX,
+        std::process::id().wrapping_mul(2_654_435_761) % size,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    for _ in 0..size {
+        let n = CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % size;
+        let port = (lo + n) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            && GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port)
+        {
+            return port;
+        }
+    }
+    panic!("no port in {lo}..{hi} is free for both TCP and UDP");
+}
+
+/// 候補の範囲の最小の大きさ
+const MIN_POOL: u32 = 2000;
+
+/// 候補のポートの範囲 `[lo, hi)`。エフェメラルの範囲の下限より下に取る。
+fn port_pool_range() -> (u32, u32) {
+    let mut hi = 32000;
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
+        if let Some(low) = s
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            hi = hi.min(low);
+        }
+    }
+    (20000, hi)
+}
+
+/// 候補の範囲が使えないとき（エフェメラルの範囲が極端に低い環境）の従来の方式（`bind(0)` で選ばせる）。TCP で取った番号が
+/// UDP で使えなければ、逆に UDP で取った番号を TCP でも試す（B-537。Windows の `bind(0)` はプロトコルごとに番号を順に配り、
+/// ほかのプロトコルの除外の範囲は飛ばさない）。
+fn free_port_ephemeral() -> u16 {
+    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
     let take = |port: u16| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port);
     // 同じ番号を次の周回で引かないように、失敗したものは持ったままにする
     let mut rejected = Vec::new();
@@ -100,6 +152,20 @@ pub fn free_port() -> u16 {
         rejected.push((tcp, udp));
     }
     panic!("no port is free for both TCP and UDP");
+}
+
+#[test]
+fn b545_free_port_is_distinct_and_outside_ephemeral_range() {
+    let (lo, hi) = port_pool_range();
+    let ports: Vec<u16> = (0..500).map(|_| free_port()).collect();
+    let set: std::collections::BTreeSet<u16> = ports.iter().copied().collect();
+    assert_eq!(set.len(), 500, "ports must be distinct");
+    if hi - lo >= MIN_POOL {
+        assert!(
+            ports.iter().all(|p| (lo..hi).contains(&u32::from(*p))),
+            "ports must lie in {lo}..{hi}"
+        );
+    }
 }
 
 /// 自己署名証明書（localhost / 127.0.0.1）を書き出す。
