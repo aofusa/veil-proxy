@@ -15,6 +15,8 @@
 #                   ここで毎日実行される（F-98 / F-100 / F-102 / F-104 / F-108 / F-110 / F-113）
 #   privileged-e2e  毎日。root で起動して降格する構成の自己完結型 E2E（1024 未満のポート。io_uring / epoll）
 #   sbom            毎日。SBOM 生成 + grype による SBOM ベースの脆弱性照合（F-81）
+#   unit (windows)  毎日。Windows の単体試験（--lib）と clippy（F-346）
+#   unit (macos)    毎日。macOS の単体試験（--lib）と clippy（F-346）
 name: container-security-nightly
 
 on:
@@ -373,3 +375,50 @@ jobs:
             tools/container_security/results/sbom_source.cdx.json
             tools/container_security/results/sbom_image.spdx.json
           retention-days: 90
+
+  # F-346: ci.yml は Linux だけで、bindings.yml は API ライブラリの E2E だけを回す。Windows・macOS の単体試験と clippy は
+  # どこでも回らず、cfg の付け忘れで `cargo test --lib` がコンパイルできなくなっても（B-530）、clippy の警告が溜まっても
+  # （B-531）、単体試験を回して初めて見つかる製品の不具合（Proxy-Wasm のティッカー。B-533）も、手元で回すまで分からなかった。
+  # 依存のビルド（BoringSSL / aws-lc・wasmtime・quiche）が初回は重いので 90 分を上限にする（rust-cache が効けば短い）。
+  unit-windows:
+    name: unit (windows)
+    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # quiche の BoringSSL と aws-lc-sys は Windows の x86_64 のアセンブリに NASM を使う（bindings.yml と同じ）。
+      # protoc は --lib には要らないが、bindings.yml と同じ前提にしておく（依存のビルドが探す場合に備える）
+      - name: Install build deps
+        shell: pwsh
+        run: |
+          choco install nasm protoc -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Unit tests (lib, full-windows)
+        run: cargo test --lib --no-default-features --features full-windows
+      - name: Clippy (full-windows)
+        run: cargo clippy --all-targets --no-default-features --features full-windows -- -D warnings
+
+  # F-346: unit (windows) と同じ理由。macOS は quiche の BoringSSL に cmake を使う（bindings.yml の macOS も入れていないので、ランナーに入っている前提）
+  unit-macos:
+    name: unit (macos)
+    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: brew install protobuf
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Unit tests (lib, full-macos)
+        run: cargo test --lib --no-default-features --features full-macos
+      - name: Clippy (full-macos)
+        run: cargo clippy --all-targets --no-default-features --features full-macos -- -D warnings

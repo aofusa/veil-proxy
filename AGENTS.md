@@ -377,7 +377,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 ```
 
 - CI（`ci.yml`）は E2E の類を回さない。E2E・自己完結型 E2E・ライブラリの E2E（`tests/api/library_e2e.sh all`）はリリース前に
-  手元で回す（自己完結型 E2E を回しておらず、v0.11.0 から 1 件失敗していた。B-347）。
+  手元で回す（自己完結型 E2E を回しておらず、v0.11.0 から 1 件失敗していた。B-347）。nightly は Windows・macOS の単体試験と
+  clippy を回す（F-346）。
 
 - `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。

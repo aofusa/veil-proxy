@@ -258,9 +258,9 @@ veil-proxy/
 | workflow | いつ | 何を |
 |---|---|---|
 | `ci.yml` | `main` への push・pull request | rustfmt・メッセージの検査・clippy（`full` と `full,epoll`）・文書・feature の組み合わせのビルド・単体と統合の試験・Python の文書と Linux の wheel の `stubtest` |
-| `bindings.yml` | `main` への push・pull request のうち `src/`・`crates/`・`examples/api/`・`tests/api/`・マニフェスト・同梱の Swagger UI に触れるもの | macOS（arm64、`macos-14`）と Windows（x86_64、`windows-2022`）で `tests/api/library_e2e.sh c` と `python`、Linux（`ubuntu-24.04`）で `c`: C のライブラリ（`veil-capi`）と例、Python の wheel と単体・E2E（HTTP/1.1・h2c・ストリーミング・async・L4・gRPC・GraphQL） |
+| `bindings.yml` | `main` への push・pull request のうち `src/`・`crates/`・`examples/api/`・`tests/api/`・マニフェスト・同梱の Swagger UI に触れるもの | macOS（arm64、`macos-15`）と Windows（x86_64、`windows-2022`）で `tests/api/library_e2e.sh c` と `python`、Linux（`ubuntu-24.04`）で `c`: C のライブラリ（`veil-capi`）と例、Python の wheel と単体・E2E（HTTP/1.1・h2c・ストリーミング・async・L4・gRPC・GraphQL） |
 | `examples-nightly.yml` | 毎晩 | 移行ガイドの nginx・Envoy との等価性、Grafana のダッシュボード |
-| `container-security-nightly.yml` | 毎晩 | ファジング・カオス・h2spec / h3spec・セキュリティの検査 |
+| `container-security-nightly.yml` | 毎晩 | ファジング・カオス・h2spec / h3spec・セキュリティの検査、Windows（`windows-2022`、`full-windows`）と macOS（`macos-15`、`full-macos`）の単体テスト（`cargo test --lib`）と clippy |
 | `release.yml` | タグ | 全プラットフォームの wheel・crates・パッケージ・コンテナイメージ（draft のリリース） |
 
 E2E（`./tests/e2e_setup.sh test`）は CI ではなく手元で回します。`bindings` の job を手元で再現するには、その OS で同じ
