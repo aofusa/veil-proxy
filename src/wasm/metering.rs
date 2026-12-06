@@ -72,6 +72,11 @@ const MIN_TICK: Duration = Duration::from_micros(100);
 /// `clock` の方式の専用スレッドが、呼び出しが来ているかを見直す間隔
 const ACTIVE_WINDOW: Duration = Duration::from_millis(100);
 
+/// Windows の `park_timeout`（`WaitOnAddress`。ミリ秒で待つ）が戻るまでの最短の時間（スケジューラの既定の刻み 15.6 ms）。
+/// これより短い間隔を park で待つと、エポックは約 15.6 ms ごとにしか進まない（B-533）
+#[cfg(windows)]
+const WINDOWS_PARK_GRANULARITY: Duration = Duration::from_millis(16);
+
 /// コールバックの実時間の上限の種類
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Window {
@@ -561,8 +566,17 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
                             }
                             last = now;
                         }
+                        let wait = (last + period).saturating_duration_since(now);
+                        // B-533: Windows の park（`WaitOnAddress`）はスケジューラの刻み（既定 15.6 ms）より早く戻らないので、
+                        // それより短い間隔（呼び出しが来ている・長く走るゲストがいる間）は高分解能のタイマーで眠る。眠っている間は
+                        // 起こされても早く戻らない（長く走るゲストの印には次のエポックで気付く。100 ms の間隔は park のまま）
+                        #[cfg(windows)]
+                        if period < WINDOWS_PARK_GRANULARITY {
+                            crate::server::cap_safe_sleep(wait);
+                            continue;
+                        }
                         // 起こされたら早く戻る（park は `_umtx_op`・futex で、capsicum の capability mode でも使える）
-                        std::thread::park_timeout((last + period).saturating_duration_since(now));
+                        std::thread::park_timeout(wait);
                     }
                 }
             }
