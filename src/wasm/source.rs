@@ -10,7 +10,10 @@ use std::path::Path;
 use super::types::WasmConfig;
 
 /// ファイルの印（inode・大きさ・mtime・ctime）。ctime は中身を書き換えるたびにカーネルが進め、利用者は戻せない。
-/// 同じ時刻の刻み（数 ms）の中で同じ大きさに書き換えた場合だけ見分けられない（起動の後に置き換えたファイルは見分けられる）
+/// 同じ時刻の刻み（数 ms）の中で同じ大きさに書き換えた場合だけ見分けられない（起動の後に置き換えたファイルは見分けられる）。
+/// inode・ctime の無い OS（Windows）は大きさと mtime だけなので、同じ刻みの中で同じ大きさのファイルに置き換えた場合も
+/// 見分けられない。印を比べるのは実行可能なメモリを作れない Linux（seccomp）のリロードだけで、他の OS のリロードは
+/// 毎回モジュールを読み直す（`config::loaded::reload_wasm_engine`。B-539）
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
@@ -128,9 +131,23 @@ mod tests {
             .expect("section change");
         assert!(why.contains("[wasm]"), "{why}");
 
-        // モジュールを置き換えた（別の inode）
+        // モジュールを同じ大きさの別のファイルで置き換えた。unix は mtime を元と同じにしても inode で見分ける。
+        // inode・ctime の無い OS（Windows）は大きさと mtime しか比べないので、置き換えたファイルの mtime を変える
+        // （書いた時刻のままだと、時刻の刻みの中で書いた 2 つのファイルの mtime が同じになることがある。B-539）
         let tmp = dir.path().join("m.wasm.new");
         std::fs::write(&tmp, b"\0asm-v2").unwrap();
+        let mtime = std::fs::metadata(&module).unwrap().modified().unwrap();
+        let mtime = if cfg!(unix) {
+            mtime
+        } else {
+            mtime - std::time::Duration::from_secs(60)
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
         std::fs::rename(&tmp, &module).unwrap();
         let why = start.change(&WasmSource::of(&cfg)).expect("module change");
         assert!(why.contains("m.wasm"), "{why}");
