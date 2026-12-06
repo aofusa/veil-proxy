@@ -135,6 +135,11 @@ idle_timeout_secs = 30          # evict a client session after 30s of no traffic
 ### Notes
 
 - L4 listeners bind ports at startup. **SIGHUP does not reload L4 configuration**.
+- Graceful shutdown (SIGINT / SIGTERM): TCP listeners stop accepting and close their listening sockets (new
+  connections are refused), and open connections keep being relayed until the client or the upstream closes them, up
+  to `[server] graceful_shutdown_timeout_secs` counted from the signal (the same deadline as HTTP requests in flight).
+  Connections still open at the deadline are closed. UDP listeners stop at once; their sessions are not waited for.
+  Listeners with a native `handler` behave the same way. See [Graceful Shutdown](running.md#graceful-shutdown).
 - HTTP proxy and L4 proxy can coexist — they listen on different ports.
 - TLS termination (`tls = "terminate"`) is reserved for future implementation; currently treated as passthrough.
 - `protocol = "udp"` does not support TLS/DTLS. A UDP listener with `tls` set to anything other than `none` logs a startup warning and is forced to `none`.

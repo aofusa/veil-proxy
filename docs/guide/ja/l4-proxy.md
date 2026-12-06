@@ -140,6 +140,11 @@ idle_timeout_secs = 30          # 30秒無通信でクライアントセッシ�
 ### 注意事項
 
 - L4リスナーは起動時にポートをバインドします。**SIGHUPで設定を再読み込みしても L4 設定は反映されません**。
+- 停止（SIGINT・SIGTERM の graceful shutdown）では、TCP のリスナーは受付を止めて待ち受けのソケットを閉じ（新しい
+  接続は拒否されます）、開いている接続はクライアントか上流が閉じるまで中継を続けます。待つのはシグナルから
+  `[server] graceful_shutdown_timeout_secs` までです（処理中の HTTP のリクエストと同じ期限）。期限で残っている接続は
+  閉じます。UDP のリスナーはセッションを待たずにすぐ止まります。ネイティブの `handler` のリスナーも同じです。
+  [Graceful Shutdown](running.md#graceful-shutdown) を参照してください。
 - HTTPプロキシとL4プロキシは共存可能です（異なるポートをリッスン）。
 - TLSターミネーション（`tls = "terminate"`）は将来実装予定です。現時点ではパススルーとして動作します。
 - `protocol = "udp"` は TLS/DTLS 非対応です。`tls` に `none` 以外を指定した UDP リスナーは起動時に警告を出し、`none` として扱われます。

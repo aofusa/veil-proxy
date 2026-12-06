@@ -43,6 +43,10 @@ mod privilege_tests;
 #[path = "standalone/http3_group_tests.rs"]
 mod http3_group_tests;
 
+// B-518: 停止のとき `[[l4]]` のスレッドを join し、開いている TCP の接続を停止の猶予の期限まで待つ
+#[path = "standalone/l4_shutdown_tests.rs"]
+mod l4_shutdown_tests;
+
 // B-510・B-511・B-521: 管理 API の応答の長さ・証明書の再読み込み（SIGHUP・管理 API）・アクセスログの status
 #[path = "standalone/admin_reload_tests.rs"]
 mod admin_reload_tests;

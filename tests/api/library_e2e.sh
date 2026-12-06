@@ -230,6 +230,10 @@ run_rust() {
   (cd "$ROOT" && cargo test -q $NODEF --features "$FULL,handler" --test library_startup) > "$TMPD/startup.log" 2>&1 \
     && ok "startup failures return Err (tests/library_startup.rs)" \
     || { bad "tests/library_startup.rs"; tail -30 "$TMPD/startup.log" | sed 's/^/    /'; }
+  # B-518: 停止（SIGTERM）で L4 の TCP のハンドラの接続を graceful_shutdown_timeout_secs まで待つ（試験は子プロセスで起動する。unix のみ）
+  (cd "$ROOT" && cargo test -q $NODEF --features "$FULL,l4-handler" --test l4_handler_shutdown) > "$TMPD/l4-shutdown.log" 2>&1 \
+    && ok "L4 handler connections are drained on SIGTERM (tests/l4_handler_shutdown.rs)" \
+    || { bad "tests/l4_handler_shutdown.rs"; tail -30 "$TMPD/l4-shutdown.log" | sed 's/^/    /'; }
   local T="$ROOT/target/examples-api"
   (cd "$ROOT/examples/api/rust-showcase" && CARGO_TARGET_DIR="$T" cargo build -q) || { bad "build"; return; }
   # 設定に書く upload_tmp_dir はネイティブの veil が開くので、Windows は C:/... の形にする

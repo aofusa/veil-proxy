@@ -342,14 +342,20 @@ When receiving SIGINT (Ctrl+C) or SIGTERM, the server terminates safely:
    `GOAWAY` and are closed with `H3_NO_ERROR` once their in-flight requests finish)
 3. Complete processing of in-flight requests (each connection closes after its last response;
    HTTP/2 and HTTP/3 refuse streams opened after the GOAWAY)
-4. Wait for all worker threads to finish
-5. Terminate process
+4. Keep relaying open `[[l4]]` TCP connections until the client or the upstream closes them. The `[[l4]]` TCP
+   listeners close their listening sockets, so new connections to them are refused. `[[l4]]` UDP listeners stop at
+   once without waiting for their sessions (see [L4 Stream Proxy](l4-proxy.md#notes))
+5. Wait for all worker threads to finish
+6. Terminate process
 
 HTTP/2 connections without open streams are also closed with `GOAWAY(NO_ERROR)` after 60 seconds of
 inactivity during normal operation (the same idle timeout as HTTP/1.1 keep-alive).
 
-The wait for existing connections is bounded by `[server] graceful_shutdown_timeout_secs` (default 30).
+The wait for existing connections (HTTP requests in flight and open `[[l4]]` TCP connections) is bounded by
+`[server] graceful_shutdown_timeout_secs` (default 30), counted from the signal. All workers share this one deadline
+(it is not added up per worker or per protocol), so the process exits shortly after it at the latest.
 Connections still open after that are closed and the process exits normally (exit status 0).
+With `graceful_shutdown_timeout_secs = 0` nothing is waited for: open connections are closed at once.
 On unix both signals are handled by a dedicated signal thread; in containers `docker stop` (SIGTERM)
 therefore shuts veil down gracefully instead of waiting for SIGKILL.
 

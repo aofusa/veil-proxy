@@ -97,6 +97,8 @@ pub fn setup_signal_handler() {
                         if sig == SIGTERM { "SIGTERM" } else { "SIGINT" }
                     );
                     SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+                    // B-518: 停止の猶予の期限（HTTP・HTTP/3・`[[l4]]` のワーカーが共有する）をシグナルの時刻から数える
+                    crate::config::graceful_shutdown_deadline();
                 }
             })
             .expect("Failed to spawn signal thread");
@@ -105,6 +107,8 @@ pub fn setup_signal_handler() {
     ctrlc::set_handler(move || {
         info!("Received shutdown signal, initiating graceful shutdown...");
         SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+        // B-518: 停止の猶予の期限をシグナルの時刻から数える（unix と同じ）
+        crate::config::graceful_shutdown_deadline();
     })
     .expect("Failed to set signal handler");
 

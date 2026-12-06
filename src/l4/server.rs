@@ -128,10 +128,19 @@ fn bind_l4_listener(
 /// reuseport 分散はセッション管理（`sessions`）がワーカーごとに分断される問題があり、
 /// 別途設計（セッション共有かコンシステントハッシュ等）が必要なため、本チケットのスコープ
 /// では見送る。
+///
+/// # 停止（B-518）
+///
+/// 起動した全スレッド（TCP のワーカー・UDP のスレッド・ネイティブハンドラ）の `JoinHandle` を `handles` へ積む
+/// （`run_server` が HTTP のワーカーと一緒に join する。以前は捨てていて、HTTP のワーカーが終わるとプロセスごと
+/// 終わり、開いている L4 の接続がその場で切れていた）。TCP のワーカーは停止で受理を止めてリスナーを閉じ、
+/// リスナーの開いている接続が無くなるまで停止の猶予の期限（`graceful_shutdown_timeout_secs`、HTTP のワーカーと
+/// 同じ期限）まで待つ。UDP はセッションを待たない（コネクションレス）。
 pub fn spawn_l4_listeners(
     listeners: &[L4ListenerConfig],
     sockets: Vec<L4Sockets>,
     cpu_affinity: crate::config::CpuAffinity,
+    handles: &mut Vec<thread::JoinHandle<()>>,
 ) {
     // CPU コアピン留め用のコア ID 一覧（HTTP のワーカーと同じ `[performance] cpu_affinity`。F-310）
     let core_ids = crate::listener_workers::worker_core_ids(cpu_affinity);
@@ -140,7 +149,7 @@ pub fn spawn_l4_listeners(
         // F-192: ネイティブハンドラのリスナーは上流を使わない（別ループで処理する）。
         #[cfg(feature = "l4-handler")]
         if let Some(name) = &config.handler {
-            spawn_l4_handler_listener(config, name, sockets);
+            spawn_l4_handler_listener(config, name, sockets, handles);
             continue;
         }
         // 上流の無いリスナーは bind の段で飛ばしてある（警告も出してある）
@@ -201,7 +210,8 @@ pub fn spawn_l4_listeners(
                 let listener_counter = listener_counter.clone();
                 let health_state = health_state.clone();
 
-                thread::spawn(move || {
+                // B-518: join する（停止ではセッションを待たずに受信のループを抜ける）
+                handles.push(thread::spawn(move || {
                     crate::runtime::block_on(async move {
                         handle_l4_udp_listener(
                             listen_addr,
@@ -215,7 +225,9 @@ pub fn spawn_l4_listeners(
                         )
                         .await;
                     });
-                });
+                    // B-118: 残ったセッションのタスクをスレッドローカルが生きているうちに破棄する
+                    crate::runtime::shutdown_thread();
+                }));
             }
             L4Sockets::Tcp {
                 addr: listen_addr,
@@ -281,8 +293,9 @@ pub fn spawn_l4_listeners(
                                     let mut backoff = crate::listener_workers::AcceptBackoff::new();
                                     let backoff_label = format!("L4:{} Worker", config.name);
                                     // B-475: 1 秒の区切りで受理の要求を取り消さない（HTTP のワーカーと同じ。
-                                    // 取り消しと行き違って受理された接続を閉じていた）
-                                    let mut accept = std::pin::pin!(listener.accept());
+                                    // 取り消しと行き違って受理された接続を閉じていた）。B-518: 停止の後に
+                                    // リスナーより先に落とすため Box（ワーカーにつき 1 回の確保）
+                                    let mut accept = Box::pin(listener.accept());
 
                                     loop {
                                         if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -371,15 +384,34 @@ pub fn spawn_l4_listeners(
                                         }
                                     }
 
+                                    // B-518: 停止では受理を止めてリスナーを閉じ（新しい接続は待たせずに断る。
+                                    // 同じポートで待つ別のプロセスがあればそちらへ届く）、リスナーの開いている
+                                    // 接続が無くなるまで、HTTP のワーカーと同じ停止の猶予の期限まで待つ。待つ間も
+                                    // このワーカーの接続は動き続ける。期限を過ぎて残った接続は下の
+                                    // `shutdown_thread` が閉じる
+                                    drop(accept);
+                                    drop(listener);
+                                    crate::config::wait_for_connections(
+                                        &backoff_label,
+                                        thread_id,
+                                        &listener_counter.current,
+                                    )
+                                    .await;
+
                                     info!("[L4:{} Worker {}] stopped", config.name, thread_id);
                                 });
+                                // B-118: 待ちが切れて残った接続のタスクを、スレッドローカルが生きているうちに
+                                // 破棄する（HTTP のワーカーと同じ）
+                                crate::runtime::shutdown_thread();
                             });
 
-                    if let Err(e) = build_result {
-                        error!(
+                    // B-518: `run_server` が join する
+                    match build_result {
+                        Ok(handle) => handles.push(handle),
+                        Err(e) => error!(
                             "[L4:{}] failed to spawn worker thread {}: {}",
                             listener_name_for_err, thread_id, e
-                        );
+                        ),
                     }
                 }
             }
@@ -392,8 +424,16 @@ pub fn spawn_l4_listeners(
 /// TCP はワーカーごとに SO_REUSEPORT のリスナーを持ち（`create_listener`）、接続を登録した
 /// ハンドラで処理する。UDP は従来の L4 UDP と同じく 1 スレッド。ソケットは起動のスレッドが bind 済み
 /// （[`bind_l4_listeners`]。種類はハンドラの種類に合わせて作ってある）。
+///
+/// 停止は `[[l4]]` の中継と同じ（B-518）: スレッドの `JoinHandle` を `handles` へ積み、TCP は受理を止めてリスナーを
+/// 閉じ、開いている接続を停止の猶予の期限まで待つ。
 #[cfg(feature = "l4-handler")]
-fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4Sockets) {
+fn spawn_l4_handler_listener(
+    config: &L4ListenerConfig,
+    name: &str,
+    sockets: L4Sockets,
+    handles: &mut Vec<thread::JoinHandle<()>>,
+) {
     use crate::api::l4::L4Handler;
     let Some(handler) = crate::api::l4::lookup(name) else {
         error!("[L4:{}] unknown handler '{}'", config.name, name);
@@ -414,7 +454,7 @@ fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4S
                 "[L4:{}] starting UDP native handler '{}' on {}",
                 config.name, name, listen_addr
             );
-            thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 crate::runtime::block_on(crate::api::l4::serve_udp(
                     h,
                     socket,
@@ -422,7 +462,7 @@ fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4S
                     listener_name,
                 ));
                 crate::runtime::shutdown_thread();
-            });
+            }));
         }
         (
             L4Handler::Tcp(h),
@@ -448,10 +488,15 @@ fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4S
                             let conn_pool = crate::runtime::TaskPool::new();
                             let mut backoff = crate::listener_workers::AcceptBackoff::new();
                             let backoff_label = format!("L4:{} Worker", listener_name);
-                            // B-475: 1 秒の区切りで受理の要求を取り消さない
-                            let mut accept = std::pin::pin!(listener.accept());
+                            // B-475: 1 秒の区切りで受理の要求を取り消さない。B-518: 停止の後にリスナーより
+                            // 先に落とすため Box（ワーカーにつき 1 回の確保）
+                            let mut accept = Box::pin(listener.accept());
                             loop {
                                 if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+                                    info!(
+                                        "[L4:{} Worker {}] shutting down",
+                                        listener_name, thread_id
+                                    );
                                     break;
                                 }
                                 let accept_result =
@@ -504,14 +549,27 @@ fn spawn_l4_handler_listener(config: &L4ListenerConfig, name: &str, sockets: L4S
                                     },
                                 );
                             }
+                            // B-518: 受理を止めてリスナーを閉じ、開いている接続を停止の猶予の期限まで待つ
+                            // （中継のワーカーと同じ）
+                            drop(accept);
+                            drop(listener);
+                            crate::config::wait_for_connections(
+                                &backoff_label,
+                                thread_id,
+                                &counter.current,
+                            )
+                            .await;
+                            info!("[L4:{} Worker {}] stopped", listener_name, thread_id);
                         });
                         crate::runtime::shutdown_thread();
                     });
-                if let Err(e) = spawned {
-                    error!(
+                // B-518: `run_server` が join する
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => error!(
                         "[L4:{}] failed to spawn worker thread {}: {}",
                         name, thread_id, e
-                    );
+                    ),
                 }
             }
         }

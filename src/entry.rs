@@ -1624,11 +1624,13 @@ pub fn run_server(opts: ServerOptions) -> bool {
             info!("L4 Stream Proxy");
             info!("Listeners: {}", loaded_config.l4_listeners.len());
             info!("============================================");
-            // ソケットは降格の前に bind 済み（B-507）
+            // ソケットは降格の前に bind 済み（B-507）。L4 のスレッドも下で HTTP のワーカーと一緒に join する
+            // （B-518。停止では開いている L4 の接続を、HTTP と同じ停止の猶予の期限まで待つ）
             crate::l4::server::spawn_l4_listeners(
                 &loaded_config.l4_listeners,
                 bound_l4,
                 loaded_config.performance.cpu_affinity,
+                &mut handles,
             );
         }
     }

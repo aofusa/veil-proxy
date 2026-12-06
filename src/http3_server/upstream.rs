@@ -512,9 +512,8 @@ pub async fn run_http3_server_async(
                     "[HTTP/3] Initiating graceful shutdown ({} connections)",
                     conns.len()
                 );
-                now + Duration::from_secs(
-                    crate::config::GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed),
-                )
+                // B-518: 期限は HTTP・`[[l4]]` のワーカーと共有する（シグナルの時刻から数える）
+                crate::config::graceful_shutdown_deadline()
             });
             if drain_ticket.report(!conns.is_empty()) {
                 if conns.is_empty() {

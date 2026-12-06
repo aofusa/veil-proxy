@@ -60,6 +60,24 @@ pub fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
 /// 起動時に設定ファイルから読み込まれ、ワーカースレッドがドレイン待機時に参照
 pub static GRACEFUL_SHUTDOWN_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(30);
 
+/// 停止の猶予の期限（B-518。[`graceful_shutdown_deadline`] が最初に呼ばれたときに決める）
+static SHUTDOWN_DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 停止の猶予の期限。最初に呼ばれた時刻に `graceful_shutdown_timeout_secs` を足して決め、以後はどのワーカーにも
+/// 同じ時刻を返す（HTTP の `drain_connections`・HTTP/3・`[[l4]]` の TCP の待ちが同じ期限で終わる）。SIGINT・SIGTERM は
+/// 受けたスレッドが旗を立てた直後に呼ぶ（`server::setup_signal_handler`）。ほかの経路（ライブラリの `shutdown`・
+/// メッシュの管理 API）では、最初に停止を始めたワーカーの時刻になる（受理の待ちの区切りの 1 秒以内）。
+///
+/// B-518: 以前はワーカーごとに、停止に気づいた時刻から数えていた（受理の待ちの区切りの分だけワーカーごとにずれる）。
+/// `[[l4]]` のワーカーを join するようになったので、HTTP の待ちの後にもう 1 回まるごと待つことが無いよう、期限を共有する。
+/// `SHUTDOWN_FLAG` と同じくプロセスで 1 回だけ決める（旗を下ろす経路は無い）。
+pub fn graceful_shutdown_deadline() -> std::time::Instant {
+    *SHUTDOWN_DEADLINE.get_or_init(|| {
+        std::time::Instant::now()
+            + Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed))
+    })
+}
+
 // secure_zero, secure_clear_arc_vec は crate::system モジュールに移動しました。
 
 // ====================
@@ -81,9 +99,7 @@ pub static CURRENT_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 /// * `worker_type` - ワーカーの種類（ログ表示用）
 /// * `thread_id` - スレッドID（ログ表示用）
 pub async fn drain_connections(worker_type: &str, thread_id: usize) {
-    let timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed);
-
-    if timeout_secs == 0 {
+    if GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed) == 0 {
         // タイムアウト0の場合は即座に終了（既存の動作）
         return;
     }
@@ -92,11 +108,30 @@ pub async fn drain_connections(worker_type: &str, thread_id: usize) {
     // すぐ閉じさせる。処理中の要求は待ち、応答を返して次の待ちに入った時点で閉じる。
     crate::runtime::time::expire_idle_timeouts();
 
+    wait_for_connections(worker_type, thread_id, &CURRENT_CONNECTIONS).await;
+}
+
+/// 停止のとき、`connections` の数える接続が無くなるか、停止の猶予の期限（[`graceful_shutdown_deadline`]）まで待つ。
+///
+/// 待つ間もこのワーカーの接続のタスクは同じイベントループで動き続ける。期限を過ぎて残った接続は、呼び出し元の
+/// `block_on` の後の `runtime::shutdown_thread` が閉じる。待ちは 100ms ごとに数を見るだけ（接続の側には何も足さない）。
+/// `graceful_shutdown_timeout_secs = 0` なら待たない。
+///
+/// B-518: HTTP（`CURRENT_CONNECTIONS`）と `[[l4]]` の TCP（リスナーごとの `L4ConnectionCounter`）で共通にした。
+pub async fn wait_for_connections(worker_type: &str, thread_id: usize, connections: &AtomicUsize) {
+    let timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT_SECS.load(Ordering::Relaxed);
+    if timeout_secs == 0 {
+        return;
+    }
+    let deadline = graceful_shutdown_deadline();
     let start = std::time::Instant::now();
-    let drain_timeout = Duration::from_secs(timeout_secs);
+
+    // B-518: 接続はタスクの先頭で数える（受理の周回で作ったタスクは、最初に poll されるまで数に入らない）。
+    // 受理を止める直前の周回で受けた接続を数えさせるため、先に 1 回譲る（譲る間に F-187 で起こした待ちも閉じる）
+    crate::runtime::yield_now().await;
 
     // 初期接続数を確認
-    let initial_connections = CURRENT_CONNECTIONS.load(Ordering::Relaxed);
+    let initial_connections = connections.load(Ordering::Relaxed);
     if initial_connections == 0 {
         info!(
             "[{} {}] No active connections, proceeding with shutdown",
@@ -110,28 +145,27 @@ pub async fn drain_connections(worker_type: &str, thread_id: usize) {
         worker_type, thread_id, initial_connections, timeout_secs
     );
 
-    // 接続数が0になるかタイムアウトするまで待機
-    while CURRENT_CONNECTIONS.load(Ordering::Relaxed) > 0 {
-        if start.elapsed() > drain_timeout {
-            let remaining = CURRENT_CONNECTIONS.load(Ordering::Relaxed);
+    // 接続数が0になるか期限まで待機
+    loop {
+        if connections.load(Ordering::Relaxed) == 0 {
+            info!(
+                "[{} {}] All connections drained in {:.1}s",
+                worker_type,
+                thread_id,
+                start.elapsed().as_secs_f64()
+            );
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let remaining = connections.load(Ordering::Relaxed);
             warn!(
                 "[{} {}] Drain timeout after {}s, {} connections still active (forcing shutdown)",
                 worker_type, thread_id, timeout_secs, remaining
             );
-            break;
+            return;
         }
-        crate::runtime::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let elapsed = start.elapsed();
-    let remaining = CURRENT_CONNECTIONS.load(Ordering::Relaxed);
-    if remaining == 0 {
-        info!(
-            "[{} {}] All connections drained in {:.1}s",
-            worker_type,
-            thread_id,
-            elapsed.as_secs_f64()
-        );
+        crate::runtime::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
     }
 }
 
