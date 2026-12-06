@@ -116,6 +116,32 @@ fn h1_tls_fetch(
     Ok(r)
 }
 
+/// HTTP/2 で、HEADERS を先に届けてから本文の DATA を送る POST（応答のステータスを返す）。同じ読み込みに本文の全量が
+/// 見えると溜める経路で起動して下見を通らない（F-298）ので、HEADERS の後で待つ。本文を待たずに走る経路の解決と
+/// 検査（`h2_route_streaming_plan`）を通す（F-337）
+fn h2_post_split(tls: bool, port: u16, path: &str, body: &[u8]) -> Result<u16, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = bytes::Bytes::copy_from_slice(body);
+    let req = h2_request(tls, port, "POST", path, &[]);
+    rt.block_on(async move {
+        let run = async move {
+            let mut client = h2_connect(tls, port).await?;
+            let (resp, mut send) = client.send_request(req, false).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // 先に応答が来てストリームが閉じていれば送れない（応答はそのまま読む）
+            let _ = send.send_data(body, true);
+            let resp = resp.await.map_err(|e| e.to_string())?;
+            Ok::<u16, String>(resp.status().as_u16())
+        };
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .map_err(|_| "split POST timed out".to_string())?
+    })
+}
+
 fn text_body(len: usize) -> Vec<u8> {
     (0..len).map(|i| b'a' + (i % 26) as u8).collect()
 }
@@ -481,6 +507,34 @@ allowed_methods = ["GET", "HEAD"]
 
 [[route]]
 [route.conditions]
+path = "/ipdeny/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[route.security]
+denied_ips = ["10.0.0.0/8", "127.0.0.0/8"]
+
+[[route]]
+[route.conditions]
+path = "/ipmiss/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[route.security]
+allowed_ips = ["10.0.0.0/8", "2001:db8::/32"]
+
+[[route]]
+[route.conditions]
+path = "/ipallow/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[route.security]
+allowed_ips = ["10.0.0.0/8", "::ffff:127.0.0.0/104"]
+denied_ips = ["127.0.0.2"]
+
+[[route]]
+[route.conditions]
 path = "/cors"
 [route.action]
 type = "Respond"
@@ -760,6 +814,61 @@ preserve_path = true
                 status_is(&r, 405)?;
                 let g = get(p, "/getonly", &[])?;
                 status_is(&g, 200)?;
+                Ok(())
+            }),
+        ),
+        (
+            // F-337: IP 制限（設定のロードで作った IpFilter で照合する）。HTTP/2 は HEADERS と本文を分けて送る POST
+            // （本文を待たずに走るストリーミングの下見）でも確かめる
+            "IP restriction (allowed_ips / denied_ips)",
+            Box::new(|p| {
+                let body = text_body(3000);
+                for (prefix, tag, want) in [
+                    ("/ipdeny", "ipd", 403),
+                    ("/ipmiss", "ipm", 403),
+                    ("/ipallow", "ipa", 200),
+                ] {
+                    let g = format!("{prefix}/{tag}-g-{}", p.name());
+                    status_is(&get(p, &g, &[])?, want)?;
+                    let post = format!("{prefix}/{tag}-p-{}", p.name());
+                    status_is(&mfetch(p, ports, "POST", &post, &[], &body)?, want)?;
+                    let mut sent = vec![
+                        (format!("/{tag}-g-{} ", p.name()), false),
+                        (format!("/{tag}-p-{} ", p.name()), true),
+                    ];
+                    let split_tls = match p {
+                        MProto::H2c => Some(false),
+                        MProto::H2Tls => Some(true),
+                        _ => None,
+                    };
+                    if let Some(tls) = split_tls {
+                        let port = if tls { ports.tls } else { ports.clear };
+                        let split = format!("{prefix}/{tag}-s-{}", p.name());
+                        let st = h2_post_split(tls, port, &split, &body)?;
+                        check!(st == want, "split POST {split}: status {st} (want {want})");
+                        sent.push((format!("/{tag}-s-{} ", p.name()), true));
+                    }
+                    for (needle, has_body) in sent {
+                        let n = seen_count(&seen, &needle);
+                        if want != 200 {
+                            check!(n == 0, "upstream saw the rejected request {needle:?}");
+                            continue;
+                        }
+                        check!(n == 1, "upstream saw {needle:?} {n} times (want 1)");
+                        if has_body {
+                            let s = seen.lock().unwrap();
+                            let up = s
+                                .iter()
+                                .find(|s| s.head.contains(&needle))
+                                .ok_or("upstream did not see the POST")?;
+                            check!(
+                                up.complete && up.body == body,
+                                "upstream body for {needle:?} differs ({} bytes)",
+                                up.body.len()
+                            );
+                        }
+                    }
+                }
                 Ok(())
             }),
         ),
