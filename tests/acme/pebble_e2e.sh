@@ -107,24 +107,24 @@ for _ in $(seq 1 60); do
   case "$(issuer)" in *Pebble*) ok=1; break;; esac
   sleep 1
 done
-[ "$ok" = 1 ] || { echo "FAIL: certificate not issued by Pebble"; tail -40 "$WORK/veil.log"; exit 1; }
+[ "$ok" = 1 ] || { echo "FAIL: certificate not issued by Pebble"; cat "$WORK/veil.log"; exit 1; }
 echo "ok: certificate issued via HTTP-01 and hot-reloaded ($(issuer))"
 body=$(curl -s --resolve "$DOMAIN:$PORT:127.0.0.1" -k "https://$DOMAIN:$PORT/")
-[ "$body" = "acme ok" ] || { echo "FAIL: body '$body'"; exit 1; }
+[ "$body" = "acme ok" ] || { echo "FAIL: body '$body'"; cat "$WORK/veil.log"; exit 1; }
 echo "ok: HTTPS serves content with the issued certificate"
-[ -f "$WORK/acme/account.key" ] && [ ! -f "$WORK/acme/placeholder" ] || { echo "FAIL: storage state"; ls -la "$WORK/acme"; exit 1; }
-perm=$(stat -c %a "$WORK/tls/key.pem"); [ "$perm" = 600 ] || { echo "FAIL: key mode $perm"; exit 1; }
+[ -f "$WORK/acme/account.key" ] && [ ! -f "$WORK/acme/placeholder" ] || { echo "FAIL: storage state"; ls -la "$WORK/acme"; cat "$WORK/veil.log"; exit 1; }
+perm=$(stat -c %a "$WORK/tls/key.pem"); [ "$perm" = 600 ] || { echo "FAIL: key mode $perm"; cat "$WORK/veil.log"; exit 1; }
 echo "ok: account key stored, placeholder removed, private key mode 600"
 curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" "http://127.0.0.1:5002/some/path" -H "Host: $DOMAIN" | grep -q "301 https://$DOMAIN/some/path" \
   && echo "ok: challenge listener redirects other paths to https"
 if [ -n "$DROP_USER" ]; then
   owner="$(ps -o user= -p "$VEIL_PID" | tr -d ' ')"
-  [ "$owner" = "$DROP_USER" ] || { echo "FAIL: veil runs as '$owner', not $DROP_USER"; exit 1; }
+  [ "$owner" = "$DROP_USER" ] || { echo "FAIL: veil runs as '$owner', not $DROP_USER"; cat "$WORK/veil.log"; exit 1; }
   for f in "$WORK/acme" "$WORK/acme/account.key" "$WORK/tls" "$WORK/tls/key.pem" "$WORK/tls/cert.pem"; do
     o="$(stat -c %U "$f")"
-    [ "$o" = "$DROP_USER" ] || { echo "FAIL: $f is owned by $o, not $DROP_USER"; ls -la "$WORK/acme" "$WORK/tls"; exit 1; }
+    [ "$o" = "$DROP_USER" ] || { echo "FAIL: $f is owned by $o, not $DROP_USER"; ls -la "$WORK/acme" "$WORK/tls"; cat "$WORK/veil.log"; exit 1; }
   done
-  if grep -q "issuance failed" "$WORK/veil.log"; then echo "FAIL: an issuance attempt failed"; grep "ACME" "$WORK/veil.log"; exit 1; fi
+  if grep -q "issuance failed" "$WORK/veil.log"; then echo "FAIL: an issuance attempt failed"; cat "$WORK/veil.log"; exit 1; fi
   echo "ok: veil dropped to $DROP_USER, owns the storage and certificate directories it created, and issued the certificate"
 fi
 echo PASS

@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 const JOSE: &str = "application/jose+json";
 const LIMIT: usize = 1024 * 1024;
+/// badNonce で再試行する回数（B-529。初回と合わせて 4 回まで送る）。
+/// 試験用の CA（Pebble）は有効な nonce も一定の割合で拒否するので、1 回では足りない。
+const BAD_NONCE_RETRIES: usize = 3;
 
 pub struct AcmeClient<'a> {
     http: &'a HttpClient,
@@ -66,10 +69,10 @@ impl<'a> AcmeClient<'a> {
             .ok_or_else(|| "ACME server did not return a Replay-Nonce".to_string())
     }
 
-    /// JWS で POST する（`payload` が `None` なら POST-as-GET）。badNonce は 1 回だけ再試行。
+    /// JWS で POST する（`payload` が `None` なら POST-as-GET）。badNonce は `BAD_NONCE_RETRIES` 回まで再試行（待たない）。
     fn post(&mut self, url: &str, payload: Option<&Value>) -> Result<HttpResponse, String> {
         self.check_url(url)?;
-        for attempt in 0..2 {
+        for attempt in 0..=BAD_NONCE_RETRIES {
             let nonce = self.fresh_nonce()?;
             let body = self.key.sign(url, &nonce, self.kid.as_deref(), payload)?;
             let r = self
@@ -78,9 +81,16 @@ impl<'a> AcmeClient<'a> {
             if let Some(n) = r.header("replay-nonce") {
                 self.nonce = Some(n.to_string());
             }
-            if r.status == 400 && attempt == 0 {
+            if r.status == 400 {
                 let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
                 if v["type"].as_str() == Some("urn:ietf:params:acme:error:badNonce") {
+                    if attempt == BAD_NONCE_RETRIES {
+                        return Err(format!(
+                            "ACME {}: the server rejected the nonce {} times (badNonce)",
+                            url,
+                            attempt + 1
+                        ));
+                    }
                     continue;
                 }
             }
@@ -94,7 +104,7 @@ impl<'a> AcmeClient<'a> {
             }
             return Ok(r);
         }
-        Err("ACME: repeated badNonce".into())
+        unreachable!("the last attempt returns above")
     }
 
     /// アカウントを作る（既にあれば同じアカウントが返る）。
@@ -248,5 +258,143 @@ mod tests {
         assert!(check_server_url(true, "https://acme.example/order/1").is_ok());
         assert!(check_server_url(true, "http://127.0.0.1:6379/x").is_err());
         assert!(check_server_url(false, "http://pebble:14000/order/1").is_ok());
+    }
+
+    /// 最小の ACME サーバ（平文の http。ディレクトリ・HEAD・POST の `posts` 件だけ受けて終わる）。
+    /// `post_reply` は n 番目（0 始まり）の POST への (状態, 本文)。戻り値は、ディレクトリの URL と、
+    /// 受けた POST の保護ヘッダの nonce を返すスレッド。
+    fn fake_server(
+        post_reply: impl Fn(usize) -> (u16, String) + Send + 'static,
+        posts: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let b2 = base.clone();
+        let h = std::thread::spawn(move || {
+            let mut nonces = Vec::new();
+            let mut n_post = 0usize;
+            let mut served = 0usize;
+            while served < posts + 2 {
+                let (mut c, _) = l.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, clen) = loop {
+                    let n = c.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..i]).to_lowercase();
+                        let clen = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (i + 4, clen);
+                    }
+                };
+                while raw.len() < head_end + clen {
+                    let n = c.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let line =
+                    String::from_utf8_lossy(&raw[..raw.iter().position(|&b| b == b'\r').unwrap()])
+                        .to_string();
+                let (status, body, nonce): (u16, String, String) = if line.starts_with("GET ") {
+                    (
+                        200,
+                        format!("{{\"newNonce\":\"{}/nonce\"}}", b2),
+                        String::new(),
+                    )
+                } else if line.starts_with("HEAD ") {
+                    (200, String::new(), "nonce-0".to_string())
+                } else {
+                    let v: Value = serde_json::from_slice(&raw[head_end..]).unwrap();
+                    let prot = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        v["protected"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let p: Value = serde_json::from_slice(&prot).unwrap();
+                    nonces.push(p["nonce"].as_str().unwrap().to_string());
+                    let (st, b) = post_reply(n_post);
+                    n_post += 1;
+                    (st, b, format!("nonce-{}", n_post))
+                };
+                served += 1;
+                let nh = if nonce.is_empty() {
+                    String::new()
+                } else {
+                    format!("Replay-Nonce: {}\r\n", nonce)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} X\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    nh,
+                    body.len(),
+                    body
+                );
+                let _ = c.write_all(resp.as_bytes());
+            }
+            nonces
+        });
+        (format!("{}/dir", base), h)
+    }
+
+    const BAD_NONCE: &str = "{\"type\":\"urn:ietf:params:acme:error:badNonce\"}";
+
+    fn run_post(
+        reply: impl Fn(usize) -> (u16, String) + Send + 'static,
+        posts: usize,
+    ) -> (Result<u16, String>, Vec<String>) {
+        let (dir_url, h) = fake_server(reply, posts);
+        // ディレクトリは GET で取るので、`newNonce` の URL だけあればよい
+        let http = HttpClient::new(&Default::default(), Duration::from_secs(5)).unwrap();
+        let key = AccountKey::generate().unwrap();
+        let mut c = AcmeClient::new(&http, &key, &dir_url).unwrap();
+        let url = c.dir_url("newNonce").unwrap().replace("/nonce", "/x");
+        let r = c.post(&url, None).map(|r| r.status);
+        (r, h.join().unwrap())
+    }
+
+    // B-529: badNonce は 3 回まで再試行し、毎回、直前の応答の nonce を使う
+    #[test]
+    fn post_retries_bad_nonce_three_times() {
+        let (r, nonces) = run_post(
+            |i| {
+                if i < 3 {
+                    (400, BAD_NONCE.into())
+                } else {
+                    (200, "{}".into())
+                }
+            },
+            4,
+        );
+        assert_eq!(r, Ok(200));
+        assert_eq!(nonces, ["nonce-0", "nonce-1", "nonce-2", "nonce-3"]);
+    }
+
+    // B-529: 全部拒否されたら、ちょうど 4 回送って明確なエラーにする
+    #[test]
+    fn post_gives_up_after_four_bad_nonces() {
+        let (r, nonces) = run_post(|_| (400, BAD_NONCE.into()), 4);
+        let e = r.unwrap_err();
+        assert!(e.contains("rejected the nonce 4 times (badNonce)"), "{}", e);
+        assert_eq!(nonces.len(), 4);
+    }
+
+    // B-529: badNonce 以外の 400 は再試行しない
+    #[test]
+    fn post_does_not_retry_other_errors() {
+        let (r, nonces) = run_post(
+            |_| {
+                (
+                    400,
+                    "{\"type\":\"urn:ietf:params:acme:error:malformed\"}".into(),
+                )
+            },
+            1,
+        );
+        assert!(r.unwrap_err().contains("returned 400"));
+        assert_eq!(nonces.len(), 1);
     }
 }
