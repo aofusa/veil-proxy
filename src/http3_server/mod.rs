@@ -2177,24 +2177,29 @@ impl Http3Handler {
         }
 
         // --- ルーティング ---
-        let headers_raw: Vec<(&[u8], &[u8])> = headers
-            .iter()
-            .filter(|h| !h.name().starts_with(b":"))
-            .map(|h| (h.name(), h.value()))
-            .collect();
         let query_start = path.iter().position(|&b| b == b'?');
         let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
         let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
 
-        let backend_result = crate::l7::resolve_route_in(
-            &config,
-            authority,
-            path_wo_query,
-            method,
-            &headers_raw,
-            raw_query,
-            &self.peer_addr,
-            false,
+        // 経路の解決用のヘッダ（疑似ヘッダを除く）は要求ごとに `Vec` へ集めず、配列に並べる（F-337）
+        let peer_addr = &self.peer_addr;
+        let backend_result = crate::l7::with_route_headers(
+            headers
+                .iter()
+                .filter(|h| !h.name().starts_with(b":"))
+                .map(|h| (h.name(), h.value())),
+            |headers_raw| {
+                crate::l7::resolve_route_in(
+                    &config,
+                    authority,
+                    path_wo_query,
+                    method,
+                    headers_raw,
+                    raw_query,
+                    peer_addr,
+                    false,
+                )
+            },
         );
 
         // F-324: バッファ経路へ回す要求には、ここで引いたルートを渡す（タスクは設定を読み直さず、ルートも引き直さない）。

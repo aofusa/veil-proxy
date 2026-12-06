@@ -2505,27 +2505,30 @@ fn h3_route_request(
         }
     }
 
-    // ヘッダーをゼロコピーのバイト列スライスとして参照（HashMap 不要）
-    let headers_raw: Vec<(&[u8], &[u8])> = headers
-        .iter()
-        .filter(|h| !h.name().starts_with(b":")) // 疑似ヘッダーを除外
-        .map(|h| (h.name(), h.value()))
-        .collect();
-
     // パス/クエリ分離（スキャンを1回に統一）
     let query_start_pos = path.iter().position(|&b| b == b'?');
     let raw_query: &[u8] = query_start_pos.map(|i| &path[i + 1..]).unwrap_or(b"");
     let path_without_query = query_start_pos.map(|i| &path[..i]).unwrap_or(path);
 
-    let route = crate::l7::resolve_route_in(
-        config,
-        authority,
-        path_without_query,
-        method,
-        &headers_raw,
-        raw_query,
-        peer_addr,
-        true,
+    // ヘッダーをゼロコピーのバイト列スライスとして参照する（疑似ヘッダーを除外）。F-337: 要求ごとに `Vec` へ集めず、
+    // この同期関数のフレームの配列に並べる
+    let route = crate::l7::with_route_headers(
+        headers
+            .iter()
+            .filter(|h| !h.name().starts_with(b":"))
+            .map(|h| (h.name(), h.value())),
+        |headers_raw| {
+            crate::l7::resolve_route_in(
+                config,
+                authority,
+                path_without_query,
+                method,
+                headers_raw,
+                raw_query,
+                peer_addr,
+                true,
+            )
+        },
     );
     #[cfg(feature = "wasm")]
     let wasm_engine = route

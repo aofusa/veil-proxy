@@ -243,26 +243,27 @@ pub(crate) async fn serve(
         return (301, 0, 0);
     }
 
-    let headers_raw: Vec<(&[u8], &[u8])> = req
-        .headers
-        .iter()
-        .map(|(n, v)| (n.as_ref(), v.as_ref()))
-        .collect();
     let (path_wo_query, raw_query) = crate::l7::split_query(&req.path);
-    // RFC 8441 §5: ルートの照合・検査は GET の要求として行う
-    let Some(route) = crate::l7::resolve_route(
-        &req.authority,
-        path_wo_query,
-        b"GET",
-        &headers_raw,
-        raw_query,
-        &req.client_addr,
-        true,
-    ) else {
+    // RFC 8441 §5: ルートの照合・検査は GET の要求として行う。経路の解決用のヘッダは `Vec` へ集めず、配列に並べる
+    // （`.await` をまたがない。F-337）
+    let route = crate::l7::with_route_headers(
+        req.headers.iter().map(|(n, v)| (&n[..], &v[..])),
+        |headers_raw| {
+            crate::l7::resolve_route(
+                &req.authority,
+                path_wo_query,
+                b"GET",
+                headers_raw,
+                raw_query,
+                &req.client_addr,
+                true,
+            )
+        },
+    );
+    let Some(route) = route else {
         let r = out.error(404, b"Not Found").await;
         return (r.0, r.1, 0);
     };
-    drop(headers_raw);
     let (prefix, backend) = (&route.prefix, &route.backend);
 
     // ハンドラのルート（F-262 の WebSocket ハンドラを HTTP/2・HTTP/3 のストリームの上で動かす）
