@@ -144,6 +144,15 @@ fn main() -> Result<(), veil::api::Error> {
 handler pool), `state(value)`, `config(cfg)`, `without_macro_routes()` and `on_setup(f)` (runs once before the
 routes are registered).
 
+**A failed start is an error.** `App::run`, `veil::serve`, `serve_blocking` and `serve_with_router` return
+`Ok(())` only after a server that started has stopped. An invalid configuration, a route conflict or a failing
+`on_setup` function returns `Err` with the reason before any listener opens. A failure while the server starts
+(a port that is already in use, a certificate that cannot be loaded, a sandbox or privilege drop that fails)
+returns `Err` as soon as the start stops, with the message `the server failed to start; ...`; the reason is
+written to standard error or to the error log (`[logging] error_file_path`). A `main` that returns the result, as
+above, then exits with status 1. The [C API](#c-api) returns `VEIL_ERR_RUNTIME` and [Python](#python) raises
+`RuntimeError` in the same cases.
+
 ## Configuration in library mode
 
 The library has its own **default configuration** (embedded in the crate, `src/api/default_config.toml`):
@@ -1171,6 +1180,10 @@ generated for C routes too (pass an Operation Object as JSON to `veil_register_r
 Settings are applied with `veil_config_set(cfg, "server.threads", "4")`, and `VEIL_OVERRIDE_<n>` works as usual.
 `veil_run` (and `App::run` in Rust) sets `SIGPIPE` to be ignored for the whole process, so that a client closing
 its connection while a file or proxied body is being sent does not kill the program.
+`veil_run` returns `VEIL_OK` after a server that started has stopped. A server that cannot start returns
+`VEIL_ERR_RUNTIME`: `veil_last_error()` gives the reason for an invalid configuration or route, and says that the
+server failed to start when it stopped while starting (a port that is already in use, for example), whose reason
+is on standard error or in the error log.
 Details (ownership table, error codes, API list): [crates/veil-capi/README.md](../../crates/veil-capi/README.md).
 Example: [examples/api/c-hello/](../../examples/api/c-hello/).
 
@@ -1220,7 +1233,8 @@ interoperability checks as the Rust gRPC example).
   `veil_config_on_worker_start` (`veil_worker_info_t`), `veil_config_on_shutdown` (after the server stopped and
   the handler pool finished the jobs of its requests; if jobs are still running after
   `[server] graceful_shutdown_timeout_secs`, at least one second, the shutdown functions are not called so that the
-  state they free stays valid).
+  state they free stays valid). Shutdown functions are called whenever every startup function succeeded, also
+  when the server then failed to start, so that what the startup functions set up is released.
 - `veil_config_cors(cfg, &veil_cors_t)` (CORS with preflight answers), `veil_config_serve_dir(cfg, prefix, dir,
   &veil_serve_options_t)` (veil's file server), `veil_grpc_reflection(cfg, data, len)` (gRPC server reflection from a
   `FileDescriptorSet`).
@@ -1324,6 +1338,10 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # blocks (exposed; defau
   loop per handler-pool thread. `veil.App(lifespan=...)`, `@app.on_startup` / `@app.on_shutdown` and
   `@app.on_event("startup" | "shutdown")` run on the loop before the listeners open and after the server stopped
   (a failing startup exits with status 1); a dict yielded by the lifespan is merged into `app.state`.
+  `veil.run()` and `app.run()` raise `RuntimeError` when the server cannot start: an invalid configuration (the
+  message gives the reason), or a failure while it starts, such as a port that is already in use (the reason is on
+  standard error or in the error log). The part of the lifespan after `yield` and the `on_shutdown` functions still
+  run before it is raised; uncaught, it ends the script with status 1.
 - **WebSocket** with the names of Starlette / FastAPI: `@app.websocket("/ws")` on
   `async def f(websocket: veil.WebSocket)` (`accept`, `receive_text/bytes/json`, `iter_text/bytes/json`,
   `send_text/bytes/json`, `close`, `veil.WebSocketDisconnect`) and `veil.WebSocketEndpoint` classes. The route's

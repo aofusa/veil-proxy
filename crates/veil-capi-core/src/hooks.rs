@@ -513,8 +513,9 @@ pub unsafe extern "C" fn veil_config_on_startup(
 }
 
 /// Adds a function called after the server stopped (after all workers ended and the jobs they gave the handler pool
-/// finished, just before `veil_run` returns, on its thread). They run in reverse registration order, only when the
-/// server had started. If handler jobs are still running `[server] graceful_shutdown_timeout_secs` (at least one
+/// finished, just before `veil_run` returns, on its thread). They run in reverse registration order, only when every
+/// startup function succeeded (also when the server then failed to start, so that what the startup functions set up
+/// is released). If handler jobs are still running `[server] graceful_shutdown_timeout_secs` (at least one
 /// second) after the server stopped, the functions are not called, so that the state they free stays valid.
 ///
 /// # Safety

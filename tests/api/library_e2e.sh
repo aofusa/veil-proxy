@@ -113,6 +113,37 @@ expect() { # expect <name> <expected-substring> <command...>
   local got; got="$("$@" 2>&1)"
   if [[ "$got" == *"$want"* ]]; then ok "$name"; else bad "$name: want '$want' got '${got:0:300}'"; fi
 }
+# B-517: 起動に失敗したサーバ（ポートが使用中など）は、成功（0）でなく失敗で、すぐに戻る（以前のライブラリは起動の失敗でも
+# 成功を返し、C の main・Python のスクリプトは 0 で終わっていた）。
+# hold_port: 空いたポートを SO_REUSEPORT の無いソケットで待ち受けたままにする（番号は HELD_PORT、持つプロセスは HOLD_PID）。
+# veil のリスナーは SO_REUSEPORT（Windows は SO_EXCLUSIVEADDRUSE）で bind するので、このポートへは bind できない
+hold_port() {
+  local f="$TMPD/held-port"; rm -f "$f"
+  "$PY3" -I -c '
+import os, socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(16)
+with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(s.getsockname()[1]))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(600)' "$f" >/dev/null 2>&1 &
+  HOLD_PID=$!; PIDS+=("$HOLD_PID")
+  HELD_PORT=""
+  for _ in $(seq 1 100); do [ -s "$f" ] && break; sleep 0.1; done
+  HELD_PORT="$(cat "$f" 2>/dev/null)"
+  [ -n "$HELD_PORT" ]
+}
+# expect_start_failure <名前> <ログ> <期待する文字列（| 区切り）> <コマンド...>: コマンドが 30 秒以内に 0 以外で終わり、
+# 出力に期待する文字列が全部あること
+expect_start_failure() {
+  local name="$1" log="$2" wants="$3"; shift 3
+  local t0=$SECONDS rc w miss="" ws
+  tmo 30 "$@" > "$log" 2>&1; rc=$?
+  IFS='|' read -r -a ws <<<"$wants"
+  for w in "${ws[@]}"; do grep -a -q -F -- "$w" "$log" || miss="$miss '$w'"; done
+  if [ "$rc" = 0 ]; then bad "$name: exited with status 0: $(tail -3 "$log" | tr '\n' ' ')"
+  elif [ "$rc" = 124 ]; then bad "$name: did not return within 30 s"
+  elif [ -n "$miss" ]; then bad "$name: missing$miss in: $(tail -5 "$log" | tr '\n' ' ')"
+  else ok "$name (exit status $rc after $((SECONDS - t0)) s)"; fi
+}
 # rss_after <pid>: 「数秒の間の最小の RSS（KiB）」と「直後の RSS」。アロケータは空き領域をワーカーのアイドル点で
 # 返す（alloc_tune::idle_tick。FreeBSD の libc jemalloc は decay）ので、直後の値だけでは解放済みの領域が残って見える
 rss_after() {
@@ -195,6 +226,10 @@ print("ce=%s sha=%s" % (ce, hashlib.sha256(body).hexdigest()))' "$TMPD/h3.out"
 
 run_rust() {
   echo "== Rust (examples/api/rust-showcase)"
+  # 起動の失敗（ポートが使用中・壊れた証明書）で App::run・veil::serve が Err を返す（試験は子プロセスで起動する）
+  (cd "$ROOT" && cargo test -q $NODEF --features "$FULL,handler" --test library_startup) > "$TMPD/startup.log" 2>&1 \
+    && ok "startup failures return Err (tests/library_startup.rs)" \
+    || { bad "tests/library_startup.rs"; tail -30 "$TMPD/startup.log" | sed 's/^/    /'; }
   local T="$ROOT/target/examples-api"
   (cd "$ROOT/examples/api/rust-showcase" && CARGO_TARGET_DIR="$T" cargo build -q) || { bad "build"; return; }
   # 設定に書く upload_tmp_dir はネイティブの veil が開くので、Windows は C:/... の形にする
@@ -509,6 +544,17 @@ run_c() {
     fi
     kill "$PID"; sleep 0.5
   done
+  # 使用中のポートでは veil_run が VEIL_ERR_RUNTIME (-3) を返す（hello.c は理由を出して 1 で終わる）
+  if hold_port; then
+    for bin in hello hello-static; do
+      expect_start_failure "$bin port in use: veil_run returns VEIL_ERR_RUNTIME" "$TMPD/c-$bin-busy.log" \
+        "veil_run failed (-3)|failed to start|Bind error" \
+        env VEIL_LISTEN="127.0.0.1:$HELD_PORT" PATH="$ROOT/target/release:$PATH" "$CH/$bin$EXE"
+    done
+    kill "$HOLD_PID" 2>/dev/null
+  else
+    bad "hold a port for the port-in-use check"
+  fi
 }
 
 # Windows: MSVC（vcvars64.bat。VCVARS で指定、既定は vswhere で探す）で hello.c をビルドする
@@ -686,6 +732,15 @@ run_python() {
   (cd "$ROOT/crates/veil-python" && "$PY" -I tests/test_native.py) >/dev/null 2>&1 && ok "native request / fast call (F-212)" || bad "native request / fast call"
   (cd "$ROOT/crates/veil-python" && "$PY" -I tests/test_lane.py) > "$TMPD/lane.log" 2>&1 && ok "handler threads (test_lane.py)" || { bad "handler threads (test_lane.py)"; sed 's/^/   /' "$TMPD/lane.log"; }
   (cd "$ROOT/crates/veil-python" && PYTHON="$PY" bash tests/e2e.sh) > "$TMPD/py.log" 2>&1 && ok "e2e.sh (both examples)" || { bad "e2e.sh"; grep -E "FAIL|server" "$TMPD/py.log"; }
+  # 使用中のポートでは veil.run() が RuntimeError を上げる（捕まえないスクリプトは 1 で終わる）
+  if hold_port; then
+    expect_start_failure "Python port in use: veil.run() raises RuntimeError" "$TMPD/py-busy.log" \
+      "RuntimeError: the server failed to start|Bind error" \
+      env VEIL_LISTEN="127.0.0.1:$HELD_PORT" "$PY" "$ROOT/examples/api/python-hello/app.py"
+    kill "$HOLD_PID" 2>/dev/null
+  else
+    bad "hold a port for the port-in-use check"
+  fi
   run_python_f210 "$PY"
   run_python_ws "$PY"
   run_python_kit "$PY"
@@ -1652,6 +1707,17 @@ print("tasks ok" if not bad and s["started"] == 1 else "bad " + ",".join(bad) + 
   expect "C on_shutdown" "background=" cat "$W/shutdown"
   # ログの水準の欄（"<時刻> <経過>ms ERROR ..."）だけを見る（起動時の "error log (ERROR)" の行は数えない）
   if grep -q -E "panicked|ms (ERROR|WARN) " "$W/log"; then bad "kit log has errors: $(grep -E 'panicked|ms (ERROR|WARN) ' "$W/log" | head -3)"; else ok "kit log has no errors"; fi
+  # 使用中のポートでは veil_run が失敗を返す。起動時の関数は成功しているので、停止後の関数も呼ばれる（作ったものを片付ける）
+  if hold_port; then
+    rm -f "$W/shutdown-busy"
+    expect_start_failure "C kit port in use: veil_run fails" "$W/log-busy" "veil_run:|failed to start|Bind error" \
+      env VEIL_LISTEN="127.0.0.1:$HELD_PORT" VEIL_STATIC_DIR="$W/www" VEIL_DOWNLOAD="$W/report.txt" \
+      VEIL_SHUTDOWN_MARK="$W/shutdown-busy" VEIL_WS_ORIGIN="https://app.example.com" "$CK/kit$EXE"
+    expect "C kit port in use: on_shutdown still runs" "background=0" cat "$W/shutdown-busy"
+    kill "$HOLD_PID" 2>/dev/null
+  else
+    bad "hold a port for the port-in-use check"
+  fi
 }
 
 run_nonregression() {

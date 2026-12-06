@@ -144,8 +144,12 @@ int veil_register_route_ex(veil_config_t *cfg, const char *path, const char *met
 /* ---- 起動・停止 ---- */
 
 /*
- * サーバを起動して停止 (SIGINT / SIGTERM / veil_shutdown) までブロックする。
- * cfg は成功・失敗にかかわらず消費される。成功で 0、失敗で負のエラーコード。
+ * Starts the server and blocks until it stops (SIGINT / SIGTERM / veil_shutdown). cfg is consumed whether the
+ * call succeeds or fails. Returns VEIL_OK after a server that started has stopped, or a negative error code.
+ * A server that cannot start returns VEIL_ERR_RUNTIME: an invalid configuration or route (veil_last_error gives
+ * the reason), or a failure while it starts, such as a port that is already in use or a certificate that
+ * cannot be loaded (veil_last_error says that the server failed to start; the reason is on standard error or in
+ * the error log).
  */
 int veil_run(veil_config_t *cfg);
 
@@ -405,8 +409,9 @@ int veil_response_after_send(veil_response_t *resp, veil_free_fn func, void *use
 
 /* Lifecycle. Startup functions run in order on the thread of veil_run before the listeners open; a non-zero
  * result stops startup (veil_run returns VEIL_ERR_RUNTIME). Shutdown functions run in reverse order on the same
- * thread after the server stopped, only when it had started. veil_run first waits for the jobs the server gave the
- * handler pool (handlers, middleware, after-send functions) to finish; if some are still running after
+ * thread after the server stopped, only when every startup function succeeded (also when the server then failed
+ * to start, so that what the startup functions set up is released). veil_run first waits for the jobs the server
+ * gave the handler pool (handlers, middleware, after-send functions) to finish; if some are still running after
  * [server] graceful_shutdown_timeout_secs (at least one second), the shutdown functions are not called, so that
  * the state they free stays valid. */
 int veil_config_on_startup(veil_config_t *cfg, int (*func)(void *user_data), void *user_data);

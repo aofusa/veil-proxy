@@ -392,7 +392,8 @@ class GrpcCall:
 def run(config: Config, handlers: list[Any]) -> None:
     """Start the server and block until it stops (the GIL is released).
 
-    ``handlers`` maps ``handler_id`` to the Python object registered for it.
+    ``handlers`` maps ``handler_id`` to the Python object registered for it. Raises ``RuntimeError`` when the
+    server cannot start (an invalid configuration, a port that is already in use, ...).
     """
 
 def shutdown() -> None:

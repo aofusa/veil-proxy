@@ -15,6 +15,7 @@ veil のテスト構成と実行手順。機能・ビルドの正典は [../READ
 | E2E（バックエンド実起動） | `tests/e2e_tests/`（`main.rs` + 機能ごとのファイル）+ `tests/e2e_setup.sh` | **`./tests/e2e_setup.sh test`**（下記） |
 | 自己完結 E2E（プロセス単位） | `tests/standalone_e2e.rs` + `tests/standalone/` | `cargo test --test standalone_e2e --features full`（環境変数上書き・証明書差し替え・平文専用サーバ・VDS） |
 | API ライブラリ E2E | `tests/api/library_e2e.sh` | `tests/api/library_e2e.sh all`（Rust・gRPC・C・Python・本体非退行。Linux・macOS・BSD・Windows の Git Bash） |
+| API ライブラリの起動の結果 | `tests/library_startup.rs` | `cargo test --test library_startup --features full,handler`（reactor は `full,epoll,handler`。起動の失敗で `App::run`・`veil::serve` が `Err` を返す） |
 | ACME E2E | `tests/acme/pebble_e2e.sh` | Pebble（docker）で HTTP-01 の発行と差し替え |
 
 補助: `tests/fixtures/`（証明書・config 雛形）、`tests/common/`（共通ヘルパ）、

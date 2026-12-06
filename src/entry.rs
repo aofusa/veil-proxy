@@ -110,13 +110,13 @@ pub fn run() {
     }
     let _ = CONFIG_PATH_SOURCE.set(source);
 
-    run_server(ServerOptions {
+    let started = run_server(ServerOptions {
         config_path,
         test_config: cli_args.test_config,
     });
     // F-247: 起動の途中のエラー（設定の読み込み・bind など）で run_server から戻ったときは終了コード 1 にする
     // （今まで 0 で終わり、systemd の Restart=on-failure やスクリプトが失敗に気づけなかった）
-    if !STARTUP_COMPLETED.load(std::sync::atomic::Ordering::Acquire) {
+    if !started {
         std::process::exit(1);
     }
 }
@@ -129,9 +129,6 @@ const CONFIG_FILE_DOC_URL: &str =
 static CONFIG_PATH_SOURCE: std::sync::OnceLock<crate::config::ConfigPathSource> =
     std::sync::OnceLock::new();
 
-/// 全リスナー・ワーカーの起動を終えたら true（F-247。run_server が起動の途中で戻ったかの判定）
-static STARTUP_COMPLETED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Startup options of the server (independent of CLI parsing; also used by the API library).
 pub struct ServerOptions {
     /// Path of the configuration file (the same path is read again on a SIGHUP reload).
@@ -143,7 +140,16 @@ pub struct ServerOptions {
 /// Loads the configuration file, starts the server and blocks until it stops (SIGINT / SIGTERM or
 /// `server::request_shutdown`). The caller must settle `--override` and environment-variable
 /// overrides beforehand with `config_override::set_global_overrides`.
-pub fn run_server(opts: ServerOptions) {
+///
+/// Returns `true` when every listener and worker started and the server then stopped, and `false`
+/// when the start was aborted (for example the configuration could not be loaded, a port could not
+/// be bound, or the sandbox or the privilege drop failed). The reason for a failed start has been
+/// written to the log or to standard error by then.
+// B-517: 起動を終えたかは呼び出しごとの戻り値で返す。以前はプロセスで 1 個の静的な値（一度立てたら下ろさない）で、
+// バイナリの run だけが見ており、ライブラリの App::run は起動に失敗しても成功を返していた。静的な値は持たないので、
+// 同じプロセスの次の呼び出しが前の呼び出しの値を見ることもない
+#[must_use = "`false` means that the server failed to start"]
+pub fn run_server(opts: ServerOptions) -> bool {
     // 設定ファイルパスをグローバル変数に保存（ホットリロード用）
     CONFIG_PATH.store(Arc::new(opts.config_path.clone()));
     let config_path = opts.config_path;
@@ -209,7 +215,7 @@ pub fn run_server(opts: ServerOptions) {
                         err,
                         "veil: server startup aborted; to allow failures, set allow_security_failures = true in the [security] section"
                     );
-                    return;
+                    return false;
                 }
             }
         }
@@ -226,7 +232,7 @@ pub fn run_server(opts: ServerOptions) {
         Err(e) => {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "veil: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -242,7 +248,7 @@ pub fn run_server(opts: ServerOptions) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("ACME setup error: {}", e);
-            return;
+            return false;
         }
     };
     #[cfg(not(feature = "acme"))]
@@ -258,7 +264,7 @@ pub fn run_server(opts: ServerOptions) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Config load error: {}", e);
-            return;
+            return false;
         }
     };
     #[cfg(not(any(feature = "http3", target_os = "netbsd")))]
@@ -266,7 +272,7 @@ pub fn run_server(opts: ServerOptions) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Config load error: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -315,7 +321,7 @@ pub fn run_server(opts: ServerOptions) {
             Ok(()) => info!("attached to jail \"{}\"", jail_name),
             Err(e) => {
                 error!("failed to attach to jail \"{}\": {}", jail_name, e);
-                return;
+                return false;
             }
         }
     }
@@ -330,7 +336,7 @@ pub fn run_server(opts: ServerOptions) {
         Ok(ids) => ids,
         Err(e) => {
             error!("Failed to drop privileges: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -358,14 +364,14 @@ pub fn run_server(opts: ServerOptions) {
                         Ok(routes) => loaded_config.route = routes,
                         Err(e) => {
                             error!("Config load error inside chroot(\"{}\"): {}", dir, e);
-                            return;
+                            return false;
                         }
                     }
                 }
                 Err(e) => {
                     error!("netbsd: chroot(\"{}\") failed: {}", dir, e);
                     if !loaded_config.global_security.allow_security_failures {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -432,13 +438,13 @@ pub fn run_server(opts: ServerOptions) {
                 }
                 if !all_ok && !loaded_config.global_security.allow_security_failures {
                     error!("unveil: one or more steps failed; aborting startup (set allow_security_failures = true to continue)");
-                    return;
+                    return false;
                 }
             }
             Err(e) => {
                 error!("unveil: failed to collect paths from config: {}", e);
                 if !loaded_config.global_security.allow_security_failures {
-                    return;
+                    return false;
                 }
             }
         }
@@ -764,7 +770,7 @@ pub fn run_server(opts: ServerOptions) {
             if *requested != NamespaceRequest::from(&loaded_config.global_security) {
                 // 先読みと読み込みで設定が違う（起動の途中でファイルが差し替えられた等）
                 error!("The [security] sandbox_unshare_* settings changed while veil was starting; restart veil");
-                return;
+                return false;
             }
             match created {
                 Some(flags) => info!(
@@ -795,7 +801,7 @@ pub fn run_server(opts: ServerOptions) {
                 false
             } else {
                 error!("The [security] enable_sandbox setting changed while veil was starting; restart veil");
-                return;
+                return false;
             }
         }
     };
@@ -828,7 +834,7 @@ pub fn run_server(opts: ServerOptions) {
                 } else {
                     error!("Failed to apply sandbox restrictions: {}", e);
                     error!("Server startup aborted. To allow failures, set allow_security_failures = true in config.toml");
-                    return;
+                    return false;
                 }
             }
         }
@@ -857,8 +863,9 @@ pub fn run_server(opts: ServerOptions) {
     // （降格すると capability が消え、1024 未満のポートを開けない。以前は降格の後に各ワーカーが bind していた）。
     // ワーカーの順に作って渡すので、reuseport のグループの添字とワーカーの番号が一致する（F-303）。グループの
     // 持ち主は降格の前の利用者になり、降格後の利用者の別のプロセスは同じグループへ入れない。
-    // 1 本でも失敗したら起動を止める（`STARTUP_COMPLETED` の前なので終了コード 1。一部のリスナーだけで黙って
-    // 動かさない）。UDS は、ソケットのファイルの持ち主を降格後の利用者にするため、降格の後に bind する。
+    // 1 本でも失敗したら起動を止める（run_server は false を返し、バイナリは終了コード 1・ライブラリの App::run は
+    // Err。一部のリスナーだけで黙って動かさない）。UDS は、ソケットのファイルの持ち主を降格後の利用者にするため、
+    // 降格の後に bind する。
     let mut bound_tcp: Vec<Vec<crate::runtime::tcp::TcpListener>> =
         Vec::with_capacity(loaded_config.listeners.len());
     for spec in loaded_config.listeners.iter() {
@@ -873,7 +880,7 @@ pub fn run_server(opts: ServerOptions) {
                     "Bind error on listener \"{}\" {}: {}",
                     spec.name, spec.addr, e
                 );
-                return;
+                return false;
             }
         }
     }
@@ -894,7 +901,7 @@ pub fn run_server(opts: ServerOptions) {
                     "Bind error on listener \"{}\" HTTP/3 {} (UDP): {}",
                     spec.name, addr, e
                 );
-                return;
+                return false;
             }
         }
     }
@@ -907,7 +914,7 @@ pub fn run_server(opts: ServerOptions) {
         Ok(sockets) => sockets,
         Err(e) => {
             error!("Bind error on {}", e);
-            return;
+            return false;
         }
     };
 
@@ -918,14 +925,14 @@ pub fn run_server(opts: ServerOptions) {
     #[cfg(all(unix, feature = "acme"))]
     if let Err(e) = crate::acme::hand_over_created(privilege_ids.drop_target()) {
         error!("ACME setup error: {}", e);
-        return;
+        return false;
     }
 
     // 権限降格（設定されている場合）。INET のリスナーは上で bind 済みなので、降格後の利用者に
     // CAP_NET_BIND_SERVICE は要らない（1024 未満のポートもそのまま使える）。
     if let Err(e) = drop_privileges(&privilege_ids) {
         error!("Failed to drop privileges: {}", e);
-        return;
+        return false;
     }
 
     // F-05: ACME の発行・更新スレッド。降格の後に起こす（降格の前に起こすと、root のまま発行を始めて、鍵・証明書・
@@ -960,7 +967,7 @@ pub fn run_server(opts: ServerOptions) {
                 } else {
                     error!("Failed to apply sandbox lockdown: {}", e);
                     error!("Server startup aborted. To allow failures, set allow_security_failures = true in config.toml");
-                    return;
+                    return false;
                 }
             }
         }
@@ -1079,7 +1086,7 @@ pub fn run_server(opts: ServerOptions) {
                     error!("Hint: Check kernel version requirements (seccomp: Linux 3.17+, Landlock: Linux 5.13+)");
                     error!("Hint: Ensure required privileges are available");
 
-                    return;
+                    return false;
                 }
             }
         }
@@ -1296,7 +1303,7 @@ pub fn run_server(opts: ServerOptions) {
                     "Bind error on listener \"{}\" {}: {}",
                     spec.name, spec.addr, e
                 );
-                return;
+                return false;
             }
         }
     }
@@ -1651,7 +1658,7 @@ pub fn run_server(opts: ServerOptions) {
         );
     }
 
-    STARTUP_COMPLETED.store(true, std::sync::atomic::Ordering::Release);
+    // ここから先は起動を終えている（停止の後に true を返す）
 
     for (index, handle) in handles.into_iter().enumerate() {
         match handle.join() {
@@ -1680,4 +1687,5 @@ pub fn run_server(opts: ServerOptions) {
     crate::otel::shutdown_global();
 
     info!("Server shutdown complete");
+    true
 }

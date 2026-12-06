@@ -142,6 +142,13 @@ fn main() -> Result<(), veil::api::Error> {
 `App` には `get/post/put/delete/patch`、`route(&[メソッド], パス, f)`、`route_blocking(...)`（ハンドラ用プールで実行）、
 `state(値)`、`config(cfg)`、`without_macro_routes()`、`on_setup(f)`（ルート登録の前に 1 回実行）があります。
 
+**起動の失敗はエラーになります。** `App::run`・`veil::serve`・`serve_blocking`・`serve_with_router` が `Ok(())` を返すのは、
+起動したサーバが止まった後だけです。設定の誤り・ルートの衝突・`on_setup` の関数の失敗は、リスナーを開く前に理由付きの `Err` を
+返します。サーバの起動の途中の失敗（ポートが使用中・証明書が読めない・サンドボックスや特権の降格の失敗など）も、起動が止まった
+時点で `the server failed to start; ...` という文の `Err` を返します。理由は標準エラーかエラーログ（`[logging] error_file_path`）に
+出ています。上の例のように結果を返す `main` は、そのとき終了コード 1 で終わります。[C API](#c-api) は `VEIL_ERR_RUNTIME` を返し、
+[Python](#python) は `RuntimeError` を上げます。
+
 ## ライブラリモードの設定
 
 ライブラリには **既定設定**（クレートに埋め込み、`src/api/default_config.toml`）があります。
@@ -1113,6 +1120,9 @@ Operation Object を JSON で渡すと説明が反映されます）。設定は
 [crates/veil-capi/README.ja.md](../../../crates/veil-capi/README.ja.md)、サンプルは [examples/api/c-hello/](../../../examples/api/c-hello/) です。
 `veil_run`（Rust の `App::run` も）はプロセス全体で `SIGPIPE` を無視する設定にします（ファイルやプロキシの本文を送っている間に
 クライアントが接続を閉じても、プログラムが落ちないようにするため）。
+`veil_run` が `VEIL_OK` を返すのは、起動したサーバが止まった後です。起動できないサーバは `VEIL_ERR_RUNTIME` を返します。
+`veil_last_error()` は、設定・ルートの誤りなら理由を、起動の途中で止まったとき（ポートが使用中など）はサーバが起動に失敗した
+ことを返します。後者の理由は標準エラーかエラーログに出ています。
 
 **ストリーミング・gRPC・L4。** C API も Rust と同じ機能を持ちます。veil はバイト列を運ぶだけで、メッセージの
 直列化は好きなライブラリ（protobuf-c・nanopb・upb 等）で行います。
@@ -1155,7 +1165,8 @@ Operation Object を JSON で渡すと説明が反映されます）。設定は
 - ライフサイクル: `veil_config_on_startup`（リスナーを開く前。0 以外を返すと起動を止め、`veil_run` は `VEIL_ERR_RUNTIME` を返す）、`veil_config_on_worker_start`
   （`veil_worker_info_t`）、`veil_config_on_shutdown`（サーバが止まり、その要求のハンドラ用プールの仕事が終わった後。
   `[server] graceful_shutdown_timeout_secs`（最低 1 秒）を過ぎても仕事が残っていれば、解放する状態を使い続けられる
-  ように停止の関数は呼びません）。
+  ように停止の関数は呼びません）。停止の関数は、起動時の関数が全部成功していれば、その後にサーバの起動が失敗したときも
+  呼ばれます（起動時の関数が用意したものを片付けられます）。
 - `veil_config_cors(cfg, &veil_cors_t)`（プリフライトにも答える CORS）、`veil_config_serve_dir(cfg, prefix, dir,
   &veil_serve_options_t)`（veil のファイルサーバ）、`veil_grpc_reflection(cfg, data, len)`（`FileDescriptorSet` からの
   gRPC サーバリフレクション）。
@@ -1250,6 +1261,9 @@ veil.run(listen_cleartext="0.0.0.0:8080")               # ブロックする（�
   ハンドラ用プールのスレッドごとのイベントループで動かせます。`veil.App(lifespan=...)`・`@app.on_startup` / `@app.on_shutdown`・
   `@app.on_event("startup" | "shutdown")` はリスナーを開く前とサーバが止まった後にループで走ります（開始で失敗すると終了コード 1）。
   lifespan が yield した dict は `app.state` に入ります。
+  `veil.run()`・`app.run()` は、サーバが起動できないと `RuntimeError` を上げます。設定の誤りでは文に理由が入り、起動の途中の
+  失敗（ポートが使用中など）では理由が標準エラーかエラーログに出ています。上げる前に lifespan の `yield` の後と `on_shutdown` の
+  関数は走ります。捕まえなければスクリプトは終了コード 1 で終わります。
 - **WebSocket** は Starlette / FastAPI と同じ名前です。`@app.websocket("/ws")` を `async def f(websocket: veil.WebSocket)`
   に付けます（`accept`・`receive_text/bytes/json`・`iter_text/bytes/json`・`send_text/bytes/json`・`close`・`veil.WebSocketDisconnect`）。
   `veil.WebSocketEndpoint` のクラスも使えます。どちらもルートの依存（`App`・`APIRouter`・`@app.websocket(dependencies=...)`）は

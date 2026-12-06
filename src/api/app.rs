@@ -682,6 +682,16 @@ impl App {
     }
 
     /// Starts the server and blocks until shutdown (SIGINT/SIGTERM or `veil::shutdown()`).
+    ///
+    /// Returns `Ok(())` after a server that started has stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without starting when the configuration is invalid, a route cannot be registered or a
+    /// setup function fails; the message gives the reason. When the server fails while it starts (for example a
+    /// port is already in use, a certificate cannot be loaded, or the sandbox or the privilege drop fails), it
+    /// returns soon after with an error that says the server failed to start; the reason has been written to
+    /// standard error or to the error log (`[logging] error_file_path`).
     pub fn run(self) -> Result<(), Error> {
         // 平文の HTTP/1.1 は sendfile(2)・splice(2) で送り、これらには MSG_NOSIGNAL を付けられない。相手が先に閉じたとき
         // SIGPIPE でプロセスが落ちないよう無視する（Rust の実行ファイルと Python は既に無視している。C のホストのため）
@@ -857,12 +867,22 @@ fn start(config: Config, static_routes: Vec<toml::Value>) -> Result<(), Error> {
     // 起動前に同じ経路で設定を検証し、エラーを呼び出し側へ返す（未登録ハンドラ・ルート衝突等）。
     crate::config::test_config_file(&path).map_err(|e| Error(e.to_string()))?;
 
-    crate::entry::run_server(crate::entry::ServerOptions {
+    // B-517: 起動の途中で止まったら（設定の読み込み・bind・サンドボックス・特権の降格の失敗）Err を返す。理由は
+    // run_server がログか標準エラーに出している（以前は戻り値を見ずに Ok を返していた）
+    let started = crate::entry::run_server(crate::entry::ServerOptions {
         config_path: path,
         test_config: false,
     });
-    Ok(())
+    if started {
+        Ok(())
+    } else {
+        Err(Error(STARTUP_FAILED.to_string()))
+    }
 }
+
+/// The error message of [`App::run`] when the server stopped while it was starting.
+const STARTUP_FAILED: &str =
+    "the server failed to start; see standard error or the error log for the reason";
 
 /// The handlers to inject: the user's own plus the enabled built-ins (such as OpenAPI).
 fn builtin_and_user_entries(settings: &ApiSettings) -> Result<Vec<Arc<HandlerEntry>>, String> {
@@ -876,17 +896,29 @@ fn builtin_and_user_entries(settings: &ApiSettings) -> Result<Vec<Arc<HandlerEnt
 }
 
 /// Starts and blocks until shutdown (takes only a `Config`; the routes are the macro-declared ones).
+///
+/// # Errors
+///
+/// Returns an error when the server cannot start, as [`App::run`] does.
 pub fn serve_blocking(config: Config) -> Result<(), Error> {
     App::new().config(config).run()
 }
 
 /// Starts the server from within `#[veil::main]`, as `veil::serve(config).await`.
 /// It calls `serve_blocking`, so the calling thread blocks until shutdown.
+///
+/// # Errors
+///
+/// Returns an error when the server cannot start, as [`App::run`] does.
 pub async fn serve(config: Config) -> Result<(), Error> {
     serve_blocking(config)
 }
 
 /// Starts the server with the given router ([`App`]).
+///
+/// # Errors
+///
+/// Returns an error when the server cannot start, as [`App::run`] does.
 pub async fn serve_with_router(config: Config, router: Router) -> Result<(), Error> {
     router.config(config).run()
 }

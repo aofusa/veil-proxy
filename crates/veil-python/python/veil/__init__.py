@@ -2493,6 +2493,11 @@ class App:
 
         ``openapi_docs_ui`` chooses how ``/docs`` serves Swagger UI: ``"embedded"`` (the default; bundled assets,
         no network access), ``"cdn"`` or ``"off"``.
+
+        Raises :class:`RuntimeError` when the server cannot start: an invalid configuration (the message gives the
+        reason), or a failure while it starts, such as a port that is already in use or a certificate that cannot
+        be loaded (the reason is on standard error or in the error log). The part of the lifespan after ``yield``
+        and the ``on_shutdown`` functions still run before it is raised.
         """
         from . import _aio, _veil
 
