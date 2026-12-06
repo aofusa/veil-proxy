@@ -818,6 +818,8 @@ pub(super) enum LoadStage {
     Startup,
     /// リロード（`load_config_without_tls`。SIGHUP・管理 API・VDS）
     Reload,
+    /// `veil -t`（`test_config_for_startup`）。ログを出さず、File のルートにディスクの監視を付けない
+    Test,
 }
 
 /// 読み込み中の設定から組み立てた upstream の表とルート（[`resolve_routes`]）
@@ -828,8 +830,9 @@ pub(super) struct ResolvedRoutes {
 
 /// `[upstreams]` の表と `[[route]]`（モジュール・Backend・トラフィック制御・圧縮・パスの前置き）を組み立てる。
 ///
-/// B-516: 起動（`load_config`）とリロード（`load_config_without_tls`）で同じ関数を通す（以前は同じ形のループが
-/// 2 つあった）。`config.route` は取り出す（呼び出し側はこの後ルートを読まない）。
+/// B-516: 起動（`load_config`）・リロード（`load_config_without_tls`）・`veil -t` で同じ関数を通す（以前は同じ形の
+/// ループが起動とリロードに 2 つあり、`-t` はルートを組み立てなかった）。`config.route` は取り出す（呼び出し側は
+/// この後ルートを読まない）。
 pub(super) fn resolve_routes(
     config: &mut Config,
     stage: LoadStage,
@@ -874,6 +877,7 @@ pub(super) fn resolve_routes(
                         group.len(),
                         algorithm
                     ),
+                    LoadStage::Test => {}
                 }
                 upstream_groups.insert(name.clone(), Arc::new(group));
             } else {
@@ -884,13 +888,16 @@ pub(super) fn resolve_routes(
                     LoadStage::Reload => {
                         warn!("Failed to reload upstream '{}': no valid servers", name)
                     }
+                    LoadStage::Test => {}
                 }
             }
         }
     }
 
-    let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| {
-        build_backend_loaded(r, g, watch_defaults)
+    let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| match stage {
+        LoadStage::Startup | LoadStage::Reload => build_backend_loaded(r, g, watch_defaults),
+        // `veil -t` はすぐ終わるプロセスなので、ディスクの監視（スレッド・fd）を付けない
+        LoadStage::Test => build_backend(r, g),
     };
 
     // 統合ルーティング（[[route]]）の読み込み

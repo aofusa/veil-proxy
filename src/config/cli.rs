@@ -134,8 +134,17 @@ pub fn test_config_file(path: &Path) -> io::Result<()> {
 ///
 /// TLS の設定の組み立てはプロセスで共有する値（クライアント認証・セッション再開の方式）を記録するので、すぐ終わる
 /// `-t` のプロセスだけで使う（ライブラリが起動の前に呼ぶ [`test_config_file`] は従来どおり）。
+///
+/// B-516: 起動と同じ関数（`resolve_routes`）で `[upstreams]`・`[[route]]`（Backend・`[route.traffic]`・`[route.jwt]`）を
+/// 組み立て、`[tls_client] ca` も解決する（反映はしない）。以前は組み立てず、存在しない upstream・上流の mTLS の
+/// ファイルの誤り・`mode = "memory"` で読めないファイルのある設定も「successful」と報告していた。
 pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
-    let config = check_config_file(path)?;
+    let mut config = check_config_file(path)?;
+    // 起動と同じ順（`[tls_client] ca` → `[tls]` → ルート → `[wasm]`）。`[tls_client] ca` は上流の mTLS の既定の
+    // 信頼アンカーになるので、このスレッドの間だけ未反映の値を見せる（`"system"` はここで OS の信頼ストアを読む）
+    let default_ca = crate::trust_store::resolve_default(&config.tls_client.ca)
+        .map_err(|e| io::Error::new(e.kind(), format!("[tls_client] ca: {e}")))?;
+    let _pending_ca = crate::trust_store::PendingGuard::new(&default_ca);
     if config.tls.is_configured() {
         super::tls_server::load_tls_config(
             &config.tls,
@@ -144,6 +153,8 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
         )
         .map_err(|e| io::Error::new(e.kind(), format!("[tls]: {}", e)))?;
     }
+    let watch_defaults = super::loaded::WatchDefaults::from_config(&config);
+    super::loaded::resolve_routes(&mut config, super::loaded::LoadStage::Test, watch_defaults)?;
     #[cfg(feature = "wasm")]
     drop(super::loaded::build_wasm_engine(config.wasm.as_ref())?);
     Ok(())
@@ -272,5 +283,158 @@ mod tests {
         test_config_file(&path).unwrap();
         let err = test_config_for_startup(&path).unwrap_err();
         assert!(err.to_string().contains("WASM"), "{err}");
+    }
+
+    /// B-516: `veil -t` は起動と同じ関数で upstream の表・ルート・`[tls_client] ca` を組み立て、組み立てられない設定を
+    /// 起動の前に見つける（以前は「successful」と報告し、その設定で起動するとルートが黙って外れた）
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    fn b516_startup_test_builds_routes_and_upstreams() {
+        let dir = tempfile::tempdir().unwrap();
+        let tp = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+        let ca_pem = dir.path().join("ca.pem");
+        std::fs::write(&ca_pem, ca.pem()).unwrap();
+        let not_pem = dir.path().join("not-pem.pem");
+        std::fs::write(&not_pem, "this is not a certificate\n").unwrap();
+        let missing = dir.path().join("missing.pem");
+        let www = dir.path().join("www");
+        std::fs::create_dir(&www).unwrap();
+        let path = dir.path().join("config.toml");
+        let check = |body: String| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[server]\nlisten_cleartext = \"127.0.0.1:8080\"\nenable_secure_redirect = false\n\
+                     [upstreams.\"real-pool\"]\nservers = [\"http://127.0.0.1:1\"]\n{body}"
+                ),
+            )
+            .unwrap();
+            test_config_for_startup(&path)
+        };
+        let proxy_route = |extra: &str| {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/secure/*\"\n\
+                 [route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\n{extra}"
+            )
+        };
+
+        // 組み立てられる設定は通る
+        check(proxy_route(&format!("tls_ca = {:?}\n", tp(&ca_pem)))).unwrap();
+        check(
+            "[[route]]\n[route.conditions]\npath = \"/api/*\"\n\
+             [route.action]\ntype = \"Proxy\"\nupstream = \"real-pool\"\n"
+                .to_string(),
+        )
+        .unwrap();
+
+        let cases = [
+            // 存在しない upstream（validate が先に見つける）
+            (
+                "[[route]]\n[route.conditions]\npath = \"/api/*\"\n\
+                 [route.action]\ntype = \"Proxy\"\nupstream = \"real-pooll\"\n"
+                    .to_string(),
+                vec!["route[0]".to_string(), "real-pooll".to_string()],
+            ),
+            // ルートの tls_ca が無い・PEM でない
+            (
+                proxy_route(&format!("tls_ca = {:?}\n", tp(&missing))),
+                vec!["route[0] (path \"/secure/*\")".to_string(), tp(&missing)],
+            ),
+            (
+                proxy_route(&format!("tls_ca = {:?}\n", tp(&not_pem))),
+                vec!["route[0] (path \"/secure/*\")".to_string(), tp(&not_pem)],
+            ),
+            // mode = "memory" のディレクトリ
+            (
+                format!(
+                    "[[route]]\n[route.conditions]\npath = \"/\"\n\
+                     [route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+                    tp(&www)
+                ),
+                vec![
+                    "route[0] (path \"/\")".to_string(),
+                    "Memory mode".to_string(),
+                ],
+            ),
+            // [upstreams.X] の mTLS のファイルの誤り
+            (
+                format!(
+                    "[upstreams.mesh]\nservers = [\"https://127.0.0.1:1\"]\ntls_ca = {:?}\n",
+                    tp(&missing)
+                ),
+                vec!["[upstreams.mesh]".to_string(), tp(&missing)],
+            ),
+            // [route.traffic] の分割先の組み立ての誤り
+            (
+                "[[route]]\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"Proxy\"\nupstream = \"real-pool\"\n\
+                 [route.traffic]\nsplit = [{ url = \"not a url\", weight = 1 }]\n"
+                    .to_string(),
+                vec!["route[0] (path \"/\")".to_string(), "split[0]".to_string()],
+            ),
+            // [tls_client] ca のファイルが無い
+            (
+                format!("[tls_client]\nca = {:?}\n", tp(&missing)),
+                vec!["[tls_client] ca".to_string(), tp(&missing)],
+            ),
+        ];
+        for (body, want) in cases {
+            let e = check(body.clone()).expect_err(&body);
+            let msg = e.to_string();
+            for w in &want {
+                assert!(msg.contains(w.as_str()), "{w:?} not in {msg:?} for\n{body}");
+            }
+        }
+
+        // ファイルを読まない検査（ライブラリが起動の前に呼ぶ）は、名前の誤りだけを見る
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:8080\"\nenable_secure_redirect = false\n{}",
+                proxy_route(&format!("tls_ca = {:?}\n", tp(&missing)))
+            ),
+        )
+        .unwrap();
+        test_config_file(&path).unwrap();
+    }
+
+    /// B-516: `veil -t` は `[tls_client] ca` を解決するだけで、プロセスの既定には反映しない
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    fn b516_startup_test_does_not_commit_default_trust() {
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+        let ca_pem = dir.path().join("ca.pem");
+        std::fs::write(&ca_pem, ca.pem()).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:8080\"\nenable_secure_redirect = false\n\
+                 [tls_client]\nca = [\"builtin\", {:?}]\n",
+                ca_pem.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let before_roots = crate::trust_store::default_roots();
+        let before_gen = crate::trust_store::generation();
+        test_config_for_startup(&path).unwrap();
+        assert!(Arc::ptr_eq(
+            &before_roots,
+            &crate::trust_store::default_roots()
+        ));
+        assert_eq!(before_gen, crate::trust_store::generation());
     }
 }

@@ -509,6 +509,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
             validate_route_config(
                 route,
                 &route_name,
+                config.upstreams.as_ref(),
                 #[cfg(feature = "wasm")]
                 config.wasm.as_ref(),
             )?;
@@ -602,8 +603,12 @@ fn validate_ip_list(what: &str, list: &[String]) -> io::Result<()> {
 pub(super) fn validate_route_config(
     route: &Route,
     route_name: &str,
+    upstreams: Option<&HashMap<String, UpstreamConfig>>,
     #[cfg(feature = "wasm")] wasm_config: Option<&crate::wasm::WasmConfig>,
 ) -> io::Result<()> {
+    // B-516: 参照する upstream は `[upstreams]` に無ければ誤り（I/O の無い検査なので、ライブラリが起動の前に呼ぶ
+    // `test_config_file` にも効く。組み立ての誤り〈mTLS のファイル等〉は読み込みと `veil -t` が見る）
+    let known_upstream = |name: &str| upstreams.is_some_and(|u| u.contains_key(name));
     if let Some(sec) = &route.security {
         for (key, list) in [
             ("allowed_ips", &sec.allowed_ips),
@@ -632,11 +637,19 @@ pub(super) fn validate_route_config(
             }
         }
         BackendConfig::ProxyUpstream { upstream, .. } => {
-            // upstream の存在は load_backend でチェックされる
             if upstream.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("Empty upstream name for route '{}'", route_name),
+                ));
+            }
+            if !known_upstream(upstream) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Unknown upstream '{}' for route '{}' (no such entry in [upstreams])",
+                        upstream, route_name
+                    ),
                 ));
             }
         }
@@ -689,6 +702,21 @@ pub(super) fn validate_route_config(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("Invalid redirect_status for route '{}': {} (expected 301, 302, 303, 307, or 308)", route_name, redirect_status)
+                ));
+            }
+        }
+    }
+
+    // B-516: `[route.traffic] split` の分割先の upstream も `[upstreams]` に無ければ誤り（重みが 0 の分割先も）
+    if let Some(t) = &route.traffic {
+        for (i, e) in t.split.iter().enumerate() {
+            if let Some(u) = e.upstream.as_deref().filter(|u| !known_upstream(u)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Unknown upstream '{}' in [route.traffic] split[{}] for route '{}' (no such entry in [upstreams])",
+                        u, i, route_name
+                    ),
                 ));
             }
         }
@@ -928,5 +956,74 @@ mod sandbox_namespace_tests {
             "enable_sandbox = true\nsandbox_unshare_user = true\nsandbox_unshare_pid = true",
         ))
         .unwrap();
+    }
+}
+
+// B-516: ルートが参照する upstream・ハンドラが無い設定は検査の誤り（I/O の無い検査。`veil -t` とライブラリの起動前の
+// 検査にも効く。以前は空の名前だけを見ていて、要求は黙って次のルートへ流れた）
+#[cfg(test)]
+mod b516_tests {
+    use super::*;
+
+    fn config(extra: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [upstreams.\"real-pool\"]\nservers = [\"http://127.0.0.1:1\"]\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn route_upstream_must_exist() {
+        let route = |name: &str| {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/api/*\"\n\
+                 [route.action]\ntype = \"Proxy\"\nupstream = \"{name}\"\n"
+            )
+        };
+        validate_config(&config(&route("real-pool"))).unwrap();
+        let e = validate_config(&config(&route("real-pooll"))).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("'real-pooll'"), "{msg}");
+        assert!(msg.contains("route[0]"), "{msg}");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn split_upstream_must_exist() {
+        let route = |name: &str, weight: u32| {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"Proxy\"\nupstream = \"real-pool\"\n\
+                 [route.traffic]\nsplit = [{{ upstream = \"real-pool\", weight = 9 }}, \
+                 {{ upstream = \"{name}\", weight = {weight} }}]\n"
+            )
+        };
+        validate_config(&config(&route("real-pool", 1))).unwrap();
+        for weight in [1, 0] {
+            let e = validate_config(&config(&route("canary", weight))).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("'canary'"), "{msg}");
+            assert!(msg.contains("split[1]"), "{msg}");
+            assert!(msg.contains("route[0]"), "{msg}");
+        }
+        // url の分割先は名前を引かない
+        let by_url = "[[route]]\n[route.conditions]\npath = \"/\"\n\
+             [route.action]\ntype = \"Proxy\"\nupstream = \"real-pool\"\n\
+             [route.traffic]\nsplit = [{ url = \"http://127.0.0.1:2\", weight = 1 }]\n";
+        validate_config(&config(by_url)).unwrap();
+    }
+
+    #[cfg(feature = "handler")]
+    #[test]
+    fn route_handler_must_be_registered() {
+        let e = validate_config(&config(
+            "[[route]]\n[route.conditions]\npath = \"/h\"\n\
+             [route.action]\ntype = \"Handler\"\nhandler = \"b516-not-registered\"\n",
+        ))
+        .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("'b516-not-registered'"), "{msg}");
+        assert!(msg.contains("route[0]"), "{msg}");
     }
 }
