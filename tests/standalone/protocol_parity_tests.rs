@@ -1526,6 +1526,14 @@ fn h3_get_tls(port: u16, path: &str, tls: Arc<rustls::ClientConfig>) -> Result<H
         .build()
         .unwrap();
     let path = path.to_string();
+    // 時間切れのときに、どの段まで進んでいたかを出す
+    let stage = Arc::new(std::sync::Mutex::new((
+        "connecting",
+        std::time::Instant::now(),
+    )));
+    let at = stage.clone();
+    let mark = move |name: &'static str| *at.lock().unwrap() = (name, std::time::Instant::now());
+    let began = std::time::Instant::now();
     rt.block_on(async move {
         tokio::time::timeout(Duration::from_secs(10), async move {
             let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
@@ -1543,6 +1551,7 @@ fn h3_get_tls(port: u16, path: &str, tls: Arc<rustls::ClientConfig>) -> Result<H
                 }
                 Err(connecting) => (connecting.await.map_err(|e| e.to_string())?, None),
             };
+            mark("handshake done");
             let server_cert = conn
                 .peer_identity()
                 .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
@@ -1559,15 +1568,22 @@ fn h3_get_tls(port: u16, path: &str, tls: Arc<rustls::ClientConfig>) -> Result<H
                 .await
                 .map_err(|e| e.to_string())?;
             stream.finish().await.map_err(|e| e.to_string())?;
+            mark("request sent");
             let resp = stream.recv_response().await.map_err(|e| e.to_string())?;
+            mark("response headers");
             while let Some(mut c) = stream.recv_data().await.map_err(|e| e.to_string())? {
                 let n = c.remaining();
                 c.advance(n);
             }
+            mark("response body");
             // サーバがハンドシェイクの後に送るセッションのチケットを受け取ってから閉じる
             tokio::time::sleep(Duration::from_millis(50)).await;
             conn.close(0u32.into(), b"");
-            endpoint.wait_idle().await;
+            mark("closing");
+            // 閉じたことをサーバへ送り終えるまで待つ。quinn は閉じた後に PTO の 3 倍のあいだ接続を残すので、
+            // RTT の見積もりが大きいと（サーバの最初の応答が遅れた接続では数秒）要求が終わっていても長く待つ。
+            // 待ちには上限を付ける（CONNECTION_CLOSE は最初の周回で送られる）
+            let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
             Ok(H3Get {
                 status: resp.status().as_u16(),
                 server_cert,
@@ -1575,7 +1591,13 @@ fn h3_get_tls(port: u16, path: &str, tls: Arc<rustls::ClientConfig>) -> Result<H
             })
         })
         .await
-        .map_err(|_| "timed out".to_string())?
+        .map_err(|_| {
+            let (name, since) = *stage.lock().unwrap();
+            format!(
+                "timed out (stage: {name}, reached {:?} after the start)",
+                since.duration_since(began)
+            )
+        })?
     })
 }
 

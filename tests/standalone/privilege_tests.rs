@@ -711,3 +711,281 @@ fn privileged_sandbox_namespaces_cover_every_thread() {
     );
     assert_eq!(proc_status(pid, "CapEff"), ["0000000000000000"]);
 }
+
+// ===================== B-514: Landlock の外に残るスレッド =====================
+
+/// 各スレッドの名前（`comm`。15 文字まで）と `NoNewPrivs` の値
+#[cfg(target_os = "linux")]
+fn thread_no_new_privs(pid: i32) -> Vec<(String, String)> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let comm = std::fs::read_to_string(p.join("comm")).ok()?;
+            let status = std::fs::read_to_string(p.join("status")).ok()?;
+            let nnp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("NoNewPrivs:"))?
+                .trim()
+                .to_string();
+            Some((comm.trim().to_string(), nnp))
+        })
+        .collect()
+}
+
+/// seccomp を切って Landlock だけを有効にする `[security]`（`paths` を読み書きの許可に足す）。
+///
+/// この構成では、no_new_privs を持つのは Landlock を掛けたスレッドと、その後にそのスレッドが作ったスレッドだけ
+/// なので（seccomp の TSYNC は全スレッドへ配る）、スレッドごとに Landlock の中か外かを `/proc` で見分けられる。
+#[cfg(target_os = "linux")]
+fn landlock_only_security(paths: &str) -> String {
+    format!(
+        r#"[security]
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64", "{paths}"]
+landlock_write_paths = ["{paths}"]
+"#
+    )
+}
+
+/// カーネルが Landlock を持たない環境では確かめられない（起動が止まる）。そのときは理由を出して飛ばす
+#[cfg(target_os = "linux")]
+fn landlock_started(veil: &mut VeilProcess, port: u16) -> bool {
+    if wait_for_port(port, Duration::from_secs(30)) {
+        return true;
+    }
+    let log = veil.log();
+    assert!(
+        log.contains("Failed to apply security restrictions"),
+        "veil did not start for a reason other than Landlock:\n{log}"
+    );
+    eprintln!("skipped: Landlock is not available here\n{log}");
+    false
+}
+
+/// ACME の HTTP-01 の応答のスレッドは、サンドボックスを掛けた後に作られて Landlock を継ぐ（インターネットからの
+/// 要求を読んで解析するスレッド）。以前は待ち受けの bind と一緒に、特権の降格・サンドボックスの前に作っていて、
+/// Landlock の外にいた。発行のスレッド（証明書と置き場所を読み書きする）は、今までどおり外に置く。
+#[cfg(all(target_os = "linux", feature = "acme"))]
+#[test]
+fn b514_acme_http01_responder_starts_inside_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = tp(dir.path());
+    let (tls, clear, challenge) = (free_port(), free_port(), free_port());
+    // 発行は届かない宛先へ試みて失敗し続ける（仮の証明書で動く）。応答のスレッドの置き場所だけを見る
+    let config = format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+threads = 2
+[tls]
+cert_path = "{d}/tls/cert.pem"
+key_path = "{d}/tls/key.pem"
+ktls_enabled = false
+[acme]
+enabled = true
+domains = ["veil.localhost"]
+accept_terms_of_service = true
+directory_url = "https://127.0.0.1:1/dir"
+storage_dir = "{d}/acme"
+challenge_listen = "127.0.0.1:{challenge}"
+{security}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#,
+        security = landlock_only_security(&d),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    if !landlock_started(&mut veil, clear) {
+        return;
+    }
+    assert_eq!(http1_get(clear, "/").unwrap().status, 200, "{}", veil.log());
+    // 応答のスレッドが動いている（知らないトークンは 404）
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            http1_get(challenge, "/.well-known/acme-challenge/none")
+                .map(|r| r.status == 404)
+                .unwrap_or(false)
+        }),
+        "the HTTP-01 responder does not answer\n{}",
+        veil.log()
+    );
+
+    let threads = thread_no_new_privs(veil.pid());
+    let of = |name: &str| -> Vec<&str> {
+        threads
+            .iter()
+            .filter(|(comm, _)| comm == name)
+            .map(|(_, nnp)| nnp.as_str())
+            .collect()
+    };
+    // スレッドの名前は 15 文字で切られる（veil-acme-http01 → veil-acme-http0）
+    assert_eq!(
+        of("veil-acme-http0"),
+        ["1"],
+        "the HTTP-01 responder must be created after the sandbox: {threads:?}\n{}",
+        veil.log()
+    );
+    // 発行のスレッドはサンドボックスの前に作る（no_new_privs がプロセス全体の値でないことの確かめにもなる）
+    assert_eq!(of("veil-acme"), ["0"], "{threads:?}\n{}", veil.log());
+    assert!(
+        veil.log()
+            .contains("Security restrictions applied successfully"),
+        "{}",
+        veil.log()
+    );
+}
+
+/// Proxy-Wasm のエポックを進めるスレッド（`veil-wasm-epoch`）は、設定の読み込みで、サンドボックスより前に作られる。
+/// ファイルを使わないので、サンドボックスができたら自分に Landlock を掛ける。以前は外に残っていた。
+#[cfg(all(target_os = "linux", feature = "wasm"))]
+#[test]
+fn b514_wasm_epoch_thread_restricts_itself() {
+    const MODULE: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_log") (param i32))
+  (func (export "proxy_on_delete") (param i32)))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let d = tp(dir.path());
+    let wat = dir.path().join("noop.wat");
+    std::fs::write(&wat, MODULE).unwrap();
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 2
+[wasm]
+enabled = true
+[[wasm.modules]]
+name = "noop"
+path = "{wat}"
+{security}
+[[route]]
+modules = ["noop"]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#,
+        wat = tp(&wat),
+        security = landlock_only_security(&d),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    // debug ビルドの veil は Wasm のコンパイルに時間がかかる
+    if !wait_for_port(port, Duration::from_secs(90)) && !landlock_started(&mut veil, port) {
+        return;
+    }
+    assert_eq!(http1_get(port, "/").unwrap().status, 200, "{}", veil.log());
+    let pid = veil.pid();
+    let epoch = || -> Vec<String> {
+        thread_no_new_privs(pid)
+            .into_iter()
+            .filter(|(comm, _)| comm == "veil-wasm-epoch")
+            .map(|(_, nnp)| nnp)
+            .collect()
+    };
+    // 次にエポックを進めるとき（100ms ごと）に自分へ掛ける
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let e = epoch();
+            !e.is_empty() && e.iter().all(|nnp| nnp == "1")
+        }),
+        "the Wasm epoch thread stays outside Landlock: {:?}\n{}",
+        thread_no_new_privs(pid),
+        veil.log()
+    );
+}
+
+// ===================== B-525: 乱数生成器の最初の利用 =====================
+
+/// 乱数生成器の最初の利用（暗号ライブラリが CPU のジッタから種を集める。空いた機械で約 150ms、混んだ機械では
+/// 1 秒ほど）は、待ち受けを開く前に起動のスレッドで済ませる。`session_resumption = "off"`（TLS のチケットの鍵を
+/// 作らないので、設定の読み込みでは乱数を引かない）では、以前は待ち受けを開いた後のワーカーの最初の TLS
+/// ハンドシェイクで起き、その間ワーカーが止まっていた。掛かる時間は機械の混み具合で変わるので、時間ではなく
+/// 起動の順（ログ）で確かめる。
+#[test]
+fn b525_rng_is_ready_before_the_listeners_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen = "127.0.0.1:{port}"
+threads = 2
+[logging]
+level = "info"
+[tls]
+cert_path = "{cert}"
+key_path = "{key}"
+ktls_enabled = false
+session_resumption = "off"
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#,
+        cert = tp(&cert),
+        key = tp(&key),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let veil = VeilProcess::spawn(&cfg, &[], &[]);
+    assert!(
+        wait_for_port(port, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    let (_, resp) =
+        tls_alpn_get(port, &[b"http/1.1"], "/").unwrap_or_else(|e| panic!("{e}\n{}", veil.log()));
+    assert_eq!(resp.map(|r| r.status), Some(200), "{}", veil.log());
+
+    // ログは別のスレッドが書く。ワーカーの起動の行まで出るのを待つ
+    assert!(
+        wait_until(Duration::from_secs(10), || veil
+            .log()
+            .contains("Worker started")),
+        "{}",
+        veil.log()
+    );
+    let log = veil.log();
+    let ready = log
+        .find("Random number generator ready")
+        .unwrap_or_else(|| panic!("the startup log has no RNG line\n{log}"));
+    // 「Listening sockets bound」は、INET のリスナーを全部 bind した直後に起動のスレッドが出す
+    let listener = log
+        .find("Listening sockets bound")
+        .unwrap_or_else(|| panic!("the startup log has no bind line\n{log}"));
+    assert!(
+        ready < listener,
+        "the RNG must be warmed up before the listeners open\n{log}"
+    );
+}
