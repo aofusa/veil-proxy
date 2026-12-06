@@ -126,11 +126,31 @@ static UNREGISTERED_ROOTS: arc_swap::ArcSwapOption<Vec<PathBuf>> =
 static HAS_UNREGISTERED_ROOTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// 設定ロード（起動・リロード）のたびに、その設定の File のルートを渡す（コールドパス）。登録されていないルートの
-/// 集合が変わって空でなければ `true`（呼び出し側は、外側のルートの dirfd で開いて入れた静的配信のキャッシュを捨てる）
+/// 設定ロード（起動・リロード）のたびに、その設定の File のルートを渡す（コールドパス）。
+///
+/// 次のどれかなら `true`（呼び出し側は静的配信のキャッシュを捨てる）:
+/// - 登録されていないルートの集合が変わって空でない（外側のルートの dirfd で開いて入れたエントリを使わせない。B-431）
+/// - ルートのパスが前の読み込みと別のディレクトリ（デバイス・inode）を指す（シンボリックリンクの付け替え・
+///   ディレクトリの差し替え。古い先から入れたエントリを使わせない。B-522）
+///
+/// Linux は、登録済みのルートのパスが別のディレクトリを指すようになっていれば、dirfd をその場で開き直す（B-522）。
 pub fn set_configured_roots(roots: &[PathBuf]) -> bool {
+    // B-522: 以前は起動時に開いた dirfd を使い続け、リンクを付け替えてリロードしても再起動まで古い先を配信した
+    #[cfg(target_os = "linux")]
+    let reopened = linux_impl::reopen_replaced(roots);
+    #[cfg(not(target_os = "linux"))]
+    let reopened = false;
+    #[cfg(unix)]
+    let moved = note_root_identities(roots);
+    #[cfg(not(unix))]
+    let moved = false;
     #[cfg(unix)]
     set_canonical_roots(roots);
+    set_unregistered_roots(roots) || reopened || moved
+}
+
+/// 登録されていないルート（B-431）を覚える。集合が変わって空でなければ `true`
+fn set_unregistered_roots(roots: &[PathBuf]) -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         use std::sync::atomic::Ordering;
@@ -183,6 +203,43 @@ fn set_canonical_roots(roots: &[PathBuf]) {
     }
     canonical.sort_by_key(|c| std::cmp::Reverse(c.components().count()));
     CANONICAL_ROOTS.store((!canonical.is_empty()).then(|| std::sync::Arc::new(canonical)));
+}
+
+// B-522: 設定の File のルートのパスが最後の読み込みで指していたもの（パス → デバイス・inode。シンボリックリンクを
+// 辿った先）。設定から外れたルートも残す（数はプロセスが一度でも設定したルートの数で抑えられる）
+#[cfg(unix)]
+type RootIdentity = (PathBuf, (u64, u64));
+#[cfg(unix)]
+static ROOT_IDENTITIES: std::sync::Mutex<Vec<RootIdentity>> = std::sync::Mutex::new(Vec::new());
+
+/// 各ルートのパスが指すもの（デバイス・inode）を記録し、前の読み込みと変わったものがあれば `true`（コールドパス）。
+/// 調べられないルート（無い・capability mode 等）は比べない
+#[cfg(unix)]
+fn note_root_identities(roots: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut known = ROOT_IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    for r in roots {
+        // 理由付き allow: 設定ロード（起動・リロード）のコールドパス
+        #[allow(clippy::disallowed_methods)]
+        let Ok(m) = std::fs::metadata(r) else {
+            continue;
+        };
+        let id = (m.dev(), m.ino());
+        match known.iter_mut().find(|(p, _)| p == r) {
+            Some((_, old)) if *old != id => {
+                info!(
+                    "static files: {:?} now refers to a different directory or file; cached entries are dropped",
+                    r
+                );
+                *old = id;
+                changed = true;
+            }
+            Some(_) => {}
+            None => known.push((r.clone(), id)),
+        }
+    }
+    changed
 }
 
 /// canonicalize で得たパスを開く（canonicalize の経路の open。offload の中で呼ぶ）。設定の静的ルートの下なら、
@@ -671,8 +728,91 @@ mod linux_impl {
         // dirfd で開くので、外側が先だと内側のルートの相対シンボリックリンク（`../private/x`）を外側の封じ込めで
         // 許してしまい、別のルート（認証・IP 制限付き）配下のファイルを配れた
         dirs.sort_by_key(|r| std::cmp::Reverse(r.root.components().count()));
-        // 複数回呼ばれても 2 回目以降は無視される（設定ロードは通常起動時 1 回のみ）。
+        // 複数回呼ばれても 2 回目以降は無視される（設定ロードは通常起動時 1 回のみ）。リロードは登録済みのルートの
+        // dirfd を開き直すだけで、表そのものは作り直さない（`reopen_replaced`）
         let _ = LINUX_ROOTS.set(dirs);
+    }
+
+    /// 開いている fd が指すもの（デバイス・inode）
+    fn fd_identity(fd: RawFd) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: fd は呼び出し側が持つ開いている fd。`ManuallyDrop` で包み、ここでは閉じない
+        let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let m = file.metadata().ok()?;
+        Some((m.dev(), m.ino()))
+    }
+
+    /// 登録済みのルートのパスを開き直し、今のパスが dirfd と別のディレクトリ（デバイス・inode）を指していれば、
+    /// dirfd を新しいディレクトリへ差し替える（設定ロードのたび。コールドパス）。差し替えたら `true`。
+    ///
+    /// B-522: 以前は起動時に開いた dirfd を使い続け、`path` のシンボリックリンクを付け替えて（`ln -sfn`）リロードしても、
+    /// 再起動するまで古い先を配信した。
+    ///
+    /// 差し替えは `dup3(新しい fd, dirfd)` で、dirfd の番号はそのまま指す先だけを原子的に替える。要求の経路は表の
+    /// 番号を読むだけなので、読むもの・syscall・ロックは増えない。番号はプロセスの終わりまで閉じない（閉じた番号を別の
+    /// open が再利用して、走っている要求が別のファイルを基点にすることは起きない）。`openat2` を発行中の要求は、カーネルが
+    /// その呼び出しの間だけ古いディレクトリの参照を持つので、差し替えと重なっても古い先か新しい先のどちらかで解決する。
+    /// 古いディレクトリは、その参照（と開いたファイル）が無くなったときにカーネルが閉じる。差し替えの前に開いたファイルで
+    /// 応えている要求は、そのファイルを最後まで使う。
+    ///
+    /// 開けないルート（消えた・ディレクトリでなくなった・Landlock の外）は前の dirfd のまま（設定のルートなら警告する。
+    /// 設定から外れた登録済みのルートは記録だけ）。リロードは同時に走り得る（SIGHUP と VDS）ので順に行う。
+    pub(super) fn reopen_replaced(configured: &[std::path::PathBuf]) -> bool {
+        static REOPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let Some(roots) = LINUX_ROOTS.get() else {
+            return false;
+        };
+        let _serial = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut replaced = false;
+        for r in roots {
+            let Ok(cpath) = CString::new(r.root.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: cpath は NUL 終端のパス（設定ロードのコールドパス）
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                if configured.contains(&r.root) {
+                    warn!(
+                        "static files: could not reopen static root {:?} ({}); serving the directory opened before",
+                        r.root, e
+                    );
+                } else {
+                    debug!(
+                        "static files: could not reopen static root {:?} that is no longer configured: {}",
+                        r.root, e
+                    );
+                }
+                continue;
+            }
+            let fresh = fd_identity(fd);
+            if fresh.is_some() && fresh != fd_identity(r.dirfd) {
+                // SAFETY: fd は上で開いた fd、r.dirfd は表が持つ開いている fd（番号は閉じない）。dup3 は r.dirfd が指す
+                // ものを fd と同じディレクトリへ原子的に置き換える
+                if unsafe { libc::dup3(fd, r.dirfd, libc::O_CLOEXEC) } < 0 {
+                    warn!(
+                        "static files: could not switch static root {:?} to the directory it now refers to ({}); \
+                         serving the directory opened before",
+                        r.root,
+                        io::Error::last_os_error()
+                    );
+                } else {
+                    info!(
+                        "static files: static root {:?} now refers to a different directory; reopened (dirfd={})",
+                        r.root, r.dirfd
+                    );
+                    replaced = true;
+                }
+            }
+            // SAFETY: fd は上で開いた fd（dup3 の後も別の番号として残っている）
+            unsafe { libc::close(fd) };
+        }
+        replaced
     }
 
     fn warn_skip(root: &Path, reason: &str) {

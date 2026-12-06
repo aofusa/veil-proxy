@@ -51,6 +51,11 @@ mod admin_reload_tests;
 #[path = "standalone/route_build_tests.rs"]
 mod route_build_tests;
 
+// B-522: File のルートの `path` のシンボリックリンクを付け替えてリロードすると、新しい先を配信する
+#[cfg(unix)]
+#[path = "standalone/static_root_reload_tests.rs"]
+mod static_root_reload_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]

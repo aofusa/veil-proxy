@@ -2102,7 +2102,7 @@ watch = false
 # path = "/static/*"
 # [route.action]
 # type = "File"
-# path = "/var/www/assets/"
+# path = "/var/www/assets/"  # シンボリックリンク（current -> releases/N）は読み込み時に解決（付け替えたら SIGHUP。FreeBSD は再起動）
 # mode = "sendfile"
 # # OpenFileCache設定（ルーティングごと、グローバル設定を上書き）
 # # この設定により、ファイルメタデータ（canonicalize、metadata、mime_guess）がキャッシュされ、

@@ -316,12 +316,18 @@ fn warn_root(path: &Path, e: &std::io::Error) {
     );
 }
 
-/// 全部のルートの世代を増やす（inotify の通知が溢れたとき）。
-#[cfg(any(target_os = "linux", test))]
+/// 全部のルートの世代を増やす（inotify の通知が溢れたとき・[`invalidate_all`]）。
 fn bump_all(st: &State) {
     for r in &st.roots {
         r.gen.bump();
     }
+}
+
+// B-522: 静的ルートの先が変わったリロード（`reload_config`）で、キャッシュを捨てるのと一緒に呼ぶ。捨てる前に古い先で
+// 開いて、捨てた後に入れられたエントリ（開く前に読んだ世代を持つ）も、監視するルートでは使わせない
+/// Makes every entry of every watched route stale (configuration load only, not the data plane).
+pub fn invalidate_all() {
+    bump_all(&lock_state());
 }
 
 /// 監視のために開く fd の上限を決める `RLIMIT_NOFILE`（ソフト）の割合の分母（kqueue）

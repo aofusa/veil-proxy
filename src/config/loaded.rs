@@ -333,7 +333,10 @@ pub fn reload_config(path: &Path) -> io::Result<()> {
     crate::logging::set_access_log_enabled(runtime_config.access_log_config.enabled);
     crate::trust_store::commit_default(loaded.default_ca);
     // B-431: 登録されていない静的ルート（リロードで足したもの）の下は、外側のルートの dirfd で開かない。その集合が
-    // 変わったら、外側のルートで開いて入れた静的配信のキャッシュを捨てる（内側のルートの要求がヒットしないように）
+    // 変わったら、外側のルートで開いて入れた静的配信のキャッシュを捨てる（内側のルートの要求がヒットしないように）。
+    // B-522: ルートのパスが別のディレクトリを指すようになった（シンボリックリンクの付け替え）ときは、登録済みのルートの
+    // dirfd を開き直し、古い先から入れたキャッシュも捨てる。ディスクの監視の世代も進め、差し替えの前に開いて差し替えの後に
+    // 入れられた監視するルートのエントリも使わせない
     let file_roots: Vec<std::path::PathBuf> = runtime_config
         .route
         .iter()
@@ -347,6 +350,7 @@ pub fn reload_config(path: &Path) -> io::Result<()> {
         {
             crate::cache::get_file_cache().clear();
             crate::cache::clear_content_cache();
+            crate::cache::watch::invalidate_all();
         }
     }
     CURRENT_CONFIG.store(Arc::new(runtime_config));
@@ -838,6 +842,8 @@ pub(super) fn resolve_routes(
     stage: LoadStage,
     watch_defaults: WatchDefaults,
 ) -> io::Result<ResolvedRoutes> {
+    // B-522: File のルートのパスは読み込みのたびに解決し直す（シンボリックリンクの付け替えをリロードで拾う）
+    clear_file_root_memos();
     // 上流の mTLS（`[upstreams]` とルート）の rustls の設定を、kTLS へ鍵を渡せるように作るか（B-520）。上流への接続のコネクタは
     // 動いている設定の kTLS の値で kTLS を試み、鍵を渡せない設定で試みると接続ごと失敗する（`KtlsEnableResult::Fatal`）ので、
     // その値に合わせる。kTLS の設定はリロードで変わらない（`reload_config` は起動時の `ktls_config` を持ち続ける）ので、起動と
@@ -1307,11 +1313,25 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// File のルートの解決のメモ（`CANONICAL_BASE_MEMO`・`IS_DIR_MEMO`）を捨てる。設定の読み込み（`resolve_routes`）と
+/// chroot の後の解決し直しの最初に呼び、メモは 1 回の読み込みの中（同じパスの複数のルート）でだけ使う。
+///
+/// B-522: 以前は読み込みをまたいでメモが残り、リロードのスレッドは最初のリロードで解決した先を以後のリロードでも
+/// 使った（`path` のシンボリックリンクを付け替えてリロードすると、封じ込めの検査が古い先を基準にして 403 を返した）。
+/// 要求の経路はこのメモを読まない（B-516 で要求の時の組み立てが無くなった）ので、毎回解決し直しても費用は読み込みに
+/// しか掛からない。
+fn clear_file_root_memos() {
+    CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().clear());
+    IS_DIR_MEMO.with(|m| m.borrow_mut().clear());
+}
+
 // `File` ルートの base_path を canonical 化した結果のメモ（B-64）。
 //
 // `load_backend` はリクエストごとに呼ばれるため、ここで毎回 `canonicalize()` すると
 // 1 リクエスト 1 回の `__realpathat` になる（実測でホットパス最多の syscall だった）。
 // base_path は設定に対して不変なので、設定文字列をキーにプロセス全体で 1 回だけ解決する。
+// B-522: 今は要求の経路から呼ばれず（B-516）、メモは 1 回の設定の読み込みの中でだけ使う（`clear_file_root_memos`。
+// 同じ文字列でもシンボリックリンクの先は読み込みのたびに変わり得る）。
 //
 // 値が `None`（解決失敗）の場合もキャッシュする。起動時にディレクトリが存在しない運用を
 // 壊さないための挙動（`cache::sendfile_base_contains` が生パスへフォールバックする）だが、
@@ -1406,8 +1426,7 @@ pub fn reresolve_routes_after_chroot(
     routes: &[Route],
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
 ) -> io::Result<Arc<Vec<Route>>> {
-    CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().clear());
-    IS_DIR_MEMO.with(|m| m.borrow_mut().clear());
+    clear_file_root_memos();
     let routes = routes
         .iter()
         .enumerate()
@@ -2099,7 +2118,9 @@ pub(super) fn build_backend(
                     // base_path は設定に対して不変なので、**設定文字列をキーにメモ化**して
                     // プロセス全体で 1 回だけ解決する。ホットパスでは DashMap のルックアップ
                     // （syscall なし）だけになる。ホットリロードで設定が変わっても、
-                    // 新しいパス文字列は別キーになるので取り違えは起きない。
+                    // 新しいパス文字列は別キーになるので取り違えは起きない。B-522: 同じ文字列のパスが
+                    // 指す先（シンボリックリンクの付け替え）はリロードで変わり得るので、メモは読み込みのたびに
+                    // 捨てる（`clear_file_root_memos`）。
                     let canonical_base: Option<Arc<Path>> = if is_dir {
                         canonical_base_memoized(path)
                     } else {
@@ -2946,5 +2967,47 @@ mod b516_upstream_group_tests {
             let c = config(servers);
             assert!(validate_config(&c).is_err(), "{servers}");
         }
+    }
+}
+
+// B-522: File のルートの `path` がシンボリックリンクのとき、読み込みのたびにリンクの先を解決し直す（同じスレッドで
+// 続けて読み込んでも、前の読み込みの解決を使わない。以前はリロードのスレッドのメモが最初の解決を持ち続けた）
+#[cfg(all(test, unix))]
+mod b522_file_root_tests {
+    use super::*;
+
+    fn canonical_base(dir: &Path) -> Option<Arc<Path>> {
+        let mut c: Config = toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
+            dir.join("current").display()
+        ))
+        .unwrap();
+        let watch = WatchDefaults::from_config(&c);
+        let r = resolve_routes(&mut c, LoadStage::Test, watch).unwrap();
+        match r.routes[0].resolved_backend.as_ref() {
+            Some(Backend::SendFile(_, true, _, _, _, _, base, _, _, _)) => base.clone(),
+            other => panic!("unexpected backend: {other:?}"),
+        }
+    }
+
+    // 理由付き allow: 試験のフィクスチャ（リンクの付け替え）の同期 FS（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn b522_each_load_resolves_the_symlink_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for n in 1..=2 {
+            std::fs::create_dir_all(dir.join("releases").join(n.to_string())).unwrap();
+        }
+        let link = dir.join("current");
+        std::os::unix::fs::symlink("releases/1", &link).unwrap();
+        let first = canonical_base(dir).expect("the root resolves");
+        assert!(first.ends_with("releases/1"), "{first:?}");
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("releases/2", &link).unwrap();
+        let second = canonical_base(dir).expect("the root resolves");
+        assert!(second.ends_with("releases/2"), "{second:?}");
     }
 }

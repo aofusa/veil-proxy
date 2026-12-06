@@ -393,6 +393,8 @@ Existing connections are not interrupted, and new settings apply to new connecti
 > - any change to the `[wasm]` section (modules cannot be re-read after `cap_enter`; see [Proxy-Wasm](wasm.md));
 > - enabling the access log or changing `[access_log] file_path`.
 >
+> A `File` route whose `path` is a symbolic link that now points to another directory does not make the reload fail: veil keeps serving the directory it opened at startup until it is restarted.
+>
 > Reopening the same access log path works, so `logrotate`-style "move, then SIGHUP" rotation is supported. The configuration directory stays readable to the process, so keep the configuration in a dedicated directory.
 
 ```bash
@@ -408,6 +410,7 @@ kill -SIGHUP $(pgrep veil)
 | Item | Hot Reload Supported |
 |------|---------------------|
 | Routing configuration | ✅ |
+| A symbolic link in a `File` route's `path` switched to another directory | ✅ (the link is resolved again on every reload; FreeBSD needs a restart; see [routing.md](routing.md#symbolic-links-in-path)) |
 | Security configuration | ✅ |
 | Upstream configuration | ✅ |
 | TLS certificates (HTTP/1.1, HTTP/2, HTTP/3) | ✅ (SIGHUP and the admin API re-read the files whenever `[tls]` is configured; `[tls] auto_reload = true` also checks them periodically; see "TLS Certificate Hot Reload") |
