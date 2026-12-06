@@ -17,7 +17,9 @@ use super::standalone::*;
 #[cfg(feature = "http3")]
 use bytes::Buf;
 use bytes::Bytes;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -109,6 +111,7 @@ fn h3_gets(port: u16, paths: &[String]) -> Result<Vec<(u16, Vec<u8>)>, String> {
 }
 
 /// chunked の本文が終端まで揃っていれば本文（トレーラは無い前提）
+#[cfg(unix)]
 fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -127,11 +130,13 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// 上流が受けたものの記録
+/// 上流が受けたものの記録（リロードの試験〈SIGHUP。unix〉だけが使う。使う側と同じ `cfg` を付ける）
+#[cfg(unix)]
 type Recorded<T> = Arc<Mutex<Vec<T>>>;
 
 /// 上流（HTTP/1.1、要求ごとに接続を閉じる）。要求の見出しを受けた時点で `heads` に記録し（本文を待たない）、本文の
 /// 終わりまで読んだら `bodies` に記録して、`name` を本文にして 200 で応える
+#[cfg(unix)]
 fn spawn_head_recording_upstream(name: &'static str) -> (u16, Recorded<String>, Recorded<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
