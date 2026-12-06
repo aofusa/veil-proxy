@@ -3344,7 +3344,8 @@ mod f159_resolved_backend_tests {
         let upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
 
         // 設定ロード時と同様に resolved_backend を構築する。
-        let built = build_backend(&route, &upstream_groups).expect("build_backend should succeed");
+        let built =
+            build_backend(&route, &upstream_groups, false).expect("build_backend should succeed");
         route.resolved_backend = Some(built);
 
         let loaded = load_backend(&route).expect("load_backend should succeed");
@@ -3400,7 +3401,7 @@ mod f159_resolved_backend_tests {
         );
         let mut route: Route = toml::from_str(&toml).unwrap();
         let upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-        route.resolved_backend = build_backend(&route, &upstream_groups).ok();
+        route.resolved_backend = build_backend(&route, &upstream_groups, false).ok();
 
         fn canonical_base(route: &Route) -> PathBuf {
             match route.resolved_backend.as_ref() {

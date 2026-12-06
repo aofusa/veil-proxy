@@ -412,4 +412,5 @@ kill -SIGHUP $(pgrep veil)
 | Upstream configuration | ✅ |
 | TLS certificates (HTTP/1.1, HTTP/2, HTTP/3) | ✅ (SIGHUP and the admin API re-read the files whenever `[tls]` is configured; `[tls] auto_reload = true` also checks them periodically; see "TLS Certificate Hot Reload") |
 | Listen address | ❌ (requires restart) |
+| kTLS (`[tls] ktls_enabled`, `ktls_fallback_enabled`, `tcp_cork_enabled`) | ❌ (requires restart; client and upstream connections keep the values loaded at startup) |
 | Worker thread count | ❌ (requires restart) |

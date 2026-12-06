@@ -83,7 +83,8 @@
 - `build_backend` の中の info（H2C・圧縮・バッファリング・キャッシュが有効）を読み込みの経路（`build_backend_loaded` の
   `log_backend_features`）へ移した（`veil -t` と chroot の後の解決し直しでは出さない）。
 - NetBSD の chroot の後の解決し直し（`reresolve_routes_after_chroot`）は、組み立てられないルートがあれば起動を止める（`src/entry.rs`。
-  `Config load error inside chroot("…"): …`）。
+  `Config load error inside chroot("…"): …`）。組み立て直すのは File のルートだけ（B-520 の作業で絞った。ルートの上流の mTLS を
+  chroot の中で読み直さない）。
 
 ## 確認
 
@@ -102,6 +103,12 @@
 - `veil -t` を起票時の設定（`docs/artifacts/v0120-backlog/b516/configs/`）に掛けた出力は `docs/artifacts/v0120-backlog/b516/veil-t-outputs.txt`
   （4 つとも終了コード 1 と理由）。
 - `tools/release/render-defaults.sh --check`（12 の入手経路の既定の設定が `-t` を通る）。
+- 回帰（2026-12-06、この端末）: `cargo clippy --all-targets -- -D warnings`（`full` と `full,epoll`）、`cargo check`（`--no-default-features`・
+  `--no-default-features --features http2`・`--features full,handler`）、`cargo test --lib --bins --test integration_tests --features full`
+  （単体 1572・統合 63）、自己完結型 E2E（`full`・`full,epoll` とも 103 件成功。B-520 の前の版の `full` の 1 回目は `f271_…` が
+  ポートの取り合い〈`Bind error … Address already in use`〉で 1 件落ち、単独で回し直して成功）、`./tests/e2e_setup.sh test`
+  （`ktls` 597 件・`VEIL_E2E_FEATURES="full,epoll"` 597 件。kTLS 無しの io_uring の 597 件は B-520 の前の版で回した）。CI の `check-guide-configs.py` は Docker を使うので回していない
+  （移行の頁の完全な設定 22 個の upstream の名前は静的に照らして誤り 0）。
 
 ## 残り
 

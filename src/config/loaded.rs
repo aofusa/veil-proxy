@@ -838,6 +838,16 @@ pub(super) fn resolve_routes(
     stage: LoadStage,
     watch_defaults: WatchDefaults,
 ) -> io::Result<ResolvedRoutes> {
+    // 上流の mTLS（`[upstreams]` とルート）の rustls の設定を、kTLS へ鍵を渡せるように作るか（B-520）。上流への接続のコネクタは
+    // 動いている設定の kTLS の値で kTLS を試み、鍵を渡せない設定で試みると接続ごと失敗する（`KtlsEnableResult::Fatal`）ので、
+    // その値に合わせる。kTLS の設定はリロードで変わらない（`reload_config` は起動時の `ktls_config` を持ち続ける）ので、起動と
+    // `veil -t` は読み込み中の設定の値、リロードは動いている値（以前はルートは起動でも `CURRENT_CONFIG` の既定値、`[upstreams]` は
+    // リロードでも読み込み中の値で、ファイルの `ktls_enabled` を変えたリロードの後に接続が全部失敗した）
+    let ktls = match stage {
+        LoadStage::Startup | LoadStage::Test => config.tls.ktls_enabled,
+        LoadStage::Reload => CURRENT_CONFIG.load().ktls_config.enabled,
+    };
+
     // Upstream グループを構築（ロードバランシング用）
     let mut upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
     if let Some(upstreams) = &config.upstreams {
@@ -853,10 +863,9 @@ pub(super) fn resolve_routes(
                 let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
                 if cfg.tls.is_set() {
                     // B-516: どの upstream の誤りかを前に付ける（ファイルのパスは `intern` が付ける）
-                    let tls = crate::upstream_tls::intern(&cfg.tls, config.tls.ktls_enabled)
-                        .map_err(|e| {
-                            io::Error::new(e.kind(), format!("[upstreams.{name}]: {e}"))
-                        })?;
+                    let tls = crate::upstream_tls::intern(&cfg.tls, ktls).map_err(|e| {
+                        io::Error::new(e.kind(), format!("[upstreams.{name}]: {e}"))
+                    })?;
                     group = group.with_tls_client(tls);
                 }
                 match stage {
@@ -895,9 +904,9 @@ pub(super) fn resolve_routes(
     }
 
     let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| match stage {
-        LoadStage::Startup | LoadStage::Reload => build_backend_loaded(r, g, watch_defaults),
+        LoadStage::Startup | LoadStage::Reload => build_backend_loaded(r, g, ktls, watch_defaults),
         // `veil -t` はすぐ終わるプロセスなので、ディスクの監視（スレッド・fd）を付けない
-        LoadStage::Test => build_backend(r, g),
+        LoadStage::Test => build_backend(r, g, ktls),
     };
 
     // 統合ルーティング（[[route]]）の読み込み
@@ -1386,6 +1395,8 @@ pub(super) fn canonical_base_memoized(path: &str) -> Option<Arc<Path>> {
 ///
 /// B-516: chroot の中で組み立てられないルート（chroot の中に無いパスの File のルート等）は誤りを返す
 /// （呼び出し側は起動を止める。以前は `.ok()` で捨てて、そのルートの要求は黙って次のルートへ流れていた）。
+/// 組み立て直すのは File のルートだけ（パスの解決が chroot で変わるもの）。ほかのルートは chroot の前に組み立てたものを
+/// そのまま使う（ルートの上流の mTLS を chroot の中で読み直さない。`[upstreams]` の mTLS も組み立て直さない）。
 #[cfg(any(target_os = "netbsd", test))]
 pub fn reresolve_routes_after_chroot(
     routes: &[Route],
@@ -1398,9 +1409,13 @@ pub fn reresolve_routes_after_chroot(
         .enumerate()
         .map(|(i, route)| {
             let mut route = route.clone();
-            let backend = build_backend_loaded(&route, upstream_groups, WatchDefaults::applied())
-                .map_err(|e| route_error(i, &route, e))?;
-            route.resolved_backend = Some(backend);
+            if matches!(route.action, BackendConfig::File { .. }) {
+                // File のルートは kTLS の値を使わない（上流の TLS を持たない）
+                let backend =
+                    build_backend_loaded(&route, upstream_groups, false, WatchDefaults::applied())
+                        .map_err(|e| route_error(i, &route, e))?;
+                route.resolved_backend = Some(backend);
+            }
             Ok(route)
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -1645,7 +1660,7 @@ pub fn load_backend(route: &Route) -> io::Result<Backend> {
 /// 読み込んだルートと同じ形を使えるように。B-516）。upstream の表は空で、監視は付けない
 #[cfg(test)]
 pub(crate) fn resolve_route_for_test(route: &mut Route) {
-    let backend = build_backend(route, &HashMap::new()).expect("the test route builds");
+    let backend = build_backend(route, &HashMap::new(), false).expect("the test route builds");
     route.resolved_backend = Some(backend);
 }
 
@@ -1656,9 +1671,10 @@ pub(crate) fn resolve_route_for_test(route: &mut Route) {
 pub(super) fn build_backend_loaded(
     route: &Route,
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
+    ktls: bool,
     watch: WatchDefaults,
 ) -> io::Result<Backend> {
-    let backend = build_backend(route, upstream_groups)?;
+    let backend = build_backend(route, upstream_groups, ktls)?;
     log_backend_features(route, &backend);
     #[cfg(feature = "cache")]
     let backend = attach_static_watch(backend, watch);
@@ -1877,10 +1893,14 @@ fn route_cache_namespace(route: &Route) -> u64 {
 /// 事前読み込み）を使う。設定ロード時のコールドパス。B-64 で判明したコストの大きい
 /// `canonicalize`/`metadata` は `canonical_base_memoized` / `is_dir_memoized` で設定パスごとに
 /// 1 回だけ実行するようメモ化してある（2 回目以降は syscall なし）。
+///
+/// `ktls` はルートの上流の mTLS を kTLS へ鍵を渡せるように組み立てるか（B-520。値の決め方は [`resolve_routes`]。以前は
+/// `CURRENT_CONFIG` から読み、起動では既定値〈kTLS 無効〉になって、kTLS を使う設定ではそのルートの接続が全部失敗した）。
 #[allow(clippy::disallowed_methods)]
 pub(super) fn build_backend(
     route: &Route,
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
+    ktls: bool,
 ) -> io::Result<Backend> {
     // Routeレベルの設定を取得（route直下の設定のみを使用）
     let security = route.security.clone().unwrap_or_default();
@@ -1921,10 +1941,7 @@ pub(super) fn build_backend(
             let mut group = UpstreamGroup::single(target);
             if let Some(t) = tls {
                 // 上流の mTLS（F-217）。同じ設定は作り直さない（設定のロード時にだけ作る）
-                group = group.with_tls_client(crate::upstream_tls::intern(
-                    t,
-                    CURRENT_CONFIG.load().ktls_config.enabled,
-                )?);
+                group = group.with_tls_client(crate::upstream_tls::intern(t, ktls)?);
             }
             Ok(Backend::Proxy(
                 Arc::new(group),
@@ -2593,13 +2610,117 @@ mod b516_route_resolution_tests {
         ))
         .unwrap();
         let groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-        route.resolved_backend = Some(build_backend(&route, &groups).unwrap());
+        route.resolved_backend = Some(build_backend(&route, &groups, false).unwrap());
         // chroot の中にそのパスが無い（見え方が変わった）
         std::fs::remove_dir(&www).unwrap();
         let e = reresolve_routes_after_chroot(std::slice::from_ref(&route), &groups).unwrap_err();
         let msg = e.to_string();
         assert!(msg.starts_with("route[0] (path \"/static/*\"): "), "{msg}");
         assert!(msg.contains(&toml_path(&www)), "{msg}");
+    }
+}
+
+#[cfg(test)]
+// 理由付き allow: 一時ディレクトリへ試験用の設定・PEM を書く（データプレーン外のテスト）。
+#[allow(clippy::disallowed_methods)]
+mod b520_route_mtls_ktls_tests {
+    use super::*;
+
+    /// 読み込んだ設定の `route[0]`（ルートの mTLS）と `[upstreams.mesh]` の上流の TLS が、kTLS へ鍵を渡せる
+    /// （`enable_secret_extraction`）か
+    fn secret_extraction(
+        routes: &[Route],
+        groups: &HashMap<String, Arc<UpstreamGroup>>,
+    ) -> (bool, bool) {
+        let custom = |g: &UpstreamGroup| match g.tls_profile() {
+            crate::upstream_tls::TlsProfile::Custom(c) => c.h1.enable_secret_extraction,
+            other => panic!("expected the upstream mTLS settings, got {other:?}"),
+        };
+        let route = match &routes[0].resolved_backend {
+            Some(Backend::Proxy(g, ..)) => custom(g),
+            other => panic!("expected a proxy backend, got {other:?}"),
+        };
+        (route, custom(&groups["mesh"]))
+    }
+
+    /// ルートに書いた上流の mTLS も `[upstreams]` に書いた同じキーも、起動では読み込み中の設定の `[tls] ktls_enabled`、
+    /// リロードでは動いている設定の値（kTLS の設定はリロードで変わらない）で組み立てる。以前はルートは起動でも
+    /// `CURRENT_CONFIG`（既定値）の値、`[upstreams]` はリロードでも読み込み中の値だった
+    #[test]
+    fn upstream_mtls_uses_the_ktls_setting_the_connector_uses() {
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(p, key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("upstream-ca.pem");
+        std::fs::write(&pem, ca.pem()).unwrap();
+        let pem = pem.to_string_lossy().replace('\\', "/");
+        let cfg = dir.path().join("config.toml");
+        let current = CURRENT_CONFIG.load().ktls_config.enabled;
+        // 今の設定（`CURRENT_CONFIG`）と違う値を読み込む
+        for ktls in [!current, current] {
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+                     [tls]\nktls_enabled = {ktls}\n\
+                     [upstreams.mesh]\nservers = [\"https://127.0.0.1:1\"]\ntls_ca = {pem:?}\n\
+                     [[route]]\n[route.conditions]\npath = \"/\"\n\
+                     [route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\ntls_ca = {pem:?}\n"
+                ),
+            )
+            .unwrap();
+            let loaded = load_config(&cfg).expect("the configuration loads");
+            assert_eq!(
+                secret_extraction(&loaded.route, &loaded.upstream_groups),
+                (ktls, ktls),
+                "startup with ktls_enabled = {ktls}"
+            );
+            // kTLS の設定はリロードで変わらないので、リロードは動いている設定（`CURRENT_CONFIG`）の値で作る
+            let reloaded = load_config_without_tls(&cfg).expect("the configuration reloads");
+            assert_eq!(
+                secret_extraction(&reloaded.route, &reloaded.upstream_groups),
+                (current, current),
+                "reload with ktls_enabled = {ktls} while the running value is {current}"
+            );
+            assert_eq!(CURRENT_CONFIG.load().ktls_config.enabled, current);
+        }
+    }
+
+    /// chroot の後の解決し直しは File のルートだけを組み立て直し、ルートの上流の mTLS は chroot の前に組み立てたものを
+    /// 使い続ける（chroot の中に mTLS のファイルが無くても起動を止めない。`[upstreams]` の mTLS と同じ）
+    #[test]
+    fn reresolve_after_chroot_keeps_route_mtls_built_before() {
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(p, key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("upstream-ca.pem");
+        std::fs::write(&pem, ca.pem()).unwrap();
+        let mut route: Route = toml::from_str(&format!(
+            "[conditions]\npath = \"/\"\n[action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\ntls_ca = {:?}\n",
+            pem.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap();
+        let groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
+        route.resolved_backend = Some(build_backend(&route, &groups, true).unwrap());
+        let profile = |r: &Route| match &r.resolved_backend {
+            Some(Backend::Proxy(g, ..)) => g.tls_profile(),
+            other => panic!("expected a proxy backend, got {other:?}"),
+        };
+        // chroot の中にそのファイルが無い
+        std::fs::remove_file(&pem).unwrap();
+        let routes = reresolve_routes_after_chroot(std::slice::from_ref(&route), &groups)
+            .expect("a proxy route is not built again");
+        assert_eq!(profile(&routes[0]), profile(&route));
     }
 }
 

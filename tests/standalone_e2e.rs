@@ -1963,6 +1963,159 @@ expected_san = ["spiffe://test/other"]
     assert_eq!(bad.status, 502, "upstream with a different SAN must fail");
 }
 
+/// B-520: `[tls] ktls_enabled = true` の veil が、ルートに書いた上流の mTLS で上流へ kTLS で接続できる。
+/// 以前はルートの mTLS の TLS の設定を、起動時には既定値（kTLS 無効）で組み立てたので、kTLS へ鍵を渡せず
+/// （ULP を付けた後の鍵の取り出しの失敗は致命的）、そのルートの要求は全部 502 になった。
+/// `ktls_fallback_enabled = false` で、kTLS に移れなければ失敗させる（黙って rustls で通らない）。
+#[cfg(all(target_os = "linux", feature = "ktls"))]
+#[test]
+fn b520_route_mtls_upstream_over_ktls() {
+    let ulp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
+    if !ulp.split_whitespace().any(|u| u == "tls") {
+        eprintln!("skipped: the kernel tls ULP is not available ({ulp:?})");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pki = dir.path();
+    write_mtls_pki(pki);
+    let www = pki.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    // `/ok` の前置きは上流へ渡す前に外れるので、上流は `/`（index.html）を返す
+    std::fs::write(www.join("index.html"), "hello").unwrap();
+
+    // 受け側: mTLS 必須の TLS サーバ（kTLS は使わない）
+    let up_port = free_port();
+    let up_dir = pki.join("up");
+    std::fs::create_dir_all(&up_dir).unwrap();
+    std::fs::write(
+        up_dir.join("config.toml"),
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{up_port}"
+threads = 1
+[tls]
+cert_path = "{p}/server.pem"
+key_path = "{p}/server.key"
+client_auth = "require"
+client_ca = "{p}/ca.pem"
+ktls_enabled = false
+[logging]
+level = "warn"
+[[route]]
+[route.conditions]
+path = "/"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+            p = tp(pki),
+            www = tp(&www),
+        ),
+    )
+    .unwrap();
+    let up = VeilProcess::spawn(&up_dir.join("config.toml"), &[], &[]);
+    assert!(
+        wait_for_port(up_port, Duration::from_secs(20)),
+        "{}",
+        up.log()
+    );
+
+    // 送り側: 平文で受け、ルートに書いた mTLS で上流へ（kTLS 必須）
+    let front_port = free_port();
+    let front_dir = pki.join("front");
+    std::fs::create_dir_all(&front_dir).unwrap();
+    let front_cfg = front_dir.join("config.toml");
+    // ルートに書いた mTLS（`/ok`）と `[upstreams.mesh]` に書いた mTLS（`/up`）。`/version` はリロードが効いたかの目印
+    let write_front = |ktls: bool, version: &str| {
+        std::fs::write(
+            &front_cfg,
+            format!(
+                r#"
+[server]
+listen_cleartext = "127.0.0.1:{front_port}"
+enable_secure_redirect = false
+threads = 1
+[tls]
+ktls_enabled = {ktls}
+ktls_fallback_enabled = false
+[logging]
+level = "warn"
+[upstreams.mesh]
+servers = ["https://127.0.0.1:{up_port}"]
+tls_client_cert = "{p}/client.pem"
+tls_client_key = "{p}/client.key"
+tls_ca = "{p}/ca.pem"
+expected_san = ["spiffe://test/server"]
+[[route]]
+[route.conditions]
+path = "/ok"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{up_port}"
+http2 = "off"
+tls_client_cert = "{p}/client.pem"
+tls_client_key = "{p}/client.key"
+tls_ca = "{p}/ca.pem"
+expected_san = ["spiffe://test/server"]
+[[route]]
+[route.conditions]
+path = "/up"
+[route.action]
+type = "Proxy"
+upstream = "mesh"
+[[route]]
+[route.conditions]
+path = "/version"
+[route.action]
+type = "Respond"
+body = "{version}"
+"#,
+                p = tp(pki),
+            ),
+        )
+        .unwrap();
+    };
+    write_front(true, "v1");
+    let front = VeilProcess::spawn(&front_cfg, &[], &[]);
+    assert!(
+        wait_for_port(front_port, Duration::from_secs(20)),
+        "{}",
+        front.log()
+    );
+    let check = |when: &str| {
+        for path in ["/ok", "/up", "/ok", "/up"] {
+            let r = http1_get(front_port, path).expect("front request");
+            assert_eq!(
+                (r.status, r.text()),
+                (200, "hello".to_string()),
+                "{when}: {path} over mTLS with kTLS failed\nfront:\n{}\nupstream:\n{}",
+                front.log(),
+                up.log()
+            );
+        }
+        assert!(
+            !front.log().contains("kTLS"),
+            "{when}: the upstream connection did not move to kTLS:\n{}",
+            front.log()
+        );
+    };
+    check("startup");
+
+    // kTLS の設定は起動時に決まる（リロードで変わらない）。ファイルの `ktls_enabled` を変えてリロードしても、上流の TLS の
+    // 設定は動いている kTLS の値で組み立て、上流への接続は今までどおり kTLS で通る
+    write_front(false, "v2");
+    front.sighup();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            http1_get(front_port, "/version").is_ok_and(|r| r.text() == "v2")
+        }),
+        "the reload was not applied:\n{}",
+        front.log()
+    );
+    check("after a reload that changes ktls_enabled");
+}
+
 // ===================== F-219（TOML のルート単位のトラフィック制御） =====================
 
 /// 固定応答（`type = "Respond"`）・重み付き分割・フォルトの中断・CORS のプリフライトを、HTTP/1.1 と h2c で確かめる。

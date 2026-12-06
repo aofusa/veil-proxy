@@ -401,4 +401,5 @@ kill -SIGHUP $(pgrep veil)
 | Upstream設定 | ✅ |
 | TLS証明書（HTTP/1.1・HTTP/2・HTTP/3） | ✅（`[tls]` を設定していれば SIGHUP と管理 API がファイルを読み直します。`[tls] auto_reload = true` なら定期的にも確かめます。詳細は「TLS証明書ホットリロード」節） |
 | リッスンアドレス | ❌（再起動が必要） |
+| kTLS（`[tls] ktls_enabled`・`ktls_fallback_enabled`・`tcp_cork_enabled`） | ❌（再起動が必要。クライアント・上流の接続は起動時に読み込んだ値を使い続けます） |
 | ワーカースレッド数 | ❌（再起動が必要） |
