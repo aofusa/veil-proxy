@@ -1913,12 +1913,42 @@ mod tests {
     /// 受け取ったところへ提出すると、前の接続の応答がその相手へ送られる。
     #[test]
     fn test_b337_a_failed_flush_never_reaches_a_reused_fd() {
+        // B-544: 閉じた fd の番号へ dup2 し直す試験は、同じプロセスの他の試験スレッドが番号を確保・保持している
+        // 最中に走ると、dup2 が EBUSY になったり他の試験の fd を差し替えて閉じたりする。番号を他に取られない
+        // 子プロセス（スレッド 1 本）で本体を走らせる。
+        const CHILD_ENV: &str = "VEIL_B544_REUSED_FD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            b337_reused_fd_body();
+            return;
+        }
         if !io_uring_available() {
             eprintln!(
                 "io_uring unavailable; skipping test_b337_a_failed_flush_never_reaches_a_reused_fd"
             );
             return;
         }
+        // 理由: 試験。fd の番号を専有するため、自分を子プロセスとして起動する
+        #[allow(clippy::disallowed_methods)]
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "runtime::uring::tcp::tests::test_b337_a_failed_flush_never_reaches_a_reused_fd",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child");
+        assert!(
+            out.status.success(),
+            "child failed: stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// B-337 の試験の本体（B-544: 子プロセスで走る）。
+    fn b337_reused_fd_body() {
         for errno in [libc::EBUSY, libc::EAGAIN, libc::ENOMEM] {
             let (addr, handle) = spawn_sink_server();
             crate::runtime::block_on(async move {

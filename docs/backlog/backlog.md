@@ -931,6 +931,7 @@
 | B-533 | P2 | 修正済み（2026-12-06、fix/v0120-windows-tests。B-530 で通した単体試験で見つけた） | [bugs/B-533-windows-wasm-epoch-ticker-park-resolution.md](bugs/B-533-windows-wasm-epoch-ticker-park-resolution.md) | Windows で Proxy-Wasm の `metering = "clock"` のエポックが約 15 ms ごとにしか進まない（`park_timeout` がスケジューラの刻みより早く戻らない）。長く走るコールバックが `yield_interval_us` ごとに譲らず、CPU の上限 20 ms で 60.6〜64.7 ms 走っていた。16 ms より短い間隔は高分解能のタイマーで眠る（v0.11.0 には無い計量） |
 | B-534 | P2 | 修正済み（2026-12-06、fix/v0120-windows-tests。B-532 の調べで見つけた） | [bugs/B-534-windows-listen-backlog-capped-at-200.md](bugs/B-534-windows-listen-backlog-capped-at-200.md) | Windows は `listen(sock, 1024)` を 200 本で切り、溢れた SYN をリセットする（クライアントは約 2 秒送り直して失敗）。`SOMAXCONN_HINT(1024)` で listen する（断られたら 1024 で作り直す）。ガイドに Windows は設定が要らないことを書いた |
 | B-535 | P2 | 修正済み（2026-12-06、fix/v0120-windows-tests。B-532 の調べで見つけた） | [bugs/B-535-windows-connect-so-error-blocks-worker.md](bugs/B-535-windows-connect-so-error-blocks-worker.md) | Windows の reactor の上流への接続が、完了の確かめの `getsockopt(SO_ERROR)` でワーカーを約 15 ms 止めることがある（100 本で 976〜1,120 ms）。WSAPoll が書き込み可能だけを返したら読まずに返す（100 本で 13.6〜14.8 ms。断られた接続は今までどおり `ConnectionRefused`） |
+| B-544 | P3 | 修正済み（2026-12-06、fix/v0120-b544。16 コアの検証機で単体試験を繰り返して見つけた） | [bugs/B-544-uring-unit-test-reuses-fd-number-in-shared-process.md](bugs/B-544-uring-unit-test-reuses-fd-number-in-shared-process.md) | io_uring の単体試験 `test_b337_a_failed_flush_never_reaches_a_reused_fd` が閉じた fd の番号へ `dup2` し、同じプロセスの他の試験スレッドの fd を奪う・`EBUSY` で落ちる。子プロセスで走らせる |
 
 ---
 
