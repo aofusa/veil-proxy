@@ -556,7 +556,7 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     let config_str = read_config_source(path)?;
     // ホットリロード時も --override は同じグローバル集合が適用される
     // （src/config_override.rs の単一チョークポイント経由）。
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
+    let mut config: Config = crate::config_override::apply_to_toml_str(&config_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     // F-178: capability mode 中のリロードは、cap_enter 後でも動く変更だけを受け入れる
@@ -613,76 +613,15 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
             .map_or(listeners.as_slice(), Vec::as_slice),
     );
 
-    // Upstream グループを構築（ロードバランシング用）
-    let mut upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-    if let Some(upstreams) = &config.upstreams {
-        for (name, cfg) in upstreams {
-            let algorithm = resolve_algorithm(&cfg.algorithm, &cfg.hash_key);
-            if let Some(group) = UpstreamGroup::new(
-                name.clone(),
-                cfg.resolved_servers(),
-                algorithm.clone(),
-                cfg.health_check.clone(),
-                cfg.tls_insecure,
-            ) {
-                let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
-                if cfg.tls.is_set() {
-                    group = group.with_tls_client(crate::upstream_tls::intern(
-                        &cfg.tls,
-                        config.tls.ktls_enabled,
-                    )?);
-                }
-                info!(
-                    "Reloaded upstream '{}' with {} servers ({:?})",
-                    name,
-                    group.len(),
-                    algorithm
-                );
-                upstream_groups.insert(name.clone(), Arc::new(group));
-            } else {
-                warn!("Failed to reload upstream '{}': no valid servers", name);
-            }
-        }
-    }
-
     // F-272: ルートの Backend の組み立てはディスク監視の既定値を読む。B-185: 既定値は引数で渡し、プロセス全体の
     // キャッシュ設定はルートの解決（失敗し得る）の後で書き換える（拒否されたリロードの値を残さない）
     let watch_defaults = WatchDefaults::from_config(&config);
-    let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| {
-        build_backend_loaded(r, g, watch_defaults)
-    };
 
-    // 統合ルーティング（[[route]]）の読み込み
-    let routes = if let Some(routes_config) = config.route {
-        let mut routes_vec = Vec::with_capacity(routes_config.len());
-        for mut route in routes_config {
-            #[cfg(target_os = "macos")]
-            absolutize_file_root(&mut route);
-            // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
-            // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。
-            resolve_route_modules(
-                &mut route,
-                #[cfg(feature = "wasm")]
-                config.wasm.as_ref(),
-            );
-            // F-159: Backend / 圧縮設定 / パスプレフィックスを設定ロード時に 1 回だけ
-            // 構築し Route へ持たせる。ホットパス（load_backend / find_backend_unified）は
-            // Arc clone のみになる。失敗しても設定ロードは失敗させず（`.ok()`）、
-            // 従来どおりリクエスト時に構築して同じエラーを返す（後方互換）。
-            route.resolved_backend = build_loaded(&route, &upstream_groups).ok();
-            // F-219: ルート単位のトラフィック制御（分割先の Backend・固定応答をここで作る）
-            route.resolved_traffic =
-                crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)?;
-            let compression = route.compression.clone().unwrap_or_default();
-            compression.warn_if_unbuilt();
-            route.resolved_compression = Some(Arc::new(compression));
-            route.resolved_path_prefix = Some(crate::upstream::extract_path_prefix_arc(&route));
-            routes_vec.push(route);
-        }
-        Arc::new(routes_vec)
-    } else {
-        Arc::new(Vec::new())
-    };
+    // Upstream グループと統合ルーティング（[[route]]）を組み立てる（起動と同じ関数。B-516）
+    let ResolvedRoutes {
+        upstream_groups,
+        routes,
+    } = resolve_routes(&mut config, LoadStage::Reload, watch_defaults)?;
 
     // OptimizedRouter を構築（Phase 1-4 最適化）
     let optimized_router = build_optimized_router(&routes);
@@ -872,11 +811,129 @@ pub(super) fn build_optimized_router(routes: &[Route]) -> Arc<routing::Optimized
     Arc::new(router)
 }
 
+/// ルートの解決をどの読み込みから呼んだか（ログの文を分ける。B-516）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadStage {
+    /// 起動（`load_config`）
+    Startup,
+    /// リロード（`load_config_without_tls`。SIGHUP・管理 API・VDS）
+    Reload,
+}
+
+/// 読み込み中の設定から組み立てた upstream の表とルート（[`resolve_routes`]）
+pub(super) struct ResolvedRoutes {
+    pub(super) upstream_groups: HashMap<String, Arc<UpstreamGroup>>,
+    pub(super) routes: Arc<Vec<Route>>,
+}
+
+/// `[upstreams]` の表と `[[route]]`（モジュール・Backend・トラフィック制御・圧縮・パスの前置き）を組み立てる。
+///
+/// B-516: 起動（`load_config`）とリロード（`load_config_without_tls`）で同じ関数を通す（以前は同じ形のループが
+/// 2 つあった）。`config.route` は取り出す（呼び出し側はこの後ルートを読まない）。
+pub(super) fn resolve_routes(
+    config: &mut Config,
+    stage: LoadStage,
+    watch_defaults: WatchDefaults,
+) -> io::Result<ResolvedRoutes> {
+    // Upstream グループを構築（ロードバランシング用）
+    let mut upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
+    if let Some(upstreams) = &config.upstreams {
+        for (name, cfg) in upstreams {
+            let algorithm = resolve_algorithm(&cfg.algorithm, &cfg.hash_key);
+            if let Some(group) = UpstreamGroup::new(
+                name.clone(),
+                cfg.resolved_servers(),
+                algorithm.clone(),
+                cfg.health_check.clone(),
+                cfg.tls_insecure,
+            ) {
+                let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
+                if cfg.tls.is_set() {
+                    group = group.with_tls_client(crate::upstream_tls::intern(
+                        &cfg.tls,
+                        config.tls.ktls_enabled,
+                    )?);
+                }
+                match stage {
+                    LoadStage::Startup => {
+                        info!(
+                            "Loaded upstream '{}' with {} servers ({:?})",
+                            name,
+                            group.len(),
+                            algorithm
+                        );
+                        if cfg.health_check.is_some() {
+                            info!("  Health check enabled for '{}'", name);
+                        }
+                    }
+                    LoadStage::Reload => info!(
+                        "Reloaded upstream '{}' with {} servers ({:?})",
+                        name,
+                        group.len(),
+                        algorithm
+                    ),
+                }
+                upstream_groups.insert(name.clone(), Arc::new(group));
+            } else {
+                match stage {
+                    LoadStage::Startup => {
+                        warn!("Failed to load upstream '{}': no valid servers", name)
+                    }
+                    LoadStage::Reload => {
+                        warn!("Failed to reload upstream '{}': no valid servers", name)
+                    }
+                }
+            }
+        }
+    }
+
+    let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| {
+        build_backend_loaded(r, g, watch_defaults)
+    };
+
+    // 統合ルーティング（[[route]]）の読み込み
+    let routes = if let Some(routes_config) = config.route.take() {
+        let mut routes_vec = Vec::with_capacity(routes_config.len());
+        for mut route in routes_config {
+            #[cfg(target_os = "macos")]
+            absolutize_file_root(&mut route);
+            // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
+            // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。
+            resolve_route_modules(
+                &mut route,
+                #[cfg(feature = "wasm")]
+                config.wasm.as_ref(),
+            );
+            // F-159: Backend / 圧縮設定 / パスプレフィックスを設定ロード時に 1 回だけ
+            // 構築し Route へ持たせる。ホットパス（load_backend / find_backend_unified）は
+            // Arc clone のみになる。失敗しても設定ロードは失敗させず（`.ok()`）、
+            // 従来どおりリクエスト時に構築して同じエラーを返す（後方互換）。
+            route.resolved_backend = build_loaded(&route, &upstream_groups).ok();
+            // F-219: ルート単位のトラフィック制御（分割先の Backend・固定応答をここで作る）
+            route.resolved_traffic =
+                crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)?;
+            let compression = route.compression.clone().unwrap_or_default();
+            compression.warn_if_unbuilt();
+            route.resolved_compression = Some(Arc::new(compression));
+            route.resolved_path_prefix = Some(crate::upstream::extract_path_prefix_arc(&route));
+            routes_vec.push(route);
+        }
+        Arc::new(routes_vec)
+    } else {
+        Arc::new(Vec::new())
+    };
+
+    Ok(ResolvedRoutes {
+        upstream_groups,
+        routes,
+    })
+}
+
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]
 pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     let config_str = read_config_text(path)?;
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
+    let mut config: Config = crate::config_override::apply_to_toml_str(&config_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     // 設定ファイルのバリデーション
@@ -959,79 +1016,15 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
         .clone()
         .expect("the default ALPN profile is always built");
 
-    // Upstream グループを構築（ロードバランシング用）
-    let mut upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-    if let Some(upstreams) = &config.upstreams {
-        for (name, cfg) in upstreams {
-            let algorithm = resolve_algorithm(&cfg.algorithm, &cfg.hash_key);
-            if let Some(group) = UpstreamGroup::new(
-                name.clone(),
-                cfg.resolved_servers(),
-                algorithm.clone(),
-                cfg.health_check.clone(),
-                cfg.tls_insecure,
-            ) {
-                let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
-                if cfg.tls.is_set() {
-                    group = group.with_tls_client(crate::upstream_tls::intern(
-                        &cfg.tls,
-                        config.tls.ktls_enabled,
-                    )?);
-                }
-                info!(
-                    "Loaded upstream '{}' with {} servers ({:?})",
-                    name,
-                    group.len(),
-                    algorithm
-                );
-                if cfg.health_check.is_some() {
-                    info!("  Health check enabled for '{}'", name);
-                }
-                upstream_groups.insert(name.clone(), Arc::new(group));
-            } else {
-                warn!("Failed to load upstream '{}': no valid servers", name);
-            }
-        }
-    }
-
     // F-272: ルートの Backend の組み立てはディスク監視の既定値を読む。B-185: 既定値は引数で渡し、プロセス全体の
     // キャッシュ設定はルートの解決（失敗し得る）の後で書き換える（拒否されたリロードの値を残さない）
     let watch_defaults = WatchDefaults::from_config(&config);
-    let build_loaded = |r: &Route, g: &HashMap<String, Arc<UpstreamGroup>>| {
-        build_backend_loaded(r, g, watch_defaults)
-    };
 
-    // 統合ルーティング（[[route]]）の読み込み
-    let routes = if let Some(routes_config) = config.route {
-        let mut routes_vec = Vec::with_capacity(routes_config.len());
-        for mut route in routes_config {
-            #[cfg(target_os = "macos")]
-            absolutize_file_root(&mut route);
-            // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
-            // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。
-            resolve_route_modules(
-                &mut route,
-                #[cfg(feature = "wasm")]
-                config.wasm.as_ref(),
-            );
-            // F-159: Backend / 圧縮設定 / パスプレフィックスを設定ロード時に 1 回だけ
-            // 構築し Route へ持たせる。ホットパス（load_backend / find_backend_unified）は
-            // Arc clone のみになる。失敗しても設定ロードは失敗させず（`.ok()`）、
-            // 従来どおりリクエスト時に構築して同じエラーを返す（後方互換）。
-            route.resolved_backend = build_loaded(&route, &upstream_groups).ok();
-            // F-219: ルート単位のトラフィック制御（分割先の Backend・固定応答をここで作る）
-            route.resolved_traffic =
-                crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)?;
-            let compression = route.compression.clone().unwrap_or_default();
-            compression.warn_if_unbuilt();
-            route.resolved_compression = Some(Arc::new(compression));
-            route.resolved_path_prefix = Some(crate::upstream::extract_path_prefix_arc(&route));
-            routes_vec.push(route);
-        }
-        Arc::new(routes_vec)
-    } else {
-        Arc::new(Vec::new())
-    };
+    // Upstream グループと統合ルーティング（[[route]]）を組み立てる（リロードと同じ関数。B-516）
+    let ResolvedRoutes {
+        upstream_groups,
+        routes,
+    } = resolve_routes(&mut config, LoadStage::Startup, watch_defaults)?;
 
     // OptimizedRouter を構築（Phase 1-4 最適化）
     let optimized_router = build_optimized_router(&routes);
