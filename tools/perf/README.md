@@ -442,6 +442,11 @@ python3 tools/perf/proxy_ab.py --base A --new B --cases '_file_' --no-file-cache
 python3 tools/perf/proxy_ab.py --base A --new B --cases '^h1' --access-log /dev/shm/ab.log  # veil の JSON アクセスログを有効に（ケースごとに消す。tmpfs に置くとディスクを測らない）
 python3 tools/perf/proxy_ab.py --summary r.tsv
 
+# 同じバイナリの実行時の切り替えを比べる（片側だけに環境変数を渡す。繰り返し指定できる。B-339）
+python3 tools/perf/proxy_ab.py --base target-uring/release/veil --new target-uring/release/veil --base-env VEIL_X=1
+# 両方のルートに IP 制限を足す・本文を HEADERS の後から送る HTTP/2 の POST の行を足す（F-337）
+python3 tools/perf/proxy_ab.py --base A --new B --ip-restriction --h2-post --cases '_proxy_|_post100k$'
+
 # サーバが律速になる条件（下の注意を参照）
 python3 tools/perf/proxy_ab.py --base A --new B --server-cpus 0-3 --threads 4 --load-cpus 4-13 --load-threads 10 \
     --proxy-load-cpus 4-11 --proxy-load-threads 8
@@ -458,6 +463,15 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - kTLS は既定で切る。`--ktls` で両方を有効にする（`tls` モジュールが要る）。
 - 表の `wins` は同じラウンドで new が勝った回数。`errs` が 0 でない行はスループットより先に見る。
 - 差が小さい行は、同じバイナリを `--base` と `--new` に渡した A/A で計測器のぶれを先に見る。
+- 小さな変更は、環境変数で前の処理に戻せる一時的なビルド（コミットしない）を 1 つ作り、`--base` と `--new` に同じバイナリを渡して
+  `--base-env`（または `--new-env`）で切り替える。ビルドごとのコードの配置の差（JSON の行で 15%）を比べずに済む（B-339）。
+  渡した変数はその側の veil にだけ足し、上流の nginx と負荷のツールには渡さない。
+- `--ip-restriction` は 2 つのルートの `[route.security]` に `allowed_ips`（5 個）と `denied_ips`（3 個）を足す。クライアント
+  （127.0.0.1）は拒否リストを全部見て当たらず、許可リストで当たるので、応答は変わらずに照合の費用だけが毎回乗る。
+- `--h2-post` は `h2c_proxy_post100k`・`h2_proxy_post100k`（h2load `-d` で 100 KB の本文を POST する）を足す。h2load は本文を
+  HEADERS の後の DATA で送るので、HTTP/2 の下見（`h2_route_streaming_plan`）とストリーミングの本文の中継を通る。転送のルートが
+  POST を受け、上流の nginx は `error_page 405 =200 $uri;` で本文を読み捨てて 3B のファイルを返す。どちらのオプションも、
+  付けなければ構成は前と 1 バイトも変わらない。
 - 転送の行の上流は veil より速くないといけない。nginx が同じ物理コアの 2 スレッドだけだと、nginx 直でも 8 万 rps で飽和して、大きさにもプロトコルにも
   関係なく 6〜7 万に揃う（veil は 6 割しか動かず、比べられない）。物理コア 2 つの 4 ワーカーなら nginx 直で 28 万、転送で 20 万を超える。
   `listen` の `reuseport` を外すとワーカーの負荷が偏る。行が頭打ちに見えたら、上流へ直接 wrk を当てて確かめる。

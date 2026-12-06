@@ -9,6 +9,9 @@
 HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54KB を 1 ケースごとに交互に測る（ケースごとに
 起動し直し、ラウンドごとに順番を入れ替える）。上流は nginx（`--nginx`）。負荷は wrk・h2load、HTTP/3 は
 `--h3load` に渡した QUIC 対応の h2load か `tools/perf/h3load`（渡したときだけ測る）。
+
+同じバイナリの実行時の切り替えは `--base-env`・`--new-env` で片側だけに環境変数を渡して比べる（B-339）。IP 制限のあるルート
+（`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。
 """
 
 import argparse
@@ -31,6 +34,11 @@ COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts",
            "sys_us_per_req"]
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
 BODY_54K = 54576
+POST_BODY = 102400
+# `--ip-restriction` の一覧（F-337）。クライアント（127.0.0.1）は拒否リストを全部見て当たらず、許可リストの 4 つ目で当たる
+IP_RESTRICTION = """
+allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "::1"]
+denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
 def cases():
@@ -47,10 +55,16 @@ def cases():
                 (f"h2_{kind}_{size}", "h2load", tls),
                 (f"h3_{kind}_{size}", "h3load", tls),
             ]
+    # `--h2-post` のときだけ: 本文（100 KB）を HEADERS の後から送る POST。HTTP/2 の下見（`h2_route_streaming_plan`）と
+    # ストリーミングの本文の中継を通る
+    out += [
+        ("h2c_proxy_post100k", "h2load-post", f"http://127.0.0.1:{CLEAR}/p/3b.html"),
+        ("h2_proxy_post100k", "h2load-post", f"https://127.0.0.1:{TLS}/p/3b.html"),
+    ]
     return out
 
 
-def write_config(path, work, threads, ktls, file_caches, access_log):
+def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -71,6 +85,9 @@ enabled = true
 format = "json"
 file_path = "{access_log}"
 """ if access_log else ""
+    ip_rules = IP_RESTRICTION if ip_restriction else ""
+    # `--h2-post` の POST は転送のルートだけが受ける（静的配信は GET・HEAD のまま）
+    proxy_methods = '["HEAD", "GET", "POST"]' if h2_post else '["HEAD", "GET"]'
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -106,7 +123,7 @@ path = "/p/*"
 type = "Proxy"
 upstream = "backend"
 [route.security]
-allowed_methods = ["HEAD", "GET"]
+allowed_methods = {proxy_methods}{ip_rules}
 
 [[route]]
 [route.conditions]
@@ -115,11 +132,13 @@ path = "/"
 type = "File"
 path = "{work}/www/"
 [route.security]
-allowed_methods = ["HEAD", "GET"]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
 {route_cache}""")
 
 
-def write_nginx(path, work, workers):
+def write_nginx(path, work, workers, h2_post=False):
+    # `--h2-post`: 静的なファイルへの POST は 405 になるので、本文を読み捨てて同じファイルを返す
+    post = "\n        error_page 405 =200 $uri;" if h2_post else ""
     path.write_text(f"""worker_processes {workers};
 daemon off;
 pid {work}/nginx.pid;
@@ -138,13 +157,13 @@ http {{
     scgi_temp_path {work}/nginx-tmp;
     server {{
         listen 127.0.0.1:{BACKEND} reuseport;
-        root {work}/up;
+        root {work}/up;{post}
     }}
 }}
 """)
 
 
-def prepare(work):
+def prepare(work, h2_post=False):
     www, up = work / "www", work / "up"
     www.mkdir()
     (up / "p").mkdir(parents=True)
@@ -158,6 +177,8 @@ def prepare(work):
          "-out", work / "cert.pem", "-days", "2", "-subj", "/CN=localhost"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    if h2_post:
+        (work / "post.bin").write_bytes(b"y" * POST_BODY)
 
 
 def parse_wrk(out, secs):
@@ -193,6 +214,9 @@ def load_cmd(args, name, tool, url, secs):
         return pin + ["wrk", "-t", t, "-c", str(args.conns), "-d", f"{secs}s", "--latency", url], lambda out: parse_wrk(out, secs)
     if tool == "h2load":
         return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), url], parse_h2load
+    if tool == "h2load-post":
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), "-d",
+                      str(args.post_body), url], parse_h2load
     if Path(args.h3load).name.startswith("h2load"):
         return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs),
                       url], parse_h2load
@@ -223,6 +247,7 @@ def measure(args, binary, config, target, rnd, case, writer):
         raise SystemExit(f"{addr} is already in use")  # 残ったサーバを測らない（B-218）
     srv = subprocess.Popen(
         ["taskset", "-c", args.server_cpus, binary, "-c", str(config)],
+        env=dict(os.environ, **args.side_env.get(target, {})),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
@@ -269,6 +294,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", help="the baseline veil binary")
     ap.add_argument("--new", help="the veil binary under test")
+    ap.add_argument("--new-env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment variable for the --new server (repeatable)")
+    ap.add_argument("--base-env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment variable for the --base server (repeatable)")
     ap.add_argument("--out", default="proxy_ab.tsv")
     ap.add_argument("--summary", help="print the medians of a TSV and exit")
     ap.add_argument("--cases", default=".", help="regular expression over the case names")
@@ -291,14 +320,24 @@ def main():
                     help="serve the files without open_file_cache and the content cache (HTTP/2 and HTTP/3 offload every request)")
     ap.add_argument("--access-log", metavar="PATH",
                     help="turn on the JSON access log of veil and write it to PATH (use a tmpfs path to leave the disk out)")
+    ap.add_argument("--ip-restriction", action="store_true",
+                    help="add allowed_ips and denied_ips to both routes (the client is allowed after walking both lists)")
+    ap.add_argument("--h2-post", action="store_true",
+                    help="add the h2c/h2 proxy cases that POST a 100 KB body after the HEADERS (the /p/ route accepts POST)")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary)
         return
     if not args.base or not args.new:
         ap.error("--base and --new are required")
+    try:
+        args.side_env = {"new": dict(kv.split("=", 1) for kv in args.new_env),
+                         "base": dict(kv.split("=", 1) for kv in args.base_env)}
+    except ValueError:
+        raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
-    selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)]
+    selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
+                and (c[1] != "h2load-post" or args.h2_post)]
     # 前の実行の nginx が残っていると、こちらの起動は bind で失敗しても wait_port は残りの応答で通り、`--backend-*` の効かない
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
@@ -307,11 +346,13 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
-        prepare(work)
+        prepare(work, args.h2_post)
+        args.post_body = work / "post.bin"
         config = work / "config.toml"
-        write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log)
+        write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
+                     args.h2_post)
         nginx_conf = work / "nginx.conf"
-        write_nginx(nginx_conf, work, args.backend_workers)
+        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post)
         backend = subprocess.Popen(
             ["taskset", "-c", args.backend_cpus, args.nginx, "-p", str(work), "-c", str(nginx_conf)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
