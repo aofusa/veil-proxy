@@ -118,10 +118,19 @@ pub fn intern(s: &UpstreamTlsSettings, ktls: bool) -> io::Result<&'static Upstre
     let files = s
         .tls_ca
         .pem_paths()
-        .chain([&s.tls_client_cert, &s.tls_client_key].map(Path::new))
-        .filter(|f| !f.as_os_str().is_empty());
-    for f in files {
-        let b = crate::tls_reload::read_pem(f)?;
+        .map(|p| ("tls_ca", p))
+        .chain(
+            [
+                ("tls_client_cert", &s.tls_client_cert),
+                ("tls_client_key", &s.tls_client_key),
+            ]
+            .map(|(k, f)| (k, Path::new(f))),
+        )
+        .filter(|(_, f)| !f.as_os_str().is_empty());
+    for (key, f) in files {
+        // B-516: 読み込みの誤りの文にキーとファイルのパスを付ける（以前は OS の誤りの文だけだった）
+        let b = crate::tls_reload::read_pem(f)
+            .map_err(|e| io::Error::new(e.kind(), format!("{key} {}: {e}", f.display())))?;
         contents.extend_from_slice(&(b.len() as u64).to_le_bytes());
         contents.extend_from_slice(&b);
     }

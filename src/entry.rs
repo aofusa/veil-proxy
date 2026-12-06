@@ -349,11 +349,18 @@ pub fn run_server(opts: ServerOptions) {
             match crate::security::netbsd::chroot_to(std::path::Path::new(dir)) {
                 Ok(()) => {
                     info!("netbsd: chroot applied to \"{}\"", dir);
-                    // 静的配信のベースパスを新しいルート基準で解決し直す（F-176）。
-                    loaded_config.route = crate::config::reresolve_routes_after_chroot(
+                    // 静的配信のベースパスを新しいルート基準で解決し直す（F-176）。B-516: chroot の中で
+                    // 組み立てられないルートがあれば起動を止める（設定の誤りと同じ扱い。黙って次のルートへ流さない）
+                    match crate::config::reresolve_routes_after_chroot(
                         &loaded_config.route,
                         &loaded_config.upstream_groups,
-                    );
+                    ) {
+                        Ok(routes) => loaded_config.route = routes,
+                        Err(e) => {
+                            error!("Config load error inside chroot(\"{}\"): {}", dir, e);
+                            return;
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("netbsd: chroot(\"{}\") failed: {}", dir, e);

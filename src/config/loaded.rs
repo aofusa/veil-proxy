@@ -849,10 +849,12 @@ pub(super) fn resolve_routes(
             ) {
                 let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
                 if cfg.tls.is_set() {
-                    group = group.with_tls_client(crate::upstream_tls::intern(
-                        &cfg.tls,
-                        config.tls.ktls_enabled,
-                    )?);
+                    // B-516: どの upstream の誤りかを前に付ける（ファイルのパスは `intern` が付ける）
+                    let tls = crate::upstream_tls::intern(&cfg.tls, config.tls.ktls_enabled)
+                        .map_err(|e| {
+                            io::Error::new(e.kind(), format!("[upstreams.{name}]: {e}"))
+                        })?;
+                    group = group.with_tls_client(tls);
                 }
                 match stage {
                     LoadStage::Startup => {
@@ -894,7 +896,7 @@ pub(super) fn resolve_routes(
     // 統合ルーティング（[[route]]）の読み込み
     let routes = if let Some(routes_config) = config.route.take() {
         let mut routes_vec = Vec::with_capacity(routes_config.len());
-        for mut route in routes_config {
+        for (i, mut route) in routes_config.into_iter().enumerate() {
             #[cfg(target_os = "macos")]
             absolutize_file_root(&mut route);
             // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
@@ -906,12 +908,16 @@ pub(super) fn resolve_routes(
             );
             // F-159: Backend / 圧縮設定 / パスプレフィックスを設定ロード時に 1 回だけ
             // 構築し Route へ持たせる。ホットパス（load_backend / find_backend_unified）は
-            // Arc clone のみになる。失敗しても設定ロードは失敗させず（`.ok()`）、
-            // 従来どおりリクエスト時に構築して同じエラーを返す（後方互換）。
-            route.resolved_backend = build_loaded(&route, &upstream_groups).ok();
+            // Arc clone のみになる。B-516: 組み立てられないルート（存在しない upstream・上流の mTLS のファイルの
+            // 誤り・`mode = "memory"` で読めないファイル等）は設定の誤りにする（起動は止まり、リロードは前の設定の
+            // まま拒まれる）。以前は `.ok()` で捨てて、要求は黙って次のルートへ流れていた
+            let backend =
+                build_loaded(&route, &upstream_groups).map_err(|e| route_error(i, &route, e))?;
+            route.resolved_backend = Some(backend);
             // F-219: ルート単位のトラフィック制御（分割先の Backend・固定応答をここで作る）
             route.resolved_traffic =
-                crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)?;
+                crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)
+                    .map_err(|e| route_error(i, &route, e))?;
             let compression = route.compression.clone().unwrap_or_default();
             compression.warn_if_unbuilt();
             route.resolved_compression = Some(Arc::new(compression));
@@ -927,6 +933,27 @@ pub(super) fn resolve_routes(
         upstream_groups,
         routes,
     })
+}
+
+/// 組み立てられないルートの誤り（B-516）: `route[i] (host "…", path "…", method …): 元の誤り`。種類は元のまま
+fn route_error(i: usize, route: &Route, e: io::Error) -> io::Error {
+    let c = &route.conditions;
+    let mut parts = Vec::new();
+    if let Some(h) = &c.host {
+        parts.push(format!("host {h:?}"));
+    }
+    if let Some(p) = &c.path {
+        parts.push(format!("path {p:?}"));
+    }
+    if let Some(m) = &c.method {
+        parts.push(format!("method {}", m.join("|")));
+    }
+    let what = if parts.is_empty() {
+        "any host, path and method".to_string()
+    } else {
+        parts.join(", ")
+    };
+    io::Error::new(e.kind(), format!("route[{i}] ({what}): {e}"))
 }
 
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
@@ -1349,24 +1376,28 @@ pub(super) fn canonical_base_memoized(path: &str) -> Option<Arc<Path>> {
 /// 張る構成では、リンクを辿った chroot 外のパスになる）。chroot 後のファイル解決結果は
 /// 新しいルート基準になるので、`sendfile_base_contains` の包含判定が一致せず静的配信が
 /// すべて 403 になっていた。メモを捨てて新しいルート基準で解決し直す（起動時に 1 回だけ）。
+///
+/// B-516: chroot の中で組み立てられないルート（chroot の中に無いパスの File のルート等）は誤りを返す
+/// （呼び出し側は起動を止める。以前は `.ok()` で捨てて、そのルートの要求は黙って次のルートへ流れていた）。
 #[cfg(any(target_os = "netbsd", test))]
 pub fn reresolve_routes_after_chroot(
     routes: &[Route],
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
-) -> Arc<Vec<Route>> {
+) -> io::Result<Arc<Vec<Route>>> {
     CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().clear());
     IS_DIR_MEMO.with(|m| m.borrow_mut().clear());
-    Arc::new(
-        routes
-            .iter()
-            .map(|route| {
-                let mut route = route.clone();
-                route.resolved_backend =
-                    build_backend_loaded(&route, upstream_groups, WatchDefaults::applied()).ok();
-                route
-            })
-            .collect(),
-    )
+    let routes = routes
+        .iter()
+        .enumerate()
+        .map(|(i, route)| {
+            let mut route = route.clone();
+            let backend = build_backend_loaded(&route, upstream_groups, WatchDefaults::applied())
+                .map_err(|e| route_error(i, &route, e))?;
+            route.resolved_backend = Some(backend);
+            Ok(route)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(Arc::new(routes))
 }
 
 /// FreeBSD capsicum の capability mode（`cap_enter`）に入れない理由（F-178）。
@@ -1967,10 +1998,11 @@ pub(super) fn build_backend(
 
             match mode.as_str() {
                 "memory" => {
+                    // B-516: 読み込みの誤りとして出るので、パスを付ける
                     if is_dir {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "Memory mode not supported for directories",
+                            format!("Memory mode not supported for directories: '{}'", path),
                         ));
                     }
                     // F-178: FreeBSD の capability mode 中（リロード）は絶対パスの read が
@@ -1994,7 +2026,7 @@ pub(super) fn build_backend(
                     // Last-Modified は読み込んだときのファイルの更新時刻（F-287）
                     #[cfg(not(target_os = "freebsd"))]
                     let (data, modified) = (
-                        fs::read(path)?,
+                        fs::read(path).map_err(access_err)?,
                         fs::metadata(path).and_then(|m| m.modified()).ok(),
                     );
                     let mime_type = mime_guess::from_path(path).first_or_octet_stream();
@@ -2302,6 +2334,261 @@ mod b185_reload_tests {
         assert_ne!(cache::open_file_cache_global_max_entries(), 4185);
         let sfc = cache::effective_static_content_cache_config(None);
         assert_ne!(sfc.max_entries, 4185);
+    }
+}
+
+#[cfg(test)]
+// 理由付き allow: 一時ディレクトリへ試験用の設定・PEM・ファイルを書く（データプレーン外のテスト）。
+#[allow(clippy::disallowed_methods)]
+mod b516_route_resolution_tests {
+    use super::*;
+
+    const BASE: &str =
+        "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n";
+
+    /// `/*` の受け皿のルート（前のルートを組み立てられないとき、以前は要求がここへ流れた）
+    const FALLBACK: &str = "[[route]]\n[route.conditions]\npath = \"/*\"\n\
+         [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"fallback\"\n";
+
+    fn toml_path(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn write_config(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("config.toml");
+        std::fs::write(&p, format!("{BASE}{body}{FALLBACK}")).unwrap();
+        p
+    }
+
+    /// 起動（`load_config`）とリロード（`load_config_without_tls`）の両方が拒み、誤りの文に `want` が全部入る
+    fn assert_rejected(cfg: &Path, want: &[&str]) {
+        // `load_config` は `[tls_client] ca` の既定を反映する（既定を見る試験と並ばないように）
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let startup = match load_config(cfg) {
+            Ok(_) => panic!("load_config accepted the configuration"),
+            Err(e) => e.to_string(),
+        };
+        let reload = match load_config_without_tls(cfg) {
+            Ok(_) => panic!("load_config_without_tls accepted the configuration"),
+            Err(e) => e.to_string(),
+        };
+        for msg in [&startup, &reload] {
+            for w in want {
+                assert!(msg.contains(w), "{w:?} not in {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_upstream_is_a_load_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(
+            dir.path(),
+            "[upstreams.\"real-pool\"]\nservers = [\"http://127.0.0.1:1\"]\n\
+             [[route]]\n[route.conditions]\npath = \"/api/*\"\n\
+             [route.action]\ntype = \"Proxy\"\nupstream = \"real-pooll\"\n",
+        );
+        assert_rejected(&cfg, &["route[0]", "real-pooll"]);
+    }
+
+    #[test]
+    fn route_tls_ca_missing_file_is_a_load_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-ca.pem");
+        let cfg = write_config(
+            dir.path(),
+            &format!(
+                "[[route]]\n[route.conditions]\npath = \"/secure/*\"\n\
+                 [route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\ntls_ca = {:?}\n",
+                toml_path(&missing)
+            ),
+        );
+        assert_rejected(
+            &cfg,
+            &[
+                "route[0] (path \"/secure/*\")",
+                "tls_ca",
+                &toml_path(&missing),
+            ],
+        );
+    }
+
+    #[test]
+    fn route_tls_ca_that_is_not_pem_is_a_load_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad-ca.pem");
+        std::fs::write(&bad, "this is not a certificate\n").unwrap();
+        let cfg = write_config(
+            dir.path(),
+            &format!(
+                "[[route]]\n[route.conditions]\npath = \"/secure/*\"\nmethod = [\"GET\", \"POST\"]\n\
+                 [route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\ntls_ca = {:?}\n",
+                toml_path(&bad)
+            ),
+        );
+        assert_rejected(
+            &cfg,
+            &[
+                "route[0] (path \"/secure/*\", method GET|POST)",
+                &toml_path(&bad),
+            ],
+        );
+    }
+
+    #[test]
+    fn memory_mode_on_a_directory_is_a_load_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir(&www).unwrap();
+        let cfg = write_config(
+            dir.path(),
+            &format!(
+                "[[route]]\n[route.conditions]\nhost = \"static.example\"\npath = \"/\"\n\
+                 [route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+                toml_path(&www)
+            ),
+        );
+        assert_rejected(
+            &cfg,
+            &[
+                "route[0] (host \"static.example\", path \"/\")",
+                "Memory mode",
+                &toml_path(&www),
+            ],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_mode_on_an_unreadable_file_is_a_load_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.html");
+        std::fs::write(&file, "<html></html>").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            eprintln!("running with privileges that read a mode 000 file; skipping");
+            return;
+        }
+        let cfg = write_config(
+            dir.path(),
+            &format!(
+                "[[route]]\n[route.conditions]\npath = \"/page\"\n\
+                 [route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+                toml_path(&file)
+            ),
+        );
+        assert_rejected(&cfg, &["route[0] (path \"/page\")", &toml_path(&file)]);
+    }
+
+    /// `[upstreams.X]` の mTLS のファイルの誤りにも upstream の名前とファイルのパスが付く
+    #[test]
+    fn upstream_tls_errors_name_the_upstream_and_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-client.pem");
+        let cfg = write_config(
+            dir.path(),
+            &format!(
+                "[upstreams.mesh]\nservers = [\"https://127.0.0.1:1\"]\n\
+                 tls_client_cert = {:?}\ntls_client_key = {:?}\n",
+                toml_path(&missing),
+                toml_path(&missing)
+            ),
+        );
+        assert_rejected(
+            &cfg,
+            &["[upstreams.mesh]", "tls_client_cert", &toml_path(&missing)],
+        );
+    }
+
+    /// リロードがルートの mTLS の誤りで拒まれたとき、`[tls_client] ca` の既定は何も変わらない（F-259 と同じ形）
+    #[test]
+    fn rejected_reload_leaves_default_trust_unchanged() {
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(p, key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("ca.pem");
+        std::fs::write(&pem, ca.pem()).unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "{BASE}[tls_client]\nca = [\"builtin\", {:?}]\n\
+                 [[route]]\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\n\
+                 tls_ca = \"/nonexistent/veil-b516-ca.pem\"\n",
+                toml_path(&pem)
+            ),
+        )
+        .unwrap();
+        let before_roots = crate::trust_store::default_roots();
+        let before_gen = crate::trust_store::generation();
+        let before_tag = crate::trust_store::verify_tag();
+        let e = reload_config(&cfg).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().starts_with("route[0] "), "{e}");
+        assert!(Arc::ptr_eq(
+            &before_roots,
+            &crate::trust_store::default_roots()
+        ));
+        assert_eq!(before_gen, crate::trust_store::generation());
+        assert_eq!(before_tag, crate::trust_store::verify_tag());
+    }
+
+    /// リロードが組み立てられないルートで拒まれたとき、静的配信のキャッシュのグローバル設定は変わらない（B-185 と同じ形）
+    #[cfg(feature = "cache")]
+    #[test]
+    fn rejected_reload_leaves_global_cache_settings_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir(&www).unwrap();
+        let cfg = dir.path().join("config.toml");
+        // キャッシュの値は他の試験が使わない値にする
+        std::fs::write(
+            &cfg,
+            format!(
+                "{BASE}[performance]\nopen_file_cache_enabled = true\nopen_file_cache_max_entries = 5160\n\
+                 [static_file_cache]\nenabled = true\nmax_entries = 5160\n\
+                 [[route]]\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+                toml_path(&www)
+            ),
+        )
+        .unwrap();
+        let e = reload_config(&cfg).unwrap_err();
+        assert!(e.to_string().contains("Memory mode"), "{e}");
+        assert_ne!(cache::open_file_cache_global_max_entries(), 5160);
+        let sfc = cache::effective_static_content_cache_config(None);
+        assert_ne!(sfc.max_entries, 5160);
+    }
+
+    /// chroot の後の解決し直しで組み立てられないルートは誤りになる（呼び出し側は起動を止める）
+    #[cfg(unix)]
+    #[test]
+    fn reresolve_after_chroot_reports_routes_that_no_longer_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir(&www).unwrap();
+        let mut route: Route = toml::from_str(&format!(
+            "[conditions]\npath = \"/static/*\"\n[action]\ntype = \"File\"\npath = {:?}\n",
+            toml_path(&www)
+        ))
+        .unwrap();
+        let groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
+        route.resolved_backend = Some(build_backend(&route, &groups).unwrap());
+        // chroot の中にそのパスが無い（見え方が変わった）
+        std::fs::remove_dir(&www).unwrap();
+        let e = reresolve_routes_after_chroot(std::slice::from_ref(&route), &groups).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.starts_with("route[0] (path \"/static/*\"): "), "{msg}");
+        assert!(msg.contains(&toml_path(&www)), "{msg}");
     }
 }
 

@@ -3423,7 +3423,8 @@ mod f159_resolved_backend_tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&after, &link).unwrap();
 
-        let routes = reresolve_routes_after_chroot(std::slice::from_ref(&route), &upstream_groups);
+        let routes = reresolve_routes_after_chroot(std::slice::from_ref(&route), &upstream_groups)
+            .expect("the route resolves after the change");
         assert_eq!(
             canonical_base(&routes[0]),
             after.join("www").canonicalize().unwrap()
