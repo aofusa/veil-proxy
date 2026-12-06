@@ -77,6 +77,64 @@ const ACTIVE_WINDOW: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const WINDOWS_PARK_GRANULARITY: Duration = Duration::from_millis(16);
 
+/// macOS で、タイマーのまとめ（coalescing）を受けずに眠る（B-540）。macOS の `park_timeout`・`std::thread::sleep`・
+/// kqueue の普通のタイマーは、カーネルが他のタイマーとまとめるために遅らせる（GitHub の macos-15 のランナーで 1 ms を
+/// 求めて中央値 9.0 ms）。kqueue の `EVFILT_TIMER` に `NOTE_CRITICAL` を付けたタイマーは遅らせない（同じランナーで
+/// 中央値 1.06 ms）。専用スレッドが 1 つ持ち、スレッドが終われば閉じる
+#[cfg(target_os = "macos")]
+struct CriticalTimer(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "macos")]
+impl CriticalTimer {
+    fn new() -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: 引数の無い kqueue(2)。失敗は負の値で返る
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `kq` は今作った開いている fd で、ほかに持ち主はいない（閉じるのはこの `OwnedFd` だけ）
+        Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(kq) }))
+    }
+
+    /// `d` だけ眠る（`unpark` で起こされても早く戻らない）
+    fn sleep(&self, d: Duration) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let timer = libc::kevent {
+            ident: 0,
+            filter: libc::EVFILT_TIMER,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
+            data: isize::try_from(d.as_nanos()).unwrap_or(isize::MAX),
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `kevent` は整数とポインタだけの構造体で、全部のビットが 0 の値も有効
+        let mut fired: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.0` は開いている kqueue。登録する表と受け取る表はそれぞれ有効な `kevent` 1 個を指し、数は 1。
+        // 待つ時間はヌル（タイマーが発火するまで待つ）
+        let n = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &timer,
+                1,
+                &mut fired,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // 登録に失敗すると、`EV_ERROR` の付いた事象として返る（`data` が errno）
+        if fired.flags & libc::EV_ERROR != 0 {
+            return Err(std::io::Error::from_raw_os_error(
+                i32::try_from(fired.data).unwrap_or(libc::EINVAL),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// コールバックの実時間の上限の種類
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Window {
@@ -541,6 +599,19 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
                     }
                 },
                 Metering::Clock => {
+                    // B-540: macOS の短い間隔の待ち（作れなければ park で待つ）
+                    #[cfg(target_os = "macos")]
+                    let mut precise = match CriticalTimer::new() {
+                        Ok(timer) => Some(timer),
+                        Err(e) => {
+                            ftlog::warn!(
+                                "[wasm] the epoch thread cannot create a precise timer ({}); \
+                                 short epoch periods may run late",
+                                e
+                            );
+                            None
+                        }
+                    };
                     let mut last = Instant::now();
                     let mut window_end = last;
                     let mut period = IDLE_TICK;
@@ -574,6 +645,30 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
                         if period < WINDOWS_PARK_GRANULARITY {
                             crate::server::cap_safe_sleep(wait);
                             continue;
+                        }
+                        // B-540: macOS の park（std はディスパッチのセマフォで待つ）はタイマーのまとめで遅れる（1 ms を求めて
+                        // 中央値 9.0 ms）ので、100 ms より短い間隔は `NOTE_CRITICAL` のタイマーで眠る。Windows と同じく、眠っている
+                        // 間は起こされても早く戻らない（長く走るゲストの印には次のエポックで気付く。そのとき残った unpark の印で、
+                        // 後の park が 1 回だけすぐに戻る）。100 ms の間隔は park のままで、呼び出しが来たら起こされてすぐ戻る
+                        #[cfg(target_os = "macos")]
+                        if period < IDLE_TICK {
+                            if let Some(timer) = &precise {
+                                match timer.sleep(wait) {
+                                    Ok(()) => continue,
+                                    // シグナルで戻った: 時刻を測り直して待ち直す
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue
+                                    }
+                                    Err(e) => {
+                                        ftlog::warn!(
+                                            "[wasm] the epoch thread's precise timer failed ({}); \
+                                             short epoch periods may run late",
+                                            e
+                                        );
+                                        precise = None;
+                                    }
+                                }
+                            }
                         }
                         // 起こされたら早く戻る（park は `_umtx_op`・futex で、capsicum の capability mode でも使える）
                         std::thread::park_timeout(wait);
@@ -848,10 +943,20 @@ mod tests {
         assert!(b > a, "{a:?} -> {b:?} ({x})");
     }
 
-    /// `clock`: 終わらないゲストは最初の検査（`slow_tick` 後）で見つかり、そのあと約 1 ms ごとに譲りながら走り、
-    /// `max_execution_time_ms` で打ち切られる（`OutOfFuel`。エポックを進める専用スレッドを本当に動かす）
+    // B-540: macOS の専用スレッドの短い待ち。同じタイマーを続けて使え（発火したら消える）、求めた時間より早くは戻らない
+    #[cfg(target_os = "macos")]
     #[test]
-    fn an_endless_guest_yields_and_is_cut_by_the_cpu_budget() {
+    fn the_critical_timer_sleeps_repeatedly() {
+        let timer = CriticalTimer::new().expect("kqueue");
+        let started = Instant::now();
+        for _ in 0..3 {
+            timer.sleep(MS).expect("kevent");
+        }
+        assert!(started.elapsed() >= 3 * MS, "{:?}", started.elapsed());
+    }
+
+    /// `clock`: 終わらないゲストを 1 回走らせ、譲った回数を返す（`max_execution_time_ms` で打ち切られることも確かめる）
+    fn endless_guest_yields() -> u32 {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
@@ -898,11 +1003,27 @@ mod tests {
             Some(&wasmtime::Trap::OutOfFuel),
             "{e:#}"
         );
-        assert!(
-            yields >= 5,
-            "the guest must yield about every millisecond: {yields}"
-        );
         assert!(started.elapsed() < Duration::from_secs(1));
+        yields
+    }
+
+    /// `clock`: 終わらないゲストは最初の検査（`slow_tick` 後）で見つかり、そのあと約 1 ms ごとに譲りながら走り、
+    /// `max_execution_time_ms` で打ち切られる（`OutOfFuel`。エポックを進める専用スレッドを本当に動かす）。
+    ///
+    /// B-540: 譲った回数の下限（5 回）は 3 回まで試す。直した後の GitHub の macOS のランナー（3 vCPU）で、単独では 6〜12 回だが、
+    /// 全部の単体試験と並べると専用スレッドが CPU をもらえずにエポックが飛び、全体の実行 3 回のうち 1 回が 4 回だった。下限は
+    /// 緩めない。待ちが粗いティッカー（B-533 の Windows・B-540 の macOS の park）は 2〜4 回で、どの回も届かない
+    #[test]
+    fn an_endless_guest_yields_and_is_cut_by_the_cpu_budget() {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let yields = endless_guest_yields();
+            if yields >= 5 {
+                return;
+            }
+            seen.push(yields);
+        }
+        panic!("the guest must yield about every millisecond: {seen:?}");
     }
 
     // F-329: 上限を入れるたびに、眠っている専用スレッドを起こす（段を続けて呼ぶ `call_chain` が段の間に入れ直すとき、
