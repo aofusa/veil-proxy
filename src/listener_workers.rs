@@ -619,7 +619,62 @@ pub(crate) fn bind_http3_sockets(
             gso_gro_enabled,
         )?);
     }
+    // B-523: グループが揃う前に届いたデータグラムを捨てる
+    if sockets.len() > 1 {
+        let discarded = discard_pending_datagrams(&sockets);
+        if discarded > 0 {
+            info!(
+                "listener \"{}\" HTTP/3 {} (UDP): discarded {} datagram(s) that arrived while the worker sockets were being bound",
+                spec.name, addr, discarded
+            );
+        }
+    }
     Ok(sockets)
+}
+
+/// B-523: SO_REUSEPORT のグループへソケットを足していく間に届いたデータグラムを読み捨て、捨てた数を返す。
+///
+/// カーネルは、データグラムが届いた時点でグループにいるソケットの数で振り分け先を決める。グループが揃う前に届いた
+/// QUIC の Initial は、その時点のソケットのワーカーが受けて応答するが、同じ接続の続きのパケットは、揃った後の数で
+/// 決まる別のソケットへ届くことがあり、接続を知らないワーカーに捨てられてハンドシェイクが止まる（クライアントは
+/// 時間切れまで待つ）。bind の周回は短いが、起動のスレッドが途中で止められると窓が広がり、待ち受けの TCP の
+/// ポートが開いた直後に HTTP/3 で繋ぐクライアントがここに落ちる。揃う前に届いた分を捨てておけば、クライアントは
+/// PTO（1 秒ほど）で Initial を送り直し、それは揃ったグループで一貫して振り分けられる。
+///
+/// 全部のソケットを bind した後に呼ぶ（その後に届いた分は揃ったグループで振り分けられている。捨てても送り直しに
+/// なるだけ）。ソケットは非ブロッキングなので、空になれば `WouldBlock` で終わる。
+#[cfg(feature = "http3")]
+fn discard_pending_datagrams(sockets: &[crate::udp::QuicUdpSocket]) -> usize {
+    // 呼び出し全体の上限（個数と時間）。ワーカーが多く、UDP のポートへ送り続ける相手がいても、起動を数秒単位で
+    // 遅らせない（受信バッファの分を読み切れば足りる）。起動時の処理なので、周回ごとに時刻を見てよい
+    const MAX_TOTAL: usize = 65_536;
+    const MAX_ELAPSED: std::time::Duration = std::time::Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    // 読み捨てるだけなので、切り詰められてよい
+    let mut buf = [0u8; 2048];
+    let mut discarded = 0;
+    'sockets: for socket in sockets {
+        let mut errors = 0;
+        loop {
+            if discarded >= MAX_TOTAL || started.elapsed() >= MAX_ELAPSED {
+                break 'sockets;
+            }
+            match socket.inner().recv_from(&mut buf) {
+                Ok(_) => discarded += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // 切り詰めをエラーで返す OS（Windows の WSAEMSGSIZE）でも、そのデータグラムは取り除かれている。
+                // エラーが重なるなら読み進められていないので打ち切る
+                Err(_) => {
+                    errors += 1;
+                    if errors > 16 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    discarded
 }
 
 /// HTTP/3（QUIC/UDP）のリスナー 1 個のワーカーを、bind 済みのソケット（[`bind_http3_sockets`]）の数だけ起動し、
@@ -766,6 +821,52 @@ mod http3_worker_tests {
     fn windows_runs_one_http3_worker_per_listener() {
         assert_eq!(http3_worker_count(8), if cfg!(windows) { 1 } else { 8 });
         assert_eq!(http3_worker_count(1), 1);
+    }
+
+    // B-523: グループが揃う前（ここでは 1 本目だけの間）に届いたデータグラムは読み捨てる。捨てた後に届いた分は残る
+    #[cfg(unix)]
+    #[test]
+    fn datagrams_received_while_binding_are_discarded() {
+        use super::discard_pending_datagrams;
+        use crate::udp::QuicUdpSocket;
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
+        let first =
+            QuicUdpSocket::bind_reuseport_with_gso("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = first.inner().local_addr().unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..20u8 {
+            client.send_to(&[i; 64], addr).unwrap();
+        }
+        let second = QuicUdpSocket::bind_reuseport_with_gso(addr, false).unwrap();
+        let sockets = vec![first, second];
+
+        // ループバックの配送は送信の呼び出しの中で終わるが、念のため届き切るまで待って数える
+        let mut discarded = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while discarded < 20 && Instant::now() < deadline {
+            discarded += discard_pending_datagrams(&sockets);
+        }
+        assert_eq!(discarded, 20);
+        let mut buf = [0u8; 128];
+        for s in &sockets {
+            let e = s.inner().recv_from(&mut buf).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::WouldBlock);
+        }
+
+        client.send_to(b"after", addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let got = loop {
+            let hit = sockets
+                .iter()
+                .find_map(|s| s.inner().recv_from(&mut buf).ok().map(|(n, _)| n));
+            if hit.is_some() || Instant::now() >= deadline {
+                break hit;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(got, Some(5));
     }
 }
 
