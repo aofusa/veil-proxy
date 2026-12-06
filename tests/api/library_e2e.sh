@@ -76,7 +76,9 @@ print(out.decode())' "$@"; }
 
 ok()   { echo "  ok   $*"; }
 bad()  { echo "  FAIL $*"; FAIL=1; }
-# TCP と UDP の両方で空いている番号（L4 の UDP・HTTP/3 は同じ番号の UDP で待ち受ける。Windows は Hyper-V などが UDP だけ予約する範囲がある。B-352）
+# TCP と UDP の両方で空いている番号（L4 の UDP・HTTP/3 は同じ番号の UDP で待ち受ける。Windows は Hyper-V などが UDP だけ予約する範囲がある。B-352）。
+# TCP で取った番号が UDP で使えなければ、逆に UDP で取った番号を TCP でも試す（Windows の bind(0) はプロトコルごとに番号を順に配り、
+# 他のプロトコルの除外の範囲は飛ばさない。TCP から取るだけだと、UDP だけの除外の範囲の間は 64 回とも外れる。B-537）
 free_port() { "$PY3" -c '
 import socket
 held = []
@@ -86,7 +88,13 @@ for _ in range(64):
     try:
         u.bind(("127.0.0.1", p))
     except OSError:
-        held.append(t); u.close(); continue
+        held += [t, u]
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.1", 0)); p = u.getsockname()[1]
+        t = socket.socket()
+        try:
+            t.bind(("127.0.0.1", p))
+        except OSError:
+            held += [t, u]; continue
     print(p); break
 else:
     raise SystemExit("no port is free for both TCP and UDP")'; }

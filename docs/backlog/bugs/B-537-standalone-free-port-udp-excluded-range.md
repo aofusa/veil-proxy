@@ -24,6 +24,9 @@
   UDP の除外範囲を返さないので、TCP の番号が UDP の除外範囲にある間も見つかる（逆も同じ）。失敗した TCP・UDP のソケットは持った
   ままにする。返す番号の約束（127.0.0.1 の TCP と UDP の両方で空いている・1 つのプロセスで 2 回返さない）は変えていない。
 - unix では最初の試行（TCP で取った番号）で見つかるので、動きは変わらない。
+- `tests/api/library_e2e.sh` の `free_port`（Python）も同じ作りだったので、同じ考えに直した（TCP で取った番号が UDP で使えなければ、
+  UDP の `bind(0)` で取った番号を TCP で試す。失敗したソケットは持ったまま 64 周まで）。UDP も要る（L4 の UDP エコー・HTTP/3）ので
+  UDP の確認は外さない。`$PY3 -c` で呼ぶ作りと標準ライブラリだけの Python は変えていないので、Git Bash・macOS・BSD でも同じに動く。
 
 ## 確認
 
@@ -34,11 +37,14 @@
   - 直す前（27abfead）: 落ちた 3 件だけを 2 回回すと、2 回とも 3 件全部が `no port is free for both TCP and UDP` で落ちた。
   - 直した後: 同じ条件で 3 件が 4 回とも通る。自己完結型 E2E 全体（`--no-default-features --features full-windows -- --skip vds`、
     `PYTHON3=python`）を同じ条件で 3 回回し、3 回とも 72 件が通った（落ちる 0 件）。
+- `tests/api/library_e2e.sh`（2026-12-06、作業機の Linux・python3）: `bash -n` が通る。スクリプトから `free_port` を取り出して 50 回呼ぶと、
+  50 回とも番号を返し、全部異なった（異なることを約束してはいない。呼び出しごとに別プロセスで、約束は呼んだ時点で TCP・UDP の
+  両方が空いていること）。UDP の `bind` を必ず失敗させた版でも、逆向きの経路で番号を返した。E2E の各モードは回していない。
 - Linux（WSL2 の clone）: 3 件が通る（`--features full`）。自己完結型 E2E を含む clippy（`--all-targets`、`full`・`full,epoll`）が通る。
 
 ## 残り
 
-- `tests/api/library_e2e.sh` の `free_port`（Python）も同じ作り（TCP から取って 64 回）で、同じように落ち得る。変えていない。
+- `tests/api/library_e2e.sh` の直しは Windows では回していない（E2E そのものを回していない）。
 
 ## 関連
 
