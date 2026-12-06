@@ -16,7 +16,7 @@ The endpoints and the `PURGE` method are answered the same way on HTTP/1.1, HTTP
 | `GET` | `/__admin/stats` | Runtime stats (`{"uptime_secs":N}`: seconds since start) |
 | `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts (`{"enabled":false}` without VDS) |
 | `POST` | `/__admin/reload` | Trigger config hot-reload |
-| `POST` | `/__admin/tls/reload` | Trigger TLS certificate hot-reload |
+| `POST` | `/__admin/tls/reload` | Re-read the certificate and key files (works whenever `[tls]` is configured, whatever `auto_reload` says; answers `200` once the request is accepted, the result is in the log; `409` when the reload is not available) |
 | `POST` | `/__admin/cache/purge` | Cache purge (see Cache Purge section) |
 | `PURGE` | any path | Purge cache entry by path |
 
@@ -37,7 +37,11 @@ curl -X POST -H "Authorization: Bearer changeme" https://proxy.example.com/__adm
 # Trigger TLS certificate reload
 curl -X POST -H "Authorization: Bearer changeme" https://proxy.example.com/__admin/tls/reload
 # → {"ok":true}
+# Without TLS configured there is no certificate to reload:
+# → 409 {"error":"certificate reload is not available (TLS is not configured, or the reload thread is not running)"}
 ```
+
+The `200` of `POST /__admin/tls/reload` means the request was accepted; the reload itself runs asynchronously, so check the log for the result (`TLS certificate reloaded` or `TLS certificate reload failed, keeping the loaded certificate: ...`). The same answer is `409` when TLS is not configured or the reload thread is not running.
 
 ## Cache Purge Administration API
 

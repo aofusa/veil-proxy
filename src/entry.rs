@@ -511,16 +511,21 @@ pub fn run_server(opts: ServerOptions) {
         }
     }
 
-    // F-03: 証明書ホットリロードスレッドを起動（auto_reload 有効時のみ）
+    // F-03: 証明書ホットリロードスレッドを起動する。
     //
-    // 注意: Landlock サンドボックス適用後は証明書ファイルへの read が
-    // 制限される。auto_reload を使う場合は、Landlock の許可パスに証明書
-    // ディレクトリを含めるか、サンドボックスを無効化すること。
-    // ACME が証明書を差し替えるので、ACME 有効時は auto_reload の設定に関わらずリローダーを動かす。
-    if loaded_config.tls_auto_reload || acme_enabled {
+    // B-511: `[tls]` があれば必ず起こす（SIGHUP と管理 API の `POST …/tls/reload` で証明書を読み直す）。
+    // `auto_reload` は定期の確かめ（ファイルの変更の検知）だけを切り替える。以前は `auto_reload = true` か ACME の
+    // ときだけ起こしていたので、それ以外では SIGHUP でも管理 API でも証明書が替わらず、管理 API は成功を返していた。
+    // ACME が証明書を差し替えるので、ACME 有効時は auto_reload の設定に関わらず定期の確かめも動かす。
+    // このスレッドはサンドボックスより前に作るので Landlock の外で動く（証明書のディレクトリを許可に入れなくてよい）。
+    let tls_reloader_enabled = (!loaded_config.tls_cert_path.is_empty()
+        && !loaded_config.tls_key_path.is_empty())
+        || acme_enabled;
+    if tls_reloader_enabled {
         let cert_path = std::path::PathBuf::from(&loaded_config.tls_cert_path);
         let key_path = std::path::PathBuf::from(&loaded_config.tls_key_path);
         let interval = loaded_config.tls_reload_interval_secs.max(1);
+        let periodic = loaded_config.tls_auto_reload || acme_enabled;
         let ktls_enabled = loaded_config.ktls_config.enabled;
         // F-50: リロード時も設定された暗号スイートを維持する
         let cipher_suites = loaded_config.tls_cipher_suites.clone();
@@ -541,11 +546,15 @@ pub fn run_server(opts: ServerOptions) {
             tls_profiles.clone(),
         ) {
             Ok(reloader) => {
-                spawn_tls_reloader(reloader, interval);
-                info!(
-                    "TLS certificate auto-reload enabled (interval: {}s, SIGHUP supported)",
-                    interval
-                );
+                spawn_tls_reloader(reloader, interval, periodic);
+                if periodic {
+                    info!(
+                        "TLS certificate auto-reload enabled (interval: {}s, SIGHUP supported)",
+                        interval
+                    );
+                } else {
+                    info!("TLS certificate reload on SIGHUP enabled (auto_reload is off: the files are not checked periodically)");
+                }
             }
             Err(e) => {
                 warn!("Failed to initialize TLS cert reloader: {}", e);
@@ -1305,10 +1314,10 @@ pub fn run_server(opts: ServerOptions) {
         // `capsicum::STATIC_DIRS`（`OnceLock`）への 2 回目の `set` が黙って無視され、
         // 1 回目に open した fd がリークするため、ここでは登録し直さない。
         // F-136: capability mode 下でも TLS 証明書ホットリロードを動作させるため、
-        // cert/key の親ディレクトリ fd を **cap_enter 前** に登録する。auto_reload が
-        // 無効なら TLS リロードスレッド自体が起動しないため登録は不要。
+        // cert/key の親ディレクトリ fd を **cap_enter 前** に登録する。TLS のリロードのスレッドが
+        // 無い構成（TLS 無し）では登録は不要（B-511: `[tls]` があればスレッドは必ずある）。
         let allow_failures = loaded_config.global_security.allow_security_failures;
-        let tls_auto_reload = loaded_config.tls_auto_reload;
+        let tls_auto_reload = tls_reloader_enabled;
         let tls_cert_path = std::path::PathBuf::from(&loaded_config.tls_cert_path);
         let tls_key_path = std::path::PathBuf::from(&loaded_config.tls_key_path);
         // F-178: 設定ファイルとアクセスログの親ディレクトリ fd も cap_enter 前に登録し、
@@ -1347,7 +1356,7 @@ pub fn run_server(opts: ServerOptions) {
                         crate::runtime::offload::warmup();
                         // F-153: 静的ルート dirfd は既に `register_static_roots`
                         // （関数冒頭）で登録済み。
-                        // F-136: TLS 証明書 dirfd の登録（auto_reload 有効時のみ）。
+                        // F-136: TLS 証明書 dirfd の登録（リロードのスレッドがある構成）。
                         if tls_auto_reload {
                             match crate::security::capsicum::init_tls_cert_dirfds(
                                 &tls_cert_path,

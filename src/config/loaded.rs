@@ -265,13 +265,11 @@ pub static CONFIG_PATH: Lazy<ArcSwap<PathBuf>> =
 /// 実行中のリクエストは古い設定を参照し続け、
 /// 新規リクエストは新しい設定を使用します。
 ///
-/// ## セキュリティに関する注意
+/// ## TLS に関する注意
 ///
-/// TLS証明書・秘密鍵はホットリロードの対象外です。
-/// これはLandlockによるファイルシステム制限を適用後、
-/// 証明書ファイルへのアクセスを禁止するためです。
-///
-/// 証明書を更新する場合は、サーバーを再起動してください。
+/// 設定のリロードは `[tls]` の**設定**を起動時のものから引き継ぎ、読み直しません。証明書・秘密鍵の**ファイル**は、
+/// 証明書のリロードのスレッド（SIGHUP・管理 API・`auto_reload` / ACME のときは定期の確かめ）が読み直します。
+/// このスレッドはサンドボックスの前に起動していて、Landlock の外で動きます。
 pub fn reload_config(path: &Path) -> io::Result<()> {
     let loaded = load_config_without_tls(path)?;
 
@@ -353,14 +351,21 @@ pub fn reload_config(path: &Path) -> io::Result<()> {
     }
     CURRENT_CONFIG.store(Arc::new(runtime_config));
 
-    info!("Configuration reloaded successfully (TLS certificates unchanged - restart required for TLS updates)");
+    // B-511: 証明書のファイルは、証明書のリロードのスレッドが SIGHUP・管理 API・定期の確かめで読み直す。ここで
+    // 引き継ぐのは `[tls]` の設定（暗号・クライアント証明書など）だけ。以前の文（証明書は再起動まで替わらない）は、
+    // リロードのスレッドのある構成では誤りだった
+    if TLS_RELOADER_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        info!("Configuration reloaded successfully ([tls] settings are kept from startup; certificate files are re-read on SIGHUP)");
+    } else {
+        info!("Configuration reloaded successfully");
+    }
     Ok(())
 }
 
 /// ホットリロード用の設定（TLS証明書を除く）
 ///
-/// Landlock適用後はTLS証明書ファイルへのアクセスが制限されるため、
-/// ホットリロード時はルーティング設定等のみを更新します。
+/// `[tls]` の設定は起動時のものを引き継ぎ、証明書・鍵のファイルは証明書のリロードのスレッド
+/// （Landlock の外）が読み直すため、ホットリロード時はルーティング設定等のみを更新します。
 pub struct LoadedConfigWithoutTls {
     /// 解決済みの `[tls_client] ca`（`reload_config` が最後に反映する。F-259）
     pub default_ca: crate::trust_store::PendingDefault,
@@ -543,7 +548,7 @@ fn warn_listener_changes(config: &Config) {
 
 /// TLS証明書を除いた設定をロード（ホットリロード用）
 ///
-/// Landlock適用後は証明書ファイルへのアクセスが制限されるため、
+/// 証明書・鍵のファイルは証明書のリロードのスレッド（Landlock の外）が読み直すため、
 /// この関数ではTLS関連の読み込みをスキップします。
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]

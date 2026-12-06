@@ -437,8 +437,9 @@ veil は root のまま、seccomp も Landlock も無しで動き続けます。
 
 作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
 置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
-読めるようにしてください。`auto_reload = true` のとき（と ACME を有効にしたとき）、veil は特権を落とした後で、SIGHUP のときと
-ファイルが変わったときに読み直します。どちらも無いとリロードでは証明書は替わらないので、差し替えたら再起動してください。
+読めるようにしてください。veil は特権を落とした後でも、TLS の構成ならいつでも SIGHUP と
+`POST /__admin/tls/reload` のときに読み直します。`auto_reload = true` のとき（と ACME を有効にしたとき）は、ファイルが変わったときにも
+定期的に読み直します。差し替えたら SIGHUP を送ってください。
 
 ```bash
 sudo mkdir -p /etc/veil/ssl

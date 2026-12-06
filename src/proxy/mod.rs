@@ -143,7 +143,7 @@ pub use crate::l7::{check_security, SecurityCheckResult};
 
 /// 管理 API（`[admin]`）の要求か（経路の振り分け用。B-483）。`/__admin/*`・キャッシュの purge のパス・`PURGE` メソッド。
 /// 既知のエンドポイントでなければ [`admin_response`] は `None` を返し、要求は普通のルートへ進む
-#[cfg(all(feature = "admin", any(feature = "http2", feature = "http3")))]
+#[cfg(feature = "admin")]
 #[inline]
 pub(crate) fn is_admin_request(
     admin: &crate::config::AdminConfig,
@@ -158,9 +158,10 @@ pub(crate) fn is_admin_request(
 
 /// 管理 API の応答 `(ステータス, 本文が JSON か, 本文)`。管理 API の要求でなければ `None`（普通のルートへ進める）。
 ///
-/// HTTP/2（B-29）・HTTP/3（B-483）で共有する（HTTP/1.1 は h1.rs で同じ規則を書いている）。IP の許可・認証・
-/// エンドポイントの規則は HTTP/1.1 と同じ。
-#[cfg(all(feature = "admin", any(feature = "http2", feature = "http3")))]
+/// HTTP/1.1・HTTP/2（B-29）・HTTP/3（B-483）で共有する（IP の許可・認証・エンドポイントの規則は 1 か所。B-510 までは
+/// HTTP/1.1 が同じ規則と応答のバイト列を h1.rs に別に持っていて、`Content-Length` を決め打ちした応答が本文より
+/// 1 バイト短かった）。
+#[cfg(feature = "admin")]
 pub(crate) fn admin_response(
     config: &crate::config::RuntimeConfig,
     method: &[u8],
@@ -180,10 +181,11 @@ pub(crate) fn admin_response(
         } else if !admin_config.check_auth_from(client_ip, auth) {
             (401, Vec::new())
         } else {
-            let resp = handle_cache_purge(path_str, is_purge_method);
-            parse_http1_admin_response(&resp)
+            handle_cache_purge(path_str, is_purge_method)
         };
-        return Some((status, false, body));
+        // 本文があるのは成功の `{"purged":N}` だけ
+        let json = !body.is_empty();
+        return Some((status, json, body));
     }
     if !path_str.starts_with(&admin_config.path_prefix) {
         return None;
@@ -220,8 +222,17 @@ pub(crate) fn admin_response(
                 (200, b"{\"ok\":true}".to_vec())
             }
             (b"POST", "/tls/reload") => {
-                TLS_RELOAD_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
-                (200, b"{\"ok\":true}".to_vec())
+                // B-511: 合図を読むのは証明書のリロードのスレッドだけ。無い構成（TLS 無し）で成功を返さない
+                if crate::config::TLS_RELOADER_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                    TLS_RELOAD_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+                    (200, b"{\"ok\":true}".to_vec())
+                } else {
+                    (
+                        409,
+                        b"{\"error\":\"certificate reload is not available (TLS is not configured, or the reload thread is not running)\"}"
+                            .to_vec(),
+                    )
+                }
             }
             _ => (404, Vec::new()),
         }
@@ -229,28 +240,177 @@ pub(crate) fn admin_response(
     Some((status, true, body))
 }
 
-/// HTTP/1.1 レスポンスバイト列からステータスコードとボディを抽出（管理 API Purge 用）
-#[cfg(all(feature = "admin", any(feature = "http2", feature = "http3")))]
-fn parse_http1_admin_response(resp: &[u8]) -> (u16, Vec<u8>) {
-    let status = if resp.starts_with(b"HTTP/1.1 200") {
-        200
-    } else if resp.starts_with(b"HTTP/1.1 401") {
-        401
-    } else if resp.starts_with(b"HTTP/1.1 403") {
-        403
-    } else if resp.starts_with(b"HTTP/1.1 503") {
-        503
-    } else if resp.starts_with(b"HTTP/1.1 501") {
-        501
-    } else {
-        400
+/// 管理 API の応答を HTTP/1.1 のバイト列にする。`Content-Length` は本文から作る（B-510）。接続は応答の後に閉じる。
+#[cfg(feature = "admin")]
+pub(crate) fn admin_h1_response(status: u16, json: bool, body: &[u8]) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
     };
-    let body = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| resp[i + 4..].to_vec())
-        .unwrap_or_default();
-    (status, body)
+    let mut num = itoa::Buffer::new();
+    let mut out = Vec::with_capacity(128 + body.len());
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(num.format(status).as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(reason.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    if json {
+        out.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    out.extend_from_slice(b"Content-Length: ");
+    out.extend_from_slice(num.format(body.len()).as_bytes());
+    out.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(all(test, feature = "admin"))]
+mod admin_response_tests {
+    use super::*;
+
+    fn config() -> crate::config::RuntimeConfig {
+        crate::config::RuntimeConfig {
+            admin_config: Arc::new(crate::config::AdminConfig {
+                enabled: true,
+                path_prefix: "/__admin".into(),
+                secret: "s3cret".into(),
+                allowed_ips: Vec::new(),
+                cache_purge_prefix: "/__admin/cache/purge".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// HTTP/1.1 の応答を (状態, ヘッダ部, 本文) に分ける。`Content-Length` が本文の長さと同じことを確かめる
+    fn split(resp: &[u8]) -> (u16, String, Vec<u8>) {
+        let end = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has a header block");
+        let head = std::str::from_utf8(&resp[..end]).unwrap().to_string();
+        let body = resp[end + 4..].to_vec();
+        assert!(head.starts_with("HTTP/1.1 "), "{head}");
+        let status: u16 = head[9..12].parse().unwrap();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .expect("Content-Length")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            len,
+            body.len(),
+            "Content-Length must match the body: {head}"
+        );
+        assert!(head.contains("Connection: close"), "{head}");
+        (status, head, body)
+    }
+
+    // B-510: HTTP/1.1 の管理 API の応答は、どれも Content-Length が本文の長さと同じ（以前は POST /reload・/tls/reload が
+    // 10 と書いて 11 バイトの本文を送っていた）
+    #[test]
+    fn http1_bytes_carry_the_length_of_the_body() {
+        let config = config();
+        let ip = "127.77.0.1";
+        let auth = Some("Bearer s3cret");
+        for (method, path) in [
+            (&b"GET"[..], "/__admin/config"),
+            (&b"GET"[..], "/__admin/stats"),
+            (&b"GET"[..], "/__admin/vds"),
+            (&b"POST"[..], "/__admin/reload"),
+        ] {
+            let (status, json, body) =
+                admin_response(&config, method, path.as_bytes(), ip, auth).expect(path);
+            assert_eq!((status, json), (200, true), "{path}");
+            let (s, head, b) = split(&admin_h1_response(status, json, &body));
+            assert_eq!(s, 200, "{path}");
+            assert!(head.contains("Content-Type: application/json"), "{head}");
+            assert!(b.starts_with(b"{") && b.ends_with(b"}"), "{path}: {b:?}");
+        }
+        // /reload が立てた合図を戻す
+        RELOAD_FLAG.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (status, json, body) =
+            admin_response(&config, b"POST", b"/__admin/reload", ip, auth).unwrap();
+        RELOAD_FLAG.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            admin_h1_response(status, json, &body),
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+        );
+
+        // 認証の失敗・許可していない IP
+        let (status, json, body) = admin_response(
+            &config,
+            b"GET",
+            b"/__admin/stats",
+            "127.77.0.2",
+            Some("wrong"),
+        )
+        .unwrap();
+        let (s, _, b) = split(&admin_h1_response(status, json, &body));
+        assert_eq!((s, &b[..]), (401, &b"{\"error\":\"401\"}"[..]));
+        let (status, json, body) =
+            admin_response(&config, b"GET", b"/__admin/stats", "203.0.113.9", auth).unwrap();
+        let (s, _, b) = split(&admin_h1_response(status, json, &body));
+        assert_eq!((s, &b[..]), (403, &b"{\"error\":\"403\"}"[..]));
+
+        // キャッシュの purge（試験のプロセスのキャッシュの状態で 200・503・501 のどれか）。本文があるときだけ JSON
+        let (status, json, body) = admin_response(&config, b"PURGE", b"/x", ip, auth).unwrap();
+        assert!(matches!(status, 200 | 501 | 503), "{status}");
+        assert_eq!(json, !body.is_empty());
+        let (s, head, b) = split(&admin_h1_response(status, json, &body));
+        assert_eq!(s, status);
+        assert_eq!(
+            head.contains("Content-Type: application/json"),
+            !b.is_empty()
+        );
+        let (status, json, body) =
+            admin_response(&config, b"PURGE", b"/x", "203.0.113.9", auth).unwrap();
+        assert_eq!((status, json, body.len()), (403, false, 0));
+
+        // 既知でないエンドポイント・管理 API でないパスは普通のルートへ進む
+        assert!(admin_response(&config, b"GET", b"/__admin/nope", ip, auth).is_none());
+        assert!(admin_response(&config, b"GET", b"/index.html", ip, auth).is_none());
+    }
+
+    // B-511: 証明書のリロードのスレッドが無い構成（TLS 無し）では、/tls/reload は成功を返さない
+    #[test]
+    fn tls_reload_needs_the_reload_thread() {
+        use std::sync::atomic::Ordering;
+        let config = config();
+        let ip = "127.77.0.3";
+        let auth = Some("Bearer s3cret");
+        let was_active = crate::config::TLS_RELOADER_ACTIVE.swap(false, Ordering::AcqRel);
+        TLS_RELOAD_FLAG.store(false, Ordering::Relaxed);
+
+        let (status, json, body) =
+            admin_response(&config, b"POST", b"/__admin/tls/reload", ip, auth).unwrap();
+        let (s, head, b) = split(&admin_h1_response(status, json, &body));
+        assert_eq!(s, 409);
+        assert!(head.starts_with("HTTP/1.1 409 Conflict"), "{head}");
+        assert!(
+            String::from_utf8_lossy(&b).contains("TLS is not configured"),
+            "{b:?}"
+        );
+        assert!(!TLS_RELOAD_FLAG.load(Ordering::Relaxed));
+
+        crate::config::TLS_RELOADER_ACTIVE.store(true, Ordering::Release);
+        let (status, json, body) =
+            admin_response(&config, b"POST", b"/__admin/tls/reload", ip, auth).unwrap();
+        assert_eq!(
+            (status, json, &body[..]),
+            (200, true, &b"{\"ok\":true}"[..])
+        );
+        assert!(TLS_RELOAD_FLAG.swap(false, Ordering::Relaxed));
+
+        crate::config::TLS_RELOADER_ACTIVE.store(was_active, Ordering::Release);
+    }
 }
 
 /// 管理 API: 設定情報をJSON形式で返す（F-21: GET /__admin/config）
@@ -304,9 +464,10 @@ fn build_admin_config_json(config: &crate::config::RuntimeConfig) -> String {
 /// PURGE メソッドの場合は、リクエストパス自体をプレフィックス Purge 対象にする。
 ///
 /// # Returns
-/// HTTP/1.1 レスポンス（バイト列）
+/// `(ステータス, 本文)`。本文は成功のときの `{"purged":N}` だけ（キャッシュが無効なら 503、指定が足りなければ 400、
+/// `cache` feature の無いビルドは 501）
 #[cfg(feature = "admin")]
-fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> Vec<u8> {
+fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> (u16, Vec<u8>) {
     // クエリ文字列を分離
     let (path_part, query) = match path_with_query.split_once('?') {
         Some((p, q)) => (p, q),
@@ -336,9 +497,7 @@ fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> Vec<u8> {
     {
         let manager = match cache::get_global_cache() {
             Some(m) => m,
-            None => {
-                return b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
-            }
+            None => return (503, Vec::new()),
         };
 
         let purged: usize = if all_param {
@@ -355,20 +514,10 @@ fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> Vec<u8> {
             manager.purge_by_prefix(path_part)
         } else {
             // パラメータ不足
-            return b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_vec();
+            return (400, Vec::new());
         };
 
-        let body = format!("{{\"purged\":{}}}", purged);
-        let mut response = Vec::with_capacity(128 + body.len());
-        response.extend_from_slice(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
-        );
-        let mut num_buf = itoa::Buffer::new();
-        response.extend_from_slice(num_buf.format(body.len()).as_bytes());
-        response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-        response.extend_from_slice(body.as_bytes());
-        response
+        (200, format!("{{\"purged\":{}}}", purged).into_bytes())
     }
 
     #[cfg(not(feature = "cache"))]
@@ -381,7 +530,7 @@ fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> Vec<u8> {
             all_param,
             is_purge_method,
         );
-        b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        (501, Vec::new())
     }
 }
 

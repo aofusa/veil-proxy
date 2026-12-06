@@ -1387,29 +1387,6 @@ struct H1EarlyResponse {
     start: Instant,
 }
 
-impl H1EarlyResponse {
-    /// 管理 API の応答（状態は応答の先頭から読む）
-    #[cfg(feature = "admin")]
-    fn admin(response: Vec<u8>, start: Instant) -> Self {
-        let status = if response.starts_with(b"HTTP/1.1 200") {
-            200
-        } else if response.starts_with(b"HTTP/1.1 401") {
-            401
-        } else if response.starts_with(b"HTTP/1.1 403") {
-            403
-        } else {
-            400
-        };
-        Self {
-            response,
-            status,
-            log_size: true,
-            log_only_on_success: false,
-            start,
-        }
-    }
-}
-
 /// メトリクスのエンドポイント・管理 API（キャッシュの PURGE・`/__admin/*`）の要求なら、その応答を作る（同期。
 /// `config` は要求の入口で 1 回だけ読んだもの）
 fn h1_management_response(
@@ -1443,147 +1420,30 @@ fn h1_management_response(
         });
     }
 
-    // 管理 API の照合にしか使わない（有効なときだけ検査する。無効なら下の分岐に入らない）
+    // 管理 API（F-20: キャッシュの purge、F-21: /config・/stats・/vds・/reload・/tls/reload）。IP の許可・認証・
+    // エンドポイントの規則と応答の本文は、HTTP/2・HTTP/3 と同じ `admin_response`。既知のエンドポイントでなければ
+    // 普通のルートへ進む
     #[cfg(feature = "admin")]
-    let path_str = if config.admin_config.enabled {
-        std::str::from_utf8(path_bytes).unwrap_or("/")
-    } else {
-        "/"
-    };
-
-    // 管理 API エンドポイントの処理（F-20: キャッシュ Purge）
-    // PURGE メソッド、または admin.path_prefix 配下の /cache/purge を処理する
-    #[cfg(feature = "admin")]
-    {
-        let admin_config = &config.admin_config;
-        let is_purge_method = method_bytes == b"PURGE";
-        // パフォーマンス最適化: 事前計算済みプレフィックスを使用（format! 排除）
-        let is_admin_purge_path = path_str.starts_with(&admin_config.cache_purge_prefix);
-
-        if admin_config.enabled && (is_purge_method || is_admin_purge_path) {
-            let start_instant = Instant::now();
-
-            // IP制限チェック
-            let response = if !admin_config.is_ip_allowed(client_ip) {
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    if is_admin_request(&config.admin_config, method_bytes, path_bytes) {
+        let start = Instant::now();
+        let auth = headers_for_proxy.iter().find_map(|(name, value)| {
+            if name.eq_ignore_ascii_case(b"authorization") {
+                std::str::from_utf8(value).ok()
             } else {
-                // Authorization ヘッダーを取得
-                let auth = headers_for_proxy.iter().find_map(|(name, value)| {
-                    if name.eq_ignore_ascii_case(b"authorization") {
-                        std::str::from_utf8(value).ok()
-                    } else {
-                        None
-                    }
-                });
-
-                if !admin_config.check_auth_from(client_ip, auth) {
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_vec()
-                } else {
-                    handle_cache_purge(path_str, is_purge_method)
-                }
-            };
-
-            return Some(H1EarlyResponse::admin(response, start_instant));
-        }
-    }
-
-    // 管理 API エンドポイントの処理（F-21: /config, /stats, /reload, /tls/reload）
-    #[cfg(feature = "admin")]
-    {
-        let admin_config = &config.admin_config;
-
-        if admin_config.enabled
-            && path_str.starts_with(&admin_config.path_prefix)
-            && method_bytes != b"PURGE"
-            && !path_str.starts_with(&admin_config.cache_purge_prefix)
-        {
-            // GET /__admin/config, GET /__admin/stats,
-            // POST /__admin/reload, POST /__admin/tls/reload のみを処理
-            let path_suffix = &path_str[admin_config.path_prefix.len()..];
-            let is_known_endpoint = matches!(
-                (method_bytes, path_suffix),
-                (b"GET", "/config")
-                    | (b"GET", "/stats")
-                    | (b"GET", "/vds")
-                    | (b"POST", "/reload")
-                    | (b"POST", "/tls/reload")
-            );
-
-            if is_known_endpoint {
-                let start_instant = Instant::now();
-
-                // IP制限チェック
-                let response: Vec<u8> = if !admin_config.is_ip_allowed(client_ip) {
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"error\":\"403\"}".to_vec()
-                } else {
-                    // Authorization ヘッダーを取得
-                    let auth = headers_for_proxy.iter().find_map(|(name, value)| {
-                        if name.eq_ignore_ascii_case(b"authorization") {
-                            std::str::from_utf8(value).ok()
-                        } else {
-                            None
-                        }
-                    });
-
-                    if !admin_config.check_auth_from(client_ip, auth) {
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"error\":\"401\"}".to_vec()
-                    } else {
-                        // 認証成功: エンドポイントに応じた処理
-                        match (method_bytes, path_suffix) {
-                            (b"GET", "/config") => {
-                                // 設定情報をJSON形式で返す（secret はマスク）
-                                let body = build_admin_config_json(config);
-                                let mut resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                ).into_bytes();
-                                resp.extend_from_slice(body.as_bytes());
-                                resp
-                            }
-                            (b"GET", "/stats") => {
-                                // 起動からの経過時間を返す
-                                // PROXY_START_TIME を初回アクセスで初期化
-                                let uptime_secs = PROXY_START_TIME.elapsed().as_secs();
-                                let body = format!("{{\"uptime_secs\":{}}}", uptime_secs);
-                                let mut resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                ).into_bytes();
-                                resp.extend_from_slice(body.as_bytes());
-                                resp
-                            }
-                            (b"GET", "/vds") => {
-                                // F-211: VDS の状態（接続・適用中の版・最後の NACK の理由・更新回数）
-                                let body = admin_vds_json();
-                                let mut resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                ).into_bytes();
-                                resp.extend_from_slice(body.as_bytes());
-                                resp
-                            }
-                            (b"POST", "/reload") => {
-                                // 設定リロードフラグを立てる
-                                use std::sync::atomic::Ordering;
-                                RELOAD_FLAG.store(true, Ordering::Relaxed);
-                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec()
-                            }
-                            (b"POST", "/tls/reload") => {
-                                // TLS証明書リロードフラグを立てる
-                                use std::sync::atomic::Ordering;
-                                TLS_RELOAD_FLAG.store(true, Ordering::Relaxed);
-                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec()
-                            }
-                            _ => {
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-                            }
-                        }
-                    }
-                };
-
-                return Some(H1EarlyResponse::admin(response, start_instant));
+                None
             }
+        });
+        if let Some((status, json, body)) =
+            admin_response(config, method_bytes, path_bytes, client_ip, auth)
+        {
+            return Some(H1EarlyResponse {
+                response: admin_h1_response(status, json, &body),
+                // B-521: アクセスログ・メトリクスには返した状態をそのまま書く（以前は 200・401・403 以外を 400 にしていた）
+                status,
+                log_size: true,
+                log_only_on_success: false,
+                start,
+            });
         }
     }
     #[cfg(not(feature = "admin"))]

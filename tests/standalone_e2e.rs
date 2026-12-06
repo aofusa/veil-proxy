@@ -43,6 +43,10 @@ mod privilege_tests;
 #[path = "standalone/http3_group_tests.rs"]
 mod http3_group_tests;
 
+// B-510・B-511・B-521: 管理 API の応答の長さ・証明書の再読み込み（SIGHUP・管理 API）・アクセスログの status
+#[path = "standalone/admin_reload_tests.rs"]
+mod admin_reload_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]

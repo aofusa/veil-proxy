@@ -20,6 +20,10 @@ pub static RELOAD_FLAG: Lazy<Arc<AtomicBool>> = Lazy::new(|| Arc::new(AtomicBool
 /// 設定リロードとは独立して証明書のみを再読み込みするために使用する。
 pub static TLS_RELOAD_FLAG: Lazy<Arc<AtomicBool>> = Lazy::new(|| Arc::new(AtomicBool::new(false)));
 
+/// 証明書のリロードのスレッドが動いているか（`[tls]` か ACME のある構成。B-511）。`TLS_RELOAD_FLAG` を読むのは
+/// そのスレッドだけなので、無い構成（TLS 無し）で管理 API が成功を返さないために見る。
+pub static TLS_RELOADER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// グローバル IP ブロックリスト（最前線 DDoS 防御、F-35）。
 ///
 /// `accept` 直後（TLS ハンドシェイク前・ハンドラ spawn 前）に評価し、ブロック対象 IP の

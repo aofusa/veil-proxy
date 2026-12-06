@@ -416,9 +416,10 @@ ktls_fallback_enabled = true
 # ]
 
 # 証明書の0ダウンタイム自動リロード（HTTP/3 にも効く）
-# auto_reload = true で証明書/秘密鍵ファイルの mtime 変化を検知し、
+# 証明書/秘密鍵（cert_path / key_path）を設定していれば、SIGHUP と管理 API の POST .../tls/reload で
+# いつでも読み直される（auto_reload の値に関係なく。TLS が無いと管理 API は 409）。
+# auto_reload = true はそれに加えて、ファイルの mtime などの変化を reload_interval_secs ごとに検知して読み直す。
 # 新しいハンドシェイクのみ新証明書を使用する（既存接続は影響なし）。
-# SIGHUP でも即時リロードされる。
 # HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）の quiche::Config も
 # memfd 経由で無停止差し替えされる（各ワーカーが差分検知時のみ反映。
 # 秘密鍵の平文は全ワーカー適用後にゼロ化）。

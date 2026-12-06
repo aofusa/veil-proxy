@@ -368,6 +368,8 @@ pub struct TlsCertReloader {
     /// 作り直す ALPN のプロファイル（先頭を `server_config` にも入れる。F-260）
     profiles: Vec<AlpnProfile>,
     last_stamp: (PemStamp, PemStamp),
+    /// 直前の定期の確かめがファイルを読めなかったときのエラーの文（同じ理由を間隔ごとに出し続けない）
+    last_check_error: Option<String>,
 }
 
 impl TlsCertReloader {
@@ -406,6 +408,7 @@ impl TlsCertReloader {
             builder,
             profiles,
             last_stamp,
+            last_check_error: None,
         })
     }
 
@@ -442,10 +445,22 @@ impl TlsCertReloader {
         let current = match Self::combined_stamp(&self.cert_path, &self.key_path) {
             Ok(m) => m,
             Err(e) => {
-                ftlog::warn!("TLS cert mtime check failed: {}", e);
+                // 読めない間は間隔（既定 1 秒〜）ごとにここへ来る。理由が変わったときだけ出す（以前は同じ行を
+                // 間隔ごとに出し続けた）
+                let reason = e.to_string();
+                if self.last_check_error.as_deref() != Some(reason.as_str()) {
+                    ftlog::warn!(
+                        "TLS certificate check failed, keeping the loaded certificate until the files are readable again: {}",
+                        reason
+                    );
+                    self.last_check_error = Some(reason);
+                }
                 return false;
             }
         };
+        if self.last_check_error.take().is_some() {
+            ftlog::info!("TLS certificate files are readable again");
+        }
 
         // F-180: 「新しくなったら」ではなく「変わったら」リロードする（`PemStamp` 参照）。
         if current != self.last_stamp {

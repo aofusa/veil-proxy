@@ -315,11 +315,13 @@ Zero-downtime certificate rotation without restarting the proxy.
 
 ### How It Works
 
-- A background thread polls the certificate and key files every `reload_interval_secs` seconds and reloads when their `mtime`, file identity (device + inode after following symlinks) or size **changes** — not only when they get newer. This also catches Kubernetes Secret updates, which swap a `..data` symlink to a new directory whose files may carry the same or an older `mtime`.
+- The certificate is re-read on three triggers: `SIGHUP`, `POST /__admin/tls/reload` (see [admin-api.md](admin-api.md)), and a periodic check. The first two work in every configuration that sets `[tls] cert_path` / `key_path`, whatever `auto_reload` says; without TLS the admin endpoint answers `409`. The periodic check runs when `auto_reload = true` (and always when ACME is enabled).
+- With the periodic check, a background thread polls the certificate and key files every `reload_interval_secs` seconds and reloads when their `mtime`, file identity (device + inode after following symlinks) or size **changes** — not only when they get newer. This also catches Kubernetes Secret updates, which swap a `..data` symlink to a new directory whose files may carry the same or an older `mtime`.
 - When a change is detected, the new certificate is loaded into an `ArcSwap`.
 - **Existing TLS connections** continue using the old certificate (no disruption).
 - **New TLS handshakes** automatically pick up the new certificate.
-- A `SIGHUP` signal also triggers an immediate reload of both config and certificates.
+- A `SIGHUP` signal (or the admin API) triggers an immediate reload of the certificate and key files; `SIGHUP` also reloads the configuration. If the files cannot be read, the old certificate stays in use; the periodic check logs that once per distinct reason and logs again when the files are readable.
+- **Reload and privilege drop**: veil starts the certificate reload thread whenever `[tls]` is configured, before it drops privileges, but the thread reads the certificate and key files afterwards, as the user veil dropped to. If that user cannot read the files (for example a key that only root can read), the reload fails and veil keeps serving the certificate it loaded at startup. For each `SIGHUP` or admin API request veil logs an ERROR line `TLS certificate reload failed, keeping the loaded certificate: ...`; the periodic check logs one WARN line per distinct reason (`TLS certificate check failed, keeping the loaded certificate until the files are readable again: ...`). Because `SIGHUP` also re-reads the certificate, this applies to configurations with `auto_reload = false` too. `POST /__admin/tls/reload` answers `200` as soon as the request is accepted and the reload runs asynchronously, so look at the log for the result. Make the files readable by the user and group veil drops to; see the installation steps in [security.md](security.md#installation).
 - **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC/quiche) are all hot-reloadable.** Each HTTP/3 worker applies the new certificate and key at the start of its event loop, so the request path is untouched. On **Linux** the new PEM is loaded through a `memfd` (compatible with Landlock, no filesystem access). On **FreeBSD/OpenBSD/NetBSD/macOS/Windows** each worker rebuilds its QUIC TLS configuration in memory from the PEM bytes, with no file or path involved. Existing QUIC connections keep the old certificate; only new handshakes present the new one. Once every worker has applied the update, veil zeroes its in-memory copy of the HTTP/3 private-key PEM.
 - **Reload under FreeBSD capsicum capability mode (HTTP/1.1 and HTTP/2)**: the certificate and key files are checked and read through a directory descriptor opened before entering capability mode, confined to that directory (`O_RESOLVE_BENEATH`). On the other platforms the files are read directly.
 
@@ -329,7 +331,7 @@ Zero-downtime certificate rotation without restarting the proxy.
 [tls]
 cert_path = "/etc/veil/cert.pem"
 key_path  = "/etc/veil/key.pem"
-# Zero-downtime certificate hot-reload
+# Check the files periodically (SIGHUP and the admin API reload them regardless)
 auto_reload = true
 reload_interval_secs = 60  # Poll interval (default: 60s)
 ```

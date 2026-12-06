@@ -1,6 +1,6 @@
 # B-511: 証明書のリロードのスレッドが無い構成（`auto_reload = false` で ACME も無い）では、SIGHUP・`POST /__admin/tls/reload` で証明書が替わらないのに、管理 API は成功を返す
 
-**状態: 未着手（2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で見つけ、批評が実験で確かめた）**
+**状態: 修正済み（2026-12-05、fix/v0120-startup-config。2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉で見つけ、批評が実験で確かめた）**
 
 ## 事象
 
@@ -28,6 +28,26 @@
 - 試験: E2E で `auto_reload = false` の構成の `POST /__admin/tls/reload` の応答（2 つ目の案なら、証明書が替わること）を確かめる。今の
   `tests/e2e_tests/tickets.rs:1696-1714` は、`auto_reload = true` の構成（`tests/e2e_setup.sh:701`）で、応答が 200 で `"ok":true` を含むかだけを
   見ている（証明書が替わったかは見ない）。
+
+## 対応（2026-12-05）
+
+決めたこと: 改修案の 2 つ目を採る。`[tls]` の `cert_path`・`key_path` を設定していれば（または ACME が有効なら）、`auto_reload` の値にかかわらず証明書のリロードのスレッドを必ず起こす（`entry.rs`。`spawn_tls_reloader(.., periodic)` の `periodic`〈`auto_reload` か ACME〉は定期のファイル確認だけを切り替える）。SIGHUP と管理 API の `POST …/tls/reload` はどの TLS の構成でも証明書とキーを読み直す。
+
+- スレッドが動いているかを `TLS_RELOADER_ACTIVE` に持ち、TLS を設定していないサーバ（とリロードのスレッドが動いていないサーバ）では `POST …/tls/reload` が `409` と `{"error":"certificate reload is not available (TLS is not configured, or the reload thread is not running)"}` を返す（HTTP/1.1・HTTP/2・HTTP/3 とも）。成功を返しながら何も替えない状態は無くなった。本文は TLS が無いとは言い切らない（リロードのスレッドが動いていないときも同じ答えを返すため）。
+- リロードのスレッドのログは `Reloading the TLS certificate (SIGHUP or admin API request)`・`TLS certificate reloaded`・`TLS certificate reload failed, keeping the loaded certificate: ...`。
+- 定期の確認（`tls_reload.rs`）が、ファイルを読めない理由を間隔ごとに出し続けず、理由が変わったときだけ警告し、読めるようになったときに 1 回だけ info を出す。
+- FreeBSD の capsicum の dirfd の登録は、`auto_reload` ではなくリロードのスレッドがあるかで決める。
+- ガイド（英日）の `admin-api.md`・`configuration.md`・`running.md`・`tls.md`・`security.md` と `examples/config.toml` の `auto_reload` の説明を直した。
+- 試験:
+- 単体: `proxy::admin_response_tests::{http1_bytes_carry_the_length_of_the_body, tls_reload_needs_the_reload_thread}`（2026-12-05 に成功。下の実行結果）
+- 自己完結型 E2E（`tests/standalone/admin_reload_tests.rs`）:
+  - `b510_admin_http1_responses_carry_the_exact_content_length`: `POST /reload`・`GET /stats`・`GET /config` と 401 の本文の `Content-Length` が正確なこと、TLS 無しのサーバの `POST /tls/reload` が 409 になること、アクセスログの状態が 409 になること。
+  - `b511_sighup_and_admin_api_reload_the_certificate_without_auto_reload`: `auto_reload = false`（`reload_interval_secs = 1`）では要求が無い限りリロードされないこと、SIGHUP で読み直されること、管理 API で読み直されること、起動のログの行。
+  - 実行結果（2026-12-05、主作業機）: 単体 `proxy::admin_response_tests` 2 件成功。上の 2 つの E2E は io_uring のビルドで 4 回続けて成功。clippy は `full`・`full,epoll` とも警告なし。
+
+## 残り
+
+- 特権を降格し、root しか読めない鍵を持つ構成では、SIGHUP のたびにエラーのログを出す（読み込み済みの証明書は使い続ける）。`tls.md`・`running.md`（英日）とリリースノートに書く。
 
 ## 関連
 

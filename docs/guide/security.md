@@ -452,9 +452,10 @@ Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir 
 
 The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
 certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
-`landlock_read_paths` already let veil read, and make them readable by the `veil` group: with `auto_reload = true`
-(and whenever ACME is enabled), veil reads them again after it has dropped privileges (on SIGHUP and when the files
-change). Without either, a reload keeps the old certificate, so restart veil after replacing it:
+`landlock_read_paths` already let veil read, and make them readable by the `veil` group. veil reads them
+again after it has dropped privileges: on SIGHUP and on `POST /__admin/tls/reload` in every TLS configuration, and
+periodically (when the files change) with `auto_reload = true` or whenever ACME is enabled. Replace the files and
+send SIGHUP:
 
 ```bash
 sudo mkdir -p /etc/veil/ssl

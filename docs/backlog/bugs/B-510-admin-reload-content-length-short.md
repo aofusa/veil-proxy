@@ -1,6 +1,6 @@
 # B-510: 管理 API の `POST /__admin/reload`・`/__admin/tls/reload` の HTTP/1.1 の応答の `Content-Length` が本文より 1 バイト短く、長さどおりに読むクライアントでは本文の最後の `}` が欠ける
 
-**状態: 未着手（2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉の批評が実験で見つけ、コードで確かめた）**
+**状態: 修正済み（2026-12-05、fix/v0120-startup-config。2026-11-30 起票。[B-508](B-508-landlock-cert-dir-note-unverified.md) の確かめ〈2026-11-29〉の批評が実験で見つけ、コードで確かめた）**
 
 ## 事象
 
@@ -22,6 +22,17 @@
 - 試験: 単体か E2E で、応答の `Content-Length` と本文の長さが一致し、本文が JSON として読めることを確かめる（HTTP/1.1 で、`Content-Length`
   どおりに読む）。ほかの管理 API の応答（`/config`・`/stats`・`/vds`・cache purge と、本文と長さを決め打ちしている 401・403〈`src/proxy/h1.rs:1518`・`:1530`〉）も
   同じ確かめに入れる（管理 API の 404 の分岐〈`:1578-1580`〉は `is_known_endpoint` の後なので届かない）。
+
+## 対応（2026-12-05）
+
+- 管理 API の応答を作る所を `admin_response`（状態・種類・本文から組む）に集め、HTTP/1.1 は `admin_h1_response` が本文の長さから `Content-Length` を作る。`POST /reload`・`/tls/reload` の `{"ok":true}`（11 バイト）が `Content-Length: 10` 固定だった誤りが無くなった。
+- キャッシュの PURGE の成功の応答 `{"purged":N}` に、HTTP/2・HTTP/3 でも `content-type: application/json` が付く（HTTP/1.1 は付いていた。[B-521](B-521-admin-early-response-access-log-status.md) と同じ組み立てを通す）。
+- 試験:
+- 単体: `proxy::admin_response_tests::{http1_bytes_carry_the_length_of_the_body, tls_reload_needs_the_reload_thread}`（2026-12-05 に成功。下の実行結果）
+- 自己完結型 E2E（`tests/standalone/admin_reload_tests.rs`）:
+  - `b510_admin_http1_responses_carry_the_exact_content_length`: `POST /reload`・`GET /stats`・`GET /config` と 401 の本文の `Content-Length` が正確なこと、TLS 無しのサーバの `POST /tls/reload` が 409 になること、アクセスログの状態が 409 になること。
+  - `b511_sighup_and_admin_api_reload_the_certificate_without_auto_reload`: `auto_reload = false`（`reload_interval_secs = 1`）では要求が無い限りリロードされないこと、SIGHUP で読み直されること、管理 API で読み直されること、起動のログの行。
+  - 実行結果（2026-12-05、主作業機）: 単体 `proxy::admin_response_tests` 2 件成功。上の 2 つの E2E は io_uring のビルドで 4 回続けて成功。clippy は `full`・`full,epoll` とも警告なし。
 
 ## 関連
 

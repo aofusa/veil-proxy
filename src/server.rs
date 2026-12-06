@@ -183,13 +183,19 @@ pub fn spawn_reload_thread() {
 ///
 /// 以下のタイミングで証明書を再読み込みする:
 /// - SIGHUP 受信時（TLS_RELOAD_FLAG）: 即座に reload_now()
-/// - 定期チェック（interval_secs ごと）: mtime 変化を検知して reload
+/// - 定期チェック（interval_secs ごと。`periodic` のときだけ）: mtime 変化を検知して reload
 ///
 /// リロードはグローバル ArcSwap を差し替えるため、既存接続は影響を受けず、
 /// 新規ハンドシェイクのみが新しい証明書を使用する。
 // 理由付き allow: 専用 TLS リロードスレッド上の待機（イベントループ外）。
 #[allow(clippy::disallowed_methods)]
-pub fn spawn_tls_reloader(mut reloader: crate::tls_reload::TlsCertReloader, interval_secs: u64) {
+pub fn spawn_tls_reloader(
+    mut reloader: crate::tls_reload::TlsCertReloader,
+    interval_secs: u64,
+    periodic: bool,
+) {
+    // B-511: 管理 API は、このスレッドがあるときだけ「読み直しを受け付けた」を返す
+    crate::config::TLS_RELOADER_ACTIVE.store(true, Ordering::Release);
     thread::spawn(move || {
         info!("TLS certificate reload thread started");
         let mut elapsed: u64 = 0;
@@ -201,22 +207,30 @@ pub fn spawn_tls_reloader(mut reloader: crate::tls_reload::TlsCertReloader, inte
 
             // SIGHUP による即時リロード
             if TLS_RELOAD_FLAG.swap(false, Ordering::SeqCst) {
-                info!("SIGHUP received, reloading TLS certificate...");
+                info!("Reloading the TLS certificate (SIGHUP or admin API request)");
                 match reloader.reload_now() {
-                    Ok(()) => info!("TLS certificate reloaded via SIGHUP"),
-                    Err(e) => error!("TLS certificate reload (SIGHUP) failed: {}", e),
+                    Ok(()) => info!("TLS certificate reloaded"),
+                    Err(e) => error!(
+                        "TLS certificate reload failed, keeping the loaded certificate: {}",
+                        e
+                    ),
                 }
                 elapsed = 0;
                 continue;
             }
 
-            // 定期 mtime チェック
+            // 定期 mtime チェック（`auto_reload = true` か ACME のときだけ。B-511: それ以外は SIGHUP と管理 API の
+            // 合図のときだけ読み直す）
+            if !periodic {
+                continue;
+            }
             elapsed += 500;
             if elapsed >= interval_secs * 1000 {
                 elapsed = 0;
                 reloader.check_and_reload();
             }
         }
+        crate::config::TLS_RELOADER_ACTIVE.store(false, Ordering::Release);
         info!("TLS certificate reload thread stopped");
     });
 }

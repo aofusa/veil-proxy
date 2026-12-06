@@ -326,7 +326,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
     //
     // F-178: capability mode 中（＝リロード時）は絶対パスの stat ができず常に「無い」と判定
     // されるため省く。リロードは TLS 設定を引き継ぐので証明書の存在は結果に影響しない
-    // （証明書の差し替えは `[tls] auto_reload` の dirfd 経路が扱う。F-136）。
+    // （証明書の差し替えは証明書のリロードのスレッドが扱う。SIGHUP・管理 API・定期の確かめ。F-136）。
     if !tls_file_check_suppressed() && config.tls.is_configured() {
         let cert_path = Path::new(&config.tls.cert_path);
         if !cert_path.exists() {

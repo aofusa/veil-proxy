@@ -16,7 +16,7 @@ Admin APIは設定可能なプレフィックス（デフォルト: `/__admin`�
 | `GET` | `/__admin/stats` | ランタイム統計（`{"uptime_secs":N}`: 起動からの秒数） |
 | `GET` | `/__admin/vds` | VDS クライアントの状態: 接続・制御プレーン・適用中の版・最後の NACK の理由・回数（VDS 無効時は `{"enabled":false}`） |
 | `POST` | `/__admin/reload` | 設定ホットリロードをトリガー |
-| `POST` | `/__admin/tls/reload` | TLS証明書ホットリロードをトリガー |
+| `POST` | `/__admin/tls/reload` | 証明書と秘密鍵のファイルを読み直す（`[tls]` を設定していれば `auto_reload` の値にかかわらず動作。TLS を設定していないと `409`） |
 | `POST` | `/__admin/cache/purge` | キャッシュPurge（詳細は下記参照） |
 | `PURGE` | 任意のパス | パスに一致するキャッシュエントリを削除 |
 
@@ -37,7 +37,11 @@ curl -X POST -H "Authorization: Bearer changeme" https://proxy.example.com/__adm
 # TLS証明書リロードをトリガー
 curl -X POST -H "Authorization: Bearer changeme" https://proxy.example.com/__admin/tls/reload
 # → {"ok":true}
+# TLS を設定していないときは、読み直す証明書がありません:
+# → 409 {"error":"certificate reload is not available (TLS is not configured, or the reload thread is not running)"}
 ```
+
+`POST /__admin/tls/reload` の `200` は要求を受け付けたことを表します。リロード自体は非同期に動くので、結果はログ（`TLS certificate reloaded` または `TLS certificate reload failed, keeping the loaded certificate: ...`）で確かめてください。TLS を設定していないときや、リロードのスレッドが動いていないときは `409` を返します。
 
 ## キャッシュPurge管理API
 

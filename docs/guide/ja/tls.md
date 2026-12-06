@@ -301,11 +301,13 @@ OS の信頼ストアの読み先:
 
 ### 動作原理
 
-- バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードします（新しくなったときだけではありません）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため。
+- 証明書は 3 つの契機で読み直されます。`SIGHUP`、`POST /__admin/tls/reload`（[admin-api.md](admin-api.md) 参照）、定期の確認です。前の 2 つは `[tls] cert_path` / `key_path` を設定していれば `auto_reload` の値にかかわらず動作します。TLS を設定していないと管理 API は `409` を返します。定期の確認は `auto_reload = true` のとき（ACME を有効にしたときは常に）動きます。
+- 定期の確認では、バックグラウンドスレッドが `reload_interval_secs` 秒ごとに証明書と秘密鍵を確認し、`mtime`・ファイルの実体（シンボリックリンクを辿った先のデバイス + inode）・サイズのいずれかが**変わったら**リロードします（新しくなったときだけではありません）。Kubernetes Secret の更新は `..data` シンボリックリンクを新しいディレクトリへ付け替える方式で、差し替え先の `mtime` が同じか古いこともあるため。
 - 変化を検出すると新しい証明書を `ArcSwap` にロード。
 - **既存のTLS接続**は旧証明書を使い続けます（接続断はありません）。
 - **新しいTLSハンドシェイク**は自動的に新証明書を使用。
-- SIGHUPシグナルでも設定リロードと同時に即時更新。
+- SIGHUP シグナル（と管理 API）で証明書と秘密鍵のファイルを即時に読み直します。SIGHUP は設定も読み直します。ファイルを読めないときは古い証明書を使い続けます。定期の確認は、同じ理由のログを 1 回だけ出し、読めるようになったときにもう一度出します。
+- **リロードと特権の降格**: `[tls]` を設定していれば、veil は証明書のリロードのスレッドを特権の降格の前に起こしますが、スレッドが証明書と秘密鍵のファイルを読むのは降格の後で、降格先のユーザーとして読みます。そのユーザーがファイルを読めない（たとえば root しか読めない鍵）と、リロードは失敗し、veil は起動時に読み込んだ証明書を使い続けます。`SIGHUP` や管理 API の要求ごとに ERROR のログ `TLS certificate reload failed, keeping the loaded certificate: ...` を出し、定期の確認は理由ごとに 1 回だけ WARN のログ（`TLS certificate check failed, keeping the loaded certificate until the files are readable again: ...`）を出します。`SIGHUP` も証明書を読み直すので、これは `auto_reload = false` の構成にも当てはまります。`POST /__admin/tls/reload` は要求を受け付けた時点で `200` を返し、リロード自体は非同期に動くので、結果はログで確かめてください。ファイルは veil の降格先のユーザーとグループが読めるようにします。手順は [security.md](security.md#インストール) のインストールの節を参照してください。
 - **HTTP/1.1・HTTP/2 に加え、HTTP/3（QUIC/quiche）もホットリロードに対応しています。** HTTP/3 は各ワーカーがイベントループの先頭で新しい証明書と秘密鍵を反映するので、要求の経路には手が入りません。**Linux** は新しい PEM を `memfd` 経由で読み込みます（Landlock と両立し、ファイルシステムには触れません）。**FreeBSD/OpenBSD/NetBSD/macOS/Windows** は、各ワーカーが PEM のバイト列から QUIC 用の TLS 設定をメモリ上で作り直します（ファイルやパスは介しません）。既存の QUIC 接続は古い証明書のまま続き、新しいハンドシェイクから新しい証明書を提示します。全ワーカーが反映し終えると、メモリ上の HTTP/3 用の秘密鍵の PEM の写しをゼロで消します。
 - **FreeBSD の capsicum capability mode 下のリロード（HTTP/1.1・HTTP/2）**: 証明書と秘密鍵の確認と読み込みは、capability mode に入る前に開いておいたディレクトリのディスクリプタ経由で、そのディレクトリの配下に限って行います（`O_RESOLVE_BENEATH`）。ほかのプラットフォームはファイルを直接読みます。
 
@@ -315,7 +317,7 @@ OS の信頼ストアの読み先:
 [tls]
 cert_path = "/etc/veil/cert.pem"
 key_path  = "/etc/veil/key.pem"
-# ゼロダウンタイム証明書ホットリロード
+# ファイルを定期的に確かめる（SIGHUP と管理 API は、この値にかかわらず読み直す）
 auto_reload = true
 reload_interval_secs = 60  # ポーリング間隔（デフォルト: 60秒）
 ```
