@@ -36,6 +36,8 @@ impl H2Service for MeshH2Service {
         crate::proxy::H2StreamPlan {
             streaming: Some(0),
             body_timeout_secs: 0,
+            // メッシュは要求のタスクが自分のルーティングで上流を決める
+            route: None,
         }
     }
 

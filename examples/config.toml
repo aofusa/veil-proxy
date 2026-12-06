@@ -2061,6 +2061,8 @@ watch = false
 #
 # - header: HTTPヘッダーマッチ（マップで複数ヘッダー指定可能）
 #   例: { "X-Version" = "v2", "X-API-Key" = "secret" }
+#   通常の要求ヘッダーだけを見る。擬似ヘッダの名前（":method"・":path"・":authority"・":scheme"）は
+#   設定の誤り（method・path・host の条件を使う）
 #
 # - method: HTTPメソッドマッチ（配列で複数メソッド指定可能）
 #   例: ["GET", "POST"]

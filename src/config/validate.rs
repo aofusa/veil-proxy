@@ -623,6 +623,25 @@ pub(super) fn validate_route_config(
     if let Some(list) = &route.conditions.source_ip {
         validate_ip_list(&format!("route '{route_name}' conditions.source_ip"), list)?;
     }
+    // B-550: 疑似ヘッダ（`:method`・`:path`・`:authority`・`:scheme` 等）はどのプロトコルでもルートの照合にヘッダとして
+    // 渡らないので、その名前の header 条件はどの要求にも当たらない。警告でなく誤りにする（黙って当たらない条件は
+    // 気付かれない。以前は HTTP/2 の下見だけが疑似ヘッダを渡していて、下見と本番が別のルートを選び、本番のルートの
+    // `[route.security]` を飛ばしていた）
+    if let Some(name) = route
+        .conditions
+        .header
+        .as_ref()
+        .and_then(|h| h.keys().find(|k| k.starts_with(':')))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "route '{route_name}' conditions.header: {name:?} is a pseudo-header, which never matches; \
+                 header conditions see regular request headers only (use conditions.method, conditions.path \
+                 or conditions.host instead)"
+            ),
+        ));
+    }
     match &route.action {
         BackendConfig::Proxy { url, .. } => {
             if ProxyTarget::parse(url).is_none() {
@@ -896,6 +915,35 @@ mod b422_tests {
         ] {
             let e = validate_config(&cfg(bad)).unwrap_err();
             assert!(e.to_string().contains("conditions.source_ip"), "{bad}: {e}");
+        }
+    }
+}
+
+// B-550: 疑似ヘッダの名前の header 条件は設定の誤り（どの要求にも当たらない）
+#[cfg(test)]
+mod b550_tests {
+    use super::*;
+
+    fn cfg(header: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/api/*\"\n[route.conditions.header]\n{header}\n\
+             [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"ok\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pseudo_header_names_in_header_conditions_are_rejected() {
+        validate_config(&cfg("\"X-Version\" = \"v2\"")).unwrap();
+        for name in [":method", ":path", ":authority", ":scheme", ":protocol"] {
+            let e = validate_config(&cfg(&format!("\"X-Version\" = \"v2\"\n\"{name}\" = \"*\"")))
+                .unwrap_err();
+            let msg = e.to_string();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{msg}");
+            assert!(msg.contains("route[0]"), "{msg}");
+            assert!(msg.contains(&format!("\"{name}\"")), "{msg}");
+            assert!(msg.contains("pseudo-header"), "{msg}");
         }
     }
 }

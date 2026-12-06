@@ -56,6 +56,11 @@ mod route_build_tests;
 #[path = "standalone/static_root_reload_tests.rs"]
 mod static_root_reload_tests;
 
+// B-550・B-551: 本文を待たずに中継を始める要求は下見で検査したルートで中継する・疑似ヘッダの名前の header 条件は誤り・
+// 重み付き分割は下見でも引く
+#[path = "standalone/route_preview_tests.rs"]
+mod route_preview_tests;
+
 // F-329: Proxy-Wasm のコールバックが要求ごとに 1 回ずつ（続けて呼ぶ経路・段ごとに呼ぶ経路、全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_chain_tests.rs"]

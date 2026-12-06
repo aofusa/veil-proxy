@@ -569,6 +569,9 @@ pub(crate) struct H2RequestCtx {
     #[cfg(feature = "handler")]
     pub(crate) tls: bool,
     pub(crate) start: Instant,
+    /// 本文を待たずに中継を始める要求（ストリーミング）の、下見（`H2Service::streaming_plan`）が選んで検査した
+    /// ルート。本番はこのルートで中継し、経路を解決し直さない（B-550）。溜める要求・トンネル・メッシュは `None`
+    pub(crate) route: Option<crate::l7::RouteMatch>,
 }
 
 /// メインループ側のストリーム状態（F-116）。
@@ -680,7 +683,8 @@ pub(super) fn h2_spawn_for_request<S, V>(
     }
 
     // ストリーミング適格判定 + リクエストボディ上限をルーティング 1 回で取得する
-    // （適格判定と上限取得で find_backend_unified を二重実行しない）。
+    // （適格判定と上限取得で find_backend_unified を二重実行しない）。ストリーミングにするなら、そのとき選んで
+    // 検査したルートを要求のタスクへ渡す（本番は解決し直さない。B-550）。
     // リダイレクトだけを返す接続（F-200）は本文を読む必要が無いのでストリーミングにしない。
     let tunnel = body_pending && conn.get_stream(stream_id).is_some_and(|s| s.tunnel);
     // F-298: 本文が続く 1 つの DATA で全量届いている（unary の gRPC 等）。流す相手を作らずに、END_STREAM で
@@ -692,14 +696,14 @@ pub(super) fn h2_spawn_for_request<S, V>(
     {
         return;
     }
-    let plan = if body_pending && redirect_https.is_none() && !tunnel {
+    let (plan, route) = if body_pending && redirect_https.is_none() && !tunnel {
         let plan = svc.streaming_plan(conn, stream_id, client_ip, client_socket_addr);
         if plan.body_timeout_secs > 0 {
             conn.set_stream_recv_timeout(stream_id, plan.body_timeout_secs);
         }
-        plan.streaming
+        (plan.streaming, plan.route)
     } else {
-        None
+        (None, None)
     };
     // F-288: 拡張 CONNECT のトンネルは本文（トンネルのバイト列）を常にチャネルで流す。上限・受信の打ち切りは
     // 掛けない（トンネルのアイドルは中継のタスクが `websocket_idle_timeout_secs` で切る）
@@ -755,6 +759,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
         tls: svc.tls(),
         // アクセスログ・メトリクスが無効なら時刻を読まない（ストリームごとの固定費）。
         start: crate::logging::request_start_instant(),
+        route,
     };
 
     let (resp_tx, resp_rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
@@ -1238,20 +1243,16 @@ where
     Ok(())
 }
 
-/// リクエスト方向ストリーミングの適格判定（F-32 の条件を厳密に踏襲）。
-///
-/// 条件: Proxy バックエンド + WASM モジュール非適用 + バッファリング非 Full（gRPC は除く）+
-/// セキュリティ許可 + gRPC なら全サーバが HTTP/2 の上流。上流は選ばない（B-481）。conn は借用のみ（変更しない）。
-/// 適格なら `Some(max_request_body)`（0 = 無制限）を返す。
-#[cfg(feature = "http2")]
 /// [`H2Service::streaming_plan`] の結果。
 #[cfg(feature = "http2")]
-#[derive(Clone, Copy)]
 pub(crate) struct H2StreamPlan {
     /// `Some(上限)` なら本文をチャネルで流す（0 は上限なし）。`None` は溜めてから処理する。
     pub(crate) streaming: Option<u64>,
     /// 本文の受信が止まったら打ち切るまでの秒数（ルートの `client_body_timeout_secs`。0 = 接続の既定。B-274）。
     pub(crate) body_timeout_secs: u64,
+    /// ストリーミングにすると決めて検査したルート（[`H2RequestCtx::route`] へ渡し、本番はこのルートで中継する。
+    /// 溜める要求と、ルートを引かずにストリーミングにするサービス〈メッシュ〉は `None`。B-550）
+    pub(crate) route: Option<crate::l7::RouteMatch>,
 }
 
 #[cfg(feature = "http2")]
@@ -1260,9 +1261,20 @@ impl H2StreamPlan {
     pub(crate) const BUFFERED: Self = Self {
         streaming: None,
         body_timeout_secs: 0,
+        route: None,
     };
 }
 
+/// リクエスト方向ストリーミングの適格判定（F-32 の条件を厳密に踏襲）。
+///
+/// 条件: Proxy バックエンド + WASM モジュール非適用 + バッファリング非 Full（gRPC は除く）+
+/// セキュリティ許可 + gRPC なら全サーバが HTTP/2 の上流。上流は選ばない（B-481）。conn は借用のみ（変更しない）。
+/// 適格なら `streaming` が `Some(max_request_body)`（0 = 無制限）で、`route` が検査したルート。
+///
+/// B-550: 本番（`h2_serve_streaming`）は経路を解決し直さず、ここで検査したルートで中継する。以前は本番が解決し直して
+/// いて、両者の入力の違い（下見だけ疑似ヘッダを経路の解決に渡していた）で別のルートを選ぶと、本番のルートの
+/// `[route.security]` を誰も見ていなかった。経路の解決に渡すヘッダは他の経路と同じ（疑似ヘッダを除く）
+#[cfg(feature = "http2")]
 pub(super) fn h2_route_streaming_plan<S>(
     conn: &http2::Http2Connection<S>,
     stream_id: u32,
@@ -1297,6 +1309,7 @@ where
         return H2StreamPlan {
             streaming: Some(0),
             body_timeout_secs: 0,
+            route: None,
         };
     }
     // F-337: method・path・authority・ヘッダはストリームから借りる（`conn` は借用のままなので関数の間ずっと借りられる。
@@ -1326,13 +1339,9 @@ where
     if crate::proxy::is_admin_request(&config.admin_config, method, path) {
         return H2StreamPlan::BUFFERED;
     }
-    // 下見はここだけ疑似ヘッダも経路の解決に渡す（以前のまま。`h2_dispatch`・`h2_serve_streaming` は除く）
-    let backend_result = crate::l7::with_route_headers(
-        stream
-            .request_headers
-            .iter()
-            .map(|h| (&h.name[..], &h.value[..])),
-        |headers_raw| {
+    // B-550: 疑似ヘッダは経路の解決に渡さない（`h2_dispatch`・HTTP/1.1・HTTP/3 と同じ）
+    let backend_result =
+        crate::l7::with_route_headers(h2_regular_headers(&stream.request_headers), |headers_raw| {
             crate::l7::resolve_route_in(
                 &config,
                 authority,
@@ -1343,8 +1352,7 @@ where
                 &client_socket_addr,
                 false,
             )
-        },
-    );
+        });
     drop(config);
 
     let Some(route) = backend_result else {
@@ -1352,75 +1360,76 @@ where
     };
     let backend = &route.backend;
     // B-274: 本文の受信が止まったら打ち切る秒数（ルートの設定。ストリーミングかどうかによらない）
-    let buffered = H2StreamPlan {
-        streaming: None,
-        body_timeout_secs: backend.security().client_body_timeout_secs,
-    };
-    // ストリーミング受信のハンドラ（F-197）: 本文の上限は掛けない（gRPC はメッセージ単位で検査する）。
-    #[cfg(feature = "handler")]
-    if let Backend::Handler(entry, sec, modules, _) = backend {
-        // B-317: ストリーミングの経路は `[route.security]`（IP・メソッド・レート制限）と Proxy-Wasm の要求の
-        // フェーズを通らない。HEADERS に END_STREAM を付けないだけ（gRPC の普通の呼び出し）で、バッファ経路・
-        // HTTP/1.1・HTTP/3 では拒否されるハンドラのルートへ届いていた（F5・F6）。検査で拒否される要求と
-        // Wasm のあるルートはバッファ経路へ回し、そこで検査・Wasm を通す（Proxy の分岐と同じ）
-        if !entry.streaming_request
-            || modules.as_ref().is_some_and(|m| !m.is_empty())
-            || check_security(sec, client_ip, method, header_size, 0, true)
-                != SecurityCheckResult::Allowed
-        {
-            return buffered;
-        }
-        return H2StreamPlan {
-            streaming: Some(0),
-            ..buffered
-        };
-    }
-    let (upstream_group, security, buffering) = match backend {
-        Backend::Proxy(ug, sec, _comp, buf, cache, modules) => {
-            if modules
-                .as_ref()
-                .is_some_and(|m: &Arc<Vec<crate::wasm_plugin_config::ModuleRef>>| !m.is_empty())
+    let body_timeout_secs = backend.security().client_body_timeout_secs;
+    // ストリーミングにするなら本文の上限（0 は上限なし）。`None` は溜める経路
+    let streaming: Option<u64> = 'plan: {
+        // ストリーミング受信のハンドラ（F-197）: 本文の上限は掛けない（gRPC はメッセージ単位で検査する）。
+        #[cfg(feature = "handler")]
+        if let Backend::Handler(entry, sec, modules, _) = backend {
+            // B-317: ストリーミングの経路は `[route.security]`（IP・メソッド・レート制限）と Proxy-Wasm の要求の
+            // フェーズを通らない。HEADERS に END_STREAM を付けないだけ（gRPC の普通の呼び出し）で、バッファ経路・
+            // HTTP/1.1・HTTP/3 では拒否されるハンドラのルートへ届いていた（F5・F6）。検査で拒否される要求と
+            // Wasm のあるルートはバッファ経路へ回し、そこで検査・Wasm を通す（Proxy の分岐と同じ）
+            if !entry.streaming_request
+                || modules.as_ref().is_some_and(|m| !m.is_empty())
+                || check_security(sec, client_ip, method, header_size, 0, true)
+                    != SecurityCheckResult::Allowed
             {
-                return buffered;
+                break 'plan None;
             }
-            // キャッシュのあるルートのキャッシュ対象の要求は、キャッシュを引くバッファ経路へ回す（HEADERS に
-            // END_STREAM を付けない GET もキャッシュを使う。F-257）
-            if cache.enabled && cache.is_cacheable_method(method) {
-                return buffered;
-            }
-            // F-321・F-337: ルートの値は借りる（`route` は関数の終わりまで生きている。共有の `Arc` を複製しない）
-            (ug, sec, buf)
+            break 'plan Some(0);
         }
-        _ => return buffered,
-    };
+        let (upstream_group, security, buffering) = match backend {
+            Backend::Proxy(ug, sec, _comp, buf, cache, modules) => {
+                if modules
+                    .as_ref()
+                    .is_some_and(|m: &Arc<Vec<crate::wasm_plugin_config::ModuleRef>>| !m.is_empty())
+                {
+                    break 'plan None;
+                }
+                // キャッシュのあるルートのキャッシュ対象の要求は、キャッシュを引くバッファ経路へ回す（HEADERS に
+                // END_STREAM を付けない GET もキャッシュを使う。F-257）
+                if cache.enabled && cache.is_cacheable_method(method) {
+                    break 'plan None;
+                }
+                // F-321・F-337: ルートの値は借りる（`route` は関数の終わりまで生きている。共有の `Arc` を複製しない）
+                (ug, sec, buf)
+            }
+            _ => break 'plan None,
+        };
 
-    let is_grpc = stream.request_headers.iter().any(|h| {
-        h.name.eq_ignore_ascii_case(b"content-type")
-            && h.value
-                .get(..16)
-                .map(|p| p.eq_ignore_ascii_case(b"application/grpc"))
-                .unwrap_or(false)
-    });
-    // gRPC は buffering = full をバイパスする（F-97）。
-    if buffering.mode == crate::buffering::BufferingMode::Full && !is_grpc {
-        return buffered;
-    }
-    if check_security(security, client_ip, method, header_size, 0, true)
-        != SecurityCheckResult::Allowed
-    {
-        return buffered;
-    }
-    // F-171: h2c 上流は多重化接続（F-174）のストリームで全二重に中継する。gRPC を HTTP/1.1
-    // 上流へ送る構成は従来どおりバッファ経路（トレーラーを HTTP/1.1 で受けられない）。
-    // B-481: 下見では上流を選ばない（選ぶとラウンドロビン・重み付けのカウンタが進み、`h2_serve_streaming` の選択と
-    // 合わせて 1 要求で 2 つ進んでいた。2 台なら全部が同じ上流へ行く）。gRPC は、どのサーバが選ばれても HTTP/2 で
-    // 中継するグループだけストリーミングにする（上流が 1 台も無いときは本番の選択が 502 を返す）
-    if is_grpc && !upstream_group.all_servers_h2() {
-        return buffered;
-    }
+        let is_grpc = stream.request_headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case(b"content-type")
+                && h.value
+                    .get(..16)
+                    .map(|p| p.eq_ignore_ascii_case(b"application/grpc"))
+                    .unwrap_or(false)
+        });
+        // gRPC は buffering = full をバイパスする（F-97）。
+        if buffering.mode == crate::buffering::BufferingMode::Full && !is_grpc {
+            break 'plan None;
+        }
+        if check_security(security, client_ip, method, header_size, 0, true)
+            != SecurityCheckResult::Allowed
+        {
+            break 'plan None;
+        }
+        // F-171: h2c 上流は多重化接続（F-174）のストリームで全二重に中継する。gRPC を HTTP/1.1
+        // 上流へ送る構成は従来どおりバッファ経路（トレーラーを HTTP/1.1 で受けられない）。
+        // B-481: 下見では上流を選ばない（選ぶとラウンドロビン・重み付けのカウンタが進み、`h2_serve_streaming` の選択と
+        // 合わせて 1 要求で 2 つ進んでいた。2 台なら全部が同じ上流へ行く）。gRPC は、どのサーバが選ばれても HTTP/2 で
+        // 中継するグループだけストリーミングにする（上流が 1 台も無いときは本番の選択が 502 を返す）
+        if is_grpc && !upstream_group.all_servers_h2() {
+            break 'plan None;
+        }
+        Some(security.max_request_body_size as u64)
+    };
+    // B-550: ストリーミングにするときは検査したルートを本番へ渡す（`RouteMatch` を写すだけ。ワーカーの表の値は `Rc`。
+    // 本番が経路を解決し直す分〈設定の読み取り・ルートのキャッシュ・条件の照合〉が要求ごとに 1 回減る）
     H2StreamPlan {
-        streaming: Some(security.max_request_body_size as u64),
-        ..buffered
+        streaming,
+        body_timeout_secs,
+        route: streaming.is_some().then_some(route),
     }
 }
 
@@ -2269,6 +2278,8 @@ pub(super) async fn h2_dispatch(
             #[cfg(feature = "handler")]
             tls: ctx.tls,
             start: ctx.start,
+            // 溜める経路（ルートは `h2_dispatch` が引いた `route`）
+            route: None,
         };
         &modified_ctx
     } else {
@@ -5081,33 +5092,14 @@ pub(super) async fn h2_serve_streaming(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
     notify: &crate::stream_channel::Notify,
 ) -> (u16, u64, u64) {
-    // ルーティング（メインループで適格判定済み。ここでサーバー/パスを解決）。
     let method = &ctx.method[..];
     let path = &ctx.path[..];
     let client_ip: &str = &ctx.client_ip;
 
-    let query_start = path.iter().position(|&b| b == b'?');
-    let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
-    let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
-    let authority = &ctx.authority[..];
-
-    // 経路の解決用のヘッダ（非疑似ヘッダー）は要求ごとに `Vec` へ集めず、配列に並べる（`.await` をまたがないので
-    // フューチャの状態に入らない。F-337）
-    let backend_result =
-        crate::l7::with_route_headers(h2_regular_headers(&ctx.headers), |headers_raw| {
-            crate::l7::resolve_route(
-                authority,
-                path_wo_query,
-                method,
-                headers_raw,
-                raw_query,
-                &ctx.client_socket_addr,
-                true,
-            )
-        });
-
-    // 適格判定が外れる（config 再読込レース等）場合は req をドレインして 502。
-    let Some(route) = backend_result else {
+    // B-550: 下見（`h2_route_streaming_plan`）が選んで検査したルートで中継する（経路を解決し直さない。以前は解決し
+    // 直していて、別のルートを選ぶと、そのルートの `[route.security]` を通らずに上流へ送っていた）。下見がストリーミング
+    // にするのは Proxy とストリーミング受信のハンドラのルートだけで、ほかの場合はここへ来ない
+    let Some(route) = ctx.route.as_ref() else {
         h2_drain_req(req_rx, notify).await;
         let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
         return (s, sz, 0);
@@ -5127,19 +5119,6 @@ pub(super) async fn h2_serve_streaming(
                 notify,
             )
             .await;
-        }
-        // 下見の後に固定応答になった（JWT の期限が切れた等。F-219・F-220）
-        Backend::Respond(r) => {
-            h2_drain_req(req_rx, notify).await;
-            let (s, sz) = h2_emit_full(
-                resp_tx,
-                notify,
-                r.status,
-                h2_fixed_headers(r),
-                r.body.clone(),
-            )
-            .await;
-            return (s, sz, 0);
         }
         _ => {
             h2_drain_req(req_rx, notify).await;

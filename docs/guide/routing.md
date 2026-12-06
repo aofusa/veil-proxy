@@ -11,7 +11,7 @@ Routes are evaluated in array order (first-match). All routes use the unified `[
 1. **Route conditions** (`[route.conditions]`): Match on host, path, headers, method, query parameters, or source IP
    - `host`: Host header matching (wildcard supported, e.g., "api.example.com", "*.example.com")
    - `path`: Path pattern matching (wildcard supported, e.g., "/api/*", "/static/*"). A pattern is a prefix on segment boundaries: "/api", "/api/" and "/api/*" all match `/api`, `/api/` and everything below `/api/` (not `/apix`)
-   - `header`: HTTP header matching (map for multiple headers, e.g., `{ "X-Version" = "v2" }`)
+   - `header`: HTTP header matching (map for multiple headers, e.g., `{ "X-Version" = "v2" }`). Header conditions see regular request headers only: a pseudo-header name (`:method`, `:path`, `:authority`, `:scheme`) is a configuration error; match those with `method`, `path` and `host`
    - `method`: HTTP request method matching (array for multiple methods, e.g., `["GET", "POST"]`)
    - `query`: Query string parameter matching (map for multiple query params, e.g., `{ "token" = "secret" }`)
    - `source_ip`: Source IP matching (CIDR notation, array for multiple CIDRs, e.g., `["192.168.0.0/16", "10.0.0.0/8"]`). An IPv4 client accepted on a dual-stack listener (`::ffff:a.b.c.d`) is matched as IPv4. Every entry must be an IP address or a CIDR range: an entry that does not parse (a wildcard such as `192.168.1.*`, a host name, a prefix longer than the address such as `/33` for IPv4) is a configuration error. A route with an empty list matches no client
