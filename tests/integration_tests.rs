@@ -637,9 +637,12 @@ fn test_cert_mtime_changes_after_update() {
     drop(f);
 
     let mtime_after = std::fs::metadata(&cert_path).unwrap().modified().unwrap();
-    assert!(
-        mtime_after > mtime_before,
-        "mtime should increase after file update"
+    // B-542: 「増える」ではなく「変わる」を見る。壁時計が戻るホスト（NTP の step・VM の時刻同期。WSL2 は約 32 秒ごとに
+    // 約 1 秒戻る）では、待っている 1.1 秒の間に時計が戻ると、後から書いたファイルの mtime の方が前になる。
+    // リロードの検知も mtime の大小ではなく、前回の印と違うかどうかを見る
+    assert_ne!(
+        mtime_after, mtime_before,
+        "mtime should change after file update"
     );
 }
 
