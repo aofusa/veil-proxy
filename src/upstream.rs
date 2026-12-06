@@ -904,7 +904,8 @@ pub fn find_backend_unified(
 }
 
 /// ストリーミングにするかの下見用（HTTP/2 の `h2_route_streaming_plan`・HTTP/3 の `classify`）。
-/// ルートのトラフィック制御（F-219）の乱数を引かない（下見と本番で 2 回引かない）。
+/// ルートのトラフィック制御（F-219）のフォルトの中断の乱数を引かない（下見と本番で 2 回引かない）。重み付き分割は
+/// 引く（下見の結果で中継する要求がある。B-551）。
 pub fn find_backend_preview(
     host: &[u8],
     path: &[u8],

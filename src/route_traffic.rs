@@ -8,8 +8,11 @@
 //! - 設定のロード時に分割先の `Backend`・中断とプリフライトの応答を作っておき、要求のたびには `Backend` の
 //!   clone（`Arc` の参照カウント）と乱数 1 個（スレッドローカルの xorshift）だけ。
 //! - `[route.traffic]` の無いルートは `Route::resolved_traffic` が `None` で、分岐 1 個だけ増える。
-//! - 乱数で決める判定（分割・中断）は、ストリーミングにするかの下見（`draw = false`）では引かない。
-//!   下見とディスパッチで 2 回引くと、中断の割合が二乗になる（下見は中断の可能性があればバッファ経路にする）。
+//! - フォルトの中断の乱数は、ストリーミングにするかの下見（`draw = false`）では引かない。下見とディスパッチで
+//!   2 回引くと、中断の割合が二乗になる（下見は中断の可能性があれば中断の応答を返し、バッファ経路にさせる）。
+//! - 重み付き分割の乱数は下見でも引く。本文を待たずに中継を始める要求（HTTP/2 のストリーミング・HTTP/3）は、下見の
+//!   選んだ分割先でそのまま中継する（下見を捨ててバッファ経路で選び直す要求は、捨てた方の結果を使わないので割合は
+//!   変わらない。B-550・B-551）。
 
 use crate::config::{Backend, BackendConfig, Route, SecurityConfig, UpstreamGroup};
 use bytes::Bytes;
@@ -543,7 +546,8 @@ fn header<'a>(headers: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
 
 impl TrafficPolicy {
     /// 要求の `Backend` を選ぶ。`None` は `[route.action]` のまま（`load_backend`）。
-    /// `draw = false` は下見（乱数を引かない。中断の可能性があれば中断の応答を返してバッファ経路にさせる）。
+    /// `draw = false` は下見（中断の乱数を引かない。中断の可能性があれば中断の応答を返してバッファ経路にさせる）。
+    /// 重み付き分割は下見でも引く（下見の選んだ分割先で中継する要求がある。B-551）。
     #[inline]
     pub fn select(&self, method: &[u8], headers: &[(&[u8], &[u8])], draw: bool) -> Option<Backend> {
         let class = match &self.cors {
@@ -569,7 +573,7 @@ impl TrafficPolicy {
                 class
             }
         };
-        // JWT（F-220）は乱数を使わないので下見でも判定する（HTTP/3 のストリーミングは下見だけでディスパッチする）
+        // JWT（F-220）は乱数を使わないので下見でも判定する（HTTP/2 のストリーミング・HTTP/3 は下見の結果で中継する）
         #[cfg(feature = "jwt")]
         if let Some(j) = &self.jwt {
             if let Some(b) = j.check(headers) {
@@ -582,12 +586,10 @@ impl TrafficPolicy {
             }
         }
         if self.split_total > 0 {
-            let i = if draw {
-                let r = (next_u64() % u64::from(self.split_total)) as u32;
-                self.split.partition_point(|(cum, _)| *cum <= r)
-            } else {
-                0
-            };
+            // B-551: 下見（`draw = false`）でも引く。以前は下見で最初の分割先を選び、下見の結果で中継する HTTP/3 は
+            // 全部の要求を最初の分割先へ送っていた
+            let r = (next_u64() % u64::from(self.split_total)) as u32;
+            let i = self.split.partition_point(|(cum, _)| *cum <= r);
             // CORS のあるルートは、照合の結果に合う写し（実際の応答に足すヘッダを持つ。F-273）
             if let Some(v) = self.cors.as_ref().and_then(|c| c.split.get(i)) {
                 return Some(v.pick(class));
@@ -1138,13 +1140,16 @@ split = [{ url = "http://127.0.0.1:1", weight = 1 }, { url = "http://127.0.0.1:2
     #[test]
     fn split_follows_weights() {
         let p = policy(0.0);
-        let mut n201 = 0;
-        for _ in 0..10_000 {
-            if status(&p.select(b"GET", &[], true).unwrap()) == 201 {
-                n201 += 1;
+        // B-551: 下見（`draw = false`）も重みのとおりに引く（下見の選んだ分割先で中継する要求がある）
+        for draw in [true, false] {
+            let mut n201 = 0;
+            for _ in 0..10_000 {
+                if status(&p.select(b"GET", &[], draw).unwrap()) == 201 {
+                    n201 += 1;
+                }
             }
+            assert!((8_700..=9_300).contains(&n201), "draw = {draw}: {n201}");
         }
-        assert!((8_700..=9_300).contains(&n201), "{n201}");
     }
 
     #[test]
