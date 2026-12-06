@@ -116,7 +116,7 @@ parking_lot = []
 
 [dependencies]
 tokio = {{ version = "1", features = ["full"] }}
-veil = {{ path = "{ROOT.as_posix()}", default-features = false, features = {veil_features} }}
+veil = {{ package = "veil-proxy", path = "{ROOT.as_posix()}", default-features = false, features = {veil_features} }}
 
 [dev-dependencies]
 async-stream = "0.3"
@@ -140,7 +140,6 @@ nix = {{ version = "0.30", default-features = false, features = ["fs", "socket",
 
 [patch.crates-io]
 tokio = {{ path = "{ROOT.as_posix()}/crates/veil-tokio/tokio-shim" }}
-quiche = {{ path = "{ROOT.as_posix()}/third_party/quiche" }}
 ''', encoding="utf-8")
     return crate
 
