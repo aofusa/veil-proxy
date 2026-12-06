@@ -75,21 +75,29 @@ fn raise_nofile_limit() {}
 ///
 /// このプロセスで一度返した番号は返さない。Windows の `bind(0)` は閉じたばかりの番号をまた返すことがあり、1 つの試験の
 /// 平文と TLS のポートが同じ番号になって設定の検査で落ちた（B-403）。並列に走る別の試験との衝突も避けられる。
+///
+/// TCP で取った番号が UDP で使えなければ、逆に UDP で取った番号を TCP でも試す（B-537）。Windows の `bind(0)` は
+/// プロトコルごとに番号を 1 つずつ順に配り、そのプロトコルの除外の範囲は飛ばす。TCP から取るだけだと、TCP の配る番号が
+/// UDP だけの除外の範囲（600 番続くこともある）に入っている間は何回試しても UDP で使えなかった。
 pub fn free_port() -> u16 {
     static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     raise_nofile_limit();
+    let take = |port: u16| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port);
+    // 同じ番号を次の周回で引かないように、失敗したものは持ったままにする
     let mut rejected = Vec::new();
     for _ in 0..64 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-            && GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port)
-        {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() && take(port) {
             return port;
         }
-        // 同じ番号を次の周回で引かないように、失敗したものは持ったままにする
-        rejected.push(listener);
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() && take(port) {
+            return port;
+        }
+        rejected.push((tcp, udp));
     }
     panic!("no port is free for both TCP and UDP");
 }
