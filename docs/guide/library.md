@@ -1508,6 +1508,9 @@ and `tests/standalone_e2e.rs`:
 - **Windows** has no signals: configuration reload with SIGHUP and graceful shutdown on SIGTERM are not available
   (Ctrl-C stops the process). `veil::tokio` on Windows has TCP, UDP and console control events, not Unix signals (see
   [tokio compatibility](#tokio-compatibility)).
+- On **macOS and the BSDs**, veil narrows the process umask for the one `bind(2)` that creates a `unix:<path>`
+  listener's socket file, so a file or directory another thread of your program creates at that instant gets the
+  narrower mode (on Linux veil does not change the umask).
 - The C library is built with the system's toolchain (cc/clang, MSVC on Windows); see [C API](#c-api) for linking.
 
 ## Testing

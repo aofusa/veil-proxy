@@ -938,10 +938,11 @@ impl Drop for OwnedListenerFd {
 /// - 既存パスが**ソケットである場合に限り** `unlink` してから bind する
 ///   （stale socket 対応）。通常ファイル・ディレクトリの場合は安全側に倒し、
 ///   データを消さずにエラーを返す。
-/// - bind 成功後、ソケットファイルへ `mode`（`unix_socket_permissions` 由来）を
-///   `chmod(path, mode)` で適用する。Linux では AF_UNIX ソケット fd に対する
-///   `fchmod(2)` はソケットのバインドされたパスのパーミッションを変更しない
-///   （fd 経由では効果が無い/無視される）ため、パス経由の `chmod` が必須である
+/// - ソケットファイルは bind(2) で作られた瞬間から `mode`（`unix_socket_permissions` 由来）より
+///   緩くならない（`bind_socket_file`。Linux は bind の前のソケットへの `fchmod(2)`、他の Unix は
+///   bind の間だけの umask）。bind 成功後、`chmod(path, mode)` で `mode` ちょうどにする（umask が
+///   落としたビットを戻す）。bind の後の AF_UNIX ソケット fd への `fchmod(2)` はソケットの inode を
+///   変えるだけでパスのファイルのパーミッションを変えないため、パス経由の `chmod` が必須である
 ///   （bind 直後〜listen 前に行うため、TOCTOU ウィンドウは他プロセスがまだこの
 ///   パスを知らない起動シーケンス内に限られる）。
 /// - FreeBSD capsicum が有効なら `create_listener` と同じ `limit_listener_rights`
@@ -1031,23 +1032,15 @@ pub fn bind_unix_listener(path: &std::path::Path, mode: u32) -> io::Result<Owned
     let addr_len =
         (std::mem::size_of::<libc::sa_family_t>() + path_bytes.len() + 1) as libc::socklen_t;
 
-    // umask を一時的に「mode の補集合」へ設定しておくことで、bind(2) が作る
-    // ソケットファイルを **最初から** 目的のパーミッションで生成する
+    // bind(2) が作るソケットファイルを **最初から** `mode` 以下のパーミッションで生成する
     // （bind → chmod の間に緩いパーミッションで見える窓を作らないため）。
-    // ワーカー spawn 前の起動シーケンス内でのみ実行されるコールドパスであり、
-    // 直後に元の umask へ戻す。
-    let old_umask = unsafe { libc::umask((0o777 & !mode) as libc::mode_t) };
-    let bind_ret = unsafe { libc::bind(fd, &addr as *const _ as *const libc::sockaddr, addr_len) };
-    let bind_err = io::Error::last_os_error();
-    unsafe { libc::umask(old_umask) };
-    if bind_ret != 0 {
+    if let Err(e) = bind_socket_file(fd, &addr, addr_len, mode) {
         unsafe { libc::close(fd) };
-        return Err(bind_err);
+        return Err(e);
     }
 
-    // umask は「落とす」方向にしか効かないため、より緩いモード（例: 0666）を
-    // 指定した場合に備えて chmod でも明示的に設定する。Linux では AF_UNIX ソケット
-    // fd への fchmod(2) がパスのパーミッションに反映されないため、パス経由で行う。
+    // Linux では作られたファイルは `mode` から umask が落としたビットを欠くので、chmod で `mode` ちょうどにする。
+    // bind の後の AF_UNIX ソケット fd への fchmod(2) はパスのパーミッションに反映されないため、パス経由で行う。
     if unsafe { libc::chmod(c_path.as_ptr(), mode as libc::mode_t) } != 0 {
         let e = io::Error::last_os_error();
         unsafe { libc::close(fd) };
@@ -1082,6 +1075,62 @@ pub fn bind_unix_listener(path: &std::path::Path, mode: u32) -> io::Result<Owned
         fd,
         path: path.to_path_buf(),
     })
+}
+
+/// 未 bind の AF_UNIX ソケット `fd` を `addr` へ bind する。bind(2) が作るソケットファイルは、作られた瞬間から
+/// `mode` より緩くならない（`mode` ちょうどにするのは呼び出し側の `chmod(2)`）。失敗しても `fd` は閉じない。
+/// プロセスの umask は Linux では変えず、他の Unix では bind(2) 1 回の間だけ変える。
+#[cfg(unix)]
+fn bind_socket_file(
+    fd: libc::c_int,
+    addr: &libc::sockaddr_un,
+    addr_len: libc::socklen_t,
+    mode: u32,
+) -> io::Result<()> {
+    let addr_ptr = addr as *const libc::sockaddr_un as *const libc::sockaddr;
+
+    // Linux: bind(2) が作るファイルのモードは「ソケットの inode のモード & ~umask」（net/unix/af_unix.c の
+    // unix_bind_bsd: `SOCK_INODE(sock)->i_mode & ~current_umask()`。inode の既定は 0777）。bind の前に
+    // fchmod(2) で inode のモードを `mode` にしておけば、ファイルは最初から `mode & ~umask` で作られる。
+    // B-541: プロセスの umask には触れない。umask はプロセス全体の値で、以前のように bind の間だけ狭めると、
+    // その間に他のスレッド（ログ・ACME、ライブラリとして組み込んだアプリのスレッド）が作るファイル・
+    // ディレクトリまで狭いモードになり、2 本が同時に狭めると片方が狭めた値を「元の値」として戻して狭いまま
+    // 残った（以後に作るディレクトリには中にファイルを作れない）。umask(2) は seccomp の許可リストにも無く、
+    // seccomp を掛けた後に UDS を bind する起動は strict で SIGSYS になっていた（fchmod(2) は許可リストにある）。
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` は呼び出し側が作った有効なソケット
+        if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `addr` は `addr_len` バイトまで初期化済みの sockaddr_un
+        if unsafe { libc::bind(fd, addr_ptr, addr_len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    // 他の Unix（FreeBSD・OpenBSD・NetBSD・macOS）: bind の前のソケットへの fchmod(2) がファイルのモードを決めるのは
+    // Linux の実装で、移植性が無いので、bind の間だけ umask を `mode` の補集合へ狭める。保存・変更・
+    // 復元をプロセス内のロックで 1 つにまとめ、同時に呼んでも狭めた値を残さない。ただし狭めている bind(2) 1 回の
+    // 間に他のスレッドが作るファイル・ディレクトリは狭いモードになる（このロックを通らない umask(2) の呼び出し
+    // とも並び得る）。
+    #[cfg(not(target_os = "linux"))]
+    {
+        static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = UMASK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask(2) は失敗しない。bind の直後に元の値へ戻す。`addr` は `addr_len` バイトまで初期化済み
+        let old_umask = unsafe { libc::umask((0o777 & !mode) as libc::mode_t) };
+        let bind_ret = unsafe { libc::bind(fd, addr_ptr, addr_len) };
+        let bind_err = io::Error::last_os_error();
+        unsafe { libc::umask(old_umask) };
+        if bind_ret != 0 {
+            return Err(bind_err);
+        }
+        Ok(())
+    }
 }
 
 /// UDS ソケットファイルを unlink する（グレースフルシャットダウン用、F-164）。
@@ -1211,5 +1260,256 @@ mod uds_tests {
         assert!(result.is_err());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 自分（この試験の実行ファイル）を子プロセスとして起動し、`test` だけを走らせる。umask・seccomp は
+    /// プロセス全体に効くので、同じプロセスの他の試験と並べて走らせない（B-541）。子の標準エラーを返す。
+    fn run_in_child(test: &str, child_env: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(child_env, "1")
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child failed ({}): stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
+        // 名前を間違えると 0 件のまま成功する
+        assert!(
+            stdout.contains("1 passed"),
+            "the child did not run {test}: {stdout}"
+        );
+        stderr.into_owned()
+    }
+
+    /// B-541: 複数のスレッドが同時に `bind_unix_listener` を呼んでも、プロセスの umask は元の値のまま残る。Linux では
+    /// その間に他のスレッドが作るディレクトリも狭いモードにならない。以前は bind(2) の間だけ umask を狭めて戻して
+    /// いたので、他のスレッドが狭めた値を「元の値」として保存して最後に戻すと狭い値が残り、それ以降に作る
+    /// ディレクトリには中にファイルを作れなかった（単体試験が 40 回に 1 回、無関係な 44 件の EACCES で落ちた）。
+    #[test]
+    fn test_bind_unix_listener_keeps_the_process_umask() {
+        const CHILD_ENV: &str = "VEIL_B541_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            umask_race_body();
+            return;
+        }
+        let report = run_in_child(
+            "server::uds_tests::test_bind_unix_listener_keeps_the_process_umask",
+            CHILD_ENV,
+        );
+        eprintln!("{report}");
+    }
+
+    /// B-541 の試験の本体（子プロセスで走る）。4 本のスレッドがそれぞれ違うモードで bind を繰り返す間、もう 1 本が
+    /// ディレクトリを作ってはモードを確かめる。
+    fn umask_race_body() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        const ORIGINAL: libc::mode_t = 0o022;
+        const ROUNDS: usize = 1000;
+        // SAFETY: 子プロセスの中で umask を決めるだけ
+        unsafe { libc::umask(ORIGINAL) };
+        let base = std::env::temp_dir().join(format!("veil-b541-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).expect("create the base directory");
+        // 元の umask で作るディレクトリのモード（0755）
+        let dir_mode = std::fs::metadata(&base)
+            .expect("base directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let creator = {
+            let base = base.clone();
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let (mut made, mut narrowed, mut first) = (0usize, 0usize, None);
+                while !done.load(Ordering::Relaxed) {
+                    let dir = base.join(format!("d{made}"));
+                    std::fs::create_dir(&dir).expect("create_dir");
+                    let mode = std::fs::metadata(&dir)
+                        .expect("directory metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    if mode != dir_mode {
+                        narrowed += 1;
+                        first.get_or_insert(mode);
+                    }
+                    std::fs::remove_dir(&dir).expect("remove_dir");
+                    made += 1;
+                }
+                (made, narrowed, first)
+            })
+        };
+        let binders: Vec<_> = [0o600u32, 0o640, 0o660, 0o700]
+            .into_iter()
+            .enumerate()
+            .map(|(t, mode)| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    for i in 0..ROUNDS {
+                        let path = base.join(format!("s{t}-{i}"));
+                        let fd = bind_unix_listener(&path, mode).expect("bind_unix_listener");
+                        let got = std::fs::metadata(&path)
+                            .expect("socket metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(got, mode, "socket file mode");
+                        drop(fd);
+                        std::fs::remove_file(&path).expect("remove the socket file");
+                    }
+                })
+            })
+            .collect();
+        for binder in binders {
+            binder.join().expect("binder thread");
+        }
+        done.store(true, Ordering::Relaxed);
+        let (made, narrowed, first) = creator.join().expect("creator thread");
+        // SAFETY: 今の値を読んで同じ値へ戻すだけ（子プロセス）
+        let now = unsafe {
+            let current = libc::umask(0);
+            libc::umask(current);
+            current
+        };
+        let _ = std::fs::remove_dir_all(&base);
+        eprintln!(
+            "directories created: {made}, created with a narrowed mode: {narrowed} (first: {}), umask at the end: {now:03o}",
+            first.map_or_else(|| "-".to_string(), |m| format!("{m:03o}"))
+        );
+        assert_eq!(now, ORIGINAL, "the process umask was left narrowed");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            narrowed, 0,
+            "directories created while another thread was binding got a narrowed mode"
+        );
+    }
+
+    /// B-541: Linux ではソケットファイルは bind(2) で作られた瞬間から「`mode` & ~umask」で、`mode` より緩くならない
+    /// （bind の前のソケットへの fchmod(2) が決める。プロセスの umask は変えない）。`bind_unix_listener` が返す時点では
+    /// `mode` ちょうど。カーネルの振る舞いに頼る性質なので、umask と `mode` の組み合わせごとに確かめる。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_socket_file_is_created_no_looser_than_mode() {
+        const CHILD_ENV: &str = "VEIL_B541_MODE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            creation_mode_body();
+            return;
+        }
+        run_in_child(
+            "server::uds_tests::test_socket_file_is_created_no_looser_than_mode",
+            CHILD_ENV,
+        );
+    }
+
+    /// B-541 の試験の本体（子プロセスで走る。umask を変える）。
+    #[cfg(target_os = "linux")]
+    fn creation_mode_body() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("veil-b541-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).expect("create the base directory");
+        let path = base.join("s");
+        // SAFETY: sockaddr_un は全部 0 で有効な値
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            addr.sun_path[i] = b as libc::c_char;
+        }
+        let addr_len =
+            (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+        let file_mode = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .expect("socket metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        for umask in [0o022u32, 0o077, 0o002, 0o000] {
+            // SAFETY: 子プロセスの中で umask を決めるだけ
+            unsafe { libc::umask(umask) };
+            for mode in [0o600u32, 0o640, 0o660, 0o666, 0o700, 0o777] {
+                // bind の直後（chmod の前）
+                // SAFETY: 引数だけの syscall。返った fd はこの後で閉じる
+                let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+                assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+                bind_socket_file(fd, &addr, addr_len, mode).expect("bind_socket_file");
+                let created = file_mode(&path);
+                // SAFETY: 上で作った fd を 1 度だけ閉じる
+                unsafe { libc::close(fd) };
+                std::fs::remove_file(&path).expect("remove the socket file");
+                assert_eq!(
+                    created,
+                    mode & !umask,
+                    "file mode right after bind(2) (umask {umask:03o}, mode {mode:03o})"
+                );
+
+                // 返す時点
+                let owned = bind_unix_listener(&path, mode).expect("bind_unix_listener");
+                assert_eq!(
+                    file_mode(&path),
+                    mode,
+                    "file mode after bind_unix_listener (umask {umask:03o}, mode {mode:03o})"
+                );
+                drop(owned);
+                std::fs::remove_file(&path).expect("remove the socket file");
+            }
+            // SAFETY: 今の値を読んで同じ値へ戻すだけ（子プロセス）
+            let now = unsafe {
+                let current = libc::umask(0);
+                libc::umask(current);
+                current
+            };
+            assert_eq!(now, umask, "the process umask changed");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// B-541: `seccomp_mode = "strict"` の下でも UDS のリスナーを bind できる（起動は seccomp を掛けてから UDS を
+    /// bind する）。以前の bind は umask(2) を呼び、umask(2) は許可リストに無いので SIGSYS でプロセスごと落ちた。
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn test_bind_unix_listener_under_strict_seccomp() {
+        const CHILD_ENV: &str = "VEIL_B541_SECCOMP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let path =
+                std::env::temp_dir().join(format!("veil-b541-sc-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let config = crate::security::SecurityConfig {
+                enable_seccomp: true,
+                seccomp_mode: crate::security::SeccompMode::Strict,
+                enable_landlock: false,
+                ..crate::security::SecurityConfig::default()
+            };
+            if let Err(e) = crate::security::apply_security_restrictions(&config) {
+                eprintln!("seccomp unavailable ({e}); skipping");
+                return;
+            }
+            let owned = bind_unix_listener(&path, 0o660).expect("bind_unix_listener");
+            drop(owned);
+            unlink_unix_socket(&path);
+            eprintln!("bound a unix listener under the strict seccomp filter");
+            return;
+        }
+        let report = run_in_child(
+            "server::uds_tests::test_bind_unix_listener_under_strict_seccomp",
+            CHILD_ENV,
+        );
+        eprintln!("{report}");
     }
 }

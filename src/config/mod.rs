@@ -1514,8 +1514,9 @@ pub struct ServerConfigSection {
     /// `[server].listen` / `[server].listen_cleartext` に `unix:<path>` を指定した場合の
     /// ソケットファイルパーミッション（8 進数表記の文字列、既定 `"0660"`）。
     ///
-    /// bind の前後で `umask(2)` と `chmod(2)` を用いて適用する（Linux では AF_UNIX
-    /// ソケット fd への `fchmod(2)` がパスのパーミッションへ反映されないため）。
+    /// ソケットファイルは bind で作られた瞬間からこのモードより緩くならず（Linux は bind の前の
+    /// ソケットへの `fchmod(2)`、他の Unix は bind の間だけの `umask(2)`）、bind の後の `chmod(2)` で
+    /// このモードちょうどになる。
     /// 不正な値（8 進数として解釈できない、
     /// または `0` 〜 `0777` の範囲外）は設定エラーとして起動を拒否する。
     ///

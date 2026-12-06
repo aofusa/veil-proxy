@@ -1424,6 +1424,8 @@ Python を呼ぶスレッドはスレッド状態を要求ごとに作らずに�
 
 - **Windows** にはシグナルがありません。SIGHUP による設定の再読み込みと SIGTERM による graceful shutdown は使えません
   （Ctrl-C で止まります）。Windows の `veil::tokio` には TCP・UDP とコンソールの制御イベントがあり、Unix のシグナルはありません（[tokio 互換](#tokio-互換)）。
+- **macOS と BSD** では、`unix:<path>` のリスナーのソケットファイルを作る `bind(2)` 1 回の間だけプロセスの umask を狭めるので、
+  その瞬間にアプリの他のスレッドが作るファイル・ディレクトリは狭いモードになります（Linux では umask を変えません）。
 - C のライブラリは OS のツールチェーン（cc/clang、Windows は MSVC）でビルドします。リンクは [C API](#c-api) を参照してください。
 
 ## テスト
