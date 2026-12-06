@@ -843,7 +843,10 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
-    /// 上限 0 は何も入れず、上限が 10 件未満でも上限を超えない（B-495。以前は `limit / 10 == 0` 件を消して増え続けた）
+    /// 上限 0 は何も入れず、上限が 10 件未満でも上限を超えない（B-495。以前は `limit / 10 == 0` 件を消して増え続けた）。
+    /// `insert_with_config` は Linux・FreeBSD の高速経路にしか無いので、試験も同じ cfg にする（B-530。ほかの OS では
+    /// 単体試験がコンパイルできなかった）。どの OS にもある挿入の経路は `test_get_or_fetch_with_config_small_and_zero_limits`
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     // 理由付き allow: テストコード（一時ファイルの作成に同期 FS を使う。データプレーン非経由）。
     #[allow(clippy::disallowed_methods)]
@@ -871,6 +874,38 @@ mod tests {
         for i in 0..20 {
             let name = format!("f{i}");
             cache.insert_with_config(&dir.path().join(&name), info(&name), Some(&five));
+            assert!(cache.len() <= 5, "len {} exceeds the limit", cache.len());
+        }
+        // 最後に入れたものは残る（古い方から消す）
+        assert!(cache
+            .entries
+            .contains_key(path_key(&dir.path().join("f19"))));
+    }
+
+    /// どの OS にもある挿入の経路（`get_or_fetch_with_config`）でも、上限 0 は何も入れず、上限が 10 件未満でも
+    /// 上限を超えない（B-495。古いエントリを消す `evict_oldest` は `insert_with_config` と同じ）
+    #[test]
+    // 理由付き allow: テストコード（一時ファイルの作成に同期 FS を使う。データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn test_get_or_fetch_with_config_small_and_zero_limits() {
+        let dir = tempdir().unwrap();
+        let cache = OpenFileCache::new();
+        let fetch = |name: &str, limit: usize| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"x").unwrap();
+            futures::executor::block_on(cache.get_or_fetch_with_config(
+                &p,
+                Duration::from_secs(60),
+                limit,
+                None,
+            ))
+            .expect("file info");
+        };
+        fetch("z", 0);
+        assert_eq!(cache.len(), 0, "max_entries = 0 caches nothing");
+
+        for i in 0..20 {
+            fetch(&format!("f{i}"), 5);
             assert!(cache.len() <= 5, "len {} exceeds the limit", cache.len());
         }
         // 最後に入れたものは残る（古い方から消す）

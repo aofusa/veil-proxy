@@ -527,7 +527,8 @@ body = "ok"
 
 // ===================== B-512: サンドボックスの名前空間 =====================
 
-/// 平文のリスナー 1 つに `[security]` の行を足した設定を書く
+/// 平文のリスナー 1 つに `[security]` の行を足した設定を書く（使う試験はどれも Linux だけ）
+#[cfg(target_os = "linux")]
 fn sandbox_config(dir: &std::path::Path, port: u16, security: &str) -> std::path::PathBuf {
     let config = format!(
         r#"

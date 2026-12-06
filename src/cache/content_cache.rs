@@ -680,10 +680,13 @@ mod tests {
         assert_eq!(compress(b"recompressed"), Bytes::from_static(b"c1"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        // 更新時刻が 1 ns でも違えば版が違う: 圧縮し直す
+        // 更新時刻が刻み 1 つでも違えば版が違う: 圧縮し直す（刻みは unix が 1 ns。Windows の `SystemTime` は FILETIME の
+        // 100 ns 刻みで、1 ns を足しても同じ時刻になる。B-530）
+        let tick = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
+        assert_ne!(t + tick, t, "the step must change the modification time");
         let v2 = crate::cache::FileVersion {
             len: 2,
-            modified: Some(t + Duration::from_nanos(1)),
+            modified: Some(t + tick),
         };
         cache.insert_bytes(
             &path,

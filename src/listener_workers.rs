@@ -113,8 +113,12 @@ impl WorkerListenerSource {
         }
     }
 
-    /// ワーカーごとのリスナーの列にする（添字 = ワーカーの番号）
-    fn into_workers(self, workers: usize) -> Vec<WorkerListener> {
+    /// ワーカーごとのリスナーの列にする（添字 = ワーカーの番号）。`workers` は UDS（`cfg(unix)`）だけが使う
+    /// （TCP は bind 済みの列の長さがワーカーの数）
+    fn into_workers(
+        self,
+        #[cfg_attr(not(unix), allow(unused_variables))] workers: usize,
+    ) -> Vec<WorkerListener> {
         match self {
             Self::Tcp(bound) => bound.into_iter().map(WorkerListener::Bound).collect(),
             #[cfg(unix)]

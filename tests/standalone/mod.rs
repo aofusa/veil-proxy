@@ -223,8 +223,15 @@ impl Drop for VeilProcess {
 
 /// `127.0.0.1:port` へ接続する。NetBSD では拒否された接続でも std の `connect_timeout` が `Ok` を
 /// 返してエラーを `SO_ERROR` に残すので（B-91）、`take_error` まで確かめる。
+///
+/// Windows では確かめない（B-532）。std の `connect_timeout` は拒否を誤りで返し（`select` の例外の集合を見る）、
+/// 非ブロッキングの connect の後の `getsockopt(SO_ERROR)` は半分ほどがスケジューラの刻み（約 15 ms）戻らない
+/// （300 本続けて張ると約 2.7 秒かかり、B-497 の試験の 500 ms の上限を超えた）。
 pub fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), timeout)?;
+    if cfg!(windows) {
+        return Ok(s);
+    }
     match s.take_error()? {
         Some(e) => Err(e),
         None => Ok(s),

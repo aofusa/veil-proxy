@@ -156,6 +156,8 @@ fn b497_burst_of_connections_is_accepted_while_busy() {
     let mut burst: Vec<TcpStream> = (0..BURST)
         .map(|_| connect_local(port, Duration::from_secs(5)).unwrap())
         .collect();
+    // 張り終えるまでの時間（応答の時間はこれを含む。張るのが遅い OS では応答の遅れと区別するために出す）
+    let connected = start.elapsed();
     for s in &mut burst {
         s.write_all(REQ).unwrap();
         s.set_nonblocking(true).unwrap();
@@ -190,7 +192,10 @@ fn b497_burst_of_connections_is_accepted_while_busy() {
 
     let answered = done_at.iter().filter(|d| d.is_some()).count();
     let slowest = done_at.iter().flatten().max().copied().unwrap_or_default();
-    eprintln!("b497: {answered}/{BURST} answered, slowest {slowest:?}, busy round {round:?}, limit {limit:?}");
+    eprintln!(
+        "b497: {answered}/{BURST} answered, slowest {slowest:?}, connected in {connected:?}, \
+         busy round {round:?}, limit {limit:?}"
+    );
     assert_eq!(
         answered, BURST,
         "only {answered}/{BURST} burst connections were answered within 30 s"
@@ -198,6 +203,7 @@ fn b497_burst_of_connections_is_accepted_while_busy() {
     assert!(
         slowest < limit,
         "the last of {BURST} new connections was answered after {slowest:?} (limit {limit:?}, \
-         {BURST_LIMIT_ROUNDS} rounds of the busy load); a busy worker accepts too few connections per turn"
+         {BURST_LIMIT_ROUNDS} rounds of the busy load; the client took {connected:?} to connect them); \
+         a busy worker accepts too few connections per turn"
     );
 }
