@@ -890,6 +890,10 @@ pub(super) fn resolve_routes(
                 }
                 upstream_groups.insert(name.clone(), Arc::new(group));
             } else {
+                // B-516: `validate_config` が「サーバーが 1 つ以上ある」「全ての URL が `ProxyTarget::parse` で読める」を
+                // 先に保証し（起動・リロード・`veil -t` とも検査の後にここへ来る）、`UpstreamGroup::new` も同じ解析だけで
+                // 落とすので、検査を通った設定ではここへ来ない。到達したらルートの誤りが「見つからない」になる
+                // ので、検査と構築の条件を変えるときは `b516_validated_upstream_always_builds` も直す
                 match stage {
                     LoadStage::Startup => {
                         warn!("Failed to load upstream '{}': no valid servers", name)
@@ -2898,6 +2902,49 @@ mod f337_ip_filter_tests {
                 !abort.security().ip_filter().is_allowed("11.0.0.1"),
                 "{action}"
             );
+        }
+    }
+}
+
+// B-516: 検査を通った `[upstreams]` は必ずグループになる（`resolve_routes` の「no valid servers」の枝は検査を通った設定では
+// 到達しない）。ルートが「Upstream not found」になる経路が無いことの確認
+#[cfg(test)]
+mod b516_upstream_group_tests {
+    use super::*;
+
+    fn config(servers: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [upstreams.pool]\nservers = {servers}\n\
+             [[route]]\n[route.conditions]\npath = \"/\"\n[route.action]\ntype = \"Proxy\"\nupstream = \"pool\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn b516_validated_upstream_always_builds() {
+        let accepted = [
+            r#"["http://127.0.0.1:1"]"#,
+            r#"["https://backend.example.com:8443", "http://localhost:9000"]"#,
+            r#"[{ url = "http://127.0.0.1:1", weight = 0, use_h2c = true }]"#,
+            r#"["http://127.0.0.1:1", "http://127.0.0.1:2"]"#,
+        ];
+        for servers in accepted {
+            let mut c = config(servers);
+            validate_config(&c).unwrap_or_else(|e| panic!("{servers}: {e}"));
+            let watch = WatchDefaults::from_config(&c);
+            let r = resolve_routes(&mut c, LoadStage::Test, watch)
+                .unwrap_or_else(|e| panic!("{servers}: {e}"));
+            assert!(r.upstream_groups.contains_key("pool"), "{servers}");
+        }
+        // 組み立てられないものは検査が先に断る（グループを作る段まで来ない）
+        for servers in [
+            r#"[]"#,
+            r#"["not a url"]"#,
+            r#"["http://127.0.0.1:1", "ftp://x"]"#,
+        ] {
+            let c = config(servers);
+            assert!(validate_config(&c).is_err(), "{servers}");
         }
     }
 }

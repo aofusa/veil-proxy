@@ -110,6 +110,12 @@
   （`ktls` 597 件・`VEIL_E2E_FEATURES="full,epoll"` 597 件。kTLS 無しの io_uring の 597 件は B-520 の前の版で回した）。CI の `check-guide-configs.py` は Docker を使うので回していない
   （移行の頁の完全な設定 22 個の upstream の名前は静的に照らして誤り 0）。
 
+- 2026-12-06 レビューの指摘（`[upstreams]` に定義があるのにルートが「Upstream '…' not found」になり得るか）: 起きない。
+  `resolve_routes` で `UpstreamGroup::new` が `None` になるのは「サーバーが 0 件」か「`ProxyTarget::parse` で読めない URL
+  だけ」のときで、`validate_config` は同じ条件（サーバー 0 件・読めない URL が 1 つでもあれば）を起動・リロード・`veil -t` の
+  すべてで先に断るため、検査を通った設定では `None` の枝に来ない。動作は変えず、枝に理由のコメントを残し、
+  `b516_validated_upstream_always_builds`（`src/config/loaded.rs`）で「検査を通ればグループになる・通らないものは検査が断る」を固定した。
+
 ## 残り
 
 - NetBSD の chroot の後の解決し直しの起動の停止は Linux でコンパイルされない（`cfg(target_os = "netbsd")`）。VM では確かめていない。
