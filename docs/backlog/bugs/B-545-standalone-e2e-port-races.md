@@ -44,8 +44,9 @@ panic する。署名と保証（TCP・UDP とも空き、同じプロセスで�
 - 同じ作業ツリーで自己完結型 E2E の全体を 4 回回した（[B-522](B-522-static-root-symlink-switch-not-picked-up-on-reload.md) の
   確かめの中。`--features full` と `full,epoll` を 2 回ずつ）: 4 回とも 109 件が通った（単体試験
   `b545_free_port_is_distinct_and_outside_ephemeral_range` を含む）。ポートの取り合いの失敗は出ていない。
-- 16 CPU の検証機での繰り返しは「残り」のとおり。
+- 16 CPU の検証機（WSL2）で、この変更を含む版（dfac614e）の自己完結型 E2E を 20 回（`--features full` と `full,epoll` を 10 回ずつ）
+  繰り返した: 20 回とも 109 件が通り、失敗は 0 件（変更の前は、同じ機械の 16 回の繰り返しで 1 件、約 50 回で 3 件）。
 
 ## 残り
 
-- 16 CPU の検証機での繰り返しの実行（別途）。他の OS では実行していない（Windows・BSD は読み飛ばしの論理を読んだだけ）。
+- 他の OS では実行していない（Windows・BSD は読み飛ばしの論理を読んだだけ）。
