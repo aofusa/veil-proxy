@@ -1299,58 +1299,51 @@ where
             body_timeout_secs: 0,
         };
     }
-    let method = stream
-        .method()
-        .map(|m| m.to_vec())
-        .unwrap_or_else(|| b"GET".to_vec());
-    let path = stream
-        .path()
-        .map(|p| p.to_vec())
-        .unwrap_or_else(|| b"/".to_vec());
-    let authority = stream
+    // F-337: method・path・authority・ヘッダはストリームから借りる（`conn` は借用のままなので関数の間ずっと借りられる。
+    // 以前は要求ごとに `to_vec` 3 つと、ヘッダの `Bytes` の組の `Vec`・参照の組の `Vec` を作っていた）
+    let method: &[u8] = stream.method().unwrap_or(b"GET");
+    let path: &[u8] = stream.path().unwrap_or(b"/");
+    let authority: &[u8] = stream
         .authority()
-        .map(|a| a.to_vec())
         .or_else(|| {
             stream
                 .request_headers
                 .iter()
                 .find(|h| h.name.eq_ignore_ascii_case(b"host"))
-                .map(|h| h.value.to_vec())
+                .map(|h| &h.value[..])
         })
-        .unwrap_or_default();
-
-    // `Bytes` の参照カウント clone のみ（デコーダのアリーナ由来なのでコピーなし、R2/F-165）。
-    let h2_headers_store: Vec<(Bytes, Bytes)> = stream
-        .request_headers
-        .iter()
-        .map(|h| (h.name.clone(), h.value.clone()))
-        .collect();
-    let headers_raw: Vec<(&[u8], &[u8])> = h2_headers_store
-        .iter()
-        .map(|(k, v)| (k.as_ref(), v.as_ref()))
-        .collect();
+        .unwrap_or(b"");
 
     let query_start = path.iter().position(|&b| b == b'?');
     let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
-    let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(&path[..]);
+    let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
 
     // 設定は 1 回だけ読む（経路の解決にも渡す）
     let config = CURRENT_CONFIG.load();
     // B-483: 管理 API の要求（本文付きの `POST /__admin/reload` 等）は溜める経路へ回し、`h2_dispatch` が応える
     // （ストリーミングの経路は管理 API を見ずに上流へ送る）
     #[cfg(feature = "admin")]
-    if crate::proxy::is_admin_request(&config.admin_config, &method, &path) {
+    if crate::proxy::is_admin_request(&config.admin_config, method, path) {
         return H2StreamPlan::BUFFERED;
     }
-    let backend_result = crate::l7::resolve_route_in(
-        &config,
-        &authority,
-        path_wo_query,
-        &method,
-        &headers_raw,
-        raw_query,
-        &client_socket_addr,
-        false,
+    // 下見はここだけ疑似ヘッダも経路の解決に渡す（以前のまま。`h2_dispatch`・`h2_serve_streaming` は除く）
+    let backend_result = crate::l7::with_route_headers(
+        stream
+            .request_headers
+            .iter()
+            .map(|h| (&h.name[..], &h.value[..])),
+        |headers_raw| {
+            crate::l7::resolve_route_in(
+                &config,
+                authority,
+                path_wo_query,
+                method,
+                headers_raw,
+                raw_query,
+                &client_socket_addr,
+                false,
+            )
+        },
     );
     drop(config);
 
@@ -1372,7 +1365,7 @@ where
         // Wasm のあるルートはバッファ経路へ回し、そこで検査・Wasm を通す（Proxy の分岐と同じ）
         if !entry.streaming_request
             || modules.as_ref().is_some_and(|m| !m.is_empty())
-            || check_security(sec, client_ip, &method, header_size, 0, true)
+            || check_security(sec, client_ip, method, header_size, 0, true)
                 != SecurityCheckResult::Allowed
         {
             return buffered;
@@ -1392,17 +1385,18 @@ where
             }
             // キャッシュのあるルートのキャッシュ対象の要求は、キャッシュを引くバッファ経路へ回す（HEADERS に
             // END_STREAM を付けない GET もキャッシュを使う。F-257）
-            if cache.enabled && cache.is_cacheable_method(&method) {
+            if cache.enabled && cache.is_cacheable_method(method) {
                 return buffered;
             }
-            (ug.clone(), sec.clone(), buf.clone())
+            // F-321・F-337: ルートの値は借りる（`route` は関数の終わりまで生きている。共有の `Arc` を複製しない）
+            (ug, sec, buf)
         }
         _ => return buffered,
     };
 
-    let is_grpc = h2_headers_store.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case(b"content-type")
-            && value
+    let is_grpc = stream.request_headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case(b"content-type")
+            && h.value
                 .get(..16)
                 .map(|p| p.eq_ignore_ascii_case(b"application/grpc"))
                 .unwrap_or(false)
@@ -1411,7 +1405,7 @@ where
     if buffering.mode == crate::buffering::BufferingMode::Full && !is_grpc {
         return buffered;
     }
-    if check_security(&security, client_ip, &method, header_size, 0, true)
+    if check_security(security, client_ip, method, header_size, 0, true)
         != SecurityCheckResult::Allowed
     {
         return buffered;
@@ -1858,7 +1852,6 @@ fn h2_route_request(
     method: &[u8],
     path: &[u8],
     client_ip: &str,
-    headers_raw: &[(&[u8], &[u8])],
 ) -> H2Routed {
     let prom = &config.prometheus_config;
     if prom.enabled && path == prom.path.as_bytes() && method == b"GET" {
@@ -1866,41 +1859,57 @@ fn h2_route_request(
             allowed: prom.is_ip_allowed(client_ip),
         };
     }
-    #[cfg(feature = "admin")]
-    if config.admin_config.enabled {
-        if let Some((status, headers, body)) =
-            h2_admin_response(config, method, path, client_ip, headers_raw)
-        {
-            return H2Routed::Admin(status, headers, body);
+    // 非疑似ヘッダーのみ（管理 API の認証・経路の解決）。F-337: 要求ごとに `Vec` へ集めず、この同期関数のフレームの
+    // 配列に並べる（`h2_dispatch` のフューチャの状態に入れない）
+    crate::l7::with_route_headers(h2_regular_headers(&ctx.headers), |headers_raw| {
+        #[cfg(feature = "admin")]
+        if config.admin_config.enabled {
+            if let Some((status, headers, body)) =
+                h2_admin_response(config, method, path, client_ip, headers_raw)
+            {
+                return H2Routed::Admin(status, headers, body);
+            }
         }
-    }
 
-    let query_start = path.iter().position(|&b| b == b'?');
-    let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
-    let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
-    let route = crate::l7::resolve_route_in(
-        config,
-        &ctx.authority,
-        path_wo_query,
-        method,
-        headers_raw,
-        raw_query,
-        &ctx.client_socket_addr,
-        true,
-    );
-    #[cfg(feature = "wasm")]
-    let wasm_engine = match &route {
-        Some(r) if r.backend.modules_arc().is_some_and(|m| !m.is_empty()) => config
-            .wasm_filter_engine
-            .as_ref()
-            .map(crate::wasm::worker_engine),
-        _ => None,
-    };
-    H2Routed::Route {
-        route,
+        let query_start = path.iter().position(|&b| b == b'?');
+        let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
+        let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
+        let route = crate::l7::resolve_route_in(
+            config,
+            &ctx.authority,
+            path_wo_query,
+            method,
+            headers_raw,
+            raw_query,
+            &ctx.client_socket_addr,
+            true,
+        );
         #[cfg(feature = "wasm")]
-        wasm_engine,
-    }
+        let wasm_engine = match &route {
+            Some(r) if r.backend.modules_arc().is_some_and(|m| !m.is_empty()) => config
+                .wasm_filter_engine
+                .as_ref()
+                .map(crate::wasm::worker_engine),
+            _ => None,
+        };
+        H2Routed::Route {
+            route,
+            #[cfg(feature = "wasm")]
+            wasm_engine,
+        }
+    })
+}
+
+/// 経路の解決に渡すヘッダ（疑似ヘッダを除く。名前・値の組。F-337）
+#[cfg(feature = "http2")]
+#[inline]
+fn h2_regular_headers<'a>(
+    headers: &'a [crate::http2::hpack::HeaderField],
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+    headers
+        .iter()
+        .filter(|h| !h.name.starts_with(b":"))
+        .map(|h| (&h.name[..], &h.value[..]))
 }
 
 /// バッファ経路のルーティング + ディスパッチ。戻り値 `(status, resp_size)`。
@@ -1924,19 +1933,11 @@ pub(super) async fn h2_dispatch(
         return h2_emit_full(resp_tx, notify, 301, headers, Bytes::new()).await;
     }
 
-    // 非疑似ヘッダーのみ（ルーティング・転送用）。
-    let headers_raw: Vec<(&[u8], &[u8])> = ctx
-        .headers
-        .iter()
-        .filter(|h| !h.name.starts_with(b":"))
-        .map(|h| (h.name.as_ref(), h.value.as_ref()))
-        .collect();
-
     // 設定は要求の入口で 1 回だけ読み、経路の解決の後で手放す（読むたびに費用がかかる）。Guard はこの関数の中で
     // 区切って `.await` をまたいで持たない（arc_swap のスレッドの速いスロットを埋める。B-501）
     let routed = {
         let config = CURRENT_CONFIG.load();
-        h2_route_request(&config, ctx, method, path, client_ip, &headers_raw)
+        h2_route_request(&config, ctx, method, path, client_ip)
     };
     #[cfg(feature = "wasm")]
     let wasm_engine;
@@ -5085,27 +5086,25 @@ pub(super) async fn h2_serve_streaming(
     let path = &ctx.path[..];
     let client_ip: &str = &ctx.client_ip;
 
-    let headers_raw: Vec<(&[u8], &[u8])> = ctx
-        .headers
-        .iter()
-        .filter(|h| !h.name.starts_with(b":"))
-        .map(|h| (h.name.as_ref(), h.value.as_ref()))
-        .collect();
-
     let query_start = path.iter().position(|&b| b == b'?');
     let raw_query: &[u8] = query_start.map(|i| &path[i + 1..]).unwrap_or(b"");
     let path_wo_query = query_start.map(|i| &path[..i]).unwrap_or(path);
     let authority = &ctx.authority[..];
 
-    let backend_result = crate::l7::resolve_route(
-        authority,
-        path_wo_query,
-        method,
-        &headers_raw,
-        raw_query,
-        &ctx.client_socket_addr,
-        true,
-    );
+    // 経路の解決用のヘッダ（非疑似ヘッダー）は要求ごとに `Vec` へ集めず、配列に並べる（`.await` をまたがないので
+    // フューチャの状態に入らない。F-337）
+    let backend_result =
+        crate::l7::with_route_headers(h2_regular_headers(&ctx.headers), |headers_raw| {
+            crate::l7::resolve_route(
+                authority,
+                path_wo_query,
+                method,
+                headers_raw,
+                raw_query,
+                &ctx.client_socket_addr,
+                true,
+            )
+        });
 
     // 適格判定が外れる（config 再読込レース等）場合は req をドレインして 502。
     let Some(route) = backend_result else {

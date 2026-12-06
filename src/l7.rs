@@ -316,6 +316,42 @@ pub(crate) fn request_header_limit_message(status: u16) -> &'static [u8] {
     }
 }
 
+/// 経路の解決に渡すヘッダ（名前・値の組）を、16 個まではスタックの配列に並べて `f` へ渡す（超えたときだけ `Vec` を
+/// 確保する。HTTP/1.1 の `raw_buf` と同じ大きさ。F-202）。並びは `headers` の順のまま。
+///
+/// F-337: HTTP/2・HTTP/3・拡張 CONNECT は要求ごとに `Vec` へ集めていた。配列は呼んだ区画のフレームに置かれるので、
+/// `.await` を含まない区画から呼ぶ（`async fn` の中でも `.await` をまたがなければフューチャの状態に入らない）。
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[inline]
+pub(crate) fn with_route_headers<'a, R>(
+    headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    f: impl FnOnce(&[(&'a [u8], &'a [u8])]) -> R,
+) -> R {
+    const N: usize = 16;
+    let mut it = headers.into_iter();
+    let mut buf: [(&'a [u8], &'a [u8]); N] = [(&[], &[]); N];
+    let mut n = 0;
+    while n < N {
+        match it.next() {
+            Some(h) => {
+                buf[n] = h;
+                n += 1;
+            }
+            None => return f(&buf[..n]),
+        }
+    }
+    match it.next() {
+        None => f(&buf),
+        Some(h) => {
+            let mut spill = Vec::with_capacity(N + 1 + it.size_hint().0);
+            spill.extend_from_slice(&buf);
+            spill.push(h);
+            spill.extend(it);
+            f(&spill)
+        }
+    }
+}
+
 /// 応答を送れない状態の見張り（HTTP/2・HTTP/3 のストリーム。B-487）。
 ///
 /// 応答の続き（本文・見出し・終端）をフロー制御（HTTP/3 は輻輳制御も）で送れない間だけ、接続の見回り（1 秒ごと。
@@ -419,6 +455,46 @@ mod tests {
             assert!(!d.stalled_tick(false));
         }
         assert!(d.stalled_tick(false));
+    }
+
+    /// F-337: 16 個まではスタックの配列、超えたら `Vec`。どちらでも並びと中身は元のまま
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn route_headers_keep_order_with_and_without_spill() {
+        for count in [0usize, 1, 15, 16, 17, 40] {
+            let names: Vec<String> = (0..count).map(|i| format!("x-h{i}")).collect();
+            let values: Vec<String> = (0..count).map(|i| format!("v{i}")).collect();
+            let pairs = || {
+                names
+                    .iter()
+                    .zip(&values)
+                    .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+            };
+            let got: Vec<(Vec<u8>, Vec<u8>)> = with_route_headers(pairs(), |h| {
+                h.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
+            });
+            let want: Vec<(Vec<u8>, Vec<u8>)> =
+                pairs().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+            assert_eq!(got, want, "{count}");
+        }
+        // 長さの分からない反復子（疑似ヘッダを除く `filter`）でも同じ
+        let all: Vec<(&[u8], &[u8])> = (0..40)
+            .map(|i| {
+                if i % 3 == 0 {
+                    (&b":p"[..], &b"x"[..])
+                } else {
+                    (&b"n"[..], &b"v"[..])
+                }
+            })
+            .collect();
+        let n = with_route_headers(
+            all.iter().copied().filter(|(n, _)| !n.starts_with(b":")),
+            |h| {
+                assert!(h.iter().all(|(n, v)| *n == b"n" && *v == b"v"));
+                h.len()
+            },
+        );
+        assert_eq!(n, 26);
     }
 
     /// F-337: IP 制限（許可だけ・拒否だけ・両方・無し）。一覧の無いルートは IpFilter を作らない
