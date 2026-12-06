@@ -124,6 +124,9 @@ io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操
 - レートリミットはプロセス共有のアトミック表で `(ルート, IP)` ごとに数える（thread_local に戻さない。B-31）。
 - HTTP/3 のサーバ接続 ID はクライアントの元 DCID から HMAC で決定的に導出する（乱数にすると Initial の再送・
   複数パケットの ClientHello が届くたびに別接続を `accept` する。B-94）。
+- HTTP/3 の TLS のセッションの時刻は戻らない壁時計（`h3_session_clock`。進み方は壁時計のまま、戻った分だけ止まる。
+  `Instant` の経過で数えない）から取る（AWS-LC は発行の秒が今より先のチケットを捨てるので、壁時計が戻るホスト
+  〈NTP の step・VM の時刻同期・WSL2〉で再開と 0-RTT が落ちていた。B-526）。
 - BSD は上限を超える `SO_RCVBUF`/`SO_SNDBUF` を `ENOBUFS` で拒否して既定値のまま残す（Linux は黙って切り詰める）。
   失敗を無視せず通る最大値まで下げる（B-95）。負荷ツール側のソケットも同じ（取りこぼしがサーバの PTO として計測に乗る）。
 - 同じタスク内で複数の I/O Future を同時に待つとき `futures::join!` を使わない。片方の起床で全員を poll するため
@@ -287,7 +290,7 @@ io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操
 ### プロトコル準拠・サンドボックス
 
 - HTTP/3 のリクエストは `h3_check_field_section` で RFC 9114 §4.3.1 を検査する（quiche の h3 層は検査しない。B-100）。
-  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ）は `third_party/quiche/README.veil.md`。
+  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計）は `third_party/quiche/README.veil.md`。
 - 不正なプリフェースや拒否する接続は、未読データを残して close しない（RST になり相手は GOAWAY を読めない）。
   送信側を閉じて上限付きで読み捨ててから閉じる（B-102）。
 - 平文のリスナーの判別は、要求行の形（メソッドのトークン SP 要求先 SP `HTTP/1.`）に見えている分が合うものだけを HTTP/1.1 とし、

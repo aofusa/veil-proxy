@@ -129,6 +129,22 @@ pub static QUICHE_EX_DATA_INDEX: LazyLock<c_int> = LazyLock::new(|| unsafe {
 
 pub struct Context(*mut SSL_CTX);
 
+// veil: セッションの時計（`Context::set_session_clock` で登録した関数。README.veil.md の 11、B-526）。
+// TLS ライブラリのコールバックは文脈のポインタを受け取らない（AWS-LC は `ssl` に NULL を渡す）ので、
+// プロセスで 1 つにする。最初に登録した関数が残り、後の登録は無視する（全部の `SSL_CTX` が同じ関数を使う）
+static SESSION_CLOCK: std::sync::OnceLock<fn() -> std::time::Duration> =
+    std::sync::OnceLock::new();
+
+// veil: `SSL_CTX_set_current_time_cb` に渡すコールバック。登録した関数の値（UNIX エポックからの時間）を書く
+unsafe extern "C" fn session_clock_cb(
+    _ssl: *const SSL, out_clock: *mut libc::timeval,
+) {
+    // `set_session_clock` が関数を入れてからコールバックを入れるので、ここでは必ずある
+    let now = SESSION_CLOCK.get().map(|clock| clock()).unwrap_or_default();
+    (*out_clock).tv_sec = now.as_secs() as _;
+    (*out_clock).tv_usec = now.subsec_micros() as _;
+}
+
 impl Context {
     // Note: some vendor-specific methods are implemented by each vendor's
     // submodule (openssl-quictls / boringssl).
@@ -339,6 +355,20 @@ impl Context {
         map_result(unsafe {
             SSL_CTX_set_num_tickets(self.as_mut_ptr(), num_tickets)
         })
+    }
+
+    // veil: README.veil.md の 11（B-526）。セッションの時刻（発行・有効期限・チケットの年齢）を `clock` から取る。
+    // BoringSSL・AWS-LC は既定で壁時計（gettimeofday の秒）を使い、今の秒より後の秒に発行したチケットを「未来の
+    // チケット」として捨てる（`ssl_session_is_time_valid`）。壁時計が戻ると、戻る前の約 1 秒に出したチケットで
+    // 再開も 0-RTT もできない。`clock` は `SESSION_CLOCK` に入れ、プロセスで最初に登録した関数を全部の `SSL_CTX` が使う
+    pub fn set_session_clock(&mut self, clock: fn() -> std::time::Duration) {
+        let _ = SESSION_CLOCK.set(clock);
+        unsafe {
+            SSL_CTX_set_current_time_cb(
+                self.as_mut_ptr(),
+                Some(session_clock_cb),
+            )
+        }
     }
 
     // veil: README.veil.md の 9（F-314）

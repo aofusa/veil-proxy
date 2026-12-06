@@ -325,6 +325,11 @@ veil_ffi! {
     pub(super) fn SSL_CTX_set_num_tickets(
         ctx: *mut SSL_CTX, num_tickets: usize,
     ) -> c_int;
+    // veil: セッションの時計（`Context::set_session_clock`。README.veil.md の 11、B-526）。BoringSSL・AWS-LC の両方にある
+    pub(super) fn SSL_CTX_set_current_time_cb(
+        ctx: *mut SSL_CTX,
+        cb: Option<unsafe extern "C" fn(ssl: *const SSL, out_clock: *mut libc::timeval)>,
+    );
     // veil: TLS 1.3 の暗号の一覧（`Context::set_tls13_ciphersuites`）。AWS-LC だけにある（BoringSSL には無い）
     #[cfg(feature = "aws-lc-sys")]
     pub(super) fn SSL_CTX_set_ciphersuites(

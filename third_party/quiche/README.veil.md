@@ -175,9 +175,29 @@ h2load-h3（`Respond`、`-c 16 -m 64`、30 秒・約 580 万要求）でサー�
   戻す）ので、範囲の数は上限で抑えられる。`RangeSet` の容量は無制限にする（古い範囲を捨てると、片付けたストリームを作り直せてしまう）。
 - 作り直しの拒否と `is_collected` の結果は upstream と同じ。`grep -n 'veil:' src/stream/mod.rs src/ranges.rs`。
 
+### 11. `src/tls/boringssl.rs`・`src/tls/mod.rs`・`src/lib.rs`: セッションの時計（`Config::set_session_clock`、B-526、0.24.9-veil.5）
+
+BoringSSL・AWS-LC はセッションの時刻（`session->time`）を壁時計（`gettimeofday`）の秒で記録し、今の秒がチケットの発行の秒より
+前だと、そのチケットを捨てる（`ssl_session_is_time_valid` の "Reject tickets from the future"）。壁時計が戻ると（NTP の step・VM の
+時刻同期。WSL2 は約 32 秒ごとに約 1 秒戻る）、戻る直前に出したチケットでは再開できず、完全なハンドシェイクになり 0-RTT も断る。
+TCP の経路の rustls は差を飽和の引き算で計算するので影響を受けない。
+
+- `src/tls/boringssl.rs`: `SSL_CTX_set_current_time_cb` の宣言（`veil_ffi!` の中。BoringSSL・AWS-LC の両方にある）。
+- `src/tls/mod.rs`: `Context::set_session_clock(fn() -> Duration)`。コールバックは文脈のポインタを受け取らない（AWS-LC は `ssl` に
+  NULL を渡す）ので、関数はプロセスで 1 つの `OnceLock`（`SESSION_CLOCK`）に入れ、最初に登録した関数を全部の `SSL_CTX` が使う。
+  コールバック（`session_clock_cb`）はその値を `timeval` に書く。
+- `src/lib.rs`: `Config::set_session_clock`（`tls_ctx` へ渡すだけ）。
+- 時計の関数は呼び出し側が渡す（UNIX エポックからの時間で、戻らないこと）。veil は戻らない壁時計を渡す
+  （`http3_server::h3_session_clock`。今の壁時計と、これまでに返した最大値の大きい方。進み方は壁時計のまま）。
+- TLS ライブラリの中でこの時計を読むのは、セッションの作成・付け替え・有効の判定・キャッシュの期限、TLS 1.3 のチケットの年齢、
+  クライアントの pre_shared_key の年齢、TLS 1.2 のサーバの乱数の時刻、DTLS のタイマー、チケットの暗号鍵の自動の作り直し
+  （`ssl_ctx_rotate_ticket_encryption_key`。veil は自分の鍵を入れるので作り直しは起きない）だけで、X.509 の検証には使わない
+  （Cargo.lock が固定する aws-lc-sys 0.45.0 と、0.46.0 のソースで確かめた。どちらも同じ）。
+  `grep -n 'veil:' src/tls/boringssl.rs src/tls/mod.rs`。
+
 ## 追従手順
 
-quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜10 を再適用する
+quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜11 を再適用する
 （`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -n 'veil:' src/lib.rs`
 で該当箇所が見つかる）。
 upstream がこの挙動を既定にした場合は vendoring を撤去し `[patch.crates-io]` を消す。
@@ -195,7 +215,7 @@ path 依存になると cargo が lint を抑制しなくなるため veil の�
 
 veil を crates.io に出すため、`[patch.crates-io]` で差し替えるのをやめ、別のパッケージとして公開する。
 
-- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10）。
+- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11）。
   既定の feature を空にした（`boringssl-vendored` は取り込んでいない `deps/boringssl` を要るため）。
   `[lints]` で veil の clippy（`-D warnings`）の対象から外す。
 - `rustfmt.toml`: `disable_all_formatting = true`（path 依存になり、veil の `cargo fmt` の対象に入ったため）。

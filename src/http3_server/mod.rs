@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::FromRawFd;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -476,10 +476,72 @@ fn configure_quic_tls(
     quic_config
         .set_session_tickets(tls.session_tickets)
         .map_err(|e| io::Error::other(format!("HTTP/3 session tickets: {e}")))?;
+    // B-526: セッションの時刻を戻らない時計から取る（壁時計が戻っても、戻る前に出したチケットで再開できる）
+    quic_config.set_session_clock(h3_session_clock);
     if tls.session_tickets > 0 {
         apply_h3_ticket_key(quic_config, Instant::now())?;
     }
     Ok(())
+}
+
+/// HTTP/3 の TLS のセッションの時計（B-526）: 戻らない壁時計（UNIX エポックからの時間）。quiche の
+/// `Config::set_session_clock` で TLS ライブラリに渡す。
+///
+/// AWS-LC・BoringSSL は既定でセッションの時刻を壁時計の秒で記録し、今の秒より後の秒に発行したチケットを「未来の
+/// チケット」として捨てる。壁時計が戻るホスト（NTP の step・VM の時刻同期。WSL2 は約 32 秒ごとに約 1 秒戻る）では、
+/// 戻る直前に出したチケットで再開も 0-RTT もできなかった（完全なハンドシェイクになる）。
+///
+/// 今の壁時計と、これまでに返した一番大きい値（プロセス共有）の大きい方を返す。壁時計が戻ると、追い付くまで同じ値を
+/// 返し続ける（戻った分だけ止まる）。
+///
+/// 進み方は壁時計のままにする（`Instant` を使わない）。サーバが数えるチケットの年齢は 0-RTT の検査でクライアントの
+/// 数えた年齢と比べられ（差が 60 秒を超えると 0-RTT を断る）、単調な時計（`Instant`）の経過で数えると、時計の進み方を
+/// step で直しているホスト（進み方そのものがずれている）とサスペンドの後で、年齢が実際の時間からずれていく。
+fn h3_session_clock() -> Duration {
+    // TLS ライブラリのコールバック（extern "C"）から呼ばれるので、panic せず、ロックもアロケーションもしない
+    static LAST_MICROS: AtomicU64 = AtomicU64::new(0);
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let micros = u64::try_from(wall.as_micros()).unwrap_or(u64::MAX);
+    let now = Duration::from_micros(never_backwards(&LAST_MICROS, micros));
+    // 試験のずらしは共有の最大値へ入れない（ほかのスレッドの時計を動かさない）
+    #[cfg(test)]
+    let now = h3_session_clock_test::apply(now);
+    now
+}
+
+/// `now` と、これまでに `last` を通った一番大きい値の大きい方を返し、`last` に最大値を残す。どのスレッドから見ても、
+/// ほかの呼び出しが返った後に始まった呼び出しは、それより小さい値を返さない
+fn never_backwards(last: &AtomicU64, now: u64) -> u64 {
+    last.fetch_max(now, Ordering::AcqRel).max(now)
+}
+
+/// 試験だけ: `h3_session_clock` をスレッドごとにずらす（B-526）。接続を自分のスレッドで動かす試験が時計の戻りを
+/// 真似るため。ほかのスレッドの試験には効かない
+#[cfg(test)]
+mod h3_session_clock_test {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        /// このスレッドの `h3_session_clock` に足すミリ秒（負は戻す）
+        static OFFSET_MS: Cell<i64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn set_offset_ms(ms: i64) {
+        OFFSET_MS.with(|o| o.set(ms));
+    }
+
+    pub(super) fn apply(now: Duration) -> Duration {
+        let ms = OFFSET_MS.with(Cell::get);
+        let step = Duration::from_millis(ms.unsigned_abs());
+        if ms < 0 {
+            now.saturating_sub(step)
+        } else {
+            now + step
+        }
+    }
 }
 
 /// HTTP/3 のセッションチケットの鍵を作り直す間隔（TCP の rustls のチケット発行器と同じ 6 時間。F-314）。
@@ -3645,6 +3707,191 @@ mod tests {
         );
         let _ = h.init_h3();
         assert!(h.h3_conn.is_none());
+    }
+
+    /// B-526: `never_backwards` はこれまでの最大値より小さい値を返さず、大きい値が来たらそれに進む。
+    #[test]
+    fn test_b526_never_backwards_holds_the_largest_value() {
+        let last = AtomicU64::new(0);
+        let got: Vec<u64> = [100, 105, 103, 104, 106, 106, 1]
+            .into_iter()
+            .map(|now| never_backwards(&last, now))
+            .collect();
+        assert_eq!(got, [100, 105, 105, 105, 106, 106, 106]);
+    }
+
+    /// B-526: HTTP/3 のセッションの時計は戻らず、UNIX エポックからの時間として壁時計に近い。
+    /// 呼ぶ前に読んだ壁時計以上であることは確かめない（2 回読む間に壁時計が戻り得る）。
+    #[test]
+    fn test_b526_h3_session_clock_never_goes_backwards() {
+        let mut prev = h3_session_clock();
+        for _ in 0..10_000 {
+            let now = h3_session_clock();
+            assert!(
+                now >= prev,
+                "the session clock went backwards: {prev:?} -> {now:?}"
+            );
+            prev = now;
+        }
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let diff = prev.abs_diff(wall);
+        assert!(
+            diff < Duration::from_secs(5),
+            "the session clock is {diff:?} away from the wall clock"
+        );
+    }
+
+    /// B-526: TLS ライブラリはセッションの時刻を veil の時計（`h3_session_clock`）から読む。
+    ///
+    /// サーバの時計を 1 時間戻すと、その前に出したチケットは「未来のチケット」として捨てられ（再開しない）、戻した後に
+    /// 出したチケットは時計を元に戻しても使える（再開する）。ずらすのはこのスレッドの `h3_session_clock` だけなので、
+    /// `configure_quic_tls` が `set_session_clock` を呼ばなくなると、TLS ライブラリは本当の壁時計を読み、
+    /// 2 本目が再開してこの試験は落ちる。
+    #[test]
+    fn test_b526_session_tickets_use_the_h3_session_clock() {
+        /// 試験が途中で落ちても、このスレッドの時計のずらしを戻す
+        struct ResetClockOffset;
+        impl Drop for ResetClockOffset {
+            fn drop(&mut self) {
+                h3_session_clock_test::set_offset_ms(0);
+            }
+        }
+        let _reset = ResetClockOffset;
+
+        /// サーバの側の quiche（受信・送信）を動かす間だけ、このスレッドの時計を `offset_ms` ずらす。
+        ///
+        /// クライアントも同じスレッドで同じ時計（`h3_session_clock`）を読むので、ずらしをクライアントの処理にまで
+        /// 掛けると、クライアントは自分のチケットを「未来のチケット」と見て出さなくなり、サーバが時計を無視しても
+        /// 2 本目が再開しない（試験が何も確かめなくなる）。クライアントの処理はずらさない時計で動かす。
+        fn on_server_clock<R>(offset_ms: i64, f: impl FnOnce() -> R) -> R {
+            h3_session_clock_test::set_offset_ms(offset_ms);
+            let r = f();
+            h3_session_clock_test::set_offset_ms(0);
+            r
+        }
+
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut server_cfg = new_quic_config_with_certs(
+            ck.cert.pem().as_bytes(),
+            ck.signing_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .expect("server config");
+        server_cfg
+            .set_application_protos(h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.set_initial_max_data(1 << 20);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1 << 16);
+        server_cfg.set_initial_max_stream_data_uni(1 << 16);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+        // 本番と同じ経路で、チケットの数・セッションの時計・共有のチケットの鍵を入れる
+        configure_quic_tls(&mut server_cfg, &crate::config::H3TlsSettings::default())
+            .expect("configure_quic_tls");
+        let quic_config = Rc::new(RefCell::new(server_cfg));
+        let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let mut conns: ConnMapInner = HashMap::with_hasher(conn_map_hasher());
+        let notify = crate::http3_stream::H3Notify::new();
+        let spawner = crate::http3_stream::backend_task_spawner();
+        let wake_queue: crate::http3_stream::WakeQueue = Default::default();
+        let mut dirty = VecDeque::new();
+        let cid_key = hmac::Key::new(hmac::HMAC_SHA256, &[42u8; 32]);
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg
+            .set_application_protos(h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg.set_initial_max_data(1 << 20);
+        client_cfg.set_initial_max_stream_data_bidi_local(1 << 16);
+        client_cfg.set_initial_max_stream_data_uni(1 << 16);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+        // クライアントも戻らない時計で数える（本当の壁時計を読むと、2 本目と 3 本目の間に壁時計が戻ったとき、
+        // クライアントが 2 本目のチケットを捨てて 3 本目が再開しない）
+        client_cfg.set_session_clock(h3_session_clock);
+        let mut buf = vec![0u8; 1500];
+
+        // 新しいクライアントの接続（`session` があれば出す）でハンドシェイクを終え、
+        // （サーバが再開したか, クライアントが受け取ったセッション）を返す。サーバの時計は `server_offset_ms` ずらす
+        let mut handshake =
+            |n: u8, session: Option<&[u8]>, server_offset_ms: i64| -> (bool, Vec<u8>) {
+                let addr = SocketAddr::from(([127, 0, 0, 1], 40050 + u16::from(n)));
+                let mut client = quiche::connect(
+                    Some("localhost"),
+                    &ConnectionId::from_ref(&[n; 16]),
+                    addr,
+                    server_addr,
+                    &mut client_cfg,
+                )
+                .unwrap();
+                if let Some(session) = session {
+                    client.set_session(session).expect("set session");
+                }
+                let info = quiche::RecvInfo {
+                    from: server_addr,
+                    to: addr,
+                };
+                for _ in 0..10 {
+                    while let Ok((len, _)) = client.send(&mut buf) {
+                        on_server_clock(server_offset_ms, || {
+                            process_datagram_segments(
+                                &mut conns,
+                                &mut buf[..len],
+                                addr,
+                                None,
+                                &cid_key,
+                                &quic_config,
+                                server_addr,
+                                &notify,
+                                &spawner,
+                                &wake_queue,
+                                &mut dirty,
+                                Instant::now(),
+                            )
+                        })
+                        .unwrap();
+                    }
+                    for h in conns.values_mut().filter(|h| h.peer_addr == addr) {
+                        while let Ok((len, _)) =
+                            on_server_clock(server_offset_ms, || h.conn.send(&mut buf))
+                        {
+                            let _ = client.recv(&mut buf[..len], info);
+                        }
+                    }
+                }
+                assert!(client.is_established(), "connection {n}: no handshake");
+                let h = conns
+                    .values()
+                    .find(|h| h.peer_addr == addr)
+                    .expect("server connection");
+                assert!(h.conn.is_established(), "connection {n}: server side");
+                assert_eq!(client.is_resumed(), h.conn.is_resumed(), "connection {n}");
+                let session = client.session().expect("session ticket").to_vec();
+                (h.conn.is_resumed(), session)
+            };
+
+        // 1 本目: 完全なハンドシェイクでチケットを受け取る（発行の秒 = 今の秒）
+        let (resumed, first) = handshake(1, None, 0);
+        assert!(!resumed);
+
+        // 2 本目: サーバの時計を 1 時間戻してから 1 本目のチケットを出す。スレッドがどれだけ待たされても、
+        // 1 本目のチケットの発行の秒はサーバの「今」より後になる
+        let (resumed, second) = handshake(2, Some(&first), -3_600_000);
+        assert!(
+            !resumed,
+            "a ticket issued after the session clock's \"now\" must be discarded \
+             (does the TLS library read h3_session_clock?)"
+        );
+
+        // 3 本目: サーバの時計を元に戻し、2 本目で（戻した時計で、1 時間前の時刻で）出したチケットを出す。
+        // 発行の秒は今より前で、TLS 1.3 のセッションの有効期限（2 日）の中なので再開する
+        let (resumed, _) = handshake(3, Some(&second), 0);
+        assert!(
+            resumed,
+            "a ticket issued in the past must resume the session"
+        );
     }
 
     /// B-368: 即時に応答したストリーム（`:protocol` の無い CONNECT への 405）に後から本文が届いても溜めない。

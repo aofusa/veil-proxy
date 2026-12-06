@@ -824,6 +824,20 @@ impl Config {
         self.tls_ctx.set_session_tickets(num_tickets)
     }
 
+    /// veil: takes the TLS session times (ticket issue time, lifetime and
+    /// age) from `clock` instead of the wall clock. With the wall clock, a
+    /// step backwards makes the TLS library discard the tickets issued in
+    /// the second before the step (no resumption, no 0-RTT).
+    ///
+    /// `clock` returns the time since the UNIX epoch, as the TLS library
+    /// expects, and must never go backwards. The TLS library calls it
+    /// without any context, so all `Config`s of the process share the
+    /// first function registered: a later call with another function makes
+    /// its `Config` use the session clock, but still the first function.
+    pub fn set_session_clock(&mut self, clock: fn() -> Duration) {
+        self.tls_ctx.set_session_clock(clock)
+    }
+
     /// veil: restricts the TLS 1.3 cipher suites to `list` (names such as
     /// `TLS_AES_256_GCM_SHA384`, separated by `:`).
     ///
