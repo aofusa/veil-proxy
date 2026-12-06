@@ -759,7 +759,8 @@ veil のランタイム（current-thread または multi-thread）を起動し�
 
 tokio 自身のテスト（tokio 1.53.2 の `tokio/tests/*.rs`）をシムに対して `tools/tokio-compat/run_tokio_tests.py` で実行した
 結果です。ランタイムの内部を確かめるテスト（`rt_*`・メトリクス・トレース・work stealing・io_uring の fs）は対象外で、
-一覧はスクリプトにあります。
+一覧はスクリプトにあります。スクリプトは、1 件も走らなかったとき（全部のファイルがビルドできないときなど）に終了コード 1 を返します。
+`--fail-on-build-error` を付けると、ビルドの失敗が 1 件でもあれば 1 になります。
 
 | 分類 | 合格 / 実行 | 合格率 |
 |---|---|---|

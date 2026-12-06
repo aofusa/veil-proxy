@@ -802,7 +802,8 @@ Code that names `veil::tokio` directly (`use veil::tokio as tokio;`) works witho
 
 Measured by running tokio's own test suite (tokio 1.53.2, `tokio/tests/*.rs`) against the shim with
 `tools/tokio-compat/run_tokio_tests.py`. Tests that check runtime internals (`rt_*`, metrics, tracing, work
-stealing, io_uring fs) are excluded; the script lists them.
+stealing, io_uring fs) are excluded; the script lists them. The script exits 1 when no test ran at all (for example
+when every test file fails to build); `--fail-on-build-error` also makes any build failure an error.
 
 | Category | Passed / run | Rate |
 |---|---|---|

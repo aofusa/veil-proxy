@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tokio 自身のテスト（tokio 1.53.2 の tests/*.rs）を veil の tokio 互換レイヤーで実行して合格率を出す（F-198）。
 
-    python3 tools/tokio-compat/run_tokio_tests.py [--epoll] [--filter REGEX] [--timeout SECS] [--out FILE]
+    python3 tools/tokio-compat/run_tokio_tests.py [--epoll] [--filter REGEX] [--timeout SECS] [--out FILE] [--fail-on-build-error]
 
 - tokio のソースは cargo のレジストリ（~/.cargo/registry/src）から取る。無ければ crates.io から取得する。
 - target/tokio-compat-tests/ にテスト用のクレートを作り、`[patch.crates-io] tokio = crates/veil-tokio/tokio-shim`
@@ -9,6 +9,9 @@
 - テストは 1 件ずつ別プロセス・タイムアウト付きで実行する（固まったテストが他を巻き込まないように）。
 - 分類（ファイル名の接頭辞）ごとの合格率と、対象外にしたファイルとその理由を Markdown で出す。
   受け入れ条件（F-198）は time・io・net・sync の各分類で 9 割以上。
+- 終了コード: 試験が落ちても 0（落ちるのは想定内。合格率は表で見る）。ただし 1 件も走らなかったとき（選んだファイルが全部ビルドできない・
+  対象が空）は 1。`--fail-on-build-error` を付けると、対象のファイルが 1 つでもビルドできなければ 1（対象外のファイルは数えない）。
+  ビルドエラーの先頭は標準エラーにも出す。
 """
 import argparse
 import json
@@ -211,11 +214,30 @@ def backend(epoll):
     return "kqueue"
 
 
+def exit_status(per_file, fail_on_build_error=False):
+    """終了コードと標準エラーに出す 1 行（問題が無ければ None）を返す。
+
+    試験の失敗は終了コードに反映しない。ハーネス自体が壊れているとき（1 件も走らない）と、`fail_on_build_error` のときの
+    対象ファイルのビルド失敗だけを 1 にする。
+    """
+    ran = sum(r["ok"] + r["fail"] + r["timeout"] + r["ignored"] for r in per_file.values() if r["build"] == "ok")
+    if ran == 0:
+        return 1, "error: no test ran (every selected test file failed to build, or none was selected)"
+    if fail_on_build_error:
+        bad = sorted(n for n, r in per_file.items() if r["build"] == "failed" and not r["excluded"])
+        if bad:
+            return 1, f"error: {len(bad)} test file(s) failed to build: {', '.join(bad[:10])}{' ...' if len(bad) > 10 else ''}"
+    return 0, None
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Run tokio's own tests against veil::tokio and write a Markdown report. "
+                                 "Exits 1 when no test ran at all.")
     ap.add_argument("--epoll", action="store_true")
     ap.add_argument("--filter", default="")
     ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--fail-on-build-error", action="store_true",
+                    help="exit 1 if any non-excluded test file fails to build (by default only 'no test ran' is an error)")
     ap.add_argument("--out", default=str(ROOT / "docs" / "artifacts" / "tokio_compat_results.md"))
     a = ap.parse_args()
 
@@ -282,7 +304,16 @@ def main():
     Path(a.out).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:16]))
     print(f"\nwritten: {a.out}")
+    code, msg = exit_status(per_file, a.fail_on_build_error)
+    if code or errs:
+        # ビルドエラーは Markdown を開かなくても分かるように標準エラーにも出す
+        if errs:
+            print("build errors (first 20):", file=sys.stderr)
+            print("\n".join(errs[:20]), file=sys.stderr)
+        if msg:
+            print(msg, file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
