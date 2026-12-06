@@ -34,6 +34,21 @@ pub use rustls::crypto::aws_lc_rs as provider;
 #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
 pub use rustls::crypto::ring as provider;
 
+/// 乱数生成器の最初の利用を、呼んだスレッドで済ませ、掛かった時間を返す（B-525）。
+///
+/// AWS-LC は、プロセスで最初に乱数を引くときに CPU のジッタから種を集める（空いた機械の release ビルドで約 150ms、
+/// CPU の混んだ機械では 1 秒ほど）。2 回目からと、ほかのスレッドの最初の利用は速い。これが待ち受けを開いた後の
+/// ワーカーで起きると、その間そのワーカーのイベントループが止まる。起動のスレッドが、待ち受けを bind する前に呼ぶ。
+/// rustls と Linux の quiche は同じ AWS-LC を使うので、どちらの最初の利用もここで済む（ring・BoringSSL は OS の
+/// 乱数を読むだけで、呼んでも害は無い）。
+pub fn warm_up_rng() -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let mut probe = [0u8; 32];
+    // 失敗しても起動は止めない（乱数を使う箇所が、それぞれエラーを扱う）
+    let _ = provider::default_provider().secure_random.fill(&mut probe);
+    started.elapsed()
+}
+
 /// HTTP/3（quiche）と WASI の `random_get`（B-248）の乱数生成に使う `SecureRandom` 実装。
 ///
 /// 非 OpenBSD/NetBSD は aws-lc-rs、OpenBSD/NetBSD は ring の `SystemRandom` を用いる

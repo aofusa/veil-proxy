@@ -43,6 +43,13 @@ pub fn set_linkerd_mode() {
 
 /// ワーカーを起動し、停止まで戻らない。
 pub fn run(workers: usize) {
+    // B-525: 乱数の最初の使用は CPU のジッタから種を作り 150 ms ほどかかる。ワーカーの最初の TLS ハンドシェイクで
+    // 払わず、リスナーを開く前に起動のスレッドで済ませる
+    let rng_warm_up = crate::tls_provider::warm_up_rng();
+    ftlog::info!(
+        "Random number generator ready ({} ms)",
+        rng_warm_up.as_millis()
+    );
     // io_uring のビルドで io_uring が使えない（コンテナの seccomp が RuntimeDefault 等。Linkerd の注入は
     // これを付ける）なら、ワーカーごとに panic する前に理由を出して終わる
     #[cfg(veil_rt_uring)]

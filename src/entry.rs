@@ -819,6 +819,21 @@ pub fn run_server(opts: ServerOptions) {
     }
 
     // ====================
+    // 乱数生成器の最初の利用（B-525）
+    // ====================
+    //
+    // 待ち受けを開く前に、このスレッドで済ませる。AWS-LC はプロセスで最初に乱数を引くときに CPU のジッタから種を
+    // 集め、空いた機械で約 150ms、CPU の混んだ機械では 1 秒ほど掛かる。TLS のセッションチケットの鍵を作る構成（既定）
+    // では設定の読み込みの中で済んでいたが、`session_resumption = "off"` では、待ち受けを開いた後のワーカーの最初の
+    // TLS ハンドシェイク（上流への TLS も同じ）で起き、その間ワーカーのイベントループが止まっていた。HTTP/3 の
+    // ワーカーは接続 ID の鍵を作る所で止まり、UDP のポートが開いてから最初の応答まで待たせていた。
+    let rng_warm_up = crate::tls_provider::warm_up_rng();
+    info!(
+        "Random number generator ready ({} ms)",
+        rng_warm_up.as_millis()
+    );
+
+    // ====================
     // INET のリスナーの bind（B-507）
     // ====================
     //
@@ -879,6 +894,8 @@ pub fn run_server(opts: ServerOptions) {
             return;
         }
     };
+
+    info!("Listening sockets bound");
 
     // ACME: 起動の準備（bootstrap）で root が作った置き場所・仮の証明書・目印を、降格先の利用者の持ち物にする
     // （降格しないなら控えを手放すだけ）。そのままだと、降格後の発行のスレッドが読めず・書けない
