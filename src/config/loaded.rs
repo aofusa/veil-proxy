@@ -1628,28 +1628,38 @@ pub(super) fn check_capability_mode_reload(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load_backend(
-    route: &Route,
-    upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
-) -> io::Result<Backend> {
-    // F-159: 設定ロード時に解決済みの Backend があれば Arc clone のみ（malloc なし）で
-    // 返す。未解決（安全網、または旧経路からの呼び出し）の場合のみ従来どおり構築する。
-    if let Some(b) = &route.resolved_backend {
-        return Ok(b.clone());
-    }
-    build_backend(route, upstream_groups)
+/// ルートの Backend（設定ロード時に組み立てたもの。F-159）を Arc の複製だけで返す。ワーカーのルートの表を作るとき
+/// （F-321）にだけ呼ぶ。
+///
+/// B-516: 要求の時には組み立てない（以前は組み立て済みが無ければ組み立て、ワーカーのスレッドがファイル・PEM を同期で
+/// 読み、全ワーカー共有のロックを握り、要求ごとにログを出していた）。読み込みは組み立てられないルートを設定の誤りに
+/// するので、読み込んだルートには必ずある。無いのは読み込みを通さずに作ったルート（試験）だけで、誤りを返す
+/// （呼び出し側はそのルートの要求を 502 で終える）。
+pub fn load_backend(route: &Route) -> io::Result<Backend> {
+    route.resolved_backend.clone().ok_or_else(|| {
+        io::Error::other("the backend was not built when the configuration was loaded")
+    })
+}
+
+/// 試験用: 読み込みと同じく `resolved_backend` を組み立てる（ルートを TOML から直接作る要求の経路の試験が、
+/// 読み込んだルートと同じ形を使えるように。B-516）。upstream の表は空で、監視は付けない
+#[cfg(test)]
+pub(crate) fn resolve_route_for_test(route: &mut Route) {
+    let backend = build_backend(route, &HashMap::new()).expect("the test route builds");
+    route.resolved_backend = Some(backend);
 }
 
 /// 設定ロード時の Backend の組み立て（F-272: File のルートにディスクの監視を付ける）。
 ///
-/// リクエスト時の組み立て（`load_backend` の後方互換の経路）は監視を付けない（`build_backend`。
-/// 監視の登録はロックと syscall を伴うため、データプレーンから呼ばない）。
+/// 監視を付けない組み立て（`build_backend`）は `veil -t` と試験だけが使う（監視の登録はロックと syscall を伴う。
+/// 要求の経路からはどちらも呼ばない。B-516）。
 pub(super) fn build_backend_loaded(
     route: &Route,
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
     watch: WatchDefaults,
 ) -> io::Result<Backend> {
     let backend = build_backend(route, upstream_groups)?;
+    log_backend_features(route, &backend);
     #[cfg(feature = "cache")]
     let backend = attach_static_watch(backend, watch);
     #[cfg(not(feature = "cache"))]
@@ -1659,6 +1669,61 @@ pub(super) fn build_backend_loaded(
         watch.max_connections,
     );
     Ok(backend)
+}
+
+/// 組み立てた Backend で有効になった機能（H2C・圧縮・バッファリング・キャッシュ）をログに出す（起動・リロードの
+/// 読み込みだけ）。B-516: 以前は `build_backend` の中にあり、要求の時の組み立てでも要求ごとに出ていた
+fn log_backend_features(route: &Route, backend: &Backend) {
+    fn proxy(
+        kind: &str,
+        name: &str,
+        compression: &CompressionConfig,
+        buffering: &buffering::BufferingConfig,
+        cache: &cache::CacheConfig,
+    ) {
+        if compression.enabled {
+            info!(
+                "Response compression enabled for {}: {} (gzip_level={}, brotli_level={})",
+                kind, name, compression.gzip_level, compression.brotli_level
+            );
+        }
+        if buffering.is_enabled() {
+            info!(
+                "Response buffering enabled for {}: {} (mode={:?}, max_memory={})",
+                kind, name, buffering.mode, buffering.max_memory_buffer
+            );
+        }
+        if cache.enabled {
+            info!(
+                "Proxy cache enabled for {}: {} (max_memory={}, ttl={}s)",
+                kind, name, cache.max_memory_size, cache.default_ttl_secs
+            );
+        }
+    }
+    match (&route.action, backend) {
+        (
+            BackendConfig::Proxy { url, use_h2c, .. },
+            Backend::Proxy(group, _, compression, buffering, cache, _),
+        ) => {
+            if *use_h2c && !group.servers.first().is_some_and(|s| s.target.use_tls) {
+                info!("H2C (HTTP/2 over cleartext) enabled for backend: {}", url);
+            }
+            proxy("backend", url, compression, buffering, cache);
+        }
+        (
+            BackendConfig::ProxyUpstream { upstream, .. },
+            Backend::Proxy(_, _, compression, buffering, cache, _),
+        ) => proxy("upstream", upstream, compression, buffering, cache),
+        (BackendConfig::File { path, .. }, _) => {
+            if let Some(cache) = route.cache.as_ref().filter(|c| c.enabled) {
+                info!(
+                    "File cache enabled for path: {} (max_memory={}, ttl={}s)",
+                    path, cache.max_memory_size, cache.default_ttl_secs
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 読み込み中の設定のディスク監視の既定値（F-272）。B-185: プロセス全体の値（`cache::configure_global_*`）は
@@ -1802,19 +1867,16 @@ fn route_cache_namespace(route: &Route) -> u64 {
     xxhash_rust::xxh3::xxh3_64(s.as_bytes()).max(1)
 }
 
-/// `load_backend` の実体。ログ出力・エラーメッセージ・メモ化を含め従来の
-/// `load_backend` と同一の処理を行う。
+/// ルートの Backend を組み立てる（エラーメッセージ・メモ化を含む）。
 ///
-/// F-159 以降、**通常は設定ロード時（`load_config` / `load_config_without_tls` の
-/// ルート読み込みループ）から 1 回だけ呼ばれる**。ホットパスから呼ばれるのは
-/// `resolved_backend` の解決に失敗したルート（存在しないファイル等）の安全網のみで、
-/// その場合は従来と同じエラーを毎回返す。
+/// 設定ロード（`resolve_routes`・chroot の後の解決し直し。`build_backend_loaded` 経由）と `veil -t` から呼ぶ。
+/// B-516: 要求の経路からは呼ばない（以前は `resolved_backend` の無いルートの安全網として要求ごとに呼ばれ得た）。
+/// 有効になった機能のログは `build_backend_loaded` が出す。
 ///
 /// 理由付き allow: `fs::metadata`（is_dir 判定）と `fs::read`（MemoryFile モードの
-/// 事前読み込み）を使う。上記のとおり設定ロード時のコールドパスであり、安全網経路でも
-/// B-64 で判明したコストの大きい `canonicalize`/`metadata` は `canonical_base_memoized` /
-/// `is_dir_memoized` で設定パスごとに 1 回だけ実行するようメモ化してある（2 回目以降は
-/// syscall なし）。
+/// 事前読み込み）を使う。設定ロード時のコールドパス。B-64 で判明したコストの大きい
+/// `canonicalize`/`metadata` は `canonical_base_memoized` / `is_dir_memoized` で設定パスごとに
+/// 1 回だけ実行するようメモ化してある（2 回目以降は syscall なし）。
 #[allow(clippy::disallowed_methods)]
 pub(super) fn build_backend(
     route: &Route,
@@ -1856,34 +1918,6 @@ pub(super) fn build_backend(
                 .with_h2c(*use_h2c)
                 .with_http2(*http2);
 
-            if *use_h2c && !target.use_tls {
-                info!("H2C (HTTP/2 over cleartext) enabled for backend: {}", url);
-            }
-
-            // 圧縮設定のログ出力
-            if compression.enabled {
-                info!(
-                    "Response compression enabled for backend: {} (gzip_level={}, brotli_level={})",
-                    url, compression.gzip_level, compression.brotli_level
-                );
-            }
-
-            // バッファリング設定のログ出力
-            if buffering.is_enabled() {
-                info!(
-                    "Response buffering enabled for backend: {} (mode={:?}, max_memory={})",
-                    url, buffering.mode, buffering.max_memory_buffer
-                );
-            }
-
-            // キャッシュ設定のログ出力
-            if cache.enabled {
-                info!(
-                    "Proxy cache enabled for backend: {} (max_memory={}, ttl={}s)",
-                    url, cache.max_memory_size, cache.default_ttl_secs
-                );
-            }
-
             let mut group = UpstreamGroup::single(target);
             if let Some(t) = tls {
                 // 上流の mTLS（F-217）。同じ設定は作り直さない（設定のロード時にだけ作る）
@@ -1916,28 +1950,6 @@ pub(super) fn build_backend(
             } else {
                 group.clone()
             };
-
-            // 圧縮設定のログ出力
-            if compression.enabled {
-                info!("Response compression enabled for upstream: {} (gzip_level={}, brotli_level={})", 
-                      upstream, compression.gzip_level, compression.brotli_level);
-            }
-
-            // バッファリング設定のログ出力
-            if buffering.is_enabled() {
-                info!(
-                    "Response buffering enabled for upstream: {} (mode={:?}, max_memory={})",
-                    upstream, buffering.mode, buffering.max_memory_buffer
-                );
-            }
-
-            // キャッシュ設定のログ出力
-            if cache.enabled {
-                info!(
-                    "Proxy cache enabled for upstream: {} (max_memory={}, ttl={}s)",
-                    upstream, cache.max_memory_size, cache.default_ttl_secs
-                );
-            }
 
             Ok(Backend::Proxy(
                 group.clone(),
@@ -1994,14 +2006,6 @@ pub(super) fn build_backend(
                 .static_file_cache
                 .as_ref()
                 .map(|c| Arc::new(c.clone()));
-
-            // キャッシュ設定のログ出力
-            if cache.enabled {
-                info!(
-                    "File cache enabled for path: {} (max_memory={}, ttl={}s)",
-                    path, cache.max_memory_size, cache.default_ttl_secs
-                );
-            }
 
             match mode.as_str() {
                 "memory" => {

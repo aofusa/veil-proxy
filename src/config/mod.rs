@@ -530,10 +530,10 @@ pub struct Route {
     #[serde(skip)]
     pub resolved_modules: Option<Arc<Vec<ModuleRef>>>,
 
-    /// 設定ロード時に解決済みの Backend（F-159）。`load_backend` はリクエストごとに
-    /// 呼ばれるため、ここで 1 回だけ構築して clone（Arc 参照カウント増分のみ）で返す。
-    /// 解決に失敗した場合（存在しないファイル等）は `None` のままにし、ホットパスは
-    /// 従来どおり毎回構築してエラーを返す（挙動の後方互換）。
+    /// 設定ロード時に解決済みの Backend（F-159）。ワーカーのルートの表（F-321）は
+    /// `load_backend` でこれを clone（Arc 参照カウント増分のみ）して持つ。
+    /// B-516: 読み込みは組み立てられないルートを設定の誤りにするので、読み込んだルートでは必ず `Some`。
+    /// `None`（読み込みを通さずに作ったルート）は要求の時にも組み立てず、そのルートの要求は 502 になる。
     #[serde(skip)]
     pub resolved_backend: Option<Backend>,
     /// 設定ロード時に解決済みの圧縮設定（`find_backend_unified` の戻り値用、F-159）。
@@ -3347,7 +3347,7 @@ mod f159_resolved_backend_tests {
         let built = build_backend(&route, &upstream_groups).expect("build_backend should succeed");
         route.resolved_backend = Some(built);
 
-        let loaded = load_backend(&route, &upstream_groups).expect("load_backend should succeed");
+        let loaded = load_backend(&route).expect("load_backend should succeed");
 
         // Redirect ならリダイレクト先 URL が resolved_backend 由来のものと一致することを確認
         // （clone のみで再構築していないことの間接確認）。
@@ -3361,25 +3361,20 @@ mod f159_resolved_backend_tests {
         }
     }
 
-    /// 解決に失敗するルート（存在しない path の File バックエンド）では、
-    /// `resolved_backend` が `None` のままとなり、`load_backend` は従来どおり
-    /// エラーを返すこと（挙動の後方互換）を確認する。
+    /// B-516: `resolved_backend` の無いルート（読み込みを通さずに作ったもの）は、要求の時（`load_backend`）に
+    /// 組み立てず誤りを返すだけ。組み立てられるルートでも、組み立てられないルートでも同じ（以前は要求ごとに組み立て、
+    /// 組み立てられないルートではファイルの同期の読み取りと警告が要求ごとに走った）。
     #[test]
-    fn load_backend_errors_when_file_path_does_not_exist() {
-        let toml = r#"
-            action = { type = "File", path = "/nonexistent/path/for/f159/test", mode = "sendfile" }
-        "#;
-        let mut route: Route = toml::from_str(toml).unwrap();
-        let upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-
-        // 設定ロード時の解決は失敗するため resolved_backend は None のまま
-        // （build_backend(...).ok() 相当の挙動）。
-        route.resolved_backend = build_backend(&route, &upstream_groups).ok();
-        assert!(route.resolved_backend.is_none());
-
-        // ホットパスの安全網として、従来どおり load_backend を呼んでもエラーになること。
-        let result = load_backend(&route, &upstream_groups);
-        assert!(result.is_err());
+    fn load_backend_never_builds_at_request_time() {
+        for toml in [
+            r#"action = { type = "Redirect", redirect_url = "https://example.com/", redirect_status = 301, preserve_path = false }"#,
+            r#"action = { type = "File", path = "/nonexistent/path/for/f159/test", mode = "sendfile" }"#,
+        ] {
+            let route: Route = toml::from_str(toml).unwrap();
+            assert!(route.resolved_backend.is_none());
+            let e = load_backend(&route).unwrap_err();
+            assert!(e.to_string().contains("not built"), "{e}");
+        }
     }
 
     /// F-176: chroot でファイルシステムの見え方が変わった後、`reresolve_routes_after_chroot`

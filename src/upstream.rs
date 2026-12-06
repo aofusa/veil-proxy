@@ -6,9 +6,9 @@ use crate::config::*;
 use crate::l7::{RouteMatch, RouteTarget};
 use crate::routing;
 use ftlog::{debug, warn};
-use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -899,7 +899,6 @@ pub fn find_backend_unified(
         raw_query,
         source_ip,
         config.route.as_slice(),
-        &config.upstream_groups,
         true,
     )
 }
@@ -924,7 +923,6 @@ pub fn find_backend_preview(
         raw_query,
         source_ip,
         config.route.as_slice(),
-        &config.upstream_groups,
         false,
     )
 }
@@ -1001,25 +999,26 @@ fn route_compression(route: &Route) -> Arc<CompressionConfig> {
 
 /// 照合したルートの値（トラフィック制御があればそれで選ぶ。F-219）。トラフィック制御が選ばなかったときは
 /// ワーカーのルートの表から（F-321）。
+///
+/// B-516: 失敗しない。組み立て済みの Backend の無いルートは 502 の固定応答をワーカーの表に置き（[`unbuilt_route_backend`]）、
+/// 次のルートへ流さない（以前は要求ごとに組み立て直し、失敗すると後ろの合うルートへ要求を渡していた）
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn route_match(
     optimized_router: &routing::OptimizedRouter,
     routes_len: usize,
     route_idx: usize,
     route: &Route,
-    upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
     method: &[u8],
     headers: &[(&[u8], &[u8])],
     draw: bool,
-) -> io::Result<RouteMatch> {
+) -> RouteMatch {
     if let Some(t) = &route.resolved_traffic {
         if let Some(b) = t.select(method, headers, draw) {
-            return Ok(RouteMatch::Owned(RouteTarget {
+            return RouteMatch::Owned(RouteTarget {
                 prefix: route_prefix(route),
                 backend: b,
                 compression: route_compression(route),
-            }));
+            });
         }
     }
     let gen = optimized_router.generation();
@@ -1030,19 +1029,53 @@ fn route_match(
             w.gen = gen;
         }
         if let Some(Some(t)) = w.targets.get(route_idx) {
-            return Ok(RouteMatch::Worker(std::rc::Rc::clone(t)));
+            return RouteMatch::Worker(std::rc::Rc::clone(t));
         }
+        let backend = match load_backend(route) {
+            Ok(b) => b.for_worker(),
+            Err(e) => unbuilt_route_backend(gen, route_idx, &e),
+        };
         let t = std::rc::Rc::new(RouteTarget {
             prefix: route_prefix(route),
-            backend: load_backend(route, upstream_groups)?.for_worker(),
+            backend,
             compression: route_compression(route),
         });
         if w.targets.len() <= route_idx {
             w.targets.resize(routes_len.max(route_idx + 1), None);
         }
         w.targets[route_idx] = Some(std::rc::Rc::clone(&t));
-        Ok(RouteMatch::Worker(t))
+        RouteMatch::Worker(t)
     })
+}
+
+/// 最後に組み立て済みでないルートを警告したルートの表の世代（B-516。全ワーカーで世代ごとに 1 回だけ出す）
+static UNBUILT_ROUTE_WARNED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// `last`（最後に警告した世代）から見て、世代 `gen` で最初の警告か（B-516）。世代は表ごとに一意
+/// （[`routing::OptimizedRouter::generation`]）
+fn first_warning_in_generation(last: &AtomicU64, gen: u64) -> bool {
+    last.swap(gen, Ordering::Relaxed) != gen
+}
+
+/// 組み立て済みの Backend の無いルートの値（B-516）: 502 の固定応答。ワーカーの表を作るときにだけ呼ぶ（ワーカー・
+/// 表の世代ごとに 1 回。要求ごとには作らない。警告は全ワーカーで表の世代ごとに 1 回）。読み込みは組み立てられない
+/// ルートを設定の誤りにするので、読み込んだ設定では通らない（読み込みを通さずに作ったルートの安全網）
+#[cold]
+fn unbuilt_route_backend(gen: u64, route_idx: usize, e: &io::Error) -> Backend {
+    if first_warning_in_generation(&UNBUILT_ROUTE_WARNED_GEN, gen) {
+        warn!(
+            "route[{}]: {}; requests to this route get 502 Bad Gateway",
+            route_idx, e
+        );
+    }
+    Backend::Respond(Arc::new(crate::route_traffic::FixedResponse::new(
+        502,
+        vec![(
+            bytes::Bytes::from_static(b"content-type"),
+            bytes::Bytes::from_static(b"text/plain"),
+        )],
+        bytes::Bytes::from_static(b"Bad Gateway\n"),
+    )))
 }
 
 /// ルートの照合（`optimized_router` は `routes` から作ったもの）。
@@ -1060,7 +1093,6 @@ fn select_route(
     raw_query: &[u8],
     source_ip: &SocketAddr,
     routes: &[Route],
-    upstream_groups: &Arc<HashMap<String, Arc<UpstreamGroup>>>,
     draw: bool,
 ) -> Option<RouteMatch> {
     // 引数の UTF-8 変換は debug が有効なときだけ評価する（以前は毎リクエスト 3 回
@@ -1089,18 +1121,15 @@ fn select_route(
                 raw_query,
                 source_ip,
             ) {
-                if let Ok(m) = route_match(
+                return Some(route_match(
                     optimized_router,
                     routes.len(),
                     route_idx,
                     route,
-                    upstream_groups,
                     method,
                     headers,
                     draw,
-                ) {
-                    return Some(m);
-                }
+                ));
             }
         }
     }
@@ -1123,7 +1152,6 @@ fn select_route(
             raw_query,
             source_ip,
             routes,
-            upstream_groups,
             &cache_key,
             optimized_router,
             draw,
@@ -1136,7 +1164,7 @@ fn select_route(
         "[Routing] Candidates for host='{}' path='{}': {:?}",
         host_str, path_str, candidates
     );
-    // 前の候補が動的な条件（header・query）や Backend の組み立ての失敗で外れたか（B-172）
+    // 前の候補が動的な条件（header・query）で外れたか（B-172）
     let mut dynamic_before = false;
     for &route_idx in &candidates {
         if let Some(route) = routes.get(route_idx) {
@@ -1151,32 +1179,20 @@ fn select_route(
                     "[Routing] Matched route index: {} (path={:?} action={:?})",
                     route_idx, route.conditions.path, route.action
                 );
-                match route_match(
+                let m = route_match(
                     optimized_router,
                     routes.len(),
                     route_idx,
                     route,
-                    upstream_groups,
                     method,
                     headers,
                     draw,
-                ) {
-                    Ok(m) => {
-                        // キャッシュに保存（前の候補が動的な条件で外れたときは入れない。B-172）
-                        if !dynamic_before {
-                            optimized_router.cache_result(cache_key, Some(route_idx));
-                        }
-                        return Some(m);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Route[{}] load_backend failed: {} (action={:?})",
-                            route_idx, e, route.action
-                        );
-                        dynamic_before = true;
-                        continue;
-                    }
+                );
+                // キャッシュに保存（前の候補が動的な条件で外れたときは入れない。B-172）
+                if !dynamic_before {
+                    optimized_router.cache_result(cache_key, Some(route_idx));
                 }
+                return Some(m);
             }
         }
     }
@@ -1281,13 +1297,12 @@ pub(crate) fn find_backend_linear(
     raw_query: &[u8],
     source_ip: &SocketAddr,
     routes: &[Route],
-    upstream_groups: &Arc<HashMap<String, Arc<UpstreamGroup>>>,
     cache_key: &routing::RouteCacheKey,
     optimized_router: &routing::OptimizedRouter,
     draw: bool,
 ) -> Option<RouteMatch> {
     // 配列の順序で評価（first-match）
-    // 前のルートが動的な条件（header・query）や Backend の組み立ての失敗で外れたか（B-172。
+    // 前のルートが動的な条件（header・query）で外れたか（B-172。
     // host・path で外れたかは見ず、条件を持つだけで数える。安全網の経路なので控えめに倒す）
     let mut dynamic_before = false;
     for (i, route) in routes.iter().enumerate() {
@@ -1308,32 +1323,20 @@ pub(crate) fn find_backend_linear(
                 "Route[{}] matched (linear fallback): host={:?} path={:?} method={:?}",
                 i, route.conditions.host, route.conditions.path, route.conditions.method
             );
-            match route_match(
+            let m = route_match(
                 optimized_router,
                 routes.len(),
                 i,
                 route,
-                upstream_groups,
                 method,
                 headers,
                 draw,
-            ) {
-                Ok(m) => {
-                    // キャッシュに保存（前のルートが動的な条件で外れたときは入れない。B-172）
-                    if !dynamic_before {
-                        optimized_router.cache_result(*cache_key, Some(i));
-                    }
-                    return Some(m);
-                }
-                Err(e) => {
-                    warn!(
-                        "Route[{}] load_backend failed: {} (action={:?})",
-                        i, e, route.action
-                    );
-                    dynamic_before = true;
-                    continue;
-                }
+            );
+            // キャッシュに保存（前のルートが動的な条件で外れたときは入れない。B-172）
+            if !dynamic_before {
+                optimized_router.cache_result(*cache_key, Some(i));
             }
+            return Some(m);
         }
     }
 
@@ -1546,21 +1549,22 @@ mod tests {
             ))
             .unwrap()
         };
-        let routes = vec![
+        let mut routes = vec![
             route(r#", header = { "x-mode" = "fresh" }"#, "https://header/"),
             route(r#", query = { "v" = "1" }"#, "https://query/"),
             route("", "https://plain/"),
         ];
+        // B-516: 要求の経路は組み立てないので、読み込みと同じく組み立てておく
+        routes.iter_mut().for_each(resolve_route_for_test);
         let mut router = routing::OptimizedRouter::with_cache_capacity(16);
         for (i, r) in routes.iter().enumerate() {
             router.add_route(i, None, r.conditions.path.as_deref(), None);
         }
         router.finalize();
-        let groups = Arc::new(HashMap::new());
         let ip: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let pick = |headers: &[(&[u8], &[u8])], query: &[u8]| -> String {
             let m = select_route(
-                &router, b"h", b"/a", b"GET", headers, query, &ip, &routes, &groups, false,
+                &router, b"h", b"/a", b"GET", headers, query, &ip, &routes, false,
             )
             .expect("a route matches");
             match &m.backend {
@@ -1583,28 +1587,18 @@ mod tests {
     /// 消去・別の設定の索引）が変わったら作り直す。古い世代の表はアイドル点で手放す
     #[test]
     fn test_f321_worker_route_table() {
-        let routes: Vec<Route> = vec![toml::from_str(
+        let mut routes: Vec<Route> = vec![toml::from_str(
             "conditions = { path = \"/a\" }\naction = { type = \"Respond\", status = 200, body = \"ok\", content_type = \"text/plain\" }",
         )
         .unwrap()];
+        // B-516: 要求の経路は組み立てないので、読み込みと同じく組み立てておく
+        resolve_route_for_test(&mut routes[0]);
         let mut router = routing::OptimizedRouter::with_cache_capacity(16);
         router.add_route(0, None, routes[0].conditions.path.as_deref(), None);
         router.finalize();
-        let groups = Arc::new(HashMap::new());
         let ip: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let pick = |router: &routing::OptimizedRouter| -> std::rc::Rc<RouteTarget> {
-            match select_route(
-                router,
-                b"h",
-                b"/a",
-                b"GET",
-                &[],
-                b"",
-                &ip,
-                &routes,
-                &groups,
-                true,
-            ) {
+            match select_route(router, b"h", b"/a", b"GET", &[], b"", &ip, &routes, true) {
                 Some(RouteMatch::Worker(t)) => t,
                 Some(RouteMatch::Owned(_)) => panic!("a plain route comes from the worker table"),
                 None => panic!("the route matches"),
@@ -1625,6 +1619,84 @@ mod tests {
         assert!(!std::rc::Rc::ptr_eq(&c, &d));
         release_worker_routes();
         WORKER_ROUTES.with(|w| assert!(w.borrow().targets.is_empty()));
+    }
+
+    /// B-516: 組み立て済みの Backend の無いルートは、要求の時に組み立てず 502 の固定応答をワーカーの表に置き、
+    /// 後ろの合うルート（`/*` の受け皿）へ流さない。同じ表の世代では同じ値を返し、世代が変わると作り直す。
+    /// キャッシュに当たった経路・候補の経路・線形の安全網のどれでも同じ
+    #[test]
+    fn test_b516_unbuilt_route_answers_502_without_falling_through() {
+        let mut routes: Vec<Route> = vec![
+            toml::from_str(
+                "conditions = { path = \"/api/*\" }\naction = { type = \"Proxy\", upstream = \"real-pooll\" }",
+            )
+            .unwrap(),
+            toml::from_str(
+                "conditions = { path = \"/*\" }\naction = { type = \"Respond\", status = 200, body = \"fallback\" }",
+            )
+            .unwrap(),
+        ];
+        // 受け皿だけ読み込みと同じく組み立てる（前のルートは組み立てられないまま）
+        resolve_route_for_test(&mut routes[1]);
+        assert!(routes[0].resolved_backend.is_none());
+        let mut router = routing::OptimizedRouter::with_cache_capacity(16);
+        for (i, r) in routes.iter().enumerate() {
+            router.add_route(i, None, r.conditions.path.as_deref(), None);
+        }
+        router.finalize();
+        let ip: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let pick = |router: &routing::OptimizedRouter, path: &[u8]| -> std::rc::Rc<RouteTarget> {
+            match select_route(router, b"h", path, b"GET", &[], b"", &ip, &routes, true) {
+                Some(RouteMatch::Worker(t)) => t,
+                Some(RouteMatch::Owned(_)) => panic!("a plain route comes from the worker table"),
+                None => panic!("a route matches"),
+            }
+        };
+        let status = |t: &RouteTarget| match &t.backend {
+            Backend::Respond(r) => r.status,
+            other => panic!("expected a fixed response, got {other:?}"),
+        };
+        // 候補の経路（キャッシュに入る）→ キャッシュに当たった経路
+        let a = pick(&router, b"/api/x");
+        assert_eq!(status(&a), 502);
+        let b = pick(&router, b"/api/x");
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
+        let key = routing::RouteCacheKey::new(b"h", b"/api/x", b"GET", &ip);
+        assert_eq!(router.try_cache(&key), Some(Some(0)));
+        // 受け皿のルートはそのまま
+        assert_eq!(status(&pick(&router, b"/other")), 200);
+        // 表の世代が変わると作り直す（502 のまま）
+        router.clear_cache();
+        let c = pick(&router, b"/api/x");
+        assert!(!std::rc::Rc::ptr_eq(&a, &c));
+        assert_eq!(status(&c), 502);
+        // 線形の安全網も次のルートへ流さない
+        let m = find_backend_linear(
+            b"h",
+            b"/api/x",
+            b"GET",
+            &[],
+            b"",
+            &ip,
+            &routes,
+            &key,
+            &router,
+            true,
+        )
+        .expect("a route matches");
+        assert_eq!(status(&m), 502);
+        release_worker_routes();
+    }
+
+    /// B-516: 組み立て済みでないルートの警告は、ルートの表の世代ごとに 1 回だけ
+    #[test]
+    fn test_b516_unbuilt_route_warning_once_per_generation() {
+        let last = AtomicU64::new(0);
+        assert!(first_warning_in_generation(&last, 7));
+        assert!(!first_warning_in_generation(&last, 7));
+        assert!(!first_warning_in_generation(&last, 7));
+        assert!(first_warning_in_generation(&last, 8));
+        assert!(!first_warning_in_generation(&last, 8));
     }
 
     // ====================
