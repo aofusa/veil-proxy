@@ -382,6 +382,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 
 - `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
+- **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
+  `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら
+  `cargo clippy --all-targets --features full,mesh-istio,mesh-linkerd -- -D warnings` も回す（F-350）。
 - **Windows / macOS / BSD は Linux のテストを全て通過する不具合を持ち得る。** クロスビルド
   （`packaging/scripts/build-cross.sh --target windows|macos`）に加え、可能なら実機・VM で `cargo test` と E2E を回す
   （BSD・Linux aarch64 は `tools/qemu/`。B-69/B-73/B-81/B-88）。

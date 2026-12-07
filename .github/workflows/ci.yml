@@ -73,6 +73,10 @@ jobs:
       # F-88）もここで効く。reactor（epoll）は io_uring ビルドでは 1 行もコンパイルされないため両方回す。
       - run: cargo clippy --all-targets --features full -- -D warnings
       - run: cargo clippy --all-targets --features full,epoll -- -D warnings
+      # F-350: メッシュの feature は `full` に入っていない（どのジョブもコンパイルしていなかった）。メッシュのデータプレーンは
+      # HTTP/2 の差し替え口（`H2Service`・`H2StreamPlan`）や Proxy-Wasm のエンジンを本体と共有するので、本体の型を変えると
+      # ここだけ壊れる
+      - run: cargo clippy --all-targets --features full,mesh-istio,mesh-linkerd -- -D warnings
 
   # F-239: docs.rs と同じ構成（full + api）で API 文書をビルドし、壊れたリンクと doctest の失敗を検出する。
   docs:
@@ -130,6 +134,14 @@ jobs:
         run: cargo test --test integration_tests --features full
       - name: Routing property tests
         run: cargo test --test routing_proptest --features full
+      # F-350: E2E でない残りの試験ターゲット（以前はどのジョブも回していなかった。プロセスを起動しない・ネットワークを
+      # 使わない試験だけ。自己完結型 E2E・ライブラリの E2E は今までどおり回さない）
+      - name: Configuration property tests
+        run: cargo test --test config_proptest --features full
+      - name: Proxy-Wasm conformance and plugin configuration
+        run: cargo test --test proxy_wasm_conformance --test f148_wasm_plugin_config --features full
+      - name: Runtime cancellation
+        run: cargo test --test runtime_cancellation_test --features full
       # F-247 / F-255 / F-256: 既定の設定の雛形・文書の中の設定例・ダッシュボードの JSON を、このコミットの veil で検査する
       - name: Default configurations, guide examples and the Grafana dashboard
         run: |
@@ -139,6 +151,21 @@ jobs:
             docs/guide/migration-nginx.md docs/guide/ja/migration-nginx.md \
             docs/guide/migration-envoy.md docs/guide/ja/migration-envoy.md
           python3 tools/grafana/gen_dashboard.py --check
+
+  # F-350: メッシュの feature（`full` に入っていない）の単体試験と、istiod の xDS のフィクスチャの変換
+  mesh:
+    name: mesh features (unit + xDS fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Unit tests (lib, full + mesh)
+        run: cargo test --lib --features full,mesh-istio,mesh-linkerd
+      - name: istiod xDS fixtures
+        run: cargo test --test mesh_istio_fixtures --features full,mesh-istio,mesh-linkerd
 
   e2e:
     name: e2e (features full)
