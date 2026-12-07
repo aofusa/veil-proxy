@@ -12,6 +12,9 @@
 //!   経路へ回すと、溜める経路がもう一度検査していた。HTTP/2 の下見が断った要求は、本文を待たずに断りの応答を返す。
 //! - B-553: HTTP/3 の `classify` の検査の印は、検査したルートと一緒にだけタスクへ渡す（以前はキャッシュの結果だけを
 //!   渡し、設定のリロードの後にタスクが引き直した別のルートを検査せずに使った）。
+//! - B-554: HTTP/2 の本文が HEADERS の後から届く要求は、`content-length` が `max_request_body_size` を超えていれば
+//!   本文を待たずに 413 で断る（以前は上流へ中継を始め、上限を超えたところで RST_STREAM で切った）。宣言の無い本文が
+//!   上限を超えたときも、応答を始める前なら 413 を返してから RST_STREAM(NO_ERROR) にする（以前は応答の無いリセット）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1040,4 +1043,203 @@ denied_ips = ["127.0.0.0/8", "::1"]
         .iter()
         .any(|s| s.head.contains("/inflight"));
     assert!(!inflight, "the old upstream received the request");
+}
+
+/// B-554 の試験の本文の上限（`max_request_body_size`）
+const B554_LIMIT: usize = 1000;
+
+/// B-554 の試験の設定: `/lim/*` は本文の上限 [`B554_LIMIT`] とレート制限 2 の、`upstream` への Proxy のルート
+fn b554_config(ports: Ports, cert: &Path, key: &Path, upstream: u16) -> String {
+    format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/lim/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{upstream}/"
+[route.security]
+max_request_body_size = {B554_LIMIT}
+rate_limit_requests_per_min = 2
+"#,
+        listeners = listeners_toml(ports, cert, key),
+    )
+}
+
+/// HTTP/2 の要求の HEADERS（END_STREAM 無し）を送り、`pieces` を間を空けて END_STREAM 無しで送ってから、応答を
+/// `wait` まで待つ。`finish` なら最後の断片に END_STREAM を付ける。応答の後の本文の送信の失敗は気にしない
+async fn b554_h2_send(
+    client: &mut h2::client::SendRequest<Bytes>,
+    req: http::Request<()>,
+    pieces: &[Bytes],
+    finish: bool,
+    what: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let (resp, mut send) = client
+        .send_request(req, false)
+        .map_err(|e| format!("{what}: {e}"))?;
+    for (i, p) in pieces.iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let end = finish && i + 1 == pieces.len();
+        send.send_data(p.clone(), end)
+            .map_err(|e| format!("{what}: {e}"))?;
+    }
+    let r = tokio::time::timeout(Duration::from_secs(10), read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{what}: no response"))?
+        .map_err(|e| format!("{what}: {e}"))?;
+    if !finish {
+        let _ = send.send_data(Bytes::new(), true);
+    }
+    Ok(r)
+}
+
+/// `seen` に `path`（上流の要求のパス。ルートの接頭辞 `/lim` は落ちている）の要求があれば、その (本文の終わりまで
+/// 届いたか, 本文の長さ)
+fn b554_seen(seen: &Arc<Mutex<Vec<UpstreamSeen>>>, path: &str) -> Option<(bool, usize)> {
+    let needle = format!("{path} ");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.head.contains(&needle))
+        .map(|s| (s.complete, s.body.len()))
+}
+
+/// B-554: HTTP/2 の本文が HEADERS の後から届く要求は、`content-length` が `max_request_body_size` を超えていれば、
+/// 本文を待たずに 413 で断り（上流へつながない）、同じ接続の次の要求はそのまま通る。`content-length` が上限と
+/// 同じ要求は本文を待たずに中継して通る。以前は長さを見ずに上流へ中継を始め、上限を超えたところで RST_STREAM で
+/// 切っていた（HTTP/1.1・HTTP/3 は 413）。
+///
+/// 本文の大きさで断る要求はレート制限で数えない（検査の順。B-132）: 上限 2 のルートで、断った要求の後に 2 件が通る。
+/// 断った要求は 1 回だけ数える（メトリクス）
+#[test]
+fn b554_h2_declared_length_over_the_limit_is_answered_before_the_body() {
+    for tls in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let ports = Ports::alloc();
+        let (up, seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let veil = spawn_config(dir.path(), ports, &b554_config(ports, &cert, &key, up));
+        let port = if tls { ports.tls } else { ports.clear };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cl = |n: usize| vec![("content-length".to_string(), n.to_string())];
+        let steps = rt.block_on(async {
+            let mut client = h2_connect(tls, port).await?;
+            let mut out: Vec<H2Outcome> = Vec::new();
+            // 1. 上限 + 1 を宣言: HEADERS だけで（本文を送る前に）413
+            let path = "/lim/declared-over";
+            let req = h2_request(tls, port, "POST", path, &cl(B554_LIMIT + 1));
+            let r = b554_h2_send(&mut client, req, &[], false, path).await?;
+            out.push((path.to_string(), r.0, r.1));
+            // 2. 上限ちょうどを宣言: 本文を待たずに中継して通る
+            let path = "/lim/declared-equal";
+            let req = h2_request(tls, port, "POST", path, &cl(B554_LIMIT));
+            let body = Bytes::from(vec![b'e'; B554_LIMIT]);
+            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            out.push((path.to_string(), r.0, r.1));
+            // 3. 同じ接続の次の要求も通る（断った要求をレート制限で数えていれば 429）
+            let path = "/lim/after";
+            let req = h2_request(tls, port, "POST", path, &[]);
+            let body = Bytes::from_static(b"payload");
+            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            out.push((path.to_string(), r.0, r.1));
+            Ok::<_, String>(out)
+        });
+        let steps = steps.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
+        let got: Vec<(&str, u16, String)> = steps
+            .iter()
+            .map(|(p, s, b)| (p.as_str(), *s, String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        let want = vec![
+            (
+                "/lim/declared-over",
+                413,
+                "Request Entity Too Large".to_string(),
+            ),
+            ("/lim/declared-equal", 200, "ok".to_string()),
+            ("/lim/after", 200, "ok".to_string()),
+        ];
+        assert_eq!(got, want, "tls = {tls}; log:\n{}", veil.log());
+        // 断った要求は上流に届かない。上限ちょうどの本文は全部届く
+        assert_eq!(b554_seen(&seen, "/declared-over"), None, "tls = {tls}");
+        assert_eq!(
+            b554_seen(&seen, "/declared-equal"),
+            Some((true, B554_LIMIT)),
+            "tls = {tls}"
+        );
+        let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+        assert_eq!(
+            requests_with_status(&metrics, 413),
+            1,
+            "tls = {tls}\n{metrics}"
+        );
+    }
+}
+
+/// B-554: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が `max_request_body_size` を
+/// 超えたら、応答を始める前なので 413 を返してから RST_STREAM(NO_ERROR) で残りの送信を止める（HTTP/3 と同じ）。
+/// 上流には本文の終わりを送らない（途中で切れた本文を完結に見せない。B-277）。同じ接続の次の要求はそのまま通る。
+/// 以前は応答を返さずに RST_STREAM(ENHANCE_YOUR_CALM) で切っていた
+#[test]
+fn b554_h2_undeclared_body_over_the_limit_gets_413() {
+    for tls in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let ports = Ports::alloc();
+        let (up, seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let veil = spawn_config(dir.path(), ports, &b554_config(ports, &cert, &key, up));
+        let port = if tls { ports.tls } else { ports.clear };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let steps = rt.block_on(async {
+            let mut client = h2_connect(tls, port).await?;
+            let mut out: Vec<H2Outcome> = Vec::new();
+            // 1. 長さを宣言せず、上限の 6 割ずつ 2 回（2 回目で上限を超える。本文の終わりは送らない）
+            let path = "/lim/undeclared-over";
+            let req = h2_request(tls, port, "POST", path, &[]);
+            let piece = Bytes::from(vec![b'u'; B554_LIMIT * 6 / 10]);
+            let r = b554_h2_send(&mut client, req, &[piece.clone(), piece], false, path).await?;
+            out.push((path.to_string(), r.0, r.1));
+            // 2. 同じ接続の次の要求は通る
+            let path = "/lim/after";
+            let req = h2_request(tls, port, "POST", path, &[]);
+            let body = Bytes::from_static(b"payload");
+            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            out.push((path.to_string(), r.0, r.1));
+            Ok::<_, String>(out)
+        });
+        let steps = steps.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
+        let got: Vec<(&str, u16, String)> = steps
+            .iter()
+            .map(|(p, s, b)| (p.as_str(), *s, String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        let want = vec![
+            (
+                "/lim/undeclared-over",
+                413,
+                "Request Entity Too Large".to_string(),
+            ),
+            ("/lim/after", 200, "ok".to_string()),
+        ];
+        assert_eq!(got, want, "tls = {tls}; log:\n{}", veil.log());
+        // 上流は本文の途中までを受けて接続を切られ、本文の終わりは届かない（上流へつなぐ前に上限を超えれば、何も
+        // 届かないこともある。切れた接続の記録を少し待つ）
+        wait_until(Duration::from_secs(5), || {
+            b554_seen(&seen, "/undeclared-over").is_some()
+        });
+        assert_ne!(
+            b554_seen(&seen, "/undeclared-over").map(|s| s.0),
+            Some(true),
+            "tls = {tls}: the upstream received the whole body"
+        );
+        assert_eq!(b554_seen(&seen, "/after"), Some((true, 7)), "tls = {tls}");
+    }
 }

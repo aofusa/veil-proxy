@@ -278,11 +278,20 @@ where
                     if let Some(st) = streams.get_mut(&stream_id) {
                         st.req_bytes_total = st.req_bytes_total.saturating_add(data_len as u64);
                         if st.max_request_body > 0 && st.req_bytes_total > st.max_request_body {
-                            // ボディ上限超過: RST_STREAM で打ち切りタスクを停止（チャネル drop）。
+                            // ボディ上限超過（`content-length` の無い要求と、宣言より長く送る要求。宣言した長さが上限を
+                            // 超える要求は下見が本文を待たずに 413 で断る）。応答をまだ始めていなければ 413 を返してから
+                            // RST_STREAM(NO_ERROR) で残りの送信を止めてもらう（RFC 9113 §8.1。HTTP/3 と同じ。以前は応答を
+                            // 返さずに RST_STREAM(ENHANCE_YOUR_CALM) で切っていた。B-554）。応答を始めていれば（上流が先に
+                            // 応えた全二重の中継）その応答は終えられないので、従来どおり RST_STREAM(ENHANCE_YOUR_CALM)。
+                            // どちらもストリームを除いてタスクを止める（チャネル drop。上流には終端を送らない。B-277）
                             conn.flush_write_buf().await?;
-                            let _ = conn
-                                .send_rst_stream(stream_id, http2::Http2ErrorCode::EnhanceYourCalm)
-                                .await;
+                            let code =
+                                if !st.head_sent && h2_send_too_large(conn, stream_id).await? {
+                                    http2::Http2ErrorCode::NoError
+                                } else {
+                                    http2::Http2ErrorCode::EnhanceYourCalm
+                                };
+                            let _ = conn.send_rst_stream(stream_id, code).await;
                             streams.remove(&stream_id);
                             // 打ち切りで消費されないクレジットを conn レベルへ返す。
                             conn.replenish_recv_window(stream_id);
@@ -997,6 +1006,36 @@ pub(super) struct H2DriveScratch {
     conn_sent_mark: u64,
 }
 
+/// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
+/// B-554）。応答は下見の断り（`h2_emit_error`）と同じ（ステータス・本文・`server`）。本文を END_STREAM まで積めたら
+/// `true`（呼び出し側が RST_STREAM(NO_ERROR) を続ける）。送信のウィンドウが尽きていて積み切れなければ `false`
+/// （呼び出し側がリセットで打ち切る）。上限を超えた要求だけが通る（確保は見出しの符号化の分だけ）
+#[cfg(feature = "http2")]
+async fn h2_send_too_large<S>(
+    conn: &mut http2::Http2Connection<S>,
+    stream_id: u32,
+) -> Result<bool, http2::Http2Error>
+where
+    S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+{
+    let check = SecurityCheckResult::RequestTooLarge;
+    let msg = check.message();
+    // Guard は `.await` をまたいで持たない（値の写しだけ取る。`match` の終わりで落ちる）
+    let server: [(Bytes, Bytes); 1];
+    let headers: &[(Bytes, Bytes)] = match get_server_header_guard() {
+        Some(g) => {
+            server = [(Bytes::from_static(b"server"), g.value_bytes())];
+            &server
+        }
+        None => &[],
+    };
+    conn.send_headers_buffered_end(stream_id, check.status_code(), headers, false)
+        .await?;
+    let queued = conn.queue_data_frames(stream_id, msg, true)?;
+    conn.flush_write_buf().await?;
+    Ok(queued == msg.len())
+}
+
 /// 全ストリームのレスポンスを 1 回駆動する（F-116）。
 ///
 /// 各ストリームで pending_body 再送 → resp_rx を try_recv して
@@ -1280,6 +1319,7 @@ impl H2StreamPlan {
 /// 適格なら `streaming` が `Some(max_request_body)`（0 = 無制限）で、`route` が検査したルート。
 /// 検査はほかの条件を全部見た後に 1 回だけ行い（溜める経路へ回す要求は検査しない。溜める経路が検査する）、断った要求は
 /// `denied` に理由を入れて `streaming` を `Some(0)` にする（要求のタスクが本文を待たずに応える。B-552）。
+/// `content-length` のある Proxy の要求は、宣言した長さで本文の上限も検査する（超えれば 413。B-554）。
 ///
 /// B-550: 本番（`h2_serve_streaming`）は経路を解決し直さず、ここで検査したルートで中継する。以前は本番が解決し直して
 /// いて、両者の入力の違い（下見だけ疑似ヘッダを経路の解決に渡していた）で別のルートを選ぶと、本番のルートの
@@ -1437,9 +1477,25 @@ where
         if is_grpc && !upstream_group.all_servers_h2() {
             break 'plan None;
         }
+        // B-554: 本文の長さを宣言した（`content-length` のある）要求は、その長さで本文の上限も検査する（HTTP/1.1・
+        // HTTP/3 と同じ。超える要求は本文を待たずに 413 で断り、上流へつながない。以前は長さを見ずに中継を始め、上限を
+        // 超えたところで RST_STREAM で切っていた）。値は接続が HEADERS を受けたときに読んだもの（本文の終わりでこの長さと
+        // 照らし合わせる `Stream::content_length`。読めない値は宣言なし）で、ここでヘッダを見直さない。宣言の無い要求は
+        // 受け取った長さを転送の途中で数える（メインループ）
+        let (declared, is_chunked) = match stream.content_length {
+            Some(len) => (usize::try_from(len).unwrap_or(usize::MAX), false),
+            None => (0, true),
+        };
         Some((
             security.max_request_body_size as u64,
-            check_security(security, client_ip, method, header_size, 0, true),
+            check_security(
+                security,
+                client_ip,
+                method,
+                header_size,
+                declared,
+                is_chunked,
+            ),
         ))
     };
     match planned {
