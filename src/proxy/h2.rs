@@ -2250,7 +2250,11 @@ pub(super) async fn h2_dispatch(
                 .map(|h| (h.name.to_vec(), h.value.to_vec()))
                 .collect();
             let wasm_result = wasm_engine
-                .on_request_trailers_with_modules(&wasm_modules_to_apply, trailers_vec)
+                .on_request_trailers_with_modules(
+                    &wasm_modules_to_apply,
+                    trailers_vec,
+                    wasm_modules_to_apply.sessions(),
+                )
                 .await;
             match wasm_result {
                 crate::wasm::FilterResult::LocalResponse(resp) => {

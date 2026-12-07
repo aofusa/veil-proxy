@@ -173,8 +173,13 @@ impl FilterEngine {
             method,
             client_ip,
         };
-        self.on_request_phases(modules, &req, headers, end_of_stream, None, sessions)
-            .await
+        let mut r = self
+            .on_request_phases(modules, &req, headers, end_of_stream, None, sessions)
+            .await;
+        if let FilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
     }
 
     /// 本文の全量が手元にある要求の、要求ヘッダの段と要求本文の段（F-329）。`end_of_stream = false` でヘッダの段を、
@@ -200,8 +205,13 @@ impl FilterEngine {
             method,
             client_ip,
         };
-        self.on_request_phases(modules, &req, headers, false, Some(body), sessions)
-            .await
+        let mut r = self
+            .on_request_phases(modules, &req, headers, false, Some(body), sessions)
+            .await;
+        if let FilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
     }
 
     /// [`Self::on_request_with_body`] を要求の並びで呼ぶ（呼び出し元の future に本体を埋め込まない。B-240）
@@ -1526,6 +1536,24 @@ impl FilterEngine {
         if let Some(s) = sessions {
             s.set_response_status(status);
         }
+        let mut r = self
+            .response_headers_phase(modules, status, headers, end_of_stream, sessions)
+            .await;
+        if let FilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
+    }
+
+    /// [`Self::on_response_headers_with_modules`] の本体
+    async fn response_headers_phase(
+        &self,
+        modules: &[ModuleRef],
+        status: u16,
+        headers: Vec<(Vec<u8>, Vec<u8>)>,
+        end_of_stream: bool,
+        sessions: Option<&RequestSessions>,
+    ) -> FilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules)
             .rev()
             .peekable();
@@ -1849,6 +1877,24 @@ impl FilterEngine {
         request: Option<&RequestMeta<'_>>,
         sessions: Option<&RequestSessions>,
     ) -> BodyFilterResult {
+        let mut r = self
+            .request_body_phase(modules, body, end_of_stream, request, sessions)
+            .await;
+        if let BodyFilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
+    }
+
+    /// [`Self::on_request_body_with_modules`] の本体
+    async fn request_body_phase(
+        &self,
+        modules: &[ModuleRef],
+        body: bytes::Bytes,
+        end_of_stream: bool,
+        request: Option<&RequestMeta<'_>>,
+        sessions: Option<&RequestSessions>,
+    ) -> BodyFilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules).peekable();
 
         if resolved.peek().is_none() {
@@ -2035,6 +2081,23 @@ impl FilterEngine {
         end_of_stream: bool,
         sessions: Option<&RequestSessions>,
     ) -> BodyFilterResult {
+        let mut r = self
+            .response_body_phase(modules, body, end_of_stream, sessions)
+            .await;
+        if let BodyFilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
+    }
+
+    /// [`Self::on_response_body_with_modules`] の本体
+    async fn response_body_phase(
+        &self,
+        modules: &[ModuleRef],
+        body: bytes::Bytes,
+        end_of_stream: bool,
+        sessions: Option<&RequestSessions>,
+    ) -> BodyFilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules)
             .rev()
             .peekable();
@@ -2178,6 +2241,18 @@ impl FilterEngine {
         modules: &[ModuleRef],
         sessions: Option<&RequestSessions>,
     ) {
+        // プロキシした応答のヘッダは持っていない（F-336: ステータスだけを見せる）
+        self.run_log_phase(modules, sessions, &mut Vec::new()).await;
+    }
+
+    /// ログの段（[`Self::on_log_with_modules`]）。`lent` は各モジュールの `proxy_on_log` の間だけ応答ヘッダとして読み取り
+    /// 専用で貸す（F-336。ローカル応答のヘッダ。写さない。呼んだ後は元へ戻っている）
+    async fn run_log_phase(
+        &self,
+        modules: &[ModuleRef],
+        sessions: Option<&RequestSessions>,
+        lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
         // F-329: ローカル応答の要求は要求の段の続きで `proxy_on_log`・`proxy_on_delete` を呼んだ。B-504: ログの段は
         // 1 要求に 1 回（呼ぶ箇所が増えたので、同じ要求でまた呼ばれても `proxy_on_log` を 2 回呼ばない）
         if sessions.is_some_and(RequestSessions::logged) {
@@ -2191,10 +2266,35 @@ impl FilterEngine {
         let resolved = resolve_effective_modules(&self.registry, modules);
 
         for (module, config) in resolved {
-            if let Err(e) = self.execute_on_log(module, config, sessions, status).await {
+            if let Err(e) = self
+                .execute_on_log(module, config, sessions, status, lent)
+                .await
+            {
                 ftlog::error!("[wasm:{}] on_log error: {}", module.name, e);
             }
         }
+    }
+
+    /// ローカル応答を返す前に、要求の並びがあればログの段（`proxy_on_log`・`proxy_on_delete`）を済ませる（F-336）。
+    /// 応答のステータスを要求の並びに置き、ローカル応答のヘッダを読み取り専用で貸す（写さない。返すときは元のまま）。
+    /// どのモジュールの数・`instance_reuse`・プロトコルでも、ログの段は応答を書く前に 1 回だけ走る（後の
+    /// `on_request_complete_async` は何もしない。B-504）。要求の並びの無い呼び出し（メッシュ）は今までどおり何もしない
+    async fn log_local_response(
+        &self,
+        modules: &[ModuleRef],
+        sessions: Option<&RequestSessions>,
+        local: &mut LocalResponse,
+    ) {
+        let Some(s) = sessions else {
+            return;
+        };
+        s.set_response_status(local.status_code);
+        if s.logged() {
+            return;
+        }
+        // 呼び出し元の future に本体を埋め込まない（ローカル応答の要求だけ。後の `on_log` は確保しないので、要求あたりの
+        // 確保の数は今と同じ。B-240）
+        Box::pin(self.run_log_phase(modules, Some(s), &mut local.headers)).await;
     }
 
     /// Execute on_log for specified modules ASYNCHRONOUSLY
@@ -2217,30 +2317,32 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
         status: u16,
+        lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> anyhow::Result<()> {
         // F-148: `config_size` に `configuration.len()` を渡すため、実体のバッファも必ず同じものを積む
         // （サイズだけ非ゼロで中身が空だと、モジュールが proxy_get_buffer(PluginConfiguration) で空を読む）。
         let mut sess = self
             .open_session_deferred(module, configuration, sessions)
             .await?;
-        // F-336: 応答のステータス（`response.code`・`:status`）
-        sess.store.data_mut().http_ctx.begin_log(status);
         if sess.slot.as_ref().is_some() {
-            return self.log_pooled(module, sess, sessions).await;
+            return self.log_pooled(module, sess, sessions, status, lent).await;
         }
 
         // Call proxy_on_log
         // Signature: (context_id) -> void
-        let mut ok = true;
-        if let Some(r) = exports::call(
+        // F-336: 呼ぶ間だけ応答のステータスとヘッダを貸す（トラップ・燃料切れ・締切でも戻す）
+        sess.store.data_mut().http_ctx.enter_log_phase(status, lent);
+        let called = exports::call(
             &mut sess.store,
             sess.instance,
             |e| &mut e.on_log,
             "proxy_on_log",
             sess.context_id,
         )
-        .await
-        {
+        .await;
+        sess.store.data_mut().http_ctx.leave_log_phase(lent);
+        let mut ok = true;
+        if let Some(r) = called {
             match r {
                 Ok(()) => {
                     ftlog::debug!(
@@ -2268,6 +2370,8 @@ impl FilterEngine {
         module: &LoadedModule,
         mut sess: Session,
         sessions: Option<&RequestSessions>,
+        status: u16,
+        lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> anyhow::Result<()> {
         let mut steps = [exports::Step::Log(sess.context_id); exports::MAX_STEPS];
         let mut n = 0;
@@ -2284,14 +2388,21 @@ impl FilterEngine {
             steps[n] = exports::Step::Delete(sess.context_id);
             n += 1;
         }
-        let chain = exports::call_chain(
+        // F-336: ログの段の間だけ応答を貸す（段が失敗しても返る）
+        let log = exports::LogView {
+            status,
+            headers: std::mem::take(lent),
+        };
+        let mut chain = exports::call_chain_with(
             &mut sess.store,
             sess.instance,
             &steps[..n],
             (self.limits, Window::Callback),
             None,
+            log,
         )
         .await;
+        *lent = std::mem::take(&mut chain.log_headers);
         match chain.error {
             Some(e) if chain.done < log_at => {
                 Self::release_session(module, sess, false, sessions, true);
@@ -2431,8 +2542,24 @@ impl FilterEngine {
 
     /// Execute on_request_trailers callback for specified modules
     ///
-    /// Called when request trailers are received (HTTP/2, gRPC).
+    /// Called when request trailers are received (HTTP/2, gRPC). With `sessions`, a local response
+    /// is logged (`proxy_on_log`) before it is returned, like the other phases.
     pub async fn on_request_trailers_with_modules(
+        &self,
+        modules: &[ModuleRef],
+        trailers: Vec<(Vec<u8>, Vec<u8>)>,
+        sessions: Option<&RequestSessions>,
+    ) -> FilterResult {
+        // F-336: 段そのものは今までどおり要求の並びを使わない（ローカル応答のログにだけ使う）
+        let mut r = self.request_trailers_phase(modules, trailers).await;
+        if let FilterResult::LocalResponse(local) = &mut r {
+            self.log_local_response(modules, sessions, local).await;
+        }
+        r
+    }
+
+    /// [`Self::on_request_trailers_with_modules`] の本体
+    async fn request_trailers_phase(
         &self,
         modules: &[ModuleRef],
         trailers: Vec<(Vec<u8>, Vec<u8>)>,

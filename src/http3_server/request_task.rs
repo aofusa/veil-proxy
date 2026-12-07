@@ -1213,6 +1213,7 @@ impl H3BufferedTask {
                                     Box::pin(wasm_engine.on_request_trailers_with_modules(
                                         &modules_to_apply,
                                         trailers_vec,
+                                        modules_to_apply.sessions(),
                                     ))
                                     .await
                                 {

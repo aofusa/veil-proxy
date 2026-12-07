@@ -1998,10 +1998,12 @@ mod instance_reuse_tests {
         );
         assert_eq!(engine.pooled_instances("baseline"), 0);
         // a の context は捨てたインスタンスにあったので、本文のフェーズは新しいインスタンスの新しい context で
-        // フィルタを通る（フィルタを飛ばさない）
+        // フィルタを通る（フィルタを飛ばさない）。本文の段のローカル応答は、返す前にログの段と削除の段まで済ませる（F-336）
         assert_eq!(post_body(&engine, Some(&a), "/baseline11", b"1"), 1);
-        assert_eq!(a.len(), 1);
+        assert!(a.logged());
+        assert_eq!(a.len(), 0);
         assert_eq!(engine.pooled_instances("baseline"), 1);
+        // プロトコルの後のログの段は何もしない（B-504）
         futures::executor::block_on(engine.on_log_with_modules(&modules(), Some(&a)));
         assert_eq!(a.len(), 0);
     }
@@ -3531,8 +3533,8 @@ mod f329_chained_request_tests {
         assert_eq!(after[4] - now[4], 2);
     }
 
-    // 本文の段の Pause（待つものが無い）とトラップは今までどおり `failure_policy` に従う。拒否の応答はモジュールが決めた
-    // ものではないので、ログの段は応答の後に呼ぶ
+    // 本文の段の Pause（待つものが無い）とトラップは今までどおり `failure_policy` に従う。拒否の応答もローカル応答なので、
+    // ログの段は返す前に済ませる（F-336。失敗したインスタンスは捨てたので、ログの段は新しいインスタンスで呼ぶ）
     #[test]
     fn body_phase_failures_follow_the_policy() {
         // Pause・トラップする本文
@@ -3542,7 +3544,7 @@ mod f329_chained_request_tests {
             let s = RequestSessions::default();
             let r = with_body(&closed, &["m"], 2, body, Some(&s));
             assert_eq!(status(&r), Some(503), "{body:?}");
-            assert!(!s.logged());
+            assert!(s.logged());
             log(&closed, &["m"], &s);
         }
         let open = build(&["m"], true, Some(FailurePolicy::FailOpen));
@@ -3562,7 +3564,7 @@ mod f329_chained_request_tests {
             status(&with_body(&closed, &["m"], 3, b"xxxx", Some(&s))),
             Some(503)
         );
-        assert!(!s.logged());
+        assert!(s.logged());
     }
 
     // 本文の段で変えた本文は上流へ届き、本文の段で足したヘッダは今までどおり届かない（本文の段に見せるヘッダは写し）。
@@ -3666,9 +3668,9 @@ mod f329_chained_request_tests {
     }
 
     // B-299: ヘッダの段がローカル応答を決めてからトラップしたら、応答は返すがログの段は続けて呼ばない（インスタンスは
-    // 捨て、ログの段は応答の後に新しいインスタンスで呼ぶ。今までと同じ）
+    // 捨てる）。ログの段は応答を返す前に新しいインスタンスで呼ぶ（F-336。以前は応答の後）
     #[test]
-    fn local_response_before_a_trap_is_logged_after_the_response() {
+    fn local_response_before_a_trap_is_logged_with_a_new_instance() {
         let f = build(&["m"], true, None);
         let _ = counts(&f);
         let s = RequestSessions::default();
@@ -3676,9 +3678,11 @@ mod f329_chained_request_tests {
             status(&with_body(&f, &["m"], 5, b"xxxx", Some(&s))),
             Some(403)
         );
-        assert!(!s.logged());
-        assert_eq!(f.engine.pooled_instances("m"), 0);
-        log(&f, &["m"], &s);
+        assert!(s.logged());
+        // ログの段のインスタンス（トラップしたものは捨てた）
+        assert_eq!(f.engine.pooled_instances("m"), 1);
+        let now = counts(&f);
+        assert_eq!((now[1], now[3], now[4]), (1, 1, 1), "{now:?}");
     }
 
     // ログの段のトラップ: 決まった応答は返し、インスタンスは捨てる（`on_failure` は呼ばない）
@@ -3714,7 +3718,7 @@ mod f329_chained_request_tests {
         // 本文の段: `failure_policy` に従う
         let s = RequestSessions::default();
         assert_eq!(status(&with_body(&f, &["m"], 2, SPIN, Some(&s))), Some(503));
-        assert!(!s.logged());
+        assert!(s.logged());
         log(&f, &["m"], &s);
         let open = build(&["m"], true, Some(FailurePolicy::FailOpen));
         let s = RequestSessions::default();
@@ -3765,7 +3769,7 @@ mod f329_chained_request_tests {
     }
 
     // 続けて呼ばない経路（2 つ以上のモジュール・使い回さないモジュール・要求の並びが無い）は今までどおり段ごとに呼ぶ。
-    // ローカル応答のログは応答の後
+    // ローカル応答のログの段も、要求の並びがあれば返す前に済ませる（F-336。要求の並びが無ければ呼ばない）
     #[test]
     fn other_routes_keep_separate_calls() {
         let two = build(&["m", "n"], true, None);
@@ -3779,7 +3783,7 @@ mod f329_chained_request_tests {
             status(&with_body(&two, &["m", "n"], 1, b"hello", Some(&s))),
             Some(403)
         );
-        assert!(!s.logged());
+        assert!(s.logged());
         log(&two, &["m", "n"], &s);
 
         let fresh = build(&["m"], false, None);
@@ -3788,7 +3792,7 @@ mod f329_chained_request_tests {
             status(&with_body(&fresh, &["m"], 2, b"x", Some(&s))),
             Some(413)
         );
-        assert!(!s.logged());
+        assert!(s.logged());
 
         let reuse = build(&["m"], true, None);
         assert_eq!(status(&with_body(&reuse, &["m"], 2, b"x", None)), Some(413));
@@ -3859,10 +3863,10 @@ mod f329_chained_request_tests {
         assert_eq!(f.engine.pool_generation("m"), 0);
     }
 
-    // B-299 の本文の段: 本文の段がローカル応答を決めてからトラップしたら、応答は返し、ログの段は応答の後に新しい
-    // インスタンスで呼ぶ（ヘッダの段と同じ）
+    // B-299 の本文の段: 本文の段がローカル応答を決めてからトラップしたら、応答は返し、ログの段は返す前に新しい
+    // インスタンスで呼ぶ（ヘッダの段と同じ。F-336）
     #[test]
-    fn body_phase_local_response_before_a_trap_is_logged_after_the_response() {
+    fn body_phase_local_response_before_a_trap_is_logged_with_a_new_instance() {
         let f = build(&["m"], true, None);
         let _ = counts(&f);
         let s = RequestSessions::default();
@@ -3870,8 +3874,8 @@ mod f329_chained_request_tests {
             status(&with_body(&f, &["m"], 2, b"xxxxxxx", Some(&s))),
             Some(413)
         );
-        assert!(!s.logged());
-        assert_eq!(f.engine.pooled_instances("m"), 0);
+        assert!(s.logged());
+        assert_eq!(f.engine.pooled_instances("m"), 1);
         log(&f, &["m"], &s);
         // ログの段は新しいインスタンスで 1 回（その後の `counts` の要求の分は数えない）
         let now = counts(&f);
@@ -3962,12 +3966,15 @@ mod f336_on_log_tests {
 
     /// ログの段で `response.code`・応答ヘッダの `:status` と `x-l`・応答ヘッダの表へ `x-w` を足した結果・`source.address`
     /// を共有データの `rec` に書き（`code|status|x-l|書き込みの結果|address`。`response.code` が無ければ `--------`）、
-    /// `n`（4 バイトの LE）に呼ばれた回数を数えるモジュール。要求のパスの 2〜3 バイト目で振る舞いを変える:
+    /// `n`（4 バイトの LE）に呼ばれた回数を数えるモジュール。要求のパス（`/<ルート 1 文字>/<タグ>`。自己完結型 E2E でも
+    /// 使う）の 4〜5 バイト目で振る舞いを変える:
     ///
-    /// - `/du…`（`/dump/<key>`）: 共有データの `<key>` を本文にして 200 を返す（ログの段は記録しない）
-    /// - `/lh`: 要求ヘッダの段で 403（`x-l: h`）を返す。`/lt`: 同じく 403（`x-l: t`）を返し、ログの段は記録した後に
-    ///   トラップする。`/ls`: 同じく 403（`x-l: s`）を返し、ログの段は記録した後に終わらない
-    /// - `/lb`: 要求本文の段で 413（`x-l: b`）を返す。`/lr`: 応答ヘッダの段で 451（`x-l: r`）を返す
+    /// - `du`（`/<r>/dump/<key>`）: 共有データの `<key>` を本文にして 200 を返す（ログの段は記録しない）
+    /// - `lh`: 要求ヘッダの段で 403（`x-l: h`）を返す。`lt`: 同じく 403（`x-l: t`）を返し、ログの段は記録した後に
+    ///   トラップする。`ls`: 同じく 403（`x-l: s`）を返し、ログの段は記録した後に終わらない
+    /// - `lb`: 要求本文の段で 413（`x-l: b`）を返す。`lr`: 応答ヘッダの段で 451（`x-l: r`）を返す。`lp`: 応答本文の段で
+    ///   502（`x-l: p`）を返す
+    /// - 要求のトレーラの段（パスは見えない）は 431（`x-l: q`）を返す
     /// - それ以外: 続ける
     const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
@@ -4003,24 +4010,24 @@ mod f336_on_log_tests {
     (local.set $p (global.get $bump))
     (global.set $bump (i32.add (global.get $bump) (local.get $n)))
     (local.get $p))
-  ;; 要求のパスの 2〜3 バイト目（`/lh` は "lh"）。短ければ 0
+  ;; 要求のパスの 4〜5 バイト目（`/u/lh` は "lh"）。短ければ 0
   (func $tag (result i32)
     (if (call $prop (i32.const 0) (i32.const 12) (i32.const 200) (i32.const 204))
       (then (return (i32.const 0))))
-    (if (i32.lt_u (i32.load (i32.const 204)) (i32.const 3))
+    (if (i32.lt_u (i32.load (i32.const 204)) (i32.const 5))
       (then (return (i32.const 0))))
-    (i32.load16_u (i32.add (i32.load (i32.const 200)) (i32.const 1))))
+    (i32.load16_u (i32.add (i32.load (i32.const 200)) (i32.const 3))))
   ;; `x-l: <v>` を付けたローカル応答
   (func $local (param $status i32) (param $v i32)
     (i32.store8 (i32.const 112) (local.get $v))
     (drop (call $slr (local.get $status) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
       (i32.const 96) (i32.const 18) (i32.const -1))))
-  ;; `/dump/<key>`
+  ;; `/<r>/dump/<key>`
   (func $dump
     (local $k i32) (local $kl i32)
     (drop (call $prop (i32.const 0) (i32.const 12) (i32.const 200) (i32.const 204)))
-    (local.set $k (i32.add (i32.load (i32.const 200)) (i32.const 6)))
-    (local.set $kl (i32.sub (i32.load (i32.const 204)) (i32.const 6)))
+    (local.set $k (i32.add (i32.load (i32.const 200)) (i32.const 8)))
+    (local.set $kl (i32.sub (i32.load (i32.const 204)) (i32.const 8)))
     (i32.store (i32.const 208) (i32.const 0))
     (i32.store (i32.const 212) (i32.const 0))
     (if (i32.gt_s (local.get $kl) (i32.const 0))
@@ -4060,6 +4067,13 @@ mod f336_on_log_tests {
     (if (i32.eq (call $tag) (i32.const 0x726c))
       (then (call $local (i32.const 451) (i32.const 0x72)) (return (i32.const 1))))
     (i32.const 0))
+  (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
+    (if (i32.eq (call $tag) (i32.const 0x706c))
+      (then (call $local (i32.const 502) (i32.const 0x70)) (return (i32.const 1))))
+    (i32.const 0))
+  (func (export "proxy_on_request_trailers") (param i32 i32) (result i32)
+    (call $local (i32.const 431) (i32.const 0x71))
+    (i32.const 1))
   (func (export "proxy_on_log") (param i32)
     (local $t i32)
     (local.set $t (call $tag))
@@ -4097,14 +4111,36 @@ mod f336_on_log_tests {
         /// `response.code`（無ければ `None`）
         code: Option<u64>,
         status: Vec<u8>,
+        /// 応答ヘッダの `x-l`
+        header: Vec<u8>,
+        /// ログの段で応答ヘッダの表へ書いた結果（Proxy-Wasm の状態）
+        write: u8,
     }
 
     fn parse(v: &[u8]) -> Record {
         let (code, rest) = v.split_at(8);
         let code = (code != b"--------").then(|| u64::from_le_bytes(code.try_into().unwrap()));
         let mut parts = rest[1..].split(|&b| b == b'|');
-        let status = parts.next().unwrap_or_default().to_vec();
-        Record { code, status }
+        let mut next = || parts.next().unwrap_or_default().to_vec();
+        let (status, header, write) = (next(), next(), next());
+        Record {
+            code,
+            status,
+            header,
+            write: write[0] - b'0',
+        }
+    }
+
+    /// ローカル応答のステータスとヘッダ
+    fn local(r: &FilterResult) -> Option<(u16, &[(Vec<u8>, Vec<u8>)])> {
+        match r {
+            FilterResult::LocalResponse(resp) => Some((resp.status_code, &resp.headers[..])),
+            FilterResult::Continue { .. } => None,
+        }
+    }
+
+    fn x_l(v: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![(b"x-l".to_vec(), vec![v])]
     }
 
     struct Fixture {
@@ -4145,6 +4181,7 @@ mod f336_on_log_tests {
                         allow_request_body_read: true,
                         allow_response_headers_read: true,
                         allow_response_headers_write: true,
+                        allow_response_body_read: true,
                         allowed_properties: vec!["*".to_string()],
                         ..Default::default()
                     },
@@ -4262,7 +4299,7 @@ mod f336_on_log_tests {
             ];
             for (n, (upstream, sent, want)) in cases.into_iter().enumerate() {
                 let m = f.modules();
-                assert_eq!(status(&f.request(&m, "/p", None)), None);
+                assert_eq!(status(&f.request(&m, "/u/p", None)), None);
                 if let Some(s) = upstream {
                     assert_eq!(status(&f.response(&m, s)), None);
                 }
@@ -4272,38 +4309,153 @@ mod f336_on_log_tests {
                 assert_eq!(rec.code, want, "reuse={reuse} {upstream:?} {sent}");
                 let shown = want.map(|c| c.to_string().into_bytes()).unwrap_or_default();
                 assert_eq!(rec.status, shown, "reuse={reuse} {upstream:?} {sent}");
+                // プロキシした応答のヘッダは見せない。ログの段の表は書けない
+                assert_eq!(rec.header, b"");
+                assert_eq!(rec.write, crate::wasm::PROXY_RESULT_BAD_ARGUMENT as u8);
                 assert_eq!(count as usize, n + 1, "on_log runs once per request");
             }
         }
     }
 
-    // ローカル応答の要求は、どの経路（1 回の出入り・段ごと・2 つのモジュール）でもその応答のステータス
+    // ローカル応答の要求は、どの経路（1 回の出入り・段ごと・2 つのモジュール）・どの段でも、返す前にログの段を済ませる。
+    // ログの段からはその応答のステータスとヘッダが読め（書けない）、返す応答は元のまま
     #[test]
-    fn on_log_sees_the_local_response_status() {
+    fn on_log_sees_the_local_response_before_it_is_returned() {
         for (i, (count, reuse)) in [(1, true), (1, false), (2, true)].into_iter().enumerate() {
             let f = build(&format!("local{i}"), count, reuse);
-            for (n, (path, body, want)) in [
-                ("/lh", None, 403),
-                ("/lb", Some(&b"xx"[..]), 413),
-                ("/lr", None, 451),
+            for (n, (path, body, want, v)) in [
+                ("/u/lh", None, 403, b'h'),
+                ("/u/lb", Some(&b"xx"[..]), 413, b'b'),
+                ("/u/lr", None, 451, b'r'),
             ]
             .into_iter()
             .enumerate()
             {
                 let m = f.modules();
                 let mut r = f.request(&m, path, body);
-                if path == "/lr" {
+                if path == "/u/lr" {
                     assert_eq!(status(&r), None);
                     r = f.response(&m, 200);
                 }
-                assert_eq!(status(&r), Some(want), "{path} {count} {reuse}");
-                f.complete(&m, want);
+                let what = format!("{path} count={count} reuse={reuse}");
+                assert_eq!(local(&r), Some((want, &x_l(v)[..])), "{what}");
+                assert!(m.sessions().unwrap().logged(), "{what}");
                 let (rec, logged) = f.record(0);
                 let rec = rec.unwrap();
-                assert_eq!(rec.code, Some(u64::from(want)), "{path} {count} {reuse}");
-                assert_eq!(rec.status, want.to_string().into_bytes());
-                assert_eq!(logged as usize, n + 1, "{path} {count} {reuse}");
+                assert_eq!(rec.code, Some(u64::from(want)), "{what}");
+                assert_eq!(rec.status, want.to_string().into_bytes(), "{what}");
+                assert_eq!(rec.header, [v], "{what}");
+                assert_eq!(
+                    rec.write,
+                    crate::wasm::PROXY_RESULT_BAD_ARGUMENT as u8,
+                    "{what}"
+                );
+                // プロトコルの後の呼び出しは何もしない（B-504）
+                f.complete(&m, want);
+                assert_eq!(f.record(0).1 as usize, n + 1, "{what}");
+                assert_eq!(logged as usize, n + 1, "{what}");
             }
         }
+    }
+
+    // 段を別に呼ぶ経路（プロトコルの本文の段・トレーラの段）のローカル応答も、返す前にログの段を済ませる
+    #[test]
+    fn separate_body_and_trailer_phases_log_the_local_response() {
+        for (i, (count, reuse)) in [(1, true), (1, false), (2, true)].into_iter().enumerate() {
+            let f = build(&format!("phases{i}"), count, reuse);
+            let what = format!("count={count} reuse={reuse}");
+            let body = || bytes::Bytes::from_static(b"xx");
+            // 要求本文の段
+            let m = f.modules();
+            assert_eq!(status(&f.request(&m, "/u/lb", None)), None);
+            let r = futures::executor::block_on(f.engine.on_request_body_with_modules_async(
+                &m,
+                body(),
+                true,
+            ));
+            assert!(
+                matches!(&r, crate::wasm::BodyFilterResult::LocalResponse(l) if l.status_code == 413 && l.headers == x_l(b'b')),
+                "{what}"
+            );
+            assert!(m.sessions().unwrap().logged(), "{what}");
+            assert_eq!(f.record(0).0.unwrap().header, b"b", "{what}");
+            // 応答本文の段
+            let m = f.modules();
+            assert_eq!(status(&f.request(&m, "/u/lp", None)), None);
+            assert_eq!(status(&f.response(&m, 200)), None);
+            let r = futures::executor::block_on(f.engine.on_response_body_with_modules_async(
+                &m,
+                body(),
+                true,
+            ));
+            assert!(
+                matches!(&r, crate::wasm::BodyFilterResult::LocalResponse(l) if l.status_code == 502 && l.headers == x_l(b'p')),
+                "{what}"
+            );
+            assert!(m.sessions().unwrap().logged(), "{what}");
+            let rec = f.record(0).0.unwrap();
+            assert_eq!(
+                (rec.code, &rec.header[..]),
+                (Some(502), &b"p"[..]),
+                "{what}"
+            );
+            // 要求のトレーラの段
+            let m = f.modules();
+            assert_eq!(status(&f.request(&m, "/u/p", None)), None);
+            let r = futures::executor::block_on(f.engine.on_request_trailers_with_modules(
+                &m,
+                vec![(b"t".to_vec(), b"1".to_vec())],
+                m.sessions(),
+            ));
+            assert_eq!(local(&r), Some((431, &x_l(b'q')[..])), "{what}");
+            assert!(m.sessions().unwrap().logged(), "{what}");
+            let rec = f.record(0).0.unwrap();
+            assert_eq!(
+                (rec.code, &rec.header[..]),
+                (Some(431), &b"q"[..]),
+                "{what}"
+            );
+            assert_eq!(f.record(0).1, 3, "{what}");
+        }
+    }
+
+    // ログの段がトラップしても、終わらずに打ち切られても、貸したヘッダは戻る（返す応答は元のまま）
+    #[test]
+    fn local_response_headers_come_back_after_a_failed_log_phase() {
+        for (i, (count, reuse)) in [(1, true), (1, false), (2, true)].into_iter().enumerate() {
+            let f = build(&format!("fail{i}"), count, reuse);
+            for (path, v) in [("/u/lt", b't'), ("/u/ls", b's')] {
+                let what = format!("{path} count={count} reuse={reuse}");
+                let m = f.modules();
+                let r = f.request(&m, path, None);
+                assert_eq!(local(&r), Some((403, &x_l(v)[..])), "{what}");
+                assert!(m.sessions().unwrap().logged(), "{what}");
+                // ログの段はトラップする前に記録した
+                assert_eq!(f.record(0).0.unwrap().header, [v], "{what}");
+            }
+            // 次の要求も今までどおり（トラップしたインスタンスは捨てた）
+            let m = f.modules();
+            assert_eq!(status(&f.request(&m, "/u/p", None)), None);
+            f.complete(&m, 200);
+            assert_eq!(f.record(0).0.unwrap().code, Some(200));
+        }
+    }
+
+    // 要求の並びの無い呼び出し（メッシュ）は今までどおり: ローカル応答を返す前にログの段を呼ばない
+    #[test]
+    fn calls_without_request_sessions_do_not_log_the_local_response() {
+        let f = build("shared", 1, true);
+        let m = WasmModules::shared(Arc::new(vec![ModuleRef::from_name(&f.names[0])]));
+        let r = futures::executor::block_on(f.engine.on_request_headers_with_modules_async(
+            &m,
+            Arc::from("/u/lh"),
+            Arc::from("GET"),
+            vec![],
+            Arc::from("192.0.2.7"),
+            true,
+        ));
+        assert_eq!(local(&r), Some((403, &x_l(b'h')[..])));
+        let (rec, n) = f.record(0);
+        assert!(rec.is_none() && n == 0);
     }
 }

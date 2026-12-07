@@ -219,6 +219,10 @@ pub struct HttpContext {
     // === Local Response ===
     /// Local response to send (if set)
     pub local_response: Option<LocalResponse>,
+    /// The log phase (`proxy_on_log`) is running: the header and trailer maps are read-only
+    // F-336: Envoy と同じく、ログの段のヘッダ・トレーラの表への書き込みは `BadArgument`（貸したローカル応答のヘッダを
+    // 書き換えさせない）
+    pub log_phase: bool,
 
     // === Network Filter (L4, F-133) ===
     /// Downstream (client → proxy) connection data（`BufferType::DownstreamData=2`）。
@@ -394,6 +398,7 @@ impl HttpContext {
             response_headers_modified: false,
             response_body_modified: false,
             local_response: None,
+            log_phase: false,
             downstream_data: BodyBuffer::empty(),
             downstream_data_modified: false,
             upstream_data: BodyBuffer::empty(),
@@ -468,6 +473,7 @@ impl HttpContext {
             response_headers_modified,
             response_body_modified,
             local_response,
+            log_phase,
             downstream_data,
             downstream_data_modified,
             upstream_data,
@@ -528,6 +534,7 @@ impl HttpContext {
         *response_headers_modified = false;
         *response_body_modified = false;
         *local_response = None;
+        *log_phase = false;
         *downstream_data = BodyBuffer::empty();
         *downstream_data_modified = false;
         *upstream_data = BodyBuffer::empty();
@@ -724,15 +731,28 @@ impl HttpContext {
     /// ローカル応答の要求の `proxy_on_log` の前に、context を応答の後に別に呼んでいたログの段と同じ見え方にする（F-329）。
     /// 要求の段の値（ヘッダ・本文・トレーラ・クライアントの IP・ゲストが置いたプロパティ・メトリクス・ローカル応答等）を
     /// 消し、context の ID・要求の属性・メソッドとパス（[`HttpContext::set_request_line`]）だけを残す（段の間の `recycle` と
-    /// セッションが入れ直す要求の属性〈`set_request_attrs`〉の後と同じ）。ログの段の値は続けて [`Self::begin_log`] で置く
+    /// セッションが入れ直す要求の属性〈`set_request_attrs`〉の後と同じ）。ログの段の応答の値は続けて
+    /// [`Self::enter_log_phase`] で置く
     pub(crate) fn enter_log(&mut self) {
         self.reset_values(Keep::RequestLine);
     }
 
-    /// `proxy_on_log` の直前に、ログの段に見せる値を置く（F-336）: 応答のステータス（`response.code`・応答ヘッダの表の
-    /// `:status`。0 は無い）。context のほかの値は変えない（`proxy_on_context_create` が置いた値をログの段で使う）
-    pub(crate) fn begin_log(&mut self, status: u16) {
+    /// `proxy_on_log` の直前（F-336）: 応答のステータス（`response.code`・応答ヘッダの表の `:status`。0 は無い）を置き、
+    /// `lent`（ローカル応答のヘッダ。プロキシした応答は空）を応答ヘッダの表と入れ替えて読み取り専用で見せる（写さない。
+    /// ヘッダ・トレーラの表への書き込みは `BadArgument`）。context のほかの値は変えない（`proxy_on_context_create` が
+    /// 置いた値をログの段で使う）。呼んだ後は、ゲストがトラップしても必ず [`Self::leave_log_phase`] で戻す
+    pub(crate) fn enter_log_phase(&mut self, status: u16, lent: &mut Vec<(Vec<u8>, Vec<u8>)>) {
         self.response_status = status;
+        std::mem::swap(&mut self.response_headers, lent);
+        self.log_phase = true;
+    }
+
+    /// `proxy_on_log` の後（F-336）: 貸したヘッダを `lent` へ戻し、ログの段の値を消す（続く `proxy_on_delete` には
+    /// 見せない。Envoy と同じ）
+    pub(crate) fn leave_log_phase(&mut self, lent: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+        std::mem::swap(&mut self.response_headers, lent);
+        self.response_status = 0;
+        self.log_phase = false;
     }
 
     /// Get next gRPC call ID

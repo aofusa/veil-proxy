@@ -67,6 +67,17 @@ struct ChainIo {
     upstream_headers: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `LogLocal` の段の前に context から取り出したローカル応答
     local: Option<LocalResponse>,
+    /// `Log` の段に見せる応答（F-336）
+    log: LogView,
+}
+
+/// ログの段（[`Step::Log`]）に見せる応答（F-336。[`call_chain_with`]）
+#[derive(Default)]
+pub(crate) struct LogView {
+    /// 応答のステータス（0 は無い）
+    pub(crate) status: u16,
+    /// 読み取り専用で貸す応答ヘッダ（ローカル応答のヘッダ。プロキシした応答は空）。[`Chain::log_headers`] で返す
+    pub(crate) headers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// 1 回のファイバーの出入りで続けて呼べる段の数（作成・ヘッダ・本文・ログ・削除）
@@ -84,7 +95,7 @@ pub(crate) enum Step {
     /// 置き（F-330: 写さない。本文の段のヘッダの書き換えは上流へ届かない。`HttpContext::enter_request_body`）、
     /// [`call_chain`] に預けた本文を置く（ヘッダの段からは本文が見えない）。別の呼び出しで呼んでいたときと同じ
     RequestBody(i32, i32),
-    /// `proxy_on_log(context_id)`
+    /// `proxy_on_log(context_id)`。呼ぶ間だけ [`LogView`] の応答を context に貸す（F-336）
     Log(i32),
     /// ローカル応答の要求の `proxy_on_log(context_id)`（F-329）。ローカル応答が決まっていて、保留の外部呼び出しが無い
     /// ときだけ呼ぶ。呼ぶ前に、燃料と締切を入れ直し、ローカル応答を [`Chain::local`] へ取り出し（ログの段で
@@ -113,6 +124,8 @@ pub(crate) struct Chain {
     pub(crate) upstream_headers: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `LogLocal` の段に入ったときの、決まっていたローカル応答
     pub(crate) local: Option<LocalResponse>,
+    /// [`call_chain_with`] に渡した [`LogView::headers`]（F-336。段が失敗しても返す）
+    pub(crate) log_headers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Chain {
@@ -125,6 +138,7 @@ impl Chain {
             error: Some(e),
             upstream_headers: None,
             local: None,
+            log_headers: Vec::new(),
         }
     }
 
@@ -276,12 +290,26 @@ where
 ///   （別に呼んでいたときと同じ上限）。
 /// - `RequestBody`・`LogLocal` は条件つきの段（[`Step`]）。満たさなければそこで止める（エラーではない）。
 /// - `body` は `RequestBody` の段で context に置く本文。
+/// - `Log`・`LogLocal` の段を呼ぶ間だけ、応答のステータスとヘッダを読み取り専用で context に貸す（F-336。`LogLocal` は
+///   その要求のローカル応答、`Log` は [`call_chain_with`] の [`LogView`]）。
 pub(crate) async fn call_chain(
     store: &mut Store<HostState>,
     instance: Instance,
     steps: &[Step],
     arm: (Limits, Window),
     body: Option<bytes::Bytes>,
+) -> Chain {
+    call_chain_with(store, instance, steps, arm, body, LogView::default()).await
+}
+
+/// [`call_chain`] に、`Log` の段に見せる応答（F-336）を足したもの。貸したヘッダは [`Chain::log_headers`] で返す
+pub(crate) async fn call_chain_with(
+    store: &mut Store<HostState>,
+    instance: Instance,
+    steps: &[Step],
+    arm: (Limits, Window),
+    body: Option<bytes::Bytes>,
+    log: LogView,
 ) -> Chain {
     // ホスト関数の中では呼び出し元のインスタンスを引けないので、段のエクスポートを先に引いておく
     for step in steps {
@@ -314,7 +342,11 @@ pub(crate) async fn call_chain(
         Export::Present(f) => f,
         _ => match Func::wrap(&mut *store, run_chain).typed::<(), ()>(&*store) {
             Ok(f) => f,
-            Err(e) => return Chain::failed(e),
+            Err(e) => {
+                let mut chain = Chain::failed(e);
+                chain.log_headers = log.headers;
+                return chain;
+            }
         },
     };
     {
@@ -325,6 +357,7 @@ pub(crate) async fn call_chain(
         }
         io.arm = Some(arm);
         io.body = body;
+        io.log = log;
     }
     let r = chain.call_async(&mut *store, ()).await;
     let e = &mut store.data_mut().exports;
@@ -338,6 +371,7 @@ pub(crate) async fn call_chain(
         error: r.err(),
         upstream_headers: io.upstream_headers,
         local: io.local,
+        log_headers: io.log.headers,
     }
 }
 
@@ -376,7 +410,16 @@ fn run_chain(mut caller: Caller<'_, HostState>) -> anyhow::Result<()> {
                 super::metering::arm(&mut caller, &limits, window)?;
             }
         }
+        // F-336: ログの段の間だけ応答のステータスとヘッダ（読み取り専用）を context に貸す。トラップ・燃料切れ・締切でも
+        // `r?` の前に戻す（戻し忘れると空のヘッダの応答を送る）
+        let log = matches!(step, Step::Log(_) | Step::LogLocal(_));
+        if log {
+            lend_log(caller.data_mut(), step, true);
+        }
         let r = run_step(&mut caller, step);
+        if log {
+            lend_log(caller.data_mut(), step, false);
+        }
         // 段が失敗しても燃料は記録する（本文の段を別に呼んでいたときはトラップでも記録した）
         let fuel = arm.and_then(|(limits, _)| super::metering::fuel_consumed(&caller, &limits));
         let io = &mut caller.data_mut().exports.chain_io;
@@ -385,6 +428,22 @@ fn run_chain(mut caller: Caller<'_, HostState>) -> anyhow::Result<()> {
         io.done = i + 1;
     }
     Ok(())
+}
+
+/// ログの段の前後（[`run_chain`]）に応答のヘッダを context と貸し借りする（F-336。`enter` で貸し、`!enter` で戻す）。
+/// `LogLocal` はその要求のローカル応答、`Log` は呼び出し元が渡した [`LogView`] を見せる
+fn lend_log(state: &mut HostState, step: Step, enter: bool) {
+    let io = &mut state.exports.chain_io;
+    let (status, headers) = match (step, io.local.as_mut()) {
+        (Step::LogLocal(_), Some(local)) => (local.status_code, &mut local.headers),
+        (Step::LogLocal(_), None) => return,
+        _ => (io.log.status, &mut io.log.headers),
+    };
+    if enter {
+        state.http_ctx.enter_log_phase(status, headers);
+    } else {
+        state.http_ctx.leave_log_phase(headers);
+    }
 }
 
 /// 条件つきの段をどうするか（[`enter_step`]）
@@ -443,20 +502,17 @@ fn enter_step(caller: &mut Caller<'_, HostState>, step: Step) -> Enter {
             let Some(local) = ctx.local_response.take() else {
                 return Enter::Stop;
             };
-            let status = local.status_code;
             exports.chain_io.local = Some(local);
             if present(&exports.on_log).is_none() {
                 // 続く削除の段にもログの段と同じ見え方を渡す（別に呼んでいたときは応答の後の 1 回の呼び出しで、
                 // ログ・削除とも要求の属性だけが見えた）。どちらも無ければ context を作り直さない
                 if present(&exports.on_delete).is_some() {
                     ctx.enter_log();
-                    ctx.begin_log(status);
                 }
                 return Enter::Pass;
             }
+            // 応答のステータスとヘッダは段を呼ぶ間だけ貸す（F-336。`lend_log`）
             ctx.enter_log();
-            // F-336: ログの段に応答のステータス（`response.code`・`:status`）を見せる
-            ctx.begin_log(status);
             Enter::Run
         }
         _ => Enter::Run,
@@ -1086,8 +1142,7 @@ mod tests {
             (&*ctx.request_method, &*ctx.request_path),
             ("POST", "/p?q=1")
         );
-        // F-336: ログの段に見せたステータスは削除の段の後も context に残る（インスタンスへ戻すときの `recycle` が消す）
-        assert_eq!(ctx.response_status, 401);
+        assert_eq!(ctx.response_status, 0);
     }
 
     // 保留の外部呼び出しがあれば条件つきの段の前で止める（呼び出し元が今の経路で解決して続ける）。本文も context も変えない

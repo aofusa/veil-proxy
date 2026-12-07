@@ -328,6 +328,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "env",
         "proxy_set_header_map_pairs",
         |mut caller: Caller<'_, HostState>, map_type: i32, map_ptr: i32, map_size: i32| -> i32 {
+            // F-336: ログの段の表は読み取り専用（Envoy と同じ。貸したローカル応答のヘッダを書き換えさせない）
+            if caller.data().http_ctx.log_phase {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
             // F-134: 読み取り専用/未知の MapType は capability に関わらず BadArgument
             if !is_writable_map_type(map_type) {
                 return PROXY_RESULT_BAD_ARGUMENT;
@@ -482,6 +486,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
          value_ptr: i32,
          value_size: i32|
          -> i32 {
+            // F-336: ログの段の表は読み取り専用（Envoy と同じ。貸したローカル応答のヘッダを書き換えさせない）
+            if caller.data().http_ctx.log_phase {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
             // F-134: 読み取り専用/未知の MapType は capability に関わらず BadArgument
             if !is_writable_map_type(map_type) {
                 return PROXY_RESULT_BAD_ARGUMENT;
@@ -545,6 +553,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
          value_ptr: i32,
          value_size: i32|
          -> i32 {
+            // F-336: ログの段の表は読み取り専用（Envoy と同じ。貸したローカル応答のヘッダを書き換えさせない）
+            if caller.data().http_ctx.log_phase {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
             // F-134: 読み取り専用/未知の MapType は capability に関わらず BadArgument（他の書き込みと同じ。B-408）
             if !is_writable_map_type(map_type) {
                 return PROXY_RESULT_BAD_ARGUMENT;
@@ -609,6 +621,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "env",
         "proxy_remove_header_map_value",
         |mut caller: Caller<'_, HostState>, map_type: i32, key_ptr: i32, key_size: i32| -> i32 {
+            // F-336: ログの段の表は読み取り専用（Envoy と同じ。貸したローカル応答のヘッダを書き換えさせない）
+            if caller.data().http_ctx.log_phase {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
             // F-134: 読み取り専用/未知の MapType は capability に関わらず BadArgument
             if !is_writable_map_type(map_type) {
                 return PROXY_RESULT_BAD_ARGUMENT;
