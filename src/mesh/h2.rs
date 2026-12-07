@@ -38,6 +38,7 @@ impl H2Service for MeshH2Service {
             body_timeout_secs: 0,
             // メッシュは要求のタスクが自分のルーティングで上流を決める
             route: None,
+            denied: None,
         }
     }
 
