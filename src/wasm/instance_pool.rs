@@ -267,6 +267,9 @@ pub struct RequestSessions {
     request_line: std::cell::OnceCell<(Arc<str>, Arc<str>)>,
     /// ログの段を呼んだ（ローカル応答の要求の要求の段の続き〈F-329〉か `on_log`。後の `on_log` は何もしない。B-504）
     logged: std::cell::Cell<bool>,
+    /// 応答のステータス（F-336。`on_log` の context の `response.code`・`:status`。0 はまだ無い）。エンジンが応答ヘッダの段の
+    /// 入口とローカル応答を決めたときに置き、プロトコルの側が送った値で上書きする（`on_request_complete_async`）
+    response_status: std::cell::Cell<u16>,
 }
 
 pub(crate) struct SessionEntry {
@@ -322,11 +325,13 @@ impl RequestSessions {
             request_info,
             request_line,
             logged,
+            response_status,
         } = self;
         Self::finish(entries.get_mut());
         *request_info = std::cell::OnceCell::new();
         *request_line = std::cell::OnceCell::new();
         logged.set(false);
+        response_status.set(0);
     }
 
     /// 要求の終わり: `proxy_on_delete` していない context は、インスタンスを次に使うときに消す
@@ -366,6 +371,18 @@ impl RequestSessions {
     /// ログの段を呼んだか（F-329・B-504。後の `on_log` を飛ばす）
     pub fn logged(&self) -> bool {
         self.logged.get()
+    }
+
+    /// 応答のステータスを置く（F-336。後に置いた値が勝つ。0 は「分からない」なので何もしない）
+    pub fn set_response_status(&self, status: u16) {
+        if status != 0 {
+            self.response_status.set(status);
+        }
+    }
+
+    /// 応答のステータス（F-336。0 はまだ無い）
+    pub fn response_status(&self) -> u16 {
+        self.response_status.get()
     }
 
     pub(crate) fn find(
@@ -456,6 +473,10 @@ mod tests {
         });
         s.set_request_line(&Arc::from("POST"), &Arc::from("/p"));
         s.set_logged();
+        // F-336: 0 は「分からない」で、置いた値を消さない
+        s.set_response_status(502);
+        s.set_response_status(0);
+        assert_eq!(s.response_status(), 502);
         let addr = Rc::as_ptr(&s);
         // ほかに参照があるうちは使い回さない
         let other = Rc::clone(&s);
@@ -467,6 +488,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(&s), addr);
         assert_eq!(s.len(), 0);
         assert!(s.request_info().is_none() && s.request_line().is_none() && !s.logged());
+        assert_eq!(s.response_status(), 0);
         // 次の要求の値は置ける
         s.set_request_line(&Arc::from("GET"), &Arc::from("/g"));
         assert_eq!(&*s.request_line().unwrap().1, "/g");

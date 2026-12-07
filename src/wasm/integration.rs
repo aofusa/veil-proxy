@@ -112,16 +112,24 @@ fn release_request_strs() {
 }
 
 /// 要求の終わり（`on_log`）。`instance_reuse` のモジュールはここで要求の http context を消す（B-177）。
-/// エンジンは要求の並びが持つもの（要求の入口で置いた。B-501）
-pub async fn on_request_complete_async(modules: &crate::wasm_plugin_config::WasmModules) {
+/// エンジンは要求の並びが持つもの（要求の入口で置いた。B-501）。
+///
+/// `status` はクライアントへ送った応答のステータス（F-336。ログの段の `response.code`・`:status`）。0 は分からない
+/// （エンジンが応答ヘッダの段・ローカル応答で置いた値のまま）
+pub async fn on_request_complete_async(
+    modules: &crate::wasm_plugin_config::WasmModules,
+    status: u16,
+) {
     // F-329: ローカル応答の要求は、要求の段の続きで `proxy_on_log`・`proxy_on_delete` を呼び終えている（B-504: ログの段を
     // もう呼んだ要求も）
-    if modules.is_empty()
-        || modules
-            .sessions()
-            .is_some_and(super::RequestSessions::logged)
-    {
+    if modules.is_empty() {
         return;
+    }
+    if let Some(s) = modules.sessions() {
+        if s.logged() {
+            return;
+        }
+        s.set_response_status(status);
     }
     if let Some(engine) = modules.engine() {
         engine.on_log_with_modules_async(modules).await;

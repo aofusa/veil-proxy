@@ -80,9 +80,12 @@ pub(super) async fn apply_h3_wasm_response_trailers(
 /// HTTP/1.1・HTTP/2 経路（`src/proxy.rs`）と同じ回数だけ `proxy_on_log` が呼ばれるようにする。
 /// モジュール未適用（`None` または空リスト）ならコストゼロで即 return する
 /// （ホットパス絶対規則: WASM 未設定時は一切コストを増やさない）。
+///
+/// `sent_status` はタスクが送った応答のステータス（F-336）。0（head を送らずに終えた）はメインループが返す 502
 #[cfg(feature = "wasm")]
 pub(super) async fn finish_h3_wasm_lifecycle(
     wasm_modules_to_apply: &Option<crate::wasm_plugin_config::WasmModules>,
+    sent_status: u16,
 ) {
     let Some(modules) = wasm_modules_to_apply else {
         return;
@@ -90,7 +93,8 @@ pub(super) async fn finish_h3_wasm_lifecycle(
     if modules.is_empty() {
         return;
     }
-    crate::wasm::on_request_complete_async(modules).await;
+    let status = if sent_status == 0 { 502 } else { sent_status };
+    crate::wasm::on_request_complete_async(modules, status).await;
 }
 
 /// B-39: HTTP/3 → H2C 上流プロキシ（gRPC 等。バッファ型）

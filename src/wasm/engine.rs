@@ -1442,6 +1442,7 @@ impl FilterEngine {
             };
             Self::release_session(module, sess, ok, Some(sessions), true);
             sessions.set_logged();
+            sessions.set_response_status(local.status_code);
             return (Vec::new(), RequestStep::Logged(local));
         }
 
@@ -1521,6 +1522,10 @@ impl FilterEngine {
         end_of_stream: bool,
         sessions: Option<&RequestSessions>,
     ) -> FilterResult {
+        // F-336: `on_log` に見せるステータス（ローカル応答・プロトコルが送った値で後から上書きする）
+        if let Some(s) = sessions {
+            s.set_response_status(status);
+        }
         let mut resolved = resolve_effective_modules(&self.registry, modules)
             .rev()
             .peekable();
@@ -2181,10 +2186,12 @@ impl FilterEngine {
         if let Some(s) = sessions {
             s.set_logged();
         }
+        // F-336: ログの段に見せる応答のステータス（0 は無い）
+        let status = sessions.map_or(0, RequestSessions::response_status);
         let resolved = resolve_effective_modules(&self.registry, modules);
 
         for (module, config) in resolved {
-            if let Err(e) = self.execute_on_log(module, config, sessions).await {
+            if let Err(e) = self.execute_on_log(module, config, sessions, status).await {
                 ftlog::error!("[wasm:{}] on_log error: {}", module.name, e);
             }
         }
@@ -2209,12 +2216,15 @@ impl FilterEngine {
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
+        status: u16,
     ) -> anyhow::Result<()> {
         // F-148: `config_size` に `configuration.len()` を渡すため、実体のバッファも必ず同じものを積む
         // （サイズだけ非ゼロで中身が空だと、モジュールが proxy_get_buffer(PluginConfiguration) で空を読む）。
         let mut sess = self
             .open_session_deferred(module, configuration, sessions)
             .await?;
+        // F-336: 応答のステータス（`response.code`・`:status`）
+        sess.store.data_mut().http_ctx.begin_log(status);
         if sess.slot.as_ref().is_some() {
             return self.log_pooled(module, sess, sessions).await;
         }

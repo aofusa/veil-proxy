@@ -723,10 +723,16 @@ impl HttpContext {
 
     /// ローカル応答の要求の `proxy_on_log` の前に、context を応答の後に別に呼んでいたログの段と同じ見え方にする（F-329）。
     /// 要求の段の値（ヘッダ・本文・トレーラ・クライアントの IP・ゲストが置いたプロパティ・メトリクス・ローカル応答等）を
-    /// 消し、context の ID・要求の属性・メソッドとパス（[`HttpContext::set_request_line`]）だけを残す（応答のステータスも
-    /// 別に呼んでいたときと同じく 0。段の間の `recycle` とセッションが入れ直す要求の属性〈`set_request_attrs`〉の後と同じ）
+    /// 消し、context の ID・要求の属性・メソッドとパス（[`HttpContext::set_request_line`]）だけを残す（段の間の `recycle` と
+    /// セッションが入れ直す要求の属性〈`set_request_attrs`〉の後と同じ）。ログの段の値は続けて [`Self::begin_log`] で置く
     pub(crate) fn enter_log(&mut self) {
         self.reset_values(Keep::RequestLine);
+    }
+
+    /// `proxy_on_log` の直前に、ログの段に見せる値を置く（F-336）: 応答のステータス（`response.code`・応答ヘッダの表の
+    /// `:status`。0 は無い）。context のほかの値は変えない（`proxy_on_context_create` が置いた値をログの段で使う）
+    pub(crate) fn begin_log(&mut self, status: u16) {
+        self.response_status = status;
     }
 
     /// Get next gRPC call ID

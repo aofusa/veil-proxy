@@ -34,6 +34,9 @@ pub(super) struct H3BufferedTask {
     /// 要求のトレーラ（Proxy-Wasm の `on_http_request_trailers` に渡す。上流へは送らない。F-313）
     #[cfg(feature = "wasm")]
     pub(super) req_trailers: Vec<h3::Header>,
+    /// 送った応答のステータス（0 はまだ。Proxy-Wasm の `on_log` に渡す。F-336）
+    #[cfg(feature = "wasm")]
+    pub(super) sent_status: std::cell::Cell<u16>,
     /// `classify` が引いたルート（`None` はタスクが設定を読んで引く。F-324）。`classify` がこのルートで検査を
     /// 済ませていれば、その印と、`classify` が引いたキャッシュの結果も持つ（B-553）
     pub(super) routed: Option<ClassifiedRoute>,
@@ -436,8 +439,23 @@ impl H3BufferedTask {
         {
             c.apply_bytes(headers);
         }
-        if let crate::http3_stream::RespMsg::Head { own_server, .. } = &mut msg {
-            *own_server &= !self.removes_server;
+        match &mut msg {
+            crate::http3_stream::RespMsg::Head {
+                own_server,
+                #[cfg(feature = "wasm")]
+                status,
+                ..
+            } => {
+                *own_server &= !self.removes_server;
+                #[cfg(feature = "wasm")]
+                self.sent_status.set(*status);
+            }
+            // head の前のエラーはメインループがそのステータスで応答する（F-336）
+            #[cfg(feature = "wasm")]
+            crate::http3_stream::RespMsg::Error { status } if self.sent_status.get() == 0 => {
+                self.sent_status.set(*status);
+            }
+            _ => {}
         }
         // HEAD は本文を送らない（RFC 9110 §9.3.2。応答の作り手に関わらずここで落とす。B-266）
         if self.head_req && matches!(msg, crate::http3_stream::RespMsg::Body(_)) {
@@ -630,7 +648,7 @@ impl H3BufferedTask {
             .await;
 
         #[cfg(feature = "wasm")]
-        finish_h3_wasm_lifecycle(&wasm_modules_to_apply).await;
+        finish_h3_wasm_lifecycle(&wasm_modules_to_apply, self.sent_status.get()).await;
 
         result
     }

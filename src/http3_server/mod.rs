@@ -1962,6 +1962,8 @@ impl Http3Handler {
                     removes_server: false,
                     #[cfg(feature = "wasm")]
                     req_trailers: br.trailers,
+                    #[cfg(feature = "wasm")]
+                    sent_status: std::cell::Cell::new(0),
                     routed: br.routed,
                 },
                 br.headers,

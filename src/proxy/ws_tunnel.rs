@@ -294,7 +294,7 @@ pub(crate) async fn serve(
             crate::api::dispatch::serve_extended_connect(&req, entry, comp.as_deref(), req_rx, out)
                 .await;
         #[cfg(feature = "wasm")]
-        crate::wasm::on_request_complete_async(&wasm.modules).await;
+        crate::wasm::on_request_complete_async(&wasm.modules, result.0).await;
         return result;
     }
 
@@ -347,7 +347,7 @@ pub(crate) async fn serve(
         let r = out.error(502, b"Bad Gateway").await;
         // B-504: 要求ヘッダの段を呼んだ要求は、502 で終えるときもログの段を呼ぶ
         #[cfg(feature = "wasm")]
-        crate::wasm::on_request_complete_async(&wasm.modules).await;
+        crate::wasm::on_request_complete_async(&wasm.modules, r.0).await;
         return (r.0, r.1, 0);
     };
     server.acquire();
@@ -365,7 +365,7 @@ pub(crate) async fn serve(
     server.release();
 
     #[cfg(feature = "wasm")]
-    crate::wasm::on_request_complete_async(&wasm.modules).await;
+    crate::wasm::on_request_complete_async(&wasm.modules, result.0).await;
     result
 }
 
@@ -461,7 +461,7 @@ async fn wasm_request_headers(
             {
                 let _ = out.body(Bytes::from(resp.body)).await;
             }
-            crate::wasm::on_request_complete_async(&modules).await;
+            crate::wasm::on_request_complete_async(&modules, resp.status_code).await;
             Err((resp.status_code, len))
         }
     }

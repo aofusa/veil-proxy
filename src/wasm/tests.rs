@@ -2455,7 +2455,7 @@ mod b408_pseudo_header_phase_tests {
                 ],
                 "reuse={reuse}"
             );
-            futures::executor::block_on(crate::wasm::on_request_complete_async(&modules));
+            futures::executor::block_on(crate::wasm::on_request_complete_async(&modules, 200));
         }
         // ワーカーのエンジンの写しはスレッドローカルの破棄の前に手放す
         crate::wasm::release_worker_engine();
@@ -2717,7 +2717,7 @@ mod f331_request_reuse_tests {
             Arc::from("127.0.0.1"),
             true,
         ));
-        futures::executor::block_on(crate::wasm::on_request_complete_async(&modules));
+        futures::executor::block_on(crate::wasm::on_request_complete_async(&modules, 200));
         match r {
             FilterResult::Continue { headers, .. } => headers,
             FilterResult::LocalResponse(r) => panic!("unexpected {}", r.status_code),
@@ -2834,7 +2834,7 @@ mod f331_request_reuse_tests {
             ]
         );
         assert_eq!(engine.pending_deletes("m"), 0);
-        futures::executor::block_on(crate::wasm::on_request_complete_async(&next));
+        futures::executor::block_on(crate::wasm::on_request_complete_async(&next, 200));
         drop(next);
         assert_eq!(engine.pending_deletes("m"), 0);
         assert_eq!(engine.pooled_instances("m"), 1);
@@ -3949,5 +3949,361 @@ mod f329_chained_request_tests {
         assert_eq!(now[2] - base[2], 1, "{base:?} {now:?}");
         assert_eq!(now[3] - base[3], 2, "{base:?} {now:?}");
         assert_eq!(f.engine.pooled_instances("m"), 1);
+    }
+}
+
+// F-336: ログの段（`proxy_on_log`）から見える応答の値
+mod f336_on_log_tests {
+    use crate::wasm::{
+        FilterEngine, FilterResult, ModuleCapabilities, ModuleConfig, RequestInfo, WasmConfig,
+    };
+    use crate::wasm_plugin_config::{ModuleRef, WasmModules};
+    use std::sync::Arc;
+
+    /// ログの段で `response.code`・応答ヘッダの `:status` と `x-l`・応答ヘッダの表へ `x-w` を足した結果・`source.address`
+    /// を共有データの `rec` に書き（`code|status|x-l|書き込みの結果|address`。`response.code` が無ければ `--------`）、
+    /// `n`（4 バイトの LE）に呼ばれた回数を数えるモジュール。要求のパスの 2〜3 バイト目で振る舞いを変える:
+    ///
+    /// - `/du…`（`/dump/<key>`）: 共有データの `<key>` を本文にして 200 を返す（ログの段は記録しない）
+    /// - `/lh`: 要求ヘッダの段で 403（`x-l: h`）を返す。`/lt`: 同じく 403（`x-l: t`）を返し、ログの段は記録した後に
+    ///   トラップする。`/ls`: 同じく 403（`x-l: s`）を返し、ログの段は記録した後に終わらない
+    /// - `/lb`: 要求本文の段で 413（`x-l: b`）を返す。`/lr`: 応答ヘッダの段で 451（`x-l: r`）を返す
+    /// - それ以外: 続ける
+    const MODULE: &str = r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_header_map_value"
+    (func $get (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_property"
+    (func $prop (param i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_shared_data"
+    (func $sget (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_shared_data"
+    (func $sset (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "request\00path")
+  (data (i32.const 16) "response\00code")
+  (data (i32.const 32) ":status")
+  (data (i32.const 40) "x-l")
+  (data (i32.const 48) "source\00address")
+  (data (i32.const 64) "rec")
+  (data (i32.const 68) "n")
+  (data (i32.const 72) "x-w")
+  (data (i32.const 76) "1")
+  (data (i32.const 80) "--------")
+  (data (i32.const 96) "\01\00\00\00\03\00\00\00\01\00\00\00x-l\00h\00")
+  (global $bump (mut i32) (i32.const 4096))
+  (global $pos (mut i32) (i32.const 1024))
+  (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
+    (local $p i32)
+    (if (i32.gt_u (i32.add (global.get $bump) (local.get $n)) (i32.const 65536))
+      (then (global.set $bump (i32.const 4096))))
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $n)))
+    (local.get $p))
+  ;; 要求のパスの 2〜3 バイト目（`/lh` は "lh"）。短ければ 0
+  (func $tag (result i32)
+    (if (call $prop (i32.const 0) (i32.const 12) (i32.const 200) (i32.const 204))
+      (then (return (i32.const 0))))
+    (if (i32.lt_u (i32.load (i32.const 204)) (i32.const 3))
+      (then (return (i32.const 0))))
+    (i32.load16_u (i32.add (i32.load (i32.const 200)) (i32.const 1))))
+  ;; `x-l: <v>` を付けたローカル応答
+  (func $local (param $status i32) (param $v i32)
+    (i32.store8 (i32.const 112) (local.get $v))
+    (drop (call $slr (local.get $status) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 96) (i32.const 18) (i32.const -1))))
+  ;; `/dump/<key>`
+  (func $dump
+    (local $k i32) (local $kl i32)
+    (drop (call $prop (i32.const 0) (i32.const 12) (i32.const 200) (i32.const 204)))
+    (local.set $k (i32.add (i32.load (i32.const 200)) (i32.const 6)))
+    (local.set $kl (i32.sub (i32.load (i32.const 204)) (i32.const 6)))
+    (i32.store (i32.const 208) (i32.const 0))
+    (i32.store (i32.const 212) (i32.const 0))
+    (if (i32.gt_s (local.get $kl) (i32.const 0))
+      (then (drop (call $sget (local.get $k) (local.get $kl)
+        (i32.const 208) (i32.const 212) (i32.const 216)))))
+    (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0)
+      (i32.load (i32.const 208)) (i32.load (i32.const 212)) (i32.const 0) (i32.const 0) (i32.const -1))))
+  (func $append (param $p i32) (param $n i32)
+    (memory.copy (global.get $pos) (local.get $p) (local.get $n))
+    (global.set $pos (i32.add (global.get $pos) (local.get $n))))
+  (func $sep
+    (i32.store8 (global.get $pos) (i32.const 124))
+    (global.set $pos (i32.add (global.get $pos) (i32.const 1))))
+  ;; 名前が $k の応答ヘッダの値を書き足す（無ければ何も書かない）
+  (func $append_header (param $k i32) (param $kl i32)
+    (if (i32.eqz (call $get (i32.const 2) (local.get $k) (local.get $kl) (i32.const 200) (i32.const 204)))
+      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204))))))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (local $t i32)
+    (local.set $t (call $tag))
+    (if (i32.eq (local.get $t) (i32.const 0x7564)) (then (call $dump) (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x686c))
+      (then (call $local (i32.const 403) (i32.const 0x68)) (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x746c))
+      (then (call $local (i32.const 403) (i32.const 0x74)) (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x736c))
+      (then (call $local (i32.const 403) (i32.const 0x73)) (return (i32.const 1))))
+    (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32)
+    (if (i32.eq (call $tag) (i32.const 0x626c))
+      (then (call $local (i32.const 413) (i32.const 0x62)) (return (i32.const 1))))
+    (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (if (i32.eq (call $tag) (i32.const 0x726c))
+      (then (call $local (i32.const 451) (i32.const 0x72)) (return (i32.const 1))))
+    (i32.const 0))
+  (func (export "proxy_on_log") (param i32)
+    (local $t i32)
+    (local.set $t (call $tag))
+    (if (i32.eq (local.get $t) (i32.const 0x7564)) (then (return)))
+    (global.set $pos (i32.const 1024))
+    (if (i32.eqz (call $prop (i32.const 16) (i32.const 13) (i32.const 200) (i32.const 204)))
+      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204))))
+      (else (call $append (i32.const 80) (i32.const 8))))
+    (call $sep)
+    (call $append_header (i32.const 32) (i32.const 7))
+    (call $sep)
+    (call $append_header (i32.const 40) (i32.const 3))
+    (call $sep)
+    (i32.store8 (global.get $pos)
+      (i32.add (i32.const 48)
+        (call $add (i32.const 2) (i32.const 72) (i32.const 3) (i32.const 76) (i32.const 1))))
+    (global.set $pos (i32.add (global.get $pos) (i32.const 1)))
+    (call $sep)
+    (if (i32.eqz (call $prop (i32.const 48) (i32.const 14) (i32.const 200) (i32.const 204)))
+      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204)))))
+    (drop (call $sset (i32.const 64) (i32.const 3) (i32.const 1024)
+      (i32.sub (global.get $pos) (i32.const 1024)) (i32.const 0)))
+    ;; 回数
+    (i32.store (i32.const 220) (i32.const 0))
+    (if (i32.eqz (call $sget (i32.const 68) (i32.const 1) (i32.const 208) (i32.const 212) (i32.const 216)))
+      (then (i32.store (i32.const 220) (i32.load (i32.load (i32.const 208))))))
+    (i32.store (i32.const 220) (i32.add (i32.load (i32.const 220)) (i32.const 1)))
+    (drop (call $sset (i32.const 68) (i32.const 1) (i32.const 220) (i32.const 4) (i32.const 0)))
+    (if (i32.eq (local.get $t) (i32.const 0x746c)) (then unreachable))
+    (if (i32.eq (local.get $t) (i32.const 0x736c)) (then (loop $spin (br $spin)))))
+)"#;
+
+    /// ログの段が書いた記録
+    struct Record {
+        /// `response.code`（無ければ `None`）
+        code: Option<u64>,
+        status: Vec<u8>,
+    }
+
+    fn parse(v: &[u8]) -> Record {
+        let (code, rest) = v.split_at(8);
+        let code = (code != b"--------").then(|| u64::from_le_bytes(code.try_into().unwrap()));
+        let mut parts = rest[1..].split(|&b| b == b'|');
+        let status = parts.next().unwrap_or_default().to_vec();
+        Record { code, status }
+    }
+
+    struct Fixture {
+        engine: Arc<FilterEngine>,
+        names: Vec<String>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // ワーカーのエンジンの写しはスレッドローカルの破棄の前に手放す
+            crate::wasm::release_worker_engine();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// `count` 個のモジュール（共有データはモジュールの名前ごとなので、試験ごとに名前を変える）
+    fn build(test: &str, count: usize, reuse: bool) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("veil-f336-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.wat");
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&path, MODULE).unwrap();
+        let names: Vec<String> = (0..count).map(|i| format!("f336-{test}-{i}")).collect();
+        let config = WasmConfig {
+            enabled: true,
+            defaults: Default::default(),
+            modules: names
+                .iter()
+                .map(|n| ModuleConfig {
+                    name: n.clone(),
+                    path: path.to_string_lossy().into_owned(),
+                    capabilities: ModuleCapabilities {
+                        allow_send_local_response: true,
+                        allow_shared_data: true,
+                        allow_request_headers_read: true,
+                        allow_request_body_read: true,
+                        allow_response_headers_read: true,
+                        allow_response_headers_write: true,
+                        allowed_properties: vec!["*".to_string()],
+                        ..Default::default()
+                    },
+                    instance_reuse: reuse,
+                    ..Default::default()
+                })
+                .collect(),
+            interpreter: false,
+            grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
+            http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
+            metering: Default::default(),
+        };
+        let engine = FilterEngine::new(&config).unwrap();
+        engine.validate().unwrap();
+        Fixture {
+            engine: Arc::new(engine),
+            names,
+            dir,
+        }
+    }
+
+    impl Fixture {
+        /// 1 つの要求の並び（プロトコルの経路と同じく要求の属性を置く）
+        fn modules(&self) -> WasmModules {
+            let refs = self.names.iter().map(|n| ModuleRef::from_name(n)).collect();
+            let m =
+                WasmModules::for_request(Arc::new(refs), crate::wasm::worker_engine(&self.engine));
+            m.set_request_info(RequestInfo {
+                authority: Arc::from("a.example"),
+                scheme: "https",
+                protocol: "HTTP/2",
+                start: std::time::Instant::now(),
+            });
+            m
+        }
+
+        /// 要求ヘッダの段（本文があれば続けて本文の段）
+        fn request(
+            &self,
+            m: &WasmModules,
+            path: &str,
+            body: Option<&'static [u8]>,
+        ) -> FilterResult {
+            let (path, method, ip) = (Arc::from(path), Arc::from("POST"), Arc::from("192.0.2.7"));
+            let headers = vec![(b"x-a".to_vec(), b"1".to_vec())];
+            futures::executor::block_on(async {
+                match body {
+                    Some(b) => {
+                        self.engine
+                            .on_request_with_body_async(
+                                m,
+                                path,
+                                method,
+                                headers,
+                                ip,
+                                bytes::Bytes::from_static(b),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.engine
+                            .on_request_headers_with_modules_async(
+                                m, path, method, headers, ip, true,
+                            )
+                            .await
+                    }
+                }
+            })
+        }
+
+        fn response(&self, m: &WasmModules, status: u16) -> FilterResult {
+            futures::executor::block_on(self.engine.on_response_headers_with_modules_async(
+                m,
+                status,
+                vec![(b"x-u".to_vec(), b"1".to_vec())],
+                true,
+            ))
+        }
+
+        /// 要求の終わり（プロトコルが送ったステータス。0 は分からない）
+        fn complete(&self, m: &WasmModules, status: u16) {
+            futures::executor::block_on(crate::wasm::on_request_complete_async(m, status));
+        }
+
+        /// モジュール `i` のログの段の記録と回数
+        fn record(&self, i: usize) -> (Option<Record>, u32) {
+            let data = crate::wasm::shared_data::for_module(&self.names[i]);
+            let rec = data.get("rec").map(|(v, _)| parse(&v));
+            let n = data
+                .get("n")
+                .map_or(0, |(v, _)| u32::from_le_bytes(v[..4].try_into().unwrap()));
+            (rec, n)
+        }
+    }
+
+    fn status(r: &FilterResult) -> Option<u16> {
+        match r {
+            FilterResult::LocalResponse(resp) => Some(resp.status_code),
+            FilterResult::Continue { .. } => None,
+        }
+    }
+
+    // 応答のステータスはプロトコルが送った値（0 なら応答ヘッダの段の値）。応答の無い要求は `response.code` が無く、
+    // `:status` も見えない
+    #[test]
+    fn on_log_sees_the_status_that_was_sent() {
+        for (i, reuse) in [false, true].into_iter().enumerate() {
+            let f = build(&format!("sent{i}"), 1, reuse);
+            let cases: [(Option<u16>, u16, Option<u64>); 4] = [
+                (Some(201), 0, Some(201)),
+                (Some(200), 503, Some(503)),
+                (None, 404, Some(404)),
+                (None, 0, None),
+            ];
+            for (n, (upstream, sent, want)) in cases.into_iter().enumerate() {
+                let m = f.modules();
+                assert_eq!(status(&f.request(&m, "/p", None)), None);
+                if let Some(s) = upstream {
+                    assert_eq!(status(&f.response(&m, s)), None);
+                }
+                f.complete(&m, sent);
+                let (rec, count) = f.record(0);
+                let rec = rec.unwrap();
+                assert_eq!(rec.code, want, "reuse={reuse} {upstream:?} {sent}");
+                let shown = want.map(|c| c.to_string().into_bytes()).unwrap_or_default();
+                assert_eq!(rec.status, shown, "reuse={reuse} {upstream:?} {sent}");
+                assert_eq!(count as usize, n + 1, "on_log runs once per request");
+            }
+        }
+    }
+
+    // ローカル応答の要求は、どの経路（1 回の出入り・段ごと・2 つのモジュール）でもその応答のステータス
+    #[test]
+    fn on_log_sees_the_local_response_status() {
+        for (i, (count, reuse)) in [(1, true), (1, false), (2, true)].into_iter().enumerate() {
+            let f = build(&format!("local{i}"), count, reuse);
+            for (n, (path, body, want)) in [
+                ("/lh", None, 403),
+                ("/lb", Some(&b"xx"[..]), 413),
+                ("/lr", None, 451),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let m = f.modules();
+                let mut r = f.request(&m, path, body);
+                if path == "/lr" {
+                    assert_eq!(status(&r), None);
+                    r = f.response(&m, 200);
+                }
+                assert_eq!(status(&r), Some(want), "{path} {count} {reuse}");
+                f.complete(&m, want);
+                let (rec, logged) = f.record(0);
+                let rec = rec.unwrap();
+                assert_eq!(rec.code, Some(u64::from(want)), "{path} {count} {reuse}");
+                assert_eq!(rec.status, want.to_string().into_bytes());
+                assert_eq!(logged as usize, n + 1, "{path} {count} {reuse}");
+            }
+        }
     }
 }

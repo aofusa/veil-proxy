@@ -443,16 +443,20 @@ fn enter_step(caller: &mut Caller<'_, HostState>, step: Step) -> Enter {
             let Some(local) = ctx.local_response.take() else {
                 return Enter::Stop;
             };
+            let status = local.status_code;
             exports.chain_io.local = Some(local);
             if present(&exports.on_log).is_none() {
                 // 続く削除の段にもログの段と同じ見え方を渡す（別に呼んでいたときは応答の後の 1 回の呼び出しで、
                 // ログ・削除とも要求の属性だけが見えた）。どちらも無ければ context を作り直さない
                 if present(&exports.on_delete).is_some() {
                     ctx.enter_log();
+                    ctx.begin_log(status);
                 }
                 return Enter::Pass;
             }
             ctx.enter_log();
+            // F-336: ログの段に応答のステータス（`response.code`・`:status`）を見せる
+            ctx.begin_log(status);
             Enter::Run
         }
         _ => Enter::Run,
@@ -1082,7 +1086,8 @@ mod tests {
             (&*ctx.request_method, &*ctx.request_path),
             ("POST", "/p?q=1")
         );
-        assert_eq!(ctx.response_status, 0);
+        // F-336: ログの段に見せたステータスは削除の段の後も context に残る（インスタンスへ戻すときの `recycle` が消す）
+        assert_eq!(ctx.response_status, 401);
     }
 
     // 保留の外部呼び出しがあれば条件つきの段の前で止める（呼び出し元が今の経路で解決して続ける）。本文も context も変えない

@@ -2147,7 +2147,7 @@ pub(super) async fn h2_dispatch(
                             Bytes::from(resp.body),
                         )
                         .await;
-                        crate::wasm::on_request_complete_async(&modules_to_apply).await;
+                        crate::wasm::on_request_complete_async(&modules_to_apply, st).await;
                         return (st, sz);
                     }
                     crate::wasm::FilterResult::Continue { headers, body } => {
@@ -2230,7 +2230,7 @@ pub(super) async fn h2_dispatch(
                             Bytes::from(resp.body),
                         )
                         .await;
-                        crate::wasm::on_request_complete_async(&wasm_modules_to_apply).await;
+                        crate::wasm::on_request_complete_async(&wasm_modules_to_apply, st).await;
                         return (st, sz);
                     }
                 }
@@ -2272,7 +2272,7 @@ pub(super) async fn h2_dispatch(
                     )
                     .await;
                     // ローカルレスポンスでも on_log を呼ぶ（B-300）
-                    crate::wasm::on_request_complete_async(&wasm_modules_to_apply).await;
+                    crate::wasm::on_request_complete_async(&wasm_modules_to_apply, st).await;
                     return (st, sz);
                 }
                 // F-133 調査結果: リクエストトレイラー自体が上流バックエンドへ転送される
@@ -2480,7 +2480,7 @@ pub(super) async fn h2_dispatch(
     };
 
     #[cfg(feature = "wasm")]
-    crate::wasm::on_request_complete_async(&wasm_modules_to_apply).await;
+    crate::wasm::on_request_complete_async(&wasm_modules_to_apply, result.0).await;
 
     result
 }
