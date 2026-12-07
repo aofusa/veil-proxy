@@ -10,6 +10,10 @@
 - Envoy の `onLog` は、応答のステータスとヘッダ・トレーラ、要求ヘッダ、接続の属性を見せる（応答ヘッダは読み取りだけ。
   `source/extensions/common/wasm/context.cc`）。アクセスログ・メトリクスを `proxy_on_log` で書く Envoy 向けのフィルタは veil では
   ステータスが 0 になる。
+- [F-338](F-338-wasm-envoy-local-reply-and-request-time.md) 段階 A（2026-12-06）から、値の無い `response.code` は 0 ではなく NotFound
+  （Envoy と同じ）。同じ理由（段の間で context を空にする。`engine.rs` の `release_session` の `recycle`）で、応答本文・応答トレーラの
+  段からも `response.code` は見えず、応答の段の `source.address` は空の文字列。ステータスとクライアントのアドレスを要求の並びに持つなら、
+  `on_log` と一緒にこれらの段にも見せる（F-338 で見つけた）。
 - F-329 はローカル応答の要求のログの段を要求の段に続けて呼ぶ（1 モジュール・`instance_reuse`）。そこだけ見せるとモジュールの数や
   `instance_reuse` で見え方が変わるので、見え方は今の経路と同じにした（`docs/artifacts/proxy-wasm-perf/gemini/ans-06-design-F-329.md` の
   5-0・5-1）。

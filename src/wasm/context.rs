@@ -109,8 +109,8 @@ pub fn empty_plugin_data() -> PluginData {
 
 /// ゲストに見せる要求の属性のうち、パス・メソッド・ヘッダの他のもの（B-408）。
 ///
-/// `:authority`・`:scheme` の疑似ヘッダと `request.host`・`request.scheme`・`request.protocol` のプロパティになる。
-/// 要求ごとの [`super::RequestSessions`] に置き、要求のすべての段の context へ写す。
+/// `:authority`・`:scheme` の疑似ヘッダと `request.host`・`request.scheme`・`request.protocol`・`request.time` の
+/// プロパティになる。要求ごとの [`super::RequestSessions`] に置き、要求のすべての段の context へ写す。
 #[derive(Clone)]
 pub struct RequestInfo {
     /// `:authority`（HTTP/1.1 は `Host`）
@@ -119,6 +119,10 @@ pub struct RequestInfo {
     pub scheme: &'static str,
     /// `HTTP/1.0`・`HTTP/1.1`・`HTTP/2`・`HTTP/3`
     pub protocol: &'static str,
+    /// 要求の開始時刻（`request.time`。読むときに壁時計へ直す。F-338）。プロトコルの側が持っている開始時刻をそのまま入れ、
+    /// このために時刻を読まない（HTTP/2・HTTP/3 は要求のタスクの開始時刻、HTTP/1.1 と拡張 CONNECT のトンネルは実行器の
+    /// 粗い時計〈`runtime::time::coarse_now`〉）
+    pub start: std::time::Instant,
 }
 
 /// 本文の段の要求ヘッダの表と、上流へ送る表（F-330: 本文の段に写さずに見せる）

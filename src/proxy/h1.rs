@@ -779,6 +779,9 @@ pub(super) async fn handle_requests(
                             "https"
                         },
                         protocol: if http10 { "HTTP/1.0" } else { "HTTP/1.1" },
+                        // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻。アクセスログの開始時刻は
+                        // 各分岐が後で取る）
+                        start: crate::runtime::time::coarse_now(),
                     });
                     if let Some(wasm_engine) = modules_to_apply.engine() {
                         // routes内で指定されたmodulesを優先

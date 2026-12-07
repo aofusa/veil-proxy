@@ -653,6 +653,7 @@ async fn b408_pseudo_headers_are_visible_and_read_only() {
         authority: "example.com:8443".into(),
         scheme: "https",
         protocol: "HTTP/2",
+        start: std::time::Instant::now(),
     });
     ctx.set_response(201, vec![(b"x-b".to_vec(), b"2".to_vec())]);
     let mut h = Harness::with_ctx(ctx).await;
@@ -824,6 +825,147 @@ async fn b408_caller_supplied_pseudo_headers_stay_writable() {
         .http_ctx
         .request_headers
         .contains(&(b":path".to_vec(), b"/b".to_vec())));
+}
+
+impl Harness {
+    /// `proxy_get_property` の結果（状態と値）。`path` は SDK と同じ NUL 区切り（`request\0time`）。
+    async fn property(&mut self, path: &[u8]) -> (i32, Vec<u8>) {
+        self.write(scratch::KEY, path);
+        let status = self
+            .call(
+                "test_proxy_get_property",
+                &[
+                    scratch::KEY,
+                    path.len() as i32,
+                    scratch::OUT_PTR,
+                    scratch::OUT_SIZE,
+                ],
+            )
+            .await;
+        if status != PROXY_RESULT_OK {
+            return (status, Vec::new());
+        }
+        let ptr = self.read_i32(scratch::OUT_PTR);
+        let size = self.read_i32(scratch::OUT_SIZE);
+        (status, self.read_bytes(ptr, size as usize))
+    }
+}
+
+/// 壁時計の Unix ナノ秒（i64）
+fn unix_nanos(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .expect("wall clock after the epoch")
+        .as_nanos() as i64
+}
+
+/// F-338: 数値のプロパティは Envoy と同じく 8 バイトのリトルエンディアンの整数（Envoy v1.36.0 の
+/// `source/extensions/common/wasm/context.cc` の `serializeValue`）。`request.time` は 8 バイト。応答がまだ無い
+/// `response.code` は `NotFound`（Envoy の `ResponseWrapper` は `responseCode()` が無ければ値を返さない）
+#[tokio::test]
+async fn f338_number_properties_are_8_byte_little_endian() {
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    ctx.set_request(
+        "POST".into(),
+        "/api/items?id=7".into(),
+        vec![],
+        "192.0.2.1".into(),
+    );
+    ctx.set_request_body(bytes::Bytes::from_static(b"hello"), true);
+    let mut h = Harness::with_ctx(ctx).await;
+
+    assert_eq!(
+        h.property(b"request\0total_size").await,
+        (PROXY_RESULT_OK, 5u64.to_le_bytes().to_vec())
+    );
+    // 応答の前（要求の段）
+    assert_eq!(
+        h.property(b"response\0code").await,
+        (PROXY_RESULT_NOT_FOUND, Vec::new())
+    );
+    h.store.data_mut().http_ctx.set_response(201, vec![]);
+    assert_eq!(
+        h.property(b"response\0code").await,
+        (PROXY_RESULT_OK, 201u64.to_le_bytes().to_vec())
+    );
+    // 要求の属性の無い context（メッシュのデータプレーン等）は読んだ時刻
+    let before = unix_nanos(std::time::SystemTime::now());
+    let (status, value) = h.property(b"request\0time").await;
+    let after = unix_nanos(std::time::SystemTime::now());
+    assert_eq!(status, PROXY_RESULT_OK);
+    assert_eq!(value.len(), 8, "request.time must be 8 bytes: {value:?}");
+    let t = i64::from_le_bytes(value.try_into().unwrap());
+    let tolerance = 1_000_000_000;
+    assert!(
+        before - tolerance <= t && t <= after + tolerance,
+        "{before} <= {t} <= {after}"
+    );
+
+    record(
+        "F-338: 数値・時刻のプロパティの形式",
+        Conformance::Implemented,
+        "Envoy と同じ 8 バイトのリトルエンディアン（request.time は Unix ナノ秒）。応答の前の response.code は NotFound",
+    );
+}
+
+/// F-338: `request.url_path` はクエリ文字列を除いたパス（Envoy v1.36.0 の `source/extensions/filters/common/expr/context.cc`
+/// の `UrlPath`）。`request.path` と `:path` はクエリを含む
+#[tokio::test]
+async fn f338_request_url_path_has_no_query() {
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    ctx.set_request(
+        "GET".into(),
+        "/api/items?id=7".into(),
+        vec![],
+        "192.0.2.1".into(),
+    );
+    let mut h = Harness::with_ctx(ctx).await;
+    assert_eq!(
+        h.property(b"request\0url_path").await,
+        (PROXY_RESULT_OK, b"/api/items".to_vec())
+    );
+    assert_eq!(
+        h.property(b"request\0path").await,
+        (PROXY_RESULT_OK, b"/api/items?id=7".to_vec())
+    );
+    assert_eq!(
+        h.property(b"request\0query").await,
+        (PROXY_RESULT_OK, b"id=7".to_vec())
+    );
+}
+
+/// F-338: `request.time` は要求の開始時刻（Envoy は最初のバイトを受けた時刻の `StreamInfo::startTime()`）を Unix ナノ秒の
+/// int64 で返す。読んだ時刻ではない（開始を 10 秒前にした要求で確かめる。壁時計の段差に 1 秒の余裕を持つ）
+#[tokio::test]
+async fn f338_request_time_is_the_request_start() {
+    use std::time::{Duration, Instant, SystemTime};
+    use veil::wasm::RequestInfo;
+
+    let ago = Duration::from_secs(10);
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    ctx.set_request("GET".into(), "/".into(), vec![], "192.0.2.1".into());
+    let before = unix_nanos(SystemTime::now()) - ago.as_nanos() as i64;
+    ctx.request_info = Some(RequestInfo {
+        authority: "example.com".into(),
+        scheme: "https",
+        protocol: "HTTP/1.1",
+        start: Instant::now()
+            .checked_sub(ago)
+            .expect("monotonic clock older than 10s"),
+    });
+    let mut h = Harness::with_ctx(ctx).await;
+    let (status, value) = h.property(b"request\0time").await;
+    let after = unix_nanos(SystemTime::now()) - ago.as_nanos() as i64;
+    assert_eq!(status, PROXY_RESULT_OK);
+    let t = i64::from_le_bytes(value.as_slice().try_into().expect("8 bytes"));
+    let tolerance = 1_000_000_000;
+    assert!(
+        before - tolerance <= t && t <= after + tolerance,
+        "{before} <= {t} <= {after}"
+    );
+    // 2 回目も同じ時刻（読んだ時刻ではない）
+    let (_, again) = h.property(b"request\0time").await;
+    let t2 = i64::from_le_bytes(again.as_slice().try_into().expect("8 bytes"));
+    assert!((t2 - t).abs() < tolerance, "{t} {t2}");
 }
 
 #[tokio::test]

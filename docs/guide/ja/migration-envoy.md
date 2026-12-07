@@ -27,7 +27,7 @@ Envoy 1.36 と veil 0.9 で確かめました。下の完全な設定例はす�
 | `clusters[]` | `[upstreams."<name>"]` | `lb_policy`、ヘルスチェック、外れ値の検出、サーキットブレーカー。 |
 | `load_assignment.endpoints` | `servers = [...]` | 重み付きの URL。 |
 | HTTP のフィルタ（`envoy.filters.http.*`） | ルートの設定と Proxy-Wasm のモジュール | 下の表。 |
-| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動きます（`:path` 等の疑似ヘッダも読めます。疑似ヘッダの書き換えはできません。[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。 |
+| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動きます（`:path` 等の疑似ヘッダも、Envoy と同じ形のプロパティも読めます）。動きが違うのは次の点です: 疑似ヘッダの書き換えはできません（[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。無いプロパティや値の違うプロパティがあり、`on_log` から応答のステータスは見えません（[wasm.md](wasm.md#プロパティの値)）。ローカル応答・`Respond` のルート・veil 自身のエラー応答は応答のフェーズを通りません（[wasm.md](wasm.md#プロトコルごとのフィルタのフェーズ)）。 |
 | xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルートと上流だけ、State-of-the-World。リスナーと TLS の変更は再起動が要ります。 |
 | `admin` | `[admin]`、`[prometheus]` | 読み直しの状態、`/__metrics` のメトリクス。 |
 | hot restart | `SIGHUP` | 同じプロセスのまま止めずに読み直します。リスナーはそのままです。 |
@@ -73,7 +73,7 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。全ルートで共有する 1 つのメモリのキャッシュ（100 MB。大きさと保存先はルートごとではない） |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | プロキシのルートには無い | — API ライブラリは gRPC-Web を自分で受けます（[library.md](library.md)）。プロキシのルートでは上流で変換します。 |
-| `wasm` | Proxy-Wasm の `modules` | = |
+| `wasm` | Proxy-Wasm の `modules` | ≈ 同じフィルタが動く。違いは上の `envoy.filters.http.wasm` の行 |
 | `lua` | Proxy-Wasm（Lua のフィルタの例がある） | ≈ |
 | `health_check`（素通し・固定の応答） | ヘルスチェックのパスに `type = "Respond"` | ≈ |
 

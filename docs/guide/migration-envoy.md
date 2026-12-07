@@ -27,7 +27,7 @@ compared response by response (`tests/migration/`).
 | `clusters[]` | `[upstreams."<name>"]` | `lb_policy`, health checks, outlier detection, circuit breaker. |
 | `load_assignment.endpoints` | `servers = [...]` | URLs with weights. |
 | HTTP filters (`envoy.filters.http.*`) | route-level settings and Proxy-Wasm modules | See the tables below. |
-| `envoy.filters.http.wasm` | `[wasm]` + route `modules` | Proxy-Wasm ABI 0.2.1: Envoy's Rust / C++ / TinyGo filters run unchanged, including reading `:path` and the other pseudo-headers; rewriting pseudo-headers is not supported ([wasm.md](wasm.md#pseudo-headers-and-request-properties)). |
+| `envoy.filters.http.wasm` | `[wasm]` + route `modules` | Proxy-Wasm ABI 0.2.1: Envoy's Rust / C++ / TinyGo filters run unchanged, including reading `:path` and the other pseudo-headers and reading properties in Envoy's encoding. Where they behave differently: rewriting pseudo-headers is not supported ([wasm.md](wasm.md#pseudo-headers-and-request-properties)); some properties are missing or hold other values, and `on_log` does not see the response status ([wasm.md](wasm.md#property-values)); local responses, `Respond` routes and veil's own error responses do not go through the response phases ([wasm.md](wasm.md#filter-phases-by-protocol)). |
 | xDS (LDS / RDS / CDS / EDS) | [VDS](vds.md) | Routes and upstreams only, State-of-the-World; listeners and TLS need a restart. |
 | `admin` | `[admin]`, `[prometheus]` | Reload status, metrics on `/__metrics`. |
 | hot restart | `SIGHUP` | Zero-downtime reload in the same process; the listeners are kept. |
@@ -73,7 +73,7 @@ routes first. veil has no separate virtual-host level: write the `host` conditio
 | `cache` | `[route.cache]` | ≈ every client protocol and upstream; one in-memory cache shared by all routes (100 MB; the size and storage are not per route) |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | — on proxy routes | — the API library serves gRPC-Web itself ([library.md](library.md)); on proxy routes translate in the backend |
-| `wasm` | Proxy-Wasm `modules` | = |
+| `wasm` | Proxy-Wasm `modules` | ≈ the same filters; the differences are listed under `envoy.filters.http.wasm` above |
 | `lua` | Proxy-Wasm (a Lua filter exists as an example) | ≈ |
 | `health_check` (pass-through / fixed answer) | `type = "Respond"` on the health path | ≈ |
 

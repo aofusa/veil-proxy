@@ -995,6 +995,8 @@ impl H3BufferedTask {
                         authority: request_str(RequestStr::Authority, authority, ""),
                         scheme: "https",
                         protocol: "HTTP/3",
+                        // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
+                        start: start_time,
                     });
                     *wasm_modules_to_apply = Some(modules_to_apply.clone());
 

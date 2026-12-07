@@ -153,6 +153,12 @@ A local response from `on_http_response_trailers` cannot be sent because the res
 HTTP/2; HTTP/3 does the same, and the original trailers are kept. `on_log` runs after a local response too.
 The request phases run in Proxy-Wasm order (headers, body, trailers) on every protocol.
 
+Unlike Envoy, veil does not run the response phases (`on_http_response_headers`, `on_http_response_body`) for a
+response it did not receive from the upstream: a local response from a request phase, the fixed response of a
+`Respond` route, or an error response from veil itself (such as `502` when the upstream cannot be reached). Envoy runs
+them for every filter whose request phases ran, including the filter that sent the local response. A filter that adds
+headers to every response in `on_http_response_headers` therefore does not add them to these responses on veil.
+
 The request-body phase runs when the request has a body and at least one of the route's modules has
 `allow_request_body_read = true`. veil reads the whole body first (Content-Length or chunked, up to
 `max_request_body_size` / `max_chunked_body_size`; larger bodies get `413`) and calls
@@ -192,6 +198,61 @@ write back a whole map it read with `set_http_request_headers`. veil never forwa
 
 The properties `request.host` (the same value as `:authority`), `request.scheme` and `request.protocol` (`HTTP/1.0`,
 `HTTP/1.1`, `HTTP/2` or `HTTP/3`) follow the same rules.
+
+### Property Values
+
+`proxy_get_property` returns the properties below when the module's `allowed_properties` allows the path; any other path
+reads as not found (the Rust SDK's `get_property` returns `None`). Values are encoded as in Envoy: a string is its bytes,
+an int is 8 bytes little-endian (64-bit), and a timestamp is the Unix time in nanoseconds as an 8-byte little-endian
+signed integer.
+
+| Property | Type | Value in veil | Compared with Envoy |
+|---|---|---|---|
+| `request.path` | string | Path with the query string (the same as `:path`) | Same |
+| `request.url_path` | string | Path without the query string | Same |
+| `request.host` | string | `:authority`, or `Host` on HTTP/1.1 | Same |
+| `request.method` | string | Method (`GET` for WebSocket over HTTP/2 and HTTP/3) | Same |
+| `request.scheme` | string | `http` or `https` | Same |
+| `request.protocol` | string | `HTTP/1.0`, `HTTP/1.1`, `HTTP/2` or `HTTP/3` | Same |
+| `request.query` | string | Query string without `?` (empty when there is none) | Same |
+| `request.time` | timestamp | When veil started handling the request (below) | Envoy: when the first byte of the request arrived |
+| `request.total_size` | int | Length of the request body in `on_http_request_body`, `0` in the other phases | Envoy: bytes received plus the size of the request headers |
+| `response.code` | int | Response status in `on_http_response_headers`; not found in the other phases, including `on_log` | Envoy: not found before the response, then set in the later phases and in `on_log` |
+| `response.code_details` | string | Always `via veil-proxy` | Envoy: details such as `via_upstream`, or the details passed to `send_local_response` |
+| `source.address` | string | Client IP address without the port, in the request phases (empty in the response phases and `on_log`) | Envoy: `address:port` |
+| `destination.address` | string | Always `0.0.0.0:0` | Envoy: the local address of the client connection |
+| `plugin_name` | string | Module `name` | Same |
+| `plugin_root_id` | string | Module `root_id`; without one, the root context ID in decimal | Same when `root_id` is set |
+| `plugin_data.<name>` | bytes | Contents of the file `<name>` from `data_files` | Not in Envoy |
+| Any other path | bytes | The value set with `proxy_set_property` (`allow_property_write`), else not found | |
+
+`request.time` is when veil started handling the request, not when its first byte arrived: on HTTP/1.1 when the request
+head had been read, and on HTTP/2 and HTTP/3 when the whole request had arrived (a route with modules receives the request
+body before the filters run). veil does not read the clock for it, so the value can be rounded down to the start of the
+worker's current event-loop round. Every phase of a request sees the same value. Filters run by the service mesh data
+plane get the time of the call.
+
+veil does not provide the other attributes Envoy defines, such as `request.size`, `request.duration`, `request.id`,
+`response.size`, `response.total_size`, `response.grpc_status`, `source.port`, `destination.port`, `connection.*`,
+`upstream.*`, `xds.*` and `plugin_vm_id`; they read as not found. Request and response headers are available through the
+header maps.
+
+Reading an int or a timestamp in Rust:
+
+```rust
+fn property_i64(value: Option<Vec<u8>>) -> Option<i64> {
+    Some(i64::from_le_bytes(value?.as_slice().try_into().ok()?))
+}
+
+// In an HttpContext
+let start_ns = property_i64(self.get_property(vec!["request", "time"])); // Unix time in nanoseconds
+let status = property_i64(self.get_property(vec!["response", "code"])); // None outside on_http_response_headers
+```
+
+The Go SDK's `properties` package (`GetRequestTime`, `GetResponseCode`, `GetRequestTotalSize`) reads the same format. A
+filter that parses `request.time`, `request.total_size` or `response.code` as decimal text, the format veil 0.11
+returned, must read the 8 bytes instead. `response.code` without a response is not found rather than `0`, and
+`request.url_path` does not contain the query string (read `request.path` or `request.query` for it).
 
 ### Reusing the VM Context (`instance_reuse`)
 
@@ -235,7 +296,8 @@ module as it can (each entry has a fixed cost that matters for small requests):
   before the next phase starts.
 
 The order and the arguments of the callbacks are the same either way. On every route, `on_log` sees the request's
-pseudo-headers and properties but not its other headers, its body or the client address, and `response.code` is `0`.
+pseudo-headers and properties but not its other headers, its body or the client address, and `response.code` is not
+found.
 
 ### Answering Requests from a Filter (`Respond` + modules)
 
@@ -392,7 +454,7 @@ The `[wasm.defaults.pooling]` section configures the pooling allocator for high-
 | `allow_send_local_response` | Send local response | false |
 | `allow_http_calls` | HTTP external calls | false |
 | `allowed_upstreams` | Upstreams `proxy_http_call`/`proxy_grpc_call` may call. Empty allows every upstream group | [] |
-| `allowed_properties` | Properties `proxy_get_property` may read: exact paths (`"source.address"`), prefixes (`"request.*"`) or `"*"`. Empty allows none, and a property that is not allowed reads as not found. veil provides `request.path`, `request.url_path`, `request.host`, `request.method`, `request.scheme`, `request.protocol`, `request.query`, `request.time`, `request.total_size`, `response.code`, `response.code_details`, `source.address`, `destination.address`, `plugin_name`, `plugin_root_id` and `plugin_data.<name>` | [] |
+| `allowed_properties` | Properties `proxy_get_property` may read: exact paths (`"source.address"`), prefixes (`"request.*"`) or `"*"`. Empty allows none, and a property that is not allowed reads as not found. The properties veil provides, their types and formats are in [Property Values](#property-values) | [] |
 | `allow_property_write` | Set custom properties with `proxy_set_property` | false |
 
 A host function called without its capability returns `NotAllowed`. SDKs that unwrap the status (the Rust SDK
