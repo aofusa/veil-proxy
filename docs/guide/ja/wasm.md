@@ -153,6 +153,11 @@ path = "./www"
 HTTP/3 も同じ扱いにします（元のトレーラーのまま）。ローカル応答の後も `on_log` は呼びます。要求のフェーズはどのプロトコルでも
 Proxy-Wasm の順（ヘッダ → 本文 → トレーラ）で走ります。
 
+Envoy と違い、veil は上流から受けていない応答には応答のフェーズ（`on_http_response_headers`・`on_http_response_body`）を呼びません。
+要求のフェーズのローカル応答、`Respond` のルートの固定の応答、veil 自身のエラー応答（上流につながらないときの `502` 等）がそれに
+当たります。Envoy は、要求のフェーズを走らせたフィルタ（ローカル応答を送ったフィルタ自身も含む）の応答のフェーズを呼びます。
+そのため、`on_http_response_headers` ですべての応答にヘッダを足すフィルタは、veil ではこれらの応答にはヘッダを足しません。
+
 要求本文のフェーズは、要求に本文があり、ルートのモジュールのどれかが `allow_request_body_read = true` のときに走ります。
 veil は本文を全部読んでから（Content-Length・chunked。上限は `max_request_body_size`・`max_chunked_body_size`、超えたら
 `413`）`on_http_request_body` を `end_of_stream = true` で 1 回呼びます。コールバックからは要求のパス・メソッド・ヘッダも読めます。
@@ -186,6 +191,58 @@ Envoy と同じく、要求ヘッダの表には他のヘッダの前に `:autho
 
 プロパティ `request.host`（`:authority` と同じ値）・`request.scheme`・`request.protocol`（`HTTP/1.0`・`HTTP/1.1`・`HTTP/2`・
 `HTTP/3`）も同じです。
+
+### プロパティの値
+
+`proxy_get_property` は、モジュールの `allowed_properties` が許すパスについて下の表の値を返します。それ以外のパスは無いものとして
+返します（Rust の SDK の `get_property` は `None`）。値の形は Envoy と同じです: 文字列はそのバイト列、int は 8 バイトの
+リトルエンディアン（64 ビット）、timestamp は Unix 時刻のナノ秒を 8 バイトのリトルエンディアンの符号付き整数にしたものです。
+
+| プロパティ | 型 | veil の値 | Envoy との比較 |
+|---|---|---|---|
+| `request.path` | string | クエリ文字列を含むパス（`:path` と同じ） | 同じ |
+| `request.url_path` | string | クエリ文字列を除いたパス | 同じ |
+| `request.host` | string | `:authority`。HTTP/1.1 では `Host` | 同じ |
+| `request.method` | string | メソッド（HTTP/2・HTTP/3 の WebSocket は `GET`） | 同じ |
+| `request.scheme` | string | `http` か `https` | 同じ |
+| `request.protocol` | string | `HTTP/1.0`・`HTTP/1.1`・`HTTP/2`・`HTTP/3` | 同じ |
+| `request.query` | string | `?` を除いたクエリ文字列（無ければ空） | 同じ |
+| `request.time` | timestamp | veil が要求を扱い始めた時刻（下の説明） | Envoy は要求の最初のバイトが届いた時刻 |
+| `request.total_size` | int | `on_http_request_body` では要求の本文の長さ。ほかのフェーズでは `0` | Envoy は受けたバイト数と要求ヘッダの大きさの和 |
+| `response.code` | int | `on_http_response_headers` では応答のステータス。ほかのフェーズ（`on_log` を含む）では無い | Envoy は応答の前は無く、その後のフェーズと `on_log` ではある |
+| `response.code_details` | string | 常に `via veil-proxy` | Envoy は `via_upstream` や `send_local_response` に渡した details 等 |
+| `source.address` | string | 要求のフェーズではクライアントの IP アドレス（ポートは付かない）。応答のフェーズと `on_log` では空 | Envoy は `アドレス:ポート` |
+| `destination.address` | string | 常に `0.0.0.0:0` | Envoy はクライアントの接続のローカルのアドレス |
+| `plugin_name` | string | モジュールの `name` | 同じ |
+| `plugin_root_id` | string | モジュールの `root_id`。無ければ root context の ID の 10 進 | `root_id` があれば同じ |
+| `plugin_data.<名前>` | bytes | `data_files` のファイル `<名前>` の中身 | Envoy には無い |
+| ほかのパス | bytes | `proxy_set_property` で置いた値（`allow_property_write`）。無ければ無いものとして返す | |
+
+`request.time` は要求の最初のバイトが届いた時刻ではなく、veil が要求を扱い始めた時刻です。HTTP/1.1 では要求の頭を読み終えたときの、
+HTTP/2・HTTP/3 では要求の全体が届いたときの時刻です（モジュールのあるルートは、要求の本文を受けてからフィルタを呼びます）。veil はこのために
+時刻を読まないので、ワーカーのイベントループのその回の始まりの時刻に切り下がることがあります。1 つの要求のどのフェーズでも同じ値です。
+サービスメッシュのデータプレーンで動くフィルタには、呼んだときの時刻を返します。
+
+Envoy が定義するほかの属性（`request.size`・`request.duration`・`request.id`・`response.size`・`response.total_size`・
+`response.grpc_status`・`source.port`・`destination.port`・`connection.*`・`upstream.*`・`xds.*`・`plugin_vm_id` 等）は
+veil には無く、無いものとして返します。要求と応答のヘッダはヘッダの表から読めます。
+
+Rust で int・timestamp を読む例:
+
+```rust
+fn property_i64(value: Option<Vec<u8>>) -> Option<i64> {
+    Some(i64::from_le_bytes(value?.as_slice().try_into().ok()?))
+}
+
+// HttpContext の中で
+let start_ns = property_i64(self.get_property(vec!["request", "time"])); // Unix 時刻のナノ秒
+let status = property_i64(self.get_property(vec!["response", "code"])); // on_http_response_headers の外では None
+```
+
+Go の SDK の `properties` パッケージ（`GetRequestTime`・`GetResponseCode`・`GetRequestTotalSize`）も同じ形で読みます。
+`request.time`・`request.total_size`・`response.code` を 10 進の文字列（veil 0.11 が返していた形）として読むフィルタは、
+8 バイトとして読むように直してください。応答の無い `response.code` は `0` ではなく無いものとして返り、`request.url_path` は
+クエリ文字列を含みません（クエリが要るときは `request.path` か `request.query` を読みます）。
 
 ### VM の文脈の使い回し（`instance_reuse`）
 
@@ -224,7 +281,7 @@ HTTP context で呼びます（フィルタは飛ばさないが、前の contex
   段ごとに呼びます。モジュールが 2 つ以上のルートは常に段ごとに呼びます（1 つの段をすべてのモジュールで呼んでから次の段へ進みます）。
 
 どちらでもコールバックの順と引数は同じです。どのルートでも、`on_log` から見えるのは要求の疑似ヘッダとプロパティで、それ以外の
-要求ヘッダ・本文・クライアントのアドレスは見えず、`response.code` は `0`。
+要求ヘッダ・本文・クライアントのアドレスは見えず、`response.code` は無いものとして返ります。
 
 ### フィルタだけで要求に答える（`Respond` + モジュール）
 
@@ -368,7 +425,7 @@ Linux で `[security] seccomp_mode = "filter"`・`"strict"` のときは、起�
 | `allow_send_local_response` | ローカルレスポンス送信 | false |
 | `allow_http_calls` | HTTP外部呼び出し | false |
 | `allowed_upstreams` | `proxy_http_call`・`proxy_grpc_call` が呼べる上流。空なら全上流グループを許す | [] |
-| `allowed_properties` | `proxy_get_property` で読めるプロパティ。パスそのもの（`"source.address"`）・接頭辞（`"request.*"`）・`"*"`。空なら何も読めず、許していないプロパティは無いものとして返ります。veil が用意するのは `request.path`・`request.url_path`・`request.host`・`request.method`・`request.scheme`・`request.protocol`・`request.query`・`request.time`・`request.total_size`・`response.code`・`response.code_details`・`source.address`・`destination.address`・`plugin_name`・`plugin_root_id`・`plugin_data.<名前>` | [] |
+| `allowed_properties` | `proxy_get_property` で読めるプロパティ。パスそのもの（`"source.address"`）・接頭辞（`"request.*"`）・`"*"`。空なら何も読めず、許していないプロパティは無いものとして返ります。veil が用意するプロパティと型・形は「[プロパティの値](#プロパティの値)」 | [] |
 | `allow_property_write` | `proxy_set_property` でカスタムのプロパティを書く | false |
 
 capability の無いホスト関数は `NotAllowed` を返します。その状態を unwrap する SDK（Rust の `proxy-wasm` は多くの呼び出しでそうする）は

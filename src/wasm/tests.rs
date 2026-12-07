@@ -2426,6 +2426,7 @@ mod b408_pseudo_header_phase_tests {
                 authority: Arc::from("a.example"),
                 scheme: "https",
                 protocol: "HTTP/2",
+                start: std::time::Instant::now(),
             });
             let r = futures::executor::block_on(engine.on_request_headers_with_modules_async(
                 &modules,
@@ -2949,6 +2950,7 @@ mod f318_recycle_tests {
             authority: Arc::from("h.example"),
             scheme: "https",
             protocol: "HTTP/2",
+            start: std::time::Instant::now(),
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];
@@ -3090,6 +3092,7 @@ mod f318_recycle_tests {
             authority: Arc::from("h.example"),
             scheme: "https",
             protocol: "HTTP/2",
+            start: std::time::Instant::now(),
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];

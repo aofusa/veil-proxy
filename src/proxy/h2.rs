@@ -2047,6 +2047,8 @@ pub(super) async fn h2_dispatch(
                     authority: request_str(RequestStr::Authority, &ctx.authority, ""),
                     scheme: h2_wasm_scheme(&ctx.headers),
                     protocol: "HTTP/2",
+                    // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
+                    start: ctx.start,
                 });
                 // WASM ホスト API 境界は `Vec<u8>` 所有ペアを要求するため、ここでのみ
                 // `Bytes` → `Vec<u8>` へコピーする（guest 側は独立コピーを要するため

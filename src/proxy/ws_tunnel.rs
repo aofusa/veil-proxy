@@ -415,6 +415,8 @@ async fn wasm_request_headers(
             #[cfg(feature = "http3")]
             TunnelOut::H3 { .. } => "HTTP/3",
         },
+        // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻）
+        start: crate::runtime::time::coarse_now(),
     });
     let headers_vec: Vec<(Vec<u8>, Vec<u8>)> = req
         .headers

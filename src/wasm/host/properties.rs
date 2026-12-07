@@ -2,6 +2,7 @@
 
 use crate::wasm::exports::GuestMemory;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wasmtime::{Caller, Linker};
 
@@ -17,8 +18,12 @@ pub(crate) enum PropertyValue {
     Shared(Arc<[u8]>),
     /// 共有している文字列（パス・メソッド・クライアントの IP・プラグイン名）
     Str(Arc<str>),
+    /// 共有している文字列の先頭の何バイトか（クエリ文字列を除いたパス。F-338）
+    StrPrefix(Arc<str>, usize),
     /// 定数
     Static(&'static [u8]),
+    /// 8 バイトのリトルエンディアンの整数（Envoy の int・uint・timestamp の形。F-338: 確保しない）
+    Num([u8; 8]),
     /// その場で作った値
     Owned(Vec<u8>),
 }
@@ -28,15 +33,39 @@ impl PropertyValue {
         match self {
             PropertyValue::Shared(b) => b,
             PropertyValue::Str(s) => s.as_bytes(),
+            PropertyValue::StrPrefix(s, n) => s.as_bytes().get(..*n).unwrap_or_default(),
             PropertyValue::Static(b) => b,
+            PropertyValue::Num(n) => n,
             PropertyValue::Owned(v) => v,
         }
     }
 }
 
+/// Envoy の int（64 ビット）の形（8 バイトのリトルエンディアン。F-338）
+fn int(v: u64) -> PropertyValue {
+    PropertyValue::Num(v.to_le_bytes())
+}
+
+/// `now` から `elapsed` だけ前の時刻を Unix エポックからのナノ秒にする（Envoy の timestamp の形。F-338）。
+///
+/// 壁時計が戻るホスト（NTP の step・VM の時刻同期・WSL2）でも panic しない: エポックより前は 0、i64 に収まらなければ
+/// `i64::MAX` に飽和させる。戻った分だけ過去の時刻になる。
+pub(crate) fn unix_nanos_before(now: SystemTime, elapsed: Duration) -> i64 {
+    let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since_epoch.saturating_sub(elapsed).as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// `request.time`: 要求の開始時刻（[`crate::wasm::RequestInfo::start`]）の Unix エポックからのナノ秒。要求の属性の無い
+/// context（メッシュのデータプレーン・L4）は読んだ時刻（F-338）
+fn request_time_nanos(start: Option<Instant>) -> i64 {
+    // 経過を先に測ってから壁時計を読む（逆にすると、間の時間だけ開始より前の値になる）
+    let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
+    unix_nanos_before(SystemTime::now(), elapsed)
+}
+
 /// Get property value by path
 pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<PropertyValue> {
-    use PropertyValue::{Owned, Shared, Static, Str};
+    use PropertyValue::{Owned, Shared, Static, Str, StrPrefix};
     // Check capability
     if !state.http_ctx.capabilities.is_property_allowed(path) {
         return None;
@@ -44,7 +73,15 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
 
     match path {
         // Request properties
-        "request.path" | "request.url_path" => Some(Str(state.http_ctx.request_path.clone())),
+        "request.path" => Some(Str(state.http_ctx.request_path.clone())),
+        // Envoy と同じくクエリ文字列を除く（F-338。`request.path` は含む）
+        "request.url_path" => {
+            let path = &state.http_ctx.request_path;
+            Some(StrPrefix(
+                path.clone(),
+                path.find('?').unwrap_or(path.len()),
+            ))
+        }
         // B-408: HTTP/2・HTTP/3 は `:authority`（以前は `host` ヘッダだけを見ていたので取れなかった）
         "request.host" => state
             .http_ctx
@@ -55,22 +92,20 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
         "request.scheme" => Some(Static(state.http_ctx.request_scheme().as_bytes())),
         "request.protocol" => Some(Static(state.http_ctx.request_protocol().as_bytes())),
         "request.query" => Some(Owned(state.http_ctx.request_query.as_bytes().to_vec())),
-        "request.time" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs().to_string())
-                .unwrap_or_default();
-            Some(Owned(now.into_bytes()))
-        }
-        "request.total_size" => {
-            let size = state.http_ctx.request_body.len();
-            Some(Owned(size.to_string().into_bytes()))
-        }
+        // F-338: 数値と時刻は Envoy と同じ形（int は 64 ビット、timestamp は Unix エポックからのナノ秒の int64。どちらも
+        // 8 バイトのリトルエンディアン）。以前は 10 進の文字列で、`request.time` は読んだときの秒だった
+        "request.time" => Some(PropertyValue::Num(
+            request_time_nanos(state.http_ctx.request_info.as_ref().map(|i| i.start)).to_le_bytes(),
+        )),
+        // 値は要求の本文の長さ（Envoy は受けたバイト数とヘッダの大きさの和。形だけ揃えた。F-338）
+        "request.total_size" => Some(int(state.http_ctx.request_body.len() as u64)),
 
         // Response properties
-        "response.code" => Some(Owned(
-            state.http_ctx.response_status.to_string().into_bytes(),
-        )),
+        // 応答がまだ無ければ値が無い（Envoy と同じ。以前は 0 を返していた。F-338）
+        "response.code" => match state.http_ctx.response_status {
+            0 => None,
+            status => Some(int(u64::from(status))),
+        },
         "response.code_details" => Some(Static(b"via veil-proxy")),
 
         // Connection properties
@@ -505,6 +540,7 @@ mod tests {
             authority: Arc::from("h2.example:8080"),
             scheme: "http",
             protocol: "HTTP/2",
+            start: std::time::Instant::now(),
         });
         assert_eq!(
             read(&st),
@@ -514,6 +550,139 @@ mod tests {
                 Some(b"HTTP/2".to_vec())
             ]
         );
+    }
+
+    /// F-338: 数値と時刻のプロパティは 8 バイトのリトルエンディアン（Envoy の形）で、その場の配列で返す（確保しない）。
+    /// 許可の検査は文字列の値と同じ（パスそのもの・接頭辞・`*`。許していなければ値が無い）。応答の前の `response.code` は値が無い
+    #[test]
+    fn f338_numbers_are_8_byte_le_and_need_permission() {
+        let props = ["request.time", "request.total_size", "response.code"];
+        for allowed in [&["*"][..], &["request.*", "response.*"], &props] {
+            let mut st = state_with(allowed);
+            st.http_ctx
+                .set_request_body(bytes::Bytes::from_static(b"hello"), true);
+            // 応答の前: response.code は無い（以前は "0"）
+            assert!(get_property_value(&st, "response.code").is_none());
+            st.http_ctx.set_response(201, vec![]);
+            for p in props {
+                assert!(
+                    matches!(get_property_value(&st, p), Some(PropertyValue::Num(_))),
+                    "{p} with {allowed:?}"
+                );
+            }
+            let read = |p: &str| get_property_value(&st, p).map(|v| v.as_bytes().to_vec());
+            assert_eq!(
+                read("request.total_size"),
+                Some(5u64.to_le_bytes().to_vec())
+            );
+            assert_eq!(read("response.code"), Some(201u64.to_le_bytes().to_vec()));
+            assert_eq!(read("request.time").map(|v| v.len()), Some(8));
+        }
+        // 許していないプロパティは、値があっても読めない
+        for allowed in [
+            &["request.path"][..],
+            &["request.time.x"],
+            &["response.code_details"],
+            &[],
+        ] {
+            let mut st = state_with(allowed);
+            st.http_ctx.set_response(200, vec![]);
+            for p in props {
+                assert!(get_property_value(&st, p).is_none(), "{p} with {allowed:?}");
+            }
+        }
+    }
+
+    /// F-338: `request.time` は要求の開始時刻（`RequestInfo::start`）の Unix ナノ秒。要求の属性の無い context は読んだ時刻。
+    /// 壁時計が戻っても・エポックより前でも・開始時刻が先でも panic しない（飽和する）
+    #[test]
+    fn f338_request_time_is_the_request_start_and_saturates() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        let nanos = |st: &HostState| {
+            let v = get_property_value(st, "request.time").unwrap();
+            i64::from_le_bytes(v.as_bytes().try_into().unwrap())
+        };
+        let wall = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+        let tolerance = Duration::from_secs(1).as_nanos() as i64;
+        let ago = Duration::from_secs(10);
+        let mut st = state_with(&["request.time"]);
+        // 要求の属性が無い: 読んだ時刻
+        let before = wall(SystemTime::now());
+        let t = nanos(&st);
+        let after = wall(SystemTime::now());
+        assert!(
+            before - tolerance <= t && t <= after + tolerance,
+            "{before} {t} {after}"
+        );
+        // 10 秒前に始まった要求: 10 秒前の時刻（読んだ時刻ではない）
+        let start = Instant::now()
+            .checked_sub(ago)
+            .expect("monotonic clock older than 10s");
+        st.http_ctx.request_info = Some(crate::wasm::RequestInfo {
+            authority: Arc::from("a.example"),
+            scheme: "https",
+            protocol: "HTTP/1.1",
+            start,
+        });
+        let before = wall(SystemTime::now()) - ago.as_nanos() as i64;
+        let t = nanos(&st);
+        let after = wall(SystemTime::now()) - ago.as_nanos() as i64;
+        assert!(
+            before - tolerance <= t && t <= after + tolerance,
+            "{before} {t} {after}"
+        );
+        // 開始時刻が今より後（単調時計では起きないが）: 読んだ時刻
+        if let Some(i) = st.http_ctx.request_info.as_mut() {
+            i.start = Instant::now() + Duration::from_secs(3600);
+        }
+        let before = wall(SystemTime::now());
+        let t = nanos(&st);
+        assert!(t >= before - tolerance, "{before} {t}");
+
+        // 飽和: 壁時計がエポックより前・経過がエポックからの時間より長い・i64 に収まらない
+        if let Some(pre_epoch) = UNIX_EPOCH.checked_sub(Duration::from_secs(5)) {
+            assert_eq!(super::unix_nanos_before(pre_epoch, Duration::ZERO), 0);
+            assert_eq!(super::unix_nanos_before(pre_epoch, Duration::MAX), 0);
+        }
+        let soon = UNIX_EPOCH + Duration::from_secs(5);
+        assert_eq!(super::unix_nanos_before(soon, Duration::from_secs(10)), 0);
+        assert_eq!(
+            super::unix_nanos_before(SystemTime::now(), Duration::MAX),
+            0
+        );
+        assert_eq!(
+            super::unix_nanos_before(soon, Duration::from_secs(2)),
+            3_000_000_000
+        );
+        if let Some(far) = UNIX_EPOCH.checked_add(Duration::from_secs(1 << 40)) {
+            assert_eq!(super::unix_nanos_before(far, Duration::ZERO), i64::MAX);
+        }
+    }
+
+    /// F-338: `request.url_path` はクエリ文字列を除いたパス（Envoy と同じ）。`request.path` はクエリを含む。複製しない
+    #[test]
+    fn f338_url_path_has_no_query() {
+        let mut st = state_with(&["request.*"]);
+        for (path, url_path) in [
+            ("/api/items?id=7&x=1", "/api/items"),
+            ("/api/items", "/api/items"),
+            ("/?", "/"),
+            ("/a?b?c", "/a"),
+            ("", ""),
+        ] {
+            st.http_ctx
+                .set_request_line(Arc::from("GET"), Arc::from(path));
+            let v = get_property_value(&st, "request.url_path").expect("request.url_path");
+            let PropertyValue::StrPrefix(s, _) = &v else {
+                panic!("request.url_path must be a prefix of the shared path");
+            };
+            assert!(Arc::ptr_eq(s, &st.http_ctx.request_path));
+            assert_eq!(v.as_bytes(), url_path.as_bytes(), "{path}");
+            assert_eq!(
+                get_property_value(&st, "request.path").map(|v| v.as_bytes().to_vec()),
+                Some(path.as_bytes().to_vec())
+            );
+        }
     }
 
     /// B-178: 確保しない版のパスの解析は従来の [`parse_path`] と同じ結果になる
