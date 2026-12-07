@@ -74,6 +74,11 @@ mod route_preview_tests;
 #[path = "standalone/wasm_chain_tests.rs"]
 mod wasm_chain_tests;
 
+// F-336: Proxy-Wasm のログの段から見える応答のステータス・ローカル応答のヘッダ・クライアントのアドレス（全プロトコル）
+#[cfg(feature = "wasm")]
+#[path = "standalone/wasm_on_log_tests.rs"]
+mod wasm_on_log_tests;
+
 use standalone::*;
 use std::time::Duration;
 

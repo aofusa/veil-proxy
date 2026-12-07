@@ -852,6 +852,103 @@ impl Harness {
     }
 }
 
+/// F-336: ログの段（`proxy_on_log`）の表は読み取り専用。応答ヘッダの表に `:status` と貸した応答ヘッダ（ローカル応答の
+/// ヘッダ）が見え、要求・応答のヘッダとトレーラの表への書き込み（add・replace・remove・set_pairs）は全部 `BadArgument`
+/// で、表は変わらない（Envoy v1.36.0 の `source/extensions/common/wasm/context.cc`: 書き込みの `getMap` にはログの段の
+/// 分岐が無く、応答の後の表は無いので `BadArgument`）。`response.code`・`source.address` も読める
+#[tokio::test]
+async fn f336_log_phase_maps_are_read_only() {
+    use veil::wasm::{RequestInfo, HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS};
+
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    ctx.request_info = Some(RequestInfo {
+        authority: "example.com".into(),
+        scheme: "https",
+        protocol: "HTTP/2",
+        start: std::time::Instant::now(),
+        client_ip: "192.0.2.1".into(),
+    });
+    // ログの段の context は要求の属性と要求の行だけを持つ（クライアントのアドレスは要求の属性から）
+    ctx.set_request_line("GET".into(), "/p".into());
+    ctx.response_status = 403;
+    ctx.response_headers = vec![(b"x-l".to_vec(), b"1".to_vec())];
+    ctx.log_phase = true;
+    let mut h = Harness::with_ctx(ctx).await;
+
+    // 読み取り
+    assert_eq!(
+        h.header_value(HTTP_RESPONSE_HEADERS, b":status").await,
+        (PROXY_RESULT_OK, b"403".to_vec())
+    );
+    assert_eq!(
+        h.header_value(HTTP_RESPONSE_HEADERS, b"x-l").await,
+        (PROXY_RESULT_OK, b"1".to_vec())
+    );
+    assert_eq!(
+        h.header_pairs(HTTP_RESPONSE_HEADERS).await,
+        vec![
+            (b":status".to_vec(), b"403".to_vec()),
+            (b"x-l".to_vec(), b"1".to_vec())
+        ]
+    );
+    assert_eq!(
+        h.property(b"response\0code").await,
+        (PROXY_RESULT_OK, 403u64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        h.property(b"source\0address").await,
+        (PROXY_RESULT_OK, b"192.0.2.1".to_vec())
+    );
+    assert_eq!(
+        h.header_value(HTTP_REQUEST_HEADERS, b":authority").await,
+        (PROXY_RESULT_OK, b"example.com".to_vec())
+    );
+
+    // 書き込みは全部 BadArgument
+    let pairs = veil_test_support::serialize_headers_for_test(&[(b"x-w".to_vec(), b"1".to_vec())]);
+    for &(map_type, label) in MAP_TYPES_READ_WRITE {
+        for func in [
+            "test_proxy_add_header_map_value",
+            "test_proxy_replace_header_map_value",
+        ] {
+            assert_eq!(
+                h.write_header(func, map_type, b"x-l", b"2").await,
+                PROXY_RESULT_BAD_ARGUMENT,
+                "{func} {label}"
+            );
+        }
+        h.write(scratch::KEY, b"x-l");
+        assert_eq!(
+            h.call(
+                "test_proxy_remove_header_map_value",
+                &[map_type, scratch::KEY, 3]
+            )
+            .await,
+            PROXY_RESULT_BAD_ARGUMENT,
+            "remove {label}"
+        );
+        h.write(scratch::VALUE, &pairs);
+        assert_eq!(
+            h.call(
+                "test_proxy_set_header_map_pairs",
+                &[map_type, scratch::VALUE, pairs.len() as i32]
+            )
+            .await,
+            PROXY_RESULT_BAD_ARGUMENT,
+            "set_pairs {label}"
+        );
+    }
+    let ctx = &h.store.data().http_ctx;
+    assert_eq!(ctx.response_headers, vec![(b"x-l".to_vec(), b"1".to_vec())]);
+    assert!(ctx.request_headers.is_empty() && ctx.response_trailers.is_empty());
+
+    record(
+        "F-336: ログの段の表・応答の値",
+        Conformance::Implemented,
+        "response.code・:status・ローカル応答の応答ヘッダ・source.address が読める。表への書き込みは Envoy と同じく BadArgument。プロキシした応答のヘッダと要求ヘッダは見せない",
+    );
+}
+
 /// 壁時計の Unix ナノ秒（i64）
 fn unix_nanos(t: std::time::SystemTime) -> i64 {
     t.duration_since(std::time::UNIX_EPOCH)
