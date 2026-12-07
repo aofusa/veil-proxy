@@ -34,37 +34,70 @@ pub(super) struct H3BufferedTask {
     /// 要求のトレーラ（Proxy-Wasm の `on_http_request_trailers` に渡す。上流へは送らない。F-313）
     #[cfg(feature = "wasm")]
     pub(super) req_trailers: Vec<h3::Header>,
-    /// `classify` が引いたキャッシュの結果（当たり・バッファ経路へ回した外れ）。`Some` の要求は `classify` が
-    /// セキュリティの検査を済ませている（F-257）
-    pub(super) cache: Option<crate::proxy::cache_lookup::CacheLookup>,
-    /// `classify` が引いたルート（`None` はタスクが設定を読んで引く。F-324）
+    /// `classify` が引いたルート（`None` はタスクが設定を読んで引く。F-324）。`classify` がこのルートで検査を
+    /// 済ませていれば、その印と、`classify` が引いたキャッシュの結果も持つ（B-553）
     pub(super) routed: Option<ClassifiedRoute>,
 }
 
 /// `classify` が引いたルート（F-324）。バッファ経路の要求のタスクが設定を読み直さず、ルートも引き直さないように渡す。
 ///
-/// 持つのはワーカーのルートの表の値だけ（トラフィック制御の無いルート。下見と本番で同じ値になる）。`classify` は
-/// メトリクス・管理 API の要求をルートを引く前にバッファ経路へ回すので、これがある要求はタスクでもルートの照合へ進む。
+/// `classify` は要求の `[route.security]` を 1 回だけ、中継するルートで検査する。検査の印（`checked`）はそのルートと
+/// 一緒にしか渡さない。ルートを自分で引き直したタスクは、そのルートを必ず検査する（B-553。以前は印の代わりに
+/// キャッシュの結果だけを渡していて、設定のリロードの後にタスクが引き直した別のルートを検査せずに中継し得た）。
+///
+/// 検査していないルートは、ワーカーのルートの表の値（トラフィック制御の無いルート。下見と本番で同じ値になる）と
+/// 「ルートが無い」だけを渡す（トラフィック制御の選んだ値は、下見ではフォルトの中断を引いていない。タスクが引き直す）。
+/// `classify` はメトリクス・管理 API の要求をルートを引く前にバッファ経路へ回すので、これがある要求はタスクでも
+/// ルートの照合へ進む。フィールドはこのモジュールの外から書けない（作るのは下の 2 つの関数だけ）
 pub(super) struct ClassifiedRoute {
-    /// ルートの値。`None` は合うルートが無い（404）
-    target: Option<std::rc::Rc<crate::l7::RouteTarget>>,
+    /// ルートの値。`None` は合うルートが無い（404）。タスクが取り出した後も `None`
+    target: Option<crate::l7::RouteMatch>,
+    /// `classify` がこのルート（`target`）で `[route.security]` を検査して通した。タスクは受け取った本文の長さだけ
+    /// 見る（検査し直すとレート制限を 1 要求で 2 回数える。B-552）
+    checked: bool,
+    /// `classify` が引いたキャッシュの結果（当たり・バッファ経路へ回した外れ。引き直して当たり・外れを数え直さない。
+    /// F-257）。`checked` のときだけ `Some` になり得る（検査したルートの結果だけを使う。B-553）
+    cache: Option<crate::proxy::cache_lookup::CacheLookup>,
     /// Wasm のモジュールのあるルートのエンジンのワーカーの写し（[`h3_route_request`] と同じ）
     #[cfg(feature = "wasm")]
     wasm_engine: Option<std::rc::Rc<crate::wasm::WorkerEngine>>,
 }
 
 impl ClassifiedRoute {
-    /// `config` は `classify` が要求の入口で 1 回だけ読んだ設定
-    pub(super) fn new(
+    /// `classify` が検査していないルート（ワーカーの表の値か、合うルートが無い）。`config` は `classify` が要求の入口で
+    /// 1 回だけ読んだ設定
+    pub(super) fn unchecked(
         config: &crate::config::RuntimeConfig,
-        target: Option<&std::rc::Rc<crate::l7::RouteTarget>>,
+        target: Option<std::rc::Rc<crate::l7::RouteTarget>>,
     ) -> Self {
         #[cfg(not(feature = "wasm"))]
         let _ = config;
         Self {
             #[cfg(feature = "wasm")]
-            wasm_engine: target.and_then(|t| h3_wasm_engine(config, &t.backend)),
-            target: target.cloned(),
+            wasm_engine: target
+                .as_ref()
+                .and_then(|t| h3_wasm_engine(config, &t.backend)),
+            target: target.map(crate::l7::RouteMatch::Worker),
+            checked: false,
+            cache: None,
+        }
+    }
+
+    /// `classify` が `[route.security]` を検査して通したルート（トラフィック制御の選んだ値も、複製せずに移して渡す）と、
+    /// そのルートで引いたキャッシュの結果（`None` は引いていない）
+    pub(super) fn checked(
+        config: &crate::config::RuntimeConfig,
+        target: crate::l7::RouteMatch,
+        cache: Option<crate::proxy::cache_lookup::CacheLookup>,
+    ) -> Self {
+        #[cfg(not(feature = "wasm"))]
+        let _ = config;
+        Self {
+            #[cfg(feature = "wasm")]
+            wasm_engine: h3_wasm_engine(config, &target.backend),
+            target: Some(target),
+            checked: true,
+            cache,
         }
     }
 }
@@ -716,12 +749,14 @@ impl H3BufferedTask {
         // 設定は要求の入口で 1 回だけ読み、メトリクス・管理 API・経路の解決をここで決めて手放す（Guard を `.await`
         // をまたいで持たない。arc_swap のスレッドの速いスロットは 8 個で、埋まると以後の読み取りが全部、全ワーカー
         // 共有の参照カウントへの書き込みになる。以前はこの Guard を要求の終わり〈上流への中継の間も〉まで持っていた。B-501）
-        let routed = match self.routed.take() {
+        // `classify` が渡したルートは取り出すだけ（検査の印・キャッシュの結果は `self.routed` に残し、このルートにだけ使う。
+        // B-553）
+        let routed = match self.routed.as_mut() {
             // `classify` が引いたルート（F-324）
             Some(r) => H3Routed::Route {
-                route: r.target.map(crate::l7::RouteMatch::Worker),
+                route: r.target.take(),
                 #[cfg(feature = "wasm")]
-                wasm_engine: r.wasm_engine,
+                wasm_engine: r.wasm_engine.take(),
             },
             None => {
                 let config = CURRENT_CONFIG.load();
@@ -921,9 +956,9 @@ impl H3BufferedTask {
         // セキュリティチェック。本文は受信済みなので実際の長さでも上限を見る（HTTP/3 は content-length を
         // 省略できる。省略した要求が本文の上限を素通りしていた。B-132 の行列の試験で発見）
         let security = backend.security();
-        // `classify` がキャッシュを引いた要求は検査を済ませている（レート制限の枠を 2 回使わない。F-257）。受け取った
-        // 本文の長さだけ見る（HTTP/3 は content-length を省略できる。B-132）
-        let check_result = if self.cache.is_some() {
+        // `classify` がこのルートで検査を済ませた要求は、受け取った本文の長さだけ見る（レート制限の枠を 2 回使わない。
+        // F-257・B-552。HTTP/3 は content-length を省略できる。B-132）。ルートを自分で引いた要求は必ず検査する（B-553）
+        let check_result = if self.routed.as_ref().is_some_and(|r| r.checked) {
             if request_body.len() > security.max_request_body_size {
                 SecurityCheckResult::RequestTooLarge
             } else {
@@ -1451,15 +1486,20 @@ impl H3BufferedTask {
         // キャッシュ（HTTP/1.1・HTTP/2 と共有。F-257）。`classify` が引いていればその結果を使う（数え直さない）。
         // 当たりは上流を選ぶ前に返す。引き当ての結果は名前を付けずに `match` する（名前を付けた局所変数は
         // `match` で中身を移した後も、関数の終わりで落とすためにフューチャの状態に 80 バイトの置き場が残る）
-        let mut cache_ctx = match self.cache.take().unwrap_or_else(|| {
-            cache_lookup::lookup(
-                cache,
-                method,
-                authority,
-                req_path,
-                super::h3_header_pairs(headers),
-            )
-        }) {
+        // `classify` の結果は `classify` が検査して渡したルートのものだけ（`ClassifiedRoute::checked`。B-553）
+        let mut cache_ctx = match self
+            .routed
+            .as_mut()
+            .and_then(|r| r.cache.take())
+            .unwrap_or_else(|| {
+                cache_lookup::lookup(
+                    cache,
+                    method,
+                    authority,
+                    req_path,
+                    super::h3_header_pairs(headers),
+                )
+            }) {
             CacheLookup::Bypass => None,
             CacheLookup::Miss(c) => Some(c),
             CacheLookup::Hit(hit) => {

@@ -572,6 +572,9 @@ pub(crate) struct H2RequestCtx {
     /// 本文を待たずに中継を始める要求（ストリーミング）の、下見（`H2Service::streaming_plan`）が選んで検査した
     /// ルート。本番はこのルートで中継し、経路を解決し直さない（B-550）。溜める要求・トンネル・メッシュは `None`
     pub(crate) route: Option<crate::l7::RouteMatch>,
+    /// 下見の `[route.security]` の検査で断った要求（`Some` は断った理由）。要求のタスクは本文を待たずにその応答を
+    /// 返す（溜める経路へ回して検査し直すと、レート制限を 1 要求で 2 回数えていた。B-552）。`route` は `None`
+    pub(crate) denied: Option<SecurityCheckResult>,
 }
 
 /// メインループ側のストリーム状態（F-116）。
@@ -696,14 +699,14 @@ pub(super) fn h2_spawn_for_request<S, V>(
     {
         return;
     }
-    let (plan, route) = if body_pending && redirect_https.is_none() && !tunnel {
+    let (plan, route, denied) = if body_pending && redirect_https.is_none() && !tunnel {
         let plan = svc.streaming_plan(conn, stream_id, client_ip, client_socket_addr);
         if plan.body_timeout_secs > 0 {
             conn.set_stream_recv_timeout(stream_id, plan.body_timeout_secs);
         }
-        (plan.streaming, plan.route)
+        (plan.streaming, plan.route, plan.denied)
     } else {
-        (None, None)
+        (None, None, None)
     };
     // F-288: 拡張 CONNECT のトンネルは本文（トンネルのバイト列）を常にチャネルで流す。上限・受信の打ち切りは
     // 掛けない（トンネルのアイドルは中継のタスクが `websocket_idle_timeout_secs` で切る）
@@ -760,6 +763,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
         // アクセスログ・メトリクスが無効なら時刻を読まない（ストリームごとの固定費）。
         start: crate::logging::request_start_instant(),
         route,
+        denied,
     };
 
     let (resp_tx, resp_rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
@@ -1253,6 +1257,9 @@ pub(crate) struct H2StreamPlan {
     /// ストリーミングにすると決めて検査したルート（[`H2RequestCtx::route`] へ渡し、本番はこのルートで中継する。
     /// 溜める要求と、ルートを引かずにストリーミングにするサービス〈メッシュ〉は `None`。B-550）
     pub(crate) route: Option<crate::l7::RouteMatch>,
+    /// 下見の `[route.security]` の検査で断った理由（[`H2RequestCtx::denied`] へ渡す。`streaming` は `Some(0)` で、
+    /// 要求のタスクが本文を待たずに断りの応答を返し、届く本文は捨てる。B-552）
+    pub(crate) denied: Option<SecurityCheckResult>,
 }
 
 #[cfg(feature = "http2")]
@@ -1262,14 +1269,17 @@ impl H2StreamPlan {
         streaming: None,
         body_timeout_secs: 0,
         route: None,
+        denied: None,
     };
 }
 
 /// リクエスト方向ストリーミングの適格判定（F-32 の条件を厳密に踏襲）。
 ///
 /// 条件: Proxy バックエンド + WASM モジュール非適用 + バッファリング非 Full（gRPC は除く）+
-/// セキュリティ許可 + gRPC なら全サーバが HTTP/2 の上流。上流は選ばない（B-481）。conn は借用のみ（変更しない）。
+/// gRPC なら全サーバが HTTP/2 の上流 + セキュリティ許可。上流は選ばない（B-481）。conn は借用のみ（変更しない）。
 /// 適格なら `streaming` が `Some(max_request_body)`（0 = 無制限）で、`route` が検査したルート。
+/// 検査はほかの条件を全部見た後に 1 回だけ行い（溜める経路へ回す要求は検査しない。溜める経路が検査する）、断った要求は
+/// `denied` に理由を入れて `streaming` を `Some(0)` にする（要求のタスクが本文を待たずに応える。B-552）。
 ///
 /// B-550: 本番（`h2_serve_streaming`）は経路を解決し直さず、ここで検査したルートで中継する。以前は本番が解決し直して
 /// いて、両者の入力の違い（下見だけ疑似ヘッダを経路の解決に渡していた）で別のルートを選ぶと、本番のルートの
@@ -1310,6 +1320,7 @@ where
             streaming: Some(0),
             body_timeout_secs: 0,
             route: None,
+            denied: None,
         };
     }
     // F-337: method・path・authority・ヘッダはストリームから借りる（`conn` は借用のままなので関数の間ずっと借りられる。
@@ -1333,6 +1344,12 @@ where
 
     // 設定は 1 回だけ読む（経路の解決にも渡す）
     let config = CURRENT_CONFIG.load();
+    // メトリクスのエンドポイント（`h2_dispatch` が経路の解決より先に応える。本文の続く GET でも同じ）は溜める経路へ回す
+    // （下見のルートの検査で断ると、溜める経路が返すメトリクスと違う応答になる。B-552）
+    let prom = &config.prometheus_config;
+    if prom.enabled && method == b"GET" && path == prom.path.as_bytes() {
+        return H2StreamPlan::BUFFERED;
+    }
     // B-483: 管理 API の要求（本文付きの `POST /__admin/reload` 等）は溜める経路へ回し、`h2_dispatch` が応える
     // （ストリーミングの経路は管理 API を見ずに上流へ送る）
     #[cfg(feature = "admin")]
@@ -1361,23 +1378,26 @@ where
     let backend = &route.backend;
     // B-274: 本文の受信が止まったら打ち切る秒数（ルートの設定。ストリーミングかどうかによらない）
     let body_timeout_secs = backend.security().client_body_timeout_secs;
-    // ストリーミングにするなら本文の上限（0 は上限なし）。`None` は溜める経路
-    let streaming: Option<u64> = 'plan: {
+    // ストリーミングにするなら本文の上限（0 は上限なし）と、ストリーミングにすると決めたルートの検査の結果。
+    // `None` は溜める経路（検査は溜める経路が 1 回だけ行う）。
+    // B-552: 検査の結果に依らない判断（Wasm・キャッシュ・`buffering`・gRPC の上流）は全部、検査より前に済ませる。
+    // 検査はレート制限を数えるので、検査した要求を溜める経路へ回すと、そこでもう一度数えて 1 要求で 2 回になっていた。
+    // 検査を通ればストリーミング、断ればその理由を要求のタスクへ渡して本文を待たずに応える
+    let planned: Option<(u64, SecurityCheckResult)> = 'plan: {
         // ストリーミング受信のハンドラ（F-197）: 本文の上限は掛けない（gRPC はメッセージ単位で検査する）。
         #[cfg(feature = "handler")]
         if let Backend::Handler(entry, sec, modules, _) = backend {
             // B-317: ストリーミングの経路は `[route.security]`（IP・メソッド・レート制限）と Proxy-Wasm の要求の
             // フェーズを通らない。HEADERS に END_STREAM を付けないだけ（gRPC の普通の呼び出し）で、バッファ経路・
-            // HTTP/1.1・HTTP/3 では拒否されるハンドラのルートへ届いていた（F5・F6）。検査で拒否される要求と
-            // Wasm のあるルートはバッファ経路へ回し、そこで検査・Wasm を通す（Proxy の分岐と同じ）
-            if !entry.streaming_request
-                || modules.as_ref().is_some_and(|m| !m.is_empty())
-                || check_security(sec, client_ip, method, header_size, 0, true)
-                    != SecurityCheckResult::Allowed
-            {
+            // HTTP/1.1・HTTP/3 では拒否されるハンドラのルートへ届いていた（F5・F6）。Wasm のあるルートは
+            // バッファ経路へ回し、そこで検査・Wasm を通す（Proxy の分岐と同じ）
+            if !entry.streaming_request || modules.as_ref().is_some_and(|m| !m.is_empty()) {
                 break 'plan None;
             }
-            break 'plan Some(0);
+            break 'plan Some((
+                0,
+                check_security(sec, client_ip, method, header_size, 0, true),
+            ));
         }
         let (upstream_group, security, buffering) = match backend {
             Backend::Proxy(ug, sec, _comp, buf, cache, modules) => {
@@ -1409,11 +1429,6 @@ where
         if buffering.mode == crate::buffering::BufferingMode::Full && !is_grpc {
             break 'plan None;
         }
-        if check_security(security, client_ip, method, header_size, 0, true)
-            != SecurityCheckResult::Allowed
-        {
-            break 'plan None;
-        }
         // F-171: h2c 上流は多重化接続（F-174）のストリームで全二重に中継する。gRPC を HTTP/1.1
         // 上流へ送る構成は従来どおりバッファ経路（トレーラーを HTTP/1.1 で受けられない）。
         // B-481: 下見では上流を選ばない（選ぶとラウンドロビン・重み付けのカウンタが進み、`h2_serve_streaming` の選択と
@@ -1422,14 +1437,33 @@ where
         if is_grpc && !upstream_group.all_servers_h2() {
             break 'plan None;
         }
-        Some(security.max_request_body_size as u64)
+        Some((
+            security.max_request_body_size as u64,
+            check_security(security, client_ip, method, header_size, 0, true),
+        ))
     };
-    // B-550: ストリーミングにするときは検査したルートを本番へ渡す（`RouteMatch` を写すだけ。ワーカーの表の値は `Rc`。
-    // 本番が経路を解決し直す分〈設定の読み取り・ルートのキャッシュ・条件の照合〉が要求ごとに 1 回減る）
-    H2StreamPlan {
-        streaming,
-        body_timeout_secs,
-        route: streaming.is_some().then_some(route),
+    match planned {
+        None => H2StreamPlan {
+            streaming: None,
+            body_timeout_secs,
+            route: None,
+            denied: None,
+        },
+        // B-550: ストリーミングにするときは検査したルートを本番へ渡す（`RouteMatch` を写すだけ。ワーカーの表の値は `Rc`。
+        // 本番が経路を解決し直す分〈設定の読み取り・ルートのキャッシュ・条件の照合〉が要求ごとに 1 回減る）
+        Some((max_body, SecurityCheckResult::Allowed)) => H2StreamPlan {
+            streaming: Some(max_body),
+            body_timeout_secs,
+            route: Some(route),
+            denied: None,
+        },
+        // B-552: 断った要求は本文を待たずに要求のタスクが応える（本文の上限は掛けない。届く本文は捨てる）
+        Some((_, check)) => H2StreamPlan {
+            streaming: Some(0),
+            body_timeout_secs,
+            route: None,
+            denied: Some(check),
+        },
     }
 }
 
@@ -1471,6 +1505,12 @@ pub(super) async fn h2_request_task(
         // 以前の HTTP/2 は 8 KB を見ず、デコーダの 16 KB を超えると接続ごと切っていた）
         let msg = crate::l7::request_header_limit_message(status);
         let (status, resp_size) = h2_emit_error(&resp_tx, &notify, status, msg).await;
+        (status, resp_size, 0)
+    } else if let Some(check) = ctx.denied {
+        // B-552: 下見の `[route.security]` の検査で断った要求。溜める経路（`h2_dispatch`）と同じ応答を、本文を待たずに
+        // 返す（検査し直さない。レート制限を 2 回数えない）。届く本文はメインループが捨てる
+        let (status, resp_size) =
+            h2_emit_error(&resp_tx, &notify, check.status_code(), check.message()).await;
         (status, resp_size, 0)
     } else if ctx.protocol.is_some() {
         // F-288: 拡張 CONNECT（WebSocket over HTTP/2）。通常の要求はこの分岐 1 つだけ
@@ -2282,6 +2322,7 @@ pub(super) async fn h2_dispatch(
             start: ctx.start,
             // 溜める経路（ルートは `h2_dispatch` が引いた `route`）
             route: None,
+            denied: None,
         };
         &modified_ctx
     } else {

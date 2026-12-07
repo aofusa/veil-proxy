@@ -8,6 +8,10 @@
 //! - 下見の後に設定を読み直しても、要求は下見で検査したルート（読み直す前の設定のもの）で終わる。
 //! - B-551: 重み付き分割（`[route.traffic] split`）は下見でも引く。以前の下見は引かずに最初の分割先を選び、下見の結果で
 //!   中継する HTTP/3 は全部の要求を最初の分割先へ送っていた（HTTP/2 は本番で引き直していた）。
+//! - B-552: 要求の `[route.security]` は 1 回だけ検査する（レート制限を 1 回だけ数える）。下見が検査した要求を溜める
+//!   経路へ回すと、溜める経路がもう一度検査していた。HTTP/2 の下見が断った要求は、本文を待たずに断りの応答を返す。
+//! - B-553: HTTP/3 の `classify` の検査の印は、検査したルートと一緒にだけタスクへ渡す（以前はキャッシュの結果だけを
+//!   渡し、設定のリロードの後にタスクが引き直した別のルートを検査せずに使った）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -49,6 +53,18 @@ fn h2_posts_body_later(
     body: &[u8],
     before_body: impl FnOnce(),
 ) -> Result<Vec<(u16, Vec<u8>)>, String> {
+    h2_posts_body_later_with(tls, port, paths, &[], body, before_body)
+}
+
+/// [`h2_posts_body_later`] の要求に `headers` を足すもの
+fn h2_posts_body_later_with(
+    tls: bool,
+    port: u16,
+    paths: &[String],
+    headers: &[(String, String)],
+    body: &[u8],
+    before_body: impl FnOnce(),
+) -> Result<Vec<(u16, Vec<u8>)>, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -60,7 +76,7 @@ fn h2_posts_body_later(
             let mut before_body = Some(before_body);
             let mut out = Vec::with_capacity(paths.len());
             for path in paths {
-                let req = h2_request(tls, port, "POST", path, &[]);
+                let req = h2_request(tls, port, "POST", path, headers);
                 let (resp, mut send) =
                     client.send_request(req, false).map_err(|e| e.to_string())?;
                 // HEADERS を送り出す（接続の駆動のタスクが書く）
@@ -553,4 +569,475 @@ split = [
         let rs = h3_gets(ports.tls, &paths).unwrap();
         tally("HTTP/3 GET", &rs);
     }
+}
+
+/// B-552: レート制限は 1 要求を 1 回だけ数える。gRPC の content-type の要求を HTTP/1.1 の上流のルートへ送ると、本文を
+/// 待たずに中継できない（トレーラを HTTP/1.1 で受けられない）ので溜める経路になる。以前は下見（HTTP/2 の本文が HEADERS の
+/// 後から届く要求の下見・HTTP/3 の `classify`）が検査してから溜める経路へ回し、溜める経路がもう一度検査して 1 要求で
+/// 2 回数えた（上限 3 のルートが 2 件目から 429 を返した）。今は N 件を受けて N + 1 件目だけが 429。
+///
+/// 上限の窓が揺れない理由: レート制限は（ルート, IP）ごとに、今の分の数と、前の分の数に分の残りの割合を掛けたもの
+/// （切り上げ）の和で推定する。前の分に p 件あると、推定が p より小さくなるのは分の境目から 60 / p 秒たった後
+/// （p ≤ N = 3 なら 20 秒）なので、数秒で送るこの N + 1 件は分の境目をまたいでも推定が送った数と等しい。プロトコルごとに
+/// veil を起動し直す（表のキーは 1 つだけになり、ほかのキーとスロットを分け合って早く 429 になることも無い）
+#[test]
+fn b552_rate_limit_counts_each_buffered_request_once() {
+    const N: usize = 3;
+    let protos: Vec<Proto> = all_protos()
+        .into_iter()
+        .filter(|p| *p != Proto::H1)
+        .collect();
+    let mut results = Vec::new();
+    for proto in protos {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let ports = Ports::alloc();
+        let (up, seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let config = format!(
+            r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/rl/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[route.security]
+rate_limit_requests_per_min = {N}
+"#,
+            listeners = listeners_toml(ports, &cert, &key),
+        );
+        let veil = spawn_config(dir.path(), ports, &config);
+        let paths: Vec<String> = (1..=N + 1).map(|i| format!("/rl/{proto:?}-{i}")).collect();
+        let statuses: Vec<u16> = if proto == Proto::H3 {
+            paths
+                .iter()
+                .map(|p| {
+                    fetch(
+                        proto,
+                        ports,
+                        "POST",
+                        p,
+                        &[("content-type", "application/grpc")],
+                        b"grpc-body",
+                    )
+                    .status
+                })
+                .collect()
+        } else {
+            let tls = proto == Proto::H2Tls;
+            let port = if tls { ports.tls } else { ports.clear };
+            let headers = [("content-type".to_string(), "application/grpc".to_string())];
+            h2_posts_body_later_with(tls, port, &paths, &headers, b"grpc-body", || {})
+                .unwrap()
+                .into_iter()
+                .map(|(status, _)| status)
+                .collect()
+        };
+        let reached = seen.lock().unwrap().len();
+        results.push((proto, statuses, reached, veil.log()));
+    }
+    let mut want = vec![200u16; N];
+    want.push(429);
+    for (proto, statuses, reached, log) in &results {
+        assert_eq!(
+            (statuses, *reached),
+            (&want, N),
+            "{proto:?} (statuses, requests the upstream received); all: {:?}\nlog:\n{log}",
+            results
+                .iter()
+                .map(|(p, s, r, _)| (p, s, r))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// 本文を待たずに断られる HTTP/2 の要求の手順の結果（パス, ステータス, 本文）
+type H2Outcome = (String, u16, Vec<u8>);
+
+/// B-552 の HTTP/2 の手順を 1 つの接続で順に送る。`Err` は応答が `wait` 以内に来なかった等（そこで止める）
+async fn b552_h2_steps(
+    tls: bool,
+    port: u16,
+    window: Bytes,
+    big: Bytes,
+) -> Result<Vec<H2Outcome>, String> {
+    let wait = Duration::from_secs(10);
+    let mut client = h2_connect(tls, port).await?;
+    let mut out: Vec<H2Outcome> = Vec::new();
+    let mut push = |path: &str, r: (u16, Vec<u8>)| out.push((path.to_string(), r.0, r.1));
+    // 要求ヘッダだけ送り、本文を送る前に応答を待つ。応答の後に本文を送ってみる（断った要求の本文は捨てられる）
+    let headers_only = |client: &mut h2::client::SendRequest<Bytes>, method: &str, path: &str| {
+        client
+            .send_request(h2_request(tls, port, method, path, &[]), false)
+            .map_err(|e| format!("{path}: {e}"))
+    };
+    // 1. IP 制限で断るルート: 本文を 1 バイトも送らずに 403
+    let path = "/deny-ip/step1";
+    let (resp, mut send) = headers_only(&mut client, "POST", path)?;
+    let r = tokio::time::timeout(wait, read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{path}: no response before the body was sent"))??;
+    push(path, r);
+    let _ = send.send_data(window.clone(), true);
+    // 2. メソッドで断るルート: HEADERS の直後に受信のウィンドウいっぱいの本文（END_STREAM 無し）。本文の終わりを
+    // 待たずに 405。届いた本文は捨てて、接続のウィンドウを返す（返さないと 3 の本文が届かない）
+    let path = "/deny-method/step2";
+    let (resp, mut send) = headers_only(&mut client, "PUT", path)?;
+    send.send_data(window.clone(), false)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let r = tokio::time::timeout(wait, read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{path}: no response before the end of the body"))??;
+    push(path, r);
+    let _ = send.send_data(Bytes::new(), true);
+    // 3. 同じ接続の、通るルートへの大きな本文（受信のウィンドウの 3 倍）
+    let path = "/ok/step3";
+    let (resp, mut send) = headers_only(&mut client, "POST", path)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send.send_data(big, true)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let r = tokio::time::timeout(Duration::from_secs(30), read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{path}: no response (connection window not returned?)"))??;
+    push(path, r);
+    // 4. 上限 2 のルートへ 2 件（本文は HEADERS の後から）
+    for path in ["/rl/step4", "/rl/step5"] {
+        let (resp, mut send) = headers_only(&mut client, "POST", path)?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = send.send_data(Bytes::from_static(b"payload"), true);
+        let r = tokio::time::timeout(wait, read_h2_response(resp))
+            .await
+            .map_err(|_| format!("{path}: no response"))??;
+        push(path, r);
+    }
+    // 5. 3 件目は本文を送る前に 429
+    let path = "/rl/step6";
+    let (resp, mut send) = headers_only(&mut client, "POST", path)?;
+    let r = tokio::time::timeout(wait, read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{path}: no response before the body was sent"))??;
+    push(path, r);
+    let _ = send.send_data(window, true);
+    // 6. 断った後も同じ接続で次の要求が通る
+    let path = "/ok/step7";
+    let (resp, mut send) = headers_only(&mut client, "POST", path)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = send.send_data(Bytes::from_static(b"payload"), true);
+    let r = tokio::time::timeout(wait, read_h2_response(resp))
+        .await
+        .map_err(|_| format!("{path}: no response"))??;
+    push(path, r);
+    Ok(out)
+}
+
+/// `veil_proxy_http_requests_total` の `status` ごとの合計
+fn requests_with_status(metrics: &str, status: u16) -> u64 {
+    let label = format!("status=\"{status}\"");
+    metrics
+        .lines()
+        .filter(|l| l.starts_with("veil_proxy_http_requests_total{") && l.contains(&label))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>() as u64
+}
+
+/// B-552: 本文が HEADERS の後から届く HTTP/2 の要求（本文を待たずに中継できる要求）を下見の検査が断ったら、本文を
+/// 待たずに断りの応答（溜める経路と同じ 403・405・429 と本文）を返す。以前は溜める経路へ回して本文の終わりを待ち、
+/// もう一度検査していた（大きなアップロードを全部受けてから断り、レート制限を 2 回数えた）。
+///
+/// 断った要求の本文は捨て、接続の受信のウィンドウを返す（ウィンドウを 65,535 バイトにして、断った要求に 1 窓ぶん
+/// 送らせる。返さなければ、同じ接続の次の要求の本文が届かない）。断った要求は上流に届かず、メトリクスは 1 回だけ
+/// 数える。レート制限は 1 要求を 1 回だけ数える（上限 2 なら 2 件を受けて 3 件目が 429）。h2c と TLS で veil を起動し直す
+/// （レート制限の表のキーを 1 つにする。[`b552_rate_limit_counts_each_buffered_request_once`]）
+#[test]
+fn b552_h2_denied_request_is_answered_before_the_body() {
+    const WINDOW: usize = 65_535;
+    let window = Bytes::from(vec![b'w'; WINDOW]);
+    let big = Bytes::from(vec![b'b'; WINDOW * 3]);
+    for tls in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let ports = Ports::alloc();
+        let (up_denied, seen_denied) =
+            spawn_recording_upstream(|_| (200, String::new(), b"denied".to_vec()));
+        let (up_ok, seen_ok) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let config = format!(
+            r#"{listeners}
+[http2]
+initial_window_size = {WINDOW}
+connection_window_size = {WINDOW}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/deny-ip/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up_denied}/"
+[route.security]
+denied_ips = ["127.0.0.0/8", "::1"]
+
+[[route]]
+[route.conditions]
+path = "/deny-method/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up_denied}/"
+[route.security]
+allowed_methods = ["GET"]
+
+[[route]]
+[route.conditions]
+path = "/rl/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up_ok}/"
+[route.security]
+rate_limit_requests_per_min = 2
+
+[[route]]
+[route.conditions]
+path = "/ok/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up_ok}/"
+"#,
+            listeners = listeners_toml(ports, &cert, &key),
+        );
+        let veil = spawn_config(dir.path(), ports, &config);
+        let port = if tls { ports.tls } else { ports.clear };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let steps = rt.block_on(b552_h2_steps(tls, port, window.clone(), big.clone()));
+        let steps = steps.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
+        let got: Vec<(&str, u16, String)> = steps
+            .iter()
+            .map(|(p, s, b)| (p.as_str(), *s, String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        let want = vec![
+            ("/deny-ip/step1", 403, "Forbidden".to_string()),
+            ("/deny-method/step2", 405, "Method Not Allowed".to_string()),
+            ("/ok/step3", 200, "ok".to_string()),
+            ("/rl/step4", 200, "ok".to_string()),
+            ("/rl/step5", 200, "ok".to_string()),
+            ("/rl/step6", 429, "Too Many Requests".to_string()),
+            ("/ok/step7", 200, "ok".to_string()),
+        ];
+        assert_eq!(got, want, "tls = {tls}; log:\n{}", veil.log());
+        // 断った要求は上流に届かない。通った要求の本文は全部届く
+        let heads = |seen: &Arc<Mutex<Vec<UpstreamSeen>>>| -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.head.clone())
+                .collect()
+        };
+        let denied = heads(&seen_denied);
+        assert!(
+            denied.is_empty(),
+            "tls = {tls}: denied upstream saw {denied:?}"
+        );
+        let reached = heads(&seen_ok);
+        for (step, want) in [
+            ("/step3 ", true),
+            ("/step4 ", true),
+            ("/step5 ", true),
+            ("/step6 ", false),
+            ("/step7 ", true),
+        ] {
+            assert_eq!(
+                reached.iter().any(|h| h.contains(step)),
+                want,
+                "tls = {tls}: {step} in {reached:?}"
+            );
+        }
+        assert!(
+            seen_ok
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.complete && s.body == big),
+            "tls = {tls}: the large body did not reach the upstream"
+        );
+        // 断った要求はそれぞれ 1 回だけ数える
+        let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+        for status in [403, 405, 429] {
+            assert_eq!(
+                requests_with_status(&metrics, status),
+                1,
+                "tls = {tls}: status {status}\n{metrics}"
+            );
+        }
+    }
+}
+
+/// `veil_proxy_cache_misses_total` の合計（使うのはリロードの試験〈SIGHUP。unix〉だけ）
+#[cfg(all(unix, feature = "http3"))]
+fn cache_misses(port: u16) -> u64 {
+    http1_get(port, "/__metrics")
+        .map(|r| r.text())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("veil_proxy_cache_misses_total"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>() as u64
+}
+
+/// B-553: HTTP/3 の要求の HEADERS と本文の終わり（FIN）の間に設定を読み直しても、要求は `classify` が HEADERS で選んで
+/// 検査したルートで終わる。
+///
+/// 読み直す前のルートはトラフィック制御（`split`）の付いたキャッシュのルートで、上流はヘルスチェックで不健全にして
+/// 選べなくしておく。`classify` は検査を通し、キャッシュを引いて（外れ）、上流を選べずにバッファ経路へ回す。以前は
+/// トラフィック制御の選んだルートをタスクへ渡さず、キャッシュの結果（検査済みの印を兼ねていた）だけを渡していたので、
+/// 読み直した後にタスクが引き直したルート（クライアントを IP 制限で断るルート）を検査せずに、その上流へ中継した（200）。
+/// 今は `classify` が検査したルートで終わる（上流を選べないので 502）。読み直した後のルートの上流には届かない。
+///
+/// `classify` が走ったことはキャッシュの外れの数（メトリクス）で確かめてから読み直す
+#[cfg(all(unix, feature = "http3"))]
+#[test]
+fn b553_h3_reload_after_classify_keeps_the_checked_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    // 読み直す前の上流: ヘルスチェック（/health）にだけ 503 を返す
+    let (up1, seen1) = spawn_recording_upstream(|head| {
+        if head.contains("/health") {
+            (503, String::new(), b"down".to_vec())
+        } else {
+            (200, String::new(), b"upstream-1".to_vec())
+        }
+    });
+    let (up2, seen2) = spawn_recording_upstream(|_| (200, String::new(), b"upstream-2".to_vec()));
+    let listeners = listeners_toml(ports, &cert, &key);
+    let v1 = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[upstreams."old"]
+algorithm = "round_robin"
+servers = ["http://127.0.0.1:{up1}"]
+[upstreams."old".health_check]
+path = "/health"
+interval_secs = 1
+timeout_secs = 1
+healthy_statuses = [200]
+unhealthy_threshold = 1
+healthy_threshold = 1
+
+[[route]]
+[route.conditions]
+path = "/b553/*"
+[route.action]
+type = "Proxy"
+upstream = "old"
+[route.traffic]
+split = [{{ upstream = "old", weight = 100 }}]
+[route.cache]
+enabled = true
+methods = ["GET"]
+"#
+    );
+    let v2 = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/b553/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up2}/"
+[route.security]
+denied_ips = ["127.0.0.0/8", "::1"]
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    let veil = spawn_config(dir.path(), ports, &v1);
+    // 上流が不健全になる（選べる上流が無いので 502）まで待つ
+    let mut probe = 0;
+    let down = wait_until(Duration::from_secs(20), || {
+        probe += 1;
+        http1_get(ports.clear, &format!("/b553/probe-{probe}"))
+            .map(|r| r.status == 502)
+            .unwrap_or(false)
+    });
+    assert!(
+        down,
+        "the upstream did not become unhealthy; log:\n{}",
+        veil.log()
+    );
+    let misses_before = cache_misses(ports.clear);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let r: Result<(u16, Vec<u8>), String> = rt.block_on(async {
+        let run = async {
+            let (_endpoint, mut send) = h3_connect(ports.tls).await?;
+            let req = h3_request(ports.tls, "GET", "/b553/inflight", &[]);
+            // HEADERS だけ（FIN 無し）
+            let mut stream = send.send_request(req).await.map_err(|e| e.to_string())?;
+            tokio::task::block_in_place(|| {
+                // `classify` がキャッシュを引いた（HEADERS を受けて、ルートを選んで検査した）
+                assert!(
+                    wait_until(Duration::from_secs(10), || cache_misses(ports.clear)
+                        > misses_before),
+                    "classify did not run; log:\n{}",
+                    veil.log()
+                );
+                std::fs::write(&cfg, &v2).unwrap();
+                veil.sighup();
+                assert!(
+                    wait_until(Duration::from_secs(10), || {
+                        http1_get(ports.clear, "/b553/v2-probe")
+                            .map(|r| r.status == 403)
+                            .unwrap_or(false)
+                    }),
+                    "reload to v2 was not applied; log:\n{}",
+                    veil.log()
+                );
+            });
+            stream.finish().await.map_err(|e| e.to_string())?;
+            let resp = stream.recv_response().await.map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.map_err(|e| e.to_string())? {
+                let n = chunk.remaining();
+                body.extend_from_slice(&chunk.copy_to_bytes(n));
+            }
+            Ok::<_, String>((resp.status().as_u16(), body))
+        };
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .map_err(|_| "HTTP/3 GET timed out".to_string())?
+    });
+    let (status, body) = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    let reached2: Vec<String> = seen2
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.head.clone())
+        .collect();
+    assert_eq!(
+        (
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+            reached2
+        ),
+        (502, "Bad Gateway".to_string(), Vec::new()),
+        "log:\n{}",
+        veil.log()
+    );
+    // 読み直す前の上流はヘルスチェックしか受けていない（不健全になる前のプローブを除く）
+    let inflight = seen1
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.head.contains("/inflight"));
+    assert!(!inflight, "the old upstream received the request");
 }

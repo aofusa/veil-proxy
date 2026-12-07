@@ -1023,9 +1023,7 @@ struct BufferedReq {
     /// 要求のトレーラ（Proxy-Wasm の `on_http_request_trailers` に渡す。上流へは送らない。F-313）
     #[cfg(feature = "wasm")]
     trailers: Vec<h3::Header>,
-    /// `classify` が引いたキャッシュの結果（F-257）
-    cache: Option<crate::proxy::cache_lookup::CacheLookup>,
-    /// `classify` が引いたルート（F-324）
+    /// `classify` が引いたルート（F-324）と、そのルートで検査を済ませたならその印・キャッシュの結果（F-257・B-553）
     routed: Option<ClassifiedRoute>,
 }
 
@@ -1272,10 +1270,8 @@ struct Http3Handler {
     classify_body_timeout: u64,
     /// `classify` がバッファ経路にした `buffering = "full"` のルートの `client_write_timeout_secs`（B-487）
     classify_send_timeout: Option<u64>,
-    /// `classify` が引いたキャッシュの結果（当たり・バッファ経路へ回した外れ）。バッファ経路の要求へ渡す
-    /// （引き直して当たり・外れを数え直さない。セキュリティの検査も済んでいる。F-257）
-    classify_cache: Option<crate::proxy::cache_lookup::CacheLookup>,
-    /// `classify` が引いたルート。バッファ経路の要求へ渡す（タスクは設定を読み直さず、ルートも引き直さない。F-324）
+    /// `classify` が引いたルート。バッファ経路の要求へ渡す（タスクは設定を読み直さず、ルートも引き直さない。F-324）。
+    /// `classify` がそのルートで検査を済ませたなら、その印と引いたキャッシュの結果も一緒に渡す（F-257・B-553）
     classify_routed: Option<ClassifiedRoute>,
     /// 応答（本文・見出し）を送った量の和と、前回の送信の止まりの見回りで見た値。接続のクレジットを待つだけの
     /// ストリームを、接続がほかのストリームで進んでいる間は打ち切らないのに使う（B-487）
@@ -1323,7 +1319,6 @@ impl Http3Handler {
             handshake: None,
             classify_body_timeout: 0,
             classify_send_timeout: None,
-            classify_cache: None,
             classify_routed: None,
             send_progress: 0,
             send_progress_mark: 0,
@@ -1862,7 +1857,6 @@ impl Http3Handler {
                             send_timeout: self.classify_send_timeout,
                             #[cfg(feature = "wasm")]
                             trailers,
-                            cache: self.classify_cache.take(),
                             routed,
                         },
                     );
@@ -1968,7 +1962,6 @@ impl Http3Handler {
                     removes_server: false,
                     #[cfg(feature = "wasm")]
                     req_trailers: br.trailers,
-                    cache: br.cache,
                     routed: br.routed,
                 },
                 br.headers,
@@ -2042,10 +2035,11 @@ impl Http3Handler {
     /// セキュリティ拒否は（大容量アップロードを溜め込まないよう）**即時に拒否応答**して
     /// `Handled` を返す。それ以外の非適格（メトリクス・非 Proxy・404・gRPC・full・wasm・
     /// TLS・サーバ選択失敗）は `Buffer` を返し、既存の `handle_request` が処理する。
+    /// 検査を通した後で `Buffer` にする要求は、検査したルートと検査の印を `classify_buffer` でタスクへ渡す（タスクは
+    /// 検査し直さず、ルートも引き直さない。B-552・B-553）。
     fn classify(&mut self, stream_id: u64, headers: &[h3::Header], more_frames: bool) -> Decision {
         self.classify_body_timeout = 0;
         self.classify_send_timeout = None;
-        self.classify_cache = None;
         self.classify_routed = None;
         // --- 疑似ヘッダ + 必要ヘッダを抽出 ---
         let mut method: Option<&[u8]> = None;
@@ -2203,18 +2197,12 @@ impl Http3Handler {
         );
 
         // F-324: バッファ経路へ回す要求には、ここで引いたルートを渡す（タスクは設定を読み直さず、ルートも引き直さない）。
-        // 渡すのはワーカーの表の値（トラフィック制御の無いルート）と「ルートが無い」だけ。トラフィック制御の選んだ値は
-        // 下見ではフォルトの中断の乱数を引いていない（中断の可能性があれば中断の応答になる）ので、タスクが引き直す。
-        // ストリーミングにする要求は、ここで選んだ値（重み付き分割は下見でも引く。B-551）でそのまま中継する
+        // 渡し方は `classify_buffer`（検査の前と後で違う。B-553）。ストリーミングにする要求は、ここで選んだ値
+        // （重み付き分割は下見でも引く。B-551）でそのまま中継する
         let route = match backend_result {
-            Some(b) => {
-                if let crate::l7::RouteMatch::Worker(t) = &b {
-                    self.classify_routed = Some(ClassifiedRoute::new(&config, Some(t)));
-                }
-                b
-            }
+            Some(b) => b,
             None => {
-                self.classify_routed = Some(ClassifiedRoute::new(&config, None));
+                self.classify_routed = Some(ClassifiedRoute::unchecked(&config, None));
                 return Decision::Buffer; // handle_request -> 404（gRPC 含む）
             }
         };
@@ -2232,7 +2220,7 @@ impl Http3Handler {
                 || !more_frames
                 || modules.as_ref().is_some_and(|m| !m.is_empty())
             {
-                return Decision::Buffer;
+                return self.classify_buffer(&config, route, None);
             }
             let security = backend.security();
             // F-266: ストリーミング受信のハンドラは本文の大きさを見ない（HTTP/2 と同じ）
@@ -2308,7 +2296,7 @@ impl Http3Handler {
             Backend::Proxy(ug, _sec, comp, buf, cache, mods) => {
                 (ug.clone(), comp.clone(), buf.clone(), mods.clone(), cache)
             }
-            _ => return Decision::Buffer,
+            _ => return self.classify_buffer(&config, route, None),
         };
 
         // gRPC（トレーラー）はバッファ経路。Full バッファでも gRPC は専用経路で処理される。
@@ -2321,7 +2309,7 @@ impl Http3Handler {
         if buffering.mode == crate::buffering::BufferingMode::Full && !is_grpc {
             // B-487: 溜めた応答を送れない状態は `client_write_timeout_secs` まで待つ（HTTP/1.1 と同じ）
             self.classify_send_timeout = Some(buffering.client_write_timeout_secs);
-            return Decision::Buffer;
+            return self.classify_buffer(&config, route, None);
         }
         // WASM モジュール適用ありはボディ全体が必要 → バッファ経路。
         #[cfg(feature = "wasm")]
@@ -2330,7 +2318,7 @@ impl Http3Handler {
             .map(|m: &Vec<crate::wasm_plugin_config::ModuleRef>| !m.is_empty())
             .unwrap_or(false)
         {
-            return Decision::Buffer;
+            return self.classify_buffer(&config, route, None);
         }
 
         // セキュリティチェック（ストリーミング適格は早期拒否でアップロードを溜めない）。
@@ -2362,20 +2350,23 @@ impl Http3Handler {
             return Decision::Handled;
         }
 
+        // ここから後でバッファ経路へ回す要求は、検査したルートと検査の印をタスクへ渡す（タスクは検査し直さない。
+        // 検査し直すとレート制限を 1 要求で 2 回数える。B-552。ルートを引き直して別のルートを検査せずに使わない。B-553）
+
         // B-481: 上流を選んだ後でバッファ経路へ回すと、バッファ経路がもう一度選んでラウンドロビン・重み付けのカウンタが
         // 1 要求で 2 つ進む。選ぶ前に分かる分はここで決める（gRPC を HTTP/1.1 の上流へ送る構成・http2 feature の無い
         // ビルドの h2c の上流）
         if is_grpc && !upstream_group.all_servers_h2() {
-            return Decision::Buffer;
+            return self.classify_buffer(&config, route, Some(None));
         }
         #[cfg(not(feature = "http2"))]
         if upstream_group.use_h2c() || upstream_group.servers.iter().any(|s| s.target.use_h2c) {
-            return Decision::Buffer;
+            return self.classify_buffer(&config, route, Some(None));
         }
 
         // キャッシュ（HTTP/1.1・HTTP/2 と共有。F-257）。上流を選ぶ前に引く（当たりで負荷分散の順番を進めない。
         // B-481）。当たりはバッファ経路で返す。外れは応答を取り込む（この後でバッファ経路へ回すときは結果を渡す）
-        let mut cache_ctx = match crate::proxy::cache_lookup::lookup(
+        let cache_ctx = match crate::proxy::cache_lookup::lookup(
             route_cache,
             method,
             authority,
@@ -2384,10 +2375,7 @@ impl Http3Handler {
         ) {
             crate::proxy::cache_lookup::CacheLookup::Bypass => None,
             crate::proxy::cache_lookup::CacheLookup::Miss(c) => Some(c),
-            hit => {
-                self.classify_cache = Some(hit);
-                return Decision::Buffer;
-            }
+            hit => return self.classify_buffer(&config, route, Some(Some(hit))),
         };
 
         // サーバ選択（F-97: Consistent Hash header/cookie キー対応）。
@@ -2400,10 +2388,8 @@ impl Http3Handler {
             Some(s) => s.clone(),
             None => {
                 // handle_request -> 502
-                self.classify_cache = cache_ctx
-                    .take()
-                    .map(crate::proxy::cache_lookup::CacheLookup::Miss);
-                return Decision::Buffer;
+                let cache = cache_ctx.map(crate::proxy::cache_lookup::CacheLookup::Miss);
+                return self.classify_buffer(&config, route, Some(cache));
             }
         };
 
@@ -2412,10 +2398,8 @@ impl Http3Handler {
         let h2_upstream = server.target.use_h2c || upstream_group.use_h2c();
         #[cfg(not(feature = "http2"))]
         if h2_upstream {
-            self.classify_cache = cache_ctx
-                .take()
-                .map(crate::proxy::cache_lookup::CacheLookup::Miss);
-            return Decision::Buffer;
+            let cache = cache_ctx.map(crate::proxy::cache_lookup::CacheLookup::Miss);
+            return self.classify_buffer(&config, route, Some(cache));
         }
         // F-175: HTTPS 上流は ALPN で HTTP/2 を試す（HTTP/1.1 しか話さないと分かっている上流は除く）。
         // 試す場合も、上流が HTTP/1.1 を選んだときのために HTTP/1.1 の要求 head を作っておく。
@@ -2434,10 +2418,8 @@ impl Http3Handler {
         // gRPC を HTTP/1.1 上流へ送る構成はバッファ経路（従来どおり）。B-481 の後にここへ来るのは、HTTPS の上流が
         // HTTP/1.1 しか話さないと分かったときだけ（バッファ経路が選び直す）
         if is_grpc && !h2_upstream && !h2_tls {
-            self.classify_cache = cache_ctx
-                .take()
-                .map(crate::proxy::cache_lookup::CacheLookup::Miss);
-            return Decision::Buffer;
+            let cache = cache_ctx.map(crate::proxy::cache_lookup::CacheLookup::Miss);
+            return self.classify_buffer(&config, route, Some(cache));
         }
 
         // --- リクエスト head 構築 ---
@@ -2532,6 +2514,29 @@ impl Http3Handler {
             cache: RefCell::new(cache_ctx),
             head_sent: Cell::new(false),
         })
+    }
+
+    /// `classify` が要求をバッファ経路へ回す（ルートを引いた後）。`checked` は `classify` がこのルートで
+    /// `[route.security]` を検査して通したときだけ `Some`（中身はこのルートで引いたキャッシュの結果。`None` は引いていない）。
+    ///
+    /// B-553: 検査の印はそのルートと一緒にだけ渡す（トラフィック制御の選んだ値も移して渡す。タスクはこのルートで処理し、
+    /// 検査し直さない）。検査していないルートは、ワーカーの表の値だけ渡す（トラフィック制御の選んだ値は下見では
+    /// フォルトの中断を引いていない〈中断の可能性があれば中断の応答になる〉ので渡さない。タスクが引き直して検査する）
+    #[inline]
+    fn classify_buffer(
+        &mut self,
+        config: &crate::config::RuntimeConfig,
+        route: crate::l7::RouteMatch,
+        checked: Option<Option<crate::proxy::cache_lookup::CacheLookup>>,
+    ) -> Decision {
+        self.classify_routed = match (checked, route) {
+            (Some(cache), route) => Some(ClassifiedRoute::checked(config, route, cache)),
+            (None, crate::l7::RouteMatch::Worker(t)) => {
+                Some(ClassifiedRoute::unchecked(config, Some(t)))
+            }
+            (None, crate::l7::RouteMatch::Owned(_)) => None,
+        };
+        Decision::Buffer
     }
 
     /// レスポンス送信ヘルパー
