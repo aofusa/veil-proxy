@@ -470,6 +470,7 @@ mod tests {
             scheme: "https",
             protocol: "HTTP/1.1",
             start: std::time::Instant::now(),
+            client_ip: Arc::from("192.0.2.7"),
         });
         s.set_request_line(&Arc::from("POST"), &Arc::from("/p"));
         s.set_logged();

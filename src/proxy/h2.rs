@@ -2083,12 +2083,15 @@ pub(super) async fn h2_dispatch(
             );
             if let Some(wasm_engine) = modules_to_apply.engine() {
                 // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（疑似ヘッダはホストが context から作る）
+                let ip_arc = request_str(RequestStr::ClientIp, client_ip.as_bytes(), "");
                 modules_to_apply.set_request_info(crate::wasm::RequestInfo {
                     authority: request_str(RequestStr::Authority, &ctx.authority, ""),
                     scheme: h2_wasm_scheme(&ctx.headers),
                     protocol: "HTTP/2",
                     // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
                     start: ctx.start,
+                    // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
+                    client_ip: ip_arc.clone(),
                 });
                 // WASM ホスト API 境界は `Vec<u8>` 所有ペアを要求するため、ここでのみ
                 // `Bytes` → `Vec<u8>` へコピーする（guest 側は独立コピーを要するため
@@ -2112,7 +2115,7 @@ pub(super) async fn h2_dispatch(
                             request_str(RequestStr::Path, path, "/"),
                             request_str(RequestStr::Method, method, "GET"),
                             headers_vec,
-                            request_str(RequestStr::ClientIp, client_ip.as_bytes(), ""),
+                            ip_arc,
                             ctx.body.clone(),
                         )
                         .await
@@ -2123,7 +2126,7 @@ pub(super) async fn h2_dispatch(
                             request_str(RequestStr::Path, path, "/"),
                             request_str(RequestStr::Method, method, "GET"),
                             headers_vec,
-                            request_str(RequestStr::ClientIp, client_ip.as_bytes(), ""),
+                            ip_arc,
                             ctx.body.is_empty(),
                         )
                         .await

@@ -771,6 +771,7 @@ pub(super) async fn handle_requests(
                     // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（要求のすべての段で使う）
                     // F-331: 要求の文字列はスレッドで直前に作ったものと同じなら作り直さない
                     use crate::wasm::{request_str, RequestStr};
+                    let ip_arc = request_str(RequestStr::ClientIp, client_ip.as_bytes(), "");
                     modules_to_apply.set_request_info(crate::wasm::RequestInfo {
                         authority: request_str(RequestStr::Authority, &host_bytes, ""),
                         scheme: if tls_stream.is_plain() {
@@ -782,6 +783,8 @@ pub(super) async fn handle_requests(
                         // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻。アクセスログの開始時刻は
                         // 各分岐が後で取る）
                         start: crate::runtime::time::coarse_now(),
+                        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
+                        client_ip: ip_arc.clone(),
                     });
                     if let Some(wasm_engine) = modules_to_apply.engine() {
                         // routes内で指定されたmodulesを優先
@@ -824,11 +827,7 @@ pub(super) async fn handle_requests(
                                             request_str(RequestStr::Path, &path_bytes, "/"),
                                             request_str(RequestStr::Method, &method_bytes, "GET"),
                                             headers_vec,
-                                            request_str(
-                                                RequestStr::ClientIp,
-                                                client_ip.as_bytes(),
-                                                "",
-                                            ),
+                                            ip_arc,
                                             body,
                                         )
                                         .await
@@ -840,11 +839,7 @@ pub(super) async fn handle_requests(
                                             request_str(RequestStr::Path, &path_bytes, "/"),
                                             request_str(RequestStr::Method, &method_bytes, "GET"),
                                             headers_vec,
-                                            request_str(
-                                                RequestStr::ClientIp,
-                                                client_ip.as_bytes(),
-                                                "",
-                                            ),
+                                            ip_arc,
                                             // end_of_stream。B-320: WebSocket は本文の段を走らせないので、本文を待つ
                                             // Pause を決めずに通さないよう、本文が無いものとして渡す（F57）
                                             (content_length == 0 && !is_chunked) || is_websocket,

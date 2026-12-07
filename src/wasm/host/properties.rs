@@ -101,15 +101,20 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
         "request.total_size" => Some(int(state.http_ctx.request_body.len() as u64)),
 
         // Response properties
-        // 応答がまだ無ければ値が無い（Envoy と同じ。以前は 0 を返していた。F-338）
-        "response.code" => match state.http_ctx.response_status {
-            0 => None,
-            status => Some(int(u64::from(status))),
+        // 応答がまだ無ければ値が無い（Envoy と同じ。以前は 0 を返していた。F-338）。応答ヘッダの段・ログの段は応答ヘッダの
+        // 表のステータス、その後の段は要求の並びのステータス（F-336）
+        "response.code" => match (state.http_ctx.response_status, state.http_ctx.response_code) {
+            (0, 0) => None,
+            (0, status) | (status, _) => Some(int(u64::from(status))),
         },
         "response.code_details" => Some(Static(b"via veil-proxy")),
 
         // Connection properties
-        "source.address" => Some(Str(state.http_ctx.client_ip.clone())),
+        // 要求の段の外（応答の段・ログの段）は要求の属性のアドレス（F-336。以前は空）
+        "source.address" => Some(Str(match &state.http_ctx.request_info {
+            Some(info) if state.http_ctx.client_ip.is_empty() => info.client_ip.clone(),
+            _ => state.http_ctx.client_ip.clone(),
+        })),
         "destination.address" => Some(Static(b"0.0.0.0:0")),
 
         // Plugin properties
@@ -541,6 +546,7 @@ mod tests {
             scheme: "http",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
+            client_ip: Arc::from("192.0.2.7"),
         });
         assert_eq!(
             read(&st),
@@ -549,6 +555,39 @@ mod tests {
                 Some(b"http".to_vec()),
                 Some(b"HTTP/2".to_vec())
             ]
+        );
+    }
+
+    /// F-336: 要求の段の外（応答の段・ログの段）でも `source.address` は要求の属性のクライアントのアドレス（要求の段は
+    /// context のアドレス。どちらも無ければ今までどおり空）。`response.code` は応答ヘッダの表のステータスが無ければ要求の
+    /// 並びのステータス（応答本文の段等）
+    #[test]
+    fn f336_source_address_and_response_code_outside_their_phases() {
+        let read =
+            |st: &HostState, p: &str| get_property_value(st, p).map(|v| v.as_bytes().to_vec());
+        let mut st = state_with(&["*"]);
+        assert_eq!(read(&st, "source.address"), Some(Vec::new()));
+        st.http_ctx.request_info = Some(crate::wasm::RequestInfo {
+            authority: Arc::from("a.example"),
+            scheme: "https",
+            protocol: "HTTP/2",
+            start: std::time::Instant::now(),
+            client_ip: Arc::from("192.0.2.7"),
+        });
+        assert_eq!(read(&st, "source.address"), Some(b"192.0.2.7".to_vec()));
+        st.http_ctx.client_ip = Arc::from("198.51.100.1");
+        assert_eq!(read(&st, "source.address"), Some(b"198.51.100.1".to_vec()));
+
+        assert_eq!(read(&st, "response.code"), None);
+        st.http_ctx.response_code = 503;
+        assert_eq!(
+            read(&st, "response.code"),
+            Some(503u64.to_le_bytes().to_vec())
+        );
+        st.http_ctx.set_response(201, vec![]);
+        assert_eq!(
+            read(&st, "response.code"),
+            Some(201u64.to_le_bytes().to_vec())
         );
     }
 
@@ -623,6 +662,7 @@ mod tests {
             scheme: "https",
             protocol: "HTTP/1.1",
             start,
+            client_ip: Arc::from("192.0.2.7"),
         });
         let before = wall(SystemTime::now()) - ago.as_nanos() as i64;
         let t = nanos(&st);

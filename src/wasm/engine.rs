@@ -669,8 +669,9 @@ impl FilterEngine {
         http_ctx
     }
 
-    /// B-408: 要求の属性（`:authority`・`:scheme`・プロトコル）は要求のどの段でもゲストに見せる。応答の段・`on_log` の
-    /// context には要求が無いので、要求ヘッダの段と同じメソッドとパスも見せる（`:path`・`request.path` 等）
+    /// B-408: 要求の属性（`:authority`・`:scheme`・プロトコル・クライアントのアドレス）は要求のどの段でもゲストに見せる。
+    /// 応答の段・`on_log` の context には要求が無いので、要求ヘッダの段と同じメソッドとパスも見せる（`:path`・`request.path` 等）。
+    /// 応答のステータスも見せる（F-336。`response.code`）
     ///
     /// `with_line = false` は呼び出し元がゲストを呼ぶ前にメソッドとパスを置く（要求ヘッダの段。F-331: 2 回置かない）
     fn set_request_attrs(
@@ -687,6 +688,8 @@ impl FilterEngine {
                     http_ctx.set_request_line(method.clone(), path.clone());
                 }
             }
+            // F-336: 応答のステータス（応答ヘッダの段の後の段の `response.code`。0 はまだ無い）
+            http_ctx.response_code = s.response_status();
         }
     }
 

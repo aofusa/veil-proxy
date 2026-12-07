@@ -123,6 +123,9 @@ pub struct RequestInfo {
     /// このために時刻を読まない（HTTP/2・HTTP/3 は要求のタスクの開始時刻、HTTP/1.1 と拡張 CONNECT のトンネルは実行器の
     /// 粗い時計〈`runtime::time::coarse_now`〉）
     pub start: std::time::Instant,
+    /// クライアントの IP アドレス（`source.address`。F-336: 要求の段の外〈応答の段・ログの段〉でも見せる）。プロトコルの側が
+    /// 要求の段に渡すものと同じ `Arc`（[`super::request_str`]）
+    pub client_ip: std::sync::Arc<str>,
 }
 
 /// 本文の段の要求ヘッダの表と、上流へ送る表（F-330: 本文の段に写さずに見せる）
@@ -180,6 +183,10 @@ pub struct HttpContext {
     // === Response ===
     /// Response status code
     pub response_status: u16,
+    /// Status of the response to the client, for `response.code` after the response-headers phase (0: none yet)
+    // F-336: 応答ヘッダの段・ログの段は `response_status`（応答ヘッダの表の `:status` にもなる）。応答本文の段等は表に
+    // `:status` を見せず（Envoy と同じ）、`response.code` だけをこれで見せる（要求の並びから。`set_request_attrs`）
+    pub response_code: u16,
     /// Response headers (binary)
     pub response_headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// Response body（F-61: CoW バッファ）
@@ -382,6 +389,7 @@ impl HttpContext {
             request_info: None,
             request_body_complete: false,
             response_status: 0,
+            response_code: 0,
             response_headers: Vec::new(),
             response_body: BodyBuffer::empty(),
             response_trailers: Vec::new(),
@@ -457,6 +465,7 @@ impl HttpContext {
             request_info,
             request_body_complete,
             response_status,
+            response_code,
             response_headers,
             response_body,
             response_trailers,
@@ -524,6 +533,7 @@ impl HttpContext {
         request_trailers.clear();
         *request_body_complete = false;
         *response_status = 0;
+        *response_code = 0;
         response_headers.clear();
         *response_body = BodyBuffer::empty();
         response_trailers.clear();

@@ -2429,6 +2429,7 @@ mod b408_pseudo_header_phase_tests {
                 scheme: "https",
                 protocol: "HTTP/2",
                 start: std::time::Instant::now(),
+                client_ip: Arc::from("192.0.2.7"),
             });
             let r = futures::executor::block_on(engine.on_request_headers_with_modules_async(
                 &modules,
@@ -2953,6 +2954,7 @@ mod f318_recycle_tests {
             scheme: "https",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
+            client_ip: Arc::from("192.0.2.7"),
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];
@@ -3095,6 +3097,7 @@ mod f318_recycle_tests {
             scheme: "https",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
+            client_ip: Arc::from("192.0.2.7"),
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];
@@ -3973,7 +3976,7 @@ mod f336_on_log_tests {
     /// - `lh`: 要求ヘッダの段で 403（`x-l: h`）を返す。`lt`: 同じく 403（`x-l: t`）を返し、ログの段は記録した後に
     ///   トラップする。`ls`: 同じく 403（`x-l: s`）を返し、ログの段は記録した後に終わらない
     /// - `lb`: 要求本文の段で 413（`x-l: b`）を返す。`lr`: 応答ヘッダの段で 451（`x-l: r`）を返す。`lp`: 応答本文の段で
-    ///   502（`x-l: p`）を返す
+    ///   502（`x-l: p`）を返す（その段から見える `response.code`・`source.address` を共有データの `bod` に書く）
     /// - 要求のトレーラの段（パスは見えない）は 431（`x-l: q`）を返す
     /// - それ以外: 続ける
     const MODULE: &str = r#"(module
@@ -4001,6 +4004,7 @@ mod f336_on_log_tests {
   (data (i32.const 76) "1")
   (data (i32.const 80) "--------")
   (data (i32.const 96) "\01\00\00\00\03\00\00\00\01\00\00\00x-l\00h\00")
+  (data (i32.const 128) "bod")
   (global $bump (mut i32) (i32.const 4096))
   (global $pos (mut i32) (i32.const 1024))
   (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
@@ -4041,6 +4045,16 @@ mod f336_on_log_tests {
   (func $sep
     (i32.store8 (global.get $pos) (i32.const 124))
     (global.set $pos (i32.add (global.get $pos) (i32.const 1))))
+  ;; `response.code`（8 バイト。無ければ `--------`）と区切りを書き足す
+  (func $append_code
+    (if (i32.eqz (call $prop (i32.const 16) (i32.const 13) (i32.const 200) (i32.const 204)))
+      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204))))
+      (else (call $append (i32.const 80) (i32.const 8))))
+    (call $sep))
+  ;; `source.address` を書き足す（無ければ何も書かない）
+  (func $append_source
+    (if (i32.eqz (call $prop (i32.const 48) (i32.const 14) (i32.const 200) (i32.const 204)))
+      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204))))))
   ;; 名前が $k の応答ヘッダの値を書き足す（無ければ何も書かない）
   (func $append_header (param $k i32) (param $kl i32)
     (if (i32.eqz (call $get (i32.const 2) (local.get $k) (local.get $kl) (i32.const 200) (i32.const 204)))
@@ -4069,7 +4083,15 @@ mod f336_on_log_tests {
     (i32.const 0))
   (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
     (if (i32.eq (call $tag) (i32.const 0x706c))
-      (then (call $local (i32.const 502) (i32.const 0x70)) (return (i32.const 1))))
+      (then
+        ;; 応答本文の段から見える `response.code`・`source.address` を `bod` に書く
+        (global.set $pos (i32.const 1024))
+        (call $append_code)
+        (call $append_source)
+        (drop (call $sset (i32.const 128) (i32.const 3) (i32.const 1024)
+          (i32.sub (global.get $pos) (i32.const 1024)) (i32.const 0)))
+        (call $local (i32.const 502) (i32.const 0x70))
+        (return (i32.const 1))))
     (i32.const 0))
   (func (export "proxy_on_request_trailers") (param i32 i32) (result i32)
     (call $local (i32.const 431) (i32.const 0x71))
@@ -4079,10 +4101,7 @@ mod f336_on_log_tests {
     (local.set $t (call $tag))
     (if (i32.eq (local.get $t) (i32.const 0x7564)) (then (return)))
     (global.set $pos (i32.const 1024))
-    (if (i32.eqz (call $prop (i32.const 16) (i32.const 13) (i32.const 200) (i32.const 204)))
-      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204))))
-      (else (call $append (i32.const 80) (i32.const 8))))
-    (call $sep)
+    (call $append_code)
     (call $append_header (i32.const 32) (i32.const 7))
     (call $sep)
     (call $append_header (i32.const 40) (i32.const 3))
@@ -4092,8 +4111,7 @@ mod f336_on_log_tests {
         (call $add (i32.const 2) (i32.const 72) (i32.const 3) (i32.const 76) (i32.const 1))))
     (global.set $pos (i32.add (global.get $pos) (i32.const 1)))
     (call $sep)
-    (if (i32.eqz (call $prop (i32.const 48) (i32.const 14) (i32.const 200) (i32.const 204)))
-      (then (call $append (i32.load (i32.const 200)) (i32.load (i32.const 204)))))
+    (call $append_source)
     (drop (call $sset (i32.const 64) (i32.const 3) (i32.const 1024)
       (i32.sub (global.get $pos) (i32.const 1024)) (i32.const 0)))
     ;; 回数
@@ -4115,21 +4133,33 @@ mod f336_on_log_tests {
         header: Vec<u8>,
         /// ログの段で応答ヘッダの表へ書いた結果（Proxy-Wasm の状態）
         write: u8,
+        /// `source.address`
+        source: Vec<u8>,
+    }
+
+    /// `response.code`（8 バイト。無ければ `--------`）と、`|` で区切った残り
+    fn split_code(v: &[u8]) -> (Option<u64>, &[u8]) {
+        let (code, rest) = v.split_at(8);
+        let code = (code != b"--------").then(|| u64::from_le_bytes(code.try_into().unwrap()));
+        (code, &rest[1..])
     }
 
     fn parse(v: &[u8]) -> Record {
-        let (code, rest) = v.split_at(8);
-        let code = (code != b"--------").then(|| u64::from_le_bytes(code.try_into().unwrap()));
-        let mut parts = rest[1..].split(|&b| b == b'|');
+        let (code, rest) = split_code(v);
+        let mut parts = rest.split(|&b| b == b'|');
         let mut next = || parts.next().unwrap_or_default().to_vec();
-        let (status, header, write) = (next(), next(), next());
+        let (status, header, write, source) = (next(), next(), next(), next());
         Record {
             code,
             status,
             header,
             write: write[0] - b'0',
+            source,
         }
     }
+
+    /// 要求のクライアントのアドレス（[`Fixture::request`]・要求の属性）
+    const CLIENT: &[u8] = b"192.0.2.7";
 
     /// ローカル応答のステータスとヘッダ
     fn local(r: &FilterResult) -> Option<(u16, &[(Vec<u8>, Vec<u8>)])> {
@@ -4215,6 +4245,7 @@ mod f336_on_log_tests {
                 scheme: "https",
                 protocol: "HTTP/2",
                 start: std::time::Instant::now(),
+                client_ip: Arc::from("192.0.2.7"),
             });
             m
         }
@@ -4309,9 +4340,10 @@ mod f336_on_log_tests {
                 assert_eq!(rec.code, want, "reuse={reuse} {upstream:?} {sent}");
                 let shown = want.map(|c| c.to_string().into_bytes()).unwrap_or_default();
                 assert_eq!(rec.status, shown, "reuse={reuse} {upstream:?} {sent}");
-                // プロキシした応答のヘッダは見せない。ログの段の表は書けない
+                // プロキシした応答のヘッダは見せない。ログの段の表は書けない。クライアントのアドレスは見える
                 assert_eq!(rec.header, b"");
                 assert_eq!(rec.write, crate::wasm::PROXY_RESULT_BAD_ARGUMENT as u8);
+                assert_eq!(rec.source, CLIENT);
                 assert_eq!(count as usize, n + 1, "on_log runs once per request");
             }
         }
@@ -4350,6 +4382,7 @@ mod f336_on_log_tests {
                     crate::wasm::PROXY_RESULT_BAD_ARGUMENT as u8,
                     "{what}"
                 );
+                assert_eq!(rec.source, CLIENT, "{what}");
                 // プロトコルの後の呼び出しは何もしない（B-504）
                 f.complete(&m, want);
                 assert_eq!(f.record(0).1 as usize, n + 1, "{what}");
@@ -4399,6 +4432,11 @@ mod f336_on_log_tests {
                 (Some(502), &b"p"[..]),
                 "{what}"
             );
+            // 応答本文の段からも応答のステータス（応答ヘッダの段の値）とクライアントのアドレスが見える。2 つのモジュールの
+            // 並びは後ろのモジュールが先に呼ばれてローカル応答を返す
+            let data = crate::wasm::shared_data::for_module(&f.names[count - 1]);
+            let bod = data.get("bod").unwrap().0;
+            assert_eq!(split_code(&bod), (Some(200), CLIENT), "{what}");
             // 要求のトレーラの段
             let m = f.modules();
             assert_eq!(status(&f.request(&m, "/u/p", None)), None);

@@ -406,6 +406,7 @@ async fn wasm_request_headers(
         return Ok(none());
     };
     // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（トンネルは上流へ GET の Upgrade として渡す）
+    let client_ip: Arc<str> = Arc::from(&*req.client_ip);
     modules.set_request_info(crate::wasm::RequestInfo {
         authority: Arc::from(std::str::from_utf8(&req.authority).unwrap_or("")),
         scheme: req.scheme,
@@ -417,6 +418,8 @@ async fn wasm_request_headers(
         },
         // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻）
         start: crate::runtime::time::coarse_now(),
+        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
+        client_ip: client_ip.clone(),
     });
     let headers_vec: Vec<(Vec<u8>, Vec<u8>)> = req
         .headers
@@ -429,7 +432,7 @@ async fn wasm_request_headers(
             Arc::from(std::str::from_utf8(&req.path).unwrap_or("/")),
             Arc::from("GET"),
             headers_vec,
-            Arc::from(&*req.client_ip),
+            client_ip,
             // B-320: 拡張 CONNECT のトンネルは本文の段を走らせないので、本文を待つ Pause を決めずに
             // 通さないよう、本文が無いものとして渡す（F57）
             true,

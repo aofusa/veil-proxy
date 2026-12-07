@@ -1044,12 +1044,16 @@ impl H3BufferedTask {
                     // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル
                     // F-331: 要求の文字列はスレッドで直前に作ったものと同じなら作り直さない
                     use crate::wasm::{request_str, RequestStr};
+                    let ip_arc =
+                        request_str(RequestStr::ClientIp, self.client_ip.as_str().as_bytes(), "");
                     modules_to_apply.set_request_info(crate::wasm::RequestInfo {
                         authority: request_str(RequestStr::Authority, authority, ""),
                         scheme: "https",
                         protocol: "HTTP/3",
                         // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
                         start: start_time,
+                        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
+                        client_ip: ip_arc.clone(),
                     });
                     *wasm_modules_to_apply = Some(modules_to_apply.clone());
 
@@ -1061,8 +1065,6 @@ impl H3BufferedTask {
 
                     let path_arc = request_str(RequestStr::Path, path, "/");
                     let method_arc = request_str(RequestStr::Method, method, "GET");
-                    let ip_arc =
-                        request_str(RequestStr::ClientIp, self.client_ip.as_str().as_bytes(), "");
                     // F-329: 本文は全量がある（バッファの経路）。本文を受けるモジュールがあり、要求のトレーラが無ければ
                     // （トレーラの段は本文の段の後）、ヘッダと本文の段を一度に呼ぶ（1 モジュールのルートは 1 回の
                     // ファイバーの出入り）。呼び出し元の future に本体（数 KB）を埋め込まない（B-240）

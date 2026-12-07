@@ -654,6 +654,7 @@ async fn b408_pseudo_headers_are_visible_and_read_only() {
         scheme: "https",
         protocol: "HTTP/2",
         start: std::time::Instant::now(),
+        client_ip: "192.0.2.7".into(),
     });
     ctx.set_response(201, vec![(b"x-b".to_vec(), b"2".to_vec())]);
     let mut h = Harness::with_ctx(ctx).await;
@@ -951,6 +952,7 @@ async fn f338_request_time_is_the_request_start() {
         start: Instant::now()
             .checked_sub(ago)
             .expect("monotonic clock older than 10s"),
+        client_ip: "192.0.2.7".into(),
     });
     let mut h = Harness::with_ctx(ctx).await;
     let (status, value) = h.property(b"request\0time").await;
