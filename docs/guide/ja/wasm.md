@@ -150,7 +150,8 @@ path = "./www"
 
 要求のフェーズと `on_http_response_headers` のローカル応答（`send_local_response`）は、上流の応答の代わりに返します（上流の応答の残りは
 読まず、その上流の接続は使い回しません）。`on_http_response_trailers` のローカル応答は、HTTP/2 では応答のヘッダを送った後なので送れず、
-HTTP/3 も同じ扱いにします（元のトレーラーのまま）。ローカル応答の後も `on_log` は呼びます。要求のフェーズはどのプロトコルでも
+HTTP/3 も同じ扱いにします（元のトレーラーのまま）。ローカル応答にも `on_log` を呼びます（応答を書く前。「[`on_log` から見えるもの](#on_log-から見えるもの)」）。
+要求のフェーズはどのプロトコルでも
 Proxy-Wasm の順（ヘッダ → 本文 → トレーラ）で走ります。
 
 Envoy と違い、veil は上流から受けていない応答には応答のフェーズ（`on_http_response_headers`・`on_http_response_body`）を呼びません。
@@ -174,6 +175,31 @@ veil は本文を全部読んでから（Content-Length・chunked。上限は `m
 
 HTTP/1.1 では、フィルタのローカル応答（`send_local_response`）の後も接続を続け、本文の後ろにパイプラインで届いた要求を
 続けて処理します。ローカル応答の本文は、`HEAD` の要求（`Content-Length` は本文の長さのまま）と `1xx`・`204`・`304` では送りません。
+
+### `on_log` から見えるもの
+
+`on_log` は、要求の段を呼んだ要求ごとに 1 回呼びます。モジュールの数・`instance_reuse` に関わらず、どのルートでも次が見えます:
+
+- `response.code` と応答ヘッダの表の `:status`: veil がクライアントへ送った（これから送る）応答のステータス。上流の応答、フィルタの
+  ローカル応答、静的ファイル、`Respond` のルートの固定の応答、veil 自身のエラー応答（上流につながらないときの `502`、`fail_closed` で
+  フィルタが失敗したときの `503`、上限を超える本文の `413` 等）のどれでも同じです。応答を決める前に要求が終わったとき（veil が
+  `100 Continue` を送る間に HTTP/1.1 の接続が切れた等）だけ、無いものとして返ります。
+- 要求のフェーズ・`on_http_response_headers`・`on_http_response_body`・`proxy_on_http_call_response` のローカル応答
+  （`send_local_response`）では、フィルタが一緒に渡したヘッダも応答ヘッダの表に見えます。そういう要求では、veil は応答を書く前に
+  `on_log`（`instance_reuse = true` なら続けて `proxy_on_delete`）を呼びます（HTTP/3 では応答を接続へ渡す前）。そのため応答の書き込みに
+  失敗しても `on_log` は呼ばれます（Envoy もすべてのストリームでログを呼ぶ）。
+- `source.address`: クライアントの IP アドレス。
+- 要求の疑似ヘッダとプロパティ（応答のフェーズと同じ）。
+
+それ以外の要求ヘッダ・要求の本文・上流や veil 自身の応答のヘッダは見えません。必要なフィルタは `instance_reuse = true` にして
+HTTP の context に持っておきます。Envoy は `on_log` に要求と応答のヘッダを見せます。
+
+`on_log` の中ではヘッダ・トレーラの表は読み取りだけです（Envoy と同じ）。どの表へのヘッダの設定・追加・置き換え・削除も `BadArgument` を
+返し、応答は変わりません。Rust の SDK はヘッダの書き込みが `Ok` 以外を返すと panic するので、そういうフィルタはトラップします（失敗は
+「[失敗の扱い](#失敗の扱い)」のとおり数えてログに出します）。応答はそのまま送ります。
+
+veil 0.11 からの変更: `on_log` から応答のステータス・ローカル応答のヘッダ・クライアントのアドレスは見えませんでした（`response.code` は
+`0`）。`on_log` でのヘッダの表への書き込みは `Ok` を返して捨てていました。ローカル応答の `on_log` は応答を書いた後に呼んでいました。
 
 ### 疑似ヘッダと要求のプロパティ
 
@@ -209,9 +235,9 @@ Envoy と同じく、要求ヘッダの表には他のヘッダの前に `:autho
 | `request.query` | string | `?` を除いたクエリ文字列（無ければ空） | 同じ |
 | `request.time` | timestamp | veil が要求を扱い始めた時刻（下の説明） | Envoy は要求の最初のバイトが届いた時刻 |
 | `request.total_size` | int | `on_http_request_body` では要求の本文の長さ。ほかのフェーズでは `0` | Envoy は受けたバイト数と要求ヘッダの大きさの和 |
-| `response.code` | int | `on_http_response_headers` では応答のステータス。ほかのフェーズ（`on_log` を含む）では無い | Envoy は応答の前は無く、その後のフェーズと `on_log` ではある |
+| `response.code` | int | `on_http_response_headers`・`on_http_response_body`・`on_log` では応答のステータス（`on_log` ではクライアントへ送ったもの）。要求のフェーズと `on_http_response_trailers` では無い | Envoy は `on_http_response_trailers` でもある |
 | `response.code_details` | string | 常に `via veil-proxy` | Envoy は `via_upstream` や `send_local_response` に渡した details 等 |
-| `source.address` | string | 要求のフェーズではクライアントの IP アドレス（ポートは付かない）。応答のフェーズと `on_log` では空 | Envoy は `アドレス:ポート` |
+| `source.address` | string | クライアントの IP アドレス（ポートは付かない。`on_http_request_trailers`・`on_http_response_trailers` では空） | Envoy は `アドレス:ポート` |
 | `destination.address` | string | 常に `0.0.0.0:0` | Envoy はクライアントの接続のローカルのアドレス |
 | `plugin_name` | string | モジュールの `name` | 同じ |
 | `plugin_root_id` | string | モジュールの `root_id`。無ければ root context の ID の 10 進 | `root_id` があれば同じ |
@@ -236,7 +262,7 @@ fn property_i64(value: Option<Vec<u8>>) -> Option<i64> {
 
 // HttpContext の中で
 let start_ns = property_i64(self.get_property(vec!["request", "time"])); // Unix 時刻のナノ秒
-let status = property_i64(self.get_property(vec!["response", "code"])); // on_http_response_headers の外では None
+let status = property_i64(self.get_property(vec!["response", "code"])); // 応答の前は None
 ```
 
 Go の SDK の `properties` パッケージ（`GetRequestTime`・`GetResponseCode`・`GetRequestTotalSize`）も同じ形で読みます。
@@ -275,13 +301,11 @@ HTTP context で呼びます（フィルタは飛ばさないが、前の contex
   `Expect: 100-continue` がありません。トレーラの無い HTTP/2・HTTP/3 の要求）、`on_http_request_headers` と `on_http_request_body` を
   続けて呼びます。フィルタから見える値は別々に呼ぶときと同じ: 本文の段から見える要求ヘッダはヘッダの段の後のもので、本文の段で
   変えたヘッダは上流へ送りません。
-- 要求の段がローカル応答を返したら、続けて `on_log` と `proxy_on_delete` を呼んでから応答を書きます（HTTP/3 では応答を接続へ渡す前）。
-  そのため応答の書き込みに失敗しても `on_log` は呼ばれます（Envoy もすべてのストリームでログを呼ぶ）。
+- 要求の段がローカル応答を返したら、同じ出入りの中で続けて `on_log` と `proxy_on_delete` を呼びます。
 - `http_call`・gRPC の呼び出しを待つ要求と、フィルタが `set_property` で `request.path`・`request.method` を変えた要求は、
   段ごとに呼びます。モジュールが 2 つ以上のルートは常に段ごとに呼びます（1 つの段をすべてのモジュールで呼んでから次の段へ進みます）。
 
-どちらでもコールバックの順と引数は同じです。どのルートでも、`on_log` から見えるのは要求の疑似ヘッダとプロパティで、それ以外の
-要求ヘッダ・本文・クライアントのアドレスは見えず、`response.code` は無いものとして返ります。
+どちらでもコールバックの順と引数は同じで、`on_log` から見える値も同じです（「[`on_log` から見えるもの](#on_log-から見えるもの)」）。
 
 ### フィルタだけで要求に答える（`Respond` + モジュール）
 

@@ -11,7 +11,8 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 `--h3load` に渡した QUIC 対応の h2load か `tools/perf/h3load`（渡したときだけ測る）。
 
 同じバイナリの実行時の切り替えは `--base-env`・`--new-env` で片側だけに環境変数を渡して比べる（B-339）。IP 制限のあるルート
-（`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。
+（`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。`--wasm` は転送のルートに
+Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` のルート（`/baseline11`）の行を足す（F-336）。
 """
 
 import argparse
@@ -61,10 +62,20 @@ def cases():
         ("h2c_proxy_post100k", "h2load-post", f"http://127.0.0.1:{CLEAR}/p/3b.html"),
         ("h2_proxy_post100k", "h2load-post", f"https://127.0.0.1:{TLS}/p/3b.html"),
     ]
+    # `--wasm` のときだけ: モジュールの付いた `Respond` のルート。`baseline_filter.wasm` はフィルタのローカル応答（クエリの和）を返し、
+    # ほかのモジュールはルートの固定の応答になる
+    path = "/baseline11?a=1&b=2"
+    out += [
+        ("h1_wasm_respond", "wrk", f"http://127.0.0.1:{CLEAR}{path}"),
+        ("h2c_wasm_respond", "h2load", f"http://127.0.0.1:{CLEAR}{path}"),
+        ("h2_wasm_respond", "h2load", f"https://127.0.0.1:{TLS}{path}"),
+        ("h3_wasm_respond", "h3load", f"https://127.0.0.1:{TLS}{path}"),
+    ]
     return out
 
 
-def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False):
+def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
+                 wasm_reuse=True):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -88,6 +99,31 @@ file_path = "{access_log}"
     ip_rules = IP_RESTRICTION if ip_restriction else ""
     # `--h2-post` の POST は転送のルートだけが受ける（静的配信は GET・HEAD のまま）
     proxy_methods = '["HEAD", "GET", "POST"]' if h2_post else '["HEAD", "GET"]'
+    # `--wasm`: 転送のルートと `/baseline11` の `Respond` のルートにモジュールを付ける（静的配信のルートには付けない）
+    wasm_section = f"""
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "m"
+path = "{wasm}"
+instance_reuse = {str(wasm_reuse).lower()}
+[wasm.modules.capabilities]
+allow_send_local_response = true
+allow_request_headers_read = true
+allow_response_headers_read = true
+allowed_properties = ["request.*", "plugin_data.*"]
+""" if wasm else ""
+    modules = 'modules = ["m"]\n' if wasm else ""
+    respond_route = f"""
+[[route]]
+{modules}[route.conditions]
+path = "/baseline11"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+""" if wasm else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -111,20 +147,20 @@ ktls_fallback_enabled = true
 [http3]
 enabled = true
 listen = "127.0.0.1:{TLS}"
-{static_cache}{access_log_section}
+{static_cache}{access_log_section}{wasm_section}
 [upstreams."backend"]
 algorithm = "round_robin"
 servers = ["http://127.0.0.1:{BACKEND}/"]
 
 [[route]]
-[route.conditions]
+{modules}[route.conditions]
 path = "/p/*"
 [route.action]
 type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-
+{respond_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -324,6 +360,10 @@ def main():
                     help="add allowed_ips and denied_ips to both routes (the client is allowed after walking both lists)")
     ap.add_argument("--h2-post", action="store_true",
                     help="add the h2c/h2 proxy cases that POST a 100 KB body after the HEADERS (the /p/ route accepts POST)")
+    ap.add_argument("--wasm", metavar="MODULE",
+                    help="attach this Proxy-Wasm module (.wasm or .wat) to the /p/ route and add the *_wasm_respond cases "
+                         "(a Respond route at /baseline11 with the module)")
+    ap.add_argument("--wasm-no-reuse", action="store_true", help="run the --wasm module without instance_reuse")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary)
@@ -337,7 +377,7 @@ def main():
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
     selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
-                and (c[1] != "h2load-post" or args.h2_post)]
+                and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)]
     # 前の実行の nginx が残っていると、こちらの起動は bind で失敗しても wait_port は残りの応答で通り、`--backend-*` の効かない
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
@@ -350,7 +390,7 @@ def main():
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
-                     args.h2_post)
+                     args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse)
         nginx_conf = work / "nginx.conf"
         write_nginx(nginx_conf, work, args.backend_workers, args.h2_post)
         backend = subprocess.Popen(

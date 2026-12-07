@@ -446,6 +446,8 @@ python3 tools/perf/proxy_ab.py --summary r.tsv
 python3 tools/perf/proxy_ab.py --base target-uring/release/veil --new target-uring/release/veil --base-env VEIL_X=1
 # 両方のルートに IP 制限を足す・本文を HEADERS の後から送る HTTP/2 の POST の行を足す（F-337）
 python3 tools/perf/proxy_ab.py --base A --new B --ip-restriction --h2-post --cases '_proxy_|_post100k$'
+# 転送のルートに Proxy-Wasm のモジュールを付け、モジュールの付いた Respond のルート（/baseline11）の行を足す（F-336）
+python3 tools/perf/proxy_ab.py --base A --new B --wasm tests/fixtures/wasm/baseline_filter.wasm --cases '_proxy_3b$|_wasm_'
 
 # サーバが律速になる条件（下の注意を参照）
 python3 tools/perf/proxy_ab.py --base A --new B --server-cpus 0-3 --threads 4 --load-cpus 4-13 --load-threads 10 \

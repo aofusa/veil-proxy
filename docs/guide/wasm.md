@@ -150,7 +150,8 @@ reload); the request path only clones an `Arc`.
 A local response (`send_local_response`) from any request phase or from `on_http_response_headers` replaces the
 upstream response; veil does not read the rest of the upstream response and does not reuse that upstream connection.
 A local response from `on_http_response_trailers` cannot be sent because the response head is already out over
-HTTP/2; HTTP/3 does the same, and the original trailers are kept. `on_log` runs after a local response too.
+HTTP/2; HTTP/3 does the same, and the original trailers are kept. `on_log` runs for a local response too, before veil
+writes the response (see [What `on_log` Sees](#what-on_log-sees)).
 The request phases run in Proxy-Wasm order (headers, body, trailers) on every protocol.
 
 Unlike Envoy, veil does not run the response phases (`on_http_response_headers`, `on_http_response_body`) for a
@@ -180,6 +181,37 @@ keep streaming responses.
 On HTTP/1.1 the connection stays open after a filter's local response (`send_local_response`), and a request that
 was pipelined behind the body is served next. The body of a local response is not sent for `HEAD` (the
 `Content-Length` stays the body's length) or for `1xx`, `204` and `304`.
+
+### What `on_log` Sees
+
+`on_log` runs once for every request whose request phases have run. On every route, whatever the number of modules and
+`instance_reuse`, it sees:
+
+- `response.code` and the response header map's `:status`: the status of the response veil sent, or is about to send,
+  to the client. This is the upstream's response, a filter's local response, a static file, the fixed response of a
+  `Respond` route, or veil's own error response (such as `502` when the upstream cannot be reached, `503` when a filter
+  fails under `fail_closed`, or `413` for a body over the limit). They are not found only when the request ended before
+  any response was chosen (for example, an HTTP/1.1 connection that failed while veil was sending `100 Continue`).
+- For a local response (`send_local_response`) from any request phase, `on_http_response_headers`,
+  `on_http_response_body` or `proxy_on_http_call_response`, the response header map also shows the headers the filter
+  passed with it. veil runs `on_log` (and, with `instance_reuse = true`, `proxy_on_delete`) for such a request before it
+  writes the response (on HTTP/3, before the response is handed to the connection), so `on_log` runs even when writing
+  the response fails, as Envoy logs every stream.
+- `source.address`: the client IP address.
+- The request's pseudo-headers and properties, as in the response phases.
+
+It does not see the request's other headers, its body, or the headers of a response from the upstream or from veil
+itself; a filter that needs them keeps them in its HTTP context with `instance_reuse = true`. Envoy shows the request
+and response headers in `on_log`.
+
+The header and trailer maps are read-only in `on_log`, as in Envoy: setting, adding, replacing or removing a header in
+any map returns `BadArgument` and does not change the response. The Rust SDK panics when a header write does not return
+`Ok`, so such a filter traps (the failure is counted and logged as described in [Failure Handling](#failure-handling));
+the response is sent unchanged.
+
+Changes from veil 0.11: `on_log` did not see the response status, the local response's headers or the client address
+(`response.code` read `0`); writes to the header maps in `on_log` returned `Ok` and were discarded; and `on_log` for a
+local response ran after veil wrote the response.
 
 ### Pseudo-headers and Request Properties
 
@@ -217,9 +249,9 @@ signed integer.
 | `request.query` | string | Query string without `?` (empty when there is none) | Same |
 | `request.time` | timestamp | When veil started handling the request (below) | Envoy: when the first byte of the request arrived |
 | `request.total_size` | int | Length of the request body in `on_http_request_body`, `0` in the other phases | Envoy: bytes received plus the size of the request headers |
-| `response.code` | int | Response status in `on_http_response_headers`; not found in the other phases, including `on_log` | Envoy: not found before the response, then set in the later phases and in `on_log` |
+| `response.code` | int | Response status in `on_http_response_headers`, `on_http_response_body` and `on_log` (in `on_log`, the status sent to the client); not found in the request phases and `on_http_response_trailers` | Envoy: also set in `on_http_response_trailers` |
 | `response.code_details` | string | Always `via veil-proxy` | Envoy: details such as `via_upstream`, or the details passed to `send_local_response` |
-| `source.address` | string | Client IP address without the port, in the request phases (empty in the response phases and `on_log`) | Envoy: `address:port` |
+| `source.address` | string | Client IP address without the port (empty in `on_http_request_trailers` and `on_http_response_trailers`) | Envoy: `address:port` |
 | `destination.address` | string | Always `0.0.0.0:0` | Envoy: the local address of the client connection |
 | `plugin_name` | string | Module `name` | Same |
 | `plugin_root_id` | string | Module `root_id`; without one, the root context ID in decimal | Same when `root_id` is set |
@@ -246,7 +278,7 @@ fn property_i64(value: Option<Vec<u8>>) -> Option<i64> {
 
 // In an HttpContext
 let start_ns = property_i64(self.get_property(vec!["request", "time"])); // Unix time in nanoseconds
-let status = property_i64(self.get_property(vec!["response", "code"])); // None outside on_http_response_headers
+let status = property_i64(self.get_property(vec!["response", "code"])); // None before the response
 ```
 
 The Go SDK's `properties` package (`GetRequestTime`, `GetResponseCode`, `GetRequestTotalSize`) reads the same format. A
@@ -288,16 +320,14 @@ module as it can (each entry has a fixed cost that matters for small requests):
   without trailers), `on_http_request_headers` and `on_http_request_body` run back to back. The filter sees the same
   values as when they run separately: the body phase sees the request headers as they were after the headers phase, and
   header changes made in the body phase are not forwarded upstream.
-- When the request phases answer with a local response, `on_log` and `proxy_on_delete` run right after them, before veil
-  writes the response (on HTTP/3, before the response is handed to the connection). `on_log` therefore runs even when
-  writing the response fails, as Envoy logs every stream.
+- When the request phases answer with a local response, `on_log` and `proxy_on_delete` run in the same entry, right
+  after them.
 - A request that waits for an `http_call` or a gRPC call, or whose filter changes `request.path` or `request.method` with
   `set_property`, continues phase by phase. Routes with several modules always do, so that a phase runs for every module
   before the next phase starts.
 
-The order and the arguments of the callbacks are the same either way. On every route, `on_log` sees the request's
-pseudo-headers and properties but not its other headers, its body or the client address, and `response.code` is not
-found.
+The order and the arguments of the callbacks are the same either way, and `on_log` sees the same values (see
+[What `on_log` Sees](#what-on_log-sees)).
 
 ### Answering Requests from a Filter (`Respond` + modules)
 
