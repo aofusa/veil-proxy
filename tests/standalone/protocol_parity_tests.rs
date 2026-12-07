@@ -401,7 +401,7 @@ url = "http://127.0.0.1:{up}"
         assert!(r.text().contains("uptime_secs"), "{} {}", r.text(), ctx());
         let r = fetch(proto, ports, "GET", "/__admin/stats", &[], b"");
         assert_eq!(r.status, 401, "{}", ctx());
-        // PURGE（キャッシュの無い構成は 503。上流へは送らない）
+        // PURGE（キャッシュを有効にしたルートの無い構成は `{"purged":0}`。上流へは送らない）
         let r = fetch(proto, ports, "PURGE", "/some/page", &auth, b"");
         assert_ne!(r.text(), "upstream", "{}", ctx());
         if proto != Proto::H1 {

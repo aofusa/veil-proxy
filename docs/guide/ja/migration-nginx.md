@@ -106,7 +106,7 @@ veil は、当たった接頭辞を外してから上流の URL のパスに繋�
 | `ip_hash;` / `hash $cookie_x consistent;` | `algorithm = "ip_hash"` / `"consistent_hash"` + `hash_key` | = |
 | `max_fails=` / `fail_timeout=`（受動的） | `[upstreams.X.outlier_detection]` / `circuit_breaker` | ≈ 能動的な `health_check` もある（nginx は Plus のみ） |
 | `split_clients`（カナリア） | `[route.traffic] split` | = |
-| `proxy_cache` | `[route.cache]` | ≈ メモリだけ（全ルートで共有する 100 MB の 1 つのキャッシュ。ディスクの設定は効かない）、`stale_while_revalidate`、`stale_if_error`。すべてのクライアントのプロトコルと上流 |
+| `proxy_cache` | `[route.cache]` | ≈ メモリだけ（`max_size` に当たる `max_memory_size` をルートごとに。同じ値のルートは 1 つのストアを分け合う。ディスクのキャッシュはまだ無い）、`stale_while_revalidate`、`stale_if_error`。すべてのクライアントのプロトコルと上流 |
 | `proxy_cache_key` | `include_query`・`key_headers` | ≈ |
 | UNIX ソケットの上流（`unix:/run/app.sock`） | `url = "http://unix:/run/app.sock"` | = |
 

@@ -188,6 +188,12 @@ impl CacheKey {
         self.hash
     }
 
+    /// キーの文字列がヒープで使うバイト数（ストアの使用量に数える。B-570）
+    #[inline]
+    pub fn heap_size(&self) -> usize {
+        self.host.len() + self.path.len() + self.vary_key.as_deref().map_or(0, str::len)
+    }
+
     /// ディスクキャッシュ用のファイルパス部分を生成
     pub fn to_path_components(&self) -> (String, String, String) {
         let dir1 = format!("{:02x}", (self.hash >> 56) as u8);

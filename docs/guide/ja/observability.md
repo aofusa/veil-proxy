@@ -53,9 +53,9 @@ GET /__metrics
 | `veil_proxy_cache_hits_total` | Counter | host | キャッシュヒット総数 |
 | `veil_proxy_cache_misses_total` | Counter | host | キャッシュミス総数 |
 | `veil_proxy_cache_stores_total` | Counter | host, storage | キャッシュ保存操作総数（`storage` は置き場所で `memory` か `disk`） |
-| `veil_proxy_cache_evictions_total` | Counter | reason | キャッシュ削除総数 |
-| `veil_proxy_cache_size_bytes` | Gauge | storage | 現在のキャッシュサイズ（バイト） |
-| `veil_proxy_cache_entries` | Gauge | storage | 現在のキャッシュエントリ数 |
+| `veil_proxy_cache_evictions_total` | Counter | reason | キャッシュ削除総数（`reason` は `expired`・`lru`・`purge`、ストアが `max_memory_size` に達していて保存しなかった応答は `full`） |
+| `veil_proxy_cache_size_bytes` | Gauge | storage | 現在のキャッシュサイズ（バイト。全部のストアの合計。60 秒ごと、およびストアが応答を断ってから 1 秒以内に更新） |
+| `veil_proxy_cache_entries` | Gauge | storage | 現在のキャッシュエントリ数（全部のストアの合計。更新は `veil_proxy_cache_size_bytes` と同じ） |
 | `veil_proxy_buffering_used_total` | Counter | host | `[route.buffering]` で応答を溜めるルートの要求数（gRPC を除く） |
 | `veil_proxy_websocket_tunnels` | Gauge | protocol | 上流へ中継している WebSocket のトンネルの数（`protocol` はクライアント側。`http/1.1`・`h2`・`h3`）。`101` の要求は `http_requests_total` には数えるが、所要時間・大きさのヒストグラムには入れない |
 | `veil_circuit_breaker_open_total` | Counter | upstream | サーバーのCBがOpenになった回数（upstream グループごと） |

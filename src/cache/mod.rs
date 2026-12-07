@@ -5,32 +5,31 @@
 //!
 //! ## 特徴
 //!
-//! - **インメモリインデックス**: DashMapによるロックフリーな並行アクセス
-//! - **メモリキャッシュ**: 小さいレスポンス用の高速アクセス
-//! - **ディスクキャッシュ**: 大きいレスポンス用の非同期ファイル I/O（`runtime::offload`）
-//! - **LRU Eviction**: メモリ制限に達した際の自動削除
+//! - **インメモリインデックス**: DashMapによるロックフリーな並行アクセス（応答の本文もここに置く）
+//! - **ストア**: 同じ `max_memory_size` のルートが 1 つのストアと上限を分け合う（B-494）
+//! - **上限**: 入れると上限を超える応答は保存せず、掃除のスレッドが古い順に減らす（B-570）
 //! - **Cache-Control対応**: TTL、Vary、ETagのサポート
 //!
+//! ディスクキャッシュ（`disk`）はまだデータプレーンで使わない（試験だけ。F-355）。
 //! cache feature が無効の場合、スタブ実装を提供します。
 //!
 //! ## アーキテクチャ
 //!
 //! ```text
+//! ルートの [route.cache]（CacheConfig.store）──┐
+//!                                               ▼
 //! ┌─────────────────────────────────────────┐
-//! │  CacheManager                           │
-//! │  ├─ CacheIndex (DashMap)                │← キャッシュメタデータ
-//! │  ├─ MemoryCache (LruCache)              │← 小さいレスポンス
-//! │  └─ DiskCache (offload)                 │← 大きいレスポンス
+//! │  CacheManager（上限ごとのストア）       │
+//! │  └─ CacheIndex (DashMap)                │← メタデータと本文
 //! └─────────────────────────────────────────┘
 //! ```
 //!
 //! ## 使用例
 //!
 //! ```toml
-//! [path_routes."example.com"."/api/".cache]
+//! [route.cache]
 //! enabled = true
-//! max_memory_size = 104857600  # 100MB
-//! disk_path = "/var/cache/veil"
+//! max_memory_size = 104857600  # 100MB（このルートのストアの上限。同じ値のルートと分け合う）
 //! default_ttl_secs = 300  # 5分
 //! ```
 
@@ -81,7 +80,7 @@ pub mod watch;
 mod static_file;
 
 // 常時公開 (DashMap 不要)
-pub use config::{CacheConfig, STALE_IF_ERROR_SECS, STALE_WHILE_REVALIDATE_SECS};
+pub use config::{CacheConfig, CacheStoreRef, STALE_IF_ERROR_SECS, STALE_WHILE_REVALIDATE_SECS};
 pub use entry::{CacheEntry, CacheStorage};
 pub use key::CacheKey;
 pub use policy::{CacheControl, CachePolicy, VaryResult};
@@ -232,7 +231,10 @@ pub use file_cache::{
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
 #[cfg(feature = "cache")]
-pub use manager::{get_global_cache, init_global_cache, CacheManager, CacheStats};
+pub use manager::{
+    live_stores, purge_stores, store_for, take_eviction_request, CacheManager, CacheStats,
+    StoreLimits,
+};
 #[cfg(feature = "cache")]
 pub use memory::MemoryCache;
 #[cfg(feature = "cache")]
@@ -268,20 +270,6 @@ impl CacheManager {
     pub fn stats(&self) -> CacheStats {
         CacheStats::default()
     }
-    pub fn is_enabled(&self) -> bool {
-        false
-    }
-    pub fn config(&self) -> &CacheConfig {
-        unimplemented!()
-    }
-    pub fn is_request_cacheable(
-        &self,
-        _method: &[u8],
-        _path: &str,
-        _hdrs: &[(Box<[u8]>, Box<[u8]>)],
-    ) -> bool {
-        false
-    }
     pub fn get(&self, _key: &CacheKey) -> Option<std::sync::Arc<CacheEntry>> {
         None
     }
@@ -292,27 +280,8 @@ impl CacheManager {
     ) -> Option<std::sync::Arc<CacheEntry>> {
         None
     }
-    pub fn store(
-        &self,
-        _key: CacheKey,
-        _status: u16,
-        _hdrs: Vec<(Box<[u8]>, Box<[u8]>)>,
-        _body: Vec<u8>,
-    ) -> bool {
-        false
-    }
-    pub fn store_with_vary(
-        &self,
-        _key: CacheKey,
-        _status: u16,
-        _hdrs: Vec<(Box<[u8]>, Box<[u8]>)>,
-        _body: Vec<u8>,
-        _vary: Option<Vec<String>>,
-    ) -> bool {
-        false
-    }
     pub async fn store_async(
-        self: std::sync::Arc<Self>,
+        self: &std::sync::Arc<Self>,
         _route: &CacheConfig,
         _key: CacheKey,
         _status: u16,
@@ -323,36 +292,6 @@ impl CacheManager {
         None
     }
     pub fn invalidate(&self, _key: &CacheKey) {}
-    pub fn invalidate_pattern(&self, _pattern: &str) -> usize {
-        0
-    }
-    pub fn invalidate_host(&self, _host: &str) -> usize {
-        0
-    }
-    pub fn evict_expired(&self) -> usize {
-        0
-    }
-    pub fn evict_lru(&self) -> usize {
-        0
-    }
-    pub fn evict_disk(&self) -> std::io::Result<usize> {
-        Ok(0)
-    }
-    pub fn clear(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// グローバルキャッシュ初期化（スタブ）
-#[cfg(not(feature = "cache"))]
-pub fn init_global_cache(_config: CacheConfig) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// グローバルキャッシュ取得（スタブ: 常に None）
-#[cfg(not(feature = "cache"))]
-pub fn get_global_cache() -> Option<std::sync::Arc<CacheManager>> {
-    None
 }
 
 /// open file cache 設定（cache feature 無効時）

@@ -54,9 +54,9 @@ included.
 | `veil_proxy_cache_hits_total` | Counter | host | Total cache hit count |
 | `veil_proxy_cache_misses_total` | Counter | host | Total cache miss count |
 | `veil_proxy_cache_stores_total` | Counter | host, storage | Total cache store operations (`storage` = `memory` or `disk`, by where the entry is kept) |
-| `veil_proxy_cache_evictions_total` | Counter | reason | Total cache eviction count |
-| `veil_proxy_cache_size_bytes` | Gauge | storage | Current cache size in bytes |
-| `veil_proxy_cache_entries` | Gauge | storage | Current number of cache entries |
+| `veil_proxy_cache_evictions_total` | Counter | reason | Total cache eviction count (`reason`: `expired`, `lru`, `purge`, or `full` for a response not stored because its store was at its `max_memory_size`) |
+| `veil_proxy_cache_size_bytes` | Gauge | storage | Current cache size in bytes (sum over all stores; updated every 60 seconds, and within a second after a store refuses a response) |
+| `veil_proxy_cache_entries` | Gauge | storage | Current number of cache entries (sum over all stores; updated like `veil_proxy_cache_size_bytes`) |
 | `veil_proxy_buffering_used_total` | Counter | host | Requests on routes whose `[route.buffering]` mode buffers the response (gRPC excluded) |
 | `veil_proxy_websocket_tunnels` | Gauge | protocol | Open WebSocket tunnels relayed to upstreams (`protocol` = client side: `http/1.1`, `h2` or `h3`). The `101` request is counted in `http_requests_total` but kept out of the duration and size histograms |
 | `veil_circuit_breaker_open_total` | Counter | upstream | Times a server's breaker opened, per upstream group |

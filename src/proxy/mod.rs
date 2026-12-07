@@ -360,9 +360,10 @@ mod admin_response_tests {
         let (s, _, b) = split(&admin_h1_response(status, json, &body));
         assert_eq!((s, &b[..]), (403, &b"{\"error\":\"403\"}"[..]));
 
-        // キャッシュの purge（試験のプロセスのキャッシュの状態で 200・503・501 のどれか）。本文があるときだけ JSON
+        // キャッシュの purge（`cache` feature の有無で 200・501 のどちらか。ストアが無ければ `{"purged":0}`。B-494 の前は
+        // 全体のマネージャーが無いと 503）。本文があるときだけ JSON
         let (status, json, body) = admin_response(&config, b"PURGE", b"/x", ip, auth).unwrap();
-        assert!(matches!(status, 200 | 501 | 503), "{status}");
+        assert!(matches!(status, 200 | 501), "{status}");
         assert_eq!(json, !body.is_empty());
         let (s, head, b) = split(&admin_h1_response(status, json, &body));
         assert_eq!(s, status);
@@ -463,9 +464,12 @@ fn build_admin_config_json(config: &crate::config::RuntimeConfig) -> String {
 ///
 /// PURGE メソッドの場合は、リクエストパス自体をプレフィックス Purge 対象にする。
 ///
+/// 動いている全部のストア（ルートの `max_memory_size` ごと。リロードの前の設定・処理中の要求が持つものも）に同じ規則で
+/// 当て、消した数を足す（B-494。キャッシュを有効にしたルートが無ければ 0）。
+///
 /// # Returns
-/// `(ステータス, 本文)`。本文は成功のときの `{"purged":N}` だけ（キャッシュが無効なら 503、指定が足りなければ 400、
-/// `cache` feature の無いビルドは 501）
+/// `(ステータス, 本文)`。本文は成功のときの `{"purged":N}` だけ（指定が足りなければ 400、`cache` feature の無いビルドは
+/// 501）
 #[cfg(feature = "admin")]
 fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> (u16, Vec<u8>) {
     // クエリ文字列を分離
@@ -495,23 +499,18 @@ fn handle_cache_purge(path_with_query: &str, is_purge_method: bool) -> (u16, Vec
 
     #[cfg(feature = "cache")]
     {
-        let manager = match cache::get_global_cache() {
-            Some(m) => m,
-            None => return (503, Vec::new()),
-        };
-
         let purged: usize = if all_param {
-            manager.purge_all()
+            cache::purge_stores(|s| s.purge_all())
         } else if let Some(prefix) = prefix_param {
-            manager.purge_by_prefix(&prefix)
+            cache::purge_stores(|s| s.purge_by_prefix(&prefix))
         } else if let Some(pattern) = pattern_param {
-            manager.purge_by_pattern(&pattern)
+            cache::purge_stores(|s| s.purge_by_pattern(&pattern))
         } else if let Some(key) = key_param {
             // key はパス（プレフィックス一致として扱う）
-            manager.purge_by_prefix(&key)
+            cache::purge_stores(|s| s.purge_by_prefix(&key))
         } else if is_purge_method {
             // PURGE メソッド: リクエストパスをプレフィックス Purge
-            manager.purge_by_prefix(path_part)
+            cache::purge_stores(|s| s.purge_by_prefix(path_part))
         } else {
             // パラメータ不足
             return (400, Vec::new());

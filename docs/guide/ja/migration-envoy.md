@@ -70,7 +70,7 @@ virtual host の階層が無いので、各ルートに `host` 条件を書き�
 | `rbac` | `allowed_ips` / `denied_ips` / `allowed_methods`、`[tls] client_allowed_sans` | ≈ |
 | `ext_authz` | — | — 未対応 |
 | `compressor`（gzip・brotli・zstd） | `[route.compression]` | = |
-| `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。全ルートで共有する 1 つのメモリのキャッシュ（100 MB。大きさと保存先はルートごとではない） |
+| `cache` | `[route.cache]` | ≈ すべてのクライアントのプロトコルと上流。メモリに置き、ルートの `max_memory_size` で上限を決める（同じ値のルートは 1 つのストアを分け合う。ディスクのキャッシュは無い） |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | プロキシのルートには無い | — API ライブラリは gRPC-Web を自分で受けます（[library.md](library.md)）。プロキシのルートでは上流で変換します。 |
 | `wasm` | Proxy-Wasm の `modules` | ≈ 同じフィルタが動く。違いは上の `envoy.filters.http.wasm` の行 |

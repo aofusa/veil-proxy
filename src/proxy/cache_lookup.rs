@@ -51,7 +51,9 @@ where
     let Some(key) = request_key(cfg, method, host, target, headers.clone()) else {
         return CacheLookup::Bypass;
     };
-    let Some(manager) = cache::get_global_cache() else {
+    // ルートのストア（設定ロードで決めたもの。B-494。以前は全体のマネージャーを要求ごとに `OnceLock` から
+    // `Arc` で複製していた）
+    let Some(manager) = cfg.store.get() else {
         return CacheLookup::Bypass;
     };
     let found = match manager.get(&key) {
@@ -98,7 +100,7 @@ pub(crate) fn refill<'h, I>(
 where
     I: Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
 {
-    if let Some(manager) = cache::get_global_cache() {
+    if let Some(manager) = cfg.store.get() {
         manager.invalidate(&hit.key);
     }
     let host = std::str::from_utf8(host).unwrap_or_default();
@@ -321,7 +323,11 @@ pub(crate) fn stale_fallback(ctx: Option<&CacheSaveContext>) -> Option<CacheHit>
         if !ctx.route.stale_if_error {
             return None;
         }
-        let entry = cache::get_global_cache()?.get_stale(&ctx.key, cache::STALE_IF_ERROR_SECS)?;
+        let entry = ctx
+            .route
+            .store
+            .get()?
+            .get_stale(&ctx.key, cache::STALE_IF_ERROR_SECS)?;
         debug!("stale-if-error: serving a stale response for {}", ctx.host);
         Some(CacheHit {
             entry,

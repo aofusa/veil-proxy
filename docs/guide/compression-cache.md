@@ -207,8 +207,8 @@ url = "http://localhost:8080"
 | Option | Description | Default |
 |--------|-------------|---------|
 | `enabled` | Enable caching | false |
-| `max_memory_size` | Not applied per route yet (see [Notes](#notes)); only caps the size of a response the route stores (at most 10 MB) | 100MB |
-| `disk_path` | Disk cache directory (not used yet; see [Notes](#notes)) | none |
+| `max_memory_size` | Memory limit of the route's cache store (bytes); routes with the same value share one store (see [Notes](#notes)). Also the largest response the route stores (at most 10 MB) | 100MB |
+| `disk_path` | Disk cache directory. Not available yet: a route that sets it gets a warning, and its responses stay in memory (see [Notes](#notes)) | none |
 | `max_disk_size` | Maximum disk cache size (bytes; not used yet) | 1GB |
 | `memory_threshold` | Responses larger than this go to disk (bytes; not used yet) | 64KB |
 | `default_ttl_secs` | Default TTL when Cache-Control is absent | 300 |
@@ -236,9 +236,6 @@ url = "http://localhost:8080"
 [route.cache]
   enabled = true
   max_memory_size = 104857600  # 100MB
-  disk_path = "/var/cache/veil/api"
-  max_disk_size = 1073741824   # 1GB
-  memory_threshold = 65536     # 64KB
   default_ttl_secs = 300
   methods = ["GET", "HEAD"]
   cacheable_statuses = [200, 301, 302, 304]
@@ -271,9 +268,22 @@ Cache keys are generated from:
   stored), a response whose body a Proxy-Wasm module receives (`on_http_response_body`), a response with trailers,
   and a response whose end is marked only by the upstream closing the connection. Cache hits are served without the
   Proxy-Wasm response phases
-- Storage settings are not applied per route yet: every route stores into one in-memory cache of 100 MB, and
-  `disk_path`, `max_disk_size` and `memory_threshold` have no effect. A route's `max_memory_size` only limits
-  the size of a single response it stores (responses over 10 MB are never stored)
+- Responses are kept in memory. Each distinct `max_memory_size` value gets its own cache store with that limit, and
+  every route that sets the same value (or leaves the default) shares that store and its limit. So routes that keep
+  the default share one store of 100 MB, and the memory the proxy cache can use is the sum of the distinct values
+  written on routes. The limit counts the response (headers and body), its key and the bookkeeping of the entry
+- The limit is kept when a response is stored: a response that does not fit is still sent to the client but not
+  stored, and is counted in `veil_proxy_cache_evictions_total{reason="full"}`. Within about a second, the entries
+  used least recently are removed until the store is at 90% of its limit (or lower, so that the largest refused
+  response fits), and then new responses are stored again. Expired entries are removed every 60 seconds. Workers
+  that store at the same moment can each go over the limit by one response, so a store holds at most the limit plus
+  one response per worker. A response larger than `max_memory_size` (or 10 MB) is never stored
+- A reload keeps the stores of routes whose `max_memory_size` did not change, with their entries. A route whose value
+  changed starts with an empty store; the old store is freed once the old configuration and the requests still using
+  it are gone
+- The disk cache is not available yet. A route that sets `disk_path` gets a warning when the configuration is loaded
+  (at start-up, on reload and from `veil -t`), its responses stay in memory, and the directory is not created or
+  used. `max_disk_size` and `memory_threshold` are read but have no effect
 - `stale_while_revalidate`: an entry is kept for 60 seconds after it expires. A request in that window gets the
   expired entry at once, and veil refreshes it with one background request to the upstream
 - `stale_if_error`: an entry is kept for 1 hour after it expires. When the upstream cannot be reached, times out,

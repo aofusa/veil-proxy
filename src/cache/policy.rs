@@ -399,6 +399,26 @@ impl CachePolicy {
 mod tests {
     use super::*;
 
+    /// 要求の `Cache-Control: no-cache`・`no-store`・`Pragma: no-cache`（以前はマネージャーの `is_request_cacheable` の
+    /// 試験で確かめていた。B-494 でマネージャーがルートの設定を持たなくなったのでここへ移した）
+    #[test]
+    fn test_request_bypasses_cache() {
+        let h = |n: &str, v: &str| (Box::from(n.as_bytes()), Box::from(v.as_bytes()));
+        assert!(!CachePolicy::request_bypasses_cache(&[]));
+        assert!(!CachePolicy::request_bypasses_cache(&[h("accept", "*/*")]));
+        assert!(CachePolicy::request_bypasses_cache(&[h(
+            "Cache-Control",
+            "no-cache"
+        )]));
+        assert!(CachePolicy::request_bypasses_cache(&[h(
+            "cache-control",
+            "max-age=0, no-store"
+        )]));
+        assert!(CachePolicy::request_bypasses_cache(&[h(
+            "Pragma", "no-cache"
+        )]));
+    }
+
     #[test]
     fn test_parse_cache_control_basic() {
         let cc = CacheControl::parse(b"max-age=3600, public");

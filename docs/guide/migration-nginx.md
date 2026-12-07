@@ -107,7 +107,7 @@ Legend: **=** same meaning, **≈** close (see notes), **—** not available (th
 | `ip_hash;` / `hash $cookie_x consistent;` | `algorithm = "ip_hash"` / `"consistent_hash"` + `hash_key` | = |
 | `max_fails=` / `fail_timeout=` (passive) | `[upstreams.X.outlier_detection]` / `circuit_breaker` | ≈ plus active `health_check` (nginx Plus only) |
 | `split_clients` (canary) | `[route.traffic] split` | = |
-| `proxy_cache` | `[route.cache]` | ≈ memory only (one 100 MB cache shared by all routes; disk settings have no effect), `stale_while_revalidate`, `stale_if_error`; every client protocol and upstream |
+| `proxy_cache` | `[route.cache]` | ≈ memory only (`max_memory_size` per route, like `max_size`; routes with the same value share one store; no disk cache yet), `stale_while_revalidate`, `stale_if_error`; every client protocol and upstream |
 | `proxy_cache_key` | `include_query`, `key_headers` | ≈ |
 | unix socket upstream (`unix:/run/app.sock`) | `url = "http://unix:/run/app.sock"` | = |
 

@@ -373,9 +373,9 @@ pub fn spawn_background_revalidation<'h, I>(
             return;
         };
 
-        // キャッシュを更新
-        if let Some(cache_manager) = cache::get_global_cache() {
-            if cache_manager
+        // キャッシュを更新（ルートのストア。B-494）
+        if let Some(store) = route_cache.store.get() {
+            if store
                 .store_async(
                     &route_cache,
                     cache_key.clone(),
@@ -480,11 +480,12 @@ where
 
 /// キャッシュクリーンアップスレッドを起動
 ///
-/// 定期的に以下の処理を実行:
+/// 60 秒ごと（上限で保存を断ったストアがあれば 0.5 秒ほどで）に、動いている全部のストアで以下を実行:
 /// - 期限切れエントリの削除
-/// - LRU eviction（メモリ使用量が閾値を超えた場合）
-/// - メトリクスの更新
+/// - LRU eviction（上限を超えた・保存を断ったストアを上限の 90 % まで）
+/// - メトリクスの更新（全部のストアの合計）
 // 理由付き allow: 専用キャッシュクリーンアップスレッド上の待機（イベントループ外）。
+#[cfg(feature = "cache")]
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_cache_cleanup_thread() {
     thread::spawn(move || {
@@ -493,8 +494,13 @@ pub fn spawn_cache_cleanup_thread() {
         loop {
             // 60秒ごとにクリーンアップを実行。待ちは 500ms ずつに区切って停止の印を見る（ほかの背景のスレッドと同じ。
             // 60 秒まとめて眠ると、停止・起動の失敗の後もライブラリのホストのプロセスに最大 60 秒残る。B-560）
-            for _ in 0..120 {
+            for i in 0..120 {
                 if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 上限で保存を断ったストアがあれば待ちを切り上げてすぐ減らす（B-570。以前は 60 秒待ち、その間ストアの
+                // 大きさに上限が無かった）。前の周回から最低 500ms は空ける（断り続ける間に周回を続けて回さない）
+                if i > 0 && cache::take_eviction_request() {
                     break;
                 }
                 cap_safe_sleep(Duration::from_millis(500));
@@ -506,40 +512,57 @@ pub fn spawn_cache_cleanup_thread() {
                 break;
             }
 
-            // グローバルキャッシュを取得
-            if let Some(cache_manager) = cache::get_global_cache() {
-                // 1. 期限切れエントリの削除
-                let expired_count = cache_manager.evict_expired();
-                if expired_count > 0 {
-                    debug!("Cache cleanup: evicted {} expired entries", expired_count);
-                    record_cache_eviction("expired", expired_count);
-                }
-
-                // 2. LRU eviction（メモリ使用量が閾値を超えた場合）
-                let lru_count = cache_manager.evict_lru();
-                if lru_count > 0 {
-                    debug!("Cache cleanup: evicted {} LRU entries", lru_count);
-                    record_cache_eviction("lru", lru_count);
-                }
-
-                // 3. ディスクキャッシュのクリーンアップ
-                match cache_manager.evict_disk() {
-                    Ok(disk_count) if disk_count > 0 => {
-                        debug!("Cache cleanup: evicted {} disk entries", disk_count);
-                        record_cache_eviction("disk", disk_count);
-                    }
-                    Err(e) => {
-                        warn!("Cache disk cleanup error: {}", e);
-                    }
-                    _ => {}
-                }
-
-                // 4. メトリクスを更新
-                let stats = cache_manager.stats();
-                update_cache_size_metrics(&stats);
-            }
+            sweep_cache_stores();
         }
     });
+}
+
+/// 動いている全部のストアの掃除の 1 周回（掃除のスレッド）。ストアの表のロックは写しを取る間だけ持つ
+#[cfg(feature = "cache")]
+fn sweep_cache_stores() {
+    let mut total = cache::CacheStats::default();
+    for store in cache::live_stores() {
+        // 0. 前回から上限で保存を断った応答（B-570）
+        let rejected = store.take_rejected();
+        if rejected > 0 {
+            debug!(
+                "Cache cleanup: {} responses were not stored because the store was full",
+                rejected
+            );
+            record_cache_eviction("full", rejected as usize);
+        }
+
+        // 1. 期限切れエントリの削除
+        let expired_count = store.evict_expired();
+        if expired_count > 0 {
+            debug!("Cache cleanup: evicted {} expired entries", expired_count);
+            record_cache_eviction("expired", expired_count);
+        }
+
+        // 2. LRU eviction（上限を超えた・保存を断ったストア）
+        let lru_count = store.evict_lru();
+        if lru_count > 0 {
+            debug!("Cache cleanup: evicted {} LRU entries", lru_count);
+            record_cache_eviction("lru", lru_count);
+        }
+
+        // 3. ディスクキャッシュのクリーンアップ（データプレーンのストアはディスクの層を持たない。F-355）
+        match store.evict_disk() {
+            Ok(disk_count) if disk_count > 0 => {
+                debug!("Cache cleanup: evicted {} disk entries", disk_count);
+                record_cache_eviction("disk", disk_count);
+            }
+            Err(e) => {
+                warn!("Cache disk cleanup error: {}", e);
+            }
+            _ => {}
+        }
+
+        total.accumulate(&store.stats());
+    }
+
+    // 4. メトリクスを更新（全部のストアの合計）
+    update_cache_size_metrics(&total);
 }
 
 /// WASMタイマースレッドを起動

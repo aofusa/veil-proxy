@@ -637,27 +637,6 @@ pub fn run_server(opts: ServerOptions) -> bool {
     #[cfg(feature = "vds")]
     crate::vds::spawn_if_enabled(config_path.clone());
 
-    // グローバルプロキシキャッシュの初期化
-    // デフォルト設定でグローバルキャッシュを初期化（各ルートのcache設定で有効化される）
-    let global_cache_config = crate::cache::CacheConfig {
-        enabled: true,
-        max_memory_size: 100 * 1024 * 1024, // 100MB
-        disk_path: None,
-        max_disk_size: 1024 * 1024 * 1024, // 1GB
-        memory_threshold: 64 * 1024,       // 64KB
-        default_ttl_secs: 300,             // 5分
-        ..Default::default()
-    };
-
-    match crate::cache::init_global_cache(global_cache_config) {
-        Ok(()) => {
-            info!("Global proxy cache initialized (max_memory=100MB, default_ttl=300s)");
-        }
-        Err(e) => {
-            warn!("Failed to initialize global cache: {}", e);
-        }
-    }
-
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -723,7 +702,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // 健康チェックスレッドを起動（Upstream の健康状態を監視）
     spawn_health_check_thread();
 
-    // キャッシュクリーンアップスレッドを起動（期限切れエントリの削除、LRU eviction）
+    // キャッシュクリーンアップスレッドを起動（期限切れエントリの削除、LRU eviction）。プロキシのキャッシュのストアは
+    // 設定ロードがルートごとに作る（B-494。以前はここで全ルート共有の 100 MB のマネージャーを 1 つ作った）
+    #[cfg(feature = "cache")]
     spawn_cache_cleanup_thread();
 
     // WASMタイマースレッドを起動（on_tick コールバック処理）

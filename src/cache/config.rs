@@ -34,7 +34,8 @@ pub struct CacheConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// インメモリキャッシュ最大サイズ（バイト）
+    /// このルートのストアのメモリの上限（バイト。応答・キー・索引の要素の概算）。同じ値のルートは 1 つのストアと
+    /// 上限を分け合う（B-494）。上限は入れるときに守る（B-570）
     ///
     /// デフォルト: 100MB
     #[serde(default = "default_max_memory_size")]
@@ -42,7 +43,8 @@ pub struct CacheConfig {
 
     /// ディスクキャッシュパス
     ///
-    /// 未設定の場合はメモリのみ
+    /// まだ使わない（書いたルートは設定の読み込みで警告し、応答はメモリに置く。下の `max_disk_size`・`memory_threshold`・
+    /// `use_async_io` も効かない。F-355）
     #[serde(default)]
     pub disk_path: Option<PathBuf>,
 
@@ -152,6 +154,36 @@ pub struct CacheConfig {
     /// 付いた要求でキャッシュを使わない（独自のヘッダで認証するルートで、利用者ごとの応答を別の利用者へ返していた）
     #[serde(skip)]
     pub credential_header: Option<Box<str>>,
+
+    /// このルートが応答を保存するストア（設定ロード時に `build_backend` が [`CacheConfig::resolve_store`] で決める。
+    /// キャッシュを有効にした Proxy のルートだけが持つ）。B-494: 同じ `max_memory_size` のルートは 1 つのストアと
+    /// 上限を分け合う。要求の経路はルートの `Arc<CacheConfig>` から借りるだけで、ストアの `Arc` を複製しない
+    #[serde(skip)]
+    pub store: CacheStoreRef,
+}
+
+/// ルートのキャッシュのストアへの参照（[`CacheConfig::store`]）。
+///
+/// ストアは自分の上限（`StoreLimits`）だけを持ち、`CacheConfig` を持たない（ルートの設定とストアは循環しない）
+#[derive(Clone, Default)]
+pub struct CacheStoreRef(Option<std::sync::Arc<super::CacheManager>>);
+
+impl CacheStoreRef {
+    /// ストア（キャッシュの無いルートでは `None`）
+    #[inline]
+    pub fn get(&self) -> Option<&std::sync::Arc<super::CacheManager>> {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for CacheStoreRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "CacheStoreRef(Some)"
+        } else {
+            "CacheStoreRef(None)"
+        })
+    }
 }
 
 /// use_async_ioのデフォルト値（true）
@@ -184,6 +216,7 @@ impl Default for CacheConfig {
             use_async_io: default_use_async_io(),
             route_ns: 0,
             credential_header: None,
+            store: CacheStoreRef::default(),
         }
     }
 }
@@ -194,6 +227,20 @@ pub const STALE_WHILE_REVALIDATE_SECS: u64 = 60;
 pub const STALE_IF_ERROR_SECS: u64 = 3600;
 
 impl CacheConfig {
+    /// このルートのストアを決める（設定ロードの `build_backend` から、キャッシュを有効にした Proxy のルートで呼ぶ）。
+    /// 同じ上限のストアが動いていればそれを使う（リロードで変えなかったルートのエントリを残す）。ディスクの層は
+    /// 付けない（`disk_path` 等はまだ使わない。F-355）
+    pub(crate) fn resolve_store(&mut self) {
+        #[cfg(feature = "cache")]
+        if self.enabled {
+            self.store = CacheStoreRef(Some(super::manager::store_for(
+                super::manager::StoreLimits {
+                    max_memory_size: self.max_memory_size,
+                },
+            )));
+        }
+    }
+
     /// このルートで保存した応答を、期限が切れてから残しておく期間（秒）。stale-while-revalidate・stale-if-error で
     /// 返すため（B-492。どちらも無効なら 0 で、期限が切れたら消す）
     #[inline]

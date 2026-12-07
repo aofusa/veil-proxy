@@ -55,6 +55,10 @@ mod admin_reload_tests;
 #[path = "standalone/route_build_tests.rs"]
 mod route_build_tests;
 
+// B-494・B-570: プロキシのキャッシュのストアはルートの `max_memory_size` ごと・上限は入れるときに守る・`disk_path` は警告
+#[path = "standalone/cache_store_tests.rs"]
+mod cache_store_tests;
+
 // B-522: File のルートの `path` のシンボリックリンクを付け替えてリロードすると、新しい先を配信する
 #[cfg(unix)]
 #[path = "standalone/static_root_reload_tests.rs"]

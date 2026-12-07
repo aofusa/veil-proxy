@@ -70,7 +70,7 @@ routes first. veil has no separate virtual-host level: write the `host` conditio
 | `rbac` | `allowed_ips` / `denied_ips` / `allowed_methods`, `[tls] client_allowed_sans` | ≈ |
 | `ext_authz` | — | — not supported |
 | `compressor` (gzip, brotli, zstd) | `[route.compression]` | = |
-| `cache` | `[route.cache]` | ≈ every client protocol and upstream; one in-memory cache shared by all routes (100 MB; the size and storage are not per route) |
+| `cache` | `[route.cache]` | ≈ every client protocol and upstream; in memory, limited per route by `max_memory_size` (routes with the same value share one store; no disk cache) |
 | `buffer` | `[route.buffering] mode = "full"` | = |
 | `grpc_web` | — on proxy routes | — the API library serves gRPC-Web itself ([library.md](library.md)); on proxy routes translate in the backend |
 | `wasm` | Proxy-Wasm `modules` | ≈ the same filters; the differences are listed under `envoy.filters.http.wasm` above |

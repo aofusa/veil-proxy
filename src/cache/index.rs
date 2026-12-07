@@ -42,6 +42,20 @@ struct IndexEntry {
     access_count: u64,
 }
 
+impl IndexEntry {
+    /// このエントリがストアの使用量として数えるバイト数（概算）。応答に加えてキーの文字列と索引の要素も数える
+    /// （B-570: 小さい応答にクエリの長い要求が続くと、本文よりキーの方が大きい）
+    #[inline]
+    fn memory(&self) -> usize {
+        Self::memory_of(&self.key, &self.entry)
+    }
+
+    #[inline]
+    fn memory_of(key: &CacheKey, entry: &CacheEntry) -> usize {
+        entry.memory_usage() + key.heap_size() + std::mem::size_of::<IndexEntry>()
+    }
+}
+
 impl CacheIndex {
     /// 新しいインデックスを作成
     pub fn new() -> Self {
@@ -109,10 +123,15 @@ impl CacheIndex {
         Some(Arc::clone(&entry.entry))
     }
 
-    /// エントリを挿入または更新
-    pub fn insert(&self, key: CacheKey, entry: CacheEntry) {
+    /// エントリを挿入または更新する。入れた後の使用量（概算）が `max_memory` を超えるなら入れずに、入れようとした
+    /// エントリの大きさを `Err` で返す（B-570。検査はシャードのロックを取る前に使用量を 1 回読むだけなので、同時に入れる
+    /// ワーカーはそれぞれエントリ 1 つ分まで上限を超え得る）
+    pub fn insert(&self, key: CacheKey, entry: CacheEntry, max_memory: usize) -> Result<(), usize> {
         let hash = key.hash_value();
-        let memory = entry.memory_usage();
+        let memory = IndexEntry::memory_of(&key, &entry);
+        if self.memory_usage().saturating_add(memory) > max_memory {
+            return Err(memory);
+        }
         let entry = Arc::new(entry);
 
         let index_entry = IndexEntry {
@@ -124,7 +143,7 @@ impl CacheIndex {
 
         // 既存エントリがある場合はメモリ使用量を調整
         if let Some(old) = self.entries.insert(hash, index_entry) {
-            let old_memory = old.entry.memory_usage();
+            let old_memory = old.memory();
             if memory > old_memory {
                 self.memory_usage
                     .fetch_add(memory - old_memory, Ordering::Relaxed);
@@ -136,22 +155,20 @@ impl CacheIndex {
             self.entry_count.fetch_add(1, Ordering::Relaxed);
             self.memory_usage.fetch_add(memory, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// エントリを削除
     pub fn remove(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
         let hash = key.hash_value();
 
-        if let Some((_, removed)) = self.entries.remove(&hash) {
-            // キーの一致を確認
-            if removed.key == *key {
-                self.entry_count.fetch_sub(1, Ordering::Relaxed);
-                self.memory_usage
-                    .fetch_sub(removed.entry.memory_usage(), Ordering::Relaxed);
-                return Some(removed.entry);
-            }
-        }
-        None
+        // キーが一致するときだけ消す（以前はハッシュの衝突したほかのキーのエントリも消し、使用量を引かずに落とした。
+        // 使用量はストアの上限の検査に使う。B-570）
+        let (_, removed) = self.entries.remove_if(&hash, |_, e| e.key == *key)?;
+        self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        self.memory_usage
+            .fetch_sub(removed.memory(), Ordering::Relaxed);
+        Some(removed.entry)
     }
 
     /// エントリが存在するかチェック（有効期限は考慮しない）
@@ -221,7 +238,7 @@ impl CacheIndex {
                 evicted += 1;
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.memory_usage
-                    .fetch_sub(entry.entry.memory_usage(), Ordering::Relaxed);
+                    .fetch_sub(entry.memory(), Ordering::Relaxed);
                 false
             }
         });
@@ -229,45 +246,36 @@ impl CacheIndex {
         evicted
     }
 
-    /// LRUエビクション
+    /// LRUエビクション: 使用量が `low_water` 以下になるまで、最後に引かれたのが古い順に削除する（掃除のスレッド）。
+    /// 消した数を返す。
     ///
-    /// メモリ使用量が制限を超えた場合に古いエントリを削除
-    pub fn evict_lru(&self, max_memory: usize) -> usize {
-        let current_memory = self.memory_usage();
-
-        if current_memory <= max_memory {
+    /// 消した分は消したエントリの今の大きさで引く（以前は並べたときの大きさで引き、その間に同じキーへ入れ直された
+    /// エントリの使用量の数がずれた）
+    pub fn evict_lru_to(&self, low_water: usize) -> usize {
+        if self.memory_usage() <= low_water {
             return 0;
         }
 
         // 最終アクセス時刻でソートしてエビクト
-        let mut entries_to_evict: Vec<(u64, Instant, usize)> = self
+        let mut entries_to_evict: Vec<(u64, Instant)> = self
             .entries
             .iter()
-            .map(|entry| {
-                (
-                    *entry.key(),
-                    entry.value().last_accessed,
-                    entry.value().entry.memory_usage(),
-                )
-            })
+            .map(|entry| (*entry.key(), entry.value().last_accessed))
             .collect();
 
         // 最終アクセスが古い順にソート
-        entries_to_evict.sort_by_key(|(_, accessed, _)| *accessed);
+        entries_to_evict.sort_by_key(|(_, accessed)| *accessed);
 
         let mut evicted = 0;
-        let mut freed_memory = 0;
-        let target_free = current_memory.saturating_sub(max_memory) + (max_memory / 10); // 10%余分に解放
-
-        for (hash, _, memory) in entries_to_evict {
-            if freed_memory >= target_free {
+        for (hash, _) in entries_to_evict {
+            if self.memory_usage() <= low_water {
                 break;
             }
 
-            if self.entries.remove(&hash).is_some() {
+            if let Some((_, removed)) = self.entries.remove(&hash) {
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
-                self.memory_usage.fetch_sub(memory, Ordering::Relaxed);
-                freed_memory += memory;
+                self.memory_usage
+                    .fetch_sub(removed.memory(), Ordering::Relaxed);
                 evicted += 1;
             }
         }
@@ -325,7 +333,7 @@ impl CacheIndex {
             if let Some((_, entry)) = self.entries.remove(&hash) {
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.memory_usage
-                    .fetch_sub(entry.entry.memory_usage(), Ordering::Relaxed);
+                    .fetch_sub(entry.memory(), Ordering::Relaxed);
                 removed += 1;
             }
         }
@@ -358,7 +366,7 @@ impl CacheIndex {
             if let Some((_, entry)) = self.entries.remove(&hash) {
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.memory_usage
-                    .fetch_sub(entry.entry.memory_usage(), Ordering::Relaxed);
+                    .fetch_sub(entry.memory(), Ordering::Relaxed);
                 removed += 1;
             }
         }
@@ -389,7 +397,7 @@ impl CacheIndex {
             if let Some((_, entry)) = self.entries.remove(&hash) {
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.memory_usage
-                    .fetch_sub(entry.entry.memory_usage(), Ordering::Relaxed);
+                    .fetch_sub(entry.memory(), Ordering::Relaxed);
                 removed += 1;
             }
         }
@@ -427,7 +435,7 @@ mod tests {
         let key = create_test_key("/test");
         let entry = create_test_entry(3600, b"test data");
 
-        index.insert(key.clone(), entry);
+        index.insert(key.clone(), entry, usize::MAX).unwrap();
 
         assert_eq!(index.len(), 1);
 
@@ -451,7 +459,7 @@ mod tests {
         let key = create_test_key("/test");
         let entry = create_test_entry(3600, b"test data");
 
-        index.insert(key.clone(), entry);
+        index.insert(key.clone(), entry, usize::MAX).unwrap();
         assert_eq!(index.len(), 1);
 
         let removed = index.remove(&key);
@@ -465,7 +473,7 @@ mod tests {
         let key = create_test_key("/test");
         let entry = create_test_entry(3600, b"test data");
 
-        index.insert(key.clone(), entry);
+        index.insert(key.clone(), entry, usize::MAX).unwrap();
 
         // 5回ヒット
         for _ in 0..5 {
@@ -491,7 +499,7 @@ mod tests {
         let entry1 = create_test_entry(3600, &vec![0u8; 1000]);
         let memory1 = entry1.memory_usage();
 
-        index.insert(key1.clone(), entry1);
+        index.insert(key1.clone(), entry1, usize::MAX).unwrap();
         assert!(index.memory_usage() >= memory1);
 
         index.remove(&key1);
@@ -505,7 +513,7 @@ mod tests {
         for i in 0..10 {
             let key = create_test_key(&format!("/test{}", i));
             let entry = create_test_entry(3600, b"data");
-            index.insert(key, entry);
+            index.insert(key, entry, usize::MAX).unwrap();
         }
 
         assert_eq!(index.len(), 10);
@@ -524,11 +532,16 @@ mod tests {
         let kept = create_test_key("/kept");
         let dropped = create_test_key("/dropped");
         // 有効期限 0 秒（入れた時点で期限切れ）
-        index.insert(
-            kept.clone(),
-            create_test_entry(0, b"a").with_stale_retention(3600),
-        );
-        index.insert(dropped.clone(), create_test_entry(0, b"b"));
+        index
+            .insert(
+                kept.clone(),
+                create_test_entry(0, b"a").with_stale_retention(3600),
+                usize::MAX,
+            )
+            .unwrap();
+        index
+            .insert(dropped.clone(), create_test_entry(0, b"b"), usize::MAX)
+            .unwrap();
 
         assert!(index.get(&kept).is_none());
         assert!(index.get_stale(&kept).is_some());
@@ -538,5 +551,37 @@ mod tests {
         assert!(index.get(&dropped).is_none());
         assert!(index.get_stale(&dropped).is_none());
         assert_eq!(index.len(), 1);
+    }
+
+    /// B-570: 使用量は応答に加えてキーの文字列と索引の要素も数え、消したら同じだけ引く（ストアの上限の検査に使う）。
+    /// 上限を超える挿入は入れずに大きさを返す
+    #[test]
+    fn memory_accounting_counts_keys_and_bounds_inserts() {
+        let index = CacheIndex::new();
+        let short = create_test_key("/s");
+        let long = create_test_key(&format!("/l?{}", "q".repeat(4000)));
+        index
+            .insert(short.clone(), create_test_entry(3600, b"x"), usize::MAX)
+            .unwrap();
+        let one = index.memory_usage();
+        // 上限に入らない挿入は入れない（キーの長さも数える）
+        let need = index
+            .insert(long.clone(), create_test_entry(3600, b"x"), one + 1000)
+            .unwrap_err();
+        assert!(need > 4000, "{need}");
+        assert_eq!((index.len(), index.memory_usage()), (1, one));
+        index
+            .insert(long.clone(), create_test_entry(3600, b"x"), one + need)
+            .unwrap();
+        assert_eq!(index.memory_usage(), one + need);
+        // 同じキーへ入れ直しても数は 1 つ分
+        index
+            .insert(long.clone(), create_test_entry(3600, b"x"), usize::MAX)
+            .unwrap();
+        assert_eq!(index.memory_usage(), one + need);
+        assert!(index.remove(&long).is_some());
+        assert_eq!(index.memory_usage(), one);
+        assert_eq!(index.evict_lru_to(0), 1);
+        assert_eq!((index.len(), index.memory_usage()), (0, 0));
     }
 }

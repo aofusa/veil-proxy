@@ -1,104 +1,128 @@
-//! キャッシュマネージャー
+//! キャッシュマネージャー（ストア）
 //!
-//! メモリキャッシュとディスクキャッシュを統合管理するマネージャーを提供します。
+//! プロキシのキャッシュの応答を保存する 1 つのストア。設定ロードが同じ上限（[`StoreLimits`]）のルートに同じストアを
+//! 配り（[`store_for`]）、要求の経路はルートの `[route.cache]` から借りて使う（B-494）。
 
-use super::config::{CacheConfig, StorageType};
-use super::disk::{DiskCache, DiskCacheConfig};
+use super::config::CacheConfig;
+use super::disk::DiskCache;
 use super::entry::CacheEntry;
 use super::index::CacheIndex;
 use super::key::CacheKey;
-use super::memory::MemoryCache;
 use super::policy::CachePolicy;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
-/// キャッシュマネージャー
+/// ストアの上限。ストアはこの値で見分ける（同じ値のルートは 1 つのストアと上限を分け合う。B-494）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreLimits {
+    /// メモリに置く応答の合計の上限（概算のバイト数。`[route.cache] max_memory_size`）
+    pub max_memory_size: usize,
+}
+
+/// キャッシュマネージャー（ストア）
 ///
-/// インデックス、メモリキャッシュ、ディスクキャッシュを統合管理します。
+/// インデックスと（試験だけで）ディスクキャッシュを持ちます。
 /// スレッドセーフで、複数のワーカーから同時にアクセス可能です。
 pub struct CacheManager {
-    /// 設定
-    config: CacheConfig,
+    /// 上限（ストアの見分け）
+    limits: StoreLimits,
     /// キャッシュインデックス
     index: CacheIndex,
-    /// メモリキャッシュ
-    memory: MemoryCache,
-    /// ディスクキャッシュ（オプション）
+    /// ディスクキャッシュ（試験だけが作る。データプレーンのストアは持たない。F-355）
     disk: Option<DiskCache>,
+    /// これより大きい本文をディスクへ置く（ディスクの層があるときだけ使う）
+    memory_threshold: usize,
+    /// 上限で保存を断った応答の数（掃除の周回が取り出してメトリクスへ足す。B-570）
+    rejected: AtomicU64,
+    /// 上限で断った応答のうち最大の大きさ（掃除の周回はこれが入るところまで減らす。B-570）
+    rejected_need: AtomicUsize,
     /// 作成時刻
     created_at: Instant,
 }
 
-impl CacheManager {
-    /// 新しいキャッシュマネージャーを作成
-    pub fn new(config: CacheConfig) -> io::Result<Self> {
-        // メモリキャッシュを作成
-        let max_entries = config.max_memory_size / 1024; // 概算エントリ数
-        let memory = MemoryCache::new(max_entries, config.max_memory_size);
+/// 上限で保存を断ったストアがある（掃除のスレッドへ、次の 60 秒を待たずに減らす周回を頼む。B-570）
+static EVICTION_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-        // ディスクキャッシュを作成（設定されている場合）
-        let disk = if let Some(ref disk_path) = config.disk_path {
-            let disk_config = DiskCacheConfig {
+/// 動いているストア（設定ロード・掃除・管理 API の PURGE だけが触る。要求の経路では取らない）
+static STORES: Mutex<Vec<Weak<CacheManager>>> = Mutex::new(Vec::new());
+
+/// `limits` のストア。同じ上限のストアが動いていればそれを返し、無ければ作って覚える（設定ロードで呼ぶ）。
+///
+/// 覚えるのは `Weak` だけで、ストアを持つのはルートの設定（と処理中の要求）。最後のルートが消えた設定と要求が
+/// 落ちればストアも消え、消えたものは次の呼び出しで表から除く（失敗したリロード・`veil -t` が作ったストアも残らない）
+pub fn store_for(limits: StoreLimits) -> Arc<CacheManager> {
+    let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+    stores.retain(|w| w.strong_count() > 0);
+    if let Some(store) = stores
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|s| s.limits == limits)
+    {
+        return store;
+    }
+    let store = Arc::new(CacheManager::new(limits));
+    stores.push(Arc::downgrade(&store));
+    store
+}
+
+/// 動いている全部のストアの写し（掃除・管理 API の PURGE・メトリクス。表のロックは写す間だけ持つ）
+pub fn live_stores() -> Vec<Arc<CacheManager>> {
+    STORES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
+/// 上限で保存を断ったストアがあったか（掃除のスレッドだけが呼ぶ。印は下ろす）
+pub fn take_eviction_request() -> bool {
+    EVICTION_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// 動いている全部のストアに `purge` を当て、消した数の合計を返す（管理 API の PURGE。どのストアにも同じ規則で当てる）
+pub fn purge_stores(purge: impl Fn(&CacheManager) -> usize) -> usize {
+    live_stores().iter().map(|s| purge(s)).sum()
+}
+
+impl CacheManager {
+    /// メモリだけのストアを作る（データプレーンのストアはこれだけ。[`store_for`] が呼ぶ）
+    pub fn new(limits: StoreLimits) -> Self {
+        Self {
+            limits,
+            index: CacheIndex::new(),
+            disk: None,
+            memory_threshold: usize::MAX,
+            rejected: AtomicU64::new(0),
+            rejected_need: AtomicUsize::new(0),
+            created_at: Instant::now(),
+        }
+    }
+
+    /// ディスクの層を持つストア（試験だけ。ディスクの層はまだ本番に出せない。F-355）
+    #[cfg(test)]
+    pub(crate) fn with_disk(config: &CacheConfig) -> io::Result<Self> {
+        let mut store = Self::new(StoreLimits {
+            max_memory_size: config.max_memory_size,
+        });
+        if let Some(ref disk_path) = config.disk_path {
+            store.disk = Some(DiskCache::new(super::disk::DiskCacheConfig {
                 base_path: disk_path.clone(),
                 max_size: config.max_disk_size as u64,
                 extension: "cache".to_string(),
                 use_async_io: config.use_async_io,
-            };
-            Some(DiskCache::new(disk_config)?)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            config,
-            index: CacheIndex::new(),
-            memory,
-            disk,
-            created_at: Instant::now(),
-        })
+            })?);
+            store.memory_threshold = config.memory_threshold;
+        }
+        Ok(store)
     }
 
-    /// 設定を取得
+    /// 上限
     #[inline]
-    pub fn config(&self) -> &CacheConfig {
-        &self.config
-    }
-
-    /// キャッシュが有効かどうか
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.config.enabled
-    }
-
-    /// リクエストがキャッシュ可能かチェック
-    pub fn is_request_cacheable(
-        &self,
-        method: &[u8],
-        path: &str,
-        request_headers: &[(Box<[u8]>, Box<[u8]>)],
-    ) -> bool {
-        // キャッシュが無効
-        if !self.config.enabled {
-            return false;
-        }
-
-        // メソッドチェック
-        if !self.config.is_cacheable_method(method) {
-            return false;
-        }
-
-        // バイパスパターンチェック
-        if self.config.should_bypass(path) {
-            return false;
-        }
-
-        // リクエストヘッダーチェック（no-cache, no-store）
-        if CachePolicy::request_bypasses_cache(request_headers) {
-            return false;
-        }
-
-        true
+    pub fn limits(&self) -> StoreLimits {
+        self.limits
     }
 
     /// キャッシュからエントリを取得
@@ -118,52 +142,36 @@ impl CacheManager {
         }
     }
 
-    /// レスポンスをキャッシュに保存
-    ///
-    /// レスポンスがキャッシュ可能な場合のみ保存します（判定はこのマネージャーの設定。ルートの設定で判定するのは
-    /// [`CacheManager::store_async`]）。ディスクへ置く本文は呼び出したスレッドで書く。
-    pub fn store(
+    /// 応答を `policy` の設定で判定して保存する（試験用。ディスクへ置く本文は呼び出したスレッドで書く。データプレーンは
+    /// [`CacheManager::store_async`]）
+    #[cfg(test)]
+    pub(crate) fn store(
         &self,
+        policy: &CacheConfig,
         key: CacheKey,
         status_code: u16,
         headers: Vec<(Box<[u8]>, Box<[u8]>)>,
         body: Vec<u8>,
     ) -> bool {
-        self.store_with_vary(key, status_code, headers, body, None)
-    }
-
-    /// Varyヘッダー情報付きでレスポンスをキャッシュに保存
-    ///
-    /// レスポンスがキャッシュ可能な場合のみ保存します（[`CacheManager::store`] と同じくこのマネージャーの設定で判定する）。
-    /// vary_headers には Vary ヘッダーで指定されたヘッダー名のリストを指定します。
-    pub fn store_with_vary(
-        &self,
-        key: CacheKey,
-        status_code: u16,
-        headers: Vec<(Box<[u8]>, Box<[u8]>)>,
-        body: Vec<u8>,
-        vary_headers: Option<Vec<String>>,
-    ) -> bool {
-        let Some(prepared) = self.prepare(&self.config, status_code, headers, body, vary_headers)
-        else {
+        let Some(prepared) = self.prepare(policy, status_code, headers, body, None) else {
             return false;
         };
         if prepared.disk {
             self.insert_disk(key, prepared)
         } else {
-            self.insert_memory(key, prepared);
-            true
+            self.insert_memory(key, prepared)
         }
     }
 
     /// データプレーンから応答を保存する。保存するか（状態・`Cache-Control`・`Vary`）は `route`（ルートの
     /// `[route.cache]`）の設定で決め、ディスクへ置く本文は `offload` で書く（ワーカーのスレッドで同期の書き込みを
-    /// しない）。保存したら保存先（`"memory"`・`"disk"`。`veil_proxy_cache_stores_total` の `storage`）。
+    /// しない）。保存したら保存先（`"memory"`・`"disk"`。`veil_proxy_cache_stores_total` の `storage`）。ストアの上限に
+    /// 入らない応答は保存しない（`None`。B-570）。
     ///
     /// B-491: 以前は全体のマネージャーの既定（`cacheable_statuses = [200, 301, 302, 304]`・`default_ttl_secs = 300`・
     /// 空の `key_headers`）で判定し、ルートの設定を見ていなかった。
     pub async fn store_async(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         route: &CacheConfig,
         key: CacheKey,
         status_code: u16,
@@ -173,10 +181,11 @@ impl CacheManager {
     ) -> Option<&'static str> {
         let prepared = self.prepare(route, status_code, headers, body, vary_headers)?;
         if !prepared.disk {
-            self.insert_memory(key, prepared);
-            return Some("memory");
+            return self.insert_memory(key, prepared).then_some("memory");
         }
-        crate::runtime::offload::offload(move || self.insert_disk(key, prepared))
+        // ディスクの層は試験のストアだけが持つ（offload の閉包へ移すためにここでだけ複製する）
+        let store = Arc::clone(self);
+        crate::runtime::offload::offload(move || store.insert_disk(key, prepared))
             .await
             .then_some("disk")
     }
@@ -240,9 +249,8 @@ impl CacheManager {
         });
 
         let (headers, body) = normalize_for_store(headers, body)?;
-        // ストレージ選択（ディスクはこのマネージャーにあるときだけ。無ければメモリに）
-        let disk =
-            self.disk.is_some() && self.config.select_storage(body.len()) == StorageType::Disk;
+        // ストレージ選択（ディスクはこのストアにあるときだけ。無ければメモリに）
+        let disk = self.disk.is_some() && body.len() > self.memory_threshold;
         Some(Prepared {
             status_code,
             headers,
@@ -254,7 +262,8 @@ impl CacheManager {
         })
     }
 
-    fn insert_memory(&self, key: CacheKey, p: Prepared) {
+    /// メモリに置く。上限に入らなければ置かない（偽）
+    fn insert_memory(&self, key: CacheKey, p: Prepared) -> bool {
         use super::entry::CacheStorage;
         let entry = CacheEntry::with_vary(
             p.status_code,
@@ -264,10 +273,12 @@ impl CacheManager {
             p.vary,
         )
         .with_stale_retention(p.stale_retention);
-        self.index.insert(key, entry);
+        self.admit(key, entry)
     }
 
     /// 本文をディスクへ書いてから索引に載せる（同期の書き込み。データプレーンからは `offload` の中で呼ぶ）
+    // 理由付き allow: 索引の上限に入らなかった本文のファイルを消す（offload の閉包の中か試験。ディスクの層は試験だけ）
+    #[allow(clippy::disallowed_methods)]
     fn insert_disk(&self, key: CacheKey, p: Prepared) -> bool {
         use super::entry::CacheStorage;
         let Some(ref disk) = self.disk else {
@@ -281,17 +292,59 @@ impl CacheManager {
         let entry = CacheEntry::with_vary(
             p.status_code,
             p.headers,
-            CacheStorage::Disk { path, size },
+            CacheStorage::Disk {
+                path: path.clone(),
+                size,
+            },
             p.ttl,
             p.vary,
         )
         .with_stale_retention(p.stale_retention);
-        self.index.insert(key, entry);
-        true
+        let admitted = self.admit(key, entry);
+        if !admitted {
+            let _ = std::fs::remove_file(path);
+        }
+        admitted
+    }
+
+    /// 索引へ入れる。入れるとストアの上限（`max_memory_size`）を超えるなら入れずに、断った数と大きさを記録して掃除の
+    /// スレッドへ減らす周回を頼む（偽）。B-570: 以前は入れるときに上限を見ず、60 秒ごとの掃除までストアは際限なく
+    /// 大きくなった（クエリを変えた要求を送り続けるだけで増える）。同時に入れるワーカーは、それぞれ応答 1 つ分まで
+    /// 上限を超え得る
+    fn admit(&self, key: CacheKey, entry: CacheEntry) -> bool {
+        match self.index.insert(key, entry, self.limits.max_memory_size) {
+            Ok(()) => true,
+            Err(need) => {
+                self.reject(need);
+                false
+            }
+        }
+    }
+
+    /// 上限で保存を断った（[`CacheManager::admit`]）。数は掃除の周回が取り出す
+    #[cold]
+    fn reject(&self, need: usize) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        // 空のストアにも入らない応答のためには減らさない（減らしても入らないのに、送られるたびにストアを空にする）
+        if need > self.limits.max_memory_size {
+            return;
+        }
+        self.rejected_need.fetch_max(need, Ordering::Relaxed);
+        // 立っていれば書かない（全ワーカーが共有する行へ断るたびに書かない）
+        if !EVICTION_REQUESTED.load(Ordering::Relaxed) {
+            EVICTION_REQUESTED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 前回からこのストアが上限で保存を断った応答の数（掃除のスレッドが取り出す。`veil_proxy_cache_evictions_total` の
+    /// `reason = "full"`）
+    pub fn take_rejected(&self) -> u64 {
+        self.rejected.swap(0, Ordering::Relaxed)
     }
 
     /// エントリを削除
-    // 理由付き allow: キャッシュ無効化（purge 管理 API / 失効時）のコールドパス。
+    // 理由付き allow: キャッシュ無効化（purge 管理 API / 失効時）のコールドパス。ファイルを消すのはディスクの層を持つ
+    // ストア（試験だけ）のディスクのエントリだけで、データプレーンのストア（メモリだけ）は触らない
     #[allow(clippy::disallowed_methods)]
     pub fn invalidate(&self, key: &CacheKey) {
         // インデックスから削除
@@ -336,15 +389,25 @@ impl CacheManager {
         self.index.evict_expired()
     }
 
-    /// LRUエビクションを実行
+    /// LRUエビクションを実行（掃除のスレッド）。上限を超えたストアと、前回から上限で保存を断ったストアを、上限の
+    /// 90 % と「断った最大の応答が入る大きさ」の小さい方まで、最後に引かれたのが古い順に減らす。
+    ///
+    /// B-570: 入れるときに上限で断るようになったので、ストアは上限を超えない。超えたときだけ減らすと、満ちたストアは
+    /// 期限切れで空くまで新しい応答を保存しなかった
     pub fn evict_lru(&self) -> usize {
-        self.index.evict_lru(self.config.max_memory_size)
+        let max = self.limits.max_memory_size;
+        let need = self.rejected_need.swap(0, Ordering::Relaxed);
+        if need == 0 && self.index.memory_usage() <= max {
+            return 0;
+        }
+        let low_water = (max - max / 10).min(max.saturating_sub(need));
+        self.index.evict_lru_to(low_water)
     }
 
     /// ディスクエビクションを実行
     pub fn evict_disk(&self) -> io::Result<usize> {
         if let Some(ref disk) = self.disk {
-            let target = (self.config.max_disk_size as u64) * 9 / 10; // 90%
+            let target = disk.max_size() * 9 / 10; // 90%
             disk.evict_to_size(target)
         } else {
             Ok(0)
@@ -354,7 +417,6 @@ impl CacheManager {
     /// 全エントリを削除
     pub fn clear(&self) -> io::Result<()> {
         self.index.clear();
-        self.memory.clear();
         if let Some(ref disk) = self.disk {
             disk.clear()?;
         }
@@ -413,7 +475,6 @@ impl CacheManager {
     pub fn purge_all(&self) -> usize {
         let n = self.index.len();
         self.index.clear();
-        self.memory.clear();
         if let Some(ref disk) = self.disk {
             let _ = disk.clear();
         }
@@ -508,7 +569,7 @@ fn normalize_for_store(
 }
 
 /// キャッシュ統計情報
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CacheStats {
     /// エントリ数
     pub entries: usize,
@@ -526,23 +587,22 @@ pub struct CacheStats {
     pub uptime_secs: u64,
 }
 
-/// グローバルキャッシュマネージャー（オプション）
-///
-/// 複数のルートで共有するキャッシュマネージャーとして使用可能
-use std::sync::OnceLock;
-
-static GLOBAL_CACHE: OnceLock<Arc<CacheManager>> = OnceLock::new();
-
-/// グローバルキャッシュマネージャーを初期化
-pub fn init_global_cache(config: CacheConfig) -> io::Result<()> {
-    let manager = CacheManager::new(config)?;
-    GLOBAL_CACHE.set(Arc::new(manager)).ok();
-    Ok(())
-}
-
-/// グローバルキャッシュマネージャーを取得
-pub fn get_global_cache() -> Option<Arc<CacheManager>> {
-    GLOBAL_CACHE.get().cloned()
+impl CacheStats {
+    /// ほかのストアの統計を足す（メトリクスのゲージは全部のストアの合計。B-494）
+    pub fn accumulate(&mut self, other: &CacheStats) {
+        self.entries += other.entries;
+        self.memory_usage += other.memory_usage;
+        self.disk_usage += other.disk_usage;
+        self.hits += other.hits;
+        self.misses += other.misses;
+        let total = self.hits + self.misses;
+        self.hit_rate = if total > 0 {
+            self.hits as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        self.uptime_secs = self.uptime_secs.max(other.uptime_secs);
+    }
 }
 
 #[cfg(test)]
@@ -564,12 +624,18 @@ mod tests {
         CacheKey::new(CacheableMethod::Get, "example.com", path, None)
     }
 
+    /// 試験のストア（上限は `create_test_config` の 1MB）
+    fn create_test_manager() -> CacheManager {
+        CacheManager::new(StoreLimits {
+            max_memory_size: create_test_config().max_memory_size,
+        })
+    }
+
     #[test]
     fn test_manager_creation() {
-        let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
-        assert!(manager.is_enabled());
+        assert_eq!(manager.limits().max_memory_size, 1024 * 1024);
         assert_eq!(manager.stats().entries, 0);
     }
 
@@ -582,14 +648,16 @@ mod tests {
                 v.as_bytes().to_vec().into_boxed_slice(),
             )
         };
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         assert!(!manager.store(
+            &create_test_config(),
             create_test_key("/c"),
             200,
             vec![h("set-cookie", "sid=1")],
             b"x".to_vec()
         ));
         assert!(!manager.store(
+            &create_test_config(),
             create_test_key("/v"),
             200,
             vec![h("vary", "Accept-Encoding")],
@@ -597,14 +665,15 @@ mod tests {
         ));
         let mut cfg = create_test_config();
         cfg.key_headers = vec!["accept-encoding".to_string()];
-        let manager = CacheManager::new(cfg).unwrap();
         assert!(manager.store(
+            &cfg,
             create_test_key("/v"),
             200,
             vec![h("vary", "Accept-Encoding")],
             b"x".to_vec()
         ));
         assert!(!manager.store(
+            &cfg,
             create_test_key("/w"),
             200,
             vec![h("vary", "Accept-Encoding, Cookie")],
@@ -615,7 +684,7 @@ mod tests {
     #[test]
     fn test_store_and_get() {
         let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
         let key = create_test_key("/test");
         let headers = vec![(
@@ -623,7 +692,7 @@ mod tests {
             b"text/plain".to_vec().into_boxed_slice(),
         )];
 
-        let stored = manager.store(key.clone(), 200, headers, b"test data".to_vec());
+        let stored = manager.store(&config, key.clone(), 200, headers, b"test data".to_vec());
         assert!(stored);
 
         let entry = manager.get(&key);
@@ -634,20 +703,20 @@ mod tests {
     #[test]
     fn test_store_non_cacheable_status() {
         let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
         let key = create_test_key("/test");
         let headers = vec![];
 
         // 201は通常キャッシュ対象外
-        let stored = manager.store(key.clone(), 201, headers, b"test".to_vec());
+        let stored = manager.store(&config, key.clone(), 201, headers, b"test".to_vec());
         assert!(!stored);
     }
 
     #[test]
     fn test_store_no_store() {
         let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
         let key = create_test_key("/test");
         let headers = vec![(
@@ -655,19 +724,19 @@ mod tests {
             b"no-store".to_vec().into_boxed_slice(),
         )];
 
-        let stored = manager.store(key.clone(), 200, headers, b"test".to_vec());
+        let stored = manager.store(&config, key.clone(), 200, headers, b"test".to_vec());
         assert!(!stored);
     }
 
     #[test]
     fn test_invalidate() {
         let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
         let key = create_test_key("/test");
         let headers = vec![];
 
-        manager.store(key.clone(), 200, headers, b"test".to_vec());
+        manager.store(&config, key.clone(), 200, headers, b"test".to_vec());
         assert!(manager.get(&key).is_some());
 
         manager.invalidate(&key);
@@ -679,20 +748,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let config = CacheConfig {
             enabled: true,
-            max_memory_size: 100, // 小さくしてディスクに書き込ませる
+            // 索引（ディスクのエントリのメタデータも数える。B-570）が入る大きさ。本文は memory_threshold でディスクへ
+            max_memory_size: 64 * 1024,
             memory_threshold: 10,
             disk_path: Some(dir.path().to_path_buf()),
             max_disk_size: 1024 * 1024,
             ..Default::default()
         };
 
-        let manager = CacheManager::new(config).unwrap();
+        let manager = CacheManager::with_disk(&config).unwrap();
 
         let key = create_test_key("/large");
         let headers = vec![];
         let large_body = vec![0u8; 1000]; // memory_thresholdより大きい
 
-        let stored = manager.store(key.clone(), 200, headers, large_body);
+        let stored = manager.store(&config, key.clone(), 200, headers, large_body);
         assert!(stored);
 
         let entry = manager.get(&key);
@@ -702,11 +772,11 @@ mod tests {
     #[test]
     fn test_stats() {
         let config = create_test_config();
-        let manager = CacheManager::new(config).unwrap();
+        let manager = create_test_manager();
 
         let key = create_test_key("/test");
         let headers = vec![];
-        manager.store(key.clone(), 200, headers, b"test".to_vec());
+        manager.store(&config, key.clone(), 200, headers, b"test".to_vec());
 
         // ヒット
         manager.get(&key);
@@ -722,46 +792,26 @@ mod tests {
         assert!((stats.hit_rate - 50.0).abs() < 0.01);
     }
 
-    #[test]
-    fn test_is_request_cacheable() {
-        let config = CacheConfig {
-            enabled: true,
-            bypass_patterns: vec!["/api/user/*".to_string()],
-            ..Default::default()
-        };
-        let manager = CacheManager::new(config).unwrap();
-
-        // GET は cacheable
-        assert!(manager.is_request_cacheable(b"GET", "/api/products", &[]));
-
-        // POST は cacheable でない
-        assert!(!manager.is_request_cacheable(b"POST", "/api/products", &[]));
-
-        // バイパスパターンにマッチ
-        assert!(!manager.is_request_cacheable(b"GET", "/api/user/123", &[]));
-
-        // no-cache ヘッダー
-        let headers = vec![(
-            b"cache-control".to_vec().into_boxed_slice(),
-            b"no-cache".to_vec().into_boxed_slice(),
-        )];
-        assert!(!manager.is_request_cacheable(b"GET", "/api/products", &headers));
-    }
-
     // ====================
     // F-20: キャッシュ Purge のテスト
     // ====================
 
     fn store_entry(manager: &CacheManager, path: &str) {
         let key = create_test_key(path);
-        manager.store(key, 200, vec![], b"body".to_vec());
+        manager.store(&create_test_config(), key, 200, vec![], b"body".to_vec());
     }
 
     #[test]
     fn test_purge_exact() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         let key = create_test_key("/exact");
-        manager.store(key.clone(), 200, vec![], b"body".to_vec());
+        manager.store(
+            &create_test_config(),
+            key.clone(),
+            200,
+            vec![],
+            b"body".to_vec(),
+        );
         assert!(manager.get(&key).is_some());
 
         assert!(manager.purge_exact(&key));
@@ -772,7 +822,7 @@ mod tests {
 
     #[test]
     fn test_purge_by_prefix() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         store_entry(&manager, "/api/users");
         store_entry(&manager, "/api/orders");
         store_entry(&manager, "/static/app.css");
@@ -785,7 +835,7 @@ mod tests {
 
     #[test]
     fn test_purge_by_pattern() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         store_entry(&manager, "/static/app.css");
         store_entry(&manager, "/static/theme.css");
         store_entry(&manager, "/static/app.js");
@@ -815,9 +865,10 @@ mod tests {
     /// 保存する（どのプロトコルのクライアントへもそのまま返せる）
     #[test]
     fn store_normalizes_chunked_and_hop_by_hop() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         let key = create_test_key("/chunked");
         assert!(manager.store(
+            &create_test_config(),
             key.clone(),
             200,
             vec![
@@ -842,6 +893,7 @@ mod tests {
         // 上流の Content-Length は本文の長さで置き換える
         let key = create_test_key("/cl");
         assert!(manager.store(
+            &create_test_config(),
             key.clone(),
             200,
             vec![hv("Content-Length", "4")],
@@ -860,26 +912,51 @@ mod tests {
     /// 枠の壊れた・終端の無い chunked、chunked 以外の転送符号、空の本文は保存しない
     #[test]
     fn store_rejects_unusable_bodies() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         let te = || vec![hv("Transfer-Encoding", "chunked")];
-        assert!(!manager.store(create_test_key("/a"), 200, te(), b"zz\r\nabc".to_vec()));
-        assert!(!manager.store(create_test_key("/b"), 200, te(), b"3\r\nabc\r\n".to_vec()));
         assert!(!manager.store(
+            &create_test_config(),
+            create_test_key("/a"),
+            200,
+            te(),
+            b"zz\r\nabc".to_vec()
+        ));
+        assert!(!manager.store(
+            &create_test_config(),
+            create_test_key("/b"),
+            200,
+            te(),
+            b"3\r\nabc\r\n".to_vec()
+        ));
+        assert!(!manager.store(
+            &create_test_config(),
             create_test_key("/c"),
             200,
             vec![hv("Transfer-Encoding", "gzip, chunked")],
             b"3\r\nabc\r\n0\r\n\r\n".to_vec()
         ));
-        assert!(!manager.store(create_test_key("/d"), 200, te(), b"0\r\n\r\n".to_vec()));
-        assert!(!manager.store(create_test_key("/e"), 200, vec![], Vec::new()));
+        assert!(!manager.store(
+            &create_test_config(),
+            create_test_key("/d"),
+            200,
+            te(),
+            b"0\r\n\r\n".to_vec()
+        ));
+        assert!(!manager.store(
+            &create_test_config(),
+            create_test_key("/e"),
+            200,
+            vec![],
+            Vec::new()
+        ));
     }
 
     /// B-491: データプレーンの保存はルートの設定（状態・既定の TTL・`key_headers`）で判定する（以前は全体の既定）
     #[test]
     fn store_async_uses_route_policy() {
-        let manager = Arc::new(CacheManager::new(create_test_config()).unwrap());
+        let manager = Arc::new(create_test_manager());
         let store = |route: &CacheConfig, path: &str, status: u16, headers| {
-            futures::executor::block_on(manager.clone().store_async(
+            futures::executor::block_on(manager.store_async(
                 route,
                 create_test_key(path),
                 status,
@@ -929,9 +1006,9 @@ mod tests {
             memory_threshold: 4,
             ..Default::default()
         };
-        let manager = Arc::new(CacheManager::new(config.clone()).unwrap());
+        let manager = Arc::new(CacheManager::with_disk(&config).unwrap());
         let key = create_test_key("/big");
-        let stored = futures::executor::block_on(manager.clone().store_async(
+        let stored = futures::executor::block_on(manager.store_async(
             &config,
             key.clone(),
             200,
@@ -951,7 +1028,7 @@ mod tests {
 
     #[test]
     fn test_purge_all() {
-        let manager = CacheManager::new(create_test_config()).unwrap();
+        let manager = create_test_manager();
         store_entry(&manager, "/a");
         store_entry(&manager, "/b");
         store_entry(&manager, "/c");
@@ -959,5 +1036,169 @@ mod tests {
         let purged = manager.purge_all();
         assert_eq!(purged, 3);
         assert_eq!(manager.stats().entries, 0);
+    }
+
+    /// 4KB の本文の応答を `path` に保存する（試験の既定の設定で判定する）
+    fn store_4k(manager: &CacheManager, path: &str) -> bool {
+        manager.store(
+            &create_test_config(),
+            create_test_key(path),
+            200,
+            vec![],
+            vec![b'x'; 4096],
+        )
+    }
+
+    /// B-494: 同じ上限のルートは同じストアを使い、違う上限のルートは別のストアを使う。表はストアを持たない（最後の
+    /// 持ち主が落ちたストアは消え、次の呼び出しで表から除く）
+    #[test]
+    fn store_registry_shares_by_limits_and_prunes_dropped_stores() {
+        // ほかの試験と同じプロセスで同時に走るので、上限はこの試験だけの値にする
+        let limits = |n: usize| StoreLimits {
+            max_memory_size: 7_340_000 + n,
+        };
+        let a1 = store_for(limits(33));
+        let a2 = store_for(limits(33));
+        let b = store_for(limits(34));
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+        assert!(live_stores().iter().any(|s| Arc::ptr_eq(s, &b)));
+
+        let weak = Arc::downgrade(&b);
+        drop(b);
+        assert!(
+            weak.upgrade().is_none(),
+            "the registry kept the store alive"
+        );
+        assert!(!live_stores().iter().any(|s| s.limits() == limits(34)));
+        // 次の呼び出しで消えたストアを表から除く
+        let _c = store_for(limits(35));
+        assert!(!STORES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| Weak::ptr_eq(w, &weak)));
+        // 同じ上限でもう一度引くと新しいストア（前のエントリは無い）
+        let b2 = store_for(limits(34));
+        assert_eq!(b2.stats().entries, 0);
+        assert!(Arc::ptr_eq(&store_for(limits(33)), &a1));
+    }
+
+    /// B-570: 入れると上限を超える応答は保存しない。断った数を数え、掃除のスレッドへ減らす周回を頼む（以前は 60 秒ごとの
+    /// 掃除まで際限なく入れた）
+    #[test]
+    fn insert_over_the_limit_is_rejected_and_requests_eviction() {
+        let limit = 64 * 1024;
+        let manager = CacheManager::new(StoreLimits {
+            max_memory_size: limit,
+        });
+        let mut stored = 0u64;
+        for i in 0..64 {
+            if store_4k(&manager, &format!("/r{i}")) {
+                stored += 1;
+            }
+            let used = manager.stats().memory_usage;
+            assert!(used <= limit, "{used} > {limit} after {i}");
+        }
+        // 4KB の応答 64 個（256KB）のうち、64KB に入る分だけ
+        assert!((12..16).contains(&stored), "{stored}");
+        assert_eq!(manager.stats().entries as u64, stored);
+        assert_eq!(manager.take_rejected(), 64 - stored);
+        assert_eq!(manager.take_rejected(), 0);
+        // この印を下ろすのはこの試験だけ（ほかの試験は立てるだけ）
+        assert!(take_eviction_request());
+    }
+
+    /// B-570: 満ちたストアは掃除の周回の後にまた保存する。周回は上限の 90 % と、断った最大の応答が入る大きさの小さい方
+    /// まで、最後に引かれたのが古い順に減らす（以前の掃除は上限を超えたときだけ減らし、入れるときに断るストアは
+    /// 上限を超えないので、期限切れで空くまで保存しなかった）
+    #[test]
+    fn eviction_pass_makes_a_full_store_accept_again() {
+        let limit = 64 * 1024;
+        let manager = CacheManager::new(StoreLimits {
+            max_memory_size: limit,
+        });
+        let mut n = 0;
+        while store_4k(&manager, &format!("/e{n}")) {
+            n += 1;
+        }
+        let used = manager.stats().memory_usage;
+        assert!(used <= limit && used > limit - 8192, "{used}");
+        // 最初に入れたエントリを引いておく（最後に引かれたのが新しいので残る）
+        assert!(manager.get(&create_test_key("/e0")).is_some());
+        let evicted = manager.evict_lru();
+        assert!(evicted > 0);
+        assert_eq!(manager.stats().entries, n - evicted);
+        let used = manager.stats().memory_usage;
+        assert!(used <= limit - limit / 10, "{used}");
+        assert!(manager.get(&create_test_key("/e0")).is_some());
+        assert!(store_4k(&manager, "/after"));
+        // 断るものが無くなるまで掃除は減らさない
+        assert_eq!(manager.evict_lru(), 0);
+
+        // 上限の 10 % より大きい応答も、断られた後の周回の後には入る
+        while store_4k(&manager, &format!("/f{n}")) {
+            n += 1;
+        }
+        let big = || {
+            manager.store(
+                &create_test_config(),
+                create_test_key("/big"),
+                200,
+                vec![],
+                vec![b'y'; limit / 4],
+            )
+        };
+        assert!(!big());
+        assert!(manager.evict_lru() > 0);
+        assert!(big());
+        assert!(manager.stats().memory_usage <= limit);
+
+        // 空のストアにも入らない応答は断るだけで、ストアを減らさない
+        let entries = manager.stats().entries;
+        assert!(!manager.store(
+            &create_test_config(),
+            create_test_key("/huge"),
+            200,
+            vec![],
+            vec![b'z'; limit + 1],
+        ));
+        assert_eq!(manager.evict_lru(), 0);
+        assert_eq!(manager.stats().entries, entries);
+    }
+
+    /// B-494: 管理 API の PURGE は全部のストアに同じ規則で当てて消した数を足し、メトリクスのゲージは全部のストアの
+    /// 合計
+    #[test]
+    fn purge_and_stats_cover_every_store() {
+        let a = store_for(StoreLimits {
+            max_memory_size: 7_340_041,
+        });
+        let b = store_for(StoreLimits {
+            max_memory_size: 7_340_042,
+        });
+        for (store, n) in [(&a, 2), (&b, 3)] {
+            for i in 0..n {
+                assert!(store.store(
+                    &create_test_config(),
+                    create_test_key(&format!("/b494-purge/{i}")),
+                    200,
+                    vec![],
+                    b"body".to_vec()
+                ));
+            }
+        }
+        let mut total = CacheStats::default();
+        for store in [&a, &b] {
+            total.accumulate(&store.stats());
+        }
+        assert_eq!(total.entries, 5);
+        assert_eq!(
+            total.memory_usage,
+            a.stats().memory_usage + b.stats().memory_usage
+        );
+        // ほかの試験のストアにこのパスは無い
+        assert_eq!(purge_stores(|s| s.purge_by_prefix("/b494-purge/")), 5);
+        assert_eq!(a.stats().entries + b.stats().entries, 0);
     }
 }

@@ -940,6 +940,7 @@ pub(super) fn resolve_routes(
             let backend =
                 build_loaded(&route, &upstream_groups).map_err(|e| route_error(i, &route, e))?;
             route.resolved_backend = Some(backend);
+            warn_unused_cache_disk_path(stage, i, &route);
             // F-219: ルート単位のトラフィック制御（分割先の Backend・固定応答をここで作る）
             route.resolved_traffic =
                 crate::route_traffic::resolve(&route, &upstream_groups, build_loaded)
@@ -961,8 +962,31 @@ pub(super) fn resolve_routes(
     })
 }
 
+/// `[route.cache] disk_path` を書いたルートを警告する（B-494。ディスクのキャッシュはまだ使えない。F-355）。起動・
+/// リロードはログへ、`veil -t` は標準エラーへ（`-t` はログを作らない）。設定は拒まない（今まで読めた設定なので）
+fn warn_unused_cache_disk_path(stage: LoadStage, i: usize, route: &Route) {
+    let Some(dir) = route.cache.as_ref().and_then(|c| c.disk_path.as_ref()) else {
+        return;
+    };
+    let msg = format!(
+        "{}: [route.cache] disk_path \"{}\" is not used: the disk cache is not available in this version, \
+         so cached responses stay in memory (up to max_memory_size)",
+        route_label(i, route),
+        dir.display()
+    );
+    match stage {
+        LoadStage::Startup | LoadStage::Reload => warn!("{}", msg),
+        LoadStage::Test => eprintln!("veil: warning: {}", msg),
+    }
+}
+
 /// 組み立てられないルートの誤り（B-516）: `route[i] (host "…", path "…", method …): 元の誤り`。種類は元のまま
 fn route_error(i: usize, route: &Route, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", route_label(i, route)))
+}
+
+/// 読み込みの文に出すルートの名前（`route[i] (host "…", path "…", method …)`。B-516）
+fn route_label(i: usize, route: &Route) -> String {
     let c = &route.conditions;
     let mut parts = Vec::new();
     if let Some(h) = &c.host {
@@ -979,7 +1003,7 @@ fn route_error(i: usize, route: &Route, e: io::Error) -> io::Error {
     } else {
         parts.join(", ")
     };
-    io::Error::new(e.kind(), format!("route[{i}] ({what}): {e}"))
+    format!("route[{i}] ({what})")
 }
 
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
@@ -1972,6 +1996,8 @@ pub(super) fn build_backend(
                 // 上流の mTLS（F-217）。同じ設定は作り直さない（設定のロード時にだけ作る）
                 group = group.with_tls_client(crate::upstream_tls::intern(t, ktls)?);
             }
+            // プロキシのキャッシュのストア（同じ `max_memory_size` のルートで共有。B-494）
+            cache.resolve_store();
             Ok(Backend::Proxy(
                 Arc::new(group),
                 Arc::new(security.clone()),
@@ -1997,6 +2023,8 @@ pub(super) fn build_backend(
                 group.clone()
             };
 
+            // プロキシのキャッシュのストア（同じ `max_memory_size` のルートで共有。B-494）
+            cache.resolve_store();
             Ok(Backend::Proxy(
                 group.clone(),
                 Arc::new(security.clone()),

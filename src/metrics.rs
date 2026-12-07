@@ -855,7 +855,9 @@ pub(crate) static CACHE_STORES_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
 
 #[cfg(feature = "metrics")]
 /// キャッシュ削除数カウンター（reason ラベル付き）
-/// reason: "expired", "lru", "invalidate"
+/// reason: "expired", "lru", "disk", "purge", "full"（"full" はストアの上限で保存しなかった応答。B-570）
+// cache feature 有効時のみ参照される
+#[cfg(feature = "cache")]
 pub(crate) static CACHE_EVICTIONS_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     let opts = Opts::new("cache_evictions_total", "Total number of cache evictions")
         .namespace("veil_proxy");
@@ -1071,7 +1073,8 @@ pub(crate) fn record_cache_store(_host: &str, _storage: &str) {
     }
 }
 
-/// メトリクス: キャッシュ削除を記録
+/// メトリクス: キャッシュ削除を記録（キャッシュのストアと掃除のスレッドだけが呼ぶ）
+#[cfg(feature = "cache")]
 #[inline]
 pub(crate) fn record_cache_eviction(_reason: &str, _count: usize) {
     #[cfg(feature = "metrics")]
@@ -1080,7 +1083,8 @@ pub(crate) fn record_cache_eviction(_reason: &str, _count: usize) {
         .inc_by(_count as f64);
 }
 
-/// メトリクス: キャッシュサイズを更新
+/// メトリクス: キャッシュサイズを更新（全部のストアの合計。掃除のスレッドだけが呼ぶ）
+#[cfg(feature = "cache")]
 #[inline]
 pub(crate) fn update_cache_size_metrics(_stats: &crate::cache::CacheStats) {
     #[cfg(all(feature = "metrics", feature = "cache"))]
@@ -1581,13 +1585,14 @@ impl CacheSaveContext {
                 return false;
             }
 
-            if let Some(cache_manager) = crate::cache::get_global_cache() {
+            // ルートのストア（B-494。以前は全体のマネージャーを `Arc` で複製していた）
+            if let Some(store) = self.route.store.get() {
                 self.capture_aborted = true;
                 let size = self.captured_body.len();
                 // 保存（キーと応答の写し・ディスクへの offload）は箱に入れる。応答を中継する関数は保存を await するので、
                 // 箱に入れないとキャッシュの無いルートの要求のフューチャの状態にも保存の分の大きさが載る（F-257。
                 // HTTP/2 の要求のフューチャが 320 バイト大きくなった）
-                let stored = Box::pin(cache_manager.store_async(
+                let stored = Box::pin(store.store_async(
                     &self.route,
                     self.key.clone(),
                     self.status_code,
