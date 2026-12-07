@@ -345,25 +345,6 @@ impl CachePolicy {
         }
     }
 
-    /// リクエストがキャッシュをバイパスすべきかチェック
-    ///
-    /// Pragma: no-cache や Cache-Control: no-cache をチェック
-    pub fn request_bypasses_cache(request_headers: &[(Box<[u8]>, Box<[u8]>)]) -> bool {
-        for (name, value) in request_headers {
-            if name.eq_ignore_ascii_case(b"cache-control") {
-                let cc = CacheControl::parse(value);
-                if cc.no_cache || cc.no_store {
-                    return true;
-                }
-            } else if name.eq_ignore_ascii_case(b"pragma")
-                && value.eq_ignore_ascii_case(b"no-cache")
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     /// If-None-Match ヘッダーを取得
     ///
     /// F-168: 呼び出し元（proxy.rs）のリクエストヘッダーが `Bytes`（accumulated からの
@@ -398,26 +379,6 @@ impl CachePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 要求の `Cache-Control: no-cache`・`no-store`・`Pragma: no-cache`（以前はマネージャーの `is_request_cacheable` の
-    /// 試験で確かめていた。B-494 でマネージャーがルートの設定を持たなくなったのでここへ移した）
-    #[test]
-    fn test_request_bypasses_cache() {
-        let h = |n: &str, v: &str| (Box::from(n.as_bytes()), Box::from(v.as_bytes()));
-        assert!(!CachePolicy::request_bypasses_cache(&[]));
-        assert!(!CachePolicy::request_bypasses_cache(&[h("accept", "*/*")]));
-        assert!(CachePolicy::request_bypasses_cache(&[h(
-            "Cache-Control",
-            "no-cache"
-        )]));
-        assert!(CachePolicy::request_bypasses_cache(&[h(
-            "cache-control",
-            "max-age=0, no-store"
-        )]));
-        assert!(CachePolicy::request_bypasses_cache(&[h(
-            "Pragma", "no-cache"
-        )]));
-    }
 
     #[test]
     fn test_parse_cache_control_basic() {

@@ -387,7 +387,7 @@ pub fn spawn_background_revalidation<'h, I>(
                 .await
                 .is_some()
             {
-                info!(
+                debug!(
                     "Background revalidation: cache updated for {:?}",
                     cache_key.path()
                 );

@@ -484,3 +484,62 @@ fn b494_disk_path_is_warned_and_responses_stay_in_memory() {
     // ディスクのキャッシュは作らない（ディレクトリも作らない）
     assert!(!disk.exists(), "{}", disk.display());
 }
+
+/// `bypass_patterns` は設定ロードで 1 回だけ組み立てる（B-573）。除外に当たるパスは保存せず（上流へ毎回行く）、
+/// 当たらないパスは保存する。組み立てられないパターンは `veil -t` が誤りとして報告し、終了コードが 0 でない
+#[test]
+fn b573_bypass_patterns_are_compiled_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (up, upstream) = spawn_sized_upstream();
+    let ports = Ports::alloc();
+    let config = format!(
+        "{}{}",
+        listeners_toml(ports, &cert, &key),
+        cache_route("/x/*", up, "bypass_patterns = [\"/x/skip/*\"]"),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    for proto in all_protos() {
+        // 除外に当たるパスは何度でも外れる（クエリを足しても同じ）
+        for p in ["/x/skip/a", "/x/skip/a?q=1"] {
+            assert!(!get_hit(proto, ports, p, &veil), "{proto:?} {p}");
+            assert!(!get_hit(proto, ports, p, &veil), "{proto:?} {p}");
+        }
+    }
+    assert!(upstream.count("/skip/a") >= 2 * all_protos().len());
+    // 当たらないパスは 1 回目だけ上流へ行く
+    assert!(!get_hit(Proto::H1, ports, "/x/keep", &veil));
+    for proto in all_protos() {
+        assert!(
+            get_hit(proto, ports, "/x/keep", &veil),
+            "{proto:?}\n{}",
+            veil.log()
+        );
+    }
+    assert_eq!(upstream.count("/keep"), 1);
+
+    // 組み立てられないパターン
+    let bad = format!(
+        "{}{}",
+        listeners_toml(ports, &cert, &key),
+        cache_route("/x/*", up, "bypass_patterns = [\"[z\"]"),
+    );
+    let cfg_path = dir.path().join("bad.toml");
+    std::fs::write(&cfg_path, &bad).unwrap();
+    let out = std::process::Command::new(veil_bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(out.status.code(), Some(0), "veil -t:\n{all}");
+    assert!(
+        all.contains("route[0]") && all.contains("bypass_patterns") && all.contains("\"[z\""),
+        "veil -t:\n{all}"
+    );
+}

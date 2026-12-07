@@ -841,6 +841,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
         "Random number generator ready ({} ms)",
         rng_warm_up.as_millis()
     );
+    // B-575: キャッシュのキーのハッシュのシードも、ワーカーを起こす前にここで決める
+    #[cfg(feature = "cache")]
+    crate::cache::init_key_seed();
 
     // ====================
     // INET のリスナーの bind（B-507）

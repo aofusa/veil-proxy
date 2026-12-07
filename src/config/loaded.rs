@@ -1996,7 +1996,9 @@ pub(super) fn build_backend(
                 // 上流の mTLS（F-217）。同じ設定は作り直さない（設定のロード時にだけ作る）
                 group = group.with_tls_client(crate::upstream_tls::intern(t, ktls)?);
             }
-            // プロキシのキャッシュのストア（同じ `max_memory_size` のルートで共有。B-494）
+            // 除外パターンの組み立て（組み立てられなければ設定の誤り。B-573）とプロキシのキャッシュのストア
+            // （同じ `max_memory_size` のルートで共有。B-494）
+            cache.resolve_bypass()?;
             cache.resolve_store();
             Ok(Backend::Proxy(
                 Arc::new(group),
@@ -2023,7 +2025,9 @@ pub(super) fn build_backend(
                 group.clone()
             };
 
-            // プロキシのキャッシュのストア（同じ `max_memory_size` のルートで共有。B-494）
+            // 除外パターンの組み立て（組み立てられなければ設定の誤り。B-573）とプロキシのキャッシュのストア
+            // （同じ `max_memory_size` のルートで共有。B-494）
+            cache.resolve_bypass()?;
             cache.resolve_store();
             Ok(Backend::Proxy(
                 group.clone(),
@@ -3037,5 +3041,43 @@ mod b522_file_root_tests {
         std::os::unix::fs::symlink("releases/2", &link).unwrap();
         let second = canonical_base(dir).expect("the root resolves");
         assert!(second.ends_with("releases/2"), "{second:?}");
+    }
+}
+
+#[cfg(all(test, feature = "cache"))]
+mod b573_bypass_patterns_tests {
+    use super::*;
+
+    fn route(patterns: &str, enabled: bool) -> Route {
+        toml::from_str(&format!(
+            "[conditions]\npath = \"/x/*\"\n[action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:1/\"\n\
+             [cache]\nenabled = {enabled}\nbypass_patterns = {patterns}\n"
+        ))
+        .unwrap()
+    }
+
+    /// B-573: 除外パターンは読み込みで組み立て、組み立てられないパターンはルートの名前の付いた設定の誤りにする
+    #[test]
+    fn bypass_patterns_are_resolved_or_rejected_at_load() {
+        let groups = HashMap::new();
+        let good = route("[\"/x/skip/*\"]", true);
+        let backend = build_backend(&good, &groups, false).unwrap();
+        let Backend::Proxy(_, _, _, _, cache, _) = backend else {
+            panic!("a Proxy route builds a Proxy backend");
+        };
+        assert!(cache.should_bypass("/x/skip/a?q=1"));
+        assert!(!cache.should_bypass("/x/keep"));
+
+        let bad = route("[\"/ok\", \"[z\"]", true);
+        let e = build_backend(&bad, &groups, false).unwrap_err();
+        let msg = route_error(3, &bad, e).to_string();
+        assert!(
+            msg.starts_with("route[3] (path \"/x/*\")")
+                && msg.contains("bypass_patterns")
+                && msg.contains("\"[z\""),
+            "{msg}"
+        );
+        // キャッシュを使わないルートは、除外パターンを見ない（要求の経路が呼ばない）
+        assert!(build_backend(&route("[\"[z\"]", false), &groups, false).is_ok());
     }
 }

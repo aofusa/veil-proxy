@@ -82,7 +82,7 @@ mod static_file;
 // 常時公開 (DashMap 不要)
 pub use config::{CacheConfig, CacheStoreRef, STALE_IF_ERROR_SECS, STALE_WHILE_REVALIDATE_SECS};
 pub use entry::{CacheEntry, CacheStorage};
-pub use key::CacheKey;
+pub use key::{init_key_seed, CacheKey};
 pub use policy::{CacheControl, CachePolicy, VaryResult};
 
 /// ディレクトリルート File バックエンドの封じ込め検査（F-145）。

@@ -1,7 +1,32 @@
 //! キャッシュキー
 
 use std::hash::{Hash, Hasher};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+/// キャッシュのキーのハッシュのシード（プロセスごとの乱数。B-575）。
+///
+/// 固定シードだと、犠牲者のキー（ホスト・パス・クエリ）を知る者が、同じ 64 ビットのハッシュになる別の URL を手元で
+/// 作れる。索引はハッシュごとに 1 件しか持たず、その URL を要求するたびに犠牲者のエントリが押し出されて、
+/// 人気のエントリをキャッシュから外し続けられる（応答は取り違えない。`get` がキーを比べる）。
+/// 保存と引き当ては同じプロセスの同じシードを使うので、スレッドや要求で値は変わらない。プロセスをまたぐと変わる
+/// （キャッシュはメモリだけ。ディスクの層を使うとき〈F-355〉は、ファイル名をこのハッシュにせず、永続する別のキーか
+/// 保存するシードから導く）。ルートの名前空間（`route_ns`）は設定から決まる値で、このシードに依らない
+#[inline]
+fn key_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        // `RandomState` の鍵は OS の乱数から作られる（`routing` のキャッシュのキーと同じ作り方）
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(0x6b65_795f_7365_6564);
+        h.finish()
+    })
+}
+
+/// キーのハッシュのシードを起動のスレッドで決める（ワーカーを起こす前に呼ぶ。最初の要求で決めない）
+pub fn init_key_seed() {
+    let _ = key_seed();
+}
 
 /// キャッシュ可能なHTTPメソッド
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,7 +79,7 @@ pub struct CacheKey {
 impl CacheKey {
     /// 新しいキャッシュキーを作成
     pub fn new(method: CacheableMethod, host: &str, path: &str, vary_key: Option<&str>) -> Self {
-        let hash = Self::compute_hash(method, host, path, vary_key);
+        let hash = Self::compute_hash(method, host, path, vary_key, key_seed());
 
         Self {
             method,
@@ -135,6 +160,7 @@ impl CacheKey {
         host: &str,
         path: &str,
         vary_key: Option<&str>,
+        seed: u64,
     ) -> u64 {
         let mut data = Vec::with_capacity(host.len() + path.len() + 32);
 
@@ -155,7 +181,7 @@ impl CacheKey {
             data.extend_from_slice(vary.as_bytes());
         }
 
-        xxh3_64(&data)
+        xxh3_64_with_seed(&data, seed)
     }
 
     /// メソッドを取得
@@ -297,6 +323,27 @@ mod tests {
         let key2 = CacheKey::new(CacheableMethod::Get, "example.com", "/api/users", None);
 
         assert_eq!(key1.hash_value(), key2.hash_value());
+    }
+
+    // B-575: シードが違えば（= プロセスが違えば）同じキーでもハッシュが違う。同じシードなら同じ
+    #[test]
+    fn hash_depends_on_the_seed() {
+        let h = |seed| {
+            CacheKey::compute_hash(
+                CacheableMethod::Get,
+                "example.com",
+                "/api/users",
+                None,
+                seed,
+            )
+        };
+        assert_eq!(h(1), h(1));
+        assert_ne!(h(1), h(2));
+        // キーが作るハッシュはプロセスのシードで計算したもの
+        let key = CacheKey::new(CacheableMethod::Get, "example.com", "/api/users", None);
+        assert_eq!(key.hash_value(), h(key_seed()));
+        init_key_seed();
+        assert_eq!(key.hash_value(), h(key_seed()));
     }
 
     #[test]

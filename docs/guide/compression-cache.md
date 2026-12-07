@@ -214,7 +214,7 @@ url = "http://localhost:8080"
 | `default_ttl_secs` | Default TTL when Cache-Control is absent | 300 |
 | `methods` | HTTP methods to cache | ["GET", "HEAD"] |
 | `cacheable_statuses` | Status codes to cache | [200, 301, 302, 304] |
-| `bypass_patterns` | Glob patterns to skip caching, matched against the path (the query string is ignored) | [] |
+| `bypass_patterns` | Glob patterns to skip caching, matched against the path (the query string is ignored). A pattern that is not a valid glob (for example `[z`) is a configuration error: `veil -t`, start-up and reload reject it | [] |
 | `respect_vary` | Honor Vary header for cache separation | true |
 | `enable_etag` | Enable ETag/If-None-Match validation | true |
 | `stale_while_revalidate` | Serve stale while updating in background | false |
@@ -305,6 +305,9 @@ Cache keys are generated from:
 - A request that carries a `key_headers` header more than once, or with a value that is not UTF-8, neither reads nor
   fills the cache (the key could not cover what the upstream receives)
 - A request whose `Host` (`:authority` on HTTP/2 and HTTP/3) is not UTF-8 neither reads nor fills the cache
+- Request `Cache-Control` and `Pragma` headers (`no-cache`, `no-store`, `max-age=0`) are ignored when looking up the cache:
+  a client cannot force a fetch from the upstream (RFC 9111 §5.2.1 lets a shared cache choose this). To keep a path out
+  of the cache use `bypass_patterns`; to drop stored entries use the admin API purge
 - Responses carrying `Set-Cookie` are never stored
 - Requests carrying `Authorization` neither read nor fill the cache (RFC 9111 §3.5), unless `key_headers` contains
   `Authorization`, which makes the cache per user. On a route whose `[route.jwt]` reads the token from another

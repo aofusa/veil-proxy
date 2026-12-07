@@ -160,6 +160,13 @@ pub struct CacheConfig {
     /// 上限を分け合う。要求の経路はルートの `Arc<CacheConfig>` から借りるだけで、ストアの `Arc` を複製しない
     #[serde(skip)]
     pub store: CacheStoreRef,
+
+    /// `bypass_patterns` を設定ロード時に 1 回だけ組み立てた glob（`build_backend` が [`CacheConfig::resolve_bypass`] で
+    /// 決める）。B-573: 以前は要求ごとに全パターンを組み立て直していた（解析とアロケーション）うえ、組み立てられない
+    /// パターンを黙って無視していた
+    #[cfg(feature = "cache")]
+    #[serde(skip)]
+    pub(super) bypass_globs: Vec<glob::Pattern>,
 }
 
 /// ルートのキャッシュのストアへの参照（[`CacheConfig::store`]）。
@@ -217,6 +224,8 @@ impl Default for CacheConfig {
             route_ns: 0,
             credential_header: None,
             store: CacheStoreRef::default(),
+            #[cfg(feature = "cache")]
+            bypass_globs: Vec::new(),
         }
     }
 }
@@ -227,6 +236,26 @@ pub const STALE_WHILE_REVALIDATE_SECS: u64 = 60;
 pub const STALE_IF_ERROR_SECS: u64 = 3600;
 
 impl CacheConfig {
+    /// `bypass_patterns` を組み立てる（設定ロードの `build_backend` から、キャッシュを有効にした Proxy のルートで
+    /// `resolve_store` の前に呼ぶ。キャッシュを使わないルートは見ない）。組み立てられないパターンは設定の誤りにする（B-573。誤りのルートの名前は
+    /// 呼び出し側が付ける）
+    pub(crate) fn resolve_bypass(&mut self) -> std::io::Result<()> {
+        #[cfg(feature = "cache")]
+        if self.enabled {
+            let mut globs = Vec::with_capacity(self.bypass_patterns.len());
+            for pattern in &self.bypass_patterns {
+                globs.push(glob::Pattern::new(pattern).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid cache bypass_patterns entry {pattern:?}: {e}"),
+                    )
+                })?);
+            }
+            self.bypass_globs = globs;
+        }
+        Ok(())
+    }
+
     /// このルートのストアを決める（設定ロードの `build_backend` から、キャッシュを有効にした Proxy のルートで呼ぶ）。
     /// 同じ上限のストアが動いていればそれを使う（リロードで変えなかったルートのエントリを残す）。ディスクの層は
     /// 付けない（`disk_path` 等はまだ使わない。F-355）
@@ -298,12 +327,14 @@ impl CacheConfig {
             // クエリの前のパスに当てる。以前は要求の対象全体に当てていて、`/x?` は `/x` を除外するパターンに
             // 一致しないのに `/x` と同じキーで保存・応答された
             let path = _path.find('?').map_or(_path, |q| &_path[..q]);
-            for pattern in &self.bypass_patterns {
-                if let Ok(glob) = glob::Pattern::new(pattern) {
-                    if glob.matches(path) {
-                        return true;
-                    }
-                }
+            // 組み立て済みのパターンだけを見る（要求ごとの組み立ては無い。B-573）。組み立て忘れは試験で捕まえる
+            debug_assert_eq!(
+                self.bypass_globs.len(),
+                self.bypass_patterns.len(),
+                "bypass_patterns were not resolved"
+            );
+            if self.bypass_globs.iter().any(|g| g.matches(path)) {
+                return true;
             }
         }
         false
@@ -365,6 +396,45 @@ mod tests {
         assert!(bypass(&c, &[h("authorization", "Bearer a")]));
     }
 
+    /// 試験用: `bypass_patterns` を設定ロードと同じに組み立てた設定
+    #[cfg(feature = "cache")]
+    fn with_bypass(patterns: &[&str]) -> CacheConfig {
+        let mut config = CacheConfig {
+            enabled: true,
+            bypass_patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        config.resolve_bypass().unwrap();
+        config
+    }
+
+    // B-573: 組み立てられないパターンは設定の誤りで、組み立て済みの設定は何も組み立て直さずに照合する
+    #[test]
+    #[cfg(feature = "cache")]
+    fn invalid_bypass_pattern_is_a_load_error() {
+        let mut config = CacheConfig {
+            enabled: true,
+            bypass_patterns: vec!["/ok/*".to_string(), "[z".to_string()],
+            ..Default::default()
+        };
+        let e = config.resolve_bypass().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let msg = e.to_string();
+        assert!(
+            msg.contains("bypass_patterns")
+                && msg.contains("\"[z\"")
+                && msg.contains("Pattern syntax error"),
+            "{msg}"
+        );
+        // 空・複数・クエリ付きも同じ照合
+        let config = with_bypass(&[]);
+        assert!(!config.should_bypass("/anything"));
+        let config = with_bypass(&["/a/*", "/b"]);
+        assert!(config.should_bypass("/a/x?q=1"));
+        assert!(config.should_bypass("/b?"));
+        assert!(!config.should_bypass("/c"));
+    }
+
     #[test]
     fn test_default_config() {
         let config = CacheConfig::default();
@@ -380,10 +450,7 @@ mod tests {
     #[test]
     #[cfg(feature = "cache")]
     fn test_bypass_patterns() {
-        let config = CacheConfig {
-            bypass_patterns: vec!["/api/user/*".to_string(), "/api/session".to_string()],
-            ..Default::default()
-        };
+        let config = with_bypass(&["/api/user/*", "/api/session"]);
 
         assert!(config.should_bypass("/api/user/123"));
         assert!(config.should_bypass("/api/user/profile"));

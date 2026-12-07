@@ -50,6 +50,9 @@ pub fn run(workers: usize) {
         "Random number generator ready ({} ms)",
         rng_warm_up.as_millis()
     );
+    // B-575: キャッシュのキーのハッシュのシードも、ワーカーを起こす前にここで決める
+    #[cfg(feature = "cache")]
+    crate::cache::init_key_seed();
     // io_uring のビルドで io_uring が使えない（コンテナの seccomp が RuntimeDefault 等。Linkerd の注入は
     // これを付ける）なら、ワーカーごとに panic する前に理由を出して終わる
     #[cfg(veil_rt_uring)]

@@ -2502,6 +2502,7 @@ watch = false
 #   cacheable_statuses = [200, 301, 302, 304]
 #   
 #   # キャッシュ除外パスパターン（globパターン。パスに当て、クエリは見ない）
+#   # glob として組み立てられないパターン（"[z" 等）は設定の誤り（`veil -t`・起動・リロードが拒む）
 #   bypass_patterns = ["/cached-api/user/*", "/cached-api/session"]
 #   
 #   # Varyヘッダーを尊重するか
