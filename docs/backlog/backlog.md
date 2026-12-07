@@ -950,6 +950,7 @@
 | B-553 | P3 | 未着手（2026-12-06、B-550 の修正の調べで見つけた。コードを読んだだけ） | [bugs/B-553-h3-cached-traffic-route-reload-skips-security.md](bugs/B-553-h3-cached-traffic-route-reload-skips-security.md) | HTTP/3 でトラフィック制御とキャッシュのあるルートの要求は、`classify` が検査してキャッシュを引いた後、タスクが経路を解決し直す（`Owned` のルートは渡さない）のに検査を省く。HEADERS と本文の終わりの間のリロードで別のルートを選ぶと、そのルートの `[route.security]` を通らない（F-257 から、v0.11.0 には無い）。`classify` のルートをタスクへ渡す |
 | B-560 | P3 | 未着手（2026-12-06。B-517 の作業中に試して確かめた。Linux・io_uring） | [bugs/B-560-library-failed-start-leaves-workers-running.md](bugs/B-560-library-failed-start-leaves-workers-running.md) | ライブラリで、`[[listener]]` の後ろの UDS の bind の失敗で起動が止まると、`App::run` は `Err` を返すが、先に起動したリスナーのワーカー（と起動の前半の背景のスレッド）は動き続け、`Err` の後も要求に応える（バイナリは終了コード 1 で終わるので影響なし）。UDS もワーカーの起動の前に全部 bind する |
 | B-561 | P3 | 修正済み（2026-12-06、fix/v0120-startup-config。B-517 の作業で C の E2E の警告から見つけた。v0.11.0 には無い） | [bugs/B-561-veil-h-wcomment-error.md](bugs/B-561-veil-h-wcomment-error.md) | `veil.h` のコメントの `application/*+json` を gcc・clang が `-Wcomment`（`-Wall`）で警告し、`-Werror` の C のプログラムは `#include "veil.h"` だけでビルドに失敗する。コメントで `/*` を書かず、ヘッダの検査を `-Werror` にする |
+| B-571 | P3 | 修正済み（2026-12-07、fix/v0120-b571-macos-burst。GitHub の macOS のランナーで自己完結型 E2E を回して見つけた） | [bugs/B-571-accept-burst-test-exceeds-listen-backlog-on-macos-bsd.md](bugs/B-571-accept-burst-test-exceeds-listen-backlog-on-macos-bsd.md) | 受理の回帰試験 `b497_burst_of_connections_is_accepted_while_busy` が 300 本を一度に張り、macOS・BSD の受理待ちの列の上限（既定 128）からあふれた SYN の送り直し（約 1 秒）を veil の受理の遅れとして数えて落ちる。Linux・Windows 以外は 100 本にする |
 
 ---
 

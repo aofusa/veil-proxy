@@ -22,8 +22,15 @@ const REQ: &[u8] = b"GET /fixed HTTP/1.1\r\nHost: t\r\n\r\n";
 const BUSY_THREADS: usize = 3;
 const BUSY_CONNS: usize = 16;
 const BUSY_PIPELINE: usize = 16;
-/// 一度に張る接続の数
-const BURST: usize = 300;
+/// 一度に張る接続の数。受理待ちの列に全部が入る数にする（列からあふれた分はカーネルが SYN を捨て、クライアントが
+/// 約 1 秒後に送り直すので、veil の受理の遅れと区別できなくなる）。macOS・BSD は列の長さの上限が既定で 128
+/// （`kern.ipc.somaxconn`・`kern.ipc.soacceptqueue`・`kern.somaxconn`）なので、それより少なくする。1 周回に 1 件ずつの
+/// 受理なら 100 周回かかり、上限（40 周回）を超えるので、少なくしても退行は捉えられる（B-571）
+const BURST: usize = if cfg!(any(target_os = "linux", windows)) {
+    300
+} else {
+    100
+};
 /// 全部の最初の応答が届くまでの上限（忙しい負荷の 1 往復〈ワーカーの 1〜2 周回〉の何倍か）。1 周回に 1 件ずつ
 /// 受理すると約 `BURST` 周回（往復の 100 倍を超える）、32 件ずつなら 10 周回ほどで終わる。機械の速さ・ビルドの
 /// 種類によらないように往復の時間を測って決める
