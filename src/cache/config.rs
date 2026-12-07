@@ -155,7 +155,7 @@ pub struct CacheConfig {
     #[serde(skip)]
     pub credential_header: Option<Box<str>>,
 
-    /// このルートが応答を保存するストア（設定ロード時に `build_backend` が [`CacheConfig::resolve_store`] で決める。
+    /// このルートが応答を保存するストア（設定ロード時に `build_backend` が `CacheConfig::resolve_store` で決める。
     /// キャッシュを有効にした Proxy のルートだけが持つ）。B-494: 同じ `max_memory_size` のルートは 1 つのストアと
     /// 上限を分け合う。要求の経路はルートの `Arc<CacheConfig>` から借りるだけで、ストアの `Arc` を複製しない
     #[serde(skip)]
