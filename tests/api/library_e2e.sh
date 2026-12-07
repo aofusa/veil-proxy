@@ -745,6 +745,48 @@ run_python() {
   else
     bad "hold a port for the port-in-use check"
   fi
+  # B-560: 後ろのリスナー（無いディレクトリの UDS）の bind で起動が止まったら、RuntimeError の後に先の TCP のポートは閉じている
+  # （以前は先のリスナーのワーカーが動き続け、例外を捕まえたスクリプトの中で要求に答えた）。Windows は UDS のリスナーが無い
+  if [ "$OS" != Windows ]; then
+    local p; p="$(free_port)"
+    "$PY" -I -c '
+import socket, sys, time
+import veil
+
+@veil.get("/ping", offload=False)
+def ping():
+    return "pong"
+
+port = int(sys.argv[1])
+try:
+    veil.run(listeners=[veil.Listener("127.0.0.1:%d" % port), veil.Listener("unix:" + sys.argv[2])], threads=1)
+    print("returned normally")
+    sys.exit(0)
+except RuntimeError as e:
+    print("RuntimeError:", e)
+deadline = time.time() + 5
+while True:
+    s = socket.socket()
+    try:
+        s.connect(("127.0.0.1", port))
+        state = "open"
+    except ConnectionRefusedError:
+        print("port after the error: refused")
+        break
+    finally:
+        s.close()
+    if time.time() > deadline:
+        print("port after the error:", state)
+        break
+    time.sleep(0.1)
+' "$p" "$TMPD/missing-b560/x.sock" > "$TMPD/py-uds-fail.log" 2>&1
+    if grep -q "RuntimeError: the server failed to start" "$TMPD/py-uds-fail.log" &&
+       grep -q "port after the error: refused" "$TMPD/py-uds-fail.log"; then
+      ok "Python failed start (TCP + missing UDS): RuntimeError, then the TCP port is closed"
+    else
+      bad "Python failed start (TCP + missing UDS): $(grep -E "RuntimeError|returned|port after" "$TMPD/py-uds-fail.log" | tr '\n' ' ')"
+    fi
+  fi
   run_python_f210 "$PY"
   run_python_ws "$PY"
   run_python_kit "$PY"

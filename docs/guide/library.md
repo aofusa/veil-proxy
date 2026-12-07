@@ -149,9 +149,12 @@ routes are registered).
 `on_setup` function returns `Err` with the reason before any listener opens. A failure while the server starts
 (a port that is already in use, a certificate that cannot be loaded, a sandbox or privilege drop that fails)
 returns `Err` as soon as the start stops, with the message `the server failed to start; ...`; the reason is
-written to standard error or to the error log (`[logging] error_file_path`). A `main` that returns the result, as
+written to standard error or to the error log (`[logging] error_file_path`). Nothing of that server keeps running
+after the error: the ports it opened are closed, the Unix socket files it created are removed, no worker thread
+runs, and the background threads it started stop as they do after a shutdown. A `main` that returns the result, as
 above, then exits with status 1. The [C API](#c-api) returns `VEIL_ERR_RUNTIME` and [Python](#python) raises
-`RuntimeError` in the same cases.
+`RuntimeError` in the same cases. A process runs one server, once: calling `run` again after a failed start
+returns an error too (see [Limitations](#limitations)).
 
 ## Configuration in library mode
 
@@ -1538,8 +1541,9 @@ requirements) and its unit tests is in [Testing](testing.md#feature-specific-end
 
 ## Limitations
 
-- `serve` / `run` can be called **once per process** (configuration hooks and shared state are process-wide); a
-  second call returns an error.
+- A process runs **one server, once**: `serve` / `run` can be called once per process (configuration hooks and
+  shared state are process-wide). A second call returns an error, both after the server stopped and after it
+  failed while starting; to start again, start a new process.
 - gRPC client: `veil-build`'s generated clients and `Channel` use HTTP/2 only (no gRPC-Web, no HTTP/3); tonic on
   `veil::tokio` remains an option.
 - `veil::api::client` reads bodies whole (no streaming response bodies yet) and does not follow redirects or keep

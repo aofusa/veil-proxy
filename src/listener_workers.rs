@@ -247,29 +247,62 @@ pub(crate) fn pin_to_core(label: &str, thread_id: usize, core: Option<core_affin
     }
 }
 
-/// TCP のリスナー 1 個（TLS か平文）の `workers` 本のワーカーを起動する。
+/// 待ち受けを用意し終えた TCP のリスナー 1 個（TLS か平文）。[`prepare_tcp_listener`] が作り、
+/// [`spawn_tcp_listener`] がワーカーへ配る（B-560）。落とすと待ち受けを閉じる（UDS のソケットファイルは消さない。
+/// 消すのは、パス〈[`PreparedListener::unix_socket_path`]〉を控えた起動の側）。
+pub(crate) struct PreparedListener {
+    source: WorkerListenerSource,
+}
+
+impl PreparedListener {
+    /// UDS なら、bind したソケットファイルのパス（停止・起動の失敗のときに消す。F-164）
+    #[cfg(unix)]
+    pub(crate) fn unix_socket_path(&self) -> Option<&std::path::Path> {
+        self.source.unix_socket_path()
+    }
+}
+
+/// TCP のリスナー 1 個（TLS か平文）の待ち受けを、ワーカーを起動する前に用意する（B-560）。
+///
+/// `bound` は [`bind_tcp_workers`] が作った bind 済みのソケット（UDS では空）。TCP はそれを受け取るだけで、UDS は
+/// ここで `server::bind_unix_listener` で 1 度だけ bind する（F-164。AF_UNIX には SO_REUSEPORT が無い）。ソケットの
+/// ファイルの持ち主を降格後の利用者にするため、特権の降格の後に呼ぶ（B-507）。
+///
+/// 起動のスレッドは全リスナーをこれで用意してから最初のワーカーを起動する（[`spawn_tcp_listener`] は失敗しない）。
+/// 以前は [`spawn_tcp_listener`] の中でリスナーごとに UDS を bind していたので、後ろのリスナーの bind に失敗すると、
+/// 前のリスナーのワーカーが動いたまま起動が止まった（ライブラリでは `Err` の後も要求に答えた）。
+pub(crate) fn prepare_tcp_listener(
+    spec: &ListenerSpec,
+    workers: usize,
+    bound: Vec<TcpListener>,
+) -> std::io::Result<PreparedListener> {
+    // 平文のリスナーは http2 feature が要る（設定の検証で止めている。UDS を bind する前に断る）
+    #[cfg(not(feature = "http2"))]
+    if !spec.tls {
+        return Err(std::io::Error::other(
+            "plaintext listeners need a build with the http2 feature",
+        ));
+    }
+    let source =
+        WorkerListenerSource::prepare(&spec.addr, &spec.unix_socket_permissions, bound, workers)?;
+    Ok(PreparedListener { source })
+}
+
+/// TCP のリスナー 1 個（TLS か平文）の `workers` 本のワーカーを、[`prepare_tcp_listener`] で用意した待ち受けで起動する。
+/// 失敗しない（起動を止め得る準備は全部 [`prepare_tcp_listener`] で済ませてある。B-560）。
 ///
 /// `id` はリスナーの id（`RuntimeConfig::cleartext` の添字）。`acceptor` は TLS のリスナーのとき
-/// （そのリスナーの ALPN のプロファイルのもの）。`bound` は [`bind_tcp_workers`] が作った bind 済みのソケット
-/// （UDS では空）。UDS を bind したらそのパスを返す（終了時に消す）。
+/// （そのリスナーの ALPN のプロファイルのもの）。
 pub(crate) fn spawn_tcp_listener(
     id: usize,
     spec: &ListenerSpec,
     workers: usize,
-    bound: Vec<TcpListener>,
+    prepared: PreparedListener,
     acceptor: Option<TlsAcceptor>,
     env: &WorkerEnv,
     handles: &mut Vec<thread::JoinHandle<()>>,
-) -> std::io::Result<Option<std::path::PathBuf>> {
-    // F-164: UDS の場合はワーカー spawn 前に 1 度だけ bind する
-    // （AF_UNIX には SO_REUSEPORT が無いため）。
-    let source =
-        WorkerListenerSource::prepare(&spec.addr, &spec.unix_socket_permissions, bound, workers)?;
-    #[cfg(unix)]
-    let unix_path = source.unix_socket_path().map(|p| p.to_path_buf());
-    #[cfg(not(unix))]
-    let unix_path = None;
-
+) {
+    let source = prepared.source;
     info!("{}", spec.describe(workers));
     let label: Arc<str> = Arc::from(spec.name.as_str());
     match acceptor {
@@ -297,17 +330,14 @@ pub(crate) fn spawn_tcp_listener(
                     serve_cleartext(stream, peer_addr, id)
                 },
             );
-            // 平文のリスナーは http2 feature が要る（設定の検証で止めている）
+            // 平文のリスナーは http2 feature が要る（`prepare_tcp_listener` が断るので、ここへは来ない）
             #[cfg(not(feature = "http2"))]
             {
                 let _ = (id, source);
-                return Err(std::io::Error::other(
-                    "plaintext listeners need a build with the http2 feature",
-                ));
+                unreachable!("plaintext listeners are refused before the workers start");
             }
         }
     }
-    Ok(unix_path)
 }
 
 /// `workers` 本のワーカーを起動する。`serve` は受理した 1 接続を処理する Future を作る

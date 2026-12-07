@@ -144,7 +144,9 @@ pub struct ServerOptions {
 /// Returns `true` when every listener and worker started and the server then stopped, and `false`
 /// when the start was aborted (for example the configuration could not be loaded, a port could not
 /// be bound, or the sandbox or the privilege drop failed). The reason for a failed start has been
-/// written to the log or to standard error by then.
+/// written to the log or to standard error by then. After `false`, nothing of that server runs: no
+/// worker has started, its listening sockets are closed, the Unix socket files it created are
+/// removed, and the background threads it started have been asked to stop as after a shutdown.
 // B-517: 起動を終えたかは呼び出しごとの戻り値で返す。以前はプロセスで 1 個の静的な値（一度立てたら下ろさない）で、
 // バイナリの run だけが見ており、ライブラリの App::run は起動に失敗しても成功を返していた。静的な値は持たないので、
 // 同じプロセスの次の呼び出しが前の呼び出しの値を見ることもない
@@ -235,6 +237,10 @@ pub fn run_server(opts: ServerOptions) -> bool {
             return false;
         }
     };
+
+    // B-560: ここから後の起動の途中で false を返すときは、それまでに起こした背景のスレッドを停止と同じ手順で止める
+    // （`StartupAbort`。最初のワーカーを起動する直前で外す）。ログのスレッドはプロセスで共有し、残す
+    let startup_abort = StartupAbort::arm();
 
     // B-44 第4段: RLIMIT_NOFILE の soft limit を hard limit まで引き上げる
     // （nginx の worker_rlimit_nofile 相当。F-116 多重化後の同時 fd 需要 ~1100 が
@@ -1277,7 +1283,60 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // veil 自身が bind した UDS のソケットファイル（グレースフルシャットダウン時に unlink する。F-164）
     #[cfg(unix)]
     let mut unix_socket_paths: Vec<std::path::PathBuf> = Vec::new();
-    for ((id, spec), bound) in loaded_config.listeners.iter().enumerate().zip(bound_tcp) {
+
+    // ====================
+    // UDS のリスナーの bind（B-560）
+    // ====================
+    //
+    // 全リスナーの待ち受けを、どのリスナーのワーカーも起動する前に用意する。TCP は上で bind 済み（B-507）で、UDS は
+    // ここで bind する（ソケットのファイルの持ち主を降格後の利用者にするため、降格・サンドボックスの後）。以前は
+    // リスナーごとにワーカーを起動する中で UDS を bind していたので、後ろのリスナーの bind に失敗すると、前の
+    // リスナーのワーカーを動かしたまま false を返していた（ライブラリでは Err の後も要求に答えた）。
+    // 1 本でも失敗したら、用意した分を閉じ、この起動で作ったソケットファイル（停止で消すのと同じもの）を消して止める。
+    // 失敗したパスは消さない（veil が作ったものではない。別のプロセスの物かもしれない）。
+    let mut prepared_listeners = Vec::with_capacity(loaded_config.listeners.len());
+    for (spec, bound) in loaded_config.listeners.iter().zip(bound_tcp) {
+        match crate::listener_workers::prepare_tcp_listener(
+            spec,
+            spec.worker_count(num_threads),
+            bound,
+        ) {
+            Ok(prepared) => {
+                #[cfg(unix)]
+                unix_socket_paths.extend(prepared.unix_socket_path().map(|p| p.to_path_buf()));
+                prepared_listeners.push(prepared);
+            }
+            Err(e) => {
+                error!(
+                    "Bind error on listener \"{}\" {}: {}",
+                    spec.name, spec.addr, e
+                );
+                // 停止と同じく、待ち受けを閉じてからソケットファイルを消す
+                drop(prepared_listeners);
+                #[cfg(unix)]
+                for path in &unix_socket_paths {
+                    crate::server::unlink_unix_socket(path);
+                }
+                return false;
+            }
+        }
+    }
+
+    // ====================
+    // ここから先は false を返さない（B-560）
+    // ====================
+    //
+    // 最初のワーカーを起動した後に起動を止めると、起動したワーカーが動いたまま残る（バイナリは終わるが、ライブラリの
+    // App::run は Err を返した後もプロセスが続く）。起動を止め得る準備（bind・降格・サンドボックス）は全部この前に
+    // 置き、ここから後で起きる失敗は、ワーカーの中のログか、プロセスの終了（FreeBSD の cap_enter 等の待ち）で扱う。
+    startup_abort.disarm();
+
+    for ((id, spec), prepared) in loaded_config
+        .listeners
+        .iter()
+        .enumerate()
+        .zip(prepared_listeners)
+    {
         let workers = spec.worker_count(num_threads);
         let listener_acceptor = spec.alpn_profile().map(|p| {
             let config = loaded_config.tls_profiles[p.index()]
@@ -1285,27 +1344,15 @@ pub fn run_server(opts: ServerOptions) -> bool {
                 .unwrap_or_else(|| loaded_config.tls_config.clone());
             acceptor.clone().with_profile(p, config)
         });
-        match crate::listener_workers::spawn_tcp_listener(
+        crate::listener_workers::spawn_tcp_listener(
             id,
             spec,
             workers,
-            bound,
+            prepared,
             listener_acceptor,
             &worker_env,
             &mut handles,
-        ) {
-            #[cfg(unix)]
-            Ok(path) => unix_socket_paths.extend(path),
-            #[cfg(not(unix))]
-            Ok(_) => {}
-            Err(e) => {
-                error!(
-                    "Bind error on listener \"{}\" {}: {}",
-                    spec.name, spec.addr, e
-                );
-                return false;
-            }
-        }
+        );
     }
     if !loaded_config.listeners.iter().any(|l| l.tls) {
         info!("No TLS listener: plaintext-only server");
@@ -1690,4 +1737,47 @@ pub fn run_server(opts: ServerOptions) -> bool {
 
     info!("Server shutdown complete");
     true
+}
+
+/// 起動の途中で `run_server` が false を返すときの後始末（B-560）。
+///
+/// ログを始めた直後に作り、最初のワーカーを起動する直前に [`StartupAbort::disarm`] で外す。外す前に落ちる
+/// （起動の途中で false を返す）と、停止の要求（`veil::shutdown()`・SIGTERM）と同じく停止の印を立て、それまでに起こした
+/// 背景のスレッド（リロード・証明書の監視・ヘルスチェック・キャッシュの掃除・Proxy-Wasm の tick と gRPC・VDS・ACME の
+/// 発行）を抜けさせる。停止の最後と同じく、アクセスログのライターと OpenTelemetry のエクスポータ（最後の送り出しは
+/// しない）も止め、まだ応答を始めていない ACME の HTTP-01 のリスナーを閉じる。バイナリはこの後すぐ終わるが、ライブラリ（`App::run` 等）は
+/// `Err` の後もホストのプロセスが続くので、起動に失敗したサーバが何も動かしていない状態にする。
+///
+/// 待ち受けのソケット（INET は降格の前に bind 済み・UDS はワーカーの前に bind する）は `run_server` の局所変数で、
+/// このガードより後に作るので、ガードより先に落ちて閉じる。
+struct StartupAbort {
+    armed: bool,
+}
+
+impl StartupAbort {
+    fn arm() -> Self {
+        Self { armed: true }
+    }
+
+    /// ここから先は false を返さない（起動の後始末は停止の経路が行う）
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupAbort {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // `veil::shutdown()` と同じ停止の要求（背景のスレッドはこの印を見て抜ける）
+        SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+        #[cfg(feature = "acme")]
+        crate::acme::close_unserved_challenges();
+        #[cfg(feature = "access-log")]
+        crate::access_log::shutdown_access_log_writer();
+        // OpenTelemetry は最後の送り出しをせずに止める（要求を受けていないので送る値が無い）
+        #[cfg(feature = "opentelemetry")]
+        crate::otel::abandon_global();
+    }
 }

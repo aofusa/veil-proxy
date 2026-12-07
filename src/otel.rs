@@ -77,6 +77,16 @@ impl OtelExporter {
             let _ = h.join();
         }
     }
+
+    /// 最後の送り出しをせずに止める（スレッドの join まで待つ）。送り口を閉じるだけで、ループは `Disconnected` で抜ける
+    /// （`Shutdown` を送ると最後の送り出しをする）
+    fn abandon(mut self) {
+        let handle = self.handle.take();
+        drop(self);
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Drop for OtelExporter {
@@ -138,6 +148,23 @@ pub fn shutdown_global() {
     };
     if let Some(exp) = exp {
         exp.shutdown();
+    }
+}
+
+/// グローバルエクスポータを、最後の送り出しをせずに止める（起動の途中で止まったとき。B-560）。
+///
+/// 要求を 1 件も受けていないので送る値に意味が無く、バイナリの起動の失敗に送り先への通信（届かない送り先では接続の
+/// 期限まで待つ）を足さない。ライブラリではホストのプロセスが続くので、スレッドは止める。
+pub fn abandon_global() {
+    let exp = {
+        let mut guard = match GLOBAL_EXPORTER.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.take()
+    };
+    if let Some(exp) = exp {
+        exp.abandon();
     }
 }
 
@@ -440,6 +467,32 @@ mod tests {
         assert!(
             got_request.load(Ordering::SeqCst),
             "exporter did not POST to collector"
+        );
+    }
+
+    // B-560: 起動の失敗で止めるとき（abandon）は、最後の送り出しをせずにスレッドが抜ける
+    #[test]
+    fn abandoned_exporter_stops_without_a_final_export() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = OtelConfig {
+            enabled: true,
+            endpoint: format!("http://{}:{}", addr.ip(), addr.port()),
+            service_name: "test".into(),
+            batch_interval_secs: 3600,
+        };
+        let exporter = start(cfg).unwrap();
+        let t0 = std::time::Instant::now();
+        exporter.abandon();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "the exporter thread took {:?} to stop",
+            t0.elapsed()
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "an abandoned exporter must not connect to the collector"
         );
     }
 }

@@ -89,6 +89,12 @@ pub fn bind(listen: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// [`bind`] したまま応答を始めていないリスナーを閉じる（起動が [`serve`] の前で止まったとき。B-560）。
+/// 応答を始めた後なら何もしない。
+pub fn close_unserved() {
+    drop(LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
 /// [`bind`] したリスナーで応答を始める（bind していなければ何もしない）。
 ///
 /// B-514: インターネットからの要求を読んで解析するスレッドなので、サンドボックス（Landlock・seccomp）を掛けた後に、

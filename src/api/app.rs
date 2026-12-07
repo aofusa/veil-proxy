@@ -691,7 +691,12 @@ impl App {
     /// setup function fails; the message gives the reason. When the server fails while it starts (for example a
     /// port is already in use, a certificate cannot be loaded, or the sandbox or the privilege drop fails), it
     /// returns soon after with an error that says the server failed to start; the reason has been written to
-    /// standard error or to the error log (`[logging] error_file_path`).
+    /// standard error or to the error log (`[logging] error_file_path`). Nothing of that server keeps running after
+    /// the error: its ports are closed, the Unix socket files it created are removed, no worker thread runs, and
+    /// the background threads it started stop as they do after a shutdown.
+    ///
+    /// A process runs one server, once: a second call returns an error, after a server that stopped and after a
+    /// failed start alike.
     pub fn run(self) -> Result<(), Error> {
         // 平文の HTTP/1.1 は sendfile(2)・splice(2) で送り、これらには MSG_NOSIGNAL を付けられない。相手が先に閉じたとき
         // SIGPIPE でプロセスが落ちないよう無視する（Rust の実行ファイルと Python は既に無視している。C のホストのため）

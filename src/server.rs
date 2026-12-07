@@ -491,8 +491,14 @@ pub fn spawn_cache_cleanup_thread() {
         info!("Cache cleanup thread started (interval=60s)");
 
         loop {
-            // 60秒ごとにクリーンアップを実行
-            cap_safe_sleep(Duration::from_secs(60));
+            // 60秒ごとにクリーンアップを実行。待ちは 500ms ずつに区切って停止の印を見る（ほかの背景のスレッドと同じ。
+            // 60 秒まとめて眠ると、停止・起動の失敗の後もライブラリのホストのプロセスに最大 60 秒残る。B-560）
+            for _ in 0..120 {
+                if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+                    break;
+                }
+                cap_safe_sleep(Duration::from_millis(500));
+            }
 
             // シャットダウン中は終了
             if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -1045,15 +1051,23 @@ pub fn bind_unix_listener(path: &std::path::Path, mode: u32) -> io::Result<Owned
 
     // Linux では作られたファイルは `mode` から umask が落としたビットを欠くので、chmod で `mode` ちょうどにする。
     // bind の後の AF_UNIX ソケット fd への fchmod(2) はパスのパーミッションに反映されないため、パス経由で行う。
+    // bind の後で失敗したら、この bind が作ったソケットファイルも消す（残すと、起動に失敗した後に veil の作った
+    // ファイルが残る。B-560）
     if unsafe { libc::chmod(c_path.as_ptr(), mode as libc::mode_t) } != 0 {
         let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
+        unsafe {
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+        }
         return Err(e);
     }
 
     if unsafe { libc::listen(fd, 1024) } != 0 {
         let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
+        unsafe {
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+        }
         return Err(e);
     }
 

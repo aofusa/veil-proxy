@@ -215,6 +215,12 @@ pub fn serve_challenges() {
     }
 }
 
+/// `bootstrap` が bind し、まだ応答を始めていない HTTP-01 のリスナーを閉じる（起動が `serve_challenges` の前で
+/// 止まったとき。ライブラリではプロセスが続くので、ポートを開けたままにしない。B-560）。
+pub fn close_unserved_challenges() {
+    challenge::close_unserved();
+}
+
 /// 発行・更新の専用スレッドを起動する（`bootstrap` が `Ok(true)` のときだけ呼ぶ）。
 pub fn spawn() {
     if STATE.get().is_none() {
