@@ -618,70 +618,124 @@ pub fn spawn_recording_upstream(
             let respond = respond.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 16384];
-                loop {
-                    // ヘッダ
-                    let end = loop {
-                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                        match s.read(&mut tmp) {
-                            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
-                            _ => return,
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-                    buf.drain(..end);
-                    let lower = head.to_ascii_lowercase();
-                    let chunked = lower.contains("transfer-encoding: chunked");
-                    let cl: usize = lower
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    // 本文
-                    let mut body = Vec::new();
-                    let complete = loop {
-                        if chunked {
-                            if let Some(decoded) = decode_chunked_complete(&buf) {
-                                body = decoded.0;
-                                buf.drain(..decoded.1);
-                                break true;
-                            }
-                        } else if buf.len() >= cl {
-                            body = buf.drain(..cl).collect();
-                            break true;
-                        }
-                        match s.read(&mut tmp) {
-                            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
-                            _ => break false,
-                        }
-                    };
-                    let done = UpstreamSeen {
-                        head: head.clone(),
-                        body,
-                        complete,
-                    };
-                    seen.lock().unwrap().push(done);
-                    if !complete {
-                        return;
-                    }
-                    let (status, extra, rbody) = respond(&head);
-                    let mut resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}\r\n",
-                        rbody.len()
-                    )
-                    .into_bytes();
-                    resp.extend_from_slice(&rbody);
-                    if s.write_all(&resp).is_err() {
-                        return;
-                    }
-                }
+                serve_recorded(&mut s, &seen, &*respond);
             });
         }
     });
     (port, seen)
+}
+
+/// [`spawn_recording_upstream`] の TLS の上流（自己署名の証明書。ALPN は無し＝HTTP/1.1）。3 つ目の戻り値は証明書の
+/// PEM のパス（veil の Proxy のルートの `tls_ca` に渡す）
+pub fn spawn_recording_tls_upstream(
+    dir: &Path,
+    respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>, PathBuf) {
+    let _ = veil::tls_provider::provider::default_provider().install_default();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let ca = dir.join("upstream-ca.pem");
+    std::fs::write(&ca, cert.pem()).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        signing_key.serialize_der(),
+    ));
+    let config = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap(),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let respond = Arc::new(respond);
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let seen = seen2.clone();
+            let respond = respond.clone();
+            let config = config.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let Ok(conn) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(conn, s);
+                serve_recorded(&mut tls, &seen, &*respond);
+            });
+        }
+    });
+    (port, seen, ca)
+}
+
+/// 1 つの接続で要求を読んで記録し、本文の終わりまで届いた要求に `respond` の応答を返す（途中で切れたら記録して終える）
+fn serve_recorded<S: Read + Write>(
+    s: &mut S,
+    seen: &std::sync::Mutex<Vec<UpstreamSeen>>,
+    respond: &(dyn Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync),
+) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 16384];
+    loop {
+        // ヘッダ
+        let end = loop {
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            match s.read(&mut tmp) {
+                Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                _ => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        buf.drain(..end);
+        let lower = head.to_ascii_lowercase();
+        let chunked = lower.contains("transfer-encoding: chunked");
+        let cl: usize = lower
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        // 本文
+        let mut body = Vec::new();
+        let complete = loop {
+            if chunked {
+                if let Some(decoded) = decode_chunked_complete(&buf) {
+                    body = decoded.0;
+                    buf.drain(..decoded.1);
+                    break true;
+                }
+            } else if buf.len() >= cl {
+                body = buf.drain(..cl).collect();
+                break true;
+            }
+            match s.read(&mut tmp) {
+                Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                _ => break false,
+            }
+        };
+        let done = UpstreamSeen {
+            head: head.clone(),
+            body,
+            complete,
+        };
+        seen.lock().unwrap().push(done);
+        if !complete {
+            return;
+        }
+        let (status, extra, rbody) = respond(&head);
+        let mut resp = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}\r\n",
+            rbody.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&rbody);
+        if s.write_all(&resp).is_err() || s.flush().is_err() {
+            return;
+        }
+    }
 }
 
 /// chunked の本文が終端まで揃っていれば (本文, 消費したバイト数)

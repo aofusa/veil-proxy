@@ -318,6 +318,9 @@ pub(super) async fn handle_proxy(
                             };
                             let _ =
                                 timeout(WRITE_TIMEOUT, client_stream.write_all(err.to_vec())).await;
+                            // 本文の途中で打ち切った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で
+                            // 応答が届かない。B-102。HTTP/1.1 の上流の 413 と同じ。B-555）
+                            lingering_drain_before_close(&mut client_stream).await;
                             return Some((client_stream, status, 0, true));
                         }
                     }

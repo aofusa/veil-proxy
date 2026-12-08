@@ -115,6 +115,10 @@ pub(super) enum ChunkedTransferResult {
 ///
 /// DoS対策として、max_body_size を超えた場合は転送を中止します。
 ///
+/// `initial_body` もここで上流へ送る（呼び出し側は送らない）。上限・フレーミングを見てから送るので、上限を超える
+/// 本文・不正な本文は 1 バイトも上流へ送らない（B-555）。`SizeLimitExceeded` のとき、クライアントへはまだ何も
+/// 書いていない（呼び出し側が [`reply_chunked_too_large`] で 413 を返す）。
+///
 /// # Arguments
 /// * `reader` - 読み取り元ストリーム
 /// * `writer` - 書き込み先ストリーム
@@ -131,15 +135,23 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     // 呼び出し側（h1.rs）は、終端より後ろを次の要求として切り離してから initial_body を渡す。
     let mut decoder = ChunkedDecoder::new_request(max_body_size);
 
-    // 初期ボディが既に終端を含んでいるかチェック
+    // 見出しと一緒に読めた本文は、上限とフレーミングを見てから上流へ送る（B-555: 以前は呼び出し側が見る前に送って
+    // いて、上限を超える本文が見出しと一緒に届くと、終端のチャンクまで上流へ届いてから 502 にしていた）
     if !initial_body.is_empty() {
-        match decoder.feed(initial_body) {
-            ChunkedFeedResult::Complete => return ChunkedTransferResult::Complete,
+        let fed = decoder.feed(initial_body);
+        match fed {
             ChunkedFeedResult::SizeLimitExceeded => {
                 return ChunkedTransferResult::SizeLimitExceeded
             }
             ChunkedFeedResult::Invalid => return ChunkedTransferResult::Invalid,
-            ChunkedFeedResult::Continue => {}
+            ChunkedFeedResult::Complete | ChunkedFeedResult::Continue => {}
+        }
+        match timeout(WRITE_TIMEOUT, writer.write_buf(initial_body.to_vec())).await {
+            Ok((Ok(_), _)) => {}
+            _ => return ChunkedTransferResult::Failed,
+        }
+        if fed == ChunkedFeedResult::Complete {
+            return ChunkedTransferResult::Complete;
         }
     }
 
@@ -213,6 +225,21 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     }
 
     ChunkedTransferResult::Failed
+}
+
+/// chunked の要求本文が `max_chunked_body_size` を超えた（[`transfer_chunked_body`] の `SizeLimitExceeded`。クライアント
+/// へはまだ何も書いていない）要求に 413 を返す（B-555。以前はほかの失敗と同じく 502 にしていた）。応答は
+/// `[route.security]` の 413 と同じで、`Connection: close`。残りの本文は読まず、送信中の本文を上限付きで読み捨ててから
+/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。戻り値は中継の関数の戻り値の形で、上流の接続は
+/// プールへ戻さない（終端を送っていない）。chunked の要求は再送しない（F-177）
+pub(super) async fn reply_chunked_too_large(client: &mut ServerTls) -> (u16, u64, bool, bool) {
+    let _ = timeout(
+        WRITE_TIMEOUT,
+        client.write_all(ERR_MSG_REQUEST_TOO_LARGE.to_vec()),
+    )
+    .await;
+    lingering_drain_before_close(client).await;
+    (413, 0, false, true)
 }
 
 // ====================

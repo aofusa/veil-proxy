@@ -80,8 +80,8 @@ where
         return None;
     }
 
-    // 2. リクエストボディ送信
-    if !initial_body.is_empty() {
+    // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
+    if !is_chunked && !initial_body.is_empty() {
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
@@ -103,7 +103,10 @@ where
             ChunkedTransferResult::Failed => return None,
             // 不正なチャンク形式（要求の密輸の防止で打ち切る）
             ChunkedTransferResult::Invalid => return None,
-            ChunkedTransferResult::SizeLimitExceeded => return None,
+            // B-555: 上限を超えた本文は 413（以前は 502）
+            ChunkedTransferResult::SizeLimitExceeded => {
+                return Some(reply_chunked_too_large(client_stream).await)
+            }
         }
     } else {
         let remaining = content_length.saturating_sub(initial_body.len());

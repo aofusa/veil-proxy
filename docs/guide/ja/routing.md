@@ -696,7 +696,7 @@ upstream = "websocket-pool"
 | カテゴリ | オプション | 説明 | デフォルト |
 |----------|-----------|------|-----------|
 | サイズ制限 | `max_request_body_size` | リクエストボディ最大サイズ（バイト） | 10MB |
-| | `max_chunked_body_size` | Chunked転送時の累積最大サイズ | 10MB |
+| | `max_chunked_body_size` | HTTP/1.1 の `Transfer-Encoding: chunked` の要求本文の累積の最大サイズ。超えた要求は `413` で、接続を閉じます。上流には本文の終わりを送りません | 10MB |
 | | `max_request_header_size` | ルートの要求ヘッダの大きさの上限（バイト）。超えた要求は HTTP/1.1・HTTP/2・HTTP/3 とも `431`。HTTP/1.1 は要求行から空行までのバイト数、HTTP/2・HTTP/3 は復号した後のフィールドの名前と値の合計（擬似ヘッダを含む）で数えます。veil 全体の上限（8KB と 64 フィールド。`:path` が 8KB を超えれば `414`）が先にすべての要求に掛かるので、8KB より大きくしても効きません | 8KB |
 | タイムアウト | `client_header_timeout_secs` | 使われません（要求のヘッダが揃うまでルートが決まらないため効かせられない）。互換のため受け付け、起動時に警告を出します | なし |
 | | `client_body_timeout_secs` | 要求本文が届かなくなってから要求を打ち切るまでの秒数（応答を始めるまで）。HTTP/1.1 は `408`、HTTP/2 は `RST_STREAM(CANCEL)`、HTTP/3 は `H3_REQUEST_CANCELLED` でストリームを打ち切ります。ストリーミングのアップロード・バッファする本文・gRPC のクライアントストリーミングに効きます | 30秒 |

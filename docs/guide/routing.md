@@ -709,7 +709,7 @@ Add a `security` subsection to each route for fine-grained security settings.
 | Category | Option | Description | Default |
 |----------|--------|-------------|---------|
 | Size Limits | `max_request_body_size` | Maximum request body size (bytes) | 10MB |
-| | `max_chunked_body_size` | Maximum cumulative size for chunked transfer | 10MB |
+| | `max_chunked_body_size` | Maximum cumulative size of an HTTP/1.1 request body sent with `Transfer-Encoding: chunked`. A larger body gets `413` and the connection is closed; the upstream does not receive the end of the body | 10MB |
 | | `max_request_header_size` | Maximum request header size for the route (bytes). A larger request gets `431` on HTTP/1.1, HTTP/2 and HTTP/3. HTTP/1.1 counts the bytes from the request line to the empty line; HTTP/2 and HTTP/3 count the field names and values after decoding (pseudo-headers included). veil's own limit (8 KB and 64 header fields; a `:path` over 8 KB gets `414`) applies to every request first, so a value above 8 KB has no effect | 8KB |
 | Timeouts | `client_header_timeout_secs` | Not used: the route is not known until the request headers have arrived, so this key cannot apply. It is accepted for compatibility and logs a warning at start-up | none |
 | | `client_body_timeout_secs` | How long the request body may stop arriving before the request is aborted (until the response starts). HTTP/1.1 returns `408`; HTTP/2 resets the stream with `RST_STREAM(CANCEL)`; HTTP/3 resets it with `H3_REQUEST_CANCELLED`. Applies to streamed uploads, buffered bodies and gRPC client streaming | 30s |

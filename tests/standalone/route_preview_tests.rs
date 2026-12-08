@@ -15,6 +15,8 @@
 //! - B-554: HTTP/2 の本文が HEADERS の後から届く要求は、`content-length` が `max_request_body_size` を超えていれば
 //!   本文を待たずに 413 で断る（以前は上流へ中継を始め、上限を超えたところで RST_STREAM で切った）。宣言の無い本文が
 //!   上限を超えたときも、応答を始める前なら 413 を返してから RST_STREAM(NO_ERROR) にする（以前は応答の無いリセット）。
+//! - B-555: HTTP/1.1 の chunked の要求本文が `max_chunked_body_size` を超えたら 413 を返す（以前は 502）。本文の終端は
+//!   上流へ届かない（見出しと一緒に届いた本文も、上限を見てから送る）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1241,5 +1243,228 @@ fn b554_h2_undeclared_body_over_the_limit_gets_413() {
             "tls = {tls}: the upstream received the whole body"
         );
         assert_eq!(b554_seen(&seen, "/after"), Some((true, 7)), "tls = {tls}");
+    }
+}
+
+/// B-555 の試験の chunked の本文の上限（`max_chunked_body_size`）
+const B555_LIMIT: usize = 1000;
+
+/// B-555 の試験の設定: chunked の本文の上限が [`B555_LIMIT`] の Proxy のルート 4 つ（`/plain/*` は平文の上流、`/gz/*` は
+/// 応答の圧縮、`/buf/*` は `buffering = "full"`、`/tls/*` は TLS の上流）。アクセスログは `access_log` へ JSON で書く
+fn b555_config(
+    ports: Ports,
+    (cert, key): (&Path, &Path),
+    up: u16,
+    (tls_up, ca): (u16, &Path),
+    access_log: &Path,
+) -> String {
+    let security = format!("[route.security]\nmax_chunked_body_size = {B555_LIMIT}\n");
+    format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{access_log}"
+flush_interval_ms = 100
+
+[[route]]
+[route.conditions]
+path = "/plain/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/plain/"
+{security}
+[[route]]
+[route.conditions]
+path = "/gz/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/gz/"
+[route.compression]
+enabled = true
+preferred_encodings = ["gzip"]
+min_size = 100
+{security}
+[[route]]
+[route.conditions]
+path = "/buf/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/buf/"
+[route.buffering]
+mode = "full"
+{security}
+[[route]]
+[route.conditions]
+path = "/tls/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}/tls/"
+tls_ca = "{ca}"
+{security}
+"#,
+        listeners = listeners_toml(ports, cert, key),
+        access_log = tp(access_log),
+        ca = tp(ca),
+    )
+}
+
+/// chunked の本文の 1 チャンク（`n` バイトの `b`）
+fn b555_chunk(n: usize, b: u8) -> Vec<u8> {
+    let mut c = format!("{n:x}\r\n").into_bytes();
+    c.extend_from_slice(&vec![b; n]);
+    c.extend_from_slice(b"\r\n");
+    c
+}
+
+/// HTTP/1.1 の chunked の POST（`Connection: close`。`gzip` なら `Accept-Encoding: gzip`）。`pieces` を順に書き（`later`
+/// なら見出しの後と各断片の前に 50ms 空ける。`later` でなければ見出しと全部を 1 回で書く。書けなくなったらやめる）、
+/// 応答を接続の終わりまで読む。戻り値は (読み取りの結果, 読んだバイト列)
+fn b555_chunked_post(
+    port: u16,
+    path: &str,
+    pieces: &[Vec<u8>],
+    later: bool,
+    gzip: bool,
+) -> (std::io::Result<usize>, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let ae = if gzip {
+        "Accept-Encoding: gzip\r\n"
+    } else {
+        ""
+    };
+    let mut first = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{ae}\
+         Transfer-Encoding: chunked\r\n\r\n"
+    )
+    .into_bytes();
+    if !later {
+        for p in pieces {
+            first.extend_from_slice(p);
+        }
+    }
+    let mut ok = s.write_all(&first).is_ok();
+    if later {
+        for p in pieces {
+            std::thread::sleep(Duration::from_millis(50));
+            ok = ok && s.write_all(p).is_ok();
+        }
+    }
+    let _ = ok;
+    let mut raw = Vec::new();
+    let r = s.read_to_end(&mut raw);
+    (r, raw)
+}
+
+/// B-555: HTTP/1.1 の chunked の要求本文が `max_chunked_body_size` を超えたら、どの中継の経路（平文の上流・応答の圧縮・
+/// `buffering = "full"`・TLS の上流）でも 413（`Connection: close`）を返し、クライアントは応答を最後まで読める（リセット
+/// されない）。上流には本文の終端が届かない（本文が見出しと一緒に届いた場合も。以前は上限を見る前に上流へ送って
+/// いた）。アクセスログ・メトリクスには 413 で 1 回ずつ載る。上限ちょうどの本文は通る。以前は 502 を返していた
+#[test]
+fn b555_h1_chunked_body_over_the_limit_gets_413() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let ok = |_: &str| {
+        (
+            200,
+            "Content-Type: text/plain\r\n".to_string(),
+            b"ok".to_vec(),
+        )
+    };
+    let (up, seen) = spawn_recording_upstream(ok);
+    let (tls_up, tls_seen, ca) = spawn_recording_tls_upstream(dir.path(), ok);
+    let config = b555_config(ports, (&cert, &key), up, (tls_up, &ca), &access_log);
+    let veil = spawn_config(dir.path(), ports, &config);
+    let over = [
+        b555_chunk(B555_LIMIT * 6 / 10, b'o'),
+        b555_chunk(B555_LIMIT * 6 / 10, b'o'),
+        b"0\r\n\r\n".to_vec(),
+    ];
+    let equal = [
+        b555_chunk(B555_LIMIT / 2, b'e'),
+        b555_chunk(B555_LIMIT / 2, b'e'),
+        b"0\r\n\r\n".to_vec(),
+    ];
+    let mut over_paths = Vec::new();
+    for route in ["plain", "gz", "buf", "tls"] {
+        let seen = if route == "tls" { &tls_seen } else { &seen };
+        let gzip = route == "gz";
+        // 上限を超える本文: 見出しと一緒に届く（`now`）・後から届く（`later`）
+        for (tag, later) in [("over-now", false), ("over-later", true)] {
+            let path = format!("/{route}/{tag}");
+            let (read, raw) = b555_chunked_post(ports.clear, &path, &over, later, gzip);
+            assert!(
+                read.is_ok(),
+                "{path}: the response could not be read to the end: {read:?}\n{}",
+                veil.log()
+            );
+            let r = parse_http1_response(&raw)
+                .unwrap_or_else(|e| panic!("{path}: {e}: {raw:?}\n{}", veil.log()));
+            assert_eq!(r.status, 413, "{path}: {r:?}\n{}", veil.log());
+            assert_eq!(
+                r.header("connection").map(|v| v.to_ascii_lowercase()),
+                Some("close".to_string()),
+                "{path}: {r:?}"
+            );
+            assert!(r.body.is_empty(), "{path}: {r:?}");
+            assert_eq!(
+                raw.windows(9).filter(|w| w == b"HTTP/1.1 ").count(),
+                1,
+                "{path}: more than one response: {raw:?}"
+            );
+            // 上流は見出し（と途中までの本文）を受けて切られる。本文の終わりは届かない
+            wait_until(Duration::from_secs(5), || b554_seen(seen, &path).is_some());
+            assert_ne!(
+                b554_seen(seen, &path).map(|s| s.0),
+                Some(true),
+                "{path}: the upstream received the whole body"
+            );
+            over_paths.push(path);
+        }
+        // 上限ちょうどの本文は通る
+        let path = format!("/{route}/equal");
+        let (read, raw) = b555_chunked_post(ports.clear, &path, &equal, true, gzip);
+        assert!(read.is_ok(), "{path}: {read:?}");
+        let r = parse_http1_response(&raw).unwrap();
+        assert_eq!(
+            (r.status, r.text()),
+            (200, "ok".to_string()),
+            "{path}\n{}",
+            veil.log()
+        );
+        assert_eq!(b554_seen(seen, &path), Some((true, B555_LIMIT)), "{path}");
+    }
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 413), 8, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
+    // アクセスログ: 断った要求ごとに 413 の行が 1 つ
+    let lines_for = |path: &str| -> Vec<String> {
+        let needle = format!("\"path\":\"{path}\"");
+        std::fs::read_to_string(&access_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(&needle))
+            .map(str::to_string)
+            .collect()
+    };
+    for path in &over_paths {
+        assert!(
+            wait_until(Duration::from_secs(5), || lines_for(path).len() == 1),
+            "{path}: {:?}\n{}",
+            lines_for(path),
+            std::fs::read_to_string(&access_log).unwrap_or_default()
+        );
+        assert!(
+            lines_for(path)[0].contains("\"status\":413"),
+            "{path}: {:?}",
+            lines_for(path)
+        );
     }
 }
