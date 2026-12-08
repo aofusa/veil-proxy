@@ -285,13 +285,17 @@ where
                             // 返さずに RST_STREAM(ENHANCE_YOUR_CALM) で切っていた。B-554）。応答を始めていれば（上流が先に
                             // 応えた全二重の中継）その応答は終えられないので、従来どおり RST_STREAM(ENHANCE_YOUR_CALM)。
                             // どちらもストリームを除いてタスクを止める（チャネル drop。上流には終端を送らない。B-277）
+                            // B-586: 413 を返したら、要求のタスクが記録できるようにチャネルに記す（タスクは終わるときに
+                            // この印を見て、自分の状態でなく 413 を記録する）。応答を始めていたストリームには記さない
+                            // （クライアントが受けたのはタスクの応答のステータス）
                             conn.flush_write_buf().await?;
-                            let code =
-                                if !st.head_sent && h2_send_too_large(conn, stream_id).await? {
-                                    http2::Http2ErrorCode::NoError
-                                } else {
-                                    http2::Http2ErrorCode::EnhanceYourCalm
-                                };
+                            let code = if !st.head_sent
+                                && h2_send_too_large(conn, stream_id, &st.resp_rx).await?
+                            {
+                                http2::Http2ErrorCode::NoError
+                            } else {
+                                http2::Http2ErrorCode::EnhanceYourCalm
+                            };
                             let _ = conn.send_rst_stream(stream_id, code).await;
                             streams.remove(&stream_id);
                             // 打ち切りで消費されないクレジットを conn レベルへ返す。
@@ -1010,11 +1014,15 @@ pub(super) struct H2DriveScratch {
 /// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
 /// B-554）。応答は下見の断り（`h2_emit_error`）と同じ（ステータス・本文・`server`）。本文を END_STREAM まで積めたら
 /// `true`（呼び出し側が RST_STREAM(NO_ERROR) を続ける）。送信のウィンドウが尽きていて積み切れなければ `false`
-/// （呼び出し側がリセットで打ち切る）。上限を超えた要求だけが通る（確保は見出しの符号化の分だけ）
+/// （呼び出し側がリセットで打ち切る）。上限を超えた要求だけが通る（確保は見出しの符号化の分だけ）。
+///
+/// 送り出したら、ステータスと積めた本文の長さを `resp_rx`（要求のタスクとのチャネル）に記す。タスクが終わるときに
+/// アクセスログ・メトリクスへ記録する（B-586）
 #[cfg(feature = "http2")]
 async fn h2_send_too_large<S>(
     conn: &mut http2::Http2Connection<S>,
     stream_id: u32,
+    resp_rx: &crate::stream_channel::Receiver<H2RespMsg>,
 ) -> Result<bool, http2::Http2Error>
 where
     S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
@@ -1034,6 +1042,8 @@ where
         .await?;
     let queued = conn.queue_data_frames(stream_id, msg, true)?;
     conn.flush_write_buf().await?;
+    // 本文を積み切れずにリセットで打ち切るときも、クライアントが受けたステータスは 413
+    resp_rx.set_answered(check.status_code(), queued);
     Ok(queued == msg.len())
 }
 
@@ -1573,7 +1583,15 @@ pub(super) async fn h2_request_task(
         // F-288: 拡張 CONNECT（WebSocket over HTTP/2）。通常の要求はこの分岐 1 つだけ
         h2_serve_tunnel(&ctx, req_rx, resp_tx, notify.clone()).await
     } else if let Some(rx) = req_rx {
-        h2_serve_streaming(&ctx, &rx, &resp_tx, &notify).await
+        let done = h2_serve_streaming(&ctx, &rx, &resp_tx, &notify).await;
+        // メインループが本文の上限で 413 を返していたら、クライアントが受けたのはそれ（B-586。以前は記録しなかった）。
+        // タスクは本文を切られてふつう状態 0 で終わるが、上流の応答と行き違うと自分のステータスを返すことがある
+        // （その応答はメインループが送らずに捨てている）ので、タスクの状態によらず先に見る。応答の大きさは
+        // メインループが送る本文に積めた長さ
+        match resp_tx.answered() {
+            Some((status, resp_size)) => (status, resp_size, done.2),
+            None => done,
+        }
     } else {
         h2_serve_buffered(&ctx, &resp_tx, &notify).await
     };

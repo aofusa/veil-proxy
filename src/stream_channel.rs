@@ -103,6 +103,10 @@ struct Shared<T> {
     receiver_closed: bool,
     /// 送信端を [`Sender::finish`] で閉じた（drop だけで閉じたものは途中で切れた終わり。B-187）
     finished: bool,
+    /// 受信端の持ち主（メインループ）が送信端の持ち主（要求のタスク）に代わってクライアントへ応えたステータス
+    /// （0 = 応えていない）と本文の長さ（B-586）。u16 2 つは bool の後ろの詰め物に収まり、構造体は大きくならない
+    answered_status: u16,
+    answered_len: u16,
     recv_waker: Option<Waker>,
     send_waker: Option<Waker>,
 }
@@ -147,6 +151,8 @@ pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
         sender_closed: false,
         receiver_closed: false,
         finished: false,
+        answered_status: 0,
+        answered_len: 0,
         recv_waker: None,
         send_waker: None,
     }));
@@ -231,6 +237,14 @@ impl<T> Sender<T> {
     pub fn finish(self) {
         self.sh.borrow_mut().finished = true;
     }
+
+    /// 受信端の持ち主が [`Receiver::set_answered`] でクライアントへ応えたなら、その (ステータス, 本文の長さ)。
+    /// 送信端の持ち主（要求のタスク）が、終わるときに 1 回見る（B-586。受信端が応えていれば、タスクの応答は
+    /// クライアントへ届いていない）
+    pub fn answered(&self) -> Option<(u16, u64)> {
+        let s = self.sh.borrow();
+        (s.answered_status != 0).then_some((s.answered_status, u64::from(s.answered_len)))
+    }
 }
 
 impl<T> Drop for Sender<T> {
@@ -274,6 +288,15 @@ impl<T> Receiver<T> {
     pub fn is_finished(&self) -> bool {
         let s = self.sh.borrow();
         s.sender_closed && s.queue.is_empty()
+    }
+
+    /// 受信端の持ち主（メインループ）が、送信端の持ち主（要求のタスク）に代わってクライアントへ応えたことを記す
+    /// （HTTP/2 の本文の上限の 413。タスクは [`Sender::answered`] で読んで、アクセスログ・メトリクスに記録する。
+    /// B-586）。`body_len` は送った本文の長さ（u16 を超える分は切り詰める）
+    pub fn set_answered(&self, status: u16, body_len: usize) {
+        let mut s = self.sh.borrow_mut();
+        s.answered_status = status;
+        s.answered_len = u16::try_from(body_len).unwrap_or(u16::MAX);
     }
 
     /// 送信端が [`Sender::finish`] を呼ばずに閉じたか（途中で切れた終わり。B-187）。
@@ -386,6 +409,21 @@ mod tests {
             drop(tx);
             assert_eq!(rx.recv().await, None);
         });
+    }
+
+    /// B-586: 受信端が記した応答は、受信端を捨てた後も送信端から読める（メインループはストリームを除いてから
+    /// タスクが終わる）。記していなければ `None`
+    #[test]
+    fn answered_outlives_the_receiver() {
+        let (tx, rx) = channel::<u32>(1);
+        assert_eq!(tx.answered(), None);
+        rx.set_answered(413, 24);
+        drop(rx);
+        assert!(tx.is_closed());
+        assert_eq!(tx.answered(), Some((413, 24)));
+        let (tx, rx) = channel::<u32>(1);
+        rx.set_answered(413, 1 << 20);
+        assert_eq!(tx.answered(), Some((413, u64::from(u16::MAX))));
     }
 
     #[test]

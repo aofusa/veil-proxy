@@ -23,6 +23,8 @@
 //!   閉じる（以前は未読の本文を残して閉じ、RST で応答がクライアントに届かなかった）。
 //! - B-579: HTTP/1.1 の 400（要求行・パス・`Content-Length`・フレーミング・Host・チャンクの誤り）、ルートの無い 404、
 //!   WebSocket の上流に健全なサーバが無い 502 は、アクセスログ・メトリクスに 1 回ずつ載る。
+//! - B-586: HTTP/2 の本文が中継の途中で `max_request_body_size` を超えてメインループが返す 413 は、要求のタスクが
+//!   アクセスログ・メトリクスに 1 回記録する。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1920,4 +1922,78 @@ upstream = "down"
         "{:?}",
         lines_for("/invalid")
     );
+}
+
+/// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
+/// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
+/// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS
+#[test]
+fn b586_h2_midstream_413_is_logged_once() {
+    for tls in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let access_log = dir.path().join("access.log");
+        let ports = Ports::alloc();
+        let (up, _seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let config = format!(
+            "{}\n[access_log]\nenabled = true\nformat = \"json\"\nfile_path = \"{}\"\n\
+             flush_interval_ms = 100\n",
+            b554_config(ports, &cert, &key, up),
+            tp(&access_log),
+        );
+        let veil = spawn_config(dir.path(), ports, &config);
+        let port = if tls { ports.tls } else { ports.clear };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = "/lim/b586-over";
+        let r = rt.block_on(async {
+            let mut client = h2_connect(tls, port).await?;
+            // 長さを宣言せず、上限の 6 割ずつ 2 回（2 回目で上限を超える。本文の終わりは送らない）
+            let ua = [("user-agent".to_string(), "b586-agent".to_string())];
+            let req = h2_request(tls, port, "POST", path, &ua);
+            let piece = Bytes::from(vec![b'u'; B554_LIMIT * 6 / 10]);
+            b554_h2_send(&mut client, req, &[piece.clone(), piece], false, path).await
+        });
+        let (status, body) = r.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).into_owned()),
+            (413, "Request Entity Too Large".to_string()),
+            "tls = {tls}; log:\n{}",
+            veil.log()
+        );
+        let lines_for = || -> Vec<String> {
+            let needle = format!("\"path\":\"{path}\"");
+            std::fs::read_to_string(&access_log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(&needle))
+                .map(str::to_string)
+                .collect()
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || lines_for().len() == 1),
+            "tls = {tls}: {:?}\nlog:\n{}",
+            lines_for(),
+            veil.log()
+        );
+        let line = &lines_for()[0];
+        assert!(
+            line.contains("\"status\":413")
+                && line.contains("\"method\":\"POST\"")
+                && line.contains("\"user_agent\":\"b586-agent\"")
+                && line.contains("\"resp_body_size\":24"),
+            "tls = {tls}: {line}"
+        );
+        let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+        assert_eq!(
+            requests_with_status(&metrics, 413),
+            1,
+            "tls = {tls}\n{metrics}"
+        );
+        // 1 回だけ: 少し待っても 2 行目は出ない
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(lines_for().len(), 1, "tls = {tls}: {:?}", lines_for());
+    }
 }

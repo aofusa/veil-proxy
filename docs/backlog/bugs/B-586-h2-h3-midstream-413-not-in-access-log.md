@@ -1,6 +1,8 @@
 # B-586: HTTP/2・HTTP/3 の、中継の途中で本文が上限を超えたときの 413 がアクセスログとメトリクスに載らない
 
-**状態: 未着手（2026-12-08。B-557 の「残り」。HTTP/2・HTTP/3 の本文の途中の 413）**
+**状態: 修正済み（2026-12-08、fix/v0120-b579-h1-logging）**
+
+（2026-12-08。B-557 の「残り」。HTTP/2 を直した。HTTP/3 は前提が違っていて直していない〈下の「HTTP/3」〉。修正の前の木で、HTTP/2 の 413 がアクセスログに載らないことを自己完結型 E2E で確かめた）
 
 ## 事象
 
@@ -25,6 +27,79 @@
   ので (a) を優先する）。
 - 試験: B-557 の `b557_h1_refusals_are_logged_once` と同じ形で、HTTP/2・HTTP/3 の 413 が 1 回数えられること。
 
+(a) に決めて HTTP/2 を直した。
+
+## 原因
+
+- HTTP/2: メインループ（`src/proxy/h2.rs:290`〜、c010abca）は `h2_send_too_large`（`:1015`）で 413 を送ってからストリームを表から除き、
+  本文のチャネルの送信端を `finish` せずに捨てる。要求のタスク（`h2_serve_streaming` → `h2_run_streaming_upload`・
+  `h2_relay_h2_streaming`）は本文が切れたのを見て状態 0（クライアントが去ったのと同じ）で終わり、タスクの終わりの
+  `if status != 0 { log_access(..) }`（`:1581`）は何も記録しない。メインループは 413 を送ったことをタスクへ伝えていなかった。
+- HTTP/3: チケットの前提（要求のタスクは要求の情報を持ち、状態 0 で終わるので記録しない）が違っていた。本文を待たずに中継する
+  Proxy の要求（`Decision::Stream`）の上流のタスク（`src/http3_stream.rs` の `backend_task`）は `log_access` を一度も呼ばず、
+  `BackendTaskParams` は要求の method・`:authority`・`:path`・User-Agent を持たない。この経路は 413 だけでなく、成功の応答も含めて
+  何も記録しない（[B-579](B-579-h1-400-404-ws502-not-in-access-log.md) の HTTP/3 の節。aofish の WSL で、HTTP/3 の GET の 200 と
+  宣言の無い本文の 413 がアクセスログにも `veil_proxy_http_requests_total` にも載らないことを確かめた）。
+
+## 修正（HTTP/2）
+
+- `src/stream_channel.rs`: チャネルの共有の状態 `Shared` に `answered_status: u16`（0 = 応えていない）と `answered_len: u16` を足した。
+  受信端の `Receiver::set_answered(status, body_len)` で記し、送信端の `Sender::answered()` で読む（受信端を捨てた後も、共有の状態は
+  送信端が持つので読める）。確保・アトミックは無い。u16 2 つは bool 3 つの後ろの詰め物に収まり、`Shared<Bytes>` は 80 バイト、
+  `RefCell<Shared<Bytes>>` は 88 バイトのまま（aofish の WSL・x86_64 で、修正の前と後に `size_of` を出して確かめた。一時的な試験）。
+- `src/proxy/h2.rs` の `h2_send_too_large`: 413 の HEADERS と本文を書き出した（`flush_write_buf` が成功した）後に、応答のチャネルの
+  受信端（`H2ActiveStream::resp_rx`）へ `set_answered(413, 積めた本文の長さ)` を記す。本文を積み切れずに
+  `RST_STREAM(ENHANCE_YOUR_CALM)` で打ち切るときも、クライアントが受けたステータスは 413 なので記す。応答を始めていたストリーム
+  （`head_sent`。上流が先に応えた全二重の中継）はメインループが 413 を送らない（リセットだけ）ので記さない（クライアントが受けたのは
+  タスクの応答のステータスで、タスクがそれを返せば記録する）。
+- `src/proxy/h2.rs` の `h2_request_task`: 本文を流す要求（`h2_serve_streaming`）が終わったら、`resp_tx.answered()` を見て、
+  メインループが応えていれば `(413, 応答の大きさ, 要求の本文の大きさ)` に替える（タスクの状態に関わらず先に見る。タスクは本文を
+  切られてふつう状態 0 で終わるが、上流の応答と行き違うと自分のステータス〈送られずに捨てられた応答のもの〉を返すことがある）。
+  記録は今までの `if status != 0 { log_access(..) }` の 1 か所（1 回だけ）。method・`:authority`・`:path`・User-Agent・開始の時刻は
+  タスクの `H2RequestCtx` のもの。応答の大きさは、メインループが 413 の本文として送り出した長さ（普通は `Request Entity Too Large` の
+  24 バイト。HEADERS は数えない。ほかの応答と同じ）。要求の本文の大きさは、タスクが上流へ渡した長さ。
+- Proxy-Wasm: 本文を流す経路はモジュールの無いルートだけ（`h2_route_streaming_plan` がモジュールのあるルートを溜める経路へ回す）で、
+  本文を流すハンドラは本文の上限を掛けない（0）。メインループの 413 が起きる要求に Proxy-Wasm のログの段は無い（合わせる状態が無い）。
+
+受け付ける要求の経路: 印を記すのはメインループの上限を超えた枝の中だけ。読むのは本文を流す要求のタスクの終わりに 1 回
+（`RefCell` の借用 1 回と `u16` の比較 1 つ。溜める要求・トンネルは変わらない）。チャネルの共有の状態は大きくならない。
+
+## HTTP/3（直していない）
+
+上の「原因」のとおり、本文を待たずに中継する経路は要求を一切記録しないので、(a) の印をチャネルに置いても読んで記録する相手がいない。
+直すには、要求の情報を `backend_task` へ渡して（例: `classify` が使い終えた要求のヘッダの表 `Vec<quiche::h3::Header>` を
+`BackendTaskParams` へ移す〈確保は増えない〉、または本文を流すハンドラの経路の `H3AccessLog` と同じ写し〈要求ごとの確保〉）、
+タスクの終わりで状態・応答の大きさ（上流のタスクは送った長さを数えていない）とメインループの 413・502・504 を合わせて記録する
+変更が要る。HTTP/3 の主な中継の経路の、受け付ける要求ごとの処理が変わる（交互 A/B で測る）ので、このチケットの範囲（受け付ける
+要求の経路を変えない）の外とした。`docs/guide/observability.md`（英日）は、HTTP/3 のこの 413 を記録しないと書いたまま（HTTP/2 は
+記録すると書き足した）。同じ文書の「HTTP/3 も中継した要求と同じく記録する」は、この経路では成り立っていない。
+
+## 確認
+
+自己完結型 E2E `route_preview_tests::b586_h2_midstream_413_is_logged_once` を `tests/standalone/route_preview_tests.rs` に足した
+（unix に限らない。B-554 の設定〈上限 1000 の Proxy のルート〉と HTTP/2 のクライアントを使う）。h2c と TLS の HTTP/2 で、
+`content-length` の無い 600 バイトの本文を 2 回送って（終わりは送らない）413 `Request Entity Too Large` を受け、アクセスログ（JSON）に
+そのパスの行が 1 つだけ（`status` 413・`method` POST・`user_agent`・`resp_body_size` 24。300ms 待っても増えない）、
+`veil_proxy_http_requests_total` の 413 が 1 であることを確かめる。`stream_channel` の単体試験 `answered_outlives_the_receiver` も足した。
+
+| 木（`--features full`、aofish の WSL、2026-12-08） | `b586_h2_midstream_413_is_logged_once` |
+|---|---|
+| 修正の前（c010abca + B-580 + B-579 + 試験だけ） | **失敗**: h2c で 413 は返るが、アクセスログにそのパスの行が無い（`tls = false: []`） |
+| 修正の後 | ok |
+
+修正の後の木で `cargo test --test standalone_e2e --features full -- b586 b579 b580 b557 b555 b554` は 8 passed、
+`cargo test --lib --features full stream_channel` は 6 passed。
+
+## 直していないもの
+
+- HTTP/3（上の節）。
+- 応答を始めていたストリームでメインループがリセットし、タスクが本文の切れを見て状態 0 で終わった場合は、今までどおり記録しない
+  （クライアントはタスクの応答の見出しを受けてからリセットされた。メインループは送った見出しのステータスを持っていない）。
+
+## ホットパス
+
+上の「受け付ける要求の経路」。確保・アトミック・ストリームごとの構造体の大きさは増えていない。
+
 ## 関連
 
-- B-554・B-555・B-557
+- B-554・B-555・B-557・B-579
