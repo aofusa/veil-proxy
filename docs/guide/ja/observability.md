@@ -302,8 +302,10 @@ app_file_path = "/var/log/veil/veil.json"  # 任意。既定は標準出力
 
 リクエストごとのアクセスログをJSON/テキスト形式で出力します。アプリケーションログ（`[logging]`）とは独立したファイルに書き込めます。
 
-`[route.security]` の断り（403・405・413・429・431）と veil 全体の要求の大きさの上限の断り（413・414・431）も、中継した要求と
-同じく、HTTP/1.1・HTTP/2・HTTP/3 のどれでも 1 回ずつ記録し、`veil_proxy_http_requests_total` に 1 回ずつ数えます。記録も
+`[route.security]` の断り（403・405・413・429・431）、veil 全体の要求の大きさの上限の断り（413・414・431）、veil が返す
+そのほかのエラーの応答（不正な要求の 400、合うルートが無いときの 404、WebSocket のアップグレードで健全な上流のサーバが無い
+ときの 502）も、中継した要求と同じく、HTTP/1.1・HTTP/2・HTTP/3 のどれでも 1 回ずつ記録し、`veil_proxy_http_requests_total`
+に 1 回ずつ数えます。記録も
 計数もしないのは、`content-length` の無い HTTP/2・HTTP/3 の要求の本文が中継の途中で `max_request_body_size` を超えたときの
 413 と、応答を返さずにリセットする HTTP/2・HTTP/3 の要求（不正な要求など）です。
 

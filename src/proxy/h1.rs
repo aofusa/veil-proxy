@@ -290,6 +290,9 @@ pub(super) async fn handle_requests(
                     tls_stream.write_all(ERR_MSG_BAD_REQUEST.to_vec()),
                 )
                 .await;
+                // B-579: アクセスログ・メトリクスに記録する（要求行の前なので、method と要求先は届いていれば要求行から）
+                let (method, target) = request_line_method_target(&accumulated);
+                log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
                 return;
             }
             if accumulated.is_empty() {
@@ -418,6 +421,17 @@ pub(super) async fn handle_requests(
                                     let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                                     let _ =
                                         timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                                    // B-579: アクセスログ・メトリクスに記録する（パスは受けたままの要求先）
+                                    log_h1_refusal(
+                                        &method_bytes,
+                                        &host_bytes,
+                                        &path_bytes,
+                                        user_agent_range
+                                            .map_or(&b""[..], |(o, l)| &header_bytes[o..o + l]),
+                                        0,
+                                        400,
+                                        client_ip,
+                                    );
                                     return;
                                 }
                             }
@@ -425,6 +439,16 @@ pub(super) async fn handle_requests(
                         None => {
                             let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                             let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                            // B-579: アクセスログ・メトリクスに記録する（パスは受けたままの要求先）
+                            log_h1_refusal(
+                                &method_bytes,
+                                &host_bytes,
+                                &path_bytes,
+                                user_agent_range.map_or(&b""[..], |(o, l)| &header_bytes[o..o + l]),
+                                0,
+                                400,
+                                client_ip,
+                            );
                             return;
                         }
                     };
@@ -443,6 +467,16 @@ pub(super) async fn handle_requests(
                 if cl_iter.next().is_some() {
                     let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                    // B-579: アクセスログ・メトリクスに記録する
+                    log_h1_refusal(
+                        &method_bytes,
+                        &host_bytes,
+                        &path_bytes,
+                        &user_agent,
+                        0,
+                        400,
+                        client_ip,
+                    );
                     return;
                 }
 
@@ -457,6 +491,16 @@ pub(super) async fn handle_requests(
                             // 不正な Content-Length 値 → 400 Bad Request
                             let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                             let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                            // B-579: アクセスログ・メトリクスに記録する
+                            log_h1_refusal(
+                                &method_bytes,
+                                &host_bytes,
+                                &path_bytes,
+                                &user_agent,
+                                0,
+                                400,
+                                client_ip,
+                            );
                             return;
                         }
                     }
@@ -479,6 +523,16 @@ pub(super) async fn handle_requests(
                     Err(_) => {
                         let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                         let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                        // B-579: アクセスログ・メトリクスに記録する
+                        log_h1_refusal(
+                            &method_bytes,
+                            &host_bytes,
+                            &path_bytes,
+                            &user_agent,
+                            content_length as u64,
+                            400,
+                            client_ip,
+                        );
                         return;
                     }
                 };
@@ -552,6 +606,16 @@ pub(super) async fn handle_requests(
                 if validate_host_header(&headers_for_proxy, 1).is_err() {
                     let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                    // B-579: アクセスログ・メトリクスに記録する
+                    log_h1_refusal(
+                        &method_bytes,
+                        &host_bytes,
+                        &path_bytes,
+                        &user_agent,
+                        content_length as u64,
+                        400,
+                        client_ip,
+                    );
                     return;
                 }
 
@@ -673,6 +737,16 @@ pub(super) async fn handle_requests(
                     None => {
                         let err_buf = ERR_MSG_NOT_FOUND.to_vec();
                         let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                        // B-579: アクセスログ・メトリクスに記録する（HTTP/2・HTTP/3 のルートの無い 404 と同じ）
+                        log_h1_refusal(
+                            &method_bytes,
+                            &host_bytes,
+                            &path_bytes,
+                            &user_agent,
+                            content_length as u64,
+                            404,
+                            client_ip,
+                        );
                         return;
                     }
                 };
@@ -815,6 +889,16 @@ pub(super) async fn handle_requests(
                                 tls_stream.write_all(ERR_MSG_BAD_REQUEST.to_vec()),
                             )
                             .await;
+                            // B-579: アクセスログ・メトリクスに記録する
+                            log_h1_refusal(
+                                &method_bytes,
+                                &host_bytes,
+                                &path_bytes,
+                                &user_agent,
+                                0,
+                                400,
+                                client_ip,
+                            );
                             return;
                         }
                         _ => None,
@@ -1265,6 +1349,16 @@ pub(super) async fn handle_requests(
                                 );
                                 let err_buf = ERR_MSG_BAD_GATEWAY.to_vec();
                                 let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                                // B-579: アクセスログ・メトリクスにも記録する（Proxy-Wasm のログの段だけ呼んでいた）
+                                log_h1_refusal(
+                                    &method_bytes,
+                                    &host_bytes,
+                                    &path_bytes,
+                                    &user_agent,
+                                    content_length as u64,
+                                    502,
+                                    client_ip,
+                                );
                                 // B-504: 502 で終える要求もログの段を呼ぶ（上流を選んだ後の 502・504 と同じ）
                                 #[cfg(feature = "wasm")]
                                 crate::wasm::on_request_complete_async(&modules_to_apply, 502)
@@ -1431,6 +1525,10 @@ pub(super) async fn handle_requests(
             RequestHeadParse::Invalid => {
                 let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                 let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                // B-579: アクセスログ・メトリクスに記録する（解析できなかったので、method と要求先は要求行の最初の 2 語。
+                // `Invalid` は蓄積を変えない）
+                let (method, target) = request_line_method_target(&accumulated);
+                log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
                 return;
             }
         }

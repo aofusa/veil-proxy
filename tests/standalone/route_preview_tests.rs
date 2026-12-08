@@ -21,6 +21,8 @@
 //!   1 回ずつ載る（以前は既製の応答を書いて記録せずに閉じていた）。
 //! - B-580: HTTP/1.1 の veil 全体の本文の上限・gRPC の本文の上限（h2c の上流）の 413 は、送信中の本文を読み捨ててから
 //!   閉じる（以前は未読の本文を残して閉じ、RST で応答がクライアントに届かなかった）。
+//! - B-579: HTTP/1.1 の 400（要求行・パス・`Content-Length`・フレーミング・Host・チャンクの誤り）、ルートの無い 404、
+//!   WebSocket の上流に健全なサーバが無い 502 は、アクセスログ・メトリクスに 1 回ずつ載る。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1719,4 +1721,203 @@ body = "ok"
             lines_for(path)
         );
     }
+}
+
+/// B-579 の試験のクライアント: TLS（ALPN `http/1.1`）で生のバイト列を 1 回で書き、応答を接続の終わりまで読んで
+/// ステータスを返す（平文のリスナーは、要求行の形に見えない先頭〈空行等〉を h2c の誤りとして断るので TLS を使う）
+fn b579_raw(port: u16, raw: &[u8]) -> Result<u16, String> {
+    use std::io::{Read, Write};
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name)
+        .map_err(|e| e.to_string())?;
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    tls.write_all(raw).map_err(|e| e.to_string())?;
+    tls.flush().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    tls.read_to_end(&mut out)
+        .map_err(|e| format!("{e}: {out:?}"))?;
+    parse_http1_response(&out)
+        .map(|r| r.status)
+        .map_err(|e| format!("{e}: {out:?}"))
+}
+
+/// B-579: HTTP/1.1 の 400（要求行の前の空行が多すぎる・パスの形・`Content-Length` の重複と不正な値・CL と TE の併用・Host が
+/// 無い・チャンクの形・見出しの解析の誤り）、ルートの無い 404、WebSocket の上流に健全なサーバが無い 502 は、アクセスログと
+/// `veil_proxy_http_requests_total` に 1 回ずつ載る（以前は既製の応答を書いて記録せずに閉じていた。WebSocket の 502 は
+/// Proxy-Wasm のログの段だけを呼んでいた）。要求は TLS の HTTP/1.1 で送る
+#[test]
+fn b579_h1_errors_are_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    // WebSocket の上流: ヘルスチェック（/health）に 503 を返して不健全になる
+    let (up, _seen) = spawn_recording_upstream(|head| {
+        if head.contains("/health") {
+            (503, String::new(), b"down".to_vec())
+        } else {
+            (200, String::new(), b"up".to_vec())
+        }
+    });
+    // 全部を受けるルートは置かない（ルートの無い 404 を返すため）
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{access_log}"
+flush_interval_ms = 100
+
+[upstreams."down"]
+algorithm = "round_robin"
+servers = ["http://127.0.0.1:{up}"]
+[upstreams."down".health_check]
+path = "/health"
+interval_secs = 1
+timeout_secs = 1
+healthy_statuses = [200]
+unhealthy_threshold = 1
+healthy_threshold = 1
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+
+[[route]]
+[route.conditions]
+path = "/ws/*"
+[route.action]
+type = "Proxy"
+upstream = "down"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        access_log = tp(&access_log),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let port = ports.tls;
+    let metrics = || http1_get(ports.clear, "/__metrics").unwrap().text();
+    // WebSocket の上流が不健全になるまで待つ（メトリクスを読むだけで、断る要求は送らない）
+    assert!(
+        wait_until(Duration::from_secs(20), || metrics().lines().any(|l| {
+            l.starts_with("veil_proxy_http_upstream_health{") && l.ends_with(" 0")
+        })),
+        "the upstream did not become unhealthy; log:\n{}",
+        veil.log()
+    );
+    let host = "Host: localhost\r\n";
+    // 要求行の前の空行: 上限（8 KB）を 2 バイト超える。全部を読み終えてから断るので、未読のデータは残らない
+    let lead = "\r\n".repeat(8192 / 2 + 1);
+    // (アクセスログの path, 要求, 期待するステータス)
+    let cases: Vec<(&str, String, u16)> = vec![
+        ("", lead, 400),
+        (
+            "/esc/..%2Fadmin",
+            format!("GET /esc/..%2Fadmin HTTP/1.1\r\n{host}User-Agent: b579-agent\r\n\r\n"),
+            400,
+        ),
+        ("foo", format!("GET foo HTTP/1.1\r\n{host}\r\n"), 400),
+        (
+            "/multi-cl",
+            format!(
+                "POST /multi-cl HTTP/1.1\r\n{host}Content-Length: 0\r\nContent-Length: 0\r\n\r\n"
+            ),
+            400,
+        ),
+        (
+            "/bad-cl",
+            format!("POST /bad-cl HTTP/1.1\r\n{host}Content-Length: abc\r\n\r\n"),
+            400,
+        ),
+        (
+            "/cl-te",
+            format!(
+                "POST /cl-te HTTP/1.1\r\n{host}Content-Length: 0\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            ),
+            400,
+        ),
+        ("/no-host", "GET /no-host HTTP/1.1\r\n\r\n".to_string(), 400),
+        (
+            "/r/bad-chunk",
+            format!(
+                "POST /r/bad-chunk HTTP/1.1\r\n{host}Transfer-Encoding: chunked\r\n\r\n\
+                 zz\r\nhello\r\n0\r\n\r\n"
+            ),
+            400,
+        ),
+        (
+            "/invalid",
+            format!("GET /invalid HTTP/1.1\r\n{host}Bad Header Line\r\n\r\n"),
+            400,
+        ),
+        (
+            "/nothing",
+            format!("GET /nothing HTTP/1.1\r\n{host}\r\n"),
+            404,
+        ),
+        (
+            "/ws/x",
+            format!(
+                "GET /ws/x HTTP/1.1\r\n{host}Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ),
+            502,
+        ),
+    ];
+    for (path, raw, want) in &cases {
+        let got = b579_raw(port, raw.as_bytes())
+            .unwrap_or_else(|e| panic!("{path:?}: {e}\n{}", veil.log()));
+        assert_eq!(got, *want, "{path:?}\n{}", veil.log());
+    }
+    let m = metrics();
+    for (status, n) in [(400, 9), (404, 1), (502, 1)] {
+        assert_eq!(
+            requests_with_status(&m, status),
+            n,
+            "status {status}: {m}\n{}",
+            veil.log()
+        );
+    }
+    // アクセスログ: 要求ごとに 1 行、ステータスは応答と同じ
+    let lines_for = |path: &str| -> Vec<String> {
+        let needle = format!("\"path\":\"{path}\"");
+        std::fs::read_to_string(&access_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(&needle))
+            .map(str::to_string)
+            .collect()
+    };
+    for (path, _, want) in &cases {
+        assert!(
+            wait_until(Duration::from_secs(5), || lines_for(path).len() == 1),
+            "{path:?}: {:?}",
+            lines_for(path)
+        );
+        let line = &lines_for(path)[0];
+        assert!(
+            line.contains(&format!("\"status\":{want}")),
+            "{path:?}: {line}"
+        );
+    }
+    // 解析の後の枝は method と User-Agent も載る
+    let esc = &lines_for("/esc/..%2Fadmin")[0];
+    assert!(
+        esc.contains("\"method\":\"GET\"") && esc.contains("\"user_agent\":\"b579-agent\""),
+        "{esc}"
+    );
+    assert!(
+        lines_for("/invalid")[0].contains("\"method\":\"GET\""),
+        "{:?}",
+        lines_for("/invalid")
+    );
 }
