@@ -121,6 +121,22 @@ h2c・TLS の h2・HTTP/3 のそれぞれで 1 つの接続を張り、`/s/*`（
 | `cargo test --lib --features full` | 1605 passed |
 | `cargo test --test standalone_e2e --features full -- protocol_parity_tests::b556 route_preview_tests::b555` | 2 passed |
 
+3 つの修正（B-555・B-556・B-557）を全部当てた木を aofish の WSL（16 CPU）で回した（2026-12-07〜08）:
+
+| コマンド | 結果 |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --all-targets -- -D warnings`（`--features full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`） | ok |
+| `cargo check`（`--no-default-features`・`--no-default-features --features http2`・`--no-default-features --features http3`・`--features full,handler`） | ok |
+| `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --no-default-features --features full,api` | 元の 2ec494e0 にある `CacheConfig::store` の非公開の項目へのリンクのエラーだけ（main の 5ed5adf3 で直したもの）。その 1 行を足すと ok（足した 2ec494e0 だけでも ok） |
+| `cargo test --doc --no-default-features --features full,api` | 8 passed（10 ignored） |
+| `cargo test --lib --features full` | 1605 passed |
+| `cargo test --test integration_tests --features full` | 63 passed |
+| `cargo test --test proxy_wasm_conformance --features full` | 24 passed |
+| `cargo test --test standalone_e2e --features full`（2 回） | 134 passed・134 passed |
+| `cargo test --test standalone_e2e --features full,epoll`（2 回） | 134 passed・134 passed |
+| `tools/lint/check-messages.py`・`tools/lint/check-user-docs.py`・変えた文書のリンクの検査 | ok |
+
 確かめていないもの: Windows・macOS・BSD、`tests/e2e_setup.sh` の E2E、h2spec・h3spec（Docker を使うので回していない）。
 HTTP/2 のトレーラで終わる要求の照らし合わせは単体・E2E の試験が無い（コードは END_STREAM の HEADERS と同じ箇所）。
 

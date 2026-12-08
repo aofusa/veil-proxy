@@ -304,6 +304,12 @@ app_file_path = "/var/log/veil/veil.json"  # optional; stdout by default
 
 Write per-request access logs in JSON or text format, independent of the application log. The request path only copies values into a per-thread buffer; a dedicated thread formats and writes the lines (see below).
 
+The refusals of `[route.security]` (403, 405, 413, 429, 431) and of veil's own request size limits (413, 414, 431) are
+logged once and counted once in `veil_proxy_http_requests_total`, like proxied requests, on HTTP/1.1, HTTP/2 and
+HTTP/3. Not logged or counted: the 413 for an HTTP/2 or HTTP/3 request body without `content-length` that exceeds
+`max_request_body_size` while it is being relayed, and HTTP/2 and HTTP/3 requests reset without a response (for
+example a malformed request).
+
 ### Configuration
 
 ```toml

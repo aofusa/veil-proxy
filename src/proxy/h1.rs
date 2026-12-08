@@ -38,6 +38,46 @@ pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
     }
 }
 
+/// 既製の応答（本文は空。`constants.rs` の `ERR_MSG_*`）で断った要求をアクセスログ・メトリクスに 1 回記録する（B-557。
+/// 以前は記録せずに `return` していた。HTTP/2・HTTP/3 は同じ断りを記録する）。断る枝だけから呼ぶ（受け付ける要求の
+/// 経路には何も足さない）。所要時間は断ると決めた時点から数える
+#[cold]
+fn log_h1_refusal(
+    method: &[u8],
+    host: &[u8],
+    path: &[u8],
+    ua: &[u8],
+    req_body_size: u64,
+    status: u16,
+    client_ip: &str,
+) {
+    log_access(
+        method,
+        host,
+        path,
+        ua,
+        req_body_size,
+        status,
+        0,
+        crate::logging::request_start_instant(),
+        client_ip,
+        "",
+    );
+}
+
+/// ヘッダを読み切る前に断る要求（431・414）のアクセスログの method と要求先: 届いている要求行の最初の 2 語（要求行が
+/// まだ届いていなければ空。B-557）
+#[cold]
+fn request_line_method_target(buf: &[u8]) -> (&[u8], &[u8]) {
+    let Some(end) = buf.windows(2).position(|w| w == b"\r\n") else {
+        return (b"", b"");
+    };
+    let mut words = buf[..end].splitn(3, |&b| b == b' ');
+    let method = words.next().unwrap_or(b"");
+    let target = words.next().unwrap_or(b"");
+    (method, target)
+}
+
 /// `add_request_headers` の値テンプレートを 1 パスで展開して `out` へ追記する（F-168 P4）。
 ///
 /// 対応するプレースホルダは `$client_ip` / `$host` / `$request_uri` の 3 つ。
@@ -294,6 +334,14 @@ pub(super) async fn handle_requests(
                 };
             let err_buf = response_code.to_vec();
             let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+            // B-557: アクセスログ・メトリクスに記録する（ヘッダは読んでいないので、method と要求先は要求行から）
+            let (method, target) = request_line_method_target(&accumulated);
+            let status = if response_code == ERR_MSG_URI_TOO_LONG {
+                414
+            } else {
+                431
+            };
+            log_h1_refusal(method, b"", target, b"", 0, status, client_ip);
             // クライアントは巨大ヘッダを送信中のため、ドレインしてからクローズして
             // RST による 431/414 レスポンスの消失を防ぐ（lingering close）。
             lingering_drain_before_close(&mut tls_stream).await;
@@ -309,6 +357,9 @@ pub(super) async fn handle_requests(
                     tls_stream.write_all(ERR_MSG_REQUEST_HEADER_TOO_LARGE.to_vec()),
                 )
                 .await;
+                // B-557: アクセスログ・メトリクスに記録する
+                let (method, target) = request_line_method_target(&accumulated);
+                log_h1_refusal(method, b"", target, b"", 0, 431, client_ip);
                 lingering_drain_before_close(&mut tls_stream).await;
                 return;
             }
@@ -481,6 +532,16 @@ pub(super) async fn handle_requests(
                 if !is_chunked && content_length > MAX_BODY_SIZE && !defer_size {
                     let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                    // B-557: アクセスログ・メトリクスに記録する
+                    log_h1_refusal(
+                        &method_bytes,
+                        &host_bytes,
+                        &path_bytes,
+                        &user_agent,
+                        content_length as u64,
+                        413,
+                        client_ip,
+                    );
                     return;
                 }
 
@@ -638,6 +699,16 @@ pub(super) async fn handle_requests(
                     if checked_length != 0 {
                         let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
                         let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                        // B-557: アクセスログ・メトリクスに記録する
+                        log_h1_refusal(
+                            &method_bytes,
+                            &host_bytes,
+                            &path_bytes,
+                            &user_agent,
+                            content_length as u64,
+                            413,
+                            client_ip,
+                        );
                         // 未読の本文を残して閉じると RST で 413 が届かない（B-102・B-211）
                         lingering_drain_before_close(&mut tls_stream).await;
                         return;
@@ -664,6 +735,16 @@ pub(super) async fn handle_requests(
                 );
                 if let Some(resp) = check.http1_response() {
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(resp.to_vec())).await;
+                    // B-557: アクセスログ・メトリクスに記録する（以前は記録しなかった。HTTP/2・HTTP/3 は記録する）
+                    log_h1_refusal(
+                        &method_bytes,
+                        &host_bytes,
+                        &path_bytes,
+                        &user_agent,
+                        content_length as u64,
+                        check.status_code(),
+                        client_ip,
+                    );
                     // 本文をまだ受け取り切っていない要求（413 等）は、未読のまま閉じると RST になり、
                     // 書いた応答がクライアントに届かないことがある（macOS で再現）。読み捨ててから閉じる（B-102）
                     if is_chunked || content_length > accumulated.len() {
@@ -683,6 +764,19 @@ pub(super) async fn handle_requests(
                         let mut out = crate::api::dispatch::http1_head(&resp, false);
                         out.extend_from_slice(&resp.body);
                         let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(out)).await;
+                        // B-557: アクセスログ・メトリクスに記録する
+                        log_access(
+                            &method_bytes,
+                            &host_bytes,
+                            &path_bytes,
+                            &user_agent,
+                            content_length as u64,
+                            413,
+                            resp.body.len() as u64,
+                            crate::logging::request_start_instant(),
+                            client_ip,
+                            "",
+                        );
                         if content_length > accumulated.len() {
                             lingering_drain_before_close(&mut tls_stream).await;
                         }
@@ -1010,6 +1104,17 @@ pub(super) async fn handle_requests(
                                     let _ =
                                         timeout(WRITE_TIMEOUT, tls_stream.write_all(err.to_vec()))
                                             .await;
+                                    // B-557: アクセスログ・メトリクスにも記録する（Proxy-Wasm のログの段だけ
+                                    // 呼んでいた）
+                                    log_h1_refusal(
+                                        &method_bytes,
+                                        &host_bytes,
+                                        &path_bytes,
+                                        &user_agent,
+                                        content_length as u64,
+                                        status,
+                                        client_ip,
+                                    );
                                     // B-504: 本文のエラー（上限の 413・壊れた chunked・本文の読み取りの
                                     // タイムアウトの 400）で終える要求もログの段を呼ぶ（以前は呼ばず、context は
                                     // 次の利用で消すだけだった）。読み捨ての前に呼ぶ（読み捨ては相手が送り終えるまで待つ）

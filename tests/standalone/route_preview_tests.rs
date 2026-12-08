@@ -17,6 +17,8 @@
 //!   上限を超えたときも、応答を始める前なら 413 を返してから RST_STREAM(NO_ERROR) にする（以前は応答の無いリセット）。
 //! - B-555: HTTP/1.1 の chunked の要求本文が `max_chunked_body_size` を超えたら 413 を返す（以前は 502）。本文の終端は
 //!   上流へ届かない（見出しと一緒に届いた本文も、上限を見てから送る）。
+//! - B-557: HTTP/1.1 の `[route.security]` の断りと veil 全体の上限の断り（431・414・413）は、アクセスログ・メトリクスに
+//!   1 回ずつ載る（以前は既製の応答を書いて記録せずに閉じていた）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1464,6 +1466,135 @@ fn b555_h1_chunked_body_over_the_limit_gets_413() {
         assert!(
             lines_for(path)[0].contains("\"status\":413"),
             "{path}: {:?}",
+            lines_for(path)
+        );
+    }
+}
+
+/// B-557: HTTP/1.1 の `[route.security]` の断り（403・405・413・429・431）と、veil 全体の上限の断り（本文の 413・ヘッダの
+/// 431・要求先の 414）は、アクセスログと `veil_proxy_http_requests_total` に 1 回ずつ載る（以前は既製の応答を書いて記録せずに
+/// 閉じていた。HTTP/2・HTTP/3 は記録する）。受け付けた要求も 1 回ずつ
+#[test]
+fn b557_h1_refusals_are_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let route = |path: &str, security: &str| {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"Respond\"\n\
+             body = \"ok\"\n[route.security]\n{security}\n"
+        )
+    };
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{access_log}"
+flush_interval_ms = 100
+
+{deny}{ro}{small}{rl}{hdr}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        access_log = tp(&access_log),
+        deny = route("/deny/*", "denied_ips = [\"127.0.0.1\"]"),
+        ro = route("/ro/*", "allowed_methods = [\"GET\"]"),
+        small = route("/small/*", "max_request_body_size = 10"),
+        rl = route("/rl/*", "rate_limit_requests_per_min = 1"),
+        hdr = route("/hdr/*", "max_request_header_size = 1024"),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let port = ports.clear;
+    let status = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]| {
+        http1_request(port, method, path, headers, body)
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}\n{}", veil.log()))
+            .status
+    };
+    let big = "b".repeat(10 * 1024);
+    let mid = "m".repeat(2 * 1024);
+    let long_path = format!("/long-p{}", "p".repeat(9 * 1024));
+    // (パス, 期待するステータス)
+    let mut expect: Vec<(String, u16)> = Vec::new();
+    let mut run = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], want: u16| {
+        assert_eq!(status(method, path, headers, body), want, "{method} {path}");
+        expect.push((path.to_string(), want));
+    };
+    run("GET", "/ok", &[], b"", 200);
+    run("GET", "/deny/x", &[], b"", 403);
+    run("POST", "/ro/x", &[], b"x", 405);
+    run("POST", "/small/x", &[], &[b'x'; 100], 413);
+    run("GET", "/rl/first", &[], b"", 200);
+    run("GET", "/rl/second", &[], b"", 429);
+    run("GET", "/hdr/x", &[("x-mid", mid.as_str())], b"", 431);
+    // veil 全体の上限（経路を決める前）: ヘッダの 8 KB・要求先の 8 KB
+    run("GET", "/big-header", &[("x-big", big.as_str())], b"", 431);
+    run("GET", &long_path, &[], b"", 414);
+    // veil 全体の本文の上限（`Content-Length` だけで断る。本文は送らない）
+    {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(
+            b"POST /huge HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999\r\n\r\n",
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        assert_eq!(parse_http1_response(&raw).unwrap().status, 413, "/huge");
+        expect.push(("/huge".to_string(), 413));
+    }
+    let metrics = http1_get(port, "/__metrics").unwrap().text();
+    for (status, n) in [
+        (200, 2),
+        (403, 1),
+        (405, 1),
+        (413, 2),
+        (429, 1),
+        (431, 2),
+        (414, 1),
+    ] {
+        assert_eq!(
+            requests_with_status(&metrics, status),
+            n,
+            "status {status}: {metrics}\n{}",
+            veil.log()
+        );
+    }
+    // アクセスログ: 要求ごとに 1 行、ステータスは応答と同じ
+    let lines_for = |path: &str| -> Vec<String> {
+        // 長い要求先（414）は先頭だけで探す
+        let needle = if path.len() > 40 {
+            format!("\"path\":\"{}", &path[..40])
+        } else {
+            format!("\"path\":\"{path}\"")
+        };
+        std::fs::read_to_string(&access_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(&needle))
+            .map(str::to_string)
+            .collect()
+    };
+    for (path, want) in &expect {
+        let short = &path[..path.len().min(40)];
+        assert!(
+            wait_until(Duration::from_secs(5), || lines_for(path).len() == 1),
+            "{short}: {:?}",
+            lines_for(path)
+        );
+        assert!(
+            lines_for(path)[0].contains(&format!("\"status\":{want}")),
+            "{short}: {:?}",
             lines_for(path)
         );
     }
