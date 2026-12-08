@@ -19,6 +19,8 @@
 //!   上流へ届かない（見出しと一緒に届いた本文も、上限を見てから送る）。
 //! - B-557: HTTP/1.1 の `[route.security]` の断りと veil 全体の上限の断り（431・414・413）は、アクセスログ・メトリクスに
 //!   1 回ずつ載る（以前は既製の応答を書いて記録せずに閉じていた）。
+//! - B-580: HTTP/1.1 の veil 全体の本文の上限・gRPC の本文の上限（h2c の上流）の 413 は、送信中の本文を読み捨ててから
+//!   閉じる（以前は未読の本文を残して閉じ、RST で応答がクライアントに届かなかった）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -1469,6 +1471,125 @@ fn b555_h1_chunked_body_over_the_limit_gets_413() {
             lines_for(path)
         );
     }
+}
+
+/// B-580 の試験のクライアント: HTTP/1.1 の POST の見出し（`Content-Length: {declared}` と `extra` のヘッダ）と本文の
+/// [`B580_SENT`] バイトを書き（書けなくなったらやめる）、応答を読まずに 300ms 待ってから接続の終わりまで読む。
+/// 戻り値は (読み取りの結果, 読んだバイト列)
+fn b580_post_unread(
+    port: u16,
+    path: &str,
+    declared: usize,
+    extra: &str,
+) -> (std::io::Result<usize>, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}\
+         Content-Length: {declared}\r\n\r\n"
+    );
+    if s.write_all(head.as_bytes()).is_ok() {
+        let _ = s.write_all(&vec![b'p'; B580_SENT]);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut raw = Vec::new();
+    let r = s.read_to_end(&mut raw);
+    (r, raw)
+}
+
+/// B-580 の試験で送る本文の量（veil の読み取りのバッファ 64 KiB と同じ。見出しと合わせて 1 回では読み切れない）
+const B580_SENT: usize = 64 * 1024;
+
+/// B-580 の試験の判定: 413 の応答が 1 つだけ最後まで読め、接続は FIN で終わる（リセットされない）
+fn b580_assert_413(what: &str, read: std::io::Result<usize>, raw: &[u8], log: &str) {
+    assert!(
+        read.is_ok(),
+        "{what}: the response could not be read to the end: {read:?}; got {} bytes\n{log}",
+        raw.len()
+    );
+    let r = parse_http1_response(raw).unwrap_or_else(|e| panic!("{what}: {e}: {raw:?}\n{log}"));
+    assert_eq!(r.status, 413, "{what}: {r:?}\n{log}");
+    assert_eq!(
+        r.header("connection").map(|v| v.to_ascii_lowercase()),
+        Some("close".to_string()),
+        "{what}: {r:?}"
+    );
+    assert_eq!(
+        raw.windows(9).filter(|w| w == b"HTTP/1.1 ").count(),
+        1,
+        "{what}: more than one response: {raw:?}"
+    );
+}
+
+/// B-580: HTTP/1.1 の要求の `Content-Length` が veil 全体の本文の上限（10 MiB）を超えると、本文を読まずに 413 を返す。
+/// クライアントが本文を送り続けていても、送った本文を読み捨ててから閉じるので、応答を読まずに待っていたクライアントも
+/// 413 を最後まで読め、接続は FIN で終わる（以前は未読の本文を残して閉じ、RST で応答が消えた）。1 回だけ数える
+#[test]
+fn b580_h1_global_body_limit_413_is_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let (read, raw) = b580_post_unread(ports.clear, "/huge", 10 * 1024 * 1024 + 1, "");
+    b580_assert_413("/huge", read, &raw, &veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 413), 1, "{metrics}");
+}
+
+/// B-580: HTTP/1.1 の gRPC の要求（`content-type: application/grpc`）を h2c の上流へ中継するルートで、`Content-Length`
+/// が gRPC の本文の上限（1 MiB）を超えると、本文を読まずに 413 を返す。送った本文を読み捨ててから閉じるので、応答を
+/// 読まずに待っていたクライアントも 413 を最後まで読める（以前は未読の本文を残して閉じ、RST で応答が消えた）。
+/// 上流には何も届かず、1 回だけ数える
+#[test]
+fn b580_h1_grpc_body_limit_413_is_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (up, seen) = spawn_recording_h2c_upstream();
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/grpc/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+use_h2c = true
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    // gRPC の上限（1 MiB）を超え、veil 全体の上限とルートの既定の上限（どちらも 10 MiB）より小さい
+    let (read, raw) = b580_post_unread(
+        ports.clear,
+        "/grpc/big",
+        2 * 1024 * 1024,
+        "Content-Type: application/grpc\r\n",
+    );
+    b580_assert_413("/grpc/big", read, &raw, &veil.log());
+    let upstream_seen = seen.lock().unwrap().clone();
+    assert!(upstream_seen.is_empty(), "{upstream_seen:?}");
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 413), 1, "{metrics}");
 }
 
 /// B-557: HTTP/1.1 の `[route.security]` の断り（403・405・413・429・431）と、veil 全体の上限の断り（本文の 413・ヘッダの

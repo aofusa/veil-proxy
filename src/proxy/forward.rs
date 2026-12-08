@@ -287,6 +287,9 @@ pub(super) async fn handle_proxy(
             if is_grpc && content_length > MAX_GRPC_BODY_SIZE {
                 let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
                 let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(err_buf)).await;
+                // 本文を読まずに断った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で応答が届かない。
+                // B-102。下の本文の読み取りの失敗と同じ。B-580）
+                lingering_drain_before_close(&mut client_stream).await;
                 Some((client_stream, 413, 0, true))
             } else {
                 // B-420: 上流の h2c へは本文の全量を送る。以前は見出しと一緒に読めた分だけを送って END_STREAM にし、

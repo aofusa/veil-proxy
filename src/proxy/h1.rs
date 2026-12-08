@@ -542,6 +542,8 @@ pub(super) async fn handle_requests(
                         413,
                         client_ip,
                     );
+                    // 未読の本文を残して閉じると RST で 413 が届かない（B-102。`[route.security]` の 413 と同じ。B-580）
+                    lingering_drain_before_close(&mut tls_stream).await;
                     return;
                 }
 
