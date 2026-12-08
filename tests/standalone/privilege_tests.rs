@@ -276,7 +276,7 @@ fn proc_status(pid: i32, key: &str) -> Vec<String> {
 
 /// `/proc/net/tcp`・`/proc/net/udp` から、`127.0.0.1:port` で待ち受けているソケットの持ち主の uid を集める
 /// （TCP は LISTEN のものだけ。確立済み・TIME_WAIT の接続のソケットも同じローカルのアドレスで並ぶ）
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "http3", feature = "l4-proxy"))]
 fn socket_owner_uids(table: &str, port: u16) -> Vec<u32> {
     let want = format!("0100007F:{port:04X}");
     std::fs::read_to_string(format!("/proc/net/{table}"))
@@ -716,7 +716,10 @@ fn privileged_sandbox_namespaces_cover_every_thread() {
 // ===================== B-514: Landlock の外に残るスレッド =====================
 
 /// 各スレッドの名前（`comm`。15 文字まで）と `NoNewPrivs` の値
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "acme", feature = "wasm", feature = "vds")
+))]
 fn thread_no_new_privs(pid: i32) -> Vec<(String, String)> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
@@ -740,7 +743,7 @@ fn thread_no_new_privs(pid: i32) -> Vec<(String, String)> {
 ///
 /// この構成では、no_new_privs を持つのは Landlock を掛けたスレッドと、その後にそのスレッドが作ったスレッドだけ
 /// なので（seccomp の TSYNC は全スレッドへ配る）、スレッドごとに Landlock の中か外かを `/proc` で見分けられる。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(feature = "acme", feature = "wasm")))]
 fn landlock_only_security(paths: &str) -> String {
     format!(
         r#"[security]

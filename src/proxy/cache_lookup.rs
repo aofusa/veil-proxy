@@ -245,7 +245,7 @@ fn hit_keeps(
 /// `add_response_headers` を当てて `x-cache` を付ける（上流から中継する応答と同じ方針。Proxy-Wasm の応答の段は通らない。
 /// ヘッダは写さない）。`security` が `None` なら方針は当てない（HTTP/3 のストリーミングの経路はメインループが当てる）。
 /// `own_server` は自分の `server` を付ける応答（保存した上流の `server` を落とす）
-#[cfg(any(feature = "http2", feature = "http3", test))]
+#[cfg(any(feature = "http2", feature = "http3", all(test, feature = "cache")))]
 pub(crate) fn push_hit_headers(
     out: &mut Vec<(Bytes, Bytes)>,
     hit: &CacheHit,

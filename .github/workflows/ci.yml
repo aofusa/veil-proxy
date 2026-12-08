@@ -77,6 +77,8 @@ jobs:
       # HTTP/2 の差し替え口（`H2Service`・`H2StreamPlan`）や Proxy-Wasm のエンジンを本体と共有するので、本体の型を変えると
       # ここだけ壊れる
       - run: cargo clippy --all-targets --features full,mesh-istio,mesh-linkerd -- -D warnings
+      # B-585: feature を全部外した構成（`full` では使われて見えない未使用のコード）もここで見る
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
 
   # F-239: docs.rs と同じ構成（full + api）で API 文書をビルドし、壊れたリンクと doctest の失敗を検出する。
   docs:
