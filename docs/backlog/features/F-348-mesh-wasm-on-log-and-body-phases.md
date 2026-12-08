@@ -2,6 +2,8 @@
 
 **状態: 未着手（2026-12-07、[F-336](F-336-wasm-on-log-response-values.md) 第 1 段の D5 で分けた。コードを読んだだけ）**
 
+ガイド（英日）の `mesh.md` の WasmPlugin の項に、この制限を書いた（2026-12-08）。
+
 ## 現状
 
 - メッシュのデータプレーンの Proxy-Wasm（`src/mesh/wasm.rs`。呼び出しは `src/mesh/l7.rs` の `wasm::on_request`・`wasm::on_response`）は、
@@ -11,8 +13,9 @@
   （段をまたいで状態を持つ・`proxy_on_delete`）も、F-336 の `on_log` から見える値（応答のステータス・ローカル応答のヘッダ・
   `source.address`）も無い。
 - Envoy は WasmPlugin のフィルタの全部の段と `onLog` を呼ぶ。アクセスログ・メトリクスを `proxy_on_log` で書くフィルタ（Istio の
-  stats のような Wasm の拡張）や、本文を見るフィルタは、veil のメッシュでは黙って働かない。ガイドの `mesh.md` の WasmPlugin の項は
-  この違いを書いていない。
+  stats のような Wasm の拡張）や、本文を見るフィルタは、veil のメッシュでは黙って働かない。ガイドの `mesh.md` の WasmPlugin の項には、
+  呼ぶ段が要求ヘッダと応答ヘッダだけであることを書いた（2026-12-08。コードで確かめた: `src/mesh/wasm.rs` の入口は `on_request`・`on_response`
+  の 2 つだけで、`src/mesh/l7.rs` の呼び出しもこの 2 つ）。
 
 ## 案
 
@@ -21,14 +24,14 @@
 - 本文の段は溜める経路が要る（ルートのモジュールのどれかが `allow_*_body_read` を持つときだけ。HCM の経路の流し方を変える）。
 - WasmPlugin の無い HCM の費用を変えない（今の `Ran` が空の分岐のまま）。
 - 実装の前でも、ガイド（英日）の `mesh.md` の WasmPlugin の項に、呼ぶ段が要求ヘッダと応答ヘッダだけであることを書いてよい
-  （F-336 では範囲外としてガイドを変えていない）。
+  （F-336 では範囲外としてガイドを変えていない。2026-12-08 に書いた）。
 
 ## 受け入れ条件
 
 - kind の Istio（サイドカー・ambient の waypoint）で、WasmPlugin の `proxy_on_log` が 1 要求に 1 回呼ばれ、応答のステータスが見える。
   本文の段がフィルタの書き換えを上流・クライアントへ届ける。
 - WasmPlugin の無い HCM の 1 要求の費用が変わらない（交互 A/B）。
-- ガイド（英日）の `mesh.md` の WasmPlugin の項に、呼ぶ段を書く。
+- ガイド（英日）の `mesh.md` の WasmPlugin の項に、呼ぶ段を書く（2026-12-08 に制限として書いた。実装後は、全部の段を呼ぶ記述に直す）。
 
 ## 関連
 

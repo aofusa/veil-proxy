@@ -85,6 +85,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   the default, or `FAIL_OPEN`; Envoy's `failure_policy` `FAIL_CLOSED`/`FAIL_OPEN`/`FAIL_RELOAD`) maps to veil's
   `failure_policy` (see [Proxy-Wasm failure handling](wasm.md#failure-handling)): a failing filter answers 503 or is
   skipped. With `FAIL_OPEN`, a module that cannot be loaded is skipped instead of rejecting the configuration.
+  The mesh data plane calls a filter only in the request-headers and response-headers phases, each with a fresh
+  context. It does not call `proxy_on_log`, the request and response body phases or the trailer phases, so filters that
+  write access logs or metrics in `proxy_on_log`, or that read bodies, do not work there yet.
 - Gateways: HTTP, HTTPS `SIMPLE` / `MUTUAL` with `credentialName`, TLS `PASSTHROUGH` (SNI), egress gateway,
   Gateway API `HTTPRoute`.
 - Ambient: veil as the **waypoint** (HBONE: HTTP/2 CONNECT over mTLS on 15008, Envoy's internal listeners,

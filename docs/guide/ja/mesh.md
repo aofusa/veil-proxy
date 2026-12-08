@@ -81,6 +81,9 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   `FAIL_OPEN`。Envoy の `failure_policy` では `FAIL_CLOSED`・`FAIL_OPEN`・`FAIL_RELOAD`）は veil の `failure_policy` になります
   （[Proxy-Wasm の失敗の扱い](wasm.md#失敗の扱い)）。失敗したフィルタは 503 を返すか、飛ばされます。`FAIL_OPEN` では読み込めない
   モジュールも設定を拒否せずに飛ばします。
+  メッシュのデータプレーンがフィルタを呼ぶ段は、要求ヘッダと応答ヘッダだけで、段ごとに新しい context を作ります。`proxy_on_log`・
+  要求と応答の本文の段・トレーラの段は呼ばないので、アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタは
+  まだ動きません。
 - ゲートウェイ: HTTP、`credentialName` の HTTPS `SIMPLE` / `MUTUAL`、TLS の `PASSTHROUGH`（SNI）、egress ゲートウェイ、
   Gateway API の `HTTPRoute`。
 - ambient: veil を **waypoint** にします（HBONE: 15008 の mTLS の上の HTTP/2 CONNECT、Envoy の内部リスナー、
