@@ -6,10 +6,15 @@
 /// HTTP/3 のフィールドセクション（HEADERS フレーム）の検査結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum H3FieldSection {
-    /// 疑似ヘッダを持ち、リクエストの必須要件を満たす（新規リクエスト）。
-    Request,
+    /// 疑似ヘッダを持ち、リクエストの必須要件を満たす（新規リクエスト）。`content_length` は `content-length` の値
+    /// （無ければ `None`。B-556）
+    Request { content_length: Option<u64> },
     /// 疑似ヘッダを 1 つも持たない（既存ストリームなら trailers、新規ストリームなら malformed）。
     NoPseudo,
+    /// リクエストの必須要件は満たすが、`content-length` が不正（`1*DIGIT` でない・食い違う重複・u64 を超える。
+    /// RFC 9114 §4.1.2・RFC 9110 §8.6）。新規リクエストなら呼び出し側がストリームのエラー（H3_MESSAGE_ERROR）で断る
+    /// （B-556）
+    BadContentLength,
 }
 
 /// RFC 9114 §4.1.2 / §4.2 / §4.3.1 に従ってフィールドセクションを検査する。
@@ -24,6 +29,10 @@ pub(crate) enum H3FieldSection {
 ///
 /// quiche の h3 層はこれらを検査しないため、無ければ `:method` 欠落を GET と見なす等で
 /// malformed なリクエストに 200 を返していた（h3spec で検出）。
+///
+/// B-556: 同じ走査で `content-length` も読む（値は `1*DIGIT`。同じ数の重複・並びは 1 つの数）。読めない・食い違う
+/// 値は、ほかの検査を全部通ったときに [`H3FieldSection::BadContentLength`] になる（ほかの malformed が先。trailers
+/// の `content-length` は見ない）。
 ///
 /// ホットパス（リクエストごと）: 確保なし・フィールド列を 1 回走査するだけ。
 pub(crate) fn h3_check_field_section<'a, I>(
@@ -43,6 +52,8 @@ where
     let mut is_connect = false;
     let mut host_seen = false;
     let mut scheme_needs_authority = false;
+    let mut content_length: Option<u64> = None;
+    let mut content_length_bad = false;
     for (name, value) in fields {
         // F-236（F2）: 値に CR・LF・NUL・前後の空白があれば malformed（RFC 9114 §4.2）
         if !crate::http_utils::is_valid_h2_field_value(value) {
@@ -96,6 +107,12 @@ where
                 | b"upgrade" => return Err("connection-specific field"),
                 b"te" if value != b"trailers" => return Err("te other than trailers"),
                 b"host" => host_seen = true,
+                b"content-length" => match crate::http_utils::parse_content_length_field(value) {
+                    Some(n) if content_length.is_none_or(|prev| prev == n) => {
+                        content_length = Some(n)
+                    }
+                    _ => content_length_bad = true,
+                },
                 _ => {}
             }
         }
@@ -128,5 +145,8 @@ where
         // §4.3.1: http/https は authority 成分が必須 → :authority か Host のどちらかが要る。
         return Err("missing :authority and host");
     }
-    Ok(H3FieldSection::Request)
+    if content_length_bad {
+        return Ok(H3FieldSection::BadContentLength);
+    }
+    Ok(H3FieldSection::Request { content_length })
 }

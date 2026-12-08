@@ -681,6 +681,12 @@ veil enforces these checks on requests and protocols without any configuration, 
   whitespace; `:method` must be a token and `:path` must not contain spaces or control characters (RFC 9113 §8.2.1,
   RFC 9114 §4.2). HTTP/2 refuses a violation with a stream error and HTTP/3 closes the connection with
   `H3_MESSAGE_ERROR`, so a violation can never reach an HTTP/1.1 upstream.
+- An HTTP/2 or HTTP/3 request's `content-length` must be digits only (repeated fields, or a comma-separated list,
+  are accepted only when every value is the same, and count once) and must equal the length of the body the client
+  sends (RFC 9110 §8.6, RFC 9113 §8.1.1, RFC 9114 §4.1.2). Otherwise the request is reset without a response
+  (HTTP/2: `RST_STREAM(PROTOCOL_ERROR)`; HTTP/3: `H3_MESSAGE_ERROR` on that stream), a body longer than declared is
+  refused as soon as it exceeds the value, the upstream never receives the request complete, and the connection
+  stays usable. HTTP/1.1 answers 400 to a `Content-Length` that is not digits only or appears more than once.
 - `remove_request_headers` / `add_request_headers` apply to every client and upstream protocol.
 - `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `Forwarded` from clients outside
   `[route.security] trusted_proxies` are not forwarded; `X-Forwarded-For` carries the client IP instead

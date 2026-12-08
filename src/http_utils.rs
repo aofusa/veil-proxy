@@ -1045,6 +1045,22 @@ pub(crate) fn parse_content_length(value: &[u8]) -> Option<u64> {
     Some(n)
 }
 
+/// HTTP/2・HTTP/3 の要求の `content-length` のフィールドの値を読む（B-556。RFC 9110 §8.6）。値は `1*DIGIT`（前後の
+/// SP・HTAB だけ許す）。同じ数を `,` で並べた値（`5, 5`。前段が重複したフィールドをつないだもの）は 1 つの数として
+/// 受ける。数字以外・空の要素・異なる数の並び・u64 を超える値は `None`（不正な要求）。確保しない
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) fn parse_content_length_field(value: &[u8]) -> Option<u64> {
+    let mut out = None;
+    for part in value.split(|&b| b == b',') {
+        let n = parse_content_length(part)?;
+        if out.is_some_and(|prev| prev != n) {
+            return None;
+        }
+        out = Some(n);
+    }
+    out
+}
+
 /// `Redirect` のルートの `Location` を作る（HTTP/1.1・HTTP/2・HTTP/3 で共通）。
 ///
 /// - `$request_uri` は要求のパス全体、`$path` はルートの接頭辞を除いた残り。
@@ -2812,6 +2828,34 @@ mod chunked_span_tests {
             b"5,5",
         ] {
             assert_eq!(parse_content_length(bad), None, "{:?}", bad);
+        }
+    }
+
+    /// B-556: HTTP/2・HTTP/3 の `content-length` の値は数字だけ。同じ数の並びは 1 つの数として受ける
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn parse_content_length_field_accepts_identical_lists_only() {
+        assert_eq!(parse_content_length_field(b"5"), Some(5));
+        assert_eq!(parse_content_length_field(b"5, 5"), Some(5));
+        assert_eq!(parse_content_length_field(b"5,5,5"), Some(5));
+        assert_eq!(parse_content_length_field(b"0"), Some(0));
+        assert_eq!(
+            parse_content_length_field(b"18446744073709551615"),
+            Some(u64::MAX)
+        );
+        for bad in [
+            &b"abc"[..],
+            b"1, 2",
+            b"5,",
+            b",5",
+            b"5,,5",
+            b"",
+            b"+5",
+            b"5 5",
+            b"18446744073709551616",
+            b"99999999999999999999999",
+        ] {
+            assert_eq!(parse_content_length_field(bad), None, "{:?}", bad);
         }
     }
 

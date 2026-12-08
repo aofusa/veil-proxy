@@ -250,6 +250,11 @@ pub(super) fn drive_request_pump(
                     if let Some(w) = ps.recv_watch.as_mut() {
                         w.last = crate::runtime::time::coarse_now();
                     }
+                    // B-556: `content-length` より長い本文は malformed（上流へ宣言より多く送らない）
+                    if ps.req_declared.is_some_and(|d| ps.req_bytes_total > d) {
+                        ps.reject_body_length(conn, stream_id);
+                        return true;
+                    }
                     // ボディ上限チェック（0 = 無制限）。
                     if ps.max_request_body > 0 && ps.req_bytes_total > ps.max_request_body {
                         ps.req_too_large = true;
@@ -301,6 +306,12 @@ pub(super) fn drive_request_pump(
 
     // 3. クライアント END_STREAM 受信かつ全消化なら送信端を閉じて EOF 伝播。
     if ps.req_eof_seen && ps.req_pending.is_empty() && !ps.req_readable {
+        // B-556: 本文の終わりで `content-length` と合わなければ malformed。`finish` しない（上流へ本文の終わりを
+        // 送らない。B-277）
+        if ps.req_declared.is_some_and(|d| d != ps.req_bytes_total) {
+            ps.reject_body_length(conn, stream_id);
+            return true;
+        }
         // `finish` で正常な終わり（それ以外で閉じた（リセット・上限超過）ものは途中で切れた終わり。B-187）
         if let Some(tx) = ps.req_tx.take() {
             tx.finish();

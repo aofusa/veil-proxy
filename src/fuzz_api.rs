@@ -286,8 +286,13 @@ pub fn h3_field_section_smoke(data: &[u8]) {
     // 拡張 CONNECT（F-288）を広告していないときと、しているときの両方
     for extended_connect in [false, true] {
         match h3_check_field_section(fields(), extended_connect) {
-            Ok(H3FieldSection::Request) => {
+            Ok(H3FieldSection::Request { content_length }) => {
                 assert!(fields().any(|(n, _)| n == b":method"));
+                // B-556: `content-length` があれば読めた値
+                assert_eq!(
+                    content_length.is_some(),
+                    fields().any(|(n, _)| n == b"content-length")
+                );
                 assert!(fields().all(|(_, v)| crate::http_utils::is_valid_h2_field_value(v)));
                 if fields().any(|(n, _)| n == b":protocol") {
                     assert!(extended_connect);
@@ -296,6 +301,9 @@ pub fn h3_field_section_smoke(data: &[u8]) {
             }
             Ok(H3FieldSection::NoPseudo) => {
                 assert!(fields().all(|(n, _)| n.first() != Some(&b':')));
+            }
+            Ok(H3FieldSection::BadContentLength) => {
+                assert!(fields().any(|(n, _)| n == b"content-length"));
             }
             Err(_) => {}
         }
@@ -376,6 +384,8 @@ mod f279_smoke_tests {
             b":method:GET\n:method:GET",
             b"x:1\n:path:/",
             b":method:GET\n:scheme:https\n:path:/\nhost:a\nx:v\r",
+            b":method:POST\n:scheme:https\n:path:/\n:authority:a\ncontent-length:5",
+            b":method:POST\n:scheme:https\n:path:/\n:authority:a\ncontent-length:1, 2",
             b"",
         ] {
             h3_field_section_smoke(input);

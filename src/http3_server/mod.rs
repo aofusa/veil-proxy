@@ -895,6 +895,9 @@ struct ProxyStream {
     max_request_body: u64,
     /// ボディ上限超過（413 + ストリームリセット）。
     req_too_large: bool,
+    /// `content-length` の値（受け取った本文の長さと照らし合わせる。超えたら・本文の終わりで合わなければ
+    /// H3_MESSAGE_ERROR。B-556）
+    req_declared: Option<u64>,
     /// `[route.traffic.cors]` の実際の応答に足すヘッダ（F-273。ストリーミング経路だけ。バッファ経路は
     /// `H3BufferedTask` が head を送るときに足す）
     cors: Option<std::sync::Arc<crate::route_cors::CorsActual>>,
@@ -929,6 +932,7 @@ impl ProxyStream {
             req_bytes_total: 0,
             max_request_body,
             req_too_large: false,
+            req_declared: None,
             cors: None,
             resp_policy: None,
             recv_watch: None,
@@ -942,13 +946,26 @@ impl ProxyStream {
     ///
     /// B-362: 上限の検査は pump の `recv_body` の後にしかなく、本文の全量が見出しと同じ束で届くと
     /// Content-Length の無い要求は上限を素通りして上流へ送られていた。
+    ///
+    /// B-556: 本文が `content-length` より長い・本文の無い（HEADERS で終わった）要求の長さが `content-length` と合わない
+    /// ときは、ストリームを H3_MESSAGE_ERROR で閉じて `false` を返す（[`Self::reject_body_length`]）。
     fn take_first_body(
         &mut self,
         conn: &mut H3Conn,
         stream_id: u64,
         body: Option<BytesMut>,
     ) -> bool {
-        let Some(body) = body.filter(|b| !b.is_empty()) else {
+        let body = body.filter(|b| !b.is_empty());
+        let len = body.as_ref().map_or(0, |b| b.len() as u64);
+        if self
+            .req_declared
+            .is_some_and(|n| len > n || (self.req_eof_seen && len != n))
+        {
+            self.req_bytes_total += len;
+            self.reject_body_length(conn, stream_id);
+            return false;
+        }
+        let Some(body) = body else {
             return true;
         };
         self.req_bytes_total += body.len() as u64;
@@ -961,6 +978,26 @@ impl ProxyStream {
         }
         self.req_pending.push_back(body.freeze());
         true
+    }
+
+    /// B-556: 受け取った本文の長さが `content-length` と合わない（超えた・本文の終わりで足りない）要求（RFC 9114
+    /// §4.1.2 の malformed）。このストリームを H3_MESSAGE_ERROR で両方向とも閉じ（接続は続く）、上流への本文は終わりを
+    /// 送らずに切る（チャネルを `finish` せずに捨てる。B-277）。応答は送らず、`drive_proxy_stream` が終わった
+    /// ストリームとして除く
+    fn reject_body_length(&mut self, conn: &mut H3Conn, stream_id: u64) {
+        debug!(
+            "[HTTP/3] request body length {} does not match content-length {:?} on stream {}",
+            self.req_bytes_total, self.req_declared, stream_id
+        );
+        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Read, H3_MESSAGE_ERROR);
+        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, H3_MESSAGE_ERROR);
+        self.req_tx = None;
+        self.req_pending.clear();
+        self.req_readable = false;
+        self.head_pending = None;
+        self.body_pending = None;
+        self.need_fin = false;
+        self.resp_fin_sent = true;
     }
 
     /// 応答の続きをフロー制御・輻輳で送れずに保留している（B-487 の見張りの対象）
@@ -990,6 +1027,7 @@ impl ProxyStream {
             req_bytes_total: 0,
             max_request_body: 0,
             req_too_large: false,
+            req_declared: None,
             cors: None,
             resp_policy: None,
             recv_watch: None,
@@ -1015,6 +1053,8 @@ struct BufferedReq {
     headers: Vec<h3::Header>,
     /// END_STREAM 受信済み（= 処理可能）。
     end: bool,
+    /// `content-length` の値（本文の終わりで受け取った長さと照らし合わせる。B-556）
+    declared: Option<u64>,
     /// 本文の受信の見張り（B-274）
     recv_watch: Option<RecvWatch>,
     /// 応答を送れない状態で打ち切るまでの秒数（`buffering = "full"` のルートの `client_write_timeout_secs`。
@@ -1248,7 +1288,8 @@ struct Http3Handler {
     /// F-168 P3: `process_h3_events` の新規 Headers 一時収集バッファ（再利用）。
     /// リクエストごとの `Vec` 確保をなくすため、`process_h3_events` が `mem::take` で
     /// 借り出して使い、末尾で `clear()` してから本フィールドへ戻す。
-    ev_new_headers: Vec<(u64, Vec<h3::Header>, bool)>,
+    /// 要素は (ストリーム ID, ヘッダ, 本文が続くか, `content-length` の値。B-556)
+    ev_new_headers: Vec<(u64, Vec<h3::Header>, bool, Option<u64>)>,
     /// F-168 P3: `process_h3_events` の Finished ストリーム ID 一時収集バッファ（再利用）。
     /// 用法は `ev_new_headers` と同じ。
     ev_finished: Vec<u64>,
@@ -1613,9 +1654,12 @@ impl Http3Handler {
                         // 既にリクエストを受け付けたストリームの 2 つ目のセクションは trailers。
                         let known_stream = self.proxy_streams.contains_key(&stream_id)
                             || self.buffered_reqs.contains_key(&stream_id)
-                            || new_headers.iter().any(|(id, _, _)| *id == stream_id);
+                            || new_headers.iter().any(|(id, ..)| *id == stream_id);
                         match section {
-                            Ok(H3FieldSection::Request) if !known_stream => {
+                            Ok(
+                                sec @ (H3FieldSection::Request { .. }
+                                | H3FieldSection::BadContentLength),
+                            ) if !known_stream => {
                                 if self.goaway_id.is_some_and(|g| stream_id >= g) {
                                     // F-187: GOAWAY の後に始まった要求は処理しない（再送してよい）。
                                     let _ = self.conn.stream_shutdown(
@@ -1630,6 +1674,26 @@ impl Http3Handler {
                                     );
                                 } else {
                                     self.next_req_stream = self.next_req_stream.max(stream_id + 4);
+                                    // B-556: `content-length` の不正な要求（RFC 9114 §4.1.2 の malformed）は、この
+                                    // ストリームだけを H3_MESSAGE_ERROR で閉じる（B-385 と同じ。接続はそのまま使える。
+                                    // 以前は値を読めなければ宣言なしとして中継した）
+                                    let H3FieldSection::Request { content_length } = sec else {
+                                        debug!(
+                                            "[HTTP/3] malformed content-length on stream {} from {}",
+                                            stream_id, self.peer_addr
+                                        );
+                                        let _ = self.conn.stream_shutdown(
+                                            stream_id,
+                                            quiche::Shutdown::Read,
+                                            H3_MESSAGE_ERROR,
+                                        );
+                                        let _ = self.conn.stream_shutdown(
+                                            stream_id,
+                                            quiche::Shutdown::Write,
+                                            H3_MESSAGE_ERROR,
+                                        );
+                                        continue;
+                                    };
                                     // :path を正規化する（ルートの照合・検査・上流への要求に同じパスを使う。
                                     // F-236 の再走査の F7）。要るときだけ作り直す
                                     let mut list = list;
@@ -1661,7 +1725,12 @@ impl Http3Handler {
                                     }
                                     // B-489: 分けて送られた cookie（RFC 9114 §4.2.1）を 1 つにつなぐ
                                     h3_merge_cookie_crumbs(&mut list);
-                                    new_headers.push((stream_id, list, more_frames));
+                                    new_headers.push((
+                                        stream_id,
+                                        list,
+                                        more_frames,
+                                        content_length,
+                                    ));
                                 }
                             }
                             // trailers: 上流へは転送しない（従来は新規リクエストとして再分類していた）。
@@ -1679,7 +1748,10 @@ impl Http3Handler {
                             other => {
                                 let reason = match other {
                                     Err(r) => r,
-                                    Ok(H3FieldSection::Request) => "pseudo-headers in trailers",
+                                    Ok(
+                                        H3FieldSection::Request { .. }
+                                        | H3FieldSection::BadContentLength,
+                                    ) => "pseudo-headers in trailers",
                                     Ok(H3FieldSection::NoPseudo) => "missing :method",
                                 };
                                 // RFC 9114 §4.1.2: malformed はストリームエラー
@@ -1709,7 +1781,7 @@ impl Http3Handler {
                                     }
                                     true
                                 }
-                                None => new_headers.iter().any(|(id, _, _)| *id == stream_id),
+                                None => new_headers.iter().any(|(id, ..)| *id == stream_id),
                             };
                             if !tracked {
                                 // B-368: 応答を済ませて追跡していないストリーム（即時応答・完了）の本文は溜めない
@@ -1786,10 +1858,10 @@ impl Http3Handler {
         // --- 新規 Headers を分類して振り分け ---
         // F-168 P3: `drain(..)` で回すことで `new_headers` 自体の確保容量を維持する
         // （ムーブで回すと Vec の所有権ごと失われ、次回また確保が必要になる）。
-        for (stream_id, headers, more_frames) in new_headers.drain(..) {
+        for (stream_id, headers, more_frames, content_length) in new_headers.drain(..) {
             // F-99: リクエストストリーム open をメトリクス計上
             self.metric_stream_open(stream_id);
-            let decision = self.classify(stream_id, &headers, more_frames);
+            let decision = self.classify(stream_id, &headers, more_frames, content_length);
             // バッファ経路の要求だけが使う（ほかの経路ではここで捨てる。F-324）
             let routed = self.classify_routed.take();
             match decision {
@@ -1799,6 +1871,7 @@ impl Http3Handler {
                         crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
                     let mut ps =
                         ProxyStream::new(resp_rx, req_tx, more_frames, params.max_request_body);
+                    ps.req_declared = content_length;
                     ps.cors = params.cors.clone();
                     ps.resp_policy = params.resp_policy.clone();
                     if more_frames {
@@ -1820,6 +1893,7 @@ impl Http3Handler {
                     let (resp_tx, resp_rx) =
                         crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
                     let mut ps = ProxyStream::new(resp_rx, req_tx, more_frames, h.max_request_body);
+                    ps.req_declared = content_length;
                     ps.cors = h.cors.clone();
                     ps.recv_watch = RecvWatch::new(self.classify_body_timeout);
                     if ps.recv_watch.is_some() {
@@ -1853,6 +1927,7 @@ impl Http3Handler {
                         BufferedReq {
                             headers,
                             end: !more_frames,
+                            declared: content_length,
                             recv_watch,
                             send_timeout: self.classify_send_timeout,
                             #[cfg(feature = "wasm")]
@@ -1940,6 +2015,19 @@ impl Http3Handler {
                 .remove(&stream_id)
                 .map(BytesMut::freeze)
                 .unwrap_or_default();
+            // B-556: 本文の長さが `content-length` と合わない要求（RFC 9114 §4.1.2 の malformed）は処理しない。
+            // このストリームを H3_MESSAGE_ERROR で閉じる（以前は受け取った本文のまま処理した）
+            if br.declared.is_some_and(|n| n != body.len() as u64) {
+                debug!(
+                    "[HTTP/3] request body length does not match content-length on stream {} from {}",
+                    stream_id, self.peer_addr
+                );
+                let _ =
+                    self.conn
+                        .stream_shutdown(stream_id, quiche::Shutdown::Write, H3_MESSAGE_ERROR);
+                self.metric_stream_close(stream_id);
+                continue;
+            }
             // B-97: メインループでは await せず、要求 Future をメインループへ渡す（`new_buffered`）。
             // 応答はストリーミング経路と同じ `ProxyStream` で送出し、完了時に
             // `drive_proxy_streams` がメトリクスを閉じる。
@@ -2039,7 +2127,15 @@ impl Http3Handler {
     /// TLS・サーバ選択失敗）は `Buffer` を返し、既存の `handle_request` が処理する。
     /// 検査を通した後で `Buffer` にする要求は、検査したルートと検査の印を `classify_buffer` でタスクへ渡す（タスクは
     /// 検査し直さず、ルートも引き直さない。B-552・B-553）。
-    fn classify(&mut self, stream_id: u64, headers: &[h3::Header], more_frames: bool) -> Decision {
+    ///
+    /// `declared` は `h3_check_field_section` が読んだ `content-length` の値（ヘッダを読み直さない。B-556）。
+    fn classify(
+        &mut self,
+        stream_id: u64,
+        headers: &[h3::Header],
+        more_frames: bool,
+        declared: Option<u64>,
+    ) -> Decision {
         self.classify_body_timeout = 0;
         self.classify_send_timeout = None;
         self.classify_routed = None;
@@ -2048,7 +2144,7 @@ impl Http3Handler {
         let mut path: Option<&[u8]> = None;
         let mut authority: &[u8] = b"";
         let mut protocol: Option<&[u8]> = None;
-        let mut content_length: usize = 0;
+        let content_length = declared.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let mut accept_encoding: Option<&[u8]> = None;
         let mut user_agent: &[u8] = b"";
         for h in headers {
@@ -2062,10 +2158,6 @@ impl Http3Handler {
             } else if name == b":protocol" {
                 // 拡張 CONNECT（`h3_check_field_section` が広告済みの CONNECT にだけ許している。F-288）
                 protocol = Some(h.value());
-            } else if name.eq_ignore_ascii_case(b"content-length") {
-                if let Ok(s) = std::str::from_utf8(h.value()) {
-                    content_length = s.trim().parse().unwrap_or(0);
-                }
             } else if name.eq_ignore_ascii_case(b"accept-encoding") {
                 accept_encoding = Some(h.value());
             } else if name.eq_ignore_ascii_case(b"user-agent") {
@@ -2950,6 +3042,11 @@ mod tests {
         assert_eq!(conns.capacity(), small);
     }
 
+    /// `content-length` の無い要求
+    const REQUEST: H3FieldSection = H3FieldSection::Request {
+        content_length: None,
+    };
+
     fn check(fields: &[(&str, &str)]) -> Result<H3FieldSection, &'static str> {
         h3_check_field_section(
             fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())),
@@ -2974,7 +3071,7 @@ mod tests {
             (":authority", "example.com"),
             (":path", "/chat"),
         ];
-        assert_eq!(check_ext(&ext), Ok(H3FieldSection::Request));
+        assert_eq!(check_ext(&ext), Ok(REQUEST));
         // 広告していなければ malformed のまま
         assert!(check(&ext).is_err());
         // CONNECT 以外の :protocol は malformed
@@ -2996,7 +3093,7 @@ mod tests {
         // 素の CONNECT は従来どおり
         assert_eq!(
             check_ext(&[(":method", "CONNECT"), (":authority", "example.com:443")]),
-            Ok(H3FieldSection::Request)
+            Ok(REQUEST)
         );
     }
 
@@ -3041,11 +3138,11 @@ mod tests {
 
     #[test]
     fn test_h3_field_section_accepts_valid_request_and_trailers() {
-        assert_eq!(check(&GOOD), Ok(H3FieldSection::Request));
+        assert_eq!(check(&GOOD), Ok(REQUEST));
         let mut with_regular = GOOD.to_vec();
         with_regular.push(("user-agent", "x"));
         with_regular.push(("te", "trailers"));
-        assert_eq!(check(&with_regular), Ok(H3FieldSection::Request));
+        assert_eq!(check(&with_regular), Ok(REQUEST));
         // :authority は Host で代替できる。
         assert_eq!(
             check(&[
@@ -3054,14 +3151,56 @@ mod tests {
                 (":path", "/"),
                 ("host", "example.com"),
             ]),
-            Ok(H3FieldSection::Request)
+            Ok(REQUEST)
         );
         assert_eq!(
             check(&[(":method", "CONNECT"), (":authority", "example.com:443")]),
-            Ok(H3FieldSection::Request)
+            Ok(REQUEST)
         );
         assert_eq!(check(&[("grpc-status", "0")]), Ok(H3FieldSection::NoPseudo));
         assert_eq!(check(&[]), Ok(H3FieldSection::NoPseudo));
+    }
+
+    /// B-556: `content-length` は検査と同じ走査で読む（値は `1*DIGIT`、同じ値の重複・並びは 1 つの値）。不正な値は
+    /// `BadContentLength`（呼び出し側がストリームを H3_MESSAGE_ERROR で閉じる）。ほかの malformed が先。trailers の
+    /// `content-length` は見ない
+    #[test]
+    fn test_h3_field_section_content_length() {
+        let with = |cls: &[&'static str]| {
+            let mut f = GOOD.to_vec();
+            for v in cls {
+                f.push(("content-length", *v));
+            }
+            check(&f)
+        };
+        let five: Result<H3FieldSection, &'static str> = Ok(H3FieldSection::Request {
+            content_length: Some(5),
+        });
+        assert_eq!(with(&["5"]), five);
+        assert_eq!(with(&["5", "5"]), five);
+        assert_eq!(with(&["5, 5"]), five);
+        let bads: [&[&'static str]; 6] = [
+            &["abc"],
+            &["1, 2"],
+            &["1", "2"],
+            &["-1"],
+            &["18446744073709551616"],
+            &[""],
+        ];
+        for bad in bads {
+            assert_eq!(with(bad), Ok(H3FieldSection::BadContentLength), "{bad:?}");
+        }
+        // ほかの malformed が先（接続のエラーのまま）
+        assert!(check(&[
+            (":method", "GET"),
+            (":path", "/"),
+            ("content-length", "abc")
+        ])
+        .is_err());
+        assert_eq!(
+            check(&[("content-length", "abc")]),
+            Ok(H3FieldSection::NoPseudo)
+        );
     }
 
     #[test]

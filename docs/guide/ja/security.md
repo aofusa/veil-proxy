@@ -662,6 +662,11 @@ Veilは TCP リスナーの接続ごとのタスクと L4 の UDP のセッシ�
 - HTTP/2・HTTP/3 のフィールドの名前は token、値は NUL・CR・LF を含まず空白で始まらず終わらないこと。`:method` は token、
   `:path` は空白・制御文字を含まないこと（RFC 9113 §8.2.1・RFC 9114 §4.2）。違反は、HTTP/2 はストリームのエラーで断り、HTTP/3 は
   `H3_MESSAGE_ERROR` で接続ごと閉じるので、HTTP/1.1 の上流に届きません。
+- HTTP/2・HTTP/3 の要求の `content-length` は数字だけで（フィールドの重複・`,` で並べた値は、全部が同じ値のときだけ受け、
+  1 つの値として扱います）、クライアントが送る本文の長さと同じでなければなりません（RFC 9110 §8.6・RFC 9113 §8.1.1・
+  RFC 9114 §4.1.2）。違反した要求は応答を返さずにリセットします（HTTP/2 は `RST_STREAM(PROTOCOL_ERROR)`、HTTP/3 はその
+  ストリームを `H3_MESSAGE_ERROR`）。宣言より長い本文は値を超えた時点で断り、上流には要求が完結した形で届きません。接続は
+  そのまま使えます。HTTP/1.1 は、数字だけでない `Content-Length` と 2 つ以上の `Content-Length` に 400 を返します。
 - `remove_request_headers`・`add_request_headers` は、すべてのクライアント・上流のプロトコルに効きます。
 - `[route.security] trusted_proxies` に入らないクライアントが送った `X-Forwarded-For`・`X-Real-IP`・`X-Forwarded-Proto`・
   `Forwarded` は上流へ送らず、`X-Forwarded-For` にはクライアントの IP を入れます（`forwarded_headers = "passthrough"` で

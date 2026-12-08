@@ -1114,7 +1114,7 @@ where
         if end_headers {
             self.streams.set_receiving_headers(None);
             self.continuation_count = 0; // リセット
-            self.decode_and_set_headers(stream_id, is_trailer)?;
+            self.decode_and_set_headers(stream_id, is_trailer, end_stream)?;
 
             // リクエストが完了したかチェック
             if end_stream {
@@ -1210,7 +1210,7 @@ where
         if end_headers {
             self.streams.set_receiving_headers(None);
             self.continuation_count = 0; // リセット
-            self.decode_and_set_headers(stream_id, is_trailer)?;
+            self.decode_and_set_headers(stream_id, is_trailer, end_stream)?;
 
             if end_stream {
                 return Ok(Some(ProcessedRequest {
@@ -1255,7 +1255,15 @@ where
     }
 
     /// ヘッダーブロックをデコードしてストリームに設定
-    fn decode_and_set_headers(&mut self, stream_id: u32, is_trailer: bool) -> Http2Result<()> {
+    ///
+    /// `end_stream` はこのブロックで要求が終わる（END_STREAM の HEADERS・トレーラ）か。終わるなら `content-length` と
+    /// 受け取った DATA の合計を照らし合わせる（B-556。DATA の END_STREAM と同じ検査）
+    fn decode_and_set_headers(
+        &mut self,
+        stream_id: u32,
+        is_trailer: bool,
+        end_stream: bool,
+    ) -> Http2Result<()> {
         let stream = self.streams.get(stream_id).ok_or_else(|| {
             Http2Error::stream_error(stream_id, Http2ErrorCode::StreamClosed, "Stream not found")
         })?;
@@ -1271,8 +1279,9 @@ where
             Http2Error::compression_error(format!("HPACK decode error: {}", e))
         })?;
 
-        // ヘッダーを検証 (RFC 7540 Section 8.1.2)。拡張 CONNECT（`:protocol`）は 0x8 を広告したときだけ受ける（F-288）
-        let extended_connect = Self::validate_request_headers(
+        // ヘッダーを検証 (RFC 7540 Section 8.1.2)。拡張 CONNECT（`:protocol`）は 0x8 を広告したときだけ受ける（F-288）。
+        // `content-length` も同じ走査で読む（B-556）
+        let (extended_connect, content_length) = Self::validate_request_headers(
             &headers,
             stream_id,
             is_trailer,
@@ -1315,20 +1324,13 @@ where
             stream.request_headers = headers;
             // F-288: トンネル（拡張 CONNECT）のストリームは受信の打ち切り（B-274・B-276）の対象にしない
             stream.tunnel = extended_connect;
-
-            // Content-Length を解析
-            if let Some(cl) = stream
-                .request_headers
-                .iter()
-                .find(|h| h.name.as_ref() == b"content-length".as_ref())
-            {
-                if let Some(len) = std::str::from_utf8(&cl.value)
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    stream.content_length = Some(len);
-                }
-            }
+            stream.content_length = content_length;
+        }
+        // B-556: END_STREAM が HEADERS（本文の無い要求）やトレーラに付いたときも、宣言した長さと DATA の合計を照らし
+        // 合わせる（以前は DATA の END_STREAM でだけ見ていて、`content-length: 5` の本文の無い要求・トレーラで終わる
+        // 短い本文を通した）
+        if end_stream {
+            stream.check_content_length()?;
         }
 
         Ok(())
@@ -1349,13 +1351,16 @@ where
     /// - `:protocol`（RFC 8441 §4）は `extended_connect`（SETTINGS_ENABLE_CONNECT_PROTOCOL を広告した）ときの
     ///   CONNECT だけ。拡張 CONNECT には `:scheme`・`:path`・`:authority` が要る（F-288）
     ///
-    /// 戻り値は拡張 CONNECT（`:protocol` 付き）か。
+    /// - `content-length`（トレーラでないとき）の値は `1*DIGIT`、重複は同じ値だけ（RFC 9110 §8.6・RFC 9113 §8.1.1。
+    ///   B-556。以前は最初の値だけを別の走査で読み、読めなければ宣言なしにしていた）
+    ///
+    /// 戻り値は (拡張 CONNECT（`:protocol` 付き）か, `content-length` の値)。
     fn validate_request_headers(
         headers: &[crate::http2::hpack::HeaderField],
         stream_id: u32,
         is_trailer: bool,
         extended_connect: bool,
-    ) -> Http2Result<bool> {
+    ) -> Http2Result<(bool, Option<u64>)> {
         let mut seen_regular = false;
         let mut method_count = 0u8;
         let mut scheme_count = 0u8;
@@ -1363,6 +1368,7 @@ where
         let mut authority_count = 0u8;
         let mut protocol_count = 0u8;
         let mut is_connect = false;
+        let mut content_length: Option<u64> = None;
 
         for header in headers {
             let name = &header.name;
@@ -1509,6 +1515,21 @@ where
                                 "TE header with value other than 'trailers'",
                             ));
                         }
+                    // B-556: 不正な値・食い違う重複は malformed（同じ値の重複・並びは 1 つの値）
+                    b"content-length" if !is_trailer => {
+                        match crate::http_utils::parse_content_length_field(&header.value) {
+                            Some(n) if content_length.is_none_or(|prev| prev == n) => {
+                                content_length = Some(n)
+                            }
+                            _ => {
+                                return Err(Http2Error::stream_error(
+                                    stream_id,
+                                    Http2ErrorCode::ProtocolError,
+                                    "Invalid content-length",
+                                ))
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1543,7 +1564,7 @@ where
                         "Malformed extended CONNECT",
                     ));
                 }
-                return Ok(true);
+                return Ok((true, content_length));
             }
             #[cfg(feature = "mesh")]
             if is_connect
@@ -1552,7 +1573,7 @@ where
                 && authority_count == 1
                 && ALLOW_CONNECT.load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Ok(false);
+                return Ok((false, content_length));
             }
             #[cfg(not(feature = "mesh"))]
             let _ = is_connect;
@@ -1588,7 +1609,7 @@ where
             }
         }
 
-        Ok(false)
+        Ok((false, content_length))
     }
 
     /// DATA フレームを処理
@@ -3089,6 +3110,48 @@ mod tests {
         assert!(req(&[], b"GET", b"/a\r\nb").is_err());
     }
 
+    /// B-556: `content-length` は検査と同じ走査で読む。値は `1*DIGIT`、重複は同じ値だけ（RFC 9110 §8.6）。不正な値は
+    /// ストリームの PROTOCOL_ERROR（RFC 9113 §8.1.1）
+    #[test]
+    fn request_headers_content_length() {
+        use crate::http2::hpack::HeaderField as HF;
+        let req = |cls: &[&[u8]]| {
+            let mut h = vec![
+                HF::new(b":method".to_vec(), b"POST".to_vec()),
+                HF::new(b":scheme".to_vec(), b"https".to_vec()),
+                HF::new(b":path".to_vec(), b"/".to_vec()),
+                HF::new(b":authority".to_vec(), b"example.com".to_vec()),
+            ];
+            for v in cls {
+                h.push(HF::new(b"content-length".to_vec(), v.to_vec()));
+            }
+            Http2Connection::<NullIo>::validate_request_headers(&h, 1, false, false)
+        };
+        assert!(matches!(req(&[]), Ok((false, None))));
+        assert!(matches!(req(&[b"5"]), Ok((false, Some(5)))));
+        assert!(matches!(req(&[b"5", b"5"]), Ok((false, Some(5)))));
+        assert!(matches!(req(&[b"5, 5"]), Ok((false, Some(5)))));
+        let bads: [&[&[u8]]; 6] = [
+            &[b"abc"],
+            &[b"1, 2"],
+            &[b"1", b"2"],
+            &[b"+5"],
+            &[b"18446744073709551616"],
+            &[b""],
+        ];
+        for bad in bads {
+            let e = req(bad).unwrap_err();
+            assert_eq!(e.rst_stream_id(), Some(1), "{bad:?}");
+            assert_eq!(e.error_code(), Http2ErrorCode::ProtocolError, "{bad:?}");
+        }
+        // トレーラの `content-length` は見ない
+        let t = vec![HF::new(b"content-length".to_vec(), b"abc".to_vec())];
+        assert!(matches!(
+            Http2Connection::<NullIo>::validate_request_headers(&t, 1, true, false),
+            Ok((false, None))
+        ));
+    }
+
     /// F-288: `:protocol` は 0x8 を広告したときの CONNECT だけ（RFC 8441 §4）
     #[test]
     fn request_headers_extended_connect() {
@@ -3107,7 +3170,7 @@ mod tests {
             (b":path", b"/chat"),
             (b":authority", b"example.com"),
         ];
-        assert!(matches!(req(ws, true), Ok(true)));
+        assert!(matches!(req(ws, true), Ok((true, None))));
         // 広告していなければ未知の擬似ヘッダ
         assert!(req(ws, false).is_err());
         // CONNECT 以外・必須の擬似ヘッダの欠け・重複・不正な値
@@ -3131,7 +3194,7 @@ mod tests {
             (b":scheme", b"https"),
             (b":path", b"/"),
         ];
-        assert!(matches!(req(get_ok, true), Ok(false)));
+        assert!(matches!(req(get_ok, true), Ok((false, None))));
     }
 
     /// 読むと EOF、書いたものは捨てるだけのソケット（フレーム処理の単体テスト用）。

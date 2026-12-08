@@ -1,4 +1,5 @@
-//! 機能 × プロトコルの網羅性の確認（feat/protocol-parity）で見つけた差分の回帰試験（B-481〜B-488・F-312〜F-316）。
+//! 機能 × プロトコルの網羅性の確認（feat/protocol-parity）で見つけた差分の回帰試験（B-481〜B-488・F-312〜F-316）と、
+//! その後に見つけたプロトコルの間の差分（B-556）。
 //!
 //! 同じ設定の veil に HTTP/1.1（平文）・h2c・HTTP/2（TLS）・HTTP/3 で同じ要求を送り、上流が受けたもの・応答を比べる。
 
@@ -640,6 +641,184 @@ url = "http://127.0.0.1:{up}"
         let r = fetch(proto, ports, "PROPFIND", "/ro/x", &[], b"");
         assert_eq!(r.status, 405, "{proto:?}\n{}", veil.log());
         assert_eq!(seen_len(&seen), n0 + 1, "{proto:?}\n{}", veil.log());
+    }
+}
+
+/// B-556 の要求 1 つ: (パス, `content-length` の値の並び, 本文。空なら HEADERS で終える)
+type B556Req = (String, Vec<&'static str>, &'static [u8]);
+
+/// B-556: `reqs` を HTTP/2（h2c・TLS）・HTTP/3 の 1 つの接続で順に送る。要求ごとに、応答のステータスか、ストリームの
+/// エラー（HTTP/2 はリセットの理由、HTTP/3 はエラーの表示）
+fn b556_requests(
+    proto: Proto,
+    ports: Ports,
+    reqs: &[B556Req],
+) -> Result<Vec<Result<u16, String>>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reqs = reqs.to_vec();
+    rt.block_on(async move {
+        let run = async {
+            let mut out = Vec::new();
+            match proto {
+                Proto::H2c | Proto::H2Tls => {
+                    let tls = proto == Proto::H2Tls;
+                    let port = if tls { ports.tls } else { ports.clear };
+                    let mut client = h2_connect(tls, port).await?;
+                    for (path, cls, body) in &reqs {
+                        let headers: Vec<(String, String)> = cls
+                            .iter()
+                            .map(|v| ("content-length".to_string(), v.to_string()))
+                            .collect();
+                        let req = h2_request(tls, port, "POST", path, &headers);
+                        client = client.ready().await.map_err(|e| e.to_string())?;
+                        let (resp, mut send) = client
+                            .send_request(req, body.is_empty())
+                            .map_err(|e| e.to_string())?;
+                        if !body.is_empty() {
+                            let _ = send.send_data(bytes::Bytes::from_static(body), true);
+                        }
+                        out.push(match resp.await {
+                            Ok(r) => {
+                                let status = r.status().as_u16();
+                                let mut b = r.into_body();
+                                while let Some(Ok(c)) = b.data().await {
+                                    let _ = b.flow_control().release_capacity(c.len());
+                                }
+                                Ok(status)
+                            }
+                            Err(e) => Err(format!("{:?}", e.reason())),
+                        });
+                    }
+                }
+                #[cfg(feature = "http3")]
+                Proto::H3 => {
+                    let (_endpoint, mut send) = h3_connect(ports.tls).await?;
+                    for (path, cls, body) in &reqs {
+                        let hdrs: Vec<(&str, &str)> =
+                            cls.iter().map(|v| ("content-length", *v)).collect();
+                        let req = h3_request(ports.tls, "POST", path, &hdrs);
+                        let mut stream = send.send_request(req).await.map_err(|e| e.to_string())?;
+                        if !body.is_empty() {
+                            let _ = stream.send_data(bytes::Bytes::from_static(body)).await;
+                        }
+                        let _ = stream.finish().await;
+                        out.push(match stream.recv_response().await {
+                            Ok(r) => {
+                                while let Ok(Some(_)) = stream.recv_data().await {}
+                                Ok(r.status().as_u16())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        });
+                    }
+                }
+                _ => return Err(format!("{proto:?} is not supported")),
+            }
+            Ok(out)
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_string()))
+    })
+}
+
+/// B-556: HTTP/2・HTTP/3 の要求の `content-length` が不正（`1*DIGIT` でない・食い違う重複・u64 を超える）か、本文の長さと
+/// 合わない（短い・長い・本文が無い）なら、その要求はストリームのエラー（HTTP/2 は `RST_STREAM(PROTOCOL_ERROR)`、
+/// HTTP/3 は H3_MESSAGE_ERROR）で、上流は完結した要求を受けない。同じ接続の次の要求は通る。同じ値の重複は 1 つの値として
+/// 受ける。本文を待たずに中継する経路（`/s/*`）と溜める経路（`buffering = "full"` の `/buf/*`）の両方。以前は、HTTP/2 は
+/// 最初の値だけを読んで読めなければ宣言なしとし、本文の無い要求の宣言を照らし合わせず、HTTP/3 は何も断らなかった
+#[test]
+fn b556_malformed_content_length_is_a_stream_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (up, seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/buf/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/buf/"
+[route.buffering]
+mode = "full"
+
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let bad: [(&str, Vec<&'static str>, &'static [u8]); 7] = [
+        ("abc", vec!["abc"], b"hello"),
+        ("list", vec!["1, 2"], b"hello"),
+        ("two", vec!["5", "6"], b"hello"),
+        ("overflow", vec!["99999999999999999999999"], b"hello"),
+        ("short", vec!["10"], b"hello"),
+        ("long", vec!["3"], b"hello"),
+        ("none", vec!["5"], b""),
+    ];
+    let good: [(&str, Vec<&'static str>, &'static [u8]); 3] = [
+        ("same", vec!["5", "5"], b"hello"),
+        ("samelist", vec!["5, 5"], b"hello"),
+        ("ok", vec!["5"], b"hello"),
+    ];
+    for proto in all_protos().into_iter().filter(|p| *p != Proto::H1) {
+        let expected_error = if proto == Proto::H3 {
+            "H3_MESSAGE_ERROR"
+        } else {
+            "PROTOCOL_ERROR"
+        };
+        for prefix in ["s", "buf"] {
+            let path = |tag: &str| format!("/{prefix}/{proto:?}/{tag}");
+            let reqs: Vec<B556Req> = bad
+                .iter()
+                .chain(good.iter())
+                .map(|(tag, cls, body)| (path(tag), cls.clone(), *body))
+                .collect();
+            let got = b556_requests(proto, ports, &reqs)
+                .unwrap_or_else(|e| panic!("{proto:?} /{prefix}: {e}\n{}", veil.log()));
+            let ctx = || format!("{proto:?} /{prefix}: {got:?}\n{}", veil.log());
+            for (i, (tag, ..)) in bad.iter().enumerate() {
+                assert!(
+                    got[i].as_ref().is_err_and(|e| e.contains(expected_error)),
+                    "{tag}: {:?}: {}",
+                    got[i],
+                    ctx()
+                );
+            }
+            // 同じ値の重複・並びは 1 つの値。断った後の同じ接続の要求も通る
+            for (i, (tag, ..)) in good.iter().enumerate() {
+                assert_eq!(got[bad.len() + i], Ok(200), "{tag}: {}", ctx());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let seen = seen.lock().unwrap();
+            let upstream = |tag: &str| -> Vec<(bool, usize)> {
+                let line = format!(" {} ", path(tag));
+                seen.iter()
+                    .filter(|s| s.head.contains(&line))
+                    .map(|s| (s.complete, s.body.len()))
+                    .collect()
+            };
+            for (tag, ..) in &bad {
+                assert!(
+                    upstream(tag).iter().all(|(complete, _)| !complete),
+                    "{tag}: the upstream received a complete request: {:?}: {}",
+                    upstream(tag),
+                    ctx()
+                );
+            }
+            for (tag, ..) in &good {
+                assert_eq!(upstream(tag), vec![(true, 5)], "{tag}: {}", ctx());
+            }
+        }
     }
 }
 

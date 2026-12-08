@@ -283,22 +283,17 @@ impl Stream {
                 self.recv_window -= dl;
                 self.received_body_size += data_len as u64;
 
-                if end_stream {
-                    // RFC 7540 §8.1.2.6: Content-Length validation
-                    // If there is a content-length header, verify the body size matches
-                    if let Some(expected_length) = self.content_length {
-                        if expected_length != self.received_body_size {
-                            return Err(Http2Error::stream_error(
-                                self.id,
-                                Http2ErrorCode::ProtocolError,
-                                format!(
-                                    "Content-Length mismatch: expected {}, received {}",
-                                    expected_length, self.received_body_size
-                                ),
-                            ));
-                        }
-                    }
+                // RFC 9113 §8.1.1: Content-Length と DATA の合計の照らし合わせ。宣言より長くなったら END_STREAM を
+                // 待たずに断る（上流へ宣言より多く送らない。B-556）
+                if end_stream
+                    || self
+                        .content_length
+                        .is_some_and(|n| self.received_body_size > n)
+                {
+                    self.check_content_length()?;
+                }
 
+                if end_stream {
                     self.state = match self.state {
                         StreamState::Open => StreamState::HalfClosedRemote,
                         StreamState::HalfClosedLocal => StreamState::Closed,
@@ -312,6 +307,22 @@ impl Stream {
                 Http2ErrorCode::StreamClosed,
                 format!("Cannot receive DATA in state {}", self.state),
             )),
+        }
+    }
+
+    /// 要求の本文の終わり（END_STREAM。DATA・本文の無い HEADERS・トレーラのどれでも）で、`content-length` と受け取った
+    /// DATA の合計を照らし合わせる（RFC 9113 §8.1.1。合わなければ malformed でストリームの PROTOCOL_ERROR。B-556）
+    pub fn check_content_length(&self) -> Result<(), Http2Error> {
+        match self.content_length {
+            Some(expected) if expected != self.received_body_size => Err(Http2Error::stream_error(
+                self.id,
+                Http2ErrorCode::ProtocolError,
+                format!(
+                    "Content-Length mismatch: expected {}, received {}",
+                    expected, self.received_body_size
+                ),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -1049,6 +1060,21 @@ mod tests {
         // 合計 60 ≠ 宣言 100 で end_stream → エラー
         let result = stream.recv_data_accounting(10, true);
         assert!(result.is_err(), "content-length 不一致は拒否される");
+
+        // B-556: 宣言より長くなったら END_STREAM を待たずにエラー
+        let mut stream = Stream::new(3, 1000, 1000);
+        stream.recv_headers(false).unwrap();
+        stream.content_length = Some(10);
+        stream.recv_data_accounting(10, false).unwrap();
+        let e = stream.recv_data_accounting(1, false).unwrap_err();
+        assert_eq!(e.error_code(), Http2ErrorCode::ProtocolError);
+        // 宣言どおりなら通る
+        let mut stream = Stream::new(5, 1000, 1000);
+        stream.recv_headers(false).unwrap();
+        stream.content_length = Some(10);
+        stream.recv_data_accounting(4, false).unwrap();
+        stream.recv_data_accounting(6, true).unwrap();
+        assert!(stream.check_content_length().is_ok());
     }
 
     #[test]

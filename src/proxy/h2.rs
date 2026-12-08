@@ -278,8 +278,9 @@ where
                     if let Some(st) = streams.get_mut(&stream_id) {
                         st.req_bytes_total = st.req_bytes_total.saturating_add(data_len as u64);
                         if st.max_request_body > 0 && st.req_bytes_total > st.max_request_body {
-                            // ボディ上限超過（`content-length` の無い要求と、宣言より長く送る要求。宣言した長さが上限を
-                            // 超える要求は下見が本文を待たずに 413 で断る）。応答をまだ始めていなければ 413 を返してから
+                            // ボディ上限超過（`content-length` の無い要求。宣言した長さが上限を超える要求は下見が
+                            // 本文を待たずに 413 で断り、宣言より長く送る要求は接続が宣言を超えたところで
+                            // RST_STREAM(PROTOCOL_ERROR) にする。B-556）。応答をまだ始めていなければ 413 を返してから
                             // RST_STREAM(NO_ERROR) で残りの送信を止めてもらう（RFC 9113 §8.1。HTTP/3 と同じ。以前は応答を
                             // 返さずに RST_STREAM(ENHANCE_YOUR_CALM) で切っていた。B-554）。応答を始めていれば（上流が先に
                             // 応えた全二重の中継）その応答は終えられないので、従来どおり RST_STREAM(ENHANCE_YOUR_CALM)。
@@ -1480,8 +1481,8 @@ where
         // B-554: 本文の長さを宣言した（`content-length` のある）要求は、その長さで本文の上限も検査する（HTTP/1.1・
         // HTTP/3 と同じ。超える要求は本文を待たずに 413 で断り、上流へつながない。以前は長さを見ずに中継を始め、上限を
         // 超えたところで RST_STREAM で切っていた）。値は接続が HEADERS を受けたときに読んだもの（本文の終わりでこの長さと
-        // 照らし合わせる `Stream::content_length`。読めない値は宣言なし）で、ここでヘッダを見直さない。宣言の無い要求は
-        // 受け取った長さを転送の途中で数える（メインループ）
+        // 照らし合わせる `Stream::content_length`。不正な値の要求は接続が断る。B-556）で、ここでヘッダを見直さない。
+        // 宣言の無い要求は受け取った長さを転送の途中で数える（メインループ）
         let (declared, is_chunked) = match stream.content_length {
             Some(len) => (usize::try_from(len).unwrap_or(usize::MAX), false),
             None => (0, true),
