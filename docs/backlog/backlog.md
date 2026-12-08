@@ -961,6 +961,7 @@
 | B-566 | P3 | 未着手（2026-12-07。B-560 の作業で、起動の途中で作るスレッドを調べて見つけた） | [bugs/B-566-library-threads-outlive-shutdown.md](bugs/B-566-library-threads-outlive-shutdown.md) | ライブラリでサーバが止まった後（起動して止めた後・起動に失敗した後）も、`veil-signal`（signal-hook）・`veil-fswatch`・`veil-wasm-epoch`（`CURRENT_CONFIG` がエンジンを持つ）・`veil-acme-http01`（ブロッキングの受理。待ち受けも開いたまま）がホストのプロセスに残る。停止の印を見る・エンジンを手放す・シグナルの登録を外す等で止める |
 | B-570 | P2 | 修正済み（2026-12-07、fix/v0120-b494-cache-stores。B-494 の作業で見つけた） | [bugs/B-570-proxy-cache-memory-limit-only-enforced-by-sweep.md](bugs/B-570-proxy-cache-memory-limit-only-enforced-by-sweep.md) | プロキシのキャッシュのメモリの上限を 60 秒ごとの掃除でしか守らない（その間クエリを変えた要求で際限なく保存させられる）。入れるときに上限を見て入らない応答は保存せず（`veil_proxy_cache_evictions_total{reason="full"}`）、掃除は 1 秒以内に満ちたストアも 90 % まで減らす。使用量にキーと索引の要素を数え、LRU・`remove` の数のずれを直した |
 | B-571 | P3 | 修正済み（2026-12-07、fix/v0120-b571-macos-burst。GitHub の macOS のランナーで自己完結型 E2E を回して見つけた） | [bugs/B-571-accept-burst-test-exceeds-listen-backlog-on-macos-bsd.md](bugs/B-571-accept-burst-test-exceeds-listen-backlog-on-macos-bsd.md) | 受理の回帰試験 `b497_burst_of_connections_is_accepted_while_busy` が 300 本を一度に張り、macOS・BSD の受理待ちの列の上限（既定 128）からあふれた SYN の送り直し（約 1 秒）を veil の受理の遅れとして数えて落ちる。Linux・Windows 以外は 100 本にする |
+| B-576 | P2 | 修正済み（2026-12-08、fix/v0120-b576-serde-json。nightly の依存の検査の失敗で見つけた） | [bugs/B-576-serde-json-rustsec-2026-0649-0650.md](bugs/B-576-serde-json-rustsec-2026-0649-0650.md) | `serde_json` の勧告（RUSTSEC-2026-0649・0650。`Value` の読み取りでスタックが溢れ得る、等。直した版は 1.0.157）で nightly の `cargo_audit`・`cargo_deny` が落ちる。17 個の lock とマニフェストの下限を 1.0.157 にする |
 
 ---
 
