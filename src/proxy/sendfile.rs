@@ -154,7 +154,8 @@ pub(super) async fn handle_sendfile(
     // `file_info` / `idx_info` は所有値なのでフィールドをムーブする（clone による
     // PathBuf / String の確保をしない）。open_file_cache が開いた fd を共有していれば
     // それを使い、open/close を省く（nginx の open_file_cache と同じ）。
-    let (mut final_path, mut file_size, mime_type, mut shared_file, mut validators, mut modified) =
+    // `version` はどのファイルの版か（B-349。B-546: 大きさ・更新時刻に加えてどのファイルか）
+    let (mut final_path, mut file_size, mime_type, mut shared_file, mut validators, mut version) =
         if !file_info.is_file {
             let filename = index_filename.unwrap_or("index.html");
             let index_path = file_info.canonical_path.join(filename);
@@ -176,13 +177,14 @@ pub(super) async fn handle_sendfile(
                         return Some((tls_stream, 403, 0, true));
                     }
                     let shared = idx_info.shared_file().cloned();
+                    let version = idx_info.version();
                     (
                         idx_info.canonical_path,
                         idx_info.file_size,
                         idx_info.mime_type,
                         shared,
                         idx_info.validators,
-                        idx_info.last_modified,
+                        version,
                     )
                 }
                 _ => {
@@ -194,13 +196,14 @@ pub(super) async fn handle_sendfile(
             }
         } else {
             let shared = file_info.shared_file().cloned();
+            let version = file_info.version();
             (
                 file_info.canonical_path,
                 file_info.file_size,
                 file_info.mime_type,
                 shared,
                 file_info.validators,
-                file_info.last_modified,
+                version,
             )
         };
 
@@ -226,7 +229,7 @@ pub(super) async fn handle_sendfile(
         {
             shared_file = sib.info.shared_file().cloned();
             file_size = sib.info.file_size;
-            modified = sib.info.last_modified;
+            version = sib.info.version();
             final_path = sib.path;
             validators = sib.validators;
             compression = crate::static_response::no_compression();
@@ -263,10 +266,6 @@ pub(super) async fn handle_sendfile(
         } if !sreq.head => {
             let content_cfg =
                 cache::effective_static_content_cache_config(static_file_cache_config);
-            let version = cache::FileVersion {
-                len: file_size,
-                modified,
-            };
             match load_file_bytes(&file, &final_path, version, &mime_type, &content_cfg).await {
                 Some(data) => {
                     let level = cache::compressed::compression_level(enc, compression);
@@ -480,7 +479,7 @@ pub(super) async fn handle_sendfile(
         &file,
         &final_path,
         file_size,
-        modified,
+        version,
         &mime_type,
         static_file_cache_config,
         transfer_offset,
@@ -566,7 +565,7 @@ pub(super) async fn handle_sendfile_userspace(
     file: &crate::runtime::io::File,
     file_path: &Path,
     file_size: u64,
-    modified: Option<std::time::SystemTime>,
+    version: cache::FileVersion,
     mime_type: &str,
     static_file_cache_config: Option<&cache::StaticContentCacheRouteConfig>,
     transfer_offset: i64,
@@ -631,10 +630,6 @@ pub(super) async fn handle_sendfile_userspace(
     if content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes {
         // キャッシュはファイル全体を保持する（Range リクエストであっても部分内容だけを
         // 挿入すると、後続の別範囲・全体リクエストが正しく解決できなくなるため）。
-        let version = cache::FileVersion {
-            len: file_size,
-            modified,
-        };
         let cached = load_file_bytes(file, file_path, version, mime_type, &content_cfg).await;
 
         if let Some(data) = cached {

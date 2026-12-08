@@ -627,6 +627,7 @@ mod tests {
         crate::cache::FileVersion {
             len,
             modified: None,
+            id: crate::cache::FileId::default(),
         }
     }
 
@@ -642,6 +643,7 @@ mod tests {
         let v1 = crate::cache::FileVersion {
             len: 2,
             modified: Some(t),
+            id: crate::cache::FileId::for_test(1),
         };
         let mime: Arc<str> = Arc::from("text/javascript");
         cache.insert_bytes(
@@ -687,6 +689,7 @@ mod tests {
         let v2 = crate::cache::FileVersion {
             len: 2,
             modified: Some(t + tick),
+            id: crate::cache::FileId::for_test(1),
         };
         cache.insert_bytes(
             &path,
@@ -699,10 +702,32 @@ mod tests {
         assert_eq!(compress(b"c2"), Bytes::from_static(b"c2"));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
+        // 大きさと更新時刻が同じでも、別のファイル（シンボリックリンクを付け替えた先・名前の差し替えで置き換わったファイル）
+        // なら版が違う: 前の本体を残さず、圧縮し直す（B-546）
+        let other_file = crate::cache::FileVersion {
+            id: crate::cache::FileId::for_test(2),
+            ..v2
+        };
+        cache.insert_bytes(
+            &path,
+            Bytes::from_static(b"v2-other-file"),
+            mime.clone(),
+            &cfg,
+            None,
+            other_file,
+        );
+        assert_eq!(compress(b"c2-other"), Bytes::from_static(b"c2-other"));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let body = block_on_fresh_thread(|| {
+            futures::executor::block_on(cache.get_cached(&path, &cfg, other_file))
+        });
+        assert_eq!(body, Some(Bytes::from_static(b"v2-other-file")));
+
         // 更新時刻の分からない版は同じとみなさない
         let v3 = crate::cache::FileVersion {
             len: 2,
             modified: None,
+            id: crate::cache::FileId::for_test(1),
         };
         cache.insert_bytes(
             &path,
@@ -713,10 +738,10 @@ mod tests {
             v3,
         );
         assert_eq!(compress(b"c3"), Bytes::from_static(b"c3"));
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
         cache.insert_bytes(&path, Bytes::from_static(b"v3"), mime, &cfg, None, v3);
         assert_eq!(compress(b"c4"), Bytes::from_static(b"c4"));
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
         super::super::compressed::invalidate(&path);
     }
 
@@ -1092,6 +1117,11 @@ mod tests {
             test_version(version.len + 1),
             crate::cache::FileVersion {
                 modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                ..version
+            },
+            // B-546: 大きさと更新時刻が同じ別のファイル
+            crate::cache::FileVersion {
+                id: crate::cache::FileId::for_test(9),
                 ..version
             },
         ] {

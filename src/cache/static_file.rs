@@ -303,7 +303,7 @@ pub async fn get_static_file_with_content(
 
 /// open_file_cache のエントリの fd から、そのエントリの版の本体を読む（B-349）。オフセット指定なのでファイル位置を動かさず、
 /// ほかの要求（HTTP/1.1 の `sendfile`・`pread`）と同じ fd を使える。読めない・読み終えた後のファイルがその版（大きさと
-/// 更新時刻）でない（同じ inode のまま書き換えられた）ときは `None`
+/// 更新時刻。fd なのでどのファイルかは変わらない）でない（同じ inode のまま書き換えられた）ときは `None`
 fn read_shared(file: &std::fs::File, version: super::FileVersion) -> Option<Bytes> {
     let mut buf = vec![0u8; usize::try_from(version.len).ok()?];
     #[cfg(unix)]
@@ -470,7 +470,8 @@ fn open_and_read_cached(
         // 登録済みルート配下と判定された上での失敗（404 相当。`open_and_read_fast` と同じ）
         Err(_) => return Some(None),
     };
-    let mut info = CachedFileInfo::from_open_attrs(path, st.len, st.modified, st.is_file, prev);
+    let mut info =
+        CachedFileInfo::from_open_attrs(path, st.len, st.modified, st.is_file, st.id, prev);
     if !info.is_file {
         return Some(Some(FastOutcome::Directory(info)));
     }
@@ -481,7 +482,7 @@ fn open_and_read_cached(
     let data = crate::runtime::io::read_cached_exact(&file, usize::try_from(st.len).ok()?)?;
     if keep_fd {
         let fd = prev
-            .and_then(|p| p.fd_of_same_version(st.len, st.modified))
+            .and_then(|p| p.fd_of_same_version(st.len, st.modified, st.id))
             .unwrap_or_else(|| std::sync::Arc::new(file));
         info.set_shared_file(fd);
     }
@@ -519,7 +520,9 @@ fn finish_fast(
     // （本体キャッシュの無いルートは要求ごとにここを通る。毎回新しい fd に替えると、前の fd を閉じる close(2) がワーカーで走る）
     if keep_fd {
         let fd = prev
-            .and_then(|p| p.fd_of_same_version(meta.len(), meta.modified().ok()))
+            .and_then(|p| {
+                p.fd_of_same_version(meta.len(), meta.modified().ok(), super::FileId::of(&meta))
+            })
             .unwrap_or_else(|| std::sync::Arc::new(file));
         info.set_shared_file(fd);
     }

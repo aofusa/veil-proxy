@@ -340,7 +340,8 @@ and the compressed-variant cache) normally keep an entry until `valid_duration_s
 runs out, so a file replaced on disk is served stale until then. With `watch = true`, veil watches the
 File route's `path` and rebuilds the cached entries on the next request after a change: replacing a file with
 `mv` (even with the same size), overwriting it in place (`cp`), creating, deleting and moving files and
-directories, and swapping the whole directory (`mv` or a symlink switch of the route's `path`).
+directories, and swapping the whole directory (`mv` or a symlink switch of the route's `path`; see
+**Swapping `path`** below for what each system follows without a reload).
 
 ```toml
 [performance]
@@ -377,6 +378,30 @@ watch = true                    # keep both caches on the same setting
     working under Capsicum capability mode, `unveil` and Seatbelt.
   - Windows: `ReadDirectoryChangesW` on `path` with its subtree, plus the parent directory, on a dedicated
     thread per route.
+- **Swapping `path`** (switching `current -> releases/41` to `releases/42` with `ln -sfn` or `mv -T`, or moving
+  another directory to the name of `path`):
+  - Linux: followed without a reload. When the watcher sees the name of `path` created or moved in, it reopens the
+    directory veil serves the route from (the same reopen as a reload) and only then rebuilds the cached entries, so
+    every entry built after that comes from the new directory. A request that races with the switch opens each file
+    from either the old or the new directory, and a response that is already being sent finishes from the file it
+    opened. Cached bodies and open fds are reused only for the same file (device and inode), so a file of the new
+    directory with the same size and modification time as the old one (as reproducible builds produce) is not
+    mistaken for it. This needs `watch = true` for the route, whether or not the caches are enabled; turn it on for
+    every cache the route uses, because a cache enabled without `watch` keeps its entries for the old files until
+    `valid_duration_secs`. If the new target cannot be opened as a directory (it does not exist yet, it is a file, or it is
+    outside `landlock_read_paths`), veil keeps serving the previous directory, logs one warning for that switch,
+    and tries again when a name appears in the nearest existing directory on the way to the target (creating
+    `releases/42` is enough) and on reload. Only the last component of `path` is watched: switching a link higher
+    up (`current` in `/var/www/current/public`) takes effect on reload. A route added by a reload is served by name
+    and checked against the directory resolved at the last load, so after a link switch its requests are refused
+    (403) until the next reload.
+  - FreeBSD: the watcher sees the switch and rebuilds the entries, but they are still read from the directory
+    opened at startup, so the old directory is served until a restart (see [Routing](routing.md#symbolic-links-in-path)).
+  - macOS, OpenBSD, NetBSD and Windows: files are opened by name and checked against the directory `path`
+    resolved to at the last load. Moving another directory to the name of `path` is followed without a reload;
+    after a symbolic link switch, requests below the link are refused (403) until a reload. This is what the code
+    does; it has not been run on these systems yet.
+  - Without `watch`, a switch takes effect on reload ([Routing](routing.md#symbolic-links-in-path)).
 - **Fallback**: `valid_duration_secs` still applies. If watching cannot be set up, veil logs a warning and the
   route follows disk changes after `valid_duration_secs`. Limits that trigger this: the inotify
   watch limit `fs.inotify.max_user_watches` (and `fs.inotify.max_user_instances`) on Linux, and on kqueue
@@ -389,8 +414,13 @@ watch = true                    # keep both caches on the same setting
 - **Platforms**: Linux (io_uring and epoll builds), FreeBSD, OpenBSD, NetBSD, macOS and Windows.
 - **Sandbox**: the seccomp allow-list includes `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` and
   `getdents64` (see [Security](security.md)). The watcher thread is started after seccomp and Landlock are
-  applied, so it runs under the same restrictions as the workers. With Landlock, list the static root in `landlock_read_paths` as
-  usual (the watcher reads the directory tree).
+  applied, so it runs under the same restrictions as the workers (a watcher first started by a reload applies the
+  Landlock ruleset to itself). With Landlock, list the static root in `landlock_read_paths` as
+  usual (the watcher reads the directory tree). For a symbolic link in `path`, list the directory that holds the
+  link's targets (`/var/www` for `/var/www/current -> releases/42`): the watcher reopens the switched directory
+  inside Landlock, so it does not switch to a target outside `landlock_read_paths` (veil keeps serving the previous
+  directory and logs the warning above). A reload does switch to it, because the reload runs outside Landlock, but
+  the workers cannot open the files there and answer 404.
 - Routes added by a reload are watched from that reload on. A route removed by a reload stays watched until the
   process restarts (bounded by the number of distinct roots ever configured).
 

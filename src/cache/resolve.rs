@@ -149,6 +149,21 @@ pub fn set_configured_roots(roots: &[PathBuf]) -> bool {
     set_unregistered_roots(roots) || reopened || moved
 }
 
+#[cfg(all(target_os = "linux", feature = "cache"))]
+pub(crate) use linux_impl::Reopen;
+
+/// ディスクの監視のスレッド（`cache::watch`）が、ルート `root` の名前の差し替え（作られた・移されてきた）を捉えたときに
+/// 呼ぶ（コールドパス。差し替えの通知ごとに 1 回）。リロードと同じ開き直し（`linux_impl::reopen`）で、登録済みのルートの
+/// dirfd を今のパスが指すディレクトリへ差し替える。dirfd の表に無いルート（リロードで足した・1 つのファイル・起動時に
+/// 開けなかったルート。名前で開く）は `None`。
+///
+/// B-546: 以前は監視が世代を進めてキャッシュを作り直させても、作り直すエントリは起動時（か最後のリロード）に開いた
+/// dirfd から開いていたので、`watch = true` でもリロードするまで古い先を配信した。
+#[cfg(all(target_os = "linux", feature = "cache"))]
+pub(crate) fn reopen_static_root(root: &Path) -> Option<Reopen> {
+    linux_impl::reopen_root(root)
+}
+
 /// 登録されていないルート（B-431）を覚える。集合が変わって空でなければ `true`
 fn set_unregistered_roots(roots: &[PathBuf]) -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -436,6 +451,8 @@ pub struct CachedStat {
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
     pub is_file: bool,
+    /// どのファイルか（B-546。`std::fs::Metadata` から作る [`super::FileId::of`] と同じ値）
+    pub id: super::FileId,
 }
 
 /// ワーカーの上でブロックせずに開く（F-304。Linux 5.12+）。
@@ -665,6 +682,8 @@ mod linux_impl {
     }
 
     static LINUX_ROOTS: OnceLock<Vec<LinuxRoot>> = OnceLock::new();
+    /// 静的ルートの dirfd を開くフラグ（起動時の登録と開き直しで同じにする。開き直しは `dup3` に `O_CLOEXEC` を渡す）
+    const ROOT_OPEN_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     /// openat2 が恒久的に使えないと判明したか（ENOSYS/EPERM を一度でも観測したら true）。
     static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
@@ -696,12 +715,7 @@ mod linux_impl {
             };
             // 理由付き allow: 起動時コールドパス（設定ロード時に 1 回だけ）。
             #[allow(clippy::disallowed_methods)]
-            let fd = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
+            let fd = unsafe { libc::open(cpath.as_ptr(), ROOT_OPEN_FLAGS) };
             if fd < 0 {
                 let e = io::Error::last_os_error();
                 // 1 ファイルのルート（`path` がファイル）はディレクトリの封じ込めが要らない（B-280。以前は警告していた）
@@ -734,85 +748,116 @@ mod linux_impl {
     }
 
     /// 開いている fd が指すもの（デバイス・inode）
-    fn fd_identity(fd: RawFd) -> Option<(u64, u64)> {
+    fn fd_identity(fd: RawFd) -> io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: fd は呼び出し側が持つ開いている fd。`ManuallyDrop` で包み、ここでは閉じない
         let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-        let m = file.metadata().ok()?;
-        Some((m.dev(), m.ino()))
+        let m = file.metadata()?;
+        Ok((m.dev(), m.ino()))
     }
 
-    /// 登録済みのルートのパスを開き直し、今のパスが dirfd と別のディレクトリ（デバイス・inode）を指していれば、
-    /// dirfd を新しいディレクトリへ差し替える（設定ロードのたび。コールドパス）。差し替えたら `true`。
+    /// 1 つのルートの開き直しの結果
+    pub(crate) enum Reopen {
+        /// 今のパスも dirfd と同じディレクトリを指す
+        Unchanged,
+        /// dirfd を今のパスが指すディレクトリへ差し替えた
+        Replaced,
+        /// 開けない・差し替えられない（dirfd は前のディレクトリのまま）
+        Failed(io::Error),
+    }
+
+    /// 開き直しを順に行う（設定のリロード〈SIGHUP と VDS は同時に走り得る〉とディスクの監視のスレッド。B-546）
+    static REOPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_reopen() -> std::sync::MutexGuard<'static, ()> {
+        REOPEN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 登録済みのルート `r` のパスを開き直し、今のパスが dirfd と別のディレクトリ（デバイス・inode）を指していれば、
+    /// dirfd を新しいディレクトリへ差し替える（コールドパス。呼び出し側は `REOPEN` を握る）。
     ///
     /// B-522: 以前は起動時に開いた dirfd を使い続け、`path` のシンボリックリンクを付け替えて（`ln -sfn`）リロードしても、
-    /// 再起動するまで古い先を配信した。
+    /// 再起動するまで古い先を配信した。B-546: ディスクの監視（`watch = true`）がルートの差し替えを捉えたときも、同じこの
+    /// 関数で開き直す（以前は監視が世代を進めても、作り直すエントリは古い dirfd から開いていた）。
     ///
-    /// 差し替えは `dup3(新しい fd, dirfd)` で、dirfd の番号はそのまま指す先だけを原子的に替える。要求の経路は表の
-    /// 番号を読むだけなので、読むもの・syscall・ロックは増えない。番号はプロセスの終わりまで閉じない（閉じた番号を別の
-    /// open が再利用して、走っている要求が別のファイルを基点にすることは起きない）。`openat2` を発行中の要求は、カーネルが
-    /// その呼び出しの間だけ古いディレクトリの参照を持つので、差し替えと重なっても古い先か新しい先のどちらかで解決する。
-    /// 古いディレクトリは、その参照（と開いたファイル）が無くなったときにカーネルが閉じる。差し替えの前に開いたファイルで
-    /// 応えている要求は、そのファイルを最後まで使う。
+    /// 差し替えは `dup3(新しい fd, dirfd, O_CLOEXEC)` で、dirfd の番号はそのまま指す先だけを原子的に替える（開くフラグは
+    /// 起動時と同じ `ROOT_OPEN_FLAGS`）。要求の経路は表の番号を読むだけなので、読むもの・syscall・ロックは増えない。番号は
+    /// プロセスの終わりまで閉じない（閉じた番号を別の open が再利用して、走っている要求が別のファイルを基点にすることは
+    /// 起きない）。`openat2` を発行中の要求は、カーネルがその呼び出しの間だけ古いディレクトリの参照を持つので、差し替えと
+    /// 重なっても古い先か新しい先のどちらか一方で解決する（1 回の open の中で混ざらない）。古いディレクトリは、その参照
+    /// （と開いたファイル）が無くなったときにカーネルが閉じる。差し替えの前に開いたファイルで応えている要求は、そのファイルを
+    /// 最後まで使う。
     ///
-    /// 開けないルート（消えた・ディレクトリでなくなった・Landlock の外）は前の dirfd のまま（設定のルートなら警告する。
-    /// 設定から外れた登録済みのルートは記録だけ）。リロードは同時に走り得る（SIGHUP と VDS）ので順に行う。
+    /// 開けないルート（消えた・ディレクトリでなくなった・呼んだスレッドの Landlock の外）は前の dirfd のまま（`Failed`）。
+    fn reopen(r: &LinuxRoot) -> Reopen {
+        let cpath = match CString::new(r.root.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                return Reopen::Failed(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains NUL byte",
+                ))
+            }
+        };
+        // SAFETY: cpath は NUL 終端のパス（設定ロード・監視のスレッドのコールドパス）
+        let fd = unsafe { libc::open(cpath.as_ptr(), ROOT_OPEN_FLAGS) };
+        if fd < 0 {
+            return Reopen::Failed(io::Error::last_os_error());
+        }
+        let result = match fd_identity(fd) {
+            Err(e) => Reopen::Failed(e),
+            Ok(fresh) if fd_identity(r.dirfd).is_ok_and(|old| old == fresh) => Reopen::Unchanged,
+            // SAFETY: fd は上で開いた fd、r.dirfd は表が持つ開いている fd（番号は閉じない）。dup3 は r.dirfd が指す
+            // ものを fd と同じディレクトリへ原子的に置き換える
+            Ok(_) if unsafe { libc::dup3(fd, r.dirfd, libc::O_CLOEXEC) } < 0 => {
+                Reopen::Failed(io::Error::last_os_error())
+            }
+            Ok(_) => {
+                info!(
+                    "static files: static root {:?} now refers to a different directory; reopened (dirfd={})",
+                    r.root, r.dirfd
+                );
+                Reopen::Replaced
+            }
+        };
+        // SAFETY: fd は上で開いた fd（dup3 の後も別の番号として残っている）
+        unsafe { libc::close(fd) };
+        result
+    }
+
+    /// 登録済みの全部のルートを開き直す（設定ロードのたび。コールドパス）。差し替えたものがあれば `true`。
+    ///
+    /// 開けないルートは前の dirfd のまま（設定のルートなら警告する。設定から外れた登録済みのルートは記録だけ）。
     pub(super) fn reopen_replaced(configured: &[std::path::PathBuf]) -> bool {
-        static REOPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let Some(roots) = LINUX_ROOTS.get() else {
             return false;
         };
-        let _serial = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = lock_reopen();
         let mut replaced = false;
         for r in roots {
-            let Ok(cpath) = CString::new(r.root.as_os_str().as_bytes()) else {
-                continue;
-            };
-            // SAFETY: cpath は NUL 終端のパス（設定ロードのコールドパス）
-            let fd = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                let e = io::Error::last_os_error();
-                if configured.contains(&r.root) {
-                    warn!(
-                        "static files: could not reopen static root {:?} ({}); serving the directory opened before",
-                        r.root, e
-                    );
-                } else {
-                    debug!(
-                        "static files: could not reopen static root {:?} that is no longer configured: {}",
-                        r.root, e
-                    );
-                }
-                continue;
+            match reopen(r) {
+                Reopen::Replaced => replaced = true,
+                Reopen::Unchanged => {}
+                Reopen::Failed(e) if configured.contains(&r.root) => warn!(
+                    "static files: could not reopen static root {:?} ({}); serving the directory opened before",
+                    r.root, e
+                ),
+                Reopen::Failed(e) => debug!(
+                    "static files: could not reopen static root {:?} that is no longer configured: {}",
+                    r.root, e
+                ),
             }
-            let fresh = fd_identity(fd);
-            if fresh.is_some() && fresh != fd_identity(r.dirfd) {
-                // SAFETY: fd は上で開いた fd、r.dirfd は表が持つ開いている fd（番号は閉じない）。dup3 は r.dirfd が指す
-                // ものを fd と同じディレクトリへ原子的に置き換える
-                if unsafe { libc::dup3(fd, r.dirfd, libc::O_CLOEXEC) } < 0 {
-                    warn!(
-                        "static files: could not switch static root {:?} to the directory it now refers to ({}); \
-                         serving the directory opened before",
-                        r.root,
-                        io::Error::last_os_error()
-                    );
-                } else {
-                    info!(
-                        "static files: static root {:?} now refers to a different directory; reopened (dirfd={})",
-                        r.root, r.dirfd
-                    );
-                    replaced = true;
-                }
-            }
-            // SAFETY: fd は上で開いた fd（dup3 の後も別の番号として残っている）
-            unsafe { libc::close(fd) };
         }
         replaced
+    }
+
+    /// 登録済みのルート `root`（パスの文字列が表と一致するもの）だけを開き直す（ディスクの監視のスレッド。B-546）。
+    /// 表に無ければ `None`
+    #[cfg(feature = "cache")]
+    pub(super) fn reopen_root(root: &Path) -> Option<Reopen> {
+        let r = LINUX_ROOTS.get()?.iter().find(|r| r.root == root)?;
+        let _serial = lock_reopen();
+        Some(reopen(r))
     }
 
     fn warn_skip(root: &Path, reason: &str) {
@@ -1009,8 +1054,8 @@ mod linux_impl {
     const RESOLVE_CACHED: u64 = 0x20;
     /// `<linux/fcntl.h>` の `AT_STATX_DONT_SYNC`（キャッシュの属性をそのまま返す）
     const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
-    /// `<linux/stat.h>` の `STATX_TYPE | STATX_MODE | STATX_MTIME | STATX_SIZE`
-    const STATX_WANTED: u32 = 0x1 | 0x2 | 0x40 | 0x200;
+    /// `<linux/stat.h>` の `STATX_TYPE | STATX_MODE | STATX_MTIME | STATX_INO | STATX_SIZE`
+    const STATX_WANTED: u32 = 0x1 | 0x2 | 0x40 | 0x100 | 0x200;
     const STATX_MTIME: u32 = 0x40;
 
     /// `<linux/stat.h>` の `struct statx_timestamp`
@@ -1023,7 +1068,7 @@ mod linux_impl {
     }
 
     /// `<linux/stat.h>` の `struct statx`（256 バイト。`libc` クレートの定義は glibc と musl で揃っていないので
-    /// 自前で持つ。ABI は安定。読むのは mask・mode・size・mtime だけで、残りはカーネルが書く領域として持つ）
+    /// 自前で持つ。ABI は安定。読むのは mask・mode・ino・size・mtime・dev だけで、残りはカーネルが書く領域として持つ）
     #[repr(C)]
     #[derive(Default)]
     struct Statx {
@@ -1043,7 +1088,11 @@ mod linux_impl {
         btime: StatxTimestamp,
         ctime: StatxTimestamp,
         mtime: StatxTimestamp,
-        rest: [u64; 16],
+        rdev_major: u32,
+        rdev_minor: u32,
+        dev_major: u32,
+        dev_minor: u32,
+        rest: [u64; 14],
     }
 
     const _: () = assert!(std::mem::size_of::<Statx>() == 256);
@@ -1072,6 +1121,8 @@ mod linux_impl {
                 .then(|| statx_time(st.mtime))
                 .flatten(),
             is_file: u32::from(st.mode) & libc::S_IFMT == libc::S_IFREG,
+            // ino と装置の番号は mask を見ずに読む（`std::fs::Metadata` も同じ。どちらの経路で作ったエントリも同じ値にする）
+            id: super::super::FileId::from_statx(st.dev_major, st.dev_minor, st.ino),
         })
     }
 

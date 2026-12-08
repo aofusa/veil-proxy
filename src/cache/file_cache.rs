@@ -97,6 +97,8 @@ pub struct CachedFileInfo {
     pub validators: std::sync::Arc<crate::static_response::Validators>,
     /// ファイルかどうか（ディレクトリでない）
     pub is_file: bool,
+    /// どのファイルか（B-546。版の比較に使う）
+    file_id: super::FileId,
     /// メタデータ取得時に開いた fd（通常ファイルのみ）。nginx の `open_file_cache` と同じく
     /// キャッシュの有効期間中は fd を保持し、HTTP/1.1 静的配信の open/close を毎リクエスト
     /// 行わずに済ませる（FreeBSD の DTrace 実測で openat + close が 2 syscall/req）。
@@ -115,26 +117,29 @@ pub(crate) struct ReusableFileInfo {
     validators: std::sync::Arc<crate::static_response::Validators>,
     file_size: u64,
     last_modified: Option<SystemTime>,
+    file_id: super::FileId,
     /// 前のエントリが配信に使う fd（B-348）
     shared_file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl ReusableFileInfo {
-    /// 開き直したファイルが前のエントリと同じ版か（大きさと更新時刻）
+    /// 開き直したファイルが前のエントリと同じファイルの同じ版か（どのファイルか・大きさ・更新時刻。B-546: 大きさと更新時刻が
+    /// 同じ別のファイルの fd を引き継がない）
     #[inline]
-    fn same_version(&self, len: u64, modified: Option<SystemTime>) -> bool {
-        self.file_size == len && self.last_modified == modified
+    fn same_version(&self, len: u64, modified: Option<SystemTime>, id: super::FileId) -> bool {
+        self.file_size == len && self.last_modified == modified && self.file_id == id
     }
 
-    /// 開き直したファイル（大きさ `len`・更新時刻 `modified`）が前のエントリと同じ版なら、前のエントリの fd（B-348）
+    /// 開き直したファイル（大きさ `len`・更新時刻 `modified`・`id`）が前のエントリと同じ版なら、前のエントリの fd（B-348）
     #[inline]
     pub(crate) fn fd_of_same_version(
         &self,
         len: u64,
         modified: Option<SystemTime>,
+        id: super::FileId,
     ) -> Option<std::sync::Arc<std::fs::File>> {
-        if self.same_version(len, modified) {
+        if self.same_version(len, modified, id) {
             self.shared_file.clone()
         } else {
             None
@@ -160,7 +165,14 @@ impl CachedFileInfo {
         meta: &std::fs::Metadata,
         prev: Option<&ReusableFileInfo>,
     ) -> Self {
-        Self::from_open_attrs(path, meta.len(), meta.modified().ok(), meta.is_file(), prev)
+        Self::from_open_attrs(
+            path,
+            meta.len(),
+            meta.modified().ok(),
+            meta.is_file(),
+            super::FileId::of(meta),
+            prev,
+        )
     }
 
     /// 開いたファイルの属性（大きさ・更新時刻・通常ファイルか）から構築する（[`Self::from_open_metadata`] の本体。
@@ -171,12 +183,15 @@ impl CachedFileInfo {
         len: u64,
         modified: Option<SystemTime>,
         is_file: bool,
+        file_id: super::FileId,
         prev: Option<&ReusableFileInfo>,
     ) -> Self {
         // 同じパスの前のエントリがあれば MIME はそのまま、検証子は大きさと更新時刻が同じならそのまま使う
         // （open_file_cache だけのルートは要求ごとにここを通る。作り直すと MIME の推測と検証子の組み立てが毎回走る）
         let (mime_type, validators) = match prev {
-            Some(p) if p.same_version(len, modified) => (p.mime_type.clone(), p.validators.clone()),
+            Some(p) if p.same_version(len, modified, file_id) => {
+                (p.mime_type.clone(), p.validators.clone())
+            }
             Some(p) => (
                 p.mime_type.clone(),
                 crate::static_response::Validators::shared_for_file(len, modified, &p.mime_type),
@@ -197,6 +212,7 @@ impl CachedFileInfo {
             mime_type,
             last_modified: modified,
             is_file,
+            file_id,
             shared_file: None,
             cached_at: Instant::now(),
             stamp: None,
@@ -211,6 +227,7 @@ impl CachedFileInfo {
             validators: self.validators.clone(),
             file_size: self.file_size,
             last_modified: self.last_modified,
+            file_id: self.file_id,
             shared_file: self.shared_file.clone(),
         }
     }
@@ -235,6 +252,7 @@ impl CachedFileInfo {
         super::FileVersion {
             len: self.file_size,
             modified: self.last_modified,
+            id: self.file_id,
         }
     }
 
@@ -430,6 +448,7 @@ impl OpenFileCache {
                         st.len,
                         st.modified,
                         st.is_file,
+                        st.id,
                         None,
                     );
                     if st.is_file {
@@ -472,6 +491,7 @@ impl OpenFileCache {
                             mime_type,
                             last_modified: meta.modified().ok(),
                             is_file,
+                            file_id: super::FileId::of(&meta),
                             shared_file: is_file.then(|| std::sync::Arc::new(file)),
                             cached_at: Instant::now(),
                             stamp: None,
@@ -509,6 +529,7 @@ impl OpenFileCache {
                     mime_type,
                     last_modified: meta.modified().ok(),
                     is_file,
+                    file_id: super::FileId::of(&meta),
                     shared_file: is_file.then(|| std::sync::Arc::new(file)),
                     cached_at: Instant::now(),
                     stamp: None,
@@ -557,6 +578,7 @@ impl OpenFileCache {
                 mime_type,
                 last_modified: metadata.modified().ok(),
                 is_file,
+                file_id: super::FileId::of(&metadata),
                 shared_file,
                 cached_at: Instant::now(),
                 stamp: None,

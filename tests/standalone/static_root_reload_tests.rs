@@ -9,6 +9,14 @@
 //!   dirfd を開いていないルート）、seccomp（filter）と Landlock の下でも同じ。
 //! - FreeBSD は起動時に開いたディレクトリのルートを開き直さない（ガイドの約束は再起動。B-547）ので、そのルートは
 //!   リロードの後も起動時の先を返すことを確かめる（FreeBSD では未実行）。
+//!
+//! B-546（Linux）: `watch = true` なら、リンクの付け替えをリロード無しで追う（ディスクの監視のスレッドがリロードと同じ
+//! 関数でルートの dirfd を開き直す）。以前は監視が世代を進めても、作り直すエントリは古い dirfd から開いていた。
+//! - 付け替え（`releases/2`）・戻す（`releases/1`）・まだ無い先（前の先のまま、警告 1 回）→ 作ると追う。キャッシュの
+//!   有無の両方。`watch` が無ければリロードまで追わない（今までどおり）。
+//! - seccomp と Landlock の下: 許可の中の付け替えは追う。許可の外への付け替えは、監視のスレッド（Landlock の中）が
+//!   開けないので前の先のまま警告し、リロード（リロードのスレッドは Landlock の外）の後はワーカーが読めずに 404。
+//!   リロードで初めて監視を付けた（監視のスレッドをリロードのスレッドが作った）ときも同じ。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -42,9 +50,14 @@ fn make_releases(dir: &Path) {
 
 /// `current` を `releases/<n>` へ付け替える（`ln -sfn` と同じ結果を、名前の差し替えで原子的に）
 fn switch_link(dir: &Path, n: u32) {
+    point_current(dir, Path::new(&format!("releases/{n}")));
+}
+
+/// `current` を `target` へ付け替える（`ln -sfn <target> current.tmp && mv -T current.tmp current` と同じ）
+fn point_current(dir: &Path, target: &Path) {
     let tmp = dir.join("current.tmp");
     let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(format!("releases/{n}"), &tmp).unwrap();
+    std::os::unix::fs::symlink(target, &tmp).unwrap();
     std::fs::rename(&tmp, dir.join("current")).unwrap();
 }
 
@@ -338,4 +351,433 @@ fn b522_symlink_switch_is_followed_on_reload_under_seccomp_and_landlock() {
         memory: false,
         added_by_reload: false,
     });
+}
+
+// ============================================================================
+// B-546: `watch = true` なら、リンクの付け替えをリロード無しで追う（Linux）
+// ============================================================================
+
+/// 付け替えでルートの dirfd を開き直した印（`cache::resolve` の info。リロードと監視で同じ関数）
+#[cfg(target_os = "linux")]
+const REOPENED: &str = "now refers to a different directory; reopened";
+/// 付け替えた先を開けなかった警告（`cache::watch`）
+#[cfg(target_os = "linux")]
+const SWITCH_FAILED: &str = "was switched to a target that cannot be opened as a directory";
+/// 監視が付け替えを追うまで待つ上限（debug ビルド・全プロトコル。普通は 1 秒かからない）
+#[cfg(target_os = "linux")]
+const FOLLOW_WAIT: Duration = Duration::from_secs(20);
+
+/// `open_file_cache`・`static_file_cache` の有無と、両方の `watch`
+#[cfg(target_os = "linux")]
+fn watch_sections(caches: bool, watch: bool) -> String {
+    format!(
+        "[performance]\nopen_file_cache_enabled = {caches}\nopen_file_cache_watch = {watch}\n\
+         [static_file_cache]\nenabled = {caches}\nwatch = {watch}\n"
+    )
+}
+
+/// 試験のリリースの `index.html` の更新時刻を揃える。どのリリースの `index.html` も大きさが同じ（`release-<n>`）なので、
+/// 大きさと更新時刻では見分けられない（更新時刻を揃える再現可能なビルドと同じ）。揃えないと、同じ時刻の刻みに書いた
+/// かどうかで結果が変わる
+#[cfg(target_os = "linux")]
+fn same_mtime(file: &Path) {
+    let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+/// 起動した veil と試験のディレクトリ
+#[cfg(target_os = "linux")]
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    dir: std::path::PathBuf,
+    ports: Ports,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+    veil: VeilProcess,
+}
+
+#[cfg(target_os = "linux")]
+impl Fixture {
+    /// `releases/1`〜`3`・`current -> releases/1` を作り、`case` の設定で起動する（Landlock が使えなければ `None`）
+    fn start(case: &Case) -> Option<Self> {
+        let tmp = tempfile::tempdir().unwrap();
+        // `/tmp` の下の一時ディレクトリの実体（Landlock の許可に入れるパスと揃える）
+        let dir = tmp.path().canonicalize().unwrap();
+        make_releases(&dir);
+        for n in 1..=3 {
+            same_mtime(&dir.join("releases").join(n.to_string()).join("index.html"));
+        }
+        let (cert, key) = write_self_signed(&dir);
+        let ports = Ports::alloc();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, case, true)).unwrap();
+        let veil = sandbox_started(VeilProcess::spawn(&cfg_path, &[], &[]), case, ports)?;
+        assert!(
+            wait_for_port(ports.clear, Duration::from_secs(30))
+                && wait_for_port(ports.tls, Duration::from_secs(10)),
+            "{}: {}",
+            case.name,
+            veil.log()
+        );
+        assert_serves(ports, 1, "at startup", case, &veil);
+        Some(Self {
+            _tmp: tmp,
+            dir,
+            ports,
+            cert,
+            key,
+            cfg_path,
+            veil,
+        })
+    }
+
+    /// 設定を `case` に書き換えてリロードする
+    fn reload_as(&self, case: &Case) {
+        std::fs::write(
+            &self.cfg_path,
+            config(self.ports, &self.cert, &self.key, &self.dir, case, true),
+        )
+        .unwrap();
+        reload(&self.veil, case);
+    }
+
+    /// 全プロトコルが `200 want` を返すまで待つ（リロードはしない）
+    fn wait_serves(&self, want: &str, what: &str, case: &Case) {
+        let mut last = Vec::new();
+        let ok = wait_until(FOLLOW_WAIT, || {
+            last = fetch_all(self.ports);
+            last.iter()
+                .all(|(_, status, body)| *status == 200 && body == want)
+        });
+        assert!(
+            ok,
+            "{}: {what}: not every protocol returned 200 {want:?} within {FOLLOW_WAIT:?}: {last:?}\n{}",
+            case.name,
+            self.veil.log()
+        );
+    }
+
+    /// `period` の間、全プロトコルが `200 want` を返し続ける
+    fn keeps_serving(&self, want: &str, period: Duration, what: &str, case: &Case) {
+        let deadline = std::time::Instant::now() + period;
+        loop {
+            for (p, status, body) in fetch_all(self.ports) {
+                assert!(
+                    status == 200 && body == want,
+                    "{}: {what}: {p:?} returned {status} {body:?}, want 200 {want:?}\n{}",
+                    case.name,
+                    self.veil.log()
+                );
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// ログに `needle` が出るまで待つ
+    fn wait_log(&self, needle: &str, case: &Case) {
+        assert!(
+            wait_until(FOLLOW_WAIT, || self.veil.log().contains(needle)),
+            "{}: the log does not contain {needle:?}\n{}",
+            case.name,
+            self.veil.log()
+        );
+    }
+}
+
+/// `watch = true`: 付け替え・戻す・消してから作る・まだ無い先（警告 1 回）→ 作ると追う・ディレクトリを移して差し替える
+#[cfg(target_os = "linux")]
+fn run_watch(case: Case) {
+    let Some(f) = Fixture::start(&case) else {
+        return;
+    };
+    // リロード無しで付け替える（`ln -sfn releases/2 current.tmp && mv -T current.tmp current`）
+    switch_link(&f.dir, 2);
+    f.wait_serves("release-2", "after switching to releases/2", &case);
+    switch_link(&f.dir, 1);
+    f.wait_serves("release-1", "after switching back to releases/1", &case);
+    // 消してから作る（`rm current && ln -s releases/3 current`）
+    std::fs::remove_file(f.dir.join("current")).unwrap();
+    std::os::unix::fs::symlink("releases/3", f.dir.join("current")).unwrap();
+    f.wait_serves(
+        "release-3",
+        "after re-creating the link to releases/3",
+        &case,
+    );
+    // まだ無い先: 前の先のまま配信し、警告は 1 回
+    switch_link(&f.dir, 4);
+    f.wait_log(SWITCH_FAILED, &case);
+    f.keeps_serving(
+        "release-3",
+        Duration::from_secs(1),
+        "while releases/4 does not exist",
+        &case,
+    );
+    // 作ると追う（ディレクトリを作ってから中身を書く）
+    let r4 = f.dir.join("releases").join("4");
+    std::fs::create_dir(&r4).unwrap();
+    std::fs::write(r4.join("index.html"), "release-4").unwrap();
+    same_mtime(&r4.join("index.html"));
+    f.wait_serves("release-4", "after releases/4 was created", &case);
+    // リンクを消して、ディレクトリそのものを `current` へ移す（`mv next current`）
+    let next = f.dir.join("next");
+    std::fs::create_dir(&next).unwrap();
+    std::fs::write(next.join("index.html"), "release-5").unwrap();
+    same_mtime(&next.join("index.html"));
+    std::fs::remove_file(f.dir.join("current")).unwrap();
+    std::fs::rename(&next, f.dir.join("current")).unwrap();
+    f.wait_serves(
+        "release-5",
+        "after moving a directory to the name of the root",
+        &case,
+    );
+
+    let log = f.veil.log();
+    assert_eq!(
+        log.matches(SWITCH_FAILED).count(),
+        1,
+        "{}: want one warning for the switch to a missing target\n{log}",
+        case.name
+    );
+    // 開き直しはリロードと同じ関数（2・1・3・4・移したディレクトリの 5 回）
+    assert_eq!(
+        log.matches(REOPENED).count(),
+        5,
+        "{}: the static root was not reopened on each switch\n{log}",
+        case.name
+    );
+    assert!(
+        !log.contains("Failed to reload configuration") && !log.contains("Permission denied"),
+        "{}: unexpected errors\n{log}",
+        case.name
+    );
+}
+
+/// `open_file_cache` と `static_file_cache` を有効にして、両方とも `watch = true`
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_watch_follows_symlink_switch_without_reload() {
+    run_watch(Case {
+        name: "watch, file caches",
+        sections: watch_sections(true, true),
+        memory: false,
+        added_by_reload: false,
+    });
+}
+
+/// キャッシュ無しで `watch = true`（監視はキャッシュの有無に関わらず付き、静的ルートの dirfd を開き直す）
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_watch_follows_symlink_switch_without_reload_without_file_caches() {
+    run_watch(Case {
+        name: "watch, no file caches",
+        sections: watch_sections(false, true),
+        memory: false,
+        added_by_reload: false,
+    });
+}
+
+/// `watch` が無ければ、付け替えはリロードまで追わない（今までどおり。B-522）
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_without_watch_symlink_switch_waits_for_reload() {
+    for caches in [true, false] {
+        let case = Case {
+            name: if caches {
+                "no watch, file caches"
+            } else {
+                "no watch, no file caches"
+            },
+            sections: watch_sections(caches, false),
+            memory: false,
+            added_by_reload: false,
+        };
+        let Some(f) = Fixture::start(&case) else {
+            return;
+        };
+        switch_link(&f.dir, 2);
+        // 監視が追うのにかかる時間より長く見る
+        f.keeps_serving(
+            "release-1",
+            Duration::from_secs(2),
+            "before the reload without watch",
+            &case,
+        );
+        reload(&f.veil, &case);
+        assert_serves(f.ports, 2, "after the reload", &case, &f.veil);
+        let log = f.veil.log();
+        assert_eq!(
+            log.matches(REOPENED).count(),
+            1,
+            "{}: want one reopen (on the reload)\n{log}",
+            case.name
+        );
+    }
+}
+
+/// リロードで足したルート（起動時に dirfd を開いていない。名前で開き、最後の読み込みで解決した先で封じ込めを検査する）は、
+/// `watch = true` でもリンクの付け替えをリロードまで追わない: 監視がエントリを作り直させると、新しい先のファイルは封じ込めの
+/// 外になって 403。リロードの後は新しい先（B-522）
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_watch_on_a_route_added_by_reload_needs_a_reload() {
+    let case = Case {
+        name: "watch, route added by a reload",
+        sections: watch_sections(true, true),
+        memory: false,
+        added_by_reload: true,
+    };
+    let dir_tmp = tempfile::tempdir().unwrap();
+    let dir = dir_tmp.path().canonicalize().unwrap();
+    make_releases(&dir);
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, &case, false)).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(ports.clear, Duration::from_secs(30))
+            && wait_for_port(ports.tls, Duration::from_secs(10)),
+        "{}",
+        veil.log()
+    );
+    std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, &case, true)).unwrap();
+    reload(&veil, &case);
+    assert_serves(
+        ports,
+        1,
+        "after the reload that added the route",
+        &case,
+        &veil,
+    );
+    switch_link(&dir, 2);
+    let mut last = Vec::new();
+    let refused = wait_until(FOLLOW_WAIT, || {
+        last = fetch_all(ports);
+        last.iter().all(|(_, status, _)| *status == 403)
+    });
+    assert!(
+        refused,
+        "{}: after the switch every protocol should return 403 until a reload: {last:?}\n{}",
+        case.name,
+        veil.log()
+    );
+    reload(&veil, &case);
+    assert_serves(ports, 2, "after the next reload", &case, &veil);
+}
+
+/// seccomp（filter）と Landlock の下。許可の中の付け替えは追う。許可の外への付け替えは、監視のスレッド（Landlock の
+/// 中）が開けないので前の先のまま配信して警告し、リロードの後は（リロードのスレッドは Landlock の外で開き直すが）
+/// ワーカーが許可の外を読めないので 404。`watch_from_reload` は、起動時は監視を付けず、リロードで付ける（監視の
+/// スレッドを作るのはリロードのスレッド）
+#[cfg(target_os = "linux")]
+fn run_watch_landlock(watch_from_reload: bool) {
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+        if tmp.starts_with(allowed) {
+            eprintln!(
+                "skipped: the temporary directory {} is under the allowed path {allowed}",
+                tmp.display()
+            );
+            return;
+        }
+    }
+    // 許可の外のディレクトリ（試験のディレクトリとは別の一時ディレクトリ）
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let outside = outside_tmp.path().canonicalize().unwrap().join("release");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("index.html"), "outside").unwrap();
+    // 読み取りの許可は試験のディレクトリ（`current` と `releases` の親）だけ。書き込みの許可は空
+    let sections = |watch: bool| {
+        format!(
+            "{}[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\nenable_landlock = true\n\
+             landlock_read_paths = [\"{{DIR}}\", \"/etc\", \"/usr\", \"/lib\", \"/lib64\"]\n\
+             landlock_write_paths = []\n",
+            watch_sections(true, watch)
+        )
+    };
+    let case = Case {
+        name: if watch_from_reload {
+            "landlock, watch added by a reload"
+        } else {
+            "landlock, watch from startup"
+        },
+        sections: sections(!watch_from_reload),
+        memory: false,
+        added_by_reload: false,
+    };
+    let Some(f) = Fixture::start(&case) else {
+        return;
+    };
+    let case = if watch_from_reload {
+        let watched = Case {
+            sections: sections(true),
+            ..case
+        };
+        f.reload_as(&watched);
+        watched
+    } else {
+        case
+    };
+    switch_link(&f.dir, 2);
+    f.wait_serves(
+        "release-2",
+        "after switching to releases/2 (inside landlock_read_paths)",
+        &case,
+    );
+    // 許可の外へ付け替える
+    point_current(&f.dir, &outside);
+    f.wait_log(SWITCH_FAILED, &case);
+    f.keeps_serving(
+        "release-2",
+        Duration::from_secs(1),
+        "after switching to a directory outside landlock_read_paths",
+        &case,
+    );
+    let log = f.veil.log();
+    let warning = log
+        .lines()
+        .find(|l| l.contains(SWITCH_FAILED))
+        .unwrap_or("");
+    assert!(
+        warning.contains("Permission denied"),
+        "{}: the warning does not say why: {warning}\n{log}",
+        case.name
+    );
+    assert!(
+        log.contains("seccomp: mode=Filter"),
+        "{}: seccomp was not applied\n{log}",
+        case.name
+    );
+    // リロードは開き直すが、ワーカーは許可の外のファイルを開けない
+    reload(&f.veil, &case);
+    for (p, status, body) in fetch_all(f.ports) {
+        assert!(
+            status == 404 && body != "outside",
+            "{}: after the reload {p:?} returned {status} {body:?}, want 404\n{}",
+            case.name,
+            f.veil.log()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_watch_under_seccomp_and_landlock() {
+    run_watch_landlock(false);
+}
+
+/// リロードで初めて監視を付けたとき（監視のスレッドはリロードのスレッドが作る）も、監視のスレッドは Landlock の中
+#[cfg(target_os = "linux")]
+#[test]
+fn b546_watch_added_by_reload_runs_inside_landlock() {
+    run_watch_landlock(true);
 }

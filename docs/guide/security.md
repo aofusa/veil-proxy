@@ -86,7 +86,8 @@ whole process with `SIGSYS`, whichever thread made the call.
 > the allowlist and both container profiles also include `inotify_init1`, `inotify_add_watch` and
 > `inotify_rm_watch`; the in-process allowlist adds `getdents64` (the watcher thread walks the static root).
 > Only the dedicated watcher thread issues them, at startup, on reload and when a directory is created.
-> veil starts the watcher thread (like the workers) after the sandbox is applied.
+> veil starts the watcher thread (like the workers) after the sandbox is applied. When a reload is the first to turn
+> on `watch`, the reload thread starts it, and the watcher applies the Landlock ruleset to itself before it does anything.
 
 **Argument checks.** For some allowed calls the filter also looks at the arguments, and a call outside the
 listed values is handled like a disallowed call (`log` / `EPERM` / `SIGSYS`):
@@ -115,7 +116,8 @@ applies to the thread that installs it and to the threads that thread creates af
 
 | Threads | Landlock |
 |---------|----------|
-| Main thread, workers (HTTP, HTTP/3, `[[l4]]`), static file watcher, connection concentration controller | Inside: created by the main thread after the sandbox |
+| Main thread, workers (HTTP, HTTP/3, `[[l4]]`), connection concentration controller | Inside: created by the main thread after the sandbox |
+| Static file watcher (`watch = true`) | Inside: created by the main thread after the sandbox, or by the reload thread when a reload first turns on `watch`; it then applies the ruleset to itself. It reopens a static root whose `path` was switched, so on Linux it does not switch to a target outside `landlock_read_paths` ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)) |
 | ACME HTTP-01 challenge responder | Inside: the listener is bound at startup, the threads that read requests are created after the sandbox |
 | File offload pool (the workers' blocking file operations and name resolution) | Inside: each pool thread applies the ruleset to itself before a job, whichever thread created the pool |
 | Health checks, Proxy-Wasm tick, Proxy-Wasm gRPC and Proxy-Wasm epoch threads | Inside: started earlier, they apply the ruleset to themselves once it exists |

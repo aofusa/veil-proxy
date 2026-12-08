@@ -15,8 +15,10 @@
 //! ## 通知
 //!
 //! - Linux: inotify。ルートの配下のディレクトリを辿って付け、作られたディレクトリにも付ける。ルートの
-//!   ディレクトリそのものの差し替え（`mv`・シンボリックリンクの付け替え）は親ディレクトリの監視で捉えて
-//!   付け直す。通知が溢れた（`IN_Q_OVERFLOW`）ら全部の世代を増やす。
+//!   ディレクトリそのものの差し替え（`mv`・シンボリックリンクの付け替え）は親ディレクトリの監視で捉え、静的配信が
+//!   使うルートの dirfd（`cache::resolve`）をリロードと同じ関数で開き直してから付け直す（B-546）。開けない先
+//!   （まだ無い等）は前のディレクトリのまま配信し、先が現れる場所を見てやり直す。通知が溢れた（`IN_Q_OVERFLOW`）ら
+//!   ルートの dirfd を確かめてから全部の世代を増やす。監視のスレッドは Landlock の中で動く（ルートを開き直すため）。
 //! - FreeBSD・OpenBSD・NetBSD・macOS: kqueue の `EVFILT_VNODE`。ルートの配下のディレクトリと通常ファイルを
 //!   監視スレッドが開いて付ける（ディレクトリの `NOTE_WRITE` で中身を読み直し、増えたものに付ける）。
 //!   ファイルの fd で `rename` を伴わない上書きも捉える。開くのは設定ロード時（サンドボックスに入る前）と、
@@ -327,8 +329,19 @@ fn bump_all(st: &State) {
 // 開いて、捨てた後に入れられたエントリ（開く前に読んだ世代を持つ）も、監視するルートでは使わせない
 /// Makes every entry of every watched route stale (configuration load only, not the data plane).
 pub fn invalidate_all() {
-    bump_all(&lock_state());
+    let mut st = lock_state();
+    platform_after_reload(&mut st);
+    bump_all(&st);
 }
+
+/// B-546: 開けなかった先を待っていたルートは、リロードが dirfd を開き直していれば監視を付け直す
+#[cfg(target_os = "linux")]
+fn platform_after_reload(st: &mut State) {
+    linux::after_reload(st);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_after_reload(_st: &mut State) {}
 
 /// 監視のために開く fd の上限を決める `RLIMIT_NOFILE`（ソフト）の割合の分母（kqueue）
 #[cfg(any(
@@ -423,6 +436,7 @@ fn platform_watch(_st: &mut State, _idx: usize) -> std::io::Result<()> {
 mod linux {
     //! inotify の監視（専用スレッドがブロッキングの `read` で受ける。io_uring は使わない）。
     use super::{bump_all, lock_state, warn_partial, State};
+    use crate::cache::resolve::Reopen;
     use std::collections::HashMap;
     use std::ffi::{CString, OsStr, OsString};
     use std::io;
@@ -447,8 +461,31 @@ mod linux {
     enum Owner {
         /// ルートの配下のディレクトリ（ここでの変更はルートの世代を増やす）
         Dir { root: usize },
-        /// ルートの親ディレクトリ（`name` の差し替えだけを見て、ルートの監視を付け直す）
+        /// ルートの親ディレクトリ（`name` の差し替えだけを見て、ルートの dirfd を開き直し、監視を付け直す）
         Parent { root: usize, name: OsString },
+        /// 付け替えた先を開けなかったルートの、先が現れる場所（ここで名前が増えたら開き直しをやり直す。B-546）
+        Pending { root: usize },
+    }
+
+    impl Owner {
+        fn root(&self) -> usize {
+            match self {
+                Owner::Dir { root } | Owner::Parent { root, .. } | Owner::Pending { root } => *root,
+            }
+        }
+    }
+
+    /// ルートの dirfd を開き直すきっかけ（B-546）
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Trigger {
+        /// 親ディレクトリでルートの名前が作られた・移されてきた（付け替え）
+        Switch,
+        /// 開けなかった先が現れる場所で名前が増えた（やり直し）
+        Retry,
+        /// 通知が溢れた（付け替えを取りこぼしたかもしれない）
+        Overflow,
+        /// 設定のリロードが dirfd を開き直した（開けなかった先を待っていたルートだけ）
+        Reload,
     }
 
     struct Watch {
@@ -489,11 +526,14 @@ mod linux {
 
         /// ルートの持つ watch を外す（他のルートも持つ watch は残す）
         fn remove_root(&mut self, root: usize) {
+            self.remove_owners(|o| o.root() == root);
+        }
+
+        /// `drop` が真を返す持ち主を外し、持ち主の無くなった watch を外す
+        fn remove_owners(&mut self, drop: impl Fn(&Owner) -> bool) {
             let fd = self.fd;
             self.watches.retain(|wd, w| {
-                w.owners.retain(|o| match o {
-                    Owner::Dir { root: r } | Owner::Parent { root: r, .. } => *r != root,
-                });
+                w.owners.retain(|o| !drop(o));
                 if w.owners.is_empty() {
                     // SAFETY: fd・wd は inotify が返した値（既に外れていても EINVAL が返るだけ）
                     unsafe { libc::inotify_rm_watch(fd, *wd) };
@@ -502,6 +542,12 @@ mod linux {
                     true
                 }
             });
+        }
+
+        /// ルートが開けなかった先を待っているか
+        fn has_pending(&self, root: usize) -> bool {
+            let want = Owner::Pending { root };
+            self.watches.values().any(|w| w.owners.contains(&want))
         }
 
         /// `dir` とその配下のディレクトリ全部に付ける（シンボリックリンクのディレクトリは辿らない）
@@ -604,6 +650,10 @@ mod linux {
 
     /// 監視スレッドの本体
     fn run(fd: RawFd) {
+        // 起動時はサンドボックスの後に起動のスレッドが作るので Landlock の中にいる。リロードで初めて監視を付けたときは
+        // リロードのスレッド（Landlock の外）が作るので、ここで自分に掛ける（このスレッドはルートの dirfd を開き直す。
+        // B-546。Landlock が無ければ何もしない）
+        crate::security::landlock_restrict_current_thread();
         // inotify_event は 4 バイト境界に置く
         let mut buf = vec![0u64; 8192];
         let cap = buf.len() * 8;
@@ -667,6 +717,12 @@ mod linux {
 
     pub(super) fn handle(st: &mut State, ev: Event<'_>) {
         if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+            // B-546: 溢れた分にルートの付け替えがあったかもしれない。dirfd を持つルートは今のパスと比べて開き直す
+            if st.inotify.is_some() {
+                for root in 0..st.roots.len() {
+                    follow_root(st, root, Trigger::Overflow);
+                }
+            }
             bump_all(st);
             return;
         }
@@ -710,26 +766,131 @@ mod linux {
                     if name != want.as_os_str() {
                         continue;
                     }
-                    let Some(r) = st.roots.get(root) else {
-                        continue;
-                    };
-                    r.gen.bump();
                     if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
-                        // ルートが差し替わった: 新しいディレクトリに付け直す
-                        reattach(st, root);
+                        // ルートが差し替わった: dirfd を開き直してから新しいディレクトリに付け直し、世代を増やす
+                        follow_root(st, root, Trigger::Switch);
+                    } else if let Some(r) = st.roots.get(root) {
+                        r.gen.bump();
+                    }
+                }
+                Owner::Pending { root } => {
+                    if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB) != 0 {
+                        follow_root(st, root, Trigger::Retry);
                     }
                 }
             }
         }
     }
 
-    /// ルート `root` の監視を外して、今のパスで付け直す（付け直す間の変更を取りこぼさないよう世代を増やす）
+    /// ルート `root` の名前が差し替わったかもしれないときに、dirfd を今のパスが指すディレクトリへ開き直してから
+    /// 監視を付け直す（B-546）。
+    ///
+    /// 開き直しは世代を増やす前に済ませる（`reattach` が最後に増やす）。増やした後の世代を読んで作るエントリは、必ず
+    /// 新しいディレクトリから開く。開き直しの前後に作られたエントリは、増やす前の世代を持つので使われない。
+    ///
+    /// 開けない（先がまだ無い・ディレクトリでない・Landlock の外）ときは、前のディレクトリのまま配信を続け（世代も
+    /// 監視も変えない）、付け替え 1 回につき 1 回だけ警告する。先が現れる場所（`pending_anchor`）を見て、そこで名前が
+    /// 増えたら開き直しをやり直す（次の付け替え・リロードでもやり直す）。dirfd の表に無いルートは今までどおり付け直すだけ。
+    fn follow_root(st: &mut State, root: usize, trigger: Trigger) {
+        let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
+            return;
+        };
+        let pending = |o: &Owner| *o == Owner::Pending { root };
+        let ino = st.inotify.as_mut().expect("inotify exists");
+        match crate::cache::resolve::reopen_static_root(&path) {
+            Some(Reopen::Failed(e)) => {
+                // 警告は付け替え 1 回につき 1 回（待っている間のやり直しでは出さない。リロードは自分で警告する）
+                let warn = match trigger {
+                    Trigger::Switch => true,
+                    Trigger::Overflow => !ino.has_pending(root),
+                    Trigger::Retry | Trigger::Reload => false,
+                };
+                ino.remove_owners(pending);
+                if let Some(anchor) = pending_anchor(&path) {
+                    // 付けられなければ次の付け替え・リロードでやり直す
+                    let _ = ino.add(&anchor, Owner::Pending { root });
+                }
+                if warn {
+                    ftlog::warn!(
+                        "Static file watch: {} was switched to a target that cannot be opened as a directory ({}); still serving the previous directory until it can (checked again when the target appears or changes, and on reload)",
+                        path.display(),
+                        e
+                    );
+                }
+                // 見始める前に先が現れていたら通知は来ないので、見始めた後にもう一度だけ確かめる
+                match crate::cache::resolve::reopen_static_root(&path) {
+                    Some(Reopen::Replaced) => reattach(st, root),
+                    Some(Reopen::Unchanged) => ino.remove_owners(pending),
+                    Some(Reopen::Failed(_)) | None => {}
+                }
+            }
+            Some(Reopen::Replaced) => reattach(st, root),
+            // 付け替え: 今までどおり付け直す。リロード: 待っている間にリロードが dirfd を開き直した
+            Some(Reopen::Unchanged) | None
+                if matches!(trigger, Trigger::Switch | Trigger::Reload) =>
+            {
+                reattach(st, root)
+            }
+            // 待っている間にパスが配信しているディレクトリへ戻った（溢れたときは確かめただけ）
+            Some(Reopen::Unchanged) | None => ino.remove_owners(pending),
+        }
+    }
+
+    /// 設定のリロードが静的ルートの dirfd を開き直した後（`invalidate_all`）: 開けなかった先を待っていたルートを確かめ、
+    /// リロードが開き直していれば待つのをやめて、配下の監視を今のディレクトリへ付け直す（B-546）
+    pub(super) fn after_reload(st: &mut State) {
+        let Some(ino) = st.inotify.as_ref() else {
+            return;
+        };
+        let waiting: Vec<usize> = (0..st.roots.len())
+            .filter(|&root| ino.has_pending(root))
+            .collect();
+        for root in waiting {
+            follow_root(st, root, Trigger::Reload);
+        }
+    }
+
+    /// 開けなかった先（`path` のシンボリックリンクを辿った先）が現れる場所: 先の祖先のうち、あるディレクトリの最も
+    /// 深いもの（B-546）
+    // 理由付き allow: 監視スレッドでだけ呼ぶ（データプレーンの外）。
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn pending_anchor(path: &Path) -> Option<PathBuf> {
+        let mut target = path.to_path_buf();
+        // 辿るリンクはカーネルの上限（40）まで
+        for _ in 0..40 {
+            let Ok(link) = std::fs::read_link(&target) else {
+                break;
+            };
+            // 相対のリンクはリンクのあるディレクトリから（絶対なら join が置き換える）
+            target = match target.parent() {
+                Some(dir) => dir.join(link),
+                None => link,
+            };
+        }
+        let mut dir = target.parent();
+        while let Some(d) = dir {
+            if d.as_os_str().is_empty() {
+                return Some(PathBuf::from("."));
+            }
+            if std::fs::metadata(d).is_ok_and(|m| m.is_dir()) {
+                return Some(d.to_path_buf());
+            }
+            dir = d.parent();
+        }
+        None
+    }
+
+    /// ルート `root` の配下の監視を外して、今のパスで付け直す（付け直す間の変更を取りこぼさないよう世代を増やす）
     fn reattach(st: &mut State, root: usize) {
         let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
             return;
         };
         let ino = st.inotify.as_mut().expect("inotify exists");
-        ino.remove_root(root);
+        // 親の監視（次の差し替えを捉える）は外さない。外して付け直すと wd が変わり、その間に届いた差し替えの通知を、
+        // 外した wd のものとして捨ててしまう（B-546）。付け直しで同じ親に付けると同じ wd が返る
+        ino.remove_owners(|o| {
+            o.root() == root && matches!(o, Owner::Dir { .. } | Owner::Pending { .. })
+        });
         if let Err(e) = attach(ino, &path, root) {
             warn_partial(st, root, &e);
         }
@@ -1772,6 +1933,41 @@ mod tests {
             linux::handle(&mut st, ev);
         }
         assert_eq!(a.current(), before + 1);
+    }
+
+    /// B-546: 開けなかった付け替えの先を待つ場所は、リンクを辿った先へ向かう途中にある最も深い既存のディレクトリ
+    #[cfg(target_os = "linux")]
+    #[test]
+    // 理由付き allow: テストの準備の同期 FS
+    #[allow(clippy::disallowed_methods)]
+    fn pending_anchor_is_the_deepest_existing_directory_on_the_way() {
+        let base = tempfile::tempdir().unwrap();
+        let b = base.path();
+        std::fs::create_dir_all(b.join("releases")).unwrap();
+        let current = b.join("current");
+        let point = |target: &Path| {
+            let _ = std::fs::remove_file(&current);
+            std::os::unix::fs::symlink(target, &current).unwrap();
+        };
+        // 相対のリンクの先がまだ無い: 先を作るディレクトリ
+        point(Path::new("releases/4"));
+        assert_eq!(linux::pending_anchor(&current), Some(b.join("releases")));
+        // 途中の段も無い: あるところまで遡る
+        point(Path::new("releases/next/4"));
+        assert_eq!(linux::pending_anchor(&current), Some(b.join("releases")));
+        // リンクの先がさらにリンク（絶対のパス）
+        let elsewhere = tempfile::tempdir().unwrap();
+        let hop = b.join("hop");
+        std::os::unix::fs::symlink(elsewhere.path().join("missing"), &hop).unwrap();
+        point(&hop);
+        assert_eq!(
+            linux::pending_anchor(&current),
+            Some(elsewhere.path().to_path_buf())
+        );
+        // 先がディレクトリでない（ファイル）: そのファイルのあるディレクトリ
+        std::fs::write(b.join("releases").join("file"), b"x").unwrap();
+        point(Path::new("releases/file"));
+        assert_eq!(linux::pending_anchor(&current), Some(b.join("releases")));
     }
 
     /// B-193: ルートの中でディレクトリを移した後も、移った先に作ったディレクトリの中の変更が届き、古いパスの

@@ -416,7 +416,7 @@ kill -SIGHUP $(pgrep veil)
 | Item | Hot Reload Supported |
 |------|---------------------|
 | Routing configuration | ✅ |
-| A symbolic link in a `File` route's `path` switched to another directory | ✅ (the link is resolved again on every reload; FreeBSD needs a restart; see [routing.md](routing.md#symbolic-links-in-path)) |
+| A symbolic link in a `File` route's `path` switched to another directory | ✅ (the link is resolved again on every reload; on Linux a route with `watch = true` follows the switch without a reload; FreeBSD needs a restart; see [routing.md](routing.md#symbolic-links-in-path)) |
 | Security configuration | ✅ |
 | Upstream configuration | ✅ |
 | TLS certificates (HTTP/1.1, HTTP/2, HTTP/3) | ✅ (SIGHUP and the admin API re-read the files whenever `[tls]` is configured; `[tls] auto_reload = true` also checks them periodically; see "TLS Certificate Hot Reload") |

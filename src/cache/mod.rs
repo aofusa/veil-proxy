@@ -309,13 +309,63 @@ pub struct OpenFileCacheConfig {
     pub watch: Option<bool>,
 }
 
-/// ファイルのどの版か（大きさと更新時刻）。静的コンテンツキャッシュの本体は、応答のヘッダ（`Content-Length`・検証子）を
-/// 作った open_file_cache のエントリと同じ版のときだけ使う（B-349。2 つのキャッシュは別々に期限が切れるので、差し替えの後は
-/// 違う版を持つことがある）
+/// ファイルのどの版か（どのファイルか・大きさ・更新時刻）。静的コンテンツキャッシュの本体は、応答のヘッダ（`Content-Length`・
+/// 検証子）を作った open_file_cache のエントリと同じ版のときだけ使う（B-349。2 つのキャッシュは別々に期限が切れるので、差し替えの
+/// 後は違う版を持つことがある）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileVersion {
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
+    pub id: FileId,
+}
+
+/// どのファイルか（装置と inode の番号）。
+///
+/// B-546: 大きさと更新時刻が同じでも、別のファイルを同じ版とみなさない。`path` のシンボリックリンクを付け替えた先の
+/// 同じ名前のファイルは、大きさと更新時刻が前のリリースと同じことがある（同じ時刻に作ったリリース・更新時刻を揃える
+/// 再現可能なビルド）。版を大きさと更新時刻だけで比べると、前のファイルの fd（B-348）・本体（B-496）を引き継ぎ、
+/// 監視が付け替えを捉えた後も前のリリースの中身を返し続けた。inode の番号を取れない OS（Windows）は 0 のまま
+/// （大きさと更新時刻だけで比べる。以前と同じ）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    /// 開いたファイルの属性から
+    #[inline]
+    pub fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self::default()
+        }
+    }
+
+    /// テスト用: inode の番号だけを決めた値
+    #[cfg(all(test, feature = "cache"))]
+    pub(crate) fn for_test(ino: u64) -> Self {
+        Self { dev: 0, ino }
+    }
+
+    /// `statx(2)` の値から（[`Self::of`] と同じ値になるよう、装置の番号は `st_dev` と同じ形に組み立てる）
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn from_statx(dev_major: u32, dev_minor: u32, ino: u64) -> Self {
+        Self {
+            dev: libc::makedev(dev_major, dev_minor),
+            ino,
+        }
+    }
 }
 
 /// キャッシュされたファイル情報（スタブ）
@@ -334,6 +384,16 @@ pub struct CachedFileInfo {
 impl CachedFileInfo {
     pub fn last_modified_rfc7231(&self) -> Option<String> {
         None
+    }
+
+    /// このエントリの版（`cache` 無効時は fd を持たないので、どのファイルかは比べない）
+    #[inline]
+    pub fn version(&self) -> FileVersion {
+        FileVersion {
+            len: self.file_size,
+            modified: self.last_modified,
+            id: FileId::default(),
+        }
     }
 
     /// `cache` 無効時は fd を保持しない（配信時に開く）。
