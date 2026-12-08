@@ -384,6 +384,10 @@ fn qpack_bomb(host: &str, port: u16, path: &str) -> Result<String, Box<dyn std::
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => return Err(Box::new(e)),
         }
+        // B-577: 期限の来た再送（PTO）を進める。最初の Initial が捨てられても、実際のクライアントと同じく送り直す
+        // （期限が来ていなければ何もしない。受信の待ちは元のまま〈最長 500ms〉なので、再送はその刻みで出る）。
+        // 確立した後の検査（`pump_io`）はタイマーを進めない（アイドルの期限等で検査の見るものを変えない）
+        conn.on_timeout();
         while let Ok((write, _)) = conn.send(&mut out) {
             socket.send(&out[..write])?;
         }
@@ -765,6 +769,10 @@ fn establish_h3(host: &str, port: u16, idle_ms: u64) -> Result<H3Session, Box<dy
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => return Err(Box::new(e)),
         }
+        // B-577: 期限の来た再送（PTO）を進める。最初の Initial が捨てられても、実際のクライアントと同じく送り直す
+        // （期限が来ていなければ何もしない。受信の待ちは元のまま〈最長 500ms〉なので、再送はその刻みで出る）。
+        // 確立した後の検査（`pump_io`）はタイマーを進めない（アイドルの期限等で検査の見るものを変えない）
+        conn.on_timeout();
         while let Ok((write, _)) = conn.send(&mut out) {
             socket.send(&out[..write])?;
         }
