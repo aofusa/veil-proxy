@@ -133,7 +133,7 @@ COPY veil /usr/local/bin/veil
 RUN chmod +x /usr/local/bin/veil
 ENTRYPOINT ["/usr/local/bin/veil"]
 DOCKERFILE
-if ! docker build -q -t "${SAN_RUN_IMAGE}" "${SAN_CTX}" >>"${REPORT}" 2>&1; then
+if ! timeout --kill-after=30 "${DOCKER_BUILD_TIMEOUT_SEC:-1800}" docker build -q -t "${SAN_RUN_IMAGE}" "${SAN_CTX}" >>"${REPORT}" 2>&1; then
     cannot_run "the run image could not be built"
 fi
 rm -rf "${SAN_CTX}"

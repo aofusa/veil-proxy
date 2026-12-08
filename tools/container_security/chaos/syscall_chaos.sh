@@ -88,7 +88,7 @@ COPY veil /usr/local/bin/veil
 RUN chmod +x /usr/local/bin/veil
 ENTRYPOINT ["/usr/local/bin/veil"]
 DOCKERFILE
-    docker build -q -t "${SC_RUN_IMAGE}" "${ctx}" >>"${REPORT}" 2>&1 \
+    timeout --kill-after=30 "${DOCKER_BUILD_TIMEOUT_SEC:-1800}" docker build -q -t "${SC_RUN_IMAGE}" "${ctx}" >>"${REPORT}" 2>&1 \
         || cannot_run "the strace image could not be built"
     rm -rf "${ctx}"
 }

@@ -19,6 +19,9 @@ export RESULTS_DIR="${RESULTS_DIR:-${REPO_ROOT}/tools/container_security/results
 export BACKEND_CONTAINER="${BACKEND_CONTAINER:-veil-sec-backend}"
 export TOXIPROXY_CONTAINER="${TOXIPROXY_CONTAINER:-veil-sec-toxiproxy}"
 export CHAOS_TIMEOUT_SEC="${CHAOS_TIMEOUT_SEC:-300}"
+# docker build の上限（秒）。ハーネスイメージは Rust のツールのビルドを含み、キャッシュ無しで数分〜十数分かかる。
+# その倍以上の余裕を見る。止まったビルドでジョブの時間切れ（120 分）まで待たないための上限（B-578）。
+export DOCKER_BUILD_TIMEOUT_SEC="${DOCKER_BUILD_TIMEOUT_SEC:-1800}"
 export RELOAD_POLL_ATTEMPTS="${RELOAD_POLL_ATTEMPTS:-30}"
 
 log() {
@@ -109,10 +112,19 @@ start_network() {
 
 build_harness_image() {
     log "ハーネスイメージをビルド: ${HARNESS_IMAGE}"
-    docker build \
+    # timeout は docker クライアントを止めて、止まったビルドをこの段の失敗にする（buildx の孤児が残る場合は後始末に任せる）。
+    # 終了コード 124 は時間切れ、137 は TERM の 30 秒後の KILL。
+    local rc=0
+    timeout --kill-after=30 "${DOCKER_BUILD_TIMEOUT_SEC}" docker build \
         -t "${HARNESS_IMAGE}" \
         -f "${REPO_ROOT}/tools/container_security/harness/Dockerfile" \
-        "${REPO_ROOT}/tools/container_security/harness"
+        "${REPO_ROOT}/tools/container_security/harness" \
+        || rc=$?
+    case "${rc}" in
+        0) ;;
+        124 | 137) die "ハーネスイメージのビルドが ${DOCKER_BUILD_TIMEOUT_SEC} 秒で終わらず、打ち切りました（DOCKER_BUILD_TIMEOUT_SEC で変えられます）: ${HARNESS_IMAGE}" ;;
+        *) die "ハーネスイメージのビルドに失敗しました（終了コード ${rc}）: ${HARNESS_IMAGE}" ;;
+    esac
 }
 
 prepare_veil_test_config() {

@@ -262,6 +262,7 @@ CARGO_TARGET_DIR=/tmp/veil-build-target cargo build -p veil-fuzz
 | 変数 | 既定 | 説明 |
 |------|------|------|
 | `CHAOS_TIMEOUT_SEC` | `300` | カオス負荷バックグラウンドジョブの上限 |
+| `DOCKER_BUILD_TIMEOUT_SEC` | `1800` | `docker build` 1 回の上限（秒）。ハーネスイメージ・カオス用のイメージのビルドが止まったとき、ジョブの時間切れまで待たずに失敗にする（B-578） |
 | `RELOAD_POLL_ATTEMPTS` | `30` | SIGHUP 後のメトリクス+ヘルスポーリング回数 |
 | `METRICS_PATH` | `/__metrics` | リロード完了検知用 Prometheus パス |
 
