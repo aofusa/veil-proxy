@@ -280,6 +280,7 @@ upstream = "api"
 
 The servers watch the file; when its content changes (the version is the first 16 hex digits of the SHA-256), they
 push it to gRPC streams and answer the held REST requests. A snapshot that fails to parse as TOML is not published and the previous one stays.
+The file is read every 0.5 seconds and a changed content is served only after two consecutive reads returned the same bytes, so a file caught while it is being rewritten (empty or half written) is never published; a change is served up to one interval later. Replace the file atomically (write a temporary file in the same directory, then rename it over the snapshot) instead of rewriting it in place.
 Endpoints: the gRPC service (Rust only), `POST /v1/discovery`, `GET /v1/status` (per-node acknowledged version,
 last NACK and transport, as JSON) and `GET /healthz`. With a token, every endpoint except `/healthz`, including
 `/v1/status`, needs `Authorization: Bearer <token>`. The servers write the node ids and NACK messages they log with

@@ -1328,6 +1328,26 @@ fn spawn_vds_control_plane(
     }
 }
 
+/// 動いている制御プレーンが監視しているファイルを置き換える（B-587）。`std::fs::write` は切り詰めてから書くので、
+/// 制御プレーンが途中で読むと空のスナップショットを配信してしまう。同じディレクトリの一時ファイルに書いて `rename` する。
+/// Windows は読み手が開いている間は `rename` が失敗し得るので数回やり直す。
+#[cfg(feature = "vds")]
+fn replace_file_atomically(path: &std::path::Path, contents: &str) {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, contents).unwrap();
+    let mut last = None;
+    for _ in 0..20 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("could not replace {}: {:?}", path.display(), last);
+}
+
 /// 配信 → 更新 → NACK（前の版のまま）→ 修正、gRPC では制御プレーンの再起動からの再接続も確かめる。
 #[cfg(feature = "vds")]
 fn vds_scenario(kind: VdsControlPlane, transport: &str, tls: bool) {
@@ -1419,7 +1439,7 @@ retry_max_ms = 1000
     );
 
     // 配信内容を変える → 新しいリクエストに反映される
-    std::fs::write(&snap, route(&dir.path().join("b"))).unwrap();
+    replace_file_atomically(&snap, &route(&dir.path().join("b")));
     assert!(
         wait_until(Duration::from_secs(15), body_is("B")),
         "VDS snapshot B not applied; log:\n{}",
@@ -1427,7 +1447,7 @@ retry_max_ms = 1000
     );
 
     // 不正な版（存在しないディレクトリ）→ NACK され、前の版（B）のまま
-    std::fs::write(&snap, route(&dir.path().join("missing"))).unwrap();
+    replace_file_atomically(&snap, &route(&dir.path().join("missing")));
     let nacked = wait_until(Duration::from_secs(15), || {
         if tls {
             veil.log().contains("rejected snapshot")
@@ -1440,7 +1460,7 @@ retry_max_ms = 1000
     assert!(body_is("B")(), "previous snapshot must stay after NACK");
 
     // 直すと再び反映される
-    std::fs::write(&snap, route(&dir.path().join("a"))).unwrap();
+    replace_file_atomically(&snap, &route(&dir.path().join("a")));
     assert!(
         wait_until(Duration::from_secs(15), body_is("A")),
         "{}",
@@ -1463,7 +1483,7 @@ retry_max_ms = 1000
     if transport == "grpc" {
         // 制御プレーンを止めている間に内容を変え、起動し直すと再接続して届く
         drop(cp);
-        std::fs::write(&snap, route(&dir.path().join("b"))).unwrap();
+        replace_file_atomically(&snap, &route(&dir.path().join("b")));
         std::thread::sleep(Duration::from_millis(300));
         assert!(
             body_is("A")(),

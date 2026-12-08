@@ -83,36 +83,56 @@ def _is_loopback(host):
         return False
 
 
+def settle_accept(pending, published, raw):
+    """Decide whether `raw` may be published; returns (publish, new_pending).
+
+    A file caught while it is being rewritten (truncated, half written) can parse as a valid snapshot.
+    A content that differs from the published one is served only after two consecutive reads returned it.
+    """
+    if raw == published:
+        return False, None
+    if raw == pending:
+        return True, None
+    return False, raw
+
+
 class Store:
-    """スナップショットの現在版（ファイルの mtime を監視して読み直す）。"""
+    """スナップショットの現在版（ファイルを読み直し、同じ内容を 2 回続けて読めたら配信する）。"""
 
     def __init__(self, path):
         self.path = path
         self.cond = threading.Condition()
         self.version = ""
         self.resources = []
-        self.mtime = None
+        self.raw = None
+        self.pending = None
         self.nodes = {}
         self.nonce_seq = 0
         self.load_error = None
+        # 起動時: 待ち受ける前に同じ内容を 2 回続けて読み、最初の版を配信できる状態にする
+        self.reload()
+        time.sleep(0.05)
         self.reload()
 
     def reload(self):
         try:
-            st = os.stat(self.path)
+            with open(self.path, "rb") as f:
+                raw = f.read()
         except FileNotFoundError:
+            self.pending = None
             return
-        key = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if key == self.mtime:
+        # B-587: 書き換え中（切り詰めた後・書き終える前）の空や途中の内容を配信しない。
+        # 配信済みと違う内容は、同じ内容を 2 回続けて読めたときだけ配信する
+        publish, self.pending = settle_accept(self.pending, self.raw, raw)
+        if not publish:
             return
-        with open(self.path, "rb") as f:
-            raw = f.read()
         try:
             doc = tomllib.loads(raw.decode())
         except Exception as e:  # 構文エラーは配信しない（前の版を保つ）
+            if self.load_error != str(e):
+                print(f"[vds] snapshot parse error: {e}", file=sys.stderr, flush=True)
             self.load_error = str(e)
-            self.mtime = key
-            print(f"[vds] snapshot parse error: {e}", file=sys.stderr, flush=True)
+            self.pending = None
             return
         resources = []
         for r in doc.get("route", []):
@@ -121,7 +141,7 @@ class Store:
             resources.append({"@type": TYPE_UPSTREAM, "name": name, **u})
         version = hashlib.sha256(raw).hexdigest()[:16]
         with self.cond:
-            self.mtime = key
+            self.raw = raw
             self.load_error = None
             if version != self.version:
                 self.version = version

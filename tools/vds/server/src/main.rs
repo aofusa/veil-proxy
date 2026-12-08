@@ -212,6 +212,35 @@ fn load(path: &str) -> Result<Option<(Vec<u8>, Snapshot)>, String> {
     Ok(Some((raw, Snapshot { version, resources })))
 }
 
+/// 監視の読み取りの確定判定（B-587）。ファイルを書き換え中（切り詰めた後・書き終える前）に読むと、空や途中の内容が
+/// 正しい版として解析できてしまう。前回と同じ内容を 2 回続けて読めたときだけ配信する。
+#[derive(Default)]
+struct Settle {
+    /// 前回の読み取りの内容（配信済みの内容と違うもの）
+    pending: Option<Vec<u8>>,
+}
+
+impl Settle {
+    /// `raw` を配信してよいか。`published` は配信済みの内容。
+    fn accept(&mut self, published: Option<&[u8]>, raw: &[u8]) -> bool {
+        if published == Some(raw) {
+            self.pending = None;
+            return false;
+        }
+        if self.pending.as_deref() == Some(raw) {
+            self.pending = None;
+            return true;
+        }
+        self.pending = Some(raw.to_vec());
+        false
+    }
+
+    /// 読めなかった・解析できなかった（途中の内容かもしれない）。次に読めた内容は最初から数え直す。
+    fn reset(&mut self) {
+        self.pending = None;
+    }
+}
+
 // ===================== gRPC =====================
 
 fn to_pb(snap: &Snapshot, nonce: String) -> pb::DiscoveryResponse {
@@ -427,16 +456,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_error: Mutex::new(None),
     });
 
+    // 起動時の最初の読み取り: 待ち受ける前に、同じ内容を 2 回続けて読めるまで（最長 1 秒）待って配信する版にする
+    // （監視に任せると、最初の版が出るまでの間に空の版を配ってしまう）
+    let mut last_raw: Option<Vec<u8>> = None;
+    {
+        let mut settle = Settle::default();
+        for _ in 0..20 {
+            match load(&snapshot) {
+                Ok(Some((raw, snap))) => {
+                    if settle.accept(None, &raw) {
+                        println!("[vds] snapshot version {} ({} resources)", snap.version, snap.resources.len());
+                        last_raw = Some(raw);
+                        let _ = snap_tx.send(snap);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => settle.reset(),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     // スナップショットの監視（内容のハッシュが変わったら新しい版）
     {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let mut last_raw: Option<Vec<u8>> = None;
+            let mut settle = Settle::default();
             loop {
                 match load(&snapshot) {
                     Ok(Some((raw, snap))) => {
                         *shared.load_error.lock().unwrap() = None;
-                        if last_raw.as_ref() != Some(&raw) {
+                        if settle.accept(last_raw.as_deref(), &raw) {
                             last_raw = Some(raw);
                             if snap.version != snap_tx.borrow().version {
                                 println!("[vds] snapshot version {} ({} resources)", snap.version, snap.resources.len());
@@ -444,8 +495,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => settle.reset(),
                     Err(e) => {
+                        settle.reset();
                         let mut le = shared.load_error.lock().unwrap();
                         if le.as_deref() != Some(e.as_str()) {
                             eprintln!("[vds] snapshot parse error: {}", e);
@@ -544,6 +596,32 @@ mod tests {
         assert_eq!(sh.record("m", "", Some("bad"), "2", "rest").as_deref(), Some("v2"));
         assert_eq!(sh.record("m", "", None, "", "rest").as_deref(), Some("v2"));
         assert_eq!(sh.record("m", "v2", None, "", "rest"), None);
+    }
+
+    // B-587: 変わった内容は、同じ内容を 2 回続けて読めてから配信する（書き換え中の空・途中の内容を配信しない）
+    #[test]
+    fn changed_snapshot_is_published_after_two_identical_reads() {
+        let mut s = Settle::default();
+        // 起動後の最初の内容も 2 回読んでから
+        assert!(!s.accept(None, b"a"));
+        assert!(s.accept(None, b"a"));
+        // 配信済みと同じ内容は配信しない
+        assert!(!s.accept(Some(b"a"), b"a"));
+        // 書き換え中（空 → 途中 → 完成）は、内容が変わり続けるうちは配信しない
+        assert!(!s.accept(Some(b"a"), b""));
+        assert!(!s.accept(Some(b"a"), b"b1"));
+        assert!(!s.accept(Some(b"a"), b"b12"));
+        assert!(s.accept(Some(b"a"), b"b12"));
+        // 変わりかけて元に戻ったら、数え直す
+        assert!(!s.accept(Some(b"b12"), b"c"));
+        assert!(!s.accept(Some(b"b12"), b"b12"));
+        assert!(!s.accept(Some(b"b12"), b"c"));
+        assert!(s.accept(Some(b"b12"), b"c"));
+        // 読めなかったら数え直す
+        assert!(!s.accept(Some(b"c"), b"d"));
+        s.reset();
+        assert!(!s.accept(Some(b"c"), b"d"));
+        assert!(s.accept(Some(b"c"), b"d"));
     }
 
     // 試験の一時ファイルを書く
