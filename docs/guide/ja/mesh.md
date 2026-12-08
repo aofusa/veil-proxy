@@ -152,6 +152,10 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 - veil が実装していない Envoy のフィルタは、任意（optional）の指定が無ければ拒否（NACK）します。Envoy と同じく前の設定の
   まま動きます。`config_dump` は istioctl が読む項目を返し、全項目ではありません。
 - X.509 v1 のクライアント証明書は受け付けません（webpki）。Envoy（BoringSSL）は受け付けます。メッシュが発行する証明書は v3 です。
+- メッシュのリスナーは要求の本文の大きさを制限しません（Envoy も、本文を貯めるフィルタが無ければ同じです）。
+  `[route.security] max_request_body_size` は veil 自身のルートのもので、メッシュのデータプレーンには効きません。
+  本文を読む前にローカルの応答（RBAC の拒否など）を返すときは、先に本文を読み捨てます。1 MiB までは読み捨てて接続を保ち、
+  それを超える本文では応答の後に接続を閉じます。
 - ztunnel（ambient の L4）は置き換えません。Linkerd のマルチクラスタのゲートウェイ（`authority_override`）と、古い
   `ServiceProfile` のルート（`GetProfile`）は使いません（現在の `HTTPRoute` のポリシーを使います）。
 - tap のイベントは要求が終わったときに出します（1 本の要求の 3 つのイベントは同じ時刻を持ちます）。

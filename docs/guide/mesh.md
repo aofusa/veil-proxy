@@ -142,6 +142,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   configuration stays in effect, as with Envoy. `config_dump` contains what istioctl reads, not every field.
 - X.509 v1 client certificates are rejected (webpki); Envoy (BoringSSL) accepts them. Certificates issued by the
   meshes are v3.
+- The mesh listeners do not limit the size of a request body, as with Envoy when no filter buffers it
+  (`[route.security] max_request_body_size` belongs to veil's own routes, not to the mesh data plane). When the proxy
+  answers locally before it has read the body (an RBAC denial, for example), it first reads and discards the body: up
+  to 1 MiB is discarded and the connection stays usable; a larger body makes it close the connection after the response.
 - ztunnel (ambient L4) is not replaced. Linkerd's multicluster gateways (`authority_override`) and the legacy
   `ServiceProfile` routes (`GetProfile`) are not used; Linkerd's current `HTTPRoute`-based policies are.
 - Peer certificates are always checked against the mesh's trust bundle. When the xDS TLS context has no
