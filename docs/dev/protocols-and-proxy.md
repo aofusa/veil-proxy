@@ -17,6 +17,9 @@
 - rustls の受信は **`read_tls` ごとに平文を排出する**（受信平文 16KB 上限超過でエラーになる。B-86）。
 - `Read`/`Write` ラッパ型は `read_vectored`/`write_vectored` を必ず委譲する（F-170）。
 - FreeBSD の software kTLS は既定で使わない（F-155）。
+- TLS に関わる規則のうち、セッション再開のチケット鍵・キャッシュ（プロセス共有）は
+  [runtime-and-platforms.md](runtime-and-platforms.md) の「アロケータ・メモリ」、乱数生成器の最初の利用
+  （`tls_provider::warm_up_rng`）は同じ文書の「リスナー・ワーカー」にある。
 
 ## HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ
 
@@ -104,8 +107,10 @@
 - HTTP/1.1 で応答の後に閉じるときは、上流の応答ヘッダを流す経路でも `Connection: close` にする（`compress::set_h1_close`。
   閉じるかどうかを応答ヘッダを作る箇所まで渡す。付けないとクライアントは閉じられる接続で次の要求を送る。B-360）。
 - io_uring の実行器の規則（SQE の提出・Future の取り消し・タイマー）と、複数の I/O Future の待ち方は、
-  [runtime-and-platforms.md](runtime-and-platforms.md) の「ランタイム・プラットフォーム」の末尾にある。中継・静的配信の経路を
+  [runtime-and-platforms.md](runtime-and-platforms.md) の「io_uring の実行器・Future の待ち方」にある。中継・静的配信の経路を
   触るときはそちらも読む。
+- 上流への接続の経路を足すときは、FreeBSD の capability mode の接続ブローカー（`connect_broker`）の規則も読む
+  （[security-and-ops.md](security-and-ops.md) の「サンドボックス・脆弱性検査」）。
 
 ## プロトコル準拠・vendoring の差分
 

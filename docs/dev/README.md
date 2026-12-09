@@ -16,6 +16,16 @@
 作業の前に、触る領域の文書を読む。[workflow-and-testing.md](workflow-and-testing.md) は、領域にかかわらずどの作業でも読む。
 変更・レビューでは、憲章と、該当する文書の不変条件の両方に反しないかを確かめる。
 
+領域をまたぐ話題は、規則が複数の文書に分かれている（各文書に、ほかの文書への案内がある）。迷ったら 4 つとも読む。
+
+| 話題 | 読む文書 |
+|---|---|
+| Proxy-Wasm | runtime-and-platforms（OS ごとのエンジン・gRPC の呼び出しのスレッド）、protocols-and-proxy（各フェーズのエンジン・設定の読み方） |
+| OS ごとのセキュリティ機構・サンドボックス | runtime-and-platforms（機構の分岐・capability mode の下の規則）、security-and-ops（seccomp・Landlock・接続ブローカー・検査） |
+| TLS | protocols-and-proxy（プロバイダ・送受信）、runtime-and-platforms（セッション再開の共有の状態・乱数生成器の最初の利用） |
+| 上流への接続の経路 | protocols-and-proxy（プール・再送・名前解決）、security-and-ops（capability mode の接続ブローカー） |
+| io_uring の Future・SQE の提出・タイマー | runtime-and-platforms（中継・静的配信の経路を触るときも） |
+
 ## 追記の運用
 
 - **書く場所**: 上の表で領域の合う文書の、合う節の末尾へ箇条書きで足す。合う節が無ければ節を足す。どの文書にも合わない
@@ -58,3 +68,4 @@
 | `third_party/wasmtime/` | wasmtime 36.0.24（LTS）の vendoring（B-55 / B-79 / B-155 / B-157 / B-263 / B-479 / B-528。`profiling` は外した。B-158） |
 | `third_party/quiche/` | quiche 0.24.9 の vendoring（F-172、STREAM フレーム coalescing） |
 | `third_party/quinn-udp/` | テスト用 HTTP/3 クライアントの quinn-udp 0.5.16 の vendoring（NetBSD/aarch64 の CMSG アラインメント。B-62/F-176/B-400） |
+| `third_party/swagger-ui-dist/` | swagger-ui-dist 5.34.0 の配布物（API のライブラリの `/docs` に同梱する。F-264） |

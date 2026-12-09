@@ -25,6 +25,8 @@
   OpenBSD = pledge/unveil、NetBSD = chroot + 特権降格のみ（F-140）、macOS = Seatbelt。非対象 OS のキーは警告して無視。
 - WASM: OpenBSD は Pulley + OnDemand + `MAP_STACK` スタック（B-52）。NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は
   vendoring 版 wasmtime（`third_party/wasmtime`）をターゲット別依存で選び常に Pulley（B-55）。NetBSD は `paxctl +m` が必要（B-60）。
+### io_uring の実行器・Future の待ち方
+
 - io_uring の TCP・splice の Future は SQE を積むだけで、提出は実行器の park の `submit_and_wait` がまとめて行う（`submit_sqes()` を Future で呼ばない。
   操作ごとの提出は HTTP/1.1 で −40%）。カーネルは提出のときに fd を解決するので、未提出の SQE は生きている Future のものだけにする。実行中の
   Future の drop は必ず `detach_op` を通す（`submit_cancel` が SQ を流すので fd が閉じられる前にカーネルへ渡る。流せなかった SQE は fd を -1 へ書き換える。B-337）。Future を stream より長く生かさない。
@@ -35,6 +37,13 @@
   増えすぎたら圧縮する（遅延パージだけだとヒープが「要求レート × タイムアウト」まで膨らむ。reactor も同じ。B-117）。
 - 同じタスク内で複数の I/O Future を同時に待つとき `futures::join!` を使わない。片方の起床で全員を poll するため
   reactor では起床していない側が `read(2)`/`poll(2)` を空打ちする（`FuturesUnordered` を使う。F-173）。
+
+### ほかの文書にある、この領域の規則
+
+- サンドボックスの掛け方（seccomp の許可の一覧・Landlock を掛けるスレッド・FreeBSD の capability mode の接続ブローカー）は
+  [security-and-ops.md](security-and-ops.md) の「サンドボックス・脆弱性検査」。OS ごとの機構の分岐は上の項目にある。
+- Proxy-Wasm の規則は 3 か所にある: 上の「WASM」の項目（OS ごとのエンジン）、下の「リスナー・ワーカー」（gRPC の呼び出しの
+  スレッド）、[protocols-and-proxy.md](protocols-and-proxy.md) の HTTP の節（各フェーズのエンジンの取り方・設定の読み方）。
 
 ## reactor 固有
 

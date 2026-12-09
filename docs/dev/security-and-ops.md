@@ -21,6 +21,9 @@
 - 脆弱性の検査（grype・Trivy・cargo-audit・cargo-deny）は、直す版の無いもの・保守終了・yanked も失敗にする
   （`only-fixed`・`--ignore-unfixed` を戻さない）。直せないものは土台のイメージや依存を替えて取り除き、やむを得ず残すときは
   理由付きの ignore にする。cargo-audit はリポジトリ内の全 Cargo.lock を見る（B-158）。
+- OS ごとのセキュリティ機構の分岐（Linux = seccomp / Landlock / CBPF、FreeBSD = capsicum、OpenBSD = pledge / unveil、
+  NetBSD = chroot と特権の降格、macOS = Seatbelt）と、capability mode の下の `openat`・`server::cap_safe_sleep` の規則は
+  [runtime-and-platforms.md](runtime-and-platforms.md) の「ランタイム・プラットフォーム」にある。
 
 ## API ライブラリ・制御プレーン（F-188〜F-196・F-04・F-05）
 

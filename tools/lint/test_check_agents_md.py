@@ -170,6 +170,7 @@ class DirectoryChapterTests(Base):
     def test_bug_ticket_in_first_column_fails(self):
         fs = self.run_checks(BASE + "| `src/lib.rs` B-9 | x |\n")
         self.assertEqual(self.checks(fs), [3])
+        self.assertTrue(any("ticket number B-9" in f[3] for f in fs), fs)
 
     def test_version_number_fails(self):
         # (d)
@@ -182,10 +183,26 @@ class DirectoryChapterTests(Base):
         for t in ("F\u2011123", "B\u2013456", "F\u2212789", "Ｆ-１２３", "B- 12"):
             fs = self.run_checks(BASE + f"| `src/lib.rs` | {t} で直した |\n")
             self.assertEqual(self.checks(fs), [3], t)
+        # 長音（U+30FC・半角の U+FF70）・罫線（U+2500）、間に挟んだ見えない字（U+200B・U+2060）も
+        for t in ("Ｆー１２３", "F\u30fc123", "F\uff70123", "F\u2500123", "F-\u200b123", "F\u200b-123", "B\u2060-456"):
+            fs = self.run_checks(BASE + f"| `src/lib.rs` | {t} で直した |\n")
+            self.assertEqual(self.checks(fs), [3], ascii(t))
 
     def test_non_ticket_words_pass(self):
         row = "| `src/lib.rs` | B-tree・UTF-8・writev(2)・HTTP/1.1・HTTP/2・TLS 1.3・1 ファイル |\n"
         self.assertEqual(self.run_checks(BASE + row), [])
+
+    def test_protocol_versions_are_not_dependency_versions(self):
+        # 1 語で書いた、実在するプロトコルの版は通る
+        for words in ("TLS 1.3", "TLS1.3", "TLSv1.3", "DTLS 1.2", "HTTP/1.0", "HTTP 1.1", "HTTP/0.9", "HTTP/2.0",
+                      "QUIC v1", "ＴＬＳ １.３", "TLS 1.2 と TLS 1.3", "TLS 1.2・TLS 1.3", "HTTP/1.1・HTTP/2・HTTP/3"):
+            self.assertEqual(self.run_checks(BASE + f"| `src/lib.rs` | {words} の処理 |\n"), [], words)
+        # 並べ書きの続きは外さない（外すと、プロトコルの名前の後ろへ依存の版を並べて書ける）。実在しない版も外さない
+        for words in ("TLS 1.2・1.3", "HTTP/1.0・1.1", "quiche（HTTP/3、0.24.9）の vendoring", "HTTP/3・0.24.9",
+                      "TLS 1.3, 36.0.24", "TLS 36.0.24", "HTTP/1.1.5", "TLS 1.3 の rustls 0.23.5",
+                      "HTTP/3（quiche 0.24）", "wasmtime 36.0"):
+            fs = self.run_checks(BASE + f"| `src/lib.rs` | {words} |\n")
+            self.assertEqual(self.checks(fs), [3], words)
 
     def test_missing_first_column_path_fails(self):
         # (f)
@@ -211,7 +228,14 @@ class DirectoryChapterTests(Base):
         (root / "AGENTS.md").write_text(text, encoding="utf-8")
         fs = [f for f in ca.run_checks(root, BASE_DIGEST) if f[2] == 3]
         self.assertEqual(len(fs), 1)
-        self.assertIn("outside", fs[0][3])
+        self.assertIn("`..`", fs[0][3])
+
+    def test_path_segments_are_taken_literally(self):
+        # `無い名前/..` は正規化すると在るパスになる。名前の所に文章を書けた
+        for p in ("src/要求の経路でロックを取ってよい（新しい規則）/..", "nowhere/../src/lib.rs", "src/../src/",
+                  ".", "./src/", "src/./lib.rs", "src//lib.rs", " ", "src/ lib.rs"):
+            fs = self.run_checks(BASE + f"| `{p}` | x |\n")
+            self.assertEqual(self.checks(fs), [3], p)
 
     def test_first_column_holds_only_paths(self):
         # 1 列目に在るパスを 1 つ書けば、残りに文章を書ける、を通さない
@@ -224,9 +248,38 @@ class DirectoryChapterTests(Base):
         self.assertTrue(set(self.checks(self.run_checks(BASE + tail))) == {3})
         tail = "\n| 新しい規則 |\n|---|\n| 要求の経路でロックを取ってよい |\n"
         self.assertTrue(set(self.checks(self.run_checks(BASE + tail))) == {3})
+        # 表の後ろに区切りの行だけを足す（形は 2 列で正しい）
+        fs = self.run_checks(BASE + "|---|---|\n")
+        self.assertEqual(self.checks(fs), [3])
+        self.assertIn("separator line", fs[0][3])
+
+    def test_header_row_is_fixed(self):
+        # 見出しの行の列に文章を書けない（1 列目のパスの検査は見出しの行を見ないので、列の文字を固定する）
+        rows = "| `src/main.rs` | エントリ |\n"
+        for head in ("| 新しい規則: 要求の経路でロックを取ってよい | 役割 |", "| パス | 役割（ここに規則を書く） |",
+                     "| 役割 | パス |"):
+            fs = self.run_checks(CHARTER + HEAD + "\n" + head + "\n|------|------|\n" + rows)
+            self.assertEqual(self.checks(fs), [3], head)
+            self.assertIn("header row", fs[0][3])
+        # 列の前後の空白・区切りの行の書き方は自由
+        ok = CHARTER + HEAD + "\n|  パス  |  役割  |\n| :--- | ---: |\n" + rows
+        self.assertEqual(self.run_checks(ok), [])
+
+    def test_blank_line_inside_the_table_fails(self):
+        # 空行で表は切れる（後ろの行は表として描かれない）
+        fs = self.run_checks(BASE + "\n| `src/lib.rs` | クレートルート |\n")
+        self.assertEqual(self.checks(fs), [3])
+        self.assertIn("blank line", fs[0][3])
+        # 表の後ろの空行だけなら通る
+        self.assertEqual(self.run_checks(BASE + "\n\n"), [])
 
     def test_row_without_backticked_path_fails(self):
         self.assertEqual(self.checks(self.run_checks(BASE + "| src/lib.rs | x |\n")), [3])
+        # 1 列目が空・区切りの字だけ（「パスだけ」の検査は通るので、「パスが 1 つも無い」の検査で落とす）
+        for row in ("| | ここに新しい規則を書く |\n", "| / 、 | x |\n"):
+            fs = self.run_checks(BASE + row)
+            self.assertEqual(self.checks(fs), [3], row)
+            self.assertIn("names no path", fs[0][3])
 
     def test_second_column_paths_are_not_checked(self):
         self.assertEqual(self.run_checks(BASE + "| `src/lib.rs` | `nowhere/` を参照 |\n"), [])
@@ -325,9 +378,28 @@ class LinkTests(Base):
 
     def test_other_link_forms_are_checked(self):
         for body in ("![img](missing.png)\n", "[ref]: missing.md\n", '<a href="missing.md">x</a>\n',
-                     "[multi\nline](missing.md)\n"):
+                     '<img alt="x" src="missing.png">\n', "[multi\nline](missing.md)\n",
+                     "> 引用の中の [x](missing.md)\n",                      # 引用の中のリンクはリンク
+                     "- 項目\n\n    続きの段落の [x](missing.md)\n",        # 箇条書きの項目の続き（コードではない）
+                     "<!-- 注 --> [x](missing.md)\n"):                      # コメントの外
             fs = self.run_checks(BASE, {"docs/dev/extra.md": body})
             self.assertEqual(self.checks(fs), [4], body)
+
+    def test_link_syntax_that_is_not_a_link_is_ignored(self):
+        for body in ("> ```md\n> [x](missing.md)\n> ```\n",               # 引用の中のフェンス
+                     "例:\n\n    [x](missing.md)\n\n終わり。\n",          # 字下げのコードブロック
+                     "例:\n\n\t[x](missing.md)\n",
+                     "<!-- [x](missing.md) -->\n",                         # HTML のコメント
+                     "<!--\n[x](missing.md)\n-->\n",
+                     "\\[x\\](missing.md)\n",                              # エスケープした角括弧
+                     'TOML では src = "missing.md" と書く。\n',              # 文の中の `src =`（タグの外）
+                     'href="missing.md" は属性の名前。\n'):
+            self.assertEqual(self.run_checks(BASE, {"docs/dev/extra.md": body}), [], body)
+
+    def test_unusable_link_target_is_reported_not_raised(self):
+        # 名前が長すぎて確かめられない先は、例外で止まらずに「無い」と出す
+        fs = self.run_checks(BASE, {"docs/dev/extra.md": "[x](" + "a" * 5000 + ".md)\n"})
+        self.assertEqual(self.checks(fs), [4])
 
     def test_invalid_utf8_in_docs_dev_fails(self):
         # docs/dev の文書が読めない（UTF-8 でない）ことも検査 4 が出す

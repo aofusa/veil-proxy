@@ -79,7 +79,7 @@ HTTP/1.1・2・3 のデータプレーンを tokio / monoio なしで作る。io
 |------|------|
 | `src/main.rs` / `src/lib.rs` / `src/entry.rs` | エントリ（`veil::run()` を呼ぶだけ）/ クレートルート・mod 宣言・公開 API / サーバ起動配線（`veil::run()`） |
 | `src/runtime/` | 独自ランタイム。共有（buf/io/`offload.rs` の `offload()`）+ `uring/`（io_uring）+ `reactor/`（epoll/kqueue/WSAPoll） |
-| `src/pool.rs` | スレッドローカルのバッファプール |
+| `src/pool.rs` | スレッドローカルのバッファプール・上流の接続プール |
 | `src/tls_writev.rs` | rustls 暗号文の `writev(2)` 直接送出 |
 | `src/veil_alloc/` | veil 専用アロケータ（`veil-alloc`）。`src/alloc_tune.rs` はアイドル時回収 |
 | `src/proxy/` | HTTP/1.1・HTTP/2 の接続・要求処理・上流への転送（機能ごとのファイル。子は `use super::*`） |
@@ -97,7 +97,7 @@ HTTP/1.1・2・3 のデータプレーンを tokio / monoio なしで作る。io
 | `docs/history/`、`docs/perf/` | 過去の AGENTS.md 全文など経緯と教訓のアーカイブ、最新のベンチマーク結果 |
 | `docs/backlog/`、`docs/releases/` | 機能・バグチケット（親は `backlog.md`）、リリースノートの本文（版ごとに 1 ファイル） |
 | `docs/artifacts/` | AI 成果物・一時ファイル（git 管理外） |
-| `third_party/wasmtime/`、`third_party/quiche/`、`third_party/quinn-udp/` | vendoring: wasmtime（LTS）、quiche（STREAM フレームの詰め合わせなど）、テスト用 HTTP/3 クライアントの quinn-udp（NetBSD/aarch64 の CMSG アラインメント） |
+| `third_party/wasmtime/`、`third_party/quiche/`、`third_party/quinn-udp/`、`third_party/swagger-ui-dist/` | vendoring: wasmtime（LTS）、quiche（STREAM フレームの詰め合わせなど）、テスト用 HTTP/3 クライアントの quinn-udp（NetBSD/aarch64 の CMSG アラインメント）、API のライブラリが同梱する Swagger UI の配布物 |
 | `docker/` | コンテナイメージ・Windows/macOS クロスビルド用 Dockerfile・共有アセット |
 | `packaging/` | 配布物のビルド（[packaging/README.md](packaging/README.md)） |
 | `deploy/`、`contrib/` | Kubernetes・Helm の配置の定義、systemd のユニットなど周辺の設定 |
