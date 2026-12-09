@@ -66,21 +66,34 @@ pub fn compression_level(encoding: AcceptedEncoding, compression: &CompressionCo
     }
 }
 
-/// 圧縮の元にしたファイルの同一性（大きさと更新時刻。B-304）。キャッシュのキーはパスなので、
-/// 監視していないルートで中身が置き換わっても古い圧縮結果を返さないよう、ヒット時にこれを比べる。
-/// 精度は ETag と同じ（更新時刻は秒）。
-pub fn file_ident(size: u64, mtime_secs: Option<u64>) -> u64 {
-    mtime_secs
-        .unwrap_or(0)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .rotate_left(17)
-        ^ size
+/// The file a compressed body was made from (size, modification time in seconds, device and inode), compared exactly
+/// on every hit.
+// 圧縮の元にしたファイルの同一性（B-304）。キャッシュのキーはパスなので、監視していないルートで中身が置き換わっても
+// 古い圧縮結果を返さないよう、ヒット時にこれを比べる。更新時刻の精度は ETag と同じ（秒）。
+// B-584: どのファイルか（装置と inode。`cache::FileId`）も比べる。以前は大きさと更新時刻のハッシュだけで、`path` の
+// シンボリックリンクを付け替えた先の同じ名前のファイルが同じ大きさ・同じ更新時刻（再現可能なビルド）だと、本体が
+// 静的コンテンツキャッシュに無いとき（`max_file_size_bytes` を超える等）前のリリースの圧縮結果を返した
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileIdent {
+    size: u64,
+    mtime_secs: Option<u64>,
+    id: super::FileId,
+}
+
+/// The identity of the file a body is read from (see [`FileIdent`]).
+#[inline]
+pub fn file_ident(size: u64, mtime_secs: Option<u64>, id: super::FileId) -> FileIdent {
+    FileIdent {
+        size,
+        mtime_secs,
+        id,
+    }
 }
 
 #[cfg(feature = "cache")]
 mod enabled {
-    use super::AcceptedEncoding;
-    use crate::cache::StaticContentCacheConfig;
+    use super::{AcceptedEncoding, FileIdent};
+    use crate::cache::{ReadStamp, StaticContentCacheConfig};
     use bytes::Bytes;
     use dashmap::DashMap;
     use once_cell::sync::Lazy;
@@ -97,11 +110,11 @@ mod enabled {
         data: Bytes,
         len: u64,
         cached_at: Instant,
-        /// 圧縮する前に読んだ監視の世代（F-272）
+        /// 元のファイルを開く前に読んだ監視の世代（F-272。B-584: 以前は本体を読んだ後に読んでいた）
         stamp: Option<crate::cache::watch::Stamp>,
-        /// 圧縮の元にしたファイルの同一性（大きさ・更新時刻。B-304）。監視・TTL より先に、
+        /// 圧縮の元にしたファイルの同一性（大きさ・更新時刻・どのファイルか。B-304・B-584）。監視・TTL より先に、
         /// 置き換わったファイルへ古い圧縮結果を返さない
-        ident: u64,
+        ident: FileIdent,
     }
 
     /// パスごとの圧縮バリアント集合。`invalidate(path)` が外側キーを丸ごと
@@ -150,7 +163,7 @@ mod enabled {
             &self,
             path: &Path,
             key: VariantKey,
-            ident: u64,
+            ident: FileIdent,
             cfg: &StaticContentCacheConfig,
         ) -> Option<Bytes> {
             if !cfg.enabled {
@@ -255,11 +268,15 @@ mod enabled {
     /// キャッシュを一切使わず、`compress` を毎回そのまま呼ぶ。
     ///
     /// `compress` はキャッシュミス時にのみ呼ばれる（`FnOnce`）。
+    ///
+    /// `read` は元のファイルを開く（本体を読む）前に読んだルートの監視の世代で、入れる結果に付ける（B-584: 以前はここで
+    /// 読んでいたので、本体を読んだ後に差し替わると、古い本体の圧縮結果が新しい世代で残った）。
     pub fn get_or_compress<F>(
         path: &Path,
         encoding: AcceptedEncoding,
         level: i32,
-        ident: u64,
+        ident: FileIdent,
+        read: ReadStamp,
         cfg: &StaticContentCacheConfig,
         compress: F,
     ) -> Bytes
@@ -274,7 +291,7 @@ mod enabled {
             return hit;
         }
         COMPRESSED_CACHE.misses.incr();
-        let stamp = crate::cache::watch::stamp(cfg.watch_gen);
+        let stamp = read.stamp;
         let compressed = compress();
         let len = compressed.len() as u64;
         let data = Bytes::from(compressed);
@@ -341,28 +358,30 @@ mod enabled {
             let calls = AtomicUsize::new(0);
 
             let key = (AcceptedEncoding::Zstd, 3);
-            let first = cache.try_hit(&path, key, 0, &cfg).unwrap_or_else(|| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                let data = Bytes::from_static(b"compressed-once");
-                cache.try_insert(
-                    &path,
-                    key,
-                    CachedVariant {
-                        data: data.clone(),
-                        len: data.len() as u64,
-                        cached_at: Instant::now(),
-                        stamp: None,
-                        ident: 0,
-                    },
-                    &cfg,
-                );
-                data
-            });
+            let first = cache
+                .try_hit(&path, key, FileIdent::default(), &cfg)
+                .unwrap_or_else(|| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let data = Bytes::from_static(b"compressed-once");
+                    cache.try_insert(
+                        &path,
+                        key,
+                        CachedVariant {
+                            data: data.clone(),
+                            len: data.len() as u64,
+                            cached_at: Instant::now(),
+                            stamp: None,
+                            ident: FileIdent::default(),
+                        },
+                        &cfg,
+                    );
+                    data
+                });
             assert_eq!(first, Bytes::from_static(b"compressed-once"));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
             // 2回目はヒットするはず（同じ compress クロージャを呼ばない）。
-            let second = cache.try_hit(&path, key, 0, &cfg);
+            let second = cache.try_hit(&path, key, FileIdent::default(), &cfg);
             assert_eq!(second, Some(Bytes::from_static(b"compressed-once")));
         }
 
@@ -380,7 +399,7 @@ mod enabled {
                     len: 4,
                     cached_at: Instant::now(),
                     stamp: None,
-                    ident: 0,
+                    ident: FileIdent::default(),
                 },
                 &cfg,
             );
@@ -392,24 +411,44 @@ mod enabled {
                     len: 4,
                     cached_at: Instant::now(),
                     stamp: None,
-                    ident: 0,
+                    ident: FileIdent::default(),
                 },
                 &cfg,
             );
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Zstd, 3), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Zstd, 3),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_some());
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Gzip, 4), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Gzip, 4),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_some());
 
             cache.invalidate(&path);
 
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Zstd, 3), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Zstd, 3),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_none());
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Gzip, 4), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Gzip, 4),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_none());
             assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
             assert_eq!(cache.entry_count.load(Ordering::Relaxed), 0);
@@ -429,16 +468,26 @@ mod enabled {
                     len: 9,
                     cached_at: Instant::now(),
                     stamp: None,
-                    ident: 0,
+                    ident: FileIdent::default(),
                 },
                 &cfg,
             );
             // gzip はまだ挿入していないのでミスのはず。
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Gzip, 4), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Gzip, 4),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_none());
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Zstd, 3), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Zstd, 3),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_some());
         }
 
@@ -456,24 +505,30 @@ mod enabled {
                     len: 1,
                     cached_at: Instant::now(),
                     stamp: None,
-                    ident: 0,
+                    ident: FileIdent::default(),
                 },
                 &cfg,
             );
             cfg.enabled = false;
             assert!(cache
-                .try_hit(&path, (AcceptedEncoding::Zstd, 3), 0, &cfg)
+                .try_hit(
+                    &path,
+                    (AcceptedEncoding::Zstd, 3),
+                    FileIdent::default(),
+                    &cfg
+                )
                 .is_none());
         }
 
-        /// 同じパスでも元のファイルが変わったら（大きさ・更新時刻）圧縮し直す（B-304）
+        /// 同じパスでも元のファイルが変わったら（大きさ・更新時刻・どのファイルか）圧縮し直す（B-304・B-584）
         #[test]
         fn changed_file_identity_misses() {
             let cache = CompressedCache::new();
             let cfg = test_cfg();
             let path = PathBuf::from("/var/www/ident.txt");
             let key = (AcceptedEncoding::Gzip, 6);
-            let old = super::super::file_ident(10, Some(100));
+            let id = crate::cache::FileId::for_test(7);
+            let old = super::super::file_ident(10, Some(100), id);
             cache.try_insert(
                 &path,
                 key,
@@ -487,10 +542,59 @@ mod enabled {
                 &cfg,
             );
             assert!(cache.try_hit(&path, key, old, &cfg).is_some());
-            let resized = super::super::file_ident(11, Some(100));
-            let touched = super::super::file_ident(10, Some(101));
+            let resized = super::super::file_ident(11, Some(100), id);
+            let touched = super::super::file_ident(10, Some(101), id);
             assert!(cache.try_hit(&path, key, resized, &cfg).is_none());
             assert!(cache.try_hit(&path, key, touched, &cfg).is_none());
+            // B-584: 大きさも更新時刻も同じ別のファイル（付け替えた先の同じ名前のファイル）。以前は大きさと更新時刻だけの
+            // ハッシュを比べていたので当たり、前のファイルの圧縮結果を返した
+            let other_file =
+                super::super::file_ident(10, Some(100), crate::cache::FileId::for_test(8));
+            assert!(cache.try_hit(&path, key, other_file, &cfg).is_none());
+        }
+
+        /// B-584: 入れる結果には、呼び出し側が元のファイルを開く前に読んだ世代を付ける。本体を読んだ後（圧縮する前）に
+        /// ルートが差し替わって世代が進んだら、その結果は使わない。以前は `get_or_compress` の中で（本体を読んだ後に）
+        /// 世代を読み直していたので、古い本体の圧縮結果が進んだ後の世代で残り、次の要求に当たった（この試験の 2 回目の
+        /// 呼び出しが圧縮をせずに `old-body` を返した）
+        #[test]
+        #[serial_test::serial]
+        fn stamp_read_before_the_body_is_kept_with_the_result() {
+            let gen = crate::cache::watch::WatchGen::for_test();
+            let cfg = StaticContentCacheConfig {
+                watch: true,
+                watch_gen: Some(gen),
+                ..test_cfg()
+            };
+            let path = PathBuf::from("/var/www/b584-stamp.txt");
+            let ident = super::super::file_ident(8, Some(100), crate::cache::FileId::for_test(9));
+            // 要求が元のファイルを開く前に読む
+            let read = ReadStamp::of_route(None, &cfg);
+            // 本体を読み終えた後・圧縮する前に、監視が差し替えを捉えて世代を進める
+            gen.bump_for_test();
+            let first =
+                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
+                    b"old-body".to_vec()
+                });
+            assert_eq!(first, Bytes::from_static(b"old-body"));
+            // 次の要求（差し替えの後に世代を読む）は古い結果に当たらず圧縮し直す
+            let read = ReadStamp::of_route(None, &cfg);
+            let calls = AtomicUsize::new(0);
+            let second =
+                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    b"new-body".to_vec()
+                });
+            assert_eq!(second, Bytes::from_static(b"new-body"));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            // 世代が変わらなければ当たる
+            let read = ReadStamp::of_route(None, &cfg);
+            let third =
+                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
+                    b"unexpected".to_vec()
+                });
+            assert_eq!(third, Bytes::from_static(b"new-body"));
+            invalidate(&path);
         }
 
         /// public API (`get_or_compress`/`invalidate`) の smoke test（グローバル
@@ -506,17 +610,33 @@ mod enabled {
             let cfg = test_cfg();
             let calls = AtomicUsize::new(0);
 
-            let first = get_or_compress(&path, AcceptedEncoding::Zstd, 3, 0, &cfg, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                b"compressed".to_vec()
-            });
+            let first = get_or_compress(
+                &path,
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &cfg,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    b"compressed".to_vec()
+                },
+            );
             assert_eq!(first, Bytes::from_static(b"compressed"));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-            let second = get_or_compress(&path, AcceptedEncoding::Zstd, 3, 0, &cfg, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                b"compressed".to_vec()
-            });
+            let second = get_or_compress(
+                &path,
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &cfg,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    b"compressed".to_vec()
+                },
+            );
             assert_eq!(second, Bytes::from_static(b"compressed"));
             assert_eq!(
                 calls.load(Ordering::Relaxed),
@@ -525,10 +645,18 @@ mod enabled {
             );
 
             invalidate(&path);
-            let third = get_or_compress(&path, AcceptedEncoding::Zstd, 3, 0, &cfg, || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                b"compressed".to_vec()
-            });
+            let third = get_or_compress(
+                &path,
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &cfg,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    b"compressed".to_vec()
+                },
+            );
             assert_eq!(third, Bytes::from_static(b"compressed"));
             assert_eq!(
                 calls.load(Ordering::Relaxed),
@@ -540,14 +668,30 @@ mod enabled {
             let mut disabled_cfg = cfg;
             disabled_cfg.enabled = false;
             let calls2 = AtomicUsize::new(0);
-            let _ = get_or_compress(&path, AcceptedEncoding::Zstd, 3, 0, &disabled_cfg, || {
-                calls2.fetch_add(1, Ordering::Relaxed);
-                b"no-cache".to_vec()
-            });
-            let _ = get_or_compress(&path, AcceptedEncoding::Zstd, 3, 0, &disabled_cfg, || {
-                calls2.fetch_add(1, Ordering::Relaxed);
-                b"no-cache".to_vec()
-            });
+            let _ = get_or_compress(
+                &path,
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &disabled_cfg,
+                || {
+                    calls2.fetch_add(1, Ordering::Relaxed);
+                    b"no-cache".to_vec()
+                },
+            );
+            let _ = get_or_compress(
+                &path,
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &disabled_cfg,
+                || {
+                    calls2.fetch_add(1, Ordering::Relaxed);
+                    b"no-cache".to_vec()
+                },
+            );
             assert_eq!(
                 calls2.load(Ordering::Relaxed),
                 2,
@@ -568,7 +712,8 @@ pub fn get_or_compress<F>(
     _path: &std::path::Path,
     _encoding: AcceptedEncoding,
     _level: i32,
-    _ident: u64,
+    _ident: FileIdent,
+    _read: crate::cache::ReadStamp,
     _cfg: &crate::cache::StaticContentCacheConfig,
     compress: F,
 ) -> bytes::Bytes

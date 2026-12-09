@@ -330,8 +330,10 @@ With `[static_file_cache]` enabled and `[route.compression]` on, the compressed 
 keyed by path, encoding and compression level (a level changed by a reload never serves an old result). It has no
 switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]`, and is dropped together with
 the body entry whenever that entry is invalidated or replaced (mtime revalidation, expiry, a failed read), so a
-request never gets a compressed copy of old content. HTTP/1.1 uses the same cache and recompresses a file that was
-replaced. Proxied responses are never cached this way.
+request never gets a compressed copy of old content. A compressed result is used only for the same file (device and
+inode, size and modification time; Windows compares the size and modification time only), so a file replaced by
+another one is compressed again, even when its body is too large for `[static_file_cache]` and it has the same size
+and modification time as the old one. HTTP/1.1 uses the same cache. Proxied responses are never cached this way.
 
 ## Static File Caches Follow Disk Changes
 
@@ -384,10 +386,10 @@ watch = true                    # keep both caches on the same setting
     directory veil serves the route from (the same reopen as a reload) and only then rebuilds the cached entries, so
     every entry built after that comes from the new directory. A request that races with the switch opens each file
     from either the old or the new directory, and a response that is already being sent finishes from the file it
-    opened. Cached bodies and open fds are reused only for the same file (device and inode), so a file of the new
-    directory with the same size and modification time as the old one (as reproducible builds produce) is not
-    mistaken for it. This needs `watch = true` for the route, whether or not the caches are enabled; turn it on for
-    every cache the route uses, because a cache enabled without `watch` keeps its entries for the old files until
+    opened. Cached bodies, compressed results and open fds are reused only for the same file (device and inode), so a
+    file of the new directory with the same size and modification time as the old one (as reproducible builds produce)
+    is not mistaken for it. This needs `watch = true` for the route, whether or not the caches are enabled; turn it on
+    for every cache the route uses, because a cache enabled without `watch` keeps its entries for the old files until
     `valid_duration_secs`. If the new target cannot be opened as a directory (it does not exist yet, it is a file, or it is
     outside `landlock_read_paths`), veil keeps serving the previous directory, logs one warning for that switch,
     and tries again when a name appears in the nearest existing directory on the way to the target (creating

@@ -2190,6 +2190,9 @@ impl H3BufferedTask {
             root: base_path,
             canonical_base,
         });
+        // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
+        // 使うかの確かめにも使う）
+        let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
         let first_result = cache::get_static_file_with_content(
             &full_path,
             open_file_cache_config,
@@ -2202,9 +2205,11 @@ impl H3BufferedTask {
         // フォールバックした場合は index 側）を圧縮結果キャッシュのキーに使う。
         // `full_path` の所有権をそのまま流用するため追加のクローンは発生しない
         // （h2 側 `h2_sendfile` と同じ方針）。
-        let (data, mime_owned, validators, served_path) = match first_result {
+        // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
+        let (data, mime_owned, validators, served_path, file_id) = match first_result {
             Some(cache::StaticFileOutcome::File(info, data)) => {
-                (data, info.mime_type, info.validators, full_path)
+                let id = info.version().id;
+                (data, info.mime_type, info.validators, full_path, id)
             }
             Some(cache::StaticFileOutcome::Forbidden) => {
                 self.send_error_response(403, b"Forbidden").await?;
@@ -2231,7 +2236,8 @@ impl H3BufferedTask {
                 .await
                 {
                     Some(cache::StaticFileOutcome::File(info, data)) => {
-                        (data, info.mime_type, info.validators, index_path)
+                        let id = info.version().id;
+                        (data, info.mime_type, info.validators, index_path, id)
                     }
                     Some(cache::StaticFileOutcome::Busy) => {
                         self.send_error_response(503, b"Service Unavailable")
@@ -2261,20 +2267,21 @@ impl H3BufferedTask {
         // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
         let force_vary = !precompressed.is_empty();
         if force_vary {
-            if let Some((sib_data, sib_validators, sib_path)) =
-                cache::precompressed::select_with_content(
-                    &served_path,
-                    data.len() as u64,
-                    &validators,
-                    &mime_owned,
-                    sreq.accept_encoding,
-                    precompressed,
-                    compression,
-                    open_file_cache_config,
-                    &content_cfg,
-                    containment,
-                )
-                .await
+            if let Some((sib_data, sib_validators, _)) = cache::precompressed::select_with_content(
+                &served_path,
+                data.len() as u64,
+                &validators,
+                file_id,
+                read,
+                &mime_owned,
+                sreq.accept_encoding,
+                precompressed,
+                compression,
+                open_file_cache_config,
+                &content_cfg,
+                containment,
+            )
+            .await
             {
                 return self
                     .send_static_response(
@@ -2284,7 +2291,8 @@ impl H3BufferedTask {
                         &sib_validators,
                         security,
                         crate::static_response::no_compression(),
-                        Some((&*sib_path, &content_cfg)),
+                        // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+                        None,
                         None,
                         true,
                         #[cfg(feature = "wasm")]
@@ -2300,7 +2308,12 @@ impl H3BufferedTask {
             &validators,
             security,
             compression,
-            Some((served_path.as_path(), &content_cfg)),
+            Some(crate::static_response::StaticCtx {
+                path: served_path.as_path(),
+                cfg: &content_cfg,
+                id: file_id,
+                read,
+            }),
             None,
             force_vary,
             #[cfg(feature = "wasm")]
@@ -2319,7 +2332,7 @@ impl H3BufferedTask {
         validators: &crate::static_response::Validators,
         security: &SecurityConfig,
         compression: &CompressionConfig,
-        static_ctx: Option<(&Path, &cache::StaticContentCacheConfig)>,
+        static_ctx: Option<crate::static_response::StaticCtx<'_>>,
         memory: Option<&crate::static_response::MemoryContent>,
         force_vary: bool,
         #[cfg(feature = "wasm")] wasm_modules: Option<&crate::wasm_plugin_config::WasmModules>,

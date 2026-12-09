@@ -125,6 +125,10 @@ pub(super) async fn handle_sendfile(
         base_path.to_path_buf()
     };
 
+    // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（本体を読んだ後に
+    // 差し替わったら使わせない）。事前圧縮の兄弟を使うかの確かめにも使う（監視しないルートは何も読まない）
+    let read = cache::ReadStamp::of_route_config(open_file_cache_config, static_file_cache_config);
+
     // OpenFileCacheを使用してファイル情報を取得（キャッシュ優先）
     // これにより、canonicalize、metadata、mime_guessのシステムコールをキャッシュ
     // ルーティングごとの設定を考慮
@@ -215,6 +219,8 @@ pub(super) async fn handle_sendfile(
             &final_path,
             file_size,
             &validators,
+            version.id,
+            read,
             &mime_type,
             sreq.accept_encoding,
             precompressed,
@@ -269,12 +275,14 @@ pub(super) async fn handle_sendfile(
             match load_file_bytes(&file, &final_path, version, &mime_type, &content_cfg).await {
                 Some(data) => {
                     let level = cache::compressed::compression_level(enc, compression);
-                    let ident = cache::compressed::file_ident(file_size, validators.mtime_secs);
+                    let ident =
+                        cache::compressed::file_ident(file_size, validators.mtime_secs, version.id);
                     Some(cache::compressed::get_or_compress(
                         &final_path,
                         enc,
                         level,
                         ident,
+                        read,
                         &content_cfg,
                         || crate::static_response::compress_body(&data, enc, compression),
                     ))

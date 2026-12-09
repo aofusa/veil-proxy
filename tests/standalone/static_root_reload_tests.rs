@@ -17,6 +17,9 @@
 //! - seccomp と Landlock の下: 許可の中の付け替えは追う。許可の外への付け替えは、監視のスレッド（Landlock の中）が
 //!   開けないので前の先のまま警告し、リロード（リロードのスレッドは Landlock の外）の後はワーカーが読めずに 404。
 //!   リロードで初めて監視を付けた（監視のスレッドをリロードのスレッドが作った）ときも同じ。
+//!
+//! B-584: 監視が追った付け替えの後のリロードは、同じ付け替えをもう一度数えない（キャッシュを捨て直さない）。圧縮結果の
+//! キャッシュは、大きさと更新時刻が同じ別のファイル（名前を差し替えた先）へ前のファイルの圧縮結果を返さない。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -363,6 +366,9 @@ const REOPENED: &str = "now refers to a different directory; reopened";
 /// 付け替えた先を開けなかった警告（`cache::watch`）
 #[cfg(target_os = "linux")]
 const SWITCH_FAILED: &str = "was switched to a target that cannot be opened as a directory";
+/// リロードがルートのパスの指す先が変わったと数えて静的配信のキャッシュを捨てた印（`cache::resolve` の info）
+#[cfg(target_os = "linux")]
+const ROOT_MOVED: &str = "now refers to a different directory or file; cached entries are dropped";
 /// 監視が付け替えを追うまで待つ上限（debug ビルド・全プロトコル。普通は 1 秒かからない）
 #[cfg(target_os = "linux")]
 const FOLLOW_WAIT: Duration = Duration::from_secs(20);
@@ -557,6 +563,30 @@ fn run_watch(case: Case) {
     assert!(
         !log.contains("Failed to reload configuration") && !log.contains("Permission denied"),
         "{}: unexpected errors\n{log}",
+        case.name
+    );
+
+    // B-584: 監視が追った付け替えの後のリロードは、同じ付け替えを数え直さない（ルートの指す先の記録を監視が開き直したときに
+    // 書き換える）。以前は起動時の記録（releases/1）と比べて「別のディレクトリを指すようになった」と info を出し、静的配信の
+    // キャッシュを全部捨て直した
+    reload(&f.veil, &case);
+    assert_serves(
+        f.ports,
+        5,
+        "after a reload that follows the watched switches",
+        &case,
+        &f.veil,
+    );
+    let log = f.veil.log();
+    assert!(
+        !log.contains(ROOT_MOVED),
+        "{}: the reload counted a switch the watch had already followed\n{log}",
+        case.name
+    );
+    assert_eq!(
+        log.matches(REOPENED).count(),
+        5,
+        "{}: the reload reopened a root the watch had already reopened\n{log}",
         case.name
     );
 }
@@ -780,4 +810,93 @@ fn b546_watch_under_seccomp_and_landlock() {
 #[test]
 fn b546_watch_added_by_reload_runs_inside_landlock() {
     run_watch_landlock(true);
+}
+
+/// B-584: 圧縮結果のキャッシュは、大きさと更新時刻が同じ別のファイルへ前のファイルの圧縮結果を返さない（どのファイルか
+/// 〈装置と inode〉も比べる）。名前の差し替え（`rsync` のように一時ファイルへ書いて更新時刻を写してから `rename`）で
+/// 入れ替えたファイルに、監視の無いルートで当てる。本体は静的コンテンツキャッシュの上限より大きくして本体のキャッシュを
+/// 通さない（本体が入れ替わると圧縮結果も捨てるので、本体がキャッシュに入る大きさでは前から起きない）。以前は
+/// `valid_duration_secs` まで前のファイルの圧縮結果を返した（差し替えの後の要求が全部 `old-...` を返した）
+#[cfg(all(feature = "cache", feature = "compression"))]
+#[test]
+fn b584_compressed_cache_tells_apart_files_with_the_same_size_and_mtime() {
+    fn gunzip(data: &[u8]) -> String {
+        use std::io::Read;
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(data)
+            .read_to_string(&mut out)
+            .expect("gzip body");
+        out
+    }
+    // 同じ更新時刻・同じ大きさ（40 バイト）で中身が違うファイル
+    fn put(path: &Path, text: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let www = dir.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    let old = format!("old-{}", "a".repeat(36));
+    let new = format!("new-{}", "b".repeat(36));
+    assert_eq!(old.len(), new.len());
+    put(&www.join("app.txt"), &old);
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[performance]
+open_file_cache_enabled = false
+[static_file_cache]
+enabled = true
+max_file_size_bytes = 16
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.compression]
+enabled = true
+preferred_encodings = ["gzip"]
+min_size = 1
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        www = tp(&www),
+    );
+    let veil = spawn_config(&dir, ports, &config);
+    let check = |want: &str, what: &str| {
+        for p in all_protos() {
+            let r = fetch(
+                p,
+                ports,
+                "GET",
+                "/app.txt",
+                &[("accept-encoding", "gzip")],
+                b"",
+            );
+            assert!(
+                r.status == 200 && r.header("content-encoding") == Some("gzip"),
+                "{what}: {p:?} returned {} {:?}\n{}",
+                r.status,
+                r.headers,
+                veil.log()
+            );
+            let body = gunzip(&r.body);
+            assert_eq!(body, want, "{what}: {p:?}\n{}", veil.log());
+        }
+    };
+    check(&old, "before the file was replaced");
+    put(&www.join("app.txt"), &new);
+    check(
+        &new,
+        "after the file was replaced by one of the same size and mtime",
+    );
 }

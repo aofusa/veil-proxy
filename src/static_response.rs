@@ -809,11 +809,25 @@ pub fn push_bytes_headers(
     crate::route_cors::apply_bytes(out, security);
 }
 
+/// The file a static response body was read from, used to cache the compressed body.
+#[derive(Clone, Copy)]
+pub struct StaticCtx<'a> {
+    /// The path the body was read from (the cache key).
+    pub path: &'a std::path::Path,
+    /// The route's static content cache settings (the compressed bodies follow them).
+    pub cfg: &'a crate::cache::StaticContentCacheConfig,
+    /// Which file the body was read from (device and inode).
+    pub id: crate::cache::FileId,
+    /// The route's watch generation, read before the file was opened.
+    pub read: crate::cache::ReadStamp,
+}
+
 /// HTTP/2・HTTP/3 の静的配信の応答（ステータス・ヘッダ・本文）を決める。`data` はファイル全体（参照カウント共有）で、
 /// 206 は `slice`、圧縮しないときはそのまま返す（ディープコピーしない。F-157）。
 ///
-/// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のパスと静的コンテンツキャッシュの設定。F-169）が
-/// あれば `cache::compressed` でキャッシュする（設定が無効なら毎回圧縮する）。`server`・`alt-svc` は呼び出し側が足す。
+/// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のパス・静的コンテンツキャッシュの設定・どの
+/// ファイルか・開く前に読んだ監視の世代。F-169・B-584）があれば `cache::compressed` でキャッシュする（設定が無効なら
+/// 毎回圧縮する）。`server`・`alt-svc` は呼び出し側が足す。
 #[allow(clippy::too_many_arguments)]
 pub fn build_bytes_response(
     sreq: &StaticRequest<'_>,
@@ -822,7 +836,7 @@ pub fn build_bytes_response(
     validators: &Validators,
     security: &crate::config::SecurityConfig,
     compression: &CompressionConfig,
-    static_ctx: Option<(&std::path::Path, &crate::cache::StaticContentCacheConfig)>,
+    static_ctx: Option<StaticCtx<'_>>,
     memory: Option<&MemoryContent>,
     // 事前圧縮の兄弟を使うルート（`Accept-Encoding` で表現が変わるので常に `Vary` を付ける。F-294）
     force_vary: bool,
@@ -851,15 +865,17 @@ pub fn build_bytes_response(
             encoding: Some(enc),
         } => match (memory, static_ctx) {
             (Some(m), _) => m.compressed(enc, compression),
-            (None, Some((path, static_cfg))) => {
+            (None, Some(ctx)) => {
                 let level = crate::cache::compressed::compression_level(enc, compression);
-                let ident = crate::cache::compressed::file_ident(size, validators.mtime_secs);
+                let ident =
+                    crate::cache::compressed::file_ident(size, validators.mtime_secs, ctx.id);
                 crate::cache::compressed::get_or_compress(
-                    path,
+                    ctx.path,
                     enc,
                     level,
                     ident,
-                    static_cfg,
+                    ctx.read,
+                    ctx.cfg,
                     || compress_body(&data, enc, compression),
                 )
             }

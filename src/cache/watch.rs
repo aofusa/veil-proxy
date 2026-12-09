@@ -68,6 +68,26 @@ impl WatchGen {
     fn current(self) -> u64 {
         self.0.load(Ordering::Acquire)
     }
+
+    /// テスト用: 監視に付けない世代（ほかのモジュールの試験が世代を進める）
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        WatchGen(Box::leak(Box::new(AtomicU64::new(0))))
+    }
+
+    /// テスト用: 監視が変更を捉えたときと同じく世代を進める
+    #[cfg(test)]
+    pub(crate) fn bump_for_test(self) {
+        self.bump();
+    }
+}
+
+impl Stamp {
+    /// Whether the route's generation is still the one this stamp read (nothing was switched or changed since).
+    #[inline]
+    pub fn current(self) -> bool {
+        self.gen.load(Ordering::Relaxed) == self.at
+    }
 }
 
 /// `gen` があれば今の世代を読む。
@@ -84,7 +104,7 @@ pub fn stamp(gen: Option<WatchGen>) -> Option<Stamp> {
 #[inline]
 pub fn fresh(stamp: Option<Stamp>, want: Option<WatchGen>) -> bool {
     match stamp {
-        Some(s) => s.gen.load(Ordering::Relaxed) == s.at,
+        Some(s) => s.current(),
         None => want.is_none(),
     }
 }
@@ -785,8 +805,11 @@ mod linux {
     /// ルート `root` の名前が差し替わったかもしれないときに、dirfd を今のパスが指すディレクトリへ開き直してから
     /// 監視を付け直す（B-546）。
     ///
-    /// 開き直しは世代を増やす前に済ませる（`reattach` が最後に増やす）。増やした後の世代を読んで作るエントリは、必ず
-    /// 新しいディレクトリから開く。開き直しの前後に作られたエントリは、増やす前の世代を持つので使われない。
+    /// 開き直しは世代を増やす前に済ませる（開き直した直後と、`reattach` の最後に増やす）。増やした後の世代を読んで作る
+    /// エントリは、必ず新しいディレクトリから開く。開き直しの前後に作られたエントリは、増やす前の世代を持つので使われない。
+    /// B-584: 開き直した直後にも増やす（以前は配下の木を付け直した後にだけ増やしていたので、その間、開き直しの前に世代を
+    /// 読んだ要求が、事前圧縮の兄弟を新しいディレクトリから開いても世代が変わっておらず、前のディレクトリの元のファイルの
+    /// 検証子で返し得た。残る隙間は `dup3` から増やすまでの間だけ）
     ///
     /// 開けない（先がまだ無い・ディレクトリでない・Landlock の外）ときは、前のディレクトリのまま配信を続け（世代も
     /// 監視も変えない）、付け替え 1 回につき 1 回だけ警告する。先が現れる場所（`pending_anchor`）を見て、そこで名前が
@@ -819,12 +842,12 @@ mod linux {
                 }
                 // 見始める前に先が現れていたら通知は来ないので、見始めた後にもう一度だけ確かめる
                 match crate::cache::resolve::reopen_static_root(&path) {
-                    Some(Reopen::Replaced) => reattach(st, root),
+                    Some(Reopen::Replaced) => reopened(st, root),
                     Some(Reopen::Unchanged) => ino.remove_owners(pending),
                     Some(Reopen::Failed(_)) | None => {}
                 }
             }
-            Some(Reopen::Replaced) => reattach(st, root),
+            Some(Reopen::Replaced) => reopened(st, root),
             // 付け替え: 今までどおり付け直す。リロード: 待っている間にリロードが dirfd を開き直した
             Some(Reopen::Unchanged) | None
                 if matches!(trigger, Trigger::Switch | Trigger::Reload) =>
@@ -834,6 +857,14 @@ mod linux {
             // 待っている間にパスが配信しているディレクトリへ戻った（溢れたときは確かめただけ）
             Some(Reopen::Unchanged) | None => ino.remove_owners(pending),
         }
+    }
+
+    /// ルート `root` の dirfd を開き直した: すぐに世代を増やしてから（B-584）、配下の監視を付け直す
+    fn reopened(st: &mut State, root: usize) {
+        if let Some(r) = st.roots.get(root) {
+            r.gen.bump();
+        }
+        reattach(st, root);
     }
 
     /// 設定のリロードが静的ルートの dirfd を開き直した後（`invalidate_all`）: 開けなかった先を待っていたルートを確かめ、

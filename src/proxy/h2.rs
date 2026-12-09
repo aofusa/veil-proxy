@@ -4739,6 +4739,9 @@ pub(super) async fn h2_sendfile(
         root: base_path,
         canonical_base,
     });
+    // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
+    // 使うかの確かめにも使う）
+    let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
     let first_result = cache::get_static_file_with_content(
         &full_path,
         open_file_cache_config,
@@ -4751,9 +4754,11 @@ pub(super) async fn h2_sendfile(
     // ルートで index ファイルへフォールバックした場合は index 側のパス）を
     // `full_path` の所有権をそのまま流用して求める（参照渡しの検索は既に完了して
     // いるため `full_path` 自体はこの後不要 = 追加のクローンなしで済む）。
-    let (mime_type, validators, data, served_path) = match first_result {
+    // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
+    let (mime_type, validators, data, served_path, file_id) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => {
-            (info.mime_type, info.validators, data, full_path)
+            let id = info.version().id;
+            (info.mime_type, info.validators, data, full_path, id)
         }
         Some(cache::StaticFileOutcome::Forbidden) => {
             return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
@@ -4777,7 +4782,8 @@ pub(super) async fn h2_sendfile(
             .await
             {
                 Some(cache::StaticFileOutcome::File(info, data)) => {
-                    (info.mime_type, info.validators, data, index_path)
+                    let id = info.version().id;
+                    (info.mime_type, info.validators, data, index_path, id)
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -4813,6 +4819,8 @@ pub(super) async fn h2_sendfile(
             &served_path,
             data.len() as u64,
             &validators,
+            file_id,
+            read,
             &mime_type,
             sreq.accept_encoding,
             precompressed,
@@ -4826,14 +4834,15 @@ pub(super) async fn h2_sendfile(
         None
     };
     let (status, built_headers, response_body) = match sibling {
-        Some((sib_data, sib_validators, sib_path)) => build_h2_static_response(
+        // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+        Some((sib_data, sib_validators, _)) => build_h2_static_response(
             &sreq,
             sib_data,
             &mime_type,
             &sib_validators,
             security,
             crate::static_response::no_compression(),
-            Some((&*sib_path, &content_cfg)),
+            None,
             None,
             true,
         ),
@@ -4844,7 +4853,12 @@ pub(super) async fn h2_sendfile(
             &validators,
             security,
             compression,
-            Some((served_path.as_path(), &content_cfg)),
+            Some(crate::static_response::StaticCtx {
+                path: served_path.as_path(),
+                cfg: &content_cfg,
+                id: file_id,
+                read,
+            }),
             None,
             force_vary,
         ),
