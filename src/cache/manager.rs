@@ -1066,8 +1066,15 @@ mod tests {
 
         let weak = Arc::downgrade(&b);
         drop(b);
-        assert!(
-            weak.upgrade().is_none(),
+        // 同じプロセスで同時に走るほかの試験が `store_for`・`live_stores` で表を引くと、引いている間だけ全部のストアに
+        // 一時的な強い参照ができる。それが落ちるまで待つ（表が持ち続けていれば期限まで消えない。B-647）
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
             "the registry kept the store alive"
         );
         assert!(!live_stores().iter().any(|s| s.limits() == limits(34)));

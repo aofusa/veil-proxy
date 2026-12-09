@@ -1017,6 +1017,7 @@
 | B-639 | P4 | 未着手（2026-12-09。B-634 の調べで見つけた。既定ではない設定だけ） | [bugs/B-639-clock-metering-ticks-coarse-on-hz100-bsd.md](bugs/B-639-clock-metering-ticks-coarse-on-hz100-bsd.md) | NetBSD・OpenBSD（`hz = 100`）で `[wasm] metering = "clock"` を明示すると、エポックを進める専用スレッドの 1 ms の待ちが約 20 ms になり、譲る間隔と CPU の上限の検査が約 20 倍粗くなる（B-533・B-540 と同じ形。既定の `fuel` は当たらない） |
 | B-640 | P4 | 未着手（2026-12-09。B-634 の調べで見つけた。試験の側） | [bugs/B-640-conformance-test-engine-bare-config-on-bsd.md](bugs/B-640-conformance-test-engine-bare-config-on-bsd.md) | Proxy-Wasm の適合度テスト（`tests/proxy_wasm_conformance.rs`）は素の `wasmtime::Config` のエンジン（`build_conformance_test_engine`）で、OpenBSD では SIGSEGV で止まり（`MAP_STACK` でないファイバーのスタック）、NetBSD では Pulley でないネイティブのコードで走る（製品と違うエンジンを試す）。CI は Linux だけで回す |
 | B-641 | P4 | 未着手（2026-12-09。B-634 の確かめの中で見つけた。試験の側） | [bugs/B-641-b173-test-depends-on-wall-time-of-other-calls.md](bugs/B-641-b173-test-depends-on-wall-time-of-other-calls.md) | NetBSD・OpenBSD で単体試験 `b173_other_calls_do_not_consume_an_armed_deadline` が、ほかの Wasm の試験と並べると `interrupt` で落ちる（単独なら通る）。開いたセッションの締切〈約 1 秒の実時間〉の間に 32 回のほかの呼び出しが終わることに頼っていて、Pulley で CPU を取り合うと間に合わない |
+| B-647 | P4 | 修正済み（2026-12-09、integ/v0120-wave11。第 11 波の検証で 1 回落ちて見つけた。試験の側） | [bugs/B-647-cache-store-registry-unit-test-races-with-concurrent-tests.md](bugs/B-647-cache-store-registry-unit-test-races-with-concurrent-tests.md) | 単体テスト `store_registry_shares_by_limits_and_prunes_dropped_stores` が、同じプロセスで同時に走るほかの試験がストアの表を引いている間の一時的な参照と競合して落ちることがある（製品の動きは正しい）。強い参照が 0 になるまで待つ |
 
 ---
 
