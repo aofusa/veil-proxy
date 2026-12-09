@@ -991,6 +991,7 @@
 | B-600 | P1 | 未着手（2026-12-09。B-590〜B-593 の見直しで見つけた。コードの読みで確かめた。v0.11.0・v0.10.1 にもある） | [bugs/B-600-h1-cache-hit-leaves-request-body-unread.md](bugs/B-600-h1-cache-hit-leaves-request-body-unread.md) | `[route.cache]` の Proxy のルートで、HTTP/1.1 の要求がキャッシュにヒットすると、本文を読まずに keep-alive を続ける。後から届いた本文（`100 Continue` の後の本文を含む）が次の要求として解析され、1 つの要求に 2 つの応答が返る（前段のプロキシが接続を使い回すと、要求の密輸・応答の取り違えの種）。ヒット・304 の枝で、本文が揃っていなければ閉じる |
 | B-601 | P2 | 未着手（2026-12-09。B-590〜B-593 の見直しで見つけた。コードの読みで確かめた） | [bugs/B-601-h1-lingering-drain-never-yields-on-userspace-tls.md](bugs/B-601-h1-lingering-drain-never-yields-on-userspace-tls.md) | 閉じる前の読み捨て（`lingering_drain_before_close`）は、ユーザー空間の TLS でデータが届き続ける間、実行器へ戻らず（バイト数の上限も無い）、最長 2 秒ワーカーを手放さない。断って閉じる経路の全部が入口（B-580・B-592・B-593 で増えた）。読めた周回ごとに譲り、バイト数に上限を付ける |
 | B-602 | P3 | 未着手（2026-12-09。B-590〜B-593 の見直しで報告された。コードの読み） | [bugs/B-602-h1-buffering-507-followed-by-502.md](bugs/B-602-h1-buffering-507-followed-by-502.md) | `buffering = "full"` で上流の応答が上限を超えると、507 を書いた後に `write_gateway_error` が 502 も書く（「何も送っていない」をステータスと大きさから推測している） |
+| B-603 | P2 | 修正済み（2026-12-09、integ/v0120-wave6。nightly の依存の検査が落ちて見つけた） | [bugs/B-603-serde-1-0-229-yanked.md](bugs/B-603-serde-1-0-229-yanked.md) | `serde`・`serde_core`・`serde_derive` 1.0.229 が上流で yank され、nightly の cargo-audit（yank も失敗にする）が落ちた。B-576 で `serde_json` を上げたときに 13 個の `Cargo.lock`（`examples/api/`・`tests/api/grpc_client`・`tools/api-bench/`・`tools/tokio-compat/ecosystem`・`tools/vds/server`）が 1.0.229 になっていた。1.0.230 へ上げた |
 
 ---
 
