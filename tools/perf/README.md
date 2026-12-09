@@ -19,6 +19,7 @@
 | `configs/*.toml` | 生成済みバリアント（`gen_configs.sh` で再生成可能）。**`*_compression_cached` は F-169 で追加した「静的キャッシュ有効」版**で、`static_file_cache` + `open_file_cache` を有効にしないと F-169 の圧縮結果キャッシュは有効化条件を満たさず一切効かない（既存の `*_compression` はキャッシュ無効時のコストを測るため据え置き） |
 | `nginx/nginx.conf` | 比較対象 nginx の設定（`access_log off` で公平化。平文 8080 で `listen 8080; http2 on;` により h2c も有効化し、veil の `listen_cleartext` と条件を揃える）。v0.8.0 で同じ仕事の相手を足した: `base`（443、TLS 静的、HTTP/3 も）・`base_proxy`（8443、TLS で受けて perf-backend へ中継、HTTP/3 も）・`base_compression`（8444、毎回 gzip）・`base_proxy_compression`（8445、中継 + gzip）。HTTP/3 の送信の GSO は veil の既定（F-305）に揃えて `quic_gso on` |
 | `proxy_ab.py` | 2 つの `veil` を Docker なしで交互に比べる退行確認（[下の節](#プロキシ本体の交互-abproxy_abpyf-300)） |
+| `istat.py` | 別プロセスのユーザー空間の命令数・サイクル数を `perf_event_open` で数える（標準ライブラリだけ。`proxy_ab.py`・`api_ab.py` が使う。`python3 tools/perf/istat.py <pid> <秒>` で単体でも使える。F-357） |
 | `api_ab.py`・`veil-load/`・`api-app/`・`syscall_count/` | API 経路の交互 A/B（[下の節](#api-経路の交互-abapi_abpyf-295)。Docker を使わない） |
 | `results/` | 計測結果（`results_raw.tsv` / `results_summary.md` / `logs/` は `.gitignore` 対象）。公開する生データは [docs/perf/linux_suite_ab_raw.tsv](../../docs/perf/linux_suite_ab_raw.tsv) へコピーしてコミットする（サマリは [docs/perf/README.md](../../docs/perf/README.md)） |
 
@@ -426,6 +427,8 @@ python3 tools/perf/api_ab.py --summary api_ab.tsv    # 表だけ作り直す
 python3 tools/perf/api_ab.py --new . --base . --base-env VEIL_EXP_NOSORT=1 --scenario json --rounds 5
 ```
 
+`api_ab.py` の TSV にも `insn_per_req`・`cycles_per_req` の列を足した（CPU 時間と同じ窓、ウォームアップを含む。数えられないときは `-`。`--summary` はまだ出さない）。要求数は `veil-load` の rps × 時間の見積りのまま（`veil-load` が終わった要求の数を出さないため）。
+
 ## プロキシ本体の交互 A/B（`proxy_ab.py`、F-300）
 
 `suite_ab.sh` は 2 つのイメージで全構成を何時間も回す。ランタイムや転送の経路に手を入れたときの退行確認は、手元の 2 つの
@@ -465,6 +468,19 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - kTLS は既定で切る。`--ktls` で両方を有効にする（`tls` モジュールが要る）。
 - 表の `wins` は同じラウンドで new が勝った回数。`errs` が 0 でない行はスループットより先に見る。
 - 差が小さい行は、同じバイナリを `--base` と `--new` に渡した A/A で計測器のぶれを先に見る。
+- `insn_per_req`・`cycles_per_req`（F-357）は、負荷の間のサーバの**ユーザー空間**の命令数・サイクル数を要求数で割った値
+  （`tools/perf/istat.py` が `perf_event_open` を直接呼ぶ。`perf` コマンドも Docker も要らない）。カーネルの中の仕事は数えないので、
+  システムコールの費用は `sys_us_per_req` に出る。混んだ共有の機械では同じバイナリの A/A でも rps と CPU 時間が 10〜20% ぶれる
+  （機械が速い状態と遅い状態の 2 つを行き来する）が、要求あたりの命令数は 1% ほどに収まるので、数 % の差を判定するときはこの列を使う
+  （`--summary` は各ケースの先頭に、中央値と最小値と new/base の比を出す。A/A の比がその機械での下限）。サイクルは機械の状態で動くので、
+  命令数の補助に使う。命令数が減っても速くなるとは限らない（コードの配置・分岐予測で変わる）ので、速さの判定は rps とサイクルでも行う。
+  - 列が `-` のとき: カーネルが数えさせない（`perf_event_paranoid` が高い。ユーザー空間だけなら 2 までで足りる。4 は不可）・ハードウェア
+    カウンタの無い VM・未対応のアーキテクチャ（x86_64 と aarch64 だけ）。理由は実行の始めに 1 回出る。ほかの列は変わらず動く。
+  - 数えるのは、暖機の後に開いた時点で在るスレッド全部（`inherit` 付き）。開いた後に作られてまだ動いているスレッドの分は読み取りに出ない
+    ので、負荷の中でスレッドを足し続けるサーバの比較には向かない。
+  - 古い TSV（新しい列の無いもの）も `--summary` で読める。
+- 要求数は負荷ツール自身の数: wrk は `N requests in`、h2load・h3load は `requests: … N succeeded`（B-608）。rps × 指定の秒数の見積りだと、
+  負荷が延びた回（接続が止まった回）の要求あたりの値が数倍に出る。`rps` の列は従来どおり（wrk は要求数 ÷ 設定の秒数。B-357）。
 - 小さな変更は、環境変数で前の処理に戻せる一時的なビルド（コミットしない）を 1 つ作り、`--base` と `--new` に同じバイナリを渡して
   `--base-env`（または `--new-env`）で切り替える。ビルドごとのコードの配置の差（JSON の行で 15%）を比べずに済む（B-339）。
   渡した変数はその側の veil にだけ足し、上流の nginx と負荷のツールには渡さない。

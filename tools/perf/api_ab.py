@@ -23,9 +23,13 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import istat  # noqa: E402
+
 COLUMNS = [
     "round", "target", "row", "rps", "mean_us", "p50_us", "p90_us", "p99_us", "p999_us", "max_us", "rate_ratio",
     "errors", "non2xx", "bytes_per_resp", "cpu_us_per_req", "user_us_per_req", "sys_us_per_req", "syscalls",
+    "insn_per_req", "cycles_per_req",
 ]
 METRICS = ["rps", "p50_us", "p99_us", "p999_us", "max_us", "rate_ratio", "bytes_per_resp", "cpu_us_per_req"]
 CLK = os.sysconf("SC_CLK_TCK")
@@ -113,6 +117,9 @@ class Server:
 def run_row(args, srv, target, rnd, row, load_args, writer, warmup=None):
     """1 行の計測。CPU は負荷の間だけの増分を要求数で割る。"""
     u0, s0 = cpu_ticks(srv.proc.pid)
+    # F-357: ユーザー空間の命令数・サイクル数（CPU 時間と同じ窓。ウォームアップを含む）。数えられないときは `-`
+    counters = istat.open_counters(srv.proc.pid)
+    i0 = counters.read() if counters else None
     warm = args.warmup if warmup is None else warmup
     cmd = [args.load, "--target", args.addr, "--pin", args.load_cpus, "-t", str(args.load_threads), "-d", str(args.duration),
            "--warmup", str(warm)] + load_args
@@ -122,10 +129,16 @@ def run_row(args, srv, target, rnd, row, load_args, writer, warmup=None):
         raise SystemExit(f"veil-load failed: {row}")
     m = parse_load(r.stdout)
     u1, s1 = cpu_ticks(srv.proc.pid)
+    i1 = counters.read() if counters else None
+    if counters:
+        counters.close()
     # veil-load は計測時間の分だけの rps を返す。CPU はウォームアップを含むのでその分の要求を足して割る
     reqs = max(m.get("rps", 0) * (args.duration + warm), 1)
     user, sys_ = (u1 - u0) * 1e6 / reqs, (s1 - s0) * 1e6 / reqs
-    vals = dict(m, round=rnd, target=target, row=row, cpu_us_per_req=f"{user + sys_:.2f}", user_us_per_req=f"{user:.2f}",
+    insn = cycles = "-"
+    if i0 is not None:
+        insn, cycles = f"{(i1[0] - i0[0]) / reqs:.0f}", f"{(i1[1] - i0[1]) / reqs:.0f}"
+    vals = dict(m, insn_per_req=insn, cycles_per_req=cycles, round=rnd, target=target, row=row, cpu_us_per_req=f"{user + sys_:.2f}", user_us_per_req=f"{user:.2f}",
                 sys_us_per_req=f"{sys_:.2f}", syscalls=srv.syscalls(reqs) if args.syscalls and rnd == 0 else "")
     writer(vals)
     print(f"  {target:8} {row:24} rps={m.get('rps', 0):>10.0f} p50={m.get('p50_us', 0):>9.1f} p99={m.get('p99_us', 0):>11.1f} "

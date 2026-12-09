@@ -59,6 +59,8 @@ jobs:
       - run: python3 tools/container_security/lib/test_report.py
       - run: python3 tools/container_security/lib/test_h3spec_verdict.py
       - run: python3 tools/container_security/lib/test_phase_verdicts.py
+      # F-357: 性能計測の道具（perf_event_open の attr・要求数のパーサ・集計。カウンタを断る機械では実測の試験を飛ばす）
+      - run: python3 tools/perf/test_istat.py
       # B-208: 公開の状態の判定（API の失敗を「無い」と見なさない）
       - run: tools/release/release-state.sh --self-test
 

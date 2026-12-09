@@ -10,6 +10,12 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 起動し直し、ラウンドごとに順番を入れ替える）。上流は nginx（`--nginx`）。負荷は wrk・h2load、HTTP/3 は
 `--h3load` に渡した QUIC 対応の h2load か `tools/perf/h3load`（渡したときだけ測る）。
 
+列 `insn_per_req`・`cycles_per_req`（F-357）は、負荷の間のサーバの「ユーザー空間」の命令数・サイクル数を要求数で割った値
+（`perf_event_open` を直接呼ぶ。`perf` も Docker も要らない。`tools/perf/istat.py`）。カーネルの中の仕事は含まないので、
+システムコールの費用は `sys_us_per_req` で見る。混んだ機械で同じバイナリの rps が 10〜20% ぶれても、命令数は 1% ほどに収まる。
+カーネルが数えさせないとき（`perf_event_paranoid`・ハードウェアカウンタの無い VM）は理由を 1 回出して `-` を書く。
+要求数は負荷ツール自身の数（wrk の `N requests in`、h2load の `succeeded`）で、rps × 指定の秒数の見積りではない（B-608）。
+
 同じバイナリの実行時の切り替えは `--base-env`・`--new-env` で片側だけに環境変数を渡して比べる（B-339）。IP 制限のあるルート
 （`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。`--wasm` は転送のルートに
 Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` のルート（`/baseline11`）の行を足す（F-336）。
@@ -30,9 +36,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from api_ab import cpu_ticks, port_open, wait_port  # noqa: E402
+import istat  # noqa: E402
 
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
-           "sys_us_per_req"]
+           "sys_us_per_req", "insn_per_req", "cycles_per_req"]
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
 BODY_54K = 54576
 POST_BODY = 102400
@@ -220,7 +227,8 @@ def prepare(work, h2_post=False):
 def parse_wrk(out, secs):
     # wrk の Requests/sec は gettimeofday の差で割る。WSL2 の壁時計は約 29 秒ごとに合わせて 1.6 秒ほど戻ることがあり（B-357）、4 秒の実行が
     # 2.4 秒に見えて 1.7 倍の値になる（CPU/要求はその分小さく見える）。要求数を設定の秒数で割る
-    rps = int(re.search(r"(\d+) requests in ", out).group(1)) / secs
+    reqs = int(re.search(r"(\d+) requests in ", out).group(1))
+    rps = reqs / secs
     p99 = 0.0
     m = re.search(r"^\s*99%\s+([0-9.]+)(us|ms|s)\s*$", out, re.M)
     if m:
@@ -230,7 +238,7 @@ def parse_wrk(out, secs):
     m = re.search(r"timeout (\d+)", out)
     timeouts = int(m.group(1)) if m else 0
     m = re.search(r"Non-2xx or 3xx responses: (\d+)", out)
-    return rps, p99, errs + (int(m.group(1)) if m else 0), timeouts
+    return rps, p99, errs + (int(m.group(1)) if m else 0), timeouts, reqs
 
 
 def parse_h2load(out):
@@ -238,7 +246,11 @@ def parse_h2load(out):
     m = re.search(r"(\d+) failed, (\d+) errored, (\d+) timeout", out)
     errs = sum(int(x) for x in m.groups()) if m else 0
     m = re.search(r"status codes: \d+ 2xx, (\d+) 3xx, (\d+) 4xx, (\d+) 5xx", out)
-    return rps, 0.0, errs + (sum(int(x) for x in m.groups()) if m else 0), 0
+    # 要求数は h2load の `requests: N total, N started, N done, N succeeded, ...` の succeeded（応答を受けて成功した要求）。
+    # done は失敗・エラー・取り消した要求も含む。-D の終わりに取り消した要求や止まった接続の分をサーバの仕事として数えない
+    mr = re.search(r"requests: \d+ total, \d+ started, \d+ done, (\d+) succeeded", out)
+    reqs = int(mr.group(1)) if mr else None
+    return rps, 0.0, errs + (sum(int(x) for x in m.groups()) if m else 0), 0, reqs
 
 
 def load_cmd(args, name, tool, url, secs):
@@ -276,6 +288,18 @@ def stop(proc):
         proc.wait()
 
 
+_noted = False
+
+
+def note_no_counters(reason):
+    """命令数が数えられない理由を 1 回だけ出す（その列は `-`）。"""
+    global _noted
+    if not _noted:
+        _noted = True
+        print(f"note: instruction counters unavailable ({reason}); insn_per_req and cycles_per_req will be '-'",
+              file=sys.stderr, flush=True)
+
+
 def measure(args, binary, config, target, rnd, case, writer):
     name, tool, url = case
     addr = f"127.0.0.1:{CLEAR}"
@@ -292,24 +316,72 @@ def measure(args, binary, config, target, rnd, case, writer):
         cmd, parse = load_cmd(args, name, tool, url, 1)
         run_load(cmd, parse)  # 暖機（キャッシュと上流のプールを埋める）
         cmd, parse = load_cmd(args, name, tool, url, args.duration)
+        # 暖機の後（ワーカーのスレッドが出そろってから）に命令数のカウンタを開く
+        counters = istat.open_counters(srv.pid)
+        if counters is None:
+            note_no_counters(istat.last_reason)
         u0, s0 = cpu_ticks(srv.pid)
-        rps, p99, errs, timeouts = run_load(cmd, parse)
+        i0 = counters.read() if counters else None
+        rps, p99, errs, timeouts, reqs = run_load(cmd, parse)
+        i1 = counters.read() if counters else None
         u1, s1 = cpu_ticks(srv.pid)
+        if counters:
+            counters.close()
     finally:
         stop(srv)
         if args.access_log:
             Path(args.access_log).unlink(missing_ok=True)  # ケースごとに消す（tmpfs に置くと積もった分がメモリを食う）
-    n = max(rps * args.duration, 1.0)
+    # 要求数は負荷ツールが数えた終わった要求の数。取れないときだけ rps × 指定の秒数の見積りへ戻す（B-608）
+    n = max(float(reqs) if reqs is not None else rps * args.duration, 1.0)
+    insn, cycles = ("-", "-") if i0 is None else (f"{(i1[0] - i0[0]) / n:.0f}", f"{(i1[1] - i0[1]) / n:.0f}")
     row = [rnd, target, name, f"{rps:.0f}", f"{p99:.0f}", errs, timeouts, f"{(u1 - u0 + s1 - s0) * 1e6 / n:.2f}",
-           f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}"]
+           f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}", insn, cycles]
     writer.writerow(row)
     print("\t".join(str(x) for x in row), flush=True)
+
+
+def num(value):
+    """TSV の値を数にする。無い列・`-`・空は None（新しい列の無い古い TSV も読む）。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def summarize_counts(rows, names):
+    """ケースごとの要求あたりの命令数・サイクル数の中央値・最小値と new/base の比。先頭に出す。"""
+    printed = False
+    for name in names:
+        col = {t: [r for r in rows if r["case"] == name and r["target"] == t] for t in ("base", "new")}
+        vals = {}
+        for key in ("insn_per_req", "cycles_per_req"):
+            for t in col:
+                vals[key, t] = [v for v in (num(r.get(key)) for r in col[t]) if v is not None]
+        if not vals["insn_per_req", "base"] or not vals["insn_per_req", "new"]:
+            continue
+        if not printed:
+            print("user-space instructions and cycles per request (median / best-of = min; ratio = new/base)")
+            print(f"{'case':<20}{'insn base':>12}{'insn new':>12}{'med ratio':>10}{'min ratio':>10}"
+                  f"{'cyc base':>12}{'cyc new':>12}{'med ratio':>10}{'min ratio':>10}")
+            printed = True
+        cells = []
+        for key in ("insn_per_req", "cycles_per_req"):
+            b, n = vals[key, "base"], vals[key, "new"]
+            if not b or not n:
+                cells += [f"{'-':>12}{'-':>12}{'-':>10}{'-':>10}"]
+                continue
+            mb, mn = statistics.median(b), statistics.median(n)
+            cells.append(f"{mb:>12.0f}{mn:>12.0f}{mn / mb:>10.4f}{min(n) / min(b):>10.4f}")
+        print(f"{name:<20}" + "".join(cells))
+    if printed:
+        print()
 
 
 def summarize(path):
     with open(path) as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
     names = list(dict.fromkeys(r["case"] for r in rows))
+    summarize_counts(rows, names)
     print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}")
     for name in names:
         col = {}
