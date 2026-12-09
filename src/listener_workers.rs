@@ -567,8 +567,13 @@ async fn serve_cleartext(mut stream: TcpStream, peer_addr: SocketAddr, id: usize
         }
         ProtocolType::Http11 if policy.allow_http => {
             if policy.secure_redirect {
-                crate::config::handle_http_redirect(stream, initial_data, policy.redirect_port)
-                    .await;
+                crate::config::handle_http_redirect(
+                    stream,
+                    initial_data,
+                    policy.redirect_port,
+                    client_ip.as_str(),
+                )
+                .await;
             } else {
                 crate::proxy::handle_plain_http1_connection(stream, initial_data, peer_addr).await;
             }
@@ -579,7 +584,7 @@ async fn serve_cleartext(mut stream: TcpStream, peer_addr: SocketAddr, id: usize
                 "[Cleartext] plaintext HTTP/1.1 is not allowed (allow_http = false), rejecting {}",
                 peer_addr
             );
-            crate::proxy::reject_plain_http1(stream).await;
+            crate::proxy::reject_plain_http1(stream, client_ip.as_str()).await;
         }
         ProtocolType::TLS => {
             // 平文リスナーに TLS が来た（ポートの取り違え）

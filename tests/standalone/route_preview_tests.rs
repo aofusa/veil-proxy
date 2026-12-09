@@ -2034,6 +2034,91 @@ body = "any-host"
     assert_eq!(r.status, 400, "{r:?}\n{}", veil.log());
 }
 
+/// B-591 の試験: 平文のリスナーが HTTP/1.1 に返す 301（`enable_secure_redirect = true`）・426（`allow_http = false`）を
+/// 1 つ送り、`status` で返ること、アクセスログに 1 行（method・path・User-Agent つき）・`veil_proxy_http_requests_total` に
+/// 1 回載ることを確かめる。メトリクスは TLS の HTTP/1.1 で読む（平文は断られる）
+fn b591_cleartext_refusal_is_logged_once(redirect: bool, server_extra: &str, status: u16) {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let listeners = listeners_toml(ports, &cert, &key).replace(
+        "enable_secure_redirect = false",
+        &format!("enable_secure_redirect = {redirect}\n{server_extra}"),
+    );
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{access_log}"
+flush_interval_ms = 100
+
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        access_log = tp(&access_log),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let resp = http1_request(
+        ports.clear,
+        "GET",
+        "/b591-refused",
+        &[("User-Agent", "b591-agent")],
+        b"",
+    )
+    .unwrap();
+    assert_eq!(resp.status, status, "{resp:?}\n{}", veil.log());
+    let lines = || -> Vec<String> {
+        std::fs::read_to_string(&access_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"path\":\"/b591-refused\""))
+            .map(str::to_string)
+            .collect()
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || !lines().is_empty()),
+        "no access log line\n{}",
+        veil.log()
+    );
+    // 少し待っても 2 行目が出ない（1 回だけ記録する）
+    std::thread::sleep(Duration::from_millis(400));
+    let lines = lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert!(
+        line.contains(&format!("\"status\":{status}"))
+            && line.contains("\"method\":\"GET\"")
+            && line.contains("\"user_agent\":\"b591-agent\""),
+        "{line}"
+    );
+    let (_, metrics) = tls_alpn_get(ports.tls, &[b"http/1.1"], "/__metrics").unwrap();
+    let metrics = metrics.unwrap().text();
+    assert_eq!(requests_with_status(&metrics, status), 1, "{metrics}");
+}
+
+/// B-591: 平文のリスナーの `enable_secure_redirect = true` が HTTP/1.1 に返す 301 は、アクセスログと
+/// `veil_proxy_http_requests_total` に 1 回ずつ載る（HTTP/2 の平文の 301 は以前から載る。以前は書いて閉じるだけで記録しなかった）
+#[test]
+fn b591_h1_cleartext_secure_redirect_301_is_logged_once() {
+    b591_cleartext_refusal_is_logged_once(true, "", 301);
+}
+
+/// B-591: 平文のリスナーの `allow_http = false` が HTTP/1.1 に返す 426 も、アクセスログと
+/// `veil_proxy_http_requests_total` に 1 回ずつ載る
+#[test]
+fn b591_h1_cleartext_allow_http_false_426_is_logged_once() {
+    b591_cleartext_refusal_is_logged_once(false, "allow_http = false", 426);
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS

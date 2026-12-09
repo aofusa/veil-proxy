@@ -307,7 +307,9 @@ Write per-request access logs in JSON or text format, independent of the applica
 The refusals of `[route.security]` (403, 405, 413, 429, 431), the refusals of veil's own request size limits (413, 414,
 431) and veil's other error responses (400 for a malformed request, 404 when no route matches, 502 when a WebSocket
 upgrade has no healthy upstream server) are logged once and counted once in `veil_proxy_http_requests_total`, like
-proxied requests, on HTTP/1.1, HTTP/2 and HTTP/3. Not logged or counted: the 413 for an HTTP/3 request body without
+proxied requests, on HTTP/1.1, HTTP/2 and HTTP/3. The answers of a cleartext listener are logged and counted too: the 301
+redirect of `enable_secure_redirect = true` and the 426 of `allow_http = false` on HTTP/1.1 (the HTTP/2 cleartext 301 as
+well). Not logged or counted: the 413 for an HTTP/3 request body without
 `content-length` that exceeds `max_request_body_size` while it is being relayed (on HTTP/2 this 413 is logged and
 counted once), and HTTP/2 and HTTP/3 requests reset without a response (for example a malformed request).
 

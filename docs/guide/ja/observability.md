@@ -305,7 +305,8 @@ app_file_path = "/var/log/veil/veil.json"  # 任意。既定は標準出力
 `[route.security]` の断り（403・405・413・429・431）、veil 全体の要求の大きさの上限の断り（413・414・431）、veil が返す
 そのほかのエラーの応答（不正な要求の 400、合うルートが無いときの 404、WebSocket のアップグレードで健全な上流のサーバが無い
 ときの 502）も、中継した要求と同じく、HTTP/1.1・HTTP/2・HTTP/3 のどれでも 1 回ずつ記録し、`veil_proxy_http_requests_total`
-に 1 回ずつ数えます。記録も計数もしないのは、`content-length` の無い HTTP/3 の要求の本文が中継の途中で
+に 1 回ずつ数えます。平文のリスナーの応答も同じです（HTTP/1.1 に返す `enable_secure_redirect = true` の 301 と
+`allow_http = false` の 426。HTTP/2 の平文の 301 も）。記録も計数もしないのは、`content-length` の無い HTTP/3 の要求の本文が中継の途中で
 `max_request_body_size` を超えたときの 413（HTTP/2 のこの 413 は 1 回ずつ記録して数えます）と、応答を返さずにリセットする
 HTTP/2・HTTP/3 の要求（不正な要求など）です。
 

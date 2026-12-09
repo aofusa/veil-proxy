@@ -337,16 +337,30 @@ pub async fn handle_plain_http1_connection(
 /// 平文リスナーで `allow_http = false` のとき HTTP/1.1 を 426 で断る（F-200）。
 ///
 /// 未読データを残して close すると RST になるため、送信側を閉じてから上限付きで読み捨てる（B-102）。
+/// 断った要求はアクセスログ・メトリクスに 1 回記録する（B-591）。`client_ip` はそのため。
 #[cfg(feature = "http2")]
-pub async fn reject_plain_http1(mut stream: TcpStream) {
+pub async fn reject_plain_http1(mut stream: TcpStream, client_ip: &str) {
     const LINGER: Duration = Duration::from_millis(500);
     const MAX_DRAIN: usize = 64 * 1024;
     const RESP: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2, HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let start = crate::logging::request_start_instant();
     let _ = timeout(LINGER, stream.write_all(RESP.to_vec())).await;
     let _ = stream.shutdown(std::net::Shutdown::Write);
+    // 最初の読み取りが要求の見出し（まだ読んでいない。プロトコルの検出は覗くだけ）。記録に使う
+    let buf = vec![0u8; 4096];
+    let (first, buf) = match timeout(LINGER, stream.read(buf)).await {
+        Ok((Ok(n), b)) if n > 0 => {
+            log_plain_426(&b[..n], client_ip, start);
+            (n, b)
+        }
+        _ => {
+            log_plain_426(b"", client_ip, start);
+            return;
+        }
+    };
     let _ = timeout(LINGER, async {
-        let mut drained = 0usize;
-        let mut buf = vec![0u8; 4096];
+        let mut drained = first;
+        let mut buf = buf;
         while drained < MAX_DRAIN {
             let (res, b) = stream.read(buf).await;
             buf = b;
@@ -357,6 +371,35 @@ pub async fn reject_plain_http1(mut stream: TcpStream) {
         }
     })
     .await;
+}
+
+/// 426 で断った平文の HTTP/1.1 の要求を記録する（B-591）。`head` は届いている先頭（要求行と、読めた分のヘッダ）。
+/// 断る枝だけから呼ぶ
+#[cfg(feature = "http2")]
+#[cold]
+fn log_plain_426(head: &[u8], client_ip: &str, start: std::time::Instant) {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers);
+    // 途中までしか届いていなくても、解析できた分（method・path・ヘッダ）を使う
+    let _ = req.parse(head);
+    let find = |name: &str| {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map_or(&b""[..], |h| h.value)
+    };
+    crate::logging::log_access(
+        req.method.unwrap_or("").as_bytes(),
+        find("Host"),
+        req.path.unwrap_or("").as_bytes(),
+        find("User-Agent"),
+        0,
+        426,
+        0,
+        start,
+        client_ip,
+        "",
+    );
 }
 
 /// H2Cサーバー接続処理

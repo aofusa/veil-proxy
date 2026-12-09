@@ -41,8 +41,14 @@ pub fn https_redirect_url(host: &str, path: &str, port: u16) -> String {
 /// 平文リスナー（`listen_cleartext`、`enable_secure_redirect = true`）の HTTP/1.1 を https へ 301 で返す。
 ///
 /// `initial` はプロトコル検出で既に読んだ先頭バイト列。要求ヘッダが揃うまで（4KiB まで）読み足す。
-/// `port` はリダイレクト先の TLS のリスナーのポート（F-260）。
-pub async fn handle_http_redirect(mut stream: TcpStream, initial: Vec<u8>, port: u16) {
+/// `port` はリダイレクト先の TLS のリスナーのポート（F-260）。`client_ip` はアクセスログ用（B-591）。
+pub async fn handle_http_redirect(
+    mut stream: TcpStream,
+    initial: Vec<u8>,
+    port: u16,
+    client_ip: &str,
+) {
+    let start = crate::logging::request_start_instant();
     let mut buffer = initial;
     while !buffer.windows(4).any(|w| w == b"\r\n\r\n") && buffer.len() < 4096 {
         let read_result = timeout(Duration::from_secs(5), stream.read(vec![0u8; 4096])).await;
@@ -75,6 +81,29 @@ pub async fn handle_http_redirect(mut stream: TcpStream, initial: Vec<u8>, port:
 
     // レスポンスを送信
     let _ = timeout(Duration::from_secs(5), stream.write_all(response)).await;
+
+    // B-591: アクセスログ・メトリクスに記録する（HTTP/2 の平文の 301 と同じ項目。以前は記録しなかった）。
+    // 平文の要求ごとに通る経路なので、足すのはこの 1 回の呼び出しだけ（User-Agent は出力先があるときだけ探す）
+    let ua: &[u8] = if crate::logging::access_outputs_active() {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("User-Agent"))
+            .map_or(&b""[..], |h| h.value)
+    } else {
+        b""
+    };
+    crate::logging::log_access(
+        req.method.unwrap_or("").as_bytes(),
+        host.as_bytes(),
+        path.as_bytes(),
+        ua,
+        0,
+        301,
+        0,
+        start,
+        client_ip,
+        "",
+    );
 }
 
 // F-247: `--help` は利用者に見える文なので英語にする（F-241/F-242）。設定ファイルは
