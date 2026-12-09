@@ -233,6 +233,38 @@ fn set_canonical_roots(roots: &[PathBuf]) {
     CANONICAL_ROOTS.store((!canonical.is_empty()).then(|| std::sync::Arc::new(canonical)));
 }
 
+/// 試験用: 正規化したルートの一覧だけを設定する（dirfd の表は作らない。canonicalize の経路の open を確かめる）
+#[cfg(all(test, unix))]
+pub(crate) fn set_canonical_roots_for_test(roots: &[PathBuf]) {
+    set_canonical_roots(roots);
+}
+
+/// 試験用: 自分（この試験の実行ファイル）を子プロセスとして起動し、`test` だけを走らせる（子では環境変数 `child_env` が
+/// 立つ）。静的ルートの表・正規化したルートの一覧はプロセスに 1 つで、同じプロセスの他の試験（`static_file` の登録済みの
+/// ルート・設定の読み込み）と並べて書き換えない
+#[cfg(all(test, unix))]
+pub(crate) fn run_test_in_child(test: &str, child_env: &str) {
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(child_env, "1")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "child failed ({}): stdout: {stdout} stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 名前を間違えると 0 件のまま成功する
+    assert!(
+        stdout.contains("1 passed"),
+        "the child did not run {test}: {stdout}"
+    );
+    // 子の出力（飛ばした理由など）を親の出力にも出す
+    print!("{stdout}");
+}
+
 // B-522: 設定の File のルートのパスが最後の読み込みで指していたもの（パス → デバイス・inode。シンボリックリンクを
 // 辿った先）。設定から外れたルートも残す（数はプロセスが一度でも設定したルートの数で抑えられる）
 #[cfg(unix)]
@@ -287,8 +319,10 @@ fn record_root_identity(root: &Path, id: (u64, u64)) {
 /// canonicalize で得たパスを開く（canonicalize の経路の open。offload の中で呼ぶ）。設定の静的ルートの下なら、
 /// ルートからどの段でもシンボリックリンクをたどらずに開く（`canonicalize` と open の間に途中の段をシンボリックリンクへ
 /// 入れ替えられても外を開かない）。どのルートの下でもなければ名前で開く（呼び出し側の封じ込めの検査が断る）
-// 呼び出し元は静的配信のファイルキャッシュ（`cache` feature）だけ
-#[cfg(all(unix, feature = "cache"))]
+// 呼び出し元: 静的配信のファイルキャッシュの canonicalize の経路（`cache` feature。B-432）と、`cache` の無いビルドの
+// 静的配信の open（HTTP/1.1 の送る前の open〈`runtime::io::OpenOptions`〉・HTTP/2・HTTP/3 の canonicalize の経路
+// 〈`cache::read_canonical_uncached`〉。B-594）
+#[cfg(unix)]
 pub(crate) fn open_canonical(canonical: &Path) -> io::Result<File> {
     let roots = CANONICAL_ROOTS.load();
     if let Some(root) = roots
@@ -1907,31 +1941,6 @@ mod tests {
         assert!(meta.is_dir());
     }
 
-    /// 自分（この試験の実行ファイル）を子プロセスとして起動し、`test` だけを走らせる。静的ルートの表はプロセスに 1 つで、
-    /// 同じプロセスの他の試験（`static_file` の登録済みのルート）と並べて書き換えない
-    #[cfg(target_os = "linux")]
-    fn run_in_child(test: &str, child_env: &str) {
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", test, "--nocapture", "--test-threads=1"])
-            .env(child_env, "1")
-            .output()
-            .expect("spawn child");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "child failed ({}): stdout: {stdout} stderr: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // 名前を間違えると 0 件のまま成功する
-        assert!(
-            stdout.contains("1 passed"),
-            "the child did not run {test}: {stdout}"
-        );
-        // 子の出力（飛ばした理由など）を親の出力にも出す
-        print!("{stdout}");
-    }
-
     /// 入れ子のルートの木: `outer/inner/link -> ../private/secret.txt`（内側のルートの外・外側のルートの中）と、別の木の
     /// ルート `other`
     #[cfg(target_os = "linux")]
@@ -1959,7 +1968,7 @@ mod tests {
     fn b582_removed_nested_root_stays_unregistered_for_the_grace_period() {
         const CHILD: &str = "VEIL_B582_GRACE_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            run_in_child(
+            run_test_in_child(
                 "cache::resolve::tests::b582_removed_nested_root_stays_unregistered_for_the_grace_period",
                 CHILD,
             );
@@ -2031,7 +2040,7 @@ mod tests {
     fn b582_grace_period_ends_by_itself_and_keeps_later_reloads() {
         const CHILD: &str = "VEIL_B582_SWEEP_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            run_in_child(
+            run_test_in_child(
                 "cache::resolve::tests::b582_grace_period_ends_by_itself_and_keeps_later_reloads",
                 CHILD,
             );

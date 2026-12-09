@@ -530,8 +530,9 @@ pub struct OpenOptions {
     // F-123/F-153: FreeBSD capability mode / Linux openat2 で読み取り専用 open を
     // dirfd 相対の封じ込め付き open へ切り替えるため、書き込み系フラグの有無を追跡する
     // （読み取り専用のみ相対化対象。書き込み系は登録済み静的ルート dirfd に書き込み
-    // 権限が無いため、常に通常経路を使う）。
-    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    // 権限が無いため、常に通常経路を使う）。B-594: 他の unix も、読み取り専用の open は
+    // 設定の静的ルートから 1 段ずつ開く（`open_blocking`）。
+    #[cfg(unix)]
     write_like: bool,
 }
 
@@ -539,7 +540,7 @@ impl OpenOptions {
     pub fn new() -> Self {
         Self {
             inner: std::fs::OpenOptions::new(),
-            #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+            #[cfg(unix)]
             write_like: false,
         }
     }
@@ -551,7 +552,7 @@ impl OpenOptions {
 
     pub fn write(mut self, write: bool) -> Self {
         self.inner.write(write);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+        #[cfg(unix)]
         {
             self.write_like |= write;
         }
@@ -560,7 +561,7 @@ impl OpenOptions {
 
     pub fn create(mut self, create: bool) -> Self {
         self.inner.create(create);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+        #[cfg(unix)]
         {
             self.write_like |= create;
         }
@@ -569,7 +570,7 @@ impl OpenOptions {
 
     pub fn append(mut self, append: bool) -> Self {
         self.inner.append(append);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+        #[cfg(unix)]
         {
             self.write_like |= append;
         }
@@ -616,6 +617,17 @@ impl OpenOptions {
                     inner: FileInner::Owned(inner),
                 });
             }
+        }
+        // B-594: 読み取り専用の open（静的配信。`cache` の無いビルドの HTTP/1.1 は、属性を調べたときのパス〈登録済みの
+        // ルートの下でなければ正規化したパス〉を送る前にここで開き直す）は、設定の静的ルートの下ならルートから 1 段ずつ
+        // シンボリックリンクをたどらずに開く。以前は名前で開いたので、封じ込めを確かめてから開くまでの間に途中の段を
+        // ルートの外を指すシンボリックリンクへ入れ替えられると、ルートの外のファイルを送った（B-432 が `cache` のある
+        // ビルドで直したのと同じ形）。どのルートの下でもなければ名前で開く。Windows は名前で開く
+        #[cfg(unix)]
+        if !self.write_like {
+            return crate::cache::resolve::open_canonical(path).map(|inner| File {
+                inner: FileInner::Owned(inner),
+            });
         }
         let inner = self.inner.open(path)?;
         Ok(File {
@@ -775,5 +787,52 @@ mod tests {
         let data = b"x".to_vec();
         let (result, _) = futures::executor::block_on(stream.write_all(data));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+
+    /// B-594: 読み取り専用の open は、設定の静的ルートの下なら、途中の段をルートの外を指すシンボリックリンクへ入れ替え
+    /// られても外を開かない（`cache` の無いビルドの HTTP/1.1 は、属性を調べたときの正規化したパスを送る前にここで開き
+    /// 直す）。以前は名前で開いて外のファイルを返した。静的ルートの一覧はプロセスに 1 つなので子プロセスで確かめる
+    #[cfg(unix)]
+    #[test]
+    // 理由付き allow: 試験の木を作る同期の書き込み（データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b594_read_only_open_refuses_a_component_swapped_to_a_symlink() {
+        const CHILD: &str = "VEIL_B594_OPEN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            crate::cache::resolve::run_test_in_child(
+                "runtime::io::tests::b594_read_only_open_refuses_a_component_swapped_to_a_symlink",
+                CHILD,
+            );
+            return;
+        }
+        let read = |p: &std::path::Path| -> io::Result<String> {
+            let f = futures::executor::block_on(OpenOptions::new().read(true).open(p))?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut f.inner.get(), &mut text)?;
+            Ok(text)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("f.txt"), b"outside").unwrap();
+        // 設定の File のルート（dirfd の表には入れない: 表のルートの下は openat2 で開き、ここへ来ない）
+        crate::cache::resolve::set_canonical_roots_for_test(std::slice::from_ref(&root));
+        // 属性を調べて封じ込めを確かめたときの正規化したパス
+        let canonical = root.join("d/f.txt").canonicalize().unwrap();
+        assert_eq!(read(&canonical).unwrap(), "inside");
+        // 確かめた後で途中の段をルートの外を指すシンボリックリンクへ入れ替える
+        std::fs::rename(root.join("d"), root.join("d.real")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+        if let Ok(text) = read(&canonical) {
+            panic!("opened {canonical:?} through the swapped component: {text:?}");
+        }
+        // どのルートの下でもないパスは今までどおり名前で開く
+        assert_eq!(
+            read(&outside.join("f.txt").canonicalize().unwrap()).unwrap(),
+            "outside"
+        );
     }
 }

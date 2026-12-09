@@ -718,17 +718,35 @@ fn open_and_read_uncached(
     // ここは高速経路（openat2/capsicum）が使えなかった場合の経路であり、per-route の
     // 封じ込め検査を省略してはならない。
     let canonical = path.canonicalize().ok()?;
-    if let Some((canonical_base, base_path)) = containment.as_ref() {
-        if !sendfile_base_contains(&canonical, canonical_base.as_deref(), base_path) {
+    read_canonical_uncached(&canonical, containment.as_ref())
+}
+
+/// `open_and_read_uncached` の canonicalize の経路: 正規化したパス `canonical` をルートの封じ込めで確かめてから、開いて
+/// 読む（offload の中で呼ぶ）。
+///
+/// B-594: 以前は確かめた後に正規化したパスを名前で開き直したので、確かめてから開くまでの間に途中の段をルートの外を指す
+/// シンボリックリンクへ入れ替えられると、ルートの外のファイルを読んで返した（B-432 が `cache` のあるビルドで直したのと同じ
+/// 形）。設定の静的ルートの下は、ルートから 1 段ずつシンボリックリンクをたどらずに開く（`resolve::open_canonical`）
+#[cfg(not(feature = "cache"))]
+fn read_canonical_uncached(
+    canonical: &std::path::Path,
+    containment: Option<&(Option<std::path::PathBuf>, std::path::PathBuf)>,
+) -> Option<StaticFileOutcome> {
+    if let Some((canonical_base, base_path)) = containment {
+        if !sendfile_base_contains(canonical, canonical_base.as_deref(), base_path) {
             return Some(StaticFileOutcome::Forbidden);
         }
     }
+    #[cfg(unix)]
+    let mut file = crate::cache::resolve::open_canonical(canonical).ok()?;
+    // Windows は名前で開く（ルートから 1 段ずつシンボリックリンクをたどらずに開く手段をまだ持たない。B-594）。
     // 理由付き allow: offload の専用ワーカースレッド内であり、イベントループを
     // ブロックしない（呼び出し元 `get_static_file_with_content` が offload で包む）。
+    #[cfg(not(unix))]
     #[allow(clippy::disallowed_methods)]
-    let mut file = std::fs::File::open(&canonical).ok()?;
+    let mut file = std::fs::File::open(canonical).ok()?;
     let meta = file.metadata().ok()?;
-    let info = build_cached_file_info_uncached(&canonical, &meta);
+    let info = build_cached_file_info_uncached(canonical, &meta);
     if !info.is_file {
         return Some(StaticFileOutcome::Directory(info));
     }
@@ -956,6 +974,47 @@ mod nocache_file_info_tests {
         // 存在しないファイルは None
         let missing = futures::executor::block_on(get_file_info(&dir.path().join("nope.txt")));
         assert!(missing.is_none());
+    }
+
+    /// B-594: HTTP/2・HTTP/3 の canonicalize の経路は、封じ込めを確かめた後に途中の段をルートの外を指すシンボリック
+    /// リンクへ入れ替えられても外を読まない（以前は確かめた正規化したパスを名前で開き直して外のファイルを返した）。
+    /// 静的ルートの一覧はプロセスに 1 つなので子プロセスで確かめる
+    #[cfg(unix)]
+    #[test]
+    // 理由付き allow: 試験の木を作る同期の書き込み（データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b594_canonical_fallback_refuses_a_component_swapped_to_a_symlink() {
+        const CHILD: &str = "VEIL_B594_FALLBACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            crate::cache::resolve::run_test_in_child(
+                "cache::nocache_file_info_tests::b594_canonical_fallback_refuses_a_component_swapped_to_a_symlink",
+                CHILD,
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("f.txt"), b"outside").unwrap();
+        crate::cache::resolve::set_canonical_roots_for_test(std::slice::from_ref(&root));
+        let containment = (Some(root.canonicalize().unwrap()), root.clone());
+        // 確かめる正規化したパス（`open_and_read_uncached` の canonicalize の結果）
+        let canonical = root.join("d/f.txt").canonicalize().unwrap();
+        match read_canonical_uncached(&canonical, Some(&containment)) {
+            Some(StaticFileOutcome::File(_, body)) => assert_eq!(&body[..], b"inside"),
+            _ => panic!("the file inside the root was not read"),
+        }
+        // 確かめた後で途中の段をルートの外を指すシンボリックリンクへ入れ替える
+        std::fs::rename(root.join("d"), root.join("d.real")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+        if let Some(StaticFileOutcome::File(_, body)) =
+            read_canonical_uncached(&canonical, Some(&containment))
+        {
+            panic!("read {canonical:?} through the swapped component: {body:?}");
+        }
     }
 }
 
