@@ -2313,6 +2313,176 @@ body = "ok"
     assert_eq!(requests_with_status(&metrics, 400), 1, "{metrics}");
 }
 
+/// 受けたバイト列の最終の（1xx でない）応答の (先頭の位置, ステータス)。`HTTP/1.1 ` を応答の始まりとして数える（前の応答の
+/// 本文の直後に続く応答も数える。試験の本文に `HTTP/1.1 ` は無い）
+#[cfg(feature = "cache")]
+fn b600_final_responses(raw: &[u8]) -> Vec<(usize, u16)> {
+    (0..raw.len().saturating_sub(12))
+        .filter(|&i| raw[i..].starts_with(b"HTTP/1.1 "))
+        .filter_map(|i| {
+            let status: u16 = std::str::from_utf8(&raw[i + 9..i + 12])
+                .ok()?
+                .parse()
+                .ok()?;
+            (status >= 200).then_some((i, status))
+        })
+        .collect()
+}
+
+/// B-600 の試験のクライアント: `head` を送り、応答を読まずに 300ms 待ってから `body` を送り、接続の終わり（または 3 秒の
+/// 無応答）まで読む。戻り値は (読んだバイト列, 終わり（EOF）まで読めたか)
+#[cfg(feature = "cache")]
+fn b600_head_then_late_body(port: u16, tls: bool, head: &[u8], body: &[u8]) -> (Vec<u8>, bool) {
+    use std::io::{Read, Write};
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut stream: Box<dyn B592Stream> = if tls {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+        Box::new(rustls::StreamOwned::new(conn, sock))
+    } else {
+        Box::new(sock)
+    };
+    stream.write_all(head).unwrap();
+    stream.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // veil が閉じた後に書くと失敗し得る（失敗しても読む）
+    if stream.write_all(body).is_ok() {
+        let _ = stream.flush();
+    }
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let eof = loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break true,
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(_) => break false,
+        }
+    };
+    (raw, eof)
+}
+
+/// B-600: HTTP/1.1 でキャッシュの当たり（新しい当たり・304）を返す要求の本文がまだ届いていなければ、`Connection: close` で
+/// 返して、後から届いた本文を次の要求として解析しない（以前は keep-alive で返し、本文に書かれた要求にも応答した。
+/// 1 つの要求に 2 つの応答）。見出しを送り、veil が当たりを返した後で、本文として別の要求を送る。`Content-Length`・
+/// `Expect: 100-continue`・chunked、平文と TLS
+#[cfg(feature = "cache")]
+#[test]
+fn b600_h1_cache_hit_does_not_answer_the_unread_body_as_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (up, seen) = spawn_recording_upstream(|_| {
+        (
+            200,
+            "Cache-Control: max-age=300\r\nETag: \"b600\"\r\n".to_string(),
+            b"cached".to_vec(),
+        )
+    });
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/c/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+[route.cache]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "smuggled-answer"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    // 当たりになるまで取る（1 回目の外れが保存する）
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            http1_get(ports.clear, "/c/a").is_ok_and(|r| r.header("x-cache") == Some("HIT"))
+        }),
+        "{}",
+        veil.log()
+    );
+    let upstream_before = seen.lock().unwrap().len();
+    let hidden: &[u8] = b"GET /r/hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let cl_head = |extra: &str| {
+        format!(
+            "GET /c/a HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: {}\r\n\r\n",
+            hidden.len()
+        )
+        .into_bytes()
+    };
+    let mut chunked_body = format!("{:x}\r\n", hidden.len()).into_bytes();
+    chunked_body.extend_from_slice(hidden);
+    chunked_body.extend_from_slice(b"\r\n0\r\n\r\n");
+    let cases: Vec<(&str, bool, Vec<u8>, &[u8], u16)> = vec![
+        ("fresh hit", false, cl_head(""), hidden, 200),
+        ("fresh hit (TLS)", true, cl_head(""), hidden, 200),
+        (
+            "304",
+            false,
+            cl_head("If-None-Match: \"b600\"\r\n"),
+            hidden,
+            304,
+        ),
+        (
+            "expect 100-continue",
+            false,
+            cl_head("Expect: 100-continue\r\n"),
+            hidden,
+            200,
+        ),
+        (
+            "chunked",
+            false,
+            b"GET /c/a HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            &chunked_body,
+            200,
+        ),
+    ];
+    // 全部の場合を試して、失敗は最後にまとめて出す
+    let mut failures: Vec<String> = Vec::new();
+    for (what, tls, head, body, want) in &cases {
+        let port = if *tls { ports.tls } else { ports.clear };
+        let (raw, eof) = b600_head_then_late_body(port, *tls, head, body);
+        let text = String::from_utf8_lossy(&raw);
+        let finals = b600_final_responses(&raw);
+        if finals.len() != 1 || text.contains("smuggled-answer") {
+            failures.push(format!("{what}: {} final responses: {text}", finals.len()));
+            continue;
+        }
+        let r = match parse_http1_response(&raw[finals[0].0..]) {
+            Ok(r) => r,
+            Err(e) => {
+                failures.push(format!("{what}: {e}: {text}"));
+                continue;
+            }
+        };
+        if r.status != *want
+            || r.header("x-cache") != Some("HIT")
+            || r.header("connection").map(str::to_ascii_lowercase) != Some("close".to_string())
+        {
+            failures.push(format!(
+                "{what}: expected a {want} hit with Connection: close: {text}"
+            ));
+        }
+        if !eof {
+            failures.push(format!("{what}: the connection was not closed: {text}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    // 当たりは上流へ行かない（本文に隠した要求も届かない）
+    assert_eq!(seen.lock().unwrap().len(), upstream_before);
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS

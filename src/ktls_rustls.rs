@@ -80,6 +80,9 @@ pub struct KtlsServerStream {
     truncated: std::cell::Cell<bool>,
     /// HTTP/1.1 のパイプラインで溜めた応答（F-322。[`Self::write_or_hold`]）
     held: crate::response_hold::ResponseHold,
+    /// 要求の本文の残りを読まずに応えた: 閉じる前に、送られてくる本文を読み捨てる（B-600・B-599。
+    /// [`Self::defer_body_drain`]）
+    drain_body_before_close: bool,
 }
 
 impl crate::runtime::io::BufferedReadState for KtlsServerStream {
@@ -106,6 +109,21 @@ impl KtlsServerStream {
     #[inline]
     pub fn set_hold_next(&mut self, next_ready: bool) {
         self.held.set_next_ready(next_ready);
+    }
+
+    // B-600・B-599: 要求の本文の残りを読まずに応えた経路（キャッシュの当たり・上流から応答を得られなかった 502・504・
+    // 本文の読み捨ての失敗）が印を付け、HTTP/1.1 の要求の処理のループが閉じる箇所で（記録の後に）読み捨てる
+    /// Marks that the answer was written before the rest of the request body was read. The connection must close,
+    /// and the HTTP/1.1 request loop drains what the client still sends before closing it.
+    #[inline]
+    pub fn defer_body_drain(&mut self) {
+        self.drain_body_before_close = true;
+    }
+
+    /// Takes the mark set by [`Self::defer_body_drain`].
+    #[inline]
+    pub fn take_body_drain(&mut self) -> bool {
+        std::mem::take(&mut self.drain_body_before_close)
     }
 
     /// 溜めた応答がある（F-322）
@@ -1048,6 +1066,7 @@ pub async fn accept_plain(
         sent_close_notify: false,
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
+        drain_body_before_close: false,
     })
 }
 
@@ -1144,6 +1163,7 @@ pub async fn accept(
         sent_close_notify: false,
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
+        drain_body_before_close: false,
     })
 }
 
@@ -1243,6 +1263,7 @@ pub async fn accept_with_peer_cert(
             sent_close_notify: false,
             truncated: std::cell::Cell::new(false),
             held: Default::default(),
+            drain_body_before_close: false,
         },
         peer_cert,
     ))

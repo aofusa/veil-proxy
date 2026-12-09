@@ -83,6 +83,25 @@ fn unread_body_may_follow(headers: &[(Bytes, Bytes)], buffered: usize) -> bool {
     })
 }
 
+/// 要求の本文の残りがまだ届いていない（読んでいない）か（B-600）。`initial_body` は見出しと一緒に読めた本文（chunked は
+/// 要求の処理のループが終端の直後で切った分）。`Content-Length` は読めた分より大きいとき、chunked は終端まで読めていない
+/// とき `true`。本文の無い要求は呼ぶ前の比較（`is_chunked | (content_length > initial_body.len())`）で外す
+#[cold]
+pub(super) fn request_body_unread(
+    content_length: usize,
+    is_chunked: bool,
+    initial_body: &[u8],
+) -> bool {
+    if is_chunked {
+        !matches!(
+            ChunkedDecoder::new_request(0).feed(initial_body),
+            ChunkedFeedResult::Complete
+        )
+    } else {
+        content_length > initial_body.len()
+    }
+}
+
 /// ヘッダを読み切る前に断る要求（431・414）のアクセスログの method と要求先: 届いている要求行の最初の 2 語（要求行が
 /// まだ届いていなければ空。B-557）
 #[cold]
@@ -1561,6 +1580,11 @@ pub(super) async fn handle_requests(
                         if should_close {
                             // F-322: 溜めた応答を送ってから閉じる
                             flush_held_before_close(&mut tls_stream).await;
+                            // B-600: 本文の残りを読まずに応えた（`defer_body_drain`）。記録の後で、送られてくる本文を
+                            // 読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）
+                            if tls_stream.take_body_drain() {
+                                lingering_drain_before_close(&mut tls_stream).await;
+                            }
                             return;
                         }
                         // B-129: 届いている次の要求（パイプライン）を蓄積に戻す
