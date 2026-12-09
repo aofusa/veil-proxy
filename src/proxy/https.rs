@@ -142,6 +142,7 @@ pub(super) async fn proxy_https_pooled(
                         code,
                         cache_ctx.as_deref(),
                         security,
+                        request_body_unread(content_length, is_chunked, initial_body),
                     )
                     .await;
                 }
@@ -237,6 +238,7 @@ pub(super) async fn proxy_https_pooled(
                         status_code,
                         cache_ctx.as_deref(),
                         security,
+                        request_body_unread(content_length, is_chunked, initial_body),
                     )
                     .await;
                 }
@@ -260,12 +262,13 @@ pub(super) async fn proxy_https_pooled(
                     crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
                     continue;
                 }
-                // エラー発生時は接続を破棄
+                // エラー発生時は接続を破棄（本文を上流へ送る途中で失敗した要求を含む）
                 return super::forward::write_gateway_error(
                     client_stream,
                     502,
                     cache_ctx.as_deref(),
                     security,
+                    request_body_unread(content_length, is_chunked, initial_body),
                 )
                 .await;
             }

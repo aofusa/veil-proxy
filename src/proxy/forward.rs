@@ -135,8 +135,14 @@ pub(super) async fn handle_proxy(
                 crate::metrics::UpstreamConnectError::NoHealthy,
             );
             crate::logging::log_throttled!(error, "No healthy upstream servers available");
-            return write_gateway_error(client_stream, 502, cache_save_ctx.as_deref(), security)
-                .await;
+            return write_gateway_error(
+                client_stream,
+                502,
+                cache_save_ctx.as_deref(),
+                security,
+                request_body_unread(content_length, is_chunked, initial_body),
+            )
+            .await;
         }
     };
 
@@ -421,13 +427,21 @@ pub(super) async fn handle_proxy(
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の
 /// ルートで期限切れの保存した応答があれば、エラーページの代わりにそれを返す（B-492）。要求の本文を読み切ったとは
-/// 限らないので、どちらも返した後に閉じる。戻り値は [`handle_proxy`] と同じ形
+/// 限らないので、どちらも返した後に閉じる。戻り値は [`handle_proxy`] と同じ形。
+///
+/// `body_unread` は要求の本文が見出しと一緒に届き切っていない（読み残しがあり得る）とき `true`。閉じる前に、送られてくる
+/// 本文を読み捨てる印を付ける（`defer_body_drain`。要求の処理のループが記録の後に読み捨てる。未読のまま閉じると RST で
+/// 応答が消える。B-599）
 pub(super) async fn write_gateway_error(
     mut client_stream: ServerTls,
     status: u16,
     cache_ctx: Option<&CacheSaveContext>,
     security: &SecurityConfig,
+    body_unread: bool,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    if body_unread {
+        client_stream.defer_body_drain();
+    }
     if let Some(hit) = cache_lookup::stale_fallback(cache_ctx) {
         match cache_lookup::write_h1_stale(&mut client_stream, hit, status, security, true).await {
             Some((len, st, _, false)) => return Some((client_stream, st, len, true)),
@@ -522,6 +536,7 @@ pub(super) async fn proxy_http_pooled(
                             502,
                             cache_ctx.as_deref(),
                             security,
+                            request_body_unread(content_length, is_chunked, initial_body),
                         )
                         .await;
                     }
@@ -535,6 +550,7 @@ pub(super) async fn proxy_http_pooled(
                             504,
                             cache_ctx.as_deref(),
                             security,
+                            request_body_unread(content_length, is_chunked, initial_body),
                         )
                         .await;
                     }
@@ -746,11 +762,13 @@ pub(super) async fn proxy_http_pooled(
                 // エラーページ（502/504）を即時送出してクローズする（従来はクライアントが
                 // 自身のタイムアウトまでハングしていた）
                 if total == 0 && status_code >= 500 {
+                    // 本文を上流へ送る途中で失敗した要求もここへ来る（splice の経路の 502）
                     return write_gateway_error(
                         client_stream,
                         status_code,
                         cache_ctx.as_deref(),
                         security,
+                        request_body_unread(content_length, is_chunked, initial_body),
                     )
                     .await;
                 }
@@ -769,8 +787,15 @@ pub(super) async fn proxy_http_pooled(
                 Some((client_stream, status_code, total, should_close))
             }
             None => {
-                // エラー発生時は接続を破棄
-                write_gateway_error(client_stream, 502, cache_ctx.as_deref(), security).await
+                // エラー発生時は接続を破棄（本文を上流へ送る途中で失敗した要求を含む）
+                write_gateway_error(
+                    client_stream,
+                    502,
+                    cache_ctx.as_deref(),
+                    security,
+                    request_body_unread(content_length, is_chunked, initial_body),
+                )
+                .await
             }
         };
     }
@@ -943,8 +968,10 @@ pub(super) async fn proxy_h1_via_https_h2(
             return H1ViaH2::Http1(client_stream);
         }
         Err(status) => {
+            // 本文は揃っている（揃った要求だけが HTTP/2 の上流へ行く）
             return H1ViaH2::Done(
-                write_gateway_error(client_stream, status, cache_ctx.as_deref(), security).await,
+                write_gateway_error(client_stream, status, cache_ctx.as_deref(), security, false)
+                    .await,
             );
         }
     };
@@ -959,7 +986,14 @@ pub(super) async fn proxy_h1_via_https_h2(
     macro_rules! gateway_error {
         ($status:expr) => {
             return H1ViaH2::Done(
-                write_gateway_error(client_stream, $status, cache_ctx.as_deref(), security).await,
+                write_gateway_error(
+                    client_stream,
+                    $status,
+                    cache_ctx.as_deref(),
+                    security,
+                    false,
+                )
+                .await,
             )
         };
     }
@@ -1304,8 +1338,15 @@ pub(super) async fn proxy_h2c(
                 addr.as_str(),
                 status
             );
-            return write_gateway_error(client_stream, status, cache_ctx.as_deref(), security)
-                .await;
+            // 本文は中継の前に読み切っている（B-420）
+            return write_gateway_error(
+                client_stream,
+                status,
+                cache_ctx.as_deref(),
+                security,
+                false,
+            )
+            .await;
         }
     };
 
