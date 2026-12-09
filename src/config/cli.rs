@@ -59,9 +59,11 @@ pub async fn handle_http_redirect(
     }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = Request::new(&mut headers);
-    let path = match req.parse(&buffer) {
-        Ok(Status::Complete(_)) | Ok(Status::Partial) => req.path.unwrap_or("/"),
-        Err(_) => "/",
+    // 見出しの長さ（読み終えていなければ `None`。B-599: 後ろに未読のバイトが続き得るかを見る）
+    let (path, head_len) = match req.parse(&buffer) {
+        Ok(Status::Complete(n)) => (req.path.unwrap_or("/"), Some(n)),
+        Ok(Status::Partial) => (req.path.unwrap_or("/"), None),
+        Err(_) => ("/", None),
     };
     let host = req
         .headers
@@ -104,6 +106,59 @@ pub async fn handle_http_redirect(
         client_ip,
         "",
     );
+
+    // B-599: 本文・4KiB を超えた見出しの残り・次の要求が続き得るなら、送信側を閉じてから読み捨てて閉じる（未読のまま
+    // 閉じると RST になり、301 が相手に届かないことがある。B-102。426 の `reject_plain_http1` と同じ作法）。本文の無い
+    // 要求はヘッダを見るだけ
+    if redirect_leftover_may_follow(head_len, buffer.len(), req.headers) {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        drain_redirected_request(&stream, buffer).await;
+    }
+}
+
+/// 301 を返した平文の要求の後ろに、まだ読んでいないバイトが続き得るか（B-599）。見出しを読み終えていない（4KiB で
+/// 読むのをやめた）・`Transfer-Encoding` がある・`Content-Length` が読めない値か食い違う・宣言した本文の長さ
+/// （`Content-Length` が無ければ 0）が見出しの後ろの読み取り済みのバイト数と違う（少なければ本文の残り、多ければ
+/// 次の要求）とき `true`
+fn redirect_leftover_may_follow(
+    head_len: Option<usize>,
+    buffered: usize,
+    headers: &[httparse::Header<'_>],
+) -> bool {
+    let Some(head_len) = head_len else {
+        return true;
+    };
+    let mut declared: Option<u64> = None;
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return true;
+        }
+        if h.name.eq_ignore_ascii_case("Content-Length") {
+            match crate::http_utils::parse_content_length(h.value) {
+                Some(n) if declared.is_none_or(|d| d == n) => declared = Some(n),
+                _ => return true,
+            }
+        }
+    }
+    declared.unwrap_or(0) != buffered.saturating_sub(head_len) as u64
+}
+
+/// 301 を返した平文の接続へ送られてくるバイトを読み捨てる（B-599）。無通信 200ms・全体 2 秒で打ち切る
+/// （HTTP/1.1 の断りの `lingering_drain_before_close` と同じ上限。平文の読み取りは 1 回ごとに完了を待つので、
+/// 読み捨ての間もワーカーはほかの接続を進める）。`buf` は要求を読んだバッファ（使い回す）
+async fn drain_redirected_request(stream: &TcpStream, mut buf: Vec<u8>) {
+    const IDLE: Duration = Duration::from_millis(200);
+    const OVERALL: Duration = Duration::from_secs(2);
+    buf.clear();
+    buf.reserve(16 * 1024);
+    let start = std::time::Instant::now();
+    while start.elapsed() < OVERALL {
+        match timeout(IDLE, stream.read(buf)).await {
+            Ok((Ok(n), b)) if n > 0 => buf = b,
+            // 相手が閉じた・読み取りの誤り・無通信
+            _ => break,
+        }
+    }
 }
 
 // F-247: `--help` は利用者に見える文なので英語にする（F-241/F-242）。設定ファイルは
@@ -465,5 +520,32 @@ mod tests {
             &crate::trust_store::default_roots()
         ));
         assert_eq!(before_gen, crate::trust_store::generation());
+    }
+
+    /// B-599: 301 を返した平文の要求の後ろに未読のバイトが続き得るか（本文の残り・次の要求・読み終えていない見出し）
+    #[test]
+    fn redirect_leftover_may_follow_sees_the_body_and_pipelined_requests() {
+        let check = |raw: &[u8]| {
+            let mut headers = [httparse::EMPTY_HEADER; 32];
+            let mut req = Request::new(&mut headers);
+            let head_len = match req.parse(raw) {
+                Ok(Status::Complete(n)) => Some(n),
+                _ => None,
+            };
+            redirect_leftover_may_follow(head_len, raw.len(), req.headers)
+        };
+        assert!(!check(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(!check(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab"));
+        // 本文の残り・次の要求・読み終えていない見出し・長さの決まらない本文
+        assert!(check(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab"));
+        assert!(check(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next"));
+        assert!(check(b"GET / HTTP/1.1\r\nHost: a\r\nX-Long: aaaa"));
+        assert!(check(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+        assert!(check(b"POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n"));
+        assert!(check(
+            b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na"
+        ));
     }
 }
