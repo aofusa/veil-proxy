@@ -1924,6 +1924,116 @@ upstream = "down"
     );
 }
 
+/// B-590 の試験のクライアント: 平文の接続に `raw` を書き、応答を 1 つ（見出しと `Content-Length` の本文）だけ読んで返す。
+/// 接続は閉じずに返す（続けて書ける・EOF を読める）
+fn b590_send_read_one(
+    s: &mut std::net::TcpStream,
+    raw: &[u8],
+) -> std::io::Result<HttpResponse> {
+    use std::io::{Read, Write};
+    s.write_all(raw)?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if got.len() >= end + 4 + want {
+                break;
+            }
+        }
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    parse_http1_response(&got)
+}
+
+/// B-590: Host が必須なのは HTTP/1.1 だけ（RFC 9112 §3.2）。`Host` の無い HTTP/1.0 の要求（ヘルスチェッカー）は 400 にせず、
+/// 空のホストで経路を選ぶ（`host` 条件のあるルートには当たらず、無いルートに当たる）。HTTP/1.0 の接続は
+/// `Connection: keep-alive` を付けた要求だけ続ける（付けなければ応答の後に閉じる。以前は閉じず、応答の終わりを接続の終わりで
+/// 待つクライアントが待ち続けた）。`Host` の無い HTTP/1.1 は今までどおり 400
+#[test]
+fn b590_h1_http10_without_host_is_routed_with_an_empty_host() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+host = "example.com"
+path = "/hc"
+[route.action]
+type = "Respond"
+body = "host-route"
+
+[[route]]
+[route.conditions]
+path = "/hc"
+[route.action]
+type = "Respond"
+body = "any-host"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let connect = || {
+        let s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s
+    };
+    // HTTP/1.0・Host 無し: host 条件の無いルートの応答。応答の後は接続の終わり（EOF）まで読める
+    let mut s = connect();
+    let r = b590_send_read_one(&mut s, b"GET /hc HTTP/1.0\r\n\r\n").unwrap();
+    assert_eq!(r.status, 200, "{r:?}\n{}", veil.log());
+    assert_eq!(r.text(), "any-host", "{r:?}");
+    assert_eq!(
+        r.header("connection").map(str::to_ascii_lowercase),
+        Some("close".to_string()),
+        "{r:?}"
+    );
+    let mut rest = Vec::new();
+    let eof = s.read_to_end(&mut rest);
+    assert!(eof.is_ok() && rest.is_empty(), "{eof:?} {rest:?}");
+    // HTTP/1.0・Host あり: 今までどおり host 条件のルートに当たる。`Connection: keep-alive` が無ければ閉じる
+    let mut s = connect();
+    let r = b590_send_read_one(&mut s, b"GET /hc HTTP/1.0\r\nHost: example.com\r\n\r\n").unwrap();
+    assert_eq!((r.status, r.text()), (200, "host-route".to_string()), "{r:?}");
+    let mut rest = Vec::new();
+    let eof = s.read_to_end(&mut rest);
+    assert!(eof.is_ok() && rest.is_empty(), "{eof:?} {rest:?}");
+    // HTTP/1.0・`Connection: keep-alive`: 接続を続け、同じ接続の 2 つめの要求にも答える
+    let mut s = connect();
+    for _ in 0..2 {
+        let r = b590_send_read_one(
+            &mut s,
+            b"GET /hc HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!((r.status, r.text()), (200, "any-host".to_string()), "{r:?}");
+        assert_eq!(
+            r.header("connection").map(str::to_ascii_lowercase),
+            Some("keep-alive".to_string()),
+            "{r:?}"
+        );
+    }
+    // HTTP/1.1・Host 無し: 400（HTTP/1.1 は Host が必須）
+    let mut s = connect();
+    s.write_all(b"GET /hc HTTP/1.1\r\n\r\n").unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let r = parse_http1_response(&raw).unwrap_or_else(|e| panic!("{e}: {raw:?}"));
+    assert_eq!(r.status, 400, "{r:?}\n{}", veil.log());
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS

@@ -9,7 +9,7 @@
 Routes are evaluated in array order (first-match). All routes use the unified `[[route]]` structure with `conditions` and `action` fields.
 
 1. **Route conditions** (`[route.conditions]`): Match on host, path, headers, method, query parameters, or source IP
-   - `host`: Host header matching (wildcard supported, e.g., "api.example.com", "*.example.com")
+   - `host`: Host header matching (wildcard supported, e.g., "api.example.com", "*.example.com"). An HTTP/1.0 request without a `Host` header has an empty host, so it matches only routes without a `host` condition
    - `path`: Path pattern matching (wildcard supported, e.g., "/api/*", "/static/*"). A pattern is a prefix on segment boundaries: "/api", "/api/" and "/api/*" all match `/api`, `/api/` and everything below `/api/` (not `/apix`)
    - `header`: HTTP header matching (map for multiple headers, e.g., `{ "X-Version" = "v2" }`). Header conditions see regular request headers only: a pseudo-header name (`:method`, `:path`, `:authority`, `:scheme`) is a configuration error; match those with `method`, `path` and `host`
    - `method`: HTTP request method matching (array for multiple methods, e.g., `["GET", "POST"]`)

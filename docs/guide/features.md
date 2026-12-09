@@ -36,7 +36,7 @@
 - **Chunked Transfer**: RFC 7230 compliant chunked decoder (state machine based)
 - **Via Header**: RFC 7230 Section 5.7.1 compliant Via header insertion for proxy chain tracking
 - **100 Continue**: RFC 7231 Section 5.1.1 compliant Expect: 100-continue handling
-- **Host Validation**: RFC 7230 Section 5.4 compliant mandatory Host header check for HTTP/1.1
+- **Host Validation**: RFC 9112 Section 3.2 compliant mandatory Host header check for HTTP/1.1 (a request without `Host` gets 400). An HTTP/1.0 request without `Host` is accepted and routed with an empty host: routes with a `host` condition do not match it, routes without one do. An HTTP/1.0 connection stays open only when the request carries `Connection: keep-alive`
 - **Hop-by-hop Headers**: RFC 7230 Section 6.1 compliant header stripping (Connection, Keep-Alive, TE, etc.)
 - **Range Requests**: RFC 7233 compliant Range header parsing and 206 Partial Content support
 - **TE Header**: RFC 7230 Section 4.3 compliant TE header parsing (trailers support)

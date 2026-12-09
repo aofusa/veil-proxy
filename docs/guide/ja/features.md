@@ -36,7 +36,7 @@
 - **Chunked転送**: RFC 7230準拠のChunkedデコーダ（ステートマシンベース）
 - **Viaヘッダー**: RFC 7230 Section 5.7.1準拠のViaヘッダー挿入（プロキシチェーン追跡）
 - **100 Continue**: RFC 7231 Section 5.1.1準拠のExpect: 100-continue対応
-- **Hostヘッダー検証**: RFC 7230 Section 5.4準拠のHTTP/1.1必須Hostヘッダーチェック
+- **Hostヘッダー検証**: RFC 9112 Section 3.2準拠のHTTP/1.1必須Hostヘッダーチェック（`Host` の無い要求は 400）。`Host` の無い HTTP/1.0 の要求は受け付け、空のホストで経路を選びます（`host` 条件のあるルートには当たらず、無いルートに当たります）。HTTP/1.0 の接続は、要求に `Connection: keep-alive` があるときだけ開いたままにします
 - **Hop-by-hopヘッダー**: RFC 7230 Section 6.1準拠のヘッダー削除（Connection, Keep-Alive, TE等）
 - **Rangeリクエスト**: RFC 7233準拠のRangeヘッダー解析と206 Partial Contentサポート
 - **TEヘッダー**: RFC 7230 Section 4.3準拠のTEヘッダー解析（trailersサポート）

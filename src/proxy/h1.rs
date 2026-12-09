@@ -550,11 +550,19 @@ pub(super) async fn handle_requests(
                 // B-500: 要求をパイプラインで送ってくる接続は動かさない（蓄積が空でも、クライアントは応答を待たずに次の
                 // 要求を送っている途中で、閉じるとそれを失う。16 本ずつ送る負荷で動かすたびに 15 要求を失っていた）
                 pipelining_seen |= is_pipelining(content_length, is_chunked, &accumulated);
+                // B-590: HTTP/1.0 の接続は `Connection: keep-alive` を付けた要求だけ続ける（RFC 9112 付録 C.2.2。
+                // 付けない HTTP/1.0 のクライアント〈ヘルスチェッカー等〉は応答の後の接続の終わりを待つ）
                 let client_wants_close: bool = crate::http_utils::header_has_token(
                     &headers_for_proxy,
                     b"connection",
                     b"close",
-                ) || (may_shed(
+                ) || (http10
+                    && !crate::http_utils::header_has_token(
+                        &headers_for_proxy,
+                        b"connection",
+                        b"keep-alive",
+                    ))
+                    || (may_shed(
                     content_length,
                     is_chunked,
                     is_upgrade_connection,
@@ -601,9 +609,10 @@ pub(super) async fn handle_requests(
                     return;
                 }
 
-                // HTTP/1.1 Hostヘッダー必須チェック (RFC 7230 Section 5.4)
-                // HTTP/1.1リクエストにはHostヘッダーが必須
-                if validate_host_header(&headers_for_proxy, 1).is_err() {
+                // HTTP/1.1 Hostヘッダー必須チェック (RFC 9112 §3.2)
+                // Host が必須なのは HTTP/1.1 だけ（HTTP/1.0 は任意。Host を付けないヘルスチェッカーがある。B-590）。
+                // Host の無い HTTP/1.0 の要求は空のホストで経路を選ぶ（host 条件のあるルートには当たらない）
+                if validate_host_header(&headers_for_proxy, u8::from(!http10)).is_err() {
                     let err_buf = ERR_MSG_BAD_REQUEST.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
                     // B-579: アクセスログ・メトリクスに記録する
