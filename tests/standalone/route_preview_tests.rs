@@ -2127,8 +2127,7 @@ trait B592Stream: std::io::Read + std::io::Write {}
 impl<T: std::io::Read + std::io::Write> B592Stream for T {}
 
 /// B-592 の試験のクライアント: `head` と `body` を 1 回で書き（書けなくなったらやめる）、応答を読まずに 300ms 待ってから
-/// 接続の終わりまで読む。`tls` は TLS（ALPN `http/1.1`）で、そうでなければ平文（平文のリスナーは要求行の形に見えない先頭を
-/// h2c の誤りとして断るので、要求行の前の空行は TLS で送る）。戻り値は (読み取りの結果, 読んだバイト列)
+/// 接続の終わりまで読む。`tls` は TLS（ALPN `http/1.1`）で、そうでなければ平文。戻り値は (読み取りの結果, 読んだバイト列)
 fn b592_send_unread(
     ports: Ports,
     tls: bool,
@@ -2162,8 +2161,12 @@ fn b592_send_unread(
 
 /// B-592: veil が本文を読まずに断って閉じる要求（400・404）は、本文が送られている途中でも、送られてくる本文を読み捨ててから閉じる。
 /// 応答を読まずに待っていたクライアントも、応答を最後まで読め、接続は終わりで閉じる（以前は未読の本文を残して閉じ、RST で応答が消えた）。
-/// 要求行の前の空行（TLS）・見出しの解析の誤り・要求先の形・`Content-Length` の重複と不正な値・CL と TE の併用・チャンクの形・Host が無い・
-/// ルートの無い 404。各 1 回だけ数える
+/// 要求行の前の空行・見出しの解析の誤り・要求先の形・`Content-Length` の重複と不正な値・CL と TE の併用・チャンクの形・Host が無い・
+/// ルートの無い 404。各 1 回だけ数える。
+///
+/// 要求行の前の空行は、平文で、普通の要求の後ろに続けて送る（平文のリスナーは要求行の形に見えない先頭を h2c の誤りとして断るので、
+/// 接続の最初には置けない）。B-599: 以前は TLS で送っていたが、TLS の接続は veil が空行を読み切ってしまい、読み捨てが無くても
+/// 通っていた（試験になっていなかった）
 #[test]
 fn b592_h1_closing_errors_deliver_the_answer_while_the_body_is_sent() {
     let dir = tempfile::tempdir().unwrap();
@@ -2188,79 +2191,66 @@ body = "ok"
     let body = vec![b'p'; B580_SENT];
     // 要求行の前の空行は、veil の読み取りのバッファ（64 KiB）より多く送る
     let newlines = "\r\n".repeat(B580_SENT);
-    let cases: Vec<(&str, Vec<u8>, &[u8], u16)> = vec![
-        ("leading newlines (TLS)", Vec::new(), newlines.as_bytes(), 400),
+    let cases: Vec<(&str, Vec<u8>, &[u8], &[u16])> = vec![
+        (
+            "leading newlines after a request",
+            b"GET /r/x HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            newlines.as_bytes(),
+            &[200, 400],
+        ),
         (
             "unparsable head",
             b"GET /r/x HTTP/1.1\r\nBad Header Line\r\n\r\n".to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "request target",
             b"POST foo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "duplicate content-length",
             b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nContent-Length: 65536\r\n\r\n"
                 .to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "bad content-length",
             b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n".to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "content-length and transfer-encoding",
             b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nTransfer-Encoding: chunked\r\n\r\n"
                 .to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "no host",
             b"POST /r/x HTTP/1.1\r\nContent-Length: 65536\r\n\r\n".to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "malformed chunk",
             b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(),
             &body,
-            400,
+            &[400],
         ),
         (
             "no route",
             b"POST /nothing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
             &body,
-            404,
+            &[404],
         ),
     ];
     // 全部の場合を試して、失敗は最後にまとめて出す（どの場合が RST になったかが分かる）
-    let mut failures: Vec<String> = Vec::new();
-    for (what, head, body, want) in &cases {
-        let (read, raw) = b592_send_unread(ports, what.ends_with("(TLS)"), head, body);
-        if let Err(e) = &read {
-            failures.push(format!(
-                "{what}: the answer could not be read to the end: {e}; got {} bytes",
-                raw.len()
-            ));
-            continue;
-        }
-        match parse_http1_response(&raw) {
-            Ok(r) if r.status == *want => {}
-            other => failures.push(format!("{what}: expected {want}, got {other:?}")),
-        }
-        let responses = raw.windows(9).filter(|w| w == b"HTTP/1.1 ").count();
-        if responses != 1 {
-            failures.push(format!("{what}: {responses} responses: {raw:?}"));
-        }
-    }
+    let failures = b599_run(ports, &cases);
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
     assert_eq!(requests_with_status(&metrics, 400), 8, "{metrics}");
@@ -2269,7 +2259,10 @@ body = "ok"
 
 /// B-593: 本文を読まずに答えるルート（Respond・File 等）で、見出しの後から届いた chunked の本文が壊れていて読み捨てに失敗した要求は、
 /// 400 を書いてから閉じる（以前は何も書かずに閉じ、クライアントが受け取っていない 400 をアクセスログとメトリクスに記録した）。
-/// 見出しだけを先に送り、veil が本文を待つ間に壊れたチャンクを送る。1 回だけ数える
+/// 壊れたチャンクは、veil が見出しと一緒に読む最初の読み取り（64 KiB まで）より後ろに置く（見出しの段のチャンクの検査は届かず、
+/// 本文を読まないルートの読み捨てだけが見つける。B-599: 以前は見出しを先に送って待つだけで、時間がずれると見出しの段の検査が
+/// 同じ 400 を返しても通っていた）。B-599: 400 は、送られてくる本文を読み捨てている間にもう記録されている（以前は読み捨ての
+/// 最大 2 秒の後に記録した）。1 回だけ数える
 #[test]
 fn b593_h1_failed_body_drain_answers_400() {
     use std::io::{Read, Write};
@@ -2293,11 +2286,26 @@ body = "ok"
     let veil = spawn_config(dir.path(), ports, &config);
     let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    s.write_all(b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
-        .unwrap();
-    // veil が見出しを読んで、本文の読み捨てを始めるのを待つ
+    // 64 KiB のチャンクの後ろに壊れたチャンク
+    let mut req =
+        b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n"
+            .to_vec();
+    req.resize(req.len() + 0x10000, b'p');
+    req.extend_from_slice(b"\r\nzz\r\n");
+    s.write_all(&req).unwrap();
+    // 送り続けて、読み捨てを 1 秒ほど続けさせる
+    let mut out = s.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..20 {
+            if out.write_all(&[b'p'; 4096]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
     std::thread::sleep(Duration::from_millis(300));
-    let _ = s.write_all(b"zz\r\nhello\r\n0\r\n\r\n");
+    let during = http1_get(ports.clear, "/__metrics").unwrap().text();
+    writer.join().unwrap();
     let mut raw = Vec::new();
     let read = s.read_to_end(&mut raw);
     assert!(read.is_ok(), "{read:?}; got {raw:?}\n{}", veil.log());
@@ -2308,6 +2316,11 @@ body = "ok"
         r.header("connection").map(str::to_ascii_lowercase),
         Some("close".to_string()),
         "{r:?}"
+    );
+    assert_eq!(
+        requests_with_status(&during, 400),
+        1,
+        "not recorded while the body was being drained\n{during}"
     );
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
     assert_eq!(requests_with_status(&metrics, 400), 1, "{metrics}");
@@ -2592,6 +2605,288 @@ body = "ok"
         closed && closed_after < Duration::from_secs(5),
         "A was not closed by the drain bound: {closed_after:?}"
     );
+}
+
+/// 受けたバイト列の応答のステータスを順に並べる（`HTTP/1.x NNN ` を応答の始まりとして数える。前の応答の本文の直後に
+/// 続く応答も数える。試験の本文に `HTTP/1.x NNN ` の形は無い）
+fn b599_statuses(raw: &[u8]) -> Vec<u16> {
+    (0..raw.len().saturating_sub(12))
+        .filter(|&i| raw[i..].starts_with(b"HTTP/1.") && raw[i + 8] == b' ' && raw[i + 12] == b' ')
+        .filter_map(|i| std::str::from_utf8(&raw[i + 9..i + 12]).ok()?.parse().ok())
+        .collect()
+}
+
+/// B-599 の試験の、断られる要求の後ろに続ける次の要求（パイプライン。`total` バイトを超えるまで並べる）
+fn b599_pipelined(total: usize) -> Vec<u8> {
+    let one: &[u8] = b"GET /r/next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut v = Vec::with_capacity(total + one.len());
+    while v.len() <= total {
+        v.extend_from_slice(one);
+    }
+    v
+}
+
+/// B-599 の試験の場合（名前・見出し・続けて送るバイト列・受ける応答のステータスの並び）を、平文で 1 つずつ
+/// `b592_send_unread` で送る。応答を最後まで読めない（RST）・ステータスの並びが違う場合を返す
+fn b599_run(ports: Ports, cases: &[(&str, Vec<u8>, &[u8], &[u16])]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (what, head, rest, want) in cases {
+        let (read, raw) = b592_send_unread(ports, false, head, rest);
+        if let Err(e) = &read {
+            failures.push(format!(
+                "{what}: the answer could not be read to the end: {e}; got {} bytes",
+                raw.len()
+            ));
+            continue;
+        }
+        let got = b599_statuses(&raw);
+        if got != *want {
+            failures.push(format!(
+                "{what}: expected {want:?}, got {got:?}: {:?}",
+                String::from_utf8_lossy(&raw[..raw.len().min(512)])
+            ));
+        }
+    }
+    failures
+}
+
+/// B-599: 応答を書いて閉じる経路のうち、以前は読み捨てずに閉じていたもの（メトリクスの応答・上流へつながらない 502・
+/// パイプラインの次の要求が届いている断り〈ルートの無い 404・`[route.security]` の 405〉）は、送られてくる本文・次の要求を
+/// 読み捨ててから閉じる（未読のまま閉じると RST で応答が消えた）。本文を読まないルートへ veil 全体の上限を超える chunked の
+/// 本文を送った要求は 413（以前は 400）。応答を読まずに待っていたクライアントが、応答を 1 つだけ最後まで読める。各 1 回だけ数える
+#[test]
+fn b599_h1_closing_answers_are_delivered_while_the_rest_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    // 接続を受けない上流（502）
+    let dead = free_port();
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+
+[[route]]
+[route.conditions]
+path = "/m/*"
+[route.action]
+type = "Respond"
+body = "ok"
+[route.security]
+allowed_methods = ["GET"]
+
+[[route]]
+[route.conditions]
+path = "/p/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{dead}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let body = vec![b'p'; B580_SENT];
+    let next = b599_pipelined(B580_SENT);
+    // 1 つ目のチャンクの大きさが veil 全体の本文の上限（10 MiB）を超える
+    let mut over_limit = format!("{:x}\r\n", 10 * 1024 * 1024 + 1).into_bytes();
+    over_limit.extend_from_slice(&body);
+    let cases: Vec<(&str, Vec<u8>, &[u8], &[u16])> = vec![
+        (
+            "metrics with a body",
+            b"GET /__metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            &[200],
+        ),
+        (
+            "unreachable upstream",
+            b"POST /p/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            &[502],
+        ),
+        (
+            "no route with pipelined requests",
+            b"GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            &next,
+            &[404],
+        ),
+        (
+            "refused method with pipelined requests",
+            b"POST /m/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            &next,
+            &[405],
+        ),
+        (
+            "chunked body over the limit",
+            b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            &over_limit,
+            &[413],
+        ),
+    ];
+    let failures = b599_run(ports, &cases);
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    for status in [502, 404, 405, 413] {
+        assert_eq!(
+            requests_with_status(&metrics, status),
+            1,
+            "{status}\n{metrics}"
+        );
+    }
+    assert_eq!(requests_with_status(&metrics, 400), 0, "{metrics}");
+}
+
+/// B-599: 平文のリスナーの `enable_secure_redirect = true` が返す 301 は、本文・4 KiB を超えた見出しの残り・次の要求が
+/// 送られてくる間も、送信側を閉じてから読み捨てて閉じる（以前は 4 KiB まで読んで 301 を書いて閉じ、RST で 301 が消えた）
+#[test]
+fn b599_h1_cleartext_301_is_delivered_while_the_rest_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let listeners = listeners_toml(ports, &cert, &key).replace(
+        "enable_secure_redirect = false",
+        "enable_secure_redirect = true",
+    );
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let body = vec![b'p'; B580_SENT];
+    let long_head = format!(
+        "GET /x HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n",
+        "a".repeat(6000)
+    )
+    .into_bytes();
+    let next = b599_pipelined(8 * 1024);
+    let cases: Vec<(&str, Vec<u8>, &[u8], &[u16])> = vec![
+        (
+            "body",
+            b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            &[301],
+        ),
+        ("head over 4 KiB", long_head, b"", &[301]),
+        (
+            "pipelined requests",
+            b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            &next,
+            &[301],
+        ),
+    ];
+    let failures = b599_run(ports, &cases);
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+}
+
+/// B-599 の試験の Proxy-Wasm のモジュール: 要求ヘッダの段で 403 のローカル応答を返す（本文は読まない）
+#[cfg(feature = "wasm")]
+const B599_DENY: &str = r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "denied")
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
+    (local $p i32)
+    (if (i32.gt_u (i32.add (global.get $bump) (local.get $n)) (i32.const 65536))
+      (then (global.set $bump (i32.const 4096))))
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $n)))
+    (local.get $p))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (drop (call $slr (i32.const 403) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 6)
+      (i32.const 0) (i32.const 0) (i32.const -1)))
+    (i32.const 1))
+)
+"#;
+
+/// B-599: Proxy-Wasm の要求ヘッダの段のローカル応答で閉じる要求は、送られてくる本文を読み捨ててから閉じる。応答の後の本文の
+/// 読み捨てに失敗した要求（見出しと一緒に読む分より後ろの壊れたチャンク・上限を超えるチャンク）と、`Connection: close`・
+/// `keep-alive` の無い HTTP/1.0 の要求（以前はどれも読み捨てずに閉じ、RST で応答が消えた）
+#[cfg(feature = "wasm")]
+#[test]
+fn b599_h1_wasm_local_response_is_delivered_while_the_body_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let wat = dir.path().join("deny.wat");
+    std::fs::write(&wat, B599_DENY).unwrap();
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "deny"
+path = "{wat}"
+[wasm.modules.capabilities]
+allow_send_local_response = true
+
+[[route]]
+modules = ["deny"]
+[route.conditions]
+path = "/w/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        wat = tp(&wat),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    // debug ビルドの veil は Wasm のコンパイルに時間がかかる
+    assert!(
+        wait_for_port(ports.clear, WASM_STARTUP)
+            && wait_for_port(ports.tls, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    let body = vec![b'p'; B580_SENT];
+    // 64 KiB のチャンクの後ろに壊れたチャンク（veil が見出しと一緒に読む分より後ろ）
+    let mut broken = b"10000\r\n".to_vec();
+    broken.extend_from_slice(&body);
+    broken.extend_from_slice(b"\r\nzz\r\n");
+    broken.extend_from_slice(&body);
+    let mut over_limit = format!("{:x}\r\n", 10 * 1024 * 1024 + 1).into_bytes();
+    over_limit.extend_from_slice(&body);
+    let chunked: &[u8] =
+        b"POST /w/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let cases: Vec<(&str, Vec<u8>, &[u8], &[u16])> = vec![
+        ("broken chunk after the first read", chunked.to_vec(), &broken, &[403]),
+        ("chunk over the limit", chunked.to_vec(), &over_limit, &[403]),
+        (
+            "connection: close",
+            b"POST /w/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n"
+                .to_vec(),
+            &body,
+            &[403],
+        ),
+        (
+            "HTTP/1.0",
+            b"POST /w/x HTTP/1.0\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            &[403],
+        ),
+    ];
+    let failures = b599_run(ports, &cases);
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
 }
 
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
