@@ -876,6 +876,9 @@ struct ProxyStream {
     need_fin: bool,
     /// レスポンス fin 送出済み（= レスポンス完了）。
     resp_fin_sent: bool,
+    /// クライアントへ送った応答の見出しのステータス（0 = 送っていない）。タスクの応答の見出し（`resp_started`）でも、
+    /// メインループが代わりに返した 413・502・504（`send_simple_h3_error`）でも記す（B-588。アクセスログ・メトリクスの記録が使う）
+    resp_status: u16,
     /// StreamBlocked で送出保留中の trailers（gRPC。B-97）。
     #[cfg(any(feature = "grpc", feature = "handler"))]
     trailers_pending: Option<crate::http3_stream::RespHeaders>,
@@ -907,6 +910,10 @@ struct ProxyStream {
     recv_watch: Option<RecvWatch>,
     /// 応答を送れない状態（`head_pending`・`body_pending`・`need_fin`・`trailers_pending`）の見張り（B-487）
     send_watch: crate::l7::SendStallWatch,
+    /// 本文を待たずに中継する要求（`Decision::Stream`）のアクセスログの材料（アクセスログかメトリクスが有効なときだけ
+    /// Some。ほかの経路の要求は自分のタスクが記録するので None）。ストリームを表から外すときに `log_streamed_request` が
+    /// 1 回記録する（B-588）
+    log: Option<StreamedLog>,
 }
 
 impl ProxyStream {
@@ -923,6 +930,7 @@ impl ProxyStream {
             body_pending: None,
             need_fin: false,
             resp_fin_sent: false,
+            resp_status: 0,
             #[cfg(any(feature = "grpc", feature = "handler"))]
             trailers_pending: None,
             req_tx: Some(req_tx),
@@ -937,6 +945,7 @@ impl ProxyStream {
             resp_policy: None,
             recv_watch: None,
             send_watch: crate::l7::SendStallWatch::new(),
+            log: None,
         }
     }
 
@@ -1018,6 +1027,7 @@ impl ProxyStream {
             body_pending: None,
             need_fin: false,
             resp_fin_sent: false,
+            resp_status: 0,
             #[cfg(any(feature = "grpc", feature = "handler"))]
             trailers_pending: None,
             req_tx: None,
@@ -1032,6 +1042,7 @@ impl ProxyStream {
             resp_policy: None,
             recv_watch: None,
             send_watch: crate::l7::SendStallWatch::new(),
+            log: None,
         }
     }
 }
@@ -1462,7 +1473,10 @@ impl Http3Handler {
             let _ = self
                 .conn
                 .stream_shutdown(id, quiche::Shutdown::Write, H3_REQUEST_CANCELLED);
-            self.proxy_streams.remove(&id);
+            // 応答の見出しを送っていた本文を待たずに中継する要求は記録する（B-588）
+            if let Some(mut ps) = self.proxy_streams.remove(&id) {
+                log_streamed_request(&mut ps, self.client_ip.as_str());
+            }
             self.buffered_reqs.remove(&id);
             self.stream_bodies.remove(&id);
             self.partial_responses.remove(&id);
@@ -1596,6 +1610,11 @@ fn verify_h3_client_cert(conn: &H3Conn, auth: &crate::config::H3ClientAuth) -> R
 
 impl Drop for Http3Handler {
     fn drop(&mut self) {
+        // 接続が閉じたとき（相手の CONNECTION_CLOSE・アイドルタイムアウト・停止）に残っていた本文を待たずに中継する要求の
+        // うち、応答の見出しを送っていたものを記録する（B-588。ストリームは表に残ったまま捨てられる）
+        for ps in self.proxy_streams.values_mut() {
+            log_streamed_request(ps, self.client_ip.as_str());
+        }
         // 接続破棄時に未 close のストリームゲージを一括補正（リーク防止）
         let n = self.metric_open_streams.len();
         self.metric_open_streams.clear();
@@ -1874,6 +1893,15 @@ impl Http3Handler {
                     ps.req_declared = content_length;
                     ps.cors = params.cors.clone();
                     ps.resp_policy = params.resp_policy.clone();
+                    // B-588: アクセスログ・メトリクスの材料は、`classify` が読み終えた要求のヘッダの表をそのまま移して持つ
+                    // （確保しない。以前はここで捨てていたものを要求の終わりまで持つ）。どちらも無効なら持たない（以前と
+                    // 同じくここで捨てる）。開始の時刻は `request_start_instant` と同じく、出力先があるときだけ読む
+                    if crate::logging::access_outputs_active() {
+                        ps.log = Some(StreamedLog {
+                            headers,
+                            start: Instant::now(),
+                        });
+                    }
                     if more_frames {
                         ps.recv_watch = RecvWatch::new(self.classify_body_timeout);
                         if ps.recv_watch.is_some() {
@@ -1991,8 +2019,11 @@ impl Http3Handler {
         }
         self.ev_finished = finished;
         for stream_id in reset.drain(..) {
-            // ストリームを破棄（チャネル drop でバックエンドタスクも中断）。
-            self.proxy_streams.remove(&stream_id);
+            // ストリームを破棄（チャネル drop でバックエンドタスクも中断）。応答の見出しを送っていた本文を待たずに中継する
+            // 要求は、送ったステータスとそこまでの本文の大きさで記録する（B-588）
+            if let Some(mut ps) = self.proxy_streams.remove(&stream_id) {
+                log_streamed_request(&mut ps, self.client_ip.as_str());
+            }
             self.buffered_reqs.remove(&stream_id);
             self.stream_bodies.remove(&stream_id);
             self.metric_stream_close(stream_id);
@@ -2111,7 +2142,10 @@ impl Http3Handler {
         }
         for stream_id in done.drain(..) {
             debug!("[HTTP/3] streaming proxy stream {} done", stream_id);
-            self.proxy_streams.remove(&stream_id);
+            // 本文を待たずに中継した要求は、ここ（応答を送り終えた・断った・リセットした）で 1 回記録する（B-588）
+            if let Some(mut ps) = self.proxy_streams.remove(&stream_id) {
+                log_streamed_request(&mut ps, self.client_ip.as_str());
+            }
             self.metric_stream_close(stream_id);
         }
         self.ev_done = done;

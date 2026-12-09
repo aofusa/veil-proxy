@@ -25,6 +25,8 @@
 //!   WebSocket の上流に健全なサーバが無い 502 は、アクセスログ・メトリクスに 1 回ずつ載る。
 //! - B-586: HTTP/2 の本文が中継の途中で `max_request_body_size` を超えてメインループが返す 413 は、要求のタスクが
 //!   アクセスログ・メトリクスに 1 回記録する。
+//! - B-588: HTTP/3 の本文を待たずに中継する Proxy の要求は、メインループがストリームを表から外すときにアクセスログ・
+//!   メトリクスに 1 回記録する（以前は成功の応答も、メインループが返す 413・502 も記録しなかった）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -2382,5 +2384,398 @@ fn b586_h2_midstream_413_is_logged_once() {
         // 1 回だけ: 少し待っても 2 行目は出ない
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(lines_for().len(), 1, "tls = {tls}: {:?}", lines_for());
+    }
+}
+
+/// B-588 の試験の設定: `/s/*` は本文の上限 [`B554_LIMIT`] の `upstream` への Proxy のルート、`/down/*` は誰も待ち受けて
+/// いない `down` への Proxy のルート（つなげずに 502）。`access_log` が `Some` ならアクセスログを JSON で書く
+#[cfg(feature = "http3")]
+fn b588_config(
+    ports: Ports,
+    (cert, key): (&Path, &Path),
+    (upstream, down): (u16, u16),
+    access_log: Option<&Path>,
+) -> String {
+    let access_log = access_log.map_or(String::new(), |p| {
+        format!(
+            "[access_log]\nenabled = true\nformat = \"json\"\nfile_path = \"{}\"\nflush_interval_ms = 100\n",
+            tp(p)
+        )
+    });
+    format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+{access_log}
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{upstream}/"
+[route.security]
+max_request_body_size = {B554_LIMIT}
+
+[[route]]
+[route.conditions]
+path = "/down/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{down}/"
+"#,
+        listeners = listeners_toml(ports, cert, key),
+    )
+}
+
+/// B-588 の試験の HTTP/3 の要求 1 つ: HEADERS の後に `pieces` を 50ms ずつ空けて送り、`finish` なら本文の終わりも送ってから、
+/// 応答の (ステータス, 本文) を読む（本文の上限を超えた後の本文は送れないことがあるので、送れなくても応答を読む）
+#[cfg(feature = "http3")]
+async fn b588_h3_send(
+    send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    req: http::Request<()>,
+    pieces: &[Bytes],
+    finish: bool,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+    for (i, p) in pieces.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = s.send_data(p.clone()).await;
+    }
+    if finish {
+        s.finish().await.map_err(|e| e.to_string())?;
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+        .await
+        .map_err(|_| "no response".to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    while let Some(mut chunk) = s.recv_data().await.map_err(|e| e.to_string())? {
+        let n = chunk.remaining();
+        body.extend_from_slice(&chunk.copy_to_bytes(n));
+    }
+    Ok((resp.status().as_u16(), body))
+}
+
+/// B-588: HTTP/3 の本文を待たずに中継する Proxy の要求（Proxy-Wasm の無いルートの既定の経路）は、アクセスログと
+/// `veil_proxy_http_requests_total` に 1 回ずつ載る。上流の応答（GET・POST の 200）、上流へつなげない 502、宣言の無い本文が
+/// 中継の途中で `max_request_body_size` を超えてメインループが返す 413 のどれも、ステータスはクライアントが受けたもの。
+/// 以前はこの経路の要求を、成功の応答も含めて記録しなかった。アクセスログを無効にしてもメトリクスは数える
+#[cfg(feature = "http3")]
+#[test]
+fn b588_h3_streamed_requests_are_logged_once() {
+    for with_access_log in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let access_log = dir.path().join("access.log");
+        let ports = Ports::alloc();
+        let (up, _seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+        let down = free_port();
+        let config = b588_config(
+            ports,
+            (&cert, &key),
+            (up, down),
+            with_access_log.then_some(access_log.as_path()),
+        );
+        let veil = spawn_config(dir.path(), ports, &config);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = ports.tls;
+        let ua = [("user-agent", "b588-agent")];
+        let got = rt.block_on(async {
+            let (_endpoint, mut send) = h3_connect(port).await?;
+            let mut out: Vec<(&str, u16, String)> = Vec::new();
+            let mut push = |path, r: (u16, Vec<u8>)| {
+                out.push((path, r.0, String::from_utf8_lossy(&r.1).into_owned()));
+            };
+            // 1. GET
+            let req = h3_request(port, "GET", "/s/get", &ua);
+            push("/s/get", b588_h3_send(&mut send, req, &[], true).await?);
+            // 2. POST（本文 7 バイト）
+            let req = h3_request(port, "POST", "/s/post", &ua);
+            let body = Bytes::from_static(b"payload");
+            push(
+                "/s/post",
+                b588_h3_send(&mut send, req, &[body], true).await?,
+            );
+            // 3. 上流へつなげない
+            let req = h3_request(port, "GET", "/down/x", &ua);
+            push("/down/x", b588_h3_send(&mut send, req, &[], true).await?);
+            // 4. 長さを宣言せず、上限の 6 割ずつ 2 回（2 回目で上限を超える。本文の終わりは送らない）
+            let req = h3_request(port, "POST", "/s/over", &ua);
+            let piece = Bytes::from(vec![b'u'; B554_LIMIT * 6 / 10]);
+            push(
+                "/s/over",
+                b588_h3_send(&mut send, req, &[piece.clone(), piece], false).await?,
+            );
+            Ok::<_, String>(out)
+        });
+        let got = got.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+        let want = vec![
+            ("/s/get", 200, "ok".to_string()),
+            ("/s/post", 200, "ok".to_string()),
+            ("/down/x", 502, "Bad Gateway".to_string()),
+            ("/s/over", 413, "Payload Too Large".to_string()),
+        ];
+        assert_eq!(
+            got,
+            want,
+            "access log = {with_access_log}; log:\n{}",
+            veil.log()
+        );
+        if with_access_log {
+            let lines_for = |path: &str| -> Vec<String> {
+                let needle = format!("\"path\":\"{path}\"");
+                std::fs::read_to_string(&access_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| l.contains(&needle))
+                    .map(str::to_string)
+                    .collect()
+            };
+            // (パス, method, ステータス, 要求の本文の大きさ, 応答の本文の大きさ)。上限を超えた要求の本文の大きさは、
+            // 受け取った分（上限を超えた断片を読んだところまで。届き方で変わるので下で範囲を見る）
+            let expect = [
+                ("/s/get", "GET", 200, Some(0), 2),
+                ("/s/post", "POST", 200, Some(7), 2),
+                ("/down/x", "GET", 502, Some(0), 11),
+                ("/s/over", "POST", 413, None, 17),
+            ];
+            for (path, method, status, req_size, resp_size) in expect {
+                assert!(
+                    wait_until(Duration::from_secs(5), || lines_for(path).len() == 1),
+                    "{path}: {:?}\nlog:\n{}",
+                    lines_for(path),
+                    veil.log()
+                );
+                let line = &lines_for(path)[0];
+                for field in [
+                    format!("\"status\":{status}"),
+                    format!("\"method\":\"{method}\""),
+                    "\"user_agent\":\"b588-agent\"".to_string(),
+                    format!("\"resp_body_size\":{resp_size}"),
+                ] {
+                    assert!(line.contains(&field), "{path}: {field} not in {line}");
+                }
+                let got_req: usize = line
+                    .split("\"req_body_size\":")
+                    .nth(1)
+                    .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| panic!("{path}: no req_body_size in {line}"));
+                match req_size {
+                    Some(n) => assert_eq!(got_req, n, "{path}: {line}"),
+                    None => assert!(
+                        got_req > B554_LIMIT && got_req <= B554_LIMIT / 10 * 12,
+                        "{path}: {line}"
+                    ),
+                }
+            }
+            // 1 回だけ: 少し待っても 2 行目は出ない
+            std::thread::sleep(Duration::from_millis(300));
+            for (path, ..) in expect {
+                assert_eq!(lines_for(path).len(), 1, "{path}: {:?}", lines_for(path));
+            }
+        } else {
+            // 記録は応答の終わりを送るときに済んでいる（クライアントが終わりを受ける前）。間を空けて確かめる
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+        for (status, n) in [(200, 2), (502, 1), (413, 1)] {
+            assert_eq!(
+                requests_with_status(&metrics, status),
+                n,
+                "access log = {with_access_log}, status {status}\n{metrics}\nlog:\n{}",
+                veil.log()
+            );
+        }
+    }
+}
+
+/// B-589 の試験の上流（h2c）: 要求を受けたらすぐに 200 の見出しと本文 `hello` を送り、要求の本文の終わり（またはリセット）まで
+/// 応答を閉じずに待つ（長くても 10 秒）
+fn b589_spawn_head_first_h2c_upstream() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            loop {
+                let Ok((tcp, _)) = l.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let resp = http::Response::builder().status(200).body(()).unwrap();
+                            let Ok(mut send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(Bytes::from_static(b"hello"), false);
+                            let mut body = req.into_body();
+                            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                                while let Some(Ok(c)) = body.data().await {
+                                    let _ = body.flow_control().release_capacity(c.len());
+                                }
+                            })
+                            .await;
+                            let _ = send.send_data(Bytes::new(), true);
+                        });
+                    }
+                });
+            }
+        });
+    });
+    port
+}
+
+/// B-589: 応答の見出しを受けた後でクライアントがストリームをリセットした要求は、送ったステータスとそこまでの本文の大きさで
+/// アクセスログと `veil_proxy_http_requests_total` に 1 回ずつ載る（HTTP/1.1 と同じ）。HTTP/2（h2c・TLS）と HTTP/3 で、
+/// h2c の上流が見出しと `hello` をすぐに返し、クライアントは要求の本文を送っている途中で応答の見出しと `hello` を読んでから
+/// リセットする。以前の HTTP/2 は、本文が切れたのを見た要求のタスクが状態 0 で終わって記録しなかった（HTTP/3 は B-588 の
+/// 前は、この経路の要求を何も記録しなかった）
+#[test]
+fn b589_reset_after_head_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let up = b589_spawn_head_first_h2c_upstream();
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{al}"
+flush_interval_ms = 100
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+use_h2c = true
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        al = tp(&access_log),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut paths: Vec<String> = Vec::new();
+    for tls in [false, true] {
+        let path = format!("/r/b589-h2-tls-{tls}");
+        let port = if tls { ports.tls } else { ports.clear };
+        let r: Result<(u16, Vec<u8>), String> = rt.block_on(async {
+            let mut client = h2_connect(tls, port).await?;
+            let ua = [("user-agent".to_string(), "b589-agent".to_string())];
+            let req = h2_request(tls, port, "POST", &path, &ua);
+            let (resp, mut send) = client.send_request(req, false).map_err(|e| e.to_string())?;
+            send.send_data(Bytes::from_static(b"part"), false)
+                .map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(10), resp)
+                .await
+                .map_err(|_| "no response".to_string())?
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let mut body = resp.into_body();
+            let first = tokio::time::timeout(Duration::from_secs(10), body.data())
+                .await
+                .map_err(|_| "no body".to_string())?
+                .ok_or("no body")?
+                .map_err(|e| e.to_string())?;
+            send.send_reset(h2::Reason::CANCEL);
+            // 接続は閉じずに待つ（接続ごと閉じた場合と区別する）
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok((status, first.to_vec()))
+        });
+        let got = r.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
+        assert_eq!(got, (200, b"hello".to_vec()), "tls = {tls}");
+        paths.push(path);
+    }
+    #[cfg(feature = "http3")]
+    {
+        let path = "/r/b589-h3".to_string();
+        let r: Result<(u16, Vec<u8>), String> = rt.block_on(async {
+            let (_endpoint, mut send) = h3_connect(ports.tls).await?;
+            let req = h3_request(ports.tls, "POST", &path, &[("user-agent", "b589-agent")]);
+            let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+            s.send_data(Bytes::from_static(b"part"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+                .await
+                .map_err(|_| "no response".to_string())?
+                .map_err(|e| e.to_string())?;
+            let mut chunk = tokio::time::timeout(Duration::from_secs(10), s.recv_data())
+                .await
+                .map_err(|_| "no body".to_string())?
+                .map_err(|e| e.to_string())?
+                .ok_or("no body")?;
+            let n = chunk.remaining();
+            let first = chunk.copy_to_bytes(n).to_vec();
+            // 要求の側を RESET_STREAM で切る（h3-quinn の `stop_sending` は受信の途中で呼ぶと panic する）
+            s.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok((resp.status().as_u16(), first))
+        });
+        let got = r.unwrap_or_else(|e| panic!("h3: {e}\nlog:\n{}", veil.log()));
+        assert_eq!(got, (200, b"hello".to_vec()), "h3");
+        paths.push(path);
+    }
+    let lines_for = |path: &str| -> Vec<String> {
+        let needle = format!("\"path\":\"{path}\"");
+        std::fs::read_to_string(&access_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(&needle))
+            .map(str::to_string)
+            .collect()
+    };
+    for path in &paths {
+        assert!(
+            wait_until(Duration::from_secs(5), || lines_for(path).len() == 1),
+            "{path}: {:?}\nlog:\n{}",
+            lines_for(path),
+            veil.log()
+        );
+        let line = &lines_for(path)[0];
+        assert!(
+            line.contains("\"status\":200")
+                && line.contains("\"method\":\"POST\"")
+                && line.contains("\"user_agent\":\"b589-agent\"")
+                && line.contains("\"resp_body_size\":5")
+                && line.contains("\"req_body_size\":4"),
+            "{path}: {line}"
+        );
+    }
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(
+        requests_with_status(&metrics, 200),
+        paths.len() as u64,
+        "{metrics}"
+    );
+    // 1 回だけ: 少し待っても 2 行目は出ない
+    std::thread::sleep(Duration::from_millis(300));
+    for path in &paths {
+        assert_eq!(lines_for(path).len(), 1, "{path}: {:?}", lines_for(path));
     }
 }
