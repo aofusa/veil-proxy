@@ -169,6 +169,67 @@ pub(super) fn build_h1_request_head(
     req
 }
 
+/// 本文を待たずに中継する要求（`Decision::Stream`）のアクセスログの材料（B-588）。メインループの `ProxyStream` が持つ
+pub(super) struct StreamedLog {
+    /// `classify` が読み終えた要求のヘッダの表（移しただけで写していない）。method・`:authority`・`:path`・User-Agent を
+    /// 記録のときに読む
+    pub(super) headers: Vec<h3::Header>,
+    /// 要求の開始の時刻（見出しを分類した時点）
+    pub(super) start: Instant,
+}
+
+/// 本文を待たずに中継した要求を、ストリームを表から外すときにアクセスログとメトリクスへ 1 回記録する（B-588。以前はこの
+/// 経路の要求を、成功の応答も含めて記録しなかった）。
+///
+/// 記録するのは応答の見出しを quiche へ渡した要求だけ（応答の前にクライアントが去った・不正な要求で閉じたものは記録しない）。
+/// ステータスはクライアントへ送った見出しのもの（上流の応答、タスクが返した 502・504、stale-if-error の保存した応答、
+/// メインループが代わりに返した 413・502）。応答の大きさは quiche へ渡した本文のバイト数（見出しは数えない。見出しの後で
+/// リセットした要求はそこまで）、要求の本文の大きさはクライアントから受け取ったバイト数。材料を取り出すので 2 回は記録しない
+pub(super) fn log_streamed_request(ps: &mut ProxyStream, client_ip: &str) {
+    let Some(log) = ps.log.take() else {
+        return;
+    };
+    if ps.resp_status == 0 {
+        return;
+    }
+    // 送った量は本文のバイト数と見出し 1 つにつき 1（B-487 の見張りの値。この経路の見出しは 1 つ）。メインループが代わりに
+    // 返した応答はそこに数えないので、その本文の長さ
+    let resp_body = if ps.resp_started {
+        ps.send_watch.sent.saturating_sub(1)
+    } else {
+        simple_h3_error_body(ps.resp_status).len() as u64
+    };
+    // `classify` と同じ読み方（疑似ヘッダが無ければ GET・`/`）
+    let mut method: &[u8] = b"GET";
+    let mut path: &[u8] = b"/";
+    let mut authority: &[u8] = b"";
+    let mut user_agent: &[u8] = b"";
+    for h in &log.headers {
+        let name = h.name();
+        if name == b":method" {
+            method = h.value();
+        } else if name == b":path" {
+            path = h.value();
+        } else if name == b":authority" {
+            authority = h.value();
+        } else if name.eq_ignore_ascii_case(b"user-agent") {
+            user_agent = h.value();
+        }
+    }
+    log_access(
+        method,
+        authority,
+        path,
+        user_agent,
+        ps.req_bytes_total,
+        ps.resp_status,
+        resp_body,
+        log.start,
+        client_ip,
+        "",
+    );
+}
+
 /// 1 ストリームの駆動結果。`(did_work, done)`。`did_work` は F-151 のダーティ集合維持判定
 /// （進捗があれば呼び出し側がダーティのまま再投入する）、`done` が `true` なら呼び出し側が
 /// `proxy_streams` から除去する。
@@ -362,7 +423,9 @@ pub(super) fn drive_response_flush(
 
     // ボディ上限超過 → 413 を返して終了（応答未開始時のみ）。
     if ps.req_too_large && !ps.resp_started {
-        send_simple_h3_error(h3, conn, stream_id, 413);
+        if send_simple_h3_error(h3, conn, stream_id, 413) {
+            ps.resp_status = 413;
+        }
         ps.resp_fin_sent = true;
         return true;
     }
@@ -382,6 +445,7 @@ pub(super) fn drive_response_flush(
         match send_h3_head(h3, conn, stream_id, status, &headers) {
             HeadSend::Sent => {
                 ps.resp_started = true;
+                ps.resp_status = status;
                 ps.send_watch.sent += 1;
                 did_work = true;
             }
@@ -474,6 +538,7 @@ pub(super) fn drive_response_flush(
                 match send_h3_head_fin(h3, conn, stream_id, status, &headers, fin, own_server) {
                     HeadSend::Sent => {
                         ps.resp_started = true;
+                        ps.resp_status = status;
                         ps.send_watch.sent += 1;
                         did_work = true;
                         if fin {
@@ -534,7 +599,9 @@ pub(super) fn drive_response_flush(
             }
             TryRecv::Item(RespMsg::Error { status }) => {
                 if !ps.resp_started {
-                    send_simple_h3_error(h3, conn, stream_id, status);
+                    if send_simple_h3_error(h3, conn, stream_id, status) {
+                        ps.resp_status = status;
+                    }
                 } else {
                     // 応答途中のエラー: ストリームをリセット。
                     let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, 0x10c);
@@ -552,7 +619,9 @@ pub(super) fn drive_response_flush(
                     }
                 } else {
                     // head を一度も生成できなかった → 502。
-                    send_simple_h3_error(h3, conn, stream_id, 502);
+                    if send_simple_h3_error(h3, conn, stream_id, 502) {
+                        ps.resp_status = 502;
+                    }
                     ps.resp_fin_sent = true;
                 }
                 return true;
@@ -706,21 +775,27 @@ pub(super) fn try_send_h3_fin(h3: &mut h3::Connection, conn: &mut H3Conn, stream
     }
 }
 
-/// 簡易エラーレスポンス（head + 小ボディ + fin）を送る。
+/// [`send_simple_h3_error`] の本文
+fn simple_h3_error_body(status: u16) -> &'static [u8] {
+    match status {
+        413 => b"Payload Too Large",
+        502 => b"Bad Gateway",
+        504 => b"Gateway Timeout",
+        _ => b"Error",
+    }
+}
+
+/// 簡易エラーレスポンス（head + 小ボディ + fin）を送る。見出しを quiche へ渡せたら `true`（呼び出し側がステータスを
+/// 記録に使う。B-588）
 pub(super) fn send_simple_h3_error(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
     stream_id: u64,
     status: u16,
-) {
+) -> bool {
     let mut status_buf = itoa::Buffer::new();
     let status_str = status_buf.format(status);
-    let body: &[u8] = match status {
-        413 => b"Payload Too Large",
-        502 => b"Bad Gateway",
-        504 => b"Gateway Timeout",
-        _ => b"Error",
-    };
+    let body = simple_h3_error_body(status);
     let mut len_buf = itoa::Buffer::new();
     let mut h3_headers = vec![
         h3::Header::new(b":status", status_str.as_bytes()),
@@ -734,7 +809,11 @@ pub(super) fn send_simple_h3_error(
     match h3.send_response(conn, stream_id, &h3_headers, false) {
         Ok(()) => {
             let _ = h3.send_body(conn, stream_id, body, true);
+            true
         }
-        Err(e) => debug!("[HTTP/3] streaming error response send failed: {}", e),
+        Err(e) => {
+            debug!("[HTTP/3] streaming error response send failed: {}", e);
+            false
+        }
     }
 }

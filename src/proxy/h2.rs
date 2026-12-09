@@ -5058,9 +5058,12 @@ pub(super) async fn h2_relay_h2_streaming(
     };
 
     let resp_rx = &stream.resp_rx;
+    // 応答の見出しのステータスと、メインループへ渡した本文のバイト数（0 = 見出しをまだ送っていない）。下の `select` の
+    // 本文が切れた枝も読むので、`download` の局所変数ではなくここに置く（B-589。見出しを送った後にクライアントが
+    // ストリームをリセットすると、以前は状態 0 で返して記録しなかった）
+    let status = std::cell::Cell::new(0u16);
+    let sent = std::cell::Cell::new(0u64);
     let download = async {
-        let mut status = 0u16;
-        let mut sent = 0u64;
         // 圧縮のために溜めている応答（head を送る前。`status` は 0 のまま）
         let mut pending: Option<(u16, Vec<(Bytes, Bytes)>, AcceptedEncoding, BytesMut)> = None;
         loop {
@@ -5068,11 +5071,11 @@ pub(super) async fn h2_relay_h2_streaming(
                 Ok(m) => m,
                 Err(_) => {
                     warn!("[HTTP/2] h2c upstream response timeout");
-                    if status == 0 {
+                    if status.get() == 0 {
                         return h2_emit_error(resp_tx, notify, 504, b"Gateway Timeout").await;
                     }
                     let _ = h2_send(resp_tx, notify, H2RespMsg::Reset(0x2)).await;
-                    return (status, sent);
+                    return (status.get(), sent.get());
                 }
             };
             match msg {
@@ -5081,11 +5084,11 @@ pub(super) async fn h2_relay_h2_streaming(
                         let body = Bytes::from(compress_body_h2(&body, enc, compression));
                         return h2_emit_full(resp_tx, notify, s, headers, body).await;
                     }
-                    if status == 0 {
+                    if status.get() == 0 {
                         return h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
                     }
                     // 送信端の drop でメインループが END_STREAM を送る。
-                    return (status, sent);
+                    return (status.get(), sent.get());
                 }
                 Some(UpResp::Head {
                     status: s,
@@ -5136,7 +5139,6 @@ pub(super) async fn h2_relay_h2_streaming(
                         pending = Some((s, headers, enc, BytesMut::new()));
                         continue;
                     }
-                    status = s;
                     // 上流が HEADERS で終わった（gRPC の trailers-only 応答など）なら、下流にも
                     // END_STREAM 付きの HEADERS 1 枚で返す（空 DATA で閉じ直さない）。
                     let end_stream = resp_rx.is_finished();
@@ -5145,8 +5147,13 @@ pub(super) async fn h2_relay_h2_streaming(
                         headers,
                         end_stream,
                     };
-                    if h2_send(resp_tx, notify, head).await.is_err() || end_stream {
-                        return (status, sent);
+                    // 見出しを渡せなかった（メインループがストリームを閉じた）ときも、以前どおりそのステータスを返す
+                    if h2_send(resp_tx, notify, head).await.is_err() {
+                        return (s, sent.get());
+                    }
+                    status.set(s);
+                    if end_stream {
+                        return (s, sent.get());
                     }
                 }
                 Some(UpResp::Data(b)) => {
@@ -5158,12 +5165,12 @@ pub(super) async fn h2_relay_h2_streaming(
                         buf.extend_from_slice(&b);
                         continue;
                     }
-                    if status == 0 {
+                    if status.get() == 0 {
                         return h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
                     }
-                    sent += b.len() as u64;
+                    sent.set(sent.get() + b.len() as u64);
                     if h2_send(resp_tx, notify, H2RespMsg::Body(b)).await.is_err() {
-                        return (status, sent);
+                        return (status.get(), sent.get());
                     }
                 }
                 Some(UpResp::Trailers(trailers)) => {
@@ -5192,12 +5199,12 @@ pub(super) async fn h2_relay_h2_streaming(
                     drop(trailers);
                 }
                 Some(UpResp::Reset { .. }) => {
-                    if status == 0 {
+                    if status.get() == 0 {
                         return h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
                     }
                     // 応答途中の上流エラー: 切り詰めた本文を正常終了に見せない。
                     let _ = h2_send(resp_tx, notify, H2RespMsg::Reset(0x2)).await;
-                    return (status, sent);
+                    return (status.get(), sent.get());
                 }
             }
         }
@@ -5207,12 +5214,13 @@ pub(super) async fn h2_relay_h2_streaming(
     let mut download = std::pin::pin!(futures::FutureExt::fuse(download));
     loop {
         futures::select_biased! {
-            (status, sent) = download => return H2Relay::Done((status, sent, req_size.get())),
+            (s, sz) = download => return H2Relay::Done((s, sz, req_size.get())),
             held = upload => {
                 if let Some(tx) = held {
-                    // 送信端と上流のストリームを同時に捨てる（アクターは応答の受け手が無いのを見て CANCEL を送る）
+                    // 送信端と上流のストリームを同時に捨てる（アクターは応答の受け手が無いのを見て CANCEL を送る）。
+                    // 応答の見出しを送っていれば、そのステータスとそこまでの本文で記録する（B-589。見出しの前なら 0 のまま）
                     drop(tx);
-                    return H2Relay::Done((0, 0, req_size.get()));
+                    return H2Relay::Done((status.get(), sent.get(), req_size.get()));
                 }
             }
         }

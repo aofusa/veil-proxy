@@ -506,6 +506,10 @@ impl H3BufferedTask {
     }
 
     /// ハンドラのストリーミング応答を送り、送信端を閉じる（F-197）。戻り値は本文のバイト数。
+    ///
+    /// `Err` は見出しを渡せなかった（クライアントが応答の前に去った）ときだけ。見出しの後でストリームが閉じたら
+    /// （クライアントのリセット）そこで終えて、そこまでに渡した本文のバイト数を返す（呼び出し側は送ったステータスで
+    /// 記録する。B-589。以前は `?` で返して記録しなかった）
     #[cfg(feature = "handler")]
     async fn send_api_stream(
         &mut self,
@@ -542,17 +546,19 @@ impl H3BufferedTask {
                         &mut carry,
                     );
                     sent += b.len();
-                    self.send_msg(RespMsg::Body(b)).await?;
+                    if self.send_msg(RespMsg::Body(b)).await.is_err() {
+                        break;
+                    }
                 }
                 BodyChunk::Trailers(mut t) => {
                     crate::api::dispatch::lowercase_names(&mut t);
-                    self.send_msg(RespMsg::Trailers(t)).await?;
+                    let _ = self.send_msg(RespMsg::Trailers(t)).await;
                     break;
                 }
                 BodyChunk::Abort(reason) => {
                     ftlog::debug!("[api] streaming response aborted: {}", reason);
                     // head 送出後のエラーはストリームのリセット
-                    self.send_msg(RespMsg::Error { status: 500 }).await?;
+                    let _ = self.send_msg(RespMsg::Error { status: 500 }).await;
                     break;
                 }
             }
@@ -2511,6 +2517,66 @@ mod tests {
         assert_eq!(&lens[0].1[..], b"8");
         assert_eq!(h.iter().filter(|(n, _)| &n[..] == b"host").count(), 1);
         assert_eq!(b, new_body);
+    }
+
+    // B-589: ハンドラのストリーミング応答の見出しの後でクライアントがストリームを閉じても、送った本文のバイト数を返す
+    // （呼び出し側が記録する）。見出しの前に閉じていたら `Err`（記録しない）
+    #[test]
+    fn api_stream_closed_after_head_returns_sent_bytes() {
+        use crate::api::stream::{BodyChunk, BodyStream};
+        use crate::http3_stream::{RespMsg, TryRecv};
+        use std::future::Future;
+        use std::task::{Context, Poll};
+        let task = |tx| H3BufferedTask {
+            stream_id: 0,
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            client_ip: crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
+            resp_tx: Some(tx),
+            notify: crate::http3_stream::ConnWaker::new(
+                std::rc::Rc::new(quiche::ConnectionId::from_ref(&[9]).into_owned()),
+                std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
+                crate::http3_stream::H3Notify::new(),
+            ),
+            cors: None,
+            head_req: false,
+            removes_server: false,
+            #[cfg(feature = "wasm")]
+            req_trailers: Vec::new(),
+            #[cfg(feature = "wasm")]
+            sent_status: std::cell::Cell::new(0),
+            routed: None,
+        };
+        let body = || -> BodyStream {
+            Box::pin(futures::stream::iter(vec![
+                BodyChunk::Data(Bytes::from_static(b"abc")),
+                BodyChunk::Data(Bytes::from_static(b"defg")),
+            ]))
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // 容量 1: 見出しで埋まり、本文の送信は待つ。見出しを受け取ってから受信端を捨てる（クライアントのリセット）
+        let (tx, rx) = crate::http3_stream::channel::<RespMsg>(1);
+        let mut t = task(tx);
+        let mut fut = std::pin::pin!(t.send_api_stream(200, &[], body()));
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            rx.try_recv(),
+            TryRecv::Item(RespMsg::Head { status: 200, .. })
+        ));
+        drop(rx);
+        match fut.as_mut().poll(&mut cx) {
+            // 渡せなかった断片（`abc` と `defg` を 1 つにまとめたもの）も数える（HTTP/2 と同じ）
+            Poll::Ready(Ok(sent)) => assert_eq!(sent, 7),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 見出しの前に閉じていたら `Err`
+        let (tx, rx) = crate::http3_stream::channel::<RespMsg>(1);
+        drop(rx);
+        let mut t = task(tx);
+        let mut fut = std::pin::pin!(t.send_api_stream(200, &[], body()));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     }
 }
 
