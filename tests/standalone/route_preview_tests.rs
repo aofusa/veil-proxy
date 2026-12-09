@@ -2483,6 +2483,117 @@ body = "smuggled-answer"
     assert_eq!(seen.lock().unwrap().len(), upstream_before);
 }
 
+/// B-601: 断った要求の送られてくる本文を読み捨てている間（閉じる前の読み捨て）も、同じワーカーのほかの接続の要求に答える。
+/// ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、以前の読み捨ては、veil の復号より速く送り続ける
+/// 相手 1 つでワーカーを読み捨ての上限（2 秒）まで止めた。`threads = 1` で、接続 A は veil 全体の本文の上限を超える
+/// `Content-Length` で 413 を受け、小さな TLS のレコード（平文 27 バイト）で用意しておいた本文の暗号文を書き続ける
+/// （送り手は書くだけ。veil は 1 レコードごとに復号する）。読み捨ての途中で接続 B（TLS）の要求が速く答えられ、A は
+/// 読み捨ての上限の後に閉じられること
+#[test]
+fn b601_h1_lingering_drain_lets_the_worker_serve_other_connections() {
+    use std::io::{Read, Write};
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    // B の要求が、何もしていないワーカーで答えられる時間（比べるため）
+    let t0 = Instant::now();
+    let (_, r) = tls_alpn_get(ports.tls, &[b"http/1.1"], "/r/idle").unwrap();
+    assert_eq!(r.map(|r| r.status), Some(200), "{}", veil.log());
+    let idle = t0.elapsed();
+
+    // A: ハンドシェイクを済ませ、見出しと本文の暗号文を送る前に作っておく
+    let mut cfg = tls_client_config(b"http/1.1");
+    cfg.max_fragment_size = Some(32);
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut a = rustls::StreamOwned::new(conn, sock);
+    while a.conn.is_handshaking() {
+        a.conn.complete_io(&mut a.sock).unwrap();
+    }
+    a.conn.set_buffer_limit(None);
+    let mut head_tls = Vec::new();
+    a.conn
+        .writer()
+        .write_all(b"POST /r/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1073741824\r\n\r\n")
+        .unwrap();
+    while a.conn.wants_write() {
+        a.conn.write_tls(&mut head_tls).unwrap();
+    }
+    let chunk = vec![b'p'; 1 << 20];
+    let mut body_tls = Vec::new();
+    for _ in 0..24 {
+        a.conn.writer().write_all(&chunk).unwrap();
+        while a.conn.wants_write() {
+            a.conn.write_tls(&mut body_tls).unwrap();
+        }
+    }
+    // 見出しを送り、413 を読む（veil は読み捨てを始めた）
+    a.sock.write_all(&head_tls).unwrap();
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = a.read(&mut tmp).unwrap();
+        assert!(n > 0, "{got:?}\n{}", veil.log());
+        got.extend_from_slice(&tmp[..n]);
+    }
+    assert!(got.starts_with(b"HTTP/1.1 413"), "{got:?}");
+    let draining = Instant::now();
+    // 送り手: 用意した暗号文を書くだけ（veil が閉じたら書けなくなって終わる）
+    let mut out = a.sock.try_clone().unwrap();
+    let sender = std::thread::spawn(move || {
+        let _ = out.write_all(&body_tls);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // B: 同じワーカー（threads = 1）へ別の接続で要求する
+    let t0 = Instant::now();
+    let (_, r) = tls_alpn_get(ports.tls, &[b"http/1.1"], "/r/b").unwrap();
+    let busy = t0.elapsed();
+    // A は読み捨ての上限（全体 2 秒）の後に閉じられる（EOF か RST。読み取りの期限切れは閉じられていない）
+    let closed = loop {
+        match a.sock.read(&mut tmp) {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(e) => {
+                break !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            }
+        }
+    };
+    let closed_after = draining.elapsed();
+    sender.join().unwrap();
+    eprintln!("idle {idle:?}, during the drain {busy:?}, A closed after {closed_after:?}");
+    assert_eq!(r.map(|r| r.status), Some(200), "{}", veil.log());
+    assert!(
+        busy < Duration::from_millis(700),
+        "the request waited {busy:?} for the drain (idle {idle:?})\n{}",
+        veil.log()
+    );
+    assert!(
+        closed && closed_after < Duration::from_secs(5),
+        "A was not closed by the drain bound: {closed_after:?}"
+    );
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS
