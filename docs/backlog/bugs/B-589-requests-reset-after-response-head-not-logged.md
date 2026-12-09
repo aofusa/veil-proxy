@@ -87,6 +87,7 @@ HTTP/3 の部分はこのチケットの修正に依らない（B-588 のメイ�
   揃えるかは決めていない。
 - 応答の本文の大きさは、HTTP/2 はチャネルへ渡した（渡そうとした）量、HTTP/3 は quiche へ渡した量で、クライアントが受け取った量では
   ない。HTTP/1.1 は見出しを書けた応答では上流の見出しの長さも含む（`compress.rs:356`。以前から）。
+- どちらも [B-606](B-606-requests-ending-before-response-head-recorded-inconsistently.md) で方針を決める。
 
 ## 関連
 
