@@ -171,20 +171,40 @@ pub(super) fn build_h1_request_head(
 
 /// 本文を待たずに中継する要求（`Decision::Stream`）のアクセスログの材料（B-588）。メインループの `ProxyStream` が持つ
 pub(super) struct StreamedLog {
-    /// `classify` が読み終えた要求のヘッダの表（移しただけで写していない）。method・`:authority`・`:path`・User-Agent を
-    /// 記録のときに読む
+    /// `classify` が読み終えた要求のヘッダの表のうち、記録のときに読む `:method`・`:path`・`:authority`・User-Agent だけ
+    /// （移しただけで写していない）
     pub(super) headers: Vec<h3::Header>,
     /// 要求の開始の時刻（見出しを分類した時点）
     pub(super) start: Instant,
 }
 
+impl StreamedLog {
+    /// `classify` が読み終えた要求のヘッダの表から、記録が読む 4 つだけを残して持つ（B-619。`retain` は確保しない。
+    /// ほかのヘッダはここで解放する。以前は表を丸ごとストリームの終わりまで持ち、大きなヘッダの長いストリームでは
+    /// 読まないヘッダを 1 ストリームあたり最大約 8 KB 持ち続けた）。開始の時刻もここで読む
+    pub(super) fn new(mut headers: Vec<h3::Header>) -> Self {
+        headers.retain(|h| {
+            let name = h.name();
+            name == b":method"
+                || name == b":path"
+                || name == b":authority"
+                || name.eq_ignore_ascii_case(b"user-agent")
+        });
+        Self {
+            headers,
+            start: Instant::now(),
+        }
+    }
+}
+
 /// 本文を待たずに中継した要求を、ストリームを表から外すときにアクセスログとメトリクスへ 1 回記録する（B-588。以前はこの
 /// 経路の要求を、成功の応答も含めて記録しなかった）。
 ///
-/// 記録するのは応答の見出しを quiche へ渡した要求だけ（応答の前にクライアントが去った・不正な要求で閉じたものは記録しない）。
-/// ステータスはクライアントへ送った見出しのもの（上流の応答、タスクが返した 502・504、stale-if-error の保存した応答、
-/// メインループが代わりに返した 413・502）。応答の大きさは quiche へ渡した本文のバイト数（見出しは数えない。見出しの後で
-/// リセットした要求はそこまで）、要求の本文の大きさはクライアントから受け取ったバイト数。材料を取り出すので 2 回は記録しない
+/// 記録するのは応答の見出しを quiche へ渡した要求だけ（応答の前にクライアントが去った・不正な要求で閉じたもの、決まった
+/// 応答の見出しを送れないまま終わったものは記録しない）。ステータスはクライアントへ送った見出しのもの（上流の応答、
+/// タスクが返した 502・504、stale-if-error の保存した応答、メインループが代わりに返した 413・502）。応答の大きさは quiche へ
+/// 渡した本文のバイト数（見出しは数えない。見出しの後でリセットした要求はそこまで）、要求の本文の大きさはクライアントから
+/// 受け取ったバイト数。材料を取り出すので 2 回は記録しない
 pub(super) fn log_streamed_request(ps: &mut ProxyStream, client_ip: &str) {
     let Some(log) = ps.log.take() else {
         return;
@@ -193,12 +213,8 @@ pub(super) fn log_streamed_request(ps: &mut ProxyStream, client_ip: &str) {
         return;
     }
     // 送った量は本文のバイト数と見出し 1 つにつき 1（B-487 の見張りの値。この経路の見出しは 1 つ）。メインループが代わりに
-    // 返した応答はそこに数えないので、その本文の長さ
-    let resp_body = if ps.resp_started {
-        ps.send_watch.sent.saturating_sub(1)
-    } else {
-        simple_h3_error_body(ps.resp_status).len() as u64
-    };
+    // 返した決まった応答も同じ送り方で数える（B-617）
+    let resp_body = ps.send_watch.sent.saturating_sub(1);
     // `classify` と同じ読み方（疑似ヘッダが無ければ GET・`/`）
     let mut method: &[u8] = b"GET";
     let mut path: &[u8] = b"/";
@@ -407,6 +423,10 @@ pub(super) fn abandon_request_body(conn: &mut H3Conn, stream_id: u64, ps: &mut P
 /// F-151: 戻り値は「1 件でも進捗があったか」（ヘッダ/ボディ/fin を実際に送出できた、または
 /// エラー応答で完了させた）。`Blocked`（quiche 側フロー制御で 0 バイトも送れなかった）は
 /// 進捗なしとして扱い、ビジーループ再投入を避ける。
+///
+/// 応答（上流の応答も、メインループが代わりに返す決まった応答も）は、quiche が StreamBlocked で断ったら送り直しの状態
+/// （`head_pending`・`body_pending`）に載せて 1・2 段が送り直し、それ以外の誤りは送信側をリセットして終える。FIN も
+/// リセットも送らずに `resp_fin_sent` を立てない（B-617）
 pub(super) fn drive_response_flush(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
@@ -421,13 +441,12 @@ pub(super) fn drive_response_flush(
 
     let mut did_work = false;
 
-    // ボディ上限超過 → 413 を返して終了（応答未開始時のみ）。
+    // ボディ上限超過 → 413 を返して終了（応答未開始時のみ）。決まった応答を送り直しの状態に載せ、下の 1・2 段が送る
+    // （B-617。以前は撃ちっ放しで、StreamBlocked のとき応答も FIN もリセットも送らずに終えた）。載せたら印を下ろす
+    // （送り直しを待つ間にここへ戻って載せ直さない。送り直しを待っていた上流の応答の見出しは、以前と同じく 413 に替わる）
     if ps.req_too_large && !ps.resp_started {
-        if send_simple_h3_error(h3, conn, stream_id, 413) {
-            ps.resp_status = 413;
-        }
-        ps.resp_fin_sent = true;
-        return true;
+        ps.req_too_large = false;
+        park_simple_h3_error(ps, 413);
     }
 
     // 0. 保留中の fin を再送。
@@ -440,57 +459,9 @@ pub(super) fn drive_response_flush(
         return did_work;
     }
 
-    // 1. StreamBlocked で保留した head を再送。
-    if let Some((status, headers)) = ps.head_pending.take() {
-        match send_h3_head(h3, conn, stream_id, status, &headers) {
-            HeadSend::Sent => {
-                ps.resp_started = true;
-                ps.resp_status = status;
-                ps.send_watch.sent += 1;
-                did_work = true;
-            }
-            HeadSend::Blocked => {
-                ps.head_pending = Some((status, headers));
-                return did_work;
-            }
-            HeadSend::Error => {
-                ps.resp_fin_sent = true;
-                return true;
-            }
-        }
-    }
-
-    // 2. 部分送信のボディ断片を flush。
-    if let Some((buf, off, fin)) = ps.body_pending.take() {
-        match send_h3_body(h3, conn, stream_id, &buf, off, fin) {
-            BodySend::Done => {
-                // B-487: 送った量（送れない状態の見張りが進みを見る）
-                ps.send_watch.sent += (buf.len() - off) as u64;
-                did_work = true;
-                if fin {
-                    ps.resp_fin_sent = true;
-                    return true;
-                }
-            }
-            BodySend::Partial(new_off) => {
-                // 一部だけ送れた = ストリームの送れる量（フロー制御・輻輳ウィンドウ）を使い切った。続きは
-                // ACK・MAX_DATA の受信（受信でダーティになる）かタイマーでしか送れないので、これだけでは
-                // 再投入しない。以前は進捗ありとして再投入し、送れない周回を sleep 0 で回し続けた
-                // （FreeBSD の h3_file 54KB で空の kevent が 80 回/要求。v0.8.0）。送った分のパケットは
-                // この周回の送出で出る（send_targets は did_work に関わらず全部を回る）。
-                ps.send_watch.sent += (new_off - off) as u64;
-                ps.body_pending = Some((buf, new_off, fin));
-                return did_work;
-            }
-            BodySend::Blocked => {
-                ps.body_pending = Some((buf, off, fin));
-                return did_work;
-            }
-            BodySend::Error => {
-                ps.resp_fin_sent = true;
-                return true;
-            }
-        }
+    // 1・2. StreamBlocked で保留した head と、部分送信のボディ断片を送る。
+    if let Some(r) = flush_pending(h3, conn, stream_id, ps, &mut did_work) {
+        return r;
     }
 
     // 2b. StreamBlocked で保留した trailers を再送（gRPC。B-97）。
@@ -547,13 +518,16 @@ pub(super) fn drive_response_flush(
                         }
                     }
                     HeadSend::Blocked => {
-                        ps.head_pending = Some((status, headers));
+                        // 送り直しも同じ fin・`server` の扱いで送る（B-618）
+                        ps.head_pending = Some(HeadPending {
+                            status,
+                            headers,
+                            fin,
+                            own_server,
+                        });
                         return did_work;
                     }
-                    HeadSend::Error => {
-                        ps.resp_fin_sent = true;
-                        return true;
-                    }
+                    HeadSend::Error => return end_stream_on_send_error(conn, stream_id, ps),
                 }
             }
             TryRecv::Item(RespMsg::Body(b)) => {
@@ -578,10 +552,7 @@ pub(super) fn drive_response_flush(
                         ps.body_pending = Some((b, 0, fin));
                         return did_work;
                     }
-                    BodySend::Error => {
-                        ps.resp_fin_sent = true;
-                        return true;
-                    }
+                    BodySend::Error => return end_stream_on_send_error(conn, stream_id, ps),
                 }
             }
             #[cfg(any(feature = "grpc", feature = "handler"))]
@@ -599,36 +570,134 @@ pub(super) fn drive_response_flush(
             }
             TryRecv::Item(RespMsg::Error { status }) => {
                 if !ps.resp_started {
-                    if send_simple_h3_error(h3, conn, stream_id, status) {
-                        ps.resp_status = status;
-                    }
-                } else {
-                    // 応答途中のエラー: ストリームをリセット。
-                    let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, 0x10c);
+                    // 見出しの前のエラー: そのステータスの決まった応答（送れない分は送り直しの状態で待つ。B-617）
+                    return respond_simple_h3_error(h3, conn, stream_id, ps, status, did_work);
                 }
+                // 応答途中のエラー: ストリームをリセット。
+                let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, 0x10c);
                 ps.resp_fin_sent = true;
                 return true;
             }
             TryRecv::Closed => {
+                if !ps.resp_started {
+                    // head を一度も生成できなかった → 502（送れない分は送り直しの状態で待つ。B-617）
+                    return respond_simple_h3_error(h3, conn, stream_id, ps, 502, did_work);
+                }
                 // バックエンド完了 → fin 送出。
-                if ps.resp_started {
-                    if try_send_h3_fin(h3, conn, stream_id) {
-                        ps.resp_fin_sent = true;
-                    } else {
-                        ps.need_fin = true;
-                    }
-                } else {
-                    // head を一度も生成できなかった → 502。
-                    if send_simple_h3_error(h3, conn, stream_id, 502) {
-                        ps.resp_status = 502;
-                    }
+                if try_send_h3_fin(h3, conn, stream_id) {
                     ps.resp_fin_sent = true;
+                } else {
+                    ps.need_fin = true;
                 }
                 return true;
             }
             TryRecv::Empty => return did_work,
         }
     }
+}
+
+/// `drive_response_flush` の 1・2 段: StreamBlocked で保留した見出しと、部分送信のボディ断片を送る。呼び出し側が
+/// そのまま返す値なら `Some`（送れないまま待つ・応答を終えた・誤りで終えた）、どちらも残っていなければ `None`
+/// （続きをチャネルから読む）
+fn flush_pending(
+    h3: &mut h3::Connection,
+    conn: &mut H3Conn,
+    stream_id: u64,
+    ps: &mut ProxyStream,
+    did_work: &mut bool,
+) -> Option<bool> {
+    // 1. StreamBlocked で保留した head を再送。最初に送ろうとしたときの fin・自分の `server` の扱いのまま送る（B-618。
+    // 以前は fin を落とし、ルートが消す設定でも veil の `server` を付けた）
+    if let Some(hp) = ps.head_pending.take() {
+        match send_h3_head_fin(
+            h3,
+            conn,
+            stream_id,
+            hp.status,
+            &hp.headers,
+            hp.fin,
+            hp.own_server,
+        ) {
+            HeadSend::Sent => {
+                ps.resp_started = true;
+                ps.resp_status = hp.status;
+                ps.send_watch.sent += 1;
+                *did_work = true;
+                if hp.fin {
+                    ps.resp_fin_sent = true;
+                    return Some(true);
+                }
+            }
+            HeadSend::Blocked => {
+                ps.head_pending = Some(hp);
+                return Some(*did_work);
+            }
+            HeadSend::Error => return Some(end_stream_on_send_error(conn, stream_id, ps)),
+        }
+    }
+
+    // 2. 部分送信のボディ断片を flush。
+    if let Some((buf, off, fin)) = ps.body_pending.take() {
+        match send_h3_body(h3, conn, stream_id, &buf, off, fin) {
+            BodySend::Done => {
+                // B-487: 送った量（送れない状態の見張りが進みを見る）
+                ps.send_watch.sent += (buf.len() - off) as u64;
+                *did_work = true;
+                if fin {
+                    ps.resp_fin_sent = true;
+                    return Some(true);
+                }
+            }
+            BodySend::Partial(new_off) => {
+                // 一部だけ送れた = ストリームの送れる量（フロー制御・輻輳ウィンドウ）を使い切った。続きは
+                // ACK・MAX_DATA の受信（受信でダーティになる）かタイマーでしか送れないので、これだけでは
+                // 再投入しない。以前は進捗ありとして再投入し、送れない周回を sleep 0 で回し続けた
+                // （FreeBSD の h3_file 54KB で空の kevent が 80 回/要求。v0.8.0）。送った分のパケットは
+                // この周回の送出で出る（send_targets は did_work に関わらず全部を回る）。
+                ps.send_watch.sent += (new_off - off) as u64;
+                ps.body_pending = Some((buf, new_off, fin));
+                return Some(*did_work);
+            }
+            BodySend::Blocked => {
+                ps.body_pending = Some((buf, off, fin));
+                return Some(*did_work);
+            }
+            BodySend::Error => return Some(end_stream_on_send_error(conn, stream_id, ps)),
+        }
+    }
+    None
+}
+
+/// quiche が StreamBlocked 以外の誤りで応答の見出し・本文を断った: これ以上は送れないので、送信側をリセットして終える
+/// （以前は印だけを立て、クライアントは FIN もリセットも受けずに自分の期限まで待つことがあった。B-617）。`true` を返す
+fn end_stream_on_send_error(conn: &mut H3Conn, stream_id: u64, ps: &mut ProxyStream) -> bool {
+    reset_after_send_error(conn, stream_id);
+    ps.resp_fin_sent = true;
+    true
+}
+
+/// 送れない誤りで終えるストリームの送信側をリセットする。相手の STOP_SENDING で止まったストリーム（この誤りの普通の
+/// 原因）は、quiche が受けたときに相手の誤りの値で RESET_STREAM を積んでいるので上書きしない（RFC 9000 §3.5 は値を
+/// 写すことを勧める）。片付け済みのストリームは `stream_shutdown` が何もしない（B-617）
+fn reset_after_send_error(conn: &mut H3Conn, stream_id: u64) {
+    if matches!(
+        conn.stream_capacity(stream_id),
+        Err(quiche::Error::StreamStopped(_))
+    ) {
+        return;
+    }
+    let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, H3_INTERNAL_ERROR);
+}
+
+/// StreamBlocked で送れなかった応答の見出し（`drive_response_flush` の 1 段が送り直す）。最初に送ろうとしたときの
+/// `fin`（本文の無い応答は HEADERS で閉じる）と `own_server`（ルートが `Server` を消す・溜める経路のタスクが消した
+/// ときは偽）も持ち、送り直しも同じ形で送る（B-618。以前は状態と見出しだけを持ち、送り直しは fin を落とし、veil の
+/// `server` を付けた）
+pub(super) struct HeadPending {
+    pub(super) status: u16,
+    pub(super) headers: crate::http3_stream::RespHeaders,
+    pub(super) fin: bool,
+    pub(super) own_server: bool,
 }
 
 /// head 送出の結果。
@@ -644,17 +713,6 @@ pub(super) enum BodySend {
     Partial(usize),
     Blocked,
     Error,
-}
-
-/// レスポンス head（`:status` + ヘッダ）を `send_response(fin=false)` で送る。
-pub(super) fn send_h3_head(
-    h3: &mut h3::Connection,
-    conn: &mut H3Conn,
-    stream_id: u64,
-    status: u16,
-    headers: &[(Bytes, Bytes)],
-) -> HeadSend {
-    send_h3_head_fin(h3, conn, stream_id, status, headers, false, true)
 }
 
 /// レスポンス head を送る。`fin` なら HEADERS でストリームを閉じる（本文の無い応答）。
@@ -770,50 +828,60 @@ pub(super) fn try_send_h3_fin(h3: &mut h3::Connection, conn: &mut H3Conn, stream
         Err(h3::Error::Done) => false,
         Err(e) => {
             debug!("[HTTP/3] streaming fin send error: {}", e);
+            // FIN を送れないので送信側をリセットして終える（B-617）
+            reset_after_send_error(conn, stream_id);
             true // これ以上どうにもならないため完了扱い。
         }
     }
 }
 
-/// [`send_simple_h3_error`] の本文
-fn simple_h3_error_body(status: u16) -> &'static [u8] {
+/// メインループが代わりに返す決まった応答の (本文, `content-length` の値)
+pub(super) fn simple_h3_error_body(status: u16) -> (&'static [u8], &'static [u8]) {
     match status {
-        413 => b"Payload Too Large",
-        502 => b"Bad Gateway",
-        504 => b"Gateway Timeout",
-        _ => b"Error",
+        413 => (b"Payload Too Large", b"17"),
+        502 => (b"Bad Gateway", b"11"),
+        504 => (b"Gateway Timeout", b"15"),
+        _ => (b"Error", b"5"),
     }
 }
 
-/// 簡易エラーレスポンス（head + 小ボディ + fin）を送る。見出しを quiche へ渡せたら `true`（呼び出し側がステータスを
-/// 記録に使う。B-588）
-pub(super) fn send_simple_h3_error(
+/// メインループが代わりに返す決まった応答（本文の上限の 413、タスクの失敗・応えずに終わったタスクの 502、上流の期限の
+/// 504）を送り直しの状態に載せる。見出しは `content-type`・`content-length`（`:status` と自分の `server` は
+/// `send_h3_head_fin` が足す）、本文は静的な文で fin 付き。`drive_response_flush` の 1・2 段が上流の応答と同じく送り、
+/// 送れないままの期限（B-487）が待つ時間の上限を決める（B-617。以前は撃ちっ放しで、StreamBlocked のとき応答も FIN も
+/// リセットも送らずにストリームを終え、本文を送り切れないときは FIN を送らなかった）。本文は確保しない（見出しの表の
+/// 2 項目だけ、断る経路でだけ確保する）
+fn park_simple_h3_error(ps: &mut ProxyStream, status: u16) {
+    let (body, len) = simple_h3_error_body(status);
+    ps.head_pending = Some(HeadPending {
+        status,
+        headers: vec![
+            (
+                Bytes::from_static(b"content-type"),
+                Bytes::from_static(b"text/plain"),
+            ),
+            (
+                Bytes::from_static(b"content-length"),
+                Bytes::from_static(len),
+            ),
+        ],
+        fin: false,
+        own_server: true,
+    });
+    ps.body_pending = Some((Bytes::from_static(body), 0, true));
+}
+
+/// 応答の見出しの前に終わった要求へ、決まった応答（`status`）を返す（送り直しの状態に載せて 1・2 段で送る。B-617）。
+/// 戻り値は `drive_response_flush` の値（送れずに待つなら `did_work` のまま）
+fn respond_simple_h3_error(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
     stream_id: u64,
+    ps: &mut ProxyStream,
     status: u16,
+    mut did_work: bool,
 ) -> bool {
-    let mut status_buf = itoa::Buffer::new();
-    let status_str = status_buf.format(status);
-    let body = simple_h3_error_body(status);
-    let mut len_buf = itoa::Buffer::new();
-    let mut h3_headers = vec![
-        h3::Header::new(b":status", status_str.as_bytes()),
-        h3::Header::new(b"content-type", b"text/plain"),
-        h3::Header::new(b"content-length", len_buf.format(body.len()).as_bytes()),
-    ];
-    // `[server] server_header_enabled` のときだけ（B-271）
-    if let Some(g) = crate::pool::get_server_header_guard() {
-        h3_headers.push(h3::Header::new(b"server", g.value()));
-    }
-    match h3.send_response(conn, stream_id, &h3_headers, false) {
-        Ok(()) => {
-            let _ = h3.send_body(conn, stream_id, body, true);
-            true
-        }
-        Err(e) => {
-            debug!("[HTTP/3] streaming error response send failed: {}", e);
-            false
-        }
-    }
+    park_simple_h3_error(ps, status);
+    // 決まった本文は fin 付きなので、1・2 段は送り終える・待つ・誤りで終えるのどれかで値を返す
+    flush_pending(h3, conn, stream_id, ps, &mut did_work).unwrap_or(did_work)
 }

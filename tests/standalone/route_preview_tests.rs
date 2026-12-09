@@ -27,6 +27,10 @@
 //!   アクセスログ・メトリクスに 1 回記録する。
 //! - B-588: HTTP/3 の本文を待たずに中継する Proxy の要求は、メインループがストリームを表から外すときにアクセスログ・
 //!   メトリクスに 1 回記録する（以前は成功の応答も、メインループが返す 413・502 も記録しなかった）。
+//! - B-617・B-618: HTTP/3 の接続のクレジットが尽きている間の応答（メインループが返す 502、ルートが `Server` を消す応答の
+//!   見出し）は、送り直しの状態で待ってからそのままの形で届く（以前の 502 は届かず、送り直しの見出しは veil の `server` を
+//!   付けた）。
+//! - B-619: 接続ごと閉じた HTTP/3 の要求も 1 回記録し、応答の見出しの前にリセットされた要求は記録しない。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -2554,23 +2558,26 @@ fn b588_h3_streamed_requests_are_logged_once() {
                 );
                 let line = &lines_for(path)[0];
                 for field in [
-                    format!("\"status\":{status}"),
                     format!("\"method\":\"{method}\""),
                     "\"user_agent\":\"b588-agent\"".to_string(),
-                    format!("\"resp_body_size\":{resp_size}"),
                 ] {
                     assert!(line.contains(&field), "{path}: {field} not in {line}");
                 }
-                let got_req: usize = line
-                    .split("\"req_body_size\":")
-                    .nth(1)
-                    .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
-                    .and_then(|v| v.parse().ok())
+                // 数は読んで比べる（前方一致では `:2` が `:20` にも合う。B-619）
+                assert_eq!(
+                    (
+                        access_log_u64(line, "status"),
+                        access_log_u64(line, "resp_body_size")
+                    ),
+                    (Some(status), Some(resp_size)),
+                    "{path}: {line}"
+                );
+                let got_req = access_log_u64(line, "req_body_size")
                     .unwrap_or_else(|| panic!("{path}: no req_body_size in {line}"));
                 match req_size {
                     Some(n) => assert_eq!(got_req, n, "{path}: {line}"),
                     None => assert!(
-                        got_req > B554_LIMIT && got_req <= B554_LIMIT / 10 * 12,
+                        got_req > B554_LIMIT as u64 && got_req <= (B554_LIMIT / 10 * 12) as u64,
                         "{path}: {line}"
                     ),
                 }
@@ -2759,13 +2766,11 @@ use_h2c = true
         );
         let line = &lines_for(path)[0];
         assert!(
-            line.contains("\"status\":200")
-                && line.contains("\"method\":\"POST\"")
-                && line.contains("\"user_agent\":\"b589-agent\"")
-                && line.contains("\"resp_body_size\":5")
-                && line.contains("\"req_body_size\":4"),
+            line.contains("\"method\":\"POST\"") && line.contains("\"user_agent\":\"b589-agent\""),
             "{path}: {line}"
         );
+        // 数は読んで比べる（B-619）
+        assert_access_log_sizes(line, 200, 4, 5, path);
     }
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
     assert_eq!(
@@ -2777,5 +2782,403 @@ use_h2c = true
     std::thread::sleep(Duration::from_millis(300));
     for path in &paths {
         assert_eq!(lines_for(path).len(), 1, "{path}: {:?}", lines_for(path));
+    }
+}
+
+/// アクセスログの 1 行が (ステータス, 要求の本文の大きさ, 応答の本文の大きさ) を数として持つか（B-619）
+fn assert_access_log_sizes(line: &str, status: u64, req: u64, resp: u64, ctx: &str) {
+    assert_eq!(
+        (
+            access_log_u64(line, "status"),
+            access_log_u64(line, "req_body_size"),
+            access_log_u64(line, "resp_body_size"),
+        ),
+        (Some(status), Some(req), Some(resp)),
+        "{ctx}: {line}"
+    );
+}
+
+/// B-619 の試験の設定: `/r/*` は [`b589_spawn_head_first_h2c_upstream`] の `head_first`（h2c）、`/q/*` は本文の終わりまで
+/// 応えない `recording`（HTTP/1.1）への Proxy のルート。アクセスログを JSON で `access_log` に書く
+fn b619_config(
+    ports: Ports,
+    (cert, key): (&Path, &Path),
+    (head_first, recording): (u16, u16),
+    access_log: &Path,
+) -> String {
+    format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{al}"
+flush_interval_ms = 100
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{head_first}/"
+use_h2c = true
+
+[[route]]
+[route.conditions]
+path = "/q/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{recording}/"
+"#,
+        listeners = listeners_toml(ports, cert, key),
+        al = tp(access_log),
+    )
+}
+
+/// B-619: HTTP/3 の本文を待たずに中継する要求で、応答の見出しを受けた後にクライアントが接続ごと閉じた（CONNECTION_CLOSE）
+/// ものも、送ったステータスとそこまでの本文の大きさでアクセスログと `veil_proxy_http_requests_total` に 1 回ずつ載る
+/// （接続の後始末の `Drop` が記録する。B-588）
+#[cfg(feature = "http3")]
+#[test]
+fn b619_h3_connection_close_after_head_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let up = b589_spawn_head_first_h2c_upstream();
+    let (rec, _seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+    let config = b619_config(ports, (&cert, &key), (up, rec), &access_log);
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let path = "/r/b619-close";
+    let r: Result<(u16, Vec<u8>), String> = rt.block_on(async {
+        let (endpoint, mut send) = h3_connect(ports.tls).await?;
+        let req = h3_request(ports.tls, "POST", path, &[("user-agent", "b619-agent")]);
+        let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+        s.send_data(Bytes::from_static(b"part"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+            .await
+            .map_err(|_| "no response".to_string())?
+            .map_err(|e| e.to_string())?;
+        let mut chunk = tokio::time::timeout(Duration::from_secs(10), s.recv_data())
+            .await
+            .map_err(|_| "no body".to_string())?
+            .map_err(|e| e.to_string())?
+            .ok_or("no body")?;
+        let n = chunk.remaining();
+        let first = chunk.copy_to_bytes(n).to_vec();
+        // ストリームは開いたまま、接続ごと閉じる
+        endpoint.close(quinn::VarInt::from_u32(0), b"");
+        endpoint.wait_idle().await;
+        Ok((resp.status().as_u16(), first))
+    });
+    let got = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    assert_eq!(got, (200, b"hello".to_vec()));
+    assert!(
+        wait_until(Duration::from_secs(5), || access_log_lines(
+            &access_log,
+            path
+        )
+        .len()
+            == 1),
+        "{:?}\nlog:\n{}",
+        access_log_lines(&access_log, path),
+        veil.log()
+    );
+    let line = &access_log_lines(&access_log, path)[0];
+    assert!(
+        line.contains("\"method\":\"POST\"") && line.contains("\"user_agent\":\"b619-agent\""),
+        "{line}"
+    );
+    assert_access_log_sizes(line, 200, 4, 5, path);
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 200), 1, "{metrics}");
+    // 1 回だけ: 少し待っても 2 行目は出ない
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(access_log_lines(&access_log, path).len(), 1);
+}
+
+/// B-619: 応答の見出しを送る前にクライアントがストリームをリセットした要求（上流は本文の終わりまで応えない）は、
+/// アクセスログにもメトリクスにも載らない（HTTP/1.1 の切れた接続と同じ。B-588・B-589 の記録はステータス 0 を記録しない）。
+/// h2c は本文の一部を送ってから、HTTP/3 は本文の一部を送ってからと、本文を何も送らずに（B-616 の経路）。後から送る
+/// 要求（記録される）がアクセスログに出るまで待ってから確かめる
+#[test]
+fn b619_reset_before_head_is_not_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let up = b589_spawn_head_first_h2c_upstream();
+    let (rec, _seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
+    let config = b619_config(ports, (&cert, &key), (up, rec), &access_log);
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let settle = Duration::from_millis(700);
+    #[allow(unused_mut)]
+    let mut paths = vec!["/q/b619-h2c-part"];
+    let r: Result<(), String> = rt.block_on(async {
+        let mut client = h2_connect(false, ports.clear).await?;
+        let req = h2_request(false, ports.clear, "POST", "/q/b619-h2c-part", &[]);
+        let (_resp, mut send) = client.send_request(req, false).map_err(|e| e.to_string())?;
+        send.send_data(Bytes::from_static(b"part"), false)
+            .map_err(|e| e.to_string())?;
+        tokio::time::sleep(settle).await;
+        send.send_reset(h2::Reason::CANCEL);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(())
+    });
+    r.unwrap_or_else(|e| panic!("h2c: {e}\nlog:\n{}", veil.log()));
+    #[cfg(feature = "http3")]
+    {
+        let r: Result<(), String> = rt.block_on(async {
+            let (_endpoint, mut send) = h3_connect(ports.tls).await?;
+            for (path, part) in [("/q/b619-h3-part", true), ("/q/b619-h3-nobody", false)] {
+                let req = h3_request(ports.tls, "POST", path, &[]);
+                let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+                if part {
+                    s.send_data(Bytes::from_static(b"part"))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                tokio::time::sleep(settle).await;
+                s.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Ok(())
+        });
+        r.unwrap_or_else(|e| panic!("h3: {e}\nlog:\n{}", veil.log()));
+        paths.extend(["/q/b619-h3-part", "/q/b619-h3-nobody"]);
+    }
+    // 後から送る要求（記録される）
+    let barrier = http1_get(ports.clear, "/q/b619-barrier").unwrap();
+    assert_eq!(barrier.status, 200);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            access_log_lines(&access_log, "/q/b619-barrier").len() == 1
+        }),
+        "log:\n{}",
+        veil.log()
+    );
+    for path in &paths {
+        assert_eq!(
+            access_log_lines(&access_log, path),
+            Vec::<String>::new(),
+            "{path}"
+        );
+    }
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    let counted: u64 = [200, 400, 408, 413, 499, 500, 502, 503, 504]
+        .iter()
+        .map(|&s| requests_with_status(&metrics, s))
+        .sum();
+    assert_eq!(counted, 1, "only the barrier request is counted\n{metrics}");
+}
+
+/// B-617・B-618 の試験の上流（HTTP/1.1）: 要求を読んだら `Server: upstream` と `body` を返す（接続は使い回す）
+#[cfg(feature = "http3")]
+fn b617_spawn_upstream(body: Vec<u8>) -> u16 {
+    let (port, _seen) =
+        spawn_recording_upstream(move |_| (200, "Server: upstream\r\n".to_string(), body.clone()));
+    port
+}
+
+/// B-617・B-618: 接続のクレジット（クライアントの MAX_DATA）を大きな応答（ストリーム A）が使い切っている HTTP/3 の接続で、
+/// 同じ接続の別の要求への応答は、クライアントが A を読んでクレジットが空くまで待ってから届く。
+/// - B-617: 上流へつなげない要求（メインループが返す 502）は 502 を受け、アクセスログ・メトリクスに 1 回載る。以前は
+///   StreamBlocked の 502 を撃ちっ放しにして送り終えた印を立て、クライアントは何も受けなかった（記録もしなかった）
+/// - B-618: `remove_response_headers = ["Server"]` のルートの応答の見出しは、送り直しでも veil の `server` を付けない
+///   （以前の送り直しは付けた）
+#[cfg(feature = "http3")]
+#[test]
+fn b617_blocked_responses_reach_the_client_after_credit_returns() {
+    const BIG: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
+    let ports = Ports::alloc();
+    let big = b617_spawn_upstream(vec![b'x'; BIG]);
+    let small = b617_spawn_upstream(b"ok".to_vec());
+    let down = free_port();
+    // veil の `server` を付ける設定（付けない経路を見分ける）
+    let listeners = listeners_toml(ports, &cert, &key).replace(
+        "threads = 1\n",
+        "threads = 1\nserver_header_enabled = true\nserver_header_value = \"veil-test\"\n",
+    );
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{al}"
+flush_interval_ms = 100
+
+[[route]]
+[route.conditions]
+path = "/big/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{big}/"
+
+[[route]]
+[route.conditions]
+path = "/down/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{down}/"
+
+[[route]]
+[route.conditions]
+path = "/hide/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{small}/"
+[route.security]
+remove_response_headers = ["Server"]
+"#,
+        al = tp(&access_log),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = ports.tls;
+    // (ステータス, server, 本文, 見出しを受けた時刻)
+    type Got = (u16, Option<String>, Vec<u8>, std::time::Instant);
+    let r: Result<(Got, Got, Got, std::time::Instant), String> = rt.block_on(async move {
+        let mut transport = quinn::TransportConfig::default();
+        transport.receive_window(quinn::VarInt::from_u32(64 * 1024));
+        transport.stream_receive_window(quinn::VarInt::from_u32(4 << 20));
+        let (_endpoint, send) = h3_connect_with(port, transport).await?;
+        let server_of = |r: &http::Response<()>| {
+            r.headers()
+                .get("server")
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        };
+        // A: 見出しだけ受けて本文を読まない（接続のクレジットを使い切らせる）
+        let mut a = send
+            .clone()
+            .send_request(h3_request(port, "GET", "/big/a", &[]))
+            .await
+            .map_err(|e| e.to_string())?;
+        a.finish().await.map_err(|e| e.to_string())?;
+        let ra = tokio::time::timeout(Duration::from_secs(10), a.recv_response())
+            .await
+            .map_err(|_| "A: no response".to_string())?
+            .map_err(|e| e.to_string())?;
+        let a_head = (
+            ra.status().as_u16(),
+            server_of(&ra),
+            std::time::Instant::now(),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // B（上流へつなげない）と C（`Server` を消すルート）
+        let mut tasks = Vec::new();
+        for path in ["/down/b", "/hide/c"] {
+            let mut send = send.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut s = send
+                    .send_request(h3_request(port, "GET", path, &[]))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                s.finish().await.map_err(|e| e.to_string())?;
+                let r = s.recv_response().await.map_err(|e| e.to_string())?;
+                let at = std::time::Instant::now();
+                let mut body = Vec::new();
+                while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
+                    let n = c.remaining();
+                    body.extend_from_slice(&c.copy_to_bytes(n));
+                }
+                Ok::<Got, String>((r.status().as_u16(), server_of(&r), body, at))
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A を読む（クレジットが空く）
+        let drain_start = std::time::Instant::now();
+        let mut a_body = Vec::new();
+        while let Some(mut c) = tokio::time::timeout(Duration::from_secs(10), a.recv_data())
+            .await
+            .map_err(|_| "A: body stalled".to_string())?
+            .map_err(|e| e.to_string())?
+        {
+            let n = c.remaining();
+            a_body.extend_from_slice(&c.copy_to_bytes(n));
+        }
+        let mut got = Vec::new();
+        for t in tasks {
+            let g = tokio::time::timeout(Duration::from_secs(10), t)
+                .await
+                .map_err(|_| "B or C: no response after the credit came back".to_string())?
+                .map_err(|e| e.to_string())??;
+            got.push(g);
+        }
+        let c = got.pop().unwrap();
+        let b = got.pop().unwrap();
+        Ok(((a_head.0, a_head.1, a_body, a_head.2), b, c, drain_start))
+    });
+    let (a, b, c, drain_start) = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    let ctx = format!(
+        "A: {:?} {:?} {} bytes; B: {:?}; C: {:?}\nlog:\n{}",
+        a.0,
+        a.1,
+        a.2.len(),
+        (b.0, &b.1, String::from_utf8_lossy(&b.2)),
+        (c.0, &c.1, String::from_utf8_lossy(&c.2)),
+        veil.log()
+    );
+    assert_eq!(
+        (a.0, a.1.as_deref(), a.2.len()),
+        (200, Some("veil-test"), BIG),
+        "{ctx}"
+    );
+    assert_eq!(
+        (b.0, b.1.as_deref(), b.2.as_slice()),
+        (502, Some("veil-test"), &b"Bad Gateway"[..]),
+        "{ctx}"
+    );
+    assert_eq!(
+        (c.0, c.1.as_deref(), c.2.as_slice()),
+        (200, None, &b"ok"[..]),
+        "{ctx}"
+    );
+    // B・C の見出しは、A を読んでクレジットが空いてから届いた（StreamBlocked を通った）
+    assert!(b.3 >= drain_start && c.3 >= drain_start, "{ctx}");
+    for (path, status, resp) in [
+        ("/big/a", 200, BIG as u64),
+        ("/down/b", 502, 11),
+        ("/hide/c", 200, 2),
+    ] {
+        assert!(
+            wait_until(Duration::from_secs(5), || access_log_lines(
+                &access_log,
+                path
+            )
+            .len()
+                == 1),
+            "{path}: {:?}\n{ctx}",
+            access_log_lines(&access_log, path)
+        );
+        let line = &access_log_lines(&access_log, path)[0];
+        assert_access_log_sizes(line, status, 0, resp, path);
+    }
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 502), 1, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 200), 2, "{metrics}");
+    std::thread::sleep(Duration::from_millis(300));
+    for path in ["/big/a", "/down/b", "/hide/c"] {
+        assert_eq!(access_log_lines(&access_log, path).len(), 1, "{path}");
     }
 }
