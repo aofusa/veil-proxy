@@ -3,7 +3,7 @@
 //! dirfd を開き直さず、リロードのスレッドのメモも前の解決を持ち続けた）。
 //!
 //! - リンクの先は設定の読み込み（起動・リロード）の時に解決する。付け替えてからリロードまでは新しい先を配信しない
-//!   （Linux は起動時に開いたルートなら読み込んだ時の先を返し続ける）。
+//!   （Linux は読み込んだ時の先を返し続ける。B-582 からはリロードで足したルートも）。
 //! - リロードの後は HTTP/1.1・h2c・HTTP/2・HTTP/3 で新しい先を返す。2 回目の付け替え（`releases/3`）も追う。
 //! - キャッシュ（`open_file_cache`・`static_file_cache`）の有無、`mode = "memory"`、リロードで足したルート（起動時に
 //!   dirfd を開いていないルート）、seccomp（filter）と Landlock の下でも同じ。
@@ -18,8 +18,14 @@
 //!   開けないので前の先のまま警告し、リロード（リロードのスレッドは Landlock の外）の後はワーカーが読めずに 404。
 //!   リロードで初めて監視を付けた（監視のスレッドをリロードのスレッドが作った）ときも同じ。
 //!
+//! B-582（Linux）: リロードで足したルートも dirfd の表に入り、付け替えを（`watch` が無ければ次のリロードで、`watch = true`
+//! ならリロード無しで）403 を挟まずに追う。リロードで外した入れ子のルートは表から外れ、外側のルートの要求は今のファイルを返す。
+//! seccomp と Landlock の下でも同じ。
+//!
 //! B-584: 監視が追った付け替えの後のリロードは、同じ付け替えをもう一度数えない（キャッシュを捨て直さない）。圧縮結果の
 //! キャッシュは、大きさと更新時刻が同じ別のファイル（名前を差し替えた先）へ前のファイルの圧縮結果を返さない。
+//!
+//! B-595（Linux）: 登録されていない内側のルートの下を外側のルートの要求が開いたものは、内側のルートの要求に配らない。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -216,8 +222,9 @@ fn run(case: Case) {
     let follows = !(cfg!(target_os = "freebsd") && !case.memory && !case.added_by_reload);
     for n in 2..=3 {
         switch_link(dir, n);
-        // リロードまでは新しい先を配信しない（起動時に dirfd を開いたルート・メモリのモードは読み込んだ時の先を返し
-        // 続ける。リロードで足したルートは名前で開くので、封じ込めの検査が断ることもある）
+        // リロードまでは新しい先を配信しない（dirfd を開いたルート・メモリのモードは読み込んだ時の先を返し続ける。Linux は
+        // リロードで足したルートも dirfd を開く〈B-582〉。他の OS のリロードで足したルートは名前で開くので、封じ込めの検査が
+        // 断ることもある）
         std::thread::sleep(Duration::from_millis(300));
         let want_old = format!("release-{}", if follows { n - 1 } else { 1 });
         let new = format!("release-{n}");
@@ -229,7 +236,7 @@ fn run(case: Case) {
                 case.name,
                 veil.log()
             );
-            if cfg!(any(target_os = "linux", target_os = "freebsd")) && !case.added_by_reload {
+            if cfg!(target_os = "linux") || (cfg!(target_os = "freebsd") && !case.added_by_reload) {
                 assert!(
                     status == 200 && body == want_old,
                     "{}: before the reload {p:?} returned {status} {body:?}, want 200 {want_old:?}\n{}",
@@ -261,8 +268,9 @@ fn run(case: Case) {
             case.name
         );
     }
-    // Linux: 起動時に dirfd を開いたディレクトリのルートは、リロードでその dirfd を開き直す
-    if cfg!(target_os = "linux") && !case.memory && !case.added_by_reload {
+    // Linux: dirfd を開いたディレクトリのルート（B-582 からはリロードで足したルートも。足したリロードでは開くだけ）は、
+    // 付け替えの後のリロードでその dirfd を開き直す
+    if cfg!(target_os = "linux") && !case.memory {
         assert_eq!(
             log.matches("now refers to a different directory; reopened")
                 .count(),
@@ -309,7 +317,8 @@ fn b522_symlink_switch_is_followed_on_reload_in_memory_mode() {
     });
 }
 
-/// リロードで足したルート（起動時に dirfd を開いていない。名前で開いて、読み込みの時に解決した先で封じ込めを検査する）
+/// リロードで足したルート（起動時に dirfd を開いていない。Linux は足したリロードで dirfd を開く〈B-582〉。他の OS は名前で
+/// 開いて、読み込みの時に解決した先で封じ込めを検査する）
 #[test]
 fn b522_symlink_switch_is_followed_on_reload_for_a_route_added_by_reload() {
     for caches in [false, true] {
@@ -410,7 +419,8 @@ struct Fixture {
 
 #[cfg(target_os = "linux")]
 impl Fixture {
-    /// `releases/1`〜`3`・`current -> releases/1` を作り、`case` の設定で起動する（Landlock が使えなければ `None`）
+    /// `releases/1`〜`3`・`current -> releases/1` を作り、`case` の設定で起動する（Landlock が使えなければ `None`）。
+    /// `case.added_by_reload` なら File のルートを持たずに起動する（足すのは `reload_as`）
     fn start(case: &Case) -> Option<Self> {
         let tmp = tempfile::tempdir().unwrap();
         // `/tmp` の下の一時ディレクトリの実体（Landlock の許可に入れるパスと揃える）
@@ -422,7 +432,11 @@ impl Fixture {
         let (cert, key) = write_self_signed(&dir);
         let ports = Ports::alloc();
         let cfg_path = dir.join("config.toml");
-        std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, case, true)).unwrap();
+        std::fs::write(
+            &cfg_path,
+            config(ports, &cert, &key, &dir, case, !case.added_by_reload),
+        )
+        .unwrap();
         let veil = sandbox_started(VeilProcess::spawn(&cfg_path, &[], &[]), case, ports)?;
         assert!(
             wait_for_port(ports.clear, Duration::from_secs(30))
@@ -431,7 +445,14 @@ impl Fixture {
             case.name,
             veil.log()
         );
-        assert_serves(ports, 1, "at startup", case, &veil);
+        if case.added_by_reload {
+            assert_eq!(
+                http1_get(ports.clear, "/index.html").unwrap().text(),
+                "no-file-route"
+            );
+        } else {
+            assert_serves(ports, 1, "at startup", case, &veil);
+        }
         Some(Self {
             _tmp: tmp,
             dir,
@@ -486,6 +507,29 @@ impl Fixture {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// 全プロトコルが `200 want` を返すまで待つ。待つ間の応答は全部 `200 want` か `200 old`（付け替えを追うまでの間も
+    /// 403 を返さない。B-582）
+    fn follows_without_refusal(&self, want: &str, old: &str, what: &str, case: &Case) {
+        let ok = wait_until(FOLLOW_WAIT, || {
+            let all = fetch_all(self.ports);
+            for (p, status, body) in &all {
+                assert!(
+                    *status == 200 && (body == want || body == old),
+                    "{}: {what}: {p:?} returned {status} {body:?}, want 200 {want:?} (or {old:?} until the switch is followed)\n{}",
+                    case.name,
+                    self.veil.log()
+                );
+            }
+            all.iter().all(|(_, _, body)| body == want)
+        });
+        assert!(
+            ok,
+            "{}: {what}: not every protocol returned {want:?} within {FOLLOW_WAIT:?}\n{}",
+            case.name,
+            self.veil.log()
+        );
     }
 
     /// ログに `needle` が出るまで待つ
@@ -653,55 +697,301 @@ fn b546_without_watch_symlink_switch_waits_for_reload() {
     }
 }
 
-/// リロードで足したルート（起動時に dirfd を開いていない。名前で開き、最後の読み込みで解決した先で封じ込めを検査する）は、
-/// `watch = true` でもリンクの付け替えをリロードまで追わない: 監視がエントリを作り直させると、新しい先のファイルは封じ込めの
-/// 外になって 403。リロードの後は新しい先（B-522）
+// ============================================================================
+// B-582: リロードで足したルートも Linux の dirfd の表に入る
+// ============================================================================
+
+/// 一時ディレクトリが Landlock の試験で許す既定のパス（`/etc` 等）の下にあるか（あれば許可の外を作れないので試験を飛ばす）
+#[cfg(target_os = "linux")]
+fn tmp_under_allowed_paths() -> bool {
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+        if tmp.starts_with(allowed) {
+            eprintln!(
+                "skipped: the temporary directory {} is under the allowed path {allowed}",
+                tmp.display()
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// seccomp（filter）と Landlock（読み取りの許可は試験のディレクトリと実行に要る場所だけ）の節
+#[cfg(target_os = "linux")]
+fn sandbox_sections() -> &'static str {
+    "[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\nenable_landlock = true\n\
+     landlock_read_paths = [\"{DIR}\", \"/etc\", \"/usr\", \"/lib\", \"/lib64\"]\n\
+     landlock_write_paths = []\n"
+}
+
+/// リロードで足したルートの付け替えを追う: `watch` が無ければ次のリロードで、`watch = true` ならリロード無しで。どちらも
+/// 付け替えてから追うまでの間に 403 を返さない（前の先か新しい先を 200 で返す）。キャッシュの有無の両方。
+///
+/// 以前は（`LINUX_ROOTS` が起動時に 1 回だけ作る `OnceLock` で）リロードで足したルートは dirfd の表に無く、名前で開いて最後の
+/// 読み込みで解決した先で封じ込めを検査したので、付け替えると次のリロードまで全プロトコルが 403 を返した（`watch` が無い
+/// ときは付け替えの直後の `keeps_serving`、`watch = true` のときは `follows_without_refusal` が 403 で落ちた）
+#[cfg(target_os = "linux")]
+fn run_added_by_reload(watch: bool, sandbox: bool) {
+    if sandbox && tmp_under_allowed_paths() {
+        return;
+    }
+    for caches in [false, true] {
+        let case = Case {
+            name: match (watch, caches) {
+                (false, false) => "added by a reload, no watch, no file caches",
+                (false, true) => "added by a reload, no watch, file caches",
+                (true, false) => "added by a reload, watch, no file caches",
+                (true, true) => "added by a reload, watch, file caches",
+            },
+            sections: format!(
+                "{}{}",
+                watch_sections(caches, watch),
+                if sandbox { sandbox_sections() } else { "" }
+            ),
+            memory: false,
+            added_by_reload: true,
+        };
+        let Some(f) = Fixture::start(&case) else {
+            return;
+        };
+        f.reload_as(&case);
+        assert_serves(
+            f.ports,
+            1,
+            "after the reload that added the route",
+            &case,
+            &f.veil,
+        );
+        // 足したリロードが dirfd を開いて表に入れた
+        let current = f.dir.join("current").display().to_string();
+        let log = f.veil.log();
+        assert!(
+            log.lines()
+                .any(|l| l.contains("registered static root") && l.contains(&current)),
+            "{}: the reload did not open the added root\n{log}",
+            case.name
+        );
+        for n in 2..=3 {
+            switch_link(&f.dir, n);
+            let old = format!("release-{}", n - 1);
+            let new = format!("release-{n}");
+            if watch {
+                f.follows_without_refusal(&new, &old, "after the switch without a reload", &case);
+            } else {
+                // 監視が追うのにかかる時間より長く、前の先を返し続ける（以前は 403）
+                f.keeps_serving(
+                    &old,
+                    Duration::from_secs(2),
+                    "after the switch, before the next reload",
+                    &case,
+                );
+                reload(&f.veil, &case);
+                assert_serves(f.ports, n, "after the next reload", &case, &f.veil);
+            }
+        }
+        let log = f.veil.log();
+        // 付け替えごとに 1 回（`watch` は監視、無ければリロードが開き直す）
+        assert_eq!(
+            log.matches(REOPENED).count(),
+            2,
+            "{}: the added root was not reopened on each switch\n{log}",
+            case.name
+        );
+        assert!(
+            !log.contains("Permission denied")
+                && !log.contains("could not open static root")
+                && !log.contains("Failed to reload configuration"),
+            "{}: unexpected errors\n{log}",
+            case.name
+        );
+        if sandbox {
+            assert!(
+                log.contains("seccomp: mode=Filter"),
+                "{}: seccomp was not applied\n{log}",
+                case.name
+            );
+        }
+    }
+}
+
+/// (a) `watch` が無い: リロードで足したルートは、付け替えの後も次のリロードまで前の先を返し、リロードで新しい先へ
 #[cfg(target_os = "linux")]
 #[test]
-fn b546_watch_on_a_route_added_by_reload_needs_a_reload() {
-    let case = Case {
-        name: "watch, route added by a reload",
-        sections: watch_sections(true, true),
-        memory: false,
-        added_by_reload: true,
+fn b582_route_added_by_reload_follows_a_switch_on_the_next_reload() {
+    run_added_by_reload(false, false);
+}
+
+/// (b) `watch = true`: リロードで足したルートの付け替えを、監視がリロード無しで追う（監視は足したリロードの後の表からルートを引く）
+#[cfg(target_os = "linux")]
+#[test]
+fn b582_watch_follows_a_switch_of_a_route_added_by_reload() {
+    run_added_by_reload(true, false);
+}
+
+/// 入れ子のルートの設定: 外側 `site`（`/*`）と、`inner` なら内側 `site/b`（`/b/*`。先に書く）
+#[cfg(target_os = "linux")]
+fn nested_config(
+    ports: Ports,
+    cert: &Path,
+    key: &Path,
+    dir: &Path,
+    sections: &str,
+    inner: bool,
+) -> String {
+    let site = dir.join("site");
+    let inner_route = if inner {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"/b/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
+            tp(&site.join("b"))
+        )
+    } else {
+        String::new()
     };
-    let dir_tmp = tempfile::tempdir().unwrap();
-    let dir = dir_tmp.path().canonicalize().unwrap();
-    make_releases(&dir);
+    format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+allow_h2c = true
+http2_enabled = true
+threads = 2
+[logging]
+level = "info"
+[tls]
+cert_path = "{cert}"
+key_path = "{key}"
+ktls_enabled = false
+[http3]
+enabled = true
+{sections}
+{inner_route}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{site}"
+"#,
+        tls = ports.tls,
+        clear = ports.clear,
+        cert = tp(cert),
+        key = tp(key),
+        sections = sections.replace("{DIR}", &tp(dir)),
+        site = tp(&site),
+    )
+}
+
+/// (c) リロードで外した入れ子のルート（`site/b`）は表から外れ、外側のルート（`site`）の要求はその下も外側の dirfd から今の
+/// ファイルを開く。
+///
+/// 以前は外したルートが表に残り、HTTP/1.1 は外側のルートの要求でも（深い順に前方一致した）外したルートの dirfd で開いた
+/// ので、外した後に `site/b` を別のディレクトリに差し替えても、HTTP/1.1 だけ前のディレクトリ（`inner-1`）を返した
+#[cfg(target_os = "linux")]
+fn run_nested_root_removed(sandbox: bool) {
+    if sandbox && tmp_under_allowed_paths() {
+        return;
+    }
+    let case = Case {
+        name: if sandbox {
+            "nested root removed by a reload, seccomp and landlock"
+        } else {
+            "nested root removed by a reload"
+        },
+        sections: format!(
+            "[performance]\nopen_file_cache_enabled = false\n{}",
+            if sandbox { sandbox_sections() } else { "" }
+        ),
+        memory: false,
+        added_by_reload: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let site = dir.join("site");
+    // 差し替える前後のファイルは大きさと更新時刻を揃える（どのファイルかだけが違う）
+    for (sub, body) in [("b", "inner-1"), ("b-next", "inner-2")] {
+        std::fs::create_dir_all(site.join(sub)).unwrap();
+        std::fs::write(site.join(sub).join("index.html"), body).unwrap();
+        same_mtime(&site.join(sub).join("index.html"));
+    }
+    std::fs::write(site.join("index.html"), "outer").unwrap();
     let (cert, key) = write_self_signed(&dir);
     let ports = Ports::alloc();
     let cfg_path = dir.join("config.toml");
-    std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, &case, false)).unwrap();
-    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    std::fs::write(
+        &cfg_path,
+        nested_config(ports, &cert, &key, &dir, &case.sections, true),
+    )
+    .unwrap();
+    let Some(veil) = sandbox_started(VeilProcess::spawn(&cfg_path, &[], &[]), &case, ports) else {
+        return;
+    };
     assert!(
         wait_for_port(ports.clear, Duration::from_secs(30))
             && wait_for_port(ports.tls, Duration::from_secs(10)),
-        "{}",
-        veil.log()
-    );
-    std::fs::write(&cfg_path, config(ports, &cert, &key, &dir, &case, true)).unwrap();
-    reload(&veil, &case);
-    assert_serves(
-        ports,
-        1,
-        "after the reload that added the route",
-        &case,
-        &veil,
-    );
-    switch_link(&dir, 2);
-    let mut last = Vec::new();
-    let refused = wait_until(FOLLOW_WAIT, || {
-        last = fetch_all(ports);
-        last.iter().all(|(_, status, _)| *status == 403)
-    });
-    assert!(
-        refused,
-        "{}: after the switch every protocol should return 403 until a reload: {last:?}\n{}",
+        "{}: {}",
         case.name,
         veil.log()
     );
+    let expect = |want: &str, what: &str| {
+        for p in all_protos() {
+            let r = fetch(p, ports, "GET", "/b/index.html", &[], b"");
+            assert!(
+                r.status == 200 && r.text() == want,
+                "{}: {what}: {p:?} returned {} {:?}, want 200 {want:?}\n{}",
+                case.name,
+                r.status,
+                r.text(),
+                veil.log()
+            );
+        }
+    };
+    expect("inner-1", "with the nested route");
+    // 内側のルートを外す（`/b/index.html` は外側のルートが返す）
+    std::fs::write(
+        &cfg_path,
+        nested_config(ports, &cert, &key, &dir, &case.sections, false),
+    )
+    .unwrap();
     reload(&veil, &case);
-    assert_serves(ports, 2, "after the next reload", &case, &veil);
+    expect("inner-1", "after the reload that removed the nested route");
+    // 外したルートのディレクトリを差し替える（`mv b b-old && mv b-next b`）
+    std::fs::rename(site.join("b"), site.join("b-old")).unwrap();
+    std::fs::rename(site.join("b-next"), site.join("b")).unwrap();
+    expect(
+        "inner-2",
+        "after replacing the directory of the removed route",
+    );
+    let log = veil.log();
+    assert!(
+        !log.contains("Permission denied") && !log.contains("Failed to reload configuration"),
+        "{}: unexpected errors\n{log}",
+        case.name
+    );
+    if sandbox {
+        assert!(
+            log.contains("seccomp: mode=Filter"),
+            "{}: seccomp was not applied\n{log}",
+            case.name
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b582_outer_root_sees_current_files_after_a_nested_root_is_removed() {
+    run_nested_root_removed(false);
+}
+
+/// (d) (a)・(b)・(c) を seccomp（filter）と Landlock の下で（足したルートを開くのはリロードのスレッド〈Landlock の外〉、
+/// 付け替えを追って開き直すのは監視のスレッド〈Landlock の中〉）
+#[cfg(target_os = "linux")]
+#[test]
+fn b582_routes_added_and_removed_by_reload_under_seccomp_and_landlock() {
+    run_added_by_reload(false, true);
+    run_added_by_reload(true, true);
+    run_nested_root_removed(true);
 }
 
 /// seccomp（filter）と Landlock の下。許可の中の付け替えは追う。許可の外への付け替えは、監視のスレッド（Landlock の
@@ -899,4 +1189,100 @@ min_size = 1
         &new,
         "after the file was replaced by one of the same size and mtime",
     );
+}
+
+/// B-595（Linux）: 登録されていない内側のルート（起動時に dirfd を開けなかった）の下を外側のルートの要求が開いたものは、
+/// 内側のルートの要求に配らない。内側のルート `site/pub` の外（外側のルートの中）を指す `pub/link -> ../private/secret.txt`
+/// を、外側のルート（`/*`）の HTTP/2・HTTP/3 で先に求め（外側のルートの方針では返してよい）、次に内側のルート（`/inner/*`）の
+/// 全プロトコルで求める。内側のルートは返さない（403）。
+///
+/// 以前は外側のルートの要求が外側の dirfd で開いたものを共有のキャッシュへ入れ（最も深い「登録済みの」ルートが外側だった
+/// ので共有してよいと判定した）、内側のルートの要求がヒットして 200 で返した。内側のルートを登録させないために、ディレクトリ
+/// から読み取りの権限を外す（探索の権限は残す。`open(O_DIRECTORY)` は断られ、名前の解決は通る）。読み取りの権限が無くても
+/// 開ける実行者（root）では、内側のルートが登録されて試験にならないので飛ばす
+#[cfg(target_os = "linux")]
+#[test]
+fn b595_entry_opened_by_an_outer_route_is_not_served_to_an_unregistered_inner_route() {
+    use std::os::unix::fs::PermissionsExt;
+    /// 試験の終わりに（落ちても）読み取りの権限を戻す（一時ディレクトリを消せるように）
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let site = dir.join("site");
+    let public = site.join("pub");
+    std::fs::create_dir_all(&public).unwrap();
+    std::fs::create_dir_all(site.join("private")).unwrap();
+    std::fs::write(site.join("private").join("secret.txt"), "top-secret").unwrap();
+    std::os::unix::fs::symlink("../private/secret.txt", public.join("link")).unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o311)).unwrap();
+    let _restore = RestoreMode(public.clone());
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[performance]
+open_file_cache_enabled = true
+[static_file_cache]
+enabled = true
+[[route]]
+[route.conditions]
+path = "/inner/*"
+[route.action]
+type = "File"
+path = "{public}"
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{site}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        public = tp(&public),
+        site = tp(&site),
+    );
+    let veil = spawn_config(&dir, ports, &config);
+    let log = veil.log();
+    let public_text = public.display().to_string();
+    if !log
+        .lines()
+        .any(|l| l.contains("could not open static root") && l.contains(&public_text))
+    {
+        eprintln!(
+            "skipped: the inner root was opened without read permission (running as root?), so it is registered"
+        );
+        return;
+    }
+    // 外側のルート: 外側の中を指すリンクなので返す（高速経路で外側の dirfd から開く）
+    let outer = [
+        Proto::H2Tls,
+        #[cfg(feature = "http3")]
+        Proto::H3,
+    ];
+    for p in outer {
+        let r = fetch(p, ports, "GET", "/pub/link", &[], b"");
+        assert!(
+            r.status == 200 && r.text() == "top-secret",
+            "outer route: {p:?} returned {} {:?}\n{}",
+            r.status,
+            r.text(),
+            veil.log()
+        );
+    }
+    // 内側のルート: 内側の外を指すリンクは返さない
+    for p in all_protos() {
+        let r = fetch(p, ports, "GET", "/inner/link", &[], b"");
+        assert!(
+            r.status == 403 && !r.text().contains("top-secret"),
+            "inner route: {p:?} returned {} {:?}, want 403\n{}",
+            r.status,
+            r.text(),
+            veil.log()
+        );
+    }
 }

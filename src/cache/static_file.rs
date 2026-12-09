@@ -176,7 +176,8 @@ pub async fn get_static_file_with_content(
             // F-272: 開く前に監視の世代を読む（読み込み中の差し替えを新しい世代で残さない）
             let meta_stamp = super::watch::stamp(ofc.and_then(|c| c.watch_gen));
             let content_stamp = super::watch::stamp(content_cfg.watch_gen);
-            // B-321: 外側のルートで開いたものは共有のキャッシュへ入れない（`resolve::is_strictest_root`）
+            // B-321: 外側のルートで開いたものは共有のキャッシュへ入れない（`resolve::is_strictest_root`。B-595: 登録されて
+            // いない内側のルートの下も）
             #[cfg(target_os = "linux")]
             let shareable = containment.is_none_or(|c| resolve::is_strictest_root(c.root, path));
             #[cfg(target_os = "freebsd")]
@@ -591,8 +592,9 @@ mod tests {
 
     /// 高速経路（登録済みルート配下）を有効化する。Linux では `resolve` の
     /// dirfd 登録、FreeBSD では `security::capsicum` の dirfd 登録を使う
-    /// （どちらもプロセス全体で 1 回だけ有効化される `OnceLock` ベースのため、
-    /// このテストファイル内では 1 箇所からのみ呼ぶこと。`registered_test_roots` 参照）。
+    /// （FreeBSD はプロセス全体で 1 回だけ有効化される `OnceLock` ベース、Linux は呼ぶたびに表を
+    /// 渡したルートだけに作り直す〈B-582〉ため、このテストファイル内では 1 箇所からのみ呼ぶこと。
+    /// `registered_test_roots` 参照）。
     #[cfg(target_os = "linux")]
     fn register_test_roots(dirs: &[std::path::PathBuf]) {
         resolve::register_static_roots(dirs);
@@ -607,11 +609,12 @@ mod tests {
     /// F-154: 複数の登録済みルートを必要とするテスト（クロスルートアクセス拒否テスト
     /// を含む）が共有するフィクスチャ。
     ///
-    /// `register_static_roots`/`init_static_dirfds` はプロセス全体で 1 回しか
-    /// 有効化されない `OnceLock` ベース（2 回目以降の呼び出しは黙って無視される）。
+    /// `init_static_dirfds`（FreeBSD）はプロセス全体で 1 回しか有効化されない `OnceLock`
+    /// ベース（2 回目以降の呼び出しは黙って無視される）、`register_static_roots`（Linux）は
+    /// 呼ぶたびに表を渡したルートだけに作り直す（B-582。前に登録したルートは表から外れる）。
     /// このテストファイル内で「登録済みルート」を必要とするテストが個々に
-    /// 別々の一時ディレクトリを登録しようとすると、2 個目以降のテストの登録が
-    /// 無視されて高速経路が有効化されず、そのテストのアサーション（offload 回数等）
+    /// 別々の一時ディレクトリを登録しようとすると、他のテストの登録が
+    /// 無視される・外れるので高速経路が有効にならず、そのテストのアサーション（offload 回数等）
     /// が「単体では通るが全体実行の順序次第で落ちる」というグローバル状態依存の
     /// 不安定なテストになる（過去に踏んだ罠と同型）。
     ///

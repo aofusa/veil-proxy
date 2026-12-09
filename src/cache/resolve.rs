@@ -79,7 +79,8 @@ fn log_runtime_fallback_engaged(reason: &str) {
 
 /// 静的ルートを登録する（設定ロード時に 1 回だけ呼ぶコールドパス）。
 ///
-/// - Linux: 各ルートを `O_DIRECTORY` で open し、dirfd を保持する。
+/// - Linux: 各ルートを `O_DIRECTORY` で open し、dirfd を保持する（リロードでは `set_configured_roots` が表を作り直す。
+///   B-582）。
 /// - FreeBSD: F-123 の `security::capsicum::init_static_dirfds` を再利用する
 ///   （capability mode の `cap_enter` 前後どちらでも安全に呼べる。`cap_enter` していなくても
 ///   dirfd 相対化自体は有効化される）。
@@ -115,14 +116,16 @@ pub fn register_static_roots(roots: &[PathBuf]) {
     set_configured_roots(roots);
 }
 
-// B-431: 設定の File のルートのうち登録できていないもの（リロードで足した・起動時に開けなかった）。登録済みの
-// ルートの下にあると、その下のパスを外側のルートの dirfd で開いて外側の封じ込めで許してしまい（内側のルートの外を
-// 指すシンボリックリンクが、外側の別のルートの保護された場所へ届く）、内側のルートの検査は開いたパス（生のパス）を
-// そのまま通していた。そうしたパスは外側の dirfd で開かず、canonicalize の経路（正規化したパスで封じ込めを判定）へ回す
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+// B-431: 設定の File のルートのうち登録できていないもの（開けなかった。FreeBSD はリロードで足したものも）。登録済みの
+// ルートの下にあると、その下のパスを外側のルートの dirfd で開いて外側の封じ込めで許してしまい（内側のルートの外を指す
+// シンボリックリンクが、外側の別のルートの保護された場所へ届く）、内側のルートの検査は開いたパス（生のパス）をそのまま
+// 通していた。そうしたパスは外側の dirfd で直には開かない（FreeBSD は内側のルートの下に開く。`with_unregistered_root_below`）。
+// Linux はこの集合を dirfd の表と同じ 1 つの値で公開する（`linux_impl::Table::holes`。B-582: リロードで表から外したルートも
+// 猶予の間ここに入る。表と別に読むと、差し替えをまたいだ要求がどちらにも無いルートを見落とす）
+#[cfg(target_os = "freebsd")]
 static UNREGISTERED_ROOTS: arc_swap::ArcSwapOption<Vec<PathBuf>> =
     arc_swap::ArcSwapOption::const_empty();
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(target_os = "freebsd")]
 static HAS_UNREGISTERED_ROOTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -132,12 +135,15 @@ static HAS_UNREGISTERED_ROOTS: std::sync::atomic::AtomicBool =
 /// - 登録されていないルートの集合が変わって空でない（外側のルートの dirfd で開いて入れたエントリを使わせない。B-431）
 /// - ルートのパスが前の読み込みと別のディレクトリ（デバイス・inode）を指す（シンボリックリンクの付け替え・
 ///   ディレクトリの差し替え。古い先から入れたエントリを使わせない。B-522）
+/// - dirfd の表のルートの集合が変わった（Linux。足したルートを開いて表に入れ、外したルートを表から外す。B-582）
 ///
 /// Linux は、登録済みのルートのパスが別のディレクトリを指すようになっていれば、dirfd をその場で開き直す（B-522）。
+/// リロードで設定から外したルートは、しばらく（`linux_impl::RETIRED_GRACE`）登録されていないルートとして扱う（B-582）。
 pub fn set_configured_roots(roots: &[PathBuf]) -> bool {
-    // B-522: 以前は起動時に開いた dirfd を使い続け、リンクを付け替えてリロードしても再起動まで古い先を配信した
+    // B-522: 以前は起動時に開いた dirfd を使い続け、リンクを付け替えてリロードしても再起動まで古い先を配信した。
+    // B-582: 表と登録されていないルートの集合もここで作り直し、1 つの値で一緒に公開する
     #[cfg(target_os = "linux")]
-    let reopened = linux_impl::reopen_replaced(roots);
+    let reopened = linux_impl::update(roots);
     #[cfg(not(target_os = "linux"))]
     let reopened = false;
     #[cfg(unix)]
@@ -146,7 +152,12 @@ pub fn set_configured_roots(roots: &[PathBuf]) -> bool {
     let moved = false;
     #[cfg(unix)]
     set_canonical_roots(roots);
-    set_unregistered_roots(roots) || reopened || moved
+    // Linux の集合は上の `update` が表と一緒に公開した（変わったかは `reopened` に入っている）
+    #[cfg(target_os = "linux")]
+    let unregistered = false;
+    #[cfg(not(target_os = "linux"))]
+    let unregistered = set_unregistered_roots(roots);
+    unregistered || reopened || moved
 }
 
 #[cfg(all(target_os = "linux", feature = "cache"))]
@@ -154,8 +165,8 @@ pub(crate) use linux_impl::Reopen;
 
 /// ディスクの監視のスレッド（`cache::watch`）が、ルート `root` の名前の差し替え（作られた・移されてきた）を捉えたときに
 /// 呼ぶ（コールドパス。差し替えの通知ごとに 1 回）。リロードと同じ開き直し（`linux_impl::reopen`）で、登録済みのルートの
-/// dirfd を今のパスが指すディレクトリへ差し替える。dirfd の表に無いルート（リロードで足した・1 つのファイル・起動時に
-/// 開けなかったルート。名前で開く）は `None`。
+/// dirfd を今のパスが指すディレクトリへ差し替える。今の dirfd の表に無いルート（1 つのファイル・開けなかったルート・設定から
+/// 外したルート。名前で開く）は `None`。B-582: リロードで足したルートも、そのリロードの後は表にある。
 ///
 /// B-546: 以前は監視が世代を進めてキャッシュを作り直させても、作り直すエントリは起動時（か最後のリロード）に開いた
 /// dirfd から開いていたので、`watch = true` でもリロードするまで古い先を配信した。
@@ -164,9 +175,11 @@ pub(crate) fn reopen_static_root(root: &Path) -> Option<Reopen> {
     linux_impl::reopen_root(root)
 }
 
-/// 登録されていないルート（B-431）を覚える。集合が変わって空でなければ `true`
+/// 登録されていないルート（B-431）を覚える。集合が変わって空でなければ `true`（Linux は `linux_impl::update` が表と
+/// 一緒に公開する）
+#[cfg(not(target_os = "linux"))]
 fn set_unregistered_roots(roots: &[PathBuf]) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(target_os = "freebsd")]
     {
         use std::sync::atomic::Ordering;
         let mut unregistered: Vec<PathBuf> = Vec::new();
@@ -189,7 +202,7 @@ fn set_unregistered_roots(roots: &[PathBuf]) -> bool {
             changed
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = roots;
         false
@@ -361,30 +374,10 @@ fn open_beneath_no_symlinks(start: &Path, canonical: &Path) -> io::Result<File> 
     Ok(cur)
 }
 
-/// `root` が登録済みのルート（dirfd の表にある）か
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+/// `root` が登録済みのルート（dirfd の表にある）か（Linux は `linux_impl::update` が表から直に数える）
+#[cfg(target_os = "freebsd")]
 fn root_in_table(root: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        linux_impl::in_table(root)
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        crate::security::capsicum::is_static_dir_root(root)
-    }
-}
-
-/// 登録済みのルート `registered` の dirfd で `full_path` を開いてはいけないか: その間にある登録されていないルートの下
-/// （そのルート自身は除く。ルートのパスは設定の値）なら開かない（Linux は canonicalize の経路へ回す）
-#[cfg(target_os = "linux")]
-pub(crate) fn below_unregistered_root(registered: &Path, full_path: &Path) -> bool {
-    if !HAS_UNREGISTERED_ROOTS.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
-    UNREGISTERED_ROOTS
-        .load()
-        .as_deref()
-        .is_some_and(|holes| deepest_shadowing(holes, registered, full_path).is_some())
+    crate::security::capsicum::is_static_dir_root(root)
 }
 
 /// 登録済みのルート `registered` と `full_path` の間にある登録されていないルートのうち最も深いものを `f` に渡す
@@ -541,15 +534,19 @@ pub fn has_fast_path_in_root(root: &Path) -> bool {
     }
 }
 
-/// `root` が `full_path` を含む登録済みルートのうち最も深いもの（`open_beneath_for_request` が選ぶもの）か。
+/// `root` が `full_path` を含む登録済みルートのうち最も深いもの（`open_beneath_for_request` が選ぶもの）で、`root` と
+/// `full_path` の間に登録されていないルートが無いか。
 ///
 /// B-321: 外側のルートの dirfd で開いたエントリは、内側のルートの封じ込め（内側の外を指すシンボリックリンクの
 /// 拒否）を経ていない。共有のキャッシュへ入れると、内側のルートの要求がヒットしてそのまま配っていた（F50）。
-/// 共有してよいのは最も深いルートで開いたものだけ。Linux 以外は per-route の dirfd を使わないので常に true
+/// 共有してよいのは最も深いルートで開いたものだけ。B-595: 内側のルートが登録されていない（B-431）ときも同じ。以前は
+/// 登録済みのルートだけを比べたので、外側のルートの要求が開いたものを共有し、内側のルートの要求がヒットして配っていた。
+/// Linux 以外は per-route の dirfd を使わないので常に true（FreeBSD は登録されていないルートの下をそのルートへ封じ込めて
+/// 開く）
 pub fn is_strictest_root(root: &Path, full_path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        linux_impl::strictest_root(full_path).is_none_or(|r| r == root)
+        linux_impl::is_strictest_root(root, full_path)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -672,8 +669,8 @@ mod linux_impl {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::time::{Duration, Instant};
 
     /// `<linux/openat2.h>` の `struct open_how`。glibc/musl の `libc` クレートに
     /// 非 `#[non_exhaustive]` な形での公開が無いため自前定義する（ABI は安定済み）。
@@ -690,19 +687,81 @@ mod linux_impl {
     /// 配信側の `full_path` は常にこの生の base_path を起点に join して構築されるため、
     /// `strip_prefix` による前方一致がここでは常に成立する。dirfd を開くための
     /// `libc::open` はプロセスの CWD 相対でも絶対でもどちらでも正しく動く。
+    ///
+    /// B-582: 1 つのパスにつき 1 つだけ作り（`Box::leak`）、プロセスの終わりまで解放しない。dirfd も閉じない（番号は開き直しの
+    /// `dup3` でも変わらない）。表は `&'static LinuxRoot` を並べるので、要求の経路は表から借りた参照をいつまでも使える。
     struct LinuxRoot {
         root: PathBuf,
         dirfd: RawFd,
     }
 
-    static LINUX_ROOTS: OnceLock<Vec<LinuxRoot>> = OnceLock::new();
+    /// 公開する表（B-582）
+    struct Table {
+        /// dirfd を開いたルート（深い順）
+        roots: Vec<&'static LinuxRoot>,
+        /// 登録されていないルート（B-431）: 設定の File のルートのうち開けなかったものと、リロードで設定から外したルート
+        /// （`RETIRED_GRACE` の間）。パスがその下なら、外側のルートの dirfd で直には開かない。表と同じ 1 回の読み取りで
+        /// 読む（別々に公開すると、差し替えをまたいだ要求が、表から外したルートも表に入れたルートも両方に無いと見る）
+        holes: Vec<PathBuf>,
+    }
+
+    impl Table {
+        /// 登録済みのルート `registered` の dirfd で `full_path` を開いてはいけないか: その間にある登録されていないルートの下
+        /// （そのルート自身は除く。ルートのパスは設定の値）なら開かない（canonicalize の経路へ回す）
+        #[inline]
+        fn shadows(&self, registered: &Path, full_path: &Path) -> bool {
+            !self.holes.is_empty()
+                && super::deepest_shadowing(&self.holes, registered, full_path).is_some()
+        }
+
+        /// 中身が `roots`・`holes` と同じか（`LinuxRoot` はパスにつき 1 つなので、ルートは参照の一致で比べる）
+        fn same(&self, roots: &[&'static LinuxRoot], holes: &[PathBuf]) -> bool {
+            self.roots.len() == roots.len()
+                && self
+                    .roots
+                    .iter()
+                    .zip(roots)
+                    .all(|(a, b)| std::ptr::eq(*a, *b))
+                && self.holes == holes
+        }
+    }
+
+    /// まだ表を作っていないとき
+    static EMPTY: Table = Table {
+        roots: Vec::new(),
+        holes: Vec::new(),
+    };
+
+    /// 今の表（null はまだ作っていない）。
+    ///
+    /// B-582: 以前は `OnceLock` で起動時に 1 回だけ作り、リロードで足したルートは表に無かった（名前で開き、最後の読み込みで
+    /// 解決した先で封じ込めを検査するので、リンクを付け替えると次のリロードまで 403）。設定の読み込み（起動・リロード）の
+    /// たびに `update` が新しい表を作り、原子的な差し替え 1 回で公開する。
+    ///
+    /// 不変条件（`table` の `unsafe` が頼る）: ここに入れるのは `publish` が `Box::leak` した表だけで、表も中の `LinuxRoot` も
+    /// 解放しない（差し替えた後の表も、別の要求がまだ読んでいるかもしれないので残す）。書くのは `REOPEN` を握った `publish`
+    /// だけで、`Release` で入れ、読み手は `Acquire` で読む（表と `LinuxRoot` を作った書き込みが読み手に見える）。
+    /// 残す量: 表はこれまでに公開した違う中身ごとに 1 つ（同じ中身に戻ったら前の表を使い回す）、`LinuxRoot` と dirfd は
+    /// これまでに開けたルートのパスごとに 1 つ（設定から外したルートの dirfd も閉じずに残し、足し直したら開き直して使う）。
+    static LINUX_ROOTS: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
     /// 静的ルートの dirfd を開くフラグ（起動時の登録と開き直しで同じにする。開き直しは `dup3` に `O_CLOEXEC` を渡す）
     const ROOT_OPEN_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     /// openat2 が恒久的に使えないと判明したか（ENOSYS/EPERM を一度でも観測したら true）。
     static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
+    /// 今の表（要求の経路。原子変数の読み取り 1 回で、ロックも確保も無い）
+    #[inline]
+    fn table() -> &'static Table {
+        let p = LINUX_ROOTS.load(Ordering::Acquire);
+        if p.is_null() {
+            return &EMPTY;
+        }
+        // SAFETY: p は `publish` が `Box::leak` した表で、解放しない（上の `LINUX_ROOTS` の不変条件）
+        unsafe { &*p }
+    }
+
     pub(super) fn is_active() -> bool {
-        LINUX_ROOTS.get().is_some_and(|v| !v.is_empty()) && !openat2_unavailable()
+        !table().roots.is_empty() && !openat2_unavailable()
     }
 
     fn openat2_unavailable() -> bool {
@@ -714,51 +773,42 @@ mod linux_impl {
         log_runtime_fallback_engaged(reason);
     }
 
+    /// 起動時の登録（`update` と同じ。表を作って公開する）
     pub(super) fn register(roots: &[std::path::PathBuf]) {
-        let mut dirs: Vec<LinuxRoot> = Vec::new();
-        for root in roots {
-            if dirs.iter().any(|d| &d.root == root) {
-                continue;
+        let _ = update(roots);
+    }
+
+    /// ルートのパスを `ROOT_OPEN_FLAGS` で開く。開けなければ理由を記録して `None`（そのルートは名前で開く経路。B-431 の
+    /// 「登録されていないルート」）
+    fn open_root(root: &Path) -> Option<RawFd> {
+        let cpath = match CString::new(root.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                warn_skip(root, "path contains NUL byte");
+                return None;
             }
-            let cpath = match CString::new(root.as_os_str().as_bytes()) {
-                Ok(c) => c,
-                Err(_) => {
-                    warn_skip(root, "path contains NUL byte");
-                    continue;
-                }
-            };
-            // 理由付き allow: 起動時コールドパス（設定ロード時に 1 回だけ）。
-            #[allow(clippy::disallowed_methods)]
-            let fd = unsafe { libc::open(cpath.as_ptr(), ROOT_OPEN_FLAGS) };
-            if fd < 0 {
-                let e = io::Error::last_os_error();
-                // 1 ファイルのルート（`path` がファイル）はディレクトリの封じ込めが要らない（B-280。以前は警告していた）
-                if e.raw_os_error() == Some(libc::ENOTDIR) {
-                    debug!(
-                        "static files: {:?} is a file, not registered as a static root",
-                        root
-                    );
-                } else {
-                    warn_skip(root, &e.to_string());
-                }
-                continue;
-            }
-            info!(
-                "static files: registered static root {:?} (dirfd={}, resolved with openat2 RESOLVE_BENEATH)",
-                root, fd
-            );
-            dirs.push(LinuxRoot {
-                root: root.clone(),
-                dirfd: fd,
-            });
+        };
+        // 理由付き allow: 設定ロード（起動・リロード）のコールドパス。
+        #[allow(clippy::disallowed_methods)]
+        let fd = unsafe { libc::open(cpath.as_ptr(), ROOT_OPEN_FLAGS) };
+        if fd < 0 {
+            skipped(root, &io::Error::last_os_error());
+            return None;
         }
-        // 入れ子のルート（`/srv` と `/srv/public`）では内側を先に見る（B-305）。パスが前方一致した最初のルートの
-        // dirfd で開くので、外側が先だと内側のルートの相対シンボリックリンク（`../private/x`）を外側の封じ込めで
-        // 許してしまい、別のルート（認証・IP 制限付き）配下のファイルを配れた
-        dirs.sort_by_key(|r| std::cmp::Reverse(r.root.components().count()));
-        // 複数回呼ばれても 2 回目以降は無視される（設定ロードは通常起動時 1 回のみ）。リロードは登録済みのルートの
-        // dirfd を開き直すだけで、表そのものは作り直さない（`reopen_replaced`）
-        let _ = LINUX_ROOTS.set(dirs);
+        Some(fd)
+    }
+
+    /// 開けないルートを記録する
+    fn skipped(root: &Path, e: &io::Error) {
+        // 1 ファイルのルート（`path` がファイル）はディレクトリの封じ込めが要らない（B-280。以前は警告していた）
+        if e.raw_os_error() == Some(libc::ENOTDIR) {
+            debug!(
+                "static files: {:?} is a file, not registered as a static root",
+                root
+            );
+        } else {
+            warn_skip(root, &e.to_string());
+        }
     }
 
     /// 開いている fd が指すもの（デバイス・inode）
@@ -780,10 +830,59 @@ mod linux_impl {
         Failed(io::Error),
     }
 
-    /// 開き直しを順に行う（設定のリロード〈SIGHUP と VDS は同時に走り得る〉とディスクの監視のスレッド。B-546）
-    static REOPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// 表を作り直す側の記録（B-582。`REOPEN` の中）
+    struct Registry {
+        /// これまでに開けたルート（パスごとに 1 つ。設定から外したものも dirfd を閉じずに残し、足し直したら開き直して使う）
+        known: Vec<&'static LinuxRoot>,
+        /// これまでに公開した表（同じ中身に戻ったら使い回す）
+        tables: Vec<&'static Table>,
+        /// 最後の読み込みの設定の File のルートのうち開けなかったもの（期限切れで表を作り直すときに使う）
+        unopened: Vec<PathBuf>,
+        /// リロードで設定から外したルートと、登録されていないルートとして残す期限（`RETIRED_GRACE`）
+        retired: Vec<(PathBuf, Instant)>,
+        /// 期限切れを片付けるスレッド（`sweep`）が動いているか
+        sweeping: bool,
+    }
 
-    fn lock_reopen() -> std::sync::MutexGuard<'static, ()> {
+    /// 開き直しと表の作り直しを順に行う（設定のリロード〈SIGHUP と VDS は同時に走り得る〉・ディスクの監視のスレッド・
+    /// 期限切れを片付けるスレッド。B-546・B-582）。表を書き換えるのはこれを握った `publish` だけ
+    static REOPEN: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
+        known: Vec::new(),
+        tables: Vec::new(),
+        unopened: Vec::new(),
+        retired: Vec::new(),
+        sweeping: false,
+    });
+
+    /// リロードで設定から外したルートを、登録されていないルート（`Table::holes`）として扱う時間（B-582）。
+    ///
+    /// 前の設定で外したルートへ振り分けた要求は、表を差し替えた後にファイルを開くことがある（振り分けから open までの間。
+    /// open が offload に回ればその待ちの分も）。HTTP/1.1 はルートを渡さず、パスを含む最も深い登録済みのルートで開くので、
+    /// 外した入れ子のルートの要求が外側のルートの dirfd で開かれ、外したルートの外（外側のルートの中）を指すシンボリック
+    /// リンクを、外したルートの方針のまま配ってしまう（B-305・B-431 と同じ形）。猶予の間はその下を外側の dirfd で開かず、
+    /// canonicalize の経路で要求のルートの正規化した基準に照らす。
+    ///
+    /// 「次のリロードまで」でなく時間で決めるのは、名前で開く経路は dirfd より遅く（要求ごとに `realpath` と 1 段ずつの
+    /// open）、次のリロードは来ないかもしれないから。振り分けから open までの間は上流もクライアントも待たないので、
+    /// offload が詰まっていても 60 秒は十分に長い。
+    const RETIRED_GRACE: Duration = Duration::from_secs(60);
+
+    /// 試験で猶予を短くする（ミリ秒。0 は `RETIRED_GRACE`）
+    #[cfg(test)]
+    static GRACE_FOR_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn retired_grace() -> Duration {
+        #[cfg(test)]
+        {
+            let ms = GRACE_FOR_TEST_MS.load(Ordering::Relaxed);
+            if ms != 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+        RETIRED_GRACE
+    }
+
+    fn lock_reopen() -> std::sync::MutexGuard<'static, Registry> {
         REOPEN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -839,38 +938,212 @@ mod linux_impl {
         result
     }
 
-    /// 登録済みの全部のルートを開き直す（設定ロードのたび。コールドパス）。差し替えたものがあれば `true`。
+    /// 設定の File のルート `configured` の表を作り、今の表と違えば公開する（設定ロード〈起動・リロード〉のたび。コールド
+    /// パス。B-582）。dirfd を差し替えたルートがあるか、表のルートの集合が変わったか、登録されていないルートの集合が変わって
+    /// 空でなければ `true`（呼び出し側は静的配信のキャッシュを捨てる。外側のルートの dirfd で開いて入れたエントリを、足した
+    /// 内側のルート・登録されていない内側のルートの要求に使わせない〈B-321・B-431〉、外したルートの dirfd で開いて入れた
+    /// エントリを残さない）。
     ///
-    /// 開けないルートは前の dirfd のまま（設定のルートなら警告する。設定から外れた登録済みのルートは記録だけ）。
-    pub(super) fn reopen_replaced(configured: &[std::path::PathBuf]) -> bool {
-        let Some(roots) = LINUX_ROOTS.get() else {
-            return false;
-        };
-        let _serial = lock_reopen();
-        let mut replaced = false;
-        for r in roots {
-            match reopen(r) {
-                Reopen::Replaced => replaced = true,
-                Reopen::Unchanged => {}
-                Reopen::Failed(e) if configured.contains(&r.root) => warn!(
-                    "static files: could not reopen static root {:?} ({}); serving the directory opened before",
-                    r.root, e
-                ),
-                Reopen::Failed(e) => debug!(
-                    "static files: could not reopen static root {:?} that is no longer configured: {}",
-                    r.root, e
-                ),
+    /// - 今の表にあるルート: 開き直す（B-522）。開けなければ前の dirfd のまま表に残す（警告する）。
+    /// - 前に開いて表から外したルート: 開き直してから表に入れる（開けなければ表に入れない）。
+    /// - 初めてのルート: `ROOT_OPEN_FLAGS` で開いて表に入れる。
+    /// - 開けないルートは表に入れず、登録されていないルート（`Table::holes`。名前で開く経路）にして、今までと同じ警告を出す。
+    /// - 前の設定にあって今の設定に無いルートは、`RETIRED_GRACE` の間、登録されていないルートに残す（期限は `sweep` が
+    ///   片付ける）。設定に戻したルートは残す一覧から外す。
+    ///
+    /// 新しい表は全部のルートを開いた後に 1 回の原子的な差し替えで公開する。差し替えと重なった要求は前の表か新しい表の
+    /// どちらかを読み、どちらの表のルートの dirfd も開いたまま（閉じない）なので、どちらで開いてもそのルートの中に封じ込める。
+    /// 表から外したルートは、前の表では dirfd があり、新しい表では登録されていないルートなので、外側のルートの dirfd で開く
+    /// ことはどちらの表を読んでも無い。
+    pub(super) fn update(configured: &[std::path::PathBuf]) -> bool {
+        let mut reg = lock_reopen();
+        let current = table();
+        let mut changed = false;
+        let mut next: Vec<&'static LinuxRoot> = Vec::with_capacity(configured.len());
+        let mut unopened: Vec<PathBuf> = Vec::new();
+        for root in configured {
+            if next.iter().any(|r| &r.root == root) || unopened.contains(root) {
+                continue;
             }
+            if let Some(&r) = current.roots.iter().find(|r| &r.root == root) {
+                match reopen(r) {
+                    Reopen::Replaced => changed = true,
+                    Reopen::Unchanged => {}
+                    Reopen::Failed(e) => warn!(
+                        "static files: could not reopen static root {:?} ({}); serving the directory opened before",
+                        r.root, e
+                    ),
+                }
+                next.push(r);
+                continue;
+            }
+            if let Some(r) = reg.known.iter().copied().find(|r| &r.root == root) {
+                // 前に外したルート: dirfd は外したときの先のまま。今のパスの先へ開き直してから使う
+                match reopen(r) {
+                    Reopen::Replaced | Reopen::Unchanged => {
+                        info!(
+                            "static files: registered static root {:?} again (dirfd={}, resolved with openat2 RESOLVE_BENEATH)",
+                            r.root, r.dirfd
+                        );
+                        next.push(r);
+                    }
+                    Reopen::Failed(e) => {
+                        skipped(root, &e);
+                        unopened.push(root.clone());
+                    }
+                }
+                continue;
+            }
+            let Some(fd) = open_root(root) else {
+                unopened.push(root.clone());
+                continue;
+            };
+            info!(
+                "static files: registered static root {:?} (dirfd={}, resolved with openat2 RESOLVE_BENEATH)",
+                root, fd
+            );
+            let r: &'static LinuxRoot = Box::leak(Box::new(LinuxRoot {
+                root: root.clone(),
+                dirfd: fd,
+            }));
+            reg.known.push(r);
+            next.push(r);
         }
-        replaced
+        // 入れ子のルート（`/srv` と `/srv/public`）では内側を先に見る（B-305）。パスが前方一致した最初のルートの
+        // dirfd で開くので、外側が先だと内側のルートの相対シンボリックリンク（`../private/x`）を外側の封じ込めで
+        // 許してしまい、別のルート（認証・IP 制限付き）配下のファイルを配れた。同じ深さはパスの順（設定の順が変わった
+        // だけのリロードで表を作り直してキャッシュを捨てない）
+        next.sort_by(|a, b| {
+            b.root
+                .components()
+                .count()
+                .cmp(&a.root.components().count())
+                .then_with(|| a.root.cmp(&b.root))
+        });
+        // 前の設定のルート（表にあった・開けなかった）で今の設定に無いものは、猶予の間、登録されていないルートに残す。
+        // 設定に戻したルートと期限の過ぎたものは一覧から外す（前に外して期限の残るルートの期限は延ばさない）
+        let now = Instant::now();
+        let configured_now =
+            |p: &Path| next.iter().any(|r| r.root == p) || unopened.iter().any(|u| u == p);
+        reg.retired
+            .retain(|(p, deadline)| *deadline > now && !configured_now(p.as_path()));
+        let leaving: Vec<PathBuf> = current
+            .roots
+            .iter()
+            .map(|r| &r.root)
+            .chain(&reg.unopened)
+            .filter(|p| !configured_now(p.as_path()))
+            .filter(|p| !reg.retired.iter().any(|(q, _)| q == *p))
+            .cloned()
+            .collect();
+        let deadline = now + retired_grace();
+        reg.retired
+            .extend(leaving.into_iter().map(|p| (p, deadline)));
+        reg.unopened = unopened;
+        changed |= publish(&mut reg, next);
+        start_sweeper(&mut reg);
+        changed
+    }
+
+    /// 表のルート `roots` と、開けなかったルート・猶予の間のルート（`holes`）の表を、今の表と違えば公開する（`REOPEN` を
+    /// 握って呼ぶ）。ルートの集合が変わったか、登録されていないルートの集合が変わって空でなければ `true`
+    fn publish(reg: &mut Registry, roots: Vec<&'static LinuxRoot>) -> bool {
+        let mut holes: Vec<PathBuf> = reg
+            .unopened
+            .iter()
+            .chain(reg.retired.iter().map(|(p, _)| p))
+            .cloned()
+            .collect();
+        holes.sort();
+        holes.dedup();
+        let current = table();
+        let same_roots = current.roots.len() == roots.len()
+            && current
+                .roots
+                .iter()
+                .zip(&roots)
+                .all(|(a, b)| std::ptr::eq(*a, *b));
+        let same_holes = current.holes == holes;
+        if same_roots && same_holes {
+            return false;
+        }
+        let t = match reg.tables.iter().copied().find(|t| t.same(&roots, &holes)) {
+            Some(t) => t,
+            None => {
+                let t: &'static Table = Box::leak(Box::new(Table { roots, holes }));
+                reg.tables.push(t);
+                t
+            }
+        };
+        LINUX_ROOTS.store(std::ptr::from_ref(t).cast_mut(), Ordering::Release);
+        !same_roots || (!same_holes && !t.holes.is_empty())
+    }
+
+    /// 期限の過ぎたルートを猶予の一覧から外し、登録されていないルートを作り直して公開する（`REOPEN` を握って呼ぶ）。
+    ///
+    /// 静的配信のキャッシュは捨てない。猶予の間にそのルートの下で入れたエントリは、canonicalize の経路で開いたもの（正規化
+    /// したパスを持ち、ヒットのたびに要求のルートの正規化した基準で判定する）だけで、外側のルートの dirfd で開いたものは
+    /// 共有しない（`is_strictest_root`。B-595）。期限切れは判定を緩めるだけ（外側のルートの dirfd で開けるパスが増える）
+    /// なので、前に入れたエントリが使えなくなることも、使ってはいけなくなることも無い
+    fn expire(reg: &mut Registry, now: Instant) {
+        let before = reg.retired.len();
+        reg.retired.retain(|(_, deadline)| *deadline > now);
+        if reg.retired.len() != before {
+            let roots = table().roots.clone();
+            let _ = publish(reg, roots);
+        }
+    }
+
+    /// 猶予の間のルートがあれば、期限切れを片付けるスレッドを起こす（`REOPEN` を握って呼ぶ。動いていれば何もしない）
+    fn start_sweeper(reg: &mut Registry) {
+        if reg.retired.is_empty() || reg.sweeping {
+            return;
+        }
+        match std::thread::Builder::new()
+            .name("veil-root-grace".into())
+            .spawn(sweep)
+        {
+            Ok(_) => reg.sweeping = true,
+            Err(e) => warn!(
+                "static files: could not start the thread that ends the grace period of removed static roots ({}); \
+                 paths below them are resolved with canonicalize() until a later configuration load",
+                e
+            ),
+        }
+    }
+
+    /// 期限切れを片付けるスレッドの本体。一番早い期限まで眠り、`REOPEN` を握って片付ける。猶予の間のルートが無くなったら
+    /// 終わる（ライブラリとして組み込んだときも残らない）。眠る間は `REOPEN` を握らない（リロード・監視の開き直しを
+    /// 止めない）。眠る間にリロードが一覧と表を書き換えても、起きてから今の一覧と今の表で作り直す
+    fn sweep() {
+        // ファイルを使わない（期限を見て表を公開するだけ）。リロードのスレッド（Landlock の外）が作るので自分に掛ける
+        crate::security::landlock_restrict_current_thread();
+        loop {
+            let wait = {
+                let mut reg = lock_reopen();
+                let now = Instant::now();
+                expire(&mut reg, now);
+                match reg.retired.iter().map(|(_, deadline)| *deadline).min() {
+                    Some(deadline) => deadline.saturating_duration_since(now),
+                    None => {
+                        reg.sweeping = false;
+                        return;
+                    }
+                }
+            };
+            // 理由付き allow: 期限まで待つだけの専用スレッド（データプレーンではない）
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(wait);
+        }
     }
 
     /// 登録済みのルート `root`（パスの文字列が表と一致するもの）だけを開き直す（ディスクの監視のスレッド。B-546）。
     /// 表に無ければ `None`
     #[cfg(feature = "cache")]
     pub(super) fn reopen_root(root: &Path) -> Option<Reopen> {
-        let r = LINUX_ROOTS.get()?.iter().find(|r| r.root == root)?;
+        // 表を書き換えるのは排他を握った `update` だけなので、握ってから今の表を引く（B-582: リロードで足したルートも入る）
         let _serial = lock_reopen();
+        let r = table().roots.iter().copied().find(|r| r.root == root)?;
         let result = reopen(r);
         // B-584: 次のリロードが同じ付け替えを数え直さないよう、今の先を記録する（開き直しの排他の中で）
         if matches!(result, Reopen::Replaced) {
@@ -963,21 +1236,16 @@ mod linux_impl {
         Ok((file, meta))
     }
 
-    /// `root` が dirfd の表にあるか（openat2 の可否は見ない。B-431）
-    pub(super) fn in_table(root: &Path) -> bool {
-        LINUX_ROOTS
-            .get()
-            .is_some_and(|roots| roots.iter().any(|r| r.root == root))
-    }
-
     /// `full_path` を開くのに使う登録済みのルート（前方一致した最初の = 最も深いもの）。その間にある登録されて
-    /// いないルートの下なら使わない（B-431）
+    /// いないルートの下なら使わない（B-431。表と同じ 1 回の読み取りの集合で判定する。B-582）
     fn any_root(full_path: &Path) -> Option<&'static LinuxRoot> {
-        let r = LINUX_ROOTS
-            .get()?
+        let t = table();
+        let r = t
+            .roots
             .iter()
+            .copied()
             .find(|r| full_path.starts_with(&r.root))?;
-        (!super::below_unregistered_root(&r.root, full_path)).then_some(r)
+        (!t.shadows(&r.root, full_path)).then_some(r)
     }
 
     /// `full_path` が登録済み静的ルート配下かどうかを syscall なしで判定する（B-65）。
@@ -993,10 +1261,7 @@ mod linux_impl {
         if openat2_unavailable() {
             return false;
         }
-        match LINUX_ROOTS.get() {
-            Some(roots) => roots.iter().any(|r| r.root == root),
-            None => false,
-        }
+        table().roots.iter().any(|r| r.root == root)
     }
 
     /// `root` の登録済み dirfd に対してのみ相対 open する高速経路（F-154）。
@@ -1010,8 +1275,7 @@ mod linux_impl {
         if openat2_unavailable() {
             return None;
         }
-        let roots = LINUX_ROOTS.get()?;
-        let r = roots.iter().find(|r| r.root == root)?;
+        let r = table().roots.iter().copied().find(|r| r.root == root)?;
         let rel = full_path.strip_prefix(root).ok()?;
         let rel_c = match path_to_rel_cstring(rel) {
             Ok(c) => c,
@@ -1031,14 +1295,15 @@ mod linux_impl {
         })
     }
 
-    /// 登録済み dirfd を使う高速経路（ホットパス用。ルート open をやり直さない）。
-    /// `full_path` を含む登録済みルートのうち最も深いもの（ルートは深い順に並ぶ）
-    pub(super) fn strictest_root(full_path: &Path) -> Option<&'static Path> {
-        LINUX_ROOTS
-            .get()?
+    /// `root` が `full_path` を含む登録済みルートのうち最も深いもの（ルートは深い順に並ぶ）で、その間に登録されていない
+    /// ルートが無いか（B-321・B-595。表と集合は同じ 1 回の読み取りから）
+    pub(super) fn is_strictest_root(root: &Path, full_path: &Path) -> bool {
+        let t = table();
+        t.roots
             .iter()
             .find(|r| full_path.starts_with(&r.root))
-            .map(|r| r.root.as_path())
+            .is_none_or(|r| r.root == root)
+            && !t.shadows(root, full_path)
     }
 
     pub(super) fn open_for_request(
@@ -1172,7 +1437,7 @@ mod linux_impl {
         }
         let r = match root {
             // ルート指定（`open_in_root` と同じ。そのルートの dirfd だけ）
-            Some(root) => LINUX_ROOTS.get()?.iter().find(|r| r.root == root)?,
+            Some(root) => table().roots.iter().copied().find(|r| r.root == root)?,
             // `open_for_request` と同じルート（前方一致した最初の = 最も深いもの。B-431）
             None => any_root(full_path)?,
         };
@@ -1290,6 +1555,40 @@ mod linux_impl {
     #[cfg(test)]
     pub(super) fn reset_for_test() {
         OPENAT2_UNAVAILABLE.store(false, Ordering::Relaxed);
+    }
+
+    /// 試験: 猶予を `grace` にする（`Duration::ZERO` で `RETIRED_GRACE` に戻す）
+    #[cfg(test)]
+    pub(super) fn set_grace_for_test(grace: Duration) {
+        GRACE_FOR_TEST_MS.store(grace.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// 試験: 今の表のルートと登録されていないルート
+    #[cfg(test)]
+    pub(super) fn table_for_test() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let t = table();
+        (
+            t.roots.iter().map(|r| r.root.clone()).collect(),
+            t.holes.clone(),
+        )
+    }
+
+    /// 試験: 猶予の一覧と、期限切れを片付けるスレッドが動いているか
+    #[cfg(test)]
+    pub(super) fn retired_for_test() -> (Vec<PathBuf>, bool) {
+        let reg = lock_reopen();
+        (
+            reg.retired.iter().map(|(p, _)| p.clone()).collect(),
+            reg.sweeping,
+        )
+    }
+
+    /// 試験: 猶予を待たずに全部の期限を過ぎたことにする（片付けるスレッドと同じ `expire`）
+    #[cfg(test)]
+    pub(super) fn expire_for_test() {
+        let mut reg = lock_reopen();
+        let later = Instant::now() + retired_grace() + Duration::from_secs(1);
+        expire(&mut reg, later);
     }
 }
 
@@ -1606,5 +1905,167 @@ mod tests {
         let dir = tempdir().unwrap();
         let (_file, meta) = open_beneath(dir.path(), Path::new("")).expect("root 自身を開ける");
         assert!(meta.is_dir());
+    }
+
+    /// 自分（この試験の実行ファイル）を子プロセスとして起動し、`test` だけを走らせる。静的ルートの表はプロセスに 1 つで、
+    /// 同じプロセスの他の試験（`static_file` の登録済みのルート）と並べて書き換えない
+    #[cfg(target_os = "linux")]
+    fn run_in_child(test: &str, child_env: &str) {
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(child_env, "1")
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed ({}): stdout: {stdout} stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // 名前を間違えると 0 件のまま成功する
+        assert!(
+            stdout.contains("1 passed"),
+            "the child did not run {test}: {stdout}"
+        );
+        // 子の出力（飛ばした理由など）を親の出力にも出す
+        print!("{stdout}");
+    }
+
+    /// 入れ子のルートの木: `outer/inner/link -> ../private/secret.txt`（内側のルートの外・外側のルートの中）と、別の木の
+    /// ルート `other`
+    #[cfg(target_os = "linux")]
+    fn nested_roots() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(outer.join("private")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(outer.join("private").join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink("../private/secret.txt", inner.join("link")).unwrap();
+        (dir, outer, inner, other)
+    }
+
+    /// B-582: リロードで外した入れ子のルートは、猶予の間は登録されていないルート（B-431）: その下のパスを外側のルートの
+    /// dirfd で開かない（パスで開く経路は「決められない」で canonicalize の経路へ回す）。猶予の間に足し直すと表に戻り、
+    /// 期限を過ぎると外側の dirfd で開く（集合は空に戻る）。B-595: 猶予の間は外側のルートで開いたものを共有しない。
+    ///
+    /// 以前は外した直後から外側の dirfd で開いたので、前の設定で外したルートへ振り分けた HTTP/1.1 の要求が、外したルートの
+    /// 外（外側のルートの中）を指すリンクを外したルートの方針で配り得た
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b582_removed_nested_root_stays_unregistered_for_the_grace_period() {
+        const CHILD: &str = "VEIL_B582_GRACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_in_child(
+                "cache::resolve::tests::b582_removed_nested_root_stays_unregistered_for_the_grace_period",
+                CHILD,
+            );
+            return;
+        }
+        let (_dir, outer, inner, _other) = nested_roots();
+        let link = inner.join("link");
+        let secret = outer.join("private").join("secret.txt");
+        set_configured_roots(&[outer.clone(), inner.clone()]);
+        if open_beneath_for_request(&secret).is_none() {
+            println!("skipped: openat2 is not available");
+            return;
+        }
+        // 内側のルートが表にある: 内側の dirfd で開き、内側の外を指すリンクを断る
+        assert!(matches!(open_beneath_for_request(&link), Some(Err(_))));
+        assert!(is_strictest_root(&inner, &link));
+        assert!(!is_strictest_root(&outer, &link));
+
+        // リロードで内側のルートを外す
+        assert!(set_configured_roots(std::slice::from_ref(&outer)));
+        assert_eq!(
+            linux_impl::table_for_test(),
+            (vec![outer.clone()], vec![inner.clone()])
+        );
+        assert_eq!(
+            linux_impl::retired_for_test(),
+            (vec![inner.clone()], true),
+            "the reload starts the thread that ends the grace period"
+        );
+        assert!(!has_fast_path(&link));
+        assert!(open_beneath_for_request(&link).is_none());
+        assert!(open_cached_for_request(&link).is_none());
+        assert!(!is_strictest_root(&outer, &link));
+        // 外したルートの外は今までどおり外側の dirfd で開く
+        assert!(matches!(open_beneath_for_request(&secret), Some(Ok(_))));
+        assert!(is_strictest_root(&outer, &secret));
+
+        // 猶予の間に足し直す: 表に戻り、猶予の一覧から外れる
+        assert!(set_configured_roots(&[outer.clone(), inner.clone()]));
+        assert_eq!(
+            linux_impl::table_for_test(),
+            (vec![inner.clone(), outer.clone()], vec![])
+        );
+        assert!(linux_impl::retired_for_test().0.is_empty());
+        assert!(matches!(open_beneath_for_request(&link), Some(Err(_))));
+
+        // もう一度外して、猶予を待たずに期限を過ぎたことにする: 外側の dirfd で開き、外側のルートで開いたものを共有する
+        assert!(set_configured_roots(std::slice::from_ref(&outer)));
+        assert!(open_beneath_for_request(&link).is_none());
+        linux_impl::expire_for_test();
+        assert_eq!(linux_impl::table_for_test(), (vec![outer.clone()], vec![]));
+        assert!(has_fast_path(&link));
+        let (mut file, _) = open_beneath_for_request(&link)
+            .expect("resolved through the outer dirfd")
+            .expect("inside the outer root");
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        assert_eq!(text, "secret");
+        assert!(is_strictest_root(&outer, &link));
+        // 同じ設定のリロードは何も変えない（期限の過ぎたルートを残し直さない）
+        assert!(!set_configured_roots(std::slice::from_ref(&outer)));
+        assert_eq!(linux_impl::table_for_test(), (vec![outer.clone()], vec![]));
+    }
+
+    /// B-582: 猶予は片付けるスレッドが期限に終え、猶予の一覧が空になるとスレッドも終わる。眠る間のリロードが足し直した
+    /// ルートは表に残る（起きてから今の一覧と今の表で作り直す）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b582_grace_period_ends_by_itself_and_keeps_later_reloads() {
+        const CHILD: &str = "VEIL_B582_SWEEP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_in_child(
+                "cache::resolve::tests::b582_grace_period_ends_by_itself_and_keeps_later_reloads",
+                CHILD,
+            );
+            return;
+        }
+        let (_dir, outer, inner, other) = nested_roots();
+        linux_impl::set_grace_for_test(std::time::Duration::from_millis(1500));
+        set_configured_roots(&[outer.clone(), inner.clone(), other.clone()]);
+        set_configured_roots(&[outer.clone(), other.clone()]);
+        assert_eq!(linux_impl::table_for_test().1, vec![inner.clone()]);
+        // 猶予の間に `inner` を足し直し、`other` を外す
+        set_configured_roots(&[outer.clone(), inner.clone()]);
+        assert_eq!(
+            linux_impl::table_for_test(),
+            (vec![inner.clone(), outer.clone()], vec![other.clone()])
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline
+            && (!linux_impl::table_for_test().1.is_empty() || linux_impl::retired_for_test().1)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            linux_impl::table_for_test(),
+            (vec![inner.clone(), outer.clone()], vec![]),
+            "the grace period of `other` ended and `inner` stayed in the table"
+        );
+        assert_eq!(
+            linux_impl::retired_for_test(),
+            (vec![], false),
+            "the thread ended"
+        );
+        // 次に外したルートはまたスレッドを起こす
+        set_configured_roots(std::slice::from_ref(&outer));
+        assert_eq!(linux_impl::retired_for_test(), (vec![inner.clone()], true));
     }
 }

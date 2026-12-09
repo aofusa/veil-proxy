@@ -121,6 +121,7 @@ applies to the thread that installs it and to the threads that thread creates af
 | ACME HTTP-01 challenge responder | Inside: the listener is bound at startup, the threads that read requests are created after the sandbox |
 | File offload pool (the workers' blocking file operations and name resolution) | Inside: each pool thread applies the ruleset to itself before a job, whichever thread created the pool |
 | Health checks, Proxy-Wasm tick, Proxy-Wasm gRPC and Proxy-Wasm epoch threads | Inside: started earlier, they apply the ruleset to themselves once it exists |
+| Grace period of static roots removed by a reload (Linux; it runs for a minute after such a reload) | Inside: the reload thread creates it, and it applies the ruleset to itself before it does anything |
 | Logging, signal handling, configuration reload, certificate reload, VDS, ACME issuance, cache cleanup, access log writer, OpenTelemetry exporter | Outside: covered by seccomp only |
 
 The threads outside Landlock read or write files that the ruleset is not meant to cover: the configuration,

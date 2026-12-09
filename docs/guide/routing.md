@@ -353,13 +353,13 @@ the route from (the same reopen as a reload) before it rebuilds the cached entri
   of the old directory in the open-file cache and the static content cache are dropped on that reload, with or
   without `watch`.
 - With `watch = true` on Linux, the same happens as soon as the link is replaced; this covers the link that is the
-  last component of `path` (a link higher up in `path` still needs a reload) for routes present at startup. If the
-  new target does not exist yet or cannot be opened, veil keeps serving the previous directory, logs a warning, and
-  switches when the target appears (or on reload). A route added by a reload is refused (403) after a switch until
-  the next reload.
+  last component of `path` (a link higher up in `path` still needs a reload), for routes present at startup and
+  routes added by a reload alike. If the new target does not exist yet or cannot be opened, veil keeps serving the
+  previous directory, logs a warning, and switches when the target appears (or on reload).
 - Without `watch`, veil does not serve the new directory until the reload. On Linux it keeps serving the directory
-  resolved at the last load; on macOS, OpenBSD, NetBSD and Windows, and for a route added by a reload, requests
-  below the switched link can be refused (403). `watch` does not change this on those systems.
+  resolved at the last load (also for a route added by a reload); on macOS, OpenBSD, NetBSD and Windows, and on
+  FreeBSD for a route added by a reload, requests below the switched link can be refused (403). `watch` does not
+  change this on those systems.
 - With Landlock, put the directory that holds the releases (`/var/www`) in `landlock_read_paths`, not the link: a
   rule for the link covers only the directory the link pointed to at startup. `watch` does not switch to a target
   outside `landlock_read_paths` (warning, previous directory kept); after a reload its files cannot be served (404).
