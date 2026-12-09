@@ -65,6 +65,24 @@ fn log_h1_refusal(
     );
 }
 
+/// 断って閉じる要求の本文が、まだ読んでいない形で残っているか（B-592）。`Transfer-Encoding` があるか、`Content-Length` が
+/// 読み取り済みの本文（`buffered`）より大きいか読めない値のとき `true`。未読のデータを残して close すると RST になり、
+/// 書いた応答が相手に届かない（B-102）ので、`true` のときは `lingering_drain_before_close` を通す。断る枝だけから呼ぶ
+#[cold]
+fn unread_body_may_follow(headers: &[(Bytes, Bytes)], buffered: usize) -> bool {
+    headers.iter().any(|(name, value)| {
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            true
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            crate::http_utils::parse_content_length(value)
+                .and_then(|n| usize::try_from(n).ok())
+                .is_none_or(|n| n > buffered)
+        } else {
+            false
+        }
+    })
+}
+
 /// ヘッダを読み切る前に断る要求（431・414）のアクセスログの method と要求先: 届いている要求行の最初の 2 語（要求行が
 /// まだ届いていなければ空。B-557）
 #[cold]
@@ -293,6 +311,8 @@ pub(super) async fn handle_requests(
                 // B-579: アクセスログ・メトリクスに記録する（要求行の前なので、method と要求先は届いていれば要求行から）
                 let (method, target) = request_line_method_target(&accumulated);
                 log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
+                // B-592: 空行を送り続ける相手の未読のデータを読み捨ててから閉じる（RST で 400 が消えない）
+                lingering_drain_before_close(&mut tls_stream).await;
                 return;
             }
             if accumulated.is_empty() {
@@ -432,6 +452,11 @@ pub(super) async fn handle_requests(
                                         400,
                                         client_ip,
                                     );
+                                    // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 400 が消えない）
+                                    if unread_body_may_follow(&headers_for_proxy, accumulated.len())
+                                    {
+                                        lingering_drain_before_close(&mut tls_stream).await;
+                                    }
                                     return;
                                 }
                             }
@@ -449,6 +474,10 @@ pub(super) async fn handle_requests(
                                 400,
                                 client_ip,
                             );
+                            // B-592: 本文が続いているなら読み捨ててから閉じる
+                            if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                                lingering_drain_before_close(&mut tls_stream).await;
+                            }
                             return;
                         }
                     };
@@ -477,6 +506,10 @@ pub(super) async fn handle_requests(
                         400,
                         client_ip,
                     );
+                    // B-592: 本文が続いているなら読み捨ててから閉じる
+                    if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                        lingering_drain_before_close(&mut tls_stream).await;
+                    }
                     return;
                 }
 
@@ -501,6 +534,10 @@ pub(super) async fn handle_requests(
                                 400,
                                 client_ip,
                             );
+                            // B-592: 本文が続いているなら読み捨ててから閉じる
+                            if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                                lingering_drain_before_close(&mut tls_stream).await;
+                            }
                             return;
                         }
                     }
@@ -533,6 +570,10 @@ pub(super) async fn handle_requests(
                             400,
                             client_ip,
                         );
+                        // B-592: 本文が続いているなら読み捨ててから閉じる
+                        if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                            lingering_drain_before_close(&mut tls_stream).await;
+                        }
                         return;
                     }
                 };
@@ -625,6 +666,10 @@ pub(super) async fn handle_requests(
                         400,
                         client_ip,
                     );
+                    // B-592: 本文が続いているなら読み捨ててから閉じる
+                    if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                        lingering_drain_before_close(&mut tls_stream).await;
+                    }
                     return;
                 }
 
@@ -756,6 +801,10 @@ pub(super) async fn handle_requests(
                             404,
                             client_ip,
                         );
+                        // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 404 が消えない）
+                        if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
+                            lingering_drain_before_close(&mut tls_stream).await;
+                        }
                         return;
                     }
                 };
@@ -908,6 +957,8 @@ pub(super) async fn handle_requests(
                                 400,
                                 client_ip,
                             );
+                            // B-592: 壊れた chunked の本文はまだ送られてくる。読み捨ててから閉じる
+                            lingering_drain_before_close(&mut tls_stream).await;
                             return;
                         }
                         _ => None,
@@ -1538,6 +1589,8 @@ pub(super) async fn handle_requests(
                 // `Invalid` は蓄積を変えない）
                 let (method, target) = request_line_method_target(&accumulated);
                 log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
+                // B-592: 解析できなかった要求は本文の有無が分からない。読み捨ててから閉じる（RST で 400 が消えない）
+                lingering_drain_before_close(&mut tls_stream).await;
                 return;
             }
         }

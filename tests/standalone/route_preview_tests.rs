@@ -2119,6 +2119,151 @@ fn b591_h1_cleartext_allow_http_false_426_is_logged_once() {
     b591_cleartext_refusal_is_logged_once(false, "allow_http = false", 426);
 }
 
+/// B-592 の試験が使う接続（平文か TLS）
+trait B592Stream: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> B592Stream for T {}
+
+/// B-592 の試験のクライアント: `head` と `body` を 1 回で書き（書けなくなったらやめる）、応答を読まずに 300ms 待ってから
+/// 接続の終わりまで読む。`tls` は TLS（ALPN `http/1.1`）で、そうでなければ平文（平文のリスナーは要求行の形に見えない先頭を
+/// h2c の誤りとして断るので、要求行の前の空行は TLS で送る）。戻り値は (読み取りの結果, 読んだバイト列)
+fn b592_send_unread(
+    ports: Ports,
+    tls: bool,
+    head: &[u8],
+    body: &[u8],
+) -> (std::io::Result<usize>, Vec<u8>) {
+    let port = if tls { ports.tls } else { ports.clear };
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut stream: Box<dyn B592Stream> = if tls {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+        Box::new(rustls::StreamOwned::new(conn, sock))
+    } else {
+        Box::new(sock)
+    };
+    let mut all = head.to_vec();
+    all.extend_from_slice(body);
+    if stream.write_all(&all).is_ok() {
+        let _ = stream.flush();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut raw = Vec::new();
+    let r = stream.read_to_end(&mut raw);
+    (r, raw)
+}
+
+/// B-592: veil が本文を読まずに断って閉じる要求（400・404）は、本文が送られている途中でも、送られてくる本文を読み捨ててから閉じる。
+/// 応答を読まずに待っていたクライアントも、応答を最後まで読め、接続は終わりで閉じる（以前は未読の本文を残して閉じ、RST で応答が消えた）。
+/// 要求行の前の空行（TLS）・見出しの解析の誤り・要求先の形・`Content-Length` の重複と不正な値・CL と TE の併用・チャンクの形・Host が無い・
+/// ルートの無い 404。各 1 回だけ数える
+#[test]
+fn b592_h1_closing_errors_deliver_the_answer_while_the_body_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    // `/r/*` だけ（ルートの無い 404 を返すため、全部を受けるルートは置かない）
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let body = vec![b'p'; B580_SENT];
+    // 要求行の前の空行は、veil の読み取りのバッファ（64 KiB）より多く送る
+    let newlines = "\r\n".repeat(B580_SENT);
+    let cases: Vec<(&str, Vec<u8>, &[u8], u16)> = vec![
+        ("leading newlines (TLS)", Vec::new(), newlines.as_bytes(), 400),
+        (
+            "unparsable head",
+            b"GET /r/x HTTP/1.1\r\nBad Header Line\r\n\r\n".to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "request target",
+            b"POST foo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "duplicate content-length",
+            b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nContent-Length: 65536\r\n\r\n"
+                .to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "bad content-length",
+            b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n".to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "content-length and transfer-encoding",
+            b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "no host",
+            b"POST /r/x HTTP/1.1\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "malformed chunk",
+            b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+            &body,
+            400,
+        ),
+        (
+            "no route",
+            b"POST /nothing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            404,
+        ),
+    ];
+    // 全部の場合を試して、失敗は最後にまとめて出す（どの場合が RST になったかが分かる）
+    let mut failures: Vec<String> = Vec::new();
+    for (what, head, body, want) in &cases {
+        let (read, raw) = b592_send_unread(ports, what.ends_with("(TLS)"), head, body);
+        if let Err(e) = &read {
+            failures.push(format!(
+                "{what}: the answer could not be read to the end: {e}; got {} bytes",
+                raw.len()
+            ));
+            continue;
+        }
+        match parse_http1_response(&raw) {
+            Ok(r) if r.status == *want => {}
+            other => failures.push(format!("{what}: expected {want}, got {other:?}")),
+        }
+        let responses = raw.windows(9).filter(|w| w == b"HTTP/1.1 ").count();
+        if responses != 1 {
+            failures.push(format!("{what}: {responses} responses: {raw:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 400), 8, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 404), 1, "{metrics}");
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS
