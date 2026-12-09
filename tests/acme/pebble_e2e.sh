@@ -38,7 +38,10 @@ cat > "$WORK/pebble.json" <<'JSON'
   "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
   "httpPort": 5002, "tlsPort": 5001, "ocspResponderURL": "", "externalAccountBindingRequired": false}}
 JSON
-docker run -d --name "$PEBBLE" --network host -e PEBBLE_VA_NOSLEEP=1 \
+# B-620: Pebble は検証の先の名前（$DOMAIN）を自分で引く。`*.localhost` をループバックへ解決するのは systemd-resolved の
+# スタブだけなので、コンテナの resolv.conf が上流の DNS を直接指す環境では「no such host」で検証が失敗する。
+# コンテナの /etc/hosts に書いて、環境の DNS に頼らない
+docker run -d --name "$PEBBLE" --network host --add-host "$DOMAIN:127.0.0.1" -e PEBBLE_VA_NOSLEEP=1 \
   -v "$WORK/pebble.json:/test/config/pebble-config.json:ro" \
   ghcr.io/letsencrypt/pebble:latest -config /test/config/pebble-config.json >/dev/null
 for _ in $(seq 1 50); do curl -s --cacert "$WORK/pebble.minica.pem" https://localhost:14000/dir >/dev/null && break; sleep 0.2; done

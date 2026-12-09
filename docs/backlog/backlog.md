@@ -995,6 +995,7 @@
 | B-601 | P2 | 未着手（2026-12-09。B-590〜B-593 の見直しで見つけた。コードの読みで確かめた） | [bugs/B-601-h1-lingering-drain-never-yields-on-userspace-tls.md](bugs/B-601-h1-lingering-drain-never-yields-on-userspace-tls.md) | 閉じる前の読み捨て（`lingering_drain_before_close`）は、ユーザー空間の TLS でデータが届き続ける間、実行器へ戻らず（バイト数の上限も無い）、最長 2 秒ワーカーを手放さない。断って閉じる経路の全部が入口（B-580・B-592・B-593 で増えた）。読めた周回ごとに譲り、バイト数に上限を付ける |
 | B-602 | P3 | 未着手（2026-12-09。B-590〜B-593 の見直しで報告された。コードの読み） | [bugs/B-602-h1-buffering-507-followed-by-502.md](bugs/B-602-h1-buffering-507-followed-by-502.md) | `buffering = "full"` で上流の応答が上限を超えると、507 を書いた後に `write_gateway_error` が 502 も書く（「何も送っていない」をステータスと大きさから推測している） |
 | B-603 | P2 | 修正済み（2026-12-09、integ/v0120-wave6。nightly の依存の検査が落ちて見つけた） | [bugs/B-603-serde-1-0-229-yanked.md](bugs/B-603-serde-1-0-229-yanked.md) | `serde`・`serde_core`・`serde_derive` 1.0.229 が上流で yank され、nightly の cargo-audit（yank も失敗にする）が落ちた。B-576 で `serde_json` を上げたときに 13 個の `Cargo.lock`（`examples/api/`・`tests/api/grpc_client`・`tools/api-bench/`・`tools/tokio-compat/ecosystem`・`tools/vds/server`）が 1.0.229 になっていた。1.0.230 へ上げた |
+| B-620 | P3 | 修正済み（2026-12-09、integ/v0120-wave8b。nightly の ACME の E2E が 1 回落ちて見つけた） | [bugs/B-620-acme-e2e-depends-on-runner-dns-for-localhost-name.md](bugs/B-620-acme-e2e-depends-on-runner-dns-for-localhost-name.md) | ACME の E2E（`tests/acme/pebble_e2e.sh`）は Pebble が `veil.localhost` を DNS で引けることに頼っていた。コンテナの resolv.conf が上流の DNS を直接指すランナーでは「no such host」で検証が失敗する。Pebble のコンテナに `--add-host` で名前を渡す |
 
 ---
 
