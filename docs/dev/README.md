@@ -28,60 +28,20 @@
   [examples/config.toml](../../examples/config.toml) に書く。`docs/guide/` は利用者向けで、チケット番号・内部の実装・
   `docs/backlog/` への参照を書けない（`tools/lint/check-user-docs.py` が検査する）。開発者向けの不変条件はここに書く。
 - **検査**: `python3 tools/lint/check-agents-md.py` が、`AGENTS.md` の憲章（`## ディレクトリ構成` より前）が変わって
-  いないこと、`## ディレクトリ構成` の章が表 1 つだけで、チケット番号・版番号が無く、1 列目に書いたパスが在ること、
-  `AGENTS.md` とこのディレクトリの文書の相対リンクが切れていないことを確かめる（表の 2 列目の文の中身は機械では見ない。
-  規則を書き込んでいないかはレビューで見る）。憲章そのものの改定は、リポジトリの所有者が明示的に承認したときだけ行う
+  いないこと、`## ディレクトリ構成` の章が表 1 つだけ（見出しの行・区切りの行・1 行以上の行。どの行も 2 列）で、
+  チケット番号・版番号が無く、1 列目に書いたパスが在ること、`AGENTS.md` とこのディレクトリの下（サブディレクトリも）の
+  文書の相対リンクが切れていないことを確かめる（表の 2 列目の文の中身は機械では見ない。規則を書き込んでいないかは
+  レビューで見る）。憲章そのものの改定は、リポジトリの所有者が明示的に承認したときだけ行う
   （承認を受けた人が `--print-hash` の値で検査の `FROZEN_SHA256` を書き換える。作業の中で書き換えない）。憲章がリンクする
   文書（`docs/dev/README.md`・`docs/guide/README.md`・`examples/config.toml` など）を動かす・名前を変えるのも、憲章の改定になる。
 
 ## 背景の資料
 
-憲章にする前の AGENTS.md の冒頭は、次の文だった（参照先の一覧は今も同じ）。
-
-> AI エージェントおよびコントリビュータ向けの **最小指針**。利用者向けの説明は [README.md](../../README.md) と
-> [docs/guide/](../guide/README.md)（日本語は [docs/guide/ja/](../guide/ja/README.md)）、フィーチャー定義は
-> [Cargo.toml](../../Cargo.toml) の `[features]`。各規則の背景（実測値・事故の経緯）は
-> [docs/history/](../history/README.md) と `docs/backlog/` の各チケットにある。
-
-詳細な経緯は括弧内のチケットと [docs/history/AGENTS-archive-2026-10.md](../history/AGENTS-archive-2026-10.md)。
-憲章にする前（2026-12）の AGENTS.md の全文は [docs/history/AGENTS-archive-2026-12.md](../history/AGENTS-archive-2026-12.md)。
-
-## 憲章にする前の文面（プロジェクトの事実・設計哲学・ホットパス絶対規則）
-
-今の文面は [AGENTS.md](../../AGENTS.md) にある。憲章は、ファイルの場所が変わっても書き換えずに済むよう、ファイル単位の
-パスを本文に持たない（場所は `## ディレクトリ構成` の表）。憲章にする前は、次のようにファイルの場所つきで書いていた。
-
-プロジェクトの事実:
-
-> - クレート名 `veil`（ディレクトリ名 `veil-proxy`）。リリースバイナリは `target/release/veil`。
-> - **ライブラリ + バイナリ構成**。mod 宣言・公開 API は [src/lib.rs](../../src/lib.rs)、サーバ起動配線は
->   [src/entry.rs](../../src/entry.rs)（`veil::run()`）、[src/main.rs](../../src/main.rs) は `veil::run()` を呼ぶだけ。
-> - 設定は TOML（`serde`）。全キーのリファレンスは [examples/config.toml](../../examples/config.toml)（`src/config/` と同期。設定の型は `src/config/mod.rs`）。
-
-設計哲学:
-
-> **Rust の安全性を土台に、Linux カーネル（io_uring、kTLS、seccomp、Landlock、ソケット/CBPF）とユーザー空間を
-> 噛み合わせ、HTTP/1.1・2・3 のデータプレーンを tokio/monoio なしで高スループット化・ゼロコピー化する。
-> io_uring は `src/runtime/` の独自実装（libc + bytes のみ）で直接操作する。開発効率を度外視して最大限の性能を
-> 目指し、かつ運用で効く動的設定・観測・拡張（Proxy-Wasm）まで載せる。**
->
-> 変更・レビューでは個別機能だけでなく **ここに反しないか** を意識する。
-
-ホットパス絶対規則:
-
-> データプレーン（接続受理〜リクエスト/レスポンス転送〜TLS/HTTP/2/HTTP/3/WASM〜バックエンド I/O。
-> 1 リクエスト / 1 コネクションあたり実行される全コード）では次を守る。
->
-> - **同期処理（ブロッキング呼び出し）禁止。** I/O・待機・syscall は `src/runtime/` の非同期 API（`.await`）で行う。
->   `std::net`・ブロッキング `read/write/connect`・同期 DNS・`block_on`・`std::thread::sleep`・同期ロック待ちを置かない。
->   対応する io_uring オペコードが無いブロッキング処理は `src/runtime/offload.rs` の `offload()` へ退避する
->   （**新規 io_uring オペコードを増やしてセキュリティサーフェスを広げない**）。WASM 等の CPU バウンド処理も協調的に yield する。
-> - **アロケーション禁止（性能上必要な場合を除く）。** リクエストごとの `Vec`/`String`/`HashMap`/`Box`、
->   `to_vec()`/`to_string()`/ディープ `clone()`/`format!`/`collect()` を増やさない。
-> - **ゼロコピー徹底。** `Bytes`/`BytesMut`、`src/pool.rs` のスレッドローカルプール、`splice(2)`/`sendfile(2)` を使う。
-> - **リクエストごとのログを `info!` 以上で出さない**（既定レベルで毎リクエスト出力される。必要なら `debug!`）。
-> - **難易度や保守性を理由に妥協しない。** 満たせない設計なら設計自体をやり直す。
-> - 変更のたびに「これはホットパスか？」を自問する。
+- 各規則の背景（実測値・事故の経緯）は、括弧内のチケット（[docs/backlog/](../backlog/backlog.md)）にある。
+- 憲章にする前（2026-12）の AGENTS.md の全文は [docs/history/AGENTS-archive-2026-12.md](../history/AGENTS-archive-2026-12.md)、
+  2026-10 に整理する前の全文（各不変条件の実測値・事故の経緯・計測の落とし穴）は
+  [docs/history/AGENTS-archive-2026-10.md](../history/AGENTS-archive-2026-10.md) にある。どちらも書かれた時点のままで、
+  現役の規則ではない（現役の規則は、憲章とこのディレクトリの文書だけ。古い文面を引用・適用しない）。
 
 ## ディレクトリ構成の補足（チケット番号・vendoring の版）
 

@@ -29,11 +29,10 @@ AI エージェント向けの **不変の憲章**。詳細は [docs/dev/](docs/
 
 """
 
-CHAPTER = """\
-## ディレクトリ構成
+HEAD = "## ディレクトリ構成\n"
+TABLE_HEAD = "| パス | 役割 |\n|------|------|\n"
 
-| パス | 役割 |
-|------|------|
+CHAPTER = HEAD + "\n" + TABLE_HEAD + """\
 | `src/main.rs` / `src/lib.rs` | エントリ / クレートルート |
 | `tests/`、`benches/` | 試験・ベンチ |
 | `docs/artifacts/` | AI 成果物（git 管理外） |
@@ -236,6 +235,50 @@ class DirectoryChapterTests(Base):
         for tail in ("\n新しい規則をここに書く。\n", "\n## 追加の規則\n", "\n- 規則\n"):
             self.assertEqual(self.checks(self.run_checks(BASE + tail)), [3], tail)
 
+    def test_empty_directory_chapter_fails(self):
+        # 表を丸ごと消した章（見出しだけ・見出しと空行だけ）は通さない
+        for chapter in (HEAD, HEAD + "\n", HEAD + "\n\n\n"):
+            fs = self.run_checks(CHARTER + chapter)
+            self.assertEqual(self.checks(fs), [3], repr(chapter))
+            self.assertEqual(len(fs), 1)
+            self.assertIn("must hold the directory table", fs[0][3])
+
+    def test_header_without_rows_fails(self):
+        # 見出しの行と区切りの行だけで、データの行が 0 件
+        fs = self.run_checks(CHARTER + HEAD + "\n" + TABLE_HEAD)
+        self.assertEqual(self.checks(fs), [3])
+        self.assertEqual(len(fs), 1)
+        self.assertIn("no rows", fs[0][3])
+
+    def test_rows_without_header_fail(self):
+        # 見出しの行・区切りの行を消して、データの行だけを残した章
+        fs = self.run_checks(CHARTER + HEAD + "\n| `src/main.rs` | エントリ |\n| `tests/` | 試験 |\n")
+        self.assertEqual(self.checks(fs), [3])
+        self.assertIn("must hold the directory table", fs[0][3])
+
+    def test_row_with_one_column_fails(self):
+        # 1 列だけの行（行末の `|` あり・なし）。1 列目に在るパスを書いても通さない
+        for row in ("| `src/lib.rs` |\n", "| `src/lib.rs`\n"):
+            fs = self.run_checks(BASE + row)
+            self.assertEqual(self.checks(fs), [3], row)
+            self.assertEqual([f[1] for f in fs], [len((BASE + row).split("\n")) - 1], row)
+
+    def test_row_shape_is_two_columns_ending_with_a_pipe(self):
+        for row in ("| `src/lib.rs` | クレートルート\n",        # 2 列だが行末の `|` が無い
+                    "| `src/lib.rs` | クレートルート | 余り |\n",  # 3 列
+                    "| `src/lib.rs` | a \\|\n"):                  # 行末がエスケープした `\|`
+            self.assertEqual(self.checks(self.run_checks(BASE + row)), [3], row)
+        # エスケープした `\|` は列を分けない（2 列のまま）
+        self.assertEqual(self.run_checks(BASE + "| `src/lib.rs` | a \\| b |\n"), [])
+
+    def test_header_and_separator_shape_is_checked(self):
+        rows = "| `src/main.rs` | エントリ |\n"
+        for head in ("| パス |\n|------|\n",                       # 見出し・区切りが 1 列
+                     "| パス | 役割 | 備考 |\n|---|---|---|\n",    # 3 列
+                     "| パス | 役割 |\n|------|------\n",          # 区切りの行末の `|` が無い
+                     "| パス | 役割\n|------|------|\n"):          # 見出しの行末の `|` が無い
+            self.assertEqual(self.checks(self.run_checks(CHARTER + HEAD + "\n" + head + rows)), [3], head)
+
 
 class LinkTests(Base):
     def test_broken_link_in_agents_md_fails(self):
@@ -296,8 +339,20 @@ class LinkTests(Base):
         text = "# Dev\n\n注[^1]。\n\n[^1]: 脚注の文。\n"
         self.assertEqual(self.run_checks(BASE, {"docs/dev/note.md": text}), [])
 
-    def test_only_docs_dev_top_level_is_checked(self):
-        self.assertEqual(self.run_checks(BASE, {"docs/dev/sub/x.md": "[a](missing.md)\n"}), [])
+    def test_nested_docs_dev_files_are_checked(self):
+        # docs/dev の下のサブディレクトリの文書も見る（リンクは、その文書のディレクトリから解決する）
+        fs = self.run_checks(BASE, {"docs/dev/sub/deep/x.md": "# X\n\n[a](missing.md)\n"})
+        self.assertEqual([(f[0], f[1], f[2]) for f in fs], [("docs/dev/sub/deep/x.md", 3, 4)])
+        nested = {"docs/dev/sub/x.md": "[a](../README.md) [b](../../../src/lib.rs) [c](y.md) [d](deep/z.md)\n",
+                  "docs/dev/sub/y.md": "# Y\n", "docs/dev/sub/deep/z.md": "[up](../../runtime.md)\n"}
+        self.assertEqual(self.run_checks(BASE, nested), [])
+        # 同じ名前でも、解決の起点はその文書のディレクトリ（docs/dev/sub/ に README.md は無い）
+        fs = self.run_checks(BASE, {"docs/dev/sub/x.md": "[a](README.md)\n"})
+        self.assertEqual([(f[0], f[2]) for f in fs], [("docs/dev/sub/x.md", 4)])
+
+    def test_documents_outside_docs_dev_are_not_checked(self):
+        self.assertEqual(self.run_checks(BASE, {"docs/other/x.md": "[a](missing.md)\n",
+                                                "docs/dev/notes.txt": "[a](missing.md)\n"}), [])
 
 
 class MainTests(Base):

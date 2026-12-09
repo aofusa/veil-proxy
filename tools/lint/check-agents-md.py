@@ -9,13 +9,14 @@ AGENTS.md は不変の憲章で、書き換えてよいのは末尾の `## デ�
      改行を LF にそろえ、各行の行末の空白と部分の末尾の空行を落として LF でつなぎ、LF 1 つで終える。
      CI の checkout は浅い（fetch-depth 1）ので、git の履歴や差分ではなくハッシュで比べる
   3  ディレクトリ構成の章（見出しから末尾まで）: チケット番号・版番号（1.2・1.2.3。`HTTP/1.1`・`TLS 1.3` は除く）が
-     無い（全角・ダッシュの別の字は半角にそろえてから見る）、表の 1 列目はバッククォートで書いたパスだけで、どれも
-     --root の下に在る（git が追跡しない場所は UNTRACKED_OK に書いたものだけ無くてよい）、表 1 つと空行の他に何も
-     無い（文章・規則・2 つ目の表・次の章は docs/dev/ へ）。表の 2 列目（役割）の文の中身は見ない（規則を書き込んで
-     いないかは機械では見分けられないので、レビューで見る）
-  4  AGENTS.md と docs/dev/*.md の相対リンクの先が --root の下に在る（リンクのファイルのディレクトリから
-     解決する。コードブロック・インラインのコードの中、スキーム付きの URL・mailto:・#フラグメントだけの
-     リンクは見ない。#フラグメントは外して確かめる）
+     無い（全角・ダッシュの別の字は半角にそろえてから見る）、表が 1 つ在る（見出しの行・区切りの行・1 行以上の
+     データの行。どの行も `| … | … |` のちょうど 2 列で、行末は `|`）、表の 1 列目はバッククォートで書いたパスだけで、
+     どれも --root の下に在る（git が追跡しない場所は UNTRACKED_OK に書いたものだけ無くてよい）、表 1 つと空行の他に
+     何も無い（文章・規則・2 つ目の表・次の章は docs/dev/ へ）。表の 2 列目（役割）の文の中身は見ない（規則を
+     書き込んでいないかは機械では見分けられないので、レビューで見る）
+  4  AGENTS.md と、docs/dev/ の下（サブディレクトリも含む）の *.md の相対リンクの先が --root の下に在る（リンクの
+     ファイルのディレクトリから解決する。コードブロック・インラインのコードの中、スキーム付きの URL・mailto:・
+     #フラグメントだけのリンクは見ない。#フラグメントは外して確かめる）
 
 使い方:
   python3 tools/lint/check-agents-md.py [--root DIR]
@@ -40,7 +41,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent.parent
 
 AGENTS = "AGENTS.md"
-DEV_GLOB = "docs/dev/*.md"
+DEV_DIR = "docs/dev"
 HEADING = "## ディレクトリ構成"
 
 # 憲章の部分（HEADING より前）を正規化した SHA-256。人が憲章の改定を明示的に承認したときだけ、
@@ -143,6 +144,17 @@ def table_cells(line: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
+def table_shape_problem(line: str) -> str | None:
+    """表の行（見出し・区切り・データ）の形が崩れている理由。`| … | … |` のちょうど 2 列で行末が `|` なら None。"""
+    s = line.strip()
+    if not s.endswith("|") or s.endswith("\\|"):
+        return "must end with `|`"
+    n = len(table_cells(s))
+    if n != 2:
+        return f"must have exactly two columns (`| path | role |`), not {n}"
+    return None
+
+
 def path_problem(root: Path, path: str) -> str | None:
     """表の 1 列目のパスが --root の下に無い理由。在れば None。"""
     if path.startswith("/") or "\\" in path:
@@ -194,6 +206,7 @@ def check_directory(root: Path, text: str, allow=UNTRACKED_OK) -> list:
                                       "(dependency versions do not belong in AGENTS.md)"))
     header = None  # 表の見出しの行の位置（章の最初の表の行だけがなれる）
     seen_table = False
+    rows = 0  # データの行の数
     for i, (n, line) in enumerate(chapter):
         s = line.strip()
         if n in hs or not s:
@@ -203,16 +216,26 @@ def check_directory(root: Path, text: str, allow=UNTRACKED_OK) -> list:
                                       "and further chapters to docs/dev/"))
             continue
         first, seen_table = not seen_table, True
+        shape = table_shape_problem(s)
+        if shape:  # 見出し・区切り・データのどの行も、2 列で行末は `|`
+            out.append((AGENTS, n, 3, f"a line of the directory table {shape}"))
         if TABLE_SEP.match(s):
             if header is None or i != header + 1:
-                out.append((AGENTS, n, 3, "the directory chapter holds one table; a second header or "
-                                          "separator line is not allowed"))
+                out.append((AGENTS, n, 3, "the directory chapter holds one table; a separator line may appear "
+                                          "only right below its header row"))
             continue
         nxt = chapter[i + 1][1].strip() if i + 1 < len(chapter) else ""
         if first and TABLE_SEP.match(nxt):
             header = i
             continue  # 表の見出しの行（章の最初の表の行だけ）
+        rows += 1
         out += check_row_paths(root, n, table_cells(s)[0], allow)
+    if header is None:
+        out.append((AGENTS, hs[0], 3, "the directory chapter must hold the directory table: a header row, a "
+                                      "separator line right below it, and at least one row"))
+    elif not rows:
+        out.append((AGENTS, hs[0], 3, "the directory table has no rows; it must list the repository's "
+                                      "directories"))
     return out
 
 
@@ -257,8 +280,10 @@ def resolve_link(rel: str, target: str) -> str | None:
 
 
 def link_files(root: Path) -> list[str]:
-    dev = sorted(p.relative_to(root).as_posix() for p in root.glob(DEV_GLOB) if p.is_file())
-    return [AGENTS] + dev
+    """リンクを確かめる文書: AGENTS.md と、docs/dev の下（サブディレクトリも含む）の *.md。"""
+    dev = root / DEV_DIR
+    found = sorted(p.relative_to(root).as_posix() for p in dev.rglob("*.md") if p.is_file()) if dev.is_dir() else []
+    return [AGENTS] + found
 
 
 def check_links(root: Path) -> list:
