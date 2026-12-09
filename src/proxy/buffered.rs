@@ -43,8 +43,7 @@ impl BufferedBodyResult {}
 /// バックエンドからレスポンス全体を受信してバッファに格納し、
 /// バックエンド接続を解放してからクライアントへ送信します。
 ///
-/// 戻り値: Option<(status_code, response_size, backend_wants_keep_alive)>
-/// バッファリング転送でリクエストを処理
+/// 戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）
 pub(super) async fn proxy_request_buffered<R>(
     client_stream: &mut ServerTls,
     backend_stream: &mut R,
@@ -63,7 +62,7 @@ pub(super) async fn proxy_request_buffered<R>(
     metrics_host: &str,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
-) -> Option<(u16, u64, bool, bool)>
+) -> Relay
 where
     R: AsyncReader
         + AsyncWriter
@@ -77,7 +76,7 @@ where
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        return None;
+        return Relay::Unanswered(502);
     }
 
     // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
@@ -85,7 +84,7 @@ where
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return None;
+            return Relay::Unanswered(502);
         }
     }
 
@@ -100,12 +99,12 @@ where
         .await
         {
             ChunkedTransferResult::Complete => {}
-            ChunkedTransferResult::Failed => return None,
+            ChunkedTransferResult::Failed => return Relay::Unanswered(502),
             // 不正なチャンク形式（要求の密輸の防止で打ち切る）
-            ChunkedTransferResult::Invalid => return None,
+            ChunkedTransferResult::Invalid => return Relay::Unanswered(502),
             // B-555: 上限を超えた本文は 413（以前は 502）
             ChunkedTransferResult::SizeLimitExceeded => {
-                return Some(reply_chunked_too_large(client_stream).await)
+                return reply_chunked_too_large(client_stream).await
             }
         }
     } else {
@@ -119,12 +118,12 @@ where
             .await
             {
                 Ok(transferred) if transferred >= remaining as u64 => {}
-                Ok(_) => return None,
+                Ok(_) => return Relay::Unanswered(502),
                 Err(_) => {
                     let _ = client_stream
                         .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
                         .await;
-                    return Some((408, 0, false, true));
+                    return Relay::Answered(408, 0, false, true);
                 }
             }
         }
@@ -173,7 +172,7 @@ where
                 )
                 .await
                 {
-                    return Some((st, len, false, must_close));
+                    return Relay::Answered(st, len, false, must_close);
                 }
             }
             // ステータス行を HTTP/1.1 に直し、応答ヘッダの方針・Alt-Svc・Wasm・CORS をかける（他の HTTP/1.1 の
@@ -189,22 +188,26 @@ where
             .await;
             // B-17: ボディのバッファリングに失敗した場合、クライアントへは未送信のため
             // ヘッダーだけ送って（CL 分のボディを待たせて）ハングさせず、
-            // None → 呼び出し元の 502 送出 + クローズに委ねる
+            // 呼び出し元の 502 送出 + クローズに委ねる
             if matches!(body_result, BufferedBodyResult::Failed) {
-                return None;
+                return Relay::Unanswered(502);
             }
             let mut headers_data = match head {
                 Ok(h) => h,
                 // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読み切っている）
                 Err(resp) => {
-                    return super::sendfile::write_h1_wasm_local(
+                    return match super::sendfile::write_h1_wasm_local(
                         client_stream,
                         &resp,
                         is_head,
                         close,
                     )
                     .await
-                    .map(|(st, n)| (st, n, backend_wants_keep_alive, false));
+                    {
+                        Some((st, n)) => Relay::Answered(st, n, backend_wants_keep_alive, false),
+                        // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
+                        None => Relay::Answered(status_code, 0, false, true),
+                    };
                 }
             };
             // B-296: 溜めない応答はヘッダと最初の本文を送り、残りを区切りどおりに流す
@@ -223,7 +226,7 @@ where
                 .await
                 {
                     Ok((Ok(_), _)) => {}
-                    _ => return Some((status_code, 0, false, true)),
+                    _ => return Relay::Answered(status_code, 0, false, true),
                 }
                 let sent_first = head_len + start.send as u64;
                 let out = super::transfer::transfer_response_body_rest(
@@ -234,12 +237,12 @@ where
                     cache_ctx,
                 )
                 .await;
-                return Some((
+                return Relay::Answered(
                     status_code,
                     sent_first + out.total,
                     backend_wants_keep_alive && out.reusable(kind),
                     out.client_must_close(kind),
-                ));
+                );
             }
             #[cfg(feature = "wasm")]
             let mut body_result = body_result;
@@ -292,7 +295,12 @@ where
                                 Duration::from_secs(buffering_config.client_write_timeout_secs),
                             )
                             .await;
-                            return Some((local.status_code, len, backend_wants_keep_alive, false));
+                            return Relay::Answered(
+                                local.status_code,
+                                len,
+                                backend_wants_keep_alive,
+                                false,
+                            );
                         }
                     }
                 }
@@ -329,9 +337,11 @@ where
                         )
                         .await;
 
-                        if matches!(write_result, Ok((Ok(_), _))) {
-                            total = combined_len as u64;
+                        if !matches!(write_result, Ok((Ok(_), _))) {
+                            // 書けなかった（書きかけかもしれないので閉じる）
+                            return Relay::Answered(status_code, 0, false, true);
                         }
+                        total = combined_len as u64;
                     }
                     BufferedBodyResult::Disk { path, size } => {
                         // ヘッダーを先に送信（所有権を移動、clone 不要）
@@ -344,7 +354,7 @@ where
 
                         if !matches!(write_result, Ok((Ok(_), _))) {
                             let _ = crate::runtime::io::remove_file(&path).await;
-                            return Some((status_code, 0, false, true));
+                            return Relay::Answered(status_code, 0, false, true);
                         }
 
                         total = headers_len as u64;
@@ -363,7 +373,7 @@ where
                             }
                             None => {
                                 let _ = crate::runtime::io::remove_file(&path).await;
-                                return Some((status_code, total, false, true));
+                                return Relay::Answered(status_code, total, false, true);
                             }
                         }
                         let _ = crate::runtime::io::remove_file(&path).await;
@@ -379,11 +389,11 @@ where
                         if matches!(write_result, Ok((Ok(_), _))) {
                             total = headers_len as u64;
                         }
-                        return Some((status_code, total, false, true));
+                        return Relay::Answered(status_code, total, false, true);
                     }
                     // 溜めない応答は上で送り終えている（ここへは来ない）
                     BufferedBodyResult::Stream { .. } => {
-                        return Some((status_code, total, false, true))
+                        return Relay::Answered(status_code, total, false, true)
                     }
                     BufferedBodyResult::LimitExceeded => {
                         // 507 Insufficient Storage を送信
@@ -393,8 +403,9 @@ where
                             client_stream.write_all(err_buf),
                         )
                         .await;
-                        // 507 エラー時は接続を閉じる (should_close = true, backend keep-alive = false)
-                        return Some((507, 0, false, true));
+                        // 507 エラー時は接続を閉じる (should_close = true, backend keep-alive = false)。
+                        // 書いた印を返す（呼び出し側は 502 を続けて書かない。B-602）
+                        return Relay::Answered(507, 0, false, true);
                     }
                 }
             } else {
@@ -412,7 +423,7 @@ where
                     if let BufferedBodyResult::Disk { ref path, .. } = body_result {
                         let _ = crate::runtime::io::remove_file(path).await;
                     }
-                    return Some((status_code, 0, false, true));
+                    return Relay::Answered(status_code, 0, false, true);
                 }
 
                 total = headers_len as u64;
@@ -429,7 +440,7 @@ where
                             .await;
 
                             if !matches!(write_result, Ok((Ok(_), _))) {
-                                return Some((status_code, total, false, true));
+                                return Relay::Answered(status_code, total, false, true);
                             }
 
                             total += body_len as u64;
@@ -450,31 +461,31 @@ where
                             }
                             None => {
                                 let _ = crate::runtime::io::remove_file(&path).await;
-                                return Some((status_code, total, false, true));
+                                return Relay::Answered(status_code, total, false, true);
                             }
                         }
                         let _ = crate::runtime::io::remove_file(&path).await;
                     }
                     BufferedBodyResult::Failed => {
-                        return Some((status_code, total, false, true));
+                        return Relay::Answered(status_code, total, false, true);
                     }
                     // 溜めない応答は上で送り終えている（ここへは来ない）
                     BufferedBodyResult::Stream { .. } => {
-                        return Some((status_code, total, false, true))
+                        return Relay::Answered(status_code, total, false, true)
                     }
                     BufferedBodyResult::LimitExceeded => {
                         // すでにヘッダー送信済みのため、507を返すことはできないので接続を閉じる
                         // （上流の本文は読み残しがあるので上流接続も戻さない。B-244）
-                        return Some((status_code, total, false, true));
+                        return Relay::Answered(status_code, total, false, true);
                     }
                 }
             }
 
             // B-262: 接続の終わりで区切る本文は長さを付けずに送っているので、クライアントの接続を閉じて
             // 本文の終わりを伝える（閉じないとクライアントは本文の続きを待ち続ける）
-            Some((status_code, total, backend_wants_keep_alive, until_close))
+            Relay::Answered(status_code, total, backend_wants_keep_alive, until_close)
         }
-        None => None,
+        None => Relay::Unanswered(502),
     }
 }
 

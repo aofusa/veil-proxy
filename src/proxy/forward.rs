@@ -625,8 +625,8 @@ pub(super) async fn proxy_http_pooled(
                 )
                 .await;
 
-                if splice_result.is_some() {
-                    splice_result
+                if let Some(relayed) = splice_result {
+                    relayed
                 } else {
                     // splice 版が失敗した場合は通常版にフォールバック
                     proxy_http_request_with_compression(
@@ -747,8 +747,7 @@ pub(super) async fn proxy_http_pooled(
 
         // F-177: プールから取り出した接続が応答の前に切れていた（応答未受信の 502 / エラー）なら、
         // クライアントへ未送信のうちに新しい接続で 1 回だけ再送する（冪等・本文受信済みの要求のみ）。
-        if from_pool && replayable && attempt == 1 && matches!(result, None | Some((502, 0, _, _)))
-        {
+        if from_pool && replayable && attempt == 1 && result == Relay::Unanswered(502) {
             crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
             continue;
         }
@@ -757,21 +756,7 @@ pub(super) async fn proxy_http_pooled(
         }
 
         return match result {
-            Some((status_code, total, backend_wants_keep_alive, client_must_close)) => {
-                // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、
-                // エラーページ（502/504）を即時送出してクローズする（従来はクライアントが
-                // 自身のタイムアウトまでハングしていた）
-                if total == 0 && status_code >= 500 {
-                    // 本文を上流へ送る途中で失敗した要求もここへ来る（splice の経路の 502）
-                    return write_gateway_error(
-                        client_stream,
-                        status_code,
-                        cache_ctx.as_deref(),
-                        security,
-                        request_body_unread(content_length, is_chunked, initial_body),
-                    )
-                    .await;
-                }
+            Relay::Answered(status_code, total, backend_wants_keep_alive, client_must_close) => {
                 // バックエンドがKeep-Aliveを許可している場合、プールに返却
                 if backend_wants_keep_alive {
                     let max_idle = security.max_idle_connections_per_host;
@@ -786,11 +771,14 @@ pub(super) async fn proxy_http_pooled(
                 let should_close = client_wants_close || status_code == 408 || client_must_close;
                 Some((client_stream, status_code, total, should_close))
             }
-            None => {
-                // エラー発生時は接続を破棄（本文を上流へ送る途中で失敗した要求を含む）
+            // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、エラーページ（502/504）を即時
+            // 送出してクローズする（従来はクライアントが自身のタイムアウトまでハングしていた）。本文を上流へ送る途中で
+            // 失敗した要求もここへ来る（splice の経路の 502）。B-602: 応答を書いたかは中継の戻り値で見る（以前は
+            // 「大きさが 0 でステータスが 500 以上」で推し量り、507 を書いた後に 502 も書いていた）
+            Relay::Unanswered(status_code) => {
                 write_gateway_error(
                     client_stream,
-                    502,
+                    status_code,
                     cache_ctx.as_deref(),
                     security,
                     request_body_unread(content_length, is_chunked, initial_body),
