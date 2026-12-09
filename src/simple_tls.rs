@@ -143,6 +143,9 @@ pub struct SimpleTlsServerStream {
     truncated: std::cell::Cell<bool>,
     /// HTTP/1.1 のパイプラインで溜めた応答（F-322。[`Self::write_or_hold`]）
     held: crate::response_hold::ResponseHold,
+    /// 要求の本文の残りを読まずに応えた: 閉じる前に、送られてくる本文を読み捨てる（B-600・B-599。
+    /// [`Self::defer_body_drain`]）
+    drain_body_before_close: bool,
 }
 
 impl crate::runtime::io::BufferedReadState for SimpleTlsServerStream {
@@ -168,6 +171,20 @@ impl SimpleTlsServerStream {
     #[inline]
     pub fn set_hold_next(&mut self, next_ready: bool) {
         self.held.set_next_ready(next_ready);
+    }
+
+    // B-600・B-599: `ktls_rustls::KtlsServerStream` と同じ
+    /// Marks that the answer was written before the rest of the request body was read. The connection must close,
+    /// and the HTTP/1.1 request loop drains what the client still sends before closing it.
+    #[inline]
+    pub fn defer_body_drain(&mut self) {
+        self.drain_body_before_close = true;
+    }
+
+    /// Takes the mark set by [`Self::defer_body_drain`].
+    #[inline]
+    pub fn take_body_drain(&mut self) -> bool {
+        std::mem::take(&mut self.drain_body_before_close)
     }
 
     /// 溜めた応答がある（F-322）
@@ -620,6 +637,7 @@ pub async fn accept(
         drained_buffer: Vec::new(),
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
+        drain_body_before_close: false,
     })
 }
 
@@ -646,6 +664,7 @@ pub async fn accept_with_peer_cert(
             drained_buffer: Vec::new(),
             truncated: std::cell::Cell::new(false),
             held: Default::default(),
+            drain_body_before_close: false,
         },
         peer_cert,
     ))
@@ -663,6 +682,7 @@ pub async fn accept_plain(
         drained_buffer: initial_data.unwrap_or_default(),
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
+        drain_body_before_close: false,
     })
 }
 
