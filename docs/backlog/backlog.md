@@ -1011,6 +1011,7 @@
 | B-635 | P2 | 未着手（2026-12-09。BSD の検証で見つけた。製品か試験かは未切り分け） | [bugs/B-635-netbsd-close-notify-test-hangs.md](bugs/B-635-netbsd-close-notify-test-hangs.md) | NetBSD で単体テスト `close_notify_does_not_wait_for_a_full_socket`（B-401）が止まる（19 時間。単独でも 30 秒で終わらない）。`Drop` の経路の `send_close_notify_now` が一杯のソケットで止まるなら製品の不具合 |
 | B-636 | P4 | 未着手（2026-12-09。BSD の検証で見つけた。試験の側） | [bugs/B-636-netbsd-unix-socket-buffer-size-enobufs-in-b186-tests.md](bugs/B-636-netbsd-unix-socket-buffer-size-enobufs-in-b186-tests.md) | NetBSD で `proxy::h1::b186_overflow_tests` の 4 件が落ちる（試験の補助が AF_UNIX の `SO_SNDBUF`・`SO_RCVBUF` に 256 KiB を設定し、`ENOBUFS` で断られる。B-95 と同じ型） |
 | B-637 | P4 | 未着手（2026-12-09。BSD の検証で見つけた。試験の側） | [bugs/B-637-netbsd-standalone-timeouts-too-tight-for-pulley.md](bugs/B-637-netbsd-standalone-timeouts-too-tight-for-pulley.md) | NetBSD の自己完結型 E2E で `f313_wasm_trailer_phases_on_http2_and_http3` が毎回落ちる（ポートを 30 秒しか待たず、Pulley の Wasm の読み込みに足りない）。`f260`・`blocked_ips_apply_to_http3_and_l4` が不安定、混んだ機械で数件が落ちる |
+| B-647 | P4 | 修正済み（2026-12-09、integ/v0120-wave11。第 11 波の検証で 1 回落ちて見つけた。試験の側） | [bugs/B-647-cache-store-registry-unit-test-races-with-concurrent-tests.md](bugs/B-647-cache-store-registry-unit-test-races-with-concurrent-tests.md) | 単体テスト `store_registry_shares_by_limits_and_prunes_dropped_stores` が、同じプロセスで同時に走るほかの試験がストアの表を引いている間の一時的な参照と競合して落ちることがある（製品の動きは正しい）。強い参照が 0 になるまで待つ |
 
 ---
 
