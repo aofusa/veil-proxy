@@ -1381,6 +1381,17 @@ async fn run_backend_task(
                 return Ok(());
             }
             Ok(_) => return Ok(()),
+            // B-616: 本文の最初の断片の前で切れた要求は上流へ何も書かずに終えた（`head` は書くときに作り替えるので、
+            // 書いていなければ最初の形のまま）。接続はそのまま次の要求に使えるのでプールへ返す
+            Err(0) if matches!(head, ReqHead::Raw(_)) && backend.is_clean() => {
+                h3_pool_put(
+                    pool_key.as_str(),
+                    backend,
+                    params.pool_max_idle,
+                    params.pool_idle_timeout_secs,
+                );
+                return Err(0);
+            }
             Err(status)
                 if reused
                     && before_head.get()
@@ -1424,6 +1435,13 @@ async fn exchange(
     } else {
         None
     };
+    // B-616: 最初の断片の前で切れた本文（クライアントのリセット・接続の終わり・本文の受信の期限・最初の読み取りで
+    // 上限を超えた 413・`content-length` と合わない本文。送信端が `finish` を通らずに閉じた）は、上流へ何も書かずに
+    // 終える（0 = 上流の失敗に数えない。本文の途中で切れたときと同じ。B-277）。以前は本文の無い完全な要求として
+    // 送り、取りやめた・断った POST が上流で実行された。本文の無い正しい要求（`finish` を通った終わり）は下で送る
+    if first_chunk.is_none() && params.has_request_body && req_body_rx.is_cut_off() {
+        return Err(0);
+    }
 
     let respond = |backend| {
         stream_response(
