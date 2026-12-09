@@ -609,6 +609,7 @@ reuseport_balancing = "cbpf"
 # 有効期間を待たずに反映する。キャッシュに当たった要求に増えるのは原子変数の読み取り 1 回だけ。
 # Linux では `path` のシンボリックリンクの付け替え（current -> releases/N）もリロード無しで追い、
 # 配信に使うディレクトリを開き直す（先を開けなければ前のディレクトリのまま警告し、先が現れたら追う。
+# `path` の途中の段のリンク〈/var/www/current/public の current〉も追う。
 # リロードで足したルートも、そのリロードでディレクトリを開いて同じように追う）。
 # FreeBSD は再起動まで起動時のディレクトリ、macOS・OpenBSD・NetBSD・Windows は付け替えるとリロードまで 403。
 # 監視の上限（Linux の fs.inotify.max_user_watches、kqueue は監視するファイル・ディレクトリごとに fd を 1 つ持ち、

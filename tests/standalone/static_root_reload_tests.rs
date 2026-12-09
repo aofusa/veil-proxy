@@ -22,6 +22,9 @@
 //! ならリロード無しで）403 を挟まずに追う。リロードで外した入れ子のルートは表から外れ、外側のルートの要求は今のファイルを返す。
 //! seccomp と Landlock の下でも同じ。
 //!
+//! B-583（Linux）: `watch = true` なら `path` の途中の段のシンボリックリンク（`current/public` の `current`）の付け替えも
+//! リロード無しで追う。先がまだ無ければ先が現れたときに追う。seccomp と Landlock の下でも同じ。
+//!
 //! B-584: 監視が追った付け替えの後のリロードは、同じ付け替えをもう一度数えない（キャッシュを捨て直さない）。圧縮結果の
 //! キャッシュは、大きさと更新時刻が同じ別のファイル（名前を差し替えた先）へ前のファイルの圧縮結果を返さない。
 //!
@@ -992,6 +995,160 @@ fn b582_routes_added_and_removed_by_reload_under_seccomp_and_landlock() {
     run_added_by_reload(false, true);
     run_added_by_reload(true, true);
     run_nested_root_removed(true);
+}
+
+// ============================================================================
+// B-583: `path` の途中のシンボリックリンクの付け替えも監視が追う
+// ============================================================================
+
+/// `path = <dir>/current/public`（`current -> releases/N`。どのリリースの `public/index.html` も大きさと更新時刻が同じ）で
+/// `watch = true`: `current` の付け替えをリロード無しで追う（付け替えてから追うまでの間も前の先を 200 で返す）。先がまだ無い
+/// リリースへ付け替えると前のディレクトリのまま警告を 1 回出し、先が現れたら追う。その後のリロードは同じ付け替えを数え直さない。
+/// キャッシュの有無の両方。
+///
+/// 以前は監視が最後の段 `public` の親（`current` の先＝付け替える前のリリースのディレクトリ）だけを見ていたので、`current` の
+/// 付け替えを捉えず、リロードまで前の先を返した（`follows_without_refusal` が `FOLLOW_WAIT` まで待って落ちた）
+#[cfg(target_os = "linux")]
+fn run_link_above_last_component(sandbox: bool) {
+    if sandbox && tmp_under_allowed_paths() {
+        return;
+    }
+    for caches in [false, true] {
+        let case = Case {
+            name: match (sandbox, caches) {
+                (false, false) => "link above the last component, no file caches",
+                (false, true) => "link above the last component, file caches",
+                (true, false) => {
+                    "link above the last component, no file caches, seccomp and landlock"
+                }
+                (true, true) => "link above the last component, file caches, seccomp and landlock",
+            },
+            sections: format!(
+                "{}{}",
+                watch_sections(caches, true),
+                if sandbox { sandbox_sections() } else { "" }
+            ),
+            memory: false,
+            added_by_reload: false,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let release = |root: &Path, n: u32| {
+            let public = root.join(n.to_string()).join("public");
+            std::fs::create_dir_all(&public).unwrap();
+            std::fs::write(public.join("index.html"), format!("release-{n}")).unwrap();
+            same_mtime(&public.join("index.html"));
+        };
+        for n in 1..=3 {
+            release(&dir.join("releases"), n);
+        }
+        switch_link(&dir, 1);
+        let (cert, key) = write_self_signed(&dir);
+        let ports = Ports::alloc();
+        let cfg_path = dir.join("config.toml");
+        let current = format!("path = \"{}\"", tp(&dir.join("current")));
+        let text = config(ports, &cert, &key, &dir, &case, true).replace(
+            &current,
+            &format!("path = \"{}\"", tp(&dir.join("current").join("public"))),
+        );
+        assert!(text.contains("/current/public\""), "{text}");
+        std::fs::write(&cfg_path, text).unwrap();
+        let Some(veil) = sandbox_started(VeilProcess::spawn(&cfg_path, &[], &[]), &case, ports)
+        else {
+            return;
+        };
+        assert!(
+            wait_for_port(ports.clear, Duration::from_secs(30))
+                && wait_for_port(ports.tls, Duration::from_secs(10)),
+            "{}: {}",
+            case.name,
+            veil.log()
+        );
+        let f = Fixture {
+            _tmp: tmp,
+            dir,
+            ports,
+            cert,
+            key,
+            cfg_path,
+            veil,
+        };
+        assert_serves(f.ports, 1, "at startup", &case, &f.veil);
+        for n in 2..=3 {
+            switch_link(&f.dir, n);
+            f.follows_without_refusal(
+                &format!("release-{n}"),
+                &format!("release-{}", n - 1),
+                "after switching `current` above the last component, without a reload",
+                &case,
+            );
+        }
+        // 先がまだ無いリリースへ: 前のディレクトリのまま警告し、先が現れたら追う（待つ場所は `releases`）
+        switch_link(&f.dir, 4);
+        f.wait_log(SWITCH_FAILED, &case);
+        f.keeps_serving(
+            "release-3",
+            Duration::from_secs(1),
+            "while the target of `current` does not exist",
+            &case,
+        );
+        // 別の場所で作ってから名前を移す（作る途中のリリースを配信しない）
+        release(&f.dir.join("staging"), 4);
+        std::fs::rename(
+            f.dir.join("staging").join("4"),
+            f.dir.join("releases").join("4"),
+        )
+        .unwrap();
+        f.follows_without_refusal(
+            "release-4",
+            "release-3",
+            "after the missing target appeared",
+            &case,
+        );
+        // 監視が追った後のリロードは、同じ付け替えを数え直さない（B-584）
+        reload(&f.veil, &case);
+        assert_serves(f.ports, 4, "after a reload", &case, &f.veil);
+        let log = f.veil.log();
+        assert_eq!(
+            log.matches(REOPENED).count(),
+            3,
+            "{}: want one reopen per followed switch\n{log}",
+            case.name
+        );
+        assert_eq!(
+            log.matches(SWITCH_FAILED).count(),
+            1,
+            "{}: want one warning for the switch to the missing target\n{log}",
+            case.name
+        );
+        assert!(
+            !log.contains(ROOT_MOVED)
+                && !log.contains("Permission denied")
+                && !log.contains("Failed to reload configuration"),
+            "{}: unexpected log lines\n{log}",
+            case.name
+        );
+        if sandbox {
+            assert!(
+                log.contains("seccomp: mode=Filter"),
+                "{}: seccomp was not applied\n{log}",
+                case.name
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b583_watch_follows_a_switch_of_a_link_above_the_last_component() {
+    run_link_above_last_component(false);
+}
+
+/// 同じことを seccomp（filter）と Landlock の下で（途中の段をたどり、監視を付け、開き直すのは監視のスレッド〈Landlock の中〉）
+#[cfg(target_os = "linux")]
+#[test]
+fn b583_watch_follows_a_link_above_the_last_component_under_seccomp_and_landlock() {
+    run_link_above_last_component(true);
 }
 
 /// seccomp（filter）と Landlock の下。許可の中の付け替えは追う。許可の外への付け替えは、監視のスレッド（Landlock の
