@@ -559,6 +559,10 @@ fn grpc_health_check_over_h2<S: std::io::Read + std::io::Write>(
                 _ => {}
             }
             offset += 9 + frame_len;
+            // 応答のストリームが終わったら、後ろのフレーム（完結した応答の後の RST_STREAM(NO_ERROR) 等）は見ない
+            if end {
+                break;
+            }
         }
         if offset > 0 {
             buf.copy_within(offset..filled, 0);
@@ -1932,6 +1936,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// h2c の台本どおりに応えるサーバ（B-596 の試験用）。要求の HEADERS まで読んでから `script` を 1 回の書き込みで送る。
+    /// 受理・読み取りは期限付き。サーバのスレッドの panic は join で試験に出す
+    #[cfg(feature = "http2")]
+    fn spawn_h2c_scripted_server(script: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((c, _)) => break c,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "no connection within the deadline"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            // macOS・BSD では受理した接続が非ブロッキングを引き継ぐ
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // プリフェース（24 バイト）の後のフレームを順にたどり、要求の HEADERS（種別 1）が揃うまで読む
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 1024];
+            'read: loop {
+                let n = conn.read(&mut chunk).expect("read the request");
+                assert!(n > 0, "connection closed before the request HEADERS");
+                req.extend_from_slice(&chunk[..n]);
+                let mut off = 24;
+                while off + 9 <= req.len() {
+                    let len = ((req[off] as usize) << 16)
+                        | ((req[off + 1] as usize) << 8)
+                        | req[off + 2] as usize;
+                    if off + 9 + len > req.len() {
+                        break;
+                    }
+                    if req[off + 3] == 0x1 {
+                        break 'read;
+                    }
+                    off += 9 + len;
+                }
+            }
+            reply_and_close_gracefully(conn, &script);
+        });
+        (addr, handle)
+    }
+
+    /// B-596: 応答が完結した（END_STREAM）後に RST_STREAM(NO_ERROR) が同じ読み取りで届いても、ヘルスチェックは
+    /// 応答だけで判定する（RFC 9113 8.1.1。h2 クレートのサーバは、要求の本文を読み終える前に応えると応答の後に
+    /// RST_STREAM(NO_ERROR) を送る。以前は不健全にしていた）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn grpc_health_check_h2c_ignores_rst_stream_after_complete_response() {
+        use crate::http2::frame::FrameEncoder;
+        use crate::http2::hpack::HpackEncoder;
+        use crate::http2::settings::defaults;
+
+        let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+        let mut hpack = HpackEncoder::new(defaults::HEADER_TABLE_SIZE as usize);
+        let head = hpack
+            .encode(&[
+                (b":status", b"200", false),
+                (b"content-type", b"application/grpc", false),
+            ])
+            .unwrap();
+        let trailers = hpack.encode(&[(b"grpc-status", b"0", false)]).unwrap();
+        let mut script = enc.encode_settings(&[], false);
+        script.extend(enc.encode_headers(1, &head, false, true, None));
+        script.extend(enc.encode_data(1, &[0, 0, 0, 0, 2, 0x08, 0x01], false));
+        script.extend(enc.encode_headers(1, &trailers, true, true, None));
+        script.extend(enc.encode_rst_stream(1, 0));
+
+        let (addr, server) = spawn_h2c_scripted_server(script);
+        let healthy = perform_grpc_health_check(&addr, "", false, false, Duration::from_secs(5));
+        server.join().expect("server thread");
+        assert!(
+            healthy,
+            "RST_STREAM(NO_ERROR) after a complete SERVING response must stay healthy"
+        );
+    }
+
+    /// B-596: 応答が終わる前の RST_STREAM は従来どおり不健全にする
+    #[cfg(feature = "http2")]
+    #[test]
+    fn grpc_health_check_h2c_rst_stream_before_response_end_is_unhealthy() {
+        use crate::http2::frame::FrameEncoder;
+        use crate::http2::hpack::HpackEncoder;
+        use crate::http2::settings::defaults;
+
+        let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+        let mut hpack = HpackEncoder::new(defaults::HEADER_TABLE_SIZE as usize);
+        let head = hpack
+            .encode(&[
+                (b":status", b"200", false),
+                (b"content-type", b"application/grpc", false),
+            ])
+            .unwrap();
+        let mut script = enc.encode_settings(&[], false);
+        script.extend(enc.encode_headers(1, &head, false, true, None));
+        // CANCEL（8）
+        script.extend(enc.encode_rst_stream(1, 8));
+
+        let (addr, server) = spawn_h2c_scripted_server(script);
+        let healthy = perform_grpc_health_check(&addr, "", false, false, Duration::from_secs(5));
+        server.join().expect("server thread");
+        assert!(
+            !healthy,
+            "RST_STREAM before the response ended must be unhealthy"
+        );
     }
 
     #[test]
