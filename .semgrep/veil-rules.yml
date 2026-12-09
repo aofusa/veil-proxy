@@ -1,7 +1,7 @@
 # F-64: Veil 固有のカスタム semgrep ルール
 #
-# 汎用 p/rust は `unsafe` を一律警告してノイズになるため、ここでは AGENTS.md の
-# 「ホットパス絶対規則」「禁止事項」に直結し、かつ **誤検知が極小** の不変条件だけを拾う。
+# 汎用 p/rust は `unsafe` を一律警告してノイズになるため、ここでは AGENTS.md の「ホットパス絶対規則」と docs/dev/workflow-and-testing.md の
+# 「コーディング規約」「禁止事項」に直結し、かつ **誤検知が極小** の不変条件だけを拾う。
 # semgrep の Rust フロントエンドは experimental のため、取りこぼし/誤検知の少ない
 # `pattern-regex`（generic）で表現し、対象は src/ に限定する。
 #
@@ -28,14 +28,14 @@ rules:
     patterns:
       - pattern-regex: "transmute[^;]*&\\s*'static"
 
-  # AGENTS.md 禁止事項: 素の `#[allow(dead_code)]`。cfg 条件つき
+  # docs/dev/workflow-and-testing.md コーディング規約: 素の `#[allow(dead_code)]`。cfg 条件つき
   # （`#[cfg_attr(not(test), allow(dead_code))]` 等）は対象外＝正当なので regex で除外される。
   # 既存 3 件はベースライン。CI（F-57）はベースライン差分で新規のみを失格にする運用を想定。
   - id: veil-no-bare-allow-dead-code
     languages: [generic]
     severity: WARNING
     message: >
-      AGENTS.md 禁止事項: 素の `#[allow(dead_code)]` は原則禁止。デッドコードは削除し、
+      docs/dev/workflow-and-testing.md コーディング規約: 素の `#[allow(dead_code)]` は原則禁止。デッドコードは削除し、
       どうしても必要なら理由をコメントで明記して個別レビューすること
       （cfg 条件つき `#[cfg_attr(..., allow(dead_code))]` は許容）。
     # B-243: 行頭の属性だけ（generic はコメントを区別しないので、文中の規約の説明に一致していた）。

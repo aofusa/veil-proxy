@@ -108,7 +108,7 @@ syscall の数は perf のトレースポイント（`raw_syscalls:sys_enter`）
 
 - 1 接続の中継は Req/s が同じ（1.00×）で、p50 は veil が 6 µs 遅く、p99 は 14% 低い。1 接続の静的配信も p50 は 8 µs 遅いが、
   p90・p99 は低く Req/s は 1.08×。
-- veil は要求ごとの読み書き・上流への送受信を io_uring の SQE にまとめて、提出を実行器の park でまとめて行う（AGENTS.md の
+- veil は要求ごとの読み書き・上流への送受信を io_uring の SQE にまとめて、提出を実行器の park でまとめて行う（docs/dev/runtime-and-platforms.md の
   io_uring の規則）ので、syscall の数は nginx（epoll + `read`・`write`・`writev`）の 4 分の 1〜6 分の 1。
 
 ### HTTP/3（lab56、3 回の中央値）

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # メッシュのデータプレーンの性能比較（F-225）。fortio のクライアント → サーバの経路に両側のサイドカーを挟み、
-# 本家（stock = Envoy）と veil、メッシュ無し（none）を交互に測る（AGENTS.md の交互 A/B）。
+# 本家（stock = Envoy）と veil、メッシュ無し（none）を交互に測る（docs/dev/workflow-and-testing.md の「計測の原則（交互 A/B）」）。
 #
 #   tools/k8s/mesh-bench.sh [rounds] [duration]      例: tools/k8s/mesh-bench.sh 3 20s
 #

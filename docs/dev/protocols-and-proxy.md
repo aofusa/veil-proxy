@@ -1,0 +1,117 @@
+# プロトコル・TLS・プロキシ
+
+[AGENTS.md](../../AGENTS.md) の憲章（設計哲学・ホットパス絶対規則・基本境界ガードレール）の下で守る、TLS と暗号・HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ・プロトコル準拠の現役の不変条件。
+括弧内はチケット番号で、経緯は `docs/backlog/` の各チケットと [docs/history/](../history/README.md) にある。
+新しい規則や教訓は、この文書の合う節へ追記する（書き方は [README.md](README.md) の「追記の運用」）。
+
+## TLS・暗号
+
+- rustls プロバイダ: OpenBSD/NetBSD = `ring`、それ以外 = `aws_lc_rs`（`src/tls_provider.rs` と Cargo.toml を一致させる）。
+- quiche（http3）: **Linux のみ** `aws-lc-sys` 共有（memfd 経路）、他 OS は `boringssl-boring-crate` + `boring = "4.3"`。
+  Linux の quiche は BoringSSL の FFI を aws-lc-sys の Rust のバインディング経由で呼ぶ（`veil-proxy-quiche` の `aws-lc-sys`
+  feature、`third_party/quiche/src/veil_ffi.rs`。接頭辞の有無を問わない。F-243）。利用者に `[env]` を要求しない。
+  **Linux に `boring` を依存させない**（重複シンボル）。`AWS_LC_SYS_NO_PREFIX_<triple>` は
+  [.cargo/config.toml](../../.cargo/config.toml) の `[env]` 1 箇所のみで設定する（Dockerfile 等で設定しない。B-47）。
+- HTTP/3: `quiche` は本番データプレーン専用、テスト・計測ツールは `quinn` + `h3`。
+- rustls の暗号文は `src/tls_writev.rs` の `flush_tls_writev` で `writev(2)` へ直接渡す（中間 `Vec` 禁止。F-150）。
+- rustls の受信は **`read_tls` ごとに平文を排出する**（受信平文 16KB 上限超過でエラーになる。B-86）。
+- `Read`/`Write` ラッパ型は `read_vectored`/`write_vectored` を必ず委譲する（F-170）。
+- FreeBSD の software kTLS は既定で使わない（F-155）。
+
+## HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ
+
+- HTTP/3 メインループはダーティ接続集合でイベント駆動（全接続スイープ禁止）。仕事をした接続はダーティのまま再投入し、
+  ダーティが残る間は sleep 0（B-12 / F-151）。起床通知はコアレッシングする（F-161）。ただし本文を一部だけ送れた
+  （送れる量を使い切った）だけの進捗は再投入しない（続きは ACK・タイマーで再びダーティになる。F-240）。
+- QUIC の輻輳制御の既定は cubic（veil は pacing の送出時刻を守らずに送るので、BBR は受け手で捨てられて再送が増える。F-240）。
+- QUIC のパケット番号を飛ばす（楽観的 ACK の検出）のは、輻輳窓が最後に確かめた窓（確かめるまでの間の最小の窓）の 2 倍に達したときだけ
+  （`[http3] skip_packet_numbers = "on_growth"`。飛ばした番号は ngtcp2 系のクライアントの記録に穴として残り、パケットごとに探される。F-306）。
+- HTTP/3 の 1 イテレーションのデータグラム数は `[http3] mmsg_batch_size`（io_uring）/ `recv_drain_max`（reactor）で
+  決まる最重要チューニング項目。定数でハードコードし直さない（F-151/F-152）。
+- io_uring の HTTP/3 の受信で、空のソケットに並べて待つ RECVMSG は 1 本だけにする。溜まった分は `MSG_DONTWAIT` の RECVMSG で
+  掻き出す（RECVMSG の内部 poll の待ちは排他でないので、並べた全部がデータグラム 1 つごとに起こされ、1 本以外は空振りして積み直す。
+  起こす費用はデータグラムを送った側の CPU が払う。F-311）。
+- HTTP/3 のワーカーの UDP ソケット（SO_REUSEPORT のグループ）の数は、接続がある間は変えない。UDP は受信のたびにグループの
+  ソケットの数で振り分け先を決めるので、数が変わると続いている接続のパケットが別のワーカーへ届いて捨てられる。起動では全部
+  bind した後に溜まったデータグラムを読み捨て（`discard_pending_datagrams`。B-523）、停止では全ワーカーの接続が無くなるまで
+  どのワーカーも主ループを抜けない（`DrainTicket`。数を書き換えるのは停止中だけ。B-524）。
+- HTTP/3 のストリーミング経路で本文途中のエラーは fin ではなくストリームリセットにする（切り詰めを成功に見せない。B-86）。
+- HTTP/3 の送信は GSO が既定（`gso_gro_enabled = true`）。ソケット単位の `UDP_SEGMENT` は 0 のままにし、束のセグメント長は
+  cmsg で渡す（ソケットに値を置くと cmsg の無い単発の送信まで分割され、経路 MTU の探索が壊れる。B-361）。カーネルが束を
+  `EIO`・`EINVAL` で拒んだらそのソケットの GSO を下ろして 1 パケットずつ送り直す（F-305）。応答の最後の短いパケットは
+  同じ束の最後のセグメントに入れる（短いパケットの前で束を切ると応答ごとにデータグラムが 1 つ増える。F-309）。計測の nginx も `quic_gso on`。
+- HTTP/3 のストリーミングの要求は、見出しと同じ束で届いた本文も取り込む時点で本文の上限を検査する（`take_first_body`。
+  pump の `recv_body` の後だけで見ると `Content-Length` の無い要求が上限を素通りする。B-362）。
+- HTTP/3 の応答本文は `ZcFactory`（`Bytes`）で quiche へコピーせず渡す（`send_h3_body` → `send_body_zc`）。vendoring の quiche の
+  `send_body_zc` は送る分に切ったバッファを渡す（全長を渡すと偽の STREAM_DATA_BLOCKED を送り ngtcp2 が FINAL_SIZE_ERROR で
+  切断する。E2E の HTTP/3 クライアントは quinn で素通りするので、送出を変えたら h2load でも確かめる）。quiche の
+  `set_time_hint` は受信の束・1 接続の送出の束を処理する間だけ `Some` にし、終わったら必ず `None` に戻す（v0.8.0）。
+- HTTP/3 のバッファ経路（静的配信・gRPC・Wasm・`buffering = full` 等）の要求は、メインループで await しない。
+  ワーカーの `FuturesUnordered` に置いて作成直後に 1 回 poll し、応答は `ProxyStream` のチャネルで返す。
+  別タスクとして spawn すると `yield_now` まで走らず応答が 1 イテレーション遅れる（3B で −12%。B-97）。
+- 上流 HTTP/2（h2c・ALPN で h2 を選んだ HTTPS）は `http2::upstream_mux` の多重化接続だけを使う（接続ごとに
+  1 アクター、接続・ストリーム両方のフロー制御。F-174/B-106）。HTTP/1.1 のクライアントは `http2 = "on"` の
+  ときだけ使う（`"auto"` で使うと 3B −12%・54KB −13.5%。F-175）。
+- 上流のホスト名解決は `runtime::dns::resolve`（offload + キャッシュ）。`ToSocketAddrs` は clippy で禁止
+  （起動時・専用スレッド・offload 内だけ理由付き allow。B-107）。
+- レートリミットはプロセス共有のアトミック表で `(ルート, IP)` ごとに数える（thread_local に戻さない。B-31）。
+- HTTP/3 のサーバ接続 ID はクライアントの元 DCID から HMAC で決定的に導出する（乱数にすると Initial の再送・
+  複数パケットの ClientHello が届くたびに別接続を `accept` する。B-94）。
+- HTTP/3 の TLS のセッションの時刻は戻らない壁時計（`h3_session_clock`。進み方は壁時計のまま、戻った分だけ止まる。
+  `Instant` の経過で数えない）から取る（AWS-LC は発行の秒が今より先のチケットを捨てるので、壁時計が戻るホスト
+  〈NTP の step・VM の時刻同期・WSL2〉で再開と 0-RTT が落ちていた。B-526）。
+- BSD は上限を超える `SO_RCVBUF`/`SO_SNDBUF` を `ENOBUFS` で拒否して既定値のまま残す（Linux は黙って切り詰める）。
+  失敗を無視せず通る最大値まで下げる（B-95）。負荷ツール側のソケットも同じ（取りこぼしがサーバの PTO として計測に乗る）。
+- quiche は `third_party/quiche` の vendoring 版を `[patch.crates-io]` で使う。主な差分は「複数ストリームの STREAM フレームを
+  1 パケットへ詰める」1 行（upstream は fuzzing 時のみ。外すと小応答が 1 リクエスト 1 パケットに戻る。F-172）。
+  `crate-type` は `["lib"]` だけにする（cdylib を戻すと cargo-zigbuild の macOS クロスビルドがリンクで失敗する。F-184）。
+- 静的配信のパス解決に `canonicalize()` を使わない（dirfd 相対 `openat2`/`O_RESOLVE_BENEATH`。`openat2` は seccomp 許可必須。F-153）。
+  絶対シンボリックリンクは Linux=`EXDEV`・FreeBSD=`ENOTCAPABLE` で拒否されるので、その場合だけ従来経路で再判定する（B-89）。
+- FreeBSD の静的配信はヘッダも `sendfile(2)` の `sf_hdtr` で 1 syscall（平文 HTTP/1.1 のみ。TLS 経路に通すと平文漏洩。F-155）。
+- HTTP/2・HTTP/3 の静的配信は `static_file_cache` と `open_file_cache` をセットで有効にして初めて offload ゼロになる（F-157）。
+- Linux の静的配信の open・`statx`・読み取りは、カーネルのキャッシュで済むときだけワーカーの上で行う（`openat2` の
+  `RESOLVE_CACHED`・`preadv2(RWF_NOWAIT)`。`EAGAIN`・非対応はその場で offload へ回す。ブロックし得る形で呼ばない。F-304）。
+- FreeBSD の平文 h2c は、静的コンテンツキャッシュの本体（共有メモリ。`cache::shm`）の DATA を `sendfile(2)` + `sf_hdtr`
+  で送る（`Http2Connection::enable_zero_copy` は平文の h2c のリスナーだけで呼ぶ。TLS で呼ぶと平文漏洩。F-240）。
+- HTTP/1.1 のパイプラインで次の要求のヘッダが届いている間は、応答を `write_or_hold` でストリームに溜め、次の要求の無い要求の
+  応答と一緒に 1 回で送る（F-322）。ソケットへ直接書く経路（`sendfile`・`splice`・トンネル等）を足すときは、その前に `flush_held` を
+  呼ぶ（ストリームの読み書きは溜めた分を先に送るが、fd を直接使う経路は送らない）。
+- HTTP/2 の要求は、HEADERS の直後に END_STREAM 付き DATA の全量が読み取りバッファに見えていれば溜める経路で起動する（本文の
+  チャネル・中継のタスクが消える。見るだけで読み進めない。分割して届いたら従来のストリーミング。F-298）。トレーラは `write_buf` に積む
+  （別に `write_all` すると応答ごとに `send(2)` が 2 本になる。B-333）。
+- HTTP/2 のストリームはプールのスロットの中で作ってその場で 1 回 poll する（`spawn_inline_with`。両バックエンド。全部 spawn してから実行すると
+  future の状態がキャッシュから落ちて、命令数は同じでサイクルが倍になる。F-158/F-300）。
+- プロキシ応答の中間バッファをリクエストごとに確保しない。ヘッダ解析回数を増やさない（B-72 第 2 弾）。
+- HTTP/2 レスポンスヘッダは `Vec<(Bytes, Bytes)>`（F-165）。per-stream 固定費は接続あたり 1 回で済まないか先に考える（F-162）。
+- ルート単位の派生値は設定ロード時に `Route` の `#[serde(skip)]` フィールドへ解決する（F-148/F-159、B-64）。共有の `Arc`・`Bytes` の
+  複製・破棄もコア間の書き込みになるので、要求ごとのルートの値は `upstream::select_route` が返すワーカーの表（`RouteMatch`）から借りる
+  （`config::load_backend` を呼ぶのは表を作るときだけ。トラフィック制御が要求ごとに選んだ `Backend` だけが `RouteMatch::Owned`。F-321）。
+- `CURRENT_CONFIG.load()` は 1 回で 100 命令を超える。HTTP/1.1 の要求処理では 1 回だけ読み、`resolve_route_in` へ渡す。
+  「機能が有効か」だけを見る値は、設定を保存する箇所の隣で静的な値へ写す（`set_access_log_enabled` 等。F-297）。
+- arc_swap の Guard（`CURRENT_CONFIG.load()` 等）を `.await` をまたいで持たない。速いスロットはスレッドに 8 個で、埋まると以後の
+  読み取りが全部、全ワーカー共有の参照カウントへの加算・減算になる（接続の間持つと 1 ワーカー 8 接続で埋まる）。値を取り出して区画で
+  区切る（`drop()` では足りない。clippy の `await_holding_invalid_type` が検出する）。Proxy-Wasm の各フェーズは要求の並びのエンジン
+  （`WasmModules::engine()`）を使い、設定を読み直さない（B-501）。
+- 要求ごとの `async fn` で `await` をまたぐ局所変数はフューチャの状態になり、接続ごとの冷たいメモリに載る。ヘッダ解析の作業用配列の
+  ような大きなものは同期関数へ切り出す（`proxy::h1::parse_request_head`）。`handle_api_handler` の `Box::pin` は外さない
+  （ワーカーの中で温かいブロックを回せる。外すと命令数は減るがサイクルが増える。F-297）。
+- UDS バックエンドの接続先表記は `ProxyTarget::conn_addr()` が唯一の入口（TCP では従来の `host:port` と 1 バイトも
+  変えない）。同期プローブは `upstream::connect_probe`（F-170）。
+- 上流のプール接続が応答の前に切れていたら、本文受信済みの冪等な要求だけ新しい接続で 1 回再送する（F-177）。
+  POST 等は再送しない。再送用の複製は要求バッファのプールから取る（`clone()` しない）。
+- 上流のプール接続はアイドル 1ms 以上のものだけ `MSG_PEEK` で生存確認して取り出す（B-93）。閾値を外して毎回確認すると
+  プロキシ要求ごとに syscall が 1 本増える。平文は未読データも破棄、TLS は破棄しない（NewSessionTicket が残り得る）。
+- HTTP/1.1 で応答の後に閉じるときは、上流の応答ヘッダを流す経路でも `Connection: close` にする（`compress::set_h1_close`。
+  閉じるかどうかを応答ヘッダを作る箇所まで渡す。付けないとクライアントは閉じられる接続で次の要求を送る。B-360）。
+- io_uring の実行器の規則（SQE の提出・Future の取り消し・タイマー）と、複数の I/O Future の待ち方は、
+  [runtime-and-platforms.md](runtime-and-platforms.md) の「ランタイム・プラットフォーム」の末尾にある。中継・静的配信の経路を
+  触るときはそちらも読む。
+
+## プロトコル準拠・vendoring の差分
+
+- HTTP/3 のリクエストは `h3_check_field_section` で RFC 9114 §4.3.1 を検査する（quiche の h3 層は検査しない。B-100）。
+  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計）は `third_party/quiche/README.veil.md`。
+- 不正なプリフェースや拒否する接続は、未読データを残して close しない（RST になり相手は GOAWAY を読めない）。
+  送信側を閉じて上限付きで読み捨ててから閉じる（B-102）。
+- 平文のリスナーの判別は、要求行の形（メソッドのトークン SP 要求先 SP `HTTP/1.`）に見えている分が合うものだけを HTTP/1.1 とし、
+  それ以外は h2c の不正なプリフェースとして GOAWAY(PROTOCOL_ERROR) で閉じる（トークン + SP だけで決めると h2spec 3.5/2 に 400 を返す。B-503）。

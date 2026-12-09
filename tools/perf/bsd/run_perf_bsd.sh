@@ -17,7 +17,7 @@
 # HTTP/3 計測（h3_file シナリオ）:
 #   FreeBSD の nghttp2 pkg の h2load は ngtcp2 非搭載で QUIC を計測できない（curl pkg も
 #   HTTP/3 非対応）。そのため quinn + h3（テスト・計測ツール向けの HTTP/3 ライブラリ。
-#   本番データプレーンの quiche とは別方針、AGENTS.md 参照）で作った自前クライアント
+#   本番データプレーンの quiche とは別方針、docs/dev/protocols-and-proxy.md の「TLS・暗号」参照）で作った自前クライアント
 #   `tools/perf/h3load`（`${REPO}/tools/perf/h3load/target/release/h3load`）を優先して使う。
 #   事前にビルドしておくこと（FreeBSD の perf ビルドは
 #   h3load は **veil 本体のワークスペース外の独立クレート**なので、本体の feature とは

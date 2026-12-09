@@ -215,7 +215,7 @@ async fn main() -> Result<(), veil::api::Error> {
 | テスト（開発者向け） | [docs/guide/ja/testing.md](../guide/ja/testing.md) |
 | 参考資料・ロゴ | [docs/guide/ja/references.md](../guide/ja/references.md) |
 
-コントリビュータは [AGENTS.md](../../AGENTS.md)（設計哲学・制約・作業フロー）から読んでください。
+コントリビュータは [AGENTS.md](../../AGENTS.md)（憲章: 設計哲学・ホットパス規則）から読んでください。制約・作業フロー・テストの手引きは [docs/dev/](../dev/README.md) にあります。
 
 ## ライセンス
 

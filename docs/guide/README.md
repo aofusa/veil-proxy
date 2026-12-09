@@ -60,4 +60,5 @@ Other documents:
 - [examples/config.toml](../../examples/config.toml) — commented reference of every configuration key
 - [docs/perf/README.md](../perf/README.md) — latest benchmark results
 - [docs/history/](../history/) — design history and lessons learned (developers)
-- [AGENTS.md](../../AGENTS.md) — contributor guide
+- [AGENTS.md](../../AGENTS.md) — contributor charter (design philosophy and hot-path rules)
+- [docs/dev/](../dev/README.md) — contributor notes: constraints, workflow and testing

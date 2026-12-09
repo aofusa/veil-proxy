@@ -1,0 +1,93 @@
+# 作業の進め方・ビルドとテスト・計測
+
+[AGENTS.md](../../AGENTS.md) の憲章（設計哲学・ホットパス絶対規則・基本境界ガードレール）の下で守る、行動指針・コーディング規約・作業フロー・禁止事項・ビルドとテスト・計測の原則。
+括弧内はチケット番号で、経緯は `docs/backlog/` の各チケットと [docs/history/](../history/README.md) にある。
+新しい規則や教訓は、この文書の合う節へ追記する（書き方は [README.md](README.md) の「追記の運用」）。
+
+## 行動指針
+
+1. 設計哲学・ホットパス規則・設計制約に整合するか確認する。
+2. 触るコードの `cfg(feature)`・エラーハンドリング・ftlog・serde 設定型を先に読む。
+3. 外部契約（設定キー・CLI・メトリクス名・プロトコル範囲）を変えたら同じ PR で `docs/guide/`（英日）と
+   `examples/config.toml` を更新する。README は概要・Quickstart の範囲でのみ更新する。
+4. 大きなロジックは専用モジュールへ。`entry.rs` は配線中心。
+5. 挙動変更には単体 / 統合 / E2E のいずれかを追加・更新し、`cargo test` で実証する。
+6. AI 成果物・調査メモ・ログは **`docs/artifacts/` にのみ** 置く。
+
+（1 の設計哲学・ホットパス絶対規則は [AGENTS.md](../../AGENTS.md)、設計制約はこのディレクトリの各文書。6 に加えて、
+`AGENTS.md` は編集しない。新しい規則や教訓は、このディレクトリの文書へ書く。）
+
+## コーディング規約
+
+- 既存に合わせる（多くは日本語のコメント）。英語への統一リファクタはしない。
+- ただし利用者に見える文字列（ログ・エラー・panic・`expect` の文、rustdoc、Python の docstring）は英語で書き、
+  チケット番号を入れない（番号はすぐ上の `//`・`#` のコメントへ。`tools/lint/check-messages.py`・`tools/release/check-docs.sh`。F-241/F-242）。
+- `cargo fmt`、`cargo clippy`。`#[allow(clippy::…)]` を論拠なく増やさない。**`allow(dead_code)` は禁止**。
+- [clippy.toml](../../clippy.toml) の `disallowed-methods` がホットパスのブロッキングを検出する。正当な利用（offload 閉包内・
+  専用スレッド・起動/リロード・テスト）は理由コメント付きの個別 `#[allow(clippy::disallowed_methods)]` で明示する。
+- 依存追加は慎重に。`ftlog` のレベル・頻度は既存に揃える。
+
+## 作業フロー
+
+- 1 タスク = 小粒度（1 PR 1 目的）。feature 変更時は `--no-default-features` と関連 feature の組み合わせで確認する。
+- バックログ: 機能は `docs/backlog/features/`、バグは `docs/backlog/bugs/`（1 件 1 md）。追加・ステータス変更時は
+  **必ず同じ変更で [docs/backlog/backlog.md](../backlog/backlog.md) も更新する**。
+
+## 禁止事項
+
+- 依頼範囲外のドライブバイリファクタ、無関係ファイルの変更。
+- ドキュメントを更新せず挙動・設定だけ変えること。
+- 重い依存をデフォルト必須にすること。default を target 別に変えようとすること。
+- 検証なしの `unsafe` 拡大、安易な `#[ignore]`（やむを得ない場合は理由を文書化）。
+- `docs/artifacts/` 以外への AI 専用成果物の散乱。
+- `AGENTS.md` を編集すること（ディレクトリ構成が変わったときの `## ディレクトリ構成` の章の最小限の修正を除く。
+  `tools/lint/check-agents-md.py` が検査する）。規則や教訓は、このディレクトリの文書へ書く。
+
+## ビルド・テスト
+
+```bash
+cargo build --features full                                        # フル機能
+cargo test --lib --bins --test integration_tests --features full   # 単体 + 統合（--lib を忘れると単体 0 件）
+./tests/e2e_setup.sh test                                          # E2E（自動セットアップ・クリーンアップ）
+VEIL_E2E_FEATURES="full,epoll" ./tests/e2e_setup.sh test           # reactor の E2E
+cargo test --test standalone_e2e --features full                   # 自己完結型 E2E（プロセス単位。full,epoll でも回す）
+```
+
+- CI（`ci.yml`）は E2E の類を回さない。E2E・自己完結型 E2E・ライブラリの E2E（`tests/api/library_e2e.sh all`）はリリース前に
+  手元で回す（自己完結型 E2E を回しておらず、v0.11.0 から 1 件失敗していた。B-347）。nightly は Windows・macOS の単体試験と
+  clippy を回す（F-346）。
+
+- `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
+- **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
+- **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
+  `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら
+  `cargo clippy --all-targets --features full,mesh-istio,mesh-linkerd -- -D warnings` も回す（F-350）。
+- **Windows / macOS / BSD は Linux のテストを全て通過する不具合を持ち得る。** クロスビルド
+  （`packaging/scripts/build-cross.sh --target windows|macos`）に加え、可能なら実機・VM で `cargo test` と E2E を回す
+  （BSD・Linux aarch64 は `tools/qemu/`。B-69/B-73/B-81/B-88）。
+- `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
+- コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
+  `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、
+  io_uring を必須にしない（ビルドのサンドボックスは io_uring を拒否する。可用性を見てスキップ）。
+- E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
+- 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
+- 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・
+  `python3 tools/lint/check-user-docs.py`・`python3 tools/lint/check-agents-md.py`（`AGENTS.md` の憲章が変わっていないこと・
+  `## ディレクトリ構成` の中身・`AGENTS.md` と `docs/dev/` の相対リンク）。
+
+## 計測の原則（交互 A/B）
+
+手順と最新の結果は [docs/perf/README.md](../perf/README.md)・[tools/perf/README.md](../../tools/perf/README.md) にある。
+
+- 性能改善は**交互 A/B** で確認する（時間をまたいだ比較は無意味）。両バックエンド・複数サイズ（3B と 54KB）で測る。
+- 比較対象と**同じ条件**で測る（nginx 側にも `open_file_cache`、kTLS は両方オフ等）。キャッシュの有効化条件を満たす構成で測る。
+- 蓄積するコストは定常状態で測る（`READ_TIMEOUT` を超える持続負荷の後）。allocs/req の削減とスループット改善は別の主張。
+- ベースラインは `git worktree` で対象コミットを取り出してビルドする（`docker build` は作業ツリーをコピーする）。
+- errors 列が跳ねている行はスループットより先に見る（0 rps は「測れていない」可能性）。
+- 速さの判定はサイクルと rps で行う。命令数は下がっても速くなるとは限らない（F-297）。フューチャの大きさを出す一時的なパッチを入れた
+  ビルドは計測に使わない（要求ごとに +3,900 サイクルになった）。
+- ビルドごとのコードの配置だけで JSON の行が 15% 動く（命令数は同じでフロントエンドの停止・分岐予測ミスが増える）。小さな変更の効果は、
+  環境変数で切り替えられる一時的なビルドを 1 つ作り、同じバイナリの中で比べる（`api_ab.py --base-env`。B-339）。
+- ループバックではサーバの `send(2)` が相手の受信と起床の費用を払う。負荷ツールが回り続ける（`epoll_wait(0)`）とこの費用が消えて
+  サーバのシステム時間が半分になるので、固定レートは次の予定まで眠り、全接続を順に使う（`tools/perf/veil-load`。F-295）。
+- `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。

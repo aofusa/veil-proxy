@@ -1,4 +1,4 @@
-# cargo-audit の除外。やむを得ず残すものだけを理由付きで書く（AGENTS.md「プロトコル準拠・サンドボックス」、B-158）。
+# cargo-audit の除外。やむを得ず残すものだけを理由付きで書く（docs/dev/security-and-ops.md「サンドボックス・脆弱性検査」、B-158）。
 [advisories]
 ignore = [
     # RUSTSEC-2026-0459: libsqlite3-sys 0.30 が同梱する C の SQLite の CVE-2026-119375（修正は 0.39 以上）。

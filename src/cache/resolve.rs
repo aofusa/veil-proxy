@@ -43,7 +43,7 @@ static STARTUP_LOG_ONCE: Once = Once::new();
 /// `openat2` の実行時フォールバック判定は Linux 経路にしか存在しない
 /// （FreeBSD は `O_RESOLVE_BENEATH` が使えるかを起動時に確定させる）ため、
 /// Linux 以外ではこの静的変数もロガーも参照されない。`#[allow(dead_code)]` は
-/// AGENTS.md で禁止されているので cfg で存在自体を絞る。
+/// docs/dev/workflow-and-testing.md（コーディング規約）で禁止されているので cfg で存在自体を絞る。
 #[cfg(target_os = "linux")]
 static RUNTIME_FALLBACK_LOG_ONCE: Once = Once::new();
 
@@ -1337,7 +1337,7 @@ mod freebsd_impl {
 }
 
 // 理由付き allow: テストのフィクスチャ作成（一時ファイル書き込み）であり、データプレーン
-// ではない（AGENTS.md がホットパス外の正当な同期 FS 利用として許可する用途）。
+// ではない（docs/dev/workflow-and-testing.md「コーディング規約」がホットパス外の正当な同期 FS 利用として許可する用途）。
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
