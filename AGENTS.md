@@ -85,11 +85,13 @@ HTTP/1.1・2・3 のデータプレーンを tokio / monoio なしで作る。io
 | `src/proxy/` | HTTP/1.1・HTTP/2 の接続・要求処理・上流への転送（機能ごとのファイル。子は `use super::*`） |
 | `src/config/` | 設定の型（`mod.rs`）・読み込み・検証・TLS・LB・Backend |
 | `src/http3_server/` | HTTP/3 のサーバ（メインループ・バッファ経路のタスク・ストリーミング） |
+| `src/http2/`、`src/l4/`、`src/mesh/` | HTTP/2 の多重化・接続処理（フレーム・HPACK・上流の多重化接続）、L4 のストリームプロキシ（TCP・UDP）、サービスメッシュのデータプレーン |
+| `src/cache/`、`src/wasm/`、`src/api/` | 静的配信・キャッシュ、Proxy-Wasm のランタイム、API サーバのライブラリ（`veil::api`） |
 | `src/wasm_plugin_config.rs` | Proxy-Wasm プラグイン設定（`wasm` feature 非依存で常にコンパイル） |
 | `crates/` | 付属のクレートとパッケージ（マクロ・ビルド補助・C の API・Python の束縛とキット・tokio 互換のシムなど） |
 | `proto/` | gRPC の定義（制御プレーンの配信など） |
 | `tests/`、`benches/`、`fuzz/` | 単体以外のテスト・E2E（`tests/e2e_tests/`）・ベンチ・ファジングのターゲット |
-| `examples/config.toml` | 設定リファレンス（全キー網羅） |
+| `examples/`、`examples/config.toml` | サンプル群（API・コンテナ・Grafana・Wasm フィルタ）、設定リファレンス（全キー網羅） |
 | `docs/dev/` | 開発者向けの設計制約・不変条件・作業規約・ビルドとテスト・計測の原則（追記先） |
 | `docs/guide/`、`docs/readme/` | 利用者向けガイド（英語、`ja/` に日本語）、日本語 README |
 | `docs/history/`、`docs/perf/` | 過去の AGENTS.md 全文など経緯と教訓のアーカイブ、最新のベンチマーク結果 |
@@ -102,3 +104,4 @@ HTTP/1.1・2・3 のデータプレーンを tokio / monoio なしで作る。io
 | `tools/perf/` | nginx 比較の性能計測ハーネス、API 経路の交互 A/B（`api_ab.py`・`veil-load/`・`api-app/`） |
 | `tools/container_security/` | ファジング・カオス・h2spec/h3spec・セキュリティスキャン |
 | `tools/qemu/` | BSD / Linux aarch64 の VM でのビルド・E2E（[tools/qemu/README.md](tools/qemu/README.md)） |
+| `tools/lint/`、`tools/release/` | 文書・メッセージ・憲章の lint 検査、リリース・配布の補助 |
