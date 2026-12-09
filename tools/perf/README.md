@@ -54,7 +54,7 @@
 >
 > **Docker が無い環境（FreeBSD 等）で HTTP/3 を計測する場合**は、上記 QUIC 対応 h2load の
 > 代わりに `quinn` + `h3`（テスト・計測ツール向けの HTTP/3 ライブラリ。本番データプレーンの
-> `quiche` とは別方針、AGENTS.md 参照）で実装した自前クライアント
+> `quiche` とは別方針、[docs/dev/protocols-and-proxy.md](../../docs/dev/protocols-and-proxy.md) の「TLS・暗号」参照）で実装した自前クライアント
 > `tools/perf/h3load`（`h2load` 互換の CLI・出力書式、`cargo build --release --manifest-path
 > tools/perf/h3load/Cargo.toml` でビルド）を使えます。`tools/perf/bsd/run_perf_bsd.sh`（F-176 で FreeBSD / NetBSD / OpenBSD 共通化。旧パス `tools/perf/freebsd/` は互換用の転送スクリプト）は
 > これを優先して使い（無ければ `h2load --h3` にフォールバック）、詳細は同スクリプトのヘッダ
@@ -300,7 +300,7 @@ target  config  proto  iteration  req_per_sec  transfer  lat_avg  lat_p99  non2x
 
 `profile_ab.sh` は **cargo プロファイル**（lto/codegen-units）の A/B 用である。
 **ソース改修の効果**（例: F-158）を測るときは「改修前後の 2 バイナリを交互に走らせる」
-別の手順が要る。AGENTS.md の「性能改善は必ず交互 A/B で確認する」はこちらを指す。
+別の手順が要る。[docs/dev/workflow-and-testing.md](../../docs/dev/workflow-and-testing.md) の「計測の原則（交互 A/B）」（性能改善は必ず交互 A/B で確認する）はこちらを指す。
 
 ### 手順
 

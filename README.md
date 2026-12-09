@@ -214,7 +214,7 @@ See the [library guide](docs/guide/library.md) (Rust, C API, Python, building ar
 | Testing (developers) | [docs/guide/testing.md](docs/guide/testing.md) |
 | References & logos | [docs/guide/references.md](docs/guide/references.md) |
 
-Contributors: start with [AGENTS.md](AGENTS.md) (design philosophy, constraints and workflow).
+Contributors: start with [AGENTS.md](AGENTS.md) (the charter: design philosophy and hot-path rules). Constraints, workflow and testing notes are in [docs/dev/](docs/dev/README.md).
 
 ## License
 

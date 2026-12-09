@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     // 理由付き allow: 単体テストのクライアント接続（同期 connect）とカーネルの
     // accept 分散待ち（sleep）。いずれもテストコードであり、データプレーンの
-    // ホットパスではない（AGENTS.md「テスト/ベンチは理由付き個別 allow」）。
+    // ホットパスではない（docs/dev/workflow-and-testing.md「コーディング規約」のテスト/ベンチは理由付き個別 allow）。
     #[allow(clippy::disallowed_methods)]
     fn test_reuseport_cbpf_accept_distribution_not_pinned_to_one_worker() {
         use std::net::{TcpListener as StdTcpListener, TcpStream};

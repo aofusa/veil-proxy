@@ -48,6 +48,11 @@ jobs:
       # リポジトリへの絶対 URL は失敗にする（設定のキーの置き場所・経緯の言い回し・日本語の文体・英日の構成は報告だけ）
       - run: python3 tools/lint/test_check_user_docs.py
       - run: python3 tools/lint/check-user-docs.py
+      # F-356: AGENTS.md の憲章（`## ディレクトリ構成` より前）が書き換えられていないこと・ディレクトリ構成の章に
+      # チケット番号と版が無くパスが在ること・AGENTS.md と docs/dev/ の相対リンクが切れていないこと。checkout は浅い
+      # （fetch-depth 1）ので git の履歴は見ず、憲章の部分のハッシュを比べる
+      - run: python3 tools/lint/check-agents-md.py
+      - run: python3 tools/lint/test_check_agents_md.py
       # B-400: vendoring 版の勧告の照合が版の範囲を読み違えて該当を見逃さないこと
       - run: python3 tools/container_security/security/test_vendored_ghsa_audit.py
       # container_security の集計（JSON・JUnit の判定）と h3spec の照合の自己試験（docker は要らない）
@@ -68,7 +73,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # AGENTS.md: allow(dead_code) 禁止・論拠なき allow 追加禁止。警告ゼロを維持しているため
+      # docs/dev/workflow-and-testing.md（コーディング規約）: allow(dead_code) 禁止・論拠なき allow 追加禁止。警告ゼロを維持しているため
       # -D warnings でゲートする。clippy.toml の disallowed-methods（ホットパスのブロッキング検出、
       # F-88）もここで効く。reactor（epoll）は io_uring ビルドでは 1 行もコンパイルされないため両方回す。
       - run: cargo clippy --all-targets --features full -- -D warnings

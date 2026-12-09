@@ -575,7 +575,7 @@ async fn fetch_file_info_uncached(path: &std::path::Path) -> Option<CachedFileIn
         }
         let canonical = path.canonicalize().ok()?;
         // 理由付き allow: offload の専用ワーカースレッド内であり、イベントループを
-        // ブロックしない（AGENTS.md がホットパス外の正当な同期 FS 利用として許可）。
+        // ブロックしない（docs/dev/workflow-and-testing.md「コーディング規約」がホットパス外の正当な同期 FS 利用として許可）。
         #[allow(clippy::disallowed_methods)]
         let metadata = std::fs::metadata(&canonical).ok()?;
         let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(

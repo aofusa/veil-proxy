@@ -9,7 +9,7 @@
 #    （`.dockerignore` がホワイトリスト方式）や依存キャッシュ段のスタブツリーに
 #    ソースが無いだけで**全プラットフォームのコンテナビルドが失敗した**。
 #    計測専用ツールが本体の配布ビルドを壊すのは筋が悪い。
-# 2. 依存関係を本体と切り離せる。AGENTS.md の方針どおり `quiche` は本番データプレーン
+# 2. 依存関係を本体と切り離せる。docs/dev/protocols-and-proxy.md（TLS・暗号）の方針どおり `quiche` は本番データプレーン
 #    （`src/http3_server/`）専用とし、テスト・計測ツールは `quinn` + `h3` を使う
 #    （`tests/common/http3_client.rs` と同じ構成）。rustls の暗号プロバイダも ring 固定
 #    にすることで、本体のターゲット別 TLS 構成（aws-lc-rs / ring の切り替え）から
@@ -42,7 +42,7 @@ path = "src/main.rs"
 
 [dependencies]
 # HTTP/3 クライアント実装。本体の `src/http3_server/` は quiche だが、テスト・計測
-# ツールは quinn + h3 を使う方針（AGENTS.md、tests/common/http3_client.rs と同じ構成）。
+# ツールは quinn + h3 を使う方針（docs/dev/protocols-and-proxy.md の「TLS・暗号」、tests/common/http3_client.rs と同じ構成）。
 # バージョンはルート Cargo.toml の dev-dependencies と揃えている。
 h3 = "0.0.8"
 quinn = { version = "0.11.9", features = ["runtime-tokio", "rustls"] }

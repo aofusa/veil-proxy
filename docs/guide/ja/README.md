@@ -60,4 +60,5 @@
 - [examples/config.toml](../../../examples/config.toml) — 全設定キーのコメント付きリファレンス
 - [docs/perf/README.md](../../perf/README.md) — 最新のベンチマーク結果
 - [docs/history/](../../history/) — 設計の経緯と教訓（開発者向け）
-- [AGENTS.md](../../../AGENTS.md) — コントリビュータガイド
+- [AGENTS.md](../../../AGENTS.md) — コントリビュータ向けの憲章（設計哲学・ホットパス規則）
+- [docs/dev/](../../dev/README.md) — コントリビュータ向けの手引き（制約・作業フロー・テスト）

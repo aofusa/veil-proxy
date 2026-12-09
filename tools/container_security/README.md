@@ -371,7 +371,7 @@ Toxiproxy 起動後、`prepare_veil_test_config()` が Docker DNS ホスト名 `
 
 ### 例外（ignore）の基準
 
-[AGENTS.md](../../AGENTS.md) の「プロトコル準拠・サンドボックス」の方針（B-158）に従います。
+[docs/dev/security-and-ops.md](../../docs/dev/security-and-ops.md) の「サンドボックス・脆弱性検査」の方針（B-158）に従います。
 
 - 直す版の無いもの・保守終了（unmaintained）・unsound・yanked も失敗に数えます。Trivy に `--ignore-unfixed` を、grype に `only-fixed` を戻しません（cargo-audit は `--deny warnings`、cargo-deny は `unmaintained = "all"`・`yanked = "deny"`）。
 - cargo-audit はリポジトリ内のすべての `Cargo.lock`（例・試験用のクレート・計測ツール・VDS の参照サーバ。`target`・`third_party` の下は除く）を見ます。`third_party` の vendoring 版は `README.veil.md` に書いた元の版で、同梱の Swagger UI は `tools/release/update-swagger-ui.sh --audit` で、別に照合します。試験・計測だけで使う依存も失敗に数えます。

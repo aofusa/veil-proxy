@@ -59,4 +59,4 @@ chaos 下でも Veil がクラッシュ・ハングしない（graceful degradat
 - 自己署名証明書のテスト環境では k6 の `insecureSkipTLSVerify` / wrk の TLS 検証スキップを利用する。
   本番計測では必ず外すこと。
 - 結果は `tests/load/results/`（gitignore 済み）に保存される。恒久保存する集計レポートは
-  AGENTS.md の方針に従い `docs/artifacts/` に置く。
+  docs/dev/workflow-and-testing.md の方針に従い `docs/artifacts/` に置く。

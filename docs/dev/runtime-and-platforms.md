@@ -1,0 +1,112 @@
+# ランタイム・プラットフォーム・リスナー・メモリ
+
+[AGENTS.md](../../AGENTS.md) の憲章（設計哲学・ホットパス絶対規則・基本境界ガードレール）の下で守る、ランタイムと各 OS・reactor・リスナーとワーカー・アロケータの現役の不変条件。
+括弧内はチケット番号で、経緯は `docs/backlog/` の各チケットと [docs/history/](../history/README.md) にある。
+新しい規則や教訓は、この文書の合う節へ追記する（書き方は [README.md](README.md) の「追記の運用」）。
+
+## ランタイム・プラットフォーム
+
+- データプレーンは tokio / monoio に依存しない（テスト・クライアント用途は別）。
+- `cfg(feature)` を壊さない。`default = ["ktls", "http2", "mimalloc"]` を崩さず、無効 feature でもコンパイル可能に保つ。
+  BSD 向けは `full-freebsd` / `full-openbsd` / `full-netbsd`、Windows 向け（mimalloc）・macOS 向け（システムアロケータ）は
+  `full-windows` / `full-macos` という別 feature セットで表現する（F-184）。
+- バックエンドは build.rs 発行の cfg で選ぶ: Linux 既定 = io_uring（`veil_rt_uring`）、`--features epoll`・BSD・macOS・
+  Windows = readiness reactor（`veil_rt_reactor`、poller は `veil_poller_{epoll,kqueue,wsapoll}`）。
+  **io_uring パスのロジックは reactor 追加で変えない。** 公開パス `runtime::tcp` 等はファサードで不変。
+- `reactor/tcp/` にメソッドを足すときは `unix.rs` と `windows.rs` の両方に足す（B-69）。
+- `cfg(unix)` は macOS で通ることを意味しない（`SOCK_NONBLOCK` 等は無い。B-81）。新しい `socket`/`accept` 系は
+  `reactor/tcp/unix.rs` の `create_nonblocking_socket` の macOS 分岐を参照する。
+- 非 unix でも型として存在するフィールドを見る分岐にも `cfg(unix)` が要る（F-170）。
+- プラットフォーム限定関数だけが使う定数にも同じ `cfg` を付ける（`allow(dead_code)` で黙らせない）。
+- FreeBSD の `aio` feature は使わない（B-63）。FreeBSD で `jemalloc` feature（tikv-jemalloc）は使わない
+  （libthr の malloc フックを上書きして libc の jemalloc を壊す。compile_error 化済み。B-89）。NetBSD の `struct kevent` は型が違う（`make_kevent` の netbsd 版）。
+- セキュリティ機構は `target_os` で分岐: Linux = seccomp/Landlock/CBPF、FreeBSD = capsicum（cap-mode 下の静的配信・
+  証明書リロードは dirfd 相対 `openat`、背景スレッドの sleep は `server::cap_safe_sleep`。F-123/F-136）、
+  OpenBSD = pledge/unveil、NetBSD = chroot + 特権降格のみ（F-140）、macOS = Seatbelt。非対象 OS のキーは警告して無視。
+- WASM: OpenBSD は Pulley + OnDemand + `MAP_STACK` スタック（B-52）。NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は
+  vendoring 版 wasmtime（`third_party/wasmtime`）をターゲット別依存で選び常に Pulley（B-55）。NetBSD は `paxctl +m` が必要（B-60）。
+- io_uring の TCP・splice の Future は SQE を積むだけで、提出は実行器の park の `submit_and_wait` がまとめて行う（`submit_sqes()` を Future で呼ばない。
+  操作ごとの提出は HTTP/1.1 で −40%）。カーネルは提出のときに fd を解決するので、未提出の SQE は生きている Future のものだけにする。実行中の
+  Future の drop は必ず `detach_op` を通す（`submit_cancel` が SQ を流すので fd が閉じられる前にカーネルへ渡る。流せなかった SQE は fd を -1 へ書き換える。B-337）。Future を stream より長く生かさない。
+  周回の途中の提出（`SUBMIT_INTERVAL`）は保険で、小さくすると遅くなる。UDP は束にして即時に提出する。リングは `COOP_TASKRUN` で作る（古いカーネルは付けずに作り直す。F-300）。
+  複数のタスクが同じ eventfd を POLL_ADD で待つ経路（`offload`）は、周回の最初の待機者だけが SQ を流してから読み捨てる（まだ SQ にいる POLL_ADD のシグナルを捨てると次の完了まで眠る。待機者ごとに流すと 1 要求に syscall が 1 本増える。B-354）。
+- io_uring で I/O ごとにカーネルタイマーを張らない。`runtime::uring::timer` はユーザ空間の最小ヒープで、
+  カーネルの `IORING_OP_TIMEOUT` は park 直前に 1 本だけ（B-72）。キャンセル済みエントリは生存数に対して
+  増えすぎたら圧縮する（遅延パージだけだとヒープが「要求レート × タイムアウト」まで膨らむ。reactor も同じ。B-117）。
+- 同じタスク内で複数の I/O Future を同時に待つとき `futures::join!` を使わない。片方の起床で全員を poll するため
+  reactor では起床していない側が `read(2)`/`poll(2)` を空打ちする（`FuturesUnordered` を使う。F-173）。
+
+## reactor 固有
+
+- epoll はレベルトリガで、待機のある方向だけを武装したまま使う（`EPOLLET` は使わない。B-75/F-297）。`ReadableFd` は起床後も確認用の
+  `poll(2)` を省略しない（HTTP/2 の select で偽の Ready は読み取りの待ちに化ける）。fd は閉じる前に `unregister` し、番号の再利用は
+  `forget_stale_fd` で古い記録を消す。タスクは 1 回の poll で I/O を `COOP_BUDGET` までしか進めず（インラインの初回 poll は別の予算。分け合うと束の途中のストリームが落ちる）、実行器は `EVENT_INTERVAL` ごとに
+  poller を見る（速い相手の接続が他を飢えさせない。B-332）。kqueue の readiness ヒントは維持し、ヒントが無いときの `poll(2)` フォールバックを消さない（F-141）。
+- fd ごとの待機者は `WakerSlot`（F-166）。
+- `block_on` は poller を作り直し、タスクは `block_on` をまたいで残らない。fd 表も一緒に空にする（`reset_fd_table`。「武装済み」の
+  記録が残ると `epoll_ctl` を呼ばずに永久に待つ。F-297）。
+- 実行器の poller の待ち時間はタイマーまでの時間を切り捨てない（kqueue はナノ秒、epoll・WSAPoll はミリ秒へ切り上げ。
+  切り捨てると 1ms 未満の先のタイマーで空回りする。B-152）。
+- Windows の WSAPoll はローカル `shutdown` を通知しないので、`shutdown` 時に読み取り待機者を起こす（B-88）。
+
+## リスナー・ワーカー
+
+- リスナーは必ず `server::create_listener`（UDS は `server::bind_unix_listener`）経由で作る（F-156/F-164）。
+- INET のリスナー（HTTP の TCP・HTTP/3 の UDP・`[[l4]]` の TCP と UDP）は、特権の降格の前に起動のスレッドがワーカーの順に
+  bind し、ワーカーへ渡す（`listener_workers::bind_tcp_workers`・`bind_http3_sockets`・`l4::server::bind_l4_listeners`。降格の後に
+  bind すると 1024 未満を開けない）。bind の失敗は起動の失敗（終了コード 1）にし、残りのリスナーだけで動かさない。新しい種類の
+  リスナーも同じ段で bind する。UDS だけは降格の後に bind する（ソケットのファイルの持ち主を降格先にする。B-507）。
+- accept のループは停止の確認の区切り（`timeout`）で `Accept` を落とさない（ループの前に作って区切りをまたいで持ち越し、受理が
+  終わったときだけ次を作る）。io_uring の `Accept` は落とすと取り消され、行き違ってカーネルが受理した接続を後始末が閉じる（B-475）。
+- 1 件受理したら、溜まった分を `accept_batch`（非ブロッキングの `accept4` を `EAGAIN` まで、合わせて 32 件）で同じ周回に受理する
+  （両バックエンド。io_uring の `Accept` は実行器の 1 周回に 1 件しか終わらず、接続の集約が一度に寄せた 1024 接続の受理が忙しい
+  ワーカーで約 5 秒遅れていた。F-155/B-497）。
+- 接続の集約（`[performance] concentrate_connections`。Linux の TCP）は、制御スレッドが SO_REUSEPORT のグループの CBPF を
+  差し替えて新しい接続を先頭の N 本へ振り分ける。リスナーは起動のスレッドがワーカーの順に bind して渡す（グループの添字と
+  ワーカーの順を一致させる）。
+  ホットパスに足すのは Relaxed の加算（park の前後・応答・接続の数）と、動かす接続の `take_shed` だけ。N は測って決める
+  （使用率だけで決めない。上流を待つ中継は使用率が上がらない）。負荷が変わったら失敗の待ちを捨てる（F-303）。
+- ワーカーを増やすときは共有すべき状態（LB 状態・接続数カウンタ・ヘルスチェッカー）をリスナーにつき 1 個にする（F-156）。
+- ワーカーは既定で CPU に固定しない（`[performance] cpu_affinity = "cores"` で固定。CPU を分け合う配置では固定しない方が
+  HTTP/2・HTTP/3 で 5〜13% 速く、固定すると同じ機械の複数のインスタンスが全部先頭のコアに載る。専有の配置では差は 6% 以内。F-310）。
+- `[server].listen` は TLS 専用（平文は受けない）。平文 HTTP/1.1・h2c の計測・テストは `[server].listen_cleartext` に
+  `enable_secure_redirect = false` を付けて使う（既定の `true` は https への 301 だけを返す。F-163/B-80/F-200）。
+- `SO_ATTACH_REUSEPORT_CBPF` は classic BPF。使えるのは ancillary ロードのみ（B-76）。
+- WASM の gRPC 呼び出しは専用スレッドで駆動する（tick スレッドへ戻さない。F-139）。
+- 乱数生成器の最初の利用は、起動のスレッドが待ち受けを bind する前に済ませる（`tls_provider::warm_up_rng`）。AWS-LC は
+  プロセスで最初に乱数を引くときに CPU のジッタから種を集め、空いた機械で約 150ms・混んだ機械で 1 秒掛かる。ワーカーで
+  起きると、その間イベントループが止まる（`session_resumption = "off"` の最初の TLS ハンドシェイクで起きていた。B-525）。
+- キープアライブ待ちの接続は読み取りバッファを持たない（readiness を待ってから借りる）。mimalloc の
+  `arena_eager_commit` は `main` 前（`.init_array`）で 0 にする（実行時に設定すると最初のアリーナに効かない。B-101）。
+- 終了シグナルは unix では signal-hook で SIGINT / SIGTERM を受ける（ctrlc は termination feature 無しでは SIGTERM を
+  捕まえず、有効にすると SIGHUP＝リロードも終了になる。B-115）。
+- キープアライブで次の要求を待つ間（HTTP/1.1 の蓄積が空・HTTP/2 のストリームが無いとき）だけ
+  `runtime::time::timeout_idle(.., true, ..)` を使う。graceful shutdown は `expire_idle_timeouts` でその待ちだけを
+  満了させて閉じる（要求ごとの登録やフラグ監視を足さない。`Sleep` を `select!` に直接渡さず `fuse()` で包む。F-187）。
+  HTTP/2 の接続アイドルタイムアウトもこの待ち（B-119）。HTTP/3 は停止中もメインループを回して GOAWAY → 処理中の要求が
+  無くなった接続から CONNECTION_CLOSE（F-187）。
+- ワーカースレッドは `runtime::block_on` を抜けた直後に `runtime::shutdown_thread()` を呼ぶ（残った接続タスクが
+  スレッドローカルの破棄中に drop されると破棄済みの op テーブルに触れて abort する。B-118）。
+- 動的設定は ArcSwap とリロード経路の不変条件を維持する。`unsafe` は最小限で、拡大時は不変条件をコメントで明示する。
+
+## アロケータ・メモリ（F-183）
+
+- アロケータ feature（`veil-alloc`・`mimalloc`・`jemalloc`・`system-allocator`）は排他的に 1 つ選ぶ。`full*` の
+  feature セットに複数入れない（default の mimalloc と重なったときの優先順は veil-alloc > mimalloc > jemalloc）。
+- unix の `full` / `full-container` のグローバルアロケータは `src/veil_alloc/`（`veil-alloc`、build.rs の
+  `veil_alloc_active`）。高速パス（`heap::alloc` / `heap::free`）にロック・アトミック・分岐を増やさない。
+  確保と解放の分類は `Layout` だけで決める（`classify` を両側で共有。ブロックヘッダや表を足さない）。
+- アロケータ内の `thread_local!` は const 初期化かつ Drop 無しに限る（デストラクタ登録がアロケーションする）。
+  スレッド終了は pthread キーのデストラクタで検出し、ヒープは解放せず次のスレッドへ引き継ぐ。
+- アロケータの空き領域の返却はワーカーのアイドル点（accept の 1 秒タイムアウト・HTTP/3 のタイムアウト）の
+  `alloc_tune::idle_tick` だけから行う（要求ごとの経路から呼ばない）。mimalloc は `mi_collect`、FreeBSD の
+  libc jemalloc は `arena.<all>.decay`。
+- mimalloc の起動時オプションは `.init_array` で設定し、公開されていない列挙値の添字は読み戻すテストで固定する。
+  FreeBSD の libc jemalloc は `malloc_conf` シンボルで `retain:false`（FreeBSD の `madvise` は RSS を下げない）。
+- ftlog の有界チャネルは全スロットを起動時に確保・常駐させる（`[logging] channel_size` の既定を増やさない）。
+- TLS のセッション再開（`[tls] session_resumption`）のチケット鍵・キャッシュはプロセス共有（証明書リロードで
+  作り直さない）。
+- アロケータ・メモリの変更は `tools/perf/alloc_ab.sh`（BSD は `tools/perf/bsd/alloc_ab_bsd.sh`）で交互 A/B し、
+  RSS の推移と `*_cpu_us_per_req` も見る。長時間の安定性は `alloc_soak.sh` の後半の傾きで判断する。
+  リークは `leak_check.sh`（`alloc-stats` ビルドの生存ヒープ `veil_alloc_live_bytes`・fd・スレッド数を、接続チャーン・
+  異常切断・リロードの反復ごとに採って傾きを見る。F-185）。
