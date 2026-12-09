@@ -670,6 +670,167 @@ use_h2c = true
     }
 }
 
+/// B-616: HTTP/3 の要求の本文が最初の断片より前で切れたら（見出しの後のクライアントのリセット・本文の受信の期限・
+/// メインループの最初の読み取りで本文の上限を超えた 413）、上流（HTTP/1.1 の平文・TLS、h2c）へは完全な要求として
+/// 送らない。以前の HTTP/1.1 の上流（平文・TLS）には、本文の無い完全な POST が届いた（h2c の上流は以前から CANCEL）。
+/// 見出しの後に本文の無いまま終わった正しい要求（空の DATA と FIN）は、今までどおり本文の無い要求として 1 回届く
+#[cfg(feature = "http3")]
+#[test]
+fn b616_h3_request_cut_before_its_first_body_chunk_is_not_forwarded() {
+    use bytes::Buf;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ok = |_: &str| (200, String::new(), b"ok".to_vec());
+    let (up, seen) = spawn_recording_upstream(ok);
+    let (tls_up, tls_seen, ca) = spawn_recording_tls_upstream(dir.path(), ok);
+    let (h2_up, h2_seen) = spawn_recording_h2c_upstream();
+    let ports = Ports::alloc();
+    let security = "[route.security]\nclient_body_timeout_secs = 2\nmax_request_body_size = 100\n";
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/h1/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/h1/"
+{security}
+[[route]]
+[route.conditions]
+path = "/tls/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}/tls/"
+tls_ca = "{ca}"
+{security}
+[[route]]
+[route.conditions]
+path = "/h2/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{h2_up}/h2/"
+use_h2c = true
+{security}
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = ports.tls;
+    // 見出しを送ってからタスクが上流へつなぎ、本文の最初の断片を待つまでの間
+    let settle = Duration::from_millis(700);
+    let client: Result<(String, Vec<u16>, (u16, Vec<u8>)), String> = rt.block_on(async {
+        let (_endpoint, mut send) = h3_connect(port).await?;
+        // 1. 見出しだけを送ってからリセットする（上流は平文・TLS の HTTP/1.1 と h2c）
+        for prefix in ["/h1", "/tls", "/h2"] {
+            let req = h3_request(port, "POST", &format!("{prefix}/reset"), &[]);
+            let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+            tokio::time::sleep(settle).await;
+            s.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        // 2. 見出しだけを送って待つ（本文の受信の期限の 2 秒で veil がストリームを打ち切る）
+        let req = h3_request(port, "POST", "/h1/timeout", &[]);
+        let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+        let timed_out = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+            .await
+            .map(|r| r.map(|r| r.status().as_u16()).map_err(|e| e.to_string()));
+        let timed_out = format!("{timed_out:?}");
+        // 3. 上限（100 バイト）を超える本文を 1 つ送る（メインループの最初の読み取りで 413）。見出しの後に間を空けて
+        // 送る（pump の読み取り）のと、見出しに続けて送る（見出しと同じ束なら `take_first_body`）の 2 つ
+        let mut too_large = Vec::new();
+        for (path, wait) in [("/h1/toolarge", settle), ("/h1/toolarge2", Duration::ZERO)] {
+            let req = h3_request(port, "POST", path, &[]);
+            let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+            tokio::time::sleep(wait).await;
+            let _ = s.send_data(bytes::Bytes::from(vec![b'x'; 200])).await;
+            let status = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+                .await
+                .map_err(|_| format!("no response to the oversized body of {path}"))?
+                .map_err(|e| e.to_string())?
+                .status()
+                .as_u16();
+            too_large.push(status);
+        }
+        // 4. 対照: 見出しの後に、本文の無いまま終える（空の DATA と FIN）
+        let req = h3_request(port, "POST", "/h1/ok", &[]);
+        let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+        tokio::time::sleep(settle).await;
+        s.send_data(bytes::Bytes::new())
+            .await
+            .map_err(|e| e.to_string())?;
+        s.finish().await.map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+            .await
+            .map_err(|_| "no response to the control request".to_string())?
+            .map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
+            let n = c.remaining();
+            body.extend_from_slice(&c.copy_to_bytes(n));
+        }
+        Ok((timed_out, too_large, (resp.status().as_u16(), body)))
+    });
+    let (timed_out, too_large, control) =
+        client.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    // 切れた要求が上流へ送られていれば、後の対照より先に届いている
+    let control_seen = wait_until(Duration::from_secs(10), || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.head.starts_with("POST /h1/ok "))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let s1 = seen.lock().unwrap().clone();
+    let s_tls = tls_seen.lock().unwrap().clone();
+    let s_h2 = h2_seen.lock().unwrap().clone();
+    let ctx = format!(
+        "timeout: {timed_out}, oversized: {too_large:?}, control: {control:?}\nh1 {s1:?}\ntls {s_tls:?}\nh2 {s_h2:?}\nlog:\n{}",
+        veil.log()
+    );
+    assert!(
+        control_seen,
+        "the control request did not reach the upstream: {ctx}"
+    );
+    for case in ["reset", "timeout", "toolarge", "toolarge2"] {
+        let line = format!("POST /h1/{case} ");
+        assert!(
+            !s1.iter().any(|s| s.head.starts_with(&line) && s.complete),
+            "/h1/{case} reached the HTTP/1.1 upstream as a complete request: {ctx}"
+        );
+    }
+    assert!(
+        !s_tls
+            .iter()
+            .any(|s| s.head.starts_with("POST /tls/reset ") && s.complete),
+        "/tls/reset reached the TLS upstream as a complete request: {ctx}"
+    );
+    assert!(
+        !s_h2
+            .iter()
+            .any(|s| s.path.starts_with("/h2/reset") && s.complete),
+        "/h2/reset reached the h2c upstream as a complete request: {ctx}"
+    );
+    // veil が打ち切った（リセットか 408）・断った要求のクライアントへの応え
+    assert!(
+        timed_out.starts_with("Ok(Err(") || timed_out == "Ok(Ok(408))",
+        "{ctx}"
+    );
+    assert_eq!(too_large, vec![413, 413], "{ctx}");
+    // 対照は 1 回だけ、本文の無い完全な要求として届き、応答が返る
+    let controls: Vec<&UpstreamSeen> = s1
+        .iter()
+        .filter(|s| s.head.starts_with("POST /h1/ok "))
+        .collect();
+    assert_eq!(controls.len(), 1, "{ctx}");
+    assert!(controls[0].complete && controls[0].body.is_empty(), "{ctx}");
+    assert_eq!(control, (200, b"ok".to_vec()), "{ctx}");
+}
+
 /// 応答本文を `REWRITTEN-BODY` に置き換える Proxy-Wasm モジュール（WAT）
 #[cfg(all(feature = "wasm", feature = "compression"))]
 const RESPONSE_BODY_REWRITER: &str = r#"
