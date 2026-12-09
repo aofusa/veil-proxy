@@ -193,6 +193,7 @@ Helm・Grafana のダッシュボード・crates の README・バイナリの文
 | **動きの変更**: `Host` ヘッダが必須なのは HTTP/1.1 だけになった。`Host` の無い HTTP/1.0 の要求（ヘルスチェッカー）は 400 にせず、空のホストで経路を選ぶ（host 条件のあるルートには当たらない。v0.11.0 までは 400）。HTTP/1.0 の接続は `Connection: keep-alive` を付けた要求だけ続け、付けない要求は応答の後に閉じる（v0.11.0 までは付けなくても続けていた。[B-590](../bugs/B-590-h1-http10-without-host-rejected.md)） | `features.md` の Host Validation・`routing.md` の `host` 条件（英日） |
 | 平文のリスナーが HTTP/1.1 に返す 301（`enable_secure_redirect = true`）と 426（`allow_http = false`）が、アクセスログと `veil_proxy_http_requests_total` に載るようになった（HTTP/2 の平文の 301 は以前から載る。v0.11.0 までは書いて閉じるだけで記録しなかった。ダッシュボードの 3xx・4xx が増えて見える。[B-591](../bugs/B-591-h1-cleartext-301-426-not-in-access-log.md)） | `observability.md` の Structured Access Log（英日） |
 | HTTP/1.1 で veil が本文を読まずに断る 400（不正な要求）と 404（合うルートが無い）が、本文を送り続けるクライアントにも届くようになった（送られてくる本文を上限付きで読み捨ててから閉じる。v0.11.0 までは未読の本文を残して閉じ、接続のリセットで応答が消えた。[B-592](../bugs/B-592-h1-400-404-close-without-draining-body.md)） | ガイドに経緯の文は無い |
+| HTTP/1.1 で本文を読まずに答えるルート（Respond・File・Redirect 等）に、本文を送り終えない・壊れた chunked の本文の要求が来たとき、400 を返してから閉じるようになった（v0.11.0 までは何も返さずに閉じ、アクセスログには 400 が載った。[B-593](../bugs/B-593-h1-drain-failure-400-recorded-but-not-sent.md)） | ガイドに経緯の文は無い |
 
 参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
 `git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約

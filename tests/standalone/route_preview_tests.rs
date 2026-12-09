@@ -1926,10 +1926,7 @@ upstream = "down"
 
 /// B-590 の試験のクライアント: 平文の接続に `raw` を書き、応答を 1 つ（見出しと `Content-Length` の本文）だけ読んで返す。
 /// 接続は閉じずに返す（続けて書ける・EOF を読める）
-fn b590_send_read_one(
-    s: &mut std::net::TcpStream,
-    raw: &[u8],
-) -> std::io::Result<HttpResponse> {
+fn b590_send_read_one(s: &mut std::net::TcpStream, raw: &[u8]) -> std::io::Result<HttpResponse> {
     use std::io::{Read, Write};
     s.write_all(raw)?;
     let mut got = Vec::new();
@@ -2006,7 +2003,11 @@ body = "any-host"
     // HTTP/1.0・Host あり: 今までどおり host 条件のルートに当たる。`Connection: keep-alive` が無ければ閉じる
     let mut s = connect();
     let r = b590_send_read_one(&mut s, b"GET /hc HTTP/1.0\r\nHost: example.com\r\n\r\n").unwrap();
-    assert_eq!((r.status, r.text()), (200, "host-route".to_string()), "{r:?}");
+    assert_eq!(
+        (r.status, r.text()),
+        (200, "host-route".to_string()),
+        "{r:?}"
+    );
     let mut rest = Vec::new();
     let eof = s.read_to_end(&mut rest);
     assert!(eof.is_ok() && rest.is_empty(), "{eof:?} {rest:?}");
@@ -2262,6 +2263,52 @@ body = "ok"
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
     assert_eq!(requests_with_status(&metrics, 400), 8, "{metrics}");
     assert_eq!(requests_with_status(&metrics, 404), 1, "{metrics}");
+}
+
+/// B-593: 本文を読まずに答えるルート（Respond・File 等）で、見出しの後から届いた chunked の本文が壊れていて読み捨てに失敗した要求は、
+/// 400 を書いてから閉じる（以前は何も書かずに閉じ、クライアントが受け取っていない 400 をアクセスログとメトリクスに記録した）。
+/// 見出しだけを先に送り、veil が本文を待つ間に壊れたチャンクを送る。1 回だけ数える
+#[test]
+fn b593_h1_failed_body_drain_answers_400() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.write_all(b"POST /r/x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    // veil が見出しを読んで、本文の読み捨てを始めるのを待つ
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = s.write_all(b"zz\r\nhello\r\n0\r\n\r\n");
+    let mut raw = Vec::new();
+    let read = s.read_to_end(&mut raw);
+    assert!(read.is_ok(), "{read:?}; got {raw:?}\n{}", veil.log());
+    let r = parse_http1_response(&raw)
+        .unwrap_or_else(|e| panic!("no 400 was written: {e}: {raw:?}\n{}", veil.log()));
+    assert_eq!(r.status, 400, "{r:?}");
+    assert_eq!(
+        r.header("connection").map(str::to_ascii_lowercase),
+        Some("close".to_string()),
+        "{r:?}"
+    );
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 400), 1, "{metrics}");
 }
 
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で

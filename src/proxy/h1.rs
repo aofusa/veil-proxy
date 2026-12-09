@@ -604,12 +604,12 @@ pub(super) async fn handle_requests(
                         b"keep-alive",
                     ))
                     || (may_shed(
-                    content_length,
-                    is_chunked,
-                    is_upgrade_connection,
-                    pipelining_seen,
-                    &accumulated,
-                ) && crate::active_workers::take_shed());
+                        content_length,
+                        is_chunked,
+                        is_upgrade_connection,
+                        pipelining_seen,
+                        &accumulated,
+                    ) && crate::active_workers::take_shed());
 
                 // WebSocket Upgrade チェック: Connection: upgrade と Upgrade: websocket の両方が要る。
                 // RFC 6455 §4.1: GET・HTTP/1.1 だけ（それ以外はアップグレードせず通常の要求として扱う）
@@ -1943,7 +1943,16 @@ pub(super) async fn handle_backend(
         )
         .await
     {
-        // ドレイン失敗（接続が汚染されている可能性）→ 接続を閉じる
+        // ドレイン失敗（本文の途中で相手が送るのをやめた・閉じた・チャンクの形が壊れていた）→ 接続を閉じる。
+        // 呼び出し側は戻り値の 400 を記録するので、記録と送った応答が合うよう、ここで 400 を書く
+        // （以前は何も書かずに閉じ、クライアントは受け取っていない 400 が記録された。B-593）。
+        // 書けなくても（相手が閉じている）かまわない。送られてくる本文は読み捨ててから閉じる（B-102）
+        let _ = timeout(
+            WRITE_TIMEOUT,
+            tls_stream.write_all(ERR_MSG_BAD_REQUEST.to_vec()),
+        )
+        .await;
+        lingering_drain_before_close(&mut tls_stream).await;
         return Some((tls_stream, 400, 0, true));
     }
     // F-322: 前のパイプラインの要求の溜めた応答を、ソケットへ直接書く経路（上流の中継の splice・静的配信の
