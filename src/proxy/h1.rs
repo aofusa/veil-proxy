@@ -16,6 +16,10 @@ use super::*;
 /// （負荷時に顕在化する「過大ヘッダで応答が空になる」フレーキーの原因）。受信データを
 /// ドレインしてからクローズすることで RST を防ぎ、エラーレスポンスを確実に届ける。
 /// nginx の lingering_close と同じ目的。
+///
+/// 読めた周回ごとに実行器へ 1 周譲る（B-601）。ユーザー空間の TLS（rustls）の `read` は、受信の列にデータがある間は
+/// 待たずに（`read(2)` と復号をその場で回して）返すので、譲らないと速い送り手 1 つでワーカーを最長 2 秒止められた。
+/// 読むバイト数の上限は付けない（時間の上限が費用を決める。譲れば、ほかの接続と同じだけ CPU を分け合う）
 pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
     // 全体上限はやや長めに取る。単一スレッドが高負荷でスケジュールされにくい状況でも、
     // クライアントが送信中の本文（最大 ~数百KB）を読み切ってからクローズできるようにする。
@@ -28,8 +32,11 @@ pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
             Ok((res, b)) => {
                 buf_put(b);
                 match res {
-                    Ok(0) => break,  // EOF: クライアントが書き込みをクローズ
-                    Ok(_) => {}      // 読み捨てて継続（データがある間は読み続ける）
+                    Ok(0) => break, // EOF: クライアントが書き込みをクローズ
+                    // 読み捨てて継続（データがある間は読み続ける）。B-601: 期限 0 の `sleep` で実行器を 1 周させる。
+                    // `yield_now` は io_uring の実行器では準備のできたタスクの列へ戻すだけで、列が空になるまで park
+                    // （完了の刈り取り・タイマー）へ進まない。`sleep` は park を通る（reactor も同じ）
+                    Ok(_) => crate::runtime::time::sleep(Duration::ZERO).await,
                     Err(_) => break, // 読み取りエラー
                 }
             }
