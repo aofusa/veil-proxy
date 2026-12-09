@@ -72,6 +72,26 @@ enabled = true
     )
 }
 
+/// アクセスログの JSON の 1 行から、数の項目 `key` の値を読む（`"key":123`。前方一致で `:5` と `:50` を取り違えない。B-619）
+pub fn access_log_u64(line: &str, key: &str) -> Option<u64> {
+    let digits = line.split(&format!("\"{key}\":")).nth(1)?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok()
+}
+
+/// アクセスログ `log` の `"path":"<path>"` の行
+pub fn access_log_lines(log: &Path, path: &str) -> Vec<String> {
+    let needle = format!("\"path\":\"{path}\"");
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .map(str::to_string)
+        .collect()
+}
+
 /// 設定を書いて起動し、平文のポートが開くまで待つ
 pub fn spawn_config(dir: &Path, ports: Ports, config: &str) -> VeilProcess {
     let cfg_path = dir.join("config.toml");

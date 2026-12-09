@@ -1155,17 +1155,25 @@ fn stall_after_head(
 /// B-487: TCP の受信を止めた HTTP/2 の接続は `WRITE_TIMEOUT`（30 秒）〜その 2 倍で閉じ、フロー制御のクレジットを出さない
 /// HTTP/2・HTTP/3 のストリーム（ストリーミングの中継・HTTP/2 の WebSocket のトンネル）は `WRITE_TIMEOUT` の後にリセットされる。
 /// どれも中継していた上流の接続を放す（以前はいつまでも握った。HTTP/1.1 は書き込みの時間切れで閉じる。HTTP/3 は PING で
-/// QUIC のアイドルの時間切れを避けるクライアントで確かめる）
+/// QUIC のアイドルの時間切れを避けるクライアントで確かめる）。打ち切った HTTP/3 の要求は、送った見出しのステータスで
+/// アクセスログに 1 回載る（送れないままの期限で表から外すときに記録する。B-588・B-619）
 #[test]
 fn b487_stalled_clients_release_upstream_after_write_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
+    let access_log = dir.path().join("access.log");
     let (up, closed) = spawn_endless_upstream();
     let ports = Ports::alloc();
     let config = format!(
         r#"{listeners}
 [http2]
 enable_connect_protocol = true
+
+[access_log]
+enabled = true
+format = "json"
+file_path = "{al}"
+flush_interval_ms = 100
 
 [[route]]
 [route.conditions]
@@ -1175,6 +1183,7 @@ type = "Proxy"
 url = "http://127.0.0.1:{up}"
 "#,
         listeners = listeners_toml(ports, &cert, &key),
+        al = tp(&access_log),
     );
     let veil = spawn_config(dir.path(), ports, &config);
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1217,6 +1226,23 @@ url = "http://127.0.0.1:{up}"
         assert!(
             at >= min && at <= max,
             "{path}: released after {at:?}\n{ctx}"
+        );
+    }
+    #[cfg(feature = "http3")]
+    {
+        let lines = || access_log_lines(&access_log, "/b487/h3");
+        assert!(
+            wait_until(Duration::from_secs(5), || lines().len() == 1),
+            "{:?}\n{ctx}",
+            lines()
+        );
+        let line = &lines()[0];
+        assert!(line.contains("\"method\":\"GET\""), "{line}");
+        assert_eq!(access_log_u64(line, "status"), Some(200), "{line}");
+        // 打ち切るまでに送った本文（クライアントのウィンドウの分）
+        assert!(
+            access_log_u64(line, "resp_body_size").is_some_and(|n| n > 0),
+            "{line}"
         );
     }
 }
