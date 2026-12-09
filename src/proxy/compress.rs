@@ -20,7 +20,7 @@ use super::*;
 // ====================
 
 /// HTTPリクエストを送信してレスポンスを受信（圧縮対応版）
-/// 戻り値: Option<(status_code, response_size, backend_wants_keep_alive)>
+/// 戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）
 pub(super) async fn proxy_http_request_with_compression(
     client_stream: &mut ServerTls,
     backend_stream: &mut TcpStream,
@@ -36,13 +36,13 @@ pub(super) async fn proxy_http_request_with_compression(
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
-) -> Option<(u16, u64, bool, bool)> {
+) -> Relay {
     // HEAD の応答は本文を持たない（Content-Length があっても読まない。B-245）
     let is_head = request_is_head(&request);
     // 1. リクエストヘッダー送信（タイムアウト付き）
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        return None;
+        return Relay::Unanswered(502);
     }
 
     // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
@@ -50,7 +50,7 @@ pub(super) async fn proxy_http_request_with_compression(
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return None;
+            return Relay::Unanswered(502);
         }
     }
 
@@ -66,12 +66,12 @@ pub(super) async fn proxy_http_request_with_compression(
         .await
         {
             ChunkedTransferResult::Complete => {}
-            ChunkedTransferResult::Failed => return None,
+            ChunkedTransferResult::Failed => return Relay::Unanswered(502),
             // 不正なチャンク形式（要求の密輸の防止で打ち切る）
-            ChunkedTransferResult::Invalid => return None,
+            ChunkedTransferResult::Invalid => return Relay::Unanswered(502),
             // B-555: 上限を超えた本文は 413（以前は 502）
             ChunkedTransferResult::SizeLimitExceeded => {
-                return Some(reply_chunked_too_large(client_stream).await);
+                return reply_chunked_too_large(client_stream).await;
             }
         }
     } else {
@@ -86,38 +86,30 @@ pub(super) async fn proxy_http_request_with_compression(
             .await
             {
                 Ok(transferred) if transferred >= remaining as u64 => {}
-                Ok(_) => return None,
+                Ok(_) => return Relay::Unanswered(502),
                 Err(_) => {
                     let _ = client_stream
                         .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
                         .await;
-                    return Some((408, 0, false, true));
+                    return Relay::Answered(408, 0, false, true);
                 }
             }
         }
     }
 
     // 4. レスポンスを受信して転送（圧縮対応、キャッシュ保存対応）
-    let (total, status_code, backend_wants_keep_alive, client_must_close) =
-        transfer_response_with_compression(
-            backend_stream,
-            client_stream,
-            compression,
-            client_encoding,
-            cache_ctx,
-            security,
-            wasm_modules,
-            is_head,
-            close,
-        )
-        .await;
-
-    Some((
-        status_code,
-        total,
-        backend_wants_keep_alive,
-        client_must_close,
-    ))
+    transfer_response_with_compression(
+        backend_stream,
+        client_stream,
+        compression,
+        client_encoding,
+        cache_ctx,
+        security,
+        wasm_modules,
+        is_head,
+        close,
+    )
+    .await
 }
 
 // ====================
@@ -127,9 +119,8 @@ pub(super) async fn proxy_http_request_with_compression(
 /// レスポンスヘッダーを解析し、必要に応じて圧縮してクライアントに転送
 /// キャッシュコンテキストが指定されている場合、レスポンスボディをキャプチャしてキャッシュに保存
 ///
-/// 戻り値: (転送バイト数, ステータス, backend_wants_keep_alive, client_must_close)
-/// `client_must_close` は B-17: 上流異常（ヘッダー不完全・CL 未達 EOF 等）でクライアント
-/// 接続を即時クローズすべき場合に true。
+/// 戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）。`Answered` の `client_must_close` は B-17: 上流異常
+/// （CL 未達 EOF 等）でクライアント接続を即時クローズすべき場合に true。
 #[cfg_attr(not(feature = "wasm"), allow(unused_variables))]
 pub(super) async fn transfer_response_with_compression(
     backend_stream: &mut TcpStream,
@@ -141,13 +132,10 @@ pub(super) async fn transfer_response_with_compression(
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     is_head: bool,
     close: bool,
-) -> (u64, u16, bool, bool) {
+) -> Relay {
     // 応答のヘッダの蓄積。最初の読み込みのバッファ（プールの 64KB）をそのまま使う（下の読み込みの箇所）
     let mut accumulated: Vec<u8> = Vec::new();
     let mut total = 0u64;
-    let mut status_code = 502u16;
-    // 初期値false: エラー時はKeep-Aliveを無効化
-    let mut backend_wants_keep_alive = false;
 
     // kqueue・epoll: 要求を送った直後の 1 回目は応答がまだ届いていないのが普通なので、
     // 先読み（EAGAIN）+ 確認用 poll(2) を打たずにイベントを待ってから読む
@@ -176,7 +164,7 @@ pub(super) async fn transfer_response_with_compression(
             Ok(result) => result,
             Err(_) => {
                 warn!("Backend response header read timeout");
-                return (total, 504, false, true);
+                return Relay::Unanswered(504);
             }
         };
 
@@ -184,12 +172,12 @@ pub(super) async fn transfer_response_with_compression(
             Ok(0) => {
                 buf_put(returned_buf);
                 // B-17: ヘッダー完了前の EOF は 502 として即時応答する
-                return (total, status_code, backend_wants_keep_alive, true);
+                return Relay::Unanswered(502);
             }
             Ok(n) => n,
             Err(_) => {
                 buf_put(returned_buf);
-                return (total, status_code, backend_wants_keep_alive, true);
+                return Relay::Unanswered(502);
             }
         };
 
@@ -216,9 +204,9 @@ pub(super) async fn transfer_response_with_compression(
             // B-246: 本文の長さを決められない応答は中継しない（応答の分割になる）
             if parsed.framing_invalid {
                 warn!("Backend response has conflicting Content-Length / Transfer-Encoding");
-                return (0, 502, false, true);
+                return Relay::Unanswered(502);
             }
-            status_code = parsed.status_code;
+            let status_code = parsed.status_code;
             // stale-if-error: 上流の 502・504 は中継せずに保存した応答を返す（B-492）
             if let Some(hit) =
                 super::cache_lookup::gateway_error_stale(status_code, cache_ctx.as_deref())
@@ -233,11 +221,11 @@ pub(super) async fn transfer_response_with_compression(
                 .await
                 {
                     recycle_read_vec(accumulated);
-                    return r;
+                    return Relay::Answered(r.1, r.0, r.2, r.3);
                 }
             }
             let body_kind = parsed.body(is_head);
-            backend_wants_keep_alive = !parsed.is_connection_close;
+            let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
             let body_start = &accumulated[header_len..];
@@ -285,11 +273,7 @@ pub(super) async fn transfer_response_with_compression(
                 )
                 .await;
                 recycle_read_vec(accumulated);
-                return match compressed {
-                    Some((total, reusable)) => (total, status_code, reusable, false),
-                    // 本文が途中で止まった・クライアントへ書けない: 上流接続は捨て、クライアントも閉じる
-                    None => (0, 502, false, true),
-                };
+                return compressed;
             } else {
                 // 圧縮無効: そのまま転送（キャッシュ保存対応）
                 // B-244: 最初の読み込みのうち本文の終端までだけを送る（後ろは次の応答であり得る）
@@ -328,8 +312,9 @@ pub(super) async fn transfer_response_with_compression(
                         )
                         .await
                         {
-                            Some((st, n)) => (total + n, st, false, false),
-                            None => (total, status_code, false, true),
+                            Some((st, n)) => Relay::Answered(st, total + n, false, false),
+                            // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
+                            None => Relay::Answered(status_code, total, false, true),
                         };
                     }
                 };
@@ -349,9 +334,9 @@ pub(super) async fn transfer_response_with_compression(
                     Ok((Ok(()), _, body_data)) => recycle_read_vec(body_data.into_inner()),
                     Ok((Err(_), _, body_data)) => {
                         recycle_read_vec(body_data.into_inner());
-                        return (total, status_code, false, true);
+                        return Relay::Answered(status_code, total, false, true);
                     }
-                    Err(_) => return (total, status_code, false, true),
+                    Err(_) => return Relay::Answered(status_code, total, false, true),
                 }
                 total += header_len as u64;
                 total += start.send as u64;
@@ -371,9 +356,9 @@ pub(super) async fn transfer_response_with_compression(
                     // B-17: 区切りに満たないまま上流が止まった・終わった。クライアントは残りを待ち続けるので閉じて知らせる
                     warn!("Backend response body incomplete ({:?})", body_kind);
                 }
-                return (
-                    total,
+                return Relay::Answered(
                     status_code,
+                    total,
                     backend_wants_keep_alive && outcome.reusable(body_kind),
                     outcome.client_must_close(body_kind),
                 );
@@ -389,7 +374,7 @@ pub(super) async fn transfer_response_with_compression(
                 "Backend response header too large (> {} bytes) or invalid",
                 MAX_RESPONSE_HEADER_SIZE
             );
-            return (0, 502, false, true);
+            return Relay::Unanswered(502);
         }
     }
 }
@@ -651,8 +636,9 @@ pub(super) fn render_response_head_into(
 }
 
 /// 圧縮してレスポンスを転送
-/// 戻り値: (転送バイト数, 上流接続を再利用できるか)。本文を区切りどおりに読み切れなければ何も送らず
-/// `None`（呼び出し側が 502 にする。途中までを圧縮して完結した応答に見せない。B-244）
+/// 戻り値は [`Relay`]。本文を区切りどおりに読み切れなければ何も送らず `Unanswered(502)`（呼び出し側が 502 にする。
+/// 途中までを圧縮して完結した応答に見せない。B-244）。クライアントへ書けなかったときは `Answered` で閉じる（書きかけの
+/// 応答の後に 502 を続けて書かない。B-602）
 #[cfg(feature = "compression")]
 pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent + Unpin>(
     client_stream: &mut ServerTls,
@@ -667,7 +653,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     security: &SecurityConfig,
     status_code: u16,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
-) -> Option<(u64, bool)> {
+) -> Relay {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -680,7 +666,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         collect_response_body(backend_stream, body_kind, initial_body).await
     else {
         warn!("Backend response body incomplete before compression");
-        return None;
+        return Relay::Unanswered(502);
     };
     let backend_wants_keep_alive =
         backend_wants_keep_alive && !extra && !matches!(body_kind, ResponseBody::UntilClose);
@@ -696,9 +682,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     &body_data,
                     close,
                     security,
+                    status_code,
+                    backend_wants_keep_alive,
                 )
-                .await
-                .map(|t| (t, backend_wants_keep_alive));
+                .await;
             }
         },
         AcceptedEncoding::Gzip => {
@@ -712,9 +699,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     &body_data,
                     close,
                     security,
+                    status_code,
+                    backend_wants_keep_alive,
                 )
-                .await
-                .map(|t| (t, backend_wants_keep_alive));
+                .await;
             }
             match encoder.finish() {
                 Ok(data) => data,
@@ -725,9 +713,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                         &body_data,
                         close,
                         security,
+                        status_code,
+                        backend_wants_keep_alive,
                     )
-                    .await
-                    .map(|t| (t, backend_wants_keep_alive));
+                    .await;
                 }
             }
         }
@@ -742,9 +731,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     &body_data,
                     close,
                     security,
+                    status_code,
+                    backend_wants_keep_alive,
                 )
-                .await
-                .map(|t| (t, backend_wants_keep_alive));
+                .await;
             };
             compressed
         }
@@ -758,9 +748,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     &body_data,
                     close,
                     security,
+                    status_code,
+                    backend_wants_keep_alive,
                 )
-                .await
-                .map(|t| (t, backend_wants_keep_alive));
+                .await;
             }
             match encoder.finish() {
                 Ok(data) => data,
@@ -771,9 +762,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                         &body_data,
                         close,
                         security,
+                        status_code,
+                        backend_wants_keep_alive,
                     )
-                    .await
-                    .map(|t| (t, backend_wants_keep_alive));
+                    .await;
                 }
             }
         }
@@ -796,13 +788,15 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         Ok(h) => h,
         // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読み切っている）
         Err(resp) => {
-            return super::sendfile::write_h1_wasm_local(client_stream, &resp, false, close)
+            return match super::sendfile::write_h1_wasm_local(client_stream, &resp, false, close)
                 .await
-                .map(|(_, n)| (n, backend_wants_keep_alive));
+            {
+                Some((_, n)) => Relay::Answered(status_code, n, backend_wants_keep_alive, false),
+                // 書けなかった（書きかけかもしれないので閉じる）
+                None => Relay::Answered(status_code, 0, false, true),
+            };
         }
     };
-    #[cfg(not(feature = "wasm"))]
-    let _ = status_code;
     let mut new_headers = new_headers;
     if close {
         set_h1_close(&mut new_headers);
@@ -812,8 +806,8 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     let new_headers_len = new_headers.len();
     let write_result = timeout(WRITE_TIMEOUT, client_stream.write_all(new_headers)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        // クライアントへ書けない: 呼び出し側はクライアント接続を閉じる
-        return None;
+        // クライアントへ書けない（書きかけかもしれない）: クライアント接続を閉じる
+        return Relay::Answered(status_code, total, false, true);
     }
     total += new_headers_len as u64;
 
@@ -821,12 +815,12 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     let compressed_len = compressed_body.len();
     let write_result = timeout(WRITE_TIMEOUT, client_stream.write_all(compressed_body)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        // クライアントへ書けない: 呼び出し側はクライアント接続を閉じる
-        return None;
+        // クライアントへ書けない: クライアント接続を閉じる
+        return Relay::Answered(status_code, total, false, true);
     }
     total += compressed_len as u64;
 
-    Some((total, backend_wants_keep_alive))
+    Relay::Answered(status_code, total, backend_wants_keep_alive, false)
 }
 
 /// compression feature 無効時のスタブ（`should_compress` が常に `None` なので呼ばれない）
@@ -845,11 +839,11 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     _security: &SecurityConfig,
     _status_code: u16,
     #[cfg(feature = "wasm")] _wasm_modules: &crate::wasm_plugin_config::WasmModules,
-) -> Option<(u64, bool)> {
-    None
+) -> Relay {
+    Relay::Unanswered(502)
 }
 
-/// 圧縮失敗時のフォールバック（非圧縮で送信）。クライアントへ書けなければ `None`。
+/// 圧縮失敗時のフォールバック（非圧縮で送信）。クライアントへ書けなければ閉じる（`client_must_close`）。
 /// 本文は集めた（chunked は復号した）ものなので、長さのヘッダを付け直す。
 #[cfg(feature = "compression")]
 pub(super) async fn transfer_uncompressed_fallback(
@@ -858,7 +852,9 @@ pub(super) async fn transfer_uncompressed_fallback(
     body_data: &[u8],
     close: bool,
     security: &SecurityConfig,
-) -> Option<u64> {
+    status_code: u16,
+    backend_wants_keep_alive: bool,
+) -> Relay {
     let mut head = build_compressed_headers(original_headers, None, body_data.len(), security);
     if close {
         set_h1_close(&mut head);
@@ -870,9 +866,9 @@ pub(super) async fn transfer_uncompressed_fallback(
     )
     .await;
     if !matches!(write_result, Ok((Ok(()), _, _))) {
-        return None;
+        return Relay::Answered(status_code, 0, false, true);
     }
-    Some(total)
+    Relay::Answered(status_code, total, backend_wants_keep_alive, false)
 }
 
 /// 圧縮用にヘッダーを書き換え
