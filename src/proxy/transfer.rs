@@ -227,19 +227,33 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     ChunkedTransferResult::Failed
 }
 
+/// HTTP/1.1 の上流への中継（`proxy_http_request_with_compression`・`proxy_https_request_with_compression`・
+/// `proxy_request_buffered`・splice の経路）の結果。クライアントへ応答を書いたかを、ステータスと大きさから推し量らずに
+/// 持つ（B-602: 以前は「大きさが 0 でステータスが 500 以上」をまだ何も書いていない印として扱い、507 を書いた後に
+/// 502 も書いていた）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Relay {
+    /// クライアントへ応答を書いた（書き始めた。書き込みに失敗したものを含む）。呼び出し側はもう何も書かない。
+    /// (ステータス, 送ったバイト数, 上流の接続をプールへ戻せるか, クライアントの接続を閉じるか)
+    Answered(u16, u64, bool, bool),
+    /// クライアントへまだ何も書いていない（上流の応答を得られなかった）。呼び出し側がこのステータス（502・504）を返す。
+    /// プールから取り出した上流の接続の 502 は、冪等で本文を受け取り済みの要求なら新しい接続で 1 回だけ再送する（F-177）
+    Unanswered(u16),
+}
+
 /// chunked の要求本文が `max_chunked_body_size` を超えた（[`transfer_chunked_body`] の `SizeLimitExceeded`。クライアント
 /// へはまだ何も書いていない）要求に 413 を返す（B-555。以前はほかの失敗と同じく 502 にしていた）。応答は
 /// `[route.security]` の 413 と同じで、`Connection: close`。残りの本文は読まず、送信中の本文を上限付きで読み捨ててから
-/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。戻り値は中継の関数の戻り値の形で、上流の接続は
-/// プールへ戻さない（終端を送っていない）。chunked の要求は再送しない（F-177）
-pub(super) async fn reply_chunked_too_large(client: &mut ServerTls) -> (u16, u64, bool, bool) {
+/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。上流の接続はプールへ戻さない（終端を送っていない）。
+/// chunked の要求は再送しない（F-177）
+pub(super) async fn reply_chunked_too_large(client: &mut ServerTls) -> Relay {
     let _ = timeout(
         WRITE_TIMEOUT,
         client.write_all(ERR_MSG_REQUEST_TOO_LARGE.to_vec()),
     )
     .await;
     lingering_drain_before_close(client).await;
-    (413, 0, false, true)
+    Relay::Answered(413, 0, false, true)
 }
 
 // ====================

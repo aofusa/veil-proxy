@@ -2889,6 +2889,85 @@ body = "ok"
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
 }
 
+/// B-602: `buffering = "full"` のルートで、上流の応答の本文が `max_memory_buffer` を超えた（`disk_buffer_path` 無し）
+/// 要求には 507 だけを返す（以前は 507 を書いた後、中継の結果の「大きさ 0・ステータス 500 以上」をまだ何も書いていない印と
+/// 見て 502 も書いた。同じ接続に応答が 2 つ）。平文の上流と TLS の上流。上限より小さい上流の 503 はそのまま 1 つ返る
+#[test]
+fn b602_h1_buffering_limit_answers_507_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let respond = |head: &str| {
+        if head.contains("/busy") {
+            (503, String::new(), b"busy".to_vec())
+        } else {
+            (
+                200,
+                "Content-Type: text/plain\r\n".to_string(),
+                vec![b'u'; 4096],
+            )
+        }
+    };
+    let (up, _) = spawn_recording_upstream(respond);
+    let (tls_up, _, ca) = spawn_recording_tls_upstream(dir.path(), respond);
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/b/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+[route.buffering]
+mode = "full"
+max_memory_buffer = 1024
+
+[[route]]
+[route.conditions]
+path = "/bt/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}"
+tls_ca = "{ca}"
+[route.buffering]
+mode = "full"
+max_memory_buffer = 1024
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let cases: Vec<(&str, Vec<u8>, &[u8], &[u16])> = vec![
+        (
+            "plain upstream over the limit",
+            b"GET /b/x HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            b"",
+            &[507],
+        ),
+        (
+            "TLS upstream over the limit",
+            b"GET /bt/x HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            b"",
+            &[507],
+        ),
+        (
+            "upstream 503 under the limit",
+            b"GET /b/busy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_vec(),
+            b"",
+            &[503],
+        ),
+    ];
+    let failures = b599_run(ports, &cases);
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 507), 2, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 503), 1, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
+}
+
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
 /// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS
