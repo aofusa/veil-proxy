@@ -223,25 +223,7 @@ pub(super) async fn proxy_https_pooled(
         };
 
         match result {
-            Some((status_code, total, backend_wants_keep_alive, client_must_close)) => {
-                // プールから取り出した接続が応答前に死んでいた（total==0 かつ status は初期値 502 = レスポンス未受信）。
-                // クライアントへ未送信のため、新規接続で一度だけ透過リトライ。死んだ接続はプールに戻さない。
-                if from_pool && total == 0 && status_code == 502 && replayable && attempt < 2 {
-                    crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
-                    continue;
-                }
-                // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、
-                // エラーページ（502/504）を即時送出してクローズする
-                if total == 0 && status_code >= 500 {
-                    return super::forward::write_gateway_error(
-                        client_stream,
-                        status_code,
-                        cache_ctx.as_deref(),
-                        security,
-                        request_body_unread(content_length, is_chunked, initial_body),
-                    )
-                    .await;
-                }
+            Relay::Answered(status_code, total, backend_wants_keep_alive, client_must_close) => {
                 // バックエンドがKeep-Aliveを許可している場合、プールに返却
                 if backend_wants_keep_alive {
                     let max_idle = security.max_idle_connections_per_host;
@@ -256,16 +238,19 @@ pub(super) async fn proxy_https_pooled(
                 let should_close = client_wants_close || status_code == 408 || client_must_close;
                 return Some((client_stream, status_code, total, should_close));
             }
-            None => {
-                // プール接続でのエラーかつクライアントへ未送信なら新規接続でリトライ
-                if from_pool && replayable && attempt < 2 {
+            Relay::Unanswered(status_code) => {
+                // プールから取り出した接続が応答前に死んでいた（応答を受け取れずにクライアントへ未送信の 502）。
+                // 新規接続で一度だけ透過リトライ。死んだ接続はプールに戻さない。
+                if status_code == 502 && from_pool && replayable && attempt < 2 {
                     crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
                     continue;
                 }
-                // エラー発生時は接続を破棄（本文を上流へ送る途中で失敗した要求を含む）
+                // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、
+                // エラーページ（502/504）を即時送出してクローズする（本文を上流へ送る途中で失敗した要求を含む）。
+                // B-602: 応答を書いたかは中継の戻り値で見る（大きさとステータスから推し量らない）
                 return super::forward::write_gateway_error(
                     client_stream,
-                    502,
+                    status_code,
                     cache_ctx.as_deref(),
                     security,
                     request_body_unread(content_length, is_chunked, initial_body),
@@ -277,7 +262,7 @@ pub(super) async fn proxy_https_pooled(
 }
 
 /// HTTPSリクエストを送信してレスポンスを受信（圧縮対応版）
-/// 戻り値: Option<(status_code, response_size, backend_wants_keep_alive)>
+/// 戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）
 pub(super) async fn proxy_https_request_with_compression(
     client_stream: &mut ServerTls,
     backend_stream: &mut ClientTls,
@@ -293,13 +278,13 @@ pub(super) async fn proxy_https_request_with_compression(
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
     cache_ctx: Option<&mut CacheSaveContext>,
-) -> Option<(u16, u64, bool, bool)> {
+) -> Relay {
     // HEAD の応答は本文を持たない（B-245）
     let is_head = request_is_head(&request);
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        return None;
+        return Relay::Unanswered(502);
     }
 
     // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
@@ -307,7 +292,7 @@ pub(super) async fn proxy_https_request_with_compression(
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return None;
+            return Relay::Unanswered(502);
         }
     }
 
@@ -322,12 +307,12 @@ pub(super) async fn proxy_https_request_with_compression(
         .await
         {
             ChunkedTransferResult::Complete => {}
-            ChunkedTransferResult::Failed => return None,
+            ChunkedTransferResult::Failed => return Relay::Unanswered(502),
             // 不正なチャンク形式（要求の密輸の防止で打ち切る）
-            ChunkedTransferResult::Invalid => return None,
+            ChunkedTransferResult::Invalid => return Relay::Unanswered(502),
             // B-555: 上限を超えた本文は 413（以前は 502）
             ChunkedTransferResult::SizeLimitExceeded => {
-                return Some(reply_chunked_too_large(client_stream).await);
+                return reply_chunked_too_large(client_stream).await;
             }
         }
     } else {
@@ -339,7 +324,7 @@ pub(super) async fn proxy_https_request_with_compression(
                     true
                 }
                 transferred = futures::FutureExt::fuse(transfer_exact_bytes(client_stream, backend_stream, remaining)) => {
-                    if transferred < remaining as u64 { return None; }
+                    if transferred < remaining as u64 { return Relay::Unanswered(502); }
                     false
                 }
             };
@@ -347,35 +332,27 @@ pub(super) async fn proxy_https_request_with_compression(
                 let _ = client_stream
                     .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
                     .await;
-                return Some((408, 0, false, true));
+                return Relay::Answered(408, 0, false, true);
             }
         }
     }
 
     // 4. レスポンスを受信して転送（圧縮対応）
-    let (total, status_code, backend_wants_keep_alive, client_must_close) =
-        transfer_https_response_with_compression(
-            backend_stream,
-            client_stream,
-            compression,
-            client_encoding,
-            security,
-            wasm_modules,
-            is_head,
-            close,
-            cache_ctx,
-        )
-        .await;
-
-    Some((
-        status_code,
-        total,
-        backend_wants_keep_alive,
-        client_must_close,
-    ))
+    transfer_https_response_with_compression(
+        backend_stream,
+        client_stream,
+        compression,
+        client_encoding,
+        security,
+        wasm_modules,
+        is_head,
+        close,
+        cache_ctx,
+    )
+    .await
 }
 
-/// HTTPSレスポンス転送（圧縮対応版）
+/// HTTPSレスポンス転送（圧縮対応版）。戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）
 #[cfg_attr(not(feature = "wasm"), allow(unused_variables))]
 pub(super) async fn transfer_https_response_with_compression(
     backend_stream: &mut ClientTls,
@@ -388,13 +365,10 @@ pub(super) async fn transfer_https_response_with_compression(
     close: bool,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない応答だけ。平文の上流と同じ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
-) -> (u64, u16, bool, bool) {
+) -> Relay {
     // 応答のヘッダの蓄積。最初の読み込みのバッファをそのまま使う（`compress` の平文の経路と同じ）
     let mut accumulated: Vec<u8> = Vec::new();
     let mut total = 0u64;
-    let mut status_code = 502u16;
-    // 初期値false: エラー時はKeep-Aliveを無効化
-    let mut backend_wants_keep_alive = false;
 
     // ヘッダー読み取り用バッファ
     loop {
@@ -406,7 +380,7 @@ pub(super) async fn transfer_https_response_with_compression(
             Ok(result) => result,
             Err(_) => {
                 warn!("Backend response timeout while reading headers");
-                return (total, 504, false, true);
+                return Relay::Unanswered(504);
             }
         };
 
@@ -414,7 +388,7 @@ pub(super) async fn transfer_https_response_with_compression(
             Ok(0) => {
                 buf_put(returned_buf);
                 warn!("Backend closed connection without sending response (read returned 0 bytes)");
-                return (total, status_code, backend_wants_keep_alive, true);
+                return Relay::Unanswered(502);
             }
             Ok(n) => n,
             Err(e) => {
@@ -429,7 +403,7 @@ pub(super) async fn transfer_https_response_with_compression(
                 } else {
                     warn!("Backend read error: {}", e);
                 }
-                return (total, status_code, backend_wants_keep_alive, true);
+                return Relay::Unanswered(502);
             }
         };
 
@@ -454,9 +428,9 @@ pub(super) async fn transfer_https_response_with_compression(
             // B-246: 本文の長さを決められない応答は中継しない（応答の分割になる）
             if parsed.framing_invalid {
                 warn!("Backend response has conflicting Content-Length / Transfer-Encoding");
-                return (0, 502, false, true);
+                return Relay::Unanswered(502);
             }
-            status_code = parsed.status_code;
+            let status_code = parsed.status_code;
             // stale-if-error: 上流の 502・504 は中継せずに保存した応答を返す（B-492）
             if let Some(hit) =
                 super::cache_lookup::gateway_error_stale(status_code, cache_ctx.as_deref())
@@ -471,11 +445,11 @@ pub(super) async fn transfer_https_response_with_compression(
                 .await
                 {
                     recycle_read_vec(accumulated);
-                    return r;
+                    return Relay::Answered(r.1, r.0, r.2, r.3);
                 }
             }
             let body_kind = parsed.body(is_head);
-            backend_wants_keep_alive = !parsed.is_connection_close;
+            let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
             let body_start = &accumulated[header_len..];
@@ -517,11 +491,7 @@ pub(super) async fn transfer_https_response_with_compression(
                 )
                 .await;
                 recycle_read_vec(accumulated);
-                return match compressed {
-                    Some((total, reusable)) => (total, status_code, reusable, false),
-                    // 本文が途中で止まった・クライアントへ書けない（B-244）
-                    None => (0, 502, false, true),
-                };
+                return compressed;
             } else {
                 // 圧縮無効: そのまま転送（応答ヘッダの方針・Alt-Svc・Wasm・CORS を `compress` の平文の経路と共有）
                 let modified_headers = match finish_h1_upstream_head(
@@ -545,8 +515,9 @@ pub(super) async fn transfer_https_response_with_compression(
                         )
                         .await
                         {
-                            Some((st, n)) => (total + n, st, false, false),
-                            None => (total, status_code, false, true),
+                            Some((st, n)) => Relay::Answered(st, total + n, false, false),
+                            // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
+                            None => Relay::Answered(status_code, total, false, true),
                         };
                     }
                 };
@@ -573,9 +544,9 @@ pub(super) async fn transfer_https_response_with_compression(
                     Ok((Ok(()), _, body_data)) => recycle_read_vec(body_data.into_inner()),
                     Ok((Err(_), _, body_data)) => {
                         recycle_read_vec(body_data.into_inner());
-                        return (total, status_code, false, true);
+                        return Relay::Answered(status_code, total, false, true);
                     }
-                    Err(_) => return (total, status_code, false, true),
+                    Err(_) => return Relay::Answered(status_code, total, false, true),
                 }
                 total += header_len as u64;
                 total += start.send as u64;
@@ -594,9 +565,9 @@ pub(super) async fn transfer_https_response_with_compression(
                     // B-17: 区切りに満たないまま上流が止まった・終わった。クライアントは残りを待ち続けるので閉じて知らせる
                     warn!("Backend response body incomplete ({:?})", body_kind);
                 }
-                return (
-                    total,
+                return Relay::Answered(
                     status_code,
+                    total,
                     backend_wants_keep_alive && outcome.reusable(body_kind),
                     outcome.client_must_close(body_kind),
                 );
@@ -612,7 +583,7 @@ pub(super) async fn transfer_https_response_with_compression(
                 "Backend response header too large (> {} bytes) or invalid",
                 MAX_RESPONSE_HEADER_SIZE
             );
-            return (0, 502, false, true);
+            return Relay::Unanswered(502);
         }
     }
 }

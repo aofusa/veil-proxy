@@ -225,7 +225,7 @@ pub(super) async fn try_splice_proxy(
     initial_body: &[u8],
     close: bool,
     security: &SecurityConfig,
-) -> Option<(u16, u64, bool, bool)> {
+) -> Option<Relay> {
     proxy_http_request_splice(
         client_stream,
         backend_stream,
@@ -251,7 +251,7 @@ pub(super) async fn try_splice_proxy(
     _initial_body: &[u8],
     _close: bool,
     _security: &SecurityConfig,
-) -> Option<(u16, u64, bool, bool)> {
+) -> Option<Relay> {
     None
 }
 
@@ -265,7 +265,7 @@ pub(super) async fn proxy_http_request_splice(
     initial_body: &[u8],
     close: bool,
     security: &SecurityConfig,
-) -> Option<(u16, u64, bool, bool)> {
+) -> Option<Relay> {
     // 設定に基づいてパイプを取得または作成
     let per_stream_pipe_enabled = {
         let config = CURRENT_CONFIG.load();
@@ -333,7 +333,8 @@ pub(super) async fn proxy_http_request_splice(
     // B-293: ここから先は上流へ書き始める。途中で失敗しても `None`（＝呼び出し側が通常の経路で同じ上流の接続へ
     // 要求を書き直す）を返さない。書き直すと上流から見て 1 つ目の要求の本文の途中に 2 つ目の head が入り、本文の残りを
     // 別の要求として解釈させられる（要求の密輸）。502 で両方の接続を閉じる（上流はプールへ戻さない）
-    const ABORT: (u16, u64, bool, bool) = (502, 0, false, true);
+    // （クライアントへはまだ何も書いていない）
+    const ABORT: Relay = Relay::Unanswered(502);
 
     // 1. リクエストヘッダーをバックエンドに送信（raw_write）
     if let Err(e) = timed_raw_write(backend_stream, request).await {
@@ -392,7 +393,7 @@ const SPLICE_HEAD_BUF_KEEP: usize = 64 * 1024;
 ///
 /// バックエンド(TCP) からヘッダーを読み取り、パースしてクライアント(kTLS)に送信。
 /// ボディは Content-Length の場合は splice、Chunked の場合は通常転送。
-/// 戻り値: (ステータス, 転送バイト数, backend_wants_keep_alive, client_must_close)
+/// 戻り値は [`Relay`]（クライアントへ応答を書いたか。B-602）
 #[cfg(all(veil_ktls, target_os = "linux"))]
 pub(super) async fn splice_transfer_response_ktls(
     backend_stream: &TcpStream,
@@ -402,11 +403,10 @@ pub(super) async fn splice_transfer_response_ktls(
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
     security: &SecurityConfig,
-) -> (u16, u64, bool, bool) {
+) -> Relay {
     let client_tcp = client_stream.get_ref();
 
     let mut total = 0u64;
-    let mut status_code = 502u16;
     let mut accumulated = Vec::with_capacity(4096);
 
     // ヘッダー読み取り用バッファ
@@ -424,16 +424,16 @@ pub(super) async fn splice_transfer_response_ktls(
         {
             Ok(Ok(0)) => {
                 // B-17: ヘッダー完了前の EOF は 502 として即時応答する
-                return (status_code, total, false, true);
+                return Relay::Unanswered(502);
             }
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 warn!("Failed to read response header: {}", e);
-                return (status_code, total, false, true);
+                return Relay::Unanswered(502);
             }
             Err(_) => {
                 warn!("Backend response header read timeout (splice)");
-                return (504, total, false, true);
+                return Relay::Unanswered(504);
             }
         };
 
@@ -449,9 +449,9 @@ pub(super) async fn splice_transfer_response_ktls(
                 warn!(
                     "Backend response has conflicting Content-Length / Transfer-Encoding (splice)"
                 );
-                return (502, 0, false, true);
+                return Relay::Unanswered(502);
             }
-            status_code = parsed.status_code;
+            let status_code = parsed.status_code;
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
@@ -512,7 +512,8 @@ pub(super) async fn splice_transfer_response_ktls(
                 Ok(n) => total += n as u64,
                 Err(e) => {
                     warn!("Failed to send response header: {}", e);
-                    return (status_code, total, false, true);
+                    // 書きかけかもしれないので、ほかの応答を続けて書かずに閉じる
+                    return Relay::Answered(status_code, total, false, true);
                 }
             }
 
@@ -574,7 +575,7 @@ pub(super) async fn splice_transfer_response_ktls(
                             complete = true;
                             if consumed < n {
                                 // 終端の後ろにバイトがある上流接続は再利用しない
-                                return (status_code, total, false, false);
+                                return Relay::Answered(status_code, total, false, false);
                             }
                         }
                     }
@@ -607,7 +608,7 @@ pub(super) async fn splice_transfer_response_ktls(
                         client_stream.skip_close_notify();
                     }
                     // 接続クローズが終端のためクライアント側もクローズが必要
-                    return (status_code, total, false, true);
+                    return Relay::Answered(status_code, total, false, true);
                 }
             }
 
@@ -616,7 +617,7 @@ pub(super) async fn splice_transfer_response_ktls(
                 client_stream.skip_close_notify();
             }
             // B-244: 本文を区切りどおりに読み切った接続だけを戻す
-            return (
+            return Relay::Answered(
                 status_code,
                 total,
                 backend_wants_keep_alive && complete && !extra,
@@ -633,7 +634,7 @@ pub(super) async fn splice_transfer_response_ktls(
                 "Backend response header too large (> {} bytes, splice) or invalid",
                 MAX_RESPONSE_HEADER_SIZE
             );
-            return (502, 0, false, true);
+            return Relay::Unanswered(502);
         }
     }
 }
