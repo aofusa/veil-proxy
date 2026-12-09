@@ -84,16 +84,22 @@ pub(super) async fn handle_proxy(
             }
             match cache_lookup::hit_body(&hit).await {
                 Some(body) => {
-                    let written = cache_lookup::write_h1_hit(
-                        &mut client_stream,
-                        &hit,
-                        body,
-                        security,
-                        client_wants_close,
-                    )
-                    .await;
-                    return written
-                        .map(|(status, len)| (client_stream, status, len, client_wants_close));
+                    // B-600: 本文の残りがまだ届いていない要求（`Content-Length` が見出しと一緒に読めた分より大きい・
+                    // chunked の終端を読んでいない）には、当たり（新しい・期限切れ・304・HEAD）を `Connection: close` で
+                    // 返して接続を続けない。上流へ行かないので本文はどこでも読まれず、続けると後から届いた本文
+                    // （`100 Continue` の後の本文を含む）を次の要求として解析していた（1 つの要求に 2 つの応答）。送られてくる
+                    // 本文は、要求の処理のループが閉じる箇所で記録の後に読み捨てる（`defer_body_drain`）。
+                    // 本文の無い要求は比較 1 つだけ（短絡しない `|`）
+                    let body_unread = (is_chunked | (content_length > initial_body.len()))
+                        && request_body_unread(content_length, is_chunked, initial_body);
+                    let close = client_wants_close || body_unread;
+                    if body_unread {
+                        client_stream.defer_body_drain();
+                    }
+                    let written =
+                        cache_lookup::write_h1_hit(&mut client_stream, &hit, body, security, close)
+                            .await;
+                    return written.map(|(status, len)| (client_stream, status, len, close));
                 }
                 // ディスクから読めなかった: エントリを消して上流から取り直す
                 None => Some(cache_lookup::refill(
