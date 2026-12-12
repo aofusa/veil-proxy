@@ -660,7 +660,8 @@ mod tests {
                 &path,
                 crate::config::AcceptedEncoding::Zstd,
                 3,
-                0,
+                Default::default(),
+                Default::default(),
                 &cfg,
                 || {
                     calls.fetch_add(1, Ordering::Relaxed);
@@ -934,7 +935,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -949,7 +951,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -969,7 +972,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -1009,7 +1013,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -1022,7 +1027,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -1052,7 +1058,8 @@ mod tests {
             &path,
             crate::config::AcceptedEncoding::Zstd,
             3,
-            0,
+            Default::default(),
+            Default::default(),
             &cfg,
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
