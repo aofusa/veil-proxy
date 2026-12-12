@@ -1776,3 +1776,91 @@ fn b604_search_only_directory_below_a_root_is_served() {
         }
     }
 }
+
+// ============================================================================
+// N6（B-621 の次）: リロードは監視をそのとき開いたディレクトリへ付け直す（Linux）
+// ============================================================================
+
+/// `path` の上の段のディレクトリを名前の変更で差し替える（監視は捉えない）→ リロードで新しいディレクトリを配信する →
+/// その中のファイルを差し替える。リロードが監視を新しいディレクトリへ付け直していれば、キャッシュの有効期限（1 時間）を
+/// 待たずに新しいファイルを返す。以前はリロードの後も監視が前のディレクトリ（名前を変えた `site.old/www`）に付いたままで、
+/// 新しいディレクトリの中の変更を捉えず、有効期限まで前のファイルを返した（大きさと更新時刻を揃えるので見分けない）
+#[cfg(target_os = "linux")]
+#[test]
+fn b621_reload_moves_the_watch_to_the_directory_it_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let put = |www: &Path, text: &str| {
+        std::fs::create_dir_all(www).unwrap();
+        // 名前の差し替え（新しい inode）で書く。大きさと更新時刻は揃える
+        let tmp_file = www.join("index.html.tmp");
+        std::fs::write(&tmp_file, text).unwrap();
+        same_mtime(&tmp_file);
+        std::fs::rename(&tmp_file, www.join("index.html")).unwrap();
+    };
+    let www = dir.join("site").join("www");
+    put(&www, "release-1");
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[performance]
+open_file_cache_enabled = true
+open_file_cache_watch = true
+open_file_cache_valid_duration_secs = 3600
+[static_file_cache]
+enabled = true
+watch = true
+valid_duration_secs = 3600
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        listeners = listeners_info(ports, &cert, &key),
+        www = tp(&www),
+    );
+    let veil = spawn_config(&dir, ports, &config);
+    let case = Case {
+        name: "reload moves the watch",
+        sections: String::new(),
+        memory: false,
+        added_by_reload: false,
+    };
+    let serves = |want: &str, what: &str| {
+        let mut last = Vec::new();
+        let ok = wait_until(FOLLOW_WAIT, || {
+            last = fetch_all(ports);
+            last.iter()
+                .all(|(_, status, body)| *status == 200 && body == want)
+        });
+        assert!(
+            ok,
+            "{what}: not every protocol returned 200 {want:?} within {FOLLOW_WAIT:?}: {last:?}\n{}",
+            veil.log()
+        );
+    };
+    serves("release-1", "at startup");
+    // 監視の付いていない上の段（`site`）を名前の変更で差し替える
+    std::fs::rename(dir.join("site"), dir.join("site.old")).unwrap();
+    put(&www, "release-2");
+    reload(&veil, &case);
+    serves(
+        "release-2",
+        "after the reload that opened the new directory",
+    );
+    // 新しいディレクトリの中のファイルを差し替える（監視が付いていれば有効期限を待たずに追う）
+    put(&www, "release-3");
+    serves(
+        "release-3",
+        "after replacing a file inside the new directory",
+    );
+    let log = veil.log();
+    assert_eq!(
+        log.matches(REOPENED).count(),
+        1,
+        "the reload did not open the new directory once\n{log}"
+    );
+}
