@@ -414,6 +414,11 @@ watch = true                    # keep both caches on the same setting
     only beneath those opened at startup, so the old directory is served until a restart (see
     [Routing](routing.md#symbolic-links-in-path)).
   - Without `watch`, a switch takes effect on reload ([Routing](routing.md#symbolic-links-in-path)).
+  - A change the watcher does not see (a directory higher up in `path` replaced by renaming, or a link higher up on
+    systems other than Linux) takes effect on reload, and the reload moves the watch to the directory it opened, so
+    later changes inside that directory are followed again. On Windows the watch stays on the previous directory
+    until the last component of `path` is replaced, so changes inside the new directory are followed after
+    `valid_duration_secs`.
 - **Fallback**: `valid_duration_secs` still applies. If watching cannot be set up, veil logs a warning and the
   route follows disk changes after `valid_duration_secs`. Limits that trigger this: the inotify
   watch limit `fs.inotify.max_user_watches` (and `fs.inotify.max_user_instances`) on Linux, and on kqueue
