@@ -397,10 +397,10 @@ watch = true                    # keep both caches on the same setting
     `valid_duration_secs`. If the new target cannot be opened as a directory (it does not exist yet, it is a file, or it is
     outside `landlock_read_paths`), veil keeps serving the previous directory, logs one warning for that switch,
     and tries again when a name appears in the nearest existing directory on the way to the target (creating
-    `releases/42` is enough) and on reload. Only the last component of `path` is watched: switching a link higher
-    up (`current` in `/var/www/current/public`) takes effect on reload. A route added by a reload is served by name
-    and checked against the directory resolved at the last load, so after a link switch its requests are refused
-    (403) until the next reload.
+    `releases/42` is enough) and on reload. Every symbolic link on the way to `path` is watched, so switching a link
+    higher up (`current` in `/var/www/current/public`), or a link inside a link's target, is followed the same way
+    (up to 40 links, the kernel's limit). A route added by a reload is served by name and checked against the
+    directory resolved at the last load, so after a link switch its requests are refused (403) until the next reload.
   - FreeBSD: the watcher sees the switch and rebuilds the entries, but they are still read from the directory
     opened at startup, so the old directory is served until a restart (see [Routing](routing.md#symbolic-links-in-path)).
   - macOS, OpenBSD, NetBSD and Windows: files are opened by name and checked against the directory `path`

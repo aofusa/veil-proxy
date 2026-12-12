@@ -485,12 +485,18 @@ mod linux {
         Parent { root: usize, name: OsString },
         /// 付け替えた先を開けなかったルートの、先が現れる場所（ここで名前が増えたら開き直しをやり直す。B-546）
         Pending { root: usize },
+        /// ルートの `path` の途中のシンボリックリンクのあるディレクトリ（`name` の差し替えだけを見て、`Parent` と同じく
+        /// 開き直す。`/srv/current/public` の `current` と、リンクの先の中のリンク。B-583）
+        Link { root: usize, name: OsString },
     }
 
     impl Owner {
         fn root(&self) -> usize {
             match self {
-                Owner::Dir { root } | Owner::Parent { root, .. } | Owner::Pending { root } => *root,
+                Owner::Dir { root }
+                | Owner::Parent { root, .. }
+                | Owner::Pending { root }
+                | Owner::Link { root, .. } => *root,
             }
         }
     }
@@ -519,7 +525,8 @@ mod linux {
     }
 
     impl Inotify {
-        fn add(&mut self, path: &Path, owner: Owner) -> io::Result<()> {
+        /// `path` に付けて `owner` を足し、wd を返す（同じ inode には同じ wd が返る）
+        fn add(&mut self, path: &Path, owner: Owner) -> io::Result<i32> {
             let c = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             // SAFETY: fd は inotify_init1 が返した fd、c は NUL 終端の C 文字列
@@ -541,7 +548,7 @@ mod linux {
             if !w.owners.contains(&owner) {
                 w.owners.push(owner);
             }
-            Ok(())
+            Ok(wd)
         }
 
         /// ルートの持つ watch を外す（他のルートも持つ watch は残す）
@@ -551,9 +558,14 @@ mod linux {
 
         /// `drop` が真を返す持ち主を外し、持ち主の無くなった watch を外す
         fn remove_owners(&mut self, drop: impl Fn(&Owner) -> bool) {
+            self.remove_owners_at(|_, o| drop(o));
+        }
+
+        /// `drop`（wd と持ち主を受ける）が真を返す持ち主を外し、持ち主の無くなった watch を外す
+        fn remove_owners_at(&mut self, drop: impl Fn(i32, &Owner) -> bool) {
             let fd = self.fd;
             self.watches.retain(|wd, w| {
-                w.owners.retain(|o| !drop(o));
+                w.owners.retain(|o| !drop(*wd, o));
                 if w.owners.is_empty() {
                     // SAFETY: fd・wd は inotify が返した値（既に外れていても EINVAL が返るだけ）
                     unsafe { libc::inotify_rm_watch(fd, *wd) };
@@ -577,7 +589,7 @@ mod linux {
             let mut stack = vec![dir.to_path_buf()];
             while let Some(d) = stack.pop() {
                 match self.add(&d, Owner::Dir { root }) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     // 辿っている間に消えたディレクトリは飛ばす
                     Err(e) if e.raw_os_error() == Some(libc::ENOENT) && d != dir => continue,
                     Err(e) => return Err(e),
@@ -637,6 +649,8 @@ mod linux {
     // 理由付き allow: 設定ロード時・監視スレッドでだけ呼ぶ（データプレーンの外）。
     #[allow(clippy::disallowed_methods)]
     fn attach(ino: &mut Inotify, path: &Path, idx: usize) -> io::Result<()> {
+        // B-583: 途中のシンボリックリンクの段（付け替えたら開き直す）。ルートが今たどれなくても、たどれたところまで見る
+        sync_links(ino, path, idx);
         let meta = std::fs::metadata(path)?;
         let parent = path
             .parent()
@@ -653,13 +667,19 @@ mod linux {
             // ルートのディレクトリそのものの差し替え（`mv`・シンボリックリンクの付け替え）を捉える。
             // 親を監視できなくても配下の監視は効くので失敗は無視する。
             if let Some(name) = path.file_name() {
-                let _ = ino.add(
+                if let Ok(wd) = ino.add(
                     parent,
                     Owner::Parent {
                         root: idx,
                         name: name.to_os_string(),
                     },
-                );
+                ) {
+                    // B-583: 親が途中のシンボリックリンクの先にあると、その付け替えの後は別のディレクトリになる。前の親の
+                    // 持ち主を外す（付けてから外すので、同じ親なら同じ wd のまま。間に届いた通知を落とさない。B-546）
+                    ino.remove_owners_at(|w, o| {
+                        w != wd && matches!(o, Owner::Parent { root, .. } if *root == idx)
+                    });
+                }
             }
         } else {
             // 1 つのファイルのルート: 親ディレクトリの変更で増やす（差し替えは親ディレクトリの rename で届く）
@@ -798,6 +818,14 @@ mod linux {
                         follow_root(st, root, Trigger::Retry);
                     }
                 }
+                // B-583: 途中のシンボリックリンクが差し替わった（`Parent` の差し替えと同じ）
+                Owner::Link { root, name: want } => {
+                    if name == want.as_os_str()
+                        && ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
+                    {
+                        follow_root(st, root, Trigger::Switch);
+                    }
+                }
             }
         }
     }
@@ -815,7 +843,7 @@ mod linux {
     /// 監視も変えない）、付け替え 1 回につき 1 回だけ警告する。先が現れる場所（`pending_anchor`）を見て、そこで名前が
     /// 増えたら開き直しをやり直す（次の付け替え・リロードでもやり直す）。dirfd の表に無いルートは今までどおり付け直すだけ。
     fn follow_root(st: &mut State, root: usize, trigger: Trigger) {
-        let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
+        let Some((path, active)) = st.roots.get(root).map(|r| (r.path.clone(), r.active)) else {
             return;
         };
         let pending = |o: &Owner| *o == Owner::Pending { root };
@@ -832,6 +860,11 @@ mod linux {
                 if let Some(anchor) = pending_anchor(&path) {
                     // 付けられなければ次の付け替え・リロードでやり直す
                     let _ = ino.add(&anchor, Owner::Pending { root });
+                }
+                // B-583: 付け替えた先の途中のリンクも見る（待っている間にその付け替えでも開き直しをやり直す。監視を
+                // 付けられなかったルートには付けない）
+                if active {
+                    sync_links(ino, &path, root);
                 }
                 if warn {
                     ftlog::warn!(
@@ -855,7 +888,12 @@ mod linux {
                 reattach(st, root)
             }
             // 待っている間にパスが配信しているディレクトリへ戻った（溢れたときは確かめただけ）
-            Some(Reopen::Unchanged) | None => ino.remove_owners(pending),
+            Some(Reopen::Unchanged) | None => {
+                ino.remove_owners(pending);
+                if active {
+                    sync_links(ino, &path, root);
+                }
+            }
         }
     }
 
@@ -882,23 +920,18 @@ mod linux {
     }
 
     /// 開けなかった先（`path` のシンボリックリンクを辿った先）が現れる場所: 先の祖先のうち、あるディレクトリの最も
-    /// 深いもの（B-546）
+    /// 深いもの（B-546）。B-583: 途中の段のリンクもたどる（`walk`。`current/public` の `current` の先が無ければ、その先へ
+    /// 向かう途中のディレクトリ）
     // 理由付き allow: 監視スレッドでだけ呼ぶ（データプレーンの外）。
     #[allow(clippy::disallowed_methods)]
     pub(super) fn pending_anchor(path: &Path) -> Option<PathBuf> {
-        let mut target = path.to_path_buf();
-        // 辿るリンクはカーネルの上限（40）まで
-        for _ in 0..40 {
-            let Ok(link) = std::fs::read_link(&target) else {
-                break;
-            };
-            // 相対のリンクはリンクのあるディレクトリから（絶対なら join が置き換える）
-            target = match target.parent() {
-                Some(dir) => dir.join(link),
-                None => link,
-            };
-        }
-        let mut dir = target.parent();
+        let w = walk(path);
+        // 最後までたどれた（先はあるがディレクトリとして開けない）なら先の親から、途中で止まったら止まったところから遡る
+        let mut dir = if w.complete {
+            w.resolved.parent()
+        } else {
+            Some(w.resolved.as_path())
+        };
         while let Some(d) = dir {
             if d.as_os_str().is_empty() {
                 return Some(PathBuf::from("."));
@@ -909,6 +942,127 @@ mod linux {
             dir = d.parent();
         }
         None
+    }
+
+    /// 1 つのパスでたどるシンボリックリンクの上限（カーネルの `MAXSYMLINKS` と同じ 40）
+    const MAX_LINKS: usize = 40;
+
+    /// `path` をカーネルと同じ順で 1 段ずつたどった結果（B-583）
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Walk {
+        /// たどったシンボリックリンク: リンクのあるディレクトリ（シンボリックリンクを含まないパス）・リンクの名前・`path` の
+        /// 最後の段か
+        pub(super) links: Vec<(PathBuf, OsString, bool)>,
+        /// たどれたところまで（シンボリックリンクを含まないパス）
+        pub(super) resolved: PathBuf,
+        /// 最後の段までたどれたか（途中が無い・ディレクトリでない・リンクが `MAX_LINKS` を超えたら `false`）
+        pub(super) complete: bool,
+    }
+
+    /// `path` を、カーネルが開くときと同じ順で 1 段ずつたどる（段ごとに `symlink_metadata`、リンクなら `read_link` で先を
+    /// 残りの段の前に差し込む。リンクの先の `..` はリンクの先から 1 段上）。リンクの先の中のリンクもたどる（合わせて
+    /// `MAX_LINKS` まで）。設定の読み込みと監視のスレッドだけで呼ぶ（B-583）
+    // 理由付き allow: 設定ロード時・監視スレッドでだけ呼ぶ（データプレーンの外）。
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn walk(path: &Path) -> Walk {
+        // まだたどっていない段（末尾が次の段）。`true` は `path` の最後の段
+        let mut todo: Vec<(OsString, bool)> = Vec::new();
+        push_parts(&mut todo, path, true);
+        let mut resolved = PathBuf::new();
+        let mut links = Vec::new();
+        let mut complete = true;
+        while let Some((part, last)) = todo.pop() {
+            if part == "/" {
+                resolved = PathBuf::from("/");
+                continue;
+            }
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                // `resolved` はシンボリックリンクを含まないので 1 段上へ戻すだけ（相対のパスの先頭では `..` を残す）
+                if resolved.as_os_str().is_empty() || resolved.ends_with("..") {
+                    resolved.push("..");
+                } else {
+                    resolved.pop();
+                }
+                continue;
+            }
+            let next = resolved.join(&part);
+            match std::fs::symlink_metadata(&next) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let Ok(target) = std::fs::read_link(&next) else {
+                        complete = false;
+                        break;
+                    };
+                    if links.len() == MAX_LINKS {
+                        complete = false;
+                        break;
+                    }
+                    let dir = if resolved.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        resolved.clone()
+                    };
+                    links.push((dir, part, last));
+                    push_parts(&mut todo, &target, false);
+                }
+                Ok(_) => resolved = next,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        Walk {
+            links,
+            resolved,
+            complete,
+        }
+    }
+
+    /// `path` の段を、先頭の段が `todo` の末尾に来る順で積む（`last` なら `path` の最後の段に印を付ける）
+    fn push_parts(todo: &mut Vec<(OsString, bool)>, path: &Path, last: bool) {
+        let start = todo.len();
+        todo.extend(
+            path.components()
+                .map(|c| (c.as_os_str().to_os_string(), false)),
+        );
+        if last && todo.len() > start {
+            if let Some(e) = todo.last_mut() {
+                e.1 = true;
+            }
+        }
+        todo[start..].reverse();
+    }
+
+    /// ルート `root` の `path` の途中のシンボリックリンク（最後の段より上の段と、リンクの先の中のリンク）を、リンクのある
+    /// ディレクトリで見る（B-583）。今のたどり方に合わせて付け、要らなくなったものを外す（付けてから外すので、同じ
+    /// ディレクトリなら wd は変わらず、その間の通知を落とさない）。最後の段は、ディレクトリのルートは親の `Owner::Parent`、
+    /// 1 つのファイルのルートは親の `Owner::Dir` が見る。付けられないディレクトリ（消えた・読めない）は飛ばす（そのリンクの
+    /// 付け替えはリロードで反映する）
+    fn sync_links(ino: &mut Inotify, path: &Path, root: usize) {
+        let mut keep: Vec<(i32, OsString)> = Vec::new();
+        for (dir, name, last) in walk(path).links {
+            if last {
+                continue;
+            }
+            if let Ok(wd) = ino.add(
+                &dir,
+                Owner::Link {
+                    root,
+                    name: name.clone(),
+                },
+            ) {
+                keep.push((wd, name));
+            }
+        }
+        ino.remove_owners_at(|wd, o| match o {
+            Owner::Link { root: r, name } if *r == root => {
+                !keep.iter().any(|(k, n)| *k == wd && n == name)
+            }
+            _ => false,
+        });
     }
 
     /// ルート `root` の配下の監視を外して、今のパスで付け直す（付け直す間の変更を取りこぼさないよう世代を増やす）
@@ -1999,6 +2153,76 @@ mod tests {
         std::fs::write(b.join("releases").join("file"), b"x").unwrap();
         point(Path::new("releases/file"));
         assert_eq!(linux::pending_anchor(&current), Some(b.join("releases")));
+    }
+
+    /// B-583: `path` の途中のシンボリックリンクを、カーネルと同じ順でたどる（リンクのあるディレクトリ・名前・最後の段か）。
+    /// 先が無いときの待つ場所（`pending_anchor`）も途中の段のリンクの先へ向かう
+    #[cfg(target_os = "linux")]
+    #[test]
+    // 理由付き allow: テストの準備の同期 FS
+    #[allow(clippy::disallowed_methods)]
+    fn walk_follows_every_symlink_component_like_the_kernel() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        // 一時ディレクトリの実体（たどった結果はシンボリックリンクを含まないパスになる）
+        let b = base.path().canonicalize().unwrap();
+        for n in ["1", "2"] {
+            std::fs::create_dir_all(b.join("releases").join(n).join("public")).unwrap();
+        }
+        let link = |name: &str, last: bool| (b.clone(), OsString::from(name), last);
+        // 途中の段のリンク（相対）
+        symlink("releases/1", b.join("current")).unwrap();
+        assert_eq!(
+            linux::walk(&b.join("current/public")),
+            linux::Walk {
+                links: vec![link("current", false)],
+                resolved: b.join("releases/1/public"),
+                complete: true,
+            }
+        );
+        // 最後の段のリンク（印が付く。監視は親の `Owner::Parent` が見る）
+        let w = linux::walk(&b.join("current"));
+        assert_eq!(w.links, vec![link("current", true)]);
+        assert_eq!(w.resolved, b.join("releases/1"));
+        // リンクの後の `..` はリンクの先から 1 段上（字面の `b/2` ではない）
+        let w = linux::walk(&b.join("current/../2/public"));
+        assert_eq!(w.links, vec![link("current", false)]);
+        assert_eq!(w.resolved, b.join("releases/2/public"));
+        assert!(w.complete);
+        // リンクの先がリンク（絶対のパス）
+        symlink(b.join("current"), b.join("hop")).unwrap();
+        let w = linux::walk(&b.join("hop/public"));
+        assert_eq!(w.links, vec![link("hop", false), link("current", false)]);
+        assert_eq!(w.resolved, b.join("releases/1/public"));
+        // リンクの先の中のリンク
+        symlink("2", b.join("releases/next")).unwrap();
+        symlink("releases/next", b.join("staged")).unwrap();
+        let w = linux::walk(&b.join("staged/public"));
+        assert_eq!(
+            w.links,
+            vec![
+                link("staged", false),
+                (b.join("releases"), OsString::from("next"), false)
+            ]
+        );
+        assert_eq!(w.resolved, b.join("releases/2/public"));
+        // 先がまだ無い: たどれたところまで。待つ場所はその先を作るディレクトリ
+        symlink("releases/42", b.join("pending")).unwrap();
+        let w = linux::walk(&b.join("pending/public"));
+        assert_eq!(w.links, vec![link("pending", false)]);
+        assert_eq!(w.resolved, b.join("releases"));
+        assert!(!w.complete);
+        assert_eq!(
+            linux::pending_anchor(&b.join("pending/public")),
+            Some(b.join("releases"))
+        );
+        // 循環するリンクはカーネルの上限（40）で止める
+        symlink("loop2", b.join("loop1")).unwrap();
+        symlink("loop1", b.join("loop2")).unwrap();
+        let w = linux::walk(&b.join("loop1/public"));
+        assert_eq!(w.links.len(), 40);
+        assert!(!w.complete);
     }
 
     /// B-193: ルートの中でディレクトリを移した後も、移った先に作ったディレクトリの中の変更が届き、古いパスの
