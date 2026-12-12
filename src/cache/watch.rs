@@ -16,18 +16,20 @@
 //!
 //! - Linux: inotify。ルートの配下のディレクトリを辿って付け、作られたディレクトリにも付ける。ルートの
 //!   ディレクトリそのものの差し替え（`mv`・シンボリックリンクの付け替え）は親ディレクトリの監視で捉え、静的配信が
-//!   使うルートの dirfd（`cache::resolve`）をリロードと同じ関数で開き直してから付け直す（B-546）。開けない先
+//!   使うルートのスロット（`cache::root`）に新しいハンドルを開いて置いてから付け直す（B-546・B-621）。開けない先
 //!   （まだ無い等）は前のディレクトリのまま配信し、先が現れる場所を見てやり直す。通知が溢れた（`IN_Q_OVERFLOW`）ら
-//!   ルートの dirfd を確かめてから全部の世代を増やす。監視のスレッドは Landlock の中で動く（ルートを開き直すため）。
+//!   ルートのスロットを確かめてから全部の世代を増やす。監視のスレッドは Landlock の中で動く（ルートを開き直すため）。
 //! - FreeBSD・OpenBSD・NetBSD・macOS: kqueue の `EVFILT_VNODE`。ルートの配下のディレクトリと通常ファイルを
 //!   監視スレッドが開いて付ける（ディレクトリの `NOTE_WRITE` で中身を読み直し、増えたものに付ける）。
 //!   ファイルの fd で `rename` を伴わない上書きも捉える。開くのは設定ロード時（サンドボックスに入る前）と、
-//!   既に持っているディレクトリの fd からの相対（`openat`）だけなので、capsicum・unveil の下でも動く。
+//!   既に持っているディレクトリの fd からの相対（`openat`）だけなので、capsicum・unveil の下でも動く。ルートそのものの
+//!   差し替えでは、ルートのスロットに新しいハンドルを開いて置く（B-621。capability mode では起動時に開いたルートの下
+//!   だけ）。
 //!   持つ fd の数は `RLIMIT_NOFILE` の 1/4 と、`RLIMIT_NOFILE` から接続の分（`max_concurrent_connections` の
 //!   2 倍 + 1024）を引いた数の小さい方までにし、超えたら警告する（B-191: 接続の受理が上限の前に EMFILE で
 //!   失敗しないように）。使える数は起動時（と変わったリロード）に info で出す。
 //! - Windows: `ReadDirectoryChangesW`（再帰）をルートごとの専用スレッドで待つ。親ディレクトリも見て
-//!   ルートの差し替えで付け直す。
+//!   ルートの差し替えでルートのスロットに新しいハンドルを置き（B-621）、付け直す。
 //! - それ以外の OS: 監視しない（警告して有効期限だけの動きに戻す）。
 //!
 //! 監視の登録は設定のロード（起動・リロード）のときだけで、データプレーンからは呼ばない。設定から外れた
@@ -36,7 +38,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+
+use super::root::RootSlot;
 
 /// 監視しているルートの世代（設定ロード時に [`register`] が返し、ルートの設定に持たせる）。
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +119,53 @@ struct RootEntry {
     gen: WatchGen,
     /// 監視を付けられた（`false` は失敗して有効期限だけの動きに戻したルート。次のロードでやり直す）
     active: bool,
+    /// このパスのルートのスロット（設定ごと。リロードの間は前の設定のものも残る。落ちたものは捨てる。B-621）
+    slots: Vec<Weak<RootSlot>>,
+}
+
+/// ルートのスロットを今のパスで開き直した結果（B-546・B-621）
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    windows
+))]
+enum Reopen {
+    /// どれかのスロットに新しいハンドルを置いた
+    Replaced,
+    /// 今のパスも同じディレクトリを指す
+    Unchanged,
+    /// 開けない（前のハンドルのまま）
+    Failed(std::io::Error),
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    windows
+))]
+impl RootEntry {
+    /// パスの指す先が変わったかもしれない: このパスの生きているスロットを開き直す（監視のスレッド・設定のリロード）。
+    /// スロットが無ければ `None`
+    fn follow_slots(&mut self) -> Option<Reopen> {
+        self.slots.retain(|w| w.strong_count() > 0);
+        let mut out = None;
+        use super::root::Follow;
+        for slot in self.slots.iter().filter_map(Weak::upgrade) {
+            out = match (slot.follow(), out) {
+                (_, Some(Reopen::Replaced)) | (Follow::Switched, _) => Some(Reopen::Replaced),
+                (Follow::Failed(e), _) => Some(Reopen::Failed(e)),
+                (Follow::Unchanged, prev @ Some(Reopen::Failed(_))) => prev,
+                (Follow::Unchanged, _) => Some(Reopen::Unchanged),
+            };
+        }
+        out
+    }
 }
 
 struct State {
@@ -258,7 +309,9 @@ fn lock_state() -> std::sync::MutexGuard<'static, State> {
 ///
 /// `max_connections` は `[security] max_concurrent_connections`（0 は無制限）。kqueue の OS では、監視が持つ fd の
 /// 数をこの分だけ接続に残して決める（B-191）。他の OS では使わない。
-pub fn register(root: &Path, max_connections: usize) -> Option<WatchGen> {
+///
+/// `slot` はこのパスのルートのスロット（B-621）。監視がパスの付け替えを捉えたら、スロットに新しいハンドルを置く。
+pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Option<WatchGen> {
     let mut st = lock_state();
     #[cfg(any(
         target_os = "freebsd",
@@ -277,7 +330,6 @@ pub fn register(root: &Path, max_connections: usize) -> Option<WatchGen> {
     )))]
     let _ = max_connections;
     let idx = match st.roots.iter().position(|r| r.path == root) {
-        Some(i) if st.roots[i].active => return Some(st.roots[i].gen),
         Some(i) => i,
         None => {
             let gen = WatchGen(Box::leak(Box::new(AtomicU64::new(0))));
@@ -285,10 +337,19 @@ pub fn register(root: &Path, max_connections: usize) -> Option<WatchGen> {
                 path: root.to_path_buf(),
                 gen,
                 active: false,
+                slots: Vec::new(),
             });
             st.roots.len() - 1
         }
     };
+    let entry = &mut st.roots[idx];
+    entry.slots.retain(|w| w.strong_count() > 0);
+    if !entry.slots.iter().any(|w| w.as_ptr() == Arc::as_ptr(slot)) {
+        entry.slots.push(Arc::downgrade(slot));
+    }
+    if entry.active {
+        return Some(entry.gen);
+    }
     match platform_watch(&mut st, idx) {
         Ok(()) => {
             st.roots[idx].active = true;
@@ -338,23 +399,55 @@ fn warn_root(path: &Path, e: &std::io::Error) {
     );
 }
 
-/// 全部のルートの世代を増やす（inotify の通知が溢れたとき・[`invalidate_all`]）。
+/// 監視しているルート `path` の指す先が変わったかもしれない: そのルートのスロットを開き直す（B-621。Windows の監視の
+/// スレッドから。ほかの OS は状態を握った監視のスレッドが `RootEntry::follow_slots` を呼ぶ）
+#[cfg(windows)]
+fn follow_path(path: &Path) {
+    let mut st = lock_state();
+    let Some(r) = st.roots.iter_mut().find(|r| r.path == path) else {
+        return;
+    };
+    if let Some(Reopen::Failed(e)) = r.follow_slots() {
+        warn_switch_failed(path, &e);
+    }
+}
+
+/// ルートの付け替えた先を開けない（前のディレクトリのまま配信を続ける）ことを知らせる
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    windows
+))]
+fn warn_switch_failed(path: &Path, e: &std::io::Error) {
+    ftlog::warn!(
+        "Static file watch: {} was switched to a target that cannot be opened as a directory ({}); still serving the previous directory until it can (checked again when the target appears or changes, and on reload)",
+        path.display(),
+        e
+    );
+}
+
+/// 全部のルートの世代を増やす（inotify の通知が溢れたとき）。
+#[cfg(any(target_os = "linux", test))]
 fn bump_all(st: &State) {
     for r in &st.roots {
         r.gen.bump();
     }
 }
 
-// B-522: 静的ルートの先が変わったリロード（`reload_config`）で、キャッシュを捨てるのと一緒に呼ぶ。捨てる前に古い先で
-// 開いて、捨てた後に入れられたエントリ（開く前に読んだ世代を持つ）も、監視するルートでは使わせない
-/// Makes every entry of every watched route stale (configuration load only, not the data plane).
-pub fn invalidate_all() {
+// B-546・B-621: 設定のリロードが入れ替えた後（`reload_config`）。開けなかった先を待っていたルートを確かめ直す。
+// キャッシュのエントリはハンドルの id で分かれるので、ルートの先が変わったリロードでも捨てない（新しい先は新しい
+// ハンドル・新しい id。前のハンドルの id は `cache::root::after_store` が掃除する）
+/// Re-checks watched routes that were waiting for their target to appear (configuration reload only, not the data
+/// plane).
+pub fn after_reload() {
     let mut st = lock_state();
     platform_after_reload(&mut st);
-    bump_all(&st);
 }
 
-/// B-546: 開けなかった先を待っていたルートは、リロードが dirfd を開き直していれば監視を付け直す
+/// B-546: 開けなかった先を待っていたルートは、リロードが開き直していれば監視を付け直す
 #[cfg(target_os = "linux")]
 fn platform_after_reload(st: &mut State) {
     linux::after_reload(st);
@@ -455,8 +548,7 @@ fn platform_watch(_st: &mut State, _idx: usize) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 mod linux {
     //! inotify の監視（専用スレッドがブロッキングの `read` で受ける。io_uring は使わない）。
-    use super::{bump_all, lock_state, warn_partial, State};
-    use crate::cache::resolve::Reopen;
+    use super::{bump_all, lock_state, warn_partial, Reopen, State};
     use std::collections::HashMap;
     use std::ffi::{CString, OsStr, OsString};
     use std::io;
@@ -481,7 +573,7 @@ mod linux {
     enum Owner {
         /// ルートの配下のディレクトリ（ここでの変更はルートの世代を増やす）
         Dir { root: usize },
-        /// ルートの親ディレクトリ（`name` の差し替えだけを見て、ルートの dirfd を開き直し、監視を付け直す）
+        /// ルートの親ディレクトリ（`name` の差し替えだけを見て、ルートのスロットを開き直し、監視を付け直す）
         Parent { root: usize, name: OsString },
         /// 付け替えた先を開けなかったルートの、先が現れる場所（ここで名前が増えたら開き直しをやり直す。B-546）
         Pending { root: usize },
@@ -501,7 +593,7 @@ mod linux {
         }
     }
 
-    /// ルートの dirfd を開き直すきっかけ（B-546）
+    /// ルートのスロットを開き直すきっかけ（B-546）
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Trigger {
         /// 親ディレクトリでルートの名前が作られた・移されてきた（付け替え）
@@ -510,7 +602,7 @@ mod linux {
         Retry,
         /// 通知が溢れた（付け替えを取りこぼしたかもしれない）
         Overflow,
-        /// 設定のリロードが dirfd を開き直した（開けなかった先を待っていたルートだけ）
+        /// 設定のリロードがスロットを作り直した（開けなかった先を待っていたルートだけ）
         Reload,
     }
 
@@ -757,7 +849,7 @@ mod linux {
 
     pub(super) fn handle(st: &mut State, ev: Event<'_>) {
         if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-            // B-546: 溢れた分にルートの付け替えがあったかもしれない。dirfd を持つルートは今のパスと比べて開き直す
+            // B-546: 溢れた分にルートの付け替えがあったかもしれない。スロットを持つルートは今のパスと比べて開き直す
             if st.inotify.is_some() {
                 for root in 0..st.roots.len() {
                     follow_root(st, root, Trigger::Overflow);
@@ -807,7 +899,7 @@ mod linux {
                         continue;
                     }
                     if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
-                        // ルートが差し替わった: dirfd を開き直してから新しいディレクトリに付け直し、世代を増やす
+                        // ルートが差し替わった: スロットに新しいハンドルを置いてから新しいディレクトリに付け直し、世代を増やす
                         follow_root(st, root, Trigger::Switch);
                     } else if let Some(r) = st.roots.get(root) {
                         r.gen.bump();
@@ -830,25 +922,24 @@ mod linux {
         }
     }
 
-    /// ルート `root` の名前が差し替わったかもしれないときに、dirfd を今のパスが指すディレクトリへ開き直してから
-    /// 監視を付け直す（B-546）。
+    /// ルート `root` の名前が差し替わったかもしれないときに、ルートのスロットに今のパスが指すディレクトリの新しい
+    /// ハンドルを置いてから監視を付け直す（B-546・B-621）。
     ///
-    /// 開き直しは世代を増やす前に済ませる（開き直した直後と、`reattach` の最後に増やす）。増やした後の世代を読んで作る
-    /// エントリは、必ず新しいディレクトリから開く。開き直しの前後に作られたエントリは、増やす前の世代を持つので使われない。
-    /// B-584: 開き直した直後にも増やす（以前は配下の木を付け直した後にだけ増やしていたので、その間、開き直しの前に世代を
-    /// 読んだ要求が、事前圧縮の兄弟を新しいディレクトリから開いても世代が変わっておらず、前のディレクトリの元のファイルの
-    /// 検証子で返し得た。残る隙間は `dup3` から増やすまでの間だけ）
+    /// 新しいハンドルを置いた後の要求は新しいディレクトリだけを開き、前のハンドルを持つ要求は前のディレクトリで最後まで
+    /// 応える（キャッシュのエントリはハンドルの id で分かれる）。世代はディレクトリの中の変更のために増やす（置いた直後と、
+    /// `reattach` の最後）。
     ///
     /// 開けない（先がまだ無い・ディレクトリでない・Landlock の外）ときは、前のディレクトリのまま配信を続け（世代も
     /// 監視も変えない）、付け替え 1 回につき 1 回だけ警告する。先が現れる場所（`pending_anchor`）を見て、そこで名前が
-    /// 増えたら開き直しをやり直す（次の付け替え・リロードでもやり直す）。dirfd の表に無いルートは今までどおり付け直すだけ。
+    /// 増えたら開き直しをやり直す（次の付け替え・リロードでもやり直す）。スロットの無いルートは今までどおり付け直すだけ。
     fn follow_root(st: &mut State, root: usize, trigger: Trigger) {
         let Some((path, active)) = st.roots.get(root).map(|r| (r.path.clone(), r.active)) else {
             return;
         };
         let pending = |o: &Owner| *o == Owner::Pending { root };
+        let reopen = st.roots[root].follow_slots();
         let ino = st.inotify.as_mut().expect("inotify exists");
-        match crate::cache::resolve::reopen_static_root(&path) {
+        match reopen {
             Some(Reopen::Failed(e)) => {
                 // 警告は付け替え 1 回につき 1 回（待っている間のやり直しでは出さない。リロードは自分で警告する）
                 let warn = match trigger {
@@ -867,21 +958,17 @@ mod linux {
                     sync_links(ino, &path, root);
                 }
                 if warn {
-                    ftlog::warn!(
-                        "Static file watch: {} was switched to a target that cannot be opened as a directory ({}); still serving the previous directory until it can (checked again when the target appears or changes, and on reload)",
-                        path.display(),
-                        e
-                    );
+                    super::warn_switch_failed(&path, &e);
                 }
                 // 見始める前に先が現れていたら通知は来ないので、見始めた後にもう一度だけ確かめる
-                match crate::cache::resolve::reopen_static_root(&path) {
+                match st.roots[root].follow_slots() {
                     Some(Reopen::Replaced) => reopened(st, root),
                     Some(Reopen::Unchanged) => ino.remove_owners(pending),
                     Some(Reopen::Failed(_)) | None => {}
                 }
             }
             Some(Reopen::Replaced) => reopened(st, root),
-            // 付け替え: 今までどおり付け直す。リロード: 待っている間にリロードが dirfd を開き直した
+            // 付け替え: 今までどおり付け直す。リロード: 待っている間にリロードがスロットを作り直した
             Some(Reopen::Unchanged) | None
                 if matches!(trigger, Trigger::Switch | Trigger::Reload) =>
             {
@@ -897,7 +984,7 @@ mod linux {
         }
     }
 
-    /// ルート `root` の dirfd を開き直した: すぐに世代を増やしてから（B-584）、配下の監視を付け直す
+    /// ルート `root` のスロットに新しいハンドルを置いた: すぐに世代を増やしてから（B-584）、配下の監視を付け直す
     fn reopened(st: &mut State, root: usize) {
         if let Some(r) = st.roots.get(root) {
             r.gen.bump();
@@ -905,8 +992,8 @@ mod linux {
         reattach(st, root);
     }
 
-    /// 設定のリロードが静的ルートの dirfd を開き直した後（`invalidate_all`）: 開けなかった先を待っていたルートを確かめ、
-    /// リロードが開き直していれば待つのをやめて、配下の監視を今のディレクトリへ付け直す（B-546）
+    /// 設定のリロードが入れ替えた後（`after_reload`）: 開けなかった先を待っていたルートを確かめ、リロードが開いていれば
+    /// 待つのをやめて、配下の監視を今のディレクトリへ付け直す（B-546）
     pub(super) fn after_reload(st: &mut State) {
         let Some(ino) = st.inotify.as_ref() else {
             return;
@@ -1658,7 +1745,15 @@ mod kq {
         if now == cur {
             return;
         }
-        // ルートが差し替わった（または消えた）: 中身の監視を付け直す
+        // ルートが差し替わった（または消えた）: スロットに新しいハンドルを置いてから（B-621。消えたときは開けないので前の
+        // ハンドルのまま）、中身の監視を付け直す
+        if now.is_some() {
+            if let Some(r) = st.roots.get_mut(root) {
+                if let Some(super::Reopen::Failed(e)) = r.follow_slots() {
+                    super::warn_switch_failed(&r.path, &e);
+                }
+            }
+        }
         if let Some(ci) = content {
             kq.close_tree(ci);
             if let Some(t) = kq.tops.get_mut(&root) {
@@ -1981,7 +2076,8 @@ mod windows {
             if !swapped {
                 continue;
             }
-            // ルートが差し替わった（かもしれない）: 中身の監視を開き直す
+            // ルートが差し替わった（かもしれない）: スロットに新しいハンドルを置いてから（B-621）、中身の監視を開き直す
+            super::follow_path(&root);
             gen.bump();
             content.close_handle();
             match open_dir(&root) {
@@ -2055,11 +2151,13 @@ mod tests {
                     path: PathBuf::from("/a"),
                     gen: a,
                     active: true,
+                    slots: Vec::new(),
                 },
                 RootEntry {
                     path: PathBuf::from("/b"),
                     gen: b,
                     active: true,
+                    slots: Vec::new(),
                 },
             ],
             #[cfg(target_os = "linux")]
@@ -2109,6 +2207,7 @@ mod tests {
                 path: PathBuf::from("/a"),
                 gen: a,
                 active: true,
+                slots: Vec::new(),
             }],
             inotify: None,
             held_threads: Vec::new(),
@@ -2235,7 +2334,8 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("www");
         std::fs::create_dir_all(root.join("a")).unwrap();
-        let Some(g) = register(&root, 0) else {
+        let slot = crate::cache::RootSlot::opened_for_test(&root, crate::cache::RootKind::Dir);
+        let Some(g) = register(&root, &slot, 0) else {
             eprintln!("file change notification unavailable; skipping");
             return;
         };
@@ -2286,13 +2386,14 @@ mod tests {
         let root = base.path().join("www");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("a.txt"), b"AAAA").unwrap();
-        let Some(g) = register(&root, 0) else {
+        let slot = crate::cache::RootSlot::opened_for_test(&root, crate::cache::RootKind::Dir);
+        let Some(g) = register(&root, &slot, 0) else {
             // 通知が使えない環境（監視の上限が 0 等）では試さない
             eprintln!("file change notification unavailable; skipping");
             return;
         };
         // 同じパスは同じ世代
-        assert!(std::ptr::eq(register(&root, 0).unwrap().0, g.0));
+        assert!(std::ptr::eq(register(&root, &slot, 0).unwrap().0, g.0));
 
         let wait_bump = |s: Stamp, what: &str| {
             let t = Instant::now();
@@ -2331,6 +2432,24 @@ mod tests {
         std::fs::rename(&root, base.path().join("www.old")).unwrap();
         std::fs::rename(&next, &root).unwrap();
         wait_bump(s, "root swap");
+        // B-621: 監視がスロットに新しいハンドル（差し替えた後のディレクトリ）を置く。前のハンドルは前のディレクトリのまま
+        let read_latest = || {
+            use std::io::Read as _;
+            let mut text = String::new();
+            slot.latest()
+                .and_then(|h| h.open_file("a.txt").ok())
+                .and_then(|(mut f, _)| f.read_to_string(&mut text).ok())
+                .map(|_| text)
+        };
+        let t = Instant::now();
+        while read_latest().as_deref() != Some("DDDD") {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the slot did not follow the root swap: {:?}",
+                read_latest()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(100));
         let s = g.stamp();
         std::fs::write(root.join("a.txt"), b"EEEE").unwrap();

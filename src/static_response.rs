@@ -812,8 +812,8 @@ pub fn push_bytes_headers(
 /// The file a static response body was read from, used to cache the compressed body.
 #[derive(Clone, Copy)]
 pub struct StaticCtx<'a> {
-    /// The path the body was read from (the cache key).
-    pub path: &'a std::path::Path,
+    /// The static root handle and the name below it the body was read from (the cache key).
+    pub at: crate::cache::At<'a>,
     /// The route's static content cache settings (the compressed bodies follow them).
     pub cfg: &'a crate::cache::StaticContentCacheConfig,
     /// Which file the body was read from (device and inode).
@@ -825,7 +825,7 @@ pub struct StaticCtx<'a> {
 /// HTTP/2・HTTP/3 の静的配信の応答（ステータス・ヘッダ・本文）を決める。`data` はファイル全体（参照カウント共有）で、
 /// 206 は `slice`、圧縮しないときはそのまま返す（ディープコピーしない。F-157）。
 ///
-/// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のパス・静的コンテンツキャッシュの設定・どの
+/// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のルートのハンドルとその下の名前・静的コンテンツキャッシュの設定・どの
 /// ファイルか・開く前に読んだ監視の世代。F-169・B-584）があれば `cache::compressed` でキャッシュする（設定が無効なら
 /// 毎回圧縮する）。`server`・`alt-svc` は呼び出し側が足す。
 #[allow(clippy::too_many_arguments)]
@@ -870,7 +870,7 @@ pub fn build_bytes_response(
                 let ident =
                     crate::cache::compressed::file_ident(size, validators.mtime_secs, ctx.id);
                 crate::cache::compressed::get_or_compress(
-                    ctx.path,
+                    ctx.at,
                     enc,
                     level,
                     ident,

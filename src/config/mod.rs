@@ -3380,7 +3380,7 @@ mod f159_resolved_backend_tests {
     }
 
     /// F-176: chroot でファイルシステムの見え方が変わった後、`reresolve_routes_after_chroot`
-    /// が古い canonical 形（メモ）を捨てて解決し直すこと。chroot はテストで行えないので、
+    /// が chroot の前に開いたルートのハンドルを使い続けず、今のパスで開き直すこと（B-621）。chroot はテストで行えないので、
     /// 同じ設定パスが指すシンボリックリンクの先を差し替えて「見え方の変化」を再現する。
     #[cfg(unix)]
     #[test]
@@ -3402,13 +3402,18 @@ mod f159_resolved_backend_tests {
         );
         let mut route: Route = toml::from_str(&toml).unwrap();
         let upstream_groups: HashMap<String, Arc<UpstreamGroup>> = HashMap::new();
-        route.resolved_backend = build_backend(&route, &upstream_groups, false).ok();
+        // 監視は付けない（監視のスレッドを起こさない）
+        route.resolved_backend =
+            build_backend_loaded(&route, &upstream_groups, false, WatchDefaults::default()).ok();
 
         fn canonical_base(route: &Route) -> PathBuf {
             match route.resolved_backend.as_ref() {
-                Some(Backend::SendFile(_, true, _, _, _, _, Some(base), _, _, _)) => {
-                    base.to_path_buf()
-                }
+                Some(Backend::SendFile(_, true, _, _, _, _, root, _, _, _)) => root
+                    .slot()
+                    .latest()
+                    .expect("the root was opened at load")
+                    .canonical()
+                    .to_path_buf(),
                 other => panic!("expected a directory SendFile backend, got {:?}", other),
             }
         }

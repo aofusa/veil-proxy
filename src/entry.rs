@@ -298,25 +298,29 @@ pub fn run_server(opts: ServerOptions) -> bool {
         );
     }
 
-    // F-153: 静的配信のパス解決をカーネル封じ込め（Linux: openat2 RESOLVE_BENEATH、
-    // FreeBSD: F-123 の capsicum O_RESOLVE_BENEATH）へ切り替えるため、File ルートの
-    // ルートディレクトリを設定ロード直後（**FreeBSD の `cap_enter`・OpenBSD の
-    // `unveil` ロックより前**）に登録する。絶対パス open/canonicalize がまだ許可されて
-    // いるうちに行う必要があるため、この位置（他の OS 別セキュリティ機構より前）で
-    // 1 回だけ呼ぶ。FreeBSD の capability mode（`cap_enter`）はこの後さらに listener
-    // の bind 完了を待ってから発動するため、ここで先に登録しておいても順序は安全
-    // （登録 → listener bind → cap_enter の順が常に保たれる）。
-    // 登録に失敗しても静的配信自体は canonicalize フォールバックで動作し続けるため、
-    // 起動を中断しない（`register_static_roots` 内で警告ログのみ出す）。
-    let static_roots: Vec<std::path::PathBuf> = loaded_config
-        .route
-        .iter()
-        .filter_map(|r| match &r.action {
-            crate::config::BackendConfig::File { path, .. } => Some(std::path::PathBuf::from(path)),
-            _ => None,
-        })
-        .collect();
-    crate::cache::resolve::register_static_roots(&static_roots);
+    // B-621: File のルートのハンドル（開いたディレクトリ）は設定の読み込み（`load_config`）が開いた（要求はその下だけを
+    // 開く）。FreeBSD は、capability mode（`cap_enter`）の中のリロードで足したルートを開く土台として、起動時の File の
+    // ルートのディレクトリの fd も登録する（F-123/F-178。`cap_enter` より前のここで 1 回だけ。リロードで足したルートは
+    // この下にあるときだけ開ける）。登録に失敗しても起動時のルートの配信は続く（警告だけ）
+    #[cfg(target_os = "freebsd")]
+    {
+        let static_roots: Vec<std::path::PathBuf> = loaded_config
+            .route
+            .iter()
+            .filter_map(|r| match &r.action {
+                crate::config::BackendConfig::File { path, .. } => {
+                    Some(std::path::PathBuf::from(path))
+                }
+                _ => None,
+            })
+            .collect();
+        if let Err(e) = crate::security::capsicum::init_static_dirfds(&static_roots) {
+            warn!(
+                "static files: failed to register the startup static roots for capability mode (routes added by a reload cannot be opened there): {}",
+                e
+            );
+        }
+    }
 
     // FreeBSD: jail_name が設定されていれば起動最初期に jail_attach する（F-120 Phase 4）。
     // root 前提・失敗は明確なエラーで起動中止する（サンドボックス/権限降格より前に行う:
@@ -1352,10 +1356,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
     if capsicum_capability_mode_requested {
         let listeners_ready = std::sync::Arc::clone(&listeners_ready);
         let expected = barrier_expected;
-        // F-123/F-153: 静的ルート dirfd の登録は設定ロード直後（この関数の先頭付近、
-        // `cache::resolve::register_static_roots` 呼び出し）で **cap_enter よりずっと前**
-        // に完了済み（`capsicum::init_static_dirfds` 経由。canonicalize/絶対パス open が
-        // まだ許可されているタイミングで実行される）。ここで二重に登録し直すと
+        // F-123/B-621: 静的ルートのハンドルは設定の読み込みで、リロード用の起動時のルートの dirfd の登録は
+        // 設定ロード直後（この関数の先頭付近の `capsicum::init_static_dirfds`）で **cap_enter よりずっと前**
+        // に完了済み（canonicalize/絶対パス open がまだ許可されているタイミングで実行される）。ここで二重に登録し直すと
         // `capsicum::STATIC_DIRS`（`OnceLock`）への 2 回目の `set` が黙って無視され、
         // 1 回目に open した fd がリークするため、ここでは登録し直さない。
         // F-136: capability mode 下でも TLS 証明書ホットリロードを動作させるため、
@@ -1399,7 +1402,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
                         // すると、capability mode 下のスレッド生成がスタックガード設定
                         // 等で失敗し得る。cap_enter 前にプールを暖機しておく（F-123）。
                         crate::runtime::offload::warmup();
-                        // F-153: 静的ルート dirfd は既に `register_static_roots`
+                        // F-123/B-621: 静的ルートの dirfd は既に `init_static_dirfds`
                         // （関数冒頭）で登録済み。
                         // F-136: TLS 証明書 dirfd の登録（リロードのスレッドがある構成）。
                         if tls_auto_reload {

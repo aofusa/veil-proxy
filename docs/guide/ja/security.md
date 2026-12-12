@@ -80,7 +80,7 @@ seccomp_mode = "filter"  # "log" / "filter" / "strict"
 > 静的配信のパス解決（`RESOLVE_BENEATH` での封じ込め）に使う `openat2` も含みます。
 > コンテナ用のプロファイル（`seccomp.json`・`seccomp-epoll.json`）は両方を含みます。独自の seccomp のプロファイルにも
 > 両方の許可を入れてください。`openat2` が無いと、静的配信のパス解決は遅い経路になります（`open_file_cache` がそのファイルを
-> 持っていないとき、offload のスレッドで `canonicalize()` と 1 段ずつの `openat(O_NOFOLLOW)` を行います）。このとき警告を
+> 持っていないとき、offload のスレッドで、ルートが開いたディレクトリから 1 段ずつ `openat(O_NOFOLLOW)` で開きます）。このとき警告を
 > 1 回ログに出します。
 >
 > 静的配信のキャッシュの `watch = true`（[圧縮・キャッシュ](compression-cache.md#静的配信のキャッシュがディスクの変更に追従する)）の
