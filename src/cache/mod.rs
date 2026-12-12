@@ -368,6 +368,74 @@ impl FileId {
     }
 }
 
+// B-584: 静的配信の要求が本文を読む前に読む、ルートの監視の世代。以前は圧縮結果のキャッシュが本文を読んだ後に世代を
+// 読んでいたので、差し替えと重なった要求が古い本文の圧縮結果を新しい世代で残し得た。事前圧縮の兄弟を使うかの確かめ
+// （元のファイルを開く前から兄弟を開いた後までに世代が進んでいないか）にも使う
+/// The watch generation of a static route, read before a file of the route is opened or read. It is empty when the
+/// route is not watched (`watch = true`), and always empty without the `cache` feature.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadStamp {
+    #[cfg(feature = "cache")]
+    pub(crate) stamp: Option<watch::Stamp>,
+}
+
+impl ReadStamp {
+    /// Reads the generation of the route that uses these cache settings (one atomic load when the route is watched;
+    /// both caches of a route share one generation).
+    #[inline]
+    pub fn of_route(ofc: Option<&OpenFileCacheConfig>, content: &StaticContentCacheConfig) -> Self {
+        #[cfg(feature = "cache")]
+        {
+            Self {
+                stamp: watch::stamp(content.watch_gen.or_else(|| ofc.and_then(|c| c.watch_gen))),
+            }
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            let _ = (ofc, content);
+            Self {}
+        }
+    }
+
+    /// The same as [`Self::of_route`], from the route's `[route.static_file_cache]` settings (without merging the
+    /// global settings).
+    #[inline]
+    pub fn of_route_config(
+        ofc: Option<&OpenFileCacheConfig>,
+        content: Option<&StaticContentCacheRouteConfig>,
+    ) -> Self {
+        #[cfg(feature = "cache")]
+        {
+            Self {
+                stamp: watch::stamp(
+                    content
+                        .and_then(|c| c.watch_gen)
+                        .or_else(|| ofc.and_then(|c| c.watch_gen)),
+                ),
+            }
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            let _ = (ofc, content);
+            Self {}
+        }
+    }
+
+    /// Whether the route has not been switched or changed since the generation was read (always true for a route
+    /// that is not watched).
+    #[inline]
+    pub fn unchanged(self) -> bool {
+        #[cfg(feature = "cache")]
+        {
+            self.stamp.is_none_or(watch::Stamp::current)
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            true
+        }
+    }
+}
+
 /// キャッシュされたファイル情報（スタブ）
 #[cfg(not(feature = "cache"))]
 #[derive(Clone, Debug)]
