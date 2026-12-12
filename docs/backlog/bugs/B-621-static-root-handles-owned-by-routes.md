@@ -25,7 +25,7 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   リンクへ入れ替えると外を開いた。B-594 と同じ形）。
 - C6: 1 つのファイルのルートは常に穴になり、HTTP/2・HTTP/3 の静的配信のミスのたびに穴の一覧を前方一致で見た。
 - N4（並行するリロード）・N6（リロードが監視を付け直さない）・N12（どのジョブもコンパイルしない試験）・N15（消して作り直した
-  ファイルが inode を受け継ぐ）は、このチケットの外（B-622・N6 は次のコミット・B-625・B-624）。
+  ファイルが inode を受け継ぐ）は、このチケットの外（B-622・N6 は下の「リロードが監視を付け直す」〈このチケットの 2 つ目のコミット〉・B-625・B-624）。
 
 どれも「ルートをパスで選ぶ」「名前で開き直す」「時間で外す」のどれかから来ていたので、3 つとも無くした。
 
@@ -109,6 +109,21 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   `RootRef`（16 バイト）・`idx_rel`（`String`。索引を引くときだけ中身を持つ）・`sibling_rel`（`Option<Arc<str>>`。HTTP/1.1）。
 - 計測: 下の「計測」（要求あたりのユーザー空間の命令数は静的配信の全部の行で 2〜22% 減り、確保はキャッシュに当たる要求で 1 つ減った）。
 
+### リロードが監視を付け直す（N6。このチケットの 2 つ目のコミット）
+
+- 事象: 監視（`watch = true`）は、設定の読み込みで付けた後は `cache::watch::register` が「付け済み」なら何もしなかった。監視が
+  捉えない付け替え（`path` の上の段のディレクトリを名前の変更で差し替える。Linux 以外では上の段のリンクの付け替えも）の後の
+  リロードは、新しいディレクトリのハンドルを置くが、監視は前のディレクトリ（名前を変えた先）に付いたままで、新しいディレクトリの
+  中の変更を捉えず、`valid_duration_secs` まで前のファイルを返した。
+- 修正: 監視は中身に付けたディレクトリの装置と inode を覚え（Linux はパスをたどった先、kqueue は中身の fd）、リロードのスロットの
+  ハンドルが別のディレクトリを指していたら、監視をそのとき開いたディレクトリへ付け直して世代を進める（Linux は `reattach`、
+  kqueue は `watch_root`。付けられなければ有効期限だけの動きに戻して次のリロードでやり直す）。ディレクトリのルートだけ（1 つの
+  ファイルのルートは親を名前で見るので今までどおり）。開いていないスロット（読み込みで開けなかった）は付け直さない（開いた後の
+  リロードで付け直す）。Windows は今のまま（中身の監視のスレッドへ開き直しを知らせる手段が無い。B-623）。データプレーンは
+  変わらない（設定の読み込みのときだけ）。
+- 文書: `compression-cache.md`（英日）の **Swapping `path`** に、監視が捉えない変更はリロードで反映され、リロードが監視を
+  付け直すこと（Windows は除く）を書いた。F-339 の B-621 の行に (7) として足した。
+
 ## 確かめたこと
 
 2026-12-09、aofish の WSL2〈Linux 6.6〉、debug ビルド。木は 5d7300af にこのチケット（B-584・B-583 の見直しを含む。N6 の前）を当てたもの。
@@ -165,17 +180,28 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   3B 9.71 → 8.76・54KB 13.27 → 12.26、無しで 3B 15.75 → 11.62・54KB 19.24 → 15.26。増えた行は無い。
 - HTTP/3 は QUIC 対応の h2load（この機械に既にあったもの）で測った。
 
+### N6 の確かめ（2026-12-09、aofish の WSL2〈Linux 6.6〉、debug ビルド）
+
+| 試験 | 修正前（このチケットの 1 つ目のコミットの木に試験だけを足したビルド） | 修正後 |
+|---|---|---|
+| 自己完結型 E2E `b621_reload_moves_the_watch_to_the_directory_it_opened`（`watch = true`・キャッシュあり。`site` を `site.old` へ名前を変えて新しい `site/www` を作り、リロードの後、新しいディレクトリの中のファイルを名前の変更で同じ更新時刻のまま置き換える。監視の開き直しの info は 1 回） | 失敗（`after replacing a file inside the new directory: not every protocol returned 200 "release-3" within 20s: [(H1, 200, "release-2"), (H2c, 200, "release-2"), (H2Tls, 200, "release-2"), (H3, 200, "release-2")]`） | 通る |
+
+- `cargo fmt --all -- --check`: 差分なし。`cargo clippy --all-targets -- -D warnings`（`full`・`full,epoll`・`--no-default-features`・
+  `full,mesh-istio,mesh-linkerd`）: 成功。
+- `cargo test --lib --features full -- cache::`: 145 件通った。`cargo test --test standalone_e2e -- b621_ b546 b583 b584 b522 b582`
+  （`full`・`full,epoll`）: どちらも 21 件通った。
+- `b621_reload_moves_the_watch`・`b583`・`b546_watch` の繰り返し 20 回: `full`・`full,epoll` とも 20 回通った（1 回 7 件）。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
   範囲では混ざらない）→ B-622。
-- Windows は確かめてから名前で開く → B-623。
+- Windows は確かめてから名前で開く・リロードで監視を付け直さない → B-623。
 - 消して作り直したファイルが前の inode の番号を受け継ぎ、大きさと更新時刻も同じなら同じファイルと見なす（`FileIdent`）→ B-624。
 - feature を絞ったビルドでだけコンパイルする試験を、どの CI のジョブもコンパイルしていない → B-625。
-- リロードがハンドルを替えたルートの監視を付け直さない（`watch::register` が付け済みなら何もしない）→ 次のコミット（N6）。
 - FreeBSD・OpenBSD・NetBSD・macOS・Windows では実行して確かめていない（コードを読んでコンパイルが通る形にしただけ）。変えた関数:
-  `cache::watch` の kqueue の `handle`（最後の段の差し替えで `follow_slots`）・Windows の `run`／`follow_path`、
-  `security::capsicum` の `open_dir_below_startup_root`・`with_resolved_root`（読み込みのときだけ）・`resolve_in` 等の削除、
+  `cache::watch` の kqueue の `handle`（最後の段の差し替えで `follow_slots`）・`watch_root`・`content_dir`・`platform_reattach`（N6）、
+  Windows の `run`／`follow_path`、`security::capsicum` の `open_dir_below_startup_root`・`with_resolved_root`（読み込みのときだけ）・`resolve_in` 等の削除、
   `entry.rs` の FreeBSD の起動時の表の登録、`cache::resolve` の各 OS の `RootDir`。
 
 ## 関連
