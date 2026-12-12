@@ -77,9 +77,9 @@ whole process with `SIGSYS`, whichever thread made the call.
 > The allowlist includes `faccessat2` (issued by glibc 2.33+/musl for `access()`/`faccessat()`) and
 > `openat2` (used to resolve static files with `RESOLVE_BENEATH`). The container profiles
 > (`docker/assets/security/seccomp.json` / `seccomp-epoll.json`) include both. A custom seccomp profile must allow
-> both as well. Without `openat2`, static file path resolution takes the slower path (`canonicalize()` and
-> `openat(O_NOFOLLOW)` one component at a time, in an offload thread, whenever `open_file_cache` does not already
-> hold the file) and veil logs a warning once. Without `faccessat2`, file lookups for static files fail with `EPERM`
+> both as well. Without `openat2`, static file path resolution takes the slower path (`openat(O_NOFOLLOW)` one
+> component at a time from the directory the route opened, in an offload thread, whenever `open_file_cache` does not
+> already hold the file) and veil logs a warning once. Without `faccessat2`, file lookups for static files fail with `EPERM`
 > and the requests get 404.
 >
 > For `watch = true` on the static file caches ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)),

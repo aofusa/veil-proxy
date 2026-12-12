@@ -46,7 +46,7 @@
 ### パフォーマンス
 - **CPUアフィニティ**: ワーカースレッドは既定では CPU コアに固定しません。`[performance] cpu_affinity = "cores"` で固定できます（[CPU アフィニティ](performance.md#cpu-アフィニティ) を参照）
 - **CBPF振り分け**: SO_REUSEPORT のグループに付けるカーネル内の classic BPF による、フローハッシュ（4 タプル）ベースのワーカー選択。同一接続を固定ワーカーへ振り分けます（Linux 4.6+。`reuseport_balancing = "cbpf"`、既定は `kernel`）。HTTP の TCP リスナーでは、接続の集約（既定で有効）が動いている間はそちらのプログラムに替わります（[SO_REUSEPORT CBPFロードバランシング](performance.md#so_reuseport-cbpfロードバランシング) を参照）
-- **OpenFileCache**: ファイルメタデータのキャッシュ（canonicalize・metadata・MIME タイプ）で、静的ファイル配信のシステムコールを減らします。キャッシュミス時のブロッキングな探索とディスク読み込みは専用のオフロードスレッドプール（完了を eventfd + POLL_ADD で通知）で実行し、io_uring イベントループをブロックしません
+- **OpenFileCache**: ファイルメタデータのキャッシュ（open・metadata・MIME タイプ）で、静的ファイル配信のシステムコールを減らします。キャッシュミス時のブロッキングな探索とディスク読み込みは専用のオフロードスレッドプール（完了を eventfd + POLL_ADD で通知）で実行し、io_uring イベントループをブロックしません
 - **静的ファイル本体キャッシュ**（既定オフ）: `[static_file_cache]` / `[route.static_file_cache]` は、`sendfile(2)` を使えない経路（HTTP/2・HTTP/3・ユーザー空間 TLS の HTTP/1.1）のためにファイルの本体をメモリに持ちます。ヒットしたときはシステムコールも確保もオフロードの往復もありません。kTLS の HTTP/1.1 と FreeBSD の平文 HTTP/1.1 は常に `sendfile(2)` を使います。[静的コンテンツキャッシュ](compression-cache.md#静的コンテンツキャッシュと圧縮結果のキャッシュ) を参照
 - **静的配信の圧縮結果キャッシュ**（既定オフ、`[static_file_cache]` に追従）: File ルートの圧縮結果をパス・エンコーディング・圧縮レベル単位でキャッシュし、HTTP/2・HTTP/3 の静的配信が同じファイルを毎回圧縮し直さないようにします。専用のスイッチは無く、本体のエントリと一緒に捨てるので、古い圧縮結果を返すことはありません
 - **HTTP/2 レスポンスストリーミング**: 圧縮しない応答は、バックエンドの本文が届くのに合わせて DATA フレームで HTTP/2 クライアントへ転送します（`Content-Length` も `Transfer-Encoding: chunked` も同じです）。各 DATA フレームは HTTP/2 のフロー制御に従うので、クライアントの受信速度に応じたバックプレッシャが効き、メモリは本文の大きさに比例して増えません

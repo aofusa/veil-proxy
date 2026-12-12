@@ -332,28 +332,13 @@ pub fn reload_config(path: &Path) -> io::Result<()> {
     #[cfg(feature = "access-log")]
     crate::logging::set_access_log_enabled(runtime_config.access_log_config.enabled);
     crate::trust_store::commit_default(loaded.default_ca);
-    // B-431: 登録されていない静的ルート（リロードで足したもの）の下は、外側のルートの dirfd で開かない。その集合が
-    // 変わったら、外側のルートで開いて入れた静的配信のキャッシュを捨てる（内側のルートの要求がヒットしないように）。
-    // B-522: ルートのパスが別のディレクトリを指すようになった（シンボリックリンクの付け替え）ときは、登録済みのルートの
-    // dirfd を開き直し、古い先から入れたキャッシュも捨てる。ディスクの監視の世代も進め、差し替えの前に開いて差し替えの後に
-    // 入れられた監視するルートのエントリも使わせない
-    let file_roots: Vec<std::path::PathBuf> = runtime_config
-        .route
-        .iter()
-        .filter_map(|r| match &r.action {
-            BackendConfig::File { path, .. } => Some(std::path::PathBuf::from(path)),
-            _ => None,
-        })
-        .collect();
-    if crate::cache::resolve::set_configured_roots(&file_roots) {
-        #[cfg(feature = "cache")]
-        {
-            crate::cache::get_file_cache().clear();
-            crate::cache::clear_content_cache();
-            crate::cache::watch::invalidate_all();
-        }
-    }
     CURRENT_CONFIG.store(Arc::new(runtime_config));
+    // B-621: この読み込みで使わなくなった静的配信のルートのハンドルを退かせ、その id と落ちたハンドルの id のエントリを
+    // キャッシュから除く（ルートの先が変わったリロードは新しいハンドル・新しい id なので、前の先のエントリは引かれない）
+    crate::cache::root::after_store();
+    // B-546: 開けなかった先を待っていたルートの監視を付け直す
+    #[cfg(feature = "cache")]
+    crate::cache::watch::after_reload();
 
     // B-511: 証明書のファイルは、証明書のリロードのスレッドが SIGHUP・管理 API・定期の確かめで読み直す。ここで
     // 引き継ぐのは `[tls]` の設定（暗号・クライアント証明書など）だけ。以前の文（証明書は再起動まで替わらない）は、
@@ -844,6 +829,11 @@ pub(super) fn resolve_routes(
 ) -> io::Result<ResolvedRoutes> {
     // B-522: File のルートのパスは読み込みのたびに解決し直す（シンボリックリンクの付け替えをリロードで拾う）
     clear_file_root_memos();
+    // B-621: File のルートのハンドルの登録簿の読み込みの番号を進める（同じパスは 1 回の読み込みで 1 回だけ開く。`veil -t` は
+    // ハンドルを開かない）
+    if !matches!(stage, LoadStage::Test) {
+        cache::root::begin_load();
+    }
     // 上流の mTLS（`[upstreams]` とルート）の rustls の設定を、kTLS へ鍵を渡せるように作るか（B-520）。上流への接続のコネクタは
     // 動いている設定の kTLS の値で kTLS を試み、鍵を渡せない設定で試みると接続ごと失敗する（`KtlsEnableResult::Fatal`）ので、
     // その値に合わせる。kTLS の設定はリロードで変わらない（`reload_config` は起動時の `ktls_config` を持ち続ける）ので、起動と
@@ -1316,10 +1306,9 @@ pub fn load_early_sections(path: &Path) -> io::Result<EarlySections> {
 
 /// `File` ルートの `is_dir` 判定をメモ化して返す（B-64）。
 ///
-/// `canonical_base_memoized` と同じ理由。`load_backend` がリクエストごとに呼ばれるため、
-/// `fs::metadata` を毎回叩くと 1 リクエスト 1 回の `fstatat` になる（DTrace 実測で
-/// `__realpathat` と同数＝最多の syscall だった）。設定に対して不変な値なので
-/// 設定パスごとに 1 回だけ解決する。
+/// 以前は `load_backend` がリクエストごとに呼ばれ、`fs::metadata` を毎回叩くと 1 リクエスト 1 回の `fstatat` になった
+/// （DTrace 実測で最多の syscall だった）。今は要求の経路から呼ばれず（B-516）、1 回の設定の読み込みの中で同じパスを
+/// 1 回だけ解決する（`clear_file_root_memos`）。
 ///
 /// エラーはメモしない（起動時にパスが存在しない運用を壊さないため、次回再試行する）。
 /// 成功した時点でメモされ、以降 syscall は発生しない。
@@ -1335,49 +1324,19 @@ where
     Ok(resolved)
 }
 
-// `is_dir_memoized` のメモ本体（`CANONICAL_BASE_MEMO` と同じくスレッドローカル。
-// 理由はそちらのコメントを参照）。
+// `is_dir_memoized` のメモ本体（スレッドローカル。設定の読み込みのスレッドだけが使う）。
 thread_local! {
     static IS_DIR_MEMO: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// File のルートの解決のメモ（`CANONICAL_BASE_MEMO`・`IS_DIR_MEMO`）を捨てる。設定の読み込み（`resolve_routes`）と
-/// chroot の後の解決し直しの最初に呼び、メモは 1 回の読み込みの中（同じパスの複数のルート）でだけ使う。
+/// File のルートの解決のメモ（`IS_DIR_MEMO`）を捨てる。設定の読み込み（`resolve_routes`）と chroot の後の解決し直しの
+/// 最初に呼び、メモは 1 回の読み込みの中（同じパスの複数のルート）でだけ使う。
 ///
 /// B-522: 以前は読み込みをまたいでメモが残り、リロードのスレッドは最初のリロードで解決した先を以後のリロードでも
-/// 使った（`path` のシンボリックリンクを付け替えてリロードすると、封じ込めの検査が古い先を基準にして 403 を返した）。
-/// 要求の経路はこのメモを読まない（B-516 で要求の時の組み立てが無くなった）ので、毎回解決し直しても費用は読み込みに
-/// しか掛からない。
+/// 使った。B-621: ルートの先（開いたディレクトリ）は登録簿のスロットが読み込みのたびに確かめる（`cache::root`）
 fn clear_file_root_memos() {
-    CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().clear());
     IS_DIR_MEMO.with(|m| m.borrow_mut().clear());
-}
-
-// `File` ルートの base_path を canonical 化した結果のメモ（B-64）。
-//
-// `load_backend` はリクエストごとに呼ばれるため、ここで毎回 `canonicalize()` すると
-// 1 リクエスト 1 回の `__realpathat` になる（実測でホットパス最多の syscall だった）。
-// base_path は設定に対して不変なので、設定文字列をキーにプロセス全体で 1 回だけ解決する。
-// B-522: 今は要求の経路から呼ばれず（B-516）、メモは 1 回の設定の読み込みの中でだけ使う（`clear_file_root_memos`。
-// 同じ文字列でもシンボリックリンクの先は読み込みのたびに変わり得る）。
-//
-// 値が `None`（解決失敗）の場合もキャッシュする。起動時にディレクトリが存在しない運用を
-// 壊さないための挙動（`cache::sendfile_base_contains` が生パスへフォールバックする）だが、
-// 失敗を毎回再試行すると結局 syscall が走ってしまうため、結果ごとキャッシュする。
-// **スレッドローカルで持つ**。当初はプロセス共有の `RwLock<HashMap>` にしたが、
-// `load_backend` はリクエストごとに呼ばれるため**毎リクエスト 1 回のロック取得**が
-// 発生し、実測でスループットが改善しなかった（syscall は消えたのに 234k → 201k rps）。
-// ウォームな VFS キャッシュ上の `realpath`/`fstat` は 1μs 程度と安く、
-// ワーカースレッド間で共有する RwLock の読み取り競合の方が高くつく。
-// veil は thread-per-core なので、ワーカーごとに 1 回解決すれば以降は
-// **syscall もアトミック操作も無し**で済む。
-// （`dashmap` は `cache` feature 依存なので `--no-default-features` では使えない、
-//  という制約もあり std のみで完結させている。）
-thread_local! {
-    static CANONICAL_BASE_MEMO: std::cell::RefCell<
-        std::collections::HashMap<String, Option<Arc<Path>>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// macOS: File ルートの相対パスを、最初の設定ロード（サンドボックスの前）の作業ディレクトリからの
@@ -1399,52 +1358,11 @@ fn absolutize_file_root(route: &mut Route) {
     }
 }
 
-/// `path` の canonical 形をメモ化して返す（B-64。詳細は [`CANONICAL_BASE_MEMO`]）。
-pub(super) fn canonical_base_memoized(path: &str) -> Option<Arc<Path>> {
-    if let Some(hit) = CANONICAL_BASE_MEMO.with(|m| m.borrow().get(path).cloned()) {
-        return hit;
-    }
-    // F-178: capability mode では `canonicalize()` が `ECAPMODE` になる（リロードスレッドの
-    // メモは空）。cap_enter 前の登録時に解決した canonical 形を使う。
-    #[cfg(target_os = "freebsd")]
-    if crate::security::capsicum::is_capability_mode() {
-        let resolved = crate::security::capsicum::registered_canonical_root(Path::new(path))
-            .map(|c| Arc::from(c.as_path()));
-        if resolved.is_some() {
-            CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().insert(path.to_string(), resolved.clone()));
-        }
-        return resolved;
-    }
-    // 理由付き allow: 設定パスごとに 1 回だけ実行されるコールドパス（以降はメモから返る）。
-    #[allow(clippy::disallowed_methods)]
-    let resolved = match Path::new(path).canonicalize() {
-        Ok(c) => Some(Arc::from(c.as_path())),
-        Err(e) => {
-            warn!(
-                "file route {:?}: canonicalize failed; using the path as written at request time: {}",
-                path, e
-            );
-            None
-        }
-    };
-    // **失敗（None）はメモしない。** 起動時点でディレクトリが存在しなくても、後から
-    // 作成されれば動作し続ける、という既存の運用挙動を壊さないため
-    // （`cache::sendfile_base_contains` が生パスへフォールバックする設計）。
-    // 失敗し続ける構成では毎回 `canonicalize` が走るが、それは元々の挙動と同じであり、
-    // 正常な構成（＝解決できる）では初回のみで以降 syscall は発生しない。
-    if resolved.is_some() {
-        CANONICAL_BASE_MEMO.with(|m| m.borrow_mut().insert(path.to_string(), resolved.clone()));
-    }
-    resolved
-}
-
 /// chroot(2) 後にルートの `resolved_backend` を作り直す（NetBSD の `chroot_dir`。F-140/F-176）。
 ///
-/// 設定ロードは chroot 前に行うため、`canonical_base_memoized` は chroot 外の実体パスを
-/// 返す（証明書を chroot 前後の両方で読めるよう chroot 外の同じパスにシンボリックリンクを
-/// 張る構成では、リンクを辿った chroot 外のパスになる）。chroot 後のファイル解決結果は
-/// 新しいルート基準になるので、`sendfile_base_contains` の包含判定が一致せず静的配信が
-/// すべて 403 になっていた。メモを捨てて新しいルート基準で解決し直す（起動時に 1 回だけ）。
+/// 設定ロードは chroot 前に行うため、読み込みで開いたルートのハンドルは chroot の外のパスで開いたディレクトリになる
+/// （以前は正規化したパスが chroot 外の実体パスになり、静的配信がすべて 403 になっていた）。B-621: 登録簿を空にして、
+/// chroot の中のパスでハンドルを開き直す（chroot の前に開いたディレクトリを使い続けない。起動時に 1 回だけ）。
 ///
 /// B-516: chroot の中で組み立てられないルート（chroot の中に無いパスの File のルート等）は誤りを返す
 /// （呼び出し側は起動を止める。以前は `.ok()` で捨てて、そのルートの要求は黙って次のルートへ流れていた）。
@@ -1456,6 +1374,8 @@ pub fn reresolve_routes_after_chroot(
     upstream_groups: &HashMap<String, Arc<UpstreamGroup>>,
 ) -> io::Result<Arc<Vec<Route>>> {
     clear_file_root_memos();
+    cache::root::forget_registry();
+    cache::root::begin_load();
     let routes = routes
         .iter()
         .enumerate()
@@ -1726,7 +1646,7 @@ pub(super) fn build_backend_loaded(
     ktls: bool,
     watch: WatchDefaults,
 ) -> io::Result<Backend> {
-    let backend = build_backend(route, upstream_groups, ktls)?;
+    let backend = bind_static_root(build_backend(route, upstream_groups, ktls)?);
     log_backend_features(route, &backend);
     #[cfg(feature = "cache")]
     let backend = attach_static_watch(backend, watch);
@@ -1737,6 +1657,41 @@ pub(super) fn build_backend_loaded(
         watch.max_connections,
     );
     Ok(backend)
+}
+
+/// File のルートのハンドルのスロットを登録簿から取る（B-621。起動・リロードの読み込み）。同じ `path` が同じディレクトリを
+/// 指していれば前の読み込みのスロットを使い続け（キャッシュのエントリを捨てない）、ここで開く。開けなければ開いていない
+/// スロット（要求が開く。開けなければ 404）
+fn bind_static_root(backend: Backend) -> Backend {
+    match backend {
+        Backend::SendFile(
+            path,
+            is_dir,
+            index,
+            security,
+            cache_cfg,
+            ofc,
+            root,
+            sfc,
+            modules,
+            pre,
+        ) => {
+            let slot = cache::root::slot_for_load(&path, root.slot().kind());
+            Backend::SendFile(
+                path,
+                is_dir,
+                index,
+                security,
+                cache_cfg,
+                ofc,
+                cache::RootBinding::new(slot),
+                sfc,
+                modules,
+                pre,
+            )
+        }
+        b => b,
+    }
 }
 
 /// 組み立てた Backend で有効になった機能（H2C・圧縮・バッファリング・キャッシュ）をログに出す（起動・リロードの
@@ -1854,18 +1809,8 @@ fn apply_global_cache_settings(
 /// File のルートが `watch = true` なら、ルートの `path` を監視して世代をキャッシュの設定に持たせる（F-272）
 #[cfg(feature = "cache")]
 fn attach_static_watch(backend: Backend, defaults: WatchDefaults) -> Backend {
-    let Backend::SendFile(
-        path,
-        is_dir,
-        index,
-        security,
-        cache_cfg,
-        ofc,
-        canonical,
-        sfc,
-        modules,
-        pre,
-    ) = backend
+    let Backend::SendFile(path, is_dir, index, security, cache_cfg, ofc, root, sfc, modules, pre) =
+        backend
     else {
         return backend;
     };
@@ -1873,7 +1818,7 @@ fn attach_static_watch(backend: Backend, defaults: WatchDefaults) -> Backend {
     let want_sfc =
         cache::static_file_cache_watch_enabled(sfc.as_deref(), defaults.static_file_cache);
     let gen = if want_ofc || want_sfc {
-        cache::watch::register(&path, defaults.max_connections)
+        cache::watch::register(&path, root.slot(), defaults.max_connections)
     } else {
         None
     };
@@ -1897,7 +1842,7 @@ fn attach_static_watch(backend: Backend, defaults: WatchDefaults) -> Backend {
         None => (ofc, sfc),
     };
     Backend::SendFile(
-        path, is_dir, index, security, cache_cfg, ofc, canonical, sfc, modules, pre,
+        path, is_dir, index, security, cache_cfg, ofc, root, sfc, modules, pre,
     )
 }
 
@@ -1943,8 +1888,7 @@ fn route_cache_namespace(route: &Route) -> u64 {
 ///
 /// 理由付き allow: `fs::metadata`（is_dir 判定）と `fs::read`（MemoryFile モードの
 /// 事前読み込み）を使う。設定ロード時のコールドパス。B-64 で判明したコストの大きい
-/// `canonicalize`/`metadata` は `canonical_base_memoized` / `is_dir_memoized` で設定パスごとに
-/// 1 回だけ実行するようメモ化してある（2 回目以降は syscall なし）。
+/// `metadata` は `is_dir_memoized` で 1 回の読み込みの中の設定パスごとに 1 回だけ実行する。
 ///
 /// `ktls` はルートの上流の mTLS を kTLS へ鍵を渡せるように組み立てるか（B-520。値の決め方は [`resolve_routes`]。以前は
 /// `CURRENT_CONFIG` から読み、起動では既定値〈kTLS 無効〉になって、kTLS を使う設定ではそのルートの接続が全部失敗した）。
@@ -2142,27 +2086,15 @@ pub(super) fn build_backend(
                     ))
                 }
                 "sendfile" | "" => {
-                    // F-145 / B-64: SendFile の封じ込め検査に使う base_path の canonical 形。
-                    //
-                    // **`load_backend` はリクエストごとに呼ばれる**（`upstream.rs` の
-                    // `find_backend_unified` がルート照合のたびに Backend を組み立てる）。
-                    // F-145 の初版はここで直接 `canonicalize()` していたため、
-                    // **1 リクエストあたり 1 回の `__realpathat` を発生させていた**
-                    // （DTrace 実測で最多の syscall だった。B-64）。`realpath` はパスの
-                    // 構成要素を 1 つずつ辿るので `stat` より高価で、小さなレスポンスほど
-                    // 相対コストが大きい。
-                    //
-                    // base_path は設定に対して不変なので、**設定文字列をキーにメモ化**して
-                    // プロセス全体で 1 回だけ解決する。ホットパスでは DashMap のルックアップ
-                    // （syscall なし）だけになる。ホットリロードで設定が変わっても、
-                    // 新しいパス文字列は別キーになるので取り違えは起きない。B-522: 同じ文字列のパスが
-                    // 指す先（シンボリックリンクの付け替え）はリロードで変わり得るので、メモは読み込みのたびに
-                    // 捨てる（`clear_file_root_memos`）。
-                    let canonical_base: Option<Arc<Path>> = if is_dir {
-                        canonical_base_memoized(path)
+                    // B-621: ルートのハンドルのスロット。ここでは開かない（`veil -t`・試験）。起動・リロードの読み込みは
+                    // `build_backend_loaded` が登録簿のスロット（読み込みのときに開いたハンドル）に替える
+                    let kind = if is_dir {
+                        cache::RootKind::Dir
                     } else {
-                        None
+                        cache::RootKind::File
                     };
+                    let root =
+                        cache::RootBinding::new(cache::RootSlot::unopened(Path::new(path), kind));
                     Ok(Backend::SendFile(
                         Arc::new(PathBuf::from(path)),
                         is_dir,
@@ -2170,7 +2102,7 @@ pub(super) fn build_backend(
                         security,
                         cache,
                         open_file_cache_arc,
-                        canonical_base,
+                        root,
                         static_file_cache_arc,
                         modules_arc.clone(),
                         *precompressed,
@@ -3038,23 +2970,26 @@ mod b516_upstream_group_tests {
     }
 }
 
-// B-522: File のルートの `path` がシンボリックリンクのとき、読み込みのたびにリンクの先を解決し直す（同じスレッドで
-// 続けて読み込んでも、前の読み込みの解決を使わない。以前はリロードのスレッドのメモが最初の解決を持ち続けた）
+// B-522: File のルートの `path` がシンボリックリンクのとき、読み込みのたびにリンクの先を開き直す（同じスレッドで
+// 続けて読み込んでも、前の読み込みのハンドルを使わない。以前はリロードのスレッドのメモが最初の解決を持ち続けた）。
+// B-621: 読み込みが開いたルートのハンドルの指すディレクトリで確かめる
 #[cfg(all(test, unix))]
 mod b522_file_root_tests {
     use super::*;
 
-    fn canonical_base(dir: &Path) -> Option<Arc<Path>> {
+    fn canonical_base(dir: &Path) -> Option<PathBuf> {
         let mut c: Config = toml::from_str(&format!(
             "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
              [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
             dir.join("current").display()
         ))
         .unwrap();
-        let watch = WatchDefaults::from_config(&c);
-        let r = resolve_routes(&mut c, LoadStage::Test, watch).unwrap();
+        // 監視は付けない（監視のスレッドを起こさない）
+        let r = resolve_routes(&mut c, LoadStage::Startup, WatchDefaults::default()).unwrap();
         match r.routes[0].resolved_backend.as_ref() {
-            Some(Backend::SendFile(_, true, _, _, _, _, base, _, _, _)) => base.clone(),
+            Some(Backend::SendFile(_, true, _, _, _, _, root, _, _, _)) => {
+                root.slot().latest().map(|h| h.canonical().to_path_buf())
+            }
             other => panic!("unexpected backend: {other:?}"),
         }
     }

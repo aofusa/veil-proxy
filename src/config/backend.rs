@@ -40,16 +40,14 @@ pub enum Backend {
         Option<Arc<Vec<ModuleRef>>>,
     ),
     /// SendFile バックエンド
-    /// - `Arc<PathBuf>`: ベースパス（設定に書かれた原形。パストラバーサル検査の
-    ///   フォールバック・capsicum のルート照合キーとして使う）
+    /// - `Arc<PathBuf>`: ベースパス（設定に書かれた原形。ログ・設定の検査に使う。要求はこのパスで開かない。B-621）
     /// - bool: ディレクトリかどうか
     /// - `Option<Arc<str>>`: インデックスファイル名（None = "index.html"）
     /// - `Arc<SecurityConfig>`: ルートごとのセキュリティ設定
     /// - Arc<cache::CacheConfig>: キャッシュ設定
     /// - Option<Arc<cache::OpenFileCacheConfig>>: OpenFileCache設定（ルーティングごと）
-    /// - `Option<Arc<Path>>`: base_path の canonical 形（F-145、`load_backend` で
-    ///   config ロード時に一度だけ解決。ディレクトリルートでのみ Some になり得る。
-    ///   解決失敗時は None＝リクエスト時は生の base_path へフォールバック）
+    /// - `cache::RootBinding`: ルートのハンドルのスロット（B-621。要求はこのハンドルの下だけを開く。ワーカーの表の値は
+    ///   表を作ったときのハンドルと版を持つ）
     /// - Option<Arc<cache::StaticContentCacheRouteConfig>>: 静的コンテンツキャッシュ
     ///   設定（F-146、ルーティングごとのグローバル上書き）
     SendFile(
@@ -59,7 +57,7 @@ pub enum Backend {
         Arc<SecurityConfig>,
         Arc<cache::CacheConfig>,
         Option<Arc<cache::OpenFileCacheConfig>>,
-        Option<Arc<Path>>,
+        cache::RootBinding,
         Option<Arc<cache::StaticContentCacheRouteConfig>>,
         /// このバックエンドに適用するWASMモジュール参照のリスト（F-148）
         Option<Arc<Vec<ModuleRef>>>,
@@ -117,11 +115,15 @@ pub(crate) fn worker_modules(modules: Option<&Arc<Vec<ModuleRef>>>) -> Option<Ar
 impl Backend {
     /// ワーカーのルートの表（F-321）に置く値。固定応答は応答のバイト列をワーカーごとに複製する
     /// （[`crate::route_traffic::FixedResponse::for_worker`]）。Proxy-Wasm のモジュールの並びはワーカーごとの写しに
-    /// する（要求ごとに並びの `Arc` を複製する。F-318）。他は同じ値
+    /// する（要求ごとに並びの `Arc` を複製する。F-318）。静的配信のルートは今のハンドルとスロットの版を持つ（B-621。
+    /// 要求はハンドルを借り、版を 1 回読むだけ）。他は同じ値
     pub(crate) fn for_worker(self) -> Self {
         let mut b = match self {
             Backend::Respond(r) => {
                 return Backend::Respond(crate::route_traffic::FixedResponse::for_worker(&r));
+            }
+            Backend::SendFile(a, b, c, d, e, f, g, h, i, j) => {
+                Backend::SendFile(a, b, c, d, e, f, g.pin(), h, i, j)
             }
             b => b,
         };
