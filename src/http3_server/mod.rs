@@ -39,7 +39,6 @@ use std::io::{Seek, Write as IoWrite};
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::FromRawFd;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1180,7 +1179,8 @@ struct PartialResponse {
 /// F-132: WASM モジュールリストを渡す引数が増えたことで `clippy::too_many_arguments`
 /// に抵触するため、理由なし `#[allow]` を増やす代わりに構造体へまとめた。
 struct SendFileRequest<'a> {
-    base_path: &'a Path,
+    /// ルートのハンドル（B-621。要求はこのハンドルの下だけを開く）
+    root: &'a cache::RootBinding,
     is_dir: bool,
     index_file: Option<&'a str>,
     req_path: &'a [u8],
@@ -1193,9 +1193,6 @@ struct SendFileRequest<'a> {
     sreq: crate::static_response::StaticRequest<'a>,
     /// OpenFileCache 設定（ルーティングごとの上書き、F-146 で is_dir 判定にも使用）
     open_file_cache_config: Option<&'a cache::OpenFileCacheConfig>,
-    /// base_path の canonical 形（F-145、config ロード時に一度だけ解決）。
-    /// ディレクトリルートの per-route 封じ込め検査に使う（B-65 続き）。
-    canonical_base: Option<&'a Path>,
     /// 静的コンテンツキャッシュ設定（F-146、ルーティングごとの上書き）
     static_file_cache_config: Option<&'a cache::StaticContentCacheRouteConfig>,
     /// 事前圧縮した兄弟ファイル（F-294）

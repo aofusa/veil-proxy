@@ -607,10 +607,10 @@ reuseport_balancing = "cbpf"
 # BSD・macOS は kqueue、Windows は ReadDirectoryChangesW）、
 # ファイルの差し替え（同じサイズの mv・cp の上書き・ディレクトリごとの差し替え）を
 # 有効期間を待たずに反映する。キャッシュに当たった要求に増えるのは原子変数の読み取り 1 回だけ。
-# Linux では `path` のシンボリックリンクの付け替え（current -> releases/N）もリロード無しで追い、
-# 配信に使うディレクトリを開き直す（先を開けなければ前のディレクトリのまま警告し、先が現れたら追う。
-# `path` の途中の段のリンク〈/var/www/current/public の current〉も追う）。
-# FreeBSD は再起動まで起動時のディレクトリ、macOS・OpenBSD・NetBSD・Windows は付け替えるとリロードまで 403。
+# `path` のシンボリックリンクの付け替え（current -> releases/N）もリロード無しで追い、新しいディレクトリを
+# 開く（先を開けなければ前のディレクトリのまま警告し、先が現れたら追う。Linux は `path` の途中の段のリンク
+# 〈/var/www/current/public の current〉も追い、ほかの OS は最後の段だけ。始まっていた要求は前のディレクトリで最後まで応える）。
+# FreeBSD の capability mode は再起動まで起動時のディレクトリ。
 # 監視の上限（Linux の fs.inotify.max_user_watches、kqueue は監視するファイル・ディレクトリごとに fd を 1 つ持ち、
 # RLIMIT_NOFILE の 4 分の 1 と、RLIMIT_NOFILE から [security] max_concurrent_connections の 2 倍 + 1024 を
 # 引いた数の小さい方まで。使える数は起動時に info で出る）に当たったときは警告して
@@ -2113,10 +2113,10 @@ watch = false
 # path = "/static/*"
 # [route.action]
 # type = "File"
-# path = "/var/www/assets/"  # シンボリックリンク（current -> releases/N）は読み込み時に解決（付け替えたら SIGHUP。Linux で watch = true ならリロード無しで追う。FreeBSD は再起動）
+# path = "/var/www/assets/"  # 読み込み時にリンク（current -> releases/N）をたどって開き、要求はその下だけを開く（付け替えたら SIGHUP。watch = true ならリロード無しで追う。FreeBSD の capability mode は再起動。開けなければ 404）
 # mode = "sendfile"
 # # OpenFileCache設定（ルーティングごと、グローバル設定を上書き）
-# # この設定により、ファイルメタデータ（canonicalize、metadata、mime_guess）がキャッシュされ、
+# # この設定により、ファイルメタデータ（open、metadata、mime_guess）がキャッシュされ、
 # # システムコールが60〜67%削減されます（キャッシュヒット時）
 # [route.open_file_cache]
 # enabled = true

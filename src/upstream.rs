@@ -966,6 +966,32 @@ pub fn release_worker_routes() {
     crate::wasm::release_worker_engine();
 }
 
+/// このスレッドのルートの表から、静的配信のルートのスロット `slot` を使う値を外す（B-621。スロットに新しいハンドルが
+/// 置かれた後の最初の要求だけが呼ぶ。次の要求が新しいハンドルで値を作り直す）。要求は自分の `Rc` を持っているので、
+/// 外しても処理中の要求は前のハンドルのまま終わる。表を借りている最中（あり得ないが）なら何もしない（版の違いで
+/// その要求は最新を読み、次の要求がまた試す）
+#[cold]
+pub(crate) fn forget_worker_routes_with_slot(slot: &crate::cache::RootSlot) {
+    let _ = WORKER_ROUTES.try_with(|w| {
+        let Ok(mut w) = w.try_borrow_mut() else {
+            return;
+        };
+        for t in w.targets.iter_mut() {
+            let uses = matches!(
+                t.as_deref(),
+                Some(RouteTarget {
+                    backend: Backend::SendFile(_, _, _, _, _, _, b, _, _, _),
+                    ..
+                }) if std::ptr::eq(b.slot().as_ref(), slot)
+            );
+            if uses {
+                // 値の破棄は表に触れない（ハンドルの破棄は閉じた id を積むだけ）
+                *t = None;
+            }
+        }
+    });
+}
+
 /// このスレッドのルートの表が今の設定のものでなければ手放す（ワーカーのアイドル点で呼ぶ。リロードの後に要求の
 /// 来ないワーカーが古い設定の値〈上流のグループ・Wasm のエンジン〉を持ち続けない）
 pub fn release_stale_worker_routes() {

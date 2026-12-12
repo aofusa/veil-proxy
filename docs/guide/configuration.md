@@ -202,11 +202,11 @@ reuseport_balancing = "cbpf"
 huge_pages_enabled = true
 
 # OpenFileCache (File Metadata Cache)
-# Caches file metadata (canonicalize, metadata, mime_guess) to reduce system calls
+# Caches file metadata (open, metadata, mime_guess) to reduce system calls
 # Performance improvement: 60-67% reduction in system calls (cache hit)
 # 
 # Effects:
-#   - Caches canonicalize, metadata, mime_guess system calls
+#   - Caches open, metadata, mime_guess system calls
 #   - Reduces 5-6 system calls per request to 2 (cache hit)
 # 
 #   - Keeps the opened file descriptor of each regular file, like nginx's

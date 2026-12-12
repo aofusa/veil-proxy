@@ -3132,8 +3132,8 @@ pub mod capsicum {
     const AT_RESOLVE_BENEATH: libc::c_int = 0x2000;
 
     /// 登録済み静的ルート（config の File パス（プレフィックス照合用）、その canonical 形、
-    /// ディレクトリ fd）。canonical 形は capability mode 下の設定リロードで
-    /// `canonicalize()` の代わりに使う（F-178。`registered_canonical_root`）。
+    /// ディレクトリ fd）。capability mode 下の設定リロードで足したルートは、この fd の下に開く
+    /// （B-621。`open_dir_below_startup_root`。canonical 形はそのログ用のパス）。
     static STATIC_DIRS: OnceLock<Vec<(PathBuf, PathBuf, RawFd)>> = OnceLock::new();
     /// 静的配信の openat 相対化が有効か（`init_static_dirfds` 成功後に true）。
     static STATIC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -3216,8 +3216,9 @@ pub mod capsicum {
     ///
     /// - 有効化されていない / どのルート配下でもない場合は `None`
     ///   （呼び出し側は通常経路へフォールバックする）。
-    /// - 登録済みのルートとの間に登録されていないルート（リロードで足した File のルート）があれば、
-    ///   そのルートへ封じ込めて開く（`resolve_in`。B-431）。
+    ///
+    /// B-621: 要求の経路は使わない（要求はルートのハンドルの下を開く。`cache::root`）。設定の読み込み（capability mode
+    /// の中のリロード）が File のルートを確かめる・`mode = "memory"` のファイルを読むときだけ使う
     fn with_resolved_root<F, T>(abs: &Path, f: F) -> Option<io::Result<T>>
     where
         F: FnOnce(RawFd, &CStr) -> io::Result<T>,
@@ -3230,43 +3231,44 @@ pub mod capsicum {
             .get()?
             .iter()
             .find_map(|(root, _, fd)| abs.starts_with(root).then_some((root.as_path(), *fd)))?;
-        crate::cache::resolve::with_unregistered_root_below(root, abs, |inner| {
-            resolve_in(root, fd, inner, abs, f)
-        })
+        with_rel_cstr(abs.strip_prefix(root).ok()?, |rel| f(fd, rel))
     }
 
-    /// `abs` を登録済みのルート `root`（dirfd `fd`）の下で開く。`inner` は `root` と `abs` の間にある登録されていない
-    /// ルート（リロードで足した File のルート）のうち最も深いもの。
-    ///
-    /// B-431: `inner` の下は `root` の dirfd で直に開かない（`inner` の外を指すシンボリックリンクを `root` の封じ込めで
-    /// 許してしまう）。`inner` を `root` の dirfd の下に開いてから、その下に開く（`O_RESOLVE_BENEATH` が `inner` へ
-    /// 封じ込める）。canonicalize の経路へは回さない（capability mode では絶対パスを解決できず、リロードで足した
-    /// ルートの下が 404 になっていた）。要求ごとに `openat`・`close` が 1 本ずつ増えるのは、リロードで足したルートの下
-    /// だけ（再起動すれば登録され、直に開く）。
-    fn resolve_in<F, T>(
-        root: &Path,
-        fd: RawFd,
-        inner: Option<&Path>,
-        abs: &Path,
-        f: F,
-    ) -> Option<io::Result<T>>
-    where
-        F: FnOnce(RawFd, &CStr) -> io::Result<T>,
-    {
+    /// capability mode の中で、リロードで足した File のルートのディレクトリ `path` を開く（B-621）。起動のときに開いた
+    /// ルート（[`init_static_dirfds`]）のうち `path` を含む最も深いものの下に `O_RESOLVE_BENEATH` で開き、権利を制限する。
+    /// 含むものが無ければ開けない（capability mode では絶対パスを開けない）。返すパスは起動のときに正規化したルートの
+    /// パスに残りを字句的に足したもの（ログ用。シンボリックリンクは解決しない）
+    pub fn open_dir_below_startup_root(path: &Path) -> io::Result<(std::os::fd::OwnedFd, PathBuf)> {
         use std::os::fd::AsRawFd as _;
-        let Some(inner) = inner else {
-            return with_rel_cstr(abs.strip_prefix(root).ok()?, |rel| f(fd, rel));
+        let (rel, canonical, fd) = STATIC_DIRS
+            .get()
+            .and_then(|dirs| {
+                dirs.iter().find_map(|(root, canonical, fd)| {
+                    path.strip_prefix(root).ok().map(|rel| (rel, canonical, *fd))
+                })
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "in capability mode a static root can only be opened below a static root opened at startup",
+                )
+            })?;
+        let dir = with_rel_cstr(rel, |c| open_dir_beneath(fd, c)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the static root path is too long or contains NUL",
+            )
+        })??;
+        limit_static_dir_rights(dir.as_raw_fd())?;
+        let canonical = if rel.as_os_str().is_empty() {
+            canonical.clone()
+        } else {
+            canonical.join(rel)
         };
-        let dir = match with_rel_cstr(inner.strip_prefix(root).ok()?, |rel| {
-            open_dir_beneath(fd, rel)
-        })? {
-            Ok(dir) => dir,
-            Err(e) => return Some(Err(e)),
-        };
-        with_rel_cstr(abs.strip_prefix(inner).ok()?, |rel| f(dir.as_raw_fd(), rel))
+        Ok((dir, canonical))
     }
 
-    /// `dirfd` の下のディレクトリ `rel` を開く（`O_RESOLVE_BENEATH`。B-431）
+    /// `dirfd` の下のディレクトリ `rel` を開く（`O_RESOLVE_BENEATH`。B-431・B-621）
     fn open_dir_beneath(dirfd: RawFd, rel: &CStr) -> io::Result<std::os::fd::OwnedFd> {
         // SAFETY: dirfd は開いているディレクトリの fd、rel は NUL 終端された C 文字列
         let fd = unsafe {
@@ -3315,54 +3317,15 @@ pub mod capsicum {
         Some(f(cstr))
     }
 
-    /// `open_static_ro`/`stat_static` が実際に登録済みルートへ相対化できるかどうかを
-    /// **syscall を一切発行せず** 事前判定する（B-65）。
-    ///
-    /// 静的配信のメタデータ+本体を 1 回の offload で取得する複合 API
-    /// （`cache::get_static_file_with_content`）が「1 回の offload で済む高速経路」かを、
-    /// offload を起動する **前**に決めるために使う（`resolve::has_fast_path` の
-    /// FreeBSD 版）。
-    /// `with_resolved_root` と異なりスタックバッファへのコピーすら行わない（判定専用・ホットパスで
-    /// アロケーションを増やさないため）。
+    /// `abs` が起動時に登録したルートの下にあるか（syscall を発行しない）。capability mode の中のリロードが、足した
+    /// File のルートを開けるか（`open_dir_below_startup_root` で開ける場所か）を確かめるのに使う（F-178・B-621）
     pub fn is_registered_static_root(abs: &Path) -> bool {
         if !static_serving_active() {
             return false;
         }
-        // 登録されていない内側のルートの下も `with_resolved_root` が開く（そのルートへ封じ込めて。B-431）
         STATIC_DIRS
             .get()
             .is_some_and(|dirs| dirs.iter().any(|(root, _, _)| abs.starts_with(root)))
-    }
-
-    /// `root` が dirfd の表にある静的ルートか（B-431）
-    pub fn is_static_dir_root(root: &Path) -> bool {
-        STATIC_DIRS
-            .get()
-            .is_some_and(|dirs| dirs.iter().any(|(r, _, _)| r == root))
-    }
-
-    /// 登録済み静的ルート配下のパスを、登録時に解決した canonical 形で返す（F-178）。
-    ///
-    /// capability mode では `canonicalize()`（絶対パスの `realpath`）が使えないため、
-    /// 設定リロードで File ルートの canonical なベースパスを求めるときにこれを使う。
-    /// ルート配下の部分パスは、ルートの canonical 形に相対部分を字句的に連結する
-    /// （シンボリックリンクは解決しない。配信時の封じ込めは `O_RESOLVE_BENEATH` が担う）。
-    /// 登録済みルートの配下でなければ `None`。
-    pub fn registered_canonical_root(path: &Path) -> Option<PathBuf> {
-        if !static_serving_active() {
-            return None;
-        }
-        let dirs = STATIC_DIRS.get()?;
-        for (root, canonical, _) in dirs {
-            if let Ok(rel) = path.strip_prefix(root) {
-                return Some(if rel.as_os_str().is_empty() {
-                    canonical.clone()
-                } else {
-                    canonical.join(rel)
-                });
-            }
-        }
-        None
     }
 
     /// capability mode 下でルート dirfd 相対に読み取り専用 open する。
@@ -3937,12 +3900,16 @@ pub mod capsicum {
         Ok(())
     }
 
-    /// B-431: リロードで足した内側のルートの下は、内側のルートへ封じ込めて開く（登録表の OnceLock は触らない）。
+    /// B-431・B-621: リロードで足した内側のルートは、外側のルートの fd の下に自分のハンドルとして開き
+    /// （`open_dir_below_startup_root` と同じ `open_dir_beneath`）、その下はそのハンドルへ封じ込めて開く
+    /// （登録表の OnceLock は触らない）。
     #[cfg(test)]
     mod inner_root_tests {
         use super::*;
+        use std::os::fd::AsRawFd as _;
 
-        fn open_ro(dirfd: RawFd, rel: &CStr) -> io::Result<std::fs::File> {
+        fn open_ro(dirfd: RawFd, rel: &str) -> io::Result<std::fs::File> {
+            let rel = CString::new(rel).unwrap();
             // SAFETY: dirfd は開いているディレクトリの fd、rel は NUL 終端された C 文字列
             let fd = unsafe {
                 libc::openat(
@@ -3958,11 +3925,10 @@ pub mod capsicum {
             Ok(unsafe { std::fs::File::from_raw_fd(fd) })
         }
 
-        fn read(r: Option<io::Result<std::fs::File>>) -> io::Result<String> {
+        fn read(r: io::Result<std::fs::File>) -> io::Result<String> {
             use std::io::Read;
             let mut s = String::new();
-            r.expect("the path is below the registered root")?
-                .read_to_string(&mut s)?;
+            r?.read_to_string(&mut s)?;
             Ok(s)
         }
 
@@ -3988,20 +3954,27 @@ pub mod capsicum {
             assert!(fd >= 0, "{}", io::Error::last_os_error());
             // SAFETY: open が返した所有権のある有効な fd（試験の終わりに閉じる）
             let _outer = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let inner_root = Some(inner.as_path());
+            let sub = CString::new("sub").unwrap();
+            let inner_fd =
+                open_dir_beneath(fd, &sub).expect("open the inner root below the outer one");
             // 内側のルートの下のファイルは開ける
-            let ok = resolve_in(outer, fd, inner_root, &inner.join("ok.txt"), open_ro);
-            assert_eq!(read(ok).unwrap(), "inner-ok");
+            assert_eq!(
+                read(open_ro(inner_fd.as_raw_fd(), "ok.txt")).unwrap(),
+                "inner-ok"
+            );
             // 内側のルートの外を指すシンボリックリンクは断る（リンク先は外側のルートの中にある）
-            let link = resolve_in(outer, fd, inner_root, &inner.join("link"), open_ro);
-            assert!(read(link).is_err(), "escaped the inner root");
-            // 外側の dirfd で直に開くと、外側の封じ込めだけで通ってしまう（内側のルートを渡す理由）
-            let direct = resolve_in(outer, fd, None, &inner.join("link"), open_ro);
-            assert_eq!(read(direct).unwrap(), "outer-secret");
+            assert!(
+                read(open_ro(inner_fd.as_raw_fd(), "link")).is_err(),
+                "escaped the inner root"
+            );
+            // 外側の fd で直に開くと、外側の封じ込めだけで通ってしまう（ルートごとにハンドルを持つ理由）
+            assert_eq!(read(open_ro(fd, "sub/link")).unwrap(), "outer-secret");
             // 内側のルートが無ければ開けない（404 相当）
-            let gone = outer.join("gone");
-            let missing = resolve_in(outer, fd, Some(gone.as_path()), &gone.join("x"), open_ro);
-            assert!(read(missing).is_err());
+            let gone = CString::new("gone").unwrap();
+            assert!(open_dir_beneath(fd, &gone).is_err());
+            // 外側の外へは開けない
+            let up = CString::new("..").unwrap();
+            assert!(open_dir_beneath(fd, &up).is_err());
         }
     }
 

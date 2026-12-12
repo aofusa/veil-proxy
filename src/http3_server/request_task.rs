@@ -1356,13 +1356,13 @@ impl H3BufferedTask {
                 }
             }
             Backend::SendFile(
-                base_path,
+                _,
                 is_dir,
                 index_file,
                 security,
                 _cache,
                 open_file_cache_config,
-                canonical_base,
+                root,
                 static_file_cache_config,
                 _,
                 precompressed,
@@ -1376,7 +1376,7 @@ impl H3BufferedTask {
                     &CURRENT_CONFIG.load().http3_config,
                 );
                 self.handle_sendfile(SendFileRequest {
-                    base_path,
+                    root,
                     is_dir: *is_dir,
                     index_file: index_file.as_deref(),
                     req_path: path,
@@ -1385,7 +1385,6 @@ impl H3BufferedTask {
                     compression: &file_compression,
                     sreq: static_request_h3(method, headers),
                     open_file_cache_config: open_file_cache_config.as_deref(),
-                    canonical_base: canonical_base.as_deref(),
                     static_file_cache_config: static_file_cache_config.as_deref(),
                     precompressed: *precompressed,
                     #[cfg(feature = "wasm")]
@@ -2123,7 +2122,7 @@ impl H3BufferedTask {
     /// ファイル配信
     async fn handle_sendfile(&mut self, req: SendFileRequest<'_>) -> io::Result<(u16, usize)> {
         let SendFileRequest {
-            base_path,
+            root,
             is_dir,
             index_file,
             req_path,
@@ -2132,7 +2131,6 @@ impl H3BufferedTask {
             compression,
             sreq,
             open_file_cache_config,
-            canonical_base,
             static_file_cache_config,
             precompressed,
             #[cfg(feature = "wasm")]
@@ -2162,64 +2160,51 @@ impl H3BufferedTask {
             return Ok((403, 9));
         }
 
-        // ファイルパス構築（素の join のみ。ディレクトリかどうかの判定は下の
-        // `get_file_info_with_config` の非同期呼び出しへ委譲する）。
-        let full_path = if is_dir {
-            let mut p = base_path.to_path_buf();
-            if !clean_sub.is_empty() {
-                p.push(clean_sub);
-            }
-            p
+        // ルートのハンドル（ワーカーの表から借りる。差し替わっていれば最新。まだ開いていなければ offload で開く。開けなければ
+        // 404）。B-621: 開くのはこのハンドルの下だけ（パスを組み立てて開かない・パスでルートを選ばない）
+        let root = match root.current() {
+            Some(r) => r,
+            None => match root.open_closed().await {
+                Some(r) => r,
+                None => {
+                    self.send_error_response(404, b"Not Found").await?;
+                    return Ok((404, 9));
+                }
+            },
+        };
+        let rel: &str = if is_dir {
+            clean_sub
         } else {
-            if !clean_sub.is_empty() {
-                self.send_error_response(404, b"Not Found").await?;
-                return Ok((404, 9));
+            match root.file_name() {
+                Some(name) if clean_sub.is_empty() => name,
+                _ => {
+                    self.send_error_response(404, b"Not Found").await?;
+                    return Ok((404, 9));
+                }
             }
-            base_path.to_path_buf()
         };
 
-        // B-65（続き）: 従来は「メタデータ解決（offload 1）→ …index 解決…→ 本体読み込み
-        // （offload 2）」で 1 リクエストあたり offload のクロススレッド往復が 2 回
-        // 発生していた（`docs/backlog/bugs/B-65-freebsd-h2c-request-cost.md`）。
-        // 当初の改修は `is_dir == false`（固定ファイルルート）でしか高速経路が使われず、
-        // 実運用で一般的なディレクトリルートでは改善していなかった。
-        //
-        // `is_dir` の true/false に関わらずまず `get_static_file_with_content` を 1 回
-        // 呼ぶ（両キャッシュヒット時は offload ゼロ）。ディレクトリルートの場合のみ
-        // `containment` に「このルート自身の」`base_path` を渡し、高速経路（Linux）は
-        // その `base_path` の dirfd に対してのみ open する（F-154:
-        // `resolve::open_beneath_in_root`）ため、これ自体が per-route の封じ込めになり、
-        // `readlink` 等の事後検査は不要（`cache::static_file` モジュール doc 参照）。
-        // h1/h2 と同一方針。
+        // B-65（続き）: まず `get_static_file_with_content` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと
+        // 本体を 1 回の offload で得る）。h1/h2 と同一方針。
         let content_cfg = cache::effective_static_content_cache_config(static_file_cache_config);
-        let containment = is_dir.then_some(cache::RouteContainment {
-            root: base_path,
-            canonical_base,
-        });
         // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
         // 使うかの確かめにも使う）
         let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
         let first_result = cache::get_static_file_with_content(
-            &full_path,
+            cache::At::new(&root, rel),
             open_file_cache_config,
             &content_cfg,
-            containment,
         )
         .await;
 
-        // F-169: `served_path`（実際に配信するパス。ディレクトリルートで index に
-        // フォールバックした場合は index 側）を圧縮結果キャッシュのキーに使う。
-        // `full_path` の所有権をそのまま流用するため追加のクローンは発生しない
-        // （h2 側 `h2_sendfile` と同じ方針）。
+        // F-169: `served_rel`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
+        // キャッシュのキーに使う（h2 側 `h2_sendfile` と同じ方針）。
         // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
-        let (data, mime_owned, validators, served_path, file_id) = match first_result {
+        let idx_rel: String;
+        let (data, mime_owned, validators, served_rel, file_id) = match first_result {
             Some(cache::StaticFileOutcome::File(info, data)) => {
                 let id = info.version().id;
-                (data, info.mime_type, info.validators, full_path, id)
-            }
-            Some(cache::StaticFileOutcome::Forbidden) => {
-                self.send_error_response(403, b"Forbidden").await?;
-                return Ok((403, 9));
+                (data, info.mime_type, info.validators, rel, id)
             }
             // B-321: 丸ごと読む量の上限
             Some(cache::StaticFileOutcome::Busy) => {
@@ -2227,36 +2212,33 @@ impl H3BufferedTask {
                     .await?;
                 return Ok((503, 19));
             }
-            Some(cache::StaticFileOutcome::Directory(file_info)) => {
-                // ディレクトリの場合はインデックスファイルを解決してからもう一度呼ぶ
-                // （h1/h2 と同一ロジック。封じ込め検査は既に上で通過済みのため index
-                // パスにも同じ containment を渡す）。
+            Some(cache::StaticFileOutcome::Directory(_)) => {
+                // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ（h1/h2 と同一ロジック）
                 let filename = index_file.unwrap_or("index.html");
-                let index_path = file_info.canonical_path.join(filename);
+                let index_rel: &str = if rel.is_empty() {
+                    filename
+                } else {
+                    idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
+                    &idx_rel
+                };
                 match cache::get_static_file_with_content(
-                    &index_path,
+                    cache::At::new(&root, index_rel),
                     open_file_cache_config,
                     &content_cfg,
-                    containment,
                 )
                 .await
                 {
                     Some(cache::StaticFileOutcome::File(info, data)) => {
                         let id = info.version().id;
-                        (data, info.mime_type, info.validators, index_path, id)
+                        (data, info.mime_type, info.validators, index_rel, id)
                     }
                     Some(cache::StaticFileOutcome::Busy) => {
                         self.send_error_response(503, b"Service Unavailable")
                             .await?;
                         return Ok((503, 19));
                     }
-                    Some(cache::StaticFileOutcome::Forbidden) | None => {
-                        self.send_error_response(403, b"Forbidden").await?;
-                        return Ok((403, 9));
-                    }
-                    Some(cache::StaticFileOutcome::Directory(_)) => {
-                        // index ファイル自体がさらにディレクトリ（通常起こり得ないが、
-                        // 安全側に倒して 403 とする）。
+                    // index が無い・さらにディレクトリ（安全側に倒して 403）
+                    Some(cache::StaticFileOutcome::Directory(_)) | None => {
                         self.send_error_response(403, b"Forbidden").await?;
                         return Ok((403, 9));
                     }
@@ -2264,8 +2246,9 @@ impl H3BufferedTask {
             }
             None => {
                 // ファイルが開けない場合はキャッシュを無効化（HTTP/1.1・HTTP/2 と同様）。
-                cache::invalidate_file_cache(&full_path);
-                cache::invalidate_content_cache(&full_path);
+                let at = cache::At::new(&root, rel);
+                cache::invalidate_file_cache(at);
+                cache::invalidate_content_cache(at);
                 self.send_error_response(404, b"Not Found").await?;
                 return Ok((404, 9));
             }
@@ -2274,7 +2257,7 @@ impl H3BufferedTask {
         let force_vary = !precompressed.is_empty();
         if force_vary {
             if let Some((sib_data, sib_validators, _)) = cache::precompressed::select_with_content(
-                &served_path,
+                cache::At::new(&root, served_rel),
                 data.len() as u64,
                 &validators,
                 file_id,
@@ -2285,7 +2268,6 @@ impl H3BufferedTask {
                 compression,
                 open_file_cache_config,
                 &content_cfg,
-                containment,
             )
             .await
             {
@@ -2315,7 +2297,7 @@ impl H3BufferedTask {
             security,
             compression,
             Some(crate::static_response::StaticCtx {
-                path: served_path.as_path(),
+                at: cache::At::new(&root, served_rel),
                 cfg: &content_cfg,
                 id: file_id,
                 read,

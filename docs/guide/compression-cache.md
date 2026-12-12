@@ -327,7 +327,8 @@ plaintext HTTP/1.1 on FreeBSD, always use `sendfile(2)` and are unaffected. Enab
 both are needed for HTTP/2 and HTTP/3 static serving to avoid offloaded system calls.
 
 With `[static_file_cache]` enabled and `[route.compression]` on, the compressed result of a File route is cached too,
-keyed by path, encoding and compression level (a level changed by a reload never serves an old result). It has no
+keyed by the directory the route opened, the name below it, the encoding and the compression level (a level changed
+by a reload never serves an old result). It has no
 switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]`, and is dropped together with
 the body entry whenever that entry is invalidated or replaced (mtime revalidation, expiry, a failed read), so a
 request never gets a compressed copy of old content. A compressed result is used only for the same file (device and
@@ -338,6 +339,11 @@ number of the old one: with the same size and modification time (`cp -p`, `tar -
 compressed result is used until `valid_duration_secs` runs out or the route's `watch` sees the change. Deploy by
 writing a new file and renaming it into place, or turn on `watch`. HTTP/1.1 uses the same cache. Proxied responses
 are never cached this way.
+
+Every static cache entry (open file, body, compressed result, which precompressed siblings exist) belongs to the
+directory it was opened through. Two routes whose directories overlap (`/` → `/var/www` and `/app/` →
+`/var/www/app`) keep separate entries for the same file, so one route never gets an entry the other route opened, and
+a directory opened after a link switch or a reload starts with no entries.
 
 ## Static File Caches Follow Disk Changes
 
@@ -386,27 +392,27 @@ watch = true                    # keep both caches on the same setting
     thread per route.
 - **Swapping `path`** (switching `current -> releases/41` to `releases/42` with `ln -sfn` or `mv -T`, or moving
   another directory to the name of `path`):
-  - Linux: followed without a reload. When the watcher sees the name of `path` created or moved in, it reopens the
-    directory veil serves the route from (the same reopen as a reload) and only then rebuilds the cached entries, so
-    every entry built after that comes from the new directory. A request that races with the switch opens each file
-    from either the old or the new directory, and a response that is already being sent finishes from the file it
-    opened. Cached bodies, compressed results and open fds are reused only for the same file (device and inode), so a
-    file of the new directory with the same size and modification time as the old one (as reproducible builds produce)
-    is not mistaken for it. This needs `watch = true` for the route, whether or not the caches are enabled; turn it on
-    for every cache the route uses, because a cache enabled without `watch` keeps its entries for the old files until
-    `valid_duration_secs`. If the new target cannot be opened as a directory (it does not exist yet, it is a file, or it is
-    outside `landlock_read_paths`), veil keeps serving the previous directory, logs one warning for that switch,
-    and tries again when a name appears in the nearest existing directory on the way to the target (creating
-    `releases/42` is enough) and on reload. Every symbolic link on the way to `path` is watched, so switching a link
-    higher up (`current` in `/var/www/current/public`), or a link inside a link's target, is followed the same way
-    (up to 40 links, the kernel's limit). A route added by a reload is served by name and checked against the
-    directory resolved at the last load, so after a link switch its requests are refused (403) until the next reload.
-  - FreeBSD: the watcher sees the switch and rebuilds the entries, but they are still read from the directory
-    opened at startup, so the old directory is served until a restart (see [Routing](routing.md#symbolic-links-in-path)).
-  - macOS, OpenBSD, NetBSD and Windows: files are opened by name and checked against the directory `path`
-    resolved to at the last load. Moving another directory to the name of `path` is followed without a reload;
-    after a symbolic link switch, requests below the link are refused (403) until a reload. This is what the code
-    does; it has not been run on these systems yet.
+  - Linux: followed without a reload. When the watcher sees the name of `path` created or moved in, it opens the
+    new directory (the same open as a reload) and only then rebuilds the cached entries, so every entry built after
+    that comes from the new directory. A request that started before the switch finishes from the directory it
+    started with, and a request that starts after it uses the new directory for every file it opens (the original
+    and its index or precompressed sibling alike). Cached bodies, compressed results and open fds are reused only for
+    the same file (device and inode), so a file of the new directory with the same size and modification time as the
+    old one (as reproducible builds produce) is not mistaken for it. This needs `watch = true` for the route, whether
+    or not the caches are enabled; turn it on for every cache the route uses, because a cache enabled without `watch`
+    keeps its entries for the old files until `valid_duration_secs`. If the new target cannot be opened as a
+    directory (it does not exist yet, it is a file, or it is outside `landlock_read_paths`), veil keeps serving the
+    previous directory, logs one warning for that switch, and tries again when a name appears in the nearest existing
+    directory on the way to the target (creating `releases/42` is enough) and on reload. Every symbolic link on the
+    way to `path` is watched, so switching a link higher up (`current` in `/var/www/current/public`), or a link inside
+    a link's target, is followed the same way (up to 40 links, the kernel's limit). Routes added by a reload are
+    followed the same way.
+  - FreeBSD (outside capability mode), OpenBSD, NetBSD, macOS and Windows: a replacement of the last component of
+    `path` (a link switch or a directory moved to that name) is followed without a reload, in the same way; a switch
+    of a link higher up takes effect on reload. This is what the code does; it has not been run on these systems yet.
+  - FreeBSD in capability mode: the watcher sees the switch and rebuilds the entries, but veil can open directories
+    only beneath those opened at startup, so the old directory is served until a restart (see
+    [Routing](routing.md#symbolic-links-in-path)).
   - Without `watch`, a switch takes effect on reload ([Routing](routing.md#symbolic-links-in-path)).
 - **Fallback**: `valid_duration_secs` still applies. If watching cannot be set up, veil logs a warning and the
   route follows disk changes after `valid_duration_secs`. Limits that trigger this: the inotify
