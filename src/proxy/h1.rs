@@ -2091,13 +2091,13 @@ pub(super) async fn handle_backend(
             }
         }
         Backend::SendFile(
-            base_path,
+            _,
             is_dir,
             index_file,
             security,
             _cache,
             open_file_cache_config,
-            canonical_base,
+            root,
             static_file_cache_config,
             _,
             precompressed,
@@ -2108,7 +2108,7 @@ pub(super) async fn handle_backend(
             );
             handle_sendfile(
                 tls_stream,
-                base_path,
+                root,
                 *is_dir,
                 index_file.as_deref(),
                 req_path,
@@ -2118,7 +2118,6 @@ pub(super) async fn handle_backend(
                 &sreq,
                 route_compression,
                 open_file_cache_config.as_deref(),
-                canonical_base.as_deref(),
                 wasm_modules,
                 static_file_cache_config.as_deref(),
                 *precompressed,

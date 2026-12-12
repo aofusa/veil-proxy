@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
-use crate::runtime::io::OpenOptions;
 use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt, IoVecBuf, IoVecBufMut};
 use crate::runtime::tcp::TcpStream;
 use crate::runtime::time::{timeout, timeout_idle};
@@ -15,7 +14,6 @@ use ftlog::{debug, error, warn};
 use httparse::{Request, Status};
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::buffering;

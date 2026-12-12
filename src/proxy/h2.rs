@@ -2499,27 +2499,26 @@ pub(super) async fn h2_dispatch(
             }
         }
         Backend::SendFile(
-            base_path,
+            _,
             is_dir,
             index_file,
             security,
             _cache,
             open_file_cache_config,
-            canonical_base,
+            root,
             static_file_cache_config,
             _,
             precompressed,
         ) => {
             h2_sendfile(
                 ctx,
-                base_path,
+                root,
                 *is_dir,
                 index_file.as_deref(),
                 prefix,
                 security,
                 route_compression,
                 open_file_cache_config.as_deref(),
-                canonical_base.as_deref(),
                 static_file_cache_config.as_deref(),
                 *precompressed,
                 #[cfg(feature = "wasm")]
@@ -4667,14 +4666,14 @@ pub(super) async fn h2_drain_chunked_to_msg(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h2_sendfile(
     ctx: &H2RequestCtx,
-    base_path: &Path,
+    // ルートのハンドル（B-621。要求はこのハンドルの下だけを開く）
+    root: &cache::RootBinding,
     is_dir: bool,
     index_file: Option<&str>,
     prefix: &[u8],
     security: &SecurityConfig,
     compression: &CompressionConfig,
     open_file_cache_config: Option<&cache::OpenFileCacheConfig>,
-    canonical_base: Option<&Path>,
     static_file_cache_config: Option<&cache::StaticContentCacheRouteConfig>,
     precompressed: crate::config::Precompressed,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -4706,102 +4705,83 @@ pub(super) async fn h2_sendfile(
         return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
     }
 
-    let full_path = if is_dir {
-        let sub_path = remainder.trim_start_matches('/');
-        let mut p = base_path.to_path_buf();
-        if !sub_path.is_empty() {
-            p.push(sub_path);
-        }
-        p
+    // ルートのハンドル（ワーカーの表から借りる。差し替わっていれば最新。まだ開いていなければ offload で開く。開けなければ 404）
+    let root = match root.current() {
+        Some(r) => r,
+        None => match root.open_closed().await {
+            Some(r) => r,
+            None => return h2_emit_error(resp_tx, notify, 404, b"Not Found").await,
+        },
+    };
+    let rel: &str = if is_dir {
+        remainder.trim_start_matches('/')
     } else {
-        let clean_remainder = remainder.trim_matches('/');
-        if !clean_remainder.is_empty() {
-            return h2_emit_error(resp_tx, notify, 404, b"Not Found").await;
+        match root.file_name() {
+            Some(name) if remainder.trim_matches('/').is_empty() => name,
+            _ => return h2_emit_error(resp_tx, notify, 404, b"Not Found").await,
         }
-        base_path.to_path_buf()
     };
 
     let content_cfg = cache::effective_static_content_cache_config(static_file_cache_config);
 
-    // B-65（続き）: 従来は「メタデータ解決（offload 1）→ …検査… → 本体読み込み
-    // （offload 2）」で 1 リクエストあたり offload のクロススレッド往復が 2 回
-    // 発生していた（`docs/backlog/bugs/B-65-freebsd-h2c-request-cost.md`）。
-    // 当初の改修は `is_dir == false`（固定ファイルルート）でしか高速経路が使われず、
-    // 実運用で一般的なディレクトリルートでは改善していなかった。
-    //
-    // `is_dir` の true/false に関わらずまず `get_static_file_with_content` を 1 回
-    // 呼ぶ（両キャッシュヒット時は offload ゼロ）。ディレクトリルートの場合のみ
-    // `containment` に「このルート自身の」`base_path` を渡し、高速経路（Linux）は
-    // その `base_path` の dirfd に対してのみ open する（F-154:
-    // `resolve::open_beneath_in_root`）ため、これ自体が per-route の封じ込めになり、
-    // `readlink` 等の事後検査は不要（`static_file.rs` モジュール doc 参照）。
-    let containment = is_dir.then_some(cache::RouteContainment {
-        root: base_path,
-        canonical_base,
-    });
+    // B-65（続き）: まず `get_static_file_with_content` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと本体を
+    // 1 回の offload で得る）。B-621: 開くのはこのルートのハンドルの下だけ（それ自体が封じ込め。事後の検査は無い）
     // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
     // 使うかの確かめにも使う）
     let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
     let first_result = cache::get_static_file_with_content(
-        &full_path,
+        cache::At::new(&root, rel),
         open_file_cache_config,
         &content_cfg,
-        containment,
     )
     .await;
 
-    // F-169: 圧縮結果キャッシュのキーに使う「実際に配信するパス」（ディレクトリ
-    // ルートで index ファイルへフォールバックした場合は index 側のパス）を
-    // `full_path` の所有権をそのまま流用して求める（参照渡しの検索は既に完了して
-    // いるため `full_path` 自体はこの後不要 = 追加のクローンなしで済む）。
-    // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
-    let (mime_type, validators, data, served_path, file_id) = match first_result {
+    // F-169: 圧縮結果キャッシュのキーに使う「実際に配信する名前」（ディレクトリで index ファイルへフォールバックした
+    // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
+    let idx_rel: String;
+    let (mime_type, validators, data, served_rel, file_id) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => {
             let id = info.version().id;
-            (info.mime_type, info.validators, data, full_path, id)
-        }
-        Some(cache::StaticFileOutcome::Forbidden) => {
-            return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
+            (info.mime_type, info.validators, data, rel, id)
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
             return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
         }
-        Some(cache::StaticFileOutcome::Directory(file_info)) => {
-            // ディレクトリの場合はインデックスファイルを解決してからもう一度呼ぶ
-            // （封じ込め検査は既に上で通過済みのため index パスにも同じ containment
-            // を渡す）。
+        Some(cache::StaticFileOutcome::Directory(_)) => {
+            // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ
             let filename = index_file.unwrap_or("index.html");
-            let index_path = file_info.canonical_path.join(filename);
+            let index_rel: &str = if rel.is_empty() {
+                filename
+            } else {
+                idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
+                &idx_rel
+            };
             match cache::get_static_file_with_content(
-                &index_path,
+                cache::At::new(&root, index_rel),
                 open_file_cache_config,
                 &content_cfg,
-                containment,
             )
             .await
             {
                 Some(cache::StaticFileOutcome::File(info, data)) => {
                     let id = info.version().id;
-                    (info.mime_type, info.validators, data, index_path, id)
+                    (info.mime_type, info.validators, data, index_rel, id)
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
                 }
-                Some(cache::StaticFileOutcome::Forbidden) | None => {
-                    return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
-                }
-                Some(cache::StaticFileOutcome::Directory(_)) => {
-                    // index ファイル自体がさらにディレクトリ（通常起こり得ないが、
-                    // 安全側に倒して 403 とする）。
+                // index が無い・さらにディレクトリ（安全側に倒して 403）
+                Some(cache::StaticFileOutcome::Directory(_)) | None => {
                     return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
                 }
             }
         }
         None => {
             // ファイルが開けない場合はキャッシュを無効化（HTTP/1.1 と同様）。
-            cache::invalidate_file_cache(&full_path);
-            cache::invalidate_content_cache(&full_path);
+            let at = cache::At::new(&root, rel);
+            cache::invalidate_file_cache(at);
+            cache::invalidate_content_cache(at);
             return h2_emit_error(resp_tx, notify, 404, b"Not Found").await;
         }
     };
@@ -4816,7 +4796,7 @@ pub(super) async fn h2_sendfile(
     let force_vary = !precompressed.is_empty();
     let sibling = if force_vary {
         cache::precompressed::select_with_content(
-            &served_path,
+            cache::At::new(&root, served_rel),
             data.len() as u64,
             &validators,
             file_id,
@@ -4827,7 +4807,6 @@ pub(super) async fn h2_sendfile(
             compression,
             open_file_cache_config,
             &content_cfg,
-            containment,
         )
         .await
     } else {
@@ -4854,7 +4833,7 @@ pub(super) async fn h2_sendfile(
             security,
             compression,
             Some(crate::static_response::StaticCtx {
-                path: served_path.as_path(),
+                at: cache::At::new(&root, served_rel),
                 cfg: &content_cfg,
                 id: file_id,
                 read,

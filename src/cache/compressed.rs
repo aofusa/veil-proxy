@@ -97,7 +97,6 @@ mod enabled {
     use bytes::Bytes;
     use dashmap::DashMap;
     use once_cell::sync::Lazy;
-    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -133,7 +132,7 @@ mod enabled {
     }
 
     struct CompressedCache {
-        entries: DashMap<PathBuf, PathEntry>,
+        entries: DashMap<Box<[u8]>, PathEntry>,
         /// 全パス・全バリアントの `data` 合計バイト数（admission control 用）
         total_bytes: AtomicU64,
         /// 全パス・全バリアントの件数（`max_entries` 判定用。`DashMap::len()` は
@@ -161,7 +160,7 @@ mod enabled {
         /// `Bytes::clone()` のみ。
         fn try_hit(
             &self,
-            path: &Path,
+            path: &[u8],
             key: VariantKey,
             ident: FileIdent,
             cfg: &StaticContentCacheConfig,
@@ -197,7 +196,7 @@ mod enabled {
         /// 別途 `entry()` を呼ぶことでこれを避けている。
         fn try_insert(
             &self,
-            path: &Path,
+            path: &[u8],
             key: VariantKey,
             content: CachedVariant,
             cfg: &StaticContentCacheConfig,
@@ -235,7 +234,7 @@ mod enabled {
                     self.total_bytes.fetch_add(new_len, Ordering::Relaxed);
                     self.entry_count.fetch_add(1, Ordering::Relaxed);
                     self.entries
-                        .entry(path.to_path_buf())
+                        .entry(Box::from(path))
                         .or_insert_with(PathEntry::new)
                         .variants
                         .insert(key, content);
@@ -244,7 +243,7 @@ mod enabled {
         }
 
         /// 指定パスの全バリアント（全エンコーディング・全レベル）をまとめて破棄する。
-        fn invalidate(&self, path: &Path) {
+        fn invalidate(&self, path: &[u8]) {
             if let Some((_, removed)) = self.entries.remove(path) {
                 let freed: u64 = removed.variants.iter().map(|e| e.value().len).sum();
                 let count = removed.variants.len();
@@ -258,6 +257,20 @@ mod enabled {
             self.total_bytes.store(0, Ordering::Relaxed);
             self.entry_count.store(0, Ordering::Relaxed);
         }
+
+        /// `dead` が真を返すキー（ルートの id）の全バリアントを破棄する（B-621。設定のリロード・監視のスレッドだけ）
+        fn sweep(&self, dead: &dyn Fn(&[u8]) -> bool) {
+            self.entries.retain(|k, pe| {
+                if !dead(k) {
+                    return true;
+                }
+                let freed: u64 = pe.variants.iter().map(|e| e.value().len).sum();
+                self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
+                self.entry_count
+                    .fetch_sub(pe.variants.len(), Ordering::Relaxed);
+                false
+            });
+        }
     }
 
     static COMPRESSED_CACHE: Lazy<CompressedCache> = Lazy::new(CompressedCache::new);
@@ -269,10 +282,36 @@ mod enabled {
     ///
     /// `compress` はキャッシュミス時にのみ呼ばれる（`FnOnce`）。
     ///
-    /// `read` は元のファイルを開く（本体を読む）前に読んだルートの監視の世代で、入れる結果に付ける（B-584: 以前はここで
-    /// 読んでいたので、本体を読んだ後に差し替わると、古い本体の圧縮結果が新しい世代で残った）。
+    /// `at` は元のファイルを開いたルートのハンドルとその下の名前（B-621: キーはルートの id と名前。別のルートで開いた
+    /// 結果を引かない）。`read` は元のファイルを開く（本体を読む）前に読んだルートの監視の世代で、入れる結果に付ける
+    /// （B-584: 以前はここで読んでいたので、本体を読んだ後に差し替わると、古い本体の圧縮結果が新しい世代で残った）。
     pub fn get_or_compress<F>(
-        path: &Path,
+        at: crate::cache::At<'_>,
+        encoding: AcceptedEncoding,
+        level: i32,
+        ident: FileIdent,
+        read: ReadStamp,
+        cfg: &StaticContentCacheConfig,
+        compress: F,
+    ) -> Bytes
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
+        if !cfg.enabled {
+            return Bytes::from(compress());
+        }
+        // 退いたハンドル（切り替え・リロードの後）で作った結果は入れない（その id は掃除済み）
+        let insert = at.root.is_current();
+        at.with_key(|key| {
+            get_or_compress_key(key, insert, encoding, level, ident, read, cfg, compress)
+        })
+    }
+
+    /// [`get_or_compress`] の本体（キーのバイト列で引く。`insert` が偽なら作った結果を入れない）
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_compress_key<F>(
+        path: &[u8],
+        insert: bool,
         encoding: AcceptedEncoding,
         level: i32,
         ident: FileIdent,
@@ -297,30 +336,37 @@ mod enabled {
         let compressed = compress();
         let len = compressed.len() as u64;
         let data = Bytes::from(compressed);
-        COMPRESSED_CACHE.try_insert(
-            path,
-            key,
-            CachedVariant {
-                data: data.clone(),
-                len,
-                cached_at: Instant::now(),
-                stamp,
-                ident,
-            },
-            cfg,
-        );
+        if insert {
+            COMPRESSED_CACHE.try_insert(
+                path,
+                key,
+                CachedVariant {
+                    data: data.clone(),
+                    len,
+                    cached_at: Instant::now(),
+                    stamp,
+                    ident,
+                },
+                cfg,
+            );
+        }
         data
     }
 
-    /// 指定パスの圧縮結果キャッシュを無効化する（`content_cache` の本体無効化と
+    /// 指定キー（ルートの id と名前）の圧縮結果キャッシュを無効化する（`content_cache` の本体無効化と
     /// 連動させるためのフック。詳細はモジュール doc 参照）。
-    pub fn invalidate(path: &Path) {
+    pub fn invalidate(path: &[u8]) {
         COMPRESSED_CACHE.invalidate(path);
     }
 
     /// 圧縮結果キャッシュを全クリアする。
     pub fn clear() {
         COMPRESSED_CACHE.clear();
+    }
+
+    /// 閉じたルートの id のエントリを捨てる（B-621。設定のリロード・監視のスレッドだけ）
+    pub(crate) fn sweep_ids(ids: &[u64]) {
+        COMPRESSED_CACHE.sweep(&|k| crate::cache::root::key_has_id(k, ids));
     }
 
     /// キャッシュヒット数（テスト・診断用）。
@@ -336,7 +382,6 @@ mod enabled {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::path::PathBuf;
         use std::sync::atomic::AtomicUsize;
 
         fn test_cfg() -> StaticContentCacheConfig {
@@ -356,7 +401,7 @@ mod enabled {
         fn hit_avoids_recompression() {
             let cache = CompressedCache::new();
             let cfg = test_cfg();
-            let path = PathBuf::from("/var/www/a.txt");
+            let path = Vec::<u8>::from("/var/www/a.txt");
             let calls = AtomicUsize::new(0);
 
             let key = (AcceptedEncoding::Zstd, 3);
@@ -391,7 +436,7 @@ mod enabled {
         fn invalidate_drops_all_variants_for_path() {
             let cache = CompressedCache::new();
             let cfg = test_cfg();
-            let path = PathBuf::from("/var/www/b.txt");
+            let path = Vec::<u8>::from("/var/www/b.txt");
 
             cache.try_insert(
                 &path,
@@ -460,7 +505,7 @@ mod enabled {
         fn different_encoding_is_separate_entry() {
             let cache = CompressedCache::new();
             let cfg = test_cfg();
-            let path = PathBuf::from("/var/www/c.txt");
+            let path = Vec::<u8>::from("/var/www/c.txt");
 
             cache.try_insert(
                 &path,
@@ -497,7 +542,7 @@ mod enabled {
         fn disabled_cfg_never_hits() {
             let cache = CompressedCache::new();
             let mut cfg = test_cfg();
-            let path = PathBuf::from("/var/www/d.txt");
+            let path = Vec::<u8>::from("/var/www/d.txt");
 
             cache.try_insert(
                 &path,
@@ -527,7 +572,7 @@ mod enabled {
         fn changed_file_identity_misses() {
             let cache = CompressedCache::new();
             let cfg = test_cfg();
-            let path = PathBuf::from("/var/www/ident.txt");
+            let path = Vec::<u8>::from("/var/www/ident.txt");
             let key = (AcceptedEncoding::Gzip, 6);
             let id = crate::cache::FileId::for_test(7);
             let old = super::super::file_ident(10, Some(100), id);
@@ -568,33 +613,53 @@ mod enabled {
                 watch_gen: Some(gen),
                 ..test_cfg()
             };
-            let path = PathBuf::from("/var/www/b584-stamp.txt");
+            let path = Vec::<u8>::from("/var/www/b584-stamp.txt");
             let ident = super::super::file_ident(8, Some(100), crate::cache::FileId::for_test(9));
             // 要求が元のファイルを開く前に読む
             let read = ReadStamp::of_route(None, &cfg);
             // 本体を読み終えた後・圧縮する前に、監視が差し替えを捉えて世代を進める
             gen.bump_for_test();
-            let first =
-                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
-                    b"old-body".to_vec()
-                });
+            let first = get_or_compress_key(
+                &path,
+                true,
+                AcceptedEncoding::Gzip,
+                6,
+                ident,
+                read,
+                &cfg,
+                || b"old-body".to_vec(),
+            );
             assert_eq!(first, Bytes::from_static(b"old-body"));
             // 次の要求（差し替えの後に世代を読む）は古い結果に当たらず圧縮し直す
             let read = ReadStamp::of_route(None, &cfg);
             let calls = AtomicUsize::new(0);
-            let second =
-                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
+            let second = get_or_compress_key(
+                &path,
+                true,
+                AcceptedEncoding::Gzip,
+                6,
+                ident,
+                read,
+                &cfg,
+                || {
                     calls.fetch_add(1, Ordering::Relaxed);
                     b"new-body".to_vec()
-                });
+                },
+            );
             assert_eq!(second, Bytes::from_static(b"new-body"));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             // 世代が変わらなければ当たる
             let read = ReadStamp::of_route(None, &cfg);
-            let third =
-                get_or_compress(&path, AcceptedEncoding::Gzip, 6, ident, read, &cfg, || {
-                    b"unexpected".to_vec()
-                });
+            let third = get_or_compress_key(
+                &path,
+                true,
+                AcceptedEncoding::Gzip,
+                6,
+                ident,
+                read,
+                &cfg,
+                || b"unexpected".to_vec(),
+            );
             assert_eq!(third, Bytes::from_static(b"new-body"));
             invalidate(&path);
         }
@@ -608,12 +673,13 @@ mod enabled {
         #[test]
         #[serial_test::serial]
         fn public_api_get_or_compress_smoke_test() {
-            let path = PathBuf::from("/var/www/e-smoke.txt");
+            let path = Vec::<u8>::from("/var/www/e-smoke.txt");
             let cfg = test_cfg();
             let calls = AtomicUsize::new(0);
 
-            let first = get_or_compress(
+            let first = get_or_compress_key(
                 &path,
+                true,
                 AcceptedEncoding::Zstd,
                 3,
                 FileIdent::default(),
@@ -627,8 +693,9 @@ mod enabled {
             assert_eq!(first, Bytes::from_static(b"compressed"));
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-            let second = get_or_compress(
+            let second = get_or_compress_key(
                 &path,
+                true,
                 AcceptedEncoding::Zstd,
                 3,
                 FileIdent::default(),
@@ -647,8 +714,9 @@ mod enabled {
             );
 
             invalidate(&path);
-            let third = get_or_compress(
+            let third = get_or_compress_key(
                 &path,
+                true,
                 AcceptedEncoding::Zstd,
                 3,
                 FileIdent::default(),
@@ -670,8 +738,9 @@ mod enabled {
             let mut disabled_cfg = cfg;
             disabled_cfg.enabled = false;
             let calls2 = AtomicUsize::new(0);
-            let _ = get_or_compress(
+            let _ = get_or_compress_key(
                 &path,
+                true,
                 AcceptedEncoding::Zstd,
                 3,
                 FileIdent::default(),
@@ -682,8 +751,9 @@ mod enabled {
                     b"no-cache".to_vec()
                 },
             );
-            let _ = get_or_compress(
+            let _ = get_or_compress_key(
                 &path,
+                true,
                 AcceptedEncoding::Zstd,
                 3,
                 FileIdent::default(),
@@ -704,6 +774,8 @@ mod enabled {
 }
 
 #[cfg(feature = "cache")]
+pub(crate) use enabled::sweep_ids;
+#[cfg(feature = "cache")]
 pub use enabled::{clear, get_or_compress, hits, invalidate, misses};
 
 /// `cache` feature 無効時のスタブ: キャッシュ本体が無いため常に呼び出し元の
@@ -711,7 +783,7 @@ pub use enabled::{clear, get_or_compress, hits, invalidate, misses};
 /// の無効時挙動と同じ設計）。
 #[cfg(not(feature = "cache"))]
 pub fn get_or_compress<F>(
-    _path: &std::path::Path,
+    _at: crate::cache::At<'_>,
     _encoding: AcceptedEncoding,
     _level: i32,
     _ident: FileIdent,
@@ -726,7 +798,7 @@ where
 }
 
 #[cfg(not(feature = "cache"))]
-pub fn invalidate(_path: &std::path::Path) {}
+pub fn invalidate(_path: &[u8]) {}
 
 #[cfg(not(feature = "cache"))]
 pub fn clear() {}
