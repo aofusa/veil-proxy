@@ -335,37 +335,49 @@ path = "/var/www/html"
 
 #### Symbolic Links in `path`
 
-veil resolves `path`, including a symbolic link in it, when it loads the configuration: at startup and on every
-reload. To switch a deployment by moving a link (`current -> releases/41` to `releases/42`), switch the link and then
-reload the configuration:
+veil opens the directory named in `path` (following every symbolic link on the way) when it loads the configuration:
+at startup and on every reload. The route keeps that directory open and opens every request beneath it: a request
+never reads a file outside the directory its route opened, even through a link inside it or a directory on the way
+that is replaced later, and never uses the directory of another route. To switch a deployment by moving a link
+(`current -> releases/41` to `releases/42`), switch the link and then reload the configuration:
 
 ```bash
 ln -sfn releases/42 /var/www/current
 kill -HUP $(pgrep -x veil)    # or POST /__admin/reload (admin API)
 ```
 
-On Linux, a route with `watch = true` ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes))
-follows the switch without a reload: when the link named in `path` is replaced, veil reopens the directory it serves
-the route from (the same reopen as a reload) before it rebuilds the cached entries.
+A route with `watch = true` ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes))
+follows the switch without a reload: when the link named in `path` is replaced, veil opens the new directory (the
+same open as a reload) before it rebuilds the cached entries.
 
 - After the reload, new requests are served from the new directory on HTTP/1.1, HTTP/2 and HTTP/3, in both modes
-  (`memory` reads the file again). A response that is already being sent finishes from the file it opened. Entries
-  of the old directory in the open-file cache and the static content cache are dropped on that reload, with or
-  without `watch`.
-- With `watch = true` on Linux, the same happens as soon as the link is replaced; this covers every symbolic link on
-  the way to `path` (`current` in `/var/www/current/public` as well as a link that is the last component) for routes
-  present at startup. If the new target does not exist yet or cannot be opened, veil keeps serving the previous
-  directory, logs a warning, and switches when the target appears (or on reload). A route added by a reload is
-  refused (403) after a switch until the next reload.
-- Without `watch`, veil does not serve the new directory until the reload. On Linux it keeps serving the directory
-  resolved at the last load; on macOS, OpenBSD, NetBSD and Windows, and for a route added by a reload, requests
-  below the switched link can be refused (403). `watch` does not change this on those systems.
+  (`memory` reads the file again). A request that had already started, including one still receiving its request
+  body, finishes from the directory it started with; veil closes the old directory once nothing uses it any more.
+  Cached entries belong to the directory they were opened through, so the new directory never gets an entry of the
+  old one, and the old entries are dropped.
+- Until the reload, the route keeps serving the directory it opened at the last load, on every system, and for a
+  route added by a reload too.
+- With `watch = true`, Linux follows every symbolic link on the way to `path` (`current` in `/var/www/current/public`
+  as well as a link that is the last component); FreeBSD, OpenBSD, NetBSD, macOS and Windows follow a replacement of
+  the last component. If the new target does not exist yet or cannot be opened, veil keeps serving the previous
+  directory, logs a warning, and switches when the target appears (or on reload).
+- If the directory cannot be opened when the configuration is loaded (it does not exist yet, or veil may not read
+  it), veil logs a warning once and answers the route's requests with 404 until it can open it. The first request
+  after it appears opens it (logged once). veil never serves such a route from another route's directory.
+- When `path` names a file, veil opens the directory that holds the file (after following links) and serves the file
+  by its name in that directory. If the file is later replaced by a link that leaves that directory, or by a
+  directory, the route answers 404 until a reload.
+- The `Content-Type` comes from the name in the request: `/app.js` is served as JavaScript even when `app.js` is a link
+  to a file with another name.
 - With Landlock, put the directory that holds the releases (`/var/www`) in `landlock_read_paths`, not the link: a
   rule for the link covers only the directory the link pointed to at startup. `watch` does not switch to a target
   outside `landlock_read_paths` (warning, previous directory kept); after a reload its files cannot be served (404).
-- FreeBSD: veil opens each static directory once at startup (before it can enter capability mode) and keeps
-  serving that directory, so a switched link takes effect only after a restart, with or without `watch`. The
-  reload itself succeeds.
+- FreeBSD capability mode (`capsicum_capability_mode = true`): veil can open a directory only beneath a static
+  directory opened at startup, so a switched link takes effect only after a restart, with or without `watch` (the
+  reload itself succeeds). A route added by a reload is opened beneath the startup directory that contains it
+  ([Running](running.md)). Without capability mode, FreeBSD follows a switch like the other systems.
+- Windows keeps the path the directory resolved to and checks each file against it before opening it by name, so a
+  directory on the way that is replaced between the check and the open is not caught.
 
 #### Conditional and Range Requests
 
@@ -411,7 +423,7 @@ enabled = true   # remembers which siblings exist (see below)
   `[route.compression]` would compress on the fly with an encoding of strictly higher `q`, on-the-fly compression wins.
   Without `Accept-Encoding`, or when no sibling fits, the original file is served (or compressed on the fly).
 - A sibling is used only when it is a regular file at least as new as the original (an older sibling is ignored, so a stale
-  compressed copy is never served). In a directory route it must stay inside the route's directory, like the original.
+  compressed copy is never served). It must stay inside the directory the route opened, like the original.
 - The response has the original's `Content-Type`, `Content-Encoding` of the sibling, a strong ETag per sibling
   (`"<mtime>-<size>-br"`) and the original's `Last-Modified`. `Range` applies to the compressed bytes. Every response of a
   route with `precompressed` carries `Vary: Accept-Encoding`.

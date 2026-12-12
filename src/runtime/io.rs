@@ -527,20 +527,12 @@ impl std::os::windows::io::AsRawHandle for File {
 /// OpenOptions
 pub struct OpenOptions {
     inner: std::fs::OpenOptions,
-    // F-123/F-153: FreeBSD capability mode / Linux openat2 で読み取り専用 open を
-    // dirfd 相対の封じ込め付き open へ切り替えるため、書き込み系フラグの有無を追跡する
-    // （読み取り専用のみ相対化対象。書き込み系は登録済み静的ルート dirfd に書き込み
-    // 権限が無いため、常に通常経路を使う）。
-    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-    write_like: bool,
 }
 
 impl OpenOptions {
     pub fn new() -> Self {
         Self {
             inner: std::fs::OpenOptions::new(),
-            #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-            write_like: false,
         }
     }
 
@@ -551,74 +543,27 @@ impl OpenOptions {
 
     pub fn write(mut self, write: bool) -> Self {
         self.inner.write(write);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-        {
-            self.write_like |= write;
-        }
         self
     }
 
     pub fn create(mut self, create: bool) -> Self {
         self.inner.create(create);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-        {
-            self.write_like |= create;
-        }
         self
     }
 
     pub fn append(mut self, append: bool) -> Self {
         self.inner.append(append);
-        #[cfg(any(target_os = "freebsd", target_os = "linux"))]
-        {
-            self.write_like |= append;
-        }
         self
     }
 
-    /// 開く。F-304: 読み取り専用で経路と属性がカーネルのキャッシュにあれば（Linux）ワーカーの上でブロックせずに開き、
-    /// それ以外（ディスクを読み得る open）は offload で開く（ワーカーを塞がない）
+    /// 開く（ディスクを読み得る open なので offload で開く。ワーカーを塞がない）。
+    ///
+    /// B-621: 静的配信はここを使わない（ルートのハンドルの下だけを開く。`cache::root`）。以前の、パスで静的ルートを
+    /// 選んで開く分岐は消した
     pub async fn open(self, path: impl AsRef<std::path::Path>) -> io::Result<File> {
-        let path = path.as_ref();
-        #[cfg(target_os = "linux")]
-        if !self.write_like {
-            if let Some(res) = crate::cache::resolve::open_cached_for_request(path) {
-                return res.map(|(inner, _st)| File {
-                    inner: FileInner::Owned(inner),
-                });
-            }
-        }
-        let path = path.to_path_buf();
-        crate::runtime::offload::offload(move || self.open_blocking(&path)).await
-    }
-
-    /// 同期の open（offload の中で呼ぶ）
-    fn open_blocking(self, path: &std::path::Path) -> io::Result<File> {
-        // F-123: FreeBSD capability mode 下では絶対パス open が禁止されるため、読み取り
-        // 専用 open は登録済みルート dirfd 相対の openat へ切り替える（非該当・非 cap-mode
-        // 時は下の通常経路。Linux/その他 OS はこのブロック自体がコンパイルされない）。
-        #[cfg(target_os = "freebsd")]
-        if !self.write_like {
-            if let Some(res) = crate::security::capsicum::open_static_ro(path) {
-                return res.map(|inner| File {
-                    inner: FileInner::Owned(inner),
-                });
-            }
-        }
-        // F-153: Linux は登録済み静的ルート dirfd に対する openat2(RESOLVE_BENEATH) へ
-        // 切り替える（`readlink` を伴う旧経路の canonicalize を経由しない）。対象外
-        // （未登録ルート・古いカーネルで openat2 が恒久的に利用不可と判明済み）の場合は
-        // `None` が返るため、下の通常経路（`std::fs::OpenOptions`）へ安全にフォールバックする。
-        #[cfg(target_os = "linux")]
-        if !self.write_like {
-            if let Some(res) = crate::cache::resolve::open_beneath_for_request(path) {
-                return res.map(|(inner, _meta)| File {
-                    inner: FileInner::Owned(inner),
-                });
-            }
-        }
-        let inner = self.inner.open(path)?;
-        Ok(File {
+        let path = path.as_ref().to_path_buf();
+        let opened = crate::runtime::offload::offload(move || self.inner.open(&path)).await;
+        opened.map(|inner| File {
             inner: FileInner::Owned(inner),
         })
     }

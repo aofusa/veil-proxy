@@ -45,10 +45,11 @@ use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+
+use super::root::At;
 
 /// 静的コンテンツキャッシュの解決済み設定（TOML `[static_file_cache]` グローバル
 /// セクションと同じ形。ルートごとの上書き適用後の値を保持する具象型）。
@@ -192,12 +193,13 @@ struct CachedContent {
     cached_at: Instant,
     /// 読み込む前に読んだ監視の世代（F-272）
     stamp: Option<super::watch::Stamp>,
-    /// どの版のファイルから読んだか（B-349。パスから読んだもの（`get_or_load`）は分からないので `None`）
+    /// どの版のファイルから読んだか（B-349）
     version: Option<super::FileVersion>,
 }
 
 struct ContentCache {
-    entries: DashMap<PathBuf, CachedContent>,
+    /// キーはルートのハンドルの id とその下の名前（B-621）
+    entries: DashMap<Box<[u8]>, CachedContent>,
     /// 現在キャッシュされている `data` の合計バイト数（admission control 用）
     total_bytes: AtomicU64,
     /// 当たり・外れの数（F-321: スレッドごとに行を分けて数える）
@@ -217,7 +219,7 @@ impl ContentCache {
 
     /// 上限を満たす場合のみ挿入する（admission control）。既存キーへの上書きの
     /// 場合は古いエントリ分を先に `total_bytes` から差し引いて判定する。
-    fn try_insert(&self, path: &Path, content: CachedContent, cfg: &StaticContentCacheConfig) {
+    fn try_insert(&self, key: Box<[u8]>, content: CachedContent, cfg: &StaticContentCacheConfig) {
         // FreeBSD: 本体を共有メモリへ写す（h2c の DATA を sendfile(2) で送れるようにする。`super::shm` 参照）
         #[cfg(target_os = "freebsd")]
         let content = CachedContent {
@@ -233,7 +235,7 @@ impl ContentCache {
         // 挿入で必ず通る経路のため、本番でも同じくハングする（既定オフのため E2E では
         // 顕在化しなかった）。
         let current_entries = self.entries.len();
-        match self.entries.entry(path.to_path_buf()) {
+        match self.entries.entry(key) {
             Entry::Occupied(mut o) => {
                 // B-496: 同じ版（大きさと更新時刻）の本体の入れ直しは、本体と圧縮結果を残して時刻と世代だけ更新する。
                 // open_file_cache が当たらない間（有効期限切れ・ルートで無効）の静的配信は要求ごとに本体を読んで
@@ -259,12 +261,13 @@ impl ContentCache {
                 self.total_bytes.fetch_sub(old_len, Ordering::Relaxed);
                 self.total_bytes.fetch_add(new_len, Ordering::Relaxed);
                 o.insert(content);
+                let key: &[u8] = o.key();
                 // F-169: 本体を上書きした（TTL 失効・mtime 再検証いずれの経路でも
                 // ここを通る）ので、古い内容に対する圧縮結果を必ず道連れにする。
                 // ここを通さず TTL だけに委ねると、`revalidate_mtime = true` の
                 // 構成で「本体は即時反映されるが圧縮結果だけ古いまま」という
                 // 不整合を生む（本改修で最も壊しやすい点）。
-                super::compressed::invalidate(path);
+                super::compressed::invalidate(key);
             }
             Entry::Vacant(v) => {
                 if current_entries >= cfg.max_entries {
@@ -283,7 +286,11 @@ impl ContentCache {
         }
     }
 
-    fn invalidate(&self, path: &Path) {
+    fn invalidate(&self, at: At<'_>) {
+        at.with_key(|key| self.invalidate_key(key));
+    }
+
+    fn invalidate_key(&self, path: &[u8]) {
         if let Some((_, old)) = self.entries.remove(path) {
             self.total_bytes.fetch_sub(old.len, Ordering::Relaxed);
         }
@@ -300,129 +307,67 @@ impl ContentCache {
         super::compressed::clear();
     }
 
-    /// キャッシュヒット判定のみを行う共通ヘルパ（ロードは一切行わない）。
+    /// 閉じたルートの id のエントリを捨てる（B-621。設定のリロード・監視のスレッドだけ。圧縮結果は `compressed` が捨てる）
+    fn sweep(&self, ids: &[u64]) {
+        self.entries.retain(|k, v| {
+            if !super::root::key_has_id(k, ids) {
+                return true;
+            }
+            self.total_bytes.fetch_sub(v.len, Ordering::Relaxed);
+            false
+        });
+    }
+
+    /// キャッシュヒット判定のみを行う（ロードは一切行わない）。
     ///
-    /// `get_or_load_with_mime`（ロード込み版）と `get_cached`（ヒット限定版、F-150）の
-    /// 両方から呼ばれる、ヒット可否判定ロジックの単一の実装箇所。ヒット時はホットパス
-    /// 規則どおり syscall・アロケーション・オフロードを一切行わず `Bytes::clone()`
-    /// （参照カウント増加）のみで返す（`revalidate_mtime` 有効時のみ例外的に stat が入る）。
+    /// ヒット時はホットパス規則どおり syscall・アロケーション・オフロードを一切行わず `Bytes::clone()`
+    /// （参照カウント増加）のみで返す（キーはスタックに組み立てる。`revalidate_mtime` 有効時のみ例外的に、ルートの
+    /// ハンドルの下で開いて更新時刻を読む offload が入る）。
     async fn try_hit(
         &self,
-        path: &Path,
+        at: At<'_>,
         cfg: &StaticContentCacheConfig,
         want: Option<super::FileVersion>,
     ) -> Option<(Bytes, Arc<str>)> {
         if !cfg.enabled {
             return None;
         }
-        let entry = self.entries.get(path)?;
-        // F-272: 監視しているルートが作った後に変わっていたら作り直す（原子変数の読み取り 1 回）
-        if !super::watch::fresh(entry.stamp, cfg.watch_gen) {
-            return None;
-        }
-        // B-349: 応答のヘッダを作ったエントリと違う版の本体は使わない（呼び出し元はその版を読み直す）
-        if want.is_some() && entry.version != want {
-            return None;
-        }
-        let ttl = Duration::from_secs(cfg.valid_duration_secs);
-        if entry.cached_at.elapsed() >= ttl {
-            return None;
-        }
+        let (data, mime, cached_mtime) = at.with_key(|key| {
+            let entry = self.entries.get(key)?;
+            // F-272: 監視しているルートが作った後に変わっていたら作り直す（原子変数の読み取り 1 回）
+            if !super::watch::fresh(entry.stamp, cfg.watch_gen) {
+                return None;
+            }
+            // B-349: 応答のヘッダを作ったエントリと違う版の本体は使わない（呼び出し元はその版を読み直す）
+            if want.is_some() && entry.version != want {
+                return None;
+            }
+            let ttl = Duration::from_secs(cfg.valid_duration_secs);
+            if entry.cached_at.elapsed() >= ttl {
+                return None;
+            }
+            Some((entry.data.clone(), entry.mime_type.clone(), entry.mtime))
+        })?;
         if !cfg.revalidate_mtime {
             // ホットパス: DashMap ルックアップ + TTL 判定 + Bytes::clone() のみ。
             self.hits.incr();
-            return Some((entry.data.clone(), entry.mime_type.clone()));
+            return Some((data, mime));
         }
-        // revalidate_mtime = true: 明示的に選択された trade-off として毎回 stat を実行する
-        // （モジュール doc 参照）。
-        let stat_path = path.to_path_buf();
-        let cached_mtime = entry.mtime;
-        let cached_data = entry.data.clone();
-        let cached_mime = entry.mime_type.clone();
-        drop(entry);
-        // 理由付き allow: offload 専用ワーカースレッド内で実行、イベントループ非ブロック。
-        #[allow(clippy::disallowed_methods)]
+        // revalidate_mtime = true: 明示的に選択された trade-off として毎回、ルートのハンドルの下で開いて更新時刻を読む
+        // （モジュール doc 参照。B-621: パスでは読まない）
+        let (root, rel) = at.owned();
         let current_mtime = crate::runtime::offload::offload(move || {
-            std::fs::metadata(&stat_path)
-                .and_then(|m| m.modified())
+            root.open_file(&rel)
                 .ok()
+                .and_then(|(_, m)| m.modified().ok())
         })
         .await;
-        if current_mtime == cached_mtime {
+        if current_mtime.is_some() && current_mtime == cached_mtime {
             self.hits.incr();
-            return Some((cached_data, cached_mime));
+            return Some((data, mime));
         }
         // mtime 不一致: 陳腐化しているため呼び出し元は再読み込みへフォールスルーする。
         None
-    }
-
-    /// ファイル本体をキャッシュ優先で取得する（インスタンスメソッド版）。
-    ///
-    /// キャッシュヒット時はホットパス規則どおり syscall・アロケーション・オフロードを
-    /// 一切行わず `Bytes::clone()`（参照カウント増加）のみで返す。ミス・無効・
-    /// サイズ超過時は `offload(std::fs::read)` で一度だけ読み込む。
-    ///
-    /// `mime_fallback` は呼び出し元が既に MIME タイプを把握している場合
-    /// （`cache::get_file_info_with_config` 経由等）にそれを渡すことで、キャッシュ
-    /// ミス時にも `mime_guess` の再計算を避けられる。キャッシュヒット時は
-    /// `mime_fallback` は一切呼び出されない。
-    async fn get_or_load_with_mime<F>(
-        &self,
-        path: &Path,
-        cfg: &StaticContentCacheConfig,
-        mime_fallback: F,
-    ) -> Option<(Bytes, Arc<str>)>
-    where
-        F: FnOnce() -> Arc<str>,
-    {
-        if let Some(hit) = self.try_hit(path, cfg, None).await {
-            return Some(hit);
-        }
-
-        self.misses.incr();
-
-        // F-272: 読む前に世代を読む（読み込み中の差し替えを新しい世代で残さない）
-        let stamp = super::watch::stamp(cfg.watch_gen);
-        let load_path = path.to_path_buf();
-        // 理由付き allow: offload 専用ワーカースレッド内で実行、イベントループ非ブロック
-        // （F-146: HTTP/2・HTTP/3 静的配信の既存 offload 読み込みと同じ許容箇所）。
-        #[allow(clippy::disallowed_methods)]
-        let read_result = crate::runtime::offload::offload(move || std::fs::read(&load_path)).await;
-        let raw = read_result.ok()?;
-        let len = raw.len() as u64;
-        let data = Bytes::from(raw);
-        let mime = mime_fallback();
-
-        if cfg.enabled && len <= cfg.max_file_size_bytes {
-            let mtime = if cfg.revalidate_mtime {
-                let stat_path = path.to_path_buf();
-                // 理由付き allow: offload 専用ワーカースレッド内。
-                #[allow(clippy::disallowed_methods)]
-                crate::runtime::offload::offload(move || {
-                    std::fs::metadata(&stat_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                })
-                .await
-            } else {
-                None
-            };
-            self.try_insert(
-                path,
-                CachedContent {
-                    data: data.clone(),
-                    len,
-                    mtime,
-                    mime_type: mime.clone(),
-                    cached_at: Instant::now(),
-                    stamp,
-                    version: None,
-                },
-                cfg,
-            );
-        }
-
-        Some((data, mime))
     }
 
     /// キャッシュヒット時のみ内容を返す（F-150）。ミス時は一切ロードしない
@@ -430,11 +375,11 @@ impl ContentCache {
     /// 設計を前提とする。HTTP/1.1 のユーザー空間 TLS 静的配信向け）。
     async fn get_cached(
         &self,
-        path: &Path,
+        at: At<'_>,
         cfg: &StaticContentCacheConfig,
         version: super::FileVersion,
     ) -> Option<Bytes> {
-        match self.try_hit(path, cfg, Some(version)).await {
+        match self.try_hit(at, cfg, Some(version)).await {
             Some((data, _mime)) => Some(data),
             None => {
                 self.misses.incr();
@@ -445,23 +390,14 @@ impl ContentCache {
 
     /// 既に読み込み済みのバイト列をキャッシュへ登録する（F-150）。
     ///
-    /// 上限判定（`cfg.enabled && len <= cfg.max_file_size_bytes`）は
-    /// `get_or_load_with_mime` のミス時挿入条件と同一にする。`try_insert` は
-    /// `DashMap::entry()` 保持中に `len()` を呼ばないよう構成済み（F-146 で修正済みの
-    /// 自己デッドロックを再導入しない）。
+    /// `try_insert` は `DashMap::entry()` 保持中に `len()` を呼ばないよう構成済み（F-146 で修正済みの
+    /// 自己デッドロックを再導入しない）。`revalidate_mtime` の比較に使う更新時刻は、読んだファイルの版の更新時刻。
     ///
-    /// `revalidate_mtime` が有効な場合、本来は挿入時点の mtime を stat して保持すべきだが、
-    /// このメソッドは「既に fd を開いている呼び出し元」向けの同期的な登録専用 API であり、
-    /// 追加の offload 往復（stat）を新設しない。mtime は `None` のまま保持されるため、
-    /// `revalidate_mtime = true` の構成では次回アクセス時に必ず再検証ミスとなり事実上
-    /// キャッシュが効かなくなるが、内容の正しさには影響しない
-    /// （`revalidate_mtime` は既定 `false` であり、この trade-off が効くのはこの経路を
-    /// 明示的に選んだ場合のみ）。
-    ///
-    /// `stamp` は読む前に読んだ監視の世代（F-272）、`version` は読んだファイルの版（B-349）。
+    /// `stamp` は読む前に読んだ監視の世代（F-272）、`version` は読んだファイルの版（B-349）。退いたハンドル
+    /// （切り替え・リロードの後）で読んだものは入れない（B-621。その id は掃除済み）。
     fn insert_bytes(
         &self,
-        path: &Path,
+        at: At<'_>,
         data: Bytes,
         mime: Arc<str>,
         cfg: &StaticContentCacheConfig,
@@ -469,15 +405,15 @@ impl ContentCache {
         version: super::FileVersion,
     ) {
         let len = data.len() as u64;
-        if !cfg.enabled || len > cfg.max_file_size_bytes {
+        if !cfg.enabled || len > cfg.max_file_size_bytes || !at.root.is_current() {
             return;
         }
         self.try_insert(
-            path,
+            at.key(),
             CachedContent {
                 data,
                 len,
-                mtime: None,
+                mtime: version.modified,
                 mime_type: mime,
                 cached_at: Instant::now(),
                 stamp,
@@ -490,51 +426,16 @@ impl ContentCache {
 
 static CONTENT_CACHE: Lazy<ContentCache> = Lazy::new(ContentCache::new);
 
-/// MIME タイプ推測（キャッシュミス時のデフォルトフォールバック）。
-fn guess_mime(path: &Path) -> Arc<str> {
-    crate::static_response::intern_mime(
-        mime_guess::from_path(path).first_or_octet_stream().as_ref(),
-    )
-}
-
-/// ファイル本体をキャッシュ優先で取得する（グローバルシングルトン、`mime_guess`
-/// フォールバック版）。詳細はモジュール doc および
-/// `ContentCache::get_or_load_with_mime` を参照。
-pub async fn get_or_load(path: &Path, cfg: &StaticContentCacheConfig) -> Option<Bytes> {
-    // フォールバックの MIME 推定用クロージャは `path` を**借用**する（`to_path_buf()` で
-    // 事前に所有権を取ると、キャッシュヒット時にも 1 リクエストあたり PathBuf の
-    // ヒープ確保が発生し「ヒット時はゼロアロケーション」という本キャッシュの前提が
-    // 崩れる）。クロージャはミス時にしか呼ばれない。
-    CONTENT_CACHE
-        .get_or_load_with_mime(path, cfg, || guess_mime(path))
-        .await
-        .map(|(data, _mime)| data)
-}
-
-/// [`get_or_load`] の MIME タイプ再利用版（グローバルシングルトン）。
-pub async fn get_or_load_with_mime<F>(
-    path: &Path,
-    cfg: &StaticContentCacheConfig,
-    mime_fallback: F,
-) -> Option<(Bytes, Arc<str>)>
-where
-    F: FnOnce() -> Arc<str>,
-{
-    CONTENT_CACHE
-        .get_or_load_with_mime(path, cfg, mime_fallback)
-        .await
-}
-
 /// キャッシュヒット時のみ内容を返す（グローバルシングルトン、F-150）。
 /// ミス時は一切ロードしない。詳細は `ContentCache::get_cached` 参照。
 ///
 /// `version` は応答のヘッダを作った open_file_cache のエントリの版（B-349）。違う版の本体はミスにする。
 pub async fn get_cached(
-    path: &Path,
+    at: At<'_>,
     cfg: &StaticContentCacheConfig,
     version: super::FileVersion,
 ) -> Option<Bytes> {
-    CONTENT_CACHE.get_cached(path, cfg, version).await
+    CONTENT_CACHE.get_cached(at, cfg, version).await
 }
 
 /// 既に読み込み済みのバイト列をキャッシュへ登録する（グローバルシングルトン、F-150）。
@@ -543,40 +444,44 @@ pub async fn get_cached(
 /// 監視しているルートの世代は登録の時点で読む（F-272。読む前に読んだ世代を持っている呼び出し元は
 /// `insert_bytes_stamped` を使う）。`version` は `data` を読んだファイルの版（B-349）。
 pub fn insert_bytes(
-    path: &Path,
+    at: At<'_>,
     data: Bytes,
     mime: Arc<str>,
     cfg: &StaticContentCacheConfig,
     version: super::FileVersion,
 ) {
     let stamp = super::watch::stamp(cfg.watch_gen);
-    CONTENT_CACHE.insert_bytes(path, data, mime, cfg, stamp, version);
+    CONTENT_CACHE.insert_bytes(at, data, mime, cfg, stamp, version);
 }
 
 /// [`insert_bytes`] の、読む前に読んだ監視の世代を付ける版（F-272。静的配信の高速経路）。
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn insert_bytes_stamped(
-    path: &Path,
+    at: At<'_>,
     data: Bytes,
     mime: Arc<str>,
     cfg: &StaticContentCacheConfig,
     stamp: Option<super::watch::Stamp>,
     version: super::FileVersion,
 ) {
-    CONTENT_CACHE.insert_bytes(path, data, mime, cfg, stamp, version);
+    CONTENT_CACHE.insert_bytes(at, data, mime, cfg, stamp, version);
 }
 
 /// テスト用: 版を問わずにエントリがあるか
 #[cfg(test)]
-pub(crate) fn is_cached(path: &Path) -> bool {
-    CONTENT_CACHE.entries.contains_key(path)
+pub(crate) fn is_cached(at: At<'_>) -> bool {
+    at.with_key(|k| CONTENT_CACHE.entries.contains_key(k))
 }
 
-/// 指定パスのキャッシュエントリを無効化する（読み込み失敗時等に既存の
+/// 指定の名前のキャッシュエントリを無効化する（読み込み失敗時等に既存の
 /// `cache::invalidate_file_cache` と併せて呼び出す）。
 #[inline]
-pub fn invalidate(path: &Path) {
-    CONTENT_CACHE.invalidate(path);
+pub fn invalidate(at: At<'_>) {
+    CONTENT_CACHE.invalidate(at);
+}
+
+/// 閉じたルートの id のエントリを捨てる（B-621。設定のリロード・監視のスレッドだけ）
+pub(crate) fn sweep_ids(ids: &[u64]) {
+    CONTENT_CACHE.sweep(ids);
 }
 
 /// キャッシュを全クリアする。
@@ -606,6 +511,7 @@ pub fn len() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::StaticRoot;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -637,7 +543,9 @@ mod tests {
     #[serial_test::serial]
     fn reinsert_same_version_keeps_compressed_cache() {
         let cache = ContentCache::new();
-        let path = PathBuf::from("/b496/same-version.js");
+        let dir = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root, "same-version.js");
         let cfg = test_cfg();
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let v1 = crate::cache::FileVersion {
@@ -647,7 +555,7 @@ mod tests {
         };
         let mime: Arc<str> = Arc::from("text/javascript");
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"v1"),
             mime.clone(),
             &cfg,
@@ -657,7 +565,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let compress = |out: &'static [u8]| {
             super::super::compressed::get_or_compress(
-                &path,
+                path,
                 crate::config::AcceptedEncoding::Zstd,
                 3,
                 Default::default(),
@@ -673,7 +581,7 @@ mod tests {
 
         // 同じ版の入れ直し: 圧縮結果に当たる
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"v1"),
             mime.clone(),
             &cfg,
@@ -693,7 +601,7 @@ mod tests {
             id: crate::cache::FileId::for_test(1),
         };
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"v2"),
             mime.clone(),
             &cfg,
@@ -710,7 +618,7 @@ mod tests {
             ..v2
         };
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"v2-other-file"),
             mime.clone(),
             &cfg,
@@ -720,7 +628,7 @@ mod tests {
         assert_eq!(compress(b"c2-other"), Bytes::from_static(b"c2-other"));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         let body = block_on_fresh_thread(|| {
-            futures::executor::block_on(cache.get_cached(&path, &cfg, other_file))
+            futures::executor::block_on(cache.get_cached(path, &cfg, other_file))
         });
         assert_eq!(body, Some(Bytes::from_static(b"v2-other-file")));
 
@@ -731,7 +639,7 @@ mod tests {
             id: crate::cache::FileId::for_test(1),
         };
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"v3"),
             mime.clone(),
             &cfg,
@@ -740,17 +648,16 @@ mod tests {
         );
         assert_eq!(compress(b"c3"), Bytes::from_static(b"c3"));
         assert_eq!(calls.load(Ordering::Relaxed), 4);
-        cache.insert_bytes(&path, Bytes::from_static(b"v3"), mime, &cfg, None, v3);
+        cache.insert_bytes(path, Bytes::from_static(b"v3"), mime, &cfg, None, v3);
         assert_eq!(compress(b"c4"), Bytes::from_static(b"c4"));
         assert_eq!(calls.load(Ordering::Relaxed), 5);
-        super::super::compressed::invalidate(&path);
+        path.with_key(super::super::compressed::invalidate);
     }
 
-    fn write_file(dir: &tempfile::TempDir, name: &str, content: &[u8]) -> PathBuf {
+    fn write_file(dir: &tempfile::TempDir, name: &str, content: &[u8]) {
         let path = dir.path().join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
         f.write_all(content).unwrap();
-        path
     }
 
     // 各テストは（並行実行される cargo test でも競合しないよう）グローバル
@@ -783,12 +690,33 @@ mod tests {
         std::thread::scope(|s| s.spawn(fut_fn).join().expect("test thread panicked"))
     }
 
-    fn get(cache: &ContentCache, path: &Path, cfg: &StaticContentCacheConfig) -> Option<Bytes> {
+    /// 静的配信と同じく、当たらなければルートのハンドルの下で開いて読み、その版として入れる
+    fn get(cache: &ContentCache, at: At<'_>, cfg: &StaticContentCacheConfig) -> Option<Bytes> {
         block_on_fresh_thread(|| {
-            futures::executor::block_on(
-                cache.get_or_load_with_mime(path, cfg, || Arc::from("application/octet-stream")),
-            )
-            .map(|(data, _mime)| data)
+            futures::executor::block_on(async {
+                if let Some((data, _)) = cache.try_hit(at, cfg, None).await {
+                    return Some(data);
+                }
+                cache.misses.incr();
+                let (mut f, meta) = at.root.open_file(at.rel).ok()?;
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).ok()?;
+                let data = Bytes::from(buf);
+                let version = crate::cache::FileVersion {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    id: crate::cache::FileId::of(&meta),
+                };
+                cache.insert_bytes(
+                    at,
+                    data.clone(),
+                    Arc::from("application/octet-stream"),
+                    cfg,
+                    None,
+                    version,
+                );
+                Some(data)
+            })
         })
     }
 
@@ -796,15 +724,17 @@ mod tests {
     fn hit_and_miss() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "a.txt", b"hello world");
+        write_file(&dir, "a.txt", b"hello world");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "a.txt");
         let cfg = test_cfg();
 
-        let first = get(&cache, &path, &cfg);
+        let first = get(&cache, path, &cfg);
         assert_eq!(first.as_deref(), Some(&b"hello world"[..]));
         assert_eq!(cache.misses.get(), 1);
         assert_eq!(cache.hits.get(), 0);
 
-        let second = get(&cache, &path, &cfg);
+        let second = get(&cache, path, &cfg);
         assert_eq!(second.as_deref(), Some(&b"hello world"[..]));
         assert_eq!(cache.misses.get(), 1);
         assert_eq!(cache.hits.get(), 1);
@@ -817,12 +747,14 @@ mod tests {
     fn disabled_never_caches() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "b.txt", b"data");
+        write_file(&dir, "b.txt", b"data");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "b.txt");
         let mut cfg = test_cfg();
         cfg.enabled = false;
 
-        let _ = get(&cache, &path, &cfg);
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.entries.len(), 0, "無効時はキャッシュへ挿入しない");
     }
 
@@ -830,17 +762,19 @@ mod tests {
     fn ttl_expiry_forces_reload() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "c.txt", b"v1");
+        write_file(&dir, "c.txt", b"v1");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "c.txt");
         let mut cfg = test_cfg();
         cfg.valid_duration_secs = 0; // 即座に期限切れ扱い
 
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.misses.get(), 1);
         // 有効期間0秒なので次回アクセスは必ずミス（TTL切れ）扱いになる
         // 理由付き allow: 単体テストのみ（ホットパス外）。TTL 経過を確実にするための待機。
         #[allow(clippy::disallowed_methods)]
         std::thread::sleep(Duration::from_millis(5));
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.misses.get(), 2);
         assert_eq!(cache.hits.get(), 0);
     }
@@ -849,11 +783,13 @@ mod tests {
     fn max_file_size_rejects_large_files() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "big.bin", &[0u8; 4096]);
+        write_file(&dir, "big.bin", &[0u8; 4096]);
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "big.bin");
         let mut cfg = test_cfg();
         cfg.max_file_size_bytes = 1024; // ファイルより小さい上限
 
-        let data = get(&cache, &path, &cfg);
+        let data = get(&cache, path, &cfg);
         assert_eq!(
             data.map(|d| d.len()),
             Some(4096),
@@ -866,7 +802,7 @@ mod tests {
         );
 
         // 2回目も常にミス（キャッシュされていないため）
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.misses.get(), 2);
     }
 
@@ -874,14 +810,17 @@ mod tests {
     fn max_total_bytes_admission_control() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path_a = write_file(&dir, "x.bin", &[1u8; 100]);
-        let path_b = write_file(&dir, "y.bin", &[2u8; 100]);
+        write_file(&dir, "x.bin", &[1u8; 100]);
+        write_file(&dir, "y.bin", &[2u8; 100]);
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path_a = At::new(&root_path, "x.bin");
+        let path_b = At::new(&root_path, "y.bin");
         let mut cfg = test_cfg();
         cfg.max_total_bytes = 150; // 両方は入らない
 
-        let _ = get(&cache, &path_a, &cfg);
+        let _ = get(&cache, path_a, &cfg);
         assert_eq!(cache.entries.len(), 1);
-        let _ = get(&cache, &path_b, &cfg);
+        let _ = get(&cache, path_b, &cfg);
         // 合計上限を超えるため2件目は挿入されない
         assert_eq!(
             cache.entries.len(),
@@ -894,18 +833,20 @@ mod tests {
     fn invalidate_removes_entry_and_frees_budget() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "d.txt", b"payload");
+        write_file(&dir, "d.txt", b"payload");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "d.txt");
         let cfg = test_cfg();
 
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.entries.len(), 1);
 
-        cache.invalidate(&path);
+        cache.invalidate(path);
         assert_eq!(cache.entries.len(), 0);
         assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
 
         let initial_misses = cache.misses.get();
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
         assert_eq!(cache.misses.get(), initial_misses + 1);
     }
 
@@ -923,16 +864,18 @@ mod tests {
     fn invalidate_also_drops_compressed_cache_variants() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "f169_invalidate.txt", b"payload");
+        write_file(&dir, "f169_invalidate.txt", b"payload");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "f169_invalidate.txt");
         let cfg = test_cfg();
 
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
 
         // 圧縮結果キャッシュへ登録する（実運用ではプロキシ/HTTP3 層が
         // `cache::compressed::get_or_compress` 経由で行う）。
         let calls = AtomicUsize::new(0);
         let first = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -948,7 +891,7 @@ mod tests {
 
         // ヒット確認（再圧縮されない）。
         let hit = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -964,12 +907,12 @@ mod tests {
 
         // 本体キャッシュを明示的に無効化する（例: 読み込み失敗時の 404 フォール
         // バックが呼ぶ `cache::invalidate_content_cache` と同じ経路）。
-        cache.invalidate(&path);
+        cache.invalidate(path);
 
         // 圧縮結果キャッシュも道連れに破棄されているはずなので、再度呼ぶと
         // 圧縮クロージャが再実行される。
         let second = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -999,18 +942,20 @@ mod tests {
     fn mtime_revalidation_reload_also_invalidates_compressed_cache() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "f169_mtime.txt", b"v1");
+        write_file(&dir, "f169_mtime.txt", b"v1");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "f169_mtime.txt");
         let mut cfg = test_cfg();
         cfg.revalidate_mtime = true;
         // TTL 自体は長いままにしておく（TTL 失効ではなく mtime 変化のみで
         // 本体が入れ替わることを確認するため）。
         cfg.valid_duration_secs = 60;
 
-        let _ = get(&cache, &path, &cfg);
+        let _ = get(&cache, path, &cfg);
 
         let calls = AtomicUsize::new(0);
         let first = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -1024,7 +969,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         // TTL がまだ残っている間はヒットする（再圧縮されない）ことも確認。
         let hit_before = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -1044,18 +989,18 @@ mod tests {
         #[allow(clippy::disallowed_methods)]
         std::thread::sleep(Duration::from_millis(1100));
         {
-            let mut f = std::fs::File::create(&path).unwrap();
+            let mut f = std::fs::File::create(dir.path().join("f169_mtime.txt")).unwrap();
             f.write_all(b"v2").unwrap();
         }
 
         // revalidate_mtime = true なので、TTL が残っていても mtime 不一致で
         // リロードされる。
-        let reloaded = get(&cache, &path, &cfg);
+        let reloaded = get(&cache, path, &cfg);
         assert_eq!(reloaded.as_deref(), Some(&b"v2"[..]));
 
         // 圧縮結果キャッシュも道連れに破棄されているはず。
         let second = super::super::compressed::get_or_compress(
-            &path,
+            path,
             crate::config::AcceptedEncoding::Zstd,
             3,
             Default::default(),
@@ -1082,11 +1027,13 @@ mod tests {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
         // 実在するファイルを用意するが、一度もロード/挿入していない。
-        let path = write_file(&dir, "uncached.txt", b"exists but not cached");
+        write_file(&dir, "uncached.txt", b"exists but not cached");
+        let root_path = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root_path, "uncached.txt");
         let cfg = test_cfg();
 
         let result = block_on_fresh_thread(|| {
-            futures::executor::block_on(cache.get_cached(&path, &cfg, test_version(21)))
+            futures::executor::block_on(cache.get_cached(path, &cfg, test_version(21)))
         });
         assert_eq!(result, None, "未登録なら実ファイルが存在してもミスになる");
         assert_eq!(
@@ -1103,16 +1050,17 @@ mod tests {
         let dir = tempdir().unwrap();
         // insert_bytes はパスをキーとしてのみ使うため、実ファイルの有無は問わない
         // （呼び出し元が既に読み込み済みのバイト列を渡す設計のため）。
-        let path = dir.path().join("in_memory_only.bin");
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root, "in_memory_only.bin");
         let cfg = test_cfg();
         let payload = Bytes::from_static(b"round trip payload");
         let mime: Arc<str> = Arc::from("text/plain");
 
         let version = test_version(payload.len() as u64);
-        cache.insert_bytes(&path, payload.clone(), mime.clone(), &cfg, None, version);
+        cache.insert_bytes(path, payload.clone(), mime.clone(), &cfg, None, version);
 
         let hit = block_on_fresh_thread(|| {
-            futures::executor::block_on(cache.get_cached(&path, &cfg, version))
+            futures::executor::block_on(cache.get_cached(path, &cfg, version))
         });
         assert_eq!(
             hit,
@@ -1133,7 +1081,7 @@ mod tests {
             },
         ] {
             let miss = block_on_fresh_thread(|| {
-                futures::executor::block_on(cache.get_cached(&path, &cfg, other))
+                futures::executor::block_on(cache.get_cached(path, &cfg, other))
             });
             assert_eq!(miss, None, "{other:?}");
         }
@@ -1144,12 +1092,13 @@ mod tests {
     fn insert_bytes_rejects_oversized_payload() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = dir.path().join("too_big.bin");
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root, "too_big.bin");
         let mut cfg = test_cfg();
         cfg.max_file_size_bytes = 4; // payload より小さい上限
 
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"too large"),
             Arc::from("text/plain"),
             &cfg,
@@ -1159,7 +1108,7 @@ mod tests {
 
         assert_eq!(cache.entries.len(), 0, "上限を超えるバイト列は挿入されない");
         let hit = block_on_fresh_thread(|| {
-            futures::executor::block_on(cache.get_cached(&path, &cfg, test_version(9)))
+            futures::executor::block_on(cache.get_cached(path, &cfg, test_version(9)))
         });
         assert_eq!(hit, None);
     }
@@ -1169,12 +1118,13 @@ mod tests {
     fn insert_bytes_noop_when_disabled() {
         let cache = ContentCache::new();
         let dir = tempdir().unwrap();
-        let path = dir.path().join("disabled.bin");
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let path = At::new(&root, "disabled.bin");
         let mut cfg = test_cfg();
         cfg.enabled = false;
 
         cache.insert_bytes(
-            &path,
+            path,
             Bytes::from_static(b"data"),
             Arc::from("text/plain"),
             &cfg,
@@ -1185,7 +1135,7 @@ mod tests {
         assert_eq!(cache.entries.len(), 0, "無効時は insert_bytes も何もしない");
     }
 
-    /// グローバルシングルトン経由の公開 API（`get_or_load`/`invalidate`/`clear`）が
+    /// グローバルシングルトン経由の公開 API（`insert_bytes`/`get_cached`/`invalidate`/`clear`）が
     /// 正しく配線されていることの smoke test。
     // グローバル `CONTENT_CACHE`/`COMPRESSED_CACHE` を直接 `clear()` するため、
     // 並列実行では他テストのキャッシュ状態を消してしまう（逆に他テスト側からも
@@ -1195,15 +1145,37 @@ mod tests {
     fn public_api_smoke_test() {
         clear();
         let dir = tempdir().unwrap();
-        let path = write_file(&dir, "smoke.txt", b"ok");
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let at = At::new(&root, "smoke.txt");
         let cfg = test_cfg();
-
-        // 同上（`block_on_fresh_thread` の doc 参照）。
-        let data = block_on_fresh_thread(|| futures::executor::block_on(get_or_load(&path, &cfg)));
+        let version = test_version(2);
+        insert_bytes(
+            at,
+            Bytes::from_static(b"ok"),
+            Arc::from("text/plain"),
+            &cfg,
+            version,
+        );
+        let data =
+            block_on_fresh_thread(|| futures::executor::block_on(get_cached(at, &cfg, version)));
         assert_eq!(data.as_deref(), Some(&b"ok"[..]));
+        assert!(is_cached(at));
         assert!(len() >= 1);
 
-        invalidate(&path);
+        // B-621: 閉じたルートの id の掃除はそのルートのエントリだけを捨てる
+        let other = StaticRoot::open_dir_for_test(dir.path());
+        insert_bytes(
+            At::new(&other, "smoke.txt"),
+            Bytes::from_static(b"ok"),
+            Arc::from("text/plain"),
+            &cfg,
+            version,
+        );
+        sweep_ids(&[root.id()]);
+        assert!(!is_cached(at));
+        assert!(is_cached(At::new(&other, "smoke.txt")));
+
+        invalidate(At::new(&other, "smoke.txt"));
         clear();
         assert_eq!(len(), 0);
     }
