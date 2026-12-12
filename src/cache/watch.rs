@@ -121,6 +121,16 @@ struct RootEntry {
     active: bool,
     /// このパスのルートのスロット（設定ごと。リロードの間は前の設定のものも残る。落ちたものは捨てる。B-621）
     slots: Vec<Weak<RootSlot>>,
+    /// 監視が中身に付いているディレクトリの装置と inode（ディレクトリのルートだけ。付けたときにパスをたどった先）。
+    /// リロードがこれと別のディレクトリのハンドルを持ったら付け直す（N6）
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos"
+    ))]
+    tree: Option<(u64, u64)>,
 }
 
 /// ルートのスロットを今のパスで開き直した結果（B-546・B-621）
@@ -338,6 +348,14 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
                 gen,
                 active: false,
                 slots: Vec::new(),
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "macos"
+                ))]
+                tree: None,
             });
             st.roots.len() - 1
         }
@@ -348,7 +366,22 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
         entry.slots.push(Arc::downgrade(slot));
     }
     if entry.active {
-        return Some(entry.gen);
+        // N6: リロードのスロットのハンドルが、監視が中身に付いているのと別のディレクトリを指す（監視が追わなかった付け
+        // 替え: 途中の段のディレクトリの差し替え、Linux 以外の途中の段のリンク）。監視を今のディレクトリへ付け直す
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "macos"
+        ))]
+        if tree_moved(entry, slot) {
+            platform_reattach(&mut st, idx);
+            if !st.roots[idx].active {
+                return None;
+            }
+        }
+        return Some(st.roots[idx].gen);
     }
     match platform_watch(&mut st, idx) {
         Ok(()) => {
@@ -366,6 +399,69 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
             None
         }
     }
+}
+
+/// N6: スロット（ディレクトリのルート）のハンドルが、監視が中身に付いているディレクトリと別のものを指すか。開いていない
+/// スロット・付いているディレクトリが分からないときは `false`（開いたときに監視の付け替えの追跡・次のリロードが確かめる）
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos"
+))]
+fn tree_moved(entry: &RootEntry, slot: &RootSlot) -> bool {
+    if slot.kind() != super::root::RootKind::Dir {
+        return false;
+    }
+    match (entry.tree, slot.latest()) {
+        (Some(tree), Some(handle)) => tree != handle.dir_ident(),
+        _ => false,
+    }
+}
+
+/// 監視を付けたディレクトリの装置と inode（パスをたどった先がディレクトリのときだけ。N6）
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos"
+))]
+// 理由付き allow: 設定の読み込み・監視のスレッドでだけ呼ぶ（データプレーンの外）。
+#[allow(clippy::disallowed_methods)]
+fn tree_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// N6: 監視を今のパスの中身へ付け直して世代を増やす（設定のリロード）
+#[cfg(target_os = "linux")]
+fn platform_reattach(st: &mut State, idx: usize) {
+    linux::reattach(st, idx);
+}
+
+/// N6: 監視を今のパスの中身へ付け直して世代を増やす（設定のリロード）。付けられなければ有効期限だけの動きに戻す（次の
+/// ロードでやり直す）
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos"
+))]
+fn platform_reattach(st: &mut State, idx: usize) {
+    if let Err(e) = kq::watch_root(st, idx) {
+        st.roots[idx].active = false;
+        ftlog::warn!(
+            "Static file watch for {} is unavailable ({}); cached files follow disk changes only after valid_duration_secs",
+            st.roots[idx].path.display(),
+            e
+        );
+    }
+    st.roots[idx].gen.bump();
 }
 
 /// 監視の途中（新しいディレクトリ・ファイル・ルートの付け直し）で付けられなかったことを知らせる
@@ -734,6 +830,8 @@ mod linux {
         let res = attach(ino, &path, idx);
         if res.is_err() {
             ino.remove_root(idx);
+        } else {
+            st.roots[idx].tree = super::tree_of(&path);
         }
         res
     }
@@ -1153,7 +1251,7 @@ mod linux {
     }
 
     /// ルート `root` の配下の監視を外して、今のパスで付け直す（付け直す間の変更を取りこぼさないよう世代を増やす）
-    fn reattach(st: &mut State, root: usize) {
+    pub(super) fn reattach(st: &mut State, root: usize) {
         let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
             return;
         };
@@ -1166,7 +1264,8 @@ mod linux {
         if let Err(e) = attach(ino, &path, root) {
             warn_partial(st, root, &e);
         }
-        if let Some(r) = st.roots.get(root) {
+        if let Some(r) = st.roots.get_mut(root) {
+            r.tree = super::tree_of(&path);
             r.gen.bump();
         }
     }
@@ -1613,6 +1712,21 @@ mod kq {
         }
     }
 
+    impl Kq {
+        /// ルート `root` の中身がディレクトリなら、その装置と inode（N6）
+        fn content_dir(&self, root: usize) -> Option<FileId> {
+            let i = self.tops.get(&root)?.content?;
+            match self.nodes.get(i)?.as_ref()? {
+                Node {
+                    id,
+                    kind: Kind::Dir { .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            }
+        }
+    }
+
     fn ensure_kq(st: &mut State) -> io::Result<&mut Kq> {
         if st.kq.is_none() {
             let kq = Kq::new()?;
@@ -1644,6 +1758,7 @@ mod kq {
             kq.remove_root(idx);
             return res;
         }
+        let tree = kq.content_dir(idx);
         // ルートそのものの差し替えを捉える（親を監視できなくても配下の監視は効くので失敗は無視する）
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -1669,6 +1784,7 @@ mod kq {
                 }
             }
         }
+        st.roots[idx].tree = tree;
         Ok(())
     }
 
@@ -1767,7 +1883,9 @@ mod kq {
             Some(_) => kq.attach_content(root, &path, Some((pfd, &c))),
             None => Ok(()),
         };
-        if let Some(r) = st.roots.get(root) {
+        let tree = kq.content_dir(root);
+        if let Some(r) = st.roots.get_mut(root) {
+            r.tree = tree;
             r.gen.bump();
         }
         if let Err(e) = res {
@@ -2152,12 +2270,28 @@ mod tests {
                     gen: a,
                     active: true,
                     slots: Vec::new(),
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "macos"
+                    ))]
+                    tree: None,
                 },
                 RootEntry {
                     path: PathBuf::from("/b"),
                     gen: b,
                     active: true,
                     slots: Vec::new(),
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "macos"
+                    ))]
+                    tree: None,
                 },
             ],
             #[cfg(target_os = "linux")]
@@ -2208,6 +2342,7 @@ mod tests {
                 gen: a,
                 active: true,
                 slots: Vec::new(),
+                tree: None,
             }],
             inotify: None,
             held_threads: Vec::new(),

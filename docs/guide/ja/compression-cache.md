@@ -393,6 +393,10 @@ watch = true                    # 2 つのキャッシュは同じ設定にす�
   - FreeBSD の capability mode: 監視は付け替えを捉えてエントリを作り直させますが、起動時に開いたディレクトリの下しか開けないので、
     再起動まで古いディレクトリから応えます（[ルーティング](routing.md#path-のシンボリックリンク)）。
   - `watch` が無ければ、付け替えはリロードで反映されます（[ルーティング](routing.md#path-のシンボリックリンク)）。
+  - 監視が捉えない変更（`path` の上の段のディレクトリを名前の変更で差し替える、Linux 以外での上の段のリンクの付け替え）は
+    リロードで反映され、リロードは監視をそのとき開いたディレクトリへ付け直すので、その後のディレクトリの中の変更も追従します。
+    Windows では `path` の最後の段が差し替わるまで監視は前のディレクトリに付いたままなので、新しいディレクトリの中の変更は
+    `valid_duration_secs` の後に反映されます。
 - **戻り先**: `valid_duration_secs` は引き続き効きます。監視を付けられないときは警告を出し、そのルートは
   `valid_duration_secs` の後に追従します。当たる上限は、Linux の inotify の `fs.inotify.max_user_watches`
   （と `fs.inotify.max_user_instances`）、kqueue の OS では監視の fd の予算（ソフトの `RLIMIT_NOFILE` の 4 分の 1 で、

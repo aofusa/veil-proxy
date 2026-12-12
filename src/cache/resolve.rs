@@ -248,6 +248,22 @@ mod unix {
             self.ident == other.ident
         }
 
+        /// 装置と inode の番号（監視が付いているディレクトリと比べる。N6）
+        #[cfg(all(
+            feature = "cache",
+            any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "macos"
+            )
+        ))]
+        #[inline]
+        pub(crate) fn ident(&self) -> (u64, u64) {
+            self.ident
+        }
+
         /// 開いたときに正規化したパス
         #[inline]
         pub(crate) fn canonical(&self) -> &Path {
