@@ -38,9 +38,11 @@ mod config;
 mod entry;
 mod key;
 mod policy;
-// F-153: 静的配信のパス解決（canonicalize を使わないカーネル封じ込め）。
+// F-153・B-621: 静的配信のルートのハンドルの下だけを開く（canonicalize を使わないカーネル封じ込め）。
 // `cache` feature の有無どちらでも静的配信自体は成立させる必要があるため常時コンパイル。
 pub mod resolve;
+// B-621: 静的配信のルートのハンドル（変わらない）・スロット（最新のハンドルと版）・束縛（ワーカーの表の値）
+pub mod root;
 // F-169: 静的配信の圧縮結果キャッシュ。`cache` feature の有無で内部実装が切り替わる
 // （無効時は毎回圧縮のスタブ）ため、モジュール自体は常時コンパイルする
 // （content_cache 等と違い `StaticContentCacheConfig` の型名を cfg 分岐なしで
@@ -85,138 +87,17 @@ pub use entry::{CacheEntry, CacheStorage};
 pub use key::{init_key_seed, CacheKey};
 pub use policy::{CacheControl, CachePolicy, VaryResult};
 
-/// ディレクトリルート File バックエンドの封じ込め検査（F-145）。
-///
-/// 従来は毎リクエスト `get_file_info_with_config(base_path, ...)` をもう一度呼び、
-/// その `canonical_path` と比較していた（`open_file_cache` 無効時は
-/// `canonicalize`/`metadata` の再実行＝ `__realpathat`/`fstatat`/offload スレッド
-/// 往復が 1 リクエストあたり追加で発生していた）。base_path はロード中の設定に対して
-/// 不変なので、`canonical_base`（config ロード時に一度だけ解決した canonical 形、
-/// `config::load_backend` 参照）を使い回すことでこの往復を排除する。
-///
-/// - `canonical_base` が `Some`: 事前解決済みの canonical パスと比較する
-///   （挙動は解決前と同一）。
-/// - `canonical_base` が `None`（load 時の解決失敗。ディレクトリ未作成等）:
-///   生の `base_path` と比較する。`full_path` は常に `base_path` を起点に
-///   join して構築されるため、この比較は恒真（許可）になる。従来もこの場合は
-///   base 情報取得自体が失敗して封じ込め検査をスキップ（実質許可）していたため、
-///   結果として同じ「許可」に帰着する（起動後にディレクトリが作成される運用でも
-///   動作し続ける）。
-///
-/// FreeBSD では、登録済み静的ルートの dirfd 相対 `openat`/`fstatat`（F-123、
-/// `O_RESOLVE_BENEATH`）で開けた場合の `file_info.canonical_path` は生パス
-/// （`base_path` の join そのもの）になり、canonical 形の `canonical_base` とは
-/// 一致しないことがある（`base_path` がシンボリックリンクを含む場合）。そのため
-/// **生の `base_path` 配下であることも許可条件に加える**。dirfd 経路の生パスは
-/// カーネルが封じ込めを保証済みで、従来経路（`canonicalize()`）の canonical パスは
-/// シンボリックリンクを解決済みなので生の `base_path`（シンボリックリンクなら
-/// canonical パスの接頭辞になり得ない）に一致するのはルート内に限られる。
-///
-/// 以前は `static_serving_active()` の間この比較を丸ごと省略して常に許可していたが、
-/// それでは dirfd 経路を外れて従来経路へ落ちたパス（登録済みルート外・
-/// `ENOTCAPABLE` の再判定。B-89）の封じ込めが効かない（BSD 実機の単体テストで検出）。
-/// `cache` feature の有無に依存しないため feature ゲート外（このファイル）に置く。
-///
-/// B-160: Linux の openat2（F-153）で開けた場合も同じく生パスになる。`base_path` が相対パス
-/// （`path = "examples/www/"`）だと canonical 形（絶対パス）とは決して一致せず、HTTP/1.1 の静的配信が
-/// 全件 403 になっていた。生の `base_path` 配下の許可を FreeBSD だけでなく全 OS に広げる（上と同じ理由で安全）。
-/// 先に canonical 形と比べ、外れたときだけ生パスと比べる（通常は 1 回の比較で済む）。
-#[inline]
-pub fn sendfile_base_contains(
-    file_canonical_path: &std::path::Path,
-    canonical_base: Option<&std::path::Path>,
-    base_path: &std::path::Path,
-) -> bool {
-    let base = canonical_base.unwrap_or(base_path);
-    path_has_prefix(file_canonical_path, base) || path_has_prefix(file_canonical_path, base_path)
-}
-
-/// `Path::starts_with` と同じ判定を、まずバイト列の前方一致（要素境界つき）で行う。
-///
-/// `Path::starts_with` は両方のパスを要素ごとに走査するため、毎リクエスト呼ぶと
-/// 目立つ（FreeBSD のプロファイルで `Components::next` / `Path::starts_with` が上位）。
-/// 静的配信のパスは常に base_path の join で組み立てられるので、ほぼ全件が
-/// バイト列の一致で決着する。一致しない場合（`./` や重複区切りを含む等）だけ
-/// 従来の要素比較で判定し、結果は `Path::starts_with` と変わらない。
-#[inline]
-fn path_has_prefix(path: &std::path::Path, base: &std::path::Path) -> bool {
-    let p = path.as_os_str().as_encoded_bytes();
-    let b = base.as_os_str().as_encoded_bytes();
-    let b_trim = match b.last() {
-        Some(&last) if b.len() > 1 && std::path::is_separator(last as char) => &b[..b.len() - 1],
-        _ => b,
-    };
-    if p.len() >= b_trim.len()
-        && &p[..b_trim.len()] == b_trim
-        && (p.len() == b_trim.len()
-            || std::path::is_separator(p[b_trim.len()] as char)
-            || b_trim
-                .last()
-                .is_some_and(|&c| std::path::is_separator(c as char)))
-    {
-        return true;
-    }
-    path.starts_with(base)
-}
-
-#[cfg(test)]
-mod path_prefix_tests {
-    use super::path_has_prefix;
-    use std::path::Path;
-
-    /// バイト列の高速判定が `Path::starts_with` と常に同じ結論になること。
-    #[test]
-    fn matches_path_starts_with() {
-        let cases = [
-            ("/var/www/a.html", "/var/www"),
-            ("/var/www/a.html", "/var/www/"),
-            ("/var/www", "/var/www"),
-            ("/var/wwwx/a", "/var/www"),
-            ("/var/www/../etc/passwd", "/var/www"),
-            ("/var//www/a", "/var/www"),
-            ("./www/a", "www"),
-            ("/a", "/"),
-            ("/", "/"),
-            ("/other", "/var/www"),
-        ];
-        for (p, b) in cases {
-            assert_eq!(
-                path_has_prefix(Path::new(p), Path::new(b)),
-                Path::new(p).starts_with(Path::new(b)),
-                "{p} vs {b}"
-            );
-        }
-    }
-}
-
-/// ディレクトリルート File バックエンドの per-route 封じ込めパラメータ（F-154）。
-///
-/// `cache` feature の有無に関わらず同じ型を使う（`get_static_file_with_content` の
-/// シグネチャを両 cfg で揃えるため、feature ゲート外のこのファイルに置く）。
-///
-/// - `root`: そのリクエストを処理しているルートの `base_path`。高速経路
-///   （`resolve::open_beneath_in_root`/Linux）はこの `root` の dirfd に対して直接
-///   `openat2(RESOLVE_BENEATH)` するため、**それ自体が per-route の封じ込め**になり、
-///   `readlink` による事後検査が不要になる（B-65 が追加していた 1 回/リクエストの
-///   `readlink` を削除できる＝本チケットの目的）。
-/// - `canonical_base`: フォールバック経路（`canonicalize()` + `sendfile_base_contains`）
-///   でのみ使う、config ロード時に解決済みの `root` の canonical 形。
-#[derive(Clone, Copy)]
-pub struct RouteContainment<'a> {
-    pub root: &'a std::path::Path,
-    pub canonical_base: Option<&'a std::path::Path>,
-}
+pub use root::{At, RootBinding, RootKind, RootRef, RootSlot, StaticRoot};
 
 // cache feature 有効時のみ公開
 #[cfg(feature = "cache")]
 pub use content_cache::{
     clear as clear_content_cache, configure_global_static_content_cache,
     effective_static_content_cache_config, get_cached as get_cached_content_cache,
-    get_or_load as get_or_load_content_cache,
-    get_or_load_with_mime as get_or_load_content_cache_with_mime, hits as content_cache_hits,
-    insert_bytes as insert_content_cache_bytes, invalidate as invalidate_content_cache,
-    len as content_cache_len, misses as content_cache_misses, static_file_cache_watch_enabled,
-    StaticContentCacheConfig, StaticContentCacheRouteConfig,
+    hits as content_cache_hits, insert_bytes as insert_content_cache_bytes,
+    invalidate as invalidate_content_cache, len as content_cache_len,
+    misses as content_cache_misses, static_file_cache_watch_enabled, StaticContentCacheConfig,
+    StaticContentCacheRouteConfig,
 };
 #[cfg(feature = "cache")]
 pub use disk::DiskCache;
@@ -224,7 +105,7 @@ pub use disk::DiskCache;
 pub(crate) use file_cache::global_max_entries as open_file_cache_global_max_entries;
 #[cfg(feature = "cache")]
 pub use file_cache::{
-    configure_global_open_file_cache, get_file_cache, get_file_info, get_file_info_with_config,
+    configure_global_open_file_cache, get_file_cache, get_file_info_with_config,
     invalidate_file_cache, open_file_cache_watch_enabled, CachedFileInfo, OpenFileCache,
     OpenFileCacheConfig,
 };
@@ -440,34 +321,61 @@ impl ReadStamp {
 #[cfg(not(feature = "cache"))]
 #[derive(Clone, Debug)]
 pub struct CachedFileInfo {
-    pub canonical_path: std::sync::Arc<std::path::Path>,
     pub file_size: u64,
     pub mime_type: std::sync::Arc<str>,
     pub last_modified: Option<std::time::SystemTime>,
     pub validators: std::sync::Arc<crate::static_response::Validators>,
     pub is_file: bool,
+    file_id: FileId,
+    /// 開いた fd（通常ファイルのみ。HTTP/1.1 はこの fd で送る。B-621: 名前で開き直さない）
+    shared_file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 #[cfg(not(feature = "cache"))]
 impl CachedFileInfo {
+    /// 開いたファイルの属性から（MIME は要求の名前 `rel` から決める。B-621）
+    fn from_attrs(
+        rel: &str,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        is_file: bool,
+        file_id: FileId,
+        file: Option<std::fs::File>,
+    ) -> Self {
+        let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
+            mime_guess::from_path(rel).first_or_octet_stream().as_ref(),
+        );
+        Self {
+            file_size: len,
+            validators: crate::static_response::Validators::shared_for_file(
+                len, modified, &mime_type,
+            ),
+            mime_type,
+            last_modified: modified,
+            is_file,
+            file_id,
+            shared_file: file.filter(|_| is_file).map(std::sync::Arc::new),
+        }
+    }
+
     pub fn last_modified_rfc7231(&self) -> Option<String> {
         None
     }
 
-    /// このエントリの版（`cache` 無効時は fd を持たないので、どのファイルかは比べない）
+    /// このエントリの版
     #[inline]
     pub fn version(&self) -> FileVersion {
         FileVersion {
             len: self.file_size,
             modified: self.last_modified,
-            id: FileId::default(),
+            id: self.file_id,
         }
     }
 
-    /// `cache` 無効時は fd を保持しない（配信時に開く）。
+    /// 開いた fd（通常ファイルのみ）
     #[inline]
     pub fn shared_file(&self) -> Option<&std::sync::Arc<std::fs::File>> {
-        None
+        self.shared_file.as_ref()
     }
     pub fn is_valid(&self, _max_age: std::time::Duration) -> bool {
         false
@@ -492,148 +400,41 @@ pub fn get_file_cache() -> Option<std::sync::Arc<()>> {
 
 /// ファイル情報取得（`cache` feature 無効時）
 ///
-/// キャッシュは持たないが、静的ファイル配信（SendFile）はどの feature 構成でも成立させる
-/// 必要があるため、ここで **キャッシュせず** に実ファイルの解決（canonicalize + metadata +
-/// MIME 推測）を行う。以前はスタブが `None` を返しており、`cache` を含まない構成
-/// （例: default features）では全ての静的ファイルが 404 になっていた（回帰バグ）。
-///
-/// `canonicalize` / `metadata` は同期 syscall で io_uring 非対応のため、`runtime::offload`
-/// の専用ワーカースレッドへ退避し、イベントループをブロックしない（`cache` 有効時の
+/// キャッシュは持たないが、静的ファイル配信（SendFile）はどの feature 構成でも成立させる必要があるため、ここで
+/// **キャッシュせず** にルートのハンドルの下の名前を開く（開いた fd を配信に使う）。経路と属性がカーネルのキャッシュに
+/// あれば（Linux）ワーカーの上で、無ければ `runtime::offload` の専用ワーカースレッドで開く（`cache` 有効時の
 /// `fetch_file_info` と同じ設計）。
 #[cfg(not(feature = "cache"))]
-async fn fetch_file_info_uncached(path: &std::path::Path) -> Option<CachedFileInfo> {
-    // F-304: 経路と属性がカーネルのキャッシュにあれば offload を通らない（`file_cache.rs::fetch_file_info` と同じ）
-    #[cfg(target_os = "linux")]
-    if let Some(res) = crate::cache::resolve::open_cached_for_request(path) {
-        let (_file, st) = res.ok()?;
-        let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
-            mime_guess::from_path(path).first_or_octet_stream().as_ref(),
-        );
-        return Some(CachedFileInfo {
-            canonical_path: path.into(),
-            file_size: st.len,
-            validators: crate::static_response::Validators::shared_for_file(
-                st.len,
-                st.modified,
-                &mime_type,
-            ),
-            mime_type,
-            last_modified: st.modified,
-            is_file: st.is_file,
-        });
-    }
-    let path = path.to_path_buf();
-    crate::runtime::offload::offload(move || {
-        // F-153: カーネル封じ込め（openat2、Linux 専用）による解決を優先する。
-        // `canonical_path` の互換性・フォールバック方針は `file_cache.rs::fetch_file_info`
-        // のコメント参照（`cache` feature 有無に関わらず同じ設計）。
-        if let Some(res) = crate::cache::resolve::open_beneath_for_request(&path) {
-            return match res {
-                Ok((_file, meta)) => {
-                    let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
-                        mime_guess::from_path(&path)
-                            .first_or_octet_stream()
-                            .as_ref(),
-                    );
-                    Some(CachedFileInfo {
-                        canonical_path: path.into(),
-                        file_size: meta.len(),
-                        validators: crate::static_response::Validators::shared_for_file(
-                            meta.len(),
-                            meta.modified().ok(),
-                            &mime_type,
-                        ),
-                        mime_type,
-                        last_modified: meta.modified().ok(),
-                        is_file: meta.is_file(),
-                    })
-                }
-                Err(_) => None,
-            };
-        }
-        // F-123: FreeBSD capability mode 下では canonicalize（絶対パス realpath）が
-        // 禁止されるため、登録済みルート dirfd 相対の fstatat で代替する（O_RESOLVE_BENEATH
-        // が封じ込めを担保。canonical_path は原パスのまま = 配信 open も同経路で相対化）。
-        #[cfg(target_os = "freebsd")]
-        if let Some(res) = crate::security::capsicum::stat_static(&path) {
-            let st = res.ok()?;
-            let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
-                mime_guess::from_path(&path)
-                    .first_or_octet_stream()
-                    .as_ref(),
-            );
-            return Some(CachedFileInfo {
-                canonical_path: path.into(),
-                file_size: st.len,
-                validators: crate::static_response::Validators::shared_for_file(
-                    st.len, st.mtime, &mime_type,
-                ),
-                mime_type,
-                last_modified: st.mtime,
-                is_file: st.is_file,
-            });
-        }
-        let canonical = path.canonicalize().ok()?;
-        // 理由付き allow: offload の専用ワーカースレッド内であり、イベントループを
-        // ブロックしない（docs/dev/workflow-and-testing.md「コーディング規約」がホットパス外の正当な同期 FS 利用として許可）。
-        #[allow(clippy::disallowed_methods)]
-        let metadata = std::fs::metadata(&canonical).ok()?;
-        let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
-            mime_guess::from_path(&canonical)
-                .first_or_octet_stream()
-                .as_ref(),
-        );
-        Some(CachedFileInfo {
-            canonical_path: canonical.into(),
-            file_size: metadata.len(),
-            validators: crate::static_response::Validators::shared_for_file(
-                metadata.len(),
-                metadata.modified().ok(),
-                &mime_type,
-            ),
-            mime_type,
-            last_modified: metadata.modified().ok(),
-            is_file: metadata.is_file(),
-        })
-    })
-    .await
-}
-
-#[cfg(not(feature = "cache"))]
 pub async fn get_file_info_with_config(
-    path: &std::path::Path,
+    at: At<'_>,
     _config: Option<&OpenFileCacheConfig>,
 ) -> Option<CachedFileInfo> {
-    fetch_file_info_uncached(path).await
-}
-
-#[cfg(not(feature = "cache"))]
-pub async fn get_file_info(path: &std::path::Path) -> Option<CachedFileInfo> {
-    fetch_file_info_uncached(path).await
-}
-
-/// `cache` feature 無効時のスタブから使う: 開いた `File`+`Metadata` から
-/// `CachedFileInfo` を直接構築する（`fetch_file_info_uncached` と同じ mime 推定ロジック）。
-#[cfg(not(feature = "cache"))]
-fn build_cached_file_info_uncached(
-    path: &std::path::Path,
-    meta: &std::fs::Metadata,
-) -> CachedFileInfo {
-    let mime_type: std::sync::Arc<str> = crate::static_response::intern_mime(
-        mime_guess::from_path(path).first_or_octet_stream().as_ref(),
-    );
-    CachedFileInfo {
-        canonical_path: path.into(),
-        file_size: meta.len(),
-        validators: crate::static_response::Validators::shared_for_file(
+    #[cfg(target_os = "linux")]
+    if let Some(res) = at.root.open_cached(at.rel) {
+        let (file, st) = res.ok()?;
+        return Some(CachedFileInfo::from_attrs(
+            at.rel,
+            st.len,
+            st.modified,
+            st.is_file,
+            st.id,
+            Some(file),
+        ));
+    }
+    let (root, rel) = at.owned();
+    let info = crate::runtime::offload::offload(move || {
+        let (file, meta) = root.open_file(&rel).ok()?;
+        Some(CachedFileInfo::from_attrs(
+            &rel,
             meta.len(),
             meta.modified().ok(),
-            &mime_type,
-        ),
-        mime_type,
-        last_modified: meta.modified().ok(),
-        is_file: meta.is_file(),
-    }
+            meta.is_file(),
+            FileId::of(&meta),
+            Some(file),
+        ))
+    })
+    .await;
+    info
 }
 
 /// B-65 続き: `cache` feature 無効時の解決結果（`feature = "cache"` 版の
@@ -645,94 +446,8 @@ pub enum StaticFileOutcome {
     File(CachedFileInfo, bytes::Bytes),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
-    /// per-route の封じ込め検査に失敗（403 相当）。**本体は読んでいない。**
-    Forbidden,
     /// 読み込みの上限に達した（503 相当。B-321）
     Busy,
-}
-
-/// B-65: `cache` feature 無効時のスタブ（キャッシュは持たないが、メタデータ+本体を
-/// **1 回の offload** で取得する。従来はこのスタブが存在せず呼び出し側が
-/// `get_file_info_with_config` + `get_or_load_content_cache` を別々に呼んでおり
-/// 2 回 offload していた）。
-///
-/// 登録済み静的ルート配下（`resolve::open_beneath_for_request`/
-/// `security::capsicum::open_static_ro` が使える）であれば同じ fd から fstat と
-/// 本体読み込みの両方を行う。それ以外は `canonicalize` + `File::open` + 読み込みへ
-/// フォールバックする（`fetch_file_info_uncached` と同じ防御水準）。
-///
-/// `containment`（F-154）: ディレクトリルートの per-route 封じ込め検査。
-/// `Some` の場合は `root`（= そのルートの `base_path`）の dirfd に対してのみ
-/// `openat2`/`openat` するため、開けた時点でそれ自体が封じ込めの証明になり、
-/// `readlink` による事後検査は不要（`RouteContainment` doc 参照。`cache` feature
-/// 有無に関わらず同じ理由が当てはまる）。`None`（固定ファイルルート）の場合は
-/// 「どれかの登録済みルート」探索（`open_beneath_for_request`）のままでよい
-/// （`path` は常に config 由来の固定値でユーザ入力に左右されないため）。
-#[cfg(not(feature = "cache"))]
-fn open_and_read_uncached(
-    path: &std::path::Path,
-    containment: Option<(Option<std::path::PathBuf>, std::path::PathBuf)>,
-) -> Option<StaticFileOutcome> {
-    #[cfg(target_os = "linux")]
-    {
-        let opened = match containment.as_ref() {
-            Some((_, root)) => crate::cache::resolve::open_beneath_in_root(root, path),
-            None => crate::cache::resolve::open_beneath_for_request(path),
-        };
-        if let Some(res) = opened {
-            return match res {
-                Ok((mut file, meta)) => {
-                    let info = build_cached_file_info_uncached(path, &meta);
-                    if !info.is_file {
-                        return Some(StaticFileOutcome::Directory(info));
-                    }
-                    read_whole_charged(&mut file, info, meta.len())
-                }
-                Err(_) => None,
-            };
-        }
-    }
-    #[cfg(target_os = "freebsd")]
-    if let Some(res) = crate::security::capsicum::open_static_ro(path) {
-        return match res {
-            Ok(mut file) => {
-                let meta = file.metadata().ok()?;
-                if let Some((canonical_base, base_path)) = containment.as_ref() {
-                    // dirfd 相対 openat（O_RESOLVE_BENEATH）で開けた生パスを渡す。
-                    // `sendfile_base_contains` は生の base_path 配下も許可する
-                    // （このファイル冒頭の doc 参照）ので、ルート内なら判定は真になる。
-                    if !sendfile_base_contains(path, canonical_base.as_deref(), base_path) {
-                        return Some(StaticFileOutcome::Forbidden);
-                    }
-                }
-                let info = build_cached_file_info_uncached(path, &meta);
-                if !info.is_file {
-                    return Some(StaticFileOutcome::Directory(info));
-                }
-                read_whole_charged(&mut file, info, meta.len())
-            }
-            Err(_) => None,
-        };
-    }
-    // フォールバック: canonicalize + open + read（`fetch_file_info_uncached` と同じ解決）。
-    // ここは高速経路（openat2/capsicum）が使えなかった場合の経路であり、per-route の
-    // 封じ込め検査を省略してはならない。
-    let canonical = path.canonicalize().ok()?;
-    if let Some((canonical_base, base_path)) = containment.as_ref() {
-        if !sendfile_base_contains(&canonical, canonical_base.as_deref(), base_path) {
-            return Some(StaticFileOutcome::Forbidden);
-        }
-    }
-    // 理由付き allow: offload の専用ワーカースレッド内であり、イベントループを
-    // ブロックしない（呼び出し元 `get_static_file_with_content` が offload で包む）。
-    #[allow(clippy::disallowed_methods)]
-    let mut file = std::fs::File::open(&canonical).ok()?;
-    let meta = file.metadata().ok()?;
-    let info = build_cached_file_info_uncached(&canonical, &meta);
-    if !info.is_file {
-        return Some(StaticFileOutcome::Directory(info));
-    }
-    read_whole_charged(&mut file, info, meta.len())
 }
 
 /// `cache` の無いビルドの静的配信の本体の読み込み。読む量はプロセス全体の上限（`cache` 版と同じ）に対して予約し、
@@ -757,35 +472,36 @@ fn read_whole_charged(
     ))
 }
 
-/// B-65: `cache` feature 無効時のスタブ版 `get_static_file_with_content`。
-/// キャッシュは持たないため、毎回 1 回の offload でメタデータ+本体を取得する
-/// （従来の 2 回 offload から半減。設定引数はキャッシュが無いため無視する）。
-///
-/// `containment` の意味は `feature = "cache"` 版と同じ（ディレクトリルートのみ
-/// `Some` を渡す。固定ファイルルートでは `None` で余分な確保をしない）。
+/// B-65: `cache` feature 無効時のスタブ版 `get_static_file_with_content`。キャッシュは持たないため、毎回 1 回の offload
+/// で、ルートのハンドルの下の名前を開いて同じ fd から属性と本体を読む（設定引数はキャッシュが無いため無視する）
 #[cfg(not(feature = "cache"))]
 pub async fn get_static_file_with_content(
-    path: &std::path::Path,
+    at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
-    containment: Option<RouteContainment<'_>>,
 ) -> Option<StaticFileOutcome> {
-    let owned = path.to_path_buf();
-    let owned_containment: Option<(Option<std::path::PathBuf>, std::path::PathBuf)> = containment
-        .map(|c| {
-            (
-                c.canonical_base.map(std::path::Path::to_path_buf),
-                c.root.to_path_buf(),
-            )
-        });
-    // 理由付き allow: offload 専用ワーカースレッド内で実行、イベントループ非ブロック。
-    #[allow(clippy::disallowed_methods)]
-    crate::runtime::offload::offload(move || open_and_read_uncached(&owned, owned_containment))
-        .await
+    let (root, rel) = at.owned();
+    let outcome = crate::runtime::offload::offload(move || {
+        let (mut file, meta) = root.open_file(&rel).ok()?;
+        let info = CachedFileInfo::from_attrs(
+            &rel,
+            meta.len(),
+            meta.modified().ok(),
+            meta.is_file(),
+            FileId::of(&meta),
+            None,
+        );
+        if !info.is_file {
+            return Some(StaticFileOutcome::Directory(info));
+        }
+        read_whole_charged(&mut file, info, meta.len())
+    })
+    .await;
+    outcome
 }
 
 #[cfg(not(feature = "cache"))]
-pub fn invalidate_file_cache(_path: &std::path::Path) {}
+pub fn invalidate_file_cache(_at: At<'_>) {}
 
 // ====================
 // 静的コンテンツキャッシュ（F-146）スタブ（cache feature 無効時）
@@ -839,40 +555,11 @@ pub fn effective_static_content_cache_config(
     StaticContentCacheConfig::default()
 }
 
-/// `cache` feature 無効時は常にオフロード経由で直接読み込む（キャッシュしない）。
-#[cfg(not(feature = "cache"))]
-pub async fn get_or_load_content_cache(
-    path: &std::path::Path,
-    _cfg: &StaticContentCacheConfig,
-) -> Option<bytes::Bytes> {
-    let load_path = path.to_path_buf();
-    // 理由付き allow: offload 専用ワーカースレッド内で実行、イベントループ非ブロック。
-    #[allow(clippy::disallowed_methods)]
-    crate::runtime::offload::offload(move || std::fs::read(&load_path))
-        .await
-        .ok()
-        .map(bytes::Bytes::from)
-}
-
-/// [`get_or_load_content_cache`] の MIME タイプ再利用版スタブ。
-#[cfg(not(feature = "cache"))]
-pub async fn get_or_load_content_cache_with_mime<F>(
-    path: &std::path::Path,
-    _cfg: &StaticContentCacheConfig,
-    mime_fallback: F,
-) -> Option<(bytes::Bytes, std::sync::Arc<str>)>
-where
-    F: FnOnce() -> std::sync::Arc<str>,
-{
-    let data = get_or_load_content_cache(path, _cfg).await?;
-    Some((data, mime_fallback()))
-}
-
 /// `cache` feature 無効時のスタブ: キャッシュ本体が無いため常に `None`
 /// （呼び出し元はミス扱いとして自前で読み込みへフォールバックする）。
 #[cfg(not(feature = "cache"))]
 pub async fn get_cached_content_cache(
-    _path: &std::path::Path,
+    _at: At<'_>,
     _cfg: &StaticContentCacheConfig,
     _version: FileVersion,
 ) -> Option<bytes::Bytes> {
@@ -882,7 +569,7 @@ pub async fn get_cached_content_cache(
 /// `cache` feature 無効時のスタブ: キャッシュ本体が無いため何もしない。
 #[cfg(not(feature = "cache"))]
 pub fn insert_content_cache_bytes(
-    _path: &std::path::Path,
+    _at: At<'_>,
     _data: bytes::Bytes,
     _mime: std::sync::Arc<str>,
     _cfg: &StaticContentCacheConfig,
@@ -891,7 +578,7 @@ pub fn insert_content_cache_bytes(
 }
 
 #[cfg(not(feature = "cache"))]
-pub fn invalidate_content_cache(_path: &std::path::Path) {}
+pub fn invalidate_content_cache(_at: At<'_>) {}
 
 #[cfg(not(feature = "cache"))]
 pub fn clear_content_cache() {}
@@ -944,79 +631,26 @@ mod nocache_file_info_tests {
         let mut f = std::fs::File::create(&file_path).unwrap();
         f.write_all(b"<html>hello</html>").unwrap();
         drop(f);
+        let root = StaticRoot::open_dir_for_test(dir.path());
 
         // ring 未初期化のため offload は同期インライン実行され block_on が即完了する。
-        let info = futures::executor::block_on(get_file_info(&file_path));
+        let info = futures::executor::block_on(get_file_info_with_config(
+            At::new(&root, "index.html"),
+            None,
+        ));
         assert!(info.is_some(), "cache 無効でもファイル情報を解決できるべき");
         let info = info.unwrap();
         assert!(info.is_file);
         assert_eq!(info.file_size, 18);
         assert!(info.mime_type.starts_with("text/html"));
+        // B-621: 開いた fd を持つ（HTTP/1.1 は名前で開き直さない）
+        assert!(info.shared_file().is_some());
 
         // 存在しないファイルは None
-        let missing = futures::executor::block_on(get_file_info(&dir.path().join("nope.txt")));
+        let missing = futures::executor::block_on(get_file_info_with_config(
+            At::new(&root, "nope.txt"),
+            None,
+        ));
         assert!(missing.is_none());
-    }
-}
-
-#[cfg(test)]
-mod base_contains_tests {
-    // B-160: 相対パスのルート（`path = "examples/www/"`）の配下は、canonical 形（絶対パス）と一致しなくても
-    // 生パスで許可する。ルート外・`..` を含む比較は今までどおり拒む。
-    use super::sendfile_base_contains;
-    use std::path::Path;
-
-    #[test]
-    fn relative_root_allows_raw_paths_under_it() {
-        let canonical = Path::new("/home/u/veil/examples/www");
-        let base = Path::new("examples/www/");
-        assert!(sendfile_base_contains(
-            Path::new("examples/www/index.html"),
-            Some(canonical),
-            base
-        ));
-        assert!(sendfile_base_contains(
-            Path::new("examples/www"),
-            Some(canonical),
-            base
-        ));
-        // canonicalize の経路の絶対パスも、canonical 形の配下なら許可
-        assert!(sendfile_base_contains(
-            Path::new("/home/u/veil/examples/www/a.css"),
-            Some(canonical),
-            base
-        ));
-    }
-
-    #[test]
-    fn outside_paths_are_still_rejected() {
-        let canonical = Path::new("/home/u/veil/examples/www");
-        let base = Path::new("examples/www/");
-        assert!(!sendfile_base_contains(
-            Path::new("/etc/passwd"),
-            Some(canonical),
-            base
-        ));
-        assert!(!sendfile_base_contains(
-            Path::new("examples/wwwx/a"),
-            Some(canonical),
-            base
-        ));
-        assert!(!sendfile_base_contains(
-            Path::new("examples/other"),
-            Some(canonical),
-            base
-        ));
-        let abs = Path::new("/var/www/");
-        assert!(!sendfile_base_contains(
-            Path::new("/var/wwwx/a"),
-            Some(Path::new("/var/www")),
-            abs
-        ));
-        assert!(sendfile_base_contains(
-            Path::new("/var/www/a"),
-            Some(Path::new("/var/www")),
-            abs
-        ));
     }
 }

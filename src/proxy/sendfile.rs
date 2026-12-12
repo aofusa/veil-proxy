@@ -35,7 +35,8 @@ use super::*;
 #[cfg_attr(not(feature = "wasm"), allow(unused_variables))]
 pub(super) async fn handle_sendfile(
     mut tls_stream: ServerTls,
-    base_path: &Path,
+    // ルートのハンドル（B-621。要求はこのハンドルの下だけを開く。パスでルートを選ばない）
+    root: &cache::RootBinding,
     is_dir: bool,
     index_filename: Option<&str>,
     req_path: &[u8],
@@ -47,7 +48,6 @@ pub(super) async fn handle_sendfile(
     // ルートの `[route.compression]`（B-269: HTTP/2・HTTP/3 と同じく静的配信も圧縮する）
     compression: &CompressionConfig,
     open_file_cache_config: Option<&cache::OpenFileCacheConfig>, // OpenFileCache設定（ルーティングごと）
-    canonical_base: Option<&Path>, // base_path の canonical 形（F-145、config ロード時に一度だけ解決）
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     static_file_cache_config: Option<&cache::StaticContentCacheRouteConfig>, // F-150: HTTP/1.1 ユーザー空間 TLS 経路向け静的コンテンツキャッシュ設定
     precompressed: crate::config::Precompressed, // F-294: 事前圧縮した兄弟ファイル
@@ -59,10 +59,12 @@ pub(super) async fn handle_sendfile(
     //    - リクエスト "/robots.txt" → OK（ファイルを返す）
     //    - リクエスト "/robots.txt/extra" → 404（ファイルの下には入れない）
     //
-    // 2. ディレクトリ指定（is_dir=true）: プレフィックス除去後のパスを結合
+    // 2. ディレクトリ指定（is_dir=true）: プレフィックス除去後のパスをルートのハンドルの下で開く
     //    例: prefix="/static/", path="./www/assets/"
-    //    - リクエスト "/static/css/style.css" → "./www/assets/css/style.css"
-    //    - リクエスト "/static/" → "./www/assets/{index_filename}" (デフォルト: index.html)
+    //    - リクエスト "/static/css/style.css" → ハンドルの下の "css/style.css"
+    //    - リクエスト "/static/" → ハンドルの下の "{index_filename}" (デフォルト: index.html)
+    //
+    // B-621: 開くのは常にルートのハンドルの下（`cache::root`）。パスを組み立てて開き直さない・パスでルートを選ばない
 
     // Cow<str>を使用してパス処理のアロケーションを最小化
     let path_str_raw = std::str::from_utf8(req_path).unwrap_or("/");
@@ -98,92 +100,83 @@ pub(super) async fn handle_sendfile(
         return Some((tls_stream, 403, 0, true));
     }
 
-    let full_path = if is_dir {
+    // ルートのハンドル（ワーカーの表から借りる。表を作った後に差し替わっていれば最新。まだ開いていなければ offload で開く。
+    // 開けないルートは 404）
+    let root = match root.current() {
+        Some(r) => r,
+        None => match root.open_closed().await {
+            Some(r) => r,
+            None => {
+                let err_buf = ERR_MSG_NOT_FOUND.to_vec();
+                let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                return Some((tls_stream, 404, 0, true));
+            }
+        },
+    };
+    let rel: &str = if is_dir {
         // ケースA: ディレクトリへのルーティング（Alias動作）
-        // config: path = "./www/static/"
         // req: /static/css/style.css → remainder: css/style.css
-        // result: ./www/static/css/style.css
-        let sub_path = remainder.trim_start_matches('/');
-        let mut p = base_path.to_path_buf();
-        if !sub_path.is_empty() {
-            p.push(sub_path);
-        }
-        p
+        remainder.trim_start_matches('/')
     } else {
         // ケースB: ファイルへの直接ルーティング（完全一致）
-        // config: path = "./www/robots.txt"
         // req: /robots.txt → remainder: "" (OK)
         // req: /robots.txt/extra → remainder: "/extra" (NG → 404)
-
         let clean_remainder = remainder.trim_matches('/');
-        if !clean_remainder.is_empty() {
-            // ファイル指定なのにさらにパスが続いている場合は404
-            let err_buf = ERR_MSG_NOT_FOUND.to_vec();
-            let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-            return Some((tls_stream, 404, 0, true));
+        match root.file_name() {
+            Some(name) if clean_remainder.is_empty() => name,
+            _ => {
+                // ファイル指定なのにさらにパスが続いている場合は404
+                let err_buf = ERR_MSG_NOT_FOUND.to_vec();
+                let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                return Some((tls_stream, 404, 0, true));
+            }
         }
-        base_path.to_path_buf()
     };
 
     // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（本体を読んだ後に
     // 差し替わったら使わせない）。事前圧縮の兄弟を使うかの確かめにも使う（監視しないルートは何も読まない）
     let read = cache::ReadStamp::of_route_config(open_file_cache_config, static_file_cache_config);
 
-    // OpenFileCacheを使用してファイル情報を取得（キャッシュ優先）
-    // これにより、canonicalize、metadata、mime_guessのシステムコールをキャッシュ
-    // ルーティングごとの設定を考慮
-    let file_info = match cache::get_file_info_with_config(&full_path, open_file_cache_config).await
-    {
-        Some(info) => info,
-        None => {
-            let err_buf = ERR_MSG_NOT_FOUND.to_vec();
-            let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-            return Some((tls_stream, 404, 0, true));
-        }
-    };
+    // OpenFileCacheを使用してファイル情報を取得（キャッシュ優先。ルートのハンドルの下で開く）
+    let file_info =
+        match cache::get_file_info_with_config(cache::At::new(&root, rel), open_file_cache_config)
+            .await
+        {
+            Some(info) => info,
+            None => {
+                let err_buf = ERR_MSG_NOT_FOUND.to_vec();
+                let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+                return Some((tls_stream, 404, 0, true));
+            }
+        };
 
-    // ディレクトリの場合はセキュリティチェック
-    // F-145: base_path 側の canonicalize/metadata はリクエストごとに再実行せず、
-    // config ロード時に一度だけ解決済みの canonical_base を使う
-    // （`cache::sendfile_base_contains` 参照）。
-    if is_dir
-        && !cache::sendfile_base_contains(&file_info.canonical_path, canonical_base, base_path)
-    {
-        let err_buf = ERR_MSG_FORBIDDEN.to_vec();
-        let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-        return Some((tls_stream, 403, 0, true));
-    }
-
-    // ディレクトリの場合はインデックスファイルを試す。
-    // `file_info` / `idx_info` は所有値なのでフィールドをムーブする（clone による
-    // PathBuf / String の確保をしない）。open_file_cache が開いた fd を共有していれば
-    // それを使い、open/close を省く（nginx の open_file_cache と同じ）。
+    // ディレクトリの場合はインデックスファイルを試す（同じハンドルの下の `<rel>/<index>`）。
+    // `file_info` / `idx_info` は所有値なのでフィールドをムーブする。open_file_cache が開いた fd を共有するので
+    // open/close を省く（nginx の open_file_cache と同じ）。
     // `version` はどのファイルの版か（B-349。B-546: 大きさ・更新時刻に加えてどのファイルか）
-    let (mut final_path, mut file_size, mime_type, mut shared_file, mut validators, mut version) =
+    let idx_rel: String;
+    let (base_rel, mut file_size, mime_type, mut shared_file, mut validators, mut version) =
         if !file_info.is_file {
             let filename = index_filename.unwrap_or("index.html");
-            let index_path = file_info.canonical_path.join(filename);
+            let index_rel: &str = if rel.is_empty() {
+                filename
+            } else {
+                idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
+                &idx_rel
+            };
 
             // インデックスファイルの情報をキャッシュから取得
-            match cache::get_file_info_with_config(&index_path, open_file_cache_config).await {
+            match cache::get_file_info_with_config(
+                cache::At::new(&root, index_rel),
+                open_file_cache_config,
+            )
+            .await
+            {
                 Some(idx_info) if idx_info.is_file => {
-                    // B-430: index のファイルにもディレクトリと同じ封じ込めの検査を掛ける（ルートの外を指す
-                    // シンボリックリンクの index を返さない。HTTP/2・HTTP/3 は検査している）
-                    if is_dir
-                        && !cache::sendfile_base_contains(
-                            &idx_info.canonical_path,
-                            canonical_base,
-                            base_path,
-                        )
-                    {
-                        let err_buf = ERR_MSG_FORBIDDEN.to_vec();
-                        let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-                        return Some((tls_stream, 403, 0, true));
-                    }
                     let shared = idx_info.shared_file().cloned();
                     let version = idx_info.version();
                     (
-                        idx_info.canonical_path,
+                        index_rel,
                         idx_info.file_size,
                         idx_info.mime_type,
                         shared,
@@ -202,7 +195,7 @@ pub(super) async fn handle_sendfile(
             let shared = file_info.shared_file().cloned();
             let version = file_info.version();
             (
-                file_info.canonical_path,
+                rel,
                 file_info.file_size,
                 file_info.mime_type,
                 shared,
@@ -211,12 +204,14 @@ pub(super) async fn handle_sendfile(
             )
         };
 
-    // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。表現が変わるので Vary は常に付ける）
+    // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。表現が変わるので Vary は常に付ける）。
+    // 兄弟は同じルートのハンドルの下で開く
     let mut compression = compression;
     let force_vary = !precompressed.is_empty();
+    let mut sibling_rel: Option<Arc<str>> = None;
     if force_vary {
         if let Some(sib) = cache::precompressed::select(
-            &final_path,
+            cache::At::new(&root, base_rel),
             file_size,
             &validators,
             version.id,
@@ -226,35 +221,29 @@ pub(super) async fn handle_sendfile(
             precompressed,
             compression,
             open_file_cache_config,
-            is_dir.then_some(cache::RouteContainment {
-                root: base_path,
-                canonical_base,
-            }),
         )
         .await
         {
             shared_file = sib.info.shared_file().cloned();
             file_size = sib.info.file_size;
             version = sib.info.version();
-            final_path = sib.path;
+            sibling_rel = Some(sib.rel);
             validators = sib.validators;
             compression = crate::static_response::no_compression();
         }
     }
+    let final_rel: &str = sibling_rel.as_deref().unwrap_or(base_rel);
 
-    // ファイルを開く（キャッシュが fd を保持していれば共有するだけで syscall 無し）
+    // 開いている fd を使う（open_file_cache が開いた fd を共有するだけで syscall 無し。通常のファイルの情報は常に fd を
+    // 持つ。持たなければ名前で開き直さずに 404）
     let file = match shared_file {
         Some(f) => crate::runtime::io::File::from_shared(f),
-        None => match OpenOptions::new().read(true).open(&final_path).await {
-            Ok(f) => f,
-            Err(_) => {
-                // ファイルが開けない場合はキャッシュを無効化
-                cache::invalidate_file_cache(&full_path);
-                let err_buf = ERR_MSG_NOT_FOUND.to_vec();
-                let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-                return Some((tls_stream, 404, 0, true));
-            }
-        },
+        None => {
+            cache::invalidate_file_cache(cache::At::new(&root, final_rel));
+            let err_buf = ERR_MSG_NOT_FOUND.to_vec();
+            let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
+            return Some((tls_stream, 404, 0, true));
+        }
     };
 
     // 返す応答を決める（HTTP/2・HTTP/3 と同じ関数。B-266・B-269・F-286・F-287）
@@ -272,13 +261,14 @@ pub(super) async fn handle_sendfile(
         } if !sreq.head => {
             let content_cfg =
                 cache::effective_static_content_cache_config(static_file_cache_config);
-            match load_file_bytes(&file, &final_path, version, &mime_type, &content_cfg).await {
+            let at = cache::At::new(&root, final_rel);
+            match load_file_bytes(&file, at, version, &mime_type, &content_cfg).await {
                 Some(data) => {
                     let level = cache::compressed::compression_level(enc, compression);
                     let ident =
                         cache::compressed::file_ident(file_size, validators.mtime_secs, version.id);
                     Some(cache::compressed::get_or_compress(
-                        &final_path,
+                        at,
                         enc,
                         level,
                         ident,
@@ -485,7 +475,7 @@ pub(super) async fn handle_sendfile(
         tls_stream,
         header_buf,
         &file,
-        &final_path,
+        cache::At::new(&root, final_rel),
         file_size,
         version,
         &mime_type,
@@ -563,7 +553,7 @@ pub(super) async fn handle_sendfile_zerocopy(
 ///
 /// kTLS が無効な場合、または rustls 使用時に使用されます。
 // clippy::too_many_arguments 許容理由: F-150 で静的コンテンツキャッシュのルックアップに
-// 必要な値（解決済みパス・ファイルサイズ・決定済み MIME・ルート単位のキャッシュ設定）を
+// 必要な値（ルートのハンドルと名前・ファイルサイズ・決定済み MIME・ルート単位のキャッシュ設定）を
 // 受け取るため引数が増えた。いずれも呼び出し元 `handle_sendfile` が既に算出済みの値であり、
 // ここで構造体へまとめ直すとリクエストごとのアロケーション/ムーブが増えるため渡し切りにする。
 #[allow(clippy::too_many_arguments)]
@@ -571,7 +561,7 @@ pub(super) async fn handle_sendfile_userspace(
     mut tls_stream: ServerTls,
     header_buf: Vec<u8>,
     file: &crate::runtime::io::File,
-    file_path: &Path,
+    at: cache::At<'_>,
     file_size: u64,
     version: cache::FileVersion,
     mime_type: &str,
@@ -638,7 +628,7 @@ pub(super) async fn handle_sendfile_userspace(
     if content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes {
         // キャッシュはファイル全体を保持する（Range リクエストであっても部分内容だけを
         // 挿入すると、後続の別範囲・全体リクエストが正しく解決できなくなるため）。
-        let cached = load_file_bytes(file, file_path, version, mime_type, &content_cfg).await;
+        let cached = load_file_bytes(file, at, version, mime_type, &content_cfg).await;
 
         if let Some(data) = cached {
             let start = transfer_offset as usize;
@@ -877,11 +867,11 @@ async fn sendfile_body(
 /// `version` は応答のヘッダを作った open_file_cache のエントリの版で、`file` はそのエントリの fd（B-349）。キャッシュの
 /// 本体は同じ版のときだけ使い、読んだ本体はその版として入れる（違う版の本体を古い大きさで切って返さない）。
 ///
-/// `cache::get_or_load` は `std::fs::read(path)` で **開き直す**ため使えない（FreeBSD capability mode = `cap_enter` 下では
-/// 絶対パス open が禁止されている、F-123）。既に開いている fd を使えば open/close も増えない。
+/// 既に開いている fd を使う（名前で開き直さない。B-621: 開き直すと別のディレクトリのファイルを読み得る。open/close も増えない）。
+/// キャッシュのキーはルートのハンドルとその下の名前（`at`）。
 pub(super) async fn load_file_bytes(
     file: &crate::runtime::io::File,
-    file_path: &Path,
+    at: cache::At<'_>,
     version: cache::FileVersion,
     mime_type: &str,
     content_cfg: &cache::StaticContentCacheConfig,
@@ -889,7 +879,7 @@ pub(super) async fn load_file_bytes(
     let file_size = version.len;
     let cacheable = content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes;
     if cacheable {
-        if let Some(data) = cache::get_cached_content_cache(file_path, content_cfg, version).await {
+        if let Some(data) = cache::get_cached_content_cache(at, content_cfg, version).await {
             return Some(data);
         }
     }
@@ -903,7 +893,7 @@ pub(super) async fn load_file_bytes(
             if cacheable {
                 // mime_guess の再計算を避けるため、呼び出し元が決定済みの MIME タイプを使い回す
                 cache::insert_content_cache_bytes(
-                    file_path,
+                    at,
                     data.clone(),
                     Arc::from(mime_type),
                     content_cfg,

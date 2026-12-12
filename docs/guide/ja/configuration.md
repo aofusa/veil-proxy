@@ -198,11 +198,11 @@ reuseport_balancing = "cbpf"
 huge_pages_enabled = true
 
 # OpenFileCache（ファイルメタデータキャッシュ）
-# ファイルメタデータ（canonicalize、metadata、mime_guess）をキャッシュしてシステムコールを削減
+# ファイルメタデータ（open、metadata、mime_guess）をキャッシュしてシステムコールを削減
 # パフォーマンス向上: 60〜67%のシステムコール削減（キャッシュヒット時）
 # 
 # 効果:
-#   - canonicalize、metadata、mime_guessのシステムコールをキャッシュ
+#   - open、metadata、mime_guessのシステムコールをキャッシュ
 #   - 1リクエストあたり5〜6回のシステムコールを2回に削減（キャッシュヒット時）
 # 
 #   - nginx の open_file_cache と同じく通常ファイルの fd を保持し、HTTP/1.1 の静的配信で
