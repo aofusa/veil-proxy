@@ -68,6 +68,21 @@ impl StaticRoot {
         self.dir.canonical()
     }
 
+    /// 開いたディレクトリの装置と inode の番号（ディスクの監視が付いているディレクトリと比べる。N6）
+    #[cfg(all(
+        feature = "cache",
+        any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "macos"
+        )
+    ))]
+    pub(crate) fn dir_ident(&self) -> (u64, u64) {
+        self.dir.ident()
+    }
+
     /// まだ新しい要求に使うハンドルか（キャッシュへ入れるかの判定。ミスの経路だけで読む）
     #[inline]
     pub fn is_current(&self) -> bool {
