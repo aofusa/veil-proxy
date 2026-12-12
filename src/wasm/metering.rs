@@ -696,16 +696,21 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
 mod tests {
     use super::*;
 
-    fn limits(cpu_ms: u64, yield_us: u64) -> Limits {
-        let config = WasmConfig {
+    /// 上限（`max_execution_time_ms`・`yield_interval_us`）と計り方（`None` はこの OS の既定）の設定
+    fn config(metering: Option<Metering>, cpu_ms: u64, yield_us: u64) -> WasmConfig {
+        WasmConfig {
             defaults: super::super::types::WasmDefaults {
                 max_execution_time_ms: cpu_ms,
                 yield_interval_us: yield_us,
                 ..Default::default()
             },
+            metering,
             ..Default::default()
-        };
-        Limits::new(&config)
+        }
+    }
+
+    fn limits(cpu_ms: u64, yield_us: u64) -> Limits {
+        Limits::new(&config(None, cpu_ms, yield_us))
     }
 
     /// `at` に 1 回のコールバックとして上限を入れたもの
@@ -955,21 +960,27 @@ mod tests {
         assert!(started.elapsed() >= 3 * MS, "{:?}", started.elapsed());
     }
 
-    /// `clock`: 終わらないゲストを 1 回走らせ、譲った回数を返す（`max_execution_time_ms` で打ち切られることも確かめる）
+    /// 終わらないゲストを、この OS の既定の計り方で 1 回走らせ、譲った回数を返す（`max_execution_time_ms` で打ち切られることも
+    /// 確かめる）。エンジンも上限も同じ設定から製品と同じ形で作る（B-634: 以前は素の `wasmtime::Config` で、既定が `fuel` の
+    /// OpenBSD・NetBSD では燃料の無いストアに上限を入れられず、OpenBSD ではファイバーのスタックが `MAP_STACK` でなかった）
     fn endless_guest_yields() -> u32 {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
-        cfg.epoch_interruption(true);
-        let engine = Engine::new(&cfg).unwrap();
+        // `clock`: CPU の上限 20 ms・1 ms ごとに譲る。`fuel`: 燃料は実時間に合わせていない（約 1M で 1 ms はネイティブのコードの
+        // 目安で、Pulley はその何分の 1 かの速さ）。20 ms 分の燃料では、混んだ NetBSD のゲストで使い切る前に実時間の上限
+        // （`fuel_ticks` × 100 ms = 1 秒）に掛かった（`Interrupt`）。燃料 1M・5 万ごとに譲る（譲る回数は同じ約 20 回）
+        let config = match resolve(&config(None, 20, 1_000)) {
+            Metering::Clock => config(None, 20, 1_000),
+            Metering::Fuel => config(None, 1, 50),
+        };
+        let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
         let module = wasmtime::Module::new(
             &engine,
             r#"(module (func (export "spin") (loop $l (br $l))))"#,
         )
         .unwrap();
-        let limits = limits(20, 1_000);
+        let limits = Limits::new(&config);
         let ticker = spawn_ticker(&engine, &limits).unwrap();
         let mut store = Store::new(
             &engine,
@@ -1009,6 +1020,7 @@ mod tests {
 
     /// `clock`: 終わらないゲストは最初の検査（`slow_tick` 後）で見つかり、そのあと約 1 ms ごとに譲りながら走り、
     /// `max_execution_time_ms` で打ち切られる（`OutOfFuel`。エポックを進める専用スレッドを本当に動かす）。
+    /// `fuel`（Pulley の構成の既定）: 燃料 `yield_interval_us` × 1,000 ごとに譲り、燃料が尽きて打ち切られる（`OutOfFuel`）。
     ///
     /// B-540: 譲った回数の下限（5 回）は 3 回まで試す。直した後の GitHub の macOS のランナー（3 vCPU）で、単独では 6〜12 回だが、
     /// 全部の単体試験と並べると専用スレッドが CPU をもらえずにエポックが飛び、全体の実行 3 回のうち 1 回が 4 回だった。下限は
@@ -1033,11 +1045,10 @@ mod tests {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
-        cfg.epoch_interruption(true);
-        let engine = Engine::new(&cfg).unwrap();
-        let limits = limits(20, 1_000);
+        // 専用スレッドを起こすのは `clock` だけ（B-634: OpenBSD・NetBSD の既定は `fuel`）
+        let config = config(Some(Metering::Clock), 20, 1_000);
+        let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
+        let limits = Limits::new(&config);
         let ticker = Arc::new(Ticker {
             active: AtomicBool::new(false),
             busy: AtomicBool::new(false),

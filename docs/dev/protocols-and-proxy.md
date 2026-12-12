@@ -65,6 +65,7 @@
   〈NTP の step・VM の時刻同期・WSL2〉で再開と 0-RTT が落ちていた。B-526）。
 - BSD は上限を超える `SO_RCVBUF`/`SO_SNDBUF` を `ENOBUFS` で拒否して既定値のまま残す（Linux は黙って切り詰める）。
   失敗を無視せず通る最大値まで下げる（B-95）。負荷ツール側のソケットも同じ（取りこぼしがサーバの PTO として計測に乗る）。
+  試験の補助の AF_UNIX の socketpair も同じ（NetBSD の AF_UNIX は約 230KiB まで。B-636）。
 - quiche は `third_party/quiche` の vendoring 版を `[patch.crates-io]` で使う。主な差分は「複数ストリームの STREAM フレームを
   1 パケットへ詰める」1 行（upstream は fuzzing 時のみ。外すと小応答が 1 リクエスト 1 パケットに戻る。F-172）。
   `crate-type` は `["lib"]` だけにする（cdylib を戻すと cargo-zigbuild の macOS クロスビルドがリンクで失敗する。F-184）。

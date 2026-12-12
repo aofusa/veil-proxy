@@ -615,15 +615,29 @@ mod tests {
       (func (export "proxy_on_request_body") (param i32 i32) (result i32) (i32.const 0))
       (func (export "count") (result i32) (global.get $n)))"#;
 
-    fn instance() -> (Store<HostState>, Instance) {
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
-        let engine = wasmtime::Engine::new(&cfg).unwrap();
-        let module = wasmtime::Module::new(&engine, WAT).unwrap();
+    /// 製品と同じ設定のエンジン（`registry::ModuleRegistry::test_engine`）で、計り方を `metering` にしたもの（B-634）
+    fn engine(metering: crate::wasm::Metering) -> wasmtime::Engine {
+        crate::wasm::registry::ModuleRegistry::test_engine(&crate::wasm::WasmConfig {
+            metering: Some(metering),
+            ..Default::default()
+        })
+    }
+
+    /// `engine` のストア。エポックはどこも進めないので、締切は 1 で足りる（入れないと最初の検査でトラップする）
+    fn store(engine: &wasmtime::Engine) -> Store<HostState> {
         let mut store = Store::new(
-            &engine,
+            engine,
             HostState::new(HttpContext::new(1, ModuleCapabilities::default())),
         );
+        store.set_epoch_deadline(1);
+        store
+    }
+
+    fn instance() -> (Store<HostState>, Instance) {
+        // fuel を入れない（`clock` のエンジンは fuel を数えない）
+        let engine = engine(crate::wasm::Metering::Clock);
+        let module = wasmtime::Module::new(&engine, WAT).unwrap();
+        let mut store = store(&engine);
         let instance =
             futures::executor::block_on(Instance::new_async(&mut store, &module, &[])).unwrap();
         (store, instance)
@@ -731,10 +745,7 @@ mod tests {
 
     /// `env.alloc` から確保関数を呼ぶモジュール（`run(n)` が `env.alloc(n)` の戻り値を返す）
     fn alloc_instance(wat: &str, yield_interval: u64) -> (Store<HostState>, Instance) {
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
-        cfg.consume_fuel(true);
-        let engine = wasmtime::Engine::new(&cfg).unwrap();
+        let engine = engine(crate::wasm::Metering::Fuel);
         let module = wasmtime::Module::new(&engine, wat).unwrap();
         let mut linker = wasmtime::Linker::<HostState>::new(&engine);
         linker
@@ -746,10 +757,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut store = Store::new(
-            &engine,
-            HostState::new(HttpContext::new(1, ModuleCapabilities::default())),
-        );
+        let mut store = store(&engine);
         store.set_fuel(1_000_000_000).unwrap();
         store
             .fuel_async_yield_interval(Some(yield_interval))
@@ -884,16 +892,10 @@ mod tests {
       (func (export "reset") (global.set $trace (i32.const 0))))"#;
 
     fn chain_instance(yield_interval: u64) -> (Store<HostState>, Instance) {
-        let mut cfg = wasmtime::Config::new();
-        cfg.async_support(true);
-        cfg.consume_fuel(true);
-        let engine = wasmtime::Engine::new(&cfg).unwrap();
+        let engine = engine(crate::wasm::Metering::Fuel);
         let module = wasmtime::Module::new(&engine, CHAIN_MODULE).unwrap();
         let linker = wasmtime::Linker::<HostState>::new(&engine);
-        let mut store = Store::new(
-            &engine,
-            HostState::new(HttpContext::new(1, ModuleCapabilities::default())),
-        );
+        let mut store = store(&engine);
         store.set_fuel(1_000_000_000).unwrap();
         store
             .fuel_async_yield_interval(Some(yield_interval))

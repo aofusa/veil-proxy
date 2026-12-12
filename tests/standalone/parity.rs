@@ -72,14 +72,21 @@ enabled = true
     )
 }
 
+/// [`spawn_config`] が平文のポートの開くのを待つ上限。開いた所で待ちは終わるので、長くしても起動の速い機械では遅くならない。
+/// Proxy-Wasm のモジュールを読む構成は起動が遅い（NetBSD・OpenBSD は常に Pulley で、gRPC のフィルタ 1 本の読み込みで
+/// 30 秒を超えた。B-637）
+#[cfg(feature = "wasm")]
+const STARTUP: Duration = WASM_STARTUP;
+#[cfg(not(feature = "wasm"))]
+const STARTUP: Duration = Duration::from_secs(30);
+
 /// 設定を書いて起動し、平文のポートが開くまで待つ
 pub fn spawn_config(dir: &Path, ports: Ports, config: &str) -> VeilProcess {
     let cfg_path = dir.join("config.toml");
     std::fs::write(&cfg_path, config).unwrap();
     let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
     assert!(
-        wait_for_port(ports.clear, Duration::from_secs(30))
-            && wait_for_port(ports.tls, Duration::from_secs(10)),
+        wait_for_port(ports.clear, STARTUP) && wait_for_port(ports.tls, Duration::from_secs(10)),
         "{}",
         veil.log()
     );

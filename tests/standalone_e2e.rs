@@ -2799,10 +2799,12 @@ fn f260_multiple_listeners_in_one_process() {
             veil.log()
         );
     }
-    // 1 リスナー 1 行の起動ログ
+    // 1 リスナー 1 行の起動ログ。veil は全部のリスナーを bind して（ポートはもう開いている）から、ワーカーを起こすときに
+    // この行を積み、ログはロガーのスレッドが後から書き出す。ポートが開いた時点ではまだ無いことがあるので待つ（B-638）
     for name in ["plain", "h1tls", "h2c", "https", "redirect"] {
+        let line = format!("listener \"{name}\"");
         assert!(
-            veil.log().contains(&format!("listener \"{name}\"")),
+            wait_until(Duration::from_secs(20), || veil.log().contains(&line)),
             "{name}: {}",
             veil.log()
         );

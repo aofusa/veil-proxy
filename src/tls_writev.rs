@@ -299,8 +299,12 @@ pub(crate) async fn flush_tls_writev(
 /// （io_uring の CONNECT で作ったソケットはノンブロッキングとは限らない）、`MSG_NOSIGNAL` で相手が先に閉じていても
 /// SIGPIPE を上げない（veil は SIGPIPE を無視しないプロセスにライブラリとして組み込まれることがある）。
 ///
-/// macOS の送信は `MSG_DONTWAIT` を見ない（ブロッキングのソケットでは空きを待つ。`O_NONBLOCK` だけを見る）。macOS の
-/// veil のソケットは reactor が作るので常にノンブロッキング（`create_nonblocking_socket`・accept の `fcntl`）で、待たない。
+/// macOS・NetBSD の送信は `MSG_DONTWAIT` を見ない（ブロッキングのソケットでは空きを待つ。`O_NONBLOCK` だけを見る。NetBSD 10.1
+/// は AF_UNIX・TCP とも。B-635）。reactor の OS でここへ来るソケットは全部ノンブロッキングなので待たない: 受理は
+/// `accept4(SOCK_NONBLOCK)`（macOS は `accept` + `fcntl`）、接続（TCP・UDS）は `create_nonblocking_socket`、FreeBSD の
+/// 接続ブローカーが渡すソケットは `SOCK_NONBLOCK` で作ったもの（`runtime::reactor::tcp::unix`・`connect_broker`）。
+/// `TcpStream::from_raw_fd` も非ブロッキングの fd を求める。ブロッキングのソケットを reactor の `TcpStream` にしない
+/// （書き込みごとに `fcntl` で切り替えない）。
 #[cfg(unix)]
 struct NoWaitWriter {
     fd: RawFd,
@@ -991,15 +995,36 @@ mod close_notify_tests {
     /// 送信バッファが一杯でも待たない（`Drop` から呼ぶ。ブロッキングのソケットでも返る。B-401）。
     #[test]
     fn close_notify_does_not_wait_for_a_full_socket() {
+        use std::time::{Duration, Instant};
         let (_client, mut server) = established_pair();
-        // tx はブロッキングのまま（io_uring の CONNECT で作ったソケットはノンブロッキングとは限らない）。macOS の送信は
-        // MSG_DONTWAIT を見ないので、veil のソケット（reactor が作るので常にノンブロッキング）と同じくノンブロッキングにする
+        // tx はブロッキングのまま（io_uring の CONNECT で作ったソケットはノンブロッキングとは限らない。Linux は MSG_DONTWAIT
+        // で待たない）。macOS・NetBSD の送信は MSG_DONTWAIT を見ない（ブロッキングのソケットでは空きを待つ。O_NONBLOCK だけを
+        // 見る）ので、veil のソケット（reactor が作るので常にノンブロッキング）と同じくノンブロッキングにする（B-635）
         let (tx, rx) = socketpair(false);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "netbsd"))]
         unsafe {
             let flags = libc::fcntl(tx, libc::F_GETFL, 0);
             assert_eq!(libc::fcntl(tx, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
         }
+        // どの待ちにも期限を付ける（B-635: MSG_DONTWAIT を見ない OS では下の詰め込みの送信が空きを待ち、試験ごと止まって
+        // いた）。空きを待った送信は `SEND_TIMEOUT` で EAGAIN になって戻る。判定の期限（5 秒）より長くする
+        const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+        let tv = libc::timeval {
+            tv_sec: SEND_TIMEOUT.as_secs() as _,
+            tv_usec: 0,
+        };
+        // SAFETY: tx は socketpair が返した有効なソケット。tv は timeval を指し長さはその大きさ
+        let rc = unsafe {
+            libc::setsockopt(
+                tx,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_SNDTIMEO: {}", io::Error::last_os_error());
+        let started = Instant::now();
         let fill = [0u8; 4096];
         loop {
             let n = unsafe {
@@ -1015,13 +1040,19 @@ mod close_notify_tests {
                 break;
             }
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "send(MSG_DONTWAIT) waited for buffer space on a blocking socket ({:?}): \
+             this OS ignores MSG_DONTWAIT there, so the socket must be O_NONBLOCK",
+            started.elapsed()
+        );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             send_close_notify_now(tx, &mut server);
             done_tx.send(()).unwrap();
         });
-        let result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
-        // 待ってしまった場合も試験を終わらせる（相手を閉じると書き込みは EPIPE で戻る）
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        // 待ってしまった場合も試験を終わらせる（相手を閉じると書き込みは EPIPE で戻る。戻らなくても `SEND_TIMEOUT` で戻る）
         unsafe { libc::close(rx) };
         worker.join().unwrap();
         unsafe { libc::close(tx) };

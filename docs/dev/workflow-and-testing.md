@@ -69,6 +69,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、
   io_uring を必須にしない（ビルドのサンドボックスは io_uring を拒否する。可用性を見てスキップ）。
+- 自己完結型 E2E の起動の待ちは、ポートが開いたら終わる待ちにして期限を長めに取る（Proxy-Wasm のモジュールを読む構成は
+  `WASM_STARTUP`。NetBSD・OpenBSD は常に Pulley で読み込みが遅い。B-637）。起動のログの行はポートが開いた後にロガーのスレッドが
+  書くので、ログの行を確かめるときは `wait_until` で待つ（ポートが開いた直後に 1 度だけ読まない。B-638）。
 - E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
 - 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・

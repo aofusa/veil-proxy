@@ -259,6 +259,15 @@ impl ModuleRegistry {
         Engine::new(&config)
     }
 
+    /// 試験用: `config` から製品と同じ設定（[`Self::create_engine`]）のエンジンを作る（B-634）。素の `wasmtime::Config` で
+    /// 作ると、OpenBSD ではファイバーのスタックが `MAP_STACK` でなく、ファイバーへ切り替えた所で SIGSEGV になる。Pulley の OS
+    /// では計り方の既定（fuel の有無）も違う。計り方に頼る試験は `config.metering` を明示する。エポックの割り込みは常に
+    /// 有効なので、ゲストを呼ぶ前にストアへ締切を入れる（入れないと最初の検査でトラップする。`metering::arm` も入れる）
+    #[cfg(test)]
+    pub(crate) fn test_engine(config: &WasmConfig) -> Engine {
+        Self::create_engine(config).expect("engine")
+    }
+
     /// Load a module
     fn load_module(
         &mut self,

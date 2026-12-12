@@ -16,6 +16,10 @@
 - `reactor/tcp/` にメソッドを足すときは `unix.rs` と `windows.rs` の両方に足す（B-69）。
 - `cfg(unix)` は macOS で通ることを意味しない（`SOCK_NONBLOCK` 等は無い。B-81）。新しい `socket`/`accept` 系は
   `reactor/tcp/unix.rs` の `create_nonblocking_socket` の macOS 分岐を参照する。
+- macOS・NetBSD の `send`/`sendmsg` は `MSG_DONTWAIT` を見ない（ブロッキングのソケットでは空きを待つ。`O_NONBLOCK` だけを見る。
+  NetBSD は AF_UNIX・TCP とも）。reactor の `TcpStream` にするソケットは必ずノンブロッキングで作る（`accept4(SOCK_NONBLOCK)`・
+  `create_nonblocking_socket`）。`Drop` で送る close_notify（`tls_writev::NoWaitWriter`）はそれを前提に待たない。書き込みごとの
+  `fcntl` で補わない（B-635）。
 - 非 unix でも型として存在するフィールドを見る分岐にも `cfg(unix)` が要る（F-170）。
 - プラットフォーム限定関数だけが使う定数にも同じ `cfg` を付ける（`allow(dead_code)` で黙らせない）。
 - FreeBSD の `aio` feature は使わない（B-63）。FreeBSD で `jemalloc` feature（tikv-jemalloc）は使わない
@@ -25,6 +29,10 @@
   OpenBSD = pledge/unveil、NetBSD = chroot + 特権降格のみ（F-140）、macOS = Seatbelt。非対象 OS のキーは警告して無視。
 - WASM: OpenBSD は Pulley + OnDemand + `MAP_STACK` スタック（B-52）。NetBSD 全アーキ・FreeBSD/OpenBSD aarch64 は
   vendoring 版 wasmtime（`third_party/wasmtime`）をターゲット別依存で選び常に Pulley（B-55）。NetBSD は `paxctl +m` が必要（B-60）。
+- Proxy-Wasm の単体試験のエンジンは `registry::ModuleRegistry::test_engine`（製品の `create_engine` そのもの）で作る。
+  素の `wasmtime::Config` は OpenBSD でファイバーへ切り替えた所で SIGSEGV になり、Pulley の OS では計り方の既定（fuel）も違う。
+  計り方に頼る試験は `metering` を明示し、ストアには締切を入れる。`fuel` の燃料（約 1M で 1 ms）はネイティブのコードの目安で、
+  Pulley では何倍も掛かる。燃料を使い切らせる試験は、実時間の上限（1 秒）より十分早く尽きる量にする（B-634）。
 ### io_uring の実行器・Future の待ち方
 
 - io_uring の TCP・splice の Future は SQE を積むだけで、提出は実行器の park の `submit_and_wait` がまとめて行う（`submit_sqes()` を Future で呼ばない。

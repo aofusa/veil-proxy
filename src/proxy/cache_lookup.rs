@@ -229,6 +229,8 @@ fn x_cache_value(hit: &CacheHit) -> &'static [u8] {
 
 /// 保存したヘッダのうち当たりの応答へ載せるもの（304 は [`kept_in_304`] だけ。`remove_response_headers` と、自分の
 /// `server` を付ける応答では上流の `server` を除く）
+// BSD のゲストの clippy 1.96 は `nonminimal_bool` を出す（1.99 は出さない）。当たりの経路なので式は書き換えない（B-633）
+#[allow(clippy::nonminimal_bool)]
 #[inline]
 fn hit_keeps(
     hit: &CacheHit,

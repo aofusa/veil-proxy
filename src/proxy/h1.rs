@@ -3057,28 +3057,43 @@ mod b186_overflow_tests {
         true
     }
 
+    /// 片方向へ読まずに溜める量の最大（Wasm のローカル応答の 40KiB の本文と約 2KiB のヘッダ）より十分大きいバッファの大きさ
+    const MIN_BUFFER: libc::c_int = 64 * 1024;
+
     /// (サーバ側の非ブロッキング `TcpStream`, クライアント側の同期 `UnixStream`)
     fn pair() -> (crate::runtime::tcp::TcpStream, UnixStream) {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: fds は 2 要素の有効な配列
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         assert_eq!(rc, 0);
-        // B-477: 試験は同じスレッドで本文を先に全部書いてから読む。AF_UNIX の送受信バッファの既定が 8KiB の BSD・macOS
-        // （Linux は 200KiB ほど）では 20〜30KiB の本文の書き込みが読み手を待って止まるので、両端のバッファを広げる
+        // B-477: 試験は同じスレッドで本文を先に全部書いてから読む（応答も書き終えてから読む）。AF_UNIX の送受信バッファの
+        // 既定が 8KiB の BSD・macOS（Linux は 200KiB ほど）では 20〜40KiB の書き込みが読み手を待って止まるので、両端の
+        // バッファを広げる。B-636: BSD は上限を超える値を ENOBUFS で断る（NetBSD の AF_UNIX は約 230KiB まで）ので、断られたら
+        // 1/8 ずつ下げて通る最大の値にする（製品の UDP と同じ。B-95）。`MIN_BUFFER` でも断られたら試験が成り立たない
         for fd in fds {
             for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-                let size: libc::c_int = 256 * 1024;
-                // SAFETY: fd は socketpair が返した有効なソケット。size は c_int を指し長さはその大きさ
-                let rc = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        opt,
-                        &size as *const libc::c_int as *const libc::c_void,
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    )
-                };
-                assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
+                let mut size: libc::c_int = 256 * 1024;
+                loop {
+                    // SAFETY: fd は socketpair が返した有効なソケット。size は c_int を指し長さはその大きさ
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            opt,
+                            &size as *const libc::c_int as *const libc::c_void,
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        )
+                    };
+                    if rc == 0 {
+                        break;
+                    }
+                    let e = std::io::Error::last_os_error();
+                    assert!(
+                        e.raw_os_error() == Some(libc::ENOBUFS) && size > MIN_BUFFER,
+                        "setsockopt({size}): {e}"
+                    );
+                    size = (size - size / 8).max(MIN_BUFFER);
+                }
             }
         }
         // SAFETY: socketpair が返した有効な fd
