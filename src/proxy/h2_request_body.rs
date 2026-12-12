@@ -162,7 +162,7 @@ pub(super) fn build_h2_static_response(
     validators: &crate::static_response::Validators,
     security: &SecurityConfig,
     compression: &CompressionConfig,
-    static_ctx: Option<(&Path, &cache::StaticContentCacheConfig)>,
+    static_ctx: Option<crate::static_response::StaticCtx<'_>>,
     memory: Option<&crate::static_response::MemoryContent>,
     force_vary: bool,
 ) -> (u16, Vec<(Bytes, Bytes)>, Bytes) {

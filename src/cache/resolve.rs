@@ -257,6 +257,20 @@ fn note_root_identities(roots: &[PathBuf]) -> bool {
     changed
 }
 
+/// ディスクの監視のスレッドが開き直したルート `root` の今の先（デバイス・inode）を記録する（B-584）。
+///
+/// 以前は記録を変えなかったので、監視が追った付け替えの後の最初のリロードが、同じ付け替えをもう一度「別のディレクトリを
+/// 指すようになった」と数え、info を出して静的配信のキャッシュを全部捨て直した。呼び出し側は開き直しの排他（`REOPEN`）を
+/// 握ったまま呼ぶ（ロックの順は `REOPEN` → `ROOT_IDENTITIES`。逆の順に取る箇所は無い）
+#[cfg(all(target_os = "linux", feature = "cache"))]
+fn record_root_identity(root: &Path, id: (u64, u64)) {
+    let mut known = ROOT_IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    match known.iter_mut().find(|(p, _)| p == root) {
+        Some((_, old)) => *old = id,
+        None => known.push((root.to_path_buf(), id)),
+    }
+}
+
 /// canonicalize で得たパスを開く（canonicalize の経路の open。offload の中で呼ぶ）。設定の静的ルートの下なら、
 /// ルートからどの段でもシンボリックリンクをたどらずに開く（`canonicalize` と open の間に途中の段をシンボリックリンクへ
 /// 入れ替えられても外を開かない）。どのルートの下でもなければ名前で開く（呼び出し側の封じ込めの検査が断る）
@@ -857,7 +871,14 @@ mod linux_impl {
     pub(super) fn reopen_root(root: &Path) -> Option<Reopen> {
         let r = LINUX_ROOTS.get()?.iter().find(|r| r.root == root)?;
         let _serial = lock_reopen();
-        Some(reopen(r))
+        let result = reopen(r);
+        // B-584: 次のリロードが同じ付け替えを数え直さないよう、今の先を記録する（開き直しの排他の中で）
+        if matches!(result, Reopen::Replaced) {
+            if let Ok(id) = fd_identity(r.dirfd) {
+                super::record_root_identity(&r.root, id);
+            }
+        }
+        Some(result)
     }
 
     fn warn_skip(root: &Path, reason: &str) {
