@@ -20,12 +20,11 @@ drop_privileges_group = "nonroot"
 enable_seccomp = true
 enable_landlock = true
 seccomp_mode = "filter"
-# 証明書と鍵のリロードは Landlock の外のスレッドが行うので、置き場所をこの許可に入れなくても差し替えは動く。
-# この設定は /run/secrets と /etc/veil を入れているので、ワーカーも鍵を読める。
+# 証明書と鍵は起動ではサンドボックスの前に読み、リロードは Landlock の外のスレッドが行うので、置き場所
+# （/run/secrets・/etc/veil）をこの許可に入れない。入れるとワーカーも秘密鍵を読める（起動時に警告が出る）。
+# 配信するファイルを置くディレクトリだけを足す。
 landlock_read_paths = [
   "/var/www",
-  "/etc/veil",
-  "/run/secrets",
   "/etc/resolv.conf",
   "/etc/hosts",
   "/etc/nsswitch.conf",

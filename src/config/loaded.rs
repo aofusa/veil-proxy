@@ -1016,6 +1016,11 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     // 設定ファイルのバリデーション
     validate_config(&config)?;
     warn_unbuilt_sections(&config);
+    // F-344: Landlock の許可の下にある秘密鍵の警告（起動だけ。ruleset はリロードで変わらないので、リロードでは出さない）
+    #[cfg(target_os = "linux")]
+    for msg in landlock_private_key_warnings_in(&config_str, &config.security) {
+        warn!("{}", msg);
+    }
     let listeners = normalize_listeners(&config)?;
     // リロードの比較の基準（最初に読んだ設定を残す）
     let _ = STARTUP_LISTENERS.set(ListenerSettings::from_config(&config));

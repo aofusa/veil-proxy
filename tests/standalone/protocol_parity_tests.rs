@@ -2053,9 +2053,14 @@ fn f314_http3_session_resumption_across_workers() {
 /// B-508 の試験の veil。Landlock を有効にし（seccomp は切る）、`landlock_read_paths` は既定のまま、
 /// `landlock_write_paths` は空にする（既定の `/tmp` は読み取りも許すので、証明書が `/tmp` の下にあると素通りで通る）。
 /// 証明書のディレクトリは許可のどこにも入れない。ログは標準出力へ出す（ファイルへ出すと親のディレクトリが書き込みの許可に足される）。
-/// 戻り値は veil と `Ports`。Landlock が使えない環境では `None`
+/// 戻り値は veil と `Ports`。Landlock が使えない環境では `None`。`read_extra` は `landlock_read_paths` の先頭に足す
+/// 要素（F-344 の試験が証明書のディレクトリを足す。B-508 は空）
 #[cfg(all(feature = "http3", target_os = "linux"))]
-fn start_b508(dir: &std::path::Path, tls_extra: &str) -> Option<(VeilProcess, Ports)> {
+fn start_b508(
+    dir: &std::path::Path,
+    tls_extra: &str,
+    read_extra: &str,
+) -> Option<(VeilProcess, Ports)> {
     let ports = Ports::alloc();
     let config = format!(
         r#"
@@ -2076,7 +2081,7 @@ enabled = true
 [security]
 enable_seccomp = false
 enable_landlock = true
-landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64"]
+landlock_read_paths = [{read_extra}"/etc", "/usr", "/lib", "/lib64"]
 landlock_write_paths = []
 [[route]]
 [route.conditions]
@@ -2136,13 +2141,19 @@ fn b508_landlock_reload(sighup: bool) {
     } else {
         "auto_reload = true\nreload_interval_secs = 1"
     };
-    let Some((veil, ports)) = start_b508(dir.path(), extra) else {
+    let Some((veil, ports)) = start_b508(dir.path(), extra, "") else {
         return;
     };
     assert!(
         veil.log()
             .contains("Landlock filesystem restrictions applied"),
         "Landlock was not applied\n{}",
+        veil.log()
+    );
+    // F-344: 鍵のディレクトリは許可の外なので、鍵の警告は出ない
+    assert!(
+        !veil.log().contains("workers can read the private key"),
+        "{}",
         veil.log()
     );
 
@@ -2230,6 +2241,63 @@ fn b508_landlock_does_not_need_the_certificate_directory() {
 #[test]
 fn b508_landlock_does_not_need_the_certificate_directory_sighup() {
     b508_landlock_reload(true);
+}
+
+/// F-344: 秘密鍵のディレクトリを Landlock の許可に入れた設定では、起動と `veil -t` が鍵のディレクトリごとに 1 回だけ
+/// 警告する（誤りにはしない）。警告のとおり、ワーカーは鍵のファイルを返せてしまう。許可から外すと警告は出ない
+/// （B-508 の試験は外した配置で、ワーカーが鍵を返せないことを確かめる）
+#[cfg(all(feature = "http3", target_os = "linux"))]
+#[test]
+fn f344_private_key_under_a_landlock_path_is_warned() {
+    let dir = tempfile::tempdir().unwrap();
+    replace_server_cert(dir.path());
+    let p = tp(dir.path());
+    let warning = format!("Landlock: workers can read the private key in {p} (tls.key_path)");
+    let Some((veil, ports)) = start_b508(dir.path(), "", &format!("\"{p}\", ")) else {
+        return;
+    };
+    let log = veil.log();
+    assert_eq!(log.matches(warning.as_str()).count(), 1, "{log}");
+    assert!(
+        log.contains(&format!("through \"{p}\" in landlock_read_paths")),
+        "{log}"
+    );
+    let leaked = http1_get(ports.clear, "/certdir/server.key").unwrap();
+    assert!(
+        leaked.status == 200 && String::from_utf8_lossy(&leaked.body).contains("PRIVATE KEY"),
+        "the key directory is allowed, so a worker should read the key: {}\n{}",
+        leaked.status,
+        veil.log()
+    );
+    drop(veil);
+
+    let cfg = dir.path().join("config.toml");
+    let check = || {
+        let out = std::process::Command::new(veil_bin())
+            .arg("-t")
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "veil -t failed\n{text}");
+        text
+    };
+    let text = check();
+    assert_eq!(
+        text.matches(format!("veil: warning: {warning}").as_str())
+            .count(),
+        1,
+        "{text}"
+    );
+    let listed = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, listed.replace(&format!("\"{p}\", "), "")).unwrap();
+    let text = check();
+    assert!(!text.contains("workers can read the private key"), "{text}");
 }
 
 /// F-314: `[tls] cipher_suites` の TLS 1.3 の暗号が HTTP/3 にも効く（Linux。他の OS は TLS 1.3 の暗号を絞る設定を

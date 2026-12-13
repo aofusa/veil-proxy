@@ -703,6 +703,13 @@ TLS の証明書は作らない（既定の設定は `127.0.0.1:8080` の平文�
 - **MemoryDenyWriteExecute なし** — `full` ビルドの WASM 実行に必要
 - **LogsDirectory / CacheDirectory** — `/var/log/veil`, `/var/cache/veil`
 - **ReadOnlyPaths=/etc/veil**（0.8.x 以前の `/var/etc/veil` もあれば） — 設定・証明書は読み取り専用
+- **Landlock の許可に `/etc/veil` を入れない** — 同梱の設定（`packaging/defaults/security/linux-package.toml`・
+  `linux-container.toml` と生成物 `packaging/container/config.toml`）の `landlock_read_paths` は、設定・証明書・秘密鍵を置く
+  `/etc/veil` を挙げない。veil は起動ではサンドボックスの前に、リロード・ACME の発行では Landlock の外のスレッドで読むので、
+  ワーカーには要らず、入れるとワーカーに秘密鍵を読ませる許可だけが残る（Landlock は許可したディレクトリの子だけを除けない）。
+  ワーカーが要求の処理で開くのは、配信するファイルのディレクトリ・キャッシュとバッファの置き場所・名前解決のファイル・
+  共有ライブラリだけ。`/etc/veil` の直下など、挙げていないディレクトリから静的ファイルを配信するなら、そのディレクトリを
+  `landlock_read_paths` に足す。秘密鍵が許可したパスの下にあると、veil は起動時（と `veil -t`）に鍵のディレクトリごとに警告する
 - **User= なし（root で起動）・CapabilityBoundingSet / AmbientCapabilities** — 起動時の sandbox（`CAP_SYS_ADMIN`）と
   `drop_privileges`（`CAP_SETUID`・`CAP_SETGID`）のため。veil は降格の前にリスナーを bind するので、同梱の設定
   （`drop_privileges_user = "veil"`）のまま 1024 未満のポートも使える（降格でケイパビリティは全部消える。

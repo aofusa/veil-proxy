@@ -71,6 +71,9 @@ format = "text"
 
 [security]
 # The pod runs as non-root (65532) from the start; veil adds its own seccomp filter and Landlock.
+# /etc/veil (this configuration and the TLS Secret) is not listed: veil reads it before the sandbox and reloads the
+# certificate outside it, so the workers cannot read the private key. Add a directory only if veil serves files
+# from it.
 allow_security_failures = false
 enable_seccomp = true
 seccomp_mode = "filter"
@@ -78,7 +81,6 @@ enable_landlock = true
 enable_sandbox = false
 landlock_read_paths = [
   "/var/www",
-  "/etc/veil",
   "/etc/resolv.conf",
   "/etc/hosts",
   "/etc/nsswitch.conf",

@@ -74,6 +74,7 @@ docker build -f docker/Dockerfile.glibc --build-arg CARGO_FEATURES=full-containe
 | 動的なルート | [VDS](vds.md)。`veil-vds-snapshot` ConfigMap を更新すると、kubelet が 1 分程度で制御プレーンへ同期し、制御プレーンが gRPC のストリームで veil へ押し出して veil が適用する |
 | 停止 | SIGTERM で受付を止め、アイドルなキープアライブ接続はすぐ閉じ、残りを `graceful_shutdown_timeout_secs` 内に終える（`terminationGracePeriodSeconds` より短くする） |
 | 堅牢化 | 非 root（65532）・読み取り専用ルート FS・全 capability を落とし・`RuntimeDefault` seccomp で動きます。veil 自身の seccomp・Landlock も有効のまま |
+| Landlock と鍵 | マニフェストと Helm チャートは `/etc/veil`（ConfigMap・TLS の Secret・VDS のトークン）を `landlock_read_paths` に入れない。veil はこれらをサンドボックスの前に読み、リロードでは Landlock の外で読むので、ワーカーは秘密鍵を読めない。挙げていないディレクトリ（`/etc/veil` の下も含む）から静的ファイルを配信するなら、そのディレクトリを `landlock_read_paths` に足す。秘密鍵が許可したパスの下にあると、veil は起動時に警告する（[セキュリティ](security.md)） |
 
 ## メッシュでの注意
 

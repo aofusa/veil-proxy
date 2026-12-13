@@ -359,6 +359,10 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 > threads that handle network traffic. Two conditions still apply: when veil drops privileges, the reload runs as the
 > drop user, so the files must be readable by that user; and the built-in `landlock_read_paths` already contains
 > `/etc`, so a key under `/etc` stays readable by the workers unless you narrow that list. Landlock is off by default.
+> When Landlock is enabled and a private key is under a path in `landlock_read_paths` or `landlock_write_paths`,
+> veil logs a warning at startup (and `veil -t` prints it) naming the key directory and the entry that exposes it.
+> The configurations that come with veil (packages, container image, Kubernetes, Helm) leave the key directories
+> (`/etc/veil`, `/run/secrets`) out of `landlock_read_paths`.
 
 ## Certificates and Keys in Containers
 
@@ -379,10 +383,10 @@ auto_reload = true
 reload_interval_secs = 10
 
 [security]
-# The certificate and key do not need to be listed here: the reload runs outside Landlock. With /run/secrets
-# left out, the workers cannot read the key. List only what the workers themselves read. A key under a listed
-# directory (such as /etc/veil/tls on Kubernetes) stays readable by the workers.
-landlock_read_paths = ["/etc/veil", "/var/www"]   # plus the system paths: see examples/container/config.toml
+# The certificate and key do not need to be listed here: the reload runs outside Landlock. With /run/secrets and
+# /etc/veil left out, the workers cannot read the key. List only what the workers themselves read, such as the
+# directories you serve files from. A key under a listed directory stays readable by the workers.
+landlock_read_paths = ["/var/www"]   # plus the system paths: see examples/container/config.toml
 ```
 
 Only the *location* of a certificate may be set through `VEIL_OVERRIDE_<n>` (for example

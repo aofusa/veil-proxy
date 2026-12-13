@@ -858,7 +858,11 @@ watch = false
 #
 # enable_landlock = true
 
-# 読み取り専用パス（設定ファイル、ライブラリ等）
+# 読み取り専用パス（ワーカーが要求の処理で開くファイル・ライブラリ等）
+# 設定ファイル・証明書と秘密鍵（[tls] key_path・tls_client_key・[vds] client_key・[acme] storage_dir）は入れない。
+# 起動ではサンドボックスの前に読み、リロード・ACME の発行は Landlock の外のスレッドが行うので要らず、入れると
+# ワーカーも秘密鍵を読める（Landlock は許可したディレクトリの子だけを除けない）。秘密鍵がこの許可（と、読み取りも
+# 許す landlock_write_paths）の下にあると、起動と veil -t が鍵のディレクトリごとに警告する。
 # landlock_read_paths = [
 #   # ファイル配信ディレクトリ（プロキシ機能のみであれば不要）
 #   "/var/www",
@@ -868,7 +872,6 @@ watch = false
 #   # "/var/tmp/veil",
 #   
 #   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ。ファイル配信のみであれば不要）
-#   "/etc/veil",
 #   "/etc/resolv.conf",
 #   "/etc/hosts",
 #   "/etc/nsswitch.conf",
@@ -1025,7 +1028,6 @@ watch = false
 #   "/var/www",
 #   "/var/cache/veil",
 #   "/var/tmp/veil",
-#   "/etc/veil",
 #   "/etc/resolv.conf",
 #   "/etc/hosts",
 #   "/etc/nsswitch.conf",
@@ -1193,7 +1195,6 @@ watch = false
 #   "/var/www",
 #   "/var/cache/veil",
 #   "/var/tmp/veil",
-#   "/etc/veil",
 #   "/etc/resolv.conf",
 #   "/etc/hosts",
 #   "/etc/nsswitch.conf",

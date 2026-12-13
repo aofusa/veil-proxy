@@ -1,5 +1,8 @@
 # systemd starts veil as root; it binds its listeners (ports below 1024 work), drops to the veil user and then
 # applies its own seccomp filter and Landlock (only the paths below are readable / writable afterwards).
+# /etc/veil (the configuration, certificates and keys) is not listed: veil reads them before the sandbox and
+# reloads them outside it, so the workers cannot read the private keys. Add a directory here only if veil serves
+# files from it.
 allow_security_failures = false
 drop_privileges_user = "veil"
 drop_privileges_group = "veil"
@@ -9,7 +12,6 @@ enable_landlock = true
 enable_sandbox = false
 landlock_read_paths = [
   "@WWW_PATH@",
-  "/etc/veil",
   "/var/cache/veil",
   "/var/tmp/veil",
   "/etc/resolv.conf",

@@ -22,7 +22,7 @@ Process can declare "from now on, I will only access these directories."
 ```toml
 [security]
 enable_landlock = true
-landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
+landlock_read_paths = ["/var/www", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 ```
 
@@ -131,7 +131,17 @@ Because of this, the certificate and key (and `client_ca`) do not need to be in 
 before the sandbox at startup and a reload reads them outside Landlock. Leaving them out keeps the private key
 unreadable from the workers. After a privilege drop these threads run as the drop user, so the files must be readable
 by that user. A key under a directory that `landlock_read_paths` already lists (such as the default `/etc`) stays
-readable by the workers.
+readable by the workers, and so does a key under `landlock_write_paths` (those paths are readable too). Landlock
+cannot exclude a child of an allowed directory, so keep the keys in a directory that is not listed. When Landlock is
+enabled and a private key (`[tls] key_path`, `tls_client_key`, `[vds] client_key`, or `[acme] storage_dir` with ACME
+enabled) is under a listed path, veil logs a warning at startup, and `veil -t` prints it, once per key directory. It is
+only a warning: veil still starts.
+
+The configurations that come with veil (the Linux packages, the container image, `examples/container`, the
+Kubernetes manifests and the Helm chart) do not list the directories that hold the configuration, certificates and
+keys (`/etc/veil`, `/run/secrets`). If you serve static files from a directory that is not listed, such as a page
+placed directly under `/etc/veil`, add that directory to `landlock_read_paths`; otherwise the workers cannot open the
+files.
 
 Name resolution (upstream host names, and the VDS server when it is given by host name) runs on the file offload pool,
 so it needs `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be readable under Landlock. `/etc` is in the
@@ -459,8 +469,9 @@ Landlock. The generated configuration serves `/usr/share/veil/www/`; `--www-dir 
 `render-defaults.sh` makes the route and the Landlock read path use another directory (then copy `www/` into DIR instead of `/usr/share/veil/www/`).
 
 The generated configuration serves plaintext HTTP/1.1 and h2c on `127.0.0.1:8080` only. To serve TLS too, put the
-certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) and the generated
-`landlock_read_paths` already let veil read, and make them readable by the `veil` group (that also lets the workers read the key, because `/etc/veil` is in the allow-list; the reload itself does not need it). veil reads them
+certificate and key under `/etc/veil`, which the unit (`ReadOnlyPaths=/etc/veil`) lets veil read, and make them
+readable by the `veil` group. The generated `landlock_read_paths` does not list `/etc/veil`, so the workers cannot
+read the key; veil reads it before the sandbox at startup and in a thread outside Landlock on a reload. veil reads them
 again after it has dropped privileges: on SIGHUP and on `POST /__admin/tls/reload` in every TLS configuration, and
 periodically (when the files change) with `auto_reload = true` or whenever ACME is enabled. Replace the files and
 send SIGHUP:

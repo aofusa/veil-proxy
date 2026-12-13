@@ -408,6 +408,243 @@ pub(super) fn push_unveil_parent_dir(paths: &mut Vec<PathBuf>, file_path: &str) 
     }
 }
 
+// ====================
+// Linux: Landlock の許可の下にある秘密鍵の警告（F-344）
+// ====================
+//
+// 証明書と鍵は、起動ではサンドボックスの前に main が読み、リロード・ACME の発行では Landlock の外のスレッドが読む
+// （B-508・B-514）。ワーカーが鍵を開くことは無いので、`landlock_read_paths`・`landlock_write_paths`（読み取りも許す）に
+// 鍵のあるディレクトリを入れると、ワーカーに鍵を読ませる許可だけが残る。Landlock は許可したディレクトリの子だけを
+// 除けないので、設定のロード（起動・`veil -t`）で鍵のディレクトリごとに 1 回だけ警告する（誤りにはしない）。
+// リロードでは出さない（ruleset は起動時に決まり、リロードで変わらない）。要求の経路には何も載せない。
+
+/// 設定が指す秘密鍵（または秘密鍵を置くディレクトリ）
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PrivateKeyRef {
+    /// 設定のキー（`tls.key_path`・`upstreams.api.tls_client_key`・`route[0].action.tls_client_key` など）
+    label: String,
+    /// 設定に書かれたパス（相対なら起動時のカレントディレクトリから）
+    path: PathBuf,
+    /// ディレクトリそのもの（`[acme] storage_dir` のアカウント鍵の置き場所）
+    is_dir: bool,
+}
+
+/// 生の設定（上書きの合成後）から秘密鍵のパスを集める。
+///
+/// `[tls] key_path`・任意の深さの `tls_client_key`（`[upstreams.*]`・ルートの Proxy）・`[vds] client_key`・
+/// `[acme] enabled = true` のときの `storage_dir`（アカウント鍵。ACME が書く証明書の鍵は `[tls] key_path`）。
+/// 空文字は除く。メッシュのデータプレーンの鍵は環境変数と制御プレーンから来るので対象外。
+#[cfg(target_os = "linux")]
+fn collect_private_key_refs(raw: &toml::Value) -> Vec<PrivateKeyRef> {
+    fn push(out: &mut Vec<PrivateKeyRef>, label: String, v: Option<&toml::Value>, is_dir: bool) {
+        if let Some(s) = v.and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                out.push(PrivateKeyRef {
+                    label,
+                    path: PathBuf::from(s),
+                    is_dir,
+                });
+            }
+        }
+    }
+    fn walk(v: &toml::Value, at: &str, out: &mut Vec<PrivateKeyRef>) {
+        match v {
+            toml::Value::Table(t) => {
+                for (k, v) in t {
+                    let label = if at.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{at}.{k}")
+                    };
+                    if k == "tls_client_key" {
+                        push(out, label, Some(v), false);
+                    } else {
+                        walk(v, &label, out);
+                    }
+                }
+            }
+            toml::Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(v, &format!("{at}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    push(
+        &mut out,
+        "tls.key_path".into(),
+        raw.get("tls").and_then(|t| t.get("key_path")),
+        false,
+    );
+    walk(raw, "", &mut out);
+    push(
+        &mut out,
+        "vds.client_key".into(),
+        raw.get("vds").and_then(|t| t.get("client_key")),
+        false,
+    );
+    #[cfg(feature = "acme")]
+    if let Some(acme) = raw.get("acme") {
+        if acme.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+            let default_dir = toml::Value::String(crate::acme::AcmeConfig::default().storage_dir);
+            push(
+                &mut out,
+                "acme.storage_dir".into(),
+                Some(acme.get("storage_dir").unwrap_or(&default_dir)),
+                true,
+            );
+        }
+    }
+    out
+}
+
+/// Landlock が規則を付けるのと同じ実体のパス（相対パスは `cwd` から。シンボリックリンクと `..` を解決する）。
+///
+/// Landlock の規則は、許可のパスを開いた先（シンボリックリンクを辿った先）の inode に付き、ワーカーが開くファイルも
+/// 辿った先の実体で判定されるので、両方を実体のパスで比べる。まだ無いパス（作られる前の ACME の置き場所など）は、
+/// 在る一番深い祖先を実体にして、残りを足す。
+#[cfg(target_os = "linux")]
+fn landlock_real_path(p: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let comps: Vec<Component> = abs.components().collect();
+    for n in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..n].iter().collect();
+        // 理由付き allow: 設定のロード（起動・`veil -t`）のときだけ呼ぶコールドパス
+        #[allow(clippy::disallowed_methods)]
+        let Ok(mut out) = std::fs::canonicalize(&prefix) else {
+            continue;
+        };
+        for c in &comps[n..] {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(s) => out.push(s),
+                _ => {}
+            }
+        }
+        return out;
+    }
+    abs
+}
+
+/// Landlock を掛ける設定で、ワーカーが読める場所に秘密鍵があれば、鍵のディレクトリごとに 1 つ警告の文を返す。
+///
+/// `raw` は上書きの合成後の生の設定、`security` は解析済みの `[security]`（省略時の既定の許可を含む）、`cwd` は
+/// 相対パスの基準。Landlock を掛けない設定では空。ログの行・`veil -t` の `warning:` は呼び出し側が出す。
+#[cfg(target_os = "linux")]
+pub(super) fn landlock_private_key_warnings(
+    raw: &toml::Value,
+    security: &GlobalSecurityConfig,
+    cwd: &Path,
+) -> Vec<String> {
+    if !security.enable_landlock {
+        return Vec::new();
+    }
+    let keys = collect_private_key_refs(raw);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let section = raw.get("security");
+    let is_default = |name: &str| section.and_then(|s| s.get(name)).is_none();
+    // (設定のキー, 書かれた値, 実体のパス)。読み書きの許可も読み取りを許す
+    let mut entries = Vec::new();
+    for (name, list) in [
+        ("landlock_read_paths", &security.landlock_read_paths),
+        ("landlock_write_paths", &security.landlock_write_paths),
+    ] {
+        for e in list.iter().filter(|e| !e.is_empty()) {
+            entries.push((name, e.as_str(), landlock_real_path(Path::new(e), cwd)));
+        }
+    }
+
+    // 鍵のディレクトリ（書かれたとおりのパスで。利用者が見て分かる形）ごとに、鍵のキーと、それを覆う許可をまとめる
+    let mut by_dir: Vec<(PathBuf, Vec<String>, Vec<String>)> = Vec::new();
+    for key in &keys {
+        let abs = if key.path.is_absolute() {
+            key.path.clone()
+        } else {
+            cwd.join(&key.path)
+        };
+        let dir = if key.is_dir {
+            abs.clone()
+        } else {
+            abs.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| abs.clone())
+        };
+        let real = landlock_real_path(&abs, cwd);
+        let covers: Vec<String> = entries
+            .iter()
+            .filter(|(_, _, r)| real.starts_with(r))
+            .map(|&(name, e, _)| {
+                if is_default(name) {
+                    format!("\"{e}\" in {name} (the default list)")
+                } else {
+                    format!("\"{e}\" in {name}")
+                }
+            })
+            .collect();
+        if covers.is_empty() {
+            continue;
+        }
+        match by_dir.iter_mut().find(|(d, _, _)| *d == dir) {
+            Some((_, labels, all)) => {
+                if !labels.contains(&key.label) {
+                    labels.push(key.label.clone());
+                }
+                for c in covers {
+                    if !all.contains(&c) {
+                        all.push(c);
+                    }
+                }
+            }
+            None => by_dir.push((dir, vec![key.label.clone()], covers)),
+        }
+    }
+
+    by_dir
+        .into_iter()
+        .map(|(dir, labels, covers)| {
+            format!(
+                "Landlock: workers can read the private key in {} ({}) through {}. veil reads certificates and \
+                 keys before the sandbox and reloads them outside it, so they do not need to be listed: replace \
+                 that entry with only the directories workers serve files from, or keep the keys in a directory \
+                 that is not listed",
+                dir.display(),
+                labels.join(", "),
+                covers.join(" and ")
+            )
+        })
+        .collect()
+}
+
+/// 設定の本文から [`landlock_private_key_warnings`] を求める（相対パスはカレントディレクトリから）。解析できない
+/// 設定は空（設定の誤りは呼び出し側の解析が報告する）
+#[cfg(target_os = "linux")]
+pub(super) fn landlock_private_key_warnings_in(
+    config_str: &str,
+    security: &GlobalSecurityConfig,
+) -> Vec<String> {
+    if !security.enable_landlock {
+        return Vec::new();
+    }
+    let Ok(raw) = crate::config_override::apply_to_toml_str::<toml::Value>(config_str) else {
+        return Vec::new();
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    landlock_private_key_warnings(&raw, security, &cwd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +697,306 @@ mod tests {
         assert!(rw.contains(&PathBuf::from("/var/lib/veil/acme")));
         // [acme] があると証明書のディレクトリは書き換える
         assert!(rw.contains(&PathBuf::from("/etc/veil")));
+    }
+}
+
+// F-344: Landlock の許可の下にある秘密鍵の警告と、同梱の設定に鍵のディレクトリを戻させない試験
+#[cfg(all(test, target_os = "linux"))]
+mod landlock_key_tests {
+    use super::*;
+
+    /// 設定の本文（`[security]` を含む）から警告を求める
+    fn warnings(text: &str, cwd: &Path) -> Vec<String> {
+        let raw: toml::Value = toml::from_str(text).unwrap();
+        let security: GlobalSecurityConfig = raw
+            .get("security")
+            .cloned()
+            .unwrap_or_else(|| toml::Value::Table(Default::default()))
+            .try_into()
+            .unwrap();
+        landlock_private_key_warnings(&raw, &security, cwd)
+    }
+
+    fn mkdir(p: &Path) {
+        std::fs::create_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn key_under_an_entry_is_reported_once_per_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        mkdir(&base.join("conf/tls"));
+        mkdir(&base.join("www"));
+        let text = format!(
+            r#"
+            [security]
+            enable_landlock = true
+            landlock_read_paths = ["{b}/www", "{b}/conf", "/usr"]
+            landlock_write_paths = []
+            [tls]
+            cert_path = "{b}/conf/tls/cert.pem"
+            key_path = "{b}/conf/tls/key.pem"
+            [upstreams.api]
+            tls_client_cert = "{b}/conf/tls/up.pem"
+            tls_client_key = "{b}/conf/tls/up.key"
+            [[route]]
+            [route.action]
+            type = "Proxy"
+            url = "https://127.0.0.1:9443"
+            tls_client_key = "{b}/elsewhere/route.key"
+            "#,
+            b = base.display()
+        );
+        let w = warnings(&text, base);
+        // 同じディレクトリの 2 個の鍵は 1 つの警告にまとまり、許可の外の鍵は出ない
+        assert_eq!(w.len(), 1, "{w:?}");
+        let dir = base.join("conf/tls");
+        assert!(
+            w[0].contains(&format!("in {} (", dir.display())),
+            "{}",
+            w[0]
+        );
+        assert!(w[0].contains("tls.key_path"), "{}", w[0]);
+        assert!(w[0].contains("upstreams.api.tls_client_key"), "{}", w[0]);
+        assert!(
+            w[0].contains(&format!(
+                "\"{}/conf\" in landlock_read_paths",
+                base.display()
+            )),
+            "{}",
+            w[0]
+        );
+        assert!(!w[0].contains("(the default list)"), "{}", w[0]);
+        assert!(!w[0].contains("route[0]"), "{}", w[0]);
+
+        // 許可の外へ出した鍵・Landlock を掛けない設定は何も出さない
+        let off = text.replace("enable_landlock = true", "enable_landlock = false");
+        assert!(warnings(&off, base).is_empty());
+        let moved = text.replace(&format!("\"{}/conf\", ", base.display()), "");
+        assert!(
+            warnings(&moved, base).is_empty(),
+            "{:?}",
+            warnings(&moved, base)
+        );
+    }
+
+    #[test]
+    fn route_keys_write_paths_and_the_default_list_are_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        mkdir(&base.join("rw"));
+        let text = format!(
+            r#"
+            [security]
+            enable_landlock = true
+            landlock_write_paths = ["{b}/rw"]
+            [[route]]
+            [route.action]
+            type = "Proxy"
+            url = "https://127.0.0.1:9443"
+            tls_client_key = "{b}/rw/route.key"
+            [vds]
+            client_key = "/etc/veil-test-not-there/vds.key"
+            "#,
+            b = base.display()
+        );
+        let w = warnings(&text, base);
+        assert_eq!(w.len(), 2, "{w:?}");
+        let route = w
+            .iter()
+            .find(|m| m.contains("route[0].action.tls_client_key"))
+            .unwrap();
+        assert!(
+            route.contains(&format!(
+                "\"{}/rw\" in landlock_write_paths",
+                base.display()
+            )),
+            "{route}"
+        );
+        // 書いていない landlock_read_paths は既定（/etc を含む）。まだ無いディレクトリでも在る祖先から判定する
+        let vds = w.iter().find(|m| m.contains("vds.client_key")).unwrap();
+        assert!(
+            vds.contains("\"/etc\" in landlock_read_paths (the default list)"),
+            "{vds}"
+        );
+    }
+
+    #[test]
+    fn entries_and_keys_are_compared_as_real_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        mkdir(&base.join("real/tls"));
+        mkdir(&base.join("other"));
+        mkdir(&base.join("srv/veil"));
+        mkdir(&base.join("srv/veil-tls"));
+        // 許可がシンボリックリンク（Landlock はリンク先に規則を付ける）
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        // 鍵のディレクトリがシンボリックリンク（Kubernetes の Secret の ..data と同じ）
+        std::os::unix::fs::symlink(base.join("real/tls"), base.join("other/tls")).unwrap();
+        let cfg = |entry: &str, key: &str| {
+            format!(
+                "[security]\nenable_landlock = true\nlandlock_read_paths = [\"{entry}\"]\n\
+                 landlock_write_paths = []\n[tls]\nkey_path = \"{key}\"\n"
+            )
+        };
+        let b = base.display();
+        // 許可のリンクの先に鍵がある
+        assert_eq!(
+            warnings(
+                &cfg(&format!("{b}/link"), &format!("{b}/real/tls/k.pem")),
+                base
+            )
+            .len(),
+            1
+        );
+        // 許可の外のパスから、リンクを辿ると許可の下にある鍵
+        assert_eq!(
+            warnings(
+                &cfg(&format!("{b}/real"), &format!("{b}/other/tls/k.pem")),
+                base
+            )
+            .len(),
+            1
+        );
+        // リンクを辿ると許可の外になる鍵（other/tls → real/tls。許可は other だけ）は出ない
+        assert!(warnings(
+            &cfg(&format!("{b}/other"), &format!("{b}/other/tls/k.pem")),
+            base
+        )
+        .is_empty());
+        // 名前の接頭辞が同じだけの別のディレクトリは下ではない
+        assert!(warnings(
+            &cfg(&format!("{b}/srv/veil"), &format!("{b}/srv/veil-tls/k.pem")),
+            base
+        )
+        .is_empty());
+        // 相対パスは基準のディレクトリから。`..` も実体で解決する
+        let w = warnings(&cfg("real", "other/../real/tls/k.pem"), base);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("\"real\" in landlock_read_paths"), "{}", w[0]);
+        assert!(warnings(&cfg("srv/veil", "srv/veil/../veil-tls/k.pem"), base).is_empty());
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn acme_storage_dir_is_a_key_directory() {
+        let text = |storage: &str, enabled: bool| {
+            format!(
+                "[security]\nenable_landlock = true\nlandlock_read_paths = [\"/var/lib\"]\n\
+                 [acme]\nenabled = {enabled}\n{storage}\n"
+            )
+        };
+        let cwd = Path::new("/");
+        // 書かなければ既定の置き場所（/var/lib/veil/acme）
+        let w = warnings(&text("", true), cwd);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("acme.storage_dir"), "{}", w[0]);
+        assert!(warnings(&text("", false), cwd).is_empty());
+        assert!(warnings(&text("storage_dir = \"/srv/acme\"", true), cwd).is_empty());
+    }
+
+    /// 同梱の Linux の設定の `[security]`（パッケージの断片は `[security]` の中身だけで、`@WWW_PATH@` を含む）
+    fn bundled_security(rel: &str) -> Option<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        // 理由: 試験。コンテナのビルドの文脈（.dockerignore のホワイトリスト）には deploy/・examples/container/ が無い
+        #[allow(clippy::disallowed_methods)]
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if !rel.starts_with("packaging/") => {
+                eprintln!("skipped {rel}: {e}");
+                return None;
+            }
+            Err(e) => panic!("{rel}: {e}"),
+        };
+        Some(if rel.starts_with("packaging/defaults/security/") {
+            format!(
+                "[security]\n{}",
+                text.replace("@WWW_PATH@", "/var/www/veil")
+            )
+        } else if rel.ends_with(".tpl") {
+            // Helm の既定の設定の [security]（テンプレートの命令を含まない部分）
+            let start = text
+                .find("\n[security]\n")
+                .expect("[security] in the chart");
+            let end = start
+                + text[start..]
+                    .find("\n[performance]")
+                    .expect("[performance]");
+            text[start..end].to_string()
+        } else {
+            let raw: toml::Value = toml::from_str(&text).unwrap();
+            let mut t = toml::map::Map::new();
+            t.insert("security".into(), raw.get("security").unwrap().clone());
+            toml::to_string(&toml::Value::Table(t)).unwrap()
+        })
+    }
+
+    // 同梱の設定の Landlock の許可に、その配置で秘密鍵を置くディレクトリを入れない（ワーカーに鍵を読ませない）。
+    // 鍵の置き場所は各配置の文書と設定にあるもの
+    #[test]
+    fn bundled_linux_configs_do_not_let_workers_read_private_keys() {
+        let package_keys: &[&str] = &[
+            "/etc/veil/ssl/key.pem",
+            "/etc/veil/tls/key.pem",
+            "/etc/veil/key.pem",
+        ];
+        let container_keys: &[&str] = &[
+            "/etc/veil/ssl/key.pem",
+            "/etc/veil/tls/tls.key",
+            "/run/secrets/tls_key",
+        ];
+        let bundles: &[(&str, &[&str])] = &[
+            (
+                "packaging/defaults/security/linux-package.toml",
+                package_keys,
+            ),
+            ("packaging/defaults/security/linux-user.toml", package_keys),
+            (
+                "packaging/defaults/security/linux-container.toml",
+                container_keys,
+            ),
+            ("packaging/container/config.toml", container_keys),
+            ("examples/container/config.toml", container_keys),
+            ("deploy/kubernetes/base/config.toml", container_keys),
+            ("deploy/helm/veil/templates/_helpers.tpl", container_keys),
+        ];
+        let cwd = Path::new("/");
+        let mut checked = 0;
+        for (rel, keys) in bundles {
+            let Some(security) = bundled_security(rel) else {
+                continue;
+            };
+            for key in *keys {
+                let text = format!(
+                    "{security}\n[tls]\nkey_path = \"{key}\"\n[upstreams.u]\ntls_client_key = \"{key}\"\n"
+                );
+                let w = warnings(&text, cwd);
+                assert!(w.is_empty(), "{rel}: {w:?}");
+            }
+            // ACME の既定の置き場所（アカウント鍵）
+            #[cfg(feature = "acme")]
+            assert!(
+                warnings(&format!("{security}\n[acme]\nenabled = true\n"), cwd).is_empty(),
+                "{rel}: ACME storage_dir"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 4,
+            "only {checked} bundled configurations were found"
+        );
+
+        // 試験が空振りしていない: 鍵のディレクトリを戻すと警告が出る
+        let back = bundled_security("packaging/defaults/security/linux-package.toml")
+            .unwrap()
+            .replace(
+                "landlock_read_paths = [",
+                "landlock_read_paths = [\n  \"/etc/veil\",",
+            );
+        let w = warnings(
+            &format!("{back}\n[tls]\nkey_path = \"/etc/veil/ssl/key.pem\"\n"),
+            cwd,
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 }

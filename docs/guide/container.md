@@ -122,6 +122,11 @@ add its PEM file, e.g. `ca = ["builtin", "/etc/veil/internal-ca.pem"]`
   so ports below 1024 (such as 443 in the TLS example above) work, with `--network host` as well. It installs its
   own seccomp filter and Landlock rules. Mounted files must be readable by uid 65532. Directories outside the built-in Landlock
   list must be added to `[security] landlock_read_paths` ([Security](security.md)).
+- **Keys and Landlock**: the image's default configuration and `examples/container/config.toml` leave `/etc/veil` and
+  `/run/secrets` (where you mount the configuration, certificates and keys) out of `landlock_read_paths`. veil reads
+  them before the sandbox and reloads them outside Landlock, so the workers cannot read the private keys. If you serve
+  static files from another directory, including one placed directly under `/etc/veil`, add that directory to
+  `landlock_read_paths`. veil warns at startup when a private key is under a listed path.
 - **Read-only root filesystem** works. Give `/var/cache/veil` and `/var/tmp/veil` a `tmpfs` if you use the
   cache or request buffering.
 - **Logs**: the application log and the access log go to standard output, errors to standard error

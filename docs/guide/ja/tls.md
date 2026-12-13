@@ -346,6 +346,10 @@ certbot renew --deploy-hook "touch /etc/veil/cert.pem"
 > 秘密鍵を読めないままにできます。次の 2 つの条件は残ります。特権を落とす構成では、リロードは降格先の利用者で動くので、
 > ファイルをその利用者が読める必要があります。また、組み込みの `landlock_read_paths` には `/etc` が入っているので、
 > 鍵を `/etc` の下に置くと、その一覧を狭めない限りワーカーからも読めます。Landlock は既定では無効です。
+> Landlock が有効で、秘密鍵が `landlock_read_paths` か `landlock_write_paths` のパスの下にあると、veil は起動時に
+> 警告をログへ出し（`veil -t` も出します）、鍵のディレクトリと、それを読ませている許可を示します。veil に付いてくる設定
+> （パッケージ・コンテナイメージ・Kubernetes・Helm）は、鍵のディレクトリ（`/etc/veil`・`/run/secrets`）を
+> `landlock_read_paths` に入れていません。
 
 ## コンテナでの証明書・秘密鍵
 
@@ -365,10 +369,10 @@ auto_reload = true
 reload_interval_secs = 10
 
 [security]
-# 証明書と鍵はここに入れなくてよい（リロードは Landlock の外で動く）。/run/secrets を入れなければ、ワーカーは鍵を
-# 読めない。ワーカー自身が読むものだけを並べる。並べたディレクトリの下に置いた鍵（Kubernetes の /etc/veil/tls など）は、
-# ワーカーからも読める。
-landlock_read_paths = ["/etc/veil", "/var/www"]   # ほかにシステムのパス（examples/container/config.toml を参照）
+# 証明書と鍵はここに入れなくてよい（リロードは Landlock の外で動く）。/run/secrets・/etc/veil を入れなければ、
+# ワーカーは鍵を読めない。配信するファイルのディレクトリなど、ワーカー自身が読むものだけを並べる。並べたディレクトリの
+# 下に置いた鍵は、ワーカーからも読める。
+landlock_read_paths = ["/var/www"]   # ほかにシステムのパス（examples/container/config.toml を参照）
 ```
 
 環境変数 `VEIL_OVERRIDE_<n>` で変えてよいのは証明書の**場所**だけです（例:

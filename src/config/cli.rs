@@ -169,6 +169,14 @@ pub fn test_config_file(path: &Path) -> io::Result<()> {
 /// ファイルの誤り・`mode = "memory"` で読めないファイルのある設定も「successful」と報告していた。
 pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     let mut config = check_config_file(path)?;
+    // F-344: 起動と同じ、Landlock の許可の下にある秘密鍵の警告（誤りにはしない）
+    #[cfg(target_os = "linux")]
+    if config.security.enable_landlock {
+        let text = read_config_text(path)?;
+        for msg in super::landlock_private_key_warnings_in(&text, &config.security) {
+            eprintln!("veil: warning: {}", msg);
+        }
+    }
     // 起動と同じ順（`[tls_client] ca` → `[tls]` → ルート → `[wasm]`）。`[tls_client] ca` は上流の mTLS の既定の
     // 信頼アンカーになるので、このスレッドの間だけ未反映の値を見せる（`"system"` はここで OS の信頼ストアを読む）
     let default_ca = crate::trust_store::resolve_default(&config.tls_client.ca)

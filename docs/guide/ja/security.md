@@ -22,7 +22,7 @@
 ```toml
 [security]
 enable_landlock = true
-landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
+landlock_read_paths = ["/var/www", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 ```
 
@@ -129,7 +129,16 @@ Landlock の外のスレッドは、ルールセットの対象にしないフ�
 そのため、証明書・鍵（と `client_ca`）を `landlock_read_paths` に入れる必要はありません。veil は起動時にはサンドボックスの前に読み、
 リロードでは Landlock の外で読みます。入れなければ、ワーカーから秘密鍵を読めないままにできます。特権を落とした後、これらの
 スレッドは降格先の利用者で動くので、ファイルをその利用者が読める必要があります。`landlock_read_paths` が既に挙げているディレクトリ
-（既定の `/etc` など）の下に鍵を置くと、ワーカーからも読めます。
+（既定の `/etc` など）の下に鍵を置くと、ワーカーからも読めます。`landlock_write_paths` の下（読み取りも許します）も同じです。
+Landlock は許可したディレクトリの子だけを除けないので、鍵は許可に挙げていないディレクトリに置いてください。Landlock が有効で、
+秘密鍵（`[tls] key_path`・`tls_client_key`・`[vds] client_key`、ACME を有効にしたときの `[acme] storage_dir`）が許可したパスの
+下にあると、veil は起動時に警告をログへ出し、`veil -t` も同じ警告を出します（鍵のディレクトリごとに 1 回）。警告だけで、
+veil はそのまま起動します。
+
+veil に付いてくる設定（Linux のパッケージ・コンテナイメージ・`examples/container`・Kubernetes のマニフェスト・Helm チャート）は、
+設定・証明書・鍵を置くディレクトリ（`/etc/veil`・`/run/secrets`）を許可に挙げていません。挙げていないディレクトリから静的
+ファイルを配信するとき（`/etc/veil` の直下に置いたページなど）は、そのディレクトリを `landlock_read_paths` に足してください。
+足さないと、ワーカーがそのファイルを開けません。
 
 名前解決（上流のホスト名と、ホスト名で書いた VDS のサーバ）はファイルの offload のプールで行うので、Landlock の下で
 `/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf` を読める必要があります。`/etc` は `landlock_read_paths` の既定に
@@ -443,8 +452,9 @@ veil は root のまま、seccomp も Landlock も無しで動き続けます。
 `render-defaults.sh` の出力先の後に `--www-dir DIR` を付けると、ルートと Landlock の読み取りのパスが別のディレクトリになります（そのときはページを `/usr/share/veil/www/` ではなく DIR へコピーします）。
 
 作られた設定が受けるのは `127.0.0.1:8080` の平文 HTTP/1.1 と h2c だけです。TLS も受けるときは、証明書と鍵を `/etc/veil` の下に
-置きます（unit の `ReadOnlyPaths=/etc/veil` と、作られた `landlock_read_paths` が既に読み取りを許しています）。`veil` グループが
-読めるようにしてください（`/etc/veil` が許可に入っているのでワーカーも鍵を読めます。リロード自体にはその許可は要りません）。veil は特権を落とした後でも、TLS の構成ならいつでも SIGHUP と
+置きます（unit の `ReadOnlyPaths=/etc/veil` が veil に読み取りを許しています）。`veil` グループが読めるようにしてください。
+作られた `landlock_read_paths` は `/etc/veil` を挙げていないので、ワーカーは鍵を読めません。veil は起動時にはサンドボックスの前に、
+リロードでは Landlock の外のスレッドで鍵を読みます。veil は特権を落とした後でも、TLS の構成ならいつでも SIGHUP と
 `POST /__admin/tls/reload` のときに読み直します。`auto_reload = true` のとき（と ACME を有効にしたとき）は、ファイルが変わったときにも
 定期的に読み直します。差し替えたら SIGHUP を送ってください。
 

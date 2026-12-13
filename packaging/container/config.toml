@@ -38,6 +38,9 @@ format = "text"
 
 [security]
 # veil starts as root, binds its listeners, then drops to nonroot, with its own seccomp filter and Landlock.
+# /etc/veil (the configuration, and certificates and keys you mount there) is not listed: veil reads them before the
+# sandbox and reloads them outside it, so the workers cannot read the private keys. Add a directory here only if
+# veil serves files from it.
 allow_security_failures = false
 drop_privileges_user = "nonroot"
 drop_privileges_group = "nonroot"
@@ -49,7 +52,6 @@ landlock_read_paths = [
   "/var/www",
   "/var/cache/veil",
   "/var/tmp/veil",
-  "/etc/veil",
   "/etc/resolv.conf",
   "/etc/hosts",
   "/etc/nsswitch.conf",

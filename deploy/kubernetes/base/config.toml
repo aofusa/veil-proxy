@@ -23,8 +23,10 @@ level = "info"
 enable_seccomp = true
 enable_landlock = true
 seccomp_mode = "filter"
+# /etc/veil（設定・証明書と秘密鍵の Secret・VDS のトークン）は入れない。veil はこれらをサンドボックスの前と
+# Landlock の外のスレッドで読むので、入れるとワーカーに秘密鍵を読ませる許可だけが残る（起動時に警告が出る）。
+# ファイルを配信するなら、そのディレクトリだけを足す。
 landlock_read_paths = [
-  "/etc/veil",
   "/etc/resolv.conf",
   "/etc/hosts",
   "/etc/nsswitch.conf",

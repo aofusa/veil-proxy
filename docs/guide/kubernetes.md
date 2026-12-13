@@ -74,6 +74,7 @@ docker build -f docker/Dockerfile.glibc --build-arg CARGO_FEATURES=full-containe
 | Dynamic routes | [VDS](vds.md): update the `veil-vds-snapshot` ConfigMap; the kubelet syncs it to the control plane within about a minute, the control plane pushes it to veil over a gRPC stream and veil applies it |
 | Shutdown | veil stops accepting on SIGTERM, closes idle keep-alive connections at once and drains the rest within `graceful_shutdown_timeout_secs` (keep it below `terminationGracePeriodSeconds`) |
 | Hardening | runs as non-root (65532) with a read-only root filesystem, all capabilities dropped and `RuntimeDefault` seccomp; veil's own seccomp/Landlock stay enabled |
+| Landlock and keys | the manifests and the Helm chart leave `/etc/veil` (the ConfigMap, the TLS Secret and the VDS token) out of `landlock_read_paths`: veil reads them before the sandbox and reloads them outside Landlock, so the workers cannot read the private key. If you serve static files from a directory that is not listed (including one under `/etc/veil`), add it to `landlock_read_paths`; veil warns at startup when a private key is under a listed path ([Security](security.md)) |
 
 ## Mesh notes
 

@@ -120,6 +120,10 @@ docker run --rm -p 8080:8080 -p 443:443/tcp -p 443:443/udp \
     443 番のような 1024 未満のポートも使えます（`--network host` のときも同じです）。自分の seccomp と Landlock も掛けます。
   - マウントするファイルは uid 65532 が読めるようにします。
   - 内蔵の Landlock の一覧に無いディレクトリは、`[security] landlock_read_paths` に足します（[セキュリティ](security.md)）。
+- **鍵と Landlock**: イメージの既定の設定と `examples/container/config.toml` は、`/etc/veil` と `/run/secrets`（設定・証明書・鍵を
+  マウントする場所）を `landlock_read_paths` に入れていません。veil はこれらをサンドボックスの前に読み、リロードでは Landlock の外で
+  読むので、ワーカーは秘密鍵を読めません。ほかのディレクトリ（`/etc/veil` の直下に置いたものも含みます）から静的ファイルを
+  配信するときは、そのディレクトリを `landlock_read_paths` に足します。秘密鍵が許可したパスの下にあると、veil は起動時に警告します。
 - **読み取り専用のルート**: 動きます。キャッシュやリクエストのバッファリングを使うときは、`/var/cache/veil` と `/var/tmp/veil` に `tmpfs` を与えます。
 - **ログ**: アプリケーションのログとアクセスログは標準出力、エラーは標準エラーに出ます（[可観測性](observability.md)）。
 
