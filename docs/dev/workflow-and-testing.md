@@ -88,6 +88,11 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `--all-targets`）は nightly でしか回らない。`#[cfg(unix)]` でだけ `Drop` を持つ型を明示の `drop(..)` に渡さない（Windows では
   `drop_non_drop`。スコープの終わりまで持つ。B-626 の見直し 3 の `RefusingPort`）。`#[cfg(unix)]` の試験からだけ呼ぶ補助
   （関数・定数・型・`impl`）とその `use` は、同じ `#[cfg(unix)]` を付ける（付けないと Windows で `dead_code`・`unused_imports`）。
+- 自己完結型 E2E を `#[cfg(target_os = "linux")]` にするのは、Linux にしか無いものに依る試験だけ（inotify の監視の
+  動き・`openat2`・`O_PATH`・seccomp・Landlock）。封じ込め（要求はルートのハンドルの下だけを開く）・リロード・1 つのファイルの
+  ルートの試験は、1 段ずつ開く OS（BSD・macOS）でこそ成り立たないといけないので、どの unix でも回す。試験の中の一部の確かめ
+  だけが Linux に依るなら、試験ごとではなくその確かめだけを `cfg` で分ける（B-621 の 2 回目: ほぼ全部が Linux だけで、BSD では
+  単体の試験しか回っていなかった）。
 - `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、
@@ -122,6 +127,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 同じバイナリの A/A の広がりが判定したい差より大きい機械（共有の計測機は 10〜20% 動く）では、rps と CPU 時間でなく
   ユーザー空間の要求あたりの命令数（`proxy_ab.py` の `insn_per_req`。1% ほどに収まる）で比べる。システムコールの費用は含まないので
   `sys_us_per_req` で別に見る（F-357）。
+- 要求の経路のシステムコールを足す・減らす変更は、`insn_per_req`（ユーザー空間だけ）では見えないので、要求あたりのシステム
+  コールの表（キャッシュに当たる・ワーカーの上で開く・offload で開くの各経路、変更の前と後）をコードを読んで作り、チケットに
+  載せる（B-621 の 2 回目: `fcntl` が 1 回増えたのを命令数の表は示さなかった。計測で数える列は F-362）。
 - ループバックではサーバの `send(2)` が相手の受信と起床の費用を払う。負荷ツールが回り続ける（`epoll_wait(0)`）とこの費用が消えて
   サーバのシステム時間が半分になるので、固定レートは次の予定まで眠り、全接続を順に使う（`tools/perf/veil-load`。F-295）。
 - 要求あたりの命令数（`insn_per_req`）も計測機の状態で動く。同じ計測の中で、同じバイナリの epoll の `h1_proxy` が、計測機が混んで

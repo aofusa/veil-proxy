@@ -35,7 +35,8 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
 
 - `src/cache/root.rs`（新規。`cache` の feature の有無によらずコンパイルする）:
   - `StaticRoot`: 開いたディレクトリ 1 つ（`resolve::RootDir`。fd・装置と inode・開いたときの正規化したパス）と、プロセスで一意の
-    id を持つ不変の値。1 つのファイルのルートは、正規化したファイルの親を開き、名前を持つ。落とすと fd を閉じ、id を捨てた id の
+    id を持つ不変の値。1 つのファイルのルートは、`path` の親ディレクトリ（途中のリンクはたどる）を開き、設定に書いた名前を
+    そのまま持つ（2 回目で変えた。最初は正規化したファイルの親と、リンクの先の名前を持った）。落とすと fd を閉じ、id を捨てた id の
     積み（ロックの無いスタック）に積む（掃除はしない）。
   - `RootSlot`: 設定の `path`・種類（ディレクトリかファイルか）・版（`AtomicU64`）・最新のハンドル（`ArcSwapOption<StaticRoot>`）。
     `Backend::SendFile` の 7 番目の値（以前の `canonical_base`）が `RootBinding { slot, pinned }` になった。
@@ -49,8 +50,9 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
 - ワーカーのルートの表（`upstream::WORKER_ROUTES`、`for_worker`）は、作るときにハンドルとスロットの版を写す（`RootBinding::pin`）。
   要求は `Rc<RouteTarget>` からハンドルを借り、スロットの版を 1 回読む（`Acquire`）。版が違う（付け替えがあった。まれ）ときだけ
   冷たい経路で最新のハンドルを取り、そのワーカーの表からこのスロットのルートを外す（次の要求が作り直す）。
-  `RouteMatch::Owned`（トラフィック制御が要求ごとに作る `Backend`）は、写していないのでスロットから `load_full` で読む（その経路は
-  もともと要求ごとに `Arc` を複製する）。要求の経路にロックは無い。
+  `RouteMatch::Owned`（トラフィック制御が要求ごとに作る `Backend`）は、表に写していないので、ワーカーごとの写し（スレッドローカルの
+  `Rc`。版が変わったら写し直す）から借りる（2 回目で変えた。最初はスロットから `load_full` で読み、要求ごとに全ワーカー共有の参照
+  カウントを増減した）。要求の経路にロックは無い。
 - 開いていないルート（まだ無い・読めない）: 要求はスロットにハンドルが無ければ offload で 1 回開いてみて（`open_lazily`）、開けた
   ハンドルをスロットへ置く（info の `static files: opened static root ...` を 1 回）。開けなければ 404。ほかのルートのハンドルは
   借りない。
@@ -76,12 +78,13 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   `rel`。`CachedFileInfo` は通常のファイルなら開いた fd を必ず持ち、HTTP/1.1 は名前で開き直さずにその fd で送る
   （`runtime::io::OpenOptions` の静的配信の分岐・`open_canonical`・`CANONICAL_ROOTS`・`sendfile_base_contains`・`RouteContainment`・
   `is_strictest_root`・`LINUX_ROOTS` は無くなった）。
-- `Content-Type` は要求の名前から決める（以前はリンクの先の名前から）。
+- `Content-Type` は要求の名前から決める（以前はリンクの先の名前から）。1 つのファイルのルートは `path` に書いた名前から（2 回目）。
 
 ### キャッシュ
 
 - open_file_cache・静的コンテンツキャッシュ・圧縮結果のキャッシュ・事前圧縮の兄弟の表のキーは、ハンドルの id（8 バイト）と `rel`
-  （`At::with_key` がスタックの 256 バイトの領域に組む。長いものだけヒープ）。別のハンドルを通る要求にはエントリを見せない。
+  （`At::with_key` がスタックの 8 + 1024 バイトの領域に組む。2 回目で、ワーカーの上で開ける長さ〈1024 バイト未満〉まで確保しない
+  大きさにし、領域を 0 で埋めないようにした。長いものだけヒープ）。別のハンドルを通る要求にはエントリを見せない。
 - 捨てたハンドル（付け替えた前のハンドル・使わなくなったスロットのハンドル）の id のエントリは、監視のスレッドとリロードのスレッド
   だけが掃く（ワーカーの上の Drop は id を積むだけ）。
 
@@ -119,7 +122,9 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   ハンドルが別のディレクトリを指していたら、監視をそのとき開いたディレクトリへ付け直して世代を進める（Linux は `reattach`、
   kqueue は `watch_root`。付けられなければ有効期限だけの動きに戻して次のリロードでやり直す）。ディレクトリのルートだけ（1 つの
   ファイルのルートは親を名前で見るので今までどおり）。開いていないスロット（読み込みで開けなかった）は付け直さない（開いた後の
-  リロードで付け直す）。Windows は今のまま（中身の監視のスレッドへ開き直しを知らせる手段が無い。B-623）。データプレーンは
+  リロードで付け直す）。2 回目で、付け直すのは設定を入れ替えた後（`after_reload`）に移し、kqueue はスロットのハンドルの fd の
+  複製から付け、付けてから前の監視を外すようにした。1 つのファイルのルートも、ファイルのあるディレクトリのルートとして付け直す
+  （下の「2 回目」）。Windows は今のまま（中身の監視のスレッドへ開き直しを知らせる手段が無い。B-623）。データプレーンは
   変わらない（設定の読み込みのときだけ）。
 - 文書: `compression-cache.md`（英日）の **Swapping `path`** に、監視が捉えない変更はリロードで反映され、リロードが監視を
   付け直すこと（Windows は除く）を書いた。F-339 の B-621 の行に (7) として足した。
@@ -192,6 +197,214 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
   （`full`・`full,epoll`）: どちらも 21 件通った。
 - `b621_reload_moves_the_watch`・`b583`・`b546_watch` の繰り返し 20 回: `full`・`full,epoll` とも 20 回通った（1 回 7 件）。
 
+## 2 回目（2026-12-13。独立したレビューと、ほかの OS での最初のビルドの指摘）
+
+### 1 つのファイルのルート（破壊的な変更）
+
+- 事象（レビュー）: 1 つのファイルのルートは、読み込み・監視の開き直し・遅れて開く・登録簿で `path` を正規化し、リンクの先の
+  親ディレクトリと先の名前を持った。`path` の最後の段がリンクなら、ディレクトリに書ける者がリンクを外（`/etc/...` など）へ
+  向けると、次の開き直しからその先を配った（v0.11.0 も読み込みのときに解決した先を配った）。`Content-Type` も先の名前から決まった。
+- 修正: 1 つのファイルのルートは、**ファイルのあるディレクトリのルートを、その 1 つの名前に限ったもの**にした。
+  - ハンドルは `path` の親ディレクトリ（字句の親。途中のリンクはたどる）を開き、名前は設定に書いた名前のまま持つ
+    （`root::file_root_parts`・`open_target`）。名前はどこでも解決しない（`open_target`・`follow`・`open_lazily`・登録簿）。
+  - 要求はハンドルの下で名前を開く（`openat2(RESOLVE_BENEATH)` 等。ディレクトリのルートと同じ入口）。ディレクトリの中にとどまる
+    リンクは要求のたびにたどり（付け替えはリロード無しで次の要求から見える）、外へ出るリンクは開かない（404）。
+  - 読み込みの検査（`config::loaded::check_file_route_stays_in_its_directory`。`veil -t`・起動・リロード）: 名前が外へ出るリンク
+    なら設定の誤り（`File route path '...' resolves to '...', outside the directory that holds it ('...'): ...`）。確かめるだけで、
+    解決した先は使わない。無い `path` は今までどおり設定の誤り（`validate`）。あるのに読めないファイルは warn を 1 回出して続ける
+    （要求は 404）。FreeBSD の capability mode の中のリロードは絶対パスを解決できないので確かめない（要求の open が断る）。
+  - 監視と追従は、ファイルのあるディレクトリのルートと同じ: Linux は途中のリンク（`sync_links`）とそのディレクトリの最後の段
+    （親の `Owner::Parent`）、中身はそのディレクトリだけ（`Owner::FileDir`。配下は見ない）。kqueue は、ハンドルの fd の複製から
+    そのディレクトリを付け、その 1 つの名前だけを見る（`Kind::Dir { only }`）。Windows はそのディレクトリ（配下なし）とその親。
+    ファイルそのものの差し替え・付け替えは世代を増やすだけ（どの OS でも）。
+  - `Content-Type` と事前圧縮の兄弟は設定に書いた名前から（`At::mime` は使っていなかったので消した）。
+  - FreeBSD の capability mode: 起動時の静的配信のディレクトリの表（`STATIC_DIRS`）に、`sendfile` の 1 つのファイルのルートは
+    ファイルのあるディレクトリを入れる（以前は飛ばしたので、ディレクトリのルートの下に無い 1 つのファイルのルートを含むリロードを
+    断った）。開き方はディレクトリのルートと同じ（`open_dir_below_startup_root`）。
+  - サンドボックスの許可（OpenBSD の unveil・macOS の Seatbelt）: `sendfile` の 1 つのファイルのルートはファイルのあるディレクトリを
+    読めるようにする（ルートはそのディレクトリを開き、遅れて開く・監視の開き直し・中のリンクはサンドボックスの後に起きる）。
+    `mode = "memory"` とディレクトリのルートは `path` のまま。**振る舞いの変更**（サンドボックスがプロセスに読ませる範囲が広がる）:
+    v0.11.0 の unveil・Seatbelt はそのファイルだけを許し、FreeBSD の capability mode はそのルートのディレクトリの fd を開かなかった
+    （ディレクトリとして開けないルートは飛ばした）。今は OS のサンドボックスの下で、1 つのファイルのルートはファイルを置いた
+    ディレクトリ全体を読み取りだけで読ませる（そのディレクトリのディレクトリのルートと同じ。macOS の Seatbelt が設定のファイルに
+    ディレクトリごと許すのと同じ方針）。veil に読ませてはいけないファイルはそのディレクトリに置かない、と利用者の文書に書いた。
+  - 登録簿: 1 つのファイルのルートは読み込みのたびに新しいスロット（今までどおり。名前のリンクを付け替えてリロードしたら、前の
+    ハンドルの id で入れたエントリを使わせない）。
+- 文書: `routing.md`（英日）の「Static File (Exact Match)」と「Symbolic Links in `path`」（「リロードまで 404」と「監視が追う」の
+  食い違いを直し、破壊的な変更として書いた）、`compression-cache.md`（英日）の監視の仕組み、`security.md`（英日）の
+  「6. OpenBSD `unveil`, FreeBSD Capsicum and static file routes」と Seatbelt の節、`examples/config.toml`（`enable_unveil`・
+  `capsicum_capability_mode`・`open_file_cache_watch`・File のルートの例）、F-339 の (2)(3)(4)(8)。
+
+### 見直しの追加（2026-12-13。S1〜S3）
+
+- S1（サンドボックスの範囲）: 上の「振る舞いの変更」を `security.md`（英日）に新しい節（6）として書き（unveil・capability mode の
+  下で静的ルートが読ませる範囲。ディレクトリのルート・1 つのファイルのルート〈ファイルを置いたディレクトリ〉・`mode = "memory"`
+  〈ファイルだけ〉。「Changed in 0.12.0」）、Seatbelt の節から指した。`examples/config.toml` の `enable_unveil` にも書いた。
+  BSD の security-e2e（`tools/qemu/bsd-security-e2e-guest.sh`）に 1 つのファイルのルートの確かめを足した（OpenBSD は
+  `enable_unveil = true`、FreeBSD は capability mode。キャッシュと `watch = true`）: (i) 配る、(ii) SIGHUP の後も配る（同じ
+  ディレクトリの 1 つのファイルのルート `/alt.txt` を足したリロードが通ったことを `/alt.txt` で見る。断られたリロードは前の設定の
+  ままなので `/robots.txt` だけでは区別できない）、(iii) 名前を同じディレクトリの別のファイルへ付け替えるとそちらを配る、(iv)
+  ディレクトリの外（別のルートの下でサンドボックスからは読める `www/sf-out.txt`）へ付け替えると 404 で、中へ戻すと戻る。
+  これだけを回すには `SEC_E2E_ONLY=single-file tools/qemu/bsd-vm.sh <openbsd|freebsd> x86_64 security-e2e`（ゲストでは
+  `sh bsd-security-e2e-guest.sh <os> <veil> single-file`）。全部を回すときも OpenBSD・FreeBSD で走る。
+- S2（Kubernetes の ConfigMap・Secret のボリューム）: `dir/..ts1/robots.txt`、`dir/..data -> ..ts1`、
+  `dir/robots.txt -> ..data/robots.txt` の形の試験を足した。単体 `cache::resolve::tests::kubernetes_configmap_volume_layout_opens_through_dot_dot_data`
+  （`..` で始まる名前を `check_rel` が断らないことを固定し、openat2 の経路と 1 段ずつの経路〈`open_by_hint`〉の両方で v1 → kubelet
+  と同じ更新〈`..ts2` に書き、`..data_tmp -> ..ts2` を `..data` の上へ差し替え、`..ts1` を消す〉→ v2）と、自己完結型 E2E
+  `b621_kubernetes_configmap_volume_update_is_followed_by_the_watch`・`b621_kubernetes_configmap_volume_update_is_served_once_the_cache_expires`
+  （どの unix でも。1 つのファイルのルート `/robots.txt` とディレクトリのルート `/cm/*` の両方。設定が読み込めて v1、更新の後は
+  `watch = true` なら有効期限 3600 秒のまま v2、監視なしは有効期限 2 秒の後に v2。全プロトコル）。
+- S3（kqueue と、名前がリンクの 1 つのファイルのルート）: kqueue の中身の監視は設定に書いた名前（`only`）だけで、走査はリンクを
+  たどらないので、リンクの先のファイルのその場の書き換えは見えない（先の差し替え・リンクの付け替えはディレクトリの vnode で見える。
+  inotify・ReadDirectoryChangesW はそのディレクトリの中の変更をどれも見る）。たどる処理は足さず、`compression-cache.md`（英日）の
+  1 つのファイルのルートの監視の項に書いた: kqueue の OS では先のファイルのその場の書き換えは `valid_duration_secs` の後、先の
+  差し替えとリンクの付け替えはすぐ。監視はそのディレクトリの配下を見ないので、先が別のディレクトリ（ConfigMap の `..data/`）の中だけの
+  変更はどの OS も `valid_duration_secs` の後（kubelet の `..data` の付け替えは監視するディレクトリの中なのですぐ）。ディレクトリの
+  ルートには同じ文は無い（配下の通常ファイルは全部見るので、中を指すリンクの先も見える）。
+
+### そのほかの修正
+
+- macOS の単体試験（nightly）: `walk_follows_links_inside_the_root_and_refuses_links_outside` が `resolve.rs:869` で `Os { code: 20,
+  kind: NotADirectory }`。原因: 1 段ずつ開く経路の途中の段（`O_DIRECTORY | O_NOFOLLOW`）がリンクに当たると、macOS は
+  `O_DIRECTORY` を先に確かめて `ENOTDIR` を返す（Linux の `O_PATH` の段と同じ errno。ほかの OS は `ELOOP` 等）。手掛かりの経路で
+  確かめ直す条件（`step_hit_link`）が Linux だけだったので、ルートの中を指す途中のリンク（`current/css/a.css`・`current/`）が 404
+  になった。修正: どの OS でも `ENOTDIR` で手掛かりの経路へ回す（ファイルの下を求めたときは手掛かりの経路も開けずに断る）。
+- Windows の単体試験（nightly）: `check_rel_refuses_dot_dot_dot_empty_and_absolute_components` が `resolve.rs:813` で
+  `a file is not a directory`。原因: Windows の経路は正規化したパスを名前で開き、正規化が末尾の区切りを落とすので、`in.txt/` が
+  ファイルを開いた。修正: 名前が `/` で終わるのにディレクトリでなければ断る。unix の手掛かりの経路にも同じ確かめを足した（正規化が
+  `/` を落とす OS で、`ENOTDIR` から手掛かりの経路へ回ったファイルを開かない）。
+- CI の `cargo doc`（`-D warnings`）: 1 回目の木は公開のモジュールの文書から非公開の項目（`RootDir`・`RootDir::open_cached`・
+  `RootBinding::pin`）へのリンクが 4 つあり、`rustdoc::private_intra_doc_links` で落ちた（`resolve.rs` の 4・18・24 行、`root.rs` の
+  12 行）。リンクにせず名前だけを書いた。
+- キャッシュの 4 つ全部（open_file_cache・静的コンテンツ・圧縮結果・事前圧縮の兄弟）: 入れた後にハンドルが退いていないかを確かめ
+  直し、退いていたら入れたものを除く（入れる前の確かめから入れるまでの間に、付け替え・リロードが退かせて掃除を済ませていると、
+  そのエントリは次にその id を掃く者がいない）。ミスの経路だけ。
+- kqueue の中身の監視は、スロットのハンドルの fd の複製（`StaticRoot::dup_dir_fd`）から付ける。付け直し（監視の追従・リロード）は
+  新しい監視を付けてから前の監視を外し（付けられなければ前のまま）、capability mode に入った後は絶対パスを開かない（親の監視は
+  capability mode の外だけ付け直す）。FreeBSD の静的配信のディレクトリの fd の権利に `CAP_EVENT` を足した（`EVFILT_VNODE` の
+  登録に要る。配下を `openat` で開いた fd も権利を受け継ぐ。`fstatat` に要る `CAP_FSTATAT` は `CAP_FSTAT | CAP_LOOKUP` で既に
+  ある。新しい syscall は無い）。監視の通知の処理は、配っているディレクトリ（ハンドル）と監視の付いているディレクトリを比べる。
+- 変わっていない確かめ（監視の通知のたびの `follow`）は、開いたもの（`Target`）をハンドルと比べるだけで、id を取らない・掃除の列へ
+  積まない。掃除は id を並べて重複を除き、キーの id を二分探索で照合する（`sweep_ids`）。
+- `register`（設定の読み込み）は、付いている監視と別のディレクトリのハンドルを見たら記録するだけにし、付け直しは設定を入れ替えた
+  後（`watch::after_reload`）に行う（後の段で失敗した読み込みが、動いている設定の配るディレクトリから監視を外さない）。NetBSD の
+  chroot の後の組み立て直しも、その後で `after_reload` を呼ぶ。
+- ワーカーの上の `open_cached`: `O_NONBLOCK` を外すのは `F_SETFL(0)` 1 回（1 回目は `F_GETFL` と `F_SETFL` の 2 回にしていた。
+  cb521c96 と同じに戻した）。読んでから書くのは offload の経路だけ。スタックに置けない長い名前（1024 バイト以上）はワーカーの上で
+  確保せず offload へ回す。名前とキーのスタックの領域は 0 で埋めない（`MaybeUninit`。写した分だけを読む）。
+- 表の外の束縛（トラフィック制御が要求ごとに作る `Backend`）: 要求ごとの `load_full`（全ワーカー共有の参照カウントの増減）を
+  やめ、ワーカーごとの写し（スレッドローカルの `Rc<Arc<StaticRoot>>`。版が変わったら写し直し、アイドル点で古いものを手放す）から
+  借りる。レビューの案（`arc_swap` の `load()` の Guard で借り、offload のときだけ `Arc` を持つ）は、要求の処理がハンドルを
+  `.await` をまたいで持つので、clippy の `await-holding-invalid-types`（B-501。Guard を `.await` をまたいで持たない）に当たる。
+  ワーカーの間の共有の書き込みが無い形として写しにした。`Backend` そのものの要求ごとの複製は B-654 に分けた。
+
+### 要求あたりのシステムコール（Linux。コードを読んで数えた）
+
+静的配信の 1 要求が、ファイルを開いて属性を得るまでに出すシステムコール（応答を送る分〈io_uring の提出・`sendfile`・`splice`〉と
+offload の受け渡しは除く）。`d` は `path` の段の数。
+
+| 経路 | v0.11.0 | cb521c96（基点。main の B-621 の前） | 1 回目（7b39bc56） | 2 回目 |
+|---|---|---|---|---|
+| キャッシュに当たる（open_file_cache と静的コンテンツキャッシュ） | 0 | 0 | 0 | 0 |
+| ミス・ワーカーの上で開く（`RESOLVE_CACHED`）: ディレクトリのルート | 無い（F-304 の前。ミスは全部 offload） | 3（`openat2`・`statx`・`fcntl(F_SETFL)`） | 4（`openat2`・`statx`・`fcntl(F_GETFL)`・`fcntl(F_SETFL)`） | 3（`openat2`・`statx`・`fcntl(F_SETFL)`） |
+| ミス・ワーカーの上で開く: 1 つのファイルのルート | 無い | 使わない（ほかのディレクトリのルートの下に無ければ表に無いので offload） | 4（同上。開くのはリンクの先の名前） | 3（同上。開くのは設定に書いた名前） |
+| ミス・offload で開く: ディレクトリのルート（表にある / ハンドル） | 2（`openat2`・`statx`） | 2（`openat2`・`statx`） | 4（`openat2`・`statx`・`F_GETFL`・`F_SETFL`） | 4（同上） |
+| ミス・offload で開く: 1 つのファイルのルート | d + 2（ほかのルートの下に無ければ `realpath` の段ごとの `readlink` 約 d・パスの `statx`・`openat`） | d + 4（`realpath` の段ごとの `readlink` 約 d・`openat`・`F_GETFL`・`F_SETFL`・`statx`） | 4 | 4 |
+
+- 1 回目・2 回目の offload の経路の 2 回の `fcntl` は、`O_NONBLOCK` で開くようになった分（名前付きパイプの open で offload の
+  スレッドを止めない。cb521c96 の表のルートの offload は `O_NONBLOCK` を付けずに開いた）。
+- 計測で確かめた（2026-12-13、aofish、リリースビルド。libc の関数と `syscall(2)` を差し替える共有ライブラリを `LD_PRELOAD` して
+  ワーカーと offload のスレッドの呼び出しを数え、要求の数で割った。HTTP/1.1 は wrk、HTTP/2 は h2load で 2 万要求、`3B` のファイル。
+  全部 2xx）。数えるのは libc の関数の単位（`realpath` の中の `readlink` 等は数えない）。ファイルはページキャッシュにあるので、
+  ミスは全部ワーカーの上で開けた（offload の経路は通らない）:
+
+  | 木 | キャッシュ | ディレクトリのルート（h1・h2） | 1 つのファイルのルート h1 | 1 つのファイルのルート h2 |
+  |---|---|---|---|---|
+  | cb521c96（io_uring・epoll） | あり | 0 | 0 | 0 |
+  | cb521c96（io_uring・epoll） | 無し | 3（`openat2`・`statx`・`F_SETFL`） | 5（`realpath`・`open`・`F_GETFL`・`F_SETFL`・`statx`。offload） | 6（同じ ＋ `statx` 1） |
+  | 2 回目（io_uring・epoll） | あり | 0 | 0 | 0 |
+  | 2 回目（io_uring・epoll） | 無し | 3（`openat2`・`statx`・`F_SETFL`） | 3（`openat2`・`statx`・`F_SETFL`。ワーカーの上） | 3（同じ） |
+- 表の外の束縛の要求（トラフィック制御）は、システムコールは変わらず、共有の原子的な増減 2 回（`load_full` の `Arc` の +1/−1）が
+  スレッドローカルの `Rc` の +1/−1 になった。
+
+### ほかの unix でも回す自己完結型 E2E
+
+`tests/standalone/static_root_reload_tests.rs` の試験は、1 つのファイルのルートの 2 つと B-522・B-584 のほかは Linux だけに
+していた（FreeBSD の 1 回目の木では 5 つだけがコンパイルされた）。封じ込めとリロードの試験は 1 段ずつ開く OS でこそ成り立たないと
+いけないので、Linux にしか無いものに依らない試験はどの unix でも回す（規則は `docs/dev/workflow-and-testing.md`）。
+
+- どの unix でも: `b546_without_watch_symlink_switch_waits_for_reload`（監視なし）、`b582_route_added_by_reload_follows_a_switch_on_the_next_reload`、
+  `b582_watch_follows_a_switch_of_a_route_added_by_reload`（最後の段の付け替え。kqueue も追う）、
+  `b582_outer_root_sees_current_files_after_a_nested_root_is_removed`、`b595_entry_opened_by_an_outer_route_is_not_served_to_an_unregistered_inner_route`
+  （外側のルートが探索の権限だけの `pub` を通って返すことの確かめだけ Linux。`openat2`・`O_PATH` に依る。内側のルートが外側を
+  借りないことはどの unix でも確かめる）、`b621_held_request_of_a_removed_route_opens_only_beneath_its_own_root`、
+  `b621_nested_root_index_and_sibling_never_leave_the_root`、`b621_nested_root_without_read_permission_never_borrows_the_outer_root`、
+  `b621_reload_moves_the_watch_to_the_directory_it_opened`（N6。kqueue は付け直しを `kq::reattach` で）、
+  `b621_a_refused_reload_keeps_the_watch_on_the_directory_being_served`、1 つのファイルのルートの 2 つ（前から）。
+- Linux だけ（理由）: `b546_watch_follows_symlink_switch_without_reload`（2 つ。まだ無い先が現れるのを待つ監視は inotify の待ちの
+  watch。kqueue は先のディレクトリの作成を見ない）、`b583_*`（2 つ。途中の段のリンクの監視は inotify だけ）、`b522_…_under_seccomp_and_landlock`・
+  `b546_watch_under_seccomp_and_landlock`・`b546_watch_added_by_reload_runs_inside_landlock`・`b582_routes_added_and_removed_by_reload_under_seccomp_and_landlock`
+  （seccomp・Landlock）、`b604_search_only_directory_below_a_root_is_served`（探索の権限だけのディレクトリを通るのは途中の段の
+  `O_PATH` と `openat2`。ほかの OS の途中の段は読み取りで開く）。
+- 監視の単体試験 `cache::watch::tests::watcher_follows_a_single_file_root_through_its_directory`（inotify・kqueue・
+  ReadDirectoryChangesW）: 1 つのファイルのルートの `mv` の差し替え・上書き・ディレクトリそのものの差し替えとその後の変更・
+  （unix）名前を中のリンクに替える。
+
+### 2 回目の直したことの試験が 7b39bc56 で落ちること（aofish の WSL2、full と full,epoll）
+
+| 試験 | 7b39bc56 での失敗 |
+|---|---|
+| `cache::root::tests::file_root_is_the_directory_and_the_configured_name` | `left: Some("robots-v2.txt") right: Some("robots.txt")`（リンクの先の名前を持った） |
+| `cache::root::tests::an_unchanged_probe_takes_no_id` | `1000 unchanged probes drew 1003 handle ids` |
+| `cache::compressed::…::a_result_made_while_the_root_was_retired_is_not_kept` | `a result made while the root handle was retired stayed in the cache`（`left: 1 right: 2`） |
+| `b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error` | `veil -t accepted a single-file route whose link leaves its directory (… exit status 0)` |
+| `b621_single_file_route_follows_a_link_inside_its_directory_only` | `at startup: H1 returned 200 "robots-v1" (application/octet-stream), want … (text/plain from the configured name)` |
+| `b621_a_refused_reload_keeps_the_watch_on_the_directory_being_served` | `after replacing a file in the directory the running configuration serves: not every protocol returned 200 "release-3" within 20s`（全プロトコルが `release-1`） |
+
+macOS・Windows の 2 つは nightly（7b39bc56）の失敗そのもの（上の「そのほかの修正」）。kqueue の監視（決め事 3）は Linux では
+落とせない（他の OS の nightly・ゲストで確かめる）。`open_cached` の syscall（6）と表の外の束縛（7）は性能の変更で、振る舞いの
+試験は無い。
+
+### 2 回目の確かめ（2026-12-13）
+
+aofish の WSL2（Linux 6.6）で回したのは次だけ（全部の行列は、コーディネータがこの木のスナップショットから GitHub の ci.yml・
+nightly・bindings.yml で回す）。木は 7b39bc56 に 2 回目（見直しの S1〜S3 を含む）を当てたもの。
+
+- `cargo fmt --all`: 差分なし（`-- --check` も成功）。
+- `cargo clippy --all-targets -- -D warnings`: `full`・`full,epoll` とも成功。S1〜S3（文書・試験・台本だけ）の前の同じ非試験の
+  コードでは、`--no-default-features`・`--no-default-features --features http2`・`full,mesh-istio,mesh-linkerd` も成功していた。
+- `cargo test --lib --features full -- cache:: static_response:: config::`: 369 件通った（`kubernetes_configmap_volume_layout_opens_through_dot_dot_data` を含む）。
+- `cargo test --test standalone_e2e -- static_root_reload_tests::`（`full`・`full,epoll`）: どちらも 28 件通った（どの unix でも
+  回すようにした試験と `b621_kubernetes_*` の 2 つを含む）。
+- 繰り返し 20 回（`full`・`full,epoll` のそれぞれ）: 自己完結型 E2E `b621_`・`b595_`（1 回 10 件）20 回通った。単体
+  `cache::root::`・`cache::watch::`・`cache::resolve::`・`a_result_made_while_the_root_was_retired`（1 回 29 件）20 回通った。
+- GitHub に任せたもの: `--no-default-features`・mesh の clippy、`cargo doc`（`-D warnings`）、単体の全部、統合、proptest、
+  Windows・macOS の nightly、bindings。自己完結型 E2E の全部は今の GitHub のどのワークフローも回さない（nightly は `privileged_` の
+  試験だけ）ので、aofish ではこのチケットの試験のファイル（上）だけを回し、全部はコーディネータが足す nightly のジョブ（F-365）と
+  BSD のゲストに任せた。BSD のゲスト（ビルド・試験・security-e2e の 1 つのファイルのルートの確かめ）はコーディネータが回す。
+- S2 の試験は守りの試験（直した振る舞いの試験ではない）なので、修正前の確かめは取っていない。
+
+### 2 回目の計測（2026-12-13、aofish の WSL2、リリースビルド）
+
+`tools/perf/proxy_ab.py`（`insn_per_req`）、交互に 5 ラウンド。基点 cb521c96 と 2 回目の木（S1〜S3 を含む。S1〜S3 は非試験の
+コードを変えない）。A/A は基点どうし（同じ版を別に作ったバイナリ）。表は命令数の new/base の中央値（括弧は A/A）。
+
+| 行 | io_uring・キャッシュあり | io_uring・キャッシュ無し | epoll・キャッシュあり | epoll・キャッシュ無し |
+|---|---|---|---|---|
+| `h1_file_3b` | 0.934 (1.000) | 0.780 (1.000) | 0.923 (0.999) | 0.775 (1.000) |
+| `h1_file_54k` | 0.937 (1.001) | 0.785 (1.000) | 0.929 (0.999) | 0.780 (1.000) |
+| `h2_file_3b` | 0.947 (1.000) | 0.836 (1.000) | 0.941 (1.000) | 0.833 (1.000) |
+| `h2_file_54k` | 0.982 (1.000) | 0.930 (0.999) | 0.979 (0.999) | 0.928 (1.001) |
+| `h3_file_3b` | 0.970 (1.000) | 0.900 (1.000) | 0.968 (1.000) | 0.898 (1.000) |
+| `h3_file_54k` | 0.997 (0.999) | 0.987 (1.000) | 0.996 (1.000) | 0.987 (1.000) |
+| `h1_proxy_3b`（転送。対照） | 0.996 (1.000) | 0.997 (1.001) | 0.996 (1.002) | 0.997 (1.001) |
+
+- 1 回目（基点 5d7300af）の比と同じか少し良い（例: io_uring・キャッシュ無しの `h1_file_3b` 0.786 → 0.780、epoll・キャッシュありの
+  `h1_file_3b` 0.927 → 0.923）。静的配信の行で A/A の幅を超えて増えた行は無い。io_uring・キャッシュありの HTTP/1.1 の 3B は
+  13,514 → 12,620、キャッシュ無しは 16,164 → 12,612 命令。
+- 転送の対照は 4 つとも 0.996〜0.997（要求あたり 65〜106 命令少ない。A/A の幅をわずかに外れるが減る向き。1 回目と同じ見立て）。
+- サイクル・rps（参考）は A/A でも ±10% 動く。静的配信の行のサイクルの比は 0.84〜1.03 で、遅くなった傾向は無い。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
@@ -199,11 +412,19 @@ B-582・B-594・B-595・B-604 はこのチケットで直した。
 - Windows は確かめてから名前で開く・リロードで監視を付け直さない → B-623。
 - 消して作り直したファイルが前の inode の番号を受け継ぎ、大きさと更新時刻も同じなら同じファイルと見なす（`FileIdent`）→ B-624。
 - feature を絞ったビルドでだけコンパイルする試験を、どの CI のジョブもコンパイルしていない → B-625。
-- FreeBSD・OpenBSD・NetBSD・macOS・Windows では実行して確かめていない（コードを読んでコンパイルが通る形にしただけ）。変えた関数:
-  `cache::watch` の kqueue の `handle`（最後の段の差し替えで `follow_slots`）・`watch_root`・`content_dir`・`platform_reattach`（N6）、
-  Windows の `run`／`follow_path`、`security::capsicum` の `open_dir_below_startup_root`・`with_resolved_root`（読み込みのときだけ）・`resolve_in` 等の削除、
-  `entry.rs` の FreeBSD の起動時の表の登録、`cache::resolve` の各 OS の `RootDir`。
+- ほかの OS（1 回目の木 7b39bc56。2026-12-13 にゲスト・nightly で）: FreeBSD 14.3 x86_64 はビルド・単体 1481・統合 63・自己完結型
+  E2E 130・security-e2e（capsicum）PASS、ゲストの確かめ（capability mode の有無の両方で、リンクの付け替え＋SIGHUP・`watch` の最後の段・
+  リロードの監視の付け直し）PASS（B-547 も直った）。clippy は `tree_of` が使われない（FreeBSD）で落ちた → 2 回目で Linux だけに
+  した。OpenBSD 7.x x86_64 はビルド・単体 1453（`cache::`・`static_response::` は 151）・統合 63・自己完結型 E2E 129 が通り、security-e2e（pledge・unveil）PASS。release のビルドで `tree_of` の dead_code の警告が出た（2 回目で Linux だけにした）。macOS・Windows の nightly の単体の失敗 2 つは
+  2 回目で直した（上）。
+- 2 回目の木は Linux（aofish の WSL2）でだけ回した。kqueue の監視（`kq::watch_root`・`reattach`・`replace_content`・`handle`）、
+  `RootDir::dup_fd`、FreeBSD の `CAP_EVENT` と起動時の表に入れる 1 つのファイルのルートのディレクトリ、OpenBSD の unveil・macOS の
+  Seatbelt の範囲（`static_route_scope`）、NetBSD の chroot の後の `after_reload`、Windows の監視（`watch_root(path, dir, file, gen)`）と
+  末尾の `/` は、ほかの OS のビルドと試験（どの unix でも回すようにした自己完結型 E2E と `watcher_follows_a_single_file_root_through_its_directory`）
+  で確かめる。S1 の security-e2e の 1 つのファイルのルートの確かめ（OpenBSD の unveil・FreeBSD の capability mode）と、S2 の
+  ConfigMap の形の試験の 1 段ずつ開く経路（`open_by_hint`）も、ゲストで確かめる（Linux では security-e2e の台本の 1 つのファイルの
+  ルートの段を、サンドボックス無しで空回しして、台本そのものの動きだけを確かめた）。
 
 ## 関連
 
-- B-582・B-594・B-595・B-604（このチケットで直した）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-547・B-583・B-584・F-153・F-178・F-304
+- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304

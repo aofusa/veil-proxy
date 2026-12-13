@@ -220,7 +220,8 @@ enable_sandbox_macos = true
   replaced by swapping a symbolic link is still readable), and under the system paths the dynamic linker, name
   resolution, the trust store and time zones need (`/usr/lib`, `/usr/share`, `/System`, `/Library/Keychains`,
   `/private/etc`, `/private/var/db/dyld`, `/private/var/db/timezone`, `/dev`). File metadata (`stat`) is readable
-  everywhere.
+  everywhere. A static route that serves one file makes the directory that holds the file readable
+  ([section 6](#6-openbsd-unveil-freebsd-capsicum-and-static-file-routes)).
 - Files can be written only under the log and disk-cache directories, the ACME storage directory (and the
   certificate directory when `[acme]` is set), `upload_tmp_dir` and Unix sockets.
 - The allowed paths are fixed at startup. After a reload that points at a new location, veil cannot read it: a
@@ -292,6 +293,28 @@ keep them. The start-up log shows the result (`Capabilities: effective=… bound
 them, start-up fails unless `allow_security_failures = true`.
 
 > **Note**: `sandbox_unshare_net = true` disables network communication. For reverse proxies, leave it `false`.
+
+#### 6. OpenBSD `unveil`, FreeBSD Capsicum and static file routes
+
+On OpenBSD, `enable_unveil = true` lets veil see only the paths the configuration names: read-only for the
+configuration file, certificates, keys, static routes and Proxy-Wasm modules, and read-write for the log and
+disk-cache directories and Unix sockets. On FreeBSD, `enable_capsicum = true` with `capsicum_capability_mode = true`
+opens a directory descriptor for each static route before veil enters capability mode, and every file is then opened
+beneath one of them. Every key is listed in [examples/config.toml](../../examples/config.toml).
+
+What a static route lets the veil process read (read-only) under these sandboxes and under Seatbelt on macOS:
+
+- A directory route: the directory and everything beneath it.
+- A single-file route (`path` names a file, in the default `sendfile` mode): **the directory that holds the file**,
+  as a directory route on that directory would. veil opens that directory and opens the configured name beneath it
+  on every request, also after a reload and after the name is switched to another file in the same directory, so
+  the whole directory must be readable. Keep files that the veil process must not read out of the directory that
+  holds a file served this way. A link that leaves the directory is never followed
+  ([Routing](routing.md#symbolic-links-in-path)).
+- `mode = "memory"`: only the file (it is read when the configuration is loaded).
+
+**Changed in 0.12.0:** on OpenBSD (and with Seatbelt on macOS) earlier versions allowed only the file of a
+single-file route, and on FreeBSD they opened no directory descriptor for it.
 
 ### Security Feature Failure Handling
 

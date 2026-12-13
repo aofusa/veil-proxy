@@ -303,11 +303,19 @@ mod enabled {
         // 退いたハンドル（切り替え・リロードの後）で作った結果は入れない（その id は掃除済み）
         let insert = at.root.is_current();
         at.with_key(|key| {
-            get_or_compress_key(key, insert, encoding, level, ident, read, cfg, compress)
+            let (data, inserted) =
+                hit_or_compress(key, insert, encoding, level, ident, read, cfg, compress);
+            // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（圧縮の間に切り替え・リロードが退かせて掃除を済ませて
+            // いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
+            if inserted && !at.root.is_current() {
+                COMPRESSED_CACHE.invalidate(key);
+            }
+            data
         })
     }
 
-    /// [`get_or_compress`] の本体（キーのバイト列で引く。`insert` が偽なら作った結果を入れない）
+    /// 試験用: キーのバイト列で引く [`get_or_compress`]（`insert` が偽なら作った結果を入れない）
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_or_compress_key<F>(
         path: &[u8],
@@ -322,12 +330,31 @@ mod enabled {
     where
         F: FnOnce() -> Vec<u8>,
     {
+        hit_or_compress(path, insert, encoding, level, ident, read, cfg, compress).0
+    }
+
+    /// [`get_or_compress`] の本体（キーのバイト列で引く。`insert` が偽なら作った結果を入れない）。結果と、キャッシュへ
+    /// 入れようとしたか
+    #[allow(clippy::too_many_arguments)]
+    fn hit_or_compress<F>(
+        path: &[u8],
+        insert: bool,
+        encoding: AcceptedEncoding,
+        level: i32,
+        ident: FileIdent,
+        read: ReadStamp,
+        cfg: &StaticContentCacheConfig,
+        compress: F,
+    ) -> (Bytes, bool)
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
         if !cfg.enabled {
-            return Bytes::from(compress());
+            return (Bytes::from(compress()), false);
         }
         let key = (encoding, level);
         if let Some(hit) = COMPRESSED_CACHE.try_hit(path, key, ident, cfg) {
-            return hit;
+            return (hit, false);
         }
         COMPRESSED_CACHE.misses.incr();
         // N7（B-584 の見直し）: 結果に付けるのは静的コンテンツキャッシュの監視の世代だけ（open_file_cache だけを監視する
@@ -350,7 +377,7 @@ mod enabled {
                 cfg,
             );
         }
-        data
+        (data, insert)
     }
 
     /// 指定キー（ルートの id と名前）の圧縮結果キャッシュを無効化する（`content_cache` の本体無効化と
@@ -662,6 +689,67 @@ mod enabled {
             );
             assert_eq!(third, Bytes::from_static(b"new-body"));
             invalidate(&path);
+        }
+
+        /// B-621 の 2 回目: 圧縮している間にルートのハンドルが退いた（付け替え・リロード。掃除はその直後に済む）ら、作った
+        /// 結果をキャッシュに残さない（残すと退いたハンドルの id のエントリが次の掃除まで残り、前のハンドルを持つ要求が
+        /// 引き続ける）
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial]
+        // 理由付き allow: テストの準備の同期 FS
+        #[allow(clippy::disallowed_methods)]
+        fn a_result_made_while_the_root_was_retired_is_not_kept() {
+            use crate::cache::root::Follow;
+            use crate::cache::{At, RootKind, RootSlot};
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path();
+            for n in ["1", "2"] {
+                std::fs::create_dir_all(base.join(n)).unwrap();
+                std::fs::write(base.join(n).join("a.txt"), n).unwrap();
+            }
+            let cur = base.join("cur");
+            std::os::unix::fs::symlink("1", &cur).unwrap();
+            let slot = RootSlot::opened_for_test(&cur, RootKind::Dir);
+            let root = slot.latest().unwrap();
+            let cfg = test_cfg();
+            let calls = AtomicUsize::new(0);
+            let compress = || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                b"z".to_vec()
+            };
+            // 圧縮している間に付け替えを追う（前のハンドルが退く）
+            let first = get_or_compress(
+                At::new(&root, "a.txt"),
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &cfg,
+                || {
+                    std::fs::remove_file(&cur).unwrap();
+                    std::os::unix::fs::symlink("2", &cur).unwrap();
+                    assert!(matches!(slot.follow(), Follow::Switched));
+                    compress()
+                },
+            );
+            assert_eq!(first, Bytes::from_static(b"z"));
+            assert!(!root.is_current());
+            // 前のハンドルの要求がもう一度来る: 残っていなければ圧縮し直す
+            let _ = get_or_compress(
+                At::new(&root, "a.txt"),
+                AcceptedEncoding::Zstd,
+                3,
+                FileIdent::default(),
+                ReadStamp::default(),
+                &cfg,
+                compress,
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                2,
+                "a result made while the root handle was retired stayed in the cache"
+            );
         }
 
         /// public API (`get_or_compress`/`invalidate`) の smoke test（グローバル

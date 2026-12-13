@@ -961,6 +961,8 @@ pub fn release_worker_routes() {
         };
         drop(old);
     });
+    // 表の外の静的配信のルートのハンドルの写しも同じ時点で手放す（B-621）
+    crate::cache::root::release_local_pins(true);
     // Wasm のエンジンのワーカーの写しも同じ時点で手放す（B-501）
     #[cfg(feature = "wasm")]
     crate::wasm::release_worker_engine();
@@ -1007,6 +1009,9 @@ pub fn release_stale_worker_routes() {
     drop(config);
     if stale {
         release_worker_routes();
+    } else {
+        // 表の外の静的配信のルートのハンドルの写しのうち、落ちたスロット・置き換えられたハンドルのものを手放す（B-621）
+        crate::cache::root::release_local_pins(false);
     }
 }
 
