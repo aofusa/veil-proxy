@@ -17,9 +17,12 @@ use super::*;
 /// ドレインしてからクローズすることで RST を防ぎ、エラーレスポンスを確実に届ける。
 /// nginx の lingering_close と同じ目的。
 ///
-/// 読めた周回ごとに実行器へ 1 周譲る（B-601）。ユーザー空間の TLS（rustls）の `read` は、受信の列にデータがある間は
-/// 待たずに（`read(2)` と復号をその場で回して）返すので、譲らないと速い送り手 1 つでワーカーを最長 2 秒止められた。
-/// 読むバイト数の上限は付けない（時間の上限が費用を決める。譲れば、ほかの接続と同じだけ CPU を分け合う）
+/// 読めた周回のうち、読み取りが park を通らずに終わった周回では実行器へ 1 周譲る（B-601）。ユーザー空間の TLS
+/// （rustls）の `read`（と reactor の平文の `read`）は、受信の列にデータがある間は待たずに（`read(2)` と復号をその場で
+/// 回して）返すので、譲らないと速い送り手 1 つでワーカーを最長 2 秒止められた。読むバイト数の上限は付けない（時間の
+/// 上限が費用を決める。譲れば、ほかの接続と同じだけ CPU を分け合う）。park を通った読み取り（io_uring の読み取りの
+/// 完了待ち・データが無くて待った読み取り）の後では譲らない（もう譲っている。io_uring では、その読み取りの期限で張った
+/// カーネルのタイマーを、期限 0 の `sleep` が外して張り直し、外したタイマーが期限までカーネルに残っていた）
 pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
     // 全体上限はやや長めに取る。単一スレッドが高負荷でスケジュールされにくい状況でも、
     // クライアントが送信中の本文（最大 ~数百KB）を読み切ってからクローズできるようにする。
@@ -28,20 +31,57 @@ pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
     let start = std::time::Instant::now();
     while start.elapsed() < overall {
         let buf = buf_get();
+        let round = crate::runtime::park_round();
         match timeout(Duration::from_millis(200), stream.read(buf)).await {
             Ok((res, b)) => {
                 buf_put(b);
                 match res {
                     Ok(0) => break, // EOF: クライアントが書き込みをクローズ
-                    // 読み捨てて継続（データがある間は読み続ける）。B-601: 期限 0 の `sleep` で実行器を 1 周させる。
-                    // `yield_now` は io_uring の実行器では準備のできたタスクの列へ戻すだけで、列が空になるまで park
-                    // （完了の刈り取り・タイマー）へ進まない。`sleep` は park を通る（reactor も同じ）
-                    Ok(_) => crate::runtime::time::sleep(Duration::ZERO).await,
+                    // 読み捨てて継続（データがある間は読み続ける）。B-601: 読み取りが park を通らずに終わったときだけ、
+                    // 期限 0 の `sleep` で実行器を 1 周させる。`yield_now` は io_uring の実行器では準備のできたタスクの
+                    // 列へ戻すだけで、列が空になるまで park（完了の刈り取り・タイマー）へ進まない。`sleep` は park を通る
+                    // （reactor も同じ）。park を通った読み取りの後に足すと、io_uring では読み取りの 200ms の期限で張った
+                    // カーネルのタイマーを外して張り直し、外したものが期限まで残る（B-72）
+                    Ok(_) => {
+                        if crate::runtime::park_round() == round {
+                            crate::runtime::time::sleep(Duration::ZERO).await;
+                        }
+                    }
                     Err(_) => break, // 読み取りエラー
                 }
             }
             Err(_) => break, // 200ms データ無し＝受信バッファは空。安全にクローズ可能
         }
+    }
+}
+
+/// 閉じる前に、送られてくるデータを読み捨てる接続（[`handle_requests`] が閉じる経路だけで返す。B-602 の見直しの A4）。
+///
+/// 読み捨て（[`lingering_drain_before_close`]。最長 2 秒の `await`）を、要求の処理のループの状態機械の外で行う。ループの
+/// 中で `await` すると、閉じる経路だけのコードが要求ごとに回るループの `poll` に入り、読み捨ての Future と、それを
+/// またいで生きる値（書き込みの結果など）がループの Future の配置に入って、接続ごとの大きさが増えた（+104 バイト）。
+/// 呼び出し側（`detect.rs`）がループから戻った後に [`Self::run`] を await する。接続数のメトリクスは以前と同じく
+/// 読み捨ての後まで持つ
+pub(super) struct CloseDrain {
+    // 落とす順はフィールドの順（以前のループの中の読み捨てと同じく、メトリクスを減らしてから接続を閉じる）
+    _metric: ActiveConnectionMetric,
+    stream: ServerTls,
+}
+
+impl CloseDrain {
+    /// 読み捨ててから閉じる接続を返す（閉じる経路だけ。要求ごとに回る経路のコードに入れない）
+    #[cold]
+    #[inline(never)]
+    fn later(stream: ServerTls, metric: ActiveConnectionMetric) -> Option<Self> {
+        Some(Self {
+            _metric: metric,
+            stream,
+        })
+    }
+
+    /// 送られてくるデータを読み捨ててから閉じる（`self` を落とすと接続が閉じる）
+    pub(super) async fn run(mut self) {
+        lingering_drain_before_close(&mut self.stream).await;
     }
 }
 
@@ -79,6 +119,7 @@ fn log_h1_refusal(
 /// close すると RST になり、書いた応答が相手に届かない（B-102）ので、`true` のときは `lingering_drain_before_close` を通す。
 /// 断る枝だけから呼ぶ
 #[cold]
+#[inline(never)]
 fn unread_body_may_follow(headers: &[(Bytes, Bytes)], buffered: usize) -> bool {
     let mut declared: Option<usize> = None;
     for (name, value) in headers {
@@ -102,6 +143,7 @@ fn unread_body_may_follow(headers: &[(Bytes, Bytes)], buffered: usize) -> bool {
 /// とき `true`。キャッシュの当たりは、本文の無い要求を呼ぶ前の比較（`is_chunked | (content_length > initial_body.len())`）で
 /// 外す。上流の 502・504（`write_gateway_error`）は誤りの枝なのでそのまま呼ぶ（B-599）
 #[cold]
+#[inline(never)]
 pub(super) fn request_body_unread(
     content_length: usize,
     is_chunked: bool,
@@ -234,12 +276,13 @@ pub(super) async fn keepalive_direct_read(
     }
 }
 
-// 統一されたリクエスト処理ループ（型エイリアスを使用）
+// 統一されたリクエスト処理ループ（型エイリアスを使用）。送られてくるデータを読み捨ててから閉じる接続は
+// `Some(CloseDrain)` で返し、呼び出し側が読み捨てる（B-602 の見直しの A4。ほかの終わり方は `None`）
 pub(super) async fn handle_requests(
     mut tls_stream: ServerTls,
     client_ip: &str,
     peer_addr: SocketAddr,
-) {
+) -> Option<CloseDrain> {
     // B-101: 要求の蓄積バッファは、データが届いてからスレッドローカルのプールで借りる
     // （接続ごとに 64KB を確保して接続の寿命まで抱えない）。
     let mut accumulated = BytesMut::new();
@@ -269,7 +312,7 @@ pub(super) async fn handle_requests(
             if tls_stream.has_held() {
                 match timeout(WRITE_TIMEOUT, tls_stream.flush_held()).await {
                     Ok(Ok(())) => {}
-                    _ => return,
+                    _ => return None,
                 }
             }
             let wait_first = !first_read && accumulated.is_empty();
@@ -308,7 +351,7 @@ pub(super) async fn handle_requests(
                     // 0 = 相手が閉じた・読み取りエラー
                     _ => {
                         buf_put(returned_buf);
-                        return;
+                        return None;
                     }
                 },
                 // F-205: 蓄積バッファへ直接読んだ（写しが要らない）
@@ -317,11 +360,11 @@ pub(super) async fn handle_requests(
                     Ok(n) if n > 0 => accumulated = buf,
                     _ => {
                         crate::pool::accum_buf_put(buf);
-                        return;
+                        return None;
                     }
                 },
                 // アイドルタイムアウト・待機中のエラー - 接続を閉じる
-                Ok(Err(_)) | Err(_) => return,
+                Ok(Err(_)) | Err(_) => return None,
             }
         }
 
@@ -346,8 +389,7 @@ pub(super) async fn handle_requests(
                 let (method, target) = request_line_method_target(&accumulated);
                 log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
                 // B-592: 空行を送り続ける相手の未読のデータを読み捨ててから閉じる（RST で 400 が消えない）
-                lingering_drain_before_close(&mut tls_stream).await;
-                return;
+                return CloseDrain::later(tls_stream, connection_metric);
             }
             if accumulated.is_empty() {
                 continue;
@@ -401,8 +443,7 @@ pub(super) async fn handle_requests(
             log_h1_refusal(method, b"", target, b"", 0, status, client_ip);
             // クライアントは巨大ヘッダを送信中のため、ドレインしてからクローズして
             // RST による 431/414 レスポンスの消失を防ぐ（lingering close）。
-            lingering_drain_before_close(&mut tls_stream).await;
-            return;
+            return CloseDrain::later(tls_stream, connection_metric);
         }
 
         // HTTPリクエストをパース
@@ -417,8 +458,7 @@ pub(super) async fn handle_requests(
                 // B-557: アクセスログ・メトリクスに記録する
                 let (method, target) = request_line_method_target(&accumulated);
                 log_h1_refusal(method, b"", target, b"", 0, 431, client_ip);
-                lingering_drain_before_close(&mut tls_stream).await;
-                return;
+                return CloseDrain::later(tls_stream, connection_metric);
             }
             RequestHeadParse::Complete(RequestHead {
                 header_bytes,
@@ -489,9 +529,9 @@ pub(super) async fn handle_requests(
                                     // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 400 が消えない）
                                     if unread_body_may_follow(&headers_for_proxy, accumulated.len())
                                     {
-                                        lingering_drain_before_close(&mut tls_stream).await;
+                                        return CloseDrain::later(tls_stream, connection_metric);
                                     }
-                                    return;
+                                    return None;
                                 }
                             }
                         }
@@ -510,9 +550,9 @@ pub(super) async fn handle_requests(
                             );
                             // B-592: 本文が続いているなら読み捨ててから閉じる
                             if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                                lingering_drain_before_close(&mut tls_stream).await;
+                                return CloseDrain::later(tls_stream, connection_metric);
                             }
-                            return;
+                            return None;
                         }
                     };
 
@@ -542,9 +582,9 @@ pub(super) async fn handle_requests(
                     );
                     // B-592: 本文が続いているなら読み捨ててから閉じる
                     if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        lingering_drain_before_close(&mut tls_stream).await;
+                        return CloseDrain::later(tls_stream, connection_metric);
                     }
-                    return;
+                    return None;
                 }
 
                 // B-317: 値は数字だけを受ける（`+5`・Unicode の空白を受け付けると、生の値を受け取る上流と本文の
@@ -570,9 +610,9 @@ pub(super) async fn handle_requests(
                             );
                             // B-592: 本文が続いているなら読み捨ててから閉じる
                             if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                                lingering_drain_before_close(&mut tls_stream).await;
+                                return CloseDrain::later(tls_stream, connection_metric);
                             }
-                            return;
+                            return None;
                         }
                     }
                 } else {
@@ -606,9 +646,9 @@ pub(super) async fn handle_requests(
                         );
                         // B-592: 本文が続いているなら読み捨ててから閉じる
                         if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                            lingering_drain_before_close(&mut tls_stream).await;
+                            return CloseDrain::later(tls_stream, connection_metric);
                         }
-                        return;
+                        return None;
                     }
                 };
 
@@ -680,8 +720,7 @@ pub(super) async fn handle_requests(
                         client_ip,
                     );
                     // 未読の本文を残して閉じると RST で 413 が届かない（B-102。`[route.security]` の 413 と同じ。B-580）
-                    lingering_drain_before_close(&mut tls_stream).await;
-                    return;
+                    return CloseDrain::later(tls_stream, connection_metric);
                 }
 
                 // HTTP/1.1 Hostヘッダー必須チェック (RFC 9112 §3.2)
@@ -702,9 +741,9 @@ pub(super) async fn handle_requests(
                     );
                     // B-592: 本文が続いているなら読み捨ててから閉じる
                     if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        lingering_drain_before_close(&mut tls_stream).await;
+                        return CloseDrain::later(tls_stream, connection_metric);
                     }
-                    return;
+                    return None;
                 }
 
                 // Expect: 100-continue ヘッダーがある場合、ボディ送信前に 100 Continue を返す。
@@ -817,10 +856,10 @@ pub(super) async fn handle_requests(
                     // メトリクス・管理 API の応答は常に接続を閉じる（応答は `Connection: close`。本文を読まずに続けることはない）。
                     // B-599: 本文・次の要求が続いているなら読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）
                     if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        lingering_drain_before_close(&mut tls_stream).await;
+                        return CloseDrain::later(tls_stream, connection_metric);
                     }
                     accumulated.clear();
-                    return;
+                    return None;
                 }
 
                 // F-321: ルートの値はワーカーの表から借りる（要求ごとに共有の `Arc` を複製しない）
@@ -841,9 +880,9 @@ pub(super) async fn handle_requests(
                         );
                         // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 404 が消えない）
                         if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                            lingering_drain_before_close(&mut tls_stream).await;
+                            return CloseDrain::later(tls_stream, connection_metric);
                         }
-                        return;
+                        return None;
                     }
                 };
 
@@ -882,8 +921,7 @@ pub(super) async fn handle_requests(
                             client_ip,
                         );
                         // 未読の本文を残して閉じると RST で 413 が届かない（B-102・B-211）
-                        lingering_drain_before_close(&mut tls_stream).await;
-                        return;
+                        return CloseDrain::later(tls_stream, connection_metric);
                     }
                     if expect_continue {
                         let write_result = timeout(
@@ -892,7 +930,7 @@ pub(super) async fn handle_requests(
                         )
                         .await;
                         if let Err(_) | Ok((Err(_), _)) = write_result {
-                            return;
+                            return None;
                         }
                     }
                 }
@@ -921,9 +959,9 @@ pub(super) async fn handle_requests(
                     // 書いた応答がクライアントに届かないことがある（macOS で再現）。読み捨ててから閉じる（B-102）。
                     // B-599: 本文より多く読んでいる（パイプラインの次の要求が届いている）ときも
                     if is_chunked || content_length != accumulated.len() {
-                        lingering_drain_before_close(&mut tls_stream).await;
+                        return CloseDrain::later(tls_stream, connection_metric);
                     }
-                    return;
+                    return None;
                 }
                 // B-211: 本文を溜めるハンドラのルートは `[api] max_body_size` も 100 Continue の前に見る
                 // （B-210 はルートの上限だけで、こちらは 100 を返してから本文の途中で 413 にして閉じていた）
@@ -952,9 +990,9 @@ pub(super) async fn handle_requests(
                         );
                         // B-599: 本文より多く読んでいる（パイプライン）ときも読み捨てる
                         if content_length != accumulated.len() {
-                            lingering_drain_before_close(&mut tls_stream).await;
+                            return CloseDrain::later(tls_stream, connection_metric);
                         }
-                        return;
+                        return None;
                     }
                 }
                 if early_continue {
@@ -964,7 +1002,7 @@ pub(super) async fn handle_requests(
                     )
                     .await;
                     if let Err(_) | Ok((Err(_), _)) = write_result {
-                        return;
+                        return None;
                     }
                 }
 
@@ -998,8 +1036,7 @@ pub(super) async fn handle_requests(
                                 client_ip,
                             );
                             // B-592: 壊れた chunked の本文はまだ送られてくる。読み捨ててから閉じる
-                            lingering_drain_before_close(&mut tls_stream).await;
-                            return;
+                            return CloseDrain::later(tls_stream, connection_metric);
                         }
                         _ => None,
                     }
@@ -1171,7 +1208,7 @@ pub(super) async fn handle_requests(
                                             resp.status_code,
                                         )
                                         .await;
-                                        return;
+                                        return None;
                                     }
                                     log_access(
                                         &method_bytes,
@@ -1224,14 +1261,19 @@ pub(super) async fn handle_requests(
                                                 && ((is_chunked && chunked_end.is_none())
                                                     || content_length > initial_body.len()))
                                         {
-                                            lingering_drain_before_close(&mut tls_stream).await;
+                                            return CloseDrain::later(
+                                                tls_stream,
+                                                connection_metric,
+                                            );
                                         }
-                                        return;
+                                        return None;
                                     }
                                     if !pipelined.is_empty() {
-                                        accumulated.extend_from_slice(&pipelined);
-                                        pipelined_ready =
-                                            accumulated.windows(4).any(|w| w == b"\r\n\r\n");
+                                        pipelined_ready = hand_back_pipelined(
+                                            &mut accumulated,
+                                            &pipelined,
+                                            &mut pipelining_seen,
+                                        );
                                     }
                                     continue;
                                 }
@@ -1283,7 +1325,7 @@ pub(super) async fn handle_requests(
                                     // B-504: ヘッダの段を呼んだ要求は、閉じるときもログの段を呼ぶ
                                     crate::wasm::on_request_complete_async(&modules_to_apply, 0)
                                         .await;
-                                    return;
+                                    return None;
                                 }
                             }
                             let body = match read_full_request_body(
@@ -1326,8 +1368,7 @@ pub(super) async fn handle_requests(
                                     )
                                     .await;
                                     // 未読の本文を残して閉じると RST で応答が届かないことがある（B-102）
-                                    lingering_drain_before_close(&mut tls_stream).await;
-                                    return;
+                                    return CloseDrain::later(tls_stream, connection_metric);
                                 }
                             };
                             use crate::wasm::{request_str, RequestStr};
@@ -1381,7 +1422,7 @@ pub(super) async fn handle_requests(
                                             resp.status_code,
                                         )
                                         .await;
-                                        return;
+                                        return None;
                                     }
                                     log_access(
                                         &method_bytes,
@@ -1404,12 +1445,22 @@ pub(super) async fn handle_requests(
                                     if client_wants_close {
                                         // F-322: 溜めた応答を送ってから閉じる
                                         flush_held_before_close(&mut tls_stream).await;
-                                        return;
+                                        // 後ろに次の要求が届いていれば、送られてくるその本文を読み捨ててから閉じる
+                                        // （本文は読み終えている。B-626 の見直し）
+                                        if !pipelined.is_empty() {
+                                            return CloseDrain::later(
+                                                tls_stream,
+                                                connection_metric,
+                                            );
+                                        }
+                                        return None;
                                     }
                                     if !pipelined.is_empty() {
-                                        accumulated.extend_from_slice(&pipelined);
-                                        pipelined_ready =
-                                            accumulated.windows(4).any(|w| w == b"\r\n\r\n");
+                                        pipelined_ready = hand_back_pipelined(
+                                            &mut accumulated,
+                                            &pipelined,
+                                            &mut pipelining_seen,
+                                        );
                                     }
                                     continue;
                                 }
@@ -1435,7 +1486,7 @@ pub(super) async fn handle_requests(
                                 // B-504: ヘッダの段を呼んだ要求は、閉じるときもログの段を呼ぶ
                                 #[cfg(feature = "wasm")]
                                 crate::wasm::on_request_complete_async(&modules_to_apply, 0).await;
-                                return;
+                                return None;
                             }
                         }
                     }
@@ -1479,7 +1530,7 @@ pub(super) async fn handle_requests(
                                 #[cfg(feature = "wasm")]
                                 crate::wasm::on_request_complete_async(&modules_to_apply, 502)
                                     .await;
-                                return;
+                                return None;
                             }
                         };
 
@@ -1526,7 +1577,7 @@ pub(super) async fn handle_requests(
                         )
                         .await;
                         // WebSocket 接続終了後は HTTP 接続も終了
-                        return;
+                        return None;
                     }
                 }
 
@@ -1609,7 +1660,7 @@ pub(super) async fn handle_requests(
                                     &mut api_cache,
                                 )
                                 .await;
-                                return;
+                                return None;
                             }
                         }
 
@@ -1618,16 +1669,22 @@ pub(super) async fn handle_requests(
                             // F-322: 溜めた応答を送ってから閉じる
                             flush_held_before_close(&mut tls_stream).await;
                             // B-600: 本文の残りを読まずに応えた（`defer_body_drain`）。記録の後で、送られてくる本文を
-                            // 読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）
-                            if tls_stream.take_body_drain() {
-                                lingering_drain_before_close(&mut tls_stream).await;
+                            // 読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）。後ろに次の要求
+                            // （パイプライン）が届いているときも（その本文がまだ送られてくる。本文の無い要求への 502・
+                            // 区切りの無い上流の応答の後に閉じる場合など。Proxy-Wasm のローカル応答の閉じる経路と同じ。
+                            // B-626 の見直し）。閉じる経路だけ（短絡しない `|` で印も取る）
+                            if tls_stream.take_body_drain() | !pipelined.is_empty() {
+                                return CloseDrain::later(tls_stream, connection_metric);
                             }
-                            return;
+                            return None;
                         }
                         // B-129: 届いている次の要求（パイプライン）を蓄積に戻す
                         if !pipelined.is_empty() {
-                            accumulated.extend_from_slice(&pipelined);
-                            pipelined_ready = accumulated.windows(4).any(|w| w == b"\r\n\r\n");
+                            pipelined_ready = hand_back_pipelined(
+                                &mut accumulated,
+                                &pipelined,
+                                &mut pipelining_seen,
+                            );
                         }
                         // Keep-Alive: ループを継続して次のリクエストを待機
                     }
@@ -1635,7 +1692,7 @@ pub(super) async fn handle_requests(
                         // B-504: 応答を書けずに閉じる要求もログの段を呼ぶ（Envoy と同じ）
                         #[cfg(feature = "wasm")]
                         crate::wasm::on_request_complete_async(&modules_to_apply, 0).await;
-                        return;
+                        return None;
                     }
                 }
             }
@@ -1651,8 +1708,7 @@ pub(super) async fn handle_requests(
                 let (method, target) = request_line_method_target(&accumulated);
                 log_h1_refusal(method, b"", target, b"", 0, 400, client_ip);
                 // B-592: 解析できなかった要求は本文の有無が分からない。読み捨ててから閉じる（RST で 400 が消えない）
-                lingering_drain_before_close(&mut tls_stream).await;
-                return;
+                return CloseDrain::later(tls_stream, connection_metric);
             }
         }
     }
@@ -1679,7 +1735,7 @@ fn may_shed(
 
 #[cfg(test)]
 mod shed_tests {
-    use super::{is_pipelining, may_shed};
+    use super::{hand_back_pipelined, is_pipelining, may_shed};
 
     /// B-500: 一度でもパイプラインで送ってきた接続は、蓄積が空のときも集約のために閉じない
     #[test]
@@ -1701,6 +1757,33 @@ mod shed_tests {
         assert!(!may_shed(3, false, false, false, b""));
         assert!(!may_shed(0, true, false, false, b""));
         assert!(!may_shed(0, false, true, false, b""));
+    }
+
+    /// B-626 の見直し: 本文のある要求の後ろから戻した次の要求も、パイプラインで送ってくる接続として数える（以前は本文の
+    /// 無い要求の後ろだけを数え、戻した要求に答えた後、集約〈F-303〉でその次の要求の途中に閉じ得た）
+    #[test]
+    fn request_handed_back_after_a_body_counts_as_pipelining() {
+        let mut accumulated = bytes::BytesMut::new();
+        let mut seen = false;
+        // 戻すのは見出しの途中まで（まだ読みにいく）
+        assert!(!hand_back_pipelined(
+            &mut accumulated,
+            b"GET / HTTP/1.1\r\nHost: a\r\n",
+            &mut seen
+        ));
+        assert!(seen);
+        // 戻した要求（本文無し）に答えた後、後ろが空でも閉じない
+        assert!(!may_shed(0, false, false, seen, b""));
+        // 丸ごと届いていれば読まずに解析する
+        let mut accumulated = bytes::BytesMut::new();
+        let mut seen = false;
+        assert!(hand_back_pipelined(
+            &mut accumulated,
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            &mut seen
+        ));
+        assert!(seen);
+        assert_eq!(&accumulated[..], b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     }
 }
 
@@ -1970,6 +2053,17 @@ pub(super) async fn drain_request_body(
     }
 }
 
+/// 本文を読み捨てた結果（[`drain_request_body`]）を、断りの既製の応答とステータスへ写す（`Done` は断らない）。上限を超えた
+/// chunked の本文は 413（中継のルートと同じ。B-555・B-599）、途中で止まった・閉じた・形の壊れた本文は 400
+#[inline]
+fn body_drain_refusal(drain: BodyDrain) -> Option<(&'static [u8], u16)> {
+    match drain {
+        BodyDrain::Done => None,
+        BodyDrain::TooLarge => Some((ERR_MSG_REQUEST_TOO_LARGE, 413)),
+        BodyDrain::Failed => Some((ERR_MSG_BAD_REQUEST, 400)),
+    }
+}
+
 /// [`drain_request_body`] の結果（B-599: 上限を超えた本文を区別する。以前は成否だけを返し、本文を読まないルートへ
 /// 上限を超える chunked の本文を送ると 413 でなく 400 になった）
 pub(super) enum BodyDrain {
@@ -2011,19 +2105,16 @@ pub(super) async fn handle_backend(
         // 呼び出し側は戻り値のステータスを記録するので、記録と送った応答が合うよう、ここで書く
         // （以前は何も書かずに閉じ、クライアントは受け取っていない 400 が記録された。B-593）。
         // B-599: chunked の本文が上限を超えたら 413（中継のルートと同じ。B-555。以前は 400）
-        let refusal = match drain_request_body(
-            &mut tls_stream,
-            content_length,
-            is_chunked,
-            initial_body,
-            pipelined,
-        )
-        .await
-        {
-            BodyDrain::Done => None,
-            BodyDrain::TooLarge => Some((ERR_MSG_REQUEST_TOO_LARGE, 413)),
-            BodyDrain::Failed => Some((ERR_MSG_BAD_REQUEST, 400)),
-        };
+        let refusal = body_drain_refusal(
+            drain_request_body(
+                &mut tls_stream,
+                content_length,
+                is_chunked,
+                initial_body,
+                pipelined,
+            )
+            .await,
+        );
         if let Some((resp, status)) = refusal {
             // 書けなくても（相手が閉じている）かまわない。送られてくる本文は、呼び出し側が記録した後に読み捨ててから
             // 閉じる（B-102。B-599: 以前はここで読み捨ててから戻り、記録が読み捨ての最大 2 秒の後になっていた）
@@ -2064,6 +2155,7 @@ pub(super) async fn handle_backend(
                 client_wants_close,
                 wasm_modules,
                 client_ip,
+                pipelined,
             ))
             .await
         }
@@ -2275,10 +2367,42 @@ fn writes_through_stream(backend: &Backend) -> bool {
     }
 }
 
-/// 蓄積の先頭に要求のヘッダが丸ごと届いている（終わりの空行がある。F-322 の溜めてよいかの判定）
+/// 蓄積の先頭に要求のヘッダが丸ごと届いている（終わりの空行がある。F-322 の溜めてよいかの判定と、戻した次の要求を
+/// 読まずに解析するかの判定）。要求の解析（httparse）と同じく、行の終わりは CRLF のほかに LF だけも受ける（`\n` の後ろが
+/// `\n` か `\r\n`。B-626 の見直し: 以前は `\r\n\r\n` だけを探し、LF だけの行で送られた次の要求の見出しが届いていても
+/// 読みにいき、アイドルの期限まで答えなかった）。解析が完了とする見出しを取りこぼさない（多めに `true` にするのは構わない。
+/// 解析が足りないとすれば読みにいく）。`\n` を memchr で飛ぶので、CRLF の見出しでも以前の 4 バイトずつの走査より安い。
+/// 要求ごとに呼ぶ（後ろに次の要求が無い＝空のときは、以前と同じく比較 1 つ。走査は要求の処理のループの `poll` に展開
+/// させない。B-602 の見直しの A4）
 #[inline]
 fn has_request_head(buf: &[u8]) -> bool {
-    !buf.is_empty() && buf.windows(4).any(|w| w == b"\r\n\r\n")
+    !buf.is_empty() && head_end_seen(buf)
+}
+
+/// [`has_request_head`] の走査（`\n` の後ろが `\n` か `\r\n`）
+#[inline(never)]
+fn head_end_seen(buf: &[u8]) -> bool {
+    memchr::memchr_iter(b'\n', buf).any(|i| match buf.get(i + 1) {
+        Some(b'\n') => true,
+        Some(b'\r') => buf.get(i + 2) == Some(&b'\n'),
+        _ => false,
+    })
+}
+
+/// 本文を読む・中継する経路が本文の終わりより後ろまで読んだ分（次の要求）を蓄積へ戻す（B-129・B-186・B-626）。戻した
+/// 接続はパイプラインで送ってくる接続として数える（B-500: 集約〈F-303〉で閉じない。B-626 の見直し: 以前は本文のある
+/// 要求の後ろに届いた次の要求を数えず、パイプラインの途中で閉じ得た）。次の要求の見出しが丸ごと届いていれば `true`
+/// （読まずに解析する）。パイプラインの要求ごとに通るが、要求の処理のループの `poll` に展開させない（3 か所。B-602 の
+/// 見直しの A4: まれな枝のコードが受け付けた要求の命令数を増やした）
+#[inline(never)]
+fn hand_back_pipelined(
+    accumulated: &mut BytesMut,
+    pipelined: &[u8],
+    pipelining_seen: &mut bool,
+) -> bool {
+    accumulated.extend_from_slice(pipelined);
+    *pipelining_seen = true;
+    has_request_head(accumulated)
 }
 
 /// 閉じる前に溜めた応答を送る（F-322。送れなくても閉じる）
@@ -2381,8 +2505,9 @@ pub(super) async fn handle_api_handler(
                 let mut out = crate::api::dispatch::http1_head(&resp, false);
                 out.extend_from_slice(&resp.body);
                 let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(out)).await;
-                // 本文の途中で打ち切った（chunked の上限超過等）: 読み捨ててから閉じる（B-102・B-211）
-                lingering_drain_before_close(&mut tls_stream).await;
+                // 本文の途中で打ち切った（chunked の上限超過等）: 読み捨ててから閉じる（B-102・B-211）。読み捨ては
+                // 要求の処理のループが閉じる箇所で記録の後に行う（B-613: 以前はここで読み捨ててから戻っていた）
+                tls_stream.defer_body_drain();
                 return Some((tls_stream, status, resp.body.len() as u64, true));
             }
         }
@@ -3115,6 +3240,131 @@ pub(super) async fn handle_redirect(
     }
 }
 
+#[cfg(test)]
+mod body_predicate_tests {
+    //! 断る・閉じる経路の判定（ソケットも実行器も使わない。B-599 の試験は以前 unix の試験のモジュールにあって、Windows の
+    //! nightly の単体試験で走らなかった）
+    use super::*;
+
+    /// B-592・B-599: 断って閉じる要求の後ろに未読のバイトが続き得るか（本文の残り・次の要求・長さの決まらない本文）
+    #[test]
+    fn unread_body_may_follow_sees_the_body_and_pipelined_requests() {
+        let h = |list: &[(&str, &str)]| -> Vec<(Bytes, Bytes)> {
+            list.iter()
+                .map(|(k, v)| {
+                    (
+                        Bytes::copy_from_slice(k.as_bytes()),
+                        Bytes::copy_from_slice(v.as_bytes()),
+                    )
+                })
+                .collect()
+        };
+        // 本文も次の要求も無い・本文を読み終えている
+        assert!(!unread_body_may_follow(&h(&[("Host", "a")]), 0));
+        assert!(!unread_body_may_follow(&h(&[("Content-Length", "5")]), 5));
+        assert!(!unread_body_may_follow(
+            &h(&[("Content-Length", "5"), ("Content-Length", "5")]),
+            5
+        ));
+        // 本文の残り
+        assert!(unread_body_may_follow(&h(&[("Content-Length", "5")]), 3));
+        // 次の要求（パイプライン）が届いている
+        assert!(unread_body_may_follow(&h(&[("Host", "a")]), 10));
+        assert!(unread_body_may_follow(&h(&[("Content-Length", "5")]), 8));
+        // 長さが決まらない
+        assert!(unread_body_may_follow(
+            &h(&[("Transfer-Encoding", "chunked")]),
+            0
+        ));
+        assert!(unread_body_may_follow(&h(&[("Content-Length", "x")]), 0));
+        assert!(unread_body_may_follow(
+            &h(&[("Content-Length", "5"), ("Content-Length", "6")]),
+            5
+        ));
+    }
+
+    /// B-600: 要求の本文の残りがまだ届いていないか（`Content-Length`: 読み切った・足りない、chunked: 終端まで読んだ・
+    /// 足りない・トレーラ付き）
+    #[test]
+    fn request_body_unread_sees_the_rest_of_the_body() {
+        // Content-Length
+        assert!(!request_body_unread(0, false, b""));
+        assert!(!request_body_unread(5, false, b"hello"));
+        assert!(request_body_unread(5, false, b"hel"));
+        assert!(request_body_unread(5, false, b""));
+        // chunked（`initial_body` は要求の処理のループが終端の直後で切った分）
+        assert!(!request_body_unread(0, true, b"5\r\nhello\r\n0\r\n\r\n"));
+        assert!(!request_body_unread(0, true, b"0\r\n\r\n"));
+        assert!(request_body_unread(0, true, b""));
+        assert!(request_body_unread(0, true, b"5\r\nhel"));
+        assert!(request_body_unread(0, true, b"5\r\nhello\r\n0\r\n"));
+        // トレーラ付き: 空行まで読めば読み切った
+        assert!(!request_body_unread(
+            0,
+            true,
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n"
+        ));
+        assert!(request_body_unread(
+            0,
+            true,
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n"
+        ));
+    }
+
+    /// B-599: 本文の読み捨ての結果の写し方（読み切った: 断らない、上限超過: 413、途中で止まった・形の誤り: 400。
+    /// どちらも `Connection: close` の既製の応答）
+    #[test]
+    fn body_drain_refusal_maps_each_outcome() {
+        assert!(body_drain_refusal(BodyDrain::Done).is_none());
+        for (drain, status) in [(BodyDrain::TooLarge, 413u16), (BodyDrain::Failed, 400)] {
+            let (resp, got) = body_drain_refusal(drain).unwrap();
+            assert_eq!(got, status);
+            let head = std::str::from_utf8(resp).unwrap();
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_head_ready_tests {
+    //! B-626 の見直し: 戻した次の要求を読まずに解析するかの判定（[`has_request_head`]）は、要求の解析（httparse）が完了と
+    //! する見出しを取りこぼさない（LF だけの行も）
+    use super::*;
+
+    #[test]
+    fn has_request_head_agrees_with_the_parser() {
+        let complete: [&[u8]; 6] = [
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\nHost: a\n\n",
+            b"GET / HTTP/1.1\r\nHost: a\n\r\n",
+            b"GET / HTTP/1.1\nHost: a\r\n\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next",
+        ];
+        for head in complete {
+            let mut storage = [httparse::EMPTY_HEADER; 4];
+            let mut req = httparse::Request::new(&mut storage);
+            assert!(
+                matches!(req.parse(head), Ok(httparse::Status::Complete(_))),
+                "{head:?}"
+            );
+            assert!(has_request_head(head), "{head:?}");
+        }
+        // 終わりの空行がまだ無い（解析は Partial）
+        let partial: [&[u8]; 5] = [
+            b"",
+            b"GET / HTTP/1.1\r\nHost: a\r\n",
+            b"GET / HTTP/1.1\nHost: a\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r",
+            b"GET / HTTP/1.1\r\nHost: a",
+        ];
+        for head in partial {
+            assert!(!has_request_head(head), "{head:?}");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod b186_overflow_tests {
     //! B-186: 本文を読む経路が本文の終わりより後ろまで読んだ分（次の要求）を呼び出し側へ返すこと。
@@ -3386,6 +3636,73 @@ mod b186_overflow_tests {
         });
     }
 
+    /// B-626: 上流へ中継する本文の転送は、本文の終わり（`Content-Length`）・chunked の終端より後ろまで読めた分（同じ
+    /// 読み取りに入った次の要求）を上流へ送らずに呼び出し側へ返す（以前は捨てて接続を続け、次の要求の本文を要求として
+    /// 解析していた）。次の要求が届いていなければ何も足さない
+    #[test]
+    fn transfer_helpers_hand_back_bytes_after_the_body() {
+        /// 上流が受けたバイト列（転送の後で上流側を閉じてから読む）
+        fn forwarded(up: crate::runtime::tcp::TcpStream, mut peer: UnixStream) -> Vec<u8> {
+            use std::io::Read as _;
+            drop(up);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).unwrap();
+            got
+        }
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            // Content-Length: 本文と次の要求が 1 回の読み取りに入る
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            send_rest(&c, b"hello");
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess).await,
+                5
+            );
+            assert_eq!(&excess[..], NEXT);
+            assert_eq!(forwarded(up, peer), b"hello");
+            // Content-Length: 次の要求が無い
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            c.write_all(b"hello").unwrap();
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess).await,
+                5
+            );
+            assert!(excess.is_empty());
+            assert_eq!(forwarded(up, peer), b"hello");
+            // chunked: 終端と次の要求が 1 回の読み取りに入る（終端までを上流へ送る）
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            send_rest(&c, b"5\r\nhello\r\n0\r\n\r\n");
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_chunked_body(&mut client, &mut up, b"", 0, &mut excess).await,
+                ChunkedTransferResult::Complete
+            );
+            assert_eq!(&excess[..], NEXT);
+            assert_eq!(forwarded(up, peer), b"5\r\nhello\r\n0\r\n\r\n");
+            // chunked: 見出しと一緒に終端まで届いた本文はソケットを読まない（次の要求は呼び出し側が先に切り離している）
+            let (s, _c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_chunked_body(&mut client, &mut up, b"0\r\n\r\n", 0, &mut excess).await,
+                ChunkedTransferResult::Complete
+            );
+            assert!(excess.is_empty());
+            assert_eq!(forwarded(up, peer), b"0\r\n\r\n");
+        });
+    }
+
     #[test]
     fn drain_request_body_returns_pipelined_bytes() {
         if !runtime_available() {
@@ -3428,43 +3745,6 @@ mod b186_overflow_tests {
             ));
             assert!(over.is_empty());
         });
-    }
-
-    /// B-592・B-599: 断って閉じる要求の後ろに未読のバイトが続き得るか（本文の残り・次の要求・長さの決まらない本文）
-    #[test]
-    fn unread_body_may_follow_sees_the_body_and_pipelined_requests() {
-        let h = |list: &[(&str, &str)]| -> Vec<(Bytes, Bytes)> {
-            list.iter()
-                .map(|(k, v)| {
-                    (
-                        Bytes::copy_from_slice(k.as_bytes()),
-                        Bytes::copy_from_slice(v.as_bytes()),
-                    )
-                })
-                .collect()
-        };
-        // 本文も次の要求も無い・本文を読み終えている
-        assert!(!unread_body_may_follow(&h(&[("Host", "a")]), 0));
-        assert!(!unread_body_may_follow(&h(&[("Content-Length", "5")]), 5));
-        assert!(!unread_body_may_follow(
-            &h(&[("Content-Length", "5"), ("Content-Length", "5")]),
-            5
-        ));
-        // 本文の残り
-        assert!(unread_body_may_follow(&h(&[("Content-Length", "5")]), 3));
-        // 次の要求（パイプライン）が届いている
-        assert!(unread_body_may_follow(&h(&[("Host", "a")]), 10));
-        assert!(unread_body_may_follow(&h(&[("Content-Length", "5")]), 8));
-        // 長さが決まらない
-        assert!(unread_body_may_follow(
-            &h(&[("Transfer-Encoding", "chunked")]),
-            0
-        ));
-        assert!(unread_body_may_follow(&h(&[("Content-Length", "x")]), 0));
-        assert!(unread_body_may_follow(
-            &h(&[("Content-Length", "5"), ("Content-Length", "6")]),
-            5
-        ));
     }
 
     /// B-372: 本文の上限が数えないフレーミング（チャンク拡張・トレーラ・サイズの先頭の 0）で溜め続けない。

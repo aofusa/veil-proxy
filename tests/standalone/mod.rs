@@ -68,6 +68,73 @@ fn raise_nofile_limit() {
 #[cfg(not(unix))]
 fn raise_nofile_limit() {}
 
+/// 接続が必ず拒まれる 127.0.0.1 の TCP のポート（上流へつながらない 502 の試験に使う）。unix では bind だけして listen
+/// しないソケットを持ち、持っている間はほかの試験のプロセス（`free_port`）もそのポートで待ち受けられない（以前は
+/// `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。落とすと解放する
+pub struct RefusingPort {
+    #[cfg(unix)]
+    fd: libc::c_int,
+    pub port: u16,
+}
+
+impl RefusingPort {
+    #[cfg(unix)]
+    pub fn reserve() -> Self {
+        // SAFETY: socket・bind・getsockname に渡すのは、この関数の中で作った有効な fd と、大きさを合わせた
+        // sockaddr_in・socklen_t だけ
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            {
+                sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = 0;
+            sa.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let rc = libc::bind(
+                fd,
+                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                len,
+            );
+            assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+            let rc = libc::getsockname(
+                fd,
+                &mut sa as *mut libc::sockaddr_in as *mut libc::sockaddr,
+                &mut len,
+            );
+            assert_eq!(rc, 0, "getsockname: {}", std::io::Error::last_os_error());
+            Self {
+                fd,
+                port: u16::from_be(sa.sin_port),
+            }
+        }
+    }
+
+    /// unix 以外は番号を空けておくだけ（[`free_port`]）
+    #[cfg(not(unix))]
+    pub fn reserve() -> Self {
+        Self { port: free_port() }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RefusingPort {
+    fn drop(&mut self) {
+        // SAFETY: `reserve` が作り、ほかに渡していない fd
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
 /// TCP と UDP の両方で空いているポートを 1 つ返す。
 ///
 /// `bind(0)` で選んだ番号を閉じて返す方式は、閉じてから試験対象のプロセスが bind するまでの間に、同じ番号がカーネルの

@@ -1,0 +1,198 @@
+# B-626: HTTP/1.1 の中継で、要求の本文と同じ読み取りに入った次の要求のバイトを捨てて接続を続ける（要求の密輸）
+
+**状態: 修正済み（2026-12-09、fix/v0120-wave10-review-fixes）**
+
+（2026-12-09 に B-600〜B-602 の見直しで報告された。修正の前の木で、自己完結型 E2E で再現した）
+
+## 事象
+
+- HTTP/1.1 の上流へ本文を中継する関数 `transfer_exact_bytes`・`transfer_chunked_body`（`src/proxy/transfer.rs`）は、クライアントから
+  読んだバイトのうち本文の終わりより後ろ（同じ読み取りに入ったパイプラインの次の要求）を上流へ送らずに**捨てていた**
+  （`Content-Length` は `n.min(remaining)`、chunked は終端の後ろを `debug!` で捨てる）。接続はそのまま続いた。
+- 捨てたのが次の要求の見出しなら、veil はその後に届いた次の要求の本文を、新しい要求として解析した。本文に書いた要求が
+  veil の経路の解決へ進み、上流へ届いた（要求の密輸。前段のプロキシ・クライアントから見ると、2 つの要求に 2 つの応答が返るが、
+  2 つ目は本文に隠した別の要求の応答）。
+- 再現（下の試験）: 見出し A だけを送り、veil が A を上流へ送ったのを見てから、A の本文と次の要求 B の見出しを 1 回で送る。
+  B の本文として `GET /s/hidden …` を送る。上流は A と `/s/hidden` を受け、B は受けなかった。
+- 当たる経路: ユーザー空間で本文を中継する経路の全部（平文の上流の圧縮の経路〈`proxy_http_request_with_compression`〉・TLS の上流
+  〈`proxy_https_request_with_compression`〉・`buffering`〈`proxy_request_buffered`〉）。次の本文が通る:
+  - chunked の本文（クライアントが平文・TLS のどちらでも）。
+  - TLS のクライアント（ユーザー空間の TLS。`ktls_enabled = false` が既定）の `Content-Length` の本文。
+  - 平文・kTLS のクライアントの `Content-Length` の本文も、splice の経路を通らない要求はすべて当たる（B-626 の見直しで訂正。
+    以前は「当たらない」と書いていた）:
+    - TLS の上流（`https://`）へのルート（`proxy_https_pooled` に splice の経路が無い）。
+    - 平文の上流でも、圧縮するルート（`compression.enabled` でクライアントが `Accept-Encoding` を送る）・`buffering` のある
+      ルート・Proxy-Wasm のモジュールのあるルート・CORS のあるルート・キャッシュの外れ（保存する要求。本文のある GET など）、
+      平文の接続が読み取り済みのデータを抱えていた要求（`forward.rs` の splice の条件と `proxy_http_request_splice` の
+      `has_buffered_read_data`）。
+    - Linux 以外のビルドすべて（macOS・Windows・FreeBSD・OpenBSD・NetBSD。FreeBSD の `try_splice_proxy` は常に `None`、kTLS の
+      無いビルドは splice を試さない）と、`ktls` の feature の無い Linux のビルド。
+- 当たらない経路:
+  - 平文・kTLS のクライアントの `Content-Length` の本文のうち、splice の経路を通るもの（`ktls` の feature のある Linux のビルドで、
+    `http://` の上流へ、圧縮・`buffering`・Proxy-Wasm・CORS の無いルート、キャッシュに保存しない要求、読み取り済みのデータの無い
+    接続。`splice_body_transfer` は残りの長さまでしか読まない）。
+  - h2c の上流（`read_h2c_request_body` は本文の後ろまで読んだら応答の後に閉じていた。B-420。B-626 の見直しで、後ろの分を次の
+    要求として返して接続を続けるようにした）。
+  - HTTP/2 の上流（`http2 = "on"`。本文が見出しと一緒に揃った要求だけが通る）。
+  - 本文を読まずに答える・応答の前に読み切るルート（`drain_request_body`・`read_full_request_body`・`pump_api_body` は、後ろまで
+    読んだ分を呼び出し側へ返していた。B-186）。
+
+## 影響
+
+- veil の前に、接続を使い回して要求をパイプラインで送るプロキシ・クライアントがあると、要求の境界が veil と食い違う。本文に
+  隠した要求は、前段の検査を通らずに veil の経路の解決と上流へ届く（応答の取り違えの種にもなる）。
+- 本文と次の要求が同じ読み取りに入るのは、クライアントが本文の直後に次の要求を送るとき（パイプライン）。ブラウザは送らないが、
+  前段のプロキシ・負荷ツール・攻撃者は送れる。
+
+## 原因
+
+本文の中継の関数は「本文の終わりより後ろは上流へ送らない」（F-236 の再走査）だけを守り、後ろのバイトを呼び出し側へ返す口を
+持っていなかった。応答の前に本文を読む関数（`drain_request_body` 等）は B-186 で返すようにしたが、中継の関数は残っていた。
+
+## 修正
+
+- `transfer_exact_bytes`・`transfer_chunked_body` に `excess: &mut BytesMut` を足し、本文の終わりより後ろを上流へ送らずに `excess` の
+  後ろへ足す。呼び出し側の中継の関数（`proxy_http_request_with_compression`・`proxy_https_request_with_compression`・
+  `proxy_request_buffered`）と `proxy_http_pooled`・`proxy_https_pooled`・`handle_proxy`・`handle_backend` は、要求の処理のループの
+  `pipelined`（本文の後ろに見えている次の要求）をそのまま渡す。ループは応答の後に `pipelined` を次の要求として解析する（以前から
+  ある経路。応答の後に閉じる要求では捨てる）。
+- h2c の上流へ本文を中継する `read_h2c_request_body` も、本文の後ろまで読んだ分を `pipelined` へ返す（B-626 の見直し。以前は捨てて
+  応答の後に閉じていた〈B-420〉。閉じるので密輸にはならなかったが、パイプラインの次の要求に答えずに閉じた）。
+
+## ホットパス
+
+- 次の要求が後ろに続かない要求（ふつうの要求）が払うのは、`transfer_exact_bytes` の読み取りごとの比較 1 つ（以前の `n.min(remaining)` を
+  `if n > remaining` に替えた）。chunked は以前からある `consumed < n` の比較のまま。確保もコピーも無い。
+- 後ろに続く要求があるときだけ、その分を `pipelined` へコピーする（要求の処理のループの `BytesMut`。ほとんどの場合は 1 回の
+  読み取りの残りの数十バイト）。
+- 引数が 1 つ増えた（`&mut BytesMut`）。中継のフューチャの状態がポインタ 1 つ分大きくなる（測っていない）。
+
+## 確認
+
+自己完結型 E2E `b626_h1_bytes_after_the_request_body_are_the_next_request`（`tests/standalone/route_preview_tests.rs`）。上流は見出しが
+届いた時点を知らせる記録の上流（`spawn_recording_upstream_observed`・`spawn_recording_tls_upstream_observed`、`tests/standalone/parity.rs`）。
+場合ごとに、見出し A だけを書いて上流が A の見出しを受けるまで待ち、A の本文と B の見出しを 1 回で書いて上流が A を受け終えるまで
+待ち、B の本文として `GET {prefix}/hidden{i} …` を書いて、応答を 2 つ読む。上流が A と B を 1 回ずつ（B の本文は隠した要求のバイト列）
+受け、隠した要求を受けないこと。
+
+場合: `Content-Length` の本文（HTTPS のクライアント）を平文の上流・TLS の上流・`buffering = "full"` へ、chunked の本文を平文の
+クライアントから平文の上流・TLS の上流へ、HTTPS のクライアントから平文の上流へ（HTTPS のクライアントから TLS の上流への chunked は
+置いていない。転送の関数はほかの場合と同じ）。対照として、平文のクライアントの `Content-Length` の本文を平文の上流へ（Linux では
+splice の経路で、以前から正しい。Linux 以外のビルドでは splice が無く、ほかの場合と同じ中継の経路なので対照にならない）。
+
+単体試験 `transfer_helpers_hand_back_bytes_after_the_body`（`src/proxy/h1.rs` の `b186_overflow_tests`）: `Content-Length`・chunked の
+それぞれで、本文の後ろのバイトが上流へ行かずに `excess` へ入ること・後ろが無いときは `excess` が空のままなこと。
+
+### 確認の結果
+
+aofish の WSL、debug ビルド、2026-12-09。見直しの後の木（64bf1fa8 + 見直しの変更）。
+
+- `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（`--features full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・
+  `--no-default-features`）、`cargo check --no-default-features --features http2`、`cargo doc --no-deps --no-default-features
+  --features full,api`（`RUSTDOCFLAGS=-Dwarnings`）が通った。
+- 単体（`--lib`）は `full` で 1615・`full,epoll` で 1573、`integration_tests` は 63、`standalone_e2e` は `full`・`full,epoll` とも 162、
+  どれも通った。
+- 新しい・変えた試験（`standalone_e2e` の `b592 b593 b599 b600 b601 b602 b626 b628 b632`）を io_uring で 20 回・epoll で 10 回、どれも
+  通った。
+- 修正を外した木で、試験が落ちることを確かめた（見直しの後の木から、表の箇所だけを戻した。E2E は io_uring、`--test-threads 3`）:
+
+| 戻したもの | 落ちた試験と様子 |
+|---|---|
+| `transfer_exact_bytes`・`transfer_chunked_body` の `excess` への受け渡し（捨てる形に戻す） | `b626_…`: splice の経路の対照を除く 6 つの場合すべてで、隠した要求が上流へ届いた。単体 `transfer_helpers_hand_back_bytes_after_the_body` |
+
+## 見直し（2 回目。2026-12-13、fix/v0120-wave10-review-fixes）
+
+見直しの後の木の見直しで、受け渡しの隣に残っていた 4 つ（どれも以前から）を直した:
+
+1. h2c の上流（`read_h2c_request_body`）は、本文の後ろまで読んだ分を局所の蓄積に読んで捨て、応答に `Connection: close` を付けて
+   閉じていた（読み捨てもしなかった）。パイプラインの次の要求には答えず、その本文がまだ送られてくると RST で応答が消え得た。
+   `pipelined` を渡して後ろの分を返し、閉じるのをやめた（HTTP/1.1 の中継と同じく、ループが次の要求として解析する）。
+2. 要求の処理のループの閉じる箇所（`should_close`）は、読み捨ての印（`take_body_drain`）があるときだけ読み捨て、後ろに次の要求
+   （`pipelined`）が届いていても読み捨てずに閉じていた。本文の無い要求への 502（上流へつながらない）の後ろに本文のある次の要求が
+   届いている場合や、chunked の本文の中継で戻した次の要求の後に、区切りの無い上流の応答で閉じる場合に、送られてくる次の要求の
+   本文で RST になり得た（B-599 の 6 と同じ形）。印か `pipelined` のどちらかがあれば読み捨てる（閉じる経路だけ）。Proxy-Wasm の
+   本文の段のローカル応答（F-271）の `client_wants_close` の閉じる箇所も同じにした。
+3. 戻した次の要求を読まずに解析するか（`pipelined_ready`）と F-322 の溜めてよいかは、蓄積に `\r\n\r\n` があるかだけを見ていた。
+   要求の解析（httparse）は LF だけの行の終わりも受けるので、LF だけで書いた次の要求の見出しが丸ごと届いていても読みにいき、
+   クライアントがもう送らないとアイドルの期限（60 秒）まで答えなかった。判定を 1 つの関数（`has_request_head`。`\n` の後ろが `\n`
+   か `\r\n`）にまとめ、3 つの戻す箇所と F-322 で使う。多めに `true` にするのは構わない（解析が `Partial` なら読みにいく）。
+4. 本文のある要求の後ろから戻した次の要求を、パイプラインで送ってくる接続として数えていなかった（`pipelining_seen` は本文の無い
+   要求の後ろだけ）。戻した要求に答えた後、接続の集約（F-303）がその次の要求の途中で閉じ得た（B-500 が防ぐはずの形）。戻すときに
+   数える（`hand_back_pipelined`）。
+
+見つけたこと（直していない。試していない）: ヘッダの大きさの検査（`src/proxy/h1.rs` の `header_too_large`）も、見出しの終わりを
+`\r\n\r\n` だけで探す。LF だけで書いた見出しの後ろに本文が同じ読み取りで届き、蓄積が 8 KiB を超えると、蓄積の全体を見出しの
+大きさとして 431 を返し得る（コードを読んだだけ）。
+
+ホットパス: 要求ごとに通るのは F-322 の `has_request_head(&pipelined)` で、後ろに次の要求が無い（空）ときは以前と同じく比較 1 つ。
+走査（`head_end_seen`。`\n` を SIMD の memchr で飛び、行の数だけ後ろの 1〜2 バイトを見る。CRLF の見出しでも、以前の 1 バイトずつ
+4 バイトを比べる走査より命令は少ない見積もり。この関数だけを測ってはいない）と戻す処理
+（`hand_back_pipelined`）は、要求の処理のループの `poll` に展開しない（`#[inline(never)]`。B-602 の見直しの A4。パイプラインの要求
+ごとに関数の呼び出し 1 つ）。閉じる箇所の比較 1 つは閉じる経路だけ。h2c の経路は引数が 1 つ増え、戻り値の `bool` が無くなった。
+1 要求ずつの計測では、この見直しを入れた木は A4 の木より要求あたり約 30 命令多い。どの変更を戻しても残り、レジスタの割り当ての
+違いから来ている（B-602 の「見直しの 2 回目を入れた木の命令数」）。
+
+試験（修正を外した木で落ちることは「確認の結果（2 回目）」）:
+
+- `b626_h1_h2c_upstream_answers_the_request_after_the_body`: h2c の上流のルートへ、300,001 バイトの本文の POST と次の GET を 1 回で
+  書く（本文は veil の 1 回の読み取り〈64 KiB〉に収まらず、h2c の経路が残りを読む）。応答が 2 つ届き、同じ接続の 3 つ目にも答え、
+  上流が 3 つとも受ける。
+- `b599_h1_closing_answers_are_delivered_while_the_rest_is_sent` の場合「unreachable upstream with pipelined requests」: 上流へつながらない
+  ルートへの本文の無い GET の後ろに、64 KiB を超える次の要求を続けて書く。502 を最後まで読め、接続が終わりで閉じる。
+- `b626_h1_bare_lf_request_after_a_relayed_body_is_answered`: HTTPS のクライアントが見出し A を書き、上流が受けたら A の本文と LF だけの
+  次の要求を 1 回で書く。応答が 2 つ、読み取りの期限（5 秒）までに届く。
+- 単体 `has_request_head_agrees_with_the_parser`（httparse が完了とする見出しはどれも `true`）・`request_handed_back_after_a_body_counts_as_pipelining`
+  （戻すと `pipelining_seen` が立ち、集約で閉じない）。集約は E2E では起こせない（ワーカーの数を減らす制御の判断が要る）ので単体だけ。
+- `b626_…` に「Content-Length, plain client, TLS upstream」の場合を足した（平文のクライアントも TLS の上流へは中継の経路を通る）。
+
+### 確認の結果（2 回目）
+
+B-626・B-628・B-632 の見直しと、B-600・B-601 の試験の時間への依存の扱いを入れた最終の木（64bf1fa8 + 見直しの 2 回目までの変更。
+B-602 の「最終の木の計測（2026-12-13）」と同じ木）。aofish の WSL、debug ビルド、2026-12-13。aofish で回したのは次だけ:
+
+- `cargo fmt --all -- --check`、`cargo clippy --all-targets --features full -- -D warnings`・`--features full,epoll -- -D warnings` が
+  通った。
+- 触ったモジュールの単体（`cargo test --lib -- proxy:: buffering:: runtime:: ktls_rustls simple_tls`）: `full` で 188・`full,epoll` で
+  145、どれも通った。
+- 新しい・変えた試験（`standalone_e2e` の `b592 b593 b599 b600 b601 b602 b626 b628 b632`。15 の試験）を io_uring・epoll で 20 回ずつ、
+  40 回とも通った（ロックはバックエンドごとに 1 回取り、その中で 20 回回した）。
+  - 時間への依存の印字（B-600・B-601・B-632 の票）: `b600_…` の「the drain was not exercised」と `b632_…` の「paused … between
+    writes」は 40 回とも出なかった（毎回、読み捨てを試した）。`b601_…` は 40 回とも、B が 50 の要求のすべてに A の読み捨ての間に
+    答え（求めるのは 10 回）、50 回の往復は 26〜28ms、送り手は書き終え、A が閉じられたのは 1.22〜1.35 秒。
+- 計測（要求あたりの命令数・フューチャの大きさ・要求あたりのシステムコール）は B-602 の「最終の木の計測（2026-12-13）」。
+- 修正を外した木で、新しい試験が落ちることを確かめた（最終の木から、表の箇所をまとめて戻した。E2E は io_uring、`--test-threads 3`。
+  単体は `full`）:
+
+| 戻したもの | 落ちた試験と様子 |
+|---|---|
+| h2c の上流の経路で、本文の後ろの分を `pipelined` へ戻す（後ろまで読んだら応答に `Connection: close` を付けて閉じる形に戻す） | `b626_h1_h2c_upstream_answers_the_request_after_the_body`: 1 つ目の応答が `Connection: close` 付きで、次の要求に答えずに接続が終わった |
+| 閉じる箇所の `\| !pipelined.is_empty()`（読み捨ての印があるときだけ読み捨てる形に戻す） | `b599_h1_closing_answers_are_delivered_while_the_rest_is_sent`: 新しい場合「unreachable upstream with pipelined requests」だけが落ちた（502 を読み終える前に `ECONNRESET`、66 バイトで止まった）。ほかの場合は通った |
+| `head_end_seen` の LF だけの行の終わり（`\r\n\r\n` だけを探す形に戻す） | `b626_h1_bare_lf_request_after_a_relayed_body_is_answered`: 1 つ目の応答の後、2 つ目が読み取りの期限（5 秒）までに届かない。単体 `has_request_head_agrees_with_the_parser`（`GET / HTTP/1.1\nHost: a\n\n` で `false`） |
+| `hand_back_pipelined` で `pipelining_seen` を立てる箇所 | 単体 `request_handed_back_after_a_body_counts_as_pipelining` |
+| ディスクへ溢れたファイルの持ち主（`SpillFile`。出口ごとの `remove_file` に戻す） | `b628_h1_spilled_response_file_is_removed_when_the_body_is_not_sent`: `.buf` が 2 つ残った（Proxy-Wasm の 403 と stale-if-error の 502 の 2 つの場合） |
+
+408 の書き込みの期限（`answer_body_timeout`。B-632 の見直し）も同じ木で戻したが、試験は置いていない（理由は B-632 の見直し）。
+
+GitHub に回したもの（最終の木から作った枝で回す。aofish では回していない）: `ci.yml`（ほかの clippy の組〈`full,mesh-istio,mesh-linkerd`・
+`--no-default-features`〉・`cargo doc`・各ビルド・単体の全部・`integration_tests`・proptest・メッシュ）、nightly（Windows・macOS の単体、
+自己完結型 E2E の全部を両バックエンド）、`bindings.yml`。この節を書いた時点では、その結果は受けていない。
+
+## リリース済みの版への影響
+
+- v0.11.0 の `src/proxy/transfer.rs` に同じ 2 か所がある（`n.min(remaining)` と、chunked の終端の後ろの `dropping … bytes`）。
+  `Content-Length` の形は v0.3.0 の `src/main.rs` の中継にもある。
+- 当たる構成: HTTP/1.1 で受ける待ち受けの Proxy のルート（HTTP/1.1・TLS の上流）で、クライアントが本文の直後に次の要求を
+  パイプラインで送る。chunked の本文と、TLS のクライアント（`ktls_enabled = false`）の `Content-Length` の本文。平文・kTLS の
+  クライアントの `Content-Length` の本文も、TLS の上流へのルート、圧縮・`buffering`・Proxy-Wasm・CORS のあるルート、キャッシュの
+  外れでは当たり、Linux 以外のビルド（macOS・Windows・FreeBSD・OpenBSD・NetBSD）ではすべてのルートで当たる（上の「当たる経路」。
+  当たらないのは splice の経路を通る要求だけ）。
+
+## 関連
+
+- B-186（応答の前に本文を読む関数は、後ろまで読んだ分を返す）・B-420（h2c は閉じる）・F-236（本文の後ろを上流へ送らない）・
+  B-600（同じ見直しの、キャッシュの当たりの密輸）・F-322（パイプラインの応答を溜める）
+
+## メタ
+
+- 実装・仕様変更時は [AGENTS.md](../../../AGENTS.md) と README の更新を同じ変更単位で行う。
+- AI が生成する作業ログ・レポートは [AGENTS.md](../../../AGENTS.md) の **「AI 成果物・ログ・一時ファイル」** に従い **`docs/artifacts/`** に置く（本バックログの個別 md は **仕様・チケット用**）。

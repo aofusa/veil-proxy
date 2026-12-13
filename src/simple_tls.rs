@@ -176,7 +176,9 @@ impl SimpleTlsServerStream {
     // B-600・B-599: `ktls_rustls::KtlsServerStream` と同じ
     /// Marks that the answer was written before the rest of the request body was read. The connection must close,
     /// and the HTTP/1.1 request loop drains what the client still sends before closing it.
-    #[inline]
+    // 断る・閉じる経路だけから呼ぶ（要求ごとに回る `poll` に展開させない。B-602 の見直しの A4）
+    #[cold]
+    #[inline(never)]
     pub fn defer_body_drain(&mut self) {
         self.drain_body_before_close = true;
     }

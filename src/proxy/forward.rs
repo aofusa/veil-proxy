@@ -30,6 +30,8 @@ pub(super) async fn handle_proxy(
     client_wants_close: bool,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     client_ip: &str,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626。呼び出し側が蓄積へ戻す）
+    pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     // クライアントの Accept-Encoding を解析
     let client_encoding = headers
@@ -84,18 +86,14 @@ pub(super) async fn handle_proxy(
             }
             match cache_lookup::hit_body(&hit).await {
                 Some(body) => {
-                    // B-600: 本文の残りがまだ届いていない要求（`Content-Length` が見出しと一緒に読めた分より大きい・
-                    // chunked の終端を読んでいない）には、当たり（新しい・期限切れ・304・HEAD）を `Connection: close` で
-                    // 返して接続を続けない。上流へ行かないので本文はどこでも読まれず、続けると後から届いた本文
-                    // （`100 Continue` の後の本文を含む）を次の要求として解析していた（1 つの要求に 2 つの応答）。送られてくる
-                    // 本文は、要求の処理のループが閉じる箇所で記録の後に読み捨てる（`defer_body_drain`）。
-                    // 本文の無い要求は比較 1 つだけ（短絡しない `|`）
-                    let body_unread = (is_chunked | (content_length > initial_body.len()))
-                        && request_body_unread(content_length, is_chunked, initial_body);
-                    let close = client_wants_close || body_unread;
-                    if body_unread {
-                        client_stream.defer_body_drain();
-                    }
+                    // B-600: 本文の残りがまだ届いていない要求には、当たりを `Connection: close` で返して接続を続けない
+                    // （[`hit_leaves_body_unread`]）。短絡しない `|`（本文の残りの印は `client_wants_close` でも付ける）
+                    let close = hit_leaves_body_unread(
+                        &mut client_stream,
+                        content_length,
+                        is_chunked,
+                        initial_body,
+                    ) | client_wants_close;
                     let written =
                         cache_lookup::write_h1_hit(&mut client_stream, &hit, body, security, close)
                             .await;
@@ -286,6 +284,7 @@ pub(super) async fn handle_proxy(
             tls_profile,
             wasm_modules,
             cache_save_ctx.as_deref_mut(),
+            pipelined,
         )
         .await
     } else if target.use_h2c || upstream_group.use_h2c() {
@@ -300,15 +299,18 @@ pub(super) async fn handle_proxy(
                 let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
                 let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(err_buf)).await;
                 // 本文を読まずに断った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で応答が届かない。
-                // B-102。下の本文の読み取りの失敗と同じ。B-580）
-                lingering_drain_before_close(&mut client_stream).await;
+                // B-102。下の本文の読み取りの失敗と同じ。B-580）。読み捨ては要求の処理のループが閉じる箇所で記録の後に
+                // 行う（B-613: 以前はここで読み捨ててから戻り、記録が読み捨ての最大 2 秒の後になっていた）
+                client_stream.defer_body_drain();
                 Some((client_stream, 413, 0, true))
             } else {
                 // B-420: 上流の h2c へは本文の全量を送る。以前は見出しと一緒に読めた分だけを送って END_STREAM にし、
                 // 残りの本文をクライアントの接続の次の要求として読んでいた（要求の密輸）。chunked はフレーミングごと送っていた
                 let full_body;
-                let mut client_wants_close = client_wants_close;
-                let body: &[u8] = if is_chunked || content_length > initial_body.len() {
+                // B-631: 本文を読めなかった要求も、下の接続の数の戻し（`server.release()`）と結果の記録を通す（以前は
+                // ここから `return` して、Least Connections の接続の数が減らないまま残った）
+                let body: Result<&[u8], u16> = if is_chunked || content_length > initial_body.len()
+                {
                     match read_h2c_request_body(
                         &mut client_stream,
                         security,
@@ -317,55 +319,62 @@ pub(super) async fn handle_proxy(
                         is_chunked,
                         is_grpc,
                         initial_body,
+                        pipelined,
                     )
                     .await
                     {
-                        Ok((b, pipelined)) => {
-                            // 本文の後ろまで読んだ分（次の要求）はこの経路から返せないので、応答の後に閉じる
-                            client_wants_close |= pipelined;
+                        // 本文の後ろまで読んだ分（次の要求）は `pipelined` に入り、呼び出し側が蓄積へ戻す（HTTP/1.1 の
+                        // 中継と同じ。B-626。以前は捨てて応答の後に閉じ、読み捨てもしなかった＝次の要求に答えず、送られて
+                        // くる本文で RST になり得た）
+                        Ok(b) => {
                             full_body = b;
-                            &full_body
+                            Ok(&full_body)
                         }
-                        Err(status) => {
-                            let err: &[u8] = match status {
-                                413 => ERR_MSG_REQUEST_TOO_LARGE,
-                                _ => ERR_MSG_BAD_REQUEST,
-                            };
-                            let _ =
-                                timeout(WRITE_TIMEOUT, client_stream.write_all(err.to_vec())).await;
-                            // 本文の途中で打ち切った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で
-                            // 応答が届かない。B-102。HTTP/1.1 の上流の 413 と同じ。B-555）
-                            lingering_drain_before_close(&mut client_stream).await;
-                            return Some((client_stream, status, 0, true));
-                        }
+                        Err(status) => Err(status),
                     }
                 } else {
-                    initial_body
+                    Ok(initial_body)
                 };
-                let added = expanded_added_headers(
-                    security,
-                    client_ip,
-                    host_str.as_bytes(),
-                    std::str::from_utf8(req_path).unwrap_or("/"),
-                    ViaProto::Http11,
-                );
-                proxy_h2c(
-                    client_stream,
-                    target,
-                    security,
-                    compression,
-                    client_encoding,
-                    #[cfg(feature = "wasm")]
-                    &wasm_modules,
-                    method,
-                    final_path.as_bytes(),
-                    headers,
-                    body,
-                    client_wants_close,
-                    &added,
-                    cache_save_ctx.as_deref_mut(),
-                )
-                .await
+                match body {
+                    Ok(body) => {
+                        let added = expanded_added_headers(
+                            security,
+                            client_ip,
+                            host_str.as_bytes(),
+                            std::str::from_utf8(req_path).unwrap_or("/"),
+                            ViaProto::Http11,
+                        );
+                        proxy_h2c(
+                            client_stream,
+                            target,
+                            security,
+                            compression,
+                            client_encoding,
+                            #[cfg(feature = "wasm")]
+                            &wasm_modules,
+                            method,
+                            final_path.as_bytes(),
+                            headers,
+                            body,
+                            client_wants_close,
+                            &added,
+                            cache_save_ctx.as_deref_mut(),
+                        )
+                        .await
+                    }
+                    Err(status) => {
+                        let err: &[u8] = match status {
+                            413 => ERR_MSG_REQUEST_TOO_LARGE,
+                            _ => ERR_MSG_BAD_REQUEST,
+                        };
+                        let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(err.to_vec())).await;
+                        // 本文の途中で打ち切った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で
+                        // 応答が届かない。B-102。HTTP/1.1 の上流の 413 と同じ。B-555）。読み捨ては要求の処理のループが
+                        // 閉じる箇所で記録の後に行う（B-613）
+                        client_stream.defer_body_drain();
+                        Some((client_stream, status, 0, true))
+                    }
+                }
             }
         }
         #[cfg(not(feature = "http2"))]
@@ -387,6 +396,7 @@ pub(super) async fn handle_proxy(
                 client_wants_close,
                 cache_save_ctx.as_deref_mut(),
                 wasm_modules.clone(),
+                pipelined,
             )
             .await
         }
@@ -407,6 +417,7 @@ pub(super) async fn handle_proxy(
             client_wants_close,
             cache_save_ctx.as_deref_mut(),
             wasm_modules,
+            pipelined,
         )
         .await
     };
@@ -423,6 +434,29 @@ pub(super) async fn handle_proxy(
 
     // stale-if-error は応答を書く前に決める（`write_gateway_error`・`cache_lookup::gateway_error_stale`。B-492）
     result
+}
+
+/// キャッシュの当たりを返す要求の本文の残りが、まだ届いていない（読んでいない）か（B-600）。`Content-Length` が見出しと
+/// 一緒に読めた分より大きい・chunked の終端を読んでいない要求には、当たり（新しい・期限切れ・304）を `Connection: close`
+/// で返して接続を続けない。上流へ行かないので本文はどこでも読まれず、続けると後から届いた本文（`100 Continue` の後の
+/// 本文を含む）を次の要求として解析していた（1 つの要求に 2 つの応答）。`true` のときは閉じる前に読み捨てる印を付ける
+/// （`defer_body_drain`。要求の処理のループが記録の後に読み捨てる）。本文の無い要求は比較 1 つだけ（短絡しない `|`）。
+///
+/// [`handle_proxy`] の `poll` に展開させない（B-602 の見直しの A4: この数行が当たりの枝に展開されていると、キャッシュを
+/// 通らない要求でも `handle_proxy` のレジスタの割り当てが変わり、要求あたり 29〜37 命令増えた）
+#[inline(never)]
+fn hit_leaves_body_unread(
+    client_stream: &mut ServerTls,
+    content_length: usize,
+    is_chunked: bool,
+    initial_body: &[u8],
+) -> bool {
+    let unread = (is_chunked | (content_length > initial_body.len()))
+        && request_body_unread(content_length, is_chunked, initial_body);
+    if unread {
+        client_stream.defer_body_drain();
+    }
+    unread
 }
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の
@@ -479,6 +513,8 @@ pub(super) async fn proxy_http_pooled(
     client_wants_close: bool,
     cache_ctx: Option<&mut CacheSaveContext>,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     // セキュリティ設定からタイムアウトを取得
     let connect_timeout = Duration::from_secs(security.backend_connect_timeout_secs);
@@ -643,6 +679,7 @@ pub(super) async fn proxy_http_pooled(
                         security,
                         wasm_modules.clone(),
                         client_wants_close,
+                        pipelined,
                     )
                     .await
                 }
@@ -674,6 +711,7 @@ pub(super) async fn proxy_http_pooled(
                     wasm_body.then_some((compression, client_encoding)),
                     host_str_for_metrics,
                     client_wants_close,
+                    pipelined,
                 )
                 .await
             } else {
@@ -694,6 +732,7 @@ pub(super) async fn proxy_http_pooled(
                     security,
                     wasm_modules.clone(),
                     client_wants_close,
+                    pipelined,
                 )
                 .await
             }
@@ -724,6 +763,7 @@ pub(super) async fn proxy_http_pooled(
                 wasm_body.then_some((compression, client_encoding)),
                 host_str_for_metrics,
                 client_wants_close,
+                pipelined,
             )
             .await
         } else {
@@ -741,13 +781,15 @@ pub(super) async fn proxy_http_pooled(
                 security,
                 wasm_modules.clone(),
                 client_wants_close,
+                pipelined,
             )
             .await
         };
 
         // F-177: プールから取り出した接続が応答の前に切れていた（応答未受信の 502 / エラー）なら、
         // クライアントへ未送信のうちに新しい接続で 1 回だけ再送する（冪等・本文受信済みの要求のみ）。
-        if from_pool && replayable && attempt == 1 && result == Relay::Unanswered(502) {
+        // 応答を得られなかった中継を先に見る（受け付けた要求は比較 1 つで抜ける。B-602 の見直しの A4）
+        if matches!(result, Relay::Unanswered(502)) && from_pool && replayable && attempt == 1 {
             crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
             continue;
         }
@@ -1228,7 +1270,7 @@ pub(super) async fn proxy_h1_via_https_h2(
 // B-420
 /// HTTP/1.1 で受けた要求の本文を、上流の h2c へ送るために全部読む（chunked は復号する。上限は Content-Length の
 /// 要求が `max_request_body_size`、chunked が `max_chunked_body_size`、gRPC は `MAX_GRPC_BODY_SIZE` まで）。
-/// 返す `bool` は本文の後ろまで読んだか（次の要求が来ている）。失敗はステータス（上限超過 413、それ以外 400）。
+/// 本文の後ろまで読んだ分（次の要求）は `pipelined` に足す（B-626）。失敗はステータス（上限超過 413、それ以外 400）。
 #[cfg(feature = "http2")]
 async fn read_h2c_request_body(
     client_stream: &mut ServerTls,
@@ -1238,7 +1280,9 @@ async fn read_h2c_request_body(
     is_chunked: bool,
     is_grpc: bool,
     initial_body: &[u8],
-) -> Result<(Bytes, bool), u16> {
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
+) -> Result<Bytes, u16> {
     // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）
     if is_chunked && crate::http_utils::check_expect_continue(headers) {
         match timeout(
@@ -1259,17 +1303,15 @@ async fn read_h2c_request_body(
     if is_grpc {
         limit = limit.min(MAX_GRPC_BODY_SIZE);
     }
-    let mut overflow = BytesMut::new();
-    let body = super::h1::read_full_request_body(
+    super::h1::read_full_request_body(
         client_stream,
         content_length,
         is_chunked,
         initial_body,
         limit,
-        &mut overflow,
+        pipelined,
     )
-    .await?;
-    Ok((body, !overflow.is_empty()))
+    .await
 }
 
 /// H2C (HTTP/2 over cleartext) プロキシ

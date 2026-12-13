@@ -1095,6 +1095,12 @@ thread_local! {
     static NOTIFY_DRAIN_ROUND: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
+/// このスレッドの park（`wait_for_completions`）の回数（`runtime::park_round` の io_uring 版。B-601）
+#[inline]
+pub(crate) fn park_round() -> u64 {
+    PARK_ROUND.with(Cell::get)
+}
+
 /// `offload` の通知 eventfd を今読み捨ててよいかを返す（`true` なら呼び出し側が読み捨てる）。B-354。
 ///
 /// 複数のタスクが同じ fd を POLL_ADD で待つので、まだ SQ にある POLL_ADD のシグナルを読み捨てると、その待機は

@@ -354,6 +354,18 @@ pub(crate) fn offload_call_count() -> u64 {
     OFFLOAD_CALL_COUNT.with(|c| c.get())
 }
 
+/// ブロッキングなクロージャ `f` を FS のプールで実行し、完了を待たない（結果を受け取らない）。`Drop` の中のように
+/// await できないところから、後片付け（退避したファイルの削除など）を投げる。ドライバの有無にかかわらず、呼んだ
+/// スレッドでは実行しない（イベントループを塞がない）。`f` の panic はプールのスレッドで捕まえる（B-226 と同じ）
+pub fn offload_detached<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    POOL.submit(Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    }));
+}
+
 /// ブロッキングなクロージャ `f` を専用スレッドで実行し、結果を非同期に受け取る。
 ///
 /// ドライバのあるワーカースレッドでは eventfd で待機して**イベントループをブロックしない**。

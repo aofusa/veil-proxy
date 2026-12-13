@@ -8,11 +8,38 @@ use super::*;
 // 転送ヘルパー関数（ジェネリック版）
 // ====================
 
+/// 本文の終わりより後ろまで読めた分（同じ読み取りに入ったパイプラインの次の要求）を、呼び出し側へ返す蓄積に足す（B-626）。
+/// 本文を中継する転送の `poll` に展開させない（まれな枝。B-602 の見直しの A4）
+#[cold]
+#[inline(never)]
+fn keep_pipelined(excess: &mut BytesMut, bytes: &[u8]) {
+    excess.extend_from_slice(bytes);
+}
+
+/// 本文の中継の途中で本文の期限（`client_body_timeout_secs`）が切れた要求に 408 を書き、送られてくる本文を、要求の
+/// 処理のループが閉じる箇所で記録の後に読み捨てる印を付ける（未読のまま閉じると RST で 408 が届かない。B-102・B-632）。
+/// 書き込みにも期限（`WRITE_TIMEOUT`）を掛ける（B-626 の見直し: 以前は期限なしで書き、受信窓を閉じたまま読まない相手に
+/// 対して接続と上流の接続を持ち続けた）。まれな経路なので中継の `poll` に展開させない（B-602 の見直しの A4）
+#[cold]
+#[inline(never)]
+pub(super) async fn answer_body_timeout(client_stream: &mut ServerTls) {
+    let _ = timeout(
+        WRITE_TIMEOUT,
+        client_stream.write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec()),
+    )
+    .await;
+    client_stream.defer_body_drain();
+}
+
 /// 正確なバイト数を転送
+///
+/// `remaining` より後ろまで読めた分（同じ読み取りに入ったパイプラインの次の要求）は上流へ送らず、`excess` の後ろに
+/// 足す（呼び出し側が次の要求として扱う。B-626: 以前は捨てて接続を続け、次の要求の本文を要求として解析していた）
 pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
     reader: &mut R,
     writer: &mut W,
     mut remaining: usize,
+    excess: &mut BytesMut,
 ) -> u64 {
     let mut total = 0u64;
 
@@ -30,7 +57,7 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
                 buf_put(returned_buf);
                 break;
             }
-            Ok(n) => n.min(remaining),
+            Ok(n) => n,
             Err(_) => {
                 buf_put(returned_buf);
                 break;
@@ -39,6 +66,15 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
 
         // SafeReadBuffer の有効長を設定して書き込み用Vecに変換
         returned_buf.set_valid_len(n);
+        // B-626: 本文の終わりより後ろは次の要求（呼び出し側へ返す）。本文の途中の読み取りは比較 1 つだけ（以前の
+        // `n.min(remaining)` と同じ）
+        let n = if n > remaining {
+            keep_pipelined(excess, &returned_buf.as_valid_slice()[remaining..]);
+            returned_buf.set_valid_len(remaining);
+            remaining
+        } else {
+            n
+        };
         let write_buf = returned_buf.into_truncated();
 
         let write_result = timeout(WRITE_TIMEOUT, writer.write_buf(write_buf)).await;
@@ -124,11 +160,13 @@ pub(super) enum ChunkedTransferResult {
 /// * `writer` - 書き込み先ストリーム
 /// * `initial_body` - 初期ボディデータ（ヘッダー後に既に読み取り済みのデータ）
 /// * `max_body_size` - 最大許容ボディサイズ（0の場合は制限なし）
+/// * `excess` - 終端より後ろまで読めた分（同じ読み取りに入ったパイプラインの次の要求）を足す先（B-626）
 pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     reader: &mut R,
     writer: &mut W,
     initial_body: &[u8],
     max_body_size: u64,
+    excess: &mut BytesMut,
 ) -> ChunkedTransferResult {
     // 要求の本文は厳格に読み、終端（0 チャンク + トレーラーの空行）より後ろのバイトを上流へ送らない
     // （緩い解析や終端の後ろの転送は、上流で別の要求になる。F-236 の再走査の F1・F5）。
@@ -196,12 +234,10 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
         }
 
         // バックエンドに転送（有効データのみを含むVecに変換）。終端より後ろ（同じ読み取りに入った
-        // パイプラインの次の要求）は送らずに捨てる（上流で veil の検査を通らない要求にさせない）。
+        // パイプラインの次の要求）は上流へ送らない（上流で veil の検査を通らない要求にさせない）。B-626: 捨てずに
+        // `excess` へ移し、呼び出し側が次の要求として扱う（以前は捨てて接続を続け、次の要求の残りを要求として解析していた）
         if consumed < n {
-            debug!(
-                "[proxy] dropping {} bytes after the chunked terminator",
-                n - consumed
-            );
+            keep_pipelined(excess, &returned_buf.as_valid_slice()[consumed..]);
             returned_buf.set_valid_len(consumed);
         }
         let write_buf = returned_buf.into_truncated();
@@ -244,15 +280,16 @@ pub(super) enum Relay {
 /// chunked の要求本文が `max_chunked_body_size` を超えた（[`transfer_chunked_body`] の `SizeLimitExceeded`。クライアント
 /// へはまだ何も書いていない）要求に 413 を返す（B-555。以前はほかの失敗と同じく 502 にしていた）。応答は
 /// `[route.security]` の 413 と同じで、`Connection: close`。残りの本文は読まず、送信中の本文を上限付きで読み捨ててから
-/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。上流の接続はプールへ戻さない（終端を送っていない）。
-/// chunked の要求は再送しない（F-177）
+/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。読み捨ては要求の処理のループが閉じる箇所で、記録の後に
+/// 行う（`defer_body_drain`。B-613: 以前はここで読み捨ててから戻り、記録が読み捨ての最大 2 秒の後になっていた）。
+/// 上流の接続はプールへ戻さない（終端を送っていない）。chunked の要求は再送しない（F-177）
 pub(super) async fn reply_chunked_too_large(client: &mut ServerTls) -> Relay {
     let _ = timeout(
         WRITE_TIMEOUT,
         client.write_all(ERR_MSG_REQUEST_TOO_LARGE.to_vec()),
     )
     .await;
-    lingering_drain_before_close(client).await;
+    client.defer_body_drain();
     Relay::Answered(413, 0, false, true)
 }
 
