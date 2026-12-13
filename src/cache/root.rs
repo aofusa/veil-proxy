@@ -5,21 +5,30 @@
 //! 開き（`resolve::RootDir`）、静的配信のキャッシュのエントリはハンドルの id で分ける（別のハンドルで開いたエントリを
 //! 引かない）。パスでルートを選ぶ表・時間で消す仕組みは無い。
 //!
+//! 1 つのファイルのルート（`path` がファイル）は、**ファイルのあるディレクトリのルートを、その 1 つの名前に限ったもの**
+//! （B-621 の 2 回目）。ハンドルは `path` の親ディレクトリ（途中のリンクはたどる）を開き、名前は設定に書いた名前のまま
+//! 持つ。最後の段（ファイルの名前）は要求のたびに、そのハンドルの下で開くときにだけ解決する（ディレクトリの中に
+//! とどまるリンクはたどり、外へ出るリンクは開かない）。読み込み・監視・遅れて開くときにファイルの名前を解決しない
+//! （以前は `path` を正規化してリンクの先の親と名前を持ったので、ディレクトリに書ける者がリンクで先を外へ向けられた）。
+//!
 //! - **スロット**（[`RootSlot`]）: 設定のルートの `path` ごとに 1 つ。最新のハンドルと版の番号を持つ。ディスクの監視が
 //!   `path` の付け替えを捉えたとき（B-546・B-583）・開けていなかったルートを要求が初めて開いたときに、新しいハンドルを
 //!   置いて版を進める（置いたハンドルは変えない。前のハンドルを持つ要求は前のディレクトリで最後まで応える）。
 //! - **束縛**（[`RootBinding`]）: `Backend::SendFile` が持つ。ワーカーのルートの表（`upstream::route_match`）に置く値は、
-//!   表を作ったときのハンドルと版を持つ（[`RootBinding::pin`]）。要求はハンドルを借り、スロットの版を 1 回読む（原子的な
+//!   表を作ったときのハンドルと版を持つ（`RootBinding::pin`）。要求はハンドルを借り、スロットの版を 1 回読む（原子的な
 //!   読み取り 1 回。書き込み・ロック・確保は無い）。版が違えば（付け替えの後の最初の要求）最新のハンドルを取り、この
 //!   ワーカーの表からそのルートの値を外す（次の要求が作り直す）。トラフィック制御が要求ごとに作る `Backend` は表に無い
-//!   ので、要求ごとに最新のハンドルを読む（ロックの無い読み取り）。
+//!   ので、ワーカーごとの写し（スレッドローカルの `Rc`）からハンドルを借りる（版の読み取り 1 回と、スレッドローカルの
+//!   表の照合。ワーカーの間で共有する書き込みは無い。B-621 の 2 回目: 以前は要求ごとに共有の参照カウントを増減した）。
 //! - **登録簿**: 設定を読み直すときに、同じ `path` で同じディレクトリを指すスロットを使い続ける（キャッシュのエントリを
 //!   捨てない）。指す先が変わっていれば新しいスロットを作る（前の設定の要求は前のスロットで応える）。
 //! - **掃除**: ハンドルが落ちるとき（どのワーカーの表・要求・offload も持たなくなったとき）は id を積むだけ（ロックしない。
 //!   ワーカーの上で落ちることがある）。キャッシュから id のエントリを除くのは設定のリロードと監視のスレッドだけ。
 
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -34,7 +43,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct StaticRoot {
     id: u64,
     dir: RootDir,
-    /// 1 つのファイルのルート: 開いたディレクトリの中のファイルの名前（設定の読み込みのときに正規化したファイルの名前）
+    /// 1 つのファイルのルート: 開いたディレクトリの中のファイルの名前（設定に書いた `path` の最後の段のまま。解決しない）
     file: Option<Box<str>>,
     /// 新しい要求には使わなくなった（スロットに新しいハンドルを置いた・ルートが設定から外れた）。立てた後は、このハンドル
     /// で作ったエントリをキャッシュへ入れない（id の掃除を最後にする）
@@ -93,9 +102,24 @@ impl StaticRoot {
         self.retired.store(true, Ordering::Relaxed);
     }
 
-    /// 同じディレクトリ（と同じファイルの名前）を指すか
-    fn same_target(&self, other: &StaticRoot) -> bool {
-        self.dir.same_dir(&other.dir) && self.file == other.file
+    /// 開いたもの（まだハンドルにしていないディレクトリと名前）と同じディレクトリ・同じファイルの名前か
+    fn same_as(&self, target: &Target) -> bool {
+        self.dir.same_dir(&target.dir) && self.file == target.file
+    }
+
+    /// 開いたディレクトリの fd の複製（ディスクの監視が中身をこのディレクトリから付ける。監視と配信が同じディレクトリを
+    /// 見る。B-621 の 2 回目）
+    #[cfg(all(
+        feature = "cache",
+        any(
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "macos"
+        )
+    ))]
+    pub(crate) fn dup_dir_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.dir.dup_fd()
     }
 
     /// ルートの下の `rel` を開く（ブロックし得る。offload の中で呼ぶ）
@@ -192,32 +216,31 @@ static DEAD: DeadIds = DeadIds {
     head: AtomicPtr::new(std::ptr::null_mut()),
 };
 
-/// キャッシュのキー `k`（先頭 8 バイトがルートの id）が `ids` のどれかのものか
+/// キャッシュのキー `k`（先頭 8 バイトがルートの id）が `sorted_ids`（昇順・重複なし）のどれかのものか（二分探索。
+/// 掃除はシャードを書き込みで握ったままエントリごとに呼ぶので、id の数に比例させない。B-621 の 2 回目）
 #[inline]
-pub fn key_has_id(k: &[u8], ids: &[u64]) -> bool {
+pub fn key_has_id(k: &[u8], sorted_ids: &[u64]) -> bool {
     match k.get(..8) {
-        Some(b) => <[u8; 8]>::try_from(b).is_ok_and(|b| ids.contains(&u64::from_le_bytes(b))),
+        Some(b) => <[u8; 8]>::try_from(b)
+            .is_ok_and(|b| sorted_ids.binary_search(&u64::from_le_bytes(b)).is_ok()),
         None => false,
     }
 }
 
 /// `ids` のエントリを静的配信の全部のキャッシュから除く（設定のリロード・監視のスレッドだけ。ワーカーで呼ばない）
-fn sweep_ids(ids: &[u64]) {
+fn sweep_ids(mut ids: Vec<u64>) {
+    ids.sort_unstable();
+    ids.dedup();
     #[cfg(feature = "cache")]
     if !ids.is_empty() {
-        super::file_cache::sweep_ids(ids);
-        super::content_cache::sweep_ids(ids);
-        super::compressed::sweep_ids(ids);
-        super::precompressed::sweep_ids(ids);
+        super::file_cache::sweep_ids(&ids);
+        super::content_cache::sweep_ids(&ids);
+        super::compressed::sweep_ids(&ids);
+        super::precompressed::sweep_ids(&ids);
     }
     // `cache` の無いビルドにはキャッシュが無い
     #[cfg(not(feature = "cache"))]
     let _ = ids;
-}
-
-/// 落ちたハンドルの id を掃除する（設定のリロード・監視のスレッド）
-pub(crate) fn sweep_dead() {
-    sweep_ids(&DEAD.take_all());
 }
 
 // ============================================================================
@@ -264,36 +287,52 @@ impl std::fmt::Debug for RootSlot {
     }
 }
 
-/// ルートのハンドルを開く（ディレクトリのルートはそのディレクトリ、1 つのファイルのルートは正規化したファイルの親と名前）
-// 理由付き allow: 設定の読み込み・監視のスレッド・offload の中だけで呼ぶ（データプレーンのワーカーで呼ばない）
-#[allow(clippy::disallowed_methods)]
-fn open_root(configured: &Path, kind: RootKind) -> io::Result<StaticRoot> {
+/// 開いたルートのディレクトリと、1 つのファイルのルートのファイルの名前（まだハンドルにしていない。id を持たない）
+struct Target {
+    dir: RootDir,
+    file: Option<Box<str>>,
+}
+
+impl Target {
+    /// ハンドルにする（新しい id を取る。置くときだけ）
+    fn into_root(self) -> StaticRoot {
+        StaticRoot::new(self.dir, self.file)
+    }
+}
+
+/// 1 つのファイルのルート `path` のディレクトリ（`path` の親。字句のまま）と名前（`path` の最後の段のまま）。どちらも
+/// 解決しない（B-621 の 2 回目）
+pub(crate) fn file_root_parts(configured: &Path) -> io::Result<(PathBuf, Box<str>)> {
+    let name = configured
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the file name of a static root is missing or not UTF-8",
+            )
+        })?;
+    let parent = match configured.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok((parent, name.into()))
+}
+
+/// ルートのディレクトリを開く（ディレクトリのルートはそのディレクトリ、1 つのファイルのルートは `path` の親と、設定に
+/// 書いた名前）。1 つのファイルのルートのファイルの名前はここで解決しない（要求が開くときだけ。B-621 の 2 回目）
+fn open_target(configured: &Path, kind: RootKind) -> io::Result<Target> {
     match kind {
-        RootKind::Dir => Ok(StaticRoot::new(RootDir::open(configured)?, None)),
+        RootKind::Dir => Ok(Target {
+            dir: RootDir::open(configured)?,
+            file: None,
+        }),
         RootKind::File => {
-            #[cfg(target_os = "freebsd")]
-            let canonical = if crate::security::capsicum::is_capability_mode() {
-                // capability mode では正規化できない（設定に書いたファイルの名前のまま。リンクはたどらない）
-                configured.to_path_buf()
-            } else {
-                std::fs::canonicalize(configured)?
-            };
-            #[cfg(not(target_os = "freebsd"))]
-            let canonical = std::fs::canonicalize(configured)?;
-            let name = canonical
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "the file name of a static root is not UTF-8",
-                    )
-                })?;
-            let parent = match canonical.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-                _ => PathBuf::from("."),
-            };
-            Ok(StaticRoot::new(RootDir::open(&parent)?, Some(name.into())))
+            let (parent, name) = file_root_parts(configured)?;
+            Ok(Target {
+                dir: RootDir::open(&parent)?,
+                file: Some(name),
+            })
         }
     }
 }
@@ -321,7 +360,7 @@ impl RootSlot {
         Self::new(
             configured,
             kind,
-            Some(open_root(configured, kind).expect("open")),
+            Some(open_target(configured, kind).expect("open").into_root()),
         )
     }
 
@@ -361,9 +400,9 @@ impl RootSlot {
         if let Some(cur) = self.latest.load_full() {
             return Some(cur);
         }
-        match open_root(&self.configured, self.kind) {
-            Ok(root) => {
-                let root = Arc::new(root);
+        match open_target(&self.configured, self.kind) {
+            Ok(target) => {
+                let root = Arc::new(target.into_root());
                 self.publish_locked(Arc::clone(&root));
                 if !self.opened_logged.swap(true, Ordering::Relaxed) {
                     ftlog::info!(
@@ -386,32 +425,34 @@ impl RootSlot {
     }
 
     /// パスの指す先が変わったかもしれないとき（ディスクの監視のスレッド。B-546・B-583）: 開き直し、別のディレクトリを
-    /// 指していれば新しいハンドルを置いて、前のハンドルの id のエントリをキャッシュから除く
+    /// 指していれば新しいハンドルを置いて、前のハンドルの id のエントリをキャッシュから除く。同じディレクトリなら開いた
+    /// ものを閉じるだけ（id を取らない・掃除の列へ積まない。B-621 の 2 回目）
     pub fn follow(&self) -> Follow {
         let _serial = self.lock();
-        let fresh = match open_root(&self.configured, self.kind) {
-            Ok(r) => r,
+        let target = match open_target(&self.configured, self.kind) {
+            Ok(t) => t,
             Err(e) => return Follow::Failed(e),
         };
         if self
             .latest
             .load()
             .as_deref()
-            .is_some_and(|cur| cur.same_target(&fresh))
+            .is_some_and(|cur| cur.same_as(&target))
         {
             return Follow::Unchanged;
         }
-        let fresh = Arc::new(fresh);
+        let fresh = Arc::new(target.into_root());
         let old = self.publish_locked(Arc::clone(&fresh));
         ftlog::info!(
             "static files: static root {:?} now refers to {:?}; new requests are served from there",
             self.configured,
             fresh.canonical()
         );
+        let mut ids = DEAD.take_all();
         if let Some(old) = old {
-            sweep_ids(&[old.id]);
+            ids.push(old.id);
         }
-        sweep_dead();
+        sweep_ids(ids);
         Follow::Switched
     }
 }
@@ -437,9 +478,12 @@ impl std::fmt::Debug for RootBinding {
     }
 }
 
-/// 要求が使うハンドル（ワーカーの表から借りたもの・最新を読んだもの）
+/// 要求が使うハンドル（ワーカーの表から借りたもの・ワーカーごとの写しから借りたもの・最新を読んだもの）
 pub enum RootRef<'a> {
     Pinned(&'a Arc<StaticRoot>),
+    /// 表の外の束縛（トラフィック制御が要求ごとに選ぶ `Backend`）: ワーカーごとの写し（`LOCAL_PINS`。`Rc` の複製は
+    /// このスレッドの中だけの書き込み）
+    Local(Rc<Arc<StaticRoot>>),
     Loaded(Arc<StaticRoot>),
 }
 
@@ -449,9 +493,48 @@ impl std::ops::Deref for RootRef<'_> {
     fn deref(&self) -> &Arc<StaticRoot> {
         match self {
             RootRef::Pinned(r) => r,
+            RootRef::Local(r) => r,
             RootRef::Loaded(r) => r,
         }
     }
+}
+
+/// 表の外の束縛のハンドルのワーカーごとの写し（B-621 の 2 回目）
+// 理由付き allow: `Rc<Arc<_>>` は意図したもの（要求が複製するのはこのスレッドの中だけの `Rc`。`Arc` の複製は全ワーカー共有の
+// 参照カウントへの原子的な書き込みになる）
+#[allow(clippy::redundant_allocation)]
+struct LocalPin {
+    /// どのスロットか（`Weak` が割り当てを残すので、落ちたスロットの番地に別のスロットが作られて取り違えることは無い）
+    slot: Weak<RootSlot>,
+    /// 写したときのスロットの版
+    version: u64,
+    root: Option<Rc<Arc<StaticRoot>>>,
+}
+
+thread_local! {
+    /// 表の外の束縛（トラフィック制御が要求ごとに選ぶ `Backend`。ルートの数だけ）のハンドルの、このワーカーの写し。
+    /// 要求はここから借りる（以前は要求ごとに最新のハンドルの `Arc` を全ワーカー共有の参照カウントで増減した。arc_swap の
+    /// Guard は `.await` をまたいで持てないので使わない: B-501）
+    static LOCAL_PINS: RefCell<Vec<LocalPin>> = const { RefCell::new(Vec::new()) };
+}
+
+/// このワーカーの写しのうち、落ちたスロットのもの（`all` なら全部）を手放す（ワーカーのアイドル点・スレッドの終わり。
+/// 版の古い写しも手放す: 置き換えた後に要求の来ないワーカーが前のディレクトリを開いたままにしない）
+pub(crate) fn release_local_pins(all: bool) {
+    let _ = LOCAL_PINS.try_with(|pins| {
+        let Ok(mut pins) = pins.try_borrow_mut() else {
+            return;
+        };
+        if all {
+            pins.clear();
+        } else {
+            pins.retain(|p| {
+                p.slot
+                    .upgrade()
+                    .is_some_and(|s| s.version.load(Ordering::Acquire) == p.version)
+            });
+        }
+    });
 }
 
 impl RootBinding {
@@ -482,8 +565,48 @@ impl RootBinding {
                 root.as_ref().map(RootRef::Pinned)
             }
             Some(_) => self.current_after_switch(),
-            None => self.slot.latest.load_full().map(RootRef::Loaded),
+            None => self.current_local(),
         }
+    }
+
+    /// 表の外の束縛: このワーカーの写しから借りる（版を 1 回読み、スレッドローカルの表を照合する。共有の書き込みは無い）
+    #[inline]
+    fn current_local(&self) -> Option<RootRef<'_>> {
+        let v = self.slot.version.load(Ordering::Acquire);
+        let want = Arc::as_ptr(&self.slot);
+        let hit = LOCAL_PINS.try_with(|pins| {
+            let pins = pins.try_borrow().ok()?;
+            pins.iter()
+                .find(|p| p.version == v && std::ptr::eq(p.slot.as_ptr(), want))
+                .map(|p| p.root.clone())
+        });
+        match hit {
+            Ok(Some(root)) => root.map(RootRef::Local),
+            _ => self.current_local_miss(v),
+        }
+    }
+
+    /// このワーカーで初めて引いた・版が変わった: 最新のハンドルを写す（同じスロットの前の写しと、落ちたスロットの写しは
+    /// 捨てる）。スレッドローカルの表を使えない（スレッドの終わり）ときは最新を読むだけ
+    #[cold]
+    #[inline(never)]
+    fn current_local_miss(&self, v: u64) -> Option<RootRef<'_>> {
+        // 版を先に読んだので、読んだハンドルは版と同じかそれより新しい（新しければ次の要求が版の違いで写し直す）
+        let root = self.slot.latest.load_full();
+        let local = root.map(Rc::new);
+        let want = Arc::as_ptr(&self.slot);
+        let _ = LOCAL_PINS.try_with(|pins| {
+            let Ok(mut pins) = pins.try_borrow_mut() else {
+                return;
+            };
+            pins.retain(|p| p.slot.strong_count() > 0 && !std::ptr::eq(p.slot.as_ptr(), want));
+            pins.push(LocalPin {
+                slot: Arc::downgrade(&self.slot),
+                version: v,
+                root: local.clone(),
+            });
+        });
+        local.map(RootRef::Local)
     }
 
     /// 表を作った後にスロットに新しいハンドルが置かれた: 最新を読み、このワーカーの表からこのスロットのルートの値を外す
@@ -516,8 +639,10 @@ pub struct At<'a> {
     pub rel: &'a str,
 }
 
-/// キーをスタックに組み立てる大きさ（id 8 バイト + 名前。超えたらヒープ）
-const KEY_STACK: usize = 256;
+/// キーをスタックに組み立てる大きさ（id 8 バイト + 名前。超えたらヒープ）。名前はワーカーの上で開ける長さ
+/// （`resolve` がスタックに置ける 1024 バイト未満）まで確保しない（B-621 の 2 回目: 以前は 248 バイトを超える名前で
+/// 引くたびに確保した）
+const KEY_STACK: usize = 8 + 1024;
 
 impl<'a> At<'a> {
     #[inline]
@@ -525,17 +650,24 @@ impl<'a> At<'a> {
         Self { root, rel }
     }
 
-    /// キャッシュのキー（id の 8 バイト ‖ 名前）をスタックに組み立てて `f` に渡す（名前が長ければヒープ）
+    /// キャッシュのキー（id の 8 バイト ‖ 名前）をスタックに組み立てて `f` に渡す（名前が長ければヒープ）。領域は 0 で
+    /// 埋めない（引くたびに書くのはキーの長さだけ。B-621 の 2 回目）
     #[inline]
     pub fn with_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         let id = self.root.id.to_le_bytes();
         let rel = self.rel.as_bytes();
         let len = 8 + rel.len();
         if len <= KEY_STACK {
-            let mut buf = [0u8; KEY_STACK];
-            buf[..8].copy_from_slice(&id);
-            buf[8..len].copy_from_slice(rel);
-            f(&buf[..len])
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); KEY_STACK];
+            let p = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: len <= KEY_STACK なので buf[..len] は buf の中。その範囲だけを id と名前で書いてから、その範囲
+            // だけを読む
+            let key = unsafe {
+                std::ptr::copy_nonoverlapping(id.as_ptr(), p, 8);
+                std::ptr::copy_nonoverlapping(rel.as_ptr(), p.add(8), rel.len());
+                std::slice::from_raw_parts(p, len)
+            };
+            f(key)
         } else {
             let mut v = Vec::with_capacity(len);
             v.extend_from_slice(&id);
@@ -555,15 +687,6 @@ impl<'a> At<'a> {
     /// offload へ渡す値（ハンドルの参照カウントの加算 1 回と名前の確保 1 回）
     pub(crate) fn owned(&self) -> (Arc<StaticRoot>, Box<str>) {
         (Arc::clone(self.root), self.rel.into())
-    }
-
-    /// 要求の名前から決める MIME タイプ（B-621: シンボリックリンクの先の名前ではなく要求の名前。nginx と同じ）
-    pub fn mime(&self) -> Arc<str> {
-        crate::static_response::intern_mime(
-            mime_guess::from_path(self.rel)
-                .first_or_octet_stream()
-                .as_ref(),
-        )
     }
 }
 
@@ -603,10 +726,13 @@ impl Registry {
         {
             return slot;
         }
-        let fresh = open_root(configured, kind);
-        // 前の設定のスロットが別のディレクトリを指している（リンクを付け替えてリロードした）
+        let fresh = open_target(configured, kind);
+        // 前の設定のスロットが別のディレクトリを指している（リンクを付け替えてリロードした）。前の設定のスロットを使い
+        // 続けるのはディレクトリのルートだけ。1 つのファイルのルートは読み込みのたびに新しいハンドルにする（ファイルの名前は
+        // 要求のときにだけ解決するので、名前のリンクを付け替えてリロードしたら、前のハンドルの id で入れたエントリ〈前の先の
+        // fd・本体〉を使わせない。捨てるのはそのファイルの分だけ。B-621 の 2 回目）
         let mut moved = false;
-        if let Ok(fresh) = &fresh {
+        if let (Ok(fresh), RootKind::Dir) = (&fresh, kind) {
             for r in self.entries.iter_mut() {
                 if r.kind != kind || *r.configured != *configured {
                     continue;
@@ -615,8 +741,8 @@ impl Registry {
                     continue;
                 };
                 match slot.latest.load().as_deref() {
-                    Some(cur) if cur.same_target(fresh) => {
-                        // 開き直したもの（同じディレクトリ）は閉じる
+                    Some(cur) if cur.same_as(fresh) => {
+                        // 開き直したもの（同じディレクトリ）は閉じる（id を取らない）
                         r.load = load;
                         return slot;
                     }
@@ -626,7 +752,8 @@ impl Registry {
             }
         }
         let slot = match fresh {
-            Ok(root) => {
+            Ok(target) => {
+                let root = target.into_root();
                 if moved {
                     ftlog::info!(
                         "static files: static root {:?} now refers to {:?}; new requests are served from there",
@@ -696,10 +823,10 @@ pub(crate) fn forget_registry() {
 
 /// 設定の読み込みでルート `configured` のスロットを得る（起動・リロード）。
 ///
-/// 同じ読み込みの中で同じパスはいちど確かめたスロットをそのまま返す。前の設定のスロットが今も同じディレクトリ
-/// （1 つのファイルのルートは同じディレクトリと名前）を指していればそれを使い続ける（キャッシュのエントリを捨てない）。
-/// 指す先が変わっていれば新しいスロットを作る（前の設定の要求は前のスロットで最後まで応える）。開けなければ開いていない
-/// スロット（要求が開く。開けなければ 404）にして 1 回警告する
+/// 同じ読み込みの中で同じパスはいちど確かめたスロットをそのまま返す。前の設定のスロットが今も同じディレクトリを
+/// 指していればそれを使い続ける（キャッシュのエントリを捨てない。ディレクトリのルートだけ。1 つのファイルのルートは
+/// 読み込みのたびに新しいスロット）。指す先が変わっていれば新しいスロットを作る（前の設定の要求は前のスロットで最後まで
+/// 応える）。開けなければ開いていないスロット（要求が開く。開けなければ 404）にして 1 回警告する
 pub(crate) fn slot_for_load(configured: &Path, kind: RootKind) -> Arc<RootSlot> {
     let load = LOAD.load(Ordering::Relaxed);
     registry().slot_for_load(load, configured, kind)
@@ -711,7 +838,7 @@ pub(crate) fn after_store() {
     let load = LOAD.load(Ordering::Relaxed);
     let mut ids = registry().retire_unused(load);
     ids.extend(DEAD.take_all());
-    sweep_ids(&ids);
+    sweep_ids(ids);
 }
 
 #[cfg(test)]
@@ -853,19 +980,132 @@ mod tests {
         assert_eq!(slot.open_lazily().unwrap().id(), opened.id());
     }
 
-    /// 1 つのファイルのルート: 正規化したファイルの親を開き、名前で開く
+    /// B-621 の 2 回目: 1 つのファイルのルートは、ファイルのあるディレクトリ（途中のリンクはたどる）と設定に書いた名前。
+    /// 名前は開くときだけ解決する: ディレクトリの中のリンクはたどり、その付け替えは同じハンドルのまま次に開くときに見え、
+    /// 外へ出るリンクは開かない。名前の付け替えではハンドルを置き換えない。遅れて開くときも名前を解決しない。
+    ///
+    /// 以前は `path` を正規化してリンクの先の親と名前を持った（ディレクトリに書ける者がリンクで先を外へ向けられた）
     #[cfg(unix)]
     #[test]
-    fn file_root_is_the_parent_and_the_name() {
+    fn file_root_is_the_directory_and_the_configured_name() {
         let tmp = tempdir().unwrap();
         let base = tmp.path();
         fs::create_dir_all(base.join("data")).unwrap();
-        fs::write(base.join("data/robots-v2.txt"), "robots").unwrap();
-        std::os::unix::fs::symlink("data/robots-v2.txt", base.join("robots.txt")).unwrap();
-        let slot = RootSlot::opened_for_test(&base.join("robots.txt"), RootKind::File);
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(base.join("data/robots-v2.txt"), "v2").unwrap();
+        fs::write(base.join("data/robots-v3.txt"), "v3").unwrap();
+        fs::write(base.join("outside/secret.txt"), "secret").unwrap();
+        let name = base.join("data/robots.txt");
+        std::os::unix::fs::symlink("robots-v2.txt", &name).unwrap();
+        let slot = RootSlot::opened_for_test(&name, RootKind::File);
         let root = slot.latest().unwrap();
-        assert_eq!(root.file_name(), Some("robots-v2.txt"));
-        assert_eq!(read(&root, "robots-v2.txt").unwrap(), "robots");
+        assert_eq!(root.file_name(), Some("robots.txt"));
+        assert_eq!(
+            root.canonical(),
+            fs::canonicalize(base.join("data")).unwrap()
+        );
+        assert_eq!(read(&root, "robots.txt").unwrap(), "v2");
+        // ディレクトリの中の付け替え: 同じハンドルで次に開くときに見える（ハンドルは置き換えない）
+        fs::remove_file(&name).unwrap();
+        std::os::unix::fs::symlink("robots-v3.txt", &name).unwrap();
+        assert!(matches!(slot.follow(), Follow::Unchanged));
+        assert_eq!(slot.latest().unwrap().id(), root.id());
+        assert_eq!(read(&root, "robots.txt").unwrap(), "v3");
+        // 外へ出るリンク（相対・絶対）は開かない
+        for target in [
+            Path::new("../outside/secret.txt").to_path_buf(),
+            base.join("outside/secret.txt"),
+        ] {
+            fs::remove_file(&name).unwrap();
+            std::os::unix::fs::symlink(&target, &name).unwrap();
+            assert!(
+                read(&root, "robots.txt").is_err(),
+                "{target:?}: a single-file route opened a link that leaves its directory"
+            );
+            assert!(matches!(slot.follow(), Follow::Unchanged));
+            // 遅れて開くときも名前を解決しない（開くのはディレクトリ）
+            let lazy = RootSlot::unopened(&name, RootKind::File);
+            let opened = lazy.open_lazily().unwrap();
+            assert_eq!(opened.file_name(), Some("robots.txt"));
+            assert!(read(&opened, "robots.txt").is_err());
+        }
+    }
+
+    /// B-621 の 2 回目: 変わっていない確かめ（監視の通知のたびに来る）はハンドルの id を取らない（以前は開くたびに id を
+    /// 取ってハンドルを作り、捨てて掃除の列へ積んだ）
+    #[test]
+    fn an_unchanged_probe_takes_no_id() {
+        let tmp = tempdir().unwrap();
+        let slot = RootSlot::opened_for_test(tmp.path(), RootKind::Dir);
+        let id = slot.latest().unwrap().id();
+        let before = NEXT_ID.load(Ordering::Relaxed);
+        for _ in 0..1000 {
+            assert!(matches!(slot.follow(), Follow::Unchanged));
+        }
+        // 並行するほかの試験が取る分は数十まで
+        let drawn = NEXT_ID.load(Ordering::Relaxed) - before;
+        assert!(drawn < 500, "1000 unchanged probes drew {drawn} handle ids");
+        assert_eq!(slot.latest().unwrap().id(), id);
+    }
+
+    /// 掃除の id の照合（並べた id の二分探索）
+    #[test]
+    fn key_has_id_finds_an_id_among_many() {
+        let tmp = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(tmp.path());
+        let key = At::new(&root, "a.txt").key();
+        let mut ids: Vec<u64> = (0..64).map(|i| root.id() + 1 + i).collect();
+        ids.push(1);
+        assert!(!key_has_id(&key, &{
+            let mut v = ids.clone();
+            v.sort_unstable();
+            v
+        }));
+        ids.push(root.id());
+        ids.sort_unstable();
+        assert!(key_has_id(&key, &ids));
+    }
+
+    /// 表の外の束縛（トラフィック制御の `Backend`）: このワーカーの写しから借り、付け替えの後は新しいハンドルを写す。
+    /// 版の古い写しはアイドル点で手放す
+    #[cfg(unix)]
+    #[test]
+    fn unpinned_bindings_borrow_the_worker_copy() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path();
+        for n in ["1", "2"] {
+            fs::create_dir_all(base.join(n)).unwrap();
+            fs::write(base.join(n).join("a.txt"), n).unwrap();
+        }
+        let cur = base.join("cur");
+        std::os::unix::fs::symlink("1", &cur).unwrap();
+        let slot = RootSlot::opened_for_test(&cur, RootKind::Dir);
+        let a = RootBinding::new(Arc::clone(&slot));
+        let b = RootBinding::new(Arc::clone(&slot));
+        let first = a.current().unwrap();
+        assert!(matches!(first, RootRef::Local(_)));
+        let id = first.id();
+        drop(first);
+        // 同じスロットの別の束縛も同じ写し
+        assert_eq!(b.current().unwrap().id(), id);
+        let pins = || LOCAL_PINS.with(|p| p.borrow().len());
+        assert_eq!(pins(), 1);
+        fs::remove_file(&cur).unwrap();
+        std::os::unix::fs::symlink("2", &cur).unwrap();
+        assert!(matches!(slot.follow(), Follow::Switched));
+        // 要求の来ないワーカーは版の古い写しを手放す（前のディレクトリを開いたままにしない）
+        release_local_pins(false);
+        assert_eq!(pins(), 0);
+        let now = a.current().unwrap();
+        assert_ne!(now.id(), id);
+        assert_eq!(read(&now, "a.txt").unwrap(), "2");
+        drop(now);
+        assert_eq!(pins(), 1);
+        drop(slot);
+        drop(a);
+        drop(b);
+        release_local_pins(false);
+        assert_eq!(pins(), 0);
     }
 
     /// 登録簿: 同じパスで同じディレクトリなら同じスロット（キャッシュのエントリを使い続ける）。指す先が変わっていれば
