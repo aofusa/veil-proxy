@@ -118,6 +118,42 @@ aofish の WSL、debug ビルド、2026-12-09。「修正の前」は B-600・B-
 修正の後の木で、単体 3 件と `cargo test --test standalone_e2e --features full -- b555 b557 b579 b580 b590 b591 b592 b593 b599 b600 b601`
 （15 passed）。
 
+### 確認（見直しの後。2026-12-09、fix/v0120-wave10-review-fixes）
+
+- 接続できない上流のポートは、bind だけして listen しないソケットで持っておく（`RefusingPort`、`tests/standalone/mod.rs`。以前は
+  `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。
+- `b599_h1_closing_answers_…` に TLS の上流（`https://`）へつながらない 502 を足した（`proxy_https_pooled` の接続の失敗の
+  `write_gateway_error`）。メトリクスの 502 は 2。
+- `b599_h1_silent_upstream_answers_exactly_one_504`（新しい試験）: 接続を受けて応答しない上流（見出しを受けたら 20 秒黙る記録の上流）
+  へ、平文の上流・TLS の上流・HTTPS のクライアントの 3 つを並べて送り、応答の見出しを待つ上限（`BACKEND_HEADER_TIMEOUT`、10 秒。
+  設定は無い）の後に 504 がちょうど 1 つ返り、接続が終わりで閉じ、メトリクスの 504 が 3・502 が 0（以前の共通の E2E は「502 か 504」を
+  受け入れていた）。上限が設定できないので約 10 秒掛かる。
+- `b593_h1_failed_body_drain_answers_400` の書き手は、回数でなく印で止める（記録を見終えたら止める。回数で止めると、書き手が遅れた
+  ときに veil の読み捨ての上限〈200ms・2 秒〉と行き違い、閉じた接続へ書いて RST になり得た）。
+- `unread_body_may_follow_sees_the_body_and_pipelined_requests` を unix だけの試験のモジュールから出した（`body_predicate_tests`。
+  Windows の nightly の単体試験でも走る）。単体 `body_drain_refusal_maps_each_outcome`（読み捨ての結果の写し方: 読み切った・413・400）を
+  足した（`handle_backend` の写しを `body_drain_refusal` に切り出した）。
+
+### 確認の結果
+
+aofish の WSL、debug ビルド、2026-12-09。見直しの後の木（64bf1fa8 + 見直しの変更）。
+
+- `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（`--features full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・
+  `--no-default-features`）、`cargo check --no-default-features --features http2`、`cargo doc --no-deps --no-default-features
+  --features full,api`（`RUSTDOCFLAGS=-Dwarnings`）が通った。
+- 単体（`--lib`）は `full` で 1615・`full,epoll` で 1573、`integration_tests` は 63、`standalone_e2e` は `full`・`full,epoll` とも 162、
+  どれも通った。
+- 新しい・変えた試験（`standalone_e2e` の `b592 b593 b599 b600 b601 b602 b626 b628 b632`）を io_uring で 20 回・epoll で 10 回、どれも
+  通った。
+- 修正を外した木で、試験が落ちることを確かめた（見直しの後の木から、表の箇所だけを戻した。E2E は io_uring、`--test-threads 3`）:
+
+| 戻したもの | 落ちた試験と様子 |
+|---|---|
+| `write_gateway_error` の `defer_body_drain()` | `b599_h1_closing_answers_…`: つながらない上流（平文・TLS）の 502 を最後まで読めない（66 バイトの後に `ECONNRESET`） |
+| `write_gateway_error` の 504 の応答（504 を 502 の応答にする） | `b599_h1_silent_upstream_answers_exactly_one_504`: 平文の上流・TLS の上流・HTTPS のクライアントの 3 つとも 502 |
+| `handle_backend` の断りの応答を書く 1 行（B-593） | `b593_h1_failed_body_drain_answers_400`（400 が書かれない）、`b599_h1_closing_answers_…` の上限を超える chunked（413 が届かない） |
+| `body_drain_refusal` の `Failed` を 413 に | 単体 `body_drain_refusal_maps_each_outcome` |
+
 ## ホットパス
 
 受け付ける要求の経路は変わらない。

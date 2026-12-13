@@ -2297,10 +2297,13 @@ body = "ok"
     req.resize(req.len() + 0x10000, b'p');
     req.extend_from_slice(b"\r\nzz\r\n");
     s.write_all(&req).unwrap();
-    // 送り続けて、読み捨てを 1 秒ほど続けさせる
+    // 読み捨ての最中に送り続ける（記録を見終えたら止める。回数で止めると、書き手が遅れたときに veil の読み捨ての上限
+    // 〈間隔 200ms・全体 2 秒〉と行き違い、閉じた接続へ書いて RST になり得た）
     let mut out = s.try_clone().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
     let writer = std::thread::spawn(move || {
-        for _ in 0..20 {
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
             if out.write_all(&[b'p'; 4096]).is_err() {
                 break;
             }
@@ -2309,6 +2312,7 @@ body = "ok"
     });
     std::thread::sleep(Duration::from_millis(300));
     let during = http1_get(ports.clear, "/__metrics").unwrap().text();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
     let mut raw = Vec::new();
     let read = s.read_to_end(&mut raw);
@@ -2346,56 +2350,161 @@ fn b600_final_responses(raw: &[u8]) -> Vec<(usize, u16)> {
         .collect()
 }
 
-/// B-600 の試験のクライアント: `head` を送り、応答を読まずに 300ms 待ってから `body` を送り、接続の終わり（または 3 秒の
-/// 無応答）まで読む。戻り値は (読んだバイト列, 終わり（EOF）まで読めたか)
+/// `raw` の先頭から並ぶ応答のうち、`n` 個目の最終（1xx でない）応答の終わりの位置（まだ揃っていなければ `None`）。本文の
+/// 長さは `Content-Length`（304 は本文無し）
+fn b600_final_end(raw: &[u8], n: usize) -> Option<usize> {
+    let mut pos = 0;
+    let mut finals = 0;
+    loop {
+        let rest = &raw[pos..];
+        let head_end = rest.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let text = std::str::from_utf8(&rest[..head_end]).ok()?;
+        let status: u16 = text.get(9..12)?.parse().ok()?;
+        if status < 200 {
+            pos += head_end;
+            continue;
+        }
+        let len = if status == 304 {
+            0
+        } else {
+            text.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0)
+        };
+        if rest.len() < head_end + len {
+            return None;
+        }
+        pos += head_end + len;
+        finals += 1;
+        if finals == n {
+            return Some(pos);
+        }
+    }
+}
+
+/// 応答の見出しの (ステータス, `X-Cache`, `Connection`（小文字）)。本文は見ない（304 の応答にも使う）
 #[cfg(feature = "cache")]
-fn b600_head_then_late_body(port: u16, tls: bool, head: &[u8], body: &[u8]) -> (Vec<u8>, bool) {
-    use std::io::{Read, Write};
+fn b600_head_fields(raw: &[u8]) -> (u16, Option<String>, Option<String>) {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let text = String::from_utf8_lossy(&raw[..end]);
+    let status = text.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let field = |name: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_ascii_lowercase())
+        })
+    };
+    let x_cache = field("x-cache").map(|v| v.to_ascii_uppercase());
+    (status, x_cache, field("connection"))
+}
+
+/// 平文か TLS（ALPN `http/1.1`）の接続（読み書きの期限 5 秒）
+fn b600_connect(port: u16, tls: bool) -> Box<dyn B592Stream> {
     let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut stream: Box<dyn B592Stream> = if tls {
+    if tls {
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let conn =
             rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
         Box::new(rustls::StreamOwned::new(conn, sock))
     } else {
         Box::new(sock)
-    };
-    stream.write_all(head).unwrap();
-    stream.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    // veil が閉じた後に書くと失敗し得る（失敗しても読む）
-    if stream.write_all(body).is_ok() {
-        let _ = stream.flush();
     }
-    let mut raw = Vec::new();
-    let mut tmp = [0u8; 8192];
-    let eof = loop {
-        match stream.read(&mut tmp) {
-            Ok(0) => break true,
-            Ok(n) => raw.extend_from_slice(&tmp[..n]),
-            Err(_) => break false,
-        }
-    };
-    (raw, eof)
 }
 
-/// B-600: HTTP/1.1 でキャッシュの当たり（新しい当たり・304）を返す要求の本文がまだ届いていなければ、`Connection: close` で
-/// 返して、後から届いた本文を次の要求として解析しない（以前は keep-alive で返し、本文に書かれた要求にも応答した。
-/// 1 つの要求に 2 つの応答）。見出しを送り、veil が当たりを返した後で、本文として別の要求を送る。`Content-Length`・
-/// `Expect: 100-continue`・chunked、平文と TLS
+/// `pred(読んだ分)` が成り立つまで読む。成り立たないまま接続が終わった・期限が切れた・読めなかったら、その理由
+fn b600_read_until(
+    stream: &mut dyn B592Stream,
+    raw: &mut Vec<u8>,
+    pred: impl Fn(&[u8]) -> bool,
+) -> Result<(), String> {
+    let mut tmp = [0u8; 16384];
+    while !pred(raw) {
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err("the connection ended".to_string()),
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// 接続の終わり（EOF）まで読む。期限切れ（閉じられていない）・RST はその理由
+fn b600_read_to_eof(stream: &mut dyn B592Stream, raw: &mut Vec<u8>) -> Result<(), String> {
+    let mut tmp = [0u8; 16384];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(()),
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// B-600・B-632 の試験で、応答を読んでから（B-632 は前の書き込みから）次を書き終えるまでがこれ以上なら、veil の読み捨ての
+/// 無通信の上限（200ms）の後に届いたかもしれないので、閉じ方を判定しない（読み捨てを試していない）
+const B600_LATE_GAP: Duration = Duration::from_millis(150);
+
+/// B-600 の試験の場合
+#[cfg(feature = "cache")]
+struct B600Case {
+    what: &'static str,
+    tls: bool,
+    /// 最初に 1 回で書く（見出しと、あれば本文の一部）
+    first: Vec<u8>,
+    /// veil の応答を最後まで読んでから書く本文の残り（本文に別の要求を隠す）
+    late: Vec<u8>,
+    status: u16,
+    x_cache: &'static str,
+}
+
+/// B-600: HTTP/1.1 でキャッシュの当たりを返す要求の本文がまだ届いていなければ、`Connection: close` で返して、後から届いた
+/// 本文を次の要求として解析しない（以前は keep-alive で返し、本文に書かれた要求にも応答した。1 つの要求に 2 つの応答）。
+/// 送られてくる本文は、記録の後に読み捨ててから閉じる（`defer_body_drain`）。
+///
+/// クライアントは出来事で進める（時間で待たない）: 見出し（と本文の一部）を書き、veil の当たりの応答を最後まで読んでから、
+/// 本文の残りとして別の要求を書き、接続の終わりまで読む（以前は 300ms 待ってから本文を書いていて、veil が閉じた後に書くことに
+/// なり、読み捨てが通らなかった。ワーカーが 300ms 動かないと見出しと本文を一緒に読んで、正しい keep-alive の応答を誤りと
+/// 報告した）。新しい当たり（平文・TLS）・`If-None-Match` と `If-Modified-Since` の 304・期限切れ（stale-while-revalidate）・
+/// `Expect: 100-continue`・chunked・本文の一部が見出しと一緒に届いた要求。HEAD の当たりは起きない（本文の無い応答は
+/// 保存しない〈`CacheSaveContext::save_to_cache`〉。HEAD は GET と別のキー）ので場合に無い。
+///
+/// 「本文が送られている最中の当たり」: 見出しと 256 KiB の本文を 1 回で書く（veil が最初に読む 64 KiB より後ろが、当たりを
+/// 返す間ソケットに残る）。読み捨ての印（`defer_body_drain`）を外すと、未読のまま閉じて RST になり、ここが失敗する。
+///
+/// 対照: 本文を見出しと一緒に読み切った当たりは keep-alive のまま返し、同じ書き込みで続けた次の要求にちょうど 1 回答える
 #[cfg(feature = "cache")]
 #[test]
 fn b600_h1_cache_hit_does_not_answer_the_unread_body_as_a_request() {
+    use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    let (up, seen) = spawn_recording_upstream(|_| {
+    const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    let (up, seen) = spawn_recording_upstream(|head| {
+        // 期限切れの当たりの場合は 1 秒で期限が切れる（上流が受けるパスはルートの接頭辞を外したもの）
+        let max_age = if head.contains("/stale HTTP/1.1") {
+            1
+        } else {
+            300
+        };
         (
             200,
-            "Cache-Control: max-age=300\r\nETag: \"b600\"\r\n".to_string(),
+            format!(
+                "Cache-Control: max-age={max_age}\r\nETag: \"b600\"\r\nLast-Modified: {LAST_MODIFIED}\r\n"
+            ),
             b"cached".to_vec(),
         )
     });
@@ -2409,6 +2518,7 @@ type = "Proxy"
 url = "http://127.0.0.1:{up}"
 [route.cache]
 enabled = true
+stale_while_revalidate = true
 
 [[route]]
 [route.conditions]
@@ -2424,91 +2534,274 @@ body = "smuggled-answer"
     assert!(
         wait_until(Duration::from_secs(10), || {
             http1_get(ports.clear, "/c/a").is_ok_and(|r| r.header("x-cache") == Some("HIT"))
+                && http1_get(ports.clear, "/c/stale")
+                    .is_ok_and(|r| r.header("x-cache") == Some("HIT"))
         }),
         "{}",
         veil.log()
     );
-    let upstream_before = seen.lock().unwrap().len();
+    // /c/stale の期限（1 秒）を切らす。以後この試験は /c/stale を期限切れの当たりの場合でだけ取る
+    std::thread::sleep(Duration::from_millis(2100));
+    let upstream_a_before = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.head.contains("/a HTTP/1.1"))
+        .count();
     let hidden: &[u8] = b"GET /r/hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    let cl_head = |extra: &str| {
+    let req = |method: &str, path: &str, extra: &str, len: usize| {
         format!(
-            "GET /c/a HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: {}\r\n\r\n",
-            hidden.len()
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: {len}\r\n\r\n"
         )
         .into_bytes()
     };
     let mut chunked_body = format!("{:x}\r\n", hidden.len()).into_bytes();
     chunked_body.extend_from_slice(hidden);
     chunked_body.extend_from_slice(b"\r\n0\r\n\r\n");
-    let cases: Vec<(&str, bool, Vec<u8>, &[u8], u16)> = vec![
-        ("fresh hit", false, cl_head(""), hidden, 200),
-        ("fresh hit (TLS)", true, cl_head(""), hidden, 200),
-        (
-            "304",
+    let case = |what: &'static str,
+                tls: bool,
+                first: Vec<u8>,
+                late: &[u8],
+                status: u16,
+                x_cache: &'static str| B600Case {
+        what,
+        tls,
+        first,
+        late: late.to_vec(),
+        status,
+        x_cache,
+    };
+    let partial = {
+        let mut v = req("GET", "/c/a", "", 10 + hidden.len());
+        v.extend_from_slice(b"0123456789");
+        v
+    };
+    let in_flight = {
+        let mut v = req("GET", "/c/a", "", 256 * 1024 + hidden.len());
+        v.resize(v.len() + 256 * 1024, b'p');
+        v
+    };
+    let cases = vec![
+        // 期限切れの当たりは最初に取る（ほかの場合の間に期限が切れていればよい）
+        case(
+            "stale hit",
             false,
-            cl_head("If-None-Match: \"b600\"\r\n"),
-            hidden,
-            304,
-        ),
-        (
-            "expect 100-continue",
-            false,
-            cl_head("Expect: 100-continue\r\n"),
+            req("GET", "/c/stale", "", hidden.len()),
             hidden,
             200,
+            "STALE",
         ),
-        (
+        case(
+            "fresh hit",
+            false,
+            req("GET", "/c/a", "", hidden.len()),
+            hidden,
+            200,
+            "HIT",
+        ),
+        case(
+            "fresh hit (TLS)",
+            true,
+            req("GET", "/c/a", "", hidden.len()),
+            hidden,
+            200,
+            "HIT",
+        ),
+        case(
+            "If-None-Match 304",
+            false,
+            req("GET", "/c/a", "If-None-Match: \"b600\"\r\n", hidden.len()),
+            hidden,
+            304,
+            "HIT",
+        ),
+        case(
+            "If-Modified-Since 304",
+            false,
+            req(
+                "GET",
+                "/c/a",
+                &format!("If-Modified-Since: {LAST_MODIFIED}\r\n"),
+                hidden.len(),
+            ),
+            hidden,
+            304,
+            "HIT",
+        ),
+        case(
+            "expect 100-continue",
+            false,
+            req("GET", "/c/a", "Expect: 100-continue\r\n", hidden.len()),
+            hidden,
+            200,
+            "HIT",
+        ),
+        case(
             "chunked",
             false,
             b"GET /c/a HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
-            &chunked_body,
+            &chunked_body[..],
             200,
+            "HIT",
+        ),
+        case(
+            "body partly in the first read",
+            false,
+            partial,
+            hidden,
+            200,
+            "HIT",
+        ),
+        case(
+            "body in flight at close",
+            false,
+            in_flight.clone(),
+            hidden,
+            200,
+            "HIT",
+        ),
+        case(
+            "body in flight at close (TLS)",
+            true,
+            in_flight,
+            hidden,
+            200,
+            "HIT",
         ),
     ];
     // 全部の場合を試して、失敗は最後にまとめて出す
     let mut failures: Vec<String> = Vec::new();
-    for (what, tls, head, body, want) in &cases {
-        let port = if *tls { ports.tls } else { ports.clear };
-        let (raw, eof) = b600_head_then_late_body(port, *tls, head, body);
+    for c in &cases {
+        let port = if c.tls { ports.tls } else { ports.clear };
+        let mut s = b600_connect(port, c.tls);
+        let mut raw = Vec::new();
+        if let Err(e) = s.write_all(&c.first).and_then(|()| s.flush()) {
+            failures.push(format!("{}: writing the head failed: {e}", c.what));
+            continue;
+        }
+        // 当たりの応答を最後まで読んでから本文の残りを書く
+        if let Err(e) = b600_read_until(&mut *s, &mut raw, |r| b600_final_end(r, 1).is_some()) {
+            failures.push(format!(
+                "{}: no complete answer: {e}: {}",
+                c.what,
+                String::from_utf8_lossy(&raw)
+            ));
+            continue;
+        }
+        // veil は読み捨てている（書けなくても読む）
+        let answered = std::time::Instant::now();
+        if s.write_all(&c.late).is_ok() {
+            let _ = s.flush();
+        }
+        let gap = answered.elapsed();
+        let closed = b600_read_to_eof(&mut *s, &mut raw);
         let text = String::from_utf8_lossy(&raw);
         let finals = b600_final_responses(&raw);
         if finals.len() != 1 || text.contains("smuggled-answer") {
-            failures.push(format!("{what}: {} final responses: {text}", finals.len()));
+            failures.push(format!(
+                "{}: {} final responses: {text}",
+                c.what,
+                finals.len()
+            ));
             continue;
         }
-        let r = match parse_http1_response(&raw[finals[0].0..]) {
-            Ok(r) => r,
-            Err(e) => {
-                failures.push(format!("{what}: {e}: {text}"));
-                continue;
-            }
-        };
-        if r.status != *want
-            || r.header("x-cache") != Some("HIT")
-            || r.header("connection").map(str::to_ascii_lowercase) != Some("close".to_string())
-        {
+        // 応答を読んでから残りを書き終えるまでが読み捨ての無通信の上限（200ms）に近いと、veil は読み捨てを終えて閉じた後に
+        // 残りを受けたかもしれない（読み捨てを試していない。そのとき Linux は EOF を返して通り、BSD・macOS は ECONNRESET を
+        // 返す）。その場合は閉じ方を判定しない（B-626 の見直し）
+        if gap >= B600_LATE_GAP {
+            eprintln!(
+                "{}: the rest was written {gap:?} after the answer; the drain was not exercised ({closed:?})",
+                c.what
+            );
+        } else if let Err(e) = closed {
             failures.push(format!(
-                "{what}: expected a {want} hit with Connection: close: {text}"
+                "{}: the connection was not closed cleanly: {e}: {text}",
+                c.what
             ));
         }
-        if !eof {
-            failures.push(format!("{what}: the connection was not closed: {text}"));
+        let (status, x_cache, connection) = b600_head_fields(&raw[finals[0].0..]);
+        if status != c.status
+            || x_cache.as_deref() != Some(c.x_cache)
+            || connection.as_deref() != Some("close")
+        {
+            failures.push(format!(
+                "{}: expected a {} {} with Connection: close: {text}",
+                c.what, c.status, c.x_cache
+            ));
+        }
+    }
+    // 対照: 本文を見出しと一緒に読み切った当たりは keep-alive。同じ書き込みの次の要求にちょうど 1 回答える（2 つの応答を
+    // 読んだら送信側を閉じ、veil が閉じるまでに 3 つ目が来ないこと）
+    {
+        let mut sock = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut first = req("GET", "/c/a", "", 5);
+        first.extend_from_slice(b"hello");
+        first.extend_from_slice(b"GET /c/a HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        sock.write_all(&first).unwrap();
+        let mut raw = Vec::new();
+        let got = b600_read_until(&mut sock, &mut raw, |r| b600_final_end(r, 2).is_some());
+        let two = raw.len();
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        let closed = b600_read_to_eof(&mut sock, &mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let finals = b600_final_responses(&raw);
+        let first_answer = b600_head_fields(&raw);
+        if got.is_err()
+            || closed.is_err()
+            || raw.len() != two
+            || finals.len() != 2
+            || text.contains("smuggled-answer")
+            || first_answer.0 != 200
+            || first_answer.1.as_deref() != Some("HIT")
+            || first_answer.2.as_deref() == Some("close")
+        {
+            failures.push(format!(
+                "control: expected exactly two keep-alive hits ({got:?}, {closed:?}): {text}"
+            ));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
-    // 当たりは上流へ行かない（本文に隠した要求も届かない）
-    assert_eq!(seen.lock().unwrap().len(), upstream_before);
+    // 当たりは上流へ行かない（本文に隠した要求も届かない。期限切れの当たりは裏で /c/stale だけを取り直す）
+    let upstream = seen.lock().unwrap();
+    assert_eq!(
+        upstream
+            .iter()
+            .filter(|r| r.head.contains("/a HTTP/1.1"))
+            .count(),
+        upstream_a_before
+    );
+    assert!(!upstream.iter().any(|r| r.head.contains("/hidden")));
 }
 
 /// B-601: 断った要求の送られてくる本文を読み捨てている間（閉じる前の読み捨て）も、同じワーカーのほかの接続の要求に答える。
 /// ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、以前の読み捨ては、veil の復号より速く送り続ける
 /// 相手 1 つでワーカーを読み捨ての上限（2 秒）まで止めた。`threads = 1` で、接続 A は veil 全体の本文の上限を超える
 /// `Content-Length` で 413 を受け、小さな TLS のレコード（平文 27 バイト）で用意しておいた本文の暗号文を書き続ける
-/// （送り手は書くだけ。veil は 1 レコードごとに復号する）。読み捨ての途中で接続 B（TLS）の要求が速く答えられ、A は
-/// 読み捨ての上限の後に閉じられること
+/// （送り手は書くだけ。veil は 1 レコードごとに復号する）。
+///
+/// 時間の絶対値ではなく順序で見る（以前は B の応答が 700ms 以内かを見ていて、速い機械では修正が無くても通り、詰まった機械では
+/// 修正があっても落ち得た）: 送り手はまず 64 KiB ずつ書き、待たされた書き込み（ソケットの buffer が一杯で止まり、veil が
+/// 読んで空けたので終わった書き込み）が 3 つ終わったら（veil は 413 の後に A を読み捨てている）、残りを 1 回の `write_all` で
+/// 書く。そこで B（TLS・keep-alive）が要求を 1 つずつ 50 回送り、そのうち 10 の応答が、送り手が書き終える前に届くこと（読み捨ての
+/// 最中に答えた。修正が無ければ、送り手が書き終えて受信の列が空くまで、B は進めない）。
+///
+/// 修正の無い読み捨ても、受信の列がたまたま空いた周回では待ち、そこで B が 1 歩進む。以前の版はそれで修正が無くても通った:
+/// 最後まで 64 KiB ずつ書いた版は、ほかの試験と並べて回すと通った（書き込みの合間に列が空く）。残りを 1 回で書く版でも、B の
+/// 要求が 1 つだと、epoll で 3 回に 1 回通った。B の 1 回の要求には実行器の数周が要り、往復を何度も送り手が書き終える前に
+/// 終えるには、読み捨てが周回ごとに譲っていなければならない。時間は緩い上限だけ見る（A は読み捨ての上限〈全体 2 秒〉の後に
+/// 閉じられる）。
+///
+/// 時間に残る依存（B-626 の見直し）: 送り手が書き終えるのは、veil が暗号文を読み切ったときか、読み捨ての上限（全体 2 秒。
+/// 固定で設定できない）で A を閉じたとき。なので「送り手が書き終える前」は高々 2 秒で、B はその間に [`B601_DURING`] 回の
+/// 往復を終えなければならない。以前は 50 回すべてを求めていた（遅い VM では修正があっても落ち得た）。修正の無い読み捨てでは
+/// B は 1 つも答えられなかった（16 回とも 0）ので、送り手が書き終える前に [`B601_DURING`] 回答えれば足りるとし、残りは
+/// 書き終えた後でもよい（50 回すべてに答えることは見る）。修正の木の B は 50 回を 27〜30ms で終えたので、10 回が 2 秒に
+/// 収まらない機械はまず無いが、その場合は修正があっても落ちる
 #[test]
 fn b601_h1_lingering_drain_lets_the_worker_serve_other_connections() {
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
@@ -2525,11 +2818,6 @@ body = "ok"
         listeners = listeners_toml(ports, &cert, &key),
     );
     let veil = spawn_config(dir.path(), ports, &config);
-    // B の要求が、何もしていないワーカーで答えられる時間（比べるため）
-    let t0 = Instant::now();
-    let (_, r) = tls_alpn_get(ports.tls, &[b"http/1.1"], "/r/idle").unwrap();
-    assert_eq!(r.map(|r| r.status), Some(200), "{}", veil.log());
-    let idle = t0.elapsed();
 
     // A: ハンドシェイクを済ませ、見出しと本文の暗号文を送る前に作っておく
     let mut cfg = tls_client_config(b"http/1.1");
@@ -2573,15 +2861,88 @@ body = "ok"
     }
     assert!(got.starts_with(b"HTTP/1.1 413"), "{got:?}");
     let draining = Instant::now();
-    // 送り手: 用意した暗号文を書くだけ（veil が閉じたら書けなくなって終わる）
+    // 送り手: 用意した暗号文を、まず 64 KiB ずつ書いて待たされた書き込みの数を数え、3 つ終わったら（veil が読み捨てて
+    // いる）残りを 1 回の `write_all` で書く（veil が閉じたら書けなくなって終わる）。1 回で書く間は、送り手の書き込みが
+    // 受信の列を空けずに埋め続けるので、修正の無い読み捨ては一度も待たずに回り続ける（64 KiB ずつ書き続けると、書き込みの
+    // 合間に列が空になって読み捨てが待ち、その間に B が進み得た。ほかの試験と並べると修正が無くても通った）
     let mut out = a.sock.try_clone().unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let bulk = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (sent2, bulk2, finished2) = (sent.clone(), bulk.clone(), finished.clone());
     let sender = std::thread::spawn(move || {
-        let _ = out.write_all(&body_tls);
+        let mut waited = 0;
+        let mut at = 0;
+        while waited < 3 && at < body_tls.len() {
+            let piece = &body_tls[at..body_tls.len().min(at + 64 * 1024)];
+            let t = Instant::now();
+            if out.write_all(piece).is_err() {
+                finished2.store(true, Ordering::Relaxed);
+                return false;
+            }
+            if t.elapsed() >= Duration::from_millis(2) {
+                waited += 1;
+            }
+            at += piece.len();
+        }
+        sent2.store(at, Ordering::Relaxed);
+        bulk2.store(true, Ordering::Relaxed);
+        let wrote_all = out.write_all(&body_tls[at..]).is_ok();
+        finished2.store(true, Ordering::Relaxed);
+        wrote_all
     });
-    std::thread::sleep(Duration::from_millis(200));
-    // B: 同じワーカー（threads = 1）へ別の接続で要求する
+    // veil が読み捨てを続けている（待たされた書き込みが 3 つ終わり、送り手が残りを 1 回で書き始めた）のを見てから B を送る
+    let running = wait_until(Duration::from_secs(10), || {
+        bulk.load(Ordering::Relaxed) || finished.load(Ordering::Relaxed)
+    });
+    let sent_before_b = sent.load(Ordering::Relaxed);
+    assert!(
+        running && !finished.load(Ordering::Relaxed),
+        "the drain was not running before B (sent {sent_before_b} bytes)\n{}",
+        veil.log()
+    );
+    // B: 同じワーカー（threads = 1）へ別の接続（TLS・keep-alive）で、要求を 1 つずつ B601_ROUNDS 回送る。そのうち
+    // B601_DURING 回の応答は、送り手が書き終える前（読み捨ての最中）に届くこと。1 回で済ませないのは、修正の無い読み捨ても、
+    // 受信の列がたまたま空いた周回では待つ（そこで B が 1 歩進む）ため。B の 1 回の要求には実行器の数周が要り、B601_DURING 回の
+    // 往復を、送り手が書き終える前に終えるには、読み捨てが周回ごとに譲っていなければならない
+    const B601_ROUNDS: usize = 50;
     let t0 = Instant::now();
-    let (_, r) = tls_alpn_get(ports.tls, &[b"http/1.1"], "/r/b").unwrap();
+    let mut answered = 0;
+    // 送り手が書き終える前に届いた応答の数
+    let mut answered_during = 0;
+    let mut b_failure = None;
+    {
+        let conn = rustls::ClientConnection::new(
+            Arc::new(tls_client_config(b"http/1.1")),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut b = rustls::StreamOwned::new(conn, sock);
+        while answered < B601_ROUNDS {
+            if let Err(e) = b.write_all(b"GET /r/b HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+                b_failure = Some(format!("write: {e}"));
+                break;
+            }
+            match b601_read_answer(&mut b) {
+                Ok(head) if head.starts_with("HTTP/1.1 200") => {}
+                Ok(head) => {
+                    b_failure = Some(format!("answer: {head}"));
+                    break;
+                }
+                Err(e) => {
+                    b_failure = Some(format!("read: {e}"));
+                    break;
+                }
+            }
+            answered += 1;
+            if !finished.load(Ordering::Relaxed) {
+                answered_during = answered;
+            }
+        }
+    }
     let busy = t0.elapsed();
     // A は読み捨ての上限（全体 2 秒）の後に閉じられる（EOF か RST。読み取りの期限切れは閉じられていない）
     let closed = loop {
@@ -2597,18 +2958,64 @@ body = "ok"
         }
     };
     let closed_after = draining.elapsed();
-    sender.join().unwrap();
-    eprintln!("idle {idle:?}, during the drain {busy:?}, A closed after {closed_after:?}");
-    assert_eq!(r.map(|r| r.status), Some(200), "{}", veil.log());
+    // 送り手が書き終えたか（veil が読み切った）、書けなくなったか（読み捨ての上限で閉じられた）
+    let wrote_all = sender.join().unwrap();
+    eprintln!(
+        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {}), A closed after {closed_after:?}",
+        if wrote_all { "wrote everything" } else { "stopped on a closed connection" }
+    );
     assert!(
-        busy < Duration::from_millis(700),
-        "the request waited {busy:?} for the drain (idle {idle:?})\n{}",
+        b_failure.is_none(),
+        "B failed after {answered} answers: {b_failure:?}\n{}",
         veil.log()
     );
+    assert_eq!(answered, B601_ROUNDS, "{}", veil.log());
     assert!(
-        closed && closed_after < Duration::from_secs(5),
+        answered_during >= B601_DURING,
+        "only {answered_during} of B's {B601_ROUNDS} requests were answered before the drain of A ended (B took {busy:?})\n{}",
+        veil.log()
+    );
+    // 緩い上限: 読み捨ての上限は 2 秒
+    assert!(
+        closed && closed_after < Duration::from_secs(10),
         "A was not closed by the drain bound: {closed_after:?}"
     );
+}
+
+/// B-601 の試験で、送り手が書き終える前（A の読み捨ての最中）に B が受けなければならない応答の数（修正の無い読み捨てでは 0）
+const B601_DURING: usize = 10;
+
+/// B-601 の試験の B の応答を 1 つ読む（見出しの終わりまでと、`Content-Length` の分の本文）。見出しを返す
+fn b601_read_answer(s: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 512];
+    let head_end = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while got.len() < head_end + len {
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&tmp[..n]);
+    }
+    Ok(head)
 }
 
 /// 受けたバイト列の応答のステータスを順に並べる（`HTTP/1.x NNN ` を応答の始まりとして数える。前の応答の本文の直後に
@@ -2633,9 +3040,14 @@ fn b599_pipelined(total: usize) -> Vec<u8> {
 /// B-599 の試験の場合（名前・見出し・続けて送るバイト列・受ける応答のステータスの並び）を、平文で 1 つずつ
 /// `b592_send_unread` で送る。応答を最後まで読めない（RST）・ステータスの並びが違う場合を返す
 fn b599_run(ports: Ports, cases: &[(&str, Vec<u8>, &[u8], &[u16])]) -> Vec<String> {
+    b599_run_over(ports, false, cases)
+}
+
+/// [`b599_run`] を平文（`tls = false`）か TLS（ALPN `http/1.1`）の接続で
+fn b599_run_over(ports: Ports, tls: bool, cases: &[(&str, Vec<u8>, &[u8], &[u16])]) -> Vec<String> {
     let mut failures = Vec::new();
     for (what, head, rest, want) in cases {
-        let (read, raw) = b592_send_unread(ports, false, head, rest);
+        let (read, raw) = b592_send_unread(ports, tls, head, rest);
         if let Err(e) = &read {
             failures.push(format!(
                 "{what}: the answer could not be read to the end: {e}; got {} bytes",
@@ -2654,7 +3066,8 @@ fn b599_run(ports: Ports, cases: &[(&str, Vec<u8>, &[u8], &[u16])]) -> Vec<Strin
     failures
 }
 
-/// B-599: 応答を書いて閉じる経路のうち、以前は読み捨てずに閉じていたもの（メトリクスの応答・上流へつながらない 502・
+/// B-599: 応答を書いて閉じる経路のうち、以前は読み捨てずに閉じていたもの（メトリクスの応答・上流へつながらない 502〈平文と
+/// TLS の上流。本文の無い要求の後ろに次の要求が届いている場合も。B-626 の見直し〉・
 /// パイプラインの次の要求が届いている断り〈ルートの無い 404・`[route.security]` の 405〉）は、送られてくる本文・次の要求を
 /// 読み捨ててから閉じる（未読のまま閉じると RST で応答が消えた）。本文を読まないルートへ veil 全体の上限を超える chunked の
 /// 本文を送った要求は 413（以前は 400）。応答を読まずに待っていたクライアントが、応答を 1 つだけ最後まで読める。各 1 回だけ数える
@@ -2663,8 +3076,9 @@ fn b599_h1_closing_answers_are_delivered_while_the_rest_is_sent() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    // 接続を受けない上流（502）
-    let dead = free_port();
+    // 接続を受けない上流（502）。bind だけして listen しないソケットでポートを持っておく（番号を空けておくだけだと、
+    // 同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）
+    let dead = RefusingPort::reserve();
     let config = format!(
         r#"{listeners}
 [prometheus]
@@ -2692,8 +3106,16 @@ path = "/p/*"
 [route.action]
 type = "Proxy"
 url = "http://127.0.0.1:{dead}"
+
+[[route]]
+[route.conditions]
+path = "/pt/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{dead}"
 "#,
         listeners = listeners_toml(ports, &cert, &key),
+        dead = dead.port,
     );
     let veil = spawn_config(dir.path(), ports, &config);
     let body = vec![b'p'; B580_SENT];
@@ -2712,6 +3134,19 @@ url = "http://127.0.0.1:{dead}"
             "unreachable upstream",
             b"POST /p/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
             &body,
+            &[502],
+        ),
+        (
+            "unreachable TLS upstream",
+            b"POST /pt/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n".to_vec(),
+            &body,
+            &[502],
+        ),
+        // B-626 の見直し: 本文の無い要求の 502 の後ろに次の要求が届いている（以前は自分の本文が無いので読み捨てずに閉じた）
+        (
+            "unreachable upstream with pipelined requests",
+            b"GET /p/x HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            &next,
             &[502],
         ),
         (
@@ -2736,14 +3171,15 @@ url = "http://127.0.0.1:{dead}"
     let failures = b599_run(ports, &cases);
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
-    for status in [502, 404, 405, 413] {
+    for (status, times) in [(502, 3), (404, 1), (405, 1), (413, 1)] {
         assert_eq!(
             requests_with_status(&metrics, status),
-            1,
+            times,
             "{status}\n{metrics}"
         );
     }
     assert_eq!(requests_with_status(&metrics, 400), 0, "{metrics}");
+    drop(dead);
 }
 
 /// B-599: 平文のリスナーの `enable_secure_redirect = true` が返す 301 は、本文・4 KiB を超えた見出しの残り・次の要求が
@@ -2895,7 +3331,8 @@ body = "ok"
 
 /// B-602: `buffering = "full"` のルートで、上流の応答の本文が `max_memory_buffer` を超えた（`disk_buffer_path` 無し）
 /// 要求には 507 だけを返す（以前は 507 を書いた後、中継の結果の「大きさ 0・ステータス 500 以上」をまだ何も書いていない印と
-/// 見て 502 も書いた。同じ接続に応答が 2 つ）。平文の上流と TLS の上流。上限より小さい上流の 503 はそのまま 1 つ返る
+/// 見て 502 も書いた。同じ接続に応答が 2 つ）。平文の上流と TLS の上流、平文と HTTPS のクライアント。上限より小さい上流の
+/// 503 はそのまま 1 つ返る
 #[test]
 fn b602_h1_buffering_limit_answers_507_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -2964,12 +3401,772 @@ max_memory_buffer = 1024
             &[503],
         ),
     ];
-    let failures = b599_run(ports, &cases);
+    // 平文と HTTPS のクライアント（中継の経路が違う。HTTPS はユーザー空間の TLS の読み書き）
+    let mut failures = b599_run_over(ports, false, &cases);
+    failures.extend(
+        b599_run_over(ports, true, &cases)
+            .into_iter()
+            .map(|f| format!("HTTPS client: {f}")),
+    );
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
-    assert_eq!(requests_with_status(&metrics, 507), 2, "{metrics}");
-    assert_eq!(requests_with_status(&metrics, 503), 1, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 507), 4, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 503), 2, "{metrics}");
     assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
+}
+
+/// B-599・B-602: 接続を受けて応答しない上流への要求は、応答の見出しを待つ上限（10 秒。設定は無い）の後に 504 を 1 つだけ
+/// 返して閉じ、504 で 1 回ずつ数える（以前の試験は「502 か 504」を受け入れていた）。平文の上流・TLS の上流・HTTPS の
+/// クライアント。3 つを並べて送るので、この試験は約 10 秒掛かる
+#[test]
+fn b599_h1_silent_upstream_answers_exactly_one_504() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    // 見出しを受けたら、veil の上限より長く黙る
+    let hold = |_: &str| std::thread::sleep(Duration::from_secs(20));
+    let respond = |_: &str| (200, String::new(), b"late".to_vec());
+    let (up, _) = spawn_recording_upstream_observed(respond, hold);
+    let (tls_up, _, ca) = spawn_recording_tls_upstream_observed(dir.path(), respond, hold);
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+
+[[route]]
+[route.conditions]
+path = "/t/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}"
+tls_ca = "{ca}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rows = [
+        ("plain upstream", false, "/s/x"),
+        ("TLS upstream", false, "/t/x"),
+        ("HTTPS client", true, "/s/y"),
+    ];
+    let results: Vec<_> = rows
+        .iter()
+        .map(|&(what, tls, path)| {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let port = if tls { ports.tls } else { ports.clear };
+                let mut s = b600_connect(port, tls);
+                let mut raw = Vec::new();
+                let sent = s
+                    .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                    .and_then(|()| s.flush());
+                // 上限（10 秒）を待つ間に読み取りの期限（5 秒）が切れたら読み直す
+                let started = std::time::Instant::now();
+                let closed = loop {
+                    match b600_read_to_eof(&mut *s, &mut raw) {
+                        Err(_) if started.elapsed() < Duration::from_secs(30) && raw.is_empty() => {
+                            continue
+                        }
+                        other => break other,
+                    }
+                };
+                (what, sent.is_ok(), closed, raw)
+            })
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for r in results {
+        let (what, sent, closed, raw) = r.join().unwrap();
+        let statuses = b599_statuses(&raw);
+        if !sent || closed.is_err() || statuses != [504u16] {
+            failures.push(format!(
+                "{what}: expected exactly one 504 and a clean close ({closed:?}): {:?}",
+                String::from_utf8_lossy(&raw)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 504), 3, "{metrics}");
+    assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
+}
+
+/// B-626: HTTP/1.1 で本文を上流へ送る間に、同じ読み取りに入った本文の終わりより後ろのバイト（パイプラインの次の要求の
+/// 見出し）は次の要求として扱う（以前は捨てて接続を続け、次の要求の本文を要求として解析した。本文に書いた要求が上流へ
+/// 届いた＝要求の密輸）。
+///
+/// 見出し A だけを書き、上流が A の見出しを受けた（veil が本文の転送に入った）のを見てから、A の本文と次の要求 B の見出しを
+/// 1 回で書く。上流が A を受け終えたら、B の本文として別の要求（隠した要求）を書く。上流が受けるのは A と B（B の本文は
+/// 隠した要求のバイト列）だけで、隠した要求は届かない。`Content-Length` と chunked、平文と TLS の上流、`buffering = "full"`。
+/// 平文のクライアントの `Content-Length` の本文も、TLS の上流へは中継の経路を通る（`proxy_https_pooled` に splice が無い）。
+/// 平文のクライアントの `Content-Length` の本文を平文の上流へ送る場合は、Linux では splice の経路で、本文の長さより先を読まない
+/// （以前から正しい。対照。Linux 以外のビルドは splice が無く、ほかの場合と同じ中継の経路）
+#[test]
+fn b626_h1_bytes_after_the_request_body_are_the_next_request() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let respond = |_: &str| (200, String::new(), b"ok".to_vec());
+    let plain_heads = heads.clone();
+    let (up, seen) = spawn_recording_upstream_observed(respond, move |head: &str| {
+        plain_heads.lock().unwrap().push(head.to_string())
+    });
+    let tls_heads = heads.clone();
+    let (tls_up, tls_seen, ca) =
+        spawn_recording_tls_upstream_observed(dir.path(), respond, move |head: &str| {
+            tls_heads.lock().unwrap().push(head.to_string())
+        });
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+
+[[route]]
+[route.conditions]
+path = "/t/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}"
+tls_ca = "{ca}"
+
+[[route]]
+[route.conditions]
+path = "/f/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+[route.buffering]
+mode = "full"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rows = [
+        (
+            "Content-Length, HTTPS client, plain upstream",
+            true,
+            "/s",
+            false,
+        ),
+        (
+            "Content-Length, HTTPS client, TLS upstream",
+            true,
+            "/t",
+            false,
+        ),
+        ("Content-Length, HTTPS client, buffered", true, "/f", false),
+        ("chunked, plain client, plain upstream", false, "/s", true),
+        ("chunked, plain client, TLS upstream", false, "/t", true),
+        ("chunked, HTTPS client, plain upstream", true, "/s", true),
+        (
+            "Content-Length, plain client, TLS upstream",
+            false,
+            "/t",
+            false,
+        ),
+        (
+            "Content-Length, plain client, plain upstream (splice on Linux)",
+            false,
+            "/s",
+            false,
+        ),
+    ];
+    let body_a: &[u8] = b"0123456789abcdef";
+    let mut failures = Vec::new();
+    for (i, &(what, tls, prefix, chunked)) in rows.iter().enumerate() {
+        let path_a = format!("{prefix}/a{i}");
+        let path_b = format!("{prefix}/b{i}");
+        let hidden = format!("GET {prefix}/hidden{i} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let head_a = if chunked {
+            format!(
+                "POST {path_a} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+        } else {
+            format!(
+                "POST {path_a} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                body_a.len()
+            )
+        };
+        let mut second = if chunked {
+            let mut v = format!("{:x}\r\n", body_a.len()).into_bytes();
+            v.extend_from_slice(body_a);
+            v.extend_from_slice(b"\r\n0\r\n\r\n");
+            v
+        } else {
+            body_a.to_vec()
+        };
+        second.extend_from_slice(
+            format!(
+                "POST {path_b} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                hidden.len()
+            )
+            .as_bytes(),
+        );
+        let records = if prefix == "/t" { &tls_seen } else { &seen };
+        let port = if tls { ports.tls } else { ports.clear };
+        let mut s = b600_connect(port, tls);
+        // 1. 見出し A だけ。上流が A の見出しを受けるまで待つ
+        // 上流が受けるパスはルートの接頭辞を外したもの
+        let line_a = format!("POST /a{i} HTTP/1.1");
+        s.write_all(head_a.as_bytes()).unwrap();
+        s.flush().unwrap();
+        if !wait_until(Duration::from_secs(10), || {
+            heads.lock().unwrap().iter().any(|h| h.starts_with(&line_a))
+        }) {
+            failures.push(format!(
+                "{what}: the upstream did not receive the head of A"
+            ));
+            continue;
+        }
+        // 2. A の本文と B の見出しを 1 回で。上流が A を受け終えるまで待つ
+        s.write_all(&second).unwrap();
+        s.flush().unwrap();
+        if !wait_until(Duration::from_secs(10), || {
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.head.starts_with(&line_a) && r.complete)
+        }) {
+            failures.push(format!(
+                "{what}: the upstream did not receive the body of A"
+            ));
+            continue;
+        }
+        // 3. B の本文（別の要求の形）
+        s.write_all(hidden.as_bytes()).unwrap();
+        s.flush().unwrap();
+        // 4. 応答を 2 つ読む
+        let mut raw = Vec::new();
+        let got = b600_read_until(&mut *s, &mut raw, |r| b600_final_end(r, 2).is_some());
+        // 5. 上流が受けた要求
+        let line_b = format!("POST /b{i} HTTP/1.1");
+        let hidden_line = format!("/hidden{i} HTTP/1.1");
+        let (a, b, smuggled) = {
+            let all = records.lock().unwrap();
+            let a: Vec<_> = all.iter().filter(|r| r.head.starts_with(&line_a)).collect();
+            let b: Vec<_> = all.iter().filter(|r| r.head.starts_with(&line_b)).collect();
+            let a_ok = a.len() == 1 && a[0].body == body_a;
+            let b_ok = b.len() == 1 && b[0].body == hidden.as_bytes();
+            (
+                a_ok,
+                b_ok,
+                all.iter().any(|r| r.head.contains(&hidden_line)),
+            )
+        };
+        if got.is_err() || !a || !b || smuggled {
+            failures.push(format!(
+                "{what}: answers {got:?}, A once {a}, B once with its body {b}, smuggled request reached the upstream {smuggled}: {:?}",
+                String::from_utf8_lossy(&raw)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+}
+
+/// B-626 の見直し: h2c の上流へ中継する要求の本文の後ろに続けて送った次の要求（パイプライン）にも答え、接続を続ける
+/// （以前は本文を読む `read_h2c_request_body` が本文の後ろまで読んだ分を捨て、応答に `Connection: close` を付けて閉じた。
+/// 次の要求には答えなかった）。本文（300,001 バイト）は veil の 1 回の読み取り（64 KiB）に収まらないので、見出しと一緒に
+/// 読めなかった残りを h2c の経路が読み、その最後の読み取りに次の要求が入る。3 つ目の要求を同じ接続で送り、接続が
+/// 続いていることも見る
+#[test]
+fn b626_h1_h2c_upstream_answers_the_request_after_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (up, seen) = spawn_recording_h2c_upstream();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/g/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+use_h2c = true
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    const LEN: usize = 300_001;
+    let mut first =
+        format!("POST /g/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: {LEN}\r\n\r\n")
+            .into_bytes();
+    first.resize(first.len() + LEN, b'p');
+    first.extend_from_slice(b"GET /g/b HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let mut s = b600_connect(ports.clear, false);
+    s.write_all(&first).unwrap();
+    s.flush().unwrap();
+    let mut raw = Vec::new();
+    let two = b600_read_until(&mut *s, &mut raw, |r| b600_final_end(r, 2).is_some());
+    assert!(
+        two.is_ok(),
+        "the pipelined request after the body was not answered: {two:?}: {:?}\n{}",
+        String::from_utf8_lossy(&raw),
+        veil.log()
+    );
+    s.write_all(b"GET /g/c HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    s.flush().unwrap();
+    let three = b600_read_until(&mut *s, &mut raw, |r| b600_final_end(r, 3).is_some());
+    assert!(
+        three.is_ok(),
+        "the connection did not stay open: {three:?}: {:?}\n{}",
+        String::from_utf8_lossy(&raw),
+        veil.log()
+    );
+    assert_eq!(b599_statuses(&raw), [200, 200, 200], "{}", veil.log());
+    let seen: Vec<(String, usize, bool)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.path.clone(), r.body_len, r.complete))
+        .collect();
+    assert!(
+        seen.iter()
+            .any(|(p, len, done)| p.ends_with("/a") && *len == LEN && *done),
+        "{seen:?}"
+    );
+    for path in ["/b", "/c"] {
+        assert!(
+            seen.iter().any(|(p, _, _)| p.ends_with(path)),
+            "{path}: {seen:?}"
+        );
+    }
+}
+
+/// B-626 の見直し: 本文を中継した要求の後ろから戻した次の要求の見出しが、行の終わりを LF だけで書いたもの（要求の解析は
+/// 受ける）でも、読みにいかずに解析して答える（以前は戻した蓄積に `\r\n\r\n` があるかだけを見て、無ければ読みにいき、
+/// クライアントがもう送らないのでアイドルの期限〈60 秒〉まで答えなかった）。HTTPS のクライアント（ユーザー空間の中継。
+/// 平文のクライアントの `Content-Length` の本文は Linux では splice の経路で、次の要求を読まない）。読み取りの期限は 5 秒
+#[test]
+fn b626_h1_bare_lf_request_after_a_relayed_body_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = heads.clone();
+    let (up, seen) = spawn_recording_upstream_observed(
+        |_: &str| (200, String::new(), b"ok".to_vec()),
+        move |head: &str| observed.lock().unwrap().push(head.to_string()),
+    );
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let mut s = b600_connect(ports.tls, true);
+    // 見出し A だけ。上流が A の見出しを受けた（veil が本文の中継に入った）のを見てから、A の本文と LF だけの次の要求を 1 回で
+    s.write_all(b"POST /s/lf-a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n")
+        .unwrap();
+    s.flush().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            heads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|h| h.starts_with("POST /lf-a HTTP/1.1"))
+        }),
+        "{}",
+        veil.log()
+    );
+    s.write_all(b"0123456789abcdefGET /s/lf-b HTTP/1.1\nHost: localhost\n\n")
+        .unwrap();
+    s.flush().unwrap();
+    let mut raw = Vec::new();
+    let got = b600_read_until(&mut *s, &mut raw, |r| b600_final_end(r, 2).is_some());
+    assert!(
+        got.is_ok(),
+        "the bare-LF request handed back after the body was not answered: {got:?}: {:?}\n{}",
+        String::from_utf8_lossy(&raw),
+        veil.log()
+    );
+    assert_eq!(b599_statuses(&raw), [200, 200], "{}", veil.log());
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.head.starts_with("GET /lf-b HTTP/1.1")),
+        "{}",
+        veil.log()
+    );
+}
+
+/// 本文を溜めるルートのディスクへ溢れた上流の応答（`disk_buffer_path`）のファイルは、本文を送らずに捨てる経路でも消える
+/// （B-628 の見直し: 以前は送る・書けなかった経路だけが消し、Proxy-Wasm が応答ヘッダの段でローカル応答に置き換えた場合と、
+/// stale-if-error で保存した応答を返した場合〈上流の 502〉はファイルが残った。今はファイルの持ち主を 1 つにして、落とすと
+/// 消す）。`max_memory_buffer = 1024` で 4096 バイトの本文を溢れさせ、両方の経路を通してから、退避先に `.buf` が残らないこと
+/// （消すのは FS のプールで待たないので、5 秒まで待つ）。退避先に作られたディレクトリで、溢れたことも見る
+#[cfg(all(feature = "wasm", feature = "cache"))]
+#[test]
+fn b628_h1_spilled_response_file_is_removed_when_the_body_is_not_sent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let wat = dir.path().join("deny.wat");
+    std::fs::write(&wat, B628_DENY_ON_RESPONSE).unwrap();
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).unwrap();
+    let ports = Ports::alloc();
+    let failing = Arc::new(AtomicBool::new(false));
+    let failing_up = failing.clone();
+    // 上流が受けるパスはルートの接頭辞を外したもの
+    let (up, _seen) = spawn_recording_upstream(move |head| {
+        if head.contains("/big HTTP/1.1") {
+            (200, "X-Deny: 1\r\n".to_string(), vec![b'u'; 4096])
+        } else if failing_up.load(Ordering::SeqCst) {
+            (502, String::new(), vec![b'e'; 4096])
+        } else {
+            (
+                200,
+                "Cache-Control: max-age=1\r\n".to_string(),
+                b"fresh".to_vec(),
+            )
+        }
+    });
+    let buffering = format!(
+        "[route.buffering]\nmode = \"full\"\nmax_memory_buffer = 1024\ndisk_buffer_path = \"{}\"\n",
+        tp(&spill)
+    );
+    let config = format!(
+        r#"{listeners}
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "deny"
+path = "{wat}"
+[wasm.modules.capabilities]
+allow_send_local_response = true
+allow_response_headers_read = true
+
+[[route]]
+modules = ["deny"]
+[route.conditions]
+path = "/w/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+{buffering}
+[[route]]
+[route.conditions]
+path = "/e/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+[route.cache]
+enabled = true
+methods = ["GET"]
+cacheable_statuses = [200]
+stale_if_error = true
+{buffering}"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        wat = tp(&wat),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(ports.clear, WASM_STARTUP)
+            && wait_for_port(ports.tls, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    // 1. Proxy-Wasm のローカル応答（溢れた本文は送らない）
+    let denied = http1_get(ports.clear, "/w/big").unwrap();
+    assert_eq!(denied.status, 403, "{}", veil.log());
+    // 2. stale-if-error: 保存して期限を切らし、上流の 502（溢れる本文）の代わりに保存した応答を返す
+    let fresh = http1_get(ports.clear, "/e/sie").unwrap();
+    assert_eq!(
+        (fresh.status, fresh.text()),
+        (200, "fresh".to_string()),
+        "{}",
+        veil.log()
+    );
+    std::thread::sleep(Duration::from_millis(1300));
+    failing.store(true, Ordering::SeqCst);
+    let stale = http1_get(ports.clear, "/e/sie").unwrap();
+    assert_eq!(
+        (stale.status, stale.header("x-cache"), stale.text()),
+        (200, Some("STALE"), "fresh".to_string()),
+        "{}",
+        veil.log()
+    );
+    // 退避先のファイル（`<spill>/xx/yy/*.buf`）とディレクトリ
+    let walk = || {
+        let (mut dirs, mut files) = (0, Vec::new());
+        let mut stack = vec![spill.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs += 1;
+                    stack.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+        (dirs, files)
+    };
+    let removed = wait_until(Duration::from_secs(5), || walk().1.is_empty());
+    let (dirs, files) = walk();
+    assert!(dirs > 0, "nothing was spilled to disk\n{}", veil.log());
+    assert!(
+        removed,
+        "spill files were left behind: {files:?}\n{}",
+        veil.log()
+    );
+}
+
+/// B-632: HTTP/1.1 の本文が `client_body_timeout_secs` までに届き終わらない要求に返す 408 は、送られてくる本文を
+/// 読み捨ててから閉じる（以前は未読のまま閉じ、クライアントが送り続けていると RST になって 408 が届かなかった）。
+/// 平文の上流（圧縮の経路）・TLS の上流・`buffering = "full"` の 3 つの経路（HTTPS のクライアント。どのルートでもこの経路を
+/// 通る。平文のクライアントの `Content-Length` の本文は、Linux で平文の上流〈`/s`〉へ送ると splice の経路で、ここを通らない）。
+/// クライアントは 408 が返るより後まで少しずつ送り続け、送り終えてから接続の終わりまで読む。
+///
+/// 時間への依存（B-626 の見直し）: 408 の後の読み捨ては、無通信が 200ms 続くと終わる。クライアントの書き込みの間が
+/// それに近く空くと（詰まった機械）、veil は読み捨てを終えて閉じた後に次の書き込みを受けたかもしれず、読み捨てを試して
+/// いない（TLS のクライアントは veil の close_notify を読むので落ちずに通る）。その場合は間を印字する
+#[test]
+fn b632_h1_body_timeout_408_is_delivered_while_the_body_is_sent() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let respond = |_: &str| (200, String::new(), b"ok".to_vec());
+    let (up, seen) = spawn_recording_upstream(respond);
+    let (tls_up, tls_seen, ca) = spawn_recording_tls_upstream(dir.path(), respond);
+    let timeout = "[route.security]\nclient_body_timeout_secs = 1\n";
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+{timeout}
+[[route]]
+[route.conditions]
+path = "/t/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}"
+tls_ca = "{ca}"
+{timeout}
+[[route]]
+[route.conditions]
+path = "/f/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+[route.buffering]
+mode = "full"
+{timeout}"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let mut failures = Vec::new();
+    for (what, path) in [
+        ("plain upstream", "/s/x"),
+        ("TLS upstream", "/t/x"),
+        ("buffered", "/f/x"),
+    ] {
+        let mut s = b600_connect(ports.tls, true);
+        s.write_all(
+            format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        s.flush().unwrap();
+        // 408（1 秒）の後、veil の読み捨ての上限（全体 2 秒）より前まで送り続ける。書き込みの間隔の最大を測る: 読み捨ての
+        // 無通信の上限（200ms）に近い間が空くと、veil は読み捨てを終えて閉じた後に次を受けたかもしれない（読み捨てを試して
+        // いない。TLS のクライアントは veil の close_notify を読んで正しく閉じたと見えるので、落ちずに通る）
+        let started = std::time::Instant::now();
+        let mut last = started;
+        let mut widest = Duration::ZERO;
+        while started.elapsed() < Duration::from_millis(1600) {
+            if s.write_all(&[b'p'; 512]).and_then(|()| s.flush()).is_err() {
+                break;
+            }
+            widest = widest.max(last.elapsed());
+            last = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if widest >= B600_LATE_GAP {
+            eprintln!("{what}: the client paused {widest:?} between writes; the drain may not have been exercised");
+        }
+        let mut raw = Vec::new();
+        let closed = b600_read_to_eof(&mut *s, &mut raw);
+        let statuses = b599_statuses(&raw);
+        if closed.is_err() || statuses != [408u16] {
+            failures.push(format!(
+                "{what}: expected one 408 and a clean close ({closed:?}): {:?}",
+                String::from_utf8_lossy(&raw)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    assert_eq!(requests_with_status(&metrics, 408), 3, "{metrics}");
+    // 上流は本文の終わりまで受けていない
+    assert!(!seen.lock().unwrap().iter().any(|r| r.complete));
+    assert!(!tls_seen.lock().unwrap().iter().any(|r| r.complete));
+}
+
+/// B-628 の試験の Proxy-Wasm モジュール: 上流の応答ヘッダに `x-deny` があれば、応答ヘッダの段で 403 のローカル応答に
+/// 置き換える
+#[cfg(feature = "wasm")]
+const B628_DENY_ON_RESPONSE: &str = r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_header_map_value"
+    (func $get (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "denied")
+  (data (i32.const 32) "x-deny")
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
+    (local $p i32)
+    (if (i32.gt_u (i32.add (global.get $bump) (local.get $n)) (i32.const 65536))
+      (then (global.set $bump (i32.const 4096))))
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $n)))
+    (local.get $p))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (if (i32.eqz (call $get (i32.const 2) (i32.const 32) (i32.const 6) (i32.const 64) (i32.const 68)))
+      (then
+        (drop (call $slr (i32.const 403) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 6)
+          (i32.const 0) (i32.const 0) (i32.const -1)))
+        (return (i32.const 1))))
+    (i32.const 0))
+)
+"#;
+
+/// B-628: `buffering = "adaptive"` で溜めない（閾値を超える）上流の応答を、Proxy-Wasm が応答ヘッダの段でローカル応答に
+/// 置き換えたら、上流の接続をプールへ戻さない（本文を読んでいない。以前は戻していて、次の要求がその接続で本文の残りを
+/// 応答として読み、502 になって新しい接続で送り直していた〈F-177〉。冪等でない要求は 502 のまま）。
+///
+/// TLS の上流で見る（平文の上流は、プールから取り出すときに 1ms 以上アイドルなら未読のデータのある接続を捨てる〈B-93〉
+/// ので、すぐ次の要求が来たときにしか表に出ない。TLS は NewSessionTicket が残り得るので未読のデータで捨てない）。
+/// 送り直しは `veil_retry_total` に載る。修正の後は載らない
+#[cfg(feature = "wasm")]
+#[test]
+fn b628_h1_wasm_local_response_on_a_streamed_answer_does_not_pool_the_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let wat = dir.path().join("deny.wat");
+    std::fs::write(&wat, B628_DENY_ON_RESPONSE).unwrap();
+    let ports = Ports::alloc();
+    // /w/big: 32 MiB（ソケットの buffer に収まらない）の本文と `x-deny`。/w/small: 溜める小さな応答
+    let (tls_up, seen, ca) = spawn_recording_tls_upstream(dir.path(), |head| {
+        // 上流が受けるパスはルートの接頭辞を外したもの
+        if head.contains("/big HTTP/1.1") {
+            (200, "X-Deny: 1\r\n".to_string(), vec![b'u'; 32 << 20])
+        } else {
+            (200, String::new(), b"small".to_vec())
+        }
+    });
+    let config = format!(
+        r#"{listeners}
+[prometheus]
+enabled = true
+
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "deny"
+path = "{wat}"
+[wasm.modules.capabilities]
+allow_send_local_response = true
+allow_response_headers_read = true
+
+[[route]]
+modules = ["deny"]
+[route.conditions]
+path = "/w/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{tls_up}"
+tls_ca = "{ca}"
+[route.buffering]
+mode = "adaptive"
+adaptive_threshold = 1024
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        wat = tp(&wat),
+        ca = tp(&ca),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    // debug ビルドの veil は Wasm のコンパイルに時間がかかる
+    assert!(
+        wait_for_port(ports.clear, WASM_STARTUP)
+            && wait_for_port(ports.tls, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    let denied = http1_get(ports.clear, "/w/big").unwrap();
+    assert_eq!(denied.status, 403, "{}", veil.log());
+    // 同じワーカー（threads = 1）の次の要求は、上流の新しい接続で答える
+    let next = http1_get(ports.clear, "/w/small").unwrap();
+    assert_eq!(
+        (next.status, next.text()),
+        (200, "small".to_string()),
+        "{}",
+        veil.log()
+    );
+    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    let retried: Vec<_> = metrics
+        .lines()
+        .filter(|l| l.starts_with("veil_retry_total{") && !l.ends_with(" 0"))
+        .collect();
+    assert!(
+        retried.is_empty(),
+        "the next request was sent on the connection with the unread body first: {retried:?}"
+    );
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.head.contains("/small HTTP/1.1"))
+            .count(),
+        1
+    );
 }
 
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で

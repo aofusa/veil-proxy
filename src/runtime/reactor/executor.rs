@@ -477,6 +477,17 @@ pub(crate) fn coop_proceed(cx: &mut std::task::Context<'_>) -> bool {
 /// ready キューにタスクが残っている間に、待たずにイベントとタイマーを取り込む間隔（タスクの `poll` の回数）。
 const EVENT_INTERVAL: u32 = 61;
 
+thread_local! {
+    /// `block_on` が park（poller の待ちとイベント・タイマーの処理）に入った回数（io_uring の `PARK_ROUND` と同じ。B-601）
+    static PARK_ROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// このスレッドの park の回数（`runtime::park_round` の reactor 版。B-601）
+#[inline]
+pub(crate) fn park_round() -> u64 {
+    PARK_ROUND.with(std::cell::Cell::get)
+}
+
 /// 1 回分の poller wait + イベント/タイマー処理。
 #[cfg(veil_poller_epoll)]
 fn park(timeout: Option<Duration>) {
@@ -1083,6 +1094,7 @@ impl Executor {
                 continue;
             }
             since_park = 0;
+            PARK_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
             let timeout = if more {
                 Some(Duration::ZERO)
             } else {

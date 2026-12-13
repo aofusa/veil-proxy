@@ -328,7 +328,11 @@ pub async fn handle_plain_http1_connection(
     match plain {
         Ok(plain_stream) => {
             let client_ip = IpStr::new(peer_addr.ip());
-            handle_requests(plain_stream, client_ip.as_str(), peer_addr).await;
+            // 閉じる前の読み捨ては要求の処理のループの外で行う（`CloseDrain`。B-602 の見直しの A4）
+            if let Some(close) = handle_requests(plain_stream, client_ip.as_str(), peer_addr).await
+            {
+                close.run().await;
+            }
         }
         Err(e) => warn!("Failed to create plain stream: {}", e),
     }
@@ -495,8 +499,10 @@ pub async fn handle_connection(stream: TcpStream, acceptor: RustlsAcceptor, peer
         return;
     }
 
-    // HTTP/1.1 ハンドラー
-    handle_requests(tls_stream, client_ip.as_str(), peer_addr).await;
+    // HTTP/1.1 ハンドラー（閉じる前の読み捨てはループの外。`CloseDrain`。B-602 の見直しの A4）
+    if let Some(close) = handle_requests(tls_stream, client_ip.as_str(), peer_addr).await {
+        close.run().await;
+    }
 }
 
 // kTLS 無効時の接続処理（rustls のみ）
@@ -536,8 +542,10 @@ pub async fn handle_connection(
         return;
     }
 
-    // HTTP/1.1 ハンドラー
-    handle_requests(tls_stream, client_ip.as_str(), peer_addr).await;
+    // HTTP/1.1 ハンドラー（閉じる前の読み捨てはループの外。`CloseDrain`。B-602 の見直しの A4）
+    if let Some(close) = handle_requests(tls_stream, client_ip.as_str(), peer_addr).await {
+        close.run().await;
+    }
 }
 
 #[cfg(test)]

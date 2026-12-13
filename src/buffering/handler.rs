@@ -67,12 +67,42 @@ pub mod disk_buffer {
         )
     }
 
-    /// ディスクバッファへの非同期書き込み（offload 経由・イベントループ非ブロック）
+    /// 退避した本文のファイル。持ち主はこれ 1 つで、落とすとファイルを消す（B-626 の見直し: 以前はパスを持ち回り、
+    /// 経路ごとに消していたので、消さずに抜ける経路〈Proxy-Wasm の応答ヘッダの段のローカル応答・stale-if-error〉で
+    /// ファイルが残った）。消すのは FS のプールで、待たない（`Drop` の中でもイベントループを塞がない）
+    #[derive(Debug)]
+    pub struct SpillFile {
+        path: std::path::PathBuf,
+    }
+
+    impl SpillFile {
+        /// ファイルのパス（読むため。消すのは落とすとき）
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for SpillFile {
+        fn drop(&mut self) {
+            let path = std::mem::take(&mut self.path);
+            // 理由付き allow: 同期 FS は offload のプールのスレッドで実行され、イベントループを塞がない。
+            #[allow(clippy::disallowed_methods)]
+            crate::runtime::offload::offload_detached(move || {
+                let _ = std::fs::remove_file(path);
+            });
+        }
+    }
+
+    /// ディスクバッファへの非同期書き込み（offload 経由・イベントループ非ブロック）。書けなかったら、作りかけの
+    /// ファイルを消して誤りを返す
+    // 理由付き allow: 同期 FS（書けなかったファイルの削除）は offload 閉包内（専用ワーカースレッド）で実行され、
+    // イベントループを塞がない。
+    #[allow(clippy::disallowed_methods)]
     pub async fn write_to_disk(
         base_path: &Path,
         key: &[u8],
         data: Vec<u8>,
-    ) -> io::Result<std::path::PathBuf> {
+    ) -> io::Result<SpillFile> {
         let hash = xxh3_64(key);
 
         // ハッシュベースのパス生成（ディレクトリ分散）
@@ -95,13 +125,15 @@ pub mod disk_buffer {
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
             let mut file = opts.open(&file_path_for_io)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            Ok::<(), io::Error>(())
+            let written = file.write_all(&data).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = std::fs::remove_file(&file_path_for_io);
+            }
+            written
         })
         .await?;
 
-        Ok(file_path)
+        Ok(SpillFile { path: file_path })
     }
 
     /// ディスクバッファからの非同期読み込み（offload 経由・イベントループ非ブロック）
@@ -126,14 +158,6 @@ pub mod disk_buffer {
             Ok(buf)
         })
         .await
-    }
-
-    /// ディスクバッファを削除（offload 経由・イベントループ非ブロック）
-    // 理由付き allow: 同期 FS は offload 閉包内（専用ワーカースレッド）で実行され、イベントループを塞がない。
-    #[allow(clippy::disallowed_methods)]
-    pub async fn remove_disk_buffer(path: &Path) -> io::Result<()> {
-        let path = path.to_path_buf();
-        crate::runtime::offload::offload(move || std::fs::remove_file(&path)).await
     }
 }
 
@@ -252,6 +276,7 @@ mod tests {
     /// リング無しコンテキストでは offload が同期インライン実行にフォールバックするため、
     /// 軽量 executor（block_on 相当）なしで poll できるよう単純な待機で駆動する。
     #[test]
+    #[allow(clippy::disallowed_methods)] // 理由: 試験（FS のプールが消すのを待つ）
     fn test_disk_buffer_roundtrip() {
         use super::disk_buffer;
 
@@ -276,12 +301,13 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let data = vec![0xABu8; 4096];
-        let path = block_on(disk_buffer::write_to_disk(
+        let spill = block_on(disk_buffer::write_to_disk(
             dir.path(),
             b"rt-key",
             data.clone(),
         ))
         .unwrap();
+        let path = spill.path().to_path_buf();
         assert!(path.exists());
 
         let read = block_on(disk_buffer::read_from_disk(&path)).unwrap();
@@ -296,7 +322,12 @@ mod tests {
         .is_err());
         assert_eq!(block_on(disk_buffer::read_from_disk(&path)).unwrap(), data);
 
-        block_on(disk_buffer::remove_disk_buffer(&path)).unwrap();
+        // 落とすとファイルを消す（FS のプールで。待たないので消えるまで待つ）
+        drop(spill);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!path.exists());
         // キーはプロセスで一意
         assert_ne!(disk_buffer::unique_key(), disk_buffer::unique_key());

@@ -654,19 +654,30 @@ pub struct UpstreamSeen {
 pub fn spawn_recording_upstream(
     respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
 ) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>) {
+    spawn_recording_upstream_observed(respond, |_| {})
+}
+
+/// [`spawn_recording_upstream`] と同じだが、要求の見出しが届いた時点で（本文を待たずに）`on_head(見出し)` を呼ぶ
+/// （試験が「veil が見出しを上流へ送り、本文の転送に入った」ことを待つのに使う。B-626）
+pub fn spawn_recording_upstream_observed(
+    respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    on_head: impl Fn(&str) + Send + Sync + 'static,
+) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
     let respond = Arc::new(respond);
+    let on_head = Arc::new(on_head);
     std::thread::spawn(move || {
         for (conn, s) in l.incoming().enumerate() {
             let Ok(mut s) = s else { continue };
             let seen = seen2.clone();
             let respond = respond.clone();
+            let on_head = on_head.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-                serve_recorded(&mut s, conn, &seen, &*respond);
+                serve_recorded(&mut s, conn, &seen, &*respond, &*on_head);
             });
         }
     });
@@ -679,11 +690,54 @@ pub fn spawn_recording_tls_upstream(
     dir: &Path,
     respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
 ) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>, PathBuf) {
+    spawn_recording_tls_upstream_observed(dir, respond, |_| {})
+}
+
+/// [`spawn_recording_tls_upstream`] と同じだが、要求の見出しが届いた時点で `on_head(見出し)` を呼ぶ
+/// （[`spawn_recording_upstream_observed`] の TLS 版。B-626）
+pub fn spawn_recording_tls_upstream_observed(
+    dir: &Path,
+    respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    on_head: impl Fn(&str) + Send + Sync + 'static,
+) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>, PathBuf) {
+    let (config, ca) = upstream_tls_server_config(dir);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let respond = Arc::new(respond);
+    let on_head = Arc::new(on_head);
+    std::thread::spawn(move || {
+        for (conn_no, s) in l.incoming().enumerate() {
+            let Ok(s) = s else { continue };
+            let seen = seen2.clone();
+            let respond = respond.clone();
+            let on_head = on_head.clone();
+            let config = config.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let Ok(conn) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(conn, s);
+                serve_recorded(&mut tls, conn_no, &seen, &*respond, &*on_head);
+            });
+        }
+    });
+    (port, seen, ca)
+}
+
+/// 上流の TLS の設定（自己署名の証明書。ALPN は無し＝HTTP/1.1）と、証明書の PEM のパス（veil の Proxy のルートの
+/// `tls_ca` に渡す）
+pub fn upstream_tls_server_config(dir: &Path) -> (Arc<rustls::ServerConfig>, PathBuf) {
     let _ = veil::tls_provider::provider::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
             .unwrap();
-    let ca = dir.join("upstream-ca.pem");
+    // 1 つの試験が上流を複数作っても、それぞれの証明書を別のファイルに置く
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ca = dir.join(format!("upstream-ca-{n}.pem"));
     std::fs::write(&ca, cert.pem()).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         signing_key.serialize_der(),
@@ -694,37 +748,17 @@ pub fn spawn_recording_tls_upstream(
             .with_single_cert(vec![cert.der().clone()], key)
             .unwrap(),
     );
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen2 = seen.clone();
-    let respond = Arc::new(respond);
-    std::thread::spawn(move || {
-        for (conn_no, s) in l.incoming().enumerate() {
-            let Ok(s) = s else { continue };
-            let seen = seen2.clone();
-            let respond = respond.clone();
-            let config = config.clone();
-            std::thread::spawn(move || {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-                let Ok(conn) = rustls::ServerConnection::new(config) else {
-                    return;
-                };
-                let mut tls = rustls::StreamOwned::new(conn, s);
-                serve_recorded(&mut tls, conn_no, &seen, &*respond);
-            });
-        }
-    });
-    (port, seen, ca)
+    (config, ca)
 }
 
 /// 1 つの接続（受け付けた順番 `conn`）で要求を読んで記録し、本文の終わりまで届いた要求に `respond` の応答を返す
-/// （途中で切れたら記録して終える。見出しが揃う前に閉じた接続は何も記録しない）
+/// （途中で切れたら記録して終える。見出しが揃う前に閉じた接続は何も記録しない）。見出しが届いた時点で `on_head` を呼ぶ
 fn serve_recorded<S: Read + Write>(
     s: &mut S,
     conn: usize,
     seen: &std::sync::Mutex<Vec<UpstreamSeen>>,
     respond: &(dyn Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync),
+    on_head: &(dyn Fn(&str) + Send + Sync),
 ) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 16384];
@@ -741,6 +775,7 @@ fn serve_recorded<S: Read + Write>(
         };
         let head = String::from_utf8_lossy(&buf[..end]).into_owned();
         buf.drain(..end);
+        on_head(&head);
         let lower = head.to_ascii_lowercase();
         let chunked = lower.contains("transfer-encoding: chunked");
         let cl: usize = lower

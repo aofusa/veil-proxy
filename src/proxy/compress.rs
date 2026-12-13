@@ -36,6 +36,8 @@ pub(super) async fn proxy_http_request_with_compression(
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
 ) -> Relay {
     // HEAD の応答は本文を持たない（Content-Length があっても読まない。B-245）
     let is_head = request_is_head(&request);
@@ -62,6 +64,7 @@ pub(super) async fn proxy_http_request_with_compression(
             backend_stream,
             initial_body,
             max_chunked_body_size,
+            pipelined,
         )
         .await
         {
@@ -81,16 +84,15 @@ pub(super) async fn proxy_http_request_with_compression(
             let body_timeout = Duration::from_secs(security.client_body_timeout_secs);
             match timeout(
                 body_timeout,
-                transfer_exact_bytes(client_stream, backend_stream, remaining),
+                transfer_exact_bytes(client_stream, backend_stream, remaining, pipelined),
             )
             .await
             {
                 Ok(transferred) if transferred >= remaining as u64 => {}
                 Ok(_) => return Relay::Unanswered(502),
                 Err(_) => {
-                    let _ = client_stream
-                        .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
-                        .await;
+                    // B-632: 本文の途中で 408 を返して閉じる（書き込みの期限・読み捨ての印は `answer_body_timeout`）
+                    super::transfer::answer_body_timeout(client_stream).await;
                     return Relay::Answered(408, 0, false, true);
                 }
             }

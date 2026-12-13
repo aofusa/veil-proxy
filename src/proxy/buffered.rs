@@ -12,8 +12,11 @@ use super::*;
 pub(super) enum BufferedBodyResult {
     /// メモリ内にバッファリング
     Memory(Vec<u8>),
-    /// ディスクにスピルオーバー
-    Disk { path: std::path::PathBuf, size: u64 },
+    /// ディスクにスピルオーバー（`file` を落とすとファイルを消す。どの経路で捨てても残らない）
+    Disk {
+        file: buffering::disk_buffer::SpillFile,
+        size: u64,
+    },
     /// バッファサイズ制限超過 (507 Insufficient Storage)
     LimitExceeded,
     /// バッファリング失敗（ストリーミングにフォールバック）
@@ -62,6 +65,8 @@ pub(super) async fn proxy_request_buffered<R>(
     metrics_host: &str,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
 ) -> Relay
 where
     R: AsyncReader
@@ -95,6 +100,7 @@ where
             backend_stream,
             initial_body,
             max_chunked_body_size,
+            pipelined,
         )
         .await
         {
@@ -113,16 +119,15 @@ where
             let body_timeout = Duration::from_secs(security.client_body_timeout_secs);
             match timeout(
                 body_timeout,
-                transfer_exact_bytes(client_stream, backend_stream, remaining),
+                transfer_exact_bytes(client_stream, backend_stream, remaining, pipelined),
             )
             .await
             {
                 Ok(transferred) if transferred >= remaining as u64 => {}
                 Ok(_) => return Relay::Unanswered(502),
                 Err(_) => {
-                    let _ = client_stream
-                        .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
-                        .await;
+                    // B-632: 本文の途中で 408 を返して閉じる（書き込みの期限・読み捨ての印は `answer_body_timeout`）
+                    super::transfer::answer_body_timeout(client_stream).await;
                     return Relay::Answered(408, 0, false, true);
                 }
             }
@@ -194,8 +199,12 @@ where
             }
             let mut headers_data = match head {
                 Ok(h) => h,
-                // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読み切っている）
+                // 応答ヘッダの段のローカルレスポンス（B-300）。溜めた応答（メモリ・ディスク）は上流の本文を区切りまで
+                // 読み切っているので上流の接続を戻せるが、溜めない応答（adaptive の `Stream`）は本文を読んでいない
+                // （B-628: 以前は戻していて、本文の残りが次の要求の応答として読まれた）
                 Err(resp) => {
+                    let reusable = backend_wants_keep_alive
+                        && !matches!(body_result, BufferedBodyResult::Stream { .. });
                     return match super::sendfile::write_h1_wasm_local(
                         client_stream,
                         &resp,
@@ -204,7 +213,7 @@ where
                     )
                     .await
                     {
-                        Some((st, n)) => Relay::Answered(st, n, backend_wants_keep_alive, false),
+                        Some((st, n)) => Relay::Answered(st, n, reusable, false),
                         // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
                         None => Relay::Answered(status_code, 0, false, true),
                     };
@@ -338,12 +347,13 @@ where
                         .await;
 
                         if !matches!(write_result, Ok((Ok(_), _))) {
-                            // 書けなかった（書きかけかもしれないので閉じる）
-                            return Relay::Answered(status_code, 0, false, true);
+                            // 書けなかった（書きかけかもしれないので閉じる）。上流の本文はメモリへ読み切っているので、
+                            // 上流の接続はプールへ戻せる（B-602 の前と同じ）
+                            return Relay::Answered(status_code, 0, backend_wants_keep_alive, true);
                         }
                         total = combined_len as u64;
                     }
-                    BufferedBodyResult::Disk { path, size } => {
+                    BufferedBodyResult::Disk { file, size } => {
                         // ヘッダーを先に送信（所有権を移動、clone 不要）
                         let headers_len = headers_data.len();
                         let write_result = timeout(
@@ -352,8 +362,8 @@ where
                         )
                         .await;
 
+                        // ファイルは `file` を落とすと消える（どの戻り方でも）
                         if !matches!(write_result, Ok((Ok(_), _))) {
-                            let _ = crate::runtime::io::remove_file(&path).await;
                             return Relay::Answered(status_code, 0, false, true);
                         }
 
@@ -362,7 +372,7 @@ where
                         // ディスクから読み込んでクライアントに送信
                         match send_disk_buffer_to_client(
                             client_stream,
-                            &path,
+                            file.path(),
                             size,
                             buffering_config.client_write_timeout_secs,
                         )
@@ -372,11 +382,9 @@ where
                                 total += sent;
                             }
                             None => {
-                                let _ = crate::runtime::io::remove_file(&path).await;
                                 return Relay::Answered(status_code, total, false, true);
                             }
                         }
-                        let _ = crate::runtime::io::remove_file(&path).await;
                     }
                     BufferedBodyResult::Failed => {
                         // ヘッダーのみ送信（所有権を移動、clone 不要）
@@ -419,10 +427,7 @@ where
                 .await;
 
                 if !matches!(write_result, Ok((Ok(_), _))) {
-                    // ディスクファイルがあればクリーンアップ（非同期削除）
-                    if let BufferedBodyResult::Disk { ref path, .. } = body_result {
-                        let _ = crate::runtime::io::remove_file(path).await;
-                    }
+                    // ディスクファイルは `body_result` を落とすと消える
                     return Relay::Answered(status_code, 0, false, true);
                 }
 
@@ -446,11 +451,11 @@ where
                             total += body_len as u64;
                         }
                     }
-                    BufferedBodyResult::Disk { path, size } => {
-                        // ディスクから読み込んでクライアントに送信
+                    BufferedBodyResult::Disk { file, size } => {
+                        // ディスクから読み込んでクライアントに送信（ファイルは `file` を落とすと消える）
                         match send_disk_buffer_to_client(
                             client_stream,
-                            &path,
+                            file.path(),
                             size,
                             buffering_config.client_write_timeout_secs,
                         )
@@ -460,11 +465,9 @@ where
                                 total += sent;
                             }
                             None => {
-                                let _ = crate::runtime::io::remove_file(&path).await;
                                 return Relay::Answered(status_code, total, false, true);
                             }
                         }
-                        let _ = crate::runtime::io::remove_file(&path).await;
                     }
                     BufferedBodyResult::Failed => {
                         return Relay::Answered(status_code, total, false, true);
@@ -818,7 +821,7 @@ where
             return match buffering::disk_buffer::write_to_disk(disk_path, key.as_bytes(), body)
                 .await
             {
-                Ok(path) => (BufferedBodyResult::Disk { path, size }, reusable),
+                Ok(file) => (BufferedBodyResult::Disk { file, size }, reusable),
                 Err(e) => {
                     error!("Failed to write disk buffer: {}", e);
                     (BufferedBodyResult::Failed, false)

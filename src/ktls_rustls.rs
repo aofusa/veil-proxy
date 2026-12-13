@@ -115,7 +115,9 @@ impl KtlsServerStream {
     // 本文の読み捨ての失敗）が印を付け、HTTP/1.1 の要求の処理のループが閉じる箇所で（記録の後に）読み捨てる
     /// Marks that the answer was written before the rest of the request body was read. The connection must close,
     /// and the HTTP/1.1 request loop drains what the client still sends before closing it.
-    #[inline]
+    // 断る・閉じる経路だけから呼ぶ（要求ごとに回る `poll` に展開させない。B-602 の見直しの A4）
+    #[cold]
+    #[inline(never)]
     pub fn defer_body_drain(&mut self) {
         self.drain_body_before_close = true;
     }

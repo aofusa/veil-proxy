@@ -1,6 +1,6 @@
 # B-600: HTTP/1.1 でプロキシのキャッシュにヒットした要求の本文を読まずに接続を続ける（後から届いた本文が次の要求になる）
 
-**状態: 修正済み（2026-12-09、fix/v0120-b600-h1-followups）**
+**状態: 修正済み（2026-12-09、fix/v0120-b600-h1-followups。試験は見直しで書き直した: fix/v0120-wave10-review-fixes）**
 
 （2026-12-09 に B-590〜B-593 の見直しで見つけた。コードの読みと自己完結型 E2E で確かめた）
 
@@ -68,7 +68,7 @@
 | WebSocket（上流に健全なサーバが無い 502・トンネル） | トンネルは上流へ渡す | 閉じる |
 | 本文を読まずに答えるバックエンド（Respond＝固定応答・CORS の preflight と拒否・JWT の拒否・fault の abort・組み立てられないルートの 502、File、MemoryFile、Redirect） | 応答の前に `drain_request_body` で読み切る | 読み切れば続ける。失敗は 400 で閉じる（B-593） |
 | ハンドラ（API ライブラリ） | 本文を読む（誤りは読み捨てて閉じる）。ストリーミングの早い応答は読み残して閉じる（→ [B-611](B-611-h1-handler-early-streaming-response-closes-with-unread-body.md)） | 読み切れば続ける |
-| Proxy: キャッシュの当たり（新しい・期限切れ・304・HEAD） | 読まない | **直した**: 本文が残っていれば閉じて読み捨てる。揃っていれば続ける |
+| Proxy: キャッシュの当たり（新しい・期限切れ・304。HEAD の応答は保存されないので HEAD は当たらない） | 読まない | **直した**: 本文が残っていれば閉じて読み捨てる。揃っていれば続ける |
 | Proxy: 上流に健全なサーバが無い・接続の失敗・応答の見出しの期限切れ（`write_gateway_error` の 502・504・stale-if-error） | 読まない・途中まで | 閉じる（この時点では読み捨てなかった。B-599 で、記録の後に読み捨てるようにした） |
 | Proxy: HTTP/2 の上流（`http2 = "on"`） | 本文が揃っている要求だけが通る | 上流の応答どおり |
 | Proxy: h2c の上流（gRPC 等） | 中継の前に読み切る（B-420）。上限超過・誤りは 413・400 | 誤りは閉じる（読み捨てる） |
@@ -97,6 +97,59 @@
 |---|---|
 | 修正の前（9af480df + 試験だけ） | **失敗**: 5 つの場合の全部で、当たりが `Connection: keep-alive` で返り、続けて本文の要求の応答（`smuggled-answer`。chunked は本文を要求行として読んだ 400）が返る |
 | 修正の後 | ok |
+
+### 確認（見直しの後。2026-12-09、fix/v0120-wave10-review-fixes）
+
+見直しの指摘: 上の試験は veil が閉じた後に本文を書いていた（300ms 待ってから書くので、veil は当たりを返して閉じ終えている）。
+当たりの枝の読み捨て（`defer_body_drain`）を通っておらず、外しても通った。ワーカーが 300ms 動かないと見出しと本文を一緒に読み、
+正しい keep-alive の応答を誤りと報告した。期限切れの当たり・`If-Modified-Since` の 304・本文の一部が見出しと一緒に届いた
+要求と、本文が揃った当たりが keep-alive のままであること（比較 1 つで済ませた主張）の確かめも無かった。
+
+書き直した試験は出来事で進める（時間で待たない）: 見出し（と本文の一部）を書き、当たりの応答を最後まで読んでから、本文の残りとして
+別の要求を書き、接続の終わりまで読む（読み捨ての無通信の上限 200ms の中で書く）。最終の応答が 1 つ（`X-Cache`・`Connection: close`）で、
+接続が終わり（EOF）で閉じ、上流へ行かないこと。場合:
+
+- 新しい当たり（平文・TLS）・`If-None-Match` の 304・`If-Modified-Since` の 304（上流は `Last-Modified` を付ける）・期限切れの当たり
+  （`max-age=1` の別のパスを温めて 2.1 秒待つ。`stale_while_revalidate = true`。`X-Cache: STALE`）・`Expect: 100-continue`・chunked・
+  本文の一部（10 バイト）が見出しと一緒に届いた要求。
+- HEAD の当たりは置けなかった: HEAD は GET と別のキーで、HEAD の応答（本文が無い）は保存されない（`CacheSaveContext::save_to_cache`
+  は本文が空なら保存しない。プロトコルを問わない）ので、HEAD の要求は当たらない。当たりの枝の HEAD の扱い（本文を書かない）は
+  届かないコード。
+- 本文が送られている最中の当たり（平文・TLS）: 見出しと 256 KiB の本文を 1 回で書く（veil が最初に読む分より後ろが、当たりを返す間
+  ソケットに残る）。当たりの枝の `defer_body_drain()` を外すと、未読のまま閉じて RST になり、ここが失敗する（下の表で確かめた）。
+- 対照: 本文を見出しと一緒に読み切った当たり（`Content-Length: 5` と `hello`）と、同じ書き込みで続けた次の要求に、keep-alive の当たりが
+  ちょうど 2 つ返り、送信側を閉じた後に 3 つ目が来ないこと。
+
+単体試験 `request_body_unread_sees_the_rest_of_the_body`（`src/proxy/h1.rs` の `body_predicate_tests`。unix に限らない）:
+`Content-Length` の読み切った・足りない、chunked の終端まで・足りない・トレーラ付き。
+
+### 試験の時間への依存（2026-12-13、fix/v0120-wave10-review-fixes の 2 回目の見直し）
+
+送られてくる本文の読み捨ては、無通信が 200ms 続くと終わる。`b600_…` のクライアントは当たりの応答を読んでから本文の残りを書くが、
+その間が 200ms 近く空くと（詰まった機械）、veil は読み捨てを終えて閉じた後に残りを受けたかもしれない。そのとき Linux は EOF を
+返して通り（読み捨てを試していない）、BSD・macOS は ECONNRESET を返して落ちる（veil は正しい）。応答を読んでから書き終えるまでを
+測り、150ms 以上なら閉じ方を判定せずに印字する（応答の数・密輸の無いことは見る）。
+
+確認の結果（最終の木、両バックエンドで 20 回ずつの印字を含む）は B-626 の票の「確認の結果（2 回目）」。
+
+### 確認の結果
+
+aofish の WSL、debug ビルド、2026-12-09。見直しの後の木（64bf1fa8 + 見直しの変更）。
+
+- `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（`--features full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・
+  `--no-default-features`）、`cargo check --no-default-features --features http2`、`cargo doc --no-deps --no-default-features
+  --features full,api`（`RUSTDOCFLAGS=-Dwarnings`）が通った。
+- 単体（`--lib`）は `full` で 1615・`full,epoll` で 1573、`integration_tests` は 63、`standalone_e2e` は `full`・`full,epoll` とも 162、
+  どれも通った。
+- 新しい・変えた試験（`standalone_e2e` の `b592 b593 b599 b600 b601 b602 b626 b628 b632`）を io_uring で 20 回・epoll で 10 回、どれも
+  通った。
+- 修正を外した木で、試験が落ちることを確かめた（見直しの後の木から、表の箇所だけを戻した。E2E は io_uring、`--test-threads 3`）:
+
+| 戻したもの | 落ちた試験と様子 |
+|---|---|
+| 当たりの枝の `defer_body_drain()`（ほかの票の修正と一緒に戻した） | `b600_…`: 期限切れの当たり・`If-None-Match` の 304・chunked・本文の一部が見出しと一緒に届いた要求・本文の送信中の当たりで、応答の後に `ECONNRESET`（未読のまま閉じた） |
+| 当たりの枝の `Connection: close` と `defer_body_drain()` | `b600_…`: 10 の場合すべて（新しい当たり〈平文・TLS〉・期限切れ・304 の 2 つ・`Expect: 100-continue`・chunked・本文の一部・送信中〈平文・TLS〉）で、本文の中の要求にも答えて最終の応答が 2 つ |
+| `request_body_unread` の `Content-Length` の比較（`>` を `>=`） | 単体 `request_body_unread_sees_the_rest_of_the_body` |
 
 ## リリース済みの版への影響
 

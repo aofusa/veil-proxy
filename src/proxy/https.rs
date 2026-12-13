@@ -97,6 +97,8 @@ pub(super) async fn proxy_https_pooled(
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // キャッシュの外れの要求の応答を取り込む（平文の上流と同じ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     // セキュリティ設定からタイムアウトを取得
     let connect_timeout = Duration::from_secs(security.backend_connect_timeout_secs);
@@ -200,6 +202,7 @@ pub(super) async fn proxy_https_pooled(
                 wasm_body.then_some((compression, client_encoding)),
                 &target.host,
                 client_wants_close,
+                pipelined,
             )
             .await
         } else {
@@ -218,6 +221,7 @@ pub(super) async fn proxy_https_pooled(
                 wasm_mods,
                 client_wants_close,
                 cache_ctx.as_deref_mut(),
+                pipelined,
             )
             .await
         };
@@ -278,6 +282,8 @@ pub(super) async fn proxy_https_request_with_compression(
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
     close: bool,
     cache_ctx: Option<&mut CacheSaveContext>,
+    // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
+    pipelined: &mut BytesMut,
 ) -> Relay {
     // HEAD の応答は本文を持たない（B-245）
     let is_head = request_is_head(&request);
@@ -303,6 +309,7 @@ pub(super) async fn proxy_https_request_with_compression(
             backend_stream,
             initial_body,
             max_chunked_body_size,
+            pipelined,
         )
         .await
         {
@@ -323,15 +330,14 @@ pub(super) async fn proxy_https_request_with_compression(
                 _ = futures::FutureExt::fuse(crate::runtime::time::sleep(body_timeout)) => {
                     true
                 }
-                transferred = futures::FutureExt::fuse(transfer_exact_bytes(client_stream, backend_stream, remaining)) => {
+                transferred = futures::FutureExt::fuse(transfer_exact_bytes(client_stream, backend_stream, remaining, pipelined)) => {
                     if transferred < remaining as u64 { return Relay::Unanswered(502); }
                     false
                 }
             };
             if timed_out {
-                let _ = client_stream
-                    .write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec())
-                    .await;
+                // B-632: 本文の途中で 408 を返して閉じる（書き込みの期限・読み捨ての印は `answer_body_timeout`）
+                super::transfer::answer_body_timeout(client_stream).await;
                 return Relay::Answered(408, 0, false, true);
             }
         }
