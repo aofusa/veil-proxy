@@ -79,8 +79,11 @@ whole process with `SIGSYS`, whichever thread made the call.
 > (`docker/assets/security/seccomp.json` / `seccomp-epoll.json`) include both. A custom seccomp profile must allow
 > both as well. Without `openat2`, static file path resolution takes the slower path (`openat(O_NOFOLLOW)` one
 > component at a time from the directory the route opened, in an offload thread, whenever `open_file_cache` does not
-> already hold the file) and veil logs a warning once. Without `faccessat2`, file lookups for static files fail with `EPERM`
-> and the requests get 404.
+> already hold the file) and veil logs a warning once. A symbolic link below a static route's directory (on that
+> slower path every link, with `openat2` only an absolute link or one that climbs above the directory) is resolved from
+> the directory descriptors with `newfstatat` and `readlinkat`, which the allowlist, both container profiles and the
+> systemd `@system-service` set include; a custom profile without them gets 404 for such links (`filter`) or stops the
+> process (`strict`). Without `faccessat2`, file lookups for static files fail with `EPERM` and the requests get 404.
 >
 > For `watch = true` on the static file caches ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)),
 > the allowlist and both container profiles also include `inotify_init1`, `inotify_add_watch` and
@@ -310,7 +313,10 @@ What a static route lets the veil process read (read-only) under these sandboxes
   on every request, also after a reload and after the name is switched to another file in the same directory, so
   the whole directory must be readable. Keep files that the veil process must not read out of the directory that
   holds a file served this way. A link that leaves the directory is never followed
-  ([Routing](routing.md#symbolic-links-in-path)).
+  ([Routing](routing.md#symbolic-links-in-path)). A file directly in the filesystem root (`path = "/robots.txt"`,
+  also through `/./` or a link to `/`, or a bare name while the working directory is `/`) is a configuration error
+  under these sandboxes, because the directory that holds it is the whole filesystem: move the file into a directory,
+  or use `mode = "memory"`. veil never lets these sandboxes read `/` for a single-file route.
 - `mode = "memory"`: only the file (it is read when the configuration is loaded).
 
 **Changed in 0.12.0:** on OpenBSD (and with Seatbelt on macOS) earlier versions allowed only the file of a

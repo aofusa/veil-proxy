@@ -264,6 +264,70 @@ pub(super) fn validate_sandbox_namespaces(security: &GlobalSecurityConfig) -> io
     Ok(())
 }
 
+/// 静的配信の読める範囲をパスで限るサンドボックスのうち、この OS で効くもの（設定のキーの名前）。OpenBSD の unveil・
+/// macOS の Seatbelt・FreeBSD の Capsicum（B-621 の 3 回目。R3-B）
+fn static_file_sandbox(security: &GlobalSecurityConfig) -> Option<&'static str> {
+    #[cfg(target_os = "openbsd")]
+    if security.enable_unveil {
+        return Some("enable_unveil = true");
+    }
+    #[cfg(target_os = "macos")]
+    if security.enable_sandbox_macos {
+        return Some("enable_sandbox_macos = true");
+    }
+    #[cfg(target_os = "freebsd")]
+    if security.enable_capsicum || security.capsicum_capability_mode {
+        return Some("Capsicum (enable_capsicum / capsicum_capability_mode)");
+    }
+    let _ = security;
+    None
+}
+
+/// 1 つのファイルを `sendfile` で配るルートのファイルが、ファイルシステムの根 `/` の直下にあるなら誤りの文言
+/// （`sandbox` はそのときのサンドボックスの名前）。そのルートはファイルのあるディレクトリを開くので、サンドボックスが
+/// 根全体を読めるようにすることになる（B-621 の 3 回目。R3-B）。ディレクトリのルート・`mode = "memory"` は対象外
+// 理由付き allow: 設定の読み込みだけで呼ぶ（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+pub(super) fn single_file_route_in_filesystem_root(
+    path: &str,
+    mode: &str,
+    sandbox: &str,
+) -> Option<String> {
+    let p = Path::new(path);
+    if mode == "memory" || std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    if !crate::cache::root::file_root_dir_is_filesystem_root(p) {
+        return None;
+    }
+    Some(format!(
+        "File route path '{}' is a file directly in the filesystem root '/'. With {} a single-file route makes the \
+         directory that holds the file readable, which here would be the whole filesystem. Move the file into a \
+         directory (for example /srv/www/) and set `path` to it there, or set mode = \"memory\"",
+        path, sandbox
+    ))
+}
+
+/// [`single_file_route_in_filesystem_root`] を全ルートに（サンドボックスの効くときだけ）
+fn validate_single_file_routes_under_sandbox(config: &Config) -> io::Result<()> {
+    let Some(sandbox) = static_file_sandbox(&config.security) else {
+        return Ok(());
+    };
+    // FreeBSD の capability mode の中（リロード）はパスを解決できない。根は登録しないので、そこへのルートはリロードの
+    // 検査（起動のときに登録したルートの下か）が断る
+    if tls_file_check_suppressed() {
+        return Ok(());
+    }
+    for route in config.route.iter().flatten() {
+        if let BackendConfig::File { path, mode, .. } = &route.action {
+            if let Some(msg) = single_file_route_in_filesystem_root(path, mode, sandbox) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_config(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_ip_list("[security] blocked_ips", &config.security.blocked_ips)?;
@@ -515,6 +579,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
             )?;
         }
     }
+    validate_single_file_routes_under_sandbox(config)?;
 
     // WASM設定のバリデーション
     #[cfg(feature = "wasm")]
@@ -1078,5 +1143,63 @@ mod b516_tests {
         let msg = e.to_string();
         assert!(msg.contains("'b516-not-registered'"), "{msg}");
         assert!(msg.contains("route[0]"), "{msg}");
+    }
+}
+
+/// B-621 の 3 回目（R3-B。見直しの single-file-containment-2）: unveil・Seatbelt・Capsicum のあるとき、ファイルシステムの
+/// 根 `/` の直下のファイルを `sendfile` で配る 1 つのファイルのルートは設定の誤り（そのルートはファイルのあるディレクトリを
+/// 読めるようにする。根なら全体）。`/./x`・`/` へのリンクの下の名前も同じ（親を解決して比べる）。ディレクトリのルート・
+/// `mode = "memory"`・根でないディレクトリのファイルは対象外。サンドボックスの無いときは何も変わらない（どの OS でも、
+/// 効かない OS のキーは見ない）
+#[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods)] // 理由: 試験のフィクスチャ
+mod r3b_single_file_root_tests {
+    use super::*;
+
+    #[test]
+    fn single_file_route_directly_in_the_filesystem_root_is_an_error_under_a_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("rootlink");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let via_link = link.join("veil-no-such-file.txt");
+        for path in [
+            "/veil-no-such-file.txt",
+            "/./veil-no-such-file.txt",
+            via_link.to_str().unwrap(),
+        ] {
+            let msg =
+                single_file_route_in_filesystem_root(path, "sendfile", "enable_unveil = true")
+                    .unwrap_or_else(|| panic!("{path}: want a configuration error"));
+            assert!(
+                msg.contains("filesystem root") && msg.contains("mode = \"memory\""),
+                "{msg}"
+            );
+            assert!(single_file_route_in_filesystem_root(path, "", "x").is_some());
+            assert!(single_file_route_in_filesystem_root(path, "memory", "x").is_none());
+        }
+        // 根でないディレクトリのファイル・ディレクトリのルート
+        let file = tmp.path().join("robots.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(
+            single_file_route_in_filesystem_root(file.to_str().unwrap(), "sendfile", "x").is_none()
+        );
+        assert!(single_file_route_in_filesystem_root("/", "sendfile", "x").is_none());
+        // サンドボックスの無いとき（既定の [security]）は全ルートを見ない
+        let config: Config = toml::from_str(
+            r#"
+            [server]
+            listen_cleartext = "127.0.0.1:18080"
+            enable_secure_redirect = false
+            [[route]]
+            [route.conditions]
+            path = "/robots.txt"
+            [route.action]
+            type = "File"
+            path = "/veil-no-such-file.txt"
+            "#,
+        )
+        .unwrap();
+        assert!(static_file_sandbox(&config.security).is_none());
+        assert!(validate_single_file_routes_under_sandbox(&config).is_ok());
     }
 }

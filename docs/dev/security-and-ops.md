@@ -8,6 +8,16 @@
 
 - seccomp の `ALLOWED_SYSCALLS` に syscall を足すときは番号を `libc::SYS_*` で確かめ、
   `test_allowed_syscalls_match_libc_numbers` にも足す（コメントと番号のずれで x86_64 の prctl が拒否されていた。B-103）。
+- seccomp の許可リストを変える変更は、チケットに「なぜ新しい能力を足さないか（足すなら何を足すか）」を書き、写しの全部を
+  同じ変更で揃える: `src/security.rs` の 4 つの表（x86_64・aarch64 × io_uring・epoll）、`docker/assets/security/seccomp*.json`、
+  `SYSTEMD_SYSCALL_FILTER` と `contrib/systemd/veil.service` の `SystemCallFilter`、`docs/guide/security.md`（英日）の
+  syscall とその条件を書いた段落。どれが前から許していて、どれを変えたかもチケットに書く（B-621 の 3 回目: x86_64 の表だけ
+  `readlinkat` が無く、aarch64 の表・コンテナのプロファイル・systemd の集合は前から許していた。`strict` ではプロセスごと落ちる）。
+- 静的配信のルートの下のリンクは fd から解決する（`cache::resolve::resolve_beneath`: ディレクトリの fd に対する `openat`・
+  `fstatat`・`readlinkat` だけ。絶対の先はルートの正規化したパスを字句のまま外すだけで引かない）。要求の経路に、パスで解決する
+  呼び出し（`canonicalize`・`realpath`・絶対パスの `open`）を戻さない。設定の読み込みの確かめも同じ関数で行い、要求と結論を
+  揃える（B-621 の 3 回目: パスで `canonicalize` した手掛かりの経路は、名前ごと差し替えたディレクトリのリンクを読んで、
+  古いディレクトリの別のファイルを配った。capability mode の中では使えず、絶対リンクの名前が 404 になった）。
 - Landlock は、掛けたスレッドと、その後にそのスレッドが作るスレッドにしか掛からない（seccomp は TSYNC で全スレッド）。外からの
   入力を読むスレッド（ACME の HTTP-01 の応答）は、サンドボックスの後に起動のスレッドが作る。先に作るスレッドのうちファイルを
   使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の FS のプール（誰が先に作るか決まらない）は、
