@@ -80,6 +80,10 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - **Windows / macOS / BSD は Linux のテストを全て通過する不具合を持ち得る。** クロスビルド
   （`packaging/scripts/build-cross.sh --target windows|macos`）に加え、可能なら実機・VM で `cargo test` と E2E を回す
   （BSD・Linux aarch64 は `tools/qemu/`。B-69/B-73/B-81/B-88）。
+- **試験のコードの OS で分けた型・項目は、ほかの OS の clippy（`-D warnings`）で落ちる。** Windows の clippy（`full-windows`、
+  `--all-targets`）は nightly でしか回らない。`#[cfg(unix)]` でだけ `Drop` を持つ型を明示の `drop(..)` に渡さない（Windows では
+  `drop_non_drop`。スコープの終わりまで持つ。B-626 の見直し 3 の `RefusingPort`）。`#[cfg(unix)]` の試験からだけ呼ぶ補助
+  （関数・定数・型・`impl`）とその `use` は、同じ `#[cfg(unix)]` を付ける（付けないと Windows で `dead_code`・`unused_imports`）。
 - `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、
@@ -119,4 +123,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   使ったバイナリの組（62d02764 → a5ec8fde）では本当にあった（1 要求ずつ流しても +1.04%）が、その差の大半は土台（62d02764 は後で
   取り下げた静的配信の修正を含む）から来ていた。49f2eb99 を土台にすると、同じ 4 つの修正は要求あたり約 +39 命令（epoll の
   `h1_proxy_3b`。B-602）。
+- 要求あたり数十命令の差は、リリース（`[profile.release]`。codegen-units は cargo 既定）ではコードの分け方・レジスタの割り当てで
+  動き得る。B-602 では、測る経路を変えていない 2 つの木（違いは閉じる経路だけ）の、修正の前との差がリリースで 20〜30 動いた
+  （epoll の `h1_proxy_3b` +42 → +20、io_uring +18 → -1）が、`--profile dist`（fat LTO・codegen-units 1）では 0〜9 だった
+  （+27 → +26、+24 → +22）。数十命令の差は dist のバイナリで判断し（dist の A/A も取る。シンボルは
+  `CARGO_PROFILE_DIST_STRIP=none` で残す）、リリースの数を横に並べて報告する。
 - `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。

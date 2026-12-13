@@ -79,8 +79,19 @@ impl CloseDrain {
         })
     }
 
-    /// 送られてくるデータを読み捨ててから閉じる（`self` を落とすと接続が閉じる）
+    /// 送信側を閉じてから、送られてくるデータを読み捨てて閉じる（`self` を落とすと接続が閉じる）。
+    ///
+    /// B-626 の見直し 3: 先に送信側を閉じる（溜めた応答を送り、切れた応答でなければ close_notify、`shutdown(SHUT_WR)`。
+    /// nginx の lingering close と同じ）。クライアントは応答の終わり（接続の終わりで区切る応答・切れた応答）をすぐ知り、
+    /// たいてい自分も閉じるので、読み捨ては EOF ですぐ終わる。以前は読み捨ての無通信の上限（200ms。送り続けられると
+    /// 全体の上限 2 秒）まで FIN・close_notify を送らず、その分だけ応答の終わりが遅れた。閉じた後の `Drop` は close_notify を
+    /// もう送らない。送信側を閉じるのは `shutdown(2)` を 1 回（待たない。io_uring のオペコードは足さない）
     pub(super) async fn run(mut self) {
+        let _ = timeout(
+            WRITE_TIMEOUT,
+            crate::runtime::io::AsyncWriteRent::shutdown(&mut self.stream),
+        )
+        .await;
         lingering_drain_before_close(&mut self.stream).await;
     }
 }
@@ -1672,8 +1683,18 @@ pub(super) async fn handle_requests(
                             // 読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）。後ろに次の要求
                             // （パイプライン）が届いているときも（その本文がまだ送られてくる。本文の無い要求への 502・
                             // 区切りの無い上流の応答の後に閉じる場合など。Proxy-Wasm のローカル応答の閉じる経路と同じ。
-                            // B-626 の見直し）。閉じる経路だけ（短絡しない `|` で印も取る）
-                            if tls_stream.take_body_drain() | !pipelined.is_empty() {
+                            // B-626 の見直し）。veil から閉じるとき（クライアントは閉じると言っていない: 502・504・408・
+                            // 接続の終わりで区切る応答・切れた応答・キープアライブの上限）は、印も後ろの要求も無くても
+                            // （B-626 の見直し 3）: 読んだ分だけで決めると、上流を待つ間にクライアントが書いた次の要求
+                            // （まだ読んでいない）が受信の列に残り、閉じると RST で応答が消えた。費用は veil から閉じる
+                            // 接続ごとに `shutdown(2)` 1 回と読み取り（クライアントの EOF まで。無通信 200ms・全体 2 秒が
+                            // 上限）で、その間 fd を持つ。クライアントが閉じると言った要求（`Connection: close`・
+                            // keep-alive の無い HTTP/1.0）は、印か後ろの要求があるときだけ。閉じる経路だけ（短絡しない
+                            // `|` で印も取る）
+                            if tls_stream.take_body_drain()
+                                | !pipelined.is_empty()
+                                | !client_wants_close
+                            {
                                 return CloseDrain::later(tls_stream, connection_metric);
                             }
                             return None;
@@ -1784,6 +1805,26 @@ mod shed_tests {
         ));
         assert!(seen);
         assert_eq!(&accumulated[..], b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+
+    /// B-626 の見直し 3: 本文の後ろの余分な CRLF（RFC 9112 §2.2）だけを戻した接続は、パイプラインで送ってくる接続として
+    /// 数えない（数えると集約〈F-303〉で二度と動かさない）。CR・LF の後ろに次の要求が続けば数える
+    #[test]
+    fn stray_crlf_after_a_body_is_not_pipelining() {
+        for stray in [&b"\r\n"[..], b"\n", b"\r\n\r\n"] {
+            let mut accumulated = bytes::BytesMut::new();
+            let mut seen = false;
+            hand_back_pipelined(&mut accumulated, stray, &mut seen);
+            assert!(!seen, "{stray:?}");
+            assert!(may_shed(0, false, false, seen, b""), "{stray:?}");
+        }
+        let mut accumulated = bytes::BytesMut::new();
+        let mut seen = false;
+        hand_back_pipelined(&mut accumulated, b"\r\nGET / HTTP/1.1\r\n", &mut seen);
+        assert!(seen);
+        // 一度数えた接続は、後で CRLF だけを戻しても数えたまま
+        hand_back_pipelined(&mut accumulated, b"\r\n", &mut seen);
+        assert!(seen);
     }
 }
 
@@ -2391,7 +2432,9 @@ fn head_end_seen(buf: &[u8]) -> bool {
 
 /// 本文を読む・中継する経路が本文の終わりより後ろまで読んだ分（次の要求）を蓄積へ戻す（B-129・B-186・B-626）。戻した
 /// 接続はパイプラインで送ってくる接続として数える（B-500: 集約〈F-303〉で閉じない。B-626 の見直し: 以前は本文のある
-/// 要求の後ろに届いた次の要求を数えず、パイプラインの途中で閉じ得た）。次の要求の見出しが丸ごと届いていれば `true`
+/// 要求の後ろに届いた次の要求を数えず、パイプラインの途中で閉じ得た）。数えるのは CR・LF 以外のバイトを戻したときだけ
+/// （B-626 の見直し 3: 本文の後ろに余分な CRLF を送るクライアント〈RFC 9112 §2.2 で受け入れる〉は要求をパイプラインで
+/// 送っていない。数えると、その接続を集約で二度と動かさなかった）。次の要求の見出しが丸ごと届いていれば `true`
 /// （読まずに解析する）。パイプラインの要求ごとに通るが、要求の処理のループの `poll` に展開させない（3 か所。B-602 の
 /// 見直しの A4: まれな枝のコードが受け付けた要求の命令数を増やした）
 #[inline(never)]
@@ -2401,7 +2444,8 @@ fn hand_back_pipelined(
     pipelining_seen: &mut bool,
 ) -> bool {
     accumulated.extend_from_slice(pipelined);
-    *pipelining_seen = true;
+    // 次の要求なら最初のバイトで決まる（要求行は CR・LF で始まらない）
+    *pipelining_seen |= pipelined.iter().any(|&b| b != b'\r' && b != b'\n');
     has_request_head(accumulated)
 }
 

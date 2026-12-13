@@ -1545,11 +1545,14 @@ impl crate::runtime::io::AsyncWriteRent for KtlsServerStream {
         Ok(())
     }
 
-    /// close_notify を送ってから送信側を閉じる（B-401。HTTP/2 の GOAWAY の後。読み捨ては続けられる）。
+    /// close_notify を送ってから送信側を閉じる（B-401。HTTP/2 の GOAWAY の後・HTTP/1.1 の閉じる前の読み捨ての前。
+    /// 読み捨ては続けられる）。応答の本文が途中で切れた接続には close_notify を送らない（`Drop` と同じ判断。F-284。
+    /// B-626 の見直し 3: HTTP/1.1 の読み捨ての前に送信側を閉じるようにした）。送った後の `Drop` はもう送らない
+    /// （rustls は送った印を持ち、kTLS は `sent_close_notify`）
     async fn shutdown(&mut self) -> io::Result<()> {
         // F-322: 溜めた応答を先に送る
         Box::pin(self.flush_held()).await?;
-        if self.mode == TlsMode::Plain {
+        if self.mode == TlsMode::Plain || self.truncated.get() {
             return self.inner.shutdown(std::net::Shutdown::Write);
         }
         if let Some(conn) = self.conn.as_mut() {

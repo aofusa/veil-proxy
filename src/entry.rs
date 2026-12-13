@@ -1730,6 +1730,13 @@ pub fn run_server(opts: ServerOptions) -> bool {
         crate::server::unlink_unix_socket(path);
     }
 
+    // B-628 の見直し 2: 投げたまま待たない後片付け（退避したファイルの削除。FS のプール）が終わるのを待つ（最長 2 秒）。
+    // 待たずに抜けるとプロセスが終わり、列に残った削除が走らずにファイルが残る（全ワーカーが抜けた後なので、もう
+    // 足されない。要求ごとには何も足さない）
+    if !crate::runtime::offload::wait_detached(std::time::Duration::from_secs(2)) {
+        warn!("Shutdown did not wait for all pending file cleanups; some spill files may remain");
+    }
+
     // B-341: アクセスログの溜まった行を書き切ってから終わる（全ワーカーが抜けた後なので、もう行は足されない）
     #[cfg(feature = "access-log")]
     crate::access_log::shutdown_access_log_writer();

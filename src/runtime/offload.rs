@@ -356,14 +356,57 @@ pub(crate) fn offload_call_count() -> u64 {
 
 /// ブロッキングなクロージャ `f` を FS のプールで実行し、完了を待たない（結果を受け取らない）。`Drop` の中のように
 /// await できないところから、後片付け（退避したファイルの削除など）を投げる。ドライバの有無にかかわらず、呼んだ
-/// スレッドでは実行しない（イベントループを塞がない）。`f` の panic はプールのスレッドで捕まえる（B-226 と同じ）
+/// スレッドでは実行しない（イベントループを塞がない）。`f` の panic はプールのスレッドで捕まえる（B-226 と同じ）。
+/// 停止の最後に [`wait_detached`] で、まだ終わっていない分を待つ
 pub fn offload_detached<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
 {
+    let job = DetachedJob::start();
     POOL.submit(Box::new(move || {
+        let _job = job;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     }));
+}
+
+// B-628 の見直し 2: [`offload_detached`] で投げて、まだ終わっていない仕事の数（キューにある分と実行中の分）。停止の
+// 最後に [`wait_detached`] で 0 になるのを待つ。投げるのは退避したファイルの削除など、まれな後片付けだけ（要求ごとには
+// 通らない）。数え方はハンドラ用プールの [`HANDLER_JOBS`]（B-467）と同じ
+static DETACHED_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 仕事が終わった（実行した閉包を捨てた）ら [`DETACHED_JOBS`] を減らす印。閉包へ移して持たせる（大きさ 0）
+struct DetachedJob;
+
+impl DetachedJob {
+    fn start() -> DetachedJob {
+        DETACHED_JOBS.fetch_add(1, Ordering::Relaxed);
+        DetachedJob
+    }
+}
+
+impl Drop for DetachedJob {
+    fn drop(&mut self) {
+        DETACHED_JOBS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// [`offload_detached`] で投げた仕事（キューにある分と実行中の分）が全部終わるのを、`timeout` まで待つ。残ったまま
+/// 期限が来たら `false`。
+///
+/// B-628 の見直し 2: 停止の最後（ワーカーを join した後）に呼ぶ。待たずに抜けるとプロセスが終わり、FS のプールの列に
+/// 残った後片付け（退避したファイルの削除）が走らずに残る（起動時に退避先を掃除はしない）。FS のプールは名前解決も
+/// 受け持つので、止まった名前解決の後ろで待つことがある。上限を付けて、停止を止めない
+// 理由付き allow: サーバが止まった後に `run_server` のスレッドで待つ（データプレーンの外。ワーカーは join 済み）
+#[allow(clippy::disallowed_methods)]
+pub fn wait_detached(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while DETACHED_JOBS.load(Ordering::Acquire) != 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    true
 }
 
 /// ブロッキングなクロージャ `f` を専用スレッドで実行し、結果を非同期に受け取る。
@@ -1020,6 +1063,34 @@ mod b467_tests {
         // panic した仕事も終わりとして数える
         super::spawn_handler(|| panic!("handler job panicked on purpose"));
         assert!(super::wait_handler_jobs(Duration::from_secs(60)));
+    }
+}
+
+#[cfg(test)]
+mod b628_tests {
+    // 理由付き allow: 試験のプールの仕事で時間を掛ける
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn wait_detached_waits_for_queued_and_running_jobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        super::offload_detached(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            d.store(true, Ordering::Release);
+        });
+        // 期限が来たら、残っていても戻る（停止を止めない）
+        assert!(!super::wait_detached(Duration::from_millis(20)));
+        assert!(super::wait_detached(Duration::from_secs(60)));
+        assert!(
+            done.load(Ordering::Acquire),
+            "returned before the job finished"
+        );
+        // panic した仕事も終わりとして数える
+        super::offload_detached(|| panic!("detached job panicked on purpose"));
+        assert!(super::wait_detached(Duration::from_secs(60)));
     }
 }
 

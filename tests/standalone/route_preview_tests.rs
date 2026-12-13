@@ -2944,7 +2944,8 @@ body = "ok"
         }
     }
     let busy = t0.elapsed();
-    // A は読み捨ての上限（全体 2 秒）の後に閉じられる（EOF か RST。読み取りの期限切れは閉じられていない）
+    // A は読み捨ての前に送信側を閉じられ（B-626 の見直し 3。EOF は読み捨ての始めに届く）、読み捨ての上限（全体 2 秒）の
+    // 後に閉じられる。ここで見るのは A が受けた最初の終わり（EOF か RST。読み取りの期限切れは閉じられていない）
     let closed = loop {
         match a.sock.read(&mut tmp) {
             Ok(0) => break true,
@@ -2961,7 +2962,7 @@ body = "ok"
     // 送り手が書き終えたか（veil が読み切った）、書けなくなったか（読み捨ての上限で閉じられた）
     let wrote_all = sender.join().unwrap();
     eprintln!(
-        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {}), A closed after {closed_after:?}",
+        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {}), A saw the end after {closed_after:?}",
         if wrote_all { "wrote everything" } else { "stopped on a closed connection" }
     );
     assert!(
@@ -2978,7 +2979,7 @@ body = "ok"
     // 緩い上限: 読み捨ての上限は 2 秒
     assert!(
         closed && closed_after < Duration::from_secs(10),
-        "A was not closed by the drain bound: {closed_after:?}"
+        "A did not see the end of the connection within the drain bound: {closed_after:?}"
     );
 }
 
@@ -3077,7 +3078,9 @@ fn b599_h1_closing_answers_are_delivered_while_the_rest_is_sent() {
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     // 接続を受けない上流（502）。bind だけして listen しないソケットでポートを持っておく（番号を空けておくだけだと、
-    // 同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）
+    // 同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。試験の終わり（この関数のスコープの終わり）まで
+    // 持ち続ける。明示の `drop` は書かない（`RefusingPort` が `Drop` を持つのは unix だけで、Windows の clippy の
+    // `drop_non_drop` に当たる。B-626 の見直し 3）
     let dead = RefusingPort::reserve();
     let config = format!(
         r#"{listeners}
@@ -3179,7 +3182,6 @@ url = "https://127.0.0.1:{dead}"
         );
     }
     assert_eq!(requests_with_status(&metrics, 400), 0, "{metrics}");
-    drop(dead);
 }
 
 /// B-599: 平文のリスナーの `enable_secure_redirect = true` が返す 301 は、本文・4 KiB を超えた見出しの残り・次の要求が
@@ -3813,6 +3815,404 @@ url = "http://127.0.0.1:{up}"
         "{}",
         veil.log()
     );
+}
+
+/// B-626 の見直し 3 の試験の上流（HTTP/1.1。要求の行のパスで振る舞いを選ぶ。veil のルート `/r/*` は接頭辞を外して送る）。
+/// `/cd/*` は長さも chunked も無い応答（閉じるまでが本文）を返して閉じ、`/tr/*` は `Content-Length: 100` の本文を 10 バイトで
+/// 切って閉じる。`/gw/*` はパスを `heads` へ送り、試験がそのパスを `released` に入れるまで黙ってから、応答せずに閉じる
+/// （veil は 502）
+#[cfg(unix)]
+fn b626r3_spawn_upstream(
+    heads: std::sync::mpsc::Sender<String>,
+    released: Arc<Mutex<Vec<String>>>,
+) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(heads));
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let heads = heads.clone();
+            let released = released.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                if path.starts_with("/cd/") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-delimited body",
+                    );
+                } else if path.starts_with("/tr/") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\n0123456789",
+                    );
+                } else if path.starts_with("/gw/") {
+                    let _ = heads.lock().unwrap().send(path.clone());
+                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                    while !released.lock().unwrap().contains(&path)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // ここで閉じる（`/cd` は本文の終わり、`/tr` は本文の途中、`/gw` は応答せずに）
+            });
+        }
+    });
+    port
+}
+
+/// 受け取った生のバイト列（TLS ならレコード）を記録する接続（B-626 の見直し 3: 送信側を閉じた後に close_notify を
+/// もう一度送らないことを、受け取ったアラートのレコードの数で見る）
+#[cfg(unix)]
+struct B626Recorder {
+    sock: std::net::TcpStream,
+    got: Arc<Mutex<Vec<u8>>>,
+}
+
+#[cfg(unix)]
+impl std::io::Read for B626Recorder {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.sock.read(buf)?;
+        self.got.lock().unwrap().extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for B626Recorder {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// 平文か TLS 1.2（ALPN `http/1.1`。TLS 1.2 はアラートのレコードの種類が暗号化されずに見える）の接続（読み書きの期限
+/// 5 秒）と、受け取った生のバイト列と、TCP の終わりを読むための同じソケット（[`b626r3_tcp_end`]）
+#[cfg(unix)]
+fn b626r3_connect(
+    port: u16,
+    tls: bool,
+) -> (
+    Box<dyn B592Stream>,
+    Arc<Mutex<Vec<u8>>>,
+    std::net::TcpStream,
+) {
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let tcp = sock.try_clone().unwrap();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let rec = B626Recorder {
+        sock,
+        got: got.clone(),
+    };
+    if !tls {
+        return (Box::new(rec), got, tcp);
+    }
+    let _ = veil::tls_provider::provider::default_provider().install_default();
+    let mut c = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(c), name).unwrap();
+    (Box::new(rustls::StreamOwned::new(conn, rec)), got, tcp)
+}
+
+/// 応答の終わり（平文は EOF、TLS は close_notify か、切れた応答の close_notify の無い EOF）の後に TCP の終わりを読む。
+/// それ以上何も届かずに FIN（EOF）で終わること（B-626 の見直し 3: RST〈受信の列に読んでいない要求を残して閉じた〉と、
+/// 送信側を閉じた後に届いたバイト〈`Drop` が送る 2 つ目の close_notify など〉は誤り。TLS のクライアントは close_notify で
+/// 読むのをやめるので、その後の RST は TLS の層からは見えない）
+#[cfg(unix)]
+fn b626r3_tcp_end(tcp: &mut std::net::TcpStream) -> Result<(), String> {
+    let mut tmp = [0u8; 4096];
+    let mut extra = 0;
+    loop {
+        match tcp.read(&mut tmp) {
+            Ok(0) if extra == 0 => return Ok(()),
+            Ok(0) => {
+                return Err(format!(
+                    "{extra} more bytes arrived after the end of the answer"
+                ))
+            }
+            Ok(n) => extra += n,
+            Err(e) => return Err(format!("the TCP connection did not end with FIN: {e}")),
+        }
+    }
+}
+
+/// TLS のレコード（見出し 5 バイト: 種類・版・長さ）のうち、アラート（種類 21）の数
+#[cfg(unix)]
+fn b626r3_alert_records(raw: &[u8]) -> usize {
+    let (mut n, mut at) = (0, 0);
+    while at + 5 <= raw.len() {
+        if raw[at] == 21 {
+            n += 1;
+        }
+        at += 5 + usize::from(u16::from_be_bytes([raw[at + 3], raw[at + 4]]));
+    }
+    n
+}
+
+/// kTLS で送受信を始めた接続の数（`/proc/net/tls_stat` の `TlsTxSw`・`TlsRxSw`・`TlsTxDevice`・`TlsRxDevice` の和）。
+/// カーネルに kTLS が無ければ `None`
+#[cfg(unix)]
+fn b626r3_ktls_count() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/net/tls_stat").ok()?;
+    Some(
+        s.lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                let k = it.next()?;
+                let v: u64 = it.next()?.parse().ok()?;
+                matches!(k, "TlsTxSw" | "TlsRxSw" | "TlsTxDevice" | "TlsRxDevice").then_some(v)
+            })
+            .sum(),
+    )
+}
+
+/// B-626 の見直し 3 の試験の veil（`/r/*` を `up` へ中継する）。`ktls` は TLS の待ち受けで kTLS を使う
+#[cfg(unix)]
+fn b626r3_spawn_veil(
+    dir: &Path,
+    cert: &Path,
+    key: &Path,
+    up: u16,
+    ktls: bool,
+) -> (VeilProcess, Ports) {
+    let ports = Ports::alloc();
+    let mut listeners = listeners_toml(ports, cert, key);
+    if ktls {
+        listeners = listeners.replace("ktls_enabled = false", "ktls_enabled = true");
+    }
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+"#
+    );
+    (spawn_config(dir, ports, &config), ports)
+}
+
+/// B-626 の見直し 3 の試験のクライアント（名前・TLS か・kTLS を使う veil か。kTLS を使う veil へは TLS だけ）
+#[cfg(unix)]
+const B626R3_CLIENTS: [(&str, bool, bool); 3] = [
+    ("plain client", false, false),
+    ("TLS client, rustls", true, false),
+    ("TLS client, kTLS", true, true),
+];
+
+/// 接続の終わりで区切る応答（上流の応答に長さも chunked も無い）と、上流が途中で切った応答は、後ろに次の要求（パイプライン）が
+/// 届いていても、応答の終わり（FIN・close_notify）がすぐ届く（B-626 の見直し 3: 2 回目の見直しで、後ろに次の要求があると
+/// 閉じる前に読み捨てるようにしたが、送信側を閉じずに読んだので、クライアントは応答の終わりを知れず何も送らず、読み捨ての
+/// 無通信の上限〈200ms〉まで応答の終わりが遅れた。今は送信側を先に閉じてから読み捨てる）。
+///
+/// 同じ応答を、次の要求を続けない接続（対照）と続ける接続で 3 回ずつ受け、要求を書いてから接続の終わりまでの時間の最小を
+/// 比べる（時間の絶対値でなく対照との差で見る。差が [`B626R3_SLACK`] を超えたら落とす。修正の無い木では 200ms 以上）。
+/// TLS は 1.2 で、受け取ったアラートのレコードを数える: 区切りの無い応答は close_notify がちょうど 1 つ（送信側を閉じた後の
+/// `Drop` が 2 つ目を送らない）、切れた応答は 0（close_notify の無い EOF で、クライアントは不完全と分かる）。平文・rustls・
+/// kTLS（カーネルに kTLS があれば。`/proc/net/tls_stat` の数が増えたことも見る）
+#[cfg(unix)]
+#[test]
+fn b626_h1_closing_answer_ends_promptly_with_a_pipelined_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let up = b626r3_spawn_upstream(tx, Arc::new(Mutex::new(Vec::new())));
+    let ktls_before = b626r3_ktls_count();
+    let mut failures = Vec::new();
+    let mut notes = Vec::new();
+    // 平文と rustls の veil で落ちても kTLS の veil も回す（どの経路で落ちたかを全部見る）
+    for ktls in [false, true] {
+        let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, ktls);
+        let failed_before = failures.len();
+        for (who, tls, _) in B626R3_CLIENTS.iter().filter(|c| c.2 == ktls) {
+            let port = if *tls { ports.tls } else { ports.clear };
+            for (kind, path, body, alerts) in [
+                ("close-delimited", "cd", "close-delimited body", 1usize),
+                ("truncated", "tr", "0123456789", 0),
+            ] {
+                let one = format!("GET /r/{path}/a HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                let two = format!("{one}GET /r/{path}/b HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                let mut best = [Duration::MAX; 2];
+                for round in 0..3 {
+                    for (i, req) in [&one, &two].into_iter().enumerate() {
+                        let what = format!(
+                            "{who}, {kind} answer {} (round {round})",
+                            ["alone", "with a pipelined request"][i]
+                        );
+                        let (mut s, got, mut tcp) = b626r3_connect(port, *tls);
+                        // TLS のハンドシェイクは最初の書き込みで済む。測るのは書き終えてから接続の終わりまで
+                        if let Err(e) = s.write_all(req.as_bytes()).and_then(|()| s.flush()) {
+                            failures.push(format!("{what}: write failed: {e}"));
+                            continue;
+                        }
+                        let started = std::time::Instant::now();
+                        let mut raw = Vec::new();
+                        let end = b600_read_to_eof(&mut *s, &mut raw);
+                        best[i] = best[i].min(started.elapsed());
+                        if let Err(e) = b626r3_tcp_end(&mut tcp) {
+                            failures.push(format!("{what}: {e}"));
+                        }
+                        drop(s);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if b599_statuses(&raw) != [200] || !text.ends_with(body) {
+                            failures.push(format!("{what}: unexpected answer {text:?} ({end:?})"));
+                        }
+                        let n_alerts = b626r3_alert_records(&got.lock().unwrap());
+                        match (*tls, alerts) {
+                            (false, _) if end.is_err() => {
+                                failures.push(format!("{what}: not closed cleanly: {end:?}"))
+                            }
+                            (true, 1) if end.is_err() || n_alerts != 1 => failures.push(format!(
+                                "{what}: expected one close_notify and a clean end, got {n_alerts} alert records ({end:?})"
+                            )),
+                            // close_notify の無い EOF（RST ではない）
+                            (true, 0)
+                                if !end.as_ref().is_err_and(|e| e.contains("close_notify"))
+                                    || n_alerts != 0 =>
+                            {
+                                failures.push(format!(
+                                "{what}: a truncated answer must end without close_notify, got {n_alerts} alert records ({end:?})"
+                            ))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let [alone, pipelined] = best;
+                notes.push(format!(
+                    "{who}, {kind}: ended {alone:?} after the request alone, {pipelined:?} with a pipelined request"
+                ));
+                if pipelined > alone.saturating_add(B626R3_SLACK) {
+                    failures.push(format!(
+                        "{who}, {kind}: with a pipelined request the end came {pipelined:?} after the request, alone {alone:?} (the end waited for the drain)"
+                    ));
+                }
+            }
+        }
+        if failures.len() > failed_before {
+            failures.push(veil.log());
+        }
+    }
+    let ktls_after = b626r3_ktls_count();
+    notes.push(format!(
+        "kTLS connections counted by the kernel: {ktls_before:?} before, {ktls_after:?} after"
+    ));
+    if let (Some(b), Some(a)) = (ktls_before, ktls_after) {
+        if a <= b {
+            failures.push("the kTLS listener did not use kTLS".to_string());
+        }
+    }
+    eprintln!("{}", notes.join("\n"));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// [`b626_h1_closing_answer_ends_promptly_with_a_pipelined_request`] で、次の要求を続けた接続の応答の終わりが、続けない
+/// 接続より遅れてよい上限（修正の無い木では、読み捨ての無通信の上限〈200ms〉だけ遅れる。詰まった機械の揺れの分だけ下げる）
+#[cfg(unix)]
+const B626R3_SLACK: Duration = Duration::from_millis(150);
+
+/// [`b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting`] の 1 つの場合。本文の無い GET を書き、上流が
+/// その見出しを受けた（veil は上流を待ち、クライアントを読まない）のを見てから、次の要求（`Content-Length: 1048576` の POST の
+/// 見出しと本文の 64 KiB）を書き、上流に応答せずに閉じさせる。502 が最後まで届き、接続が終わり（EOF）で閉じること
+#[cfg(unix)]
+fn b626r3_gateway_error_case(
+    port: u16,
+    tls: bool,
+    id: &str,
+    heads: &std::sync::mpsc::Receiver<String>,
+    released: &Mutex<Vec<String>>,
+) -> Result<(), String> {
+    let (mut s, _, mut tcp) = b626r3_connect(port, tls);
+    s.write_all(format!("GET /r/gw/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .and_then(|()| s.flush())
+        .map_err(|e| format!("write failed: {e}"))?;
+    // 上流が見出しを受けた（F-177 の再送の見出しなど、ほかの場合の残りは飛ばす）
+    let want = format!("/gw/{id}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match heads.recv_timeout(left) {
+            Ok(p) if p == want => break,
+            Ok(_) => continue,
+            Err(e) => return Err(format!("the upstream did not receive the request: {e}")),
+        }
+    }
+    let mut next = format!(
+        "POST /r/gw/{id}-next HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+    )
+    .into_bytes();
+    next.resize(next.len() + 65536, b'n');
+    s.write_all(&next)
+        .and_then(|()| s.flush())
+        .map_err(|e| format!("writing the next request failed: {e}"))?;
+    // 次の要求が veil の受信の列に届くのを待ってから、上流に応答せずに閉じさせる
+    std::thread::sleep(Duration::from_millis(100));
+    released.lock().unwrap().push(want);
+    let mut raw = Vec::new();
+    let end = b600_read_to_eof(&mut *s, &mut raw);
+    let statuses = b599_statuses(&raw);
+    if statuses != [502] || end.is_err() {
+        return Err(format!(
+            "expected the complete 502 and a clean end, got {statuses:?} ({end:?}): {:?}",
+            String::from_utf8_lossy(&raw)
+        ));
+    }
+    // TLS は close_notify で読むのをやめるので、その後の RST は TCP の終わりで見る
+    b626r3_tcp_end(&mut tcp)
+}
+
+/// veil が上流の応答を待つ間にクライアントが書いた次の要求（veil はまだ読んでいない）があっても、veil から閉じる 502 は
+/// 最後まで届き、接続は終わり（EOF）で閉じる（B-626 の見直し 3: 閉じる前に読み捨てるかを読んだ分〈印・後ろの要求〉だけで
+/// 決めていたので、受信の列に次の要求が残ったまま閉じ、RST で応答が消えた。B-102 と同じ形。今は veil から閉じるときは
+/// いつも、送信側を閉じてから読み捨てる）。平文・rustls・kTLS
+#[cfg(unix)]
+#[test]
+fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let up = b626r3_spawn_upstream(tx, released.clone());
+    let mut failures = Vec::new();
+    // 平文と rustls の veil で落ちても kTLS の veil も回す
+    for ktls in [false, true] {
+        let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, ktls);
+        let failed_before = failures.len();
+        for (n, (who, tls, _)) in B626R3_CLIENTS
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.2 == ktls)
+        {
+            let port = if *tls { ports.tls } else { ports.clear };
+            if let Err(e) = b626r3_gateway_error_case(port, *tls, &format!("c{n}"), &rx, &released)
+            {
+                failures.push(format!("{who}: {e}"));
+            }
+        }
+        if failures.len() > failed_before {
+            failures.push(veil.log());
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// 本文を溜めるルートのディスクへ溢れた上流の応答（`disk_buffer_path`）のファイルは、本文を送らずに捨てる経路でも消える

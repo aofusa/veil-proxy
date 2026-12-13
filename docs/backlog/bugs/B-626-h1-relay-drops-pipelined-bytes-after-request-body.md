@@ -177,6 +177,87 @@ GitHub に回したもの（最終の木から作った枝で回す。aofish で
 `--no-default-features`〉・`cargo doc`・各ビルド・単体の全部・`integration_tests`・proptest・メッシュ）、nightly（Windows・macOS の単体、
 自己完結型 E2E の全部を両バックエンド）、`bindings.yml`。この節を書いた時点では、その結果は受けていない。
 
+## 見直し（3 回目。2026-12-13、fix/v0120-wave10-review-fixes）
+
+2 回目の見直しの差分の見直しで、閉じる経路の 2 つと数え方の 1 つを直した（ディスクへ溢れたファイルの 1 つは B-628 の票）:
+
+1. 2 回目の見直しの退行: 後ろに次の要求（`pipelined`。本文の後ろの余分な CRLF も）がある接続を閉じる前に読み捨てるように
+   したが、送信側を閉じずに読んだ。接続の終わりで区切る応答（上流の応答に長さも chunked も無い。`ResponseBody::UntilClose`）や
+   上流が途中で切った応答では、クライアントは接続の終わりで応答の終わりを知るので何も送らず、読み捨ての無通信の上限（200ms）が
+   切れるまで FIN・close_notify が出なかった（応答の終わりが 200ms〜2 秒遅れた。2 回目より前はその場で閉じた）。
+   `CloseDrain::run` は、先に送信側を閉じてから読み捨てる: 溜めた応答を送り、切れた応答でなければ close_notify を送り
+   （`Drop` と同じ判断。`truncated` なら送らない）、`shutdown(SHUT_WR)`（ランタイムの `TcpStream::shutdown`。`shutdown(2)` を
+   直接呼ぶ。待たない。io_uring のオペコードは足さない）。読み捨ては、たいていクライアントの EOF ですぐ終わる。送信側を閉じる
+   のは `AsyncWriteRent::shutdown`（`KtlsServerStream`・`SimpleTlsServerStream`。平文・rustls・kTLS、両ランタイム）で、切れた応答の
+   接続に close_notify を送らないようにした（以前は HTTP/2 の GOAWAY の後だけが使い、いつも送った）。送った後の `Drop` はもう
+   送らない（rustls は送った印を持ち、kTLS は `sent_close_notify`。どちらも以前から）。
+2. 以前から: 閉じる前に読み捨てるかを、読んだ分（読み捨ての印・`pipelined`）だけで決めていた。パイプラインのクライアントが、
+   veil が上流を待つ間に次の要求を書くと（veil はまだ読んでいない）、502・504 の後に閉じたときに受信の列に残り、RST で応答が
+   消えた（B-102 の形。2 回目の見直しの 2 は、同じ読み取りに入った次の要求だけを扱った）。veil から閉じるとき（`should_close` で、
+   クライアントは閉じると言っていない: 502・504・408・区切りの無い応答・切れた応答・キープアライブの上限）は、印も `pipelined` も
+   無くても `CloseDrain`（送信側を閉じてから読み捨てる）を通す。クライアントが閉じると言った要求（`Connection: close`・
+   keep-alive の無い HTTP/1.0。集約〈F-303〉で閉じる接続も、閉じると言った要求と同じく `client_wants_close`）は以前のまま
+   （印か `pipelined` があるときだけ）。費用: veil から閉じる接続ごとに `shutdown(2)` 1 回と読み取り（クライアントの EOF まで。
+   ふつうは 1 回）。その間（クライアントの EOF まで。無通信 200ms・全体 2 秒が上限）、接続のタスクと fd・接続数のメトリクスを
+   持つ。受け付けた要求の経路（キープアライブで続ける接続）は変わらない（比較 1 つが閉じる経路に増えただけ）。
+3. 2 回目の見直しの退行: 戻すとき（`hand_back_pipelined`）にいつもパイプラインとして数えたので、本文の後ろに余分な CRLF を
+   送るクライアント（RFC 9112 §2.2 で受け入れる。パイプラインではない）の接続を、集約（F-303）で二度と動かさなかった。
+   CR・LF 以外のバイトを戻したときだけ数える（次の要求なら最初のバイトで決まる。戻す経路だけで、戻すバイトはもう写している）。
+
+試験:
+
+- `b626_h1_closing_answer_ends_promptly_with_a_pipelined_request`（`tests/standalone/route_preview_tests.rs`）: 区切りの無い応答と
+  切れた応答（`Content-Length: 100` を 10 バイトで切る）を、次の要求を続けない接続（対照）と続ける接続で 3 回ずつ受け、要求を
+  書いてから接続の終わりまでの時間の最小を比べる（対照との差が 150ms を超えたら落とす。時間の絶対値では見ない）。TLS は 1.2 で
+  受け取ったレコードを記録し、区切りの無い応答は close_notify がちょうど 1 つでクライアントの読み取りがきれいに終わること、切れた
+  応答は close_notify が 0 でクライアントの読み取りが close_notify の無い EOF（RST ではない）で終わること。どの場合も、応答の
+  終わりの後の TCP は、何も届かずに FIN で終わること（送信側を閉じた後の `Drop` がもう何も送らない・RST で閉じない。同じ
+  ソケットを直接読む）。平文・rustls・kTLS（kTLS は `ktls_enabled = true` の veil。カーネルの `/proc/net/tls_stat` の数が増えた
+  ことも見る）。平文・rustls の veil で落ちても kTLS の veil も回す。
+- `b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting`: 本文の無い GET を書き、上流がその見出しを受けた（veil は
+  上流を待ち、クライアントを読まない）のを見てから、次の要求（`Content-Length: 1048576` の POST の見出しと本文の 64 KiB）を書き、
+  100ms 待って上流に応答せずに閉じさせる。502 が最後まで届き、接続が FIN で終わること（TLS のクライアントは close_notify で
+  読むのをやめ、その後の RST は TLS の層から見えないので、応答の後の TCP の終わりを同じソケットで読む）。平文・rustls・kTLS。
+- 単体 `stray_crlf_after_a_body_is_not_pipelining`（`src/proxy/h1.rs` の `shed_tests`）: `\r\n`・`\n`・`\r\n\r\n` だけを戻した接続は
+  数えず、集約で閉じてよい。CRLF の後ろに要求が続けば数え、その後に CRLF だけを戻しても数えたまま。
+- `b601_…` の A は、読み捨ての始めに EOF を受けるようになった（送信側を先に閉じる）。試験は A の最初の終わりを見るだけなので
+  判定は変えず、印字の言い方だけ変えた（「A saw the end after」）。
+- 3 回目の木の nightly で、Windows の clippy（`-D warnings`）が `b599_h1_closing_answers_are_delivered_while_the_rest_is_sent` の
+  `drop(dead)` を `clippy::drop_non_drop` で落とした（`RefusingPort` が `Drop` を持つのは unix だけ。Windows の単体試験は通った）。
+  明示の `drop` を消し、ポートは試験の終わりまで持つと書いた（unix はスコープの終わりで閉じる。以前と同じく試験の後）。足した・
+  変えた試験の、OS で分けた型を渡す `drop(..)`・`#[cfg(unix)]` の試験からだけ使う補助を見直した: 新しい `b626r3_…` の補助・
+  `B626Recorder`・定数は全部 `#[cfg(unix)]`（`std::io::{Read, Write}`・`TcpListener` の `use` も unix だけ）、ほかの `drop(..)`
+  は `#[cfg(unix)]` の試験の中（`Box` の接続）か、どの OS でも `Drop` を持つ型（`SpillFile`）だけ。
+
+### 確認の結果（3 回目）
+
+aofish の WSL（カーネル 6.6.87.2。kTLS の ULP あり）で、3 回目の見直しの木（土台 64bf1fa8 に差分を当てた木）を確かめた。ロックは
+段ごと（E2E の繰り返しはバックエンドごとに 1 回）に取り、どのコマンドにも timeout を掛けた:
+
+- `cargo fmt --check`、`cargo clippy --all-targets --features full` と `full,epoll`（`-D warnings`）: 通った（下の試験の手直しの
+  後の木でもう一度回して通った）。
+- 触ったモジュールの単体（`proxy::`・`buffering::`・`runtime::`・`ktls_rustls`・`simple_tls`）: `full` 190/190、`full,epoll` 147/147。
+- 新しい・変えた自己完結型 E2E（`b592`・`b593`・`b599`・`b600`・`b601`・`b602`・`b626`・`b628`・`b632` の 17 件）を両バックエンドで
+  20 回ずつ: io_uring 20/20、epoll 20/20。その後に試験を手直しした（`b626_…` の 2 つが応答の後の TCP の終わりも読み、どの veil も
+  回す。`b599_h1_closing_answers_…` の明示の `drop` を消した）木で、その 3 件を両バックエンドで 20 回ずつ: 20/20・20/20。
+- 区切りの無い応答・切れた応答の終わり（`b626_h1_closing_answer_…` の印字。120 組ずつ）: 次の要求を続けた接続は最大 1.75ms
+  （io_uring）・2.79ms（epoll）、対照との差は最大 0.43ms・0.75ms。kTLS の veil は 1 回ごとにカーネルの kTLS の数を 26 増やした。
+- `b601_…` の A が最初の終わりを受けたのは 126〜135ms（読み捨ての上限 2 秒の内。判定は変えていない）。
+
+4 つの修正（この節の 1〜3 と B-628 の見直し 2）を一度に外した木（io_uring・1 回）:
+
+| 修正 | 落ちた試験と様子 |
+|---|---|
+| 1（送信側を先に閉じる） | `b626_h1_closing_answer_…`: 次の要求を続けた接続の終わりが 201〜206ms（対照は 0.9〜1.3ms）。平文・rustls・kTLS の区切りの無い応答・切れた応答の 6 つとも（読み捨ての無通信の上限まで待った） |
+| 2（veil から閉じるときはいつも読み捨てる） | `b626_h1_gateway_error_…`: 平文は 502 の後が `Connection reset by peer`、rustls・kTLS は close_notify の後の TCP が RST（「the TCP connection did not end with FIN」。TLS の層からは見えない） |
+| 3（CR・LF だけは数えない） | 単体 `stray_crlf_after_a_body_is_not_pipelining`（`\r\n` だけで数えた） |
+| B-628 の見直し 2（停止の前に待つ） | 単体 `wait_detached_waits_for_queued_and_running_jobs`（待たずに `true` を返した） |
+
+- 1 回目の外した木の確認では、平文・rustls の veil で落ちると kTLS の veil を回さず、その結果「kTLS を使わなかった」とも
+  報告し、502 の試験は TLS の RST を見られなかった（TLS のクライアントは close_notify で読むのをやめる）。上の手直しの後の結果。
+- 残り（GitHub の CI・nightly）: 全部の単体・統合・自己完結型 E2E、Windows・macOS の単体試験と clippy（Windows の `drop_non_drop`
+  の直しは nightly でしか確かめられない）。
+
 ## リリース済みの版への影響
 
 - v0.11.0 の `src/proxy/transfer.rs` に同じ 2 か所がある（`n.min(remaining)` と、chunked の終端の後ろの `dropping … bytes`）。
