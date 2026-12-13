@@ -153,6 +153,11 @@ need `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be readable un
 `landlock_read_paths`; keep it, or list those files, when you narrow the paths. The OpenTelemetry exporter resolves the
 collector's name outside Landlock.
 
+A VDS snapshot is applied outside Landlock, so with Landlock enabled veil only accepts `mode = "memory"` File routes
+(whose files it reads into memory for the workers) under `landlock_read_paths` or `landlock_write_paths`, and rejects
+the snapshot otherwise. See [VDS](vds.md#files-a-snapshot-can-make-veil-read) for what a control plane can make veil
+read.
+
 **Recommended Deployment Procedure:**
 
 ```bash

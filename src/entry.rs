@@ -652,7 +652,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // B-597: 最初のスナップショットの待ちの間に停止を求められたら、待ち受けを開かずに起動をやめる。後始末は起動の
     // 失敗と同じ `StartupAbort`（外さずに戻る）。停止なので true を返す（バイナリは終了コード 0、ライブラリは Ok）
     #[cfg(feature = "vds")]
-    if crate::vds::spawn_if_enabled(config_path.clone())
+    if crate::vds::spawn_if_enabled(config_path.clone(), &loaded_config.global_security)
         == crate::vds::InitialSnapshot::StopRequested
     {
         info!("Stop requested while waiting for the initial VDS snapshot; startup abandoned without opening the listeners");

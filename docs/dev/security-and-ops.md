@@ -19,6 +19,10 @@
   ruleset は `apply_landlock` の中（seccomp の前）でしか作れない（seccomp の許可は `landlock_restrict_self` だけ）。ファイルを
   何も許さないスレッドが offload のプールを最初に作ると、プールのスレッドが ruleset を継いでワーカーのファイル操作が全部
   失敗するので、掛ける前に `offload::warmup` でプールを作る（F-345）。
+- VDS のスナップショットは Landlock の外で適用するので、ワーカーに渡すためにファイルを読むルート（`mode = "memory"` の File と
+  事前圧縮した兄弟）は、Landlock を掛ける設定では許可の下に限る（`config::vds_memory_files_outside_landlock`）。設定のロードで
+  ファイルの中身を読む新しいキーを足すときは、その中身がクライアントへ返らないか・限るかを決める。設定の読み込みの誤りの文は
+  NACK として制御プレーンへ返るので、ファイルのバイトを載せない（PEM の誤りは `tls_reload::pem_error_text` を通す。B-657）。
 - FreeBSD capability mode 下の上流接続は `connect_broker`（サンドボックス外の子プロセス）経由。本体が渡すのは
   起動時に確定した許可リストの **添字だけ**（アドレス・ホスト名・パスの文字列を受け付けるプロトコルにしない）。
   新しい接続経路を足すときは reactor の `connect*` か `connect_broker::connect_std_*` を通す（F-182）。

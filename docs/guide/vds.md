@@ -255,6 +255,25 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
   When the control plane is given by host name, the name is resolved on the file offload pool, which runs inside
   Landlock, so keep `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` in `landlock_read_paths`.
 
+### Files a snapshot can make veil read
+
+Routes and upstreams from a snapshot are loaded like the ones in `config.toml`, by the helper thread (outside Landlock,
+as the user veil runs as). What that means for the files a snapshot names:
+
+- **`type = "File"` with `mode = "memory"`** (and its precompressed copies, `.br`, `.gz` and `.zst`): veil reads the
+  file when it applies the snapshot and serves it from memory, so the workers never open it. With Landlock enabled
+  (`enable_landlock = true`), such a file must be under `landlock_read_paths` or `landlock_write_paths`, following
+  symbolic links like Landlock does; otherwise the whole snapshot is rejected (a NACK; veil keeps the running
+  configuration). Without Landlock there is no such limit. A local reload (`SIGHUP`) is not limited either: the local
+  configuration is written by the administrator.
+- **`type = "File"` with `mode = "sendfile"`** (the default): the workers open the files inside Landlock, so files
+  outside `landlock_read_paths` are not served.
+- **`tls_ca`, `tls_client_cert`, `tls_client_key` (upstream TLS) and `jwks_path` (JWT)**: not limited. veil reads them
+  to check upstream certificates, to authenticate to an upstream and to verify tokens; it never sends their contents
+  anywhere, and the error text of a rejected snapshot names the setting and the path but not the contents of the
+  file. A control plane can still make veil present any client certificate and key that the veil user can read to an
+  upstream of its choice, so do not leave keys that the control plane must not use readable by that user.
+
 ## Reference control planes
 
 Two reference implementations ship with veil. Both serve a snapshot file and keep the per-node status:

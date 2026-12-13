@@ -390,7 +390,12 @@ fn wait_initial_on(
 //   続き、`TimedOut`（期限切れの警告を出してファイルの設定で始める）。スレッドの終わりは待ちを起こさない。
 // - 制御プレーンに繋がらない・スナップショットを拒否した（NACK）: 適用するまで待つので、期限までに適用が無ければ `TimedOut`。
 // - 停止の合図（SIGTERM・SIGINT・`veil::shutdown()`）: `StopRequested`（200ms 以内に抜ける）。
-pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
+//
+// `security` は起動の `[security]`（Landlock を掛ける設定なら、スナップショットの memory のルートを許可の下に限る。B-657）。
+pub fn spawn_if_enabled(
+    config_path: PathBuf,
+    security: &crate::config::GlobalSecurityConfig,
+) -> InitialSnapshot {
     let cfg = match load_vds_config(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -421,7 +426,7 @@ pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
         return InitialSnapshot::NotWaited;
     }
     // F-345: ファイルの仕事を引き受けるスレッド（VDS のスレッドと同じく、サンドボックスの前に作るので Landlock の外）
-    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path) {
+    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path, security.clone()) {
         Ok(f) => f,
         Err(e) => {
             error!("[VDS] failed to spawn the VDS file thread: {}", e);
@@ -727,7 +732,8 @@ pub(crate) fn apply_snapshot(
 ///
 /// VDS のスレッドは制御プレーンの応答（HTTP/1.1・HTTP/2・JSON・protobuf）を解析するので、サンドボックスができたら
 /// ファイルを何も開けなくする（`security::landlock_deny_files_current_thread`）。頼めるのは `token_file` の読み直しと
-/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。
+/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。適用で読む
+/// ファイルはスナップショットが決めるので、Landlock を掛ける設定では memory のルートをワーカーの読める場所に限る（B-657）。
 pub(crate) struct FileHelper {
     tx: std::sync::mpsc::Sender<FileJob>,
     /// `token_file` が空（読まない）
@@ -745,7 +751,11 @@ const FILE_THREAD_GONE: &str = "the VDS file thread has stopped";
 impl FileHelper {
     /// 手伝いのスレッドを作る。VDS のスレッドを作る所（サンドボックスの前）から呼ぶ（Landlock は作るスレッドへ継がれる
     /// ので、後で作ると設定・鍵を読めない）。VDS のスレッドが窓口を落とすと終わる。
-    fn spawn(token_file: String, config_path: PathBuf) -> std::io::Result<FileHelper> {
+    fn spawn(
+        token_file: String,
+        config_path: PathBuf,
+        security: crate::config::GlobalSecurityConfig,
+    ) -> std::io::Result<FileHelper> {
         let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
         let no_token = token_file.is_empty();
         std::thread::Builder::new()
@@ -757,7 +767,11 @@ impl FileHelper {
                             let _ = reply.send(read_token(&token_file));
                         }
                         FileJob::Apply(overlay, reply) => {
-                            let _ = reply.send(apply_overlay_file_side(overlay, &config_path));
+                            let _ = reply.send(apply_overlay_file_side(
+                                overlay,
+                                &config_path,
+                                &security,
+                            ));
                         }
                     }
                 }
@@ -799,11 +813,14 @@ fn read_token(token_file: &str) -> Option<String> {
     }
 }
 
-/// オーバーレイの適用（手伝いのスレッド）: 差し替え → 設定の読み直し（失敗したら戻す）
+/// オーバーレイの適用（手伝いのスレッド）: B-657 の確かめ → 差し替え → 設定の読み直し（失敗したら戻す）
 fn apply_overlay_file_side(
     overlay: toml::Value,
     config_path: &std::path::Path,
+    security: &crate::config::GlobalSecurityConfig,
 ) -> Result<(), String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    crate::config::vds_memory_files_outside_landlock(&overlay, security, &cwd)?;
     let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(overlay)));
     if let Err(e) = crate::config::reload_config(config_path) {
         // 失敗: オーバーレイを戻す（現在の設定は reload 失敗で変わっていない）

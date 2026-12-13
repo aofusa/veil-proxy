@@ -149,6 +149,10 @@ veil に付いてくる設定（Linux のパッケージ・コンテナイメー
 `/etc/nsswitch.conf` を読める必要があります。`/etc` は `landlock_read_paths` の既定に入っています。パスを絞るときは、`/etc` を
 残すか、これらのファイルを書いてください。OpenTelemetry の送信は、送り先の名前を Landlock の外で引きます。
 
+VDS のスナップショットは Landlock の外で適用するので、Landlock が有効なら、veil は `mode = "memory"` の File のルート（ワーカーのために
+ファイルをメモリへ読みます）を `landlock_read_paths` か `landlock_write_paths` の下のものだけ受け、外ならスナップショットを拒みます。
+制御プレーンが veil に何を読ませられるかは [VDS](vds.md#スナップショットが-veil-に読ませられるファイル) を見てください。
+
 **推奨導入手順:**
 
 ```bash

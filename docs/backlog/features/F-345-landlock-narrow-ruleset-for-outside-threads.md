@@ -131,8 +131,8 @@ Landlock の無い構成では何も変わらない。データプレーンに�
   スレッドが ruleset を継いでワーカーのファイル操作と名前解決が全部失敗する）。掛けたら `info!` を 1 行出す（`Landlock: the <name> thread now runs
   without file access (a helper thread does its file work)`）。
 - VDS（`src/vds.rs`・`src/vds_grpc.rs`）: `spawn_if_enabled` が通信のスレッド（`veil-vds`）と一緒に手伝い（`veil-vds-files`、`FileHelper`）を作る
-  （どちらもサンドボックスの前）。頼めるのは「`token_file` を読み直す」と「オーバーレイを当てて設定を読み直す（差し替え → `reload_config`、
-  失敗したら戻す）」の 2 つだけで、パス（`token_file`・設定のファイル）は手伝いが持つ（閉包を渡さないので、通信のスレッドは
+  （どちらもサンドボックスの前）。頼めるのは「`token_file` を読み直す」と「オーバーレイを当てて設定を読み直す（B-657 の確かめ → 差し替え →
+  `reload_config`、失敗したら戻す）」の 2 つだけで、パス（`token_file`・設定のファイル）は手伝いが持つ（閉包を渡さないので、通信のスレッドは
   読むパスを選べない）。REST はループの頭で、gRPC はセッションのループの頭・受け取りの待ちの 0.5 秒ごと・メッセージを受けるたびに、
   `landlock_deny_files_current_thread("VDS")` を呼ぶ。mTLS の CA・証明書・鍵（`ca_cert`・`client_cert`・`client_key`）は手伝いへ
   移さず、今までどおり通信の前に 1 回だけ読む（REST は main が `spawn_if_enabled` の `HttpClient::new` で、gRPC はスレッドの始めの

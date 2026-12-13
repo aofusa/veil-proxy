@@ -1,6 +1,6 @@
 # B-657: VDS のスナップショットのルートで、Landlock の外のスレッドに任意のファイルを読ませて配信させられる
 
-**状態: 未着手（2026-12-13。F-345 の調査〈fix/v0120-startup-sandbox〉でコードを読んで見つけた。実行しての確かめはしていない）**
+**状態: 修正済み（2026-12-13 起票。F-345 の調査〈fix/v0120-startup-sandbox〉でコードを読んで見つけ、同じ日に F-345 と一緒に直した。下の「修正」）**
 
 ## 事象
 
@@ -33,3 +33,46 @@
 ## 関連
 
 - F-345（Landlock の外のスレッド）・F-344（同梱の設定の鍵のディレクトリ）・B-508・B-514
+
+## 修正（2026-12-13）
+
+決めたこと（依頼の決定）: Landlock を掛ける設定（Linux の `enable_landlock = true`）では、VDS のスナップショットの `mode = "memory"` の File の
+ルート（と在る事前圧縮の兄弟）は、`landlock_read_paths`・`landlock_write_paths`（ワーカーが読める場所）の下だけを指せる。外を指すスナップショットは
+全体を拒む（NACK。動いている設定はそのまま）。ローカルのリロード（SIGHUP）と Landlock を掛けない設定は変えない。鍵・証明書・JWKS のパスは
+限らないが、その中身が NACK の文・ログに載って制御プレーンへ返らないこと（中身を読み出す手段にならないこと）を確かめ、載るものは直す。
+
+- 確かめ（`config::vds_memory_files_outside_landlock`、`src/config/sandbox_paths.rs`）: スナップショットの `route` 配列を、読み込みと同じ
+  `BackendConfig` の解析で見て、`File` で `mode = "memory"` のものだけを確かめる。パスは Landlock と同じくシンボリックリンクを辿った先
+  （`landlock_real_path`。`..` も解く）で、許可のどれかの下か。兄弟（`Precompressed::extension`）は在るときだけ読むので、在るものだけ。
+  起動の `[security]` を使う（`[security]` はリロードで変わらない）。Landlock を掛けない設定・Linux 以外は何もしない。カーネルが Landlock を
+  持たなくても、設定が掛けるなら確かめる（設定と同じ結果にする）。
+- 置き場所: VDS のファイルの手伝いのスレッド（F-345 の `veil-vds-files`）が、オーバーレイを差し替える前に確かめる（`src/vds.rs` の
+  `apply_overlay_file_side`）。誤りは NACK の文になる（`route[<添字>]: the memory file <パス> is outside landlock_read_paths; …`）。
+- 中身が返る経路の読み（オラクル）:
+  - PEM の誤り: `rustls::pki_types::pem::Error` の `Display`・`Debug` は、壊れた BEGIN の行（`IllegalSectionStart { line }`）・期待した END の行
+    （`MissingSectionEnd { end_marker }`）をバイトの並びで、base64 の誤り（`Base64Decode`）を誤りの文字と位置で含む（rustls-pki-types 1.14.1 の
+    `src/pem.rs`）。上流の `tls_ca`（`src/trust_store.rs` の `pem_store`）・`tls_client_cert`・`tls_client_key`（`src/upstream_tls.rs` の `build`）は
+    スナップショットが任意のパスを書けて、`{:?}` で誤りの文に入れていたので、制御プレーンは veil の利用者が読めるファイルの 1 行目などを NACK で
+    受け取れた。`tls_reload::pem_error_text` を足して、種類だけを言う文（`a PEM BEGIN line is malformed` 等）にした。VDS・ACME の CA と
+    クライアントの証明書（`ctrl_http::client_config`。設定のファイルからしか来ないが、同じ型）も同じにした。
+  - 中身を載せないもの（読んで確かめた）: JWKS（`[route.jwt] jwks_path`。UTF-8 でない・使える鍵が無いの 1 ビットずつ。JSON の誤りの位置も
+    載せない）、ファイルの I/O の誤り（パスと OS の誤りだけ）、rustls・webpki の証明書・鍵の誤り（種類だけ）、設定の解析（`Value::try_into`
+    なので元の文の抜き出しは無い）。メッシュの ID の `{e:?}` はスナップショットから届かない。
+- 試験:
+  - 単体 `config::sandbox_paths::vds_memory_route_tests::memory_files_must_be_readable_by_the_workers`: 許可の下（相対パス・書き込みの許可も）は
+    通り、外（在る・無い）・許可の下のリンクで外を指す・`..` で出る・`type` を省いた File・外を指す `.gz` の兄弟は拒む。`sendfile`・Landlock を
+    掛けない設定・upstream だけのオーバーレイは通す。
+  - 単体 `tls_reload::tests::pem_error_text_carries_no_file_bytes`: 元の誤りの `Debug` がファイルのバイト（`115, 51, 99` = `s3c`）を含むこと
+    （直す前の状態）と、`pem_error_text` が含まないこと。
+  - 自己完結型 E2E `b657_vds_memory_route_outside_landlock_is_rejected`（Landlock だけを掛け、参照の制御プレーン〈Rust〉から配る）: 許可の下の
+    memory のルートは配信する。外のファイル・許可の下のリンクで外を指すファイルを指すスナップショットは NACK され（制御プレーンの
+    `/v1/status` の `last_nack` に `is outside landlock_read_paths`）、前の本文のまま、秘密の文字列はどこにも出ない。上流の `tls_client_cert`・
+    `tls_client_key` に壊れた BEGIN の行のファイルを指させると NACK されるが、その行の文字列もバイトの並びも NACK の文とログに出ない。
+  - 結果（2026-12-14、WSL2 の Linux 6.6。Landlock が効く）: E2E は io_uring・epoll の両方で、続けて 20 回ずつ回して 20/20。直す前（`src`
+    だけを 59064655 に戻す）は、`secret/key.pem` を指すスナップショットがそのまま適用された（制御プレーンの `acked_version` が進み、
+    `nacks` は 0）。単体の 2 本は `--features full` と `--no-default-features --features vds` で通った（PEM の 1 本は
+    `--no-default-features --features acme` でも）。
+- 残る点（文書に書いた）: 確かめと読み込みの間に、許可のディレクトリへ書ける者がリンクを付け替える競合は残る（ローカルの書き手の話で、
+  制御プレーンだけではできない）。鍵・証明書は限らないので、制御プレーンは veil の利用者が読めるクライアント証明書と鍵を、自分の選んだ
+  上流へ示させられる（`vds.md` に「使わせてはいけない鍵はその利用者から読めないように」と書いた）。
+
