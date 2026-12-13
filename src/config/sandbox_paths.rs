@@ -387,13 +387,20 @@ fn collect_sandbox_file_keys(
 /// File のルートのうちサンドボックスで読めるようにする範囲（B-621 の 2 回目）。1 つのファイルを `sendfile` で配る
 /// ルートは、ファイルのあるディレクトリ（`path` の親。字句のまま）: そのルートはディレクトリを開き、その下で名前を開く
 /// （遅れて開く・監視が開き直す・名前がディレクトリの中の別の名前へのリンク、はどれもサンドボックスの後に起きる）。
-/// ディレクトリのルートと `mode = "memory"`（読み込みのときにファイルを読む）は `path` のまま
-#[cfg(any(target_os = "openbsd", target_os = "macos"))]
+/// ディレクトリのルートと `mode = "memory"`（読み込みのときにファイルを読む）は `path` のまま。
+///
+/// ファイルシステムの根 `/` の直下の 1 つのファイルのルート（親を解決して比べる: `/./x`・`/` へのリンクの下の名前・
+/// 作業ディレクトリが `/` のときの裸の名前も）は、根を返さない（全体の許可になる）: ファイルそのものだけを返す。
+/// サンドボックスのあるときの読み込みはこの形を設定の誤りにするので、ここは守りの二重化（B-621 の 3 回目。R3-B）
+#[cfg(any(target_os = "openbsd", target_os = "macos", test))]
 // 理由付き allow: 起動時に 1 回だけ（サンドボックスを掛ける前。データプレーン非経由）
 #[allow(clippy::disallowed_methods)]
 fn static_route_scope(path: &str, mode: &str) -> PathBuf {
     let p = Path::new(path);
     if mode == "memory" || std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+        return p.to_path_buf();
+    }
+    if crate::cache::root::file_root_dir_is_filesystem_root(p) {
         return p.to_path_buf();
     }
     match p.parent() {
@@ -729,6 +736,38 @@ pub(super) fn landlock_private_key_warnings_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-621 の 3 回目（R3-B。見直しの single-file-containment-2）: ファイルシステムの根 `/` の直下の 1 つのファイルの
+    /// ルートでも、サンドボックスで読めるようにする範囲は `/`（全体）にならない。`/./x`・`/` へのリンクの下の名前も同じ
+    /// （親を解決してから比べる）
+    // 理由付き allow: 試験のフィクスチャ
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(unix)]
+    #[test]
+    fn single_file_scope_is_never_the_filesystem_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("rootlink");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let via_link = link.join("veil-no-such-file.txt");
+        for path in [
+            "/veil-no-such-file.txt",
+            "/./veil-no-such-file.txt",
+            via_link.to_str().unwrap(),
+        ] {
+            let scope = static_route_scope(path, "sendfile");
+            let resolved = std::fs::canonicalize(&scope).unwrap_or_else(|_| scope.clone());
+            assert!(
+                scope != Path::new("/") && resolved != Path::new("/"),
+                "{path}: the sandbox scope {scope:?} is the filesystem root"
+            );
+        }
+        // 根でないディレクトリの下はそのディレクトリ
+        let file = tmp.path().join("robots.txt");
+        assert_eq!(
+            static_route_scope(file.to_str().unwrap(), "sendfile"),
+            tmp.path()
+        );
+    }
 
     // F-282 SB-12: Seatbelt の読み取り許可に入れるファイルのキーをネストも含めて集める
     #[test]

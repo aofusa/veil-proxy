@@ -169,7 +169,8 @@ pub const ALLOWED_SYSCALLS: &[i64] = &[
     40, // sendfile (kTLS ゼロコピー転送)
     72, // fcntl
     79, // getcwd (canonicalize() で使用)
-    89, // readlink (canonicalize() で使用)
+    89, // readlink (canonicalize() で使用: 設定の読み込み・ルートのディレクトリを開くとき。ルートの下のリンクは 267)
+    267, // readlinkat (静的配信の fd からリンクを解決する経路がディレクトリの fd から読む。B-621 の 3 回目。aarch64 の表・コンテナのプロファイル・systemd の @file-system は前から許す)
     257, // openat
     437, // openat2 (RESOLVE_BENEATH 静的配信封じ込め、F-153。ENOSYS/EPERM 時は canonicalize フォールバックへ自動的に落ちる)
     // B-220: UDS のリスナー（ワーカーが dup）・ディスクのスピルオーバー（一時ファイルとディレクトリ）・終了時の UDS の unlink。
@@ -330,7 +331,8 @@ pub const ALLOWED_SYSCALLS: &[i64] = &[
     40, // sendfile (kTLS ゼロコピー転送)
     72, // fcntl
     79, // getcwd (canonicalize() で使用)
-    89, // readlink (canonicalize() で使用)
+    89, // readlink (canonicalize() で使用: 設定の読み込み・ルートのディレクトリを開くとき。ルートの下のリンクは 267)
+    267, // readlinkat (静的配信の fd からリンクを解決する経路がディレクトリの fd から読む。B-621 の 3 回目。aarch64 の表・コンテナのプロファイル・systemd の @file-system は前から許す)
     257, // openat
     437, // openat2 (RESOLVE_BENEATH 静的配信封じ込め、F-153。ENOSYS/EPERM 時は canonicalize フォールバックへ自動的に落ちる)
     // B-220: UDS のリスナー（ワーカーが dup）・ディスクのスピルオーバー（一時ファイルとディレクトリ）・終了時の UDS の unlink。
@@ -508,7 +510,7 @@ pub const ALLOWED_SYSCALLS: &[i64] = &[
     71,  // sendfile (kTLS ゼロコピー転送)
     73,  // ppoll (DNS応答待機)
     76,  // splice (kTLS ゼロコピー転送)
-    78,  // readlinkat (canonicalize() で使用)
+    78,  // readlinkat (canonicalize() と、静的配信の fd からリンクを解決する経路。B-621 の 3 回目)
     79,  // fstatat
     80,  // fstat
     291, // statx (非同期ファイル I/O offload で使用)
@@ -661,7 +663,7 @@ pub const ALLOWED_SYSCALLS: &[i64] = &[
     71,  // sendfile (kTLS ゼロコピー転送)
     73,  // ppoll (DNS応答待機 + reactor の readiness try-first チェック)
     76,  // splice (kTLS ゼロコピー転送、reactor の非ブロッキング splice(2) 転送)
-    78,  // readlinkat (canonicalize() で使用)
+    78,  // readlinkat (canonicalize() と、静的配信の fd からリンクを解決する経路。B-621 の 3 回目)
     79,  // fstatat
     80,  // fstat
     291, // statx (非同期ファイル I/O offload で使用)
@@ -3081,6 +3083,12 @@ pub mod capsicum {
     /// `CAP_EVENT` は静的配信のディスクの監視（kqueue の `EVFILT_VNODE`）のため。監視はルートのハンドルのこの fd の複製と、
     /// そこから `openat` で開いた配下（権利はこの fd のものを受け継ぐ）に付ける（B-621 の 2 回目。新しい syscall は無い。
     /// `fstatat` に要る `CAP_FSTATAT` は `CAP_FSTAT | CAP_LOOKUP`、`fdopendir`・`readdir` は `CAP_READ`・`CAP_SEEK`・`CAP_FSTAT`）。
+    ///
+    /// fd からリンクを解決する経路（`cache::resolve::resolve_beneath`。B-621 の 3 回目）は、この fd とそこから `openat` で
+    /// 開いた配下（同じ権利を受け継ぐ）に `openat`（`CAP_LOOKUP` と開く向きの権利 `CAP_READ`）・
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)`（`CAP_FSTATAT` = `CAP_FSTAT | CAP_LOOKUP`）・`readlinkat`（`CAP_LOOKUP`。namei が
+    /// 起点の fd に求めるのは `CAP_LOOKUP` だけ）を出す。どれもここの権利の内で、3 つとも capability mode で許された
+    /// `*at()` の syscall。`..` も絶対パスも `*at()` へ渡さない（名前は 1 つずつ。capability mode が断る形を作らない）。
     pub fn limit_static_dir_rights(fd: RawFd) -> io::Result<()> {
         limit(
             fd,
@@ -3225,17 +3233,21 @@ pub mod capsicum {
     /// の中のリロード）が File のルートを確かめる・`mode = "memory"` のファイルを読むときだけ使う
     fn with_resolved_root<F, T>(abs: &Path, f: F) -> Option<io::Result<T>>
     where
-        F: FnOnce(RawFd, &CStr) -> io::Result<T>,
+        F: FnOnce(RawFd, &Path, &CStr) -> io::Result<T>,
     {
         if !static_serving_active() {
             return None;
         }
-        // 深い順に並ぶので最初に前方一致したものが最も深い登録済みのルート
-        let (root, fd) = STATIC_DIRS
-            .get()?
-            .iter()
-            .find_map(|(root, _, fd)| abs.starts_with(root).then_some((root.as_path(), *fd)))?;
-        with_rel_cstr(abs.strip_prefix(root).ok()?, |rel| f(fd, rel))
+        // 深い順に並ぶので最初に前方一致したものが最も深い登録済みのルート（裸の名前は `.` の下。B-621 の 3 回目）
+        let (rel, canonical, fd) =
+            STATIC_DIRS
+                .get()?
+                .iter()
+                .find_map(|(root, canonical, fd)| {
+                    crate::cache::root::path_below(abs, root)
+                        .map(|rel| (rel, canonical.as_path(), *fd))
+                })?;
+        with_rel_cstr(rel, |rel| f(fd, canonical, rel))
     }
 
     /// capability mode の中で、リロードで足した File のルートのディレクトリ `path` を開く（B-621）。起動のときに開いた
@@ -3248,7 +3260,7 @@ pub mod capsicum {
             .get()
             .and_then(|dirs| {
                 dirs.iter().find_map(|(root, canonical, fd)| {
-                    path.strip_prefix(root).ok().map(|rel| (rel, canonical, *fd))
+                    crate::cache::root::path_below(path, root).map(|rel| (rel, canonical, *fd))
                 })
             })
             .ok_or_else(|| {
@@ -3322,21 +3334,28 @@ pub mod capsicum {
     }
 
     /// `abs` が起動時に登録したルートの下にあるか（syscall を発行しない）。capability mode の中のリロードが、足した
-    /// File のルートを開けるか（`open_dir_below_startup_root` で開ける場所か）を確かめるのに使う（F-178・B-621）
+    /// File のルートを開けるか（`open_dir_below_startup_root` で開ける場所か）を確かめるのに使う（F-178・B-621）。
+    /// 裸の名前（`robots.txt`）の 1 つのファイルのルートは `.` を登録するので、`.` の下に数える（B-621 の 3 回目）
     pub fn is_registered_static_root(abs: &Path) -> bool {
         if !static_serving_active() {
             return false;
         }
-        STATIC_DIRS
-            .get()
-            .is_some_and(|dirs| dirs.iter().any(|(root, _, _)| abs.starts_with(root)))
+        STATIC_DIRS.get().is_some_and(|dirs| {
+            dirs.iter()
+                .any(|(root, _, _)| crate::cache::root::path_below(abs, root).is_some())
+        })
     }
 
     /// capability mode 下でルート dirfd 相対に読み取り専用 open する。
     /// `None` = 相対化対象外（通常の絶対パス open にフォールバック）。
     /// `Some(Err)` = 相対化対象だが openat 失敗（404 相当）。
+    ///
+    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク・ルートの上へ出て戻る
+    /// `..`）は、fd からリンクを解決する経路（[`crate::cache::resolve::resolve_beneath`]）で開き直す（要求と同じ経路。
+    /// capability mode の中でも外でも。B-621 の 3 回目）
     pub fn open_static_ro(abs: &Path) -> Option<io::Result<std::fs::File>> {
-        retry_outside_capmode(with_resolved_root(abs, |dirfd, rel| {
+        with_resolved_root(abs, |dirfd, canonical, rel| {
+            // SAFETY: dirfd は登録したルートの開いている fd、rel は NUL 終端された C 文字列
             let fd = unsafe {
                 libc::openat(
                     dirfd,
@@ -3344,44 +3363,42 @@ pub mod capsicum {
                     libc::O_RDONLY | libc::O_CLOEXEC | O_RESOLVE_BENEATH,
                 )
             };
-            if fd < 0 {
-                Err(io::Error::last_os_error())
-            } else {
+            if fd >= 0 {
                 // SAFETY: openat が返した所有権のある有効な fd。
-                Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+                return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
             }
-        }))
-    }
-
-    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` を返したとき、capability mode の外であれば
-    /// `None` を返して呼び出し側の従来経路（`canonicalize()` + 含有チェック）に
-    /// そのリクエスト限りで再判定させる。
-    ///
-    /// FreeBSD の `O_RESOLVE_BENEATH` は、リンク先がルート**内**であっても**絶対**
-    /// シンボリックリンクを `ENOTCAPABLE` で拒否する（Linux の `RESOLVE_BENEATH` が
-    /// `EXDEV` を返すのと同じ仕様）。これを権威ある拒否として扱うと、
-    /// `current -> /srv/www/releases/vNNN` 型のデプロイが 404 になる（F-153 が Linux で
-    /// 避けた失敗モードが FreeBSD にだけ残っていた。BSD 実機の単体テストで検出）。
-    /// `..` によるルート外への脱出も同じ errno になるが、従来経路の含有チェックが拒否する。
-    /// capability mode 内では絶対パスの `realpath` が使えないため従来どおり拒否のまま。
-    fn retry_outside_capmode<T>(r: Option<io::Result<T>>) -> Option<io::Result<T>> {
-        match r {
-            Some(Err(ref e))
-                if e.raw_os_error() == Some(libc::ENOTCAPABLE) && !is_capability_mode() =>
-            {
-                None
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
+                return crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())
+                    .map(|(f, _)| f);
             }
-            other => other,
-        }
+            Err(e)
+        })
     }
 
     /// capability mode 下でルート dirfd 相対に `fstatat` する（`canonicalize`+`metadata` 代替）。
+    ///
+    /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、fd からリンクを
+    /// 解決する経路で開いて属性を読む（要求と同じ経路で、設定の読み込み・capability mode の中のリロードの検査が要求と同じ
+    /// 結論になる。以前は capability mode の中では「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを
+    /// 変わっていなくても断った。B-621 の 3 回目）
     pub fn stat_static(abs: &Path) -> Option<io::Result<StaticStat>> {
-        retry_outside_capmode(with_resolved_root(abs, |dirfd, rel| {
+        with_resolved_root(abs, |dirfd, canonical, rel| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let ret = unsafe { libc::fstatat(dirfd, rel.as_ptr(), &mut st, AT_RESOLVE_BENEATH) };
             if ret != 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
+                    let (_f, meta) =
+                        crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())?;
+                    return Ok(StaticStat {
+                        len: meta.len(),
+                        mtime: meta.modified().ok(),
+                        is_file: meta.is_file(),
+                        is_dir: meta.is_dir(),
+                    });
+                }
+                return Err(e);
             }
             let is_file = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
             let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
@@ -3400,7 +3417,7 @@ pub mod capsicum {
                 is_file,
                 is_dir,
             })
-        }))
+        })
     }
 
     // ------------------------------------------------------------------
@@ -5056,6 +5073,9 @@ mod tests {
             // F-304: 静的配信のページキャッシュだけの読み取り（RWF_NOWAIT）・属性（AT_STATX_DONT_SYNC）
             ("preadv2", libc::SYS_preadv2),
             ("statx", libc::SYS_statx),
+            // B-621 の 3 回目: 静的配信の fd からリンクを解決する経路（ディレクトリの fd からリンクを確かめて読む）
+            ("readlinkat", libc::SYS_readlinkat),
+            ("newfstatat", libc::SYS_newfstatat),
             ("fcntl", libc::SYS_fcntl),
             ("eventfd2", libc::SYS_eventfd2),
             // glibc 2.35+ は新しいスレッドごとに rseq を登録し、EPERM だと abort する（B-156。aarch64 に無かった）

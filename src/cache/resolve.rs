@@ -10,16 +10,44 @@
 //! - **macOS・OpenBSD・NetBSD**: 1 段ずつ `O_NOFOLLOW` で開く。
 //! - **Windows**: 正規化したルートの下で、正規化したパスを名前で開く（以前と同じ。B-623）。
 //!
-//! ルートの中を指す絶対シンボリックリンク（`current -> /srv/www/releases/5`）は `RESOLVE_BENEATH`・`O_RESOLVE_BENEATH`・
-//! `O_NOFOLLOW` が断るので、そのときだけ「手掛かりの経路」で開き直す: ルートを開いたときに正規化したパスの下で
-//! `canonicalize` し、結果がそのパスの下にあることを確かめてから、残りを**同じ fd から** 1 段ずつシンボリックリンクを
-//! たどらずに開く。名前では開かない（途中で入れ替えられたら開けずに 404）。
+//! カーネルが断ったリンク（ルートの中を指す絶対シンボリックリンク `current -> /srv/www/releases/5` は
+//! `RESOLVE_BENEATH`・`O_RESOLVE_BENEATH` が断り、1 段ずつ開く OS はどのリンクでも `O_NOFOLLOW` が断る）は、そのときだけ
+//! **fd からリンクを解決する経路**（[`resolve_beneath`]。B-621 の 3 回目）で開き直す: ルートの fd から名前を 1 つずつ
+//! `O_NOFOLLOW` で開き、リンクに当たったら、そのリンクのあるディレクトリの fd から `readlinkat` で先を読んで残りの前へ
+//! つなぐ。`..` は開いたディレクトリの fd の積み重ねを 1 つ戻す（ルートより上へは出ない）。絶対の先は、ルートを開いたときに
+//! 正規化したパスで始まるときだけ、その前置きを字句のまま外してルートの fd からやり直す（前置きは名前で引かない）。
+//! それ以外は断る。名前・パスでは何も開かない（途中で入れ替えられても、開いた fd の下だけを開く）。どの OS でも、
+//! FreeBSD の capability mode の中でも同じ経路。
 //!
 //! ここの関数は同期の syscall を出す。要求の経路からは `runtime::offload` の中で呼ぶ（`RootDir::open_cached` だけは
 //! ワーカーの上で呼べる）。
 
 use std::fs::{File, Metadata};
 use std::io;
+
+/// ルートの外へ出るので断った（`..` がルートより上へ出る・絶対リンクの先がルートを開いたときに正規化したパスで始まらない・
+/// Windows で正規化したパスがルートの下に無い）。`io::Error`（`PermissionDenied`）の中身にして、ほかの断り（無い・読めない・
+/// ループ）と見分ける（設定の読み込みの検査が要求と同じ結論を出すため。B-621 の 3 回目）
+#[derive(Debug)]
+pub struct LeavesRoot;
+
+impl std::fmt::Display for LeavesRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the path resolves outside of the static root")
+    }
+}
+
+impl std::error::Error for LeavesRoot {}
+
+/// ルートの外へ出るので断った誤り（コールドパス: 断るときだけ作る）
+pub(crate) fn leaves_root() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, LeavesRoot)
+}
+
+/// [`leaves_root`] の誤りか
+pub fn is_leaves_root(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<LeavesRoot>())
+}
 
 /// 開いたファイルの属性（`RootDir::open_cached`。`statx(2)` の `AT_STATX_DONT_SYNC` で得る）
 #[cfg(target_os = "linux")]
@@ -65,22 +93,26 @@ pub fn check_rel(rel: &str) -> io::Result<()> {
 // unix
 // ============================================================================
 
+/// FreeBSD の capability mode の中で、起動のときに登録したルートの fd の下を確かめる・読む（`security::capsicum`）
+#[cfg(target_os = "freebsd")]
+pub(crate) use unix::resolve_beneath;
 #[cfg(unix)]
 pub(crate) use unix::RootDir;
 
 #[cfg(unix)]
 mod unix {
-    use super::{check_rel, File, Metadata};
+    use super::{check_rel, leaves_root, File, Metadata};
     use std::ffi::CStr;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     /// 静的ルートのディレクトリ（開いた fd・開いたときに正規化したパス・どのディレクトリか）。fd は落とすときに閉じる
     pub(crate) struct RootDir {
         fd: OwnedFd,
-        /// 開いたときに正規化したパス（ルートの中を指す絶対シンボリックリンクの手掛かりにだけ使う）
+        /// 開いたときに正規化したパス。ルートの中を指す絶対シンボリックリンクの先から字句のまま外す前置きにだけ使う
+        /// （名前で引かない。[`resolve_beneath`]）
         canonical: Box<Path>,
         /// 装置と inode の番号
         ident: (u64, u64),
@@ -181,12 +213,13 @@ mod unix {
         Ok(())
     }
 
-    /// `O_NOFOLLOW` がシンボリックリンクを断ったときの errno（Linux・OpenBSD・macOS は `ELOOP`、FreeBSD は `EMLINK`、
-    /// NetBSD は `EFTYPE`）
-    #[cfg(any(test, not(target_os = "freebsd")))]
-    fn is_symlink_refusal(e: &io::Error) -> bool {
+    /// `O_NOFOLLOW` の open が名前のシンボリックリンクを断ったかもしれない errno: 最後の段は Linux・OpenBSD・macOS が
+    /// `ELOOP`、FreeBSD が `EMLINK`、NetBSD が `EFTYPE`。`O_DIRECTORY` の段は Linux（`O_PATH` と `O_NOFOLLOW` はリンク
+    /// そのものを開けるので `O_DIRECTORY` が断る）と macOS（`O_DIRECTORY` を先に確かめる）が `ENOTDIR`。どれもリンクでない
+    /// 理由でも返る（`ENOTDIR` はファイルの下を求めた・`ELOOP` は入れ子が深すぎる）ので、[`is_link_at`] で確かめる
+    fn may_be_link(e: &io::Error) -> bool {
         match e.raw_os_error() {
-            Some(libc::ELOOP) => true,
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => true,
             #[cfg(any(
                 target_os = "freebsd",
                 target_os = "netbsd",
@@ -195,6 +228,188 @@ mod unix {
             ))]
             Some(libc::EMLINK) | Some(libc::EFTYPE) => true,
             _ => false,
+        }
+    }
+
+    /// ディレクトリの fd `dir` の下の名前 `name`（`/` を含まない）がシンボリックリンクか（`fstatat(AT_SYMLINK_NOFOLLOW)`。
+    /// たどらない）
+    fn is_link_at(dir: RawFd, name: &CStr) -> io::Result<bool> {
+        // SAFETY: stat はこの呼び出しの間だけ書かれる領域
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: dir は開いているディレクトリの fd、name は NUL 終端の C 文字列、st は書き込める領域
+        if unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+    }
+
+    /// リンクの先を読む領域の長さ（Linux の `PATH_MAX`。BSD・macOS は 1024 なのでどの OS の先も入る）
+    const LINK_BUF: usize = 4096;
+
+    /// ディレクトリの fd `dir` の下のシンボリックリンク `name` の先を `buf` へ読み、長さを返す（`readlinkat`）。入り切ら
+    /// ないもの（切り詰められたかもしれない）・空のものは開かない
+    fn read_link_at(dir: RawFd, name: &CStr, buf: &mut [u8; LINK_BUF]) -> io::Result<usize> {
+        // SAFETY: dir は開いているディレクトリの fd、name は NUL 終端の C 文字列、buf は LINK_BUF バイトの書き込める領域
+        // （書くのは返した長さまで。NUL は付かない）
+        let n = unsafe { libc::readlinkat(dir, name.as_ptr(), buf.as_mut_ptr().cast(), LINK_BUF) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n >= LINK_BUF {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        if n == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        Ok(n)
+    }
+
+    /// リンクを展開する回数の上限（Linux の `MAXSYMLINKS` と同じ。超えたら `ELOOP`）
+    const MAX_LINKS: u32 = 40;
+    /// 開いたままにするディレクトリの fd の数（ルートからの深さ）の上限（超えたら `ENAMETOOLONG`）
+    const MAX_DEPTH: usize = 128;
+
+    /// `path[pos..]` の次の名前の範囲（空の名前と `.` は飛ばす）。無ければ `None`
+    fn next_component(path: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+        loop {
+            while path.get(pos) == Some(&b'/') {
+                pos += 1;
+            }
+            if pos >= path.len() {
+                return None;
+            }
+            let end = path[pos..]
+                .iter()
+                .position(|&b| b == b'/')
+                .map_or(path.len(), |i| pos + i);
+            if path[pos..end] != *b"." {
+                return Some((pos, end));
+            }
+            pos = end;
+        }
+    }
+
+    /// 絶対リンクの先 `target` から、ルートを開いたときに正規化したパス `canonical` を名前の単位の前置きとして外した
+    /// 残り（前置きでなければ `None`）。字句だけで比べる（`.` と重なった `/` は飛ばし、`..` はそのまま残すので、残りの
+    /// `..` はルートの上へ出るとき断られる）。前置きを名前で引くことはしない
+    fn strip_root<'a>(canonical: &Path, target: &'a [u8]) -> Option<&'a [u8]> {
+        let target = Path::new(std::ffi::OsStr::from_bytes(target));
+        target
+            .strip_prefix(canonical)
+            .ok()
+            .map(|rest| rest.as_os_str().as_bytes())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// 試験用: [`resolve_beneath`] が途中の段のディレクトリを開いた直後に呼ぶ（その深さ）。解決の途中で名前を入れ替える
+        /// 試験が使う
+        pub(super) static AFTER_STEP: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// ルートの fd `root` の下の `rel` を、ディレクトリの fd に対する `*at()` だけで開く（B-621 の 3 回目。fd からリンクを
+    /// 解決する経路）。カーネルの封じ込め（`openat2` の `RESOLVE_BENEATH`・FreeBSD の `O_RESOLVE_BENEATH`）がリンクを
+    /// 断ったとき、1 段ずつ開く OS でリンクに当たったときに呼ぶ（offload の中。設定の読み込みの検査も同じ関数で確かめる）。
+    ///
+    /// - 名前を 1 つずつ `O_NOFOLLOW` で開く。途中の段はディレクトリとして開いて積み重ねる（`..` は 1 つ戻す。ルートより上は
+    ///   [`leaves_root`] で断る）。
+    /// - 名前がシンボリックリンクなら（[`may_be_link`] の errno を [`is_link_at`] で確かめる）、そのリンクのあるディレクトリの
+    ///   fd から `readlinkat` で先を読む。相対の先は残りの前へつなぐ。絶対の先は、`canonical`（ルートを開いたときに
+    ///   正規化したパス）を名前の単位の前置きとして字句のまま外して残りの前へつなぎ、ルートの fd からやり直す（前置きは
+    ///   名前で引かない）。前置きでなければ [`leaves_root`] で断る。展開は [`MAX_LINKS`] 回まで（超えたら `ELOOP`）。
+    /// - 最後の `/`（リンクの先の最後の `/` も）はディレクトリを求める。最後の段のフラグは 1 段ずつ開く経路と同じ。
+    ///
+    /// 名前・パスでは何も開かない: 解決の途中で名前が入れ替えられても、開いた fd の下だけを開き、入れ替えた後のリンクは
+    /// そのリンクのあるディレクトリの fd から読む
+    pub(crate) fn resolve_beneath(
+        root: RawFd,
+        canonical: &Path,
+        rel: &[u8],
+    ) -> io::Result<(File, Metadata)> {
+        // 残りのパス（`path[pos..]`）。リンクの先はこの前へつなぐ
+        let mut path: Vec<u8> = rel.to_vec();
+        let mut pos = 0usize;
+        // ルートの下の開いたディレクトリ（空ならルートにいる）
+        let mut stack: Vec<OwnedFd> = Vec::new();
+        let mut links = 0u32;
+        let mut target = [0u8; LINK_BUF];
+        loop {
+            let cur = stack.last().map_or(root, |f| f.as_raw_fd());
+            let Some((start, end)) = next_component(&path, pos) else {
+                // 名前が尽きた: 今いるディレクトリそのもの
+                let fd = with_cstr(b".", |c| {
+                    openat(cur, c, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                })?;
+                return finish(fd);
+            };
+            let name = &path[start..end];
+            if name == b".." {
+                if stack.pop().is_none() {
+                    return Err(leaves_root());
+                }
+                pos = end;
+                continue;
+            }
+            let last = next_component(&path, end).is_none();
+            // 最後の名前の後ろに `/`（`/.` も）が残っていればディレクトリを求める
+            let want_dir = last && end < path.len();
+            let flags = if !last {
+                STEP_FLAGS
+            } else if want_dir {
+                LAST_FLAGS | libc::O_DIRECTORY
+            } else {
+                LAST_FLAGS
+            };
+            let opened = with_cstr(name, |c| match openat(cur, c, flags) {
+                Ok(fd) => Ok(Some(fd)),
+                Err(e) if may_be_link(&e) && is_link_at(cur, c).unwrap_or(false) => Ok(None),
+                Err(e) => Err(e),
+            })?;
+            match opened {
+                Some(fd) if last => return finish(fd),
+                Some(fd) => {
+                    if stack.len() >= MAX_DEPTH {
+                        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+                    }
+                    stack.push(fd);
+                    pos = end;
+                    #[cfg(test)]
+                    AFTER_STEP.with(|h| {
+                        if let Some(f) = h.borrow_mut().as_mut() {
+                            f(stack.len());
+                        }
+                    });
+                }
+                None => {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let n = with_cstr(name, |c| read_link_at(cur, c, &mut target))?;
+                    let t = &target[..n];
+                    let (head, restart) = if t[0] == b'/' {
+                        (strip_root(canonical, t).ok_or_else(leaves_root)?, true)
+                    } else {
+                        (t, false)
+                    };
+                    let tail = &path[end..];
+                    let mut next = Vec::with_capacity(head.len() + tail.len() + 1);
+                    next.extend_from_slice(head);
+                    // 先の最後の `/` はディレクトリを求める（`strip_root` は名前の単位で外すので、絶対の先の最後の `/`
+                    // を落とす。残す）
+                    if restart && t.ends_with(b"/") && !head.is_empty() && !head.ends_with(b"/") {
+                        next.push(b'/');
+                    }
+                    next.extend_from_slice(tail);
+                    if restart {
+                        stack.clear();
+                    }
+                    path = next;
+                    pos = 0;
+                }
+            }
         }
     }
 
@@ -304,12 +519,12 @@ mod unix {
             #[cfg(target_os = "linux")]
             if let Some(res) = super::linux::open_beneath(self.fd.as_raw_fd(), rel) {
                 return match res {
-                    Err(e) if super::linux::is_retry_hint(&e) => self.open_by_hint(rel),
+                    Err(e) if super::linux::is_retry_hint(&e) => self.resolve(rel),
                     other => other,
                 };
             }
             #[cfg(not(target_os = "freebsd"))]
-            self.walk_or_hint(rel)
+            self.walk_or_resolve(rel)
         }
 
         /// FreeBSD: `openat(2)` の `O_RESOLVE_BENEATH`
@@ -323,67 +538,48 @@ mod unix {
                 )
             })
             .and_then(finish);
-            // O_RESOLVE_BENEATH はルートの中を指す絶対シンボリックリンクも ENOTCAPABLE で断る（Linux の EXDEV と同じ）。
-            // capability mode の外だけ手掛かりの経路で開き直す（中では canonicalize できない）
+            // O_RESOLVE_BENEATH はルートの中を指す絶対シンボリックリンクも、ルートの上へ出て戻る `..` も ENOTCAPABLE で
+            // 断る（Linux の EXDEV と同じ）。fd からリンクを解決する経路で確かめ直す（capability mode の中でも外でも。
+            // 使う syscall は openat・fstatat・readlinkat で、どれもルートの fd の権利 CAP_LOOKUP・CAP_FSTAT の内。
+            // B-621 の 3 回目）
             match res {
-                Err(e)
-                    if e.raw_os_error() == Some(libc::ENOTCAPABLE)
-                        && !crate::security::capsicum::is_capability_mode() =>
-                {
-                    self.open_by_hint(rel)
-                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOTCAPABLE) => self.resolve(rel),
                 other => other,
             }
+        }
+
+        /// fd からリンクを解決する経路（[`resolve_beneath`]）でこのルートの下の `rel`（確かめ済み）を開く
+        fn resolve(&self, rel: &str) -> io::Result<(File, Metadata)> {
+            resolve_beneath(self.fd.as_raw_fd(), &self.canonical, rel.as_bytes())
         }
 
         /// テスト用: 1 段ずつ `O_NOFOLLOW` で開く経路（openat2 の無い OS・使えないときの経路。テストはどの OS でも）
         #[cfg(test)]
         pub(crate) fn open_walk(&self, rel: &str) -> io::Result<(File, Metadata)> {
             check_rel(rel)?;
-            self.walk_or_hint(rel)
+            self.walk_or_resolve(rel)
         }
 
-        /// 1 段ずつ開き、シンボリックリンクに当たったら手掛かりの経路で開き直す（`rel` は確かめ済み）
+        /// テスト用: 初めから fd からリンクを解決する経路で開く（カーネルの封じ込めが通す形も、この経路の結論を確かめる）
+        #[cfg(test)]
+        pub(crate) fn open_resolved(&self, rel: &str) -> io::Result<(File, Metadata)> {
+            check_rel(rel)?;
+            self.resolve(rel)
+        }
+
+        /// 1 段ずつ開き、リンクに当たったかもしれなければ（[`may_be_link`]）fd からリンクを解決する経路で開き直す（`rel` は
+        /// 確かめ済み。リンクでなかったときは、その経路も同じ誤りで断る）
         #[cfg(any(test, not(target_os = "freebsd")))]
-        fn walk_or_hint(&self, rel: &str) -> io::Result<(File, Metadata)> {
+        fn walk_or_resolve(&self, rel: &str) -> io::Result<(File, Metadata)> {
             match self.walk(rel.as_bytes()) {
-                Err(e) if is_symlink_refusal(&e) || step_hit_link(&e) => self.open_by_hint(rel),
+                Err(e) if may_be_link(&e) => self.resolve(rel),
                 other => other,
             }
         }
 
-        /// 手掛かりの経路: 開いたときに正規化したパスの下で `rel` を正規化し、その下にあることを確かめてから、残りを同じ
-        /// fd から 1 段ずつシンボリックリンクをたどらずに開く（ルートの中を指す絶対シンボリックリンク。名前では開かない）。
-        ///
-        /// 最後の `/`（ディレクトリを求める）は正規化で消えるので、開いたものがディレクトリかを確かめる（B-621 の 2 回目:
-        /// ファイルの名前に `/` を付けた要求を、正規化が `/` を落とす OS でファイルとして開かない）
-        // 理由付き allow: offload の中だけで呼ぶ（`open_file` と同じ）
-        #[allow(clippy::disallowed_methods)]
-        fn open_by_hint(&self, rel: &str) -> io::Result<(File, Metadata)> {
-            let outside = || {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "the path resolves outside of the static root",
-                )
-            };
-            let full: PathBuf = if rel.is_empty() {
-                self.canonical.to_path_buf()
-            } else {
-                self.canonical.join(rel)
-            };
-            let resolved = std::fs::canonicalize(&full)?;
-            let rest = resolved
-                .strip_prefix(&self.canonical)
-                .map_err(|_| outside())?;
-            // 正規化したパスの残りにシンボリックリンクは無いはず（あれば入れ替えられた: 開かない）
-            let (file, meta) = self.walk(rest.as_os_str().as_bytes())?;
-            if rel.ends_with('/') && !meta.is_dir() {
-                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-            }
-            Ok((file, meta))
-        }
-
-        /// `rel`（確かめ済み・正規化済み）を 1 段ずつ開く。シンボリックリンクは途中の段も最後の段もたどらない
+        /// `rel`（確かめ済み）を 1 段ずつ開く。シンボリックリンクは途中の段も最後の段もたどらない（リンクの無い木の速い
+        /// 経路。確保しない）
+        #[cfg(any(test, not(target_os = "freebsd")))]
         fn walk(&self, rel: &[u8]) -> io::Result<(File, Metadata)> {
             let (body, want_dir) = match rel.strip_suffix(b"/") {
                 Some(b) => (b, true),
@@ -416,16 +612,6 @@ mod unix {
             }
             finish(cur.expect("at least one component"))
         }
-    }
-
-    /// `O_DIRECTORY | O_NOFOLLOW` の段がシンボリックリンクに当たると `ENOTDIR` を返す OS がある: Linux の途中の段
-    /// （`O_PATH` と `O_NOFOLLOW` はリンクそのものを開けるので `O_DIRECTORY` が断る）と、macOS（`O_DIRECTORY` を
-    /// `O_NOFOLLOW` より先に確かめる。B-621 の 2 回目: macOS の単体試験で、ルートの中を指す途中のリンク
-    /// `current/css/a.css` と `current/` が `ENOTDIR` のまま 404 になっていた）。どの OS でも手掛かりの経路で確かめ直す
-    /// （ファイルの下を求めたときも同じ errno なので、そのときは手掛かりの経路も開けずに断る）
-    #[cfg(any(test, not(target_os = "freebsd")))]
-    fn step_hit_link(e: &io::Error) -> bool {
-        e.raw_os_error() == Some(libc::ENOTDIR)
     }
 
     #[cfg(target_os = "linux")]
@@ -510,7 +696,7 @@ mod linux {
     }
 
     /// このパスだけ `RESOLVE_BENEATH` が安全側に断った（`EXDEV`: 絶対シンボリックリンクはリンク先によらず断る。`ELOOP`:
-    /// マジックリンク・入れ子が深すぎるリンク）。手掛かりの経路で確かめ直す
+    /// マジックリンク・入れ子が深すぎるリンク）。fd からリンクを解決する経路（`unix::resolve_beneath`）で確かめ直す
     pub(super) fn is_retry_hint(e: &io::Error) -> bool {
         matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::ELOOP))
     }
@@ -686,7 +872,7 @@ pub(crate) use other::RootDir;
 
 #[cfg(not(unix))]
 mod other {
-    use super::{check_rel, File, Metadata};
+    use super::{check_rel, leaves_root, File, Metadata};
     use std::io;
     use std::path::Path;
 
@@ -735,10 +921,7 @@ mod other {
             };
             let resolved = std::fs::canonicalize(&full)?;
             if !resolved.starts_with(&self.canonical) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "the path resolves outside of the static root",
-                ));
+                return Err(leaves_root());
             }
             // CreateFileW はディレクトリを FILE_FLAG_BACKUP_SEMANTICS 無しでは開けない（ルートそのもの・ディレクトリの
             // URL のため。通常ファイルの open には影響しない）
@@ -873,7 +1056,7 @@ mod tests {
     /// `..data -> ..ts1`、`robots.txt -> ..data/robots.txt`）。`..` で始まる名前は `..` そのものではないので断らない
     /// （断るのはちょうど `..` の名前だけ。ここで固定する）。名前のリンクは中のリンク（`..data`）をたどって開け、kubelet と
     /// 同じ更新（`..ts2` に書き、`..data_tmp -> ..ts2` を `..data` の上へ差し替え、`..ts1` を消す）の後は新しい版を開く。
-    /// openat2 の経路と 1 段ずつの経路（openat2 の無い OS は手掛かりの経路 `open_by_hint` を通る）で同じ結論
+    /// openat2 の経路と 1 段ずつの経路（openat2 の無い OS は名前のリンクを fd からリンクを解決する経路で開く）で同じ結論
     #[cfg(unix)]
     #[test]
     fn kubernetes_configmap_volume_layout_opens_through_dot_dot_data() {
@@ -980,8 +1163,318 @@ mod tests {
         }
     }
 
-    /// B-432・T4（B-621）: 開いた後で途中の段をルートの外へのシンボリックリンクへ入れ替えても外を開かない（手掛かりの
-    /// 経路は名前で開かず、同じ fd から 1 段ずつたどらずに開く）。設定から外れたルートの手元のハンドルでも同じ
+    /// fd からリンクを解決する経路だけで開く（カーネルの封じ込めが通す形もこの経路の結論を確かめる）
+    #[cfg(unix)]
+    fn read_resolved(dir: &RootDir, rel: &str) -> io::Result<String> {
+        let (mut f, meta) = dir.open_resolved(rel)?;
+        if !meta.is_file() {
+            return Ok(String::from("<dir>"));
+        }
+        let mut s = String::new();
+        f.read_to_string(&mut s)?;
+        Ok(s)
+    }
+
+    /// どの経路で開いたか（試験の表の名前）と、その結果
+    #[cfg(unix)]
+    fn read_all(dir: &RootDir, rel: &str) -> Vec<(&'static str, io::Result<String>)> {
+        vec![
+            ("open_file", read(dir, rel)),
+            ("walk", read_walk(dir, rel)),
+            ("resolve", read_resolved(dir, rel)),
+        ]
+    }
+
+    /// 表の 1 行の期待（配る中身・ルートの外へ出るので断る・ほかの理由で断る・無い）
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    enum Want {
+        Serves(&'static str),
+        Leaves,
+        Refused,
+        NotFound,
+    }
+
+    /// 表の行をどの経路でも確かめる
+    #[cfg(unix)]
+    fn check_rows(dir: &RootDir, rows: &[(&str, &str, Want)]) {
+        for (shape, rel, want) in rows {
+            for (how, got) in read_all(dir, rel) {
+                match (want, &got) {
+                    (Want::Serves(s), Ok(body)) if body == s => {}
+                    (Want::Leaves, Err(e)) if is_leaves_root(e) => {}
+                    (Want::Refused, Err(e))
+                        if e.kind() != io::ErrorKind::NotFound && !is_leaves_root(e) => {}
+                    (Want::NotFound, Err(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                    _ => panic!("{shape} ({rel:?}) via {how}: want {want:?}, got {got:?}"),
+                }
+            }
+        }
+    }
+
+    /// B-621 の 3 回目（R3-A）: リンクの形ごとの結論。ルートの中にとどまるリンク（隣・下のディレクトリ・連なり・ConfigMap・
+    /// ルートの中での `..`・ルートの正規化したパスで始まる絶対リンク・ディレクトリへのリンク）はたどり、ルートの上へ出る
+    /// `..`（出て戻るものも）・ルートの外の絶対リンク・文字列としてだけルートのパスで始まる絶対リンク・ループは断る。
+    /// 先の無いリンクは無い（404）。ファイルの名前に `/` を付けた要求は開かない
+    #[cfg(unix)]
+    #[test]
+    fn link_shapes_resolve_beneath_the_root_only() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("cm/..ts1")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::create_dir_all(base.join("rootx")).unwrap();
+        fs::write(root.join("x.txt"), "x").unwrap();
+        fs::write(root.join("sub/y.txt"), "y").unwrap();
+        fs::write(root.join("sub/z.txt"), "z").unwrap();
+        fs::write(root.join("cm/..ts1/robots.txt"), "cm").unwrap();
+        fs::write(base.join("outside/secret.txt"), "secret").unwrap();
+        fs::write(base.join("rootx/secret.txt"), "secret-x").unwrap();
+        let link = |target: &Path, name: &str| symlink(target, root.join(name)).unwrap();
+        let rel = |target: &str, name: &str| symlink(target, root.join(name)).unwrap();
+        rel("x.txt", "sibling.txt");
+        rel("sub/y.txt", "into_sub.txt");
+        rel("chain2", "chain1");
+        rel("chain3.txt", "chain2");
+        rel("x.txt", "chain3.txt");
+        rel("..ts1", "cm/..data");
+        rel("..data/robots.txt", "cm/robots.txt");
+        rel("../x.txt", "sub/up.txt");
+        rel("../outside/secret.txt", "esc.txt");
+        rel("../root/x.txt", "esc_back.txt");
+        link(&root.join("x.txt"), "abs_in.txt");
+        link(&root, "abs_root");
+        link(&base.join("outside/secret.txt"), "abs_out.txt");
+        link(&base.join("rootx/secret.txt"), "abs_prefix.txt");
+        link(&root.join("../outside/secret.txt"), "abs_dotdot.txt");
+        rel("loop_b", "loop_a");
+        rel("loop_a", "loop_b");
+        rel("self", "self");
+        rel("nope.txt", "dangling.txt");
+        rel("sub", "dir_link");
+        rel("sub/", "dir_link_slash");
+        link(&root.join("sub/"), "abs_sub_slash");
+        link(&root.join("x.txt/"), "abs_file_slash");
+        let dir = open_dir_for_test(&root);
+        check_rows(
+            &dir,
+            &[
+                ("sibling", "sibling.txt", Want::Serves("x")),
+                ("into a subdirectory", "into_sub.txt", Want::Serves("y")),
+                ("chain", "chain1", Want::Serves("x")),
+                ("ConfigMap", "cm/robots.txt", Want::Serves("cm")),
+                (".. inside the root", "sub/up.txt", Want::Serves("x")),
+                (".. escaping", "esc.txt", Want::Leaves),
+                (".. leaving and coming back", "esc_back.txt", Want::Leaves),
+                ("absolute inside", "abs_in.txt", Want::Serves("x")),
+                (
+                    "absolute to the root",
+                    "abs_root/sub/z.txt",
+                    Want::Serves("z"),
+                ),
+                ("absolute outside", "abs_out.txt", Want::Leaves),
+                (
+                    "absolute, a string prefix only",
+                    "abs_prefix.txt",
+                    Want::Leaves,
+                ),
+                ("absolute through ..", "abs_dotdot.txt", Want::Leaves),
+                ("loop", "loop_a", Want::Refused),
+                ("self loop", "self", Want::Refused),
+                ("dangling", "dangling.txt", Want::NotFound),
+                ("link to a directory", "dir_link", Want::Serves("<dir>")),
+                ("link to a directory, /", "dir_link/", Want::Serves("<dir>")),
+                (
+                    "through a link to a directory",
+                    "dir_link/z.txt",
+                    Want::Serves("z"),
+                ),
+                (
+                    "target ending in /",
+                    "dir_link_slash/z.txt",
+                    Want::Serves("z"),
+                ),
+                (
+                    "absolute target ending in /",
+                    "abs_sub_slash/z.txt",
+                    Want::Serves("z"),
+                ),
+                (
+                    "absolute target ending in /, a directory",
+                    "abs_sub_slash",
+                    Want::Serves("<dir>"),
+                ),
+                (
+                    "absolute target ending in /, a file",
+                    "abs_file_slash",
+                    Want::Refused,
+                ),
+                ("a file with /", "sibling.txt/", Want::Refused),
+                ("a file with / (no link)", "x.txt/", Want::Refused),
+            ],
+        );
+    }
+
+    /// B-621 の 3 回目（R3-A。見直しの single-file-containment-3）: 開いたルートのディレクトリを名前ごと入れ替えられても
+    /// （`www` を `www.x` へ移し、別の `www` を作る）、リンクは開いたディレクトリの中のものを、開いたディレクトリの fd から
+    /// 読んで解決する。新しい `www` のリンクを読んで、古いディレクトリの別のファイル（`secret.key`）を配らない。
+    ///
+    /// 以前（2 回目まで）の手掛かりの経路は、開いたときに正規化したパスを名前で `canonicalize` したので、新しい `www` の
+    /// リンクの先の名前（`secret.key`）を古いディレクトリの fd の下で開いた
+    #[cfg(unix)]
+    #[test]
+    fn replaced_directory_never_serves_another_file_of_the_old_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let www = base.join("www");
+        fs::create_dir_all(&www).unwrap();
+        fs::write(www.join("robots-v2.txt"), "robots-v2").unwrap();
+        fs::write(www.join("secret.key"), "old-secret").unwrap();
+        symlink(www.join("robots-v2.txt"), www.join("robots.txt")).unwrap();
+        symlink("robots-v2.txt", www.join("rel_robots.txt")).unwrap();
+        let dir = open_dir_for_test(&www);
+        for rel in ["robots.txt", "rel_robots.txt"] {
+            for (how, got) in read_all(&dir, rel) {
+                assert_eq!(got.unwrap(), "robots-v2", "{rel} via {how} before");
+            }
+        }
+        // 名前ごと入れ替える（fd は元のディレクトリのまま）
+        fs::rename(&www, base.join("www.x")).unwrap();
+        fs::create_dir_all(&www).unwrap();
+        fs::write(www.join("secret.key"), "").unwrap();
+        symlink(www.join("secret.key"), www.join("robots.txt")).unwrap();
+        symlink("secret.key", www.join("rel_robots.txt")).unwrap();
+        for rel in ["robots.txt", "rel_robots.txt"] {
+            for (how, got) in read_all(&dir, rel) {
+                assert!(
+                    matches!(&got, Ok(s) if s == "robots-v2"),
+                    "{rel} via {how} after the directory was replaced: {got:?} (want the old directory's own link target)"
+                );
+            }
+        }
+    }
+
+    /// B-621 の 3 回目（R3-A）: 解決の途中で名前を入れ替える（試験の掛け金 `AFTER_STEP` が、途中の段のディレクトリを開いた
+    /// 直後に入れ替える）。次の段をルートの外への絶対・相対のリンクに替えても外は開かない（そのリンクは開いたディレクトリの
+    /// fd から読み、ルートの外なので断る）。中への別のリンクに替えればそちらを開く。開いた段のディレクトリそのものを名前ごと
+    /// 入れ替えても、開いた fd の下だけを開く（新しいディレクトリの中身を混ぜない）
+    #[cfg(unix)]
+    #[test]
+    fn component_swapped_for_a_link_mid_walk_never_leaves_the_root() {
+        use std::os::unix::fs::symlink;
+        use std::path::{Path, PathBuf};
+        fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let tmp = tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let root = base.join("root");
+            fs::create_dir_all(root.join("a/b")).unwrap();
+            fs::create_dir_all(root.join("a/b2")).unwrap();
+            fs::create_dir_all(base.join("outside/b")).unwrap();
+            fs::write(root.join("a/b/c.txt"), "inside").unwrap();
+            fs::write(root.join("a/b2/c.txt"), "inside-b2").unwrap();
+            fs::write(base.join("outside/b/c.txt"), "secret").unwrap();
+            symlink("a", root.join("lnk")).unwrap();
+            (tmp, base, root)
+        }
+        /// 深さ `at` の段を開いた直後に 1 回だけ `swap` を呼んで、`rel` を fd からリンクを解決する経路で開く
+        fn run(
+            root: &Path,
+            rel: &str,
+            at: usize,
+            swap: impl FnOnce() + 'static,
+        ) -> io::Result<String> {
+            let dir = open_dir_for_test(root);
+            let mut swap = Some(swap);
+            super::unix::AFTER_STEP.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |depth| {
+                    if depth == at {
+                        if let Some(f) = swap.take() {
+                            f();
+                        }
+                    }
+                }))
+            });
+            let got = read_resolved(&dir, rel);
+            super::unix::AFTER_STEP.with(|h| *h.borrow_mut() = None);
+            got
+        }
+        let swap_b = |root: &Path, target: PathBuf| {
+            let root = root.to_path_buf();
+            move || {
+                fs::rename(root.join("a/b"), root.join("a/b.real")).unwrap();
+                symlink(&target, root.join("a/b")).unwrap();
+            }
+        };
+        // 次の段を外への絶対リンクに
+        let (_t, base, root) = fixture();
+        let got = run(
+            &root,
+            "lnk/b/c.txt",
+            1,
+            swap_b(&root, base.join("outside/b")),
+        );
+        assert!(
+            matches!(&got, Err(e) if is_leaves_root(e)),
+            "absolute: {got:?}"
+        );
+        // 外への相対リンクに
+        let (_t, _base, root) = fixture();
+        let got = run(
+            &root,
+            "lnk/b/c.txt",
+            1,
+            swap_b(&root, PathBuf::from("../../outside/b")),
+        );
+        assert!(
+            matches!(&got, Err(e) if is_leaves_root(e)),
+            "relative: {got:?}"
+        );
+        // 中の別のディレクトリへのリンクに
+        let (_t, _base, root) = fixture();
+        let got = run(&root, "lnk/b/c.txt", 1, swap_b(&root, PathBuf::from("b2")));
+        assert_eq!(got.unwrap(), "inside-b2", "a link inside");
+        // 開いた段（a）を名前ごと入れ替える: 古い a の fd の下を開き続ける
+        let (_t, _base, root) = fixture();
+        let r = root.clone();
+        let got = run(&root, "lnk/b/c.txt", 1, move || {
+            fs::rename(r.join("a"), r.join("a.old")).unwrap();
+            fs::create_dir_all(r.join("a/b")).unwrap();
+            fs::write(r.join("a/b/c.txt"), "replaced").unwrap();
+        });
+        assert_eq!(got.unwrap(), "inside", "the opened directory was replaced");
+    }
+
+    /// B-621 の 3 回目（R3-A）: リンクの展開は 40 回まで（連なりの 40 本目までは開き、41 本目で `ELOOP`）
+    #[cfg(unix)]
+    #[test]
+    fn link_expansions_are_bounded() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("end.txt"), "end").unwrap();
+        // l0 -> l1 -> ... -> l40 -> end.txt（l0 から数えて 41 本）
+        symlink("end.txt", root.join("l40")).unwrap();
+        for i in (0..40).rev() {
+            symlink(format!("l{}", i + 1), root.join(format!("l{i}"))).unwrap();
+        }
+        let dir = open_dir_for_test(&root);
+        assert_eq!(read_resolved(&dir, "l1").unwrap(), "end", "40 links");
+        let got = read_resolved(&dir, "l0");
+        assert_eq!(
+            got.as_ref().err().and_then(|e| e.raw_os_error()),
+            Some(libc::ELOOP),
+            "41 links: {got:?}"
+        );
+    }
+
+    /// B-432・T4（B-621）: 開いた後で途中の段をルートの外へのシンボリックリンクへ入れ替えても外を開かない（fd からリンクを
+    /// 解決する経路も名前で開かず、同じ fd から 1 段ずつ開き、リンクはそのリンクのあるディレクトリの fd から読む）。設定から
+    /// 外れたルートの手元のハンドルでも同じ
     #[cfg(unix)]
     #[test]
     fn swapped_component_never_opens_outside() {
