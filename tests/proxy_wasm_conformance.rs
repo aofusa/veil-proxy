@@ -654,7 +654,12 @@ async fn b408_pseudo_headers_are_visible_and_read_only() {
         scheme: "https",
         protocol: "HTTP/2",
         start: std::time::Instant::now(),
-        client_ip: "192.0.2.7".into(),
+        conn: Some(std::sync::Arc::new(veil::wasm::ConnAddrs {
+            peer: "192.0.2.7:40000".parse().unwrap(),
+            local: None,
+            local_read: true,
+        })),
+        attrs: veil::wasm::attr_group::ALL,
     });
     ctx.set_response(201, vec![(b"x-b".to_vec(), b"2".to_vec())]);
     let mut h = Harness::with_ctx(ctx).await;
@@ -866,7 +871,12 @@ async fn f336_log_phase_maps_are_read_only() {
         scheme: "https",
         protocol: "HTTP/2",
         start: std::time::Instant::now(),
-        client_ip: "192.0.2.1".into(),
+        conn: Some(std::sync::Arc::new(veil::wasm::ConnAddrs {
+            peer: "192.0.2.1:40000".parse().unwrap(),
+            local: None,
+            local_read: true,
+        })),
+        attrs: veil::wasm::attr_group::ALL,
     });
     // ログの段の context は要求の属性と要求の行だけを持つ（クライアントのアドレスは要求の属性から）
     ctx.set_request_line("GET".into(), "/p".into());
@@ -897,7 +907,7 @@ async fn f336_log_phase_maps_are_read_only() {
     );
     assert_eq!(
         h.property(b"source\0address").await,
-        (PROXY_RESULT_OK, b"192.0.2.1".to_vec())
+        (PROXY_RESULT_OK, b"192.0.2.1:40000".to_vec())
     );
     assert_eq!(
         h.header_value(HTTP_REQUEST_HEADERS, b":authority").await,
@@ -1049,7 +1059,12 @@ async fn f338_request_time_is_the_request_start() {
         start: Instant::now()
             .checked_sub(ago)
             .expect("monotonic clock older than 10s"),
-        client_ip: "192.0.2.7".into(),
+        conn: Some(std::sync::Arc::new(veil::wasm::ConnAddrs {
+            peer: "192.0.2.7:40000".parse().unwrap(),
+            local: None,
+            local_read: true,
+        })),
+        attrs: veil::wasm::attr_group::ALL,
     });
     let mut h = Harness::with_ctx(ctx).await;
     let (status, value) = h.property(b"request\0time").await;
@@ -1065,6 +1080,144 @@ async fn f338_request_time_is_the_request_start() {
     let (_, again) = h.property(b"request\0time").await;
     let t2 = i64::from_le_bytes(again.as_slice().try_into().expect("8 bytes"));
     assert!((t2 - t).abs() < tolerance, "{t} {t2}");
+}
+
+/// B-562・B-563・B-564: 接続・要求の大きさ・応答の出どころのプロパティを、ゲストの `proxy_get_property` で Envoy v1.36.0
+/// （`source/extensions/filters/common/expr/context.cc` と `source/extensions/common/wasm/context.cc` の `serializeValue`）と
+/// 同じ型と形で読む: アドレスは `ip:port` の文字列（IPv6 は `[ip]:port`）、ポート・大きさは 8 バイトのリトルエンディアンの
+/// int、`request.duration` はナノ秒の int64。値の無いもの（ログの段の前の `request.duration`・応答の前の
+/// `response.code_details`）は `NotFound`
+#[tokio::test]
+async fn b562_b564_connection_size_and_details_properties() {
+    use veil::wasm::{CodeDetails, RequestInfo};
+    let ok = |v: &[u8]| (PROXY_RESULT_OK, v.to_vec());
+    let int = |n: u64| (PROXY_RESULT_OK, n.to_le_bytes().to_vec());
+    let not_found = (PROXY_RESULT_NOT_FOUND, Vec::new());
+
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    ctx.set_request("POST".into(), "/p".into(), vec![], "192.0.2.1".into());
+    ctx.request_info = Some(RequestInfo {
+        authority: "example.com".into(),
+        scheme: "https",
+        protocol: "HTTP/2",
+        start: std::time::Instant::now(),
+        conn: Some(std::sync::Arc::new(veil::wasm::ConnAddrs {
+            peer: "192.0.2.1:51000".parse().unwrap(),
+            local: Some("[2001:db8::1]:8443".parse().unwrap()),
+            local_read: true,
+        })),
+        attrs: veil::wasm::attr_group::ALL,
+    });
+    ctx.request_sizes = veil::wasm::RequestSizes {
+        header: 60,
+        body: 7,
+    };
+    let mut h = Harness::with_ctx(ctx).await;
+    assert_eq!(h.property(b"source\0address").await, ok(b"192.0.2.1:51000"));
+    assert_eq!(h.property(b"source\0port").await, int(51000));
+    assert_eq!(
+        h.property(b"destination\0address").await,
+        ok(b"[2001:db8::1]:8443")
+    );
+    assert_eq!(h.property(b"destination\0port").await, int(8443));
+    assert_eq!(h.property(b"request\0size").await, int(7));
+    assert_eq!(h.property(b"request\0total_size").await, int(67));
+    assert_eq!(h.property(b"request\0duration").await, not_found);
+    assert_eq!(h.property(b"response\0code_details").await, not_found);
+
+    h.store.data_mut().http_ctx.code_details = Some(CodeDetails::Static("via_upstream"));
+    assert_eq!(
+        h.property(b"response\0code_details").await,
+        ok(b"via_upstream")
+    );
+    h.store.data_mut().http_ctx.log_phase = true;
+    let (status, value) = h.property(b"request\0duration").await;
+    assert_eq!(status, PROXY_RESULT_OK);
+    assert_eq!(
+        value.len(),
+        8,
+        "request.duration must be an int64: {value:?}"
+    );
+    assert!(i64::from_le_bytes(value.try_into().unwrap()) >= 0);
+
+    record(
+        "B-562・B-563・B-564: 接続・要求の大きさ・応答の出どころのプロパティ",
+        Conformance::Implemented,
+        "source/destination は ip:port と int のポート、request.size・total_size は int、request.duration はログの段の ns。応答の前の response.code_details は NotFound",
+    );
+}
+
+/// B-562・B-563・B-564・F-347: 属性は `allowed_properties` が許すときだけ読める。既定（空）のモジュールはどの属性も
+/// `NotFound`（ルートの経路はどのモジュールも読めない群の値を作らないが、作ってもモジュールからは読めない）、`"*"` の
+/// モジュールは全部を読める。`plugin_vm_id` は Envoy の既定（`vm_config.vm_id` を書かないとき）と同じ空の文字列
+#[tokio::test]
+async fn b562_attributes_follow_allowed_properties() {
+    use veil::wasm::{CodeDetails, ConnAddrs, RequestInfo};
+    const NAMES: [&[u8]; 9] = [
+        b"source\0address",
+        b"source\0port",
+        b"destination\0address",
+        b"destination\0port",
+        b"request\0size",
+        b"request\0total_size",
+        b"response\0code_details",
+        b"plugin_vm_id",
+        b"request\0path",
+    ];
+    for (caps, allowed) in [
+        (ModuleCapabilities::default(), false),
+        (Harness::all_caps(), true),
+    ] {
+        let mut ctx = HttpContext::new(1, caps);
+        ctx.set_request("POST".into(), "/p".into(), vec![], "192.0.2.1".into());
+        ctx.request_info = Some(RequestInfo {
+            authority: "example.com".into(),
+            scheme: "https",
+            protocol: "HTTP/1.1",
+            start: std::time::Instant::now(),
+            conn: Some(std::sync::Arc::new(ConnAddrs {
+                peer: "192.0.2.1:51000".parse().unwrap(),
+                local: Some("192.0.2.9:8443".parse().unwrap()),
+                local_read: true,
+            })),
+            attrs: veil::wasm::attr_group::ALL,
+        });
+        ctx.request_sizes = veil::wasm::RequestSizes {
+            header: 60,
+            body: 7,
+        };
+        ctx.code_details = Some(CodeDetails::Static("via_upstream"));
+        let mut h = Harness::with_ctx(ctx).await;
+        for name in NAMES {
+            let (status, value) = h.property(name).await;
+            let what = String::from_utf8_lossy(name).replace('\0', ".");
+            if allowed {
+                assert_eq!(status, PROXY_RESULT_OK, "{what}");
+            } else {
+                assert_eq!(
+                    (status, value),
+                    (PROXY_RESULT_NOT_FOUND, Vec::new()),
+                    "{what}"
+                );
+            }
+        }
+        if allowed {
+            assert_eq!(
+                h.property(b"plugin_vm_id").await,
+                (PROXY_RESULT_OK, Vec::new())
+            );
+            assert_eq!(
+                h.property(b"destination\0address").await,
+                (PROXY_RESULT_OK, b"192.0.2.9:8443".to_vec())
+            );
+        }
+    }
+
+    record(
+        "B-562・F-347: allowed_properties と属性、plugin_vm_id",
+        Conformance::Implemented,
+        "allowed_properties = [] のモジュールは接続・大きさ・出どころの属性も NotFound、\"*\" は全部を読める。plugin_vm_id は空の文字列（Envoy の既定）",
+    );
 }
 
 #[tokio::test]

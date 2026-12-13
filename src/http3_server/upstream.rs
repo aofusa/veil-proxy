@@ -22,7 +22,7 @@ pub struct BackendProxyResult {
 
 /// B-38: HTTP/3 経路で WASM on_response_headers を適用する
 #[cfg(feature = "wasm")]
-pub(super) async fn apply_h3_wasm_response_headers(
+pub(super) async fn apply_h3_wasm_response_headers<const UPSTREAM: bool>(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     status: u16,
     header_store: Vec<(Vec<u8>, Vec<u8>)>,
@@ -34,6 +34,8 @@ pub(super) async fn apply_h3_wasm_response_headers(
     let Some(wasm_engine) = wasm_modules.engine() else {
         return Ok(header_store);
     };
+    // B-564: 応答の出どころ（`response.code_details`。`UPSTREAM` は呼び出し元が型で決める。Wasm の無いルートは上で返る）
+    wasm_modules.set_response_origin(UPSTREAM);
 
     // ヘッダはエンジンへムーブする（エンジンは成功でも失敗でも回収して返す。F-43）
     match wasm_engine
@@ -365,6 +367,9 @@ pub async fn run_http3_server_async(
     });
     let socket = Rc::new(socket);
     let local_addr = bind_addr;
+    // B-562: Proxy-Wasm の `destination.address`（要求ごとに読まない）
+    #[cfg(feature = "wasm")]
+    configure_local_addr(local_addr);
 
     // F-149(B.9): F-28 より前の外部ランタイムの名前ではなく、ビルドバックエンドに応じて実態の
     // ランタイム名（io_uring / readiness reactor）を報告する（build.rs 発行の cfg、

@@ -132,6 +132,25 @@ fn storage_to_sockaddr(buf: &[u8]) -> io::Result<SocketAddr> {
     Err(io::Error::other("unsupported address family"))
 }
 
+/// ソケット `fd` の自分の側のアドレス（`getsockname`）。ストリームを持たない呼び出し元（HTTP/2 の要求のタスク）が、
+/// 接続の fd だけで読む（Proxy-Wasm の `destination.address`。B-562）
+pub fn socket_local_addr(fd: RawFd) -> io::Result<SocketAddr> {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len() as i32;
+    // SAFETY: buf と len は生存する可変領域で len は buf の大きさ。閉じたソケットならエラーを返すだけ。
+    let ret = unsafe {
+        getsockname(
+            win::to_socket(fd),
+            buf.as_mut_ptr() as *mut SOCKADDR,
+            &mut len,
+        )
+    };
+    if ret == SOCKET_ERROR {
+        return Err(last_wsa_error());
+    }
+    storage_to_sockaddr(&buf)
+}
+
 /// ノンブロッキングソケットを作成する。
 pub(crate) fn create_nonblocking_socket(domain: i32) -> io::Result<RawFd> {
     ensure_wsa_started();

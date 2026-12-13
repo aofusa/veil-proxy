@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::wasm_plugin_config::{ModuleRef, PluginConfiguration};
+use crate::wasm_plugin_config::{ModuleList, ModuleRef, PluginConfiguration};
 
 #[cfg(veil_ktls)]
 use crate::ktls_rustls::{KtlsClientStream, KtlsServerStream, RustlsConnector};
@@ -528,7 +528,7 @@ pub struct Route {
     /// `load_backend` はリクエストごとに呼ばれる（B-64）ため、ここで事前計算して
     /// Arc 共有する（ホットパスでの合成・アロケーションを避ける）。
     #[serde(skip)]
-    pub resolved_modules: Option<Arc<Vec<ModuleRef>>>,
+    pub resolved_modules: Option<Arc<ModuleList>>,
 
     /// 設定ロード時に解決済みの Backend（F-159）。ワーカーのルートの表（F-321）は
     /// `load_backend` でこれを clone（Arc 参照カウント増分のみ）して持つ。

@@ -22,8 +22,10 @@ pub(crate) enum PropertyValue {
     StrPrefix(Arc<str>, usize),
     /// 定数
     Static(&'static [u8]),
-    /// 8 バイトのリトルエンディアンの整数（Envoy の int・uint・timestamp の形。F-338: 確保しない）
+    /// 8 バイトのリトルエンディアンの整数（Envoy の int・uint・timestamp・duration の形。F-338: 確保しない）
     Num([u8; 8]),
+    /// その場で書いたアドレス（`ip:port`。B-562: 確保しない）
+    Addr(AddrText),
     /// その場で作った値
     Owned(Vec<u8>),
 }
@@ -36,9 +38,74 @@ impl PropertyValue {
             PropertyValue::StrPrefix(s, n) => s.as_bytes().get(..*n).unwrap_or_default(),
             PropertyValue::Static(b) => b,
             PropertyValue::Num(n) => n,
+            PropertyValue::Addr(a) => a.as_bytes(),
             PropertyValue::Owned(v) => v,
         }
     }
+}
+
+/// `ip:port`（IPv6 は `[ip]:port`。Envoy のアドレスの文字列と同じ形）をスタックのバッファに書いたもの（B-562）
+pub(crate) struct AddrText {
+    /// 最も長いものは IPv6 の `[` + 45 + `]:` + 5 = 53 バイト
+    buf: [u8; 56],
+    len: u8,
+}
+
+impl AddrText {
+    /// IPv4 は書式化の機構（`core::fmt`）を通さずに 1 桁ずつ書く（`source.address` を要求ごとに読むフィルタの費用。
+    /// `write!` は 1 回で千命令を超える）。IPv6 の省略（`::`）は標準の書式に任せる。IPv6 のスコープ ID は付けない（Envoy と同じ）
+    pub(crate) fn new(addr: std::net::SocketAddr) -> Self {
+        let mut t = Self {
+            buf: [0; 56],
+            len: 0,
+        };
+        let mut n = match addr {
+            std::net::SocketAddr::V4(a) => {
+                let [a0, a1, a2, a3] = a.ip().octets();
+                let mut n = push_octet(&mut t.buf, 0, a0);
+                for o in [a1, a2, a3] {
+                    t.buf[n] = b'.';
+                    n = push_octet(&mut t.buf, n + 1, o);
+                }
+                n
+            }
+            std::net::SocketAddr::V6(a) => {
+                use std::io::Write;
+                t.buf[0] = b'[';
+                let mut cur = std::io::Cursor::new(&mut t.buf[1..]);
+                // 45 バイト（IPv6 の表記の最大）は 55 バイトに収まるので失敗しない
+                let _ = write!(cur, "{}", a.ip());
+                let n = 1 + cur.position() as usize;
+                t.buf[n] = b']';
+                n + 1
+            }
+        };
+        t.buf[n] = b':';
+        n += 1;
+        let mut port = itoa::Buffer::new();
+        let port = port.format(addr.port()).as_bytes();
+        t.buf[n..n + port.len()].copy_from_slice(port);
+        t.len = (n + port.len()) as u8;
+        t
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..usize::from(self.len)]
+    }
+}
+
+/// `buf[n..]` に 0〜255 を 10 進で書き、書いた後の位置を返す
+fn push_octet(buf: &mut [u8; 56], mut n: usize, o: u8) -> usize {
+    if o >= 100 {
+        buf[n] = b'0' + o / 100;
+        n += 1;
+    }
+    if o >= 10 {
+        buf[n] = b'0' + (o / 10) % 10;
+        n += 1;
+    }
+    buf[n] = b'0' + o % 10;
+    n + 1
 }
 
 /// Envoy の int（64 ビット）の形（8 バイトのリトルエンディアン。F-338）
@@ -61,6 +128,22 @@ fn request_time_nanos(start: Option<Instant>) -> i64 {
     // 経過を先に測ってから壁時計を読む（逆にすると、間の時間だけ開始より前の値になる）
     let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
     unix_nanos_before(SystemTime::now(), elapsed)
+}
+
+/// 要求の属性の接続の両端（B-562。要求の属性が無い・ルートのどのモジュールも接続の属性を読めなければ `None`）
+fn conn(state: &HostState) -> Option<&crate::wasm::ConnAddrs> {
+    state.http_ctx.request_info.as_ref()?.conn.as_deref()
+}
+
+/// 要求の属性の群 `group` の値が context にあるか（B-563・B-564）。群の値は群のあるルートでだけ段の始まりに置き直し、
+/// 戻さない（[`crate::wasm::HttpContext::code_details`]）ので、群の無いルートでは置いていない（前の要求の）値を見せない。
+/// 要求の属性の無い context（メッシュ・試験）は群を持たない（値は置いたものだけ）
+fn has_group(state: &HostState, group: u8) -> bool {
+    state
+        .http_ctx
+        .request_info
+        .as_ref()
+        .is_none_or(|i| i.attrs & group != 0)
 }
 
 /// Get property value by path
@@ -97,8 +180,35 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
         "request.time" => Some(PropertyValue::Num(
             request_time_nanos(state.http_ctx.request_info.as_ref().map(|i| i.start)).to_le_bytes(),
         )),
-        // 値は要求の本文の長さ（Envoy は受けたバイト数とヘッダの大きさの和。形だけ揃えた。F-338）
-        "request.total_size" => Some(int(state.http_ctx.request_body.len() as u64)),
+        // B-563: 要求ヘッダの大きさ（名前と値の長さの和。擬似ヘッダを含む）と本文のバイト数の和（Envoy の
+        // `bytesReceived` + `HeaderMap::byteSize`）。どの段でも同じ値。要求の属性の無い context（メッシュ）は今までどおり
+        // 本文の段の本文の長さ
+        "request.total_size" => Some(int(match &state.http_ctx.request_info {
+            Some(info) if info.attrs & crate::wasm::attr_group::SIZES != 0 => {
+                let sizes = state.http_ctx.request_sizes;
+                u64::from(sizes.header).saturating_add(sizes.body)
+            }
+            Some(_) => 0,
+            None => state.http_ctx.request_body.len() as u64,
+        })),
+        // B-563: 本文のバイト数（Content-Length があればその値。Envoy と同じ）
+        "request.size" => match &state.http_ctx.request_info {
+            Some(info) if info.attrs & crate::wasm::attr_group::SIZES != 0 => {
+                Some(int(state.http_ctx.request_sizes.body))
+            }
+            Some(_) => Some(int(0)),
+            None => None,
+        },
+        // 要求を受けてからの時間のナノ秒（Envoy の duration。値があるのは要求を終えた後のログの段だけ。Envoy と同じ）。
+        // 読んだときに時計を読む（Wasm のフィルタが読んだときだけ）
+        "request.duration" => match &state.http_ctx.request_info {
+            Some(info) if state.http_ctx.log_phase => Some(PropertyValue::Num(
+                i64::try_from(info.start.elapsed().as_nanos())
+                    .unwrap_or(i64::MAX)
+                    .to_le_bytes(),
+            )),
+            _ => None,
+        },
 
         // Response properties
         // 応答がまだ無ければ値が無い（Envoy と同じ。以前は 0 を返していた。F-338）。応答ヘッダの段・ログの段は応答ヘッダの
@@ -107,18 +217,39 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
             (0, 0) => None,
             (0, status) | (status, _) => Some(int(u64::from(status))),
         },
-        "response.code_details" => Some(Static(b"via veil-proxy")),
+        // B-564: 応答の出どころ（上流の応答は `via_upstream`、フィルタのローカル応答は渡された details、veil 自身の応答は
+        // Envoy の近い値）。応答がまだ無ければ値が無い（Envoy と同じ。以前は常に `via veil-proxy`）
+        "response.code_details" => has_group(state, crate::wasm::attr_group::DETAILS)
+            .then_some(state.http_ctx.code_details.as_ref())
+            .flatten()
+            .map(|d| match d {
+                crate::wasm::types::CodeDetails::Static(s) => Static(s.as_bytes()),
+                crate::wasm::types::CodeDetails::Local(b) => Shared(b.clone()),
+            }),
 
         // Connection properties
-        // 要求の段の外（応答の段・ログの段）は要求の属性のアドレス（F-336。以前は空）
-        "source.address" => Some(Str(match &state.http_ctx.request_info {
-            Some(info) if state.http_ctx.client_ip.is_empty() => info.client_ip.clone(),
-            _ => state.http_ctx.client_ip.clone(),
-        })),
-        "destination.address" => Some(Static(b"0.0.0.0:0")),
+        // B-562: 下流の接続の相手の `ip:port`（以前は IP だけ）。どの段でも同じ。要求の属性の無い context（メッシュ）は
+        // 今までどおり context のアドレス。要求の属性に接続の両端が無い（ルートのどのモジュールも `source.*`・
+        // `destination.*` を読めない）ときも context のアドレス（ここまで来るモジュールは無い）
+        "source.address" => Some(match conn(state) {
+            Some(c) => PropertyValue::Addr(AddrText::new(c.peer)),
+            None => Str(state.http_ctx.client_ip.clone()),
+        }),
+        "source.port" => conn(state).map(|c| int(u64::from(c.peer.port()))),
+        // B-562: 下流の接続の自分の側の `ip:port`（以前は常に `0.0.0.0:0`）。分からなければ値が無い（HTTP/3 のワーカーが
+        // ワイルドカードのアドレスで受けているときは IP が分からないので値が無い。ポートは分かる）
+        "destination.address" => conn(state)
+            .and_then(|c| c.local)
+            .filter(|a| !a.ip().is_unspecified())
+            .map(|a| PropertyValue::Addr(AddrText::new(a))),
+        "destination.port" => conn(state)
+            .and_then(|c| c.local)
+            .map(|a| int(u64::from(a.port()))),
 
         // Plugin properties
         "plugin_name" => Some(Str(state.http_ctx.plugin_name.clone())),
+        // F-347: Envoy の `vm_config.vm_id`。veil に VM の ID の設定は無いので、Envoy の既定（設定しないとき）と同じ空の文字列
+        "plugin_vm_id" => Some(Static(b"")),
         "plugin_root_id" => match &state.http_ctx.plugin_root_id {
             Some(r) => Some(Str(r.clone())),
             None => Some(Owned(
@@ -210,7 +341,7 @@ impl PropertyPath {
 /// よく使うプロパティの、ゲストが渡す形（SDK の NUL 区切り）と `.` で繋いだ名前（F-331: [`parse_path_into`] で組み立てずに
 /// バイト列のまま照合する。どれも長さ付きの形としては読めない〈先頭 4 バイトの要素の数がデータに収まらない〉ので、
 /// [`parse_path_into`] と同じ名前になる）
-const KNOWN_PROPERTIES: [(&[u8], &str); 11] = [
+const KNOWN_PROPERTIES: [(&[u8], &str); 14] = [
     (b"request\0path", "request.path"),
     (b"request\0url_path", "request.url_path"),
     (b"request\0method", "request.method"),
@@ -219,6 +350,9 @@ const KNOWN_PROPERTIES: [(&[u8], &str); 11] = [
     (b"request\0protocol", "request.protocol"),
     (b"request\0query", "request.query"),
     (b"source\0address", "source.address"),
+    (b"source\0port", "source.port"),
+    (b"destination\0address", "destination.address"),
+    (b"destination\0port", "destination.port"),
     (b"response\0code", "response.code"),
     (b"plugin_name", "plugin_name"),
     (b"plugin_root_id", "plugin_root_id"),
@@ -480,7 +614,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 mod tests {
     use super::{
         get_property_value, known_property, parse_len_prefixed_into, parse_len_prefixed_path,
-        parse_path, parse_path_into, PropertyPath, PropertyValue, KNOWN_PROPERTIES,
+        parse_path, parse_path_into, AddrText, PropertyPath, PropertyValue, KNOWN_PROPERTIES,
     };
     use crate::wasm::capabilities::ModuleCapabilities;
     use crate::wasm::context::{HostState, HttpContext};
@@ -546,7 +680,12 @@ mod tests {
             scheme: "http",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
-            client_ip: Arc::from("192.0.2.7"),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs {
+                peer: "192.0.2.7:40000".parse().unwrap(),
+                local: None,
+                local_read: true,
+            })),
+            attrs: crate::wasm::attr_group::ALL,
         });
         assert_eq!(
             read(&st),
@@ -558,9 +697,9 @@ mod tests {
         );
     }
 
-    /// F-336: 要求の段の外（応答の段・ログの段）でも `source.address` は要求の属性のクライアントのアドレス（要求の段は
-    /// context のアドレス。どちらも無ければ今までどおり空）。`response.code` は応答ヘッダの表のステータスが無ければ要求の
-    /// 並びのステータス（応答本文の段等）
+    /// F-336・B-562: `source.address` はどの段でも要求の属性の接続の相手の `ip:port`（要求の属性の無い context〈メッシュ〉は
+    /// 今までどおり context の IP）。`response.code` は応答ヘッダの表のステータスが無ければ要求の並びのステータス（応答本文の
+    /// 段等）
     #[test]
     fn f336_source_address_and_response_code_outside_their_phases() {
         let read =
@@ -572,10 +711,23 @@ mod tests {
             scheme: "https",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
-            client_ip: Arc::from("192.0.2.7"),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs {
+                peer: "192.0.2.7:40000".parse().unwrap(),
+                local: None,
+                local_read: true,
+            })),
+            attrs: crate::wasm::attr_group::ALL,
         });
-        assert_eq!(read(&st, "source.address"), Some(b"192.0.2.7".to_vec()));
+        assert_eq!(
+            read(&st, "source.address"),
+            Some(b"192.0.2.7:40000".to_vec())
+        );
         st.http_ctx.client_ip = Arc::from("198.51.100.1");
+        assert_eq!(
+            read(&st, "source.address"),
+            Some(b"192.0.2.7:40000".to_vec())
+        );
+        st.http_ctx.request_info = None;
         assert_eq!(read(&st, "source.address"), Some(b"198.51.100.1".to_vec()));
 
         assert_eq!(read(&st, "response.code"), None);
@@ -662,7 +814,12 @@ mod tests {
             scheme: "https",
             protocol: "HTTP/1.1",
             start,
-            client_ip: Arc::from("192.0.2.7"),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs {
+                peer: "192.0.2.7:40000".parse().unwrap(),
+                local: None,
+                local_read: true,
+            })),
+            attrs: crate::wasm::attr_group::ALL,
         });
         let before = wall(SystemTime::now()) - ago.as_nanos() as i64;
         let t = nanos(&st);
@@ -722,6 +879,275 @@ mod tests {
                 get_property_value(&st, "request.path").map(|v| v.as_bytes().to_vec()),
                 Some(path.as_bytes().to_vec())
             );
+        }
+    }
+
+    fn info(peer: &str, local: Option<&str>) -> crate::wasm::RequestInfo {
+        crate::wasm::RequestInfo {
+            authority: Arc::from("a.example"),
+            scheme: "https",
+            protocol: "HTTP/2",
+            start: std::time::Instant::now(),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs {
+                peer: peer.parse().unwrap(),
+                local: local.map(|l| l.parse().unwrap()),
+                local_read: true,
+            })),
+            attrs: crate::wasm::attr_group::ALL,
+        }
+    }
+
+    /// B-562: `AddrText` の書き方（IPv4 は 1 桁ずつ、IPv6 は標準の書式）は標準の `SocketAddr` の表記と同じ（スコープ ID の
+    /// 無いもの）。桁の境目（0・9・10・99・100・255）とポートの端（0・65535）
+    #[test]
+    fn b562_addr_text_matches_the_standard_format() {
+        let octets = [0u8, 1, 9, 10, 99, 100, 199, 200, 255];
+        for a in octets {
+            for b in octets {
+                for port in [0u16, 7, 80, 443, 9999, 10000, 65535] {
+                    let addr = std::net::SocketAddr::from(([a, b, 255 - a, 10], port));
+                    assert_eq!(
+                        AddrText::new(addr).as_bytes(),
+                        addr.to_string().as_bytes(),
+                        "{addr}"
+                    );
+                }
+            }
+        }
+        for ip in [
+            "::",
+            "::1",
+            "2001:db8::7",
+            "fe80::1:2:3:4",
+            "::ffff:192.0.2.1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            for port in [0u16, 65535] {
+                let addr = std::net::SocketAddr::new(ip.parse().unwrap(), port);
+                assert_eq!(
+                    AddrText::new(addr).as_bytes(),
+                    addr.to_string().as_bytes(),
+                    "{addr}"
+                );
+            }
+        }
+    }
+
+    /// B-562: `source.*` は接続の相手、`destination.*` は接続の自分の側。アドレスは `ip:port`（IPv6 は `[ip]:port`、スコープ ID は
+    /// 付けない）をその場のバッファで返し（確保しない）、ポートは 8 バイトのリトルエンディアンの int。自分の側が分からない・
+    /// ワイルドカードの IP は値が無い（ポートは分かれば返す）。要求の属性の無い context は `source.port`・`destination.*` が無い
+    #[test]
+    fn b562_source_and_destination_are_ip_port_and_ports_are_ints() {
+        let read =
+            |st: &HostState, p: &str| get_property_value(st, p).map(|v| v.as_bytes().to_vec());
+        let mut st = state_with(&["*"]);
+        for p in ["source.port", "destination.address", "destination.port"] {
+            assert_eq!(read(&st, p), None, "{p} without request info");
+        }
+        st.http_ctx.request_info = Some(info("192.0.2.7:51234", Some("198.51.100.2:8443")));
+        assert!(matches!(
+            get_property_value(&st, "source.address"),
+            Some(PropertyValue::Addr(_))
+        ));
+        assert_eq!(
+            read(&st, "source.address"),
+            Some(b"192.0.2.7:51234".to_vec())
+        );
+        assert_eq!(
+            read(&st, "source.port"),
+            Some(51234u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            read(&st, "destination.address"),
+            Some(b"198.51.100.2:8443".to_vec())
+        );
+        assert_eq!(
+            read(&st, "destination.port"),
+            Some(8443u64.to_le_bytes().to_vec())
+        );
+        // スコープ ID の付いた IPv6（最も長い形）
+        let v6 = |ip: &str, port: u16, scope: u32| {
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip.parse().unwrap(),
+                port,
+                0,
+                scope,
+            ))
+        };
+        let mut i = info("192.0.2.7:1", None);
+        i.conn = Some(Arc::new(crate::wasm::ConnAddrs {
+            peer: v6("2001:db8::7", 443, 3),
+            local: Some(v6(
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                65535,
+                u32::MAX,
+            )),
+            local_read: true,
+        }));
+        st.http_ctx.request_info = Some(i);
+        assert_eq!(
+            read(&st, "source.address"),
+            Some(b"[2001:db8::7]:443".to_vec())
+        );
+        assert_eq!(
+            read(&st, "destination.address"),
+            Some(b"[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".to_vec())
+        );
+        st.http_ctx.request_info = Some(info("[::ffff:192.0.2.1]:1", Some("0.0.0.0:443")));
+        assert_eq!(
+            read(&st, "source.address"),
+            Some(b"[::ffff:192.0.2.1]:1".to_vec())
+        );
+        assert_eq!(read(&st, "destination.address"), None);
+        assert_eq!(
+            read(&st, "destination.port"),
+            Some(443u64.to_le_bytes().to_vec())
+        );
+        st.http_ctx.request_info = Some(info("192.0.2.7:1", None));
+        assert_eq!(read(&st, "destination.address"), None);
+        assert_eq!(read(&st, "destination.port"), None);
+        // 許可は名前ごと・接頭辞ごと（`source.*` は `destination.*` を許さない。`source.address` は `source.port` を許さない）
+        st.http_ctx.request_info = Some(info("192.0.2.7:1", Some("192.0.2.9:2")));
+        for (allowed, yes, no) in [
+            (
+                &["source.*"][..],
+                &["source.address", "source.port"][..],
+                &["destination.port"][..],
+            ),
+            (&["source.address"], &["source.address"], &["source.port"]),
+            (
+                &["destination.*"],
+                &["destination.address", "destination.port"],
+                &["source.address"],
+            ),
+        ] {
+            let mut t = state_with(allowed);
+            t.http_ctx.request_info = st.http_ctx.request_info.clone();
+            for p in yes {
+                assert!(get_property_value(&t, p).is_some(), "{p} with {allowed:?}");
+            }
+            for p in no {
+                assert!(get_property_value(&t, p).is_none(), "{p} with {allowed:?}");
+            }
+        }
+    }
+
+    /// B-563: `request.total_size` は要求ヘッダの大きさと本文のバイト数の和、`request.size` は本文のバイト数で、どの段でも同じ
+    /// （以前は本文の段の本文の長さだけ）。`request.duration` はログの段だけ（Envoy と同じく要求を終える前は値が無い）で、
+    /// ナノ秒の int64
+    #[test]
+    fn b563_sizes_in_every_phase_and_duration_only_when_logging() {
+        let read =
+            |st: &HostState, p: &str| get_property_value(st, p).map(|v| v.as_bytes().to_vec());
+        let mut st = state_with(&["request.*"]);
+        assert_eq!(read(&st, "request.size"), None);
+        assert_eq!(read(&st, "request.duration"), None);
+        let mut i = info("192.0.2.7:1", None);
+        i.start = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1500))
+            .expect("monotonic clock older than 1.5s");
+        st.http_ctx.request_info = Some(i);
+        st.http_ctx.request_sizes = crate::wasm::RequestSizes {
+            header: 40,
+            body: 5,
+        };
+        assert_eq!(
+            read(&st, "request.total_size"),
+            Some(45u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(read(&st, "request.size"), Some(5u64.to_le_bytes().to_vec()));
+        assert_eq!(read(&st, "request.duration"), None);
+        // ルートのどのモジュールも大きさを読めない（群が無い）要求では、context に残った前の要求の値を見せない
+        if let Some(i) = st.http_ctx.request_info.as_mut() {
+            i.attrs = crate::wasm::attr_group::ALL & !crate::wasm::attr_group::SIZES;
+        }
+        assert_eq!(read(&st, "request.size"), Some(0u64.to_le_bytes().to_vec()));
+        assert_eq!(
+            read(&st, "request.total_size"),
+            Some(0u64.to_le_bytes().to_vec())
+        );
+        if let Some(i) = st.http_ctx.request_info.as_mut() {
+            i.attrs = crate::wasm::attr_group::ALL;
+        }
+        st.http_ctx.log_phase = true;
+        let d = read(&st, "request.duration").expect("request.duration in the log phase");
+        let ns = i64::from_le_bytes(d.try_into().unwrap());
+        assert!((1_500_000_000..60_000_000_000).contains(&ns), "{ns} ns");
+        // 許していなければ値が無い
+        let mut t = state_with(&["request.path"]);
+        t.http_ctx.request_info = st.http_ctx.request_info.clone();
+        t.http_ctx.log_phase = true;
+        for p in ["request.size", "request.total_size", "request.duration"] {
+            assert_eq!(read(&t, p), None, "{p}");
+        }
+    }
+
+    /// B-564: `response.code_details` は応答がまだ無ければ値が無く（以前は常に `via veil-proxy`）、veil の値は共有の定数、
+    /// フィルタの details は置いたバイト列（写さない）
+    #[test]
+    fn b564_code_details_is_not_found_until_set() {
+        use crate::wasm::types::CodeDetails;
+        let read =
+            |st: &HostState, p: &str| get_property_value(st, p).map(|v| v.as_bytes().to_vec());
+        let mut st = state_with(&["response.*"]);
+        assert_eq!(read(&st, "response.code_details"), None);
+        st.http_ctx.code_details = Some(CodeDetails::Static("via_upstream"));
+        assert_eq!(
+            read(&st, "response.code_details"),
+            Some(b"via_upstream".to_vec())
+        );
+        let local: Arc<[u8]> = Arc::from(&b"denied_by_waf"[..]);
+        st.http_ctx.code_details = Some(CodeDetails::Local(local.clone()));
+        match get_property_value(&st, "response.code_details") {
+            Some(PropertyValue::Shared(b)) => assert!(Arc::ptr_eq(&b, &local)),
+            _ => panic!("the filter's details must be returned as the shared bytes"),
+        }
+        let mut t = state_with(&["response.code"]);
+        t.http_ctx.code_details = Some(CodeDetails::Static("via_upstream"));
+        assert_eq!(read(&t, "response.code_details"), None);
+        // ルートのどのモジュールも応答の出どころを読めない（群が無い）要求では、context に残った前の要求の値を見せない
+        let mut i = info("192.0.2.7:1", None);
+        i.attrs = crate::wasm::attr_group::ALL & !crate::wasm::attr_group::DETAILS;
+        st.http_ctx.request_info = Some(i);
+        assert_eq!(read(&st, "response.code_details"), None);
+        if let Some(i) = st.http_ctx.request_info.as_mut() {
+            i.attrs = crate::wasm::attr_group::DETAILS;
+        }
+        assert_eq!(
+            read(&st, "response.code_details"),
+            Some(b"denied_by_waf".to_vec())
+        );
+    }
+
+    /// B-564: フィルタの details は Envoy の `StringUtil::replaceAllEmptySpace` と同じく空白 6 種を 1 文字ずつ `_` にする
+    #[test]
+    fn b564_filter_details_replace_whitespace_like_envoy() {
+        use crate::wasm::types::CodeDetails;
+        assert_eq!(
+            CodeDetails::from_filter(b"denied by\tthe\nwaf\r\x0b\x0c  x").as_bytes(),
+            b"denied_by_the_waf_____x"
+        );
+        assert_eq!(CodeDetails::from_filter(b"").as_bytes(), b"");
+        assert!(matches!(
+            CodeDetails::from_filter(b""),
+            CodeDetails::Static("")
+        ));
+        assert_eq!(
+            CodeDetails::from_filter("ü-ok_1".as_bytes()).as_bytes(),
+            "ü-ok_1".as_bytes()
+        );
+        use crate::wasm::types::code_details::for_own_response;
+        for (status, want) in [
+            (0, None),
+            (502, Some("upstream_reset_before_response_started")),
+            (503, Some("no_healthy_upstream")),
+            (504, Some("response_timeout")),
+            (413, Some("request_payload_too_large")),
+            (408, Some("request_overall_timeout")),
+            (200, Some("direct_response")),
+            (404, Some("direct_response")),
+        ] {
+            assert_eq!(for_own_response(status), want, "{status}");
         }
     }
 

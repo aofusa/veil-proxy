@@ -42,8 +42,8 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "proxy_send_local_response",
         |mut caller: Caller<'_, HostState>,
          status_code: i32,
-         _status_msg_ptr: i32,
-         _status_msg_size: i32,
+         details_ptr: i32,
+         details_size: i32,
          body_ptr: i32,
          body_size: i32,
          headers_ptr: i32,
@@ -51,12 +51,19 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
          _grpc_status: i32|
          -> i32 {
             // Check capability
-            {
+            // B-564: details はルートのどれかのモジュールが `response.code_details` を読めるときだけ持つ（読めなければ
+            // 確保しない。要求の属性の無い context〈メッシュ・試験〉は持つ）
+            let keep_details = {
                 let state = caller.data();
                 if !state.http_ctx.capabilities.allow_send_local_response {
                     return PROXY_RESULT_NOT_ALLOWED;
                 }
-            }
+                state
+                    .http_ctx
+                    .request_info
+                    .as_ref()
+                    .is_none_or(|i| i.attrs & crate::wasm::attr_group::DETAILS != 0)
+            };
 
             // Read body from WASM memory
             let memory = match caller.guest_memory() {
@@ -89,6 +96,22 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             } else {
                 Vec::new()
             };
+            // `response.code_details` になる details（SDK の `status_code_details`。Envoy と同じく空白は `_` にする）。
+            // 範囲は読むかどうかにかかわらず確かめる
+            let details: &[u8] = if details_size == 0 {
+                b""
+            } else {
+                let start = details_ptr as u32 as usize;
+                match start
+                    .checked_add(details_size as u32 as usize)
+                    .and_then(|end| data.get(start..end))
+                {
+                    Some(d) => d,
+                    None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                }
+            };
+            let details = keep_details
+                .then(|| Box::new(crate::wasm::types::CodeDetails::from_filter(details)));
             // 範囲外のステータスは 500（u16 への切り詰めで 0 や別の値にしない）
             let status_code = if (100..=599).contains(&status_code) {
                 status_code as u16
@@ -102,6 +125,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 status_code,
                 headers,
                 body,
+                details,
             });
 
             PROXY_RESULT_OK

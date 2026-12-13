@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use wasmtime::Store;
 
+use super::capabilities::attr_group;
 use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
 use super::exports;
@@ -64,6 +65,9 @@ fn failure_response() -> LocalResponse {
         status_code: 503,
         headers: Vec::new(),
         body: Vec::new(),
+        details: Some(Box::new(crate::wasm::types::CodeDetails::Static(
+            crate::wasm::types::code_details::WASM_FAIL_STREAM,
+        ))),
     }
 }
 
@@ -205,6 +209,9 @@ impl FilterEngine {
             method,
             client_ip,
         };
+        if let Some(s) = sessions {
+            s.count_request_body(body.len());
+        }
         let mut r = self
             .on_request_phases(modules, &req, headers, false, Some(body), sessions)
             .await;
@@ -690,6 +697,29 @@ impl FilterEngine {
             }
             // F-336: 応答のステータス（応答ヘッダの段の後の段の `response.code`。0 はまだ無い）
             http_ctx.response_code = s.response_status();
+            // どのモジュールも大きさ・応答の出どころを読めないルート（既定の `allowed_properties`）はここで終わる
+            // （context の値は置かず、戻しもしない。読むときに要求の属性の群を見る）
+            let attrs = s.attrs();
+            if attrs & (attr_group::DETAILS | attr_group::SIZES) != 0 {
+                Self::set_read_only_attrs(http_ctx, s, attrs);
+            }
+        } else {
+            // B-564: 要求の並びの無い context（試験等）は、前の要求のログの段の値を残さない（ログの段のローカル応答で置く）
+            http_ctx.code_details = None;
+        }
+    }
+
+    /// [`Self::set_request_attrs`] のうち、ルートのモジュールが読める群の値（B-563・B-564）。context の値は前の要求の
+    /// ものかもしれないので、群があれば必ず置き直す
+    #[inline(never)]
+    fn set_read_only_attrs(http_ctx: &mut HttpContext, s: &RequestSessions, attrs: u8) {
+        // B-564: 応答の出どころ（`response.code_details`。要求の段ではまだ無い）
+        if attrs & attr_group::DETAILS != 0 {
+            http_ctx.code_details = s.code_details();
+        }
+        // B-563: 要求の大きさ（本文の長さは本文の段が数え直す）
+        if attrs & attr_group::SIZES != 0 {
+            http_ctx.request_sizes = s.request_sizes();
         }
     }
 
@@ -1456,6 +1486,7 @@ impl FilterEngine {
             Self::release_session(module, sess, ok, Some(sessions), true);
             sessions.set_logged();
             sessions.set_response_status(local.status_code);
+            sessions.set_code_details(local.details.as_deref().cloned());
             return (Vec::new(), RequestStep::Logged(local));
         }
 
@@ -1880,6 +1911,9 @@ impl FilterEngine {
         request: Option<&RequestMeta<'_>>,
         sessions: Option<&RequestSessions>,
     ) -> BodyFilterResult {
+        if let (Some(s), true) = (sessions, end_of_stream) {
+            s.count_request_body(body.len());
+        }
         let mut r = self
             .request_body_phase(modules, body, end_of_stream, request, sessions)
             .await;
@@ -2292,6 +2326,7 @@ impl FilterEngine {
             return;
         };
         s.set_response_status(local.status_code);
+        s.set_code_details(local.details.as_deref().cloned());
         if s.logged() {
             return;
         }
@@ -2334,7 +2369,10 @@ impl FilterEngine {
         // Call proxy_on_log
         // Signature: (context_id) -> void
         // F-336: 呼ぶ間だけ応答のステータスとヘッダを貸す（トラップ・燃料切れ・締切でも戻す）
-        sess.store.data_mut().http_ctx.enter_log_phase(status, lent);
+        sess.store
+            .data_mut()
+            .http_ctx
+            .enter_log_phase(status, None, lent);
         let called = exports::call(
             &mut sess.store,
             sess.instance,

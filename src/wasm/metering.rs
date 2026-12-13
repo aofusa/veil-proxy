@@ -349,6 +349,11 @@ fn thread_cpu_time() -> Option<Duration> {
 }
 
 /// コールバックを呼ぶ前に上限を入れる（呼び出しごと。`clock` は時刻の読み取りもしない）
+///
+/// インライン化しない: 段を続けて呼ぶ `exports::run_chain` のループに入ると、LLVM が上限の計算（`Duration` の掛け算・
+/// 割り算）を入れ直す段の分岐の外（関数の入口）へ持ち上げ、入れ直さない呼び出し（要求あたり 2 回）まで払う
+/// （epoll のビルドで要求あたり約 +118 命令。B-562 の第 2 段で、`run_chain` の別の関数の中身が変わっただけでこう変わった）
+#[inline(never)]
 pub(crate) fn arm(
     mut ctx: impl AsContextMut<Data = HostState>,
     limits: &Limits,

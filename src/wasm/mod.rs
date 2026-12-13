@@ -43,9 +43,9 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use capabilities::{CapabilityPreset, ModuleCapabilities};
+pub use capabilities::{attr_group, CapabilityPreset, ModuleCapabilities};
 pub use constants::*;
-pub use context::{HostState, HttpContext, RequestInfo};
+pub use context::{ConnAddrs, HostState, HttpContext, RequestInfo, RequestSizes};
 pub use engine::{
     BodyFilterResult, FilterEngine, FilterResult, NetworkAction, NetworkFilterResult, RequestMeta,
 };
@@ -57,9 +57,10 @@ pub use grpc_integration::{process_grpc_response, status as grpc_status, GrpcCal
 pub use instance_pool::RequestSessions;
 pub use integration::{
     empty_wasm_modules, on_context_destroy, on_http_call_complete, on_queue_ready,
-    on_request_complete, on_request_complete_async, on_tick, process_pending_http_calls,
-    release_stale_worker_engine, release_worker_engine, request_str, resume_after_http_call,
-    worker_engine, PendingHttpCallInfo, RequestStr, TickConfig, WasmHttpCallResult, WorkerEngine,
+    on_request_complete, on_request_complete_async, on_tick, on_tunnel_complete_async,
+    process_pending_http_calls, release_stale_worker_engine, release_worker_engine, request_str,
+    resume_after_http_call, worker_engine, PendingHttpCallInfo, RequestStr, TickConfig,
+    WasmHttpCallResult, WorkerEngine,
 };
 pub use persistent_context::{
     cleanup_old_contexts,
@@ -89,6 +90,8 @@ pub use tick_manager::{
     get_min_tick_period, get_tick_stats, process_ticks, register_tick, TickStats,
 };
 pub use types::*;
+// veil が置く `response.code_details` の値（B-564）
+pub(crate) use types::code_details;
 
 /// Initialize the WASM extension system
 pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {

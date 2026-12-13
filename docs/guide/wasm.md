@@ -197,7 +197,8 @@ was pipelined behind the body is served next. The body of a local response is no
   passed with it. veil runs `on_log` (and, with `instance_reuse = true`, `proxy_on_delete`) for such a request before it
   writes the response (on HTTP/3, before the response is handed to the connection), so `on_log` runs even when writing
   the response fails, as Envoy logs every stream.
-- `source.address`: the client IP address.
+- `source.address` and `source.port`: the client's address and port, and `response.code_details`: where the response
+  came from (see [Property Values](#property-values)).
 - The request's pseudo-headers and properties, as in the response phases.
 
 It does not see the request's other headers, its body, or the headers of a response from the upstream or from veil
@@ -235,8 +236,8 @@ The properties `request.host` (the same value as `:authority`), `request.scheme`
 
 `proxy_get_property` returns the properties below when the module's `allowed_properties` allows the path; any other path
 reads as not found (the Rust SDK's `get_property` returns `None`). Values are encoded as in Envoy: a string is its bytes,
-an int is 8 bytes little-endian (64-bit), and a timestamp is the Unix time in nanoseconds as an 8-byte little-endian
-signed integer.
+an int is 8 bytes little-endian (64-bit), a timestamp is the Unix time in nanoseconds as an 8-byte little-endian signed
+integer, and a duration is nanoseconds in the same form.
 
 | Property | Type | Value in veil | Compared with Envoy |
 |---|---|---|---|
@@ -248,12 +249,17 @@ signed integer.
 | `request.protocol` | string | `HTTP/1.0`, `HTTP/1.1`, `HTTP/2` or `HTTP/3` | Same |
 | `request.query` | string | Query string without `?` (empty when there is none) | Same |
 | `request.time` | timestamp | When veil started handling the request (below) | Envoy: when the first byte of the request arrived |
-| `request.total_size` | int | Length of the request body in `on_http_request_body`, `0` in the other phases | Envoy: bytes received plus the size of the request headers |
+| `request.size` | int | Size of the request body: the `Content-Length`, or for a chunked HTTP/1.1 body the bytes a filter received in `on_http_request_body` (below) | Envoy: the `Content-Length` header, else the bytes received |
+| `request.total_size` | int | Size of the request headers plus `request.size` (below) | Same |
+| `request.duration` | duration | In `on_log`, the time from `request.time` until the filter reads it; not found in the other phases | Envoy: until the end of the request |
 | `response.code` | int | Response status in `on_http_response_headers`, `on_http_response_body` and `on_log` (in `on_log`, the status sent to the client); not found in the request phases and `on_http_response_trailers` | Envoy: also set in `on_http_response_trailers` |
-| `response.code_details` | string | Always `via veil-proxy` | Envoy: details such as `via_upstream`, or the details passed to `send_local_response` |
-| `source.address` | string | Client IP address without the port (empty in `on_http_request_trailers` and `on_http_response_trailers`) | Envoy: `address:port` |
-| `destination.address` | string | Always `0.0.0.0:0` | Envoy: the local address of the client connection |
+| `response.code_details` | string | Where the response came from: `via_upstream`, the details a filter passed to `send_local_response`, or a value for a response veil made itself (below); not found before there is a response | Same for `via_upstream` and a filter's details |
+| `source.address` | string | Address of the client connection's peer as `ip:port` (`[ip]:port` for IPv6) | Same |
+| `source.port` | int | Port of the client connection's peer | Same |
+| `destination.address` | string | Local address of the client connection as `ip:port` (below) | Same |
+| `destination.port` | int | Local port of the client connection | Same |
 | `plugin_name` | string | Module `name` | Same |
+| `plugin_vm_id` | string | Empty | Same when `vm_config` has no `vm_id` |
 | `plugin_root_id` | string | Module `root_id`; without one, the root context ID in decimal | Same when `root_id` is set |
 | `plugin_data.<name>` | bytes | Contents of the file `<name>` from `data_files` | Not in Envoy |
 | Any other path | bytes | The value set with `proxy_set_property` (`allow_property_write`), else not found | |
@@ -264,10 +270,51 @@ body before the filters run). veil does not read the clock for it, so the value 
 worker's current event-loop round. Every phase of a request sees the same value. Filters run by the service mesh data
 plane get the time of the call.
 
-veil does not provide the other attributes Envoy defines, such as `request.size`, `request.duration`, `request.id`,
-`response.size`, `response.total_size`, `response.grpc_status`, `source.port`, `destination.port`, `connection.*`,
-`upstream.*`, `xds.*` and `plugin_vm_id`; they read as not found. Request and response headers are available through the
-header maps.
+The size of the request headers in `request.total_size` is the sum of the lengths of the header names and values, including
+the pseudo-headers `:method`, `:path`, `:scheme` and `:authority`. On HTTP/1.1 these four are counted as if the request
+line and `Host` had arrived as pseudo-headers; on HTTP/2 and HTTP/3 they are the headers as decoded. `request.size` and
+`request.total_size` are the same in every phase of a request, because a route with modules receives the request body
+before the filters run. The exception is a chunked HTTP/1.1 body: until a filter receives it in `on_http_request_body`
+it counts as `0`, and when no filter on the route reads the request body it stays `0`.
+
+`destination.address` is the address the client connected to. On HTTP/1.1 and HTTP/2 veil reads it from the connection
+once, the first time a request on a route whose modules may read `destination.*` needs it. On HTTP/3 it is the address the worker's socket is bound
+to; when that is a wildcard address (`0.0.0.0` or `::`), `destination.address` is not found and `destination.port` still
+has the port. WebSocket over HTTP/2 and HTTP/3 (extended CONNECT) has no `destination.address` or `destination.port`.
+
+For a response veil made itself, `response.code_details` is chosen from the status, using the value Envoy uses for the
+same situation:
+
+| Response | `response.code_details` |
+|---|---|
+| 502 (the upstream could not be reached, or closed or broke before its response) | `upstream_reset_before_response_started` |
+| 503 (no upstream can take the request) | `no_healthy_upstream` |
+| 504 (the upstream did not answer in time) | `response_timeout` |
+| 413 (the request body is over the limit) | `request_payload_too_large` |
+| 408 (the request did not arrive in time) | `request_overall_timeout` |
+| 503 because a filter failed (`failure_policy`) | `wasm_fail_stream` |
+| Any other status (fixed responses, files, redirects, cached responses) | `direct_response` |
+
+A WebSocket or extended CONNECT request that the upstream accepted or refused reads `via_upstream`. The details a filter
+passes to `send_local_response` are kept with each space, tab, newline, carriage return, vertical tab and form feed
+replaced by `_`, as Envoy does, and a filter that runs later in the chain reads them in its `on_log`.
+
+In `on_http_request_trailers` and `on_http_response_trailers`, `source.address` is empty, `request.total_size` is `0`
+and the other connection and size properties are not found.
+
+A module's `allowed_properties` applies to each of these paths: a prefix such as `"request.*"` allows every property
+whose path starts with `request` (`request.size`, `request.total_size` and `request.duration` included), `"source.*"`
+allows `source.address` and `source.port`, and `"destination.*"` allows both `destination` properties. A module allowed
+only `"source.address"` reads `source.port` as not found.
+
+veil works out the connection properties, `request.size`, `request.total_size` and `response.code_details` for a request
+only when a module on its route is allowed to read them, so a route whose modules keep the default
+`allowed_properties = []` does not pay for them. This does not change the values a filter reads.
+
+veil does not provide the other attributes Envoy defines, such as `request.id`, `request.referer`,
+`request.useragent`, `request.headers`, `response.size`, `response.total_size`, `response.headers`,
+`response.trailers`, `response.grpc_status`, `connection.*`, `upstream.*`, `xds.*`, `metadata` and `filter_state`; they
+read as not found. Request and response headers are available through the header maps.
 
 Reading an int or a timestamp in Rust:
 
@@ -285,6 +332,18 @@ The Go SDK's `properties` package (`GetRequestTime`, `GetResponseCode`, `GetRequ
 filter that parses `request.time`, `request.total_size` or `response.code` as decimal text, the format veil 0.11
 returned, must read the 8 bytes instead. `response.code` without a response is not found rather than `0`, and
 `request.url_path` does not contain the query string (read `request.path` or `request.query` for it).
+
+Changes from veil 0.11 in these properties, for filters written against it:
+
+- `source.address` has the port (`192.0.2.7:51234`, or `[2001:db8::7]:51234` for IPv6). A filter that compares it with an
+  IP address or a CIDR block must take the address part first (in Rust, parse it as a `SocketAddr`). The port alone is in
+  `source.port`.
+- `response.code_details` is no longer `via veil-proxy`. It is not found before there is a response; after that it holds
+  the values described above. A filter that looked for `via veil-proxy` should look for `via_upstream` (a response from the
+  upstream) or its own details instead.
+- `destination.address` is the address of the connection instead of `0.0.0.0:0`.
+- `request.total_size` counts the request headers as well as the body, and has the same value in every phase instead of
+  only in `on_http_request_body`.
 
 ### Reusing the VM Context (`instance_reuse`)
 

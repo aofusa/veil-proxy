@@ -84,6 +84,21 @@ fn storage_to_sockaddr(storage: &libc::sockaddr_storage) -> io::Result<SocketAdd
     }
 }
 
+/// ソケット `fd` の自分の側のアドレス（`getsockname`）。ストリームを持たない呼び出し元（HTTP/2 の要求のタスク）が、
+/// 接続の fd だけで読む（Proxy-Wasm の `destination.address`。B-562）
+pub fn socket_local_addr(fd: RawFd) -> io::Result<SocketAddr> {
+    // SAFETY: sockaddr_storage は POD で、全ビット 0 が有効な初期値。
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: storage と len は生存する可変領域で len は storage の大きさ。fd が閉じていれば EBADF を返すだけ。
+    let ret =
+        unsafe { libc::getsockname(fd, &mut storage as *mut _ as *mut libc::sockaddr, &mut len) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    storage_to_sockaddr(&storage)
+}
+
 /// ノンブロッキングソケットを作成する（`O_NONBLOCK | O_CLOEXEC`）。
 ///
 /// macOS は send(2) の `MSG_NOSIGNAL` を持たないため、代わりにソケット単位の

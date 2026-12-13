@@ -26,7 +26,7 @@ pub enum Backend {
         Arc<cache::CacheConfig>,
         /// このバックエンドに適用するWASMモジュール参照のリスト（F-148: 名前 + ルート単位
         /// で解決済みの実効 plugin configuration）
-        Option<Arc<Vec<ModuleRef>>>,
+        Option<Arc<ModuleList>>,
     ),
     /// MemoryFile バックエンド
     /// - `Arc<MemoryContent>`: ファイルコンテンツと検証子（ETag。F-287）・圧縮した本体
@@ -37,7 +37,7 @@ pub enum Backend {
         Arc<str>,
         Arc<SecurityConfig>,
         /// このバックエンドに適用するWASMモジュール参照のリスト（F-148）
-        Option<Arc<Vec<ModuleRef>>>,
+        Option<Arc<ModuleList>>,
     ),
     /// SendFile バックエンド
     /// - `Arc<PathBuf>`: ベースパス（設定に書かれた原形。パストラバーサル検査の
@@ -62,7 +62,7 @@ pub enum Backend {
         Option<Arc<Path>>,
         Option<Arc<cache::StaticContentCacheRouteConfig>>,
         /// このバックエンドに適用するWASMモジュール参照のリスト（F-148）
-        Option<Arc<Vec<ModuleRef>>>,
+        Option<Arc<ModuleList>>,
         /// 事前圧縮した兄弟ファイルを使う方式（F-294）
         super::Precompressed,
     ),
@@ -75,7 +75,7 @@ pub enum Backend {
         u16,
         bool,
         /// このバックエンドに適用するWASMモジュール参照のリスト（F-148）
-        Option<Arc<Vec<ModuleRef>>>,
+        Option<Arc<ModuleList>>,
         /// ルートの `[route.security]`（B-133 より前は持たず、既定値で検査していた）
         Arc<SecurityConfig>,
     ),
@@ -85,7 +85,7 @@ pub enum Backend {
     Handler(
         Arc<crate::api::handler::HandlerEntry>,
         Arc<SecurityConfig>,
-        Option<Arc<Vec<ModuleRef>>>,
+        Option<Arc<ModuleList>>,
         /// F-270: 応答の圧縮（ルートの `[route.compression]`。無効・ルートが `compress = false` なら None）
         Option<Arc<CompressionConfig>>,
     ),
@@ -110,7 +110,7 @@ impl std::fmt::Debug for Backend {
 
 /// Proxy-Wasm のモジュールの並びのワーカーごとの写し（[`Backend::for_worker`]）。中の設定の `Arc` は同じもの
 /// （Wasm のインスタンスの対応は設定の同一性で決まる）
-pub(crate) fn worker_modules(modules: Option<&Arc<Vec<ModuleRef>>>) -> Option<Arc<Vec<ModuleRef>>> {
+pub(crate) fn worker_modules(modules: Option<&Arc<ModuleList>>) -> Option<Arc<ModuleList>> {
     modules.map(|m| Arc::new(m.as_ref().clone()))
 }
 
@@ -200,7 +200,7 @@ impl Backend {
     /// このバックエンドに適用するWASMモジュール参照のリストを取得
     #[inline]
     /// F-43/F-148: WASM モジュールリストを Arc 共有で取得する（リクエストごとの deep copy 排除）。
-    pub fn modules_arc(&self) -> Option<&Arc<Vec<ModuleRef>>> {
+    pub fn modules_arc(&self) -> Option<&Arc<ModuleList>> {
         match self {
             Backend::Proxy(_, _, _, _, _, modules) => modules.as_ref(),
             Backend::MemoryFile(_, _, _, modules) => modules.as_ref(),
@@ -215,21 +215,21 @@ impl Backend {
     pub fn modules(&self) -> Option<&[ModuleRef]> {
         match self {
             Backend::Proxy(_, _, _, _, _, modules) => {
-                modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice())
+                modules.as_deref().map(|v: &ModuleList| v.as_slice())
             }
             Backend::MemoryFile(_, _, _, modules) => {
-                modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice())
+                modules.as_deref().map(|v: &ModuleList| v.as_slice())
             }
             Backend::SendFile(_, _, _, _, _, _, _, _, modules, _) => {
-                modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice())
+                modules.as_deref().map(|v: &ModuleList| v.as_slice())
             }
             Backend::Redirect(_, _, _, modules, _) => {
-                modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice())
+                modules.as_deref().map(|v: &ModuleList| v.as_slice())
             }
-            Backend::Respond(r) => r.modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice()),
+            Backend::Respond(r) => r.modules.as_deref().map(|v: &ModuleList| v.as_slice()),
             #[cfg(feature = "handler")]
             Backend::Handler(_, _, modules, _) => {
-                modules.as_deref().map(|v: &Vec<ModuleRef>| v.as_slice())
+                modules.as_deref().map(|v: &ModuleList| v.as_slice())
             }
         }
     }

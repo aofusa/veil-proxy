@@ -38,7 +38,8 @@ pub(crate) struct TunnelRequest {
     pub(crate) scheme: &'static str,
     /// 疑似ヘッダ以外のヘッダ（名前は小文字）
     pub(crate) headers: Vec<(Bytes, Bytes)>,
-    pub(crate) client_ip: std::rc::Rc<str>,
+    /// クライアントの IP アドレスの文字列（接続のものを写す。確保しない）
+    pub(crate) client_ip: crate::http_utils::IpStr,
     pub(crate) client_addr: SocketAddr,
     /// 平文リスナーの `enable_secure_redirect`（F-200。HTTP/2 だけ）
     pub(crate) redirect_https: Option<u16>,
@@ -269,7 +270,14 @@ pub(crate) async fn serve(
     // ハンドラのルート（F-262 の WebSocket ハンドラを HTTP/2・HTTP/3 のストリームの上で動かす）
     #[cfg(feature = "handler")]
     if let Backend::Handler(entry, security, modules, comp) = backend {
-        let check = check_security(security, &req.client_ip, b"GET", req.header_size, 0, false);
+        let check = check_security(
+            security,
+            req.client_ip.as_str(),
+            b"GET",
+            req.header_size,
+            0,
+            false,
+        );
         if check != SecurityCheckResult::Allowed {
             let r = out.error(check.status_code(), check.message()).await;
             return (r.0, r.1, 0);
@@ -314,7 +322,14 @@ pub(crate) async fn serve(
             .await;
         return (r.0, r.1, 0);
     }
-    let check = check_security(security, &req.client_ip, b"GET", req.header_size, 0, false);
+    let check = check_security(
+        security,
+        req.client_ip.as_str(),
+        b"GET",
+        req.header_size,
+        0,
+        false,
+    );
     if check != SecurityCheckResult::Allowed {
         let r = out.error(check.status_code(), check.message()).await;
         return (r.0, r.1, 0);
@@ -334,7 +349,7 @@ pub(crate) async fn serve(
     let headers: &[(Bytes, Bytes)] = &req.headers;
 
     // B-485: Consistent Hash の `header:`・`cookie:` キーも HTTP の要求と同じに見る（Wasm が書き換えた後のヘッダ）
-    let Some(server) = upstream_group.select_with_header_fn(&req.client_ip, |name| {
+    let Some(server) = upstream_group.select_with_header_fn(req.client_ip.as_str(), |name| {
         headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -365,7 +380,7 @@ pub(crate) async fn serve(
     server.release();
 
     #[cfg(feature = "wasm")]
-    crate::wasm::on_request_complete_async(&wasm.modules, result.0).await;
+    crate::wasm::on_tunnel_complete_async(&wasm.modules, result.0).await;
     result
 }
 
@@ -382,7 +397,7 @@ struct WasmPhase {
 #[cfg(feature = "wasm")]
 async fn wasm_request_headers(
     req: &TunnelRequest,
-    modules: Option<&Arc<Vec<crate::wasm_plugin_config::ModuleRef>>>,
+    modules: Option<&Arc<crate::wasm_plugin_config::ModuleList>>,
     out: &TunnelOut,
 ) -> Result<WasmPhase, (u16, u64)> {
     let none = || WasmPhase {
@@ -406,8 +421,11 @@ async fn wasm_request_headers(
         return Ok(none());
     };
     // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（トンネルは上流へ GET の Upgrade として渡す）
-    let client_ip: Arc<str> = Arc::from(&*req.client_ip);
-    modules.set_request_info(crate::wasm::RequestInfo {
+    let client_ip: Arc<str> = Arc::from(req.client_ip.as_str());
+    // B-562・B-563: ルートのモジュールのどれかが読める群の値だけ作る
+    let attrs = modules.attrs();
+    use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+    let info = crate::wasm::RequestInfo {
         authority: Arc::from(std::str::from_utf8(&req.authority).unwrap_or("")),
         scheme: req.scheme,
         protocol: match out {
@@ -418,9 +436,29 @@ async fn wasm_request_headers(
         },
         // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻）
         start: crate::runtime::time::coarse_now(),
-        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
-        client_ip: client_ip.clone(),
-    });
+        // B-562: 受け付けた接続の相手。トンネルの要求は接続の自分の側を持たない（`destination.*` は値が無い）。
+        // トンネルの要求は要求ごとに作る（トンネルの要求は前から要求ごとに確保する経路で、接続の値を持ち回らない）
+        conn: (attrs & (SOURCE | DESTINATION) != 0).then(|| {
+            Arc::new(crate::wasm::ConnAddrs {
+                peer: req.client_addr,
+                local: None,
+                local_read: true,
+            })
+        }),
+        attrs,
+    };
+    if attrs & SIZES != 0 {
+        // B-563: 要求ヘッダの大きさ（擬似ヘッダを含む）。トンネルの中のバイト列は要求の本文として数えない
+        modules.set_request_info_and_sizes(
+            info,
+            crate::wasm::RequestSizes {
+                header: u32::try_from(req.header_size).unwrap_or(u32::MAX),
+                body: 0,
+            },
+        );
+    } else {
+        modules.set_request_info(info);
+    }
     let headers_vec: Vec<(Vec<u8>, Vec<u8>)> = req
         .headers
         .iter()
@@ -681,7 +719,7 @@ async fn handshake_and_relay<B: RelayIo>(
     let final_path = ws_upstream_path(target, path_str, prefix);
     let added = expanded_added_headers(
         security,
-        &req.client_ip,
+        req.client_ip.as_str(),
         &req.authority,
         path_str,
         out.via_proto(),

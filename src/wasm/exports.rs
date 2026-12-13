@@ -434,13 +434,18 @@ fn run_chain(mut caller: Caller<'_, HostState>) -> anyhow::Result<()> {
 /// `LogLocal` はその要求のローカル応答、`Log` は呼び出し元が渡した [`LogView`] を見せる
 fn lend_log(state: &mut HostState, step: Step, enter: bool) {
     let io = &mut state.exports.chain_io;
-    let (status, headers) = match (step, io.local.as_mut()) {
-        (Step::LogLocal(_), Some(local)) => (local.status_code, &mut local.headers),
+    // B-564: ローカル応答は渡された details を見せる（プロキシした応答は段の前に要求の並びから写した値）
+    let (status, details, headers) = match (step, io.local.as_mut()) {
+        (Step::LogLocal(_), Some(local)) => (
+            local.status_code,
+            local.details.as_deref(),
+            &mut local.headers,
+        ),
         (Step::LogLocal(_), None) => return,
-        _ => (io.log.status, &mut io.log.headers),
+        _ => (io.log.status, None, &mut io.log.headers),
     };
     if enter {
-        state.http_ctx.enter_log_phase(status, headers);
+        state.http_ctx.enter_log_phase(status, details, headers);
     } else {
         state.http_ctx.leave_log_phase(headers);
     }
@@ -1068,6 +1073,7 @@ mod tests {
             status_code: status,
             headers: vec![(b"x".to_vec(), b"y".to_vec())],
             body: b"denied".to_vec(),
+            details: None,
         }
     }
 

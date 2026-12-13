@@ -111,6 +111,12 @@ pub fn empty_plugin_data() -> PluginData {
 ///
 /// `:authority`・`:scheme` の疑似ヘッダと `request.host`・`request.scheme`・`request.protocol`・`request.time` の
 /// プロパティになる。要求ごとの [`super::RequestSessions`] に置き、要求のすべての段の context へ写す。
+///
+/// 接続の属性（B-562）は、ルートのモジュールのどれかが読める群（[`Self::attrs`]・[`super::attr_group`]）にあるときだけ
+/// プロトコルの側が入れる（無ければ `conn` は `None`。どのモジュールも読めない〈読めないプロパティは値が無い〉）。接続の
+/// 両端は接続ごとに 1 つの [`ConnAddrs`] を参照で持ち、要求ごとに写さない。大きさ（B-563）と応答の出どころ（B-564）は
+/// ここに持たず、群のあるルートでだけ段の始まりに context の [`HttpContext::request_sizes`]・
+/// [`HttpContext::code_details`] へ置く（群の無いルートの要求の属性は前と同じ大きさで、段ごとの写しも前と同じ）
 #[derive(Clone)]
 pub struct RequestInfo {
     /// `:authority`（HTTP/1.1 は `Host`）
@@ -123,9 +129,37 @@ pub struct RequestInfo {
     /// このために時刻を読まない（HTTP/2・HTTP/3 は要求のタスクの開始時刻、HTTP/1.1 と拡張 CONNECT のトンネルは実行器の
     /// 粗い時計〈`runtime::time::coarse_now`〉）
     pub start: std::time::Instant,
-    /// クライアントの IP アドレス（`source.address`。F-336: 要求の段の外〈応答の段・ログの段〉でも見せる）。プロトコルの側が
-    /// 要求の段に渡すものと同じ `Arc`（[`super::request_str`]）
-    pub client_ip: std::sync::Arc<str>,
+    /// 下流の接続の両端（`source.*`・`destination.*`。B-562）。ルートのモジュールのどれかが `source.*` か
+    /// `destination.*` を読めるときだけ `Some`（接続ごとに 1 つ作ったものの参照）
+    pub conn: Option<std::sync::Arc<ConnAddrs>>,
+    /// ルートのモジュールのどれかが読める属性の群（[`super::attr_group`]。プロトコルの側が要求の並びから写す）。
+    /// 大きさ・応答の出どころのプロパティは、この群があるときだけ context の値を読む
+    pub attrs: u8,
+}
+
+/// 要求の大きさ（B-563。`request.size`・`request.total_size`）
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct RequestSizes {
+    /// 要求ヘッダの大きさ（`request.total_size`。名前と値の長さの和。擬似ヘッダ〈HTTP/1.1 は要求の行と `Host` から作るもの〉を
+    /// 含む。Envoy の `HeaderMap::byteSize`）
+    pub header: u32,
+    /// 要求の本文のバイト数（`request.size`）。Content-Length があればその値、無ければ受けた分（本文の段が数え直す）
+    pub body: u64,
+}
+
+/// 下流の接続の両端のアドレス（Proxy-Wasm の `source.*`・`destination.*`。B-562）。
+///
+/// 接続ごとに、その接続で `source.*` か `destination.*` を読めるモジュールのルートの要求が最初に来たときに 1 つ作り、
+/// 要求の属性（[`RequestInfo::conn`]）は参照を持つ（要求ごとにアドレスを写さない）
+#[derive(Debug)]
+pub struct ConnAddrs {
+    /// 接続の相手（受け付けたときのもの。読むときにスタックで `ip:port` にする）
+    pub peer: std::net::SocketAddr,
+    /// 接続の自分の側。分からない・読んでいなければ `None`（HTTP/1.1・HTTP/2 は `destination.*` を読めるモジュールの
+    /// ルートの要求が来たときに接続ごとに 1 回だけ `getsockname` する。HTTP/3 はワーカーが受けているソケットのアドレス）
+    pub local: Option<std::net::SocketAddr>,
+    /// 自分の側を読んだ（読んでいなければ、`destination.*` を読めるモジュールのルートの要求が来たときに読んで作り直す）
+    pub local_read: bool,
 }
 
 /// 本文の段の要求ヘッダの表と、上流へ送る表（F-330: 本文の段に写さずに見せる）
@@ -226,6 +260,15 @@ pub struct HttpContext {
     // === Local Response ===
     /// Local response to send (if set)
     pub local_response: Option<LocalResponse>,
+    /// Response code details of the request (`response.code_details`; `None`: no response yet)
+    // B-564: 応答の出どころを読めるルート（要求の属性の群。要求の属性の無い context は常に）でだけ、段の始まりに要求の並び
+    // （`RequestSessions`）から置き直す（`FilterEngine::set_request_attrs`。要求の並びの無い context は段の始まりに空にする）。
+    // ログの段はローカル応答の値。`reset_values` は戻さない: 群の無いルートでは置かず、読むときに群を見る
+    // （`get_property_value`）ので、前の要求の値は見えない
+    pub code_details: Option<super::types::CodeDetails>,
+    /// Request sizes (`request.size`, `request.total_size`)
+    // B-563: 大きさを読めるルートでだけ段の始まりに要求の並びから置き直す（`code_details` と同じく戻さず、読むときに群を見る）
+    pub request_sizes: RequestSizes,
     /// The log phase (`proxy_on_log`) is running: the header and trailer maps are read-only
     // F-336: Envoy と同じく、ログの段のヘッダ・トレーラの表への書き込みは `BadArgument`（貸したローカル応答のヘッダを
     // 書き換えさせない）
@@ -406,6 +449,8 @@ impl HttpContext {
             response_headers_modified: false,
             response_body_modified: false,
             local_response: None,
+            code_details: None,
+            request_sizes: RequestSizes::default(),
             log_phase: false,
             downstream_data: BodyBuffer::empty(),
             downstream_data_modified: false,
@@ -482,6 +527,9 @@ impl HttpContext {
             response_headers_modified,
             response_body_modified,
             local_response,
+            // B-563・B-564: 戻さない（群のあるルートでだけ段の始まりに置き直し、読むときに群を見る。フィールドの説明）
+            code_details: _,
+            request_sizes: _,
             log_phase,
             downstream_data,
             downstream_data_modified,
@@ -751,8 +799,17 @@ impl HttpContext {
     /// `lent`（ローカル応答のヘッダ。プロキシした応答は空）を応答ヘッダの表と入れ替えて読み取り専用で見せる（写さない。
     /// ヘッダ・トレーラの表への書き込みは `BadArgument`）。context のほかの値は変えない（`proxy_on_context_create` が
     /// 置いた値をログの段で使う）。呼んだ後は、ゲストがトラップしても必ず [`Self::leave_log_phase`] で戻す
-    pub(crate) fn enter_log_phase(&mut self, status: u16, lent: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    pub(crate) fn enter_log_phase(
+        &mut self,
+        status: u16,
+        details: Option<&super::types::CodeDetails>,
+        lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
         self.response_status = status;
+        // B-564: 応答の出どころ（ローカル応答は渡された details）。無ければ段の前に写した値のまま
+        if let Some(d) = details {
+            self.code_details = Some(d.clone());
+        }
         std::mem::swap(&mut self.response_headers, lent);
         self.log_phase = true;
     }
