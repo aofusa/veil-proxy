@@ -241,11 +241,19 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
   file needs no restart.
 - A snapshot can route traffic anywhere, so treat the control plane like the configuration itself: restrict who can
   publish, and authenticate the channel.
-- If the sandbox is on (`[security]`), the files above must stay readable to the VDS thread. The namespace
-  sandbox and the sandboxes of the other platforms (capability mode, unveil, Seatbelt) apply to every thread. Landlock
-  is the exception: the VDS thread starts before it and runs outside it (see the table of threads in
-  [Security](security.md)), so the files do not need to be in `landlock_read_paths`. After a privilege drop the thread
-  runs as the drop user, so the files must be readable by that user.
+- If the sandbox is on (`[security]`), the files above must stay readable by veil. The namespace sandbox and the
+  sandboxes of the other platforms (capability mode, unveil, Seatbelt) apply to every thread. Landlock is the
+  exception: veil reads `ca_cert`, `client_cert` and `client_key` once when VDS starts, outside Landlock (to replace
+  them, restart veil), and a helper thread that runs outside Landlock re-reads `token_file`, so these files do not need
+  to be in `landlock_read_paths`.
+  After a privilege drop veil runs as the drop user, so the files must be readable by that user.
+- With Landlock, the thread that talks to the control plane and parses its responses has no file access once the
+  sandbox is in place; it hands the token and every snapshot to the helper thread, which applies the snapshot outside
+  Landlock (see the table of threads in [Security](security.md)). The thread starts before the sandbox, so the
+  requests it sends while veil waits for the first snapshot (`initial_fetch_timeout_ms`) run outside Landlock: with
+  gRPC the stream gives up file access within half a second of the sandbox, with REST the next request does.
+  When the control plane is given by host name, the name is resolved on the file offload pool, which runs inside
+  Landlock, so keep `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` in `landlock_read_paths`.
 
 ## Reference control planes
 

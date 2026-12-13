@@ -944,12 +944,13 @@ pub fn run_server(opts: ServerOptions) -> bool {
         return false;
     }
 
-    // F-05: ACME の発行・更新スレッド。降格の後に起こす（降格の前に起こすと、root のまま発行を始めて、鍵・証明書・
-    // アカウントの鍵を root の持ち物で書くことがあった）。Landlock・seccomp より前なので、その外で動く（証明書と
-    // 置き場所を読み書きする制御のスレッド）
+    // F-05: ACME の発行・更新は降格の後に始める（降格の前に始めると、root のまま発行を始めて、鍵・証明書・
+    // アカウントの鍵を root の持ち物で書くことがあった）。F-345: ここでは、証明書と置き場所を読み書きする手伝いの
+    // スレッドだけを作る（Landlock・seccomp より前なので、Landlock の外で動く）。CA と話す発行のスレッドは、
+    // サンドボックスの後に作る（下の `acme::spawn`）
     #[cfg(feature = "acme")]
     if acme_enabled {
-        crate::acme::spawn();
+        crate::acme::spawn_file_thread();
     }
 
     if let Some(ref sandbox_config) = sandbox_config {
@@ -1110,6 +1111,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
     #[cfg(feature = "acme")]
     if acme_enabled {
         crate::acme::serve_challenges();
+        // F-345: 発行のスレッドもサンドボックスの後に作る（全体の Landlock を継ぎ、さらにファイルを何も開けなくする。
+        // ファイルの仕事は上で作った手伝いのスレッドへ頼む）
+        crate::acme::spawn();
     }
 
     // FreeBSD: capsicum（F-120 Phase 4）。

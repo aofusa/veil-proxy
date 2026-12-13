@@ -82,7 +82,9 @@ storage_dir = "/var/lib/veil/acme"
   `[ACME] cannot check …` をログに出して、やり直しを続けます。`storage_dir` は永続化してください（コンテナならボリューム）。
   さもないと起動のたびに新しいアカウントが作られ、レート制限に掛かります。
 - **Landlock** サンドボックスが有効でも、証明書のディレクトリと `storage_dir` を `landlock_read_paths`・`landlock_write_paths` に
-  入れる必要はありません。発行のスレッドはサンドボックスの前に起動し、Landlock の外で動きます。
+  入れる必要はありません。読み書きするのは、サンドボックスの前に起動して Landlock の外で動く手伝いのスレッドです。CA と話して応答を
+  解析するスレッドは、ファイルを何も開けません。`directory_url` の名前は Landlock の中の offload のプールで引くので、`/etc/resolv.conf`・
+  `/etc/hosts`・`/etc/nsswitch.conf` を `landlock_read_paths` に残してください（既定の `/etc` に含まれます）。
   入れなければ、秘密鍵をワーカーから読めないままにできます。ただし、`landlock_read_paths` が既に挙げているディレクトリの下に鍵を置くと、
   ワーカーからも読めます（既定の一覧には `/etc` が入っているので、上の例の `/etc/veil/tls` は読めます）。seccomp は通常のネットワーク系 syscall を許可している必要があります（既定で許可されています）。
   コンテナについては[コンテナでの証明書・秘密鍵](tls.md#コンテナでの証明書秘密鍵)を参照してください。

@@ -1,6 +1,6 @@
 # F-345: Landlock の外に残すスレッド（設定と証明書のリロード・ACME の発行）に、専用の狭い ruleset を掛ける
 
-**状態: 未着手（2026-12-06 起票。[B-514](../bugs/B-514-landlock-outside-threads-offload-pool.md) の改修案から。[B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md) の確かめで、リロードのスレッドに全体の ruleset を掛ける案は採らないと決めた。2026-12-13 に下の「調査」を足した。実装はまだ）**
+**状態: 実装済み（2026-12-06 起票。[B-514](../bugs/B-514-landlock-outside-threads-offload-pool.md) の改修案から。[B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md) の確かめで、リロードのスレッドに全体の ruleset を掛ける案は採らないと決めた。2026-12-13 に下の「調査」を足し、同じ日に VDS と ACME の発行だけを狭めた。下の「実装」）**
 
 ## 背景
 
@@ -117,3 +117,75 @@ fix/v0120-startup-sandbox（基点 59064655 に B-597・B-607・F-344 を当て�
 - ACME の Pebble の E2E（既存）を Landlock 付きで回し、発行・更新・ディレクトリを消した後の作り直しが今と同じく通ること。
 - `/proc/<pid>/task/*/status` の `Seccomp`・Landlock の有無の確かめ（名前の無いスレッドがあるので、VDS・ACME のスレッドには名前を付けたまま
   にする）。
+
+## 実装（2026-12-13）
+
+依頼の決定: 狭めるのは VDS と ACME の発行だけ。ネットワークと解析の部分を「FS の権利を全部扱い、何も許さない」ruleset の下で動かし、ファイルの
+読み書きは Landlock の外の手伝いのスレッドへチャネルで頼む。REST の VDS と ACME の名前解決は offload のプールへ移す。ほかのスレッドは上の
+表のとおり外に残す。ruleset は seccomp の前に作り（seccomp の許可に 444・445 を足さない）、各スレッドが `landlock_restrict_self` で自分に掛ける。
+Landlock の無い構成では何も変わらない。データプレーンには何も足さない。
+
+- ruleset: `apply_landlock`（`src/security.rs`）が全体の ruleset の直後に、同じ `handled_access_fs`（その ABI の FS の権利の全部）で規則が 0 個の
+  ruleset を作り、`LANDLOCK_NO_FS_FD` に置く。`security::landlock_deny_files_current_thread(name)` がスレッドに 1 回だけ掛ける（no_new_privs を
+  立ててから。fd が無い間は何もしない）。掛ける前に `offload::warmup` で offload のプールを作る（掛けたスレッドがプールを最初に作ると、プールの
+  スレッドが ruleset を継いでワーカーのファイル操作と名前解決が全部失敗する）。掛けたら `info!` を 1 行出す（`Landlock: the <name> thread now runs
+  without file access (a helper thread does its file work)`）。
+- VDS（`src/vds.rs`・`src/vds_grpc.rs`）: `spawn_if_enabled` が通信のスレッド（`veil-vds`）と一緒に手伝い（`veil-vds-files`、`FileHelper`）を作る
+  （どちらもサンドボックスの前）。頼めるのは「`token_file` を読み直す」と「オーバーレイを当てて設定を読み直す（差し替え → `reload_config`、
+  失敗したら戻す）」の 2 つだけで、パス（`token_file`・設定のファイル）は手伝いが持つ（閉包を渡さないので、通信のスレッドは
+  読むパスを選べない）。REST はループの頭で、gRPC はセッションのループの頭・受け取りの待ちの 0.5 秒ごと・メッセージを受けるたびに、
+  `landlock_deny_files_current_thread("VDS")` を呼ぶ。mTLS の CA・証明書・鍵（`ca_cert`・`client_cert`・`client_key`）は手伝いへ
+  移さず、今までどおり通信の前に 1 回だけ読む（REST は main が `spawn_if_enabled` の `HttpClient::new` で、gRPC はスレッドの始めの
+  `vds_grpc::connector` で。どちらも制御プレーンの入力を読む前で、Landlock はまだ無い）。59064655 でも同じく 1 回だけで、
+  セッション・再接続のたびには読み直さない（`vds_grpc::run_async` が `connector(&cfg)` をループの前で 1 回、REST は
+  `spawn_if_enabled` で 1 回）。差し替えには前から再起動が要り、F-345 でローテーションの動きは変わらない（`vds.md` に
+  「差し替えるには再起動」と書いた）。読み直すのは `token_file` だけで、これは手伝いが読む。
+- ACME（`src/acme/mod.rs`・`src/entry.rs`）: 降格の後・サンドボックスの前に手伝い（`veil-acme-files`、`spawn_file_thread`）を作り、CA と話す発行の
+  スレッド（`veil-acme`、`spawn`）はサンドボックスの後（HTTP-01 の応答と同じ所）で作る（全体の ruleset を継ぎ、さらに何も開けなくする）。頼みは
+  「発行が要るか」「CA への TLS の設定（`directory_ca_cert`・システムの信頼ストアを読む）」「アカウントの鍵（無ければ作って書く）」「発行した鍵と
+  証明書を書き、目印を消し、リロードを求める」の 4 つで、パスは手伝いが持つ。
+- 名前解決（`src/ctrl_http.rs` の `resolve`）: IP の文字列はその場で、名前は `offload::run_on_fs_pool` で引く（プールは全体の Landlock の中）。
+  REST の VDS のサーバと ACME の `directory_url` をホスト名で書くと、名前解決のファイルが `landlock_read_paths` に要るようになった
+  （既定の `/etc` に入る。gRPC の VDS・上流は前から要った。F-339 の表に書いた）。
+- 残ること（文書に書いた）: VDS の通信のスレッドは起動の待ち（`initial_fetch_timeout_ms`）のためにサンドボックスより前に動くので、それまでに
+  送る要求と、そのとき進んでいる REST の長いポーリング・gRPC のストリームの最初の 0.5 秒は Landlock の外で動く。
+
+### スレッドの表（実装の後）
+
+| スレッド | Landlock |
+|---|---|
+| main・ワーカー・接続の集約・静的配信の監視・HTTP-01 の応答・offload のプール・ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック | 中（前と同じ） |
+| VDS の通信（`veil-vds`） | ファイルを何も開けない（サンドボックスができた後。前は外） |
+| ACME の発行（`veil-acme`） | 全体の ruleset を継ぎ、さらにファイルを何も開けない（サンドボックスの後に作る。前は外） |
+| VDS のファイルの手伝い（`veil-vds-files`）・ACME のファイルの手伝い（`veil-acme-files`） | 外（新しい。決まった頼みだけを受ける） |
+| ログ・シグナル・設定のリロード・証明書のリロード・キャッシュの掃除・アクセスログの書き手・OpenTelemetry・Proxy-Wasm のコンパイルのプール | 外（前と同じ） |
+
+### 試験
+
+- 単体（子プロセス）`security::landlock_f345_tests::threads_without_file_access_leave_files_to_a_helper`: サンドボックスの前に作ったスレッド
+  （VDS の形）と後に作ったスレッド（ACME の形）が、掛けた後は許可の下の読み取り・外の読み取り・ディレクトリの一覧・書き込みの許可の下の
+  作成のどれも EACCES になり、手伝いのスレッドは外を読め、TCP は使え、offload のプールは全体の ruleset のまま（許可の下は読め、外は読めない）、
+  掛けていないスレッドは読み書きできる。
+- 自己完結型 E2E（`tests/standalone/privilege_tests.rs`）:
+  - `f345_vds_rest_runs_without_file_access_under_landlock`・`f345_vds_grpc_runs_without_file_access_under_landlock`: Landlock だけを掛け、
+    参照の制御プレーン（Rust）からスナップショットを適用し（REST は `localhost` で引く）、Kubernetes の Secret と同じ `..data` の付け替えで
+    トークンを替え、新しいトークンだけを受ける制御プレーンの新しいスナップショットを適用する。`veil-vds` の no_new_privs が 1、
+    `veil-vds-files` が 0、ワーカーが 1。
+  - `f345_vds_grpc_with_seccomp_and_landlock`: seccomp も掛け、`veil-vds`・`veil-vds-files` を含む全部のスレッドの `Seccomp` が 2。
+  - `b508_vds_token_file_is_reread_outside_landlock`（名前を変えた。前は `veil-vds` が外〈no_new_privs 0〉であることを確かめていた）と
+    `b514_acme_http01_responder_starts_inside_the_sandbox`（前は `veil-acme` が 0。今は `veil-acme` が 1・`veil-acme-files` が 0 で、
+    手伝いがアカウントの鍵を書くこと）。
+  - ACME の Pebble の E2E（`tests/acme/pebble_e2e.sh`）は既定で Landlock を掛ける（`VEIL_ACME_E2E_LANDLOCK=0` で外す）。許可は配信の
+    ディレクトリ・名前解決のファイル・`/usr`・`/lib`・`/lib64` だけで、証明書・鍵・置き場所・Pebble の CA は入れない。Docker が要るので、
+    nightly の privileged の job（`container-security-nightly.yml` の `privileged-e2e`。root で `drop_privileges_user = "nobody"`）が回す。
+- 結果（2026-12-14、WSL2 の Linux 6.6。Landlock が効く）:
+  - 上の自己完結型 E2E の 5 本は、io_uring（`--features full`）と epoll（`--features full,epoll`）の両方で通った。`f345_` の 3 本は
+    続けて 20 回ずつ回し、どちらも 20/20（飛ばした回は 0）。
+  - 直す前に落ちること: `src` だけを 59064655 に戻して同じ試験を回すと、5 本とも落ちる。`f345_` の 3 本は
+    `Landlock: the VDS thread now runs without file access` が出ない（`veil-vds` の no_new_privs は 0 のまま）。`b508_` は `veil-vds-files`
+    が無い。`b514_` は `veil-acme-files` が無く、`veil-acme` が 0。
+  - 単体の子プロセスの試験は、最初の回に試験そのものの競合で落ちた（早く作ったスレッドがサンドボックスの前の呼び出しをするより先に、
+    main が ruleset を作り終えると、その呼び出しで ruleset が掛かってしまう）。スレッドの用意ができてから main が ruleset を作るように直し、
+    `--features full` の関係する単体（`security`・`config`・`vds` など 311 本）と `--no-default-features --features vds` の単体の全部
+    （985 本）の中で通った。子プロセスの 2 本（F-345 と B-514 の offload のプール）は、同じバイナリで続けて 20 回回して 20/20。
+

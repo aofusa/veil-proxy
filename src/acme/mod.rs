@@ -6,6 +6,10 @@
 //! - 専用スレッド（`spawn`）: 仮証明書・期限が `renew_before_days` 日以内なら発行し、`[tls]` の
 //!   パスへ原子的に書き込んで既存の証明書ホットリロード（F-03）で無停止に差し替える。
 //!   以後 `check_interval_secs` ごとに確認する。データプレーンには一切触れない。
+//! - F-345: 発行のスレッド（`veil-acme`）は CA の応答（HTTP/1.1・JSON・PEM・DER）を解析するので、サンドボックスの後に
+//!   作り、Landlock でファイルを何も開けないようにする。ファイルの仕事（目印と証明書の期限の確かめ・CA の証明書・
+//!   アカウントの鍵・発行した鍵と証明書の書き込み）は、サンドボックスの前に作る手伝いのスレッド（`veil-acme-files`。
+//!   Landlock の外）へ決まった頼みで渡す（`spawn_file_thread`）。
 
 mod challenge;
 mod client;
@@ -256,14 +260,117 @@ pub fn close_unserved_challenges() {
     challenge::close_unserved();
 }
 
+/// 発行のスレッドがファイルの仕事を頼む先（[`spawn_file_thread`] が置き、[`spawn`] が取る）
+static FILE_JOBS: std::sync::Mutex<Option<std::sync::mpsc::Sender<FileJob>>> =
+    std::sync::Mutex::new(None);
+
+/// 発行のスレッドから手伝いのスレッドへの頼み。読み書きするパスは手伝いの側が持つ（発行のスレッドは選べない）
+enum FileJob {
+    /// 発行が要るか（目印・証明書の期限）
+    NeedsIssue(std::sync::mpsc::SyncSender<bool>),
+    /// CA への TLS の設定（`directory_ca_cert` を読む）
+    TlsConfig(std::sync::mpsc::SyncSender<Result<std::sync::Arc<rustls::ClientConfig>, String>>),
+    /// アカウントの鍵（PKCS#8。無ければ作って書く）
+    AccountKey(std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>),
+    /// 発行した鍵と証明書を書き、目印を消してリロードを求める
+    Install {
+        key_pem: String,
+        chain: String,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
+}
+
+/// 手伝いのスレッドが止まっている（頼みを受けない）ときの誤り
+const FILE_THREAD_GONE: &str = "the ACME file thread has stopped";
+
+/// ACME のファイルの仕事を引き受けるスレッド（`veil-acme-files`）を作る（F-345。`bootstrap` が `Ok(true)` のときだけ）。
+///
+/// 特権の降格の後・サンドボックスの前に呼ぶ（Landlock は作るスレッドへ継がれるので、後で作ると証明書・置き場所に
+/// 書けない）。発行のスレッド（[`spawn`]）が頼みを持ち去るまで待ち、持ち去られなければ停止の印で抜ける。
+pub fn spawn_file_thread() {
+    let Some(st) = STATE.get() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
+    let r = std::thread::Builder::new()
+        .name("veil-acme-files".into())
+        .spawn(move || serve_file_jobs(st, rx));
+    match r {
+        Ok(_) => *FILE_JOBS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx),
+        Err(e) => error!("[ACME] failed to spawn the ACME file thread: {}", e),
+    }
+}
+
+fn serve_file_jobs(st: &'static State, rx: std::sync::mpsc::Receiver<FileJob>) {
+    loop {
+        let job = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(job) => job,
+            // 発行のスレッドが作られずに起動が終わった（窓口は静的に残る）
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+                    return;
+                }
+                continue;
+            }
+            // 発行のスレッドが終わった
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        match job {
+            FileJob::NeedsIssue(reply) => {
+                let _ = reply.send(needs_issue(st));
+            }
+            FileJob::TlsConfig(reply) => {
+                let _ = reply.send(crate::ctrl_http::client_config(
+                    &crate::ctrl_http::TlsOptions {
+                        ca_cert: Some(st.cfg.directory_ca_cert.clone()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            FileJob::AccountKey(reply) => {
+                let _ = reply.send(account_key(st));
+            }
+            FileJob::Install {
+                key_pem,
+                chain,
+                reply,
+            } => {
+                let _ = reply.send(install(st, &key_pem, &chain));
+            }
+        }
+    }
+}
+
+/// 発行のスレッドの、手伝いのスレッドへの窓口
+struct FileThread(std::sync::mpsc::Sender<FileJob>);
+
+impl FileThread {
+    fn ask<T>(
+        &self,
+        job: impl FnOnce(std::sync::mpsc::SyncSender<T>) -> FileJob,
+    ) -> Result<T, String> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.0
+            .send(job(reply))
+            .map_err(|_| FILE_THREAD_GONE.to_string())?;
+        rx.recv().map_err(|_| FILE_THREAD_GONE.to_string())
+    }
+}
+
 /// 発行・更新の専用スレッドを起動する（`bootstrap` が `Ok(true)` のときだけ呼ぶ）。
+///
+/// F-345: サンドボックスの後に呼ぶ（スレッドは全体の Landlock を継ぎ、さらにファイルを何も開けなくする）。先に
+/// [`spawn_file_thread`] で手伝いのスレッドを作っておく。
 pub fn spawn() {
     if STATE.get().is_none() {
         return;
     }
+    let Some(tx) = FILE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        error!("[ACME] the ACME file thread is not running; certificates will not be issued");
+        return;
+    };
+    let files = FileThread(tx);
     let r = std::thread::Builder::new()
         .name("veil-acme".into())
-        .spawn(run_loop);
+        .spawn(move || run_loop(files));
     if let Err(e) = r {
         error!("[ACME] failed to spawn the ACME thread: {}", e);
     }
@@ -548,31 +655,19 @@ fn placeholder_state(placeholder: &Path) -> PlaceholderState {
     }
 }
 
-fn account_key(st: &State) -> Result<jws::AccountKey, String> {
+/// アカウントの鍵（PKCS#8）。無ければ作って置き場所へ書く（手伝いのスレッド）
+fn account_key(st: &State) -> Result<Vec<u8>, String> {
     let path = Path::new(&st.cfg.storage_dir).join("account.key");
     if let Some(der) = read(&path) {
-        return jws::AccountKey::from_pkcs8(&der);
+        return Ok(der);
     }
     let k = jws::AccountKey::generate()?;
     write_atomic(&path, k.pkcs8(), true)?;
-    Ok(k)
+    Ok(k.pkcs8().to_vec())
 }
 
-fn issue_once(st: &State) -> Result<(), String> {
-    let http = crate::ctrl_http::HttpClient::new(
-        &crate::ctrl_http::TlsOptions {
-            ca_cert: Some(st.cfg.directory_ca_cert.clone()),
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )?;
-    let key = account_key(st)?;
-    let mut c = client::AcmeClient::new(&http, &key, &st.cfg.directory_url)?;
-    c.account(&st.cfg.contact, st.cfg.accept_terms_of_service)?;
-    let (chain, key_pem) = c.issue(
-        &st.cfg.domains,
-        Duration::from_secs(st.cfg.order_timeout_secs.max(30)),
-    )?;
+/// 発行した鍵と証明書を書く（手伝いのスレッド）
+fn install(st: &State, key_pem: &str, chain: &str) -> Result<(), String> {
     // 鍵 → 証明書の順に書く（リローダーは両方の変化を見て読み直す）
     write_atomic(&st.key_path, key_pem.as_bytes(), true)?;
     write_atomic(&st.cert_path, chain.as_bytes(), false)?;
@@ -580,6 +675,24 @@ fn issue_once(st: &State) -> Result<(), String> {
     // 即座に差し替える（定期確認を待たない）
     crate::config::TLS_RELOAD_FLAG.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// 1 回の発行（発行のスレッド。ファイルは手伝いのスレッドに頼む）
+fn issue_once(st: &State, files: &FileThread) -> Result<(), String> {
+    let tls = files.ask(FileJob::TlsConfig)??;
+    let http = crate::ctrl_http::HttpClient::with_tls_config(tls, Duration::from_secs(30));
+    let key = jws::AccountKey::from_pkcs8(&files.ask(FileJob::AccountKey)??)?;
+    let mut c = client::AcmeClient::new(&http, &key, &st.cfg.directory_url)?;
+    c.account(&st.cfg.contact, st.cfg.accept_terms_of_service)?;
+    let (chain, key_pem) = c.issue(
+        &st.cfg.domains,
+        Duration::from_secs(st.cfg.order_timeout_secs.max(30)),
+    )?;
+    files.ask(|reply| FileJob::Install {
+        key_pem,
+        chain,
+        reply,
+    })?
 }
 
 // 理由付き allow: ACME 専用スレッドのファイル操作（データプレーン外）。
@@ -597,16 +710,19 @@ fn sleep_interruptible(d: Duration) {
     }
 }
 
-fn run_loop() {
+fn run_loop(files: FileThread) {
     let Some(st) = STATE.get() else { return };
+    // F-345: CA の応答を解析するので、ファイルを何も開けなくする（Landlock の無いときは何もしない）
+    crate::security::landlock_deny_files_current_thread("ACME issuance");
     info!(
         "[ACME] managing a certificate for {:?} via {}",
         st.cfg.domains, st.cfg.directory_url
     );
     let mut retry = Duration::from_secs(5);
     while !crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
-        if needs_issue(st) {
-            match issue_once(st) {
+        // 手伝いのスレッドが止まっていれば、発行を試みて同じ誤りを出す（間隔を空けて繰り返す）
+        if files.ask(FileJob::NeedsIssue).unwrap_or(true) {
+            match issue_once(st, &files) {
                 Ok(()) => {
                     info!("[ACME] certificate installed: {}", st.cert_path.display());
                     retry = Duration::from_secs(5);

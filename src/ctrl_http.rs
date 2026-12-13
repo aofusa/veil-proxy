@@ -3,6 +3,10 @@
 //! データプレーン（ワーカーのイベントループ）からは呼ばない。名前解決・接続・読み書きはすべて
 //! ブロッキングで、呼び出し元の専用スレッドだけを止める（理由付きで clippy の禁止メソッドを許可）。
 //! https は rustls（`[tls_client] ca` の信頼アンカー + 任意の追加 CA、任意の mTLS クライアント証明書）。
+//!
+//! F-345: 要求を送るスレッドは Landlock でファイルを何も開けない（`security::landlock_deny_files_current_thread`）。
+//! 名前解決は offload のプール（Landlock の中）で行い、TLS の設定（証明書・鍵のファイルを読む）は呼び出し側が
+//! ファイルを開けるスレッドで作って [`HttpClient::with_tls_config`] へ渡す。
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -156,21 +160,22 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new(tls: &TlsOptions, io_timeout: Duration) -> Result<HttpClient, String> {
-        Ok(HttpClient {
-            tls: client_config(tls)?,
-            io_timeout,
-            user_agent: format!("veil/{}", env!("CARGO_PKG_VERSION")),
-        })
+        Ok(Self::with_tls_config(client_config(tls)?, io_timeout))
     }
 
-    // 理由付き allow: 制御プレーン用の専用スレッドでのみ実行するブロッキングな名前解決・接続。
+    /// 作っておいた TLS の設定で作る（ファイルを読まない。F-345）。
+    pub fn with_tls_config(tls: Arc<rustls::ClientConfig>, io_timeout: Duration) -> HttpClient {
+        HttpClient {
+            tls,
+            io_timeout,
+            user_agent: format!("veil/{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    // 理由付き allow: 制御プレーン用の専用スレッドでのみ実行するブロッキングな接続。
     #[allow(clippy::disallowed_methods)]
     fn connect(&self, url: &Url) -> Result<Box<dyn Stream>, String> {
-        use std::net::ToSocketAddrs;
-        let addrs: Vec<_> = (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {}: {}", url.host, e))?
-            .collect();
+        let addrs = resolve(&url.host, url.port)?;
         let mut last = String::from("no address");
         for a in addrs {
             // NetBSD では拒否された接続でも connect_timeout が Ok を返し、エラーは SO_ERROR に残る
@@ -259,6 +264,28 @@ impl HttpClient {
         }
         parse_response(&raw, limit, method == "HEAD")
     }
+}
+
+/// 名前を引く。IP の文字列はその場で、名前は offload のプールのスレッドで引く（F-345）。
+///
+/// 呼び出し元の VDS・ACME のスレッドは Landlock でファイルを何も開けないので、名前解決の読むファイル
+/// （`/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf`）は、Landlock の中で動くプールが読む（データプレーンの
+/// 上流の名前・gRPC の VDS と同じ。`landlock_read_paths` に要る）。
+// 理由付き allow: プールのスレッドで行うブロッキングな名前解決（データプレーン外）。
+#[allow(clippy::disallowed_methods)]
+fn resolve(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let name = host.to_string();
+    crate::runtime::offload::run_on_fs_pool(move || {
+        (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|a| a.collect::<Vec<_>>())
+    })
+    .ok_or_else(|| format!("resolve {}: the lookup did not finish", host))?
+    .map_err(|e| format!("resolve {}: {}", host, e))
 }
 
 /// HTTP/1.1 の応答を解析する（Content-Length / chunked / close 区切り）。

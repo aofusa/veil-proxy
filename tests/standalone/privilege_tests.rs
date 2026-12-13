@@ -890,7 +890,8 @@ pub(crate) fn landlock_started_within(
 
 /// ACME の HTTP-01 の応答のスレッドは、サンドボックスを掛けた後に作られて Landlock を継ぐ（インターネットからの
 /// 要求を読んで解析するスレッド）。以前は待ち受けの bind と一緒に、特権の降格・サンドボックスの前に作っていて、
-/// Landlock の外にいた。発行のスレッド（証明書と置き場所を読み書きする）は、今までどおり外に置く。
+/// Landlock の外にいた。F-345: CA と話す発行のスレッド（`veil-acme`）もサンドボックスの後に作り、さらにファイルを
+/// 何も開けなくする。証明書と置き場所を読み書きする手伝いのスレッド（`veil-acme-files`）は外に置く。
 #[cfg(all(target_os = "linux", feature = "acme"))]
 #[test]
 fn b514_acme_http01_responder_starts_inside_the_sandbox() {
@@ -960,8 +961,33 @@ body = "ok"
         "the HTTP-01 responder must be created after the sandbox: {threads:?}\n{}",
         veil.log()
     );
-    // 発行のスレッドはサンドボックスの前に作る（no_new_privs がプロセス全体の値でないことの確かめにもなる）
-    assert_eq!(of("veil-acme"), ["0"], "{threads:?}\n{}", veil.log());
+    // 手伝いのスレッドはサンドボックスの前に作る（no_new_privs がプロセス全体の値でないことの確かめにもなる）
+    assert_eq!(of("veil-acme-files"), ["0"], "{threads:?}\n{}", veil.log());
+    // F-345: 発行のスレッドはサンドボックスの後に作り、ファイルを何も開けなくする
+    assert_eq!(of("veil-acme"), ["1"], "{threads:?}\n{}", veil.log());
+    assert!(
+        wait_until(Duration::from_secs(10), || veil.log().contains(
+            "Landlock: the ACME issuance thread now runs without file access"
+        )),
+        "{}",
+        veil.log()
+    );
+    // ファイルの仕事は手伝いが行う: 発行の試みは CA に繋がらずに失敗するが、その前にアカウントの鍵を置き場所へ書く
+    // （ファイルを何も開けない発行のスレッドには書けない）
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            dir.path().join("acme/account.key").exists()
+                && veil.log().contains("[ACME] issuance failed")
+        }),
+        "the ACME file thread did not write the account key\n{}",
+        veil.log()
+    );
+    let log = veil.log();
+    assert!(
+        !log.lines().any(|l| l.contains("[ACME]")
+            && (l.contains("Permission denied") || l.contains("the ACME file thread"))),
+        "{log}"
+    );
     assert!(
         veil.log()
             .contains("Security restrictions applied successfully"),
@@ -1043,13 +1069,14 @@ body = "ok"
     );
 }
 
-/// B-508: VDS のスレッド（`veil-vds`）は、特権の降格・サンドボックスの前に起動し、自分に Landlock を掛けないので、
-/// Landlock の外で動く。したがって `token_file` の置き場所を `landlock_read_paths` に入れなくても、要求ごとの
-/// 読み直しが効く。ワーカーは Landlock の中にいる（対照）。制御プレーンは 503 を返すだけの代役で、受け取った
-/// `Authorization` を記録する（veil は警告を出して間隔を空けて繰り返し、そのたびにトークンを読み直す）
+/// B-508: `token_file` の置き場所を `landlock_read_paths` に入れなくても、要求ごとの読み直しが効く。F-345 からは、
+/// 読むのは手伝いのスレッド（`veil-vds-files`。サンドボックスの前に作るので Landlock の外）で、VDS のスレッド
+/// （`veil-vds`）は自分からファイルを何も開けなくする。ワーカーは Landlock の中にいる（対照）。制御プレーンは 503 を
+/// 返すだけの代役で、受け取った `Authorization` を記録する（veil は警告を出して間隔を空けて繰り返し、そのたびに
+/// トークンを読み直す）
 #[cfg(all(target_os = "linux", feature = "vds"))]
 #[test]
-fn b508_vds_thread_reads_its_files_outside_landlock() {
+fn b508_vds_token_file_is_reread_outside_landlock() {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -1162,15 +1189,24 @@ body = "ok"
     );
 
     let threads = thread_no_new_privs(veil.pid());
-    let vds: Vec<&str> = threads
-        .iter()
-        .filter(|(comm, _)| comm == "veil-vds")
-        .map(|(_, nnp)| nnp.as_str())
-        .collect();
+    let of = |name: &str| -> Vec<&str> {
+        threads
+            .iter()
+            .filter(|(comm, _)| comm == name)
+            .map(|(_, nnp)| nnp.as_str())
+            .collect()
+    };
     assert_eq!(
-        vds,
+        of("veil-vds-files"),
         ["0"],
-        "the VDS thread must stay outside Landlock: {threads:?}\n{}",
+        "the VDS file thread must stay outside Landlock: {threads:?}\n{}",
+        veil.log()
+    );
+    // F-345: 要求を送るスレッドはファイルを何も開けない（no_new_privs は Landlock を掛けたスレッドだけが持つ）
+    assert_eq!(
+        of("veil-vds"),
+        ["1"],
+        "the VDS thread must take file access away from itself: {threads:?}\n{}",
         veil.log()
     );
     assert!(
@@ -1185,6 +1221,226 @@ body = "ok"
         "{}",
         veil.log()
     );
+}
+
+// ===================== F-345: VDS の通信のスレッドはファイルを開かない =====================
+
+/// `/proc/<pid>/task/*/status` の `key` の値を、スレッドの名前（`comm`）と組にして集める
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn thread_status_field(pid: i32, key: &str) -> Vec<(String, String)> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let comm = std::fs::read_to_string(p.join("comm")).ok()?;
+            let status = std::fs::read_to_string(p.join("status")).ok()?;
+            let v = status
+                .lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+                .trim()
+                .to_string();
+            Some((comm.trim().to_string(), v))
+        })
+        .collect()
+}
+
+/// 一時ディレクトリが既定の許可の下（`/etc`・`/usr`・`/lib`・`/lib64`）なら、許可の外のファイルを作れないので飛ばす
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn temp_dir_outside_the_allowed_paths(dir: &std::path::Path) -> bool {
+    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+        if dir.starts_with(allowed) {
+            eprintln!(
+                "skipped: the temporary directory {} is under the allowed path {allowed}",
+                dir.display()
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// Kubernetes の Secret と同じ形のトークン（`token` → `..data/token`、`..data` → 版のディレクトリ）を置く・付け替える
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn switch_secret(dir: &std::path::Path, version: &str, token: &str) {
+    let v = dir.join(version);
+    std::fs::create_dir_all(&v).unwrap();
+    std::fs::write(v.join("token"), token).unwrap();
+    let tmp = dir.join("..data_tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(version, &tmp).unwrap();
+    // 付け替えは rename で 1 度に（kubelet と同じ）
+    std::fs::rename(&tmp, dir.join("..data")).unwrap();
+    if std::fs::symlink_metadata(dir.join("token")).is_err() {
+        std::os::unix::fs::symlink("..data/token", dir.join("token")).unwrap();
+    }
+}
+
+/// F-345: Landlock を掛ける設定で、VDS（`transport`）の通信のスレッドは、サンドボックスができたらファイルを何も
+/// 開けなくする。`token_file`（Kubernetes の Secret の `..data` の付け替え）の読み直しとスナップショットの適用は、
+/// Landlock の外の手伝いのスレッドが行うので、今までどおり効く。REST は制御プレーンを名前（`localhost`）で引く
+/// （名前解決は offload のプール＝全体の Landlock の中で行い、ファイルを開けない通信のスレッドでは引かない）。
+/// `seccomp` なら seccomp も掛け、全部のスレッドに同じフィルタが掛かっていることを確かめる（掛けないときは、
+/// no_new_privs で Landlock を掛けたスレッドを見分ける）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn f345_vds_scenario(transport: &str, seccomp: bool) {
+    use super::{replace_file_atomically, spawn_vds_control_plane, VdsControlPlane};
+
+    let dir = tempfile::tempdir().unwrap();
+    if !temp_dir_outside_the_allowed_paths(dir.path()) {
+        return;
+    }
+    let d = tp(dir.path());
+    for (name, body) in [("a", "A"), ("b", "B")] {
+        let p = dir.path().join("www").join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("index.html"), body).unwrap();
+    }
+    let secret = dir.path().join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    switch_secret(&secret, "..2026_12_13_a", "first-token\n");
+    let cp_token = dir.path().join("cp-token");
+    std::fs::write(&cp_token, "first-token\n").unwrap();
+    let route = |name: &str| {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = \"{d}/www/{name}\"\n"
+        )
+    };
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, route("a")).unwrap();
+    let cp_port = free_port();
+    let mut cp = spawn_vds_control_plane(VdsControlPlane::Rust, &snap, cp_port, &cp_token, None);
+
+    let port = free_port();
+    // REST は名前で引く（gRPC の名前解決は前から offload のプール）
+    let host = if transport == "rest" {
+        "localhost"
+    } else {
+        "127.0.0.1"
+    };
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 2
+[logging]
+level = "info"
+[vds]
+enabled = true
+transport = "{transport}"
+server = "http://{host}:{cp_port}"
+node_id = "e2e"
+token_file = "{d}/secret/token"
+poll_timeout_secs = 5
+retry_initial_ms = 100
+retry_max_ms = 500
+[security]
+enable_seccomp = {seccomp}
+seccomp_mode = "filter"
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64", "{d}/www"]
+landlock_write_paths = []
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "file"
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    if !landlock_started(&mut veil, port) {
+        return;
+    }
+    let body_is = |want: &'static str| {
+        move || {
+            http1_get(port, "/index.html")
+                .map(|r| r.text() == want)
+                .unwrap_or(false)
+        }
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), body_is("A")),
+        "snapshot A not applied ({transport})\n{}",
+        veil.log()
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || veil
+            .log()
+            .contains("Landlock: the VDS thread now runs without file access")),
+        "the VDS thread did not take file access away from itself\n{}",
+        veil.log()
+    );
+
+    // Secret の付け替え（`..data` を新しい版へ）と、新しいトークンだけを受ける制御プレーン（新しい版のスナップショット）
+    switch_secret(&secret, "..2026_12_13_b", "second-token\n");
+    let _ = std::fs::remove_dir_all(secret.join("..2026_12_13_a"));
+    drop(cp);
+    std::fs::write(&cp_token, "second-token\n").unwrap();
+    replace_file_atomically(&snap, &route("b"));
+    cp = spawn_vds_control_plane(VdsControlPlane::Rust, &snap, cp_port, &cp_token, None);
+    assert!(
+        wait_until(Duration::from_secs(30), body_is("B")),
+        "snapshot B not applied after the token switch ({transport})\n{}",
+        veil.log()
+    );
+    let log = veil.log();
+    assert!(!log.contains("cannot read token_file"), "{log}");
+
+    let pid = veil.pid();
+    if seccomp {
+        // seccomp は TSYNC で全部のスレッドに掛かる（ファイルを開かないスレッドと手伝いのスレッドも）
+        let threads = thread_status_field(pid, "Seccomp");
+        for name in ["veil-vds", "veil-vds-files"] {
+            assert!(
+                threads.iter().any(|(c, _)| c == name),
+                "no thread named {name}: {threads:?}"
+            );
+        }
+        assert!(
+            threads.iter().all(|(_, v)| v == "2"),
+            "every thread must run under the seccomp filter: {threads:?}\n{log}"
+        );
+    } else {
+        let threads = thread_status_field(pid, "NoNewPrivs");
+        let of = |name: &str| -> Vec<&str> {
+            threads
+                .iter()
+                .filter(|(comm, _)| comm == name)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(of("veil-vds"), ["1"], "{threads:?}\n{log}");
+        assert_eq!(of("veil-vds-files"), ["0"], "{threads:?}\n{log}");
+        assert!(
+            threads.iter().any(|(c, v)| c == "veil" && v == "1"),
+            "no worker thread is inside Landlock: {threads:?}"
+        );
+    }
+    drop(cp);
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn f345_vds_rest_runs_without_file_access_under_landlock() {
+    f345_vds_scenario("rest", false);
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn f345_vds_grpc_runs_without_file_access_under_landlock() {
+    f345_vds_scenario("grpc", false);
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn f345_vds_grpc_with_seccomp_and_landlock() {
+    f345_vds_scenario("grpc", true);
 }
 
 // ===================== B-525: 乱数生成器の最初の利用 =====================
