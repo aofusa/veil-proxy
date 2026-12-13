@@ -1248,6 +1248,31 @@ enum VdsControlPlane {
     Rust,
 }
 
+/// 参照制御プレーンをビルドする cargo に足す `--config`（B-662）。
+///
+/// 本体の `.cargo/config.toml` の `[env]` は、Linux で `AWS_LC_SYS_NO_PREFIX_<ターゲット> = 1` を強制する（quiche と
+/// aws-lc-sys を共有するため）。この設定は本体のディレクトリから呼ぶ cargo にも効くので、参照制御プレーンの aws-lc-sys も
+/// 接頭辞なしの束縛を求められる。参照制御プレーンは quiche を使わず、aws-lc-rs の `bindgen` の feature も入れていない
+/// ので、束縛を作るには bindgen の CLI が要り、入っていない機械（GitHub のランナー等）ではビルドできなかった。この
+/// ビルドだけ接頭辞あり（既製の束縛）へ戻す。Linux 以外は元から 0 なので変わらない
+#[cfg(feature = "vds")]
+fn vds_server_cargo_config() -> Vec<String> {
+    [
+        "x86_64_unknown_linux_gnu",
+        "x86_64_unknown_linux_musl",
+        "aarch64_unknown_linux_gnu",
+        "aarch64_unknown_linux_musl",
+    ]
+    .iter()
+    .flat_map(|target| {
+        [
+            "--config".to_string(),
+            format!("env.AWS_LC_SYS_NO_PREFIX_{target}.value=\"0\""),
+        ]
+    })
+    .collect()
+}
+
 /// Rust の参照制御プレーンをビルドしてバイナリのパスを返す（テスト全体で 1 回）。
 #[cfg(feature = "vds")]
 fn vds_server_bin() -> std::path::PathBuf {
@@ -1259,6 +1284,7 @@ fn vds_server_bin() -> std::path::PathBuf {
             let st = std::process::Command::new(env!("CARGO"))
                 .args(["build", "-q", "--manifest-path"])
                 .arg(root.join("tools/vds/server/Cargo.toml"))
+                .args(vds_server_cargo_config())
                 .env("CARGO_TARGET_DIR", &target)
                 .status()
                 .expect("cargo");

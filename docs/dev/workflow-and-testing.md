@@ -53,9 +53,14 @@ VEIL_E2E_FEATURES="full,epoll" ./tests/e2e_setup.sh test           # reactor の
 cargo test --test standalone_e2e --features full                   # 自己完結型 E2E（プロセス単位。full,epoll でも回す）
 ```
 
-- CI（`ci.yml`）は E2E の類を回さない。E2E・自己完結型 E2E・ライブラリの E2E（`tests/api/library_e2e.sh all`）はリリース前に
-  手元で回す（自己完結型 E2E を回しておらず、v0.11.0 から 1 件失敗していた。B-347）。nightly は Windows・macOS の単体試験と
-  clippy を回す（F-346）。
+- CI（`ci.yml`）は E2E の類を回さない。nightly（`container-security-nightly.yml`）が、E2E（`tests/e2e_setup.sh`）・自己完結型
+  E2E の全部（`standalone-e2e`。io_uring と epoll。F-365）・Windows と macOS の単体試験と clippy（F-346）を回す。ライブラリの
+  E2E（`tests/api/library_e2e.sh all`）は `bindings.yml`。どのジョブが何を回すかは workflow のファイルで確かめる（ジョブの
+  名前から推し量らない。自己完結型 E2E は 2026-12-13 まで `privileged_` の試験しか回っておらず、v0.11.0 から 1 件失敗して
+  いたこともある。B-347）。
+- 試験の中から別のクレートを cargo でビルドするときは、本体の `.cargo/config.toml` の `[env]`（`AWS_LC_SYS_NO_PREFIX`）が
+  そのビルドにも効くことに注意する（cargo は設定を作業ディレクトリから探す。接頭辞なしを求められたクレートは束縛を作り
+  直し、`bindgen` の feature が無ければ bindgen の CLI が要る。B-662）。
 - main へ入れる前の枝は、同じ検査を GitHub のランナーで回せる（F-364）: `gh workflow run ci.yml --ref <枝>`、
   `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と自己完結型 E2E）、
   `gh workflow run bindings.yml --ref <枝>`。手動の実行は、その枝にある workflow のファイルで走る（手動のトリガーは既定の枝の
