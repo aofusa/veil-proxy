@@ -526,6 +526,16 @@ impl OpenFileCache {
             self.evict_oldest(limit);
         }
         self.entries.insert(at.key(), info);
+        self.drop_if_retired(at);
+    }
+
+    /// 入れた後にハンドルが退いていたら除く（B-621 の 2 回目: 開いている間に切り替え・リロードが退かせて掃除を済ませて
+    /// いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
+    #[inline]
+    fn drop_if_retired(&self, at: At<'_>) {
+        if !at.root.is_current() {
+            self.invalidate(at);
+        }
     }
 
     /// 設定を考慮してファイル情報を取得
@@ -567,6 +577,7 @@ impl OpenFileCache {
         }
 
         self.entries.insert(at.key(), info.clone());
+        self.drop_if_retired(at);
         Some(info)
     }
 }
@@ -663,6 +674,7 @@ pub(crate) fn sweep_ids(ids: &[u64]) {
 mod tests {
     use super::*;
     use crate::cache::StaticRoot;
+    #[cfg(unix)]
     use std::sync::Arc;
     use tempfile::tempdir;
 

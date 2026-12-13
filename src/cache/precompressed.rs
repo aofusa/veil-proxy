@@ -287,6 +287,24 @@ mod imp {
         if !original.root.is_current() {
             return;
         }
+        store_entry(original, ident, slot_i, slot, stamp, watch_gen, max_entries);
+        // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（調べている間に切り替え・リロードが退かせて掃除を済ませて
+        // いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）
+        if !original.root.is_current() {
+            original.with_key(|k| TABLE.remove(k));
+        }
+    }
+
+    /// [`store_stamped`] の本体（表に入れる・書き換える）
+    fn store_entry(
+        original: At<'_>,
+        ident: FileIdent,
+        slot_i: usize,
+        slot: Slot,
+        stamp: Option<crate::cache::watch::Stamp>,
+        watch_gen: Option<crate::cache::watch::WatchGen>,
+        max_entries: usize,
+    ) {
         let now = crate::runtime::time::coarse_now();
         let stored = original.with_key(|k| {
             let Some(mut e) = TABLE.get_mut(k) else {

@@ -37,7 +37,8 @@ Routes are evaluated in array order (first-match). All routes use the unified `[
 
 #### 1. Static File (Exact Match)
 
-If `path` in the configuration is a file, the file is returned only when the request path matches exactly.
+If `path` in the configuration is a file, the file is returned only when the request path matches exactly. The route
+serves that one name from the directory that holds it ([Symbolic Links in `path`](#symbolic-links-in-path)).
 
 ```toml
 # /robots.txt → returns /var/www/robots.txt
@@ -361,21 +362,37 @@ same open as a reload) before it rebuilds the cached entries.
   as well as a link that is the last component); FreeBSD, OpenBSD, NetBSD, macOS and Windows follow a replacement of
   the last component. If the new target does not exist yet or cannot be opened, veil keeps serving the previous
   directory, logs a warning, and switches when the target appears (or on reload).
-- If the directory cannot be opened when the configuration is loaded (it does not exist yet, or veil may not read
-  it), veil logs a warning once and answers the route's requests with 404 until it can open it. The first request
-  after it appears opens it (logged once). veil never serves such a route from another route's directory.
-- When `path` names a file, veil opens the directory that holds the file (after following links) and serves the file
-  by its name in that directory. If the file is later replaced by a link that leaves that directory, or by a
-  directory, the route answers 404 until a reload.
-- The `Content-Type` comes from the name in the request: `/app.js` is served as JavaScript even when `app.js` is a link
-  to a file with another name.
+- A `path` that does not exist is a configuration error, at startup and on reload (`veil -t` fails, a start stops, a
+  reload is rejected). If it exists but its directory cannot be opened when the configuration is loaded (veil may not
+  read it), veil logs a warning once and answers the route's requests with 404 until it can open it. The first request
+  after that opens it (logged once). veil never serves such a route from another route's directory.
+- When `path` names a file (`sendfile` mode), the route is the directory that holds the file, limited to that one
+  name. veil opens the directory (following the links on the way to it, as for a directory route) and opens the
+  configured name beneath it on every request; it never resolves the name itself when it loads the configuration. If
+  the name is a link to another file in the same directory, the link is followed on each request, so pointing
+  `robots.txt` at `robots-v2.txt` next to it takes effect without a reload (at once with `watch = true`, otherwise when
+  the cached entry expires). A link that leaves the directory is never opened: when the configuration is loaded it is a
+  configuration error (`veil -t` fails, a start stops, a reload is rejected; the message says to set `path` to the
+  target or to keep the link inside the directory), and if the link is switched to such a target later, the route
+  answers 404 until the link points inside again. A file that exists but cannot be read is logged once as a warning
+  and answered with 404 until it can be read. Watching and following the directory itself (its replacement, a link on
+  the way to it) work as for a directory route on that directory; replacing or switching the file only refreshes the
+  cached entries. **Changed in 0.12.0:** earlier versions resolved the link when they loaded the configuration and
+  served its target wherever it was, with the target's `Content-Type`.
+- The `Content-Type` comes from the name in the request (for a single-file route, the name in `path`): `/app.js` is
+  served as JavaScript even when `app.js` is a link to a file with another name. Precompressed siblings
+  (`robots.txt.br`) are looked up next to that name too.
 - With Landlock, put the directory that holds the releases (`/var/www`) in `landlock_read_paths`, not the link: a
   rule for the link covers only the directory the link pointed to at startup. `watch` does not switch to a target
   outside `landlock_read_paths` (warning, previous directory kept); after a reload its files cannot be served (404).
 - FreeBSD capability mode (`capsicum_capability_mode = true`): veil can open a directory only beneath a static
   directory opened at startup, so a switched link takes effect only after a restart, with or without `watch` (the
   reload itself succeeds). A route added by a reload is opened beneath the startup directory that contains it
-  ([Running](running.md)). Without capability mode, FreeBSD follows a switch like the other systems.
+  ([Running](running.md)). For a single-file route the startup directory is the one that holds the file, so a reload
+  keeps or adds single-file routes in that directory like directory routes, and the name is still opened on each
+  request. Inside capability mode a reload cannot check where a link points, so a link that leaves the directory is
+  not a configuration error there; its requests get 404. Without capability mode, FreeBSD follows a switch like the
+  other systems.
 - Windows keeps the path the directory resolved to and checks each file against it before opening it by name, so a
   directory on the way that is replaced between the check and the open is not caught.
 

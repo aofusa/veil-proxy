@@ -385,11 +385,22 @@ watch = true                    # keep both caches on the same setting
     itself. A notification queue overflow rebuilds every watched route.
   - FreeBSD, OpenBSD, NetBSD and macOS: kqueue `EVFILT_VNODE` on every directory and regular file under
     `path` (the watcher holds one fd for each; the file fds catch in-place overwrites), plus the parent
-    directory. The tree is opened when the configuration is loaded, before the sandbox is entered, and later
-    changes are followed with `openat`/`fstatat` relative to the directory fds already held, so it keeps
-    working under Capsicum capability mode, `unveil` and Seatbelt.
+    directory. The watch starts from the directory the route has open (a duplicate of its descriptor, so the
+    watched directory is always the one being served), and later changes are followed with `openat`/`fstatat`
+    relative to the directory fds already held, so it keeps working under Capsicum capability mode, `unveil` and
+    Seatbelt. When the route moves to another directory, the new watch is set up before the old one is removed.
   - Windows: `ReadDirectoryChangesW` on `path` with its subtree, plus the parent directory, on a dedicated
     thread per route.
+  - A single-file route (`path` names a file) is watched as a route on the directory that holds the file: that
+    directory alone (not its subdirectories) and its parent. Replacing the file, or switching it when it is a link,
+    rebuilds the route's entries; the file's name is opened again by the next request
+    ([Routing](routing.md#symbolic-links-in-path)). A change made only inside another directory that the link points
+    into is picked up after `valid_duration_secs`; for a Kubernetes ConfigMap or Secret volume
+    (`robots.txt -> ..data/robots.txt`), the kubelet's switch of `..data` happens in the watched directory and is seen
+    at once. On FreeBSD, OpenBSD, NetBSD and macOS the watch on the file's content covers only the file of the
+    configured name and does not follow links, so when the name is a link, an in-place edit of the file it points to
+    is picked up after `valid_duration_secs`, even in the same directory; replacing that file or switching the link
+    is seen at once.
 - **Swapping `path`** (switching `current -> releases/41` to `releases/42` with `ln -sfn` or `mv -T`, or moving
   another directory to the name of `path`):
   - Linux: followed without a reload. When the watcher sees the name of `path` created or moved in, it opens the
