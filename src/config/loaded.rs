@@ -1667,53 +1667,60 @@ pub(super) fn build_backend_loaded(
 /// 1 つのファイルのルートは、ファイルのあるディレクトリ（`path` の親。途中のリンクはたどる）を開き、そのディレクトリの
 /// 下で設定に書いた名前を要求のたびに開く（ディレクトリの中にとどまるリンクはたどり、外へ出るリンクは開かない）。
 /// 読み込みのときに外へ出るリンクなら、要求のたびに 404 にせず設定の誤りにする（v0.11.0 はリンクの先をそのまま配信した。
-/// 破壊的な変更）。ここで解決した先は配信には使わない（確かめるだけ。後で付け替えられたら要求の open が断る）。
+/// 破壊的な変更）。ここで開いたものは配信には使わない（確かめるだけ。後で付け替えられたら要求の open が断る）。
 ///
-/// FreeBSD の capability mode の中（リロード）は絶対パスを解決できないので確かめない（`stat_static` が起動のときに
-/// 開いたルートの下に無いリンクを断り、要求の open は外へ出るリンクを開かない）。
+/// B-621 の 3 回目: 確かめるのは要求と同じ関数（ディレクトリを `RootDir` に開き、その下で名前を `RootDir::open_file`
+/// で開く。カーネルの封じ込めが断ったリンクは fd からリンクを解決する経路で確かめ直す）なので、ここの結論は要求と同じ
+/// （`..` でディレクトリの上へ出て戻るリンク・ディレクトリの正規化したパスで始まらない絶対リンクも、要求と同じく外へ
+/// 出るものとして断る）。FreeBSD の capability mode の中（リロード）も同じ（ディレクトリは起動のときに登録したルートの
+/// 下で開く）。誤りの文言に出すリンクの先だけは `canonicalize` で求める（表示だけ。結論には使わない）
 // 理由付き allow: 設定の読み込みだけで呼ぶ（データプレーンの外）
 #[allow(clippy::disallowed_methods)]
 fn check_file_route_stays_in_its_directory(path: &str) -> io::Result<()> {
-    #[cfg(target_os = "freebsd")]
-    if crate::security::capsicum::is_capability_mode() {
-        return Ok(());
-    }
-    let (dir, _) = cache::root::file_root_parts(Path::new(path))?;
-    // たどれない（無い・読めない）ときはここでは断らない（無いことは `validate` が設定の誤りにし、あるが開けないルートは
-    // 警告して 404 で応え、要求が開けるようになったら開く）
-    let (Ok(dir), Ok(target)) = (fs::canonicalize(&dir), fs::canonicalize(path)) else {
+    let (dir, name) = cache::root::file_root_parts(Path::new(path))?;
+    // ディレクトリを開けない（無い・読めない）ときはここでは断らない（無いことは `validate` が設定の誤りにし、あるが開けない
+    // ルートは警告して 404 で応え、要求が開けるようになったら開く）
+    let Ok(root) = cache::resolve::RootDir::open(&dir) else {
         return Ok(());
     };
-    if target.starts_with(&dir) {
-        // あるが読めない: 警告して続ける（要求は 404。読めるようになれば次の要求から配る）
-        let mut open = fs::OpenOptions::new();
-        open.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // FIFO 等で塞がない
-            open.custom_flags(libc::O_NONBLOCK);
+    match root.open_file(&name) {
+        Ok(_) => Ok(()),
+        Err(e) if cache::resolve::is_leaves_root(&e) => {
+            #[cfg(target_os = "freebsd")]
+            let target = if crate::security::capsicum::is_capability_mode() {
+                None
+            } else {
+                fs::canonicalize(path).ok()
+            };
+            #[cfg(not(target_os = "freebsd"))]
+            let target = fs::canonicalize(path).ok();
+            let target = target.map_or_else(String::new, |t| {
+                format!(" (it resolves to '{}')", t.display())
+            });
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "File route path '{}' is a link that goes outside the directory that holds it ('{}'){}: a single-file route serves only files inside that directory and follows only links that stay inside it: relative links that do not climb above it with '..', and absolute links that start with '{}'. Set `path` to the target, or make '{}' a file or such a link",
+                    path,
+                    dir.display(),
+                    target,
+                    root.canonical().display(),
+                    name,
+                ),
+            ))
         }
-        if let Err(e) = open.open(path) {
+        // 無い・ループ等は `validate`（無いこと）と要求（404）が扱う
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        // あるが読めない: 警告して続ける（要求は 404。読めるようになれば次の要求から配る）
+        Err(e) => {
             ftlog::warn!(
                 "static files: file route path {:?} cannot be read ({}); requests to it get 404 until it can be read",
                 path,
                 e
             );
+            Ok(())
         }
-        return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "File route path '{}' resolves to '{}', outside the directory that holds it ('{}'): a single-file route serves only files inside that directory. Set `path` to the target, or make '{}' a file or a link to a file inside '{}'",
-            path,
-            target.display(),
-            dir.display(),
-            path,
-            dir.display()
-        ),
-    ))
 }
 
 /// File のルートのハンドルのスロットを登録簿から取る（B-621。起動・リロードの読み込み）。同じ `path` が同じディレクトリを
@@ -3112,5 +3119,102 @@ mod b573_bypass_patterns_tests {
         );
         // キャッシュを使わないルートは、除外パターンを見ない（要求の経路が呼ばない）
         assert!(build_backend(&route("[\"[z\"]", false), &groups, false).is_ok());
+    }
+}
+
+/// B-621 の 3 回目（R3-A）: 設定の読み込みの検査（`check_file_route_stays_in_its_directory`）と要求の open（`RootDir` の
+/// 下の `open_file`・1 段ずつの経路・fd からリンクを解決する経路）が、同じ形のリンクに同じ結論を出す。検査が断るのは、
+/// 要求がルートの外へ出るとして断る（`LeavesRoot`）ものだけ。無い・ループは検査では断らない（`validate` と要求の 404 が扱う）
+#[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods)] // 理由: 試験のフィクスチャ
+mod r3a_single_file_agreement_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Verdict {
+        Serves,
+        Leaves,
+        Other,
+    }
+
+    fn resolver_verdicts(dir: &Path, name: &str) -> Vec<(&'static str, Verdict)> {
+        let root = cache::resolve::RootDir::open(dir).unwrap();
+        let of = |r: io::Result<(std::fs::File, std::fs::Metadata)>| match r {
+            Ok(_) => Verdict::Serves,
+            Err(e) if cache::resolve::is_leaves_root(&e) => Verdict::Leaves,
+            Err(_) => Verdict::Other,
+        };
+        vec![
+            ("open_file", of(root.open_file(name))),
+            ("walk", of(root.open_walk(name))),
+            ("resolve", of(root.open_resolved(name))),
+        ]
+    }
+
+    #[test]
+    fn load_time_check_agrees_with_the_request_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let site = base.join("site");
+        fs::create_dir_all(site.join("sub")).unwrap();
+        fs::create_dir_all(site.join("..ts1")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(site.join("plain.txt"), "p").unwrap();
+        fs::write(site.join("sub/y.txt"), "y").unwrap();
+        fs::write(site.join("..ts1/robots.txt"), "cm").unwrap();
+        fs::write(base.join("outside/secret.txt"), "s").unwrap();
+        symlink(&site, base.join("alias")).unwrap();
+        let rel = |t: &str, n: &str| symlink(t, site.join(n)).unwrap();
+        let abs = |t: &Path, n: &str| symlink(t, site.join(n)).unwrap();
+        rel("plain.txt", "sibling.txt");
+        rel("sub/y.txt", "into_sub.txt");
+        rel("chain2.txt", "chain1.txt");
+        rel("plain.txt", "chain2.txt");
+        rel("..ts1", "..data");
+        rel("..data/robots.txt", "cm.txt");
+        rel("sub/../plain.txt", "up_inside.txt");
+        rel("../site/plain.txt", "back.txt");
+        rel("../outside/secret.txt", "esc.txt");
+        abs(&site.join("plain.txt"), "abs_in.txt");
+        abs(&base.join("outside/secret.txt"), "abs_out.txt");
+        abs(&base.join("alias/plain.txt"), "abs_alias.txt");
+        rel("loop_b.txt", "loop_a.txt");
+        rel("loop_a.txt", "loop_b.txt");
+        rel("nope.txt", "dangling.txt");
+        use Verdict::*;
+        for (name, want) in [
+            ("plain.txt", Serves),
+            ("sibling.txt", Serves),
+            ("into_sub.txt", Serves),
+            ("chain1.txt", Serves),
+            ("cm.txt", Serves),
+            ("up_inside.txt", Serves),
+            ("back.txt", Leaves),
+            ("esc.txt", Leaves),
+            ("abs_in.txt", Serves),
+            ("abs_out.txt", Leaves),
+            ("abs_alias.txt", Leaves),
+            ("loop_a.txt", Other),
+            ("dangling.txt", Other),
+        ] {
+            for (how, got) in resolver_verdicts(&site, name) {
+                assert_eq!(got, want, "{name} via {how}");
+            }
+            let path = site.join(name);
+            let check = check_file_route_stays_in_its_directory(path.to_str().unwrap());
+            assert_eq!(
+                check.is_err(),
+                want == Leaves,
+                "{name}: the load-time check said {check:?}, the request open says {want:?}"
+            );
+            if let Err(e) = check {
+                assert!(
+                    e.to_string()
+                        .contains("outside the directory that holds it"),
+                    "{e}"
+                );
+            }
+        }
     }
 }

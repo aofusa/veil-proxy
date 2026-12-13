@@ -165,13 +165,19 @@ pub(super) async fn handle_sendfile(
                 &idx_rel
             };
 
-            // インデックスファイルの情報をキャッシュから取得
-            match cache::get_file_info_with_config(
-                cache::At::new(&root, index_rel),
-                open_file_cache_config,
-            )
-            .await
-            {
+            // インデックスファイルの情報をキャッシュから取得。B-621 の 3 回目（R3-C）: 1 つのファイルのルートは通常の
+            // ファイルだけを配る（名前がディレクトリ・ディレクトリへのリンク・FIFO 等なら索引へ回らず 404）。応答の待ちは
+            // 下の 403 と同じ所で書く（ファイルの経路のフューチャに待ちの段を足さない）
+            let idx = if is_dir {
+                cache::get_file_info_with_config(
+                    cache::At::new(&root, index_rel),
+                    open_file_cache_config,
+                )
+                .await
+            } else {
+                None
+            };
+            match idx {
                 Some(idx_info) if idx_info.is_file => {
                     let shared = idx_info.shared_file().cloned();
                     let version = idx_info.version();
@@ -185,10 +191,15 @@ pub(super) async fn handle_sendfile(
                     )
                 }
                 _ => {
-                    // インデックスファイルが存在しない場合は403 Forbidden
-                    let err_buf = ERR_MSG_FORBIDDEN.to_vec();
+                    // インデックスファイルが存在しない場合は403 Forbidden（1 つのファイルのルートは 404）
+                    let (err, status) = if is_dir {
+                        (ERR_MSG_FORBIDDEN, 403)
+                    } else {
+                        (ERR_MSG_NOT_FOUND, 404)
+                    };
+                    let err_buf = err.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-                    return Some((tls_stream, 403, 0, true));
+                    return Some((tls_stream, status, 0, true));
                 }
             }
         } else {

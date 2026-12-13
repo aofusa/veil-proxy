@@ -30,7 +30,9 @@
 #   - openbsd（unveil）・freebsd（capability mode）: 1 つのファイルを配るルート（path がファイル）。サンドボックスが
 #     読めるようにするのはファイルのあるディレクトリ（B-621。以前の unveil はファイルだけ）: 配る・SIGHUP の後も配る
 #     （同じディレクトリの 1 つのファイルのルートを足したリロードが通る）・名前を同じディレクトリの別のファイルへ
-#     付け替えるとそちらを配る・ディレクトリの外へ付け替えると 404 で、中へ戻すと戻る
+#     付け替えるとそちらを配る・ディレクトリの外へ付け替えると 404 で、中へ戻すと戻る・ディレクトリの中を指す絶対リンク
+#     （ディレクトリの実体のパスで始まるもの）も配り、そのままの SIGHUP も通る・裸の名前（作業ディレクトリの下の
+#     bare.txt）の 1 つのファイルのルートを含むリロードも通る（B-621 の 3 回目）
 set -u
 OS="${1:?os}"; BIN="${2:?veil binary}"
 ONLY="${3:-}"
@@ -54,6 +56,9 @@ case "$OS" in
     DATA="/veil-sec-e2e"
     mkdir -p "$CH$DATA/www/sub"
     rm -f "$DATA"; ln -s "$CH$DATA" "$DATA"
+    # chroot の外に張ったリンクは、どの終わり方でも消す（B-621 の 3 回目。single-file だけを回したときも残さない）
+    trap 'rm -f "$DATA"' EXIT
+    trap 'exit 130' INT TERM HUP
     USER_NAME=nobody
     GROUP_NAME=$(id -gn nobody 2>/dev/null || echo nogroup)
     SEC="chroot_dir = \"$CH\"
@@ -159,6 +164,10 @@ single_file_case() {
   echo "sf-v1" > "$SF/robots.txt"; echo "sf-alt" > "$SF/alt.txt"
   echo "sf-v2" > "$SF/v2.txt"; echo "sf-v3" > "$SF/v3.txt"
   echo "sf-outside" > "$DATA/www/sf-out.txt"
+  # 裸の名前のルート（veil は $WORK で動かすので、bare.txt は作業ディレクトリの下）
+  echo "sf-bare" > "$WORK/bare.txt"
+  # ディレクトリの実体のパス（ルートの中を指す絶対リンクはこれで始める）
+  SFC=$(cd "$SF" && pwd -P)
   sf_route() { # sf_route <要求のパス> <ファイル>
     printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "%s"\n[route.action]\ntype = "File"\npath = "%s"\n[route.open_file_cache]\nenabled = true\nvalid_duration_secs = 300\nwatch = true\n[route.static_file_cache]\nenabled = true\nvalid_duration_secs = 300\nwatch = true\n' "$1" "$2"
   }
@@ -176,7 +185,8 @@ single_file_case() {
     done
     echo "  last: http=$c body=[$b]"; return 1
   }
-  write_cfg "$(sf_route /robots.txt "$SF/robots.txt")"
+  write_cfg "$(sf_route /robots.txt "$SF/robots.txt")
+$(sf_route /bare.txt bare.txt)"
   cd "$WORK"
   env RUST_BACKTRACE=1 "$BIN" --config "$WORK/veil.toml" > "$WORK/veil-sf.log" 2>&1 &
   SFPID=$!
@@ -187,13 +197,15 @@ single_file_case() {
   esac
   # (i) 配る
   if sf_wait /robots.txt 200 sf-v1; then echo "SINGLE-FILE serve=ok"; else echo "FAIL: single-file route was not served"; ok=0; fi
+  if sf_wait /bare.txt 200 sf-bare; then echo "SINGLE-FILE bare=ok"; else echo "FAIL: single-file route with a bare relative name was not served"; ok=0; fi
   # (ii) SIGHUP の後も配る。同じディレクトリの 1 つのファイルのルート（/alt.txt）を足したリロードが通ったことを /alt.txt で
   # 見る（断られたリロードは前の設定のままなので、/robots.txt だけでは区別できない）
   rf=$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")
   write_cfg "$(sf_route /robots.txt "$SF/robots.txt")
-$(sf_route /alt.txt "$SF/alt.txt")"
+$(sf_route /alt.txt "$SF/alt.txt")
+$(sf_route /bare.txt bare.txt)"
   kill -HUP "$SFPID"; sleep 3
-  if sf_wait /alt.txt 200 sf-alt && sf_wait /robots.txt 200 sf-v1; then
+  if sf_wait /alt.txt 200 sf-alt && sf_wait /robots.txt 200 sf-v1 && sf_wait /bare.txt 200 sf-bare; then
     echo "SINGLE-FILE reload=ok"
   else
     echo "FAIL: single-file route after SIGHUP"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
@@ -207,9 +219,20 @@ $(sf_route /alt.txt "$SF/alt.txt")"
   if sf_wait /robots.txt 404 -; then echo "SINGLE-FILE outside=404"; else echo "FAIL: single-file route did not answer 404 for a link leaving its directory"; ok=0; fi
   sf_point v3.txt
   if sf_wait /robots.txt 200 sf-v3; then echo "SINGLE-FILE back=ok"; else echo "FAIL: single-file route did not recover after the link pointed inside again"; ok=0; fi
+  # (v) ディレクトリの中を指す絶対リンク（実体のパスで始まる）も配る（capability mode の中でも。B-621 の 3 回目）。
+  # 設定を変えない SIGHUP も通る（読み込みの検査がそのリンクを確かめられる）
+  sf_point "$SFC/v2.txt"
+  if sf_wait /robots.txt 200 sf-v2; then echo "SINGLE-FILE absolute=ok"; else echo "FAIL: single-file route did not follow an absolute link inside its directory"; ok=0; fi
+  rf=$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")
+  kill -HUP "$SFPID"; sleep 3
+  if [ "$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")" = "$rf" ] && sf_wait /robots.txt 200 sf-v2; then
+    echo "SINGLE-FILE absolute-reload=ok"
+  else
+    echo "FAIL: single-file route with an absolute link: the reload was rejected or the route stopped serving"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
+  fi
   kill "$SFPID" 2>/dev/null; sleep 1
   grep -q 'panicked at' "$WORK/veil-sf.log" && { echo "FAIL: panic (single-file)"; grep -A5 'panicked at' "$WORK/veil-sf.log"; ok=0; }
-  rm -f "$DATA/www/sf-out.txt"
+  rm -f "$DATA/www/sf-out.txt" "$WORK/bare.txt"
   write_cfg ""
 }
 
@@ -593,6 +616,5 @@ grep -q 'panicked at' "$WORK/veil-low.log" && { echo "FAIL: panic (low port)"; o
 SEC="$SEC_SAVED"; PORT="$PORT_SAVED"
 if grep -q 'panicked at' "$WORK/veil.log"; then echo "FAIL: panic"; grep -A5 'panicked at' "$WORK/veil.log"; ok=0; fi
 grep -iE 'capability mode|pledge|unveil|chroot|privilege' "$WORK/veil.log" | head -12
-[ "$OS" = "netbsd" ] && rm -f "$DATA"
 if [ "$ok" = "1" ]; then echo "SECURITY_E2E=PASS"; exit 0; fi
 echo "SECURITY_E2E=FAIL"; tail -20 "$WORK/veil.log"; exit 1
