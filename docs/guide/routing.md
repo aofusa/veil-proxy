@@ -374,11 +374,28 @@ same open as a reload) before it rebuilds the cached entries.
   the cached entry expires). A link that leaves the directory is never opened: when the configuration is loaded it is a
   configuration error (`veil -t` fails, a start stops, a reload is rejected; the message says to set `path` to the
   target or to keep the link inside the directory), and if the link is switched to such a target later, the route
-  answers 404 until the link points inside again. A file that exists but cannot be read is logged once as a warning
+  answers 404 until the link points inside again. Which links stay inside follows the rules for links below a route's
+  directory (next bullet); the check at load uses the same code as the requests, so the two never disagree. The route
+  serves only a regular file: if the name is replaced by a directory, or by a link to a directory, the route answers
+  404 (it never serves that directory's index). A file that exists but cannot be read is logged once as a warning
   and answered with 404 until it can be read. Watching and following the directory itself (its replacement, a link on
   the way to it) work as for a directory route on that directory; replacing or switching the file only refreshes the
-  cached entries. **Changed in 0.12.0:** earlier versions resolved the link when they loaded the configuration and
-  served its target wherever it was, with the target's `Content-Type`.
+  cached entries. With `enable_unveil` (OpenBSD), Seatbelt (macOS) or Capsicum (FreeBSD), a single-file route whose
+  file is directly in the filesystem root (`/robots.txt`, also through `/./` or a link to `/`) is a configuration
+  error, because the sandbox would have to let veil read the whole filesystem: move the file into a directory or use
+  `mode = "memory"` ([Security](security.md#6-openbsd-unveil-freebsd-capsicum-and-static-file-routes)).
+  **Changed in 0.12.0:** earlier versions resolved the link when they loaded the configuration and served its target
+  wherever it was, with the target's `Content-Type`.
+- Links below a route's directory (a link inside a directory route, or the name of a single-file route) are followed
+  only while they stay inside that directory. A relative link may use `..`, but never above the directory: a link in
+  `/var/www` to `../www/app.js` is refused although it comes back. An absolute link must start with the directory's
+  real path, the path with every link resolved as veil found it when it opened the directory (on macOS
+  `/private/var/www/...`, not `/var/www/...`); veil only removes that prefix and continues beneath the directory, it
+  never looks the absolute path up. Anything else, a loop and a chain of more than 40 links answer 404. veil reads
+  every link from the directory it opened, never by path, so a directory replaced after veil opened it cannot
+  redirect a link to another file. This works the same on every system and inside FreeBSD capability mode.
+  **Changed in 0.12.0:** earlier versions resolved these links by path, so a link that left the directory and came
+  back, or an absolute link written with a path through another link, was served.
 - The `Content-Type` comes from the name in the request (for a single-file route, the name in `path`): `/app.js` is
   served as JavaScript even when `app.js` is a link to a file with another name. Precompressed siblings
   (`robots.txt.br`) are looked up next to that name too.
@@ -388,11 +405,13 @@ same open as a reload) before it rebuilds the cached entries.
 - FreeBSD capability mode (`capsicum_capability_mode = true`): veil can open a directory only beneath a static
   directory opened at startup, so a switched link takes effect only after a restart, with or without `watch` (the
   reload itself succeeds). A route added by a reload is opened beneath the startup directory that contains it
-  ([Running](running.md)). For a single-file route the startup directory is the one that holds the file, so a reload
-  keeps or adds single-file routes in that directory like directory routes, and the name is still opened on each
-  request. Inside capability mode a reload cannot check where a link points, so a link that leaves the directory is
-  not a configuration error there; its requests get 404. Without capability mode, FreeBSD follows a switch like the
-  other systems.
+  ([Running](running.md)). For a single-file route the startup directory is the one that holds the file (for a bare
+  name such as `path = "robots.txt"`, the working directory), so a reload keeps or adds single-file routes in that
+  directory like directory routes, and the name is still opened on each request. Inside capability mode veil follows
+  links below the directory as everywhere else (previous bullet), so a reload checks a single-file route's link as a
+  start does: a link that stays inside the directory, absolute or relative, is accepted and served, and a link that
+  leaves it makes the reload fail with the same message as at startup (the running configuration is kept). Without
+  capability mode, FreeBSD follows a switch like the other systems.
 - Windows keeps the path the directory resolved to and checks each file against it before opening it by name, so a
   directory on the way that is replaced between the check and the open is not caught.
 

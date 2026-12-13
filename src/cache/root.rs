@@ -319,6 +319,54 @@ pub(crate) fn file_root_parts(configured: &Path) -> io::Result<(PathBuf, Box<str
     Ok((parent, name.into()))
 }
 
+/// `path` がディレクトリ `dir`（設定に書いた形・[`file_root_parts`] の形）の下にあれば、その下の部分（字句だけで比べる。
+/// syscall を出さない）。[`file_root_parts`] は裸の名前（`robots.txt`）のディレクトリを `.` にするので、`.` の下には `./` の
+/// 付かない相対パスも入れる（`..` で始まるものは入れない）。FreeBSD の capability mode の中のリロードが、起動のときに登録した
+/// ルートの下にあるかを見るのに使う（B-621 の 3 回目。以前は `Path::starts_with` だけで、裸の名前の 1 つのファイルの
+/// ルートを含むリロードを「登録していない」と断った）
+#[cfg(any(target_os = "freebsd", test))]
+pub(crate) fn path_below<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
+    if let Ok(rest) = path.strip_prefix(dir) {
+        return Some(rest);
+    }
+    let bare_relative = matches!(
+        path.components().next(),
+        Some(std::path::Component::Normal(_))
+    );
+    (dir == Path::new(".") && bare_relative).then_some(path)
+}
+
+/// 1 つのファイルのルート `configured` のディレクトリ（[`file_root_parts`]）がファイルシステムの根 `/` か（B-621 の
+/// 3 回目。R3-B）。親を解決してから比べる: `/robots.txt`・`/./robots.txt`・`/` へのリンクの下の名前・作業ディレクトリが
+/// `/` のときの裸の名前は、どれも根。解決できない（無い）ときは字句で比べる。設定の読み込み・起動のとき（サンドボックスの
+/// 前）だけ呼ぶ
+// 理由付き allow: 設定の読み込み・起動のときだけ（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn file_root_dir_is_filesystem_root(configured: &Path) -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    let dir = match file_root_parts(configured) {
+        Ok((dir, _)) => dir,
+        Err(_) => match configured.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+    match std::fs::canonicalize(&dir) {
+        Ok(c) => c == Path::new("/"),
+        Err(_) => {
+            dir.has_root()
+                && dir.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::RootDir | std::path::Component::CurDir
+                    )
+                })
+        }
+    }
+}
+
 /// ルートのディレクトリを開く（ディレクトリのルートはそのディレクトリ、1 つのファイルのルートは `path` の親と、設定に
 /// 書いた名前）。1 つのファイルのルートのファイルの名前はここで解決しない（要求が開くときだけ。B-621 の 2 回目）
 fn open_target(configured: &Path, kind: RootKind) -> io::Result<Target> {
@@ -514,7 +562,17 @@ struct LocalPin {
 thread_local! {
     /// 表の外の束縛（トラフィック制御が要求ごとに選ぶ `Backend`。ルートの数だけ）のハンドルの、このワーカーの写し。
     /// 要求はここから借りる（以前は要求ごとに最新のハンドルの `Arc` を全ワーカー共有の参照カウントで増減した。arc_swap の
-    /// Guard は `.await` をまたいで持てないので使わない: B-501）
+    /// Guard は `.await` をまたいで持てないので使わない: B-501）。
+    ///
+    /// 置き換えられた写しを手放すとき（B-621 の 3 回目。見直しの handles-caches-hotpath-1）: スロットに新しいハンドルが
+    /// 置かれても（監視の付け替え・リロード）、写しはすぐには落ちない。手放すのは、(1) このワーカーがそのスロットを次に
+    /// 引いたとき（版の違いで外れ、`RootBinding::current_local_miss` が同じスロットの前の写しを捨てて新しいものを写す）と、
+    /// (2) このワーカーの次のアイドル点（`upstream::release_stale_worker_routes` → `release_local_pins`。版の古い写しと
+    /// 落ちたスロットの写しを捨てる）。なので休まず働き続けるワーカーは、そのスロットを引かない間、置き換えられた
+    /// ディレクトリの fd を**スロットごとに 1 つまで**開いたままにする（2 つ目は (1) が前のものを捨ててから写すので無い）。
+    /// ルートを外したリロードの後の落ちたスロットの写しも、(1)（別のスロットを引いて外れたとき）か (2) まで残る。
+    /// リロード（ワーカーの表の世代が変わったとき）に捨てても、監視の付け替え（世代は変わらない）の写しは残るので、
+    /// 足していない（正確に閉じるには要求の経路に共有の読み取りを足すことになる）
     static LOCAL_PINS: RefCell<Vec<LocalPin>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -978,6 +1036,49 @@ mod tests {
         assert_eq!(read(&opened, "a.txt").unwrap(), "a");
         // 2 回目は同じハンドル
         assert_eq!(slot.open_lazily().unwrap().id(), opened.id());
+    }
+
+    /// B-621 の 3 回目（R3-D。見直しの single-file-containment-5）: 裸の名前（`robots.txt`）の 1 つのファイルのルートは
+    /// `.` を登録するので、`.` の下に数える（`./robots.txt` と同じ）。`..` で始まるもの・絶対パスは入れない。ほかの
+    /// ディレクトリは名前の単位の前置き
+    #[test]
+    fn bare_relative_name_is_below_the_current_directory() {
+        let p = Path::new;
+        assert_eq!(path_below(p("robots.txt"), p(".")), Some(p("robots.txt")));
+        assert_eq!(path_below(p("./robots.txt"), p(".")), Some(p("robots.txt")));
+        assert_eq!(path_below(p("sub/x.txt"), p(".")), Some(p("sub/x.txt")));
+        assert_eq!(path_below(p("."), p(".")), Some(p("")));
+        assert_eq!(path_below(p("../robots.txt"), p(".")), None);
+        assert_eq!(path_below(p("/srv/robots.txt"), p(".")), None);
+        assert_eq!(path_below(p("/srv/www/x"), p("/srv/www")), Some(p("x")));
+        assert_eq!(path_below(p("/srv/wwwx/x"), p("/srv/www")), None);
+        assert_eq!(path_below(p("robots.txt"), p("/srv/www")), None);
+        // `file_root_parts` の形と揃う
+        let (dir, _) = file_root_parts(p("robots.txt")).unwrap();
+        assert_eq!(dir, p("."));
+        assert!(path_below(p("robots.txt"), &dir).is_some());
+    }
+
+    /// B-621 の 3 回目（R3-B）: 1 つのファイルのルートのディレクトリがファイルシステムの根か（親を解決して比べる）
+    #[cfg(unix)]
+    #[test]
+    fn file_root_directory_in_the_filesystem_root_is_detected() {
+        let tmp = tempdir().unwrap();
+        let link = tmp.path().join("rootlink");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        for path in [
+            Path::new("/veil-no-such-file.txt").to_path_buf(),
+            Path::new("/./veil-no-such-file.txt").to_path_buf(),
+            link.join("veil-no-such-file.txt"),
+        ] {
+            assert!(file_root_dir_is_filesystem_root(&path), "{path:?}");
+        }
+        for path in [
+            tmp.path().join("robots.txt"),
+            tmp.path().join("sub/robots.txt"),
+        ] {
+            assert!(!file_root_dir_is_filesystem_root(&path), "{path:?}");
+        }
     }
 
     /// B-621 の 2 回目: 1 つのファイルのルートは、ファイルのあるディレクトリ（途中のリンクはたどる）と設定に書いた名前。

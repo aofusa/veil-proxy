@@ -4749,7 +4749,9 @@ pub(super) async fn h2_sendfile(
             return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
         }
         Some(cache::StaticFileOutcome::Directory(_)) => {
-            // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ
+            // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ。B-621 の 3 回目（R3-C）: 1 つのファイルの
+            // ルートは通常のファイルだけを配る（名前がディレクトリ等なら索引へ回らず 404。この冷たい腕の中だけで分け、
+            // ファイルの経路の分岐と待ちの段は変えない）
             let filename = index_file.unwrap_or("index.html");
             let index_rel: &str = if rel.is_empty() {
                 filename
@@ -4757,13 +4759,17 @@ pub(super) async fn h2_sendfile(
                 idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
                 &idx_rel
             };
-            match cache::get_static_file_with_content(
-                cache::At::new(&root, index_rel),
-                open_file_cache_config,
-                &content_cfg,
-            )
-            .await
-            {
+            let idx = if is_dir {
+                cache::get_static_file_with_content(
+                    cache::At::new(&root, index_rel),
+                    open_file_cache_config,
+                    &content_cfg,
+                )
+                .await
+            } else {
+                None
+            };
+            match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => {
                     let id = info.version().id;
                     (info.mime_type, info.validators, data, index_rel, id)
@@ -4771,9 +4777,14 @@ pub(super) async fn h2_sendfile(
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
                 }
-                // index が無い・さらにディレクトリ（安全側に倒して 403）
+                // index が無い・さらにディレクトリ（安全側に倒して 403）。1 つのファイルのルートは 404
                 Some(cache::StaticFileOutcome::Directory(_)) | None => {
-                    return h2_emit_error(resp_tx, notify, 403, b"Forbidden").await;
+                    let (status, msg): (u16, &'static [u8]) = if is_dir {
+                        (403, b"Forbidden")
+                    } else {
+                        (404, b"Not Found")
+                    };
+                    return h2_emit_error(resp_tx, notify, status, msg).await;
                 }
             }
         }

@@ -1461,17 +1461,37 @@ path = "{site}"
     );
 }
 
-/// HTTP/1.1 の要求を本文の 1 バイト目まで送って止める（`len` は本文の全長。経路は見出しで決まる）
+/// HTTP/1.1 の要求を本文の 1 バイト目まで送って止める（`len` は本文の全長。経路は見出しで決まる）。`Expect: 100-continue`
+/// を付け、`100 Continue` を受け取るまで待つ: veil はルートを選び、そのルートの検査を通した後で `100 Continue` を返すので、
+/// 受け取った時にはこの要求の行き先のルートは決まっている（B-621 の 3 回目。見直しの watch-reload-platforms-1: 以前は
+/// 送った後に 300 ms 待つだけで、遅い機械ではリロードの後に経路を選ぶことがあった）
 fn hold_request(port: u16, path: &str, len: usize) -> std::net::TcpStream {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     let mut s = connect_local(port, Duration::from_secs(5)).unwrap();
     s.write_all(
         format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len}\r\nConnection: close\r\n\r\nA"
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nA"
         )
         .as_bytes(),
     )
     .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = s.read(&mut b).unwrap();
+        assert!(
+            n == 1 && head.len() < 4096,
+            "{path}: no 100 Continue: {:?}",
+            String::from_utf8_lossy(&head)
+        );
+        head.push(b[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 100"),
+        "{path}: want 100 Continue before the body, got {:?}",
+        String::from_utf8_lossy(&head)
+    );
     s
 }
 
@@ -1548,9 +1568,9 @@ fn run_held_request(hold: Duration) {
     const TICK: Duration = Duration::from_secs(20);
     let ticks = (hold.as_secs() / TICK.as_secs()) as usize;
     let len = ticks + 2;
+    // どちらも `100 Continue` を受け取った（行き先のルートは決まった）後でリロードする
     let mut held_x = hold_request(ports.clear, "/pub/x", len);
     let mut held_own = hold_request(ports.clear, "/pub/own.txt", len);
-    std::thread::sleep(Duration::from_millis(300));
     // 内側のルートを外す
     std::fs::write(dir.join("config.toml"), config(false)).unwrap();
     reload(&veil, &case);
@@ -2196,13 +2216,168 @@ fn b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error() {
     );
 }
 
+/// 全プロトコルが 404 を返すまで待つ。待つ間にディレクトリの索引を返したら落とす
+fn wait_robots_not_found(ports: Ports, what: &str, veil: &VeilProcess) {
+    let mut last = Vec::new();
+    let ok = wait_until(SINGLE_FILE_WAIT, || {
+        last = fetch_robots(ports);
+        for (p, status, body, _) in &last {
+            assert!(
+                !body.contains("index-of"),
+                "{what}: {p:?} served a directory index ({status} {body:?}) for a single-file route\n{}",
+                veil.log()
+            );
+        }
+        last.iter().all(|(_, s, _, _)| *s == 404)
+    });
+    assert!(
+        ok,
+        "{what}: not every protocol returned 404 within {SINGLE_FILE_WAIT:?}: {last:?}\n{}",
+        veil.log()
+    );
+}
+
+/// B-621 の 3 回目（R3-C。見直しの single-file-containment-4）: 1 つのファイルのルートは通常のファイルだけを配る。名前が
+/// 同じディレクトリの下のディレクトリへのリンクに付け替えられても、名前そのものがディレクトリに入れ替えられても、全
+/// プロトコルで 404（ディレクトリの索引 `index.html` へ回らない）。ファイルへ戻せばまた配る。
+///
+/// 以前は（0.11.0 から）ディレクトリのルートと同じく索引へ回り、そのディレクトリの `index.html` を 200 で返した
+#[test]
+fn b621_single_file_route_serves_only_a_regular_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    single_file_tree(&dir);
+    std::fs::create_dir_all(dir.join("site/sub")).unwrap();
+    std::fs::write(dir.join("site/sub/index.html"), "index-of-sub").unwrap();
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let veil = spawn_config(
+        &dir,
+        ports,
+        &single_file_config(ports, &cert, &key, &dir, false, false),
+    );
+    wait_robots(ports, 200, "robots-v1", "at startup", &veil);
+    // 名前を下のディレクトリへのリンクに付け替える
+    point_robots(&dir, Path::new("sub"));
+    wait_robots_not_found(ports, "the name links to a subdirectory", &veil);
+    // 名前そのものをディレクトリ（索引あり）に入れ替える
+    std::fs::remove_file(dir.join("site/robots.txt")).unwrap();
+    std::fs::create_dir_all(dir.join("site/robots.txt")).unwrap();
+    std::fs::write(dir.join("site/robots.txt/index.html"), "index-of-name").unwrap();
+    wait_robots_not_found(ports, "the name is a directory", &veil);
+    // ファイルへ戻す
+    std::fs::remove_dir_all(dir.join("site/robots.txt")).unwrap();
+    point_robots(&dir, Path::new("v2.bin"));
+    wait_robots(
+        ports,
+        200,
+        "robots-v2",
+        "after the name is a file again",
+        &veil,
+    );
+}
+
+/// B-621 の 3 回目（R3-A）: seccomp（`strict`・`filter`）の下でも、ルートの中を指す絶対リンク（ルートの実体のパスで始まる）
+/// を fd からリンクを解決する経路で開いて配る。1 つのファイルのルートの名前（`robots.txt -> <site>/v1.bin`）と、ディレクトリの
+/// ルートの途中の段（`abs_sub -> <site>/sub`）・最後の段（`abs_y.txt -> <site>/sub/y.txt`）。キャッシュは無く、要求のたびに
+/// その経路を通る（`openat2` の `RESOLVE_BENEATH` は絶対リンクを `EXDEV` で断る）。その経路はディレクトリの fd から
+/// `newfstatat` と `readlinkat` を出すので、x86_64 の許可リストに `readlinkat`（267）が無いと、`strict` ではプロセスが
+/// `SIGSYS` で落ち、`filter` では 404 になる
+#[cfg(target_os = "linux")]
+#[test]
+fn b621_absolute_link_inside_the_root_is_served_under_seccomp() {
+    for mode in ["strict", "filter"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let site = dir.join("site");
+        std::fs::create_dir_all(site.join("sub")).unwrap();
+        std::fs::write(site.join("v1.bin"), "robots-v1").unwrap();
+        std::fs::write(site.join("sub/y.txt"), "y-inside").unwrap();
+        std::os::unix::fs::symlink(site.join("v1.bin"), site.join("robots.txt")).unwrap();
+        std::os::unix::fs::symlink(site.join("sub"), site.join("abs_sub")).unwrap();
+        std::os::unix::fs::symlink(site.join("sub/y.txt"), site.join("abs_y.txt")).unwrap();
+        let port = free_port();
+        let cfg = format!(
+            r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[security]
+enable_seccomp = true
+seccomp_mode = "{mode}"
+[[route]]
+[route.conditions]
+path = "/robots.txt"
+[route.action]
+type = "File"
+path = "{robots}"
+[[route]]
+[route.conditions]
+path = "/d/*"
+[route.action]
+type = "File"
+path = "{site}"
+"#,
+            robots = tp(&site.join("robots.txt")),
+            site = tp(&site),
+        );
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, cfg).unwrap();
+        let mut veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+        assert!(
+            wait_for_port(port, Duration::from_secs(30)),
+            "{mode}: veil did not start\n{}",
+            veil.log()
+        );
+        for (path, want) in [
+            ("/robots.txt", "robots-v1"),
+            ("/d/abs_sub/y.txt", "y-inside"),
+            ("/d/abs_y.txt", "y-inside"),
+        ] {
+            for round in 0..3 {
+                let got = http1_get(port, path);
+                // 落ちるなら応答の失敗の直後（strict の SIGSYS）。少し待って確かめる
+                let wait = if got.is_err() { 2000 } else { 1 };
+                let exited = veil.wait_exit(Duration::from_millis(wait));
+                assert!(
+                    exited.is_none(),
+                    "{mode}: veil exited ({exited:?}) while serving {path} through an absolute link (round {round})\n{}",
+                    veil.log()
+                );
+                let got = got.unwrap_or_else(|e| panic!("{mode}: {path}: {e}\n{}", veil.log()));
+                assert!(
+                    got.status == 200 && got.text() == want,
+                    "{mode}: {path} returned {} {:?}, want 200 {want:?} (round {round})\n{}",
+                    got.status,
+                    got.text(),
+                    veil.log()
+                );
+            }
+        }
+        let log = veil.log();
+        let applied = if mode == "strict" {
+            "seccomp: mode=Strict"
+        } else {
+            "seccomp: mode=Filter"
+        };
+        assert!(
+            log.contains(applied),
+            "{mode}: seccomp was not applied\n{log}"
+        );
+        drop(veil);
+    }
+}
+
 // ============================================================================
 // B-621 の 2 回目（見直し S2）: Kubernetes の ConfigMap・Secret のボリュームの形（本番で最も多い、リンクの 1 つのファイル）。
 // `cm/..ts1/robots.txt`、`cm/..data -> ..ts1`、`cm/robots.txt -> ..data/robots.txt`。kubelet は新しい版を `..ts2` に
 // 書き、`..data_tmp -> ..ts2` を作って `..data` の上へ名前を差し替え、`..ts1` を消す。1 つのファイルのルート
 // （`cm/robots.txt`）とディレクトリのルート（`cm`）の両方: 設定は読み込め（リンクはディレクトリの中にとどまる）、
 // `watch = true` なら更新をすぐ、無ければキャッシュの有効期限の後に配る。`..` で始まる名前は `..` ではないので断らない。
-// 1 段ずつ開く OS（openat2 の無い OS）では名前のリンクを手掛かりの経路（`open_by_hint`）で開く
+// 1 段ずつ開く OS（openat2 の無い OS）では名前のリンクを fd からリンクを解決する経路で開く（B-621 の 3 回目）
 // ============================================================================
 
 /// `cm/..ts1/robots.txt`（`configmap-v1`）・`cm/..data -> ..ts1`・`cm/robots.txt -> ..data/robots.txt` を作る
