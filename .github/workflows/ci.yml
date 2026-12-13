@@ -10,6 +10,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # F-364: main へ入れる前の枝で同じ検査を回せるようにする（`gh workflow run ci.yml --ref <枝>`）。
+  workflow_dispatch:
 
 # 同一ブランチの古い実行はキャンセルして無駄なランナー消費を避ける。
 concurrency:
