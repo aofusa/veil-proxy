@@ -336,7 +336,9 @@ pub fn reload_config(path: &Path) -> io::Result<()> {
     // B-621: この読み込みで使わなくなった静的配信のルートのハンドルを退かせ、その id と落ちたハンドルの id のエントリを
     // キャッシュから除く（ルートの先が変わったリロードは新しいハンドル・新しい id なので、前の先のエントリは引かれない）
     crate::cache::root::after_store();
-    // B-546: 開けなかった先を待っていたルートの監視を付け直す
+    // B-546: 開けなかった先を待っていたルートの監視を付け直す。N6（B-621 の 2 回目）: 読み込みが別のディレクトリの
+    // ハンドルを持ったルートの監視を、そのディレクトリへ付け直す（読み込みの登録は記録するだけ。後の段で失敗した
+    // 読み込みは、動いている設定が配るディレクトリから監視を外さない）
     #[cfg(feature = "cache")]
     crate::cache::watch::after_reload();
 
@@ -1654,6 +1656,61 @@ pub(super) fn build_backend_loaded(
     Ok(backend)
 }
 
+/// 1 つのファイルの File のルート（`mode = "sendfile"`）の `path` が、ファイルのあるディレクトリの外へ出るリンクでないか
+/// 確かめる（B-621 の 2 回目。設定の読み込み・`veil -t`）。
+///
+/// 1 つのファイルのルートは、ファイルのあるディレクトリ（`path` の親。途中のリンクはたどる）を開き、そのディレクトリの
+/// 下で設定に書いた名前を要求のたびに開く（ディレクトリの中にとどまるリンクはたどり、外へ出るリンクは開かない）。
+/// 読み込みのときに外へ出るリンクなら、要求のたびに 404 にせず設定の誤りにする（v0.11.0 はリンクの先をそのまま配信した。
+/// 破壊的な変更）。ここで解決した先は配信には使わない（確かめるだけ。後で付け替えられたら要求の open が断る）。
+///
+/// FreeBSD の capability mode の中（リロード）は絶対パスを解決できないので確かめない（`stat_static` が起動のときに
+/// 開いたルートの下に無いリンクを断り、要求の open は外へ出るリンクを開かない）。
+// 理由付き allow: 設定の読み込みだけで呼ぶ（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+fn check_file_route_stays_in_its_directory(path: &str) -> io::Result<()> {
+    #[cfg(target_os = "freebsd")]
+    if crate::security::capsicum::is_capability_mode() {
+        return Ok(());
+    }
+    let (dir, _) = cache::root::file_root_parts(Path::new(path))?;
+    // たどれない（無い・読めない）ときはここでは断らない（無いことは `validate` が設定の誤りにし、あるが開けないルートは
+    // 警告して 404 で応え、要求が開けるようになったら開く）
+    let (Ok(dir), Ok(target)) = (fs::canonicalize(&dir), fs::canonicalize(path)) else {
+        return Ok(());
+    };
+    if target.starts_with(&dir) {
+        // あるが読めない: 警告して続ける（要求は 404。読めるようになれば次の要求から配る）
+        let mut open = fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // FIFO 等で塞がない
+            open.custom_flags(libc::O_NONBLOCK);
+        }
+        if let Err(e) = open.open(path) {
+            ftlog::warn!(
+                "static files: file route path {:?} cannot be read ({}); requests to it get 404 until it can be read",
+                path,
+                e
+            );
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "File route path '{}' resolves to '{}', outside the directory that holds it ('{}'): a single-file route serves only files inside that directory. Set `path` to the target, or make '{}' a file or a link to a file inside '{}'",
+            path,
+            target.display(),
+            dir.display(),
+            path,
+            dir.display()
+        ),
+    ))
+}
+
 /// File のルートのハンドルのスロットを登録簿から取る（B-621。起動・リロードの読み込み）。同じ `path` が同じディレクトリを
 /// 指していれば前の読み込みのスロットを使い続け（キャッシュのエントリを捨てない）、ここで開く。開けなければ開いていない
 /// スロット（要求が開く。開けなければ 404）
@@ -2081,6 +2138,11 @@ pub(super) fn build_backend(
                     ))
                 }
                 "sendfile" | "" => {
+                    // B-621 の 2 回目: 1 つのファイルのルートは、ファイルのあるディレクトリの中だけを配信する。`path` が
+                    // そのディレクトリの外へ出るリンクなら設定の誤り（要求のたびに 404 にするより、読み込みで知らせる）
+                    if !is_dir {
+                        check_file_route_stays_in_its_directory(path)?;
+                    }
                     // B-621: ルートのハンドルのスロット。ここでは開かない（`veil -t`・試験）。起動・リロードの読み込みは
                     // `build_backend_loaded` が登録簿のスロット（読み込みのときに開いたハンドル）に替える
                     let kind = if is_dir {

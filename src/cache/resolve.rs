@@ -1,7 +1,7 @@
 //! 静的配信のルートのディレクトリを開き、その下のファイルを開く（B-621）
 //!
 //! File のルートは、設定の読み込み・ディスクの監視の付け替え・遅れて開くときに、ルートのディレクトリを 1 回だけ開いて
-//! [`RootDir`] にする（`cache::root::StaticRoot` が持つ）。要求はそのルートのディレクトリの下だけを開く。パスでルートを
+//! `RootDir` にする（`cache::root::StaticRoot` が持つ）。要求はそのルートのディレクトリの下だけを開く。パスでルートを
 //! 選ぶ表・正規化したパスの文字列での封じ込めの検査・名前で開き直す経路は無い。
 //!
 //! - **Linux**: `openat2(2)`（`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`）。ワーカーの上では `RESOLVE_CACHED` を足して、
@@ -15,13 +15,13 @@
 //! `canonicalize` し、結果がそのパスの下にあることを確かめてから、残りを**同じ fd から** 1 段ずつシンボリックリンクを
 //! たどらずに開く。名前では開かない（途中で入れ替えられたら開けずに 404）。
 //!
-//! ここの関数は同期の syscall を出す。要求の経路からは `runtime::offload` の中で呼ぶ（[`RootDir::open_cached`] だけは
+//! ここの関数は同期の syscall を出す。要求の経路からは `runtime::offload` の中で呼ぶ（`RootDir::open_cached` だけは
 //! ワーカーの上で呼べる）。
 
 use std::fs::{File, Metadata};
 use std::io;
 
-/// 開いたファイルの属性（[`RootDir::open_cached`]。`statx(2)` の `AT_STATX_DONT_SYNC` で得る）
+/// 開いたファイルの属性（`RootDir::open_cached`。`statx(2)` の `AT_STATX_DONT_SYNC` で得る）
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 pub struct CachedStat {
@@ -104,27 +104,37 @@ mod unix {
     const LAST_FLAGS: libc::c_int =
         libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
-    /// `rel` を NUL 終端にしてスタックへ置く（空はルートそのもの `.`。長いものだけヒープ）。NUL を含むものは断る
+    /// [`with_cstr`] がスタックに置ける名前の長さ（NUL 込み）。超える名前はヒープに置く（offload の経路だけ。ワーカーの上の
+    /// `open_cached` は超える名前を先に offload へ回す）
+    pub(super) const CSTR_STACK: usize = 1024;
+
+    /// `rel` を NUL 終端にしてスタックへ置く（空はルートそのもの `.`。長いものだけヒープ）。NUL を含むものは断る。
+    /// 領域は 0 で埋めない（要求ごとに 1 KiB を書かない。写した名前と NUL だけを書いて読む。B-621 の 2 回目）
     pub(super) fn with_cstr<R>(
         rel: &[u8],
         f: impl FnOnce(&CStr) -> io::Result<R>,
     ) -> io::Result<R> {
         let src: &[u8] = if rel.is_empty() { b"." } else { rel };
-        let mut buf = [0u8; 1024];
         if src.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the path below a static root contains NUL",
             ));
         }
-        if src.len() >= buf.len() {
+        if src.len() >= CSTR_STACK {
             let c = std::ffi::CString::new(src)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             return f(&c);
         }
-        buf[..src.len()].copy_from_slice(src);
-        // SAFETY: buf[..=src.len()] は NUL を含まない src と末尾の 0 だけ
-        let c = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=src.len()]) };
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); CSTR_STACK];
+        let p = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: src.len() < CSTR_STACK なので buf[..=src.len()] は buf の中。その範囲だけを（NUL を含まない src と末尾の
+        // 0 で）書いてから、その範囲だけを読む
+        let c = unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len());
+            p.add(src.len()).write(0);
+            CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(p, src.len() + 1))
+        };
         f(c)
     }
 
@@ -160,6 +170,8 @@ mod unix {
         Ok((file, meta))
     }
 
+    /// `O_NONBLOCK` を外す（offload の経路。開いたフラグの分からない fd もあるので読んでから書く。ワーカーの上の
+    /// `open_cached` はフラグが決まっているので `F_SETFL` 1 回だけ）
     pub(super) fn clear_nonblock(fd: RawFd) -> io::Result<()> {
         // SAFETY: fd は開いている有効な fd。F_GETFL・F_SETFL は状態フラグを読み書きするだけ
         let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -270,6 +282,20 @@ mod unix {
             &self.canonical
         }
 
+        /// fd の複製（`F_DUPFD_CLOEXEC`。capsicum の権利もそのまま。kqueue の監視が中身をこのディレクトリから付ける）
+        #[cfg(all(
+            feature = "cache",
+            any(
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "macos"
+            )
+        ))]
+        pub(crate) fn dup_fd(&self) -> io::Result<OwnedFd> {
+            self.fd.try_clone()
+        }
+
         /// ルートの下の `rel` を開く（ブロックし得る。offload の中で呼ぶ）
         pub(crate) fn open_file(&self, rel: &str) -> io::Result<(File, Metadata)> {
             check_rel(rel)?;
@@ -327,7 +353,10 @@ mod unix {
         }
 
         /// 手掛かりの経路: 開いたときに正規化したパスの下で `rel` を正規化し、その下にあることを確かめてから、残りを同じ
-        /// fd から 1 段ずつシンボリックリンクをたどらずに開く（ルートの中を指す絶対シンボリックリンク。名前では開かない）
+        /// fd から 1 段ずつシンボリックリンクをたどらずに開く（ルートの中を指す絶対シンボリックリンク。名前では開かない）。
+        ///
+        /// 最後の `/`（ディレクトリを求める）は正規化で消えるので、開いたものがディレクトリかを確かめる（B-621 の 2 回目:
+        /// ファイルの名前に `/` を付けた要求を、正規化が `/` を落とす OS でファイルとして開かない）
         // 理由付き allow: offload の中だけで呼ぶ（`open_file` と同じ）
         #[allow(clippy::disallowed_methods)]
         fn open_by_hint(&self, rel: &str) -> io::Result<(File, Metadata)> {
@@ -347,7 +376,11 @@ mod unix {
                 .strip_prefix(&self.canonical)
                 .map_err(|_| outside())?;
             // 正規化したパスの残りにシンボリックリンクは無いはず（あれば入れ替えられた: 開かない）
-            self.walk(rest.as_os_str().as_bytes())
+            let (file, meta) = self.walk(rest.as_os_str().as_bytes())?;
+            if rel.ends_with('/') && !meta.is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            Ok((file, meta))
         }
 
         /// `rel`（確かめ済み・正規化済み）を 1 段ずつ開く。シンボリックリンクは途中の段も最後の段もたどらない
@@ -385,12 +418,14 @@ mod unix {
         }
     }
 
-    /// Linux の途中の段（`O_PATH | O_NOFOLLOW | O_DIRECTORY`）はシンボリックリンクを `ENOTDIR` で断る（`O_PATH` と
-    /// `O_NOFOLLOW` はリンクそのものを開けるので、`O_DIRECTORY` が断る）。手掛かりの経路で確かめ直す（ファイルの下を
-    /// 求めたときも同じ errno なので、そのときは手掛かりの経路が開けずに断る）
+    /// `O_DIRECTORY | O_NOFOLLOW` の段がシンボリックリンクに当たると `ENOTDIR` を返す OS がある: Linux の途中の段
+    /// （`O_PATH` と `O_NOFOLLOW` はリンクそのものを開けるので `O_DIRECTORY` が断る）と、macOS（`O_DIRECTORY` を
+    /// `O_NOFOLLOW` より先に確かめる。B-621 の 2 回目: macOS の単体試験で、ルートの中を指す途中のリンク
+    /// `current/css/a.css` と `current/` が `ENOTDIR` のまま 404 になっていた）。どの OS でも手掛かりの経路で確かめ直す
+    /// （ファイルの下を求めたときも同じ errno なので、そのときは手掛かりの経路も開けずに断る）
     #[cfg(any(test, not(target_os = "freebsd")))]
     fn step_hit_link(e: &io::Error) -> bool {
-        cfg!(target_os = "linux") && e.raw_os_error() == Some(libc::ENOTDIR)
+        e.raw_os_error() == Some(libc::ENOTDIR)
     }
 
     #[cfg(target_os = "linux")]
@@ -416,7 +451,7 @@ mod unix {
 // ============================================================================
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::unix::{clear_nonblock, finish, with_cstr};
+    use super::unix::{finish, with_cstr, CSTR_STACK};
     use ftlog::warn;
     use std::fs::{File, Metadata};
     use std::io;
@@ -594,8 +629,10 @@ mod linux {
         dirfd: RawFd,
         rel: &str,
     ) -> Option<io::Result<(File, super::CachedStat)>> {
+        // スタックに置けない長い名前は offload の経路へ（ワーカーの上で名前を確保しない。B-621 の 2 回目）
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed)
             || RESOLVE_CACHED_UNAVAILABLE.load(Ordering::Relaxed)
+            || rel.len() >= CSTR_STACK
         {
             return None;
         }
@@ -629,7 +666,11 @@ mod linux {
             // 属性が読めない: 閉じて offload の経路へ
             Err(_) => return None,
         };
-        if st.is_file && clear_nonblock(raw).is_err() {
+        // O_NONBLOCK を外す（配信の sendfile・pread を以前の fd と揃える）。状態フラグは FLAGS で開いたもの
+        // （`O_NONBLOCK` だけ。`O_CLOEXEC` は fd のフラグで `F_SETFL` は触らない）なので、`F_GETFL` で読まずに 0 を書く
+        // （要求ごとの syscall を 1 回に保つ。B-621 の 2 回目: 読んでから書く形にして 1 回増えていた）
+        // SAFETY: raw は上で開いた有効な fd。F_SETFL は状態フラグを書くだけ
+        if st.is_file && unsafe { libc::fcntl(raw, libc::F_SETFL, 0) } < 0 {
             return None;
         }
         Some(Ok((File::from(fd), st)))
@@ -713,6 +754,14 @@ mod other {
             #[cfg(not(windows))]
             let file = std::fs::File::open(&resolved)?;
             let meta = file.metadata()?;
+            // 最後の `/` はディレクトリを求める。Windows のパスの正規化は末尾の区切りを落とすので、開いたものを確かめる
+            // （B-621 の 2 回目: `in.txt/` がファイルを開いていた。unix は `ENOTDIR` で開けない）
+            if rel.ends_with('/') && !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "a file was requested with a trailing '/'",
+                ));
+            }
             Ok((file, meta))
         }
 
@@ -818,6 +867,57 @@ mod tests {
             read_walk(&dir, "in.txt/").is_err(),
             "a file is not a directory"
         );
+    }
+
+    /// B-621 の 2 回目（見直し S2）: Kubernetes の ConfigMap・Secret のボリュームの形（`..ts1/robots.txt`、
+    /// `..data -> ..ts1`、`robots.txt -> ..data/robots.txt`）。`..` で始まる名前は `..` そのものではないので断らない
+    /// （断るのはちょうど `..` の名前だけ。ここで固定する）。名前のリンクは中のリンク（`..data`）をたどって開け、kubelet と
+    /// 同じ更新（`..ts2` に書き、`..data_tmp -> ..ts2` を `..data` の上へ差し替え、`..ts1` を消す）の後は新しい版を開く。
+    /// openat2 の経路と 1 段ずつの経路（openat2 の無い OS は手掛かりの経路 `open_by_hint` を通る）で同じ結論
+    #[cfg(unix)]
+    #[test]
+    fn kubernetes_configmap_volume_layout_opens_through_dot_dot_data() {
+        use std::os::unix::fs::symlink;
+        for ok in [
+            "..data",
+            "..data/",
+            "..ts1/robots.txt",
+            "..data/robots.txt",
+            "...",
+            "a/..b",
+            "..2026_12_13_00_00_00.000000001/robots.txt",
+        ] {
+            assert!(check_rel(ok).is_ok(), "{ok:?} must be accepted");
+        }
+        let tmp = tempdir().unwrap();
+        let cm = tmp.path().join("cm");
+        fs::create_dir_all(cm.join("..ts1")).unwrap();
+        fs::write(cm.join("..ts1/robots.txt"), "configmap-v1").unwrap();
+        symlink("..ts1", cm.join("..data")).unwrap();
+        symlink("..data/robots.txt", cm.join("robots.txt")).unwrap();
+        let dir = open_dir_for_test(&cm);
+        for rel in ["robots.txt", "..data/robots.txt"] {
+            assert_eq!(read(&dir, rel).unwrap(), "configmap-v1", "{rel}");
+            assert_eq!(
+                read_walk(&dir, rel).unwrap(),
+                "configmap-v1",
+                "{rel} (walk)"
+            );
+        }
+        // kubelet の更新
+        fs::create_dir_all(cm.join("..ts2")).unwrap();
+        fs::write(cm.join("..ts2/robots.txt"), "configmap-v2").unwrap();
+        symlink("..ts2", cm.join("..data_tmp")).unwrap();
+        fs::rename(cm.join("..data_tmp"), cm.join("..data")).unwrap();
+        fs::remove_dir_all(cm.join("..ts1")).unwrap();
+        for rel in ["robots.txt", "..data/robots.txt"] {
+            assert_eq!(read(&dir, rel).unwrap(), "configmap-v2", "{rel}");
+            assert_eq!(
+                read_walk(&dir, rel).unwrap(),
+                "configmap-v2",
+                "{rel} (walk)"
+            );
+        }
     }
 
     #[test]

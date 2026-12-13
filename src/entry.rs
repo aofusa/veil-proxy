@@ -301,15 +301,27 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // B-621: File のルートのハンドル（開いたディレクトリ）は設定の読み込み（`load_config`）が開いた（要求はその下だけを
     // 開く）。FreeBSD は、capability mode（`cap_enter`）の中のリロードで足したルートを開く土台として、起動時の File の
     // ルートのディレクトリの fd も登録する（F-123/F-178。`cap_enter` より前のここで 1 回だけ。リロードで足したルートは
-    // この下にあるときだけ開ける）。登録に失敗しても起動時のルートの配信は続く（警告だけ）
+    // この下にあるときだけ開ける）。1 つのファイルを `sendfile` で配るルートは、ファイルのあるディレクトリ（`path` の親）
+    // を登録する（B-621 の 2 回目: そのルートはディレクトリのルートと同じに開き直す。以前は飛ばしたので、capability mode
+    // の中では 1 つのファイルのルートを含むリロードを断った）。登録に失敗しても起動時のルートの配信は続く（警告だけ）
     #[cfg(target_os = "freebsd")]
     {
         let static_roots: Vec<std::path::PathBuf> = loaded_config
             .route
             .iter()
             .filter_map(|r| match &r.action {
-                crate::config::BackendConfig::File { path, .. } => {
-                    Some(std::path::PathBuf::from(path))
+                crate::config::BackendConfig::File { path, mode, .. } => {
+                    let p = std::path::Path::new(path);
+                    // 理由付き allow: 起動時に 1 回だけ（cap_enter の前。データプレーン非経由）
+                    #[allow(clippy::disallowed_methods)]
+                    let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+                    if is_dir || mode == "memory" {
+                        Some(p.to_path_buf())
+                    } else {
+                        crate::cache::root::file_root_parts(p)
+                            .ok()
+                            .map(|(dir, _)| dir)
+                    }
                 }
                 _ => None,
             })
@@ -371,7 +383,13 @@ pub fn run_server(opts: ServerOptions) -> bool {
                         &loaded_config.route,
                         &loaded_config.upstream_groups,
                     ) {
-                        Ok(routes) => loaded_config.route = routes,
+                        Ok(routes) => {
+                            loaded_config.route = routes;
+                            // B-621 の 2 回目: 監視を chroot の中で開き直したルートのハンドルのディレクトリへ付け直す
+                            // （読み込みの登録は記録するだけで、付け直すのは設定を使うと決めた後）
+                            #[cfg(feature = "cache")]
+                            crate::cache::watch::after_reload();
+                        }
                         Err(e) => {
                             error!("Config load error inside chroot(\"{}\"): {}", dir, e);
                             return false;

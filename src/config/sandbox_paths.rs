@@ -172,8 +172,8 @@ pub fn collect_unveil_paths(config_path: &Path) -> io::Result<UnveilPaths> {
 
     if let Some(routes) = &config.route {
         for route in routes {
-            if let BackendConfig::File { path, .. } = &route.action {
-                read_only.push(PathBuf::from(path));
+            if let BackendConfig::File { path, mode, .. } = &route.action {
+                read_only.push(static_route_scope(path, mode));
             }
             if let Some(cache_cfg) = &route.cache {
                 if let Some(disk_path) = &cache_cfg.disk_path {
@@ -244,8 +244,8 @@ pub fn collect_macos_sandbox_paths(
 
     if let Some(routes) = &config.route {
         for route in routes {
-            if let BackendConfig::File { path, .. } = &route.action {
-                static_roots.push(PathBuf::from(path));
+            if let BackendConfig::File { path, mode, .. } = &route.action {
+                static_roots.push(static_route_scope(path, mode));
             }
             if let Some(cache_cfg) = &route.cache {
                 if let Some(disk_path) = &cache_cfg.disk_path {
@@ -381,6 +381,24 @@ fn collect_sandbox_file_keys(
                 }
             }
         }
+    }
+}
+
+/// File のルートのうちサンドボックスで読めるようにする範囲（B-621 の 2 回目）。1 つのファイルを `sendfile` で配る
+/// ルートは、ファイルのあるディレクトリ（`path` の親。字句のまま）: そのルートはディレクトリを開き、その下で名前を開く
+/// （遅れて開く・監視が開き直す・名前がディレクトリの中の別の名前へのリンク、はどれもサンドボックスの後に起きる）。
+/// ディレクトリのルートと `mode = "memory"`（読み込みのときにファイルを読む）は `path` のまま
+#[cfg(any(target_os = "openbsd", target_os = "macos"))]
+// 理由付き allow: 起動時に 1 回だけ（サンドボックスを掛ける前。データプレーン非経由）
+#[allow(clippy::disallowed_methods)]
+fn static_route_scope(path: &str, mode: &str) -> PathBuf {
+    let p = Path::new(path);
+    if mode == "memory" || std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+        return p.to_path_buf();
+    }
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
     }
 }
 
