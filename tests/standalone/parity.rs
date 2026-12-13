@@ -520,6 +520,24 @@ pub async fn h3_connect_with(
     ),
     String,
 > {
+    let (endpoint, _conn, send) = h3_connect_raw(port, transport).await?;
+    Ok((endpoint, send))
+}
+
+/// [`h3_connect_with`] に QUIC の接続も添えたもの（h3 の層を通さずにストリームを開き、フレームを直に書く試験に使う。
+/// h3 のクライアントも作るので、制御ストリーム・SETTINGS は普通の接続と同じ）
+#[cfg(feature = "http3")]
+pub async fn h3_connect_raw(
+    port: u16,
+    transport: quinn::TransportConfig,
+) -> Result<
+    (
+        quinn::Endpoint,
+        quinn::Connection,
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    ),
+    String,
+> {
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls_client_config(b"h3"))
         .map_err(|e| e.to_string())?;
     let mut endpoint =
@@ -533,13 +551,13 @@ pub async fn h3_connect_with(
         .map_err(|e| e.to_string())?
         .await
         .map_err(|e| e.to_string())?;
-    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
         let _ = driver.wait_idle().await;
     });
-    Ok((endpoint, send))
+    Ok((endpoint, conn, send))
 }
 
 /// HTTP/3 の要求（ヘッダだけ）を作る
@@ -626,6 +644,9 @@ pub struct UpstreamSeen {
     pub head: String,
     pub body: Vec<u8>,
     pub complete: bool,
+    /// 要求が届いた接続の順番（上流が受け付けた順に 0 から。プールの再利用を見る。読むのは HTTP/3 の試験だけ）
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
+    pub conn: usize,
 }
 
 /// 受けた要求を記録する HTTP/1.1 の上流。`respond` が (ステータス, 追加のヘッダ行, 本文) を返す。
@@ -639,13 +660,13 @@ pub fn spawn_recording_upstream(
     let seen2 = seen.clone();
     let respond = Arc::new(respond);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for (conn, s) in l.incoming().enumerate() {
             let Ok(mut s) = s else { continue };
             let seen = seen2.clone();
             let respond = respond.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-                serve_recorded(&mut s, &seen, &*respond);
+                serve_recorded(&mut s, conn, &seen, &*respond);
             });
         }
     });
@@ -679,7 +700,7 @@ pub fn spawn_recording_tls_upstream(
     let seen2 = seen.clone();
     let respond = Arc::new(respond);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for (conn_no, s) in l.incoming().enumerate() {
             let Ok(s) = s else { continue };
             let seen = seen2.clone();
             let respond = respond.clone();
@@ -690,16 +711,18 @@ pub fn spawn_recording_tls_upstream(
                     return;
                 };
                 let mut tls = rustls::StreamOwned::new(conn, s);
-                serve_recorded(&mut tls, &seen, &*respond);
+                serve_recorded(&mut tls, conn_no, &seen, &*respond);
             });
         }
     });
     (port, seen, ca)
 }
 
-/// 1 つの接続で要求を読んで記録し、本文の終わりまで届いた要求に `respond` の応答を返す（途中で切れたら記録して終える）
+/// 1 つの接続（受け付けた順番 `conn`）で要求を読んで記録し、本文の終わりまで届いた要求に `respond` の応答を返す
+/// （途中で切れたら記録して終える。見出しが揃う前に閉じた接続は何も記録しない）
 fn serve_recorded<S: Read + Write>(
     s: &mut S,
+    conn: usize,
     seen: &std::sync::Mutex<Vec<UpstreamSeen>>,
     respond: &(dyn Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync),
 ) {
@@ -747,6 +770,7 @@ fn serve_recorded<S: Read + Write>(
             head: head.clone(),
             body,
             complete,
+            conn,
         };
         seen.lock().unwrap().push(done);
         if !complete {

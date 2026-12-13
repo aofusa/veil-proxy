@@ -1,6 +1,6 @@
 # B-617: HTTP/3 の本文を待たずに中継する経路で、メインループの 413・502・504 が、送れないときに黙って捨てられる
 
-**状態: 修正済み（2026-12-09、fix/v0120-h3-followups）**
+**状態: 修正済み（2026-12-09、fix/v0120-h3-followups。2026-12-12 に見直しの指摘で、トレーラの代わりの FIN も断られたときのリセットと、期限についての誤った記述を直した）**
 
 （2026-12-09 起票。B-588 の見直しで見つけた。コードの読みで確かめ、修正の前の木で単体試験と自己完結型 E2E が失敗することを
 確かめた）
@@ -30,7 +30,7 @@
 - `send_simple_h3_error` が「送った・送れない（Blocked）・誤り」を返す。Blocked（と本文の送り残し）は、既存の送り直しの
   状態に載せる（`head_pending` に決まった応答の見出し、`body_pending` に決まった文と FIN）。`resp_fin_sent` は立てない。
   以後は上流の応答と同じ経路（`drive_response_flush` の 1・2 段）が送り、`resp_started`・`resp_status` を記し、
-  送れないままの期限（B-487）が上限を決める。
+  送れないままの期限（B-487）が上限を決める。（2026-12-12 の訂正: 最後の一文は誤り。下の「修正」の訂正を見る）
 - それ以外の誤りは `stream_shutdown(Write)` でストリームを終わらせる（クライアントを待たせない）。
 - `req_too_large && !resp_started` の枝は、`head_pending` があるときは入らない（二重に送らない）。
 - 記録は B-588 の形のまま（quiche が見出しを受け取った時点のステータスで 1 回）。
@@ -40,6 +40,8 @@
 - 要求の経路に確保を足さない（決まった文は `Bytes::from_static`）。
 
 ## 修正
+
+（この節の行番号は f483b4a1〈第 1 回の修正を入れた木〉のもの。2026-12-12〜13 の見直しの変更で動いている）
 
 `src/http3_server/streaming.rs`。決まった応答を上流の応答と同じ送り直しの状態に載せ、`send_simple_h3_error` を消した。
 
@@ -51,8 +53,12 @@
 - `respond_simple_h3_error`（`:876`）: 載せてから、`drive_response_flush` の 1・2 段（`flush_pending`、`:602`）でそのまま送る。
   送れた分は `resp_started`・`resp_status`・`send_watch.sent`（見出し 1 + 本文のバイト数）を上流の応答と同じに記す。
   StreamBlocked（見出し）・送れる量の不足（本文）は状態に残したまま `resp_fin_sent` を立てずに戻り（進捗の無い戻りは
-  F-151 の再投入をしない）、次の駆動（MAX_DATA・ACK の受信）で 1・2 段が送り直す。送れないままの期限は B-487 の見張り
-  （`send_blocked` が `head_pending`・`body_pending` を見る）が決める。
+  F-151 の再投入をしない）、次の駆動（MAX_DATA・ACK の受信）で 1・2 段が送り直す。
+  - 訂正（2026-12-12。以前は「送れないままの期限は B-487 の見張りが決める」と書いた。誤り。動きは変えていない）: 載せた応答に
+    待つ時間の上限は無い。B-487 の見張り（`send_blocked` が `head_pending`・`body_pending` を見る）は、接続のクレジットを待つ
+    ストリームを、接続のほかのストリームが進んでいる間は数え直す（`SendStallWatch::stalled_tick` の `conn_progress`）ので、
+    同じ接続の大きな応答が枠を使い続ける間は打ち切らない。打ち切るのは接続そのものが進まないときだけ。どの応答が先に枠を
+    使うかは `drive_proxy_streams` が表（`proxy_streams`）を回す順で決まり、優先度（RFC 9218）は見ない（[F-360](../features/F-360-h3-response-priority-rfc9218.md)）。
 - 呼ぶ所: 見出しの前のタスクの `RespMsg::Error`（`:571`）、見出しも無いままタスクが終わった（チャネルが閉じた）とき（`:581`）、
   本文の上限の 413（`:447`）。
 - 413 の枝（`:447`）: `req_too_large && !resp_started` で載せたら `req_too_large` を下ろす（送り直しを待つ間にこの枝へ戻って
@@ -91,6 +97,20 @@
   確かめる。STOP_SENDING 以外の誤り（quiche の h3 層の `FrameUnexpected` 等。veil の使い方では起きない）は作れず、試験していない。
   STOP_SENDING のときの動き（quiche が相手の値でリセットする）は以前と同じで、この試験は修正の前の木でも通る（修正の前の証拠には
   ならない。送る所を通ることの確認）。gRPC のトレーラーの誤りは以前から空の DATA + FIN へ落とすので変えていない。
+  - 2026-12-12 に足した: 要求の側が開いたまま（本文を送る途中）のストリームでも 6 か所を通し、veil が自分のリセットを重ねない
+    こと（`stats().reset_stream_count_local == stopped_stream_count_remote`）を見る。要求を送り終えたストリームは、STOP_SENDING を
+    受けた quiche が断った送信の中で片付けるので、`reset_after_send_error` の STOP_SENDING の確かめ（`StreamStopped`）を通らない。
+    要求の側が開いていれば片付かずに残るので、確かめを通る。
+  - 2026-12-12 に直した: トレーラ（`send_h3_trailers`）が断られ、代わりの空の DATA + FIN も断られたときは、何も送らずに
+    `resp_fin_sent` を立てていた（呼び出し側は `HeadSend::Error` で立てる）。代わりの FIN が断られたら `reset_after_send_error` で
+    送信側をリセットする。単体試験 `b617_trailers_fallback_failure_resets_the_stream`（見出しの前のトレーラ。h3 の層は
+    トレーラも空の DATA も `FrameUnexpected` で断る）は、修正の前の木ではクライアントに FIN もリセットも届かず失敗する
+    （2026-12-13、aofish。f483b4a1 に試験を足した木と、最終の木からこの修正だけを戻した木の両方で
+    `the stream was left without a FIN or a reset`、`left: None right: Some(258)`）。
+  - リセットの値は `H3_INTERNAL_ERROR`（0x102）のまま。`H3_REQUEST_CANCELLED`（0x10c。RFC 9114 §4.1.1 の「処理の途中で応答を
+    やめる」。上流が途中で失敗したときに使う）と違い、veil 自身がこれ以上ストリームへ書けない誤りなので、こちらの内部の誤りとして
+    伝える（`mod.rs` の定数の説明に書いた）。
+  - 送信の誤りのログは [B-642](B-642-h3-send-errors-logged-at-warn-per-request.md)（`StreamStopped` は `debug!`、ほかは間引いた `warn!`）。
 - 記録（B-588）は変えていない: quiche が見出しを受け取ったときのステータスで 1 回。決まった応答の本文の大きさは
   `send_watch.sent` から数える（以前の決まった応答の特別扱い〈本文の全長を数えた〉は消した。送り切れずに打ち切られた分は
   数えない）。
@@ -114,6 +134,10 @@
   `task 502, round 0: marked finished without sending anything` で、自己完結型 E2E
   `b617_blocked_responses_reach_the_client_after_credit_returns` が `B or C: no response after the credit came back`
   （上流へつなげない 502 がクライアントへ届かない）で失敗した。
+  - 2026-12-12: E2E の B の上流を「閉じたポート」から「受け付けて要求を読み、応えずに閉じる上流」に替えた（タスクの 502。閉じた
+    ポートへの connect は Windows では SYN の再送を待って数秒かかり、どの OS でもすぐ 502 になるとは限らない）。単体試験は、
+    送り直しを待つ見出しが最初の `(fin, own_server)` を持つこと（決まった応答は `(false, true)`、本文の無い上流の応答は
+    `(true, false)`）を見るようにし、単体試験では見えない `server` の確かめ（`[server] server_header_enabled` が無効）を外した。
 - 413 の印を下ろさない最終の木: `b617_413_replaces_a_blocked_upstream_head_once` が `round 1: the 413 was parked again`
   で失敗した（見出しは 2 つにならないが、送れない駆動のたびに載せ直す）。
 - 修正の後: 単体試験 4 つ（上の 2 つ・`b617_send_errors_end_the_stream_at_every_send_site`・

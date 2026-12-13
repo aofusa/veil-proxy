@@ -671,9 +671,11 @@ use_h2c = true
 }
 
 /// B-616: HTTP/3 の要求の本文が最初の断片より前で切れたら（見出しの後のクライアントのリセット・本文の受信の期限・
-/// メインループの最初の読み取りで本文の上限を超えた 413）、上流（HTTP/1.1 の平文・TLS、h2c）へは完全な要求として
-/// 送らない。以前の HTTP/1.1 の上流（平文・TLS）には、本文の無い完全な POST が届いた（h2c の上流は以前から CANCEL）。
-/// 見出しの後に本文の無いまま終わった正しい要求（空の DATA と FIN）は、今までどおり本文の無い要求として 1 回届く
+/// メインループの最初の読み取りで本文の上限を超えた 413・接続の終わり）、上流（HTTP/1.1 の平文・TLS、h2c）へは完全な
+/// 要求として送らない。以前の HTTP/1.1 の上流（平文・TLS）には、本文の無い完全な POST が届いた（h2c の上流は以前から
+/// CANCEL）。HTTP/1.1 の上流へは見出しも書かない（上流は何も記録しない）ので、つないだ接続は生きていればプールへ戻り、
+/// 次の要求が同じ接続を使う。h2c の上流は見出しを受けてから取り消される（`complete = false`）。見出しの後に本文の無い
+/// まま終わった正しい要求（空の DATA と FIN）は、どの上流へも今までどおり本文の無い要求として 1 回届く
 #[cfg(feature = "http3")]
 #[test]
 fn b616_h3_request_cut_before_its_first_body_chunk_is_not_forwarded() {
@@ -723,7 +725,8 @@ use_h2c = true
     let port = ports.tls;
     // 見出しを送ってからタスクが上流へつなぎ、本文の最初の断片を待つまでの間
     let settle = Duration::from_millis(700);
-    let client: Result<(String, Vec<u16>, (u16, Vec<u8>)), String> = rt.block_on(async {
+    type Answer = (u16, Vec<u8>);
+    let client: Result<(String, Vec<u16>, Vec<Answer>), String> = rt.block_on(async {
         let (_endpoint, mut send) = h3_connect(port).await?;
         // 1. 見出しだけを送ってからリセットする（上流は平文・TLS の HTTP/1.1 と h2c）
         for prefix in ["/h1", "/tls", "/h2"] {
@@ -756,64 +759,77 @@ use_h2c = true
                 .as_u16();
             too_large.push(status);
         }
-        // 4. 対照: 見出しの後に、本文の無いまま終える（空の DATA と FIN）
-        let req = h3_request(port, "POST", "/h1/ok", &[]);
-        let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
-        tokio::time::sleep(settle).await;
-        s.send_data(bytes::Bytes::new())
-            .await
-            .map_err(|e| e.to_string())?;
-        s.finish().await.map_err(|e| e.to_string())?;
-        let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
-            .await
-            .map_err(|_| "no response to the control request".to_string())?
-            .map_err(|e| e.to_string())?;
-        let mut body = Vec::new();
-        while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
-            let n = c.remaining();
-            body.extend_from_slice(&c.copy_to_bytes(n));
+        // 4. 対照: 見出しの後に、本文の無いまま終える（空の DATA と FIN）。どの上流へも
+        let mut controls = Vec::new();
+        for prefix in ["/h1", "/tls", "/h2"] {
+            let req = h3_request(port, "POST", &format!("{prefix}/ok"), &[]);
+            let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+            tokio::time::sleep(settle).await;
+            s.send_data(bytes::Bytes::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            s.finish().await.map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+                .await
+                .map_err(|_| format!("no response to the control request {prefix}/ok"))?
+                .map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
+                let n = c.remaining();
+                body.extend_from_slice(&c.copy_to_bytes(n));
+            }
+            controls.push((resp.status().as_u16(), body));
         }
-        Ok((timed_out, too_large, (resp.status().as_u16(), body)))
+        // 5. 別の接続で見出しだけを送り、本文の前に接続ごと閉じる
+        let (endpoint, mut send2) = h3_connect(port).await?;
+        let req = h3_request(port, "POST", "/h1/connend", &[]);
+        let _s = send2.send_request(req).await.map_err(|e| e.to_string())?;
+        tokio::time::sleep(settle).await;
+        endpoint.close(0u32.into(), b"bye");
+        endpoint.wait_idle().await;
+        Ok((timed_out, too_large, controls))
     });
-    let (timed_out, too_large, control) =
+    let (timed_out, too_large, controls) =
         client.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
-    // 切れた要求が上流へ送られていれば、後の対照より先に届いている
+    // 切れた要求が上流へ送られていれば、後の対照より先に届いている。接続の終わりの要求は、veil がタスクを片付けるのを待つ
     let control_seen = wait_until(Duration::from_secs(10), || {
         seen.lock()
             .unwrap()
             .iter()
             .any(|s| s.head.starts_with("POST /h1/ok "))
     });
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(1000));
     let s1 = seen.lock().unwrap().clone();
     let s_tls = tls_seen.lock().unwrap().clone();
     let s_h2 = h2_seen.lock().unwrap().clone();
     let ctx = format!(
-        "timeout: {timed_out}, oversized: {too_large:?}, control: {control:?}\nh1 {s1:?}\ntls {s_tls:?}\nh2 {s_h2:?}\nlog:\n{}",
+        "timeout: {timed_out}, oversized: {too_large:?}, controls: {controls:?}\nh1 {s1:?}\ntls {s_tls:?}\nh2 {s_h2:?}\nlog:\n{}",
         veil.log()
     );
     assert!(
         control_seen,
         "the control request did not reach the upstream: {ctx}"
     );
-    for case in ["reset", "timeout", "toolarge", "toolarge2"] {
+    // HTTP/1.1 の上流へは、切れた要求の見出しも書かない（何も記録されない）
+    for case in ["reset", "timeout", "toolarge", "toolarge2", "connend"] {
         let line = format!("POST /h1/{case} ");
         assert!(
-            !s1.iter().any(|s| s.head.starts_with(&line) && s.complete),
-            "/h1/{case} reached the HTTP/1.1 upstream as a complete request: {ctx}"
+            !s1.iter().any(|s| s.head.starts_with(&line)),
+            "/h1/{case} reached the HTTP/1.1 upstream: {ctx}"
         );
     }
     assert!(
-        !s_tls
-            .iter()
-            .any(|s| s.head.starts_with("POST /tls/reset ") && s.complete),
-        "/tls/reset reached the TLS upstream as a complete request: {ctx}"
+        !s_tls.iter().any(|s| s.head.starts_with("POST /tls/reset ")),
+        "/tls/reset reached the TLS upstream: {ctx}"
     );
+    // h2c の上流は見出しを受けてから取り消される
+    let h2_reset: Vec<&H2UpstreamSeen> = s_h2
+        .iter()
+        .filter(|s| s.path.starts_with("/h2/reset"))
+        .collect();
     assert!(
-        !s_h2
-            .iter()
-            .any(|s| s.path.starts_with("/h2/reset") && s.complete),
-        "/h2/reset reached the h2c upstream as a complete request: {ctx}"
+        h2_reset.len() == 1 && !h2_reset[0].complete,
+        "/h2/reset was not cancelled at the h2c upstream: {ctx}"
     );
     // veil が打ち切った（リセットか 408）・断った要求のクライアントへの応え
     assert!(
@@ -822,13 +838,221 @@ use_h2c = true
     );
     assert_eq!(too_large, vec![413, 413], "{ctx}");
     // 対照は 1 回だけ、本文の無い完全な要求として届き、応答が返る
-    let controls: Vec<&UpstreamSeen> = s1
+    let h1_controls: Vec<&UpstreamSeen> = s1
         .iter()
         .filter(|s| s.head.starts_with("POST /h1/ok "))
         .collect();
-    assert_eq!(controls.len(), 1, "{ctx}");
-    assert!(controls[0].complete && controls[0].body.is_empty(), "{ctx}");
-    assert_eq!(control, (200, b"ok".to_vec()), "{ctx}");
+    assert_eq!(h1_controls.len(), 1, "{ctx}");
+    assert!(
+        h1_controls[0].complete && h1_controls[0].body.is_empty(),
+        "{ctx}"
+    );
+    // 切れた要求のためにつないだ接続はプールへ戻り、対照が同じ接続（上流が最初に受け付けた接続）で届く
+    assert_eq!(
+        h1_controls[0].conn, 0,
+        "the connection opened for the cut requests was not reused: {ctx}"
+    );
+    let tls_controls: Vec<&UpstreamSeen> = s_tls
+        .iter()
+        .filter(|s| s.head.starts_with("POST /tls/ok "))
+        .collect();
+    assert_eq!(tls_controls.len(), 1, "{ctx}");
+    assert!(
+        tls_controls[0].complete && tls_controls[0].body.is_empty(),
+        "{ctx}"
+    );
+    let h2_controls: Vec<&H2UpstreamSeen> = s_h2
+        .iter()
+        .filter(|s| s.path.starts_with("/h2/ok"))
+        .collect();
+    assert!(
+        h2_controls.len() == 1 && h2_controls[0].complete && h2_controls[0].body_len == 0,
+        "{ctx}"
+    );
+    assert_eq!(
+        controls,
+        vec![
+            (200, b"ok".to_vec()),
+            (200, b"ok".to_vec()),
+            (200, Vec::new())
+        ],
+        "{ctx}"
+    );
+}
+
+/// HTTP/3 の POST のストリームの先頭（h3 の層を通さずに書く）: HEADERS フレーム（QPACK は静的表だけ）と、10 バイトを
+/// 告げる DATA フレームの見出しに続く `k` バイト（k < 10。フレームの途中）
+#[cfg(feature = "http3")]
+fn b648_raw_post(authority: &str, path: &str, k: usize) -> Vec<u8> {
+    // Required Insert Count 0・Base 0、:method POST（静的表 20）、:scheme https（静的表 23）
+    let mut block = vec![0x00, 0x00, 0xc0 | 20, 0xc0 | 23];
+    // 名前を静的表から引く字句（:authority は 0、:path は 1）
+    for (name, value) in [(0x50u8, authority), (0x51, path)] {
+        assert!(value.len() < 0x7f);
+        block.push(name);
+        block.push(value.len() as u8);
+        block.extend_from_slice(value.as_bytes());
+    }
+    assert!(block.len() < 64 && k < 10);
+    let mut out = vec![0x01, block.len() as u8];
+    out.extend_from_slice(&block);
+    out.extend_from_slice(&[0x00, 0x0a]);
+    out.resize(out.len() + k, b'x');
+    out
+}
+
+/// B-648・B-650: クライアントが要求の本文の DATA フレームの途中（フレームの見出しが告げた長さの前。本文が 0 バイトの
+/// ときも）で要求の側をリセットしたら、veil は本文の終わりとして扱わない。HTTP/1.1 の上流へ完全な要求を送らず
+/// （本文の最初の断片の前なら見出しも書かない）、h2c の上流へ END_STREAM を送らず、溜める経路では要求を処理しない。
+/// 応答の側は H3_REQUEST_INCOMPLETE（0x10d）でリセットする。以前は quiche がこのリセットを Reset のイベントでなく
+/// Data と Finished で返し、veil は本文の終わりとして上流へ完全な要求を送って、その応答をクライアントへ返した
+/// （応答の側は、要求の側だけのリセットでは閉じなかった）
+#[cfg(feature = "http3")]
+#[test]
+fn b648_h3_reset_inside_a_data_frame_is_not_a_complete_request() {
+    use bytes::Buf;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ok = |_: &str| (200, String::new(), b"ok".to_vec());
+    let (up, seen) = spawn_recording_upstream(ok);
+    let (h2_up, h2_seen) = spawn_recording_h2c_upstream();
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/h1/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/h1/"
+
+[[route]]
+[route.conditions]
+path = "/buf/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/buf/"
+[route.buffering]
+mode = "full"
+
+[[route]]
+[route.conditions]
+path = "/h2/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{h2_up}/h2/"
+use_h2c = true
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = ports.tls;
+    // 見出しと本文の始まりを veil が読み、タスクが上流へ流すまでの間
+    let settle = Duration::from_millis(700);
+    type Answers = (Vec<(String, String)>, Vec<(u16, Vec<u8>)>);
+    let client: Result<Answers, String> = rt.block_on(async {
+        let (_endpoint, conn, mut send) =
+            h3_connect_raw(port, quinn::TransportConfig::default()).await?;
+        let authority = format!("localhost:{port}");
+        let mut cut = Vec::new();
+        for prefix in ["/h1", "/h2", "/buf"] {
+            for k in [0usize, 4] {
+                let path = format!("{prefix}/cut{k}");
+                let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
+                tx.write_all(&b648_raw_post(&authority, &path, k))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::time::sleep(settle).await;
+                tx.reset(quinn::VarInt::from_u32(0x10c))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 4096];
+                let mut got = 0;
+                let end = loop {
+                    match tokio::time::timeout(Duration::from_secs(10), rx.read(&mut buf)).await {
+                        Err(_) => break "no answer".to_string(),
+                        Ok(Ok(Some(n))) => got += n,
+                        Ok(Ok(None)) => break format!("a response of {got} bytes"),
+                        Ok(Err(quinn::ReadError::Reset(code))) => {
+                            break format!("reset {:#x} after {got} bytes", code.into_inner())
+                        }
+                        Ok(Err(e)) => break e.to_string(),
+                    }
+                };
+                cut.push((path, end));
+            }
+        }
+        // 対照: 同じ接続の本文のある普通の要求は、どの経路も上流へ届いて応答が返る
+        let mut controls = Vec::new();
+        for prefix in ["/h1", "/h2", "/buf"] {
+            let req = h3_request(port, "POST", &format!("{prefix}/ok"), &[]);
+            let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
+            s.send_data(bytes::Bytes::from_static(b"abcd"))
+                .await
+                .map_err(|e| e.to_string())?;
+            s.finish().await.map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+                .await
+                .map_err(|_| format!("no response to the control request {prefix}/ok"))?
+                .map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
+                let n = c.remaining();
+                body.extend_from_slice(&c.copy_to_bytes(n));
+            }
+            controls.push((resp.status().as_u16(), body));
+        }
+        Ok((cut, controls))
+    });
+    let (cut, controls) = client.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    // 切れた要求の上流の側の記録（途中で切れた要求は上流が接続の終わりで記録する）を待つ
+    std::thread::sleep(Duration::from_millis(500));
+    let s1 = seen.lock().unwrap().clone();
+    let s_h2 = h2_seen.lock().unwrap().clone();
+    let ctx = format!(
+        "cut: {cut:?}\ncontrols: {controls:?}\nh1 {s1:?}\nh2 {s_h2:?}\nlog:\n{}",
+        veil.log()
+    );
+    for (path, end) in &cut {
+        assert!(
+            end.starts_with("reset 0x10d after 0 bytes"),
+            "{path}: the response side was not reset with H3_REQUEST_INCOMPLETE ({end}): {ctx}"
+        );
+    }
+    for k in [0, 4] {
+        let line = format!("POST /h1/cut{k} ");
+        assert!(
+            !s1.iter().any(|s| s.head.starts_with(&line) && s.complete),
+            "/h1/cut{k} reached the HTTP/1.1 upstream as a complete request: {ctx}"
+        );
+        let line = format!("POST /buf/cut{k} ");
+        assert!(
+            !s1.iter().any(|s| s.head.starts_with(&line)),
+            "/buf/cut{k} reached the upstream: {ctx}"
+        );
+        let path = format!("/h2/cut{k}");
+        assert!(
+            !s_h2.iter().any(|s| s.path == path && s.complete),
+            "{path} reached the h2c upstream with END_STREAM: {ctx}"
+        );
+    }
+    // 本文の最初の断片の前で切れた要求は、HTTP/1.1 の上流へ見出しも書かない（B-616）
+    assert!(
+        !s1.iter().any(|s| s.head.starts_with("POST /h1/cut0 ")),
+        "{ctx}"
+    );
+    assert_eq!(
+        controls,
+        vec![
+            (200, b"ok".to_vec()),
+            (200, Vec::new()),
+            (200, b"ok".to_vec())
+        ],
+        "{ctx}"
+    );
 }
 
 /// 応答本文を `REWRITTEN-BODY` に置き換える Proxy-Wasm モジュール（WAT）

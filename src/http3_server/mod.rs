@@ -144,8 +144,12 @@ const H3_EXCESSIVE_LOAD: u64 = 0x107;
 /// H3_REQUEST_CANCELLED（RFC 9114 §8.1）。本文の受信が止まった要求の打ち切りに使う（B-274）。
 const H3_REQUEST_CANCELLED: u64 = 0x10c;
 /// H3_INTERNAL_ERROR（RFC 9114 §8.1）。quiche が StreamBlocked 以外の誤りで応答を断ったストリームの送信側を
-/// リセットする（B-617）。
+/// リセットする（B-617）。応答の途中で上流が失敗したとき（H3_REQUEST_CANCELLED。RFC 9114 §4.1.1 の「処理の途中で
+/// 応答をやめる」）と違い、veil 自身がこれ以上ストリームへ書けない誤りなので、こちらの内部の誤りとして伝える
 const H3_INTERNAL_ERROR: u64 = 0x102;
+/// H3_REQUEST_INCOMPLETE（RFC 9114 §8.1）。応答に足りる要求を受け取る前にクライアントが要求の側をリセットしたとき、
+/// 応答の側をこれで閉じる（RFC 9114 §4.1。B-650）。
+const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
 /// 本文の受信が止まった要求を見回る間隔（B-274。打ち切りの秒数はこの粒度）。
 const H3_RECV_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1060,6 +1064,19 @@ fn waits_conn_credit(conn: &mut H3Conn, conn_limited: &mut Option<bool>, id: u64
         || conn.stream_capacity(id).unwrap_or(0) > 0
 }
 
+/// B-648: quiche の `poll` が Finished として返したストリームが、本当はリセットされていないか。DATA フレームの途中で
+/// リセットが届くと、quiche の受信の側はストリームを「終わった」に見せ（`RecvBuf::reset` が終わりの位置を置く）、
+/// `poll` は Data の後に Finished を返す（`poll` の最初の Finished の取り出しはリセットを確かめない。2 つ目の取り出しが
+/// するのと同じ確かめ方をここでする）。読めるストリームだけを空の読み取りで確かめる（普通の終わりは読めるデータが
+/// 無いので `stream_readable` の 1 回の検索で済む）
+fn request_reset_pending(conn: &mut H3Conn, stream_id: u64) -> bool {
+    conn.stream_readable(stream_id)
+        && matches!(
+            conn.stream_recv(stream_id, &mut []),
+            Err(quiche::Error::StreamReset(_))
+        )
+}
+
 /// バッファリング（非ストリーミング）経路の保留リクエスト（F-32）。
 ///
 /// ストリーミング非適格なリクエストは END_STREAM 受信まで `stream_bodies` にボディを
@@ -1399,11 +1416,20 @@ impl Http3Handler {
     ///
     /// 送信: クライアントが MAX_STREAM_DATA・MAX_DATA を送らず、応答の続きが [`crate::l7::SendStallWatch`] の
     /// 秒数を超えて進まない要求。ストリームの表から外すと応答の受信端が閉じ、タスクは上流の接続を放す。
-    /// 打ち切ったら `true`。
+    ///
+    /// 接続の送信の枠を待つ応答が残っていれば、見回りごとに DATA_BLOCKED を 1 つ積み直す（B-649。RFC 9000 §4.1 の
+    /// 「ACK を求めるパケットが飛んでいない間は時々送る」。quiche の `rearm_data_blocked` が、同じ上限で止まっていて
+    /// 何も飛んでいないときだけ積む）。黙って枠を返さないクライアントでも、接続がアイドルの期限で閉じる前に送れない
+    /// 状態の期限がストリームを打ち切る。送り直しのたびには積まない（quiche が同じ上限で 1 回にする）ので、1 秒に
+    /// 1 つを超えない。
+    ///
+    /// 打ち切ったか、DATA_BLOCKED を積んだら `true`（呼び出し側がダーティにして送らせる）。
     fn check_stalled_bodies(&mut self, now: Instant) -> bool {
         let mut expired: Vec<u64> = Vec::new();
         let mut send_expired: Vec<u64> = Vec::new();
         let mut watching = false;
+        // 打ち切らずに残る、送れない応答があるか（B-649）
+        let mut send_waiting = false;
         let conn_progress = self.send_progress != self.send_progress_mark;
         self.send_progress_mark = self.send_progress;
         let mut conn_limited = None;
@@ -1417,6 +1443,7 @@ impl Http3Handler {
                     send_expired.push(id);
                     continue;
                 }
+                send_waiting = true;
             } else {
                 ps.send_watch.clear();
             }
@@ -1455,8 +1482,12 @@ impl Http3Handler {
             let moved = conn_progress && waits_conn_credit(conn, &mut conn_limited, id);
             if pr.send_watch.stalled_tick(moved) {
                 send_expired.push(id);
+            } else {
+                send_waiting = true;
             }
         }
+        // B-649: 接続の枠を待つ応答のための DATA_BLOCKED（枠でなく輻輳窓・ストリームの枠を待つだけなら quiche が積まない）
+        let rearmed = send_waiting && self.conn.rearm_data_blocked();
         self.body_check_at = watching.then(|| now + H3_RECV_SWEEP_INTERVAL);
         for &id in &expired {
             debug!(
@@ -1487,7 +1518,7 @@ impl Http3Handler {
             self.partial_responses.remove(&id);
             self.metric_stream_close(id);
         }
-        !expired.is_empty()
+        !expired.is_empty() || rearmed
     }
 
     /// F-187: 処理中の要求が無いか（応答の送出途中・バックエンド待ち・本文の受信途中のいずれも無い）。
@@ -1851,6 +1882,14 @@ impl Http3Handler {
                                     Ok(read) if read > 0 => unsafe { body.advance_mut(read) },
                                     Ok(_) => break,
                                     Err(h3::Error::Done) => break,
+                                    // B-648: DATA フレームの途中で届いたリセットは、Reset のイベントより先にここで
+                                    // 読み取りの誤りとして見える（この後に quiche が返すのは Finished）。リセットとして扱う
+                                    Err(h3::Error::TransportError(quiche::Error::StreamReset(
+                                        _,
+                                    ))) => {
+                                        reset.push(stream_id);
+                                        break;
+                                    }
                                     Err(e) => {
                                         warn!("[HTTP/3] recv_body error: {}", e);
                                         break;
@@ -2009,10 +2048,23 @@ impl Http3Handler {
         self.unclassified_trailers.clear();
 
         // --- Finished / Reset 反映 ---
+        // B-648: 本文がまだ開いている要求の Finished は、リセットではないかを確かめる（`request_reset_pending`）。本文の
+        // 無い要求・本文を受け取り終えた要求は確かめない
         for stream_id in finished.drain(..) {
             if let Some(ps) = self.proxy_streams.get_mut(&stream_id) {
+                if !ps.req_eof_seen
+                    && ps.req_tx.is_some()
+                    && request_reset_pending(&mut self.conn, stream_id)
+                {
+                    reset.push(stream_id);
+                    continue;
+                }
                 ps.req_eof_seen = true;
             } else if let Some(br) = self.buffered_reqs.get_mut(&stream_id) {
+                if !br.end && request_reset_pending(&mut self.conn, stream_id) {
+                    reset.push(stream_id);
+                    continue;
+                }
                 br.end = true;
             } else {
                 // 追跡していないストリーム（B-368）。本文が残っていれば消す
@@ -2020,7 +2072,22 @@ impl Http3Handler {
             }
         }
         self.ev_finished = finished;
+        // 同じストリームが 2 回入ることがある（溜める経路の Data の枝の `StreamReset` と、同じ周回の Finished の確かめ。
+        // 送信側が開いている間は quiche のリセットの印が読めるまま残る）。2 回目は表に何も無いので応答の側を閉じず
+        // （`response_open` が偽）、記録もせず、`metric_stream_close` は何度呼んでも同じ。重ねないための確かめは要らない
         for stream_id in reset.drain(..) {
+            // B-650: 応答の側も閉じる（RFC 9114 §4.1 の H3_REQUEST_INCOMPLETE）。以前は表から外すだけで、FIN も
+            // RESET_STREAM も送らず、送信側が開いたままのストリームを quiche が片付けず、クライアントのストリームの枠が
+            // 接続の終わりまで戻らなかった。応答の FIN を quiche へ渡し終えた要求と、まだ表に無い要求（即時の応答で
+            // 済ませた要求。その応答は要求の残りに依らない）は閉じない。相手が STOP_SENDING で止めた応答は quiche が
+            // 相手の値でリセットしているので上書きしない
+            let response_open = match self.proxy_streams.get(&stream_id) {
+                Some(ps) => !ps.resp_fin_sent,
+                None => self.buffered_reqs.contains_key(&stream_id),
+            };
+            if response_open {
+                reset_send_side(&mut self.conn, stream_id, H3_REQUEST_INCOMPLETE);
+            }
             // ストリームを破棄（チャネル drop でバックエンドタスクも中断）。応答の見出しを送っていた本文を待たずに中継する
             // 要求は、送ったステータスとそこまでの本文の大きさで記録する（B-588）
             if let Some(mut ps) = self.proxy_streams.remove(&stream_id) {
@@ -2761,10 +2828,7 @@ impl Http3Handler {
                 return Ok(());
             }
             Err(e) => {
-                warn!(
-                    "[HTTP/3] send_response error on stream {}: {}",
-                    stream_id, e
-                );
+                log_h3_send_error("send_response error", stream_id, &e);
                 return Ok(());
             }
         }
@@ -2809,9 +2873,7 @@ impl Http3Handler {
                         );
                         self.arm_body_check();
                     }
-                    Err(e) => {
-                        warn!("[HTTP/3] send_body error on stream {}: {}", stream_id, e);
-                    }
+                    Err(e) => log_h3_send_error("send_body error", stream_id, &e),
                 }
             }
         }
@@ -2890,10 +2952,7 @@ impl Http3Handler {
                     return false;
                 }
                 Err(e) => {
-                    warn!(
-                        "[HTTP/3] deferred send_response error on stream {}: {}",
-                        stream_id, e
-                    );
+                    log_h3_send_error("deferred send_response error", stream_id, &e);
                     return true;
                 }
             }
@@ -2919,10 +2978,7 @@ impl Http3Handler {
                     false
                 }
                 Err(e) => {
-                    warn!(
-                        "[HTTP/3] deferred send_body error on stream {}: {}",
-                        stream_id, e
-                    );
+                    log_h3_send_error("deferred send_body error", stream_id, &e);
                     true
                 }
             }
@@ -4998,6 +5054,11 @@ mod tests {
 
     impl BlockedPair {
         fn new(max_data: u64) -> Self {
+            Self::with_idle_timeout(max_data, 0)
+        }
+
+        /// サーバの `max_idle_timeout`（ミリ秒。0 は無し）を置いた [`Self::new`]
+        fn with_idle_timeout(max_data: u64, idle_ms: u64) -> Self {
             let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
             let mut server_cfg = new_quic_config_with_certs(
                 ck.cert.pem().as_bytes(),
@@ -5013,6 +5074,7 @@ mod tests {
             server_cfg.set_initial_max_streams_bidi(16);
             server_cfg.set_initial_max_streams_uni(10);
             server_cfg.set_initial_max_stream_data_uni(1 << 20);
+            server_cfg.set_max_idle_timeout(idle_ms);
             let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
             client_cfg
                 .set_application_protos(h3::APPLICATION_PROTOCOL)
@@ -5063,13 +5125,18 @@ mod tests {
 
         /// GET を 1 つ送り、サーバが見出しを受けたストリームの ID
         fn request(&mut self) -> u64 {
+            self.request_with(b"GET", true)
+        }
+
+        /// 要求の見出しを送り（`fin` が偽なら要求の側は開いたまま。本文を送る要求）、サーバが見出しを受けたストリームの ID
+        fn request_with(&mut self, method: &[u8], fin: bool) -> u64 {
             let req = [
-                h3::Header::new(b":method", b"GET"),
+                h3::Header::new(b":method", method),
                 h3::Header::new(b":scheme", b"https"),
                 h3::Header::new(b":authority", b"localhost"),
                 h3::Header::new(b":path", b"/"),
             ];
-            let sid = self.ch3.send_request(&mut self.client, &req, true).unwrap();
+            let sid = self.ch3.send_request(&mut self.client, &req, fin).unwrap();
             self.pump();
             loop {
                 match self.sh3.poll(&mut self.server) {
@@ -5159,7 +5226,8 @@ mod tests {
             BodyTooLarge,
             BodilessHead,
         }
-        // (名前, 要求の状態の作り方, 期待する :status, 本文)
+        // (名前, 要求の状態の作り方, 期待する :status, 本文)。決まった応答は本文が続き（fin 無し）自分の `server` を付ける。
+        // 本文の無い上流の応答は見出しで閉じ（fin）、上流が `own_server = false` で渡した
         let cases = [
             (
                 "task 502",
@@ -5213,6 +5281,12 @@ mod tests {
             }
             // タスクは終わっている（受信端は「終わり」を見る）
             drop(resp_tx);
+            // 送り直しの見出しが持つ (fin, own_server)（B-618）
+            let parked = if body.is_empty() {
+                (true, false)
+            } else {
+                (false, true)
+            };
             // 送れない間は何度呼んでも送り直しの状態で待つ（送り終えた印を立てない・載せ直さない）
             for round in 0..2 {
                 let progressed = drive_response_flush(&mut p.sh3, &mut p.server, sid, &mut ps);
@@ -5224,6 +5298,13 @@ mod tests {
                 assert!(
                     ps.head_pending.is_some(),
                     "{ctx}: the response head was dropped"
+                );
+                // B-618: 送り直しの状態が最初の fin と `own_server` を持つ（`server` を付けるかどうかは単体試験では
+                // 見えない: 単体試験では `[server] server_header_enabled` が無効。付かないことは E2E が見る）
+                assert_eq!(
+                    ps.head_pending.as_ref().map(|h| (h.fin, h.own_server)),
+                    Some(parked),
+                    "{ctx}: (fin, own_server) of the parked head"
                 );
                 assert!(!ps.resp_started && ps.resp_status == 0, "{ctx}");
                 assert!(!progressed, "{ctx}: being blocked is not progress");
@@ -5264,11 +5345,9 @@ mod tests {
             assert_eq!(r.2, *body, "{name}");
             assert!(r.3, "{name}: no end of stream");
             if body.is_empty() {
-                // B-618: 送り直した見出しが FIN を運んだ（HEADERS の後に何も続かない）。`own_server = false` なので
-                // `server` も付かない
+                // B-618: 送り直した見出しが FIN を運んだ（HEADERS の後に何も続かない）
                 assert_eq!(r.1, vec![false], "{name}: the retried head lost its fin");
                 assert_eq!(field(b"x-b618").as_deref(), Some(&b"1"[..]), "{name}");
-                assert_eq!(field(b"server"), None, "{name}");
             } else {
                 // 決まった応答の長さと本文が合う。記録に使う送った量（見出し 1 + 本文）にも本文が入る
                 let len = body.len().to_string();
@@ -5371,7 +5450,10 @@ mod tests {
 
     /// B-617: quiche が StreamBlocked 以外の誤りで送信を断ったら、どの送る所でもストリームを終える（送り直しを待たない。
     /// 終えたストリームはもう駆動しない）。この誤りの普通の原因はクライアントの STOP_SENDING（quiche が相手の値で
-    /// RESET_STREAM を積む。veil は上書きしない）
+    /// RESET_STREAM を積む。veil は上書きしない）。要求を送り終えた（FIN）ストリームは、STOP_SENDING を受けた quiche が
+    /// 断った送信の中で片付けるので、veil のリセットは何もしない。要求の側が開いたまま（本文を送る途中）のストリームは
+    /// 片付かずに残るので、veil が自分の値でリセットを重ねないこと（`reset_after_send_error` の確かめ）をこちらで見る。
+    /// 修正の前（印だけを立てた）でも通る試験（送る所を通ることの確認）
     #[test]
     fn b617_send_errors_end_the_stream_at_every_send_site() {
         use crate::http3_stream::RespMsg;
@@ -5393,11 +5475,19 @@ mod tests {
             ("fin", Site::Fin),
             ("retried fin", Site::RetriedFin),
         ];
-        for (name, site) in sites {
-            let sid = p.request();
+        for (open, (site_name, site)) in [false, true]
+            .into_iter()
+            .flat_map(|open| sites.iter().map(move |s| (open, *s)))
+        {
+            let name = format!("{site_name}, request open = {open}");
+            let sid = if open {
+                p.request_with(b"POST", false)
+            } else {
+                p.request()
+            };
             let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
             let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
-            let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
+            let mut ps = ProxyStream::new(resp_rx, req_tx, open, 0);
             let head = || RespMsg::Head {
                 status: 200,
                 headers: Vec::new(),
@@ -5442,8 +5532,670 @@ mod tests {
             assert!(ps.head_pending.is_none(), "{name}");
             assert!(ps.body_pending.is_none(), "{name}");
             assert!(!b617_drive(&mut p, sid, &mut ps), "{name}: driven again");
+            // veil は相手が止めたストリームに自分のリセットを重ねない（quiche が STOP_SENDING を受けたときに積んだ、
+            // 相手の値の RESET_STREAM だけ）
+            let st = p.server.stats();
+            assert_eq!(
+                st.reset_stream_count_local, st.stopped_stream_count_remote,
+                "{name}: veil reset a stream the client had stopped"
+            );
         }
         assert!(!p.client.is_closed(), "{:?}", p.client.peer_error());
+    }
+
+    /// トレーラを送れず（`send_additional_headers` の誤り）、代わりの空の DATA + FIN も断られたら、送信側をリセットして
+    /// 終える（`H3_INTERNAL_ERROR`）。以前は何も送らずに `resp_fin_sent` を立て、クライアントは FIN もリセットも受けずに
+    /// 自分の期限まで待った（B-617 の送る所のうち、トレーラだけが残っていた）。両方が断られるのは見出しの前のトレーラ
+    /// （h3 の層が `FrameUnexpected` で断る）
+    #[cfg(any(feature = "grpc", feature = "handler"))]
+    #[test]
+    fn b617_trailers_fallback_failure_resets_the_stream() {
+        use crate::http3_stream::RespMsg;
+        let mut p = BlockedPair::new(10 << 20);
+        let sid = p.request();
+        let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
+        let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+        let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
+        let trailers = vec![(Bytes::from_static(b"grpc-status"), Bytes::from_static(b"0"))];
+        assert!(resp_tx.try_send(RespMsg::Trailers(trailers)).is_ok());
+        assert!(b617_drive(&mut p, sid, &mut ps));
+        assert!(ps.resp_fin_sent);
+        p.pump();
+        let mut reset = None;
+        loop {
+            match p.ch3.poll(&mut p.client) {
+                Ok((id, h3::Event::Reset(e))) if id == sid => reset = Some(e),
+                Ok(_) => {}
+                Err(h3::Error::Done) => break,
+                Err(e) => panic!("client poll: {e:?}"),
+            }
+        }
+        assert_eq!(
+            reset,
+            Some(H3_INTERNAL_ERROR),
+            "the stream was left without a FIN or a reset"
+        );
+        assert!(!p.client.is_closed(), "{:?}", p.client.peer_error());
+    }
+
+    // --------------------
+    // B-648・B-649・B-650: 要求の側のリセット・接続の送信の枠を待つ応答の送り直し
+    // --------------------
+
+    /// B-648・B-650 の試験の舞台: [`BlockedPair`] のサーバ側を `Http3Handler` に入れたもの（`process_h3_events`・
+    /// `drive_proxy_streams` を通す）。クライアント（quiche）と h3 はそのまま使う
+    struct HandlerPair {
+        client: quiche::Connection,
+        ch3: h3::Connection,
+        h: Http3Handler,
+        c: SocketAddr,
+        s: SocketAddr,
+    }
+
+    impl HandlerPair {
+        fn new(p: BlockedPair) -> Self {
+            let BlockedPair {
+                client,
+                server,
+                ch3,
+                sh3,
+                c,
+                s,
+            } = p;
+            let key: crate::http3_stream::ConnKey =
+                Rc::new(ConnectionId::from_ref(&[7u8; 16]).into_owned());
+            let notify = crate::http3_stream::ConnWaker::new(
+                key.clone(),
+                Default::default(),
+                crate::http3_stream::H3Notify::new(),
+            );
+            let mut h = Http3Handler::new(
+                server,
+                c,
+                notify,
+                crate::http3_stream::backend_task_spawner(),
+                key,
+            );
+            h.h3_conn = Some(sh3);
+            Self {
+                client,
+                ch3,
+                h,
+                c,
+                s,
+            }
+        }
+
+        fn pump(&mut self) {
+            b617_pump(&mut self.client, &mut self.h.conn, self.c, self.s);
+        }
+
+        /// メインループの 1 周（受けたイベントを処理し、ストリームを駆動する）
+        fn turn(&mut self) {
+            self.h.process_h3_events().unwrap();
+            self.h.drive_proxy_streams();
+        }
+
+        /// 本文を待たずに中継する要求として `sid` を表に入れる（`classify` の代わり。上流のタスクは無く、試験が
+        /// チャネルの両端を持つ）
+        fn stream(
+            &mut self,
+            sid: u64,
+        ) -> (
+            crate::http3_stream::Receiver<Bytes>,
+            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+        ) {
+            let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(16);
+            let (resp_tx, resp_rx) =
+                crate::http3_stream::channel::<crate::http3_stream::RespMsg>(16);
+            self.h
+                .proxy_streams
+                .insert(sid, ProxyStream::new(resp_rx, req_tx, true, 0));
+            (req_rx, resp_tx)
+        }
+
+        /// `id` の本文をクライアントが読めるだけ読み（クレジットを戻す）、読んだバイト数
+        fn read_body(&mut self, id: u64) -> usize {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut n = 0;
+            loop {
+                while let Ok(k) = self.ch3.recv_body(&mut self.client, id, &mut buf) {
+                    n += k;
+                }
+                self.pump();
+                // 読んだ分で届いた続きのイベントを流す（本文はまた `recv_body` で読む）
+                let mut more = false;
+                while let Ok((e_id, _)) = self.ch3.poll(&mut self.client) {
+                    more |= e_id == id;
+                }
+                if !more {
+                    return n;
+                }
+            }
+        }
+
+        /// クライアントが受けたもの（見出しの数・本文・終わり・リセットの値）をストリームごとに足す。`skip` の本文は
+        /// 読まない（読むと接続の送信の枠が戻る）
+        fn client_receive(&mut self, got: &mut HashMap<u64, B650Received>, skip: Option<u64>) {
+            self.pump();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match self.ch3.poll(&mut self.client) {
+                    Ok((id, h3::Event::Headers { .. })) => got.entry(id).or_default().0 += 1,
+                    Ok((id, h3::Event::Data)) if Some(id) == skip => {}
+                    Ok((id, h3::Event::Data)) => {
+                        while let Ok(n) = self.ch3.recv_body(&mut self.client, id, &mut buf) {
+                            got.entry(id).or_default().1.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                    Ok((id, h3::Event::Finished)) => got.entry(id).or_default().2 = true,
+                    Ok((id, h3::Event::Reset(e))) => got.entry(id).or_default().3 = Some(e),
+                    Ok(_) => {}
+                    Err(h3::Error::Done) => break,
+                    Err(e) => panic!("client poll: {e:?}"),
+                }
+                self.pump();
+            }
+        }
+    }
+
+    /// クライアントがストリームごとに受けたもの: (見出しの数, 本文, 終わり, リセットの値)
+    type B650Received = (usize, Vec<u8>, bool, Option<u64>);
+
+    /// B-648: クライアントのリセットが DATA フレームの途中（フレームの見出しが告げた長さの前）で届くと、quiche は Reset の
+    /// イベントでなく Data と Finished を返す。本文がまだ開いている要求の Finished はリセットを確かめ、本文の送り手を
+    /// `finish` せずに捨てる（上流へは途中で切れた本文。B-277・B-616）。溜める経路の要求は溜めた本文で処理しない。
+    /// 以前は Finished のまま本文の終わりとして扱い、本文を待たずに中継する要求は送り手を `finish`（上流へ本文の終わり
+    /// を送る。本文が 0 バイトなら本文の無い完全な要求）、溜める経路は途中までの本文で要求を処理した
+    #[test]
+    fn b648_reset_inside_a_data_frame_is_not_a_finished_request() {
+        for (streamed, payload) in [
+            (true, &b""[..]),
+            (true, &b"abcd"[..]),
+            (false, &b""[..]),
+            (false, &b"abcd"[..]),
+        ] {
+            let ctx = format!("streamed = {streamed}, {} body bytes", payload.len());
+            let mut p = BlockedPair::new(10 << 20);
+            // 本文を送る POST（`content-length` 無し）。要求の側は開いたまま
+            let sid = p.request_with(b"POST", false);
+            let mut hp = HandlerPair::new(p);
+            let mut channels = None;
+            if streamed {
+                channels = Some(hp.stream(sid));
+            } else {
+                hp.h.buffered_reqs.insert(
+                    sid,
+                    BufferedReq {
+                        headers: Vec::new(),
+                        end: false,
+                        declared: None,
+                        recv_watch: None,
+                        send_timeout: None,
+                        #[cfg(feature = "wasm")]
+                        trailers: Vec::new(),
+                        routed: None,
+                    },
+                );
+            }
+            // DATA フレームの見出し（10 バイトを告げる）と、その一部だけ
+            let mut frame = vec![0x00, 0x0a];
+            frame.extend_from_slice(payload);
+            hp.client.stream_send(sid, &frame, false).unwrap();
+            hp.pump();
+            hp.turn();
+            hp.turn();
+            // クライアントが要求を取りやめる（RESET_STREAM だけ。応答は読み続ける）
+            hp.client
+                .stream_shutdown(sid, quiche::Shutdown::Write, H3_REQUEST_CANCELLED)
+                .unwrap();
+            hp.pump();
+            hp.turn();
+            hp.turn();
+            if let Some((req_rx, _resp_tx)) = channels {
+                let mut got = Vec::new();
+                while let crate::http3_stream::TryRecv::Item(b) = req_rx.try_recv() {
+                    got.extend_from_slice(&b);
+                }
+                assert_eq!(got, payload, "{ctx}");
+                assert!(
+                    req_rx.is_cut_off(),
+                    "{ctx}: the request body was finished (the upstream gets a complete request)"
+                );
+            } else {
+                assert!(
+                    hp.h.new_buffered.is_empty(),
+                    "{ctx}: the cut request was handled as a complete buffered request"
+                );
+            }
+            assert!(
+                !hp.h.proxy_streams.contains_key(&sid) && !hp.h.buffered_reqs.contains_key(&sid),
+                "{ctx}: the reset request is still tracked"
+            );
+            // B-650: 応答の側も H3_REQUEST_INCOMPLETE で閉じた
+            let mut got = HashMap::new();
+            hp.client_receive(&mut got, None);
+            assert_eq!(
+                got.get(&sid).and_then(|r| r.3),
+                Some(H3_REQUEST_INCOMPLETE),
+                "{ctx}: {:?}",
+                got.get(&sid)
+            );
+            assert!(
+                !hp.client.is_closed(),
+                "{ctx}: {:?}",
+                hp.client.peer_error()
+            );
+            hp.h.new_buffered.clear();
+        }
+    }
+
+    /// B-650: クライアントが要求の側だけをリセットしたら（RESET_STREAM。STOP_SENDING は送らない）、応答の側も
+    /// H3_REQUEST_INCOMPLETE でリセットし（RFC 9114 §4.1）、ACK の後に quiche がストリームを片付け、以後そのストリームへは
+    /// 何も送らない。応答の見出しが送り直しを待っていても、本文の途中でも同じ。クライアントが STOP_SENDING も送った
+    /// ときは quiche が相手の値でリセットしているので重ねない。以前は表から外すだけで、送信側が開いたまま残った
+    /// （片付かず、クライアントのストリームの枠が接続の終わりまで戻らない）
+    #[test]
+    fn b650_request_reset_closes_the_response_side() {
+        use crate::http3_stream::RespMsg;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Case {
+            ParkedHead,
+            MidBody,
+            AlsoStopSending,
+        }
+        for case in [Case::ParkedHead, Case::MidBody, Case::AlsoStopSending] {
+            let ctx = format!("{case:?}");
+            let mut p = if case == Case::ParkedHead {
+                BlockedPair::new(16 * 1024)
+            } else {
+                BlockedPair::new(10 << 20)
+            };
+            let a = if case == Case::ParkedHead {
+                Some(b617_use_up_credit(&mut p).0)
+            } else {
+                None
+            };
+            let sid = p.request_with(b"POST", false);
+            let mut hp = HandlerPair::new(p);
+            let (_req_rx, resp_tx) = hp.stream(sid);
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: true,
+            };
+            assert!(resp_tx.try_send(head).is_ok());
+            if case != Case::ParkedHead {
+                let body = RespMsg::Body(Bytes::from_static(b"partial"));
+                assert!(resp_tx.try_send(body).is_ok());
+            }
+            hp.turn();
+            let parked = hp.h.proxy_streams[&sid].head_pending.is_some();
+            assert_eq!(parked, case == Case::ParkedHead, "{ctx}");
+            let mut got = HashMap::new();
+            hp.client_receive(&mut got, a);
+            let resets_before = hp.h.conn.stats().reset_stream_count_local;
+            let client_resets_before = hp.client.stats().reset_stream_count_remote;
+            if case == Case::AlsoStopSending {
+                hp.client
+                    .stream_shutdown(sid, quiche::Shutdown::Read, H3_REQUEST_CANCELLED)
+                    .unwrap();
+            }
+            hp.client
+                .stream_shutdown(sid, quiche::Shutdown::Write, H3_REQUEST_CANCELLED)
+                .unwrap();
+            hp.pump();
+            hp.turn();
+            assert!(!hp.h.proxy_streams.contains_key(&sid), "{ctx}");
+            hp.client_receive(&mut got, None);
+            let r = got.get(&sid).cloned().unwrap_or_default();
+            // 応答の側のリセット（RESET_STREAM）がクライアントへ 1 つだけ届いた
+            assert_eq!(
+                hp.client.stats().reset_stream_count_remote,
+                client_resets_before + 1,
+                "{ctx}: the response side was not reset: {r:?}"
+            );
+            if case == Case::AlsoStopSending {
+                // 読む側を閉じたクライアントには Reset のイベントが出ない。値は quiche が STOP_SENDING の値で
+                // 送ったもの（b617_send_errors_end_the_stream_at_every_send_site）で、veil の値を重ねていない
+                assert_ne!(r.3, Some(H3_REQUEST_INCOMPLETE), "{ctx}: {r:?}");
+                assert_eq!(hp.h.conn.stats().stopped_stream_count_remote, 1, "{ctx}");
+            } else {
+                assert_eq!(
+                    r.3,
+                    Some(H3_REQUEST_INCOMPLETE),
+                    "{ctx}: the response side was not reset: {r:?}"
+                );
+            }
+            // veil が足したリセットは 1 つ（STOP_SENDING のときは quiche の 1 つだけ）
+            assert_eq!(
+                hp.h.conn.stats().reset_stream_count_local,
+                resets_before + 1,
+                "{ctx}"
+            );
+            // ACK の後、ストリームは片付いている
+            hp.pump();
+            assert!(
+                matches!(
+                    hp.h.conn.stream_capacity(sid),
+                    Err(quiche::Error::InvalidStreamState(_))
+                ),
+                "{ctx}: the stream was not collected: {:?}",
+                hp.h.conn.stream_capacity(sid)
+            );
+            // 以後は何も送らない（送り直しを待っていた見出しも、チャネルに残る本文も）
+            let heads = r.0;
+            let body_len = r.1.len();
+            if let Some(a) = a {
+                // A を読んでクレジットを戻す（MAX_DATA）
+                assert!(hp.read_body(a) > 0, "{ctx}");
+            }
+            // タスクの側はまだ本文を送ろうとする（受信端はストリームと一緒に捨てた）
+            let _ = resp_tx.try_send(RespMsg::Body(Bytes::from_static(b"more")));
+            drop(resp_tx);
+            hp.turn();
+            hp.turn();
+            hp.client_receive(&mut got, None);
+            let r = &got[&sid];
+            assert_eq!(
+                (r.0, r.1.len()),
+                (heads, body_len),
+                "{ctx}: sent after the reset"
+            );
+            assert!(
+                !hp.client.is_closed(),
+                "{ctx}: {:?}",
+                hp.client.peer_error()
+            );
+        }
+    }
+
+    /// サーバの送れるパケットを全部クライアントへ渡し、クライアントの応え（ACK）をサーバへ返す。サーバが送ったパケットの数。
+    /// `drop_data_blocked` が真なら、DATA_BLOCKED を載せた次のパケットを 1 つだけ渡さず（失ったことにする）、偽に戻す
+    fn b649_exchange(p: &mut BlockedPair, drop_data_blocked: &mut bool) -> usize {
+        b649_flush(&mut p.server, &mut p.client, p.c, p.s, drop_data_blocked)
+    }
+
+    /// [`b649_exchange`] の中身（[`HandlerPair`] からも使う）
+    fn b649_flush(
+        server: &mut H3Conn,
+        client: &mut quiche::Connection,
+        c: SocketAddr,
+        s: SocketAddr,
+        drop_data_blocked: &mut bool,
+    ) -> usize {
+        let mut buf = [0u8; 1500];
+        let mut sent = 0;
+        loop {
+            let before = server.stats().data_blocked_sent_count;
+            let Ok((n, _)) = server.send(&mut buf) else {
+                break;
+            };
+            sent += 1;
+            if *drop_data_blocked && server.stats().data_blocked_sent_count > before {
+                *drop_data_blocked = false;
+                continue;
+            }
+            let _ = client.recv(&mut buf[..n], quiche::RecvInfo { from: s, to: c });
+        }
+        while let Ok((n, _)) = client.send(&mut buf) {
+            let _ = server.recv(&mut buf[..n], quiche::RecvInfo { from: c, to: s });
+        }
+        sent
+    }
+
+    /// B-649: 接続の送信の枠（クライアントの MAX_DATA）を待つ応答（送り直しを待つ見出し・本文、メインループの直接の応答の
+    /// 送り直し）は、送り直すたびにパケットを出さない（DATA_BLOCKED は同じ上限で 1 回）。以前は送り直すたびに quiche が
+    /// DATA_BLOCKED を積み直し、送ったパケットで接続がダーティに戻り、メインループが眠らずにクライアントの ACK ごとに
+    /// パケットを出し続けた。枠が戻れば応答は終わる
+    #[test]
+    fn b649_parked_response_does_not_send_a_packet_per_retry() {
+        use crate::http3_stream::RespMsg;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Case {
+            Head,
+            Body,
+            Partial,
+        }
+        for case in [Case::Head, Case::Body, Case::Partial] {
+            let ctx = format!("{case:?}");
+            let mut p = BlockedPair::new(16 * 1024);
+            let b = p.request();
+            let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
+            let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+            let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
+            let head = || RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: true,
+            };
+            if case == Case::Body {
+                // 見出しは枠のあるうちに送る
+                assert!(resp_tx.try_send(head()).is_ok());
+                assert!(b617_drive(&mut p, b, &mut ps), "{ctx}");
+            }
+            let (a, off) = b617_use_up_credit(&mut p);
+            let mut pr = PartialResponse {
+                head: Some(vec![h3::Header::new(b":status", b"200")]),
+                body: b"partial".to_vec(),
+                written: 0,
+                send_watch: crate::l7::SendStallWatch::new(),
+            };
+            match case {
+                Case::Head => assert!(resp_tx.try_send(head()).is_ok()),
+                Case::Body => {
+                    let body = RespMsg::Body(Bytes::from_static(b"body"));
+                    assert!(resp_tx.try_send(body).is_ok());
+                }
+                Case::Partial => {}
+            }
+            for cycle in 0..8 {
+                let progressed = match case {
+                    Case::Partial => {
+                        Http3Handler::try_flush_partial(&mut p.sh3, &mut p.server, b, &mut pr)
+                    }
+                    _ => b617_drive(&mut p, b, &mut ps),
+                };
+                assert!(!progressed, "{ctx}, cycle {cycle}: sent while blocked");
+                let sent = b649_exchange(&mut p, &mut false);
+                assert_eq!(
+                    sent,
+                    0,
+                    "{ctx}, cycle {cycle}: the parked response made the server send {sent} packet(s) \
+                     (DATA_BLOCKED sent {} times)",
+                    p.server.stats().data_blocked_sent_count
+                );
+            }
+            // 枠を使い切ったストリーム A の送信と B の送り直しで、この上限の DATA_BLOCKED は 1 回だけ
+            assert_eq!(p.server.stats().data_blocked_sent_count, 1, "{ctx}");
+            // クライアントが A を読むと枠が戻り（MAX_DATA）、応答が終わる
+            let mut got: HashMap<u64, B617Received> = HashMap::new();
+            b617_client_receive(&mut p, &mut got);
+            assert_eq!(got.get(&a).map(|r| r.2.len()), Some(off), "{ctx}");
+            match case {
+                Case::Partial => assert!(
+                    Http3Handler::try_flush_partial(&mut p.sh3, &mut p.server, b, &mut pr),
+                    "{ctx}"
+                ),
+                _ => {
+                    drop(resp_tx);
+                    assert!(b617_drive(&mut p, b, &mut ps), "{ctx}");
+                    while !ps.resp_fin_sent {
+                        assert!(b617_drive(&mut p, b, &mut ps), "{ctx}: stalled");
+                    }
+                }
+            }
+            b617_client_receive(&mut p, &mut got);
+            let r = &got[&b];
+            let want: &[u8] = match case {
+                Case::Head => b"",
+                Case::Body => b"body",
+                Case::Partial => b"partial",
+            };
+            assert_eq!((r.0.len(), r.2.as_slice(), r.3), (1, want, true), "{ctx}");
+            assert!(!p.client.is_closed(), "{ctx}: {:?}", p.client.peer_error());
+        }
+    }
+
+    /// B-649: DATA_BLOCKED は上限ごとに 1 回。クライアントが上限を上げてそれも使い切れば新しい上限で 1 回送り、失った
+    /// DATA_BLOCKED は上限が変わっていなければ quiche の損失の処理が送り直す（送り直しのたびに積み直さない代わり）
+    #[test]
+    fn b649_data_blocked_once_per_limit_and_again_after_loss() {
+        let mut p = BlockedPair::new(16 * 1024);
+        let a = p.request();
+        assert!(matches!(
+            send_h3_head_fin(&mut p.sh3, &mut p.server, a, 200, &[], false, true),
+            HeadSend::Sent
+        ));
+        let big = Bytes::from(vec![b'a'; 256 * 1024]);
+        let mut off = 0usize;
+        let mut got: HashMap<u64, B617Received> = HashMap::new();
+        // 枠を使い切るまで送る。`drop` が真なら、DATA_BLOCKED を載せたパケットを 1 つ失う
+        let fill = |p: &mut BlockedPair, off: &mut usize, drop: &mut bool| {
+            let mut stuck = 0;
+            while stuck < 4 {
+                match send_h3_body(&mut p.sh3, &mut p.server, a, &big, *off, false) {
+                    BodySend::Partial(n) => {
+                        *off = n;
+                        stuck = 0;
+                    }
+                    BodySend::Blocked => stuck += 1,
+                    BodySend::Done => panic!("the connection credit was not used up"),
+                    BodySend::Error => panic!("send_h3_body error"),
+                }
+                b649_exchange(p, drop);
+            }
+        };
+        let blocked = |p: &BlockedPair| p.server.stats().data_blocked_sent_count;
+        fill(&mut p, &mut off, &mut false);
+        assert_eq!(blocked(&p), 1, "first limit");
+        // 上限を上げてもらい（A を読む）、また使い切る
+        b617_client_receive(&mut p, &mut got);
+        fill(&mut p, &mut off, &mut false);
+        assert_eq!(blocked(&p), 2, "a raised limit that was used up again");
+        // もう一度上げてもらい、使い切ったときの DATA_BLOCKED（3 つ目）を失う
+        b617_client_receive(&mut p, &mut got);
+        let mut drop = true;
+        fill(&mut p, &mut off, &mut drop);
+        assert!(!drop, "no DATA_BLOCKED was sent for the third limit");
+        // 後のパケットが ACK されると（パケットの数の閾値。足りなければ PING を足す）、失ったと判断して同じ上限の DATA_BLOCKED を
+        // 1 回だけ送り直す（上限はまだ相手の上限）
+        for _ in 0..6 {
+            p.server.send_ack_eliciting().unwrap();
+            b649_exchange(&mut p, &mut false);
+        }
+        b649_exchange(&mut p, &mut false);
+        assert_eq!(
+            blocked(&p),
+            4,
+            "the lost DATA_BLOCKED was not sent again exactly once"
+        );
+        // 送り直した後は、また送り直しのたびには出さない
+        for cycle in 0..4 {
+            assert!(matches!(
+                send_h3_body(&mut p.sh3, &mut p.server, a, &big, off, false),
+                BodySend::Blocked
+            ));
+            assert_eq!(b649_exchange(&mut p, &mut false), 0, "cycle {cycle}");
+        }
+        assert_eq!(blocked(&p), 4);
+        assert!(!p.client.is_closed(), "{:?}", p.client.peer_error());
+    }
+
+    /// B-649: 接続の枠を待つ応答が残る間、送れない状態の見回り（1 秒ごと）ごとに DATA_BLOCKED を 1 つだけ送る
+    /// （RFC 9000 §4.1 の「ACK を求めるパケットが飛んでいない間は時々送る」。見回りの間にメインループが何度送り直しても
+    /// 増えない。パケットも見回りごとに 1 つで、ほかはクライアントが ACK に足す PING への ACK だけ）。ACK だけを返して枠を返さないクライアントでも、接続はアイドルの期限（30 秒）で閉じず、送れない状態の
+    /// 期限（30 秒）がストリームを打ち切る。打ち切った後は、送れない応答の無い接続へ何も送らない。時刻は quiche の
+    /// `set_time_hint` で 1 秒ずつ進め、期限の来た quiche のタイマーはメインループと同じく `on_timeout` する。
+    /// 積み直しが無いと（同じ上限で 1 回だけ）、最初の見回りで DATA_BLOCKED が 0 になり、30 秒目に接続ごと閉じる
+    #[test]
+    fn b649_silent_blocked_client_gets_one_data_blocked_per_sweep() {
+        use crate::http3_stream::RespMsg;
+        let mut p = BlockedPair::with_idle_timeout(16 * 1024, 30_000);
+        let (a, _) = b617_use_up_credit(&mut p);
+        let b = p.request();
+        let mut hp = HandlerPair::new(p);
+        let (_req_rx, resp_tx) = hp.stream(b);
+        let head = RespMsg::Head {
+            status: 200,
+            headers: Vec::new(),
+            own_server: true,
+        };
+        assert!(resp_tx.try_send(head).is_ok());
+        hp.turn();
+        assert!(hp.h.proxy_streams[&b].head_pending.is_some());
+        let flush = |hp: &mut HandlerPair| {
+            b649_flush(&mut hp.h.conn, &mut hp.client, hp.c, hp.s, &mut false)
+        };
+        flush(&mut hp);
+        let blocked = |hp: &HandlerPair| hp.h.conn.stats().data_blocked_sent_count;
+        assert_eq!(blocked(&hp), 1, "the first DATA_BLOCKED");
+        let secs = crate::pool::WRITE_TIMEOUT.as_secs();
+        let t0 = Instant::now();
+        let mut reset_at = None;
+        let mut extra_packets = 0;
+        for tick in 1..=secs + 5 {
+            let now = t0 + Duration::from_secs(tick);
+            hp.h.conn.set_time_hint(Some(now));
+            hp.client.set_time_hint(Some(now));
+            if hp.h.conn.timeout_instant().is_some_and(|t| t <= now) {
+                hp.h.conn.on_timeout();
+            }
+            if hp.client.timeout_instant().is_some_and(|t| t <= now) {
+                hp.client.on_timeout();
+            }
+            assert!(
+                !hp.h.conn.is_closed() && !hp.client.is_closed(),
+                "tick {tick}: the connection closed (idle timeout) before the stall deadline"
+            );
+            let before = blocked(&hp);
+            let woke = hp.h.check_stalled_bodies(now);
+            let mut packets = 0;
+            for _ in 0..3 {
+                hp.turn();
+                packets += flush(&mut hp);
+            }
+            let sent = blocked(&hp) - before;
+            if hp.h.proxy_streams.contains_key(&b) {
+                assert!(woke, "tick {tick}: nothing queued for the blocked response");
+                // DATA_BLOCKED のパケット 1 つ。2 つ目があれば、クライアントの PING への ACK（quiche は ACK だけのパケットを
+                // 24 個送るごとに PING を足す。RFC 9000 §13.2.4）
+                assert_eq!(sent, 1, "tick {tick}: DATA_BLOCKED for one sweep");
+                assert!(
+                    packets == 1 || packets == 2,
+                    "tick {tick}: {packets} packets for one sweep"
+                );
+                extra_packets += packets - 1;
+            } else if reset_at.is_none() {
+                // 送れない状態の期限: この見回りで打ち切った（RESET_STREAM。DATA_BLOCKED は積まない）
+                assert!(woke && packets > 0, "tick {tick}");
+                assert_eq!(sent, 0, "tick {tick}");
+                reset_at = Some(tick);
+            } else {
+                assert!(!woke, "tick {tick}");
+                assert_eq!(
+                    (sent, packets),
+                    (0, 0),
+                    "tick {tick}: sent with no blocked response"
+                );
+            }
+        }
+        assert!(
+            reset_at.is_some_and(|t| t > secs && t <= secs + 2),
+            "the stall deadline did not reset the stream: {reset_at:?}"
+        );
+        assert!(extra_packets <= 2, "{extra_packets} ACKs of client PINGs");
+        // 送った DATA_BLOCKED は全部クライアントに届いた（最初の 1 つと、打ち切るまでの見回りごとの 1 つ）
+        assert_eq!(hp.client.stats().data_blocked_recv_count, reset_at.unwrap());
+        let mut got = HashMap::new();
+        hp.client_receive(&mut got, Some(a));
+        assert_eq!(
+            got.get(&b).and_then(|r| r.3),
+            Some(H3_REQUEST_CANCELLED),
+            "{:?}",
+            got.get(&b)
+        );
+        assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
     }
 
     /// B-619: 本文を待たずに中継する要求の記録の材料は、記録が読む 4 つ（`:method`・`:path`・`:authority`・User-Agent）

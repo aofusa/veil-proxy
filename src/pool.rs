@@ -408,6 +408,14 @@ pub(crate) fn pooled_conn_reusable(
     if idle < POOL_LIVENESS_CHECK_MIN_IDLE {
         return true;
     }
+    idle_conn_alive(fd, reject_unread_data)
+}
+
+/// プールの外で使わずに持っていた接続が、まだ次の要求に使えるか（`MSG_PEEK` 1 回。時間で省かない。判定は
+/// [`pooled_conn_reusable`] と同じ）。B-616: 本文の最初の断片を待つ間（最大で本文の受信の期限）持っていた上流の接続を
+/// プールへ返す前に確かめる。返したばかりの接続は取り出すときの確認（アイドル 1ms 以上だけ）を省かれるので、待つ間に
+/// 上流が閉じた接続をそのまま返すと、次の要求がそれを確かめずに使い、要求を書いた先で EOF を読んで 502 になり得た
+pub(crate) fn idle_conn_alive(fd: crate::runtime::handle::RawFd, reject_unread_data: bool) -> bool {
     match peek_pooled_peer(fd) {
         PooledPeerState::Idle => true,
         PooledPeerState::HasData => !reject_unread_data,

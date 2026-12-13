@@ -376,6 +376,12 @@ pub(super) fn drive_request_pump(
     // （EOF 未伝播 → バックエンドタスクが待機 → レスポンス無し → QUIC アイドルタイムアウト）。
     // トランスポート層の `stream_finished`（fin 受信済みかつ全データ消費済み）を直接確認して
     // EOF を伝播する。
+    //
+    // 前提（B-648）: `stream_finished` はクライアントがリセットしたストリームでも真になる（quiche の `RecvBuf::reset`
+    // が終わりの位置を置く）ので、ここがリセットを先に見ると、切れた本文を上流で完結させてしまう。今は起きない: 唯一の
+    // 呼び出し元（`upstream.rs` のメインループ）は同じ周回で `process_h3_events`（リセットをストリームの削除にする）を
+    // `drive_proxy_streams` より先に呼び、その間にパケットを受けない。パケットを受けた後、h3 のイベントを処理する前に
+    // この pump を呼ばないこと。
     if !ps.req_eof_seen && conn.stream_finished(stream_id) {
         ps.req_eof_seen = true;
         did_work = true; // 新規に EOF を検出 = 進捗（response flush 側が最終処理できるように）。
@@ -426,7 +432,8 @@ pub(super) fn abandon_request_body(conn: &mut H3Conn, stream_id: u64, ps: &mut P
 ///
 /// 応答（上流の応答も、メインループが代わりに返す決まった応答も）は、quiche が StreamBlocked で断ったら送り直しの状態
 /// （`head_pending`・`body_pending`）に載せて 1・2 段が送り直し、それ以外の誤りは送信側をリセットして終える。FIN も
-/// リセットも送らずに `resp_fin_sent` を立てない（B-617）
+/// リセットも送らずに `resp_fin_sent` を立てない（B-617）。送り直しを待つ応答に期限は無い: 送れないままの期限（B-487）は
+/// 接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待ち続ける（駆動の順は表の順。F-360）
 pub(super) fn drive_response_flush(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
@@ -676,17 +683,37 @@ fn end_stream_on_send_error(conn: &mut H3Conn, stream_id: u64, ps: &mut ProxyStr
     true
 }
 
-/// 送れない誤りで終えるストリームの送信側をリセットする。相手の STOP_SENDING で止まったストリーム（この誤りの普通の
-/// 原因）は、quiche が受けたときに相手の誤りの値で RESET_STREAM を積んでいるので上書きしない（RFC 9000 §3.5 は値を
-/// 写すことを勧める）。片付け済みのストリームは `stream_shutdown` が何もしない（B-617）
+/// 送れない誤りで終えるストリームの送信側をリセットする（H3_INTERNAL_ERROR。[`reset_send_side`]。B-617）
 fn reset_after_send_error(conn: &mut H3Conn, stream_id: u64) {
+    reset_send_side(conn, stream_id, H3_INTERNAL_ERROR);
+}
+
+/// ストリームの送信側を `code` でリセットする。相手の STOP_SENDING で止まったストリーム（送れない誤りの普通の原因）は、
+/// quiche が受けたときに相手の誤りの値で RESET_STREAM を積んでいるので上書きしない（RFC 9000 §3.5 は値を写すことを
+/// 勧める）。片付け済み・リセット済みのストリームは `stream_shutdown` が何もしない（B-617・B-650）
+pub(super) fn reset_send_side(conn: &mut H3Conn, stream_id: u64, code: u64) {
     if matches!(
         conn.stream_capacity(stream_id),
         Err(quiche::Error::StreamStopped(_))
     ) {
         return;
     }
-    let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, H3_INTERNAL_ERROR);
+    let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, code);
+}
+
+/// quiche が応答の送信を断った誤り（StreamBlocked・Done 以外）を記録する。相手の STOP_SENDING で止まったストリーム
+/// （`StreamStopped`）は相手が要求ごとに起こせるので `debug!`、それ以外は間引いた `warn!`（`log_throttled!`。全部の送る所で
+/// 1 つの間引きを共有する。B-642。以前はどちらも要求ごとに `warn!` だった）
+#[cold]
+pub(super) fn log_h3_send_error(what: &str, stream_id: u64, e: &h3::Error) {
+    if matches!(
+        e,
+        h3::Error::TransportError(quiche::Error::StreamStopped(_))
+    ) {
+        debug!("[HTTP/3] {} on stream {}: {}", what, stream_id, e);
+    } else {
+        crate::logging::log_throttled!(warn, "[HTTP/3] {} on stream {}: {}", what, stream_id, e);
+    }
 }
 
 /// StreamBlocked で送れなかった応答の見出し（`drive_response_flush` の 1 段が送り直す）。最初に送ろうとしたときの
@@ -753,7 +780,7 @@ pub(super) fn send_h3_head_fin(
         Ok(()) => HeadSend::Sent,
         Err(h3::Error::StreamBlocked) => HeadSend::Blocked,
         Err(e) => {
-            warn!("[HTTP/3] streaming send_response error: {}", e);
+            log_h3_send_error("streaming send_response error", stream_id, &e);
             HeadSend::Error
         }
     }
@@ -761,7 +788,8 @@ pub(super) fn send_h3_head_fin(
 
 /// trailers を `send_additional_headers(is_trailer_section=true, fin=true)` で送る（B-41/B-97）。
 ///
-/// `Error` のときは空ボディ + fin でストリームを閉じ、クライアントのハングを防ぐ。
+/// `Error` のときは空ボディ + fin でストリームを閉じ、クライアントのハングを防ぐ。それも断られたら送信側をリセットする
+/// （呼び出し側は `Error` で `resp_fin_sent` を立てる。FIN もリセットも送らずに立てない。B-617）
 #[cfg(any(feature = "grpc", feature = "handler"))]
 pub(super) fn send_h3_trailers(
     h3: &mut h3::Connection,
@@ -777,12 +805,10 @@ pub(super) fn send_h3_trailers(
         Ok(()) => HeadSend::Sent,
         Err(h3::Error::StreamBlocked) => HeadSend::Blocked,
         Err(e) => {
-            warn!(
-                "[HTTP/3] gRPC trailers send_additional_headers error: {}",
-                e
-            );
+            log_h3_send_error("gRPC trailers send_additional_headers error", stream_id, &e);
             if let Err(e2) = h3.send_body(conn, stream_id, &[], true) {
                 debug!("[HTTP/3] gRPC trailers fin fallback error: {:?}", e2);
+                reset_after_send_error(conn, stream_id);
             }
             HeadSend::Error
         }
@@ -815,7 +841,7 @@ pub(super) fn send_h3_body(
         }
         Err(h3::Error::Done) => BodySend::Blocked, // 送信バッファ/フロー制御で送れない。
         Err(e) => {
-            warn!("[HTTP/3] streaming send_body error: {}", e);
+            log_h3_send_error("streaming send_body error", stream_id, &e);
             BodySend::Error
         }
     }
@@ -847,10 +873,11 @@ pub(super) fn simple_h3_error_body(status: u16) -> (&'static [u8], &'static [u8]
 
 /// メインループが代わりに返す決まった応答（本文の上限の 413、タスクの失敗・応えずに終わったタスクの 502、上流の期限の
 /// 504）を送り直しの状態に載せる。見出しは `content-type`・`content-length`（`:status` と自分の `server` は
-/// `send_h3_head_fin` が足す）、本文は静的な文で fin 付き。`drive_response_flush` の 1・2 段が上流の応答と同じく送り、
-/// 送れないままの期限（B-487）が待つ時間の上限を決める（B-617。以前は撃ちっ放しで、StreamBlocked のとき応答も FIN も
-/// リセットも送らずにストリームを終え、本文を送り切れないときは FIN を送らなかった）。本文は確保しない（見出しの表の
-/// 2 項目だけ、断る経路でだけ確保する）
+/// `send_h3_head_fin` が足す）、本文は静的な文で fin 付き。`drive_response_flush` の 1・2 段が上流の応答と同じく送る
+/// （B-617。以前は撃ちっ放しで、StreamBlocked のとき応答も FIN もリセットも送らずにストリームを終え、本文を送り切れない
+/// ときは FIN を送らなかった）。載せた応答はほかの応答と同じく送れる枠を待つ: 送れないままの期限（B-487）が打ち切るのは
+/// 接続そのものが進まないときだけで、同じ接続の別のストリームが送り続けている間は、そのストリームの後ろで待つ（打ち切らない。
+/// ストリームを駆動する順は表の順。F-360）。本文は確保しない（見出しの表の 2 項目だけ、断る経路でだけ確保する）
 fn park_simple_h3_error(ps: &mut ProxyStream, status: u16) {
     let (body, len) = simple_h3_error_body(status);
     ps.head_pending = Some(HeadPending {

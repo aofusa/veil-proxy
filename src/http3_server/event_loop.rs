@@ -258,7 +258,8 @@ pub(super) fn expire_due_timers(
             conns.remove(&*key);
             continue;
         }
-        // B-274: 本文の受信が止まった要求を打ち切る（打ち切ったらストリームの終わりを送るためにダーティ化）
+        // B-274: 本文の受信が止まった要求を打ち切る（打ち切ったらストリームの終わりを送るためにダーティ化。B-649 の
+        // DATA_BLOCKED を積んだときも）
         let cancelled =
             handler.body_check_at.is_some_and(|t| t <= now) && handler.check_stalled_bodies(now);
         // 積んだ後に期限が延びていたら（`schedule_timer` は早くなるときだけ積み直す）、本当の期限で積み直す

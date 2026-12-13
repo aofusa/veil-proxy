@@ -2372,11 +2372,17 @@ fn b586_h2_midstream_413_is_logged_once() {
             veil.log()
         );
         let line = &lines_for()[0];
+        // 状態・大きさは値で見る（`"resp_body_size":24` を含むかでは 240 等も通る。B-643）。要求の本文は上限を超える前に
+        // 受けた 1 つ目の断片（上限の 6 割）
+        assert_access_log_sizes(
+            line,
+            413,
+            (B554_LIMIT * 6 / 10) as u64,
+            24,
+            &format!("tls = {tls}"),
+        );
         assert!(
-            line.contains("\"status\":413")
-                && line.contains("\"method\":\"POST\"")
-                && line.contains("\"user_agent\":\"b586-agent\"")
-                && line.contains("\"resp_body_size\":24"),
+            line.contains("\"method\":\"POST\"") && line.contains("\"user_agent\":\"b586-agent\""),
             "tls = {tls}: {line}"
         );
         let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
@@ -2992,9 +2998,34 @@ fn b617_spawn_upstream(body: Vec<u8>) -> u16 {
     port
 }
 
+/// B-617 の試験の上流: 受け付けた接続から要求の見出しを読んだら、応えずに閉じる（veil はタスクの 502 を返す）。閉じた
+/// ポートと違い、どの OS でもすぐに 502 になる（Windows の閉じたポートへの connect は SYN の再送を待って数秒かかる）
+#[cfg(feature = "http3")]
+fn b617_spawn_closing_upstream() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match std::io::Read::read(&mut s, &mut tmp) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 /// B-617・B-618: 接続のクレジット（クライアントの MAX_DATA）を大きな応答（ストリーム A）が使い切っている HTTP/3 の接続で、
 /// 同じ接続の別の要求への応答は、クライアントが A を読んでクレジットが空くまで待ってから届く。
-/// - B-617: 上流へつなげない要求（メインループが返す 502）は 502 を受け、アクセスログ・メトリクスに 1 回載る。以前は
+/// - B-617: 上流が応えずに閉じる要求（タスクの 502）は 502 を受け、アクセスログ・メトリクスに 1 回載る。以前は
 ///   StreamBlocked の 502 を撃ちっ放しにして送り終えた印を立て、クライアントは何も受けなかった（記録もしなかった）
 /// - B-618: `remove_response_headers = ["Server"]` のルートの応答の見出しは、送り直しでも veil の `server` を付けない
 ///   （以前の送り直しは付けた）
@@ -3008,7 +3039,7 @@ fn b617_blocked_responses_reach_the_client_after_credit_returns() {
     let ports = Ports::alloc();
     let big = b617_spawn_upstream(vec![b'x'; BIG]);
     let small = b617_spawn_upstream(b"ok".to_vec());
-    let down = free_port();
+    let down = b617_spawn_closing_upstream();
     // veil の `server` を付ける設定（付けない経路を見分ける）
     let listeners = listeners_toml(ports, &cert, &key).replace(
         "threads = 1\n",
@@ -3085,7 +3116,7 @@ remove_response_headers = ["Server"]
             std::time::Instant::now(),
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
-        // B（上流へつなげない）と C（`Server` を消すルート）
+        // B（上流が応えずに閉じる）と C（`Server` を消すルート）
         let mut tasks = Vec::new();
         for path in ["/down/b", "/hide/c"] {
             let mut send = send.clone();
@@ -3180,5 +3211,152 @@ remove_response_headers = ["Server"]
     std::thread::sleep(Duration::from_millis(300));
     for path in ["/big/a", "/down/b", "/hide/c"] {
         assert_eq!(access_log_lines(&access_log, path).len(), 1, "{path}");
+    }
+}
+
+/// veil の CPU 時間（ユーザー + システム、クロックの刻み。Linux だけ。ほかは 0）
+#[cfg(all(feature = "http3", unix))]
+fn b649_cpu_ticks(pid: i32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // comm の後ろ（`) ` の後）の 12・13 番目（utime・stime）
+        let rest = stat.rsplit_once(") ").map(|(_, r)| r).unwrap_or("");
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        n(11) + n(12)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+/// B-649: 接続の送信の枠（クライアントの MAX_DATA）を使い切った応答をクライアントが読まずに止めている間、veil はパケットを
+/// 出し続けない（DATA_BLOCKED は送り直しのたびでなく、送れない状態の見回り〈1 秒ごと〉に 1 つ。RFC 9000 §4.1）。以前は送り直しの
+/// たびに quiche が DATA_BLOCKED を積み、送ったことで接続がダーティに戻ってメインループが眠らずに回り、パケットを出し続けた。
+/// 本文を待たずに中継する応答・溜める経路の応答・静的配信（メインループの直接の応答）の 3 つで、止めている 2 秒の間にクライアントが
+/// 受けた datagram と DATA_BLOCKED・PING のフレームを数える（見回りの DATA_BLOCKED が 1〜3 と、その ACK が遅れたときの quiche の
+/// PTO の PING だけ）。veil の CPU 時間も出す（`--nocapture`。`third_party/quiche/README.veil.md` の 12 の計測）。読み始めれば
+/// 応答は最後まで届く
+#[cfg(all(feature = "http3", unix))]
+#[test]
+fn b649_h3_flow_blocked_response_does_not_spin() {
+    const BIG: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("big.bin"), vec![b'f'; BIG]).unwrap();
+    let ports = Ports::alloc();
+    let big = b617_spawn_upstream(vec![b'x'; BIG]);
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/p/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{big}/"
+
+[[route]]
+[route.conditions]
+path = "/buf/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{big}/"
+[route.buffering]
+mode = "full"
+
+[[route]]
+[route.conditions]
+path = "/f/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        www = tp(&www),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let pid = veil.pid();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = ports.tls;
+    let hold = Duration::from_secs(2);
+    // (経路, 止めている間に受けた datagram, そのうちの DATA_BLOCKED・PING のフレーム, veil の CPU の刻み, 読み始めてから受けた
+    // 本文の長さ)
+    type Held = (&'static str, u64, (u64, u64), u64, usize);
+    let r: Result<Vec<Held>, String> = rt.block_on(async move {
+        let mut out = Vec::new();
+        for path in ["/p/big.bin", "/buf/big.bin", "/f/big.bin"] {
+            // 経路ごとに新しい接続（接続の枠を使い切らせる）
+            let mut transport = quinn::TransportConfig::default();
+            transport.receive_window(quinn::VarInt::from_u32(64 * 1024));
+            transport.stream_receive_window(quinn::VarInt::from_u32(4 << 20));
+            let (endpoint, conn, mut send) = h3_connect_raw(port, transport).await?;
+            let mut s = send
+                .send_request(h3_request(port, "GET", path, &[]))
+                .await
+                .map_err(|e| e.to_string())?;
+            s.finish().await.map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(10), s.recv_response())
+                .await
+                .map_err(|_| format!("{path}: no response"))?
+                .map_err(|e| e.to_string())?;
+            if resp.status() != 200 {
+                return Err(format!("{path}: {}", resp.status()));
+            }
+            // veil が枠を使い切って止まるのを待ってから数える
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let st0 = conn.stats();
+            let cpu0 = b649_cpu_ticks(pid);
+            tokio::time::sleep(hold).await;
+            let st = conn.stats();
+            let held = st.udp_rx.datagrams - st0.udp_rx.datagrams;
+            let frames = (
+                st.frame_rx.data_blocked - st0.frame_rx.data_blocked,
+                st.frame_rx.ping - st0.frame_rx.ping,
+            );
+            let cpu = b649_cpu_ticks(pid) - cpu0;
+            // 読み始めれば最後まで届く
+            let mut got = 0usize;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), s.recv_data()).await {
+                    Err(_) => return Err(format!("{path}: stalled after {got} bytes")),
+                    Ok(Ok(Some(mut c))) => {
+                        let n = c.remaining();
+                        c.advance(n);
+                        got += n;
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => return Err(format!("{path}: {e} after {got} bytes")),
+                }
+            }
+            out.push((path, held, frames, cpu, got));
+            endpoint.close(0u32.into(), b"done");
+        }
+        Ok(out)
+    });
+    let held = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    println!(
+        "b649 (path, datagrams while held {hold:?}, (DATA_BLOCKED, PING) frames, veil cpu ticks, body): {held:?}"
+    );
+    for (path, datagrams, (data_blocked, ping), _cpu, got) in &held {
+        assert_eq!(*got, BIG, "{path}: {held:?}");
+        // 見回りの DATA_BLOCKED は 1 秒に 1 つ（2 秒で 2 つ。区切りの位置で 1〜3）
+        assert!(
+            (1..=3).contains(data_blocked),
+            "{path}: {data_blocked} DATA_BLOCKED in {hold:?} (one per 1 s sweep, RFC 9000 §4.1): {held:?}"
+        );
+        // それ以外に届いてよいのは、DATA_BLOCKED の ACK が遅れたときの quiche の PTO の PING（quinn は ACK を 25ms 遅らせる。
+        // DATA_BLOCKED 1 つにつき 1 つまで）だけ
+        assert!(
+            *ping <= *data_blocked && *datagrams <= data_blocked + ping,
+            "{path}: veil kept sending while the client held the connection credit ({datagrams} datagrams in {hold:?}): {held:?}"
+        );
     }
 }

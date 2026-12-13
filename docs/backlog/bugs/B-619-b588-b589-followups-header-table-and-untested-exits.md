@@ -28,6 +28,8 @@
 
 ## 修正
 
+（この節の行番号は f483b4a1〈第 1 回の修正を入れた木〉のもの。2026-12-12〜13 の見直しの変更で動いている）
+
 1. **記録の材料を絞る**: `StreamedLog::new`（`src/http3_server/streaming.rs:185`）が、`classify` から移した要求のヘッダの表を
    `Vec::retain` で `:method`・`:path`・`:authority`・`user-agent`（大文字小文字を区別しない）の 4 つにしてから持つ
    （`mod.rs:1905` が呼ぶ）。確保は無い（`retain` は詰めるだけで、外したヘッダの名前と値の `Vec` をここで解放する。B-588 の前と
@@ -52,7 +54,7 @@
    コンパイルしている）に `cargo test --lib --no-default-features --features full,api -- http3_server::request_task` を足す。
    この作業では aofish で (a) の形で 1 回回した（下の「確認」）。
 4. **大きさの確認を厳密にする**: アクセスログの JSON の数の項目を読む `access_log_u64`（`tests/standalone/parity.rs:76`）と、
-   ステータス・要求の本文・応答の本文の 3 つを数として比べる `assert_access_log_sizes`（`route_preview_tests.rs:3444`）を足し、
+   ステータス・要求の本文・応答の本文の 3 つを数として比べる `assert_access_log_sizes`（`route_preview_tests.rs:2789`。2026-12-12 に誤った行〈3444〉を直した）を足し、
    `b588_h3_streamed_requests_are_logged_once`・`b589_reset_after_head_is_logged_once` の `"resp_body_size":5` のような前方一致を
    置き換えた（新しい試験も同じ形）。
 

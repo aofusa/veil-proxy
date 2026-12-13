@@ -1431,6 +1431,19 @@ where
     /// The connection-level limit at which send blocking occurred.
     blocked_limit: Option<u64>,
 
+    /// veil: the connection-level limit the last DATA_BLOCKED frame was
+    /// written for. A send that does not fit queues a DATA_BLOCKED only for a
+    /// limit it was not yet written for (B-649; `send.blocked_at` does the
+    /// same per stream). Upstream queues one on every send that does not fit,
+    /// so an application that retries a blocked send in its event loop makes
+    /// each following `send()` emit an ack-eliciting packet, whose ACK wakes
+    /// the loop again. A lost DATA_BLOCKED is sent again while its limit is
+    /// still the peer's limit (lost frame handling), and a new one is sent
+    /// when the peer raises the limit and it is used up again. The
+    /// application sends it again periodically with `rearm_data_blocked`
+    /// (RFC 9000 §4.1).
+    data_blocked_sent_at: Option<u64>,
+
     /// Idle timeout expiration time.
     idle_timer: Option<Instant>,
 
@@ -1970,6 +1983,8 @@ impl<F: BufFactory> Connection<F> {
             peer_error: None,
 
             blocked_limit: None,
+
+            data_blocked_sent_at: None,
 
             idle_timer: None,
 
@@ -4015,6 +4030,16 @@ impl<F: BufFactory> Connection<F> {
                         self.almost_full = true;
                     },
 
+                    // veil: send DATA_BLOCKED again while the limit it was
+                    // sent for is still the peer's limit (B-649. Upstream
+                    // does not resend it and re-arms it on every blocked
+                    // send instead).
+                    frame::Frame::DataBlocked { limit }
+                        if limit == self.max_tx_data =>
+                    {
+                        self.blocked_limit = Some(limit);
+                    },
+
                     frame::Frame::NewConnectionId { seq_num, .. } => {
                         self.ids.mark_advertise_new_scid_seq(seq_num, true);
                     },
@@ -4422,6 +4447,7 @@ impl<F: BufFactory> Connection<F> {
 
                 if push_frame_to_pkt!(b, frames, frame, left) {
                     self.blocked_limit = None;
+                    self.data_blocked_sent_at = Some(limit);
                     self.data_blocked_sent_count =
                         self.data_blocked_sent_count.saturating_add(1);
 
@@ -5523,7 +5549,11 @@ impl<F: BufFactory> Connection<F> {
         //
         // Note that this is separate from "send capacity" as that also takes
         // congestion control into consideration.
-        if self.max_tx_data - self.tx_data < len as u64 {
+        // veil: not again for a limit a DATA_BLOCKED was already written for
+        // (B-649; see `data_blocked_sent_at`).
+        if self.max_tx_data - self.tx_data < len as u64 &&
+            self.data_blocked_sent_at != Some(self.max_tx_data)
+        {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -5992,7 +6022,11 @@ impl<F: BufFactory> Connection<F> {
 
         let priority_key = Arc::clone(&stream.priority_key);
 
-        if self.max_tx_data - self.tx_data < len as u64 {
+        // veil: not again for a limit a DATA_BLOCKED was already written for
+        // (B-649; see `data_blocked_sent_at`).
+        if self.max_tx_data - self.tx_data < len as u64 &&
+            self.data_blocked_sent_at != Some(self.max_tx_data)
+        {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -6539,6 +6573,40 @@ impl<F: BufFactory> Connection<F> {
     #[inline]
     fn now(&self) -> Instant {
         self.time_hint.unwrap_or_else(Instant::now)
+    }
+
+    /// veil: queues one more DATA_BLOCKED frame for the current
+    /// connection-level limit (B-649). RFC 9000 §4.1: "To keep the connection
+    /// from closing, a sender that is flow control limited SHOULD
+    /// periodically send a STREAM_DATA_BLOCKED or DATA_BLOCKED frame when it
+    /// has no ack-eliciting packets in flight." Upstream never resends it, and
+    /// `data_blocked_sent_at` stops a retried send from queueing it again, so
+    /// the caller sets the period: veil calls this once per stall sweep
+    /// (1 s) while a response waits for credit.
+    ///
+    /// Queues nothing (and returns `false`) unless the connection is still
+    /// blocked at the limit the last DATA_BLOCKED was written for, no
+    /// DATA_BLOCKED is already queued, and no path has bytes in flight (an
+    /// ACK-only packet is not in flight; any packet in flight is ack-eliciting
+    /// or padded). The next `send()` writes the frame.
+    pub fn rearm_data_blocked(&mut self) -> bool {
+        if self.blocked_limit.is_some() ||
+            self.data_blocked_sent_at != Some(self.max_tx_data)
+        {
+            return false;
+        }
+
+        if self
+            .paths
+            .iter()
+            .any(|(_, p)| p.recovery.bytes_in_flight() > 0)
+        {
+            return false;
+        }
+
+        self.blocked_limit = Some(self.max_tx_data);
+
+        true
     }
 
     /// Returns the amount of time until the next timeout event.
