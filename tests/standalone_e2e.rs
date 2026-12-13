@@ -1764,6 +1764,107 @@ initial_fetch_timeout_ms = {wait_ms}
     );
 }
 
+/// B-597: `initial_fetch_timeout_ms` の待ちの間に SIGTERM を受けたら、待ち受けを開かずに、停止と同じ終了コード 0 で
+/// すぐに終わる。制御プレーンは起動しない（待ちは期限の 60 秒まで続く）。待ちに入ったこと（ログの "waiting up to"）を
+/// 確かめてから SIGTERM を送り、終わるまで待ち受けのポートに一度も繋がらないことを 10 ms ごとに確かめる。
+/// Windows には外から送れる停止の合図が無い（`VeilProcess` は TerminateProcess で止める）ので unix だけ。
+#[cfg(all(unix, feature = "vds"))]
+#[test]
+fn b597_stop_during_vds_initial_wait_does_not_open_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("index.html"), "base").unwrap();
+    let (port, cp_port) = (free_port(), free_port());
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+retry_initial_ms = 100
+retry_max_ms = 300
+initial_fetch_timeout_ms = 60000
+[[route]]
+[route.conditions]
+path = "/"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        www = tp(&www),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    // 起動のログの行はロガーのスレッドが書くので待つ（B-638）
+    assert!(
+        wait_until(Duration::from_secs(60), || veil
+            .log()
+            .contains("waiting up to")),
+        "veil did not start waiting for the initial snapshot; log:\n{}",
+        veil.log()
+    );
+    assert!(
+        connect_local(port, Duration::from_millis(200)).is_err(),
+        "listener opened before the initial snapshot; log:\n{}",
+        veil.log()
+    );
+    // SAFETY: 自分が起動した子プロセス（まだ回収していない）へシグナルを送るだけ
+    unsafe {
+        libc::kill(veil.pid(), libc::SIGTERM);
+    }
+    let sent = std::time::Instant::now();
+    let mut opened = false;
+    let status = loop {
+        if connect_local(port, Duration::from_millis(100)).is_ok() {
+            opened = true;
+        }
+        if let Some(st) = veil.wait_exit(Duration::ZERO) {
+            break Some(st);
+        }
+        if sent.elapsed() > Duration::from_secs(10) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let log = veil.log();
+    assert!(
+        !opened,
+        "the listener opened after the stop signal; log:\n{}",
+        log
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "veil did not exit within 10 s of SIGTERM during the wait; log:\n{}",
+            log
+        )
+    });
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "veil must exit as after a normal stop (status {:?}); log:\n{}",
+        status,
+        log
+    );
+    assert!(
+        log.contains("Stop requested while waiting for the initial VDS snapshot"),
+        "{}",
+        log
+    );
+    assert!(
+        !log.contains("no snapshot within initial_fetch_timeout_ms"),
+        "the timeout warning must not be printed for a stop; log:\n{}",
+        log
+    );
+}
+
 /// 子プロセスを Drop で止める（VDS の制御プレーン用）。
 #[cfg(feature = "vds")]
 struct ChildGuard(std::process::Child);

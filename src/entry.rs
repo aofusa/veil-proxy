@@ -147,6 +147,10 @@ pub struct ServerOptions {
 /// written to the log or to standard error by then. After `false`, nothing of that server runs: no
 /// worker has started, its listening sockets are closed, the Unix socket files it created are
 /// removed, and the background threads it started have been asked to stop as after a shutdown.
+///
+/// It also returns `true` when a stop (SIGINT, SIGTERM or a shutdown request) comes while the start
+/// waits for the first VDS snapshot (`[vds] initial_fetch_timeout_ms`): then no listener is opened, no
+/// worker is started, and the server is cleaned up as after a failed start.
 // B-517: 起動を終えたかは呼び出しごとの戻り値で返す。以前はプロセスで 1 個の静的な値（一度立てたら下ろさない）で、
 // バイナリの run だけが見ており、ライブラリの App::run は起動に失敗しても成功を返していた。静的な値は持たないので、
 // 同じプロセスの次の呼び出しが前の呼び出しの値を見ることもない
@@ -633,9 +637,23 @@ pub fn run_server(opts: ServerOptions) -> bool {
     CURRENT_CONFIG.store(Arc::new(runtime_config));
     info!("Runtime configuration initialized (hot reload enabled via SIGHUP)");
 
+    // Graceful Shutdown用のシグナルハンドラを設定。
+    // B-597: VDS の最初のスナップショットの待ち（`initial_fetch_timeout_ms`）より前に置く。待ちの間の SIGTERM・SIGINT は
+    // 停止の印を立てて待ちを抜け、下で起動をやめる。以前は待ちの後に置いていたので、待ちの間の SIGTERM・SIGINT・SIGHUP は
+    // 既定の動作でプロセスを終わらせていた（シグナルによる終了で、停止の終了コード 0 にならない）。ここから下の
+    // 「起動をやめる」までの間に false を返す経路は無い（シグナルのスレッドが起動の失敗の後に残るのは前と同じ。B-566）
+    setup_signal_handler();
+
     // F-04: VDS（制御プレーンからの動的設定配信）。`[vds] enabled = true` のときだけ専用スレッドを起動する。
+    // B-597: 最初のスナップショットの待ちの間に停止を求められたら、待ち受けを開かずに起動をやめる。後始末は起動の
+    // 失敗と同じ `StartupAbort`（外さずに戻る）。停止なので true を返す（バイナリは終了コード 0、ライブラリは Ok）
     #[cfg(feature = "vds")]
-    crate::vds::spawn_if_enabled(config_path.clone());
+    if crate::vds::spawn_if_enabled(config_path.clone())
+        == crate::vds::InitialSnapshot::StopRequested
+    {
+        info!("Stop requested while waiting for the initial VDS snapshot; startup abandoned without opening the listeners");
+        return true;
+    }
 
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
@@ -692,9 +710,6 @@ pub fn run_server(opts: ServerOptions) -> bool {
         let cfg = CURRENT_CONFIG.load();
         crate::access_log::init_access_log_writer(&cfg.access_log_config);
     }
-
-    // Graceful Shutdown用のシグナルハンドラを設定
-    setup_signal_handler();
 
     // 設定リロードスレッドを起動（SIGHUP で設定を動的更新）
     spawn_reload_thread();
@@ -1734,6 +1749,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
 ///
 /// 待ち受けのソケット（INET は降格の前に bind 済み・UDS はワーカーの前に bind する）は `run_server` の局所変数で、
 /// このガードより後に作るので、ガードより先に落ちて閉じる。
+///
+/// VDS の最初のスナップショットの待ちの間に停止を求められて起動をやめるとき（B-597）も、外さずに戻る（true を返す）ので、
+/// 同じ後始末が走る（停止の印は既に立っている）。
 struct StartupAbort {
     armed: bool,
 }

@@ -45,7 +45,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | 再試行待ちの上限 |
 | `max_response_bytes` | `16777216` | これを超える応答（gRPC はメッセージ）は拒否する（16 MiB） |
 | `max_resources` | `10000` | これを超える数のリソースを持つスナップショットは拒否する |
-| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
+| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。待っている間に停止（SIGTERM・SIGINT、ライブラリでは `veil::shutdown()`）を受けると、リスナーを開かずに、通常の停止と同じく終わります（終了コード 0）。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
 
 VDS も設定の一部なので、`VEIL_OVERRIDE_<n>` と `--override` が使えます
 （[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）。例: `VEIL_OVERRIDE_1='vds.server = "http://cp:18000"'`。

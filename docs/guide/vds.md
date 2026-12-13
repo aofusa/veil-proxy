@@ -47,7 +47,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | maximum retry delay |
 | `max_response_bytes` | `16777216` | reject responses (gRPC: messages) larger than this (16 MiB) |
 | `max_resources` | `10000` | reject snapshots with more resources than this |
-| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. Useful for a Kubernetes sidecar that must not serve stale routes |
+| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. A stop (SIGTERM, SIGINT, or `veil::shutdown()` in the library) during the wait ends veil without opening the listeners, as a normal stop (exit status 0). Useful for a Kubernetes sidecar that must not serve stale routes |
 
 Because VDS is just configuration, it also accepts `VEIL_OVERRIDE_<n>` and `--override`
 (see [Running](running.md#configuration-override-via-environment-variables-veil_override_n)), for example
