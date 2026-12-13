@@ -524,6 +524,8 @@ mod tests {
         specs(toml_text).unwrap_err()
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn legacy_keys_become_implicit_listeners() {
         let s = specs(&format!(
@@ -555,6 +557,8 @@ mod tests {
     }
 
     /// HttpArena と同じ 4 ポートの構成
+    // http2 feature の無いビルドでは、使う試験が無い（B-607）
+    #[cfg(feature = "http2")]
     const ARENA: &str = r#"
 [server]
 http2_enabled = true
@@ -585,6 +589,8 @@ http3 = true
 threads = 4
 "#;
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn explicit_listeners_with_defaults() {
         let s = specs(&format!("{}{}", ARENA, TLS)).unwrap();
@@ -611,6 +617,8 @@ threads = 4
         assert_eq!(by("h2c").alpn_profile(), None);
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn default_names_use_the_listener_index() {
         let s = specs(
@@ -621,6 +629,8 @@ threads = 4
         assert_eq!(s[1].name, "listener-1");
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn server_section_may_be_omitted() {
         specs("[[listener]]\nlisten = \"127.0.0.1:1\"\ntls = false\n").unwrap();
@@ -635,6 +645,8 @@ threads = 4
         );
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn redirect_to_resolves_the_tls_port() {
         let base = format!(
@@ -728,6 +740,8 @@ threads = 4
         assert!(e.contains("duplicate listener name \"tls\""), "{}", e);
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn duplicate_addresses_are_rejected() {
         // ワイルドカードと個別のアドレス
@@ -785,6 +799,19 @@ threads = 4
             .unwrap();
     }
 
+    /// http2 feature の無いビルドは、平文のリスナーを設定の検証で拒む（`veil -t` で分かる。B-607・B-660）
+    #[cfg(not(feature = "http2"))]
+    #[test]
+    fn plaintext_listeners_need_the_http2_feature() {
+        let e = err(
+            "[server]\nlisten_cleartext = \"127.0.0.1:8080\"\nenable_secure_redirect = false\n",
+        );
+        assert!(
+            e.contains("plaintext listeners need a build with the http2 feature"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn overlap_rules() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -795,6 +822,8 @@ threads = 4
         assert!(!socket_addrs_overlap(&a("0.0.0.0:1"), &a("[::1]:1")));
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn describe_line() {
         let s = specs(&format!("{}{}", ARENA, TLS)).unwrap();

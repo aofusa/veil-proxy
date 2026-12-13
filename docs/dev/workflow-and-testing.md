@@ -67,6 +67,12 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   ファイルにも要る）。共有の計測機の列に検証を並べずに済む。
 
 - `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
+- feature に依る単体テスト（その feature が無いと期待と合わない・組めない試験）には、その `#[cfg(feature = "…")]` を付ける。
+  無いビルドの動きは `#[cfg(not(feature = "…"))]` の試験で確かめる。CI は単体テストを `full`（と各 OS の feature セット）でしか
+  回さないので、feature の前提のある試験を足したり変えたりしたら、`cargo test --lib --no-default-features`・
+  `cargo test --lib --no-default-features --features http2`・`cargo test --lib --no-default-features --features http2,http3` も回す
+  （B-607。依存をビルド済みの target なら 3 つで 1 分ほど。平文のリスナーは `http2` が要るので、平文のリスナーで設定を組む試験にも
+  `http2` の `cfg` が要る。`cfg` で使われなくなる助け・定数にも同じ `cfg` を付ける〈`--no-default-features` の clippy が dead code で落ちる〉）。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
 - **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
   `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら

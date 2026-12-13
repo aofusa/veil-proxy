@@ -316,6 +316,8 @@ mod tests {
 
     /// B-516: `veil -t` は起動と同じ関数で upstream の表・ルート・`[tls_client] ca` を組み立て、組み立てられない設定を
     /// 起動の前に見つける（以前は「successful」と報告し、その設定で起動するとルートが黙って外れた）
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]
@@ -433,6 +435,8 @@ mod tests {
     }
 
     /// B-516: `veil -t` は `[tls_client] ca` を解決するだけで、プロセスの既定には反映しない
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]

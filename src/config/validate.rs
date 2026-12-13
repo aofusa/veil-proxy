@@ -893,7 +893,8 @@ mod b383_tests {
 
 // B-422: ルートの条件の source_ip の読めない項目は設定の誤り（以前はルーターが黙って捨て、全部が読めないと IP の
 // 条件が丸ごと外れた）
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod b422_tests {
     use super::*;
 
@@ -920,7 +921,8 @@ mod b422_tests {
 }
 
 // B-550: 疑似ヘッダの名前の header 条件は設定の誤り（どの要求にも当たらない）
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod b550_tests {
     use super::*;
 
@@ -949,7 +951,8 @@ mod b550_tests {
 }
 
 // B-512: 働かない名前空間の設定は検証で止める（Linux で enable_sandbox = true のとき）
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod sandbox_namespace_tests {
     use super::*;
 
@@ -1009,7 +1012,8 @@ mod sandbox_namespace_tests {
 
 // B-516: ルートが参照する upstream・ハンドラが無い設定は検査の誤り（I/O の無い検査。`veil -t` とライブラリの起動前の
 // 検査にも効く。以前は空の名前だけを見ていて、要求は黙って次のルートへ流れた）
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod b516_tests {
     use super::*;
 

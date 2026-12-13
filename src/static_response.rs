@@ -1288,7 +1288,8 @@ mod tests {
         }
     }
 
-    /// B-304: 表現を先に決め、その表現の ETag で条件付き要求を評価する
+    /// B-304: 表現を先に決め、その表現の ETag で条件付き要求を評価する（圧縮した表現を作るので `compression` が要る。B-607）
+    #[cfg(feature = "compression")]
     #[test]
     fn conditional_requests_use_the_representation_etag() {
         let v = Validators::for_file(4096, None, "text/plain");
@@ -1355,6 +1356,8 @@ mod tests {
         );
     }
 
+    // 圧縮が効くことを前提にする（B-607）
+    #[cfg(feature = "compression")]
     #[test]
     fn compression_wins_over_range() {
         let c = comp(true);

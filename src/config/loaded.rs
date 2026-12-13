@@ -2347,7 +2347,8 @@ mod listener_settings_tests {
     }
 }
 
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 // 理由付き allow: 一時ディレクトリへ試験用の設定・PEM を書く（データプレーン外のテスト）。
 #[allow(clippy::disallowed_methods)]
 mod f259_reload_tests {
@@ -2434,17 +2435,24 @@ mod b185_reload_tests {
 mod b516_route_resolution_tests {
     use super::*;
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     const BASE: &str =
         "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n";
 
     /// `/*` の受け皿のルート（前のルートを組み立てられないとき、以前は要求がここへ流れた）
+    #[cfg(feature = "http2")]
     const FALLBACK: &str = "[[route]]\n[route.conditions]\npath = \"/*\"\n\
          [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"fallback\"\n";
 
+    // http2 の無いビルドでは unix の試験だけが使う
+    #[cfg(any(unix, feature = "http2"))]
     fn toml_path(p: &Path) -> String {
         p.to_string_lossy().replace('\\', "/")
     }
 
+    // http2 feature の無いビルドでは、使う試験が無い（B-607）
+    #[cfg(feature = "http2")]
     fn write_config(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join("config.toml");
         std::fs::write(&p, format!("{BASE}{body}{FALLBACK}")).unwrap();
@@ -2452,6 +2460,8 @@ mod b516_route_resolution_tests {
     }
 
     /// 起動（`load_config`）とリロード（`load_config_without_tls`）の両方が拒み、誤りの文に `want` が全部入る
+    // http2 feature の無いビルドでは、使う試験が無い（B-607）
+    #[cfg(feature = "http2")]
     fn assert_rejected(cfg: &Path, want: &[&str]) {
         // `load_config` は `[tls_client] ca` の既定を反映する（既定を見る試験と並ばないように）
         let _l = crate::trust_store::DEFAULT_TEST_LOCK
@@ -2472,6 +2482,8 @@ mod b516_route_resolution_tests {
         }
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn unknown_upstream_is_a_load_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -2484,6 +2496,8 @@ mod b516_route_resolution_tests {
         assert_rejected(&cfg, &["route[0]", "real-pooll"]);
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn route_tls_ca_missing_file_is_a_load_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -2506,6 +2520,8 @@ mod b516_route_resolution_tests {
         );
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn route_tls_ca_that_is_not_pem_is_a_load_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -2528,6 +2544,8 @@ mod b516_route_resolution_tests {
         );
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn memory_mode_on_a_directory_is_a_load_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -2551,6 +2569,8 @@ mod b516_route_resolution_tests {
         );
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[cfg(unix)]
     #[test]
     fn memory_mode_on_an_unreadable_file_is_a_load_error() {
@@ -2575,6 +2595,8 @@ mod b516_route_resolution_tests {
     }
 
     /// `[upstreams.X]` の mTLS のファイルの誤りにも upstream の名前とファイルのパスが付く
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn upstream_tls_errors_name_the_upstream_and_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -2595,6 +2617,8 @@ mod b516_route_resolution_tests {
     }
 
     /// リロードがルートの mTLS の誤りで拒まれたとき、`[tls_client] ca` の既定は何も変わらない（F-259 と同じ形）
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn rejected_reload_leaves_default_trust_unchanged() {
         let _l = crate::trust_store::DEFAULT_TEST_LOCK
@@ -2634,7 +2658,8 @@ mod b516_route_resolution_tests {
     }
 
     /// リロードが組み立てられないルートで拒まれたとき、静的配信のキャッシュのグローバル設定は変わらない（B-185 と同じ形）
-    #[cfg(feature = "cache")]
+    // 平文のリスナーの設定（BASE）で組むので http2 feature も要る（B-607・B-660）
+    #[cfg(all(feature = "cache", feature = "http2"))]
     #[test]
     fn rejected_reload_leaves_global_cache_settings_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -2691,6 +2716,8 @@ mod b520_route_mtls_ktls_tests {
 
     /// 読み込んだ設定の `route[0]`（ルートの mTLS）と `[upstreams.mesh]` の上流の TLS が、kTLS へ鍵を渡せる
     /// （`enable_secret_extraction`）か
+    // http2 feature の無いビルドでは、使う試験が無い（B-607）
+    #[cfg(feature = "http2")]
     fn secret_extraction(
         routes: &[Route],
         groups: &HashMap<String, Arc<UpstreamGroup>>,
@@ -2709,6 +2736,8 @@ mod b520_route_mtls_ktls_tests {
     /// ルートに書いた上流の mTLS も `[upstreams]` に書いた同じキーも、起動では読み込み中の設定の `[tls] ktls_enabled`、
     /// リロードでは動いている設定の値（kTLS の設定はリロードで変わらない）で組み立てる。以前はルートは起動でも
     /// `CURRENT_CONFIG`（既定値）の値、`[upstreams]` はリロードでも読み込み中の値だった
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn upstream_mtls_uses_the_ktls_setting_the_connector_uses() {
         let _l = crate::trust_store::DEFAULT_TEST_LOCK
@@ -2961,7 +2990,8 @@ mod f337_ip_filter_tests {
 
 // B-516: 検査を通った `[upstreams]` は必ずグループになる（`resolve_routes` の「no valid servers」の枝は検査を通った設定では
 // 到達しない）。ルートが「Upstream not found」になる経路が無いことの確認
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod b516_upstream_group_tests {
     use super::*;
 

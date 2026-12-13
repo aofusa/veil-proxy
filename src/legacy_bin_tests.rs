@@ -483,38 +483,6 @@ mod compression_config_tests {
     }
 
     #[test]
-    fn test_should_compress_text_html() {
-        // text/htmlは圧縮対象
-        let config = CompressionConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        let result = config.should_compress(
-            crate::config::ClientAccept::parse(b"gzip"),
-            Some(b"text/html; charset=utf-8"),
-            Some(2048),
-            None,
-        );
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_should_compress_json() {
-        // application/jsonは圧縮対象
-        let config = CompressionConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        let result = config.should_compress(
-            crate::config::ClientAccept::parse(b"br"),
-            Some(b"application/json"),
-            Some(2048),
-            None,
-        );
-        assert!(result.is_some());
-    }
-
-    #[test]
     fn test_should_not_compress_image() {
         // 画像は圧縮スキップ
         let config = CompressionConfig {
@@ -562,6 +530,45 @@ mod compression_config_tests {
         );
         assert!(result.is_none());
     }
+}
+
+// B-607: 圧縮が効くことを前提にした試験（`compression` の feature が無いビルドでは `should_compress` が常に
+// 圧縮しないと答えるので、feature の無いビルドでは組まない。無いビルドの動きは `compression_unbuilt_tests`）
+#[cfg(feature = "compression")]
+mod compression_enabled_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_compress_text_html() {
+        // text/htmlは圧縮対象
+        let config = CompressionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let result = config.should_compress(
+            crate::config::ClientAccept::parse(b"gzip"),
+            Some(b"text/html; charset=utf-8"),
+            Some(2048),
+            None,
+        );
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_should_compress_json() {
+        // application/jsonは圧縮対象
+        let config = CompressionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let result = config.should_compress(
+            crate::config::ClientAccept::parse(b"br"),
+            Some(b"application/json"),
+            Some(2048),
+            None,
+        );
+        assert!(result.is_some());
+    }
 
     #[test]
     fn test_should_compress_skips_event_stream_and_huge_bodies() {
@@ -600,6 +607,36 @@ mod compression_config_tests {
                 None
             )
             .is_none());
+    }
+}
+
+// B-607: `compression` の feature の無いビルドの動き。`enabled = true` の設定は誤りにしない（読み込みで警告する。
+// `warn_if_unbuilt`）が、`should_compress` は何にも圧縮しないと答える
+#[cfg(not(feature = "compression"))]
+mod compression_unbuilt_tests {
+    use super::*;
+
+    #[test]
+    fn enabled_compression_is_accepted_but_never_applied() {
+        let config = CompressionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
+        for (accept, content_type) in [
+            (&b"gzip"[..], &b"text/html; charset=utf-8"[..]),
+            (b"br", b"application/json"),
+            (b"zstd, gzip, br, deflate", b"text/plain"),
+        ] {
+            assert!(config
+                .should_compress(
+                    crate::config::ClientAccept::parse(accept),
+                    Some(content_type),
+                    Some(2048),
+                    None
+                )
+                .is_none());
+        }
     }
 }
 

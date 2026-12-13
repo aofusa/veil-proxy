@@ -2070,6 +2070,8 @@ mod f200_listener_tests {
         check(&format!("[server]\nlisten = \"127.0.0.1:443\"\n{}", TLS)).unwrap();
     }
 
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
     #[test]
     fn plaintext_only_server_needs_no_tls_but_no_redirect() {
         // 既定の enable_secure_redirect = true はリダイレクト先が無いのでエラー
@@ -3195,7 +3197,8 @@ key_path = "/tmp/key.pem"
 // 同梱 examples/config.toml の同期検証（F-51）
 // ====================
 
-#[cfg(test)]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
 mod shipped_config_tests {
     // 理由付き allow: テストコードは同期 I/O・sleep を使用してよい（データプレーン非経由）。
     #![allow(clippy::disallowed_methods)]
