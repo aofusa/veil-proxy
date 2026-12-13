@@ -80,3 +80,9 @@ aofish（WSL2 Ubuntu）、2026-12-13。どれも `cargo test --lib`。
 - `--features full` では、移した 5 件はそのまま走る（`cargo test --lib --features full -- legacy_bin_tests:: static_response:: …` で通った）。
 - CI には足していない（持ち主への提案: 単体テストだけなので、3 つで 1 分ほど〈依存のビルドを除く〉。nightly か、`--features full` の
   単体テストのジョブの後に足す）。
+- 2 回目の見直し（2026-12-13）: `http2` の無い 1 つの feature だけのビルドで組めない試験に、同じく `http2` の `cfg` を足した:
+  `config::loaded::b185_reload_tests`（`all(feature = "cache", feature = "http2")`）、`legacy_bin_tests` の
+  `b409_startup_test_runs_wasm_module_startup`（`wasm`）、`acme_challenge_listener_conflicts`（`acme`）、`config::validate::b383_tests`
+  （`wasm`。`--features wasm` で回して見つけた）。aofish で `cargo test --lib --no-default-features --features` の `http2`（943 passed）・
+  `http2,http3`（1026 passed）・`cache`（851 passed）・`acme`（768 passed）が通り、`wasm` は `b383_tests` の 1 件が平文のリスナーの
+  誤りで落ちた（994 passed・1 failed）ので `cfg` を足して回し直した。

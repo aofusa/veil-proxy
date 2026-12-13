@@ -838,7 +838,8 @@ pub(super) fn resolve_route_modules(
 }
 
 // B-383: `[wasm]` が無い・無効なのにモジュールを並べたルートは断る
-#[cfg(all(test, feature = "wasm"))]
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "wasm", feature = "http2"))]
 mod b383_tests {
     use super::*;
 
