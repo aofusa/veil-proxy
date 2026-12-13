@@ -112,20 +112,56 @@
   触るときはそちらも読む。
 - 上流への接続の経路を足すときは、FreeBSD の capability mode の接続ブローカー（`connect_broker`）の規則も読む
   （[security-and-ops.md](security-and-ops.md) の「サンドボックス・脆弱性検査」）。
-- 本文を待たずに中継する要求の本文が最初の断片より前で切れた（送信端が `finish` を通らずに閉じた。リセット・接続の終わり・
-  本文の受信の期限・最初の読み取りの 413）ら、上流へは何も書かずに終える。本文の無い完全な要求として送らない（B-616。
-  途中で切れた本文は B-277）。
+- 切れた要求（クライアントのリセット・接続の終わり・本文の受信の期限・本文の上限の 413）は、どのプロトコルの組み合わせでも
+  上流で完結させない（本文の無い・途中までの本文の完全な要求を送らない）。見出しを書いた後で切れたら、接続を捨てる
+  （HTTP/1.1）かストリームを取り消す（h2c・h2 の CANCEL）（B-277）。
+- HTTP/3 → HTTP/1.1 の上流（平文・TLS）へ本文を待たずに中継する要求は、本文の最初の断片まで見出しを書かないので、最初の断片の
+  前で切れた（送信端が `finish` を通らずに閉じた）ら上流へは何も書かずに終える（B-616）。そのとき持っていた上流の接続は、
+  生きているか（`MSG_PEEK`。平文は未読データも捨てる）を確かめてからプールへ戻す（返したばかりの接続は取り出すときの確認を
+  省かれるので、待つ間に上流が閉じた接続をそのまま次の要求に渡さない）。TLS の接続は未読のデータを理由に捨てないので、
+  上流が close_notify を送ってから閉じた接続・408 を書いた接続はまだ見分けられない（B-661。HTTPS のプールも同じ）。
 - HTTP/3 のメインループが送る応答は、決まった応答（413・502・504）も上流の応答と同じ送り直しの状態（`head_pending`・
   `body_pending`）を通す。StreamBlocked で撃ちっ放しにしない。FIN もリセットも送らずに `resp_fin_sent` を立てない
-  （送れない誤りは送信側をリセットして終える。相手の STOP_SENDING で止まったストリームは quiche が相手の値でリセットするので
-  上書きしない。B-617）。
+  （送れない誤りは送信側をリセットして終える。トレーラの代わりの空の DATA + FIN も断られたときも。相手の STOP_SENDING で
+  止まったストリームは quiche が相手の値でリセットするので上書きしない。B-617）。送り直しを待つ応答に期限は無い: 送れない
+  ままの期限（B-487）は接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待つ（駆動の順は
+  表の順で、優先度は見ない。F-360）。
+- HTTP/3 の要求の本文を「終わった」として扱う前に、リセットでないかを確かめる。quiche の `poll` は、DATA フレームの途中で
+  届いたリセットを Data と Finished で返す。本文が開いている要求の Finished は `request_reset_pending` で確かめ、溜める経路・
+  分類前の `recv_body` の `StreamReset` はリセットとして扱う（B-648）。本文の無い要求の Finished には確かめを足さない
+  （GET の命令数を増やさない）。FIN の後のリセット（本文を読み終える前）は vendoring の quiche がリセットとして返す
+  （`third_party/quiche/README.veil.md` の 13。upstream は読んでいない本文を黙って捨てて「終わった」に見せる）。
+- 本文の pump（`drive_request_pump`）は h3 のイベントの順に頼らない。`recv_body` の `StreamReset` は切れた本文、B-12 の
+  確かめ（`stream_finished`。リセットされたストリームでも真）は `request_reset_pending` で確かめてから本文の終わりにする。
+  `process_h3_events` の `poll` の繰り返しは途中で止まる（同じ束の不正な要求で接続を閉じる・`poll` の誤り）ので、リセットが
+  イベントにならないまま pump が先に見ることがある。pump が見つけた切れた本文は、リセットのイベントと同じ
+  `end_reset_request` で終える（送り手を `finish` せずに捨て、応答の側を閉じ、記録・メトリクスを 1 回、表から外す）。
+  終え方を 2 か所に書き分けない（`b648_request_pump_treats_a_reset_as_a_cut`・`b648_reset_and_a_malformed_request_in_one_flight`）。
+- HTTP/3 で要求の側がリセットされたら、応答の側も閉じる（`H3_REQUEST_INCOMPLETE`。応答の FIN を quiche へ渡し終えた要求と、
+  相手の STOP_SENDING で止まった応答は閉じない〈quiche が相手の値でリセットしている〉）。表から外すだけにしない（quiche が
+  ストリームを片付けず、クライアントのストリームの枠が戻らない。B-650）。veil の表に無いストリーム（見出しを処理する前に
+  リセットされた要求）も閉じる。ただし応答が送り直しを待つもの（`partial_responses`）と、応答の FIN を quiche へ渡した
+  もの（すぐに応えた要求。`stream_fin_written`）は閉じない（まだ送っていない・ACK を受けていない応答を切らない）。
+  FIN を渡したかを quiche に尋ねるのに空の `stream_send` を使わない（ストリームの送れない印を消し、ストリームを作ることも
+  ある。副作用の無い `stream_fin_written` を使う。README.veil.md の 14）。
+- quiche へ送り直す処理を、ループの 1 周ごとにパケットを出す形にしない。送れない送信で quiche が積む制御フレーム（DATA_BLOCKED
+  等）は、送ったパケットで接続がダーティに戻ってまた送り直す空回りになる（B-649。vendoring の quiche は DATA_BLOCKED を接続の
+  上限ごとに 1 回にした）。送り直しの経路を足すときは、送れない間の駆動と `send()` を繰り返してもパケットが出ないことを単体試験で
+  確かめる（`b649_parked_response_does_not_send_a_packet_per_retry` の形）。時々送る制御フレーム（RFC 9000 §4.1 の DATA_BLOCKED）は
+  タイマーの見回り（`check_stalled_bodies`、1 秒ごと）から `rearm_data_blocked()` で積み、ループの周回からは積まない（送れない
+  応答の無い接続には何も送らない。`b649_silent_blocked_client_gets_one_data_blocked_per_sweep`）。`rearm_data_blocked()` が
+  確かめるのは「最後の DATA_BLOCKED から上限が動いていない（送っていないバイトを取り戻していない）・何も飛んでいない」だけで、
+  今まさに接続の枠を待つかは見ないので、呼ぶ側は送れない応答があるときだけ呼ぶ。`tx_data == max_tx_data` を条件に足さない
+  （枠より大きい見出しで止まった応答は、枠が少し残ったまま止まる）。
+- 相手が要求ごとに起こせる送信の誤り（quiche の `StreamStopped`）は `debug!`、それ以外の送信の誤りは `log_throttled!` で出す
+  （`log_h3_send_error`。要求ごとの `warn!` にしない。B-642）。
 - HTTP/3 の応答の見出しの送り直しは、最初の `fin`（本文の無い応答は HEADERS で閉じる）と `own_server`（ルートが `Server` を
   消すなら veil の `server` も付けない）を持ったまま送る（B-618）。
 
 ## プロトコル準拠・vendoring の差分
 
 - HTTP/3 のリクエストは `h3_check_field_section` で RFC 9114 §4.3.1 を検査する（quiche の h3 層は検査しない。B-100）。
-  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計）は `third_party/quiche/README.veil.md`。
+  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計・DATA_BLOCKED を接続の上限ごとに 1 回・FIN の後のリセットをリセットとして返す・送信の側に FIN を書いたかを副作用なしに尋ねる）は `third_party/quiche/README.veil.md`。
 - 不正なプリフェースや拒否する接続は、未読データを残して close しない（RST になり相手は GOAWAY を読めない）。
   送信側を閉じて上限付きで読み捨ててから閉じる（B-102）。
 - 平文のリスナーの判別は、要求行の形（メソッドのトークン SP 要求先 SP `HTTP/1.`）に見えている分が合うものだけを HTTP/1.1 とし、

@@ -195,10 +195,88 @@ TCP の経路の rustls は差を飽和の引き算で計算するので影響�
   （Cargo.lock が固定する aws-lc-sys 0.45.0 と、0.46.0 のソースで確かめた。どちらも同じ）。
   `grep -n 'veil:' src/tls/boringssl.rs src/tls/mod.rs`。
 
+### 12. `src/lib.rs`: DATA_BLOCKED は接続の上限ごとに 1 回（失ったら送り直す・時々送るのはアプリケーションが決める）（B-649、0.24.9-veil.5）
+
+upstream は、接続の送信の枠（相手の MAX_DATA）に収まらない送信（`stream_send` の中と `stream_writable`）のたびに
+`blocked_limit = Some(max_tx_data)` を立て、次の `send()` が DATA_BLOCKED を載せた ACK を求めるパケットを作る。上限が変わって
+いなくても送信を試みるたびに立て直す。失った DATA_BLOCKED は送り直さない（損失の処理に枝が無い）。
+
+veil の HTTP/3 のメインループは、枠を待つ応答（送り直しを待つ見出し・本文・FIN・トレーラ、直接の応答の送り残し）を、接続が
+ダーティになるたびに送り直す。パケットを送った接続はダーティに戻る（`send_pending_packets`）ので、upstream の動きでは
+「送り直す → DATA_BLOCKED が立つ → 送る → ダーティ → 送り直す」が眠らずに回り、クライアントが枠を返すまで DATA_BLOCKED の
+パケットを出し続ける（B-649）。veil の側で止めるには、全部の送る所（中継・溜める経路・ハンドラ・トンネル・直接の応答と、h3 層の
+`stream_writable`）の前で接続の枠を確かめる必要があり、送れる送信の経路に確かめが増える。quiche の中なら、枠に収まらない枝に
+比較 1 つで済む。
+
+- `Connection::data_blocked_sent_at`（最後に DATA_BLOCKED を書いた上限）。DATA_BLOCKED をパケットに載せたときに記す。まだ送って
+  いないバイトを取り戻したとき（`stream_shutdown(Write)`・相手の STOP_SENDING。`tx_data` が下がり、上限は同じまま枠が空く）は
+  消す（次に枠に収まらない送信が、新しく 1 回送る）。
+- 枠に収まらない送信（`stream_send` の中・`stream_writable`）は、`max_tx_data` が `data_blocked_sent_at` と違うときだけ
+  `blocked_limit` を立てる。上げてもらった上限を使い切れば、新しい上限で 1 回送る。
+- 損失の処理: 失った DATA_BLOCKED の上限がまだ `max_tx_data` なら `blocked_limit` を立て直す（送り直す）。
+- STREAM_DATA_BLOCKED（ストリームごと）は upstream も 1 回（`send.blocked_at`）なので変えていない。
+- `Connection::rearm_data_blocked()`（pub）: RFC 9000 §4.1 の「流量制御で止まった送り手は、ACK を求めるパケットが飛んでいない
+  とき DATA_BLOCKED を時々送る」（SHOULD。黙った相手でもアイドルの期限で接続が閉じないため）の 1 回分。最後に DATA_BLOCKED を
+  書いてから相手の上限が動いておらず（`data_blocked_sent_at == Some(max_tx_data)`。その後にバイトを取り戻していれば None）、
+  DATA_BLOCKED を積んでおらず、どの経路にも飛んでいるパケットが無い（`recovery.bytes_in_flight() == 0`。ACK だけのパケットは
+  飛んでいる数に入らない）ときだけ `blocked_limit` を立てて `true`。今まさに送信が接続の枠を待っているかは確かめない（呼び出し側が
+  送れない応答のあるときだけ呼ぶ）。`tx_data == max_tx_data` は条件にしない（枠より大きい見出しは、枠が少し残ったまま止まる）。
+  周期は呼び出し側が決める。upstream には時々送る仕組みが無く、送信を試みるたびに立てるのがその代わりだった（上の
+  空回りの元）。veil は送れない状態の見回り（`src/http3_server/mod.rs` の `check_stalled_bodies`、1 秒ごと）で、送れない応答が
+  残っているときだけ呼ぶ（1 秒に 1 つまで。ループの周回では呼ばない）。
+- 計測（2026-12-13、aofish の WSL2・io_uring、自己完結型 E2E `b649_h3_flow_blocked_response_does_not_spin`。quinn のクライアントの
+  接続の受信のウィンドウ 64 KB で 1 MB の応答を求め、読まずに 2 秒止めた間にクライアントが受けた datagram の数と、veil の CPU の
+  刻み〈10ms。2 秒で 200 が 1 コアを使い切った値〉。中継・溜める経路・静的配信の順）:
+
+  | 木 | datagram | CPU の刻み |
+  |---|---|---|
+  | 修正の前（f483b4a1 に試験を足した木） | 32,724・24,797・25,961 | 189・191・192 |
+  | 最終の木から 12 だけを戻した木 | 25,208・25,420・24,410 | 191・190・191 |
+  | 上限ごとに 1 回だけ（時々送らない） | 0・0・0 | 2・1・1 |
+  | 最終の木（見回りごとに 1 つ） | 2・2・3 | 1・0・1 |
+
+  最終の木の datagram は見回りの DATA_BLOCKED が 2 つずつと、静的配信の 1 つは DATA_BLOCKED の ACK が遅れたとき（quinn は
+  ACK を 25ms 遅らせ、quiche の PTO はほぼ同じ長さ）の quiche の PTO の PING。
+- `grep -n 'veil:' src/lib.rs` の B-649 の 9 か所（フィールド・コンストラクタの初期値・損失の処理・DATA_BLOCKED を書く所
+  〈`data_blocked_sent_at = Some(limit)`。外しても通るが空回りが戻り、`rearm_data_blocked` が常に false になる〉・`stream_send` の
+  中・`stream_shutdown(Write)` の取り戻し・`stream_writable`・`rearm_data_blocked`・STOP_SENDING の取り戻し）。
+
+### 13. `src/stream/recv_buf.rs`: FIN の後のリセットで捨てた本文をリセットとして返す（B-648、0.24.9-veil.5）
+
+upstream の `RecvBuf::reset` は、読んでいない本文を捨て（`data.clear()`）、読み取りの位置を終わりの位置に置き
+（`off = final_size`）、アプリケーションに知らせる印（長さ 0・fin の `RangeBuf`）を `write()` で積む。ところが FIN が既に
+届いていると（`fin_off` が Some。RFC 9000 §3.2 の Size Known・Data Recvd）、`write()` は空の `RangeBuf` を先頭の
+`if self.fin_off.is_some() && buf.is_empty()` で捨てるので、印が積まれない。読めるデータが無く（`stream_readable` は偽、
+`stream_recv` は `Done`）、`stream_finished` は真になり、h3 の `poll` は Finished を返す。アプリケーションには、読んでいない
+本文が黙って消えたストリームがきれいに終わったように見える。veil は上流が遅く本文の読み取りを止めている間（または本文と FIN と
+リセットが同じ束で届いたとき）に要求を取りやめられると、捨てられた本文の手前で上流へ本文の終わりを送っていた（B-648）。RFC 9000 §3.2 では、Size Known で受けたリセットは Reset Recvd へ移り（アプリケーションにはリセットとして
+知らせる）、Data Recvd で受けたリセットの扱いは実装に任される（データを渡すか、リセットとして知らせる）。upstream はどちらでも
+データを捨てたうえでリセットも知らせない。
+
+- FIN が既に分かっていて、アプリケーションがまだ終わりの位置まで読んでいなかった（リセットの前の `off < final_size`。
+  受信を止めた〈`drain`〉ストリームは除く）ときは、印を `data` へ直接積む（`write()` を通さない）。`stream_recv` が
+  `StreamReset` を返す。h3 の `poll` は、フレームの境目・HEADERS フレームの途中なら Reset のイベントを返すが、DATA フレームの
+  途中では Data の後に Finished を返す（`recv_body` は `Done`。`poll` の最初の Finished の取り出しはリセットを確かめない）。
+  アプリケーションは、Finished を本文の終わりとして扱う前に `stream_readable` と `stream_recv(&mut [])` でリセットを確かめる
+  （veil の `request_reset_pending`。この確かめを外すと B-648 が戻る）。
+- 終わりの位置まで読み終えていたら（要求は揃っている）、これまでどおり何もしない（`Done`・Finished）。
+- 捨てた本文の接続の流量制御の枠は、upstream と同じく相手へ返る（`RecvBufResetReturn::consumed_flowcontrol` が読んでいない
+  バイトを数え、`RESET_STREAM` の処理が `flow_control.add_consumed` する。リセットの前に FIN が届いていたかに依らない）。
+- `grep -n 'veil:' src/stream/recv_buf.rs`（`reset` の 2 か所と、試験 `reset_after_fin_with_unread_data`）。
+
+### 14. `src/lib.rs`: 送信の側に FIN を書いたかを副作用なしに尋ねる（`Connection::stream_fin_written`、B-650、0.24.9-veil.5）
+
+veil は、表に無いストリーム（見出しを処理する前にリセットされた要求）のリセットで応答の側を閉じる。すぐに応えた要求（応答の FIN を
+quiche へ渡した。まだ送っていない・ACK を受けていないことがある）は閉じてはいけないので、FIN を書いたかを尋ねる。upstream には
+副作用の無い尋ね方が無い（空の `stream_send(id, b"", false)` はストリームの送れない印〈`blocked_at`〉を消し、ストリームが無ければ
+作る）。`stream_fin_written` はストリームを読むだけで、アプリケーションが FIN を書いた（`send.is_fin()`）、かつリセット
+（`stream_shutdown(Write)`）でも相手の STOP_SENDING でもないときだけ `true`。quiche が持っていないストリーム（開いていない・
+片付けた）は `false`。`grep -n 'veil:' src/lib.rs` の `stream_fin_written`。
+
 ## 追従手順
 
-quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜11 を再適用する
-（`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -n 'veil:' src/lib.rs`
+quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜14 を再適用する
+（`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -rn 'veil:' src/`
 で該当箇所が見つかる）。
 upstream がこの挙動を既定にした場合は vendoring を撤去し `[patch.crates-io]` を消す。
 
@@ -215,7 +293,7 @@ path 依存になると cargo が lint を抑制しなくなるため veil の�
 
 veil を crates.io に出すため、`[patch.crates-io]` で差し替えるのをやめ、別のパッケージとして公開する。
 
-- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11）。
+- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11・12・13・14）。
   既定の feature を空にした（`boringssl-vendored` は取り込んでいない `deps/boringssl` を要るため）。
   `[lints]` で veil の clippy（`-D warnings`）の対象から外す。
 - `rustfmt.toml`: `disable_all_formatting = true`（path 依存になり、veil の `cargo fmt` の対象に入ったため）。

@@ -314,6 +314,10 @@ impl RecvBuf {
 
         self.error = Some(error_code);
 
+        // veil: whether the reset discards data the application has not read
+        // (B-648, README.veil.md item 13).
+        let unread = self.off < final_size;
+
         // Clear all data already buffered.
         self.off = final_size;
 
@@ -322,6 +326,21 @@ impl RecvBuf {
         // In order to ensure the application is notified when the stream is
         // reset, enqueue a zero-length buffer at the final size offset.
         let buf = RangeBuf::from(b"", final_size, true);
+
+        // veil: when the final size was already known (a FIN arrived before
+        // the reset), `write()` returns early for the empty buffer, so upstream
+        // queued no marker and the stream looked cleanly finished with the
+        // unread data gone. Queue the marker directly when the reset discards
+        // unread data, so `stream_recv()` returns `StreamReset`. A reset after
+        // the application read up to the FIN still changes nothing.
+        if self.fin_off.is_some() {
+            if unread && !self.drain {
+                self.data.insert(buf.max_off(), buf);
+            }
+
+            return Ok(result);
+        }
+
         self.write(buf)?;
 
         Ok(result)
@@ -1147,5 +1166,73 @@ mod tests {
 
         assert_emit_discard_done(&mut recv, true);
         assert_emit_discard_done(&mut recv, false);
+    }
+
+    /// veil: a RESET_STREAM that arrives after the FIN but before the
+    /// application read everything up to it ("Size Known" or "Data Recvd" in
+    /// RFC 9000 §3.2) discards the unread data, so it must surface as
+    /// `StreamReset` (README.veil.md item 13). Upstream sets the read offset to
+    /// the final size and returns `Done`, so the stream looked cleanly
+    /// finished with data missing. A reset after the application read up to
+    /// the FIN changes nothing. Either way the discarded bytes go back to
+    /// connection-level flow control.
+    #[rstest]
+    fn reset_after_fin_with_unread_data(#[values(true, false)] emit: bool) {
+        // Part of the data read, then the reset.
+        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        assert!(recv.write(RangeBuf::from(b"hello", 0, false)).is_ok());
+        assert!(recv.write(RangeBuf::from(b"world", 5, true)).is_ok());
+        assert_emit_discard(&mut recv, emit, 3, 3, false, Some(b"hel"));
+        assert_eq!(
+            recv.reset(42, 10),
+            Ok(RecvBufResetReturn {
+                max_data_delta: 0,
+                consumed_flowcontrol: 7,
+            })
+        );
+        assert!(recv.ready());
+        assert!(recv.is_fin());
+        let mut buf = [0; 32];
+        assert_eq!(recv.emit(&mut buf), Err(Error::StreamReset(42)));
+        // Reported once, like a reset before the FIN.
+        assert!(!recv.ready());
+        assert_eq!(recv.emit(&mut buf), Err(Error::Done));
+        // The same reset again changes nothing.
+        assert_eq!(recv.reset(42, 10), Ok(RecvBufResetReturn::zero()));
+        assert!(!recv.ready());
+
+        // Nothing read yet (the data and the FIN arrived with the reset).
+        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        assert!(recv.write(RangeBuf::from(b"helloworld", 0, true)).is_ok());
+        assert_eq!(
+            recv.reset(42, 10),
+            Ok(RecvBufResetReturn {
+                max_data_delta: 0,
+                consumed_flowcontrol: 10,
+            })
+        );
+        assert_eq!(recv.emit(&mut buf), Err(Error::StreamReset(42)));
+
+        // FIN known but data missing below it.
+        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        assert!(recv.write(RangeBuf::from(b"world", 5, true)).is_ok());
+        assert_eq!(
+            recv.reset(42, 10),
+            Ok(RecvBufResetReturn {
+                max_data_delta: 0,
+                consumed_flowcontrol: 10,
+            })
+        );
+        assert_eq!(recv.emit(&mut buf), Err(Error::StreamReset(42)));
+
+        // Everything read up to the FIN: the request is complete, the reset
+        // is not reported.
+        let mut recv = RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW);
+        assert!(recv.write(RangeBuf::from(b"helloworld", 0, true)).is_ok());
+        assert_emit_discard(&mut recv, emit, 10, 10, true, None);
+        assert_eq!(recv.reset(42, 10), Ok(RecvBufResetReturn::zero()));
+        assert!(!recv.ready());
+        assert!(recv.is_fin());
+        assert_eq!(recv.emit(&mut buf), Err(Error::Done));
     }
 }

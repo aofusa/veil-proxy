@@ -873,6 +873,18 @@ fn h3_pool_put(key: &str, io: BackendIo, max_idle: usize, idle_timeout_secs: u64
     });
 }
 
+/// 使わずに持っていた接続（本文の最初の断片を待つ間に要求が切れた。B-616）をプールへ返す。待つ間（最大で本文の受信の
+/// 期限）に上流が閉じた・何かを送ってきた接続は返さない（[`crate::pool::idle_conn_alive`]。判定は `h3_pool_get` と同じで、
+/// TLS は未読のデータを理由に捨てない）。プールは返した時刻から 1ms 未満の接続を確かめずに渡すので、確かめずに返すと、
+/// 上流が待つ間に閉じた接続を次の要求がそのまま使い、要求を書いた先で EOF を読んで 502 になり得た（本文のある要求は
+/// F-177 の再送もしない）。切れた要求の経路だけの `recv(MSG_PEEK)` 1 回
+fn h3_pool_put_unused(key: &str, io: BackendIo, max_idle: usize, idle_timeout_secs: u64) {
+    let reject_unread = matches!(io, BackendIo::Plain(_));
+    if crate::pool::idle_conn_alive(io.raw_fd(), reject_unread) {
+        h3_pool_put(key, io, max_idle, idle_timeout_secs);
+    }
+}
+
 /// 応答を読み終えたときの上流接続の扱い（B-104）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RespEnd {
@@ -1382,9 +1394,9 @@ async fn run_backend_task(
             }
             Ok(_) => return Ok(()),
             // B-616: 本文の最初の断片の前で切れた要求は上流へ何も書かずに終えた（`head` は書くときに作り替えるので、
-            // 書いていなければ最初の形のまま）。接続はそのまま次の要求に使えるのでプールへ返す
+            // 書いていなければ最初の形のまま）。接続は次の要求に使えるので、生きていればプールへ返す
             Err(0) if matches!(head, ReqHead::Raw(_)) && backend.is_clean() => {
-                h3_pool_put(
+                h3_pool_put_unused(
                     pool_key.as_str(),
                     backend,
                     params.pool_max_idle,
@@ -3156,5 +3168,57 @@ mod tests {
 
         waker.notify();
         assert_eq!(wake_queue.borrow().len(), 1);
+    }
+
+    /// B-616: 上流へ要求を書かずに終えた接続（本文の最初の断片の前で要求が切れた）は、生きていて何も届いていないとき
+    /// だけプールへ戻す。待つ間に上流が閉じた接続・上流が何か送ってきた平文の接続は捨てる。返したばかりの接続は取り出す
+    /// ときの確認（アイドル 1ms 以上だけ）を省かれるので、以前は閉じた接続を次の要求がそのまま使った
+    #[cfg(unix)]
+    #[test]
+    fn b616_unused_upstream_connection_is_pooled_only_when_alive() {
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd as _;
+        let pair = || {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: fds は 2 要素の有効な配列。
+            let rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            assert_eq!(rc, 0);
+            // SAFETY: socketpair が返した所有 fd をそれぞれ一度だけ所有権移動する。
+            let peer = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
+            let io = BackendIo::Plain(unsafe { TcpStream::from_raw_fd(fds[0]) });
+            (io, peer)
+        };
+        let key = "b616-unused";
+        // (名前, 上流の側の状態の作り方, プールへ戻すか)
+        type Peer = std::os::unix::net::UnixStream;
+        let cases: [(&str, fn(Peer) -> Option<Peer>, bool); 3] = [
+            ("idle", Some, true),
+            (
+                "closed by the upstream",
+                |p| {
+                    drop(p);
+                    None
+                },
+                false,
+            ),
+            (
+                "unread bytes from the upstream",
+                |mut p| {
+                    p.write_all(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
+                        .unwrap();
+                    Some(p)
+                },
+                false,
+            ),
+        ];
+        for (name, peer_state, pooled) in cases {
+            let (io, peer) = pair();
+            let _peer = peer_state(peer);
+            h3_pool_put_unused(key, io, 8, 60);
+            let got = h3_pool_get(key);
+            assert_eq!(got.is_some(), pooled, "{name}");
+        }
+        assert!(h3_pool_get(key).is_none());
     }
 }
