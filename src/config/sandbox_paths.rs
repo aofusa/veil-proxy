@@ -556,19 +556,32 @@ pub(super) fn landlock_private_key_warnings(
     }
     let section = raw.get("security");
     let is_default = |name: &str| section.and_then(|s| s.get(name)).is_none();
-    // (設定のキー, 書かれた値, 実体のパス)。読み書きの許可も読み取りを許す
+    // (設定のキー, 書かれた値, 実体のパス, 覆う名前解決のファイル)。読み書きの許可も読み取りを許す
     let mut entries = Vec::new();
     for (name, list) in [
         ("landlock_read_paths", &security.landlock_read_paths),
         ("landlock_write_paths", &security.landlock_write_paths),
     ] {
         for e in list.iter().filter(|e| !e.is_empty()) {
-            entries.push((name, e.as_str(), landlock_real_path(Path::new(e), cwd)));
+            let real = landlock_real_path(Path::new(e), cwd);
+            let lexical = cwd.join(e);
+            // 名前解決（offload のプールとヘルスチェック。どちらも Landlock の中）が読むファイルをこの項目が覆うか。
+            // 書かれたとおりの祖先（利用者から見た形）か、実体の祖先なら覆うと見る
+            let resolver: Vec<&'static str> = NAME_RESOLUTION_FILES
+                .iter()
+                .copied()
+                .filter(|f| {
+                    Path::new(f).starts_with(&lexical)
+                        || landlock_real_path(Path::new(f), cwd).starts_with(&real)
+                })
+                .collect();
+            entries.push((name, e.as_str(), real, resolver));
         }
     }
 
-    // 鍵のディレクトリ（書かれたとおりのパスで。利用者が見て分かる形）ごとに、鍵のキーと、それを覆う許可をまとめる
-    let mut by_dir: Vec<(PathBuf, Vec<String>, Vec<String>)> = Vec::new();
+    // 鍵のディレクトリ（書かれたとおりのパスで。利用者が見て分かる形）ごとに、鍵のキーと、それを覆う許可と、
+    // その許可が覆う名前解決のファイルをまとめる
+    let mut by_dir: Vec<KeyDirWarning> = Vec::new();
     for key in &keys {
         let abs = if key.path.is_absolute() {
             key.path.clone()
@@ -583,49 +596,99 @@ pub(super) fn landlock_private_key_warnings(
                 .unwrap_or_else(|| abs.clone())
         };
         let real = landlock_real_path(&abs, cwd);
-        let covers: Vec<String> = entries
+        let covering: Vec<_> = entries
             .iter()
-            .filter(|(_, _, r)| real.starts_with(r))
-            .map(|&(name, e, _)| {
-                if is_default(name) {
-                    format!("\"{e}\" in {name} (the default list)")
-                } else {
-                    format!("\"{e}\" in {name}")
-                }
-            })
+            .filter(|(_, _, r, _)| real.starts_with(r))
             .collect();
-        if covers.is_empty() {
+        if covering.is_empty() {
             continue;
         }
-        match by_dir.iter_mut().find(|(d, _, _)| *d == dir) {
-            Some((_, labels, all)) => {
-                if !labels.contains(&key.label) {
-                    labels.push(key.label.clone());
-                }
-                for c in covers {
-                    if !all.contains(&c) {
-                        all.push(c);
-                    }
+        let slot = match by_dir.iter().position(|w| w.dir == dir) {
+            Some(i) => i,
+            None => {
+                by_dir.push(KeyDirWarning {
+                    dir,
+                    labels: Vec::new(),
+                    covers: Vec::new(),
+                    resolver: Vec::new(),
+                });
+                by_dir.len() - 1
+            }
+        };
+        let w = &mut by_dir[slot];
+        if !w.labels.contains(&key.label) {
+            w.labels.push(key.label.clone());
+        }
+        for &(name, e, _, ref files) in covering {
+            let c = if is_default(name) {
+                format!("\"{e}\" in {name} (the default list)")
+            } else {
+                format!("\"{e}\" in {name}")
+            };
+            if !w.covers.contains(&c) {
+                w.covers.push(c);
+            }
+            for &f in files {
+                if !w.resolver.contains(&f) {
+                    w.resolver.push(f);
                 }
             }
-            None => by_dir.push((dir, vec![key.label.clone()], covers)),
         }
     }
 
     by_dir
         .into_iter()
-        .map(|(dir, labels, covers)| {
+        .map(|KeyDirWarning { dir, labels, covers, mut resolver }| {
+            // 既定の許可の "/etc" を外せという助言だけだと、名前解決のファイルまで外して、ホスト名の上流が全部引けなくなる
+            let keep = if resolver.is_empty() {
+                String::new()
+            } else {
+                resolver.sort_by_key(|f| NAME_RESOLUTION_FILES.iter().position(|g| g == f));
+                format!(
+                    ", and keep {} listed because name resolution reads {} inside the sandbox",
+                    join_and(&resolver),
+                    if resolver.len() == 1 { "it" } else { "them" }
+                )
+            };
             format!(
                 "Landlock: workers can read the private key in {} ({}) through {}. veil reads certificates and \
                  keys before the sandbox and reloads them outside it, so they do not need to be listed: replace \
-                 that entry with only the directories workers serve files from, or keep the keys in a directory \
-                 that is not listed",
+                 that entry with only the paths workers need (such as the directories they serve files from and \
+                 the cache and temporary directories){}, or keep the keys in a directory that is not listed",
                 dir.display(),
                 labels.join(", "),
-                covers.join(" and ")
+                covers.join(" and "),
+                keep
             )
         })
         .collect()
+}
+
+/// 鍵のディレクトリ 1 つ分の警告の材料（[`landlock_private_key_warnings`]）
+#[cfg(target_os = "linux")]
+struct KeyDirWarning {
+    /// 鍵のディレクトリ（書かれたとおり）
+    dir: PathBuf,
+    /// その下の鍵の設定のキー
+    labels: Vec<String>,
+    /// 鍵を覆う許可（`"<項目>" in <キー>`）
+    covers: Vec<String>,
+    /// 覆う許可がまとめて許している名前解決のファイル
+    resolver: Vec<&'static str>,
+}
+
+/// ワーカー側の名前解決（`getaddrinfo`。offload のプールとヘルスチェックで、どちらも Landlock の中）が読むファイル
+#[cfg(target_os = "linux")]
+const NAME_RESOLUTION_FILES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
+
+/// "a"・"a and b"・"a, b and c"
+#[cfg(target_os = "linux")]
+fn join_and(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {}", rest.join(", "), last),
+    }
 }
 
 /// 設定の本文から [`landlock_private_key_warnings`] を求める（相対パスはカレントディレクトリから）。解析できない
@@ -819,6 +882,59 @@ mod landlock_key_tests {
             vds.contains("\"/etc\" in landlock_read_paths (the default list)"),
             "{vds}"
         );
+        // 既定の "/etc" を外す助言には、名前解決のファイルを残すことが付く（外すとホスト名の上流が引けない）
+        assert!(
+            vds.contains(
+                "replace that entry with only the paths workers need (such as the directories they serve \
+                 files from and the cache and temporary directories), and keep /etc/resolv.conf, /etc/hosts \
+                 and /etc/nsswitch.conf listed because name resolution reads them inside the sandbox, or keep \
+                 the keys in a directory that is not listed"
+            ),
+            "{vds}"
+        );
+        // 名前解決のファイルを覆わない許可（書き込みの許可の一時ディレクトリ）では付かない
+        assert!(!route.contains("resolv.conf"), "{route}");
+        assert!(route.contains("the paths workers need"), "{route}");
+    }
+
+    /// 名前解決のファイルを覆うかは、許可の項目ごとに、書かれたとおりの祖先か実体の祖先かで決める。名前は覆うものだけ出す
+    #[test]
+    fn the_name_resolution_hint_names_only_the_covered_files() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        mkdir(&base.join("keys"));
+        let text = |read: &str| {
+            format!(
+                r#"
+                [security]
+                enable_landlock = true
+                landlock_read_paths = [{read}]
+                landlock_write_paths = []
+                [tls]
+                cert_path = "{b}/keys/cert.pem"
+                key_path = "{b}/keys/key.pem"
+                "#,
+                b = base.display()
+            )
+        };
+        // 鍵の許可と別に /etc を許していても、鍵を覆う許可が名前解決のファイルを覆わなければ付かない
+        let w = warnings(&text(&format!("\"{}\", \"/etc\"", base.display())), base);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(!w[0].contains("keep /etc"), "{}", w[0]);
+        // "/" は全部を覆う
+        let w = warnings(&text("\"/\""), base);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains(
+                "keep /etc/resolv.conf, /etc/hosts and /etc/nsswitch.conf listed because name resolution \
+                 reads them inside the sandbox"
+            ),
+            "{}",
+            w[0]
+        );
+        assert_eq!(join_and(&["a"]), "a");
+        assert_eq!(join_and(&["a", "b"]), "a and b");
+        assert_eq!(join_and(&["a", "b", "c"]), "a, b and c");
     }
 
     #[test]

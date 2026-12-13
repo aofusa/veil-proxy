@@ -2399,7 +2399,8 @@ mod f259_reload_tests {
     }
 }
 
-#[cfg(all(test, feature = "cache"))]
+// 平文のリスナーの設定で組むので http2 feature も要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "cache", feature = "http2"))]
 // 理由付き allow: 一時ディレクトリへ試験用の設定を書く（データプレーン外のテスト）。
 #[allow(clippy::disallowed_methods)]
 mod b185_reload_tests {

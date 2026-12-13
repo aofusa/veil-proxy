@@ -105,6 +105,43 @@ fn track_created(f: std::fs::File) {
     }
 }
 
+/// 降格先の（uid, gid）。`None` の要素は変えない
+#[cfg(unix)]
+pub type DropTarget = (Option<libc::uid_t>, Option<libc::gid_t>);
+
+/// 起動をやめるとき（`run_server` の `StartupAbort`）に、準備で作ったディレクトリとファイルを降格先へ渡す（B-663）。
+///
+/// 以前は降格の直前（[`hand_over_created`]）でしか渡さず、その前に起動をやめる（VDS の最初のスナップショットの待ちの間の
+/// 停止・bind の誤りなど）と root の持ち物のまま残った。次の起動は既にあるので控えず、降格後の発行のスレッドが読めず・
+/// 書けずに、手で chown するまで発行が EACCES で失敗し続けた。`owner` は降格先を解決した後なら `Some`（中の `None` は
+/// 降格しない）。解決する前にやめたとき（設定の誤り・降格先の名前を引けない）は渡す先が分からないので、控えを手放し、
+/// root で作った物があれば持ち主を直すよう警告する。
+#[cfg(unix)]
+pub fn hand_over_on_abandoned_start(owner: Option<Option<DropTarget>>) {
+    match owner {
+        Some(owner) => {
+            if let Err(e) = hand_over_created(owner) {
+                error!("ACME setup error: {}", e);
+            }
+        }
+        None => {
+            let created = CREATED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
+            // SAFETY: 引数の無い読み取りだけの呼び出し
+            if !created.is_empty() && unsafe { libc::geteuid() } == 0 {
+                warn!(
+                    "ACME: the start ended before the user to drop privileges to was known, so the directories and \
+                     files it created under [acme] storage_dir and for [tls] cert_path and key_path stay owned by \
+                     root; if veil drops privileges, change their owner to that user before the next start"
+                );
+            }
+        }
+    }
+}
+
 /// 起動の準備で veil が作ったディレクトリとファイルを、降格先の利用者・グループの持ち物にして、控えを手放す。
 ///
 /// root で起動して `drop_privileges_user` で降格する構成では、`bootstrap` が root で作った `storage_dir`・証明書の
@@ -112,9 +149,7 @@ fn track_created(f: std::fs::File) {
 /// 黙って仮の証明書のまま動き続けていた。`owner` は降格先の（uid, gid）。降格しないなら `None`（控えを手放すだけ）。
 /// 既にあったディレクトリ・ファイルは控えていないので、持ち主は変わらない。特権の降格の直前に 1 回呼ぶ。
 #[cfg(unix)]
-pub fn hand_over_created(
-    owner: Option<(Option<libc::uid_t>, Option<libc::gid_t>)>,
-) -> Result<(), String> {
+pub fn hand_over_created(owner: Option<DropTarget>) -> Result<(), String> {
     use std::os::unix::io::AsRawFd;
     let created = CREATED
         .lock()
@@ -736,6 +771,44 @@ mod tests {
         *CREATED.lock().unwrap() = Some(Vec::new());
         create_dir(&base.join("c")).unwrap();
         hand_over_created(None).unwrap();
+        assert_eq!(tracked_count(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // B-663: 起動をやめるときも、控えた物を降格先（ここでは自分自身）へ渡して控えを手放す。降格先を解決する前に
+    // やめたときは控えを手放すだけ。root でない試験では持ち主は自分のまま（root での確かめは nightly の
+    // privileged_acme_files_are_handed_over_when_the_start_is_abandoned）
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn an_abandoned_start_hands_the_created_files_over() {
+        use std::os::unix::fs::MetadataExt;
+        let _guard = created_lock();
+        let base = std::env::temp_dir().join(format!("veil-acme-b663-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        // SAFETY: 引数の無い読み取りだけの呼び出し
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+
+        // 降格先を解決した後にやめた
+        *CREATED.lock().unwrap() = Some(Vec::new());
+        create_dir(&base.join("storage")).unwrap();
+        write_atomic(&base.join("tls").join("key.pem"), b"key", true).unwrap();
+        assert_eq!(tracked_count(), Some(3));
+        hand_over_on_abandoned_start(Some(Some((Some(uid), Some(gid)))));
+        assert_eq!(tracked_count(), None);
+        let m = std::fs::metadata(base.join("tls").join("key.pem")).unwrap();
+        assert_eq!((m.uid(), m.gid()), (uid, gid));
+
+        // 降格しない構成でやめた・降格先を解決する前にやめた: 控えを手放すだけ
+        for owner in [Some(None), None] {
+            *CREATED.lock().unwrap() = Some(Vec::new());
+            create_dir(&base.join(format!("c{}", owner.is_some()))).unwrap();
+            assert_eq!(tracked_count(), Some(1));
+            hand_over_on_abandoned_start(owner);
+            assert_eq!(tracked_count(), None);
+        }
+        // 降格の直前に渡した後でやめても（控えが無い）何もしない
+        hand_over_on_abandoned_start(Some(Some((Some(uid), Some(gid)))));
         assert_eq!(tracked_count(), None);
         let _ = std::fs::remove_dir_all(&base);
     }

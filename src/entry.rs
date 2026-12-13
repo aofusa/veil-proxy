@@ -349,6 +349,10 @@ pub fn run_server(opts: ServerOptions) -> bool {
             return false;
         }
     };
+    // B-663: ここから後に起動をやめるとき（VDS の待ちの間の停止・bind の誤りなど）も、ACME の準備が root で作った物を
+    // 降格先へ渡す（渡すのが降格の直前だけだと、root の持ち物のまま残り、次の起動の発行が書けない）
+    #[cfg(all(unix, feature = "acme"))]
+    startup_abort.set_acme_owner(privilege_ids.drop_target());
 
     // NetBSD: chroot(2)（F-140、オプトイン、root 前提）。
     //
@@ -1752,13 +1756,28 @@ pub fn run_server(opts: ServerOptions) -> bool {
 ///
 /// VDS の最初のスナップショットの待ちの間に停止を求められて起動をやめるとき（B-597）も、外さずに戻る（true を返す）ので、
 /// 同じ後始末が走る（停止の印は既に立っている）。
+///
+/// ACME の準備（`acme::bootstrap`）が root で作ったディレクトリ・ファイルは、降格先が分かっていれば降格先へ渡す（B-663）。
 struct StartupAbort {
     armed: bool,
+    /// 降格先（解決した後だけ `Some`。中の `None` は降格しない）
+    #[cfg(all(unix, feature = "acme"))]
+    acme_owner: std::cell::Cell<Option<Option<crate::acme::DropTarget>>>,
 }
 
 impl StartupAbort {
     fn arm() -> Self {
-        Self { armed: true }
+        Self {
+            armed: true,
+            #[cfg(all(unix, feature = "acme"))]
+            acme_owner: std::cell::Cell::new(None),
+        }
+    }
+
+    /// 起動をやめるときに ACME の準備で作った物を渡す先（降格先を解決したら呼ぶ）
+    #[cfg(all(unix, feature = "acme"))]
+    fn set_acme_owner(&self, owner: Option<crate::acme::DropTarget>) {
+        self.acme_owner.set(Some(owner));
     }
 
     /// ここから先は false を返さない（起動の後始末は停止の経路が行う）
@@ -1774,6 +1793,9 @@ impl Drop for StartupAbort {
         }
         // `veil::shutdown()` と同じ停止の要求（背景のスレッドはこの印を見て抜ける）
         SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+        // B-663: ACME の準備が root で作った物を降格先へ渡す（降格の直前に渡した後なら控えが無く、何もしない）
+        #[cfg(all(unix, feature = "acme"))]
+        crate::acme::hand_over_on_abandoned_start(self.acme_owner.take());
         #[cfg(feature = "acme")]
         crate::acme::close_unserved_challenges();
         #[cfg(feature = "access-log")]

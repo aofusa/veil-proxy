@@ -1033,6 +1033,7 @@
 | B-660 | P4 | 未着手（2026-12-13。B-607 の確かめで見つけた） | [bugs/B-660-plaintext-listener-requires-http2-feature.md](bugs/B-660-plaintext-listener-requires-http2-feature.md) | `http2` の feature の無いビルドは平文のリスナー（HTTP/1.1 だけでも）を設定の検証で拒み、`building.md` の最小のビルドの説明に書いていない。平文の HTTP/1.1 を受けるか、制限を文書に書くかを決める |
 | B-661 | P2 | 未着手（2026-12-13。第 11 波の HTTP/3 の第 2 回の修正の見直しの指摘。修正の前からある） | [bugs/B-661-pooled-tls-upstream-with-unread-close-notify-or-stale-response-reused.md](bugs/B-661-pooled-tls-upstream-with-unread-close-notify-or-stale-response-reused.md) | プールの生存確認は TLS の接続を未読のデータ（NewSessionTicket のため）で捨てないので、上流が close_notify を送ってから閉じた接続・期限の応答（408）を書いた接続が次の要求に使われる（502・kTLS では応答の取り違え）。HTTP/3 の上流のプール（B-616 の `h3_pool_put_unused` を含む）と HTTPS のプールの両方。届いたレコードを rustls へ渡して調べる |
 | B-662 | P4 | 修正済み（2026-12-13。F-365 の試行で見つけた。試験の側） | [bugs/B-662-standalone-vds-tests-need-bindgen-cli.md](bugs/B-662-standalone-vds-tests-need-bindgen-cli.md) | 自己完結型 E2E の VDS の試験 5 件が、bindgen の CLI の入っていない機械で落ちる（参照制御プレーンのビルドが、本体の `.cargo/config.toml` の `AWS_LC_SYS_NO_PREFIX` を継いで束縛の生成を求める）。そのビルドだけ既製の束縛へ戻す |
+| B-663 | P4 | 修正済み（2026-12-13、fix/v0120-startup-sandbox。wave14 のレビューから。前からある） | [bugs/B-663-acme-files-root-owned-after-abandoned-start.md](bugs/B-663-acme-files-root-owned-after-abandoned-start.md) | 降格する構成で起動を途中でやめると（VDS の待ちの間の停止・bind の誤りなど）、ACME の準備が root で作った置き場所・仮の証明書が root の持ち物のまま残り、次の起動の発行が EACCES で失敗し続けた。`StartupAbort` が降格先へ渡す |
 
 ---
 

@@ -652,6 +652,99 @@ fn thread_namespaces(pid: i32, kind: &str) -> Vec<String> {
         .collect()
 }
 
+/// B-663: root で起動して降格する構成で、ACME の準備が root で作った置き場所・仮の証明書と鍵を、起動をやめるとき
+/// （ここでは VDS の最初のスナップショットの待ちの間の SIGTERM）にも降格先の持ち物にする。以前は降格の直前にしか
+/// 渡さず、root の持ち物のまま残って、次の起動の発行が書けなかった。
+#[cfg(all(target_os = "linux", feature = "acme", feature = "vds"))]
+#[test]
+fn privileged_acme_files_are_handed_over_when_the_start_is_abandoned() {
+    use std::os::unix::fs::MetadataExt;
+    if !privileged_ready(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = tp(dir.path());
+    let (tls, clear, challenge, cp) = (free_port(), free_port(), free_port(), free_port());
+    let config = format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[tls]
+cert_path = "{d}/tls/cert.pem"
+key_path = "{d}/tls/key.pem"
+ktls_enabled = false
+[acme]
+enabled = true
+domains = ["veil.localhost"]
+accept_terms_of_service = true
+directory_url = "https://127.0.0.1:1/dir"
+storage_dir = "{d}/acme"
+challenge_listen = "127.0.0.1:{challenge}"
+[security]
+drop_privileges_user = "nobody"
+[vds]
+enabled = true
+server = "http://127.0.0.1:{cp}"
+node_id = "e2e"
+initial_fetch_timeout_ms = 60000
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    assert!(
+        wait_until(Duration::from_secs(60), || veil
+            .log()
+            .contains("waiting up to")),
+        "veil did not start waiting for the initial snapshot\n{}",
+        veil.log()
+    );
+    // SAFETY: 自分が起動した子プロセス（まだ回収していない）へシグナルを送るだけ
+    unsafe {
+        libc::kill(veil.pid(), libc::SIGTERM);
+    }
+    let status = veil.wait_exit(Duration::from_secs(30));
+    let log = veil.log();
+    assert_eq!(status.and_then(|s| s.code()), Some(0), "{log}");
+    assert!(!log.contains("Dropped user privileges"), "{log}");
+    let nobody = {
+        let name = std::ffi::CString::new("nobody").unwrap();
+        // SAFETY: 有効な C 文字列を渡す。戻り値は null を確かめてから読む
+        let pw = unsafe { libc::getpwnam(name.as_ptr()) };
+        assert!(!pw.is_null(), "no user named nobody");
+        // SAFETY: null でないことを確かめた
+        unsafe { (*pw).pw_uid }
+    };
+    for p in [
+        "acme",
+        "acme/placeholder",
+        "tls",
+        "tls/cert.pem",
+        "tls/key.pem",
+    ] {
+        let m = std::fs::symlink_metadata(dir.path().join(p))
+            .unwrap_or_else(|e| panic!("{p}: {e}\n{log}"));
+        assert_eq!(
+            m.uid(),
+            nobody,
+            "{p} is still owned by uid {}\n{log}",
+            m.uid()
+        );
+    }
+}
+
 /// root で `enable_sandbox = true`（既定の mount・UTS・IPC）と降格を組み合わせて起動すると、veil の全部の
 /// スレッド（ログ・シグナル・リロード等の、ワーカーより先に作られるスレッドも含む）が同じ新しい名前空間に入る。
 /// 以前は名前空間をスレッドの後に作っていて、先に作ったスレッドは元の名前空間に残っていた。

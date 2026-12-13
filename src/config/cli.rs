@@ -284,7 +284,8 @@ mod tests {
     }
 
     /// B-409: `veil -t` は起動と同じく WASM のモジュールを読み込み、起動時のコールバックを走らせる
-    #[cfg(feature = "wasm")]
+    // 平文のリスナーの設定で組むので http2 feature も要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(all(feature = "wasm", feature = "http2"))]
     #[test]
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]

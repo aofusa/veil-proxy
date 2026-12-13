@@ -179,8 +179,10 @@ enable_seccomp = true
 seccomp_mode = "filter"  # "disabled" / "log" / "filter" / "strict"
 
 # Landlock filesystem restriction (Linux 5.13+)
+# List only what the workers open: the served directories, the name-resolution files and the shared
+# libraries. Certificates and keys are read before the sandbox, so their directory is not listed.
 enable_landlock = true
-landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
+landlock_read_paths = ["/var/www", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 
 [performance]

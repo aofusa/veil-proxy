@@ -117,4 +117,3 @@ fix/v0120-startup-sandbox（基点 59064655 に B-597・B-607・F-344 を当て�
 - ACME の Pebble の E2E（既存）を Landlock 付きで回し、発行・更新・ディレクトリを消した後の作り直しが今と同じく通ること。
 - `/proc/<pid>/task/*/status` の `Seccomp`・Landlock の有無の確かめ（名前の無いスレッドがあるので、VDS・ACME のスレッドには名前を付けたまま
   にする）。
-

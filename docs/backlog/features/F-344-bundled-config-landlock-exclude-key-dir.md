@@ -131,3 +131,19 @@ aofish（WSL2 Ubuntu、カーネル 6.6.87.2-microsoft-standard-WSL2。`CONFIG_S
   どれも Docker でしか動かせず、ここでは確かめられないので変えていない。
 - VDS の制御プレーンからのルートが Landlock の外で任意のファイルを読ませられる件は [B-657](../bugs/B-657-vds-snapshot-reads-files-outside-landlock.md)。
 
+## 追記（2026-12-13、wave14 のレビューの 2 回目）
+
+- 警告の助言が「配信するディレクトリだけに置き換える」だけで、いちばん多い出どころ（既定の許可の `"/etc"`）に従うと
+  `/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf` まで外れ、Landlock の中の名前解決（offload のプール・ヘルスチェック）が
+  引けなくなる、という指摘を受けた。助言を「ワーカーが要るパス（配信するディレクトリ・キャッシュと一時ディレクトリなど）に置き換える」に
+  し、鍵を覆う許可が名前解決のファイルを覆う（書かれたとおりの祖先か実体の祖先）ときは、覆うファイルの名前を挙げて残すよう足した
+  （`, and keep /etc/resolv.conf, /etc/hosts and /etc/nsswitch.conf listed because name resolution reads them inside the sandbox`）。
+  単体テスト: `route_keys_write_paths_and_the_default_list_are_reported`（既定の許可の文に付く・一時ディレクトリの許可には付かない）、
+  `the_name_resolution_hint_names_only_the_covered_files`（鍵を覆わない `/etc` では付かない・`/` では付く・名前の並べ方）。
+- `docs/guide/configuration.md`（英日）の `[security]` の例が `landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]` のまま
+  だった。security.md と同じ並び（配信するディレクトリ・名前解決の 3 つのファイル・`/usr`・`/lib`・`/lib64`）にした。`docs/`・
+  `examples/` のほかの例は、鍵のディレクトリを含まず、名前解決のファイルを含む（`tls.md` のコンテナの例は配信するディレクトリだけを
+  書き、残りを `examples/container/config.toml` へ案内する）。
+- `docs/`・`examples/` の外では、性能の計測の設定（`tools/perf/gen_configs.sh` と生成物 `tools/perf/configs/*.toml`）が `/etc/veil` を
+  許可に入れていて、鍵も `/etc/veil/ssl` に置くので、Landlock を有効にした計測では起動時に警告が出る（失敗にはならない。
+  計測の設定を変えると計測の条件が変わるので、変えていない。持ち主に判断を頼む）。

@@ -789,7 +789,8 @@ threads = 4
         specs(&l4("127.0.0.1:3306", "tcp")).unwrap();
     }
 
-    #[cfg(feature = "acme")]
+    // 平文のリスナーの設定で組むので http2 feature も要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(all(feature = "acme", feature = "http2"))]
     #[test]
     fn acme_challenge_listener_conflicts() {
         let e = err("[[listener]]\nlisten = \"0.0.0.0:80\"\ntls = false\n[acme]\nenabled = true\n");

@@ -175,8 +175,10 @@ enable_seccomp = true
 seccomp_mode = "filter"  # "disabled" / "log" / "filter" / "strict"
 
 # Landlock ファイルシステム制限（Linux 5.13+）
+# ワーカーが開く物だけを並べる（配信するディレクトリ・名前解決のファイル・共有ライブラリ）。
+# 証明書と鍵はサンドボックスの前に読むので、その置き場所は入れない
 enable_landlock = true
-landlock_read_paths = ["/etc/veil", "/usr", "/lib", "/lib64"]
+landlock_read_paths = ["/var/www", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/usr", "/lib", "/lib64"]
 landlock_write_paths = ["/var/log/veil"]
 
 [performance]
