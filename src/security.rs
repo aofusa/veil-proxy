@@ -3077,11 +3077,15 @@ pub mod capsicum {
     /// （capability mode では絶対パスの解決ができないため、静的ファイル配信は
     /// ディレクトリ fd 経由の `*at()` 系 syscall へ切り替える必要がある。呼び出し側の
     /// ファイル配信経路が `openat` ベースであることが前提）。
+    ///
+    /// `CAP_EVENT` は静的配信のディスクの監視（kqueue の `EVFILT_VNODE`）のため。監視はルートのハンドルのこの fd の複製と、
+    /// そこから `openat` で開いた配下（権利はこの fd のものを受け継ぐ）に付ける（B-621 の 2 回目。新しい syscall は無い。
+    /// `fstatat` に要る `CAP_FSTATAT` は `CAP_FSTAT | CAP_LOOKUP`、`fdopendir`・`readdir` は `CAP_READ`・`CAP_SEEK`・`CAP_FSTAT`）。
     pub fn limit_static_dir_rights(fd: RawFd) -> io::Result<()> {
         limit(
             fd,
             &[
-                CAP_READ, CAP_LOOKUP, CAP_FSTAT, CAP_SEEK, CAP_MMAP_R, CAP_FCNTL,
+                CAP_READ, CAP_LOOKUP, CAP_FSTAT, CAP_SEEK, CAP_MMAP_R, CAP_FCNTL, CAP_EVENT,
             ],
         )
     }

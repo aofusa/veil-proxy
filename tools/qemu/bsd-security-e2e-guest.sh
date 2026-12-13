@@ -2,8 +2,9 @@
 # OS 固有のサンドボックス下での E2E（F-176 N7。VM 内で実行する）
 # =================================================================
 #
-# 使い方（VM 内）: sh bsd-security-e2e-guest.sh <freebsd|openbsd|netbsd> <veil バイナリ>
+# 使い方（VM 内）: sh bsd-security-e2e-guest.sh <freebsd|openbsd|netbsd> <veil バイナリ> [single-file]
 # ホストからは tools/qemu/bsd-security-e2e.sh <os> <arch>（= bsd-vm.sh <os> <arch> security-e2e）。
+# 3 番目の引数 single-file（ホストからは環境変数 SEC_E2E_ONLY=single-file）で、1 つのファイルのルートの確認だけを回す。
 #
 # OS ごとのサンドボックス:
 #   freebsd: capsicum の capability mode（F-123。dirfd + openat の静的配信）
@@ -26,8 +27,17 @@
 #     SIGHUP すると同じパスで開き直す
 #   - freebsd: capability mode 下でも [logging] のファイル（日付の付いた名前）へ書ける。日付が変わったときの
 #     ファイルを作るため、ログのディレクトリの fd を cap_enter 前に登録する（B-344）
+#   - openbsd（unveil）・freebsd（capability mode）: 1 つのファイルを配るルート（path がファイル）。サンドボックスが
+#     読めるようにするのはファイルのあるディレクトリ（B-621。以前の unveil はファイルだけ）: 配る・SIGHUP の後も配る
+#     （同じディレクトリの 1 つのファイルのルートを足したリロードが通る）・名前を同じディレクトリの別のファイルへ
+#     付け替えるとそちらを配る・ディレクトリの外へ付け替えると 404 で、中へ戻すと戻る
 set -u
 OS="${1:?os}"; BIN="${2:?veil binary}"
+ONLY="${3:-}"
+case "$ONLY" in
+  ""|single-file) ;;
+  *) echo "unknown case filter: $ONLY (only single-file)"; exit 2 ;;
+esac
 PORT="${VEIL_PORT:-9443}"
 WORK="${WORK:-/var/tmp/veil-sec-e2e}"
 SECRET="/var/tmp/veil-sec-e2e-secret.txt"
@@ -139,6 +149,80 @@ watch = true
 CFG
   mv "$WORK/veil.toml.new" "$WORK/veil.toml"
 }
+# B-621: 1 つのファイルを sendfile で配るルート（openbsd の unveil・freebsd の capability mode）。サンドボックスが
+# 読めるようにするのはファイルのあるディレクトリ（0.12.0 から。以前の unveil はファイルだけ。capability mode では
+# そのディレクトリの fd を開かなかった）。名前は要求のたびにそのディレクトリの下で開く。キャッシュと監視は有効
+# （有効期限は 300 秒なので、付け替えを追うのは監視）。外へ出る先（www/sf-out.txt）は別のルートの下でサンドボックス
+# からは読めるので、404 は封じ込めが返したもの
+single_file_case() {
+  SF="$DATA/single"; rm -rf "$SF"; mkdir -p "$SF"
+  echo "sf-v1" > "$SF/robots.txt"; echo "sf-alt" > "$SF/alt.txt"
+  echo "sf-v2" > "$SF/v2.txt"; echo "sf-v3" > "$SF/v3.txt"
+  echo "sf-outside" > "$DATA/www/sf-out.txt"
+  sf_route() { # sf_route <要求のパス> <ファイル>
+    printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "%s"\n[route.action]\ntype = "File"\npath = "%s"\n[route.open_file_cache]\nenabled = true\nvalid_duration_secs = 300\nwatch = true\n[route.static_file_cache]\nenabled = true\nvalid_duration_secs = 300\nwatch = true\n' "$1" "$2"
+  }
+  # 名前を付け替える（ln -s で作ったリンクを名前の差し替えで原子的に置く）
+  sf_point() { rm -f "$SF/robots.lnk"; ln -s "$1" "$SF/robots.lnk" && mv -f "$SF/robots.lnk" "$SF/robots.txt"; }
+  sf_get() { # sf_get <要求のパス> -> http のコード（本文は r_sf.txt）
+    c=$(curl -sk -o r_sf.txt -w '%{http_code}' "https://localhost:$PORT$1" 2>/dev/null); [ -n "$c" ] || c=000; echo "$c"
+  }
+  sf_wait() { # sf_wait <要求のパス> <コード> <本文|-> : 10 秒待つ。外の先の中身を返したら落とす
+    for i in $(seq 1 10); do
+      c=$(sf_get "$1"); b=$(cat r_sf.txt 2>/dev/null)
+      case "$b" in *sf-outside*) echo "FAIL: single-file route served a file outside its directory ($1)"; ok=0; return 1 ;; esac
+      if [ "$c" = "$2" ] && { [ "$3" = "-" ] || [ "$b" = "$3" ]; }; then return 0; fi
+      sleep 1
+    done
+    echo "  last: http=$c body=[$b]"; return 1
+  }
+  write_cfg "$(sf_route /robots.txt "$SF/robots.txt")"
+  cd "$WORK"
+  env RUST_BACKTRACE=1 "$BIN" --config "$WORK/veil.toml" > "$WORK/veil-sf.log" 2>&1 &
+  SFPID=$!
+  for i in $(seq 1 60); do curl -sk -o /dev/null "https://localhost:$PORT/" && break; sleep 1; done
+  case "$OS" in
+    freebsd) grep -q 'entered capability mode' "$WORK/veil-sf.log" || { echo "FAIL: single-file: capability mode was not entered"; ok=0; } ;;
+    openbsd) grep -q 'unveil: locked' "$WORK/veil-sf.log" || { echo "FAIL: single-file: unveil was not locked"; ok=0; } ;;
+  esac
+  # (i) 配る
+  if sf_wait /robots.txt 200 sf-v1; then echo "SINGLE-FILE serve=ok"; else echo "FAIL: single-file route was not served"; ok=0; fi
+  # (ii) SIGHUP の後も配る。同じディレクトリの 1 つのファイルのルート（/alt.txt）を足したリロードが通ったことを /alt.txt で
+  # 見る（断られたリロードは前の設定のままなので、/robots.txt だけでは区別できない）
+  rf=$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")
+  write_cfg "$(sf_route /robots.txt "$SF/robots.txt")
+$(sf_route /alt.txt "$SF/alt.txt")"
+  kill -HUP "$SFPID"; sleep 3
+  if sf_wait /alt.txt 200 sf-alt && sf_wait /robots.txt 200 sf-v1; then
+    echo "SINGLE-FILE reload=ok"
+  else
+    echo "FAIL: single-file route after SIGHUP"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
+  fi
+  [ "$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")" = "$rf" ] || { echo "FAIL: single-file: the reload was rejected"; ok=0; }
+  # (iii) 名前を同じディレクトリの別のファイルへ付け替える
+  sf_point v2.txt
+  if sf_wait /robots.txt 200 sf-v2; then echo "SINGLE-FILE sibling=ok"; else echo "FAIL: single-file route did not follow a link to a sibling"; ok=0; fi
+  # (iv) ディレクトリの外へ付け替えると 404、中へ戻すと戻る
+  sf_point ../www/sf-out.txt
+  if sf_wait /robots.txt 404 -; then echo "SINGLE-FILE outside=404"; else echo "FAIL: single-file route did not answer 404 for a link leaving its directory"; ok=0; fi
+  sf_point v3.txt
+  if sf_wait /robots.txt 200 sf-v3; then echo "SINGLE-FILE back=ok"; else echo "FAIL: single-file route did not recover after the link pointed inside again"; ok=0; fi
+  kill "$SFPID" 2>/dev/null; sleep 1
+  grep -q 'panicked at' "$WORK/veil-sf.log" && { echo "FAIL: panic (single-file)"; grep -A5 'panicked at' "$WORK/veil-sf.log"; ok=0; }
+  rm -f "$DATA/www/sf-out.txt"
+  write_cfg ""
+}
+
+if [ "$ONLY" = "single-file" ]; then
+  ok=1
+  case "$OS" in
+    openbsd|freebsd) single_file_case ;;
+    *) echo "single-file: not run on $OS (the case is for unveil and capability mode)" ;;
+  esac
+  if [ "$ok" = "1" ]; then echo "SECURITY_E2E=PASS (single-file)"; exit 0; fi
+  echo "SECURITY_E2E=FAIL (single-file)"; tail -20 "$WORK/veil-sf.log" 2>/dev/null; exit 1
+fi
+
 write_cfg ""
 
 cd "$WORK"
@@ -253,6 +337,9 @@ if [ "$OS" = "netbsd" ]; then
 fi
 
 kill "$PID" 2>/dev/null; sleep 1
+
+# B-621: 1 つのファイルのルート（上の single_file_case）
+case "$OS" in openbsd|freebsd) single_file_case ;; esac
 
 # F-182: capability mode 下でも接続ブローカー経由で上流へプロキシできる。
 if [ "$OS" = "freebsd" ]; then

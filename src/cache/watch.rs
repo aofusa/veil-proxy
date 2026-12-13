@@ -121,7 +121,10 @@ struct RootEntry {
     active: bool,
     /// このパスのルートのスロット（設定ごと。リロードの間は前の設定のものも残る。落ちたものは捨てる。B-621）
     slots: Vec<Weak<RootSlot>>,
-    /// 監視が中身に付いているディレクトリの装置と inode（ディレクトリのルートだけ。付けたときにパスをたどった先）。
+    /// 1 つのファイルのルートか（B-621 の 2 回目: 監視は `path` の親ディレクトリのルートとして付け、中身はその 1 つの名前に
+    /// 限る。ファイルの名前の差し替え・付け替えは世代を増やすだけで、開き直さない）
+    file: bool,
+    /// 監視が中身に付いているディレクトリの装置と inode（付けたときのディレクトリ。1 つのファイルのルートは親）。
     /// リロードがこれと別のディレクトリのハンドルを持ったら付け直す（N6）
     #[cfg(any(
         target_os = "linux",
@@ -131,6 +134,67 @@ struct RootEntry {
         target_os = "macos"
     ))]
     tree: Option<(u64, u64)>,
+    /// N6: 読み込みの登録（[`register`]）が、監視の付いているのと別のディレクトリのハンドル（か、ディレクトリとファイルの
+    /// 別の変わった `path`）を見たスロット。付け直すのは設定を入れ替えた後（[`after_reload`]）だけ（読み込みが後の段で
+    /// 失敗したら、動いている設定が配信するディレクトリを見続ける。B-621 の 2 回目）
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos"
+    ))]
+    moved: Option<Weak<RootSlot>>,
+}
+
+impl RootEntry {
+    /// 監視を付けるディレクトリ（ディレクトリのルートは `path`、1 つのファイルのルートは `path` の親。字句のまま）
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos",
+        windows
+    ))]
+    fn watch_dir(&self) -> &Path {
+        if self.file {
+            parent_dir(&self.path)
+        } else {
+            &self.path
+        }
+    }
+
+    /// 配信している（最後に登録した生きているスロットの）ハンドル
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos"
+    ))]
+    fn live_handle(&self) -> Option<Arc<super::root::StaticRoot>> {
+        self.slots
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find_map(|s| s.latest())
+    }
+}
+
+/// `path` の親ディレクトリ（字句のまま。親の無いパスは `.`）
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    windows
+))]
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// ルートのスロットを今のパスで開き直した結果（B-546・B-621）
@@ -339,6 +403,7 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
         target_os = "macos"
     )))]
     let _ = max_connections;
+    let file = slot.kind() == super::root::RootKind::File;
     let idx = match st.roots.iter().position(|r| r.path == root) {
         Some(i) => i,
         None => {
@@ -348,6 +413,7 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
                 gen,
                 active: false,
                 slots: Vec::new(),
+                file,
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "freebsd",
@@ -356,6 +422,14 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
                     target_os = "macos"
                 ))]
                 tree: None,
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "macos"
+                ))]
+                moved: None,
             });
             st.roots.len() - 1
         }
@@ -367,7 +441,9 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
     }
     if entry.active {
         // N6: リロードのスロットのハンドルが、監視が中身に付いているのと別のディレクトリを指す（監視が追わなかった付け
-        // 替え: 途中の段のディレクトリの差し替え、Linux 以外の途中の段のリンク）。監視を今のディレクトリへ付け直す
+        // 替え: 途中の段のディレクトリの差し替え、Linux 以外の途中の段のリンク）か、`path` がディレクトリとファイルの間で
+        // 変わった。記録するだけで、付け直すのは設定を入れ替えた後（`after_reload`。B-621 の 2 回目: 以前はここで付け
+        // 直したので、後の段で失敗した読み込みが、動いている設定の配信するディレクトリから監視を外した）
         #[cfg(any(
             target_os = "linux",
             target_os = "freebsd",
@@ -375,14 +451,13 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
             target_os = "netbsd",
             target_os = "macos"
         ))]
-        if tree_moved(entry, slot) {
-            platform_reattach(&mut st, idx);
-            if !st.roots[idx].active {
-                return None;
-            }
+        if entry.file != file || tree_moved(entry, slot) {
+            entry.moved = Some(Arc::downgrade(slot));
         }
-        return Some(st.roots[idx].gen);
+        return Some(entry.gen);
     }
+    // 付いていない（初めて・前に付けられなかった）: 今のスロットの形で付ける
+    entry.file = file;
     match platform_watch(&mut st, idx) {
         Ok(()) => {
             st.roots[idx].active = true;
@@ -401,8 +476,9 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
     }
 }
 
-/// N6: スロット（ディレクトリのルート）のハンドルが、監視が中身に付いているディレクトリと別のものを指すか。開いていない
-/// スロット・付いているディレクトリが分からないときは `false`（開いたときに監視の付け替えの追跡・次のリロードが確かめる）
+/// N6: スロットのハンドル（1 つのファイルのルートはファイルのあるディレクトリ）が、監視が中身に付いているディレクトリと
+/// 別のものを指すか。開いていないスロット・付いているディレクトリが分からないときは `false`（開いたときに監視の付け替えの
+/// 追跡・次のリロードが確かめる）
 #[cfg(any(
     target_os = "linux",
     target_os = "freebsd",
@@ -411,23 +487,14 @@ pub fn register(root: &Path, slot: &Arc<RootSlot>, max_connections: usize) -> Op
     target_os = "macos"
 ))]
 fn tree_moved(entry: &RootEntry, slot: &RootSlot) -> bool {
-    if slot.kind() != super::root::RootKind::Dir {
-        return false;
-    }
     match (entry.tree, slot.latest()) {
         (Some(tree), Some(handle)) => tree != handle.dir_ident(),
         _ => false,
     }
 }
 
-/// 監視を付けたディレクトリの装置と inode（パスをたどった先がディレクトリのときだけ。N6）
-#[cfg(any(
-    target_os = "linux",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "macos"
-))]
+/// 監視を付けたディレクトリの装置と inode（パスをたどった先がディレクトリのときだけ。N6。Linux: inotify はパスで付ける）
+#[cfg(target_os = "linux")]
 // 理由付き allow: 設定の読み込み・監視のスレッドでだけ呼ぶ（データプレーンの外）。
 #[allow(clippy::disallowed_methods)]
 fn tree_of(path: &Path) -> Option<(u64, u64)> {
@@ -444,8 +511,8 @@ fn platform_reattach(st: &mut State, idx: usize) {
     linux::reattach(st, idx);
 }
 
-/// N6: 監視を今のパスの中身へ付け直して世代を増やす（設定のリロード）。付けられなければ有効期限だけの動きに戻す（次の
-/// ロードでやり直す）
+/// N6: 監視をスロットのハンドルのディレクトリへ付け直して世代を増やす（設定を入れ替えた後）。付けられなければ前の監視の
+/// まま（付けてから外す。B-621 の 2 回目: 以前は外してから絶対パスで付け、capability mode では付けられずに監視を失った）
 #[cfg(any(
     target_os = "freebsd",
     target_os = "openbsd",
@@ -453,13 +520,8 @@ fn platform_reattach(st: &mut State, idx: usize) {
     target_os = "macos"
 ))]
 fn platform_reattach(st: &mut State, idx: usize) {
-    if let Err(e) = kq::watch_root(st, idx) {
-        st.roots[idx].active = false;
-        ftlog::warn!(
-            "Static file watch for {} is unavailable ({}); cached files follow disk changes only after valid_duration_secs",
-            st.roots[idx].path.display(),
-            e
-        );
+    if let Err(e) = kq::reattach(st, idx) {
+        warn_partial(st, idx, &e);
     }
     st.roots[idx].gen.bump();
 }
@@ -533,13 +595,33 @@ fn bump_all(st: &State) {
     }
 }
 
-// B-546・B-621: 設定のリロードが入れ替えた後（`reload_config`）。開けなかった先を待っていたルートを確かめ直す。
+// B-546・B-621: 設定のリロードが入れ替えた後（`reload_config`）。読み込みが別のディレクトリのハンドルを持ったルートの
+// 監視を付け直し（N6。`register` は記録するだけ）、開けなかった先を待っていたルートを確かめ直す。
 // キャッシュのエントリはハンドルの id で分かれるので、ルートの先が変わったリロードでも捨てない（新しい先は新しい
 // ハンドル・新しい id。前のハンドルの id は `cache::root::after_store` が掃除する）
-/// Re-checks watched routes that were waiting for their target to appear (configuration reload only, not the data
-/// plane).
+/// Moves the watch of each route whose reloaded root now refers to another directory, and re-checks watched routes
+/// that were waiting for their target to appear (after a configuration is stored, not the data plane).
 pub fn after_reload() {
     let mut st = lock_state();
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos"
+    ))]
+    for idx in 0..st.roots.len() {
+        // 記録したスロットが落ちていれば（その読み込みは失敗した）何もしない。生きていれば今の値で確かめ直す
+        let Some(slot) = st.roots[idx].moved.take().and_then(|w| w.upgrade()) else {
+            continue;
+        };
+        let file = slot.kind() == super::root::RootKind::File;
+        let entry = &st.roots[idx];
+        if entry.active && (entry.file != file || tree_moved(entry, &slot)) {
+            st.roots[idx].file = file;
+            platform_reattach(&mut st, idx);
+        }
+    }
     platform_after_reload(&mut st);
 }
 
@@ -623,7 +705,8 @@ fn platform_watch(st: &mut State, idx: usize) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn platform_watch(st: &mut State, idx: usize) -> std::io::Result<()> {
-    windows::watch_root(&st.roots[idx].path, st.roots[idx].gen)
+    let r = &st.roots[idx];
+    windows::watch_root(&r.path, r.watch_dir(), r.file, r.gen)
 }
 
 #[cfg(not(any(
@@ -634,7 +717,9 @@ fn platform_watch(st: &mut State, idx: usize) -> std::io::Result<()> {
     target_os = "macos",
     windows
 )))]
-fn platform_watch(_st: &mut State, _idx: usize) -> std::io::Result<()> {
+fn platform_watch(st: &mut State, idx: usize) -> std::io::Result<()> {
+    // 1 つのファイルのルートかは監視を付ける OS だけが使う
+    let _ = st.roots[idx].file;
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "file change notification is not implemented on this platform",
@@ -669,6 +754,9 @@ mod linux {
     enum Owner {
         /// ルートの配下のディレクトリ（ここでの変更はルートの世代を増やす）
         Dir { root: usize },
+        /// 1 つのファイルのルートのファイルのあるディレクトリ（配下は見ない。ここでの変更〈ファイルの差し替え・名前の
+        /// リンクの付け替えを含む〉は世代を増やすだけ。ファイルの名前は要求のときにだけ解決する。B-621 の 2 回目）
+        FileDir { root: usize },
         /// ルートの親ディレクトリ（`name` の差し替えだけを見て、ルートのスロットを開き直し、監視を付け直す）
         Parent { root: usize, name: OsString },
         /// 付け替えた先を開けなかったルートの、先が現れる場所（ここで名前が増えたら開き直しをやり直す。B-546）
@@ -682,6 +770,7 @@ mod linux {
         fn root(&self) -> usize {
             match self {
                 Owner::Dir { root }
+                | Owner::FileDir { root }
                 | Owner::Parent { root, .. }
                 | Owner::Pending { root }
                 | Owner::Link { root, .. } => *root,
@@ -824,36 +913,38 @@ mod linux {
     // 理由付き allow: 設定ロード時に呼ぶ（データプレーンの外）。
     #[allow(clippy::disallowed_methods)]
     pub(super) fn watch_root(st: &mut State, idx: usize) -> io::Result<()> {
-        let path = st.roots[idx].path.clone();
+        let (dir, file) = {
+            let r = &st.roots[idx];
+            (r.watch_dir().to_path_buf(), r.file)
+        };
         let ino = ensure_inotify(st)?;
         ino.remove_root(idx);
-        let res = attach(ino, &path, idx);
+        let res = attach(ino, &dir, file, idx);
         if res.is_err() {
             ino.remove_root(idx);
         } else {
-            st.roots[idx].tree = super::tree_of(&path);
+            st.roots[idx].tree = super::tree_of(&dir);
         }
         res
     }
 
+    /// ルートの監視を付ける。`dir` は監視するディレクトリ（ディレクトリのルートは `path`、1 つのファイルのルートは `path`
+    /// の親。B-621 の 2 回目: 1 つのファイルのルートは、ファイルのあるディレクトリのルートとして、途中のリンクと
+    /// ディレクトリそのものの差し替えを見る。中身はそのディレクトリだけ〈配下は見ない〉）
     // 理由付き allow: 設定ロード時・監視スレッドでだけ呼ぶ（データプレーンの外）。
     #[allow(clippy::disallowed_methods)]
-    fn attach(ino: &mut Inotify, path: &Path, idx: usize) -> io::Result<()> {
+    fn attach(ino: &mut Inotify, dir: &Path, file: bool, idx: usize) -> io::Result<()> {
+        let path = dir;
         // B-583: 途中のシンボリックリンクの段（付け替えたら開き直す）。ルートが今たどれなくても、たどれたところまで見る
         sync_links(ino, path, idx);
         let meta = std::fs::metadata(path)?;
-        let parent = path
-            .parent()
-            .map(|p| {
-                if p.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    p
-                }
-            })
-            .unwrap_or(Path::new("."));
+        let parent = super::parent_dir(path);
         if meta.is_dir() {
-            ino.add_tree(path, idx)?;
+            if file {
+                ino.add(path, Owner::FileDir { root: idx })?;
+            } else {
+                ino.add_tree(path, idx)?;
+            }
             // ルートのディレクトリそのものの差し替え（`mv`・シンボリックリンクの付け替え）を捉える。
             // 親を監視できなくても配下の監視は効くので失敗は無視する。
             if let Some(name) = path.file_name() {
@@ -872,8 +963,8 @@ mod linux {
                 }
             }
         } else {
-            // 1 つのファイルのルート: 親ディレクトリの変更で増やす（差し替えは親ディレクトリの rename で届く）
-            ino.add(parent, Owner::Dir { root: idx })?;
+            // ディレクトリでない（ディレクトリのルートの `path` がファイルを指すようになった）: 親ディレクトリの変更で増やす
+            ino.add(parent, Owner::FileDir { root: idx })?;
         }
         Ok(())
     }
@@ -992,6 +1083,11 @@ mod linux {
                         }
                     }
                 }
+                Owner::FileDir { root } => {
+                    if let Some(r) = st.roots.get(root) {
+                        r.gen.bump();
+                    }
+                }
                 Owner::Parent { root, name: want } => {
                     if name != want.as_os_str() {
                         continue;
@@ -1031,7 +1127,12 @@ mod linux {
     /// 監視も変えない）、付け替え 1 回につき 1 回だけ警告する。先が現れる場所（`pending_anchor`）を見て、そこで名前が
     /// 増えたら開き直しをやり直す（次の付け替え・リロードでもやり直す）。スロットの無いルートは今までどおり付け直すだけ。
     fn follow_root(st: &mut State, root: usize, trigger: Trigger) {
-        let Some((path, active)) = st.roots.get(root).map(|r| (r.path.clone(), r.active)) else {
+        // 1 つのファイルのルートは、ファイルのあるディレクトリのルートとして追う（B-621 の 2 回目）
+        let Some((path, active)) = st
+            .roots
+            .get(root)
+            .map(|r| (r.watch_dir().to_path_buf(), r.active))
+        else {
             return;
         };
         let pending = |o: &Owner| *o == Owner::Pending { root };
@@ -1223,9 +1324,9 @@ mod linux {
 
     /// ルート `root` の `path` の途中のシンボリックリンク（最後の段より上の段と、リンクの先の中のリンク）を、リンクのある
     /// ディレクトリで見る（B-583）。今のたどり方に合わせて付け、要らなくなったものを外す（付けてから外すので、同じ
-    /// ディレクトリなら wd は変わらず、その間の通知を落とさない）。最後の段は、ディレクトリのルートは親の `Owner::Parent`、
-    /// 1 つのファイルのルートは親の `Owner::Dir` が見る。付けられないディレクトリ（消えた・読めない）は飛ばす（そのリンクの
-    /// 付け替えはリロードで反映する）
+    /// ディレクトリなら wd は変わらず、その間の通知を落とさない）。最後の段は親の `Owner::Parent` が見る（`path` は監視する
+    /// ディレクトリ: 1 つのファイルのルートはファイルのあるディレクトリ。ファイルの名前は見ない）。付けられないディレクトリ
+    /// （消えた・読めない）は飛ばす（そのリンクの付け替えはリロードで反映する）
     fn sync_links(ino: &mut Inotify, path: &Path, root: usize) {
         let mut keep: Vec<(i32, OsString)> = Vec::new();
         for (dir, name, last) in walk(path).links {
@@ -1252,16 +1353,24 @@ mod linux {
 
     /// ルート `root` の配下の監視を外して、今のパスで付け直す（付け直す間の変更を取りこぼさないよう世代を増やす）
     pub(super) fn reattach(st: &mut State, root: usize) {
-        let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
+        let Some((path, file)) = st
+            .roots
+            .get(root)
+            .map(|r| (r.watch_dir().to_path_buf(), r.file))
+        else {
             return;
         };
         let ino = st.inotify.as_mut().expect("inotify exists");
         // 親の監視（次の差し替えを捉える）は外さない。外して付け直すと wd が変わり、その間に届いた差し替えの通知を、
         // 外した wd のものとして捨ててしまう（B-546）。付け直しで同じ親に付けると同じ wd が返る
         ino.remove_owners(|o| {
-            o.root() == root && matches!(o, Owner::Dir { .. } | Owner::Pending { .. })
+            o.root() == root
+                && matches!(
+                    o,
+                    Owner::Dir { .. } | Owner::FileDir { .. } | Owner::Pending { .. }
+                )
         });
-        if let Err(e) = attach(ino, &path, root) {
+        if let Err(e) = attach(ino, &path, file, root) {
             warn_partial(st, root, &e);
         }
         if let Some(r) = st.roots.get_mut(root) {
@@ -1320,12 +1429,16 @@ mod kq {
     //! ファイルの fd は `rename` を伴わない上書き（`NOTE_WRITE`・`NOTE_EXTEND`）を捉える。ルートの親ディレクトリも
     //! 見て、ルートそのものの差し替え（`mv`・シンボリックリンクの付け替え）で付け直す。
     //!
-    //! 開くのは設定ロード時の絶対パスと、既に持っているディレクトリの fd からの相対（`openat`・`fstatat`・
-    //! `fdopendir`）だけ。capsicum の capability mode・OpenBSD の unveil の下でも、監視スレッドの読み直しは動く。
-    use super::{lock_state, warn_partial, State};
+    //! 中身は、静的配信のルートのスロットのハンドル（開いたディレクトリ）の fd の複製から付ける（配信と監視が同じ
+    //! ディレクトリを見る。B-621 の 2 回目）。1 つのファイルのルートは、ファイルのあるディレクトリをその 1 つの名前に
+    //! 限って見る。開くのは、ルートの親ディレクトリ（capability mode の外の絶対パス）と、既に持っているディレクトリの fd
+    //! からの相対（`openat`・`fstatat`・`fdopendir`）だけ。capsicum の capability mode・OpenBSD の unveil の下でも、
+    //! 監視スレッドの読み直しと付け直しは動く（capability mode では親の監視を付け直さない）。
+    use super::{lock_state, warn_partial, RootEntry, State};
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::io;
+    use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::RawFd;
     use std::path::Path;
@@ -1341,8 +1454,12 @@ mod kq {
     type FileId = (u64, u64);
 
     enum Kind {
-        /// ルートの配下のディレクトリ（名前 → 子の添字）
-        Dir { children: HashMap<OsString, usize> },
+        /// ルートの配下のディレクトリ（名前 → 子の添字）。`only` は 1 つのファイルのルートの中身（その名前の通常ファイル
+        /// だけを見る。配下のディレクトリは見ない）
+        Dir {
+            children: HashMap<OsString, usize>,
+            only: Option<OsString>,
+        },
         /// ルートの配下の通常ファイル（1 つのファイルのルートもこれ）
         File,
         /// ルートの親ディレクトリ（`name` の差し替えだけを見る）
@@ -1481,6 +1598,23 @@ mod kq {
         super::fd_budget_for(nofile_limit(), max_connections)
     }
 
+    /// 絶対パスを開けるか（FreeBSD の capability mode の中は開けない）
+    fn can_open_paths() -> bool {
+        #[cfg(target_os = "freebsd")]
+        return !crate::security::capsicum::is_capability_mode();
+        #[cfg(not(target_os = "freebsd"))]
+        true
+    }
+
+    /// 1 つのファイルのルートの中身で見る名前（ディレクトリのルートは `None`）
+    fn content_only(r: &RootEntry) -> Option<OsString> {
+        if r.file {
+            r.path.file_name().map(OsStr::to_os_string)
+        } else {
+            None
+        }
+    }
+
     /// 登録する kevent の構造体を作る（`filter`・`flags` の型は OS ごとに違う（NetBSD は `u32`）が、
     /// libc の定数はそれぞれの型で定義されているのでそのまま入れる）
     fn vnode_kevent(fd: RawFd, udata: usize) -> libc::kevent {
@@ -1521,7 +1655,19 @@ mod kq {
 
         /// 開いた fd を登録する（失敗したら fd を閉じる）
         fn add(&mut self, fd: RawFd, root: usize, id: FileId, kind: Kind) -> io::Result<usize> {
-            if self.held >= self.budget {
+            self.add_node(fd, root, id, kind, false)
+        }
+
+        /// [`Self::add`] の本体。`over_budget` は上限を超えて 1 つ持ってよいか（付けた直後に前の中身を外すとき）
+        fn add_node(
+            &mut self,
+            fd: RawFd,
+            root: usize,
+            id: FileId,
+            kind: Kind,
+            over_budget: bool,
+        ) -> io::Result<usize> {
+            if self.held >= self.budget && !over_budget {
                 close(fd);
                 return Err(io::Error::other(
                     "kqueue watch limit reached (the file descriptors left after max_concurrent_connections, at most a quarter of RLIMIT_NOFILE); raise the open file limit",
@@ -1556,7 +1702,7 @@ mod kq {
                 let Some(node) = self.nodes.get_mut(i).and_then(Option::take) else {
                     continue;
                 };
-                if let Kind::Dir { children } = node.kind {
+                if let Kind::Dir { children, .. } = node.kind {
                     stack.extend(children.into_values());
                 }
                 close(node.fd);
@@ -1593,21 +1739,27 @@ mod kq {
                         continue;
                     }
                 };
-                // 今の子（名前 → (添字, id)）
-                let old: Vec<(OsString, usize)> = match self.nodes[di].as_ref().map(|n| &n.kind) {
-                    Some(Kind::Dir { children }) => {
-                        children.iter().map(|(k, v)| (k.clone(), *v)).collect()
-                    }
-                    _ => continue,
-                };
+                // 今の子（名前 → (添字, id)）と、見る名前（1 つのファイルのルート）
+                let (old, only): (Vec<(OsString, usize)>, Option<OsString>) =
+                    match self.nodes[di].as_ref().map(|n| &n.kind) {
+                        Some(Kind::Dir { children, only }) => (
+                            children.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                            only.clone(),
+                        ),
+                        _ => continue,
+                    };
                 let mut keep: HashMap<OsString, usize> = HashMap::with_capacity(names.len());
                 for name in names {
+                    if only.as_ref().is_some_and(|o| *o != name) {
+                        continue;
+                    }
                     let Ok(c) = cstr(&name) else { continue };
                     let Ok((id, is_dir, is_reg)) = stat_at(dirfd, &c) else {
                         continue;
                     };
-                    if !is_dir && !is_reg {
-                        // シンボリックリンク・特殊ファイルは辿らない
+                    if (!is_dir && !is_reg) || (is_dir && only.is_some()) {
+                        // シンボリックリンク・特殊ファイルは辿らない（1 つのファイルのルートは、名前がディレクトリなら
+                        // 見ない。要求は開けない）
                         continue;
                     }
                     if let Some(ci) = old.iter().find(|(n, _)| *n == name).map(|x| x.1) {
@@ -1633,6 +1785,7 @@ mod kq {
                     let kind = if is_dir {
                         Kind::Dir {
                             children: HashMap::new(),
+                            only: None,
                         }
                     } else {
                         Kind::File
@@ -1656,7 +1809,7 @@ mod kq {
                     }
                 }
                 if let Some(Node {
-                    kind: Kind::Dir { children },
+                    kind: Kind::Dir { children, .. },
                     ..
                 }) = self.nodes[di].as_mut()
                 {
@@ -1669,46 +1822,70 @@ mod kq {
             }
         }
 
-        /// ルートの中身（ディレクトリなら配下全部、ファイルならそれ）に付ける。`at` は親の fd と名前
-        /// （付け直し。capability mode でも開ける）、`None` は絶対パスで開く（設定ロード時）。
-        fn attach_content(
+        /// ルート `root` の中身の監視を、開いたディレクトリ `fd`（スロットのハンドルの fd の複製）から付けてから、前の中身の
+        /// 監視を外す（付けられなければ前の監視のまま。絶対パスを開かない）。`only` は 1 つのファイルのルートの名前。
+        ///
+        /// 付けられなければ `Err`。付けた後の読み直しで付けられなかったものがあれば `Ok(Some(最初のエラー))`（付けた分は残す）
+        fn replace_content(
             &mut self,
             root: usize,
-            path: &Path,
-            at: Option<(RawFd, &CStr)>,
-        ) -> io::Result<()> {
-            let fd = match at {
-                // SAFETY: name は NUL 終端の相対名、pfd は持っている親ディレクトリの fd
-                Some((pfd, name)) => unsafe { libc::openat(pfd, name.as_ptr(), open_flags(false)) },
-                None => {
-                    let c = cstr(path.as_os_str())?;
-                    // SAFETY: c は NUL 終端のパス
-                    unsafe { libc::open(c.as_ptr(), open_flags(false)) }
-                }
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
+            fd: OwnedFd,
+            only: Option<OsString>,
+        ) -> io::Result<Option<io::Error>> {
+            let (id, is_dir, _) = fstat_id(fd.as_raw_fd())?;
+            if !is_dir {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
-            let (id, is_dir, _) = match fstat_id(fd) {
-                Ok(x) => x,
-                Err(e) => {
-                    close(fd);
-                    return Err(e);
-                }
-            };
-            let kind = if is_dir {
+            let old = self.tops.get(&root).and_then(|t| t.content);
+            // 前の中身を外す前に付けるので、そのときだけ上限を 1 つ超えてよい
+            let ci = self.add_node(
+                fd.into_raw_fd(),
+                root,
+                id,
                 Kind::Dir {
                     children: HashMap::new(),
-                }
-            } else {
-                Kind::File
-            };
-            let idx = self.add(fd, root, id, kind)?;
-            self.tops.entry(root).or_default().content = Some(idx);
-            if is_dir {
-                self.rescan(idx)?;
+                    only,
+                },
+                old.is_some(),
+            )?;
+            if let Some(oc) = old {
+                self.close_tree(oc);
             }
-            Ok(())
+            self.tops.entry(root).or_default().content = Some(ci);
+            Ok(self.rescan(ci).err())
+        }
+
+        /// ルートのディレクトリ `dir` の親を絶対パスで開き、`dir` の名前の差し替えを見る（付けてから前の親を外す。開けなければ
+        /// 前の親のまま。capability mode の中では呼ばない）
+        fn replace_parent(&mut self, root: usize, dir: &Path) {
+            let Some(name) = dir.file_name() else {
+                return;
+            };
+            let Ok(c) = cstr(super::parent_dir(dir).as_os_str()) else {
+                return;
+            };
+            // SAFETY: c は NUL 終端のパス
+            let fd = unsafe { libc::open(c.as_ptr(), open_flags(true)) };
+            if fd < 0 {
+                return;
+            }
+            let Ok((id, _, _)) = fstat_id(fd) else {
+                close(fd);
+                return;
+            };
+            let Ok(pi) = self.add(
+                fd,
+                root,
+                id,
+                Kind::Parent {
+                    name: name.to_os_string(),
+                },
+            ) else {
+                return;
+            };
+            if let Some(old) = self.tops.entry(root).or_default().parent.replace(pi) {
+                self.close_tree(old);
+            }
         }
     }
 
@@ -1740,8 +1917,17 @@ mod kq {
         Ok(st.kq.as_mut().expect("kqueue is initialized above"))
     }
 
+    /// ルートの監視を付ける（設定の読み込みで初めて付けるとき）。中身はスロットのハンドルのディレクトリから付ける
+    /// （開いていないスロットには付けられない）。中身に付けられなかったものがあれば外して `Err`
     pub(super) fn watch_root(st: &mut State, idx: usize) -> io::Result<()> {
-        let path = st.roots[idx].path.clone();
+        let (dir, only, handle) = {
+            let r = &st.roots[idx];
+            (
+                r.watch_dir().to_path_buf(),
+                content_only(r),
+                r.live_handle(),
+            )
+        };
         let budget = fd_budget(st.max_connections);
         let kq = ensure_kq(st)?;
         if kq.budget != budget {
@@ -1753,39 +1939,50 @@ mod kq {
             kq.budget = budget;
         }
         kq.remove_root(idx);
-        let res = kq.attach_content(idx, &path, None);
-        if res.is_err() {
-            kq.remove_root(idx);
-            return res;
-        }
-        let tree = kq.content_dir(idx);
-        // ルートそのものの差し替えを捉える（親を監視できなくても配下の監視は効くので失敗は無視する）
-        let parent = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if let (Some(name), Ok(c)) = (path.file_name(), cstr(parent.as_os_str())) {
-            // SAFETY: c は NUL 終端のパス
-            let fd = unsafe { libc::open(c.as_ptr(), open_flags(true)) };
-            if fd >= 0 {
-                if let Ok((id, _, _)) = fstat_id(fd) {
-                    if let Ok(pi) = kq.add(
-                        fd,
-                        idx,
-                        id,
-                        Kind::Parent {
-                            name: name.to_os_string(),
-                        },
-                    ) {
-                        kq.tops.entry(idx).or_default().parent = Some(pi);
-                    }
-                } else {
-                    close(fd);
-                }
+        let handle = handle.ok_or_else(|| io::Error::other("the static root is not open"))?;
+        match handle
+            .dup_dir_fd()
+            .and_then(|fd| kq.replace_content(idx, fd, only))
+        {
+            Ok(None) => {}
+            Ok(Some(e)) | Err(e) => {
+                kq.remove_root(idx);
+                return Err(e);
             }
         }
-        st.roots[idx].tree = tree;
+        // ルートのディレクトリそのものの差し替えを捉える（親を監視できなくても配下の監視は効くので失敗は無視する。
+        // capability mode では絶対パスを開けないので付けない）
+        if can_open_paths() {
+            kq.replace_parent(idx, &dir);
+        }
+        st.roots[idx].tree = Some(handle.dir_ident());
         Ok(())
+    }
+
+    /// N6: 監視をスロットのハンドルのディレクトリへ付け直す（設定を入れ替えた後）。付けてから前の監視を外し、付けられ
+    /// なければ前の監視のまま `Err`。親は capability mode の外だけ今のパスで付け直す（中では前の親のまま）
+    pub(super) fn reattach(st: &mut State, idx: usize) -> io::Result<()> {
+        let (dir, only, handle) = {
+            let r = &st.roots[idx];
+            (
+                r.watch_dir().to_path_buf(),
+                content_only(r),
+                r.live_handle(),
+            )
+        };
+        let handle = handle.ok_or_else(|| io::Error::other("the static root is not open"))?;
+        let kq = ensure_kq(st)?;
+        let partial = handle
+            .dup_dir_fd()
+            .and_then(|fd| kq.replace_content(idx, fd, only))?;
+        if can_open_paths() {
+            kq.replace_parent(idx, &dir);
+        }
+        st.roots[idx].tree = Some(handle.dir_ident());
+        match partial {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// 監視スレッドの本体
@@ -1856,13 +2053,12 @@ mod kq {
         };
         let Ok(c) = cstr(&name) else { return };
         let now = stat_at(pfd, &c).ok().map(|x| x.0);
-        let content = kq.tops.get(&root).and_then(|t| t.content);
-        let cur = content.and_then(|i| kq.nodes[i].as_ref()).map(|n| n.id);
+        let cur = kq.content_dir(root);
         if now == cur {
             return;
         }
-        // ルートが差し替わった（または消えた）: スロットに新しいハンドルを置いてから（B-621。消えたときは開けないので前の
-        // ハンドルのまま）、中身の監視を付け直す
+        // ルートの名前が差し替わった（名前がリンクなら名前のあるディレクトリの変更のたびに来る）: スロットを開き直す
+        // （同じディレクトリなら開いたものを閉じるだけ。B-621。消えたときは開けないので前のハンドルのまま）
         if now.is_some() {
             if let Some(r) = st.roots.get_mut(root) {
                 if let Some(super::Reopen::Failed(e)) = r.follow_slots() {
@@ -1870,26 +2066,35 @@ mod kq {
                 }
             }
         }
-        if let Some(ci) = content {
-            kq.close_tree(ci);
-            if let Some(t) = kq.tops.get_mut(&root) {
-                t.content = None;
-            }
-        }
-        let Some(path) = st.roots.get(root).map(|r| r.path.clone()) else {
+        // 中身の監視は、スロットのハンドルのディレクトリから付け直す（配信するディレクトリと見るディレクトリを分けない。
+        // B-621 の 2 回目: 以前は名前を開き直して付けたので、開き直しの間にもう一度差し替えられると、配信は前の
+        // ディレクトリのまま監視だけが次のディレクトリへ移り、次の通知を「変わっていない」と捨てた）
+        let Some((only, handle)) = st
+            .roots
+            .get(root)
+            .map(|r| (content_only(r), r.live_handle()))
+        else {
             return;
         };
-        let res = match now {
-            Some(_) => kq.attach_content(root, &path, Some((pfd, &c))),
-            None => Ok(()),
+        let Some(handle) = handle else {
+            return;
         };
-        let tree = kq.content_dir(root);
+        if Some(handle.dir_ident()) == cur {
+            // 配信しているディレクトリは変わらない（名前がリンク・名前が消えた・開き直せなかった）
+            return;
+        }
+        let res = handle
+            .dup_dir_fd()
+            .and_then(|fd| kq.replace_content(root, fd, only));
         if let Some(r) = st.roots.get_mut(root) {
-            r.tree = tree;
+            if res.is_ok() {
+                r.tree = Some(handle.dir_ident());
+            }
             r.gen.bump();
         }
-        if let Err(e) = res {
-            warn_limit_once(st, root, &e);
+        match res {
+            Ok(None) => {}
+            Ok(Some(e)) | Err(e) => warn_limit_once(st, root, &e),
         }
     }
 
@@ -1910,8 +2115,9 @@ mod windows {
     //!
     //! ルートのディレクトリを配下ごと（`bWatchSubtree`）見て、何か届いたら世代を増やす（何が変わったかは見ない）。
     //! バッファが溢れた（0 バイトで完了）ときも増やす。ルートの親ディレクトリも見て、ルートと同じ名前の
-    //! 追加・改名（`mv` の差し替え）で、ルートのハンドルを開き直す。1 つのファイルのルートは親ディレクトリを
-    //! 見る（親の中の変更で増やす）。
+    //! 追加・改名（`mv` の差し替え）で、ルートのハンドルを開き直す。1 つのファイルのルートは、ファイルのある
+    //! ディレクトリのルートとして見る（中身はそのディレクトリだけ〈配下は見ない〉。ファイルの差し替えは世代を増やすだけ。
+    //! ディレクトリそのものの差し替えで開き直す。B-621 の 2 回目）。
     use super::WatchGen;
     use std::ffi::OsString;
     use std::io;
@@ -2095,48 +2301,36 @@ mod windows {
         }
     }
 
-    /// ルートを監視するスレッドを立てる（最初の読み取りを始められたかを待って返す）
-    pub(super) fn watch_root(path: &Path, gen: WatchGen) -> io::Result<()> {
-        // 理由付き allow: 設定ロード時に呼ぶ（データプレーンの外）
-        #[allow(clippy::disallowed_methods)]
-        let is_dir = std::fs::metadata(path)?.is_dir();
-        let parent = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        // 1 つのファイルのルートは親ディレクトリの中を見る（配下は辿らない）
-        let (content_dir, subtree) = if is_dir {
-            (path.to_path_buf(), true)
-        } else {
-            (parent.clone(), false)
-        };
-        let mut content = Pending::new(open_dir(&content_dir)?, subtree, CONTENT_FILTER)?;
+    /// ルートを監視するスレッドを立てる（最初の読み取りを始められたかを待って返す）。`dir` は監視するディレクトリ
+    /// （ディレクトリのルートは `path`、1 つのファイルのルートは `path` の親）
+    pub(super) fn watch_root(path: &Path, dir: &Path, file: bool, gen: WatchGen) -> io::Result<()> {
+        // 1 つのファイルのルートはファイルのあるディレクトリの中だけを見る（配下は辿らない）
+        let mut content = Pending::new(open_dir(dir)?, !file, CONTENT_FILTER)?;
         content.issue()?;
-        // ルートの差し替えを見る親（開けなくても配下の監視は効くので失敗は無視する）
-        let parent_watch = if is_dir {
-            path.file_name().and_then(|name| {
-                let h = open_dir(&parent).ok()?;
-                let mut p = Pending::new(
-                    h,
-                    false,
-                    FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME,
-                )
-                .ok()?;
-                p.issue().ok()?;
-                Some((p, name.to_string_lossy().to_lowercase()))
-            })
-        } else {
-            None
-        };
+        // 監視するディレクトリそのものの差し替えを見る親（開けなくても中身の監視は効くので失敗は無視する）
+        let parent_watch = dir.file_name().and_then(|name| {
+            let h = open_dir(super::parent_dir(dir)).ok()?;
+            let mut p = Pending::new(
+                h,
+                false,
+                FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME,
+            )
+            .ok()?;
+            p.issue().ok()?;
+            Some((p, name.to_string_lossy().to_lowercase()))
+        });
         let root = path.to_path_buf();
+        let dir = dir.to_path_buf();
         std::thread::Builder::new()
             .name("veil-fswatch".into())
-            .spawn(move || run(root, gen, content, parent_watch))?;
+            .spawn(move || run(root, dir, gen, content, parent_watch))?;
         Ok(())
     }
 
+    /// `root` は監視しているルートの `path`（スロットを開き直す）、`dir` は中身を見るディレクトリ
     fn run(
         root: PathBuf,
+        dir: PathBuf,
         gen: WatchGen,
         mut content: Pending,
         mut parent: Option<(Pending, String)>,
@@ -2198,7 +2392,7 @@ mod windows {
             super::follow_path(&root);
             gen.bump();
             content.close_handle();
-            match open_dir(&root) {
+            match open_dir(&dir) {
                 Ok(h) => {
                     content.handle = h;
                     if let Err(e) = content.issue() {
@@ -2270,6 +2464,7 @@ mod tests {
                     gen: a,
                     active: true,
                     slots: Vec::new(),
+                    file: false,
                     #[cfg(any(
                         target_os = "linux",
                         target_os = "freebsd",
@@ -2278,12 +2473,21 @@ mod tests {
                         target_os = "macos"
                     ))]
                     tree: None,
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "macos"
+                    ))]
+                    moved: None,
                 },
                 RootEntry {
                     path: PathBuf::from("/b"),
                     gen: b,
                     active: true,
                     slots: Vec::new(),
+                    file: false,
                     #[cfg(any(
                         target_os = "linux",
                         target_os = "freebsd",
@@ -2292,6 +2496,14 @@ mod tests {
                         target_os = "macos"
                     ))]
                     tree: None,
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "macos"
+                    ))]
+                    moved: None,
                 },
             ],
             #[cfg(target_os = "linux")]
@@ -2342,7 +2554,9 @@ mod tests {
                 gen: a,
                 active: true,
                 slots: Vec::new(),
+                file: false,
                 tree: None,
+                moved: None,
             }],
             inotify: None,
             held_threads: Vec::new(),
@@ -2589,5 +2803,96 @@ mod tests {
         let s = g.stamp();
         std::fs::write(root.join("a.txt"), b"EEEE").unwrap();
         wait_bump(s, "change in the swapped root");
+    }
+
+    /// B-621 の 2 回目: 1 つのファイルのルートの監視は、ファイルのあるディレクトリのルートとして付く（inotify・kqueue・
+    /// ReadDirectoryChangesW）。ファイルの `mv` の差し替え・中身の上書きで世代を増やし、ディレクトリそのものの差し替えで
+    /// スロットに新しいハンドル（新しいディレクトリと同じ名前）を置き、その後は新しいディレクトリの中の変更が届く。
+    /// unix では、名前を同じディレクトリの中のリンクに替えると世代を増やし、次に開くときにリンクの先を開く
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "macos",
+        windows
+    ))]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn watcher_follows_a_single_file_root_through_its_directory() {
+        use std::time::{Duration, Instant};
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = data.join("robots.txt");
+        std::fs::write(&path, b"v1").unwrap();
+        let slot = crate::cache::RootSlot::opened_for_test(&path, crate::cache::RootKind::File);
+        let Some(g) = register(&path, &slot, 0) else {
+            eprintln!("file change notification unavailable; skipping");
+            return;
+        };
+        let wait_bump = |s: Stamp, what: &str| {
+            let t = Instant::now();
+            while fresh(Some(s), Some(g)) {
+                assert!(
+                    t.elapsed() < Duration::from_secs(5),
+                    "no notification for {what}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let read_latest = || {
+            use std::io::Read as _;
+            let h = slot.latest()?;
+            assert_eq!(h.file_name(), Some("robots.txt"));
+            let (mut f, _) = h.open_file("robots.txt").ok()?;
+            let mut text = String::new();
+            f.read_to_string(&mut text).ok()?;
+            Some(text)
+        };
+        assert_eq!(read_latest().as_deref(), Some("v1"));
+
+        let s = g.stamp();
+        std::fs::write(base.path().join("tmp.txt"), b"v2").unwrap();
+        std::fs::rename(base.path().join("tmp.txt"), &path).unwrap();
+        wait_bump(s, "same-size mv replacement of the file");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let s = g.stamp();
+        std::fs::write(&path, b"v3").unwrap();
+        wait_bump(s, "in-place overwrite of the file");
+
+        // ファイルのあるディレクトリそのものの差し替え
+        let next = base.path().join("data.next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(next.join("robots.txt"), b"v4").unwrap();
+        let s = g.stamp();
+        std::fs::rename(&data, base.path().join("data.old")).unwrap();
+        std::fs::rename(&next, &data).unwrap();
+        wait_bump(s, "swap of the directory that holds the file");
+        let t = Instant::now();
+        while read_latest().as_deref() != Some("v4") {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the slot did not follow the directory swap: {:?}",
+                read_latest()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let s = g.stamp();
+        std::fs::write(&path, b"v5").unwrap();
+        wait_bump(s, "in-place overwrite in the swapped directory");
+
+        #[cfg(unix)]
+        {
+            std::fs::write(data.join("v6.txt"), b"v6").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let s = g.stamp();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("v6.txt", &path).unwrap();
+            wait_bump(s, "the name becoming a link inside the directory");
+            assert_eq!(read_latest().as_deref(), Some("v6"));
+        }
     }
 }

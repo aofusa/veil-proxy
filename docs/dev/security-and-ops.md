@@ -21,6 +21,10 @@
 - 脆弱性の検査（grype・Trivy・cargo-audit・cargo-deny）は、直す版の無いもの・保守終了・yanked も失敗にする
   （`only-fixed`・`--ignore-unfixed` を戻さない）。直せないものは土台のイメージや依存を替えて取り除き、やむを得ず残すときは
   理由付きの ignore にする。cargo-audit はリポジトリ内の全 Cargo.lock を見る（B-158）。
+- OS のサンドボックスがプロセスに読ませる範囲（unveil・Seatbelt の許可、capability mode の起動時の静的配信のディレクトリの表）を
+  変える変更は、利用者の文書（`docs/guide/security.md` の英日）に範囲と「Changed in」を書き、その OS の security-e2e
+  （`tools/qemu/bsd-security-e2e-guest.sh`）に、広げた範囲が要る場面（リロードの後・名前の付け替えの後）と、範囲の外を開かない
+  ことの確かめを足す（B-621 の 2 回目: 1 つのファイルのルートの許可をファイルからファイルのあるディレクトリへ広げた）。
 - OS ごとのセキュリティ機構の分岐（Linux = seccomp / Landlock / CBPF、FreeBSD = capsicum、OpenBSD = pledge / unveil、
   NetBSD = chroot と特権の降格、macOS = Seatbelt）と、capability mode の下の `openat`・`server::cap_safe_sleep` の規則は
   [runtime-and-platforms.md](runtime-and-platforms.md) の「ランタイム・プラットフォーム」にある。

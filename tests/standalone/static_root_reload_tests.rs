@@ -343,8 +343,13 @@ fn b522_symlink_switch_is_followed_on_reload_under_seccomp_and_landlock() {
 }
 
 // ============================================================================
-// B-546: `watch = true` なら、リンクの付け替えをリロード無しで追う（Linux）
+// B-546: `watch = true` なら、リンクの付け替えをリロード無しで追う
 // ============================================================================
+//
+// どの unix でも動かす: 監視を使わない試験、監視の最後の段の付け替え（kqueue も捉える）、封じ込め（要求はルートの
+// ハンドルの下だけを開く。1 段ずつ開く OS でも同じに成り立つこと）。Linux だけ: まだ無い先が現れるのを待つ監視（inotify の
+// 待ちの watch）・途中の段のリンクの監視（B-583。inotify）・seccomp と Landlock・探索の権限だけのディレクトリを通る経路
+// （`openat2`・`O_PATH`。B-604）
 
 /// 付け替えでルートの新しいハンドルを開いた印（`cache::root` の info。リロードと監視で同じ文）
 const REOPENED: &str = "; new requests are served from there";
@@ -352,11 +357,9 @@ const REOPENED: &str = "; new requests are served from there";
 #[cfg(target_os = "linux")]
 const SWITCH_FAILED: &str = "was switched to a target that cannot be opened as a directory";
 /// 監視が付け替えを追うまで待つ上限（debug ビルド・全プロトコル。普通は 1 秒かからない）
-#[cfg(target_os = "linux")]
 const FOLLOW_WAIT: Duration = Duration::from_secs(20);
 
 /// `open_file_cache`・`static_file_cache` の有無と、両方の `watch`
-#[cfg(target_os = "linux")]
 fn watch_sections(caches: bool, watch: bool) -> String {
     format!(
         "[performance]\nopen_file_cache_enabled = {caches}\nopen_file_cache_watch = {watch}\n\
@@ -367,7 +370,6 @@ fn watch_sections(caches: bool, watch: bool) -> String {
 /// 試験のリリースの `index.html` の更新時刻を揃える。どのリリースの `index.html` も大きさが同じ（`release-<n>`）なので、
 /// 大きさと更新時刻では見分けられない（更新時刻を揃える再現可能なビルドと同じ）。揃えないと、同じ時刻の刻みに書いた
 /// かどうかで結果が変わる
-#[cfg(target_os = "linux")]
 fn same_mtime(file: &Path) {
     let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     std::fs::OpenOptions::new()
@@ -379,7 +381,6 @@ fn same_mtime(file: &Path) {
 }
 
 /// 起動した veil と試験のディレクトリ
-#[cfg(target_os = "linux")]
 struct Fixture {
     _tmp: tempfile::TempDir,
     dir: std::path::PathBuf,
@@ -390,7 +391,6 @@ struct Fixture {
     veil: VeilProcess,
 }
 
-#[cfg(target_os = "linux")]
 impl Fixture {
     /// `releases/1`〜`3`・`current -> releases/1` を作り、`case` の設定で起動する（Landlock が使えなければ `None`）。
     /// `added_by_reload` ならファイルのルート無しで起動する（`reload_as` で足す）
@@ -448,6 +448,7 @@ impl Fixture {
     }
 
     /// 全プロトコルが `200 want` を返すまで待つ（リロードはしない）
+    #[cfg(target_os = "linux")]
     fn wait_serves(&self, want: &str, what: &str, case: &Case) {
         let mut last = Vec::new();
         let ok = wait_until(FOLLOW_WAIT, || {
@@ -506,6 +507,7 @@ impl Fixture {
     }
 
     /// ログに `needle` が出るまで待つ
+    #[cfg(target_os = "linux")]
     fn wait_log(&self, needle: &str, case: &Case) {
         assert!(
             wait_until(FOLLOW_WAIT, || self.veil.log().contains(needle)),
@@ -628,7 +630,6 @@ fn b546_watch_follows_symlink_switch_without_reload_without_file_caches() {
 }
 
 /// `watch` が無ければ、付け替えはリロードまで追わない（今までどおり。B-522）
-#[cfg(target_os = "linux")]
 #[test]
 fn b546_without_watch_symlink_switch_waits_for_reload() {
     for caches in [true, false] {
@@ -666,7 +667,6 @@ fn b546_without_watch_symlink_switch_waits_for_reload() {
 }
 
 /// 一時ディレクトリが Landlock の試験で許す既定のパス（`/etc` 等）の下にあるか（あれば許可の外を作れないので試験を飛ばす）
-#[cfg(target_os = "linux")]
 fn tmp_under_allowed_paths() -> bool {
     let tmp = std::env::temp_dir().canonicalize().unwrap();
     for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
@@ -682,7 +682,6 @@ fn tmp_under_allowed_paths() -> bool {
 }
 
 /// seccomp（filter）と Landlock（読み取りの許可は試験のディレクトリと実行に要る場所だけ）の節
-#[cfg(target_os = "linux")]
 fn sandbox_sections() -> &'static str {
     "[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\nenable_landlock = true\n\
      landlock_read_paths = [\"{DIR}\", \"/etc\", \"/usr\", \"/lib\", \"/lib64\"]\n\
@@ -700,7 +699,6 @@ fn sandbox_sections() -> &'static str {
 /// 以前は（`LINUX_ROOTS` が起動時に 1 回だけ作る `OnceLock` で）リロードで足したルートは dirfd の表に無く、名前で開いて最後の
 /// 読み込みで解決した先で封じ込めを検査したので、付け替えると次のリロードまで全プロトコルが 403 を返した（`watch` が無い
 /// ときは付け替えの直後の `keeps_serving`、`watch = true` のときは `follows_without_refusal` が 403 で落ちた）
-#[cfg(target_os = "linux")]
 fn run_added_by_reload(watch: bool, sandbox: bool) {
     if sandbox && tmp_under_allowed_paths() {
         return;
@@ -776,7 +774,6 @@ fn run_added_by_reload(watch: bool, sandbox: bool) {
 }
 
 /// (a) `watch` が無い: リロードで足したルートは、付け替えの後も次のリロードまで前の先を返し、リロードで新しい先へ
-#[cfg(target_os = "linux")]
 #[test]
 fn b582_route_added_by_reload_follows_a_switch_on_the_next_reload() {
     run_added_by_reload(false, false);
@@ -784,14 +781,12 @@ fn b582_route_added_by_reload_follows_a_switch_on_the_next_reload() {
 
 /// (b) `watch = true`: リロードで足したルートの付け替えを、監視がリロード無しで追う（監視は足したリロードのルートのスロットへ
 /// 新しいハンドルを置く）
-#[cfg(target_os = "linux")]
 #[test]
 fn b582_watch_follows_a_switch_of_a_route_added_by_reload() {
     run_added_by_reload(true, false);
 }
 
 /// 入れ子のルートの設定: 外側 `site`（`/*`）と、`inner` なら内側 `site/b`（`/b/*`。先に書く）
-#[cfg(target_os = "linux")]
 fn nested_config(
     ports: Ports,
     cert: &Path,
@@ -849,7 +844,6 @@ path = "{site}"
 ///
 /// 以前は外したルートが表に残り、HTTP/1.1 は外側のルートの要求でも（深い順に前方一致した）外したルートの dirfd で開いた
 /// ので、外した後に `site/b` を別のディレクトリに差し替えても、HTTP/1.1 だけ前のディレクトリ（`inner-1`）を返した
-#[cfg(target_os = "linux")]
 fn run_nested_root_removed(sandbox: bool) {
     if sandbox && tmp_under_allowed_paths() {
         return;
@@ -939,7 +933,6 @@ fn run_nested_root_removed(sandbox: bool) {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn b582_outer_root_sees_current_files_after_a_nested_root_is_removed() {
     run_nested_root_removed(false);
@@ -1325,7 +1318,6 @@ min_size = 1
 // ============================================================================
 
 /// 入れ子のルートの試験の `[server]`・`[tls]`・`[http3]`（リロードの完了を待てるようにログは info）
-#[cfg(target_os = "linux")]
 fn listeners_info(ports: Ports, cert: &Path, key: &Path) -> String {
     format!(
         r#"
@@ -1353,7 +1345,6 @@ enabled = true
 }
 
 /// root で動いているか（ディレクトリの権限が効かないので、権限で作る試験を飛ばす）
-#[cfg(target_os = "linux")]
 fn running_as_root() -> bool {
     // SAFETY: 引数の無い問い合わせ
     let root = unsafe { libc::geteuid() } == 0;
@@ -1364,10 +1355,8 @@ fn running_as_root() -> bool {
 }
 
 /// 試験の終わりに（落ちても）ディレクトリの権限を戻す（一時ディレクトリを消せるように）
-#[cfg(target_os = "linux")]
 struct RestoreMode(std::path::PathBuf);
 
-#[cfg(target_os = "linux")]
 impl Drop for RestoreMode {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
@@ -1375,14 +1364,13 @@ impl Drop for RestoreMode {
     }
 }
 
-/// B-595（Linux）: 開けない内側のルート（読み取りの権限の無い `site/pub`）の要求は 404 で、外側のルートのハンドルを借りない。
+/// B-595: 開けない内側のルート（読み取りの権限の無い `site/pub`）の要求は 404 で、外側のルートのハンドルを借りない。
 /// 内側のルートの外（外側のルートの中）を指す `pub/link -> ../private/secret.txt` を、外側のルート（`/*`）の HTTP/2・HTTP/3 で
 /// 先に求め（外側のルートの方針では返してよい）、次に内側のルート（`/inner/*`）の全プロトコルで求める。内側のルートは返さない。
 ///
 /// 以前は外側のルートの要求が外側の dirfd で開いたものを共有のキャッシュへ入れ（最も深い「登録済みの」ルートが外側だった
 /// ので共有してよいと判定した）、内側のルートの要求がヒットして 200 で返した。B-621 からはルートの開いたハンドルだけが要求を
 /// 開き、開けないルートは 404（読み込みで 1 回警告する）。探索の権限は残す（`open(O_DIRECTORY)` は断られ、名前の解決は通る）
-#[cfg(target_os = "linux")]
 #[test]
 fn b595_entry_opened_by_an_outer_route_is_not_served_to_an_unregistered_inner_route() {
     use std::os::unix::fs::PermissionsExt;
@@ -1432,7 +1420,9 @@ path = "{site}"
             .any(|l| l.contains("cannot open static root") && l.contains(&public_text)),
         "the inner root without read permission was opened, or no warning was logged\n{log}"
     );
-    // 外側のルート: 外側の中を指すリンクなので返す（高速経路で外側のハンドルから開く）
+    // 外側のルート: 外側の中を指すリンクなので返す（高速経路で外側のハンドルから開く）。探索の権限だけの `pub` を通るのは
+    // Linux（`openat2`・途中の段の `O_PATH`。B-604）だけなので、ほかの OS では外側の応答を確かめずに求めるだけ（開けた
+    // ならキャッシュに入る。内側のルートがそれを引かないことは同じに確かめる）
     let outer = [
         Proto::H2Tls,
         #[cfg(feature = "http3")]
@@ -1440,6 +1430,7 @@ path = "{site}"
     ];
     for p in outer {
         let r = fetch(p, ports, "GET", "/pub/link", &[], b"");
+        #[cfg(target_os = "linux")]
         assert!(
             r.status == 200 && r.text() == "top-secret",
             "outer route: {p:?} returned {} {:?}\n{}",
@@ -1447,6 +1438,8 @@ path = "{site}"
             r.text(),
             veil.log()
         );
+        #[cfg(not(target_os = "linux"))]
+        let _ = r;
     }
     // 内側のルート: 開けないルートは 404（外側のハンドルを借りない。以前の表の方式では 403）
     for p in all_protos() {
@@ -1469,7 +1462,6 @@ path = "{site}"
 }
 
 /// HTTP/1.1 の要求を本文の 1 バイト目まで送って止める（`len` は本文の全長。経路は見出しで決まる）
-#[cfg(target_os = "linux")]
 fn hold_request(port: u16, path: &str, len: usize) -> std::net::TcpStream {
     use std::io::Write as _;
     let mut s = connect_local(port, Duration::from_secs(5)).unwrap();
@@ -1484,7 +1476,6 @@ fn hold_request(port: u16, path: &str, len: usize) -> std::net::TcpStream {
 }
 
 /// 止めた要求の本文の残り 1 バイトを送り、閉じられるまで応答を読む
-#[cfg(target_os = "linux")]
 fn finish_request(mut s: std::net::TcpStream) -> HttpResponse {
     use std::io::{Read as _, Write as _};
     s.write_all(b"Z").unwrap();
@@ -1505,7 +1496,6 @@ fn finish_request(mut s: std::net::TcpStream) -> HttpResponse {
 ///
 /// `hold` は本文を止めておく時間。以前（取り下げた表の方式）は外したルートを猶予（60 秒）の後に表から外し、止めていた
 /// 要求は外側のルートの dirfd で開いて `pub/x` を 200 で返した（61 秒で確かめた。B-621 の票）。B-621 からは時間に依らない
-#[cfg(target_os = "linux")]
 fn run_held_request(hold: Duration) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
@@ -1595,7 +1585,6 @@ fn run_held_request(hold: Duration) {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn b621_held_request_of_a_removed_route_opens_only_beneath_its_own_root() {
     run_held_request(Duration::from_secs(2));
@@ -1608,7 +1597,6 @@ fn b621_held_request_of_a_removed_route_opens_only_beneath_its_own_root() {
 ///
 /// 以前は、2 段目（索引・兄弟）を最初の段の実体のパスから組み立て直し、そのパスを含むルートを表から選んだ（開けない内側の
 /// ルートは表の穴になり、外側のルートの dirfd で開いて秘密を 200 で返した）
-#[cfg(target_os = "linux")]
 fn run_nested_links(search_only: bool) {
     use std::os::unix::fs::PermissionsExt;
     if search_only && running_as_root() {
@@ -1717,13 +1705,11 @@ path = "{www}"
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn b621_nested_root_index_and_sibling_never_leave_the_root() {
     run_nested_links(false);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn b621_nested_root_without_read_permission_never_borrows_the_outer_root() {
     run_nested_links(true);
@@ -1778,14 +1764,13 @@ fn b604_search_only_directory_below_a_root_is_served() {
 }
 
 // ============================================================================
-// N6（B-621 の次）: リロードは監視をそのとき開いたディレクトリへ付け直す（Linux）
+// N6（B-621 の次）: リロードは監視をそのとき開いたディレクトリへ付け直す（inotify・kqueue）
 // ============================================================================
 
 /// `path` の上の段のディレクトリを名前の変更で差し替える（監視は捉えない）→ リロードで新しいディレクトリを配信する →
 /// その中のファイルを差し替える。リロードが監視を新しいディレクトリへ付け直していれば、キャッシュの有効期限（1 時間）を
 /// 待たずに新しいファイルを返す。以前はリロードの後も監視が前のディレクトリ（名前を変えた `site.old/www`）に付いたままで、
 /// 新しいディレクトリの中の変更を捉えず、有効期限まで前のファイルを返した（大きさと更新時刻を揃えるので見分けない）
-#[cfg(target_os = "linux")]
 #[test]
 fn b621_reload_moves_the_watch_to_the_directory_it_opened() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1863,4 +1848,499 @@ path = "{www}"
         1,
         "the reload did not open the new directory once\n{log}"
     );
+}
+
+/// B-621 の 2 回目: 断られたリロードは監視を動かさない。読み込みの登録は、監視の付いているのと別のディレクトリのハンドルを
+/// 記録するだけで、付け直すのは設定を入れ替えた後。以前は登録のときに付け直したので、後の段（別のルートの組み立て）で断られた
+/// リロードの後も、監視は新しいディレクトリに付いたまま、動いている設定が配る前のディレクトリの中の変更を捉えず、有効期限まで
+/// 前のファイルを返した
+#[test]
+fn b621_a_refused_reload_keeps_the_watch_on_the_directory_being_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let put = |www: &Path, text: &str| {
+        std::fs::create_dir_all(www).unwrap();
+        let tmp_file = www.join("index.html.tmp");
+        std::fs::write(&tmp_file, text).unwrap();
+        same_mtime(&tmp_file);
+        std::fs::rename(&tmp_file, www.join("index.html")).unwrap();
+    };
+    let www = dir.join("site").join("www");
+    put(&www, "release-1");
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    // `broken` は後ろに組み立てられないルート（`memory` のディレクトリ）を足す
+    let config = |broken: bool| {
+        let extra = if broken {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/m/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\nmode = \"memory\"\n",
+                tp(&dir)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{listeners}
+[performance]
+open_file_cache_enabled = true
+open_file_cache_watch = true
+open_file_cache_valid_duration_secs = 3600
+[static_file_cache]
+enabled = true
+watch = true
+valid_duration_secs = 3600
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{www}"
+{extra}"#,
+            listeners = listeners_info(ports, &cert, &key),
+            www = tp(&www),
+        )
+    };
+    let veil = spawn_config(&dir, ports, &config(false));
+    let serves = |want: &str, what: &str| {
+        let mut last = Vec::new();
+        let ok = wait_until(FOLLOW_WAIT, || {
+            last = fetch_all(ports);
+            last.iter()
+                .all(|(_, status, body)| *status == 200 && body == want)
+        });
+        assert!(
+            ok,
+            "{what}: not every protocol returned 200 {want:?} within {FOLLOW_WAIT:?}: {last:?}\n{}",
+            veil.log()
+        );
+    };
+    serves("release-1", "at startup");
+    // 監視の付いていない上の段（`site`）を名前の変更で差し替え、新しい `site/www` を作ってから、断られるリロードをする
+    std::fs::rename(dir.join("site"), dir.join("site.old")).unwrap();
+    put(&www, "release-2");
+    std::fs::write(dir.join("config.toml"), config(true)).unwrap();
+    const FAILED: &str = "Failed to reload configuration";
+    let before = veil.log().matches(FAILED).count();
+    veil.sighup();
+    let refused = || veil.log().matches(FAILED).count() > before;
+    assert!(
+        wait_until(Duration::from_secs(20), refused),
+        "the reload with an unbuildable route was not refused\n{}",
+        veil.log()
+    );
+    // 動いている設定は前のディレクトリ（`site.old/www`）を配り続ける。その中の差し替えを監視が捉える
+    serves("release-1", "after the refused reload");
+    put(&dir.join("site.old").join("www"), "release-3");
+    serves(
+        "release-3",
+        "after replacing a file in the directory the running configuration serves",
+    );
+}
+
+// ============================================================================
+// B-621 の 2 回目: 1 つのファイルのルート（`path` がファイル）は、ファイルのあるディレクトリのルートを、その 1 つの名前に
+// 限ったもの。名前は要求のたびにディレクトリの下で開く: ディレクトリの中のリンクはたどり（付け替えは監視が追う）、
+// 外へ出るリンクは開かない（読み込みのときなら設定の誤り、後から付け替えられたら 404）。`Content-Type` は設定に書いた
+// 名前から決める
+// ============================================================================
+
+/// 監視が追うまで待つ上限（debug ビルド・全プロトコル）
+const SINGLE_FILE_WAIT: Duration = Duration::from_secs(20);
+/// 読み込みが外へ出るリンクを断るときの文言
+const LEAVES_ITS_DIRECTORY: &str = "outside the directory that holds it";
+
+/// `site/v1.bin`・`site/v2.bin`・`outside/secret.txt` を作り、`site/robots.txt -> v1.bin` にする
+fn single_file_tree(dir: &Path) {
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    std::fs::write(dir.join("site/v1.bin"), "robots-v1").unwrap();
+    std::fs::write(dir.join("site/v2.bin"), "robots-v2").unwrap();
+    std::fs::write(dir.join("outside/secret.txt"), "secret").unwrap();
+    point_robots(dir, Path::new("v1.bin"));
+}
+
+/// `site/robots.txt` を `target` へ付け替える（名前の差し替えで原子的に）
+fn point_robots(dir: &Path, target: &Path) {
+    let tmp = dir.join("site/robots.txt.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp).unwrap();
+    std::fs::rename(&tmp, dir.join("site/robots.txt")).unwrap();
+}
+
+/// `/robots.txt` を 1 つのファイルのルート（`site/robots.txt`）で配る設定。`caches` はキャッシュを有効にし、`watch` も
+/// それに付ける（有効期限は長くし、監視が無ければ前の結果を返し続ける）
+fn single_file_config(
+    ports: Ports,
+    cert: &Path,
+    key: &Path,
+    dir: &Path,
+    caches: bool,
+    watch: bool,
+) -> String {
+    format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+allow_h2c = true
+http2_enabled = true
+threads = 2
+[logging]
+level = "info"
+[tls]
+cert_path = "{cert}"
+key_path = "{key}"
+ktls_enabled = false
+[http3]
+enabled = true
+[performance]
+open_file_cache_enabled = {caches}
+open_file_cache_watch = {watch}
+open_file_cache_valid_duration_secs = 3600
+[static_file_cache]
+enabled = {caches}
+watch = {watch}
+valid_duration_secs = 3600
+[[route]]
+[route.conditions]
+path = "/robots.txt"
+[route.action]
+type = "File"
+path = "{robots}"
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "no-file-route"
+"#,
+        tls = ports.tls,
+        clear = ports.clear,
+        cert = tp(cert),
+        key = tp(key),
+        robots = tp(&dir.join("site/robots.txt")),
+    )
+}
+
+/// 全プロトコルで `/robots.txt` の (プロトコル, status, 本文, Content-Type)
+fn fetch_robots(ports: Ports) -> Vec<(Proto, u16, String, String)> {
+    all_protos()
+        .into_iter()
+        .map(|p| {
+            let r = fetch(p, ports, "GET", "/robots.txt", &[], b"");
+            let ct = r.header("content-type").unwrap_or_default().to_string();
+            (p, r.status, r.text(), ct)
+        })
+        .collect()
+}
+
+/// 全プロトコルが `status`（200 なら本文 `want`）を返すまで待つ。待つ間にルートの外のファイルを返したら落とす
+fn wait_robots(ports: Ports, status: u16, want: &str, what: &str, veil: &VeilProcess) {
+    let mut last = Vec::new();
+    let ok = wait_until(SINGLE_FILE_WAIT, || {
+        last = fetch_robots(ports);
+        for (p, _, body, _) in &last {
+            assert!(
+                !body.contains("secret"),
+                "{what}: {p:?} served a file outside the directory of the single-file route\n{}",
+                veil.log()
+            );
+        }
+        last.iter()
+            .all(|(_, s, body, _)| *s == status && (status != 200 || body == want))
+    });
+    assert!(
+        ok,
+        "{what}: not every protocol returned {status} {want:?} within {SINGLE_FILE_WAIT:?}: {last:?}\n{}",
+        veil.log()
+    );
+}
+
+/// ディレクトリの中のリンクはたどり、その付け替えは監視がリロード無しで追う。外へ出るリンク（相対・絶対）に付け替え
+/// られたら 404（ディレクトリの外を開かない）、中へ戻せばまた配る。`Content-Type` は設定に書いた名前（`.txt`）から。
+///
+/// 以前は読み込みのときに `path` を正規化してリンクの先（`v1.bin`）を持ったので、`Content-Type` は先の名前から決まり、
+/// 名前の付け替えはリロードするまで見えず、外へ出るリンクもそのまま配った
+#[test]
+fn b621_single_file_route_follows_a_link_inside_its_directory_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    single_file_tree(&dir);
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let veil = spawn_config(
+        &dir,
+        ports,
+        &single_file_config(ports, &cert, &key, &dir, true, true),
+    );
+    for (p, status, body, ct) in fetch_robots(ports) {
+        assert!(
+            status == 200 && body == "robots-v1" && ct.starts_with("text/plain"),
+            "at startup: {p:?} returned {status} {body:?} ({ct}), want 200 \"robots-v1\" (text/plain from the configured name)\n{}",
+            veil.log()
+        );
+    }
+    point_robots(&dir, Path::new("v2.bin"));
+    wait_robots(
+        ports,
+        200,
+        "robots-v2",
+        "after retargeting the link inside the directory (no reload)",
+        &veil,
+    );
+    point_robots(&dir, Path::new("../outside/secret.txt"));
+    wait_robots(
+        ports,
+        404,
+        "",
+        "after retargeting the link outside the directory (relative)",
+        &veil,
+    );
+    point_robots(&dir, &dir.join("site/v1.bin"));
+    wait_robots(
+        ports,
+        200,
+        "robots-v1",
+        "after pointing the link back inside (absolute)",
+        &veil,
+    );
+    point_robots(&dir, &dir.join("outside/secret.txt"));
+    wait_robots(
+        ports,
+        404,
+        "",
+        "after retargeting the link outside the directory (absolute)",
+        &veil,
+    );
+    point_robots(&dir, Path::new("v2.bin"));
+    wait_robots(
+        ports,
+        200,
+        "robots-v2",
+        "after pointing the link back",
+        &veil,
+    );
+}
+
+/// 読み込みのときに外へ出るリンクは設定の誤り（`veil -t`・起動・リロード）。断ったリロードの後も、動いている設定は
+/// ディレクトリの外を開かない（キャッシュ無しで 404）
+#[test]
+fn b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    single_file_tree(&dir);
+    point_robots(&dir, Path::new("../outside/secret.txt"));
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        single_file_config(ports, &cert, &key, &dir, false, false),
+    )
+    .unwrap();
+    // veil -t
+    let out = std::process::Command::new(veil_bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.code() == Some(1) && all.contains(LEAVES_ITS_DIRECTORY),
+        "veil -t accepted a single-file route whose link leaves its directory ({:?}):\n{all}",
+        out.status
+    );
+    // 起動
+    let mut veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    let status = veil.wait_exit(Duration::from_secs(30));
+    assert!(
+        status.is_some_and(|s| !s.success()),
+        "veil started with a single-file route whose link leaves its directory ({status:?})\n{}",
+        veil.log()
+    );
+    assert!(veil.log().contains(LEAVES_ITS_DIRECTORY), "{}", veil.log());
+    drop(veil);
+    // リロード: 中を指して起動し、外へ付け替えてからリロードする
+    point_robots(&dir, Path::new("v1.bin"));
+    let ports = Ports::alloc();
+    let veil = spawn_config(
+        &dir,
+        ports,
+        &single_file_config(ports, &cert, &key, &dir, false, false),
+    );
+    wait_robots(ports, 200, "robots-v1", "at startup", &veil);
+    point_robots(&dir, Path::new("../outside/secret.txt"));
+    const FAILED: &str = "Failed to reload configuration";
+    let before = veil.log().matches(FAILED).count();
+    veil.sighup();
+    let refused = || veil.log().matches(FAILED).count() > before;
+    assert!(
+        wait_until(Duration::from_secs(20), refused),
+        "the reload accepted a single-file route whose link leaves its directory\n{}",
+        veil.log()
+    );
+    assert!(veil.log().contains(LEAVES_ITS_DIRECTORY), "{}", veil.log());
+    wait_robots(
+        ports,
+        404,
+        "",
+        "after the refused reload (the running configuration)",
+        &veil,
+    );
+}
+
+// ============================================================================
+// B-621 の 2 回目（見直し S2）: Kubernetes の ConfigMap・Secret のボリュームの形（本番で最も多い、リンクの 1 つのファイル）。
+// `cm/..ts1/robots.txt`、`cm/..data -> ..ts1`、`cm/robots.txt -> ..data/robots.txt`。kubelet は新しい版を `..ts2` に
+// 書き、`..data_tmp -> ..ts2` を作って `..data` の上へ名前を差し替え、`..ts1` を消す。1 つのファイルのルート
+// （`cm/robots.txt`）とディレクトリのルート（`cm`）の両方: 設定は読み込め（リンクはディレクトリの中にとどまる）、
+// `watch = true` なら更新をすぐ、無ければキャッシュの有効期限の後に配る。`..` で始まる名前は `..` ではないので断らない。
+// 1 段ずつ開く OS（openat2 の無い OS）では名前のリンクを手掛かりの経路（`open_by_hint`）で開く
+// ============================================================================
+
+/// `cm/..ts1/robots.txt`（`configmap-v1`）・`cm/..data -> ..ts1`・`cm/robots.txt -> ..data/robots.txt` を作る
+fn configmap_tree(dir: &Path) {
+    let cm = dir.join("cm");
+    std::fs::create_dir_all(cm.join("..ts1")).unwrap();
+    std::fs::write(cm.join("..ts1/robots.txt"), "configmap-v1").unwrap();
+    std::os::unix::fs::symlink("..ts1", cm.join("..data")).unwrap();
+    std::os::unix::fs::symlink("..data/robots.txt", cm.join("robots.txt")).unwrap();
+}
+
+/// kubelet の更新と同じ手順で `configmap-v2` にする
+fn configmap_update(dir: &Path) {
+    let cm = dir.join("cm");
+    std::fs::create_dir_all(cm.join("..ts2")).unwrap();
+    std::fs::write(cm.join("..ts2/robots.txt"), "configmap-v2").unwrap();
+    std::os::unix::fs::symlink("..ts2", cm.join("..data_tmp")).unwrap();
+    std::fs::rename(cm.join("..data_tmp"), cm.join("..data")).unwrap();
+    std::fs::remove_dir_all(cm.join("..ts1")).unwrap();
+}
+
+/// `/robots.txt` を 1 つのファイルのルート（`cm/robots.txt`）、`/cm/*` をディレクトリのルート（`cm`）で配る設定。
+/// キャッシュは両方とも有効で、有効期限は `valid_secs`
+fn configmap_config(
+    ports: Ports,
+    cert: &Path,
+    key: &Path,
+    dir: &Path,
+    watch: bool,
+    valid_secs: u32,
+) -> String {
+    format!(
+        r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+allow_h2c = true
+http2_enabled = true
+threads = 2
+[logging]
+level = "info"
+[tls]
+cert_path = "{cert}"
+key_path = "{key}"
+ktls_enabled = false
+[http3]
+enabled = true
+[performance]
+open_file_cache_enabled = true
+open_file_cache_watch = {watch}
+open_file_cache_valid_duration_secs = {valid_secs}
+[static_file_cache]
+enabled = true
+watch = {watch}
+valid_duration_secs = {valid_secs}
+[[route]]
+[route.conditions]
+path = "/robots.txt"
+[route.action]
+type = "File"
+path = "{robots}"
+[[route]]
+[route.conditions]
+path = "/cm/*"
+[route.action]
+type = "File"
+path = "{cm}"
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "no-file-route"
+"#,
+        tls = ports.tls,
+        clear = ports.clear,
+        cert = tp(cert),
+        key = tp(key),
+        robots = tp(&dir.join("cm/robots.txt")),
+        cm = tp(&dir.join("cm")),
+    )
+}
+
+/// 全プロトコルが `path` に 200 `want` を返すまで待つ
+fn wait_serves_at(ports: Ports, path: &str, want: &str, what: &str, veil: &VeilProcess) {
+    let mut last = Vec::new();
+    let ok = wait_until(SINGLE_FILE_WAIT, || {
+        last = all_protos()
+            .into_iter()
+            .map(|p| {
+                let r = fetch(p, ports, "GET", path, &[], b"");
+                (p, r.status, r.text())
+            })
+            .collect::<Vec<_>>();
+        last.iter().all(|(_, s, body)| *s == 200 && body == want)
+    });
+    assert!(
+        ok,
+        "{what}: {path}: not every protocol returned 200 {want:?} within {SINGLE_FILE_WAIT:?}: {last:?}\n{}",
+        veil.log()
+    );
+}
+
+fn run_configmap(watch: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    configmap_tree(&dir);
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    // 監視があれば有効期限は長く（監視だけが追う）、無ければ短く（期限が切れてから追う）
+    let valid_secs = if watch { 3600 } else { 2 };
+    let veil = spawn_config(
+        &dir,
+        ports,
+        &configmap_config(ports, &cert, &key, &dir, watch, valid_secs),
+    );
+    for path in ["/robots.txt", "/cm/robots.txt"] {
+        wait_serves_at(ports, path, "configmap-v1", "at startup", &veil);
+    }
+    configmap_update(&dir);
+    let what = if watch {
+        "after the kubelet's update (watch = true)"
+    } else {
+        "after the kubelet's update (no watch, once the cached entry expires)"
+    };
+    for path in ["/robots.txt", "/cm/robots.txt"] {
+        wait_serves_at(ports, path, "configmap-v2", what, &veil);
+    }
+}
+
+#[test]
+fn b621_kubernetes_configmap_volume_update_is_followed_by_the_watch() {
+    run_configmap(true);
+}
+
+#[test]
+fn b621_kubernetes_configmap_volume_update_is_served_once_the_cache_expires() {
+    run_configmap(false);
 }
