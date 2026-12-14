@@ -817,6 +817,22 @@ thread_local! {
     static H3_MAX_FIELD_SECTION_SIZE: Cell<u64> = const { Cell::new(DEFAULT_MAX_FIELD_SECTION_SIZE) };
     /// ワーカーの `[http3] enable_connect_protocol`（接続ごとの `h3::Config` と要求の検査に使う。F-288）
     static H3_EXTENDED_CONNECT: Cell<bool> = const { Cell::new(false) };
+    /// ワーカーが受けているソケットのアドレス（Proxy-Wasm の `destination.address`。ワーカーのスレッドは 1 つのソケットを
+    /// 受ける。B-562）
+    #[cfg(feature = "wasm")]
+    static H3_LOCAL_ADDR: Cell<Option<SocketAddr>> = const { Cell::new(None) };
+}
+
+/// ワーカーの起動時に受けているソケットのアドレスを入れる（B-562）
+#[cfg(feature = "wasm")]
+pub(crate) fn configure_local_addr(addr: SocketAddr) {
+    H3_LOCAL_ADDR.with(|c| c.set(Some(addr)));
+}
+
+/// ワーカーが受けているソケットのアドレス（B-562。Wasm のルートの要求の属性）
+#[cfg(feature = "wasm")]
+pub(crate) fn worker_local_addr() -> Option<SocketAddr> {
+    H3_LOCAL_ADDR.with(Cell::get)
 }
 
 /// ワーカーの起動時に `[http3] max_field_section_size` を入れる（B-255）。
@@ -2356,8 +2372,10 @@ impl Http3Handler {
                             )
                         })
                         .collect(),
-                    client_ip: std::rc::Rc::from(self.client_ip.as_str()),
+                    client_ip: self.client_ip,
                     client_addr: self.peer_addr,
+                    #[cfg(all(feature = "wasm", feature = "http2"))]
+                    h2_client: None,
                     redirect_https: None,
                     #[cfg(feature = "handler")]
                     tls: true,
@@ -2548,7 +2566,7 @@ impl Http3Handler {
         #[cfg(feature = "wasm")]
         if _modules
             .as_deref()
-            .map(|m: &Vec<crate::wasm_plugin_config::ModuleRef>| !m.is_empty())
+            .map(|m: &crate::wasm_plugin_config::ModuleList| !m.is_empty())
             .unwrap_or(false)
         {
             return self.classify_buffer(&config, route, None);
@@ -4952,7 +4970,7 @@ mod tests {
     fn test_b38_apply_h3_wasm_empty_modules_passthrough() {
         let modules = crate::wasm_plugin_config::WasmModules::default();
         let headers = vec![(b"x-a".to_vec(), b"1".to_vec())];
-        let out = futures::executor::block_on(apply_h3_wasm_response_headers(
+        let out = futures::executor::block_on(apply_h3_wasm_response_headers::<true>(
             &modules,
             200,
             headers.clone(),

@@ -385,8 +385,16 @@ async fn serve_h2(ds: DownStream, acc: Vec<u8>, who: Arc<AdminPeer>) {
     }
     let mut metric = crate::metrics::ActiveConnectionMetric::new(false);
     let ip = who.peer.ip().to_string();
+    let client = crate::proxy::H2ClientConn::new(&ip, who.peer, conn.raw_fd());
     let svc = AdminH2 { who };
-    let _ = crate::proxy::handle_http2_requests_with(&mut conn, &ip, &mut metric, None, &svc).await;
+    let _ = crate::proxy::handle_http2_requests_with(
+        &mut conn,
+        client.client(),
+        &mut metric,
+        None,
+        &svc,
+    )
+    .await;
 }
 
 pub fn route(

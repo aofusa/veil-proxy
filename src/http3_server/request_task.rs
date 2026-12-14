@@ -167,7 +167,7 @@ pub(super) async fn h3_tunnel_task(
     let authority = req.authority.clone();
     let path = req.path.clone();
     let start = req.start;
-    let client_ip = req.client_ip.clone();
+    let client_ip = req.client_ip;
     let user_agent = req
         .headers
         .iter()
@@ -190,7 +190,7 @@ pub(super) async fn h3_tunnel_task(
             status,
             sent,
             start,
-            &client_ip,
+            client_ip.as_str(),
             "",
         );
     }
@@ -424,6 +424,56 @@ pub(super) fn pack_h3_request_headers(
         .chain(added.iter())
         .collect();
     pack_resp_headers(&refs, None)
+}
+
+/// Wasm のルートの要求の属性のうち、接続の両端（B-562）と大きさ（B-563）を、ルートのモジュールのどれかが読める群の分だけ
+/// 作って置く（呼び出し元が、群の無いルートでは前と同じ値だけを置く。この関数はインライン化しない: 呼び出し元の要求ごとの
+/// 経路に、群のあるルートの組み立てを載せない）
+#[cfg(feature = "wasm")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // 理由: 要求のタスクの局所変数をそのまま借りる（構造体に詰めると群の無いルートでも組み立てる）
+fn h3_set_wasm_request_info(
+    modules_to_apply: &crate::wasm_plugin_config::WasmModules,
+    authority: &[u8],
+    start: std::time::Instant,
+    notify: &crate::http3_stream::ConnWaker,
+    peer: SocketAddr,
+    header_block: usize,
+    content_length: usize,
+    body_len: usize,
+    attrs: u8,
+) {
+    use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+    use crate::wasm::{request_str, RequestStr};
+    let info = crate::wasm::RequestInfo {
+        authority: request_str(RequestStr::Authority, authority, ""),
+        scheme: "https",
+        protocol: "HTTP/3",
+        // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
+        start,
+        // B-562: 接続の相手と、ワーカーが受けているソケットのアドレス（接続ごとに 1 つ作ったものの参照）
+        conn: if attrs & (SOURCE | DESTINATION) != 0 {
+            Some(notify.wasm_conn(peer, super::worker_local_addr()))
+        } else {
+            None
+        },
+        attrs,
+    };
+    if attrs & SIZES != 0 {
+        // B-563: 復号した要求ヘッダの名前と値の長さの和（擬似ヘッダを含む。検査のために前から数えている）、`content-length`
+        // （無ければ 0）と、受け終えた本文（要求ヘッダの段には見せず、本文の段・その後の段で見せる）
+        modules_to_apply.set_request_info_and_sizes(
+            info,
+            crate::wasm::RequestSizes {
+                header: u32::try_from(header_block).unwrap_or(u32::MAX),
+                content_length: content_length as u64,
+                body: body_len as u64,
+                received: 0,
+            },
+        );
+    } else {
+        modules_to_apply.set_request_info(info);
+    }
 }
 
 impl H3BufferedTask {
@@ -1052,15 +1102,36 @@ impl H3BufferedTask {
                     use crate::wasm::{request_str, RequestStr};
                     let ip_arc =
                         request_str(RequestStr::ClientIp, self.client_ip.as_str().as_bytes(), "");
-                    modules_to_apply.set_request_info(crate::wasm::RequestInfo {
-                        authority: request_str(RequestStr::Authority, authority, ""),
-                        scheme: "https",
-                        protocol: "HTTP/3",
-                        // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
-                        start: start_time,
-                        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
-                        client_ip: ip_arc.clone(),
-                    });
+                    // B-562・B-563: どのモジュールも接続・大きさの属性を読めないルート（既定の `allowed_properties`）は前と
+                    // 同じ値だけを置く（群の検査 1 回のほかは前と同じ）。読めるルートはインライン化しない関数で組み立てる
+                    let attrs = modules_to_apply.attrs();
+                    {
+                        use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+                        if attrs & (SOURCE | DESTINATION | SIZES) == 0 {
+                            modules_to_apply.set_request_info(crate::wasm::RequestInfo {
+                                authority: request_str(RequestStr::Authority, authority, ""),
+                                scheme: "https",
+                                protocol: "HTTP/3",
+                                // `request.time`（F-338。アクセスログと同じ要求の開始時刻。Wasm のルートは本文を受け終えて
+                                // からタスクを始めるので、本文を複数の周回で受けた要求は最初のバイトより後になる）
+                                start: start_time,
+                                conn: None,
+                                attrs,
+                            });
+                        } else {
+                            h3_set_wasm_request_info(
+                                &modules_to_apply,
+                                authority,
+                                start_time,
+                                &self.notify,
+                                self.peer_addr,
+                                header_block,
+                                content_length,
+                                request_body.len(),
+                                attrs,
+                            );
+                        }
+                    }
                     *wasm_modules_to_apply = Some(modules_to_apply.clone());
 
                     let headers_vec: Vec<(Vec<u8>, Vec<u8>)> = headers
@@ -1853,7 +1924,7 @@ impl H3BufferedTask {
                 #[cfg(feature = "wasm")]
                 if let Some(modules) = wasm_modules {
                     if !modules.is_empty() {
-                        match apply_h3_wasm_response_headers(
+                        match apply_h3_wasm_response_headers::<true>(
                             modules,
                             status_code,
                             resp_header_store,
@@ -2350,7 +2421,8 @@ impl H3BufferedTask {
                 .iter()
                 .map(|(k, v)| (k.to_vec(), v.to_vec()))
                 .collect();
-            let store = match apply_h3_wasm_response_headers(modules, status, store).await {
+            let store = match apply_h3_wasm_response_headers::<false>(modules, status, store).await
+            {
                 Ok(s) => s,
                 // 応答ヘッダの段のローカルレスポンス（B-300）
                 Err(resp) => {

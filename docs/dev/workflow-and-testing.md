@@ -73,6 +73,10 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `cargo test --lib --no-default-features --features http2`・`cargo test --lib --no-default-features --features http2,http3` も回す
   （B-607。依存をビルド済みの target なら 3 つで 1 分ほど。平文のリスナーは `http2` が要るので、平文のリスナーで設定を組む試験にも
   `http2` の `cfg` が要る。`cfg` で使われなくなる助け・定数にも同じ `cfg` を付ける〈`--no-default-features` の clippy が dead code で落ちる〉）。
+- **締切・期限を試す単体試験は実時間に頼らない。** BSD の VM（Pulley のインタープリタ）で単体の全部を並列に回すと、Linux で数 ms の
+  段が数秒〜数十秒かかり、時間の窓が正しい理由で過ぎて、別の退行として失敗する。Proxy-Wasm のエポックは試験のビルドだけ
+  専用スレッドを止められる（`metering::Ticker::hold`。B-680）。止められないものは、かかった時間を測り、窓を超えた回は見える
+  注記で終える（黙って通さない）。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
 - **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
   `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら
@@ -118,6 +122,20 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 同じバイナリの A/A の広がりが判定したい差より大きい機械（共有の計測機は 10〜20% 動く）では、rps と CPU 時間でなく
   ユーザー空間の要求あたりの命令数（`proxy_ab.py` の `insn_per_req`。1% ほどに収まる）で比べる。システムコールの費用は含まないので
   `sys_us_per_req` で別に見る（F-357）。
+- release（`[profile.release]` は cargo 既定の `codegen-units = 16`・thin-local LTO）では、変えていない関数の命令数が要求あたり
+  数十〜数百命令動く。コード生成単位の効果で、変えていない関数の間でインライン化が入れ替わる（B-562 の第 2 段の callgrind:
+  ランタイムのタイマーの `Sleep::poll` −257 と `TimerState::register` +178 等、HPACK の `StaticTable::find_exact` −622 と `name_range`
+  +343・`encode` +192、HTTP/1.1 の接続のループは release で +88・dist で +5）。要求あたり数十命令の差の採否は `--profile dist`
+  （fat LTO・`codegen-units = 1`）のビルドで判定し、release の値も並べて書く。dist でも次は動く:
+  - 同じバイナリを 2 回 callgrind に掛けた A/A（dist は同じソースをビルドし直しても同じバイナリになる）で、合計は HTTP/1.1 で
+    1〜75、HTTP/2 で 35〜50 命令、関数ではランタイムのタイマー・実行器・HPACK の符号化（±20〜30）。HTTP/3 は送信の束ね方で合計が
+    数千命令、`process_h3_events` も ±35 動くので、関数ごとに A/A と並べ、合計では判定しない。
+  - インライン化される小さな関数を変えると、それを取り込む関数のレジスタの割り当てが変わる（`IpStr::as_str` の範囲の検査を
+    外すと HTTP/3 の `process_h3_events` でメモリの読みが要求あたり 39 増えた）。
+  - 呼び出しの連なりの上の関数のスタックの枠の大きさが変わると、下の関数がスタックの配列に掛ける `memset`・`memcpy` の宛先の
+    整列が変わり、同じ大きさでも命令数が動く（HTTP/1.1 の 512 バイトの `memset` で +7。`serve_cleartext` の枠が変わった）。
+  dist のビルドを callgrind で関数ごとに見るときは記号を残す（`--config 'profile.dist.strip=false'`。記号の除去はコード生成を
+  変えない）。
 - ループバックではサーバの `send(2)` が相手の受信と起床の費用を払う。負荷ツールが回り続ける（`epoll_wait(0)`）とこの費用が消えて
   サーバのシステム時間が半分になるので、固定レートは次の予定まで眠り、全接続を順に使う（`tools/perf/veil-load`。F-295）。
 - 要求あたりの命令数（`insn_per_req`）も計測機の状態で動く。同じ計測の中で、同じバイナリの epoll の `h1_proxy` が、計測機が混んで

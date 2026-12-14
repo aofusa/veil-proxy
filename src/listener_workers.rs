@@ -554,8 +554,14 @@ async fn serve_cleartext(mut stream: TcpStream, peer_addr: SocketAddr, id: usize
 
     match protocol_type {
         ProtocolType::H2C if policy.allow_h2c => {
-            handle_h2c_connection(stream, client_ip.as_str(), initial_data, policy.redirect())
-                .await;
+            handle_h2c_connection(
+                stream,
+                client_ip.as_str(),
+                peer_addr,
+                initial_data,
+                policy.redirect(),
+            )
+            .await;
         }
         ProtocolType::H2C => {
             // allow_h2c = false: GOAWAY(PROTOCOL_ERROR) で閉じる（B-102 の作法）

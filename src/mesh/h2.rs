@@ -88,8 +88,15 @@ where
         ctx: std::cell::RefCell::new(ctx.clone()),
     };
     let ip = ctx.peer.ip().to_string();
-    if let Err(e) =
-        crate::proxy::handle_http2_requests_with(&mut conn, &ip, &mut metric, None, &svc).await
+    let client = crate::proxy::H2ClientConn::new(&ip, ctx.peer, conn.raw_fd());
+    if let Err(e) = crate::proxy::handle_http2_requests_with(
+        &mut conn,
+        client.client(),
+        &mut metric,
+        None,
+        &svc,
+    )
+    .await
     {
         ftlog::debug!("[mesh] h2 connection: {}", e);
     }

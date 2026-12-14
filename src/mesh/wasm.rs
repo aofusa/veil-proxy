@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub struct MeshWasm {
     pub name: String,
     engine: Arc<FilterEngine>,
-    modules: Arc<Vec<ModuleRef>>,
+    modules: Arc<crate::wasm_plugin_config::ModuleList>,
 }
 
 impl std::fmt::Debug for MeshWasm {
@@ -82,7 +82,9 @@ pub fn load(
     Ok(MeshWasm {
         name: name.to_string(),
         engine: Arc::new(engine),
-        modules: Arc::new(vec![ModuleRef::from_name(name)]),
+        modules: Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+            ModuleRef::from_name(name),
+        ])),
     })
 }
 

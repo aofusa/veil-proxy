@@ -8,7 +8,7 @@
 //! - `response.code`・応答ヘッダの表の `:status` は送った応答のステータス
 //! - ローカル応答の応答ヘッダが読める。ログの段の表への書き込みは `BadArgument` で、送る応答は変わらない（ログの段が
 //!   トラップしても）
-//! - `source.address` はクライアントのアドレス
+//! - `source.address` はクライアントのアドレス（`ip:port`）
 //! - プロキシした応答のヘッダは見せない（第 1 段。`/px` の上流は `x-l: u` を付けて返す）
 //!
 //! モジュールはログの段の値を共有データ（モジュールの名前ごと。インスタンス・ワーカーをまたいで残る）に書き、
@@ -485,7 +485,12 @@ fn run(proto: Proto) {
             // ローカル応答のヘッダは読める（プロキシした応答・veil の応答のヘッダは見せない）
             assert_eq!(rec.header, local.unwrap_or(""), "{proto:?} {what}: {rec:?}");
             assert_eq!(rec.write, BAD_ARGUMENT, "{proto:?} {what}: {rec:?}");
-            assert_eq!(rec.source, "127.0.0.1", "{proto:?} {what}: {rec:?}");
+            // B-562: 接続の相手の `ip:port`（ポートはクライアントの一時ポート）
+            let port = rec.source.strip_prefix("127.0.0.1:").map(str::parse::<u16>);
+            assert!(
+                matches!(port, Some(Ok(p)) if p > 0),
+                "{proto:?} {what}: {rec:?}"
+            );
         };
         for case in &CASES {
             let what = format!("/{set}/{}", case.tag);

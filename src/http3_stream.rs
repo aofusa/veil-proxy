@@ -80,10 +80,28 @@ pub(crate) type ConnKey = Rc<quiche::ConnectionId<'static>>;
 /// 分からず全接続を駆動していた）。`Rc<RefCell<..>>` は本クレートの `ConnectionMap` と
 /// 同じ単一スレッド・ロックフリー方針。
 ///
-/// F-161: 要素は `(ConnKey, Rc<Cell<bool>>)`。第 2 要素は当該接続の `ConnWaker::queued`
-/// フラグ（全クローンで共有）で、drain 時に `false` へ戻すことでコアレッシングする
+/// F-161: 要素は `(ConnKey, Rc<ConnShared>)`。第 2 要素は当該接続の共有の状態（全クローンで共有）で、
+/// drain 時にその `queued` フラグを `false` へ戻すことでコアレッシングする
 /// （詳細は [`ConnWaker`] のドキュメントを参照）。
-pub(crate) type WakeQueue = Rc<RefCell<VecDeque<(ConnKey, Rc<Cell<bool>>)>>>;
+pub(crate) type WakeQueue = Rc<RefCell<VecDeque<(ConnKey, Rc<ConnShared>)>>>;
+
+/// 接続ごとに 1 つ、その接続の [`ConnWaker`] のすべてのクローンで共有する状態（接続の生成時に 1 回だけ確保する）。
+pub(crate) struct ConnShared {
+    /// F-161: 既に `wake_queue` へ自 cid を積んであるか。メインループが drain するときに false へ戻す。
+    queued: Cell<bool>,
+    /// 接続の両端（Proxy-Wasm の `source.*`・`destination.*`。B-562）。それを読めるモジュールのルートの要求が最初に
+    /// 来たときに作り、同じ接続の後の要求は参照を使う（[`ConnWaker::wasm_conn`]）
+    #[cfg(feature = "wasm")]
+    wasm_conn: RefCell<Option<std::sync::Arc<crate::wasm::ConnAddrs>>>,
+}
+
+impl ConnShared {
+    /// メインループが起床キューから取り出した（次の `notify()` は再びキューへ積む）
+    #[inline]
+    pub(crate) fn drained(&self) {
+        self.queued.set(false);
+    }
+}
 
 /// バックエンドタスク → メインループの起床通知を per-connection 化したラッパー（F-151）。
 ///
@@ -94,7 +112,7 @@ pub(crate) type WakeQueue = Rc<RefCell<VecDeque<(ConnKey, Rc<Cell<bool>>)>>>;
 ///
 /// F-161: レスポンスボディのチャンクごとに `notify()` が呼ばれるが、メインループが
 /// drain するまでは 2 回目以降の push は完全な無駄（`mark_dirty` は `dirty` フラグにより
-/// 2 回目以降は何もしない）。`queued`（接続ごとに共有する `Rc<Cell<bool>>`）で
+/// 2 回目以降は何もしない）。`queued`（接続ごとに共有する [`ConnShared`] のフラグ）で
 /// 「既に `wake_queue` へ自 cid を積んである」ことを表し、積んである間は push を省く。
 #[derive(Clone)]
 pub(crate) struct ConnWaker {
@@ -104,9 +122,8 @@ pub(crate) struct ConnWaker {
     wake_queue: WakeQueue,
     /// メインループの select を起こす実体。
     notify: H3Notify,
-    /// F-161: 既に `wake_queue` へ自 cid を積んであるか（接続内の全クローンで共有）。
-    /// メインループが drain するときに false へ戻す。
-    queued: Rc<Cell<bool>>,
+    /// 接続内の全クローンで共有する状態（F-161 の `queued` フラグ・B-562 の接続の両端）。
+    shared: Rc<ConnShared>,
 }
 
 impl ConnWaker {
@@ -115,7 +132,34 @@ impl ConnWaker {
             cid,
             wake_queue,
             notify,
-            queued: Rc::new(Cell::new(false)),
+            shared: Rc::new(ConnShared {
+                queued: Cell::new(false),
+                #[cfg(feature = "wasm")]
+                wasm_conn: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// 接続の両端（Proxy-Wasm の `source.*`・`destination.*`。B-562）。接続で最初に要るときに作り、後の要求は同じものの
+    /// 参照を返す。相手のアドレスが変わった（QUIC の接続の移動）ら作り直す。`local` はワーカーが受けているソケットの
+    /// アドレス（読むのにシステムコールが要らないので、いつも入れる）。IPv4 射影のアドレスは IPv4 にする（比べるのも
+    /// IPv4 にした値で。[`crate::wasm::ConnAddrs::new`]）
+    #[cfg(feature = "wasm")]
+    #[inline(never)]
+    pub(crate) fn wasm_conn(
+        &self,
+        peer: std::net::SocketAddr,
+        local: Option<std::net::SocketAddr>,
+    ) -> std::sync::Arc<crate::wasm::ConnAddrs> {
+        let peer = crate::wasm::canonical_addr(peer);
+        let mut conn = self.shared.wasm_conn.borrow_mut();
+        match &*conn {
+            Some(c) if c.peer == peer => c.clone(),
+            _ => {
+                let c = std::sync::Arc::new(crate::wasm::ConnAddrs::new(peer, local, true));
+                *conn = Some(c.clone());
+                c
+            }
         }
     }
 
@@ -131,10 +175,10 @@ impl ConnWaker {
     /// `H3Notify::notify()` 自体は内部で bool コアレッシング済みのため常に呼んでよい
     /// （安価）。
     pub(crate) fn notify(&self) {
-        if !self.queued.replace(true) {
+        if !self.shared.queued.replace(true) {
             self.wake_queue
                 .borrow_mut()
-                .push_back((self.cid.clone(), self.queued.clone()));
+                .push_back((self.cid.clone(), self.shared.clone()));
         }
         self.notify.notify();
     }
@@ -3163,7 +3207,7 @@ mod tests {
 
         // drain（pop → flag=false）を模してから再度 notify() すると再びキューへ積まれる。
         let (_, queued) = wake_queue.borrow_mut().pop_front().expect("1 entry");
-        queued.set(false);
+        queued.drained();
         assert!(wake_queue.borrow().is_empty());
 
         waker.notify();
