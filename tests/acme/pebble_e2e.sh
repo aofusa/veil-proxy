@@ -9,6 +9,10 @@
 #
 # VEIL_ACME_E2E_TMPDIR=<ディレクトリ>: 作業ディレクトリを作る場所（既定は target/tmp）。
 #
+# VEIL_ACME_E2E_LANDLOCK=0: Landlock を掛けずに回す（既定は掛ける。配信するディレクトリ・名前解決のファイル・共有ライブラリ
+# だけを読ませ、証明書・鍵・置き場所・Pebble の CA は許可に入れない。CA と話す発行のスレッドはファイルを何も開けず、
+# ファイルの仕事は Landlock の外の手伝いのスレッドが行う。F-345）。
+#
 # VEIL_ACME_E2E_DROP_USER=<利用者>（root で回す）: root で起動して `drop_privileges_user` で降格する構成で確かめる。
 # 証明書のディレクトリと `storage_dir` は先に作らず、veil に作らせる。veil が root で作った置き場所・仮の証明書・目印が
 # 降格先の持ち物になり、降格後の発行のスレッドが発行まで進むこと（以前は root の 0700 のまま残って読めず、仮の
@@ -47,6 +51,7 @@ docker run -d --name "$PEBBLE" --network host --add-host "$DOMAIN:127.0.0.1" -e 
 for _ in $(seq 1 50); do curl -s --cacert "$WORK/pebble.minica.pem" https://localhost:14000/dir >/dev/null && break; sleep 0.2; done
 
 DROP_USER="${VEIL_ACME_E2E_DROP_USER:-}"
+LANDLOCK="${VEIL_ACME_E2E_LANDLOCK:-1}"
 SECURITY=""
 if [ -n "$DROP_USER" ]; then
   [ "$(id -u)" = 0 ] || { echo "FAIL: VEIL_ACME_E2E_DROP_USER needs root"; exit 1; }
@@ -60,10 +65,19 @@ if [ -n "$DROP_USER" ]; then
     exit 1
   }
   mkdir -p "$WORK/www"
-  SECURITY="[security]
-drop_privileges_user = \"$DROP_USER\""
+  SECURITY="drop_privileges_user = \"$DROP_USER\""
 else
   mkdir -p "$WORK/www" "$WORK/tls"
+fi
+if [ "$LANDLOCK" = 1 ]; then
+  SECURITY="$SECURITY
+enable_landlock = true
+landlock_read_paths = [\"$WORK/www\", \"/etc/resolv.conf\", \"/etc/hosts\", \"/etc/nsswitch.conf\", \"/usr\", \"/lib\", \"/lib64\"]
+landlock_write_paths = []"
+fi
+if [ -n "$SECURITY" ]; then
+  SECURITY="[security]
+$SECURITY"
 fi
 echo "acme ok" > "$WORK/www/index.html"
 cat > "$WORK/config.toml" <<TOML
@@ -120,6 +134,12 @@ perm=$(stat -c %a "$WORK/tls/key.pem"); [ "$perm" = 600 ] || { echo "FAIL: key m
 echo "ok: account key stored, placeholder removed, private key mode 600"
 curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" "http://127.0.0.1:5002/some/path" -H "Host: $DOMAIN" | grep -q "301 https://$DOMAIN/some/path" \
   && echo "ok: challenge listener redirects other paths to https"
+if [ "$LANDLOCK" = 1 ]; then
+  grep -q "Landlock filesystem restrictions applied" "$WORK/veil.log" \
+    && grep -q "Landlock: the ACME issuance thread can no longer open, create, remove or rename files" "$WORK/veil.log" \
+    || { echo "FAIL: Landlock was not applied to the ACME issuance thread"; cat "$WORK/veil.log"; exit 1; }
+  echo "ok: issued under Landlock (the issuance thread could not open files; a helper thread wrote them)"
+fi
 if [ -n "$DROP_USER" ]; then
   owner="$(ps -o user= -p "$VEIL_PID" | tr -d ' ')"
   [ "$owner" = "$DROP_USER" ] || { echo "FAIL: veil runs as '$owner', not $DROP_USER"; cat "$WORK/veil.log"; exit 1; }

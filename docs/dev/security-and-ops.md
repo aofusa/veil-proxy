@@ -12,6 +12,21 @@
   入力を読むスレッド（ACME の HTTP-01 の応答）は、サンドボックスの後に起動のスレッドが作る。先に作るスレッドのうちファイルを
   使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の FS のプール（誰が先に作るか決まらない）は、
   `security::landlock_restrict_current_thread` を自分に掛ける。外に残すスレッドは `docs/guide/security.md` の表に書く（B-219/B-514）。
+- 遠くのサーバの応答を解析する制御のスレッド（VDS・ACME の発行）は、`security::landlock_deny_files_current_thread` でファイルを
+  何も許さない ruleset を自分に掛け、ファイルの仕事は Landlock の外の手伝いのスレッド（`veil-vds-files`・`veil-acme-files`）へ
+  決まった種類の頼み（enum）で渡す。頼みに読み書きするパスを載せない（パスは手伝いが持つ。閉包を渡す形にしない）。手伝いは
+  サンドボックスの前に作る（後で作ると Landlock を継ぐ）。新しい ruleset は `apply_landlock` の中（seccomp の前）でしか作れない
+  （seccomp の許可は `landlock_restrict_self` だけ）。この ruleset が止めるのはファイルを開く・作る・消す・名前を変える・切り詰める
+  ことで、権限・時刻・拡張属性の変更（`chmod`・`utimensat` など）・`stat`・既に持っている記述子は Landlock の対象外（文書に
+  「ファイルに一切触れない」と書かない。スレッドごとの seccomp で塞ぐ案は F-369）。
+- そのスレッドが使うものを、そのスレッドが最初に作らない。プールやスレッドは作ったスレッドの Landlock を継ぐので、ファイルを
+  何も許さないスレッドが offload のプールを最初に作ると、プールのスレッドが ruleset を継いでワーカーのファイル操作が全部失敗する。
+  掛ける前に `offload::warmup` でプールを作り、制御プレーンの名前解決のスレッド（`veil-ctrl-dns`、`ctrl_http::start_resolver`）も
+  サンドボックスの前（`vds::spawn_if_enabled`・`acme::spawn_file_thread`）と掛ける前に作る。制御プレーン（VDS・ACME）の名前解決は
+  offload のプールでなくこのスレッドで行い（`ctrl_http::resolve`。ワーカーのファイル操作の列に並ばない）、答えは接続の
+  タイムアウトの内だけ待つ（詰まった名前解決が VDS・ACME・終了を止めない）。このスレッドは全体の ruleset の中なので、
+  `landlock_read_paths` が名前解決のファイルを覆わないと引けない。制御プレーンのホスト名を引く設定では、起動時と `veil -t` が
+  警告する（`config::landlock_config_warnings_in`。F-345）。
 - FreeBSD capability mode 下の上流接続は `connect_broker`（サンドボックス外の子プロセス）経由。本体が渡すのは
   起動時に確定した許可リストの **添字だけ**（アドレス・ホスト名・パスの文字列を受け付けるプロトコルにしない）。
   新しい接続経路を足すときは reactor の `connect*` か `connect_broker::connect_std_*` を通す（F-182）。

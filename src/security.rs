@@ -1584,6 +1584,23 @@ fn apply_landlock(config: &SecurityConfig) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
+    // F-345: ファイルを何も許さない ruleset（全体と同じアクセスを扱い、規則を足さない）。ネットワークの入力を解析する
+    // 制御のスレッド（VDS・ACME の発行）が `landlock_deny_files_current_thread` で自分に掛ける。landlock_create_ruleset は
+    // seccomp の許可に無いので、ここ（seccomp の前）で作っておく（起動の後には作れない）
+    let no_fs_fd: RawFd = unsafe {
+        libc::syscall(
+            LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+            0u32,
+        ) as RawFd
+    };
+    if no_fs_fd < 0 {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(ruleset_fd) };
+        return Err(e);
+    }
+
     // 読み取り専用パスのルール追加
     for path in &config.landlock_read_paths {
         // 空パスをスキップ
@@ -1700,7 +1717,10 @@ fn apply_landlock(config: &SecurityConfig) -> io::Result<()> {
 
     if ret < 0 {
         let e = io::Error::last_os_error();
-        unsafe { libc::close(ruleset_fd) };
+        unsafe {
+            libc::close(ruleset_fd);
+            libc::close(no_fs_fd);
+        }
         return Err(e);
     }
 
@@ -1708,6 +1728,7 @@ fn apply_landlock(config: &SecurityConfig) -> io::Result<()> {
     // ruleset を閉じずに残し、先に作られた制御プレーンのスレッドのうちファイルを使わないもの（ヘルスチェック・
     // Wasm の tick・Wasm の gRPC）が `landlock_restrict_current_thread` で自分に掛ける。
     LANDLOCK_RULESET_FD.store(ruleset_fd, std::sync::atomic::Ordering::Release);
+    LANDLOCK_NO_FS_FD.store(no_fs_fd, std::sync::atomic::Ordering::Release);
 
     Ok(())
 }
@@ -1715,6 +1736,10 @@ fn apply_landlock(config: &SecurityConfig) -> io::Result<()> {
 // B-219: apply_landlock が作った ruleset の fd（未適用なら -1）。
 #[cfg(target_os = "linux")]
 static LANDLOCK_RULESET_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+// F-345: apply_landlock が作った、ファイルを何も許さない ruleset の fd（未適用なら -1）。
+#[cfg(target_os = "linux")]
+static LANDLOCK_NO_FS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Applies the process's Landlock ruleset to the calling thread, once.
 ///
@@ -1747,6 +1772,53 @@ pub fn landlock_restrict_current_thread() {
             debug!("Landlock: control-plane thread restricted");
         }
     }
+}
+
+/// Stops the calling thread from opening, creating, removing or renaming files, once (Landlock).
+///
+/// For the control-plane threads that parse what a remote server sends (VDS and ACME issuance). They leave every file
+/// read and write to a helper thread outside Landlock, so a bug in their parsers cannot be used to read or write files.
+/// Landlock does not cover metadata changes (permissions, timestamps, extended attributes), `stat` or descriptors the
+/// thread already holds. It does nothing until the sandbox has created the ruleset (Landlock enabled and available)
+/// and nothing on other systems; until then the thread runs as before. `name` names the thread in the log line.
+pub fn landlock_deny_files_current_thread(name: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        thread_local! {
+            static DENIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if DENIED.with(|a| a.get()) {
+            return;
+        }
+        let fd = LANDLOCK_NO_FS_FD.load(std::sync::atomic::Ordering::Acquire);
+        if fd < 0 {
+            return;
+        }
+        DENIED.with(|a| a.set(true));
+        // Landlock はこの後にこのスレッドが作るスレッドへ継がれる。offload のプール（ワーカーのファイル操作と名前解決を
+        // 受ける）と制御プレーンの名前解決のスレッドをこのスレッドが最初に作ると、そのスレッドもファイルを開けなくなる
+        // ので、掛ける前に作っておく
+        crate::runtime::offload::warmup();
+        #[cfg(any(feature = "vds", feature = "acme"))]
+        crate::ctrl_http::start_resolver();
+        // no_new_privs はスレッドごとの属性（seccomp の TSYNC が同期済みでも、Landlock だけのときは要る）
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        let ret = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) };
+        if ret < 0 {
+            warn!(
+                "Landlock: could not take file access away from the {} thread: {}",
+                name,
+                io::Error::last_os_error()
+            );
+        } else {
+            info!(
+                "Landlock: the {} thread can no longer open, create, remove or rename files (a helper thread does its file work)",
+                name
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5896,6 +5968,82 @@ mod tests {
     }
 }
 
+/// Landlock の子プロセスの試験（B-230・B-514・F-345）の共通。Landlock はスレッドに掛かったら外せないので、試験は自分を
+/// 子プロセスとして起動して、子の中で確かめる。
+#[cfg(all(test, target_os = "linux"))]
+mod landlock_child {
+    use std::io::{Read, Seek};
+    use std::time::{Duration, Instant};
+
+    /// 子が Landlock を掛けられなかったときの終了コード。既定は飛ばす（0。親が「飛ばした」と出す）。
+    /// `VEIL_E2E_REQUIRE_LANDLOCK=1` なら失敗にする（Landlock の無い試験機が、何も確かめずに合格と報告しない）
+    pub(super) fn unavailable(e: &std::io::Error) -> i32 {
+        eprintln!("landlock unavailable: {e}");
+        if std::env::var("VEIL_E2E_REQUIRE_LANDLOCK").as_deref() == Ok("1") {
+            eprintln!("FAILED: VEIL_E2E_REQUIRE_LANDLOCK=1 but Landlock is not available");
+            1
+        } else {
+            0
+        }
+    }
+
+    /// 試験の作業ディレクトリを、失敗（panic）しても消す
+    pub(super) struct RemoveOnDrop(pub(super) std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 自分を子プロセスとして起動し、`test` だけを走らせる（`env` を渡す）。`timeout` を過ぎたら子を止めて失敗にする
+    /// （止まった子を待ち続けない）。子が成功しなければ panic し、Landlock が無くて飛ばしたときはそう出す。
+    // 理由: 試験。子の終わりを短い間隔で見る
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn run(test: &str, env: (&str, &std::path::Path), timeout: Duration) {
+        let mut out = tempfile::tempfile().unwrap();
+        let mut err = tempfile::tempfile().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(env.0, env.1)
+            .stdout(out.try_clone().unwrap())
+            .stderr(err.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let read = |f: &mut std::fs::File| {
+            let mut s = String::new();
+            f.rewind().unwrap();
+            f.read_to_string(&mut s).unwrap();
+            s
+        };
+        let (stdout, stderr) = (read(&mut out), read(&mut err));
+        match status {
+            None => panic!(
+                "the child did not finish within {} s\n{stdout}\n{stderr}",
+                timeout.as_secs()
+            ),
+            Some(s) if !s.success() => panic!("child failed ({s}): {stdout}\n{stderr}"),
+            Some(_) => {}
+        }
+        // Landlock の無い環境で黙って通らないよう、飛ばしたことを出す
+        if stderr.contains("landlock unavailable") {
+            eprintln!("skipped: {stderr}");
+        }
+    }
+}
+
 // B-230: Landlock の handled に MAKE_SYM・MAKE_FIFO 等が入り、書き込みを許したディレクトリの外ではシンボリックリンク・
 // UDS を作れず、中でも FIFO・シンボリックリンクは作れない（UDS は作れる）。Landlock はプロセス（スレッド）に
 // 掛かったら外せないので、試験は自分を子プロセスとして起動して子の中で確かめる。
@@ -5917,8 +6065,7 @@ mod landlock_b230_tests {
             ..SecurityConfig::default()
         };
         if let Err(e) = apply_landlock(&config) {
-            eprintln!("landlock unavailable: {e}");
-            return 0;
+            return super::landlock_child::unavailable(&e);
         }
         let denied =
             |r: io::Result<()>| matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES));
@@ -5964,22 +6111,11 @@ mod landlock_b230_tests {
         let base = std::env::temp_dir().join(format!("veil-b230-{}", std::process::id()));
         std::fs::create_dir_all(base.join("allowed")).unwrap();
         std::fs::create_dir_all(base.join("other")).unwrap();
-        // 理由: 試験。Landlock を掛ける子プロセスとして自分を起動する
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "security::landlock_b230_tests::landlock_restricts_special_files",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_ENV, &base)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(
-            out.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let _cleanup = super::landlock_child::RemoveOnDrop(base.clone());
+        super::landlock_child::run(
+            "security::landlock_b230_tests::landlock_restricts_special_files",
+            (CHILD_ENV, &base),
+            std::time::Duration::from_secs(120),
         );
     }
 }
@@ -6005,6 +6141,7 @@ mod landlock_b514_tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 std::fs::read(&path).map(|_| ())
             })
+            .expect("the fs pool job must send its result")
         };
         let mut fails = 0;
         let mut check = |ok: bool, what: &str| {
@@ -6026,8 +6163,7 @@ mod landlock_b514_tests {
             ..SecurityConfig::default()
         };
         if let Err(e) = apply_landlock(&config) {
-            eprintln!("landlock unavailable: {e}");
-            return 0;
+            return super::landlock_child::unavailable(&e);
         }
         // ruleset ができた後は、どのスレッドが拾ったジョブも Landlock の中（スレッドは最大 8 本）
         for i in 0..64 {
@@ -6053,22 +6189,204 @@ mod landlock_b514_tests {
             #[allow(clippy::disallowed_methods)]
             std::fs::write(base.join(d).join("f"), b"x").unwrap();
         }
-        // 理由: 試験。Landlock を掛ける子プロセスとして自分を起動する
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "security::landlock_b514_tests::fs_offload_pool_created_before_the_sandbox_is_restricted",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_ENV, &base)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(
-            out.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let _cleanup = super::landlock_child::RemoveOnDrop(base.clone());
+        super::landlock_child::run(
+            "security::landlock_b514_tests::fs_offload_pool_created_before_the_sandbox_is_restricted",
+            (CHILD_ENV, &base),
+            std::time::Duration::from_secs(120),
+        );
+    }
+}
+
+// F-345: ファイルを何も許さない ruleset（`landlock_deny_files_current_thread`）。掛けたスレッドは全体の許可の下も含めて
+// どのファイルも開けず・作れず、掛けていない手伝いのスレッドは今までどおり読める。ネットワークは使える。掛けたスレッドが
+// offload のプールを最初に使っても、プールのジョブは全体の ruleset の中で動く（ファイルを何も使えないプールにならない）
+#[cfg(all(test, target_os = "linux"))]
+mod landlock_f345_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const CHILD_ENV: &str = "VEIL_LANDLOCK_F345_CHILD";
+
+    type Ask = mpsc::Sender<(String, mpsc::Sender<bool>)>;
+
+    fn denied<T>(r: io::Result<T>) -> bool {
+        matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES))
+    }
+
+    /// ファイルを開けなくしたスレッドの中の確かめ（結果は（何を, 通ったか））
+    // 理由: 試験の子プロセス（データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn checks_without_files(base: &str, helper: &Ask) -> Vec<(String, bool)> {
+        let ask = |p: String| {
+            let (tx, rx) = mpsc::channel();
+            helper.send((p, tx)).unwrap();
+            rx.recv().unwrap()
+        };
+        let allowed = format!("{base}/allowed/f");
+        let pool_allowed = allowed.clone();
+        let pool_outside = format!("{base}/outside/f");
+        vec![
+            (
+                "read under the read path".into(),
+                denied(std::fs::read(&allowed)),
+            ),
+            (
+                "read outside".into(),
+                denied(std::fs::read(format!("{base}/outside/f"))),
+            ),
+            (
+                "list a directory under the read path".into(),
+                denied(std::fs::read_dir(format!("{base}/allowed"))),
+            ),
+            (
+                "create under the write path".into(),
+                denied(std::fs::write(format!("{base}/writable/new"), b"x")),
+            ),
+            (
+                "the helper reads outside".into(),
+                ask(format!("{base}/outside/f")),
+            ),
+            (
+                "TCP still works".into(),
+                std::net::TcpListener::bind("127.0.0.1:0").is_ok(),
+            ),
+            (
+                "the pool reads the read path".into(),
+                crate::runtime::offload::run_on_fs_pool(move || {
+                    std::fs::read(&pool_allowed).is_ok()
+                })
+                .unwrap_or(false),
+            ),
+            (
+                "the pool does not read outside".into(),
+                crate::runtime::offload::run_on_fs_pool(move || {
+                    denied(std::fs::read(&pool_outside))
+                })
+                .unwrap_or(false),
+            ),
+        ]
+    }
+
+    // 理由: 試験の子プロセス（データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn child() -> i32 {
+        let base = std::env::var(CHILD_ENV).unwrap();
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+
+        // 起動の順と同じく、サンドボックスの前に手伝い（外のまま）と、後で狭めるスレッドを作る
+        let (helper_tx, helper_rx) = mpsc::channel::<(String, mpsc::Sender<bool>)>();
+        let helper = std::thread::spawn(move || {
+            for (p, reply) in helper_rx {
+                let _ = reply.send(std::fs::read(&p).is_ok());
+            }
+        });
+        let (go_tx, go_rx) = mpsc::channel::<bool>();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        // 送り手はスレッドへ移すだけ（main が持つと、スレッドが panic したときに受け取りが終わらない）
+        let (res_tx, res_rx) = mpsc::channel::<Vec<(String, bool)>>();
+        let wait = std::time::Duration::from_secs(60);
+        let early = {
+            let (base, helper_tx) = (base.clone(), helper_tx.clone());
+            std::thread::spawn(move || {
+                // ruleset ができるまでは何もしない（外のまま読める）
+                landlock_deny_files_current_thread("test");
+                let mut r = vec![(
+                    "read outside before the sandbox".to_string(),
+                    std::fs::read(format!("{base}/outside/f")).is_ok(),
+                )];
+                // サンドボックスの前の確かめを終えてから main が ruleset を作る（先に作られると、上の呼び出しが
+                // ここで掛けてしまう）
+                ready_tx.send(()).unwrap();
+                if go_rx.recv().unwrap() {
+                    landlock_deny_files_current_thread("test");
+                    // 2 回目は何もしない
+                    landlock_deny_files_current_thread("test");
+                    r.extend(checks_without_files(&base, &helper_tx));
+                }
+                res_tx.send(r).unwrap();
+            })
+        };
+
+        if ready_rx.recv_timeout(wait).is_err() {
+            eprintln!("FAILED: the thread started before the sandbox did not get ready");
+            return 1;
+        }
+        let config = SecurityConfig {
+            landlock_read_paths: vec![format!("{base}/allowed")],
+            landlock_write_paths: vec![format!("{base}/writable")],
+            ..SecurityConfig::default()
+        };
+        if let Err(e) = apply_landlock(&config) {
+            let _ = go_tx.send(false);
+            let _ = res_rx.recv_timeout(wait);
+            return super::landlock_child::unavailable(&e);
+        }
+        let _ = go_tx.send(true);
+        match res_rx.recv_timeout(wait) {
+            Ok(results) => {
+                for (what, ok) in results {
+                    check(ok, &format!("thread started before the sandbox: {what}"));
+                }
+            }
+            Err(_) => check(
+                false,
+                "the thread started before the sandbox did not report",
+            ),
+        }
+        // サンドボックスの後に作るスレッド（ACME の発行）: 全体の ruleset を継いだ上で、何も開けなくする
+        let late = {
+            let (base, helper_tx) = (base.clone(), helper_tx.clone());
+            std::thread::spawn(move || {
+                let inherited = std::fs::read(format!("{base}/allowed/f")).is_ok()
+                    && denied(std::fs::read(format!("{base}/outside/f")));
+                landlock_deny_files_current_thread("test");
+                let mut r = vec![("inherits the sandbox".to_string(), inherited)];
+                r.extend(checks_without_files(&base, &helper_tx));
+                r
+            })
+        };
+        for (what, ok) in late.join().unwrap() {
+            check(ok, &format!("thread started after the sandbox: {what}"));
+        }
+        // 掛けていないスレッド（ここではサンドボックスを掛けた main）は今までどおり
+        check(
+            std::fs::read(format!("{base}/allowed/f")).is_ok(),
+            "main reads the read path",
+        );
+        check(
+            std::fs::write(format!("{base}/writable/main"), b"x").is_ok(),
+            "main writes the write path",
+        );
+        drop(helper_tx);
+        let _ = early.join();
+        let _ = helper.join();
+        fails
+    }
+
+    #[test]
+    fn threads_without_file_access_leave_files_to_a_helper() {
+        if std::env::var(CHILD_ENV).is_ok() {
+            std::process::exit(child());
+        }
+        let base = std::env::temp_dir().join(format!("veil-f345-{}", std::process::id()));
+        for d in ["allowed", "outside", "writable"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            // 理由: 試験
+            #[allow(clippy::disallowed_methods)]
+            std::fs::write(base.join(d).join("f"), b"x").unwrap();
+        }
+        let _cleanup = super::landlock_child::RemoveOnDrop(base.clone());
+        super::landlock_child::run(
+            "security::landlock_f345_tests::threads_without_file_access_leave_files_to_a_helper",
+            (CHILD_ENV, &base),
+            std::time::Duration::from_secs(120),
         );
     }
 }

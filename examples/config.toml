@@ -810,8 +810,10 @@ watch = false
 # 注意:
 #   - seccompは不可逆（一度適用すると解除不可）
 #   - seccomp は TSYNC で先に作った制御プレーンのスレッドを含む全スレッドに掛かる。Landlock は掛けた後に作る
-#     スレッド（ワーカー・静的配信の監視）と、ヘルスチェック・Proxy-Wasm の tick/gRPC のスレッドに掛かる
-#     （設定・証明書のリロード・VDS・ACME のスレッドは Landlock の外。docs/guide/security.md）
+#     スレッド（ワーカー・静的配信の監視）と、ヘルスチェック・Proxy-Wasm の tick/gRPC・offload のプール・制御プレーンの
+#     名前解決のスレッドに掛かる。VDS と ACME の発行の通信のスレッド（制御プレーン・CA の応答を解析する）は、さらに
+#     ファイルを開く・作る・消す・名前を変えることができなくなり、そのファイルの仕事は Landlock の外の手伝いのスレッドが
+#     行う。設定・証明書のリロードのスレッドも Landlock の外（docs/guide/security.md）
 #   - 必要なシステムコールを許可リストに含めること
 #
 # ============================================
@@ -860,9 +862,10 @@ watch = false
 
 # 読み取り専用パス（ワーカーが要求の処理で開くファイル・ライブラリ等）
 # 設定ファイル・証明書と秘密鍵（[tls] key_path・tls_client_key・[vds] client_key・[acme] storage_dir）は入れない。
-# 起動ではサンドボックスの前に読み、リロード・ACME の発行は Landlock の外のスレッドが行うので要らず、入れると
-# ワーカーも秘密鍵を読める（Landlock は許可したディレクトリの子だけを除けない）。秘密鍵がこの許可（と、読み取りも
-# 許す landlock_write_paths）の下にあると、起動と veil -t が鍵のディレクトリごとに警告する。
+# 起動ではサンドボックスの前に読み、リロードと VDS・ACME のファイルの読み書きは Landlock の外のスレッドが
+# 行うので要らず、入れるとワーカーも秘密鍵を読める（Landlock は許可したディレクトリの子だけを除けない）。
+# 秘密鍵がこの許可（と、読み取りも許す landlock_write_paths）の下にあると、起動と veil -t が鍵のディレクトリ
+# ごとに警告する。
 # landlock_read_paths = [
 #   # ファイル配信ディレクトリ（プロキシ機能のみであれば不要）
 #   "/var/www",
@@ -871,7 +874,8 @@ watch = false
 #   # "/var/cache/veil",
 #   # "/var/tmp/veil",
 #   
-#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ。ファイル配信のみであれば不要）
+#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ・ACME の directory_url。ファイル配信のみで
+#   # ACME・VDS も使わなければ不要。ACME やホスト名の VDS のサーバを使うのに外すと、起動と veil -t が警告する）
 #   "/etc/resolv.conf",
 #   "/etc/hosts",
 #   "/etc/nsswitch.conf",
@@ -1099,7 +1103,8 @@ watch = false
 #   # ファイル配信ディレクトリ（プロキシ機能のみであれば不要）
 #   "/var/www:/var/www",
 # 
-#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ。ファイル配信のみであれば不要）
+#   # 名前解決に必要（上流のホスト名・ホスト名で書いた VDS のサーバ・ACME の directory_url。ファイル配信のみで
+#   # ACME・VDS も使わなければ不要）
 #   "/etc/veil:/etc/veil",
 #   "/etc/resolv.conf:/etc/resolv.conf",
 #   "/etc/hosts:/etc/hosts",
@@ -3066,8 +3071,10 @@ watch = false
 # [tls] cert_path / key_path が必須です。HTTP-01 のみ（ワイルドカード証明書は不可）。
 # `acme` feature が必要です（full に含まれます）。[acme] は起動時に読まれ、SIGHUP では反映されません。
 # 要件: domains の名前がこのサーバを指し、インターネットからポート 80 に届くこと。
-#       cert_path / key_path のディレクトリと storage_dir が書き込み可能なこと
-#       （Landlock 有効時は landlock_write_paths に含める）。
+#       cert_path / key_path のディレクトリと storage_dir が（降格後の利用者で）書き込み可能なこと。
+#       Landlock 有効時も、これらを landlock_read_paths・landlock_write_paths に入れなくてよい（サンドボックスの前に
+#       作る手伝いのスレッドが Landlock の外で読み書きする）。directory_url のホスト名は Landlock の中で引くので、
+#       /etc/resolv.conf・/etc/hosts・/etc/nsswitch.conf は landlock_read_paths に要る（既定の /etc が覆う）。
 # 詳細は docs/guide/acme.md。外部の certbot + [tls] auto_reload を使う代替もあります。
 #
 # [acme]

@@ -565,7 +565,8 @@ pub(super) fn landlock_private_key_warnings(
         for e in list.iter().filter(|e| !e.is_empty()) {
             let real = landlock_real_path(Path::new(e), cwd);
             let lexical = cwd.join(e);
-            // 名前解決（offload のプールとヘルスチェック。どちらも Landlock の中）が読むファイルをこの項目が覆うか。
+            // 名前解決（offload のプール・ヘルスチェック・制御プレーンの名前解決のスレッド。どれも Landlock の中）が読む
+            // ファイルをこの項目が覆うか。
             // 書かれたとおりの祖先（利用者から見た形）か、実体の祖先なら覆うと見る
             let resolver: Vec<&'static str> = NAME_RESOLUTION_FILES
                 .iter()
@@ -677,7 +678,7 @@ struct KeyDirWarning {
     resolver: Vec<&'static str>,
 }
 
-/// ワーカー側の名前解決（`getaddrinfo`。offload のプールとヘルスチェックで、どちらも Landlock の中）が読むファイル
+/// Landlock の中の名前解決（`getaddrinfo`。offload のプール・ヘルスチェック・制御プレーンの名前解決のスレッド）が読むファイル
 #[cfg(target_os = "linux")]
 const NAME_RESOLUTION_FILES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 
@@ -691,10 +692,11 @@ fn join_and(items: &[&str]) -> String {
     }
 }
 
-/// 設定の本文から [`landlock_private_key_warnings`] を求める（相対パスはカレントディレクトリから）。解析できない
-/// 設定は空（設定の誤りは呼び出し側の解析が報告する）
+/// 設定の本文から、起動と `veil -t` が出す Landlock の許可の警告を求める（相対パスはカレントディレクトリから）。
+/// 秘密鍵（[`landlock_private_key_warnings`]。F-344）と、制御プレーンの名前解決のファイル
+/// （`landlock_name_resolution_warning`。F-345）。解析できない設定は空（設定の誤りは呼び出し側の解析が報告する）
 #[cfg(target_os = "linux")]
-pub(super) fn landlock_private_key_warnings_in(
+pub(super) fn landlock_config_warnings_in(
     config_str: &str,
     security: &GlobalSecurityConfig,
 ) -> Vec<String> {
@@ -705,7 +707,106 @@ pub(super) fn landlock_private_key_warnings_in(
         return Vec::new();
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    landlock_private_key_warnings(&raw, security, &cwd)
+    #[allow(unused_mut)]
+    let mut out = landlock_private_key_warnings(&raw, security, &cwd);
+    #[cfg(any(feature = "vds", feature = "acme"))]
+    out.extend(landlock_name_resolution_warning(&raw, security, &cwd));
+    out
+}
+
+/// Landlock を掛ける設定で、制御プレーンがホスト名を引く（ACME の `directory_url`・VDS のサーバ）のに、名前解決の
+/// ファイル（`/etc/resolv.conf`・`/etc/hosts`）が許可の下に無ければ、警告の文を 1 つ返す（F-345）。
+///
+/// 制御プレーンの名前解決は Landlock の中のスレッドが行う。F-345 より前は、REST の VDS と ACME の発行は Landlock の
+/// 外で引いていたので、許可を絞ってこのファイルを外した設定（ホスト名の上流の無い静的なサイトに ACME など）は、
+/// 上げた後に発行・更新が毎回失敗し、気付けるのは更新のときの誤りの行だけになる。許可が覆うかの見方は鍵の警告と同じ
+/// （書かれたとおりの祖先か、実体の祖先）。
+#[cfg(all(target_os = "linux", any(feature = "vds", feature = "acme")))]
+fn landlock_name_resolution_warning(
+    raw: &toml::Value,
+    security: &GlobalSecurityConfig,
+    cwd: &Path,
+) -> Option<String> {
+    if !security.enable_landlock {
+        return None;
+    }
+    // URL のホストが名前なら、その名前（IP の文字列・解析できない URL は引かない）
+    let host_name = |url: &str| -> Option<String> {
+        let u = crate::ctrl_http::parse_url(url).ok()?;
+        u.host
+            .parse::<std::net::IpAddr>()
+            .is_err()
+            .then_some(u.host)
+    };
+    let enabled =
+        |section: &toml::Value| section.get("enabled").and_then(|v| v.as_bool()) == Some(true);
+    let mut uses: Vec<String> = Vec::new();
+    #[cfg(feature = "acme")]
+    if let Some(acme) = raw.get("acme").filter(|s| enabled(s)) {
+        let default_url = crate::acme::AcmeConfig::default().directory_url;
+        let url = acme
+            .get("directory_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&default_url);
+        if let Some(h) = host_name(url) {
+            uses.push(format!("the ACME directory_url ({h})"));
+        }
+    }
+    #[cfg(feature = "vds")]
+    if let Some(vds) = raw.get("vds").filter(|s| enabled(s)) {
+        let servers: Vec<&str> = match vds.get("servers").and_then(|v| v.as_array()) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str()).collect(),
+            _ => vds
+                .get("server")
+                .and_then(|v| v.as_str())
+                .into_iter()
+                .collect(),
+        };
+        let mut hosts: Vec<String> = Vec::new();
+        for h in servers.into_iter().filter_map(host_name) {
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+        if !hosts.is_empty() {
+            uses.push(format!(
+                "the VDS server{} ({})",
+                if hosts.len() == 1 { "" } else { "s" },
+                hosts.join(", ")
+            ));
+        }
+    }
+    if uses.is_empty() {
+        return None;
+    }
+    let entries: Vec<(PathBuf, PathBuf)> = security
+        .landlock_read_paths
+        .iter()
+        .chain(security.landlock_write_paths.iter())
+        .filter(|e| !e.is_empty())
+        .map(|e| (cwd.join(e), landlock_real_path(Path::new(e), cwd)))
+        .collect();
+    let covered = |f: &str| {
+        let real = landlock_real_path(Path::new(f), cwd);
+        entries
+            .iter()
+            .any(|(lexical, r)| Path::new(f).starts_with(lexical) || real.starts_with(r))
+    };
+    let missing: Vec<&str> = ["/etc/resolv.conf", "/etc/hosts"]
+        .into_iter()
+        .filter(|f| !covered(f))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let uses: Vec<&str> = uses.iter().map(String::as_str).collect();
+    Some(format!(
+        "Landlock: veil looks up the host name of {} inside the sandbox, but landlock_read_paths does not cover {}, \
+         so those lookups will fail (and with them ACME issuance and renewal, or the VDS connection); add \
+         \"/etc/resolv.conf\", \"/etc/hosts\" and \"/etc/nsswitch.conf\" to landlock_read_paths",
+        join_and(&uses),
+        join_and(&missing)
+    ))
 }
 
 #[cfg(test)]
@@ -935,6 +1036,67 @@ mod landlock_key_tests {
         assert_eq!(join_and(&["a"]), "a");
         assert_eq!(join_and(&["a", "b"]), "a and b");
         assert_eq!(join_and(&["a", "b", "c"]), "a, b and c");
+    }
+
+    /// F-345: 制御プレーンがホスト名を引く（ACME・VDS）のに、名前解決のファイルが Landlock の許可に無ければ警告する
+    #[cfg(all(feature = "acme", feature = "vds"))]
+    #[test]
+    fn name_resolution_files_must_be_readable_for_control_plane_host_names() {
+        let t = tempfile::tempdir().unwrap();
+        let warn = |text: &str| {
+            let raw: toml::Value = toml::from_str(text).unwrap();
+            let security: GlobalSecurityConfig = raw
+                .get("security")
+                .cloned()
+                .unwrap_or_else(|| toml::Value::Table(Default::default()))
+                .try_into()
+                .unwrap();
+            landlock_name_resolution_warning(&raw, &security, t.path())
+        };
+        let narrow =
+            "[security]\nenable_landlock = true\nlandlock_read_paths = [\"/var/www\", \"/usr\"]\n";
+        // ACME（既定の directory_url は名前）
+        let w = warn(&format!("{narrow}[acme]\nenabled = true\n")).unwrap();
+        assert!(
+            w.contains("the ACME directory_url (acme-v02.api.letsencrypt.org)"),
+            "{w}"
+        );
+        assert!(
+            w.contains("does not cover /etc/resolv.conf and /etc/hosts"),
+            "{w}"
+        );
+        assert!(w.contains("\"/etc/nsswitch.conf\""), "{w}");
+        // VDS（名前のサーバだけ。IP は引かない）
+        let w = warn(&format!(
+            "{narrow}[vds]\nenabled = true\nservers = [\"http://cp.example:18000\", \"http://127.0.0.1:1\", \"https://cp.example\"]\n"
+        ))
+        .unwrap();
+        assert!(w.contains("the VDS server (cp.example)"), "{w}");
+        // 片方だけ覆う
+        let w = warn("[security]\nenable_landlock = true\nlandlock_read_paths = [\"/etc/hosts\"]\n[acme]\nenabled = true\n").unwrap();
+        assert!(w.contains("does not cover /etc/resolv.conf,"), "{w}");
+        // 既定の許可（/etc を含む）・書き込みの許可・Landlock を掛けない・IP の宛先・無効な節は警告しない
+        assert_eq!(
+            warn("[security]\nenable_landlock = true\n[acme]\nenabled = true\n"),
+            None
+        );
+        assert_eq!(
+            warn("[security]\nenable_landlock = true\nlandlock_read_paths = []\nlandlock_write_paths = [\"/etc\"]\n[acme]\nenabled = true\n"),
+            None
+        );
+        assert_eq!(warn("[acme]\nenabled = true\n"), None);
+        assert_eq!(
+            warn(&format!(
+                "{narrow}[acme]\nenabled = true\ndirectory_url = \"https://127.0.0.1:14000/dir\"\n"
+            )),
+            None
+        );
+        assert_eq!(
+            warn(&format!(
+                "{narrow}[acme]\nenabled = false\n[vds]\nserver = \"http://cp.example\"\n"
+            )),
+            None
+        );
     }
 
     #[test]

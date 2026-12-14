@@ -15,7 +15,6 @@ use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{info, warn};
 use prost::Message;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -158,14 +157,14 @@ fn connector(cfg: &VdsConfig) -> Result<Connector, String> {
     return Ok(crate::simple_tls::SimpleTlsConnector::new(Arc::new(c)));
 }
 
-/// VDS スレッドの本体（`vds::spawn_if_enabled` から）。
-pub fn run(cfg: VdsConfig, config_path: PathBuf) {
-    crate::runtime::block_on(async move { run_async(cfg, config_path).await });
+/// VDS スレッドの本体（`vds::spawn_if_enabled` から）。ファイルの仕事は `files`（Landlock の外の手伝い）へ頼む（F-345）。
+pub(crate) fn run(cfg: VdsConfig, files: crate::vds::FileHelper) {
+    crate::runtime::block_on(async move { run_async(cfg, files).await });
     crate::runtime::shutdown_thread();
     info!("[VDS] stopped");
 }
 
-async fn run_async(cfg: VdsConfig, config_path: PathBuf) {
+async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper) {
     let servers = cfg.server_list();
     let mut urls = Vec::with_capacity(servers.len());
     for s in &servers {
@@ -180,6 +179,7 @@ async fn run_async(cfg: VdsConfig, config_path: PathBuf) {
     if urls.is_empty() {
         return;
     }
+    // mTLS の CA・証明書・鍵は、ここ（スレッドの始め。ファイルを何も開けなくする前）で 1 回だけ読む（前と同じ）
     let tls = if urls.iter().any(|u| u.tls) {
         match connector(&cfg) {
             Ok(c) => Some(c),
@@ -207,6 +207,8 @@ async fn run_async(cfg: VdsConfig, config_path: PathBuf) {
     let mut backoff = initial;
     let mut rot = crate::vds::ServerRotation::new(urls.len());
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+        // F-345: サンドボックスができたらファイルを何も開けなくする（掛けた後は印を見るだけ）
+        crate::security::landlock_deny_files_current_thread("VDS");
         let mut got_response = false;
         let i = rot.current();
         // 失敗して次の制御プレーンへ移った（1 周していない）ならバックオフせずにすぐ試す
@@ -218,7 +220,7 @@ async fn run_async(cfg: VdsConfig, config_path: PathBuf) {
             tls.as_ref(),
             &node,
             &mut state,
-            &config_path,
+            &files,
             &mut got_response,
         )
         .await
@@ -261,7 +263,7 @@ async fn session(
     tls: Option<&Connector>,
     node: &Node,
     state: &mut State,
-    config_path: &Path,
+    files: &crate::vds::FileHelper,
     got_response: &mut bool,
 ) -> Result<(), String> {
     use crate::http2::upstream_mux::{H2Mux, UpResp};
@@ -272,13 +274,22 @@ async fn session(
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    let tcp = crate::runtime::time::timeout(
-        CONNECT_TIMEOUT,
-        crate::runtime::tcp::TcpStream::connect_str(&addr),
-    )
+    // F-345: 名前は制御プレーンの名前解決のスレッドで引く（ワーカーのファイル操作と名前解決を受ける offload のプールを
+    // 使わない）。このスレッドのランタイムは VDS のストリームだけを動かすので、待ち（接続の上限まで）の間に止まるのは
+    // VDS だけ
+    let addrs = crate::ctrl_http::resolve(&url.host, url.port, CONNECT_TIMEOUT)?;
+    let tcp = crate::runtime::time::timeout(CONNECT_TIMEOUT, async {
+        let mut last = String::from("no address");
+        for a in addrs {
+            match crate::runtime::tcp::TcpStream::connect(a).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = format!("connect to {}: {}", a, e),
+            }
+        }
+        Err(last)
+    })
     .await
-    .map_err(|_| format!("connect to {} timed out", addr))?
-    .map_err(|e| format!("connect to {}: {}", addr, e))?;
+    .map_err(|_| format!("connect to {} timed out", addr))??;
     let _ = tcp.set_nodelay(true);
     set_keepalive(&tcp, cfg.keepalive_secs);
 
@@ -297,17 +308,7 @@ async fn session(
         None => H2Mux::start(tcp, false, Duration::ZERO),
     };
 
-    let token = if cfg.token_file.is_empty() {
-        None
-    } else {
-        match crate::ctrl_http::read_file(&cfg.token_file) {
-            Ok(t) => Some(format!("Bearer {}", String::from_utf8_lossy(&t).trim())),
-            Err(e) => {
-                warn!("[VDS] cannot read token_file {}: {}", cfg.token_file, e);
-                None
-            }
-        }
-    };
+    let token = files.token().map(|t| format!("Bearer {}", t));
     let path = format!("{}{}", url.path.trim_end_matches('/'), PATH);
     let ua = concat!("veil/", env!("CARGO_PKG_VERSION"));
     let mut headers: Vec<(&[u8], &[u8])> = vec![
@@ -341,10 +342,13 @@ async fn session(
                         stream.finish_request();
                         return Ok(());
                     }
+                    // 起動の待ちの間に始めたストリームも、サンドボックスができたら次に起きたときに狭める
+                    crate::security::landlock_deny_files_current_thread("VDS");
                     continue;
                 }
                 Ok(item) => item,
             };
+        crate::security::landlock_deny_files_current_thread("VDS");
         match item {
             Some(UpResp::Head { status, headers }) => {
                 if status != 200 {
@@ -370,7 +374,7 @@ async fn session(
                     let resp = DiscoveryResponse::decode(&f.data[..])
                         .map_err(|e| format!("invalid DiscoveryResponse: {}", e))?;
                     *got_response = true;
-                    handle(resp, cfg, config_path, state);
+                    handle(resp, cfg, files, state);
                     send_request(&stream, state.request(node)).await?;
                 }
             }
@@ -401,7 +405,12 @@ async fn send_request(
 }
 
 /// 応答 1 つを適用し、次に送る要求（ACK/NACK）の状態を作る。
-fn handle(resp: DiscoveryResponse, cfg: &VdsConfig, config_path: &Path, state: &mut State) {
+fn handle(
+    resp: DiscoveryResponse,
+    cfg: &VdsConfig,
+    files: &crate::vds::FileHelper,
+    state: &mut State,
+) {
     let nonce = resp.nonce.clone();
     let result = resources_to_json(&resp.resources)
         .map_err(|e| (nonce, e))
@@ -412,7 +421,7 @@ fn handle(resp: DiscoveryResponse, cfg: &VdsConfig, config_path: &Path, state: &
                 &resp.type_url,
                 &res,
                 cfg,
-                config_path,
+                files,
             )
         });
     match result {

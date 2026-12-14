@@ -3,7 +3,12 @@
 //! データプレーン（ワーカーのイベントループ）からは呼ばない。名前解決・接続・読み書きはすべて
 //! ブロッキングで、呼び出し元の専用スレッドだけを止める（理由付きで clippy の禁止メソッドを許可）。
 //! https は rustls（`[tls_client] ca` の信頼アンカー + 任意の追加 CA、任意の mTLS クライアント証明書）。
+//!
+//! F-345: 要求を送るスレッドは Landlock でファイルを開けない（`security::landlock_deny_files_current_thread`）。
+//! 名前解決は制御プレーンの名前解決の専用スレッド（`veil-ctrl-dns`。Landlock の中）で行い、TLS の設定（証明書・鍵の
+//! ファイルを読む）は呼び出し側がファイルを開けるスレッドで作って `HttpClient::with_tls_config` へ渡す。
 
+use ftlog::warn;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,6 +151,9 @@ impl HttpResponse {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
+/// 接続（アドレス 1 つごと）と名前解決の待ちの上限
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// ブロッキング HTTP/1.1 クライアント（1 リクエスト 1 接続、`Connection: close`）。
 pub struct HttpClient {
     tls: Arc<rustls::ClientConfig>,
@@ -156,29 +164,32 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new(tls: &TlsOptions, io_timeout: Duration) -> Result<HttpClient, String> {
-        Ok(HttpClient {
-            tls: client_config(tls)?,
-            io_timeout,
-            user_agent: format!("veil/{}", env!("CARGO_PKG_VERSION")),
-        })
+        Ok(Self::with_tls_config(client_config(tls)?, io_timeout))
     }
 
-    // 理由付き allow: 制御プレーン用の専用スレッドでのみ実行するブロッキングな名前解決・接続。
+    /// 作っておいた TLS の設定で作る（ファイルを読まない。F-345）。
+    pub fn with_tls_config(tls: Arc<rustls::ClientConfig>, io_timeout: Duration) -> HttpClient {
+        HttpClient {
+            tls,
+            io_timeout,
+            user_agent: format!("veil/{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    // 理由付き allow: 制御プレーン用の専用スレッドでのみ実行するブロッキングな接続。
     #[allow(clippy::disallowed_methods)]
     fn connect(&self, url: &Url) -> Result<Box<dyn Stream>, String> {
-        use std::net::ToSocketAddrs;
-        let addrs: Vec<_> = (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {}: {}", url.host, e))?
-            .collect();
+        let addrs = resolve(&url.host, url.port, CONNECT_TIMEOUT)?;
         let mut last = String::from("no address");
         for a in addrs {
             // NetBSD では拒否された接続でも connect_timeout が Ok を返し、エラーは SO_ERROR に残る
             // （B-91・upstream::tcp_connect_timeout と同じ）。確かめないと次のアドレスを試さない。
-            let connected = std::net::TcpStream::connect_timeout(&a, Duration::from_secs(5))
-                .and_then(|s| match s.take_error()? {
-                    Some(e) => Err(e),
-                    None => Ok(s),
+            let connected =
+                std::net::TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).and_then(|s| {
+                    match s.take_error()? {
+                        Some(e) => Err(e),
+                        None => Ok(s),
+                    }
                 });
             match connected {
                 Ok(s) => {
@@ -258,6 +269,106 @@ impl HttpClient {
             }
         }
         parse_response(&raw, limit, method == "HEAD")
+    }
+}
+
+/// 名前解決の専用スレッドへの頼み（引く名前・ポート・待つ側が諦める時刻・返事の宛先）
+struct Lookup {
+    host: String,
+    port: u16,
+    deadline: std::time::Instant,
+    reply: std::sync::mpsc::Sender<std::io::Result<Vec<std::net::SocketAddr>>>,
+}
+
+/// 制御プレーン（REST・gRPC の VDS と ACME の発行）の名前解決の専用スレッド（`veil-ctrl-dns`）への窓口。
+///
+/// ワーカーの要求のファイル操作と名前解決を受ける offload のプール（`veil-fs-offload`）とは分ける。制御プレーンは
+/// 要求ごとに名前を引くので、プールで引くと、名前解決の止まった間（DNS の障害）にプールのスレッドを占めて、
+/// ワーカーのファイルの要求を待たせた。スレッドは 1 本で、呼び出し側は `resolve` の上限までしか待たない。
+///
+/// 最初に呼んだスレッドが作る。ファイルを開けないスレッド（`security::landlock_deny_files_current_thread` を
+/// 掛けた後）が作ると、その ruleset を継いで名前解決のファイルを読めないので、VDS・ACME のスレッドを作る所
+/// （サンドボックスの前）と、ファイルを開けなくする直前に [`start_resolver`] で作っておく。スレッドは、サンドボックスが
+/// ruleset を作った後の頼みを全体の Landlock の中で引く（offload のプールと同じく、名前解決のファイルが
+/// `landlock_read_paths` に要る）。
+fn resolver() -> Option<&'static std::sync::mpsc::Sender<Lookup>> {
+    static RESOLVER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Lookup>>> =
+        std::sync::OnceLock::new();
+    RESOLVER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Lookup>();
+            let spawned = std::thread::Builder::new()
+                .name("veil-ctrl-dns".into())
+                .spawn(move || {
+                    for job in rx {
+                        // 呼び出し側が諦めた頼み（前の名前解決が長く止まった間に溜まったもの）は引かない
+                        if std::time::Instant::now() >= job.deadline {
+                            continue;
+                        }
+                        crate::security::landlock_restrict_current_thread();
+                        let _ = job.reply.send(lookup_blocking(&job.host, job.port));
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    warn!(
+                        "failed to spawn the control-plane name lookup thread: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// 制御プレーンの名前解決のスレッドを作っておく（冪等）。VDS・ACME のスレッドを作る所から呼ぶ（`resolver`）。
+pub fn start_resolver() {
+    let _ = resolver();
+}
+
+// 理由付き allow: 制御プレーンの名前解決の専用スレッドで行うブロッキングな名前解決（データプレーン外）。
+#[allow(clippy::disallowed_methods)]
+fn lookup_blocking(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    (host, port).to_socket_addrs().map(|a| a.collect())
+}
+
+/// 名前を引く。IP の文字列はその場で、名前は制御プレーンの名前解決のスレッド（`resolver`）で引き、`timeout` まで
+/// 待つ（名前解決が止まっても、VDS・ACME のスレッドと停止を止めない）。
+///
+/// 呼び出し元の VDS・ACME のスレッドは Landlock でファイルを開けないので、名前解決の読むファイル
+/// （`/etc/resolv.conf`・`/etc/hosts`・`/etc/nsswitch.conf`）は、Landlock の中で動く名前解決のスレッドが読む
+/// （`landlock_read_paths` に要る。データプレーンの上流の名前と同じ）。
+pub(crate) fn resolve(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let tx =
+        resolver().ok_or_else(|| format!("resolve {}: the lookup thread is not running", host))?;
+    let (reply, rx) = std::sync::mpsc::channel();
+    tx.send(Lookup {
+        host: host.to_string(),
+        port,
+        deadline: std::time::Instant::now() + timeout,
+        reply,
+    })
+    .map_err(|_| format!("resolve {}: the lookup thread has stopped", host))?;
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r.map_err(|e| format!("resolve {}: {}", host, e)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "resolve {}: no answer within {} s",
+            host,
+            timeout.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("resolve {}: the lookup thread has stopped", host))
+        }
     }
 }
 

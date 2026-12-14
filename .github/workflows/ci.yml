@@ -140,6 +140,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Unit tests (lib, full)
+        # Landlock の子プロセスの試験（src/security.rs）は、Landlock を使えないと飛ばさずに失敗させる（ランナーの核は Landlock を持つ）
+        env:
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
         run: cargo test --lib --features full
       - name: Integration tests (full)
         run: cargo test --test integration_tests --features full
