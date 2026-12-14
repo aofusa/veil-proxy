@@ -33,6 +33,10 @@
 #     付け替えるとそちらを配る・ディレクトリの外へ付け替えると 404 で、中へ戻すと戻る・ディレクトリの中を指す絶対リンク
 #     （ディレクトリの実体のパスで始まるもの）も配り、そのままの SIGHUP も通る・裸の名前（作業ディレクトリの下の
 #     bare.txt）の 1 つのファイルのルートを含むリロードも通る（B-621 の 3 回目）
+#   - openbsd・freebsd: 1 つのファイルのルートの名前がディレクトリの外を指したままの SIGHUP は、起動と同じメッセージで
+#     断られる（capability mode の中でも。B-621 の 4 回目）
+#   - freebsd（capability mode）: リロードで足したルートの path の途中のリンク（www/cur -> rel/7）の先の中を指す絶対リンク
+#     （実体のパスで書いたもの）も配る（B-621 の 4 回目）。SIGHUP の成否はログの成功・失敗の行の数で見る（hup_check）
 set -u
 OS="${1:?os}"; BIN="${2:?veil binary}"
 ONLY="${3:-}"
@@ -154,6 +158,35 @@ watch = true
 CFG
   mv "$WORK/veil.toml.new" "$WORK/veil.toml"
 }
+# SIGHUP を送り、そのリロードの結果を待つ（B-621 の 4 回目）。送る前の成功・失敗の行の数を控え、どちらかが増えるまで
+# 最大 20 秒待つ。成功の行が増え、失敗の行が増えていなければ 0（決まった秒数だけ待つと、遅いリロードを見逃し、
+# 断られたリロードを前の設定のままの応答で見落とす）。hup_check <pid> <ログ>
+hup_check() {
+  hup_ok=$(grep -c 'Configuration reloaded successfully' "$2"); hup_ng=$(grep -c 'Failed to reload configuration' "$2")
+  kill -HUP "$1"
+  for hup_i in $(seq 1 20); do
+    sleep 1
+    hup_ok2=$(grep -c 'Configuration reloaded successfully' "$2"); hup_ng2=$(grep -c 'Failed to reload configuration' "$2")
+    [ "$hup_ok2" != "$hup_ok" ] || [ "$hup_ng2" != "$hup_ng" ] && break
+  done
+  # 成功の行の後に同じリロードの失敗が続かないことも見る（1 秒置いて数え直す）
+  sleep 1
+  hup_ng2=$(grep -c 'Failed to reload configuration' "$2")
+  [ "$hup_ok2" -gt "$hup_ok" ] && [ "$hup_ng2" = "$hup_ng" ]
+}
+# hup_check の逆: 失敗の行が増え、成功の行が増えていなければ 0（断られるはずのリロード）。hup_refused <pid> <ログ>
+hup_refused() {
+  hup_ok=$(grep -c 'Configuration reloaded successfully' "$2"); hup_ng=$(grep -c 'Failed to reload configuration' "$2")
+  kill -HUP "$1"
+  for hup_i in $(seq 1 20); do
+    sleep 1
+    hup_ok2=$(grep -c 'Configuration reloaded successfully' "$2"); hup_ng2=$(grep -c 'Failed to reload configuration' "$2")
+    [ "$hup_ok2" != "$hup_ok" ] || [ "$hup_ng2" != "$hup_ng" ] && break
+  done
+  sleep 1
+  hup_ok2=$(grep -c 'Configuration reloaded successfully' "$2")
+  [ "$hup_ng2" -gt "$hup_ng" ] && [ "$hup_ok2" = "$hup_ok" ]
+}
 # B-621: 1 つのファイルを sendfile で配るルート（openbsd の unveil・freebsd の capability mode）。サンドボックスが
 # 読めるようにするのはファイルのあるディレクトリ（0.12.0 から。以前の unveil はファイルだけ。capability mode では
 # そのディレクトリの fd を開かなかった）。名前は要求のたびにそのディレクトリの下で開く。キャッシュと監視は有効
@@ -200,32 +233,36 @@ $(sf_route /bare.txt bare.txt)"
   if sf_wait /bare.txt 200 sf-bare; then echo "SINGLE-FILE bare=ok"; else echo "FAIL: single-file route with a bare relative name was not served"; ok=0; fi
   # (ii) SIGHUP の後も配る。同じディレクトリの 1 つのファイルのルート（/alt.txt）を足したリロードが通ったことを /alt.txt で
   # 見る（断られたリロードは前の設定のままなので、/robots.txt だけでは区別できない）
-  rf=$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")
   write_cfg "$(sf_route /robots.txt "$SF/robots.txt")
 $(sf_route /alt.txt "$SF/alt.txt")
 $(sf_route /bare.txt bare.txt)"
-  kill -HUP "$SFPID"; sleep 3
+  hup_check "$SFPID" "$WORK/veil-sf.log" || { echo "FAIL: single-file: the reload did not succeed"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0; }
   if sf_wait /alt.txt 200 sf-alt && sf_wait /robots.txt 200 sf-v1 && sf_wait /bare.txt 200 sf-bare; then
     echo "SINGLE-FILE reload=ok"
   else
-    echo "FAIL: single-file route after SIGHUP"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
+    echo "FAIL: single-file route after SIGHUP"; ok=0
   fi
-  [ "$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")" = "$rf" ] || { echo "FAIL: single-file: the reload was rejected"; ok=0; }
   # (iii) 名前を同じディレクトリの別のファイルへ付け替える
   sf_point v2.txt
   if sf_wait /robots.txt 200 sf-v2; then echo "SINGLE-FILE sibling=ok"; else echo "FAIL: single-file route did not follow a link to a sibling"; ok=0; fi
   # (iv) ディレクトリの外へ付け替えると 404、中へ戻すと戻る
   sf_point ../www/sf-out.txt
   if sf_wait /robots.txt 404 -; then echo "SINGLE-FILE outside=404"; else echo "FAIL: single-file route did not answer 404 for a link leaving its directory"; ok=0; fi
+  # 外を指したままの SIGHUP は断られ、起動と同じ 1 つのファイルのルートのメッセージを出す（capability mode の中でも。
+  # B-621 の 4 回目）。動いている設定のまま 404
+  sf_lv=$(grep -c 'outside the directory that holds it' "$WORK/veil-sf.log")
+  if hup_refused "$SFPID" "$WORK/veil-sf.log" && [ "$(grep -c 'outside the directory that holds it' "$WORK/veil-sf.log")" -gt "$sf_lv" ] && sf_wait /robots.txt 404 -; then
+    echo "SINGLE-FILE outside-reload=refused"
+  else
+    echo "FAIL: single-file route: the reload with a link leaving its directory was not refused with the single-file message"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
+  fi
   sf_point v3.txt
   if sf_wait /robots.txt 200 sf-v3; then echo "SINGLE-FILE back=ok"; else echo "FAIL: single-file route did not recover after the link pointed inside again"; ok=0; fi
   # (v) ディレクトリの中を指す絶対リンク（実体のパスで始まる）も配る（capability mode の中でも。B-621 の 3 回目）。
   # 設定を変えない SIGHUP も通る（読み込みの検査がそのリンクを確かめられる）
   sf_point "$SFC/v2.txt"
   if sf_wait /robots.txt 200 sf-v2; then echo "SINGLE-FILE absolute=ok"; else echo "FAIL: single-file route did not follow an absolute link inside its directory"; ok=0; fi
-  rf=$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")
-  kill -HUP "$SFPID"; sleep 3
-  if [ "$(grep -c 'Failed to reload configuration' "$WORK/veil-sf.log")" = "$rf" ] && sf_wait /robots.txt 200 sf-v2; then
+  if hup_check "$SFPID" "$WORK/veil-sf.log" && sf_wait /robots.txt 200 sf-v2; then
     echo "SINGLE-FILE absolute-reload=ok"
   else
     echo "FAIL: single-file route with an absolute link: the reload was rejected or the route stopped serving"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
@@ -350,6 +387,27 @@ url = "http://127.0.0.1:9"'
   grep -q after-rotate "$WORK/logs/access.log" 2>/dev/null || { echo "FAIL: access log was not reopened"; ok=0; }
   c4=$(n2)
   [ "$c4" = "200" ] || { echo "FAIL: serving after rotation ($c4)"; ok=0; }
+  # 5. リロードで足したルートの途中のリンク（B-621 の 4 回目）: `cur -> rel/7`（www の中の相対リンク）を通るルートを
+  # 足す。ルートの実体のパスは www の実体のパスに fd でたどった名前（rel/7）をつないだもので、実体のパスで書いた中を
+  # 指す絶対リンク（abs.html）も配る（以前は設定に書いた `www/cur` を前置きにしたので 404 だった）
+  mkdir -p "$DATA/www/rel/7"; echo "sec-rel-7" > "$DATA/www/rel/7/index.html"
+  WWWC=$(cd "$DATA/www" && pwd -P)
+  ln -s "$WWWC/rel/7/index.html" "$DATA/www/rel/7/abs.html"
+  ln -s rel/7 "$DATA/www/cur"
+  write_cfg "$ROUTE_SUB"'
+[[route]]
+[route.conditions]
+host = "localhost"
+path = "/cur/*"
+[route.action]
+type = "File"
+path = "'"$DATA"'/www/cur"'
+  hup_check "$PID" "$WORK/veil.log" || { echo "FAIL: the reload adding a route through a link was not accepted"; ok=0; }
+  for f in index.html abs.html; do
+    c5=$(curl -sk -o r_cur.txt -w '%{http_code}' "https://localhost:$PORT/cur/$f" || echo 000)
+    echo "RELOAD-LINKED-ROOT $f http=$c5 body=[$(cat r_cur.txt 2>/dev/null)]"
+    [ "$c5" = "200" ] && grep -q sec-rel-7 r_cur.txt || { echo "FAIL: route added through a link did not serve $f"; ok=0; }
+  done
   grep -E 'Failed to reload configuration' "$WORK/veil.log" | sed 's/^.*Failed/Failed/' | head -4
 fi
 

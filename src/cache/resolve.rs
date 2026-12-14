@@ -12,7 +12,7 @@
 //!
 //! カーネルが断ったリンク（ルートの中を指す絶対シンボリックリンク `current -> /srv/www/releases/5` は
 //! `RESOLVE_BENEATH`・`O_RESOLVE_BENEATH` が断り、1 段ずつ開く OS はどのリンクでも `O_NOFOLLOW` が断る）は、そのときだけ
-//! **fd からリンクを解決する経路**（[`resolve_beneath`]。B-621 の 3 回目）で開き直す: ルートの fd から名前を 1 つずつ
+//! **fd からリンクを解決する経路**（unix の `resolve_beneath`。B-621 の 3 回目）で開き直す: ルートの fd から名前を 1 つずつ
 //! `O_NOFOLLOW` で開き、リンクに当たったら、そのリンクのあるディレクトリの fd から `readlinkat` で先を読んで残りの前へ
 //! つなぐ。`..` は開いたディレクトリの fd の積み重ねを 1 つ戻す（ルートより上へは出ない）。絶対の先は、ルートを開いたときに
 //! 正規化したパスで始まるときだけ、その前置きを字句のまま外してルートの fd からやり直す（前置きは名前で引かない）。
@@ -44,7 +44,7 @@ pub(crate) fn leaves_root() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, LeavesRoot)
 }
 
-/// [`leaves_root`] の誤りか
+/// ルートの外へ出るので断った誤り（`leaves_root` が作るもの）か
 pub fn is_leaves_root(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<LeavesRoot>())
 }
@@ -93,11 +93,12 @@ pub fn check_rel(rel: &str) -> io::Result<()> {
 // unix
 // ============================================================================
 
-/// FreeBSD の capability mode の中で、起動のときに登録したルートの fd の下を確かめる・読む（`security::capsicum`）
-#[cfg(target_os = "freebsd")]
-pub(crate) use unix::resolve_beneath;
 #[cfg(unix)]
 pub(crate) use unix::RootDir;
+/// FreeBSD の capability mode の中で、起動のときに登録したルートの fd の下を確かめる・読む・リロードで足したルートの
+/// ディレクトリを開く（`security::capsicum`）
+#[cfg(target_os = "freebsd")]
+pub(crate) use unix::{resolve_beneath, resolve_dir_beneath};
 
 #[cfg(unix)]
 mod unix {
@@ -111,8 +112,9 @@ mod unix {
     /// 静的ルートのディレクトリ（開いた fd・開いたときに正規化したパス・どのディレクトリか）。fd は落とすときに閉じる
     pub(crate) struct RootDir {
         fd: OwnedFd,
-        /// 開いたときに正規化したパス。ルートの中を指す絶対シンボリックリンクの先から字句のまま外す前置きにだけ使う
-        /// （名前で引かない。[`resolve_beneath`]）
+        /// 開いたときの実体のパス（`canonicalize`。FreeBSD の capability mode の中でリロードが開いたルートは、起動時に
+        /// 登録したルートの実体のパスに、そこから fd でたどった名前をつないだもの。`resolve_dir_beneath`）。ルートの中を
+        /// 指す絶対シンボリックリンクの先から字句のまま外す前置きにだけ使う（名前で引かない。[`resolve_beneath`]）
         canonical: Box<Path>,
         /// 装置と inode の番号
         ident: (u64, u64),
@@ -328,6 +330,50 @@ mod unix {
         canonical: &Path,
         rel: &[u8],
     ) -> io::Result<(File, Metadata)> {
+        resolve_with(root, canonical, rel, &mut ())
+    }
+
+    /// 解決がたどった名前（リンクを展開した後の、ルートから開いた段の名前）を覚えるもの。要求の経路（[`resolve_beneath`]）
+    /// は覚えない `()`（何もしないので、要求の経路の解決は覚える前と同じ）。覚えるのはリロードで足したルートを capability
+    /// mode の中で開くときだけ（`resolve_dir_beneath`。B-621 の 4 回目）
+    trait Trail {
+        /// 段 `name` を開いて下りた
+        fn enter(&mut self, name: &[u8]);
+        /// `..` で 1 段戻った
+        fn leave(&mut self);
+        /// 絶対の先でルートからやり直す
+        fn restart(&mut self);
+    }
+
+    impl Trail for () {
+        #[inline(always)]
+        fn enter(&mut self, _: &[u8]) {}
+        #[inline(always)]
+        fn leave(&mut self) {}
+        #[inline(always)]
+        fn restart(&mut self) {}
+    }
+
+    #[cfg(any(target_os = "freebsd", test))]
+    impl Trail for Vec<Vec<u8>> {
+        fn enter(&mut self, name: &[u8]) {
+            self.push(name.to_vec());
+        }
+        fn leave(&mut self) {
+            self.pop();
+        }
+        fn restart(&mut self) {
+            self.clear();
+        }
+    }
+
+    /// [`resolve_beneath`] の本体（`trail` がたどった名前を覚える）
+    fn resolve_with<T: Trail>(
+        root: RawFd,
+        canonical: &Path,
+        rel: &[u8],
+        trail: &mut T,
+    ) -> io::Result<(File, Metadata)> {
         // 残りのパス（`path[pos..]`）。リンクの先はこの前へつなぐ
         let mut path: Vec<u8> = rel.to_vec();
         let mut pos = 0usize;
@@ -349,6 +395,7 @@ mod unix {
                 if stack.pop().is_none() {
                     return Err(leaves_root());
                 }
+                trail.leave();
                 pos = end;
                 continue;
             }
@@ -368,12 +415,16 @@ mod unix {
                 Err(e) => Err(e),
             })?;
             match opened {
-                Some(fd) if last => return finish(fd),
+                Some(fd) if last => {
+                    trail.enter(name);
+                    return finish(fd);
+                }
                 Some(fd) => {
                     if stack.len() >= MAX_DEPTH {
                         return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
                     }
                     stack.push(fd);
+                    trail.enter(name);
                     pos = end;
                     #[cfg(test)]
                     AFTER_STEP.with(|h| {
@@ -397,20 +448,56 @@ mod unix {
                     let tail = &path[end..];
                     let mut next = Vec::with_capacity(head.len() + tail.len() + 1);
                     next.extend_from_slice(head);
-                    // 先の最後の `/` はディレクトリを求める（`strip_root` は名前の単位で外すので、絶対の先の最後の `/`
-                    // を落とす。残す）
-                    if restart && t.ends_with(b"/") && !head.is_empty() && !head.ends_with(b"/") {
+                    // 先の最後の `/`・`/.` はディレクトリを求める（`strip_root` は名前の単位で外すので、絶対の先の最後の
+                    // `/` と `.` を落とす。`/` を残す。相対の先は `/.` のまま残り、`next_component` が `.` を飛ばしても
+                    // その前の名前をディレクトリとして開く。B-621 の 4 回目）
+                    if restart
+                        && (t.ends_with(b"/") || t.ends_with(b"/."))
+                        && !head.is_empty()
+                        && !head.ends_with(b"/")
+                    {
                         next.push(b'/');
                     }
                     next.extend_from_slice(tail);
                     if restart {
                         stack.clear();
+                        trail.restart();
                     }
                     path = next;
                     pos = 0;
                 }
             }
         }
+    }
+
+    /// ルートの fd `root` の下のディレクトリ `rel` を fd からリンクを解決する経路で開き、たどった名前（リンクを展開した後
+    /// の、ルートから開いた段の名前を `/` でつないだもの。ルートそのものなら空）を返す。`canonical` がルートの実体のパス
+    /// なら、`canonical` にこれをつないだものがそのディレクトリの実体のパス（解決の間に名前が入れ替えられなければ）。
+    ///
+    /// FreeBSD の capability mode の中で、リロードで足したルートを起動時に登録したルートの下に開くときに使う（絶対パスを
+    /// 引けないので、実体のパスをこれで求める。以前は設定に書いた残りを字句のままつないだので、途中のリンク〈`current ->
+    /// releases/7`〉を通るルートは、実体のパスで書いた絶対リンクを断った。B-621 の 4 回目）
+    #[cfg(any(target_os = "freebsd", test))]
+    pub(crate) fn resolve_dir_beneath(
+        root: RawFd,
+        canonical: &Path,
+        rel: &[u8],
+    ) -> io::Result<(File, std::path::PathBuf)> {
+        // 最後の `/` でディレクトリを求める（最後の段がディレクトリへのリンクでも、たどった先の名前を覚える）
+        let mut want = rel.to_vec();
+        if !want.is_empty() && !want.ends_with(b"/") {
+            want.push(b'/');
+        }
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let (dir, meta) = resolve_with(root, canonical, &want, &mut names)?;
+        if !meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        let mut real = std::path::PathBuf::new();
+        for name in &names {
+            real.push(std::ffi::OsStr::from_bytes(name));
+        }
+        Ok((dir, real))
     }
 
     impl RootDir {
@@ -565,6 +652,15 @@ mod unix {
         pub(crate) fn open_resolved(&self, rel: &str) -> io::Result<(File, Metadata)> {
             check_rel(rel)?;
             self.resolve(rel)
+        }
+
+        /// テスト用: このルートの下のディレクトリを [`resolve_dir_beneath`] で開き、たどった名前を返す
+        #[cfg(test)]
+        pub(crate) fn open_dir_resolved(
+            &self,
+            rel: &str,
+        ) -> io::Result<(File, std::path::PathBuf)> {
+            resolve_dir_beneath(self.fd.as_raw_fd(), &self.canonical, rel.as_bytes())
         }
 
         /// 1 段ずつ開き、リンクに当たったかもしれなければ（[`may_be_link`]）fd からリンクを解決する経路で開き直す（`rel` は
@@ -1163,6 +1259,56 @@ mod tests {
         }
     }
 
+    /// B-621 の 4 回目（R4-3）: リロードで足したルートを登録済みのルートの下で開くとき、途中のリンク（`current ->
+    /// releases/7`。相対・絶対・最後の段・`..`）を展開した後の実体の名前を返す（capability mode の中のルートの実体の
+    /// パスはこれを起動時のルートの実体のパスへつないだもの）。ディレクトリでなければ `ENOTDIR`、ルートの外は断る
+    #[cfg(unix)]
+    #[test]
+    fn dir_resolution_returns_the_real_names_it_opened() {
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(root.join("releases/7/sub")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(root.join("releases/7/f.txt"), "f").unwrap();
+        symlink("releases/7", root.join("current")).unwrap();
+        symlink(root.join("releases/7"), root.join("abs_current")).unwrap();
+        symlink("current/sub", root.join("chain")).unwrap();
+        symlink("../outside", root.join("out")).unwrap();
+        let dir = open_dir_for_test(&root);
+        for (rel, want) in [
+            ("", ""),
+            ("releases/7/sub", "releases/7/sub"),
+            ("current", "releases/7"),
+            ("current/", "releases/7"),
+            ("current/sub", "releases/7/sub"),
+            ("abs_current/sub", "releases/7/sub"),
+            ("chain", "releases/7/sub"),
+            ("current/../7/./sub", "releases/7/sub"),
+        ] {
+            let (f, real) = dir
+                .open_dir_resolved(rel)
+                .unwrap_or_else(|e| panic!("{rel:?}: {e}"));
+            assert_eq!(real, PathBuf::from(want), "{rel:?}");
+            assert!(f.metadata().unwrap().is_dir(), "{rel:?}");
+            // つないだパスが、名前で引いた実体のパスと同じ
+            assert_eq!(
+                root.join(&real),
+                root.join(rel).canonicalize().unwrap(),
+                "{rel:?}"
+            );
+        }
+        let err = dir.open_dir_resolved("current/f.txt").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+        assert!(dir.open_dir_resolved("nope").is_err());
+        for rel in ["out", "..", "current/../../.."] {
+            let err = dir.open_dir_resolved(rel).unwrap_err();
+            assert!(is_leaves_root(&err), "{rel:?}: {err}");
+        }
+    }
+
     /// fd からリンクを解決する経路だけで開く（カーネルの封じ込めが通す形もこの経路の結論を確かめる）
     #[cfg(unix)]
     fn read_resolved(dir: &RootDir, rel: &str) -> io::Result<String> {
@@ -1259,6 +1405,15 @@ mod tests {
         rel("sub/", "dir_link_slash");
         link(&root.join("sub/"), "abs_sub_slash");
         link(&root.join("x.txt/"), "abs_file_slash");
+        // B-621 の 4 回目（R4-4）: 先が `/.` で終わる（`Path` は最後の `.` を落とすので、絶対の先も落とさずに確かめる）
+        let dot = |p: &Path| std::path::PathBuf::from(format!("{}/.", p.display()));
+        link(&dot(&root.join("sub")), "abs_sub_dot");
+        link(&dot(&root.join("x.txt")), "abs_file_dot");
+        rel("x.txt/.", "file_dot");
+        // R4-10: ルートの別名（ルートを指すリンク）を通る絶対リンクは、実体のパスで始まらないので断る（macOS の一時
+        // ディレクトリ `/var/...` と `/private/var/...` と同じ形）
+        symlink(&root, base.join("alias")).unwrap();
+        link(&base.join("alias/x.txt"), "abs_alias.txt");
         let dir = open_dir_for_test(&root);
         check_rows(
             &dir,
@@ -1312,6 +1467,27 @@ mod tests {
                     "absolute target ending in /, a file",
                     "abs_file_slash",
                     Want::Refused,
+                ),
+                (
+                    "absolute target ending in /., a directory",
+                    "abs_sub_dot",
+                    Want::Serves("<dir>"),
+                ),
+                (
+                    "absolute target ending in /., below",
+                    "abs_sub_dot/z.txt",
+                    Want::Serves("z"),
+                ),
+                (
+                    "absolute target ending in /., a file",
+                    "abs_file_dot",
+                    Want::Refused,
+                ),
+                ("target ending in /., a file", "file_dot", Want::Refused),
+                (
+                    "absolute through an alias of the root",
+                    "abs_alias.txt",
+                    Want::Leaves,
                 ),
                 ("a file with /", "sibling.txt/", Want::Refused),
                 ("a file with / (no link)", "x.txt/", Want::Refused),

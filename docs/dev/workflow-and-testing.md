@@ -23,6 +23,9 @@
 - ただし利用者に見える文字列（ログ・エラー・panic・`expect` の文、rustdoc、Python の docstring）は英語で書き、
   チケット番号を入れない（番号はすぐ上の `//`・`#` のコメントへ。`tools/lint/check-messages.py`・`tools/release/check-docs.sh`。F-241/F-242）。
 - `cargo fmt`、`cargo clippy`。`#[allow(clippy::…)]` を論拠なく増やさない。**`allow(dead_code)` は禁止**。
+- rustdoc の内部リンク（`` [`名前`] ``）は、その場所から名前で届き、リンク元より公開範囲の狭くない項目にだけ張る。`cfg` の
+  内側のモジュールの項目を外から指す・公開の項目から非公開の項目を指すと、`RUSTDOCFLAGS="-D warnings" cargo doc` が落ちる
+  （CI の `--features full,api`）。届かないものは `` `名前` `` と書く（B-621 の 4 回目）。
 - [clippy.toml](../../clippy.toml) の `disallowed-methods` がホットパスのブロッキングを検出する。正当な利用（offload 閉包内・
   専用スレッド・起動/リロード・テスト）は理由コメント付きの個別 `#[allow(clippy::disallowed_methods)]` で明示する。
 - 依存追加は慎重に。`ftlog` のレベル・頻度は既存に揃える。
@@ -89,6 +92,18 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   ルートの試験は、1 段ずつ開く OS（BSD・macOS）でこそ成り立たないといけないので、どの unix でも回す。試験の中の一部の確かめ
   だけが Linux に依るなら、試験ごとではなくその確かめだけを `cfg` で分ける（B-621 の 2 回目: ほぼ全部が Linux だけで、BSD では
   単体の試験しか回っていなかった）。
+- 静的配信のルートの中を指す絶対リンクを作る試験は、一時ディレクトリの実体のパス（`tempdir().path().canonicalize()`、
+  シェルなら `pwd -P`）で先を書く。macOS の一時ディレクトリは `/var/...` で実体は `/private/var/...` なので、別名のパスで書いた
+  リンクは仕様どおり断られる（B-621 の 4 回目: macOS の nightly で単体の試験が落ちた）。
+- 単体試験の中で `fork` して `exec` しない子（seccomp・capsicum の試験）は、多スレッドのプロセスの写しで、写るのは fork
+  したスレッドだけ。ほかの試験のスレッドがその瞬間に持っていた錠は、子では持ち主のいないまま閉じている。子では libc を
+  直に呼ぶ（`prctl`・`mmap`・生の syscall・`_exit`）だけにする。veil の関数を呼ぶなら、その中で取る錠（`Mutex`・ロガー・
+  `eprintln!`/`println!` の標準出力の錠）を全部数え、fork の間は親の試験のスレッドがそれを持ち、fork の直後に親と子の
+  それぞれが自分の写しを手放す（または試験のバイナリを `--exact <試験名>` で `exec` し直す）。子では panic・`unwrap`・
+  ログ・`eprintln!` をせず、結果は `_exit` の終了コードで返す。割り当てに頼るなら、アロケータが fork の前後で自分の錠を
+  取り直すこと（FreeBSD の libc の malloc・veil-alloc はそうする）を確かめる。親は `security::wait_forked_child` で上限を
+  つけて待つ（期限を過ぎたら子を SIGKILL して失敗にする。上限の無い `waitpid` は `cargo test --lib` 全体を止める。
+  B-681: FreeBSD の単体試験の子が `LOG_FILE_DIRS` の錠で止まり、1 時間止まった）。
 - `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、

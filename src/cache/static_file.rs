@@ -548,13 +548,16 @@ mod tests {
 
     /// B-621: 要求はそのルートのハンドルの下だけを開く。隣のルートのファイルへ `..`・絶対シンボリックリンク・
     /// 相対シンボリックリンクで出ようとしても開かず、本体を読まない（キャッシュにも入らない）。ルートの中を指す
-    /// リンクは開ける
+    /// リンクは開ける（絶対リンクはルートの実体のパスで書いたもの。一時ディレクトリの別名〈macOS の `/var/...` と
+    /// `/private/var/...`〉・ルートを指すリンクを通るパスで書いたものは断る。B-621 の 4 回目）
     #[cfg(unix)]
     #[test]
     fn a_route_never_opens_outside_its_own_root() {
         let dir = tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
+        // ルートの実体のパス（中を指す絶対リンクはこれで書く）
+        let base = dir.path().canonicalize().unwrap();
+        let a = base.join("a");
+        let b = base.join("b");
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
         let secret = write_file_in(&b, "secret.txt", b"route b secret");
@@ -563,10 +566,19 @@ mod tests {
         std::os::unix::fs::symlink("../b/secret.txt", a.join("rel_link")).unwrap();
         std::os::unix::fs::symlink(a.join("inside.txt"), a.join("abs_inside")).unwrap();
         std::os::unix::fs::symlink("inside.txt", a.join("rel_inside")).unwrap();
+        // ルートの別名（ルートを指すリンク）を通る絶対リンク: 先はルートの中のファイルでも、実体のパスで始まらない
+        std::os::unix::fs::symlink(&a, base.join("alias_a")).unwrap();
+        std::os::unix::fs::symlink(base.join("alias_a/inside.txt"), a.join("abs_alias")).unwrap();
         let root_a = StaticRoot::open_dir_for_test(&a);
         let ofc = test_ofc();
         let content_cfg = test_content_cfg();
-        for rel in ["../b/secret.txt", "abs_link", "rel_link", "/b/secret.txt"] {
+        for rel in [
+            "../b/secret.txt",
+            "abs_link",
+            "rel_link",
+            "/b/secret.txt",
+            "abs_alias",
+        ] {
             let at = At::new(&root_a, rel);
             assert!(
                 get(at, &ofc, &content_cfg).is_none(),

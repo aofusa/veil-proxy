@@ -2519,3 +2519,139 @@ fn b621_kubernetes_configmap_volume_update_is_followed_by_the_watch() {
 fn b621_kubernetes_configmap_volume_update_is_served_once_the_cache_expires() {
     run_configmap(false);
 }
+
+/// B-621 の 4 回目（R4-1）: 設定の読み込みがファイルを確かめる・読む経路（`mode = "memory"` のファイル・その事前圧縮の
+/// 兄弟・ディレクトリのルートの種類）は、起動でもリロードでも同じ結論になる。ルートのディレクトリの外へのリンク
+/// （`mode = "memory"` のファイルが別のディレクトリのファイルへの絶対リンク、その兄弟がディレクトリの外への相対リンク、
+/// リロードで足すディレクトリのルートの最後の段が別のディレクトリへのリンク）を含む設定は、起動で通るならリロードでも通り、
+/// 同じものを配る。
+///
+/// 3 回目の木の FreeBSD（capability mode の外）は、これらを起動のときに登録したルートの fd から解決したので、起動した設定が
+/// 変えていない SIGHUP で断られ（メモリのファイル）、ディレクトリのルートを足すリロードも断られ、兄弟は黙って落ちた。
+/// ほかの OS は前から通る（その登録が無い）ので、この試験は FreeBSD のための固定（どの unix でも回す。FreeBSD は VM の
+/// 自己完結型 E2E が回す）。capability mode の中ではルートの外を読めないので、この形はリロードの誤り（ここでは使わない）
+#[test]
+fn b621_a_reload_accepts_links_out_of_a_route_that_startup_accepts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let www = dir.join("www");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::create_dir_all(outside.join("extdir")).unwrap();
+    std::fs::write(www.join("index.html"), "www-index").unwrap();
+    std::fs::write(outside.join("maint.html"), "maintenance").unwrap();
+    // 兄弟は元のファイルより後に書く（古い兄弟は使わない）
+    std::fs::write(outside.join("maint.html.br"), "maintenance-br").unwrap();
+    std::fs::write(outside.join("extdir").join("index.html"), "ext-index").unwrap();
+    // `/var/www/maintenance.html -> /etc/veil/maintenance.html` の形
+    std::os::unix::fs::symlink(outside.join("maint.html"), www.join("maint.html")).unwrap();
+    std::os::unix::fs::symlink("../outside/maint.html.br", www.join("maint.html.br")).unwrap();
+    std::os::unix::fs::symlink(outside.join("extdir"), www.join("ext")).unwrap();
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let config = |ext: bool| {
+        let ext_route = if ext {
+            format!(
+                r#"
+[[route]]
+[route.conditions]
+path = "/ext/*"
+[route.action]
+type = "File"
+path = "{}"
+"#,
+                tp(&www.join("ext"))
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/maint.html"
+[route.action]
+type = "File"
+path = "{maint}"
+mode = "memory"
+precompressed = ["br"]
+{ext_route}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+            listeners = listeners_info(ports, &cert, &key),
+            maint = tp(&www.join("maint.html")),
+            www = tp(&www),
+        )
+    };
+    let veil = spawn_config(&dir, ports, &config(false));
+    let case = Case {
+        name: "links out of a route",
+        sections: String::new(),
+        memory: false,
+        added_by_reload: false,
+    };
+    let check = |what: &str, ext: bool| {
+        for p in all_protos() {
+            let r = fetch(p, ports, "GET", "/maint.html", &[], b"");
+            assert!(
+                r.status == 200
+                    && r.text() == "maintenance"
+                    && r.header("content-encoding").is_none(),
+                "{what}: {p:?} /maint.html returned {} {:?} {:?}\n{}",
+                r.status,
+                r.headers,
+                r.text(),
+                veil.log()
+            );
+            let r = fetch(
+                p,
+                ports,
+                "GET",
+                "/maint.html",
+                &[("accept-encoding", "br")],
+                b"",
+            );
+            assert!(
+                r.status == 200
+                    && r.text() == "maintenance-br"
+                    && r.header("content-encoding") == Some("br"),
+                "{what}: {p:?} /maint.html (br) returned {} {:?} {:?}, want the precompressed sibling\n{}",
+                r.status,
+                r.headers,
+                r.text(),
+                veil.log()
+            );
+            let r = fetch(p, ports, "GET", "/index.html", &[], b"");
+            assert!(
+                r.status == 200 && r.text() == "www-index",
+                "{what}: {p:?} /index.html returned {} {:?}\n{}",
+                r.status,
+                r.text(),
+                veil.log()
+            );
+            if ext {
+                let r = fetch(p, ports, "GET", "/ext/index.html", &[], b"");
+                assert!(
+                    r.status == 200 && r.text() == "ext-index",
+                    "{what}: {p:?} /ext/index.html returned {} {:?}\n{}",
+                    r.status,
+                    r.text(),
+                    veil.log()
+                );
+            }
+        }
+    };
+    check("at startup", false);
+    // 変えていない設定のリロード
+    reload(&veil, &case);
+    check("after a reload of the same configuration", false);
+    // 最後の段が別のディレクトリへのリンクのディレクトリのルートを足すリロード
+    std::fs::write(dir.join("config.toml"), config(true)).unwrap();
+    reload(&veil, &case);
+    check("after a reload that added a directory route", true);
+}
