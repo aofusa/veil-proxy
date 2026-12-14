@@ -5098,9 +5098,16 @@ url = "http://127.0.0.1:{recording}/"
 /// B-619: HTTP/3 の本文を待たずに中継する要求で、応答の見出しを受けた後にクライアントが接続ごと閉じた（CONNECTION_CLOSE）
 /// ものも、送ったステータスとそこまでの本文の大きさでアクセスログと `veil_proxy_http_requests_total` に 1 回ずつ載る
 /// （接続の後始末の `Drop` が記録する。B-588）
+///
+/// 行が出るのは、veil が CONNECTION_CLOSE を受けたなら draining（3×PTO。PTO は測った RTT で伸びるので、混んだ機械では
+/// 数秒になり得る）の後、受けなかったなら（クライアントは 1 回しか送らない）アイドルの期限の後。既定の期限（30 秒）では
+/// 後者が待ちを越えるので、この試験だけ `[http3] max_idle_timeout` を短くして、どちらでも期限の内に 1 行だけ出ることを
+/// 確かめる（FreeBSD の 4 vCPU のゲストで 167 本を並べた実行で、5 秒の待ちの内に行が出なかった。B-678）。要求の間は
+/// クライアントの PING で接続を保つ（短い期限で要求の途中に閉じない）
 #[cfg(feature = "http3")]
 #[test]
 fn b619_h3_connection_close_after_head_is_logged_once() {
+    const IDLE: Duration = Duration::from_secs(5);
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let access_log = dir.path().join("access.log");
@@ -5108,14 +5115,23 @@ fn b619_h3_connection_close_after_head_is_logged_once() {
     let up = b589_spawn_head_first_h2c_upstream();
     let (rec, _seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
     let config = b619_config(ports, (&cert, &key), (up, rec), &access_log);
+    let http3 = "[http3]\nenabled = true\n";
+    assert_eq!(config.matches(http3).count(), 1, "{config}");
+    let config = config.replace(
+        http3,
+        &format!("{http3}max_idle_timeout = {}\n", IDLE.as_millis()),
+    );
     let veil = spawn_config(dir.path(), ports, &config);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let path = "/r/b619-close";
-    let r: Result<(u16, Vec<u8>), String> = rt.block_on(async {
-        let (endpoint, mut send) = h3_connect(ports.tls).await?;
+    type Closed = (u16, Vec<u8>, Duration, std::time::Instant);
+    let r: Result<Closed, String> = rt.block_on(async {
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(IDLE / 5));
+        let (endpoint, conn, mut send) = h3_connect_raw(ports.tls, transport).await?;
         let req = h3_request(ports.tls, "POST", path, &[("user-agent", "b619-agent")]);
         let mut s = send.send_request(req).await.map_err(|e| e.to_string())?;
         s.send_data(Bytes::from_static(b"part"))
@@ -5132,23 +5148,30 @@ fn b619_h3_connection_close_after_head_is_logged_once() {
             .ok_or("no body")?;
         let n = chunk.remaining();
         let first = chunk.copy_to_bytes(n).to_vec();
+        let rtt = conn.rtt();
         // ストリームは開いたまま、接続ごと閉じる
         endpoint.close(quinn::VarInt::from_u32(0), b"");
+        let closed = std::time::Instant::now();
         endpoint.wait_idle().await;
-        Ok((resp.status().as_u16(), first))
+        Ok((resp.status().as_u16(), first, rtt, closed))
     });
-    let got = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
-    assert_eq!(got, (200, b"hello".to_vec()));
+    let (status, first, rtt, closed) = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    assert_eq!((status, first), (200, b"hello".to_vec()));
+    // 上限: アイドルの期限・draining の遅い方にアクセスログの書き出しの間隔を足しても十分に余る長さ（出た所で待ちは終わる）
     assert!(
-        wait_until(Duration::from_secs(5), || access_log_lines(
+        wait_until(Duration::from_secs(30), || !access_log_lines(
             &access_log,
             path
         )
-        .len()
-            == 1),
-        "{:?}\nlog:\n{}",
+        .is_empty()),
+        "{:?} (client rtt {rtt:?})\nlog:\n{}",
         access_log_lines(&access_log, path),
         veil.log()
+    );
+    // 閉じてから行が出るまで（アイドルの期限に近ければ veil は CONNECTION_CLOSE を受けていない。`--nocapture` で見る）
+    eprintln!(
+        "b619 close: line after {:?} (idle timeout {IDLE:?}, client rtt {rtt:?})",
+        closed.elapsed()
     );
     let line = &access_log_lines(&access_log, path)[0];
     assert!(
@@ -5158,8 +5181,8 @@ fn b619_h3_connection_close_after_head_is_logged_once() {
     assert_access_log_sizes(line, 200, 4, 5, path);
     let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
     assert_eq!(requests_with_status(&metrics, 200), 1, "{metrics}");
-    // 1 回だけ: 少し待っても 2 行目は出ない
-    std::thread::sleep(Duration::from_millis(300));
+    // 1 回だけ: 書き出しの間隔（100 ms）の何倍か待っても 2 行目は出ない
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(access_log_lines(&access_log, path).len(), 1);
 }
 

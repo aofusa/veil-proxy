@@ -91,6 +91,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 自己完結型 E2E の起動の待ちは、ポートが開いたら終わる待ちにして期限を長めに取る（Proxy-Wasm のモジュールを読む構成は
   `WASM_STARTUP`。NetBSD・OpenBSD は常に Pulley で読み込みが遅い。B-637）。起動のログの行はポートが開いた後にロガーのスレッドが
   書くので、ログの行を確かめるときは `wait_until` で待つ（ポートが開いた直後に 1 度だけ読まない。B-638）。
+- クライアントが閉じた HTTP/3 接続の後始末（アクセスログの行・メトリクス）を待つ試験は、veil が接続を片付ける時刻で上限を決める。
+  CONNECTION_CLOSE を受けたら draining（3×PTO。混んだ機械では RTT の標本で数秒）の後、取りこぼしたらアイドルの期限（既定 30 秒）の
+  後なので、その試験だけ `[http3] max_idle_timeout` を短くして待ちをそれより長く取り、要求の間はクライアントの PING で保つ（B-678）。
 - E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
 - 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・
@@ -106,6 +109,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 蓄積するコストは定常状態で測る（`READ_TIMEOUT` を超える持続負荷の後）。allocs/req の削減とスループット改善は別の主張。
 - ベースラインは `git worktree` で対象コミットを取り出してビルドする（`docker build` は作業ツリーをコピーする）。
 - errors 列が跳ねている行はスループットより先に見る（0 rps は「測れていない」可能性）。
+- HTTP/3 で 1 接続が止まって負荷ツールが指定の秒数を越えた回（h2load の `errored` が `-m` の倍数）は、比べる前に外し、外した回数を
+  側ごとに書く（`proxy_ab.py` はまだ混ぜる。B-677。止まる原因は再現できていない。B-609）。
 - 速さの判定はサイクルと rps で行う。命令数は下がっても速くなるとは限らない（F-297）。フューチャの大きさを出す一時的なパッチを入れた
   ビルドは計測に使わない（要求ごとに +3,900 サイクルになった）。
 - ビルドごとのコードの配置だけで JSON の行が 15% 動く（命令数は同じでフロントエンドの停止・分岐予測ミスが増える）。小さな変更の効果は、
