@@ -2775,29 +2775,35 @@ body = "smuggled-answer"
 }
 
 /// B-601: 断った要求の送られてくる本文を読み捨てている間（閉じる前の読み捨て）も、同じワーカーのほかの接続の要求に答える。
-/// ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、以前の読み捨ては、veil の復号より速く送り続ける
-/// 相手 1 つでワーカーを読み捨ての上限（2 秒）まで止めた。`threads = 1` で、接続 A は veil 全体の本文の上限を超える
-/// `Content-Length` で 413 を受け、小さな TLS のレコード（平文 27 バイト）で用意しておいた本文の暗号文を書き続ける
-/// （送り手は書くだけ。veil は 1 レコードごとに復号する）。
+/// 以前の読み捨てはユーザー空間の TLS の `read`（受信の列にデータがある間は待たずに返す）で復号し、veil の復号より速く
+/// 送り続ける相手 1 つで、ワーカーを読み捨ての上限（2 秒）まで止めた。今の読み捨ては、生のソケットを実行器越しに読む
+/// （B-626 の見直し 4）。`threads = 1` で、接続 A は veil 全体の本文の上限を超える `Content-Length` で 413 を受け、小さな
+/// TLS のレコード（平文 27 バイト）で用意しておいた本文の暗号文を、veil が A を閉じるまで書き続ける（送り手は書くだけ）。
 ///
 /// 時間の絶対値ではなく順序で見る（以前は B の応答が 700ms 以内かを見ていて、速い機械では修正が無くても通り、詰まった機械では
-/// 修正があっても落ち得た）: 送り手はまず 64 KiB ずつ書き、待たされた書き込み（ソケットの buffer が一杯で止まり、veil が
-/// 読んで空けたので終わった書き込み）が 3 つ終わったら（veil は 413 の後に A を読み捨てている）、残りを 1 回の `write_all` で
-/// 書く。そこで B（TLS・keep-alive）が要求を 1 つずつ 50 回送り、そのうち 10 の応答が、送り手が書き終える前に届くこと（読み捨ての
-/// 最中に答えた。修正が無ければ、送り手が書き終えて受信の列が空くまで、B は進めない）。
+/// 修正があっても落ち得た）: 送り手はまず 64 KiB ずつ書き、veil が A を読んでいると分かったら（待たされた書き込みが 3 つ
+/// 終わった〈veil が送り手より遅く読む。復号する読み捨て〉か、ループバックのソケットの buffer に収まらない量
+/// 〈[`B601_BEYOND_BUFFERS`]〉を書いた〈veil が送り手と同じ速さで読む。生のソケットの読み捨て〉）、残りを 1 回の
+/// `write_all` で書き、その後も同じ暗号文を書き続ける（受信の列を空けない）。送り手が止まるのは veil が A を閉じたとき
+/// （送り続けるので、読み捨ては EOF・無通信では終わらず、上限の 2 秒で終わる）。そこで B（TLS・keep-alive）が要求を 1 つずつ
+/// 50 回送り、そのうち [`B601_DURING`] の応答が、送り手が止まる前に届くこと（読み捨ての最中に答えた。読み捨てが譲らなければ、
+/// veil が A を閉じるまで B は進めない）。
 ///
 /// 修正の無い読み捨ても、受信の列がたまたま空いた周回では待ち、そこで B が 1 歩進む。以前の版はそれで修正が無くても通った:
 /// 最後まで 64 KiB ずつ書いた版は、ほかの試験と並べて回すと通った（書き込みの合間に列が空く）。残りを 1 回で書く版でも、B の
-/// 要求が 1 つだと、epoll で 3 回に 1 回通った。B の 1 回の要求には実行器の数周が要り、往復を何度も送り手が書き終える前に
-/// 終えるには、読み捨てが周回ごとに譲っていなければならない。時間は緩い上限だけ見る（A は読み捨ての上限〈全体 2 秒〉の後に
-/// 閉じられる）。
+/// 要求が 1 つだと、epoll で 3 回に 1 回通った。B の 1 回の要求には実行器の数周が要り、往復を何度も送り手が止まる前に
+/// 終えるには、読み捨てが周回ごとに譲っていなければならない。
 ///
-/// 時間に残る依存（B-626 の見直し）: 送り手が書き終えるのは、veil が暗号文を読み切ったときか、読み捨ての上限（全体 2 秒。
-/// 固定で設定できない）で A を閉じたとき。なので「送り手が書き終える前」は高々 2 秒で、B はその間に [`B601_DURING`] 回の
-/// 往復を終えなければならない。以前は 50 回すべてを求めていた（遅い VM では修正があっても落ち得た）。修正の無い読み捨てでは
-/// B は 1 つも答えられなかった（16 回とも 0）ので、送り手が書き終える前に [`B601_DURING`] 回答えれば足りるとし、残りは
-/// 書き終えた後でもよい（50 回すべてに答えることは見る）。修正の木の B は 50 回を 27〜30ms で終えたので、10 回が 2 秒に
-/// 収まらない機械はまず無いが、その場合は修正があっても落ちる
+/// 時間に残る依存（B-626 の見直し）: 「送り手が止まる前」は読み捨ての上限（全体 2 秒。固定で設定できない）までなので、
+/// B はその間に [`B601_DURING`] 回の往復を終えなければならない。譲らない読み捨てでは B は 1 つも答えられなかった（16 回とも
+/// 0）ので、それだけ答えれば足りるとし、残りは止まった後でもよい（50 回すべてに答えることは見る）。修正の木の B は 50 回を
+/// 27〜30ms で終えたので、10 回が 2 秒に収まらない機械はまず無いが、その場合は修正があっても落ちる。
+///
+/// B-626 の見直し 4 で書き換えた: 生のソケットの読み捨ては用意した暗号文（約 45MB）を送り手と同じ速さで読むので、以前の版
+/// （暗号文を 1 回書き終えたら止まり、始めは待たされた書き込みだけで見る）は、B を送る前に送り手が書き終えて落ちた（io_uring・
+/// epoll で 20 回とも）。用意した暗号文を先に書くのは、読み捨てを rustls の復号に戻した木（見直し 4 を外す確認）でも、veil が正しい
+/// レコードを復号し続けるように（debug ビルドの veil は約 45MB を約 1 秒で復号した。繰り返した分に届くと復号に失敗して
+/// 読み捨てが終わる〈debug ビルドでは見直し 4 の rustls の panic〉。それまでの約 1 秒、B は 1 つも答えられなかった）
 #[test]
 fn b601_h1_lingering_drain_lets_the_worker_serve_other_connections() {
     use std::io::{Read, Write};
@@ -2850,6 +2856,7 @@ body = "ok"
             a.conn.write_tls(&mut body_tls).unwrap();
         }
     }
+    assert!(body_tls.len() > B601_BEYOND_BUFFERS + 64 * 1024);
     // 見出しを送り、413 を読む（veil は読み捨てを始めた）
     a.sock.write_all(&head_tls).unwrap();
     let mut got = Vec::new();
@@ -2861,10 +2868,12 @@ body = "ok"
     }
     assert!(got.starts_with(b"HTTP/1.1 413"), "{got:?}");
     let draining = Instant::now();
-    // 送り手: 用意した暗号文を、まず 64 KiB ずつ書いて待たされた書き込みの数を数え、3 つ終わったら（veil が読み捨てて
-    // いる）残りを 1 回の `write_all` で書く（veil が閉じたら書けなくなって終わる）。1 回で書く間は、送り手の書き込みが
-    // 受信の列を空けずに埋め続けるので、修正の無い読み捨ては一度も待たずに回り続ける（64 KiB ずつ書き続けると、書き込みの
-    // 合間に列が空になって読み捨てが待ち、その間に B が進み得た。ほかの試験と並べると修正が無くても通った）
+    // 送り手: 用意した暗号文を、まず 64 KiB ずつ書き、待たされた書き込みが 3 つ終わるか、`B601_BEYOND_BUFFERS` を
+    // 書き終えたら（veil が A を読んでいる）、残りを 1 回の `write_all` で書き、その後も同じ暗号文を書けなくなる（veil が
+    // A を閉じた）まで書き続ける。1 回で書く間は、送り手の書き込みが受信の列を空けずに埋め続けるので、修正の無い読み捨ては
+    // 一度も待たずに回り続ける（64 KiB ずつ書き続けると、書き込みの合間に列が空になって読み捨てが待ち、その間に B が
+    // 進み得た。ほかの試験と並べると修正が無くても通った）。返す値は、書けなくなって止まったか（`false` は書き続けて
+    // 諦めた）
     let mut out = a.sock.try_clone().unwrap();
     let sent = Arc::new(AtomicUsize::new(0));
     let bulk = Arc::new(AtomicBool::new(false));
@@ -2873,12 +2882,12 @@ body = "ok"
     let sender = std::thread::spawn(move || {
         let mut waited = 0;
         let mut at = 0;
-        while waited < 3 && at < body_tls.len() {
-            let piece = &body_tls[at..body_tls.len().min(at + 64 * 1024)];
+        while waited < 3 && at < B601_BEYOND_BUFFERS {
+            let piece = &body_tls[at..at + 64 * 1024];
             let t = Instant::now();
             if out.write_all(piece).is_err() {
                 finished2.store(true, Ordering::Relaxed);
-                return false;
+                return true;
             }
             if t.elapsed() >= Duration::from_millis(2) {
                 waited += 1;
@@ -2887,11 +2896,21 @@ body = "ok"
         }
         sent2.store(at, Ordering::Relaxed);
         bulk2.store(true, Ordering::Relaxed);
-        let wrote_all = out.write_all(&body_tls[at..]).is_ok();
+        let give_up = Instant::now() + Duration::from_secs(15);
+        let mut rest = &body_tls[at..];
+        let stopped = loop {
+            if out.write_all(rest).is_err() {
+                break true;
+            }
+            if Instant::now() >= give_up {
+                break false;
+            }
+            rest = &body_tls[..];
+        };
         finished2.store(true, Ordering::Relaxed);
-        wrote_all
+        stopped
     });
-    // veil が読み捨てを続けている（待たされた書き込みが 3 つ終わり、送り手が残りを 1 回で書き始めた）のを見てから B を送る
+    // veil が A を読み捨てている（送り手が残りを 1 回で書き始めた）のを見てから B を送る
     let running = wait_until(Duration::from_secs(10), || {
         bulk.load(Ordering::Relaxed) || finished.load(Ordering::Relaxed)
     });
@@ -2902,13 +2921,13 @@ body = "ok"
         veil.log()
     );
     // B: 同じワーカー（threads = 1）へ別の接続（TLS・keep-alive）で、要求を 1 つずつ B601_ROUNDS 回送る。そのうち
-    // B601_DURING 回の応答は、送り手が書き終える前（読み捨ての最中）に届くこと。1 回で済ませないのは、修正の無い読み捨ても、
+    // B601_DURING 回の応答は、送り手が止まる前（読み捨ての最中）に届くこと。1 回で済ませないのは、修正の無い読み捨ても、
     // 受信の列がたまたま空いた周回では待つ（そこで B が 1 歩進む）ため。B の 1 回の要求には実行器の数周が要り、B601_DURING 回の
-    // 往復を、送り手が書き終える前に終えるには、読み捨てが周回ごとに譲っていなければならない
+    // 往復を、送り手が止まる前に終えるには、読み捨てが周回ごとに譲っていなければならない
     const B601_ROUNDS: usize = 50;
     let t0 = Instant::now();
     let mut answered = 0;
-    // 送り手が書き終える前に届いた応答の数
+    // 送り手が止まる前に届いた応答の数
     let mut answered_during = 0;
     let mut b_failure = None;
     {
@@ -2959,11 +2978,12 @@ body = "ok"
         }
     };
     let closed_after = draining.elapsed();
-    // 送り手が書き終えたか（veil が読み切った）、書けなくなったか（読み捨ての上限で閉じられた）
-    let wrote_all = sender.join().unwrap();
+    // 送り手が書けなくなって止まったか（veil が A を閉じた）、書き続けて諦めたか
+    let stopped = sender.join().unwrap();
+    let stopped_after = draining.elapsed();
     eprintln!(
-        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {}), A saw the end after {closed_after:?}",
-        if wrote_all { "wrote everything" } else { "stopped on a closed connection" }
+        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {} after {stopped_after:?}), A saw the end after {closed_after:?}",
+        if stopped { "stopped on a closed connection" } else { "gave up" }
     );
     assert!(
         b_failure.is_none(),
@@ -2981,10 +3001,19 @@ body = "ok"
         closed && closed_after < Duration::from_secs(10),
         "A did not see the end of the connection within the drain bound: {closed_after:?}"
     );
+    assert!(
+        stopped,
+        "veil did not close A within 15 s of the drain\n{}",
+        veil.log()
+    );
 }
 
-/// B-601 の試験で、送り手が書き終える前（A の読み捨ての最中）に B が受けなければならない応答の数（修正の無い読み捨てでは 0）
+/// B-601 の試験で、送り手が止まる前（A の読み捨ての最中）に B が受けなければならない応答の数（修正の無い読み捨てでは 0）
 const B601_DURING: usize = 10;
+
+/// B-601 の試験で、veil が A を読んでいると見なす送り手の書いた量。ループバックの送信と受信のソケットの buffer の和
+/// （Linux の既定の上限で 4 MiB + 6 MiB。BSD・macOS はもっと小さい）より大きいので、ここまで書けたなら veil は読んでいる
+const B601_BEYOND_BUFFERS: usize = 24 << 20;
 
 /// B-601 の試験の B の応答を 1 つ読む（見出しの終わりまでと、`Content-Length` の分の本文）。見出しを返す
 fn b601_read_answer(s: &mut impl std::io::Read) -> std::io::Result<String> {
@@ -3933,9 +3962,9 @@ fn b626r3_connect(
 }
 
 /// 応答の終わり（平文は EOF、TLS は close_notify か、切れた応答の close_notify の無い EOF）の後に TCP の終わりを読む。
-/// それ以上何も届かずに FIN（EOF）で終わること（B-626 の見直し 3: RST〈受信の列に読んでいない要求を残して閉じた〉と、
-/// 送信側を閉じた後に届いたバイト〈`Drop` が送る 2 つ目の close_notify など〉は誤り。TLS のクライアントは close_notify で
-/// 読むのをやめるので、その後の RST は TLS の層からは見えない）
+/// それ以上何も届かずに FIN（EOF）で終わること（B-626 の見直し 3: 送信側を閉じた後に届いたバイト〈`Drop` が送る 2 つ目の
+/// close_notify など〉は誤り）。veil は送信側を先に閉じるので、その後に届いた RST は読み取りには現れない（Linux は FIN の
+/// 後の読み取りが 0 を返し続け、RST はソケットのエラーになるだけ）。RST は [`b626r3_not_reset`] で見る
 #[cfg(unix)]
 fn b626r3_tcp_end(tcp: &mut std::net::TcpStream) -> Result<(), String> {
     let mut tmp = [0u8; 4096];
@@ -3954,6 +3983,25 @@ fn b626r3_tcp_end(tcp: &mut std::net::TcpStream) -> Result<(), String> {
     }
 }
 
+/// [`b626r3_tcp_end`] の後、クライアントが閉じずに [`B626R3_HOLD`] 待った（呼び出し側が待つ）ソケットに、エラーが無いこと
+/// （B-626 の見直し 4: veil が受信の列に読んでいないバイトを残したまま閉じると RST が届く。FIN の後なので読み取りには
+/// 現れず、ソケットのエラー〈Linux は EPIPE〉にだけ現れる。以前の試験は EOF で終わりにしたので、読み捨てが無くても通った）
+#[cfg(unix)]
+fn b626r3_not_reset(tcp: &std::net::TcpStream) -> Result<(), String> {
+    match tcp.take_error() {
+        Ok(None) => Ok(()),
+        Ok(Some(e)) => Err(format!(
+            "the connection was reset after its end (veil closed it with unread bytes): {e}"
+        )),
+        Err(e) => Err(format!("could not read the socket error: {e}")),
+    }
+}
+
+/// 接続の終わり（EOF）を読んでから、クライアントが閉じずに待つ長さ。veil の読み捨ての無通信の上限（200ms）より長く
+/// （その間に veil が閉じる。読み捨てずに閉じれば、その時点で RST が届いている）
+#[cfg(unix)]
+const B626R3_HOLD: Duration = Duration::from_millis(300);
+
 /// TLS のレコード（見出し 5 バイト: 種類・版・長さ）のうち、アラート（種類 21）の数
 #[cfg(unix)]
 fn b626r3_alert_records(raw: &[u8]) -> usize {
@@ -3967,24 +4015,25 @@ fn b626r3_alert_records(raw: &[u8]) -> usize {
     n
 }
 
-/// kTLS で送受信を始めた接続の数（`/proc/net/tls_stat` の `TlsTxSw`・`TlsRxSw`・`TlsTxDevice`・`TlsRxDevice` の和）。
-/// カーネルに kTLS が無ければ `None`
+/// kTLS の待ち受けの場合も回すか（B-626 の見直し 4）。Linux の `ktls` の feature のビルドだけ（ほかのビルドでは kTLS の
+/// 設定は黙って rustls になる）で、カーネルに tls の ULP があるとき（b520 と同じ）。回すときは kTLS に移れなければ接続を
+/// 断らせる（[`b626r3_spawn_veil`]）ので、黙って rustls で通らない（以前は `/proc/net/tls_stat` の数が増えたかを見たが、
+/// その数は名前空間全体の累計で、同じ試験のバイナリのほかの試験〈b520〉も動かすので、kTLS に移らなくても通り得た）
 #[cfg(unix)]
-fn b626r3_ktls_count() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/net/tls_stat").ok()?;
-    Some(
-        s.lines()
-            .filter_map(|l| {
-                let mut it = l.split_whitespace();
-                let k = it.next()?;
-                let v: u64 = it.next()?.parse().ok()?;
-                matches!(k, "TlsTxSw" | "TlsRxSw" | "TlsTxDevice" | "TlsRxDevice").then_some(v)
-            })
-            .sum(),
-    )
+fn b626r3_ktls_listener() -> bool {
+    if !cfg!(all(target_os = "linux", feature = "ktls")) {
+        return false;
+    }
+    let ulp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
+    if ulp.split_whitespace().any(|u| u == "tls") {
+        return true;
+    }
+    eprintln!("skipped the kTLS listener: the kernel tls ULP is not available ({ulp:?})");
+    false
 }
 
 /// B-626 の見直し 3 の試験の veil（`/r/*` を `up` へ中継する）。`ktls` は TLS の待ち受けで kTLS を使う
+/// （`ktls_fallback_enabled = false`: kTLS に移れなければ接続を断る。B-626 の見直し 4）
 #[cfg(unix)]
 fn b626r3_spawn_veil(
     dir: &Path,
@@ -3996,7 +4045,10 @@ fn b626r3_spawn_veil(
     let ports = Ports::alloc();
     let mut listeners = listeners_toml(ports, cert, key);
     if ktls {
-        listeners = listeners.replace("ktls_enabled = false", "ktls_enabled = true");
+        listeners = listeners.replace(
+            "ktls_enabled = false",
+            "ktls_enabled = true\nktls_fallback_enabled = false",
+        );
     }
     let config = format!(
         r#"{listeners}
@@ -4027,8 +4079,9 @@ const B626R3_CLIENTS: [(&str, bool, bool); 3] = [
 /// 同じ応答を、次の要求を続けない接続（対照）と続ける接続で 3 回ずつ受け、要求を書いてから接続の終わりまでの時間の最小を
 /// 比べる（時間の絶対値でなく対照との差で見る。差が [`B626R3_SLACK`] を超えたら落とす。修正の無い木では 200ms 以上）。
 /// TLS は 1.2 で、受け取ったアラートのレコードを数える: 区切りの無い応答は close_notify がちょうど 1 つ（送信側を閉じた後の
-/// `Drop` が 2 つ目を送らない）、切れた応答は 0（close_notify の無い EOF で、クライアントは不完全と分かる）。平文・rustls・
-/// kTLS（カーネルに kTLS があれば。`/proc/net/tls_stat` の数が増えたことも見る）
+/// `Drop` が 2 つ目を送らない）、切れた応答は 0（close_notify の無い EOF で、クライアントは不完全と分かる）。接続の終わりの
+/// 後、クライアントは閉じずに待ち、RST が届かないこと（[`b626r3_not_reset`]。待つのは veil ごとにまとめて 1 回）。平文・
+/// rustls・kTLS（[`b626r3_ktls_listener`]）
 #[cfg(unix)]
 #[test]
 fn b626_h1_closing_answer_ends_promptly_with_a_pipelined_request() {
@@ -4036,13 +4089,19 @@ fn b626_h1_closing_answer_ends_promptly_with_a_pipelined_request() {
     let (cert, key) = write_self_signed(dir.path());
     let (tx, _rx) = std::sync::mpsc::channel();
     let up = b626r3_spawn_upstream(tx, Arc::new(Mutex::new(Vec::new())));
-    let ktls_before = b626r3_ktls_count();
+    let with_ktls = b626r3_ktls_listener();
     let mut failures = Vec::new();
     let mut notes = Vec::new();
     // 平文と rustls の veil で落ちても kTLS の veil も回す（どの経路で落ちたかを全部見る）
     for ktls in [false, true] {
+        if ktls && !with_ktls {
+            notes.push("the kTLS listener was not tested".to_string());
+            continue;
+        }
         let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, ktls);
         let failed_before = failures.len();
+        // 終わりを読んだ接続（閉じずに持ち、最後にまとめて RST が届いていないかを見る）
+        let mut ended = Vec::new();
         for (who, tls, _) in B626R3_CLIENTS.iter().filter(|c| c.2 == ktls) {
             let port = if *tls { ports.tls } else { ports.clear };
             for (kind, path, body, alerts) in [
@@ -4068,9 +4127,11 @@ fn b626_h1_closing_answer_ends_promptly_with_a_pipelined_request() {
                         let mut raw = Vec::new();
                         let end = b600_read_to_eof(&mut *s, &mut raw);
                         best[i] = best[i].min(started.elapsed());
-                        if let Err(e) = b626r3_tcp_end(&mut tcp) {
-                            failures.push(format!("{what}: {e}"));
+                        match b626r3_tcp_end(&mut tcp) {
+                            Ok(()) => ended.push((what.clone(), tcp)),
+                            Err(e) => failures.push(format!("{what}: {e}")),
                         }
+                        // 閉じない（`tcp` が同じソケットを持つ。rustls のクライアントは落としても何も送らない）
                         drop(s);
                         let text = String::from_utf8_lossy(&raw).into_owned();
                         if b599_statuses(&raw) != [200] || !text.ends_with(body) {
@@ -4108,17 +4169,14 @@ fn b626_h1_closing_answer_ends_promptly_with_a_pipelined_request() {
                 }
             }
         }
+        std::thread::sleep(B626R3_HOLD);
+        for (what, tcp) in &ended {
+            if let Err(e) = b626r3_not_reset(tcp) {
+                failures.push(format!("{what}: {e}"));
+            }
+        }
         if failures.len() > failed_before {
             failures.push(veil.log());
-        }
-    }
-    let ktls_after = b626r3_ktls_count();
-    notes.push(format!(
-        "kTLS connections counted by the kernel: {ktls_before:?} before, {ktls_after:?} after"
-    ));
-    if let (Some(b), Some(a)) = (ktls_before, ktls_after) {
-        if a <= b {
-            failures.push("the kTLS listener did not use kTLS".to_string());
         }
     }
     eprintln!("{}", notes.join("\n"));
@@ -4132,7 +4190,9 @@ const B626R3_SLACK: Duration = Duration::from_millis(150);
 
 /// [`b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting`] の 1 つの場合。本文の無い GET を書き、上流が
 /// その見出しを受けた（veil は上流を待ち、クライアントを読まない）のを見てから、次の要求（`Content-Length: 1048576` の POST の
-/// 見出しと本文の 64 KiB）を書き、上流に応答せずに閉じさせる。502 が最後まで届き、接続が終わり（EOF）で閉じること
+/// 見出しと本文の 2 KiB。B-626 の見直し 4: 以前は 64 KiB を書き、NetBSD〈32K+32K〉・OpenBSD〈16K+16K〉の既定のソケットの
+/// buffer に収まらず、veil が読まない間に書けなかった。Linux は読んでいないバイトが 1 つあれば閉じるときに RST を送る）を
+/// 書き、上流に応答せずに閉じさせる。502 が最後まで届き、接続が終わり（EOF）で閉じ、閉じずに待っても RST が届かないこと
 #[cfg(unix)]
 fn b626r3_gateway_error_case(
     port: u16,
@@ -4160,7 +4220,7 @@ fn b626r3_gateway_error_case(
         "POST /r/gw/{id}-next HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
     )
     .into_bytes();
-    next.resize(next.len() + 65536, b'n');
+    next.resize(next.len() + 2048, b'n');
     s.write_all(&next)
         .and_then(|()| s.flush())
         .map_err(|e| format!("writing the next request failed: {e}"))?;
@@ -4176,14 +4236,17 @@ fn b626r3_gateway_error_case(
             String::from_utf8_lossy(&raw)
         ));
     }
-    // TLS は close_notify で読むのをやめるので、その後の RST は TCP の終わりで見る
-    b626r3_tcp_end(&mut tcp)
+    // TLS は close_notify で読むのをやめるので、その後の終わりは TCP で見る
+    b626r3_tcp_end(&mut tcp)?;
+    // 閉じずに待つ（veil が読み捨てずに閉じていれば、ここで RST が届いている）
+    std::thread::sleep(B626R3_HOLD);
+    b626r3_not_reset(&tcp)
 }
 
 /// veil が上流の応答を待つ間にクライアントが書いた次の要求（veil はまだ読んでいない）があっても、veil から閉じる 502 は
-/// 最後まで届き、接続は終わり（EOF）で閉じる（B-626 の見直し 3: 閉じる前に読み捨てるかを読んだ分〈印・後ろの要求〉だけで
-/// 決めていたので、受信の列に次の要求が残ったまま閉じ、RST で応答が消えた。B-102 と同じ形。今は veil から閉じるときは
-/// いつも、送信側を閉じてから読み捨てる）。平文・rustls・kTLS
+/// 最後まで届き、接続は終わり（EOF）で閉じ、RST が届かない（B-626 の見直し 3: 閉じる前に読み捨てるかを読んだ分〈印・後ろの
+/// 要求〉だけで決めていたので、受信の列に次の要求が残ったまま閉じ、RST で応答が消えた。B-102 と同じ形。今は veil から閉じる
+/// ときはいつも、送信側を閉じてから読み捨てる）。平文・rustls・kTLS（[`b626r3_ktls_listener`]）
 #[cfg(unix)]
 #[test]
 fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
@@ -4192,9 +4255,14 @@ fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
     let (tx, rx) = std::sync::mpsc::channel();
     let released = Arc::new(Mutex::new(Vec::new()));
     let up = b626r3_spawn_upstream(tx, released.clone());
+    let with_ktls = b626r3_ktls_listener();
     let mut failures = Vec::new();
     // 平文と rustls の veil で落ちても kTLS の veil も回す
     for ktls in [false, true] {
+        if ktls && !with_ktls {
+            eprintln!("the kTLS listener was not tested");
+            continue;
+        }
         let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, ktls);
         let failed_before = failures.len();
         for (n, (who, tls, _)) in B626R3_CLIENTS
@@ -4211,6 +4279,82 @@ fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
         if failures.len() > failed_before {
             failures.push(veil.log());
         }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// TLS の接続で veil から閉じた（送信側を閉じ、close_notify を送った）後にクライアントが閉じずに壊れたバイトを送っても、
+/// ワーカーは落ちず、次の接続に答える（B-626 の見直し 4: 閉じる前の読み捨てが受信を rustls へ渡していた。rustls は
+/// close_notify を送った後に致命的なアラートを送る理由〈復号できないレコード・壊れたレコードの見出し〉に出会うと、debug
+/// ビルドでは `debug_assert!` で panic した。今はユーザー空間の TLS の接続を、復号せずに生のソケットで読み捨てる）。
+/// `threads = 1`（同じワーカーが次の接続を受ける）。送るのは、復号できないアプリケーションデータのレコードと、種類の
+/// 不正なレコードの 2 通り（それぞれ別の接続）。veil のログに panic が無いことも見る（タスクの panic は接続ごとに捕まえる
+/// ので、ワーカーが残ることもある）。release ビルドでは修正の無い木でも panic しない（`debug_assert!`）
+#[cfg(unix)]
+#[test]
+fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let up = b626r3_spawn_upstream(tx, Arc::new(Mutex::new(Vec::new())));
+    let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, false);
+    let mut failures = Vec::new();
+    // 1 つ目: アプリケーションデータ（23）・TLS 1.2・長さ 64 の、鍵の合わないレコード（rustls は復号に失敗し bad_record_mac）。
+    // 2 つ目: 種類の不正なレコード（255。rustls は decode_error）
+    let mut undecryptable = vec![23u8, 3, 3, 0, 64];
+    undecryptable.resize(5 + 64, 0x5a);
+    let bad_type = [255u8, 3, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (kind, garbage) in [
+        ("an undecryptable record", &undecryptable[..]),
+        ("a record of no known type", &bad_type[..]),
+    ] {
+        let (mut s, _, mut tcp) = b626r3_connect(ports.tls, true);
+        // 接続の終わりで区切る応答（veil から閉じる）
+        if let Err(e) = s
+            .write_all(b"GET /r/cd/g HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .and_then(|()| s.flush())
+        {
+            failures.push(format!("{kind}: write failed: {e}"));
+            continue;
+        }
+        let mut raw = Vec::new();
+        let end = b600_read_to_eof(&mut *s, &mut raw);
+        if b599_statuses(&raw) != [200] || end.is_err() {
+            failures.push(format!(
+                "{kind}: expected the close-delimited answer and close_notify, got {:?} ({end:?})",
+                String::from_utf8_lossy(&raw)
+            ));
+            continue;
+        }
+        // veil は送信側を閉じて読み捨てている（無通信の上限 200ms の内に送る）。閉じずに壊れたバイトを送る
+        if let Err(e) = tcp.write_all(garbage) {
+            failures.push(format!("{kind}: writing the garbage failed: {e}"));
+        }
+        // 閉じずに待つ（その間に veil は壊れたバイトを読み、読み捨ての無通信の上限で閉じる）。その後で閉じる
+        std::thread::sleep(B626R3_HOLD);
+        drop(s);
+        drop(tcp);
+        // 同じワーカーが次の接続に答える
+        let (mut s, _, _tcp) = b626r3_connect(ports.tls, true);
+        let mut raw = Vec::new();
+        let end = s
+            .write_all(b"GET /r/cd/next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .and_then(|()| s.flush())
+            .map_err(|e| e.to_string())
+            .and_then(|()| b600_read_to_eof(&mut *s, &mut raw));
+        if b599_statuses(&raw) != [200] || end.is_err() {
+            failures.push(format!(
+                "{kind}: the next connection was not answered: {:?} ({end:?})",
+                String::from_utf8_lossy(&raw)
+            ));
+        }
+    }
+    let log = veil.log();
+    if log.contains("panicked") {
+        failures.push("a task panicked".to_string());
+    }
+    if !failures.is_empty() {
+        failures.push(log);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

@@ -84,6 +84,13 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `--all-targets`）は nightly でしか回らない。`#[cfg(unix)]` でだけ `Drop` を持つ型を明示の `drop(..)` に渡さない（Windows では
   `drop_non_drop`。スコープの終わりまで持つ。B-626 の見直し 3 の `RefusingPort`）。`#[cfg(unix)]` の試験からだけ呼ぶ補助
   （関数・定数・型・`impl`）とその `use` は、同じ `#[cfg(unix)]` を付ける（付けないと Windows で `dead_code`・`unused_imports`）。
+- **接続のタスクの panic は、次の接続に答えるかだけを見る試験では見えない。** `CatchUnwindFuture` が捕まえて「Task panicked
+  during poll」を記録し、ワーカーは次の接続に答え続ける（B-626 の見直し 4: close_notify の後に rustls へ受信を渡すと debug ビルドで
+  `debug_assert!` が panic したが、ワーカーは落ちなかった）。panic し得る経路を突く自己完結型 E2E は、veil のログに `panicked` が
+  無いことも見る。
+- **速さの前提を置いた試験は、読み取りの経路を変えると修正が正しくても落ちる。** B-601 の試験は「veil は送り手より遅く読む」
+  （復号する読み捨て）を前提に始めを見ていて、読み捨てが生のソケットを読むようにした（B-626 の見直し 4）ら毎回落ちた。始めの
+  合図は、どちらの速さでも成り立つもの（待たされた書き込みが続いた・ソケットの buffer を超える量を書けた）を並べて見る。
 - `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、

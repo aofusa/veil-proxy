@@ -303,6 +303,14 @@ impl KtlsServerStream {
         self.mode == TlsMode::Plain
     }
 
+    /// 受信をユーザー空間の rustls が復号する（`TlsMode::Rustls`）か。kTLS の受信（カーネルが復号）と平文は `false`。
+    ///
+    /// B-626 の見直し 4: 閉じる前の読み捨て（`proxy::h1::lingering_drain_before_close`）は、これが `true` の接続を
+    /// 復号せずに生のソケットで読む（close_notify を送った後の rustls へ受信を渡さない）
+    pub fn decrypts_in_user_space(&self) -> bool {
+        self.mode == TlsMode::Rustls
+    }
+
     /// ファイルディスクリプタを取得
     pub fn as_raw_fd(&self) -> RawFd {
         self.inner.as_raw_fd()

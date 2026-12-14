@@ -102,6 +102,23 @@ aofish の WSL、debug ビルド、2026-12-09。見直しの後の木（64bf1fa8
   20ms の上限では `false`、待てば `true` で仕事が終わっている。panic した仕事も終わりとして数える。
 - 確認の結果は B-626 の票の「確認の結果（3 回目）」。
 
+## 見直し 3: capability mode で眠る（2026-12-13、fix/v0120-wave10-review-fixes の 4 回目の見直し）
+
+- 見直し 2 の `wait_detached`（`src/runtime/offload.rs`）は `std::thread::sleep` で眠った。FreeBSD の capability mode（`cap_enter`）
+  では std の `sleep` が使う `clock_nanosleep` が `ECAPMODE` で失敗し、std の中で panic する（F-123。背景のスレッドは
+  `server::cap_safe_sleep` で眠る規則。[docs/dev/runtime-and-platforms.md](../../dev/runtime-and-platforms.md)）。停止の最後に、
+  溢れたファイルの削除が残っていると `run_server` のスレッドが panic する（数が 0 なら眠らないので、残っていたときだけ）。投げる
+  のは溢れたファイルの削除だけで、capability mode では今はそのファイルを作れない（B-672）ので、まだ当たらない（B-672 を直すと
+  当たる）。
+- 待つループを `runtime` から外し、`run_server`（`src/entry.rs`）に置いた: `offload::detached_jobs()`（数を読むだけ）が 0 になるまで、
+  2 ミリ秒ずつ `server::cap_safe_sleep` で眠る（最長 2 秒。待ち切れなければ今までどおり警告を 1 行出して進む）。`src/runtime/` は
+  `crate::server` に依存していない（`grep` で確かめた）ので、`runtime` から `server` を呼ぶ形にはしなかった。
+- 試験: 単体 `detached_jobs_counts_queued_and_running_jobs`（`src/runtime/offload.rs` の `b628_tests`。`wait_detached_waits_…` を
+  置き換えた）: 投げた仕事は投げた直後と実行中に数に入り、終わると外れる（panic した仕事も）。待つループそのものは FreeBSD の
+  ゲストで確かめていない（capability mode の停止の試験は無い）。
+- 同じ読みで、capability mode では溢れた応答をディスクへ書けないことにも気づいた（`write_to_disk` が退避先を絶対パスで開く）。
+  B-672 に起票した（ここでは直さない）。
+
 ## 関連
 
 - B-244（区切りまで読んだ接続だけ戻す）・B-296（adaptive の `Stream`）・B-300（応答ヘッダの段のローカル応答）・B-93（プールの生存確認）・
