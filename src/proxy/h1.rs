@@ -17,13 +17,26 @@ use super::*;
 /// ドレインしてからクローズすることで RST を防ぎ、エラーレスポンスを確実に届ける。
 /// nginx の lingering_close と同じ目的。
 ///
-/// 読めた周回のうち、読み取りが park を通らずに終わった周回では実行器へ 1 周譲る（B-601）。ユーザー空間の TLS
-/// （rustls）の `read`（と reactor の平文の `read`）は、受信の列にデータがある間は待たずに（`read(2)` と復号をその場で
-/// 回して）返すので、譲らないと速い送り手 1 つでワーカーを最長 2 秒止められた。読むバイト数の上限は付けない（時間の
-/// 上限が費用を決める。譲れば、ほかの接続と同じだけ CPU を分け合う）。park を通った読み取り（io_uring の読み取りの
-/// 完了待ち・データが無くて待った読み取り）の後では譲らない（もう譲っている。io_uring では、その読み取りの期限で張った
-/// カーネルのタイマーを、期限 0 の `sleep` が外して張り直し、外したタイマーが期限までカーネルに残っていた）
+/// 送信側を閉じた後（[`CloseDrain::run`]）だけに呼ぶ。ユーザー空間の TLS（rustls）の接続は、復号せずにソケットを直に
+/// 読み捨てる（B-626 の見直し 4: rustls は close_notify を送った後に致命的なアラートを送る理由〈壊れたレコード・復号の
+/// 失敗〉に出会うと、debug ビルドでは `debug_assert!` で panic し、その接続のタスクが落ちた。捨てるデータの復号も
+/// 要らない。見るのは EOF だけ）。kTLS の受信（カーネルが復号し、制御のレコードで EIO を返す）と平文は今までどおり
+/// ストリームの `read` で読む。
+///
+/// どのモードの読み取りも実行器を通る（io_uring は読み取りごとに完了を待ち、reactor は `COOP_BUDGET` で譲り、
+/// `EVENT_INTERVAL` ごとにイベントを取り込む）ので、速い送り手 1 つでもワーカーを止めない（B-601。以前はユーザー空間の
+/// TLS の `read` が受信の列にデータがある間は待たずに返したので、park を通らなかった周回だけ期限 0 の `sleep` で譲って
+/// いた。生のソケットを読む今は要らない）。読むバイト数の上限は付けない（時間の上限が費用を決める）
 pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
+    if stream.decrypts_in_user_space() {
+        drain_until_eof(stream.get_mut()).await;
+    } else {
+        drain_until_eof(stream).await;
+    }
+}
+
+/// [`lingering_drain_before_close`] の読み捨て（EOF・読み取りの失敗・無通信 200ms・全体 2 秒のどれかで終わる）
+async fn drain_until_eof<S: crate::runtime::io::AsyncReadRent>(stream: &mut S) {
     // 全体上限はやや長めに取る。単一スレッドが高負荷でスケジュールされにくい状況でも、
     // クライアントが送信中の本文（最大 ~数百KB）を読み切ってからクローズできるようにする。
     // 上限途中でも「一定時間データが来ない＝受信バッファが空」になった時点で抜ける。
@@ -31,22 +44,12 @@ pub(super) async fn lingering_drain_before_close(stream: &mut ServerTls) {
     let start = std::time::Instant::now();
     while start.elapsed() < overall {
         let buf = buf_get();
-        let round = crate::runtime::park_round();
         match timeout(Duration::from_millis(200), stream.read(buf)).await {
             Ok((res, b)) => {
                 buf_put(b);
                 match res {
-                    Ok(0) => break, // EOF: クライアントが書き込みをクローズ
-                    // 読み捨てて継続（データがある間は読み続ける）。B-601: 読み取りが park を通らずに終わったときだけ、
-                    // 期限 0 の `sleep` で実行器を 1 周させる。`yield_now` は io_uring の実行器では準備のできたタスクの
-                    // 列へ戻すだけで、列が空になるまで park（完了の刈り取り・タイマー）へ進まない。`sleep` は park を通る
-                    // （reactor も同じ）。park を通った読み取りの後に足すと、io_uring では読み取りの 200ms の期限で張った
-                    // カーネルのタイマーを外して張り直し、外したものが期限まで残る（B-72）
-                    Ok(_) => {
-                        if crate::runtime::park_round() == round {
-                            crate::runtime::time::sleep(Duration::ZERO).await;
-                        }
-                    }
+                    Ok(0) => break,  // EOF: クライアントが書き込みをクローズ
+                    Ok(_) => {}      // 読み捨てて継続（データがある間は読み続ける）
                     Err(_) => break, // 読み取りエラー
                 }
             }
@@ -674,7 +677,8 @@ pub(super) async fn handle_requests(
                 // 別のワーカーへ振り分けられる）。本文の無い要求で、後ろにパイプライン化された要求が届いていないときだけ
                 // （閉じると届いている要求を捨てることになる）。アップグレードは閉じない。
                 // B-500: 要求をパイプラインで送ってくる接続は動かさない（蓄積が空でも、クライアントは応答を待たずに次の
-                // 要求を送っている途中で、閉じるとそれを失う。16 本ずつ送る負荷で動かすたびに 15 要求を失っていた）
+                // 要求を送っている途中で、閉じるとそれを失う。16 本ずつ送る負荷で動かすたびに 15 要求を失っていた）。
+                // B-626 の見直し 4: 閉じるのは veil なので、閉じる前に読み捨てる（[`take_shed_close`]）
                 pipelining_seen |= is_pipelining(content_length, is_chunked, &accumulated);
                 // B-590: HTTP/1.0 の接続は `Connection: keep-alive` を付けた要求だけ続ける（RFC 9112 付録 C.2.2。
                 // 付けない HTTP/1.0 のクライアント〈ヘルスチェッカー等〉は応答の後の接続の終わりを待つ）
@@ -688,13 +692,17 @@ pub(super) async fn handle_requests(
                         b"connection",
                         b"keep-alive",
                     ))
-                    || (may_shed(
-                        content_length,
-                        is_chunked,
-                        is_upgrade_connection,
-                        pipelining_seen,
-                        &accumulated,
-                    ) && crate::active_workers::take_shed());
+                    || take_shed_close(
+                        &mut tls_stream,
+                        may_shed(
+                            content_length,
+                            is_chunked,
+                            is_upgrade_connection,
+                            pipelining_seen,
+                            &accumulated,
+                        ),
+                        crate::active_workers::take_shed,
+                    );
 
                 // WebSocket Upgrade チェック: Connection: upgrade と Upgrade: websocket の両方が要る。
                 // RFC 6455 §4.1: GET・HTTP/1.1 だけ（それ以外はアップグレードせず通常の要求として扱う）
@@ -1266,7 +1274,9 @@ pub(super) async fn handle_requests(
                                         // 超えた・チャンクの形の誤り）とき、本文を読まずに閉じるとき、後ろに次の要求が
                                         // 届いているとき。以前はどれも読み捨てずに閉じた（`Connection: close` の要求・
                                         // B-590 からは `keep-alive` の無い HTTP/1.0 の要求も）
-                                        if drain_failed
+                                        // 集約（F-303）で閉じる接続（印。B-626 の見直し 4）も
+                                        if tls_stream.take_body_drain()
+                                            || drain_failed
                                             || !pipelined.is_empty()
                                             || (!body_read
                                                 && ((is_chunked && chunked_end.is_none())
@@ -1457,8 +1467,9 @@ pub(super) async fn handle_requests(
                                         // F-322: 溜めた応答を送ってから閉じる
                                         flush_held_before_close(&mut tls_stream).await;
                                         // 後ろに次の要求が届いていれば、送られてくるその本文を読み捨ててから閉じる
-                                        // （本文は読み終えている。B-626 の見直し）
-                                        if !pipelined.is_empty() {
+                                        // （本文は読み終えている。B-626 の見直し）。集約（F-303）で閉じる接続（印）も
+                                        // （B-626 の見直し 4）
+                                        if tls_stream.take_body_drain() | !pipelined.is_empty() {
                                             return CloseDrain::later(
                                                 tls_stream,
                                                 connection_metric,
@@ -1689,8 +1700,9 @@ pub(super) async fn handle_requests(
                             // （まだ読んでいない）が受信の列に残り、閉じると RST で応答が消えた。費用は veil から閉じる
                             // 接続ごとに `shutdown(2)` 1 回と読み取り（クライアントの EOF まで。無通信 200ms・全体 2 秒が
                             // 上限）で、その間 fd を持つ。クライアントが閉じると言った要求（`Connection: close`・
-                            // keep-alive の無い HTTP/1.0）は、印か後ろの要求があるときだけ。閉じる経路だけ（短絡しない
-                            // `|` で印も取る）
+                            // keep-alive の無い HTTP/1.0）は、印か後ろの要求があるときだけ。集約（F-303）で閉じる接続は
+                            // `client_wants_close` に畳むが、veil から閉じるので印が付いている（[`take_shed_close`]。
+                            // B-626 の見直し 4）。閉じる経路だけ（短絡しない `|` で印も取る）
                             if tls_stream.take_body_drain()
                                 | !pipelined.is_empty()
                                 | !client_wants_close
@@ -1735,10 +1747,55 @@ pub(super) async fn handle_requests(
     }
 }
 
-/// 本文の無い要求の後ろに次の要求が届いている（クライアントは要求をパイプラインで送っている。B-500）
+/// 本文の無い要求の後ろに次の要求が届いている（クライアントは要求をパイプラインで送っている。B-500）。後ろが CR・LF
+/// だけなら数えない（[`carries_a_request`]。B-626 の見直し 4）。後ろが空の要求（1 つずつ送る接続）は今までどおり長さの
+/// 比較 1 つで決まる。
+///
+/// 最初のバイトで決まる場合（空・CR と LF 以外）は呼ばず、最初のバイトが CR か LF のときだけ [`carries_a_request`] を
+/// 呼ぶ（要求行は CR・LF で始まらない）。`!rest.is_empty() && carries_a_request(rest)` と書くと、呼ばれない後ろが空の
+/// 要求でも、io_uring の dist（fat LTO）で `handle_requests` の `poll` が要求あたり 7 命令増えた（呼び出しを足したことで
+/// レジスタの割り当てが変わり、`mov` が 8 つ増えた。`#[cold]` を付けても変わらず、展開しても 5〜9 命令増えた。B-602 の票の
+/// 「5 回目の木の計測」）
 #[inline]
 fn is_pipelining(content_length: usize, is_chunked: bool, rest: &[u8]) -> bool {
-    content_length == 0 && !is_chunked && !rest.is_empty()
+    content_length == 0
+        && !is_chunked
+        && match rest.first() {
+            None => false,
+            Some(b'\r' | b'\n') => carries_a_request(rest),
+            Some(_) => true,
+        }
+}
+
+/// 要求の後ろに届いたバイトが次の要求を含むか（CR・LF 以外のバイトがある。要求行は CR・LF で始まらないので、次の要求
+/// なら最初のバイトで決まる）。本文の後ろや要求の間の余分な CRLF（RFC 9112 §2.2 で受け入れる）だけなら `false`
+/// （B-626 の見直し 3・4: 数えると集約〈F-303〉でその接続を二度と動かさない）。後ろにバイトがあるときだけ呼ぶ（要求の
+/// 処理のループの `poll` に展開させない。[`is_pipelining`] は最初のバイトが CR か LF のときだけ呼ぶ）
+#[inline(never)]
+fn carries_a_request(rest: &[u8]) -> bool {
+    rest.iter().any(|&b| b != b'\r' && b != b'\n')
+}
+
+/// 接続の集約（F-303）で、この要求の応答の後に閉じるか。閉じてよい要求（`may`。[`may_shed`]）で、閉じる割り当てを
+/// 1 つ取れたら（`take`。`active_workers::take_shed`）`true`。
+///
+/// B-626 の見直し 4: 閉じるのはクライアントでなく veil なので、接続に読み捨ての印（`defer_body_drain`）を付けて、閉じる
+/// 経路が送信側を閉じてから読み捨てるようにする（[`CloseDrain`]）。以前は `client_wants_close` に畳むだけで、閉じる経路は
+/// クライアントが閉じると言った要求として読み捨てずに閉じた。veil がまだ読んでいない次の要求（最初の読み取りに要求が
+/// 1 つだけ届き、次の要求は上流を待つ間に書かれた）が受信の列に残り、RST で答えた応答が消えた。閉じる値は今までどおり
+/// 下へ渡す（応答に `Connection: close` が付く）。印を付けるのは割り当てを取れた要求だけ（まれ。閉じない要求には何も
+/// 足さない）
+#[inline(always)]
+fn take_shed_close(stream: &mut ServerTls, may: bool, take: impl FnOnce() -> bool) -> bool {
+    may && take() && mark_shed_close(stream)
+}
+
+/// [`take_shed_close`] の印を付ける（割り当てを取れたときだけ通る）
+#[cold]
+#[inline(never)]
+fn mark_shed_close(stream: &mut ServerTls) -> bool {
+    stream.defer_body_drain();
+    true
 }
 
 /// 接続の集約（F-303）のために、この要求の応答の後で閉じてよいか（`take_shed` を呼ぶ前の条件）。本文の無い要求で、
@@ -1825,6 +1882,26 @@ mod shed_tests {
         // 一度数えた接続は、後で CRLF だけを戻しても数えたまま
         hand_back_pipelined(&mut accumulated, b"\r\n", &mut seen);
         assert!(seen);
+    }
+
+    /// B-626 の見直し 4: 本文の無い要求の後ろに CR・LF だけが届いた接続も、パイプラインで送ってくる接続として数えない
+    /// （[`hand_back_pipelined`] と同じ判定）。CR・LF の後ろに次の要求が続けば数える。後ろが空なら数えない
+    #[test]
+    fn stray_crlf_after_a_bodyless_request_is_not_pipelining() {
+        for stray in [&b"\r\n"[..], b"\n", b"\r\n\r\n"] {
+            assert!(!is_pipelining(0, false, stray), "{stray:?}");
+        }
+        assert!(!is_pipelining(0, false, b""));
+        for next in [
+            &b"\r\nGET"[..],
+            b"\nGET / HTTP/1.1\r\n",
+            b"GET / HTTP/1.1\r\n",
+        ] {
+            assert!(is_pipelining(0, false, next), "{next:?}");
+        }
+        // 本文のある要求の後ろは今までどおり数えない（本文の続き）
+        assert!(!is_pipelining(5, false, b"\r\nGET"));
+        assert!(!is_pipelining(0, true, b"\r\nGET"));
     }
 }
 
@@ -2444,8 +2521,7 @@ fn hand_back_pipelined(
     pipelining_seen: &mut bool,
 ) -> bool {
     accumulated.extend_from_slice(pipelined);
-    // 次の要求なら最初のバイトで決まる（要求行は CR・LF で始まらない）
-    *pipelining_seen |= pipelined.iter().any(|&b| b != b'\r' && b != b'\n');
+    *pipelining_seen |= carries_a_request(pipelined);
     has_request_head(accumulated)
 }
 
@@ -3490,6 +3566,31 @@ mod b186_overflow_tests {
     }
 
     const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    /// B-626 の見直し 4: 集約（F-303）で閉じる要求は、閉じる前に読み捨てる印を付ける（閉じる経路が [`CloseDrain`] を
+    /// 通る）。割り当てを取れなかった要求には付けず、閉じてはいけない要求は割り当てを取らない
+    #[test]
+    fn shed_close_marks_the_stream_for_the_drain() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async move {
+            let (s, _c) = pair();
+            let mut tls = server(s).await;
+            assert!(take_shed_close(&mut tls, true, || true));
+            assert!(
+                tls.take_body_drain(),
+                "a connection closed to move it must be drained before it is closed"
+            );
+            assert!(!take_shed_close(&mut tls, true, || false));
+            assert!(!tls.take_body_drain());
+            fn must_not_take() -> bool {
+                panic!("a request that may not be shed took a quota")
+            }
+            assert!(!take_shed_close(&mut tls, false, must_not_take));
+            assert!(!tls.take_body_drain());
+        });
+    }
 
     /// 本文の残りと次の要求を 1 回で書く
     fn send_rest(mut c: &UnixStream, rest: &[u8]) {
