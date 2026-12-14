@@ -1048,6 +1048,7 @@
 | B-661 | P2 | 未着手（2026-12-13。第 11 波の HTTP/3 の第 2 回の修正の見直しの指摘。修正の前からある） | [bugs/B-661-pooled-tls-upstream-with-unread-close-notify-or-stale-response-reused.md](bugs/B-661-pooled-tls-upstream-with-unread-close-notify-or-stale-response-reused.md) | プールの生存確認は TLS の接続を未読のデータ（NewSessionTicket のため）で捨てないので、上流が close_notify を送ってから閉じた接続・期限の応答（408）を書いた接続が次の要求に使われる（502・kTLS では応答の取り違え）。HTTP/3 の上流のプール（B-616 の `h3_pool_put_unused` を含む）と HTTPS のプールの両方。届いたレコードを rustls へ渡して調べる |
 | B-662 | P4 | 修正済み（2026-12-13。F-365 の試行で見つけた。試験の側） | [bugs/B-662-standalone-vds-tests-need-bindgen-cli.md](bugs/B-662-standalone-vds-tests-need-bindgen-cli.md) | 自己完結型 E2E の VDS の試験 5 件が、bindgen の CLI の入っていない機械で落ちる（参照制御プレーンのビルドが、本体の `.cargo/config.toml` の `AWS_LC_SYS_NO_PREFIX` を継いで束縛の生成を求める）。そのビルドだけ既製の束縛へ戻す |
 | B-663 | P4 | 修正済み（2026-12-13、fix/v0120-startup-sandbox。wave14 のレビューから。前からある） | [bugs/B-663-acme-files-root-owned-after-abandoned-start.md](bugs/B-663-acme-files-root-owned-after-abandoned-start.md) | 降格する構成で起動を途中でやめると（VDS の待ちの間の停止・bind の誤りなど）、ACME の準備が root で作った置き場所・仮の証明書が root の持ち物のまま残り、次の起動の発行が EACCES で失敗し続けた。`StartupAbort` が降格先へ渡す |
+| B-667 | P3 | 未着手（2026-12-13。B-661 の修正で、ほかの TLS のクライアントのプールを見直して見つけた。コードの読み） | [bugs/B-667-api-client-pool-takes-closed-or-stale-connection.md](bugs/B-667-api-client-pool-takes-closed-or-stale-connection.md) | API のライブラリのクライアント（`src/api/client.rs`）の HTTP/1.1 のプールは、取り出すときにアイドルの期限しか見ず、生存確認をしない（平文・TLS とも）。上流が閉じた接続で POST が失敗し、上流が書いた 408 等を次の要求の応答として読む。プロキシのプールと同じ判定（B-93・B-661）を使う |
 
 ---
 
