@@ -357,7 +357,7 @@ pub(crate) fn offload_call_count() -> u64 {
 /// ブロッキングなクロージャ `f` を FS のプールで実行し、完了を待たない（結果を受け取らない）。`Drop` の中のように
 /// await できないところから、後片付け（退避したファイルの削除など）を投げる。ドライバの有無にかかわらず、呼んだ
 /// スレッドでは実行しない（イベントループを塞がない）。`f` の panic はプールのスレッドで捕まえる（B-226 と同じ）。
-/// 停止の最後に [`wait_detached`] で、まだ終わっていない分を待つ
+/// 停止の最後に、まだ終わっていない分を待つ（[`detached_jobs`]）
 pub fn offload_detached<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
@@ -370,7 +370,7 @@ where
 }
 
 // B-628 の見直し 2: [`offload_detached`] で投げて、まだ終わっていない仕事の数（キューにある分と実行中の分）。停止の
-// 最後に [`wait_detached`] で 0 になるのを待つ。投げるのは退避したファイルの削除など、まれな後片付けだけ（要求ごとには
+// 最後に 0 になるのを待つ（[`detached_jobs`]）。投げるのは退避したファイルの削除など、まれな後片付けだけ（要求ごとには
 // 通らない）。数え方はハンドラ用プールの [`HANDLER_JOBS`]（B-467）と同じ
 static DETACHED_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -390,23 +390,14 @@ impl Drop for DetachedJob {
     }
 }
 
-/// [`offload_detached`] で投げた仕事（キューにある分と実行中の分）が全部終わるのを、`timeout` まで待つ。残ったまま
-/// 期限が来たら `false`。
+/// [`offload_detached`] で投げて、まだ終わっていない仕事（キューにある分と実行中の分）の数。
 ///
-/// B-628 の見直し 2: 停止の最後（ワーカーを join した後）に呼ぶ。待たずに抜けるとプロセスが終わり、FS のプールの列に
-/// 残った後片付け（退避したファイルの削除）が走らずに残る（起動時に退避先を掃除はしない）。FS のプールは名前解決も
-/// 受け持つので、止まった名前解決の後ろで待つことがある。上限を付けて、停止を止めない
-// 理由付き allow: サーバが止まった後に `run_server` のスレッドで待つ（データプレーンの外。ワーカーは join 済み）
-#[allow(clippy::disallowed_methods)]
-pub fn wait_detached(timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while DETACHED_JOBS.load(Ordering::Acquire) != 0 {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    true
+/// B-628 の見直し 2・3: 停止の最後（ワーカーを join した後）に `entry::run_server` がこれが 0 になるのを上限付きで待つ。
+/// 待たずに抜けるとプロセスが終わり、FS のプールの列に残った後片付け（退避したファイルの削除）が走らずに残る。待つ
+/// ループは `runtime` に置かない（FreeBSD の capability mode では `std::thread::sleep` が panic するので、待つ側が
+/// `server::cap_safe_sleep` で眠る。`runtime` は `server` に依存しない）
+pub fn detached_jobs() -> usize {
+    DETACHED_JOBS.load(Ordering::Acquire)
 }
 
 /// ブロッキングなクロージャ `f` を専用スレッドで実行し、結果を非同期に受け取る。
@@ -1068,29 +1059,50 @@ mod b467_tests {
 
 #[cfg(test)]
 mod b628_tests {
-    // 理由付き allow: 試験のプールの仕事で時間を掛ける
+    /// [`super::detached_jobs`] が 0 になるまで待つ（ほかの試験が投げた仕事も数えるので、0 を待つ。上限 60 秒）
+    // 理由付き allow: 試験のスレッドで数を見て待つ
     #[allow(clippy::disallowed_methods)]
+    fn wait_for_no_detached_jobs() -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while super::detached_jobs() != 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
+    }
+
+    /// B-628 の見直し 2・3: 投げた仕事は、キューにある間と実行中の間は数に入り、終わる（panic した仕事も）と数から
+    /// 外れる（停止の最後に `run_server` がこの数が 0 になるのを待つ）
     #[test]
-    fn wait_detached_waits_for_queued_and_running_jobs() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+    fn detached_jobs_counts_queued_and_running_jobs() {
+        use std::sync::mpsc;
         use std::time::Duration;
-        let done = Arc::new(AtomicBool::new(false));
-        let d = done.clone();
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
         super::offload_detached(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            d.store(true, Ordering::Release);
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
         });
-        // 期限が来たら、残っていても戻る（停止を止めない）
-        assert!(!super::wait_detached(Duration::from_millis(20)));
-        assert!(super::wait_detached(Duration::from_secs(60)));
+        // 投げた直後（キューにある間か実行中）から数に入る
+        assert!(super::detached_jobs() >= 1);
+        started
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the detached job did not start");
+        // 実行中も数に入る（まだ終わらせていない）
+        assert!(super::detached_jobs() >= 1);
+        release.send(()).unwrap();
         assert!(
-            done.load(Ordering::Acquire),
-            "returned before the job finished"
+            wait_for_no_detached_jobs(),
+            "a finished job is still counted"
         );
-        // panic した仕事も終わりとして数える
+        // panic した仕事も終わりとして数から外れる
         super::offload_detached(|| panic!("detached job panicked on purpose"));
-        assert!(super::wait_detached(Duration::from_secs(60)));
+        assert!(
+            wait_for_no_detached_jobs(),
+            "a panicked job is still counted"
+        );
     }
 }
 

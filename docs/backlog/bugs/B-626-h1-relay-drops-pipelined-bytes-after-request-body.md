@@ -258,6 +258,102 @@ aofish の WSL（カーネル 6.6.87.2。kTLS の ULP あり）で、3 回目の
 - 残り（GitHub の CI・nightly）: 全部の単体・統合・自己完結型 E2E、Windows・macOS の単体試験と clippy（Windows の `drop_non_drop`
   の直しは nightly でしか確かめられない）。
 
+## 見直し（4 回目。2026-12-13、fix/v0120-wave10-review-fixes）
+
+3 回目の見直しの差分（main 42c7ee4d）の見直しで報告された 7 件:
+
+1. 以前から（F-303）: 接続の集約で閉じる接続は veil から閉じるのに、`client_wants_close` に畳むだけだったので、閉じる箇所は
+   クライアントが閉じると言った要求として扱い（印も `pipelined` も無ければ）読み捨てずに閉じた。veil がまだ読んでいない次の
+   要求（最初の読み取りに要求が 1 つだけ届き、次の要求は上流を待つ間に書かれた）があると、閉じると RST で答えた応答が
+   消えた（3 回目の 2 と同じ形）。割り当てを取れたとき（`may_shed(..)` が真で `take_shed()` が 1 つ取れた。まれ）だけ、接続に
+   読み捨ての印（`defer_body_drain`）を付ける（`take_shed_close`。印を付ける関数は `#[cold]`・`#[inline(never)]`）。閉じる値は
+   今までどおり下へ渡す（応答に `Connection: close`）。印を読むのは閉じる箇所だけ（`take_body_drain` は `handle_requests` の
+   閉じる箇所の 1 か所で、ほかに答えを変える読み手は無い）なので、Proxy-Wasm のローカル応答の閉じる 2 か所（要求ヘッダの段・
+   要求本文の段）も印を見るようにした（閉じる経路だけ）。閉じない要求には何も足さない（`take_shed()` が偽なら印の関数は
+   呼ばない）。`handle_requests` の `await` をまたぐ値は増えない（印はストリームの既存のフィールド）。
+2. 効率（3 回目の 3 の残り）: 本文の無い要求の後ろを見る `is_pipelining` は、後ろが CR・LF だけでもパイプラインと数えた（その
+   接続を集約で二度と動かさない）。`hand_back_pipelined` と同じ判定（`carries_a_request`: CR・LF 以外のバイトがあるか。
+   `#[inline(never)]`）を、最初のバイトが CR か LF のときだけ呼ぶ（空なら偽、CR・LF 以外なら真。要求行は CR・LF で
+   始まらない）。最初に書いた形（後ろが空でないときに呼ぶ `!rest.is_empty() && carries_a_request(rest)`）は、呼ばれない後ろが
+   空の要求でも io_uring の dist で要求あたり +7 命令だった（呼び出しを足したことによる `handle_requests` の `poll` のレジスタの
+   割り当ての変化。`#[cold]` でも展開でも消えなかった。B-602 の票の「5 回目の木の計測」）。
+3. debug ビルドだけ（3 回目の 1 の退行）: 送信側を閉じた後の読み捨てが受信を rustls へ渡していた。rustls 0.23 は close_notify を
+   送ると「致命的なアラートを送った」印を立て（`send_close_notify` が `sent_fatal_alert` を立てる）、その後に壊れたレコード
+   （復号できない・種類の不正・長すぎる）を受けると `send_fatal_alert` の `debug_assert!(!self.sent_fatal_alert)` で panic した
+   （接続のタスクの中。`CatchUnwindFuture` が捕まえてそのタスクだけが終わり、ワーカーは次の接続に答えた〈修正を外した木で
+   確かめた。下の確認の結果〉。ログに panic が残る）。読み捨ては、ユーザー空間の
+   TLS の接続では復号せずに生のソケット（`get_mut()`）を読む（`decrypts_in_user_space`。見るのは EOF だけで、捨てるデータの
+   復号も無くなる）。kTLS の受信（制御のレコードで EIO を返すので TLS を知る読み取りが要る）と平文はストリームの `read` のまま。
+   これで、どのモードの読み捨ても実行器を通る読み取りになった（io_uring は読み取りごとに完了を待つ。reactor は
+   `COOP_BUDGET` で譲り、`EVENT_INTERVAL` ごとにイベントを取り込む。FreeBSD の AIO も完了を待つ）ので、B-601 の譲る仕組み
+   （`runtime::park_round()` の比較と期限 0 の `sleep`）と reactor の `PARK_ROUND` とその加算を外した（io_uring の `PARK_ROUND`
+   は `notify_drain_turn` が使うので残す）。単体 `park_round_advances_only_across_a_park` も外した。
+4. 試験: `b626r3_gateway_error_case` は次の要求の本文に 64 KiB を書いていた。NetBSD（32K+32K）・OpenBSD（16K+16K）の既定の
+   ソケットの buffer に収まらず、veil が読まない間（上流を待つ間）に書き終えられない。2 KiB にした（Linux は読んでいない
+   バイトが 1 つあれば閉じるときに RST を送る）。
+5. 試験: kTLS の場合は、「kTLS の待ち受けが kTLS を使ったか」を `/proc/net/tls_stat` の数で見ていたが、`ktls` の feature で
+   分けておらず、その数は名前空間全体の累計で同じ試験のバイナリのほかの試験（b520）も動かすので、黙って rustls へ戻っても
+   通り得た。502 の試験には確かめが無かった。kTLS の場合は `cfg!(all(target_os = "linux", feature = "ktls"))` のビルドで、
+   カーネルに tls の ULP があるときだけ回し（b520 と同じ）、`ktls_fallback_enabled = false` で kTLS に移れなければ接続を断らせる
+   （黙って通らない）。数の確かめは外した。2 つの試験とも（`b626r3_ktls_listener`）。
+6. 試験: `b626r3_tcp_end` は EOF（`Ok(0)`）で終わりにしていた。3 回目の 1 から veil はいつも先に FIN を送るので、読み捨てずに
+   閉じた RST は FIN の後に届き、Linux では読み取りに現れない（ソケットのエラーが EPIPE になるだけ）。どちらの試験も読み捨てが
+   無くても通った。EOF の後もクライアントは閉じずに読み捨ての無通信の上限（200ms）より長く（`B626R3_HOLD` = 300ms）待ち、
+   `take_error()` が `Ok(None)` であることを見る（`b626r3_not_reset`。区切りの無い応答の試験は、veil ごとにまとめて 1 回待つ）。
+7. B-628 の見直し 2 の `wait_detached` が `std::thread::sleep` で眠った（FreeBSD の capability mode で panic）。B-628 の票の
+   「見直し 3」。
+
+試験:
+
+- 単体 `shed_close_marks_the_stream_for_the_drain`（`src/proxy/h1.rs` の `b186_overflow_tests`。平文のストリームを作る）:
+  `take_shed_close` は、閉じてよい要求で割り当てを取れたら真で印が付き、取れなければ偽で印は無く、閉じてはいけない要求では
+  割り当てを取らない。集約は負荷を見る制御のスレッドが決めるので、設定から起こせない（自己完結型 E2E は作れなかった）。
+- 単体 `stray_crlf_after_a_bodyless_request_is_not_pipelining`（`shed_tests`）: `is_pipelining(0, false, b"\r\n")`・`b"\n"`・
+  `b"\r\n\r\n"`・空は偽、`b"\r\nGET"`・`b"\nGET / …"`・`b"GET / …"` は真。本文のある要求の後ろは今までどおり偽。
+- 自己完結型 E2E `b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down`（`tests/standalone/route_preview_tests.rs`）:
+  `threads = 1` の veil（rustls）へ TLS 1.2 で区切りの無い応答の要求を送り、close_notify まで読んだ後、閉じずに壊れたレコードを
+  生のソケットへ書く（復号できないアプリケーションデータのレコード・種類の不正なレコードの 2 通り。それぞれ別の接続）。300ms
+  待って閉じ、次の接続（TLS）に答えること・veil のログに panic が無いこと。
+- `b626_h1_closing_answer_…`・`b626_h1_gateway_error_…` は上の 4〜6 のとおり変えた。
+- `b601_h1_lingering_drain_lets_the_worker_serve_other_connections` を書き換えた（B-601 の票の「譲る仕組みを外した」）: 生の
+  ソケットの読み捨ては用意した暗号文を送り手と同じ速さで読むので、以前の版は B を送る前に送り手が書き終えて落ちた。
+- 単体 `detached_jobs_counts_queued_and_running_jobs`（B-628 の見直し 3）。
+
+### 確認の結果（4 回目）
+
+aofish の WSL（io_uring と epoll。kTLS の場合が回るカーネル: tls の ULP がある）で、土台 64bf1fa8 に 5 回目の差分を当てた clone。
+最初の版で一通り回し、`b601` の書き換えと R5-2 の形の変更（最初のバイトで決める。上の 2 と B-602 の票）の後の最終の木で、
+fmt・clippy・単体・E2E の 20 回をもう一度回した（下の値は、ことわりの無いものは最終の木）:
+
+- `cargo fmt --all -- --check`: 通った（最初の版は rustfmt の差で落ち、直した）。
+- `cargo clippy --all-targets -- -D warnings`（`full`・`full,epoll`）: 両方通った。
+- 単体（`proxy::`・`buffering::`・`runtime::`・`ktls_rustls`・`simple_tls`）: `full` 191・`full,epoll` 148 がすべて通った
+  （`shed_close_marks_the_stream_for_the_drain`・`stray_crlf_after_a_bodyless_request_is_not_pipelining`・
+  `detached_jobs_counts_queued_and_running_jobs` を含む）。
+- 新しい・変えた自己完結型 E2E（`b592`・`b593`・`b599`・`b600`・`b601`・`b602`・`b626`・`b628`・`b632` の 18 本を並べて）を
+  バックエンドごとに 20 回: `b601` 以外は io_uring・epoll とも 20 回すべて通った。`b601`（書き換える前の版）は 40 回とも
+  「the drain was not running before B」で落ちた（生のソケットの読み捨てが用意した暗号文 45,671,760 バイトを、待たされた書き込みが
+  3 つ溜まる前に読み切った。試験の前提が崩れた）。書き換えた版（上の試験）で 18 本を 20 回ずつ: io_uring・epoll とも 20 回すべて
+  通った（`b601` は 40 回とも、B が 50 回すべてに読み捨ての最中に答えた〈9.6〜16.8ms〉。送り手は 40 回とも 24 MiB を書いた
+  ところで残りを 1 回で書き始め〈待たされた書き込みは 3 つ溜まらない〉、veil が A を閉じた 2.001〜2.002 秒〈読み捨ての上限〉で
+  止まった）。
+- 修正を外した木 A（集約の印を付けない・CR/LF だけの後ろもパイプラインと数える・読み捨てを rustls の `read` に戻す。譲る仕組みは
+  外したまま）:
+  - 単体 2 つが落ちた（`is_pipelining(0, false, b"\r\n")` が真、集約で閉じた接続に印が無い）。
+  - `b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down` は落ちた: 2 通りとも rustls の
+    `assertion failed: !self.sent_fatal_alert`（`common_state.rs:638`）で接続のタスクが panic し、veil は
+    「Task panicked during poll」を記録した。ワーカーは落ちず、次の接続には答えた（試験はログの panic で落ちた）。
+  - `b601`（書き換える前の版）: B は 50 回答えたが、読み捨ての最中は 0（50 回に 1.03 秒。B-601 の止まりが戻る）。
+  - 最終の木から同じものを外した木 A2 でも、単体 2 つと garbage の E2E は同じく落ちた。書き換えた `b601` は io_uring・epoll とも
+    「only 0 of B's 50 requests were answered before the drain of A ended」で落ちた（送り手は待たされた書き込み 3 つ〈4.5〜4.6MB〉で
+    残りを書き始め、veil は約 1 秒〈約 45MB を復号〉ワーカーを止めた後、繰り返した暗号文で復号に失敗して debug ビルドの rustls の
+    panic〈上の 3〉に当たり、A を閉じた）。
+- 修正を外した木 B（`CloseDrain::run` から読み捨てを外し、送信側を閉じるのは残す）: `b626_h1_gateway_error_…` は平文・rustls・
+  kTLS の 3 つとも「the connection was reset after its end (veil closed it with unread bytes): Broken pipe (os error 32)」で
+  落ちた。`b626_h1_closing_answer_…` は通った（この試験のパイプラインの要求は最初の読み取りで veil が読むので、読まれずに残る
+  バイトが無い。読み捨ての有無はこの試験では見ない）。
+- 計測は B-602 の票の「5 回目の木の計測」。
+
 ## リリース済みの版への影響
 
 - v0.11.0 の `src/proxy/transfer.rs` に同じ 2 か所がある（`n.min(remaining)` と、chunked の終端の後ろの `dropping … bytes`）。
