@@ -489,6 +489,25 @@ impl SimpleTlsClientStream {
         self.conn.alpn_protocol() == Some(b"h2")
     }
 
+    /// B-661: プールのアイドルの接続に未読のバイトが届いていたとき、まだ次の要求に使えるか（届いたレコードを読んで
+    /// 調べる。NewSessionTicket だけなら使える。[`crate::pool::tls_unread_only_handshake`]）。`MSG_PEEK` が未読の
+    /// データを見つけたときだけ呼ぶ
+    pub(crate) fn pooled_unread_reusable(&mut self) -> bool {
+        crate::pool::tls_unread_only_handshake(self.inner.as_raw_fd(), &mut self.conn)
+    }
+
+    /// 試験用: ハンドシェイクの済んだ rustls のセッションと接続（非ブロッキングのソケット）からストリームを作る
+    /// （使う試験は socketpair を使うので unix だけ）
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test(inner: TcpStream, conn: ClientConnection) -> Self {
+        SimpleTlsClientStream {
+            inner,
+            conn,
+            drained_buffer: Vec::new(),
+            close_notify: false,
+        }
+    }
+
     pub fn get_ref(&self) -> &TcpStream {
         &self.inner
     }

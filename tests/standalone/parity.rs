@@ -644,8 +644,7 @@ pub struct UpstreamSeen {
     pub head: String,
     pub body: Vec<u8>,
     pub complete: bool,
-    /// 要求が届いた接続の順番（上流が受け付けた順に 0 から。プールの再利用を見る。読むのは HTTP/3 の試験だけ）
-    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
+    /// 要求が届いた接続の順番（上流が受け付けた順に 0 から。プールの再利用を見る）
     pub conn: usize,
 }
 
@@ -700,6 +699,45 @@ pub fn spawn_recording_tls_upstream_observed(
     respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
     on_head: impl Fn(&str) + Send + Sync + 'static,
 ) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>, PathBuf) {
+    spawn_tls_upstream(dir, respond, on_head, None)
+}
+
+/// TLS の上流がアイドルの接続にすること（B-661）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsIdleAction {
+    /// close_notify を送って閉じる（アイドル・見出しの期限で閉じる上流。Go の `tls.Conn.Close` 等）
+    CloseNotify,
+    /// 頼まれていない応答（408 と `Connection: close`）を書き、接続は開けたままにする
+    Unsolicited408,
+}
+
+/// [`spawn_recording_tls_upstream`] と同じだが、応答を返した後 `idle` の間に次の要求の最初のバイトが届かなければ、その
+/// 接続で `action` をする（B-661）。4 つ目の戻り値は `action` をした回数（試験はこれを待ってから次の要求を送る）
+pub fn spawn_recording_tls_upstream_idle(
+    dir: &Path,
+    idle: Duration,
+    action: TlsIdleAction,
+    respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+) -> (
+    u16,
+    Arc<std::sync::Mutex<Vec<UpstreamSeen>>>,
+    PathBuf,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (port, seen, ca) =
+        spawn_tls_upstream(dir, respond, |_| {}, Some((idle, action, fired.clone())));
+    (port, seen, ca, fired)
+}
+
+type IdleSpec = (Duration, TlsIdleAction, Arc<std::sync::atomic::AtomicUsize>);
+
+fn spawn_tls_upstream(
+    dir: &Path,
+    respond: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    on_head: impl Fn(&str) + Send + Sync + 'static,
+    idle: Option<IdleSpec>,
+) -> (u16, Arc<std::sync::Mutex<Vec<UpstreamSeen>>>, PathBuf) {
     let (config, ca) = upstream_tls_server_config(dir);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -714,17 +752,101 @@ pub fn spawn_recording_tls_upstream_observed(
             let respond = respond.clone();
             let on_head = on_head.clone();
             let config = config.clone();
+            let idle = idle.clone();
             std::thread::spawn(move || {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let _ = s.set_read_timeout(Some(UPSTREAM_READ_TIMEOUT));
                 let Ok(conn) = rustls::ServerConnection::new(config) else {
                     return;
                 };
-                let mut tls = rustls::StreamOwned::new(conn, s);
-                serve_recorded(&mut tls, conn_no, &seen, &*respond, &*on_head);
+                let tls = rustls::StreamOwned::new(conn, s);
+                match idle {
+                    None => {
+                        let mut tls = tls;
+                        serve_recorded(&mut tls, conn_no, &seen, &*respond, &*on_head);
+                    }
+                    Some((idle, action, fired)) => {
+                        let mut tls = IdleTls {
+                            tls,
+                            idle,
+                            action,
+                            fired,
+                            waiting: false,
+                        };
+                        serve_recorded(&mut tls, conn_no, &seen, &*respond, &*on_head);
+                    }
+                }
             });
         }
     });
     (port, seen, ca)
+}
+
+/// 記録する上流の読み取りの期限（届かなければ接続を終える）
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// アイドルの接続で `action` をする TLS の上流の接続（B-661）。応答を書いた後、次の要求の最初のバイトを待つ読み取り
+/// だけを `idle` で区切り、届かなければ `action` をする
+struct IdleTls {
+    tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    idle: Duration,
+    action: TlsIdleAction,
+    fired: Arc<std::sync::atomic::AtomicUsize>,
+    /// 応答を書いてから、次の要求のバイトをまだ受けていない
+    waiting: bool,
+}
+
+impl Read for IdleTls {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.waiting {
+            return self.tls.read(buf);
+        }
+        self.tls.sock.set_read_timeout(Some(self.idle))?;
+        let r = self.tls.read(buf);
+        self.tls
+            .sock
+            .set_read_timeout(Some(UPSTREAM_READ_TIMEOUT))?;
+        self.waiting = false;
+        match r {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                match self.action {
+                    TlsIdleAction::CloseNotify => {
+                        self.tls.conn.send_close_notify();
+                        let _ = self.tls.flush();
+                        let _ = self.tls.sock.shutdown(std::net::Shutdown::Write);
+                        self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // 接続を終える（`serve_recorded` は 0 で戻り、ソケットを閉じる）
+                        Ok(0)
+                    }
+                    TlsIdleAction::Unsolicited408 => {
+                        self.tls.write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )?;
+                        self.tls.flush()?;
+                        self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // 開けたまま、次の要求を待つ
+                        self.tls.read(buf)
+                    }
+                }
+            }
+            r => r,
+        }
+    }
+}
+
+impl Write for IdleTls {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.waiting = true;
+        self.tls.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tls.flush()
+    }
 }
 
 /// 上流の TLS の設定（自己署名の証明書。ALPN は無し＝HTTP/1.1）と、証明書の PEM のパス（veil の Proxy のルートの

@@ -392,14 +392,16 @@ fn peek_pooled_peer(fd: crate::runtime::handle::RawFd) -> PooledPeerState {
 /// 上流がアイドル接続を閉じた直後に再利用すると要求を書いた先で EOF を読み、
 /// **クライアントへ 502 を返していた**（nginx は同じ状況で別接続へ再試行する）。
 ///
-/// `reject_unread_data`: 平文 HTTP では未読データ＝前応答の残骸（`Content-Length` を
-/// 超えて送ってきた等）なので、再利用すると次の応答とずれる。TLS では上流が送る
-/// post-handshake メッセージ（TLS 1.3 の NewSessionTicket 等）が正当に残り得るため破棄しない。
+/// `unread_reusable`: `MSG_PEEK` が未読のデータを見つけたときだけ呼び、真なら使い続ける。平文 HTTP は
+/// `|| false`（未読データ＝前応答の残骸。`Content-Length` を超えて送ってきた等。再利用すると次の応答とずれる）。
+/// TLS は届いたレコードを調べる（[`tls_unread_only_handshake`]。TLS 1.3 の NewSessionTicket だけなら使い続け、
+/// close_notify・アプリケーションのデータ〈上流が書いた 408 等〉なら捨てる。B-661）。アイドルの接続
+/// （`MSG_PEEK` が何も見ない）・閾値未満の接続では呼ばない。
 pub(crate) fn pooled_conn_reusable(
     created_at: std::time::Instant,
     idle_timeout_secs: u64,
     fd: crate::runtime::handle::RawFd,
-    reject_unread_data: bool,
+    unread_reusable: impl FnOnce() -> bool,
 ) -> bool {
     let idle = created_at.elapsed();
     if idle.as_secs() >= idle_timeout_secs {
@@ -408,19 +410,136 @@ pub(crate) fn pooled_conn_reusable(
     if idle < POOL_LIVENESS_CHECK_MIN_IDLE {
         return true;
     }
-    idle_conn_alive(fd, reject_unread_data)
+    idle_conn_alive(fd, unread_reusable)
 }
 
 /// プールの外で使わずに持っていた接続が、まだ次の要求に使えるか（`MSG_PEEK` 1 回。時間で省かない。判定は
 /// [`pooled_conn_reusable`] と同じ）。B-616: 本文の最初の断片を待つ間（最大で本文の受信の期限）持っていた上流の接続を
 /// プールへ返す前に確かめる。返したばかりの接続は取り出すときの確認（アイドル 1ms 以上だけ）を省かれるので、待つ間に
 /// 上流が閉じた接続をそのまま返すと、次の要求がそれを確かめずに使い、要求を書いた先で EOF を読んで 502 になり得た
-pub(crate) fn idle_conn_alive(fd: crate::runtime::handle::RawFd, reject_unread_data: bool) -> bool {
+pub(crate) fn idle_conn_alive(
+    fd: crate::runtime::handle::RawFd,
+    unread_reusable: impl FnOnce() -> bool,
+) -> bool {
     match peek_pooled_peer(fd) {
         PooledPeerState::Idle => true,
-        PooledPeerState::HasData => !reject_unread_data,
+        PooledPeerState::HasData => unread_reusable(),
         PooledPeerState::Closed => false,
     }
+}
+
+/// B-661: [`tls_unread_only_handshake`] が 1 回に読む大きさと回数の上限（合わせて 32 KiB）。上流が送り続ける接続で
+/// ワーカーを回し続けない。上限まで読んでもまだ届いていれば、その接続は捨てる（NewSessionTicket は 1 枚 100 バイトほどで、
+/// 握手の後に数枚）
+const TLS_UNREAD_READ_SIZE: usize = 8 * 1024;
+const TLS_UNREAD_MAX_READS: usize = 4;
+
+/// B-661: プールのアイドルの接続から、ブロックせずに 1 回読んだ結果。
+enum IdleRecv {
+    /// 読んだバイト数（1 以上）
+    Data(usize),
+    /// 読めるものが無い（届いていた分は読み切った）
+    Empty,
+    /// シグナルで中断された（読み直す）
+    Interrupted,
+    /// 相手が閉じた（EOF）・ソケットの誤り
+    Closed,
+}
+
+/// B-661: プールのアイドルの接続から、ブロックせずに読む（`MSG_DONTWAIT`。`peek_pooled_peer` と同じ種類の syscall で、
+/// io_uring のオペコードは使わない）。
+#[cfg(unix)]
+fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) -> IdleRecv {
+    // SAFETY: buf は buf.len() バイト書き込める可変スライス。fd はプールが所有する有効なソケット。
+    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    match r {
+        0 => IdleRecv::Closed,
+        n if n > 0 => IdleRecv::Data(n as usize),
+        _ => match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::WouldBlock => IdleRecv::Empty,
+            std::io::ErrorKind::Interrupted => IdleRecv::Interrupted,
+            _ => IdleRecv::Closed,
+        },
+    }
+}
+
+/// B-661: Windows 版。reactor の Winsock ソケットは非ブロッキングなので、フラグ無しの `recv` で待たない
+/// （`peek_pooled_peer` と同じ）。
+#[cfg(windows)]
+fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) -> IdleRecv {
+    use windows_sys::Win32::Networking::WinSock::{
+        recv, WSAGetLastError, SOCKET_ERROR, WSAEINTR, WSAEWOULDBLOCK,
+    };
+    let len = buf.len().min(i32::MAX as usize) as i32;
+    // SAFETY: buf は len バイト書き込める可変スライス。fd はプールが所有する有効なソケット。
+    let r = unsafe {
+        recv(
+            crate::runtime::handle::win::to_socket(fd),
+            buf.as_mut_ptr(),
+            len,
+            0,
+        )
+    };
+    if r == 0 {
+        IdleRecv::Closed
+    } else if r > 0 {
+        IdleRecv::Data(r as usize)
+    } else if r == SOCKET_ERROR {
+        // SAFETY: 引数を取らず、このスレッドの直前の Winsock の誤りを返すだけ。
+        match unsafe { WSAGetLastError() } {
+            WSAEWOULDBLOCK => IdleRecv::Empty,
+            WSAEINTR => IdleRecv::Interrupted,
+            _ => IdleRecv::Closed,
+        }
+    } else {
+        IdleRecv::Closed
+    }
+}
+
+/// B-661: プールのアイドルの TLS の接続（ユーザー空間の rustls）に届いていた未読のバイトを、ブロックせずに読み切って
+/// rustls へ渡し（`read_tls` → `process_new_packets`）、握手のレコード（TLS 1.3 の NewSessionTicket。途中までの
+/// レコードが rustls に残ってもよい）だけだったときに真を返す。EOF・読み取りの誤り・rustls の誤り・close_notify
+/// （`peer_has_closed`）・復号した平文（上流が書いた 408 等の頼まれていない応答）・rustls が書きたいもの
+/// （KeyUpdate の求め等。まれで、捨てれば常に安全）が出たら偽（接続を捨てる）。上限（`TLS_UNREAD_MAX_READS` 回の
+/// 読み取り）まで読んでもまだ届いていれば偽。
+///
+/// `MSG_PEEK` が未読のデータを見つけた TLS の接続だけで呼ぶ（アイドルの接続の確認は `MSG_PEEK` 1 回のまま）。読んだ
+/// レコードは rustls のセッションへ渡したので、使い続ける接続の次の読み取りはその続きから読む。
+#[cold]
+#[inline(never)]
+pub(crate) fn tls_unread_only_handshake(
+    fd: crate::runtime::handle::RawFd,
+    conn: &mut rustls::ClientConnection,
+) -> bool {
+    let mut buf = [0u8; TLS_UNREAD_READ_SIZE];
+    // 上限の回数だけ読んで rustls へ渡し、その次の 1 回は「まだ届いているか」だけを見る
+    for attempt in 0..=TLS_UNREAD_MAX_READS {
+        let n = match recv_pooled_nonblocking(fd, &mut buf) {
+            IdleRecv::Data(n) => n,
+            IdleRecv::Empty => return true,
+            IdleRecv::Interrupted => continue,
+            IdleRecv::Closed => return false,
+        };
+        if attempt == TLS_UNREAD_MAX_READS {
+            return false;
+        }
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            // `Ok(0)` は close_notify の後（rustls がもう受け取らない）
+            match conn.read_tls(&mut rest) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) => {}
+            }
+            match conn.process_new_packets() {
+                Ok(st)
+                    if !st.peer_has_closed()
+                        && st.plaintext_bytes_to_read() == 0
+                        && st.tls_bytes_to_write() == 0 => {}
+                _ => return false,
+            }
+        }
+    }
+    false
 }
 
 /// HTTPバックエンド用コネクションプール（TcpStream）
@@ -444,7 +563,8 @@ impl HttpConnectionPool {
                     entry.created_at,
                     entry.idle_timeout_secs,
                     entry.stream.as_raw_fd(),
-                    true,
+                    // 平文: 未読のデータは前の応答の残り
+                    || false,
                 ) {
                     // F-09: コネクションプールヒットを記録
                     crate::metrics::record_connection_pool_hit(key);
@@ -504,13 +624,14 @@ impl HttpsConnectionPool {
     /// プールから接続を取得（有効な接続がなければNone）
     pub(crate) fn get(&mut self, key: &str) -> Option<ClientTls> {
         if let Some(queue) = self.connections.get_mut(key) {
-            while let Some(entry) = queue.pop_front() {
+            while let Some(mut entry) = queue.pop_front() {
                 if pooled_conn_reusable(
                     entry.created_at,
                     entry.idle_timeout_secs,
                     // 内側の TCP ソケットの fd（Unix の `handle::AsRawFd` は std の re-export）。
                     <ClientTls as crate::runtime::handle::AsRawFd>::as_raw_fd(&entry.stream),
-                    false,
+                    // B-661: 未読のデータは届いたレコードを調べる（NewSessionTicket だけなら使い続ける）
+                    || entry.stream.pooled_unread_reusable(),
                 ) {
                     // F-09: コネクションプールヒットを記録
                     crate::metrics::record_connection_pool_hit(key);
@@ -1750,8 +1871,13 @@ mod pooled_liveness_tests {
         drop(s);
         wait_until(c.as_raw_fd(), PooledPeerState::Closed);
         let idle_since = Instant::now() - POOL_LIVENESS_CHECK_MIN_IDLE * 2;
-        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), true));
-        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), false));
+        // 閉じた接続は、未読のデータの判定（TLS のレコードの確かめ）が何と答えても使わない
+        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), || {
+            false
+        }));
+        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), || {
+            true
+        }));
     }
 
     #[test]
@@ -1765,7 +1891,7 @@ mod pooled_liveness_tests {
             Instant::now(),
             30,
             c.as_raw_fd(),
-            true
+            || panic!("the unread-data check ran below the idle threshold")
         ));
     }
 
@@ -1776,18 +1902,437 @@ mod pooled_liveness_tests {
         wait_until(c.as_raw_fd(), PooledPeerState::HasData);
         let idle_since = Instant::now() - POOL_LIVENESS_CHECK_MIN_IDLE * 2;
         // 平文: 前応答の残骸 → 破棄
-        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), true));
-        // TLS: post-handshake メッセージの可能性 → 再利用
-        assert!(pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), false));
+        assert!(!pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), || {
+            false
+        }));
+        // TLS: 届いたレコードを調べ（B-661）、使えると答えたら（NewSessionTicket だけ）再利用
+        let mut asked = 0;
+        assert!(pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), || {
+            asked += 1;
+            true
+        }));
+        assert_eq!(asked, 1);
     }
 
     #[test]
     fn reusable_rejects_idle_timeout_and_accepts_live_idle() {
         let (c, _s) = pair();
         let idle_since = Instant::now() - POOL_LIVENESS_CHECK_MIN_IDLE * 2;
-        assert!(pooled_conn_reusable(idle_since, 30, c.as_raw_fd(), true));
+        // アイドルの接続は `MSG_PEEK` 1 回だけ（未読のデータの判定は呼ばない。B-661）
+        assert!(pooled_conn_reusable(
+            idle_since,
+            30,
+            c.as_raw_fd(),
+            || panic!("the unread-data check ran for an idle connection")
+        ));
         let expired = Instant::now() - Duration::from_secs(31);
-        assert!(!pooled_conn_reusable(expired, 30, c.as_raw_fd(), true));
+        assert!(!pooled_conn_reusable(expired, 30, c.as_raw_fd(), || false));
+    }
+
+    /// B-661: 未読のデータの判定は `MSG_PEEK` が未読のデータを見つけたときだけ、1 回呼ぶ（アイドル・閉じた接続では
+    /// 呼ばない）。返す前の確かめ（`idle_conn_alive`。時間で省かない）も同じ
+    #[test]
+    fn b661_unread_check_runs_only_when_bytes_are_waiting() {
+        use super::idle_tls_test_util::plain_pair;
+        let idle_since = Instant::now() - POOL_LIVENESS_CHECK_MIN_IDLE * 2;
+        for (name, write, close, want_asked) in [
+            ("idle", false, false, 0),
+            ("unread bytes", true, false, 1),
+            ("closed", false, true, 0),
+        ] {
+            let (ours, mut peer) = plain_pair();
+            if write {
+                peer.write_all(b"x").unwrap();
+            }
+            let _peer = if close {
+                drop(peer);
+                None
+            } else {
+                Some(peer)
+            };
+            for answer in [false, true] {
+                let mut asked = 0;
+                let mut check = || {
+                    asked += 1;
+                    answer
+                };
+                let got = pooled_conn_reusable(idle_since, 30, ours.as_raw_fd(), &mut check);
+                let got_alive = idle_conn_alive(ours.as_raw_fd(), &mut check);
+                assert_eq!(got, got_alive, "{name}");
+                assert_eq!(asked, want_asked * 2, "{name}");
+                let want = match (write, close) {
+                    (_, true) => false,
+                    (true, _) => answer,
+                    _ => true,
+                };
+                assert_eq!(got, want, "{name} (unread check answers {answer})");
+            }
+        }
+    }
+}
+
+/// B-661 の試験の補助: 上流の側（rustls のサーバ）と握手を済ませたクライアントのセッションを socketpair の上に置き、
+/// 上流の側がアイドルの接続へ送ったもの（[`idle_tls_test_util::Sent`]）をソケットへ書いておく。プールの試験
+/// （`HTTPS_POOL`・HTTP/3 の上流のプール）が、試すストリームを組んで判定と、使い続けた接続での要求の往復を確かめる
+#[cfg(all(test, unix))]
+pub(crate) mod idle_tls_test_util {
+    use crate::runtime::tcp::TcpStream;
+    use rustls::{ClientConnection, ServerConnection};
+    use std::io::{Read, Write};
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 上流がアイドルの接続へ送ったもの
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Sent {
+        /// 何も送っていない
+        Nothing,
+        /// 握手の後の NewSessionTicket（2 枚）だけ
+        Tickets,
+        /// NewSessionTicket の最後のレコードの途中まで（残りは次の応答の前に送る）
+        PartialTickets,
+        /// 読む上限（32 KiB）を超える NewSessionTicket（600 枚）
+        TooManyTickets,
+        /// NewSessionTicket の後に close_notify（TCP はまだ閉じていない）
+        CloseNotify,
+        /// NewSessionTicket の後に close_notify を送り、閉じた（FIN）
+        CloseNotifyAndFin,
+        /// NewSessionTicket の後に、頼まれていない応答（408）を書いた（接続は開いたまま）
+        Unsolicited408,
+    }
+
+    pub(crate) const ALL: [Sent; 7] = [
+        Sent::Nothing,
+        Sent::Tickets,
+        Sent::PartialTickets,
+        Sent::TooManyTickets,
+        Sent::CloseNotify,
+        Sent::CloseNotifyAndFin,
+        Sent::Unsolicited408,
+    ];
+
+    impl Sent {
+        /// プールがこの接続を使い続けてよいか（握手のレコードだけが届いた）
+        pub(crate) fn reusable(self) -> bool {
+            matches!(self, Sent::Nothing | Sent::Tickets | Sent::PartialTickets)
+        }
+    }
+
+    /// 使い続けた接続で送る要求と、上流が返す応答
+    pub(crate) const REQUEST: &[u8] = b"GET /b661 HTTP/1.1\r\nHost: upstream\r\n\r\n";
+    pub(crate) const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    /// 頼まれていない応答（上流が待つ間に書く 408）
+    pub(crate) const UNSOLICITED: &[u8] =
+        b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    /// 上流の側（試験が持つ rustls のサーバと socketpair の相手の端）
+    pub(crate) struct Upstream {
+        server: ServerConnection,
+        sock: UnixStream,
+        /// まだ送っていないレコードの残り（[`Sent::PartialTickets`]）
+        rest: Vec<u8>,
+    }
+
+    /// 用意した接続。`client` と `ours`（非ブロッキング）を試すストリームへ渡す。上流が閉じたときは `upstream` が `None`
+    pub(crate) struct Prepared {
+        pub(crate) client: ClientConnection,
+        pub(crate) ours: TcpStream,
+        pub(crate) upstream: Option<Upstream>,
+    }
+
+    /// 平文の socketpair（`ours` は非ブロッキング。kTLS で受信している接続の代わり: カーネルは平文だけを返す）。
+    /// 送る側の端は大きなレコードの列を書けるように送受信のバッファを広げる（macOS の AF_UNIX の既定は 8 KiB）
+    pub(crate) fn plain_pair() -> (TcpStream, UnixStream) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds は 2 要素の有効な配列
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair failed");
+        for fd in fds {
+            let size: libc::c_int = 256 * 1024;
+            for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                // SAFETY: fd は上で作った有効なソケット。値は c_int 1 つ。断られたら既定の大きさのまま（上限を超える値を
+                // 拒む OS がある。足りなければ書き込みの期限で分かる）
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&size as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+        // SAFETY: fds[0] は上で作った有効なソケット。フラグを読んで O_NONBLOCK を足すだけ（`connect` と同じ）
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL, 0);
+            assert!(flags >= 0);
+            libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        // SAFETY: socketpair が返した所有 fd を、それぞれ一度だけ所有権移動する
+        let ours = unsafe { TcpStream::from_raw_fd(fds[0]) };
+        let peer = unsafe { UnixStream::from_raw_fd(fds[1]) };
+        peer.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        (ours, peer)
+    }
+
+    /// `data` を rustls へ渡し切る（1 回の `read_tls` は全部を取らないことがある）
+    macro_rules! feed {
+        ($conn:expr, $data:expr) => {{
+            let mut data: &[u8] = $data;
+            while !data.is_empty() {
+                $conn.read_tls(&mut data).unwrap();
+                $conn.process_new_packets().unwrap();
+            }
+        }};
+    }
+
+    /// TLS 1.3 の握手をメモリの上で済ませ、サーバが握手の後に送る NewSessionTicket（`tickets` 枚）の暗号文を、クライアント
+    /// へ渡さずに返す
+    fn handshake(tickets: usize) -> (ClientConnection, ServerConnection, Vec<u8>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let provider = Arc::new(crate::tls_provider::provider::default_provider());
+        let cert_der = ck.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+        );
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server_cfg.send_tls13_tickets = tickets;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = ClientConnection::new(
+            Arc::new(client_cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_cfg)).unwrap();
+        loop {
+            let mut out = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut out).unwrap();
+            }
+            feed!(server, &out);
+            let mut back = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut back).unwrap();
+            }
+            if !server.is_handshaking() {
+                // サーバはクライアントの Finished を受けた。この後に送るのは NewSessionTicket だけ
+                assert!(!client.is_handshaking());
+                return (client, server, back);
+            }
+            feed!(client, &back);
+        }
+    }
+
+    /// サーバのセッションが送りたいレコードを全部取り出す
+    fn take_tls(server: &mut ServerConnection) -> Vec<u8> {
+        let mut out = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut out).unwrap();
+        }
+        out
+    }
+
+    /// 握手を済ませた接続を用意し、上流の側がアイドルの間に `sent` を送ったところにする
+    pub(crate) fn prepare(sent: Sent) -> Prepared {
+        let tickets = match sent {
+            Sent::Nothing => 0,
+            Sent::TooManyTickets => 600,
+            _ => 2,
+        };
+        let (client, mut server, mut wire) = handshake(tickets);
+        assert_eq!(wire.is_empty(), tickets == 0, "{sent:?}: tickets sent");
+        let mut rest = Vec::new();
+        match sent {
+            Sent::Nothing | Sent::Tickets => {}
+            Sent::PartialTickets => rest = wire.split_off(wire.len() - 5),
+            Sent::TooManyTickets => assert!(
+                wire.len() > 32 * 1024,
+                "only {} bytes of tickets",
+                wire.len()
+            ),
+            Sent::CloseNotify | Sent::CloseNotifyAndFin => {
+                server.send_close_notify();
+                wire.extend_from_slice(&take_tls(&mut server));
+            }
+            Sent::Unsolicited408 => {
+                server.writer().write_all(UNSOLICITED).unwrap();
+                wire.extend_from_slice(&take_tls(&mut server));
+            }
+        }
+        let (ours, mut sock) = plain_pair();
+        sock.write_all(&wire).unwrap();
+        let upstream = if sent == Sent::CloseNotifyAndFin {
+            drop(sock);
+            None
+        } else {
+            Some(Upstream { server, sock, rest })
+        };
+        Prepared {
+            client,
+            ours,
+            upstream,
+        }
+    }
+
+    impl Upstream {
+        /// 要求の見出しを 1 つ読んで [`RESPONSE`] を返すスレッドを起こす（残しておいたレコードの残りを先に送る）。
+        /// スレッドは受けた要求（平文）を返す
+        pub(crate) fn answer_one(self) -> std::thread::JoinHandle<Vec<u8>> {
+            let Upstream {
+                mut server,
+                mut sock,
+                rest,
+            } = self;
+            std::thread::spawn(move || {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).expect("the request did not arrive");
+                    assert!(n > 0, "the client closed before sending the request");
+                    feed!(server, &buf[..n]);
+                    loop {
+                        match server.reader().read(&mut buf) {
+                            Ok(m) if m > 0 => req.extend_from_slice(&buf[..m]),
+                            _ => break,
+                        }
+                    }
+                }
+                server.writer().write_all(RESPONSE).unwrap();
+                let records = take_tls(&mut server);
+                sock.write_all(&rest).unwrap();
+                sock.write_all(&records).unwrap();
+                req
+            })
+        }
+    }
+
+    /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では、要求の往復を確かめずに飛ばす）
+    #[cfg(all(veil_rt_uring, target_os = "linux"))]
+    pub(crate) fn runtime_available() -> bool {
+        crate::runtime::ring::IoUring::new(8, 0).is_ok()
+    }
+
+    #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
+    pub(crate) fn runtime_available() -> bool {
+        true
+    }
+}
+
+/// B-661: HTTPS のプール（`HttpsConnectionPool::get`）は、アイドルの TLS の接続に届いていたレコードを調べ、握手のレコード
+/// （NewSessionTicket。途中までを含む）だけなら使い続け、close_notify・頼まれていない応答（408）・上限を超えて届く
+/// 接続は捨てる。以前は未読のデータのある TLS の接続を全部使い続け、close_notify の後の接続で 502、408 を書いた接続で
+/// 応答の取り違えになった
+#[cfg(all(test, unix))]
+mod b661_https_pool_tests {
+    use super::idle_tls_test_util as util;
+    use super::*;
+    use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt};
+
+    /// 1 本だけの、アイドル 5ms（生存確認の閾値の 1ms を過ぎた）の接続を持つプールから取り出す
+    fn get_after_idle(stream: ClientTls) -> Option<ClientTls> {
+        let key = "b661.test:443";
+        let mut pool = HttpsConnectionPool::new();
+        pool.connections.insert(
+            key.to_string(),
+            VecDeque::from([PooledConnection {
+                stream,
+                created_at: std::time::Instant::now() - Duration::from_millis(5),
+                idle_timeout_secs: 30,
+            }]),
+        );
+        pool.get(key)
+    }
+
+    /// 取り出した接続で要求を 1 つ往復させる（上流は残しておいたレコードの残りを先に送る）
+    fn round_trip(stream: ClientTls, upstream: util::Upstream, ctx: &str) {
+        if !util::runtime_available() {
+            eprintln!(
+                "skip the round trip: async runtime unavailable (io_uring denied in this sandbox)"
+            );
+            return;
+        }
+        let server = upstream.answer_one();
+        let got = crate::runtime::block_on(async move {
+            let mut s = stream;
+            crate::runtime::time::timeout(Duration::from_secs(10), async move {
+                let (r, _) = s.write_all(util::REQUEST.to_vec()).await;
+                r.expect("write the request");
+                let mut got = Vec::new();
+                while !got.ends_with(b"\r\n\r\nok") {
+                    let (r, b) = s.read(Vec::with_capacity(4096)).await;
+                    let n = r.expect("read the response");
+                    assert!(n > 0, "EOF after {:?}", String::from_utf8_lossy(&got));
+                    got.extend_from_slice(&b[..n]);
+                }
+                got
+            })
+            .await
+            .expect("the response did not arrive")
+        });
+        assert_eq!(got, util::RESPONSE, "{ctx}");
+        assert_eq!(server.join().unwrap(), util::REQUEST, "{ctx}");
+    }
+
+    #[test]
+    fn b661_https_pool_inspects_unread_tls_records() {
+        // 判定の違う場合を全部集めてから落とす（どの場合が違うかを 1 回で見る）
+        let mut wrong = Vec::new();
+        for sent in util::ALL {
+            let p = util::prepare(sent);
+            let ctx = format!("{sent:?}");
+            let got = get_after_idle(ClientTls::for_test(p.ours, p.client));
+            if got.is_some() != sent.reusable() {
+                wrong.push(format!("{ctx}: taken={}", got.is_some()));
+                continue;
+            }
+            if let Some(stream) = got {
+                round_trip(stream, p.upstream.expect("upstream kept open"), &ctx);
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "HTTPS_POOL.get decided wrongly: {wrong:?}"
+        );
+    }
+
+    /// kTLS で受信している接続（rustls のセッションが無い）に見えている未読のバイトは、上流が書いた古い応答
+    /// （制御のレコードは `MSG_PEEK` が `EIO` で返す）: 取り出さない。アイドルの接続は取り出す
+    #[cfg(veil_ktls)]
+    #[test]
+    fn b661_https_pool_drops_ktls_connection_with_unread_bytes() {
+        use std::io::Write;
+        let mut wrong = Vec::new();
+        for write in [false, true] {
+            let (ours, mut peer) = util::plain_pair();
+            if write {
+                peer.write_all(util::UNSOLICITED).unwrap();
+            }
+            let got = get_after_idle(crate::ktls_rustls::KtlsClientStream::ktls_for_test(ours));
+            if got.is_some() == write {
+                wrong.push(format!("unread bytes {write}: taken={}", got.is_some()));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "HTTPS_POOL.get decided wrongly: {wrong:?}"
+        );
     }
 }
 
