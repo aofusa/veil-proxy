@@ -1144,7 +1144,8 @@ mod tests {
     /// 正しく配線されていることの smoke test。
     // グローバル `CONTENT_CACHE`/`COMPRESSED_CACHE` を直接 `clear()` するため、
     // 並列実行では他テストのキャッシュ状態を消してしまう（逆に他テスト側からも
-    // ここへ割り込まれる）。#[serial] で直列化する。
+    // ここへ割り込まれる）。#[serial] で直列化する。入れたエントリが残っていることに頼る試験（`static_file` の
+    // `both_cache_hit_calls_offload_zero_times` など）も #[serial] にする（B-621 の 6 回目）。
     #[test]
     #[serial_test::serial]
     fn public_api_smoke_test() {
@@ -1181,7 +1182,19 @@ mod tests {
         assert!(is_cached(At::new(&other, "smoke.txt")));
 
         invalidate(At::new(&other, "smoke.txt"));
+        assert!(!is_cached(At::new(&other, "smoke.txt")));
+
+        // `clear` は全体を空にする。#[serial] でない試験（静的配信の試験など）が並列にこのキャッシュへ入れるので、全体の
+        // 件数（`len() == 0`）でなく自分のエントリが消えたことで確かめる（B-621 の 6 回目）
+        insert_bytes(
+            at,
+            Bytes::from_static(b"ok"),
+            Arc::from("text/plain"),
+            &cfg,
+            version,
+        );
+        assert!(is_cached(at));
         clear();
-        assert_eq!(len(), 0);
+        assert!(!is_cached(at));
     }
 }

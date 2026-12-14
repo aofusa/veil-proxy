@@ -283,7 +283,9 @@ mod tests {
         path
     }
 
-    /// 一時ディレクトリとそのハンドル（ハンドルごとにキャッシュのキーが分かれるので、試験どうしは干渉しない）
+    /// 一時ディレクトリとそのハンドル（ハンドルごとにキャッシュのキーが分かれる。ただし本体キャッシュはプロセスに 1 つで、
+    /// `content_cache` の `public_api_smoke_test` が全体を空にする。入れたエントリが残っていることに頼る試験は
+    /// `#[serial_test::serial]` にする。B-621 の 6 回目）
     fn test_root() -> (tempfile::TempDir, Arc<StaticRoot>) {
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
@@ -471,7 +473,14 @@ mod tests {
 
     /// 本改修の肝: 両方のキャッシュがヒットしている場合、`get_static_file_with_content`
     /// は `runtime::offload::offload` を **1 回も**呼ばないこと。
+    ///
+    /// 当たったことは本体で確かめる（1 回目の後にディスクの中身を書き換え、2 回目はキャッシュの中身が返る）。Linux は
+    /// キャッシュに無くてもワーカーの上で開いて読む（F-304）ので、offload の回数だけでは外れても 0 回のまま。
+    // 本体キャッシュはプロセスに 1 つで、`content_cache` の `public_api_smoke_test`（#[serial]）が全体を空にする。1 回目と
+    // 2 回目の間に空にされると 2 回目は本体を読み直す（Linux 以外は offload 1 回。B-621 の 6 回目: NetBSD の
+    // `cargo test --lib` で 1 度落ちた）。同じ既定グループ（引数なし `#[serial]`）で直列にする
     #[test]
+    #[serial_test::serial]
     fn both_cache_hit_calls_offload_zero_times() {
         let (dir, root) = test_root();
         write_file_in(dir.path(), "cached.txt", b"cached payload");
@@ -493,6 +502,8 @@ mod tests {
         // Linux はカーネルのキャッシュにあればワーカーの上で開いて読む（0 回）。ほかの OS は 1 回
         #[cfg(not(target_os = "linux"))]
         assert_eq!(warmup.1, 1, "初回アクセスは offload 1 回");
+        // 同じ大きさの別の中身にする（2 回目に読み直せばこちらが返る）
+        write_file_in(dir.path(), "cached.txt", b"edited payload");
 
         // 2 回目: 両方のキャッシュがヒットするので offload は一切呼ばれないはず。
         let (result, call_count) = block_on_fresh_thread(|| {
@@ -506,7 +517,11 @@ mod tests {
         });
         match result.expect("キャッシュヒットでも値は返るべき") {
             StaticFileOutcome::File(meta, data) => {
-                assert_eq!(data.as_ref(), b"cached payload");
+                assert_eq!(
+                    data.as_ref(),
+                    b"cached payload",
+                    "2 回目は本体キャッシュから返す（ディスクを読み直していない。offload {call_count} 回）"
+                );
                 assert_eq!(meta.file_size, 14);
             }
             _ => panic!("通常ファイルは File を返すべき"),
@@ -630,7 +645,10 @@ mod tests {
     /// 引かない（キャッシュのキーはハンドルの id。設定の読み込みの片付けと要求の入れる順に依らない）。
     ///
     /// 以前（取り下げた表の方式）は、内側のルートが表に入る前に外側の要求が入れたエントリを、内側のルートの要求が引けた
+    // 外側のハンドルで入れた本体が残っていることを確かめるので、本体キャッシュを空にする試験と直列にする（上の
+    // `both_cache_hit_calls_offload_zero_times` と同じ。B-621 の 6 回目）
     #[test]
+    #[serial_test::serial]
     // 理由付き allow: テストのフィクスチャ（兄弟のファイルを消す）であり、データプレーンではない
     #[allow(clippy::disallowed_methods)]
     fn entries_opened_through_an_outer_handle_are_not_seen_by_an_inner_handle() {
