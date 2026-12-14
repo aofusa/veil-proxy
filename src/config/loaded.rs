@@ -1542,19 +1542,12 @@ pub(super) fn config_connect_targets(config: &Config) -> Vec<crate::connect_brok
 /// 拒否した場合はエラーを返し、呼び出し元（`reload_config`）は前の設定を保つ。
 /// - 追加リスナーを要する構成（`capability_mode_blocker`）
 /// - 接続ブローカーの許可リスト（起動時に確定）に無い上流（F-182）
-/// - 起動時に登録していない静的ルート（cap_enter 後は新しいディレクトリを開けない）
+/// - 起動時に登録していない静的ルート（cap_enter 後は新しいディレクトリを開けない）・`path`（または途中のリンク）が
+///   登録したディレクトリの外へ出る静的ルート（B-621 の 5 回目）
 /// - アクセスログの出力先の変更・新規有効化（新しいパスを開けず、スレッドも作り直さない）
 #[cfg(target_os = "freebsd")]
 pub(super) fn check_capability_mode_reload(config: &Config) -> io::Result<()> {
-    let reject = |why: String| {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "capability mode: {}; restart veil to apply this change",
-                why
-            ),
-        ))
-    };
+    let reject = |why: String| Err(capability_mode_refusal(&why));
     let routes: &[Route] = config.route.as_deref().unwrap_or(&[]);
     #[cfg(feature = "l4-proxy")]
     let has_l4 = config.l4.as_ref().is_some_and(|v| !v.is_empty());
@@ -1584,12 +1577,20 @@ pub(super) fn check_capability_mode_reload(config: &Config) -> io::Result<()> {
         }
     }
     for route in routes {
-        if let BackendConfig::File { path, .. } = &route.action {
+        if let BackendConfig::File { path, mode, .. } = &route.action {
             if !crate::security::capsicum::is_registered_static_root(Path::new(path)) {
                 return reject(format!(
                     "static root {:?} was not registered before cap_enter",
                     path
                 ));
+            }
+            // B-621 の 5 回目: `path`（または途中のリンク）が登録したディレクトリの外へ出るなら、ここ（検証。グローバルな
+            // 値を書き換える前）で断る。4 回目はルートの組み立て（Server・Via・Alt-Svc を反映した後）で断り、断った設定の
+            // 値が残った（B-682）。ほかの誤り（無い等）は `validate_config` とルートの組み立てが扱う
+            if let Some(Err(e)) = crate::security::capsicum::stat_static(Path::new(path)) {
+                if crate::cache::resolve::is_leaves_root(&e) {
+                    return reject(capability_mode_leaves_reason(path, mode));
+                }
             }
         }
     }
@@ -1661,24 +1662,33 @@ pub(super) fn build_backend_loaded(
     Ok(backend)
 }
 
-/// FreeBSD の capability mode の中の読み込み（リロード）で、File のルートの `path` が起動時に登録したディレクトリの外へ出る
-/// リンクだったときの誤り（B-621 の 4 回目）。先の種類（ファイルかディレクトリか）は確かめられない（外を開けない）。
-/// `mode = "memory"` でなければ 1 つのファイルのルートの検査（[`check_file_route_stays_in_its_directory`]）の誤りを返す:
-/// 名前がファイルのあるディレクトリの外へ出るリンクなら、起動のときと同じメッセージになる。それ以外（そのディレクトリの
-/// 中にとどまるが、登録したディレクトリの外になるもの・`mode = "memory"`）は capability mode の誤り
+/// capability mode の中のリロードの断り（`check_capability_mode_reload` と同じ形: `capability mode: <理由>; restart veil
+/// to apply this change`。利用者の文書〈running.md〉に書いた形）
 #[cfg(target_os = "freebsd")]
-fn capability_mode_leaves_error(path: &str, mode: &str) -> io::Error {
-    if mode != "memory" {
-        if let Err(e) = check_file_route_stays_in_its_directory(path) {
-            return e;
-        }
-    }
+fn capability_mode_refusal(why: &str) -> io::Error {
     io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "File route path '{}' leads outside the static directories opened at startup: in capability mode a reload opens files and directories only beneath them and follows only links that stay inside them. Restart veil to serve it",
-            path
-        ),
+        io::ErrorKind::PermissionDenied,
+        format!("capability mode: {why}; restart veil to apply this change"),
+    )
+}
+
+/// FreeBSD の capability mode の中の読み込み（リロード）で、File のルートの `path`（または途中のリンク）が起動時に登録した
+/// ディレクトリの外へ出るときの理由（B-621 の 4・5 回目。`capability_mode_refusal` に渡す）。
+///
+/// capability mode の中では外を開けないので、先の種類（ファイルかディレクトリか）も、1 つのファイルのルートの検査（名前が
+/// ファイルのあるディレクトリの外へ出るリンクか）の結論も分からない。いつも capability mode の理由を返し、`mode = "memory"`
+/// でなければ、1 つのファイルのルートなら起動でも断られる場合を条件つきで添える（5 回目: 4 回目は `mode = "memory"` で
+/// ない全部のルートに 1 つのファイルのルートの検査の誤りを返したので、最後の段が外へのリンクのディレクトリのルートにも
+/// 「`path` を先にせよ」と出し、従っても断られた）
+#[cfg(any(target_os = "freebsd", test))]
+fn capability_mode_leaves_reason(path: &str, mode: &str) -> String {
+    let single_file = if mode == "memory" {
+        ""
+    } else {
+        " (if this is a single-file route whose file is a link out of the directory that holds it, startup refuses it too)"
+    };
+    format!(
+        "file route path '{path}' leads outside the static directories opened at startup: a reload in capability mode opens files and directories only beneath them and follows only links that stay inside them{single_file}"
     )
 }
 
@@ -2096,16 +2106,17 @@ pub(super) fn build_backend(
             // ため、登録済みルート dirfd 相対の `fstatat` で is_dir を判定する
             // （File ルート自身は登録ルートなので rel="." で解決される）。
             //
-            // B-621 の 4 回目: `stat_static` がルートの外として断るのは capability mode の中だけ（外では `None` で絶対パスに
-            // 任せる）。先の種類は確かめられないので、1 つのファイルのルートの形なら起動と同じ検査の誤り（同じメッセージ）を
-            // 返す（`capability_mode_leaves_error`）
+            // `stat_static` は capability mode の中でだけ表を引く（外では `None` で、起動と同じく絶対パスの `metadata`。
+            // B-621 の 5 回目）。登録したディレクトリの外へ出るもの（`LeavesRoot`）は、ここへ来る前に
+            // `check_capability_mode_reload` が検証で断る（5 回目。ルートの組み立ては Server・Via・Alt-Svc を反映した
+            // 後なので、ここで断ると断った設定の値が残る。B-682）。ここの腕は同じ断りを返す守り
             #[cfg(target_os = "freebsd")]
             let is_dir = is_dir_memoized(path, || {
                 match crate::security::capsicum::stat_static(std::path::Path::new(path)) {
                     Some(Ok(st)) => Ok(st.is_dir),
-                    Some(Err(e)) if cache::resolve::is_leaves_root(&e) => {
-                        Err(capability_mode_leaves_error(path, mode))
-                    }
+                    Some(Err(e)) if cache::resolve::is_leaves_root(&e) => Err(
+                        capability_mode_refusal(&capability_mode_leaves_reason(path, mode)),
+                    ),
                     Some(Err(e)) => Err(access_err(e)),
                     None => Ok(fs::metadata(path).map_err(access_err)?.is_dir()),
                 }
@@ -2134,20 +2145,22 @@ pub(super) fn build_backend(
                         ));
                     }
                     // F-178: FreeBSD の capability mode 中（リロード）は絶対パスの read が
-                    // できないため、登録済み静的ルート配下なら dirfd 相対で読む。
+                    // できないため、登録済み静的ルート配下なら dirfd 相対で読む。capability mode の外は
+                    // 起動と同じく絶対パスで読む（`open_static_ro` が `None`。B-621 の 5 回目）。誤りには
+                    // ほかの OS と同じくパスを付ける
                     #[cfg(target_os = "freebsd")]
                     let (data, modified) =
                         match crate::security::capsicum::open_static_ro(Path::new(path)) {
                             Some(f) => {
                                 use std::io::Read;
-                                let mut f = f?;
+                                let mut f = f.map_err(access_err)?;
                                 let modified = f.metadata().and_then(|m| m.modified()).ok();
                                 let mut v = Vec::new();
-                                f.read_to_end(&mut v)?;
+                                f.read_to_end(&mut v).map_err(access_err)?;
                                 (v, modified)
                             }
                             None => (
-                                fs::read(path)?,
+                                fs::read(path).map_err(access_err)?,
                                 fs::metadata(path).and_then(|m| m.modified()).ok(),
                             ),
                         };
@@ -3145,6 +3158,56 @@ mod b573_bypass_patterns_tests {
         );
         // キャッシュを使わないルートは、除外パターンを見ない（要求の経路が呼ばない）
         assert!(build_backend(&route("[\"[z\"]", false), &groups, false).is_ok());
+    }
+}
+
+/// B-621 の 5 回目（S5-3）: capability mode の中で、登録したディレクトリの外へ出るルートの断りは、いつも capability mode の
+/// 理由（起動時に開いたディレクトリの外へ出る。再起動で反映）にする。1 つのファイルのルートの説明は、`mode = "memory"` で
+/// ないときに条件つきで添えるだけ（4 回目は `mode = "memory"` でない全部のルートに、1 つのファイルのルートの検査の誤り
+/// 〈`outside the directory that holds it`〉を返し、ディレクトリのルートにも「`path` を先にせよ」と出した）
+#[cfg(test)]
+mod s5_capability_mode_leaves_message_tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_names_capability_mode_and_only_qualifies_the_single_file_case() {
+        const LEAD: &str = "leads outside the static directories opened at startup";
+        const SINGLE: &str = " (if this is a single-file route whose file is a link out of the directory that holds it, startup refuses it too)";
+        for (path, mode) in [
+            ("/var/www/ext", "sendfile"),
+            ("/var/www/current/robots.txt", "sendfile"),
+            ("/var/www/maint.html", "memory"),
+        ] {
+            let why = capability_mode_leaves_reason(path, mode);
+            assert!(
+                why.starts_with(&format!("file route path '{path}' {LEAD}")),
+                "{why}"
+            );
+            // 先の種類は分からないので、起動の 1 つのファイルのルートの検査のメッセージ（先がファイルだと分かったときだけ
+            // 言えること）を推して出さない
+            assert!(
+                !why.contains("goes outside the directory that holds it")
+                    && !why.contains("Set `path` to the target"),
+                "{why}"
+            );
+            // 1 つのファイルのルートの説明は条件つきで、`mode = "memory"`（起動でもリンクの先を読む）には添えない
+            assert_eq!(why.ends_with(SINGLE), mode != "memory", "{why}");
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let e =
+                capability_mode_refusal(&capability_mode_leaves_reason("/var/www/ext", "sendfile"));
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let msg = e.to_string();
+            assert!(
+                msg.starts_with("capability mode: file route path '/var/www/ext' "),
+                "{msg}"
+            );
+            assert!(
+                msg.ends_with("; restart veil to apply this change"),
+                "{msg}"
+            );
+        }
     }
 }
 

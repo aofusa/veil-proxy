@@ -1060,6 +1060,7 @@
 | B-662 | P4 | 修正済み（2026-12-13。F-365 の試行で見つけた。試験の側） | [bugs/B-662-standalone-vds-tests-need-bindgen-cli.md](bugs/B-662-standalone-vds-tests-need-bindgen-cli.md) | 自己完結型 E2E の VDS の試験 5 件が、bindgen の CLI の入っていない機械で落ちる（参照制御プレーンのビルドが、本体の `.cargo/config.toml` の `AWS_LC_SYS_NO_PREFIX` を継いで束縛の生成を求める）。そのビルドだけ既製の束縛へ戻す |
 | B-663 | P4 | 修正済み（2026-12-13、fix/v0120-startup-sandbox。wave14 のレビューから。前からある） | [bugs/B-663-acme-files-root-owned-after-abandoned-start.md](bugs/B-663-acme-files-root-owned-after-abandoned-start.md) | 降格する構成で起動を途中でやめると（VDS の待ちの間の停止・bind の誤りなど）、ACME の準備が root で作った置き場所・仮の証明書が root の持ち物のまま残り、次の起動の発行が EACCES で失敗し続けた。`StartupAbort` が降格先へ渡す |
 | B-681 | P3 | 修正済み（2026-12-14、fix/v0120-static-root-rework。B-621 の FreeBSD の検証で `cargo test --lib` が 1 時間止まって見つけた。試験の側だけ） | [bugs/B-681-forked-test-child-deadlocks-on-a-lock-held-by-another-test.md](bugs/B-681-forked-test-child-deadlocks-on-a-lock-held-by-another-test.md) | FreeBSD の単体試験 `log_file_dir_opens_the_next_day_file_in_capability_mode` の fork した子が、ほかの試験のスレッドが持っていた `LOG_FILE_DIRS` の錠で永久に止まり、親の上限の無い `waitpid` で試験全体が止まった。fork の間その錠を持ち、fork する 5 か所の待ちを上限つき（期限で SIGKILL して失敗）にした |
+| B-682 | P3 | 未着手（2026-12-14。B-621 の 5 回目の見直し〈S5-4〉で見つけた。コードの読みで確かめた） | [bugs/B-682-rejected-reload-applies-server-via-alt-svc-globals.md](bugs/B-682-rejected-reload-applies-server-via-alt-svc-globals.md) | 断られたリロードの `Server`・`Via`・`Alt-Svc` の値が残る。`load_config_without_tls` が 3 つのプロセス全体の値を、失敗し得る `resolve_routes`・`reload_wasm_engine` より前に書き換える（B-185 と同じ形）。失敗し得る段の後へ動かす |
 
 ---
 
