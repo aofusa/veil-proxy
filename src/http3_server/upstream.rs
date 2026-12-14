@@ -598,6 +598,19 @@ pub async fn run_http3_server_async(
             now,
             !dirty_queue.is_empty(),
         );
+        // B-610（io_uring）: 期限 0（ダーティが残る・期限の過ぎたタイマー）は待たずに Timeout へ進む。前の周回の末尾の
+        // `yield_now` が、届いた完了（受信・通知）と満了したタイマーをすでに取り込んでいるので、期限 0 の `sleep` で
+        // park を通す（タイマーのヒープへ載せ、カーネルの TIMEOUT を張る）必要が無い。受信と通知は先に見る
+        #[cfg(veil_rt_uring)]
+        let tick = if timeout_duration.is_zero() {
+            futures::future::Either::Left(std::future::ready(()))
+        } else {
+            futures::future::Either::Right(crate::runtime::time::sleep(timeout_duration))
+        };
+        // reactor: 周回の末尾の譲りはイベントを見ない（`yield_to_ready_tasks_without_reaping`）ので、期限 0 でも
+        // `sleep` で park を通してイベントとタイマーを見る（B-610 の前と同じ）
+        #[cfg(veil_rt_reactor)]
+        let tick = crate::runtime::time::sleep(timeout_duration);
 
         // パケット受信・バックエンドタスク通知・タイムアウトの 3 者を多重化（F-32 + F-124）。
         //
@@ -628,7 +641,7 @@ pub async fn run_http3_server_async(
                 let outcome = futures::select_biased! {
                     r = futures::FutureExt::fuse(ms.recv_batch()) => MsOutcome::Batch(r),
                     _ = futures::FutureExt::fuse(notify.wait()) => MsOutcome::Notified,
-                    _ = futures::FutureExt::fuse(crate::runtime::time::sleep(timeout_duration)) => MsOutcome::Timeout,
+                    _ = futures::FutureExt::fuse(tick) => MsOutcome::Timeout,
                 };
 
                 // F-151: タイマーヒープから期限到来分だけ pop して on_timeout する。
@@ -714,7 +727,7 @@ pub async fn run_http3_server_async(
             let recv_outcome = futures::select_biased! {
                 r = futures::FutureExt::fuse(socket.recv_gro_async(&mut recv_buf)) => RecvOutcome::Packet(r),
                 _ = futures::FutureExt::fuse(notify.wait()) => RecvOutcome::Notified,
-                _ = futures::FutureExt::fuse(crate::runtime::time::sleep(timeout_duration)) => RecvOutcome::Timeout,
+                _ = futures::FutureExt::fuse(tick) => RecvOutcome::Timeout,
             };
 
             // この周回の「今」（タイマーの満了と、最初に受信したデータグラムの処理に使う）
@@ -921,6 +934,12 @@ pub async fn run_http3_server_async(
         // 即 Ready になり続け、本タスクが単一 poll 内でループし続けて同一スレッドの
         // バックエンド I/O タスク（TLS ハンドシェイク・TCP 転送）が飢餓する。
         // 毎イテレーション一度キュー末尾へ譲り、spawn 済みタスクを 1 巡実行させる。
+        // B-610: io_uring の `yield_now` は届いた完了とタイマーも取り込む（何も無ければシステムコールを打たない）。
+        // reactor の `yield_now` は譲るたびに poller を見る（`epoll_wait` 1 回）ので、ここでは列へ積み直すだけの
+        // 譲りを使う（見ると、このあとすぐ park するのに要求あたり `epoll_wait` が 2〜3 回増え、HTTP/3 が遅くなった）
+        #[cfg(veil_rt_uring)]
         crate::runtime::yield_now().await;
+        #[cfg(veil_rt_reactor)]
+        crate::runtime::yield_to_ready_tasks_without_reaping().await;
     }
 }

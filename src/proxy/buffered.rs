@@ -2,6 +2,7 @@
 //!
 //! F-233 で `src/proxy.rs` から移した（中身は変えていない）。
 
+use super::h1::drain_yield;
 use super::*;
 
 // ====================
@@ -744,7 +745,10 @@ where
         }
     }
 
+    // 上流がユーザー空間の TLS で、veil の復号より速く送り続ける間も、読み取り 16 回ごとに譲る（B-612。`drain_yield!`）
+    let mut reads = 0u32;
     while !complete {
+        drain_yield!(reads);
         let read_buf = buf_get();
         let (res, mut returned_buf) =
             match timeout(READ_TIMEOUT, backend_stream.read(read_buf)).await {

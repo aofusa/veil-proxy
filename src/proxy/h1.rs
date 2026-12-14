@@ -2091,6 +2091,32 @@ fn parse_request_head(accumulated: &mut BytesMut) -> RequestHeadParse {
 // Backend処理
 // ====================
 
+/// 本文を読み続けるループ（[`drain_request_body`] の 2 つと、上流の応答の本文を溜める `buffer_response_body_with_spillover`）が
+/// 実行器へ譲るまでに続けて読む回数（B-612）
+pub(super) const DRAIN_YIELD_READS: u32 = 16;
+
+/// 本文を読み続けるループの読み取りを [`DRAIN_YIELD_READS`] 回ごとに 1 回譲る（B-612）。読み取りのループの先頭に
+/// `drain_yield!(reads);` と書く（`reads` は `0u32` から数える `let mut` の変数）。
+///
+/// ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、veil の復号より速く送り続ける相手の
+/// 本文（読み捨ては上限 `MAX_BODY_SIZE`、溜めるのはバッファの上限）を読む間、譲らなければ同じワーカーのほかの接続が止まる。
+/// `yield_now` は届いた I/O とタイマーを取り込んでから譲る（B-610）。待った読み取りの後でも数える（どれが待ったかを
+/// 見ない。16 回に 1 回の譲りは読み取りの費用に比べて小さい）。
+///
+/// 関数でなくマクロにして、その場に展開する: 譲らない読み取りの費用を、数の足しと比べ 1 つ（分岐）だけにする。async fn
+/// にすると、呼ぶ場所が 2 つ以上あるときフューチャの `poll` がインライン展開されず（`#[inline]` は生成される `poll` に
+/// 届かない）、読み取りごとに呼び出しと状態の分岐で 31〜34 命令掛かった（展開すると数の読み・足し・書き・比べ・分岐の 5 命令。dist）
+macro_rules! drain_yield {
+    ($reads:ident) => {
+        $reads += 1;
+        if $reads == $crate::proxy::h1::DRAIN_YIELD_READS {
+            $reads = 0;
+            $crate::runtime::yield_now().await;
+        }
+    };
+}
+pub(super) use drain_yield;
+
 // 統一された Backend 処理（型エイリアスを使用）
 /// ローカル応答系バックエンド（File/Memory/Redirect 等）向けに、消費されない
 /// リクエストボディをソケットから読み捨てる。
@@ -2122,7 +2148,9 @@ pub(super) async fn drain_request_body(
             ChunkedFeedResult::Invalid => return BodyDrain::Failed,
             ChunkedFeedResult::Continue => {}
         }
+        let mut reads = 0u32;
         loop {
+            drain_yield!(reads);
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
@@ -2149,7 +2177,9 @@ pub(super) async fn drain_request_body(
         }
     } else {
         let mut remaining = content_length.saturating_sub(initial_body.len());
+        let mut reads = 0u32;
         while remaining > 0 {
+            drain_yield!(reads);
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {

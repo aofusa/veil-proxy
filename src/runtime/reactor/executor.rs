@@ -477,6 +477,24 @@ pub(crate) fn coop_proceed(cx: &mut std::task::Context<'_>) -> bool {
 /// ready キューにタスクが残っている間に、待たずにイベントとタイマーを取り込む間隔（タスクの `poll` の回数）。
 const EVENT_INTERVAL: u32 = 61;
 
+/// 待たずにイベントとタイマーを見る（`yield_now` から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
+/// 何もしない（そこでは `block_on` も park できず、タイマーはもともと起きない）。
+///
+/// タイマーを起こすのは `park` の中の 1 か所だけにする（ここから `timer::fire_expired` を直に呼ぶと呼び出し元が 2 つに
+/// なり、`park` に埋め込まれていた `fire_expired` が別の関数へ出されて、park ごとにユーザー空間の命令が約 18 増えた。
+/// B-610 の dist の計測）。
+///
+/// 再入の安全（タスクの poll の中から呼ぶ）: 実行器はタスクの poll の間 `EXEC_STATE`・`FD_TABLE`・タイマーのヒープを
+/// 借りていない。`park` が呼ぶのは Waker（実行器の Waker は `EXEC_STATE` の列へ積むだけ）だけで future を poll しない
+/// ので、ここから再び `park` へは入らない。
+#[inline]
+fn poll_events_now() {
+    #[cfg(any(veil_poller_epoll, veil_poller_kqueue, veil_poller_wsapoll))]
+    if has_driver() {
+        park(Some(Duration::ZERO));
+    }
+}
+
 /// 1 回分の poller wait + イベント/タイマー処理。
 #[cfg(veil_poller_epoll)]
 fn park(timeout: Option<Duration>) {
@@ -1363,9 +1381,39 @@ impl<F: Future<Output = ()> + 'static> PoolPoll for PoolInner<F> {
 }
 
 /// 現在のタスクを一度だけ実行キューの末尾へ譲る（協調的 yield）。
+///
+/// B-610: 譲る前に、待たずにイベントとタイマーを見る（`epoll_wait`・`kevent`・`WSAPoll` を期限 0 で 1 回）。
+/// そのため戻るまでに、ほかの準備のできたタスクに加えて、譲った時点までに届いたイベントと満了したタイマーで
+/// 起きたタスクも 1 回ずつ走る（io_uring の `yield_now` と同じ意味。こちらは譲るたびにシステムコールを 1 回打つ）。
 pub async fn yield_now() {
     struct YieldNow(bool);
     impl Future for YieldNow {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                poll_events_now();
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+    YieldNow(false).await
+}
+
+/// 実行キューの末尾へ譲るだけで、イベントもタイマーも見ない（刈り取らない）協調的 yield（B-610）。
+///
+/// 使うのは HTTP/3 のメインループの周回の末尾（F-44）だけ。あのループは周回ごとに譲り、仕事が無くなればすぐ受信・通知・
+/// タイマーの待ちで park するので、`yield_now` のように譲るたびに poller を見ると、park の前の見るだけの
+/// `epoll_wait` が要求あたり 2〜3 回増え、HTTP/3 が遅くなった（B-610 の計測）。イベントとタイマーは、期限 0 の
+/// `sleep` の park と、`block_on` の `EVENT_INTERVAL` 回の poll ごとの park（B-332）で見る（B-610 の前の
+/// `yield_now` と同じ）。ほかの場所では `yield_now` を使う。
+#[cfg(feature = "http3")]
+pub(crate) async fn yield_to_ready_tasks_without_reaping() {
+    struct YieldToReadyTasks(bool);
+    impl Future for YieldToReadyTasks {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             if self.0 {
@@ -1377,7 +1425,7 @@ pub async fn yield_now() {
             }
         }
     }
-    YieldNow(false).await
+    YieldToReadyTasks(false).await
 }
 
 #[cfg(test)]
