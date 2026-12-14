@@ -99,7 +99,13 @@ pub fn client_config(opts: &TlsOptions) -> Result<Arc<rustls::ClientConfig>, Str
     if let Some(ca) = opts.ca_cert.as_deref().filter(|s| !s.is_empty()) {
         let pem = read_file(ca).map_err(|e| format!("CA certificate {}: {}", ca, e))?;
         for c in CertificateDer::pem_slice_iter(&pem) {
-            let c = c.map_err(|e| format!("CA certificate {}: {}", ca, e))?;
+            let c = c.map_err(|e| {
+                format!(
+                    "CA certificate {}: {}",
+                    ca,
+                    crate::tls_reload::pem_error_text(&e)
+                )
+            })?;
             roots
                 .add(c)
                 .map_err(|e| format!("CA certificate {}: {}", ca, e))?;
@@ -119,9 +125,20 @@ pub fn client_config(opts: &TlsOptions) -> Result<Arc<rustls::ClientConfig>, Str
             let key_pem = read_file(k).map_err(|e| format!("client key {}: {}", k, e))?;
             let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
                 .collect::<Result<_, _>>()
-                .map_err(|e| format!("client certificate {}: {}", c, e))?;
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)
-                .map_err(|e| format!("client key {}: {}", k, e))?;
+                .map_err(|e| {
+                    format!(
+                        "client certificate {}: {}",
+                        c,
+                        crate::tls_reload::pem_error_text(&e)
+                    )
+                })?;
+            let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+                format!(
+                    "client key {}: {}",
+                    k,
+                    crate::tls_reload::pem_error_text(&e)
+                )
+            })?;
             builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| format!("client certificate: {}", e))?

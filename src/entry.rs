@@ -651,9 +651,17 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // F-04: VDS（制御プレーンからの動的設定配信）。`[vds] enabled = true` のときだけ専用スレッドを起動する。
     // B-597: 最初のスナップショットの待ちの間に停止を求められたら、待ち受けを開かずに起動をやめる。後始末は起動の
     // 失敗と同じ `StartupAbort`（外さずに戻る）。停止なので true を返す（バイナリは終了コード 0、ライブラリは Ok）
+    // B-657: スナップショットの適用は、降格の前でも降格先のファイルの身元で読む（Linux）
+    #[cfg(all(feature = "vds", unix))]
+    let vds_drop_to = privilege_ids.drop_target();
+    #[cfg(all(feature = "vds", not(unix)))]
+    let vds_drop_to = None;
     #[cfg(feature = "vds")]
-    if crate::vds::spawn_if_enabled(config_path.clone())
-        == crate::vds::InitialSnapshot::StopRequested
+    if crate::vds::spawn_if_enabled(
+        config_path.clone(),
+        &loaded_config.global_security,
+        vds_drop_to,
+    ) == crate::vds::InitialSnapshot::StopRequested
     {
         info!("Stop requested while waiting for the initial VDS snapshot; startup abandoned without opening the listeners");
         return true;

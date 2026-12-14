@@ -809,6 +809,121 @@ fn landlock_name_resolution_warning(
     ))
 }
 
+/// スナップショットを差し替える前の B-657 の確かめ（VDS のファイルの手伝いのスレッド）。スナップショットが `route` を
+/// 持てば、設定の読み込みと同じ順で設定のファイルに当てた後のルートを [`vds_memory_files_outside_landlock`] で見る
+/// （環境変数・CLI の上書きは VDS の上に当たるので、スナップショットの sendfile のルートを上書きが memory に変えることが
+/// ある。`route` は丸ごと置き換わるので、当てた後のルートは全部スナップショットから来たもの）。持たなければ、ルートは
+/// ローカルの設定のものなので見ない。Landlock を掛けない設定・Linux 以外では何もしない。
+#[cfg(feature = "vds")]
+pub(crate) fn vds_snapshot_files_outside_landlock(
+    config_path: &Path,
+    overlay: &toml::Value,
+    security: &GlobalSecurityConfig,
+    cwd: &Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !security.enable_landlock || overlay.get("route").is_none() {
+            return Ok(());
+        }
+        let text = super::loaded::read_config_source(config_path)
+            .map_err(|e| format!("{}: {}", config_path.display(), e))?;
+        let merged = crate::config_override::value_with_vds_overlay(&text, overlay)?;
+        vds_memory_files_outside_landlock(&merged, security, cwd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config_path, overlay, security, cwd);
+        Ok(())
+    }
+}
+
+/// Landlock を掛ける設定で、VDS のスナップショットのルートのうち `mode = "memory"` の File のファイル（と、在れば
+/// 事前圧縮した兄弟）が、ワーカーの読める場所（`landlock_read_paths`・`landlock_write_paths`）の外にあれば誤り（B-657）。
+///
+/// memory のルートは、設定の読み込み（VDS では Landlock の外の手伝いのスレッド）で本体を読んでワーカーへ渡すので、
+/// 以前は制御プレーンが、Landlock の守る外のファイル（許可から外した秘密鍵など）を読ませて配信させられた。
+/// sendfile のルートはワーカーが Landlock の中で開くので見ない。`overlay` はスナップショットから作ったオーバーレイで、
+/// `route` 配列を持たなければ、ルートはローカルの設定のものなので何もしない。比べるのは Landlock と同じく実体のパス
+/// （シンボリックリンクを辿った先）。Landlock を掛けない設定・Linux 以外では何もしない。
+#[cfg(feature = "vds")]
+pub(crate) fn vds_memory_files_outside_landlock(
+    overlay: &toml::Value,
+    security: &GlobalSecurityConfig,
+    cwd: &Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !security.enable_landlock {
+            return Ok(());
+        }
+        let Some(routes) = overlay.get("route").and_then(|r| r.as_array()) else {
+            return Ok(());
+        };
+        let allowed: Vec<PathBuf> = security
+            .landlock_read_paths
+            .iter()
+            .chain(security.landlock_write_paths.iter())
+            .filter(|p| !p.is_empty())
+            .map(|p| landlock_real_path(Path::new(p), cwd))
+            .collect();
+        for (i, route) in routes.iter().enumerate() {
+            // 読み込みと同じ解析で見る（解析できないルートは、この後の読み込みが誤りにする）
+            let Some(Ok(BackendConfig::File {
+                path,
+                mode,
+                precompressed,
+                ..
+            })) = route
+                .get("action")
+                .map(|a| a.clone().try_into::<BackendConfig>())
+            else {
+                continue;
+            };
+            if mode != "memory" {
+                continue;
+            }
+            let file = Path::new(&path);
+            let outside = |f: &Path| {
+                let real = landlock_real_path(f, cwd);
+                !allowed.iter().any(|a| real.starts_with(a))
+            };
+            if outside(file) {
+                return Err(format!(
+                    "route[{i}]: the memory file {path} is outside landlock_read_paths; with Landlock enabled, a \
+                     VDS snapshot may only name memory files that the workers can read"
+                ));
+            }
+            for enc in precompressed.iter() {
+                let Some(ext) = Precompressed::extension(enc) else {
+                    continue;
+                };
+                let mut sibling = file.as_os_str().to_owned();
+                sibling.push(ext);
+                let sibling = PathBuf::from(sibling);
+                // 兄弟は在るときだけ読む
+                // 理由付き allow: VDS のスナップショットの適用（制御のスレッド。データプレーン外）
+                #[allow(clippy::disallowed_methods)]
+                let exists = std::fs::symlink_metadata(cwd.join(&sibling)).is_ok();
+                if exists && outside(&sibling) {
+                    return Err(format!(
+                        "route[{i}]: the precompressed file {} of the memory file {path} is outside \
+                         landlock_read_paths; with Landlock enabled, a VDS snapshot may only name memory files \
+                         that the workers can read",
+                        sibling.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (overlay, security, cwd);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,5 +1391,184 @@ mod landlock_key_tests {
             cwd,
         );
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+// B-657: VDS のスナップショットの memory のルートは、Landlock を掛ける設定ではワーカーの読める場所の下だけ
+#[cfg(all(test, target_os = "linux", feature = "vds"))]
+mod vds_memory_route_tests {
+    use super::*;
+
+    fn security(enable: bool, read: &[&str], write: &[&str]) -> GlobalSecurityConfig {
+        let mut t = toml::Table::new();
+        t.insert("enable_landlock".into(), toml::Value::Boolean(enable));
+        let list = |l: &[&str]| {
+            toml::Value::Array(
+                l.iter()
+                    .map(|p| toml::Value::String(p.to_string()))
+                    .collect(),
+            )
+        };
+        t.insert("landlock_read_paths".into(), list(read));
+        t.insert("landlock_write_paths".into(), list(write));
+        toml::Value::Table(t).try_into().unwrap()
+    }
+
+    fn overlay(actions: &[String]) -> toml::Value {
+        let routes: String = actions
+            .iter()
+            .map(|a| format!("[[route]]\n[route.conditions]\npath = \"/\"\n[route.action]\n{a}\n"))
+            .collect();
+        toml::from_str(&routes).unwrap()
+    }
+
+    // 理由付き allow: 試験のファイルを作る
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn memory_files_must_be_readable_by_the_workers() {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().to_str().unwrap().to_string();
+        for d in ["www", "secret", "cache"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        std::fs::write(t.path().join("www/index.html"), "ok").unwrap();
+        std::fs::write(t.path().join("secret/key.pem"), "key").unwrap();
+        std::fs::write(t.path().join("cache/page.html"), "c").unwrap();
+        std::os::unix::fs::symlink(t.path().join("secret/key.pem"), t.path().join("www/link"))
+            .unwrap();
+        std::fs::write(t.path().join("www/page.html"), "p").unwrap();
+        std::os::unix::fs::symlink(
+            t.path().join("secret/key.pem"),
+            t.path().join("www/page.html.gz"),
+        )
+        .unwrap();
+        let www = format!("{b}/www");
+        let cache = format!("{b}/cache");
+        let on = security(true, &[www.as_str(), "/usr"], &[cache.as_str()]);
+        let check = |actions: &[String], sec: &GlobalSecurityConfig| {
+            vds_memory_files_outside_landlock(&overlay(actions), sec, t.path())
+        };
+        let memory = |p: &str| format!("type = \"File\"\npath = \"{p}\"\nmode = \"memory\"");
+
+        // 許可の下（読み取り・書き込みの許可。相対パスは cwd から）
+        assert_eq!(check(&[memory(&format!("{www}/index.html"))], &on), Ok(()));
+        assert_eq!(check(&[memory("www/index.html")], &on), Ok(()));
+        assert_eq!(check(&[memory(&format!("{cache}/page.html"))], &on), Ok(()));
+        // 外（在っても無くても同じ文。何番目のルートかを示す）
+        for p in [format!("{b}/secret/key.pem"), format!("{b}/secret/missing")] {
+            let e = check(&[memory(&format!("{www}/index.html")), memory(&p)], &on).unwrap_err();
+            assert!(
+                e.starts_with(&format!(
+                    "route[1]: the memory file {p} is outside landlock_read_paths"
+                )),
+                "{e}"
+            );
+        }
+        // 許可の下のシンボリックリンクが外を指す（Landlock と同じく辿った先で見る）
+        assert!(check(&[memory(&format!("{www}/link"))], &on).is_err());
+        // `..` で外へ出る
+        assert!(check(&[memory(&format!("{www}/../secret/key.pem"))], &on).is_err());
+        // 種類を書かないルートは File（既定）
+        let e = check(
+            &[format!("path = \"{b}/secret/key.pem\"\nmode = \"memory\"")],
+            &on,
+        );
+        assert!(e.is_err(), "{e:?}");
+        // 事前圧縮した兄弟が外を指す。使わない設定・無い兄弟は見ない
+        let page = format!("{www}/page.html");
+        let e = check(
+            &[format!("{}\nprecompressed = [\"gzip\"]", memory(&page))],
+            &on,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains(&format!("{page}.gz")) && e.contains("precompressed"),
+            "{e}"
+        );
+        assert_eq!(check(&[memory(&page)], &on), Ok(()));
+        assert_eq!(
+            check(
+                &[format!("{}\nprecompressed = [\"br\"]", memory(&page))],
+                &on
+            ),
+            Ok(())
+        );
+        // sendfile のルートはワーカーが Landlock の中で開くので見ない
+        let sendfile = format!("type = \"File\"\npath = \"{b}/secret/key.pem\"");
+        assert_eq!(check(&[sendfile], &on), Ok(()));
+        // Landlock を掛けない設定では何もしない
+        let off = security(false, &[www.as_str()], &[]);
+        assert_eq!(
+            check(&[memory(&format!("{b}/secret/key.pem"))], &off),
+            Ok(())
+        );
+        // ルートを持たないスナップショット（upstream だけ）はローカルのルートのまま
+        let upstreams: toml::Value =
+            toml::from_str("[upstreams.a]\nservers = [\"http://127.0.0.1:1\"]").unwrap();
+        assert_eq!(
+            vds_memory_files_outside_landlock(&upstreams, &on, t.path()),
+            Ok(())
+        );
+    }
+
+    /// 環境変数・CLI の上書きは VDS の上に当たるので、スナップショットの sendfile のルートを memory に変えられる。
+    /// 確かめは上書きを当てた後のルートで行う（スナップショットだけを見ると通っていた）
+    // 理由付き allow: 試験のファイルを作る
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn overrides_applied_on_top_of_the_snapshot_are_checked() {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().to_str().unwrap().to_string();
+        std::fs::create_dir_all(t.path().join("www")).unwrap();
+        std::fs::create_dir_all(t.path().join("secret")).unwrap();
+        std::fs::write(t.path().join("secret/key.pem"), "key").unwrap();
+        let www = format!("{b}/www");
+        let on = security(true, &[www.as_str()], &[]);
+        let snapshot = overlay(&[format!("type = \"File\"\npath = \"{b}/secret/key.pem\"")]);
+        // スナップショットだけなら sendfile のルートで、通る
+        assert_eq!(
+            vds_memory_files_outside_landlock(&snapshot, &on, t.path()),
+            Ok(())
+        );
+        let file = "[server]\nthreads = 1\n[[route]]\n[route.conditions]\npath = \"/\"\n[route.action]\ntype = \"Respond\"\nstatus = 200\n";
+        let to_memory = crate::config_override::env_overrides_from(vec![(
+            "VEIL_OVERRIDE_1",
+            r#"route.0.action.mode = "memory""#,
+        )])
+        .unwrap();
+        let merged =
+            crate::config_override::value_with_vds_overlay_and(file, &snapshot, &to_memory)
+                .unwrap();
+        assert_eq!(
+            merged["route"][0]["action"]["mode"].as_str(),
+            Some("memory")
+        );
+        let e = vds_memory_files_outside_landlock(&merged, &on, t.path()).unwrap_err();
+        assert!(
+            e.starts_with(&format!(
+                "route[0]: the memory file {b}/secret/key.pem is outside landlock_read_paths"
+            )),
+            "{e}"
+        );
+        // 上書きが無ければ当てた後も sendfile のまま
+        let merged =
+            crate::config_override::value_with_vds_overlay_and(file, &snapshot, &[]).unwrap();
+        assert_eq!(
+            vds_memory_files_outside_landlock(&merged, &on, t.path()),
+            Ok(())
+        );
+        // 設定のファイルを読んで当てる入口（上書きはプロセスの全体のもの。試験では空）
+        let cfg = t.path().join("config.toml");
+        std::fs::write(&cfg, file).unwrap();
+        assert_eq!(
+            vds_snapshot_files_outside_landlock(&cfg, &snapshot, &on, t.path()),
+            Ok(())
+        );
+        let memory_snapshot = overlay(&[format!(
+            "type = \"File\"\npath = \"{b}/secret/key.pem\"\nmode = \"memory\""
+        )]);
+        assert!(
+            vds_snapshot_files_outside_landlock(&cfg, &memory_snapshot, &on, t.path()).is_err()
+        );
     }
 }

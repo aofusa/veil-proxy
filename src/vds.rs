@@ -390,7 +390,15 @@ fn wait_initial_on(
 //   続き、`TimedOut`（期限切れの警告を出してファイルの設定で始める）。スレッドの終わりは待ちを起こさない。
 // - 制御プレーンに繋がらない・スナップショットを拒否した（NACK）: 適用するまで待つので、期限までに適用が無ければ `TimedOut`。
 // - 停止の合図（SIGTERM・SIGINT・`veil::shutdown()`）: `StopRequested`（200ms 以内に抜ける）。
-pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
+//
+// `security` は起動の `[security]`（Landlock を掛ける設定なら、スナップショットの memory のルートを許可の下に限る。B-657）。
+// `drop_to` は特権の降格先（`system::PrivilegeIds::drop_target`。降格しないなら `None`）。Linux では、スナップショットの
+// 適用は降格の前（最初のスナップショットの待ちの間）でも降格先のファイルの身元で読む（B-657）。
+pub fn spawn_if_enabled(
+    config_path: PathBuf,
+    security: &crate::config::GlobalSecurityConfig,
+    drop_to: Option<DropTarget>,
+) -> InitialSnapshot {
     let cfg = match load_vds_config(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -421,7 +429,12 @@ pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
         return InitialSnapshot::NotWaited;
     }
     // F-345: ファイルの仕事を引き受けるスレッド（VDS のスレッドと同じく、サンドボックスの前に作るので Landlock の外）
-    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path) {
+    let files = match FileHelper::spawn(
+        cfg.token_file.clone(),
+        config_path,
+        security.clone(),
+        drop_to,
+    ) {
         Ok(f) => f,
         Err(e) => {
             error!("[VDS] failed to spawn the VDS file thread: {}", e);
@@ -729,7 +742,8 @@ pub(crate) fn apply_snapshot(
 ///
 /// VDS のスレッドは制御プレーンの応答（HTTP/1.1・HTTP/2・JSON・protobuf）を解析するので、サンドボックスができたら
 /// ファイルを何も開けなくする（`security::landlock_deny_files_current_thread`）。頼めるのは `token_file` の読み直しと
-/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。
+/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。適用で読む
+/// ファイルはスナップショットが決めるので、Landlock を掛ける設定では memory のルートをワーカーの読める場所に限る（B-657）。
 pub(crate) struct FileHelper {
     tx: std::sync::mpsc::Sender<FileJob>,
     /// `token_file` が空（読まない）
@@ -744,22 +758,43 @@ enum FileJob {
 /// 手伝いのスレッドが止まっている（頼みを受けない）ときの誤り
 const FILE_THREAD_GONE: &str = "the VDS file thread has stopped";
 
+/// 特権の降格先（uid, gid）。`None` の要素は変えない（`system::PrivilegeIds::drop_target` と同じ形）
+pub type DropTarget = (Option<u32>, Option<u32>);
+
 impl FileHelper {
     /// 手伝いのスレッドを作る。VDS のスレッドを作る所（サンドボックスの前）から呼ぶ（Landlock は作るスレッドへ継がれる
     /// ので、後で作ると設定・鍵を読めない）。VDS のスレッドが窓口を落とすと終わる。
-    fn spawn(token_file: String, config_path: PathBuf) -> std::io::Result<FileHelper> {
+    ///
+    /// B-657: 降格する構成（`drop_to`）では、Linux の手伝いは始めに降格先のファイルの身元（fsuid・fsgid・補助グループ
+    /// 無し）になる。最初のスナップショットの待ちは降格の前なので、以前は root のままスナップショットを適用し、
+    /// 制御プレーンが降格先の読めないファイル（root だけが読める鍵など）を memory のルートで読ませて配信させられた。
+    /// 身元になれなければスナップショットを適用せずに拒む（NACK）。
+    fn spawn(
+        token_file: String,
+        config_path: PathBuf,
+        security: crate::config::GlobalSecurityConfig,
+        drop_to: Option<DropTarget>,
+    ) -> std::io::Result<FileHelper> {
         let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
         let no_token = token_file.is_empty();
         std::thread::Builder::new()
             .name("veil-vds-files".into())
             .spawn(move || {
+                let identity = take_drop_file_identity(drop_to);
+                if let Err(e) = &identity {
+                    error!("[VDS] {}; snapshots will be rejected", e);
+                }
                 for job in rx {
                     match job {
                         FileJob::Token(reply) => {
                             let _ = reply.send(read_token(&token_file));
                         }
                         FileJob::Apply(overlay, reply) => {
-                            let _ = reply.send(apply_overlay_file_side(overlay, &config_path));
+                            let applied = match &identity {
+                                Ok(()) => apply_overlay_file_side(overlay, &config_path, &security),
+                                Err(e) => Err(e.clone()),
+                            };
+                            let _ = reply.send(applied);
                         }
                     }
                 }
@@ -801,11 +836,86 @@ fn read_token(token_file: &str) -> Option<String> {
     }
 }
 
-/// オーバーレイの適用（手伝いのスレッド）: 差し替え → 設定の読み直し（失敗したら戻す）
+/// 手伝いのスレッドを、降格先のファイルの身元にする（B-657。Linux）。
+///
+/// fsuid・fsgid と補助グループはスレッドごとの資格なので、このスレッドだけが変わる（プロセスの uid は変えず、
+/// ほかのスレッドは root のまま起動を続ける）。fsuid を 0 以外にすると、カーネルはこのスレッドの実効のファイルの
+/// 権限（`CAP_DAC_OVERRIDE`・`CAP_DAC_READ_SEARCH` 等）も外すので、読めるのは降格先が読めるものだけになる。降格
+/// （`system::drop_privileges`）は後で全スレッドの uid・gid・補助グループを同じ値にする（glibc・musl は全スレッドへ広げる）
+/// ので、降格の後も変わらない。グループだけを指定した構成は降格の後も uid 0 なので、fsuid は変えない（同じ）。
+#[cfg(target_os = "linux")]
+fn take_drop_file_identity(drop_to: Option<DropTarget>) -> Result<(), String> {
+    let Some((uid, gid)) = drop_to else {
+        return Ok(());
+    };
+    let fail = |what: &str, e: std::io::Error| {
+        format!("the VDS file thread cannot take the file identity of the privilege drop target ({what}: {e})")
+    };
+    // 補助グループを外す。libc の setgroups は全スレッドへ広げるので、syscall を直に呼ぶ（このスレッドだけ）
+    #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+    let setgroups = libc::SYS_setgroups32;
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
+    let setgroups = libc::SYS_setgroups;
+    // SAFETY: 0 個のグループ（null の配列）を渡すだけ。呼んだスレッドの資格だけが変わる
+    if unsafe { libc::syscall(setgroups, 0, std::ptr::null::<libc::gid_t>()) } != 0 {
+        return Err(fail(
+            "clearing the supplementary groups",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: 引数の無い読み取り（0 個なら配列を読まない）
+    if unsafe { libc::getgroups(0, std::ptr::null_mut()) } != 0 {
+        return Err(fail(
+            "clearing the supplementary groups",
+            std::io::Error::other("groups are still set"),
+        ));
+    }
+    // setfsgid・setfsuid は誤りを返さない（前の値を返す）。無効な値（-1）を渡すと変えずに今の値を返すので、それで確かめる
+    if let Some(gid) = gid {
+        // SAFETY: 値を渡すだけ。呼んだスレッドの fsgid だけが変わる
+        let now = unsafe {
+            libc::setfsgid(gid);
+            libc::setfsgid(libc::gid_t::MAX)
+        };
+        if now as libc::gid_t != gid {
+            return Err(fail(
+                "setfsgid",
+                std::io::Error::other(format!("fsgid is {now}, not {gid}")),
+            ));
+        }
+    }
+    if let Some(uid) = uid {
+        // SAFETY: 値を渡すだけ。呼んだスレッドの fsuid だけが変わる
+        let now = unsafe {
+            libc::setfsuid(uid);
+            libc::setfsuid(libc::uid_t::MAX)
+        };
+        if now as libc::uid_t != uid {
+            return Err(fail(
+                "setfsuid",
+                std::io::Error::other(format!("fsuid is {now}, not {uid}")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Linux 以外にはスレッドごとのファイルの身元が無いので何もしない（最初のスナップショットの待ちの間の適用は、降格の前の
+/// 利用者で読む。B-664）
+#[cfg(not(target_os = "linux"))]
+fn take_drop_file_identity(_drop_to: Option<DropTarget>) -> Result<(), String> {
+    Ok(())
+}
+
+/// オーバーレイの適用（手伝いのスレッド）: B-657 の確かめ → 差し替え → 設定の読み直し（失敗したら戻す）
 fn apply_overlay_file_side(
     overlay: toml::Value,
     config_path: &std::path::Path,
+    security: &crate::config::GlobalSecurityConfig,
 ) -> Result<(), String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    // B-657: 環境変数・CLI の上書きは VDS の上に当たるので、当てた後のルートで確かめる
+    crate::config::vds_snapshot_files_outside_landlock(config_path, &overlay, security, &cwd)?;
     let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(overlay)));
     if let Err(e) = crate::config::reload_config(config_path) {
         // 失敗: オーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
@@ -820,6 +930,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Condvar, Mutex};
+
+    /// B-657: 降格しない構成では何もしない。降格先のファイルの身元になれないとき（root でなく補助グループを外せない）は
+    /// 誤りを返す（手伝いはスナップショットを適用せずに拒む）。root で回すと資格が変わるので、root では後半を確かめない
+    /// （root での動きは自己完結型 E2E `privileged_b657_…` が確かめる）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_file_identity_fails_closed_without_privileges() {
+        assert_eq!(take_drop_file_identity(None), Ok(()));
+        // SAFETY: 引数の無い読み取り
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // SAFETY: 引数の無い読み取り
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        // 資格はスレッドごとなので、別のスレッドで試す
+        let r = std::thread::spawn(move || take_drop_file_identity(Some((Some(uid), Some(gid)))))
+            .join()
+            .unwrap();
+        let e = r.unwrap_err();
+        assert!(e.contains("supplementary groups"), "{e}");
+    }
 
     /// B-597: 最初のスナップショットの待ちは、適用・期限切れ・停止の要求を分けて返す。停止は適用より先に見る。
     #[test]

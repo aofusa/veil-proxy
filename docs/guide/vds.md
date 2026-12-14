@@ -258,6 +258,31 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
   answer within the connect timeout (5 seconds with REST, 10 with gRPC) fails that attempt, and veil retries as for
   any connection error.
 
+### Files a snapshot can make veil read
+
+Routes and upstreams from a snapshot are loaded like the ones in `config.toml`, by the helper thread (outside Landlock,
+as the user veil runs as). When veil starts as root and drops privileges (`drop_privileges_user`), the helper thread
+reads as the drop user from the start on Linux, including the snapshots that arrive while veil waits for the first one
+(before the drop); a snapshot that names a file the drop user cannot read is rejected. The configuration file and
+`token_file` must therefore be readable by that user. On the other platforms the snapshots that arrive during that
+wait are read as root. What that means for the files a snapshot names:
+
+- **`type = "File"` with `mode = "memory"`** (and its precompressed copies, `.br`, `.gz` and `.zst`): veil reads the
+  file when it applies the snapshot and serves it from memory, so the workers never open it. With Landlock enabled
+  (`enable_landlock = true`), such a file must be under `landlock_read_paths` or `landlock_write_paths`, following
+  symbolic links like Landlock does; otherwise the whole snapshot is rejected (a NACK; veil keeps the running
+  configuration). veil checks the routes after the `--override` and `VEIL_OVERRIDE_*` overrides are applied on top of
+  the snapshot, so an override that turns a snapshot's route into a `memory` route is checked too. Without Landlock
+  there is no such limit. A local reload (`SIGHUP`) is not limited either: the local
+  configuration is written by the administrator.
+- **`type = "File"` with `mode = "sendfile"`** (the default): the workers open the files inside Landlock, so files
+  outside `landlock_read_paths` are not served.
+- **`tls_ca`, `tls_client_cert`, `tls_client_key` (upstream TLS) and `jwks_path` (JWT)**: not limited. veil reads them
+  to check upstream certificates, to authenticate to an upstream and to verify tokens; it never sends their contents
+  anywhere, and the error text of a rejected snapshot names the setting and the path but not the contents of the
+  file. A control plane can still make veil present any client certificate and key that the veil user can read to an
+  upstream of its choice, so do not leave keys that the control plane must not use readable by that user.
+
 ## Reference control planes
 
 Two reference implementations ship with veil. Both serve a snapshot file and keep the per-node status:

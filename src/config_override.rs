@@ -483,14 +483,10 @@ where
 
     // 優先順位: ファイル < VDS < 環境変数 < CLI（< ライブラリのビルダ上書き）
     #[cfg(feature = "vds")]
-    if let Some(ov) = vds.as_deref() {
-        crate::vds::apply_overlay(&mut root, ov);
-    }
-
-    for ov in overrides {
-        apply_override(&mut root, ov)
-            .map_err(|e| format!("config override error: {} (from '{}')", e, ov.raw))?;
-    }
+    let vds_layer = vds.as_deref();
+    #[cfg(not(feature = "vds"))]
+    let vds_layer: Option<&toml::Value> = None;
+    apply_layers(&mut root, vds_layer, overrides)?;
 
     #[cfg(feature = "handler")]
     if let Some(hook) = hook {
@@ -499,6 +495,49 @@ where
 
     root.try_into::<T>()
         .map_err(|e| format!("config override error: {}", e))
+}
+
+/// ファイルの値木に、VDS のオーバーレイと環境変数・CLI の上書きをこの順で当てる（[`apply_to_toml_str`] と、
+/// スナップショットの差し替えの前の確かめ〈`value_with_vds_overlay`〉が同じ順で当てるように 1 か所にした）
+fn apply_layers(
+    root: &mut toml::Value,
+    vds: Option<&toml::Value>,
+    overrides: &[ConfigOverride],
+) -> Result<(), String> {
+    #[cfg(feature = "vds")]
+    if let Some(ov) = vds {
+        crate::vds::apply_overlay(root, ov);
+    }
+    #[cfg(not(feature = "vds"))]
+    let _ = vds;
+    for ov in overrides {
+        apply_override(root, ov)
+            .map_err(|e| format!("config override error: {} (from '{}')", e, ov.raw))?;
+    }
+    Ok(())
+}
+
+/// 設定のファイルの本文 `s` に、候補の VDS のオーバーレイと環境変数・CLI の上書きを、設定の読み込みと同じ順で当てた
+/// 値木（B-657。スナップショットを差し替える前に、上書きを当てた後のルートを確かめる）。
+///
+/// ライブラリのフックは当てない。フックは呼ぶたびにライブラリの状態（ハンドラの登録・設定の値）を書き換えるので、
+/// 確かめのためには呼べない。フックが足す・変えるのはアプリのコードが決めたルート。
+#[cfg(feature = "vds")]
+pub fn value_with_vds_overlay(s: &str, overlay: &toml::Value) -> Result<toml::Value, String> {
+    value_with_vds_overlay_and(s, overlay, global_overrides())
+}
+
+/// [`value_with_vds_overlay`] の本体（上書きを渡せるように分けた。単体試験も使う）
+#[cfg(feature = "vds")]
+pub(crate) fn value_with_vds_overlay_and(
+    s: &str,
+    overlay: &toml::Value,
+    overrides: &[ConfigOverride],
+) -> Result<toml::Value, String> {
+    let mut root: toml::Value =
+        toml::from_str(s).map_err(|e| format!("TOML parse error: {}", e))?;
+    apply_layers(&mut root, Some(overlay), overrides)?;
+    Ok(root)
 }
 
 #[cfg(test)]

@@ -3054,7 +3054,9 @@ watch = false
 # max_resources = 10000
 # # 起動時に最初のスナップショットを適用するまでリスナーを開かずに待つ上限（ミリ秒、0 = 待たない）。
 # # 期限を過ぎたら config.toml の設定で開始する（k8s のサイドカーで古い設定のまま要求を受けないため）。
-# # 待っている間に停止（SIGTERM・SIGINT）を受けたら、リスナーを開かずに通常の停止と同じく終わる（終了コード 0）
+# # 待っている間に停止（SIGTERM・SIGINT）を受けたら、リスナーを開かずに通常の停止と同じく終わる（終了コード 0）。
+# # root で起動して特権を落とす構成では、Linux はこの待ち（降格の前）に届いたスナップショットも降格先の利用者として
+# # 読む（設定のファイル・token_file・スナップショットが書くファイルを降格先が読める必要がある）
 # initial_fetch_timeout_ms = 0
 #
 # 状態は Prometheus（veil_proxy_vds_connected・veil_proxy_vds_applied_info{version_info}・

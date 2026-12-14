@@ -128,8 +128,10 @@ The threads outside Landlock read or write files that the ruleset is not meant t
 certificates and Proxy-Wasm modules (configuration reload; the VDS file helper, which re-reads `token_file` and applies
 snapshots), certificates and the ACME account (the ACME file helper) and log files. None of them accepts client
 connections or parses requests or responses from the network; the VDS and ACME helpers only take a fixed set of jobs
-from their thread and choose the paths themselves. The Proxy-Wasm compilation pool (created by the first thread that
-compiles a module) uses no files.
+from their thread. The ACME helper chooses every path itself, and the VDS helper chooses the configuration file and
+`token_file` itself, but applying a snapshot reads the files that the snapshot names (see
+[VDS](vds.md#files-a-snapshot-can-make-veil-read) for what a control plane can make veil read). The Proxy-Wasm
+compilation pool (created by the first thread that compiles a module) uses no files.
 
 Because of this, the certificate and key (and `client_ca`) do not need to be in `landlock_read_paths`: veil reads them
 before the sandbox at startup and a reload reads them outside Landlock. Leaving them out keeps the private key
@@ -155,6 +157,11 @@ those files, when you narrow the paths. When Landlock is enabled, ACME or a VDS 
 configured, and `landlock_read_paths` does not cover `/etc/resolv.conf` or `/etc/hosts`, veil logs a warning at
 startup and `veil -t` prints it; without those files every ACME issuance and renewal, or the VDS connection, fails.
 The OpenTelemetry exporter resolves the collector's name outside Landlock.
+
+A VDS snapshot is applied outside Landlock, so with Landlock enabled veil only accepts `mode = "memory"` File routes
+(whose files it reads into memory for the workers) under `landlock_read_paths` or `landlock_write_paths`, and rejects
+the snapshot otherwise. See [VDS](vds.md#files-a-snapshot-can-make-veil-read) for what a control plane can make veil
+read.
 
 **Recommended Deployment Procedure:**
 

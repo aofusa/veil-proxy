@@ -261,10 +261,22 @@ fn build(s: &UpstreamTlsSettings, ktls: bool) -> io::Result<UpstreamTlsClient> {
             let cert_pem = crate::tls_reload::read_pem(Path::new(&s.tls_client_cert))?;
             let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
                 .collect::<Result<_, _>>()
-                .map_err(|e| err(format!("tls_client_cert {}: {:?}", s.tls_client_cert, e)))?;
+                .map_err(|e| {
+                    // B-657: 誤りの文にファイルの中身を載せない（VDS では NACK として制御プレーンへ返る）
+                    err(format!(
+                        "tls_client_cert {}: {}",
+                        s.tls_client_cert,
+                        crate::tls_reload::pem_error_text(&e)
+                    ))
+                })?;
             let key_pem = crate::tls_reload::read_pem(Path::new(&s.tls_client_key))?;
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)
-                .map_err(|e| err(format!("tls_client_key {}: {:?}", s.tls_client_key, e)))?;
+            let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+                err(format!(
+                    "tls_client_key {}: {}",
+                    s.tls_client_key,
+                    crate::tls_reload::pem_error_text(&e)
+                ))
+            })?;
             builder
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| err(format!("tls_client_cert: {}", e)))?

@@ -27,6 +27,16 @@
   タイムアウトの内だけ待つ（詰まった名前解決が VDS・ACME・終了を止めない）。このスレッドは全体の ruleset の中なので、
   `landlock_read_paths` が名前解決のファイルを覆わないと引けない。制御プレーンのホスト名を引く設定では、起動時と `veil -t` が
   警告する（`config::landlock_config_warnings_in`。F-345）。
+- VDS のスナップショットは Landlock の外で適用するので、ワーカーに渡すためにファイルを読むルート（`mode = "memory"` の File と
+  事前圧縮した兄弟）は、Landlock を掛ける設定では許可の下に限る（`config::vds_memory_files_outside_landlock`）。確かめるのは
+  スナップショットだけでなく、環境変数・CLI の上書きを読み込みと同じ順で当てた後の値（`config::vds_snapshot_files_outside_landlock`。
+  当てる順は `config_override::apply_layers` の 1 か所）。設定のロードで
+  ファイルの中身を読む新しいキーを足すときは、その中身がクライアントへ返らないか・限るかを決める。設定の読み込みの誤りの文は
+  NACK として制御プレーンへ返るので、ファイルのバイトを載せない（PEM の誤りは `tls_reload::pem_error_text` を通す。B-657）。
+- スナップショットに読ませられる範囲は、降格の前後で同じにする。最初のスナップショットの待ちは降格の前なので、Linux の VDS の
+  ファイルの手伝いは始めに降格先のファイルの身元（fsuid・fsgid・補助グループ無し）になる（`vds::take_drop_file_identity`）。
+  スレッドの資格だけを変えるときは syscall を直に呼ぶ（glibc・musl の `setgroups`・`setgid`・`setuid` は全スレッドへ広げる。
+  `setfsuid`・`setfsgid` はスレッドごと）。Linux 以外は B-664（B-657）。
 - FreeBSD capability mode 下の上流接続は `connect_broker`（サンドボックス外の子プロセス）経由。本体が渡すのは
   起動時に確定した許可リストの **添字だけ**（アドレス・ホスト名・パスの文字列を受け付けるプロトコルにしない）。
   新しい接続経路を足すときは reactor の `connect*` か `connect_broker::connect_std_*` を通す（F-182）。
