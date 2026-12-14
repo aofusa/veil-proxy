@@ -89,6 +89,9 @@ pub(crate) type WakeQueue = Rc<RefCell<VecDeque<(ConnKey, Rc<ConnShared>)>>>;
 pub(crate) struct ConnShared {
     /// F-161: 既に `wake_queue` へ自 cid を積んであるか。メインループが drain するときに false へ戻す。
     queued: Cell<bool>,
+    /// クライアントの IP アドレスの文字列（接続の最初の Initial の送信元。接続の `client_ip` と同じ）。拡張 CONNECT の
+    /// トンネル（[`crate::proxy::ws_tunnel::TunnelOut::client_ip`]）が要求ごとに写さず読む
+    client_ip: crate::http_utils::IpStr,
     /// 接続の両端（Proxy-Wasm の `source.*`・`destination.*`。B-562）。それを読めるモジュールのルートの要求が最初に
     /// 来たときに作り、同じ接続の後の要求は参照を使う（[`ConnWaker::wasm_conn`]）
     #[cfg(feature = "wasm")]
@@ -127,13 +130,20 @@ pub(crate) struct ConnWaker {
 }
 
 impl ConnWaker {
-    pub(crate) fn new(cid: ConnKey, wake_queue: WakeQueue, notify: H3Notify) -> Self {
+    /// `client_ip` は接続のクライアントの IP アドレスの文字列（接続の最初の Initial の送信元）
+    pub(crate) fn new(
+        cid: ConnKey,
+        wake_queue: WakeQueue,
+        notify: H3Notify,
+        client_ip: crate::http_utils::IpStr,
+    ) -> Self {
         Self {
             cid,
             wake_queue,
             notify,
             shared: Rc::new(ConnShared {
                 queued: Cell::new(false),
+                client_ip,
                 #[cfg(feature = "wasm")]
                 wasm_conn: RefCell::new(None),
             }),
@@ -181,6 +191,12 @@ impl ConnWaker {
                 .push_back((self.cid.clone(), self.shared.clone()));
         }
         self.notify.notify();
+    }
+
+    /// クライアントの IP アドレスの文字列（接続のもの）
+    #[inline]
+    pub(crate) fn client_ip(&self) -> &str {
+        self.shared.client_ip.as_str()
     }
 }
 
@@ -3176,7 +3192,12 @@ mod tests {
             let (tx, rx) = channel::<RespMsg>(64);
             let wake_queue: WakeQueue = Rc::new(RefCell::new(VecDeque::new()));
             let cid: ConnKey = Rc::new(quiche::ConnectionId::from_ref(&[9]).into_owned());
-            let waker = ConnWaker::new(cid, wake_queue, H3Notify::new());
+            let waker = ConnWaker::new(
+                cid,
+                wake_queue,
+                H3Notify::new(),
+                crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
+            );
             let end = crate::runtime::block_on(async move {
                 let before_head = Cell::new(true);
                 let status = Cell::new(0u16);
@@ -3221,7 +3242,12 @@ mod tests {
         let wake_queue: WakeQueue = Rc::new(RefCell::new(VecDeque::new()));
         let notify = H3Notify::new();
         let cid: ConnKey = Rc::new(quiche::ConnectionId::from_ref(&[1, 2, 3]).into_owned());
-        let waker = ConnWaker::new(cid, wake_queue.clone(), notify);
+        let waker = ConnWaker::new(
+            cid,
+            wake_queue.clone(),
+            notify,
+            crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
+        );
 
         // 3 回 notify() してもキューには 1 エントリしか積まれない。
         waker.notify();

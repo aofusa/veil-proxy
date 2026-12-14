@@ -38,13 +38,8 @@ pub(crate) struct TunnelRequest {
     pub(crate) scheme: &'static str,
     /// 疑似ヘッダ以外のヘッダ（名前は小文字）
     pub(crate) headers: Vec<(Bytes, Bytes)>,
-    /// クライアントの IP アドレスの文字列（接続のものを写す。確保しない）
-    pub(crate) client_ip: crate::http_utils::IpStr,
+    // クライアントの IP アドレスの文字列は持たない（接続のもの。[`TunnelOut::client_ip`]。要求ごとに写さず、確保もしない）
     pub(crate) client_addr: SocketAddr,
-    /// HTTP/2 の接続（Proxy-Wasm の接続の両端を、同じ接続の要求と同じく接続ごとに 1 つ作ったものにする。B-562。HTTP/3 は
-    /// `None` で、[`TunnelOut::H3`] の接続のものを使う）
-    #[cfg(all(feature = "wasm", feature = "http2"))]
-    pub(crate) h2_client: Option<std::rc::Rc<super::h2::H2Client>>,
     /// 平文リスナーの `enable_secure_redirect`（F-200。HTTP/2 だけ）
     pub(crate) redirect_https: Option<u16>,
     /// TLS で受けたか（ハンドラの `Request::is_tls`）
@@ -55,12 +50,15 @@ pub(crate) struct TunnelRequest {
     pub(crate) start: Instant,
 }
 
-/// 応答の送り先（HTTP/2 のストリームか HTTP/3 のストリーム）
+/// 応答の送り先（HTTP/2 のストリームか HTTP/3 のストリーム）。要求を受けた接続（クライアントの IP アドレス・Proxy-Wasm の
+/// 接続の両端。B-562）もここから読む
 pub(crate) enum TunnelOut {
     #[cfg(feature = "http2")]
     H2 {
         tx: crate::stream_channel::Sender<H2RespMsg>,
         notify: crate::stream_channel::Notify,
+        /// 要求を受けた接続（以前の IP の文字列の `Rc<str>` の代わりに複製する。H3 の側の方が大きいので enum は太らない）
+        client: std::rc::Rc<super::h2::H2Client>,
     },
     #[cfg(feature = "http3")]
     H3 {
@@ -70,6 +68,17 @@ pub(crate) enum TunnelOut {
 }
 
 impl TunnelOut {
+    /// クライアントの IP アドレスの文字列（接続のもの）
+    #[inline]
+    pub(crate) fn client_ip(&self) -> &str {
+        match self {
+            #[cfg(feature = "http2")]
+            TunnelOut::H2 { client, .. } => client.ip(),
+            #[cfg(feature = "http3")]
+            TunnelOut::H3 { notify, .. } => notify.client_ip(),
+        }
+    }
+
     /// 要求を受けたプロトコル（上流への要求の `Via`。B-484）
     fn via_proto(&self) -> ViaProto {
         match self {
@@ -122,7 +131,7 @@ impl TunnelOut {
     ) -> Result<(), ()> {
         match self {
             #[cfg(feature = "http2")]
-            TunnelOut::H2 { tx, notify } => {
+            TunnelOut::H2 { tx, notify, .. } => {
                 let mut headers = headers;
                 if own_server {
                     if let Some(g) = get_server_header_guard() {
@@ -163,7 +172,7 @@ impl TunnelOut {
     pub(crate) async fn body(&self, b: Bytes) -> Result<(), ()> {
         match self {
             #[cfg(feature = "http2")]
-            TunnelOut::H2 { tx, notify } => h2_send(tx, notify, H2RespMsg::Body(b)).await,
+            TunnelOut::H2 { tx, notify, .. } => h2_send(tx, notify, H2RespMsg::Body(b)).await,
             #[cfg(feature = "http3")]
             TunnelOut::H3 { tx, notify } => {
                 let r = tx
@@ -180,7 +189,7 @@ impl TunnelOut {
     pub(crate) async fn reset(&self) {
         match self {
             #[cfg(feature = "http2")]
-            TunnelOut::H2 { tx, notify } => {
+            TunnelOut::H2 { tx, notify, .. } => {
                 let _ = h2_send(
                     tx,
                     notify,
@@ -274,14 +283,7 @@ pub(crate) async fn serve(
     // ハンドラのルート（F-262 の WebSocket ハンドラを HTTP/2・HTTP/3 のストリームの上で動かす）
     #[cfg(feature = "handler")]
     if let Backend::Handler(entry, security, modules, comp) = backend {
-        let check = check_security(
-            security,
-            req.client_ip.as_str(),
-            b"GET",
-            req.header_size,
-            0,
-            false,
-        );
+        let check = check_security(security, out.client_ip(), b"GET", req.header_size, 0, false);
         if check != SecurityCheckResult::Allowed {
             let r = out.error(check.status_code(), check.message()).await;
             return (r.0, r.1, 0);
@@ -326,14 +328,7 @@ pub(crate) async fn serve(
             .await;
         return (r.0, r.1, 0);
     }
-    let check = check_security(
-        security,
-        req.client_ip.as_str(),
-        b"GET",
-        req.header_size,
-        0,
-        false,
-    );
+    let check = check_security(security, out.client_ip(), b"GET", req.header_size, 0, false);
     if check != SecurityCheckResult::Allowed {
         let r = out.error(check.status_code(), check.message()).await;
         return (r.0, r.1, 0);
@@ -353,7 +348,7 @@ pub(crate) async fn serve(
     let headers: &[(Bytes, Bytes)] = &req.headers;
 
     // B-485: Consistent Hash の `header:`・`cookie:` キーも HTTP の要求と同じに見る（Wasm が書き換えた後のヘッダ）
-    let Some(server) = upstream_group.select_with_header_fn(req.client_ip.as_str(), |name| {
+    let Some(server) = upstream_group.select_with_header_fn(out.client_ip(), |name| {
         headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -425,7 +420,7 @@ async fn wasm_request_headers(
         return Ok(none());
     };
     // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（トンネルは上流へ GET の Upgrade として渡す）
-    let client_ip: Arc<str> = Arc::from(req.client_ip.as_str());
+    let client_ip: Arc<str> = Arc::from(out.client_ip());
     // B-562・B-563: ルートのモジュールのどれかが読める群の値だけ作る
     let attrs = modules.attrs();
     use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
@@ -444,10 +439,7 @@ async fn wasm_request_headers(
         // `getsockname`、HTTP/3 はワーカーが受けているソケットのアドレス）
         conn: (attrs & (SOURCE | DESTINATION) != 0).then(|| match out {
             #[cfg(feature = "http2")]
-            TunnelOut::H2 { .. } => match &req.h2_client {
-                Some(c) => c.wasm_conn(attrs & DESTINATION != 0),
-                None => Arc::new(crate::wasm::ConnAddrs::new(req.client_addr, None, true)),
-            },
+            TunnelOut::H2 { client, .. } => client.wasm_conn(attrs & DESTINATION != 0),
             #[cfg(feature = "http3")]
             TunnelOut::H3 { notify, .. } => {
                 notify.wasm_conn(req.client_addr, crate::http3_server::worker_local_addr())
@@ -727,7 +719,7 @@ async fn handshake_and_relay<B: RelayIo>(
     let final_path = ws_upstream_path(target, path_str, prefix);
     let added = expanded_added_headers(
         security,
-        req.client_ip.as_str(),
+        out.client_ip(),
         &req.authority,
         path_str,
         out.via_proto(),
@@ -1221,12 +1213,17 @@ Content-Length: 0\r\nX-Powered-By: php\r\n\r\n";
                 let out = TunnelOut::H2 {
                     tx: resp_tx,
                     notify: crate::stream_channel::Notify::new(),
+                    client: std::rc::Rc::new(crate::proxy::h2::H2Client::new(
+                        "127.0.0.1",
+                        SocketAddr::from(([127, 0, 0, 1], 1)),
+                        -1,
+                    )),
                 };
+                assert_eq!(out.client_ip(), "127.0.0.1");
                 crate::runtime::spawn(crate::api::upgrade::run_on_stream(
                     echo_upgrade(),
                     Some(req_rx),
                     out,
-                    "127.0.0.1",
                 ));
                 for p in PARTS {
                     assert!(req_tx.send(Bytes::from_static(p)).await.is_ok());
@@ -1255,13 +1252,14 @@ Content-Length: 0\r\nX-Powered-By: php\r\n\r\n";
                         Rc::new(quiche::ConnectionId::from_vec(vec![1, 2, 3, 4])),
                         Rc::new(RefCell::new(VecDeque::new())),
                         crate::stream_channel::Notify::new(),
+                        crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
                     ),
                 };
+                assert_eq!(out.client_ip(), "127.0.0.1");
                 crate::runtime::spawn(crate::api::upgrade::run_on_stream(
                     echo_upgrade(),
                     Some(req_rx),
                     out,
-                    "127.0.0.1",
                 ));
                 for p in PARTS {
                     assert!(req_tx.send(Bytes::from_static(p)).await.is_ok());

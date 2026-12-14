@@ -167,13 +167,13 @@ fn idle_timeout() -> Option<Duration> {
 
 // F-288: HTTP/2・HTTP/3 の拡張 CONNECT のストリームの上でアップグレードの関数を動かす（200 は呼び出し側が送った）
 /// Runs the upgrade function on an HTTP/2 or HTTP/3 stream (extended CONNECT). `rx` carries the request
-/// body (the client's bytes); `out` is where the response body goes.
+/// body (the client's bytes); `out` is where the response body goes (and the connection the request came on).
 pub(crate) async fn run_on_stream(
     on_upgrade: UpgradeFn,
     rx: Option<crate::stream_channel::Receiver<Bytes>>,
     out: crate::proxy::ws_tunnel::TunnelOut,
-    client_ip: &str,
 ) {
+    let client_ip = out.client_ip().to_string();
     let up = Upgraded {
         io: UpIo::Stream(StreamIo {
             rx,
@@ -181,7 +181,7 @@ pub(crate) async fn run_on_stream(
             out: Some(out),
         }),
         prebuf: Bytes::new(),
-        client_ip: client_ip.to_string(),
+        client_ip,
         idle_timeout: idle_timeout(),
     };
     run_upgraded(on_upgrade, up, &mut super::dispatch::CallCache::default()).await;

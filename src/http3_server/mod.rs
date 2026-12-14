@@ -2372,10 +2372,7 @@ impl Http3Handler {
                             )
                         })
                         .collect(),
-                    client_ip: self.client_ip,
                     client_addr: self.peer_addr,
-                    #[cfg(all(feature = "wasm", feature = "http2"))]
-                    h2_client: None,
                     redirect_https: None,
                     #[cfg(feature = "handler")]
                     tls: true,

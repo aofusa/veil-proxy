@@ -1795,10 +1795,7 @@ async fn h2_serve_tunnel(
             .filter(|h| !h.name.starts_with(b":"))
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect(),
-        client_ip: ctx.client.ip,
         client_addr: ctx.client.peer,
-        #[cfg(feature = "wasm")]
-        h2_client: Some(std::rc::Rc::clone(&ctx.client)),
         redirect_https: ctx.redirect_https,
         #[cfg(feature = "handler")]
         tls: ctx.tls,
@@ -1811,6 +1808,7 @@ async fn h2_serve_tunnel(
         ws_tunnel::TunnelOut::H2 {
             tx: resp_tx,
             notify,
+            client: std::rc::Rc::clone(&ctx.client),
         },
     )
     .await

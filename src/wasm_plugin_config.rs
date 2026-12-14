@@ -282,6 +282,20 @@ impl WasmModules {
         }
     }
 
+    /// 呼び出し元が持つ要求の状態を付けた並び（メッシュ。エンジンは呼び出し元が持つ。B-646）。最後の参照を手放すところで
+    /// 要求の状態を使い回しに戻す（[`Drop`]）
+    #[cfg(feature = "wasm")]
+    pub fn with_sessions(
+        modules: Arc<ModuleList>,
+        sessions: std::rc::Rc<crate::wasm::RequestSessions>,
+    ) -> Self {
+        Self {
+            modules,
+            sessions: Some(sessions),
+            engine: None,
+        }
+    }
+
     /// モジュールの並び
     pub fn modules(&self) -> &Arc<ModuleList> {
         &self.modules

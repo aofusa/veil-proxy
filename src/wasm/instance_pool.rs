@@ -699,24 +699,44 @@ mod tests {
         let slot = InstanceSlot::new_in_use(cfg.clone());
         let s = RequestSessions::take();
         s.insert(1, slot.clone(), 9);
-        s.set_request_info(crate::wasm::RequestInfo {
-            authority: Arc::from("a.example"),
-            scheme: "https",
-            protocol: "HTTP/1.1",
-            start: std::time::Instant::now(),
-            conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
-                "192.0.2.7:40000".parse().unwrap(),
-                None,
-                true,
-            ))),
-            attrs: crate::wasm::attr_group::ALL,
-        });
+        // 大きさ（B-563）と応答の出どころ（B-564）も置く（それを読めるモジュールのルートの要求）
+        s.set_attrs(crate::wasm::attr_group::ALL);
+        s.set_request_info_and_sizes(
+            crate::wasm::RequestInfo {
+                authority: Arc::from("a.example"),
+                scheme: "https",
+                protocol: "HTTP/1.1",
+                start: std::time::Instant::now(),
+                conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                    "192.0.2.7:40000".parse().unwrap(),
+                    None,
+                    true,
+                ))),
+                attrs: crate::wasm::attr_group::ALL,
+            },
+            crate::wasm::RequestSizes {
+                header: 40,
+                content_length: 7,
+                body: 7,
+                received: 0,
+            },
+        );
+        s.count_request_body(7);
+        s.set_code_details(Some(crate::wasm::types::CodeDetails::Local(Arc::from(
+            &b"denied_by_filter"[..],
+        ))));
         s.set_request_line(&Arc::from("POST"), &Arc::from("/p"));
         s.set_logged();
         // F-336: 0 は「分からない」で、置いた値を消さない
         s.set_response_status(502);
         s.set_response_status(0);
         assert_eq!(s.response_status(), 502);
+        assert_eq!(s.request_sizes().received, 7);
+        assert_eq!(s.request_sizes().header, 40);
+        assert!(matches!(
+            s.code_details(),
+            Some(crate::wasm::types::CodeDetails::Local(ref d)) if &d[..] == b"denied_by_filter"
+        ));
         let addr = Rc::as_ptr(&s);
         // ほかに参照があるうちは使い回さない
         let other = Rc::clone(&s);
@@ -729,6 +749,11 @@ mod tests {
         assert_eq!(s.len(), 0);
         assert!(s.request_info().is_none() && s.request_line().is_none() && !s.logged());
         assert_eq!(s.response_status(), 0);
+        // 前の要求の大きさ・応答の出どころ（フィルタの details も）は残らない（B-563・B-564。次の要求が同じ群のルートでも、
+        // 前の要求の値を自分のものとして読まない）
+        assert_eq!(s.request_sizes(), crate::wasm::RequestSizes::default());
+        assert!(!s.has_code_details() && s.code_details().is_none());
+        assert!(s.filter_details.borrow().is_none());
         // 次の要求の値は置ける
         s.set_request_line(&Arc::from("GET"), &Arc::from("/g"));
         assert_eq!(&*s.request_line().unwrap().1, "/g");

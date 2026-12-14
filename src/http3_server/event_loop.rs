@@ -512,6 +512,7 @@ pub(super) fn process_datagram_segments(
                             key.clone(),
                             wake_queue.clone(),
                             notify.clone(),
+                            crate::http_utils::IpStr::new(from.ip()),
                         );
                         let mut handler = Http3Handler::new(
                             conn,

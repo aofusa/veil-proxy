@@ -235,7 +235,7 @@ pub(crate) async fn serve_extended_connect(
         req.path.clone(),
         headers,
         Bytes::new(),
-        req.client_ip.as_str(),
+        out.client_ip(),
         version,
     );
     r.tls = req.tls;
@@ -260,7 +260,7 @@ pub(crate) async fn serve_extended_connect(
             if out.head(200, headers, true, false).await.is_err() {
                 return (0, 0, 0);
             }
-            super::upgrade::run_on_stream(up.on_upgrade, req_rx, out, req.client_ip.as_str()).await;
+            super::upgrade::run_on_stream(up.on_upgrade, req_rx, out).await;
             return (200, 0, 0);
         }
         // 開発時の誤り: 要求と違うプロトコルへのアップグレード

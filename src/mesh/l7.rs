@@ -273,6 +273,19 @@ impl Forward {
         let _ = (status, headers);
         Ok(())
     }
+
+    /// 転送の段でメッシュが作ったローカル応答（使える上流が無い・繋がらない・時間切れ等）を、要求の段を通った Wasm の
+    /// フィルタの応答ヘッダの段に通す（[`local_reply_filters`] の転送の段の版。B-646）。フィルタが無ければそのまま返す
+    pub async fn local_reply(&self, lr: LocalReply, is_grpc: bool) -> LocalReply {
+        #[cfg(feature = "wasm")]
+        if !self.wasm.is_empty() {
+            // 呼び出し元（転送の段）の future に本体を埋め込まない（フィルタを通った要求のローカル応答だけが確保する）
+            return Box::pin(super::wasm::on_local_reply(&self.wasm, lr, is_grpc, true)).await;
+        }
+        #[cfg(not(feature = "wasm"))]
+        let _ = is_grpc;
+        lr
+    }
 }
 
 /// RBAC の入力を作って評価する。
@@ -382,12 +395,33 @@ impl ReqParts<'_> {
     }
 }
 
-/// 要求側の認証・認可・Wasm のフィルタ（HTTP フィルタの順）を通す。拒否ならローカル応答。
+/// 要求側の認証・認可・Wasm のフィルタ（HTTP フィルタの順）を通す。拒否ならローカル応答（それより前に要求の段を
+/// 終えた Wasm のフィルタの応答ヘッダの段を通したもの。[`local_reply_filters`]）。
 /// 戻り値は JWT の結果と、応答の段でも呼ぶ Wasm のフィルタ。
 pub async fn request_filters(
     ctx: &ConnCtx,
     rq: &mut ReqParts<'_>,
 ) -> Result<(super::jwt::JwtOutcome, WasmRan), LocalReply> {
+    let mut ran = WasmRan::default();
+    match filter_chain(ctx, rq, &mut ran).await {
+        Ok(jwt) => Ok((jwt, ran)),
+        Err(lr) => {
+            #[cfg(feature = "wasm")]
+            if !ran.is_empty() {
+                let is_grpc = rq.view().is_grpc();
+                return Err(Box::pin(super::wasm::on_local_reply(&ran, lr, is_grpc, false)).await);
+            }
+            Err(lr)
+        }
+    }
+}
+
+/// [`request_filters`] の本体。要求の段を終えた Wasm のフィルタを `ran` に足していく
+async fn filter_chain(
+    ctx: &ConnCtx,
+    rq: &mut ReqParts<'_>,
+    #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
+) -> Result<super::jwt::JwtOutcome, LocalReply> {
     // パスの正規化はルート・RBAC・JWT の照合より前に 1 回だけ。正規化したパスを上流へも送る（F-236 の F5）
     match super::path_norm::normalize(rq.path, &ctx.hcm.path_normalization) {
         Ok(None) => {}
@@ -401,8 +435,6 @@ pub async fn request_filters(
         }
     }
     let mut jwt = super::jwt::JwtOutcome::default();
-    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
-    let mut ran = WasmRan::default();
     for f in &ctx.hcm.filters {
         let ecds;
         let f = match f {
@@ -464,13 +496,46 @@ pub async fn request_filters(
             }
             #[cfg(feature = "wasm")]
             HttpFilterCfg::Wasm(w) => {
-                super::wasm::on_request(w, ctx, rq).await?;
-                ran.push(w.clone());
+                super::wasm::on_request(w, ctx.peer.ip(), rq, ran).await?;
             }
             _ => {}
         }
     }
-    Ok((jwt, ran))
+    Ok(jwt)
+}
+
+/// ルートを選ぶ段（[`decide`]）でメッシュが作ったローカル応答を、要求の段を終えた Wasm のフィルタの応答ヘッダの段に通す
+/// （Envoy と同じくローカル応答もフィルタの並びを通る。フィルタは `response.code_details` で応答の出どころを読める。B-646）。
+/// フィルタが通っていない要求・Wasm の無いビルドはそのまま返す。`is_grpc` はクライアントへ gRPC の形で返すか
+pub async fn local_reply_filters(
+    #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] wasm: &WasmRan,
+    lr: LocalReply,
+    #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] is_grpc: bool,
+) -> LocalReply {
+    #[cfg(feature = "wasm")]
+    if !wasm.is_empty() {
+        // 呼び出し元の future に本体を埋め込まない（フィルタを通った要求のローカル応答だけが確保する）
+        return Box::pin(super::wasm::on_local_reply(wasm, lr, is_grpc, false)).await;
+    }
+    lr
+}
+
+/// 応答の出どころ（アクセスログの Envoy の `%RESPONSE_CODE_DETAILS%`）。フラグのあるローカル応答では、Wasm のフィルタが
+/// 応答の段で読む `response.code_details` も同じ値（`super::wasm` の `reply_details`。B-646）。`from_upstream` は上流の
+/// 応答を返したか
+pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static str {
+    match flag {
+        ResponseFlag::None if from_upstream => "via_upstream",
+        ResponseFlag::None => "direct_response",
+        ResponseFlag::NoRoute => "route_not_found",
+        ResponseFlag::RbacDenied => "rbac_access_denied_matched_policy[none]",
+        ResponseFlag::FaultInjected => "fault_filter_abort",
+        ResponseFlag::NoHealthyUpstream => "no_healthy_upstream",
+        ResponseFlag::UpstreamOverflow => "upstream_reset_before_response_started{overflow}",
+        ResponseFlag::UpstreamTimeout => "response_timeout",
+        ResponseFlag::NoCluster => "cluster_not_found",
+        _ => "upstream_reset_before_response_started{connection_failure}",
+    }
 }
 
 /// ECDS のフィルタが届くまで少し待つ（Envoy はリスナーのウォーミングで待つ）。
@@ -505,11 +570,13 @@ pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
 }
 
 /// 要求からルートを選ぶ（フォルト・CORS のプリフライトも含む）。認証・認可は [`request_filters`] で済ませておく。
+/// 転送するときは `wasm`（要求の段を通った Wasm のフィルタ）を `Forward` へ移す。ローカル応答のときは残すので、呼び出し元は
+/// それを [`local_reply_filters`] に通す
 pub fn decide(
     ctx: &ConnCtx,
     req: &ReqView<'_>,
     jwt: super::jwt::JwtOutcome,
-    #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] wasm: WasmRan,
+    #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] wasm: &mut WasmRan,
 ) -> Decision {
     let is_grpc = req.is_grpc();
     let table = ctx.hcm.routes.load();
@@ -720,7 +787,7 @@ pub fn decide(
                 jwt_remove: jwt.remove_headers,
                 jwt_add: jwt.add_headers,
                 #[cfg(feature = "wasm")]
-                wasm,
+                wasm: std::mem::take(wasm),
                 span: ctx.hcm.tracer.as_ref().map(|t| {
                     let header = |n: &str| req.header(n);
                     super::tracing::begin(t, &header)
@@ -1287,18 +1354,7 @@ pub fn access_log(
             None
         }
     };
-    let details = match flag {
-        ResponseFlag::None if upstream.is_some() => "via_upstream",
-        ResponseFlag::None => "direct_response",
-        ResponseFlag::NoRoute => "route_not_found",
-        ResponseFlag::RbacDenied => "rbac_access_denied_matched_policy[none]",
-        ResponseFlag::FaultInjected => "fault_filter_abort",
-        ResponseFlag::NoHealthyUpstream => "no_healthy_upstream",
-        ResponseFlag::UpstreamOverflow => "upstream_reset_before_response_started{overflow}",
-        ResponseFlag::UpstreamTimeout => "response_timeout",
-        ResponseFlag::NoCluster => "cluster_not_found",
-        _ => "upstream_reset_before_response_started{connection_failure}",
-    };
+    let details = code_details(flag, upstream.is_some());
     let rec = super::accesslog::Record {
         start,
         protocol,
