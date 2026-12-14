@@ -41,7 +41,8 @@
 #     のリリースを消した後のリロードも通る（B-621 の 5 回目）
 #   - freebsd（www へ降格した capability mode）: 読めず検索だけ許すディレクトリ（0711）の下のルートを足すリロードが通り、
 #     そのルートと中の相対リンクを配り、中の絶対リンクは 404（実体のパスが分からないので前置きが無い）。名前が絶対リンクの
-#     1 つのファイルのルートを足すリロードは断られる。再起動の後は絶対リンクも配る（B-621 の 5・6 回目）
+#     1 つのファイルのルート・起動時のディレクトリより上へ出る相対リンクの 1 つのファイルのルートを足すリロードは、どちらも
+#     「たどれない」の断り（外へ出る断りの代わり）で断られる。再起動の後は絶対リンクも配る（B-621 の 5〜7 回目）
 #   - freebsd（capability mode）: リロードで足したルートの path の途中のリンク（www/cur -> rel/7）の先の中を指す絶対リンク
 #     （実体のパスで書いたもの）も配る（B-621 の 4 回目）。SIGHUP の成否はログの成功・失敗の行の数で見る（hup_check）
 set -u
@@ -771,10 +772,12 @@ echo "LOW-PORT http=$lowc user=[$lowuser]"
 # （4 回目は 1 段ずつたどって開き、途中の段を読み取りで開けなかった）。実体のパスはたどれず分からないので、そのルートは
 # 絶対リンクをたどらない（6 回目: 5 回目は字句のパスを前置きにし、次の起動が断る絶対リンクを受け付けることがあった）:
 # 1 つのファイルのルートとディレクトリのルートは配り、その中の相対リンクは配り、絶対リンクは 404。名前が絶対リンクの 1 つの
-# ファイルのルートを足すリロードは断られる（相対リンクか再起動を示す）。再起動の後は（起動はパスで開くので実体のパスが
-# 分かり）絶対リンクも配る
+# ファイルのルートを足すリロードは断られる（中にとどまる相対リンクだけをたどることと、再起動を示す）。7 回目: 起動時の
+# ディレクトリより上へ出る相対リンクも、リンクを読む前に読めないディレクトリで断られるので、外へ出る断りでなく同じ断りに
+# なる。再起動の後は（起動はパスで開くので実体のパスが分かり）絶対リンクも配る
 P7RESTART=0
 LOGF="$WORK/veil-low.log"
+P7_MSG='cannot be read by this process'
 p7_route() { # p7_route <要求のパス> <path>
   printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "%s"\n[route.action]\ntype = "File"\npath = "%s"\n' "$1" "$2"
 }
@@ -805,11 +808,26 @@ $(p7_route '/p711/*' "$P7/site")"
   else
     echo "FAIL: the reload adding a route below a search-only directory was not accepted (unprivileged, capability mode)"; grep 'Failed to reload configuration' "$WORK/veil-low.log" | tail -2; ok=0
   fi
+  # 7 回目: 起動時のディレクトリ（$DATA/www）より上へ出る相対リンクの 1 つのファイルのルートを足すリロードも、同じ断り
+  # （外へ出る断りではない。起動でも断られる設定なので、再起動の段の設定には残さない）
+  echo "sec-711-outside" > "$DATA/outside711.txt"
+  ln -s ../../../outside711.txt "$P7/site/relout711.txt"
+  write_cfg "$P7ROUTES
+$(p7_route /relout711.txt "$P7/site/relout711.txt")"
+  p7_lv=$(grep -c "$P7_MSG" "$WORK/veil-low.log"); p7_lo=$(grep -c 'leads outside' "$WORK/veil-low.log")
+  if hup_refused "$LOWPID" "$WORK/veil-low.log" && [ "$(grep -c "$P7_MSG" "$WORK/veil-low.log")" -gt "$p7_lv" ] \
+    && [ "$(grep -c 'leads outside' "$WORK/veil-low.log")" = "$p7_lo" ]; then
+    echo "LOW-PORT search-only-dir relative-out-reload=refused"
+    p7_expect refused-rel /f711.txt 200 sec-711
+  else
+    echo "FAIL: the reload adding a single-file route whose file is a relative link climbing above the startup directory below a search-only directory was not refused with the expected message"; grep 'Failed to reload configuration' "$WORK/veil-low.log" | tail -2; ok=0
+  fi
+  rm -f "$DATA/outside711.txt" "$P7/site/relout711.txt"
   # 名前が絶対リンクの 1 つのファイルのルートを足すリロードは断られ、動いている設定のまま
   write_cfg "$P7ROUTES
 $(p7_route /abs711.txt "$P7/site/abs711.txt")"
-  p7_lv=$(grep -c 'can be searched but not read' "$WORK/veil-low.log")
-  if hup_refused "$LOWPID" "$WORK/veil-low.log" && [ "$(grep -c 'can be searched but not read' "$WORK/veil-low.log")" -gt "$p7_lv" ]; then
+  p7_lv=$(grep -c "$P7_MSG" "$WORK/veil-low.log")
+  if hup_refused "$LOWPID" "$WORK/veil-low.log" && [ "$(grep -c "$P7_MSG" "$WORK/veil-low.log")" -gt "$p7_lv" ]; then
     echo "LOW-PORT search-only-dir absolute-link-reload=refused"
     p7_expect refused /f711.txt 200 sec-711
     p7_expect refused /p711/abs711.txt 404

@@ -3448,16 +3448,18 @@ pub mod capsicum {
         })
     }
 
-    /// カーネルの封じ込め（`O_RESOLVE_BENEATH`）が断ったリンクを fd の経路でたどろうとして、途中のディレクトリを読み取りで
-    /// 開けなかった（読めず検索だけ許すディレクトリ〈0711〉。B-621 の 6 回目）。リンクの先も、ルートの実体のパスも分からない。
-    /// `io::Error`（`PermissionDenied`）の中身にして、ほかの誤り（無い・外へ出る）と見分ける
+    /// カーネルの封じ込め（`O_RESOLVE_BENEATH`）が断ったリンクを fd の経路でたどろうとして、権限で断られた（`EACCES`。
+    /// B-621 の 6 回目）。途中のディレクトリを読み取りで開けない（読めず検索だけ許すディレクトリ〈0711〉）ことが多いが、
+    /// 検索もできないディレクトリ・ファイルそのものが読めないときも同じ（7 回目: どの段かは見分けないので、文言はどれにも
+    /// 当てはまるようにする）。リンクの先も、ルートの実体のパスも分からない。`io::Error`（`PermissionDenied`）の中身にして、
+    /// ほかの誤り（無い・外へ出る）と見分ける
     #[derive(Debug)]
     pub struct UnreadableOnTheWay;
 
     impl std::fmt::Display for UnreadableOnTheWay {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str(
-                "a link below a directory that this process can search but not read cannot be followed in capability mode",
+                "a link that capability mode resolves step by step cannot be followed: a directory on the way, or the file itself, cannot be read by this process",
             )
         }
     }
@@ -3470,7 +3472,8 @@ pub mod capsicum {
             .is_some_and(|inner| inner.is::<UnreadableOnTheWay>())
     }
 
-    /// fd の経路の `EACCES`（途中の段を読み取りで開けなかった）を [`UnreadableOnTheWay`] にする。ほかはそのまま
+    /// fd の経路の `EACCES`（途中の段・ファイルそのものを開けなかった。どの段かは見分けない）を [`UnreadableOnTheWay`] に
+    /// する。ほかはそのまま
     fn unreadable_if_denied(e: io::Error) -> io::Error {
         if e.raw_os_error() == Some(libc::EACCES) {
             io::Error::new(io::ErrorKind::PermissionDenied, UnreadableOnTheWay)
@@ -3493,8 +3496,9 @@ pub mod capsicum {
     /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、fd からリンクを
     /// 解決する経路で開いて属性を読む（要求と同じ経路で、capability mode の中のリロードの検査が要求と同じ結論になる。以前は
     /// 「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わっていなくても断った。B-621 の 3 回目）。
-    /// その経路は途中の段を読み取りで開くので、読めず検索だけ許すディレクトリがあると `EACCES` になる。それは
-    /// [`UnreadableOnTheWay`] にする（リロードの検証が、そのリンクをたどれない断りにする。B-621 の 6 回目）
+    /// その経路は途中の段を読み取りで開くので、読めず検索だけ許すディレクトリがあると `EACCES` になる（ファイルそのものが
+    /// 読めないときも）。それは [`UnreadableOnTheWay`] にする（リロードの検証が、そのリンクをたどれない断りにする。B-621 の
+    /// 6・7 回目。そうしたディレクトリの下では、外へ出るリンクもリンクを読む前に断られるので、こちらの断りになる）
     pub fn stat_static(abs: &Path) -> Option<io::Result<StaticStat>> {
         with_resolved_root(abs, |dirfd, canonical, rel| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -4116,8 +4120,8 @@ pub mod capsicum {
     }
 
     /// B-621 の 5 回目（S5-2）: リロードで足したルートのディレクトリは 1 回の `openat` で開き、実体のパスを知るためだけに
-    /// fd の経路でたどる。たどれない（検索だけ許すディレクトリ）・違うディレクトリへ着いたときは字句のパス（登録表の
-    /// OnceLock は触らない）
+    /// fd の経路でたどる。たどれない（読めず検索だけ許すディレクトリ）・違うディレクトリへ着いたときは、実体のパスは
+    /// 分からない（空）で、そのルートは絶対リンクをたどらない（6 回目。登録表の OnceLock は触らない）
     #[cfg(test)]
     mod open_dir_with_real_path_tests {
         use super::*;
@@ -4234,12 +4238,14 @@ pub mod capsicum {
             )
             .is_err());
 
-            // 本物の検索だけ許すディレクトリ（0711）の下も開ける（4 回目は途中の段を O_RDONLY で開けず、root でない
-            // プロセスでは開けなかった）。root には権限が効かないので実体のパスが分かり、root でなければ分からない（空）。
-            // root でないプロセスでの確かめは security-e2e の低いポートの段〈www で動く〉
+            // 本物の検索だけ許すディレクトリの下も開ける（4 回目は途中の段を O_RDONLY で開けず、root でないプロセスでは
+            // 開けなかった）。持ち主（この試験）にも読む権利を残さない（0311。7 回目: 0711 では持ち主が読めるので、root で
+            // ない持ち主でも実体のパスが分かり、分からない側を確かめていなかった）。root には権限が効かないので実体のパスが
+            // 分かり、root でなければ分からない（空）。FreeBSD のゲストは root で回すので、分からない側は上の差し込んだ
+            // たどりの失敗と、security-e2e の低いポートの段（www へ降格した capability mode の 0711）で確かめる
             std::fs::create_dir_all(base.join("priv/site")).unwrap();
             std::fs::write(base.join("priv/site/f.txt"), "in-priv").unwrap();
-            std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o711))
+            std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o311))
                 .unwrap();
             let opened = open("priv/site");
             std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o755))

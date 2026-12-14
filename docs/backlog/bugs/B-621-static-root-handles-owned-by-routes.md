@@ -1016,6 +1016,59 @@ S6-3 は、5 回目の NetBSD のゲストの単体試験で 1 度落ちた試�
 - 要求の経路: FreeBSD の `strip_root` が空の前置きを断る 1 つの比較（リンクをたどるときだけ）のほかは変えていない。Linux の
   コードは変わらない（`cfg(target_os = "freebsd")`）。計測はしていない。
 
+## 7 回目（2026-12-14。6 回目の木の見直しの指摘）
+
+6 回目は integ/v0120-wave13f（b03390fa）に入った。見直し（2 人＋懐疑役）は、FreeBSD だけのコードを読んで、空の実体のパスは
+capability mode の枝でしか生まれず、何の前置きにもならないこと、たどった全部のリンクの形でリロードが次の起動より緩く
+ならないこと、`0711` の下の通常ファイルと相対リンクは受け付けること、`startup_root_containing` が実際に使ったルートを
+名指すこと、`#[serial]` の組に行き詰まりが無いことを確かめ、次の 6 つを指摘した（止めるものは無し）。S6-3 の診断は確かめられた。
+
+- S7-1（FreeBSD の単体）: `open_dir_with_real_path_tests` は、root でないときに実体のパスが分からない（空）と待ったが、試験が
+  作った `priv` は持ち主に読む権利が残る `0711` で、root でない持ち主でも分かり、落ちる（ゲストは root で回すので root の側
+  しか走らず、本物のディレクトリで分からない側を確かめていなかった）。持ち主にも読む権利を残さない `0311` にした（root は
+  分かり、root でない持ち主は分からない）。ゲスト（root）では、分からない側は差し込んだたどりの失敗（`failing`・`elsewhere`）と、
+  security-e2e の低いポートの段（`www` へ降格した capability mode の `0711`）で確かめる。
+- S7-2・S7-5（メッセージ）: `unreadable_if_denied` は fd の経路の `EACCES` を全部 `UnreadableOnTheWay` にするので、読めないのが
+  ファイルそのもの（別の利用者の `0600` のファイルを指す絶対リンク）や検索もできないディレクトリでも、ありもしない原因
+  （検索だけ許すディレクトリ）と効かない手当て（相対リンクにせよ）を言った。また、そうしたディレクトリの下では、起動時の
+  ディレクトリより上へ `..` で出る相対リンクもリンクを読む前に断られてこの断りになり、相対リンクなのに「相対リンクにせよ」と
+  言い、`running.md` は絶対リンクに限り、そこでは `leads outside` が出ると書いていた。どの段かは見分けず（小さい方）、文言を
+  どれにも当てはまる形にした: `capability mode: file route path '…' goes through a link that a reload in capability mode
+  cannot follow, because a directory on the way, or the file itself, cannot be read by this process: below such a directory a
+  reload follows only relative links that stay inside it; restart veil to apply this change`。`UnreadableOnTheWay` の表示も同じ
+  言い方。`routing.md`・`running.md`（英・日）・`examples/config.toml`・`docs/dev/security-and-ops.md` に、そうしたディレクトリの
+  下では `leads outside` の代わりにこれが出ること・ファイルそのものが読めないときも出ることを書いた。security-e2e の台本は
+  新しい文言（`cannot be read by this process`）を待ち、上へ出る相対リンクの 1 つのファイルのルートを足すリロードも同じ断りで
+  （`leads outside` は増えずに）断られることを確かめる（`relative-out-reload=refused`）。
+- S7-3（ログ）: 実体のパスが分からないルートを、`cache::root` の 3 つの info のログ（`opened static root`・2 つの `now refers
+  to`）が `""` と出した。`StaticRoot::logged_real_path`（`<real path unknown: a directory on the way cannot be read>`）にした。
+- S7-4（S6-3 の続き）: smoke（`public_api_smoke_test`）は、まだプロセスの本体キャッシュを 2 回空にしていた。そのうえ
+  `ContentCache::clear` は、シャードを 1 つずつ空にした後に大きさの数へ 0 を書いたので、空にした後のシャードへ並行して入った
+  エントリの分が数から消え、後でそれを除く `invalidate`・掃除が引いて u64 の上限近くへ回り、プロセスの全部の挿入を断った
+  （`#[serial]` の試験の 1 回目が外れ、6 回目と同じ形で落ちる）。smoke は自分のキーだけを触り、`clear` は自分の写しで確かめる
+  （`#[serial]` も外した）。`ContentCache::clear` と圧縮結果の `CompressedCache::clear` は、除いた分だけ数（大きさ・件数）を引く
+  （`retain`。`sweep` と同じ形。圧縮結果を一緒に捨てるのは公開の `clear()` の方に移した）。`clear()` を呼ぶ製品のコードは今は
+  無いので、要求の経路は変わらない。並行して入れながら `clear` を回し、数が残ったエントリの和に等しく、残りを除くと 0 に
+  戻ることを確かめる単体を両方に足した（`clear_keeps_the_byte_count_with_concurrent_inserts`・
+  `clear_keeps_the_counts_with_concurrent_inserts`）。規則は `docs/dev/workflow-and-testing.md`。
+- S7-6: `open_dir_with_real_path_tests` の doc が、たどれないときは字句のパスと言っていた。実体のパスは分からない（空）で、
+  そのルートは絶対リンクをたどらない、に直した。
+
+### 7 回目で確かめたこと
+
+- 最終の木（aofish の WSL2。錠は手順ごと）: `cargo fmt --check`（ずれ無し）、clippy（`--all-targets -D warnings`。`full`・
+  `full,epoll`・`--no-default-features`）、`cargo doc`（`-D warnings`、`--no-deps --no-default-features --features full,api`）、
+  単体（`cache::`・`static_response::`・`config::`・`security::`）`full` 430・`full,epoll` 431、自己完結型 E2E
+  （`static_root_reload_tests::`）`full` 32・`full,epoll` 32 が通った。新しい `clear` の 2 つの単体を `full`・`full,epoll` で
+  20 回ずつ（20/20）。
+- S7-4 の再現（Linux。一時に `clear` を前の形〈空にした後に 0 を書く〉へ戻し、木には入れていない）: 5 回のうち、本体の
+  キャッシュの試験は 3 回（数 17 に対して残ったエントリの和 42 など）、圧縮結果の試験は 5 回とも落ちた。
+- security-e2e の台本の空回し（Linux）は 6 回目と同じ（`current-switch` は PASS、single-file・F-178 の段は Linux で期待どおりの
+  FAIL だけ）。低いポートの段（足した上へ出る相対リンクの断りを含む）と `open_dir_with_real_path_tests`・メッセージの
+  FreeBSD の側は、Linux では回せない（`sh -n`・`dash -n` と読んでの確かめ）。FreeBSD のゲストで回す。
+- 要求の経路: 変えていない（`clear()` を呼ぶ製品のコードは無い。ログの言い方はリロード・監視・まだ開いていないルートを
+  初めて開くときの 1 回だけ）。計測はしていない。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
@@ -1045,6 +1098,12 @@ S6-3 は、5 回目の NetBSD のゲストの単体試験で 1 度落ちた試�
 - B-682: 断られたリロードの `Server`・`Via`・`Alt-Svc` の値が残る（5 回目の S5-4 で分けた。ルートの組み立てで断るもの全部）。
 - F-371: 読めず検索だけ許すディレクトリの下にリロードで足したルートの実体のパスを、検索の権利だけで求める（6 回目の S6-1。
   今は再起動まで相対リンクだけをたどる）。
+- 圧縮結果のキャッシュの `try_insert` は、大きさと件数の数を地図の錠の外で増減する（7 回目の S7-4 で数を見て見つけた
+  → [B-690](B-690-compressed-cache-counters-updated-outside-the-map-lock.md)）。置き換え（同じバリアントがある）を数えた後、入れる前にそのパスが `invalidate`・掃除・
+  `clear` で除かれると、除いた側が古い大きさを引き、入れる側も引いて入れないので、数が減りすぎる（回ると、そのプロセスの
+  圧縮結果は入らなくなる）。初めてのバリアントを 2 つの要求が同時に入れると、件数と大きさが 1 つ分多くなる（戻らない）。
+  圧縮の後の挿入（ミスの経路）なので、直すなら置き換えの戻り値で数を直し、錠の中で増減する。7 回目の単体は初めての名前
+  だけを入れて、この形を避けている。
 - 5 回目の木も Linux（aofish の WSL2）でだけ回した。FreeBSD の capability mode の外のリロードが表を引かないこと（S5-1。
   自己完結型 E2E `b621_a_reload_after_switching_current_reads_the_new_release`・security-e2e の `current-switch`）、1 回の
   `openat` と字句のパスへの戻り（S5-2。単体 `open_dir_with_real_path_tests`・security-e2e の低いポートの段の `0711`）、

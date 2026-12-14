@@ -77,6 +77,12 @@ impl StaticRoot {
         self.dir.canonical()
     }
 
+    /// ログに出す実体のパス。分からない（空。FreeBSD の capability mode の中で、読めず検索だけ許すディレクトリの下に足した
+    /// ルート）ときは `""` でなく決まった言い方にする（B-621 の 7 回目）
+    fn logged_real_path(&self) -> LoggedRealPath<'_> {
+        LoggedRealPath(self.dir.canonical())
+    }
+
     /// 開いたディレクトリの装置と inode の番号（ディスクの監視が付いているディレクトリと比べる。N6）
     #[cfg(all(
         feature = "cache",
@@ -151,6 +157,19 @@ impl Drop for StaticRoot {
     fn drop(&mut self) {
         // fd は `dir` が閉じる。id は掃除の列へ積むだけ（ワーカーの上で落ちることがある: ロック・掃除をしない）
         DEAD.push(self.id);
+    }
+}
+
+/// `StaticRoot::logged_real_path` の表示（`{:?}` で出す。分かるときはパスの `Debug` のまま）
+struct LoggedRealPath<'a>(&'a Path);
+
+impl std::fmt::Debug for LoggedRealPath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.as_os_str().is_empty() {
+            f.write_str("<real path unknown: a directory on the way cannot be read>")
+        } else {
+            std::fmt::Debug::fmt(self.0, f)
+        }
     }
 }
 
@@ -493,7 +512,7 @@ impl RootSlot {
                     ftlog::info!(
                         "static files: opened static root {:?} ({:?})",
                         self.configured,
-                        root.canonical()
+                        root.logged_real_path()
                     );
                 }
                 Some(root)
@@ -531,7 +550,7 @@ impl RootSlot {
         ftlog::info!(
             "static files: static root {:?} now refers to {:?}; new requests are served from there",
             self.configured,
-            fresh.canonical()
+            fresh.logged_real_path()
         );
         let mut ids = DEAD.take_all();
         if let Some(old) = old {
@@ -853,7 +872,7 @@ impl Registry {
                     ftlog::info!(
                         "static files: static root {:?} now refers to {:?}; new requests are served from there",
                         configured,
-                        root.canonical()
+                        root.logged_real_path()
                     );
                 }
                 RootSlot::new(configured, kind, Some(root))
@@ -950,6 +969,21 @@ mod tests {
         let mut s = String::new();
         f.read_to_string(&mut s)?;
         Ok(s)
+    }
+
+    /// B-621 の 7 回目: 実体のパスが分からない（空の）ルートは、ログに `""` でなく決まった言い方で出す
+    #[test]
+    fn an_unknown_real_path_is_logged_as_a_phrase() {
+        assert_eq!(
+            format!("{:?}", LoggedRealPath(Path::new(""))),
+            "<real path unknown: a directory on the way cannot be read>"
+        );
+        let tmp = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(tmp.path());
+        assert_eq!(
+            format!("{:?}", root.logged_real_path()),
+            format!("{:?}", root.canonical())
+        );
     }
 
     #[test]

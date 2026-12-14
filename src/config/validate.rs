@@ -88,8 +88,8 @@ pub(super) mod proxy_url_invalid_reason_tests {
 /// F-178: FreeBSD の capability mode 中（リロード時）は絶対パスの stat ができないため、
 /// 登録済み静的ルートの dirfd 相対で確かめる（登録外のルートはリロード前に拒否済み）。
 ///
-/// 登録したディレクトリの外へ出るリンク・読めず検索だけ許すディレクトリの下のたどれないリンクは、ここでは「ある」とする
-/// （先は確かめられない）。そのルートは、この検証より前に `check_capability_mode_reload` が capability mode の断りで断る
+/// 登録したディレクトリの外へ出るリンク・読めず検索だけ許すディレクトリの下のたどれないリンク（ファイルそのものが読めない
+/// ものも）は、ここでは「ある」とする（先は確かめられない）。そのルートは、この検証より前に `check_capability_mode_reload` が capability mode の断りで断る
 /// （B-621 の 4〜6 回目: 3 回目は「無い」として `File/directory not found` で断った）
 pub(super) fn file_route_path_exists(path: &Path) -> bool {
     #[cfg(target_os = "freebsd")]

@@ -252,10 +252,17 @@ mod enabled {
             }
         }
 
+        /// 全部のパスの全バリアントを破棄する。除いた分だけ数を引く（B-621 の 7 回目: 以前は空にした後に 0 を書いた。
+        /// `DashMap` はシャードを 1 つずつ空にするので、空にした後のシャードへ並行して入ったバリアントの分まで数から消え、
+        /// 後でそれを除くと数が回った。`sweep` と同じ形）
         fn clear(&self) {
-            self.entries.clear();
-            self.total_bytes.store(0, Ordering::Relaxed);
-            self.entry_count.store(0, Ordering::Relaxed);
+            self.entries.retain(|_, pe| {
+                let freed: u64 = pe.variants.iter().map(|e| e.value().len).sum();
+                self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
+                self.entry_count
+                    .fetch_sub(pe.variants.len(), Ordering::Relaxed);
+                false
+            });
         }
 
         /// `dead` が真を返すキー（ルートの id）の全バリアントを破棄する（B-621。設定のリロード・監視のスレッドだけ）
@@ -457,6 +464,60 @@ mod enabled {
             // 2回目はヒットするはず（同じ compress クロージャを呼ばない）。
             let second = cache.try_hit(&path, key, FileIdent::default(), &cfg);
             assert_eq!(second, Some(Bytes::from_static(b"compressed-once")));
+        }
+
+        /// B-621 の 7 回目: `clear` と並行して（初めての名前を）入れても、大きさと件数の数はいつも残ったバリアントの和で、
+        /// 残りを除いても回らない（以前は空にした後に 0 を書いた）。同じバリアントを並行して入れ直す形は見ない（`try_insert`
+        /// は数を錠の外で増減するので、それだけで食い違う。B-621 の 7 回目の「残り」）
+        #[test]
+        fn clear_keeps_the_counts_with_concurrent_inserts() {
+            let cache = CompressedCache::new();
+            let cfg = test_cfg();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for t in 0..4u8 {
+                    let (cache, cfg, stop) = (&cache, &cfg, &stop);
+                    s.spawn(move || {
+                        let mut i = 0u32;
+                        while !stop.load(Ordering::Relaxed) {
+                            let path = format!("t{t}/f{i}");
+                            let len = 1 + (i % 7) as usize;
+                            cache.try_insert(
+                                path.as_bytes(),
+                                (AcceptedEncoding::Gzip, 1),
+                                CachedVariant {
+                                    data: Bytes::from(vec![t; len]),
+                                    len: len as u64,
+                                    cached_at: Instant::now(),
+                                    stamp: None,
+                                    ident: FileIdent::default(),
+                                },
+                                cfg,
+                            );
+                            i += 1;
+                        }
+                    });
+                }
+                let end = Instant::now() + Duration::from_millis(300);
+                while Instant::now() < end {
+                    cache.clear();
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            let (mut bytes, mut count) = (0u64, 0usize);
+            for pe in cache.entries.iter() {
+                bytes += pe.variants.iter().map(|v| v.value().len).sum::<u64>();
+                count += pe.variants.len();
+            }
+            assert_eq!(cache.total_bytes.load(Ordering::Relaxed), bytes);
+            assert_eq!(cache.entry_count.load(Ordering::Relaxed), count);
+            let paths: Vec<Box<[u8]>> = cache.entries.iter().map(|e| e.key().clone()).collect();
+            for p in &paths {
+                cache.invalidate(p);
+            }
+            assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(cache.entry_count.load(Ordering::Relaxed), 0);
         }
 
         #[test]

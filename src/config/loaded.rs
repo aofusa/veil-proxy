@@ -1588,7 +1588,8 @@ pub(super) fn check_capability_mode_reload(config: &Config) -> io::Result<()> {
             // 値を書き換える前）で断る。4 回目はルートの組み立て（Server・Via・Alt-Svc を反映した後）で断り、断った設定の
             // 値が残った（B-682）。ほかの誤り（無い等）は `validate_config` とルートの組み立てが扱う
             // 6 回目: 確かめた起動時のディレクトリ（`path` を含む最も深いもの）をメッセージに出す。途中に読めず検索だけ許す
-            // ディレクトリがあってリンクをたどれないものも、ここで断る（そのリンクの先も実体のパスも分からない）
+            // ディレクトリがあってリンクをたどれないもの（ファイルそのものが読めないものも。7 回目）も、ここで断る（そのリンクの
+            // 先も実体のパスも分からない。そうしたディレクトリの下では外へ出るリンクもこちらになる）
             if let Some(Err(e)) = crate::security::capsicum::stat_static(Path::new(path)) {
                 if crate::cache::resolve::is_leaves_root(&e) {
                     let dir = crate::security::capsicum::startup_root_containing(Path::new(path))
@@ -1702,13 +1703,16 @@ fn capability_mode_leaves_reason(path: &str, mode: &str, dir: &Path) -> String {
     )
 }
 
-/// FreeBSD の capability mode の中の読み込み（リロード）で、File のルートの `path` が、読めず検索だけ許すディレクトリの
-/// 下のリンク（カーネルの封じ込めが断る絶対リンク等）を通るときの理由（B-621 の 6 回目。`capability_mode_refusal` に渡す）。
-/// そのリンクは途中のディレクトリを読み取りで開いてたどるので、たどれず、先も実体のパスも分からない
+/// FreeBSD の capability mode の中の読み込み（リロード）で、File のルートの `path` が、カーネルの封じ込めが断るリンク（絶対
+/// リンク・起動時のディレクトリより上へ `..` で出る相対リンク）を通り、それを 1 段ずつたどる経路が権限で断られたときの理由
+/// （B-621 の 6 回目。`capability_mode_refusal` に渡す）。途中のディレクトリを読み取りで開いてたどるので、読めず検索だけ許す
+/// ディレクトリの下では、外へ出るリンクもリンクを読む前に断られてこちらになる（「leads outside」の代わり）。ファイルそのものが
+/// 読めないときも同じ（7 回目: どの段かは見分けないので、どれにも当てはまる文言にし、「相対リンクを使え」とは言わない。
+/// 外へ出る相対リンクにも出るため）
 #[cfg(any(target_os = "freebsd", test))]
 fn capability_mode_unreadable_reason(path: &str) -> String {
     format!(
-        "file route path '{path}' goes through a link that a reload in capability mode cannot follow: a directory on the way can be searched but not read by this process, so veil cannot learn the real path there and follows only relative links that stay inside the directory (use such a relative link instead)"
+        "file route path '{path}' goes through a link that a reload in capability mode cannot follow, because a directory on the way, or the file itself, cannot be read by this process: below such a directory a reload follows only relative links that stay inside it"
     )
 }
 
@@ -3252,13 +3256,18 @@ mod s5_capability_mode_leaves_message_tests {
             // 1 つのファイルのルートの説明は条件つきで、`mode = "memory"`（起動でもリンクの先を読む）には添えない
             assert_eq!(why.ends_with(SINGLE), mode != "memory", "{why}");
         }
-        // 読めず検索だけ許すディレクトリの下のたどれないリンク: 実体のパスが分からないこと・相対リンクを使うこと
+        // 読めず検索だけ許すディレクトリの下のたどれないリンク: ディレクトリかファイルそのものが読めないこと（どの段かは
+        // 見分けない）・そこでは中にとどまる相対リンクだけをたどること。外へ出る相対リンクにも出るので「相対リンクを使え」とは
+        // 言わない（7 回目）
         let why = capability_mode_unreadable_reason("/var/www/p711/site/abs.txt");
         assert!(
-            why.starts_with("file route path '/var/www/p711/site/abs.txt' goes through a link that a reload in capability mode cannot follow: ")
-                && why.contains("can be searched but not read")
-                && why.contains("cannot learn the real path")
-                && why.contains("relative link"),
+            why.starts_with("file route path '/var/www/p711/site/abs.txt' goes through a link that a reload in capability mode cannot follow, because ")
+                && why.contains("a directory on the way, or the file itself, cannot be read by this process")
+                && why.ends_with("below such a directory a reload follows only relative links that stay inside it"),
+            "{why}"
+        );
+        assert!(
+            !why.contains("use such a relative link") && !why.contains("searched but not read"),
             "{why}"
         );
         // 実体のパスが分からない 1 つのファイルのルート: 絶対リンクも `..` で上へ出る相対リンクも含む文言で、相対リンクか

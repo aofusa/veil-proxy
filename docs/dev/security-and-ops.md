@@ -26,7 +26,9 @@
   先にだけあるファイルのルートを足すリロードを `ENOENT` で断り続け、`mode = "memory"` のファイルを前のリリースから読んだ。
   3 回目は外でも fd から解決し、ルートの外へのリンクを含む、起動する設定を SIGHUP で断った）。capability mode の中で登録した
   ディレクトリの外へ出るルートと、読めず検索だけ許すディレクトリの下でたどれないリンク（fd の経路の `EACCES`。
-  `capsicum::UnreadableOnTheWay`。B-621 の 6 回目）を通るルートは、検証（`check_capability_mode_reload`。グローバルな値を
+  `capsicum::UnreadableOnTheWay`。B-621 の 6 回目。どの段の `EACCES` かは見分けないので、ファイルそのものが読めないときも
+  これになり、メッセージはどれにも当てはまる言い方にする。そうしたディレクトリの下では外へ出る相対リンクもリンクを読む前に
+  断られるので、外へ出る断りの代わりにこれになる。7 回目）を通るルートは、検証（`check_capability_mode_reload`。グローバルな値を
   書き換える前。B-682）で capability mode の断り（`capability mode: ...; restart veil to apply this change`）にする。先が確かめられないので、起動の検査の
   メッセージを推して返さない（4 回目はディレクトリのルートにも 1 つのファイルのルートの検査の誤りを返した）。
 - capability mode の中でリロードが足したルートは、それを含む起動時のディレクトリのうち最も深いもの（裸の名前のための `.` は

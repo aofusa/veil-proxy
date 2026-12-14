@@ -284,8 +284,8 @@ mod tests {
     }
 
     /// 一時ディレクトリとそのハンドル（ハンドルごとにキャッシュのキーが分かれる。ただし本体キャッシュはプロセスに 1 つで、
-    /// `content_cache` の `public_api_smoke_test` が全体を空にする。入れたエントリが残っていることに頼る試験は
-    /// `#[serial_test::serial]` にする。B-621 の 6 回目）
+    /// 全体を空にする試験があればここで入れたエントリも消える。入れたエントリが残っていることに頼る試験は
+    /// `#[serial_test::serial]` にする。B-621 の 6・7 回目）
     fn test_root() -> (tempfile::TempDir, Arc<StaticRoot>) {
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
@@ -476,9 +476,10 @@ mod tests {
     ///
     /// 当たったことは本体で確かめる（1 回目の後にディスクの中身を書き換え、2 回目はキャッシュの中身が返る）。Linux は
     /// キャッシュに無くてもワーカーの上で開いて読む（F-304）ので、offload の回数だけでは外れても 0 回のまま。
-    // 本体キャッシュはプロセスに 1 つで、`content_cache` の `public_api_smoke_test`（#[serial]）が全体を空にする。1 回目と
-    // 2 回目の間に空にされると 2 回目は本体を読み直す（Linux 以外は offload 1 回。B-621 の 6 回目: NetBSD の
-    // `cargo test --lib` で 1 度落ちた）。同じ既定グループ（引数なし `#[serial]`）で直列にする
+    // 本体キャッシュはプロセスに 1 つで、全体を空にする試験が 1 回目と 2 回目の間に走ると 2 回目は本体を読み直す（Linux 以外は
+    // offload 1 回。B-621 の 6 回目: `content_cache` の `public_api_smoke_test` が空にして、NetBSD の `cargo test --lib` で
+    // 1 度落ちた。7 回目にその試験は自分の写しを空にするようにした）。全体を空にするしかない試験と同じ既定グループ
+    // （引数なし `#[serial]`）で直列にする
     #[test]
     #[serial_test::serial]
     fn both_cache_hit_calls_offload_zero_times() {
