@@ -3235,12 +3235,19 @@ pub mod capsicum {
     ///   （呼び出し側は通常経路へフォールバックする）。
     ///
     /// B-621: 要求の経路は使わない（要求はルートのハンドルの下を開く。`cache::root`）。設定の読み込み（capability mode
-    /// の中のリロード）が File のルートを確かめる・`mode = "memory"` のファイルを読むときだけ使う
+    /// の中のリロード）が File のルートを確かめる・`mode = "memory"` のファイルを読むときだけ使う。
+    ///
+    /// capability mode の外では `None`（呼び出し側は起動と同じくパスで確かめ・読む）。表の fd は起動のときに開いた
+    /// ディレクトリなので、起動の後にリンクを付け替えたルート（`current -> releases/6`）の下を表から引くと、前の
+    /// ディレクトリから答える（B-621 の 5 回目: 4 回目までは capability mode の外のリロードも表を引き、付け替えた先に
+    /// だけあるファイルのルートを足したリロードを `ENOENT` で断り続け、`mode = "memory"` のファイルとその事前圧縮の兄弟を
+    /// 前のリリースから読み直した。B-547 と同じ古い表の問題）。capability mode の中はパスで開けないので表を使う（付け
+    /// 替えは再起動で反映する）
     fn with_resolved_root<F, T>(abs: &Path, f: F) -> Option<io::Result<T>>
     where
         F: FnOnce(RawFd, &Path, &CStr) -> io::Result<T>,
     {
-        if !static_serving_active() {
+        if !static_serving_active() || !is_capability_mode() {
             return None;
         }
         // 含むもののうち最も深い登録済みのルート（裸の名前は `.` の下。`.` は最後の手段。B-621 の 3・4 回目）
@@ -3252,14 +3259,11 @@ pub mod capsicum {
     }
 
     /// capability mode の中で、リロードで足した File のルートのディレクトリ `path` を開く（B-621）。起動のときに開いた
-    /// ルート（[`init_static_dirfds`]）のうち `path` を含む最も深いもの（`.` は最後の手段）の下に、fd からリンクを解決
-    /// する経路（`cache::resolve::resolve_dir_beneath`。そのルートの中にとどまるリンクだけたどる）で開き、権利を制限する。
-    /// 含むものが無ければ開けない（capability mode では絶対パスを開けない）。
+    /// ルート（[`init_static_dirfds`]）のうち `path` を含む最も深いもの（`.` は最後の手段）の下に開き
+    /// （`open_dir_with_real_path`）、権利を制限する。含むものが無ければ開けない（capability mode では絶対パスを開けない）。
     ///
-    /// 返すパスはそのディレクトリの実体のパス: 起動のときに正規化したルートのパスに、そこから実際にたどった名前（途中の
-    /// リンクを展開したもの）をつないだもの。ルートの中を指す絶対リンクの前置きに使う（要求と読み込みの検査。以前は
-    /// 設定に書いた残りを字句のままつないだので、途中のリンク〈`current -> releases/7`〉を通るルートは、実体のパスで
-    /// 書いた絶対リンクを断り、断ったときのメッセージも違う前置きを示した。B-621 の 4 回目）
+    /// 返すパスはそのディレクトリの実体のパス（ルートの中を指す絶対リンクの前置き。要求と読み込みの検査が使う）。求め方は
+    /// `open_dir_with_real_path`
     pub fn open_dir_below_startup_root(path: &Path) -> io::Result<(std::os::fd::OwnedFd, PathBuf)> {
         use std::os::fd::AsRawFd as _;
         let (rel, (_, canonical, fd)) = STATIC_DIRS
@@ -3271,16 +3275,97 @@ pub mod capsicum {
                     "in capability mode a static root can only be opened below a static root opened at startup",
                 )
             })?;
-        let (dir, real) =
-            crate::cache::resolve::resolve_dir_beneath(*fd, canonical, rel.as_os_str().as_bytes())?;
-        let dir = std::os::fd::OwnedFd::from(dir);
+        let (dir, canonical) = open_dir_with_real_path(
+            *fd,
+            canonical,
+            rel,
+            crate::cache::resolve::resolve_dir_beneath,
+        )?;
         limit_static_dir_rights(dir.as_raw_fd())?;
-        let canonical = if real.as_os_str().is_empty() {
-            canonical.clone()
-        } else {
-            canonical.join(real)
-        };
         Ok((dir, canonical))
+    }
+
+    /// `dirfd`（実体のパスが `canonical` のディレクトリ）の下のディレクトリ `rel` を開き、その実体のパスと返す（B-621 の
+    /// 4・5 回目）。
+    ///
+    /// - 開くのは 1 回の `openat(O_RESOLVE_BENEATH | O_DIRECTORY)`（3 回目と同じ。途中のディレクトリは検索の権利だけで
+    ///   通れる）。実体のパスを知るためだけに、fd からリンクを解決する経路（`walk`。`cache::resolve::resolve_dir_beneath`）
+    ///   でもたどり、たどり着いたディレクトリが開いたものと同じ（`st_dev`・`st_ino`）なら、`canonical` に実際にたどった
+    ///   名前（途中のリンクを展開したもの）をつないだものを実体のパスにする（`current -> releases/7` を通るルートは
+    ///   `.../releases/7`。4 回目）。
+    /// - たどれない（途中に読めず検索だけ許すディレクトリ〈0711〉があると、`walk` は途中の段を `O_RDONLY` で開けずに
+    ///   `EACCES`）か、間で付け替えられて違うディレクトリへ着いたときは、`openat` の fd のまま、実体のパスは設定に書いた
+    ///   残りを字句のままつないだもの（3 回目と同じ）。このルートの中を指す絶対リンクは、その字句の前置きで判断する
+    ///   （途中にリンクがあれば実体のパスで書いた絶対リンクは断られ、3 回目と同じ）。5 回目: 4 回目は `walk` で開いたので、
+    ///   検索だけ許すディレクトリの下のルートを足したリロードは通るのに、ルートは再起動まで 404 になった。
+    /// - `openat` が `ENOTCAPABLE` で断ったとき（途中にルートの中を指す絶対リンク・ルートの上へ出て戻る `..` がある）は、
+    ///   `walk` で開いたものを使う（4 回目と同じ。ルートの外へ出るものは `walk` が断る）。ほかの誤りはそのまま返す
+    fn open_dir_with_real_path<W>(
+        dirfd: RawFd,
+        canonical: &Path,
+        rel: &Path,
+        walk: W,
+    ) -> io::Result<(std::os::fd::OwnedFd, PathBuf)>
+    where
+        W: FnOnce(RawFd, &Path, &[u8]) -> io::Result<(std::fs::File, PathBuf)>,
+    {
+        use std::os::fd::AsRawFd as _;
+        let join = |names: &Path| {
+            if names.as_os_str().is_empty() {
+                canonical.to_path_buf()
+            } else {
+                canonical.join(names)
+            }
+        };
+        let opened = with_rel_cstr(rel, |c| open_dir_beneath(dirfd, c)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the static root path is too long or contains NUL",
+            )
+        })?;
+        match opened {
+            Ok(dir) => {
+                let real = match walk(dirfd, canonical, rel.as_os_str().as_bytes()) {
+                    Ok((walked, names)) if same_file(dir.as_raw_fd(), walked.as_raw_fd()) => {
+                        join(&names)
+                    }
+                    _ => join(rel),
+                };
+                Ok((dir, real))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCAPABLE) => {
+                let (walked, names) = walk(dirfd, canonical, rel.as_os_str().as_bytes())?;
+                Ok((std::os::fd::OwnedFd::from(walked), join(&names)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `dirfd` の下のディレクトリ `rel` を開く（`O_RESOLVE_BENEATH`。B-431・B-621）
+    fn open_dir_beneath(dirfd: RawFd, rel: &CStr) -> io::Result<std::os::fd::OwnedFd> {
+        // SAFETY: dirfd は開いているディレクトリの fd、rel は NUL 終端された C 文字列
+        let fd = unsafe {
+            libc::openat(
+                dirfd,
+                rel.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | O_RESOLVE_BENEATH,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat が返した所有権のある有効な fd
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// 2 つの fd が同じファイル（`st_dev`・`st_ino`）か。`fstat` できなければ違うとする
+    fn same_file(a: RawFd, b: RawFd) -> bool {
+        let id = |fd: RawFd| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fd は呼び出し側が開いている fd、st は有効な書き込み先
+            (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+        };
+        matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
     }
 
     /// 相対パスを NUL 終端して **スタック上の固定長バッファ**（FreeBSD の `PATH_MAX` = 1024 バイト、NUL 終端込み）
@@ -3328,17 +3413,16 @@ pub mod capsicum {
         })
     }
 
-    /// capability mode 下でルート dirfd 相対に読み取り専用 open する。
-    /// `None` = 相対化対象外（通常の絶対パス open にフォールバック）。
-    /// `Some(Err)` = 相対化対象だが openat 失敗（404 相当）。
+    /// capability mode の中で、起動時に登録したルートの dirfd 相対に読み取り専用で開く。
+    /// `None` = 相対化対象外（capability mode の外・どのルートの下でもない。呼び出し側は起動と同じく絶対パスで開く）。
+    /// `Some(Err)` = 相対化対象だが開けなかった（404 相当）。
     ///
     /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの外・ルートの中を指す絶対シンボリックリンク・ルートの
-    /// 上へ出て戻る `..`）は、capability mode の中なら fd からリンクを解決する経路（`cache::resolve::resolve_beneath`）
-    /// で開き直し（要求と同じ経路。B-621 の 3 回目）、外なら `None` で呼び出し側の絶対パスの経路に任せる
-    /// （`retry_outside_capmode`）。この関数は設定の読み込み（`mode = "memory"` のファイル・事前圧縮の兄弟）が使い、
-    /// 起動でもリロードでも同じ結論にする（capability mode の外のリロードは起動と同じく名前で開く。B-621 の 4 回目）
+    /// 上へ出て戻る `..`）は、fd からリンクを解決する経路（`cache::resolve::resolve_beneath`）で開き直す（要求と同じ経路。
+    /// B-621 の 3 回目）。この関数は設定の読み込み（`mode = "memory"` のファイル・事前圧縮の兄弟）が使う。capability mode
+    /// の外では表を使わない（`with_resolved_root`。B-621 の 5 回目）
     pub fn open_static_ro(abs: &Path) -> Option<io::Result<std::fs::File>> {
-        retry_outside_capmode(with_resolved_root(abs, |dirfd, canonical, rel| {
+        with_resolved_root(abs, |dirfd, canonical, rel| {
             // SAFETY: dirfd は登録したルートの開いている fd、rel は NUL 終端された C 文字列
             let fd = unsafe {
                 libc::openat(
@@ -3352,47 +3436,27 @@ pub mod capsicum {
                 return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
             }
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ENOTCAPABLE) && is_capability_mode() {
+            if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
                 return crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())
                     .map(|(f, _)| f);
             }
             Err(e)
-        }))
+        })
     }
 
-    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` を返したとき、capability mode の外であれば
-    /// `None` を返して呼び出し側の従来経路（絶対パスで開く・`metadata`）に任せる。
+    /// capability mode の中で、起動時に登録したルートの dirfd 相対に `fstatat` する（`canonicalize`+`metadata` 代替）。
+    /// `None` は `open_static_ro` と同じ（capability mode の外では呼び出し側が起動と同じく `metadata` で確かめる）。
     ///
-    /// [`open_static_ro`]・[`stat_static`] は設定の読み込みが使う。起動の読み込みは登録の前（`None`）なので、capability
-    /// mode の外のリロードもこれで起動と同じ結論にする（`mode = "memory"` のファイル・事前圧縮の兄弟・ディレクトリの
-    /// ルートの最後の段がルートの外を指すリンクでも、起動で通る設定はリロードでも通る。B-621 の 4 回目: 3 回目に
-    /// capability mode の外でも fd から解決したので、起動する設定が SIGHUP で断られた）。
-    /// capability mode 内では絶対パスが使えないため fd からリンクを解決する経路の結論（ルートの外は断る）のまま。
-    fn retry_outside_capmode<T>(r: Option<io::Result<T>>) -> Option<io::Result<T>> {
-        match r {
-            Some(Err(ref e))
-                if e.raw_os_error() == Some(libc::ENOTCAPABLE) && !is_capability_mode() =>
-            {
-                None
-            }
-            other => other,
-        }
-    }
-
-    /// capability mode 下でルート dirfd 相対に `fstatat` する（`canonicalize`+`metadata` 代替）。
-    ///
-    /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、capability
-    /// mode の中なら fd からリンクを解決する経路で開いて属性を読み（要求と同じ経路で、capability mode の中のリロードの検査
-    /// が要求と同じ結論になる。以前は「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わって
-    /// いなくても断った。B-621 の 3 回目）、外なら `None` で呼び出し側の `metadata` に任せる（起動と同じ結論。
-    /// `retry_outside_capmode`。B-621 の 4 回目）
+    /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、fd からリンクを
+    /// 解決する経路で開いて属性を読む（要求と同じ経路で、capability mode の中のリロードの検査が要求と同じ結論になる。以前は
+    /// 「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わっていなくても断った。B-621 の 3 回目）
     pub fn stat_static(abs: &Path) -> Option<io::Result<StaticStat>> {
-        retry_outside_capmode(with_resolved_root(abs, |dirfd, canonical, rel| {
+        with_resolved_root(abs, |dirfd, canonical, rel| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let ret = unsafe { libc::fstatat(dirfd, rel.as_ptr(), &mut st, AT_RESOLVE_BENEATH) };
             if ret != 0 {
                 let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ENOTCAPABLE) && is_capability_mode() {
+                if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
                     let (_f, meta) =
                         crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())?;
                     return Ok(StaticStat {
@@ -3421,7 +3485,7 @@ pub mod capsicum {
                 is_file,
                 is_dir,
             })
-        }))
+        })
     }
 
     // ------------------------------------------------------------------
@@ -3926,8 +3990,8 @@ pub mod capsicum {
     }
 
     /// B-431・B-621: リロードで足した内側のルートは、外側のルートの fd の下に自分のハンドルとして開き
-    /// （`open_dir_below_startup_root` と同じ `cache::resolve::resolve_dir_beneath`）、その下はそのハンドルへ封じ込めて開く
-    /// （登録表の OnceLock は触らない）。
+    /// （`open_dir_below_startup_root` が `openat` で断られたときに使う `cache::resolve::resolve_dir_beneath`）、その下は
+    /// そのハンドルへ封じ込めて開く（登録表の OnceLock は触らない）。
     #[cfg(test)]
     mod inner_root_tests {
         use super::*;
@@ -4002,6 +4066,114 @@ pub mod capsicum {
             assert!(open_dir_beneath("gone").is_err());
             // 外側の外へは開けない
             assert!(open_dir_beneath("..").is_err());
+        }
+    }
+
+    /// B-621 の 5 回目（S5-2）: リロードで足したルートのディレクトリは 1 回の `openat` で開き、実体のパスを知るためだけに
+    /// fd の経路でたどる。たどれない（検索だけ許すディレクトリ）・違うディレクトリへ着いたときは字句のパス（登録表の
+    /// OnceLock は触らない）
+    #[cfg(test)]
+    mod open_dir_with_real_path_tests {
+        use super::*;
+        use std::os::fd::AsRawFd as _;
+
+        fn read_at(dir: &std::os::fd::OwnedFd, name: &str) -> String {
+            use std::io::Read;
+            let c = CString::new(name).unwrap();
+            // SAFETY: dir は開いているディレクトリの fd、c は NUL 終端された C 文字列
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            // SAFETY: openat が返した所有権のある有効な fd
+            let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut out = String::new();
+            f.read_to_string(&mut out).unwrap();
+            out
+        }
+
+        // 理由付き allow: 試験のフィクスチャを書く
+        #[allow(clippy::disallowed_methods)]
+        #[test]
+        fn opens_with_one_openat_and_keeps_the_lexical_path_when_the_walk_fails() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(base.join("rel/7/sub")).unwrap();
+            std::fs::write(base.join("rel/7/sub/f.txt"), "in-7").unwrap();
+            std::os::unix::fs::symlink("rel/7", base.join("cur")).unwrap();
+            std::os::unix::fs::symlink(base.join("rel/7"), base.join("abs")).unwrap();
+            let c = CString::new(base.as_os_str().as_bytes()).unwrap();
+            // SAFETY: NUL 終端された有効なパス
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            // SAFETY: open が返した所有権のある有効な fd（試験の終わりに閉じる）
+            let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let walk = crate::cache::resolve::resolve_dir_beneath;
+            let open =
+                |rel: &str| open_dir_with_real_path(root.as_raw_fd(), &base, Path::new(rel), walk);
+
+            // たどれる: 実体のパスは実際にたどった名前
+            let (dir, real) = open("cur/sub").unwrap();
+            assert_eq!(real, base.join("rel/7/sub"));
+            assert_eq!(read_at(&dir, "f.txt"), "in-7");
+            let (_, real) = open("").unwrap();
+            assert_eq!(real, base);
+            // `openat` が ENOTCAPABLE で断る形（ルートの中を指す絶対リンク）は fd の経路で開く（4 回目と同じ）
+            let (dir, real) = open("abs/sub").unwrap();
+            assert_eq!(real, base.join("rel/7/sub"));
+            assert_eq!(read_at(&dir, "f.txt"), "in-7");
+            // ルートの外へは開かない
+            assert!(open("..").is_err());
+
+            // たどれない（検索だけ許すディレクトリが途中にあると EACCES）: `openat` の fd のまま、実体のパスは字句のまま
+            let failing = |_: RawFd, _: &Path, _: &[u8]| -> io::Result<(std::fs::File, PathBuf)> {
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            };
+            let (dir, real) =
+                open_dir_with_real_path(root.as_raw_fd(), &base, Path::new("cur/sub"), failing)
+                    .unwrap();
+            assert_eq!(real, base.join("cur/sub"));
+            assert_eq!(read_at(&dir, "f.txt"), "in-7");
+            // たどった先が開いたものと違う（間で付け替えられた）: 字句のまま
+            let elsewhere = |fd: RawFd, canonical: &Path, _: &[u8]| {
+                crate::cache::resolve::resolve_dir_beneath(fd, canonical, b"rel")
+            };
+            let (_, real) =
+                open_dir_with_real_path(root.as_raw_fd(), &base, Path::new("cur/sub"), elsewhere)
+                    .unwrap();
+            assert_eq!(real, base.join("cur/sub"));
+            // `openat` が ENOTCAPABLE で断り、たどれもしない: 開けない
+            assert!(open_dir_with_real_path(
+                root.as_raw_fd(),
+                &base,
+                Path::new("abs/sub"),
+                failing
+            )
+            .is_err());
+
+            // 本物の検索だけ許すディレクトリ（0711）の下も開ける（4 回目は途中の段を O_RDONLY で開けず、root でない
+            // プロセスでは開けなかった。root には権限が効かないので、ここでは開けることだけを見る。root でない
+            // プロセスでの確かめは security-e2e の低いポートの段〈www で動く〉）
+            std::fs::create_dir_all(base.join("priv/site")).unwrap();
+            std::fs::write(base.join("priv/site/f.txt"), "in-priv").unwrap();
+            std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o711))
+                .unwrap();
+            let opened = open("priv/site");
+            std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let (dir, real) = opened.unwrap();
+            assert_eq!(real, base.join("priv/site"));
+            assert_eq!(read_at(&dir, "f.txt"), "in-priv");
         }
     }
 

@@ -394,6 +394,7 @@ Existing connections are not interrupted, and new settings apply to new connecti
 > A process in capability mode cannot open new directories, connect, or bind, so a reload that needs any of these is **rejected and the previous configuration is kept** (the log says `capability mode: ...; restart veil to apply this change`). Restart the process to apply:
 >
 > - a `File` route whose path is not under a directory that veil opened at startup for a `File` route (for a single-file route that directory is the one that holds the file, and for a bare name such as `path = "robots.txt"` the working directory);
+> - a `File` route reached through a link that leaves the directories opened at startup (its `path` or a link on the way to it; the log says `capability mode: file route path '...' leads outside the static directories opened at startup: ...; restart veil to apply this change`). A single-file route whose file is a link out of the directory that holds it is refused at startup too, so point that link back inside the directory instead;
 > - an upstream that is not in the connect broker's allowlist fixed at startup (a new `Proxy` route URL or `[upstreams]` server; changing routes, weights, or health checks for the same upstreams is fine);
 > - `[[l4]]` or HTTP/3 (the same rules decide at startup whether capability mode is entered at all);
 > - any change to the `[wasm]` section (modules cannot be re-read after `cap_enter`; see [Proxy-Wasm](wasm.md));
