@@ -383,6 +383,7 @@ SIGHUPを受信すると、サーバーは設定ファイルを再読み込み�
 > capability mode のプロセスは新しいディレクトリを開くことも、接続・bind することもできません。これらが必要になるリロードは **拒否して以前の設定を維持します**（ログに `capability mode: ...; restart veil to apply this change`）。次の変更は再起動で反映してください。
 >
 > - 起動時に `File` ルートのために開いたディレクトリの配下にないパスを指す `File` ルート（1 つのファイルのルートのために開くのはファイルを置いたディレクトリ、`path = "robots.txt"` のような裸の名前なら作業ディレクトリ）
+> - 起動時に開いたディレクトリの外へ出るリンクを通る `File` ルート（`path` そのもの、または途中のリンク。ログに `capability mode: file route path '...' leads outside the static directories opened at startup: ...; restart veil to apply this change`）。1 つのファイルのルートで、ファイルがそのディレクトリの外へ出るリンクなら起動でも断られるので、リンクをディレクトリの中へ戻してください
 > - 起動時に確定した接続ブローカーの許可リストに無い上流（新しい `Proxy` ルートの URL や `[upstreams]` のサーバ。同じ上流のままルート・重み・ヘルスチェックを変えるのは問題ありません）
 > - `[[l4]]`・HTTP/3（起動時に capability mode へ入るかどうかも同じ規則で決まります）
 > - `[wasm]` の変更（`cap_enter` の後はモジュールを読み直せません。[Proxy-Wasm](wasm.md)）

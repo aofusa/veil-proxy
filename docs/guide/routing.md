@@ -412,12 +412,17 @@ same open as a reload) before it rebuilds the cached entries.
   contain the new route, the deepest one is used; the working directory registered for a bare name is used only when
   no other contains it. A link on the way to the new route (`current -> releases/7`) is followed only while it stays
   inside that startup directory, and the route's real path is the real path of the directory it reached
-  (`.../releases/7`), so absolute links below it are written with that path as elsewhere. Inside capability mode veil
-  follows links below the directory as everywhere else (see "Links below a route's directory" above), so a reload
-  checks a single-file route's link as a start does: a link that stays inside the directory, absolute or relative, is
-  accepted and served, and a link that leaves it makes the reload fail with the same message as at startup (the
-  running configuration is kept). Without capability mode, FreeBSD follows a switch like the other systems, and a
-  reload checks and reads files (`mode = "memory"` files, precompressed siblings) as a start does.
+  (`.../releases/7`), so absolute links below it are written with that path as elsewhere (when a directory on the way
+  can be searched but not read by the process, such as mode `0711`, veil cannot learn the real path and uses the path
+  written in `path` instead). Inside capability mode veil follows links below the directory as everywhere else (see
+  "Links below a route's directory" above), so a single-file route whose link stays inside the directory, absolute or
+  relative, is accepted by a reload and served. A route whose `path`, or a link on the way to it, leads outside the
+  startup directories cannot be checked in capability mode, so the reload fails with
+  `capability mode: ...; restart veil to apply this change` and the running configuration is kept
+  ([Running](running.md); a single-file route whose file is a link out of its directory is refused at startup too). Without capability mode, FreeBSD follows a switch
+  like the other systems, and a reload checks and reads files (`mode = "memory"` files, precompressed siblings) by path
+  as a start does: after `current` is switched, a route for a file that exists only in the new release is accepted,
+  and `mode = "memory"` files are read from the new release.
 - Windows keeps the path the directory resolved to and checks each file against it before opening it by name, so a
   directory on the way that is replaced between the check and the open is not caught.
 

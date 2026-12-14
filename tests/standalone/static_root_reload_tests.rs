@@ -2655,3 +2655,120 @@ path = "{www}"
     reload(&veil, &case);
     check("after a reload that added a directory route", true);
 }
+
+/// B-621 の 5 回目（S5-1）: capability mode の外のリロードは、ファイルを起動と同じくパスで確かめ・読む。`current` を
+/// 付け替えた後に、付け替えた先にだけあるファイルの 1 つのファイルのルートを足すリロードは通り、`current` の下の
+/// `mode = "memory"` のファイルとその事前圧縮の兄弟は新しいリリースの中身になる。起動時のリリースを消した後のリロードも通る。
+///
+/// 4 回目の木の FreeBSD（capability mode の外）は、起動時に開いたディレクトリの表（`current` の fd = 起動時のリリース）から
+/// 答えたので、足したルートを `fstatat(古い fd, "humans.txt")` = `ENOENT` で断り続け（再起動まで）、メモリのファイルを
+/// 古いリリースから読み直した（B-547 と同じ古い表の問題）。ほかの OS は前から通る（その表が無い）ので、この試験は FreeBSD の
+/// ための固定（どの unix でも回す。FreeBSD は VM の自己完結型 E2E が回す）
+#[test]
+fn b621_a_reload_after_switching_current_reads_the_new_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let site = dir.join("site");
+    for n in [5, 6] {
+        let d = site.join("releases").join(n.to_string());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("robots.txt"), format!("robots-{n}")).unwrap();
+        std::fs::write(d.join("maint.html"), format!("maint-{n}")).unwrap();
+        // 兄弟は元のファイルより後に書く（古い兄弟は使わない）
+        std::fs::write(d.join("maint.html.br"), format!("maint-{n}-br")).unwrap();
+    }
+    std::fs::write(site.join("releases/6/humans.txt"), "humans-6").unwrap();
+    point_current(&site, Path::new("releases/5"));
+    let current = site.join("current");
+    let (cert, key) = write_self_signed(&dir);
+    let ports = Ports::alloc();
+    let config = |humans: bool| {
+        let humans_route = if humans {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/humans.txt\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
+                tp(&current.join("humans.txt"))
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/robots.txt"
+[route.action]
+type = "File"
+path = "{robots}"
+
+[[route]]
+[route.conditions]
+path = "/maint.html"
+[route.action]
+type = "File"
+path = "{maint}"
+mode = "memory"
+precompressed = ["br"]
+
+{humans_route}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 404
+body = "no-route"
+"#,
+            listeners = listeners_info(ports, &cert, &key),
+            robots = tp(&current.join("robots.txt")),
+            maint = tp(&current.join("maint.html")),
+        )
+    };
+    let veil = spawn_config(&dir, ports, &config(false));
+    let case = Case {
+        name: "switching current",
+        sections: String::new(),
+        memory: false,
+        added_by_reload: false,
+    };
+    let check = |what: &str, n: u32, humans: bool| {
+        let expect = |p: Proto,
+                      path: &str,
+                      headers: &[(&str, &str)],
+                      body: &str,
+                      encoding: Option<&str>| {
+            let r = fetch(p, ports, "GET", path, headers, b"");
+            assert!(
+                r.status == 200 && r.text() == body && r.header("content-encoding") == encoding,
+                "{what}: {p:?} {path} {headers:?} returned {} {:?} {:?}, want 200 {body:?} (encoding {encoding:?})\n{}",
+                r.status,
+                r.headers,
+                r.text(),
+                veil.log()
+            );
+        };
+        for p in all_protos() {
+            expect(p, "/robots.txt", &[], &format!("robots-{n}"), None);
+            expect(p, "/maint.html", &[], &format!("maint-{n}"), None);
+            expect(
+                p,
+                "/maint.html",
+                &[("accept-encoding", "br")],
+                &format!("maint-{n}-br"),
+                Some("br"),
+            );
+            if humans {
+                expect(p, "/humans.txt", &[], "humans-6", None);
+            }
+        }
+    };
+    check("at startup", 5, false);
+    // 先にだけあるファイルのルートを足し、`current` を付け替えてリロードする
+    point_current(&site, Path::new("releases/6"));
+    std::fs::write(dir.join("config.toml"), config(true)).unwrap();
+    reload(&veil, &case);
+    check("after switching current and adding a route", 6, true);
+    // 起動時のリリースを消しても、変えていない設定のリロードは通る
+    std::fs::remove_dir_all(site.join("releases/5")).unwrap();
+    reload(&veil, &case);
+    check("after removing the startup release", 6, true);
+}

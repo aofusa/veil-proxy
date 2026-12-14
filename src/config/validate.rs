@@ -88,9 +88,9 @@ pub(super) mod proxy_url_invalid_reason_tests {
 /// F-178: FreeBSD の capability mode 中（リロード時）は絶対パスの stat ができないため、
 /// 登録済み静的ルートの dirfd 相対で確かめる（登録外のルートはリロード前に拒否済み）。
 ///
-/// 登録したディレクトリの外へ出るリンクは、ここでは「ある」とする（先は確かめられない）。ルートを組み立てるときに、起動と
-/// 同じ誤り（1 つのファイルのルートなら、名前がディレクトリの外へ出るリンクだというメッセージ）で断る（B-621 の 4 回目:
-/// 以前は「無い」として、起動と違うメッセージで断った）
+/// 登録したディレクトリの外へ出るリンクは、ここでは「ある」とする（先は確かめられない）。そのルートは、この検証より前に
+/// `check_capability_mode_reload` が capability mode の断りで断る（B-621 の 4・5 回目: 3 回目は「無い」として
+/// `File/directory not found` で断った）
 pub(super) fn file_route_path_exists(path: &Path) -> bool {
     #[cfg(target_os = "freebsd")]
     if crate::security::capsicum::is_capability_mode() {
