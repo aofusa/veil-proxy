@@ -5,6 +5,7 @@
 # 使い方（VM 内）: sh bsd-security-e2e-guest.sh <freebsd|openbsd|netbsd> <veil バイナリ> [single-file]
 # ホストからは tools/qemu/bsd-security-e2e.sh <os> <arch>（= bsd-vm.sh <os> <arch> security-e2e）。
 # 3 番目の引数 single-file（ホストからは環境変数 SEC_E2E_ONLY=single-file）で、1 つのファイルのルートの確認だけを回す。
+# current-switch で、capability mode に入らない FreeBSD のリロードの確認（cur_switch_case）だけを回す。
 #
 # OS ごとのサンドボックス:
 #   freebsd: capsicum の capability mode（F-123。dirfd + openat の静的配信）
@@ -33,16 +34,21 @@
 #     付け替えるとそちらを配る・ディレクトリの外へ付け替えると 404 で、中へ戻すと戻る・ディレクトリの中を指す絶対リンク
 #     （ディレクトリの実体のパスで始まるもの）も配り、そのままの SIGHUP も通る・裸の名前（作業ディレクトリの下の
 #     bare.txt）の 1 つのファイルのルートを含むリロードも通る（B-621 の 3 回目）
-#   - openbsd・freebsd: 1 つのファイルのルートの名前がディレクトリの外を指したままの SIGHUP は、起動と同じメッセージで
-#     断られる（capability mode の中でも。B-621 の 4 回目）
+#   - openbsd・freebsd: 1 つのファイルのルートの名前がディレクトリの外を指したままの SIGHUP は断られる（unveil は起動と
+#     同じメッセージ。capability mode は「起動時に開いたディレクトリの外へ出る。再起動で反映」の断り。B-621 の 4・5 回目）
+#   - freebsd（capability mode に入らない。enable_capsicum だけ）: 起動の後に current を付け替え、付け替えた先にだけある
+#     ファイルのルートを足すリロードが通り、current の下のメモリのファイルと事前圧縮の兄弟は新しいリリースになる。起動時
+#     のリリースを消した後のリロードも通る（B-621 の 5 回目）
+#   - freebsd（www へ降格した capability mode）: 読めず検索だけ許すディレクトリ（0711）の下のルートを足すリロードが通り、
+#     そのルートを配る（B-621 の 5 回目）
 #   - freebsd（capability mode）: リロードで足したルートの path の途中のリンク（www/cur -> rel/7）の先の中を指す絶対リンク
 #     （実体のパスで書いたもの）も配る（B-621 の 4 回目）。SIGHUP の成否はログの成功・失敗の行の数で見る（hup_check）
 set -u
 OS="${1:?os}"; BIN="${2:?veil binary}"
 ONLY="${3:-}"
 case "$ONLY" in
-  ""|single-file) ;;
-  *) echo "unknown case filter: $ONLY (only single-file)"; exit 2 ;;
+  ""|single-file|current-switch) ;;
+  *) echo "unknown case filter: $ONLY (single-file or current-switch)"; exit 2 ;;
 esac
 PORT="${VEIL_PORT:-9443}"
 WORK="${WORK:-/var/tmp/veil-sec-e2e}"
@@ -248,13 +254,18 @@ $(sf_route /bare.txt bare.txt)"
   # (iv) ディレクトリの外へ付け替えると 404、中へ戻すと戻る
   sf_point ../www/sf-out.txt
   if sf_wait /robots.txt 404 -; then echo "SINGLE-FILE outside=404"; else echo "FAIL: single-file route did not answer 404 for a link leaving its directory"; ok=0; fi
-  # 外を指したままの SIGHUP は断られ、起動と同じ 1 つのファイルのルートのメッセージを出す（capability mode の中でも。
-  # B-621 の 4 回目）。動いている設定のまま 404
-  sf_lv=$(grep -c 'outside the directory that holds it' "$WORK/veil-sf.log")
-  if hup_refused "$SFPID" "$WORK/veil-sf.log" && [ "$(grep -c 'outside the directory that holds it' "$WORK/veil-sf.log")" -gt "$sf_lv" ] && sf_wait /robots.txt 404 -; then
+  # 外を指したままの SIGHUP は断られ、動いている設定のまま 404。unveil（OpenBSD）は起動と同じ 1 つのファイルのルートの
+  # メッセージ。capability mode（FreeBSD）は外を開けず先の種類も分からないので、capability mode の断り（起動時に開いた
+  # ディレクトリの外へ出る。再起動で反映）を検証で出す（B-621 の 4・5 回目）
+  case "$OS" in
+    freebsd) sf_msg='leads outside the static directories opened at startup' ;;
+    *) sf_msg='outside the directory that holds it' ;;
+  esac
+  sf_lv=$(grep -c "$sf_msg" "$WORK/veil-sf.log")
+  if hup_refused "$SFPID" "$WORK/veil-sf.log" && [ "$(grep -c "$sf_msg" "$WORK/veil-sf.log")" -gt "$sf_lv" ] && sf_wait /robots.txt 404 -; then
     echo "SINGLE-FILE outside-reload=refused"
   else
-    echo "FAIL: single-file route: the reload with a link leaving its directory was not refused with the single-file message"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
+    echo "FAIL: single-file route: the reload with a link leaving its directory was not refused with the expected message ($sf_msg)"; grep 'Failed to reload configuration' "$WORK/veil-sf.log" | tail -2; ok=0
   fi
   sf_point v3.txt
   if sf_wait /robots.txt 200 sf-v3; then echo "SINGLE-FILE back=ok"; else echo "FAIL: single-file route did not recover after the link pointed inside again"; ok=0; fi
@@ -272,6 +283,89 @@ $(sf_route /bare.txt bare.txt)"
   rm -f "$DATA/www/sf-out.txt" "$WORK/bare.txt"
   write_cfg ""
 }
+
+# B-621 の 5 回目: capability mode に入らない FreeBSD（enable_capsicum だけ）のリロードは、起動と同じくパスでファイルを
+# 確かめ・読む。起動の後に current を付け替え、付け替えた先にだけあるファイルの 1 つのファイルのルートを足すリロードは
+# 通り、current の下の mode = "memory" のファイルとその事前圧縮の兄弟は新しいリリースの中身になる。起動時のリリースを
+# 消した後の（設定を変えない）リロードも通る（4 回目までは起動時に開いたディレクトリの表から答え、足したルートを
+# ENOENT で断り続け、メモリのファイルを前のリリースから読み直した）。標準の試験
+# b621_a_reload_after_switching_current_reads_the_new_release と同じ手順
+cur_switch_case() {
+  CS="$DATA/cs"; rm -rf "$CS"
+  for n in 5 6; do
+    mkdir -p "$CS/rel/$n"
+    echo "robots-$n" > "$CS/rel/$n/robots.txt"
+    echo "maint-$n" > "$CS/rel/$n/maint.html"
+    # 兄弟は元のファイルより後に書く（古い兄弟は使わない）
+    echo "maint-$n-br" > "$CS/rel/$n/maint.html.br"
+  done
+  echo "humans-6" > "$CS/rel/6/humans.txt"
+  ln -sfn rel/5 "$CS/current"
+  cs_routes() { # cs_routes <0|1: /humans.txt のルートを足すか>
+    printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "/robots.txt"\n[route.action]\ntype = "File"\npath = "%s"\n' "$CS/current/robots.txt"
+    printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "/maint.html"\n[route.action]\ntype = "File"\npath = "%s"\nmode = "memory"\nprecompressed = ["br"]\n' "$CS/current/maint.html"
+    if [ "$1" = "1" ]; then
+      printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "/humans.txt"\n[route.action]\ntype = "File"\npath = "%s"\n' "$CS/current/humans.txt"
+    fi
+  }
+  cs_expect() { # cs_expect <段> <要求のパス> <本文> [br]: 200・本文・Content-Encoding（br を頼んだときだけ br）を見る
+    if [ "${4:-}" = "br" ]; then
+      c=$(curl -sk -D r_cs.hdr -o r_cs.txt -w '%{http_code}' -H 'Accept-Encoding: br' "https://localhost:$PORT$2" 2>/dev/null)
+    else
+      c=$(curl -sk -D r_cs.hdr -o r_cs.txt -w '%{http_code}' "https://localhost:$PORT$2" 2>/dev/null)
+    fi
+    b=$(cat r_cs.txt 2>/dev/null)
+    enc=$(tr -d '\r' < r_cs.hdr 2>/dev/null | awk -F': *' 'tolower($1) == "content-encoding" { print $2 }')
+    if [ "$c" = "200" ] && [ "$b" = "$3" ] && [ "$enc" = "${4:-}" ]; then return 0; fi
+    echo "FAIL: current switch ($1): $2${4:+ ($4)} returned http=$c body=[$b] encoding=[$enc], want 200 [$3]"; ok=0; return 1
+  }
+  cs_check() { # cs_check <段> <リリース> <0|1: /humans.txt も見るか>
+    cs_ok=1
+    cs_expect "$1" /robots.txt "robots-$2" || cs_ok=0
+    cs_expect "$1" /maint.html "maint-$2" || cs_ok=0
+    cs_expect "$1" /maint.html "maint-$2-br" br || cs_ok=0
+    if [ "$3" = "1" ]; then cs_expect "$1" /humans.txt humans-6 || cs_ok=0; fi
+    [ "$cs_ok" = "1" ] && echo "CURRENT-SWITCH $1=ok"
+  }
+  cs_sec="$SEC"; SEC="enable_capsicum = true"
+  write_cfg "$(cs_routes 0)"
+  cd "$WORK"
+  env RUST_BACKTRACE=1 "$BIN" --config "$WORK/veil.toml" > "$WORK/veil-cs.log" 2>&1 &
+  CSPID=$!
+  for i in $(seq 1 60); do curl -sk -o /dev/null "https://localhost:$PORT/" && break; sleep 1; done
+  grep -q 'entered capability mode' "$WORK/veil-cs.log" && { echo "FAIL: current switch: entered capability mode (the case is for a process outside it)"; ok=0; }
+  cs_check startup 5 0
+  # current を付け替え、付け替えた先にだけあるファイルのルートを足してリロードする
+  ln -sfn rel/6 "$CS/current"
+  write_cfg "$(cs_routes 1)"
+  if hup_check "$CSPID" "$WORK/veil-cs.log"; then
+    cs_check switched 6 1
+  else
+    echo "FAIL: current switch: the reload after switching current and adding a route was not accepted"; grep 'Failed to reload configuration' "$WORK/veil-cs.log" | tail -2; ok=0
+  fi
+  # 起動時のリリースを消しても、設定を変えないリロードは通る
+  rm -rf "$CS/rel/5"
+  if hup_check "$CSPID" "$WORK/veil-cs.log"; then
+    cs_check startup-release-removed 6 1
+  else
+    echo "FAIL: current switch: the reload after removing the startup release was not accepted"; grep 'Failed to reload configuration' "$WORK/veil-cs.log" | tail -2; ok=0
+  fi
+  kill "$CSPID" 2>/dev/null; sleep 1
+  grep -q 'panicked at' "$WORK/veil-cs.log" && { echo "FAIL: panic (current switch)"; grep -A5 'panicked at' "$WORK/veil-cs.log"; ok=0; }
+  SEC="$cs_sec"
+  rm -rf "$CS"
+  write_cfg ""
+}
+
+if [ "$ONLY" = "current-switch" ]; then
+  ok=1
+  case "$OS" in
+    freebsd) cur_switch_case ;;
+    *) echo "current-switch: not run on $OS (the case is for FreeBSD outside capability mode)" ;;
+  esac
+  if [ "$ok" = "1" ]; then echo "SECURITY_E2E=PASS (current-switch)"; exit 0; fi
+  echo "SECURITY_E2E=FAIL (current-switch)"; tail -20 "$WORK/veil-cs.log" 2>/dev/null; exit 1
+fi
 
 if [ "$ONLY" = "single-file" ]; then
   ok=1
@@ -421,6 +515,8 @@ kill "$PID" 2>/dev/null; sleep 1
 
 # B-621: 1 つのファイルのルート（上の single_file_case）
 case "$OS" in openbsd|freebsd) single_file_case ;; esac
+# B-621 の 5 回目: capability mode に入らない FreeBSD のリロード（上の cur_switch_case）
+case "$OS" in freebsd) cur_switch_case ;; esac
 
 # F-182: capability mode 下でも接続ブローカー経由で上流へプロキシできる。
 if [ "$OS" = "freebsd" ]; then
@@ -669,6 +765,22 @@ lowuser=$(ps -o user= -p "$LOWPID" 2>/dev/null | tr -d ' ')
 echo "LOW-PORT http=$lowc user=[$lowuser]"
 [ "$lowc" = "200" ] || { echo "FAIL: port 443 with a privilege drop did not serve"; tail -8 "$WORK/veil-low.log"; ok=0; }
 [ "$lowuser" = "$LOW_USER" ] || { echo "FAIL: not running as $LOW_USER after the privilege drop ($lowuser)"; ok=0; }
+# B-621 の 5 回目: 降格した利用者（www）の capability mode の中で、読めず検索だけ許すディレクトリ（0711）の下の 1 つの
+# ファイルのルートを足すリロードは通り、そのルートを配る（足したルートのディレクトリは 1 回の openat で開く。4 回目は
+# 1 段ずつたどって開き、途中の段を読み取りで開けなかった）
+if [ "$OS" = "freebsd" ] && [ "$lowc" = "200" ]; then
+  P7="$DATA/www/p711"; rm -rf "$P7"; mkdir -p "$P7/site"; echo "sec-711" > "$P7/site/f711.txt"
+  chmod 711 "$P7"; chmod 755 "$P7/site"; chmod 644 "$P7/site/f711.txt"
+  write_cfg "$(printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "/f711.txt"\n[route.action]\ntype = "File"\npath = "%s"\n' "$P7/site/f711.txt")"
+  if hup_check "$LOWPID" "$WORK/veil-low.log"; then
+    c7=$(curl -sk -o r_711.txt -w '%{http_code}' "https://localhost:443/f711.txt" || echo 000)
+    echo "LOW-PORT search-only-dir http=$c7 body=[$(cat r_711.txt 2>/dev/null)]"
+    [ "$c7" = "200" ] && grep -q sec-711 r_711.txt || { echo "FAIL: a route added below a search-only directory was not served by the unprivileged process"; tail -5 "$WORK/veil-low.log"; ok=0; }
+  else
+    echo "FAIL: the reload adding a route below a search-only directory was not accepted (unprivileged, capability mode)"; grep 'Failed to reload configuration' "$WORK/veil-low.log" | tail -2; ok=0
+  fi
+  rm -rf "$P7"
+fi
 kill "$LOWPID" 2>/dev/null; sleep 1
 grep -q 'panicked at' "$WORK/veil-low.log" && { echo "FAIL: panic (low port)"; ok=0; }
 SEC="$SEC_SAVED"; PORT="$PORT_SAVED"

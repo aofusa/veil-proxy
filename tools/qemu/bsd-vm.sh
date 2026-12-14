@@ -74,7 +74,8 @@
 #   sendkeys   QMP send-key でキー入力（例: sendkeys --type 'fsck -y'）
 #   rescue     シングルユーザーで止まった VM をシリアルから fsck -y → reboot で戻す
 #   security-e2e  OS 固有のサンドボックス下での E2E（build 済みのバイナリを使う。SEC_E2E_ONLY=single-file で
-#                 1 つのファイルのルートの確認だけ）
+#                 1 つのファイルのルートの確認だけ、SEC_E2E_ONLY=current-switch で capability mode に入らない FreeBSD の
+#                 リロードの確認だけ）
 #   ssh/scp/console/status/down
 #
 # 環境変数:
@@ -1587,6 +1588,7 @@ cmd_fetch() {
 # F-176: OS 固有のサンドボックス下での E2E（FreeBSD capsicum / OpenBSD pledge+unveil /
 # NetBSD chroot+特権降格）。`build` 済みの release バイナリを使う。
 # SEC_E2E_ONLY=single-file で 1 つのファイルのルートの確認だけを回す（B-621。openbsd・freebsd）。
+# SEC_E2E_ONLY=current-switch で capability mode に入らない FreeBSD のリロードの確認だけを回す（B-621 の 5 回目）。
 cmd_security_e2e() {
     # B-346: 同期した今のソースで release をビルドしてから走らせる（ビルド済みなら cargo はすぐ終わる）。以前は
     # 既にある release のバイナリをそのまま使い、古いコミットのバイナリでも PASS になった。
@@ -1597,8 +1599,8 @@ cmd_security_e2e() {
     log "VM 内で OS 固有のサンドボックス E2E を実行（${OS_NAME}）"
     local only="${SEC_E2E_ONLY:-}"
     case "${only}" in
-        ""|single-file) ;;
-        *) die "SEC_E2E_ONLY は single-file だけ: ${only}" ;;
+        ""|single-file|current-switch) ;;
+        *) die "SEC_E2E_ONLY は single-file か current-switch だけ: ${only}" ;;
     esac
     cmd_ssh "sh /tmp/bsd-security-e2e-guest.sh ${OS_NAME} ${bin} ${only}"
 }

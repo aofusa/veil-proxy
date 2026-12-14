@@ -1062,6 +1062,7 @@
 | B-677 | P4 | 未着手（2026-12-14。B-609 の調べで分けた。計測の道具だけ） | [bugs/B-677-proxy-ab-stretched-runs-mixed-into-medians.md](bugs/B-677-proxy-ab-stretched-runs-mixed-into-medians.md) | `tools/perf/proxy_ab.py` が、負荷が指定の秒数を越えて延びた回（接続が止まった回）を中央値・比・勝ち数に混ぜ、その回の負荷ツールの出力も捨てる。回の長さを単調時計で測って印を付け、集計から外して数を出し、出力を残す |
 | B-678 | P4 | 修正済み（2026-12-14。FreeBSD の自己完結型 E2E の並列の実行で 1 回落ちた。試験の側） | [bugs/B-678-b619-h3-close-test-wait-shorter-than-draining.md](bugs/B-678-b619-h3-close-test-wait-shorter-than-draining.md) | `b619_h3_connection_close_after_head_is_logged_once` が、クライアントが閉じた HTTP/3 接続のアクセスログの行を 5 秒しか待たない。行は veil が接続を片付けたとき（CONNECTION_CLOSE を受けたら draining の 3×PTO の後、取りこぼしたらアイドルの期限の後）に出るので、混んだ機械では待ちを越える |
 | B-681 | P3 | 修正済み（2026-12-14、fix/v0120-static-root-rework。B-621 の FreeBSD の検証で `cargo test --lib` が 1 時間止まって見つけた。試験の側だけ） | [bugs/B-681-forked-test-child-deadlocks-on-a-lock-held-by-another-test.md](bugs/B-681-forked-test-child-deadlocks-on-a-lock-held-by-another-test.md) | FreeBSD の単体試験 `log_file_dir_opens_the_next_day_file_in_capability_mode` の fork した子が、ほかの試験のスレッドが持っていた `LOG_FILE_DIRS` の錠で永久に止まり、親の上限の無い `waitpid` で試験全体が止まった。fork の間その錠を持ち、fork する 5 か所の待ちを上限つき（期限で SIGKILL して失敗）にした |
+| B-682 | P3 | 未着手（2026-12-14。B-621 の 5 回目の見直し〈S5-4〉で見つけた。コードの読みで確かめた） | [bugs/B-682-rejected-reload-applies-server-via-alt-svc-globals.md](bugs/B-682-rejected-reload-applies-server-via-alt-svc-globals.md) | 断られたリロードの `Server`・`Via`・`Alt-Svc` の値が残る。`load_config_without_tls` が 3 つのプロセス全体の値を、失敗し得る `resolve_routes`・`reload_wasm_engine` より前に書き換える（B-185 と同じ形）。失敗し得る段の後へ動かす |
 
 ---
 

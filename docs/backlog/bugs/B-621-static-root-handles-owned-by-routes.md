@@ -832,6 +832,98 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
   （`container-security-nightly.yml` の `unit-macos`・`unit-windows`）。自己完結型 E2E は GitHub のどのジョブも回さない
   （nightly の `privileged-e2e` は root の試験だけ）ので、Linux は aofish の上の結果だけ、ほかの OS はゲストだけ。
 
+## 5 回目（2026-12-14。4 回目の木の見直しの指摘）
+
+### S5-1: capability mode の外のリロードが、起動時の表から答え続けた（止める指摘）
+
+- 事象: 4 回目は、capability mode の外でも起動時の静的配信のディレクトリの表（`init_static_dirfds`。capability mode を使わない
+  FreeBSD のプロセスでも作る）を引き、`O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったものだけを `retry_outside_capmode` でパスへ
+  任せた。`with_resolved_root` には capability mode の確かめが無い。表の fd は起動のときに開いたディレクトリなので、起動の後に
+  リンクを付け替えると前のディレクトリから答える。起動時に `current -> releases/5`、後で `ln -sfn releases/6 current` として
+  `releases/6` にだけある `humans.txt` のルートを足して SIGHUP すると、`fstatat(前の fd, "humans.txt")` が `ENOENT` で、
+  リロードは再起動まで断られ続ける。`current` の下の `mode = "memory"` のファイルとその事前圧縮の兄弟は、前のリリースから
+  読み直す（B-547 と同じ古い表の問題）。起動時のリリースを消すと、変えていない設定のリロードも断られる。
+- 修正: 表は capability mode の中でだけ引く。`with_resolved_root` が capability mode の外では `None` を返し、設定の読み込みの
+  確かめと読み込みは、起動と同じくパスで行う。`retry_outside_capmode` と、閉包の中の capability mode の確かめは消した
+  （capability mode の中だけを通るので、`ENOTCAPABLE` はいつも fd からリンクを解決する経路へ回す）。FreeBSD の
+  `mode = "memory"` の読み込みの誤りにも、ほかの OS と同じくパスを付けた（`access_err`）。
+- 試験: 自己完結型 E2E `b621_a_reload_after_switching_current_reads_the_new_release`（どの unix でも回す。ほかの OS は前から
+  通るので FreeBSD のための固定）: `current` を付け替え、付け替えた先にだけあるファイルの 1 つのファイルのルートを足して
+  SIGHUP → 通る、`current` の下の `mode = "memory"` のファイルと事前圧縮の兄弟（`br`）は新しい中身、起動時のリリースを消して
+  SIGHUP → 通る。security-e2e の台本に、capability mode に入らない FreeBSD（`enable_capsicum = true` だけ）で同じ手順を回す
+  `cur_switch_case` を足した（台本には capability mode の外のリロードの段が無かったので、新しい段。`SEC_E2E_ONLY=current-switch`
+  でこれだけ回せる）。
+
+### S5-2: 足したルートのディレクトリを 1 段ずつたどって開いた
+
+- 事象: 4 回目の `open_dir_below_startup_root` は、実体のパスを知るために fd の経路（`resolve_dir_beneath`）で開いた。FreeBSD
+  では途中の段を `O_RDONLY` で開くので、途中に読めず検索だけ許すディレクトリ（`0711`）があると、root でないプロセス（降格した
+  `www` など）では `EACCES` で開けない。3 回目までの 1 回の `openat(O_RESOLVE_BENEATH | O_DIRECTORY)` は検索の権利だけで
+  通れたので、4 回目で退行した（リロードは通るが、そのルートは警告して再起動まで 404）。
+- 修正: 開くのは 1 回の `openat` のまま（`open_dir_with_real_path`）。fd の経路は実体のパスを知るためだけにたどり、着いた
+  ディレクトリが開いたものと同じ（`st_dev`・`st_ino`）ときだけ、実際にたどった名前をつなぐ。たどれない・違う所に着いた
+  ときは、`openat` の fd のまま、実体のパスは設定に書いた残りを字句のままつなぐ（3 回目と同じ。このルートの中を指す絶対
+  リンクは字句の前置きで判断するので、途中にリンクがあれば実体のパスで書いた絶対リンクは断られる。コメントに書いた）。
+  `openat` が `ENOTCAPABLE` で断ったとき（途中にルートの中を指す絶対リンク・上へ出て戻る `..`）だけ、fd の経路で開いた
+  ものを使う（4 回目と同じ）。
+- 試験: FreeBSD の単体試験 `open_dir_with_real_path_tests`（たどる関数を差し替えて、たどれない・違う所に着いたときの字句の
+  パス、`ENOTCAPABLE` のときの fd の経路、本物の `0711` のディレクトリ）。security-e2e の台本の低いポートの段（`www` へ
+  降格した capability mode）に、`0711` のディレクトリの下の 1 つのファイルのルートを足して SIGHUP し、配ることを見る段を
+  足した（台本で root でない利用者が動くのはこの段だけ）。
+
+### S5-3: 外へ出るルートの断りのメッセージ
+
+- 事象: 4 回目の `capability_mode_leaves_error` は、`mode = "memory"` でない全部のルートに、1 つのファイルのルートの検査の誤り
+  （`outside the directory that holds it`・「`path` をリンクの先にせよ」）を返した。capability mode の中では先の種類が
+  分からないので、最後の段が外へのリンクのディレクトリのルートにもこれを出し、従っても断られた。
+- 修正: いつも capability mode の理由にする（`capability_mode_leaves_reason`: `file route path '…' leads outside the static
+  directories opened at startup: …`）。`mode = "memory"` でなければ、「1 つのファイルのルートで、ファイルがそのディレクトリの
+  外へ出るリンクなら、起動でも断られる」を条件つきで添える。
+- 試験: 単体試験 `s5_capability_mode_leaves_message_tests`（理由の関数は `cfg(any(target_os = "freebsd", test))` で、どの OS
+  でも回す。断りの形は FreeBSD で見る）。security-e2e の single-file の (iv) の後の SIGHUP は、FreeBSD ではこの断りを待つ
+  （OpenBSD は前のまま起動と同じメッセージ）。
+
+### S5-4: 外へ出るルートの断りを検証へ戻す（B-682 を分けた）
+
+- 事象: 4 回目はこの断りをルートの組み立て（`build_backend` の `is_dir`）で返した。`load_config_without_tls` はその前に
+  `init_server_header`・`init_via_header`・`apply_alt_svc_from_config` を反映するので、断った設定の値が残った。
+- 修正: `check_capability_mode_reload`（グローバルな値を書き換える前の検証）が、`File` のルートの `path` を `stat_static` で
+  確かめ、外へ出るものを `capability mode: <理由>; restart veil to apply this change` で断る（`capability_mode_refusal`。
+  既存の断りと同じ形）。`build_backend` の腕は同じ断りを返す守りとして残した。`file_route_path_exists` のコメントも直した。
+- ルートの組み立てで断るものがどれもこの 3 つの値を残す一般の問題は、これより古いので B-682 に分けた（直していない）。
+
+### S5-5: 利用者の文書
+
+- `docs/guide/running.md`（英・日）の再起動で反映する変更の一覧に「起動時に開いたディレクトリの外へ出るリンクを通る `File`
+  ルート」を足し、ログの形（`capability mode: …; restart veil to apply this change`）を書いた。
+- `docs/guide/routing.md`（英・日）: 4 回目に書いた「capability mode でなければ、リロードは起動と同じにファイルを確かめて
+  読む」は S5-1 までは偽だった。S5-1 で本当になったので、付け替えた後に足したルート・メモリのファイルの例を添えた。
+  capability mode の中で外へ出るルートの断りの形と、実体のパスを求められないとき（`0711`）の前置きも書いた。
+  `examples/config.toml` の capsicum の注記も同じ。
+- `docs/dev/security-and-ops.md` の「起動とリロードで同じ結論にする」の規則を、最終のコード（表は capability mode の中でだけ
+  引く）に合わせて書き直し、足したルートを 1 回の `openat` で開く規則を足した。
+
+### 5 回目で確かめたこと
+
+- 直す前の形は、どれも FreeBSD のコード（`cfg(target_os = "freebsd")`）にあり、Linux では再現できない（aofish の Linux には
+  起動時の表が無く、新しい自己完結型 E2E は直す前の木でも通る。FreeBSD のための固定）。S5-1 は見直しの手順（`current` の
+  付け替え＋足したルート＋SIGHUP）、S5-2 は `www` へ降格したプロセスの `0711` のディレクトリ、S5-3 はディレクトリのルート
+  の最後の段の外へのリンクで、FreeBSD のゲストで確かめる。
+- 最終の木（aofish の WSL2。錠は手順ごと。20 回は 1 回の錠の中で回した）: `cargo fmt --check`（ずれは FreeBSD の試験の
+  整形と折り返し 2 か所で、直した）、clippy（`--all-targets -D warnings`。`full`・`full,epoll`・`--no-default-features`）、
+  `cargo doc`（`-D warnings`、`--no-deps --no-default-features --features full,api`）、単体（`cache::`・`static_response::`・
+  `config::`・`security::`）`full` 427・`full,epoll` 428、自己完結型 E2E（`static_root_reload_tests::`）`full` 32・`full,epoll`
+  32 が通った。新しい試験 `s5_capability_mode_leaves_message_tests` と `b621_a_reload_after_switching_current_reads_the_new_release`
+  を `full`・`full,epoll` で 20 回ずつ（20/20）。
+- security-e2e の台本の空回し（Linux。サンドボックスは効かない）: `current-switch`（FreeBSD の道。`enable_capsicum` は Linux
+  では無視）は `CURRENT-SWITCH startup=ok`・`switched=ok`・`startup-release-removed=ok` で PASS。single-file（OpenBSD の道）は
+  unveil の検査の FAIL だけ（期待どおり）で、(iv) の後の SIGHUP は断られて起動と同じメッセージ（`outside-reload=refused`）。
+  F-178 の段までの FreeBSD の道は 4 回目と同じ（「断られるはず」の段の FAIL は期待どおり、段 5 は 200）。低いポートの段
+  （root で 443 を開き `www` へ降格）の `0711` の段は、Linux では回せない（`sh -n` だけ）。
+- 要求の経路: 変えていない（`with_resolved_root`・`open_dir_below_startup_root`・`check_capability_mode_reload` は設定の
+  読み込みだけ。FreeBSD の capability mode の中のリロードは、足したルートごとに 1 回の `openat` と、実体のパスを知るための
+  1 段ずつの `openat`・`fstat` 2 回が増える）。計測はしていない。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
@@ -858,6 +950,12 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
   ビルドと試験（`link_shapes_resolve_beneath_the_root_only` 等はどの unix でも回る）とゲストの security-e2e（single-file の
   (v) と `bare.txt`）で確かめる。FreeBSD のゲスト（2026-12-14、3 回目の木）では、自己完結型 E2E の 1 件（R4-1）と単体試験の
   停止（B-681）のほかは通った。
+- B-682: 断られたリロードの `Server`・`Via`・`Alt-Svc` の値が残る（5 回目の S5-4 で分けた。ルートの組み立てで断るもの全部）。
+- 5 回目の木も Linux（aofish の WSL2）でだけ回した。FreeBSD の capability mode の外のリロードが表を引かないこと（S5-1。
+  自己完結型 E2E `b621_a_reload_after_switching_current_reads_the_new_release`・security-e2e の `current-switch`）、1 回の
+  `openat` と字句のパスへの戻り（S5-2。単体 `open_dir_with_real_path_tests`・security-e2e の低いポートの段の `0711`）、
+  capability mode の断り（S5-3・S5-4。security-e2e の single-file の (iv) の後の SIGHUP）は FreeBSD のゲストで確かめる
+  （FreeBSD のコードは aofish ではコンパイルもしていない。読んで確かめた）。
 - 4 回目の木も Linux（aofish の WSL2）でだけ回した。FreeBSD の capability mode の外のリロード（R4-1。
   `b621_a_reload_accepts_links_out_of_a_route_that_startup_accepts`・`b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error`）、
   capability mode の中のルートの選び方と実体のパス（R4-2・R4-3。`inner_root_tests`・security-e2e の F-178 の段 5）・外へ出るリンクの
@@ -867,4 +965,4 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
 
 ## 関連
 
-- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304・B-681（4 回目の FreeBSD のゲストで見つけた、試験の側の停止）
+- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304・B-681（4 回目の FreeBSD のゲストで見つけた、試験の側の停止）・B-682（5 回目の見直しで分けた）
