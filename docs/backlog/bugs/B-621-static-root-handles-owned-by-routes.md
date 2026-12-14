@@ -432,7 +432,8 @@ nightly・bindings.yml で回す）。木は 7b39bc56 に 2 回目（見直し�
   - 呼ぶ所: Linux は `openat2` が `EXDEV`・`ELOOP` で断った後（offload の中）。FreeBSD は `O_RESOLVE_BENEATH` が `ENOTCAPABLE`
     で断った後（capability mode の中でも外でも。除外を消した）。OpenBSD・NetBSD・macOS（と `openat2` の無い Linux）は 1 段ずつ
     開く経路がリンクに当たった後。capsicum の `open_static_ro`・`stat_static`（設定の読み込み・capability mode の中の
-    リロード）も `ENOTCAPABLE` の後に同じ関数を使う（`retry_outside_capmode` を消した）。
+    リロード）も `ENOTCAPABLE` の後に同じ関数を使う（`retry_outside_capmode` を消した。4 回目の R4-1 で、capability mode の
+    外では戻した）。
   - 読み込みの検査は、ディレクトリを `RootDir::open` で開いて名前を `open_file` で開く（要求と同じ関数）。外へ出る
     （`LeavesRoot`）なら設定の誤り（メッセージに、中にとどまるリンクの形と、絶対リンクが始まるべきパスを書いた）、無いなら
     `validate` に任せ、ほかの誤りは警告。capability mode の中でも確かめる。
@@ -482,6 +483,7 @@ nightly・bindings.yml で回す）。木は 7b39bc56 に 2 回目（見直し�
 | ディレクトリへのリンク（`dir_link -> sub`・`dir_link/`・`dir_link/z.txt`） | ディレクトリ・中のファイル | 同じ（fd） | 同じ | 同じ |
 | 先が `/` で終わる（`-> sub/`・`-> <ルート>/sub/`） | ディレクトリ（中のファイルも配る） | 同じ（fd） | 同じ | 同じ |
 | 先が `/` で終わるファイル（`-> <ルート>/x.txt/`）・ファイルの名前に `/` を付けた要求（`x.txt/`） | 断る（`ENOTDIR`） | 断る | 断る | 断る |
+| 先が `/.` で終わる（`-> <ルート>/sub/.`・その下・`-> <ルート>/x.txt/.`・`-> x.txt/.`。4 回目の R4-4） | ディレクトリ・中のファイル、ファイルなら断る（`ENOTDIR`） | 同じ | 同じ | 断る（3 回目の fd の経路は、絶対の先のファイルを **配った**。`Path` が最後の `.` を落とした） |
 | 解決の途中で、開いた段の下の名前を外へのリンクに替える | 外を開かない | 外を開かない | 外を開かない | 外を開かない |
 | ルートを名前ごと差し替える（`www` → `www.x`・新しい `www`） | 開いた（古い）ディレクトリのリンクを読む | 同じ | 同じ | **新しい `www` のリンクを読んで古いディレクトリの別のファイルを配った** |
 
@@ -495,7 +497,8 @@ Windows は変えていない（B-623: パスを正規化してルートの下�
   ルートは、ファイルを置いたディレクトリを読ませるようにした。`path = "/robots.txt"`（`/./robots.txt`・`/` へのリンクの下の
   名前・作業ディレクトリが `/` の裸の名前も）だと、そのディレクトリは `/`（全体）になる（`static_route_scope` が `/` を返し、
   FreeBSD は `/` の fd を起動時の静的配信の表に入れた。capability mode の中では、どの絶対パスも「登録したルートの下」になる）。
-- 修正: unveil・Seatbelt・Capsicum（`enable_capsicum` か `capsicum_capability_mode`）を使うとき、その形は設定の誤り
+- 修正: unveil・Seatbelt・Capsicum（`enable_capsicum` か `capsicum_capability_mode`。4 回目の R4-5 で `capsicum_capability_mode`
+  だけに直した）を使うとき、その形は設定の誤り
   （`config::validate::single_file_route_in_filesystem_root`。メッセージは、ファイルをディレクトリへ移すか `mode = "memory"`
   を使うよう示す）。比べる前に親を解決する（`cache::root::file_root_dir_is_filesystem_root`。解決できなければ字句で）。
   守りの二重化として、`static_route_scope` は `/` を返さず（ファイルそのものを返す）、FreeBSD の起動時の表は `/` を登録しない
@@ -675,6 +678,160 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
 - システムコールは上の表（リンクの無い名前・キャッシュに当たる経路は 2 回目と同じ。増えるのはルートの中を指す絶対リンクを
   fd から解決する offload の中だけ）。
 
+## 4 回目（2026-12-14。3 回目の木の見直しの指摘と、FreeBSD のゲストの結果）
+
+### R4-1: capability mode の外の FreeBSD で、起動する設定がリロードで断られた（止める指摘）
+
+- 事象: 3 回目で、capsicum の `open_static_ro`・`stat_static` は `O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったものを、
+  capability mode の外でも fd からリンクを解決する経路で確かめ直した（`retry_outside_capmode` を消した）。この 2 つは設定の
+  読み込み（`loaded.rs` の `is_dir`・`mode = "memory"` の読み込み、`static_response.rs` の事前圧縮の兄弟）が使い、起動時の
+  静的配信のディレクトリの表（`init_static_dirfds`）は capability mode を使わない FreeBSD のプロセスでも作るので、リロードは
+  毎回この経路を通った（起動の読み込みは表を作る前なので絶対パス）。ルートのディレクトリの外へのリンクを含む、起動する設定が
+  SIGHUP で断られた: ディレクトリのルート `/var/www` と、`/etc/veil/maintenance.html` へのリンクの `mode = "memory"` のルート
+  `/var/www/maintenance.html` の組（変えていないリロードが断られる）、最後の段が別の場所へのリンクのディレクトリのルートを
+  足すリロード。外へのリンクの事前圧縮の兄弟は黙って落ちた。
+  FreeBSD のゲスト（3 回目の木、capability mode の外）では、自己完結型 E2E
+  `b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error` が落ちた: 外へ付け替えた後のリロードは断られるが、
+  1 つのファイルのルートの検査より先に `is_dir`（`stat_static` → `ENOTCAPABLE` → fd の経路 → `LeavesRoot`）が
+  `Failed to access file '…/site/robots.txt': the path resolves outside of the static root` で断り、起動のときのメッセージ
+  （`outside the directory that holds it`）が出なかった。
+- 修正: fd の経路の結論は capability mode の中でだけ使う。外では `retry_outside_capmode`（2 回目までと同じ）が `None` を返し、
+  呼び出し側が絶対パスで読む（起動と同じ）。上の試験の形は、`is_dir` が絶対パスの `metadata` で通り、`sendfile` の腕の
+  `check_file_route_stays_in_its_directory` が起動と同じメッセージで断る（`RootDir::open` はパスで開き、名前は
+  `O_RESOLVE_BENEATH` → `ENOTCAPABLE` → fd の経路 → `LeavesRoot`）。
+- capability mode の中（ルートの外は読めないので断るのは 3 回目のまま）で運用者に見せるメッセージも起動と揃えた:
+  `config::validate::file_route_path_exists` は登録したディレクトリの外へ出るリンクを「ある」とし（以前は「無い」として
+  `File/directory not found` で断った）、ルートを組み立てる `is_dir` が `LeavesRoot` を受けたら
+  `capability_mode_leaves_error` が、`mode = "memory"` でなければ 1 つのファイルのルートの検査の誤り（起動と同じ
+  `outside the directory that holds it`）を返す。それ以外（名前はファイルのあるディレクトリの中にとどまるが、登録した
+  ディレクトリの外になるもの・`mode = "memory"`）は「capability mode のリロードは起動時に開いたディレクトリの下だけを開く。
+  再起動で配る」のメッセージ。security-e2e の single-file に「(iv) の外を指したままの SIGHUP は断られ、起動と同じ 1 つの
+  ファイルのルートのメッセージを出し、動いている設定のまま 404」を足した（OpenBSD の unveil・FreeBSD の capability mode の中）。
+- 試験: 自己完結型 E2E `b621_a_reload_accepts_links_out_of_a_route_that_startup_accepts`（どの unix でも。全プロトコル。
+  上の組の起動・変えていない SIGHUP・`/ext/*`〈最後の段が別のディレクトリへのリンク〉を足す SIGHUP の後に、メモリの
+  ファイルと外へのリンクの兄弟〈`Content-Encoding: br`〉・ディレクトリのルート・足したルートを配る）。ほかの OS は前から通る
+  （表が無い）ので、これは FreeBSD のための固定で、FreeBSD のゲストの自己完結型 E2E（capability mode の外）が回す。
+  security-e2e のゲストは capability mode の中だけを回し、そこではこの形はリロードの誤りが正しいので足していない。
+
+### R4-2: 裸の名前の `.` が、後に書いたディレクトリのルートの下を取った
+
+- 事象: `cache::root::path_below` は `.` を全部の裸の相対パスの上と見なし、`init_static_dirfds` は `components().count()`
+  の多い順に並べた（`.` も 1 と数える）。`path = "robots.txt"`（`.` を登録する）を、作業ディレクトリの外へのリンクの
+  ディレクトリのルート `path = "www"` より先に書くと、同じ数で書いた順のまま並び、capability mode の中の変えていない
+  リロードが `www` の下を `.` の下に開いてルートの外として断った。
+- 修正: `cache::root::most_specific_root`（含むもののうち名前の段〈`Normal`〉の数が最も多いもの。`.` は 0 で最後の手段。
+  同じなら先のもの）を `with_resolved_root`・`open_dir_below_startup_root`・`is_registered_static_root` で使い、表も
+  `root_specificity` の順に並べる。
+- 試験: 単体 `cache::root::tests::the_most_specific_registered_root_wins_and_dot_is_the_last_resort`（`.` と `www` の両方の
+  並び、入れ子の絶対のルートの 3 つの並び）。
+
+### R4-3: capability mode の中でリロードが開いたルートの実体のパス
+
+- 事象: capability mode の中でリロードが足したルートは `open_dir_below_startup_root` が起動時のルートの下に開き、ルートの
+  「正規化したパス」は起動時のルートの実体のパスに設定に書いた残りを字句のままつないだものだった。3 回目からはこれを
+  ルートの中を指す絶対リンクの前置きに使うので、途中のリンク（`current -> releases/7`）を通るルートは、実体のパス
+  （`.../releases/7/...`）で書いた絶対リンクを断り、読み込みの誤りのメッセージも違う前置き（`.../current`）を示した。
+- 修正（指示の (a)）: `cache::resolve::resolve_dir_beneath(root_fd, canonical, rel)`。ディレクトリを fd からリンクを解決する
+  経路で開き、実際にたどった名前（リンクを展開した後の、ルートから開いた段の名前。`..` で戻り、絶対の先でやり直す）を返す。
+  `open_dir_below_startup_root` はこれで開き（以前の `O_RESOLVE_BENEATH` の `openat` の代わり。起動時のルートの中を指す
+  絶対リンクも途中でたどる）、実体のパスを起動時のルートの実体のパスにその名前をつないだものにする。名前を覚えるのは
+  `Trail` で、要求の経路（`resolve_beneath`）は何もしない `()` を渡す（要求の経路の命令は変わらない。下の確かめ）。
+  「ログ用」と書いていた文書のコメント（`STATIC_DIRS`・`open_dir_below_startup_root`・`RootDir` の `canonical`）を直した。
+- 試験: 単体 `cache::resolve::tests::dir_resolution_returns_the_real_names_it_opened`（Linux でも回る: 相対・絶対・最後の段・
+  連なり・`..` を含む名前で、返す名前を起動時のルートにつないだものが `canonicalize` と同じ。ファイルは `ENOTDIR`、外は
+  `LeavesRoot`）。FreeBSD の `inner_root_tests` もこの関数で開く。security-e2e の FreeBSD の F-178 の段に「5. `www/cur ->
+  rel/7` を通るルートを足すリロードが通り、実体のパスで書いた中を指す絶対リンク（`abs.html`）も配る」を足した。
+
+### R4-4: 絶対の先が `/.` で終わるとき、ディレクトリを求めなかった
+
+- 事象: `strip_root`（`Path::strip_prefix`）は最後の `.` を落とすので、`l -> <ルート>/x.txt/.` は `x.txt` を開いて配った
+  （相対の `x.txt/.` とカーネルは `ENOTDIR`）。
+- 修正: 先が `/` か `/.` で終わるとき `/` を残す。リンクの形の表に `/.` の行と、ルートの別名を通る絶対リンクの行を足した
+  （上の表と `link_shapes_resolve_beneath_the_root_only`）。
+
+### R4-5: `enable_capsicum` だけの設定を、根の直下の 1 つのファイルのルートで断った
+
+- 修正: FreeBSD は `cap_enter` を決めるのと同じ `capsicum_capability_mode` だけを見る（メッセージも
+  `capsicum_capability_mode = true`）。`entry.rs` の「根の直下なので capability mode のために登録しない」の警告も、
+  capability mode を使うときだけ出す（根はいつも登録しない）。単体
+  `config::validate::r3b_single_file_root_tests::only_capability_mode_limits_static_files_on_freebsd`（FreeBSD では
+  `enable_capsicum` だけなら通り、`capsicum_capability_mode` なら誤り。ほかの OS はどちらも対象外）。文書: `routing.md`・
+  `security.md`（英日）、`examples/config.toml`、F-339 の (3)。
+
+### R4-6: security-e2e の SIGHUP の成否
+
+- (ii)・(v) と新しい段 5 は `hup_check`（送る前の成功・失敗の行の数を控え、どちらかが増えるまで最大 20 秒待つ。成功が増え、
+  失敗が増えていなければ通る）で見る。以前は 3 秒待って失敗の行の数だけを見た（遅いリロードは、前の設定のままの応答で
+  通ってしまう）。
+
+### R4-7〜R4-10
+
+- R4-7: `routing.md`（英日）の capability mode の項の「（前の項目）」を「上の『ルートのディレクトリの下のリンク』の項目」に、
+  「どの OS でも」を「どの Unix の OS でも」（Windows の項目を指す）に直した。
+- R4-8: `cargo doc`（`-D warnings`、`--no-default-features --features full,api`）が落ちた 2 つ（`resolve.rs` のモジュールの文書の
+  `` [`resolve_beneath`] ``〈`mod unix` の中で届かない〉、公開の `is_leaves_root` から非公開の `leaves_root` へのリンク）を
+  リンクでない書き方にした。2・3 回目に足したほかの内部リンクは届く・公開範囲の狭くない項目を指す（確かめた）。FreeBSD の
+  `open_static_ro`・`stat_static`（公開）から非公開の `retry_outside_capmode` へのリンクも作らない。
+- R4-9: `config::sandbox_paths::static_route_scope` を `cfg(any(openbsd, macos, all(test, unix)))` にした（呼ぶ試験は unix
+  だけ。Windows の clippy が使われない関数で落ちた）。2・3 回目に足した・`cfg` を変えた試験用の項目をほかに確かめた
+  （`get_or_compress_key`・`AFTER_STEP`・`open_walk`/`open_resolved`・`walk_or_resolve`/`walk`・`path_below`・
+  `r3a`/`r3b` の試験）: 呼ぶ試験と同じ条件。4 回目に足した `most_specific_root`・`root_specificity`・`resolve_dir_beneath`・
+  `open_dir_resolved` も、呼ぶ試験（`cfg(test)`・`cfg(unix)`）と同じ条件。
+- R4-10: macOS の nightly で `cache::static_file::tests::a_route_never_opens_outside_its_own_root` が落ちた（一時ディレクトリの
+  別名のパス `/var/...` で中を指す絶対リンクを書いた。実体は `/private/var/...`）。実体のパスで書き、別名を通る絶対リンクは
+  断ることを足した。ほかの試験・台本の絶対リンクの作り方は確かめた（実体のパス・`pwd -P`）。`docs/dev/workflow-and-testing.md`
+  に規則を足した。
+
+### B-681（別のチケット。試験の側だけ）
+
+- FreeBSD のゲストで 3 回目の木の `cargo test --lib` が 1 時間止まった。capsicum の単体試験
+  `log_file_dir_opens_the_next_day_file_in_capability_mode` の fork した子が、ほかの試験のスレッドが fork の瞬間に持っていた
+  `LOG_FILE_DIRS` の錠で永久に待ち、親が上限なしに `waitpid` していた。このチケットの変更が起こしたものではない（B-344 の
+  試験の形）ので B-681 に分けた。fork の間その錠を持ち、fork する 5 か所の待ちを `security::wait_forked_child`（60 秒で
+  SIGKILL して失敗）にした。規則は `docs/dev/workflow-and-testing.md`。
+
+### 4 回目で確かめたこと
+
+- 直す前（aofish の WSL2。3 回目の木に、4 回目のリンクの形の表の行だけを足したもの）: R4-4 は
+  `link_shapes_resolve_beneath_the_root_only` が `absolute target ending in /., a file ("abs_file_dot") via open_file: want
+  Refused, got Ok("x")` で落ちた。R4-8 は `cargo doc`（`-D warnings`、`--no-default-features --features full,api`）が
+  `unresolved link to resolve_beneath`（`src/cache/resolve.rs:15`）と `public documentation for is_leaves_root links to private
+  item leaves_root`（`:47`）で落ちた。R4-1・R4-2・R4-3・R4-5 は FreeBSD、R4-10 は macOS、R4-9 は Windows に依り、Linux では
+  再現できない（R4-1 は FreeBSD のゲスト、R4-9・R4-10 は nightly で落ちたもの）。
+- 最終の木（aofish の WSL2。錠は手順ごと。20 回は 1 回の錠の中で回した）: `cargo fmt --check`（ずれは `wait_forked_child` の
+  `cfg` の 1 か所で、直した）、clippy（`--all-targets -D warnings`。`full`・`full,epoll`）、`cargo doc`（`-D warnings`、
+  `--no-deps --no-default-features --features full,api`）、単体（`cache::`・`static_response::`・`config::`・`security::`）
+  `full` 426・`full,epoll` 427、自己完結型 E2E（`static_root_reload_tests::`）`full` 31・`full,epoll` 31 が通った。新しい・
+  変えた単体の試験（`link_shapes_resolve_beneath_the_root_only`・`dir_resolution_returns_the_real_names_it_opened`・
+  `the_most_specific_registered_root_wins_and_dot_is_the_last_resort`・`a_route_never_opens_outside_its_own_root`・
+  `r3b_single_file_root_tests`・`single_file_scope_is_never_the_filesystem_root`・B-681 で待ちを変えた seccomp の試験）を
+  `full`・`full,epoll` で 20 回ずつ（20/20）、`b621_a_reload_accepts_links_out_of_a_route_that_startup_accepts` を 20 回ずつ（20/20）。
+  B-681 と FreeBSD の追記の前の木（1 回目の通し）でも、clippy（`--no-default-features` も）・`cargo doc`・単体
+  （`--no-default-features` 30）・自己完結型 E2E が通っていた。
+- security-e2e の台本の空回し（Linux。サンドボックスは効かないので、unveil の検査と F-178 の「断られるはず」の段の FAIL は
+  期待どおり）: single-file の (iv) の後の SIGHUP が断られて起動と同じメッセージを出し 404 のまま（`SINGLE-FILE
+  outside-reload=refused`）、F-178 の段 5 が `index.html`・`abs.html` とも 200（`RELOAD-LINKED-ROOT`）。
+- 要求の経路: 4 回目に変えたのは offload の中のリンクの解決（`resolve_with` を `Trail` で一般化し、要求は何もしない `()` を
+  渡す。R4-4 の条件は絶対の先のリンクを展開するときの比較 1 つ）だけ。Linux でここを通るのは、`openat2` がリンクで断った名前
+  （ルートの中を指す絶対リンク・ルートの上へ出て戻る `..`）だけ。
+  配布のプロファイル（`--profile dist`: fat LTO・`codegen-units = 1`、io_uring）で、3 回目の木（`r3d-uring-dist`。src は
+  3 回目の写しと同じ）と最終の木を `tools/perf/proxy_ab.py` で交互に 5 ラウンド比べた（A/A は
+  3 回目の dist の写しどうし）。命令数/要求の new/base の中央値（括弧は A/A）は全部 A/A の幅（±0.2%）の中。この行の名前は
+  リンクを通らないので、変えた腕の命令は測っていない（見たのは、変更がほかの要求の経路のコード生成へ及んでいないこと）:
+
+| 行（dist・io_uring） | キャッシュあり | キャッシュ無し |
+|---|---|---|
+| `h1_file_3b` | 1.0005（0.9999） | 1.0001（1.0014） |
+| `h2_file_3b` | 0.9999（0.9995） | 0.9996（0.9996） |
+| `h3_file_3b` | 0.9996（0.9991） | 1.0002（0.9989） |
+| `h1_proxy_3b` | 1.0018（1.0014） | 0.9994（0.9987） |
+
+- ゲスト・GitHub に任せたもの: FreeBSD のビルド・clippy・単体（R4-2 の表の順・R4-3 の `inner_root_tests`・R4-5・B-681 の試験を
+  輪で）・自己完結型 E2E（R4-1 の 2 つ）・security-e2e（capability mode の中の段 5 と (iv) の後の SIGHUP）、OpenBSD の
+  security-e2e（unveil の中の (iv) の後の SIGHUP）、macOS の単体（R4-10）・Windows の clippy（R4-9）は nightly
+  （`container-security-nightly.yml` の `unit-macos`・`unit-windows`）。自己完結型 E2E は GitHub のどのジョブも回さない
+  （nightly の `privileged-e2e` は root の試験だけ）ので、Linux は aofish の上の結果だけ、ほかの OS はゲストだけ。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
@@ -699,8 +856,15 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
   1 段ずつ開く OS がリンクで返す errno（FreeBSD の `EMLINK`・NetBSD の `EFTYPE`・macOS の `ENOTDIR`）から fd の経路へ回ること、
   R3-B の設定の誤り（OpenBSD・macOS・FreeBSD でだけ効く。Linux では関数を直接試した）、NetBSD の台本の `trap` は、ほかの OS の
   ビルドと試験（`link_shapes_resolve_beneath_the_root_only` 等はどの unix でも回る）とゲストの security-e2e（single-file の
-  (v) と `bare.txt`）で確かめる。
+  (v) と `bare.txt`）で確かめる。FreeBSD のゲスト（2026-12-14、3 回目の木）では、自己完結型 E2E の 1 件（R4-1）と単体試験の
+  停止（B-681）のほかは通った。
+- 4 回目の木も Linux（aofish の WSL2）でだけ回した。FreeBSD の capability mode の外のリロード（R4-1。
+  `b621_a_reload_accepts_links_out_of_a_route_that_startup_accepts`・`b621_single_file_route_whose_link_leaves_its_directory_is_a_config_error`）、
+  capability mode の中のルートの選び方と実体のパス（R4-2・R4-3。`inner_root_tests`・security-e2e の F-178 の段 5）・外へ出るリンクの
+  メッセージ（security-e2e の single-file の (iv) の後の SIGHUP）、R4-5 の設定の誤り、B-681 の試験は FreeBSD のゲストで、R4-10 は
+  macOS の nightly、R4-9 は Windows の nightly の clippy で確かめる（aofish には x86_64 の Linux のターゲットしか無く、FreeBSD の
+  コードはコンパイルもしていない。読んで確かめた）。
 
 ## 関連
 
-- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304
+- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304・B-681（4 回目の FreeBSD のゲストで見つけた、試験の側の停止）

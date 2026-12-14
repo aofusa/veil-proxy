@@ -336,6 +336,43 @@ pub(crate) fn path_below<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
     (dir == Path::new(".") && bare_relative).then_some(path)
 }
 
+/// ディレクトリ `dir` の名前の段の数（`.`・`/` は数えない）。[`most_specific_root`] が深いルートを選ぶのに使う
+/// （`.` は 0 で、裸の名前の 1 つのファイルのルートが登録した `.` は最後の手段になる。B-621 の 4 回目）
+#[cfg(any(target_os = "freebsd", test))]
+pub(crate) fn root_specificity(dir: &Path) -> usize {
+    dir.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count()
+}
+
+/// `roots` のうち `path` を含む（[`path_below`]）最も深いもの（名前の段の数。[`root_specificity`]。同じなら先のもの）
+/// と、その下の部分。FreeBSD の capability mode の中のリロードが、起動のときに登録したルートのどれの下に開くかを
+/// 選ぶ（B-621 の 4 回目: 並びの順・`components()` の数〈`.` も 1 つと数える〉で選んだので、`path = "robots.txt"`
+/// の 1 つのファイルのルートが登録した `.` が、後に書いたディレクトリのルート `www` の下も取り、`www` が作業
+/// ディレクトリの外へのリンクのとき、変えていない設定のリロードがルートの外として断られた）
+#[cfg(any(target_os = "freebsd", test))]
+pub(crate) fn most_specific_root<'a, 'r, R>(
+    path: &'a Path,
+    roots: &'r [R],
+    dir_of: impl Fn(&R) -> &Path,
+) -> Option<(&'a Path, &'r R)> {
+    let mut best: Option<(usize, &'a Path, &'r R)> = None;
+    for root in roots {
+        let dir = dir_of(root);
+        let Some(rest) = path_below(path, dir) else {
+            continue;
+        };
+        let depth = root_specificity(dir);
+        if let Some((d, _, _)) = best {
+            if d >= depth {
+                continue;
+            }
+        }
+        best = Some((depth, rest, root));
+    }
+    best.map(|(_, rest, root)| (rest, root))
+}
+
 /// 1 つのファイルのルート `configured` のディレクトリ（[`file_root_parts`]）がファイルシステムの根 `/` か（B-621 の
 /// 3 回目。R3-B）。親を解決してから比べる: `/robots.txt`・`/./robots.txt`・`/` へのリンクの下の名前・作業ディレクトリが
 /// `/` のときの裸の名前は、どれも根。解決できない（無い）ときは字句で比べる。設定の読み込み・起動のとき（サンドボックスの
@@ -1057,6 +1094,47 @@ mod tests {
         let (dir, _) = file_root_parts(p("robots.txt")).unwrap();
         assert_eq!(dir, p("."));
         assert!(path_below(p("robots.txt"), &dir).is_some());
+    }
+
+    /// B-621 の 4 回目（R4-2）: 起動のときに登録したルートは、並びの順に依らず最も深いものを選ぶ。裸の名前の 1 つの
+    /// ファイルのルートが登録した `.` は、ほかのどれも含まないときだけ（`path = "robots.txt"` を `path = "www"` の
+    /// ディレクトリのルートより先に書いても、`www` の下は `www` の下に開く）
+    #[test]
+    fn the_most_specific_registered_root_wins_and_dot_is_the_last_resort() {
+        let p = Path::new;
+        let pick = |path: &str, roots: &[&str]| {
+            let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+            most_specific_root(p(path), &roots, |r| r.as_path())
+                .map(|(rest, root)| (root.display().to_string(), rest.display().to_string()))
+        };
+        let got = |root: &str, rest: &str| Some((root.to_string(), rest.to_string()));
+        for roots in [[".", "www"], ["www", "."]] {
+            assert_eq!(pick("www", &roots), got("www", ""), "{roots:?}");
+            assert_eq!(pick("www/sub", &roots), got("www", "sub"), "{roots:?}");
+            assert_eq!(
+                pick("robots.txt", &roots),
+                got(".", "robots.txt"),
+                "{roots:?}"
+            );
+            assert_eq!(pick("wwwx/a", &roots), got(".", "wwwx/a"), "{roots:?}");
+            assert_eq!(pick("/srv/www", &roots), None, "{roots:?}");
+        }
+        for roots in [
+            ["/srv", "/srv/www", "/srv/www/assets"],
+            ["/srv/www/assets", "/srv", "/srv/www"],
+            ["/srv/www", "/srv/www/assets", "/srv"],
+        ] {
+            assert_eq!(
+                pick("/srv/www/assets/a.css", &roots),
+                got("/srv/www/assets", "a.css")
+            );
+            assert_eq!(pick("/srv/www/b", &roots), got("/srv/www", "b"));
+            assert_eq!(pick("/srv/c", &roots), got("/srv", "c"));
+            assert_eq!(pick("www", &roots), None);
+        }
+        assert_eq!(root_specificity(p(".")), 0);
+        assert_eq!(root_specificity(p("/")), 0);
+        assert_eq!(root_specificity(p("./www/.")), 1);
     }
 
     /// B-621 の 3 回目（R3-B）: 1 つのファイルのルートのディレクトリがファイルシステムの根か（親を解決して比べる）

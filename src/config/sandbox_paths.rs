@@ -392,7 +392,7 @@ fn collect_sandbox_file_keys(
 /// ファイルシステムの根 `/` の直下の 1 つのファイルのルート（親を解決して比べる: `/./x`・`/` へのリンクの下の名前・
 /// 作業ディレクトリが `/` のときの裸の名前も）は、根を返さない（全体の許可になる）: ファイルそのものだけを返す。
 /// サンドボックスのあるときの読み込みはこの形を設定の誤りにするので、ここは守りの二重化（B-621 の 3 回目。R3-B）
-#[cfg(any(target_os = "openbsd", target_os = "macos", test))]
+#[cfg(any(target_os = "openbsd", target_os = "macos", all(test, unix)))]
 // 理由付き allow: 起動時に 1 回だけ（サンドボックスを掛ける前。データプレーン非経由）
 #[allow(clippy::disallowed_methods)]
 fn static_route_scope(path: &str, mode: &str) -> PathBuf {

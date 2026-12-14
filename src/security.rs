@@ -3145,7 +3145,9 @@ pub mod capsicum {
 
     /// 登録済み静的ルート（config の File パス（プレフィックス照合用）、その canonical 形、
     /// ディレクトリ fd）。capability mode 下の設定リロードで足したルートは、この fd の下に開く
-    /// （B-621。`open_dir_below_startup_root`。canonical 形はそのログ用のパス）。
+    /// （B-621。`open_dir_below_startup_root`）。canonical 形はルートの実体のパスで、ルートの中を指す絶対
+    /// シンボリックリンクの先から字句のまま外す前置き（`cache::resolve`）と、リロードで足したルートの実体のパスの土台
+    /// （そこから fd でたどった名前をつなぐ。B-621 の 4 回目）に使う。
     static STATIC_DIRS: OnceLock<Vec<(PathBuf, PathBuf, RawFd)>> = OnceLock::new();
     /// 静的配信の openat 相対化が有効か（`init_static_dirfds` 成功後に true）。
     static STATIC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -3209,8 +3211,11 @@ pub mod capsicum {
             );
             dirs.push((root.clone(), canonical, fd));
         }
-        // 入れ子のルートは内側を先に見る（`cache::resolve` の Linux 版と同じ。B-305）
-        dirs.sort_by_key(|(root, _, _)| std::cmp::Reverse(root.components().count()));
+        // 入れ子のルートは内側を先に見る（`cache::resolve` の Linux 版と同じ。B-305）。`.`（裸の名前の 1 つのファイルの
+        // ルート）は名前の段を持たないので最後（B-621 の 4 回目。照合は `most_specific_root` が段の数で選ぶ）
+        dirs.sort_by_key(|(root, _, _)| {
+            std::cmp::Reverse(crate::cache::root::root_specificity(root))
+        });
         let _ = STATIC_DIRS.set(dirs);
         STATIC_ACTIVE.store(true, Ordering::Release);
         Ok(())
@@ -3238,67 +3243,44 @@ pub mod capsicum {
         if !static_serving_active() {
             return None;
         }
-        // 深い順に並ぶので最初に前方一致したものが最も深い登録済みのルート（裸の名前は `.` の下。B-621 の 3 回目）
-        let (rel, canonical, fd) =
-            STATIC_DIRS
-                .get()?
-                .iter()
-                .find_map(|(root, canonical, fd)| {
-                    crate::cache::root::path_below(abs, root)
-                        .map(|rel| (rel, canonical.as_path(), *fd))
-                })?;
-        with_rel_cstr(rel, |rel| f(fd, canonical, rel))
+        // 含むもののうち最も深い登録済みのルート（裸の名前は `.` の下。`.` は最後の手段。B-621 の 3・4 回目）
+        let (rel, (_, canonical, fd)) =
+            crate::cache::root::most_specific_root(abs, STATIC_DIRS.get()?, |(root, _, _)| {
+                root.as_path()
+            })?;
+        with_rel_cstr(rel, |rel| f(*fd, canonical.as_path(), rel))
     }
 
     /// capability mode の中で、リロードで足した File のルートのディレクトリ `path` を開く（B-621）。起動のときに開いた
-    /// ルート（[`init_static_dirfds`]）のうち `path` を含む最も深いものの下に `O_RESOLVE_BENEATH` で開き、権利を制限する。
-    /// 含むものが無ければ開けない（capability mode では絶対パスを開けない）。返すパスは起動のときに正規化したルートの
-    /// パスに残りを字句的に足したもの（ログ用。シンボリックリンクは解決しない）
+    /// ルート（[`init_static_dirfds`]）のうち `path` を含む最も深いもの（`.` は最後の手段）の下に、fd からリンクを解決
+    /// する経路（`cache::resolve::resolve_dir_beneath`。そのルートの中にとどまるリンクだけたどる）で開き、権利を制限する。
+    /// 含むものが無ければ開けない（capability mode では絶対パスを開けない）。
+    ///
+    /// 返すパスはそのディレクトリの実体のパス: 起動のときに正規化したルートのパスに、そこから実際にたどった名前（途中の
+    /// リンクを展開したもの）をつないだもの。ルートの中を指す絶対リンクの前置きに使う（要求と読み込みの検査。以前は
+    /// 設定に書いた残りを字句のままつないだので、途中のリンク〈`current -> releases/7`〉を通るルートは、実体のパスで
+    /// 書いた絶対リンクを断り、断ったときのメッセージも違う前置きを示した。B-621 の 4 回目）
     pub fn open_dir_below_startup_root(path: &Path) -> io::Result<(std::os::fd::OwnedFd, PathBuf)> {
         use std::os::fd::AsRawFd as _;
-        let (rel, canonical, fd) = STATIC_DIRS
+        let (rel, (_, canonical, fd)) = STATIC_DIRS
             .get()
-            .and_then(|dirs| {
-                dirs.iter().find_map(|(root, canonical, fd)| {
-                    crate::cache::root::path_below(path, root).map(|rel| (rel, canonical, *fd))
-                })
-            })
+            .and_then(|dirs| crate::cache::root::most_specific_root(path, dirs, |(root, _, _)| root.as_path()))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "in capability mode a static root can only be opened below a static root opened at startup",
                 )
             })?;
-        let dir = with_rel_cstr(rel, |c| open_dir_beneath(fd, c)).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the static root path is too long or contains NUL",
-            )
-        })??;
+        let (dir, real) =
+            crate::cache::resolve::resolve_dir_beneath(*fd, canonical, rel.as_os_str().as_bytes())?;
+        let dir = std::os::fd::OwnedFd::from(dir);
         limit_static_dir_rights(dir.as_raw_fd())?;
-        let canonical = if rel.as_os_str().is_empty() {
+        let canonical = if real.as_os_str().is_empty() {
             canonical.clone()
         } else {
-            canonical.join(rel)
+            canonical.join(real)
         };
         Ok((dir, canonical))
-    }
-
-    /// `dirfd` の下のディレクトリ `rel` を開く（`O_RESOLVE_BENEATH`。B-431・B-621）
-    fn open_dir_beneath(dirfd: RawFd, rel: &CStr) -> io::Result<std::os::fd::OwnedFd> {
-        // SAFETY: dirfd は開いているディレクトリの fd、rel は NUL 終端された C 文字列
-        let fd = unsafe {
-            libc::openat(
-                dirfd,
-                rel.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | O_RESOLVE_BENEATH,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: openat が返した所有権のある有効な fd
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 
     /// 相対パスを NUL 終端して **スタック上の固定長バッファ**（FreeBSD の `PATH_MAX` = 1024 バイト、NUL 終端込み）
@@ -3341,8 +3323,8 @@ pub mod capsicum {
             return false;
         }
         STATIC_DIRS.get().is_some_and(|dirs| {
-            dirs.iter()
-                .any(|(root, _, _)| crate::cache::root::path_below(abs, root).is_some())
+            crate::cache::root::most_specific_root(abs, dirs, |(root, _, _)| root.as_path())
+                .is_some()
         })
     }
 
@@ -3350,11 +3332,13 @@ pub mod capsicum {
     /// `None` = 相対化対象外（通常の絶対パス open にフォールバック）。
     /// `Some(Err)` = 相対化対象だが openat 失敗（404 相当）。
     ///
-    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク・ルートの上へ出て戻る
-    /// `..`）は、fd からリンクを解決する経路（[`crate::cache::resolve::resolve_beneath`]）で開き直す（要求と同じ経路。
-    /// capability mode の中でも外でも。B-621 の 3 回目）
+    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの外・ルートの中を指す絶対シンボリックリンク・ルートの
+    /// 上へ出て戻る `..`）は、capability mode の中なら fd からリンクを解決する経路（`cache::resolve::resolve_beneath`）
+    /// で開き直し（要求と同じ経路。B-621 の 3 回目）、外なら `None` で呼び出し側の絶対パスの経路に任せる
+    /// （`retry_outside_capmode`）。この関数は設定の読み込み（`mode = "memory"` のファイル・事前圧縮の兄弟）が使い、
+    /// 起動でもリロードでも同じ結論にする（capability mode の外のリロードは起動と同じく名前で開く。B-621 の 4 回目）
     pub fn open_static_ro(abs: &Path) -> Option<io::Result<std::fs::File>> {
-        with_resolved_root(abs, |dirfd, canonical, rel| {
+        retry_outside_capmode(with_resolved_root(abs, |dirfd, canonical, rel| {
             // SAFETY: dirfd は登録したルートの開いている fd、rel は NUL 終端された C 文字列
             let fd = unsafe {
                 libc::openat(
@@ -3368,27 +3352,47 @@ pub mod capsicum {
                 return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
             }
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
+            if e.raw_os_error() == Some(libc::ENOTCAPABLE) && is_capability_mode() {
                 return crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())
                     .map(|(f, _)| f);
             }
             Err(e)
-        })
+        }))
+    }
+
+    /// `O_RESOLVE_BENEATH` が `ENOTCAPABLE` を返したとき、capability mode の外であれば
+    /// `None` を返して呼び出し側の従来経路（絶対パスで開く・`metadata`）に任せる。
+    ///
+    /// [`open_static_ro`]・[`stat_static`] は設定の読み込みが使う。起動の読み込みは登録の前（`None`）なので、capability
+    /// mode の外のリロードもこれで起動と同じ結論にする（`mode = "memory"` のファイル・事前圧縮の兄弟・ディレクトリの
+    /// ルートの最後の段がルートの外を指すリンクでも、起動で通る設定はリロードでも通る。B-621 の 4 回目: 3 回目に
+    /// capability mode の外でも fd から解決したので、起動する設定が SIGHUP で断られた）。
+    /// capability mode 内では絶対パスが使えないため fd からリンクを解決する経路の結論（ルートの外は断る）のまま。
+    fn retry_outside_capmode<T>(r: Option<io::Result<T>>) -> Option<io::Result<T>> {
+        match r {
+            Some(Err(ref e))
+                if e.raw_os_error() == Some(libc::ENOTCAPABLE) && !is_capability_mode() =>
+            {
+                None
+            }
+            other => other,
+        }
     }
 
     /// capability mode 下でルート dirfd 相対に `fstatat` する（`canonicalize`+`metadata` 代替）。
     ///
-    /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、fd からリンクを
-    /// 解決する経路で開いて属性を読む（要求と同じ経路で、設定の読み込み・capability mode の中のリロードの検査が要求と同じ
-    /// 結論になる。以前は capability mode の中では「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを
-    /// 変わっていなくても断った。B-621 の 3 回目）
+    /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、capability
+    /// mode の中なら fd からリンクを解決する経路で開いて属性を読み（要求と同じ経路で、capability mode の中のリロードの検査
+    /// が要求と同じ結論になる。以前は「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わって
+    /// いなくても断った。B-621 の 3 回目）、外なら `None` で呼び出し側の `metadata` に任せる（起動と同じ結論。
+    /// `retry_outside_capmode`。B-621 の 4 回目）
     pub fn stat_static(abs: &Path) -> Option<io::Result<StaticStat>> {
-        with_resolved_root(abs, |dirfd, canonical, rel| {
+        retry_outside_capmode(with_resolved_root(abs, |dirfd, canonical, rel| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let ret = unsafe { libc::fstatat(dirfd, rel.as_ptr(), &mut st, AT_RESOLVE_BENEATH) };
             if ret != 0 {
                 let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
+                if e.raw_os_error() == Some(libc::ENOTCAPABLE) && is_capability_mode() {
                     let (_f, meta) =
                         crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())?;
                     return Ok(StaticStat {
@@ -3417,7 +3421,7 @@ pub mod capsicum {
                 is_file,
                 is_dir,
             })
-        })
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -3922,7 +3926,7 @@ pub mod capsicum {
     }
 
     /// B-431・B-621: リロードで足した内側のルートは、外側のルートの fd の下に自分のハンドルとして開き
-    /// （`open_dir_below_startup_root` と同じ `open_dir_beneath`）、その下はそのハンドルへ封じ込めて開く
+    /// （`open_dir_below_startup_root` と同じ `cache::resolve::resolve_dir_beneath`）、その下はそのハンドルへ封じ込めて開く
     /// （登録表の OnceLock は触らない）。
     #[cfg(test)]
     mod inner_root_tests {
@@ -3975,9 +3979,13 @@ pub mod capsicum {
             assert!(fd >= 0, "{}", io::Error::last_os_error());
             // SAFETY: open が返した所有権のある有効な fd（試験の終わりに閉じる）
             let _outer = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let sub = CString::new("sub").unwrap();
+            let canonical = outer.canonicalize().unwrap();
+            let open_dir_beneath = |rel: &str| {
+                crate::cache::resolve::resolve_dir_beneath(fd, &canonical, rel.as_bytes())
+                    .map(|(dir, _)| std::os::fd::OwnedFd::from(dir))
+            };
             let inner_fd =
-                open_dir_beneath(fd, &sub).expect("open the inner root below the outer one");
+                open_dir_beneath("sub").expect("open the inner root below the outer one");
             // 内側のルートの下のファイルは開ける
             assert_eq!(
                 read(open_ro(inner_fd.as_raw_fd(), "ok.txt")).unwrap(),
@@ -3991,11 +3999,9 @@ pub mod capsicum {
             // 外側の fd で直に開くと、外側の封じ込めだけで通ってしまう（ルートごとにハンドルを持つ理由）
             assert_eq!(read(open_ro(fd, "sub/link")).unwrap(), "outer-secret");
             // 内側のルートが無ければ開けない（404 相当）
-            let gone = CString::new("gone").unwrap();
-            assert!(open_dir_beneath(fd, &gone).is_err());
+            assert!(open_dir_beneath("gone").is_err());
             // 外側の外へは開けない
-            let up = CString::new("..").unwrap();
-            assert!(open_dir_beneath(fd, &up).is_err());
+            assert!(open_dir_beneath("..").is_err());
         }
     }
 
@@ -4057,8 +4063,14 @@ pub mod capsicum {
 
         /// B-344: capability mode の中では絶対パスでログファイルを開けない（ftlog の日次の切り替えは `unwrap` で
         /// panic していた）が、cap_enter 前に親ディレクトリの fd を登録しておけば `open_log_file_append` で次の日の
-        /// ファイルを作って書ける。cap_enter は戻せないので fork した子で確かめる（FreeBSD の libc の malloc は
-        /// fork の前後で錠を取り直すので、子でも割り当てられる）。
+        /// ファイルを作って書ける。cap_enter は戻せないので fork した子で確かめる（FreeBSD の libc の malloc と
+        /// veil-alloc は fork の前後で自分の錠を取り直すので、子でも割り当てられる）。
+        ///
+        /// B-681: 子が取る錠は `LOG_FILE_DIRS` だけ（ログ・`eprintln!`・panic には行かない。失敗は終了コードで
+        /// 返す）。ほかの試験のスレッド（`init_log_file_dirfd`・`open_log_file_append` を呼ぶもの。`logging` の
+        /// 日ごとのファイルの試験も FreeBSD ではここを通る）がこの錠を持った瞬間に fork すると、子では錠が解けず
+        /// 永久に止まり、親の `waitpid` も戻らなかった。fork の間はこのスレッドが錠を持ち、親と子のそれぞれが
+        /// 自分の写しを手放す。待ちは `wait_forked_child`（上限つき）。
         #[test]
         #[allow(clippy::disallowed_methods)] // 理由: 試験（書き出したファイルを読み戻す）
         fn log_file_dir_opens_the_next_day_file_in_capability_mode() {
@@ -4069,7 +4081,13 @@ pub mod capsicum {
             let dated = dir.path().join("app-20261109.log");
             let abs = CString::new(dated.as_os_str().as_bytes()).unwrap();
 
+            // B-681: 子が取る錠を、fork の間このスレッドが持つ（ほかのスレッドが持ったまま子へ写らない）
+            let held = LOG_FILE_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pid = unsafe { libc::fork() };
+            // 親でも子でも、自分の写しの錠を手放す（子の写しを持っているのは、子に写ったこのスレッド）
+            drop(held);
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
                 // ===== 子 =====
@@ -4100,8 +4118,7 @@ pub mod capsicum {
                 };
                 unsafe { libc::_exit(code) };
             }
-            let mut status: libc::c_int = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            let status = crate::security::wait_forked_child(pid);
             assert!(libc::WIFEXITED(status), "child died: {status:#x}");
             let code = libc::WEXITSTATUS(status);
             if code == 42 {
@@ -4684,6 +4701,61 @@ pub mod windows_security {
         );
         Ok(())
     }
+}
+
+/// B-681: 試験で `fork` した子を、上限つきで待つ（試験専用。返すのは `waitpid` の status〈生〉）。
+///
+/// 単体試験のプロセスは多スレッドで、ほかの試験のスレッドが錠を持った瞬間に `fork` すると、子ではその錠が
+/// 永久に解けない（子に写るのは `fork` したスレッドだけ）。子がそこで止まっても `cargo test --lib` の全体を
+/// 止めないよう、`waitpid(WNOHANG)` を期限まで回し、期限を過ぎたら子を SIGKILL して試験を失敗させる。
+/// `exec` しない子で触ってよいものの規則は docs/dev/workflow-and-testing.md。
+///
+/// 使う試験（seccomp の 4 つ〈Linux x86_64〉と capsicum の 1 つ〈FreeBSD〉）と同じ `cfg` にする（ほかの OS で
+/// 使われない関数が残ると clippy の `dead_code` で落ちる）。
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        target_os = "freebsd"
+    )
+))]
+#[allow(clippy::disallowed_methods)] // 理由: 試験（子の終了を間を置いて見に行く）
+pub(crate) fn wait_forked_child(pid: libc::pid_t) -> libc::c_int {
+    use std::time::{Duration, Instant};
+    // 子の仕事は数ミリ秒。遅い VM（TCG の aarch64）でも十分に余る長さ
+    const LIMIT: Duration = Duration::from_secs(60);
+    let reap = |limit: Duration| -> Option<libc::c_int> {
+        let deadline = Instant::now() + limit;
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `status` は有効な書き込み先。`pid` はこの試験が fork した子
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                return Some(status);
+            }
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("waitpid({pid}) failed: {e}");
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    if let Some(status) = reap(LIMIT) {
+        return status;
+    }
+    // SAFETY: 止めるのはこの試験が fork した子だけ
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let reaped = reap(Duration::from_secs(10)).is_some();
+    panic!(
+        "the forked child {pid} did not exit within {LIMIT:?}; killed it (reaped: {reaped}). \
+         Did it wait on a lock that another test thread held at fork time? (B-681)"
+    );
 }
 
 #[cfg(test)]
@@ -5302,8 +5374,8 @@ mod tests {
         }
 
         // ===== 親プロセス =====
-        let mut status: libc::c_int = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        // B-681: 上限つきで待つ
+        let status = wait_forked_child(pid);
         assert!(libc::WIFEXITED(status), "child did not exit normally");
         let code = libc::WEXITSTATUS(status);
 
@@ -5461,8 +5533,8 @@ mod tests {
                 }
                 unsafe { libc::_exit(probe()) };
             }
-            let mut status: libc::c_int = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            // B-681: 上限つきで待つ
+            let status = wait_forked_child(pid);
             assert!(libc::WIFEXITED(status), "child died: {status:#x}");
             libc::WEXITSTATUS(status)
         };
@@ -5667,9 +5739,8 @@ mod tests {
                 }
                 unsafe { libc::_exit(2) }; // 拒否されなかった（想定外）
             }
-            let mut status: libc::c_int = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
-            status
+            // B-681: 上限つきで待つ
+            wait_forked_child(pid)
         }
 
         // ---- Filter モード: EPERM で拒否 ----
@@ -5761,8 +5832,8 @@ mod tests {
             unsafe { libc::pthread_join(th.assume_init(), std::ptr::null_mut()) };
             unsafe { libc::_exit(3) };
         }
-        let mut status: libc::c_int = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        // B-681: 上限つきで待つ
+        let status = wait_forked_child(pid);
         if libc::WIFEXITED(status) && matches!(libc::WEXITSTATUS(status), 42 | 43) {
             eprintln!("seccomp strict or thread creation unavailable; skipping");
             return;
