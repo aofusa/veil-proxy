@@ -3263,7 +3263,7 @@ pub mod capsicum {
     /// （`open_dir_with_real_path`）、権利を制限する。含むものが無ければ開けない（capability mode では絶対パスを開けない）。
     ///
     /// 返すパスはそのディレクトリの実体のパス（ルートの中を指す絶対リンクの前置き。要求と読み込みの検査が使う）。求め方は
-    /// `open_dir_with_real_path`
+    /// `open_dir_with_real_path`（求められなければ空で、そのルートは絶対リンクをたどらない。B-621 の 6 回目）
     pub fn open_dir_below_startup_root(path: &Path) -> io::Result<(std::os::fd::OwnedFd, PathBuf)> {
         use std::os::fd::AsRawFd as _;
         let (rel, (_, canonical, fd)) = STATIC_DIRS
@@ -3294,10 +3294,14 @@ pub mod capsicum {
     ///   名前（途中のリンクを展開したもの）をつないだものを実体のパスにする（`current -> releases/7` を通るルートは
     ///   `.../releases/7`。4 回目）。
     /// - たどれない（途中に読めず検索だけ許すディレクトリ〈0711〉があると、`walk` は途中の段を `O_RDONLY` で開けずに
-    ///   `EACCES`）か、間で付け替えられて違うディレクトリへ着いたときは、`openat` の fd のまま、実体のパスは設定に書いた
-    ///   残りを字句のままつないだもの（3 回目と同じ）。このルートの中を指す絶対リンクは、その字句の前置きで判断する
-    ///   （途中にリンクがあれば実体のパスで書いた絶対リンクは断られ、3 回目と同じ）。5 回目: 4 回目は `walk` で開いたので、
-    ///   検索だけ許すディレクトリの下のルートを足したリロードは通るのに、ルートは再起動まで 404 になった。
+    ///   `EACCES`）か、間で付け替えられて違うディレクトリへ着いたときは、`openat` の fd のまま、実体のパスは空（分からない）。
+    ///   空の実体のパスのルートは、その下の絶対リンクをたどらない（前置きが無い。`cache::resolve` の `strip_root`）:
+    ///   ディレクトリのルートの絶対リンクは 404、名前が絶対リンクの 1 つのファイルのルートはリロードで断る。相対リンクは
+    ///   たどる。5 回目: 4 回目は `walk` で開いたので、検索だけ許すディレクトリの下のルートを足したリロードは通るのに、
+    ///   ルートは再起動まで 404 になった。6 回目: 5 回目は分からないときに設定に書いた残りを字句のままつないだので、起動時の
+    ///   ディレクトリをリンク〈`current -> releases/6`〉で開いていると前置きが `.../releases/6/<残り>` になり（文書の
+    ///   「`path` に書いたパス」と違う）、残りにリンクがあると、次の起動（パスを正規化する）が断る絶対リンクを受け付けた
+    ///   （リロードが起動より多く受け付けた）。実体のパスを検索の権利だけで求めるのは F-371。
     /// - `openat` が `ENOTCAPABLE` で断ったとき（途中にルートの中を指す絶対リンク・ルートの上へ出て戻る `..` がある）は、
     ///   `walk` で開いたものを使う（4 回目と同じ。ルートの外へ出るものは `walk` が断る）。ほかの誤りはそのまま返す
     fn open_dir_with_real_path<W>(
@@ -3329,7 +3333,7 @@ pub mod capsicum {
                     Ok((walked, names)) if same_file(dir.as_raw_fd(), walked.as_raw_fd()) => {
                         join(&names)
                     }
-                    _ => join(rel),
+                    _ => PathBuf::new(),
                 };
                 Ok((dir, real))
             }
@@ -3444,12 +3448,53 @@ pub mod capsicum {
         })
     }
 
+    /// カーネルの封じ込め（`O_RESOLVE_BENEATH`）が断ったリンクを fd の経路でたどろうとして、途中のディレクトリを読み取りで
+    /// 開けなかった（読めず検索だけ許すディレクトリ〈0711〉。B-621 の 6 回目）。リンクの先も、ルートの実体のパスも分からない。
+    /// `io::Error`（`PermissionDenied`）の中身にして、ほかの誤り（無い・外へ出る）と見分ける
+    #[derive(Debug)]
+    pub struct UnreadableOnTheWay;
+
+    impl std::fmt::Display for UnreadableOnTheWay {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a link below a directory that this process can search but not read cannot be followed in capability mode",
+            )
+        }
+    }
+
+    impl std::error::Error for UnreadableOnTheWay {}
+
+    /// [`UnreadableOnTheWay`] の誤りか
+    pub fn is_unreadable_on_the_way(e: &io::Error) -> bool {
+        e.get_ref()
+            .is_some_and(|inner| inner.is::<UnreadableOnTheWay>())
+    }
+
+    /// fd の経路の `EACCES`（途中の段を読み取りで開けなかった）を [`UnreadableOnTheWay`] にする。ほかはそのまま
+    fn unreadable_if_denied(e: io::Error) -> io::Error {
+        if e.raw_os_error() == Some(libc::EACCES) {
+            io::Error::new(io::ErrorKind::PermissionDenied, UnreadableOnTheWay)
+        } else {
+            e
+        }
+    }
+
+    /// `abs` を含む、起動時に登録したルートのうち最も深いもの（`with_resolved_root` が確かめに使うもの。`.` は最後の手段）。
+    /// 断りのメッセージに、確かめたディレクトリを出す（B-621 の 6 回目）
+    pub fn startup_root_containing(abs: &Path) -> Option<&'static Path> {
+        let dirs = STATIC_DIRS.get()?;
+        crate::cache::root::most_specific_root(abs, dirs, |(root, _, _)| root.as_path())
+            .map(|(_, (root, _, _))| root.as_path())
+    }
+
     /// capability mode の中で、起動時に登録したルートの dirfd 相対に `fstatat` する（`canonicalize`+`metadata` 代替）。
     /// `None` は `open_static_ro` と同じ（capability mode の外では呼び出し側が起動と同じく `metadata` で確かめる）。
     ///
     /// `AT_RESOLVE_BENEATH` が `ENOTCAPABLE` で断ったもの（ルートの中を指す絶対シンボリックリンク等）は、fd からリンクを
     /// 解決する経路で開いて属性を読む（要求と同じ経路で、capability mode の中のリロードの検査が要求と同じ結論になる。以前は
-    /// 「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わっていなくても断った。B-621 の 3 回目）
+    /// 「無い」と答え、名前が絶対リンクの 1 つのファイルのルートを含むリロードを変わっていなくても断った。B-621 の 3 回目）。
+    /// その経路は途中の段を読み取りで開くので、読めず検索だけ許すディレクトリがあると `EACCES` になる。それは
+    /// [`UnreadableOnTheWay`] にする（リロードの検証が、そのリンクをたどれない断りにする。B-621 の 6 回目）
     pub fn stat_static(abs: &Path) -> Option<io::Result<StaticStat>> {
         with_resolved_root(abs, |dirfd, canonical, rel| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -3458,7 +3503,8 @@ pub mod capsicum {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() == Some(libc::ENOTCAPABLE) {
                     let (_f, meta) =
-                        crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())?;
+                        crate::cache::resolve::resolve_beneath(dirfd, canonical, rel.to_bytes())
+                            .map_err(unreadable_if_denied)?;
                     return Ok(StaticStat {
                         len: meta.len(),
                         mtime: meta.modified().ok(),
@@ -4099,12 +4145,19 @@ pub mod capsicum {
         // 理由付き allow: 試験のフィクスチャを書く
         #[allow(clippy::disallowed_methods)]
         #[test]
-        fn opens_with_one_openat_and_keeps_the_lexical_path_when_the_walk_fails() {
+        fn opens_with_one_openat_and_has_no_link_prefix_when_the_walk_fails() {
             use std::os::unix::fs::PermissionsExt;
             let tmp = tempfile::tempdir().unwrap();
             let base = tmp.path().canonicalize().unwrap();
             std::fs::create_dir_all(base.join("rel/7/sub")).unwrap();
             std::fs::write(base.join("rel/7/sub/f.txt"), "in-7").unwrap();
+            // ルートの中の絶対リンク（実体のパスで書いたもの）と相対リンク
+            std::os::unix::fs::symlink(
+                base.join("rel/7/sub/f.txt"),
+                base.join("rel/7/sub/abs.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("f.txt", base.join("rel/7/sub/rel.txt")).unwrap();
             std::os::unix::fs::symlink("rel/7", base.join("cur")).unwrap();
             std::os::unix::fs::symlink(base.join("rel/7"), base.join("abs")).unwrap();
             let c = CString::new(base.as_os_str().as_bytes()).unwrap();
@@ -4135,23 +4188,43 @@ pub mod capsicum {
             // ルートの外へは開かない
             assert!(open("..").is_err());
 
-            // たどれない（検索だけ許すディレクトリが途中にあると EACCES）: `openat` の fd のまま、実体のパスは字句のまま
+            // 実体のパスが分かるルートは、それで始まる絶対リンクをたどる
+            let read_beneath = |dir: &std::os::fd::OwnedFd, prefix: &Path, name: &str| {
+                use std::io::Read;
+                crate::cache::resolve::resolve_beneath(dir.as_raw_fd(), prefix, name.as_bytes())
+                    .map(|(mut f, _)| {
+                        let mut out = String::new();
+                        f.read_to_string(&mut out).unwrap();
+                        out
+                    })
+            };
+            let (dir, real) = open("cur/sub").unwrap();
+            assert_eq!(read_beneath(&dir, &real, "abs.txt").unwrap(), "in-7");
+
+            // たどれない（検索だけ許すディレクトリが途中にあると EACCES）: `openat` の fd のまま、実体のパスは空（分からない。
+            // 6 回目: 5 回目は設定に書いた残りを字句のままつなぎ、起動時のディレクトリがリンクを通ると文書と違う前置きになり、
+            // 残りのリンクでは次の起動が断る絶対リンクを受け付けた）
             let failing = |_: RawFd, _: &Path, _: &[u8]| -> io::Result<(std::fs::File, PathBuf)> {
                 Err(io::Error::from_raw_os_error(libc::EACCES))
             };
             let (dir, real) =
                 open_dir_with_real_path(root.as_raw_fd(), &base, Path::new("cur/sub"), failing)
                     .unwrap();
-            assert_eq!(real, base.join("cur/sub"));
+            assert!(real.as_os_str().is_empty(), "{real:?}");
             assert_eq!(read_at(&dir, "f.txt"), "in-7");
-            // たどった先が開いたものと違う（間で付け替えられた）: 字句のまま
+            // 前置きの無いルートは、その下の絶対リンクをたどらない（外へ出るとして断る。ディレクトリのルートでは 404）が、
+            // 相対リンクはたどる
+            let refused = read_beneath(&dir, &real, "abs.txt").unwrap_err();
+            assert!(crate::cache::resolve::is_leaves_root(&refused), "{refused}");
+            assert_eq!(read_beneath(&dir, &real, "rel.txt").unwrap(), "in-7");
+            // たどった先が開いたものと違う（間で付け替えられた）: 分からない（空）
             let elsewhere = |fd: RawFd, canonical: &Path, _: &[u8]| {
                 crate::cache::resolve::resolve_dir_beneath(fd, canonical, b"rel")
             };
             let (_, real) =
                 open_dir_with_real_path(root.as_raw_fd(), &base, Path::new("cur/sub"), elsewhere)
                     .unwrap();
-            assert_eq!(real, base.join("cur/sub"));
+            assert!(real.as_os_str().is_empty(), "{real:?}");
             // `openat` が ENOTCAPABLE で断り、たどれもしない: 開けない
             assert!(open_dir_with_real_path(
                 root.as_raw_fd(),
@@ -4162,8 +4235,8 @@ pub mod capsicum {
             .is_err());
 
             // 本物の検索だけ許すディレクトリ（0711）の下も開ける（4 回目は途中の段を O_RDONLY で開けず、root でない
-            // プロセスでは開けなかった。root には権限が効かないので、ここでは開けることだけを見る。root でない
-            // プロセスでの確かめは security-e2e の低いポートの段〈www で動く〉）
+            // プロセスでは開けなかった）。root には権限が効かないので実体のパスが分かり、root でなければ分からない（空）。
+            // root でないプロセスでの確かめは security-e2e の低いポートの段〈www で動く〉
             std::fs::create_dir_all(base.join("priv/site")).unwrap();
             std::fs::write(base.join("priv/site/f.txt"), "in-priv").unwrap();
             std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o711))
@@ -4172,8 +4245,27 @@ pub mod capsicum {
             std::fs::set_permissions(base.join("priv"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
             let (dir, real) = opened.unwrap();
-            assert_eq!(real, base.join("priv/site"));
+            // SAFETY: 引数の無い問い合わせ
+            if unsafe { libc::geteuid() } == 0 {
+                assert_eq!(real, base.join("priv/site"));
+            } else {
+                assert!(real.as_os_str().is_empty(), "{real:?}");
+            }
             assert_eq!(read_at(&dir, "f.txt"), "in-priv");
+        }
+
+        /// B-621 の 6 回目: fd の経路の `EACCES` だけを [`UnreadableOnTheWay`] にする（ほかの誤りはそのまま）
+        #[test]
+        fn only_a_denied_walk_becomes_unreadable_on_the_way() {
+            let e = unreadable_if_denied(io::Error::from_raw_os_error(libc::EACCES));
+            assert!(is_unreadable_on_the_way(&e), "{e}");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let e = unreadable_if_denied(io::Error::from_raw_os_error(libc::ENOENT));
+            assert!(!is_unreadable_on_the_way(&e));
+            assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+            let e = unreadable_if_denied(crate::cache::resolve::leaves_root());
+            assert!(!is_unreadable_on_the_way(&e));
+            assert!(crate::cache::resolve::is_leaves_root(&e));
         }
     }
 
