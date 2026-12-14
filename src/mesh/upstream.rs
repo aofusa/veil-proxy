@@ -580,6 +580,19 @@ pub fn h1_take(p: &Picked) -> Option<(UpIo, u32)> {
 
 /// HTTP/1.1 の接続を返す。
 pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
+    // B-661: TLS のセッションが応答を読む間に close_notify を受けた接続（上流が応答の最後のレコードのすぐ後ろに送り、TCP は
+    // 開けたまま）は返さない。ソケットに読めるものが残らないので、取り出すときの `still_open` は開いていると見て渡し、次の
+    // 要求が書いた先で EOF を読んで 503 になった。印は読み取りが立てる F-282 の `eof_was_clean`（TLS は close_notify を
+    // 受けたか）。`UpIo` の `eof_was_clean` は中のストリームへ渡さず既定の真を返すので、中の TLS のストリームで見る
+    let closed = match &io {
+        UpIo::Plain(_) => false,
+        UpIo::Tls(s) => AsyncReadRent::eof_was_clean(&**s),
+        #[cfg(feature = "mesh-linkerd")]
+        UpIo::Tracked(s, _) => AsyncReadRent::eof_was_clean(&**s),
+    };
+    if closed {
+        return;
+    }
     if p.cfg.max_requests_per_conn > 0 && uses >= p.cfg.max_requests_per_conn {
         return;
     }
@@ -746,6 +759,40 @@ mod tests {
         assert_eq!(
             pick(&e, None, None, &[]).err(),
             Some(ResponseFlag::NoHealthyUpstream)
+        );
+    }
+
+    /// B-661: TLS のセッションが応答と一緒に close_notify を受けた接続（上流が応答の最後のレコードのすぐ後ろに 1 回の書き込みで
+    /// 送り、TCP は開けたまま）は、HTTP/1.1 のプールへ返さない（取り出せないので、次の要求は新しい接続で送る）。受けていない
+    /// 接続は返して、次に取り出せる。以前は `h1_put` が要求の数とプールの大きさしか見ず、`still_open` も読めるものの無い
+    /// ソケットを開いていると見たので、次の要求がその接続へ書いて EOF を読み 503 になった
+    #[cfg(unix)]
+    #[test]
+    fn b661_h1_put_drops_tls_connection_that_received_close_notify() {
+        use crate::pool::idle_tls_test_util as util;
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let s = slot_with(vec!["127.0.0.1:9"], LbPolicy::RoundRobin);
+        let mut wrong = Vec::new();
+        for close_notify in [false, true] {
+            let picked = pick(&s, None, None, &[]).unwrap();
+            let p = util::prepare(util::Sent::Nothing);
+            let mut upstream = p.upstream.expect("upstream kept open");
+            upstream.respond(close_notify);
+            // メッシュと同じく `UpIo` を通して応答を読む（読み取りが close_notify の印を立てる）
+            let tls = ClientTls::for_test(p.ours, p.client);
+            let io = util::read_response(UpIo::Tls(Box::new(tls)));
+            h1_put(&picked, io, 1);
+            let taken = h1_take(&picked).is_some();
+            if taken == close_notify {
+                wrong.push(format!("close_notify {close_notify}: taken={taken}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the mesh HTTP/1.1 pool decided wrongly: {wrong:?}"
         );
     }
 

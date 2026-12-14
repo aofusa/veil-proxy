@@ -1877,4 +1877,280 @@ mod tests {
         let acc = BytesMut::from(&b"0\r\n\r\n"[..]);
         assert_eq!(buffered_body(&acc, Framing::Chunked), Some(5));
     }
+
+    /// B-661: TLS の上流が keep-alive の応答と close_notify を 1 回の書き込みで送り、TCP は開けたままにしたとき、次の要求は
+    /// その接続を使い続けず、新しい接続で送って通る。以前は応答の後にプールへ返した接続を次の要求が取り出し、閉じた
+    /// セッションへ要求を書いて応答を待ち、期限（ここでは 3 秒）で 504 になった（期限が無ければ上流が TCP を閉じるまで待つ）
+    #[cfg(unix)]
+    #[test]
+    // 理由付き allow: 試験の上流と下流を同期のソケットとスレッドで作る（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b661_tls_upstream_close_notify_with_response_is_not_reused() {
+        use crate::mesh::model::*;
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::sync::atomic::AtomicBool;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        // 自己署名の localhost の証明書（TLS 1.3）
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let provider = Arc::new(crate::tls_provider::provider::default_provider());
+        let cert = ck.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+        );
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        // 上流: 接続ごとに要求の見出しを 1 つ読み、応答と close_notify を 1 回の書き込みで送る。TCP は試験の終わりまで
+        // 開けておき、後から届く要求は読まない。受けた接続の数を返す
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let upstream = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let mut sock = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(e) => panic!("accept: {e}"),
+                    };
+                    sock.set_nonblocking(false).unwrap();
+                    sock.set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut conn = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+                    while conn.is_handshaking() {
+                        conn.complete_io(&mut sock).unwrap();
+                    }
+                    // 握手の最後の読み取りに要求が入っていることがあるので、読む前に復号済みの平文を見る
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        while let Ok(n @ 1..) = conn.reader().read(&mut buf) {
+                            req.extend_from_slice(&buf[..n]);
+                        }
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        while conn.wants_write() {
+                            conn.write_tls(&mut sock).unwrap();
+                        }
+                        assert!(
+                            conn.read_tls(&mut sock).unwrap() > 0,
+                            "EOF before the request"
+                        );
+                        conn.process_new_packets().unwrap();
+                    }
+                    conn.writer().write_all(RESPONSE).unwrap();
+                    conn.send_close_notify();
+                    let mut out = Vec::new();
+                    while conn.wants_write() {
+                        conn.write_tls(&mut out).unwrap();
+                    }
+                    sock.write_all(&out).unwrap();
+                    held.push(sock);
+                }
+                held.len()
+            })
+        };
+
+        // 上流のクラスタ（TLS・HTTP/1.1）へ全部の要求を送るルート
+        let cluster = Arc::new(ClusterSlot::new("b661"));
+        let tls = Arc::new(UpstreamTls {
+            sni: "localhost".into(),
+            san_matchers: Vec::new(),
+            tcp: client_cfg.clone(),
+            h1: client_cfg.clone(),
+            h2: client_cfg,
+            mesh_mtls: false,
+            transport: None,
+            principal: None,
+        });
+        cluster.cfg.store(Arc::new(Some(Arc::new(ClusterCfg {
+            name: "b661".into(),
+            kind: ClusterKind::Eds,
+            lb: LbPolicy::RoundRobin,
+            connect_timeout: Duration::from_secs(5),
+            bind: None,
+            tls_matches: Vec::new(),
+            tls_default: Some(tls),
+            auto_sni: false,
+            proto: UpstreamProto::Http1,
+            idle_timeout: Duration::from_secs(60),
+            max_requests_per_conn: 0,
+            outlier: None,
+            max_connections: 1024,
+            max_pending: 1024,
+            max_requests: 1024,
+            max_retries: 3,
+            service_host: Default::default(),
+            service_name: Default::default(),
+            service_namespace: Default::default(),
+            eds_name: "b661".into(),
+            svc_labels: None,
+            port_override: None,
+        }))));
+        cluster
+            .endpoints
+            .store(Arc::new(EndpointSet::new(vec![MeshEndpoint::new(up_addr)])));
+        let action = Arc::new(ForwardAction {
+            target: ClusterTarget::Single(cluster),
+            timeout: Some(Duration::from_secs(3)),
+            idle_timeout: None,
+            retry: None,
+            prefix_rewrite: None,
+            regex_rewrite: None,
+            host_rewrite: None,
+            auto_host_rewrite: false,
+            mirrors: Vec::new(),
+            hash: Vec::new(),
+            websocket: None,
+            connect_terminate: false,
+            cluster_not_found: 503,
+        });
+        let mut table = RouteTable::empty("t");
+        table.vhosts.push(VirtualHost {
+            name: "*".into(),
+            routes: vec![MeshRoute {
+                name: "r".into(),
+                path: PathMatch::Any,
+                case_sensitive: true,
+                headers: Vec::new(),
+                query: Vec::new(),
+                fraction: None,
+                grpc_only: false,
+                action: RouteAction::Forward(action),
+                request_ops: HeaderOps::default(),
+                response_ops: HeaderOps::default(),
+                operation: Bytes::new(),
+                fault: None,
+                cors: None,
+                rbac: None,
+            }],
+            request_ops: HeaderOps::default(),
+            response_ops: HeaderOps::default(),
+            include_attempt_count: false,
+            retry: None,
+            cors: None,
+            fault: None,
+        });
+        table.catch_all = Some(0);
+        let hcm = Arc::new(HttpCm {
+            stat_prefix: "b661".into(),
+            routes: RouteRef::Inline(Arc::new(table)),
+            codec: Codec::Auto,
+            server_name: Bytes::new(),
+            xfcc: XfccMode::Sanitize,
+            xfcc_subject: false,
+            xfcc_uri: false,
+            xfcc_dns: false,
+            generate_request_id: false,
+            use_remote_address: false,
+            xff_num_trusted_hops: 0,
+            path_normalization: Default::default(),
+            websocket: false,
+            filters: Vec::new(),
+            peer_metadata: false,
+            istio_alpn: false,
+            direction: Direction::Outbound,
+            stream_idle_timeout: None,
+            trace_sampling: 0,
+            access_logs: Vec::new(),
+            tracer: None,
+            linkerd: false,
+        });
+
+        // 下流: 同じ接続で要求を 2 つ順に送り、応答を 1 つずつ読む（見出しの Content-Length まで）
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, peer) = l.accept().unwrap();
+        s.set_nonblocking(true).unwrap();
+        let client = std::thread::spawn(move || {
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut responses = Vec::new();
+            for _ in 0..2 {
+                c.write_all(b"GET /b661 HTTP/1.1\r\nHost: svc\r\n\r\n")
+                    .unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = text[..end]
+                        .split("\r\n")
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                responses.push(String::from_utf8_lossy(&got).into_owned());
+            }
+            responses
+        });
+        let ctx = ConnCtx {
+            hcm,
+            direction: Direction::Outbound,
+            orig_dst: None,
+            peer,
+            tls: false,
+            peer_principal: None,
+            peer_cert_hash: None,
+            peer_dns: Vec::new(),
+            sni: None,
+            relookup: None,
+            table_version: 0,
+            stats: false,
+        };
+        crate::runtime::block_on(async move {
+            // SAFETY: 所有権を移す
+            let io = unsafe { crate::runtime::tcp::TcpStream::from_raw_fd(s.into_raw_fd()) };
+            serve(io, Vec::new(), Arc::new(ctx)).await;
+        });
+        let responses = client.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let connections = upstream.join().unwrap();
+        for (i, r) in responses.iter().enumerate() {
+            assert!(
+                r.starts_with("HTTP/1.1 200") && r.ends_with("\r\n\r\nok"),
+                "response {i}: {r:?}"
+            );
+        }
+        assert_eq!(
+            connections, 2,
+            "the second request must use a new connection"
+        );
+    }
 }

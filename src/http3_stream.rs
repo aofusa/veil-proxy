@@ -3350,6 +3350,54 @@ mod tests {
         );
     }
 
+    /// B-661: 応答を読む間に close_notify を受けた上流の TLS の接続（上流が応答の最後のレコードのすぐ後ろに 1 回の書き込みで
+    /// 送り、TCP は開けたまま）は `is_clean` が偽（プールへ返さない）。受けていない接続は真
+    #[cfg(unix)]
+    #[test]
+    fn b661_h3_backend_is_not_clean_after_close_notify() {
+        use crate::pool::idle_tls_test_util as util;
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let mut wrong = Vec::new();
+        for close_notify in [false, true] {
+            let p = util::prepare(util::Sent::Nothing);
+            let mut upstream = p.upstream.expect("upstream kept open");
+            upstream.respond(close_notify);
+            let io = BackendIo::Tls(Box::new(TlsBackend::new(
+                p.ours,
+                Some(p.client),
+                Vec::new(),
+            )));
+            let io = crate::runtime::block_on(async move {
+                crate::runtime::time::timeout(Duration::from_secs(10), async move {
+                    let mut got = Vec::new();
+                    while !got.ends_with(b"\r\n\r\nok") {
+                        let (r, b) = io.read_into(Vec::with_capacity(4096)).await;
+                        let n = r.expect("read the response");
+                        assert!(n > 0, "EOF after {:?}", String::from_utf8_lossy(&got));
+                        got.extend_from_slice(&b[..n]);
+                    }
+                    assert_eq!(got, util::RESPONSE);
+                    io
+                })
+                .await
+                .expect("the response did not arrive")
+            });
+            if io.is_clean() == close_notify {
+                wrong.push(format!(
+                    "close_notify {close_notify}: clean={}",
+                    io.is_clean()
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "BackendIo::is_clean decided wrongly: {wrong:?}"
+        );
+    }
+
     /// B-661: kTLS へ移った上流の接続（rustls のセッションが無い）に見えている未読のバイトは、上流が書いた古い応答
     /// （カーネルは平文だけを返し、制御のレコードは `MSG_PEEK` が `EIO` で返す）: 取り出さない・返さない。アイドルの
     /// 接続は取り出す・返す

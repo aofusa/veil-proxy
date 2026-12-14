@@ -118,8 +118,17 @@
   （`h3_pool_put_unused`）で同じ判定にする。TLS の接続を未読のデータで一律に使い続けると、上流が close_notify を送って
   閉じた接続で本文のある要求が 502 になり、上流が書いた 408 を次の要求の応答として返した（B-661）。
 - 応答を読む間に close_notify を受けた TLS の上流の接続（上流が最後のレコードのすぐ後ろに送り、TCP は開けたまま）は
-  プールへ返さない（`HttpsConnectionPool::put`・HTTP/3 の上流の `is_clean`。印は読み取りが立てる F-282 の
-  `eof_was_clean`）。ソケットに未読のバイトが残らないので、取り出すときの `MSG_PEEK` では見分けられない（B-661）。
+  プールへ返さない。印は読み取りが立てる F-282 の `eof_was_clean`。ソケットに未読のバイトが残らないので、取り出すときの
+  `MSG_PEEK`・`poll` では見分けられない（B-661）。プールごとに:
+  - `HTTPS_POOL`: `HttpsConnectionPool::put` の最初で、ストリームの `eof_was_clean` を見る。
+  - HTTP/3 の上流のプール: 応答の後に返す前の `BackendIo::is_clean` が、TLS の close_notify の印と復号済みの平文の残り（B-104）を
+    見る。
+  - メッシュの HTTP/1.1 のプール: `mesh::upstream::h1_put` の最初で、中の TLS のストリーム（`UpIo::Tls`・`mesh-linkerd` の
+    `UpIo::Tracked`）の `eof_was_clean` を見る。`UpIo` の `eof_was_clean` は中へ渡さず既定の真を返すので、`UpIo` では呼ばない。
+    平文の接続は見ない。
+  - 多重化の接続（`H2_MUX_POOL`・メッシュの `H2_POOL`・`HBONE_POOL`）: 返す処理が無い。接続ごとのアクタが読み続け、GOAWAY で
+    新しいストリームを割り当てなくなり（`has_capacity`）、TCP の EOF・読み取りの誤りで閉じた印（`is_dead`）が立つ。
+  - 新しいプールを足すときも、返す処理を持つなら同じ確かめを入れる。
 - HTTP/1.1 で応答の後に閉じるときは、上流の応答ヘッダを流す経路でも `Connection: close` にする（`compress::set_h1_close`。
   閉じるかどうかを応答ヘッダを作る箇所まで渡す。付けないとクライアントは閉じられる接続で次の要求を送る。B-360）。
 - HTTP/1.1 で要求の本文を全部読まずに答える出口は、`Connection: close` で返し、ストリームに読み捨ての印を付ける

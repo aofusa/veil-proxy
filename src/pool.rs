@@ -498,8 +498,9 @@ fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) ->
 
 /// B-661: TLS のレコードの見出しの大きさ（種別 1・版 2・長さ 2 バイト）
 const TLS_RECORD_HEADER_LEN: usize = 5;
-/// B-661: レコードの本文の長さの上限（rustls が受け付ける上限と同じ 2^14 + 2048。TLS 1.3 は 2^14 + 256 でこれより小さい）
-const TLS_RECORD_MAX_LEN: usize = (1 << 14) + 2048;
+/// B-661: レコードの本文の長さの限り。rustls（`MAX_PAYLOAD`）と同じく、この値以上の長さは断る（受け付けるのは
+/// 2^14 + 2047 まで。TLS 1.3 の上限 2^14 + 256 はこれより小さく、rustls が別に確かめる）
+const TLS_RECORD_LEN_LIMIT: usize = (1 << 14) + 2048;
 
 /// B-661: [`tls_unread_only_handshake`] が読んだバイトを TLS のレコードの並びとして追い、読んだところがレコードの境目かを
 /// 見る（その関数のスタックの上だけに置く）
@@ -531,7 +532,7 @@ impl TlsRecordEdge {
                 let [kind, major, _, hi, lo] = self.head;
                 let len = usize::from(u16::from_be_bytes([hi, lo]));
                 // 種別は change_cipher_spec・alert・handshake・application_data（20〜23）、版の上位のバイトは 3
-                if !(20..=23).contains(&kind) || major != 3 || len > TLS_RECORD_MAX_LEN {
+                if !(20..=23).contains(&kind) || major != 3 || len >= TLS_RECORD_LEN_LIMIT {
                     return false;
                 }
                 self.body_left = len;
@@ -2299,6 +2300,16 @@ pub(crate) mod idle_tls_test_util {
     }
 
     impl Upstream {
+        /// 頼まれる前に [`RESPONSE`] を書いたことにする（`close_notify` なら、その最後のレコードのすぐ後ろに close_notify を
+        /// 付けて 1 回の書き込みで送る。TCP は開けたまま）。試験は [`read_response`] でこの応答を読む
+        pub(crate) fn respond(&mut self, close_notify: bool) {
+            self.server.writer().write_all(RESPONSE).unwrap();
+            if close_notify {
+                self.server.send_close_notify();
+            }
+            self.sock.write_all(&take_tls(&mut self.server)).unwrap();
+        }
+
         /// 要求の見出しを 1 つ読んで [`RESPONSE`] を返すスレッドを起こす。スレッドは受けた要求（平文）を返す
         pub(crate) fn answer_one(self) -> std::thread::JoinHandle<Vec<u8>> {
             let Upstream {
@@ -2324,6 +2335,26 @@ pub(crate) mod idle_tls_test_util {
                 req
             })
         }
+    }
+
+    /// `s` から [`RESPONSE`] を読み終えるまで、非同期のランタイムの上で読み（10 秒まで）、`s` を返す。読み取りの経路が
+    /// close_notify の印（`eof_was_clean`）を立てるところまで通す。呼ぶ前に [`runtime_available`] を確かめる
+    pub(crate) fn read_response<S: crate::runtime::io::AsyncReadRent + 'static>(mut s: S) -> S {
+        crate::runtime::block_on(async move {
+            crate::runtime::time::timeout(Duration::from_secs(10), async move {
+                let mut got = Vec::new();
+                while !got.ends_with(b"\r\n\r\nok") {
+                    let (r, b) = s.read(Vec::with_capacity(4096)).await;
+                    let n = r.expect("read the response");
+                    assert!(n > 0, "EOF after {:?}", String::from_utf8_lossy(&got));
+                    got.extend_from_slice(&b[..n]);
+                }
+                assert_eq!(got, RESPONSE);
+                s
+            })
+            .await
+            .expect("the response did not arrive")
+        })
     }
 
     /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では、要求の往復を確かめずに飛ばす）
@@ -2415,6 +2446,34 @@ mod b661_https_pool_tests {
         );
     }
 
+    /// `HttpsConnectionPool::put` は、応答を読む間に close_notify を受けた接続（上流が応答の最後のレコードのすぐ後ろに
+    /// 1 回の書き込みで送り、TCP は開けたまま）を返さない。受けていない接続は返す
+    #[test]
+    fn b661_https_pool_put_drops_connection_that_received_close_notify() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let key = "b661.put:443";
+        let mut wrong = Vec::new();
+        for close_notify in [false, true] {
+            let p = util::prepare(util::Sent::Nothing);
+            let mut upstream = p.upstream.expect("upstream kept open");
+            upstream.respond(close_notify);
+            let stream = util::read_response(ClientTls::for_test(p.ours, p.client));
+            let mut pool = HttpsConnectionPool::new();
+            pool.put(key, stream, 8, 30);
+            let pooled = pool.connections.get(key).is_some_and(|q| !q.is_empty());
+            if pooled == close_notify {
+                wrong.push(format!("close_notify {close_notify}: pooled={pooled}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "HttpsConnectionPool::put decided wrongly: {wrong:?}"
+        );
+    }
+
     /// kTLS で受信している接続（rustls のセッションが無い）に見えている未読のバイトは、上流が書いた古い応答
     /// （制御のレコードは `MSG_PEEK` が `EIO` で返す）: 取り出さない。アイドルの接続は取り出す
     #[cfg(veil_ktls)]
@@ -2496,9 +2555,11 @@ mod tests {
             assert!(edge.follow(&wire[cut..]));
             assert!(edge.at_boundary(), "cut at {cut}");
         }
-        for bad in [[24u8, 3, 3, 0, 1], [23, 2, 3, 0, 1], [23, 3, 3, 0x48, 0x01]] {
+        // 長さは rustls と同じく 2^14 + 2048（0x4800）から断り、2^14 + 2047 は受け付ける
+        for bad in [[24u8, 3, 3, 0, 1], [23, 2, 3, 0, 1], [23, 3, 3, 0x48, 0x00]] {
             assert!(!TlsRecordEdge::default().follow(&bad), "{bad:?}");
         }
+        assert!(TlsRecordEdge::default().follow(&[23, 3, 3, 0x47, 0xff]));
     }
 
     // B-16: splice パイプの checkout/return プールの回帰テスト。

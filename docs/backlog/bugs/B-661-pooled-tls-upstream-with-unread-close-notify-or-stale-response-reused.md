@@ -1,7 +1,9 @@
 # B-661: プールの TLS の上流の接続が、読んでいない close_notify・古い応答を抱えたまま次の要求に使われる
 
 **状態: 修正済み（2026-12-13。第 11 波の HTTP/3 の第 2 回の修正の見直しの指摘。修正の前からある。単体試験と自己完結型 E2E で確かめた。
-2026-12-14 に見直しの指摘で、レコードの途中で読み終えた接続・応答と一緒に close_notify を受けた接続・試験の補助の NetBSD を直した）**
+2026-12-14 に見直しの指摘で、レコードの途中で読み終えた接続・応答と一緒に close_notify を受けた接続・試験の補助の NetBSD を直した。
+2026-12-14 の 2 回目の見直しの指摘で、メッシュの HTTP/1.1 のプールの応答と一緒に close_notify を受けた接続と、レコードの長さの
+限りの比べ方を直した）**
 
 ## 事象
 
@@ -56,10 +58,11 @@
   - 握手のレコード（NewSessionTicket・KeyUpdate）だけが、読んだものがレコードの境目で終わるところまで届いていれば真。
     読んだバイトの見出し（5 バイト: 種別・版・長さ）を `TlsRecordEdge`（スタックの上の見出しの 5 バイトと本文の残りの数）で
     追い、`recv` が空になったときにレコードの途中なら偽、見出しが TLS のレコードに見えない（種別が 20〜23 でない・版の上位が 3
-    でない・長さが 2^14 + 2048 を超える）ときも偽。TLS 1.3 の暗号化したレコードは外側の種別が全部 application_data なので、
+    でない・長さが 2^14 + 2048 以上）ときも偽。TLS 1.3 の暗号化したレコードは外側の種別が全部 application_data なので、
     途中までのレコードが NewSessionTicket か、上流が書いた大きな応答の最初の断片かは残りが届くまで分からない（第 1 回の修正は
     途中までのレコードを rustls に残して使い続けたので、大きな 408 等の最初の断片だけが届いていた接続を使い、次の要求でその
-    応答を読み得た）。rustls がこの前からレコードの途中を持っていた（読んだバイトがその続きから始まる）ときも、最初の見出しが
+    応答を読み得た）。長さの限りは rustls（`MAX_PAYLOAD`）と同じく 2^14 + 2048 以上を断る（`TLS_RECORD_LEN_LIMIT`。2 回目の
+    見直しの前は 2^14 + 2048 ちょうどを通し、rustls より 1 バイト緩かった）。rustls がこの前からレコードの途中を持っていた（読んだバイトがその続きから始まる）ときも、最初の見出しが
     TLS のレコードに見えずに偽になる。
   - 読むのは 8 KiB × 4 回（32 KiB）までで、その次の 1 回にまだ届いていれば偽。バッファはスタックの配列で、確保しない。io_uring
     のオペコードは使わない（`peek_pooled_peer` と同じ `recv`）。読んだレコードは接続の rustls のセッションへ渡したので、使い続ける
@@ -79,6 +82,15 @@
   `h3_pool_get` が取り出すたびに計算していた `matches!(entry.io, BackendIo::Plain(_))` は無くなった。
   - `BackendIo::is_clean`（プールへ返す 3 か所〈応答の後の 2 か所と B-616 の切れた要求〉の条件）は、TLS で close_notify を
     受けた（`TlsBackend::close_notify`。F-282 の印）接続も偽にする（上の `HttpsConnectionPool::put` と同じ理由）。
+- `src/mesh/upstream.rs`（2 回目の見直し）: `h1_put`（メッシュの HTTP/1.1 のプール `H1_POOL` へ返す。`src/mesh/http1.rs` の
+  HTTP/1.1 のクライアントの応答の後と、`src/mesh/h2.rs` の HTTP/2 のクライアント → HTTP/1.1 の上流の応答の後の 2 か所が呼ぶ）の
+  最初で、TLS の接続が応答を読む間に close_notify を受けていれば返さずに捨てる。印は中の TLS のストリーム（`UpIo::Tls`、
+  `mesh-linkerd` では `UpIo::Tracked` も）の `eof_was_clean`。`UpIo` の `AsyncReadRent` は `eof_was_clean` を中へ渡さず既定の
+  真を返すので、`UpIo` では呼ばない（中へ渡すように変えると、平文の接続も EOF の扱いが変わる）。平文の接続（`UpIo::Plain`）は
+  見ない。前は要求の数の上限とプールの大きさしか見ず、取り出すときの `still_open`（`poll(POLLIN | POLLRDHUP)`）も読めるものの
+  無いソケットを開いていると見たので、次の要求をその接続へ書き、閉じたセッションの応答を待った（ユーザー空間の rustls の読み
+  取りは close_notify を EOF として返さず TCP の終わりを待つ。上流が TCP を閉じれば、本文を手元に持つ要求は上流の失敗に数えて
+  送り直し、ほかは 503。閉じなければルートの期限で 504、期限が無ければ待ち続ける）。
 
 ### ホットパス
 
@@ -95,9 +107,13 @@
     （ストリームの `close_notify: bool` を 1 回読んで比べる。`eof_was_clean` は 1 行の関数で、`put` の中に展開される見込み）。
   - `BackendIo::is_clean`: 前は TLS が `t.drained.borrow().is_empty()`。後は `!t.close_notify.get() && t.drained.borrow().is_empty()`
     （`Cell<bool>` を 1 回読んで比べる。平文の枝は変わらない）。
-  - どちらも、同じ構造体のすぐ使うフィールドの読み 1 回と分岐 1 つ（命令で 2〜3）で、確保・syscall・ログは足していない。
-    平文の上流（`HTTP_POOL`・平文の `BackendIo`）の経路は変わらない。計測の道具（`tools/perf/proxy_ab.py` ほか）には TLS の
-    上流を測る場合が無い（上流は平文の nginx）ので、命令数は上の読みで見積もった。
+  - メッシュの `h1_put`（2 回目の見直し）: 前は要求の数の上限の比べから始まった。後はその前に `UpIo` の判別子で分け、TLS の
+    接続は中のストリームの `close_notify: bool` を 1 回読んで比べる（`Box` の先の構造体。`eof_was_clean` は 1 行の関数）。平文の
+    接続は判別子の比べと分岐 1 つだけで、フラグは読まない。
+  - どれも、同じ構造体のすぐ使うフィールドの読み 1 回と分岐 1 つ（命令で 2〜3）で、確保・syscall・ログは足していない。
+    平文の上流（`HTTP_POOL`・平文の `BackendIo`）の経路は変わらない。メッシュの平文の接続は判別子の比べ 1 つが増えた。計測の道具（`tools/perf/proxy_ab.py` ほか）には TLS の
+    上流を測る場合が無い（上流は平文の nginx）ので、命令数は上の読みで見積もった。メッシュは計測の道具（`tools/k8s/mesh-bench.sh`）が kind の
+    クラスタを要るので測っていない。
 
 ### プールごとの扱い
 
@@ -108,11 +124,22 @@
   `h3_pool_put_unused`）に上の判定。応答の後に返す `h3_pool_put` の前の `is_clean` は、復号済みの平文の残り（B-104）に加えて
   close_notify を受けたかを見る。
 - 平文の HTTP のプール（`HTTP_POOL`）: 前と同じ（未読のデータで捨てる。閉包は `|| false`）。
-- HTTP/2 の上流の多重化接続（`src/http2/upstream_mux.rs` の `H2_MUX_POOL`・メッシュの `HBONE_POOL`）: 変えていない。接続ごとの
-  アクタが読み続けるので、NewSessionTicket・close_notify・GOAWAY はアイドルの間にも読まれ、閉じた接続は取り出されない。
-- メッシュの HTTP/1.1 のプール（`src/mesh/upstream.rs` の `H1_POOL`）: 変えていない。`still_open`（`poll(POLLIN | POLLRDHUP)`）が
-  TLS の接続も未読のデータで捨てるので、古い応答・close_notify の接続は使わない（遅れて届いた NewSessionTicket だけの接続も
-  捨てるが、つなぎ直すだけ）。
+- HTTP/2 の上流の多重化接続（`src/http2/upstream_mux.rs` の `H2_MUX_POOL`、メッシュの `src/mesh/upstream.rs` の `H2_POOL`・
+  `src/mesh/hbone.rs` の `HBONE_POOL`）: 変えていない。返す処理が無く（要求はストリームを開くだけで、接続はプールに置いたまま）、
+  接続ごとのアクタがアイドルの間も読み続ける。GOAWAY を読めば新しいストリームを割り当てなくなり（`has_capacity` が偽）、TCP の
+  EOF・読み取りの誤りで閉じた印（`is_dead`）が立つ。プールから選ぶときはどれもこの 2 つを見るので、上流が GOAWAY を送った・TCP を
+  閉じた接続は使わない。残り（直していない。別の不具合として報告した）: ユーザー空間の rustls の読み取り（`KtlsClientStream` の
+  `TlsMode::Rustls`・`SimpleTlsClientStream`）は close_notify を受けても EOF を返さず、ソケットの次のバイトか TCP の終わりを
+  読み取りの中で待つ（kTLS の受信は close_notify で EOF を返す）。そのため GOAWAY 無しの close_notify で TCP を開けたままの上流の
+  接続は TCP が閉じるまで閉じた印が立たず、アクタは読み取りの中で止まるので、その間に割り当てた新しいストリームは書かれない。
+  アイドルの間に平文でないレコードだけ（遅れて届いた NewSessionTicket・KeyUpdate）が届いたときも、上流が次に何か送るまで
+  同じく止まる。
+- メッシュの HTTP/1.1 のプール（`src/mesh/upstream.rs` の `H1_POOL`）: 取り出すとき（`h1_take`）は前と同じ（アイドル 1ms 以上なら
+  `still_open`〈`poll(POLLIN | POLLRDHUP)`〉で、平文・TLS とも未読のデータ・相手の終わりがあれば捨てる。古い応答・アイドルの間に
+  届いた close_notify の接続は使わない。遅れて届いた NewSessionTicket だけの接続も捨てるが、つなぎ直すだけ）。返すとき
+  （`h1_put`）は、2 回目の見直しで、応答と一緒に close_notify を受けた TLS の接続を捨てるようにした（上の `src/mesh/upstream.rs`）。
+  kTLS で受信している接続では、応答の後ろの close_notify は制御のレコードとして受信キューに残る（印は立たない）ので、取り出す
+  ときの `still_open` が捨てる（アイドル 1ms 未満で取り出すときは確かめない。B-93 の閾値と同じ）。
 - API のライブラリのクライアント（`src/api/client.rs` の `H1_POOL`）: 取り出すときに生存確認をしていない（平文・TLS とも）。
   B-661 とは別の不具合として [B-667](B-667-api-client-pool-takes-closed-or-stale-connection.md) に起票した（直していない）。
 - Proxy-Wasm の gRPC 呼び出しの接続プール（`src/wasm/host/grpc_pool.rs`。TLS・h2c、最大 60 秒）: プールにある間は誰も読まず、
@@ -146,7 +173,7 @@
     呼ぶ（`pooled_conn_reusable`・`idle_conn_alive` とも）。
   - `b661_record_edge_follows_records_split_anywhere`: `TlsRecordEdge` は 3 つのレコード（本文 3・0・300 バイト）を 1 バイトずつ・
     2 つに分けた全部の位置で渡されても、レコードの境目でだけ `at_boundary` が真。TLS のレコードに見えない見出し（種別 24・版の
-    上位 2・長さ 2^14 + 2049）は偽。
+    上位 2・長さ 2^14 + 2048）は偽で、長さ 2^14 + 2047 は受け付ける（rustls と同じ境目。2 回目の見直しで境目ちょうどにした）。
   - `b661_https_pool_tests::b661_https_pool_inspects_unread_tls_records`: socketpair の上で rustls のサーバと握手を済ませた
     `ClientTls`（`for_test`）をアイドル 5ms で `HttpsConnectionPool` に置き、`get` する。上流の側が送ったもの（`idle_tls_test_util::Sent`）
     ごとに: 何も無い・NewSessionTicket 2 枚・NewSessionTicket と返事を求める KeyUpdate → 取り出し、その接続で要求を往復させて 200。
@@ -156,6 +183,9 @@
   - 試験の補助の `plain_pair`（socketpair）は、上流の側が読み手より先に書き終える（最大は 600 枚の NewSessionTicket の約 48 KiB）
     ので両端の送受信のバッファを 256 KiB に広げる。B-636 と同じく `ENOBUFS` で断られたら（NetBSD）1/8 ずつ下げ、64 KiB でも
     断られたら落とす（第 1 回は結果を見ずに既定の大きさのまま進み、NetBSD では 600 枚の約 48 KiB の書き込みが止まって落ちる）。
+  - `b661_https_pool_tests::b661_https_pool_put_drops_connection_that_received_close_notify`（2 回目の見直し）: 上流の側が応答の
+    最後のレコードのすぐ後ろに close_notify を 1 回の書き込みで送り（TCP は開けたまま。試験の補助の `Upstream::respond`）、
+    `ClientTls` で応答を読み終えて（`read_response`）`put` すると、プールに積まない。close_notify の無い応答の後は積む。
   - `b661_https_pool_tests::b661_https_pool_drops_ktls_connection_with_unread_bytes`（`cfg(veil_ktls)`）: セッションの無い
     `KtlsClientStream`（`ktls_for_test`）は、未読の平文があれば取り出さず、アイドルなら取り出す。
 - 単体（`src/http3_stream.rs`）:
@@ -163,6 +193,15 @@
     `h3_pool_get`）の両方で。使い続けた接続は `TlsBackend` で要求を往復させる。
   - `b661_h3_pool_drops_ktls_connection_with_unread_bytes`: セッションの無い `TlsBackend` は、未読の平文があれば取り出さない・
     返さない。アイドルなら取り出す・返す。
+  - `b661_h3_backend_is_not_clean_after_close_notify`（2 回目の見直し）: 同じく応答と close_notify を 1 回で受けた `TlsBackend` を
+    `read_into` で読み終えると `is_clean` が偽、close_notify の無い応答の後は真。
+- 単体（メッシュ。`mesh` の feature。2 回目の見直し）:
+  - `mesh::upstream::tests::b661_h1_put_drops_tls_connection_that_received_close_notify`: 応答と close_notify を 1 回で受けた
+    `UpIo::Tls` を `UpIo` を通して読み終えて `h1_put` すると、`h1_take` は取り出さない。close_notify の無い応答の後は取り出す。
+  - `mesh::http1::tests::b661_tls_upstream_close_notify_with_response_is_not_reused`: メッシュの HTTP/1.1 の下流の接続の処理
+    （`mesh::http1::serve`）を、TLS の HTTP/1.1 のクラスタ（自己署名の証明書の上流をスレッドで立てる。接続ごとに要求の見出しを
+    1 つ読み、応答と close_notify を 1 回の書き込みで送り、TCP は試験の終わりまで開けておく）へ全部の要求を送るルート（期限 3 秒）
+    で動かす。同じ下流の接続で GET を 2 つ順に送り、どちらも 200 と `ok`、上流が受けた接続が 2 本であることを確かめる。
 - 自己完結型 E2E `b661_pooled_tls_upstream_closed_or_written_while_idle_is_not_reused`（`tests/standalone/parity_tests.rs`）: TLS の
   上流（`spawn_recording_tls_upstream_idle`。応答の後 500ms 次の要求が来なければ、close_notify を送って閉じる／408 を書いて
   開けたままにする。または応答の最後のレコードのすぐ後ろに close_notify を 1 回の書き込みで送り、TCP は開けたままにして、その後に
@@ -231,6 +270,37 @@ aofish（Windows の WSL2）。42c7ee4d に見直しの後の修正を当てた�
 - 試験の往復は aofish では飛ばしていない（`--nocapture` の戻した木の単体の出力に、飛ばした旨の行が無い）。
 - 回していない組: macOS・BSD・Windows（NetBSD の `plain_pair` の `ENOBUFS` の枝を含む）、FreeBSD の kTLS、
   `full,mesh-istio,mesh-linkerd` の clippy。GitHub の CI・nightly に任せる。
+
+### 2 回目の見直しの後（2026-12-14）
+
+aofish（Windows の WSL2）。42c7ee4d に 2 回目の見直しの後の修正を当てた木（rustfmt 済み）:
+
+- `cargo fmt --check`、clippy（`--all-targets -D warnings`。`full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・
+  `--no-default-features`）、`cargo doc`（`RUSTDOCFLAGS="-D warnings"`、`--no-default-features --features full,api`）が通った。
+- 単体（`--lib`。`pool::`・`http3_stream::`・`ktls_rustls::`・`simple_tls::`・`mesh::`。メッシュの feature は `full` に入って
+  いないので `full,mesh-istio,mesh-linkerd`〈epoll は `full,epoll,mesh-istio,mesh-linkerd`〉で）: io_uring・epoll とも 120 件が
+  通った。`--no-default-features`（`pool::`・`simple_tls::`）19 件も通った（HTTPS のプールの `put` の新しい試験を
+  `SimpleTlsClientStream` で含む）。
+- 自己完結型 E2E `b661_pooled_tls_upstream_closed_or_written_while_idle_is_not_reused`: io_uring・epoll とも通った（2.5 秒）。
+- 新しい・変えた試験（単体 `b661_`〈メッシュの 2 つを含む〉・`pooled_liveness_tests`・
+  `b616_unused_upstream_connection_is_pooled_only_when_alive` の 16 件をメッシュの feature で、E2E `b661_` を `full` で）を io_uring・
+  epoll でそれぞれ 20 回繰り返し、失敗 0。
+- 修正を戻した木（io_uring。メッシュの feature。試験はそのまま。メッシュの `h1_put` の close_notify の確かめ・レコードの長さの
+  比べ〈`>=` を `>` に〉・`HttpsConnectionPool::put` と `BackendIo::is_clean` の close_notify の確かめを戻す）で、新しい・変えた
+  5 つの単体試験が落ち、ほかの `b661_` の 5 つは通った:
+  - `mesh::upstream::tests::b661_h1_put_drops_tls_connection_that_received_close_notify`: `the mesh HTTP/1.1 pool decided wrongly:
+    ["close_notify true: taken=true"]`
+  - `mesh::http1::tests::b661_tls_upstream_close_notify_with_response_is_not_reused`: 2 つ目の要求が
+    `HTTP/1.1 504 Gateway Timeout`（`upstream request timeout`。プールの接続へ書き、閉じたセッションの応答をルートの期限 3 秒まで
+    待った）
+  - `pool::tests::b661_record_edge_follows_records_split_anywhere`: `[23, 3, 3, 72, 0]`（長さ 2^14 + 2048 を通した）
+  - `pool::b661_https_pool_tests::b661_https_pool_put_drops_connection_that_received_close_notify`:
+    `HttpsConnectionPool::put decided wrongly: ["close_notify true: pooled=true"]`
+  - `http3_stream::tests::b661_h3_backend_is_not_clean_after_close_notify`: `BackendIo::is_clean decided wrongly:
+    ["close_notify true: clean=true"]`
+- 試験の往復は aofish では飛ばしていない（戻した木の単体の `--nocapture` の出力に、飛ばした旨の行が無い）。
+- 回していない組: macOS・BSD・Windows、FreeBSD の kTLS、メッシュの kind の E2E（`tools/k8s/mesh-e2e.sh`）。GitHub の CI・
+  nightly に任せる。
 
 ## 関連
 
