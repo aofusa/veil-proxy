@@ -22,6 +22,9 @@
   `fcntl` で補わない（B-635）。
 - 非 unix でも型として存在するフィールドを見る分岐にも `cfg(unix)` が要る（F-170）。
 - プラットフォーム限定関数だけが使う定数にも同じ `cfg` を付ける（`allow(dead_code)` で黙らせない）。
+- 試験だけが呼ぶ関数の `cfg` の `test` は、呼ぶ試験と同じ条件にする（`cfg(any(target_os = "openbsd", target_os = "macos",
+  test))` の関数を `cfg(unix)` の試験だけが呼ぶと、Windows の試験のビルドで使われない関数になり clippy が落ちる。
+  `all(test, unix)` と書く。B-621 の 4 回目）。
 - FreeBSD の `aio` feature は使わない（B-63）。FreeBSD で `jemalloc` feature（tikv-jemalloc）は使わない
   （libthr の malloc フックを上書きして libc の jemalloc を壊す。compile_error 化済み。B-89）。NetBSD の `struct kevent` は型が違う（`make_kevent` の netbsd 版）。
 - セキュリティ機構は `target_os` で分岐: Linux = seccomp/Landlock/CBPF、FreeBSD = capsicum（cap-mode 下の静的配信・

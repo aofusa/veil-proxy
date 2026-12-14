@@ -87,10 +87,18 @@ pub(super) mod proxy_url_invalid_reason_tests {
 ///
 /// F-178: FreeBSD の capability mode 中（リロード時）は絶対パスの stat ができないため、
 /// 登録済み静的ルートの dirfd 相対で確かめる（登録外のルートはリロード前に拒否済み）。
+///
+/// 登録したディレクトリの外へ出るリンクは、ここでは「ある」とする（先は確かめられない）。ルートを組み立てるときに、起動と
+/// 同じ誤り（1 つのファイルのルートなら、名前がディレクトリの外へ出るリンクだというメッセージ）で断る（B-621 の 4 回目:
+/// 以前は「無い」として、起動と違うメッセージで断った）
 pub(super) fn file_route_path_exists(path: &Path) -> bool {
     #[cfg(target_os = "freebsd")]
     if crate::security::capsicum::is_capability_mode() {
-        return matches!(crate::security::capsicum::stat_static(path), Some(Ok(_)));
+        return match crate::security::capsicum::stat_static(path) {
+            Some(Ok(_)) => true,
+            Some(Err(e)) => crate::cache::resolve::is_leaves_root(&e),
+            None => false,
+        };
     }
     path.exists()
 }
@@ -265,7 +273,9 @@ pub(super) fn validate_sandbox_namespaces(security: &GlobalSecurityConfig) -> io
 }
 
 /// 静的配信の読める範囲をパスで限るサンドボックスのうち、この OS で効くもの（設定のキーの名前）。OpenBSD の unveil・
-/// macOS の Seatbelt・FreeBSD の Capsicum（B-621 の 3 回目。R3-B）
+/// macOS の Seatbelt・FreeBSD の capability mode（B-621 の 3 回目。R3-B）。FreeBSD は `cap_enter` を決めるのと同じ
+/// `capsicum_capability_mode` だけを見る（`enable_capsicum` だけでは読める範囲を限らない。B-621 の 4 回目: 以前は
+/// `enable_capsicum` だけの設定も断った）
 fn static_file_sandbox(security: &GlobalSecurityConfig) -> Option<&'static str> {
     #[cfg(target_os = "openbsd")]
     if security.enable_unveil {
@@ -276,8 +286,8 @@ fn static_file_sandbox(security: &GlobalSecurityConfig) -> Option<&'static str> 
         return Some("enable_sandbox_macos = true");
     }
     #[cfg(target_os = "freebsd")]
-    if security.enable_capsicum || security.capsicum_capability_mode {
-        return Some("Capsicum (enable_capsicum / capsicum_capability_mode)");
+    if security.capsicum_capability_mode {
+        return Some("capsicum_capability_mode = true");
     }
     let _ = security;
     None
@@ -1201,5 +1211,34 @@ mod r3b_single_file_root_tests {
         .unwrap();
         assert!(static_file_sandbox(&config.security).is_none());
         assert!(validate_single_file_routes_under_sandbox(&config).is_ok());
+    }
+
+    /// B-621 の 4 回目（R4-5）: FreeBSD で読める範囲を限るのは capability mode（`capsicum_capability_mode`。`cap_enter`
+    /// を決めるのと同じキー）だけ。`enable_capsicum` だけの設定は、根の直下の 1 つのファイルのルートを断らない
+    #[test]
+    fn only_capability_mode_limits_static_files_on_freebsd() {
+        let parse = |security: &str| -> Config {
+            toml::from_str(&format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+                 [security]\n{security}\n[[route]]\n[route.conditions]\npath = \"/robots.txt\"\n\
+                 [route.action]\ntype = \"File\"\npath = \"/veil-no-such-file.txt\"\n"
+            ))
+            .unwrap()
+        };
+        let capsicum_only = parse("enable_capsicum = true");
+        assert!(static_file_sandbox(&capsicum_only.security).is_none());
+        assert!(validate_single_file_routes_under_sandbox(&capsicum_only).is_ok());
+        let capability_mode = parse("enable_capsicum = true\ncapsicum_capability_mode = true");
+        let got = static_file_sandbox(&capability_mode.security);
+        if cfg!(target_os = "freebsd") {
+            assert_eq!(got, Some("capsicum_capability_mode = true"));
+            let err = validate_single_file_routes_under_sandbox(&capability_mode).unwrap_err();
+            assert!(
+                err.to_string().contains("capsicum_capability_mode = true"),
+                "{err}"
+            );
+        } else {
+            assert!(got.is_none());
+        }
     }
 }
