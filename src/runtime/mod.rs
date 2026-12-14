@@ -97,18 +97,6 @@ pub fn has_driver() -> bool {
     executor::has_driver()
 }
 
-/// このスレッドの実行器が park（io_uring は完了の待ち、reactor は poller の待ち。どちらもタイマーの満了を処理する）に
-/// 入った回数（B-601）。
-///
-/// 比べるためだけに使う（値そのものに意味は無い）。ある `await` の前後で値が同じなら、その Future は park を通らずに
-/// 終わった（その間このタスクは実行器を手放していない）。ユーザー空間の TLS の読み取りのように、データがある間は
-/// 待たずに返る操作の後で、実行器を 1 周させる（期限 0 の `sleep`）かを決めるのに使う。park を通った操作の後で
-/// `sleep` を足すと、io_uring では張ったばかりのカーネルのタイマーを外して張り直すことになる（B-72）
-#[inline]
-pub(crate) fn park_round() -> u64 {
-    executor::park_round()
-}
-
 use std::future::Future;
 
 // ====================
@@ -254,37 +242,4 @@ pub mod time {
         coarse_now, expire_idle_timeouts, sleep, timeout, timeout_idle, Elapsed, Sleep,
     };
     pub use std::time::Duration;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::time::Duration;
-
-    /// B-601: `park_round` は park を通った待ち（期限 0 の `sleep`）で進み、その場で終わる Future・`yield_now` では
-    /// 進まない（両バックエンド。閉じる前の読み捨ては、読み取りの前後でこれを比べて、park を通らなかったときだけ
-    /// 期限 0 の `sleep` で実行器を 1 周させる）
-    #[test]
-    fn park_round_advances_only_across_a_park() {
-        #[cfg(veil_rt_uring)]
-        if super::ring::IoUring::new(8, 0).is_err() {
-            eprintln!("io_uring unavailable; skipping park_round_advances_only_across_a_park");
-            return;
-        }
-        super::block_on(async {
-            let before = super::park_round();
-            async {}.await;
-            super::yield_now().await;
-            assert_eq!(
-                super::park_round(),
-                before,
-                "a ready future and yield_now must not go through park"
-            );
-            super::time::sleep(Duration::ZERO).await;
-            assert_ne!(
-                super::park_round(),
-                before,
-                "a zero-length sleep must go through park"
-            );
-        });
-    }
 }
