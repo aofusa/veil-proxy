@@ -84,6 +84,36 @@ fn storage_to_sockaddr(storage: &libc::sockaddr_storage) -> io::Result<SocketAdd
     }
 }
 
+/// ソケット `fd` の自分の側の名前（`getsockname`）。ストリームを持たない呼び出し元（HTTP/2 の要求のタスク・Proxy-Wasm の
+/// 接続の両端）が接続の fd だけで読む（B-562）。アドレスの族を先に見て、AF_UNIX は `sun_path` をそのまま返す（エラーの
+/// 文字列を作らない）
+pub fn socket_local_name(fd: RawFd) -> io::Result<crate::runtime::handle::LocalName> {
+    // SAFETY: sockaddr_storage は POD で、全ビット 0 が有効な初期値。
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: storage と len は生存する可変領域で len は storage の大きさ。fd が閉じていれば EBADF を返すだけ。
+    let ret =
+        unsafe { libc::getsockname(fd, &mut storage as *mut _ as *mut libc::sockaddr, &mut len) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if storage.ss_family as libc::c_int == libc::AF_UNIX {
+        // SAFETY: ss_family が AF_UNIX なので storage の中身は sockaddr_un。sockaddr_storage は sockaddr_un より大きく、
+        // 整列も満たす。
+        let sun = unsafe { &*(&storage as *const _ as *const libc::sockaddr_un) };
+        // `sun_path` の位置（Linux は族の 2 バイトの後、BSD・macOS は長さと族の 1 バイトずつの後）
+        let off = sun.sun_path.as_ptr() as usize - sun as *const libc::sockaddr_un as usize;
+        let n = (len as usize).saturating_sub(off).min(sun.sun_path.len());
+        let mut path = [0u8; 108];
+        for (d, s) in path.iter_mut().zip(&sun.sun_path[..n]) {
+            // `c_char` は i8 の環境と u8 の環境がある（どちらも同じビットのまま 1 バイトにする）
+            *d = s.to_ne_bytes()[0];
+        }
+        return Ok(crate::runtime::handle::LocalName::Unix { path, len: n });
+    }
+    storage_to_sockaddr(&storage).map(crate::runtime::handle::LocalName::Inet)
+}
+
 /// ノンブロッキングソケットを作成する（`O_NONBLOCK | O_CLOEXEC`）。
 ///
 /// macOS は send(2) の `MSG_NOSIGNAL` を持たないため、代わりにソケット単位の

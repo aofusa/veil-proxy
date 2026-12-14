@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use wasmtime::Store;
 
+use super::capabilities::attr_group;
 use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
 use super::exports;
@@ -64,6 +65,17 @@ fn failure_response() -> LocalResponse {
         status_code: 503,
         headers: Vec::new(),
         body: Vec::new(),
+    }
+}
+
+/// ローカル応答を取り出したときに、それを決めたフィルタが `proxy_send_local_response` で context に置いた details
+/// （`response.code_details`）を要求の並びへ渡す（B-564。ローカル応答の値には持たせない。どのモジュールも読めないルートでは
+/// context に置いていないので何もしない）。ローカル応答の経路だけが呼ぶ
+fn hand_over_code_details(sess: &Session, sessions: Option<&RequestSessions>) {
+    if let Some(s) = sessions {
+        if s.attrs() & attr_group::DETAILS != 0 {
+            s.set_code_details(sess.store.data().http_ctx.code_details.clone());
+        }
     }
 }
 
@@ -205,6 +217,10 @@ impl FilterEngine {
             method,
             client_ip,
         };
+        // B-563: 本文の長さは知らせるだけ（要求ヘッダの段には見せない。本文の段が受けた分として数える）
+        if let Some(s) = sessions {
+            s.know_request_body(body.len());
+        }
         let mut r = self
             .on_request_phases(modules, &req, headers, false, Some(body), sessions)
             .await;
@@ -319,7 +335,9 @@ impl FilterEngine {
                 .await;
             // ヘッダは変更有無に関わらず回収済み（ムーブスルー）。
             current_headers = returned;
-            if let Some(resp) = self.request_headers_outcome(module, result, end_of_stream) {
+            if let Some(resp) =
+                self.request_headers_outcome(module, result, end_of_stream, sessions)
+            {
                 return FilterResult::LocalResponse(resp);
             }
         }
@@ -336,6 +354,7 @@ impl FilterEngine {
         module: &LoadedModule,
         result: anyhow::Result<ModuleAction>,
         end_of_stream: bool,
+        sessions: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
         match result {
             Ok(ModuleAction::Continue) => None,
@@ -343,13 +362,19 @@ impl FilterEngine {
                 // 本文を待つ Pause（Envoy の StopIteration）は本文の段で続きを決めるので守れる。
                 // gRPC の呼び出しの結果・本文の無い要求の Pause は待てない（B-300）
                 if grpc || end_of_stream || !module.capabilities.allow_request_body_read {
-                    self.record_failure(module, "request_headers", "unsupported_pause", None)
+                    self.record_failure(
+                        module,
+                        "request_headers",
+                        "unsupported_pause",
+                        None,
+                        sessions,
+                    )
                 } else {
                     None
                 }
             }
             Ok(ModuleAction::LocalResponse(resp)) => Some(resp),
-            Err(e) => self.on_failure(module, "request_headers", &e),
+            Err(e) => self.on_failure(module, "request_headers", &e, sessions),
         }
     }
 
@@ -360,6 +385,7 @@ impl FilterEngine {
         module: &LoadedModule,
         result: anyhow::Result<BodyModuleResult>,
         body: bytes::Bytes,
+        sessions: Option<&RequestSessions>,
     ) -> Result<bytes::Bytes, LocalResponse> {
         let rejected = match result {
             Ok(BodyModuleResult::Continue { modified_body }) => {
@@ -367,10 +393,10 @@ impl FilterEngine {
             }
             // 本文の段は本文全体で 1 回呼ぶので、Pause は待つものが無い（B-300）
             Ok(BodyModuleResult::Pause) => {
-                self.record_failure(module, "request_body", "unsupported_pause", None)
+                self.record_failure(module, "request_body", "unsupported_pause", None, sessions)
             }
             Ok(BodyModuleResult::LocalResponse(resp)) => Some(resp),
-            Err(e) => self.on_failure(module, "request_body", &e),
+            Err(e) => self.on_failure(module, "request_body", &e, sessions),
         };
         rejected.map_or(Ok(body), Err)
     }
@@ -405,12 +431,17 @@ impl FilterEngine {
                 sessions,
             )
             .await;
+        // B-563: 本文は受けた（続けて呼んだ本文の段の context は段の入口で足した。以後の段・別に呼ぶ本文の段は要求の並びの
+        // 値を見る）
+        if let Some(b) = &body {
+            sessions.count_request_body(b.len());
+        }
         let result = match step {
             RequestStep::Logged(local) => return FilterResult::LocalResponse(local),
             RequestStep::Body(result) => {
                 // 本文の段まで呼んだ（ヘッダの段は本文を待って続いた）
                 let body = body.unwrap_or_default();
-                return match self.request_body_outcome(module, result, body) {
+                return match self.request_body_outcome(module, result, body, Some(sessions)) {
                     Ok(body) => FilterResult::Continue {
                         headers,
                         body: Some(body),
@@ -420,7 +451,9 @@ impl FilterEngine {
             }
             RequestStep::Headers(result) => result,
         };
-        if let Some(resp) = self.request_headers_outcome(module, result, end_of_stream) {
+        if let Some(resp) =
+            self.request_headers_outcome(module, result, end_of_stream, Some(sessions))
+        {
             return FilterResult::LocalResponse(resp);
         }
         let Some(body) = body else {
@@ -452,7 +485,7 @@ impl FilterEngine {
                 Some(sessions),
             )
             .await;
-        match self.request_body_outcome(module, result, body) {
+        match self.request_body_outcome(module, result, body, Some(sessions)) {
             Ok(body) => FilterResult::Continue {
                 headers,
                 body: Some(body),
@@ -690,6 +723,29 @@ impl FilterEngine {
             }
             // F-336: 応答のステータス（応答ヘッダの段の後の段の `response.code`。0 はまだ無い）
             http_ctx.response_code = s.response_status();
+            // どのモジュールも大きさ・応答の出どころを読めないルート（既定の `allowed_properties`）はここで終わる
+            // （context の値は置かず、戻しもしない。読むときに要求の属性の群を見る）
+            let attrs = s.attrs();
+            if attrs & (attr_group::DETAILS | attr_group::SIZES) != 0 {
+                Self::set_read_only_attrs(http_ctx, s, attrs);
+            }
+        } else {
+            // B-564: 要求の並びの無い context（試験等）は、前の要求のログの段の値を残さない（ログの段のローカル応答で置く）
+            http_ctx.code_details = None;
+        }
+    }
+
+    /// [`Self::set_request_attrs`] のうち、ルートのモジュールが読める群の値（B-563・B-564）。context の値は前の要求の
+    /// ものかもしれないので、群があれば必ず置き直す
+    #[inline(never)]
+    fn set_read_only_attrs(http_ctx: &mut HttpContext, s: &RequestSessions, attrs: u8) {
+        // B-564: 応答の出どころ（`response.code_details`。要求の段ではまだ無い）
+        if attrs & attr_group::DETAILS != 0 {
+            http_ctx.code_details = s.code_details();
+        }
+        // B-563: 要求の大きさ（本文の長さは本文の段が数え直す）
+        if attrs & attr_group::SIZES != 0 {
+            http_ctx.request_sizes = s.request_sizes();
         }
     }
 
@@ -1044,8 +1100,9 @@ impl FilterEngine {
         module: &LoadedModule,
         phase: &'static str,
         e: &anyhow::Error,
+        sessions: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
-        self.record_failure(module, phase, failure_reason(e), Some(e))
+        self.record_failure(module, phase, failure_reason(e), Some(e), sessions)
     }
 
     /// 失敗の扱い（`failure_policy`）を適用する（F-293）。
@@ -1053,12 +1110,16 @@ impl FilterEngine {
     /// - `fail_closed`: 503 を返す（既定）。
     /// - `fail_open`: このモジュールを飛ばして次へ進む。
     /// - `fail_reload`: 503 を返し、使い回しているインスタンスを捨てて次の要求から作り直す。
+    ///
+    /// 断るときは、要求の並び（`sessions`。応答を送らない段〈応答トレーラ〉・要求の無い呼び出しは `None`）の応答の出どころを
+    /// `wasm_fail_stream` にする（B-564。Envoy の `Context::failStream`）
     fn record_failure(
         &self,
         module: &LoadedModule,
         phase: &'static str,
         reason: &'static str,
         err: Option<&anyhow::Error>,
+        sessions: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
         let policy = module.failure_policy;
         let rejects = policy.rejects();
@@ -1086,7 +1147,15 @@ impl FilterEngine {
         if policy == super::types::FailurePolicy::FailReload {
             module.pool.reload();
         }
-        rejects.then(failure_response)
+        if !rejects {
+            return None;
+        }
+        if let Some(s) = sessions {
+            s.set_code_details(Some(super::types::CodeDetails::Static(
+                super::types::code_details::WASM_FAIL_STREAM,
+            )));
+        }
+        Some(failure_response())
     }
 
     /// 指定ヘッダコールバックを呼んで action を返す（ヘッダ系フィルタ共通）。
@@ -1343,7 +1412,10 @@ impl FilterEngine {
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
-            Settled::Local(r) => Ok(ModuleAction::LocalResponse(r)),
+            Settled::Local(r) => {
+                hand_over_code_details(&sess, sessions);
+                Ok(ModuleAction::LocalResponse(r))
+            }
             Settled::Failed(e) => Err(e),
         };
 
@@ -1453,6 +1525,7 @@ impl FilterEngine {
                     false
                 }
             };
+            hand_over_code_details(&sess, Some(sessions));
             Self::release_session(module, sess, ok, Some(sessions), true);
             sessions.set_logged();
             sessions.set_response_status(local.status_code);
@@ -1467,7 +1540,10 @@ impl FilterEngine {
         let (ok, settled) = self.settle(module, &mut sess, run).await;
         let (headers, step) = if body_step.is_some() {
             let result = match settled {
-                Settled::Local(r) => Ok(BodyModuleResult::LocalResponse(r)),
+                Settled::Local(r) => {
+                    hand_over_code_details(&sess, Some(sessions));
+                    Ok(BodyModuleResult::LocalResponse(r))
+                }
                 Settled::Failed(e) => Err(e),
                 Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
                 Settled::Continue => {
@@ -1495,7 +1571,10 @@ impl FilterEngine {
             let result = match settled {
                 Settled::Continue => Ok(ModuleAction::Continue),
                 Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
-                Settled::Local(r) => Ok(ModuleAction::LocalResponse(r)),
+                Settled::Local(r) => {
+                    hand_over_code_details(&sess, Some(sessions));
+                    Ok(ModuleAction::LocalResponse(r))
+                }
                 Settled::Failed(e) => Err(e),
             };
             // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
@@ -1600,6 +1679,7 @@ impl FilterEngine {
                             "response_headers",
                             "unsupported_pause",
                             None,
+                            sessions,
                         ) {
                             return FilterResult::LocalResponse(resp);
                         }
@@ -1609,7 +1689,7 @@ impl FilterEngine {
                     return FilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "response_headers", &e) {
+                    if let Some(resp) = self.on_failure(module, "response_headers", &e, sessions) {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -1679,7 +1759,10 @@ impl FilterEngine {
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
-            Settled::Local(r) => Ok(ModuleAction::LocalResponse(r)),
+            Settled::Local(r) => {
+                hand_over_code_details(&sess, sessions);
+                Ok(ModuleAction::LocalResponse(r))
+            }
             Settled::Failed(e) => Err(e),
         };
 
@@ -1880,6 +1963,10 @@ impl FilterEngine {
         request: Option<&RequestMeta<'_>>,
         sessions: Option<&RequestSessions>,
     ) -> BodyFilterResult {
+        // B-563: 本文の段が受けた分（Envoy の `bytesReceived`。この段から見える）
+        if let Some(s) = sessions {
+            s.count_request_body(body.len());
+        }
         let mut r = self
             .request_body_phase(modules, body, end_of_stream, request, sessions)
             .await;
@@ -1928,9 +2015,13 @@ impl FilterEngine {
                 }
                 // 本文の段は本文全体で 1 回呼ぶので、Pause は待つものが無い（B-300）
                 Ok(BodyModuleResult::Pause) => {
-                    if let Some(resp) =
-                        self.record_failure(module, "request_body", "unsupported_pause", None)
-                    {
+                    if let Some(resp) = self.record_failure(
+                        module,
+                        "request_body",
+                        "unsupported_pause",
+                        None,
+                        sessions,
+                    ) {
                         return BodyFilterResult::LocalResponse(resp);
                     }
                 }
@@ -1938,7 +2029,7 @@ impl FilterEngine {
                     return BodyFilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "request_body", &e) {
+                    if let Some(resp) = self.on_failure(module, "request_body", &e, sessions) {
                         return BodyFilterResult::LocalResponse(resp);
                     }
                 }
@@ -2055,7 +2146,10 @@ impl FilterEngine {
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
         let (ok, settled) = self.settle(module, &mut sess, run).await;
         let result = match settled {
-            Settled::Local(r) => Ok(BodyModuleResult::LocalResponse(r)),
+            Settled::Local(r) => {
+                hand_over_code_details(&sess, sessions);
+                Ok(BodyModuleResult::LocalResponse(r))
+            }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
             Settled::Continue => {
@@ -2133,9 +2227,13 @@ impl FilterEngine {
                 }
                 // 本文の段は本文全体で 1 回呼ぶので、Pause は待つものが無い（B-300）
                 Ok(BodyModuleResult::Pause) => {
-                    if let Some(resp) =
-                        self.record_failure(module, "response_body", "unsupported_pause", None)
-                    {
+                    if let Some(resp) = self.record_failure(
+                        module,
+                        "response_body",
+                        "unsupported_pause",
+                        None,
+                        sessions,
+                    ) {
                         return BodyFilterResult::LocalResponse(resp);
                     }
                 }
@@ -2143,7 +2241,7 @@ impl FilterEngine {
                     return BodyFilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "response_body", &e) {
+                    if let Some(resp) = self.on_failure(module, "response_body", &e, sessions) {
                         return BodyFilterResult::LocalResponse(resp);
                     }
                 }
@@ -2214,7 +2312,10 @@ impl FilterEngine {
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
         let (ok, settled) = self.settle(module, &mut sess, run).await;
         let result = match settled {
-            Settled::Local(r) => Ok(BodyModuleResult::LocalResponse(r)),
+            Settled::Local(r) => {
+                hand_over_code_details(&sess, sessions);
+                Ok(BodyModuleResult::LocalResponse(r))
+            }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
             Settled::Continue => {
@@ -2292,6 +2393,8 @@ impl FilterEngine {
             return;
         };
         s.set_response_status(local.status_code);
+        // B-564: 応答の出どころは、フィルタの details はローカル応答を取り出したところ（`hand_over_code_details`）、
+        // `fail_closed` の 503 は `record_failure` が要求の並びへ置いてある
         if s.logged() {
             return;
         }
@@ -2553,8 +2656,15 @@ impl FilterEngine {
         trailers: Vec<(Vec<u8>, Vec<u8>)>,
         sessions: Option<&RequestSessions>,
     ) -> FilterResult {
-        // F-336: 段そのものは今までどおり要求の並びを使わない（ローカル応答のログにだけ使う）
-        let mut r = self.request_trailers_phase(modules, trailers).await;
+        // B-563: 要求トレーラは本文の後（以後の段の大きさは本文の全体）
+        if let Some(s) = sessions {
+            s.finish_request_body();
+        }
+        // 段の context も要求の並びで開く（ほかの段と同じ要求の属性・応答の出どころを見せる。以前は要求の並びを使わず、
+        // `response.code_details` 等が無かった）
+        let mut r = self
+            .request_trailers_phase(modules, trailers, sessions)
+            .await;
         if let FilterResult::LocalResponse(local) = &mut r {
             self.log_local_response(modules, sessions, local).await;
         }
@@ -2566,6 +2676,7 @@ impl FilterEngine {
         &self,
         modules: &[ModuleRef],
         trailers: Vec<(Vec<u8>, Vec<u8>)>,
+        sessions: Option<&RequestSessions>,
     ) -> FilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules).peekable();
 
@@ -2580,7 +2691,7 @@ impl FilterEngine {
 
         for (module, config) in resolved {
             let result = self
-                .execute_on_request_trailers(module, config, &current_trailers)
+                .execute_on_request_trailers(module, config, &current_trailers, sessions)
                 .await;
 
             match result {
@@ -2591,9 +2702,13 @@ impl FilterEngine {
                 }
                 // トレーラーの段の後に待つものは無い（B-300）
                 Ok(ModuleResult::Pause) => {
-                    if let Some(resp) =
-                        self.record_failure(module, "request_trailers", "unsupported_pause", None)
-                    {
+                    if let Some(resp) = self.record_failure(
+                        module,
+                        "request_trailers",
+                        "unsupported_pause",
+                        None,
+                        sessions,
+                    ) {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -2601,7 +2716,7 @@ impl FilterEngine {
                     return FilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "request_trailers", &e) {
+                    if let Some(resp) = self.on_failure(module, "request_trailers", &e, sessions) {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -2620,9 +2735,10 @@ impl FilterEngine {
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         trailers: &[(Vec<u8>, Vec<u8>)],
+        sessions: Option<&RequestSessions>,
     ) -> anyhow::Result<ModuleResult> {
         // Create context
-        let mut sess = self.open_session(module, configuration, None).await?;
+        let mut sess = self.open_session(module, configuration, sessions).await?;
         sess.store.data_mut().http_ctx.request_trailers = trailers.to_vec();
 
         // Call proxy_on_request_trailers
@@ -2640,7 +2756,10 @@ impl FilterEngine {
         // B-299: トラップの前のローカルレスポンスも返す
         let (ok, settled) = self.settle(module, &mut sess, run).await;
         let result = match settled {
-            Settled::Local(r) => Ok(ModuleResult::LocalResponse(r)),
+            Settled::Local(r) => {
+                hand_over_code_details(&sess, sessions);
+                Ok(ModuleResult::LocalResponse(r))
+            }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(ModuleResult::Pause),
             Settled::Continue => {
@@ -2653,17 +2772,21 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_session(module, sess, ok, None, false).await;
+        self.close_session(module, sess, ok, sessions, false).await;
         result
     }
 
     /// Execute on_response_trailers callback for specified modules
     ///
     /// Called when response trailers are received (HTTP/2, gRPC).
+    ///
+    /// 段の context は要求の並び（`sessions`）で開く（ほかの段と同じ要求の属性・応答の出どころを見せる）。ローカル応答は
+    /// 送れないので、その details・失敗の 503 の出どころは要求の並びへ置かない
     pub async fn on_response_trailers_with_modules(
         &self,
         modules: &[ModuleRef],
         trailers: Vec<(Vec<u8>, Vec<u8>)>,
+        sessions: Option<&RequestSessions>,
     ) -> FilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules)
             .rev()
@@ -2681,7 +2804,7 @@ impl FilterEngine {
         // Execute in reverse order for response
         for (module, config) in resolved {
             let result = self
-                .execute_on_response_trailers(module, config, &current_trailers)
+                .execute_on_response_trailers(module, config, &current_trailers, sessions)
                 .await;
 
             match result {
@@ -2692,9 +2815,13 @@ impl FilterEngine {
                 }
                 // トレーラーの段の後に待つものは無い（B-300）
                 Ok(ModuleResult::Pause) => {
-                    if let Some(resp) =
-                        self.record_failure(module, "response_trailers", "unsupported_pause", None)
-                    {
+                    if let Some(resp) = self.record_failure(
+                        module,
+                        "response_trailers",
+                        "unsupported_pause",
+                        None,
+                        None,
+                    ) {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -2702,7 +2829,7 @@ impl FilterEngine {
                     return FilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "response_trailers", &e) {
+                    if let Some(resp) = self.on_failure(module, "response_trailers", &e, None) {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -2721,9 +2848,10 @@ impl FilterEngine {
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         trailers: &[(Vec<u8>, Vec<u8>)],
+        sessions: Option<&RequestSessions>,
     ) -> anyhow::Result<ModuleResult> {
         // Create context
-        let mut sess = self.open_session(module, configuration, None).await?;
+        let mut sess = self.open_session(module, configuration, sessions).await?;
         sess.store.data_mut().http_ctx.response_trailers = trailers.to_vec();
 
         // Call proxy_on_response_trailers
@@ -2754,7 +2882,7 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_session(module, sess, ok, None, false).await;
+        self.close_session(module, sess, ok, sessions, false).await;
         result
     }
 
@@ -3177,17 +3305,48 @@ impl FilterEngine {
     // の `BufferType::DownstreamData=2`/`UpstreamData=3` 経由でデータを読み書きする。
     // ========================================================================
 
-    /// Execute `proxy_on_new_connection` for specified modules（接続確立時に 1 回）。
-    pub async fn on_new_connection_with_modules(&self, modules: &[ModuleRef]) -> NetworkAction {
+    /// L4 の接続の両端（`source.*`・`destination.*`。B-562）。リスナーのモジュールのどれかがそれを読めるときだけ、接続ごとに
+    /// 1 回作る（自分の側は `destination.*` を読めるときだけ `getsockname` する）。HTTP の要求と同じく IPv4 射影のアドレスは
+    /// IPv4 に、Unix ドメインソケットはソケットの名前にする（[`crate::wasm::ConnAddrs::accepted`]）
+    pub fn network_conn(
+        &self,
+        modules: &[ModuleRef],
+        peer: std::net::SocketAddr,
+        fd: crate::runtime::handle::RawFd,
+    ) -> Option<Arc<crate::wasm::ConnAddrs>> {
+        let attrs = modules
+            .iter()
+            .filter_map(|m| self.registry.loaded_module(&m.name))
+            .fold(0u8, |a, lm| a | lm.capabilities.attr_groups());
+        if attrs & (attr_group::SOURCE | attr_group::DESTINATION) == 0 {
+            return None;
+        }
+        Some(Arc::new(crate::wasm::ConnAddrs::accepted(
+            peer,
+            Some(fd),
+            attrs & attr_group::DESTINATION != 0,
+        )))
+    }
+
+    /// Execute `proxy_on_new_connection` for specified modules（接続確立時に 1 回）。`conn` は接続の両端
+    /// （[`Self::network_conn`]。どのモジュールも読めなければ `None`）
+    pub async fn on_new_connection_with_modules(
+        &self,
+        modules: &[ModuleRef],
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
+    ) -> NetworkAction {
         let resolved = resolve_effective_modules(&self.registry, modules);
 
         for (module, config) in resolved {
-            match self.execute_on_new_connection(module, config).await {
+            match self.execute_on_new_connection(module, config, conn).await {
                 Ok(NetworkAction::Close) => return NetworkAction::Close,
                 Ok(NetworkAction::Continue) => {}
                 // B-319: 失敗は `failure_policy` に従う（以前は記録するだけで接続を通していた。F10）
                 Err(e) => {
-                    if self.on_failure(module, "new_connection", &e).is_some() {
+                    if self
+                        .on_failure(module, "new_connection", &e, None)
+                        .is_some()
+                    {
                         return NetworkAction::Close;
                     }
                 }
@@ -3200,8 +3359,10 @@ impl FilterEngine {
         &self,
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> anyhow::Result<NetworkAction> {
         let mut http_ctx = HttpContext::for_module(1, module);
+        http_ctx.network_conn = conn.cloned();
         http_ctx.plugin_name = module.name.clone();
         http_ctx.plugin_root_id = module.root_id.clone();
         http_ctx.plugin_configuration = configuration.clone();
@@ -3239,12 +3400,14 @@ impl FilterEngine {
         modules: &[ModuleRef],
         data: bytes::Bytes,
         end_of_stream: bool,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> NetworkFilterResult {
         self.run_network_data_filters(
             modules,
             data,
             end_of_stream,
             NetworkDataDirection::Downstream,
+            conn,
         )
         .await
     }
@@ -3256,9 +3419,16 @@ impl FilterEngine {
         modules: &[ModuleRef],
         data: bytes::Bytes,
         end_of_stream: bool,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> NetworkFilterResult {
-        self.run_network_data_filters(modules, data, end_of_stream, NetworkDataDirection::Upstream)
-            .await
+        self.run_network_data_filters(
+            modules,
+            data,
+            end_of_stream,
+            NetworkDataDirection::Upstream,
+            conn,
+        )
+        .await
     }
 
     async fn run_network_data_filters(
@@ -3267,6 +3437,7 @@ impl FilterEngine {
         data: bytes::Bytes,
         end_of_stream: bool,
         direction: NetworkDataDirection,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> NetworkFilterResult {
         let mut resolved = resolve_effective_modules(&self.registry, modules).peekable();
 
@@ -3278,7 +3449,14 @@ impl FilterEngine {
         for (module, config) in resolved {
             // Bytes の clone は参照カウント共有のみ（deep copy なし）。
             let result = self
-                .execute_on_network_data(module, config, current.clone(), end_of_stream, direction)
+                .execute_on_network_data(
+                    module,
+                    config,
+                    current.clone(),
+                    end_of_stream,
+                    direction,
+                    conn,
+                )
                 .await;
             match result {
                 Ok(NetworkDataModuleResult::Continue { data }) => current = data,
@@ -3286,7 +3464,10 @@ impl FilterEngine {
                 Ok(NetworkDataModuleResult::Close) => return NetworkFilterResult::Close,
                 // B-319: 失敗は `failure_policy` に従う（fail_closed なら閉じる。F10）
                 Err(e) => {
-                    if self.on_failure(module, direction.phase(), &e).is_some() {
+                    if self
+                        .on_failure(module, direction.phase(), &e, None)
+                        .is_some()
+                    {
                         return NetworkFilterResult::Close;
                     }
                 }
@@ -3303,9 +3484,11 @@ impl FilterEngine {
         data: bytes::Bytes,
         end_of_stream: bool,
         direction: NetworkDataDirection,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> anyhow::Result<NetworkDataModuleResult> {
         let data_len = data.len() as i32;
         let mut http_ctx = HttpContext::for_module(1, module);
+        http_ctx.network_conn = conn.cloned();
         match direction {
             NetworkDataDirection::Downstream => {
                 http_ctx.downstream_data = crate::wasm::context::BodyBuffer::Shared(data)
@@ -3383,8 +3566,12 @@ impl FilterEngine {
     /// F-134: ABI v0.2.1 の正しいエクスポート名は `proxy_on_downstream_connection_close`
     /// （旧実装は `_connection` を欠いた `proxy_on_downstream_close` を呼んでいたため、
     /// 実 SDK ビルドのモジュールでは一度も発火しなかった）。
-    pub async fn on_downstream_close_with_modules(&self, modules: &[ModuleRef]) {
-        self.run_network_close(modules, "proxy_on_downstream_connection_close")
+    pub async fn on_downstream_close_with_modules(
+        &self,
+        modules: &[ModuleRef],
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
+    ) {
+        self.run_network_close(modules, "proxy_on_downstream_connection_close", conn)
             .await
     }
 
@@ -3393,17 +3580,26 @@ impl FilterEngine {
     /// F-134: ABI v0.2.1 の正しいエクスポート名は `proxy_on_upstream_connection_close`
     /// （旧実装は `_connection` を欠いた `proxy_on_upstream_close` を呼んでいたため、
     /// 実 SDK ビルドのモジュールでは一度も発火しなかった）。
-    pub async fn on_upstream_close_with_modules(&self, modules: &[ModuleRef]) {
-        self.run_network_close(modules, "proxy_on_upstream_connection_close")
+    pub async fn on_upstream_close_with_modules(
+        &self,
+        modules: &[ModuleRef],
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
+    ) {
+        self.run_network_close(modules, "proxy_on_upstream_connection_close", conn)
             .await
     }
 
-    async fn run_network_close(&self, modules: &[ModuleRef], callback_name: &str) {
+    async fn run_network_close(
+        &self,
+        modules: &[ModuleRef],
+        callback_name: &str,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
+    ) {
         let resolved = resolve_effective_modules(&self.registry, modules);
 
         for (module, config) in resolved {
             if let Err(e) = self
-                .execute_on_network_close(module, config, callback_name)
+                .execute_on_network_close(module, config, callback_name, conn)
                 .await
             {
                 ftlog::error!("[wasm:{}] {} error: {}", module.name, callback_name, e);
@@ -3416,8 +3612,10 @@ impl FilterEngine {
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         callback_name: &str,
+        conn: Option<&Arc<crate::wasm::ConnAddrs>>,
     ) -> anyhow::Result<()> {
         let mut http_ctx = HttpContext::for_module(1, module);
+        http_ctx.network_conn = conn.cloned();
         http_ctx.plugin_name = module.name.clone();
         http_ctx.plugin_root_id = module.root_id.clone();
         http_ctx.plugin_configuration = configuration.clone();
@@ -3826,6 +4024,13 @@ mod exec_smoke_tests {
     /// 「他のスレッドの 10 回の呼び出し」の間に終わらない呼び出しが `interrupt` でトラップし、フィルタが
     /// 飛ばされていた。ここでは store を開いた後に他のスレッドで要求を `epoch_deadline` の 3 倍だけ同時に実行
     /// してからコールバックを呼ぶ（修正前はトラップする）。
+    ///
+    /// エポックを時間で進める専用スレッドは止める（[`crate::wasm::metering::Ticker::hold`]。B-680）。止めないと、遅い機械
+    /// （BSD の Pulley で、並列に走る他の試験の中）では他のスレッドの呼び出しが 1 回のコールバックの実時間の窓
+    /// （fuel の方式で 10 ティック × 100 ms）より長くかかり、締切は正しい理由（時間が経った）で過ぎるのに、この試験は
+    /// B-173 の退行として失敗していた。止めている間に締切を減らせるのは他の呼び出し（B-173 の退行）だけになる。
+    /// 最後に、窓の分だけ手でエポックを進めると同じ store のコールバックがトラップすることを確かめる（締切は入っていて、
+    /// 止めたことで試験が空振りしていない）
     #[test]
     fn b173_other_calls_do_not_consume_an_armed_deadline() {
         let path = "tests/fixtures/wasm/header_filter.wasm";
@@ -3859,6 +4064,8 @@ mod exec_smoke_tests {
             metering: Some(crate::wasm::Metering::Fuel),
         };
         let engine = FilterEngine::new(&config).expect("engine");
+        // 時間でエポックを進めない（締切を減らせるのは他の呼び出しだけにする。B-680）
+        engine.ticker.hold();
         let module = engine
             .get_module("header_filter")
             .expect("module must be loaded");
@@ -3883,6 +4090,7 @@ mod exec_smoke_tests {
         );
         // 他のワーカー（4 スレッド）が同時に要求を処理する（合わせて epoch_deadline の 3 倍の呼び出し）
         let per_thread = Window::Callback.fuel_ticks() * 3 / 4 + 1;
+        let phase = std::time::Instant::now();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
@@ -3901,6 +4109,15 @@ mod exec_smoke_tests {
                 });
             }
         });
+        // 他の呼び出しにかかった実時間（専用スレッドを止めないと、これが窓を超える機械では締切が時間で過ぎる）
+        eprintln!(
+            "b173: {} calls on 4 threads took {:?}; a callback's window is {} ticks of {:?} \
+             (the ticker is held here)",
+            per_thread * 4,
+            phase.elapsed(),
+            Window::Callback.fuel_ticks(),
+            crate::wasm::metering::FUEL_EPOCH_TICK
+        );
         let r = futures::executor::block_on(engine.run_headers_module(
             &module,
             &mut sess,
@@ -3912,6 +4129,24 @@ mod exec_smoke_tests {
             r.is_ok(),
             "a callback must not trap because other requests ran WASM in between (B-173): {:?}",
             r.err()
+        );
+
+        // 締切は入っている: 窓の分だけ手でエポックを進めると、同じ store の次のコールバックはトラップする
+        for _ in 0..Window::Callback.fuel_ticks() {
+            engine.registry.engine().increment_epoch();
+        }
+        let r = futures::executor::block_on(engine.run_headers_module(
+            &module,
+            &mut sess,
+            "proxy_on_request_headers",
+            3,
+            true,
+        ));
+        let trap = r.expect_err("the armed deadline must trap once the epoch passes it");
+        assert_eq!(
+            trap.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt),
+            "{trap:#}"
         );
     }
 

@@ -268,8 +268,15 @@ pub async fn serve(cfg: &super::env::Config, stream: TcpStream, peer: SocketAddr
     }
     let mut metric = crate::metrics::ActiveConnectionMetric::new(false);
     let ip = peer.ip().to_string();
-    let _ =
-        crate::proxy::handle_http2_requests_with(&mut conn, &ip, &mut metric, None, &TapH2).await;
+    let client = crate::proxy::H2ClientConn::new(&ip, peer, conn.raw_fd());
+    let _ = crate::proxy::handle_http2_requests_with(
+        &mut conn,
+        client.client(),
+        &mut metric,
+        None,
+        &TapH2,
+    )
+    .await;
 }
 
 struct TapH2;

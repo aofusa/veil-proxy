@@ -132,6 +132,25 @@ fn storage_to_sockaddr(buf: &[u8]) -> io::Result<SocketAddr> {
     Err(io::Error::other("unsupported address family"))
 }
 
+/// ソケット `fd` の自分の側の名前（`getsockname`）。ストリームを持たない呼び出し元（HTTP/2 の要求のタスク・Proxy-Wasm の
+/// 接続の両端）が接続の fd だけで読む（B-562。Windows のリスナーは Unix ドメインソケットを受けないので IP のアドレスだけ）
+pub fn socket_local_name(fd: RawFd) -> io::Result<crate::runtime::handle::LocalName> {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len() as i32;
+    // SAFETY: buf と len は生存する可変領域で len は buf の大きさ。閉じたソケットならエラーを返すだけ。
+    let ret = unsafe {
+        getsockname(
+            win::to_socket(fd),
+            buf.as_mut_ptr() as *mut SOCKADDR,
+            &mut len,
+        )
+    };
+    if ret == SOCKET_ERROR {
+        return Err(last_wsa_error());
+    }
+    storage_to_sockaddr(&buf).map(crate::runtime::handle::LocalName::Inet)
+}
+
 /// ノンブロッキングソケットを作成する。
 pub(crate) fn create_nonblocking_socket(domain: i32) -> io::Result<RawFd> {
     ensure_wsa_started();
