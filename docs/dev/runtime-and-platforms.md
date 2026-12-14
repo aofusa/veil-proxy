@@ -47,8 +47,10 @@
   reactor では起床していない側が `read(2)`/`poll(2)` を空打ちする（`FuturesUnordered` を使う。F-173）。
 - 同期に終わり得る操作（ユーザー空間の TLS の `read` は受信の列にデータがあれば待たずに返す）を繰り返すループは、速い送り手
   1 つでワーカーを止める（B-601）。できるなら実行器を通る読み取り（ランタイムの `TcpStream` の `read`: io_uring は読み取りごとに
-  完了を待ち、reactor は `COOP_BUDGET` で譲り `EVENT_INTERVAL` ごとにイベントを取り込む）で書く（閉じる前の読み捨ては、
-  ユーザー空間の TLS の接続も生のソケットで読む。B-626 の見直し 4）。それでも譲るときは、`yield_now` でなく期限 0 の
+  完了を待ち、reactor は `COOP_BUDGET` で譲り `EVENT_INTERVAL` ごとにイベントを取り込む。FreeBSD の AIO〈`--features aio`〉は
+  投げた読み取りは完了を待つが、AIO の列が一杯〈`EAGAIN`〉で直接 `read(2)` するフォールバックは待たずに読めるので、readiness と
+  同じく読む前に `COOP_BUDGET` を使う。B-626 の見直し 5）で書く（HTTP/1.1 の閉じる前の読み捨ては、
+  ユーザー空間の TLS の接続も生のソケットで読む。B-626 の見直し 4。HTTP/2 の GOAWAY の後の読み捨ては B-687）。それでも譲るときは、`yield_now` でなく期限 0 の
   `runtime::time::sleep` を待つ。io_uring の `run_ready_tasks` は準備のできたタスクの列が空になるまで回り、`yield_now` は自分を
   列へ戻すだけなので park（完了の刈り取り・タイマーの満了）へ進まない。期限 0 の `sleep` はタイマーに載って park を通る
   （reactor は待ち時間 0 で poller を見る）が、io_uring では足すたびに期限 0 の `IORING_OP_TIMEOUT` が 1 つ増え、先に張った長い
@@ -67,7 +69,8 @@
 - epoll はレベルトリガで、待機のある方向だけを武装したまま使う（`EPOLLET` は使わない。B-75/F-297）。`ReadableFd` は起床後も確認用の
   `poll(2)` を省略しない（HTTP/2 の select で偽の Ready は読み取りの待ちに化ける）。fd は閉じる前に `unregister` し、番号の再利用は
   `forget_stale_fd` で古い記録を消す。タスクは 1 回の poll で I/O を `COOP_BUDGET` までしか進めず（インラインの初回 poll は別の予算。分け合うと束の途中のストリームが落ちる）、実行器は `EVENT_INTERVAL` ごとに
-  poller を見る（速い相手の接続が他を飢えさせない。B-332）。kqueue の readiness ヒントは維持し、ヒントが無いときの `poll(2)` フォールバックを消さない（F-141）。
+  poller を見る（速い相手の接続が他を飢えさせない。B-332）。待たずに終わり得る読み書きの Future を足すときは、syscall の前に
+  `coop_proceed` を呼ぶ（AIO の `EAGAIN` のフォールバックが呼んでいなかった。B-626 の見直し 5）。kqueue の readiness ヒントは維持し、ヒントが無いときの `poll(2)` フォールバックを消さない（F-141）。
 - fd ごとの待機者は `WakerSlot`（F-166）。
 - `block_on` は poller を作り直し、タスクは `block_on` をまたいで残らない。fd 表も一緒に空にする（`reset_fd_table`。「武装済み」の
   記録が残ると `epoll_ctl` を呼ばずに永久に待つ。F-297）。

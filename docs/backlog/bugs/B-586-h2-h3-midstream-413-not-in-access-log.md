@@ -96,6 +96,17 @@
 修正の後の木で `cargo test --test standalone_e2e --features full -- b586 b579 b580 b557 b555 b554` は 8 passed、
 `cargo test --lib --features full stream_channel` は 6 passed。
 
+### 試験の補助の待ちを確かめに替えた（2026-12-14、B-626 の見直し 5 の 7）
+
+NetBSD のゲストで平文の場合に 1 回落ち、アクセスログの行の `req_body_size` は 0 だった。補助 `b554_h2_send` は 2 つの断片の
+前に 50ms 待つだけで、混んだ機械では veil が 2 つを 1 回で読んだ。メインループは 1 つ目を要求のタスクへ渡す列に積み、チャネルへ
+移す前に 2 つ目で上限を超えてストリームを除くので、タスクは何も受け取らずに 0 を記録する（上限を超える前に中継へ渡せなかった
+ので 0 も正しい）。補助は HEADERS と各断片の後、次を書く前に PING の往復を 2 回待つ（`h2_processed_so_far`）。PING の応答の
+後に書いた断片は後の読み取りで届き、その処理の前にメインループは周回の始め（`drive_h2_streams`）で 1 つ目をチャネルへ移す。
+チャネルは送信端が閉じても列の残りを渡すので、タスクは 1 つ目を受け取って 600 を記録する。試験は `req_body_size` 600 も見る
+ようにし、行の項目を 1 つずつ確かめる（どの項目で落ちたかを出す）。aofish の WSL で io_uring・epoll とも 20 回ずつ通った
+（40 回とも `req_body_size` 600。B-626 の票の「確認の結果（5 回目）」）。
+
 ## 直していないもの
 
 - HTTP/3（上の節）。→ [B-588](B-588-h3-streamed-proxy-requests-not-in-access-log.md) で直した。

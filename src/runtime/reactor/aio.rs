@@ -45,6 +45,11 @@
 //! 既存の readiness 経路（非ブロッキング syscall → `WouldBlock` なら
 //! `register_read`/`register_write` で待機）にフォールバックする
 //! （`AioReadFuture`/`AioWriteFuture` の `Fallback` 状態）。
+//!
+//! 投げた AIO は完了の通知を待つので、1 回の読み書きごとに必ず executor へ戻る。フォールバックは
+//! 待たずに読み書きできてしまうため、readiness の `ReadFuture`/`WriteFuture` と同じく、syscall の前に
+//! 協調的な予算（`coop_proceed`）を 1 回分使う。使い切ったら `Fallback` のまま `Pending` を返し、
+//! 次の `poll` で読み書きし直す（B-601: 読めるデータが続く接続の読み捨てがワーカーを占有しない）。
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -54,6 +59,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
+use crate::runtime::executor::coop_proceed;
 use crate::runtime::reactor::executor::{current_kqueue_fd, register_read, register_write};
 
 /// `EAGAIN`/`EWOULDBLOCK` か判定する（`reactor::tcp` と同一の判定）。
@@ -468,35 +474,43 @@ impl<T: IoBufMut> Future for AioReadFuture<T> {
                 }
                 OpState::Fallback => {
                     // 既存 readiness ReadFuture と同一の try-first ループ
-                    // （`reactor::tcp::ReadFuture` 参照）。
-                    let buf = this
-                        .buf
-                        .as_mut()
-                        .expect("AioReadFuture: buffer missing in fallback");
-                    let ret = unsafe {
-                        libc::read(
-                            this.fd,
-                            buf.write_ptr() as *mut libc::c_void,
-                            buf.bytes_total(),
-                        )
-                    };
-                    if ret >= 0 {
-                        unsafe { buf.set_init(ret as usize) };
-                        this.state = OpState::Done;
-                        let buf = this.buf.take().expect("buffer present at completion");
-                        return Poll::Ready((Ok(ret as usize), buf));
-                    }
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if is_would_block(&e) {
-                        register_read(this.fd, cx.waker().clone());
+                    // （`reactor::tcp::ReadFuture` 参照）。予算も同じく読む前に 1 回分使う（B-601。
+                    // モジュール doc の「EAGAIN フォールバック」）。使い切ったときは `Fallback` のまま
+                    // `Pending` を返す（`coop_proceed` が自分を起こし済みで、次の `poll` で読み直す）。
+                    // EINTR の再試行は内側のループで回し、予算を使い直さない。
+                    if !coop_proceed(cx) {
                         return Poll::Pending;
                     }
-                    this.state = OpState::Done;
-                    let buf = this.buf.take().expect("buffer present on error");
-                    return Poll::Ready((Err(e), buf));
+                    loop {
+                        let buf = this
+                            .buf
+                            .as_mut()
+                            .expect("AioReadFuture: buffer missing in fallback");
+                        let ret = unsafe {
+                            libc::read(
+                                this.fd,
+                                buf.write_ptr() as *mut libc::c_void,
+                                buf.bytes_total(),
+                            )
+                        };
+                        if ret >= 0 {
+                            unsafe { buf.set_init(ret as usize) };
+                            this.state = OpState::Done;
+                            let buf = this.buf.take().expect("buffer present at completion");
+                            return Poll::Ready((Ok(ret as usize), buf));
+                        }
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if is_would_block(&e) {
+                            register_read(this.fd, cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        this.state = OpState::Done;
+                        let buf = this.buf.take().expect("buffer present on error");
+                        return Poll::Ready((Err(e), buf));
+                    }
                 }
                 OpState::Done => {
                     unreachable!("AioReadFuture polled after completion")
@@ -571,35 +585,41 @@ impl<T: IoBuf> Future for AioWriteFuture<T> {
                 OpState::Fallback => {
                     // 既存 readiness WriteFuture と同一の try-first ループ
                     // （`reactor::tcp::WriteFuture` 参照。macOS の MSG_NOSIGNAL 分岐は
-                    // FreeBSD 専用モジュールのため不要）。
-                    let buf = this
-                        .buf
-                        .as_ref()
-                        .expect("AioWriteFuture: buffer missing in fallback");
-                    let ret = unsafe {
-                        libc::send(
-                            this.fd,
-                            buf.read_ptr() as *const libc::c_void,
-                            buf.bytes_init(),
-                            libc::MSG_NOSIGNAL,
-                        )
-                    };
-                    if ret >= 0 {
-                        this.state = OpState::Done;
-                        let buf = this.buf.take().expect("buffer present at completion");
-                        return Poll::Ready((Ok(ret as usize), buf));
-                    }
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if is_would_block(&e) {
-                        register_write(this.fd, cx.waker().clone());
+                    // FreeBSD 専用モジュールのため不要）。予算も readiness の書き込みと同じく送る前に
+                    // 1 回分使う（B-601。読み取りの `Fallback` と同じ形で、EINTR では使い直さない）。
+                    if !coop_proceed(cx) {
                         return Poll::Pending;
                     }
-                    this.state = OpState::Done;
-                    let buf = this.buf.take().expect("buffer present on error");
-                    return Poll::Ready((Err(e), buf));
+                    loop {
+                        let buf = this
+                            .buf
+                            .as_ref()
+                            .expect("AioWriteFuture: buffer missing in fallback");
+                        let ret = unsafe {
+                            libc::send(
+                                this.fd,
+                                buf.read_ptr() as *const libc::c_void,
+                                buf.bytes_init(),
+                                libc::MSG_NOSIGNAL,
+                            )
+                        };
+                        if ret >= 0 {
+                            this.state = OpState::Done;
+                            let buf = this.buf.take().expect("buffer present at completion");
+                            return Poll::Ready((Ok(ret as usize), buf));
+                        }
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if is_would_block(&e) {
+                            register_write(this.fd, cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        this.state = OpState::Done;
+                        let buf = this.buf.take().expect("buffer present on error");
+                        return Poll::Ready((Err(e), buf));
+                    }
                 }
                 OpState::Done => {
                     unreachable!("AioWriteFuture polled after completion")
@@ -615,6 +635,173 @@ impl<T: IoBuf> Drop for AioWriteFuture<T> {
             if let Some(buf) = self.buf.take() {
                 with_table(|t| t.detach(token, Box::new(move |_result| drop(buf))));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::reactor::executor::{
+        current_executor, init_executor, init_reactor, yield_now,
+    };
+
+    /// つながった非ブロッキングの UNIX ドメインのストリームの対を作る。
+    fn stream_pair() -> (RawFd, RawFd) {
+        let mut sv = [0 as RawFd; 2];
+        // SAFETY: sv は 2 要素の配列で、socketpair が両端の fd を書き込む。
+        let r = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r, 0);
+        (sv[0], sv[1])
+    }
+
+    /// `fd` に `events` のどれかが今あるか（待たずに見る）。
+    fn ready_now(fd: RawFd, events: libc::c_short) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: pfd は生存する pollfd 1 個で、nfds = 1、timeout 0 の非ブロッキング poll。
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        ret > 0 && pfd.revents & events != 0
+    }
+
+    /// タスクの 1 回の `poll` の予算を数え、次の `poll` へ譲る（数えた分を使い切るので、続きは新しい予算で進む）。
+    async fn measure_budget() -> u32 {
+        let budget = std::future::poll_fn(|cx| {
+            let mut n = 0u32;
+            while coop_proceed(cx) {
+                n += 1;
+            }
+            Poll::Ready(n)
+        })
+        .await;
+        yield_now().await;
+        budget
+    }
+
+    /// B-601: EAGAIN のフォールバックの読み取りも予算を使う。読めるデータが残っていても、1 回の `poll` で
+    /// 完了する読み取りは予算の回数までで、その次は `Fallback` のまま `Pending` を返し、譲った後の `poll` で
+    /// 同じ Future が続きを読む（以前は予算を使わず、データが尽きるまで 1 回の `poll` の中で読み続けた）。
+    #[test]
+    fn fallback_reads_yield_within_the_cooperative_budget() {
+        init_reactor().unwrap();
+        init_executor();
+        let (r, w) = stream_pair();
+        let data = vec![7u8; 64 * 1024];
+        // SAFETY: w は有効なソケットで、data は len バイトの初期化済み領域。
+        let sent = unsafe { libc::send(w, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) };
+        assert!(
+            sent >= 4096,
+            "the peer took too little to test with: {sent}"
+        );
+        let fallback = move || AioReadFuture {
+            fd: r,
+            buf: Some(Vec::<u8>::with_capacity(16)),
+            state: OpState::Fallback,
+        };
+        let (budget, completed, data_left, resumed) = current_executor().block_on(async move {
+            let budget = measure_budget().await;
+            let mut fut = fallback();
+            let completed = std::future::poll_fn(|cx| {
+                let mut completed = 0u32;
+                loop {
+                    match Pin::new(&mut fut).poll(cx) {
+                        Poll::Ready((res, _buf)) => {
+                            assert!(res.expect("fallback read") > 0, "the socket still has data");
+                            completed += 1;
+                            fut = fallback();
+                        }
+                        Poll::Pending => return Poll::Ready(completed),
+                    }
+                }
+            })
+            .await;
+            let data_left = ready_now(r, libc::POLLIN);
+            yield_now().await;
+            let resumed = std::future::poll_fn(|cx| Pin::new(&mut fut).poll(cx)).await;
+            (
+                budget,
+                completed,
+                data_left,
+                resumed.0.expect("resumed read"),
+            )
+        });
+        assert!(budget > 0);
+        assert_eq!(completed, budget, "fallback reads completed in one poll");
+        assert!(
+            data_left,
+            "the Pending came from the budget, not from an empty socket"
+        );
+        assert!(resumed > 0, "the same future reads again after yielding");
+        // SAFETY: このテストが作った fd を 1 度だけ閉じる。
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    /// B-601: フォールバックの書き込みも readiness の書き込みと同じく予算を使う（送れる余地が残っていても、1 回の
+    /// `poll` で完了する書き込みは予算の回数まで）。
+    #[test]
+    fn fallback_writes_yield_within_the_cooperative_budget() {
+        init_reactor().unwrap();
+        init_executor();
+        let (r, w) = stream_pair();
+        let fallback = move || AioWriteFuture {
+            fd: w,
+            buf: Some(vec![7u8; 16]),
+            state: OpState::Fallback,
+        };
+        let (budget, completed, room_left, resumed) = current_executor().block_on(async move {
+            let budget = measure_budget().await;
+            let mut fut = fallback();
+            let completed = std::future::poll_fn(|cx| {
+                let mut completed = 0u32;
+                loop {
+                    match Pin::new(&mut fut).poll(cx) {
+                        Poll::Ready((res, _buf)) => {
+                            assert!(
+                                res.expect("fallback write") > 0,
+                                "the socket still has room"
+                            );
+                            completed += 1;
+                            fut = fallback();
+                        }
+                        Poll::Pending => return Poll::Ready(completed),
+                    }
+                }
+            })
+            .await;
+            let room_left = ready_now(w, libc::POLLOUT);
+            yield_now().await;
+            let resumed = std::future::poll_fn(|cx| Pin::new(&mut fut).poll(cx)).await;
+            (
+                budget,
+                completed,
+                room_left,
+                resumed.0.expect("resumed write"),
+            )
+        });
+        assert!(budget > 0);
+        assert_eq!(completed, budget, "fallback writes completed in one poll");
+        assert!(
+            room_left,
+            "the Pending came from the budget, not from a full socket"
+        );
+        assert!(resumed > 0, "the same future writes again after yielding");
+        // SAFETY: このテストが作った fd を 1 度だけ閉じる。
+        unsafe {
+            libc::close(r);
+            libc::close(w);
         }
     }
 }
