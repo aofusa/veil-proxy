@@ -62,9 +62,10 @@ async fn read_h2_response(resp: h2::client::ResponseFuture) -> Result<(u16, Vec<
     Ok((status, out))
 }
 
-/// HTTP/2 の POST を `paths` の順に同じ接続で送る。どれも HEADERS を先に届けてから（少し待って）本文を END_STREAM 付きで
-/// 送る（同じ読み取りに本文の全量が見えると veil は溜める経路で起動し、下見を通らない。F-298）。`before_body` は最初の
-/// 要求の HEADERS の後、本文を送る前に呼ぶ。本文を送る前に断られることもあるので、本文の送信の失敗は無視して応答を読む
+/// HTTP/2 の POST を `paths` の順に同じ接続で送る。どれも veil が HEADERS を処理したと確かめてから（[`h2_processed_so_far`]）
+/// 本文を END_STREAM 付きで送る（同じ読み取りに本文の全量が見えると veil は溜める経路で起動し、下見を通らない。F-298）。
+/// `before_body` は最初の要求の確かめの後、本文を送る前に呼ぶ。本文を送る前に断られることもあるので、本文の送信の失敗は
+/// 無視して応答を読む
 fn h2_posts_body_later(
     tls: bool,
     port: u16,
@@ -91,15 +92,18 @@ fn h2_posts_body_later_with(
     let body = Bytes::copy_from_slice(body);
     rt.block_on(async move {
         let run = async move {
-            let mut client = h2_connect(tls, port).await?;
+            let (mut client, mut ping) = h2_connect_with_ping(tls, port).await?;
             let mut before_body = Some(before_body);
             let mut out = Vec::with_capacity(paths.len());
             for path in paths {
                 let req = h2_request(tls, port, "POST", path, headers);
                 let (resp, mut send) =
                     client.send_request(req, false).map_err(|e| e.to_string())?;
-                // HEADERS を送り出す（接続の駆動のタスクが書く）
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                // veil が HEADERS を本文なしで処理した（以前は 50ms 待つだけで、veil がその間に読めないと HEADERS と
+                // 本文の全量を 1 回で読み、溜める経路で起動した。B-626 の見直し 5）
+                h2_processed_so_far(&mut ping)
+                    .await
+                    .map_err(|e| format!("{path}: {e}"))?;
                 if let Some(f) = before_body.take() {
                     f();
                 }
@@ -112,6 +116,42 @@ fn h2_posts_body_later_with(
             .await
             .map_err(|_| "HTTP/2 POST timed out".to_string())?
     })
+}
+
+/// HTTP/2 のクライアントの確かめ: この接続にここまでに積んだフレーム（直前の要求の HEADERS・本文の断片の DATA）を、veil が
+/// 処理し終えた。PING の往復を 2 回待つ（B-626 の見直し 5。[`h2_posts_body_later_with`]・[`b554_h2_send`] が、次を書く
+/// 前に呼ぶ。以前は 50ms 待つだけで、veil がその間に読めないと続けて書いたものを 1 回で読んだ）。
+///
+/// 順序の理由: veil は読み込んだフレームを順に、その場で処理する（次のフレームを読む前に）。HEADERS ならその要求の経路を
+/// 決め（`h2_spawn_for_request`。次のフレームが本文の全量の DATA なら溜める経路）、本文を待たずに中継するストリームの DATA
+/// なら受けた量に足して上限と比べ、上限の内なら要求のタスクへ渡す列に積む（溜める経路の DATA は `process_frame` が溜めて
+/// 比べる）。PING の応答は PING を処理したその場で書く（`handle_ping` の `write_all`。後の書き出しを待たない）。だから、先に
+/// 積んだフレームより後ろに並んだ PING の応答が届いたなら、そのフレームは後から書くものを見ずに処理されている（後から書く
+/// ものを veil が読むのは後の読み取り）。1 回では足りない: h2 のクライアントは接続の駆動の 1 回の中で、PING をストリームの
+/// フレームより先に書き出し用の buffer へ積む（`poll_ready` が PING、その後の `poll_complete` が HEADERS・DATA）ので、
+/// 同時に積んだ 1 回目の PING は先に積んだフレームより前に届き得る。フレームと 1 回目の PING は駆動が回る前に積む（間に
+/// `await` が無い）ので、1 回目の応答が届いた時点でそのフレームは同じ駆動の中で buffer に積まれている（buffer は先入れ
+/// 先出し）。その後に積む 2 回目の PING はその後ろに並ぶ。DATA は送信のウィンドウ（既定 65,535 バイト）に収まる大きさで
+/// あること（足りないと h2 は DATA を積まずに待たせる。ここで使う断片は 1,000 バイト以下）。
+///
+/// 本文を待たずに中継するストリームの DATA は、処理したその場ではメインループの列（`req_pending`）に積むだけで、要求の
+/// タスクとのチャネルへ移すのはメインループの周回の始めの `drive_h2_streams`。メインループは読み込みバッファの残りを処理し
+/// 終えてから次を読み、次に読んだフレームを処理する前に必ず周回の始めを通る。PING の応答の後に書いたものは後の読み取りで
+/// 届くので、それを処理する時点で先の DATA はチャネルに移っている（チャネルが満ちていなければ。満ちるのは要求のタスクが
+/// 4 つ以上の断片を受け取らずにいるときだけ）。要求のタスクがそれを受け取って上流へ渡したか（タスクは別に動く）までは
+/// 分からない。
+///
+/// PING は接続のフレームなので、veil がそのストリームを断った・リセットした場合も応答する。接続ごと閉じられた（PING が
+/// 誤りを返した）ときは確かめを打ち切り、呼び出し側の送信（失敗は無視）と応答の読み取りが理由を返す
+async fn h2_processed_so_far(ping: &mut h2::PingPong) -> Result<(), String> {
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(10), ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Err("veil did not answer a PING within 10 s".to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// HTTP/3 の GET を `paths` の順に同じ接続で送る
@@ -1085,10 +1125,13 @@ rate_limit_requests_per_min = 2
     )
 }
 
-/// HTTP/2 の要求の HEADERS（END_STREAM 無し）を送り、`pieces` を間を空けて END_STREAM 無しで送ってから、応答を
-/// `wait` まで待つ。`finish` なら最後の断片に END_STREAM を付ける。応答の後の本文の送信の失敗は気にしない
+/// HTTP/2 の要求の HEADERS（END_STREAM 無し）を送り、`pieces` を 1 つずつ END_STREAM 無しで送ってから、応答を待つ。
+/// `finish` なら最後の断片に END_STREAM を付ける。HEADERS と各断片の後、次を書く前に veil がそこまでを処理したと確かめる
+/// （[`h2_processed_so_far`]。以前は 50ms 待つだけで、混んだ機械では veil が 2 つの断片を 1 回で読んだ。B-626 の見直し 5）。
+/// 応答の後の本文の送信の失敗は気にしない
 async fn b554_h2_send(
     client: &mut h2::client::SendRequest<Bytes>,
+    ping: &mut h2::PingPong,
     req: http::Request<()>,
     pieces: &[Bytes],
     finish: bool,
@@ -1098,7 +1141,9 @@ async fn b554_h2_send(
         .send_request(req, false)
         .map_err(|e| format!("{what}: {e}"))?;
     for (i, p) in pieces.iter().enumerate() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        h2_processed_so_far(ping)
+            .await
+            .map_err(|e| format!("{what}: {e}"))?;
         let end = finish && i + 1 == pieces.len();
         send.send_data(p.clone(), end)
             .map_err(|e| format!("{what}: {e}"))?;
@@ -1146,24 +1191,24 @@ fn b554_h2_declared_length_over_the_limit_is_answered_before_the_body() {
             .unwrap();
         let cl = |n: usize| vec![("content-length".to_string(), n.to_string())];
         let steps = rt.block_on(async {
-            let mut client = h2_connect(tls, port).await?;
+            let (mut client, mut ping) = h2_connect_with_ping(tls, port).await?;
             let mut out: Vec<H2Outcome> = Vec::new();
             // 1. 上限 + 1 を宣言: HEADERS だけで（本文を送る前に）413
             let path = "/lim/declared-over";
             let req = h2_request(tls, port, "POST", path, &cl(B554_LIMIT + 1));
-            let r = b554_h2_send(&mut client, req, &[], false, path).await?;
+            let r = b554_h2_send(&mut client, &mut ping, req, &[], false, path).await?;
             out.push((path.to_string(), r.0, r.1));
             // 2. 上限ちょうどを宣言: 本文を待たずに中継して通る
             let path = "/lim/declared-equal";
             let req = h2_request(tls, port, "POST", path, &cl(B554_LIMIT));
             let body = Bytes::from(vec![b'e'; B554_LIMIT]);
-            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            let r = b554_h2_send(&mut client, &mut ping, req, &[body], true, path).await?;
             out.push((path.to_string(), r.0, r.1));
             // 3. 同じ接続の次の要求も通る（断った要求をレート制限で数えていれば 429）
             let path = "/lim/after";
             let req = h2_request(tls, port, "POST", path, &[]);
             let body = Bytes::from_static(b"payload");
-            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            let r = b554_h2_send(&mut client, &mut ping, req, &[body], true, path).await?;
             out.push((path.to_string(), r.0, r.1));
             Ok::<_, String>(out)
         });
@@ -1216,19 +1261,27 @@ fn b554_h2_undeclared_body_over_the_limit_gets_413() {
             .build()
             .unwrap();
         let steps = rt.block_on(async {
-            let mut client = h2_connect(tls, port).await?;
+            let (mut client, mut ping) = h2_connect_with_ping(tls, port).await?;
             let mut out: Vec<H2Outcome> = Vec::new();
             // 1. 長さを宣言せず、上限の 6 割ずつ 2 回（2 回目で上限を超える。本文の終わりは送らない）
             let path = "/lim/undeclared-over";
             let req = h2_request(tls, port, "POST", path, &[]);
             let piece = Bytes::from(vec![b'u'; B554_LIMIT * 6 / 10]);
-            let r = b554_h2_send(&mut client, req, &[piece.clone(), piece], false, path).await?;
+            let r = b554_h2_send(
+                &mut client,
+                &mut ping,
+                req,
+                &[piece.clone(), piece],
+                false,
+                path,
+            )
+            .await?;
             out.push((path.to_string(), r.0, r.1));
             // 2. 同じ接続の次の要求は通る
             let path = "/lim/after";
             let req = h2_request(tls, port, "POST", path, &[]);
             let body = Bytes::from_static(b"payload");
-            let r = b554_h2_send(&mut client, req, &[body], true, path).await?;
+            let r = b554_h2_send(&mut client, &mut ping, req, &[body], true, path).await?;
             out.push((path.to_string(), r.0, r.1));
             Ok::<_, String>(out)
         });
@@ -2872,8 +2925,10 @@ body = "ok"
     // 書き終えたら（veil が A を読んでいる）、残りを 1 回の `write_all` で書き、その後も同じ暗号文を書けなくなる（veil が
     // A を閉じた）まで書き続ける。1 回で書く間は、送り手の書き込みが受信の列を空けずに埋め続けるので、修正の無い読み捨ては
     // 一度も待たずに回り続ける（64 KiB ずつ書き続けると、書き込みの合間に列が空になって読み捨てが待ち、その間に B が
-    // 進み得た。ほかの試験と並べると修正が無くても通った）。返す値は、書けなくなって止まったか（`false` は書き続けて
-    // 諦めた）
+    // 進み得た。ほかの試験と並べると修正が無くても通った）。返す値は、veil が A を閉じて止まったか（`false` は書き続けて
+    // 諦めたか、書き込みが期限〈10 秒〉まで待たされた）と、止まり方。閉じたと見るのは書き込みの失敗のうち EPIPE・ECONNRESET
+    // 等だけ（[`b601_closed_by_peer`]。B-626 の見直し 5: 以前は失敗なら何でも閉じたと見て、veil が A を読まなくなったまま
+    // 閉じなくても、書き込みの期限切れで通っていた）
     let mut out = a.sock.try_clone().unwrap();
     let sent = Arc::new(AtomicUsize::new(0));
     let bulk = Arc::new(AtomicBool::new(false));
@@ -2885,9 +2940,12 @@ body = "ok"
         while waited < 3 && at < B601_BEYOND_BUFFERS {
             let piece = &body_tls[at..at + 64 * 1024];
             let t = Instant::now();
-            if out.write_all(piece).is_err() {
+            if let Err(e) = out.write_all(piece) {
                 finished2.store(true, Ordering::Relaxed);
-                return true;
+                return (
+                    b601_closed_by_peer(&e),
+                    format!("{:?} while writing in pieces", e.kind()),
+                );
             }
             if t.elapsed() >= Duration::from_millis(2) {
                 waited += 1;
@@ -2899,11 +2957,11 @@ body = "ok"
         let give_up = Instant::now() + Duration::from_secs(15);
         let mut rest = &body_tls[at..];
         let stopped = loop {
-            if out.write_all(rest).is_err() {
-                break true;
+            if let Err(e) = out.write_all(rest) {
+                break (b601_closed_by_peer(&e), format!("{:?}", e.kind()));
             }
             if Instant::now() >= give_up {
-                break false;
+                break (false, "still writing after 15 s".to_string());
             }
             rest = &body_tls[..];
         };
@@ -2978,11 +3036,11 @@ body = "ok"
         }
     };
     let closed_after = draining.elapsed();
-    // 送り手が書けなくなって止まったか（veil が A を閉じた）、書き続けて諦めたか
-    let stopped = sender.join().unwrap();
+    // 送り手が veil の閉じた A に書けなくなって止まったか、書き続けて諦めた（書き込みが期限まで待たされた）か
+    let (stopped, how) = sender.join().unwrap();
     let stopped_after = draining.elapsed();
     eprintln!(
-        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {} after {stopped_after:?}), A saw the end after {closed_after:?}",
+        "B answered {answered} requests ({answered_during} while A was drained) in {busy:?} ({sent_before_b} bytes sent in pieces, the sender {} after {stopped_after:?}: {how}), A saw the end after {closed_after:?}",
         if stopped { "stopped on a closed connection" } else { "gave up" }
     );
     assert!(
@@ -3003,13 +3061,26 @@ body = "ok"
     );
     assert!(
         stopped,
-        "veil did not close A within 15 s of the drain\n{}",
+        "veil did not close A within 15 s of the drain ({how})\n{}",
         veil.log()
     );
 }
 
-/// B-601 の試験で、送り手が止まる前（A の読み捨ての最中）に B が受けなければならない応答の数（修正の無い読み捨てでは 0）
-const B601_DURING: usize = 10;
+/// B-601 の試験の送り手の書き込みの失敗が、veil が A を閉じたことによるか（EPIPE・ECONNRESET・ECONNABORTED）。
+/// 書き込みの期限切れ（`WouldBlock`・`TimedOut`。veil が読まなくなったまま閉じない）は閉じたと見ない
+fn b601_closed_by_peer(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+/// B-601 の試験で、送り手が止まる前（A の読み捨ての最中）に B が受けなければならない応答の数（修正の無い読み捨てでは 0）。
+/// 10 にしていたが、遅い環境（NetBSD のゲストで、ほかの試験と並べて回したとき）では読み捨ての上限の 2 秒の間に 10 往復が
+/// 終わらないことがあった。3 往復でも B は実行器を十数周ぶん進む必要があり、譲らない読み捨てとは区別が付く
+const B601_DURING: usize = 3;
 
 /// B-601 の試験で、veil が A を読んでいると見なす送り手の書いた量。ループバックの送信と受信のソケットの buffer の和
 /// （Linux の既定の上限で 4 MiB + 6 MiB。BSD・macOS はもっと小さい）より大きいので、ここまで書けたなら veil は読んでいる
@@ -4289,7 +4360,9 @@ fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
 /// ビルドでは `debug_assert!` で panic した。今はユーザー空間の TLS の接続を、復号せずに生のソケットで読み捨てる）。
 /// `threads = 1`（同じワーカーが次の接続を受ける）。送るのは、復号できないアプリケーションデータのレコードと、種類の
 /// 不正なレコードの 2 通り（それぞれ別の接続）。veil のログに panic が無いことも見る（タスクの panic は接続ごとに捕まえる
-/// ので、ワーカーが残ることもある）。release ビルドでは修正の無い木でも panic しない（`debug_assert!`）
+/// ので、ワーカーが残ることもある）。release ビルドでは修正の無い木でも panic しない（`debug_assert!`）。壊れたバイトが
+/// 読み捨てに届いた（veil が閉じた後に届いたのではない）ことは、閉じずに待った後に RST が届いていないことで見る（B-626 の
+/// 見直し 5）
 #[cfg(unix)]
 #[test]
 fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
@@ -4330,8 +4403,13 @@ fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
         if let Err(e) = tcp.write_all(garbage) {
             failures.push(format!("{kind}: writing the garbage failed: {e}"));
         }
-        // 閉じずに待つ（その間に veil は壊れたバイトを読み、読み捨ての無通信の上限で閉じる）。その後で閉じる
+        // 閉じずに待つ（その間に veil は壊れたバイトを読み、読み捨ての無通信の上限で閉じる）。壊れたバイトが読み捨てに
+        // 届いたこと: 読み捨てが読み切って閉じれば読んでいないバイトは残らず、RST は届かない（B-626 の見直し 5。書くのが
+        // 遅れて veil が閉じた後に届くと、RST が届いて落ちる。以前はそのときも黙って通った）。その後で閉じる
         std::thread::sleep(B626R3_HOLD);
+        if let Err(e) = b626r3_not_reset(&tcp) {
+            failures.push(format!("{kind}: {e}"));
+        }
         drop(s);
         drop(tcp);
         // 同じワーカーが次の接続に答える
@@ -4715,7 +4793,17 @@ adaptive_threshold = 1024
 
 /// B-586: HTTP/2 の本文が HEADERS の後から届く要求で、`content-length` の無い本文が中継の途中で
 /// `max_request_body_size` を超えてメインループが 413 を返した要求は、アクセスログと `veil_proxy_http_requests_total`
-/// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS
+/// に 413 で 1 回ずつ載る（method・path も。以前は要求のタスクが状態 0 で終わり、記録しなかった）。平文（h2c）と TLS。
+///
+/// 要求の本文の大きさ（`req_body_size`）は、上限の内の始めの断片（600 バイト）。要求のタスクが数えるのはチャネルから
+/// 受け取った分で、メインループが上限を超えた断片で 413 を返してストリームを除いた（チャネルの送信端を落とした）後も、
+/// チャネルに積まれていた分は受け取る（`stream_channel` は送信端が閉じても列の残りを渡す）。始めの断片がチャネルに
+/// 積まれるのは、メインループがそれを処理した後の周回の始めの `drive_h2_streams`（読み込みバッファの残りを処理し終えて
+/// から次を読むまでの間に必ず通る）。[`b554_h2_send`] は始めの断片の後に PING の往復を待ってから次の断片を書く
+/// （[`h2_processed_so_far`]）ので、次の断片は始めの断片より後の読み取りで届き、その処理の前に始めの断片はチャネルに
+/// 積まれている。だから 600 に決まる（B-626 の見直し 5 の 7）。以前の補助は 50ms 待つだけで、混んだ機械（NetBSD の
+/// ゲスト）では 2 つの断片が 1 回の読み取りで届き、始めの断片を列に積んだまま次の断片で上限を超えてストリームを除いた
+/// ので、タスクは何も受け取らず 0 を記録した（この試験はその値を見ていなかった）
 #[test]
 fn b586_h2_midstream_413_is_logged_once() {
     for tls in [false, true] {
@@ -4738,12 +4826,20 @@ fn b586_h2_midstream_413_is_logged_once() {
             .unwrap();
         let path = "/lim/b586-over";
         let r = rt.block_on(async {
-            let mut client = h2_connect(tls, port).await?;
+            let (mut client, mut ping) = h2_connect_with_ping(tls, port).await?;
             // 長さを宣言せず、上限の 6 割ずつ 2 回（2 回目で上限を超える。本文の終わりは送らない）
             let ua = [("user-agent".to_string(), "b586-agent".to_string())];
             let req = h2_request(tls, port, "POST", path, &ua);
             let piece = Bytes::from(vec![b'u'; B554_LIMIT * 6 / 10]);
-            b554_h2_send(&mut client, req, &[piece.clone(), piece], false, path).await
+            b554_h2_send(
+                &mut client,
+                &mut ping,
+                req,
+                &[piece.clone(), piece],
+                false,
+                path,
+            )
+            .await
         });
         let (status, body) = r.unwrap_or_else(|e| panic!("tls = {tls}: {e}\nlog:\n{}", veil.log()));
         assert_eq!(
@@ -4770,6 +4866,7 @@ fn b586_h2_midstream_413_is_logged_once() {
         let line = &lines_for()[0];
         // 状態・大きさは値で見る（`"resp_body_size":24` を含むかでは 240 等も通る。B-643）。要求の本文は上限を超える前に
         // 受けた 1 つ目の断片（上限の 6 割）
+        // （2 つの断片が別々の読み取りで届くことは `b554_h2_send` の関門が決める。同じ読み取りに入ると 0 になる。B-626 の見直し 5）
         assert_access_log_sizes(
             line,
             413,

@@ -105,6 +105,11 @@ aofish の WSL で、`max_request_body_size = 1000`・`max_chunked_body_size = 1
 送った後に上限を超える場合（413 を送れず `RST_STREAM(ENHANCE_YOUR_CALM)` だけになる枝）と、送信のウィンドウが足りず 413 の
 本文を積み切れない場合（同じくリセット）は試験が無い。
 
+試験の補助 `b554_h2_send` は、HEADERS と本文の各断片の後に 50ms 待つ代わりに、次を書く前に PING の往復を 2 回待つ
+（`h2_processed_so_far`。2026-12-14、[B-626](B-626-h1-relay-drops-pipelined-bytes-after-request-body.md) の見直し 5 の 7。
+混んだ機械では veil が HEADERS と本文・2 つの断片を 1 回で読み、狙った経路を通らなかった。B-586 の試験は記録する本文の
+大きさが変わって落ちた）。
+
 ## ホットパス
 
 - 下見に足したのは、接続が読んである `Stream::content_length` の分岐 1 つ（ヘッダを走査しない。確保・ロック・ログ無し）。

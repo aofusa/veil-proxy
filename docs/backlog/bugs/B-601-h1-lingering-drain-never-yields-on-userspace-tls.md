@@ -1,6 +1,6 @@
 # B-601: 閉じる前の読み捨て（`lingering_drain_before_close`）が、データが届き続ける間ワーカーを譲らない
 
-**状態: 修正済み（2026-12-09、fix/v0120-b600-h1-followups。見直しの指摘で、読み取りが park しなかった周回だけに絞った: fix/v0120-wave10-review-fixes。B-626 の見直し 4 で、読み捨てが生のソケットを読むようにして譲る仕組みを外した）**
+**状態: 修正済み（2026-12-09、fix/v0120-b600-h1-followups。見直しの指摘で、読み取りが park しなかった周回だけに絞った: fix/v0120-wave10-review-fixes。B-626 の見直し 4 で、読み捨てが生のソケットを読むようにして譲る仕組みを外した。見直し 5 で、FreeBSD の AIO のフォールバックの読み取りにも予算を使わせた）**
 
 （2026-12-09 に B-590〜B-593 の見直しで見つけた。コードの読みと自己完結型 E2E で確かめた）
 
@@ -157,18 +157,22 @@ aofish の WSL、debug ビルド、2026-12-09。見直しの後の木（64bf1fa8
 0）ので、送り手が書き終える前に 10 回（`B601_DURING`）答えればよいとした（50 回すべてに答えることは見る）。修正の木の B は 50 回を
 27〜30ms で終えたので余裕は大きいが、10 回の往復が 2 秒に収まらない機械では修正があっても落ちる（試験のコメントにも書いた）。
 送り手が書き終えたか、閉じられて書けなくなったかも印字する。
+  - 追記（2026-12-19。統合のときに）: `B601_DURING` を 10 → 3 にした。NetBSD のゲストで、ほかの自己完結型 E2E と並べて
+    回したとき（3 回のうち 1 回）、読み捨ての上限の 2 秒の間に 10 往復が終わらずに落ちた（同じ木の単独の全体の実行と、
+    FreeBSD・OpenBSD は通る）。3 往復でも B は実行器を十数周ぶん進む必要があり、譲らない読み捨て（0 回）とは区別が付く。
 
 確認の結果（最終の木、両バックエンドで 20 回ずつの印字を含む）は B-626 の票の「確認の結果（2 回目）」。
 
 ### 譲る仕組みを外した（2026-12-13、B-626 の見直し 4）
 
-B-626 の見直し 4 で、閉じる前の読み捨ては、ユーザー空間の TLS の接続を復号せずに生のソケット（ランタイムの `TcpStream`）で
-読むようにした（close_notify を送った後の rustls へ受信を渡すと debug ビルドで panic した）。これで、どのモードの読み捨ても実行器を
+B-626 の見直し 4 で、HTTP/1.1 の閉じる前の読み捨て（`lingering_drain_before_close`）は、ユーザー空間の TLS の接続を復号せずに
+生のソケット（ランタイムの `TcpStream`）で読むようにした（close_notify を送った後の rustls へ受信を渡すと debug ビルドで panic
+した。HTTP/2 の GOAWAY の後の読み捨て〈`close_with_goaway`〉は変えていない: B-687）。これで、どのモードの読み捨ても実行器を
 通る読み取りになった:
 
 | モード | 読み捨ての読み取り | 譲り方 |
 |---|---|---|
-| ユーザー空間の TLS（rustls） | 生のソケットの `TcpStream::read`（B-626 の見直し 4 から） | io_uring: 読み取りごとに SQE を積んで `Pending`、完了は park（`wait_for_completions`）で刈り取る。reactor: 読めた読み取りが続いても `COOP_BUDGET`（16）で自分を起こして譲り、準備のできたタスクの列が空にならなくても `EVENT_INTERVAL`（61 回の `poll`）ごとにイベントとタイマーを取り込む（B-332）。FreeBSD の AIO（`--features aio`）は完了を待つ |
+| ユーザー空間の TLS（rustls） | 生のソケットの `TcpStream::read`（B-626 の見直し 4 から） | io_uring: 読み取りごとに SQE を積んで `Pending`、完了は park（`wait_for_completions`）で刈り取る。reactor: 読めた読み取りが続いても `COOP_BUDGET`（16）で自分を起こして譲り、準備のできたタスクの列が空にならなくても `EVENT_INTERVAL`（61 回の `poll`）ごとにイベントとタイマーを取り込む（B-332）。FreeBSD の AIO（`--features aio`）: 投げた読み取りは完了を待つ。AIO の列が一杯（`vfs.aio.max_aio_queue_per_proc` 等で `EAGAIN`）のときに直接 `read(2)` するフォールバックは待たずに読めるので、読む前に `COOP_BUDGET` を使う（B-626 の見直し 5 で足した。下の節） |
 | kTLS の受信 | `KtlsServerStream::read`（中は `TcpStream::read`。制御のレコードの EIO で `recvmsg` 1 回） | 同上 |
 | 平文 | ストリームの `read`（中は `TcpStream::read`） | 同上 |
 
@@ -194,7 +198,20 @@ before B」で落ちた（io_uring・epoll で 20 回ずつ、すべて。修正
   〈debug ビルドでは B-626 の見直し 4 の rustls の panic〉。それまでの約 1 秒、B は 1 つも答えられなかった。io_uring・epoll とも）。
 - 書き換えた版は、最終の木で io_uring・epoll とも 20 回ずつ通り（B は 40 回とも 50 回すべてに読み捨ての最中に答えた。9.6〜16.8ms）、
   読み捨てを rustls の `read` に戻した木では両方で落ちた（B-626 の票の「確認の結果（4 回目）」）。
-- 送り手が 15 秒書き続けても veil が A を閉じなければ落ちる（読み捨ての上限が効いていない）。
+- 送り手が 15 秒書き続けても veil が A を閉じなければ落ちる（読み捨ての上限が効いていない）。閉じたと見るのは書き込みが
+  EPIPE・ECONNRESET・ECONNABORTED で失敗したときだけ（B-626 の見直し 5。以前は失敗なら何でも閉じたと見て、veil が A を読まなく
+  なったまま閉じなくても、A のソケットの書き込みの期限〈10 秒〉で `WouldBlock` になって通った）。読み捨ての後に veil が A を
+  閉じないようにした木では、直した送り手は io_uring・epoll とも「veil did not close A within 15 s of the drain (WouldBlock)」で
+  落ち、直す前の送り手は通った（B-626 の票の「確認の結果（5 回目）」）。
+
+### FreeBSD の AIO のフォールバック（2026-12-14、B-626 の見直し 5）
+
+上の表の「FreeBSD の AIO は完了を待つ」は、投げた読み取りにしか当たらなかった。AIO の列が一杯（`aio_read` が `EAGAIN`）のときの
+`AioReadFuture` の `Fallback` の状態は直接 `read(2)` し、協調的な予算を使わずに、読めるデータがある限り最初の `poll` で `Ready` を
+返していた。上の節で譲る仕組みを外したので、`--features aio` のビルドではこのとき読み捨てが 1 回の `poll` の中で上限の 2 秒まで
+回る。`Fallback` の枝で読む前に `coop_proceed` を呼ぶ（readiness の `ReadFuture` と同じ。書き込みの `Fallback` も readiness の
+`WriteFuture` と同じく呼ぶ）。単体 2 つ（`aio.rs`）は FreeBSD の `--features aio` だけでコンパイルされる。詳しくは B-626 の票の
+「見直し（5 回目）」の 1。
 
 ## ホットパス
 

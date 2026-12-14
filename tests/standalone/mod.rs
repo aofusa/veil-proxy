@@ -68,18 +68,67 @@ fn raise_nofile_limit() {
 #[cfg(not(unix))]
 fn raise_nofile_limit() {}
 
-/// 接続が必ず拒まれる 127.0.0.1 の TCP のポート（上流へつながらない 502 の試験に使う）。unix では bind だけして listen
-/// しないソケットを持ち、持っている間はほかの試験のプロセス（`free_port`）もそのポートで待ち受けられない（以前は
-/// `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。落とすと解放する
+/// 接続が必ず拒まれる 127.0.0.1 の TCP のポート（上流へつながらない 502 の試験に使う）。落とすと解放する。
+///
+/// unix では bind だけして listen しないソケットを持ち、持っている間はほかの試験のプロセス（`free_port`）もそのポートで
+/// 待ち受けられない（以前は `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け
+/// 得た）。ただし、bind だけのソケット宛ての SYN に RST を返すのは Linux・FreeBSD で、OpenBSD・NetBSD は古い BSD の動きの
+/// まま CLOSED の状態のソケット宛ての segment を黙って捨てる（接続は拒まれず、veil は接続の期限まで待って 504 を返した。B-626
+/// の見直し 5。macOS も同じかもしれない）。そこで bind の後に 1 回つないでみて（[`REFUSAL_PROBE`] の内）、拒まれた
+/// （`ConnectionRefused`）ときだけそのソケットを持つ。拒まれなければ閉じて、unix 以外と同じく空いている番号を閉じたまま返す
+/// （ソケットの無い番号はどの OS も拒む。その OS では番号を持っておけず、別の試験のプロセスが待ち受け得るのは以前と同じ）
 pub struct RefusingPort {
+    /// 持っている bind だけのソケット（拒まれると確かめたときだけ。`None` は番号を空けておくだけ）
     #[cfg(unix)]
-    fd: libc::c_int,
+    fd: Option<libc::c_int>,
     pub port: u16,
 }
+
+/// [`RefusingPort::reserve`] が、bind だけのソケットへの接続が拒まれるかを確かめる期限（拒む OS では待たずに拒まれる）
+#[cfg(unix)]
+const REFUSAL_PROBE: Duration = Duration::from_millis(300);
 
 impl RefusingPort {
     #[cfg(unix)]
     pub fn reserve() -> Self {
+        let (fd, port) = Self::bind_without_listening();
+        match connect_local(port, REFUSAL_PROBE) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                Self { fd: Some(fd), port }
+            }
+            probe => {
+                eprintln!(
+                    "a bound socket that does not listen is not refused here ({:?}); using a closed port instead",
+                    probe.map(|_| ())
+                );
+                // SAFETY: `bind_without_listening` が作り、ほかに渡していない fd を 1 度だけ閉じる
+                unsafe {
+                    libc::close(fd);
+                }
+                Self::closed()
+            }
+        }
+    }
+
+    /// unix 以外は番号を空けておくだけ（[`free_port`]）
+    #[cfg(not(unix))]
+    pub fn reserve() -> Self {
+        Self::closed()
+    }
+
+    /// 空いている番号を閉じたまま返す（[`Self::reserve`] が bind だけのソケットは拒まれないと分かったとき・unix 以外。番号は
+    /// 持たない）
+    pub fn closed() -> Self {
+        Self {
+            #[cfg(unix)]
+            fd: None,
+            port: free_port(),
+        }
+    }
+
+    /// 127.0.0.1 の空いている番号に bind だけして listen しないソケットと、その番号
+    #[cfg(unix)]
+    fn bind_without_listening() -> (libc::c_int, u16) {
         // SAFETY: socket・bind・getsockname に渡すのは、この関数の中で作った有効な fd と、大きさを合わせた
         // sockaddr_in・socklen_t だけ
         unsafe {
@@ -111,26 +160,48 @@ impl RefusingPort {
                 &mut len,
             );
             assert_eq!(rc, 0, "getsockname: {}", std::io::Error::last_os_error());
-            Self {
-                fd,
-                port: u16::from_be(sa.sin_port),
-            }
+            (fd, u16::from_be(sa.sin_port))
         }
-    }
-
-    /// unix 以外は番号を空けておくだけ（[`free_port`]）
-    #[cfg(not(unix))]
-    pub fn reserve() -> Self {
-        Self { port: free_port() }
     }
 }
 
 #[cfg(unix)]
 impl Drop for RefusingPort {
     fn drop(&mut self) {
-        // SAFETY: `reserve` が作り、ほかに渡していない fd
-        unsafe {
-            libc::close(self.fd);
+        if let Some(fd) = self.fd {
+            // SAFETY: `reserve` が作り、ほかに渡していない fd
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// B-626 の見直し 5: [`RefusingPort`] のどちらの形も、その番号への接続は拒まれる。`reserve` はこの OS で拒まれると確かめた
+/// ときだけ bind だけのソケットを持つ（Linux・FreeBSD はこちら）。番号を空けておくだけの形（OpenBSD で `reserve` が
+/// 選ぶ形）は `closed` で作って確かめる。期限を長めに取るのは、Windows のループバックは閉じた番号への接続が拒まれるまで
+/// 2 秒ほどかかるため
+#[test]
+fn b626_refusing_port_is_refused_in_both_shapes() {
+    for (shape, dead) in [
+        ("reserve", RefusingPort::reserve()),
+        ("closed", RefusingPort::closed()),
+    ] {
+        let got = connect_local(dead.port, Duration::from_secs(5));
+        assert!(
+            matches!(&got, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "{shape}: a connect to port {} was not refused: {:?}",
+            dead.port,
+            got.map(|_| ())
+        );
+        #[cfg(unix)]
+        if shape == "closed" {
+            assert!(dead.fd.is_none(), "closed holds no socket");
+        }
+        // bind だけのソケットを拒む OS では、`reserve` は番号を持つ（持たない形へ落ちていない）
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if shape == "reserve" {
+            assert!(dead.fd.is_some(), "reserve fell back to a closed port");
         }
     }
 }

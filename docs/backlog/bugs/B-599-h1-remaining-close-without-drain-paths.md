@@ -121,7 +121,12 @@ aofish の WSL、debug ビルド、2026-12-09。「修正の前」は B-600・B-
 ### 確認（見直しの後。2026-12-09、fix/v0120-wave10-review-fixes）
 
 - 接続できない上流のポートは、bind だけして listen しないソケットで持っておく（`RefusingPort`、`tests/standalone/mod.rs`。以前は
-  `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。
+  `free_port` の番号を空けておくだけで、同じ機械の別の試験のプロセスの veil がそのポートで待ち受け得た）。B-626 の見直し 5:
+  bind だけのソケット宛ての SYN に RST を返すのは Linux・FreeBSD で、OpenBSD・NetBSD は黙って捨てる（接続は拒まれず、veil は
+  接続の期限〈10 秒〉の後に 504 を返し、この試験の 3 つの「上流へつながらない」場合が OpenBSD・NetBSD のゲストで毎回 502 でなく
+  504 で落ちた。NetBSD では veil のログにその番号への `Proxy connect timeout` が 10 秒おきに 3 回出ていた）。
+  `RefusingPort::reserve` は bind の後に 1 回つないでみて（300ms の内）、拒まれたときだけソケットを持ち、拒まれなければ閉じて
+  空いている番号を閉じたまま返す（unix 以外と同じ。その OS では番号を持っておけない）。
 - `b599_h1_closing_answers_…` に TLS の上流（`https://`）へつながらない 502 を足した（`proxy_https_pooled` の接続の失敗の
   `write_gateway_error`）。メトリクスの 502 は 2。
 - `b599_h1_silent_upstream_answers_exactly_one_504`（新しい試験）: 接続を受けて応答しない上流（見出しを受けたら 20 秒黙る記録の上流）

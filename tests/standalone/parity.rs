@@ -425,6 +425,44 @@ pub async fn h2_connect(tls: bool, port: u16) -> Result<h2::client::SendRequest<
     }
 }
 
+/// [`h2_connect`] と同じ接続と、その接続の PING の送り口（駆動を spawn する前に取る。B-626 の見直し 5: 送った HEADERS を
+/// veil が処理したことを PING の往復で確かめる）
+pub async fn h2_connect_with_ping(
+    tls: bool,
+    port: u16,
+) -> Result<(h2::client::SendRequest<Bytes>, h2::PingPong), String> {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    if tls {
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(b"h2")));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let io = connector
+            .connect(name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (client, mut conn) = h2::client::handshake(io).await.map_err(|e| e.to_string())?;
+        let ping = conn
+            .ping_pong()
+            .ok_or("the PING handle was already taken")?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok((client, ping))
+    } else {
+        let (client, mut conn) = h2::client::handshake(tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ping = conn
+            .ping_pong()
+            .ok_or("the PING handle was already taken")?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok((client, ping))
+    }
+}
+
 /// HTTP/2 の要求（ヘッダだけ）を作る
 pub fn h2_request(
     tls: bool,

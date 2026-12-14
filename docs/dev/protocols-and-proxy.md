@@ -169,11 +169,13 @@
   もう送らない。接続の集約（F-303）で閉じる接続も veil から閉じる: `client_wants_close` に畳んで下へ渡す（応答に
   `Connection: close`）うえで、割り当てを取れたときだけ読み捨ての印を付ける（`take_shed_close`。印が無いと、閉じると言った
   要求として読み捨てずに閉じ、まだ読んでいない次の要求で RST になる。B-626 の見直し 4）。
-- 閉じる前の読み捨ては、close_notify を送った後の rustls へ受信を渡さない（ユーザー空間の TLS の接続は、復号せずに生の
+- HTTP/1.1 の閉じる前の読み捨て（`lingering_drain_before_close`）は、close_notify を送った後の rustls へ受信を渡さない（HTTP/2 の
+  GOAWAY の後の読み捨て〈`close_with_goaway`〉はまだ渡している。B-687。ユーザー空間の TLS の接続は、復号せずに生の
   ソケットを読み捨てる。`decrypts_in_user_space`。kTLS の受信と平文はストリームの `read`）。rustls は close_notify を送ると
   致命的なアラートを送った印を立て、その後に壊れたレコード・復号できないレコードを受けると `debug_assert!` で panic する
   （debug ビルド。release でも捨てるデータの復号が無駄。B-626 の見直し 4）。どのモードの読み取りも実行器を通る（io_uring は
-  読み取りごとに完了を待ち、reactor は `COOP_BUDGET`・`EVENT_INTERVAL` で譲る）ので、読み捨てに譲るための `sleep` は置かない
+  読み取りごとに完了を待ち、reactor は `COOP_BUDGET`・`EVENT_INTERVAL` で譲る。FreeBSD の AIO は投げた読み取りは完了を待ち、
+  `EAGAIN` のフォールバックの直接の `read(2)` は `COOP_BUDGET` で譲る。B-626 の見直し 5）ので、読み捨てに譲るための `sleep` は置かない
   （以前のユーザー空間の TLS の `read` は受信の列にデータがある間は待たずに返したので、`runtime::park_round` で park を通ら
   なかった周回だけ期限 0 の `sleep` を足していた。B-601。生のソケットを読むようにして外した）。
 - HTTP/1.1 の中継の関数は、クライアントへ書いたかを `Relay` で返す（`Answered`: 書いた・書き始めた。書き込みの失敗を含み、

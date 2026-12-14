@@ -277,7 +277,8 @@ aofish の WSL（カーネル 6.6.87.2。kTLS の ULP あり）で、3 回目の
    始まらない）。最初に書いた形（後ろが空でないときに呼ぶ `!rest.is_empty() && carries_a_request(rest)`）は、呼ばれない後ろが
    空の要求でも io_uring の dist で要求あたり +7 命令だった（呼び出しを足したことによる `handle_requests` の `poll` のレジスタの
    割り当ての変化。`#[cold]` でも展開でも消えなかった。B-602 の票の「5 回目の木の計測」）。
-3. debug ビルドだけ（3 回目の 1 の退行）: 送信側を閉じた後の読み捨てが受信を rustls へ渡していた。rustls 0.23 は close_notify を
+3. debug ビルドだけ（3 回目の 1 の退行）: 送信側を閉じた後の読み捨て（HTTP/1.1 の `CloseDrain::run`。HTTP/2 の GOAWAY の後の
+   読み捨ては同じ形のまま残る: B-687）が受信を rustls へ渡していた。rustls 0.23 は close_notify を
    送ると「致命的なアラートを送った」印を立て（`send_close_notify` が `sent_fatal_alert` を立てる）、その後に壊れたレコード
    （復号できない・種類の不正・長すぎる）を受けると `send_fatal_alert` の `debug_assert!(!self.sent_fatal_alert)` で panic した
    （接続のタスクの中。`CatchUnwindFuture` が捕まえてそのタスクだけが終わり、ワーカーは次の接続に答えた〈修正を外した木で
@@ -285,7 +286,8 @@ aofish の WSL（カーネル 6.6.87.2。kTLS の ULP あり）で、3 回目の
    TLS の接続では復号せずに生のソケット（`get_mut()`）を読む（`decrypts_in_user_space`。見るのは EOF だけで、捨てるデータの
    復号も無くなる）。kTLS の受信（制御のレコードで EIO を返すので TLS を知る読み取りが要る）と平文はストリームの `read` のまま。
    これで、どのモードの読み捨ても実行器を通る読み取りになった（io_uring は読み取りごとに完了を待つ。reactor は
-   `COOP_BUDGET` で譲り、`EVENT_INTERVAL` ごとにイベントを取り込む。FreeBSD の AIO も完了を待つ）ので、B-601 の譲る仕組み
+   `COOP_BUDGET` で譲り、`EVENT_INTERVAL` ごとにイベントを取り込む。FreeBSD の AIO は投げた読み取りは完了を待つが、`EAGAIN` の
+   フォールバックは予算を使っていなかった〈見直し 5 の 1 で直した〉）ので、B-601 の譲る仕組み
    （`runtime::park_round()` の比較と期限 0 の `sleep`）と reactor の `PARK_ROUND` とその加算を外した（io_uring の `PARK_ROUND`
    は `notify_drain_turn` が使うので残す）。単体 `park_round_advances_only_across_a_park` も外した。
 4. 試験: `b626r3_gateway_error_case` は次の要求の本文に 64 KiB を書いていた。NetBSD（32K+32K）・OpenBSD（16K+16K）の既定の
@@ -353,6 +355,125 @@ fmt・clippy・単体・E2E の 20 回をもう一度回した（下の値は、
   落ちた。`b626_h1_closing_answer_…` は通った（この試験のパイプラインの要求は最初の読み取りで veil が読むので、読まれずに残る
   バイトが無い。読み捨ての有無はこの試験では見ない）。
 - 計測は B-602 の票の「5 回目の木の計測」。
+
+## 見直し（5 回目。2026-12-14、fix/v0120-wave10-review-fixes）
+
+4 回目の差分（integ/v0120-wave10g）のレビュー（2 人と懐疑役）の指摘 4 つと、OpenBSD・NetBSD のゲストの指摘 3 つ（5〜7）:
+
+1. FreeBSD の AIO（`--features aio`。`cfg(veil_aio)`）: `TcpStream::read` は `AioReadFuture`（`src/runtime/reactor/aio.rs`）で、
+   AIO の列が一杯（`vfs.aio.max_aio_queue_per_proc` 等で `aio_read` が `EAGAIN`）だと `Fallback` の状態で直接 `read(2)` する。
+   この枝は readiness の `ReadFuture`（`src/runtime/reactor/tcp/unix.rs`）と違って協調的な予算（`coop_proceed`）を使わず、
+   読めるデータがある限り最初の `poll` で `Ready` を返していた。見直し 4 で読み捨ての譲る仕組みを外したので、このビルドでは
+   データが届き続ける読み捨て（`drain_until_eof`）が 1 回の `poll` の中で上限の 2 秒まで回り、B-601 が戻る。`Fallback` の枝で
+   読む前に `coop_proceed` を呼ぶ（readiness の読み取りと同じ。使い切ったら `Fallback` のまま `Pending` を返し、`coop_proceed` が
+   自分を起こしてあるので次の `poll` で読み直す。EINTR の再試行は枝の中の内側のループで回し、予算を使い直さない）。
+   `AioWriteFuture` の `Fallback` の枝も readiness の `WriteFuture` に合わせる（readiness の `WriteFuture` も送る前に
+   `coop_proceed` を呼ぶので、同じく呼ぶ。`unix.rs` の F-297 の注記は可読を待つ `ReadableFd`・`ReadableLazy` と fd の記録にあり、
+   `WriteFuture` には無い）。投げた AIO の
+   読み書き（`Submitted`）は完了の通知を待つので変えない。文書の「FreeBSD の AIO は完了を待つ」（B-601 の表・上の 4 回目の 3・
+   `docs/dev/`）も、フォールバックは予算で譲ると直した。
+   単体 `fallback_reads_yield_within_the_cooperative_budget`・`fallback_writes_yield_within_the_cooperative_budget`
+   （`aio.rs`。状態を `Fallback` にした Future を直接作り、socketpair で読み書きする。1 回の `poll` で完了するのは予算〈同じ試験の
+   中で `coop_proceed` を数えた回数〉ちょうどで、その次の `Pending` の時点でまだ読める〈書ける〉こと・譲った後に同じ Future が
+   続きを読む〈書く〉こと）。このモジュールは FreeBSD の `--features aio` だけでコンパイルされるので、Linux では
+   コンパイルも実行もしていない（FreeBSD のゲストで確かめる）。
+2. HTTP/2 の GOAWAY の後の読み捨て（`close_with_goaway`）も、`shutdown()` で close_notify を送った後に rustls を通して読む（4 回目の
+   3 と同じ形）。この回では直さず B-687 として起票した。4 回目の 3 の文（この票・B-601 の票・`docs/dev/`）は HTTP/1.1 の読み捨て
+   だけを言うように直した。
+3. 試験: `b601_h1_lingering_drain_lets_the_worker_serve_other_connections` の送り手は、書き込みの失敗なら何でも「veil が A を
+   閉じた」と数えていた。A のソケットの書き込みの期限は 10 秒（複製と共有）なので、veil が A を読まなくなったまま閉じなくても、
+   10 秒で `WouldBlock` になって通った。閉じたと数えるのは EPIPE・ECONNRESET・ECONNABORTED だけにした（`b601_closed_by_peer`。
+   期限切れは諦めたと数え、`veil did not close A within 15 s of the drain (…)` で落ちる）。64 KiB ずつ書く段も同じ。
+   見直し 3〜5 で足した・変えたほかの試験も同じ形（読み取り・書き込みの期限切れを相手が閉じたと見る）を探した: 終わりは
+   `b600_read_to_eof`（期限切れ・RST は誤り）・`b626r3_tcp_end`（FIN 以外は誤り）・`b626r3_not_reset` で見ていて、書き込みの
+   失敗を無視する所（`b600` の後から書く本文・`b632` の送り続ける本文・`b626r3_gateway_error_case`）も閉じ方はその後の読み取りで
+   判定していた。`b601` の A の読み取りは期限切れを閉じたと見ていなかった。直したのは `b601` の送り手だけ。
+4. 試験: `b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down` は、壊れたバイトが読み捨てに届いたかを見ていなかった
+   （書くのが遅れて veil が閉じた後に届くと、何も読まれずに黙って通る）。待った後に `b626r3_not_reset` を見る（読み捨てが
+   読み切って閉じれば RST は届かない）。
+5. 試験の補助 `RefusingPort`（`tests/standalone/mod.rs`。追加の指摘。OpenBSD のゲストで 4 回目・5 回目の木の自己完結型 E2E を
+   全部回して見つかった）: bind だけして listen しないソケットを持つが、そのソケット宛ての SYN に RST を返すのは Linux・FreeBSD で、
+   OpenBSD・NetBSD は古い BSD の動きのまま黙って捨てる。接続は拒まれず、veil は接続の期限（10 秒）の後に 504 を返し、
+   `b599_h1_closing_answers_are_delivered_while_the_rest_is_sent` の 3 つの「上流へつながらない」場合が、どちらの木でも毎回 502 で
+   なく 504 で落ちた（NetBSD のゲストでも同じく落ち、veil のログに `RefusingPort` の番号への `Proxy connect timeout` が 10 秒
+   おきに 3 回出ていたので確かめた）。
+   `reserve` は bind の後に 1 回つないでみて（`REFUSAL_PROBE` = 300ms の内。NetBSD は拒まれた接続でも `connect_timeout` が `Ok` を
+   返すので `connect_local` で `SO_ERROR` まで見る）、`ConnectionRefused` のときだけソケットを持つ。拒まれなければ閉じて、unix
+   以外と同じく空いている番号を閉じたまま返す（`closed`。ソケットの無い番号はどの OS も拒む。その OS では番号を持っておけない）。
+   `Drop` は持っているときだけ閉じる。使うのは `b599_h1_closing_answers_…` だけで、期待（502）は拒まれることにだけ頼る。
+   単体の形の試験 `b626_refusing_port_is_refused_in_both_shapes`（`tests/standalone/mod.rs`）: `reserve` と `closed` のどちらの番号
+   への接続も `ConnectionRefused` で拒まれ、`closed` はソケットを持たず、Linux・FreeBSD の `reserve` はソケットを持つ。
+   （`b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting` は `RefusingPort` を使わない。OpenBSD・NetBSD の
+   504 は見直し 4 の 4〈64 KiB〉の前の木のもので、4 の後の木では OpenBSD のゲストで通った。）
+6. 試験の補助 `h2_posts_body_later_with`（`tests/standalone/route_preview_tests.rs`。追加の指摘。同じ OpenBSD のゲストの
+   2 回の実行〈機械が混んでいた〉で `b551_split_is_drawn_for_requests_relayed_before_the_body` が「not relayed as a stream」で
+   落ちた）: HEADERS を送った後に 50ms 待つだけで本文を送ったので、veil がその間に読めないと HEADERS と本文の全量を 1 回で読み、
+   正しく溜める経路で起動した（F-298）。本文を送る前に PING の往復を 2 回待つ（`h2_processed_so_far`。7 で HEADERS 以外にも
+   使うので、初めの `h2_headers_processed` から名を変えた。順序の理由は関数の
+   コメントと B-551 の票: veil はフレームを順に処理し HEADERS を処理したその場で経路を決める。PING の応答は PING を処理したとき。
+   h2 のクライアントは駆動の 1 回の中で PING を HEADERS より先に積むので 1 回目は HEADERS より前に届き得て、2 回目が HEADERS の
+   後ろに並ぶ）。接続を張る補助 `h2_connect_with_ping`（`tests/standalone/parity.rs`。駆動を spawn する前に PING の送り口を取る）。
+   `before_body` は最初の要求の確かめの後のまま。補助を使う 5 か所（B-550 の 2 つの試験の 3 か所・B-551・B-552）は待つ長さに
+   頼らず、本文の前に断られる要求（B-550 の 403・B-552 の 429）でも止まらない（PING は接続のフレーム。接続ごと閉じられたら
+   確かめを打ち切り、応答の読み取りが理由を返す。10 秒応答が無ければ誤り）。veil は PING の応答を処理したその場で書く
+   （`handle_ping` の `write_all`）ので、本文を待つ間に応答が書き出されずに止まることは無い。PING は要求ごとに 2 つ（b551 の
+   24 本で 48）で、制御のフレームの上限（既定 500/秒）より十分少ない。
+7. 試験の補助 `b554_h2_send`（`tests/standalone/route_preview_tests.rs`。追加の指摘。NetBSD のゲストで
+   `b586_h2_midstream_413_is_logged_once` が平文の場合に 1 回落ち、アクセスログの行は `req_body_size` が 0 だった）: HEADERS と
+   本文の各断片の前に 50ms 待つだけだったので、混んだ機械では veil が 2 つの断片（600 バイトずつ。2 つ目で上限 1,000 を
+   超える）を 1 回で読んだ。メインループは 1 つ目を要求のタスクへ渡す列（`req_pending`）に積み、チャネルへ移す前に 2 つ目で
+   上限を超えて 413 を返し、ストリームを除いた（列ごと捨てた）ので、タスクは何も受け取らず 0 を記録した（2 つ目の断片を
+   読む前に周回の始めの `drive_h2_streams` を通れば 1 つ目はチャネルに移り、送信端が閉じた後もタスクが受け取って 600 を
+   記録する）。0 も実装として正しい値（上限を超える前に中継へ渡せなかった）。補助は HEADERS と各断片（最後を除く）の後、次を
+   書く前に PING の往復を 2 回待つ（`h2_processed_so_far`）。PING の応答の後に書いた断片は後の読み取りで届き、その処理の前に
+   メインループは周回の始めを通るので、1 つ目の断片はチャネルに積まれている（関数のコメント）。これで `req_body_size` は
+   600 に決まるので、`b586` はそれも見る（以前の `b586` は `req_body_size` を見ていなかった。どの項目で落ちたかを出すように、
+   行の項目を 1 つずつ確かめる）。補助を使うのは `b554_h2_declared_length_over_the_limit_is_answered_before_the_body`・
+   `b554_h2_undeclared_body_over_the_limit_gets_413`・`b586`。
+   同じ形（間を空けて書き、veil が分けて読んだときだけ成り立つことを確かめる）を自己完結型 E2E の全部で探した（`sleep` の
+   87 か所）。直したのは上の 2 つの補助だけ。残したもの（どれも分けて読んでも 1 回で読んでも同じ結果を期待するので、落ちる
+   ことは無い。1 回で読んだ回は狙った経路を通らずに通る）:
+   - `b552_h2_steps`（B-552）の 3・4・6 の段の 50ms: 通る要求の 200 と上流が本文を全部受けたこと・レート制限の回数は、溜める
+     経路でも同じ（溜める経路も 1 回だけ数える。`b552_rate_limit_counts_each_buffered_request_once`）。断る段（1・2・5）は本文
+     （2 は本文の終わり）を送る前に応答を待つ。
+   - `post_body_later`（`protocol_parity_tests.rs`）・`h2_post_split`（`matrix_tests.rs`）の 100ms: 呼び出し側は、ストリーミングの
+     経路が溜める経路と同じ結果（ステータス・上流の選び方・`via`・ヘッダの上限・IP 制限）を返すことを見る。HTTP/3 の枝は
+     h3 のクライアントに PING の口が無い。
+   - `b555_chunked_post`（HTTP/1.1 の chunked）の 50ms: 同じ期待を「見出しと一緒」と「後から」の両方で確かめている。
+   - `b588_h3_send`（HTTP/3）の 50ms: 上限を超えた要求の `req_body_size` は届き方で変わるので範囲で見ている（ほかの項目は届き方
+     によらない）。
+   - `grpc_call` の要求のトレーラの 300ms: 0ms と 300ms の両方で同じ 403 を期待する。
+   - `reset_mid_upload`（B-277）の 700ms: 1 回で読んでも、要求のタスクは上流へ見出しを送ってから終わりを送らずに切るので、
+     上流の記録は同じ。
+   - B-122 の分けて届く最初のバイト・`b293_truncated_request_body_is_not_resent_upstream` の 200ms・`b626r3_gateway_error_case` の 100ms（R5-4 の
+     まま変えない）: どれも 1 回で読んでも期待は同じ。
+   - ほかは、上流の応答の間隔・読み取りの速さ・記録を待つ見回り・時間切れを待つもの。
+
+### 確認の結果（5 回目）
+
+aofish の WSL（io_uring と epoll。kTLS の場合が回るカーネル）で、土台 64bf1fa8 に 6 回目の差分を当てた clone。1〜5 を入れた木
+（下の「1〜5 の木」）と、6・7 を足した最終の木の 2 回に分けて回した。`aio.rs`（1）は FreeBSD の `--features aio` でだけ
+コンパイルされるので、ここではコンパイルも実行もしていない（FreeBSD のゲストで確かめる）。
+
+- `cargo fmt --all -- --check`: 1〜5 の木は通った。最終の木は rustfmt の差 3 つ（`h2_connect_with_ping` の 2 か所の
+  `ping_pong()` の連鎖・`b586` の `b554_h2_send` の呼び出し）で落ち、整形して続けた（手元にも同じ整形を当てた。整形の後の `.rs`
+  の差分は aofish で確かめた木と同じ）。
+- `cargo clippy --all-targets -- -D warnings`（`full`・`full,epoll`・`--no-default-features`）: 両方の木で 3 つとも通った。
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full,api`（1〜5 の木。その後はライブラリを
+  変えていない）: 通った。
+- 単体（`proxy::`・`buffering::`・`runtime::`・`ktls_rustls`・`simple_tls`。1〜5 の木）: `full` 191・`full,epoll` 148 がすべて通った。
+- 自己完結型 E2E の全部（`standalone_e2e`。169 本。`b626_refusing_port_is_refused_in_both_shapes` を含む）: 両方の木で io_uring・
+  epoll とも 1 回ずつ、すべて通った。
+- `b601`・`b626` の 8 本（1〜5 の木）をバックエンドごとに 20 回: io_uring・epoll とも 20 回すべて通った（`b601` は 40 回とも B が
+  50 回すべてに読み捨ての最中に答え〈io_uring 9.8〜12.9ms・epoll 14.0〜20.1ms〉、送り手は veil が A を閉じた 2.001〜2.004 秒
+  〈読み捨ての上限〉に `BrokenPipe` で止まった）。
+- 補助を変えた試験（6・7。`b550` の 3 本・`b551`・`b552` の 2 本・`b554` の 2 本・`b586` の
+  合わせて 9 本。最終の木）をバックエンドごとに
+  20 回: io_uring・epoll とも 20 回すべて通った（`b586` は 40 回とも `req_body_size` 600）。
+- 3 を外す確認（1〜5 の木から、読み捨ての後に veil が A を閉じないようにした木）: `b601` は io_uring・epoll とも「veil did not
+  close A within 15 s of the drain (WouldBlock)」で落ちた（B は 50 回すべてに読み捨ての最中に答え、送り手は 32.5 秒で
+  `WouldBlock` で諦めた）。同じ木で直す前の `b601`（書き込みの失敗なら何でも閉じたと数える送り手）は通った（閉じないことを
+  見落とす）。
 
 ## リリース済みの版への影響
 
