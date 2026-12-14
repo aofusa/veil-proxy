@@ -924,6 +924,98 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
   読み込みだけ。FreeBSD の capability mode の中のリロードは、足したルートごとに 1 回の `openat` と、実体のパスを知るための
   1 段ずつの `openat`・`fstat` 2 回が増える）。計測はしていない。
 
+## 6 回目（2026-12-14。5 回目の木の見直しの指摘）
+
+5 回目は integ/v0120-wave13e（62a1a22b）に入り、GitHub（ci・nightly〈Windows・macOS の単体と clippy〉・自己完結型 E2E の
+2 つのジョブ・bindings）は通った。見直しは、capability mode の外では起動時の表をもう使わないこと、capability mode の中の
+リロードが 4 回目と同じものを（前の段で）断ることを確かめ、次の 2 つを指摘した（止めるものは無し）。
+S6-3 は、5 回目の NetBSD のゲストの単体試験で 1 度落ちた試験の調べ。
+
+### S6-1: 実体のパスが分からないルートの前置き
+
+- 事象: 5 回目の `open_dir_with_real_path` は、実体のパスを知るためのたどりが失敗したとき（途中に読めず検索だけ許す
+  ディレクトリ）、起動時のディレクトリの実体のパスに設定に書いた残りを字句のままつないで前置きにした。(a) 文書と例は
+  「`path` に書いたパスを使う」と書いたが、起動時のディレクトリをリンクで開いていると違う: 起動時のルート
+  `/var/www/current`（→ `releases/6`）の下にリロードで `/var/www/current/private/site` を足すと、前置きは
+  `/var/www/releases/6/private/site` になり、文書どおりに書いた絶対リンクは 404 か、リロードの失敗になった。(b) 残りに
+  リンクがあると、字句の前置きは、次の起動（パスを正規化する）が断る絶対リンクを受け付けた: 1 つのファイルのルートでは、
+  リロードが受け付けた設定で veil が起動しなくなり、ディレクトリのルートでは、再起動まで配ったリンクが再起動の後は 404 に
+  なった。守る向きは「capability mode のリロードは起動が受け付けるものを断ってよいが、逆はしない」。
+- 修正: 実体のパスが分からないときは、そのルートに絶対リンクの前置きを持たせない（実体のパスを空にする）。
+  `cache::resolve` の `strip_root` は、FreeBSD で空の前置きなら絶対リンクを断る（空のパスはどの絶対パスの前置きにもなるので
+  先に断る。`cfg(target_os = "freebsd")`）。ディレクトリのルートの絶対リンクは 404、相対リンクは今までどおりたどる。
+  - 名前が絶対リンクの 1 つのファイルのルートは、リロードの検証で断る: そうしたリンクは、検証の `stat_static` が起動時の
+    ディレクトリの fd から確かめるとき、カーネルの封じ込め（`AT_RESOLVE_BENEATH`）が `ENOTCAPABLE` で断り、fd の経路も
+    読めないディレクトリで `EACCES` になる。この `EACCES` を `capsicum::UnreadableOnTheWay` にし、
+    `check_capability_mode_reload` が `capability mode: file route path '…' goes through a link that a reload in capability
+    mode cannot follow: a directory on the way can be searched but not read by this process, so veil cannot learn the real
+    path there and follows only relative links that stay inside the directory (use such a relative link instead); restart veil
+    to apply this change` で断る（`capability_mode_unreadable_reason`）。5 回目までは同じ形が `file_route_path_exists` で
+    「無い」になり、`File/directory not found` で断られていた。`file_route_path_exists` はこれを「ある」とし、
+    `build_backend` の `is_dir` の腕も同じ断りを返す（守り）。
+  - 実体のパスが分からないディレクトリの 1 つのファイルのルートで、名前がそのディレクトリの外へ出る（`..` で上へ出る相対
+    リンク。起動でも断られる）か、検証の後に絶対リンクへ付け替えられたときは、`check_file_route_stays_in_its_directory` が、
+    実体のパスが分からないこと・相対リンクか再起動が要ることを示す誤りを返す（`single_file_link_without_real_path`。どちらかは
+    見分けない。起動のメッセージの「`'<実体のパス>'` で始まる絶対リンク」を空の前置きで出さない）。
+- 文書: `docs/guide/routing.md`（英・日）・`running.md`（英・日。再起動で反映する変更の一覧に、読めないディレクトリの下の
+  絶対リンクを通るルートを足した）・`examples/config.toml` の「`path` に書いたパスを使う」を直した。`docs/dev/security-and-ops.md`
+  に「起動が断るものをリロードが受け付けない」を書いた。実体のパスを検索の権利だけで求めて、こうしたルートも再起動なしで
+  絶対リンクをたどれるようにするのは F-371（チケットだけ）。
+- 試験: FreeBSD の単体 `open_dir_with_real_path_tests`（たどりの失敗を差し込み、実体のパスが空・その下の絶対リンクは外へ
+  出るとして断る・相対リンクはたどる・分かるときは絶対リンクをたどる。本物の `0711` は root なら分かり、root でなければ空。
+  `unreadable_if_denied` は `EACCES` だけを変える）。security-e2e の低いポートの段（`www` へ降格した capability mode。root には
+  権限が効かない）: `0711` の下の 1 つのファイルのルートとディレクトリのルートを足すリロードが通り、ディレクトリのルートの
+  相対リンクは 200・絶対リンクは 404、名前が絶対リンクの 1 つのファイルのルートを足すリロードは `can be searched but not
+  read` で断られて前の設定のまま、同じ設定で再起動すると、実体のパスで書いた絶対リンク（1 つのファイルのルートの名前と、
+  ディレクトリのルートの中）も 200。メッセージの単体は `s5_capability_mode_leaves_message_tests`（どの OS でも回す）。
+
+### S6-2: 外へ出るルートの断りが、確かめたディレクトリを名指さない
+
+- 事象: `capability_mode_leaves_reason` は「起動時に開いた静的配信のディレクトリの外へ出る」と言ったが、確かめるのは
+  `path` を含む最も深い 1 つの起動時のディレクトリの下だけで、先が別の起動時のディレクトリの中でも断る（起動時のルート
+  `/var/www` と `/srv/files/robots.txt`、リロードで足す `/var/www/files` → `/srv/files`）。
+- 修正: 確かめたディレクトリを名指す（`capsicum::startup_root_containing`。`with_resolved_root` と同じ選び方）:
+  `file route path '…' leads outside '<dir>', the static directory opened at startup that contains it: a reload in
+  capability mode resolves the route only beneath that directory and follows only links that stay inside it`。
+  `running.md`（英・日）・`routing.md`（英・日）・`examples/config.toml` も同じ言い方にした。security-e2e の single-file の
+  (iv) の後の SIGHUP は、FreeBSD ではこの文言を待つ。
+
+### S6-3: 本体キャッシュの単体試験が並列の試験に割り込まれる
+
+- 事象: 5 回目の NetBSD のゲストの `cargo test --lib`（全部を並列。負荷の高いホストで 469 秒）で
+  `cache::static_file::tests::both_cache_hit_calls_offload_zero_times` が 1 度、2 回目の offload が 1 回（0 回のはず）で落ちた。
+- 原因（読んで確かめた）: 本体キャッシュ（`content_cache` の `CONTENT_CACHE`）はプロセスに 1 つで、
+  `content_cache::tests::public_api_smoke_test` がその全体を `clear()` で空にする。smoke は `#[serial_test::serial]` だが、
+  静的配信の試験は `#[serial]` でないので並列に走る。試験の 1 回目（両方のキャッシュへ入れる）と 2 回目の間に空にされると、
+  2 回目は open_file_cache に当たって本体だけ外れ、開き直して読む（Linux 以外は offload 1 回）。ほかの候補は当たらない:
+  キーはハンドルの id ごとで、id の掃除（`after_store`・`sweep_ids`）は退いたハンドル・落ちたハンドルの id だけ、
+  open_file_cache を空にする呼び出しは試験にも無い、件数の上限は 1024（試験全体で入るのはずっと少ない）、有効期間は 60 秒。
+  Linux はキャッシュに無くてもワーカーの上で開いて読む（F-304）ので、offload の回数は外れても 0 のままで、この試験は Linux では
+  外れを見られなかった。製品のコードの欠陥ではない（`clear()` を呼ぶのは試験だけ）。
+- 修正（試験だけ）: `both_cache_hit_calls_offload_zero_times` と、外側のハンドルで入れた本体が残っていることを確かめる
+  `entries_opened_through_an_outer_handle_are_not_seen_by_an_inner_handle` を smoke と同じ既定グループの `#[serial]` にした。
+  `both_cache_hit_calls_offload_zero_times` は 1 回目の後にディスクの中身を書き換え、2 回目がキャッシュの中身を返すことも
+  確かめる（Linux でも外れが見える）。smoke の最後の `assert_eq!(len(), 0)` は、`#[serial]` でない試験が並列に入れると
+  落ちるので、自分のエントリが消えたことで確かめるようにした。規則は `docs/dev/workflow-and-testing.md` に書いた。
+
+### 6 回目で確かめたこと
+
+- 最終の木（aofish の WSL2。錠は手順ごと）: `cargo fmt --check`（ずれは `loaded.rs` の `is_dir` の腕と S5 の試験、`security.rs`
+  の FreeBSD の試験の折り返しで、直した）、clippy（`--all-targets -D warnings`。`full`・`full,epoll`・`--no-default-features`）、
+  `cargo doc`（`-D warnings`、`--no-deps --no-default-features --features full,api`）、単体（`cache::`・`static_response::`・
+  `config::`・`security::`）`full` 427・`full,epoll` 428、自己完結型 E2E（`static_root_reload_tests::`）`full` 32・`full,epoll`
+  32 が通った。
+- S6-3 の再現（Linux。一時の試験を足して回し、木には入れていない）: 2 回目が当たる試験を 300 回回すループと、smoke（全体を
+  空にする）を 4 秒回すループを並べた。`#[serial]` を外した木では 3 回とも 300 回のうち 219・230・226 回が落ち、2 回目は
+  書き換えた中身（`edited payload`）を返し、offload は 0 回だった（Linux では offload の数え方では外れが見えない）。この回の木では
+  3 回とも 300/300 が通った（2 回目が当たる試験のループは smoke のループが回っている 0.3〜0.9 秒の間に終わり、両者は錠で
+  交互に走った）。
+- security-e2e の台本の空回し（Linux。サンドボックスは効かない）: `current-switch` は PASS、single-file（OpenBSD の道）は unveil
+  の検査の FAIL だけ（期待どおり。`outside-reload=refused`）、F-178 の段までの FreeBSD の道は 5 回目と同じ。低いポートの段の
+  `0711` の段（足した行）は Linux では回せない（`sh -n`・`dash -n` だけ）。FreeBSD のゲストで回す。
+- 要求の経路: FreeBSD の `strip_root` が空の前置きを断る 1 つの比較（リンクをたどるときだけ）のほかは変えていない。Linux の
+  コードは変わらない（`cfg(target_os = "freebsd")`）。計測はしていない。
+
 ## 残り
 
 - 並行するリロード（SIGHUP・管理 API・VDS）は直列にしていない（以前から。ルートのハンドルは設定の中にあるので、このチケットの
@@ -951,6 +1043,8 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
   (v) と `bare.txt`）で確かめる。FreeBSD のゲスト（2026-12-14、3 回目の木）では、自己完結型 E2E の 1 件（R4-1）と単体試験の
   停止（B-681）のほかは通った。
 - B-682: 断られたリロードの `Server`・`Via`・`Alt-Svc` の値が残る（5 回目の S5-4 で分けた。ルートの組み立てで断るもの全部）。
+- F-371: 読めず検索だけ許すディレクトリの下にリロードで足したルートの実体のパスを、検索の権利だけで求める（6 回目の S6-1。
+  今は再起動まで相対リンクだけをたどる）。
 - 5 回目の木も Linux（aofish の WSL2）でだけ回した。FreeBSD の capability mode の外のリロードが表を引かないこと（S5-1。
   自己完結型 E2E `b621_a_reload_after_switching_current_reads_the_new_release`・security-e2e の `current-switch`）、1 回の
   `openat` と字句のパスへの戻り（S5-2。単体 `open_dir_with_real_path_tests`・security-e2e の低いポートの段の `0711`）、
@@ -965,4 +1059,4 @@ libc の関数を差し替える共有ライブラリを `LD_PRELOAD` して数�
 
 ## 関連
 
-- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304・B-681（4 回目の FreeBSD のゲストで見つけた、試験の側の停止）・B-682（5 回目の見直しで分けた）
+- B-582・B-594・B-595・B-604・B-547（このチケットで直した。B-547 は FreeBSD で 2026-12-13 に確かめた）・B-305・B-321・B-349・B-431・B-432・B-522・B-546・B-583・B-584・F-153・F-178・F-304・B-681（4 回目の FreeBSD のゲストで見つけた、試験の側の停止）・B-682（5 回目の見直しで分けた）・F-371（6 回目の見直しの提案）

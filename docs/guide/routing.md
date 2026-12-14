@@ -412,14 +412,19 @@ same open as a reload) before it rebuilds the cached entries.
   contain the new route, the deepest one is used; the working directory registered for a bare name is used only when
   no other contains it. A link on the way to the new route (`current -> releases/7`) is followed only while it stays
   inside that startup directory, and the route's real path is the real path of the directory it reached
-  (`.../releases/7`), so absolute links below it are written with that path as elsewhere (when a directory on the way
-  can be searched but not read by the process, such as mode `0711`, veil cannot learn the real path and uses the path
-  written in `path` instead). Inside capability mode veil follows links below the directory as everywhere else (see
+  (`.../releases/7`), so absolute links below it are written with that path as elsewhere. When a directory on the way
+  can be searched but not read by the process (such as mode `0711` for a process that dropped its privileges), veil
+  cannot learn that real path, so the route follows only relative links until a restart: an absolute link below a
+  directory route answers 404, and a reload that adds a route whose `path` is reached through such an absolute link
+  fails (`... a directory on the way can be searched but not read ...`). After a restart veil opens the route by path
+  and follows absolute links written with its real path. Inside capability mode veil follows links below the directory
+  as everywhere else (see
   "Links below a route's directory" above), so a single-file route whose link stays inside the directory, absolute or
   relative, is accepted by a reload and served. A route whose `path`, or a link on the way to it, leads outside the
-  startup directories cannot be checked in capability mode, so the reload fails with
-  `capability mode: ...; restart veil to apply this change` and the running configuration is kept
-  ([Running](running.md); a single-file route whose file is a link out of its directory is refused at startup too). Without capability mode, FreeBSD follows a switch
+  startup directory that contains it cannot be checked in capability mode, so the reload fails with
+  `capability mode: ...; restart veil to apply this change` and the running configuration is kept, even when the link
+  points into another startup directory ([Running](running.md); a single-file route whose file is a link out of its
+  directory is refused at startup too). Without capability mode, FreeBSD follows a switch
   like the other systems, and a reload checks and reads files (`mode = "memory"` files, precompressed siblings) by path
   as a start does: after `current` is switched, a route for a file that exists only in the new release is accepted,
   and `mode = "memory"` files are read from the new release.

@@ -113,8 +113,9 @@ mod unix {
     pub(crate) struct RootDir {
         fd: OwnedFd,
         /// 開いたときの実体のパス（`canonicalize`。FreeBSD の capability mode の中でリロードが開いたルートは、起動時に
-        /// 登録したルートの実体のパスに、そこから fd でたどった名前をつないだもの。`resolve_dir_beneath`）。ルートの中を
-        /// 指す絶対シンボリックリンクの先から字句のまま外す前置きにだけ使う（名前で引かない。[`resolve_beneath`]）
+        /// 登録したルートの実体のパスに、そこから fd でたどった名前をつないだもの。`resolve_dir_beneath`。たどれなければ空で、
+        /// そのルートは絶対リンクをたどらない。B-621 の 6 回目）。ルートの中を指す絶対シンボリックリンクの先から字句のまま
+        /// 外す前置きと、ログ・メッセージにだけ使う（名前で引かない。[`resolve_beneath`]）
         canonical: Box<Path>,
         /// 装置と inode の番号
         ident: (u64, u64),
@@ -294,8 +295,16 @@ mod unix {
 
     /// 絶対リンクの先 `target` から、ルートを開いたときに正規化したパス `canonical` を名前の単位の前置きとして外した
     /// 残り（前置きでなければ `None`）。字句だけで比べる（`.` と重なった `/` は飛ばし、`..` はそのまま残すので、残りの
-    /// `..` はルートの上へ出るとき断られる）。前置きを名前で引くことはしない
+    /// `..` はルートの上へ出るとき断られる）。前置きを名前で引くことはしない。
+    ///
+    /// FreeBSD: 空の `canonical` は「実体のパスが分からない」（capability mode の中でリロードが開いたルートで、途中に読めず
+    /// 検索だけ許すディレクトリがあったもの。`security::capsicum` の `open_dir_with_real_path`）。前置きが無いので、絶対
+    /// リンクはどれも断る（空のパスはどの絶対パスの前置きにもなるので、ここで先に断る。B-621 の 6 回目）
     fn strip_root<'a>(canonical: &Path, target: &'a [u8]) -> Option<&'a [u8]> {
+        #[cfg(target_os = "freebsd")]
+        if canonical.as_os_str().is_empty() {
+            return None;
+        }
         let target = Path::new(std::ffi::OsStr::from_bytes(target));
         target
             .strip_prefix(canonical)

@@ -108,6 +108,13 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   取り直すこと（FreeBSD の libc の malloc・veil-alloc はそうする）を確かめる。親は `security::wait_forked_child` で上限を
   つけて待つ（期限を過ぎたら子を SIGKILL して失敗にする。上限の無い `waitpid` は `cargo test --lib` 全体を止める。
   B-681: FreeBSD の単体試験の子が `LOG_FILE_DIRS` の錠で止まり、1 時間止まった）。
+- 単体試験はプロセスに 1 つのキャッシュ（静的配信の本体キャッシュ `cache::content_cache`・圧縮結果・事前圧縮の表など）を
+  共有する。ハンドルごとにキーが分かれても、全体を空にする試験（`clear()`）は並列に走るほかの試験のエントリも消す。入れた
+  エントリが残っていることに頼る試験（2 回目が当たる・`is_cached` が真）と全体を空にする試験は `#[serial_test::serial]`
+  （引数なしの既定グループ）にし、全体を空にする試験は全体の件数（`len() == 0`）でなく自分のキーで確かめる。Linux の静的配信は
+  キャッシュに無くてもワーカーの上で開いて読む（F-304）ので、offload の回数だけでは当たったことを確かめられない（1 回目の後に
+  ディスクの中身を書き換え、キャッシュの中身が返ることで確かめる。B-621 の 6 回目: NetBSD の `cargo test --lib` で
+  `both_cache_hit_calls_offload_zero_times` が 1 度落ちた）。
 - `docker/Dockerfile.*` の cacher 段と builder 段は同じ `--profile dist` でビルドする（ずらすと依存を 2 回ビルドする。F-184）。
 - コンテナイメージのビルド（`docker/Dockerfile.*`）は中で `cargo test --lib` を走らせる。単体テストは
   `tests/` 配下のフィクスチャを読まない（ビルドコンテキストに無い。証明書は `rcgen` で生成）、

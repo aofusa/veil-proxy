@@ -35,12 +35,13 @@
 #     （ディレクトリの実体のパスで始まるもの）も配り、そのままの SIGHUP も通る・裸の名前（作業ディレクトリの下の
 #     bare.txt）の 1 つのファイルのルートを含むリロードも通る（B-621 の 3 回目）
 #   - openbsd・freebsd: 1 つのファイルのルートの名前がディレクトリの外を指したままの SIGHUP は断られる（unveil は起動と
-#     同じメッセージ。capability mode は「起動時に開いたディレクトリの外へ出る。再起動で反映」の断り。B-621 の 4・5 回目）
+#     同じメッセージ。capability mode は「それを含む起動時のディレクトリの外へ出る。再起動で反映」の断り。B-621 の 4〜6 回目）
 #   - freebsd（capability mode に入らない。enable_capsicum だけ）: 起動の後に current を付け替え、付け替えた先にだけある
 #     ファイルのルートを足すリロードが通り、current の下のメモリのファイルと事前圧縮の兄弟は新しいリリースになる。起動時
 #     のリリースを消した後のリロードも通る（B-621 の 5 回目）
 #   - freebsd（www へ降格した capability mode）: 読めず検索だけ許すディレクトリ（0711）の下のルートを足すリロードが通り、
-#     そのルートを配る（B-621 の 5 回目）
+#     そのルートと中の相対リンクを配り、中の絶対リンクは 404（実体のパスが分からないので前置きが無い）。名前が絶対リンクの
+#     1 つのファイルのルートを足すリロードは断られる。再起動の後は絶対リンクも配る（B-621 の 5・6 回目）
 #   - freebsd（capability mode）: リロードで足したルートの path の途中のリンク（www/cur -> rel/7）の先の中を指す絶対リンク
 #     （実体のパスで書いたもの）も配る（B-621 の 4 回目）。SIGHUP の成否はログの成功・失敗の行の数で見る（hup_check）
 set -u
@@ -255,10 +256,10 @@ $(sf_route /bare.txt bare.txt)"
   sf_point ../www/sf-out.txt
   if sf_wait /robots.txt 404 -; then echo "SINGLE-FILE outside=404"; else echo "FAIL: single-file route did not answer 404 for a link leaving its directory"; ok=0; fi
   # 外を指したままの SIGHUP は断られ、動いている設定のまま 404。unveil（OpenBSD）は起動と同じ 1 つのファイルのルートの
-  # メッセージ。capability mode（FreeBSD）は外を開けず先の種類も分からないので、capability mode の断り（起動時に開いた
-  # ディレクトリの外へ出る。再起動で反映）を検証で出す（B-621 の 4・5 回目）
+  # メッセージ。capability mode（FreeBSD）は外を開けず先の種類も分からないので、capability mode の断り（確かめた起動時の
+  # ディレクトリの外へ出る。再起動で反映）を検証で出す（B-621 の 4〜6 回目）
   case "$OS" in
-    freebsd) sf_msg='leads outside the static directories opened at startup' ;;
+    freebsd) sf_msg='the static directory opened at startup that contains it' ;;
     *) sf_msg='outside the directory that holds it' ;;
   esac
   sf_lv=$(grep -c "$sf_msg" "$WORK/veil-sf.log")
@@ -765,24 +766,81 @@ lowuser=$(ps -o user= -p "$LOWPID" 2>/dev/null | tr -d ' ')
 echo "LOW-PORT http=$lowc user=[$lowuser]"
 [ "$lowc" = "200" ] || { echo "FAIL: port 443 with a privilege drop did not serve"; tail -8 "$WORK/veil-low.log"; ok=0; }
 [ "$lowuser" = "$LOW_USER" ] || { echo "FAIL: not running as $LOW_USER after the privilege drop ($lowuser)"; ok=0; }
-# B-621 の 5 回目: 降格した利用者（www）の capability mode の中で、読めず検索だけ許すディレクトリ（0711）の下の 1 つの
-# ファイルのルートを足すリロードは通り、そのルートを配る（足したルートのディレクトリは 1 回の openat で開く。4 回目は
-# 1 段ずつたどって開き、途中の段を読み取りで開けなかった）
+# B-621 の 5・6 回目: 降格した利用者（www）の capability mode の中で、読めず検索だけ許すディレクトリ（0711）の下のルートを
+# 足すリロード（root には権限が効かないので、この段でだけ確かめられる）。足したルートのディレクトリは 1 回の openat で開く
+# （4 回目は 1 段ずつたどって開き、途中の段を読み取りで開けなかった）。実体のパスはたどれず分からないので、そのルートは
+# 絶対リンクをたどらない（6 回目: 5 回目は字句のパスを前置きにし、次の起動が断る絶対リンクを受け付けることがあった）:
+# 1 つのファイルのルートとディレクトリのルートは配り、その中の相対リンクは配り、絶対リンクは 404。名前が絶対リンクの 1 つの
+# ファイルのルートを足すリロードは断られる（相対リンクか再起動を示す）。再起動の後は（起動はパスで開くので実体のパスが
+# 分かり）絶対リンクも配る
+P7RESTART=0
+LOGF="$WORK/veil-low.log"
+p7_route() { # p7_route <要求のパス> <path>
+  printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "%s"\n[route.action]\ntype = "File"\npath = "%s"\n' "$1" "$2"
+}
+p7_expect() { # p7_expect <段> <要求のパス> <コード> [本文]
+  c7=$(curl -sk -o r_711.txt -w '%{http_code}' "https://localhost:443$2" 2>/dev/null); [ -n "$c7" ] || c7=000
+  b7=$(cat r_711.txt 2>/dev/null)
+  echo "LOW-PORT search-only-dir $1 $2 http=$c7 body=[$b7]"
+  if [ "$c7" = "$3" ] && { [ -z "${4:-}" ] || [ "$b7" = "$4" ]; }; then return 0; fi
+  echo "FAIL: search-only directory ($1): $2 returned $c7 [$b7], want $3${4:+ [$4]}"; tail -5 "$LOGF"; ok=0; return 1
+}
 if [ "$OS" = "freebsd" ] && [ "$lowc" = "200" ]; then
   P7="$DATA/www/p711"; rm -rf "$P7"; mkdir -p "$P7/site"; echo "sec-711" > "$P7/site/f711.txt"
+  P7C=$(cd "$P7/site" && pwd -P)
+  ln -s f711.txt "$P7/site/rel711.txt"
+  ln -s "$P7C/f711.txt" "$P7/site/abs711.txt"
   chmod 711 "$P7"; chmod 755 "$P7/site"; chmod 644 "$P7/site/f711.txt"
-  write_cfg "$(printf '[[route]]\n[route.conditions]\nhost = "localhost"\npath = "/f711.txt"\n[route.action]\ntype = "File"\npath = "%s"\n' "$P7/site/f711.txt")"
+  P7ROUTES="$(p7_route /f711.txt "$P7/site/f711.txt")
+$(p7_route '/p711/*' "$P7/site")"
+  write_cfg "$P7ROUTES"
   if hup_check "$LOWPID" "$WORK/veil-low.log"; then
+    # 5 回目からの行（そのまま。回の間で比べる）
     c7=$(curl -sk -o r_711.txt -w '%{http_code}' "https://localhost:443/f711.txt" || echo 000)
     echo "LOW-PORT search-only-dir http=$c7 body=[$(cat r_711.txt 2>/dev/null)]"
     [ "$c7" = "200" ] && grep -q sec-711 r_711.txt || { echo "FAIL: a route added below a search-only directory was not served by the unprivileged process"; tail -5 "$WORK/veil-low.log"; ok=0; }
+    # 6 回目: ディレクトリのルートの相対リンクは配り、絶対リンクは 404
+    p7_expect reload /p711/rel711.txt 200 sec-711
+    p7_expect reload /p711/abs711.txt 404
   else
     echo "FAIL: the reload adding a route below a search-only directory was not accepted (unprivileged, capability mode)"; grep 'Failed to reload configuration' "$WORK/veil-low.log" | tail -2; ok=0
   fi
-  rm -rf "$P7"
+  # 名前が絶対リンクの 1 つのファイルのルートを足すリロードは断られ、動いている設定のまま
+  write_cfg "$P7ROUTES
+$(p7_route /abs711.txt "$P7/site/abs711.txt")"
+  p7_lv=$(grep -c 'can be searched but not read' "$WORK/veil-low.log")
+  if hup_refused "$LOWPID" "$WORK/veil-low.log" && [ "$(grep -c 'can be searched but not read' "$WORK/veil-low.log")" -gt "$p7_lv" ]; then
+    echo "LOW-PORT search-only-dir absolute-link-reload=refused"
+    p7_expect refused /f711.txt 200 sec-711
+    p7_expect refused /p711/abs711.txt 404
+  else
+    echo "FAIL: the reload adding a single-file route whose file is an absolute link below a search-only directory was not refused with the expected message"; grep 'Failed to reload configuration' "$WORK/veil-low.log" | tail -2; ok=0
+  fi
+  P7RESTART=1
 fi
 kill "$LOWPID" 2>/dev/null; sleep 1
 grep -q 'panicked at' "$WORK/veil-low.log" && { echo "FAIL: panic (low port)"; ok=0; }
+# 再起動（断られた設定のまま起動する）: 実体のパスが分かるので、実体のパスで書いた絶対リンクも配る
+if [ "$P7RESTART" = "1" ]; then
+  LOGF="$WORK/veil-low2.log"
+  "$BIN" --config "$WORK/veil.toml" > "$LOGF" 2>&1 &
+  LOW2PID=$!
+  low2=000
+  for i in $(seq 1 30); do
+    low2=$(curl -sk -o /dev/null -w '%{http_code}' "https://localhost:443/" || echo 000)
+    [ "$low2" = "200" ] && break; sleep 1
+  done
+  if [ "$low2" = "200" ]; then
+    p7_expect restart /abs711.txt 200 sec-711
+    p7_expect restart /p711/abs711.txt 200 sec-711
+    p7_expect restart /p711/rel711.txt 200 sec-711
+  else
+    echo "FAIL: the restart with the routes below a search-only directory did not serve"; tail -8 "$LOGF"; ok=0
+  fi
+  kill "$LOW2PID" 2>/dev/null; sleep 1
+  grep -q 'panicked at' "$LOGF" && { echo "FAIL: panic (low port, restart)"; ok=0; }
+  rm -rf "$P7"
+fi
 SEC="$SEC_SAVED"; PORT="$PORT_SAVED"
 if grep -q 'panicked at' "$WORK/veil.log"; then echo "FAIL: panic"; grep -A5 'panicked at' "$WORK/veil.log"; ok=0; fi
 grep -iE 'capability mode|pledge|unveil|chroot|privilege' "$WORK/veil.log" | head -12
