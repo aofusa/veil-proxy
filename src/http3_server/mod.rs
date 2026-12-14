@@ -2372,10 +2372,7 @@ impl Http3Handler {
                             )
                         })
                         .collect(),
-                    client_ip: self.client_ip,
                     client_addr: self.peer_addr,
-                    #[cfg(all(feature = "wasm", feature = "http2"))]
-                    h2_client: None,
                     redirect_https: None,
                     #[cfg(feature = "handler")]
                     tls: true,
@@ -5662,6 +5659,7 @@ mod tests {
                 key.clone(),
                 Default::default(),
                 crate::http3_stream::H3Notify::new(),
+                crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
             );
             let mut h = Http3Handler::new(
                 server,

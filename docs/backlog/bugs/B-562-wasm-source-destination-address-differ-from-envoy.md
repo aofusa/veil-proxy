@@ -1,6 +1,6 @@
 # B-562: Proxy-Wasm の `source.address` にポートが無く、`destination.address` が常に `0.0.0.0:0`（Envoy は接続の両端の `アドレス:ポート`）
 
-**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: IPv4 射影・Unix ドメインソケット・トレーラの段・L4・HTTP/3 のワイルドカードとトンネルを Envoy に合わせる）**
+**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: IPv4 射影・Unix ドメインソケット・トレーラの段・L4・HTTP/3 のワイルドカードとトンネルを Envoy に合わせる。2026-12-14 に第 4 段: L4 とトンネルの共有の経路の future を base 以下に戻す）**
 
 ## 事象
 
@@ -69,7 +69,11 @@
     [B-645](B-645-wasm-destination-address-missing-on-tunnels-and-h3-wildcard.md)）。
   - HTTP/2・HTTP/3 の拡張 CONNECT のトンネル（`src/proxy/ws_tunnel.rs`）: 相手は `client_addr`。自分の側は第 2 段までは無く（B-645）、
     第 3 段から HTTP/2 は接続の `H2Client` の両端を使い回し、HTTP/3 はワーカーの bind のアドレス。
-    `TunnelRequest::client_ip` は `Arc<str>` でなくスタックの `IpStr` にした（`H2Client` から写す）。
+    第 4 段（2026-12-14）からトンネルの要求（`TunnelRequest`）はクライアントの IP の文字列を持たない（base の `Rc<str>`・第 3 段の
+    `IpStr` と `Rc<H2Client>` を外した）。IP は出力の側（`TunnelOut::client_ip`）から読む: HTTP/2 は出力の HTTP/2 の形に持たせた
+    接続の `Rc<H2Client>`（トンネルごとに `Rc::clone` 1 つ。base の `Rc<str>` の複製と同じ数）、HTTP/3 は接続の共有の状態
+    （`ConnShared::client_ip`。接続の生成で 1 回写す。base はトンネルごとに `Rc<str>` を確保していた）。接続の両端は前と同じく、
+    読めるモジュールのあるときだけ（`wasm_request_headers` の分岐の中で）出力の側から作る。
 - `src/wasm/host/properties.rs`: `source.address`・`destination.address` は `PropertyValue::Addr`（スタックの配列に
   `ip:port`、IPv6 は `[ip]:port` を書く。第 3 段からはスコープ ID を `[ip%id]:port` で付ける〈Envoy v1.36.0 の
   `source/common/network/address_impl.cc` の `makeFriendlyAddress`。246〜257 行〉ので、配列は 64 バイト）。`source.port`・`destination.port`（int、8 バイトのリトルエンディアン）
@@ -172,7 +176,12 @@
   と共通）。`instance_reuse` のモジュールでは、トレーラの段も要求の HTTP context で呼ぶ（Envoy と同じ）。
 - L4 のネットワークフィルタ: context に接続の両端を置く（`HttpContext::network_conn`。リスナーのモジュールのどれかが `source.*` か
   `destination.*` を読めるときだけ、接続ごとに 1 回作る〈`FilterEngine::network_conn`〉。第 2 段までは `source.address` が空で、
-  ほかは NotFound）。TLS を終端する L4 は、ハンドシェイクの前の TCP の相手と fd から作る。
+  ほかは NotFound）。TLS を終端する L4 は、ハンドシェイクの後の TLS のストリームの fd（TCP の接続）と相手のアドレスから作る。
+  第 4 段（2026-12-14）から、接続の両端はリスナーにモジュールのある接続だけ呼び出し元（`handle_l4_connection`・
+  `handle_l4_tls_terminate_connection`）で作り（`wasm_conn_addrs`。1 語の `Option<Arc<ConnAddrs>>`）、Wasm の転送は別の関数
+  （`bidirectional_forward_wasm`・`bidirectional_forward_tls_terminate_wasm`）にして接続ごとに 1 回箱に入れて待つ。共有の転送の関数
+  （`bidirectional_forward`・`bidirectional_forward_tls_terminate`）はモジュールも相手のアドレスも受けない（下の「第 4 段の確認」の
+  型の大きさ）。
 - `IpStr::as_str_no_bounds_check` とその試験の部分は `http2` の feature のときだけ（使うのは HTTP/2 だけ）。
 
 ## ホットパス
@@ -195,6 +204,12 @@
 - `source.address` を読めるルートは値を作る分だけ増える（`--profile dist` で HTTP/1.1 +0.76%・HTTP/2 +0.61%。`["source.*"]` の
   callgrind の HTTP/1.1 で要求あたり約 +290 命令。うち 1 回の読みの `ip:port` の書き出しが 151、要求の属性の組み立てが 93、
   接続の両端の取り出し〈`Arc` の複製〉が 25）。
+- L4（第 4 段）: モジュールの無いリスナーの接続の future は base より小さい（`handle_l4_connection` 9552 → 2408 バイト。base は
+  Wasm の分岐〈2 方向の `forward_direction_wasm` の join〉の状態が同じ future に載っていた。下の「第 4 段の確認」）。接続の両端も
+  モジュールも共有の転送の関数へ渡さない。モジュールのあるリスナーの接続は、Wasm の転送を接続ごとに 1 回箱に入れる（確保 1 つ）。
+- 拡張 CONNECT のトンネル（第 4 段）: 要求ごとに足したものは無い。HTTP/2 は出力の側の `Rc<H2Client>` の `Rc::clone` 1 つ（base の
+  `Rc<str>` の複製と同じ数）、HTTP/3 は base のトンネルごとの `Rc<str>` の確保が無くなった（IP は接続の共有の状態に 1 回写す）。
+  `TunnelRequest` は 216 → 200 バイト、`TunnelOut` は 40 バイトのまま。
 
 ## 確認
 
@@ -438,6 +453,69 @@ CI で確かめる。
   （−0.67〜+0.49）の内。
 - `source.address` を 1 回読むフィルタ（`["request.*", "source.*", "plugin_data.*"]`）は第 2 段と同じく値を作る分だけ増える
   （dist で HTTP/1.1 +0.83%〈要求あたり +428 命令〉・HTTP/2 +0.38%〈+188〉。第 2 段は +0.76%・+0.61%）。
+
+### 第 4 段の確認（2026-12-14）
+
+aofish（WSL2）で、第 4 段の木（base 53919b6d への累積の差分）に対して回した:
+
+- `cargo fmt`、clippy `--all-targets -D warnings`（`full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・`--no-default-features`）、
+  `cargo check --lib --features mesh-istio,mesh-linkerd`、`cargo check --lib --no-default-features` の `http2`・`http3`・`l4-proxy`・
+  `wasm,l4-proxy,http3`・`wasm,http2,websocket`、`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full,api`。
+- 単体 `cargo test --lib --features full,mesh-istio,mesh-linkerd`（1696 件通過）、`mesh_istio_fixtures`（2 件）。
+- 自己完結型 E2E の全部（`standalone_e2e`）: `full`・`full,epoll` でそれぞれ 173 件通過。
+- `tests/e2e_tests`（`tests/e2e_setup.sh` の環境）の L4（Proxy-Wasm の 3 件・TLS 終端・UDP・least_conn・大きなデータ）、拡張 CONNECT の
+  トンネル（HTTP/2・h2c・HTTP/3 の WebSocket、未知のプロトコル、アイドルの期限）、Proxy-Wasm の試験: `full`・`full,epoll` で
+  それぞれ 39 件通過。
+- TLS を終端する L4 の Wasm の経路（base から試験が無かった）: `b562_wasm_l4_network_filters_read_the_connection_ends` に
+  `tls = "terminate"` のリスナーを足した（同じモジュールが、TLS の上で送ったデータのエコーの後に接続の両端を読む）。足した後の木で
+  fmt・clippy（上の 4 つ）・`standalone_e2e` の全部（`full`・`full,epoll` で 173 件ずつ）を回し直して通った。直す前に落ちること:
+  TLS 終端の経路で接続の両端を渡さない変異（環境変数で切り替える 1 つのビルド）で、この試験が TLS のリスナーの
+  `source.address` で落ちる（空・`destination.address` は `0.0.0.0:0`・ポートは NotFound。期待は `127.0.0.1:<クライアントのポート>` 等）。
+
+#### 型の大きさ（`-Zprint-type-sizes`）
+
+`RUSTC_BOOTSTRAP` で `cargo rustc --profile=check --lib --features full -- -Zprint-type-sizes`（`CARGO_INCREMENTAL=0`、x86_64 Linux、
+rustc 1.99.1）。第 3 段は第 3 段の最後の木。単位はバイト。
+
+| 型 | base | 第 3 段 | 第 4 段 |
+|---|---|---|---|
+| L4 の接続のタスク（`src/l4/server.rs` の async ブロック） | 9640 | 10200 | 2496 |
+| `handle_l4_connection` の future | 9552 | 10112 | 2408 |
+| `bidirectional_forward` の future | 9296 | 9856 | 768 |
+| `handle_l4_tls_terminate_connection` の future | 4944 | 5296 | 2152 |
+| `bidirectional_forward_tls_terminate<KtlsServerStream>` の future | 4624 | 4936 | 512 |
+| `TunnelRequest`（HTTP/3 は `Box<TunnelRequest>` の中身） | 216 | 256 | 200 |
+| `TunnelOut` | 40 | 40 | 40 |
+| `ws_tunnel::serve` の future | 4608 | 4688 | 4576 |
+| `ws_tunnel::wasm_request_headers` の future | 456 | 448 | 448 |
+| `h2_serve_tunnel` の future | 4648 | 4728 | 4616 |
+| `h2_request_task` の future | 12552 | 12416 | 12416 |
+| `h3_tunnel_task` の future | 5056 | 5208 | 4992 |
+
+- モジュールの無い L4 の接続・トンネルの future と `TunnelRequest`・`TunnelOut` は、どれも base 以下。L4 が大きく減ったのは、
+  base でも Wasm の分岐（2 方向の `forward_direction_wasm` の join。4536 バイトの future が 2 つ）の状態が、`#[cfg(feature = "wasm")]`
+  の `if` の中でもモジュールの無い接続の future の大きさに載っていたため（future の配置は分岐によらず全部の状態で決まる）。
+  第 3 段の増え（+560 バイト等）は、接続の両端の引数がその Wasm の状態と共有の部分に載った分。
+- モジュールのある L4 の接続の Wasm の転送（箱の中）: `bidirectional_forward_wasm` 9768 バイト（base は Wasm の接続も
+  `handle_l4_connection` の 9552 バイトの中）。エンジンの L4 の段の future は第 2 段から接続の両端の引数の分だけ大きい
+  （`on_downstream_data_with_modules` 4256 → 4480、`forward_direction_wasm` 4536 → 4776）。モジュールのある接続は、箱 1 つの
+  確保と、接続の future（2408）と箱（9768）を合わせた約 2.6 KB の増え。TLS 終端の Wasm の転送の future は、`-Zprint-type-sizes` が
+  箱の型（8 バイト）だけを出し、中身の大きさを出さなかった。
+- `TunnelOut` の HTTP/2 の形に `Rc<H2Client>` を足しても、列挙型は HTTP/3 の形の大きさのまま 40 バイト。HTTP/3 の接続の共有の状態
+  （`ConnShared`。接続ごとに 1 回確保）は `IpStr` の 47 バイト分大きい。
+
+#### 要求あたりの命令数（第 4 段、`--profile dist`）
+
+第 3 段と同じ測り方（`tools/perf/proxy_ab.py` の `insn_per_req`、io_uring のビルド〈`full`〉、base 53919b6d と第 4 段の木を交互に
+9 ラウンド。値は同じラウンドの対の差「作業の木 ÷ base − 1」（%）の中央値（最小〜最大）。A/A は base の 2 つの写し。エラー 0）。
+
+| ルート | ケース | dist A/B | dist A/A | 命令/要求（dist の base） |
+|---|---|---|---|---|
+| Wasm 無し | `h1_proxy_3b` | +0.03（−0.38〜+0.36）、+7 命令 | +0.00（−0.46〜+0.15） | 23425 |
+| Wasm 無し | `h2_proxy_3b` | −0.18（−2.51〜+2.47）、−65 命令 | +0.11（−2.34〜+1.01） | 35207 |
+
+- Wasm の無い HTTP/1.1・HTTP/2 は A/A の幅の内（動いていない）。L4 とトンネルには交互 A/B の道具のケースが無いので、上の型の
+  大きさで確かめた。
 
 ## 関連
 

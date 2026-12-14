@@ -196,7 +196,13 @@ where
             _ => 0,
         };
         let decision = match filtered {
-            Ok((jwt, ran)) => l7::decide(&ctx, &view, jwt, ran),
+            // 要求の段を通った Wasm のフィルタは、ルートを選んだ後のローカル応答も応答ヘッダの段で見る（B-646）
+            Ok((jwt, mut ran)) => match l7::decide(&ctx, &view, jwt, &mut ran) {
+                Decision::Local(lr) => {
+                    Decision::Local(l7::local_reply_filters(&ran, lr, is_grpc).await)
+                }
+                d => d,
+            },
             Err(lr) => Decision::Local(lr),
         };
         match decision {
@@ -894,9 +900,10 @@ where
             // B-375: auto_sni のクラスタは上流へ送る Host を TLS の名前にする
             Ok(p) => p.with_request_host(host_rw.as_ref().unwrap_or(authority)),
             Err(flag) => {
-                let lr = fail(503, flag);
-                out.status = 503;
                 out.flag = flag;
+                // B-646: 要求の段を通った Wasm のフィルタの応答ヘッダの段に通す（以下の転送の段のローカル応答も同じ）
+                let lr = f.local_reply(fail(503, flag), is_grpc).await;
+                out.status = lr.status;
                 out.keep_alive =
                     reply_before_body(io, acc, framing, &lr, is_grpc, ctx, keep_alive).await;
                 return out;
@@ -923,11 +930,11 @@ where
         let _admission = match upstream::admit(&f.cluster, &picked.cfg, up_h2) {
             Ok(a) => a,
             Err(flag) => {
-                out.status = 503;
                 out.flag = flag;
+                let lr = f.local_reply(fail(503, flag), is_grpc).await;
+                out.status = lr.status;
                 out.keep_alive =
-                    reply_before_body(io, acc, framing, &fail(503, flag), is_grpc, ctx, keep_alive)
-                        .await;
+                    reply_before_body(io, acc, framing, &lr, is_grpc, ctx, keep_alive).await;
                 return out;
             }
         };
@@ -1005,7 +1012,8 @@ where
                         flag
                     };
                     out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
-                    let lr = fail(503, out.flag);
+                    let lr = f.local_reply(fail(503, out.flag), is_grpc).await;
+                    out.status = lr.status;
                     out.keep_alive =
                         reply_before_body(io, acc, framing, &lr, is_grpc, ctx, keep_alive).await;
                     return out;
@@ -1041,7 +1049,9 @@ where
                 out.status = 400;
                 out.flag = ResponseFlag::DownstreamProtocolError;
                 out.keep_alive = false;
-                let _ = write_local(io, &fail(400, out.flag), is_grpc, ctx, true).await;
+                let lr = f.local_reply(fail(400, out.flag), is_grpc).await;
+                out.status = lr.status;
+                let _ = write_local(io, &lr, is_grpc, ctx, true).await;
                 return out;
             }
             picked.end(false, true);
@@ -1060,7 +1070,9 @@ where
             out.status = 503;
             out.flag = ResponseFlag::UpstreamConnectionTermination;
             out.keep_alive = false;
-            let _ = write_local(io, &fail(503, out.flag), is_grpc, ctx, true).await;
+            let lr = f.local_reply(fail(503, out.flag), is_grpc).await;
+            out.status = lr.status;
+            let _ = write_local(io, &lr, is_grpc, ctx, true).await;
             return out;
         }
         out.req_bytes = sent.unwrap_or(0);
@@ -1109,7 +1121,9 @@ where
                 out.flag = flag;
                 out.keep_alive = false;
                 out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
-                let _ = write_local(io, &fail(status, flag), is_grpc, ctx, true).await;
+                let lr = f.local_reply(fail(status, flag), is_grpc).await;
+                out.status = lr.status;
+                let _ = write_local(io, &lr, is_grpc, ctx, true).await;
                 return out;
             }
         };
@@ -1322,7 +1336,8 @@ where
             }
             out.status = 503;
             out.flag = ResponseFlag::UpstreamConnectFailure;
-            let lr = LocalReply::new(503, out.flag);
+            let lr = f.local_reply(LocalReply::new(503, out.flag), is_grpc).await;
+            out.status = lr.status;
             out.keep_alive =
                 reply_before_body(io, acc, framing, &lr, is_grpc, ctx, keep_alive).await;
             return H2Result::Done(out);
@@ -1340,7 +1355,8 @@ where
         out.status = 503;
         out.flag = ResponseFlag::UpstreamConnectFailure;
         // B-444: 本文を読み捨ててから返す（以前は読まずに返し、残りの本文を次の要求として読んだ）
-        let lr = LocalReply::new(503, out.flag);
+        let lr = f.local_reply(LocalReply::new(503, out.flag), is_grpc).await;
+        out.status = lr.status;
         out.keep_alive = reply_before_body(io, acc, framing, &lr, is_grpc, ctx, keep_alive).await;
         return H2Result::Done(out);
     };
@@ -1410,14 +1426,9 @@ where
                         if let Some(n) = again.body_len.filter(|_| replay) {
                             acc.advance(n.min(acc.len()));
                         }
-                        let _ = write_local(
-                            io,
-                            &LocalReply::new(504, out.flag),
-                            is_grpc,
-                            ctx,
-                            !keep_alive,
-                        )
-                        .await;
+                        let lr = f.local_reply(LocalReply::new(504, out.flag), is_grpc).await;
+                        out.status = lr.status;
+                        let _ = write_local(io, &lr, is_grpc, ctx, !keep_alive).await;
                         out.keep_alive = keep_alive;
                         return H2Result::Done(out);
                     }
@@ -1522,9 +1533,9 @@ where
                 keep = false;
                 out.flag = ResponseFlag::UpstreamConnectionTermination;
                 if !head_sent {
-                    out.status = 503;
-                    let _ =
-                        write_local(io, &LocalReply::new(503, out.flag), is_grpc, ctx, true).await;
+                    let lr = f.local_reply(LocalReply::new(503, out.flag), is_grpc).await;
+                    out.status = lr.status;
+                    let _ = write_local(io, &lr, is_grpc, ctx, true).await;
                 }
                 break;
             }
@@ -1532,16 +1543,11 @@ where
                 if head_sent {
                     let _ = io.write_all(Bytes::from_static(b"0\r\n\r\n")).await;
                 } else {
-                    out.status = 503;
                     keep = false;
-                    let _ = write_local(
-                        io,
-                        &LocalReply::new(503, ResponseFlag::UpstreamConnectionTermination),
-                        is_grpc,
-                        ctx,
-                        true,
-                    )
-                    .await;
+                    let lr = LocalReply::new(503, ResponseFlag::UpstreamConnectionTermination);
+                    let lr = f.local_reply(lr, is_grpc).await;
+                    out.status = lr.status;
+                    let _ = write_local(io, &lr, is_grpc, ctx, true).await;
                 }
                 break;
             }

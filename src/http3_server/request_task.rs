@@ -167,7 +167,6 @@ pub(super) async fn h3_tunnel_task(
     let authority = req.authority.clone();
     let path = req.path.clone();
     let start = req.start;
-    let client_ip = req.client_ip;
     let user_agent = req
         .headers
         .iter()
@@ -190,7 +189,7 @@ pub(super) async fn h3_tunnel_task(
             status,
             sent,
             start,
-            client_ip.as_str(),
+            notify.client_ip(),
             "",
         );
     }
@@ -2595,6 +2594,7 @@ mod tests {
                 std::rc::Rc::new(quiche::ConnectionId::from_ref(&[9]).into_owned()),
                 std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
                 crate::http3_stream::H3Notify::new(),
+                crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
             ),
             cors: None,
             head_req: false,

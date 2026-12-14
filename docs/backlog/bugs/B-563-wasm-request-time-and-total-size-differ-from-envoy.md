@@ -1,6 +1,6 @@
 # B-563: Proxy-Wasm の `request.time` が最初のバイトの時刻でなく、`request.total_size` が本文の長さ（Envoy は受信の記録）
 
-**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: 本文は Envoy と同じく「その段までに受けたバイト数」）。`request.total_size`・`request.size` を直した。`request.time` は直せず [B-644](B-644-wasm-request-time-not-first-byte.md) へ分けた**
+**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: 本文は Envoy と同じく「その段までに受けたバイト数」。2026-12-14 に第 4 段: ガイドのヘッダの大きさの書き方と同じ接続の続く要求の見張り）。`request.total_size`・`request.size` を直した。`request.time` は直せず [B-644](B-644-wasm-request-time-not-first-byte.md) へ分けた**
 
 ## 事象
 
@@ -84,6 +84,20 @@ veil も同じにした（`wasm::RequestSizes` を `header`・`content_length`�
   トレーラの段の E2E（`b564_wasm_trailer_phases_read_the_request_values_on_h2c`・`_http3`）は、`Content-Length` の無い gRPC の
   本文で、要求トレーラ・応答トレーラの段が全体を数えることを確かめる。
 
+## 第 4 段（2026-12-14）: ガイドの書き方と、同じ接続の続く要求の見張り
+
+- ガイド（英日）の要求ヘッダの大きさの段落に、veil の値は受けたときのヘッダの大きさで、要求ヘッダを足す・変える・消すフィルタが
+  あっても変わらないこと、Envoy は読んだときのヘッダの表（接続の管理と前のフィルタが変えた後。既定で足す `x-request-id` 等）を
+  数えることを足した。表の「同じ（下の例外を除く）」の下の説明は、このヘッダの違いと本文の 2 つの違い（モジュールが本文を受けない
+  ルートの HTTP/1.1 の chunked の本文・トンネル）で、「唯一の例外」という書き方はやめた。
+- 同じ接続の続く要求の見張り（`tests/standalone/wasm_attribute_tests.rs` の
+  `b563_b564_wasm_values_are_per_request_on_one_http1_connection`・`_h2c_connection`・`_http3_connection`）: `request.size`・
+  `request.total_size`・`response.code_details` を読むモジュールのルートへ、1 つの接続（HTTP/1.1 のキープアライブ・h2c・HTTP/3）で
+  本文 11 バイトの POST の後に長さの違う本文（3 バイト）の POST を送り、続けてフィルタのローカル応答で答える要求の後にプロキシする
+  要求を送る。後の要求のどの段（`on_log` を含む）の値もその要求のもの（大きさ・`via_upstream`）であることを確かめる。
+- 要求の並びを使い回す単体の試験（`wasm::instance_pool::tests::given_back_sessions_are_reset_and_reused`）は、返す前に大きさと
+  応答の出どころ（フィルタの details）を置き、取り直したときに消えている（`RequestSizes::default()`・値なし）ことを確かめる。
+
 ## ホットパス
 
 - Wasm の無いルートには何も足していない（値はどれも Wasm の分岐の中で、既にある値から作る。時刻は読まない）。
@@ -114,6 +128,19 @@ aofish（WSL2）で、作業の木（base 53919b6d への差分）に対して�
   - 第 3 段（本文は「その段までに受けたバイト数」。2026-12-14）: 単体の全部・`integration_tests`・`standalone_e2e` の全部・
     トレーラの段と同じ接続の続く要求の E2E（20 回ずつ）・計測は [B-562](B-562-wasm-source-destination-address-differ-from-envoy.md)
     の「第 3 段の確認」。第 2 段の木では、ヘッダの段の `request.total_size` が本文を含んでいた（HTTP/1.1 で 97、期待は 86）。
+  - 第 4 段（同じ接続の続く要求の見張り。2026-12-14）: 単体の全部（`full,mesh-istio,mesh-linkerd` で 1696 件）・`standalone_e2e` の
+    全部（`full`・`full,epoll` で 173 件ずつ。下の 3 件を含む）が通った。計測は [B-562](B-562-wasm-source-destination-address-differ-from-envoy.md)
+    の「第 4 段の確認」。直す前に落ちること（環境変数で切り替える 1 つのビルド。要求の並びを返すときの戻し〈`RequestSessions::reset`〉を
+    止める）:
+    - 群の戻し（大きさ・応答の出どころ）を止める（`B563_KEEP_GROUPS`）: 単体の `given_back_sessions_are_reset_and_reused` が落ちる
+      （取り直した並びの大きさが `RequestSizes { header: 40, content_length: 7, body: 7, received: 7 }`、期待は 0）。E2E の
+      `b563_b564_wasm_values_are_per_request_on_one_http1_connection`・`_h2c_connection`・`_http3_connection` の 3 件が落ちる
+      （後の要求の `on_log` の `response.code_details` が前の要求から残った値。HTTP/1.1・h2c は空、HTTP/3 はローカル応答の後の
+      プロキシした要求で `denied_by_filter`。期待は `via_upstream`）。
+    - E2E の大きさの検査は、群の戻しを止めただけでは落ちない（見込みどおり）: 大きさは要求の属性（`RequestInfo`）がまだ無い間に
+      要求ごとに置き直すので、前の値が残らない。要求の属性の戻しも止めると（`B563_KEEP_GROUPS` と `B563_KEEP_INFO`）、3 件とも
+      後の要求の要求ヘッダの段の `request.total_size` で落ちる（前の要求の値。HTTP/1.1 82・h2c 72・HTTP/3 73、期待は 70・61・62）。
+      単体は要求の属性の検査で落ちる。
 
 ## 関連
 

@@ -280,6 +280,13 @@ pub struct LocalResponse {
     // 要求の並びへ渡す。`fail_closed` の 503 の値はエンジンが要求の並びへ置く
 }
 
+// B-564: `LocalResponse` に欄を足すと、ローカル応答の無い要求でも段の呼び出しごとの `Option<LocalResponse>` の写しが増える
+// （上の注記。命令数の退行は A/B でしか見えない）。欄を足すとここでビルドが止まるので、B-564 の費用を測り直してから値を直す
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LocalResponse>() == 56);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<LocalResponse>>() == 56);
+
 /// Response code details (the `response.code_details` property, Envoy's `StreamInfo::responseCodeDetails`)
 #[derive(Debug, Clone)]
 pub enum CodeDetails {

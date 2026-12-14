@@ -245,6 +245,21 @@ async fn local(
     }
 }
 
+/// 転送の段でメッシュが作るローカル応答。要求の段を通った Wasm のフィルタの応答ヘッダの段に通してから送り（B-646。
+/// Envoy と同じくローカル応答もフィルタの並びを通る）、送ったステータスを返す（フィルタがローカル応答で替えたらその値）
+async fn local_after_filters(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    f: &Forward,
+    lr: LocalReply,
+    is_grpc: bool,
+    hcm: &super::model::HttpCm,
+) -> u16 {
+    let lr = f.local_reply(lr, is_grpc).await;
+    local(tx, notify, &lr, is_grpc, hcm).await;
+    lr.status
+}
+
 async fn task(
     c: Arc<ConnCtx>,
     mut rq: H2RequestCtx,
@@ -297,7 +312,13 @@ async fn task(
         .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse().ok())
         .unwrap_or(rq.body.len() as u64);
     let decision = match filtered {
-        Ok((jwt, ran)) => l7::decide(&c, &view, jwt, ran),
+        // 要求の段を通った Wasm のフィルタは、ルートを選んだ後のローカル応答も応答ヘッダの段で見る（B-646）
+        Ok((jwt, mut ran)) => match l7::decide(&c, &view, jwt, &mut ran) {
+            Decision::Local(lr) => {
+                Decision::Local(l7::local_reply_filters(&ran, lr, is_grpc).await)
+            }
+            d => d,
+        },
         Err(lr) => Decision::Local(lr),
     };
     match decision {
@@ -489,7 +510,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -523,7 +544,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -581,7 +602,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -600,7 +621,15 @@ async fn forward(
             }
             out.status = 503;
             out.flag = ResponseFlag::UpstreamConnectFailure;
-            local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+            out.status = local_after_filters(
+                tx,
+                notify,
+                f,
+                LocalReply::new(503, out.flag),
+                is_grpc,
+                &c.hcm,
+            )
+            .await;
             return out;
         };
         if !first_body.is_empty() {
@@ -624,7 +653,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(4);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 picked.end(false, true);
                 return out;
             }
@@ -763,7 +792,7 @@ async fn forward(
                         if is_grpc {
                             lr.grpc_status = Some(14);
                         }
-                        local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                        out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                     } else {
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
                         send(tx, notify, H2RespMsg::Reset(0x2)).await;
@@ -774,7 +803,15 @@ async fn forward(
                     if !head_sent {
                         out.status = 503;
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
-                        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                        out.status = local_after_filters(
+                            tx,
+                            notify,
+                            f,
+                            LocalReply::new(503, out.flag),
+                            is_grpc,
+                            &c.hcm,
+                        )
+                        .await;
                     }
                     done = true;
                 }
@@ -817,7 +854,15 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectFailure;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         },
@@ -843,10 +888,11 @@ async fn to_h1(
         if d.is_none() || (req_rx.is_none() && d != Some(first_body.len() as u64)) {
             picked.end(false, false);
             out.status = 400;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(400, ResponseFlag::None),
+                f,
+                LocalReply::new(400, ResponseFlag::None),
                 is_grpc,
                 &c.hcm,
             )
@@ -928,10 +974,11 @@ async fn to_h1(
         drop(up);
         picked.end(false, false);
         out.status = 400;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(400, ResponseFlag::None),
+            f,
+            LocalReply::new(400, ResponseFlag::None),
             is_grpc,
             &c.hcm,
         )
@@ -942,7 +989,15 @@ async fn to_h1(
         picked.end(false, true);
         out.status = 503;
         out.flag = ResponseFlag::UpstreamConnectionTermination;
-        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+        out.status = local_after_filters(
+            tx,
+            notify,
+            f,
+            LocalReply::new(503, out.flag),
+            is_grpc,
+            &c.hcm,
+        )
+        .await;
         return out;
     }
     // 応答
@@ -955,10 +1010,11 @@ async fn to_h1(
         if rbuf.len() > super::http1::MAX_HEAD_BYTES {
             picked.end(false, true);
             out.status = 502;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(502, ResponseFlag::None),
+                f,
+                LocalReply::new(502, ResponseFlag::None),
                 is_grpc,
                 &c.hcm,
             )
@@ -973,7 +1029,15 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectionTermination;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         }
@@ -983,10 +1047,11 @@ async fn to_h1(
     if !matches!(resp.parse(&head), Ok(httparse::Status::Complete(_))) {
         picked.end(false, true);
         out.status = 502;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(502, ResponseFlag::None),
+            f,
+            LocalReply::new(502, ResponseFlag::None),
             is_grpc,
             &c.hcm,
         )

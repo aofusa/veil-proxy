@@ -17,8 +17,11 @@
 //! - 要求トレーラ・応答トレーラの段も、ほかの段と同じ要求の値（接続の両端・大きさ・応答の出どころ・ステータス）を読む
 //! - 1 つの接続の続く要求が、読める群の違うルート（`w5` は `source.*`、`w6` は `destination.*`、`w3` は無し）へ行っても、
 //!   それぞれのモジュールは許した値だけを読む
+//! - 1 つの接続（HTTP/1.1・h2c・HTTP/3）の続く要求の `request.size`・`request.total_size`・`response.code_details` は、どの段
+//!   （ログの段も）でもその要求のもの: 本文の長さの違う POST を続けても、フィルタのローカル応答の次にプロキシした要求を
+//!   送っても、前の要求の値を読まない（要求の状態は使い回す。B-563・B-564）
 //! - `[::]` で待ち受けるリスナーに IPv4 のクライアントが繋ぐと、`source.address`・`destination.address` は IPv4 の形
-//! - L4 のネットワークフィルタ（`w7`）も接続の両端を読む
+//! - L4 のネットワークフィルタ（`w7`）も接続の両端を読む（TLS を終端する L4 のリスナーも）
 //!
 //! モジュールは値を共有データ（モジュールの名前ごと）に書き、`/<組>/dump/<キー>` で返す（`a` は `w1`、`b` は `w2`、`c` は
 //! `w3`、`d` は `w4`、`e` は `w5`、`f` は `w6`、`g` は `w7`）。値の形: 属性ごとに 4 バイトの LE の長さと値（値が無ければ長さが
@@ -234,6 +237,7 @@ allowed_properties = {allowed}
         ("/c/px", "\"w3\"", proxy.as_str()),
         ("/c/mx", "\"w3\", \"w1\"", proxy.as_str()),
         ("/d/bd", "\"w4\"", proxy.as_str()),
+        ("/d/b2", "\"w4\"", proxy.as_str()),
         ("/d/bm", "\"w4\", \"w2\"", proxy.as_str()),
         ("/e/px", "\"w5\"", proxy.as_str()),
         ("/f/px", "\"w6\"", proxy.as_str()),
@@ -963,6 +967,262 @@ fn run_keepalive(proto: Proto) {
     );
 }
 
+/// 1 つの接続で要求を続けて送るクライアント（HTTP/1.1・h2c・HTTP/3）
+enum KeepAlive {
+    H1(std::net::TcpStream),
+    H2c(tokio::runtime::Runtime, h2::client::SendRequest<Bytes>, u16),
+    #[cfg(feature = "http3")]
+    H3 {
+        rt: tokio::runtime::Runtime,
+        // 接続を使う間は endpoint も持っておく（読まない）
+        _endpoint: quinn::Endpoint,
+        send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        port: u16,
+    },
+}
+
+impl KeepAlive {
+    fn open(proto: Proto, ports: Ports) -> Self {
+        let rt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        match proto {
+            Proto::H1 => {
+                let s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                KeepAlive::H1(s)
+            }
+            Proto::H2c => {
+                let rt = rt();
+                let client = rt.block_on(async {
+                    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", ports.clear))
+                        .await
+                        .unwrap();
+                    let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    client
+                });
+                KeepAlive::H2c(rt, client, ports.clear)
+            }
+            #[cfg(feature = "http3")]
+            Proto::H3 => {
+                let rt = rt();
+                let (endpoint, send) = rt.block_on(h3_connect(ports.tls)).unwrap();
+                KeepAlive::H3 {
+                    rt,
+                    _endpoint: endpoint,
+                    send,
+                    port: ports.tls,
+                }
+            }
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    /// 1 要求を送って応答を読み終え、ステータスと veil が数えるはずの要求ヘッダの大きさを返す（[`send`] と同じ数え方）
+    fn send(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, u64) {
+        let pair = |n: &str, v: &str| (n.len() + v.len()) as u64;
+        match self {
+            KeepAlive::H1(s) => {
+                let cl = body.len().to_string();
+                let headers = [
+                    ("Host", "localhost"),
+                    ("Content-Length", cl.as_str()),
+                    EXTRA,
+                ];
+                let mut req = format!("{method} {path} HTTP/1.1\r\n");
+                for (n, v) in headers {
+                    req.push_str(&format!("{n}: {v}\r\n"));
+                }
+                req.push_str("\r\n");
+                let mut raw = req.into_bytes();
+                raw.extend_from_slice(body);
+                s.write_all(&raw).unwrap();
+                let status = read_http1_response(s);
+                let size = pair(":method", method)
+                    + pair(":path", path)
+                    + pair(":scheme", "http")
+                    + headers
+                        .iter()
+                        .map(|&(n, v)| {
+                            if n == "Host" {
+                                pair(":authority", v)
+                            } else {
+                                pair(n, v)
+                            }
+                        })
+                        .sum::<u64>();
+                (status, size)
+            }
+            KeepAlive::H2c(rt, client, port) => {
+                let port = *port;
+                let status = rt.block_on(async {
+                    let mut client = client.clone().ready().await.unwrap();
+                    let req = h2_request(
+                        false,
+                        port,
+                        method,
+                        path,
+                        &[(EXTRA.0.into(), EXTRA.1.into())],
+                    );
+                    let (resp, mut stream) = client.send_request(req, body.is_empty()).unwrap();
+                    if !body.is_empty() {
+                        stream
+                            .send_data(Bytes::copy_from_slice(body), true)
+                            .unwrap();
+                    }
+                    let resp = tokio::time::timeout(Duration::from_secs(60), resp)
+                        .await
+                        .expect("HTTP/2 response")
+                        .unwrap();
+                    let status = resp.status().as_u16();
+                    let mut b = resp.into_body();
+                    while let Some(chunk) = b.data().await {
+                        let chunk = chunk.unwrap();
+                        let _ = b.flow_control().release_capacity(chunk.len());
+                    }
+                    status
+                });
+                let size = pair(":method", method)
+                    + pair(":scheme", "http")
+                    + pair(":authority", &format!("localhost:{port}"))
+                    + pair(":path", path)
+                    + pair(EXTRA.0, EXTRA.1);
+                (status, size)
+            }
+            #[cfg(feature = "http3")]
+            KeepAlive::H3 { rt, send, port, .. } => {
+                use bytes::Buf;
+                let port = *port;
+                let status = rt.block_on(async {
+                    let req = h3_request(port, method, path, &[EXTRA]);
+                    let mut stream = send.send_request(req).await.unwrap();
+                    if !body.is_empty() {
+                        stream
+                            .send_data(Bytes::copy_from_slice(body))
+                            .await
+                            .unwrap();
+                    }
+                    stream.finish().await.unwrap();
+                    let resp =
+                        tokio::time::timeout(Duration::from_secs(60), stream.recv_response())
+                            .await
+                            .expect("HTTP/3 response")
+                            .unwrap();
+                    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                        chunk.advance(chunk.remaining());
+                    }
+                    resp.status().as_u16()
+                });
+                let size = pair(":method", method)
+                    + pair(":scheme", "https")
+                    + pair(":authority", &format!("localhost:{port}"))
+                    + pair(":path", path)
+                    + pair(EXTRA.0, EXTRA.1);
+                (status, size)
+            }
+        }
+    }
+
+    /// 記録を読む `f` を、接続を生かしたまま（HTTP/2・HTTP/3 は接続を動かす実行器を回しながら）別のスレッドで呼ぶ。
+    /// 記録は HTTP/1.1 の別の接続で読む
+    fn idle<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        let rt = match self {
+            KeepAlive::H1(_) => return f(),
+            KeepAlive::H2c(rt, ..) => rt,
+            #[cfg(feature = "http3")]
+            KeepAlive::H3 { rt, .. } => rt,
+        };
+        std::thread::scope(|scope| {
+            let h = scope.spawn(f);
+            rt.block_on(async {
+                while !h.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            h.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+}
+
+/// 1 つの接続の続く要求の `request.size`・`request.total_size`・`response.code_details` は、どの段（ログの段も）でもその要求の
+/// もの（要求の状態は使い回すが、前の要求の値を残さない。B-563・B-564）:
+///
+/// 1. `w4` のルートへ本文の長さの違う POST を 2 つ（11 バイト → 3 バイト）。要求ヘッダ・要求本文・ログの段の大きさ
+/// 2. フィルタのローカル応答（`/a/ld`。details `denied_by_filter`）の次にプロキシする要求（`/a/px`）。`w1`・`w2` の要求ヘッダの
+///    段の大きさとログの段の `via_upstream`・大きさ
+fn run_keepalive_values(proto: Proto) {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Ports::alloc();
+    let (veil, _) = start(dir.path(), ports, W3_NO_GROUP, false);
+    let veil = &veil;
+    let mut conn = KeepAlive::open(proto, ports);
+    // 要求ヘッダの段の `request.size`（HTTP/1.1 は `Content-Length` を送る。HTTP/2・HTTP/3 は送らないので 0）
+    let q_size = |body: u64| if proto == Proto::H1 { body } else { 0 };
+
+    for (path, body) in [("/d/bd", BODY), ("/d/b2", &b"abc"[..])] {
+        let (status, header) = conn.send("POST", path, body);
+        assert_eq!(status, 200, "{proto:?} {path}\n{}", veil.log());
+        let body = body.len() as u64;
+        let (q, b, l) = conn.idle(|| {
+            (
+                dump(Proto::H1, ports, veil, "d", "q"),
+                dump(Proto::H1, ports, veil, "d", "b"),
+                logged(Proto::H1, ports, veil, "d", path),
+            )
+        });
+        let what = format!("{proto:?} {path} request headers: {q:?}");
+        assert_eq!(text(&q[0]).as_deref(), Some(path), "{what}");
+        assert_eq!(int(&q[5]), Some(header), "{what}");
+        assert_eq!(int(&q[6]), Some(q_size(body)), "{what}");
+        let what = format!("{proto:?} {path} request body: {b:?}");
+        assert_eq!(text(&b[0]).as_deref(), Some(path), "{what}");
+        assert_eq!(int(&b[1]), Some(header + body), "{what}");
+        assert_eq!(int(&b[2]), Some(body), "{what}");
+        let what = format!("{proto:?} {path} on_log: {l:?}");
+        assert_eq!(text(&l[1]).as_deref(), Some("via_upstream"), "{what}");
+        assert_eq!(int(&l[2]), Some(header + body), "{what}");
+        assert_eq!(int(&l[3]), Some(body), "{what}");
+    }
+
+    let (status, _) = conn.send("GET", "/a/ld", b"");
+    assert_eq!(status, 403, "{proto:?}\n{}", veil.log());
+    for set in ["a", "b"] {
+        let l = conn.idle(|| logged(Proto::H1, ports, veil, set, "/a/ld"));
+        assert_eq!(
+            text(&l[1]).as_deref(),
+            Some("denied_by_filter"),
+            "{proto:?} on_log of {set} after the local response: {l:?}"
+        );
+    }
+    let short: &[u8] = b"abc";
+    let body = short.len() as u64;
+    let (status, header) = conn.send("POST", "/a/px", short);
+    assert_eq!(status, 200, "{proto:?}\n{}", veil.log());
+    for set in ["a", "b"] {
+        let (q, l) = conn.idle(|| {
+            (
+                dump(Proto::H1, ports, veil, set, "q"),
+                logged(Proto::H1, ports, veil, set, "/a/px"),
+            )
+        });
+        let what = format!("{proto:?} {set} request headers after the local response: {q:?}");
+        assert_eq!(text(&q[0]).as_deref(), Some("/a/px"), "{what}");
+        assert_eq!(int(&q[5]), Some(header), "{what}");
+        assert_eq!(int(&q[6]), Some(q_size(body)), "{what}");
+        let what = format!("{proto:?} {set} on_log after the local response: {l:?}");
+        assert_eq!(text(&l[1]).as_deref(), Some("via_upstream"), "{what}");
+        assert_eq!(int(&l[2]), Some(header + body), "{what}");
+        assert_eq!(int(&l[3]), Some(body), "{what}");
+    }
+}
+
 /// `[::]` のソケットへ IPv4 で繋げるか（IPv6 が使えて、IPv4 射影で受けられる）
 fn dual_stack() -> bool {
     let Ok(l) = std::net::TcpListener::bind("[::]:0") else {
@@ -1011,7 +1271,8 @@ fn run_any(proto: Proto) {
 }
 
 /// L4 のネットワークフィルタ（`w7`: `source.*`・`destination.*`）も、HTTP と同じく接続の両端を読む（接続ごとに 1 回作る）。
-/// 上流は届いたデータを返す TCP のエコー
+/// 上流は届いたデータを返す TCP のエコー。TLS を終端する L4（`tls = "terminate"`）も同じモジュールで回す（B-562: 接続の両端は
+/// ハンドシェイクの後の TLS のストリームの fd から作り、Wasm の転送は別の関数を箱に入れて待つ）
 #[cfg(feature = "l4-proxy")]
 fn run_l4() {
     let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1030,13 +1291,36 @@ fn run_l4() {
     });
     let dir = tempfile::tempdir().unwrap();
     let ports = Ports::alloc();
-    let l4 = free_port();
-    let extra = format!(
-        "\n[[l4]]\nname = \"attrs\"\nlisten = \"127.0.0.1:{l4}\"\nwasm_modules = [\"w7\"]\n\
-         [[l4.upstreams]]\naddr = \"127.0.0.1:{echo_port}\"\n"
-    );
+    let (l4, l4t) = (free_port(), free_port());
+    let mut extra = String::new();
+    for (name, port, tls) in [("attrs", l4, "none"), ("attrs-tls", l4t, "terminate")] {
+        extra.push_str(&format!(
+            "\n[[l4]]\nname = \"{name}\"\nlisten = \"127.0.0.1:{port}\"\ntls = \"{tls}\"\n\
+             wasm_modules = [\"w7\"]\n[[l4.upstreams]]\naddr = \"127.0.0.1:{echo_port}\"\n"
+        ));
+    }
     let (veil, _) = start_with(dir.path(), ports, W3_NO_GROUP, false, false, &extra);
-    assert!(wait_for_port(l4, Duration::from_secs(30)), "{}", veil.log());
+    for port in [l4, l4t] {
+        assert!(
+            wait_for_port(port, Duration::from_secs(30)),
+            "{}",
+            veil.log()
+        );
+    }
+    // 接続ごとに送って返りを確かめ、フィルタが書いた接続の両端（`n`。後の接続が上書きする）を読む
+    let check = |what: &str, client: SocketAddr, port: u16| {
+        let n = dump(Proto::H1, ports, &veil, "g", "n");
+        let what = format!("{what}: {n:?}\n{}", veil.log());
+        assert_eq!(n.len(), 4, "{what}");
+        assert_eq!(
+            text(&n[0]),
+            Some(format!("127.0.0.1:{}", client.port())),
+            "{what}"
+        );
+        assert_eq!(int(&n[1]), Some(u64::from(client.port())), "{what}");
+        assert_eq!(text(&n[2]), Some(format!("127.0.0.1:{port}")), "{what}");
+        assert_eq!(int(&n[3]), Some(u64::from(port)), "{what}");
+    };
     let mut c = std::net::TcpStream::connect(("127.0.0.1", l4)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let client = c.local_addr().unwrap();
@@ -1044,17 +1328,21 @@ fn run_l4() {
     let mut got = [0u8; 4];
     c.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"ping", "{}", veil.log());
-    let n = dump(Proto::H1, ports, &veil, "g", "n");
-    let what = format!("L4: {n:?}\n{}", veil.log());
-    assert_eq!(n.len(), 4, "{what}");
-    assert_eq!(
-        text(&n[0]),
-        Some(format!("127.0.0.1:{}", client.port())),
-        "{what}"
-    );
-    assert_eq!(int(&n[1]), Some(u64::from(client.port())), "{what}");
-    assert_eq!(text(&n[2]), Some(format!("127.0.0.1:{l4}")), "{what}");
-    assert_eq!(int(&n[3]), Some(u64::from(l4)), "{what}");
+    check("L4", client, l4);
+
+    let tcp = std::net::TcpStream::connect(("127.0.0.1", l4t)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let client = tcp.local_addr().unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn =
+        rustls::ClientConnection::new(std::sync::Arc::new(tls_client_config(b"http/1.1")), name)
+            .unwrap();
+    let mut c = rustls::StreamOwned::new(conn, tcp);
+    c.write_all(b"pong").unwrap();
+    let mut got = [0u8; 4];
+    c.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"pong", "{}", veil.log());
+    check("L4 TLS terminate", client, l4t);
 }
 
 /// 設定を読み直させ、終わるのを待つ
@@ -1169,6 +1457,22 @@ fn b562_wasm_attributes_follow_each_route_on_one_http1_connection() {
 #[test]
 fn b562_wasm_attributes_follow_each_route_on_one_h2c_connection() {
     run_keepalive(Proto::H2c);
+}
+
+#[test]
+fn b563_b564_wasm_values_are_per_request_on_one_http1_connection() {
+    run_keepalive_values(Proto::H1);
+}
+
+#[test]
+fn b563_b564_wasm_values_are_per_request_on_one_h2c_connection() {
+    run_keepalive_values(Proto::H2c);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn b563_b564_wasm_values_are_per_request_on_one_http3_connection() {
+    run_keepalive_values(Proto::H3);
 }
 
 #[test]

@@ -257,7 +257,9 @@ HTTP/2・HTTP/3 では要求の全体が届いたときの時刻です（モジ�
 
 `request.total_size` の要求ヘッダの大きさは、ヘッダの名前と値の長さの和です。疑似ヘッダ `:method`・`:path`・`:scheme`・
 `:authority` も含みます。HTTP/1.1 ではこの 4 つを、要求の行と `Host` が疑似ヘッダとして届いたものとして数えます。HTTP/2・HTTP/3 では
-復号したヘッダそのものです。
+復号したヘッダそのものです。veil が受けたときのヘッダの大きさなので、要求ヘッダを足す・変える・消すフィルタがあっても値は
+変わりません。Envoy はプロパティを読むときのヘッダを数え、接続マネージャと前のフィルタが変えた後の値になります（既定で足す
+`x-request-id` ヘッダなど）。
 
 `request.size`・`request.total_size` の本文のバイト数は、Envoy と同じく、そこまでに受けたバイト数です:
 
@@ -267,9 +269,9 @@ HTTP/2・HTTP/3 では要求の全体が届いたときの時刻です（モジ�
 | `on_http_request_body` | そのフェーズが受けた本文（veil は本文の全体を 1 回で渡します） |
 | `on_http_request_trailers`・応答のフェーズ・`on_log` | 要求の本文の全体 |
 
-どのプロトコル・ルートでも同じように数えます。例外は 1 つで、要求の本文を受けるモジュール（`allow_request_body_read`）の無いルートの
-HTTP/1.1 の chunked の本文です。veil はその本文を数えずに中継するので、どのフェーズでも `0` と数えます。WebSocket・extended CONNECT の
-トンネルも本文のバイト数を数えません（Envoy はトンネルのバイト数を数えます）。
+本文のバイト数は、どのプロトコル・ルートでも同じように数えます。Envoy との違いは 2 つです。要求の本文を受けるモジュール
+（`allow_request_body_read`）の無いルートの HTTP/1.1 の chunked の本文は、veil が数えずに中継するので、どのフェーズでも `0` と
+数えます。WebSocket・extended CONNECT のトンネルは本文のバイト数を数えません（Envoy はトンネルのバイト数を数えます）。
 
 `source.address`・`destination.address` は Envoy と同じ書き方です: `ip:ポート`、IPv6 は `[ip]:ポート`、スコープ ID のある IPv6 の
 アドレス（リンクローカルのアドレス等）は `[ip%スコープ]:ポート`。`[::]` で待ち受けるリスナーに IPv4 でつないだクライアントは IPv4 射影の
@@ -299,6 +301,28 @@ Envoy はこれらの値のいくつかに理由を波括弧で付け足す（�
 これらを見分けるフィルタは接頭辞で比べてください。上流が受け入れた・断った WebSocket・extended CONNECT の要求は `via_upstream` です。
 フィルタが `send_local_response` に渡した details は、Envoy と同じく空白・タブ・改行・復帰・垂直タブ・改ページをそれぞれ `_` に置き換えて
 持ち、チェーンの後のフィルタも `on_log` で読めます。
+
+サービスメッシュのデータプレーン（Istio の WasmPlugin）では、データプレーンが `on_log` とトレーラのフェーズを呼ばないので、フィルタは
+`response.code_details` を応答ヘッダのフェーズで読みます。上流からの応答は `via_upstream`、フィルタが返したローカル応答はそのフィルタが
+渡した details です。Envoy と同じく、フィルタの要求のフェーズの後にデータプレーンが自分で作った応答と、フィルタのローカル応答は、
+要求のフェーズを通ったすべてのフィルタの応答ヘッダのフェーズを通ります（応答を返したフィルタ自身も。失敗したときを除く）。データプレーンが
+作った応答では、アクセスログが `%RESPONSE_CODE_DETAILS%` に書くのと同じ値です:
+
+| 応答 | `response.code_details` |
+|---|---|
+| `AuthorizationPolicy` で拒否、または `RequestAuthentication` がトークンを拒否（403・401） | `rbac_access_denied_matched_policy[none]` |
+| 合うルートが無い（404） | `route_not_found` |
+| フォルトの注入による中断 | `fault_filter_abort` |
+| ルートのクラスタが無い | `cluster_not_found` |
+| 要求を受けられる上流が無い（503） | `no_healthy_upstream` |
+| クラスタの接続・要求の上限に達した（503） | `upstream_reset_before_response_started{overflow}` |
+| 上流につながらない、上流が応答の前に閉じた（503） | `upstream_reset_before_response_started{connection_failure}` |
+| 上流が時間内に答えない（504） | `response_timeout` |
+| 上流の応答を読めない（502） | `upstream_reset_before_response_started` |
+| ルートの直接の応答・リダイレクト・CORS のプリフライトへの応答、不正な要求（400） | `direct_response` |
+| フィルタの設定が istiod から届いていない（500） | `via veil-proxy` |
+
+Envoy は、拒否したトークンには理由を付けた `jwt_authn_access_denied` を書き、フィルタの設定が無いときは空の値にします。
 
 `on_http_request_trailers`・`on_http_response_trailers` も、ほかのフェーズと同じ要求の値を読めます: 接続のプロパティ、大きさ、
 `on_http_response_trailers` では応答の `response.code` と `response.code_details`。`instance_reuse = true` では、Envoy と同じく要求の
@@ -338,7 +362,8 @@ veil 0.11 に合わせて書いたフィルタのための、これらのプロ�
 
 - `source.address` にはポートが付きます（`192.0.2.7:51234`、IPv6 は `[2001:db8::7]:51234`）。IP アドレスや CIDR のブロックと比べる
   フィルタは、先にアドレスの部分を取り出します（Rust では `SocketAddr` として読む）。ポートだけなら `source.port` にあります。
-- `response.code_details` は `via veil-proxy` ではなくなりました。応答の前は無いものとして返り、その後は上で説明した値です。
+- `response.code_details` は `via veil-proxy` ではなくなりました。応答の前は（サービスメッシュのデータプレーンでも）無いものとして返り、
+  その後は上で説明した値です。
   `via veil-proxy` を探していたフィルタは、`via_upstream`（上流の応答）か自分の details を探すように直してください。
 - `[::]` で待ち受けるリスナーでは、IPv4 のクライアントのアドレスは veil 0.11 の IPv4 射影の形（`::ffff:192.0.2.7`）ではなく、IPv4 の
   形（`192.0.2.7:51234`）です。

@@ -1,6 +1,6 @@
 # B-564: Proxy-Wasm の `response.code_details` が常に `via veil-proxy`（Envoy は応答の出どころ・ローカル応答の details）
 
-**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: details をローカル応答の値から外す・トレーラの段でも読む）**
+**状態: 修正済み（2026-12-09、ブランチ `feat/v0120-wasm-attributes`。2026-12-13 に第 2 段: 読めるルートでだけ値を作る。同日に第 3 段: details をローカル応答の値から外す・トレーラの段でも読む。2026-12-14 に第 4 段: サービスメッシュの応答の段でも値を持つ〈[B-646](B-646-mesh-wasm-connection-properties-not-envoy.md)〉・`LocalResponse` の大きさの検査・同じ接続の続く要求の見張り）**
 
 ## 事象
 
@@ -80,9 +80,18 @@
 - トレーラの段: 要求トレーラ・応答トレーラの段は要求の並びで context を開くので、応答トレーラの段で `response.code_details`
   （`via_upstream` 等）と `response.code`（応答のステータス）が読める（第 2 段までは要求の属性の無い context で NotFound。Envoy は
   どちらもある）。要求トレーラの段は応答の前なので NotFound（Envoy と同じ）。
-- veil 0.11 は `response.code_details` をどの段でも `via veil-proxy` にしていた。今は応答の前（要求の段）とサービスメッシュの
-  データプレーンで動くフィルタ（[B-646](B-646-mesh-wasm-connection-properties-not-envoy.md)）では NotFound（Envoy の値が無いときと
-  同じ）。0.11 の値を探していたフィルタは読めなくなるので、ガイドの 0.11 からの変更に書いてある。
+- veil 0.11 は `response.code_details` をどの段でも `via veil-proxy` にしていた。今は応答の前（要求の段）では、サービスメッシュの
+  データプレーンも含めてどの経路でも NotFound（Envoy の値が無いときと同じ）。0.11 の値を探していたフィルタは読めなくなるので、
+  ガイドの 0.11 からの変更に書いてある。
+- 第 4 段（2026-12-14、[B-646](B-646-mesh-wasm-connection-properties-not-envoy.md) の「応答の出どころ」）: サービスメッシュの
+  データプレーンは `on_log`・トレーラの段を呼ばない（F-348）ので、応答ヘッダの段で値を持たせた。上流の応答は `via_upstream`、
+  プラグインのローカル応答はその details、メッシュが作った応答（認可の拒否・使える上流が無い・時間切れ等）はメッシュの
+  アクセスログの `%RESPONSE_CODE_DETAILS%` と同じ Envoy の値（通常の経路に同じ種類の無い ECDS の設定の欠落だけ 0.11 の定数）。
+  Envoy と同じく、メッシュが作ったローカル応答も、要求の段を通ったフィルタの応答ヘッダの段を通るようにした（以前は呼ばなかった）。
+- 第 4 段の見張り: `LocalResponse` の大きさを `src/wasm/types.rs` でコンパイル時に検査する（64 ビットのターゲットで、型と
+  `Option<LocalResponse>` がどちらも 56 バイト。`src/veil_alloc/segment.rs`・`src/cache/resolve.rs` と同じ `const _: () = assert!(..)`
+  の形）。第 2 段の 1 語の箱のように欄を足すと、段の呼び出しごとの写しが黙って増える（読まないフィルタのルートで要求あたり約
+  41 命令）ので、欄を足すとビルドが落ちる。足すときは費用を測り直してから値を直す。
 
 ## Envoy と違うまま残すもの
 
@@ -134,6 +143,21 @@ aofish（WSL2）で、作業の木（base 53919b6d への差分）に対して�
     `standalone_e2e` の全部・トレーラの段の E2E（20 回ずつ）・計測は [B-562](B-562-wasm-source-destination-address-differ-from-envoy.md)
     の「第 3 段の確認」（読まないフィルタは dist で HTTP/1.1 −0.12%・HTTP/2 −0.23%。外した 41 命令の差そのものは、この計測の
     揺れより小さく確かめられない）。
+  - 第 4 段（同じ接続の続く要求の見張り。2026-12-14）: 単体の全部（`full,mesh-istio,mesh-linkerd` で 1696 件）・`standalone_e2e` の
+    全部（`full`・`full,epoll` で 173 件ずつ。下の 3 件を含む）が通った。計測は [B-562](B-562-wasm-source-destination-address-differ-from-envoy.md)
+    の「第 4 段の確認」。直す前に落ちること（環境変数で切り替える 1 つのビルド。要求の並びを返すときの戻し〈`RequestSessions::reset`〉を
+    止める）:
+    - 群の戻し（大きさ・応答の出どころ）を止める（`B563_KEEP_GROUPS`）: 単体の `given_back_sessions_are_reset_and_reused` が落ちる
+      （取り直した並びの大きさが `RequestSizes { header: 40, content_length: 7, body: 7, received: 7 }`、期待は 0）。E2E の
+      `b563_b564_wasm_values_are_per_request_on_one_http1_connection`・`_h2c_connection`・`_http3_connection` の 3 件が落ちる
+      （後の要求の `on_log` の `response.code_details` が前の要求から残った値。HTTP/1.1・h2c は空、HTTP/3 はローカル応答の後の
+      プロキシした要求で `denied_by_filter`。期待は `via_upstream`）。
+    - E2E の大きさの検査は、群の戻しを止めただけでは落ちない（見込みどおり）: 大きさは要求の属性（`RequestInfo`）がまだ無い間に
+      要求ごとに置き直すので、前の値が残らない。要求の属性の戻しも止めると（`B563_KEEP_GROUPS` と `B563_KEEP_INFO`）、3 件とも
+      後の要求の要求ヘッダの段の `request.total_size` で落ちる（前の要求の値。HTTP/1.1 82・h2c 72・HTTP/3 73、期待は 70・61・62）。
+      単体は要求の属性の検査で落ちる。
+    - サービスメッシュの応答の段の値（第 4 段）の確認は [B-646](B-646-mesh-wasm-connection-properties-not-envoy.md) の「確認」。
+    - `LocalResponse` の大きさの検査（56 バイト）は、上の clippy・単体のビルドで通った。
 
 ## 関連
 

@@ -523,7 +523,7 @@ async fn forward_direction(
 
 /// WASM network filter 適用ありの 1 方向転送ループ（F-133）。
 ///
-/// `bidirectional_forward` から WASM モジュールが設定されている場合のみ呼ばれる
+/// `bidirectional_forward_wasm`（WASM モジュールが設定されている接続）から呼ばれる
 /// （呼び出し側で 1 回だけ判定済み）。splice ゼロコピー経路は使わず、読み取ったバイト列を
 /// 都度 `FilterEngine` へ渡してから書き込む。WASM に生データを見せる必要があるための
 /// 意図的なユーザー空間バッファ経由経路であり、ホットパス絶対規則の「WASM 無効時は
@@ -785,7 +785,95 @@ async fn forward_direction_splice(
     total
 }
 
-/// クライアントと upstream の間でバイダイレクショナル転送を行う。
+/// Wasm のフィルタの接続の両端（`source.*`・`destination.*`。B-562。リスナーのモジュールのどれかが読めるときだけ、接続ごとに
+/// 1 回作る）。`fd` は接続のソケット（TLS 終端はハンドシェイクの後のストリームのもの）
+#[cfg(feature = "wasm")]
+fn wasm_conn_addrs(
+    wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
+    peer_addr: SocketAddr,
+    fd: crate::runtime::handle::RawFd,
+) -> Option<Arc<crate::wasm::ConnAddrs>> {
+    // 設定の Guard はこの文の中で手放す（B-501）
+    CURRENT_CONFIG
+        .load()
+        .wasm_filter_engine
+        .as_ref()
+        .and_then(|e| e.network_conn(wasm_modules, peer_addr, fd))
+}
+
+/// Proxy-Wasm のネットワークフィルタのある接続の転送（F-133）。splice を使わず、データを見られるユーザー空間のバッファで
+/// 転送する（design doc F-133: 「splice/zero-copy 経路は WASM 無効時のみ」）。`conn` は接続の両端（[`wasm_conn_addrs`]）。
+///
+/// フィルタの無い接続の転送（[`bidirectional_forward`]）とは別の関数にして、呼び出し元が接続ごとに 1 回箱に入れる: 同じ
+/// 関数の分岐にすると、Wasm の段の future（接続の両端の引数を含む）がフィルタの無い接続の future の大きさにも載る（B-562）
+#[cfg(feature = "wasm")]
+async fn bidirectional_forward_wasm(
+    client: IoUringTcpStream,
+    upstream: IoUringTcpStream,
+    idle_timeout: Duration,
+    listener_name: &str,
+    wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
+    conn: Option<Arc<crate::wasm::ConnAddrs>>,
+) {
+    let conn = conn.as_ref();
+    let engine = CURRENT_CONFIG.load().wasm_filter_engine.clone();
+    if let Some(ref engine) = engine {
+        match engine
+            .on_new_connection_with_modules(wasm_modules, conn)
+            .await
+        {
+            crate::wasm::NetworkAction::Close => {
+                debug!(
+                    "[L4:{}] WASM module closed connection on_new_connection",
+                    listener_name
+                );
+                return;
+            }
+            crate::wasm::NetworkAction::Continue => {}
+        }
+    }
+
+    // B-57: 2 方向間で close 要求を共有するためのフラグ。接続ごとに 1 回だけ確保する
+    // （ホットパスへの割り込みはこの `Arc::new` 1 回のみで、ループ内では発生しない）。
+    let close_requested = Arc::new(AtomicBool::new(false));
+    let (c2u_bytes, u2c_bytes) = futures::join!(
+        forward_direction_wasm(
+            &client,
+            &upstream,
+            idle_timeout,
+            listener_name,
+            wasm_modules,
+            true,
+            &close_requested,
+            conn,
+        ),
+        forward_direction_wasm(
+            &upstream,
+            &client,
+            idle_timeout,
+            listener_name,
+            wasm_modules,
+            false,
+            &close_requested,
+            conn,
+        )
+    );
+    debug!(
+        "[L4:{}] connection closed (wasm): c→u {} bytes, u→c {} bytes",
+        listener_name, c2u_bytes, u2c_bytes
+    );
+    if let Some(ref engine) = engine {
+        engine
+            .on_downstream_close_with_modules(wasm_modules, conn)
+            .await;
+        engine
+            .on_upstream_close_with_modules(wasm_modules, conn)
+            .await;
+    }
+}
+
+/// クライアントと upstream の間でバイダイレクショナル転送を行う（Proxy-Wasm のネットワークフィルタの無い接続。フィルタの
+/// ある接続は `bidirectional_forward_wasm`）。
 ///
 /// 各方向に pipe を 1 本割り当て、`splice(2)`（`IORING_OP_SPLICE`）でカーネル内ゼロコピー
 /// 転送する。ユーザースペースのバッファ確保・コピーが発生しない。pipe 作成に失敗した場合
@@ -795,78 +883,7 @@ pub async fn bidirectional_forward(
     upstream: IoUringTcpStream,
     idle_timeout: Duration,
     listener_name: &str,
-    #[cfg(feature = "wasm")] wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
-    #[cfg(feature = "wasm")] peer_addr: SocketAddr,
 ) {
-    // F-133: WASM network filter が設定されているかどうかを接続確立時に 1 回だけ判定する
-    // （ホットパス絶対規則: WASM 無効時はこの分岐 1 つだけがコストのすべてで、以降は
-    // 従来どおり splice/forward_direction のゼロコピー経路をそのまま使う）。
-    #[cfg(feature = "wasm")]
-    if !wasm_modules.is_empty() {
-        // WASM 有効時は splice を使わず、データを可視化できるユーザー空間バッファ経由の
-        // 転送へ切り替える（design doc F-133: 「splice/zero-copy 経路は WASM 無効時のみ」）。
-        let engine = CURRENT_CONFIG.load().wasm_filter_engine.clone();
-        // B-562: 接続の両端（`source.*`・`destination.*`。モジュールのどれかが読めるときだけ、接続ごとに 1 回）
-        let conn = engine
-            .as_ref()
-            .and_then(|e| e.network_conn(wasm_modules, peer_addr, client.as_raw_fd()));
-        let conn = conn.as_ref();
-        if let Some(ref engine) = engine {
-            match engine
-                .on_new_connection_with_modules(wasm_modules, conn)
-                .await
-            {
-                crate::wasm::NetworkAction::Close => {
-                    debug!(
-                        "[L4:{}] WASM module closed connection on_new_connection",
-                        listener_name
-                    );
-                    return;
-                }
-                crate::wasm::NetworkAction::Continue => {}
-            }
-        }
-
-        // B-57: 2 方向間で close 要求を共有するためのフラグ。接続ごとに 1 回だけ確保する
-        // （ホットパスへの割り込みはこの `Arc::new` 1 回のみで、ループ内では発生しない）。
-        let close_requested = Arc::new(AtomicBool::new(false));
-        let (c2u_bytes, u2c_bytes) = futures::join!(
-            forward_direction_wasm(
-                &client,
-                &upstream,
-                idle_timeout,
-                listener_name,
-                wasm_modules,
-                true,
-                &close_requested,
-                conn,
-            ),
-            forward_direction_wasm(
-                &upstream,
-                &client,
-                idle_timeout,
-                listener_name,
-                wasm_modules,
-                false,
-                &close_requested,
-                conn,
-            )
-        );
-        debug!(
-            "[L4:{}] connection closed (wasm): c→u {} bytes, u→c {} bytes",
-            listener_name, c2u_bytes, u2c_bytes
-        );
-        if let Some(ref engine) = engine {
-            engine
-                .on_downstream_close_with_modules(wasm_modules, conn)
-                .await;
-            engine
-                .on_upstream_close_with_modules(wasm_modules, conn)
-                .await;
-        }
-        return;
-    }
-
     // BSD（`splice(2)` 非搭載）: 設計ドキュメント 3.3 節のとおり、splice/パイプ経路は
     // Linux 専用のため使わず、常にユーザースペース read/write 転送（`forward_direction`。
     // コネクション確立時に一度だけバッファを確保しリクエストごとの再確保は発生しない）
@@ -1082,17 +1099,23 @@ pub async fn handle_l4_connection(
     );
 
     let idle_timeout = Duration::from_secs(config.idle_timeout_secs);
-    bidirectional_forward(
-        client,
-        upstream,
-        idle_timeout,
-        &config.name,
-        #[cfg(feature = "wasm")]
-        &config.resolved_wasm_modules,
-        #[cfg(feature = "wasm")]
-        peer_addr,
-    )
-    .await;
+    // F-133・B-562: Proxy-Wasm のネットワークフィルタのある接続だけ、接続の両端を作って Wasm の転送を箱に入れて待つ
+    // （接続ごとに 1 回の確保。フィルタの無い接続の future に Wasm の段の状態と接続の両端を載せない）
+    #[cfg(feature = "wasm")]
+    if !config.resolved_wasm_modules.is_empty() {
+        let conn = wasm_conn_addrs(&config.resolved_wasm_modules, peer_addr, client.as_raw_fd());
+        Box::pin(bidirectional_forward_wasm(
+            client,
+            upstream,
+            idle_timeout,
+            &config.name,
+            &config.resolved_wasm_modules,
+            conn,
+        ))
+        .await;
+        return;
+    }
+    bidirectional_forward(client, upstream, idle_timeout, &config.name).await;
 }
 
 /// L4 TLS 終端用のサーバー TLS 設定を取得する。
@@ -1172,7 +1195,8 @@ async fn accept_l4_tls_client(
     }
 }
 
-/// TLS 終端後のクライアント平文ストリームと upstream 間の双方向転送。
+/// TLS 終端後のクライアント平文ストリームと upstream 間の双方向転送（Proxy-Wasm のネットワークフィルタの無い接続。フィルタの
+/// ある接続は `bidirectional_forward_tls_terminate_wasm`）。
 ///
 /// splice は平文 fd が両端に揃う場合のみ使えるため、TLS 復号後は WebSocket 転送と同様の
 /// ポーリングループで実装する（`&mut` クライアントと `&` upstream の同時借用を避ける）。
@@ -1181,36 +1205,84 @@ async fn bidirectional_forward_tls_terminate<C>(
     upstream: &IoUringTcpStream,
     idle_timeout: Duration,
     listener_name: &str,
-    #[cfg(feature = "wasm")] wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
-    #[cfg(feature = "wasm")] client_addr: (SocketAddr, crate::runtime::handle::RawFd),
 ) where
     C: AsyncReadRent + AsyncWriteRent + Unpin,
 {
-    // F-133: WASM network filter が設定されているかどうかを接続確立時に 1 回だけ判定する
-    // （ホットパス絶対規則: 未設定時はこの分岐 1 つだけがコストのすべてで、以降は
-    // 従来どおりのユーザー空間ポーリングループをそのまま使う。TLS 終端経路はもともと
-    // splice を使わない平文コピーのため、WASM 有効時も追加のバッファ経路切替は不要で
-    // 同じループへ WASM 呼び出しを差し込むだけで済む）。
-    #[cfg(feature = "wasm")]
-    let wasm_active = !wasm_modules.is_empty();
-
-    #[cfg(feature = "wasm")]
-    let engine = if wasm_active {
-        CURRENT_CONFIG.load().wasm_filter_engine.clone()
-    } else {
-        None
+    #[allow(clippy::uninit_vec)]
+    let make_buf = || {
+        let mut b = Vec::with_capacity(BUF_SIZE);
+        // SAFETY: read で上書きするため未初期化領域は読まない。
+        unsafe { b.set_len(BUF_SIZE) };
+        b
     };
 
-    // B-562: 接続の両端（`source.*`・`destination.*`。モジュールのどれかが読めるときだけ、接続ごとに 1 回。`client_addr` は
-    // ハンドシェイクの前の TCP の接続の相手と fd）
-    #[cfg(feature = "wasm")]
-    let conn = engine
-        .as_ref()
-        .and_then(|e| e.network_conn(wasm_modules, client_addr.0, client_addr.1));
-    #[cfg(feature = "wasm")]
-    let conn = conn.as_ref();
+    'outer: loop {
+        let mut had_activity = false;
 
-    #[cfg(feature = "wasm")]
+        let buf = make_buf();
+        match timeout(idle_timeout, client.read(buf)).await {
+            Ok((Ok(0), _)) => break,
+            Ok((Ok(n), mut b)) => {
+                unsafe { b.set_len(n) };
+                let mut pending = b;
+                let mut remaining = n;
+                while remaining > 0 {
+                    let (wres, returned) = upstream.write(pending).await;
+                    pending = returned;
+                    match wres {
+                        Ok(0) | Err(_) => break 'outer,
+                        Ok(wn) => remaining = shift_unsent(&mut pending, wn),
+                    }
+                }
+                had_activity = true;
+            }
+            Ok((Err(_), _)) => break,
+            Err(_) => {}
+        }
+
+        let buf = make_buf();
+        match timeout(idle_timeout, upstream.read(buf)).await {
+            Ok((Ok(0), _)) => break,
+            Ok((Ok(n), mut b)) => {
+                unsafe { b.set_len(n) };
+                if !b.is_empty() {
+                    let (wres, _) = client.write_all(b).await;
+                    if wres.is_err() {
+                        break;
+                    }
+                }
+                had_activity = true;
+            }
+            Ok((Err(_), _)) => break,
+            Err(_) => {}
+        }
+
+        if !had_activity {
+            debug!("[L4:{}] TLS terminate idle timeout", listener_name);
+            break;
+        }
+    }
+}
+
+/// TLS 終端の L4 の、Proxy-Wasm のネットワークフィルタのある接続の転送（F-133）。[`bidirectional_forward_tls_terminate`] と
+/// 同じループで、読んだデータをフィルタに通してから書く。`conn` は接続の両端（[`wasm_conn_addrs`]）。
+///
+/// フィルタの無い接続の転送とは別の関数にして、呼び出し元が接続ごとに 1 回箱に入れる: 同じ関数の分岐にすると、Wasm の段の
+/// future（接続の両端の引数を含む）がフィルタの無い接続の future の大きさにも載る（B-562）
+#[cfg(feature = "wasm")]
+async fn bidirectional_forward_tls_terminate_wasm<C>(
+    client: &mut C,
+    upstream: &IoUringTcpStream,
+    idle_timeout: Duration,
+    listener_name: &str,
+    wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
+    conn: Option<Arc<crate::wasm::ConnAddrs>>,
+) where
+    C: AsyncReadRent + AsyncWriteRent + Unpin,
+{
+    let conn = conn.as_ref();
+    let engine = CURRENT_CONFIG.load().wasm_filter_engine.clone();
+
     if let Some(ref engine) = engine {
         match engine
             .on_new_connection_with_modules(wasm_modules, conn)
@@ -1236,7 +1308,6 @@ async fn bidirectional_forward_tls_terminate<C>(
     };
 
     // B-319: Pause したデータ（方向ごと）
-    #[cfg(feature = "wasm")]
     let (mut down_hold, mut up_hold) = (PauseHold::default(), PauseHold::default());
     'outer: loop {
         let mut had_activity = false;
@@ -1248,47 +1319,37 @@ async fn bidirectional_forward_tls_terminate<C>(
                 unsafe { b.set_len(n) };
 
                 // downstream (client → upstream) データを WASM フィルタへ通す
-                // （`wasm_active` が false の場合はこのブロック自体を跳ばし、
-                // 従来どおり b をそのまま転送する）。
-                #[cfg(feature = "wasm")]
-                if wasm_active {
-                    let data = down_hold.input(&b[..n]);
-                    if let Some(ref engine) = engine {
-                        let result = engine
-                            .on_downstream_data_with_modules(
-                                wasm_modules,
-                                data.clone(),
-                                false,
-                                conn,
-                            )
-                            .await;
-                        match result {
-                            crate::wasm::NetworkFilterResult::Continue { data } => {
-                                // WASM が書き換えた（あるいは未変更の）データで b の内容を
-                                // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
-                                // 変えた場合でも安全なように clear + extend_from_slice で扱う
-                                // （超過時のみ再確保、通常は同容量内で完結）。
-                                b.clear();
-                                b.extend_from_slice(&data);
-                            }
-                            crate::wasm::NetworkFilterResult::Close => {
-                                debug!(
-                                    "[L4:{}] WASM module requested connection close (tls terminate, downstream)",
+                let data = down_hold.input(&b[..n]);
+                if let Some(ref engine) = engine {
+                    let result = engine
+                        .on_downstream_data_with_modules(wasm_modules, data.clone(), false, conn)
+                        .await;
+                    match result {
+                        crate::wasm::NetworkFilterResult::Continue { data } => {
+                            // WASM が書き換えた（あるいは未変更の）データで b の内容を
+                            // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
+                            // 変えた場合でも安全なように clear + extend_from_slice で扱う
+                            // （超過時のみ再確保、通常は同容量内で完結）。
+                            b.clear();
+                            b.extend_from_slice(&data);
+                        }
+                        crate::wasm::NetworkFilterResult::Close => {
+                            debug!(
+                                "[L4:{}] WASM module requested connection close (tls terminate, downstream)",
+                                listener_name
+                            );
+                            break 'outer;
+                        }
+                        // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
+                        crate::wasm::NetworkFilterResult::Pause => {
+                            if !down_hold.hold(data) {
+                                warn!(
+                                    "[L4:{}] WASM module paused past the hold limit; closing",
                                     listener_name
                                 );
                                 break 'outer;
                             }
-                            // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
-                            crate::wasm::NetworkFilterResult::Pause => {
-                                if !down_hold.hold(data) {
-                                    warn!(
-                                        "[L4:{}] WASM module paused past the hold limit; closing",
-                                        listener_name
-                                    );
-                                    break 'outer;
-                                }
-                                b.clear();
-                            }
+                            b.clear();
                         }
                     }
                 }
@@ -1317,40 +1378,37 @@ async fn bidirectional_forward_tls_terminate<C>(
                 unsafe { b.set_len(n) };
 
                 // upstream (backend → client) データを WASM フィルタへ通す。
-                #[cfg(feature = "wasm")]
-                if wasm_active {
-                    let data = up_hold.input(&b[..n]);
-                    if let Some(ref engine) = engine {
-                        let result = engine
-                            .on_upstream_data_with_modules(wasm_modules, data.clone(), false, conn)
-                            .await;
-                        match result {
-                            crate::wasm::NetworkFilterResult::Continue { data } => {
-                                // WASM が書き換えた（あるいは未変更の）データで b の内容を
-                                // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
-                                // 変えた場合でも安全なように clear + extend_from_slice で扱う
-                                // （超過時のみ再確保、通常は同容量内で完結）。
-                                b.clear();
-                                b.extend_from_slice(&data);
-                            }
-                            crate::wasm::NetworkFilterResult::Close => {
-                                debug!(
-                                    "[L4:{}] WASM module requested connection close (tls terminate, upstream)",
+                let data = up_hold.input(&b[..n]);
+                if let Some(ref engine) = engine {
+                    let result = engine
+                        .on_upstream_data_with_modules(wasm_modules, data.clone(), false, conn)
+                        .await;
+                    match result {
+                        crate::wasm::NetworkFilterResult::Continue { data } => {
+                            // WASM が書き換えた（あるいは未変更の）データで b の内容を
+                            // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
+                            // 変えた場合でも安全なように clear + extend_from_slice で扱う
+                            // （超過時のみ再確保、通常は同容量内で完結）。
+                            b.clear();
+                            b.extend_from_slice(&data);
+                        }
+                        crate::wasm::NetworkFilterResult::Close => {
+                            debug!(
+                                "[L4:{}] WASM module requested connection close (tls terminate, upstream)",
+                                listener_name
+                            );
+                            break 'outer;
+                        }
+                        // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
+                        crate::wasm::NetworkFilterResult::Pause => {
+                            if !up_hold.hold(data) {
+                                warn!(
+                                    "[L4:{}] WASM module paused past the hold limit; closing",
                                     listener_name
                                 );
                                 break 'outer;
                             }
-                            // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
-                            crate::wasm::NetworkFilterResult::Pause => {
-                                if !up_hold.hold(data) {
-                                    warn!(
-                                        "[L4:{}] WASM module paused past the hold limit; closing",
-                                        listener_name
-                                    );
-                                    break 'outer;
-                                }
-                                b.clear();
-                            }
+                            b.clear();
                         }
                     }
                 }
@@ -1373,7 +1431,6 @@ async fn bidirectional_forward_tls_terminate<C>(
         }
     }
 
-    #[cfg(feature = "wasm")]
     if let Some(ref engine) = engine {
         engine
             .on_downstream_close_with_modules(wasm_modules, conn)
@@ -1395,9 +1452,6 @@ async fn handle_l4_tls_terminate_connection(
     health_state: Arc<Vec<AtomicBool>>,
 ) {
     let handshake_timeout = Duration::from_secs(config.connect_timeout_secs);
-    // Proxy-Wasm の接続の両端（B-562）は TLS のストリームが持つ TCP の fd で読む（ストリームの間は閉じない）
-    #[cfg(feature = "wasm")]
-    let client_addr = (peer_addr, client.as_raw_fd());
     let Some(mut tls_client) =
         accept_l4_tls_client(client, handshake_timeout, &config.name, peer_addr).await
     else {
@@ -1479,17 +1533,29 @@ async fn handle_l4_tls_terminate_connection(
     );
 
     let idle_timeout = Duration::from_secs(config.idle_timeout_secs);
-    bidirectional_forward_tls_terminate(
-        &mut tls_client,
-        &upstream,
-        idle_timeout,
-        &config.name,
-        #[cfg(feature = "wasm")]
-        &config.resolved_wasm_modules,
-        #[cfg(feature = "wasm")]
-        client_addr,
-    )
-    .await;
+    // F-133・B-562: Proxy-Wasm のネットワークフィルタのある接続だけ、ハンドシェイクの後の TLS のストリームの fd（TCP の接続）で
+    // 接続の両端を作り、Wasm の転送を箱に入れて待つ（接続ごとに 1 回の確保。フィルタの無い接続の future に Wasm の段の状態と
+    // 接続の両端を載せない）
+    #[cfg(feature = "wasm")]
+    if !config.resolved_wasm_modules.is_empty() {
+        let conn = wasm_conn_addrs(
+            &config.resolved_wasm_modules,
+            peer_addr,
+            tls_client.as_raw_fd(),
+        );
+        Box::pin(bidirectional_forward_tls_terminate_wasm(
+            &mut tls_client,
+            &upstream,
+            idle_timeout,
+            &config.name,
+            &config.resolved_wasm_modules,
+            conn,
+        ))
+        .await;
+        return;
+    }
+    bidirectional_forward_tls_terminate(&mut tls_client, &upstream, idle_timeout, &config.name)
+        .await;
 }
 
 #[cfg(test)]

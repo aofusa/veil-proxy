@@ -272,7 +272,10 @@ plane get the time of the call.
 
 The size of the request headers in `request.total_size` is the sum of the lengths of the header names and values, including
 the pseudo-headers `:method`, `:path`, `:scheme` and `:authority`. On HTTP/1.1 these four are counted as if the request
-line and `Host` had arrived as pseudo-headers; on HTTP/2 and HTTP/3 they are the headers as decoded.
+line and `Host` had arrived as pseudo-headers; on HTTP/2 and HTTP/3 they are the headers as decoded. It is the size of
+the headers as veil received them, so a filter that adds, changes or removes request headers does not change it. Envoy
+counts the request headers as they are when the property is read, after its connection manager and earlier filters have
+changed them (for example the `x-request-id` header it adds by default), so its value includes those changes.
 
 The body bytes in `request.size` and `request.total_size` are the bytes received so far, as in Envoy:
 
@@ -282,10 +285,10 @@ The body bytes in `request.size` and `request.total_size` are the bytes received
 | `on_http_request_body` | The body the phase received (veil passes the whole body in one call) |
 | `on_http_request_trailers`, the response phases and `on_log` | The whole request body |
 
-veil counts the same way on every protocol and route. The one exception is a chunked HTTP/1.1 body on a route where no
-module receives the request body (`allow_request_body_read`): veil forwards that body without counting it, so it counts as
-`0` in every phase. WebSocket and extended CONNECT tunnels count no body bytes either (Envoy counts the bytes of the
-tunnel).
+veil counts the body bytes the same way on every protocol and route, with two differences from Envoy. A chunked HTTP/1.1
+body on a route where no module receives the request body (`allow_request_body_read`) counts as `0` in every phase, because
+veil forwards that body without counting it. WebSocket and extended CONNECT tunnels count no body bytes (Envoy counts the
+bytes of the tunnel).
 
 `source.address` and `destination.address` are written as Envoy writes them: `ip:port`, `[ip]:port` for IPv6, and
 `[ip%scope]:port` for an IPv6 address with a scope ID (such as a link-local address). A client that reaches a listener bound
@@ -319,6 +322,30 @@ Envoy appends a reason in braces to some of these values (for example
 A WebSocket or extended CONNECT request that the upstream accepted or refused reads `via_upstream`. The details a filter
 passes to `send_local_response` are kept with each space, tab, newline, carriage return, vertical tab and form feed
 replaced by `_`, as Envoy does, and a filter that runs later in the chain reads them in its `on_log`.
+
+In the service mesh data plane (Istio's WasmPlugin), a filter reads `response.code_details` in its response-headers
+phase, since the data plane does not call `on_log` or the trailer phases. A response from the upstream reads
+`via_upstream`, and a local reply a filter sent reads the details it passed. As in Envoy, a reply the data plane makes
+itself after a filter's request phase ran, and a filter's local reply, go through the response-headers phase of every
+filter whose request phase ran (the filter that sent the reply included, unless it failed). A reply the data plane makes
+reads the value its access log writes for `%RESPONSE_CODE_DETAILS%`:
+
+| Reply | `response.code_details` |
+|---|---|
+| Denied by an `AuthorizationPolicy`, or a token that `RequestAuthentication` rejects (403, 401) | `rbac_access_denied_matched_policy[none]` |
+| No route matches (404) | `route_not_found` |
+| An abort from fault injection | `fault_filter_abort` |
+| The route's cluster does not exist | `cluster_not_found` |
+| No upstream can take the request (503) | `no_healthy_upstream` |
+| The cluster's connection or request limit is reached (503) | `upstream_reset_before_response_started{overflow}` |
+| The upstream could not be reached, or closed before its response (503) | `upstream_reset_before_response_started{connection_failure}` |
+| The upstream did not answer in time (504) | `response_timeout` |
+| The upstream's response could not be read (502) | `upstream_reset_before_response_started` |
+| The route's direct response, redirect or CORS preflight answer, or a malformed request (400) | `direct_response` |
+| The filter's configuration has not arrived from istiod (500) | `via veil-proxy` |
+
+Envoy writes `jwt_authn_access_denied` with a reason for a rejected token and leaves the value empty for a missing filter
+configuration.
 
 `on_http_request_trailers` and `on_http_response_trailers` see the same request values as the other phases: the
 connection properties, the sizes, and in `on_http_response_trailers` the response's `response.code` and
@@ -360,8 +387,8 @@ Changes from veil 0.11 in these properties, for filters written against it:
 - `source.address` has the port (`192.0.2.7:51234`, or `[2001:db8::7]:51234` for IPv6). A filter that compares it with an
   IP address or a CIDR block must take the address part first (in Rust, parse it as a `SocketAddr`). The port alone is in
   `source.port`.
-- `response.code_details` is no longer `via veil-proxy`. It is not found before there is a response; after that it holds
-  the values described above. A filter that looked for `via veil-proxy` should look for `via_upstream` (a response from the
+- `response.code_details` is no longer `via veil-proxy`. It is not found before there is a response, in the service mesh
+  data plane too; after that it holds the values described above. A filter that looked for `via veil-proxy` should look for `via_upstream` (a response from the
   upstream) or its own details instead.
 - On a listener bound to `[::]`, an IPv4 client's address is in IPv4 form (`192.0.2.7:51234`) rather than the
   IPv4-mapped form (`::ffff:192.0.2.7`) veil 0.11 returned.

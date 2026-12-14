@@ -216,7 +216,7 @@ mod tests {
             jwt_add: Vec::new(),
             span: None,
             #[cfg(feature = "wasm")]
-            wasm: Vec::new(),
+            wasm: Default::default(),
         };
         let h = |n: &'static [u8], v: &'static [u8]| (Bytes::from_static(n), Bytes::from_static(v));
         let raw = [
