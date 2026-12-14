@@ -415,9 +415,12 @@ same open as a reload) before it rebuilds the cached entries.
   (`.../releases/7`), so absolute links below it are written with that path as elsewhere. When a directory on the way
   can be searched but not read by the process (such as mode `0711` for a process that dropped its privileges), veil
   cannot learn that real path, so the route follows only relative links until a restart: an absolute link below a
-  directory route answers 404, and a reload that adds a route whose `path` is reached through such an absolute link
-  fails (`... a directory on the way can be searched but not read ...`). After a restart veil opens the route by path
-  and follows absolute links written with its real path. Inside capability mode veil follows links below the directory
+  directory route answers 404, and a reload that adds a route whose `path` goes through an absolute link below such a
+  directory, or through a relative link that climbs above the startup directory, fails with `... goes through a link
+  that a reload in capability mode cannot follow, because a directory on the way, or the file itself, cannot be read
+  by this process ...` (below such a directory this message replaces the `leads outside` one, because the link cannot
+  be read to see where it leads; it also appears when the file the link points to cannot be read). After a restart
+  veil opens the route by path and follows absolute links written with its real path. Inside capability mode veil follows links below the directory
   as everywhere else (see
   "Links below a route's directory" above), so a single-file route whose link stays inside the directory, absolute or
   relative, is accepted by a reload and served. A route whose `path`, or a link on the way to it, leads outside the

@@ -301,10 +301,16 @@ impl ContentCache {
         super::compressed::invalidate(path);
     }
 
+    /// 全部のエントリを除く（圧縮結果は呼び出し元の公開の `clear()` が捨てる）。
+    ///
+    /// 除いた分だけ `total_bytes` から引く（B-621 の 7 回目: 以前は空にした後に 0 を書いた。`DashMap` はシャードを 1 つずつ
+    /// 空にするので、空にした後のシャードへ並行して入ったエントリの分まで数から消え、そのエントリを後で除く `invalidate`・
+    /// 掃除が引いて u64 の上限近くへ回り、プロセスの全部の挿入を断った）。数の増減は、挿入と同じくそのシャードの錠の中
     fn clear(&self) {
-        self.entries.clear();
-        self.total_bytes.store(0, Ordering::Relaxed);
-        super::compressed::clear();
+        self.entries.retain(|_, v| {
+            self.total_bytes.fetch_sub(v.len, Ordering::Relaxed);
+            false
+        });
     }
 
     /// 閉じたルートの id のエントリを捨てる（B-621。設定のリロード・監視のスレッドだけ。圧縮結果は `compressed` が捨てる）
@@ -489,10 +495,11 @@ pub(crate) fn sweep_ids(ids: &[u64]) {
     CONTENT_CACHE.sweep(ids);
 }
 
-/// キャッシュを全クリアする。
+/// キャッシュを全クリアする（同じ名前の圧縮結果も捨てる）。
 #[inline]
 pub fn clear() {
     CONTENT_CACHE.clear();
+    super::compressed::clear();
 }
 
 /// キャッシュヒット数を取得
@@ -861,7 +868,7 @@ mod tests {
     /// `cache::compressed` はグローバルシングルトンなので、他のテストと衝突しない
     /// よう一時ディレクトリ由来のユニークなパスをキーに使う。
     // グローバル `COMPRESSED_CACHE`（src/cache/compressed.rs）を経由するため、並列
-    // 実行だと他テスト（`public_api_smoke_test` の `clear()` 等）に割り込まれて
+    // 実行だと他テスト（6 回目までは `public_api_smoke_test` の `clear()` も）に割り込まれて
     // フレーキーになる。`content_cache.rs`/`compressed.rs` 全体で同じ既定グループ
     // （引数なし `#[serial]`）に入れ、モジュールをまたいで直列化する。
     #[test]
@@ -1140,16 +1147,13 @@ mod tests {
         assert_eq!(cache.entries.len(), 0, "無効時は insert_bytes も何もしない");
     }
 
-    /// グローバルシングルトン経由の公開 API（`insert_bytes`/`get_cached`/`invalidate`/`clear`）が
+    /// グローバルシングルトン経由の公開 API（`insert_bytes`/`get_cached`/`invalidate`）が
     /// 正しく配線されていることの smoke test。
-    // グローバル `CONTENT_CACHE`/`COMPRESSED_CACHE` を直接 `clear()` するため、
-    // 並列実行では他テストのキャッシュ状態を消してしまう（逆に他テスト側からも
-    // ここへ割り込まれる）。#[serial] で直列化する。入れたエントリが残っていることに頼る試験（`static_file` の
-    // `both_cache_hit_calls_offload_zero_times` など）も #[serial] にする（B-621 の 6 回目）。
+    // プロセスの本体キャッシュでは自分のキー（このハンドルの id）だけを触る。`clear` は自分の写しで確かめる（B-621 の
+    // 7 回目: 以前はプロセスの本体キャッシュと圧縮結果を 2 回空にし、並列の試験が入れたエントリを消した〈6 回目に
+    // `static_file` の試験が落ちた〉。並列の試験が入れても崩れないよう、全体の件数も見ない）
     #[test]
-    #[serial_test::serial]
     fn public_api_smoke_test() {
-        clear();
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
         let at = At::new(&root, "smoke.txt");
@@ -1184,17 +1188,71 @@ mod tests {
         invalidate(At::new(&other, "smoke.txt"));
         assert!(!is_cached(At::new(&other, "smoke.txt")));
 
-        // `clear` は全体を空にする。#[serial] でない試験（静的配信の試験など）が並列にこのキャッシュへ入れるので、全体の
-        // 件数（`len() == 0`）でなく自分のエントリが消えたことで確かめる（B-621 の 6 回目）
-        insert_bytes(
+        // `clear` は自分の写しで: 全部を除き、数も 0 に戻る
+        let own = ContentCache::new();
+        own.insert_bytes(
             at,
             Bytes::from_static(b"ok"),
             Arc::from("text/plain"),
             &cfg,
+            None,
             version,
         );
-        assert!(is_cached(at));
-        clear();
-        assert!(!is_cached(at));
+        assert_eq!(own.entries.len(), 1);
+        assert_eq!(own.total_bytes.load(Ordering::Relaxed), 2);
+        own.clear();
+        assert_eq!(own.entries.len(), 0);
+        assert_eq!(own.total_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// B-621 の 7 回目: `clear` と並行して入れても、数（`total_bytes`）はいつも残ったエントリの大きさの和で、残りを除いても
+    /// 回らない（以前は空にした後に 0 を書いたので、空にした後のシャードへ入ったエントリの分が数から消えた）
+    #[test]
+    fn clear_keeps_the_byte_count_with_concurrent_inserts() {
+        let cache = ContentCache::new();
+        let cfg = test_cfg();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..4u8 {
+                let (cache, cfg, stop) = (&cache, &cfg, &stop);
+                s.spawn(move || {
+                    let mut i = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        // 先頭 8 バイトはルートの id（0 はどのハンドルも使わない）
+                        let mut key = vec![0u8; 8];
+                        key.extend_from_slice(format!("t{t}/f{}", i % 64).as_bytes());
+                        let len = 1 + (i % 7) as usize;
+                        cache.try_insert(
+                            key.into_boxed_slice(),
+                            CachedContent {
+                                data: Bytes::from(vec![t; len]),
+                                len: len as u64,
+                                mtime: None,
+                                mime_type: Arc::from("text/plain"),
+                                cached_at: Instant::now(),
+                                stamp: None,
+                                version: None,
+                            },
+                            cfg,
+                        );
+                        i = i.wrapping_add(1);
+                    }
+                });
+            }
+            let end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < end {
+                cache.clear();
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let sum: u64 = cache.entries.iter().map(|e| e.value().len).sum();
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), sum);
+        let keys: Vec<Box<[u8]>> = cache.entries.iter().map(|e| e.key().clone()).collect();
+        for k in &keys {
+            cache.invalidate_key(k);
+        }
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
     }
 }
