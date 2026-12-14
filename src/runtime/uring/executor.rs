@@ -22,7 +22,7 @@ use crate::runtime::ring::{
     IoUring, IoUringCqe, KernelTimespec, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_CLOSE,
     IORING_OP_CONNECT, IORING_OP_NOP, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_RECV,
     IORING_OP_RECVMSG, IORING_OP_SEND, IORING_OP_SENDMSG, IORING_OP_SPLICE, IORING_OP_TIMEOUT,
-    IORING_SETUP_COOP_TASKRUN, IORING_SETUP_R_DISABLED,
+    IORING_SETUP_COOP_TASKRUN, IORING_SETUP_R_DISABLED, IORING_SETUP_TASKRUN_FLAG,
 };
 
 // ====================
@@ -734,9 +734,11 @@ pub fn init_ring(entries: u32, flags: u32) -> std::io::Result<()> {
     //
     // F-300: リングはスレッドごとで、完了は park の `io_uring_enter` で受け取るので、完了のたびに割り込ませる
     // （IPI）必要が無い。未対応のカーネル（<5.19）と SQPOLL では EINVAL になるので付けずに作り直す。
+    // B-610: `TASKRUN_FLAG` は `COOP_TASKRUN` と同じ版で入り、同じ条件で断られるので組で付ける（park しない刈り取り
+    // `reap_ready` が、処理を待つ完了があるときだけカーネルへ入れるように）。
     let ring = match IoUring::new(
         entries,
-        flags | IORING_SETUP_R_DISABLED | IORING_SETUP_COOP_TASKRUN,
+        flags | IORING_SETUP_R_DISABLED | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
     )
     .or_else(|_| IoUring::new(entries, flags | IORING_SETUP_R_DISABLED))
     {
@@ -1130,12 +1132,47 @@ fn submit_all_queued_sqes() -> bool {
     })
 }
 
-/// 未提出の SQE があれば提出する。実行器の周回の途中から呼ぶ（失敗は次の park が受け取る）。
-fn flush_sqes() {
-    // リングが無い（実行器だけの単体テスト）ときは積まれた SQE も無い
-    let res = RING.with(|r| r.borrow().as_ref().map(|ring| ring.submit_pending()));
-    if let Some(Err(e)) = res {
-        let _ = submit_enter_error(e);
+/// park せずに、積まれた SQE を提出し、届いた完了を刈り取り、期限の過ぎたタイマーを起こす（B-610）。
+///
+/// 呼ぶのは `yield_now` の最初の poll と、`run_ready_tasks` の `SUBMIT_INTERVAL` 回ごとの 2 か所だけ（列が空になる
+/// 普段の経路は park がこれを行うので、何も足さない）。カーネルへ入るのは、積まれた SQE があるとき（提出する）か、
+/// 処理を待つ完了があるとき（`IORING_SQ_TASKRUN`。`COOP_TASKRUN` のリングでは完了の後処理はカーネルへ入るまで走らない）
+/// だけで、どちらも無ければ SQ・CQ のメモリを読むだけ。失敗は次の park が受け取る（`submit_enter_error`）。
+///
+/// 再入の安全（タスクの poll の中から呼ぶ）: 実行器はタスクの poll の間 `EXEC_STATE`・`RING`・`OP_TABLE`・タイマーの
+/// ヒープを借りていない（`run_ready_tasks` は本体を取り出してから poll する）。ここで呼ぶのは park の後と同じ
+/// `poll_completions`・`take_armed_timer_result_if_fired`・`fire_expired` で、Waker（実行器の Waker は
+/// `EXEC_STATE` の列へ積むだけ）と、`OpGuard` の後始末（`RING`・`OP_TABLE` を手放してから走る。B-224）しか呼ばない。
+/// どれも future を poll しないので、ここから再び `reap_ready` へは入らない。
+pub(crate) fn reap_ready() {
+    let has_ring = RING.with(|r| {
+        let r = r.borrow();
+        // リングが無い（実行器だけの単体テスト）ときは積まれた SQE も完了も無い
+        let Some(ring) = r.as_ref() else {
+            return false;
+        };
+        let pending = ring.sq_pending();
+        let res = if pending != 0 {
+            // 提出の enter から戻るときに、溜まった完了の後処理も走る
+            ring.enter(pending, 0, 0)
+        } else if ring.taskrun_pending() {
+            ring.run_task_work()
+        } else {
+            Ok(0)
+        };
+        if let Err(e) = res {
+            let _ = submit_enter_error(e);
+        }
+        true
+    });
+    if has_ring {
+        poll_completions();
+        // park に張ったカーネルの TIMEOUT の完了をここで受け取ったら、記録も外す（外さないと、次の park が完了済みの
+        // TIMEOUT を張ったままと見て張り直さず、期限で起きられない）
+        take_armed_timer_result_if_fired();
+    }
+    if timer::has_timers() {
+        timer::fire_expired(timer::refresh_now());
     }
 }
 
@@ -1445,11 +1482,11 @@ impl Executor {
     fn run_ready_tasks(&self) {
         let mut polled = 0u32;
         loop {
-            // 積まれた SQE を待たせすぎない（タスクが自分を起こし続けると park へ戻らない）
+            // タスクが起こされ続けて列が空にならない間も、SQE の提出・完了・タイマーを待たせすぎない（B-610）
             polled += 1;
             if polled == SUBMIT_INTERVAL {
                 polled = 0;
-                flush_sqes();
+                reap_ready();
             }
 
             // 次の (index, generation) を取り出す（borrow は最小限）。
@@ -1831,8 +1868,11 @@ impl<F: Future<Output = ()> + 'static> PoolPoll for PoolInner<F> {
 ///
 /// 長時間 Ready であり続けるループ（例: HTTP/3 メインループがパケットフラッドを
 /// 処理し続けるケース）が同一スレッドの他タスク（バックエンド I/O タスク等）を
-/// 飢餓させないために使う。`wake_by_ref` で即座に再スケジュールされるため、
-/// 他の Ready タスクを 1 巡実行した後に制御が戻る。
+/// 飢餓させないために使う。
+///
+/// B-610: 譲る前に `reap_ready` で、積まれた SQE を提出し、届いた完了と期限の過ぎたタイマーを取り込む（park は
+/// しない）。そのため戻るまでに、ほかの準備のできたタスクに加えて、譲った時点までに届いた I/O の完了と満了した
+/// タイマーで起きたタスクも 1 回ずつ走る。何も届いていなければシステムコールを打たない。
 pub async fn yield_now() {
     struct YieldNow(bool);
     impl Future for YieldNow {
@@ -1842,6 +1882,7 @@ pub async fn yield_now() {
                 Poll::Ready(())
             } else {
                 self.0 = true;
+                reap_ready();
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }

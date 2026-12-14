@@ -5780,3 +5780,238 @@ path = "{www}"
         );
     }
 }
+
+/// B-612: ユーザー空間の TLS で本文を読み続ける間（本文を読まないルートの、本文の読み捨て `drain_request_body`）も、同じ
+/// ワーカーのほかの接続の要求に答える。ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、veil の
+/// 復号より速く送り続ける相手 1 つで、ワーカーを本文の終わり（上限 `MAX_BODY_SIZE` まで）まで止め得る。
+///
+/// B-601 の試験と同じ形（`threads = 1`、平文 27 バイトのレコード、順序で見る）: 接続 A は `Respond` のルートへ本文の上限より
+/// 小さい `Content-Length`（10,000,000 バイト）で要求を送る。送り手はまず 64 KiB ずつ書き、待たされた書き込みが 3 つ終わったら
+/// （veil が A の本文を読んでいる）残りを 1 回で書く。そこで B（TLS・keep-alive）が要求を 1 つずつ 50 回送り、そのうち
+/// [`B612_DURING`] の応答が、送り手が書き終える前に届くこと。時間は表示だけ（読み取りが譲らなければ、B は送り手が書き終える
+/// まで進めない）。veil の復号が送り手に追いつく（B より先に書き終える。release のビルド）ときは、確かめる形にならないので
+/// A の 200 だけ見て終える（debug のビルドでは復号が送り手より遅い）
+#[test]
+fn b612_userspace_tls_body_read_lets_the_worker_serve_other_connections() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+    const BODY: usize = 10_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+
+    // A: ハンドシェイクを済ませ、見出しと本文の暗号文を送る前に作っておく
+    let mut cfg = tls_client_config(b"http/1.1");
+    cfg.max_fragment_size = Some(32);
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut a = rustls::StreamOwned::new(conn, sock);
+    while a.conn.is_handshaking() {
+        a.conn.complete_io(&mut a.sock).unwrap();
+    }
+    a.conn.set_buffer_limit(None);
+    let mut tls = Vec::new();
+    a.conn
+        .writer()
+        .write_all(
+            format!("POST /r/a HTTP/1.1\r\nHost: localhost\r\nContent-Length: {BODY}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let chunk = vec![b'p'; 1 << 20];
+    let mut left = BODY;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        a.conn.writer().write_all(&chunk[..n]).unwrap();
+        while a.conn.wants_write() {
+            a.conn.write_tls(&mut tls).unwrap();
+        }
+        left -= n;
+    }
+    // 送り手: 見出しと本文の暗号文を、まず 64 KiB ずつ書いて待たされた書き込みの数を数え、3 つ終わったら（veil が本文を
+    // 読んでいる）残りを 1 回の `write_all` で書く（1 回で書く間は、受信の列を空けずに埋め続ける）
+    let mut out = a.sock.try_clone().unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let bulk = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (sent2, bulk2, finished2) = (sent.clone(), bulk.clone(), finished.clone());
+    let started = Instant::now();
+    let sender = std::thread::spawn(move || {
+        let mut waited = 0;
+        let mut at = 0;
+        while waited < 3 && at < tls.len() {
+            let piece = &tls[at..tls.len().min(at + 64 * 1024)];
+            let t = Instant::now();
+            if out.write_all(piece).is_err() {
+                finished2.store(true, Ordering::Relaxed);
+                return None;
+            }
+            if t.elapsed() >= Duration::from_millis(2) {
+                waited += 1;
+            }
+            at += piece.len();
+        }
+        sent2.store(at, Ordering::Relaxed);
+        bulk2.store(true, Ordering::Relaxed);
+        let wrote_all = out.write_all(&tls[at..]).is_ok();
+        finished2.store(true, Ordering::Relaxed);
+        Some((wrote_all, tls.len()))
+    });
+    let running = wait_until(Duration::from_secs(30), || {
+        bulk.load(Ordering::Relaxed) || finished.load(Ordering::Relaxed)
+    });
+    let sent_before_b = sent.load(Ordering::Relaxed);
+    assert!(
+        running,
+        "the sender of A made no progress (sent {sent_before_b} bytes)\n{}",
+        veil.log()
+    );
+    if finished.load(Ordering::Relaxed) {
+        // 送り手が B より先に書き終えた: veil が A の本文を送られる速さで読んだ（最適化したビルド・速い機械）。ワーカーが復号で
+        // 埋まる形にならないので、B で確かめることが無い（譲らない読み取りは、復号が送り手より遅いとき〈debug のビルド〉に
+        // 見える）。A が最後まで送れて 200 を受けたことだけ確かめ、時間を表示する
+        let sender_result = sender.join().unwrap();
+        let sent_for = started.elapsed();
+        let head = b612_read_answer(&mut a);
+        eprintln!(
+            "B612: skipped (veil read A's body as fast as it was sent: {sent_before_b} bytes in pieces); \
+             sender {sender_result:?} after {sent_for:?}; A's answer after {:?}: {head:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(sender_result, Some((true, _))),
+            "{sender_result:?}\n{}",
+            veil.log()
+        );
+        assert!(
+            head.as_deref().is_ok_and(|h| h.starts_with("HTTP/1.1 200")),
+            "{head:?}\n{}",
+            veil.log()
+        );
+        return;
+    }
+    // B: 同じワーカー（threads = 1）へ別の接続で、要求を 1 つずつ B612_ROUNDS 回送る
+    const B612_ROUNDS: usize = 50;
+    let t0 = Instant::now();
+    let mut answered = 0;
+    let mut answered_during = 0;
+    let mut first_answer = None;
+    let mut b_failure = None;
+    {
+        let conn = rustls::ClientConnection::new(
+            Arc::new(tls_client_config(b"http/1.1")),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut b = rustls::StreamOwned::new(conn, sock);
+        while answered < B612_ROUNDS {
+            if let Err(e) = b.write_all(b"GET /r/b HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+                b_failure = Some(format!("write: {e}"));
+                break;
+            }
+            match b612_read_answer(&mut b) {
+                Ok(head) if head.starts_with("HTTP/1.1 200") => {}
+                Ok(head) => {
+                    b_failure = Some(format!("answer: {head}"));
+                    break;
+                }
+                Err(e) => {
+                    b_failure = Some(format!("read: {e}"));
+                    break;
+                }
+            }
+            answered += 1;
+            first_answer.get_or_insert_with(|| t0.elapsed());
+            if !finished.load(Ordering::Relaxed) {
+                answered_during = answered;
+            }
+        }
+    }
+    let busy = t0.elapsed();
+    let sender_result = sender.join().unwrap();
+    let sent_for = started.elapsed();
+    // A の応答（本文を読み終えてから返る 200）
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        match a.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let a_answered = started.elapsed();
+    eprintln!(
+        "B612: B answered {answered} requests ({answered_during} while A was sending; first after {first_answer:?}) in {busy:?}; \
+         A: {sent_before_b} bytes in pieces, then the rest; sender {sender_result:?} after {sent_for:?}; A's answer after {a_answered:?}: {:?}",
+        String::from_utf8_lossy(&got[..got.len().min(16)])
+    );
+    assert!(
+        b_failure.is_none(),
+        "B failed after {answered} answers: {b_failure:?}\n{}",
+        veil.log()
+    );
+    assert_eq!(answered, B612_ROUNDS, "{}", veil.log());
+    assert!(got.starts_with(b"HTTP/1.1 200"), "{got:?}\n{}", veil.log());
+    assert!(
+        answered_during >= B612_DURING,
+        "only {answered_during} of B's {B612_ROUNDS} requests were answered while A was sending its body (B took {busy:?})\n{}",
+        veil.log()
+    );
+}
+
+/// B-612 の試験で、送り手が書き終える前（A の本文を読んでいる最中）に B が受けなければならない応答の数
+const B612_DURING: usize = 10;
+
+/// B-612 の試験の B の応答を 1 つ読む（見出しの終わりまでと、`Content-Length` の分の本文）。見出しを返す
+fn b612_read_answer(s: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 512];
+    let head_end = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while got.len() < head_end + len {
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&tmp[..n]);
+    }
+    Ok(head)
+}

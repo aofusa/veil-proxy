@@ -38,7 +38,7 @@
 - io_uring の TCP・splice の Future は SQE を積むだけで、提出は実行器の park の `submit_and_wait` がまとめて行う（`submit_sqes()` を Future で呼ばない。
   操作ごとの提出は HTTP/1.1 で −40%）。カーネルは提出のときに fd を解決するので、未提出の SQE は生きている Future のものだけにする。実行中の
   Future の drop は必ず `detach_op` を通す（`submit_cancel` が SQ を流すので fd が閉じられる前にカーネルへ渡る。流せなかった SQE は fd を -1 へ書き換える。B-337）。Future を stream より長く生かさない。
-  周回の途中の提出（`SUBMIT_INTERVAL`）は保険で、小さくすると遅くなる。UDP は束にして即時に提出する。リングは `COOP_TASKRUN` で作る（古いカーネルは付けずに作り直す。F-300）。
+  周回の途中の提出と刈り取り（`SUBMIT_INTERVAL` 回の poll ごとの `reap_ready`。B-610）は保険で、小さくすると遅くなる。UDP は束にして即時に提出する。リングは `COOP_TASKRUN` と `TASKRUN_FLAG` の組で作る（古いカーネルと SQPOLL は付けずに作り直す。片方だけは付けない。F-300・B-610）。
   複数のタスクが同じ eventfd を POLL_ADD で待つ経路（`offload`）は、周回の最初の待機者だけが SQ を流してから読み捨てる（まだ SQ にいる POLL_ADD のシグナルを捨てると次の完了まで眠る。待機者ごとに流すと 1 要求に syscall が 1 本増える。B-354）。
 - io_uring で I/O ごとにカーネルタイマーを張らない。`runtime::uring::timer` はユーザ空間の最小ヒープで、
   カーネルの `IORING_OP_TIMEOUT` は park 直前に 1 本だけ（B-72）。キャンセル済みエントリは生存数に対して
@@ -48,12 +48,23 @@
 - 同期に終わり得る操作（ユーザー空間の TLS の `read` は受信の列にデータがあれば待たずに返す）を繰り返すループは、速い送り手
   1 つでワーカーを止める（B-601）。できるなら実行器を通る読み取り（ランタイムの `TcpStream` の `read`: io_uring は読み取りごとに
   完了を待ち、reactor は `COOP_BUDGET` で譲り `EVENT_INTERVAL` ごとにイベントを取り込む）で書く（閉じる前の読み捨ては、
-  ユーザー空間の TLS の接続も生のソケットで読む。B-626 の見直し 4）。それでも譲るときは、`yield_now` でなく期限 0 の
-  `runtime::time::sleep` を待つ。io_uring の `run_ready_tasks` は準備のできたタスクの列が空になるまで回り、`yield_now` は自分を
-  列へ戻すだけなので park（完了の刈り取り・タイマーの満了）へ進まない。期限 0 の `sleep` はタイマーに載って park を通る
-  （reactor は待ち時間 0 で poller を見る）が、io_uring では足すたびに期限 0 の `IORING_OP_TIMEOUT` が 1 つ増え、先に張った長い
-  TIMEOUT は取り消されずにカーネルに残る（B-601。読み取りが完了を待った周回では足さない。以前はそのために park の回数
-  〈`runtime::park_round`〉を比べていたが、読み捨てを生のソケットの読み取りにして外した）。
+  ユーザー空間の TLS の接続も生のソケットで読む。B-626 の見直し 4）。それでも譲るときは `yield_now` を待つ（B-610）。
+  `yield_now` は譲る前に、待たずに I/O とタイマーを取り込む: io_uring は `reap_ready`（積まれた SQE を提出し、届いた完了を
+  刈り取り、期限の過ぎたタイマーを起こす。カーネルへ入るのは積まれた SQE があるときと、処理を待つ完了があるとき
+  〈`IORING_SQ_TASKRUN`〉だけで、どちらも無ければメモリを読むだけ）、reactor は待ち時間 0 で poller とタイマーを見る（譲るたびに
+  `epoll_wait`・`kevent`・`WSAPoll` を 1 回）。どちらも、`yield_now` が戻るまでに、譲った時点までに届いた I/O と満了したタイマーで
+  起きたタスクが 1 回ずつ走る。どちらも park は通らない（park の後に 1 回だけ行う仕事〈`offload` の通知の読み捨て。B-354〉は、
+  譲り続ける間は次の park まで待つ）。期限 0 の `sleep` は譲るために使わない（io_uring ではタイマーのヒープに載り、足すたびに
+  park の前にカーネルの `IORING_OP_TIMEOUT` が 1 つ増え、先に張った長い TIMEOUT は取り消されずにカーネルに残る。B-601）。
+  park を通ること自体が要るときだけ使う（B-601 の閉じる前の読み捨ては、以前は期限 0 の `sleep` と park の回数の比べで
+  譲っていたが、生のソケットの読み取りにして外した）。
+- 例外は reactor の HTTP/3 のメインループの周回の末尾（F-44）だけで、イベントを見ずに列へ積み直すだけの
+  `yield_to_ready_tasks_without_reaping` を使う（reactor の版だけにある。B-610）。あのループは周回ごとに譲り、仕事が無くなれば
+  すぐ待ちで park するので、譲るたびに poller を見ると要求あたり `epoll_wait` が 2〜3 回増えて HTTP/3 が遅くなった。代わりに
+  期限 0 の周回は `sleep` で park を通す（B-610 の前と同じ）。io_uring のループは `yield_now` を使い、期限 0 の周回は待たずに進む
+  （`reap_ready` は何も無ければシステムコールを打たないので、要求あたりの `io_uring_enter` が減った）。新しい呼び出し元には使わない。
+- `yield_now` の中から `timer::fire_expired` を直に呼ばない（reactor）。呼び出し元が増えると `park` に埋め込まれていた
+  `fire_expired` が別の関数へ出され、park ごとに命令が増える（約 18。B-610 の dist の計測）。タイマーは `park` で起こす。
 
 ### ほかの文書にある、この領域の規則
 

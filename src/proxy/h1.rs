@@ -2122,7 +2122,9 @@ pub(super) async fn drain_request_body(
             ChunkedFeedResult::Invalid => return BodyDrain::Failed,
             ChunkedFeedResult::Continue => {}
         }
+        let mut reads = 0u32;
         loop {
+            drain_yield(&mut reads).await;
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
@@ -2149,7 +2151,9 @@ pub(super) async fn drain_request_body(
         }
     } else {
         let mut remaining = content_length.saturating_sub(initial_body.len());
+        let mut reads = 0u32;
         while remaining > 0 {
+            drain_yield(&mut reads).await;
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
@@ -2168,6 +2172,24 @@ pub(super) async fn drain_request_body(
             }
         }
         BodyDrain::Done
+    }
+}
+
+/// [`drain_request_body`] が実行器へ譲るまでに続けて読む回数（B-612）
+const DRAIN_YIELD_READS: u32 = 16;
+
+/// 本文の読み捨ての読み取りを [`DRAIN_YIELD_READS`] 回ごとに 1 回譲る（B-612）。
+///
+/// ユーザー空間の TLS の読み取りは受信の列にデータがある間は待たずに返すので、veil の復号より速く送り続ける相手の
+/// 本文（上限 `MAX_BODY_SIZE`）を読み捨てる間、譲らなければ同じワーカーのほかの接続が止まる。`yield_now` は届いた
+/// I/O とタイマーを取り込んでから譲る（B-610）。読み捨てる本文のある要求だけの費用で、待った読み取りの後でも数える
+/// （どれが待ったかを見ない。16 回に 1 回の譲りは読み捨ての費用に比べて小さい）
+#[inline]
+async fn drain_yield(reads: &mut u32) {
+    *reads += 1;
+    if *reads == DRAIN_YIELD_READS {
+        *reads = 0;
+        crate::runtime::yield_now().await;
     }
 }
 
