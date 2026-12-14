@@ -65,6 +65,10 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と自己完結型 E2E）、
   `gh workflow run bindings.yml --ref <枝>`。手動の実行は、その枝にある workflow のファイルで走る（手動のトリガーは既定の枝の
   ファイルにも要る）。共有の計測機の列に検証を並べずに済む。
+- GitHub のワークフローの段階で apt のパッケージを入れるときは、`tools/release/apt-install.sh [-q] <package>...` を使う
+  （update を 3 回まで試し、update だけが失敗したら警告を出して install へ進む）。素の `apt-get update && apt-get install` は
+  書かない。ランナーの第三者の apt ソース（packages.microsoft.com）が数分間 403 を返すと update が失敗し、必要なパッケージが
+  Ubuntu のアーカイブだけから来ても段階が落ちるため（B-689）。
 
 - `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
 - feature に依る単体テスト（その feature が無いと期待と合わない・組めない試験）には、その `#[cfg(feature = "…")]` を付ける。

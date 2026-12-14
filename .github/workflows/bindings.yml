@@ -66,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: install build deps (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm clang protobuf-compiler
+        run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
       # 試験の証明書（openssl req -addext）は LibreSSL（/usr/bin/openssl）だと rustls が受け付けない v1 の証明書になる
       - name: install build deps (macOS)
         if: runner.os == 'macOS'

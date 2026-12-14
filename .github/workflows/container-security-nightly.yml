@@ -273,7 +273,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install build deps
-        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm protobuf-compiler
+        run: tools/release/apt-install.sh cmake nasm protobuf-compiler
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run E2E suite
@@ -308,7 +308,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install build deps
-        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm protobuf-compiler
+        run: tools/release/apt-install.sh cmake nasm protobuf-compiler
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the standalone E2E
@@ -347,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install build deps
-        run: sudo apt-get update -y && sudo apt-get install -y cmake nasm protobuf-compiler jq
+        run: tools/release/apt-install.sh cmake nasm protobuf-compiler jq
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the standalone E2E
