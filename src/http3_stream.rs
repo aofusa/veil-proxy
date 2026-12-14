@@ -167,11 +167,22 @@ impl BackendIo {
         }
     }
 
-    /// B-104: プールへ返してよい状態か（TLS は復号済みで未消費の平文が残っていないこと）。
+    /// B-661: プールのアイドルの接続に未読のバイトが届いていたとき、まだ次の要求に使えるか（`MSG_PEEK` が未読の
+    /// データを見つけたときだけ呼ぶ）。平文は偽（前の応答の残り）。TLS は [`TlsBackend::pooled_unread_reusable`]
+    fn pooled_unread_reusable(&self) -> bool {
+        match self {
+            BackendIo::Plain(_) => false,
+            BackendIo::Tls(t) => t.pooled_unread_reusable(),
+        }
+    }
+
+    /// B-104: プールへ返してよい状態か（TLS は復号済みで未消費の平文が残っていないこと）。B-661: TLS は close_notify を
+    /// 受けていないことも見る（上流が応答の最後のレコードのすぐ後ろに送り、TCP は開けたままの接続。ソケットに未読のバイトが
+    /// 残らないのでプールの確認は素通りし、次の要求が書いた先で EOF を読んで 502 になった）
     fn is_clean(&self) -> bool {
         match self {
             BackendIo::Plain(_) => true,
-            BackendIo::Tls(t) => t.drained.borrow().is_empty(),
+            BackendIo::Tls(t) => !t.close_notify.get() && t.drained.borrow().is_empty(),
         }
     }
 
@@ -252,6 +263,20 @@ impl TlsBackend {
             read_scratch: RefCell::new(vec![0u8; TLS_SCRATCH]),
             write_scratch: RefCell::new(Vec::with_capacity(TLS_SCRATCH)),
             close_notify: Cell::new(false),
+        }
+    }
+
+    /// B-661: プールのアイドルの接続に届いていた未読のバイトが、握手のレコード（NewSessionTicket 等）だけか。ユーザー空間の
+    /// rustls は届いたレコードを読んで調べる（[`crate::pool::tls_unread_only_handshake`]）。kTLS へ移った接続（セッション
+    /// が無い）は偽: カーネルは平文だけを返し、制御のレコードは `MSG_PEEK` が `EIO`（閉じた接続）で返すので、見えている
+    /// 未読のバイトは上流が書いた古い応答
+    fn pooled_unread_reusable(&self) -> bool {
+        match &self.session {
+            Some(cell) => crate::pool::tls_unread_only_handshake(
+                self.inner.as_raw_fd(),
+                &mut cell.borrow_mut(),
+            ),
+            None => false,
         }
     }
 
@@ -828,14 +853,13 @@ fn h3_pool_get(key: &str) -> Option<BackendIo> {
         let mut pool = p.borrow_mut();
         let queue = pool.get_mut(key)?;
         while let Some(entry) = queue.pop_front() {
-            // 平文は未読データ（前応答の残骸）があれば捨てる。TLS は NewSessionTicket 等の
-            // TLS レコードが残り得るので未読データを理由に捨てない（HTTPS_POOL と同じ規則）。
-            let reject_unread = matches!(entry.io, BackendIo::Plain(_));
+            // 平文は未読データ（前応答の残骸）があれば捨てる。TLS は届いたレコードを調べ、NewSessionTicket だけなら
+            // 使い続ける（close_notify・上流が書いた応答なら捨てる。HTTPS_POOL と同じ規則。B-661）。
             if crate::pool::pooled_conn_reusable(
                 entry.returned_at,
                 entry.idle_timeout_secs,
                 entry.io.raw_fd(),
-                reject_unread,
+                || entry.io.pooled_unread_reusable(),
             ) {
                 crate::metrics::record_connection_pool_hit(key);
                 return Some(entry.io);
@@ -875,12 +899,12 @@ fn h3_pool_put(key: &str, io: BackendIo, max_idle: usize, idle_timeout_secs: u64
 
 /// 使わずに持っていた接続（本文の最初の断片を待つ間に要求が切れた。B-616）をプールへ返す。待つ間（最大で本文の受信の
 /// 期限）に上流が閉じた・何かを送ってきた接続は返さない（[`crate::pool::idle_conn_alive`]。判定は `h3_pool_get` と同じで、
-/// TLS は未読のデータを理由に捨てない）。プールは返した時刻から 1ms 未満の接続を確かめずに渡すので、確かめずに返すと、
-/// 上流が待つ間に閉じた接続を次の要求がそのまま使い、要求を書いた先で EOF を読んで 502 になり得た（本文のある要求は
-/// F-177 の再送もしない）。切れた要求の経路だけの `recv(MSG_PEEK)` 1 回
+/// TLS は届いたレコードを調べ、NewSessionTicket だけなら返す。close_notify・上流が書いた応答なら捨てる。B-661）。
+/// プールは返した時刻から 1ms 未満の接続を確かめずに渡すので、確かめずに返すと、上流が待つ間に閉じた接続を次の要求が
+/// そのまま使い、要求を書いた先で EOF を読んで 502 になり得た（本文のある要求は F-177 の再送もしない）。切れた要求の
+/// 経路だけの `recv(MSG_PEEK)` 1 回（TLS で未読のデータがあればその読み取り）
 fn h3_pool_put_unused(key: &str, io: BackendIo, max_idle: usize, idle_timeout_secs: u64) {
-    let reject_unread = matches!(io, BackendIo::Plain(_));
-    if crate::pool::idle_conn_alive(io.raw_fd(), reject_unread) {
+    if crate::pool::idle_conn_alive(io.raw_fd(), || io.pooled_unread_reusable()) {
         h3_pool_put(key, io, max_idle, idle_timeout_secs);
     }
 }
@@ -3220,5 +3244,142 @@ mod tests {
             assert_eq!(got.is_some(), pooled, "{name}");
         }
         assert!(h3_pool_get(key).is_none());
+    }
+
+    /// B-661: 接続を 1 本、アイドル 5ms（生存確認の閾値の 1ms を過ぎた）でプールに置いてから取り出す
+    #[cfg(unix)]
+    fn b661_get_after_idle(key: &str, io: BackendIo) -> Option<BackendIo> {
+        H3_BACKEND_POOL.with(|p| {
+            p.borrow_mut()
+                .entry(key.to_string())
+                .or_default()
+                .push_back(H3PooledBackend {
+                    io,
+                    returned_at: std::time::Instant::now() - Duration::from_millis(5),
+                    idle_timeout_secs: 60,
+                })
+        });
+        h3_pool_get(key)
+    }
+
+    /// B-661: プールから取り出した・プールへ返した接続を、`h3_pool_get`（アイドル 5ms の後）か `h3_pool_put_unused` の後の
+    /// `h3_pool_get` で得る
+    #[cfg(unix)]
+    fn b661_through_pool(path: &str, key: &str, io: BackendIo) -> Option<BackendIo> {
+        if path == "get" {
+            b661_get_after_idle(key, io)
+        } else {
+            h3_pool_put_unused(key, io, 8, 60);
+            h3_pool_get(key)
+        }
+    }
+
+    /// B-661: 使い続けた接続で要求を 1 つ往復させる
+    #[cfg(unix)]
+    fn b661_round_trip(
+        io: BackendIo,
+        upstream: crate::pool::idle_tls_test_util::Upstream,
+        ctx: &str,
+    ) {
+        use crate::pool::idle_tls_test_util as util;
+        if !runtime_available() {
+            eprintln!(
+                "skip the round trip: async runtime unavailable (io_uring denied in this sandbox)"
+            );
+            return;
+        }
+        let server = upstream.answer_one();
+        let got = crate::runtime::block_on(async move {
+            crate::runtime::time::timeout(Duration::from_secs(10), async move {
+                io.write_all(Bytes::from_static(util::REQUEST))
+                    .await
+                    .expect("write the request");
+                let mut got = Vec::new();
+                let mut buf: Vec<u8> = Vec::with_capacity(4096);
+                while !got.ends_with(b"\r\n\r\nok") {
+                    let (r, b) = io.read_into(buf).await;
+                    buf = b;
+                    let n = r.expect("read the response");
+                    assert!(n > 0, "EOF after {:?}", String::from_utf8_lossy(&got));
+                    got.extend_from_slice(&buf[..n]);
+                }
+                got
+            })
+            .await
+            .expect("the response did not arrive")
+        });
+        assert_eq!(got, util::RESPONSE, "{ctx}");
+        assert_eq!(server.join().unwrap(), util::REQUEST, "{ctx}");
+    }
+
+    /// B-661: HTTP/3 の上流のプールは、アイドルの TLS の接続に届いていたレコードを調べ、握手のレコード（NewSessionTicket・
+    /// KeyUpdate）だけがレコードの境目まで届いていれば使い続け、close_notify・頼まれていない応答（408）・途中までのレコード・
+    /// 上限を超えて届く接続は取り出さない・返さない（`h3_pool_get`・`h3_pool_put_unused`）。以前は未読のデータのある TLS の
+    /// 接続を全部使い続け、close_notify の後の接続で 502、408 を書いた接続で応答の取り違えになった。使い続けた接続は次の
+    /// 要求に使える
+    #[cfg(unix)]
+    #[test]
+    fn b661_h3_pool_inspects_unread_tls_records() {
+        use crate::pool::idle_tls_test_util as util;
+        let key = "b661-h3";
+        // 判定の違う場合を全部集めてから落とす（どの場合が違うかを 1 回で見る）
+        let mut wrong = Vec::new();
+        for sent in util::ALL {
+            for path in ["get", "put_unused"] {
+                let ctx = format!("{sent:?} via {path}");
+                let p = util::prepare(sent);
+                let io = BackendIo::Tls(Box::new(TlsBackend::new(
+                    p.ours,
+                    Some(p.client),
+                    Vec::new(),
+                )));
+                let got = b661_through_pool(path, key, io);
+                assert!(h3_pool_get(key).is_none(), "{ctx}");
+                if got.is_some() != sent.reusable() {
+                    wrong.push(format!("{ctx}: taken={}", got.is_some()));
+                    continue;
+                }
+                if let Some(io) = got {
+                    b661_round_trip(io, p.upstream.expect("upstream kept open"), &ctx);
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the HTTP/3 upstream pool decided wrongly: {wrong:?}"
+        );
+    }
+
+    /// B-661: kTLS へ移った上流の接続（rustls のセッションが無い）に見えている未読のバイトは、上流が書いた古い応答
+    /// （カーネルは平文だけを返し、制御のレコードは `MSG_PEEK` が `EIO` で返す）: 取り出さない・返さない。アイドルの
+    /// 接続は取り出す・返す
+    #[cfg(unix)]
+    #[test]
+    fn b661_h3_pool_drops_ktls_connection_with_unread_bytes() {
+        use crate::pool::idle_tls_test_util as util;
+        use std::io::Write as _;
+        let key = "b661-h3-ktls";
+        let mut wrong = Vec::new();
+        for write in [false, true] {
+            for path in ["get", "put_unused"] {
+                let (ours, mut peer) = util::plain_pair();
+                if write {
+                    peer.write_all(util::UNSOLICITED).unwrap();
+                }
+                let io = BackendIo::Tls(Box::new(TlsBackend::new(ours, None, Vec::new())));
+                let got = b661_through_pool(path, key, io);
+                assert!(h3_pool_get(key).is_none());
+                if got.is_some() == write {
+                    wrong.push(format!(
+                        "unread bytes {write} via {path}: taken={}",
+                        got.is_some()
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the HTTP/3 upstream pool decided wrongly: {wrong:?}"
+        );
     }
 }

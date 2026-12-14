@@ -880,6 +880,134 @@ use_h2c = true
     );
 }
 
+/// B-661: プールにある TLS の上流の接続へ、アイドルの間に上流が close_notify を送って閉じた・頼まれていない応答（408）を
+/// 書いたら、次の要求はその接続を使わず、新しい接続で送る。以前は未読のデータのある TLS の接続を NewSessionTicket と
+/// 見分けずに使い続け、本文のある POST（再送しない）が 502 になり（close_notify）、上流が前に書いた 408 をそのまま
+/// 返した。上流が応答のすぐ後ろに close_notify を送った（TCP は開けたまま）接続は、veil が応答と一緒に読んでソケットに
+/// 何も残らないので、プールへ返さない（返すと次の要求が書いた先で EOF を読んで 502 になった）。HTTP/1.1・h2c・HTTP/2
+/// （TLS）のクライアントは `HTTPS_POOL`、HTTP/3 のクライアントは HTTP/3 の上流のプールを使う
+#[test]
+fn b661_pooled_tls_upstream_closed_or_written_while_idle_is_not_reused() {
+    struct Case {
+        ctx: String,
+        prefix: String,
+        proto: Proto,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<UpstreamSeen>>>,
+        fired: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let ok = |_: &str| (200, String::new(), b"ok".to_vec());
+    // 応答の後、上流が次の要求を待つ間（過ぎたら close_notify・408）
+    let idle = Duration::from_millis(500);
+    let mut routes = String::new();
+    let mut cases = Vec::new();
+    for action in [
+        TlsIdleAction::CloseNotify,
+        TlsIdleAction::Unsolicited408,
+        TlsIdleAction::CloseNotifyWithResponse,
+    ] {
+        for proto in all_protos() {
+            let (up, seen, ca, fired) =
+                spawn_recording_tls_upstream_idle(dir.path(), idle, action, ok);
+            let prefix = format!("/b661-{}", cases.len());
+            routes.push_str(&format!(
+                r#"
+[[route]]
+[route.conditions]
+path = "{prefix}/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{up}{prefix}/"
+tls_ca = "{ca}"
+"#,
+                ca = tp(&ca),
+            ));
+            cases.push(Case {
+                ctx: format!("{action:?} via {proto:?}"),
+                prefix,
+                proto,
+                seen,
+                fired,
+            });
+        }
+    }
+    let config = format!(
+        "{listeners}{routes}",
+        listeners = listeners_toml(ports, &cert, &key)
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    // 1. 上流の接続を 1 本つないでプールへ戻す
+    for c in &cases {
+        let r = fetch(
+            c.proto,
+            ports,
+            "GET",
+            &format!("{}/get", c.prefix),
+            &[],
+            b"",
+        );
+        assert_eq!(
+            (r.status, r.body.as_slice()),
+            (200, &b"ok"[..]),
+            "{}",
+            c.ctx
+        );
+    }
+    // 2. 上流がアイドルの接続に close_notify・408 を送るまで待つ（プールへ戻っていなければ veil が閉じて、送らない。
+    //    応答と一緒に close_notify を送る上流は、1 で送り終えている）
+    let all_fired = wait_until(Duration::from_secs(30), || {
+        cases
+            .iter()
+            .all(|c| c.fired.load(std::sync::atomic::Ordering::SeqCst) >= 1)
+    });
+    let fired: Vec<_> = cases
+        .iter()
+        .map(|c| {
+            (
+                c.ctx.as_str(),
+                c.fired.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        })
+        .collect();
+    assert!(
+        all_fired,
+        "an upstream connection was not left idle in the pool: {fired:?}\n{}",
+        veil.log()
+    );
+    // 3. 本文のある POST（veil は再送しない）が、新しい上流の接続で 200 になる
+    for c in &cases {
+        let path = format!("{}/post", c.prefix);
+        let r = fetch(c.proto, ports, "POST", &path, &[], b"b661-body");
+        assert_eq!(
+            (r.status, String::from_utf8_lossy(&r.body).into_owned()),
+            (200, "ok".to_string()),
+            "{}\n{}",
+            c.ctx,
+            veil.log()
+        );
+        let seen = c.seen.lock().unwrap();
+        let get = seen
+            .iter()
+            .find(|s| s.head.starts_with("GET "))
+            .unwrap_or_else(|| panic!("{}: no GET upstream", c.ctx));
+        let post = seen
+            .iter()
+            .find(|s| s.head.starts_with("POST "))
+            .unwrap_or_else(|| panic!("{}: no POST upstream", c.ctx));
+        assert!(
+            post.complete && post.body == b"b661-body" && post.conn != get.conn,
+            "{}: POST complete={} body={:?} on conn {} (GET on conn {})",
+            c.ctx,
+            post.complete,
+            String::from_utf8_lossy(&post.body),
+            post.conn,
+            get.conn
+        );
+    }
+}
+
 /// HTTP/3 の POST のストリームの先頭（h3 の層を通さずに書く）: HEADERS フレーム（QPACK は静的表だけ）と、10 バイトを
 /// 告げる DATA フレームの見出しに続く `k` バイト（k < 10。フレームの途中）
 #[cfg(feature = "http3")]

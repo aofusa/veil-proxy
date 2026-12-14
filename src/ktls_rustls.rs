@@ -486,6 +486,52 @@ impl KtlsClientStream {
         self.negotiated_h2
     }
 
+    /// B-661: プールのアイドルの接続に未読のバイトが届いていたとき、まだ次の要求に使えるか。ユーザー空間の rustls は
+    /// 届いたレコードを読んで調べる（[`crate::pool::tls_unread_only_handshake`]。握手のレコードだけがレコードの境目まで
+    /// 届いていれば使える）。
+    /// kTLS で受信している接続（rustls のセッションが無い）は偽: カーネルは平文だけを返し、制御のレコード
+    /// （NewSessionTicket・close_notify）は `MSG_PEEK` が `EIO`（閉じた接続）で返すので、見えている未読のバイトは
+    /// 上流が書いた古い応答。`MSG_PEEK` が未読のデータを見つけたときだけ呼ぶ
+    pub(crate) fn pooled_unread_reusable(&mut self) -> bool {
+        match (self.mode, self.conn.as_mut()) {
+            (TlsMode::Rustls, Some(conn)) => {
+                crate::pool::tls_unread_only_handshake(self.inner.as_raw_fd(), conn)
+            }
+            _ => false,
+        }
+    }
+
+    /// 試験用: ハンドシェイクの済んだ rustls のセッションと接続（非ブロッキングのソケット）から、ユーザー空間の TLS で
+    /// 読み書きするストリームを作る
+    #[cfg(test)]
+    pub(crate) fn for_test(inner: TcpStream, conn: ClientConnection) -> Self {
+        let negotiated_h2 = conn.alpn_protocol() == Some(b"h2");
+        KtlsClientStream {
+            inner,
+            conn: Some(conn),
+            mode: TlsMode::Rustls,
+            drained_buffer: Vec::new(),
+            negotiated_h2,
+            close_notify: false,
+            sent_close_notify: false,
+        }
+    }
+
+    /// 試験用: kTLS で受信している（rustls のセッションの無い）ストリームを作る。読み取りはソケットの平文をそのまま
+    /// 返す（カーネルの復号の代わり）
+    #[cfg(test)]
+    pub(crate) fn ktls_for_test(inner: TcpStream) -> Self {
+        KtlsClientStream {
+            inner,
+            conn: None,
+            mode: TlsMode::KtlsFull,
+            drained_buffer: Vec::new(),
+            negotiated_h2: false,
+            close_notify: false,
+            sent_close_notify: false,
+        }
+    }
+
     /// 基盤となる TCP ストリームへの参照を取得
     pub fn get_ref(&self) -> &TcpStream {
         &self.inner
