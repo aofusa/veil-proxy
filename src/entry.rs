@@ -323,12 +323,15 @@ pub fn run_server(opts: ServerOptions) -> bool {
                         Some(p.to_path_buf())
                     } else if crate::cache::root::file_root_dir_is_filesystem_root(p) {
                         // B-621 の 3 回目（R3-B）: ファイルシステムの根 `/` は登録しない（capability mode の中で根の fd を
-                        // 持ち、どの絶対パスも「登録したルートの下」になる）。capsicum のあるときの読み込みはこの形を設定の
-                        // 誤りにするので、ここは守りの二重化
-                        warn!(
-                            "static files: the single-file route {:?} is directly in the filesystem root; its directory is not registered for capability mode",
-                            p
-                        );
+                        // 持ち、どの絶対パスも「登録したルートの下」になる）。capability mode のあるときの読み込みはこの形を
+                        // 設定の誤りにするので、ここは守りの二重化。警告は capability mode を使うときだけ（使わなければ
+                        // 登録はリロードの土台にならない。B-621 の 4 回目）
+                        if loaded_config.global_security.capsicum_capability_mode {
+                            warn!(
+                                "static files: the single-file route {:?} is directly in the filesystem root; its directory is not registered for capability mode",
+                                p
+                            );
+                        }
                         None
                     } else {
                         crate::cache::root::file_root_parts(p)

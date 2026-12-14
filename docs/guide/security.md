@@ -315,8 +315,10 @@ What a static route lets the veil process read (read-only) under these sandboxes
   holds a file served this way. A link that leaves the directory is never followed
   ([Routing](routing.md#symbolic-links-in-path)). A file directly in the filesystem root (`path = "/robots.txt"`,
   also through `/./` or a link to `/`, or a bare name while the working directory is `/`) is a configuration error
-  under these sandboxes, because the directory that holds it is the whole filesystem: move the file into a directory,
-  or use `mode = "memory"`. veil never lets these sandboxes read `/` for a single-file route.
+  under these sandboxes (on FreeBSD, whenever `capsicum_capability_mode = true`; `enable_capsicum` alone does not
+  limit what veil reads, so it does not reject this), because the directory that holds it is the whole filesystem:
+  move the file into a directory, or use `mode = "memory"`. veil never lets these sandboxes read `/` for a
+  single-file route.
 - `mode = "memory"`: only the file (it is read when the configuration is loaded).
 
 **Changed in 0.12.0:** on OpenBSD (and with Seatbelt on macOS) earlier versions allowed only the file of a

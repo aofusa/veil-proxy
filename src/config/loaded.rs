@@ -1661,6 +1661,27 @@ pub(super) fn build_backend_loaded(
     Ok(backend)
 }
 
+/// FreeBSD の capability mode の中の読み込み（リロード）で、File のルートの `path` が起動時に登録したディレクトリの外へ出る
+/// リンクだったときの誤り（B-621 の 4 回目）。先の種類（ファイルかディレクトリか）は確かめられない（外を開けない）。
+/// `mode = "memory"` でなければ 1 つのファイルのルートの検査（[`check_file_route_stays_in_its_directory`]）の誤りを返す:
+/// 名前がファイルのあるディレクトリの外へ出るリンクなら、起動のときと同じメッセージになる。それ以外（そのディレクトリの
+/// 中にとどまるが、登録したディレクトリの外になるもの・`mode = "memory"`）は capability mode の誤り
+#[cfg(target_os = "freebsd")]
+fn capability_mode_leaves_error(path: &str, mode: &str) -> io::Error {
+    if mode != "memory" {
+        if let Err(e) = check_file_route_stays_in_its_directory(path) {
+            return e;
+        }
+    }
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "File route path '{}' leads outside the static directories opened at startup: in capability mode a reload opens files and directories only beneath them and follows only links that stay inside them. Restart veil to serve it",
+            path
+        ),
+    )
+}
+
 /// 1 つのファイルの File のルート（`mode = "sendfile"`）の `path` が、ファイルのあるディレクトリの外へ出るリンクでないか
 /// 確かめる（B-621 の 2 回目。設定の読み込み・`veil -t`）。
 ///
@@ -2074,14 +2095,19 @@ pub(super) fn build_backend(
             // F-123: FreeBSD capability mode 下では絶対パス `fs::metadata` が禁止される
             // ため、登録済みルート dirfd 相対の `fstatat` で is_dir を判定する
             // （File ルート自身は登録ルートなので rel="." で解決される）。
+            //
+            // B-621 の 4 回目: `stat_static` がルートの外として断るのは capability mode の中だけ（外では `None` で絶対パスに
+            // 任せる）。先の種類は確かめられないので、1 つのファイルのルートの形なら起動と同じ検査の誤り（同じメッセージ）を
+            // 返す（`capability_mode_leaves_error`）
             #[cfg(target_os = "freebsd")]
             let is_dir = is_dir_memoized(path, || {
-                if let Some(res) =
-                    crate::security::capsicum::stat_static(std::path::Path::new(path))
-                {
-                    Ok(res.map_err(access_err)?.is_dir)
-                } else {
-                    Ok(fs::metadata(path).map_err(access_err)?.is_dir())
+                match crate::security::capsicum::stat_static(std::path::Path::new(path)) {
+                    Some(Ok(st)) => Ok(st.is_dir),
+                    Some(Err(e)) if cache::resolve::is_leaves_root(&e) => {
+                        Err(capability_mode_leaves_error(path, mode))
+                    }
+                    Some(Err(e)) => Err(access_err(e)),
+                    None => Ok(fs::metadata(path).map_err(access_err)?.is_dir()),
                 }
             })?;
             #[cfg(not(target_os = "freebsd"))]
