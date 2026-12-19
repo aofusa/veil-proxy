@@ -1008,9 +1008,10 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     // 設定ファイルのバリデーション
     validate_config(&config)?;
     warn_unbuilt_sections(&config);
-    // F-344: Landlock の許可の下にある秘密鍵の警告（起動だけ。ruleset はリロードで変わらないので、リロードでは出さない）
+    // F-344: Landlock の許可の下にある秘密鍵の警告、F-345: 制御プレーンの名前解決のファイルが許可に無い警告（起動だけ。
+    // ruleset はリロードで変わらないので、リロードでは出さない）
     #[cfg(target_os = "linux")]
-    for msg in landlock_private_key_warnings_in(&config_str, &config.security) {
+    for msg in landlock_config_warnings_in(&config_str, &config.security) {
         warn!("{}", msg);
     }
     let listeners = normalize_listeners(&config)?;

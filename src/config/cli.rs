@@ -224,11 +224,11 @@ pub fn test_config_file(path: &Path) -> io::Result<()> {
 /// ファイルの誤り・`mode = "memory"` で読めないファイルのある設定も「successful」と報告していた。
 pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     let mut config = check_config_file(path)?;
-    // F-344: 起動と同じ、Landlock の許可の下にある秘密鍵の警告（誤りにはしない）
+    // 起動と同じ Landlock の許可の警告（F-344 の秘密鍵・F-345 の制御プレーンの名前解決のファイル。誤りにはしない）
     #[cfg(target_os = "linux")]
     if config.security.enable_landlock {
         let text = read_config_text(path)?;
-        for msg in super::landlock_private_key_warnings_in(&text, &config.security) {
+        for msg in super::landlock_config_warnings_in(&text, &config.security) {
             eprintln!("veil: warning: {}", msg);
         }
     }

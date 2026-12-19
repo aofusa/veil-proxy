@@ -319,14 +319,8 @@ fn b522_symlink_switch_is_followed_on_reload_for_a_route_added_by_reload() {
 #[test]
 fn b522_symlink_switch_is_followed_on_reload_under_seccomp_and_landlock() {
     let tmp = std::env::temp_dir().canonicalize().unwrap();
-    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
-        if tmp.starts_with(allowed) {
-            eprintln!(
-                "skipped: the temporary directory {} is under the allowed path {allowed}",
-                tmp.display()
-            );
-            return;
-        }
+    if !super::privilege_tests::temp_dir_outside_the_allowed_paths(&tmp) {
+        return;
     }
     // 読み取りの許可は試験のディレクトリ（`current` と `releases` の親）だけ。書き込みの許可は空（既定の `/tmp` は
     // 読み取りも許す）。ログは標準出力へ出す
@@ -1107,14 +1101,8 @@ fn b583_watch_follows_a_link_above_the_last_component_under_seccomp_and_landlock
 #[cfg(target_os = "linux")]
 fn run_watch_landlock(watch_from_reload: bool) {
     let tmp = std::env::temp_dir().canonicalize().unwrap();
-    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
-        if tmp.starts_with(allowed) {
-            eprintln!(
-                "skipped: the temporary directory {} is under the allowed path {allowed}",
-                tmp.display()
-            );
-            return;
-        }
+    if !super::privilege_tests::temp_dir_outside_the_allowed_paths(&tmp) {
+        return;
     }
     // 許可の外のディレクトリ（試験のディレクトリとは別の一時ディレクトリ）
     let outside_tmp = tempfile::tempdir().unwrap();

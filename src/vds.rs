@@ -26,6 +26,10 @@
 //! 適用・ACK/NACK・状態は両者で共通（`apply_snapshot`・`record_applied`・`record_rejected`）。
 //!
 //! 通信は専用スレッドで行い、データプレーン（ワーカーのイベントループ）には一切触れない。
+//!
+//! F-345: 通信のスレッド（`veil-vds`）は制御プレーンの応答を解析するので、サンドボックスができたら Landlock でファイルを
+//! 開けなくする。ファイルの仕事（`token_file` の読み直し・スナップショットの適用＝設定の読み直し）は、同時に作る
+//! 手伝いのスレッド（`veil-vds-files`。Landlock の外）へ決まった頼みで渡す（`FileHelper`）。
 
 use crate::config::SHUTDOWN_FLAG;
 use ftlog::{error, info, warn};
@@ -409,23 +413,33 @@ pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
         }
     }
     let wait = Duration::from_millis(cfg.initial_fetch_timeout_ms);
-    if cfg.transport == "grpc" {
-        start_status(&servers[0]);
-        let spawned = std::thread::Builder::new()
-            .name("veil-vds".into())
-            .spawn(move || crate::vds_grpc::run(cfg, config_path));
-        if let Err(e) = spawned {
-            error!("[VDS] failed to spawn the VDS thread: {}", e);
-            return InitialSnapshot::NotWaited;
-        }
-        return wait_initial_snapshot(wait);
-    }
-    if cfg.transport != "rest" {
+    if cfg.transport != "grpc" && cfg.transport != "rest" {
         error!(
             "[VDS] vds.transport must be \"grpc\" or \"rest\" (got \"{}\")",
             cfg.transport
         );
         return InitialSnapshot::NotWaited;
+    }
+    // F-345: ファイルの仕事を引き受けるスレッド（VDS のスレッドと同じく、サンドボックスの前に作るので Landlock の外）
+    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path) {
+        Ok(f) => f,
+        Err(e) => {
+            error!("[VDS] failed to spawn the VDS file thread: {}", e);
+            return InitialSnapshot::NotWaited;
+        }
+    };
+    // F-345: 制御プレーンの名前解決のスレッドも、ここ（サンドボックスの前・ファイルを開けなくする前）で作る
+    crate::ctrl_http::start_resolver();
+    if cfg.transport == "grpc" {
+        start_status(&servers[0]);
+        let spawned = std::thread::Builder::new()
+            .name("veil-vds".into())
+            .spawn(move || crate::vds_grpc::run(cfg, files));
+        if let Err(e) = spawned {
+            error!("[VDS] failed to spawn the VDS thread: {}", e);
+            return InitialSnapshot::NotWaited;
+        }
+        return wait_initial_snapshot(wait);
     }
     let tls = crate::ctrl_http::TlsOptions {
         ca_cert: Some(cfg.ca_cert.clone()),
@@ -445,7 +459,7 @@ pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
     start_status(&servers[0]);
     let spawned = std::thread::Builder::new()
         .name("veil-vds".into())
-        .spawn(move || run_loop(cfg, client, config_path));
+        .spawn(move || run_loop(cfg, client, files));
     if let Err(e) = spawned {
         error!("[VDS] failed to spawn the VDS thread: {}", e);
         return InitialSnapshot::NotWaited;
@@ -491,7 +505,7 @@ pub(crate) fn node_id(cfg: &VdsConfig) -> String {
         .unwrap_or_else(|| "veil".into())
 }
 
-fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, config_path: PathBuf) {
+fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHelper) {
     let node = node_id(&cfg);
     let servers = cfg.server_list();
     let mut rot = ServerRotation::new(servers.len());
@@ -505,6 +519,9 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, config_path: P
     let mut error_detail: Option<String> = None;
     let mut backoff = cfg.retry_initial_ms.max(50);
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+        // F-345: 制御プレーンの応答を解析するので、サンドボックスができたらファイルを何も開けなくする（起動の待ちの間は
+        // まだ ruleset が無いので外のまま。掛けた後は印を見るだけ）
+        crate::security::landlock_deny_files_current_thread("VDS");
         let mut req = json!({
             "version_info": version_info,
             "node": {
@@ -520,17 +537,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, config_path: P
         if let Some(msg) = &error_detail {
             req["error_detail"] = json!({ "code": 3, "message": msg });
         }
-        let token = if cfg.token_file.is_empty() {
-            None
-        } else {
-            match crate::ctrl_http::read_file(&cfg.token_file) {
-                Ok(t) => Some(String::from_utf8_lossy(&t).trim().to_string()),
-                Err(e) => {
-                    warn!("[VDS] cannot read token_file {}: {}", cfg.token_file, e);
-                    None
-                }
-            }
-        };
+        let token = files.token();
         let body = serde_json::to_vec(&req).unwrap_or_default();
         // NACK は 1 回だけ伝える（制御プレーンは拒否された版を内容が変わるまで送り直さない）
         error_detail = None;
@@ -554,7 +561,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, config_path: P
                 backoff = cfg.retry_initial_ms.max(50);
                 rot.succeeded();
                 record_connection_to(server);
-                match handle_response(&r.body, &cfg, &config_path) {
+                match handle_response(&r.body, &cfg, &files) {
                     Ok((v, n)) => {
                         record_applied(&v);
                         version_info = v;
@@ -682,7 +689,7 @@ struct DiscoveryResponse {
 fn handle_response(
     body: &[u8],
     cfg: &VdsConfig,
-    config_path: &std::path::Path,
+    files: &FileHelper,
 ) -> Result<(String, String), (String, String)> {
     let resp: DiscoveryResponse = serde_json::from_slice(body)
         .map_err(|e| (String::new(), format!("invalid DiscoveryResponse: {}", e)))?;
@@ -692,32 +699,120 @@ fn handle_response(
         &resp.type_url,
         &resp.resources,
         cfg,
-        config_path,
+        files,
     )
 }
 
 /// スナップショットを検証・適用する（REST・gRPC 共通）。`resources` は REST 版の形
 /// （`@type`・`name` と本体のキーを持つオブジェクト）。成功は (version_info, nonce)、失敗は (nonce, 理由)。
+/// オーバーレイを作るまでは VDS のスレッド、適用（設定の読み直し）は手伝いのスレッドで行う（F-345）。
 pub(crate) fn apply_snapshot(
     version_info: String,
     nonce: String,
     type_url: &str,
     resources: &[Value],
     cfg: &VdsConfig,
-    config_path: &std::path::Path,
+    files: &FileHelper,
 ) -> Result<(String, String), (String, String)> {
     if !type_url.is_empty() && type_url != TYPE_SNAPSHOT {
         return Err((nonce, format!("unexpected type_url '{}'", type_url)));
     }
     let overlay =
         resources_to_overlay(resources, cfg.max_resources).map_err(|e| (nonce.clone(), e))?;
+    files.apply(overlay).map_err(|e| (nonce.clone(), e))?;
+    Ok((version_info, nonce))
+}
+
+// ===================== ファイルの手伝い（F-345） =====================
+
+/// VDS のスレッドの、ファイルの仕事を引き受けるスレッド（`veil-vds-files`。Landlock の外）への窓口。
+///
+/// VDS のスレッドは制御プレーンの応答（HTTP/1.1・HTTP/2・JSON・protobuf）を解析するので、サンドボックスができたら
+/// ファイルを何も開けなくする（`security::landlock_deny_files_current_thread`）。頼めるのは `token_file` の読み直しと
+/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。
+pub(crate) struct FileHelper {
+    tx: std::sync::mpsc::Sender<FileJob>,
+    /// `token_file` が空（読まない）
+    no_token: bool,
+}
+
+enum FileJob {
+    Token(std::sync::mpsc::SyncSender<Option<String>>),
+    Apply(toml::Value, std::sync::mpsc::SyncSender<Result<(), String>>),
+}
+
+/// 手伝いのスレッドが止まっている（頼みを受けない）ときの誤り
+const FILE_THREAD_GONE: &str = "the VDS file thread has stopped";
+
+impl FileHelper {
+    /// 手伝いのスレッドを作る。VDS のスレッドを作る所（サンドボックスの前）から呼ぶ（Landlock は作るスレッドへ継がれる
+    /// ので、後で作ると設定・鍵を読めない）。VDS のスレッドが窓口を落とすと終わる。
+    fn spawn(token_file: String, config_path: PathBuf) -> std::io::Result<FileHelper> {
+        let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
+        let no_token = token_file.is_empty();
+        std::thread::Builder::new()
+            .name("veil-vds-files".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        FileJob::Token(reply) => {
+                            let _ = reply.send(read_token(&token_file));
+                        }
+                        FileJob::Apply(overlay, reply) => {
+                            let _ = reply.send(apply_overlay_file_side(overlay, &config_path));
+                        }
+                    }
+                }
+            })?;
+        Ok(FileHelper { tx, no_token })
+    }
+
+    /// `token_file` を読み直す（空の設定・読めないときは `None`）。要求ごと（REST）・接続ごと（gRPC）に呼ぶ
+    pub(crate) fn token(&self) -> Option<String> {
+        if self.no_token {
+            return None;
+        }
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(FileJob::Token(reply)).is_err() {
+            warn!("[VDS] cannot read token_file: {}", FILE_THREAD_GONE);
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
+
+    /// オーバーレイを当てて設定を読み直す（失敗したら前のオーバーレイへ戻す）。誤りは NACK の文になる
+    pub(crate) fn apply(&self, overlay: toml::Value) -> Result<(), String> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(FileJob::Apply(overlay, reply))
+            .map_err(|_| FILE_THREAD_GONE.to_string())?;
+        rx.recv().map_err(|_| FILE_THREAD_GONE.to_string())?
+    }
+}
+
+/// `token_file` を読む（手伝いのスレッド。Kubernetes の Secret の `..data` の付け替えも、毎回パスから開くので追う）
+fn read_token(token_file: &str) -> Option<String> {
+    match crate::ctrl_http::read_file(token_file) {
+        Ok(t) => Some(String::from_utf8_lossy(&t).trim().to_string()),
+        Err(e) => {
+            warn!("[VDS] cannot read token_file {}: {}", token_file, e);
+            None
+        }
+    }
+}
+
+/// オーバーレイの適用（手伝いのスレッド）: 差し替え → 設定の読み直し（失敗したら戻す）
+fn apply_overlay_file_side(
+    overlay: toml::Value,
+    config_path: &std::path::Path,
+) -> Result<(), String> {
     let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(overlay)));
     if let Err(e) = crate::config::reload_config(config_path) {
         // 失敗: オーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
         crate::config_override::swap_vds_overlay(previous);
-        return Err((nonce, e.to_string()));
+        return Err(e.to_string());
     }
-    Ok((version_info, nonce))
+    Ok(())
 }
 
 #[cfg(test)]

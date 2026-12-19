@@ -107,15 +107,18 @@ pub fn warmup() {
     Lazy::force(&POOL);
 }
 
-/// テスト専用: FS のプールのスレッドで `f` を実行し、結果を待つ（ドライバの無いスレッドからも呼べる。`offload()` は
-/// ドライバが無いとその場で実行する）。
+/// テスト専用: FS のプールのスレッドで `f` を実行し、終わるまでこのスレッドを止めて結果を返す（ドライバの無いスレッド
+/// からも呼べる。`offload()` はドライバが無いとその場で実行する）。`f` が panic したら `None`（プールのスレッドは
+/// 失わない）。
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn run_on_fs_pool<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+pub(crate) fn run_on_fs_pool<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
     let (tx, rx) = std::sync::mpsc::channel();
     POOL.submit(Box::new(move || {
         let _ = tx.send(f());
     }));
-    rx.recv().expect("the fs pool job must send its result")
+    rx.recv().ok()
 }
 
 thread_local! {
