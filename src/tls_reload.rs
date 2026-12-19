@@ -56,6 +56,24 @@ pub fn read_pem(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// PEM の読み取りの誤りを、ファイルの中身を含まない文にする（B-657）。
+///
+/// `rustls::pki_types::pem::Error` の `Display`・`Debug` は、壊れた BEGIN の行・期待した END の行・base64 の誤りの
+/// 文字と位置を、ファイルのバイトのまま含む。VDS のスナップショットは上流の `tls_ca`・`tls_client_cert`・
+/// `tls_client_key` に任意のパスを書けて、読み込みの誤りの文は NACK として制御プレーンへ返るので、そのまま
+/// 載せると、制御プレーンが veil の読めるファイルの中身の一部を受け取れた。
+pub fn pem_error_text(e: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error;
+    match e {
+        Error::MissingSectionEnd { .. } => "a PEM section has no END line".into(),
+        Error::IllegalSectionStart { .. } => "a PEM BEGIN line is malformed".into(),
+        Error::Base64Decode(_) => "a PEM section is not valid base64".into(),
+        Error::Io(e) => format!("I/O error: {e}"),
+        Error::NoItemsFound => "no PEM items of the expected kind".into(),
+        _ => "invalid PEM".into(),
+    }
+}
+
 /// cert/key の mtime を取得する（単一チョークポイント）。
 ///
 /// 通常は `std::fs::metadata(path)?.modified()` と完全に等価。FreeBSD capability mode 下で
@@ -534,6 +552,42 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // B-657: PEM の誤りの文に、ファイルのバイトを載せない（制御プレーンへ返る NACK の文になる）
+    #[test]
+    fn pem_error_text_carries_no_file_bytes() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        const SECRET: &str = "s3cr3t-Value-0123";
+        let inputs = [
+            // 壊れた BEGIN の行（行のバイトが誤りに入る）
+            format!("-----BEGIN {SECRET}\n"),
+            // END の無い節（期待した END の行が入る）
+            format!("-----BEGIN {SECRET}-----\nAAAA\n"),
+            // base64 の誤り（誤りの文字と位置が入る）
+            format!("-----BEGIN CERTIFICATE-----\n{SECRET}!\n-----END CERTIFICATE-----\n"),
+            format!("-----BEGIN PRIVATE KEY-----\n{SECRET}!\n-----END PRIVATE KEY-----\n"),
+        ];
+        let mut seen = 0;
+        for input in &inputs {
+            let errors = CertificateDer::pem_slice_iter(input.as_bytes())
+                .filter_map(Result::err)
+                .chain(PrivateKeyDer::from_pem_slice(input.as_bytes()).err());
+            for e in errors {
+                seen += 1;
+                // 前提: 元の文はファイルのバイトを含む（含まなければこの試験は何も確かめていない）
+                let raw = format!("{e} {e:?}");
+                let text = pem_error_text(&e);
+                assert!(
+                    !text.contains("s3cr3t") && !text.contains("115, 51, 99"),
+                    "{text} (from {raw})"
+                );
+            }
+        }
+        assert!(seen >= 4, "the inputs must produce PEM errors");
+        let leaky = PrivateKeyDer::from_pem_slice(inputs[0].as_bytes()).unwrap_err();
+        assert!(format!("{leaky:?}").contains("115, 51, 99"), "{leaky:?}");
+    }
 
     /// CryptoProvider をプロセスに一度だけインストールする（テスト用）
     fn ensure_provider() {

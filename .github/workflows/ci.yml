@@ -140,7 +140,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Unit tests (lib, full)
+        # Landlock の子プロセスの試験（src/security.rs）は、Landlock を使えないと飛ばさずに失敗させる（ランナーの核は Landlock を持つ）
+        env:
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
         run: cargo test --lib --features full
+      # B-657: アプリの上書き（veil::api のライブラリのフック）が VDS のスナップショットのルートを memory にしても、Landlock の
+      # 許可の外を読まないことの試験。フックは handler feature にあり `full` に入っていないので、handler 込みで回す
+      - name: Unit tests (lib, full,api; the library hook and VDS snapshots)
+        env:
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
+        run: cargo test --lib --features full,api -- vds::tests::overrides_and_the_library_hook
       - name: Integration tests (full)
         run: cargo test --test integration_tests --features full
       - name: Routing property tests

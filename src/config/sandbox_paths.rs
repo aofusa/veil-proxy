@@ -733,6 +733,133 @@ pub(super) fn landlock_config_warnings_in(
     landlock_private_key_warnings(&raw, security, &cwd)
 }
 
+// ===================== B-657: クライアントへ返すために設定が読むファイル =====================
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+thread_local! {
+    /// VDS のスナップショットの適用（`route` を持つもの・Landlock を掛ける設定）の間だけ、このスレッドがクライアントへ
+    /// 返すために読むファイルを置いてよい根（Landlock の許可の実体のパス）。`None` は限らない（起動・ローカルのリロード）
+    static SERVED_FILE_ROOTS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Landlock の許可（`landlock_read_paths`・`landlock_write_paths`）を、このスレッドがクライアントへ返すために読む
+/// ファイルの根にして `f` を呼び、戻ったら（panic でも）外す（B-657）。
+///
+/// VDS のスナップショットの適用（Landlock の外の手伝いのスレッド）だけが、`route` を持つスナップショットの設定の読み直しを
+/// 囲む。読み直しは環境変数・CLI の上書きとライブラリのフック（`compose()` の `set_override`・`set_value`）を当てた
+/// 後の設定でルートを組むので、読む所で確かめれば、当てた後の値がどこから来ても通る。比べるのは Landlock と同じく
+/// 実体のパス（相対パスは `cwd` から）。
+#[cfg(all(target_os = "linux", feature = "vds"))]
+pub(crate) fn with_served_file_roots<R>(
+    security: &GlobalSecurityConfig,
+    cwd: &Path,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SERVED_FILE_ROOTS.with(|r| *r.borrow_mut() = None);
+        }
+    }
+    let roots: Vec<PathBuf> = security
+        .landlock_read_paths
+        .iter()
+        .chain(security.landlock_write_paths.iter())
+        .filter(|p| !p.is_empty())
+        .map(|p| landlock_real_path(Path::new(p), cwd))
+        .collect();
+    SERVED_FILE_ROOTS.with(|r| *r.borrow_mut() = Some(roots));
+    let _clear = Clear;
+    f()
+}
+
+/// [`open_served_file`] の誤り
+pub(crate) struct ServedFileError {
+    /// 根（[`with_served_file_roots`]）の外。文（`error`）はそのまま読み込みの誤り（NACK の文）になる。偽なら開けなかった
+    pub(crate) outside: bool,
+    pub(crate) error: io::Error,
+}
+
+/// クライアントへ返すために設定が読むファイル `path` の実体が、このスレッドの根（[`with_served_file_roots`]）の外なら
+/// 誤り（B-657。根が無ければ何もしない）。ファイルを調べる（`stat`）前に呼ぶ: 在る・無い・ディレクトリかで文を変えない
+/// （根の外のファイルの有無を、断りの文から知られない）。`what` は誤りの文のファイルの呼び方（`the memory file …` など）
+pub(crate) fn check_served_file(path: &Path, what: &dyn Fn() -> String) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    if SERVED_FILE_ROOTS.with(|r| {
+        r.borrow().as_ref().is_some_and(|roots| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let real = landlock_real_path(path, &cwd);
+            !roots.iter().any(|root| real.starts_with(root))
+        })
+    }) {
+        return Err(served_file_outside(what));
+    }
+    #[cfg(not(all(target_os = "linux", feature = "vds")))]
+    let _ = (path, what);
+    Ok(())
+}
+
+/// 根の外の誤り（NACK の文）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn served_file_outside(what: &dyn Fn() -> String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is outside landlock_read_paths; with Landlock enabled, a VDS snapshot may only name memory files \
+             that the workers can read",
+            what()
+        ),
+    )
+}
+
+/// クライアントへ返すために設定が読むファイルを開く、唯一の入口（memory のルートの本体と事前圧縮した兄弟。B-657）。
+///
+/// このスレッドに根が置かれていれば（VDS のスナップショットの適用の間だけ）、パスの実体が根の外なら開かずに断り
+/// （[`check_served_file`]）、開いた後も記述子の実体（`/proc/self/fd`）で確かめる（確かめと開くの間にリンクを
+/// 付け替えられても外を読まない。実体が分からなければ断る）。根が無いとき（起動・ローカルのリロード・Landlock を
+/// 掛けない設定・Linux 以外）は開くだけ。`nonblocking` は unix で `O_NONBLOCK` で開く（FIFO で止まらない）。
+///
+/// 設定の値のうち、ファイルの中身をクライアントへ返すのはこの 2 つだけ（`Respond` の本文は設定に直に書く。
+/// `jwks_path`・上流の CA と mTLS の PEM・Proxy-Wasm のモジュールは読むが、中身をクライアントへ返さない）。
+pub(crate) fn open_served_file(
+    path: &Path,
+    nonblocking: bool,
+    what: &dyn Fn() -> String,
+) -> Result<std::fs::File, ServedFileError> {
+    check_served_file(path, what).map_err(|error| ServedFileError {
+        outside: true,
+        error,
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if nonblocking {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    let _ = nonblocking;
+    let file = options.open(path).map_err(|error| ServedFileError {
+        outside: false,
+        error,
+    })?;
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    if SERVED_FILE_ROOTS.with(|r| {
+        r.borrow().as_ref().is_some_and(|roots| {
+            use std::os::unix::io::AsRawFd;
+            !std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
+        })
+    }) {
+        return Err(ServedFileError {
+            outside: true,
+            error: served_file_outside(what),
+        });
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1298,168 @@ mod landlock_key_tests {
             cwd,
         );
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+// B-657: VDS のスナップショットの適用で、クライアントへ返すために読むファイルを Landlock の許可の下に限る（読む所で）
+#[cfg(all(test, target_os = "linux", feature = "vds"))]
+// 理由付き allow: 試験のファイルを作る
+#[allow(clippy::disallowed_methods)]
+mod served_file_tests {
+    use super::*;
+
+    fn security(read: &[&str], write: &[&str]) -> GlobalSecurityConfig {
+        let list = |l: &[&str]| {
+            l.iter()
+                .map(|p| format!("{p:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        toml::from_str(&format!(
+            "enable_landlock = true\nlandlock_read_paths = [{}]\nlandlock_write_paths = [{}]\n",
+            list(read),
+            list(write)
+        ))
+        .unwrap()
+    }
+
+    /// 試験の木: www（許可）・cache（書き込みの許可）・secret（外）。www/link と www/page.html.gz は外を指す
+    fn tree() -> (tempfile::TempDir, String) {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().to_str().unwrap().to_string();
+        for d in ["www", "secret", "cache"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        std::fs::write(t.path().join("www/index.html"), "ok").unwrap();
+        std::fs::write(t.path().join("www/page.html"), "p").unwrap();
+        std::fs::write(t.path().join("secret/key.pem"), "key").unwrap();
+        std::fs::write(t.path().join("cache/page.html"), "c").unwrap();
+        std::os::unix::fs::symlink(t.path().join("secret/key.pem"), t.path().join("www/link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            t.path().join("secret/key.pem"),
+            t.path().join("www/page.html.gz"),
+        )
+        .unwrap();
+        (t, b)
+    }
+
+    fn open(p: &str) -> Result<(), (bool, String)> {
+        open_served_file(Path::new(p), false, &|| format!("the memory file {p}"))
+            .map(drop)
+            .map_err(|e| (e.outside, e.error.to_string()))
+    }
+
+    #[test]
+    fn served_files_must_be_below_the_landlock_paths_while_roots_are_set() {
+        let (t, b) = tree();
+        let sec = security(&[&format!("{b}/www"), "/usr"], &[&format!("{b}/cache")]);
+        let outside_text = |p: &str| {
+            format!(
+                "the memory file {p} is outside landlock_read_paths; with Landlock enabled, a VDS snapshot \
+                 may only name memory files that the workers can read"
+            )
+        };
+        // 根が無い（起動・ローカルのリロード）: 開くだけ
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        with_served_file_roots(&sec, t.path(), || {
+            // 許可の下（読み取り・書き込みの許可）
+            assert_eq!(open(&format!("{b}/www/index.html")), Ok(()));
+            assert_eq!(open(&format!("{b}/cache/page.html")), Ok(()));
+            // 外。在っても無くても同じ文（ファイルを調べる前に断る）
+            for p in [format!("{b}/secret/key.pem"), format!("{b}/secret/missing")] {
+                assert_eq!(open(&p), Err((true, outside_text(&p))));
+                let e = check_served_file(Path::new(&p), &|| format!("the memory file {p}"))
+                    .unwrap_err();
+                assert_eq!(e.to_string(), outside_text(&p));
+            }
+            // 許可の下のシンボリックリンクが外を指す（Landlock と同じく辿った先で見る）・`..` で外へ出る
+            for p in [
+                format!("{b}/www/link"),
+                format!("{b}/www/../secret/key.pem"),
+            ] {
+                assert!(open(&p).is_err_and(|(outside, _)| outside), "{p}");
+            }
+            // 許可の下で無いファイルは、開けない誤り（根の外ではない）
+            assert!(open(&format!("{b}/www/missing")).is_err_and(|(outside, _)| !outside));
+        });
+        // 戻ったら外れる（panic でも）
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_served_file_roots(&sec, t.path(), || -> u8 { panic!("inside") });
+        }));
+        assert!(r.is_err());
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+    }
+
+    /// 設定の読み込みで確かめる: memory のルートの本体と事前圧縮した兄弟が外なら読み込みの誤り（何番目のルートか
+    /// が付く）。使わない兄弟・無い兄弟・sendfile のルート（ワーカーが Landlock の中で開く）は見ない
+    // 平文のリスナーの設定で組むので http2 feature が要る（B-607）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn the_loader_refuses_memory_routes_outside_the_roots() {
+        let (t, b) = tree();
+        let sec = security(&[&format!("{b}/www")], &[]);
+        let load = |actions: &[String]| -> Result<(), String> {
+            let routes: String = actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    format!(
+                        "[[route]]\n[route.conditions]\npath = \"/r{i}\"\n[route.action]\n{a}\n"
+                    )
+                })
+                .collect();
+            let cfg = t.path().join("config.toml");
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n{routes}"
+                ),
+            )
+            .unwrap();
+            let _l = crate::trust_store::DEFAULT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            with_served_file_roots(&sec, t.path(), || {
+                crate::config::load_config_without_tls(&cfg)
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
+        };
+        let memory = |p: &str| format!("type = \"File\"\npath = \"{p}\"\nmode = \"memory\"");
+        let page = format!("{b}/www/page.html");
+        assert_eq!(load(&[memory(&format!("{b}/www/index.html"))]), Ok(()));
+        for p in [format!("{b}/secret/key.pem"), format!("{b}/secret/missing")] {
+            let e = load(&[memory(&format!("{b}/www/index.html")), memory(&p)]).unwrap_err();
+            assert!(e.contains("route[1]"), "{e}");
+            assert!(
+                e.contains(&format!(
+                    "the memory file {p} is outside landlock_read_paths"
+                )),
+                "{e}"
+            );
+        }
+        // 種類を書かないルートは File（既定）
+        assert!(load(&[format!("path = \"{b}/secret/key.pem\"\nmode = \"memory\"")]).is_err());
+        // 事前圧縮した兄弟が外を指す
+        let e = load(&[format!("{}\nprecompressed = [\"gzip\"]", memory(&page))]).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "the precompressed file {page}.gz of the memory file {page} is outside landlock_read_paths"
+            )),
+            "{e}"
+        );
+        // 使わない兄弟・無い兄弟は見ない
+        assert_eq!(load(&[memory(&page)]), Ok(()));
+        assert_eq!(
+            load(&[format!("{}\nprecompressed = [\"br\"]", memory(&page))]),
+            Ok(())
+        );
+        // sendfile のルートはワーカーが Landlock の中で開くので見ない
+        assert_eq!(
+            load(&[format!("type = \"File\"\npath = \"{b}/secret/key.pem\"")]),
+            Ok(())
+        );
     }
 }

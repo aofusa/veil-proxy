@@ -200,38 +200,41 @@ impl Validators {
 }
 
 /// 通常のファイルを読む（設定のロード時。F-294）。開いた fd で種類を確かめる（FIFO で止まらないよう
-/// unix では `O_NONBLOCK` で開く）。FreeBSD の capability mode 中（リロード）は登録済みルートの dirfd 相対で開く
-fn read_regular_file(path: &std::path::Path) -> Option<(Vec<u8>, std::fs::Metadata)> {
+/// unix では `O_NONBLOCK` で開く）。FreeBSD の capability mode 中（リロード）は登録済みルートの dirfd 相対で開く。
+/// 開けない・通常のファイルでない・読めないときは `Ok(None)`。クライアントへ返すファイルなので
+/// `config::open_served_file` で開き、VDS のスナップショットの適用で Landlock の許可の外なら誤り（B-657。`what` は
+/// その文のファイルの呼び方）
+fn read_regular_file(
+    path: &std::path::Path,
+    what: &dyn Fn() -> String,
+) -> std::io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
     use std::io::Read;
+    let open = || match crate::config::open_served_file(path, true, what) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.outside => Err(e.error),
+        Err(_) => Ok(None),
+    };
     #[cfg(target_os = "freebsd")]
     let opened = match crate::security::capsicum::open_static_ro(path) {
         Some(f) => f.ok(),
-        None => open_nonblocking(path),
+        None => open()?,
     };
     #[cfg(not(target_os = "freebsd"))]
-    let opened = open_nonblocking(path);
-    let mut f = opened?;
-    let meta = f.metadata().ok()?;
+    let opened = open()?;
+    let Some(mut f) = opened else {
+        return Ok(None);
+    };
+    let Ok(meta) = f.metadata() else {
+        return Ok(None);
+    };
     if !meta.is_file() {
-        return None;
+        return Ok(None);
     }
     let mut v = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    f.read_to_end(&mut v).ok()?;
-    Some((v, meta))
-}
-
-fn open_nonblocking(path: &std::path::Path) -> Option<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NONBLOCK);
+    if f.read_to_end(&mut v).is_err() {
+        return Ok(None);
     }
-    // 理由付き allow: 設定のロード時（データプレーンの外）に 1 回だけ開く
-    #[allow(clippy::disallowed_methods)]
-    let f = o.open(path).ok();
-    f
+    Ok(Some((v, meta)))
 }
 
 /// 圧縮しない設定（事前圧縮した兄弟を返すときに `plan` へ渡す。F-294）
@@ -312,13 +315,14 @@ impl MemoryContent {
     }
 
     /// 事前圧縮した兄弟（`path` + `.br` 等）を読む（設定のロード時。F-294）。元のファイルより古い兄弟・通常の
-    /// ファイルでない兄弟は使わない（古い内容を返さない）
+    /// ファイルでない兄弟・開けない兄弟は使わない（古い内容を返さない）。誤りは、VDS のスナップショットの適用で兄弟が
+    /// Landlock の許可の外にあるときだけ（B-657。`config::open_served_file`）
     pub fn load_precompressed(
         &mut self,
         pre: crate::config::Precompressed,
         path: &std::path::Path,
         modified: Option<SystemTime>,
-    ) {
+    ) -> std::io::Result<()> {
         self.precompressed = pre;
         let mime = std::str::from_utf8(&self.validators.content_type)
             .unwrap_or("application/octet-stream")
@@ -333,7 +337,14 @@ impl MemoryContent {
             let mut sib = path.as_os_str().to_owned();
             sib.push(ext);
             let sib = std::path::PathBuf::from(sib);
-            let Some((data, meta)) = read_regular_file(&sib) else {
+            let what = || {
+                format!(
+                    "the precompressed file {} of the memory file {}",
+                    sib.display(),
+                    path.display()
+                )
+            };
+            let Some((data, meta)) = read_regular_file(&sib, &what)? else {
                 continue;
             };
             let sib_mtime = meta.modified().ok();
@@ -353,6 +364,7 @@ impl MemoryContent {
                 validators,
             });
         }
+        Ok(())
     }
 
     /// 事前圧縮の兄弟を使うルートか
@@ -1577,7 +1589,8 @@ mod tests {
         #[allow(clippy::disallowed_methods)] // テスト
         let modified = std::fs::metadata(&orig).unwrap().modified().ok();
         let mut m = MemoryContent::new(b"body{color:red}".to_vec(), modified, "text/css");
-        m.load_precompressed(pre(&["br", "gzip"]), &orig, modified);
+        m.load_precompressed(pre(&["br", "gzip"]), &orig, modified)
+            .unwrap();
         let off = comp(false);
         let sib = m
             .select_sibling(Some(b"gzip, br"), &off)

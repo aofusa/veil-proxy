@@ -679,18 +679,33 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // B-597: VDS の最初のスナップショットの待ち（`initial_fetch_timeout_ms`）より前に置く。待ちの間の SIGTERM・SIGINT は
     // 停止の印を立てて待ちを抜け、下で起動をやめる。以前は待ちの後に置いていたので、待ちの間の SIGTERM・SIGINT・SIGHUP は
     // 既定の動作でプロセスを終わらせていた（シグナルによる終了で、停止の終了コード 0 にならない）。ここから下の
-    // 「起動をやめる」までの間に false を返す経路は無い（シグナルのスレッドが起動の失敗の後に残るのは前と同じ。B-566）
+    // 「起動をやめる」までの間に false を返すのは、VDS の手伝いのスレッドが降格先の身元になれないとき（B-657）だけ
+    // （シグナルのスレッドが起動の失敗の後に残るのは前と同じ。B-566）
     setup_signal_handler();
 
     // F-04: VDS（制御プレーンからの動的設定配信）。`[vds] enabled = true` のときだけ専用スレッドを起動する。
     // B-597: 最初のスナップショットの待ちの間に停止を求められたら、待ち受けを開かずに起動をやめる。後始末は起動の
     // 失敗と同じ `StartupAbort`（外さずに戻る）。停止なので true を返す（バイナリは終了コード 0、ライブラリは Ok）
+    // B-657: スナップショットの適用は、降格の前でも降格先の利用者の身元で読む（Linux）。手伝いのスレッドが身元に
+    // なれなければ起動の失敗（誤りは `spawn_if_enabled` がログに出した）
+    #[cfg(all(feature = "vds", unix))]
+    let vds_drop_to = privilege_ids.drop_target();
+    #[cfg(all(feature = "vds", not(unix)))]
+    let vds_drop_to = None;
     #[cfg(feature = "vds")]
-    if crate::vds::spawn_if_enabled(config_path.clone())
-        == crate::vds::InitialSnapshot::StopRequested
-    {
-        info!("Stop requested while waiting for the initial VDS snapshot; startup abandoned without opening the listeners");
-        return true;
+    match crate::vds::spawn_if_enabled(
+        config_path.clone(),
+        &loaded_config.global_security,
+        vds_drop_to,
+    ) {
+        crate::vds::InitialSnapshot::StopRequested => {
+            info!("Stop requested while waiting for the initial VDS snapshot; startup abandoned without opening the listeners");
+            return true;
+        }
+        crate::vds::InitialSnapshot::Failed => return false,
+        crate::vds::InitialSnapshot::NotWaited
+        | crate::vds::InitialSnapshot::Applied
+        | crate::vds::InitialSnapshot::TimedOut => {}
     }
 
     let hostname = hostname::get()

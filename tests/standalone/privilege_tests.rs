@@ -1236,7 +1236,7 @@ body = "ok"
     );
 }
 
-// ===================== F-345: VDS の通信のスレッドはファイルを開かない =====================
+// ===================== F-345・B-657: VDS の通信のスレッドはファイルを開かない =====================
 
 /// `/proc/<pid>/task/*/status` の `key` の値を、スレッドの名前（`comm`）と組にして集める
 #[cfg(all(target_os = "linux", feature = "vds"))]
@@ -1613,6 +1613,444 @@ body = "file"
     finish(&stop);
     let _ = ca_thread.join();
     drop(cp);
+}
+
+/// B-657: Landlock を掛ける設定で、制御プレーンが `mode = "memory"` の File のルートでワーカーの読めない場所のファイル
+/// （許可から外した鍵のつもり）を指すスナップショットを送ると、スナップショットごと拒む（NACK。動いている設定は
+/// そのまま）。許可の下の memory のルートは今までどおり配信する。許可の下のシンボリックリンクで外を指しても拒む。
+/// 上流の mTLS の鍵に読めないファイルを指させても、NACK の文にファイルの中身が載らない
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn b657_vds_memory_route_outside_landlock_is_rejected() {
+    use super::{replace_file_atomically, spawn_vds_control_plane, VdsControlPlane};
+
+    let dir = tempfile::tempdir().unwrap();
+    if !temp_dir_outside_the_allowed_paths(dir.path()) {
+        return;
+    }
+    let d = tp(dir.path());
+    std::fs::create_dir_all(dir.path().join("www")).unwrap();
+    std::fs::write(dir.path().join("www/page.html"), "inside").unwrap();
+    std::fs::create_dir_all(dir.path().join("secret")).unwrap();
+    const KEY: &str = "PRIVATE-KEY-MATERIAL-0123";
+    std::fs::write(dir.path().join("secret/key.pem"), KEY).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("secret/key.pem"),
+        dir.path().join("www/link.html"),
+    )
+    .unwrap();
+    // 壊れた BEGIN の行（PEM の解析の誤りは、以前は行のバイトを誤りの文に載せた）
+    const LINE: &str = "LEAKED-LINE-CONTENT";
+    std::fs::write(
+        dir.path().join("secret/bad.pem"),
+        format!("-----BEGIN {LINE}\n"),
+    )
+    .unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let memory = |p: &str| {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"/page\"\n[route.action]\ntype = \"File\"\npath = \"{p}\"\nmode = \"memory\"\n"
+        )
+    };
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, memory(&format!("{d}/www/page.html"))).unwrap();
+    let cp_port = free_port();
+    let _cp = spawn_vds_control_plane(VdsControlPlane::Rust, &snap, cp_port, &token, None);
+
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+token_file = "{d}/token"
+retry_initial_ms = 100
+retry_max_ms = 500
+[security]
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64", "{d}/www"]
+landlock_write_paths = []
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "file"
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    if !landlock_started(&mut veil, port) {
+        return;
+    }
+    let page = || http1_get(port, "/page").map(|r| (r.status, r.text())).ok();
+    assert!(
+        wait_until(Duration::from_secs(20), || page()
+            == Some((200, "inside".to_string()))),
+        "the memory route under the allowed path was not served: {:?}\n{}",
+        page(),
+        veil.log()
+    );
+    let status = || {
+        http1_request(
+            cp_port,
+            "GET",
+            "/v1/status",
+            &[("Authorization", "Bearer s3cret")],
+            b"",
+        )
+        .map(|r| r.text())
+        .unwrap_or_default()
+    };
+    let nacks = |n: usize| {
+        let s = status();
+        s.contains(&format!("\"nacks\":{n}")) || s.contains(&format!("\"nacks\": {n}"))
+    };
+
+    // 外のファイル・外を指すシンボリックリンク: 拒む
+    for (i, p) in [format!("{d}/secret/key.pem"), format!("{d}/www/link.html")]
+        .iter()
+        .enumerate()
+    {
+        replace_file_atomically(&snap, &memory(p));
+        assert!(
+            wait_until(Duration::from_secs(20), || nacks(i + 1)),
+            "the snapshot naming {p} was not rejected: {}\n{}",
+            status(),
+            veil.log()
+        );
+        let s = status();
+        assert!(
+            s.contains("is outside landlock_read_paths"),
+            "{s}\n{}",
+            veil.log()
+        );
+        assert!(!s.contains(KEY), "{s}");
+        // 動いている設定（許可の下のファイル）のまま
+        assert_eq!(page(), Some((200, "inside".to_string())), "{}", veil.log());
+    }
+
+    // 上流の mTLS の鍵に読めない PEM を指させる: 拒むが、NACK の文に中身が載らない
+    replace_file_atomically(
+        &snap,
+        &format!(
+            "[[route]]\n[route.conditions]\npath = \"/up\"\n[route.action]\ntype = \"Proxy\"\nurl = \"https://127.0.0.1:1\"\ntls_client_cert = \"{d}/secret/bad.pem\"\ntls_client_key = \"{d}/secret/bad.pem\"\n"
+        ),
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || nacks(3)),
+        "the snapshot with an unreadable client key was not rejected: {}\n{}",
+        status(),
+        veil.log()
+    );
+    let s = status();
+    assert!(s.contains("tls_client_cert"), "{s}");
+    // 文字のままでも、バイトの並び（`[76, 69, 65, ...]`）でも載らない
+    let bytes: Vec<String> = LINE.bytes().take(4).map(|b| b.to_string()).collect();
+    for text in [s, veil.log()] {
+        assert!(!text.contains(LINE), "{text}");
+        assert!(!text.contains(&bytes.join(", ")), "{text}");
+        assert!(!text.contains(KEY), "{text}");
+    }
+    assert_eq!(page(), Some((200, "inside".to_string())), "{}", veil.log());
+}
+
+/// B-657: root で起動して降格する構成では、最初のスナップショットの待ち（降格の前）に届いたスナップショットも、降格先の
+/// 読めるファイルしか読ませられない。以前は降格の前の手伝いのスレッドが root のまま適用し、Landlock の許可の下にある
+/// root だけが読めるファイル（0600 の鍵）を memory のルートで配信させられた。ファイルの身元（fsuid・fsgid）だけを降格先に
+/// しても、実効の uid・gid で判定する `/proc/sys` の 0600 のエントリと、ptrace の判定（実効の `CAP_SYS_PTRACE`）の
+/// `/proc/1/maps` は読めた。今は手伝いのスレッドが降格先の利用者の実効の身元で読むので、待ちの間にこれらを指す
+/// スナップショットは全部拒まれ（降格の前に NACK）、ファイルの設定で始まる。待ちの間の手伝いの資格（実効の uid・gid と
+/// ケイパビリティ）も確かめる。降格の後は全スレッドの 4 つの uid・gid が降格先で、実効のケイパビリティは無い。降格先が読めるファイルは、降格の後のスナップショットで今までどおり配信する。
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn privileged_b657_initial_snapshot_reads_files_as_the_drop_user() {
+    use super::{replace_file_atomically, spawn_vds_control_plane, VdsControlPlane};
+    use std::os::unix::fs::PermissionsExt;
+
+    if !privileged_ready(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    if !temp_dir_outside_the_allowed_paths(dir.path()) {
+        return;
+    }
+    let d = tp(dir.path());
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    // 降格先（nobody）が設定・トークン・公開のページを読めるようにし、鍵だけを root の 0600 にする
+    mode(dir.path(), 0o755);
+    for sub in ["www", "secret"] {
+        std::fs::create_dir(dir.path().join(sub)).unwrap();
+        mode(&dir.path().join(sub), 0o755);
+    }
+    std::fs::write(dir.path().join("www/page.html"), "public").unwrap();
+    mode(&dir.path().join("www/page.html"), 0o644);
+    const KEY: &str = "ROOT-ONLY-KEY-MATERIAL-0123";
+    let key = dir.path().join("secret/key.pem");
+    std::fs::write(&key, KEY).unwrap();
+    mode(&key, 0o600);
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    mode(&token, 0o644);
+    let memory = |p: &str| {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"/page\"\n[route.action]\ntype = \"File\"\npath = \"{p}\"\nmode = \"memory\"\n"
+        )
+    };
+    // 待ちの間に 1 つずつ指す、降格先が読めないファイル: root の 0600 の鍵（ファイルの権限）、root の 0600 の
+    // `/proc/sys` のエントリ（実効の uid・gid で判定）、`/proc/1/maps`（ptrace の判定）。どれも Landlock の許可の下
+    let mut cases = vec![format!("{d}/secret/key.pem")];
+    match root_only_proc_sys_entry() {
+        Some(p) => cases.push(p),
+        None => eprintln!(
+            "NOTE: no /proc/sys entry on this kernel is 0600, owned by root and readable by root; the /proc/sys case did not run"
+        ),
+    }
+    cases.push("/proc/1/maps".to_string());
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, memory(&cases[0])).unwrap();
+    // root で cargo を回さないよう、Python の参照の制御プレーン（標準ライブラリだけ）を使う
+    let cp_port = free_port();
+    let _cp = spawn_vds_control_plane(VdsControlPlane::Python, &snap, cp_port, &token, None);
+
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+transport = "rest"
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+token_file = "{d}/token"
+initial_fetch_timeout_ms = 20000
+retry_initial_ms = 100
+retry_max_ms = 500
+[security]
+drop_privileges_user = "nobody"
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64", "/proc", "{d}/www", "{d}/secret"]
+landlock_write_paths = []
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "file"
+"#
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config).unwrap();
+    mode(&cfg, 0o644);
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    let page = || http1_get(port, "/page").map(|r| (r.status, r.text())).ok();
+    // 待ちの間（降格の前）に、1 つずつ指して、そのファイルを示す拒みの行（Permission denied）が出るのを待つ
+    let rejected_at = |log: &str, path: &str| {
+        let mut at = 0;
+        for line in log.split_inclusive('\n') {
+            if line.contains("[VDS] rejected snapshot")
+                && line.contains(path)
+                && line.contains("ermission denied")
+            {
+                return Some(at);
+            }
+            at += line.len();
+        }
+        None
+    };
+    for (i, case) in cases.iter().enumerate() {
+        if i > 0 {
+            replace_file_atomically(&snap, &memory(case));
+        }
+        if !wait_until(Duration::from_secs(8), || {
+            rejected_at(&veil.log(), case).is_some()
+        }) {
+            // 拒まれずに適用されたなら、待ち受けが開いて配信している（中身の先頭だけを出す）
+            let served =
+                page().map(|(status, body)| (status, body.chars().take(80).collect::<String>()));
+            panic!(
+                "the snapshot naming {case} was not rejected during the initial wait (GET /page: {served:?})\n{}",
+                veil.log()
+            );
+        }
+    }
+    let (nobody_uid, nobody_gid) = {
+        let name = std::ffi::CString::new("nobody").unwrap();
+        // SAFETY: 有効な C 文字列を渡す。戻り値は null を確かめてから読む
+        let pw = unsafe { libc::getpwnam(name.as_ptr()) };
+        assert!(!pw.is_null(), "no user named nobody");
+        // SAFETY: null でないことを確かめた
+        unsafe { ((*pw).pw_uid, (*pw).pw_gid) }
+    };
+    let pid = veil.pid();
+    // 待ちの間（降格の前）の手伝いのスレッド: 実効とファイルの uid・gid が降格先、実と保存は root、補助グループ無し、
+    // 実効のケイパビリティは CAP_SETUID・CAP_SETGID だけ。main はまだ root
+    assert!(
+        !veil.log().contains("Dropped user privileges"),
+        "the wait ended before the checks\n{}",
+        veil.log()
+    );
+    let helper = |key: &str| {
+        thread_status_field(pid, key)
+            .into_iter()
+            .find(|(comm, _)| comm == "veil-vds-files")
+            .map(|(_, v)| v.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let (u, g) = (nobody_uid, nobody_gid);
+    assert_eq!(
+        helper("Uid"),
+        Some(format!("0 {u} 0 {u}")),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(
+        helper("Gid"),
+        Some(format!("0 {g} 0 {g}")),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(helper("Groups"), Some(String::new()));
+    assert_eq!(helper("CapEff"), Some("00000000000000c0".to_string()));
+    assert_eq!(proc_status(pid, "Uid"), ["0", "0", "0", "0"]);
+    assert!(
+        !veil.log().contains("Dropped user privileges"),
+        "the drop happened during the checks\n{}",
+        veil.log()
+    );
+    if !landlock_started(&mut veil, port) {
+        return;
+    }
+    let log = veil.log();
+    // どれも降格の前に拒み、期限が来てファイルの設定で始めた
+    let dropped = log
+        .find("Dropped user privileges")
+        .unwrap_or_else(|| panic!("privileges were not dropped\n{log}"));
+    for case in &cases {
+        let rejected = rejected_at(&log, case).unwrap();
+        assert!(
+            rejected < dropped,
+            "{case} was rejected after the drop\n{log}"
+        );
+    }
+    assert!(
+        log.contains("[VDS] no snapshot within initial_fetch_timeout_ms"),
+        "{log}"
+    );
+    assert!(!log.contains("[VDS] initial snapshot applied"), "{log}");
+    assert_eq!(page(), Some((200, "file".to_string())), "{}", veil.log());
+    let status = || {
+        http1_request(
+            cp_port,
+            "GET",
+            "/v1/status",
+            &[("Authorization", "Bearer s3cret")],
+            b"",
+        )
+        .map(|r| r.text())
+        .unwrap_or_default()
+    };
+    let s = status();
+    assert!(
+        s.contains("/proc/1/maps") && s.contains("ermission denied"),
+        "{s}\n{}",
+        veil.log()
+    );
+
+    // 降格の後: 全スレッド（VDS のファイルの手伝いを含む）の実・実効・保存・ファイルの uid・gid が降格先で、実効の
+    // ケイパビリティは無い
+    let uids = thread_status_field(pid, "Uid");
+    assert!(
+        uids.iter().any(|(comm, _)| comm == "veil-vds-files"),
+        "the VDS file thread is not running: {uids:?}"
+    );
+    for (key, want) in [("Uid", nobody_uid), ("Gid", nobody_gid)] {
+        let want = want.to_string();
+        for (comm, v) in thread_status_field(pid, key) {
+            let ids: Vec<&str> = v.split_whitespace().collect();
+            assert_eq!(
+                ids,
+                [want.as_str(); 4],
+                "{key} of thread {comm} after the drop"
+            );
+        }
+    }
+    for (comm, v) in thread_status_field(pid, "CapEff") {
+        assert_eq!(
+            v, "0000000000000000",
+            "CapEff of thread {comm} after the drop"
+        );
+    }
+
+    // 降格の後: 降格先が読めるファイルは今までどおり配信する（手伝いのスレッドは降格先として読み続ける）
+    replace_file_atomically(&snap, &memory(&format!("{d}/www/page.html")));
+    assert!(
+        wait_until(Duration::from_secs(20), || page()
+            == Some((200, "public".to_string()))),
+        "the memory route readable by the drop user was not served: {:?}\n{}",
+        page(),
+        veil.log()
+    );
+    for text in [status(), veil.log()] {
+        assert!(!text.contains(KEY), "{text}");
+    }
+}
+
+/// root の 0600 で root が読める `/proc/sys` のエントリ（実効の uid・gid で判定するので、ファイルの身元だけを変えた
+/// スレッドには読めてしまう）。よく在るものを先に見て、無ければ `/proc/sys` の下を浅く探す
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn root_only_proc_sys_entry() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let fits = |p: &std::path::Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o777 == 0o600 && m.uid() == 0)
+            && std::fs::read(p).is_ok()
+    };
+    for p in [
+        "/proc/sys/kernel/cad_pid",
+        "/proc/sys/net/ipv4/tcp_fastopen_key",
+        "/proc/sys/kernel/usermodehelper/bset",
+        "/proc/sys/kernel/usermodehelper/inheritable",
+    ] {
+        if fits(std::path::Path::new(p)) {
+            return Some(p.to_string());
+        }
+    }
+    let mut dirs = vec![(std::path::PathBuf::from("/proc/sys"), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth < 3 {
+                    dirs.push((p, depth + 1));
+                }
+            } else if fits(&p) {
+                return p.to_str().map(str::to_string);
+            }
+        }
+    }
+    None
 }
 
 // ===================== B-525: 乱数生成器の最初の利用 =====================

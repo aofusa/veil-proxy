@@ -2148,6 +2148,11 @@ pub(super) fn build_backend(
                 );
                 io::Error::new(e.kind(), error_msg)
             };
+            // B-657: memory のルートは、VDS のスナップショットの適用で Landlock の許可の外を、ファイルを調べる前に断る
+            // （在る・無いで文を変えない。`config::check_served_file`）
+            if mode.as_str() == "memory" {
+                super::check_served_file(Path::new(path), &|| format!("the memory file {path}"))?;
+            }
             // F-123: FreeBSD capability mode 下では絶対パス `fs::metadata` が禁止される
             // ため、登録済みルート dirfd 相対の `fstatat` で is_dir を判定する
             // （File ルート自身は登録ルートなので rel="." で解決される）。
@@ -2219,12 +2224,22 @@ pub(super) fn build_backend(
                                 fs::metadata(path).and_then(|m| m.modified()).ok(),
                             ),
                         };
-                    // Last-Modified は読み込んだときのファイルの更新時刻（F-287）
+                    // Last-Modified は読み込んだときのファイルの更新時刻（F-287）。B-657: クライアントへ返すファイルは
+                    // `open_served_file` で開く（VDS のスナップショットの適用では、Landlock の許可の外を断る）
                     #[cfg(not(target_os = "freebsd"))]
-                    let (data, modified) = (
-                        fs::read(path).map_err(access_err)?,
-                        fs::metadata(path).and_then(|m| m.modified()).ok(),
-                    );
+                    let (data, modified) = {
+                        use std::io::Read;
+                        let mut f = match super::open_served_file(Path::new(path), false, &|| {
+                            format!("the memory file {path}")
+                        }) {
+                            Ok(f) => f,
+                            Err(e) if e.outside => return Err(e.error),
+                            Err(e) => return Err(access_err(e.error)),
+                        };
+                        let mut v = Vec::new();
+                        f.read_to_end(&mut v).map_err(access_err)?;
+                        (v, f.metadata().and_then(|m| m.modified()).ok())
+                    };
                     let mime_type = mime_guess::from_path(path).first_or_octet_stream();
 
                     let mut content = crate::static_response::MemoryContent::new(
@@ -2234,7 +2249,7 @@ pub(super) fn build_backend(
                     );
                     // F-294: 事前圧縮した兄弟もロード時に読む（元より古い・通常のファイルでないものは使わない）
                     if !precompressed.is_empty() {
-                        content.load_precompressed(*precompressed, Path::new(path), modified);
+                        content.load_precompressed(*precompressed, Path::new(path), modified)?;
                     }
                     Ok(Backend::MemoryFile(
                         Arc::new(content),

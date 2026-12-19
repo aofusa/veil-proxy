@@ -133,8 +133,8 @@ Landlock の無い構成では何も変わらない。データプレーンに�
   longer open, create, remove or rename files (a helper thread does its file work)`。最初の版は `now runs without file access` で、言い過ぎ
   だったので見直しで直した）。
 - VDS（`src/vds.rs`・`src/vds_grpc.rs`）: `spawn_if_enabled` が通信のスレッド（`veil-vds`）と一緒に手伝い（`veil-vds-files`、`FileHelper`）を作る
-  （どちらもサンドボックスの前）。頼めるのは「`token_file` を読み直す」と「オーバーレイを当てて設定を読み直す（差し替え → `reload_config`、
-  失敗したら戻す）」の 2 つだけで、パス（`token_file`・設定のファイル）は手伝いが持つ（閉包を渡さないので、通信のスレッドは
+  （どちらもサンドボックスの前）。頼めるのは「`token_file` を読み直す」と「オーバーレイを当てて設定を読み直す（差し替え → `reload_config`〈B-657 の
+  確かめは読む所〉、失敗したら戻す）」の 2 つだけで、パス（`token_file`・設定のファイル）は手伝いが持つ（閉包を渡さないので、通信のスレッドは
   読むパスを選べない）。REST はループの頭で、gRPC はセッションのループの頭・受け取りの待ちの 0.5 秒ごと・メッセージを受けるたびに、
   `landlock_deny_files_current_thread("VDS")` を呼ぶ。mTLS の CA・証明書・鍵（`ca_cert`・`client_cert`・`client_key`）は手伝いへ
   移さず、今までどおり通信の前に 1 回だけ読む（REST は main が `spawn_if_enabled` の `HttpClient::new` で、gRPC はスレッドの始めの
@@ -227,18 +227,20 @@ Landlock の無い構成では何も変わらない。データプレーンに�
 - `b514_acme_http01_responder_starts_inside_the_sandbox`: ACME の置き場所を全体の Landlock の許可の外（別の一時ディレクトリ）に置いた。
   アカウントの鍵を書けるのは Landlock の外の手伝いだけになる（前は許可の下で、発行のスレッドが書いても通った）。`veil-acme` の
   no_new_privs の 1 は全体の Landlock を継いだことしか示さないとコメントに書いた。
-- 飛ばさずに失敗させる構え（`VEIL_E2E_REQUIRE_LANDLOCK=1`）: Landlock の自己完結型 E2E（`f345_`・`b508_`・`b514_`）は、
+- 飛ばさずに失敗させる構え（`VEIL_E2E_REQUIRE_LANDLOCK=1`）: Landlock の自己完結型 E2E（`f345_`・`b508_`・`b514_`、B-657 の `b657_`）は、
   Landlock が無い・一時ディレクトリが既定の許可の下にあるときに飛ばしていた。`VEIL_E2E_REQUIRE_ROOT` と同じく、この変数が `1` なら失敗に
   する（`privilege_tests.rs` の `landlock_cannot_run`）。単体の子プロセスの試験も同じ（`landlock_child::unavailable` が終了コード 1）。
-  GitHub の nightly の `standalone-e2e`・`privileged-e2e` と、`ci.yml` の単体の job で設定した（ランナーは Landlock が使える）。
+  GitHub の nightly の `standalone-e2e`・`privileged-e2e` と、`ci.yml` の単体の job で設定した（ランナーは Landlock が使える）。この構えは
+  B-657 の試験にも効くが、F-345 の試験が大半なので F-345 の側に入れた。
 - rustdoc（`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features full,api`）: 公開の項目から `pub(crate)` の
   項目へのリンク（`HttpClient::with_tls_config`・`FileHelper`）で落ちていた。リンクでなくコードの書体にした。
   part 2 で足したほかのリンクも見直し、`pub(crate)` から private の `resolver` へのリンクもコードの書体にした。
-- 結果（2026-12-14、aofish の WSL2 の Linux 6.6。Landlock が効く）: この木で `cargo fmt --check`、clippy `--all-targets -D warnings`
-  （`full`・`--no-default-features`）、上の rustdoc が通った。単体と自己完結型 E2E は、この変更を含む木で `VEIL_E2E_REQUIRE_LANDLOCK=1` を
-  付けて回した: 単体は `--features full` の関係する 337 本・`--no-default-features --features vds` の 987 本・`acme` の 770 本が通り、子プロセスの
-  3 本（B-230・B-514・F-345）は飛ばさずに走った。E2E は変えた試験（`f345_` の 3 本・`b508_vds`・`b514_acme`）が io_uring と epoll の両方で
-  通り、`f345_`・`b514_acme` を続けて 20 回ずつ回して両方とも 20/20（Landlock を飛ばした回は 0）。`vds` だけ・`acme` だけの clippy も、この変更を含む木で通った。
+- 結果（2026-12-14、aofish の WSL2 の Linux 6.6。Landlock が効く。B-657 の見直しと合わせた木）: `cargo fmt --check`、clippy
+  `--all-targets -D warnings`（`full`・`--no-default-features`・`vds` だけ・`acme` だけ）、上の rustdoc が通った。単体は
+  `VEIL_E2E_REQUIRE_LANDLOCK=1` で、`--features full` の関係する 337 本・`--no-default-features --features vds` の 987 本・`acme` の 770 本が
+  通り、子プロセスの 3 本（B-230・B-514・F-345）は飛ばさずに走った。自己完結型 E2E も `VEIL_E2E_REQUIRE_LANDLOCK=1` で、変えた試験
+  （`f345_` の 3 本・`b508_vds`・`b514_acme`・`b657_vds`）が io_uring と epoll の両方で通り、`f345_`・`b657_`・`b514_acme` を続けて 20 回ずつ
+  回して両方とも 20/20（Landlock を飛ばした回は 0）。F-345 だけの木でも fmt・clippy（`full`・`--no-default-features`）・rustdoc が通った。
 
 ## 見直し（3 回目、2026-12-14）
 
@@ -286,10 +288,15 @@ Landlock の無い構成では何も変わらない。データプレーンに�
 - 試験の直し（最初の検証で分かった）: `resolver_threads_read_only_the_name_resolution_files` の 2 つ目の部分は、子のスレッドを作ってすぐ
   main が `apply_landlock` を呼んだので、スレッドの「サンドボックスの前」の確認（何もしない・外を読める）が ruleset ができた後に走る回が
   あった（21 回中 4〜5 回落ちた）。スレッドが確かめ終えたのを main が待ってからサンドボックスを掛ける。
-- 結果（2026-12-14、aofish の WSL2 の Linux 6.6。Landlock が効く。F-345 だけの木）: `cargo fmt --check`、clippy `--all-targets -D warnings`
-  （`full`・`full,epoll`・`--no-default-features`）、rustdoc（`--no-default-features --features full,api`）が通った。単体は
-  `VEIL_E2E_REQUIRE_LANDLOCK=1` で `ctrl_http::`・`security::`・`vds::`・`acme::`・`config::sandbox_paths::`（io_uring 82 本・epoll 83 本）、
-  自己完結型 E2E も `VEIL_E2E_REQUIRE_LANDLOCK=1` で `f345_`・`b508_`・`b522_`・`b514_`・`static_root_reload_tests::`（20 本）が io_uring と
-  epoll の両方で通った。新しい試験の 20 回ずつの繰り返し（両方で 20/20）・全部の E2E と特権の E2E（両方で 5/5）は、後の修正と合わせた木で回した。
+- 結果（2026-12-14、aofish の WSL2 の Linux 6.6。Landlock が効く。B-657 の 3 回目と合わせた木）: `cargo fmt --check`、clippy
+  `--all-targets -D warnings`（`full`・`full,epoll`・`--no-default-features`。最後の直しの後に `full`・`--no-default-features`・`full,api` を
+  もう一度）、rustdoc（`--no-default-features --features full,api`）が通った。単体は `VEIL_E2E_REQUIRE_LANDLOCK=1` で、関係するモジュールの
+  io_uring 184 本・epoll 185 本が通り、新しい試験（`ctrl_http::tests` の 5 本・`security::landlock_resolver_tests` の 3 本と B-657 の 5 本）を
+  io_uring・epoll・`full,api` で 20 回ずつ回して 20/20。自己完結型 E2E も `VEIL_E2E_REQUIRE_LANDLOCK=1` で全部（3 つに分けた）が io_uring と
+  epoll の両方で通り、変えた試験（`f345_`・`b657_`・`b508_`・`b522_`・`static_root_reload_tests::` の 20 本）を 20 回ずつ回して両方とも
+  20/20。特権の E2E（root・新しい netns・`VEIL_E2E_REQUIRE_ROOT=1`・`--test-threads=1`。nightly の形）も両方で 5/5。F-345 だけの木でも
+  fmt・clippy（`full`・`full,epoll`・`--no-default-features`）・rustdoc、単体（`ctrl_http::`・`security::`・`vds::`・`acme::`・
+  `config::sandbox_paths::`。io_uring 82 本・epoll 83 本）、自己完結型 E2E（`f345_`・`b508_`・`b522_`・`b514_`・`static_root_reload_tests::` の
+  20 本、両方）が通った。
   戻した証拠: `RESOLVER_THREADS` を 1 にすると `a_stuck_lookup_does_not_hold_up_the_next_one` が「a second lookup waited behind the
   stuck one」で落ちる。Pebble の E2E は Docker が要るので回していない（nightly の `privileged-e2e`）。
