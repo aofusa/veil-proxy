@@ -23,11 +23,16 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 
 同じバイナリの実行時の切り替えは `--base-env`・`--new-env` で片側だけに環境変数を渡して比べる（B-339）。IP 制限のあるルート
 （`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。`--wasm` は転送のルートに
-Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` のルート（`/baseline11`）の行を足す（F-336）。
+Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` のルート（`/baseline11`）の行を足す（F-336）。`--compressed`・
+`--precompressed` は圧縮するルート（`/z/`）・事前圧縮した兄弟のあるルート（`/pc/`）と、gzip を受け付ける要求の
+`*_zfile_54k`・`*_pcfile_54k` の行を足す（静的配信のキャッシュの経路。F-361）。`--content-only` は open_file_cache の無い
+File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k` の行を足す（HTTP/2・HTTP/3 が要求ごとに本体を読んで同じ版を
+入れ直す経路。F-361 の見直し）。
 """
 
 import argparse
 import csv
+import gzip
 import os
 import re
 import shutil
@@ -85,11 +90,30 @@ def cases():
         ("h2_wasm_respond", "h2load", f"https://127.0.0.1:{TLS}{path}"),
         ("h3_wasm_respond", "h3load", f"https://127.0.0.1:{TLS}{path}"),
     ]
+    # `--compressed` のときだけ: 圧縮するルート（`/z/`）の 54KB の文書を gzip を受け付ける要求で取る（圧縮結果のキャッシュに
+    # 当たる）。`--precompressed` のときだけ: 事前圧縮した兄弟（`index.html.gz`）のあるルート（`/pc/`）を同じ要求で取る（兄弟の
+    # 表と兄弟の open_file_cache・本体のキャッシュに当たる。F-361）
+    # `--content-only` のときだけ: open_file_cache の無い File のルート（`/c/`）の 54KB の文書（gzip を受け付けない）
+    for kind, prefix in (("zfile", "/z/"), ("pcfile", "/pc/"), ("cfile", "/c/")):
+        clear = f"http://127.0.0.1:{CLEAR}{prefix}index.html"
+        tls = f"https://127.0.0.1:{TLS}{prefix}index.html"
+        out += [
+            (f"h1_{kind}_54k", "wrk", clear),
+            (f"h1tls_{kind}_54k", "wrk", tls),
+            (f"h2c_{kind}_54k", "h2load", clear),
+            (f"h2_{kind}_54k", "h2load", tls),
+            (f"h3_{kind}_54k", "h3load", tls),
+        ]
     return out
 
 
+def accepts_gzip(name):
+    """gzip を受け付ける要求で取るケースか（`--compressed`・`--precompressed` の行）。"""
+    return "_zfile_" in name or "_pcfile_" in name
+
+
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
-                 wasm_reuse=True):
+                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -138,6 +162,46 @@ type = "Respond"
 status = 200
 body = "ok"
 """ if wasm else ""
+    # `--compressed`・`--precompressed` のルート（付けなければ構成は前と同じ）
+    compressed_route = f"""
+[[route]]
+[route.conditions]
+path = "/z/*"
+[route.action]
+type = "File"
+path = "{work}/zw/"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+[route.compression]
+enabled = true
+preferred_encodings = ["gzip"]
+gzip_level = 1
+min_size = 1024
+{route_cache}""" if compressed else ""
+    precompressed_route = f"""
+[[route]]
+[route.conditions]
+path = "/pc/*"
+[route.action]
+type = "File"
+path = "{work}/pcw/"
+precompressed = ["gzip"]
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+{route_cache}""" if precompressed else ""
+    # `--content-only`: 静的配信のルートと同じ文書を、open_file_cache を切ったルートで配る（本体のキャッシュはグローバルの値）
+    content_route = f"""
+[[route]]
+[route.conditions]
+path = "/c/*"
+[route.action]
+type = "File"
+path = "{work}/www/"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+[route.open_file_cache]
+enabled = false
+""" if content_only else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -174,7 +238,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{respond_route}
+{respond_route}{compressed_route}{precompressed_route}{content_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -213,9 +277,17 @@ http {{
 """)
 
 
-def prepare(work, h2_post=False):
+def prepare(work, h2_post=False, compressed=False, precompressed=False):
     www, up = work / "www", work / "up"
     www.mkdir()
+    # 圧縮の効く 54KB の文書（`--compressed`・`--precompressed`）。兄弟は元のファイルの後に書く（古い兄弟は使わない）
+    text = b"".join(b"<p>veil %d lorem ipsum dolor sit amet</p>\n" % i for i in range(2000))[:BODY_54K]
+    for flag, d in ((compressed, work / "zw"), (precompressed, work / "pcw")):
+        if flag:
+            d.mkdir()
+            (d / "index.html").write_bytes(text)
+    if precompressed:
+        (work / "pcw" / "index.html.gz").write_bytes(gzip.compress(text, 6, mtime=0))
     (up / "p").mkdir(parents=True)
     (work / "nginx-tmp").mkdir()
     # 静的配信と上流で根を分ける（ルートを間違えると 404 で errs に出る）。上流は接頭辞の有無のどちらでも返す
@@ -266,16 +338,21 @@ def load_cmd(args, name, tool, url, secs):
     pin = ["taskset", "-c", args.proxy_load_cpus if proxied else args.load_cpus]
     t = str(args.proxy_load_threads if proxied else args.load_threads)
     if tool == "wrk":
-        return pin + ["wrk", "-t", t, "-c", str(args.conns), "-d", f"{secs}s", "--latency", url], lambda out: parse_wrk(out, secs)
+        gz = ["-H", "Accept-Encoding: gzip"] if accepts_gzip(name) else []
+        return pin + ["wrk", "-t", t, "-c", str(args.conns), "-d", f"{secs}s", "--latency"] + gz + [url], \
+            lambda out: parse_wrk(out, secs)
+    gz = ["-H", "accept-encoding: gzip"] if accepts_gzip(name) else []
     if tool == "h2load":
-        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), url], parse_h2load
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] + gz + [url], \
+            parse_h2load
     if tool == "h2load-post":
         return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), "-d",
                       str(args.post_body), url], parse_h2load
     if Path(args.h3load).name.startswith("h2load"):
-        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs),
-                      url], parse_h2load
-    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-d", str(secs), url], parse_h2load
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] \
+            + gz + [url], parse_h2load
+    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-d", str(secs)] + gz + [url], \
+        parse_h2load
 
 
 def run_load(cmd, parse):
@@ -515,6 +592,15 @@ def main():
                     help="attach this Proxy-Wasm module (.wasm or .wat) to the /p/ route and add the *_wasm_respond cases "
                          "(a Respond route at /baseline11 with the module)")
     ap.add_argument("--wasm-no-reuse", action="store_true", help="run the --wasm module without instance_reuse")
+    ap.add_argument("--compressed", action="store_true",
+                    help="add a File route that compresses (/z/, gzip level 1) and the *_zfile_54k cases (requests accept gzip; "
+                         "the compressed result cache is hit)")
+    ap.add_argument("--precompressed", action="store_true",
+                    help="add a File route with a precompressed sibling (/pc/, index.html.gz) and the *_pcfile_54k cases "
+                         "(requests accept gzip)")
+    ap.add_argument("--content-only", action="store_true",
+                    help="add a File route without open_file_cache (/c/, the content cache stays on) and the *_cfile_54k cases "
+                         "(HTTP/2 and HTTP/3 read the file and put the same version again on every request)")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
@@ -528,7 +614,9 @@ def main():
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
     selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
-                and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)]
+                and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
+                and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
+                and ("_cfile_" not in c[0] or args.content_only)]
     # 前の実行の nginx が残っていると、こちらの起動は bind で失敗しても wait_port は残りの応答で通り、`--backend-*` の効かない
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
@@ -537,11 +625,12 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
-        prepare(work, args.h2_post)
+        prepare(work, args.h2_post, args.compressed, args.precompressed)
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
-                     args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse)
+                     args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
+                     args.compressed, args.precompressed, args.content_only)
         nginx_conf = work / "nginx.conf"
         write_nginx(nginx_conf, work, args.backend_workers, args.h2_post)
         backend = subprocess.Popen(

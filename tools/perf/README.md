@@ -451,6 +451,10 @@ python3 tools/perf/proxy_ab.py --base target-uring/release/veil --new target-uri
 python3 tools/perf/proxy_ab.py --base A --new B --ip-restriction --h2-post --cases '_proxy_|_post100k$'
 # 転送のルートに Proxy-Wasm のモジュールを付け、モジュールの付いた Respond のルート（/baseline11）の行を足す（F-336）
 python3 tools/perf/proxy_ab.py --base A --new B --wasm tests/fixtures/wasm/baseline_filter.wasm --cases '_proxy_3b$|_wasm_'
+# 圧縮するルート（/z/）と事前圧縮した兄弟のあるルート（/pc/）の行を足す（gzip を受け付ける要求。静的配信のキャッシュの経路。F-361）
+python3 tools/perf/proxy_ab.py --base A --new B --compressed --precompressed --cases '_zfile_|_pcfile_'
+# open_file_cache の無い File のルート（/c/。本体のキャッシュは有効）の行を足す（要求ごとに同じ版を入れ直す経路。F-361）
+python3 tools/perf/proxy_ab.py --base A --new B --content-only --cases '_cfile_'
 
 # サーバが律速になる条件（下の注意を参照）
 python3 tools/perf/proxy_ab.py --base A --new B --server-cpus 0-3 --threads 4 --load-cpus 4-13 --load-threads 10 \
@@ -497,6 +501,13 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
   HEADERS の後の DATA で送るので、HTTP/2 の下見（`h2_route_streaming_plan`）とストリーミングの本文の中継を通る。転送のルートが
   POST を受け、上流の nginx は `error_page 405 =200 $uri;` で本文を読み捨てて 3B のファイルを返す。どちらのオプションも、
   付けなければ構成は前と 1 バイトも変わらない。
+- `--compressed` は `/z/` の File ルート（`[route.compression]` の gzip のレベル 1）と `*_zfile_54k` の行を、`--precompressed` は
+  `/pc/` の File ルート（`precompressed = ["gzip"]` と `index.html.gz`）と `*_pcfile_54k` の行を足す。どちらの行も負荷のツールが
+  `Accept-Encoding: gzip` を付ける（圧縮結果のキャッシュ・事前圧縮の兄弟の表と兄弟の open_file_cache・本体のキャッシュに当たる経路。
+  F-361）。文書は圧縮の効く 54KB の HTML で、付けなければ構成は前と 1 バイトも変わらない。
+- `--content-only` は `/c/` の File ルート（静的配信のルートと同じ文書。`[route.open_file_cache] enabled = false`）と
+  `*_cfile_54k` の行を足す。open_file_cache が当たらないので、HTTP/2・HTTP/3 は要求ごとにファイルを開いて読み、本体の
+  キャッシュへ同じ版を入れ直す（F-361 の見直しで、入れ直しが表を読むだけになった経路）。付けなければ構成は前と同じ。
 - 転送の行の上流は veil より速くないといけない。nginx が同じ物理コアの 2 スレッドだけだと、nginx 直でも 8 万 rps で飽和して、大きさにもプロトコルにも
   関係なく 6〜7 万に揃う（veil は 6 割しか動かず、比べられない）。物理コア 2 つの 4 ワーカーなら nginx 直で 28 万、転送で 20 万を超える。
   `listen` の `reuseport` を外すとワーカーの負荷が偏る。行が頭打ちに見えたら、上流へ直接 wrk を当てて確かめる。

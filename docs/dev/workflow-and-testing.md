@@ -169,6 +169,22 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - クライアントが閉じた HTTP/3 接続の後始末（アクセスログの行・メトリクス）を待つ試験は、veil が接続を片付ける時刻で上限を決める。
   CONNECTION_CLOSE を受けたら draining（3×PTO。混んだ機械では RTT の標本で数秒）の後、取りこぼしたらアイドルの期限（既定 30 秒）の
   後なので、その試験だけ `[http3] max_idle_timeout` を短くして待ちをそれより長く取り、要求の間はクライアントの PING で保つ（B-678）。
+- 静的配信のキャッシュの単体試験は、ワーカーを自前の `cache::local::Local`（`Local::new()` と `make_worker(種)`）と自前の
+  共有の表で模し、`*_in` の関数に渡す（スレッドローカルの索引は同じスレッドの前の試験のものが残る。複数のワーカーは複数の
+  `Local` で模せる）。上限の試験は、複数のスレッドを `Barrier` で揃えて上限のちょうどで入れ、数 = 表の中身の和 = 上限を見る（F-361・B-690）。
+- 鍵の比べ（ハッシュの衝突）の試験は、試験だけの写しでなく実際に引く関数を通す（`At::with_hash` で 2 つの鍵を索引の同じ位置に
+  置く）。比べを消した変異体で落ちることを確かめる（F-361 の見直し 7）。死んだ数（`DEATHS`）はプロセスに 1 つで並行する試験も
+  動かすので、試験はスレッドごとの数（`local::deaths_noted_here()`）の差を見る。ワーカーの `Local` を作らずに `ThisThread` を
+  使う試験（兄弟の probe が `ThisThread` の open_file_cache を引く経路など）は、新しいスレッドで `enter_worker()` してから回す
+  （試験のスレッドのスレッドローカルを汚さない）。
+- 単体試験は、開いたファイル記述子の上限（`RLIMIT_NOFILE` のソフトの値）が OpenBSD の既定の **128** より大きいことを前提に
+  しない。1 つの試験が同時に開いたままにする fd は **64 件まで**にする（同じ試験のバイナリの試験は並行して 1 つの上限を分け合う。
+  単体試験のバイナリは、自己完結型 E2E の入口〈B-359〉と違って上限を引き上げない）。大きな件数が要る確かめ（索引の上限・見回りの
+  予算など）は、fd を持たない中身（本体・圧縮結果のエントリ、試験用の `Held`）で書き、fd を持つ経路の配線は少ない件数で確かめる
+  （F-361 の `a_lowered_bound_*`。600 件の open_file_cache を開いたままにした試験が OpenBSD の仮想機械で EMFILE になった）。
+- inode の番号の使い回しを再現する試験は、消す前に open_file_cache のエントリを外して fd を閉じる（開いている間は番号が空かない）。
+  使い回すかはファイルシステムによる（tmpfs・btrfs は使い回さない）ので、確かめられなかったときは出力に印を出し、緑だけで確かめた
+  ことにしない（`B-624: not exercised` が無いことを見る。B-624）。
 - E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
 - 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・
@@ -212,4 +228,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   （epoll の `h1_proxy_3b` +42 → +20、io_uring +18 → -1）が、`--profile dist`（fat LTO・codegen-units 1）では 0〜9 だった
   （+27 → +26、+24 → +22）。数十命令の差は dist のバイナリで判断し（dist の A/A も取る。シンボルは
   `CARGO_PROFILE_DIST_STRIP=none` で残す）、リリースの数を横に並べて報告する。
+- 静的配信のキャッシュの経路は `proxy_ab.py --compressed --precompressed`（圧縮結果のキャッシュ・事前圧縮の兄弟の表に当たる
+  `*_zfile_54k`・`*_pcfile_54k`。負荷のツールが gzip を受け付ける）と `_file_` の行で測る。ワーカーの索引の費用（1 ワーカーと N
+  ワーカーの差）は `alloc-stats` のビルドの `veil_alloc_live_bytes` で、全部のワーカーが全部のファイルを引いた後に見る
+  （`[performance] concentrate_connections = false`。集めると一部のワーカーしか引かない。F-361）。
 - `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。

@@ -55,6 +55,10 @@ pub mod precompressed;
 // 静的ファイルを丸ごと読んでいる量の上限（B-321・B-427。`cache` の有無で同じ）
 mod inflight;
 
+// F-361: 静的配信のキャッシュのワーカーごとの索引（共有の表のエントリへの、ワーカーの参照）
+#[cfg(feature = "cache")]
+pub(crate) mod local;
+
 // DashMap依存モジュール（cache feature 有効時のみ）
 #[cfg(feature = "cache")]
 mod content_cache;
@@ -89,15 +93,20 @@ pub use policy::{CacheControl, CachePolicy, VaryResult};
 
 pub use root::{At, RootBinding, RootKind, RootRef, RootSlot, StaticRoot};
 
+/// 静的配信のキャッシュのワーカーの索引の鍵（ルートのハンドルの id と名前のハッシュ。スレッドごとの種で求め、そのスレッドの
+/// 中だけで使う。F-361）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyHash(pub(crate) u64);
+
 // cache feature 有効時のみ公開
 #[cfg(feature = "cache")]
 pub use content_cache::{
     clear as clear_content_cache, configure_global_static_content_cache,
-    effective_static_content_cache_config, get_cached as get_cached_content_cache,
-    hits as content_cache_hits, insert_bytes as insert_content_cache_bytes,
-    invalidate as invalidate_content_cache, len as content_cache_len,
-    misses as content_cache_misses, static_file_cache_watch_enabled, StaticContentCacheConfig,
-    StaticContentCacheRouteConfig,
+    configure_static_index_bounds, effective_static_content_cache_config,
+    get_cached as get_cached_content_cache, hits as content_cache_hits,
+    insert_bytes as insert_content_cache_bytes, invalidate as invalidate_content_cache,
+    len as content_cache_len, misses as content_cache_misses, static_file_cache_watch_enabled,
+    StaticContentCacheConfig, StaticContentCacheRouteConfig,
 };
 #[cfg(feature = "cache")]
 pub use disk::DiskCache;
@@ -106,7 +115,7 @@ pub(crate) use file_cache::global_max_entries as open_file_cache_global_max_entr
 #[cfg(feature = "cache")]
 pub use file_cache::{
     configure_global_open_file_cache, get_file_cache, get_file_info_with_config,
-    invalidate_file_cache, open_file_cache_watch_enabled, CachedFileInfo, OpenFileCache,
+    invalidate_file_cache, open_file_cache_watch_enabled, CachedFileInfo, FileEntry, OpenFileCache,
     OpenFileCacheConfig,
 };
 #[cfg(feature = "cache")]
@@ -207,10 +216,21 @@ pub struct FileVersion {
 /// 再現可能なビルド）。版を大きさと更新時刻だけで比べると、前のファイルの fd（B-348）・本体（B-496）を引き継ぎ、
 /// 監視が付け替えを捉えた後も前のリリースの中身を返し続けた。inode の番号を取れない OS（Windows）は 0 のまま
 /// （大きさと更新時刻だけで比べる。以前と同じ）
+///
+/// B-624: 変更時刻（ctime。秒とナノ秒）も持つ。ext4 等は消したファイルの inode の番号をすぐ次に作るファイルに使うので、
+/// 消して同じ名前で作り直したファイル（`rm a.js && cp -p new.js a.js`）は、大きさと更新時刻が同じなら装置と inode まで
+/// 前のファイルと同じになった。変更時刻は利用者が戻せない（作った時・属性を変えた時にカーネルが今の時刻にする）ので、
+/// 作り直したファイルは別のファイルになる。値は開いたときの `fstat`・`statx` の結果にあり、syscall は増えない。
+/// Windows は変更時刻の代わりに作成時刻（FILETIME）を持つ（NTFS は同じ名前を 15 秒の中で作り直すと前の作成時刻を
+/// 引き継ぐので、その間の作り直しは見分けない）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileId {
     dev: u64,
     ino: u64,
+    /// 変更時刻の秒（unix の `st_ctime`。Windows は作成時刻の FILETIME〈100 ns 単位〉）
+    changed_secs: i64,
+    /// 変更時刻のナノ秒（unix の `st_ctime_nsec`。Windows は 0）
+    changed_nsecs: u32,
 }
 
 impl FileId {
@@ -223,9 +243,19 @@ impl FileId {
             Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                changed_secs: meta.ctime(),
+                changed_nsecs: meta.ctime_nsec() as u32,
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                changed_secs: meta.creation_time() as i64,
+                ..Self::default()
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = meta;
             Self::default()
@@ -235,16 +265,28 @@ impl FileId {
     /// テスト用: inode の番号だけを決めた値
     #[cfg(all(test, feature = "cache"))]
     pub(crate) fn for_test(ino: u64) -> Self {
-        Self { dev: 0, ino }
+        Self {
+            ino,
+            ..Self::default()
+        }
     }
 
-    /// `statx(2)` の値から（[`Self::of`] と同じ値になるよう、装置の番号は `st_dev` と同じ形に組み立てる）
+    /// `statx(2)` の値から（[`Self::of`] と同じ値になるよう、装置の番号は `st_dev` と同じ形に組み立てる。変更時刻は
+    /// `stx_ctime`）
     #[cfg(target_os = "linux")]
     #[inline]
-    pub fn from_statx(dev_major: u32, dev_minor: u32, ino: u64) -> Self {
+    pub fn from_statx(
+        dev_major: u32,
+        dev_minor: u32,
+        ino: u64,
+        changed_secs: i64,
+        changed_nsecs: u32,
+    ) -> Self {
         Self {
             dev: libc::makedev(dev_major, dev_minor),
             ino,
+            changed_secs,
+            changed_nsecs,
         }
     }
 }
@@ -376,6 +418,14 @@ impl CachedFileInfo {
     #[inline]
     pub fn shared_file(&self) -> Option<&std::sync::Arc<std::fs::File>> {
         self.shared_file.as_ref()
+    }
+
+    /// HTTP/1.1 が送る fd（通常のファイルだけ。`cache` 版と同じ形）
+    #[inline]
+    pub fn io_file(&self) -> Option<crate::runtime::io::File> {
+        self.shared_file
+            .as_ref()
+            .map(|f| crate::runtime::io::File::from_shared(std::sync::Arc::clone(f)))
     }
     pub fn is_valid(&self, _max_age: std::time::Duration) -> bool {
         false
@@ -549,6 +599,13 @@ pub struct StaticContentCacheRouteConfig {
 pub fn configure_global_static_content_cache(_cfg: &StaticContentCacheConfig) {}
 
 #[cfg(not(feature = "cache"))]
+pub fn configure_static_index_bounds<'a>(
+    _global: &StaticContentCacheConfig,
+    _routes: impl IntoIterator<Item = &'a StaticContentCacheRouteConfig>,
+) {
+}
+
+#[cfg(not(feature = "cache"))]
 pub fn effective_static_content_cache_config(
     _route: Option<&StaticContentCacheRouteConfig>,
 ) -> StaticContentCacheConfig {
@@ -571,7 +628,6 @@ pub async fn get_cached_content_cache(
 pub fn insert_content_cache_bytes(
     _at: At<'_>,
     _data: bytes::Bytes,
-    _mime: std::sync::Arc<str>,
     _cfg: &StaticContentCacheConfig,
     _version: FileVersion,
 ) {

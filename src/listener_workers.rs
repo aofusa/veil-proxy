@@ -39,7 +39,12 @@ where
 {
     thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
-        .spawn(f)
+        .spawn(move || {
+            // F-361: このスレッドは静的配信のキャッシュの索引を持つ（データプレーンのワーカーだけ）
+            #[cfg(feature = "cache")]
+            crate::cache::local::enter_worker();
+            f()
+        })
         .expect("failed to spawn I/O worker thread")
 }
 

@@ -331,19 +331,36 @@ keyed by the directory the route opened, the name below it, the encoding and the
 by a reload never serves an old result). It has no
 switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]`, and is dropped together with
 the body entry whenever that entry is invalidated or replaced (mtime revalidation, expiry, a failed read), so a
-request never gets a compressed copy of old content. A compressed result is used only for the same file (device and
-inode, size and modification time; Windows compares the size and modification time only), so a file replaced by
-renaming another one over it is compressed again, even when its body is too large for `[static_file_cache]` and it
-has the same size and modification time as the old one. A file deleted and then created again can get the inode
-number of the old one: with the same size and modification time (`cp -p`, `tar -x` of a reproducible build) the old
-compressed result is used until `valid_duration_secs` runs out or the route's `watch` sees the change. Deploy by
-writing a new file and renaming it into place, or turn on `watch`. HTTP/1.1 uses the same cache. Proxied responses
-are never cached this way.
+request never gets a compressed copy of old content. A compressed result, a cached body and the record of which
+precompressed siblings exist are used only for the same file: the same size and modification time, and the same
+device, inode and change time (ctime) on Linux, the BSDs and macOS. A file replaced by renaming another one over it,
+or deleted and created again, is therefore read and compressed again, even when it has the same size and modification
+time as the old one (`cp -p`, `tar -x` of a reproducible build) and the file system gave it the old inode number (ext4
+does). Windows compares the creation time in place of the inode and change time, but NTFS gives a file created or
+renamed under a name removed less than 15 seconds earlier the creation time of the removed file, so there a file
+replaced with the same size and modification time is told apart only by the route's `watch`, or once
+`valid_duration_secs` runs out. HTTP/1.1 uses the same cache. Proxied responses are never cached this way.
 
 Every static cache entry (open file, body, compressed result, which precompressed siblings exist) belongs to the
 directory it was opened through. Two routes whose directories overlap (`/` → `/var/www` and `/app/` →
 `/var/www/app`) keep separate entries for the same file, so one route never gets an entry the other route opened, and
 a directory opened after a link switch or a reload starts with no entries.
+
+The limits (`[static_file_cache]` `max_entries` and `max_total_bytes`, `open_file_cache_max_entries` and the route
+settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A route's
+`[route.open_file_cache] max_entries` above `open_file_cache_max_entries` counts as `open_file_cache_max_entries`, for
+the record of precompressed siblings too. Each worker
+keeps its own index of the entries it has used, so a hit takes no lock. The index holds references, not copies: the
+bodies and compressed results are stored once, and each worker adds roughly 160 bytes for each entry it has used. An entry that leaves a cache (replaced, read
+again after it expired, dropped at the limit, or dropped because its route's directory changed) keeps its memory, and
+for `open_file_cache` its file descriptor, until each worker that used it lets it go: when the worker next asks for
+that name, within about a second while it serves static requests, and when it is idle (an HTTP/1.1 and HTTP/2 worker
+that has had no new connection for a second, an HTTP/3 worker that has had no packet to read). The worker hands the
+last reference to a background thread, which closes the descriptor and frees the memory. A worker that stops serving
+static files but never goes idle keeps what it holds, at most the largest limit of each cache (for bodies and
+compressed results, the largest `max_entries` and `max_total_bytes` among `[static_file_cache]` and the routes'
+`[route.static_file_cache]`), so the descriptors open for `open_file_cache` can reach `open_file_cache_max_entries` plus
+up to that many for each such worker.
 
 ## Static File Caches Follow Disk Changes
 

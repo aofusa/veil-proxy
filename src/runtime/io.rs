@@ -199,10 +199,24 @@ pub struct File {
     inner: FileInner,
 }
 
-/// 所有する fd か、open_file_cache と共有する fd（静的配信の fd キャッシュ）か。
+/// 所有する fd か、open_file_cache と共有する fd（静的配信の fd キャッシュ）か、ワーカーの索引のエントリが持つ fd か。
 enum FileInner {
     Owned(std::fs::File),
     Shared(std::sync::Arc<std::fs::File>),
+    /// F-361: ワーカーの索引のエントリから借りた fd（複製・破棄はこのスレッドの参照カウントだけ）
+    Local(std::rc::Rc<dyn LocalFd>),
+}
+
+/// ワーカーのスレッドの中だけで貸し借りする、開いた fd の持ち主（F-361。静的配信のキャッシュのワーカーの索引のエントリ）。
+///
+/// fd を使うのは、持ち主を持つ間のオフセットを明示した同期の読み取り（`pread`・`sendfile`）だけで、カーネルの非同期の
+/// 操作（io_uring）に渡さない。ページキャッシュに無い範囲を offload で読むときは [`LocalFd::shared`] の共有の参照を
+/// 閉包に渡す
+pub trait LocalFd {
+    /// 開いた fd
+    fn file(&self) -> &std::fs::File;
+    /// 別のスレッドへ渡す共有の参照（offload で読むとき）
+    fn shared(&self) -> std::sync::Arc<std::fs::File>;
 }
 
 impl FileInner {
@@ -211,6 +225,7 @@ impl FileInner {
         match self {
             FileInner::Owned(f) => f,
             FileInner::Shared(f) => f,
+            FileInner::Local(f) => f.file(),
         }
     }
 }
@@ -232,6 +247,15 @@ impl File {
     pub fn from_shared(file: std::sync::Arc<std::fs::File>) -> Self {
         Self {
             inner: FileInner::Shared(file),
+        }
+    }
+
+    /// ワーカーの索引のエントリが持つ fd を借りる（[`Self::from_shared`] と同じく open/close を伴わない。参照カウントは
+    /// このスレッドの中だけ。F-361）
+    #[inline]
+    pub fn from_local(file: std::rc::Rc<dyn LocalFd>) -> Self {
+        Self {
+            inner: FileInner::Local(file),
         }
     }
 
@@ -304,6 +328,7 @@ impl File {
     async fn read_offloaded(&self, offset: u64, len: usize, exact: bool) -> io::Result<Vec<u8>> {
         let file = match &self.inner {
             FileInner::Shared(f) => std::sync::Arc::clone(f),
+            FileInner::Local(f) => f.shared(),
             FileInner::Owned(f) => std::sync::Arc::new(f.try_clone()?),
         };
         crate::runtime::offload::offload(move || {

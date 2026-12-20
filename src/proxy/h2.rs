@@ -4729,21 +4729,17 @@ pub(super) async fn h2_sendfile(
     // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
     // 使うかの確かめにも使う）
     let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
-    let first_result = cache::get_static_file_with_content(
-        cache::At::new(&root, rel),
-        open_file_cache_config,
-        &content_cfg,
-    )
-    .await;
+    // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
+    let at = cache::At::new(&root, rel).hashed();
+    let first_result =
+        cache::get_static_file_with_content(at, open_file_cache_config, &content_cfg).await;
 
     // F-169: 圧縮結果キャッシュのキーに使う「実際に配信する名前」（ディレクトリで index ファイルへフォールバックした
-    // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
+    // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。
+    // F-361: エントリ（MIME・検証子）は要求が持つ参照から借りる（ワーカーの索引の参照なら複製はこのスレッドの参照カウントだけ）
     let idx_rel: String;
-    let (mime_type, validators, data, served_rel, file_id) = match first_result {
-        Some(cache::StaticFileOutcome::File(info, data)) => {
-            let id = info.version().id;
-            (info.mime_type, info.validators, data, rel, id)
-        }
+    let (info, data, served_at) = match first_result {
+        Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
             return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -4759,21 +4755,15 @@ pub(super) async fn h2_sendfile(
                 idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
                 &idx_rel
             };
+            let idx_at = cache::At::new(&root, index_rel).hashed();
             let idx = if is_dir {
-                cache::get_static_file_with_content(
-                    cache::At::new(&root, index_rel),
-                    open_file_cache_config,
-                    &content_cfg,
-                )
-                .await
+                cache::get_static_file_with_content(idx_at, open_file_cache_config, &content_cfg)
+                    .await
             } else {
                 None
             };
             match idx {
-                Some(cache::StaticFileOutcome::File(info, data)) => {
-                    let id = info.version().id;
-                    (info.mime_type, info.validators, data, index_rel, id)
-                }
+                Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
                 }
@@ -4790,12 +4780,13 @@ pub(super) async fn h2_sendfile(
         }
         None => {
             // ファイルが開けない場合はキャッシュを無効化（HTTP/1.1 と同様）。
-            let at = cache::At::new(&root, rel);
             cache::invalidate_file_cache(at);
             cache::invalidate_content_cache(at);
             return h2_emit_error(resp_tx, notify, 404, b"Not Found").await;
         }
     };
+    let file_id = info.version().id;
+    let mime_type: &str = &info.mime_type;
 
     let sreq = crate::static_response::StaticRequest::from_headers(
         &ctx.method,
@@ -4807,12 +4798,12 @@ pub(super) async fn h2_sendfile(
     let force_vary = !precompressed.is_empty();
     let sibling = if force_vary {
         cache::precompressed::select_with_content(
-            cache::At::new(&root, served_rel),
+            served_at,
             data.len() as u64,
-            &validators,
+            &info.validators,
             file_id,
             read,
-            &mime_type,
+            mime_type,
             sreq.accept_encoding,
             precompressed,
             compression,
@@ -4825,11 +4816,11 @@ pub(super) async fn h2_sendfile(
     };
     let (status, built_headers, response_body) = match sibling {
         // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
-        Some((sib_data, sib_validators, _)) => build_h2_static_response(
+        Some((sib_data, sib)) => build_h2_static_response(
             &sreq,
             sib_data,
-            &mime_type,
-            &sib_validators,
+            mime_type,
+            sib.validators(),
             security,
             crate::static_response::no_compression(),
             None,
@@ -4839,12 +4830,12 @@ pub(super) async fn h2_sendfile(
         None => build_h2_static_response(
             &sreq,
             data,
-            &mime_type,
-            &validators,
+            mime_type,
+            &info.validators,
             security,
             compression,
             Some(crate::static_response::StaticCtx {
-                at: cache::At::new(&root, served_rel),
+                at: served_at,
                 cfg: &content_cfg,
                 id: file_id,
                 read,

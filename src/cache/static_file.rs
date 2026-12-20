@@ -24,8 +24,9 @@ use std::io::Read;
 use bytes::Bytes;
 
 use super::content_cache::{self, StaticContentCacheConfig};
-use super::file_cache::{self, CachedFileInfo, OpenFileCacheConfig};
+use super::file_cache::{self, CachedFileInfo, FileEntry, OpenFileCacheConfig};
 use super::inflight::{charge, reserve_whole, UncachedRead};
+use super::local::{LocalAccess, ThisThread};
 use super::root::{At, StaticRoot};
 
 /// 静的配信の解決結果（B-65 続き: ディレクトリルート対応）。
@@ -68,15 +69,26 @@ pub async fn get_static_file_with_content(
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
+    get_static_file_in(ThisThread, at, ofc, content_cfg).await
+}
+
+/// [`get_static_file_with_content`] の、使う索引を選べる版（F-361。試験は自分で作った索引を渡す）
+pub(crate) async fn get_static_file_in<L: LocalAccess>(
+    l: L,
+    at: At<'_>,
+    ofc: Option<&OpenFileCacheConfig>,
+    content_cfg: &StaticContentCacheConfig,
+) -> Option<StaticFileOutcome> {
     // 本体だけ読み直すときに前のエントリの MIME・検証子を引き継ぐ（作り直さない）
     let mut reuse: Option<file_cache::ReusableFileInfo> = None;
-    if let Some(meta) = file_cache::get_file_cache().peek_with_config(at, ofc) {
+    if let Some(meta) = file_cache::get_file_cache().peek_in(l, at, ofc) {
         if !meta.is_file {
             return Some(StaticFileOutcome::Directory(meta));
         }
-        // 本体キャッシュもヒットしていれば offload ゼロ（ホットパス絶対規則: Bytes::clone() のみ）。
+        // 本体キャッシュもヒットしていれば offload ゼロ（ホットパス絶対規則: ワーカーの索引の本体の複製のみ。F-361:
+        // ワーカーの索引に当たれば、共有の参照カウント・錠に触れない）。
         // B-349: 本体はこのエントリと同じ版のときだけ使う（違えば下で開き直して両方を揃える）
-        if let Some(data) = content_cache::get_cached(at, content_cfg, meta.version()).await {
+        if let Some(data) = content_cache::get_cached_in(l, at, content_cfg, meta.version()).await {
             return Some(StaticFileOutcome::File(meta, data));
         }
         reuse = Some(meta.reusable());
@@ -112,21 +124,21 @@ pub async fn get_static_file_with_content(
             // 両方のキャッシュへ登録する（各キャッシュの既存の有効化・上限判定をそのまま使う。退いたハンドルで開いた
             // ものは入れない）
             meta.set_stamp(meta_stamp);
-            file_cache::get_file_cache().insert_with_config(at, meta.clone(), ofc);
+            let version = meta.version();
+            let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
             content_cache::insert_bytes_stamped(
                 at,
                 data.clone(),
-                meta.mime_type.clone(),
                 content_cfg,
                 content_stamp,
-                meta.version(),
+                version,
             );
             Some(StaticFileOutcome::File(meta, data))
         }
         Loaded::Busy => Some(StaticFileOutcome::Busy),
         Loaded::Directory(mut meta) => {
             meta.set_stamp(meta_stamp);
-            file_cache::get_file_cache().insert_with_config(at, meta.clone(), ofc);
+            let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
             Some(StaticFileOutcome::Directory(meta))
         }
     }
@@ -134,8 +146,8 @@ pub async fn get_static_file_with_content(
 
 /// 開いて読んだ結果
 enum Loaded {
-    File(CachedFileInfo, Bytes),
-    Directory(CachedFileInfo),
+    File(FileEntry, Bytes),
+    Directory(FileEntry),
     /// 読む量の上限に達した（B-321。本体は読んでいない）
     Busy,
 }
@@ -172,8 +184,7 @@ fn open_and_read_cached(
         // 無い・ルートの外へ出る（404。`open_and_read` と同じ）
         Err(_) => return Some(None),
     };
-    let mut info =
-        CachedFileInfo::from_open_attrs(at.rel, st.len, st.modified, st.is_file, st.id, prev);
+    let mut info = FileEntry::from_open_attrs(at.rel, st.len, st.modified, st.is_file, st.id, prev);
     if !info.is_file {
         return Some(Some(Loaded::Directory(info)));
     }
@@ -203,7 +214,7 @@ fn finish(
     cache_limit: u64,
     keep_fd: bool,
 ) -> Option<Loaded> {
-    let mut info = CachedFileInfo::from_open_metadata(rel, &meta, prev);
+    let mut info = FileEntry::from_open_metadata(rel, &meta, prev);
     if !info.is_file {
         return Some(Loaded::Directory(info));
     }
@@ -304,13 +315,33 @@ mod tests {
         std::thread::scope(|s| s.spawn(fut_fn).join().expect("test thread panicked"))
     }
 
+    /// 新しいスレッドで得た結果（F-361: 索引を持たないスレッドの結果は共有の表の参照か表に入れなかったエントリだけなので、
+    /// 試験のスレッドへ渡せる形にする）
+    enum Got {
+        File(Arc<FileEntry>, Bytes),
+        Directory(Arc<FileEntry>),
+        Busy,
+    }
+
+    fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {
+        Some(match o? {
+            StaticFileOutcome::File(info, data) => Got::File(info.into_entry(), data),
+            StaticFileOutcome::Directory(info) => Got::Directory(info.into_entry()),
+            StaticFileOutcome::Busy => Got::Busy,
+        })
+    }
+
     fn get(
         at: At<'_>,
         ofc: &OpenFileCacheConfig,
         content_cfg: &StaticContentCacheConfig,
-    ) -> Option<StaticFileOutcome> {
+    ) -> Option<Got> {
         block_on_fresh_thread(|| {
-            futures::executor::block_on(get_static_file_with_content(at, Some(ofc), content_cfg))
+            sent(futures::executor::block_on(get_static_file_with_content(
+                at,
+                Some(ofc),
+                content_cfg,
+            )))
         })
     }
 
@@ -326,8 +357,8 @@ mod tests {
             enabled: false,
             ..test_content_cfg()
         };
-        let info = |o: Option<StaticFileOutcome>| match o {
-            Some(StaticFileOutcome::File(info, _)) => info,
+        let info = |o: Option<Got>| match o {
+            Some(Got::File(info, _)) => info,
             _ => panic!("expected a file"),
         };
         let first = info(get(at, &ofc, &content_cfg));
@@ -352,7 +383,7 @@ mod tests {
         let ofc = test_ofc();
         let content_cfg = test_content_cfg();
         let fetch = |rel: &str| match get(At::new(&root, rel), &ofc, &content_cfg) {
-            Some(StaticFileOutcome::File(meta, data)) => {
+            Some(Got::File(meta, data)) => {
                 assert_eq!(meta.file_size, data.len() as u64, "{rel}: one version");
                 data
             }
@@ -375,6 +406,140 @@ mod tests {
         assert_eq!(&fetch("b349-inplace.txt")[..], b"DDDDDD");
     }
 
+    /// B-624: 消して同じ名前で作り直したファイルが前の inode の番号を受け継ぎ、大きさと更新時刻も同じでも、前のファイルとは
+    /// 別のファイルとして扱う（監視の無いルート）。以前はどのファイルかが装置と inode だけだったので、open_file_cache の
+    /// 有効期限が切れて開き直した後も、本体キャッシュは同じ版とみなして前の本体を残し（B-496 の近道）、圧縮結果のキャッシュは
+    /// 前の圧縮結果を返した。
+    ///
+    /// inode の番号を使い回すかはファイルシステムによる（tmpfs・btrfs は使い回さない）。一時ディレクトリで使い回されなければ
+    /// ソースの木の下でもう 1 度試し、どちらでも使い回されなければ確かめずに終わる（その旨を出力する）
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_file_recreated_with_the_same_inode_size_and_mtime_is_another_file() {
+        let in_tmp = tempdir().unwrap();
+        if recreated_file_is_another_file(in_tmp.path()) {
+            return;
+        }
+        let in_tree = tempfile::Builder::new()
+            .prefix(".b624-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        if !recreated_file_is_another_file(in_tree.path()) {
+            eprintln!("B-624: not exercised: no file system gave the inode number back");
+        }
+    }
+
+    /// `a_file_recreated_with_the_same_inode_size_and_mtime_is_another_file` の本体。`dir` で inode の番号が使い回されて
+    /// 確かめられたら真
+    #[cfg(unix)]
+    // 理由付き allow: 試験のフィクスチャ（ファイルを消して作り直し、属性を読む。時計の刻みを待つ）。データプレーンではない
+    #[allow(clippy::disallowed_methods)]
+    fn recreated_file_is_another_file(dir: &Path) -> bool {
+        use crate::cache::{compressed, FileId, ReadStamp};
+        use crate::config::AcceptedEncoding;
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime};
+
+        let root = StaticRoot::open_dir_for_test(dir);
+        let name = "b624.js";
+        let at = At::new(&root, name);
+        let ofc = test_ofc();
+        let cfg = test_content_cfg();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // 書いて更新時刻を `t` に揃え、属性を返す
+        let put = |rel: &str, content: &[u8]| {
+            let path = write_file_in(dir, rel, content);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            std::fs::metadata(&path).unwrap()
+        };
+        let body = |o: Option<Got>| match o {
+            Some(Got::File(_, data)) => String::from_utf8_lossy(&data).into_owned(),
+            _ => panic!("expected a file"),
+        };
+        let compress = |ident, out: &'static [u8]| {
+            compressed::get_or_compress(
+                at,
+                AcceptedEncoding::Gzip,
+                1,
+                ident,
+                ReadStamp::default(),
+                &cfg,
+                || out.to_vec(),
+            )
+        };
+        let ident = |m: &std::fs::Metadata| {
+            let secs = m
+                .modified()
+                .unwrap()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            compressed::file_ident(m.len(), Some(secs), FileId::of(m))
+        };
+
+        let old = put(name, b"old-content-1");
+        assert_eq!(body(get(at, &ofc, &cfg)), "old-content-1");
+        assert_eq!(
+            &compress(ident(&old), b"compressed-old")[..],
+            b"compressed-old"
+        );
+
+        // open_file_cache のエントリが外れる（有効期限が切れたのを無効化で代える）と開いた fd が閉じ、消せば inode の番号が
+        // 空く（fd が開いている間は番号は空かない）
+        file_cache::invalidate_file_cache(at);
+        // 消して、前の inode の番号を受け継ぐまで作る（受け継がなかったファイルは残して、空いた番号の小さい方を埋める）
+        std::fs::remove_file(dir.join(name)).unwrap();
+        // 変更時刻はカーネルの時計の刻み（数 ms）で進むので、刻みをまたぐ（同じ刻みの中の作り直しは見分けない。票に書いた）
+        std::thread::sleep(Duration::from_millis(20));
+        let mut new = None;
+        for i in 0..256 {
+            let filler = format!("b624-filler-{i}");
+            let m = put(&filler, b"new-content-2");
+            if m.ino() == old.ino() {
+                std::fs::rename(dir.join(&filler), dir.join(name)).unwrap();
+                new = Some(std::fs::metadata(dir.join(name)).unwrap());
+                break;
+            }
+        }
+        let Some(new) = new else {
+            return false;
+        };
+        assert_eq!(
+            (new.ino(), new.len(), new.modified().unwrap()),
+            (old.ino(), old.len(), old.modified().unwrap()),
+            "the same inode number, size and modification time"
+        );
+        // 開き直すと新しい本体を読み、以後も本体キャッシュから新しい本体を返す（以前は同じ版とみなして前の本体を
+        // 返し続けた）
+        assert_eq!(
+            body(get(at, &ofc, &cfg)),
+            "new-content-2",
+            "the re-created file is read, not the old body"
+        );
+        assert_eq!(
+            body(get(at, &ofc, &cfg)),
+            "new-content-2",
+            "the content cache keeps the body of the re-created file"
+        );
+        // 圧縮結果のキャッシュ: 前のファイルの圧縮結果を返さない
+        assert_eq!(
+            String::from_utf8_lossy(&compress(ident(&new), b"compressed-new")),
+            "compressed-new"
+        );
+        assert_ne!(
+            FileId::of(&old),
+            FileId::of(&new),
+            "a re-created file is another file"
+        );
+        true
+    }
+
     /// HTTP/1.1 の配信（open_file_cache のエントリの fd で送る）と HTTP/2・HTTP/3 の経路が同じファイルを使っても、
     /// エントリの fd と大きさが同じ版のままであること（B-348）
     #[cfg(unix)]
@@ -394,15 +559,16 @@ mod tests {
                     At::new(&root, rel),
                     Some(&ofc),
                 ))
+                .map(CachedFileInfo::into_entry)
             })
             .expect("an open_file_cache entry")
         };
         let fast = |rel: &str| match get(At::new(&root, rel), &ofc, &content_cfg) {
-            Some(StaticFileOutcome::File(_, data)) => data,
+            Some(Got::File(_, data)) => data,
             _ => panic!("expected a file"),
         };
         // エントリの fd から読む（HTTP/1.1 と同じくオフセット指定）
-        let body = |info: &CachedFileInfo| {
+        let body = |info: &FileEntry| {
             let f = info.shared_file().expect("the entry holds an fd");
             let mut buf = vec![0u8; info.file_size as usize + 8];
             let n = f.read_at(&mut buf, 0).unwrap();
@@ -451,7 +617,7 @@ mod tests {
         )
         .expect("既存ファイルは取得できるべき")
         {
-            StaticFileOutcome::File(meta, data) => {
+            Got::File(meta, data) => {
                 assert_eq!(meta.file_size, 12);
                 assert_eq!(data.as_ref(), b"hello, world");
             }
@@ -497,7 +663,7 @@ mod tests {
                 Some(&ofc),
                 &content_cfg,
             ));
-            (r, offload_call_count())
+            (sent(r), offload_call_count())
         });
         assert!(warmup.0.is_some());
         // Linux はカーネルのキャッシュにあればワーカーの上で開いて読む（0 回）。ほかの OS は 1 回
@@ -514,10 +680,10 @@ mod tests {
                 Some(&ofc),
                 &content_cfg,
             ));
-            (r, offload_call_count())
+            (sent(r), offload_call_count())
         });
         match result.expect("キャッシュヒットでも値は返るべき") {
-            StaticFileOutcome::File(meta, data) => {
+            Got::File(meta, data) => {
                 assert_eq!(
                     data.as_ref(),
                     b"cached payload",
@@ -549,7 +715,7 @@ mod tests {
             let (meta, data) = match get(at, &ofc, &content_cfg)
                 .expect("上限超過でも読み込み自体は成功するべき")
             {
-                StaticFileOutcome::File(meta, data) => (meta, data),
+                Got::File(meta, data) => (meta, data),
                 _ => panic!("通常ファイルは File を返すべき"),
             };
             assert_eq!(meta.file_size, 4096);
@@ -604,7 +770,7 @@ mod tests {
         }
         for rel in ["abs_inside", "rel_inside"] {
             match get(At::new(&root_a, rel), &ofc, &content_cfg) {
-                Some(StaticFileOutcome::File(_, data)) => assert_eq!(&data[..], b"inside"),
+                Some(Got::File(_, data)) => assert_eq!(&data[..], b"inside"),
                 _ => panic!("{rel}: a link inside the root opens"),
             }
         }
@@ -628,12 +794,12 @@ mod tests {
         assert!(get(At::new(&nested, "link"), &ofc, &content_cfg).is_none());
         assert!(matches!(
             get(At::new(&outer, "outer_secret.txt"), &ofc, &content_cfg),
-            Some(StaticFileOutcome::File(..))
+            Some(Got::File(..))
         ));
         // 外側のハンドルで開いた nested/page.txt は内側のハンドルのエントリにならない
         assert!(matches!(
             get(At::new(&outer, "nested/page.txt"), &ofc, &content_cfg),
-            Some(StaticFileOutcome::File(..))
+            Some(Got::File(..))
         ));
         assert!(!content_cache::is_cached(At::new(&nested, "page.txt")));
         assert!(file_cache::get_file_cache()
@@ -662,7 +828,7 @@ mod tests {
         let ofc = test_ofc();
         let content_cfg = test_content_cfg();
         let outer = At::new(&site, "public/x.js");
-        let Some(StaticFileOutcome::File(info, data)) = get(outer, &ofc, &content_cfg) else {
+        let Some(Got::File(info, data)) = get(outer, &ofc, &content_cfg) else {
             panic!("the outer handle opens public/x.js");
         };
         assert_eq!(&data[..], b"outer-opened");
@@ -700,12 +866,10 @@ mod tests {
                     &compression,
                     Some(&ofc),
                 ))
+                .is_some()
             })
         };
-        assert!(
-            select(outer).is_some(),
-            "the outer handle finds the sibling"
-        );
+        assert!(select(outer), "the outer handle finds the sibling");
         assert!(content_cache::is_cached(outer));
 
         // 内側のルートのハンドルを作る（同じディレクトリ・同じファイル）
@@ -725,7 +889,7 @@ mod tests {
         );
         // 兄弟を消しても外側の表のエントリを使わない（内側のハンドルで探し直して、無い）
         std::fs::remove_file(public.join("x.js.br")).unwrap();
-        assert!(select(inner).is_none(), "precompressed table");
+        assert!(!select(inner), "precompressed table");
     }
 
     /// ディレクトリを指す名前を渡すと `Directory` が返り、本体は読まれないこと。
@@ -737,7 +901,7 @@ mod tests {
         match get(at, &test_ofc(), &test_content_cfg())
             .expect("ディレクトリも解決自体は成功するべき")
         {
-            StaticFileOutcome::Directory(meta) => assert!(!meta.is_file),
+            Got::Directory(meta) => assert!(!meta.is_file),
             _ => panic!("ディレクトリは Directory を返すべき"),
         }
         assert!(
@@ -747,7 +911,7 @@ mod tests {
         // ルートそのもの（空の名前）もディレクトリ
         assert!(matches!(
             get(At::new(&root, ""), &test_ofc(), &test_content_cfg()),
-            Some(StaticFileOutcome::Directory(_))
+            Some(Got::Directory(_))
         ));
     }
 
@@ -766,12 +930,12 @@ mod tests {
                 Some(&ofc),
                 &content_cfg,
             ));
-            (r, offload_call_count())
+            (sent(r), offload_call_count())
         });
         match result.expect("ルートの下のファイルは取得できるべき") {
-            StaticFileOutcome::File(_, data) => assert_eq!(data.as_ref(), b"<html>ok</html>"),
-            StaticFileOutcome::Directory(_) => panic!("ファイルのはずが Directory になった"),
-            StaticFileOutcome::Busy => panic!("小さなファイルで読む量の上限に達した"),
+            Got::File(_, data) => assert_eq!(data.as_ref(), b"<html>ok</html>"),
+            Got::Directory(_) => panic!("ファイルのはずが Directory になった"),
+            Got::Busy => panic!("小さなファイルで読む量の上限に達した"),
         }
         // F-304: Linux は経路・属性・本体がカーネルのキャッシュにあればワーカーの上で開いて読むので 0 回
         // （RESOLVE_CACHED・RWF_NOWAIT の無いカーネル・ファイルシステムでは 1 回）
@@ -834,11 +998,11 @@ mod tests {
                     Some(&ofc),
                     &content_cfg,
                 ));
-                (r, offload_call_count())
+                (sent(r), offload_call_count())
             })
         };
-        let body = |r: Option<StaticFileOutcome>| match r {
-            Some(StaticFileOutcome::File(_, data)) => data,
+        let body = |r: Option<Got>| match r {
+            Some(Got::File(_, data)) => data,
             _ => panic!("a regular file under the route must be served"),
         };
         let (r, worker_calls) = fetch();

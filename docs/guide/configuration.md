@@ -217,7 +217,10 @@ huge_pages_enabled = true
 #   - Symbolic link changes may be delayed
 #   - A file replaced or deleted within the validity period keeps being served from
 #     the cached descriptor until the entry expires (same as nginx)
-#   - Uses one file descriptor per cached regular file (up to max_entries)
+#   - Uses one file descriptor per cached regular file (up to max_entries; the fd of an
+#     entry that left the cache stays open until each worker that used it lets it go, and
+#     a worker that stops serving static files but never goes idle can hold up to
+#     max_entries more; see compression-cache.md)
 #   - Optimal for static file serving (not suitable for dynamically changing files)
 #
 # Route-specific configuration:
@@ -288,7 +291,7 @@ mode = "sendfile"
 [route.open_file_cache]
 enabled = true
 valid_duration_secs = 300  # 5 minutes (static files change infrequently)
-max_entries = 50000
+max_entries = 50000  # counts as [performance] open_file_cache_max_entries when larger
 watch = true  # follow disk changes by change notification
 # Static content cache configuration (route-specific, overrides global setting).
 # Used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD.
