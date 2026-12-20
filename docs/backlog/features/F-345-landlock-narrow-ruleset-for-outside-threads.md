@@ -345,3 +345,12 @@ Landlock の無い構成では何も変わらない。データプレーンに�
   `security::landlock_resolver_tests` の 4 本のうち 3 本が落ちた（`resolver_paths_follow_dangling_link_chains` と
   `resolver_paths_add_the_directory_of_a_link_target_outside_the_base` は先のディレクトリが入らず、子プロセスの
   `resolver_threads_read_only_the_name_resolution_files` は ruleset を掛けた後にできた先をリンクから読めない）。
+
+### 4 回目の差分の見直しで直した 2 件（2026-12-20）
+
+- 先の無いリンクの警告は、VDS も ACME も使わない起動でも出ていた（`full` のビルドは、どちらの設定が無くても名前解決の
+  ruleset を組む）。制御プレーンの名前解決のスレッドを作っている起動（`ctrl_http::resolver_started`）でだけ警告にし、
+  そうでなければ debug にした。
+- リンクの輪・40 個を超える鎖は、「先が無い・ディレクトリが無いか `/`」という違う理由の文になっていた。別の答え
+  （`DanglingLink::TooManyLinks`）と文（`is a loop or a chain of too many symbolic links`）にし、試験
+  `resolver_paths_follow_dangling_link_chains` が文を確かめるようにした。ガイド（英日）も合わせた。
