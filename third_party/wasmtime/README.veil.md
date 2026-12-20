@@ -2,8 +2,23 @@
 
 ## 由来
 
-crates.io の [`wasmtime` 36.0.24](https://crates.io/crates/wasmtime/36.0.24)（LTS）をそのままコピー
+crates.io の [`wasmtime` 36.0.25](https://crates.io/crates/wasmtime/36.0.25)（LTS）をそのままコピー
 （36.0.19 までは `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wasmtime-<版>/` から）。
+
+> **2026-12-20: 36.0.24 → 36.0.25（B-692）。** 2026-12-17 公開の 2 件の勧告（GHSA-gcf4-4grr-pjg8〈medium。非同期のファイバー上で
+> ホストが同じファイバーから Wasm へ入り直すと、入れ子の呼び出しにスタックの上限が新しく与えられる〉・GHSA-2fwf-9c8x-wc25
+> 〈low。ホスト関数が `Caller`/`Store` を別のスレッドへ移して GC すると、元のスレッドの Wasm のスタックの根を見落とす〉）の
+> 修正版。Cranelift 側の差は無く、`wasmtime` クレート自体の差は 9 ファイル（+230 −98）: `Cargo.toml`（版）・
+> `src/runtime/fiber.rs`・`src/runtime/func.rs`・`src/runtime/store.rs`・`src/runtime/store/async_.rs`・
+> `src/runtime/vm/traphandlers.rs`・`src/runtime/vm/traphandlers/{backtrace,coredump_enabled}.rs`・`src/runtime/vm/vmcontext.rs`。
+> crates.io の `wasmtime-36.0.24.crate`・`wasmtime-36.0.25.crate`（sha256 が索引の `cksum` と一致することを確かめた。36.0.24 は
+> `Cargo.lock` の値とも一致）を展開し、取り込む範囲（`Cargo.toml`・`Cargo.toml.orig`・`LICENSE`・`README.md`・`build.rs`・`src/`）の
+> `diff -ruN` を `patch -p1` で当てた。`src/` の 8 ファイルはずれ無く当たり、`Cargo.toml` の 2 つのハンク（版の行と、内部の
+> クレートの `=36.0.24` の固定 14 個。文脈にパッケージ名の行と消した `wasmtime-cache` の固定を含むもの）だけを手で当てた（版
+> `36.0.25`・固定 14 個・`description`）。`patch` は失敗したハンクがあると元のファイルを `Cargo.toml.orig` の名前で退避するため、
+> 取り込んだ `Cargo.toml.orig` が上書きされるので、上流のままの内容へ戻した。上流の 36.0.25 との差は、上流の 36.0.24 との差
+> （変更前のこのディレクトリ）と、版の数字を含む 4 行のほかは同じ（ハンクの位置も同じ）であることを確かめた。下の差分はそのまま
+> 残っている。
 
 > **2026-12-06: 36.0.21 → 36.0.24（B-528）。** 2026-12-04 公開の 9 件の勧告（RUSTSEC-2026-0633・0634・0637・0638・0639・0640・
 > 0642・0646・0648。0634〈Cranelift の spill slot の番号が 2^24 で折り返す〉と 0637〈Cranelift の飛び先の距離が 2GiB の端で

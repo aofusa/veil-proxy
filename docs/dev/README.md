@@ -65,7 +65,7 @@
 | `src/proxy/` | HTTP/1.1・HTTP/2 の接続・要求処理・上流への転送（F-233 で機能ごとのファイルに分割。子は `use super::*`） |
 | `src/config/` | 設定の型・読み込み・検証・TLS・LB・Backend（F-233 で分割） |
 | `src/http3_server/` | HTTP/3 のサーバ（メインループ・バッファ経路のタスク・ストリーミング。F-233 で分割） |
-| `third_party/wasmtime/` | wasmtime 36.0.24（LTS）の vendoring（B-55 / B-79 / B-155 / B-157 / B-263 / B-479 / B-528。`profiling` は外した。B-158） |
+| `third_party/wasmtime/` | wasmtime 36.0.25（LTS）の vendoring（B-55 / B-79 / B-155 / B-157 / B-263 / B-479 / B-528 / B-692。`profiling` は外した。B-158） |
 | `third_party/quiche/` | quiche 0.24.9 の vendoring（F-172、STREAM フレーム coalescing） |
 | `third_party/quinn-udp/` | テスト用 HTTP/3 クライアントの quinn-udp 0.5.16 の vendoring（NetBSD/aarch64 の CMSG アラインメント。B-62/F-176/B-400） |
 | `third_party/swagger-ui-dist/` | swagger-ui-dist 5.34.0 の配布物（API のライブラリの `/docs` に同梱する。F-264） |
