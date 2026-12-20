@@ -1,6 +1,6 @@
 # B-694: 自己完結型 E2E の kTLS の場合が、カーネルの tls モジュールが無いと黙って飛ばされ、CI で走ったかが分からない
 
-**状態: 修正済み（2026-12-20。B-661・B-626 の確かめで気付いた。コードとワークフローの読み。GitHub のランナーでの実行は未確認）**
+**状態: 修正済み（2026-12-20。B-661・B-626 の確かめで気付いた。コードとワークフローの読み。GitHub のランナーで確かめた）**
 
 ## 事象
 
@@ -40,6 +40,12 @@
 
 - GitHub の nightly と ci で kTLS の場合が走り、モジュールが無ければジョブが失敗する。
 - 変数を立てない手元の実行（モジュールの無い環境）は、今までどおり飛ばして成功する。
+
+## GitHub での確かめ（2026-12-20）
+
+- 枝の nightly（実行 50563658426）: `sudo modprobe tls` の後の `tcp_available_ulp` は `espintcp mptcp tls`。「standalone e2e」は
+  io_uring・epoll とも 200 passed で、`b520_route_mtls_upstream_over_ktls`・B-626 の見直しの 2 本が `VEIL_E2E_REQUIRE_KTLS=1` の
+  下で走って通った。「privileged e2e」も両方成功。GitHub のランナーのカーネルは tls のモジュールを持つ。
 
 ## 関連
 

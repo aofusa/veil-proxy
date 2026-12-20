@@ -1,6 +1,6 @@
 # B-625: `full` に無い feature の組み合わせでだけ作られる単体試験を、どの CI のジョブも走らせない
 
-**状態: 修正済み（2026-12-20。B-594 の作業で見つけた〈N12〉。CI の定義の読みで確かめた。GitHub のランナーでの実行は未確認）**
+**状態: 修正済み（2026-12-20。B-594 の作業で見つけた〈N12〉。CI の定義の読みで確かめた。GitHub のランナーで確かめた）**
 
 ## 事象
 
@@ -43,6 +43,11 @@
   0 件の防止は `test result: ok. [1-9]… passed` と名前の確かめの両方。
 - `cfg(all(test, not(feature = …)))`・`full` 外の feature の試験には、走らせるジョブを同じ変更で足す規則を
   `docs/dev/workflow-and-testing.md` に書いた。
+
+## GitHub での確かめ（2026-12-20）
+
+- 枝の ci（実行 50563655654）の `feature-sets`（unit (feature sets outside full)）: `http2` は 978 passed、`handler,http3` は
+  1,188 passed。対象の試験の名前の確かめも通った。ジョブの長さは約 3 分。
 
 ## 関連
 
