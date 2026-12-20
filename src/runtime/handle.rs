@@ -27,6 +27,21 @@
 #[cfg(unix)]
 pub use std::os::unix::io::RawFd;
 
+/// ソケットの自分の側の名前（`getsockname`。各バックエンドの `tcp::socket_local_name`）。Proxy-Wasm の `destination.*` と、
+/// Unix ドメインソケットの接続の `source.*`（B-562）
+pub enum LocalName {
+    /// AF_INET・AF_INET6 のアドレス
+    Inet(std::net::SocketAddr),
+    /// AF_UNIX の `sun_path` の先頭 `len` バイト（`getsockname` が返した長さから族の分を除いたもの。パス名は終わりの NUL を
+    /// 含み得る、抽象名前空間は先頭が NUL、名前の無いソケットは 0 バイト）
+    Unix {
+        /// `sun_path`（Linux の 108 バイト。BSD・macOS は 104 バイトまで使う）
+        path: [u8; 108],
+        /// 使っている長さ
+        len: usize,
+    },
+}
+
 /// Windows 版ハンドル型。`SOCKET`（`u64`）を `isize` として再解釈したもの。
 /// `INVALID_SOCKET`（`!0u64`）は `-1isize` のビットパターンと一致するため、
 /// 既存の `-1` センチネル比較がそのまま使える。

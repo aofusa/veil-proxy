@@ -88,8 +88,15 @@ where
         ctx: std::cell::RefCell::new(ctx.clone()),
     };
     let ip = ctx.peer.ip().to_string();
-    if let Err(e) =
-        crate::proxy::handle_http2_requests_with(&mut conn, &ip, &mut metric, None, &svc).await
+    let client = crate::proxy::H2ClientConn::new(&ip, ctx.peer, conn.raw_fd());
+    if let Err(e) = crate::proxy::handle_http2_requests_with(
+        &mut conn,
+        client.client(),
+        &mut metric,
+        None,
+        &svc,
+    )
+    .await
     {
         ftlog::debug!("[mesh] h2 connection: {}", e);
     }
@@ -175,6 +182,10 @@ async fn local(
     is_grpc: bool,
     hcm: &super::model::HttpCm,
 ) {
+    #[cfg(feature = "wasm")]
+    if lr.complete_headers {
+        return local_complete(tx, notify, lr, is_grpc, hcm).await;
+    }
     let mut headers = lr.headers.clone();
     if hcm.linkerd {
         headers.push((
@@ -238,6 +249,63 @@ async fn local(
     }
 }
 
+/// Wasm のフィルタの応答ヘッダの段を通したローカル応答（`complete_headers`。B-646）を送る。ヘッダはフィルタが残したものを
+/// そのまま使い（`content-length`・`content-type`・gRPC の `grpc-status` 等を足さない）、`server` は転送した応答と同じく
+/// メッシュのものに置き換える（[`l7::downstream_response_headers`]。Linkerd は置き換えずに `l5d-proxy-error` を 1 つ付ける）。
+/// `date` は転送した応答と同じく足さない
+#[cfg(feature = "wasm")]
+async fn local_complete(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    lr: &LocalReply,
+    is_grpc: bool,
+    hcm: &super::model::HttpCm,
+) {
+    let mut headers = lr.headers.clone();
+    if hcm.linkerd {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(b"l5d-proxy-error"));
+        headers.push((
+            Bytes::from_static(b"l5d-proxy-error"),
+            Bytes::from_static(super::httpcore::reason(lr.status).as_bytes()),
+        ));
+    } else {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(b"server"));
+        headers.push((Bytes::from_static(b"server"), hcm.server_name.clone()));
+    }
+    // gRPC の形は Trailers-Only（HEADERS に END_STREAM。本文は送らない）
+    let grpc = is_grpc && lr.grpc_status.is_some();
+    let empty = grpc || lr.body.is_empty();
+    if send(
+        tx,
+        notify,
+        H2RespMsg::Head {
+            status: if grpc { 200 } else { lr.status },
+            headers,
+            end_stream: empty,
+        },
+    )
+    .await
+        && !empty
+    {
+        send(tx, notify, H2RespMsg::Body(lr.body.clone())).await;
+    }
+}
+
+/// 転送の段でメッシュが作るローカル応答。要求の段を通った Wasm のフィルタの応答ヘッダの段に通してから送り（B-646。
+/// Envoy と同じくローカル応答もフィルタの並びを通る）、送ったステータスを返す（フィルタがローカル応答で替えたらその値）
+async fn local_after_filters(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    f: &Forward,
+    lr: LocalReply,
+    is_grpc: bool,
+    hcm: &super::model::HttpCm,
+) -> u16 {
+    let lr = f.local_reply(lr, is_grpc).await;
+    local(tx, notify, &lr, is_grpc, hcm).await;
+    lr.status
+}
+
 async fn task(
     c: Arc<ConnCtx>,
     mut rq: H2RequestCtx,
@@ -290,7 +358,13 @@ async fn task(
         .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse().ok())
         .unwrap_or(rq.body.len() as u64);
     let decision = match filtered {
-        Ok((jwt, ran)) => l7::decide(&c, &view, jwt, ran),
+        // 要求の段を通った Wasm のフィルタは、ルートを選んだ後のローカル応答も応答ヘッダの段で見る（B-646）
+        Ok((jwt, mut ran)) => match l7::decide(&c, &view, jwt, &mut ran) {
+            Decision::Local(lr) => {
+                Decision::Local(l7::local_reply_filters(&ran, lr, is_grpc).await)
+            }
+            d => d,
+        },
         Err(lr) => Decision::Local(lr),
     };
     match decision {
@@ -482,7 +556,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -516,7 +590,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -574,7 +648,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 return out;
             }
         };
@@ -593,7 +667,15 @@ async fn forward(
             }
             out.status = 503;
             out.flag = ResponseFlag::UpstreamConnectFailure;
-            local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+            out.status = local_after_filters(
+                tx,
+                notify,
+                f,
+                LocalReply::new(503, out.flag),
+                is_grpc,
+                &c.hcm,
+            )
+            .await;
             return out;
         };
         if !first_body.is_empty() {
@@ -606,6 +688,10 @@ async fn forward(
         }
         // 要求本文（チャネル）と応答を同時に流す
         let mut head_sent = false;
+        // 上流の応答の代わりに送ったステータス（メッシュのローカル応答・プラグインの応答をフィルタが替えた値）。`out.status` は
+        // `picked.end` までは上流の結果（上流のステータスか、メッシュが作った 503）のままにして外れ値検出に数え、その後で
+        // これにする（B-646。Envoy の外れ値検出はフィルタが替える前の上流の結果を見る）
+        let mut replied: Option<u16> = None;
         let mut retry_now = false;
         let mut done = false;
         while !done {
@@ -617,7 +703,7 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(4);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status = local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await;
                 picked.end(false, true);
                 return out;
             }
@@ -690,8 +776,9 @@ async fn forward(
                     let ums = started.elapsed().as_millis() as u64;
                     out.upstream_ms = Some(ums);
                     if let Err(lr) = f.response_filters(status, &mut headers).await {
-                        // Wasm のローカル応答（B-300）。上流のストリームはここで捨てる
-                        out.status = lr.status;
+                        // Wasm のローカル応答（B-300）。上流のストリームはここで捨てる。外れ値検出は上流のステータスで数える
+                        out.status = status;
+                        replied = Some(lr.status);
                         local(tx, notify, &lr, is_grpc, &c.hcm).await;
                         head_sent = true;
                         done = true;
@@ -756,7 +843,8 @@ async fn forward(
                         if is_grpc {
                             lr.grpc_status = Some(14);
                         }
-                        local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                        replied =
+                            Some(local_after_filters(tx, notify, f, lr, is_grpc, &c.hcm).await);
                     } else {
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
                         send(tx, notify, H2RespMsg::Reset(0x2)).await;
@@ -767,7 +855,17 @@ async fn forward(
                     if !head_sent {
                         out.status = 503;
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
-                        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                        replied = Some(
+                            local_after_filters(
+                                tx,
+                                notify,
+                                f,
+                                LocalReply::new(503, out.flag),
+                                is_grpc,
+                                &c.hcm,
+                            )
+                            .await,
+                        );
                     }
                     done = true;
                 }
@@ -777,6 +875,9 @@ async fn forward(
             continue;
         }
         picked.end(out.status >= 500, matches!(out.status, 502..=504));
+        if let Some(s) = replied {
+            out.status = s;
+        }
         return out;
     }
 }
@@ -810,7 +911,15 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectFailure;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         },
@@ -836,10 +945,11 @@ async fn to_h1(
         if d.is_none() || (req_rx.is_none() && d != Some(first_body.len() as u64)) {
             picked.end(false, false);
             out.status = 400;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(400, ResponseFlag::None),
+                f,
+                LocalReply::new(400, ResponseFlag::None),
                 is_grpc,
                 &c.hcm,
             )
@@ -921,10 +1031,11 @@ async fn to_h1(
         drop(up);
         picked.end(false, false);
         out.status = 400;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(400, ResponseFlag::None),
+            f,
+            LocalReply::new(400, ResponseFlag::None),
             is_grpc,
             &c.hcm,
         )
@@ -935,7 +1046,15 @@ async fn to_h1(
         picked.end(false, true);
         out.status = 503;
         out.flag = ResponseFlag::UpstreamConnectionTermination;
-        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+        out.status = local_after_filters(
+            tx,
+            notify,
+            f,
+            LocalReply::new(503, out.flag),
+            is_grpc,
+            &c.hcm,
+        )
+        .await;
         return out;
     }
     // 応答
@@ -948,10 +1067,11 @@ async fn to_h1(
         if rbuf.len() > super::http1::MAX_HEAD_BYTES {
             picked.end(false, true);
             out.status = 502;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(502, ResponseFlag::None),
+                f,
+                LocalReply::new(502, ResponseFlag::None),
                 is_grpc,
                 &c.hcm,
             )
@@ -966,7 +1086,15 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectionTermination;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         }
@@ -976,10 +1104,11 @@ async fn to_h1(
     if !matches!(resp.parse(&head), Ok(httparse::Status::Complete(_))) {
         picked.end(false, true);
         out.status = 502;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(502, ResponseFlag::None),
+            f,
+            LocalReply::new(502, ResponseFlag::None),
             is_grpc,
             &c.hcm,
         )
@@ -1021,8 +1150,9 @@ async fn to_h1(
     let ums = started.elapsed().as_millis() as u64;
     out.upstream_ms = Some(ums);
     if let Err(lr) = f.response_filters(status, &mut headers).await {
-        // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は戻さない
-        picked.end(false, false);
+        // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は戻さない。外れ値検出は上流のステータスで数える
+        // （B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
+        picked.end(status >= 500, matches!(status, 502..=504));
         out.status = lr.status;
         local(tx, notify, &lr, is_grpc, &c.hcm).await;
         return out;
@@ -1124,4 +1254,148 @@ async fn to_h1(
         upstream::h1_put(picked, up, uses + 1);
     }
     out
+}
+
+#[cfg(all(test, feature = "wasm"))]
+// 理由付き allow: 試験の前提（下流と上流のソケット）を同期の I/O で作る（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::http2::upstream_mux::H2Mux;
+    use crate::mesh::model::UpstreamProto;
+    use crate::mesh::wasm::fixture::{self, values};
+
+    fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
+        use std::os::fd::IntoRawFd;
+        s.set_nonblocking(true).unwrap();
+        // SAFETY: 所有権を移す
+        unsafe { crate::runtime::tcp::TcpStream::from_raw_fd(s.into_raw_fd()) }
+    }
+
+    /// HTTP/2 の接続を 1 本張ってメッシュ（[`serve`]）へ要求を 1 つ送り、応答のステータス・ヘッダ・本文を返す。`grpc` なら
+    /// gRPC の要求（`content-type: application/grpc`）。応答を読んだらクライアントの側を閉じ、メッシュの接続のタスクが
+    /// 終わるのを待つ（残したまま試験のスレッドが終わると、epoll のビルドではスレッドローカルのエグゼキュータの破棄の中で
+    /// 接続を捨て、先に破棄されたスレッドローカルの読み取りバッファの置き場を触って落ちる）
+    async fn get(ctx: &Arc<ConnCtx>, grpc: bool) -> (u16, Vec<(Bytes, Bytes)>, Vec<u8>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let closer = c.try_clone().unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (d, ctx) = (done.clone(), ctx.clone());
+        crate::runtime::spawn(async move {
+            serve(rt(s), Vec::new(), ctx).await;
+            d.set(true);
+        });
+        let mux = H2Mux::start(rt(c), false, Duration::from_secs(60));
+        let headers: &[(&[u8], &[u8])] = if grpc {
+            &[(b"content-type", b"application/grpc")]
+        } else {
+            &[]
+        };
+        let st = mux
+            .open(b"GET", b"/", b"svc", headers.iter().copied(), true)
+            .expect("a stream");
+        let mut head = None;
+        let mut body = Vec::new();
+        while let Some(r) = st.resp_rx.recv().await {
+            match r {
+                UpResp::Head { status, headers } => head = Some((status, headers)),
+                UpResp::Data(d) => body.extend_from_slice(&d),
+                UpResp::Trailers(_) => break,
+                UpResp::Reset { .. } => panic!("the stream was reset"),
+            }
+        }
+        let (status, headers) = head.expect("a response head");
+        drop(st);
+        let _ = closer.shutdown(std::net::Shutdown::Both);
+        for _ in 0..2000 {
+            if done.get() {
+                break;
+            }
+            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            done.get(),
+            "the mesh connection ends after the client closes"
+        );
+        drop(mux);
+        (status, headers, body)
+    }
+
+    /// B-646: フィルタが応答ヘッダの段で応答を 2xx に替えても、外れ値検出は上流の結果（応答の前に切れた HTTP/2 の上流の
+    /// メッシュの 503・HTTP/1.1 の上流の 503）で数え、続けて 3 回で上流を外す（Envoy の外れ値検出はフィルタの前の上流の
+    /// 結果を見る）。クライアントが受けるのはフィルタの 200
+    #[test]
+    fn filter_replacing_a_reply_still_counts_the_upstream_failure() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        for (proto, reply) in [
+            (UpstreamProto::Http2, None),
+            (UpstreamProto::Http1, Some(fixture::UPSTREAM_503)),
+        ] {
+            let m = fixture::mesh(
+                fixture::REPLACE_WITH_200,
+                Some(fixture::upstream(3, reply)),
+                proto,
+                3,
+                None,
+            );
+            // `block_on` は `'static` の future を取るので、メッシュを渡して返してもらう
+            let m = crate::runtime::block_on(async move {
+                for i in 1..=3 {
+                    assert!(!m.ejected(), "{proto:?}: ejected before failure {i}");
+                    let (status, _, body) = get(&m.ctx, false).await;
+                    assert_eq!((status, &body[..]), (200, &b"replaced"[..]), "{proto:?}");
+                }
+                m
+            });
+            assert!(m.ejected(), "{proto:?}: three upstream failures eject it");
+        }
+    }
+
+    /// B-646: メッシュが作ったローカル応答（使える上流が無い 503）の応答ヘッダの段で、フィルタは書き手が足すヘッダ
+    /// （`content-length`・`content-type`。gRPC の形なら `content-type`・`grpc-status`）を読め、置き換えた `content-type` は
+    /// 1 つだけ出る。`server` は転送した応答と同じくメッシュのものに置き換わり、フィルタが置いた `date` はそのまま
+    #[test]
+    fn filter_sees_and_replaces_the_headers_of_a_mesh_reply() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        // 使える上流が無い 503（転送の段）と、フォルトの注入の 503（ルートを選ぶ段。gRPC の要求には grpc-status 14）
+        let m = fixture::mesh(fixture::SEE_AND_SET, None, UpstreamProto::Http1, 5, None);
+        let grpc = fixture::mesh(
+            fixture::SEE_AND_SET,
+            None,
+            UpstreamProto::Http1,
+            5,
+            Some(503),
+        );
+        crate::runtime::block_on(async move {
+            let (status, h, body) = get(&m.ctx, false).await;
+            assert_eq!(status, 503);
+            assert_eq!(body, b"no healthy upstream");
+            let len = body.len().to_string();
+            assert_eq!(values(&h, "x-seen-cl"), [len.as_bytes()]);
+            assert_eq!(values(&h, "x-seen-ct"), [b"text/plain"]);
+            assert_eq!(values(&h, "x-seen-grpc"), [b"-none-"]);
+            assert_eq!(values(&h, "content-type"), [b"text/x-filter"]);
+            assert_eq!(values(&h, "content-length"), [len.as_bytes()]);
+            assert_eq!(values(&h, "server"), [b"veil-mesh"]);
+            assert_eq!(values(&h, "date"), [fixture::FILTER_DATE.as_bytes()]);
+
+            let (status, h, body) = get(&grpc.ctx, true).await;
+            assert_eq!(status, 200);
+            assert!(body.is_empty());
+            assert_eq!(values(&h, "x-seen-grpc"), [b"14"]);
+            assert_eq!(values(&h, "x-seen-ct"), [b"application/grpc"]);
+            assert_eq!(values(&h, "x-seen-cl"), [b"-none-"]);
+            assert_eq!(values(&h, "grpc-status"), [b"14"]);
+            assert_eq!(values(&h, "content-type"), [b"text/x-filter"]);
+            assert_eq!(values(&h, "server"), [b"veil-mesh"]);
+        });
+    }
 }

@@ -86,8 +86,16 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   `failure_policy` (see [Proxy-Wasm failure handling](wasm.md#failure-handling)): a failing filter answers 503 or is
   skipped. With `FAIL_OPEN`, a module that cannot be loaded is skipped instead of rejecting the configuration.
   The mesh data plane calls a filter only in the request-headers and response-headers phases, each with a fresh
-  context. It does not call `proxy_on_log`, the request and response body phases or the trailer phases, so filters that
-  write access logs or metrics in `proxy_on_log`, or that read bodies, do not work there yet.
+  context. As in Envoy, the response-headers phase also runs for a reply the data plane makes after the filter's request
+  phase (an authorization denial, no route, no upstream, a timeout) and for a filter's local reply, and
+  `response.code_details` there tells where the response came from (see
+  [Proxy-Wasm property values](wasm.md#property-values)). In that phase a reply the data plane makes also carries its
+  `content-length` and `content-type` (for a gRPC request, `content-type`, `grpc-status` and `grpc-message`), which the
+  filter can replace or remove. As for a response from the upstream, a `server` the filter sets is replaced with the
+  data plane's own and a `date` it sets is kept. Outlier detection counts the upstream's result even when a filter
+  replaces the response. It does not call `proxy_on_log`, the request and response
+  body phases or the trailer phases, so filters that write access logs or metrics in `proxy_on_log`, or that read
+  bodies, do not work there yet.
 - Gateways: HTTP, HTTPS `SIMPLE` / `MUTUAL` with `credentialName`, TLS `PASSTHROUGH` (SNI), egress gateway,
   Gateway API `HTTPRoute`.
 - Ambient: veil as the **waypoint** (HBONE: HTTP/2 CONNECT over mTLS on 15008, Envoy's internal listeners,

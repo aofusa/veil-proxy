@@ -81,9 +81,14 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   `FAIL_OPEN`。Envoy の `failure_policy` では `FAIL_CLOSED`・`FAIL_OPEN`・`FAIL_RELOAD`）は veil の `failure_policy` になります
   （[Proxy-Wasm の失敗の扱い](wasm.md#失敗の扱い)）。失敗したフィルタは 503 を返すか、飛ばされます。`FAIL_OPEN` では読み込めない
   モジュールも設定を拒否せずに飛ばします。
-  メッシュのデータプレーンがフィルタを呼ぶ段は、要求ヘッダと応答ヘッダだけで、段ごとに新しい context を作ります。`proxy_on_log`・
-  要求と応答の本文の段・トレーラの段は呼ばないので、アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタは
-  まだ動きません。
+  メッシュのデータプレーンがフィルタを呼ぶ段は、要求ヘッダと応答ヘッダだけで、段ごとに新しい context を作ります。Envoy と同じく、
+  フィルタの要求の段の後にデータプレーンが作った応答（認可の拒否・ルートが無い・上流が無い・時間切れ）とフィルタのローカル応答でも
+  応答ヘッダの段を呼び、そこでは `response.code_details` で応答の出どころを読めます
+  （[Proxy-Wasm のプロパティの値](wasm.md#プロパティの値)）。データプレーンが作った応答は、その段で `content-length` と
+  `content-type`（gRPC の要求では `content-type`・`grpc-status`・`grpc-message`）も持ち、フィルタはそれらを置き換え・削除できます。
+  上流からの応答と同じく、フィルタが置いた `server` はデータプレーン自身のものに置き換わり、フィルタが置いた `date` はそのまま
+  送ります。外れ値検出は、フィルタが応答を替えても上流の結果で数えます。`proxy_on_log`・要求と応答の本文の段・トレーラの段は呼ばないので、
+  アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタはまだ動きません。
 - ゲートウェイ: HTTP、`credentialName` の HTTPS `SIMPLE` / `MUTUAL`、TLS の `PASSTHROUGH`（SNI）、egress ゲートウェイ、
   Gateway API の `HTTPRoute`。
 - ambient: veil を **waypoint** にします（HBONE: 15008 の mTLS の上の HTTP/2 CONNECT、Envoy の内部リスナー、

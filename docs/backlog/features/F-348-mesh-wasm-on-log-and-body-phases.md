@@ -9,7 +9,11 @@
 - メッシュのデータプレーンの Proxy-Wasm（`src/mesh/wasm.rs`。呼び出しは `src/mesh/l7.rs` の `wasm::on_request`・`wasm::on_response`）は、
   要求ヘッダの段（`proxy_on_request_headers`）と応答ヘッダの段（`proxy_on_response_headers`）だけを呼ぶ。`proxy_on_log`・
   `proxy_on_request_body`・`proxy_on_response_body`・トレーラの段は呼ばない（`src/mesh/` に呼び出しが無い）。
-- 呼び出しは要求の並びの無い `WasmModules::shared`。段ごとに context を作るので、`instance_reuse` の HTTP context の寿命
+- 2026-12-14（[B-646](../bugs/B-646-mesh-wasm-connection-properties-not-envoy.md) の「応答の出どころ」）: `response.code_details` を
+  運ぶために、読めるフィルタのある要求には要求の並び（`WasmModules::with_sessions`。群は DETAILS だけ、ログの段は呼んだ扱い）を
+  渡すようになった。メッシュのモジュールは `instance_reuse` が偽なので context は今も段ごと。メッシュが作ったローカル応答も
+  応答ヘッダの段を通る。F-348 ではこの要求の並びを `for_request` と同じもの（全部の群・`on_log`）に広げる。
+- （以下は 2026-12-07 の現状）呼び出しは要求の並びの無い `WasmModules::shared`。段ごとに context を作るので、`instance_reuse` の HTTP context の寿命
   （段をまたいで状態を持つ・`proxy_on_delete`）も、F-336 の `on_log` から見える値（応答のステータス・ローカル応答のヘッダ・
   `source.address`）も無い。
 - Envoy は WasmPlugin のフィルタの全部の段と `onLog` を呼ぶ。アクセスログ・メトリクスを `proxy_on_log` で書くフィルタ（Istio の
