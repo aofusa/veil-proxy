@@ -156,6 +156,8 @@ pub struct ServerOptions {
 // 同じプロセスの次の呼び出しが前の呼び出しの値を見ることもない
 #[must_use = "`false` means that the server failed to start"]
 pub fn run_server(opts: ServerOptions) -> bool {
+    // B-696: 起動を終えるまでリロードを始めない（終えた印は下の「ここから先は起動を終えている」で立てる）
+    crate::server::begin_startup();
     // 設定ファイルパスをグローバル変数に保存（ホットリロード用）
     CONFIG_PATH.store(Arc::new(opts.config_path.clone()));
     let config_path = opts.config_path;
@@ -1420,6 +1422,12 @@ pub fn run_server(opts: ServerOptions) -> bool {
     #[cfg(target_os = "linux")]
     crate::active_workers::spawn_controller();
 
+    // B-696: プロセス全体に掛かるサンドボックス（下の FreeBSD の capability mode・OpenBSD の pledge・macOS の
+    // sandbox_init）を掛けるスレッド。起動を終えた印（下の「ここから先は起動を終えている」）は、このスレッドが終わる
+    // （掛け終えた・掛けられずに続けると決めた）のを待ってから立てる
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
+    let mut process_sandbox_thread: Option<std::thread::JoinHandle<()>> = None;
+
     // FreeBSD capability mode（オプトイン）: 全リスナー（TLS・平文）のワーカーの bind 完了を待って
     // `cap_enter(2)` する。cap_enter はプロセス全体に即時に効くため、bind が
     // 終わる前に入ると全ワーカーが Bind error で死ぬ（バリアの根拠は前段コメント）。
@@ -1461,7 +1469,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
         .flatten()
         .map(std::path::PathBuf::from)
         .collect();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("veil-cap-enter".to_string())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
@@ -1555,6 +1563,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
                 }
             })
             .expect("failed to spawn veil-cap-enter thread");
+        process_sandbox_thread = Some(handle);
     }
 
     // OpenBSD pledge（オプトイン）: 全リスナー（TLS・平文）のワーカーの bind 完了を待って pledge する
@@ -1565,7 +1574,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
         let listeners_ready = std::sync::Arc::clone(&listeners_ready);
         let expected = barrier_expected;
         let allow_failures = loaded_config.global_security.allow_security_failures;
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("veil-pledge".to_string())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
@@ -1605,6 +1614,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
                 }
             })
             .expect("failed to spawn veil-pledge thread");
+        process_sandbox_thread = Some(handle);
     }
 
     // macOS sandbox_init（オプトイン）: 全リスナー（TLS・平文）のワーカーの bind 完了を待って適用する
@@ -1616,7 +1626,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
         let expected = barrier_expected;
         let allow_failures = loaded_config.global_security.allow_security_failures;
         let config_path_for_sandbox = config_path.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("veil-macos-sandbox".to_string())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
@@ -1664,6 +1674,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
                 }
             })
             .expect("failed to spawn veil-macos-sandbox thread");
+        process_sandbox_thread = Some(handle);
     }
 
     // HTTP/3 (QUIC/UDP) サーバー（`http3` のリスナーごと。F-260）
@@ -1766,6 +1777,21 @@ pub fn run_server(opts: ServerOptions) -> bool {
     }
 
     // ここから先は起動を終えている（停止の後に true を返す）
+    //
+    // B-696: 起動を終えた印を立てる。これより前に届いたリロードの要求（SIGHUP。管理 API はワーカーが受けるので待ち受けを
+    // 開いた後）は、リロードのスレッドが旗に残していて、ここから後に 1 回処理する。降格・サンドボックスの lockdown・
+    // Landlock・seccomp（メインスレッドに掛けた。リロードのスレッドはその前に作ったので Landlock・seccomp の外で、後の
+    // リロードと同じ）は上で済んでいる。プロセス全体に掛かるサンドボックス（FreeBSD の capability mode・OpenBSD の
+    // pledge・macOS の sandbox_init）は、掛けるスレッドの終わりを待つ（ワーカーの bind を待って掛けるので、最長で
+    // その待ちの上限〈約 30 秒〉）。こうすると、最初のリロードも、後のリロードと同じ身元・同じサンドボックスの中で読む。
+    // バイナリもライブラリ（`App::run`）もこの関数を通るので、どちらも同じ点
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
+    if let Some(handle) = process_sandbox_thread {
+        if handle.join().is_err() {
+            error!("The thread applying the process sandbox panicked");
+        }
+    }
+    crate::server::mark_startup_complete();
 
     for (index, handle) in handles.into_iter().enumerate() {
         match handle.join() {
