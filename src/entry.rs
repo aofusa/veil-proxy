@@ -1787,9 +1787,18 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // その待ちの上限〈約 30 秒〉）。こうすると、最初のリロードも、後のリロードと同じ身元・同じサンドボックスの中で読む。
     // バイナリもライブラリ（`App::run`）もこの関数を通るので、どちらも同じ点
     #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
+    let allow_security_failures = loaded_config.global_security.allow_security_failures;
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     if let Some(handle) = process_sandbox_thread {
+        // 掛けるスレッドが panic したら、掛かったか分からない: 要求した防御が効かないまま動かさない（3 つのスレッドの
+        // 失敗と同じく fail-closed。`allow_security_failures` のときだけ続ける）
         if handle.join().is_err() {
             error!("The thread applying the process sandbox panicked");
+            if !allow_security_failures {
+                eprintln!("The thread applying the process sandbox panicked; aborting");
+                std::process::exit(1);
+            }
+            warn!("allow_security_failures is set: continuing without a confirmed process sandbox");
         }
     }
     crate::server::mark_startup_complete();

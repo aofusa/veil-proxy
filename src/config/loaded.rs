@@ -280,8 +280,9 @@ pub(crate) struct ConfigInstallGuard {
     _held: std::sync::MutexGuard<'static, ()>,
 }
 
-/// 設定の入れ替えの錠を握る（B-622）。読み込みの途中の panic で毒になった錠も、そのまま握る（守る中身は無いので、
-/// 1 回の panic で後のリロードを全部止めない）
+/// 設定の入れ替えの錠を握る（B-622）。錠が守るのは、VDS の適用のオーバーレイの差し替えと戻し。読み込みの途中の panic で
+/// 毒になった錠も、そのまま握る（適用の側の番人が巻き戻しの中でオーバーレイを戻すので、1 回の panic で後のリロードを
+/// 全部止めない）
 pub(crate) fn lock_config_install() -> ConfigInstallGuard {
     // 試験だけ: ほかのスレッドが握っていて待つことを、試験の差し込み口へ知らせる（試験の同期に使う。眠らずに待ち合わせる）
     #[cfg(test)]
@@ -2228,8 +2229,9 @@ pub(super) fn build_backend(
             // `stat_static` は capability mode の中でだけ表を引く（外では `None` で、起動と同じく絶対パスの `metadata`。
             // B-621 の 5 回目）。登録したディレクトリの外へ出るもの（`LeavesRoot`）・読めず検索だけ許すディレクトリの下の
             // たどれないリンク（`UnreadableOnTheWay`。6 回目）は、ここへ来る前に `check_capability_mode_reload` が検証で断る
-            // （5 回目。ルートの組み立ては Server・Via・Alt-Svc を反映した後なので、ここで断ると断った設定の値が残る。
-            // B-682）。ここの腕は同じ断りを返す守り
+            // （5 回目。当時はルートの組み立てが Server・Via・Alt-Svc を反映した後で、ここで断ると断った設定の値が残った
+            // ので、断りを検証へ移した。B-682 で値の反映をルートの組み立ての後へ移したので、今は反映の前に断れる）。
+            // ここの腕は同じ断りを返す守りに過ぎない
             #[cfg(target_os = "freebsd")]
             let is_dir = is_dir_memoized(path, || {
                 match crate::security::capsicum::stat_static(std::path::Path::new(path)) {
