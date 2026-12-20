@@ -4,31 +4,75 @@
 
 use super::*;
 
-/// HTTP/3 有効時に Alt-Svc 広告を初期化する（F-94、コールドパス）。
+/// 応答に付ける自分の見出し（`Server`・`Via`・`Alt-Svc`）の、読み込んだ設定の値（B-682。コールドパス）。
 ///
-/// HTTP/3 のリスナーがあり `[http3].alt_svc_enabled` のとき、
-/// `[http3].alt_svc` 明示値、または HTTP/3 の最初のリスナーの UDP ポートから自動生成した値を登録する。
-/// Alt-Svc 関連キーはすべて `[http3]` に集約する。
-pub(super) fn apply_alt_svc_from_config(config: &Config, listeners: &[ListenerSpec]) {
-    #[cfg(feature = "http3")]
-    {
-        // F-260: 広告するのは HTTP/3 の最初のリスナーの UDP ポート（同じ証明書・同じルートなので 1 個で足りる）
-        let first_h3 = listeners.iter().find_map(|l| l.http3);
-        let enabled = first_h3.is_some() && config.http3.alt_svc_enabled;
-        let value = match (enabled, &config.http3.alt_svc, first_h3) {
-            (false, _, _) => String::new(),
-            (true, Some(explicit), _) => explicit.clone(),
-            (true, None, Some(udp)) => {
-                crate::pool::build_alt_svc_value(&udp.to_string(), config.http3.alt_svc_ma_secs)
-            }
-            (true, None, None) => String::new(),
+/// 読み込みは値を作るだけで、プロセス全体への反映（[`OwnHeaderSettings::commit`]）は失敗し得る段（ルートの解決・Wasm の
+/// エンジンの作り直し）の後で行う（断られたリロードの値を残さない。B-185 のキャッシュの設定と同じ）。その間のルートの
+/// 解決（固定応答の HTTP/1.1 の応答全体に `Server`・`Alt-Svc` を含める）には、[`OwnHeaderSettings::show_to_this_load`] で
+/// このスレッドだけに見せる。
+pub(super) struct OwnHeaderSettings {
+    server_enabled: bool,
+    server_value: String,
+    via_enabled: bool,
+    via_hostname: String,
+    alt_svc_enabled: bool,
+    alt_svc_value: String,
+}
+
+impl OwnHeaderSettings {
+    /// `Alt-Svc`（HTTP/3 の広告、F-94）: HTTP/3 のリスナーがあり `[http3].alt_svc_enabled` のとき、`[http3].alt_svc` の
+    /// 明示値、または HTTP/3 の最初のリスナーの UDP ポートから自動生成した値。Alt-Svc 関連キーはすべて `[http3]` に集約する。
+    pub(super) fn from_config(config: &Config, listeners: &[ListenerSpec]) -> Self {
+        #[cfg(feature = "http3")]
+        let (alt_svc_enabled, alt_svc_value) = {
+            // F-260: 広告するのは HTTP/3 の最初のリスナーの UDP ポート（同じ証明書・同じルートなので 1 個で足りる）
+            let first_h3 = listeners.iter().find_map(|l| l.http3);
+            let enabled = first_h3.is_some() && config.http3.alt_svc_enabled;
+            let value = match (enabled, &config.http3.alt_svc, first_h3) {
+                (false, _, _) => String::new(),
+                (true, Some(explicit), _) => explicit.clone(),
+                (true, None, Some(udp)) => {
+                    crate::pool::build_alt_svc_value(&udp.to_string(), config.http3.alt_svc_ma_secs)
+                }
+                (true, None, None) => String::new(),
+            };
+            (enabled, value)
         };
-        crate::pool::init_alt_svc(enabled, &value);
+        #[cfg(not(feature = "http3"))]
+        let (alt_svc_enabled, alt_svc_value) = {
+            let _ = listeners;
+            (false, String::new())
+        };
+        Self {
+            server_enabled: config.server.server_header_enabled,
+            server_value: config.server.server_header_value.clone(),
+            via_enabled: config.performance.via_header_enabled,
+            via_hostname: config
+                .performance
+                .via_header_hostname
+                .clone()
+                .unwrap_or_else(|| "veil".to_string()),
+            alt_svc_enabled,
+            alt_svc_value,
+        }
     }
-    #[cfg(not(feature = "http3"))]
-    {
-        let _ = (config, listeners);
-        crate::pool::init_alt_svc(false, "");
+
+    /// 読み込みの間、このスレッドの固定応答の組み立てに `Server`・`Alt-Svc` の値を見せる（落とすまで）
+    pub(super) fn show_to_this_load(&self) -> crate::pool::LoadingOwnHeadersGuard {
+        crate::pool::LoadingOwnHeadersGuard::new(
+            self.server_enabled,
+            &self.server_value,
+            self.alt_svc_enabled,
+            &self.alt_svc_value,
+        )
+    }
+
+    /// プロセス全体へ反映する（読み込みの失敗し得る段の後）
+    pub(super) fn commit(self) {
+        crate::pool::init_server_header(self.server_enabled, &self.server_value);
+        // Via（B-484。上流への要求に付ける値を作っておき、要求ごとに設定を読まない）
+        crate::pool::init_via_header(self.via_enabled, &self.via_hostname);
+        crate::pool::init_alt_svc(self.alt_svc_enabled, &self.alt_svc_value);
     }
 }
 

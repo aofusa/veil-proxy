@@ -4723,6 +4723,187 @@ fn spawn_head_echo() -> u16 {
     port
 }
 
+/// B-682: 断られたリロード（`Server`・`Via`・`Alt-Svc` を変え、同じリロードでルートの解決が開けない File のルート
+/// 〈`mode = "memory"` でディレクトリを指す〉を足す）の後も、応答の `Server`・`Alt-Svc` と上流への要求の `Via` は前の
+/// 値のまま。無いパスの File のルートは検証（3 つを書き換えていた所より前）が断るので、ルートの解決で断られるものを
+/// 使う。以前は読み込みがルートの解決の前にこの 3 つのプロセス全体の値を書き換え、ルートは前のままなのに 3 つだけ
+/// 断られた設定の値になった。通った
+/// リロードの後は新しい値になり、読み込みで作る固定応答（`type = "Respond"`。HTTP/1.1 は応答全体をロード時に作る）も
+/// 新しい値を持つ。HTTP/1.1・h2c・HTTP/2・HTTP/3 で、上流へ中継する経路と固定応答の経路を確かめる（`Alt-Svc` は起動時に
+/// 付いていた応答だけ）
+#[cfg(unix)]
+#[test]
+fn b682_rejected_reload_keeps_server_via_and_alt_svc() {
+    use standalone::parity::{all_protos, fetch, Ports, Proto};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let echo = spawn_head_echo();
+    let ports = Ports::alloc();
+    // memory のルートはファイルだけを読む。ディレクトリはルートの解決で断られる（在るので検証は通る）
+    let not_a_file = dir.path().join("www");
+    std::fs::create_dir_all(&not_a_file).unwrap();
+    let config = |tag: &str, ma: u32, bad_route: bool| {
+        let bad = if bad_route {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/bad\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\nmode = \"memory\"\n",
+                tp(&not_a_file)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{tls}"
+listen_cleartext = "127.0.0.1:{clear}"
+enable_secure_redirect = false
+allow_h2c = true
+http2_enabled = true
+threads = 1
+server_header_enabled = true
+server_header_value = "veil-{tag}"
+[logging]
+level = "info"
+[tls]
+cert_path = "{cert}"
+key_path = "{key}"
+ktls_enabled = false
+[http3]
+enabled = true
+alt_svc = 'h3=":{tls}"; ma={ma}'
+[performance]
+via_header_enabled = true
+via_header_hostname = "via-{tag}"
+[[route]]
+[route.conditions]
+path = "/echo"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{echo}"
+{bad}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "fixed"
+"#,
+            tls = ports.tls,
+            clear = ports.clear,
+            cert = tp(&cert),
+            key = tp(&key),
+        )
+    };
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, config("before", 111, false)).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(ports.clear, Duration::from_secs(30))
+            && wait_for_port(ports.tls, Duration::from_secs(10)),
+        "{}",
+        veil.log()
+    );
+    // プロトコル・経路ごとの (Server, Alt-Svc, 上流が受けた要求の `Via` の印〈中継の経路だけ〉)
+    type Seen = Vec<(
+        Proto,
+        &'static str,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>;
+    let observe = || -> Seen {
+        let mut seen = Vec::new();
+        for proto in all_protos() {
+            for path in ["/echo", "/fixed"] {
+                let r = fetch(proto, ports, "GET", path, &[], b"");
+                assert_eq!(r.status, 200, "{proto:?} {path}\n{}", veil.log());
+                let via = (path == "/echo").then(|| {
+                    let body = r.text();
+                    ["before", "rejected", "after"]
+                        .into_iter()
+                        .find(|t| body.contains(&format!("via-{t}")))
+                        .unwrap_or("none")
+                        .to_string()
+                });
+                seen.push((
+                    proto,
+                    path,
+                    r.header("server").map(str::to_string),
+                    r.header("alt-svc").map(str::to_string),
+                    via,
+                ));
+            }
+        }
+        seen
+    };
+    let alt_svc = |ma: u32| format!("h3=\":{}\"; ma={ma}", ports.tls);
+    let before = observe();
+    for (proto, path, server, alt, via) in &before {
+        assert_eq!(server.as_deref(), Some("veil-before"), "{proto:?} {path}");
+        if let Some(via) = via {
+            assert_eq!(via, "before", "{proto:?} {path}");
+        }
+        if *proto == Proto::H1 {
+            assert_eq!(
+                alt.as_deref(),
+                Some(alt_svc(111).as_str()),
+                "{proto:?} {path}"
+            );
+        }
+    }
+    let reload = |done: &str| {
+        let count = || veil.log().matches(done).count();
+        let n = count();
+        veil.sighup();
+        assert!(
+            wait_until(Duration::from_secs(20), || count() > n),
+            "no {done:?} after SIGHUP\n{}",
+            veil.log()
+        );
+    };
+
+    // 断られるリロード: 3 つとも前の値のまま
+    std::fs::write(&cfg_path, config("rejected", 222, true)).unwrap();
+    reload("Failed to reload configuration");
+    assert!(
+        veil.log()
+            .contains("Memory mode not supported for directories"),
+        "the reload was not refused for the route that cannot be opened\n{}",
+        veil.log()
+    );
+    let after_rejected = observe();
+    assert_eq!(
+        after_rejected,
+        before,
+        "a refused reload changed Server, Via or Alt-Svc\n{}",
+        veil.log()
+    );
+
+    // 通るリロード: 新しい値（固定応答の HTTP/1.1 の応答全体も）
+    std::fs::write(&cfg_path, config("after", 333, false)).unwrap();
+    reload("New requests will use updated routes");
+    let after = observe();
+    for ((proto, path, server, alt, via), (_, _, _, alt_before, _)) in after.iter().zip(&before) {
+        assert_eq!(
+            server.as_deref(),
+            Some("veil-after"),
+            "{proto:?} {path}\n{}",
+            veil.log()
+        );
+        if let Some(via) = via {
+            assert_eq!(via, "after", "{proto:?} {path}");
+        }
+        if alt_before.is_some() {
+            assert_eq!(
+                alt.as_deref(),
+                Some(alt_svc(333).as_str()),
+                "{proto:?} {path}"
+            );
+        }
+    }
+}
+
 /// B-232: 既定（append）では、信頼しないクライアントが送った X-Forwarded-For・X-Real-IP・X-Forwarded-Proto・
 /// Forwarded は上流へ届かず、X-Forwarded-For にクライアントの IP が入る。`trusted_proxies` に入る送信元からは
 /// 受けた値が残り、X-Forwarded-For が足される。`passthrough` は以前のまま。HTTP/1.1・h2c・TLS の HTTP/2 で同じ。
