@@ -44,6 +44,8 @@ diagnose() { # diagnose <mode> <suite>
   kubectl get pods -A -o wide > "$d/pods.txt" 2>&1
   kubectl get events -A --sort-by=.lastTimestamp 2>&1 | tail -300 > "$d/events.txt"
   kubectl top nodes > "$d/top.txt" 2>&1 || true
+  kubectl get cm -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.data}{"\n"}{end}' 2>/dev/null \
+    | grep "/istio-ca-crl " | cut -c1-300 > "$d/crl-configmaps.txt"
   for ns in $(kubectl get ns -o name 2>/dev/null | sed 's|^namespace/||' | grep -E "^$PREFIX-$1(-|$)"); do
     kubectl -n "$ns" describe pods > "$d/describe-$ns.txt" 2>&1
     for pod in $(kubectl -n "$ns" get pods -o name 2>/dev/null | sed 's|^pod/||'); do

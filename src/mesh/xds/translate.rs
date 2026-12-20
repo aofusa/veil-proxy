@@ -275,8 +275,25 @@ fn san_matchers(v: Option<&p::CertificateValidationContext>) -> R<Vec<StringMatc
 /// 失効リスト（`crl`。B-323）、証明書のハッシュ・SPKI のピン留め・SCT の要求・インラインでない信頼アンカー
 /// （ファイル・環境変数・ディレクトリの監視・証明書の提供者・システムのルート）・独自の検証器（B-442）。
 pub(crate) fn reject_unsupported_validation(v: &p::CertificateValidationContext) -> R<()> {
-    if v.crl.is_some() {
-        return Err("certificate revocation lists (crl) are not supported".into());
+    if let Some(crl) = &v.crl {
+        // PROBE ONLY (never merged): an empty revocation list (inline or a file) is "no list", as Envoy treats it
+        let blank = |b: &[u8]| b.iter().all(u8::is_ascii_whitespace);
+        let empty = match &crl.specifier {
+            Some(p::data_source::Specifier::Filename(path)) => match std::fs::read(path) {
+                Ok(b) => {
+                    eprintln!("[probe] crl file {path}: {} bytes", b.len());
+                    blank(&b)
+                }
+                Err(e) => {
+                    eprintln!("[probe] crl file {path}: {e}");
+                    false
+                }
+            },
+            _ => crl.inline().is_some_and(blank),
+        };
+        if !empty {
+            return Err("certificate revocation lists (crl) are not supported".into());
+        }
     }
     if !v.verify_certificate_hash.is_empty() || !v.verify_certificate_spki.is_empty() {
         return Err("certificate pinning (verify_certificate_hash/spki) is not supported".into());
