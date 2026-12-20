@@ -1821,16 +1821,16 @@ pub fn run_server(opts: ServerOptions) -> bool {
         crate::server::unlink_unix_socket(path);
     }
 
-    // B-628 の見直し 2: 投げたまま待たない後片付け（退避したファイルの削除。FS のプール）が終わるのを待つ（最長 2 秒）。
-    // 待たずに抜けるとプロセスが終わり、列に残った削除が走らずにファイルが残る（全ワーカーが抜けた後なので、もう
-    // 足されない。要求ごとには何も足さない）。B-628 の見直し 3: 2 ミリ秒ずつ `cap_safe_sleep` で眠って数を見る
+    // B-628 の見直し 2: 投げたまま待たない後片付け（退避したファイルの削除と、静的配信のキャッシュの索引から外した最後の
+    // 参照の解放〈F-361〉。FS のプール）が終わるのを待つ（最長 2 秒）。待たずに抜けるとプロセスが終わり、列に残った削除が
+    // 走らずにファイルが残る（全ワーカーが抜けた後なので、もう足されない）。B-628 の見直し 3: 2 ミリ秒ずつ `cap_safe_sleep` で眠って数を見る
     // （FreeBSD の capability mode では `std::thread::sleep` が ECAPMODE で panic する。F-123。待つループは `runtime` に
     // 置かない: `runtime` は `server` に依存しない）
     let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while crate::runtime::offload::detached_jobs() != 0 {
         if std::time::Instant::now() >= cleanup_deadline {
             warn!(
-                "Shutdown did not wait for all pending file cleanups; some spill files may remain"
+                "Shutdown did not wait for all pending background cleanups (spill file removals, cache releases); some spill files may remain"
             );
             break;
         }

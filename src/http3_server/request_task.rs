@@ -2190,22 +2190,18 @@ impl H3BufferedTask {
         // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
         // 使うかの確かめにも使う）
         let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
-        let first_result = cache::get_static_file_with_content(
-            cache::At::new(&root, rel),
-            open_file_cache_config,
-            &content_cfg,
-        )
-        .await;
+        // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
+        let at = cache::At::new(&root, rel).hashed();
+        let first_result =
+            cache::get_static_file_with_content(at, open_file_cache_config, &content_cfg).await;
 
-        // F-169: `served_rel`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
+        // F-169: `served_at`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
         // キャッシュのキーに使う（h2 側 `h2_sendfile` と同じ方針）。
-        // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）
+        // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。F-361: エントリ（MIME・
+        // 検証子）は要求が持つ参照から借りる
         let idx_rel: String;
-        let (data, mime_owned, validators, served_rel, file_id) = match first_result {
-            Some(cache::StaticFileOutcome::File(info, data)) => {
-                let id = info.version().id;
-                (data, info.mime_type, info.validators, rel, id)
-            }
+        let (data, info, served_at) = match first_result {
+            Some(cache::StaticFileOutcome::File(info, data)) => (data, info, at),
             // B-321: 丸ごと読む量の上限
             Some(cache::StaticFileOutcome::Busy) => {
                 self.send_error_response(503, b"Service Unavailable")
@@ -2223,9 +2219,10 @@ impl H3BufferedTask {
                     idx_rel = format!("{}/{}", rel.trim_end_matches('/'), filename);
                     &idx_rel
                 };
+                let idx_at = cache::At::new(&root, index_rel).hashed();
                 let idx = if is_dir {
                     cache::get_static_file_with_content(
-                        cache::At::new(&root, index_rel),
+                        idx_at,
                         open_file_cache_config,
                         &content_cfg,
                     )
@@ -2234,10 +2231,7 @@ impl H3BufferedTask {
                     None
                 };
                 match idx {
-                    Some(cache::StaticFileOutcome::File(info, data)) => {
-                        let id = info.version().id;
-                        (data, info.mime_type, info.validators, index_rel, id)
-                    }
+                    Some(cache::StaticFileOutcome::File(info, data)) => (data, info, idx_at),
                     Some(cache::StaticFileOutcome::Busy) => {
                         self.send_error_response(503, b"Service Unavailable")
                             .await?;
@@ -2257,23 +2251,24 @@ impl H3BufferedTask {
             }
             None => {
                 // ファイルが開けない場合はキャッシュを無効化（HTTP/1.1・HTTP/2 と同様）。
-                let at = cache::At::new(&root, rel);
                 cache::invalidate_file_cache(at);
                 cache::invalidate_content_cache(at);
                 self.send_error_response(404, b"Not Found").await?;
                 return Ok((404, 9));
             }
         };
+        let file_id = info.version().id;
+        let mime: &str = &info.mime_type;
         // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
         let force_vary = !precompressed.is_empty();
         if force_vary {
-            if let Some((sib_data, sib_validators, _)) = cache::precompressed::select_with_content(
-                cache::At::new(&root, served_rel),
+            if let Some((sib_data, sib)) = cache::precompressed::select_with_content(
+                served_at,
                 data.len() as u64,
-                &validators,
+                &info.validators,
                 file_id,
                 read,
-                &mime_owned,
+                mime,
                 sreq.accept_encoding,
                 precompressed,
                 compression,
@@ -2286,8 +2281,8 @@ impl H3BufferedTask {
                     .send_static_response(
                         &sreq,
                         sib_data,
-                        &mime_owned,
-                        &sib_validators,
+                        mime,
+                        sib.validators(),
                         security,
                         crate::static_response::no_compression(),
                         // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
@@ -2303,12 +2298,12 @@ impl H3BufferedTask {
         self.send_static_response(
             &sreq,
             data,
-            &mime_owned,
-            &validators,
+            mime,
+            &info.validators,
             security,
             compression,
             Some(crate::static_response::StaticCtx {
-                at: cache::At::new(&root, served_rel),
+                at: served_at,
                 cfg: &content_cfg,
                 id: file_id,
                 read,

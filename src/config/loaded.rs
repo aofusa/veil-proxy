@@ -702,6 +702,7 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     apply_global_cache_settings(
         &config.performance,
         &config.static_file_cache,
+        &routes,
         watch_defaults,
     );
 
@@ -1178,6 +1179,7 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     apply_global_cache_settings(
         &config.performance,
         &config.static_file_cache,
+        &routes,
         watch_defaults,
     );
 
@@ -2003,6 +2005,7 @@ impl WatchDefaults {
 fn apply_global_cache_settings(
     performance_config: &PerformanceConfigSection,
     static_file_cache: &cache::StaticContentCacheConfig,
+    routes: &[Route],
     watch: WatchDefaults,
 ) {
     cache::configure_global_open_file_cache(
@@ -2011,6 +2014,17 @@ fn apply_global_cache_settings(
         performance_config.open_file_cache_max_entries,
     );
     cache::configure_global_static_content_cache(static_file_cache);
+    // F-361 の見直し 4: ワーカーの索引（本体・圧縮結果）の上限は、読み込んだ設定のどのルートの上限よりも小さくしない
+    // （ルートの上限はグローバルより大きくできる。引いた要求のルートの上限では索引を外さない）
+    cache::configure_static_index_bounds(
+        static_file_cache,
+        routes
+            .iter()
+            .filter_map(|r| match r.resolved_backend.as_ref() {
+                Some(Backend::SendFile(_, _, _, _, _, _, _, Some(sfc), _, _)) => Some(&**sfc),
+                _ => None,
+            }),
+    );
     *APPLIED_WATCH_DEFAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = watch;

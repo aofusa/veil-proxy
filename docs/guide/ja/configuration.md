@@ -213,7 +213,9 @@ huge_pages_enabled = true
 #   - シンボリックリンク変更の検出が遅延する可能性
 #   - 有効期間内に置き換え・削除されたファイルは、エントリが失効するまで保持中の fd から
 #     配信され続ける（nginx と同じ）
-#   - キャッシュした通常ファイル 1 つにつき fd を 1 つ使う（最大 max_entries）
+#   - キャッシュした通常ファイル 1 つにつき fd を 1 つ使う（最大 max_entries。キャッシュから外れたエントリの fd は、
+#     使ったワーカーがそれぞれ手放すまで開いたまま。静的配信をせずアイドルにもならないワーカーは、
+#     ワーカーごとに最大 max_entries を持ち得る。compression-cache.md を参照）
 #   - 静的ファイル配信に最適（動的に変更されるファイルには不向き）
 #
 # ルーティングごとの設定:
@@ -284,7 +286,7 @@ mode = "sendfile"
 [route.open_file_cache]
 enabled = true
 valid_duration_secs = 300  # 5分（静的ファイルは変更頻度が低い）
-max_entries = 50000
+max_entries = 50000  # [performance] open_file_cache_max_entries より大きければ、その値として数える
 watch = true  # ディスクの変更を通知で追従する
 # 静的ファイル本体キャッシュ設定（ルーティングごと、グローバル設定を上書き。
 # HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、FreeBSD 以外の平文の HTTP/1.1 が使う。

@@ -829,8 +829,9 @@ mod linux {
 
     /// `<linux/fcntl.h>` の `AT_STATX_DONT_SYNC`（キャッシュの属性をそのまま返す）
     const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
-    /// `<linux/stat.h>` の `STATX_TYPE | STATX_MODE | STATX_MTIME | STATX_INO | STATX_SIZE`
-    const STATX_WANTED: u32 = 0x1 | 0x2 | 0x40 | 0x100 | 0x200;
+    /// `<linux/stat.h>` の `STATX_TYPE | STATX_MODE | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE`（変更時刻は
+    /// どのファイルかの一部。B-624）
+    const STATX_WANTED: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x100 | 0x200;
     const STATX_MTIME: u32 = 0x40;
 
     /// `<linux/stat.h>` の `struct statx_timestamp`
@@ -896,8 +897,15 @@ mod linux {
                 .then(|| statx_time(st.mtime))
                 .flatten(),
             is_file: u32::from(st.mode) & libc::S_IFMT == libc::S_IFREG,
-            // ino と装置の番号は mask を見ずに読む（`std::fs::Metadata` も同じ。どちらの経路で作ったエントリも同じ値にする）
-            id: super::super::FileId::from_statx(st.dev_major, st.dev_minor, st.ino),
+            // ino・装置の番号・変更時刻は mask を見ずに読む（`std::fs::Metadata` も同じ。どちらの経路で作ったエントリも
+            // 同じ値にする。B-624）
+            id: super::super::FileId::from_statx(
+                st.dev_major,
+                st.dev_minor,
+                st.ino,
+                st.ctime.tv_sec,
+                st.ctime.tv_nsec,
+            ),
         })
     }
 

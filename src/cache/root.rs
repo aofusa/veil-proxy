@@ -746,11 +746,17 @@ impl RootBinding {
 // ルートの下の名前（キャッシュのキー・offload へ渡す値）
 // ============================================================================
 
-/// 要求が開くもの: ルートのハンドルとその下の名前（`/` で区切った相対の名前。空はルートそのもの）
+/// 要求が開くもの: ルートのハンドルとその下の名前（`/` で区切った相対の名前。空はルートそのもの）。
+///
+/// F-361: 静的配信のキャッシュのワーカーの索引を引くハッシュ（[`super::KeyHash`]）も運ぶ。要求は [`At::hashed`] で
+/// 1 回だけ求め、同じ要求の 4 つのキャッシュ（圧縮結果・事前圧縮の兄弟はそれに混ぜた値）で使い回す
 #[derive(Clone, Copy)]
 pub struct At<'a> {
     pub root: &'a Arc<StaticRoot>,
     pub rel: &'a str,
+    /// 鍵のハッシュ（0 はまだ求めていない）
+    #[cfg(feature = "cache")]
+    pub(crate) h: super::KeyHash,
 }
 
 /// キーをスタックに組み立てる大きさ（id 8 バイト + 名前。超えたらヒープ）。名前はワーカーの上で開ける長さ
@@ -761,7 +767,55 @@ const KEY_STACK: usize = 8 + 1024;
 impl<'a> At<'a> {
     #[inline]
     pub fn new(root: &'a Arc<StaticRoot>, rel: &'a str) -> Self {
-        Self { root, rel }
+        Self {
+            root,
+            rel,
+            #[cfg(feature = "cache")]
+            h: super::KeyHash(0),
+        }
+    }
+
+    /// ハッシュを決めた値（事前圧縮の兄弟は元のファイルのハッシュに混ぜた値。F-361）
+    #[cfg(feature = "cache")]
+    #[inline]
+    pub(crate) fn with_hash(root: &'a Arc<StaticRoot>, rel: &'a str, h: super::KeyHash) -> Self {
+        Self { root, rel, h }
+    }
+
+    /// 鍵のハッシュを求めた値（要求ごとに 1 回。静的配信のキャッシュの索引を持たないスレッド・`cache` の無いビルドでは
+    /// 何もしない。F-361）
+    #[inline]
+    pub fn hashed(self) -> Self {
+        #[cfg(feature = "cache")]
+        {
+            Self {
+                h: super::local::hash(self),
+                ..self
+            }
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            self
+        }
+    }
+
+    /// 鍵のハッシュ（求めていなければここで求める）
+    #[cfg(feature = "cache")]
+    #[inline]
+    pub(crate) fn key_hash(&self) -> super::KeyHash {
+        if self.h.0 != 0 {
+            self.h
+        } else {
+            super::local::hash(*self)
+        }
+    }
+
+    /// 共有の表のキー（id の 8 バイト ‖ 名前）がこの名前のものか（索引のハッシュが同じ別の名前を引かない。F-361）
+    #[cfg(feature = "cache")]
+    #[inline]
+    pub(crate) fn matches(&self, key: &[u8]) -> bool {
+        let rel = self.rel.as_bytes();
+        key.len() == 8 + rel.len() && key[..8] == self.root.id.to_le_bytes() && key[8..] == *rel
     }
 
     /// キャッシュのキー（id の 8 バイト ‖ 名前）をスタックに組み立てて `f` に渡す（名前が長ければヒープ）。領域は 0 で
@@ -796,6 +850,12 @@ impl<'a> At<'a> {
         v.extend_from_slice(&self.root.id.to_le_bytes());
         v.extend_from_slice(self.rel.as_bytes());
         v.into_boxed_slice()
+    }
+
+    /// 共有の表に入れるキー（エントリと表が 1 つの確保を分け合う。ミスの経路だけ。F-361）
+    #[cfg(feature = "cache")]
+    pub(crate) fn shared_key(&self) -> Arc<[u8]> {
+        self.with_key(|k| Arc::from(k))
     }
 
     /// offload へ渡す値（ハンドルの参照カウントの加算 1 回と名前の確保 1 回）

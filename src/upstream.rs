@@ -1013,6 +1013,10 @@ pub fn release_stale_worker_routes() {
         // 表の外の静的配信のルートのハンドルの写しのうち、落ちたスロット・置き換えられたハンドルのものを手放す（B-621）
         crate::cache::root::release_local_pins(false);
     }
+    // F-361: 静的配信のキャッシュの共有の表が除いたエントリへの、このワーカーの参照を手放す（何も除かれていなければ
+    // 原子変数の読み取り 1 回）
+    #[cfg(feature = "cache")]
+    crate::cache::local::release_dead();
 }
 
 /// ルートのパスの前置き（解決済みなら `Arc` の複製のみ。F-159）

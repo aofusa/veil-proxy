@@ -166,5 +166,52 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("0/1", line)
 
 
+class StaticCacheOptionsTest(unittest.TestCase):
+    """F-361: `--compressed`・`--precompressed` のルートとケース（付けなければ構成は前と同じ）。"""
+
+    def config(self, work, **kw):
+        path = Path(work) / "veil.toml"
+        proxy_ab.write_config(path, Path(work), 8, False, True, None, **kw)
+        return path.read_text()
+
+    def test_without_the_options_the_config_has_no_extra_routes(self):
+        with tempfile.TemporaryDirectory() as d:
+            text = self.config(d)
+        self.assertNotIn('"/z/*"', text)
+        self.assertNotIn('"/pc/*"', text)
+        self.assertNotIn('"/c/*"', text)
+        self.assertNotIn("precompressed", text)
+        self.assertNotIn("[route.open_file_cache]\nenabled = false", text)
+
+    def test_content_only_adds_a_route_without_open_file_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            text = self.config(d, content_only=True)
+        c, root = text.index('path = "/c/*"'), text.index('path = "/"\n')
+        self.assertLess(c, root)
+        self.assertIn("[route.open_file_cache]\nenabled = false", text[c:root])
+        self.assertIn("[static_file_cache]\nenabled = true", text)
+        names = [n for n, _, _ in proxy_ab.cases() if "_cfile_" in n]
+        self.assertEqual(len(names), 5)
+        self.assertFalse(any(proxy_ab.accepts_gzip(n) for n in names))
+
+    def test_the_options_add_cached_file_routes_before_the_catch_all(self):
+        with tempfile.TemporaryDirectory() as d:
+            text = self.config(d, compressed=True, precompressed=True)
+        z, pc, root = text.index('path = "/z/*"'), text.index('path = "/pc/*"'), text.index('path = "/"\n')
+        self.assertLess(z, root)
+        self.assertLess(pc, root)
+        self.assertIn("[route.compression]", text[z:pc])
+        self.assertIn("[route.open_file_cache]", text[z:pc])
+        self.assertIn('precompressed = ["gzip"]', text[pc:root])
+        self.assertIn("[route.open_file_cache]", text[pc:root])
+
+    def test_only_the_new_cases_accept_gzip(self):
+        names = [c[0] for c in proxy_ab.cases()]
+        gz = [n for n in names if proxy_ab.accepts_gzip(n)]
+        self.assertEqual(len(gz), 10)
+        self.assertTrue(all("_zfile_" in n or "_pcfile_" in n for n in gz))
+        self.assertFalse(proxy_ab.accepts_gzip("h1_file_54k"))
+
+
 if __name__ == "__main__":
     unittest.main()
