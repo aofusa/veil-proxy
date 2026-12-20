@@ -1073,6 +1073,7 @@
 | B-690 | P2 | 未着手（2026-12-14。B-621 の 7 回目〈S7-4〉でキャッシュの数えを確かめていて、コードの読みで見つけた） | [bugs/B-690-compressed-cache-counters-updated-outside-the-map-lock.md](bugs/B-690-compressed-cache-counters-updated-outside-the-map-lock.md) | 圧縮結果のキャッシュの `try_insert` が、大きさと件数の数えを地図の錠の外で増減する。置き換えの途中でパスが無効化されると古い大きさを 2 度引き、初めてのバリアントの同時の挿入は 1 つ分多く数える。ずれが溜まると上限で断られ、圧縮結果が入らなくなる（中身の誤りは無い。ミスの経路だけ） |
 | B-691 | P3 | 未着手（2026-12-14。B-661 の 3 回目の作業で、コードの読みで見つけた） | [bugs/B-691-userspace-tls-read-does-not-report-eof-at-close-notify.md](bugs/B-691-userspace-tls-read-does-not-report-eof-at-close-notify.md) | ユーザー空間の TLS の上流の読み取りが、close_notify を受けても EOF を返さず、TCP が閉じるまで待つ（kTLS は EOF を返す）。接続の終わりで区切る応答の完了が遅れ、多重化の接続は GOAWAY 無しの close_notify を知らない |
 | B-693 | P2 | 修正済み（2026-12-20。nightly の脆弱性の照合が、glibc 版のイメージの土台の CVE で 2026-12-17 から落ちていた） | [bugs/B-693-nightly-glibc-base-image-cves-2026-12.md](bugs/B-693-nightly-glibc-base-image-cves-2026-12.md) | glibc 版のイメージ（`Dockerfile.glibc`・`Dockerfile.glibc.aarch64`・`Dockerfile.vds-server`）の土台 `cgr.dev/chainguard/glibc-dynamic` のダイジェストを、glibc 2.44-r19 のものから 2.44-r38 のものへ上げた（High の CVE-2026-136270・CVE-2026-146838 などの修正を含む）。musl 版は当たらない |
+| B-694 | P3 | 未着手（2026-12-20。B-661・B-626 の確かめで気付いた。コードとワークフローの読み） | [bugs/B-694-ktls-test-variants-skip-silently-on-ci.md](bugs/B-694-ktls-test-variants-skip-silently-on-ci.md) | 自己完結型 E2E の kTLS の場合が、カーネルの tls モジュールが無いと黙って飛ばされる。GitHub のジョブは `modprobe tls` をしないので、kTLS の場合が CI で走ったかをログから確かめられない。モジュールを読み込む段と、飛ばさずに失敗させる環境変数（`VEIL_E2E_REQUIRE_KTLS`）を足す |
 
 ---
 
