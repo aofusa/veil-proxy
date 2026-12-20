@@ -43,6 +43,17 @@ impl AsyncReadRent for UpIo {
             UpIo::Tracked(s, _) => s.read(buf).await,
         }
     }
+
+    /// 中の接続のとおり（B-612）
+    #[inline]
+    fn reads_may_complete_inline(&self) -> bool {
+        match self {
+            UpIo::Plain(s) => s.reads_may_complete_inline(),
+            UpIo::Tls(s) => s.reads_may_complete_inline(),
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.reads_may_complete_inline(),
+        }
+    }
 }
 
 impl AsyncWriteRent for UpIo {

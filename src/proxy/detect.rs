@@ -59,6 +59,12 @@ impl<S> crate::runtime::io::BufferedReadState for BufferedStream<S> {
 }
 
 impl<S: AsyncReadRent + Unpin> AsyncReadRent for BufferedStream<S> {
+    /// 中の接続のとおり（先読みの分を返す読み取りも待たずに返るが、量は先読みした分だけ。B-612）
+    #[inline]
+    fn reads_may_complete_inline(&self) -> bool {
+        self.inner.reads_may_complete_inline()
+    }
+
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
         if let Some(ref b) = self.buffer {
             let remaining = b.len() - self.pos;

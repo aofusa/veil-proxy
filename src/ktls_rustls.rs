@@ -1419,6 +1419,13 @@ pub async fn connect(
 // ====================
 
 impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
+    /// ユーザー空間の TLS（`TlsMode::Rustls`）の読み取りだけが、受信の列にデータがある間は待たずに返る（B-612。閉じる前の
+    /// 読み捨てが見る [`Self::decrypts_in_user_space`] と同じ値）
+    #[inline]
+    fn reads_may_complete_inline(&self) -> bool {
+        self.decrypts_in_user_space()
+    }
+
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
         if !self.held.is_empty() {
             // F-322: 溜めた応答を先に送る（溜めない読み書きが続いた。まれなので Box に入れてフューチャを太らせない）
@@ -1672,6 +1679,12 @@ async fn send_ktls_close_notify(inner: &TcpStream) {
 impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
     fn eof_was_clean(&self) -> bool {
         self.close_notify
+    }
+
+    /// ユーザー空間の TLS（`TlsMode::Rustls`）の読み取りだけが、受信の列にデータがある間は待たずに返る（B-612）
+    #[inline]
+    fn reads_may_complete_inline(&self) -> bool {
+        self.mode == TlsMode::Rustls
     }
 
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {

@@ -50,6 +50,15 @@ pub trait AsyncReadRent {
     fn eof_was_clean(&self) -> bool {
         true
     }
+
+    /// `read` が実行器を通らずに（`Pending` を返さずに）終わり続けることがあるか（B-612）。ユーザー空間の TLS の接続は、受信の
+    /// 列にデータがある間 `read(2)` と復号をその場で回して返すので `true`。平文・kTLS の読み取りは実行器を通る（io_uring は
+    /// 読み取りごとに完了を待ち、reactor は協調的な予算〈B-332〉で譲る）ので `false`（既定）。本文を読み続けるループは、
+    /// `true` の接続でだけ読み取りを数えて譲る（`proxy::h1` の `drain_loop!`）
+    #[inline]
+    fn reads_may_complete_inline(&self) -> bool {
+        false
+    }
 }
 
 /// 非同期書き込みトレイト（所有権ベース）

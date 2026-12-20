@@ -2,6 +2,7 @@
 //!
 //! F-233 で `src/proxy.rs` から移した（中身は変えていない）。
 
+use super::h1::drain_loop;
 use super::*;
 
 // ====================
@@ -744,7 +745,9 @@ where
         }
     }
 
-    while !complete {
+    // 上流がユーザー空間の TLS で、veil の復号より速く送り続ける間も、読み取り 16 回ごとに譲る（B-612。`drain_loop!`。
+    // 平文・kTLS の上流は譲らない元のループ）
+    drain_loop!(backend_stream, !complete, {
         let read_buf = buf_get();
         let (res, mut returned_buf) =
             match timeout(READ_TIMEOUT, backend_stream.read(read_buf)).await {
@@ -798,7 +801,7 @@ where
         }
         body.extend_from_slice(&chunk[..take]);
         buf_put(returned_buf);
-    }
+    });
 
     let reusable = !extra && !matches!(kind, ResponseBody::UntilClose);
 

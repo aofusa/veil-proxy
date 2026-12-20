@@ -465,8 +465,8 @@ async fn wait_until_done(read_fd: RawFd, done: &Arc<AtomicBool>) {
     // ただし SQE の提出は park でまとめて行う（F-300）ので、`done` を確認して積んだ POLL_ADD は同じスレッドの
     // 他のタスクが動く間 SQ に残っている。その間に完了の write が来て、別の待機者がカウンタを読み捨てると、
     // 後から提出された POLL_ADD は読むものが無く、次の完了まで眠る（読み捨ての無い負荷の末尾で要求が永久に
-    // 止まった。B-354）。読み捨ては周回（park から park まで）の最初の待機者が 1 回だけ行い、その前に SQ を全部
-    // カーネルへ渡す（`notify_drain_turn`。渡せなければ読み捨てない。fd は読めるまま残るので、次の POLL_ADD が
+    // 止まった。B-354）。読み捨ては周回（完了の束: park か、完了を受け取った `yield_now` の刈り取り）の最初の待機者が
+    // 1 回だけ行い、その前に SQ を全部カーネルへ渡す（`notify_drain_turn`。渡せなければ読み捨てない。fd は読めるまま残るので、次の POLL_ADD が
     // すぐ完了する）。積んだ後で完了した待機者は渡した時点の readable で完了し、読み捨ての後に `done` を確認する
     // 待機者は（完了の write が読み捨てより前なので）`done` を観測する。読み捨ての後に来た完了はカウンタに残るので、
     // その周回の後に積まれた POLL_ADD も次の提出で完了する（周回の 2 番目以降の待機者は読み捨てなくてよい）。
@@ -1197,7 +1197,8 @@ mod drain_tests {
         });
     }
 
-    /// 読み捨ての順番は 1 周回に 1 回だけ回ってくること（待機者ごとにシステムコールを増やさない）。
+    /// 読み捨ての順番は 1 周回に 1 回だけ回ってくること（待機者ごとにシステムコールを増やさない）。park は周回を進める
+    /// （完了を受け取った刈り取りも進める。下の `the_drain_turn_follows_batches_reaped_by_yields`）。
     #[test]
     fn the_drain_turn_comes_once_per_park() {
         if crate::runtime::ring::IoUring::new(8, 0).is_err() {
@@ -1213,6 +1214,75 @@ mod drain_tests {
             // park を挟むと次の周回
             crate::runtime::time::sleep(Duration::from_millis(1)).await;
             assert!(notify_drain_turn(), "the next round drains again");
+        });
+    }
+
+    /// 読み捨ての順番は park でなく完了の束ごとに回ってくること（B-610 の見直し）。park を挟まずに譲り続ける間に、`yield_now` の
+    /// 刈り取りが 2 回の完了を別々に受け取り、3 本目の待機者の仕事はまだ終わっていない形。以前は 2 回目の束で起きた待機者に
+    /// 順番が無く（周回は park でしか進まなかった）、読めるまま残った eventfd に 3 本目が積み直す POLL_ADD が提出のたびにすぐ
+    /// 完了し、譲るたびに `io_uring_enter` が 1 本ずつ増えた。
+    ///
+    /// 完了は `offload` の仕事の代わりに、この試験が `done` を立てて通知 fd を叩く（ワーカースレッドの完了と同じ順:
+    /// 結果を公開してから叩く）。どの poll でも park しない（譲るタスクが自分を起こし、列が空にならない）。
+    #[test]
+    fn the_drain_turn_follows_batches_reaped_by_yields() {
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        // 譲る回数（費用が回数に比例しないことを見る）
+        const YIELDS: u32 = 1000;
+        crate::runtime::block_on(async {
+            let (read_fd, write_fd) = current_thread_notify_fds().expect("notify fds");
+            let done: Vec<Arc<AtomicBool>> =
+                (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
+            let finished = Rc::new(Cell::new(0u32));
+            for d in &done {
+                let d = Arc::clone(d);
+                let finished = Rc::clone(&finished);
+                crate::runtime::spawn(async move {
+                    wait_until_done(read_fd, &d).await;
+                    finished.set(finished.get() + 1);
+                });
+            }
+            // 譲るだけで finished が want になるまで待つ（park しない。上限は時間で、届くのは普通すぐ）
+            async fn yield_until(finished: &Cell<u32>, want: u32) {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while finished.get() < want && Instant::now() < deadline {
+                    crate::runtime::yield_now().await;
+                }
+                assert_eq!(
+                    finished.get(),
+                    want,
+                    "a waiter did not finish through yields alone"
+                );
+            }
+            // 3 本の待機者が POLL_ADD を積み、次の譲りが提出する
+            crate::runtime::yield_now().await;
+            crate::runtime::yield_now().await;
+
+            done[0].store(true, Ordering::Release);
+            signal(write_fd);
+            yield_until(&finished, 1).await;
+            done[1].store(true, Ordering::Release);
+            signal(write_fd);
+            yield_until(&finished, 2).await;
+
+            // 3 本目は積み直した POLL_ADD で待つ。読み捨てられていれば、最初の譲りがそれを提出するだけで、後は何も打たない
+            let before = crate::runtime::ring::enter_calls();
+            for _ in 0..YIELDS {
+                crate::runtime::yield_now().await;
+            }
+            let spent = crate::runtime::ring::enter_calls() - before;
+            assert!(
+                spent <= 2,
+                "{spent} io_uring_enter calls over {YIELDS} yields with only a pending offload waiter (the drain turn did not come after a batch reaped by a yield)"
+            );
+            assert_eq!(finished.get(), 2, "the third waiter must still be waiting");
+
+            done[2].store(true, Ordering::Release);
+            signal(write_fd);
+            yield_until(&finished, 3).await;
         });
     }
 

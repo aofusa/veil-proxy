@@ -48,6 +48,9 @@ pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
 pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
 /// 完了のたびに実行中のスレッドへ割り込まない（次のカーネル呼び出しで処理する。5.19 以降）
 pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+/// 処理を待つ完了があるとき、SQ リングの flags に `IORING_SQ_TASKRUN` を立てる（`COOP_TASKRUN` と組で使う。
+/// 5.19 以降。B-610: park せずに刈り取るとき、カーネルへ入るかをメモリの読みだけで決める）
+pub const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 
 // ====================
 // io_uring_enter フラグ
@@ -56,6 +59,8 @@ pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
 pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 /// SQ リングの flags: CQ が溢れてカーネルに完了が残っている
 pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+/// SQ リングの flags: 処理を待つ完了がカーネルにある（`IORING_SETUP_TASKRUN_FLAG` のリングだけ。B-610）
+pub const IORING_SQ_TASKRUN: u32 = 1 << 2;
 pub const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
 pub const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
@@ -391,6 +396,18 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn inject_enter_errors(count: u32, errno: i32) {
     INJECT_ENTER_ERRORS.with(|c| c.set((count, errno)));
+}
+
+// B-610 の試験用: このスレッドの `enter` の回数（試験のビルドだけで数える）
+#[cfg(test)]
+thread_local! {
+    static ENTER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// このスレッドが呼んだ `enter` の回数（試験専用）
+#[cfg(test)]
+pub(crate) fn enter_calls() -> u64 {
+    ENTER_CALLS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -776,6 +793,8 @@ impl IoUring {
     /// * `flags` - IORING_ENTER_* フラグ
     pub fn enter(&self, to_submit: u32, min_complete: u32, flags: u32) -> io::Result<i32> {
         #[cfg(test)]
+        ENTER_CALLS.with(|c| c.set(c.get() + 1));
+        #[cfg(test)]
         if let Some(errno) = take_injected_enter_error() {
             return Err(io::Error::from_raw_os_error(errno));
         }
@@ -832,6 +851,19 @@ impl IoUring {
         self.enter(0, 0, IORING_ENTER_GETEVENTS)
     }
 
+    /// 処理を待つ完了がカーネルにあるか（`IORING_SQ_TASKRUN`。B-610）。`IORING_SETUP_TASKRUN_FLAG` の無いリングでは
+    /// 常に `false`（`COOP_TASKRUN` の無いリングは完了を割り込みで CQ へ書くので、入らなくても CQ に見える）。
+    #[inline]
+    pub fn taskrun_pending(&self) -> bool {
+        // SAFETY: sq_flags は mmap した SQ リング内の有効な u32（リングの生存中は有効）
+        unsafe { (*self.sq_flags).load(Ordering::Relaxed) & IORING_SQ_TASKRUN != 0 }
+    }
+
+    /// 処理を待つ完了を CQ へ書かせる（`COOP_TASKRUN` のリングの後処理を走らせる。B-610）。待たない。
+    pub fn run_task_work(&self) -> io::Result<i32> {
+        self.enter(0, 0, IORING_ENTER_GETEVENTS)
+    }
+
     /// 保留中の SQE を提出する
     pub fn submit(&self) -> io::Result<i32> {
         self.enter(self.sq_pending(), 0, 0)
@@ -884,6 +916,14 @@ impl IoUring {
             let tail = (*self.sq_tail).load(Ordering::Relaxed);
             tail.wrapping_sub(head)
         }
+    }
+
+    /// CQ の head（ユーザー空間が受け取り終えた位置）。動かすのはこのスレッドの `consume_cqes` だけなので、受け取りの前後で
+    /// 比べれば、その間に完了を受け取ったかが分かる（`reap_ready`。B-610）
+    #[inline]
+    pub fn cq_head(&self) -> u32 {
+        // SAFETY: cq_head は mmap した CQ リング内の有効な u32（リングの生存中は有効）
+        unsafe { (*self.cq_head).load(Ordering::Relaxed) }
     }
 
     /// 利用可能な CQE 数を返す

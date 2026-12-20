@@ -73,6 +73,9 @@ pub use uring::{udp_recv, udp_send};
 // 公開 API の再エクスポート
 pub use buf::{IoBuf, IoBufMut};
 pub use executor::{spawn, yield_now, Executor, TaskPool};
+// reactor の HTTP/3 のメインループだけが使う、イベントを見ない譲り（B-610）
+#[cfg(all(veil_rt_reactor, feature = "http3"))]
+pub(crate) use executor::yield_to_ready_tasks_without_reaping;
 #[cfg(veil_rt_uring)]
 pub use ring::IoUring;
 pub use tcp::{TcpListener, TcpStream};
@@ -242,4 +245,346 @@ pub mod time {
         coarse_now, expire_idle_timeouts, sleep, timeout, timeout_idle, Elapsed, Sleep,
     };
     pub use std::time::Duration;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time::Duration;
+
+    /// B-610: `yield_now` を回し続けるタスクがいても、譲った時点で期限の過ぎたタイマーで起きるタスクは、`yield_now` が
+    /// 戻るまでに走る（両バックエンド。修正の前の io_uring は列が空になるまで park せず、タイマーを起こさなかった。
+    /// reactor は `EVENT_INTERVAL` 回の poll の後まで見なかった）
+    #[test]
+    fn b610_yield_now_fires_expired_timers() {
+        #[cfg(veil_rt_uring)]
+        if super::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping b610_yield_now_fires_expired_timers");
+            return;
+        }
+        super::block_on(async {
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let f = fired.clone();
+            super::spawn(async move {
+                super::time::sleep(Duration::from_millis(1)).await;
+                f.set(true);
+            });
+            // 眠るタスクをタイマーへ載せてから、期限を過ぎさせる
+            super::yield_now().await;
+            // 理由付き allow: 試験のスレッドを止めて期限を過ぎさせるだけ（データプレーン外）
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(5));
+            let mut yields = 0u32;
+            while !fired.get() && yields < 1000 {
+                super::yield_now().await;
+                yields += 1;
+            }
+            assert_eq!(
+                yields,
+                1,
+                "the task of an expired timer must run before the first yield_now returns (fired: {})",
+                fired.get()
+            );
+        });
+    }
+
+    /// B-610: `yield_now` を回し続けるタスクがいても、譲った時点で届いていた I/O（読み取り可能）を待つタスクは、
+    /// `yield_now` が戻るまでに走る（両バックエンド。修正の前の io_uring は待ちの SQE を `SUBMIT_INTERVAL` 回まで
+    /// 提出せず、完了も刈り取らなかった）
+    #[cfg(unix)]
+    #[test]
+    fn b610_yield_now_delivers_io_completions() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        #[cfg(veil_rt_uring)]
+        if super::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping b610_yield_now_delivers_io_completions");
+            return;
+        }
+        let (tx, rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        super::block_on(async move {
+            let woke = std::rc::Rc::new(std::cell::Cell::new(false));
+            let w = woke.clone();
+            let fd = rx.as_raw_fd();
+            super::spawn(async move {
+                let _ = super::tcp::wait_readable_fd(fd).await;
+                w.set(true);
+            });
+            // 待つタスクに待ちを置かせてから（io_uring は POLL_ADD の SQE を積むだけ）、読めるようにする
+            super::yield_now().await;
+            (&tx).write_all(b"x").expect("write");
+            let mut yields = 0u32;
+            while !woke.get() && yields < 1000 {
+                super::yield_now().await;
+                yields += 1;
+            }
+            assert_eq!(
+                yields,
+                1,
+                "a task woken by I/O must run before the first yield_now returns (woke: {})",
+                woke.get()
+            );
+            drop(rx);
+        });
+    }
+
+    /// B-610: park の前に張ったカーネルの TIMEOUT の完了を `yield_now` の刈り取りが受け取っても、次の park はタイマーの
+    /// 期限で起きる（刈り取りが張った記録〈`ARMED_TIMER`〉を外さないと、次の park は完了済みの TIMEOUT を張ったままと
+    /// 見て張り直さず、ほかの完了が来るまで眠る。ここでは 2 秒後の番犬まで）
+    ///
+    /// 段取り: 眠るタスクの期限を載せたまま I/O を待って park し（park はその期限の TIMEOUT を張る）、期限より前に I/O で
+    /// 起こす。書き手のスレッドが遅れて park が先に期限で起きると、この形にならない（眠るタスクの旗と待った長さで分かる）。そのときは
+    /// 期限を延ばしてやり直し、3 回ともならなければ失敗にする。段取りの park は眠るタスクの期限で必ず起きるので、番犬は張らない
+    /// （やり直した回の番犬が後で測る park を起こし、欠陥を隠さないように）。形になったら、期限の 2 倍を過ぎ、かつ旗が立つまで
+    /// 譲り続ける（TIMEOUT の期限を過ぎ、譲りの刈り取りがタイマーを起こした。時間だけで区切ると、期限をまたいで試験のスレッドが
+    /// 止められたとき、区切りを過ぎて戻った回は刈り取らずに抜ける。上限 5 秒）。最後に番犬を 1 つだけ張って、20ms 眠る
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b610_a_timeout_reaped_by_a_yield_does_not_disarm_the_next_park() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        use std::rc::Rc;
+        use std::time::Instant;
+        if super::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping the B-610 armed TIMEOUT test");
+            return;
+        }
+        super::block_on(async move {
+            for sleeper_ms in [30u64, 120, 480] {
+                let (tx, rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                // 5ms 後に rx を読めるようにする（park を TIMEOUT の期限より前に起こす）
+                std::thread::spawn(move || {
+                    // 理由付き allow: 試験の書き手のスレッドを止めるだけ（データプレーン外）
+                    #[allow(clippy::disallowed_methods)]
+                    std::thread::sleep(Duration::from_millis(5));
+                    let _ = (&tx).write_all(b"x");
+                });
+                // 期限を載せたまま I/O を待って park する（park は眠るタスクの期限の TIMEOUT を張り、5ms で I/O に起こされる）
+                let fired = Rc::new(Cell::new(false));
+                let f = Rc::clone(&fired);
+                super::spawn(async move {
+                    super::time::sleep(Duration::from_millis(sleeper_ms)).await;
+                    f.set(true);
+                });
+                let t = Instant::now();
+                let _ = super::tcp::wait_readable_fd(rx.as_raw_fd()).await;
+                // 期限まで起こされなかった（同じ park で期限と書き込みが重なった回も含む）なら、この形になっていない
+                if fired.get() || t.elapsed() >= Duration::from_millis(sleeper_ms) {
+                    eprintln!(
+                        "B610 armed TIMEOUT: the write did not wake the park before the {sleeper_ms}ms deadline ({:?}); retrying with a longer deadline",
+                        t.elapsed()
+                    );
+                    drop(rx);
+                    continue;
+                }
+                // park しないまま、TIMEOUT の期限の 2 倍を過ぎ、かつ眠るタスクが走るまで譲り続ける（TIMEOUT の完了は譲りの
+                // 刈り取りが受け取る）
+                let t = Instant::now();
+                let past = Duration::from_millis(sleeper_ms * 2);
+                let limit = Duration::from_secs(5);
+                while (t.elapsed() < past || !fired.get()) && t.elapsed() < limit {
+                    super::yield_now().await;
+                }
+                assert!(
+                    fired.get(),
+                    "the {sleeper_ms}ms sleeper did not run while the test kept yielding for {:?}",
+                    t.elapsed()
+                );
+                // 次の park は、この 20ms の期限の TIMEOUT を張って起きる。張らなかったときに試験を止めないよう、ここで番犬を
+                // 1 つだけ張る（2 秒後に読めるようにする。待ち合わせない〈番犬の 2 秒を試験の時間にしない〉）
+                let (dog_tx, dog_rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                std::thread::spawn(move || {
+                    // 理由付き allow: 試験の番犬のスレッドを止めるだけ（データプレーン外）
+                    #[allow(clippy::disallowed_methods)]
+                    std::thread::sleep(Duration::from_secs(2));
+                    let _ = (&dog_tx).write_all(b"x");
+                });
+                let dog = dog_rx.as_raw_fd();
+                super::spawn(async move {
+                    let _ = super::tcp::wait_readable_fd(dog).await;
+                });
+                let t = Instant::now();
+                super::time::sleep(Duration::from_millis(20)).await;
+                let slept = t.elapsed();
+                assert!(
+                    slept < Duration::from_secs(1),
+                    "the park after a TIMEOUT reaped by a yield slept {slept:?} instead of 20ms (set up with the {sleeper_ms}ms sleeper)"
+                );
+                drop((rx, dog_rx));
+                return;
+            }
+            panic!(
+                "the write never woke the park before the sleeper's TIMEOUT (3 tries up to 480ms); the test did not reach its state"
+            );
+        });
+    }
+
+    /// B-610: 何も積まれておらず届いてもいないときの `yield_now` はシステムコールを打たない（メモリを読むだけ）。
+    /// 積まれた SQE があるときは、その 1 回で提出する
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b610_yield_with_nothing_pending_makes_no_syscall() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        if super::ring::IoUring::new(8, 0).is_err() {
+            eprintln!(
+                "io_uring unavailable; skipping b610_yield_with_nothing_pending_makes_no_syscall"
+            );
+            return;
+        }
+        let (tx, rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        super::block_on(async move {
+            super::yield_now().await;
+            let before = super::ring::enter_calls();
+            for _ in 0..100 {
+                super::yield_now().await;
+            }
+            assert_eq!(
+                super::ring::enter_calls(),
+                before,
+                "a yield with nothing queued or completed must not enter the kernel"
+            );
+
+            let woke = std::rc::Rc::new(std::cell::Cell::new(false));
+            let w = woke.clone();
+            let fd = rx.as_raw_fd();
+            super::spawn(async move {
+                let _ = super::tcp::wait_readable_fd(fd).await;
+                w.set(true);
+            });
+            // 待つタスクが POLL_ADD を積む（提出はしない）
+            super::yield_now().await;
+            let queued = super::ring::enter_calls();
+            assert_eq!(queued, before, "queuing an SQE must not enter the kernel");
+            super::yield_now().await;
+            assert_eq!(
+                super::ring::enter_calls(),
+                queued + 1,
+                "a yield with a queued SQE submits it once"
+            );
+            (&tx).write_all(b"x").expect("write");
+            let mut yields = 0u32;
+            while !woke.get() && yields < 1000 {
+                super::yield_now().await;
+                yields += 1;
+            }
+            assert!(
+                woke.get(),
+                "the completion must arrive through yields alone"
+            );
+            drop(rx);
+        });
+    }
+
+    /// B-610: `COOP_TASKRUN` のリングでは、別のスレッドの書き込みで終わった待ちは、このスレッドがカーネルへ入るまで CQ に
+    /// 書かれない（`IORING_SQ_TASKRUN` が立つだけ）。何も積まれていない `yield_now` はその旗を見たときだけ 1 回入り
+    /// （`run_task_work`）、待っていたタスクを走らせる。旗を見ない形では、譲り続ける間この完了は届かない。
+    ///
+    /// カーネルは、割り込みから戻るときにも後処理を走らせる（旗を見る前に CQ へ書かれ、譲りは入らずに受け取る）。そうなった
+    /// 回は数え方を確かめられないので、3 回までやり直し、3 回ともそうなら見えるように書いて終える。旗の無いリング（古い
+    /// カーネル）は旗の判定を飛ばし、そのことを書く
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b610_a_yield_runs_the_completion_work_the_kernel_flagged() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+        if super::ring::IoUring::new(8, 0).is_err() {
+            eprintln!(
+                "io_uring unavailable; skipping b610_a_yield_runs_the_completion_work_the_kernel_flagged"
+            );
+            return;
+        }
+        super::block_on(async {
+            let flagged_ring = super::executor::with_ring(|r| {
+                r.params.flags & super::ring::IORING_SETUP_TASKRUN_FLAG != 0
+            });
+            for attempt in 1..=3 {
+                let (tx, rx) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                let woke = Rc::new(Cell::new(false));
+                let w = Rc::clone(&woke);
+                let fd = rx.as_raw_fd();
+                super::spawn(async move {
+                    let _ = super::tcp::wait_readable_fd(fd).await;
+                    w.set(true);
+                });
+                // 待つタスクが POLL_ADD を積み、次の譲りが提出する
+                super::yield_now().await;
+                super::yield_now().await;
+                let before = super::ring::enter_calls();
+                // 書いたことは原子的な旗で渡す（この試験のスレッドは譲る間システムコールを打たない。打つとその戻りで
+                // カーネルが後処理を走らせ、旗が消える）
+                let written = Arc::new(AtomicBool::new(false));
+                let wr = Arc::clone(&written);
+                let writer = std::thread::spawn(move || {
+                    (&tx).write_all(b"x").expect("write");
+                    wr.store(true, Ordering::Release);
+                    tx
+                });
+                let mut saw_flag = false;
+                let mut spins = 0u32;
+                let started = Instant::now();
+                while !written.load(Ordering::Acquire) {
+                    saw_flag |= super::executor::with_ring(|r| r.taskrun_pending());
+                    super::yield_now().await;
+                    // 時刻は 4096 回に 1 回だけ読む（vDSO の無い時計ではシステムコールになる）
+                    spins += 1;
+                    if spins == 4096 {
+                        spins = 0;
+                        assert!(
+                            started.elapsed() < Duration::from_secs(5),
+                            "the writer thread did not write within 5s"
+                        );
+                    }
+                }
+                // 書き込みを見た後、待っていたタスクは数回の譲りのうちに走る（旗のあるリングでは、書き込みが戻る前に
+                // 旗が立っている。旗の無いリングでは、カーネルが割り込みでこのスレッドに後処理を走らせるまで待つ）
+                let mut yields = 0u32;
+                let bound = if flagged_ring { 4 } else { u32::MAX };
+                let waited = Instant::now();
+                while !woke.get() && yields < bound {
+                    saw_flag |= super::executor::with_ring(|r| r.taskrun_pending());
+                    super::yield_now().await;
+                    yields += 1;
+                    if !flagged_ring && yields >= 4096 && waited.elapsed() > Duration::from_secs(5)
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    woke.get(),
+                    "the waiting task did not run within {yields} yields after the write (flagged ring: {flagged_ring})"
+                );
+                let spent = super::ring::enter_calls() - before;
+                drop((writer.join(), rx));
+                if !flagged_ring {
+                    assert_eq!(
+                        spent, 0,
+                        "a ring without TASKRUN_FLAG has nothing to enter for"
+                    );
+                    eprintln!(
+                        "B610 TASKRUN: this ring has no IORING_SETUP_TASKRUN_FLAG (older kernel or fallback); skipped the flag assertion"
+                    );
+                    return;
+                }
+                assert!(
+                    spent <= 1,
+                    "{spent} io_uring_enter calls for one flagged completion (a yield with nothing queued enters once at most)"
+                );
+                if saw_flag && spent == 1 {
+                    return;
+                }
+                eprintln!(
+                    "B610 TASKRUN: attempt {attempt}: the kernel ran the completion work before a yield entered for the flag (saw flag: {saw_flag}); retrying"
+                );
+            }
+            eprintln!(
+                "B610 TASKRUN: the flagged branch was not exercised in 3 attempts (the kernel always ran the work on its own); skipped the flag assertion"
+            );
+        });
+    }
 }

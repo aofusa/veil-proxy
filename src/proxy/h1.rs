@@ -2091,6 +2091,61 @@ fn parse_request_head(accumulated: &mut BytesMut) -> RequestHeadParse {
 // Backend処理
 // ====================
 
+/// 本文を読み続けるループ（[`drain_request_body`] の 2 つと、上流の応答の本文を溜める `buffer_response_body_with_spillover`）が
+/// 実行器へ譲るまでに続けて読む回数（B-612）
+pub(super) const DRAIN_YIELD_READS: u32 = 16;
+
+/// 本文を読み続けるループを書く（B-612）。`drain_loop!(stream, 条件, { 読み取り 1 回 })` は `while 条件 { .. }`、条件が
+/// `true`（終わりは本文の中の `return`）なら `loop { .. }`。
+///
+/// 読み取りが実行器を通らずに終わり得る接続（ユーザー空間の TLS。`AsyncReadRent::reads_may_complete_inline`）は、受信の列に
+/// データがある間 `read` が待たずに返るので、veil の復号より速く送り続ける相手の本文（読み捨ては上限 `MAX_BODY_SIZE`、溜める
+/// のはバッファの上限）を読む間、譲らなければ同じワーカーのほかの接続が止まる。その接続でだけ、読み取りの前に数えて
+/// [`DRAIN_YIELD_READS`] 回ごとに 1 回譲る（`yield_now` は届いた I/O とタイマーを取り込んでから譲る。B-610）。待った読み取りの
+/// 後でも数える（どれが待ったかを見ない。16 回に 1 回の譲りは読み取りの費用に比べて小さい）。
+///
+/// 平文・kTLS の接続の読み取りは実行器を通る（io_uring は読み取りごとに完了を待ち、reactor は協調的な予算〈B-332〉で、システム
+/// コール無しに譲る）ので、譲っても公平さは増えず、reactor では 16 回ごとに poller のシステムコールが 1 回増えるだけ。そこで
+/// どちらの接続かを本文ごとに 1 回だけ見て、数えて譲るループと、元のループ（数えない・分岐の無い）を書き分ける（本文は 2 回
+/// 展開される）。`TcpStream` は `false` に畳まれ、数えて譲るループは読み取りの経路から消える。
+///
+/// 関数でなくマクロにして、その場に展開する: 譲らない読み取りの費用を、数の足しと比べ 1 つ（分岐）だけにする。async fn
+/// にすると、呼ぶ場所が 2 つ以上あるときフューチャの `poll` がインライン展開されず（`#[inline]` は生成される `poll` に
+/// 届かない）、読み取りごとに呼び出しと状態の分岐で 31〜34 命令掛かった（展開すると数の読み・足し・書き・比べ・分岐の 5 命令。dist）
+macro_rules! drain_loop {
+    ($stream:expr, true, $body:block) => {
+        if $crate::runtime::io::AsyncReadRent::reads_may_complete_inline(&*$stream) {
+            let mut reads = 0u32;
+            loop {
+                reads += 1;
+                if reads == $crate::proxy::h1::DRAIN_YIELD_READS {
+                    reads = 0;
+                    $crate::runtime::yield_now().await;
+                }
+                $body
+            }
+        } else {
+            loop $body
+        }
+    };
+    ($stream:expr, $cond:expr, $body:block) => {
+        if $crate::runtime::io::AsyncReadRent::reads_may_complete_inline(&*$stream) {
+            let mut reads = 0u32;
+            while $cond {
+                reads += 1;
+                if reads == $crate::proxy::h1::DRAIN_YIELD_READS {
+                    reads = 0;
+                    $crate::runtime::yield_now().await;
+                }
+                $body
+            }
+        } else {
+            while $cond $body
+        }
+    };
+}
+pub(super) use drain_loop;
+
 // 統一された Backend 処理（型エイリアスを使用）
 /// ローカル応答系バックエンド（File/Memory/Redirect 等）向けに、消費されない
 /// リクエストボディをソケットから読み捨てる。
@@ -2122,7 +2177,7 @@ pub(super) async fn drain_request_body(
             ChunkedFeedResult::Invalid => return BodyDrain::Failed,
             ChunkedFeedResult::Continue => {}
         }
-        loop {
+        drain_loop!(stream, true, {
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
@@ -2146,10 +2201,10 @@ pub(super) async fn drain_request_body(
                 }
                 _ => return BodyDrain::Failed, // 読み取りエラー or タイムアウト
             }
-        }
+        })
     } else {
         let mut remaining = content_length.saturating_sub(initial_body.len());
-        while remaining > 0 {
+        drain_loop!(stream, remaining > 0, {
             let buf = buf_get();
             match timeout(READ_TIMEOUT, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
@@ -2166,7 +2221,7 @@ pub(super) async fn drain_request_body(
                 }
                 _ => return BodyDrain::Failed, // 読み取りエラー or タイムアウト
             }
-        }
+        });
         BodyDrain::Done
     }
 }
