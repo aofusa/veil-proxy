@@ -132,13 +132,19 @@ The threads outside Landlock read or write files that the ruleset is not meant t
 certificates and Proxy-Wasm modules (configuration reload; the VDS file helper, which re-reads `token_file` and applies
 snapshots), certificates and the ACME account (the ACME file helper) and log files. None of them accepts client
 connections or parses requests or responses from the network; the VDS and ACME helpers only take a fixed set of jobs
-from their thread and choose the paths themselves. The Proxy-Wasm compilation pool (created by the first thread that
-compiles a module) uses no files.
+from their thread. The ACME helper chooses every path itself, and the VDS helper chooses the configuration file and
+`token_file` itself, but applying a snapshot reads the files that the snapshot names (see
+[VDS](vds.md#files-a-snapshot-can-make-veil-read) for what a control plane can make veil read). The Proxy-Wasm
+compilation pool (created by the first thread that compiles a module) uses no files.
 
 Because of this, the certificate and key (and `client_ca`) do not need to be in `landlock_read_paths`: veil reads them
 before the sandbox at startup and a reload reads them outside Landlock. Leaving them out keeps the private key
 unreadable from the workers. After a privilege drop these threads run as the drop user, so the files must be readable
-by that user. A key under a directory that `landlock_read_paths` already lists (such as the default `/etc`) stays
+by that user. On Linux the VDS file helper runs as the drop user even before the drop: while veil waits for the first
+snapshot it has the drop user's effective and file-system user and group IDs, no supplementary groups, and only
+`CAP_SETUID` and `CAP_SETGID` as effective capabilities (needed on that thread to finish the drop, and neither gives
+access to files); its real and saved IDs stay root's until the drop. If it cannot take that identity, veil does not
+start (see [VDS](vds.md#files-a-snapshot-can-make-veil-read)). A key under a directory that `landlock_read_paths` already lists (such as the default `/etc`) stays
 readable by the workers, and so does a key under `landlock_write_paths` (those paths are readable too). Landlock
 cannot exclude a child of an allowed directory, so keep the keys in a directory that is not listed. When Landlock is
 enabled and a private key (`[tls] key_path`, `tls_client_key`, `[vds] client_key`, or `[acme] storage_dir` with ACME
@@ -172,6 +178,13 @@ renaming or executing), under:
 
 Missing paths are skipped. Narrowing `landlock_read_paths` therefore does not break these lookups. The OpenTelemetry
 exporter resolves the collector's name outside Landlock.
+
+A VDS snapshot is applied outside Landlock, so with Landlock enabled veil only accepts `mode = "memory"` File routes
+(whose files and precompressed copies it reads into memory for the workers) under `landlock_read_paths` or
+`landlock_write_paths`, and rejects the snapshot otherwise. veil checks this where it reads the files, after every
+override is applied, in every load of the configuration while the routes come from a snapshot (a local reload after
+an accepted snapshot is refused the same way). See [VDS](vds.md#files-a-snapshot-can-make-veil-read) for what a
+control plane can make veil read.
 
 **Recommended Deployment Procedure:**
 

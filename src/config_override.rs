@@ -484,7 +484,17 @@ where
     // 優先順位: ファイル < VDS < 環境変数 < CLI（< ライブラリのビルダ上書き）
     #[cfg(feature = "vds")]
     if let Some(ov) = vds.as_deref() {
-        crate::vds::apply_overlay(&mut root, ov);
+        let supplies_routes = crate::vds::apply_overlay(&mut root, ov);
+        // B-657: ルートがスナップショットから来る読み込みは、読み込むスレッドがどれでも（適用・その間の SIGHUP や
+        // 管理 API のリロード・受け入れた後のローカルのリロード）、この読み込みの残りでクライアントへ返すファイルを
+        // Landlock の許可の下に限る。決めるのは、この読み込みが当てたオーバーレイ（上で 1 回だけ読んだもの）。外すのは
+        // 読み込みを始めた関数の守り（`config::ServedFileLoad`）
+        #[cfg(target_os = "linux")]
+        if supplies_routes {
+            crate::config::limit_served_files_in_this_load();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = supplies_routes;
     }
 
     for ov in overrides {

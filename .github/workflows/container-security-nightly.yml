@@ -291,7 +291,8 @@ jobs:
 
   # F-365: 自己完結型 E2E の全部（試験ごとに veil を起動する。tests/standalone/）。ci.yml は E2E の類を回さず、ここの
   # privileged-e2e は名前が privileged_ で始まる試験だけなので、ほかの自己完結型 E2E はどの workflow でも走っていなかった
-  # （手元でだけ回していた。B-347）。root でない実行では privileged_ の試験は前提を満たさずに飛ばす
+  # （手元でだけ回していた。B-347）。root でない実行では privileged_ の試験は前提を満たさずに飛ばす。
+  # VEIL_E2E_REQUIRE_LANDLOCK=1: Landlock の試験は、Landlock を使えない・一時ディレクトリが許可の下にあるときに飛ばさずに失敗させる
   standalone-e2e:
     name: standalone e2e (${{ matrix.backend }})
     if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
@@ -326,6 +327,7 @@ jobs:
         env:
           # B-694: kTLS の場合（b520・B-626 の見直し）はカーネルの tls ULP が無ければ飛ばさずに失敗させる
           VEIL_E2E_REQUIRE_KTLS: "1"
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
         run: |
           set -o pipefail
           cargo test --test standalone_e2e --features "${{ matrix.features }}" 2>&1 | tee "$RUNNER_TEMP/standalone.log"
@@ -342,7 +344,8 @@ jobs:
   # root で起動して降格する構成の E2E（1024 未満のポート。名前が privileged_ で始まる自己完結型 E2E）。
   # 試験のバイナリは普通の利用者でビルドし、root で新しい netns の中で走らせる（新しい netns は
   # net.ipv4.ip_unprivileged_port_start が既定の 1024 で、80・443・853 も空いている）。
-  # VEIL_E2E_REQUIRE_ROOT=1: 前提（root・特権ポート）を満たさないときは飛ばさずに失敗させる
+  # VEIL_E2E_REQUIRE_ROOT=1: 前提（root・特権ポート）を満たさないときは飛ばさずに失敗させる（VEIL_E2E_REQUIRE_LANDLOCK=1 は
+  # Landlock について同じ）
   # VEIL_E2E_REQUIRE_KTLS=1: kTLS の場合もカーネルの tls ULP が無ければ飛ばさずに失敗させる（B-694）
   privileged-e2e:
     name: privileged e2e (${{ matrix.backend }})
@@ -383,7 +386,7 @@ jobs:
         run: |
           set -o pipefail
           bin="$(cat "$RUNNER_TEMP/standalone_e2e.path")"
-          sudo env VEIL_E2E_REQUIRE_ROOT=1 VEIL_E2E_REQUIRE_KTLS=1 unshare --net sh -c \
+          sudo env VEIL_E2E_REQUIRE_ROOT=1 VEIL_E2E_REQUIRE_LANDLOCK=1 VEIL_E2E_REQUIRE_KTLS=1 unshare --net sh -c \
             "ip link set lo up && exec '$bin' privileged_ --test-threads=1 --nocapture" | tee "$RUNNER_TEMP/privileged.log"
           # 走った試験が 0 件なら失敗にする（名前の変更で空振りしたまま緑にしない）
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/privileged.log"

@@ -265,16 +265,21 @@ fn json_to_toml(v: Value) -> Result<toml::Value, String> {
     })
 }
 
-/// オーバーレイを設定の値木へ当てる（`config_override::apply_to_toml_str` から呼ばれる）。
-pub fn apply_overlay(root: &mut toml::Value, overlay: &toml::Value) {
+/// オーバーレイを設定の値木へ当てる（`config_override::apply_to_toml_str` から呼ばれる）。当てるのは `route` と
+/// `upstreams` だけ（`[security]` などほかの表は、スナップショットに書かれていても当てない）。`route` を当てたら真
+/// （設定のルートがスナップショットから来る。B-657）。
+pub fn apply_overlay(root: &mut toml::Value, overlay: &toml::Value) -> bool {
     let (Some(root), Some(ov)) = (root.as_table_mut(), overlay.as_table()) else {
-        return;
+        return false;
     };
+    let mut routes = false;
     for key in ["route", "upstreams"] {
         if let Some(v) = ov.get(key) {
             root.insert(key.into(), v.clone());
+            routes |= key == "route";
         }
     }
+    routes
 }
 
 // ===================== 状態・ループ =====================
@@ -344,6 +349,9 @@ pub enum InitialSnapshot {
     /// A stop (SIGINT, SIGTERM or a shutdown request) came during the wait; the caller must end the start
     /// without opening the listeners.
     StopRequested,
+    /// VDS is enabled and veil drops privileges, but the thread that applies snapshots could not take the
+    /// identity of the user it drops to (the reason has been logged); the caller must fail the start.
+    Failed,
 }
 
 /// 最初のスナップショットの適用を `timeout` まで待つ（起動時だけ）。
@@ -390,7 +398,11 @@ fn wait_initial_on(
 //   続き、`TimedOut`（期限切れの警告を出してファイルの設定で始める）。スレッドの終わりは待ちを起こさない。
 // - 制御プレーンに繋がらない・スナップショットを拒否した（NACK）: 適用するまで待つので、期限までに適用が無ければ `TimedOut`。
 // - 停止の合図（SIGTERM・SIGINT・`veil::shutdown()`）: `StopRequested`（200ms 以内に抜ける）。
-pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
+//
+// `drop_to` は特権の降格先（`system::PrivilegeIds::drop_target`。降格しないなら `None`）。Linux では、スナップショットの
+// 適用は降格の前（最初のスナップショットの待ちの間）でも降格先の利用者の身元で読む（B-657）。手伝いのスレッドが身元に
+// なれなければ、起動を失敗にする（`Failed`）。
+pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> InitialSnapshot {
     let cfg = match load_vds_config(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -421,11 +433,18 @@ pub fn spawn_if_enabled(config_path: PathBuf) -> InitialSnapshot {
         return InitialSnapshot::NotWaited;
     }
     // F-345: ファイルの仕事を引き受けるスレッド（VDS のスレッドと同じく、サンドボックスの前に作るので Landlock の外）
-    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path) {
+    let files = match FileHelper::spawn(cfg.token_file.clone(), config_path, drop_to) {
         Ok(f) => f,
-        Err(e) => {
+        Err(FileHelperError::Spawn(e)) => {
             error!("[VDS] failed to spawn the VDS file thread: {}", e);
             return InitialSnapshot::NotWaited;
+        }
+        Err(FileHelperError::Identity(e)) => {
+            error!(
+                "[VDS] VDS is enabled and veil drops privileges, but {}; veil does not start",
+                e
+            );
+            return InitialSnapshot::Failed;
         }
     };
     // F-345: 制御プレーンの名前解決のスレッドも、ここ（サンドボックスの前・ファイルを開けなくする前）で作る
@@ -490,7 +509,7 @@ fn wait_initial_snapshot(wait: Duration) -> InitialSnapshot {
             wait.as_millis()
         ),
         // B-597: 期限は過ぎていないので上の警告は出さない（起動をやめたことは呼び出し側の run_server が出す）
-        InitialSnapshot::StopRequested | InitialSnapshot::NotWaited => {}
+        InitialSnapshot::StopRequested | InitialSnapshot::NotWaited | InitialSnapshot::Failed => {}
     }
     outcome
 }
@@ -729,7 +748,8 @@ pub(crate) fn apply_snapshot(
 ///
 /// VDS のスレッドは制御プレーンの応答（HTTP/1.1・HTTP/2・JSON・protobuf）を解析するので、サンドボックスができたら
 /// ファイルを何も開けなくする（`security::landlock_deny_files_current_thread`）。頼めるのは `token_file` の読み直しと
-/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。
+/// スナップショットの適用の 2 つだけで、読むパス（`token_file`・設定のファイル）は手伝いの側が持つ。適用で読む
+/// ファイルはスナップショットが決めるので、Landlock を掛ける設定では memory のルートをワーカーの読める場所に限る（B-657）。
 pub(crate) struct FileHelper {
     tx: std::sync::mpsc::Sender<FileJob>,
     /// `token_file` が空（読まない）
@@ -744,15 +764,46 @@ enum FileJob {
 /// 手伝いのスレッドが止まっている（頼みを受けない）ときの誤り
 const FILE_THREAD_GONE: &str = "the VDS file thread has stopped";
 
+/// 特権の降格先（uid, gid）。`None` の要素は変えない（`system::PrivilegeIds::drop_target` と同じ形）
+pub type DropTarget = (Option<u32>, Option<u32>);
+
+/// 手伝いのスレッドが降格先の身元になれたかを待つ上限（身元を取るのは syscall だけなので、すぐ返る）
+const IDENTITY_WAIT: Duration = Duration::from_secs(10);
+
+/// `FileHelper::spawn` の誤り
+enum FileHelperError {
+    /// スレッドを作れない
+    Spawn(std::io::Error),
+    /// 降格先の身元になれない（B-657）
+    Identity(String),
+}
+
 impl FileHelper {
     /// 手伝いのスレッドを作る。VDS のスレッドを作る所（サンドボックスの前）から呼ぶ（Landlock は作るスレッドへ継がれる
     /// ので、後で作ると設定・鍵を読めない）。VDS のスレッドが窓口を落とすと終わる。
-    fn spawn(token_file: String, config_path: PathBuf) -> std::io::Result<FileHelper> {
+    ///
+    /// B-657: 降格する構成（`drop_to`）では、Linux の手伝いは始めに降格先の利用者の実効の身元（`take_drop_identity`）に
+    /// なり、なれたかを待ってから返す（`IDENTITY_WAIT` まで）。最初のスナップショットの待ちは降格の前なので、以前は
+    /// root のままスナップショットを適用し、制御プレーンが降格先の読めないファイル（root だけが読める鍵など）を memory の
+    /// ルートで読ませて配信させられた。なれなければスレッドを終えて誤り（`Identity`）を返し、呼び出し側は起動を失敗に
+    /// する（NACK し続けて動き続けない）。
+    fn spawn(
+        token_file: String,
+        config_path: PathBuf,
+        drop_to: Option<DropTarget>,
+    ) -> Result<FileHelper, FileHelperError> {
         let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
+        let (identity_tx, identity_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let no_token = token_file.is_empty();
         std::thread::Builder::new()
             .name("veil-vds-files".into())
             .spawn(move || {
+                let identity = take_drop_identity(drop_to);
+                let failed = identity.is_err();
+                let _ = identity_tx.send(identity);
+                if failed {
+                    return;
+                }
                 for job in rx {
                     match job {
                         FileJob::Token(reply) => {
@@ -763,8 +814,16 @@ impl FileHelper {
                         }
                     }
                 }
-            })?;
-        Ok(FileHelper { tx, no_token })
+            })
+            .map_err(FileHelperError::Spawn)?;
+        match identity_rx.recv_timeout(IDENTITY_WAIT) {
+            Ok(Ok(())) => Ok(FileHelper { tx, no_token }),
+            Ok(Err(e)) => Err(FileHelperError::Identity(e)),
+            Err(_) => Err(FileHelperError::Identity(
+                "the VDS file thread did not report whether it took the identity of the privilege drop target"
+                    .into(),
+            )),
+        }
     }
 
     /// `token_file` を読み直す（空の設定・読めないときは `None`）。要求ごと（REST）・接続ごと（gRPC）に呼ぶ
@@ -801,7 +860,209 @@ fn read_token(token_file: &str) -> Option<String> {
     }
 }
 
-/// オーバーレイの適用（手伝いのスレッド）: 差し替え → 設定の読み直し（失敗したら戻す）
+/// 手伝いのスレッドを、降格先の利用者の実効の身元にする（B-657。Linux）。
+///
+/// 順に、補助グループを外し（`setgroups(0, NULL)`）、実効の gid（`setresgid(-1, gid, -1)`）、実効の uid
+/// （`setresuid(-1, uid, -1)`）を降格先にし、実効のケイパビリティを `CAP_SETUID`・`CAP_SETGID`（許可の中にあるもの）
+/// だけにする（`capset`。許可・継承は変えない）。各段は読み返して確かめ、違えば誤り。資格はスレッドごとなので、この
+/// スレッドだけが変わる。
+///
+/// - ファイルの身元（fsuid・fsgid）は実効の id に付いて変わる。fsuid・fsgid だけでは足りない: `/proc/sys` の 0600 の
+///   エントリは実効の uid・gid で、`/proc/<pid>/maps` などは `CAP_SYS_PTRACE`、`/proc/kallsyms` などは `CAP_SYSLOG` で
+///   判定するので、root のままの実効の uid とケイパビリティで読めた。実効の uid が 0 でなくなると、カーネルは実効の
+///   ケイパビリティを全部外す。
+/// - 実の uid・gid と保存の uid・gid は 0 のまま、`CAP_SETUID`・`CAP_SETGID` を実効に残す。後の降格
+///   （`system::drop_privileges`）の libc の `setgroups`・`setgid`・`setuid` は全スレッドへ広げ、1 本でも失敗すると
+///   glibc は abort、musl はプロセスを止めるので、このスレッドでも成り立つようにする（`setgroups` と `setgid` は
+///   `CAP_SETGID`、`setuid` は `CAP_SETUID` で通り、4 つの uid・gid が降格先になってケイパビリティは全部外れる）。
+/// - libc の資格の関数は全スレッドへ広げるので、syscall を直に呼ぶ（32 ビットの id の番号があればそちら）。
+/// - 降格先の uid が無い（グループだけ）か 0 のときは、降格の後も uid 0 のままなので、uid とケイパビリティは変えない。
+#[cfg(target_os = "linux")]
+fn take_drop_identity(drop_to: Option<DropTarget>) -> Result<(), String> {
+    let Some((uid, gid)) = drop_to else {
+        return Ok(());
+    };
+    let fail = |what: &str, e: String| {
+        format!("the VDS file thread cannot take the identity of the privilege drop target ({what}: {e})")
+    };
+    let os_error = || std::io::Error::last_os_error().to_string();
+    #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+    let (sys_setgroups, sys_getgroups, sys_setresgid, sys_getresgid, sys_setresuid, sys_getresuid) = (
+        libc::SYS_setgroups32,
+        libc::SYS_getgroups32,
+        libc::SYS_setresgid32,
+        libc::SYS_getresgid32,
+        libc::SYS_setresuid32,
+        libc::SYS_getresuid32,
+    );
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
+    let (sys_setgroups, sys_getgroups, sys_setresgid, sys_getresgid, sys_setresuid, sys_getresuid) = (
+        libc::SYS_setgroups,
+        libc::SYS_getgroups,
+        libc::SYS_setresgid,
+        libc::SYS_getresgid,
+        libc::SYS_setresuid,
+        libc::SYS_getresuid,
+    );
+    #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+    let (sys_setfsgid, sys_setfsuid) = (libc::SYS_setfsgid32, libc::SYS_setfsuid32);
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
+    let (sys_setfsgid, sys_setfsuid) = (libc::SYS_setfsgid, libc::SYS_setfsuid);
+    // 変えない id（-1）
+    const KEEP: libc::c_long = -1;
+    // 実・実効・保存の id（getresuid・getresgid。どちらも 3 つの u32 の書き先を取る）
+    let get_res = |nr: libc::c_long| -> Result<[u32; 3], String> {
+        let mut ids = [0u32; 3];
+        let [r, e, v] = &mut ids;
+        // SAFETY: 3 つの uid_t・gid_t（u32）の書き先を渡す
+        let got = unsafe { libc::syscall(nr, r as *mut u32, e as *mut u32, v as *mut u32) };
+        if got == 0 {
+            Ok(ids)
+        } else {
+            Err(os_error())
+        }
+    };
+    // ファイルの身元（setfsuid・setfsgid に変えられない値 -1 を渡すと、変えずに今の値を返す）
+    let fs_id = |nr: libc::c_long| -> u32 {
+        // SAFETY: id を渡すだけ（-1 は変えない）
+        let id = unsafe { libc::syscall(nr, KEEP) };
+        id as u32
+    };
+
+    // 1. 補助グループを外す
+    // SAFETY: 0 個のグループ（null の配列）を渡すだけ。呼んだスレッドの資格だけが変わる
+    if unsafe {
+        libc::syscall(
+            sys_setgroups,
+            0 as libc::c_long,
+            std::ptr::null::<libc::gid_t>(),
+        )
+    } != 0
+    {
+        return Err(fail("clearing the supplementary groups", os_error()));
+    }
+    // SAFETY: 0 個を問う（配列を読み書きしない）
+    let groups = unsafe {
+        libc::syscall(
+            sys_getgroups,
+            0 as libc::c_long,
+            std::ptr::null_mut::<libc::gid_t>(),
+        )
+    };
+    if groups != 0 {
+        return Err(fail(
+            "clearing the supplementary groups",
+            format!("{groups} groups are still set"),
+        ));
+    }
+    // 2. 実効の gid（fsgid も付いて変わる。実と保存は変えない）
+    if let Some(gid) = gid {
+        let before = get_res(sys_getresgid).map_err(|e| fail("getresgid", e))?;
+        // SAFETY: id を渡すだけ。呼んだスレッドの資格だけが変わる
+        if unsafe { libc::syscall(sys_setresgid, KEEP, gid as libc::c_long, KEEP) } != 0 {
+            return Err(fail("setresgid", os_error()));
+        }
+        let after = get_res(sys_getresgid).map_err(|e| fail("getresgid", e))?;
+        let fsgid = fs_id(sys_setfsgid);
+        if after != [before[0], gid, before[2]] || fsgid != gid {
+            return Err(fail(
+                "setresgid",
+                format!(
+                    "the real, effective, saved and file gids are {:?} and {fsgid}, not effective and file {gid}",
+                    after
+                ),
+            ));
+        }
+    }
+    // 3. 実効の uid（fsuid も付いて変わる。実と保存は変えない。0 から外れると、カーネルが実効のケイパビリティを
+    //    全部外す）
+    let Some(uid) = uid.filter(|&u| u != 0) else {
+        return Ok(());
+    };
+    let before = get_res(sys_getresuid).map_err(|e| fail("getresuid", e))?;
+    // SAFETY: id を渡すだけ。呼んだスレッドの資格だけが変わる
+    if unsafe { libc::syscall(sys_setresuid, KEEP, uid as libc::c_long, KEEP) } != 0 {
+        return Err(fail("setresuid", os_error()));
+    }
+    let after = get_res(sys_getresuid).map_err(|e| fail("getresuid", e))?;
+    let fsuid = fs_id(sys_setfsuid);
+    if after != [before[0], uid, before[2]] || fsuid != uid {
+        return Err(fail(
+            "setresuid",
+            format!(
+                "the real, effective, saved and file uids are {:?} and {fsuid}, not effective and file {uid}",
+                after
+            ),
+        ));
+    }
+    // 4. 実効のケイパビリティを CAP_SETUID・CAP_SETGID だけにする（後の降格を全スレッドで通すため）
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const KEEP_CAPS: u32 = (1 << 6) | (1 << 7); // CAP_SETGID・CAP_SETUID
+    let capget = |data: &mut [Data; 2]| {
+        let mut hdr = Header {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        // SAFETY: v3 のヘッダ 1 個とデータ 2 個（pid 0 = 呼んだスレッド）
+        unsafe { libc::syscall(libc::SYS_capget, &mut hdr as *mut Header, data.as_mut_ptr()) }
+    };
+    let mut before = [Data::default(); 2];
+    if capget(&mut before) != 0 {
+        return Err(fail("capget", os_error()));
+    }
+    let mut want = before;
+    want[0].effective = KEEP_CAPS & before[0].permitted;
+    want[1].effective = 0;
+    let mut hdr = Header {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    // SAFETY: v3 のヘッダ 1 個とデータ 2 個。呼んだスレッドの実効のケイパビリティだけが変わる
+    if unsafe { libc::syscall(libc::SYS_capset, &mut hdr as *mut Header, want.as_ptr()) } != 0 {
+        return Err(fail("capset", os_error()));
+    }
+    let mut after = [Data::default(); 2];
+    if capget(&mut after) != 0 {
+        return Err(fail("capget", os_error()));
+    }
+    if after != want {
+        return Err(fail(
+            "capset",
+            format!(
+                "the effective capabilities are {:#x}:{:#x}, not {:#x}:0",
+                after[1].effective, after[0].effective, want[0].effective
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Linux 以外にはスレッドごとの身元が無いので何もしない（最初のスナップショットの待ちの間の適用は、降格の前の
+/// 利用者で読む。B-664）
+#[cfg(not(target_os = "linux"))]
+fn take_drop_identity(_drop_to: Option<DropTarget>) -> Result<(), String> {
+    Ok(())
+}
+
+/// オーバーレイの適用（手伝いのスレッド）: 差し替え → 設定の読み直し（失敗したら戻す）。
+///
+/// B-657: ここは何も切り替えない。クライアントへ返すために読むファイル（memory のルートの本体と事前圧縮した兄弟）を
+/// Landlock の許可の下に限るのは、設定の読み込みそのもの（当てたオーバーレイが `route` を持てば、その読み込みの残りを
+/// 限る。`config_override::apply_to_toml_str`）。差し替えた後は、どのスレッドの読み込みも同じく限られる: この読み直し、
+/// 差し替えから戻すまでの間に別のスレッドが行う SIGHUP・管理 API のリロード、受け入れた後のローカルのリロード。外なら
+/// 読み込みの誤りで、何も差し替えない（NACK）。`route` を持たないスナップショットのルートはローカルの設定のもの。
 fn apply_overlay_file_side(
     overlay: toml::Value,
     config_path: &std::path::Path,
@@ -820,6 +1081,512 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Condvar, Mutex};
+
+    /// B-657: 降格しない構成では何もしない。降格先の身元になれないとき（root でなく補助グループを外せない）は誤りを
+    /// 返し、手伝いのスレッドを作る `FileHelper::spawn` はそれを待って誤り（`Identity`）を返す（起動を失敗にする）。
+    /// root で回すと資格が変わるので、root では後半を確かめない（root での動きは下の
+    /// `drop_identity_as_root_keeps_the_later_drop_working` と自己完結型 E2E `privileged_b657_…` が確かめる）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_identity_fails_closed_without_privileges() {
+        assert_eq!(take_drop_identity(None), Ok(()));
+        // SAFETY: 引数の無い読み取り
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // SAFETY: 引数の無い読み取り
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        // 資格はスレッドごとなので、別のスレッドで試す
+        let r = std::thread::spawn(move || take_drop_identity(Some((Some(uid), Some(gid)))))
+            .join()
+            .unwrap();
+        let e = r.unwrap_err();
+        assert!(e.contains("supplementary groups"), "{e}");
+        let started = FileHelper::spawn(
+            String::new(),
+            PathBuf::from("/nonexistent/config.toml"),
+            Some((Some(uid), Some(gid))),
+        );
+        match started {
+            Err(FileHelperError::Identity(e)) => assert!(e.contains("supplementary groups"), "{e}"),
+            Err(FileHelperError::Spawn(e)) => panic!("spawn failed: {e}"),
+            Ok(_) => panic!("the file thread started without the drop identity"),
+        }
+        // 降格しない構成は今までどおり
+        assert!(FileHelper::spawn(
+            String::new(),
+            PathBuf::from("/nonexistent/config.toml"),
+            None
+        )
+        .is_ok());
+    }
+
+    /// `/proc/thread-self/status` の `key` の行の値
+    #[cfg(target_os = "linux")]
+    // 理由付き allow: 試験
+    #[allow(clippy::disallowed_methods)]
+    fn thread_status(key: &str) -> String {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_string()))
+            .unwrap_or_default()
+    }
+
+    /// B-657: root で回すとき: 身元を取ったスレッドは、実効の uid・gid（と fsuid・fsgid）が降格先、補助グループ無し、
+    /// 実効のケイパビリティは CAP_SETUID・CAP_SETGID だけ（実と保存は 0 のまま）で、root の 0600 のファイルを読めない。
+    /// 後の降格が全スレッドで行う syscall（libc の `setgroups`・`setgid`・`setuid` が各スレッドで呼ぶもの）も、この
+    /// スレッドで通り、通った後は 4 つの uid・gid が降格先でケイパビリティは無い。root でなければ飛ばす
+    #[cfg(target_os = "linux")]
+    // 理由付き allow: 試験
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn drop_identity_as_root_keeps_the_later_drop_working() {
+        // SAFETY: 引数の無い読み取り
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: not root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "root only").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (uid, gid) = (65534u32, 65534u32);
+        let r = std::thread::spawn(move || -> Result<(), String> {
+            take_drop_identity(Some((Some(uid), Some(gid))))?;
+            let check = |what: &str, ok: bool| if ok { Ok(()) } else { Err(what.to_string()) };
+            check(
+                "Uid",
+                thread_status("Uid:").split_whitespace().collect::<Vec<_>>()
+                    == ["0", "65534", "0", "65534"],
+            )?;
+            check(
+                "Gid",
+                thread_status("Gid:").split_whitespace().collect::<Vec<_>>()
+                    == ["0", "65534", "0", "65534"],
+            )?;
+            check("Groups", thread_status("Groups:").is_empty())?;
+            check("CapEff", thread_status("CapEff:") == "00000000000000c0")?;
+            check(
+                "reads a 0600 root file",
+                std::fs::read(&secret)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+            )?;
+            // 降格が各スレッドで呼ぶ syscall（glibc・musl は 1 本でも失敗すると abort・強制終了）
+            #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+            let (setgroups, setgid, setuid) = (
+                libc::SYS_setgroups32,
+                libc::SYS_setgid32,
+                libc::SYS_setuid32,
+            );
+            #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
+            let (setgroups, setgid, setuid) =
+                (libc::SYS_setgroups, libc::SYS_setgid, libc::SYS_setuid);
+            // SAFETY: このスレッドの資格だけが変わる
+            unsafe {
+                check(
+                    "setgroups",
+                    libc::syscall(
+                        setgroups,
+                        0 as libc::c_long,
+                        std::ptr::null::<libc::gid_t>(),
+                    ) == 0,
+                )?;
+                check("setgid", libc::syscall(setgid, gid as libc::c_long) == 0)?;
+                check("setuid", libc::syscall(setuid, uid as libc::c_long) == 0)?;
+            }
+            check(
+                "Uid after",
+                thread_status("Uid:")
+                    .split_whitespace()
+                    .all(|v| v == "65534"),
+            )?;
+            check(
+                "Gid after",
+                thread_status("Gid:")
+                    .split_whitespace()
+                    .all(|v| v == "65534"),
+            )?;
+            check(
+                "CapEff after",
+                thread_status("CapEff:") == "0000000000000000",
+            )?;
+            check(
+                "CapPrm after",
+                thread_status("CapPrm:") == "0000000000000000",
+            )?;
+            Ok(())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(r, Ok(()));
+    }
+
+    /// B-657 の子プロセスの試験の共通: 試験の木（www は許可・secret は外。www/link は www/index.html を、
+    /// www/page.html.gz は外を指す）と、Respond のルートだけを持つ設定のファイル
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    // 理由付き allow: 試験のファイルを作る
+    #[allow(clippy::disallowed_methods)]
+    fn served_file_tree(base: &std::path::Path) -> (String, PathBuf) {
+        let b = base.to_str().unwrap().to_string();
+        for d in ["www", "secret"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(base.join("www/index.html"), "public").unwrap();
+        std::fs::write(base.join("www/page.html"), "page").unwrap();
+        std::fs::write(base.join("secret/key.pem"), "KEY").unwrap();
+        std::os::unix::fs::symlink(base.join("www/index.html"), base.join("www/link")).unwrap();
+        std::os::unix::fs::symlink(base.join("secret/key.pem"), base.join("www/page.html.gz"))
+            .unwrap();
+        let cfg = base.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"file\"\n",
+        )
+        .unwrap();
+        (b, cfg)
+    }
+
+    /// 起動と同じく、Landlock の許可（`{b}/www` だけ）を根として置く
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    fn set_allow_lists(b: &str) {
+        let security: crate::config::GlobalSecurityConfig = toml::from_str(&format!(
+            "enable_landlock = true\nlandlock_read_paths = [\"{b}/www\"]\nlandlock_write_paths = []\n"
+        ))
+        .unwrap();
+        crate::config::set_served_file_allow_lists(&security);
+    }
+
+    /// 別のスレッドで読み込む（SIGHUP・管理 API のリロードのスレッドと同じく、スナップショットの適用の外）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    fn on_another_thread(
+        f: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), String> {
+        std::thread::spawn(move || f().map_err(|e| e.to_string()))
+            .join()
+            .unwrap()
+    }
+
+    /// B-657: クライアントへ返すために読むファイル（memory のルート）を Landlock の許可の下に限るのは、設定の読み込みそのもの
+    /// （当てたオーバーレイが `route` を持つ読み込み）で、読む所（`config::open_served_file`）で、上書きを全部当てた後の値で
+    /// 行う。ライブラリのフック（アプリの上書き。`compose()` の `set_override`・`set_value`）と環境変数・CLI の上書きが、
+    /// スナップショットの sendfile のルートを memory に変えても断る: スナップショットの適用（NACK。何も差し替えない）でも、
+    /// 適用の差し替えから戻すまでの間に別のスレッドが行うリロード（SIGHUP・管理 API）でも。Landlock を掛けない設定
+    /// （許可を置かない）は限らない。フックと上書きはプロセスで 1 回しか置けないので、子プロセスで確かめる（Landlock
+    /// そのものは要らない）。フックの場合は handler feature のときだけ走る（`full` に入っていないので、CI は
+    /// `--features full,api` でこの試験を回す）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[test]
+    fn overrides_and_the_library_hook_cannot_bypass_the_served_file_roots() {
+        const CHILD_ENV: &str = "VEIL_B657_HOOK_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(served_file_roots_child(std::path::Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-b657-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::overrides_and_the_library_hook_cannot_bypass_the_served_file_roots",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    fn served_file_roots_child(base: &std::path::Path) -> i32 {
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        let (b, cfg) = served_file_tree(base);
+        // ライブラリのフック（アプリの上書き）は route[0]、環境変数の上書きは route[1] を memory にする
+        crate::config_override::set_global_overrides(
+            crate::config_override::env_overrides_from(vec![(
+                "VEIL_OVERRIDE_1",
+                r#"route.1.action.mode = "memory""#,
+            )])
+            .unwrap(),
+        );
+        #[cfg(feature = "handler")]
+        crate::config_override::set_library_hook(Box::new(|root: &mut toml::Value| {
+            if let Some(action) = root
+                .get_mut("route")
+                .and_then(|r| r.get_mut(0))
+                .and_then(|r| r.get_mut("action"))
+                .and_then(|a| a.as_table_mut())
+            {
+                action.insert("mode".into(), toml::Value::String("memory".into()));
+            }
+            Ok(())
+        }))
+        .unwrap();
+        let snapshot = |first: &str, second: &str| -> toml::Value {
+            toml::from_str(&format!(
+                "[[route]]\n[route.conditions]\npath = \"/a\"\n[route.action]\ntype = \"File\"\npath = \"{first}\"\n\
+                 [[route]]\n[route.conditions]\npath = \"/b\"\n[route.action]\ntype = \"File\"\npath = \"{second}\"\n"
+            ))
+            .unwrap()
+        };
+        let inside = format!("{b}/www/index.html");
+        let outside = format!("{b}/secret/key.pem");
+        let outside_text = format!("the memory file {outside} is outside landlock_read_paths");
+
+        // Landlock を掛けない設定（起動が許可を置かない）は限らない
+        let r = apply_overlay_file_side(snapshot(&outside, &outside), &cfg);
+        check(r.is_ok(), &format!("refused without Landlock: {r:?}"));
+        crate::config_override::swap_vds_overlay(None);
+        // ここから Landlock を掛ける設定（起動が許可を置いた後）
+        set_allow_lists(&b);
+
+        // 両方とも許可の下: 通る
+        let r = apply_overlay_file_side(snapshot(&inside, &inside), &cfg);
+        check(r.is_ok(), &format!("both inside: {r:?}"));
+        // ライブラリのフック（アプリの上書き）が memory にした route[0] が外
+        #[cfg(feature = "handler")]
+        {
+            let r = apply_overlay_file_side(snapshot(&outside, &inside), &cfg);
+            check(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("route[0]") && e.contains(&outside_text)),
+                &format!("the library hook made route[0] a memory route outside: {r:?}"),
+            );
+        }
+        // 環境変数の上書きが memory にした route[1] が外
+        let r = apply_overlay_file_side(snapshot(&inside, &outside), &cfg);
+        check(
+            r.as_ref()
+                .is_err_and(|e| e.contains("route[1]") && e.contains(&outside_text)),
+            &format!("the override made route[1] a memory route outside: {r:?}"),
+        );
+        // 断ったときはオーバーレイを戻す（前の成功したスナップショットのまま）
+        let current = crate::config_override::swap_vds_overlay(None);
+        check(
+            current.as_deref() == Some(&snapshot(&inside, &inside)),
+            "the rejected snapshot was left in place",
+        );
+        crate::config_override::swap_vds_overlay(current);
+
+        // 適用が外のスナップショットを差し替えてから戻すまでの間に、別のスレッドが読み込む（SIGHUP・管理 API の
+        // リロード）: 上書き・フックが memory にしたルートも、そのスレッドの読み込みが断り、動いている設定を替えない
+        // フックの場合は handler feature のときだけ（フックを置いたとき）
+        let cases = [
+            Some((snapshot(&inside, &outside), "route[1]")),
+            cfg!(feature = "handler").then(|| (snapshot(&outside, &inside), "route[0]")),
+        ];
+        for (snap, route) in cases.into_iter().flatten() {
+            let running = crate::config::CURRENT_CONFIG.load_full();
+            let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(snap)));
+            let path = cfg.clone();
+            let r = on_another_thread(move || crate::config::reload_config(&path));
+            crate::config_override::swap_vds_overlay(previous);
+            check(
+                r.as_ref()
+                    .is_err_and(|e| e.contains(route) && e.contains(&outside_text)),
+                &format!("a reload on another thread loaded {route} turned into an outside memory route: {r:?}"),
+            );
+            check(
+                Arc::ptr_eq(&running, &crate::config::CURRENT_CONFIG.load_full()),
+                "a refused reload on another thread replaced the running configuration",
+            );
+        }
+        fails
+    }
+
+    /// B-657: スナップショットからルートが来る設定の読み込みは、読み込むスレッドがどれでも、クライアントへ返すために読む
+    /// ファイルを Landlock の許可の下に限る。以前は適用の手伝いのスレッドだけが限ったので、適用が外のスナップショットを
+    /// 差し替えてから戻すまでの間に、SIGHUP・管理 API のリロードのスレッドが同じオーバーレイで読み込むと、限られずに外を
+    /// 読んで動いている設定を替えた。受け入れたスナップショットのルートのリンクを外へ付け替えた後のローカルのリロードも
+    /// 限られなかった。オーバーレイ・許可はプロセスで 1 つなので、子プロセスで確かめる（Landlock そのものは要らない）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[test]
+    fn every_load_is_limited_while_the_overlay_supplies_routes() {
+        const CHILD_ENV: &str = "VEIL_B657_LOAD_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(served_file_load_child(std::path::Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-b657-load-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::every_load_is_limited_while_the_overlay_supplies_routes",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（ファイルを作り、リンクを付け替える）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[allow(clippy::disallowed_methods)]
+    fn served_file_load_child(base: &std::path::Path) -> i32 {
+        use crate::config_override::swap_vds_overlay;
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        let (b, cfg) = served_file_tree(base);
+        set_allow_lists(&b);
+        // オーバーレイ（スナップショット）のルート。`actions` の i 番目が route[i]
+        let overlay = |actions: &[String]| -> toml::Value {
+            let routes: String = actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    format!(
+                        "[[route]]\n[route.conditions]\npath = \"/r{i}\"\n[route.action]\n{a}\n"
+                    )
+                })
+                .collect();
+            toml::from_str(&routes).unwrap()
+        };
+        let memory = |p: &str| format!("type = \"File\"\npath = \"{p}\"\nmode = \"memory\"");
+        let outside_text = |p: &str| format!("the memory file {p} is outside landlock_read_paths");
+        let key = format!("{b}/secret/key.pem");
+        let missing = format!("{b}/secret/missing");
+        let link = format!("{b}/www/link");
+        let running = || crate::config::CURRENT_CONFIG.load_full();
+
+        // 適用が外のスナップショットを差し替えてから戻すまでの間（オーバーレイが入っている）に、別のスレッドが読み込む:
+        // そのスレッドの読み込みが断り、動いている設定を替えない。外のファイルが無くても同じ文
+        for p in [&key, &missing] {
+            let before = running();
+            let previous = swap_vds_overlay(Some(Arc::new(overlay(&[memory(p)]))));
+            let path = cfg.clone();
+            let r = on_another_thread(move || crate::config::reload_config(&path));
+            // 起動の読み込み・`veil -t` とライブラリの確かめも同じ（どれも同じ関数で当てる）
+            let path = cfg.clone();
+            let startup = on_another_thread(move || crate::config::load_config(&path).map(drop));
+            let path = cfg.clone();
+            let test = on_another_thread(move || crate::config::test_config_file(&path));
+            let path = cfg.clone();
+            let test_startup =
+                on_another_thread(move || crate::config::test_config_for_startup(&path));
+            swap_vds_overlay(previous);
+            for (what, r) in [
+                ("reload_config", &r),
+                ("load_config", &startup),
+                ("test_config_file", &test),
+                ("test_config_for_startup", &test_startup),
+            ] {
+                check(
+                    r.as_ref().is_err_and(|e| e.contains(&outside_text(p))),
+                    &format!("{what} on another thread with the outside overlay installed: {r:?}"),
+                );
+            }
+            check(
+                Arc::ptr_eq(&before, &running()),
+                "a refused reload on another thread replaced the running configuration",
+            );
+        }
+
+        // 受け入れたスナップショット（許可の下を指すリンク）の後、リンクを外へ付け替えてからのローカルのリロード（SIGHUP・
+        // 管理 API）も断る。戻せば通る
+        let r = apply_overlay_file_side(overlay(&[memory(&link)]), &cfg);
+        check(
+            r.is_ok(),
+            &format!("the snapshot under the allowed path: {r:?}"),
+        );
+        let accepted = running();
+        let repoint = |to: &str| {
+            let tmp = format!("{link}.tmp");
+            std::os::unix::fs::symlink(to, &tmp).unwrap();
+            std::fs::rename(&tmp, &link).unwrap();
+        };
+        repoint(&key);
+        let path = cfg.clone();
+        let r = on_another_thread(move || crate::config::reload_config(&path));
+        check(
+            r.as_ref().is_err_and(|e| e.contains(&outside_text(&link))),
+            &format!(
+                "a local reload after the accepted snapshot's link was repointed outside: {r:?}"
+            ),
+        );
+        let r = crate::config::reload_config(&cfg).map_err(|e| e.to_string());
+        check(
+            r.as_ref().is_err_and(|e| e.contains(&outside_text(&link))),
+            &format!("the same reload on this thread: {r:?}"),
+        );
+        check(
+            Arc::ptr_eq(&accepted, &running()),
+            "a refused local reload replaced the running configuration",
+        );
+        repoint(&format!("{b}/www/index.html"));
+        let path = cfg.clone();
+        let r = on_another_thread(move || crate::config::reload_config(&path));
+        check(
+            r.is_ok(),
+            &format!("the local reload with the link back inside: {r:?}"),
+        );
+
+        // `route` を持たないオーバーレイ: ルートはローカルの設定のもので、限らない（このスレッドで直前に断った読み込みの
+        // 限りも残らない）
+        let local = base.join("local.toml");
+        std::fs::write(
+            &local,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+                 [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\n{}\n",
+                memory(&key)
+            ),
+        )
+        .unwrap();
+        let previous = swap_vds_overlay(Some(Arc::new(toml::Value::Table(Default::default()))));
+        let r = crate::config::reload_config(&local).map_err(|e| e.to_string());
+        swap_vds_overlay(previous);
+        check(
+            r.is_ok(),
+            &format!("an overlay without routes limited the local routes: {r:?}"),
+        );
+
+        // 読み込みが確かめるもの: memory のルートの本体と事前圧縮した兄弟（何番目のルートかが付く）。使わない兄弟・無い
+        // 兄弟・sendfile のルート（ワーカーが Landlock の中で開く）は見ない
+        let load = |actions: &[String]| -> Result<(), String> {
+            let previous = swap_vds_overlay(Some(Arc::new(overlay(actions))));
+            let r = crate::config::reload_config(&cfg).map_err(|e| e.to_string());
+            swap_vds_overlay(previous);
+            r
+        };
+        let page = format!("{b}/www/page.html");
+        let r = load(&[memory(&format!("{b}/www/index.html"))]);
+        check(r.is_ok(), &format!("inside: {r:?}"));
+        for p in [&key, &missing] {
+            let r = load(&[memory(&format!("{b}/www/index.html")), memory(p)]);
+            check(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("route[1]") && e.contains(&outside_text(p))),
+                &format!("route[1] outside: {r:?}"),
+            );
+        }
+        // 種類を書かないルートは File（既定）
+        let r = load(&[format!("path = \"{key}\"\nmode = \"memory\"")]);
+        check(r.is_err(), &format!("the default File type: {r:?}"));
+        // 事前圧縮した兄弟が外を指す
+        let r = load(&[format!("{}\nprecompressed = [\"gzip\"]", memory(&page))]);
+        check(
+            r.as_ref().is_err_and(|e| {
+                e.contains(&format!(
+                    "the precompressed file {page}.gz of the memory file {page} is outside landlock_read_paths"
+                ))
+            }),
+            &format!("the precompressed sibling outside: {r:?}"),
+        );
+        // 使わない兄弟・無い兄弟は見ない
+        let r = load(&[memory(&page)]);
+        check(r.is_ok(), &format!("an unused sibling: {r:?}"));
+        let r = load(&[format!("{}\nprecompressed = [\"br\"]", memory(&page))]);
+        check(r.is_ok(), &format!("a missing sibling: {r:?}"));
+        // sendfile のルートはワーカーが Landlock の中で開くので見ない
+        let r = load(&[format!("type = \"File\"\npath = \"{key}\"")]);
+        check(r.is_ok(), &format!("a sendfile route: {r:?}"));
+        fails
+    }
 
     /// B-597: 最初のスナップショットの待ちは、適用・期限切れ・停止の要求を分けて返す。停止は適用より先に見る。
     #[test]
@@ -902,10 +1669,24 @@ mod tests {
             "[server]\nlisten = \"x\"\n[[route]]\naction = { type = \"File\", path = \"/\" }\n",
         )
         .unwrap();
-        apply_overlay(&mut root, &ov);
+        assert!(apply_overlay(&mut root, &ov));
         assert_eq!(root["route"].as_array().unwrap().len(), 1);
         assert_eq!(root["route"][0]["conditions"]["path"].as_str(), Some("/a"));
         assert_eq!(root["server"]["listen"].as_str(), Some("x"));
+
+        // B-657: `route` と `upstreams` のほかは当てない（スナップショットは `[security]` を変えられない）。`route` を
+        // 持たないオーバーレイは、ルートを差し替えない（偽）
+        let ov: toml::Value = toml::from_str(
+            "[security]\nenable_landlock = false\nlandlock_read_paths = [\"/\"]\n[upstreams.pool]\nservers = [\"127.0.0.1:2\"]\n",
+        )
+        .unwrap();
+        assert!(!apply_overlay(&mut root, &ov));
+        assert!(root.get("security").is_none());
+        assert_eq!(root["route"][0]["conditions"]["path"].as_str(), Some("/a"));
+        assert_eq!(
+            root["upstreams"]["pool"]["servers"][0].as_str(),
+            Some("127.0.0.1:2")
+        );
     }
 
     #[test]

@@ -6550,7 +6550,7 @@ mod tests {
 /// Landlock の子プロセスの試験（B-230・B-514・F-345）の共通。Landlock はスレッドに掛かったら外せないので、試験は自分を
 /// 子プロセスとして起動して、子の中で確かめる。
 #[cfg(all(test, target_os = "linux"))]
-mod landlock_child {
+pub(crate) mod landlock_child {
     use std::io::{Read, Seek};
     use std::time::{Duration, Instant};
 
@@ -6567,7 +6567,7 @@ mod landlock_child {
     }
 
     /// 試験の作業ディレクトリを、失敗（panic）しても消す
-    pub(super) struct RemoveOnDrop(pub(super) std::path::PathBuf);
+    pub(crate) struct RemoveOnDrop(pub(crate) std::path::PathBuf);
 
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
@@ -6579,7 +6579,7 @@ mod landlock_child {
     /// （止まった子を待ち続けない）。子が成功しなければ panic し、Landlock が無くて飛ばしたときはそう出す。
     // 理由: 試験。子の終わりを短い間隔で見る
     #[allow(clippy::disallowed_methods)]
-    pub(super) fn run(test: &str, env: (&str, &std::path::Path), timeout: Duration) {
+    pub(crate) fn run(test: &str, env: (&str, &std::path::Path), timeout: Duration) {
         let mut out = tempfile::tempfile().unwrap();
         let mut err = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())

@@ -3083,7 +3083,13 @@ watch = false
 # max_resources = 10000
 # # 起動時に最初のスナップショットを適用するまでリスナーを開かずに待つ上限（ミリ秒、0 = 待たない）。
 # # 期限を過ぎたら config.toml の設定で開始する（k8s のサイドカーで古い設定のまま要求を受けないため）。
-# # 待っている間に停止（SIGTERM・SIGINT）を受けたら、リスナーを開かずに通常の停止と同じく終わる（終了コード 0）
+# # 待っている間に停止（SIGTERM・SIGINT）を受けたら、リスナーを開かずに通常の停止と同じく終わる（終了コード 0）。
+# # root で起動して特権を落とす構成では、Linux はこの待ち（降格の前）に届いたスナップショットも降格先の利用者として
+# # 読む（VDS の手伝いのスレッドが降格先の身元になる。なれなければ起動しない）。適用のたびに設定の全体を読み直すので、
+# # 設定のファイル・token_file・設定が名指すファイル（Proxy-Wasm のモジュール・[tls_client] ca・上流の TLS のファイル・
+# # jwks_path・memory のルートのファイル。[tls] の証明書と鍵は除く）とスナップショットが書くファイルを、降格の前から
+# # 降格先が読める必要がある。読めないと待ちの間のスナップショットは全部 NACK になり、期限の後にログ
+# # 「no snapshot within initial_fetch_timeout_ms」を出してファイルの設定で始める
 # initial_fetch_timeout_ms = 0
 #
 # 状態は Prometheus（veil_proxy_vds_connected・veil_proxy_vds_applied_info{version_info}・

@@ -258,6 +258,64 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
   answer within 30 seconds fails that attempt (with REST, veil then tries the next server in `servers`), and veil
   retries as for any connection error.
 
+### Files a snapshot can make veil read
+
+Routes and upstreams from a snapshot are loaded like the ones in `config.toml`, by the helper thread (outside Landlock,
+as the user veil runs as). Applying a snapshot reloads the whole configuration, so the files that the local
+configuration names are read again too.
+
+When veil starts as root and drops privileges (`drop_privileges_user`, `drop_privileges_group`), the snapshots that
+arrive while veil waits for the first one (`initial_fetch_timeout_ms`) are applied before the drop. On Linux the helper
+thread takes the drop user's identity when it is created, before that wait. During the wait it has:
+
+- the drop user's effective and file-system user ID, and the drop group's effective and file-system group ID;
+- no supplementary groups;
+- only `CAP_SETUID` and `CAP_SETGID` as effective capabilities. veil needs them on that thread to finish the privilege
+  drop on every thread later, and neither of them gives access to files;
+- real and saved user and group IDs that are still root's.
+
+After the drop all of its user and group IDs are the drop user's and it has no capabilities, like every other thread.
+With only `drop_privileges_group`, its user ID stays root's (as it does after the drop) and only the groups change. If
+the helper thread cannot take that identity, veil logs why and does not start.
+
+A snapshot that names a file the drop user cannot read is therefore rejected, before the drop as after it. Because each
+snapshot reloads the configuration as the drop user, everything the configuration names must be readable by the drop
+user before the drop:
+
+- the configuration file and `token_file`;
+- the files that the local configuration names: Proxy-Wasm modules, `[tls_client] ca`, the upstream TLS files,
+  `jwks_path` and the files of `memory` routes. The `[tls]` certificate and key are the only exception, because a
+  reload does not read them.
+
+If one of them is not readable, every snapshot during the wait is rejected (a NACK whose error names the file). When
+`initial_fetch_timeout_ms` passes, veil logs `[VDS] no snapshot within initial_fetch_timeout_ms (...); starting with the
+file configuration` and starts with the file configuration. On the other platforms the snapshots that arrive during the
+wait are read as root.
+
+What that means for the files a snapshot names:
+
+- **`type = "File"` with `mode = "memory"`** (and its precompressed copies, `.br`, `.gz` and `.zst`): veil reads the
+  file when it applies the snapshot and serves it from memory, so the workers never open it. With Landlock enabled
+  (`enable_landlock = true`), such a file and its precompressed copies must be under `landlock_read_paths` or
+  `landlock_write_paths`, following symbolic links like Landlock does. Otherwise the whole snapshot is rejected (a NACK;
+  veil keeps the running configuration), with the same error whether the file exists or not. veil checks this where it
+  reads the file, on the routes it builds after every layer is applied on top of the snapshot: `--override`,
+  `VEIL_OVERRIDE_*` and the overrides an application sets through the `veil::api` builder. Whichever of them turns a
+  snapshot's route into a `memory` route, the file is checked. The check applies to every load of the configuration
+  while the routes come from a snapshot, not only to applying it: a local reload (`SIGHUP` or the admin API's
+  `POST /__admin/reload`) after veil accepted a snapshot with routes is refused the same way when a `memory` file (for
+  example a symbolic link the snapshot named) now resolves outside the allowed paths, and veil keeps the running
+  configuration (the log shows `Failed to reload configuration: ...`). Without Landlock there is no such limit. Loads
+  whose routes come from the local configuration are not limited (the start-up, and reloads while no accepted snapshot
+  supplies routes): the local configuration is written by the administrator.
+- **`type = "File"` with `mode = "sendfile"`** (the default): the workers open the files inside Landlock, so files
+  outside `landlock_read_paths` are not served.
+- **`tls_ca`, `tls_client_cert`, `tls_client_key` (upstream TLS) and `jwks_path` (JWT)**: not limited. veil reads them
+  to check upstream certificates, to authenticate to an upstream and to verify tokens; it never sends their contents
+  anywhere, and the error text of a rejected snapshot names the setting and the path but not the contents of the
+  file. A control plane can still make veil present any client certificate and key that the veil user can read to an
+  upstream of its choice, so do not leave keys that the control plane must not use readable by that user.
+
 ## Reference control planes
 
 Two reference implementations ship with veil. Both serve a snapshot file and keep the per-node status:

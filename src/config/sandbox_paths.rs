@@ -733,6 +733,189 @@ pub(super) fn landlock_config_warnings_in(
     landlock_private_key_warnings(&raw, security, &cwd)
 }
 
+// ===================== B-657: クライアントへ返すために設定が読むファイル =====================
+
+/// Landlock の許可（起動の設定の `landlock_read_paths`・`landlock_write_paths`。Landlock と同じく実体のパス）。Landlock を
+/// 掛ける設定で、起動が VDS の手伝いのスレッドを作る前に 1 回だけ置く（[`set_served_file_allow_lists`]）。置かれて
+/// いなければ限らない（Landlock を掛けない設定）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+static SERVED_FILE_ALLOW: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+thread_local! {
+    /// このスレッドの設定の読み込みが、スナップショットの `route` を当てた設定を組んでいる間の根（`SERVED_FILE_ALLOW`）。
+    /// `None` は限らない
+    static SERVED_FILE_ROOTS: std::cell::Cell<Option<&'static [PathBuf]>> =
+        const { std::cell::Cell::new(None) };
+    /// このスレッドで設定の読み込み（[`ServedFileLoad`]）が開いているか
+    static SERVED_FILE_LOAD_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 起動: Landlock を掛ける設定で、Landlock の許可を、スナップショットのルートが読ませるファイルの根として置く（B-657）。
+///
+/// 起動の設定（`load_config`）の `landlock_read_paths`・`landlock_write_paths` を、Landlock を組むのと同じ値から、
+/// VDS の手伝いのスレッドを作る前（最初のスナップショットの適用より前）に 1 回だけ置く（2 回目は何もしない）。veil が
+/// 書き込みの許可へ自分で足すディレクトリ（ログ・Unix ソケット・アップロードの置き場）は根にしない（配信のための
+/// 許可でない）。Landlock は掛けた後に変えられないので、リロードが `[security]` を変えても根は変わらない
+#[cfg(all(target_os = "linux", feature = "vds"))]
+pub(crate) fn set_served_file_allow_lists(security: &GlobalSecurityConfig) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let _ = SERVED_FILE_ALLOW.set(served_file_roots_of(security, &cwd));
+}
+
+/// 許可の実体のパスの列（相対パスは `cwd` から）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn served_file_roots_of(security: &GlobalSecurityConfig, cwd: &Path) -> Vec<PathBuf> {
+    security
+        .landlock_read_paths
+        .iter()
+        .chain(security.landlock_write_paths.iter())
+        .filter(|p| !p.is_empty())
+        .map(|p| landlock_real_path(Path::new(p), cwd))
+        .collect()
+}
+
+/// 設定の読み込み 1 回（ファイルを読んでから、検証・ルートの組み立てでクライアントへ返すファイルを読み終えるまで）の
+/// 守り（B-657）。
+///
+/// 読み込みを始める関数（`load_config`・`load_config_without_tls`・`test_config_file`・`test_config_for_startup`）が
+/// 始めに作る。作るときと、落とすとき（戻る・誤り・panic のどれでも）にこのスレッドの限りを外すので、限るかどうかは
+/// その読み込み自身が当てたオーバーレイだけが決める（[`limit_served_files_in_this_load`]）。入れ子の守りは何もしない
+/// （外側の守りが持つ）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[must_use]
+pub(crate) struct ServedFileLoad {
+    outer: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+impl ServedFileLoad {
+    pub(crate) fn begin() -> ServedFileLoad {
+        let outer = !SERVED_FILE_LOAD_OPEN.with(|o| o.replace(true));
+        if outer {
+            SERVED_FILE_ROOTS.with(|r| r.set(None));
+        }
+        ServedFileLoad { outer }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+impl Drop for ServedFileLoad {
+    fn drop(&mut self) {
+        if self.outer {
+            SERVED_FILE_ROOTS.with(|r| r.set(None));
+            SERVED_FILE_LOAD_OPEN.with(|o| o.set(false));
+        }
+    }
+}
+
+/// 設定の読み込みが当てた VDS のオーバーレイが `route` を持つ（ルートがスナップショットから来る）: この読み込みの残りで、
+/// このスレッドがクライアントへ返すために読むファイルを Landlock の許可の下に限る（B-657。許可が置かれていなければ
+/// 何もしない）。
+///
+/// オーバーレイを当てる唯一の所（`config_override::apply_to_toml_str`）だけが呼ぶ。読み込むスレッドがどれでも
+/// （スナップショットの適用・その間の SIGHUP や管理 API のリロード・受け入れた後のローカルのリロード）同じく限る。外すのは
+/// 読み込みの守り（[`ServedFileLoad`]）。上書き（環境変数・CLI・ライブラリのフック）はオーバーレイの後に当たるので、
+/// それらがスナップショットのルートを `memory` に変えても、読む所（[`open_served_file`]）で断る
+#[cfg(all(target_os = "linux", feature = "vds"))]
+pub(crate) fn limit_served_files_in_this_load() {
+    if let Some(roots) = SERVED_FILE_ALLOW.get() {
+        limit_served_files_to(roots);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn limit_served_files_to(roots: &'static [PathBuf]) {
+    SERVED_FILE_ROOTS.with(|r| r.set(Some(roots)));
+}
+
+/// [`open_served_file`] の誤り
+pub(crate) struct ServedFileError {
+    /// 根（[`limit_served_files_in_this_load`]）の外。文（`error`）はそのまま読み込みの誤り（NACK の文）になる。偽なら
+    /// 開けなかった
+    pub(crate) outside: bool,
+    pub(crate) error: io::Error,
+}
+
+/// クライアントへ返すために設定が読むファイル `path` の実体が、このスレッドの根（[`limit_served_files_in_this_load`]）の
+/// 外なら誤り（B-657。根が無ければ何もしない）。ファイルを調べる（`stat`）前に呼ぶ: 在る・無い・ディレクトリかで文を変えない
+/// （根の外のファイルの有無を、断りの文から知られない）。`what` は誤りの文のファイルの呼び方（`the memory file …` など）
+pub(crate) fn check_served_file(path: &Path, what: &dyn Fn() -> String) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    if SERVED_FILE_ROOTS.with(|r| {
+        r.get().is_some_and(|roots| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let real = landlock_real_path(path, &cwd);
+            !roots.iter().any(|root| real.starts_with(root))
+        })
+    }) {
+        return Err(served_file_outside(what));
+    }
+    #[cfg(not(all(target_os = "linux", feature = "vds")))]
+    let _ = (path, what);
+    Ok(())
+}
+
+/// 根の外の誤り（NACK の文・ローカルのリロードの誤り）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+fn served_file_outside(what: &dyn Fn() -> String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is outside landlock_read_paths; with Landlock enabled, a VDS snapshot may only name memory files \
+             that the workers can read",
+            what()
+        ),
+    )
+}
+
+/// クライアントへ返すために設定が読むファイルを開く、唯一の入口（memory のルートの本体と事前圧縮した兄弟。B-657）。
+///
+/// このスレッドの読み込みが限られていれば（ルートがスナップショットから来る読み込み。[`limit_served_files_in_this_load`]）、
+/// パスの実体が根の外なら開かずに断り（[`check_served_file`]）、開いた後も記述子の実体（`/proc/self/fd`）で確かめる
+/// （確かめと開くの間にリンクを付け替えられても外を読まない。実体が分からなければ断る）。限られていないとき（ルートが
+/// ローカルの設定から来る読み込み・Landlock を掛けない設定・Linux 以外）は開くだけ。`nonblocking` は unix で `O_NONBLOCK` で開く（FIFO で止まらない）。
+///
+/// 設定の値のうち、ファイルの中身をクライアントへ返すのはこの 2 つだけ（`Respond` の本文は設定に直に書く。
+/// `jwks_path`・上流の CA と mTLS の PEM・Proxy-Wasm のモジュールは読むが、中身をクライアントへ返さない）。
+pub(crate) fn open_served_file(
+    path: &Path,
+    nonblocking: bool,
+    what: &dyn Fn() -> String,
+) -> Result<std::fs::File, ServedFileError> {
+    check_served_file(path, what).map_err(|error| ServedFileError {
+        outside: true,
+        error,
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if nonblocking {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    let _ = nonblocking;
+    let file = options.open(path).map_err(|error| ServedFileError {
+        outside: false,
+        error,
+    })?;
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    if SERVED_FILE_ROOTS.with(|r| {
+        r.get().is_some_and(|roots| {
+            use std::os::unix::io::AsRawFd;
+            !std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
+        })
+    }) {
+        return Err(ServedFileError {
+            outside: true,
+            error: served_file_outside(what),
+        });
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1354,127 @@ mod landlock_key_tests {
             cwd,
         );
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+// B-657: VDS のスナップショットの適用で、クライアントへ返すために読むファイルを Landlock の許可の下に限る（読む所で）
+#[cfg(all(test, target_os = "linux", feature = "vds"))]
+// 理由付き allow: 試験のファイルを作る
+#[allow(clippy::disallowed_methods)]
+mod served_file_tests {
+    use super::*;
+
+    fn security(read: &[&str], write: &[&str]) -> GlobalSecurityConfig {
+        let list = |l: &[&str]| {
+            l.iter()
+                .map(|p| format!("{p:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        toml::from_str(&format!(
+            "enable_landlock = true\nlandlock_read_paths = [{}]\nlandlock_write_paths = [{}]\n",
+            list(read),
+            list(write)
+        ))
+        .unwrap()
+    }
+
+    /// 試験の木: www（許可）・cache（書き込みの許可）・secret（外）。www/link と www/page.html.gz は外を指す
+    fn tree() -> (tempfile::TempDir, String) {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().to_str().unwrap().to_string();
+        for d in ["www", "secret", "cache"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        std::fs::write(t.path().join("www/index.html"), "ok").unwrap();
+        std::fs::write(t.path().join("www/page.html"), "p").unwrap();
+        std::fs::write(t.path().join("secret/key.pem"), "key").unwrap();
+        std::fs::write(t.path().join("cache/page.html"), "c").unwrap();
+        std::os::unix::fs::symlink(t.path().join("secret/key.pem"), t.path().join("www/link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            t.path().join("secret/key.pem"),
+            t.path().join("www/page.html.gz"),
+        )
+        .unwrap();
+        (t, b)
+    }
+
+    fn open(p: &str) -> Result<(), (bool, String)> {
+        open_served_file(Path::new(p), false, &|| format!("the memory file {p}"))
+            .map(drop)
+            .map_err(|e| (e.outside, e.error.to_string()))
+    }
+
+    /// 根（試験では漏らした列。本物は起動が 1 回だけ置く）
+    fn roots(sec: &GlobalSecurityConfig, cwd: &Path) -> &'static [PathBuf] {
+        Box::leak(served_file_roots_of(sec, cwd).into_boxed_slice())
+    }
+
+    #[test]
+    fn served_files_must_be_below_the_landlock_paths_while_the_load_is_limited() {
+        let (t, b) = tree();
+        let roots = roots(
+            &security(&[&format!("{b}/www"), "/usr"], &[&format!("{b}/cache")]),
+            t.path(),
+        );
+        let outside_text = |p: &str| {
+            format!(
+                "the memory file {p} is outside landlock_read_paths; with Landlock enabled, a VDS snapshot \
+                 may only name memory files that the workers can read"
+            )
+        };
+        // 限られていない（ルートがローカルの設定から来る読み込み）: 開くだけ
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        {
+            let _load = ServedFileLoad::begin();
+            assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+            limit_served_files_to(roots);
+            // 許可の下（読み取り・書き込みの許可）
+            assert_eq!(open(&format!("{b}/www/index.html")), Ok(()));
+            assert_eq!(open(&format!("{b}/cache/page.html")), Ok(()));
+            // 外。在っても無くても同じ文（ファイルを調べる前に断る）
+            for p in [format!("{b}/secret/key.pem"), format!("{b}/secret/missing")] {
+                assert_eq!(open(&p), Err((true, outside_text(&p))));
+                let e = check_served_file(Path::new(&p), &|| format!("the memory file {p}"))
+                    .unwrap_err();
+                assert_eq!(e.to_string(), outside_text(&p));
+            }
+            // 許可の下のシンボリックリンクが外を指す（Landlock と同じく辿った先で見る）・`..` で外へ出る
+            for p in [
+                format!("{b}/www/link"),
+                format!("{b}/www/../secret/key.pem"),
+            ] {
+                assert!(open(&p).is_err_and(|(outside, _)| outside), "{p}");
+            }
+            // 許可の下で無いファイルは、開けない誤り（根の外ではない）
+            assert!(open(&format!("{b}/www/missing")).is_err_and(|(outside, _)| !outside));
+            // 入れ子の守りは外さない（外側の読み込みが持つ）
+            drop(ServedFileLoad::begin());
+            assert!(open(&format!("{b}/secret/key.pem")).is_err_and(|(outside, _)| outside));
+        }
+        // 読み込みが終わったら外れる
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        // panic でも外れる
+        let r = std::panic::catch_unwind(|| {
+            let _load = ServedFileLoad::begin();
+            limit_served_files_to(roots);
+            panic!("inside");
+        });
+        assert!(r.is_err());
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        // 守りの外に残った限り（読み込みでない所の解析）は、次の読み込みが始めに外す: 限るかはその読み込みが決める
+        limit_served_files_to(roots);
+        {
+            let _load = ServedFileLoad::begin();
+            assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        }
+        assert_eq!(open(&format!("{b}/secret/key.pem")), Ok(()));
+        // 限りはスレッドごと: 別のスレッドの読み込みには及ばない（及ぶのは、そのスレッドの読み込みが当てたオーバーレイ）
+        let _load = ServedFileLoad::begin();
+        limit_served_files_to(roots);
+        let p = format!("{b}/secret/key.pem");
+        let other = std::thread::spawn(move || open(&p)).join().unwrap();
+        assert_eq!(other, Ok(()));
     }
 }

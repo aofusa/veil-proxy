@@ -240,7 +240,14 @@ fn system_store() -> io::Result<Arc<RootCertStore>> {
 fn pem_store(path: &Path, pem: &[u8]) -> io::Result<RootCertStore> {
     let mut r = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pem) {
-        let c = c.map_err(|e| err(format!("tls_ca {}: {:?}", path.display(), e)))?;
+        // B-657: 誤りの文にファイルの中身を載せない（VDS では NACK として制御プレーンへ返る）
+        let c = c.map_err(|e| {
+            err(format!(
+                "tls_ca {}: {}",
+                path.display(),
+                crate::tls_reload::pem_error_text(&e)
+            ))
+        })?;
         r.add(c)
             .map_err(|e| err(format!("tls_ca {}: {}", path.display(), e)))?;
     }

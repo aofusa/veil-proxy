@@ -208,6 +208,9 @@ fn config_file_help() -> String {
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]
 pub fn test_config_file(path: &Path) -> io::Result<()> {
+    // B-657: 読み込み 1 回の守り（`load_config_without_tls` と同じ。検証が memory のルートを確かめる）
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    let _served = super::ServedFileLoad::begin();
     check_config_file(path).map(|_| ())
 }
 
@@ -223,6 +226,9 @@ pub fn test_config_file(path: &Path) -> io::Result<()> {
 /// 組み立て、`[tls_client] ca` も解決する（反映はしない）。以前は組み立てず、存在しない upstream・上流の mTLS の
 /// ファイルの誤り・`mode = "memory"` で読めないファイルのある設定も「successful」と報告していた。
 pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
+    // B-657: 読み込み 1 回の守り（`load_config_without_tls` と同じ。検証からルートの組み立てまで）
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    let _served = super::ServedFileLoad::begin();
     let mut config = check_config_file(path)?;
     // 起動と同じ Landlock の許可の警告（F-344 の秘密鍵・F-345 の制御プレーンの名前解決のファイル。誤りにはしない）
     #[cfg(target_os = "linux")]

@@ -751,6 +751,14 @@ pub(super) fn validate_route_config(
             }
         }
         BackendConfig::File { path, mode, .. } => {
+            // B-657: ルートが VDS のスナップショットから来る読み込みでは、memory のルートの Landlock の許可の外は、在るかを
+            // 調べる前に断る（在る・無いで文を変えない。`config::check_served_file`。限られていなければ何もしない）
+            if mode.as_str() == "memory" {
+                super::check_served_file(Path::new(path), &|| format!("the memory file {path}"))
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("route '{}': {}", route_name, e))
+                    })?;
+            }
             if !file_route_path_exists(Path::new(path)) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,

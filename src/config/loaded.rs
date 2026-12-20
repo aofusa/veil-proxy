@@ -544,6 +544,10 @@ fn warn_listener_changes(config: &Config) {
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]
 pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWithoutTls> {
+    // B-657: 読み込み 1 回の守り（戻る・誤り・panic で、クライアントへ返すファイルの限りを外す）。限るかは、この読み込みが
+    // 当てたオーバーレイが決める（`config_override::apply_to_toml_str`）
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    let _served = super::ServedFileLoad::begin();
     let config_str = read_config_source(path)?;
     // ホットリロード時も --override は同じグローバル集合が適用される
     // （src/config_override.rs の単一チョークポイント経由）。
@@ -1001,6 +1005,9 @@ fn route_label(i: usize, route: &Route) -> String {
 // 理由付き allow: 起動・リロード・設定検証時のみ実行されるコールドパス（データプレーン非経由）。
 #[allow(clippy::disallowed_methods)]
 pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
+    // B-657: 読み込み 1 回の守り（`load_config_without_tls` と同じ）
+    #[cfg(all(target_os = "linux", feature = "vds"))]
+    let _served = super::ServedFileLoad::begin();
     let config_str = read_config_text(path)?;
     let mut config: Config = crate::config_override::apply_to_toml_str(&config_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2148,6 +2155,11 @@ pub(super) fn build_backend(
                 );
                 io::Error::new(e.kind(), error_msg)
             };
+            // B-657: memory のルートは、ルートが VDS のスナップショットから来る読み込みで Landlock の許可の外を、ファイルを
+            // 調べる前に断る（在る・無いで文を変えない。`config::check_served_file`）
+            if mode.as_str() == "memory" {
+                super::check_served_file(Path::new(path), &|| format!("the memory file {path}"))?;
+            }
             // F-123: FreeBSD capability mode 下では絶対パス `fs::metadata` が禁止される
             // ため、登録済みルート dirfd 相対の `fstatat` で is_dir を判定する
             // （File ルート自身は登録ルートなので rel="." で解決される）。
@@ -2219,12 +2231,22 @@ pub(super) fn build_backend(
                                 fs::metadata(path).and_then(|m| m.modified()).ok(),
                             ),
                         };
-                    // Last-Modified は読み込んだときのファイルの更新時刻（F-287）
+                    // Last-Modified は読み込んだときのファイルの更新時刻（F-287）。B-657: クライアントへ返すファイルは
+                    // `open_served_file` で開く（ルートが VDS のスナップショットから来る読み込みでは、Landlock の許可の外を断る）
                     #[cfg(not(target_os = "freebsd"))]
-                    let (data, modified) = (
-                        fs::read(path).map_err(access_err)?,
-                        fs::metadata(path).and_then(|m| m.modified()).ok(),
-                    );
+                    let (data, modified) = {
+                        use std::io::Read;
+                        let mut f = match super::open_served_file(Path::new(path), false, &|| {
+                            format!("the memory file {path}")
+                        }) {
+                            Ok(f) => f,
+                            Err(e) if e.outside => return Err(e.error),
+                            Err(e) => return Err(access_err(e.error)),
+                        };
+                        let mut v = Vec::new();
+                        f.read_to_end(&mut v).map_err(access_err)?;
+                        (v, f.metadata().and_then(|m| m.modified()).ok())
+                    };
                     let mime_type = mime_guess::from_path(path).first_or_octet_stream();
 
                     let mut content = crate::static_response::MemoryContent::new(
@@ -2234,7 +2256,7 @@ pub(super) fn build_backend(
                     );
                     // F-294: 事前圧縮した兄弟もロード時に読む（元より古い・通常のファイルでないものは使わない）
                     if !precompressed.is_empty() {
-                        content.load_precompressed(*precompressed, Path::new(path), modified);
+                        content.load_precompressed(*precompressed, Path::new(path), modified)?;
                     }
                     Ok(Backend::MemoryFile(
                         Arc::new(content),

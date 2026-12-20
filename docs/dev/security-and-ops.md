@@ -72,6 +72,31 @@
   （作るときに 1 回解決する。ファイルでなくディレクトリに許すので、付け替えの後も読める）、`landlock_read_paths` の項目。扱うアクセスは
   その ABI が知る全部（許さないものは全部拒む）。掛けられなければそのスレッドは引かない。上流とヘルスチェックの名前解決は今も全体の
   ruleset の中（B-688）。
+- VDS のスナップショットは Landlock の外で適用するので、ワーカーに渡すためにファイルを読むルート（`mode = "memory"` の File と
+  事前圧縮した兄弟）は、Landlock を掛ける設定では許可の下に限る。確かめるのはスナップショットの値でなく、読む所
+  （`config::open_served_file`・`config::check_served_file`。クライアントへ返すファイルを開く唯一の入口）。限りを入れるのは読み込み
+  そのもの: オーバーレイを当てる唯一の所（`config_override::apply_to_toml_str`）が、この読み込みの当てたオーバーレイが `route` を
+  持てば（`vds::apply_overlay` が真）、読み込みの残りをそのスレッドで限り（`config::limit_served_files_in_this_load`）、読み込みを
+  始める関数（`load_config`・`load_config_without_tls`・`test_config_file`・`test_config_for_startup`）の守り
+  `config::ServedFileLoad` が始めと終わり（誤り・panic でも）に外す。根は、起動が VDS の手伝いのスレッドを作る前に 1 回だけ置く
+  Landlock の許可（`config::set_served_file_allow_lists`。プロセスで 1 つ。設定の `landlock_read_paths`・`landlock_write_paths`）。
+  だから適用の差し替えから戻すまでの間の SIGHUP・管理 API のリロードのスレッドの読み込みも、受け入れた後のローカルのリロードも
+  限られる。限るかを、読み込みを頼む側（スレッド・呼び出し元）で決めない（以前は適用の手伝いのスレッドだけが根を置いたので、
+  同じオーバーレイを当てた別のスレッドの読み込みは外を読んだ）。読み込みは上書き（環境変数・CLI・ライブラリのフック）を全部
+  当てた後の値でルートを組むので、どこから来た値でも同じ所で断る。ルートがローカルの設定から来る読み込み（起動・ルートを持つ
+  スナップショットが無い間のリロード）は限らない。クライアントへ返すファイルを読む読み込みの入口を足すときは、守りを置く。
+  根の外は、ファイルを調べる前に断り（在る・無いで文を変えない。ルートのパスが在るかを調べる
+  `validate_route_config` もその前に `check_served_file` を呼ぶ）、開いた記述子の実体（`/proc/self/fd`）でも確かめる。設定のロードでファイルの中身を読む新しいキーを足すときは、その中身がクライアントへ返らないか・
+  返るなら `open_served_file` を通すかを決める。設定の読み込みの誤りの文は NACK として制御プレーンへ返るので、ファイルのバイトを
+  載せない（PEM の誤りは `tls_reload::pem_error_text` を通す。B-657）。
+- スナップショットに読ませられる範囲は、降格の前後で同じにする。最初のスナップショットの待ちは降格の前なので、Linux の VDS の
+  ファイルの手伝いは、作るときに降格先の利用者の実効の身元になり（`vds::take_drop_identity`。補助グループ無し・実効の gid と uid・
+  実効のケイパビリティは `CAP_SETUID`・`CAP_SETGID` だけ。実と保存の id は 0 のまま）、各段を読み返す。`FileHelper::spawn` はそれを
+  待ってから返し、なれなければ起動を失敗にする。fsuid・fsgid だけでは足りない（`/proc/sys` は実効の uid・gid、`/proc/<pid>/maps`
+  などはケイパビリティで判定する）。スレッドの資格だけを変えるときは syscall を直に呼ぶ（glibc・musl の `setgroups`・`setgid`・
+  `setuid`・`setresuid` などは全スレッドへ広げ、1 本でも失敗すると glibc は abort、musl はプロセスを止める）。手伝いに残す
+  `CAP_SETUID`・`CAP_SETGID` は、後の降格（`system::drop_privileges`）が全スレッドで通るためのもの。降格の手順を変えるときは、
+  手伝いの資格でも各段が通るかを確かめる（B-657 のチケットに 1 段ずつの流れがある）。Linux 以外は B-664（B-657）。
 - FreeBSD capability mode 下の上流接続は `connect_broker`（サンドボックス外の子プロセス）経由。本体が渡すのは
   起動時に確定した許可リストの **添字だけ**（アドレス・ホスト名・パスの文字列を受け付けるプロトコルにしない）。
   新しい接続経路を足すときは reactor の `connect*` か `connect_broker::connect_std_*` を通す（F-182）。
