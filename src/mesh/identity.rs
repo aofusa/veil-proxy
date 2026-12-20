@@ -12,21 +12,35 @@ use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// rustls の暗号プロバイダ（veil の TLS と同じ。`tls_provider`）。
 pub static PROVIDER: Lazy<Arc<CryptoProvider>> =
     Lazy::new(|| Arc::new(crate::tls_provider::provider::default_provider()));
 
 /// 信頼アンカー。
+///
+/// 失効リスト（F-377）は信頼アンカーと 1 つの値で持ち、一緒に差し替える（片方だけが入れ替わった状態を作らない）。
 pub struct Roots {
     pub store: Arc<RootCertStore>,
+    /// 受け側（クライアント証明書）の検証器。失効リストがあれば、それも検査する
     pub client_verifier: Arc<dyn ClientCertVerifier>,
+    /// 送り側（サーバ証明書）の失効リスト付きの検証器。失効リストがあるときだけ `Some`。`None` のときの検証は
+    /// 失効リストを扱う前と同じ（`verify_server_cert_signed_by_trust_anchor` と `verify_server_name`）
+    pub crl_server_verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    /// 失効リストの数（0 = 失効リストなし。管理 API の表示）
+    pub crl_count: usize,
+    /// 失効リストの中身の印（DER と葉だけかの SHA-256。失効リストなしは `None`）。中身が変わったかを見る（B-705）
+    pub crl_id: Option<String>,
     /// 信頼アンカーの PEM（管理 API 用）
     pub pem: Vec<u8>,
 }
@@ -35,7 +49,141 @@ impl std::fmt::Debug for Roots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Roots")
             .field("anchors", &self.store.len())
+            .field("crls", &self.crl_count)
             .finish()
+    }
+}
+
+/// 失効リスト（F-377。Envoy の検証コンテキストの `crl` と `only_verify_leaf_cert_crl`）。
+///
+/// 空の内容（長さ 0・空白だけ）は失効リストなし（`crl` が無いのと同じ）なので、この値を作らない。
+#[derive(Clone, Debug)]
+pub struct RevocationLists {
+    /// PEM から取り出した DER（1 つ以上。分けていない失効リストが先、配布点で分けた失効リストが後で、それぞれ
+    /// thisUpdate の新しい順。[`RevocationLists::from_pem`] が並べる）
+    pub crls: Vec<CertificateRevocationListDer<'static>>,
+    /// 葉の証明書だけを検査する（`only_verify_leaf_cert_crl`）。偽なら連鎖の全部（信頼アンカーそのものを除く）を
+    /// 検査し、発行者の失効リストが無い証明書は失敗にする（Envoy の既定。BoringSSL の `X509_V_FLAG_CRL_CHECK_ALL`）
+    pub only_leaf: bool,
+}
+
+impl RevocationLists {
+    /// PEM の失効リストを読む。空・空白だけなら `Ok(None)`（失効リストなし）。中身があるのに `X509 CRL` の
+    /// PEM が 1 つも無い・壊れているなら誤り（誤りの文にファイルのバイトを載せない。NACK として返るため）。
+    pub fn from_pem(pem: &[u8], only_leaf: bool) -> Result<Option<Self>, String> {
+        use rustls::pki_types::pem::PemObject;
+        if pem.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(None);
+        }
+        let mut crls: Vec<CertificateRevocationListDer<'static>> =
+            CertificateRevocationListDer::pem_slice_iter(pem)
+                .collect::<Result<_, _>>()
+                .map_err(|e| {
+                    format!(
+                        "certificate revocation list: {}",
+                        crate::tls_reload::pem_error_text(&e)
+                    )
+                })?;
+        if crls.is_empty() {
+            return Err(
+                "certificate revocation list: no PEM \"X509 CRL\" block in a non-empty list".into(),
+            );
+        }
+        // 並べ方: rustls-webpki（0.103.16）は並びの最初の、証明書に効く失効リストだけを使う（`crl/mod.rs` の
+        // `RevocationOptions::check` の `find`。発行者の名前が合い、issuingDistributionPoint があればその範囲が証明書を
+        // 含むもの。`crl/types.rs` の `authoritative`）。webpki は配布点で分けた失効リスト（issuingDistributionPoint の
+        // distributionPoint）を、CRL 配布点の拡張の無い証明書（istiod の発行する証明書は持たない）にも効くとみなす
+        // （`authoritative_for` の `None => return true`）。そのため新しい順だけで並べると、配布点で分けた新しい
+        // 失効リストが、発行者の全部の証明書の古い失効リストを隠し、後者が失効させた相手を通してしまう。
+        // そこで、分けていない失効リストを前に、配布点で分けた失効リストを後ろに置き、それぞれの中で thisUpdate の
+        // 新しい順に並べる（安定な並べ替え。同じなら元の順。どれも捨てない）。結果: 分けていない失効リストを持つ
+        // 発行者は、その発行者のどの証明書にも最も新しい分けていない失効リストを使い、分けた失効リストは使わない
+        // （警告する）。分けた失効リストだけの発行者は、CRL 配布点の合う中で最も新しいもの、CRL 配布点の無い証明書
+        // には最も新しい分けた失効リストを使う。BoringSSL（Envoy）は候補を点数で比べて証明書ごとに選ぶ
+        // （`x509_vfy.c` の `get_crl_sk`・`crl_crldp_check`・`crl_akid_check`。範囲・時刻・authority key id）ので、
+        // 次は Envoy と違う: CRL 配布点の無い証明書に分けた失効リストを使う（Envoy は範囲の外として断る）・CRL 配布点
+        // の合う証明書に分けていない失効リストを使う（Envoy は新しい方を使う）・同じ名前で鍵の違う発行者の失効
+        // リストを区別しない。thisUpdate・拡張を読めない DER は後ろへ（検証器の組み立てが拒否する）
+        crls.sort_by_cached_key(|c| {
+            let d = c.as_ref();
+            (
+                crate::x509_san::parse_crl_partitioned(d),
+                std::cmp::Reverse(crate::x509_san::parse_crl_this_update(d)),
+            )
+        });
+        let lists = Self { crls, only_leaf };
+        lists.warn_unused_partitions();
+        Ok(Some(lists))
+    }
+
+    /// 分けていない失効リストと配布点で分けた失効リストの両方を持つ発行者（表示・分けていない数・分けた数。表示の
+    /// 順）。分けた方は使わない（[`RevocationLists::from_pem`] の並べ方）。
+    fn issuers_with_unused_partitions(&self) -> Vec<(String, usize, usize)> {
+        let mut by: HashMap<&[u8], (usize, usize)> = HashMap::new();
+        for c in &self.crls {
+            let d = c.as_ref();
+            let Some(issuer) = crate::x509_san::parse_crl_issuer(d) else {
+                continue;
+            };
+            let n = by.entry(issuer).or_default();
+            if crate::x509_san::parse_crl_partitioned(d) {
+                n.1 += 1;
+            } else {
+                n.0 += 1;
+            }
+        }
+        let mut out: Vec<(String, usize, usize)> = by
+            .into_iter()
+            .filter(|(_, (c, p))| *c > 0 && *p > 0)
+            .map(|(issuer, (c, p))| {
+                let label = match crate::x509_san::name_common_name(issuer) {
+                    Some(cn) => format!("CN={}", crate::x509_san::log_label(&cn)),
+                    None => format!("sha256:{}", &cert_sha256_hex(issuer)[..16]),
+                };
+                (label, c, p)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 分けた失効リストを使わない発行者を、同じ中身では 1 回だけ警告する（適用のたび〈xDS の翻訳はクラスタごと〉に
+    /// 繰り返さない。制御のスレッド）。
+    fn warn_unused_partitions(&self) {
+        let mixed = self.issuers_with_unused_partitions();
+        if mixed.is_empty() {
+            return;
+        }
+        static WARNED: Lazy<Mutex<std::collections::HashSet<String>>> =
+            Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+        {
+            let mut w = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if w.len() >= 256 {
+                w.clear();
+            }
+            if !w.insert(self.id()) {
+                return;
+            }
+        }
+        for (issuer, complete, partitioned) in mixed {
+            ftlog::warn!(
+                "[mesh] certificate revocation lists of issuer {}: {} complete and {} partitioned (issuingDistributionPoint); the partitioned lists of this issuer are not used",
+                issuer,
+                complete,
+                partitioned
+            );
+        }
+    }
+
+    /// 中身の印（全部の DER と葉だけかの SHA-256 の 16 進）。
+    pub fn id(&self) -> String {
+        let mut b = Vec::new();
+        for c in &self.crls {
+            b.extend_from_slice(&(c.as_ref().len() as u64).to_be_bytes());
+            b.extend_from_slice(c.as_ref());
+        }
+        b.push(u8::from(self.only_leaf));
+        cert_sha256_hex(&b)
     }
 }
 
@@ -57,6 +205,188 @@ struct Store {
 }
 
 static STORE: Lazy<ArcSwap<Store>> = Lazy::new(|| ArcSwap::from_pointee(Store::default()));
+
+// ---------------------------------------------------------------------------
+// 信頼の世代（B-705）
+// ---------------------------------------------------------------------------
+
+/// 信頼の世代: ある名前の信頼アンカーか失効リストの中身が変わる適用のたびに 1 つ進める（新しい名前を足すだけ・
+/// 同じ中身の適用では進めない）。TLS のセッションの再開は検証を飛ばすので、前の世代で検証した相手を新しい世代の
+/// 接続で再開させない（受け側は [`TrustBoundServerSessions`]、送り側は `UpstreamTls` の設定の作り直し）。
+static TRUST_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 最後に世代を進めた時刻（`TRUST_EPOCH` からのミリ秒 + 1。0 は一度も進めていない）。
+static TRUST_CHANGED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 時刻の起点。世代を進める側（制御のスレッド）が初めて進めるときに作る（`bump_trust_generation`）。受け側は
+/// `TRUST_CHANGED_MS` が 0 でないとき（作った後）だけ読むので、ワーカーが初期化を待つことはない。
+static TRUST_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
+
+/// 信頼の世代を進めた後、受け側がセッションを表へ入れない時間（B-705）。
+///
+/// 受け側のセッションは、ハンドシェイクの終わり（相手の Finished を受けたとき）に入る。適用の前に相手の証明書を
+/// 検証し、Finished を適用の後まで遅らせたハンドシェイクのセッションが新しい世代の表へ入らないよう、受け側の
+/// ハンドシェイクの期限（Istio の受け口 `mesh::server::TLS_ACCEPT_TIMEOUT`・Linkerd の受け口
+/// `mesh::linkerd::conn::ACCEPT_TIMEOUT`）より長くする（下の `const` の検査が保つ）。
+pub const RESUMPTION_SETTLE: Duration = Duration::from_secs(20);
+
+const _: () = assert!(
+    RESUMPTION_SETTLE.as_secs() > crate::mesh::server::TLS_ACCEPT_TIMEOUT.as_secs(),
+    "RESUMPTION_SETTLE must outlast the mesh TLS accept timeout"
+);
+#[cfg(feature = "mesh-linkerd")]
+const _: () = assert!(
+    RESUMPTION_SETTLE.as_secs() > crate::mesh::linkerd::conn::ACCEPT_TIMEOUT.as_secs(),
+    "RESUMPTION_SETTLE must outlast the Linkerd TLS accept timeout"
+);
+
+/// 今の信頼の世代（接続のたびに 1 回読む）。
+#[inline]
+pub fn trust_generation() -> u64 {
+    TRUST_GEN.load(Ordering::Acquire)
+}
+
+/// `TRUST_EPOCH` からのミリ秒 + 1（0 を「一度も進めていない」に使う）。
+fn trust_clock_ms() -> u64 {
+    TRUST_EPOCH.elapsed().as_millis() as u64 + 1
+}
+
+/// 信頼の世代を進める（制御のスレッド）。時刻を書いてから世代を進める: 新しい世代を読んだ側は新しい時刻も見る
+/// （`Release` の書き込みが `AcqRel` の加算より前）。`trust_clock_ms` が `TRUST_EPOCH` をここで作る。
+fn bump_trust_generation() {
+    TRUST_CHANGED_MS.store(trust_clock_ms(), Ordering::Release);
+    TRUST_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// 世代を進めてから [`RESUMPTION_SETTLE`] が経っていないか。一度も進めていなければ、アトミックの読み取りと 0 との
+/// 比較だけで偽を返す（時刻を読まない・`TRUST_EPOCH` に触れない）。
+#[inline]
+fn trust_settling() -> bool {
+    let changed = TRUST_CHANGED_MS.load(Ordering::Acquire);
+    changed != 0 && settling(changed, trust_clock_ms())
+}
+
+fn settling(changed_at_ms: u64, now_ms: u64) -> bool {
+    changed_at_ms != 0
+        && now_ms < changed_at_ms.saturating_add(RESUMPTION_SETTLE.as_millis() as u64)
+}
+
+/// 受け側（veil がサーバ）の TLS のセッションの表（B-705）。
+///
+/// rustls の既定（`ServerSessionMemoryCache` の 256 件。TLS 1.3 のステートフルなチケットと TLS 1.2 のセッション ID）を
+/// 包み、信頼の世代が変わったら空の表から始め直す（前の世代で検証したクライアントを再開させない。Envoy は
+/// 検証コンテキストの秘密が変わると TLS のコンテキストを作り直すので、前のセッションは再開しない）。世代を
+/// 進めてから [`RESUMPTION_SETTLE`] の間は表へ入れない。
+///
+/// 費用（表を引くたび。ハンドシェイクの中だけ）: 信頼の世代を一度も進めていなければ、世代の読み取り（アトミック）・
+/// 変更の時刻の読み取り（アトミック）と 0 との比較・表の `ArcSwap` の読み取り（ロックなし）と世代の比較だけで、
+/// 時刻は読まない。その後は包んだ rustls の表そのもの（以前と同じ）。
+#[derive(Debug)]
+pub struct TrustBoundServerSessions {
+    slot: ArcSwap<ServerSessionSlot>,
+}
+
+#[derive(Debug)]
+struct ServerSessionSlot {
+    gen: u64,
+    cache: Arc<dyn rustls::server::StoresServerSessions>,
+}
+
+impl TrustBoundServerSessions {
+    /// rustls の既定と同じ大きさ（256 件）。
+    const SIZE: usize = 256;
+
+    pub fn new() -> Self {
+        Self {
+            slot: ArcSwap::from_pointee(ServerSessionSlot {
+                gen: trust_generation(),
+                cache: rustls::server::ServerSessionMemoryCache::new(Self::SIZE),
+            }),
+        }
+    }
+
+    /// 世代 `gen` 以上の表（今の表が `gen` より古ければ、空の `gen` の表に替えてから）。
+    fn current(&self, gen: u64) -> arc_swap::Guard<Arc<ServerSessionSlot>> {
+        let cur = self.slot.load();
+        if cur.gen >= gen {
+            return cur;
+        }
+        drop(cur);
+        let fresh = Arc::new(ServerSessionSlot {
+            gen,
+            cache: rustls::server::ServerSessionMemoryCache::new(Self::SIZE),
+        });
+        self.slot.rcu(|c| {
+            if c.gen >= gen {
+                Arc::clone(c)
+            } else {
+                Arc::clone(&fresh)
+            }
+        });
+        self.slot.load()
+    }
+
+    /// 表へ入れてよい世代の表（入れてはいけなければ `None`）。
+    ///
+    /// 世代を先に読み、それから表へ入れない時間を見る（逆の順だと、確かめた後・世代を読む前に進んだ世代の表へ、前の
+    /// 世代で検証したセッションが入る）。世代を進める側は時刻を書いてから世代を進めるので、新しい世代を読んだなら
+    /// 新しい時刻も見えて断る。古い世代を読んだなら、その世代の表（新しい世代を読んだ引きが捨てる表）にだけ入れ、
+    /// 読んだ世代より新しい表（ほかのワーカーが替えた表）には入れない。
+    fn writable(&self) -> Option<arc_swap::Guard<Arc<ServerSessionSlot>>> {
+        let gen = trust_generation();
+        #[cfg(test)]
+        self.race_point(1);
+        if trust_settling() {
+            return None;
+        }
+        #[cfg(test)]
+        self.race_point(2);
+        let cur = self.current(gen);
+        (cur.gen == gen).then_some(cur)
+    }
+
+    /// 試験だけ: 指定した位置で世代を進める（`swap` なら、ほかのワーカーのように表も新しい世代へ替える）。
+    #[cfg(test)]
+    fn race_point(&self, at: u8) {
+        let (point, swap) = tests::RACE.with(|c| c.get());
+        if point == at {
+            tests::RACE.with(|c| c.set((0, false)));
+            bump_trust_generation();
+            if swap {
+                let _ = self.current(trust_generation());
+            }
+        }
+    }
+}
+
+impl Default for TrustBoundServerSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl rustls::server::StoresServerSessions for TrustBoundServerSessions {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        match self.writable() {
+            Some(cur) => cur.cache.put(key, value),
+            None => false,
+        }
+    }
+
+    /// 引き（再開）は、読んだ世代以上の表だけを見る（新しい世代を読んだら前の世代の表は見ない。読んだ世代より
+    /// 新しい表は、前の世代で検証したセッションを持たないので使ってよい）。
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.current(trust_generation()).cache.get(key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.current(trust_generation()).cache.take(key)
+    }
+
+    fn can_cache(&self) -> bool {
+        self.writable().is_some_and(|cur| cur.cache.can_cache())
+    }
+}
 
 /// 名前つきの証明書を差し替える（PEM の証明書チェーンと秘密鍵）。
 pub fn set_cert_pem(name: &str, chain_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
@@ -112,8 +442,41 @@ pub fn set_cert_der(
     Ok(())
 }
 
-/// 名前つきの信頼アンカーを差し替える（PEM）。
+/// 名前つきの信頼アンカーを差し替える（PEM。失効リストなし）。
 pub fn set_roots_pem(name: &str, pem: &[u8]) -> Result<(), String> {
+    set_roots(name, pem, None)
+}
+
+/// 名前つきの信頼アンカーと失効リスト（F-377）を一緒に差し替える。信頼アンカー・失効リスト・両方の検証器を
+/// 全部作ってから 1 回で入れ替えるので、誤りで返ったときは前の信頼アンカーと失効リストがそのまま効く。
+/// `crls` が `None` なら、検証器は失効リストを扱う前と同じものを作る（同じ組み立て・同じ呼び出し）。
+///
+/// 同じ名前の中身（信頼アンカー・失効リスト）が変わったら信頼の世代を進め（B-705）、前の世代で検証した相手の
+/// TLS のセッションを再開させない。新しい名前を足すだけ・同じ中身の適用では進めない（xDS の変換はインラインの
+/// 信頼アンカーを変換のたびに入れ直す）。
+pub fn set_roots(name: &str, pem: &[u8], crls: Option<&RevocationLists>) -> Result<(), String> {
+    let roots = Arc::new(build_roots(pem, crls)?);
+    let mut changed = false;
+    STORE.rcu(|cur| {
+        changed = cur
+            .roots
+            .get(name)
+            .is_some_and(|old| old.pem != roots.pem || old.crl_id != roots.crl_id);
+        let mut r = cur.roots.clone();
+        r.insert(name.to_string(), roots.clone());
+        Store {
+            certs: cur.certs.clone(),
+            roots: r,
+        }
+    });
+    if changed {
+        bump_trust_generation();
+    }
+    Ok(())
+}
+
+/// 信頼アンカー（と失効リスト）の値を作る（入れ替えはしない）。
+fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, String> {
     use rustls::pki_types::pem::PemObject;
     let mut store = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pem) {
@@ -124,27 +487,58 @@ pub fn set_roots_pem(name: &str, pem: &[u8]) -> Result<(), String> {
         return Err("no trust anchors".into());
     }
     let store = Arc::new(store);
-    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+    let Some(crls) = crls else {
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            store.clone(),
+            PROVIDER.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| format!("client verifier: {e}"))?;
+        return Ok(Roots {
+            store,
+            client_verifier,
+            crl_server_verifier: None,
+            crl_count: 0,
+            crl_id: None,
+            pem: pem.to_vec(),
+        });
+    };
+    // F-377: 失効リストの方針は Envoy の既定に合わせる。連鎖の全部（信頼アンカーそのものを除く）を検査し、
+    // 発行者の失効リストが無い証明書は失敗（rustls の既定の UnknownStatusPolicy::Deny）、次の更新の時刻を
+    // 過ぎた失効リストも失敗（BoringSSL は CRL の検査を有効にすると期限切れの CRL を断る）。
+    // `only_verify_leaf_cert_crl` は葉だけを検査する
+    let mut cb = rustls::server::WebPkiClientVerifier::builder_with_provider(
         store.clone(),
         PROVIDER.clone(),
     )
+    .with_crls(crls.crls.iter().cloned())
     .allow_unauthenticated()
-    .build()
-    .map_err(|e| format!("client verifier: {e}"))?;
-    let roots = Arc::new(Roots {
+    .enforce_revocation_expiration();
+    let mut sb = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        store.clone(),
+        PROVIDER.clone(),
+    )
+    .with_crls(crls.crls.iter().cloned())
+    .enforce_revocation_expiration();
+    if crls.only_leaf {
+        cb = cb.only_check_end_entity_revocation();
+        sb = sb.only_check_end_entity_revocation();
+    }
+    let client_verifier = cb
+        .build()
+        .map_err(|e| format!("certificate revocation list: {e}"))?;
+    let server_verifier = sb
+        .build()
+        .map_err(|e| format!("certificate revocation list: {e}"))?;
+    Ok(Roots {
         store,
         client_verifier,
+        crl_server_verifier: Some(server_verifier),
+        crl_count: crls.crls.len(),
+        crl_id: Some(crls.id()),
         pem: pem.to_vec(),
-    });
-    STORE.rcu(|cur| {
-        let mut r = cur.roots.clone();
-        r.insert(name.to_string(), roots.clone());
-        Store {
-            certs: cur.certs.clone(),
-            roots: r,
-        }
-    });
-    Ok(())
+    })
 }
 
 /// DER の証明書を PEM にする。
@@ -183,6 +577,103 @@ pub fn roots(name: &str) -> Option<Arc<Roots>> {
     STORE.load().roots.get(name).cloned()
 }
 
+/// インラインの検証コンテキスト（TLS のコンテキストの中の `trusted_ca`）の信頼アンカーの名前の接頭辞。名前は
+/// 信頼アンカー（と失効リスト。F-377）の中身の印。
+pub const INLINE_ROOTS_PREFIX: &str = "inline:";
+
+/// インラインの信頼アンカーの名前の貸し出し（F-377）。
+///
+/// その名前を使う rustls の設定の検証器が持つ（ハンドシェイクの途中の接続は設定を通して持つ）。誰も持たなくなった
+/// 名前は [`prune_inline_roots`] が消す。失効リストの中身の印を名前に入れるので、失効リストが出し直されるたびに
+/// 新しい名前ができ、消さないと両方の検証器と解析した失効リスト（大きな失効リストで数十 MiB）が残り続ける。
+#[derive(Debug)]
+pub struct InlineRootsLease(String);
+
+impl InlineRootsLease {
+    /// 貸し出している名前。
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// [`set_inline_roots`] が入れた名前と、その貸し出し（誰も持たなければ `Weak` が切れる）。後片付け
+/// （[`prune_inline_roots`]）と貸し出しはこの名前だけを扱い、名前の接頭辞では決めない（SDS の秘密の名前が
+/// `inline:` で始まっても消さない）。制御のスレッドだけが触る。入れる処理と消す処理をこの錠で順番にし、入れてから
+/// 貸し出すまでの間に消されないようにする。
+static INLINE_LEASES: Lazy<Mutex<HashMap<String, Weak<InlineRootsLease>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn lease_locked(
+    leases: &mut HashMap<String, Weak<InlineRootsLease>>,
+    name: &str,
+) -> Arc<InlineRootsLease> {
+    if let Some(l) = leases.get(name).and_then(Weak::upgrade) {
+        return l;
+    }
+    let l = Arc::new(InlineRootsLease(name.to_string()));
+    leases.insert(name.to_string(), Arc::downgrade(&l));
+    l
+}
+
+/// インラインの信頼アンカーを入れ（[`set_roots`] と同じ）、名前の貸し出しを返す。呼び手は rustls の設定を作り
+/// 終えるまで貸し出しを持つ。
+pub fn set_inline_roots(
+    name: &str,
+    pem: &[u8],
+    crls: Option<&RevocationLists>,
+) -> Result<Arc<InlineRootsLease>, String> {
+    let mut leases = INLINE_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    set_roots(name, pem, crls)?;
+    Ok(lease_locked(&mut leases, name))
+}
+
+/// [`set_inline_roots`] が入れた名前なら、その貸し出し（検証器が持つ）。`inline:` で始まらない名前（SDS の秘密・
+/// Linkerd）は錠に触れない。`inline:` で始まっても [`set_inline_roots`] が入れていない名前は貸し出さない。
+fn inline_lease(name: &str) -> Option<Arc<InlineRootsLease>> {
+    if !name.starts_with(INLINE_ROOTS_PREFIX) {
+        return None;
+    }
+    let mut leases = INLINE_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    if !leases.contains_key(name) {
+        return None;
+    }
+    Some(lease_locked(&mut leases, name))
+}
+
+/// [`set_inline_roots`] が入れ、誰も持たなくなった信頼アンカーを消し、消した数を返す（xDS の LDS・CDS の適用の
+/// 後。制御のスレッド）。
+///
+/// 信頼の世代は進めない（ほかの名前の中身は変わらない）。今の設定・ハンドシェイクの途中の接続・プールの接続が
+/// 使う名前は、検証器が貸し出しを持つので消えない。
+pub fn prune_inline_roots() -> usize {
+    let mut leases = INLINE_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+    let unused: Vec<String> = leases
+        .iter()
+        .filter(|(_, w)| w.strong_count() == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if unused.is_empty() {
+        return 0;
+    }
+    for k in &unused {
+        leases.remove(k);
+    }
+    let mut removed = 0;
+    STORE.rcu(|cur| {
+        let mut r = cur.roots.clone();
+        let before = r.len();
+        for k in &unused {
+            r.remove(k);
+        }
+        removed = before - r.len();
+        Store {
+            certs: cur.certs.clone(),
+            roots: r,
+        }
+    });
+    removed
+}
+
 /// 証明書・信頼アンカーの一覧（管理 API の `config_dump` 用。鍵は出さない）。
 pub fn summary() -> Vec<(String, String, i64)> {
     let s = STORE.load();
@@ -192,7 +683,16 @@ pub fn summary() -> Vec<(String, String, i64)> {
         .map(|(k, c)| (k.clone(), c.uri.clone(), c.not_after))
         .collect();
     for (k, r) in &s.roots {
-        v.push((k.clone(), format!("trust anchors: {}", r.store.len()), 0));
+        let text = if r.crl_count == 0 {
+            format!("trust anchors: {}", r.store.len())
+        } else {
+            format!(
+                "trust anchors: {}, revocation lists: {}",
+                r.store.len(),
+                r.crl_count
+            )
+        };
+        v.push((k.clone(), text, 0));
     }
     v
 }
@@ -266,6 +766,8 @@ pub struct MeshClientVerifier {
     pub roots_name: String,
     pub san: Vec<StringMatcher>,
     pub mandatory: bool,
+    /// `inline:` の名前の貸し出し（[`prune_inline_roots`] に消させない）
+    pub lease: Option<Arc<InlineRootsLease>>,
 }
 
 impl ClientCertVerifier for MeshClientVerifier {
@@ -344,6 +846,56 @@ pub struct MeshServerVerifier {
     pub san: Vec<StringMatcher>,
     /// SAN の条件が無いとき、IP の名前でも証明書を検査する（要求の Host を名前にするクラスタの HTTP の接続。B-375）
     pub verify_ip_name: bool,
+    /// `inline:` の名前の貸し出し（[`prune_inline_roots`] に消させない）
+    pub lease: Option<Arc<InlineRootsLease>>,
+}
+
+impl MeshServerVerifier {
+    /// 失効リストのある信頼アンカーでの検証（F-377）。
+    ///
+    /// rustls（0.23.46）の `WebPkiServerVerifier::verify_server_cert` は、連鎖と失効を先に検査し
+    /// （`verify_server_cert_signed_by_trust_anchor_impl` に失効の検査を渡す）、名前（`verify_server_name`）を最後に
+    /// 検査する。rustls-webpki（0.103.16）が `CertNotValidForName` を返すのは名前の照合
+    /// （`verify_is_valid_for_subject_name`）だけで、rustls はそれを `NotValidForNameContext` に写す。だから
+    /// `NotValidForName`・`NotValidForNameContext` は「連鎖と失効は通り、名前だけが合わない」で、ほかの誤りは
+    /// そのまま返す。名前の扱いは失効リストの無い経路と同じ（SAN の条件、無ければ SNI の名前）。この順への
+    /// 依存は試験（`crl_server_verifier_checks_name_last`）が固定する。
+    fn verify_with_crls(
+        &self,
+        v: &rustls::client::WebPkiServerVerifier,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use rustls::CertificateError as CE;
+        let name_err = match v.verify_server_cert(end_entity, intermediates, server_name, &[], now)
+        {
+            Ok(_) => None,
+            Err(
+                e @ rustls::Error::InvalidCertificate(
+                    CE::NotValidForName | CE::NotValidForNameContext { .. },
+                ),
+            ) => Some(e),
+            Err(e) => return Err(e),
+        };
+        #[cfg(test)]
+        tests::SERVER_PATH.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        if self.san.is_empty() {
+            // 失効リストの無い経路と同じ（B-323・B-375）
+            let check = match server_name {
+                ServerName::DnsName(_) => true,
+                ServerName::IpAddress(_) => self.verify_ip_name,
+                _ => false,
+            };
+            if let Some(e) = name_err.filter(|_| check) {
+                return Err(e);
+            }
+        } else if !san_matches(&parse_sans(end_entity), &self.san) {
+            return Err(rustls::Error::InvalidCertificate(CE::NotValidForName));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
 }
 
 impl ServerCertVerifier for MeshServerVerifier {
@@ -361,6 +913,10 @@ impl ServerCertVerifier for MeshServerVerifier {
         let roots = roots(name).ok_or(rustls::Error::InvalidCertificate(
             rustls::CertificateError::UnknownIssuer,
         ))?;
+        // F-377: 失効リストのある信頼アンカーだけ別の経路。無ければ下は失効リストを扱う前と同じ
+        if let Some(v) = &roots.crl_server_verifier {
+            return self.verify_with_crls(v, end_entity, intermediates, server_name, now);
+        }
         let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
         rustls::client::verify_server_cert_signed_by_trust_anchor(
             &parsed,
@@ -369,6 +925,8 @@ impl ServerCertVerifier for MeshServerVerifier {
             now,
             PROVIDER.signature_verification_algorithms.all,
         )?;
+        #[cfg(test)]
+        tests::SERVER_PATH.with(|c| c.set((c.get().0 + 1, c.get().1)));
         if self.san.is_empty() {
             // B-323: SAN の条件が無く SNI（DNS 名）があるときは、その名前で証明書を検査する（信頼アンカーに
             // つながる証明書なら宛先を問わず通していた。Envoy の auto_san_validation 相当）。SNI の無い
@@ -441,6 +999,7 @@ pub fn server_config(
             roots_name: r.to_string(),
             san,
             mandatory: require_client_cert,
+            lease: inline_lease(r),
         })),
         // B-442: 必須のクライアント証明書を信頼アンカー無しで受けない（以前は証明書を求めずに受けていた）
         None if require_client_cert => {
@@ -449,6 +1008,8 @@ pub fn server_config(
         None => builder.with_no_client_auth(),
     };
     let mut cfg = builder.with_cert_resolver(Arc::new(NamedServerCert(cert_name.to_string())));
+    // B-705: 信頼の世代が変わったら前のセッションを再開させない（大きさ・方式は rustls の既定と同じ）
+    cfg.session_storage = Arc::new(TrustBoundServerSessions::new());
     cfg.alpn_protocols = alpn.to_vec();
     #[cfg(veil_ktls)]
     {
@@ -473,6 +1034,7 @@ pub fn client_config(
             roots_name: roots_name.map(|s| s.to_string()),
             san,
             verify_ip_name,
+            lease: roots_name.and_then(inline_lease),
         }));
     let mut cfg = match cert_name {
         Some(c) => builder.with_client_cert_resolver(Arc::new(NamedClientCert(c.to_string()))),
@@ -486,9 +1048,340 @@ pub fn client_config(
     Ok(Arc::new(cfg))
 }
 
+/// 試験の PKI（rcgen で作る。ファイルを読まない。F-377・B-705）: 信頼アンカー・中間・葉の証明書と失効リスト、
+/// メモリの中の rustls のハンドシェイク。
+#[cfg(test)]
+pub(crate) mod test_pki {
+    use super::PROVIDER;
+    use rcgen::{
+        date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+        CrlDistributionPoint, CrlIssuingDistributionPoint, DistinguishedName, DnType,
+        ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose,
+        RevocationReason, RevokedCertParams, SanType, SerialNumber,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+
+    /// 証明書を発行できる CA（信頼アンカーか中間）。
+    pub struct Ca {
+        pub params: CertificateParams,
+        pub key: KeyPair,
+        pub der: CertificateDer<'static>,
+        pub pem: String,
+    }
+
+    fn ca_params(cn: &str) -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        params
+    }
+
+    /// 自己署名の信頼アンカー。
+    pub fn root(cn: &str) -> Ca {
+        let params = ca_params(cn);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Ca {
+            der: cert.der().clone(),
+            pem: cert.pem(),
+            params,
+            key,
+        }
+    }
+
+    /// `issuer` が発行した中間 CA。
+    pub fn intermediate(cn: &str, issuer: &Ca) -> Ca {
+        let params = ca_params(cn);
+        let key = KeyPair::generate().unwrap();
+        let cert = params
+            .signed_by(&key, &Issuer::from_params(&issuer.params, &issuer.key))
+            .unwrap();
+        Ca {
+            der: cert.der().clone(),
+            pem: cert.pem(),
+            params,
+            key,
+        }
+    }
+
+    /// 葉の証明書（サーバとクライアントの両方の用途。SAN は DNS 名と URI）。
+    pub struct Leaf {
+        pub der: CertificateDer<'static>,
+        pub key_pkcs8: Vec<u8>,
+    }
+
+    impl Leaf {
+        pub fn key(&self) -> PrivateKeyDer<'static> {
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8.clone()))
+        }
+    }
+
+    pub fn leaf(issuer: &Ca, serial: u64, dns: &str, uri: &str) -> Leaf {
+        leaf_dp(issuer, serial, dns, uri, None)
+    }
+
+    /// CRL 配布点の拡張（URI 1 つ）を持つ葉（`dp` が `None` なら持たない。[`leaf`] と同じ）。
+    pub fn leaf_dp(issuer: &Ca, serial: u64, dns: &str, uri: &str, dp: Option<&str>) -> Leaf {
+        let mut params = CertificateParams::new(vec![dns.to_string()]).unwrap();
+        if let Some(u) = dp {
+            params.crl_distribution_points = vec![CrlDistributionPoint {
+                uris: vec![u.to_string()],
+            }];
+        }
+        params.subject_alt_names.push(SanType::URI(
+            rcgen::string::Ia5String::try_from(uri).unwrap(),
+        ));
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns);
+        params.distinguished_name = dn;
+        params.serial_number = Some(SerialNumber::from(serial));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params
+            .signed_by(&key, &Issuer::from_params(&issuer.params, &issuer.key))
+            .unwrap();
+        Leaf {
+            der: cert.der().clone(),
+            key_pkcs8: key.serialize_der(),
+        }
+    }
+
+    /// `issuer` の失効リスト（PEM）。`expired` なら次の更新の時刻が過去（2021 年）。
+    pub fn crl_pem(issuer: &Ca, revoked: &[u64], expired: bool) -> String {
+        let next = if expired { (2021, 1, 1) } else { (4000, 1, 1) };
+        crl_pem_at(issuer, revoked, (2020, 1, 1), next)
+    }
+
+    /// `issuer` の失効リスト（PEM。thisUpdate・nextUpdate を年・月・日で指定する）。
+    pub fn crl_pem_at(
+        issuer: &Ca,
+        revoked: &[u64],
+        this_update: (i32, u8, u8),
+        next_update: (i32, u8, u8),
+    ) -> String {
+        crl_pem_idp(issuer, revoked, this_update, next_update, None)
+    }
+
+    /// 配布点（issuingDistributionPoint の distributionPoint。URI 1 つ）で分けた `issuer` の失効リスト（PEM。`idp` が
+    /// `None` なら分けていない。[`crl_pem_at`] と同じ）。
+    pub fn crl_pem_idp(
+        issuer: &Ca,
+        revoked: &[u64],
+        this_update: (i32, u8, u8),
+        next_update: (i32, u8, u8),
+        idp: Option<&str>,
+    ) -> String {
+        let revoked_certs = revoked
+            .iter()
+            .map(|s| RevokedCertParams {
+                serial_number: SerialNumber::from(*s),
+                revocation_time: date_time_ymd(2020, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect();
+        let ymd = |(y, m, d): (i32, u8, u8)| date_time_ymd(y, m, d);
+        CertificateRevocationListParams {
+            this_update: ymd(this_update),
+            next_update: ymd(next_update),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: idp.map(|u| CrlIssuingDistributionPoint {
+                distribution_point: CrlDistributionPoint {
+                    uris: vec![u.to_string()],
+                },
+                scope: None,
+            }),
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&Issuer::from_params(&issuer.params, &issuer.key))
+        .unwrap()
+        .pem()
+        .unwrap()
+    }
+
+    /// 普通の rustls のクライアント（`ca` を信頼し、`client` があればクライアント証明書を出す）。
+    pub fn stock_client(
+        ca: &Ca,
+        client: Option<&Leaf>,
+        extra: &[CertificateDer<'static>],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der.clone()).unwrap();
+        let b = rustls::ClientConfig::builder_with_provider(PROVIDER.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        Arc::new(match client {
+            Some(leaf) => {
+                let mut chain = vec![leaf.der.clone()];
+                chain.extend(extra.iter().cloned());
+                b.with_client_auth_cert(chain, leaf.key()).unwrap()
+            }
+            None => b.with_no_client_auth(),
+        })
+    }
+
+    /// 普通の rustls のサーバ（クライアント証明書を求めない。セッションの表は rustls の既定）。
+    pub fn stock_server(
+        leaf: &Leaf,
+        extra: &[CertificateDer<'static>],
+    ) -> Arc<rustls::ServerConfig> {
+        let mut chain = vec![leaf.der.clone()];
+        chain.extend(extra.iter().cloned());
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(PROVIDER.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, leaf.key())
+                .unwrap(),
+        )
+    }
+
+    /// メモリの中の接続（クライアントとサーバ）。
+    #[derive(Debug)]
+    pub struct Pair {
+        pub c: rustls::ClientConnection,
+        pub s: rustls::ServerConnection,
+    }
+
+    /// ハンドシェイクの誤り（どちら側が断ったか）。
+    #[derive(Debug)]
+    pub enum Side {
+        Client(rustls::Error),
+        Server(rustls::Error),
+    }
+
+    impl Side {
+        pub fn error(&self) -> &rustls::Error {
+            match self {
+                Side::Client(e) | Side::Server(e) => e,
+            }
+        }
+    }
+
+    impl Pair {
+        pub fn new(
+            client: Arc<rustls::ClientConfig>,
+            server: Arc<rustls::ServerConfig>,
+            name: &str,
+        ) -> Self {
+            Pair {
+                c: rustls::ClientConnection::new(
+                    client,
+                    ServerName::try_from(name.to_string()).unwrap(),
+                )
+                .unwrap(),
+                s: rustls::ServerConnection::new(server).unwrap(),
+            }
+        }
+
+        fn c2s(&mut self) -> Result<bool, Side> {
+            let mut buf = Vec::new();
+            while self.c.wants_write() {
+                self.c.write_tls(&mut buf).unwrap();
+            }
+            if buf.is_empty() {
+                return Ok(false);
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                self.s.read_tls(&mut rd).unwrap();
+                self.s.process_new_packets().map_err(Side::Server)?;
+            }
+            Ok(true)
+        }
+
+        fn s2c(&mut self) -> Result<bool, Side> {
+            let mut buf = Vec::new();
+            while self.s.wants_write() {
+                self.s.write_tls(&mut buf).unwrap();
+            }
+            if buf.is_empty() {
+                return Ok(false);
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                self.c.read_tls(&mut rd).unwrap();
+                self.c.process_new_packets().map_err(Side::Client)?;
+            }
+            Ok(true)
+        }
+
+        /// ハンドシェイクを終えるまでバイトを渡す。`hold_tail` なら、サーバがハンドシェイクの後に出すもの
+        /// （TLS 1.3 の NewSessionTicket）をクライアントへまだ渡さない（[`Pair::flush`] で渡す）。
+        pub fn handshake(&mut self, hold_tail: bool) -> Result<(), Side> {
+            loop {
+                let a = self.c2s()?;
+                if hold_tail && !self.c.is_handshaking() && !self.s.is_handshaking() {
+                    return Ok(());
+                }
+                let b = self.s2c()?;
+                if !a && !b {
+                    assert!(
+                        !self.c.is_handshaking() && !self.s.is_handshaking(),
+                        "handshake stalled"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        /// 残っているバイトを両方向へ渡す。
+        pub fn flush(&mut self) -> Result<(), Side> {
+            loop {
+                let a = self.c2s()?;
+                let b = self.s2c()?;
+                if !a && !b {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// 確立した接続で両方向にデータを送り、届くことを確かめる。
+        pub fn exchange(&mut self) {
+            self.c.writer().write_all(b"ping").unwrap();
+            self.flush().unwrap();
+            let mut got = [0u8; 4];
+            self.s.reader().read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ping");
+            self.s.writer().write_all(b"pong").unwrap();
+            self.flush().unwrap();
+            self.c.reader().read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"pong");
+        }
+
+        pub fn resumed(&self) -> bool {
+            self.c.handshake_kind() == Some(rustls::HandshakeKind::Resumed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// サーバ証明書の検証がどちらの経路を通ったか（失効リストなし, 失効リストあり）。試験だけ
+        pub(super) static SERVER_PATH: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+        /// `TrustBoundServerSessions` の競合の試験: 世代を進める位置（0 = 進めない）と、表もほかのワーカーのように
+        /// 替えるか。試験だけ
+        pub(super) static RACE: std::cell::Cell<(u8, bool)> = const { std::cell::Cell::new((0, false)) };
+    }
 
     fn gen_cert(uri: &str) -> (Vec<u8>, String, String) {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
@@ -537,6 +1430,7 @@ mod tests {
             roots_name: Some("test-root-b323".into()),
             san: Vec::new(),
             verify_ip_name: false,
+            lease: None,
         };
         let ok = ServerName::try_from("a.example").unwrap();
         let bad = ServerName::try_from("b.example").unwrap();
@@ -551,6 +1445,7 @@ mod tests {
                 "spiffe://cluster.local/ns/demo/sa/srv",
             )],
             verify_ip_name: false,
+            lease: None,
         };
         assert!(v.verify_server_cert(&der, &[], &bad, &[], now).is_ok());
         // B-375: 要求の Host を名前にするクラスタは IP の名前も検査する（証明書に無い IP は通さない）
@@ -558,8 +1453,995 @@ mod tests {
             roots_name: Some("test-root-b323".into()),
             san: Vec::new(),
             verify_ip_name: true,
+            lease: None,
         };
         assert!(v.verify_server_cert(&der, &[], &ok, &[], now).is_ok());
         assert!(v.verify_server_cert(&der, &[], &ip, &[], now).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // F-377: 失効リスト
+    // -----------------------------------------------------------------------
+
+    use super::test_pki::*;
+    use rustls::CertificateError as CE;
+
+    const URI_C: &str = "spiffe://cluster.local/ns/demo/sa/client";
+    const URI_S: &str = "spiffe://cluster.local/ns/demo/sa/server";
+    /// Istio の mTLS の SNI（証明書の名前には無い。SAN の条件で検証する）
+    const ISTIO_SNI: &str = "outbound_.80_._.server.demo.svc.cluster.local";
+
+    fn lists(pems: &[&str], only_leaf: bool) -> RevocationLists {
+        RevocationLists::from_pem(pems.concat().as_bytes(), only_leaf)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// veil の受け側（クライアント証明書を必須にする）。自分の証明書は `ca` の発行で、名前は `srv.test`
+    fn veil_server(ca: &Ca, cert_name: &str, roots_name: &str) -> Arc<rustls::ServerConfig> {
+        let srv = leaf(ca, 0x0fff_0001, "srv.test", URI_S);
+        set_cert_der(cert_name, vec![srv.der.clone()], srv.key()).unwrap();
+        server_config(cert_name, Some(roots_name), Vec::new(), true, &[]).unwrap()
+    }
+
+    /// veil の送り側（クライアント証明書を出さない）
+    fn veil_client(roots_name: &str, san: Vec<StringMatcher>) -> Arc<rustls::ClientConfig> {
+        client_config(None, Some(roots_name), san, &[], false).unwrap()
+    }
+
+    fn is_revoked(e: &Side) -> bool {
+        matches!(e.error(), rustls::Error::InvalidCertificate(CE::Revoked))
+    }
+
+    fn is_unknown_status(e: &Side) -> bool {
+        matches!(
+            e.error(),
+            rustls::Error::InvalidCertificate(CE::UnknownRevocationStatus)
+        )
+    }
+
+    fn is_expired_list(e: &Side) -> bool {
+        matches!(
+            e.error(),
+            rustls::Error::InvalidCertificate(
+                CE::ExpiredRevocationList | CE::ExpiredRevocationListContext { .. }
+            )
+        )
+    }
+
+    fn is_crl_signature(e: &Side) -> bool {
+        matches!(
+            e.error(),
+            rustls::Error::InvalidCertRevocationList(rustls::CertRevocationListError::BadSignature)
+        )
+    }
+
+    /// 信頼アンカー `anchors`（PEM）と失効リスト `pems` を名前 `n` に入れ、`peer` を受け側（クライアント証明書）と
+    /// 送り側（サーバ証明書）で検証した結果。veil の受け側の証明書と、普通のクライアントの信頼アンカーは `own`
+    fn check_peer(
+        own: &Ca,
+        anchors: &str,
+        n: &str,
+        pems: &[&str],
+        peer: &Leaf,
+    ) -> [Result<(), Side>; 2] {
+        set_roots(n, anchors.as_bytes(), Some(&lists(pems, false))).unwrap();
+        let inbound = Pair::new(
+            stock_client(own, Some(peer), &[]),
+            veil_server(own, &format!("{n}-cert"), n),
+            "srv.test",
+        )
+        .handshake(false);
+        let outbound = Pair::new(
+            veil_client(n, vec![StringMatcher::exact(URI_S)]),
+            stock_server(peer, &[]),
+            ISTIO_SNI,
+        )
+        .handshake(false);
+        [inbound, outbound]
+    }
+
+    /// 配布点の URI（試験の CA の失効リストの issuingDistributionPoint と、葉の CRL 配布点）
+    const DP: &str = "http://crl.test/p1";
+
+    fn is_name(e: &Side) -> bool {
+        matches!(
+            e.error(),
+            rustls::Error::InvalidCertificate(
+                CE::NotValidForName | CE::NotValidForNameContext { .. }
+            )
+        )
+    }
+
+    /// 内容の読み方: 空・空白だけは失効リストなし、中身のある誤りは断る（誤りの文にバイトを載せない）
+    #[test]
+    fn crl_pem_empty_whitespace_and_malformed() {
+        assert!(RevocationLists::from_pem(b"", false).unwrap().is_none());
+        assert!(RevocationLists::from_pem(b" \n\t\r\n", true)
+            .unwrap()
+            .is_none());
+        let e = RevocationLists::from_pem(b"not a revocation list s3cr3t", false).unwrap_err();
+        assert!(e.contains("no PEM"), "{e}");
+        assert!(!e.contains("s3cr3t"), "{e}");
+        let e = RevocationLists::from_pem(b"-----BEGIN X509 CRL s3cr3t\n", false).unwrap_err();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        // 証明書の PEM だけ（失効リストが無い）も断る
+        let ca = root("crl-pem-ca");
+        assert!(RevocationLists::from_pem(ca.pem.as_bytes(), false).is_err());
+        // 2 つの失効リスト（と前後の空白・証明書）は 2 つとして読む
+        let two = format!(
+            "\n{}{}{}\n",
+            crl_pem(&ca, &[1], false),
+            ca.pem,
+            crl_pem(&ca, &[2], false)
+        );
+        let l = RevocationLists::from_pem(two.as_bytes(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.crls.len(), 2);
+        assert!(l.only_leaf);
+        // 解析できない DER の失効リストは、信頼アンカーと一緒に作るところで断る
+        let bad = RevocationLists {
+            crls: vec![CertificateRevocationListDer::from(vec![
+                0x30, 0x03, 0x02, 0x01, 0x01,
+            ])],
+            only_leaf: false,
+        };
+        let e = build_roots(ca.pem.as_bytes(), Some(&bad)).unwrap_err();
+        assert!(e.starts_with("certificate revocation list"), "{e}");
+    }
+
+    /// 失効リストの無い信頼アンカーは、失効リストを扱う前と同じ検証器を作り、送り側は前と同じ関数
+    /// （`verify_server_cert_signed_by_trust_anchor`）を通る（B-704 の空の失効リストもこれ）
+    #[test]
+    fn no_list_roots_keep_the_previous_verifiers_and_path() {
+        let ca = root("crl-nolist-ca");
+        set_roots("crl-nolist", ca.pem.as_bytes(), None).unwrap();
+        let r = roots("crl-nolist").unwrap();
+        assert!(r.crl_server_verifier.is_none());
+        assert_eq!(r.crl_count, 0);
+        assert!(r.crl_id.is_none());
+        // 以前の set_roots_pem の組み立てと同じ検証器（Debug の全部の項目が同じ）
+        let before = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            r.store.clone(),
+            PROVIDER.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        assert_eq!(format!("{:?}", r.client_verifier), format!("{:?}", before));
+        assert!(format!("{:?}", r.client_verifier).contains("crls: []"));
+        // 空の失効リストは失効リストなし
+        assert!(RevocationLists::from_pem(b"\n", false).unwrap().is_none());
+
+        let srv = leaf(&ca, 0x0100_0001, "srv.test", URI_S);
+        let name = ServerName::try_from("srv.test").unwrap();
+        let v = MeshServerVerifier {
+            roots_name: Some("crl-nolist".into()),
+            san: Vec::new(),
+            verify_ip_name: false,
+            lease: None,
+        };
+        SERVER_PATH.with(|c| c.set((0, 0)));
+        v.verify_server_cert(&srv.der, &[], &name, &[], UnixTime::now())
+            .unwrap();
+        assert_eq!(SERVER_PATH.with(|c| c.get()), (1, 0));
+        // 失効リストのある信頼アンカーは別の経路
+        set_roots(
+            "crl-list",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[7], false)], false)),
+        )
+        .unwrap();
+        let v = MeshServerVerifier {
+            roots_name: Some("crl-list".into()),
+            san: Vec::new(),
+            verify_ip_name: false,
+            lease: None,
+        };
+        v.verify_server_cert(&srv.der, &[], &name, &[], UnixTime::now())
+            .unwrap();
+        assert_eq!(SERVER_PATH.with(|c| c.get()), (1, 1));
+    }
+
+    /// rustls の `WebPkiServerVerifier` は連鎖と失効を先に、名前を最後に検査し、名前の不一致だけを
+    /// `NotValidForName(Context)` で返す。`MeshServerVerifier::verify_with_crls` はこの順に頼る（rustls を
+    /// 上げたらこの試験が通ることを確かめる）
+    #[test]
+    fn crl_server_verifier_checks_name_last() {
+        let ca = root("crl-order-ca");
+        let other = root("crl-order-other");
+        let good = leaf(&ca, 0x0200_0001, "srv.test", URI_S);
+        let bad = leaf(&ca, 0x0200_0002, "srv.test", URI_S);
+        let stranger = leaf(&other, 0x0200_0003, "srv.test", URI_S);
+        let r = build_roots(
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[0x0200_0002], false)], false)),
+        )
+        .unwrap();
+        let v = r.crl_server_verifier.unwrap();
+        let right = ServerName::try_from("srv.test").unwrap();
+        let wrong = ServerName::try_from("wrong.test").unwrap();
+        let now = UnixTime::now();
+        assert!(v
+            .verify_server_cert(&good.der, &[], &right, &[], now)
+            .is_ok());
+        // 失効と名前の不一致が両方あれば失効（名前は最後）
+        assert!(matches!(
+            v.verify_server_cert(&bad.der, &[], &wrong, &[], now),
+            Err(rustls::Error::InvalidCertificate(CE::Revoked))
+        ));
+        // 知らない発行者と名前の不一致なら発行者
+        assert!(matches!(
+            v.verify_server_cert(&stranger.der, &[], &wrong, &[], now),
+            Err(rustls::Error::InvalidCertificate(CE::UnknownIssuer))
+        ));
+        // 連鎖と失効が通り名前だけが合わないときだけ名前の誤り
+        assert!(matches!(
+            v.verify_server_cert(&good.der, &[], &wrong, &[], now),
+            Err(rustls::Error::InvalidCertificate(
+                CE::NotValidForName | CE::NotValidForNameContext { .. }
+            ))
+        ));
+    }
+
+    /// 同じ発行者（同じ鍵）の配布点で分けていない失効リストが 2 つ（ファイルの順はどちらでも）: thisUpdate の新しい方を
+    /// 使う（この組では BoringSSL と同じ。webpki は並びの最初の一致を使うので、`from_pem` が新しい順に並べる。分けた
+    /// 失効リスト・同じ名前の別の鍵の組は Envoy と違う〈`crl_envoy_difference_` の試験〉）。新しい方だけが相手を
+    /// 失効させるなら受け側・送り側とも断る。古い方が期限切れで新しい方が有効なら通る。発行者の違う失効リスト（信頼アンカーと
+    /// 中間）は、並びに関わらずそれぞれの発行者の証明書に効く
+    #[test]
+    fn crl_lists_of_one_issuer_use_the_newest() {
+        let ca = root("crl-multi-ca");
+        let cl = leaf(&ca, 0x3000_0001, "c.test", URI_C);
+        let srv = leaf(&ca, 0x3000_0002, "srv.test", URI_S);
+        let far = (4000, 1, 1);
+        let older = crl_pem_at(&ca, &[], (2020, 1, 1), far);
+        let newer = crl_pem_at(&ca, &[0x3000_0001, 0x3000_0002], (2021, 1, 1), far);
+        let expired_older = crl_pem_at(&ca, &[], (2019, 1, 1), (2020, 1, 1));
+        let fresh_newer = crl_pem_at(&ca, &[], (2021, 1, 1), far);
+        // 並べ替え: 新しい方が先・ファイルの順に関わらず同じ中身の印
+        let a = lists(&[older.as_str(), newer.as_str()], false);
+        let b = lists(&[newer.as_str(), older.as_str()], false);
+        assert_eq!(a.id(), b.id());
+        assert_eq!(
+            a.crls[0].as_ref(),
+            lists(&[newer.as_str()], false).crls[0].as_ref()
+        );
+        let mut seq = 0;
+        let mut run = |pems: [&str; 2]| {
+            seq += 1;
+            let n = format!("crl-multi-{seq}");
+            set_roots(&n, ca.pem.as_bytes(), Some(&lists(&pems, false))).unwrap();
+            let scfg = veil_server(&ca, &format!("{n}-cert"), &n);
+            let inbound =
+                Pair::new(stock_client(&ca, Some(&cl), &[]), scfg, "srv.test").handshake(false);
+            let outbound = Pair::new(
+                veil_client(&n, vec![StringMatcher::exact(URI_S)]),
+                stock_server(&srv, &[]),
+                ISTIO_SNI,
+            )
+            .handshake(false);
+            (inbound, outbound)
+        };
+        for pems in [[&*older, &*newer], [&*newer, &*older]] {
+            let (i, o) = run(pems);
+            assert!(i.as_ref().is_err_and(is_revoked), "inbound: {i:?}");
+            assert!(o.as_ref().is_err_and(is_revoked), "outbound: {o:?}");
+        }
+        for pems in [
+            [&*expired_older, &*fresh_newer],
+            [&*fresh_newer, &*expired_older],
+        ] {
+            let (i, o) = run(pems);
+            assert!(i.is_ok(), "inbound: {i:?}");
+            assert!(o.is_ok(), "outbound: {o:?}");
+        }
+        // 発行者の違う失効リスト: 信頼アンカーの新しい失効リスト（中間を失効させない）と、中間の古い失効リスト
+        // （葉を失効させる）
+        let int = intermediate("crl-multi-int", &ca);
+        let bad = leaf(&int, 0x3100_0001, "c.test", URI_C);
+        let good = leaf(&int, 0x3100_0002, "c.test", URI_C);
+        let from_root = crl_pem_at(&ca, &[], (2022, 1, 1), far);
+        let from_int = crl_pem_at(&int, &[0x3100_0001], (2020, 1, 1), far);
+        let chain = [int.der.clone()];
+        for (k, pems) in [[&*from_root, &*from_int], [&*from_int, &*from_root]]
+            .into_iter()
+            .enumerate()
+        {
+            let n = format!("crl-multi-issuers-{k}");
+            set_roots(&n, ca.pem.as_bytes(), Some(&lists(&pems, false))).unwrap();
+            let scfg = veil_server(&ca, &format!("{n}-cert"), &n);
+            Pair::new(
+                stock_client(&ca, Some(&good), &chain),
+                scfg.clone(),
+                "srv.test",
+            )
+            .handshake(false)
+            .unwrap();
+            let e = Pair::new(stock_client(&ca, Some(&bad), &chain), scfg, "srv.test")
+                .handshake(false)
+                .unwrap_err();
+            assert!(is_revoked(&e), "{e:?}");
+        }
+    }
+
+    /// 発行者の全部の証明書の失効リスト（分けていない。古い・相手を失効させる）と、配布点で分けた失効リスト（新しい・
+    /// 相手を載せない）: CRL 配布点の無い証明書は、ファイルの順に関わらず分けていない方で検査する（受け側・送り側とも
+    /// 失効で断り、失効していない証明書は通す）。新しい順だけで並べると、分けた方が webpki の最初の一致になって
+    /// 失効した相手を通す（2 回目の見直しの木）。Envoy もこの組では分けていない方を使って断る
+    #[test]
+    fn crl_complete_list_is_used_before_a_newer_partitioned_list() {
+        let ca = root("crl-scope-a");
+        let s = leaf(&ca, 0x3200_0001, "srv.test", URI_S);
+        let sibling = leaf(&ca, 0x3200_0002, "srv.test", URI_S);
+        let far = (4000, 1, 1);
+        let complete = crl_pem_idp(&ca, &[0x3200_0001], (2020, 1, 1), far, None);
+        let partitioned = crl_pem_idp(&ca, &[], (2021, 1, 1), far, Some(DP));
+        for (k, pems) in [[&*complete, &*partitioned], [&*partitioned, &*complete]]
+            .into_iter()
+            .enumerate()
+        {
+            let n = format!("crl-scope-a-{k}");
+            for r in check_peer(&ca, &ca.pem, &n, &pems, &s) {
+                assert!(r.as_ref().is_err_and(is_revoked), "order {k}: {r:?}");
+            }
+            for r in check_peer(&ca, &ca.pem, &n, &pems, &sibling) {
+                assert!(r.is_ok(), "order {k}: {r:?}");
+            }
+            assert_eq!(
+                lists(&pems, false).issuers_with_unused_partitions(),
+                vec![("CN=crl-scope-a".to_string(), 1, 1)]
+            );
+        }
+    }
+
+    /// 配布点で分けた失効リストだけを持つ発行者（失効リストが issuingDistributionPoint を持つ CA の形）: CRL 配布点が
+    /// その配布点を指す証明書は、その失効リストで検査する（失効は断り、ほかは通す）。警告の対象ではない
+    #[test]
+    fn crl_partitioned_only_issuer_checks_certificates_of_its_distribution_point() {
+        let ca = root("crl-scope-b");
+        let s = leaf_dp(&ca, 0x3300_0001, "srv.test", URI_S, Some(DP));
+        let sibling = leaf_dp(&ca, 0x3300_0002, "srv.test", URI_S, Some(DP));
+        let partitioned = crl_pem_idp(&ca, &[0x3300_0001], (2021, 1, 1), (4000, 1, 1), Some(DP));
+        for r in check_peer(&ca, &ca.pem, "crl-scope-b", &[&partitioned], &s) {
+            assert!(r.as_ref().is_err_and(is_revoked), "{r:?}");
+        }
+        for r in check_peer(&ca, &ca.pem, "crl-scope-b", &[&partitioned], &sibling) {
+            assert!(r.is_ok(), "{r:?}");
+        }
+        assert!(lists(&[&partitioned], false)
+            .issuers_with_unused_partitions()
+            .is_empty());
+    }
+
+    /// Envoy との違い（固定）: 発行者が配布点で分けた失効リストだけを持つと、CRL 配布点の無い証明書もその失効リストで
+    /// 検査する（webpki は分けた失効リストを CRL 配布点の無い証明書にも効くとみなす）。Envoy（BoringSSL）は範囲の外
+    /// として失効リストが無いことになり、この証明書を断る。veil は失効した証明書を断り、ほかは通す
+    #[test]
+    fn crl_envoy_difference_leaf_without_crldp_uses_a_partitioned_only_list() {
+        let ca = root("crl-scope-c1");
+        let s = leaf(&ca, 0x3400_0001, "srv.test", URI_S);
+        let sibling = leaf(&ca, 0x3400_0002, "srv.test", URI_S);
+        let partitioned = crl_pem_idp(&ca, &[0x3400_0001], (2021, 1, 1), (4000, 1, 1), Some(DP));
+        for r in check_peer(&ca, &ca.pem, "crl-scope-c1", &[&partitioned], &s) {
+            assert!(r.as_ref().is_err_and(is_revoked), "{r:?}");
+        }
+        for r in check_peer(&ca, &ca.pem, "crl-scope-c1", &[&partitioned], &sibling) {
+            assert!(r.is_ok(), "{r:?}");
+        }
+    }
+
+    /// Envoy との違い（固定）: CRL 配布点の合う証明書でも、発行者が分けていない失効リスト（古い）を持てば、そちらで
+    /// 検査する（新しい分けた失効リストが相手を失効させても使わない）。Envoy は新しい方を使って断る。veil は通す
+    #[test]
+    fn crl_envoy_difference_leaf_with_crldp_uses_the_complete_list() {
+        let ca = root("crl-scope-c2");
+        let s = leaf_dp(&ca, 0x3500_0001, "srv.test", URI_S, Some(DP));
+        let far = (4000, 1, 1);
+        let complete = crl_pem_idp(&ca, &[], (2020, 1, 1), far, None);
+        let partitioned = crl_pem_idp(&ca, &[0x3500_0001], (2021, 1, 1), far, Some(DP));
+        for (k, pems) in [[&*complete, &*partitioned], [&*partitioned, &*complete]]
+            .into_iter()
+            .enumerate()
+        {
+            for r in check_peer(&ca, &ca.pem, &format!("crl-scope-c2-{k}"), &pems, &s) {
+                assert!(r.is_ok(), "order {k}: {r:?}");
+            }
+        }
+    }
+
+    /// Envoy との違い（固定）: 名前が同じで鍵の違う 2 つの CA（名前を保った鍵の入れ替え）と、それぞれの失効リスト。
+    /// webpki は発行者の名前で最初の失効リストを選び（authority key id を見ない）、その署名を証明書の発行者の鍵で
+    /// 確かめるので、新しい方の失効リストを出した CA でない方の証明書は、失効リストの署名の誤りで断られる（通しては
+    /// いない）。失効リストを出し直すと断られる側が替わる。Envoy は authority key id で候補を外すので両方通す
+    /// （webpki は同じ誤りの順位なら最初の誤りを残すので、断られる側の CA を信頼アンカーの先に置いて、失効リストの
+    /// 署名の誤りが見えるようにする）
+    #[test]
+    fn crl_envoy_difference_same_name_issuers_refuse_by_the_crl_signature() {
+        let a = root("crl-same-dn");
+        let b = root("crl-same-dn");
+        let far = (4000, 1, 1);
+        let peer_a = leaf(&a, 0x3600_0001, "srv.test", URI_S);
+        let peer_b = leaf(&b, 0x3600_0002, "srv.test", URI_S);
+        let la_old = crl_pem_at(&a, &[], (2020, 1, 1), far);
+        let lb = crl_pem_at(&b, &[], (2021, 1, 1), far);
+        let la_new = crl_pem_at(&a, &[], (2022, 1, 1), far);
+        let ab = format!("{}{}", a.pem, b.pem);
+        let ba = format!("{}{}", b.pem, a.pem);
+        // b の失効リストが新しい: a の証明書は失効リストの署名の誤りで断られ、b の証明書は通る
+        for r in check_peer(&a, &ab, "crl-same-dn-1", &[&la_old, &lb], &peer_a) {
+            assert!(r.as_ref().is_err_and(is_crl_signature), "{r:?}");
+        }
+        for r in check_peer(&a, &ab, "crl-same-dn-1", &[&la_old, &lb], &peer_b) {
+            assert!(r.is_ok(), "{r:?}");
+        }
+        // a が失効リストを出し直す（新しい）: 断られる側が b に替わる
+        for r in check_peer(&a, &ba, "crl-same-dn-2", &[&la_new, &lb], &peer_b) {
+            assert!(r.as_ref().is_err_and(is_crl_signature), "{r:?}");
+        }
+        for r in check_peer(&a, &ba, "crl-same-dn-2", &[&la_new, &lb], &peer_a) {
+            assert!(r.is_ok(), "{r:?}");
+        }
+    }
+
+    /// 受け側: 失効したクライアント証明書を断り、失効していないものは通す
+    #[test]
+    fn inbound_crl_rejects_revoked_client_cert() {
+        let ca = root("crl-in1-ca");
+        let good = leaf(&ca, 0x1000_0001, "c.test", URI_C);
+        let bad = leaf(&ca, 0x1000_0002, "c.test", URI_C);
+        set_roots(
+            "crl-in1",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[0x1000_0002], false)], false)),
+        )
+        .unwrap();
+        let scfg = veil_server(&ca, "crl-in1-cert", "crl-in1");
+        let mut p = Pair::new(
+            stock_client(&ca, Some(&good), &[]),
+            scfg.clone(),
+            "srv.test",
+        );
+        p.handshake(false).unwrap();
+        p.exchange();
+        let mut p = Pair::new(stock_client(&ca, Some(&bad), &[]), scfg, "srv.test");
+        let e = p.handshake(false).unwrap_err();
+        assert!(matches!(e, Side::Server(_)) && is_revoked(&e), "{e:?}");
+    }
+
+    /// 受け側: 信頼アンカー → 中間 → 葉。既定は連鎖の全部を検査し、発行者の失効リストが無い証明書（中間）が
+    /// あれば断る。`only_verify_leaf_cert_crl` は葉だけを検査する（葉の発行者〈中間〉の失効リストは要る）
+    #[test]
+    fn inbound_crl_chain_policy() {
+        let ca = root("crl-in2-ca");
+        let int = intermediate("crl-in2-int", &ca);
+        let good = leaf(&int, 0x1100_0001, "c.test", URI_C);
+        let bad = leaf(&int, 0x1100_0002, "c.test", URI_C);
+        let from_int = crl_pem(&int, &[0x1100_0002], false);
+        let from_root = crl_pem(&ca, &[], false);
+        let chain = [int.der.clone()];
+        let run = |roots_name: &str, l: RevocationLists, who: &Leaf| {
+            set_roots(roots_name, ca.pem.as_bytes(), Some(&l)).unwrap();
+            let scfg = veil_server(&ca, &format!("{roots_name}-cert"), roots_name);
+            let mut p = Pair::new(stock_client(&ca, Some(who), &chain), scfg, "srv.test");
+            p.handshake(false)
+        };
+        // 中間の失効リストだけ（中間そのものの失効リストが無い）: 既定は断る
+        let e = run("crl-in2-a", lists(&[&from_int], false), &good).unwrap_err();
+        assert!(is_unknown_status(&e), "{e:?}");
+        // 葉だけを検査する: 失効していない葉は通り、失効した葉は断る
+        run("crl-in2-b", lists(&[&from_int], true), &good).unwrap();
+        let e = run("crl-in2-c", lists(&[&from_int], true), &bad).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+        // 信頼アンカーの失効リストだけ（葉の発行者の失効リストが無い）: どちらの方針でも断る
+        let e = run("crl-in2-d", lists(&[&from_root], false), &good).unwrap_err();
+        assert!(is_unknown_status(&e), "{e:?}");
+        let e = run("crl-in2-e", lists(&[&from_root], true), &good).unwrap_err();
+        assert!(is_unknown_status(&e), "{e:?}");
+        // 両方あれば連鎖の全部を検査して通る・失効した葉は断る
+        run("crl-in2-f", lists(&[&from_root, &from_int], false), &good).unwrap();
+        let e = run("crl-in2-g", lists(&[&from_root, &from_int], false), &bad).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+    }
+
+    /// 受け側: 次の更新の時刻を過ぎた失効リストは断る（BoringSSL と同じ）
+    #[test]
+    fn inbound_crl_expired_list_fails() {
+        let ca = root("crl-in3-ca");
+        let good = leaf(&ca, 0x1200_0001, "c.test", URI_C);
+        set_roots(
+            "crl-in3",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[], true)], false)),
+        )
+        .unwrap();
+        let scfg = veil_server(&ca, "crl-in3-cert", "crl-in3");
+        let mut p = Pair::new(stock_client(&ca, Some(&good), &[]), scfg, "srv.test");
+        let e = p.handshake(false).unwrap_err();
+        assert!(is_expired_list(&e), "{e:?}");
+    }
+
+    /// 送り側: 失効したサーバ証明書を断る。SAN の条件は今までどおり効く（失効していて SAN が合うものは失効で、
+    /// 失効していなくて SAN が合わないものは名前で断る）。SAN の条件が無ければ SNI の名前で検査する
+    #[test]
+    fn outbound_crl_rejects_revoked_server_cert_with_san_matchers() {
+        let ca = root("crl-out1-ca");
+        let good = leaf(&ca, 0x2000_0001, "srv.test", URI_S);
+        let bad = leaf(&ca, 0x2000_0002, "srv.test", URI_S);
+        set_roots(
+            "crl-out1",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[0x2000_0002], false)], false)),
+        )
+        .unwrap();
+        let san_ok = || vec![StringMatcher::exact(URI_S)];
+        let san_bad = || {
+            vec![StringMatcher::exact(
+                "spiffe://cluster.local/ns/demo/sa/other",
+            )]
+        };
+        let go = |san: Vec<StringMatcher>, who: &Leaf, sni: &str| {
+            let mut p = Pair::new(veil_client("crl-out1", san), stock_server(who, &[]), sni);
+            p.handshake(false).map(|_| p)
+        };
+        go(san_ok(), &good, ISTIO_SNI).unwrap().exchange();
+        let e = go(san_ok(), &bad, ISTIO_SNI).unwrap_err();
+        assert!(matches!(e, Side::Client(_)) && is_revoked(&e), "{e:?}");
+        let e = go(san_bad(), &good, ISTIO_SNI).unwrap_err();
+        assert!(is_name(&e), "{e:?}");
+        let e = go(san_bad(), &bad, ISTIO_SNI).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+        // SAN の条件が無い: SNI の名前で検査する（B-323）
+        go(Vec::new(), &good, "srv.test").unwrap();
+        let e = go(Vec::new(), &good, "other.test").unwrap_err();
+        assert!(is_name(&e), "{e:?}");
+        let e = go(Vec::new(), &bad, "srv.test").unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+    }
+
+    /// 送り側: 連鎖の方針（受け側と同じ）
+    #[test]
+    fn outbound_crl_chain_policy() {
+        let ca = root("crl-out2-ca");
+        let int = intermediate("crl-out2-int", &ca);
+        let good = leaf(&int, 0x2100_0001, "srv.test", URI_S);
+        let bad = leaf(&int, 0x2100_0002, "srv.test", URI_S);
+        let from_int = crl_pem(&int, &[0x2100_0002], false);
+        let from_root = crl_pem(&ca, &[], false);
+        let chain = [int.der.clone()];
+        let run = |roots_name: &str, l: RevocationLists, who: &Leaf| {
+            set_roots(roots_name, ca.pem.as_bytes(), Some(&l)).unwrap();
+            let mut p = Pair::new(
+                veil_client(roots_name, vec![StringMatcher::exact(URI_S)]),
+                stock_server(who, &chain),
+                ISTIO_SNI,
+            );
+            p.handshake(false)
+        };
+        let e = run("crl-out2-a", lists(&[&from_int], false), &good).unwrap_err();
+        assert!(is_unknown_status(&e), "{e:?}");
+        run("crl-out2-b", lists(&[&from_int], true), &good).unwrap();
+        let e = run("crl-out2-c", lists(&[&from_int], true), &bad).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+        let e = run("crl-out2-d", lists(&[&from_root], true), &good).unwrap_err();
+        assert!(is_unknown_status(&e), "{e:?}");
+        run("crl-out2-e", lists(&[&from_root, &from_int], false), &good).unwrap();
+        let e = run("crl-out2-f", lists(&[&from_root, &from_int], false), &bad).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+    }
+
+    /// 送り側: 期限の切れた失効リストは断る
+    #[test]
+    fn outbound_crl_expired_list_fails() {
+        let ca = root("crl-out3-ca");
+        let good = leaf(&ca, 0x2200_0001, "srv.test", URI_S);
+        set_roots(
+            "crl-out3",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[], true)], false)),
+        )
+        .unwrap();
+        let mut p = Pair::new(
+            veil_client("crl-out3", vec![StringMatcher::exact(URI_S)]),
+            stock_server(&good, &[]),
+            ISTIO_SNI,
+        );
+        let e = p.handshake(false).unwrap_err();
+        assert!(is_expired_list(&e), "{e:?}");
+    }
+
+    /// 更新: 失効リスト A の後に、相手を失効させる失効リスト B を当てると、新しいハンドシェイクは断られ、
+    /// 前に張った接続は続く（受け側と送り側）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn crl_update_applies_to_new_handshakes_only() {
+        let ca = root("crl-up-ca");
+        let peer_c = leaf(&ca, 0x3000_0001, "c.test", URI_C);
+        let peer_s = leaf(&ca, 0x3000_0002, "srv.test", URI_S);
+        let list_a = crl_pem(&ca, &[0x3000_0009], false);
+        let list_b = crl_pem(&ca, &[0x3000_0001, 0x3000_0002, 0x3000_0009], false);
+        set_roots("crl-up", ca.pem.as_bytes(), Some(&lists(&[&list_a], false))).unwrap();
+        // 受け側
+        let scfg = veil_server(&ca, "crl-up-cert", "crl-up");
+        let mut inb = Pair::new(
+            stock_client(&ca, Some(&peer_c), &[]),
+            scfg.clone(),
+            "srv.test",
+        );
+        inb.handshake(false).unwrap();
+        // 送り側
+        let mut outb = Pair::new(
+            veil_client("crl-up", vec![StringMatcher::exact(URI_S)]),
+            stock_server(&peer_s, &[]),
+            ISTIO_SNI,
+        );
+        outb.handshake(false).unwrap();
+        let gen = trust_generation();
+        set_roots("crl-up", ca.pem.as_bytes(), Some(&lists(&[&list_b], false))).unwrap();
+        assert!(trust_generation() > gen);
+        assert_eq!(roots("crl-up").unwrap().crl_count, 1);
+        // 前に張った接続は続く
+        inb.exchange();
+        outb.exchange();
+        // 新しいハンドシェイクは B で断られる
+        let mut p = Pair::new(stock_client(&ca, Some(&peer_c), &[]), scfg, "srv.test");
+        assert!(is_revoked(&p.handshake(false).unwrap_err()));
+        let mut p = Pair::new(
+            veil_client("crl-up", vec![StringMatcher::exact(URI_S)]),
+            stock_server(&peer_s, &[]),
+            ISTIO_SNI,
+        );
+        assert!(is_revoked(&p.handshake(false).unwrap_err()));
+    }
+
+    /// 断った更新は、前の信頼アンカーと失効リストを両方そのまま残す（信頼アンカーだけが入れ替わらない）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn crl_rejected_update_keeps_previous_anchors_and_lists() {
+        let ca = root("crl-rej-ca");
+        let ca2 = root("crl-rej-ca2");
+        let good = leaf(&ca, 0x3100_0001, "c.test", URI_C);
+        let bad = leaf(&ca, 0x3100_0002, "c.test", URI_C);
+        let list_a = lists(&[&crl_pem(&ca, &[0x3100_0002], false)], false);
+        set_roots("crl-rej", ca.pem.as_bytes(), Some(&list_a)).unwrap();
+        let gen = trust_generation();
+        // 解析できない失効リスト（新しい信頼アンカーと一緒）
+        let broken = RevocationLists {
+            crls: vec![CertificateRevocationListDer::from(vec![0x30, 0x00])],
+            only_leaf: false,
+        };
+        assert!(set_roots("crl-rej", ca2.pem.as_bytes(), Some(&broken)).is_err());
+        // 壊れた信頼アンカー（失効リストは空）
+        assert!(set_roots("crl-rej", b"-----BEGIN CERTIFICATE-----\nAAAA\n", None).is_err());
+        assert_eq!(trust_generation(), gen);
+        let r = roots("crl-rej").unwrap();
+        assert_eq!(r.pem, ca.pem.as_bytes());
+        assert_eq!(r.crl_count, 1);
+        let scfg = veil_server(&ca, "crl-rej-cert", "crl-rej");
+        let mut p = Pair::new(
+            stock_client(&ca, Some(&good), &[]),
+            scfg.clone(),
+            "srv.test",
+        );
+        p.handshake(false).unwrap();
+        let mut p = Pair::new(stock_client(&ca, Some(&bad), &[]), scfg, "srv.test");
+        assert!(is_revoked(&p.handshake(false).unwrap_err()));
+    }
+
+    // -----------------------------------------------------------------------
+    // B-705: 信頼の世代とセッションの再開
+    // -----------------------------------------------------------------------
+
+    /// 世代を進めるのは、ある名前の中身が変わったときだけ
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn trust_generation_moves_only_on_changed_content() {
+        let ca = root("b705-gen-ca");
+        let ca2 = root("b705-gen-ca2");
+        let pem1 = crl_pem(&ca, &[1], false);
+        let l = lists(&[&pem1], false);
+        let g = trust_generation();
+        set_roots("b705-gen", ca.pem.as_bytes(), None).unwrap();
+        set_roots("b705-gen-2", ca.pem.as_bytes(), Some(&l)).unwrap();
+        set_roots("b705-gen", ca.pem.as_bytes(), None).unwrap();
+        set_roots("b705-gen-2", ca.pem.as_bytes(), Some(&l)).unwrap();
+        assert_eq!(trust_generation(), g, "new names and identical content");
+        set_roots("b705-gen", ca2.pem.as_bytes(), None).unwrap();
+        assert_eq!(trust_generation(), g + 1, "anchors changed");
+        // 同じ失効リストで葉だけの指定だけを変える
+        let l_leaf = lists(&[&pem1], true);
+        set_roots("b705-gen-2", ca.pem.as_bytes(), Some(&l_leaf)).unwrap();
+        assert_eq!(
+            trust_generation(),
+            g + 2,
+            "only_verify_leaf_cert_crl changed"
+        );
+        set_roots("b705-gen-2", ca.pem.as_bytes(), None).unwrap();
+        assert_eq!(trust_generation(), g + 3, "list removed");
+    }
+
+    /// 表へ入れる処理と世代を進める処理の入れ違い（B-705）。世代を読んでから表へ入れない時間を見るまでの間
+    /// （位置 1）、見た後・表を選ぶ前（位置 2）に世代が進んでも、前の世代で検証したセッションは新しい世代の表に
+    /// 入らない（新しい世代の引きで見つからない）。ほかのワーカーが表を先に替えた場合（`swap`）も同じ。`can_cache` も
+    /// 進んだ世代を見たら偽
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn resumption_put_and_can_cache_race_with_a_bump() {
+        use rustls::server::StoresServerSessions;
+        for swap in [false, true] {
+            for at in [1u8, 2] {
+                TRUST_CHANGED_MS.store(0, Ordering::Release);
+                let s = TrustBoundServerSessions::new();
+                RACE.with(|c| c.set((at, swap)));
+                let stored = s.put(b"k".to_vec(), b"v".to_vec());
+                assert_eq!(
+                    RACE.with(|c| c.get()),
+                    (0, false),
+                    "the race point was not reached"
+                );
+                // 新しい世代の引き（表へ入れない時間が過ぎた後）
+                TRUST_CHANGED_MS.store(0, Ordering::Release);
+                assert_eq!(
+                    s.get(b"k"),
+                    None,
+                    "put: a bump at point {at} (swap {swap}) left the session in the new generation"
+                );
+                // 位置 1 は表へ入れない時間で断る。位置 2 で表が新しい世代に替わっていれば、その表に入れない
+                if at == 1 || swap {
+                    assert!(!stored, "put at point {at} (swap {swap})");
+                }
+                TRUST_CHANGED_MS.store(0, Ordering::Release);
+                let s = TrustBoundServerSessions::new();
+                RACE.with(|c| c.set((at, swap)));
+                let ok = s.can_cache();
+                if at == 1 || swap {
+                    assert!(!ok, "can_cache at point {at} (swap {swap})");
+                }
+            }
+        }
+        TRUST_CHANGED_MS.store(0, Ordering::Release);
+        RACE.with(|c| c.set((0, false)));
+    }
+
+    /// 世代を進めてから `RESUMPTION_SETTLE` の間は、受け側の表へ入れない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn resumption_settle_window_refuses_server_puts() {
+        use rustls::server::StoresServerSessions;
+        let w = RESUMPTION_SETTLE.as_millis() as u64;
+        assert!(!settling(0, 5));
+        assert!(settling(1000, 1000));
+        assert!(settling(1000, 1000 + w - 1));
+        assert!(!settling(1000, 1000 + w));
+        TRUST_CHANGED_MS.store(0, Ordering::Release);
+        let s = TrustBoundServerSessions::new();
+        assert!(s.can_cache());
+        assert!(s.put(b"k1".to_vec(), b"v1".to_vec()));
+        assert_eq!(s.get(b"k1"), Some(b"v1".to_vec()));
+        bump_trust_generation();
+        // 前の世代の表は使わない・入れない
+        assert_eq!(s.get(b"k1"), None);
+        assert!(!s.can_cache());
+        assert!(!s.put(b"k2".to_vec(), b"v2".to_vec()));
+        assert_eq!(s.get(b"k2"), None);
+        TRUST_CHANGED_MS.store(0, Ordering::Release);
+        assert!(s.put(b"k3".to_vec(), b"v3".to_vec()));
+        assert_eq!(s.take(b"k3"), Some(b"v3".to_vec()));
+    }
+
+    /// 受け側: 世代が変わらなければ再開する。信頼アンカー・失効リストが変わった後は前のセッションで再開させず、
+    /// 新しい状態で全部のハンドシェイクを行う
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn resumption_inbound_is_invalidated_by_a_roots_change() {
+        TRUST_CHANGED_MS.store(0, Ordering::Release);
+        let ca = root("b705-in-ca");
+        let ca2 = root("b705-in-ca2");
+        let cl = leaf(&ca, 0x5000_0001, "c.test", URI_C);
+        let cl2 = leaf(&ca2, 0x5000_0002, "c.test", URI_C);
+        set_roots("b705-in", ca.pem.as_bytes(), None).unwrap();
+        let scfg = veil_server(&ca, "b705-in-cert", "b705-in");
+        let ccfg = stock_client(&ca, Some(&cl), &[]);
+        let mut p = Pair::new(ccfg.clone(), scfg.clone(), "srv.test");
+        p.handshake(false).unwrap();
+        p.exchange();
+        assert!(!p.resumed());
+        // 適用が無ければ再開する（ふだんのつなぎ直しの費用は変わらない）
+        let mut p = Pair::new(ccfg.clone(), scfg.clone(), "srv.test");
+        p.handshake(false).unwrap();
+        p.exchange();
+        assert!(p.resumed());
+        // 同じ信頼アンカー + クライアントを失効させる失効リスト: 再開せず、失効で断る
+        set_roots(
+            "b705-in",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[0x5000_0001], false)], false)),
+        )
+        .unwrap();
+        let mut p = Pair::new(ccfg.clone(), scfg.clone(), "srv.test");
+        let e = p.handshake(false).unwrap_err();
+        assert!(is_revoked(&e), "{e:?}");
+        // 信頼アンカーを別の CA に替える: 前の CA の証明書は再開せず断り、新しい CA の証明書は全部のハンドシェイクで通る
+        set_roots("b705-in", ca2.pem.as_bytes(), None).unwrap();
+        let mut p = Pair::new(ccfg, scfg.clone(), "srv.test");
+        let e = p.handshake(false).unwrap_err();
+        assert!(
+            matches!(
+                e.error(),
+                rustls::Error::InvalidCertificate(CE::UnknownIssuer)
+            ),
+            "{e:?}"
+        );
+        let mut p = Pair::new(stock_client(&ca, Some(&cl2), &[]), scfg, "srv.test");
+        p.handshake(false).unwrap();
+        assert!(!p.resumed());
+    }
+
+    fn upstream_tls(roots_name: &str) -> crate::mesh::model::UpstreamTls {
+        let gen = trust_generation();
+        let c = veil_client(roots_name, vec![StringMatcher::exact(URI_S)]);
+        crate::mesh::model::UpstreamTls {
+            sni: ISTIO_SNI.into(),
+            san_matchers: vec![StringMatcher::exact(URI_S)],
+            tcp: c.clone(),
+            h1: c.clone(),
+            h2: c,
+            mesh_mtls: true,
+            transport: None,
+            principal: None,
+            trust_gen: gen,
+            regen: Default::default(),
+        }
+    }
+
+    /// 送り側: 世代が変わらなければ再開する。変わった後は新しい設定（空のセッションの表）で張り、前の世代の
+    /// 接続が適用の後に受けたチケット（遅れて届いた NewSessionTicket）は新しい接続で使わない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn resumption_outbound_is_invalidated_by_a_roots_change_and_late_tickets() {
+        use crate::mesh::model::UpTlsUse;
+        let ca = root("b705-out-ca");
+        let ca2 = root("b705-out-ca2");
+        let srv = leaf(&ca, 0x6000_0001, "srv.test", URI_S);
+        let srv2 = leaf(&ca2, 0x6000_0002, "srv.test", URI_S);
+        let server = stock_server(&srv, &[]);
+        set_roots("b705-out", ca.pem.as_bytes(), None).unwrap();
+        // 適用が無ければ再開する
+        let a = upstream_tls("b705-out");
+        let mut p = Pair::new(a.config(UpTlsUse::H1), server.clone(), ISTIO_SNI);
+        p.handshake(false).unwrap();
+        p.exchange();
+        let mut p = Pair::new(a.config(UpTlsUse::H1), server.clone(), ISTIO_SNI);
+        p.handshake(false).unwrap();
+        assert!(p.resumed());
+        // 遅れて届くチケット: 適用の前に張った接続が、チケットを適用の後に受ける
+        let b = upstream_tls("b705-out");
+        let old = b.config(UpTlsUse::H1);
+        let mut held = Pair::new(old.clone(), server.clone(), ISTIO_SNI);
+        held.handshake(true).unwrap();
+        set_roots(
+            "b705-out",
+            ca.pem.as_bytes(),
+            Some(&lists(&[&crl_pem(&ca, &[0x6000_0001], false)], false)),
+        )
+        .unwrap();
+        held.flush().unwrap();
+        held.exchange();
+        // 次の接続は新しい設定で全部のハンドシェイクを行い、新しい状態（失効）で断られる
+        let new = b.config(UpTlsUse::H1);
+        assert!(!Arc::ptr_eq(&new, &old));
+        assert!(
+            Arc::ptr_eq(&new, &b.config(UpTlsUse::H1)),
+            "one rebuild per generation"
+        );
+        let mut p = Pair::new(new, server.clone(), ISTIO_SNI);
+        let e = p.handshake(false).unwrap_err();
+        assert!(matches!(e, Side::Client(_)) && is_revoked(&e), "{e:?}");
+        // 対照: 遅れたチケットは前の設定の表に入っている（そこから再開すれば検証を飛ばす）
+        let mut p = Pair::new(old, server.clone(), ISTIO_SNI);
+        p.handshake(false).unwrap();
+        assert!(p.resumed());
+        // 信頼アンカーを別の CA に替える: 新しい CA のサーバへは全部のハンドシェイクで通り、前の CA のサーバは断る
+        set_roots("b705-out", ca2.pem.as_bytes(), None).unwrap();
+        let mut p = Pair::new(b.config(UpTlsUse::H1), stock_server(&srv2, &[]), ISTIO_SNI);
+        p.handshake(false).unwrap();
+        assert!(!p.resumed());
+        let mut p = Pair::new(b.config(UpTlsUse::H1), server, ISTIO_SNI);
+        let e = p.handshake(false).unwrap_err();
+        assert!(
+            matches!(
+                e.error(),
+                rustls::Error::InvalidCertificate(CE::UnknownIssuer)
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// 1 回のハンドシェイクの検証の費用（F-377 の表）。既定は 0・1・1,000 件で正しさだけを見る。
+    /// `VEIL_MESH_CRL_COST=1` のときは 100,000 件も加え、時間・適用の時間・常駐の大きさを出す
+    /// （`cargo test --release --lib ... crl_verification_cost -- --nocapture --test-threads=1`）
+    #[test]
+    fn crl_verification_cost() {
+        let measure = std::env::var("VEIL_MESH_CRL_COST").is_ok_and(|v| v == "1");
+        let sizes: &[usize] = if measure {
+            &[0, 1, 1_000, 100_000]
+        } else {
+            &[0, 1, 1_000]
+        };
+        let ca = root("crl-cost-ca");
+        let cl = leaf(&ca, 0x7000_0001, "c.test", URI_C);
+        let srv = leaf(&ca, 0x7000_0002, "srv.test", URI_S);
+        let rss_kib = || -> u64 {
+            use std::io::Read as _;
+            let mut s = String::new();
+            if std::fs::File::open("/proc/self/status")
+                .and_then(|mut f| f.read_to_string(&mut s))
+                .is_err()
+            {
+                return 0;
+            }
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                .unwrap_or(0)
+        };
+        for &n in sizes {
+            let name = format!("crl-cost-{n}");
+            let pem = if n == 0 {
+                None
+            } else {
+                let serials: Vec<u64> = (0..n as u64).map(|i| 0x7100_0000_0000 + i).collect();
+                Some(crl_pem(&ca, &serials, false))
+            };
+            let rss0 = rss_kib();
+            let t0 = std::time::Instant::now();
+            let l = pem.as_deref().map(|p| {
+                RevocationLists::from_pem(p.as_bytes(), false)
+                    .unwrap()
+                    .unwrap()
+            });
+            set_roots(&name, ca.pem.as_bytes(), l.as_ref()).unwrap();
+            let apply = t0.elapsed();
+            let rss1 = rss_kib();
+            let r = roots(&name).unwrap();
+            let iters = if !measure {
+                3
+            } else if n >= 100_000 {
+                50
+            } else {
+                2_000
+            };
+            let now = UnixTime::now();
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                r.client_verifier
+                    .verify_client_cert(&cl.der, &[], now)
+                    .unwrap();
+            }
+            let inbound = t.elapsed() / iters;
+            let v = MeshServerVerifier {
+                roots_name: Some(name.clone()),
+                san: vec![StringMatcher::exact(URI_S)],
+                verify_ip_name: false,
+                lease: None,
+            };
+            let sn = ServerName::try_from(ISTIO_SNI).unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                v.verify_server_cert(&srv.der, &[], &sn, &[], now).unwrap();
+            }
+            let outbound = t.elapsed() / iters;
+            if measure {
+                println!(
+                    "crl-cost serials={n} pem_bytes={} apply_ms={:.1} rss_delta_kib={} inbound_us={:.1} outbound_us={:.1}",
+                    pem.as_ref().map_or(0, |p| p.len()),
+                    apply.as_secs_f64() * 1e3,
+                    rss1.saturating_sub(rss0),
+                    inbound.as_secs_f64() * 1e6,
+                    outbound.as_secs_f64() * 1e6,
+                );
+            }
+        }
     }
 }

@@ -26,6 +26,11 @@
 - rustdoc の内部リンク（`` [`名前`] ``）は、その場所から名前で届き、リンク元より公開範囲の狭くない項目にだけ張る。`cfg` の
   内側のモジュールの項目を外から指す・公開の項目から非公開の項目を指すと、`RUSTDOCFLAGS="-D warnings" cargo doc` が落ちる
   （CI の `--features full,api`）。届かないものは `` `名前` `` と書く（B-621 の 4 回目）。
+- CI の doc の検査（`cargo doc --no-deps --no-default-features --features full,api`）はメッシュの feature を含まない。
+  `src/mesh/` の doc コメントを変えたら `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features
+  full,api,mesh-istio,mesh-linkerd` で確かめる（`full` だけでは `api` が無く、`src/lib.rs`・`src/entry.rs` のリンクが届かずに
+  落ちる）。角括弧を含む語（`argv[0]` 等）は rustdoc がリンクとして読むので `` ` `` で囲む（F-377 の見直しで、メッシュの
+  doc の 2 か所が落ちたまま CI に見えていなかった）。
 - [clippy.toml](../../clippy.toml) の `disallowed-methods` がホットパスのブロッキングを検出する。正当な利用（offload 閉包内・
   専用スレッド・起動/リロード・テスト）は理由コメント付きの個別 `#[allow(clippy::disallowed_methods)]` で明示する。
 - 依存追加は慎重に。`ftlog` のレベル・頻度は既存に揃える。
@@ -99,6 +104,11 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
   `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら
   `cargo clippy --all-targets --features full,mesh-istio,mesh-linkerd -- -D warnings` も回す（F-350）。
+- **メッシュの TLS・SDS の変更は、制御プレーンが実際に送る秘密の形でハンドシェイクする試験を通す。** istiod のフィクスチャの
+  変換（`tests/mesh_istio_fixtures.rs`）は xDS だけを通し、SDS の秘密を通さない。同じファイルの `agent_secrets`
+  （istio-agent の形の `default`・`ROOTCA`〈ConfigMap と同じ形の空の `ca-crl.pem`〉を当て、変換した受け口・クラスタで mTLS の
+  ハンドシェイクをする）を回し、秘密の形を変えたらそこに足す。単体とフィクスチャが緑のまま、Istio の既定の構成でサイドカーの
+  mTLS が全部失敗していたのは、クラスタで動かすまで見つからなかった（B-704）。
 - **Windows / macOS / BSD は Linux のテストを全て通過する不具合を持ち得る。** クロスビルド
   （`packaging/scripts/build-cross.sh --target windows|macos`）に加え、可能なら実機・VM で `cargo test` と E2E を回す
   （BSD・Linux aarch64 は `tools/qemu/`。B-69/B-73/B-81/B-88）。
@@ -169,6 +179,16 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - クライアントが閉じた HTTP/3 接続の後始末（アクセスログの行・メトリクス）を待つ試験は、veil が接続を片付ける時刻で上限を決める。
   CONNECTION_CLOSE を受けたら draining（3×PTO。混んだ機械では RTT の標本で数秒）の後、取りこぼしたらアイドルの期限（既定 30 秒）の
   後なので、その試験だけ `[http3] max_idle_timeout` を短くして待ちをそれより長く取り、要求の間はクライアントの PING で保つ（B-678）。
+- クラスタの E2E（`tools/k8s/`）で釣り合わせの状態（failure accrual・外れ値の除外・重み）を確かめるときは、決まった回数の慣らしや
+  `sleep` で足りると決めず、観測できる条件（失敗を見た後に続けて成功する、など）を期限つきで待ってから測る。条件に一度も
+  達しなければ、確かめていないので落とす。宛先の制御プレーンの最初の更新・ポリシーの購読は、Pod の準備（`rollout status`）より
+  遅れ得る。不合格の行には、後から原因を分ける材料（Pod の再起動の数・EndpointSlice・プロキシのログ）を出す（B-710）。
+  「届いた」の数えは、その相手だけが返す応答（試験の失敗する方の 500）で数え、接続の失敗・プロキシの 502/503 は別に数えて行に
+  出す（届いた証にならない。B-710 の見直し）。
+- クラスタの E2E で `rollout restart` の後に Pod を判定する（注入・証明書の期限など）ときは、終わりかけの古い Pod
+  （`deletionTimestamp` のあるもの）を除き、残る全部の Pod が条件を満たすまで期限つきで待つ（`{.items[*]…}` を `grep` するだけ
+  だと、古い Pod が満たして通る）。`deploy/<名前>` で指す読み取り（`kubectl exec`・`linkerd diagnostics proxy-metrics`）は古い
+  Pod を選び得るので、比べる 2 つの値は名前で決めた同じ Pod から読む（B-712）。
 - E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
 - 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・

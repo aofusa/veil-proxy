@@ -20,6 +20,9 @@ v0.11.0 前のセキュリティスキャン（Claude Security の F28・F29・F
 - 上流の名前: SAN の条件が無く SNI（DNS 名）があれば webpki で名前を検査する。SNI の無い接続は従来どおり。
   `trusted_ca` の無い SAN の条件は拒否（NACK）する。Host からの自動 SNI（`auto_sni`）は未実装。
 - 失効リスト: `crl` を型に持ち、含む xDS の TLS コンテキスト・SDS の秘密を拒否（NACK）する（検査は未実装）。
+  **この拒否は 2026-12-20 に外した**: istio-agent が `ROOTCA` に付ける空の `crl.filename` まで拒否し、Istio の既定の構成で
+  サイドカーの mTLS が全部失敗した（[B-704](B-704-istio-rootca-empty-crl-rejected.md)）。失効リストは検査するようになった
+  （[F-377](../features/F-377-mesh-certificate-revocation-lists.md)）。
 - Linkerd: ポリシーが届かなければ `default_inbound`（`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`）で判定する。
 
 ## 試験

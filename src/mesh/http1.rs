@@ -1989,6 +1989,8 @@ mod tests {
             mesh_mtls: false,
             transport: None,
             principal: None,
+            trust_gen: crate::mesh::identity::trust_generation(),
+            regen: Default::default(),
         });
         cluster.cfg.store(Arc::new(Some(Arc::new(ClusterCfg {
             name: "b661".into(),

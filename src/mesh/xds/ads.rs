@@ -353,6 +353,14 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
             debug!("[xds] ignoring resources of type {}", other);
         }
     }
+    // F-377: どの設定も使わなくなったインラインの信頼アンカー（失効リストの中身の印を名前に持つので、失効リストが
+    // 出し直されるたびに増える）を消す。置き換えた設定をまだ持つ接続があれば、次の適用で消える
+    if ty == p::TYPE_CLUSTER || ty == p::TYPE_LISTENER {
+        let n = crate::mesh::identity::prune_inline_roots();
+        if n > 0 {
+            debug!("[xds] dropped {} unused inline trust anchor set(s)", n);
+        }
+    }
     let error_detail = if errors.is_empty() {
         RAW.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -777,5 +785,174 @@ fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
             .unwrap_or_else(|e| e.into_inner())
             .ecds
             .remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::identity::test_pki::*;
+    use crate::mesh::identity::{roots, trust_generation, RevocationLists};
+    use p::data_source::Specifier as S;
+
+    /// インラインの検証コンテキスト（信頼アンカーと失効リスト）を持つ 1 つのクラスタの CDS の応答。
+    fn cds(cluster: &str, ca_pem: &str, crl_pem: &str) -> p::DeltaDiscoveryResponse {
+        use p::common_tls_context::ValidationContextType as V;
+        let inline = |s: &str| {
+            Some(p::DataSource {
+                specifier: Some(S::InlineString(s.to_string())),
+            })
+        };
+        let tls = p::UpstreamTlsContext {
+            common_tls_context: Some(p::CommonTlsContext {
+                validation_context_type: Some(V::ValidationContext(
+                    p::CertificateValidationContext {
+                        trusted_ca: inline(ca_pem),
+                        crl: inline(crl_pem),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            sni: "srv.test".into(),
+        };
+        let c = p::Cluster {
+            name: cluster.into(),
+            r#type: 0,
+            transport_socket: Some(p::TransportSocket {
+                name: "envoy.transport_sockets.tls".into(),
+                typed_config: Some(p::Any {
+                    type_url: p::T_UPSTREAM_TLS.into(),
+                    value: tls.encode_to_vec(),
+                }),
+            }),
+            ..Default::default()
+        };
+        p::DeltaDiscoveryResponse {
+            resources: vec![p::Resource {
+                name: cluster.into(),
+                version: "1".into(),
+                resource: Some(p::Any {
+                    type_url: p::TYPE_CLUSTER.into(),
+                    value: c.encode_to_vec(),
+                }),
+                ..Default::default()
+            }],
+            type_url: p::TYPE_CLUSTER.into(),
+            nonce: "n".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 今のクラスタの TLS の設定（TCP）。
+    fn cluster_tls(cluster: &str) -> Arc<rustls::ClientConfig> {
+        let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = reg.clusters[cluster].cfg.load_full();
+        let cfg = cfg.as_ref().as_ref().expect("cluster config");
+        cfg.tls_default
+            .as_ref()
+            .expect("cluster TLS")
+            .config(crate::mesh::model::UpTlsUse::Tcp)
+    }
+
+    fn handshake(cfg: Arc<rustls::ClientConfig>, srv: &Leaf) -> Result<(), Side> {
+        Pair::new(cfg, stock_server(srv, &[]), "srv.test").handshake(false)
+    }
+
+    /// F-377: インラインの検証コンテキストの失効リストを出し直す（A → B）と、CDS の適用の後に、どの設定も使わなく
+    /// なった A の信頼アンカーを消す（失効リストの中身の印を名前に持つので、消さないと出し直しのたびに増える）。
+    /// 新しい設定は B で検証する。A の設定を持つ間（途中の接続・プールの接続）は A を消さない。消しても信頼の世代は
+    /// 進めない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn cds_apply_prunes_inline_roots_of_replaced_lists() {
+        let ca = root("ads-prune-ca");
+        let srv = leaf(
+            &ca,
+            0x4000_0001,
+            "srv.test",
+            "spiffe://cluster.local/ns/d/sa/s",
+        );
+        let far = (4000, 1, 1);
+        let list_a = crl_pem_at(&ca, &[0x4000_0009], (2020, 1, 1), far);
+        let list_b = crl_pem_at(&ca, &[0x4000_0001], (2021, 1, 1), far);
+        let name_of = |l: &str| {
+            format!(
+                "{}{}:crl:{}",
+                crate::mesh::identity::INLINE_ROOTS_PREFIX,
+                crate::mesh::identity::cert_sha256_hex(ca.pem.as_bytes()),
+                RevocationLists::from_pem(l.as_bytes(), false)
+                    .unwrap()
+                    .unwrap()
+                    .id()
+            )
+        };
+        let (a, b) = (name_of(&list_a), name_of(&list_b));
+        let cluster = "ads-prune-cluster";
+        let mut subs = Subs::default();
+        handle(cds(cluster, &ca.pem, &list_a), &mut subs);
+        assert!(roots(&a).is_some());
+        handshake(cluster_tls(cluster), &srv).unwrap();
+        // A の設定を持ったまま（途中の接続）、B を適用する
+        let held = cluster_tls(cluster);
+        handle(cds(cluster, &ca.pem, &list_b), &mut subs);
+        assert!(roots(&b).is_some());
+        assert!(
+            roots(&a).is_some(),
+            "trust anchors still in use were dropped"
+        );
+        handshake(held.clone(), &srv).unwrap();
+        // 新しい設定は B（相手を失効させる）で検証する
+        let e = handshake(cluster_tls(cluster), &srv).unwrap_err();
+        assert!(
+            matches!(
+                e.error(),
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
+            ),
+            "{e:?}"
+        );
+        // 誰も持たなくなった A は次の適用で消える（世代は進めない）
+        drop(held);
+        let g = trust_generation();
+        handle(cds(cluster, &ca.pem, &list_b), &mut subs);
+        assert!(roots(&a).is_none(), "unused inline trust anchors were kept");
+        assert!(roots(&b).is_some());
+        assert_eq!(trust_generation(), g);
+    }
+
+    /// 後片付けは xDS のインラインの検証コンテキストが入れた名前だけを消す: SDS の秘密の名前が `inline:` で始まって
+    /// も（独自の制御プレーン）、その信頼アンカーは誰も参照していない間の後片付けで消えない（消えると、SDS は同じ
+    /// 秘密を送り直さないので、後でその名前を参照するクラスタの全部のハンドシェイクが断られる）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn prune_keeps_sds_secrets_with_an_inline_name() {
+        let ca = root("ads-sds-inline-ca");
+        let name = "inline:sds-ca";
+        let sec = p::Secret {
+            name: name.into(),
+            tls_certificate: None,
+            validation_context: Some(p::CertificateValidationContext {
+                trusted_ca: Some(p::DataSource {
+                    specifier: Some(S::InlineString(ca.pem.clone())),
+                }),
+                ..Default::default()
+            }),
+        };
+        crate::mesh::envoy::sds::apply(&sec).unwrap();
+        // インラインの検証コンテキストの名前は、誰も持たなければ消える（対照）
+        let lists = RevocationLists::from_pem(crl_pem(&ca, &[], false).as_bytes(), false)
+            .unwrap()
+            .unwrap();
+        let inline = format!("inline:ads-sds-inline-{}", lists.id());
+        drop(
+            crate::mesh::identity::set_inline_roots(&inline, ca.pem.as_bytes(), Some(&lists))
+                .unwrap(),
+        );
+        crate::mesh::identity::prune_inline_roots();
+        assert!(roots(&inline).is_none());
+        assert!(
+            roots(name).is_some(),
+            "an SDS secret named inline:... was pruned"
+        );
     }
 }

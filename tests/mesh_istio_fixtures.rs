@@ -284,3 +284,371 @@ fn istio_inbound_security_config_translates_without_nack() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// B-704・F-377: istio-agent の形の SDS の秘密（クラスタ無しの退行の見張り）
+// ---------------------------------------------------------------------------
+
+/// istio-agent（1.31.1）は `ROOTCA` の秘密に、CA に失効リストが無くても `crl.filename`
+/// （`/var/run/secrets/istio/crl/ca-crl.pem`。ConfigMap のマウントで、たいてい空）を付ける。veil はこれを受け
+/// （B-704。v0.11.0 は拒否して信頼アンカーが入らず、mTLS が全部失敗した）、中身のある失効リストは受け側・送り側の
+/// 両方で検査する（F-377）。istiod のフィクスチャを変換した受け口とクラスタの設定で、実際にハンドシェイクして確かめる。
+mod agent_secrets {
+    use super::*;
+    use rcgen::{
+        date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+        DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair,
+        KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType, SerialNumber,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use std::io::{Read, Write};
+    use veil::mesh::envoy::sds::apply_response;
+    use veil::mesh::identity;
+    use veil::mesh::xds::proto::data_source::Specifier as S;
+
+    struct Leaf {
+        der: CertificateDer<'static>,
+        pem: String,
+        key_der: Vec<u8>,
+        key_pem: String,
+    }
+
+    impl Leaf {
+        fn key(&self) -> PrivateKeyDer<'static> {
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
+        }
+    }
+
+    fn leaf(ca: &(CertificateParams, KeyPair), serial: u64, dns: &str, uri: &str) -> Leaf {
+        let mut params = CertificateParams::new(vec![dns.to_string()]).unwrap();
+        params.subject_alt_names.push(SanType::URI(
+            rcgen::string::Ia5String::try_from(uri).unwrap(),
+        ));
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns);
+        params.distinguished_name = dn;
+        params.serial_number = Some(SerialNumber::from(serial));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params
+            .signed_by(&key, &Issuer::from_params(&ca.0, &ca.1))
+            .unwrap();
+        Leaf {
+            der: cert.der().clone(),
+            pem: cert.pem(),
+            key_der: key.serialize_der(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    fn crl(ca: &(CertificateParams, KeyPair), revoked: &[u64]) -> String {
+        CertificateRevocationListParams {
+            this_update: date_time_ymd(2020, 1, 1),
+            next_update: date_time_ymd(4000, 1, 1),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: revoked
+                .iter()
+                .map(|s| RevokedCertParams {
+                    serial_number: SerialNumber::from(*s),
+                    revocation_time: date_time_ymd(2020, 1, 1),
+                    reason_code: Some(RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&Issuer::from_params(&ca.0, &ca.1))
+        .unwrap()
+        .pem()
+        .unwrap()
+    }
+
+    /// kubelet の ConfigMap のマウントと同じ形（`ca-crl.pem -> ..data/ca-crl.pem`、`..data` -> 時刻の付いた
+    /// ディレクトリ）で中身を入れ替える。
+    fn publish(dir: &Path, n: u32, body: &[u8]) {
+        let ts = format!("..2026_12_20_00_00_{n:02}.000000001");
+        std::fs::create_dir(dir.join(&ts)).unwrap();
+        std::fs::write(dir.join(&ts).join("ca-crl.pem"), body).unwrap();
+        let tmp = dir.join("..data_tmp");
+        std::os::unix::fs::symlink(&ts, &tmp).unwrap();
+        std::fs::rename(&tmp, dir.join("..data")).unwrap();
+        if std::fs::symlink_metadata(dir.join("ca-crl.pem")).is_err() {
+            std::os::unix::fs::symlink("..data/ca-crl.pem", dir.join("ca-crl.pem")).unwrap();
+        }
+    }
+
+    fn response(sec: p::Secret) -> p::DiscoveryResponse {
+        p::DiscoveryResponse {
+            version_info: "1".into(),
+            resources: vec![p::Any {
+                type_url: p::TYPE_SECRET.into(),
+                value: sec.encode_to_vec(),
+            }],
+            type_url: p::TYPE_SECRET.into(),
+            nonce: "1".into(),
+        }
+    }
+
+    fn inline(b: &[u8]) -> Option<p::DataSource> {
+        Some(p::DataSource {
+            specifier: Some(S::InlineBytes(b.to_vec())),
+        })
+    }
+
+    fn rootca(ca_pem: &str, crl: S) -> p::DiscoveryResponse {
+        response(p::Secret {
+            name: "ROOTCA".into(),
+            tls_certificate: None,
+            validation_context: Some(p::CertificateValidationContext {
+                trusted_ca: inline(ca_pem.as_bytes()),
+                crl: Some(p::DataSource {
+                    specifier: Some(crl),
+                }),
+                ..Default::default()
+            }),
+        })
+    }
+
+    /// メモリの中でハンドシェイクする（誤りはどちらの側でも返す）。
+    fn handshake(
+        c: &mut rustls::ClientConnection,
+        s: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        loop {
+            let mut moved = false;
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                moved = true;
+                s.read_tls(&mut rd).unwrap();
+                s.process_new_packets()?;
+            }
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                moved = true;
+                c.read_tls(&mut rd).unwrap();
+                c.process_new_packets()?;
+            }
+            if !moved {
+                assert!(!c.is_handshaking() && !s.is_handshaking(), "stalled");
+                return Ok(());
+            }
+        }
+    }
+
+    fn exchange(c: &mut rustls::ClientConnection, s: &mut rustls::ServerConnection) {
+        c.writer().write_all(b"ping").unwrap();
+        handshake(c, s).unwrap();
+        let mut got = [0u8; 4];
+        s.reader().read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
+    }
+
+    fn revoked(r: Result<(), rustls::Error>) -> bool {
+        matches!(
+            r,
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Revoked
+            ))
+        )
+    }
+
+    #[test]
+    fn istio_agent_rootca_with_crl_file_drives_mtls() {
+        let v = VERSIONS[VERSIONS.len() - 1];
+        // CA（CRL の署名もする）・自分（サイドカー）・相手のクライアント・上流のサーバ
+        let mut cap = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "fixture-istio-ca");
+        cap.distinguished_name = dn;
+        cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        cap.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cak = KeyPair::generate().unwrap();
+        let ca_cert = cap.self_signed(&cak).unwrap();
+        let (ca_pem, ca_der) = (ca_cert.pem(), ca_cert.der().clone());
+        let ca = (cap, cak);
+        let me = leaf(
+            &ca,
+            0x50,
+            "whoami.demo.svc",
+            "spiffe://cluster.local/ns/demo/sa/whoami",
+        );
+
+        // 受け口（whoami の virtualInbound の 80）と上流（client の whoami.demo のクラスタ）
+        let inbound = apply(v, "whoami");
+        assert!(
+            inbound.errors.is_empty(),
+            "{v}: NACK: {:#?}",
+            inbound.errors
+        );
+        let dtls = inbound.listeners["virtualInbound"]
+            .chains
+            .iter()
+            .filter(|c| c.m.dst_port == Some(80))
+            .find_map(|c| c.tls.clone())
+            .unwrap_or_else(|| panic!("{v}: no TLS chain for port 80"));
+        assert_eq!(dtls.validation_name.as_deref(), Some("ROOTCA"), "{v}");
+        assert_eq!(dtls.cert_name, "default", "{v}");
+        let outbound = apply(v, "client");
+        assert!(
+            outbound.errors.is_empty(),
+            "{v}: NACK: {:#?}",
+            outbound.errors
+        );
+        let utls = outbound
+            .clusters
+            .iter()
+            .find(|(n, _)| n.starts_with("outbound|80||whoami.demo."))
+            .and_then(|(_, c)| {
+                c.tls_matches
+                    .iter()
+                    .find_map(|(_, t)| t.clone())
+                    .or(c.tls_default.clone())
+            })
+            .unwrap_or_else(|| panic!("{v}: no mTLS for whoami.demo"));
+        let upstream_uri = utls
+            .san_matchers
+            .iter()
+            .find_map(|m| match &m.pattern {
+                StrMatch::Exact(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{v}: no exact SAN for whoami.demo"));
+        let peer = leaf(
+            &ca,
+            0x51,
+            "client.test",
+            "spiffe://cluster.local/ns/xds-fixtures/sa/client",
+        );
+        let server = leaf(&ca, 0x52, "whoami.test", &upstream_uri);
+
+        let provider = identity::PROVIDER.clone();
+        let mut trust = rustls::RootCertStore::empty();
+        trust.add(ca_der).unwrap();
+        let trust = Arc::new(trust);
+        let peer_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(trust.clone())
+                .with_client_auth_cert(vec![peer.der.clone()], peer.key())
+                .unwrap(),
+        );
+        let upstream_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![server.der.clone()], server.key())
+                .unwrap(),
+        );
+        let connect_in = || {
+            let mut c = rustls::ClientConnection::new(
+                peer_cfg.clone(),
+                ServerName::try_from("whoami.demo.svc").unwrap(),
+            )
+            .unwrap();
+            let mut s = rustls::ServerConnection::new(dtls.config_for(&[])).unwrap();
+            let r = handshake(&mut c, &mut s);
+            (c, s, r)
+        };
+        let connect_out = || {
+            let mut c = rustls::ClientConnection::new(
+                utls.config(UpTlsUse::H1),
+                ServerName::try_from(utls.sni.clone()).unwrap(),
+            )
+            .unwrap();
+            let mut s = rustls::ServerConnection::new(upstream_cfg.clone()).unwrap();
+            let r = handshake(&mut c, &mut s);
+            (c, s, r)
+        };
+
+        // istio-agent の既定: 空の ca-crl.pem（ACK・信頼アンカーが入り、mTLS が両方向に通る）
+        let dir = tempfile::tempdir().unwrap();
+        publish(dir.path(), 1, b"");
+        let crl_path = dir.path().join("ca-crl.pem").to_str().unwrap().to_string();
+        let default = response(p::Secret {
+            name: "default".into(),
+            tls_certificate: Some(p::TlsCertificate {
+                certificate_chain: inline(me.pem.as_bytes()),
+                private_key: inline(me.key_pem.as_bytes()),
+            }),
+            validation_context: None,
+        });
+        assert_eq!(apply_response(&default), None);
+        assert_eq!(
+            apply_response(&rootca(&ca_pem, S::Filename(crl_path.clone()))),
+            None
+        );
+        let r = identity::roots("ROOTCA").expect("trust anchors after the ROOTCA secret");
+        assert_eq!((r.store.len(), r.crl_count), (1, 0));
+        let (mut ic, mut is, res) = connect_in();
+        res.unwrap();
+        exchange(&mut ic, &mut is);
+        let (mut oc, mut os, res) = connect_out();
+        res.unwrap();
+        exchange(&mut oc, &mut os);
+
+        // CA が失効リストを出す（ConfigMap が変わる。istio-agent は ROOTCA を送り直さないので、veil の SDS の
+        // スレッドの見張りが拾う）
+        publish(dir.path(), 2, crl(&ca, &[0x51, 0x52]).as_bytes());
+        veil::mesh::envoy::sds::poll_crl_files();
+        assert!(identity::summary()
+            .iter()
+            .any(|(n, t, _)| n == "ROOTCA" && t.contains("revocation lists: 1")));
+        // 張ってある接続は続き、新しいハンドシェイクは両方向とも失効で断る
+        exchange(&mut ic, &mut is);
+        exchange(&mut oc, &mut os);
+        assert!(revoked(connect_in().2), "{v}: inbound revoked peer");
+        assert!(revoked(connect_out().2), "{v}: outbound revoked upstream");
+
+        // 読めないファイルは NACK（パスを名指し）、前の信頼アンカーと失効リストが残る
+        let missing = dir.path().join("missing.pem").to_str().unwrap().to_string();
+        let e = apply_response(&rootca(&ca_pem, S::Filename(missing.clone()))).expect("NACK");
+        assert!(e.contains(&missing), "{e}");
+        assert!(revoked(connect_in().2));
+
+        // 拒否した秘密（無いファイルを指す）が後に届いても、受け入れた秘密のファイルの見張りは続く: そのファイルが
+        // 変われば（空の失効リスト）受け入れた秘密を適用し直し、また通る
+        publish(dir.path(), 3, b"\n");
+        veil::mesh::envoy::sds::poll_crl_files();
+        connect_in().2.unwrap();
+        connect_out().2.unwrap();
+        // 拒否した秘密のファイルができれば（失効させる失効リスト）、見張りがその秘密を入れ、以後はそのファイルを見る
+        std::fs::write(&missing, crl(&ca, &[0x51, 0x52])).unwrap();
+        veil::mesh::envoy::sds::poll_crl_files();
+        assert!(
+            revoked(connect_in().2),
+            "{v}: inbound after the rejected secret's file appeared"
+        );
+        assert!(
+            revoked(connect_out().2),
+            "{v}: outbound after the rejected secret's file appeared"
+        );
+        publish(dir.path(), 4, b"");
+        veil::mesh::envoy::sds::poll_crl_files();
+        assert!(
+            revoked(connect_in().2),
+            "{v}: the replaced secret's file is still watched"
+        );
+        // 元のファイル（空）を指す送り直しも受ける
+        assert_eq!(
+            apply_response(&rootca(&ca_pem, S::Filename(crl_path))),
+            None
+        );
+        connect_in().2.unwrap();
+        connect_out().2.unwrap();
+    }
+}

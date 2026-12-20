@@ -161,9 +161,41 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   DestinationRule `SIMPLE` / `MUTUAL` TLS without `sni` / `subjectAltNames`) use the request's host (without the port)
   as the SNI name and check the certificate against it, an IP host included. A host that is not a valid server name
   fails the connection. `override_auto_sni_header` is not supported (the `Host` / `:authority` is used).
-- Certificate revocation lists (`crl` in a validation context) are not supported; configurations and SDS secrets that
-  carry one are rejected (NACK) instead of being applied without revocation checks.
-- The same goes for the other validation settings veil does not check: a `trusted_ca` that is not inline (a file or an
+- Certificate revocation lists (`crl` in a validation context, PEM given inline or as a file) are checked for client
+  certificates on inbound connections and for server certificates on upstream connections. As with Envoy, every
+  certificate in the chain except the trust anchor must be covered by a list from its issuer, and a certificate whose
+  issuer has no list fails; with `only_verify_leaf_cert_crl` only the leaf certificate is checked. A list past its next
+  update time fails the handshake. When several lists come from the same issuer, veil uses the one issued last
+  (`thisUpdate`) among the lists that cover all of the issuer's certificates (no `issuingDistributionPoint` naming a
+  distribution point). Lists partitioned by distribution point are used only for an issuer that has no such complete
+  list, and a warning names each issuer that has both kinds (its partitioned lists are not used). If the chosen list
+  is past its next update time the handshake fails, even when an older list from the same issuer is still current
+  (Envoy uses the older list). Envoy chooses a list for each certificate, so three cases differ: a certificate without
+  a CRL distribution point whose issuer has only partitioned lists is checked against the newest of them (Envoy
+  refuses it as outside the lists' scope); a certificate whose distribution point matches a newer partitioned list is
+  checked against its issuer's complete list instead (Envoy uses the newer list); and when two CAs share a name but
+  not a key and both publish lists, the certificates of the CA that did not issue the newest list are refused with a
+  list signature error (Envoy tells the lists apart by the authority key identifier). Keep one complete list per
+  issuer, use partitioned lists only for an issuer whose certificates all carry the distribution point, and give a
+  CA whose key is replaced a new name. An empty (or whitespace-only) list means no list:
+  istio-agent always sends `ca-crl.pem`, which is empty when the CA publishes no list. A list file that cannot be read
+  or parsed, and a list given in an environment variable, are rejected (NACK) and the previous trust anchors and lists
+  stay in effect.
+  Lists that webpki does not support (version 1, delta, indirect lists and lists partitioned by reason) are rejected
+  too.
+- List files named by SDS secrets are checked about every 5 seconds, and a changed file takes effect within about that
+  interval (an empty file removes the lists). A secret rejected because its list file could not be read is applied
+  once the file changes and can be read; until then the last accepted secret stays in effect, and its own list file
+  is still watched, so new revocations in that file take effect. A file named by an inline validation context is read again on the next
+  LDS/CDS update, as with Envoy. A non-empty list or `only_verify_leaf_cert_crl` in the `default_validation_context`
+  of a combined validation context is rejected; put it in the SDS validation context secret instead.
+- Every full handshake checks the list's signature once per checked certificate, which hashes the whole list, so the
+  handshake cost grows with the size of the list: on one core of a recent desktop CPU, checking one certificate took
+  about 0.04 ms without a list, about 0.1 ms with 1,000 entries and about 2 ms with 100,000 entries (5 MB of PEM), and
+  a list of 100,000 entries used about 40 to 60 MB of memory. Resumed handshakes do not check certificates: after
+  the trust anchors or lists change, sessions from before the change are not resumed, and for 20 seconds after a
+  change the inbound side does not store new sessions.
+- Validation settings that veil does not check are rejected (NACK): a `trusted_ca` that is not inline (a file or an
   environment variable; SDS secrets are fine), certificate pinning (`verify_certificate_hash` /
   `verify_certificate_spki`), `require_signed_certificate_timestamp`, `system_root_certs`,
   `ca_certificate_provider_instance`, `watched_directory` and `custom_validator_config`. A downstream TLS context with
