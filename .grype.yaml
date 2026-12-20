@@ -1,4 +1,15 @@
 # grype の除外（B-158 の方針: 直す版の無いものも失敗にする。やむを得ず残すものだけを、理由付きでここに書く）。
 # grype は作業ディレクトリの .grype.yaml を読む（release.yml の image-test・nightly の照合）。直る版が出たら消す。
 # B-330 の CVE-2026-84243（Wolfi の glibc-2.44）は 2.44-r16 で直ったので、土台のイメージを上げて除外を消した（B-400）。
-ignore: []
+ignore:
+  # B-693: glibc の catopen が LANG の "/"・".." を拒まない（任意の場所のメッセージカタログを読ませる。GLIBC-SA-2026-0035）。
+  # Wolfi の glibc-2.44 に直した版が無い（2026-12-20 時点の 2.44-r38 も該当）。veil のイメージは届かない:
+  #   - veil は catopen・catgets を呼ばない（glibc 版の veil の動的シンボルの取り込みに無い。Rust はメッセージカタログを
+  #     使わず、glibc 自身の文言は gettext を通る）
+  #   - シェルが無く、環境変数を外から渡す経路（sshd の AcceptEnv 等）も無い。LANG を決めるのはコンテナを動かす運用者だけ
+  # 直した版が出ていない間だけ除く（fix-state）。直った版が脆弱性の DB に載ると除外が外れて照合が落ちるので、そのときに
+  # 土台のイメージを上げてこの 2 つを消す
+  - vulnerability: CVE-2026-146837
+    fix-state: unknown
+  - vulnerability: CVE-2026-146837
+    fix-state: not-fixed
