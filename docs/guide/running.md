@@ -49,6 +49,8 @@ When the file does not exist, veil exits with status 1 and names the path it loo
 file and where its path came from (`Config File: /etc/veil/config.toml (from default path)`). A SIGHUP reload reads the
 same file again. A SIGHUP that arrives while veil is still starting (for example while it waits for the first VDS
 snapshot) is not lost: veil handles it once, after the start has finished (after the privilege drop and the sandbox).
+This holds only once veil has installed its signal handlers, right after it has loaded the configuration; a SIGHUP
+before that point still has its default effect and ends the process.
 
 #### Where the packages put the default configuration
 

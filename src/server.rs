@@ -158,6 +158,17 @@ fn take_reload_request(
     startup_complete.load(Ordering::Acquire) && requested.swap(false, Ordering::SeqCst)
 }
 
+/// リロードのスレッドの 1 回分（B-696）: 起動の印（`STARTUP_COMPLETE`）と旗（`RELOAD_FLAG`）で要求を 1 つ取れたときだけ
+/// `reload` を走らせる。取れたら true。起動を終えるまでは旗に残す。試験が配線（ループがこの関数を通ること）を確かめる
+fn reload_tick(reload: impl FnOnce()) -> bool {
+    if take_reload_request(&STARTUP_COMPLETE, &RELOAD_FLAG) {
+        reload();
+        true
+    } else {
+        false
+    }
+}
+
 /// 設定リロードスレッドを起動
 ///
 /// RELOAD_FLAG を監視し、シグナルを受け取ったら設定をリロードします。
@@ -182,7 +193,7 @@ pub fn spawn_reload_thread() {
             }
 
             // リロードフラグをチェック（起動の途中は旗に残す。B-696）
-            if take_reload_request(&STARTUP_COMPLETE, &RELOAD_FLAG) {
+            reload_tick(|| {
                 info!("SIGHUP received, reloading configuration...");
 
                 // グローバル変数から設定ファイルパスを取得
@@ -205,7 +216,7 @@ pub fn spawn_reload_thread() {
                         error!("Keeping previous configuration");
                     }
                 }
-            }
+            });
         }
 
         info!("Configuration reload thread stopped");
@@ -1621,5 +1632,63 @@ mod b696_reload_gate_tests {
         requested.store(true, Ordering::SeqCst);
         assert!(take_reload_request(&started, &requested));
         assert!(!requested.load(Ordering::SeqCst));
+    }
+
+    const CHILD_ENV: &str = "VEIL_B696_TICK_CHILD";
+
+    /// リロードのスレッドの 1 回分（`reload_tick`）が、実物の `STARTUP_COMPLETE`・`RELOAD_FLAG` で起動の印を守る
+    /// （述語だけでなく配線を確かめる）。2 つの旗はプロセスに 1 つなので、子プロセスで確かめる
+    #[test]
+    fn reload_tick_is_gated_by_the_real_startup_flag() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::sync::atomic::AtomicUsize;
+            let runs = AtomicUsize::new(0);
+            let run = || {
+                runs.fetch_add(1, Ordering::SeqCst);
+            };
+            begin_startup();
+            RELOAD_FLAG.store(true, Ordering::SeqCst);
+            for _ in 0..3 {
+                assert!(!reload_tick(run), "the tick ran before the end of startup");
+            }
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                0,
+                "the reload ran during startup"
+            );
+            assert!(
+                RELOAD_FLAG.load(Ordering::SeqCst),
+                "the request made during startup was dropped"
+            );
+            mark_startup_complete();
+            assert!(reload_tick(run), "the request did not run after startup");
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            assert!(!RELOAD_FLAG.load(Ordering::SeqCst));
+            assert!(!reload_tick(run), "the request ran twice");
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "server::b696_reload_gate_tests::reload_tick_is_gated_by_the_real_startup_flag",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child failed ({}): stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
+        // 名前を間違えると 0 件のまま成功する
+        assert!(
+            stdout.contains("1 passed"),
+            "the child did not run: {stdout}"
+        );
     }
 }

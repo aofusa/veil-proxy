@@ -1178,16 +1178,37 @@ fn apply_overlay_file_side(
     overlay: toml::Value,
     config_path: &std::path::Path,
 ) -> Result<(), String> {
+    /// 差し替える前のオーバーレイを戻す番人。受け入れる（読み直しが成功する）まで外さない。断ったときも、読み直しの途中で
+    /// panic したときも、巻き戻しの中で戻す（断ったスナップショットを残すと、後のリロードが読んでしまう）。錠の番人
+    /// （`held`）より後に宣言するので、錠を放す前に戻る
+    struct RestoreOverlay {
+        previous: Option<Option<Arc<toml::Value>>>,
+    }
+    impl Drop for RestoreOverlay {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                crate::config_override::swap_vds_overlay(previous);
+            }
+        }
+    }
+
     let held = crate::config::lock_config_install();
-    let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(overlay)));
+    let mut restore = RestoreOverlay {
+        previous: Some(crate::config_override::swap_vds_overlay(Some(Arc::new(
+            overlay,
+        )))),
+    };
     #[cfg(test)]
     crate::config::install_test_hook::at("swapped");
-    if let Err(e) = crate::config::reload_config_locked(config_path, &held) {
-        // 失敗: オーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
-        crate::config_override::swap_vds_overlay(previous);
-        return Err(e.to_string());
+    match crate::config::reload_config_locked(config_path, &held) {
+        Ok(()) => {
+            // 受け入れた: オーバーレイはそのまま
+            restore.previous = None;
+            Ok(())
+        }
+        // 失敗: 番人がオーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
+        Err(e) => Err(e.to_string()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1448,6 +1469,93 @@ mod tests {
         // 断ったスナップショットは戻してある
         let current = crate::config_override::swap_vds_overlay(None);
         check(current.is_none(), "the refused snapshot was left in place");
+        fails
+    }
+
+    /// B-622: 適用が差し替えた後に panic しても、番人が巻き戻しの中で前のオーバーレイを戻す。断られたスナップショットが
+    /// 残ると、錠が毒から戻った後のリロードがそれを読んでしまう。オーバーレイと動いている設定はプロセスで 1 つなので、
+    /// 子プロセスで確かめる
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[test]
+    fn a_panicking_apply_restores_the_overlay() {
+        const CHILD_ENV: &str = "VEIL_B622_PANIC_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(panicking_apply_child(std::path::Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-b622-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::a_panicking_apply_restores_the_overlay",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（設定のファイルを書く）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[allow(clippy::disallowed_methods)]
+    fn panicking_apply_child(base: &std::path::Path) -> i32 {
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        let cfg = base.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"local\"\n",
+        )
+        .unwrap();
+        // 断られる（読み込めば誤りになる）スナップショット: 無いファイルを指す memory のルート
+        let missing = base.join("missing.html");
+        let snapshot: toml::Value = toml::from_str(&format!(
+            "[[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+            missing.to_str().unwrap()
+        ))
+        .unwrap();
+        // 差し替える前に入っているオーバーレイ（害の無い空の表）。panic の後もこれが残る
+        let before = Arc::new(toml::Value::Table(toml::map::Map::new()));
+        let none_before = crate::config_override::swap_vds_overlay(Some(before.clone()));
+        check(
+            none_before.is_none(),
+            "an overlay was installed before the test",
+        );
+
+        // 差し替えた直後（"swapped"）に panic する適用
+        let path = cfg.clone();
+        let applying = std::thread::spawn(move || {
+            crate::config::install_test_hook::set(|stage| {
+                if stage == "swapped" {
+                    panic!("the apply panicked right after its swap");
+                }
+            });
+            apply_overlay_file_side(snapshot, &path)
+        });
+        check(
+            applying.join().is_err(),
+            "the applying thread did not panic",
+        );
+        let current = crate::config_override::swap_vds_overlay(Some(before.clone()));
+        check(
+            current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &before)),
+            "the previous overlay was not restored after the apply panicked",
+        );
+
+        // 毒になった錠でも、次のリロードは動き、断られたスナップショットを見ない
+        let path = cfg.clone();
+        let r = std::thread::spawn(move || {
+            crate::config::reload_config(&path).map_err(|e| e.to_string())
+        })
+        .join();
+        check(
+            matches!(r, Ok(Ok(()))),
+            &format!("a reload after the panicking apply: {r:?}"),
+        );
+        let _ = crate::config_override::swap_vds_overlay(None);
         fails
     }
 
