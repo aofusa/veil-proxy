@@ -222,7 +222,7 @@ pub struct FixedResponse {
     pub security: Arc<SecurityConfig>,
     /// `type = "Respond"` のルートに付けた Wasm のモジュール（F-271。フィルタが `send_local_response` しなければ
     /// この固定応答を返す）。トラフィック制御の応答（フォルト・CORS・JWT）は持たない
-    pub modules: Option<Arc<Vec<crate::wasm_plugin_config::ModuleRef>>>,
+    pub modules: Option<Arc<crate::wasm_plugin_config::ModuleList>>,
 }
 
 impl FixedResponse {
@@ -244,7 +244,7 @@ impl FixedResponse {
     /// ルートの Wasm のモジュールを付ける（ロード時に 1 回。F-271）
     pub fn with_modules(
         mut self,
-        modules: Option<Arc<Vec<crate::wasm_plugin_config::ModuleRef>>>,
+        modules: Option<Arc<crate::wasm_plugin_config::ModuleList>>,
     ) -> Self {
         self.modules = modules;
         self
@@ -1015,10 +1015,12 @@ mod tests {
     fn for_worker_copies_the_module_list_and_keeps_configurations() {
         use crate::wasm_plugin_config::ModuleRef;
         let conf: Arc<[u8]> = Arc::from(&b"{}"[..]);
-        let modules = Some(Arc::new(vec![ModuleRef {
-            name: "m".to_string(),
-            configuration: Some(conf.clone()),
-        }]));
+        let modules = Some(Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+            ModuleRef {
+                name: "m".to_string(),
+                configuration: Some(conf.clone()),
+            },
+        ])));
         let check = |w: &FixedResponse, r: &FixedResponse| {
             let (wm, rm) = (w.modules.as_ref().unwrap(), r.modules.as_ref().unwrap());
             assert!(!Arc::ptr_eq(wm, rm));

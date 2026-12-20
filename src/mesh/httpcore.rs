@@ -261,6 +261,26 @@ pub fn local_reply_body(status: u16, flag: ResponseFlag) -> &'static [u8] {
     }
 }
 
+/// メッシュが自分で作った応答（ローカル応答）の `content-length` の値。`None` は書かない（B-646 の第 6 段・B-701）。
+///
+/// 本文の段はローカル応答に無い（F-348）ので、書き手が本文を書く時点で本文は決まっている。長さは書き手が本文から決め、
+/// フィルタが残した値は使わない（消した・違う値に替えた・2 つ置いたフィルタが枠付けを変えられない）。
+/// - 1xx・204: 長さも本文も持たない（RFC 9110 §8.6）。
+/// - 304: 本文を持たない。長さは 200 の応答と同じ値のときだけ書けるが、メッシュはそれを知らないので書かない。
+/// - ほか: 本文の大きさ。HEAD への応答も GET と同じ値（本文は送らない。[`local_sends_body`]）。
+pub fn local_content_length(status: u16, body_len: usize) -> Option<usize> {
+    match status {
+        100..=199 | 204 | 304 => None,
+        _ => Some(body_len),
+    }
+}
+
+/// ローカル応答の本文を送るか（B-701）。HEAD への応答（RFC 9110 §9.3.2）と、本文を持たないステータス（1xx・204・304）は
+/// 送らない。`head_req` はクライアントの要求が HEAD か（フィルタが書き換える前の値。クライアントはそれで応答を区切る）
+pub fn local_sends_body(status: u16, body_len: usize, head_req: bool) -> bool {
+    !head_req && body_len > 0 && local_content_length(status, body_len).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

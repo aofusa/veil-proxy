@@ -270,6 +270,30 @@ pub struct RequestSessions {
     /// 応答のステータス（F-336。`on_log` の context の `response.code`・`:status`。0 はまだ無い）。エンジンが応答ヘッダの段の
     /// 入口とローカル応答を決めたときに置き、プロトコルの側が送った値で上書きする（`on_request_complete_async`）
     response_status: std::cell::Cell<u16>,
+    /// 応答の出どころ（B-564。`response.code_details`）。エンジンが上流の応答・ローカル応答で置き、どれも置かなかった応答
+    /// （veil 自身の応答）はプロトコルの側が送ったステータスから選ぶ（`on_request_complete_async`）。`Copy` の印だけを
+    /// `Cell` に持ち（要求ごとの段の写しを借用の検査と enum の複製にしない）、フィルタの details の本体は別に持つ
+    code_details: std::cell::Cell<DetailsMark>,
+    /// フィルタが `send_local_response` に渡した details（`code_details` が [`DetailsMark::Filter`] のときだけ）
+    filter_details: RefCell<Option<std::sync::Arc<[u8]>>>,
+    /// 要求の大きさ（B-563。`request.size`・`request.total_size`。大きさを読めるルートでだけプロトコルの側が要求の入口で置き、
+    /// 本文の長さは本文の段が受けた本文の長さで置き直す）
+    request_sizes: std::cell::Cell<super::RequestSizes>,
+    /// ルートのモジュールのどれかが読める属性の群（[`super::attr_group`]）。要求の並びを作るときに置く
+    /// （[`crate::wasm_plugin_config::WasmModules::for_request`]）。群の無い属性の値は作らない
+    attrs: std::cell::Cell<u8>,
+}
+
+/// [`RequestSessions`] の応答の出どころの印（B-564）
+#[derive(Clone, Copy, Default)]
+enum DetailsMark {
+    /// まだ無い
+    #[default]
+    Unset,
+    /// veil の値（`via_upstream` 等）
+    Static(&'static str),
+    /// フィルタの details（本体は `filter_details`）
+    Filter,
 }
 
 pub(crate) struct SessionEntry {
@@ -326,12 +350,26 @@ impl RequestSessions {
             request_line,
             logged,
             response_status,
+            code_details,
+            filter_details,
+            request_sizes,
+            // 要求の並びを作るたびに置き直すので戻さない（`for_request`）
+            attrs,
         } = self;
         Self::finish(entries.get_mut());
         *request_info = std::cell::OnceCell::new();
         *request_line = std::cell::OnceCell::new();
         logged.set(false);
         response_status.set(0);
+        // 属性の群の値は、その群を読めるルートの要求でだけ置く（`set_request_info_and_sizes`・`count_request_body`・
+        // `set_code_details`・`set_code_details_if_unset` の呼び出し元が群を見る）ので、戻すのも同じ群のときだけでよい
+        // （既定の `allowed_properties = []` のルートは群の検査 1 回だけ）
+        let attrs = attrs.get();
+        if attrs & (super::attr_group::DETAILS | super::attr_group::SIZES) != 0 {
+            code_details.set(DetailsMark::Unset);
+            *filter_details.get_mut() = None;
+            request_sizes.set(super::RequestSizes::default());
+        }
     }
 
     /// 要求の終わり: `proxy_on_delete` していない context は、インスタンスを次に使うときに消す
@@ -343,9 +381,119 @@ impl RequestSessions {
         }
     }
 
+    /// ルートのモジュールのどれかが読める属性の群を置く（[`crate::wasm_plugin_config::WasmModules::for_request`]）
+    #[inline]
+    pub(crate) fn set_attrs(&self, attrs: u8) {
+        self.attrs.set(attrs);
+    }
+
+    /// ルートのモジュールのどれかが読める属性の群（[`super::attr_group`]）
+    #[inline]
+    pub fn attrs(&self) -> u8 {
+        self.attrs.get()
+    }
+
     /// 要求の属性を置く（B-408。2 回目以降は無視する）
+    #[inline]
     pub fn set_request_info(&self, info: super::RequestInfo) {
         let _ = self.request_info.set(info);
+    }
+
+    /// 要求の属性と大きさを置く（B-563。ルートのモジュールのどれかが大きさを読めるときだけ呼ぶ。2 回目以降は無視する）
+    pub fn set_request_info_and_sizes(&self, info: super::RequestInfo, sizes: super::RequestSizes) {
+        if self.request_info.get().is_none() {
+            self.request_sizes.set(sizes);
+        }
+        let _ = self.request_info.set(info);
+    }
+
+    /// 要求本文の段が受けた本文のバイト数を足す（B-563。Envoy の `bytesReceived`。以後の段の `request.total_size`・
+    /// `request.size` に入る）。どのモジュールも大きさを読めないルートでは何もしない
+    #[inline]
+    pub(crate) fn count_request_body(&self, len: usize) {
+        if self.attrs.get() & super::attr_group::SIZES != 0 {
+            let mut sizes = self.request_sizes.get();
+            sizes.received = sizes.received.saturating_add(len as u64);
+            sizes.body = sizes.body.max(sizes.received);
+            self.request_sizes.set(sizes);
+        }
+    }
+
+    /// 本文の全体の長さを知った（B-563。本文の全量を手元に置いてから要求の段を呼ぶ経路。要求ヘッダの段にはまだ見せず、
+    /// 本文を受け終えた後の段〈[`super::RequestSizes::finished`]〉で見せる）。どのモジュールも大きさを読めないルートでは
+    /// 何もしない
+    #[inline]
+    pub(crate) fn know_request_body(&self, len: usize) {
+        if self.attrs.get() & super::attr_group::SIZES != 0 {
+            let mut sizes = self.request_sizes.get();
+            sizes.body = sizes.body.max(len as u64);
+            self.request_sizes.set(sizes);
+        }
+    }
+
+    /// 要求の本文を受け終えた（B-563。要求トレーラの段の入口。以後の段の大きさは本文の全体）。どのモジュールも大きさを
+    /// 読めないルートでは何もしない
+    #[inline]
+    pub(crate) fn finish_request_body(&self) {
+        if self.attrs.get() & super::attr_group::SIZES != 0 {
+            self.request_sizes.set(self.request_sizes.get().finished());
+        }
+    }
+
+    /// 今の段から見える要求の大きさ（B-563。`request.size`・`request.total_size`）。応答のステータスが決まった・ログの段に
+    /// 入った後は、本文の全体（Envoy でも応答・ログの段では要求の本文を受け終えている）
+    pub(crate) fn request_sizes(&self) -> super::RequestSizes {
+        let sizes = self.request_sizes.get();
+        if self.response_status.get() != 0 || self.logged.get() {
+            sizes.finished()
+        } else {
+            sizes
+        }
+    }
+
+    /// 応答の出どころを置く（B-564。後に置いた値が勝つ。`None`・どのモジュールも `response.code_details` を読めない
+    /// ルートでは何もしない）
+    pub(crate) fn set_code_details(&self, details: Option<super::types::CodeDetails>) {
+        if self.attrs.get() & super::attr_group::DETAILS == 0 {
+            return;
+        }
+        match details {
+            None => {}
+            Some(super::types::CodeDetails::Static(s)) => {
+                self.code_details.set(DetailsMark::Static(s))
+            }
+            Some(super::types::CodeDetails::Local(b)) => {
+                *self.filter_details.borrow_mut() = Some(b);
+                self.code_details.set(DetailsMark::Filter);
+            }
+        }
+    }
+
+    /// まだ何も置いていなければ応答の出どころを置く（B-564。上流の応答・veil 自身の応答）
+    #[inline]
+    pub(crate) fn set_code_details_if_unset(&self, details: &'static str) {
+        if let DetailsMark::Unset = self.code_details.get() {
+            self.code_details.set(DetailsMark::Static(details));
+        }
+    }
+
+    /// 応答の出どころが置かれているか（B-564。要求の段では置かれていないので、段ごとの写しはこれだけで済む）
+    #[inline]
+    pub(crate) fn has_code_details(&self) -> bool {
+        !matches!(self.code_details.get(), DetailsMark::Unset)
+    }
+
+    /// 応答の出どころ（B-564。`response.code_details`）
+    pub(crate) fn code_details(&self) -> Option<super::types::CodeDetails> {
+        match self.code_details.get() {
+            DetailsMark::Unset => None,
+            DetailsMark::Static(s) => Some(super::types::CodeDetails::Static(s)),
+            DetailsMark::Filter => self
+                .filter_details
+                .borrow()
+                .clone()
+                .map(super::types::CodeDetails::Local),
+        }
     }
 
     /// 要求の属性（B-408）
@@ -428,6 +576,92 @@ impl Drop for RequestSessions {
 mod tests {
     use super::*;
 
+    /// B-563・B-564: ルートのどのモジュールも大きさ・応答の出どころを読めない（群が無い）要求は、その値を要求の状態に
+    /// 置かない（読めるモジュールのあるルートは置く）
+    #[test]
+    fn values_outside_the_route_groups_are_not_kept() {
+        use crate::wasm::attr_group::{ALL, DETAILS, SIZES};
+        use crate::wasm::types::CodeDetails;
+        for (attrs, sizes, details) in [
+            (0, false, false),
+            (SIZES, true, false),
+            (DETAILS, false, true),
+            (ALL, true, true),
+        ] {
+            let s = RequestSessions::default();
+            s.set_attrs(attrs);
+            assert_eq!(s.attrs(), attrs);
+            s.count_request_body(5);
+            s.set_code_details(Some(CodeDetails::Static("x")));
+            assert_eq!(s.request_sizes().body, if sizes { 5 } else { 0 }, "{attrs}");
+            assert_eq!(
+                s.request_sizes().received,
+                if sizes { 5 } else { 0 },
+                "{attrs}"
+            );
+            assert_eq!(s.has_code_details(), details, "{attrs}");
+        }
+    }
+
+    /// B-563: 要求の大きさの本文のバイト数は Envoy の `bytesReceived` と同じく「その段までに受けた分」: 要求ヘッダの段は
+    /// 0、本文の段は受けた分（本文の段を呼ぶたびに足す）、要求トレーラの段・応答のステータスが決まった後・ログの段は本文の
+    /// 全体（本文の全量を手元に置いてから呼ぶ経路が知らせた長さを含む）
+    #[test]
+    fn request_sizes_follow_the_phase() {
+        use crate::wasm::RequestSizes;
+        let info = || crate::wasm::RequestInfo {
+            authority: Arc::from("a.example"),
+            scheme: "https",
+            protocol: "HTTP/1.1",
+            start: std::time::Instant::now(),
+            conn: None,
+            attrs: crate::wasm::attr_group::SIZES,
+        };
+        let sizes = |content_length: u64, body: u64| RequestSizes {
+            header: 40,
+            content_length,
+            body,
+            received: 0,
+        };
+        let seen = |s: &RequestSessions| s.request_sizes().received;
+
+        // 本文を段ごとに受ける（chunked: 全体は分からない）
+        let s = RequestSessions::default();
+        s.set_attrs(crate::wasm::attr_group::SIZES);
+        s.set_request_info_and_sizes(info(), sizes(0, 0));
+        assert_eq!(seen(&s), 0);
+        s.count_request_body(3);
+        assert_eq!(seen(&s), 3);
+        s.count_request_body(4);
+        assert_eq!(seen(&s), 7);
+        s.finish_request_body();
+        assert_eq!(seen(&s), 7);
+        assert_eq!(s.request_sizes().header, 40);
+
+        // 全体を知っている（Content-Length・受け終えた本文）: 本文の段を呼ばなくても応答・ログの段は全体
+        for finish in [0, 1, 2] {
+            let s = RequestSessions::default();
+            s.set_attrs(crate::wasm::attr_group::SIZES);
+            s.set_request_info_and_sizes(info(), sizes(9, 9));
+            assert_eq!(seen(&s), 0);
+            match finish {
+                0 => s.set_response_status(200),
+                1 => s.set_logged(),
+                _ => s.finish_request_body(),
+            }
+            assert_eq!(seen(&s), 9, "{finish}");
+        }
+
+        // 本文の全量を手元に置いてから要求の段を呼ぶ: 要求ヘッダの段は 0 のまま、受け終えた後は全体
+        let s = RequestSessions::default();
+        s.set_attrs(crate::wasm::attr_group::SIZES);
+        s.set_request_info_and_sizes(info(), sizes(0, 0));
+        s.know_request_body(6);
+        assert_eq!(seen(&s), 0);
+        s.set_response_status(200);
+        assert_eq!(seen(&s), 6);
+    }
+
     #[test]
     fn per_thread_capacity_leaves_half_of_total_memories() {
         let n = worker_threads_hint();
@@ -465,19 +699,44 @@ mod tests {
         let slot = InstanceSlot::new_in_use(cfg.clone());
         let s = RequestSessions::take();
         s.insert(1, slot.clone(), 9);
-        s.set_request_info(crate::wasm::RequestInfo {
-            authority: Arc::from("a.example"),
-            scheme: "https",
-            protocol: "HTTP/1.1",
-            start: std::time::Instant::now(),
-            client_ip: Arc::from("192.0.2.7"),
-        });
+        // 大きさ（B-563）と応答の出どころ（B-564）も置く（それを読めるモジュールのルートの要求）
+        s.set_attrs(crate::wasm::attr_group::ALL);
+        s.set_request_info_and_sizes(
+            crate::wasm::RequestInfo {
+                authority: Arc::from("a.example"),
+                scheme: "https",
+                protocol: "HTTP/1.1",
+                start: std::time::Instant::now(),
+                conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                    "192.0.2.7:40000".parse().unwrap(),
+                    None,
+                    true,
+                ))),
+                attrs: crate::wasm::attr_group::ALL,
+            },
+            crate::wasm::RequestSizes {
+                header: 40,
+                content_length: 7,
+                body: 7,
+                received: 0,
+            },
+        );
+        s.count_request_body(7);
+        s.set_code_details(Some(crate::wasm::types::CodeDetails::Local(Arc::from(
+            &b"denied_by_filter"[..],
+        ))));
         s.set_request_line(&Arc::from("POST"), &Arc::from("/p"));
         s.set_logged();
         // F-336: 0 は「分からない」で、置いた値を消さない
         s.set_response_status(502);
         s.set_response_status(0);
         assert_eq!(s.response_status(), 502);
+        assert_eq!(s.request_sizes().received, 7);
+        assert_eq!(s.request_sizes().header, 40);
+        assert!(matches!(
+            s.code_details(),
+            Some(crate::wasm::types::CodeDetails::Local(ref d)) if &d[..] == b"denied_by_filter"
+        ));
         let addr = Rc::as_ptr(&s);
         // ほかに参照があるうちは使い回さない
         let other = Rc::clone(&s);
@@ -490,6 +749,11 @@ mod tests {
         assert_eq!(s.len(), 0);
         assert!(s.request_info().is_none() && s.request_line().is_none() && !s.logged());
         assert_eq!(s.response_status(), 0);
+        // 前の要求の大きさ・応答の出どころ（フィルタの details も）は残らない（B-563・B-564。次の要求が同じ群のルートでも、
+        // 前の要求の値を自分のものとして読まない）
+        assert_eq!(s.request_sizes(), crate::wasm::RequestSizes::default());
+        assert!(!s.has_code_details() && s.code_details().is_none());
+        assert!(s.filter_details.borrow().is_none());
         // 次の要求の値は置ける
         s.set_request_line(&Arc::from("GET"), &Arc::from("/g"));
         assert_eq!(&*s.request_line().unwrap().1, "/g");

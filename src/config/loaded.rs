@@ -2126,12 +2126,12 @@ pub(super) fn build_backend(
     // `resolved_modules` が未設定（安全網）の場合のみ、名前のみの `ModuleRef` を都度組み立てる。
     let modules_arc = route.resolved_modules.clone().or_else(|| {
         route.modules.as_ref().map(|names| {
-            Arc::new(
+            Arc::new(ModuleList::new(
                 names
                     .iter()
                     .map(|n| ModuleRef::from_name(n))
                     .collect::<Vec<_>>(),
-            )
+            ))
         })
     });
 
