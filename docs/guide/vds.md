@@ -47,7 +47,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | maximum retry delay |
 | `max_response_bytes` | `16777216` | reject responses (gRPC: messages) larger than this (16 MiB) |
 | `max_resources` | `10000` | reject snapshots with more resources than this |
-| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. A stop (SIGTERM, SIGINT, or `veil::shutdown()` in the library) during the wait ends veil without opening the listeners, as a normal stop (exit status 0). Useful for a Kubernetes sidecar that must not serve stale routes |
+| `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. veil does not wait, and starts with the file configuration at once, when VDS cannot start: an error in `[vds]`, or a `ca_cert`, `client_cert` or `client_key` that cannot be read (`[VDS] TLS setup failed` in the log), with either transport. If the VDS thread stops during the wait, veil logs it and starts with the file configuration without waiting for the time limit. A stop (SIGTERM, SIGINT, or `veil::shutdown()` in the library) during the wait ends veil without opening the listeners, as a normal stop (exit status 0). Useful for a Kubernetes sidecar that must not serve stale routes |
 
 Because VDS is just configuration, it also accepts `VEIL_OVERRIDE_<n>` and `--override`
 (see [Running](running.md#configuration-override-via-environment-variables-veil_override_n)), for example
@@ -441,5 +441,5 @@ Deployment, VDS control plane, Istio/Linkerd overlays) is in [`deploy/kubernetes
 | `rejected snapshot` warnings | the message is the validation error; fix the snapshot (the previous configuration is still serving) |
 | `control plane returned 401` / `grpc-status 16` | `token_file` content does not match the server's token |
 | `stream ... failed` with `HTTP 404` / `did not negotiate h2` | the control plane does not speak gRPC: set `transport = "rest"` (for example with `tools/vds/vds_server.py`) |
-| TLS errors | `ca_cert` for a private CA, the server name in the certificate, and `client_cert`/`client_key` for mTLS |
+| TLS errors | `ca_cert` for a private CA, the server name in the certificate, and `client_cert`/`client_key` for mTLS. `[VDS] TLS setup failed` at startup means one of these files could not be read; veil then started without VDS, with the file configuration |
 | snapshot ignored in a reload | it is not; the overlay is re-applied on every SIGHUP. A `-o`/`VEIL_OVERRIDE_<n>` on the same key overrides it |

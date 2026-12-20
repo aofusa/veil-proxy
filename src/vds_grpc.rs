@@ -139,11 +139,13 @@ impl State {
 
 /// TLS のコネクタ（ALPN は h2 だけ）。
 #[cfg(veil_ktls)]
-type Connector = crate::ktls_rustls::RustlsConnector;
+pub(crate) type Connector = crate::ktls_rustls::RustlsConnector;
 #[cfg(not(veil_ktls))]
-type Connector = crate::simple_tls::SimpleTlsConnector;
+pub(crate) type Connector = crate::simple_tls::SimpleTlsConnector;
 
-fn connector(cfg: &VdsConfig) -> Result<Connector, String> {
+/// TLS の準備（CA・クライアント証明書・鍵のファイルを読む）。`vds::spawn_if_enabled` が main で、VDS のスレッドを作る前に
+/// 呼ぶ（REST と同じ。失敗したら待たずに起動を続ける。B-658）
+pub(crate) fn connector(cfg: &VdsConfig) -> Result<Connector, String> {
     let opts = crate::ctrl_http::TlsOptions {
         ca_cert: Some(cfg.ca_cert.clone()),
         client_cert: Some(cfg.client_cert.clone()),
@@ -158,13 +160,14 @@ fn connector(cfg: &VdsConfig) -> Result<Connector, String> {
 }
 
 /// VDS スレッドの本体（`vds::spawn_if_enabled` から）。ファイルの仕事は `files`（Landlock の外の手伝い）へ頼む（F-345）。
-pub(crate) fn run(cfg: VdsConfig, files: crate::vds::FileHelper) {
-    crate::runtime::block_on(async move { run_async(cfg, files).await });
+/// `tls` は TLS の制御プレーンのときのコネクタ（main が準備した。B-658）
+pub(crate) fn run(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Connector>) {
+    crate::runtime::block_on(async move { run_async(cfg, files, tls).await });
     crate::runtime::shutdown_thread();
     info!("[VDS] stopped");
 }
 
-async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper) {
+async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Connector>) {
     let servers = cfg.server_list();
     let mut urls = Vec::with_capacity(servers.len());
     for s in &servers {
@@ -179,18 +182,8 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper) {
     if urls.is_empty() {
         return;
     }
-    // mTLS の CA・証明書・鍵は、ここ（スレッドの始め。ファイルを何も開けなくする前）で 1 回だけ読む（前と同じ）
-    let tls = if urls.iter().any(|u| u.tls) {
-        match connector(&cfg) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                warn!("[VDS] TLS setup failed: {}", e);
-                return;
-            }
-        }
-    } else {
-        None
-    };
+    // mTLS の CA・証明書・鍵は、main が VDS のスレッドを作る前に 1 回だけ読んだ（`tls`。B-658。以前はこのスレッドの始めで
+    // 読み、失敗すると起動が最初のスナップショットの待ちの期限まで待った）
     let node = Node {
         id: crate::vds::node_id(&cfg),
         cluster: cfg.cluster.clone(),

@@ -45,7 +45,7 @@ token_file = "/etc/veil/vds/token"
 | `retry_max_ms` | `30000` | 再試行待ちの上限 |
 | `max_response_bytes` | `16777216` | これを超える応答（gRPC はメッセージ）は拒否する（16 MiB） |
 | `max_resources` | `10000` | これを超える数のリソースを持つスナップショットは拒否する |
-| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。待っている間に停止（SIGTERM・SIGINT、ライブラリでは `veil::shutdown()`）を受けると、リスナーを開かずに、通常の停止と同じく終わります（終了コード 0）。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
+| `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。VDS を始められないとき（`[vds]` の誤り、`ca_cert`・`client_cert`・`client_key` を読めない〈ログに `[VDS] TLS setup failed`〉）は、どちらの `transport` でも待たずに、すぐにファイルの設定で開始します。待っている間に VDS のスレッドが止まったら、ログに出して、期限を待たずにファイルの設定で開始します。待っている間に停止（SIGTERM・SIGINT、ライブラリでは `veil::shutdown()`）を受けると、リスナーを開かずに、通常の停止と同じく終わります（終了コード 0）。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
 
 VDS も設定の一部なので、`VEIL_OVERRIDE_<n>` と `--override` が使えます
 （[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）。例: `VEIL_OVERRIDE_1='vds.server = "http://cp:18000"'`。
@@ -412,5 +412,5 @@ spec:
 | `rejected snapshot` の警告 | メッセージが検証エラーです。スナップショットを直してください（前の設定は動き続けています） |
 | `control plane returned 401` / `grpc-status 16` | `token_file` の内容が制御プレーンのトークンと一致していない |
 | `stream ... failed` で `HTTP 404`・`did not negotiate h2` | 制御プレーンが gRPC を話さない: `transport = "rest"` にする（例: `tools/vds/vds_server.py`） |
-| TLS エラー | プライベート CA なら `ca_cert`、証明書のサーバ名、mTLS なら `client_cert`/`client_key` |
+| TLS エラー | プライベート CA なら `ca_cert`、証明書のサーバ名、mTLS なら `client_cert`/`client_key`。起動時の `[VDS] TLS setup failed` は、これらのファイルのどれかを読めなかったという意味です。veil は VDS 無しで、ファイルの設定で開始しています |
 | リロードでスナップショットが消えた？ | 消えません。SIGHUP のたびに適用し直されます。同じキーに `-o`/`VEIL_OVERRIDE_<n>` があるとそちらが優先されます |

@@ -1865,6 +1865,81 @@ path = "{www}"
     );
 }
 
+/// B-658: 制御プレーンの TLS の準備（クライアント証明書の鍵を読む）に失敗したら、`initial_fetch_timeout_ms = 60000` でも
+/// 待たずに、error を出してファイルの設定ですぐに待ち受けを開く（gRPC・REST とも）。以前は gRPC だけ準備を VDS の
+/// スレッドの始めで行い、失敗するとスレッドは終わったまま起動が 60 秒待った（この試験の 20 秒の待ちで落ちる）。
+/// 鍵の読み込みは繋ぐ前に失敗するので、制御プレーンは要らない（`https://` のポートは誰も聞いていない）
+#[cfg(feature = "vds")]
+#[test]
+fn b658_vds_tls_setup_failure_does_not_wait() {
+    for transport in ["grpc", "rest"] {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(www.join("index.html"), "base").unwrap();
+        let (cert, _key) = write_self_signed(dir.path());
+        let missing_key = dir.path().join("no-such-client-key.pem");
+        let (port, cp_port) = (free_port(), free_port());
+        let config = format!(
+            r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+transport = "{transport}"
+server = "https://127.0.0.1:{cp_port}"
+node_id = "e2e"
+client_cert = "{cert}"
+client_key = "{key}"
+retry_initial_ms = 100
+retry_max_ms = 300
+initial_fetch_timeout_ms = 60000
+[[route]]
+[route.conditions]
+path = "/"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+            cert = tp(&cert),
+            key = tp(&missing_key),
+            www = tp(&www),
+        );
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, config).unwrap();
+        let start = std::time::Instant::now();
+        let veil = VeilProcess::spawn(&cfg, &[], &[]);
+        assert!(
+            wait_for_port(port, Duration::from_secs(20)),
+            "{transport}: the listener did not open within 20 s (the start waited for the initial snapshot); log:\n{}",
+            veil.log()
+        );
+        assert!(start.elapsed() < Duration::from_secs(20), "{transport}");
+        assert_eq!(http1_get(port, "/index.html").unwrap().text(), "base");
+        // 起動のログの行はロガーのスレッドが書くので待つ（B-638）
+        assert!(
+            wait_until(Duration::from_secs(10), || veil
+                .log()
+                .contains("[VDS] TLS setup failed")),
+            "{transport}: {}",
+            veil.log()
+        );
+        let log = veil.log();
+        assert!(
+            log.contains("no-such-client-key.pem"),
+            "{transport}: the error must name the key; log:\n{log}"
+        );
+        assert!(
+            !log.contains("waiting up to") && !log.contains("no snapshot within"),
+            "{transport}: the start must not wait; log:\n{log}"
+        );
+    }
+}
+
 /// 子プロセスを Drop で止める（VDS の制御プレーン用）。
 #[cfg(feature = "vds")]
 struct ChildGuard(std::process::Child);

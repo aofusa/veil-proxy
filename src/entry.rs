@@ -710,7 +710,8 @@ pub fn run_server(opts: ServerOptions) -> bool {
         crate::vds::InitialSnapshot::Failed => return false,
         crate::vds::InitialSnapshot::NotWaited
         | crate::vds::InitialSnapshot::Applied
-        | crate::vds::InitialSnapshot::TimedOut => {}
+        | crate::vds::InitialSnapshot::TimedOut
+        | crate::vds::InitialSnapshot::ThreadStopped { .. } => {}
     }
 
     let hostname = hostname::get()
