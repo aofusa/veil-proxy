@@ -46,10 +46,22 @@
 
 ## 確認
 
-- GitHub の ci（`fix/b713-b610-test-flag-window`）で、io_uring の単体のジョブと `mesh features` のジョブが通ること。
-- 退行を落とすこと（変異）: `reap_ready` が旗を見ずに毎回入る形 → 書き込みの前の「入らない」判定で落ちる。旗を見ても
-  入らない形（B-610 の修正の前）→ 「数回の譲りのうちに走る」判定で落ちる（割り込みの戻りでカーネルが後処理を走らせた回を
-  除く。以前と同じ）。
+- GitHub の ci（枝 `fix/b713-b610-test-flag-window`。実行 50683887082）: 全部のジョブが成功（io_uring の単体のジョブ・
+  `mesh features`・feature を絞った単体・macOS・Windows を含む）。
+- 退行を落とすこと（変異。枝 `probe/b713-mutant-always-enter` = `reap_ready` が旗を見ずに毎回入る。実行 50683902341）:
+  単体の 3 つのジョブ（`unit + integration`・`unit (feature sets outside full)`・`mesh features`）で、この試験が
+  新しい判定で落ちた:
+
+  ```
+  thread 'runtime::tests::b610_a_yield_runs_the_completion_work_the_kernel_flagged' panicked at src/runtime/mod.rs:530:17:
+  assertion `left == right` failed: a yield with nothing queued and no flagged completion entered the kernel
+  ```
+
+  同じ変異で `runtime::tests::b610_yield_with_nothing_pending_makes_no_syscall` と
+  `runtime::offload::drain_tests::the_drain_turn_follows_batches_reaped_by_yields` も落ちる（以前から）。
+- 旗を見ても入らない形（B-610 の修正の前）は、変えていない「書き込みの後、数回の譲りのうちに待ちのタスクが走る」の
+  判定が落とす（B-610 の票の変異の結果のとおり）。
+- 手元では回していない（この試験は io_uring のカーネルの順に依るので、落ちた環境 = GitHub のランナーで確かめた）。
 
 ## 関連
 
