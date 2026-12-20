@@ -1,6 +1,6 @@
 # F-345: Landlock の外に残すスレッド（設定と証明書のリロード・ACME の発行）に、専用の狭い ruleset を掛ける
 
-**状態: 実装済み（2026-12-06 起票。[B-514](../bugs/B-514-landlock-outside-threads-offload-pool.md) の改修案から。[B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md) の確かめで、リロードのスレッドに全体の ruleset を掛ける案は採らないと決めた。2026-12-13 に下の「調査」を足し、同じ日に VDS と ACME の発行だけを狭めた。下の「実装」。2026-12-14 にレビューで直した。下の「見直し」）**
+**状態: 実装済み（2026-12-06 起票。[B-514](../bugs/B-514-landlock-outside-threads-offload-pool.md) の改修案から。[B-508](../bugs/B-508-landlock-cert-dir-note-unverified.md) の確かめで、リロードのスレッドに全体の ruleset を掛ける案は採らないと決めた。2026-12-13 に下の「調査」を足し、同じ日に VDS と ACME の発行だけを狭めた。下の「実装」。2026-12-14 にレビューで直した。下の「見直し」。2026-12-20 の 4 回目のレビューで、試験の飛ばしと先の無いリンクを直した。下の「見直し（4 回目）」）**
 
 ## 背景
 
@@ -300,3 +300,48 @@ Landlock の無い構成では何も変わらない。データプレーンに�
   20 本、両方）が通った。
   戻した証拠: `RESOLVER_THREADS` を 1 にすると `a_stuck_lookup_does_not_hold_up_the_next_one` が「a second lookup waited behind the
   stuck one」で落ちる。Pebble の E2E は Docker が要るので回していない（nightly の `privileged-e2e`）。
+
+## 見直し（4 回目、2026-12-20）
+
+- Landlock の自己完結型 E2E の飛ばし: `static_root_reload_tests.rs` の `tmp_under_allowed_paths()`（`run_added_by_reload`・
+  `run_nested_root_removed`・`run_link_above_last_component` の seccomp と Landlock の版が使う）は、一時ディレクトリが既定の許可の下なら
+  `skipped` を出して返すだけで、`VEIL_E2E_REQUIRE_LANDLOCK=1` でも失敗しなかった。Linux では `privilege_tests::temp_dir_outside_the_allowed_paths`
+  （同じ変数で失敗）を通す。ほかの Unix は Landlock が無いので、今までどおり理由を出して飛ばすだけ。
+- ほかの Landlock の飛ばしを調べた（`tests/standalone/` を `enable_landlock = true`・`landlock` で引き、試験ごとに飛ばし方を見た）:
+  Landlock を掛ける自己完結型 E2E は全部、`landlock_started`（`landlock_started_within`）か `temp_dir_outside_the_allowed_paths` を通り、
+  どちらも `landlock_cannot_run` で変数を見る（`privilege_tests.rs` の `b514_`・`b508_`・`f345_`・`b657_`・`privileged_b657_`、
+  `static_root_reload_tests.rs` の `Fixture::start` → `sandbox_started`〈`b522_`・`b546_`・`b582_`・`b583_`〉・
+  `b522_symlink_switch_is_followed_on_reload_under_seccomp_and_landlock`・`run_watch_landlock`、`protocol_parity_tests.rs` の
+  `start_b508`）。子プロセスの単体（`src/security.rs` など）は `landlock_child::unavailable` で同じ変数を見る。残る `skipped:` は Landlock と
+  関係ない: root の前提（`privileged_ready`。`VEIL_E2E_REQUIRE_ROOT` を見る）、root では起こらないことの試験（`b512_` の `unshare`・
+  `running_as_root` のディレクトリの権限）、kTLS の ULP の無い核（`route_preview_tests.rs`・`standalone_e2e.rs`）。
+- 名前解決のファイルの先の無いリンク: `security::resolver_read_paths` は、ruleset を作るときに実体が分からないファイル（先の無いリンク）を
+  黙って飛ばしていたので、先が起動の後にできる構成（systemd-resolved が後から `stub-resolv.conf` を作るなど）では、後で先ができても
+  制御プレーンの名前解決のスレッドから読めなかった。今はリンクの鎖を字面で辿り（`security::dangling_link_target_dir`。相対の先はその
+  リンクのあるディレクトリから、40 回まで〈Linux の `MAXSYMLINKS` と同じ〉）、最後の先を置くディレクトリ（実体。途中のディレクトリの
+  リンクと `..` は `canonicalize` が核と同じ順に解決する）が在って `/` でなければ、そのディレクトリを許す（base の下ならもう許されて
+  いるので足さない）。何も許せないとき（ディレクトリが無い・`/`・輪）は、起動のときに 1 つ警告する（`Landlock: <ファイル> links to
+  <最後の先>, which does not exist, and veil cannot allow its directory (it is missing or is /); the control-plane name resolution will not
+  read it`。`resolver_read_paths` が文を返し、`apply_landlock` がログに出す）。リンクでない無いファイルは今までどおり黙って飛ばす（無くて
+  よいファイルがある）。
+- `/` の直下の実体: 実体が `/` の直下のファイルなら、`/` 全体でなくそのファイルだけを許す（前から）ので、名前の付け替えで置き換わると
+  読めない。`security.md`（英日）はディレクトリを許すとだけ書いていたので、この例外と先の無いリンクの扱いを書き足した
+  （`docs/dev/security-and-ops.md` も）。
+- 試験:
+  - 単体 `security::landlock_resolver_tests::resolver_paths_follow_dangling_link_chains`: 相対の鎖・`..`・ディレクトリのリンクを通る先の
+    無いリンクは、最後の先のディレクトリを許す。ディレクトリが無い・`/` の直下・輪は何も許さず、ファイルと最後の先を示す警告を 1 つ返す。
+    リンクでない無いファイルは黙って飛ばす。`/` の場合は、root でないと `/` の直下にファイルを作れないので、単体で確かめる（許さず警告）。
+  - 単体 `resolver_paths_add_the_directory_of_a_link_target_outside_the_base`: 先の無いリンクは先を置くディレクトリが入り、先が base の
+    下なら何も足さない、に直した。
+  - 子プロセスの `resolver_threads_read_only_the_name_resolution_files` に部分を足した: 先の無いリンクの鎖から作った ruleset を掛けた
+    スレッドは、掛けた後に main が作った先をリンクから読め、外は読めない。
+- 結果（2026-12-20、aofish の WSL2 の Linux 6.6。Landlock が効く。B-657 の 4 回目と合わせた木）: fmt・clippy・rustdoc・単体・自己完結型
+  E2E・特権の E2E は B-657 の「結果（4 回目）」のとおり（`security::landlock_resolver_tests::` の 4 本を io_uring・epoll・`full,api` で
+  20 回ずつ 20/20、`static_root_reload_tests::` を含む自己完結型 E2E は飛ばし無しで両方とも通り、`b582_`・`b583_` の seccomp と Landlock の
+  版を 20 回ずつ 20/20）。aofish の一時ディレクトリは許可の外なので、飛ばしの道そのものは通らない（変数で失敗させる直しは、一時
+  ディレクトリが許可の下にある環境のため）。F-345 だけの差分を 5f1e379b に当てた木でも clippy（`full`・`--no-default-features`）が
+  通った。
+  戻した証拠: 4 回目の木から、先の無いリンクの先のディレクトリを許す所だけを外す（3 回目と同じく黙って飛ばす）と、
+  `security::landlock_resolver_tests` の 4 本のうち 3 本が落ちた（`resolver_paths_follow_dangling_link_chains` と
+  `resolver_paths_add_the_directory_of_a_link_target_outside_the_base` は先のディレクトリが入らず、子プロセスの
+  `resolver_threads_read_only_the_name_resolution_files` は ruleset を掛けた後にできた先をリンクから読めない）。

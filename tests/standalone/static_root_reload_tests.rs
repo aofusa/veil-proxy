@@ -660,19 +660,28 @@ fn b546_without_watch_symlink_switch_waits_for_reload() {
     }
 }
 
-/// 一時ディレクトリが Landlock の試験で許す既定のパス（`/etc` 等）の下にあるか（あれば許可の外を作れないので試験を飛ばす）
+/// 一時ディレクトリが Landlock の試験で許す既定のパス（`/etc` 等）の下にあるか（あれば許可の外を作れないので試験を飛ばす）。
+/// Linux ではほかの Landlock の試験と同じ `privilege_tests::temp_dir_outside_the_allowed_paths` を通す
+/// （`VEIL_E2E_REQUIRE_LANDLOCK=1` なら飛ばさずに失敗）。ほかの OS は Landlock が無いので、理由を出して飛ばすだけ
 fn tmp_under_allowed_paths() -> bool {
     let tmp = std::env::temp_dir().canonicalize().unwrap();
-    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
-        if tmp.starts_with(allowed) {
-            eprintln!(
-                "skipped: the temporary directory {} is under the allowed path {allowed}",
-                tmp.display()
-            );
-            return true;
-        }
+    #[cfg(target_os = "linux")]
+    {
+        !super::privilege_tests::temp_dir_outside_the_allowed_paths(&tmp)
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
+            if tmp.starts_with(allowed) {
+                eprintln!(
+                    "skipped: the temporary directory {} is under the allowed path {allowed}",
+                    tmp.display()
+                );
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// seccomp（filter）と Landlock（読み取りの許可は試験のディレクトリと実行に要る場所だけ）の節

@@ -359,8 +359,6 @@ fn start_lookup_pool(
 /// サンドボックスが ruleset を作った後の最初の頼みの前に、全体の ruleset でなく専用の ruleset を自分に掛ける
 /// （`security::landlock_confine_resolver_thread`。名前解決の読む場所の読み取りだけ。`landlock_read_paths` に頼らない）。
 fn resolver() -> Option<&'static std::sync::mpsc::Sender<Lookup>> {
-    static RESOLVER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Lookup>>> =
-        std::sync::OnceLock::new();
     RESOLVER
         .get_or_init(|| {
             start_lookup_pool(
@@ -373,9 +371,19 @@ fn resolver() -> Option<&'static std::sync::mpsc::Sender<Lookup>> {
         .as_ref()
 }
 
+/// 制御プレーンの名前解決のスレッドへ頼みを送る口（[`resolver`] が最初の 1 回に作る）
+static RESOLVER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Lookup>>> =
+    std::sync::OnceLock::new();
+
 /// 制御プレーンの名前解決のスレッドを作っておく（冪等）。VDS・ACME のスレッドを作る所から呼ぶ（`resolver`）。
 pub fn start_resolver() {
     let _ = resolver();
+}
+
+/// 制御プレーンの名前解決のスレッドを作ったか（VDS か ACME を使う起動だけが、サンドボックスの前に作る。F-345）
+#[cfg(target_os = "linux")]
+pub(crate) fn resolver_started() -> bool {
+    RESOLVER.get().is_some()
 }
 
 // 理由付き allow: 制御プレーンの名前解決の専用スレッドで行うブロッキングな名前解決（データプレーン外）。
