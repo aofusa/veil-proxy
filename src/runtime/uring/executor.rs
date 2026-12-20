@@ -1158,10 +1158,9 @@ pub(crate) fn reap_ready() {
         let res = if pending != 0 {
             // 提出の enter から戻るときに、溜まった完了の後処理も走る
             ring.enter(pending, 0, 0)
-        } else if ring.taskrun_pending() {
-            ring.run_task_work()
         } else {
-            Ok(0)
+            // MUTANT (never merged): enter on every yield, flag or not
+            ring.run_task_work()
         };
         if let Err(e) = res {
             let _ = submit_enter_error(e);
