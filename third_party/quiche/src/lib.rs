@@ -3429,35 +3429,31 @@ impl<F: BufFactory> Connection<F> {
 
                         stream.send.ack_and_drop(offset, length);
 
-                        let priority_key = Arc::clone(&stream.priority_key);
-
                         // Only collect the stream if it is complete and not
-                        // readable or writable.
+                        // readable or stopped by the peer.
                         //
                         // If it is readable, it will get collected when
                         // stream_recv() is next used.
                         //
-                        // If it is writable, it might mean that the stream
-                        // has been stopped by the peer (i.e. a STOP_SENDING
-                        // frame is received), in which case before collecting
-                        // the stream we will need to propagate the
-                        // `StreamStopped` error to the application. It will
-                        // instead get collected when one of stream_capacity(),
-                        // stream_writable(), stream_send(), ... is next called.
-                        //
-                        // Note that we can't use `is_writable()` here because
-                        // it returns false if the stream is stopped. Instead,
-                        // since the stream is marked as writable when a
-                        // STOP_SENDING frame is received, we check the writable
-                        // queue directly instead.
-                        let is_writable = priority_key.writable.is_linked() &&
-                            // Ensure that the stream is actually stopped.
-                            stream.send.is_stopped();
+                        // veil: a stream the peer stopped (a STOP_SENDING
+                        // frame was received) is complete as soon as quiche
+                        // reset its send side, before the RESET_STREAM it
+                        // owes the peer is acknowledged, and a RESET_STREAM
+                        // lost after the stream is collected is not sent
+                        // again. Such a stream is left to the acknowledgement
+                        // of the RESET_STREAM, or, while it is linked as
+                        // writable to bring `StreamStopped` to the
+                        // application, to stream_capacity(),
+                        // stream_writable(), stream_send(), ... Upstream
+                        // skipped only the linked ones; a stream stopped after
+                        // the application wrote its FIN is no longer linked
+                        // (B-708, README.veil.md item 17).
+                        let is_stopped = stream.send.is_stopped();
 
                         let is_complete = stream.is_complete();
                         let is_readable = stream.is_readable();
 
-                        if is_complete && !is_readable && !is_writable {
+                        if is_complete && !is_readable && !is_stopped {
                             let local = stream.local;
                             self.streams.collect(stream_id, local);
                         }
@@ -3509,6 +3505,14 @@ impl<F: BufFactory> Connection<F> {
                         if is_complete && !is_readable && !is_writable {
                             let local = stream.local;
                             self.streams.collect(stream_id, local);
+                        } else {
+                            // veil: nothing is left to send or retransmit on
+                            // the send side, so a receive side the application
+                            // stopped reading may let the stream go when it
+                            // finishes later, once the application was told
+                            // of a stop (B-708, README.veil.md item 17;
+                            // `Stream::is_drained_and_complete()`).
+                            stream.send.set_reset_acked();
                         }
                     },
 
@@ -5590,6 +5594,10 @@ impl<F: BufFactory> Connection<F> {
             if is_complete && !is_readable {
                 let local = stream.local;
                 self.streams.collect(stream_id, local);
+            } else {
+                // veil: the application is told now (B-708, README.veil.md
+                // item 17).
+                self.unlink_stopped_stream(stream_id);
             }
 
             return Err(Error::StreamStopped(e));
@@ -5903,6 +5911,10 @@ impl<F: BufFactory> Connection<F> {
                     if stream.is_complete() && !stream.is_readable() {
                         let local = stream.local;
                         self.streams.collect(stream_id, local);
+                    } else {
+                        // veil: the application is told now (B-708,
+                        // README.veil.md item 17).
+                        self.unlink_stopped_stream(stream_id);
                     }
 
                     return Err(Error::StreamStopped(e));
@@ -5916,6 +5928,21 @@ impl<F: BufFactory> Connection<F> {
         };
 
         Err(Error::InvalidStreamState(stream_id))
+    }
+
+    /// veil: takes a stream out of the writable set when the application is
+    /// told that the peer stopped its send side. Left linked, it would keep
+    /// the acknowledgement of our RESET_STREAM, and the peer's end of a
+    /// receive side the application stopped reading, from collecting the
+    /// stream (B-708, README.veil.md item 17). Cold and out of line, so that
+    /// the paths of streams that were not stopped stay as they were.
+    #[cold]
+    #[inline(never)]
+    fn unlink_stopped_stream(&mut self, stream_id: u64) {
+        if let Some(stream) = self.streams.get(stream_id) {
+            let priority_key = Arc::clone(&stream.priority_key);
+            self.streams.remove_writable(&priority_key);
+        }
     }
 
     /// Returns the next stream that has data to read.
@@ -8071,6 +8098,12 @@ impl<F: BufFactory> Connection<F> {
 
                 let was_writable = stream.is_writable();
 
+                // veil: whether the application had written the FIN. Read it
+                // before `stop()`, which sets the final size and makes
+                // `is_fin()` true in every case (B-708, README.veil.md item
+                // 17).
+                let fin_written = stream.send.is_fin();
+
                 let priority_key = Arc::clone(&stream.priority_key);
 
                 // Try stopping the stream.
@@ -8115,7 +8148,15 @@ impl<F: BufFactory> Connection<F> {
 
                     self.streams.insert_reset(stream_id, error_code, final_size);
 
-                    if !was_writable {
+                    // veil: the writable link only brings `StreamStopped` to
+                    // an application that is still writing. One that wrote
+                    // the FIN has nothing left to write and does not look at
+                    // the stream again, and a linked stream is never
+                    // collected by the acknowledgements, so it stayed until
+                    // the connection ended. Unlinked, the acknowledgement of
+                    // the RESET_STREAM collects it (B-708, README.veil.md
+                    // item 17).
+                    if !was_writable && !fin_written {
                         self.streams.insert_writable(&priority_key);
                     }
 

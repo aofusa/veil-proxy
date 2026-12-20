@@ -121,6 +121,10 @@ where
     /// Whether the stream's send-side has been shut down.
     shutdown: bool,
 
+    /// veil: whether the peer acknowledged the RESET_STREAM for this send
+    /// side (B-708, README.veil.md item 17).
+    reset_acked: bool,
+
     /// Ranges of data offsets that have been acked.
     acked: ranges::RangeSet,
 
@@ -520,6 +524,21 @@ impl<F: BufFactory> SendBuf<F> {
     /// Returns true if the stream was shut down.
     pub fn is_shutdown(&self) -> bool {
         self.shutdown
+    }
+
+    /// veil: records that the peer acknowledged the RESET_STREAM for this
+    /// send side, which then has nothing left to send or retransmit (B-708,
+    /// README.veil.md item 17).
+    #[inline]
+    pub fn set_reset_acked(&mut self) {
+        self.reset_acked = true;
+    }
+
+    /// veil: returns true if the peer acknowledged the RESET_STREAM for this
+    /// send side (B-708, README.veil.md item 17).
+    #[inline]
+    pub fn is_reset_acked(&self) -> bool {
+        self.reset_acked
     }
 
     /// Returns true if there is no data.

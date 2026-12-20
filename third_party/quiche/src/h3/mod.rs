@@ -8529,6 +8529,275 @@ mod tests {
     fn b700_body_with_fin_after_the_answer_returns_the_credit() {
         b700_body_after_the_answer(true);
     }
+
+    /// B-708: the client stops responses whose FIN the server wrote before
+    /// the client got them: GET requests (`drained` false, trigger (b)), or
+    /// requests whose body the server stopped reading when it answered, the
+    /// client's STOP_SENDING and RESET_STREAM in one packet (`drained`,
+    /// trigger (a)). The streams are collected once the client acknowledged
+    /// the server's RESET_STREAM: the client's credit comes back and the
+    /// HTTP/3 entries go (README.veil.md items 15 and 17). Before B-708 the
+    /// client could open `B695_WINDOW` requests.
+    fn b708_stopped_before_the_response(drained: bool) {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+        let mut opened = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            let mut ids = Vec::new();
+
+            for _ in 0..B695_WINDOW {
+                match s.client.send_request(
+                    &mut s.pipe.client,
+                    &b695_request(),
+                    !drained,
+                ) {
+                    Ok(id) => ids.push(id),
+
+                    Err(e) => panic!(
+                        "drained {drained}: the client opened {opened} \
+                         requests, then {e:?} (HTTP/3 entries {}, transport \
+                         streams {})",
+                        s.server.stream_entries(),
+                        s.pipe.server.streams.len(),
+                    ),
+                }
+
+                opened += 1;
+            }
+
+            if drained {
+                for &id in &ids {
+                    s.client
+                        .send_body(&mut s.pipe.client, id, b"body", false)
+                        .unwrap();
+                }
+            }
+
+            s.advance().ok();
+
+            // The server answers each request with the FIN and, `drained`,
+            // stops reading its body (veil's answered request, B-368).
+            loop {
+                match s.server.poll(&mut s.pipe.server) {
+                    Ok((id, Event::Headers { .. })) => {
+                        assert!(ids.contains(&id));
+
+                        s.server
+                            .send_response(
+                                &mut s.pipe.server,
+                                id,
+                                &b695_response(),
+                                true,
+                            )
+                            .unwrap();
+                    },
+
+                    Ok((id, Event::Data)) => {
+                        assert!(drained && s.pipe.server.stream_fin_written(id));
+
+                        s.pipe
+                            .server
+                            .stream_shutdown(id, crate::Shutdown::Read, 0x100)
+                            .unwrap();
+                    },
+
+                    Ok(_) => (),
+
+                    Err(Error::Done) => break,
+
+                    Err(e) => panic!("server poll: {e:?}"),
+                }
+            }
+
+            peak = peak.max(s.server.stream_entries());
+
+            // The responses are on their way; the client cancels the
+            // requests before it gets them.
+            let response = crate::test_utils::emit_flight(&mut s.pipe.server)
+                .unwrap();
+
+            for &id in &ids {
+                assert!(s.pipe.server.stream_fin_written(id));
+
+                s.pipe
+                    .client
+                    .stream_shutdown(id, crate::Shutdown::Read, 0x10c)
+                    .unwrap();
+
+                if drained {
+                    s.pipe
+                        .client
+                        .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                        .unwrap();
+                }
+            }
+
+            let stop = crate::test_utils::emit_flight(&mut s.pipe.client)
+                .unwrap();
+            crate::test_utils::process_flight(&mut s.pipe.server, stop)
+                .unwrap();
+            crate::test_utils::process_flight(&mut s.pipe.client, response)
+                .unwrap();
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(
+            &s,
+            base,
+            peak,
+            &format!("stopped before the response, drained {drained}"),
+        );
+        assert_eq!(s.pipe.client.peer_streams_left_bidi(), B695_WINDOW);
+    }
+
+    #[test]
+    fn b708_get_stopped_before_the_response_returns_the_credit() {
+        b708_stopped_before_the_response(false);
+    }
+
+    #[test]
+    fn b708_drained_request_stopped_before_the_response_returns_the_credit() {
+        b708_stopped_before_the_response(true);
+    }
+
+    /// B-708 (review b708-2): veil's order through the HTTP/3 layer. The
+    /// server streams a response (no FIN) to a request whose body it read;
+    /// the client stops the response; the server's next `send_body()`
+    /// returns `StreamStopped` (from `stream_capacity()`), and the server
+    /// stops reading the request. The client answers the server's
+    /// RESET_STREAM and STOP_SENDING with one packet that carries the ACK of
+    /// the RESET_STREAMs and its own RESET_STREAMs: the acknowledgement
+    /// collects the streams, which the report unlinked, and the HTTP/3
+    /// entries go at the next poll (README.veil.md items 15 and 17). Before,
+    /// the streams stayed linked and the client could open `B695_WINDOW`
+    /// requests.
+    #[test]
+    fn b708_told_streams_answered_in_one_packet_return_the_credit() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+        let mut opened = 0;
+        let mut buf = [0; 256];
+
+        for _ in 0..256 / B695_WINDOW {
+            let mut ids = Vec::new();
+
+            for _ in 0..B695_WINDOW {
+                match s.client.send_request(
+                    &mut s.pipe.client,
+                    &b695_request(),
+                    false,
+                ) {
+                    Ok(id) => ids.push(id),
+
+                    Err(e) => panic!(
+                        "the client opened {opened} requests, then {e:?} \
+                         (HTTP/3 entries {}, transport streams {})",
+                        s.server.stream_entries(),
+                        s.pipe.server.streams.len(),
+                    ),
+                }
+
+                opened += 1;
+            }
+
+            for &id in &ids {
+                s.client
+                    .send_body(&mut s.pipe.client, id, b"body", false)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            // The server reads the request bodies and starts each response.
+            loop {
+                match s.server.poll(&mut s.pipe.server) {
+                    Ok((id, Event::Headers { .. })) => {
+                        assert!(ids.contains(&id));
+
+                        s.server
+                            .send_response(
+                                &mut s.pipe.server,
+                                id,
+                                &b695_response(),
+                                false,
+                            )
+                            .unwrap();
+                        s.server
+                            .send_body(&mut s.pipe.server, id, b"part", false)
+                            .unwrap();
+                    },
+
+                    Ok((id, Event::Data)) => while s
+                        .server
+                        .recv_body(&mut s.pipe.server, id, &mut buf)
+                        .is_ok()
+                    {},
+
+                    Ok(_) => (),
+
+                    Err(Error::Done) => break,
+
+                    Err(e) => panic!("server poll: {e:?}"),
+                }
+            }
+
+            s.advance().ok();
+
+            for &id in &ids {
+                s.pipe
+                    .client
+                    .stream_shutdown(id, crate::Shutdown::Read, 0x10c)
+                    .unwrap();
+            }
+
+            let stop = crate::test_utils::emit_flight(&mut s.pipe.client)
+                .unwrap();
+            crate::test_utils::process_flight(&mut s.pipe.server, stop)
+                .unwrap();
+
+            for &id in &ids {
+                assert_eq!(
+                    s.server.send_body(&mut s.pipe.server, id, b"more", false),
+                    Err(Error::TransportError(crate::Error::StreamStopped(
+                        0x10c
+                    )))
+                );
+
+                let stream = s.pipe.server.streams.get(id).unwrap();
+                assert!(!stream.priority_key.writable.is_linked());
+
+                s.pipe
+                    .server
+                    .stream_shutdown(id, crate::Shutdown::Read, 0x100)
+                    .unwrap();
+            }
+
+            let flight = crate::test_utils::emit_flight(&mut s.pipe.server)
+                .unwrap();
+            crate::test_utils::process_flight(&mut s.pipe.client, flight)
+                .unwrap();
+
+            let answer = crate::test_utils::emit_flight(&mut s.pipe.client)
+                .unwrap();
+            assert_eq!(answer.len(), 1, "the client's answer: one packet");
+            crate::test_utils::process_flight(&mut s.pipe.server, answer)
+                .unwrap();
+
+            assert!(
+                ids.iter().all(|&id| s.pipe.server.streams.is_collected(id)),
+                "after {opened} requests: collected by the acknowledgement"
+            );
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "told, then the ACK and the reset");
+        assert_eq!(s.pipe.client.peer_streams_left_bidi(), B695_WINDOW);
+    }
 }
 
 #[cfg(feature = "ffi")]

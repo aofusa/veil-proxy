@@ -317,6 +317,16 @@
   送る側を閉じる）を足すときは、`initial_max_streams_bidi` を超える数の要求をその経路で終え、次の要求を開けること（クライアントの
   `peer_streams_left_bidi()` が戻ること）を単体試験で確かめる（`b700_stopping_an_answered_request_keeps_the_connection_usable` の形）。
   quiche を更新したら quiche の `tests::b700_*`・`h3::tests::b700_*` で確かめる。
+- 相手が STOP_SENDING で止めたストリーム（応答の FIN を書いた後・届く前の取り消しを含む）は、vendoring の quiche が、こちらの
+  RESET_STREAM の ACK で片付ける（FIN を書いた後に止められたものは書ける側の表に入れない。STREAM の ACK では片付けない。
+  README.veil.md の 17。B-708）。veil の `handle_writable_streams` で、追跡していない書けるストリームに `stream_capacity` などを
+  呼んで片付けさせない（`StreamStopped` の枝が RESET_STREAM の ACK の前に片付け、失われた RESET_STREAM が送り直されない）。試験で
+  止められたストリームの様子を `stream_capacity`・`stream_writable` で確かめない（同じ枝がストリームを片付け、直す前の不具合も
+  隠す）。届いたかは `stats()` の `stopped_stream_count_remote` などで見る。`StreamStopped` を一度返した止められたストリームは
+  書ける側の表から外れ（`writable()` に二度は出ない）、その後の片付けで `stream_capacity()` は `InvalidStreamState`、
+  `stream_send()` は `Done` になる。veil は最初の `StreamStopped` で応答を終える（2 回目の `StreamStopped` を待つ形にしない）。
+  quiche を更新したら quiche の `tests::b708_*`・`h3::tests::b708_*` と veil の
+  `b708_requests_stopped_before_the_response_keep_the_connection_usable` で確かめる。
 - quiche へ送り直す処理を、ループの 1 周ごとにパケットを出す形にしない。送れない送信で quiche が積む制御フレーム（DATA_BLOCKED
   等）は、送ったパケットで接続がダーティに戻ってまた送り直す空回りになる（B-649。vendoring の quiche は DATA_BLOCKED を接続の
   上限ごとに 1 回にした）。送り直しの経路を足すときは、送れない間の駆動と `send()` を繰り返してもパケットが出ないことを単体試験で
@@ -334,7 +344,7 @@
 ## プロトコル準拠・vendoring の差分
 
 - HTTP/3 のリクエストは `h3_check_field_section` で RFC 9114 §4.3.1 を検査する（quiche の h3 層は検査しない。B-100）。
-  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計・DATA_BLOCKED を接続の上限ごとに 1 回・FIN の後のリセットをリセットとして返す・送信の側に FIN を書いたかを副作用なしに尋ねる・トランスポートが片付けたストリームの h3 の項目を消す・読むのをやめたストリームを受け取る側が後で終わったときに片付ける）は `third_party/quiche/README.veil.md`。
+  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計・DATA_BLOCKED を接続の上限ごとに 1 回・FIN の後のリセットをリセットとして返す・送信の側に FIN を書いたかを副作用なしに尋ねる・トランスポートが片付けたストリームの h3 の項目を消す・読むのをやめたストリームを受け取る側が後で終わったときに片付ける・相手が止めたストリームを RESET_STREAM の ACK で片付ける）は `third_party/quiche/README.veil.md`。
 - 不正なプリフェースや拒否する接続は、未読データを残して close しない（RST になり相手は GOAWAY を読めない）。
   送信側を閉じて上限付きで読み捨ててから閉じる（B-102）。
 - 平文のリスナーの判別は、要求行の形（メソッドのトークン SP 要求先 SP `HTTP/1.`）に見えている分が合うものだけを HTTP/1.1 とし、

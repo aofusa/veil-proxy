@@ -3123,7 +3123,12 @@ fn stop_sending_stream_ack_race(
     assert_eq!(r.next(), Some(0));
     assert_eq!(r.next(), None);
 
-    assert_eq!(pipe.server.stream_send(0, b"world", true), Ok(5));
+    // veil: the server leaves the stream open. A stream the peer stops after
+    // the application wrote the FIN is not linked as writable, and the
+    // acknowledgement of the RESET_STREAM collects it (B-708, README.veil.md
+    // item 17; `b708_*`). This test keeps the race for an application that
+    // is still writing.
+    assert_eq!(pipe.server.stream_send(0, b"world", false), Ok(5));
 
     // Client receives STREAM frame but doesn't ack yet.
     let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
@@ -11066,8 +11071,13 @@ enum B700Order {
     /// of its own, then the client's RESET_STREAM arrives.
     StopThenAck,
     /// The server stops reading, the client's RESET_STREAM arrives, then the
-    /// response FIN is acknowledged.
+    /// response FIN is acknowledged. The stream stays until that
+    /// acknowledgement.
     StopThenResetThenAck,
+    /// The server stops reading; the client stops the response (STOP_SENDING)
+    /// before it resets its side. The stream stays until the client
+    /// acknowledged the server's RESET_STREAM (B-708).
+    PeerStopThenReset,
     /// The response FIN is acknowledged, the server stops reading but the
     /// STOP_SENDING is lost (quiche does not send it again), then the
     /// client's FIN arrives: no RESET_STREAM follows.
@@ -11242,7 +11252,73 @@ fn b700_end(pipe: &mut test_utils::Pipe, order: B700Order, ids: &[u64]) {
             let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
 
             test_utils::process_flight(&mut pipe.server, reset).unwrap();
+
+            // The response FIN is written, not acknowledged.
+            for &id in ids {
+                assert!(pipe.server.stream_fin_written(id));
+                assert!(!pipe.server.streams.is_collected(id), "{id}");
+            }
+
             test_utils::process_flight(&mut pipe.server, ack).unwrap();
+
+            for &id in ids {
+                assert!(pipe.server.streams.is_collected(id), "{id}");
+            }
+        },
+
+        B700Order::PeerStopThenReset => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            for &id in ids {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+
+            // The client has not seen the response: its STOP_SENDING and the
+            // RESET_STREAM that answers the server's come in one packet, in
+            // this order.
+            let stop = test_utils::emit_flight(&mut pipe.server).unwrap();
+            test_utils::process_flight(&mut pipe.client, stop).unwrap();
+
+            for &id in ids {
+                pipe.client
+                    .stream_shutdown(id, Shutdown::Read, 9)
+                    .unwrap();
+            }
+
+            let stop_and_reset = test_utils::emit_flight(&mut pipe.client).unwrap();
+            test_utils::process_flight(&mut pipe.server, stop_and_reset).unwrap();
+
+            for &id in ids {
+                let stream = pipe.server.streams.get(id).unwrap();
+                assert!(stream.send.is_stopped() && stream.is_complete());
+                assert!(!pipe.server.streams.is_collected(id), "{id}");
+            }
+
+            let server_reset = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            // The response FIN is acknowledged, the server's RESET_STREAM is
+            // not.
+            test_utils::process_flight(&mut pipe.client, response).unwrap();
+            let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+            test_utils::process_flight(&mut pipe.server, ack).unwrap();
+
+            for &id in ids {
+                assert!(!pipe.server.streams.is_collected(id), "{id}");
+            }
+
+            test_utils::process_flight(&mut pipe.client, server_reset).unwrap();
+            let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+            test_utils::process_flight(&mut pipe.server, ack).unwrap();
+
+            for &id in ids {
+                assert!(pipe.server.streams.is_collected(id), "{id}");
+            }
         },
 
         B700Order::LostStopThenFin => {
@@ -11337,6 +11413,11 @@ fn b700_stop_then_reset_then_ack_returns_the_credit() {
 }
 
 #[test]
+fn b700_peer_stop_then_reset_returns_the_credit() {
+    b700_run(B700Order::PeerStopThenReset);
+}
+
+#[test]
 fn b700_fin_into_a_drained_stream_returns_the_credit() {
     b700_run(B700Order::LostStopThenFin);
 }
@@ -11386,4 +11467,821 @@ fn b700_reset_send_side_waits_for_the_reset_ack() {
     pipe.advance().unwrap();
 
     assert!(pipe.server.streams.is_collected(0));
+}
+
+// veil: B-708 (README.veil.md item 17). A stream the peer stopped
+// (STOP_SENDING) after the application wrote the FIN is not linked as
+// writable, the acknowledgement of a STREAM frame does not collect a stopped
+// stream, and the acknowledgement of the RESET_STREAM quiche sends in answer
+// is recorded for a receive side that finishes later.
+
+/// B-708: a connection like `b700_run()`'s (a window of `B700_WINDOW`
+/// streams each way).
+fn b708_pipe() -> test_utils::Pipe {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config.set_application_protos(&[b"proto1"]).unwrap();
+    config.set_initial_max_data(1_000_000);
+    config.set_initial_max_stream_data_bidi_local(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+    config.set_initial_max_stream_data_uni(100_000);
+    config.set_initial_max_streams_bidi(B700_WINDOW);
+    config.set_initial_max_streams_uni(B700_WINDOW);
+    config.set_max_idle_timeout(180_000);
+    config.verify_peer(false);
+    config.set_ack_delay_exponent(8);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    pipe
+}
+
+/// B-708: checks that the server's stream 0 is collected (`collected`) or
+/// kept, with the stream count and the bidirectional credit the server will
+/// give back to match.
+fn b708_check(pipe: &mut test_utils::Pipe, collected: bool, what: &str) {
+    let expected = if collected {
+        (0, B700_WINDOW + 1, true)
+    } else {
+        (1, B700_WINDOW, false)
+    };
+
+    assert_eq!(
+        (
+            pipe.server.streams.len(),
+            pipe.server.streams.max_streams_bidi_next(),
+            pipe.server.streams.is_collected(0),
+        ),
+        expected,
+        "{what}: (server streams, credit, collected)"
+    );
+}
+
+/// B-708: whether a flight of the server carries a RESET_STREAM for stream 0
+/// (decoded from copies: the client may have collected its stream, and then
+/// does not count a RESET_STREAM it gets).
+fn b708_carries_reset(
+    pipe: &mut test_utils::Pipe, flight: &[(Vec<u8>, SendInfo)],
+) -> bool {
+    flight.iter().any(|(pkt, _)| {
+        let mut pkt = pkt.clone();
+
+        test_utils::decode_pkt(&mut pipe.client, &mut pkt)
+            .unwrap()
+            .iter()
+            .any(|f| matches!(f, frame::Frame::ResetStream { stream_id: 0, .. }))
+    })
+}
+
+/// B-708: the client ends its side of stream 0 and the server gets it: a FIN
+/// that the server reads (`read`), or a RESET_STREAM on the stream the server
+/// stopped reading.
+fn b708_client_end(pipe: &mut test_utils::Pipe, read: bool) {
+    if read {
+        pipe.client.stream_send(0, b"end", true).unwrap();
+    } else {
+        pipe.client.stream_shutdown(0, Shutdown::Write, 7).unwrap();
+    }
+
+    let end = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, end).unwrap();
+
+    if read {
+        let mut buf = [0; 16];
+        assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, true)));
+    } else {
+        assert!(pipe.server.streams.get(0).is_none_or(|s| !s.is_readable()));
+    }
+}
+
+/// B-708: how the application left the stream the peer stopped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B708State {
+    /// The peer stopped the stream before the application wrote the FIN,
+    /// and the application has not looked since: it stays linked as
+    /// writable, to bring `StreamStopped` to the application.
+    Linked,
+    /// As `Linked`, then `stream_capacity()` returned `StreamStopped`: the
+    /// report unlinked the stream.
+    Told,
+    /// As `Told`, through `stream_send()`.
+    Sent,
+    /// As `Linked`, then the application took the stream from
+    /// `stream_writable_next()`, which unlinks it, and `stream_send()`
+    /// returned `StreamStopped`.
+    Seen,
+    /// The application wrote the FIN before the STOP_SENDING arrived (not
+    /// acknowledged): not linked (before B-708 it was linked, and stayed),
+    /// and nothing to tell.
+    FinWritten,
+}
+
+/// B-708: when the receive side of the stopped stream finishes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B708End {
+    BeforeStop,
+    BeforeResetAck,
+    AfterResetAck,
+}
+
+/// B-708: the steps of `b708_stopped()`, in order.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum B708Step {
+    EndBeforeStop,
+    Stop,
+    /// `Told`, `Sent`, `Seen`: the application learns of the stop.
+    Look,
+    EndBeforeResetAck,
+    /// `FinWritten`: the client gets the response and acknowledges its FIN
+    /// (a STREAM frame).
+    ResponseAck,
+    ResetAck,
+    EndAfterResetAck,
+    /// `Linked`: the application calls `stream_capacity()`.
+    LinkedLook,
+}
+
+/// B-708: the steps of a row of `b708_stopped()`.
+fn b708_steps(state: B708State, end: B708End) -> Vec<B708Step> {
+    let mut steps = Vec::new();
+
+    if end == B708End::BeforeStop {
+        steps.push(B708Step::EndBeforeStop);
+    }
+
+    steps.push(B708Step::Stop);
+
+    if matches!(state, B708State::Told | B708State::Sent | B708State::Seen) {
+        steps.push(B708Step::Look);
+    }
+
+    if end == B708End::BeforeResetAck {
+        steps.push(B708Step::EndBeforeResetAck);
+    }
+
+    if state == B708State::FinWritten {
+        steps.push(B708Step::ResponseAck);
+    }
+
+    steps.push(B708Step::ResetAck);
+
+    if end == B708End::AfterResetAck {
+        steps.push(B708Step::EndAfterResetAck);
+    }
+
+    if state == B708State::Linked {
+        steps.push(B708Step::LinkedLook);
+    }
+
+    steps
+}
+
+/// B-708: the step that collects the stream (the table in the ticket).
+fn b708_collector(state: B708State, end: B708End, read: bool) -> B708Step {
+    match (end, read) {
+        // The stream is complete when the STOP_SENDING arrives: the
+        // application's look collects it, and the acknowledgement of the
+        // RESET_STREAM one with nothing to tell.
+        (B708End::BeforeStop, _) => match state {
+            B708State::Linked => B708Step::LinkedLook,
+            B708State::FinWritten => B708Step::ResetAck,
+            _ => B708Step::Look,
+        },
+
+        // The application's read of the end (`stream_recv()`, upstream).
+        (B708End::BeforeResetAck, true) => B708Step::EndBeforeResetAck,
+        (B708End::AfterResetAck, true) => B708Step::EndAfterResetAck,
+
+        // Drained: a stream the application has not been told of is left to
+        // its look. The acknowledgement of the RESET_STREAM collects the
+        // others when the end came first, and the end (the acknowledgement
+        // recorded) when it came later.
+        (_, false) if state == B708State::Linked => B708Step::LinkedLook,
+        (B708End::BeforeResetAck, false) => B708Step::ResetAck,
+        (B708End::AfterResetAck, false) => B708Step::EndAfterResetAck,
+    }
+}
+
+/// B-708: whether the application of a row has been told of the stop after
+/// `step`, or has nothing to be told (it wrote the FIN).
+fn b708_told(state: B708State, step: B708Step) -> bool {
+    match state {
+        B708State::Linked => step >= B708Step::LinkedLook,
+        B708State::FinWritten => true,
+        _ => step >= B708Step::Look,
+    }
+}
+
+/// B-708: one run of `b708_stopped()`.
+struct B708Run {
+    pipe: test_utils::Pipe,
+    state: B708State,
+    end: B708End,
+    read: bool,
+    collector: B708Step,
+    probe: Option<B708Step>,
+    /// The probe told the application of the stop: the rest of the run
+    /// checks only that the stream ends collected.
+    probed: bool,
+    ctx: String,
+}
+
+impl B708Run {
+    /// Checks the stream after `step`: kept until the collector, collected
+    /// from then on. At the probe's step, looks as an application would.
+    fn after(&mut self, step: B708Step) {
+        let what = format!("{}, {step:?}", self.ctx);
+
+        if !self.probed {
+            b708_check(&mut self.pipe, step >= self.collector, &what);
+        }
+
+        if self.probe == Some(step) {
+            self.look(step, &what);
+        }
+    }
+
+    /// The application calls `stream_capacity()` after `step`. It gets `Ok`
+    /// before the stop and `StreamStopped` until the stream is collected (the
+    /// report unlinks it). Once collected, `InvalidStreamState` (and `Done`
+    /// from `stream_send()`): for an application that was told or had
+    /// nothing to tell, or, as upstream, one that read the end of a linked
+    /// stream.
+    fn look(&mut self, step: B708Step, what: &str) {
+        let collected = step >= self.collector;
+        let cap = self.pipe.server.stream_capacity(0);
+
+        match cap {
+            Ok(_) => assert!(step < B708Step::Stop, "{what}: {cap:?}"),
+
+            Err(Error::StreamStopped(9)) => {
+                assert!(step >= B708Step::Stop && !collected, "{what}: {cap:?}");
+                assert!(
+                    self.pipe
+                        .server
+                        .streams
+                        .get(0)
+                        .is_none_or(|s| !s.priority_key.writable.is_linked()),
+                    "{what}: linked after the report"
+                );
+
+                self.probed = true;
+            },
+
+            Err(Error::InvalidStreamState(0)) => {
+                let upstream_read = self.state == B708State::Linked &&
+                    self.read &&
+                    self.end != B708End::BeforeStop;
+
+                assert!(collected, "{what}: {cap:?}");
+                assert!(
+                    b708_told(self.state, step) || upstream_read,
+                    "{what}: {cap:?} for an application that was not told"
+                );
+                assert_eq!(
+                    self.pipe.server.stream_send(0, b"more", false),
+                    Err(Error::Done),
+                    "{what}"
+                );
+            },
+
+            _ => panic!("{what}: {cap:?}"),
+        }
+    }
+}
+
+/// B-708: the client opens stream 0 and the server, which stops reading it
+/// unless `read`, leaves it in `state` when the client stops the response;
+/// the client's side ends at `end`. Checks after every step that the stream
+/// is kept until the step `b708_collector()` names, and collected from then
+/// on. With `probe`, the application looks after that step
+/// (`B708Run::look()`), and the run checks that the stream ends collected.
+fn b708_stopped(
+    state: B708State, end: B708End, read: bool, probe: Option<B708Step>,
+) {
+    let mut run = B708Run {
+        pipe: b708_pipe(),
+        state,
+        end,
+        read,
+        collector: b708_collector(state, end, read),
+        probe,
+        probed: false,
+        ctx: format!("{state:?}, end {end:?}, read {read}, probe {probe:?}"),
+    };
+    let ctx = run.ctx.clone();
+    let mut buf = [0; 16];
+
+    run.pipe.client.stream_send(0, b"req", false).unwrap();
+    run.pipe.advance().unwrap();
+    assert_eq!(run.pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+
+    if !read {
+        // The STOP_SENDING is lost (quiche does not send it again): the
+        // client's side ends when the test says.
+        run.pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+        test_utils::emit_flight(&mut run.pipe.server).unwrap();
+    }
+
+    let response = if state == B708State::FinWritten {
+        run.pipe.server.stream_send(0, b"resp", true).unwrap();
+        Some(test_utils::emit_flight(&mut run.pipe.server).unwrap())
+    } else {
+        run.pipe.server.stream_send(0, b"part", false).unwrap();
+        run.pipe.advance().unwrap();
+        None
+    };
+
+    b708_check(&mut run.pipe, false, &format!("{ctx}, response"));
+
+    if end == B708End::BeforeStop {
+        b708_client_end(&mut run.pipe, read);
+        run.after(B708Step::EndBeforeStop);
+    }
+
+    // The client stops the response it has not received the end of.
+    run.pipe.client.stream_shutdown(0, Shutdown::Read, 9).unwrap();
+    let stop = test_utils::emit_flight(&mut run.pipe.client).unwrap();
+    test_utils::process_flight(&mut run.pipe.server, stop).unwrap();
+
+    let stream = run.pipe.server.streams.get(0).unwrap();
+    assert!(stream.send.is_stopped(), "{ctx}");
+    assert_eq!(
+        stream.priority_key.writable.is_linked(),
+        state != B708State::FinWritten,
+        "{ctx}: linked as writable"
+    );
+    run.after(B708Step::Stop);
+
+    if !run.probed {
+        let told = match state {
+            B708State::Told => Some(run.pipe.server.stream_capacity(0)),
+
+            B708State::Sent =>
+                Some(run.pipe.server.stream_send(0, b"more", false)),
+
+            B708State::Seen => {
+                assert_eq!(run.pipe.server.stream_writable_next(), Some(0));
+                Some(run.pipe.server.stream_send(0, b"more", false))
+            },
+
+            B708State::Linked | B708State::FinWritten => None,
+        };
+
+        if let Some(told) = told {
+            assert_eq!(told, Err(Error::StreamStopped(9)), "{ctx}");
+            assert!(
+                run.pipe
+                    .server
+                    .streams
+                    .get(0)
+                    .is_none_or(|s| !s.priority_key.writable.is_linked()),
+                "{ctx}: linked after the report"
+            );
+
+            run.after(B708Step::Look);
+        }
+    }
+
+    let reset = test_utils::emit_flight(&mut run.pipe.server).unwrap();
+
+    if end == B708End::BeforeResetAck {
+        b708_client_end(&mut run.pipe, read);
+        run.after(B708Step::EndBeforeResetAck);
+    }
+
+    if let Some(response) = response {
+        test_utils::process_flight(&mut run.pipe.client, response).unwrap();
+        let ack = test_utils::emit_flight(&mut run.pipe.client).unwrap();
+        test_utils::process_flight(&mut run.pipe.server, ack).unwrap();
+        run.after(B708Step::ResponseAck);
+    }
+
+    assert!(b708_carries_reset(&mut run.pipe, &reset), "{ctx}");
+    test_utils::process_flight(&mut run.pipe.client, reset).unwrap();
+    let ack = test_utils::emit_flight(&mut run.pipe.client).unwrap();
+    test_utils::process_flight(&mut run.pipe.server, ack).unwrap();
+    run.after(B708Step::ResetAck);
+
+    if end == B708End::AfterResetAck {
+        b708_client_end(&mut run.pipe, read);
+        run.after(B708Step::EndAfterResetAck);
+    }
+
+    if state == B708State::Linked && !run.probed {
+        let cap = run.pipe.server.stream_capacity(0);
+
+        if run.collector == B708Step::LinkedLook {
+            assert_eq!(cap, Err(Error::StreamStopped(9)), "{ctx}");
+        } else {
+            // Upstream: the application read the end of the stream before
+            // it looked, and that read collected it.
+            assert_eq!(cap, Err(Error::InvalidStreamState(0)), "{ctx}");
+        }
+
+        run.after(B708Step::LinkedLook);
+    }
+
+    b708_check(&mut run.pipe, true, &format!("{ctx}, end"));
+    assert_eq!(run.pipe.advance(), Ok(()));
+}
+
+#[rstest]
+fn b708_stopped_stream_is_collected(
+    #[values(
+        B708State::Linked,
+        B708State::Told,
+        B708State::Sent,
+        B708State::Seen,
+        B708State::FinWritten
+    )]
+    state: B708State,
+    #[values(B708End::BeforeStop, B708End::BeforeResetAck, B708End::AfterResetAck)]
+    end: B708End,
+    #[values(true, false)] read: bool,
+) {
+    b708_stopped(state, end, read, None);
+
+    for probe in b708_steps(state, end) {
+        b708_stopped(state, end, read, Some(probe));
+    }
+}
+
+/// B-708 (review b708-1): the application has not been told of the stop
+/// when the client acknowledges the RESET_STREAM and, later, ends its side
+/// of the drained stream. The stream stays linked until the application
+/// looks, which gets `StreamStopped` and collects it, and the credit comes
+/// back.
+#[test]
+fn b708_application_that_looks_after_the_drained_end_gets_stream_stopped() {
+    b708_stopped(B708State::Linked, B708End::AfterResetAck, false, None);
+    b708_stopped(
+        B708State::Linked,
+        B708End::AfterResetAck,
+        false,
+        Some(B708Step::EndAfterResetAck),
+    );
+}
+
+/// B-708: how the client ends the request in `b708_lost_reset()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B708Lost {
+    /// The request ended (FIN read) before the response; the client stops
+    /// the response before it got it (trigger (b)).
+    Answered,
+    /// The server stopped reading after the response; the client's
+    /// STOP_SENDING and RESET_STREAM come in one packet (trigger (a)).
+    DrainedStopAndReset,
+    /// As `DrainedStopAndReset`, the RESET_STREAM first.
+    DrainedResetThenStop,
+    /// As `DrainedStopAndReset`, the RESET_STREAM after the client
+    /// acknowledged the server's.
+    DrainedStopAckThenReset,
+}
+
+/// B-708: the client stops a response whose FIN the server wrote and the
+/// client has not received. The packet with the server's RESET_STREAM is
+/// lost: the stream stays (also after the client acknowledged the response
+/// FIN and, unless `DrainedStopAckThenReset`, ended its side), the
+/// RESET_STREAM is sent again, and the stream is collected once it is
+/// acknowledged (and, for `DrainedStopAckThenReset`, the client's side
+/// ended).
+fn b708_lost_reset(order: B708Lost) {
+    let mut pipe = b708_pipe();
+    let mut buf = [0; 16];
+    let drained = order != B708Lost::Answered;
+
+    if drained {
+        pipe.client.stream_send(0, b"req", false).unwrap();
+        pipe.advance().unwrap();
+        assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+    } else {
+        pipe.client.stream_send(0, b"req", true).unwrap();
+        pipe.advance().unwrap();
+        assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, true)));
+    }
+
+    pipe.server.stream_send(0, b"resp", true).unwrap();
+    let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    if drained {
+        // As in `b708_stopped()`, the server's STOP_SENDING is lost.
+        pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+        test_utils::emit_flight(&mut pipe.server).unwrap();
+    }
+
+    let step = |pipe: &mut test_utils::Pipe, read: bool, write: bool| {
+        if read {
+            pipe.client.stream_shutdown(0, Shutdown::Read, 9).unwrap();
+        }
+
+        if write {
+            pipe.client.stream_shutdown(0, Shutdown::Write, 7).unwrap();
+        }
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    };
+
+    match order {
+        B708Lost::Answered | B708Lost::DrainedStopAckThenReset =>
+            step(&mut pipe, true, false),
+        B708Lost::DrainedStopAndReset => step(&mut pipe, true, true),
+        B708Lost::DrainedResetThenStop => {
+            step(&mut pipe, false, true);
+            b708_check(&mut pipe, false, &format!("{order:?}, reset"));
+            step(&mut pipe, true, false);
+        },
+    }
+
+    assert!(pipe.server.streams.get(0).unwrap().send.is_stopped());
+    b708_check(&mut pipe, false, &format!("{order:?}, stop"));
+
+    // The packet with the server's RESET_STREAM is lost.
+    let lost = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(b708_carries_reset(&mut pipe, &lost), "{order:?}");
+
+    test_utils::process_flight(&mut pipe.client, response).unwrap();
+    let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, ack).unwrap();
+    b708_check(&mut pipe, false, &format!("{order:?}, response ack"));
+
+    // Packets sent after the lost one are acknowledged until it is declared
+    // lost and the RESET_STREAM goes again.
+    let mut rounds = 0;
+
+    loop {
+        rounds += 1;
+        assert!(rounds <= 8, "{order:?}: the RESET_STREAM was not sent again");
+
+        pipe.server.send_ack_eliciting().unwrap();
+        let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+        let again = b708_carries_reset(&mut pipe, &flight);
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+        if again {
+            break;
+        }
+
+        let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, ack).unwrap();
+        b708_check(&mut pipe, false, &format!("{order:?}, round {rounds}"));
+    }
+
+    b708_check(&mut pipe, false, &format!("{order:?}, sent again"));
+
+    let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, ack).unwrap();
+
+    if order == B708Lost::DrainedStopAckThenReset {
+        b708_check(&mut pipe, false, &format!("{order:?}, reset ack"));
+        step(&mut pipe, false, true);
+    }
+
+    b708_check(&mut pipe, true, &format!("{order:?}, end"));
+    assert_eq!(pipe.advance(), Ok(()));
+}
+
+#[test]
+fn b708_lost_reset_for_an_answered_request_is_sent_again() {
+    b708_lost_reset(B708Lost::Answered);
+}
+
+#[test]
+fn b708_lost_reset_for_a_drained_stop_and_reset_is_sent_again() {
+    b708_lost_reset(B708Lost::DrainedStopAndReset);
+}
+
+#[test]
+fn b708_lost_reset_for_a_drained_reset_then_stop_is_sent_again() {
+    b708_lost_reset(B708Lost::DrainedResetThenStop);
+}
+
+#[test]
+fn b708_lost_reset_for_a_drained_stop_ack_then_reset_is_sent_again() {
+    b708_lost_reset(B708Lost::DrainedStopAckThenReset);
+}
+
+/// B-708: as `b700_run()`, the client stops each response it has not
+/// received (its FIN written by the server, not acknowledged) after the
+/// request ended (`drained` false: the GET of trigger (b)) or after the
+/// server stopped reading (`drained`: the client's STOP_SENDING and
+/// RESET_STREAM in one packet, trigger (a)), 256 streams in all. Before
+/// B-708 the client could open `B700_WINDOW` of them.
+fn b708_run(drained: bool) {
+    let mut pipe = b708_pipe();
+    let mut buf = [0; 64];
+    let mut opened = 0;
+
+    for _ in 0..256 / B700_WINDOW {
+        let ids: Vec<u64> = (opened..opened + B700_WINDOW).map(|n| n * 4).collect();
+
+        for &id in &ids {
+            if let Err(e) = pipe.client.stream_send(id, b"req", !drained) {
+                panic!(
+                    "drained {drained}: the client could open {opened} streams, \
+                     then {e:?} (server streams {}, credit {})",
+                    pipe.server.streams.len(),
+                    pipe.client.peer_streams_left_bidi(),
+                );
+            }
+
+            opened += 1;
+        }
+
+        pipe.advance().unwrap();
+
+        for &id in &ids {
+            assert_eq!(pipe.server.stream_recv(id, &mut buf), Ok((3, !drained)));
+            pipe.server.stream_send(id, b"resp", true).unwrap();
+
+            if drained {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+        }
+
+        let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+        for &id in &ids {
+            pipe.client.stream_shutdown(id, Shutdown::Read, 9).unwrap();
+
+            if drained {
+                pipe.client.stream_shutdown(id, Shutdown::Write, 7).unwrap();
+            }
+        }
+
+        let stop = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, stop).unwrap();
+        test_utils::process_flight(&mut pipe.client, response).unwrap();
+
+        pipe.advance().unwrap();
+    }
+
+    assert_eq!(
+        (pipe.server.streams.len(), pipe.client.peer_streams_left_bidi()),
+        (0, B700_WINDOW),
+        "drained {drained}: server streams and the client's credit after \
+         {opened}"
+    );
+}
+
+#[test]
+fn b708_answered_requests_stopped_before_the_response_return_the_credit() {
+    b708_run(false);
+}
+
+#[test]
+fn b708_drained_requests_stopped_before_the_response_return_the_credit() {
+    b708_run(true);
+}
+
+/// B-708 (B-700's remaining item 1): the application stopped reading the
+/// stream and reset its send side (`Shutdown::Write`). The client
+/// acknowledges the RESET_STREAM in a packet of its own (the STOP_SENDING
+/// is lost, so it does not answer with its own RESET_STREAM) and ends its
+/// side later: a FIN (`fin`) or a RESET_STREAM. The acknowledgement is
+/// recorded and the end collects the stream; before B-708 nothing did.
+#[rstest]
+fn b708_reset_ack_before_the_drained_end_returns_the_credit(
+    #[values(true, false)] fin: bool,
+) {
+    let mut pipe = b708_pipe();
+    let mut buf = [0; 16];
+
+    pipe.client.stream_send(0, b"req", false).unwrap();
+    pipe.advance().unwrap();
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+
+    pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+    test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    pipe.server.stream_shutdown(0, Shutdown::Write, 0).unwrap();
+    let reset = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(b708_carries_reset(&mut pipe, &reset));
+    test_utils::process_flight(&mut pipe.client, reset).unwrap();
+
+    let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, ack).unwrap();
+
+    let stream = pipe.server.streams.get(0).unwrap();
+    assert!(!stream.send.is_stopped() && stream.send.is_reset_acked());
+    b708_check(&mut pipe, false, &format!("fin {fin}: reset acknowledged"));
+
+    if fin {
+        pipe.client.stream_send(0, b"end", true).unwrap();
+    } else {
+        pipe.client.stream_shutdown(0, Shutdown::Write, 7).unwrap();
+    }
+
+    let end = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, end).unwrap();
+    b708_check(&mut pipe, true, &format!("fin {fin}: the client's end"));
+    assert_eq!(pipe.advance(), Ok(()));
+}
+
+/// B-708: as `b708_reset_ack_before_the_drained_end_returns_the_credit()`,
+/// but the STOP_SENDING arrives and the client answers with one packet that
+/// carries the ACK of the RESET_STREAM and its own RESET_STREAM. quiche
+/// handles the RESET_STREAM frame first and the acknowledged frames after
+/// it, so the acknowledgement collects the stream (before B-708 too).
+#[test]
+fn b708_reset_ack_with_the_drained_end_in_one_packet_returns_the_credit() {
+    let mut pipe = b708_pipe();
+    let mut buf = [0; 16];
+
+    pipe.client.stream_send(0, b"req", false).unwrap();
+    pipe.advance().unwrap();
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+
+    pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+    pipe.server.stream_shutdown(0, Shutdown::Write, 0).unwrap();
+    let reset = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, reset).unwrap();
+    b708_check(&mut pipe, false, "reset");
+
+    let answer = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(b708_ack_then_reset(&mut pipe, &answer));
+    test_utils::process_flight(&mut pipe.server, answer).unwrap();
+    b708_check(&mut pipe, true, "ack and the client's reset");
+    assert_eq!(pipe.advance(), Ok(()));
+}
+
+/// B-708: whether a flight of the client is one packet that carries an ACK
+/// and, after it, a RESET_STREAM for stream 0 (decoded from a copy).
+fn b708_ack_then_reset(
+    pipe: &mut test_utils::Pipe, flight: &[(Vec<u8>, SendInfo)],
+) -> bool {
+    let [(pkt, _)] = flight else {
+        return false;
+    };
+
+    let mut pkt = pkt.clone();
+    let frames = test_utils::decode_pkt(&mut pipe.server, &mut pkt).unwrap();
+    let ack = frames
+        .iter()
+        .position(|f| matches!(f, frame::Frame::ACK { .. }));
+    let reset = frames.iter().position(|f| {
+        matches!(f, frame::Frame::ResetStream { stream_id: 0, .. })
+    });
+
+    matches!((ack, reset), (Some(a), Some(r)) if a < r)
+}
+
+/// B-708 (review b708-2): the application learnt of the stop from
+/// `stream_capacity()` (`by_send`: `stream_send()`) while the receive side
+/// was open, and then stopped reading. The client answers the server's
+/// RESET_STREAM and STOP_SENDING with one packet that carries the ACK of
+/// the RESET_STREAM and its own RESET_STREAM. The RESET_STREAM frame is
+/// handled first (the send side is not acknowledged yet), then the
+/// acknowledgement, which collects the stream as the report unlinked it.
+/// Before, the stream stayed linked and nothing collected it.
+#[rstest]
+fn b708_told_stream_answered_in_one_packet_returns_the_credit(
+    #[values(false, true)] by_send: bool,
+) {
+    let mut pipe = b708_pipe();
+    let mut buf = [0; 16];
+
+    pipe.client.stream_send(0, b"req", false).unwrap();
+    pipe.advance().unwrap();
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+    pipe.server.stream_send(0, b"part", false).unwrap();
+    pipe.advance().unwrap();
+
+    pipe.client.stream_shutdown(0, Shutdown::Read, 9).unwrap();
+    let stop = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, stop).unwrap();
+
+    let told = if by_send {
+        pipe.server.stream_send(0, b"more", false)
+    } else {
+        pipe.server.stream_capacity(0)
+    };
+
+    assert_eq!(told, Err(Error::StreamStopped(9)), "by_send {by_send}");
+    let stream = pipe.server.streams.get(0).unwrap();
+    assert!(!stream.priority_key.writable.is_linked(), "by_send {by_send}");
+
+    pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(b708_carries_reset(&mut pipe, &flight));
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    b708_check(&mut pipe, false, &format!("by_send {by_send}: told, drained"));
+
+    let answer = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(b708_ack_then_reset(&mut pipe, &answer), "by_send {by_send}");
+    test_utils::process_flight(&mut pipe.server, answer).unwrap();
+    b708_check(
+        &mut pipe,
+        true,
+        &format!("by_send {by_send}: the ACK and the client's reset"),
+    );
+    assert_eq!(pipe.advance(), Ok(()));
 }

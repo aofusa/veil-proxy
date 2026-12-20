@@ -820,15 +820,31 @@ impl<F: BufFactory> Stream<F> {
     /// readable, so `stream_recv()` is not called for it (B-700,
     /// README.veil.md item 16).
     ///
-    /// A send side that was reset (by the application, or on the peer's
-    /// STOP_SENDING) is left to the acknowledgement of its RESET_STREAM, as
-    /// a RESET_STREAM lost after the stream is collected is not sent again.
+    /// A send side that was reset (the application's `Shutdown::Write`, or
+    /// quiche's answer to the peer's STOP_SENDING) counts as finished only
+    /// once the peer acknowledged our RESET_STREAM
+    /// (`SendBuf::is_reset_acked()`), as a RESET_STREAM lost after the
+    /// stream is collected is not sent again. If the receive side finished
+    /// before that acknowledgement, the acknowledgement collects the stream.
+    ///
+    /// A send side the peer stopped also needs the application to have been
+    /// told: while the stream is linked as writable, `StreamStopped` has not
+    /// been returned yet, and the application's next stream_capacity(),
+    /// stream_send(), ... returns it and collects the stream. Collected here,
+    /// the application would get `InvalidStreamState` or `Done` instead
+    /// (B-708, README.veil.md item 17).
     #[inline]
     pub fn is_drained_and_complete(&self) -> bool {
-        self.recv.is_draining() &&
-            self.is_complete() &&
-            !self.send.is_shutdown() &&
-            !self.send.is_stopped()
+        if !self.recv.is_draining() || !self.is_complete() {
+            return false;
+        }
+
+        if self.send.is_stopped() {
+            return self.send.is_reset_acked() &&
+                !self.priority_key.writable.is_linked();
+        }
+
+        !self.send.is_shutdown() || self.send.is_reset_acked()
     }
 
     /// Returns true if the stream has enough flow control capacity to be

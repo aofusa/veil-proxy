@@ -47,13 +47,15 @@ FIN を受けていれば STOP_SENDING を送らず、片付けもしない。
 | 同じ束: 読むのをやめるのと応答の FIN が同じ束で出て、相手の RESET_STREAM と ACK が 1 つのパケットで届く（フレームを先に処理し、ACK されたフレームを後で処理する） | 片付く（ACK のとき） | 同じ | `b700_same_flight_returns_the_credit` |
 | ACK の後に読むのをやめる（応答の ACK → STOP_SENDING → 相手の RESET_STREAM） | 片付かない（8 本で止まる） | RESET_STREAM を受けたとき | `b700_ack_then_stop_returns_the_credit` |
 | 読むのをやめた後に ACK（STOP_SENDING → 応答の ACK だけのパケット → 相手の RESET_STREAM） | 片付かない（8 本） | RESET_STREAM を受けたとき | `b700_stop_then_ack_returns_the_credit` |
-| 読むのをやめた後、リセットが先（STOP_SENDING → 相手の RESET_STREAM → 応答の ACK） | 片付く（ACK のとき） | 同じ | `b700_stop_then_reset_then_ack_returns_the_credit` |
+| 読むのをやめた後、リセットが先（STOP_SENDING → 相手の RESET_STREAM → 応答の ACK） | 片付く（ACK のとき） | 同じ（相手の RESET_STREAM の後・ACK の前は残り、ACK で片付くことを途中で確かめる。B-708 の回で足した） | `b700_stop_then_reset_then_ack_returns_the_credit` |
+| 読むのをやめた後、相手が応答も止める（STOP_SENDING → 相手の STOP_SENDING と RESET_STREAM → 応答の ACK → こちらの RESET_STREAM の ACK。B-708 の (a)） | 片付かない（相手の STOP_SENDING で表に入る） | 片付かない（B-708 で、こちらの RESET_STREAM の ACK のとき。相手のリセット・応答の ACK の後には残ることも確かめる） | `b700_peer_stop_then_reset_returns_the_credit`（B-708 の回で足した） |
 | ACK の後に読むのをやめ、STOP_SENDING が失われ、相手の FIN が届く（RESET_STREAM は来ない。quiche は失われた STOP_SENDING を送り直さない） | 片付かない（8 本） | FIN を受けたとき | `b700_fin_into_a_drained_stream_returns_the_credit` |
 | ACK の後に相手の本文と FIN が届き（読まない）、その後に読むのをやめる（FIN を受けているので STOP_SENDING を送らない。後に来るフレームは無い） | 片付かない（8 本） | `stream_shutdown(Read)` のとき | `b700_stop_after_the_fin_returns_the_credit` |
 | 応答が先に終わり、相手が後で STOP_SENDING 無しに FIN を送り、サーバが読む | 片付く（読むとき） | 同じ | `b700_late_fin_read_returns_the_credit` |
 | 相手が開いた単方向のストリームを読むのをやめ、相手がリセットで答える（h3 の層が知らない型のストリームを読み捨てる所） | 片付かない（送る側が無いので ACK でも片付かない。8 本） | RESET_STREAM を受けたとき | `b700_peer_uni_stream_returns_the_credit` |
 | 送る側もリセットした（読むのも送るのもやめた）ストリームに、こちらの RESET_STREAM の ACK の前に相手の FIN | 片付く（RESET_STREAM の ACK のとき） | 同じ（FIN のときには片付けない。下の「直し方」） | `b700_reset_send_side_waits_for_the_reset_ack` |
-| 同じく、こちらの RESET_STREAM の ACK の後に相手の FIN・リセット | 片付かない | 片付かない（下の「残り」） | 無し |
+| 同じく、こちらの RESET_STREAM の ACK の後の別のパケットで相手の FIN・リセット | 片付かない | 片付かない（下の「残り」。B-708 の P2 で、受けたときに片付く） | B-708 の `b708_reset_ack_before_the_drained_end_returns_the_credit` |
+| 同じく、相手が ACK と自分の RESET_STREAM を 1 つのパケットで送る（ACK が先でも、フレームを先に処理し、ACK されたフレームを後で処理する） | 片付く（RESET_STREAM の ACK のとき） | 同じ | B-708 の `b708_reset_ack_with_the_drained_end_in_one_packet_returns_the_credit` |
 
 まとめ役の挙げた順: 同じ束は今も片付く。ACK の後の STOP_SENDING は片付かない。鏡の順（STOP_SENDING が先、応答の ACK が後）は、相手の
 リセットが ACK より先に届けば片付き、後なら片付かない。STOP_SENDING の無い「応答が終わった後に相手が FIN」は、サーバが読めば
@@ -98,6 +100,8 @@ FIN から往復 1 回以上遅れるとき（上流のタスク・ハンドラ�
 
 - `stream::Stream::is_drained_and_complete()`: 読むのをやめていて（`RecvBuf::is_draining()`）、両方の側が終わり（`is_complete()`）、
   送る側がリセットされていない（`SendBuf::is_shutdown()`・`is_stopped()` が偽。送る側を FIN で終え、その ACK を受けた）。
+  B-708 で、送る側の RESET_STREAM の ACK を受けた印（`SendBuf::is_reset_acked()`）も送る側の終わりとして受け入れた（相手が止めた
+  送る側は、アプリケーションに `StreamStopped` を知らせた後〈書ける側の表に入っていない〉だけ）。
 - 片付ける所は 3 つ:
   - `process_frame` の `Frame::Stream`: 既にある `if was_draining {` の枝の中で、ストリームを探し直して上が真なら片付ける（受けた
     STREAM でストリームを借りたまま `self` の別の所を触れないので、枝の中だけで探し直す）。
@@ -109,19 +113,28 @@ FIN から往復 1 回以上遅れるとき（上流のタスク・ハンドラ�
 したもの）は、受けた FIN・RESET_STREAM では片付けない。`SendBuf::reset` は送る側を即座に「終わった」にする（全部を ACK 済みに
 数える）が、こちらの RESET_STREAM はまだ ACK されていないことがある。quiche は、失われた RESET_STREAM を片付けたストリームには
 送り直さない（lib.rs の失われたフレームの枝、`if self.streams.get(stream_id).is_some()`）ので、ACK の前に片付けると、RESET_STREAM が
-失われたときに相手は応答の側の終わりを知らない。そうしたストリームは今のまま RESET_STREAM の ACK で片付ける。
+失われたときに相手は応答の側の終わりを知らない。veil が送る側を閉じたもの（`Shutdown::Write`）は、upstream のまま RESET_STREAM の
+ACK（か、それより前の STREAM の ACK）で片付く。相手の STOP_SENDING で quiche がリセットしたものは、そうではなかった: quiche は
+それを書ける側の表に入れ（アプリケーションに `StreamStopped` を知らせるため）、表に入ったストリームは STREAM の ACK でも
+RESET_STREAM の ACK でも片付けない。応答の FIN を書いた後に止められたストリームは、アプリケーションがもう見ないので片付かなかった
+（2 周目のこの票の書き方「今のまま RESET_STREAM の ACK で片付ける」は、この場合に誤り。B-708 で直した）。
 
 ## 残り（直していない）
 
-- 送る側をリセットしたストリームで、こちらの RESET_STREAM の ACK の後に相手の FIN・RESET_STREAM が届く順（失われたフレームの送り
-  直しなど）は、今も片付かない。直すなら、RESET_STREAM の ACK を受けたことをストリームに残し（ACK の枝で印を付ける）、受けた
-  FIN・RESET_STREAM でその印を見る。ストリームの欄が 1 つ増え、作るたびの初期化が要るので、今回は作っていない。
+- 送る側をリセットしたストリームで、こちらの RESET_STREAM の ACK の後の別のパケットで相手の FIN・RESET_STREAM が届く順は、この
+  修正では片付かなかった。B-708 で直した（RESET_STREAM の ACK を受けた印を ACK の枝で付け、受けた FIN・RESET_STREAM で見る）。
+  相手が ACK と自分の RESET_STREAM を 1 つのパケットで送る順は当たらない（quiche はパケットのフレームを先に処理し、ACK された
+  フレームを後で処理するので、RESET_STREAM の後の ACK の枝が片付けていた）。当たるのは、相手の終わりが ACK より後の別のパケットで
+  届くとき（こちらの STOP_SENDING が失われた・RESET_STREAM と STOP_SENDING が別のパケットで届いた、など）。
+- 相手が応答を止めた（STOP_SENDING）ストリームで、応答の FIN を書いた後のものは片付かなかった（上の「まとめ役の案から変えた所」。
+  B-708 で直した）。
 - quiche は失われた STOP_SENDING を送り直さない（失われたフレームの枝に `StopSending` が無い）。この修正で、失われた STOP_SENDING の
   後に相手の FIN が来れば片付くようになったが、相手が FIN もリセットも送らなければ片付かない（相手の権利で、upstream と同じ）。
 
 ## 試験
 
-- quiche の `tests.rs`（トランスポート、h3 の層無し。上限 8、256 本）: 上の表の 9 つ。各回は 8 本ずつ開き、`advance` の後にサーバ
+- quiche の `tests.rs`（トランスポート、h3 の層無し。上限 8、256 本）: 上の表の 9 つ（B-708 の回で
+  `b700_peer_stop_then_reset_returns_the_credit` を足して 10）。各回は 8 本ずつ開き、`advance` の後にサーバ
   が 3 バイトの要求を読み、順どおりに終え、クライアントが応答を読む。開けなくなったら「何本開けたか」で落ちる。終わりに、サーバの
   トランスポートのストリームが 0、クライアントの残りのクレジットが 8。
   `b700_reset_send_side_waits_for_the_reset_ack` は、FIN を受けた所で両方の側が終わっていても片付けず、RESET_STREAM の ACK で
