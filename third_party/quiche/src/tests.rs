@@ -11045,3 +11045,345 @@ fn configuration_values_are_limited_to_max_varint() {
     // do not panic because of too large values that we try to encode via varint.
     assert_eq!(pipe.handshake(), Err(Error::InvalidTransportParam));
 }
+
+// veil: B-700 (README.veil.md item 16). A stream the application stopped
+// reading (`Shutdown::Read`) whose receive side finishes after its send side
+// finished with the FIN acknowledged.
+
+/// B-700: the stream window of the connections in these tests.
+const B700_WINDOW: u64 = 8;
+
+/// B-700: how the request side ends after the server wrote the response FIN.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B700Order {
+    /// The server stops reading together with the response FIN: the client's
+    /// RESET_STREAM and its ACK of the response arrive in one packet.
+    SameFlight,
+    /// The response FIN is acknowledged, then the server stops reading and
+    /// the client's RESET_STREAM arrives.
+    AckThenStop,
+    /// The server stops reading, the response FIN is acknowledged in a packet
+    /// of its own, then the client's RESET_STREAM arrives.
+    StopThenAck,
+    /// The server stops reading, the client's RESET_STREAM arrives, then the
+    /// response FIN is acknowledged.
+    StopThenResetThenAck,
+    /// The response FIN is acknowledged, the server stops reading but the
+    /// STOP_SENDING is lost (quiche does not send it again), then the
+    /// client's FIN arrives: no RESET_STREAM follows.
+    LostStopThenFin,
+    /// The response FIN is acknowledged, the client's FIN arrives with data
+    /// the server does not read, then the server stops reading (no
+    /// STOP_SENDING: the FIN is already there).
+    StopAfterFin,
+    /// The response FIN is acknowledged, then the client's FIN arrives and
+    /// the server reads it (no STOP_SENDING).
+    LateFinRead,
+    /// The client's unidirectional streams: the server stops reading and the
+    /// client's RESET_STREAM arrives.
+    PeerUni,
+}
+
+/// B-700: opens `B700_WINDOW` client streams at a time, 256 in all, ends each
+/// in `order`, and checks that the server collected every stream and gave
+/// the client its credit back. Panics with the number of streams the client
+/// could open when it runs out.
+fn b700_run(order: B700Order) {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config.set_application_protos(&[b"proto1"]).unwrap();
+    config.set_initial_max_data(1_000_000);
+    config.set_initial_max_stream_data_bidi_local(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+    config.set_initial_max_stream_data_uni(100_000);
+    config.set_initial_max_streams_bidi(B700_WINDOW);
+    config.set_initial_max_streams_uni(B700_WINDOW);
+    config.set_max_idle_timeout(180_000);
+    config.verify_peer(false);
+    config.set_ack_delay_exponent(8);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let uni = order == B700Order::PeerUni;
+    let mut buf = [0; 64];
+    let mut opened = 0;
+
+    for _ in 0..256 / B700_WINDOW {
+        let ids: Vec<u64> = (opened..opened + B700_WINDOW)
+            .map(|n| if uni { n * 4 + 2 } else { n * 4 })
+            .collect();
+
+        for &id in &ids {
+            if let Err(e) = pipe.client.stream_send(id, b"req", false) {
+                panic!(
+                    "{order:?}: the client could open {opened} streams, \
+                     then {e:?} (server streams {}, credit {})",
+                    pipe.server.streams.len(),
+                    if uni {
+                        pipe.client.peer_streams_left_uni()
+                    } else {
+                        pipe.client.peer_streams_left_bidi()
+                    },
+                );
+            }
+
+            opened += 1;
+        }
+
+        pipe.advance().unwrap();
+
+        for &id in &ids {
+            assert_eq!(pipe.server.stream_recv(id, &mut buf), Ok((3, false)));
+        }
+
+        b700_end(&mut pipe, order, &ids);
+
+        pipe.advance().unwrap();
+
+        // The client reads the responses, so that its own streams go too.
+        for &id in &ids {
+            while pipe.client.stream_recv(id, &mut buf).is_ok() {}
+        }
+
+        pipe.advance().unwrap();
+    }
+
+    let credit = if uni {
+        pipe.client.peer_streams_left_uni()
+    } else {
+        pipe.client.peer_streams_left_bidi()
+    };
+
+    assert_eq!(
+        (pipe.server.streams.len(), credit),
+        (0, B700_WINDOW),
+        "{order:?}: server streams and the client's credit after {opened}"
+    );
+}
+
+/// B-700: the server side of `b700_run()` for one window of streams.
+fn b700_end(pipe: &mut test_utils::Pipe, order: B700Order, ids: &[u64]) {
+    let mut buf = [0; 64];
+
+    match order {
+        B700Order::SameFlight => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+        },
+
+        B700Order::AckThenStop => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                assert!(pipe.server.stream_fin_written(id));
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+        },
+
+        B700Order::StopThenAck => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            for &id in ids {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+
+            let stop = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            test_utils::process_flight(&mut pipe.client, response).unwrap();
+            let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+            test_utils::process_flight(&mut pipe.client, stop).unwrap();
+            let reset = test_utils::emit_flight(&mut pipe.client).unwrap();
+
+            test_utils::process_flight(&mut pipe.server, ack).unwrap();
+            test_utils::process_flight(&mut pipe.server, reset).unwrap();
+        },
+
+        B700Order::StopThenResetThenAck => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            for &id in ids {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+
+            let stop = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            // The STOP_SENDING overtakes the response.
+            test_utils::process_flight(&mut pipe.client, stop).unwrap();
+            let reset = test_utils::emit_flight(&mut pipe.client).unwrap();
+            test_utils::process_flight(&mut pipe.client, response).unwrap();
+            let ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+
+            test_utils::process_flight(&mut pipe.server, reset).unwrap();
+            test_utils::process_flight(&mut pipe.server, ack).unwrap();
+        },
+
+        B700Order::LostStopThenFin => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+
+            // The STOP_SENDING is lost.
+            test_utils::emit_flight(&mut pipe.server).unwrap();
+
+            for &id in ids {
+                pipe.client.stream_send(id, b"body", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+        },
+
+        B700Order::StopAfterFin => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                pipe.client.stream_send(id, b"body", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                assert!(!pipe.server.stream_finished(id));
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            }
+        },
+
+        B700Order::LateFinRead => {
+            for &id in ids {
+                pipe.server.stream_send(id, b"resp", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                pipe.client.stream_send(id, b"body", true).unwrap();
+            }
+
+            pipe.advance().unwrap();
+
+            for &id in ids {
+                assert_eq!(pipe.server.stream_recv(id, &mut buf), Ok((4, true)));
+            }
+        },
+
+        B700Order::PeerUni =>
+            for &id in ids {
+                pipe.server
+                    .stream_shutdown(id, Shutdown::Read, 0)
+                    .unwrap();
+            },
+    }
+}
+
+#[test]
+fn b700_same_flight_returns_the_credit() {
+    b700_run(B700Order::SameFlight);
+}
+
+#[test]
+fn b700_ack_then_stop_returns_the_credit() {
+    b700_run(B700Order::AckThenStop);
+}
+
+#[test]
+fn b700_stop_then_ack_returns_the_credit() {
+    b700_run(B700Order::StopThenAck);
+}
+
+#[test]
+fn b700_stop_then_reset_then_ack_returns_the_credit() {
+    b700_run(B700Order::StopThenResetThenAck);
+}
+
+#[test]
+fn b700_fin_into_a_drained_stream_returns_the_credit() {
+    b700_run(B700Order::LostStopThenFin);
+}
+
+#[test]
+fn b700_stop_after_the_fin_returns_the_credit() {
+    b700_run(B700Order::StopAfterFin);
+}
+
+#[test]
+fn b700_late_fin_read_returns_the_credit() {
+    b700_run(B700Order::LateFinRead);
+}
+
+#[test]
+fn b700_peer_uni_stream_returns_the_credit() {
+    b700_run(B700Order::PeerUni);
+}
+
+/// B-700: a stream whose send side the application reset is not collected
+/// when the peer's FIN arrives before the RESET_STREAM is acknowledged (a
+/// lost RESET_STREAM is not sent again for a collected stream), and is
+/// collected by that acknowledgement.
+#[test]
+fn b700_reset_send_side_waits_for_the_reset_ack() {
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let mut buf = [0; 64];
+
+    pipe.client.stream_send(0, b"req", false).unwrap();
+    pipe.advance().unwrap();
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, false)));
+
+    pipe.server.stream_shutdown(0, Shutdown::Read, 0).unwrap();
+    pipe.server.stream_shutdown(0, Shutdown::Write, 0).unwrap();
+    let reset = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    pipe.client.stream_send(0, b"body", true).unwrap();
+    let fin = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, fin).unwrap();
+
+    assert!(pipe.server.streams.get(0).is_some_and(|s| s.is_complete()));
+    assert!(!pipe.server.streams.is_collected(0));
+
+    test_utils::process_flight(&mut pipe.client, reset).unwrap();
+    pipe.advance().unwrap();
+
+    assert!(pipe.server.streams.is_collected(0));
+}

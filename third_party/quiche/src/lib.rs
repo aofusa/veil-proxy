@@ -5808,6 +5808,14 @@ impl<F: BufFactory> Connection<F> {
 
                 if !stream.recv.is_fin() {
                     self.streams.insert_stopped(stream_id, err);
+                } else if stream.is_drained_and_complete() {
+                    // veil: the peer had finished its send side (the FIN was
+                    // received, the data not read) and the send side here had
+                    // finished too: no STOP_SENDING is sent and no frame will
+                    // come to collect the stream (B-700, README.veil.md item
+                    // 16).
+                    let local = stream.local;
+                    self.streams.collect(stream_id, local);
                 }
 
                 // Once shutdown, the stream is guaranteed to be non-readable.
@@ -7999,6 +8007,13 @@ impl<F: BufFactory> Connection<F> {
                     consumed_flowcontrol,
                 } = stream.recv.reset(error_code, final_size)?;
 
+                // veil: the reset finishes the receive side of a stream the
+                // application stopped reading; collect it below if the send
+                // side finished too, as nothing else will (B-700,
+                // README.veil.md item 16).
+                let drained_local =
+                    stream.is_drained_and_complete().then_some(stream.local);
+
                 if max_data_delta > max_rx_data_left {
                     return Err(Error::FlowControl);
                 }
@@ -8019,6 +8034,10 @@ impl<F: BufFactory> Connection<F> {
 
                 self.reset_stream_remote_count =
                     self.reset_stream_remote_count.saturating_add(1);
+
+                if let Some(local) = drained_local {
+                    self.streams.collect(stream_id, local);
+                }
             },
 
             frame::Frame::StopSending {
@@ -8197,6 +8216,17 @@ impl<F: BufFactory> Connection<F> {
 
                     if self.should_update_max_data() {
                         self.almost_full = true;
+                    }
+
+                    // veil: a FIN finishes the receive side of a stream the
+                    // application stopped reading; collect it now if the send
+                    // side finished too, as nothing else will (B-700,
+                    // README.veil.md item 16).
+                    if let Some(stream) = self.streams.get(stream_id) {
+                        if stream.is_drained_and_complete() {
+                            let local = stream.local;
+                            self.streams.collect(stream_id, local);
+                        }
                     }
                 }
             },

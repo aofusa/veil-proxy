@@ -812,6 +812,25 @@ impl<F: BufFactory> Stream<F> {
         self.recv.ready()
     }
 
+    /// veil: returns true if the application stopped reading the stream
+    /// (`Shutdown::Read`), the peer finished its send side (FIN or
+    /// RESET_STREAM), and the send side here finished with all its data and
+    /// the FIN acknowledged. Nothing else collects such a stream when the
+    /// acknowledgement came before the receive side finished: it is never
+    /// readable, so `stream_recv()` is not called for it (B-700,
+    /// README.veil.md item 16).
+    ///
+    /// A send side that was reset (by the application, or on the peer's
+    /// STOP_SENDING) is left to the acknowledgement of its RESET_STREAM, as
+    /// a RESET_STREAM lost after the stream is collected is not sent again.
+    #[inline]
+    pub fn is_drained_and_complete(&self) -> bool {
+        self.recv.is_draining() &&
+            self.is_complete() &&
+            !self.send.is_shutdown() &&
+            !self.send.is_stopped()
+    }
+
     /// Returns true if the stream has enough flow control capacity to be
     /// written to, and is not finished.
     pub fn is_writable(&self) -> bool {

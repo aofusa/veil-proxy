@@ -309,6 +309,14 @@
   B-695）。veil に要求ごとの「このストリームを忘れて」を呼ばせる形にしない。quiche を更新したら quiche の `h3::tests::b695_*` と
   veil の `b695_resets_before_headers_leave_no_h3_state` で確かめる。トランスポートが片付けないストリーム（相手が自分の側を終えない、
   など）の項目は、quiche のストリームの数の上限までで止まる（片付かないストリームはクレジットを返さない）。
+- クライアントのストリームのクレジット（`initial_max_streams_bidi`）は、quiche がストリームを片付けたときにだけ戻る。片付けるのは
+  両方の側が終わったときで、upstream の quiche はそれを「送ったものの ACK・アプリケーションの読み・送る側の `StreamStopped`」の
+  ときにしか見ない。veil が読むのをやめた（`stream_shutdown(Read)`）ストリームは、応答の FIN の ACK の後に相手が終えても
+  片付くように vendoring の quiche を直した（受けた FIN・RESET_STREAM と、FIN を受けた後の `stream_shutdown(Read)` で片付ける。
+  README.veil.md の 16。B-700）。veil の側で後から読む・送ることで片付けさせようとしない。要求を終える経路（読むのをやめる・
+  送る側を閉じる）を足すときは、`initial_max_streams_bidi` を超える数の要求をその経路で終え、次の要求を開けること（クライアントの
+  `peer_streams_left_bidi()` が戻ること）を単体試験で確かめる（`b700_stopping_an_answered_request_keeps_the_connection_usable` の形）。
+  quiche を更新したら quiche の `tests::b700_*`・`h3::tests::b700_*` で確かめる。
 - quiche へ送り直す処理を、ループの 1 周ごとにパケットを出す形にしない。送れない送信で quiche が積む制御フレーム（DATA_BLOCKED
   等）は、送ったパケットで接続がダーティに戻ってまた送り直す空回りになる（B-649。vendoring の quiche は DATA_BLOCKED を接続の
   上限ごとに 1 回にした）。送り直しの経路を足すときは、送れない間の駆動と `send()` を繰り返してもパケットが出ないことを単体試験で
@@ -326,7 +334,7 @@
 ## プロトコル準拠・vendoring の差分
 
 - HTTP/3 のリクエストは `h3_check_field_section` で RFC 9114 §4.3.1 を検査する（quiche の h3 層は検査しない。B-100）。
-  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計・DATA_BLOCKED を接続の上限ごとに 1 回・FIN の後のリセットをリセットとして返す・送信の側に FIN を書いたかを副作用なしに尋ねる・トランスポートが片付けたストリームの h3 の項目を消す）は `third_party/quiche/README.veil.md`。
+  vendoring 版 quiche の差分（STREAM 詰め合わせ・予約ビット検査・rlib のみ・パケット番号を飛ばす頻度・片付けたストリームの ID を範囲で持つ・セッションの時計・DATA_BLOCKED を接続の上限ごとに 1 回・FIN の後のリセットをリセットとして返す・送信の側に FIN を書いたかを副作用なしに尋ねる・トランスポートが片付けたストリームの h3 の項目を消す・読むのをやめたストリームを受け取る側が後で終わったときに片付ける）は `third_party/quiche/README.veil.md`。
 - 不正なプリフェースや拒否する接続は、未読データを残して close しない（RST になり相手は GOAWAY を読めない）。
   送信側を閉じて上限付きで読み捨ててから閉じる（B-102）。
 - 平文のリスナーの判別は、要求行の形（メソッドのトークン SP 要求先 SP `HTTP/1.`）に見えている分が合うものだけを HTTP/1.1 とし、

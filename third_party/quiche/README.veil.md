@@ -309,9 +309,33 @@ h3 の層の `Connection::streams`（ストリームごとの `h3::stream::Strea
 `grep -rn 'B-695' src/` と、消す 5 か所の `grep -n 'stream_finished_release' src/h3/mod.rs`。upstream がトランスポートの片付けを
 h3 の層へ伝えるようになったら外す。
 
+### 16. `src/stream/mod.rs`・`src/lib.rs`: 読むのをやめたストリームを、受け取る側が後で終わったときに片付ける（B-700、0.24.9-veil.5）
+
+トランスポートがストリームを片付ける（`StreamMap::collect()`。相手が開いたストリームならクレジットを返す）のは、こちらの送ったもの
+（STREAM の FIN・RESET_STREAM）の ACK を受けたとき、アプリケーションが読んだとき（`stream_recv()`）、送る側の `StreamStopped` を
+返したときだけで、受けた RESET_STREAM・STREAM（FIN）では片付けない。アプリケーションが読むのをやめた（`stream_shutdown(Read)`。
+STOP_SENDING）ストリームは読めるようにならないので、送る側の FIN が ACK された後で受け取る側が終わる（相手の RESET_STREAM・FIN）
+と、どこも片付けず、相手のクレジットが戻らない。そうした要求が `initial_max_streams_bidi` 件に達した接続は、新しい要求を開けなくなる
+（相手の `stream_send()` が `StreamLimit`）。相手が開いた単方向のストリームを h3 の層が読み捨てた（知らない型）場合も同じ。
+
+- `stream::Stream::is_drained_and_complete()`: 読むのをやめていて（`RecvBuf::is_draining()`）、両方の側が終わり（`is_complete()`）、
+  送る側がリセットされていない（`SendBuf::is_shutdown()`・`is_stopped()` が偽。送る側を FIN で終え、その ACK を受けた）。
+  送る側をリセットしたストリームは、upstream のまま RESET_STREAM の ACK で片付ける（片付けた後に失われた RESET_STREAM は送り直さない
+  ので、ACK の前に片付けない）。
+- `process_frame()` の `Frame::Stream`: 読むのをやめていたストリーム（`was_draining` の枝の中。普通のストリームは通らない）で、
+  受けた STREAM で上が真になれば片付ける（ストリームを探し直す 1 回は、この枝の中だけ）。
+- `process_frame()` の `Frame::ResetStream`: 受けたリセットで上が真になれば片付ける。
+- `stream_shutdown(Read)`: 受け取る側が既に FIN を受けていて（STOP_SENDING を送らない）、上が真なら片付ける（この後に届く
+  フレームは無い）。
+- 試験: `src/tests.rs` の `b700_*`（終わり方の順ごと）と `h3::tests` の `b700_*`（`grep -rn 'B-700' src/`）。
+
+普通に終わる要求（要求の FIN を受けた後に応答の FIN の ACK を受ける）は、足した 3 か所のどれも通らない（読むのをやめていない
+ストリームの STREAM は `was_draining` の枝に入らず、RESET_STREAM を受けず、`stream_shutdown()` を呼ばない）。upstream が受けた
+フレームで片付けるようになったら外す。
+
 ## 追従手順
 
-quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜15 を再適用する
+quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜16 を再適用する
 （`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -rn 'veil:' src/`
 で該当箇所が見つかる）。
 upstream がこの挙動を既定にした場合は vendoring を撤去し `[patch.crates-io]` を消す。
@@ -329,7 +353,7 @@ path 依存になると cargo が lint を抑制しなくなるため veil の�
 
 veil を crates.io に出すため、`[patch.crates-io]` で差し替えるのをやめ、別のパッケージとして公開する。
 
-- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11・12・13・14・15）。
+- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11・12・13・14・15・16）。
   既定の feature を空にした（`boringssl-vendored` は取り込んでいない `deps/boringssl` を要るため）。
   `[lints]` で veil の clippy（`-D warnings`）の対象から外す。
 - `rustfmt.toml`: `disable_all_formatting = true`（path 依存になり、veil の `cargo fmt` の対象に入ったため）。

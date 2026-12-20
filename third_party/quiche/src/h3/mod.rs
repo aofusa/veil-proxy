@@ -8437,6 +8437,98 @@ mod tests {
         assert_eq!(pipe.server.streams.len(), 0);
     }
 
+    /// B-700: the server writes the response FIN before the request body
+    /// arrives; after the client acknowledged it, the client sends body data
+    /// (with the FIN if `fin`), and the server, like veil for an answered
+    /// request (B-368), stops reading. The streams are collected: the
+    /// client's credit comes back and the HTTP/3 entries go (README.veil.md
+    /// items 15 and 16).
+    fn b700_body_after_the_answer(fin: bool) {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+        let mut opened = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            let mut ids = Vec::new();
+
+            for _ in 0..B695_WINDOW {
+                match s.client.send_request(
+                    &mut s.pipe.client,
+                    &b695_request(),
+                    false,
+                ) {
+                    Ok(id) => ids.push(id),
+
+                    Err(e) => panic!(
+                        "fin {fin}: the client opened {opened} requests, then \
+                         {e:?} (HTTP/3 entries {}, transport streams {})",
+                        s.server.stream_entries(),
+                        s.pipe.server.streams.len(),
+                    ),
+                }
+
+                opened += 1;
+            }
+
+            s.advance().ok();
+
+            for id in b695_poll(&mut s) {
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+            }
+
+            // The client reads the responses and acknowledges them.
+            b695_settle(&mut s, &mut peak);
+
+            for &id in &ids {
+                assert!(!s.pipe.server.stream_finished(id));
+
+                s.client
+                    .send_body(&mut s.pipe.client, id, b"late body", fin)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            loop {
+                match s.server.poll(&mut s.pipe.server) {
+                    Ok((id, Event::Data)) => {
+                        assert!(ids.contains(&id));
+
+                        s.pipe
+                            .server
+                            .stream_shutdown(id, crate::Shutdown::Read, 0x100)
+                            .unwrap();
+                    },
+
+                    Ok(_) => (),
+
+                    Err(Error::Done) => break,
+
+                    Err(e) => panic!("server poll: {e:?}"),
+                }
+            }
+
+            peak = peak.max(s.server.stream_entries());
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, &format!("body after the answer, fin {fin}"));
+        assert_eq!(s.pipe.client.peer_streams_left_bidi(), B695_WINDOW);
+    }
+
+    #[test]
+    fn b700_body_after_the_answer_returns_the_credit() {
+        b700_body_after_the_answer(false);
+    }
+
+    #[test]
+    fn b700_body_with_fin_after_the_answer_returns_the_credit() {
+        b700_body_after_the_answer(true);
+    }
 }
 
 #[cfg(feature = "ffi")]
