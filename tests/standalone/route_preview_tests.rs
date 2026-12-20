@@ -6107,3 +6107,141 @@ fn b612_read_answer(s: &mut impl std::io::Read) -> std::io::Result<String> {
     }
     Ok(head)
 }
+
+/// F-360: HTTP/3 の応答の優先度（RFC 9218）。クライアントの接続の受信の窓（64 KiB）を大きな応答 A（読まない）が使い切った
+/// 接続で、`priority: u=0` の要求 B（小さい応答）は、クライアントが A を読んで窓が空いた次の枠を先に使って届く（A が
+/// 進むのは、クライアントが B の前から持っていた 1 窓の後に高々 1 窓）。上流の中継（本文を待たずに中継する経路）と静的配信
+/// （溜める経路）の両方。以前は表の順に駆動して A が空いた枠を毎回使い切り、B は A を全部（1 MiB）送るまで待った
+#[cfg(feature = "http3")]
+#[test]
+fn f360_h3_urgent_response_goes_ahead_of_a_big_one() {
+    const BIG: usize = 1 << 20;
+    const WINDOW: usize = 64 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("big.bin"), vec![b'f'; BIG]).unwrap();
+    std::fs::write(www.join("small.txt"), b"small").unwrap();
+    let ports = Ports::alloc();
+    let big = b617_spawn_upstream(vec![b'x'; BIG]);
+    let small = b617_spawn_upstream(b"small".to_vec());
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/big/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{big}/"
+
+[[route]]
+[route.conditions]
+path = "/small/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{small}/"
+
+[[route]]
+[route.conditions]
+path = "/f/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        www = tp(&www),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = ports.tls;
+    // (A のパス, B の前に B が終わっていたか, B が終わるまでに A から読んだバイト数, B のステータスと本文)
+    type Case = (&'static str, bool, usize, Option<(u16, Vec<u8>)>);
+    let r: Result<Vec<Case>, String> = rt.block_on(async move {
+        let mut out = Vec::new();
+        for (big_path, small_path) in [("/big/a", "/small/b"), ("/f/big.bin", "/f/small.txt")] {
+            let mut transport = quinn::TransportConfig::default();
+            transport.receive_window(quinn::VarInt::from_u32(WINDOW as u32));
+            transport.stream_receive_window(quinn::VarInt::from_u32(4 << 20));
+            let (endpoint, send) = h3_connect_with(port, transport).await?;
+            // A: 見出しだけ受けて本文を読まない（接続の窓を使い切らせる）
+            let mut a = send
+                .clone()
+                .send_request(h3_request(port, "GET", big_path, &[]))
+                .await
+                .map_err(|e| format!("{big_path}: {e}"))?;
+            a.finish().await.map_err(|e| format!("{big_path}: {e}"))?;
+            let ra = tokio::time::timeout(Duration::from_secs(10), a.recv_response())
+                .await
+                .map_err(|_| format!("{big_path}: no response"))?
+                .map_err(|e| format!("{big_path}: {e}"))?;
+            if ra.status() != 200 {
+                return Err(format!("{big_path}: status {}", ra.status()));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // B: urgency 0
+            let mut send_b = send.clone();
+            let b = tokio::spawn(async move {
+                let mut s = send_b
+                    .send_request(h3_request(port, "GET", small_path, &[("priority", "u=0")]))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                s.finish().await.map_err(|e| e.to_string())?;
+                let r = s.recv_response().await.map_err(|e| e.to_string())?;
+                let mut body = Vec::new();
+                while let Some(mut c) = s.recv_data().await.map_err(|e| e.to_string())? {
+                    let n = c.remaining();
+                    body.extend_from_slice(&c.copy_to_bytes(n));
+                }
+                Ok::<(u16, Vec<u8>), String>((r.status().as_u16(), body))
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let b_early = b.is_finished();
+            // A を少しずつ読み（窓が少しずつ空く）、B が終わるまでに読んだ量を数える。以前の振る舞いでは B は A を
+            // 全部読むまで終わらないので、4 窓で打ち切る
+            let mut read = 0usize;
+            while !b.is_finished() && read <= 4 * WINDOW {
+                match tokio::time::timeout(Duration::from_secs(10), a.recv_data()).await {
+                    Err(_) => return Err(format!("{big_path}: A stalled after {read} bytes")),
+                    Ok(Ok(Some(mut c))) => {
+                        let n = c.remaining();
+                        c.advance(n);
+                        read += n;
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => return Err(format!("{big_path}: {e} after {read} bytes")),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let got = if b.is_finished() {
+                Some(b.await.map_err(|e| e.to_string())??)
+            } else {
+                b.abort();
+                None
+            };
+            out.push((big_path, b_early, read, got));
+            endpoint.close(0u32.into(), b"done");
+        }
+        Ok(out)
+    });
+    let cases = r.unwrap_or_else(|e| panic!("{e}\nlog:\n{}", veil.log()));
+    println!("f360 (A, B done before reading A, bytes of A read until B was done, B): {cases:?}");
+    for (path, b_early, read, got) in &cases {
+        assert!(
+            !b_early,
+            "{path}: precondition: B finished before the client read A (A did not use up the window): {cases:?}"
+        );
+        assert_eq!(
+            got.as_ref(),
+            Some(&(200, b"small".to_vec())),
+            "{path}: B (u=0) did not finish while the client read {read} bytes of A: {cases:?}"
+        );
+        assert!(
+            *read <= 2 * WINDOW,
+            "{path}: A advanced {read} bytes before B finished (at most one window after the one the client held): {cases:?}"
+        );
+    }
+}

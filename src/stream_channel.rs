@@ -263,6 +263,13 @@ impl<T> Drop for Sender<T> {
 impl<T> Receiver<T> {
     /// 非ブロッキング受信。
     pub fn try_recv(&self) -> TryRecv<T> {
+        self.try_recv_inline()
+    }
+
+    /// [`Self::try_recv`] と同じで、呼び出し側へ必ず展開する。HTTP/3 の応答の書き出し（`drive_response_flush`）は
+    /// 1 回の駆動と urgency ごとの駆動（F-360）の 2 か所へ展開されるので、普通の展開の判断ではここが関数として残る
+    #[inline(always)]
+    pub fn try_recv_inline(&self) -> TryRecv<T> {
         let (item, waker) = {
             let mut s = self.sh.borrow_mut();
             match s.queue.pop_front() {

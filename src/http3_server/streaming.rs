@@ -249,18 +249,28 @@ pub(super) fn log_streamed_request(ps: &mut ProxyStream, client_ip: &str) {
 /// 1 ストリームの駆動結果。`(did_work, done)`。`did_work` は F-151 のダーティ集合維持判定
 /// （進捗があれば呼び出し側がダーティのまま再投入する）、`done` が `true` なら呼び出し側が
 /// `proxy_streams` から除去する。
+///
+/// 呼ぶのは `drive_proxy_streams` の 1 回の駆動と、`#[cold]` の `drive_proxy_streams_by_urgency`（F-360）の 2 か所。
+/// 呼び元が 2 つになると、ここと、ここが呼ぶ `drive_request_pump`・`drive_response_flush` がメインループへ展開され
+/// なくなる（信号の無い要求の命令数が増える。F-360 の計測）ので、3 つとも `#[inline(always)]` にする（`#[cold]` の側は
+/// 自分の写しを持つ）
+///
+/// `levels` は接続の [`PrioLevels`]。内部の urgency 0 の仕事（送り直しを待つ見出し・決まった応答）を作った所だけが
+/// [`PRIO_URGENT_WORK`] を立てる（`drive_response_flush`。駆動のループはストリームごとに数え直さない。F-360）
+#[inline(always)]
 pub(super) fn drive_proxy_stream(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
     stream_id: u64,
     ps: &mut ProxyStream,
+    levels: &mut PrioLevels,
 ) -> (bool, bool) {
     let pump_work = drive_request_pump(h3, conn, stream_id, ps);
     // B-648: pump が要求の側のリセットを見つけた。応答は送らず、呼び出し側がリセットのイベントと同じく終える
     if ps.req_reset {
         return (true, true);
     }
-    let flush_work = drive_response_flush(h3, conn, stream_id, ps);
+    let flush_work = drive_response_flush(h3, conn, stream_id, ps, levels);
     // 完了条件: レスポンス fin 送出済み かつ リクエスト側クローズ済み。
     let done = ps.resp_fin_sent && ps.req_tx.is_none() && ps.req_pending.is_empty();
     (pump_work || flush_work, done)
@@ -272,6 +282,7 @@ pub(super) fn drive_proxy_stream(
 /// （`Full`/`is_full`）だけの呼び出しは `false`（進捗なし）とし、ダーティ集合からの
 /// ビジーループ再投入を避ける。それ以外の状態遷移（送出・EOF 検出・破棄）は `true` とし、
 /// B-12 の不変条件（イベントが残っているのに誰も見なくなる経路を作らない）を安全側に倒す。
+#[inline(always)]
 pub(super) fn drive_request_pump(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
@@ -458,12 +469,19 @@ pub(super) fn abandon_request_body(conn: &mut H3Conn, stream_id: u64, ps: &mut P
 /// 応答（上流の応答も、メインループが代わりに返す決まった応答も）は、quiche が StreamBlocked で断ったら送り直しの状態
 /// （`head_pending`・`body_pending`）に載せて 1・2 段が送り直し、それ以外の誤りは送信側をリセットして終える。FIN も
 /// リセットも送らずに `resp_fin_sent` を立てない（B-617）。送り直しを待つ応答に期限は無い: 送れないままの期限（B-487）は
-/// 接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待ち続ける（駆動の順は表の順。F-360）
+/// 接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待ち続ける（どのストリームが先に
+/// 送るかは `drive_proxy_streams` の駆動の順。要求の urgency の順で、送り直しを待つ見出しと決まった応答は内部の urgency 0。
+/// F-360）。内部の urgency 0 の仕事を作る所（上流の見出しを送り直しに載せる・[`park_simple_h3_error`]）は、`levels` の
+/// [`PRIO_URGENT_WORK`] を立てる（次の駆動を urgency ごとに回す）。送り直しを待っていた見出しを載せ直す所
+/// （[`flush_pending`] の 1 段）は立てない: 前の駆動から持ち越した見出しなら、その駆動の終わりに印が立っていて、この駆動は
+/// urgency ごとに回す関数（印を数え直す）。この呼び出しで [`park_simple_h3_error`] が載せた見出しなら、そこで印を立て済み
+#[inline(always)]
 pub(super) fn drive_response_flush(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
     stream_id: u64,
     ps: &mut ProxyStream,
+    levels: &mut PrioLevels,
 ) -> bool {
     use crate::http3_stream::{RespMsg, TryRecv};
 
@@ -478,7 +496,7 @@ pub(super) fn drive_response_flush(
     // （送り直しを待つ間にここへ戻って載せ直さない。送り直しを待っていた上流の応答の見出しは、以前と同じく 413 に替わる）
     if ps.req_too_large && !ps.resp_started {
         ps.req_too_large = false;
-        park_simple_h3_error(ps, 413);
+        park_simple_h3_error(ps, 413, levels);
     }
 
     // 0. 保留中の fin を再送。
@@ -516,7 +534,7 @@ pub(super) fn drive_response_flush(
         if ps.head_pending.is_some() || ps.body_pending.is_some() {
             return did_work;
         }
-        match ps.resp_rx.try_recv() {
+        match ps.resp_rx.try_recv_inline() {
             TryRecv::Item(RespMsg::Head {
                 status,
                 mut headers,
@@ -538,7 +556,9 @@ pub(super) fn drive_response_flush(
                         .resp_policy
                         .as_ref()
                         .is_some_and(|p| p.removes_response_header(b"server"));
-                match send_h3_head_fin(h3, conn, stream_id, status, &headers, fin, own_server) {
+                match send_h3_head_fin(
+                    h3, conn, stream_id, status, &headers, fin, own_server, ps.prio,
+                ) {
                     HeadSend::Sent => {
                         ps.resp_started = true;
                         ps.resp_status = status;
@@ -557,6 +577,8 @@ pub(super) fn drive_response_flush(
                             fin,
                             own_server,
                         });
+                        // 送り直しを待つ見出しは内部の urgency 0: 次の駆動から urgency ごとに回す（F-360）
+                        levels.set_urgent(true);
                         return did_work;
                     }
                     HeadSend::Error => return end_stream_on_send_error(conn, stream_id, ps),
@@ -603,7 +625,9 @@ pub(super) fn drive_response_flush(
             TryRecv::Item(RespMsg::Error { status }) => {
                 if !ps.resp_started {
                     // 見出しの前のエラー: そのステータスの決まった応答（送れない分は送り直しの状態で待つ。B-617）
-                    return respond_simple_h3_error(h3, conn, stream_id, ps, status, did_work);
+                    return respond_simple_h3_error(
+                        h3, conn, stream_id, ps, status, did_work, levels,
+                    );
                 }
                 // 応答途中のエラー: ストリームをリセット。
                 let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Write, 0x10c);
@@ -613,7 +637,7 @@ pub(super) fn drive_response_flush(
             TryRecv::Closed => {
                 if !ps.resp_started {
                     // head を一度も生成できなかった → 502（送れない分は送り直しの状態で待つ。B-617）
-                    return respond_simple_h3_error(h3, conn, stream_id, ps, 502, did_work);
+                    return respond_simple_h3_error(h3, conn, stream_id, ps, 502, did_work, levels);
                 }
                 // バックエンド完了 → fin 送出。
                 if try_send_h3_fin(h3, conn, stream_id) {
@@ -649,6 +673,7 @@ fn flush_pending(
             &hp.headers,
             hp.fin,
             hp.own_server,
+            ps.prio,
         ) {
             HeadSend::Sent => {
                 ps.resp_started = true;
@@ -768,7 +793,10 @@ pub(super) enum BodySend {
 }
 
 /// レスポンス head を送る。`fin` なら HEADERS でストリームを閉じる（本文の無い応答）。
-/// `own_server` が false なら `[server] server_header_enabled` の `server` を付けない。
+/// `own_server` が false なら `[server] server_header_enabled` の `server` を付けない。`prio` は要求の優先度
+/// （[`h3_send_head`]。F-360）
+// 理由: 見出しの送り方を決める値をそのまま渡す（呼ぶのはストリームの駆動の 3 か所。要求ごとに構造体を組まない）
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_h3_head_fin(
     h3: &mut h3::Connection,
     conn: &mut H3Conn,
@@ -777,6 +805,7 @@ pub(super) fn send_h3_head_fin(
     headers: &[(Bytes, Bytes)],
     fin: bool,
     own_server: bool,
+    prio: u8,
 ) -> HeadSend {
     let mut status_buf = itoa::Buffer::new();
     let status_str = status_buf.format(status);
@@ -801,13 +830,96 @@ pub(super) fn send_h3_head_fin(
         }
         h3_headers.push(h3::HeaderRef::new(name, value));
     }
-    match h3.send_response(conn, stream_id, &h3_headers, fin) {
+    match h3_send_head(h3, conn, stream_id, &h3_headers, prio, fin) {
         Ok(()) => HeadSend::Sent,
         Err(h3::Error::StreamBlocked) => HeadSend::Blocked,
         Err(e) => {
             log_h3_send_error("streaming send_response error", stream_id, &e);
             HeadSend::Error
         }
+    }
+}
+
+/// F-360: 応答の見出しを要求の優先度（RFC 9218）で送る。優先度の信号の無い要求（[`H3_PRIORITY_DEFAULT`]）は quiche の
+/// `send_response`（以前と同じ。quiche はストリームを urgency 3 の incremental でないものにする）、ある要求は
+/// [`h3_send_head_with_priority`]（quiche の `send_response_with_priority`。ストリームの優先度を urgency + 124 と
+/// incremental にし、quiche はそれでパケットに詰める順を決める）
+#[inline]
+pub(super) fn h3_send_head<T: NameValue>(
+    h3: &mut h3::Connection,
+    conn: &mut H3Conn,
+    stream_id: u64,
+    headers: &[T],
+    prio: u8,
+    fin: bool,
+) -> h3::Result<()> {
+    if prio == H3_PRIORITY_DEFAULT {
+        h3.send_response(conn, stream_id, headers, fin)
+    } else {
+        h3_send_head_with_priority(h3, conn, stream_id, headers, prio, fin)
+    }
+}
+
+/// [`h3_send_head`] の、優先度の信号のある要求の側（信号の無い要求の経路へ展開しない）。`send_response` と
+/// `set_stream_priority` に分けると、quiche がストリームの優先度を 2 回変え（既定の値、次に要求の値。どちらも優先度の
+/// 木の付け替えと鍵の確保）、信号のある要求の命令数/要求が約 400 増えた（F-360 の計測）ので、
+/// `send_response_with_priority` を呼ぶ（呼び出し元が 2 つになり、信号の無い要求の `send_response` の中へ展開されなくなる
+/// 分の約 8 は受け入れる）
+#[cold]
+#[inline(never)]
+fn h3_send_head_with_priority<T: NameValue>(
+    h3: &mut h3::Connection,
+    conn: &mut H3Conn,
+    stream_id: u64,
+    headers: &[T],
+    prio: u8,
+    fin: bool,
+) -> h3::Result<()> {
+    let p = h3::Priority::new(
+        prio & H3_PRIORITY_URGENCY,
+        prio & H3_PRIORITY_INCREMENTAL != 0,
+    );
+    h3.send_response_with_priority(conn, stream_id, headers, &p, fin)
+}
+
+/// F-360: 送り直しを待つ見出し（`head_pending`）だけを送る（内部の urgency 0 の回。本文は、そのストリームを丸ごと駆動する
+/// 要求の urgency の回で送る）。`flush_pending` の 1 段と同じ送り方（最初の fin・自分の `server` の扱い。B-618）。
+/// 戻り値は進捗があったか（送れた・誤りで終えた）。urgency ごとに回す接続だけが呼ぶ（駆動のループへ展開しない）
+#[cold]
+#[inline(never)]
+pub(super) fn drive_pending_head(
+    h3: &mut h3::Connection,
+    conn: &mut H3Conn,
+    stream_id: u64,
+    ps: &mut ProxyStream,
+) -> bool {
+    let Some(hp) = ps.head_pending.take() else {
+        return false;
+    };
+    match send_h3_head_fin(
+        h3,
+        conn,
+        stream_id,
+        hp.status,
+        &hp.headers,
+        hp.fin,
+        hp.own_server,
+        ps.prio,
+    ) {
+        HeadSend::Sent => {
+            ps.resp_started = true;
+            ps.resp_status = hp.status;
+            ps.send_watch.sent += 1;
+            if hp.fin {
+                ps.resp_fin_sent = true;
+            }
+            true
+        }
+        HeadSend::Blocked => {
+            ps.head_pending = Some(hp);
+            false
+        }
+        HeadSend::Error => end_stream_on_send_error(conn, stream_id, ps),
     }
 }
 
@@ -901,9 +1013,13 @@ pub(super) fn simple_h3_error_body(status: u16) -> (&'static [u8], &'static [u8]
 /// `send_h3_head_fin` が足す）、本文は静的な文で fin 付き。`drive_response_flush` の 1・2 段が上流の応答と同じく送る
 /// （B-617。以前は撃ちっ放しで、StreamBlocked のとき応答も FIN もリセットも送らずにストリームを終え、本文を送り切れない
 /// ときは FIN を送らなかった）。載せた応答はほかの応答と同じく送れる枠を待つ: 送れないままの期限（B-487）が打ち切るのは
-/// 接続そのものが進まないときだけで、同じ接続の別のストリームが送り続けている間は、そのストリームの後ろで待つ（打ち切らない。
-/// ストリームを駆動する順は表の順。F-360）。本文は確保しない（見出しの表の 2 項目だけ、断る経路でだけ確保する）
-fn park_simple_h3_error(ps: &mut ProxyStream, status: u16) {
+/// 接続そのものが進まないときだけで、同じ接続の別のストリームが送り続けている間は待つ（打ち切らない）。載せたストリームは
+/// 応答を送り終えるまで内部の urgency 0 の回で駆動し、空いた枠をほかの応答より先に使う（`canned`。F-360）。載せたら
+/// `levels` の [`PRIO_URGENT_WORK`] を立てる（次の駆動から urgency ごとに回す。`canned` を立てるのはここだけ）。本文は
+/// 確保しない（見出しの表の 2 項目だけ、断る経路でだけ確保する）
+fn park_simple_h3_error(ps: &mut ProxyStream, status: u16, levels: &mut PrioLevels) {
+    ps.canned = true;
+    levels.set_urgent(true);
     let (body, len) = simple_h3_error_body(status);
     ps.head_pending = Some(HeadPending {
         status,
@@ -932,8 +1048,9 @@ fn respond_simple_h3_error(
     ps: &mut ProxyStream,
     status: u16,
     mut did_work: bool,
+    levels: &mut PrioLevels,
 ) -> bool {
-    park_simple_h3_error(ps, status);
+    park_simple_h3_error(ps, status, levels);
     // 決まった本文は fin 付きなので、1・2 段は送り終える・待つ・誤りで終えるのどれかで値を返す
     flush_pending(h3, conn, stream_id, ps, &mut did_work).unwrap_or(did_work)
 }

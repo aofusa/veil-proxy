@@ -59,6 +59,8 @@
     ストリームを、接続のほかのストリームが進んでいる間は数え直す（`SendStallWatch::stalled_tick` の `conn_progress`）ので、
     同じ接続の大きな応答が枠を使い続ける間は打ち切らない。打ち切るのは接続そのものが進まないときだけ。どの応答が先に枠を
     使うかは `drive_proxy_streams` が表（`proxy_streams`）を回す順で決まり、優先度（RFC 9218）は見ない（[F-360](../features/F-360-h3-response-priority-rfc9218.md)）。
+    2026-12-14 の [F-360](../features/F-360-h3-response-priority-rfc9218.md) の後: 載せた応答（`ProxyStream::canned`）と送り直しを待つ見出しは
+    内部の urgency 0 として、空いた次の枠を同じ接続のほかの応答より先に使う（待つ時間に上限が無いのは同じ）。
 - 呼ぶ所: 見出しの前のタスクの `RespMsg::Error`（`:571`）、見出しも無いままタスクが終わった（チャネルが閉じた）とき（`:581`）、
   本文の上限の 413（`:447`）。
 - 413 の枝（`:447`）: `req_too_large && !resp_started` で載せたら `req_too_large` を下ろす（送り直しを待つ間にこの枝へ戻って

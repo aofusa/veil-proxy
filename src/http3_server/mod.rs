@@ -45,7 +45,10 @@ use std::sync::Arc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use crate::h3_fields::{h3_check_field_section, H3FieldSection};
+use crate::h3_fields::{
+    h3_check_field_section, h3_priority_parse, H3FieldSection, H3PriorityLines,
+    H3_PRIORITY_DEFAULT, H3_PRIORITY_INCREMENTAL, H3_PRIORITY_URGENCY,
+};
 use crate::udp::QuicUdpSocket;
 // F-122: RNG は OpenBSD では ring、他は aws-lc-rs（crate::tls_provider で選択）。
 use crate::tls_provider::{hmac, SecureRandom, SystemRandom};
@@ -925,6 +928,13 @@ struct ProxyStream {
     /// 要求の側のリセットを pump が見つけた（本文の送り手は `finish` せずに捨て済み）。`drive_proxy_streams` がリセットの
     /// イベントと同じく `end_reset_request` で終える（B-648）
     req_reset: bool,
+    /// 要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE。形は [`H3_PRIORITY_DEFAULT`]）。応答の見出しの送り方と、
+    /// `drive_proxy_streams` が駆動する順（urgency の回）を決める。表にある間に変えるのは
+    /// `Http3Handler::apply_priority_updates` だけ（接続の urgency ごとの数 `PrioLevels` と一緒に変える。F-360）
+    prio: u8,
+    /// メインループが代わりに返す決まった応答（413・502・504）を載せた。応答を送り終えるまで内部の urgency 0 の回で
+    /// 駆動する（要求の urgency に関わらず先に送る。F-360）
+    canned: bool,
 }
 
 impl ProxyStream {
@@ -958,6 +968,8 @@ impl ProxyStream {
             send_watch: crate::l7::SendStallWatch::new(),
             log: None,
             req_reset: false,
+            prio: H3_PRIORITY_DEFAULT,
+            canned: false,
         }
     }
 
@@ -1030,6 +1042,23 @@ impl ProxyStream {
         self.head_pending.is_some() || self.body_pending.is_some() || self.need_fin
     }
 
+    /// F-360: このストリームを丸ごと駆動する urgency の回（`drive_proxy_streams` が urgency ごとに回すとき）。決まった応答は内部の
+    /// urgency 0、ほかは要求の urgency
+    #[inline]
+    fn drive_level(&self) -> u8 {
+        if self.canned {
+            0
+        } else {
+            self.prio & H3_PRIORITY_URGENCY
+        }
+    }
+
+    /// F-360: 内部の urgency 0 の仕事（送り直しを待つ見出し・決まった応答）が残る
+    #[inline]
+    fn server_urgent(&self) -> bool {
+        self.canned || self.head_pending.is_some()
+    }
+
     /// B-97: バッファ経路の要求（本文は受信済み）。要求方向は最初から閉じている。
     fn new_buffered(resp_rx: crate::http3_stream::Receiver<crate::http3_stream::RespMsg>) -> Self {
         Self {
@@ -1056,6 +1085,8 @@ impl ProxyStream {
             send_watch: crate::l7::SendStallWatch::new(),
             log: None,
             req_reset: false,
+            prio: H3_PRIORITY_DEFAULT,
+            canned: false,
         }
     }
 }
@@ -1102,6 +1133,8 @@ struct BufferedReq {
     trailers: Vec<h3::Header>,
     /// `classify` が引いたルート（F-324）と、そのルートで検査を済ませたならその印・キャッシュの結果（F-257・B-553）
     routed: Option<ClassifiedRoute>,
+    /// 要求の優先度（RFC 9218。`priority` ヘッダか PRIORITY_UPDATE。`ProxyStream` へ渡す。F-360）
+    prio: u8,
 }
 
 /// HTTP/3 の要求ヘッダ（疑似ヘッダを除く）を (名前, 値) の組で読む（キャッシュの判定へ渡す。F-257）
@@ -1172,6 +1205,8 @@ struct PartialResponse {
     written: usize,
     /// 送れない状態の見張り（B-487。保留している間だけある応答なので常に見る）
     send_watch: crate::l7::SendStallWatch,
+    /// 要求の優先度（RFC 9218。形は [`H3_PRIORITY_DEFAULT`]。見出しを送るときに使う。F-360）
+    prio: u8,
 }
 
 /// `Http3Handler::handle_sendfile` の引数まとめ。
@@ -1270,6 +1305,133 @@ pub(crate) type H3Conn = quiche::Connection<ZcFactory>;
 type StreamIdHasherBuilder = std::hash::BuildHasherDefault<StreamIdHasher>;
 type StreamMap<V> = HashMap<u64, V, StreamIdHasherBuilder>;
 
+/// F-360: quiche が HTTP/3 の urgency（0〜7）をストリームの優先度へ写すときに足す値（vendoring の quiche の `h3` の
+/// 非公開の `PRIORITY_URGENCY_OFFSET`。`send_response_with_priority` が使う）。見出しを送った後に届いた PRIORITY_UPDATE は
+/// veil が `stream_priority` へ自分で写す（[`set_stream_priority`]）。quiche の値とずれないことは試験
+/// `f360_urgency_offset_matches_quiche` が見る（quiche の写し方が変わると落ちる）
+const H3_URGENCY_OFFSET: u8 = 124;
+
+/// F-360: 見出しを送った後のストリームの優先度を変える（PRIORITY_UPDATE。RFC 9218 §7）。写し方は quiche の
+/// `send_response_with_priority` と同じ（urgency + [`H3_URGENCY_OFFSET`]、incremental はそのまま）
+fn set_stream_priority(conn: &mut H3Conn, stream_id: u64, prio: u8) {
+    let _ = conn.stream_priority(
+        stream_id,
+        H3_URGENCY_OFFSET + (prio & H3_PRIORITY_URGENCY),
+        prio & H3_PRIORITY_INCREMENTAL != 0,
+    );
+}
+
+/// F-360: 接続の `proxy_streams` の要求のうち、優先度の信号を送った（優先度のバイトが [`H3_PRIORITY_DEFAULT`] でない）
+/// ものを urgency（RFC 9218 §4.1）ごとに数えたもの。`drive_proxy_streams` が、urgency が 1 つだけなら表を 1 回回し
+/// （以前と同じ）、2 つ以上なら urgency の小さい順に回すのに使う（[`PrioLevels::passes`]）。信号の無い要求（urgency 3）は
+/// 数えない（表のストリームの数との差で分かる）: 信号を送らない接続の要求ごとの費用を、表へ入れる・外すときの比較
+/// 1 回と駆動の比較 1 回にする。数はストリームを表へ入れる・外す・PRIORITY_UPDATE で変えるときだけ動かす
+/// （`Http3Handler::insert_proxy_stream`・`remove_proxy_stream`・`apply_priority_updates`）
+#[derive(Default)]
+struct PrioLevels {
+    /// 信号を送った要求の urgency ごとの数
+    count: [u32; 8],
+    /// 信号を送った要求の数（`count` の合計）
+    signalled: u32,
+    /// 下位 8 ビット: 数が 0 でない urgency（`count`）。[`PRIO_URGENT_WORK`]: 内部の urgency 0 の仕事（送り直しを待つ
+    /// 見出し・決まった応答）を残すストリームがあるかもしれない。0 なら表を 1 回回す（信号を送らない接続は普通いつも）
+    bits: u16,
+}
+
+/// F-360: [`PrioLevels::bits`] の、内部の urgency 0 の仕事が残っているかもしれないビット。
+///
+/// 立てるのは仕事を作った所（`streaming::drive_response_flush` が上流の見出しを送り直しに載せたとき・
+/// `streaming::park_simple_h3_error` が決まった応答を載せたとき）と、urgency ごとに回す駆動
+/// （`drive_proxy_streams_by_urgency`。回す前に下ろし、送れないまま仕事を残したストリームを見て立て直す）。表を 1 回回す
+/// 駆動はストリームごとに見ない。そのため次が成り立つ: 表を 1 回回す駆動が始まるとき、表のどのストリームも、前の駆動
+/// までに作った内部の urgency 0 の仕事を残していない（残していれば、作った所か数え直しが印を立て、この駆動は urgency
+/// ごとに回す）。この駆動の中で作った仕事は作った所が印を立て、次の駆動が urgency ごとに回す（試験のビルドでは
+/// `drive_proxy_streams` の `debug_assert!` が確かめる）
+const PRIO_URGENT_WORK: u16 = 1 << 8;
+
+impl PrioLevels {
+    #[inline]
+    fn add(&mut self, prio: u8) {
+        if prio != H3_PRIORITY_DEFAULT {
+            self.add_signalled(prio);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_signalled(&mut self, prio: u8) {
+        let u = prio & H3_PRIORITY_URGENCY;
+        self.count[usize::from(u)] += 1;
+        self.signalled += 1;
+        self.bits |= 1 << u;
+    }
+
+    #[inline]
+    fn sub(&mut self, prio: u8) {
+        if prio != H3_PRIORITY_DEFAULT {
+            self.sub_signalled(prio);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sub_signalled(&mut self, prio: u8) {
+        let u = prio & H3_PRIORITY_URGENCY;
+        let c = &mut self.count[usize::from(u)];
+        *c -= 1;
+        self.signalled -= 1;
+        if *c == 0 {
+            self.bits &= !(1 << u);
+        }
+    }
+
+    /// 数が 0 でない urgency のビット（信号を送った要求だけ）
+    #[cfg(test)]
+    fn mask(&self) -> u8 {
+        self.bits as u8
+    }
+
+    #[inline]
+    fn urgent(&self) -> bool {
+        self.bits & PRIO_URGENT_WORK != 0
+    }
+
+    #[inline]
+    fn set_urgent(&mut self, urgent: bool) {
+        if urgent {
+            self.bits |= PRIO_URGENT_WORK;
+        } else {
+            self.bits &= !PRIO_URGENT_WORK;
+        }
+    }
+
+    /// 駆動で回す urgency のビット（小さい順に 1 回ずつ。ビット 0 はいつも立つ）。0 なら表を 1 回回すだけでよい（要求の
+    /// urgency が 1 つ以下で、内部の urgency 0 の仕事も無い）。`streams` は表のストリームの数（信号の無い要求の有無を
+    /// 知るため）
+    #[inline]
+    fn passes(&self, streams: usize) -> u8 {
+        if self.bits == 0 {
+            return 0;
+        }
+        self.passes_slow(streams)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn passes_slow(&self, streams: usize) -> u8 {
+        let mut levels = self.bits as u8;
+        if streams > self.signalled as usize {
+            // 信号の無い要求（urgency 3）
+            levels |= 1 << H3_PRIORITY_DEFAULT;
+        }
+        if !self.urgent() && levels & levels.wrapping_sub(1) == 0 {
+            0
+        } else {
+            levels | 1
+        }
+    }
+}
+
 /// HTTP/3 コネクションハンドラー
 ///
 /// `quiche::Connection`（[`H3Conn`]）と h3::Connection をセットで保持し、
@@ -1355,6 +1517,20 @@ struct Http3Handler {
     send_progress_mark: u64,
     /// 本文の受信が止まった要求を次に見回る時刻（見張る要求がある間だけ Some。接続のタイマーに載せる。B-274）
     body_check_at: Option<Instant>,
+    /// `proxy_streams` の要求の urgency ごとの数（駆動の順を決める。F-360）
+    prio_levels: PrioLevels,
+    /// `classify` が読んだ要求の優先度（`priority` ヘッダ。RFC 9218）。直後に作るストリーム・溜める要求・`classify` の中の
+    /// 直接の応答が使う（F-360）
+    classify_prio: u8,
+    /// この `process_h3_events` の `poll` で PRIORITY_UPDATE を受けたストリームの ID（`poll` の後で当て、関数を出る前に
+    /// 空にする。周をまたいで ID を持たない。容量を保持したまま使い回す。F-360）
+    ev_prio: Vec<u64>,
+    /// 見出しをまだ受けていない要求への PRIORITY_UPDATE の値を quiche に残したことがある（接続の間ずっと立てたまま）。
+    /// 立っている接続だけ、`classify` が新しい要求の値を quiche から取り出す（[`Self::take_early_priority`]。F-360）
+    prio_early: bool,
+    /// urgency ごとに回す駆動（`drive_proxy_streams_by_urgency`）を呼んだ回数（試験だけ。F-360）
+    #[cfg(test)]
+    urgency_drives: u32,
 }
 
 impl Http3Handler {
@@ -1399,6 +1575,12 @@ impl Http3Handler {
             send_progress: 0,
             send_progress_mark: 0,
             body_check_at: None,
+            prio_levels: PrioLevels::default(),
+            classify_prio: H3_PRIORITY_DEFAULT,
+            ev_prio: Vec::new(),
+            prio_early: false,
+            #[cfg(test)]
+            urgency_drives: 0,
         }
     }
 
@@ -1406,6 +1588,107 @@ impl Http3Handler {
     fn arm_body_check(&mut self) {
         if self.body_check_at.is_none() {
             self.body_check_at = Some(crate::runtime::time::coarse_now() + H3_RECV_SWEEP_INTERVAL);
+        }
+    }
+
+    /// `proxy_streams` へ入れる（要求の urgency の数を足す。同じ ID の古いものが残っていれば、その数を引く。F-360）。
+    /// 呼び元ごとに展開する（関数として残すと、F-360 より前と違ってこれが表の `insert` の代わりに呼ばれる関数になる）
+    #[inline(always)]
+    fn insert_proxy_stream(&mut self, stream_id: u64, ps: ProxyStream) {
+        self.prio_levels.add(ps.prio);
+        if let Some(old) = self.proxy_streams.insert(stream_id, ps) {
+            self.prio_levels.sub(old.prio);
+        }
+    }
+
+    /// `proxy_streams` から外す（要求の urgency の数を引く。F-360）
+    #[inline]
+    fn remove_proxy_stream(&mut self, stream_id: u64) -> Option<ProxyStream> {
+        let ps = self.proxy_streams.remove(&stream_id);
+        if let Some(p) = &ps {
+            self.prio_levels.sub(p.prio);
+        }
+        ps
+    }
+
+    /// F-360: この周に受けた PRIORITY_UPDATE（RFC 9218 §7）を当てる（`process_h3_events` が、同じ束の見出しを分類した後で
+    /// 呼ぶ）。
+    ///
+    /// 値は要求の優先度を丸ごと置き換える（§7: 最後に受けた PRIORITY_UPDATE がほかの信号より勝つ。見出しの `priority`
+    /// より後に届いた値で上書きする）。見出しを送った応答は quiche のストリームの優先度を変え（[`set_stream_priority`]）、
+    /// まだ送っていない応答（本文を待たずに中継する・溜める要求・送り直しを待つ直接の応答）は送るときに使う値を変える。
+    /// 本文を待たずに中継するストリームは駆動の順（urgency の数）も変える。
+    ///
+    /// どの表にも無い ID（見出しをまだ受けていない要求。もう応え終えた要求も）の値は取り出さず quiche に残し、
+    /// `prio_early` を立てる。veil は周をまたいで ID を持たない: quiche がストリームごとに最後の値を 1 つ持ち（新しい値は
+    /// 上書き。§7 の「開いたら当てる」の置き場）、見出しが届いたら `classify` が取り出す（[`Self::take_early_priority`]）。
+    /// 読めない値（RFC 8941 §4.2）はフレームごと無視する（§7 は接続の誤りにしてもよいとする。閉じない）
+    #[inline(never)]
+    fn apply_priority_updates(&mut self) {
+        let mut ids = std::mem::take(&mut self.ev_prio);
+        if let Some(h3) = self.h3_conn.as_mut() {
+            for &id in &ids {
+                let known = self.proxy_streams.contains_key(&id)
+                    || self.buffered_reqs.contains_key(&id)
+                    || self.partial_responses.contains_key(&id);
+                if !known {
+                    self.prio_early = true;
+                    continue;
+                }
+                let Ok(value) = h3.take_last_priority_update(id) else {
+                    continue;
+                };
+                let Some(prio) = h3_priority_parse(&value, H3_PRIORITY_DEFAULT) else {
+                    debug!(
+                        "[HTTP/3] PRIORITY_UPDATE for stream {} from {} is not a valid priority; ignored",
+                        id, self.peer_addr
+                    );
+                    continue;
+                };
+                if let Some(ps) = self.proxy_streams.get_mut(&id) {
+                    if ps.prio != prio {
+                        self.prio_levels.sub(ps.prio);
+                        self.prio_levels.add(prio);
+                        ps.prio = prio;
+                        if ps.resp_started {
+                            set_stream_priority(&mut self.conn, id, prio);
+                        }
+                    }
+                } else if let Some(br) = self.buffered_reqs.get_mut(&id) {
+                    br.prio = prio;
+                } else if let Some(pr) = self.partial_responses.get_mut(&id) {
+                    if pr.head.is_some() {
+                        pr.prio = prio;
+                    } else {
+                        set_stream_priority(&mut self.conn, id, prio);
+                    }
+                }
+            }
+        }
+        ids.clear();
+        self.ev_prio = ids;
+    }
+
+    /// F-360: 見出しより前に届いた PRIORITY_UPDATE の値を quiche から取り出して、要求の優先度にする（RFC 9218 §7: 見出しの
+    /// `priority` より勝つ。読めない値は無視して `prio` のまま）。`prio_early` の立った接続の `classify` だけが呼ぶ
+    #[cold]
+    #[inline(never)]
+    fn take_early_priority(&mut self, stream_id: u64, prio: u8) -> u8 {
+        let Some(h3) = self.h3_conn.as_mut() else {
+            return prio;
+        };
+        let Ok(value) = h3.take_last_priority_update(stream_id) else {
+            return prio;
+        };
+        match h3_priority_parse(&value, H3_PRIORITY_DEFAULT) {
+            Some(p) => p,
+            None => {
+                debug!(
+                    "[HTTP/3] PRIORITY_UPDATE for stream {} from {} is not a valid priority; ignored",
+                    stream_id, self.peer_addr
+                );
+                prio
+            }
         }
     }
 
@@ -1515,7 +1798,7 @@ impl Http3Handler {
                 .conn
                 .stream_shutdown(id, quiche::Shutdown::Write, H3_REQUEST_CANCELLED);
             // 応答の見出しを送っていた本文を待たずに中継する要求は記録する（B-588）
-            if let Some(mut ps) = self.proxy_streams.remove(&id) {
+            if let Some(mut ps) = self.remove_proxy_stream(id) {
                 log_streamed_request(&mut ps, self.client_ip.as_str());
             }
             self.buffered_reqs.remove(&id);
@@ -1695,6 +1978,8 @@ impl Http3Handler {
         let mut finished = std::mem::take(&mut self.ev_finished);
         let mut reset = std::mem::take(&mut self.ev_reset);
         let mut did_work = false;
+        // F-360: この周に PRIORITY_UPDATE を受けた
+        let mut prio_updates = false;
 
         if let Some(ref mut h3_conn) = self.h3_conn {
             loop {
@@ -1912,7 +2197,12 @@ impl Http3Handler {
                         reset.push(stream_id);
                     }
                     Ok((_flow_id, h3::Event::GoAway)) => did_work = true,
-                    Ok((_, h3::Event::PriorityUpdate)) => did_work = true,
+                    // F-360: 値は `poll` の後で取り出す（quiche の勧め。同じ束の見出しを分類してから当てる）
+                    Ok((stream_id, h3::Event::PriorityUpdate)) => {
+                        did_work = true;
+                        prio_updates = true;
+                        self.ev_prio.push(stream_id);
+                    }
                     Err(h3::Error::Done) => break,
                     Err(e) => {
                         // B-235: 相手のフレームで起きるので debug!
@@ -1940,6 +2230,7 @@ impl Http3Handler {
                     let mut ps =
                         ProxyStream::new(resp_rx, req_tx, more_frames, params.max_request_body);
                     ps.req_declared = content_length;
+                    ps.prio = self.classify_prio;
                     ps.cors = params.cors.clone();
                     ps.resp_policy = params.resp_policy.clone();
                     // B-588: アクセスログ・メトリクスの材料は、`classify` が読み終えた要求のヘッダの表を移して持つ（確保
@@ -1959,7 +2250,7 @@ impl Http3Handler {
                     if ps.take_first_body(&mut self.conn, stream_id, body) {
                         (self.backend_spawner)(params, req_rx, resp_tx, self.notify.clone());
                     }
-                    self.proxy_streams.insert(stream_id, ps);
+                    self.insert_proxy_stream(stream_id, ps);
                 }
                 #[cfg(feature = "handler")]
                 Decision::StreamHandler(h) => {
@@ -1968,6 +2259,7 @@ impl Http3Handler {
                         crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
                     let mut ps = ProxyStream::new(resp_rx, req_tx, more_frames, h.max_request_body);
                     ps.req_declared = content_length;
+                    ps.prio = self.classify_prio;
                     ps.cors = h.cors.clone();
                     ps.recv_watch = RecvWatch::new(self.classify_body_timeout);
                     if ps.recv_watch.is_some() {
@@ -1982,7 +2274,7 @@ impl Http3Handler {
                             self.notify.clone(),
                         ));
                     }
-                    self.proxy_streams.insert(stream_id, ps);
+                    self.insert_proxy_stream(stream_id, ps);
                 }
                 Decision::Buffer => {
                     let recv_watch = if more_frames {
@@ -2007,6 +2299,7 @@ impl Http3Handler {
                             #[cfg(feature = "wasm")]
                             trailers,
                             routed,
+                            prio: self.classify_prio,
                         },
                     );
                 }
@@ -2030,6 +2323,7 @@ impl Http3Handler {
                     let (resp_tx, resp_rx) =
                         crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
                     let mut ps = ProxyStream::new(resp_rx, req_tx, more_frames, 0);
+                    ps.prio = self.classify_prio;
                     if let Some(body) = self.stream_bodies.remove(&stream_id) {
                         if !body.is_empty() {
                             ps.req_bytes_total += body.len() as u64;
@@ -2042,7 +2336,7 @@ impl Http3Handler {
                         resp_tx,
                         self.notify.clone(),
                     ));
-                    self.proxy_streams.insert(stream_id, ps);
+                    self.insert_proxy_stream(stream_id, ps);
                 }
             }
         }
@@ -2051,6 +2345,10 @@ impl Http3Handler {
         // バッファ経路にならなかったストリームのトレーラは使わない（F-313）
         #[cfg(feature = "wasm")]
         self.unclassified_trailers.clear();
+        // F-360: PRIORITY_UPDATE は同じ束の見出しを分類した後で当てる（同じ束で届いた要求にも当たる）
+        if prio_updates {
+            self.apply_priority_updates();
+        }
 
         // --- Finished / Reset 反映 ---
         // B-648: 本文がまだ開いている要求の Finished は、リセットではないかを確かめる（`request_reset_pending`）。本文の
@@ -2088,7 +2386,7 @@ impl Http3Handler {
         // `metric_stream_close` は何度呼んでも同じ
         for stream_id in reset.drain(..) {
             // ストリームを破棄（チャネル drop でバックエンドタスクも中断）
-            let ps = self.proxy_streams.remove(&stream_id);
+            let ps = self.remove_proxy_stream(stream_id);
             self.end_reset_request(stream_id, ps);
         }
         self.ev_reset = reset;
@@ -2128,10 +2426,11 @@ impl Http3Handler {
             let (resp_tx, resp_rx) =
                 crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
             let mut ps = ProxyStream::new_buffered(resp_rx);
+            ps.prio = br.prio;
             if let Some(secs) = br.send_timeout {
                 ps.send_watch.set_secs(secs);
             }
-            self.proxy_streams.insert(stream_id, ps);
+            self.insert_proxy_stream(stream_id, ps);
             self.new_buffered.push((
                 H3BufferedTask {
                     stream_id,
@@ -2207,18 +2506,34 @@ impl Http3Handler {
     /// 保留レスポンスを進めた のいずれか）。メインループはこれが `true` の間、当該接続を
     /// ダーティ集合から降ろさない（B-12 再発防止）。
     fn drive_proxy_streams(&mut self) -> bool {
+        // F-360: 優先度の信号のある要求が表にある接続と、内部の urgency 0 の仕事を残したかもしれない接続
+        // （[`PRIO_URGENT_WORK`]）だけ、urgency ごとに回す別の関数へ行く。分けるのはこの比較 1 回だけで、下のループは
+        // 1 回の駆動（F-360 より前と同じ文の並び。ストリームごとの F-360 の文は無い）。内部の urgency 0 の仕事を作った所は、
+        // 渡した `levels` に自分で印を立てる（`drive_response_flush`。このループは送れないストリームを見直さない）。
+        // urgency ごとの回を同じループに入れると、表のストリームごとの比較と回のための値がループの間ずっと残り、信号の
+        // 無い要求の命令数に出る（F-360 の計測）
+        if self.prio_levels.bits != 0 {
+            return self.drive_proxy_streams_by_urgency();
+        }
         let h3 = match self.h3_conn.as_mut() {
             Some(h) => h,
             None => return false,
         };
         let conn = &mut self.conn;
+        let levels = &mut self.prio_levels;
         let mut done = std::mem::take(&mut self.ev_done);
         let mut did_work = false;
         let mut send_blocked = false;
         let mut progressed = 0u64;
         for (&stream_id, ps) in self.proxy_streams.iter_mut() {
+            // F-360: 1 回の駆動へ来たストリームは、前の駆動から内部の urgency 0 の仕事を持ち越して
+            // いない（`PRIO_URGENT_WORK`）
+            debug_assert!(
+                !(ps.send_blocked() && ps.server_urgent()),
+                "stream {stream_id} brought internal urgent work from an earlier drive into the single pass"
+            );
             let before = ps.send_watch.sent;
-            let (work, is_done) = drive_proxy_stream(h3, conn, stream_id, ps);
+            let (work, is_done) = drive_proxy_stream(h3, conn, stream_id, ps, levels);
             progressed += ps.send_watch.sent - before;
             did_work |= work;
             if is_done {
@@ -2237,7 +2552,99 @@ impl Http3Handler {
             did_work = true;
         }
         for stream_id in done.drain(..) {
+            // F-360: `bits` が 0 なので表のストリームはどれも優先度の信号が無い（urgency ごとの数は動かない。
+            // `remove_proxy_stream` を通さなくてよい）
             let ps = self.proxy_streams.remove(&stream_id);
+            debug_assert!(ps.as_ref().is_none_or(|p| p.prio == H3_PRIORITY_DEFAULT));
+            // B-648: pump が要求の側のリセットを見つけた要求は、リセットのイベントと同じく終える
+            if ps.as_ref().is_some_and(|ps| ps.req_reset) {
+                self.end_reset_request(stream_id, ps);
+                continue;
+            }
+            debug!("[HTTP/3] streaming proxy stream {} done", stream_id);
+            // 本文を待たずに中継した要求は、ここ（応答を送り終えた・断った・リセットした）で 1 回記録する（B-588）
+            if let Some(mut ps) = ps {
+                log_streamed_request(&mut ps, self.client_ip.as_str());
+            }
+            self.metric_stream_close(stream_id);
+        }
+        self.ev_done = done;
+        did_work
+    }
+
+    /// F-360: urgency ごとに回す駆動（[`Self::drive_proxy_streams`] が `PrioLevels::bits` が 0 でない接続だけ呼ぶ）。
+    /// 信号のある要求がどれも同じ urgency で内部の urgency 0 の仕事も無ければ、ここでも表を 1 回回す
+    #[cold]
+    #[inline(never)]
+    fn drive_proxy_streams_by_urgency(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            self.urgency_drives += 1;
+        }
+        let h3 = match self.h3_conn.as_mut() {
+            Some(h) => h,
+            None => return false,
+        };
+        let conn = &mut self.conn;
+        let levels = &mut self.prio_levels;
+        let mut done = std::mem::take(&mut self.ev_done);
+        let mut did_work = false;
+        let mut send_blocked = false;
+        let mut progressed = 0u64;
+        // 回す urgency のビット（小さい順に 1 回ずつ）。0 なら表を 1 回回す（要求の urgency が 1 つだけで、内部の
+        // urgency 0 の仕事も無い）
+        //
+        // urgency ごとに回すときは、その回の urgency（`drive_level`）のストリームだけを丸ごと駆動する。接続の送信の枠
+        // （MAX_DATA・輻輳窓）は `send_body` のときに取られるので、先に駆動したストリームが空いた枠を先に使う（quiche の
+        // 優先度は quiche に渡した後のバイトの順だけを決める）。0 の回は、決まった応答のストリームを丸ごと、ほかの回で
+        // 駆動するストリームの送り直しを待つ見出しだけを先に送る（見出しは小さく、クライアントは応答を待っている）。
+        // 同じ urgency の中は表の順。各ストリームを丸ごと駆動するのは 1 回の駆動につき 1 回（回の途中で決まった応答を
+        // 載せたストリームは 0 の回へ移るが、0 の回はもう済んでいる）。確保しない・並べ替えない
+        let mut rest = levels.passes(self.proxy_streams.len());
+        if rest != 0 {
+            // 内部の urgency 0 の仕事は回しながら数え直す（表を 1 回回すときは立っていない）
+            levels.set_urgent(false);
+        }
+        loop {
+            let level = rest.trailing_zeros() as u8;
+            for (&stream_id, ps) in self.proxy_streams.iter_mut() {
+                let before = ps.send_watch.sent;
+                if rest != 0 && ps.drive_level() != level {
+                    if level == 0 && ps.head_pending.is_some() {
+                        did_work |= drive_pending_head(h3, conn, stream_id, ps);
+                        progressed += ps.send_watch.sent - before;
+                    }
+                    continue;
+                }
+                let (work, is_done) = drive_proxy_stream(h3, conn, stream_id, ps, levels);
+                progressed += ps.send_watch.sent - before;
+                did_work |= work;
+                if is_done {
+                    done.push(stream_id);
+                } else if ps.send_blocked() {
+                    send_blocked = true;
+                    if ps.server_urgent() {
+                        // 次の駆動も urgency ごとに回す（前の駆動から持ち越した仕事も、ここで数え直す）
+                        levels.set_urgent(true);
+                    }
+                }
+            }
+            rest &= rest.wrapping_sub(1);
+            if rest == 0 {
+                break;
+            }
+        }
+        self.send_progress += progressed;
+        // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
+        if send_blocked {
+            self.arm_body_check();
+        }
+        if !done.is_empty() {
+            // ストリーム完了自体も「仕事をした」に含める。
+            did_work = true;
+        }
+        for stream_id in done.drain(..) {
+            let ps = self.remove_proxy_stream(stream_id);
             // B-648: pump が要求の側のリセットを見つけた要求は、リセットのイベントと同じく終える
             if ps.as_ref().is_some_and(|ps| ps.req_reset) {
                 self.end_reset_request(stream_id, ps);
@@ -2283,6 +2690,7 @@ impl Http3Handler {
         let content_length = declared.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let mut accept_encoding: Option<&[u8]> = None;
         let mut user_agent: &[u8] = b"";
+        let mut prio = H3PriorityLines::new();
         for h in headers {
             let name = h.name();
             if name == b":method" {
@@ -2298,8 +2706,18 @@ impl Http3Handler {
                 accept_encoding = Some(h.value());
             } else if name.eq_ignore_ascii_case(b"user-agent") {
                 user_agent = h.value();
+            } else if name == b"priority" {
+                // F-360: 要求の優先度（RFC 9218 §4。フィールド名は小文字だけが届く: `h3_check_field_section` が大文字を
+                // 断る）。複数の行は 1 つの値をつないだもの（RFC 8941 §4.2。重ね方は `H3PriorityLines`）
+                prio = prio.line(h.value());
             }
         }
+        // F-360: 見出しより前に届いた PRIORITY_UPDATE は quiche に残っている（§7: 見出しより勝つ）
+        let mut prio = prio.value();
+        if self.prio_early {
+            prio = self.take_early_priority(stream_id, prio);
+        }
+        self.classify_prio = prio;
         let method = method.unwrap_or(b"GET");
         let path = path.unwrap_or(b"/");
 
@@ -2830,9 +3248,17 @@ impl Http3Handler {
             }
         }
 
-        // ヘッダー送信
+        // ヘッダー送信（要求の優先度で。F-360）
         let has_body = body.is_some() && body.is_some_and(|b| !b.is_empty());
-        match h3_conn.send_response(&mut self.conn, stream_id, &h3_headers, !has_body) {
+        let prio = self.classify_prio;
+        match h3_send_head(
+            h3_conn,
+            &mut self.conn,
+            stream_id,
+            &h3_headers,
+            prio,
+            !has_body,
+        ) {
             Ok(()) => {
                 debug!("[HTTP/3] Response headers sent for stream {}", stream_id);
             }
@@ -2855,6 +3281,7 @@ impl Http3Handler {
                         body: body.map(|b| b.to_vec()).unwrap_or_default(),
                         written: 0,
                         send_watch: crate::l7::SendStallWatch::new(),
+                        prio,
                     },
                 );
                 self.arm_body_check();
@@ -2884,6 +3311,7 @@ impl Http3Handler {
                                     body: body_data.to_vec(),
                                     written,
                                     send_watch: crate::l7::SendStallWatch::new(),
+                                    prio,
                                 },
                             );
                             self.arm_body_check();
@@ -2902,6 +3330,7 @@ impl Http3Handler {
                                 body: body_data.to_vec(),
                                 written: 0,
                                 send_watch: crate::l7::SendStallWatch::new(),
+                                prio,
                             },
                         );
                         self.arm_body_check();
@@ -2965,7 +3394,7 @@ impl Http3Handler {
     ) -> bool {
         // まず未送出ヘッダを送る。
         if let Some(head) = &pr.head {
-            match h3_conn.send_response(conn, stream_id, head, pr.body.is_empty()) {
+            match h3_send_head(h3_conn, conn, stream_id, head, pr.prio, pr.body.is_empty()) {
                 Ok(()) => {
                     debug!(
                         "[HTTP/3] Deferred response headers sent for stream {}",
@@ -3025,6 +3454,10 @@ impl Http3Handler {
     ///
     /// F-151: 戻り値は「1 件でも進捗があったか」（ヘッダ/ボディ送出 or 完了）。
     /// `process_h3_events` がダーティ集合を降ろすかどうかの判定に使う。
+    ///
+    /// F-360: ここにあるのは `classify` が直接返した決まった応答（4xx）だけで、どれも内部の urgency 0 の仕事なので
+    /// urgency ごとに回し分けない（1 つの回）。メインループの 1 周で `drive_proxy_streams` より前に回る
+    /// （`handle_writable_streams` と `process_h3_events` の終わり）
     fn flush_partial_responses(&mut self) -> io::Result<bool> {
         let h3_conn = match &mut self.h3_conn {
             Some(h3) => h3,
@@ -3485,7 +3918,16 @@ mod tests {
         // 初期の輻輳ウィンドウ（約 13KB）より大きい本文を、書けた分ずつ送る
         let body = Bytes::from(vec![b'x'; 200 * 1024]);
         assert!(matches!(
-            send_h3_head_fin(&mut sh3, &mut server, sid, 200, &[], false, true),
+            send_h3_head_fin(
+                &mut sh3,
+                &mut server,
+                sid,
+                200,
+                &[],
+                false,
+                true,
+                H3_PRIORITY_DEFAULT
+            ),
             HeadSend::Sent
         ));
         let mut off = 0usize;
@@ -4500,6 +4942,7 @@ mod tests {
             body: Vec::new(),
             written: 0,
             send_watch: crate::l7::SendStallWatch::new(),
+            prio: H3_PRIORITY_DEFAULT,
         };
         assert!(redirect.head.is_some(), "ヘッダ未送出であること");
         assert!(redirect.body.is_empty(), "ボディ無し = fin=true で完了扱い");
@@ -4510,6 +4953,7 @@ mod tests {
             body: b"hello world".to_vec(),
             written: 0,
             send_watch: crate::l7::SendStallWatch::new(),
+            prio: H3_PRIORITY_DEFAULT,
         };
 
         // ヘッダ送出成功を模擬（try_flush_partial の Ok アーム相当）。
@@ -5220,7 +5664,16 @@ mod tests {
     fn b617_use_up_credit(p: &mut BlockedPair) -> (u64, usize) {
         let a = p.request();
         assert!(matches!(
-            send_h3_head_fin(&mut p.sh3, &mut p.server, a, 200, &[], false, true),
+            send_h3_head_fin(
+                &mut p.sh3,
+                &mut p.server,
+                a,
+                200,
+                &[],
+                false,
+                true,
+                H3_PRIORITY_DEFAULT
+            ),
             HeadSend::Sent
         ));
         let big = Bytes::from(vec![b'a'; 64 * 1024]);
@@ -5322,7 +5775,7 @@ mod tests {
             };
             // 送れない間は何度呼んでも送り直しの状態で待つ（送り終えた印を立てない・載せ直さない）
             for round in 0..2 {
-                let progressed = drive_response_flush(&mut p.sh3, &mut p.server, sid, &mut ps);
+                let progressed = b617_drive(&mut p, sid, &mut ps);
                 let ctx = format!("{name}, round {round}");
                 assert!(
                     !ps.resp_fin_sent,
@@ -5351,7 +5804,7 @@ mod tests {
         assert_eq!(got.get(&a).map(|r| r.2.len()), Some(off), "stream A");
         for (name, sid, ps, status, _) in streams.iter_mut() {
             assert!(
-                drive_response_flush(&mut p.sh3, &mut p.server, *sid, ps),
+                b617_drive(&mut p, *sid, ps),
                 "{name}: nothing was sent after the credit came back"
             );
             assert!(ps.resp_fin_sent, "{name}");
@@ -5410,9 +5863,24 @@ mod tests {
         }
     }
 
-    /// `drive_response_flush` を 1 回呼ぶ（戻り値は進捗があったか）
+    /// `drive_response_flush` を 1 回呼ぶ（戻り値は進捗があったか）。F-360: この呼び出しで作った内部の urgency 0 の仕事
+    /// （送り直しを待つ見出し・決まった応答）は、作った所が渡した [`PrioLevels`] に [`PRIO_URGENT_WORK`] を立てる
+    /// （表を 1 回回す駆動はストリームを見直さない）。前から残っていた仕事は urgency ごとに回す駆動が数え直す
     fn b617_drive(p: &mut BlockedPair, sid: u64, ps: &mut ProxyStream) -> bool {
-        drive_response_flush(&mut p.sh3, &mut p.server, sid, ps)
+        let urgent_before = ps.send_blocked() && ps.server_urgent();
+        let canned_before = ps.canned;
+        let mut levels = PrioLevels::default();
+        let progressed = drive_response_flush(&mut p.sh3, &mut p.server, sid, ps, &mut levels);
+        if (!urgent_before || (!canned_before && ps.canned))
+            && ps.send_blocked()
+            && ps.server_urgent()
+        {
+            assert!(
+                levels.urgent(),
+                "stream {sid}: internal urgent work was created without PRIO_URGENT_WORK"
+            );
+        }
+        progressed
     }
 
     /// B-617: 上流の応答の見出しが送り直しを待つ（StreamBlocked）間に本文が上限を超えたら、待っていた見出しを 413 に
@@ -5738,8 +6206,7 @@ mod tests {
             let (resp_tx, resp_rx) =
                 crate::http3_stream::channel::<crate::http3_stream::RespMsg>(16);
             self.h
-                .proxy_streams
-                .insert(sid, ProxyStream::new(resp_rx, req_tx, true, 0));
+                .insert_proxy_stream(sid, ProxyStream::new(resp_rx, req_tx, true, 0));
             (req_rx, resp_tx)
         }
 
@@ -5824,6 +6291,7 @@ mod tests {
                         #[cfg(feature = "wasm")]
                         trailers: Vec::new(),
                         routed: None,
+                        prio: H3_PRIORITY_DEFAULT,
                     },
                 );
             }
@@ -6024,6 +6492,7 @@ mod tests {
                 #[cfg(feature = "wasm")]
                 trailers: Vec::new(),
                 routed: None,
+                prio: H3_PRIORITY_DEFAULT,
             },
         );
     }
@@ -6500,6 +6969,7 @@ mod tests {
                 body: b"partial".to_vec(),
                 written: 0,
                 send_watch: crate::l7::SendStallWatch::new(),
+                prio: H3_PRIORITY_DEFAULT,
             };
             match case {
                 Case::Head => assert!(resp_tx.try_send(head()).is_ok()),
@@ -6564,7 +7034,16 @@ mod tests {
         let mut p = BlockedPair::new(16 * 1024);
         let a = p.request();
         assert!(matches!(
-            send_h3_head_fin(&mut p.sh3, &mut p.server, a, 200, &[], false, true),
+            send_h3_head_fin(
+                &mut p.sh3,
+                &mut p.server,
+                a,
+                200,
+                &[],
+                false,
+                true,
+                H3_PRIORITY_DEFAULT
+            ),
             HeadSend::Sent
         ));
         let big = Bytes::from(vec![b'a'; 256 * 1024]);
@@ -6742,6 +7221,619 @@ mod tests {
                 (&b":path"[..], &b"/up"[..]),
                 (&b"user-agent"[..], &b"ua"[..]),
             ]
+        );
+    }
+
+    // --------------------
+    // F-360: 応答の優先度（RFC 9218）
+    // --------------------
+
+    impl HandlerPair {
+        /// [`Self::stream`] の、要求の優先度を `prio` にしたもの（`classify` が `priority` ヘッダから読んだ値の代わり）
+        fn stream_prio(
+            &mut self,
+            sid: u64,
+            prio: u8,
+        ) -> (
+            crate::http3_stream::Receiver<Bytes>,
+            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+        ) {
+            let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(16);
+            let (resp_tx, resp_rx) =
+                crate::http3_stream::channel::<crate::http3_stream::RespMsg>(16);
+            let mut ps = ProxyStream::new(resp_rx, req_tx, true, 0);
+            ps.prio = prio;
+            self.h.insert_proxy_stream(sid, ps);
+            (req_rx, resp_tx)
+        }
+    }
+
+    /// サーバの送れるパケットを 1 つずつクライアントへ渡し、要求のストリーム（ID が 4 の倍数）が最初に読めるように
+    /// なった順（quiche がストリームをパケットに詰めた順）。クライアントは読まない
+    fn f360_first_arrival(
+        server: &mut H3Conn,
+        client: &mut quiche::Connection,
+        c: SocketAddr,
+        s: SocketAddr,
+    ) -> Vec<u64> {
+        let mut order = Vec::new();
+        let mut buf = [0u8; 1500];
+        while let Ok((n, _)) = server.send(&mut buf) {
+            let _ = client.recv(&mut buf[..n], quiche::RecvInfo { from: s, to: c });
+            for id in client.readable() {
+                if id % 4 == 0 && !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+        }
+        order
+    }
+
+    /// F-360: 見出しを送った後の PRIORITY_UPDATE は veil が quiche のストリームの優先度へ写す（urgency +
+    /// [`H3_URGENCY_OFFSET`]）。写し方が quiche の `send_response_with_priority` と同じであることを、quiche がパケットに詰める
+    /// 順で確かめる: A は quiche が urgency 2 を写し、B・C は既定で送ってから veil の写し方で 2・1 にする。C が先、同じ
+    /// urgency の A・B は ID の順（incremental でない）なら一致している（veil の値が quiche より大きければ A が C より先、
+    /// 小さければ B が A より先になる）。vendoring の quiche の値が変わると落ちる
+    #[test]
+    fn f360_urgency_offset_matches_quiche() {
+        let mut p = BlockedPair::new(10 << 20);
+        let (a, b, c) = (p.request(), p.request(), p.request());
+        let head = [h3::Header::new(b":status", b"200")];
+        p.sh3
+            .send_response_with_priority(
+                &mut p.server,
+                a,
+                &head,
+                &h3::Priority::new(2, false),
+                false,
+            )
+            .unwrap();
+        for (sid, u) in [(b, 2u8), (c, 1)] {
+            p.sh3
+                .send_response(&mut p.server, sid, &head, false)
+                .unwrap();
+            set_stream_priority(&mut p.server, sid, u);
+        }
+        for sid in [a, b, c] {
+            assert_eq!(
+                p.sh3.send_body(&mut p.server, sid, &[b'x'; 1500], true),
+                Ok(1500)
+            );
+        }
+        let order = f360_first_arrival(&mut p.server, &mut p.client, p.c, p.s);
+        assert_eq!(
+            order,
+            [c, a, b],
+            "H3_URGENCY_OFFSET ({H3_URGENCY_OFFSET}) does not match quiche's mapping of urgency"
+        );
+    }
+
+    /// F-360: 要求の優先度の信号（RFC 9218）がストリームに届く。見出しの `priority`（§4。複数の行はつないで読み、読めない
+    /// 値は既定）と、要求の見出しより前に届いた PRIORITY_UPDATE（§7: 開いたら当て、見出しの値より勝つ）。応答の見出しは
+    /// 要求の優先度で送り（`send_response_with_priority`）、枠が足りていれば quiche は urgency の順にパケットへ詰める
+    /// （同じ urgency の incremental でないものは ID の順）
+    #[test]
+    fn f360_priority_signals_reach_the_stream() {
+        use crate::http3_stream::RespMsg;
+        const I: u8 = H3_PRIORITY_INCREMENTAL;
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        // ストリーム 0 の要求より前に PRIORITY_UPDATE（u=1・incremental）が届く
+        hp.ch3
+            .send_priority_update_for_request(&mut hp.client, 0, &h3::Priority::new(1, true))
+            .unwrap();
+        hp.pump();
+        hp.turn();
+        assert!(
+            hp.h.ev_prio.is_empty() && hp.h.prio_early,
+            "the PRIORITY_UPDATE for a request not yet seen was not left in quiche"
+        );
+        let lines: [&[&str]; 5] = [
+            // 0: PRIORITY_UPDATE が勝つ
+            &["u=6"],
+            &["u=5, i"],
+            // 8: 2 行
+            &["u=2", "i"],
+            // 12: 読めない値（末尾のカンマ）は既定
+            &["u=1,"],
+            // 16: 信号なし
+            &[],
+        ];
+        for prio in lines {
+            let mut req = vec![
+                h3::Header::new(b":method", b"GET"),
+                h3::Header::new(b":scheme", b"https"),
+                h3::Header::new(b":authority", b"localhost"),
+                h3::Header::new(b":path", b"/"),
+            ];
+            for v in prio {
+                req.push(h3::Header::new(b"priority", v.as_bytes()));
+            }
+            hp.ch3.send_request(&mut hp.client, &req, true).unwrap();
+        }
+        hp.pump();
+        hp.turn();
+        let got: Vec<(u64, u8)> = [0u64, 4, 8, 12, 16]
+            .iter()
+            .map(|id| (*id, hp.h.proxy_streams[id].prio))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, 1 | I),
+                (4, 5 | I),
+                (8, 2 | I),
+                (12, H3_PRIORITY_DEFAULT),
+                (16, H3_PRIORITY_DEFAULT)
+            ]
+        );
+        assert!(hp.h.ev_prio.is_empty());
+        // 信号の無い 2 つ（12・16）は数えない
+        assert_eq!(hp.h.prio_levels.count, [0, 1, 1, 0, 0, 1, 0, 0]);
+        assert_eq!(hp.h.prio_levels.mask(), 0b10_0110);
+        assert_eq!(hp.h.prio_levels.passes(5), 0b10_1111);
+        // 溜める経路のタスクの代わりに応答（見出し・本文・終わり）を流す
+        let tasks = std::mem::take(&mut hp.h.new_buffered);
+        assert_eq!(tasks.len(), 5);
+        for (mut task, _, _) in tasks {
+            let tx = task.resp_tx.take().unwrap();
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            assert!(tx
+                .try_send(RespMsg::Body(Bytes::from(vec![b'x'; 1500])))
+                .is_ok());
+        }
+        hp.turn();
+        let order = f360_first_arrival(&mut hp.h.conn, &mut hp.client, hp.c, hp.s);
+        assert_eq!(order, [0, 8, 12, 16, 4], "not sent in urgency order");
+        assert!(hp.h.proxy_streams.is_empty());
+        assert_eq!(
+            (hp.h.prio_levels.count, hp.h.prio_levels.signalled),
+            ([0; 8], 0)
+        );
+    }
+
+    /// F-360: 優先度の信号を送らない要求は以前と同じに送る。要求の urgency は 3 だけで、`drive_proxy_streams` は表を 1 回
+    /// 回す（内部の urgency 0 の仕事も残らない）。応答の見出しは `send_response`（quiche は urgency 3 の incremental でない
+    /// ストリームにする）で、quiche は ID の順に 1 つずつ送り切る（A の終わりより前に B のバイトが出ない）
+    #[test]
+    fn f360_requests_without_priority_keep_one_pass() {
+        use crate::http3_stream::RespMsg;
+        let mut p = BlockedPair::new(10 << 20);
+        let (a, b) = (p.request(), p.request());
+        let mut hp = HandlerPair::new(p);
+        let (_ra, ta) = hp.stream(a);
+        let (_rb, tb) = hp.stream(b);
+        assert_eq!(
+            (hp.h.prio_levels.count, hp.h.prio_levels.bits),
+            ([0; 8], 0),
+            "requests without a signal are not counted"
+        );
+        for tx in [ta, tb] {
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            assert!(tx
+                .try_send(RespMsg::Body(Bytes::from(vec![b'x'; 3000])))
+                .is_ok());
+        }
+        assert_eq!(hp.h.prio_levels.passes(2), 0);
+        hp.turn();
+        assert_eq!(hp.h.prio_levels.bits, 0, "internal urgent work was left");
+        // パケットを 1 つずつ渡し、B が最初に読めるようになったときに A の終わりまで届いていたか
+        let mut buf = [0u8; 1500];
+        let mut tmp = [0u8; 4096];
+        let mut a_fin = false;
+        let mut b_first = None;
+        while let Ok((n, _)) = hp.h.conn.send(&mut buf) {
+            let _ = hp.client.recv(
+                &mut buf[..n],
+                quiche::RecvInfo {
+                    from: hp.s,
+                    to: hp.c,
+                },
+            );
+            while let Ok((_, fin)) = hp.client.stream_recv(a, &mut tmp) {
+                a_fin |= fin;
+            }
+            if b_first.is_none() && hp.client.readable().any(|id| id == b) {
+                b_first = Some(a_fin);
+            }
+        }
+        assert_eq!(
+            b_first,
+            Some(true),
+            "B's bytes went out before A's end (not a non-incremental urgency 3 stream)"
+        );
+        // 表から外れると数も戻る（送り終えて要求の側も閉じたものは駆動が外し済み）
+        for sid in [a, b] {
+            hp.h.remove_proxy_stream(sid);
+        }
+        assert_eq!(
+            (hp.h.prio_levels.count, hp.h.prio_levels.signalled),
+            ([0; 8], 0)
+        );
+    }
+
+    /// F-360: 駆動の入口は `PrioLevels::bits` で 1 回だけ分かれる。信号の無い要求だけの接続は 1 回の駆動
+    /// （`drive_proxy_streams` の中のループ。F-360 より前と同じ）、信号のある要求が表にある間は urgency ごとに回す
+    /// `#[cold]` の `drive_proxy_streams_by_urgency`、それが表から外れるとまた 1 回の駆動
+    #[test]
+    fn f360_drive_dispatch_follows_the_bits() {
+        use crate::http3_stream::RespMsg;
+        let mut p = BlockedPair::new(10 << 20);
+        let (a, b) = (p.request(), p.request());
+        let mut hp = HandlerPair::new(p);
+        let (_ra, ta) = hp.stream(a);
+        assert!(ta
+            .try_send(RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            })
+            .is_ok());
+        hp.turn();
+        assert_eq!(
+            (hp.h.prio_levels.bits, hp.h.urgency_drives),
+            (0, 0),
+            "a connection without a signal left the single pass"
+        );
+        let (_rb, _tb) = hp.stream_prio(b, 1);
+        assert_ne!(hp.h.prio_levels.bits, 0);
+        hp.turn();
+        let n = hp.h.urgency_drives;
+        assert!(n > 0, "a signalled request did not take the urgency drive");
+        assert!(hp.h.remove_proxy_stream(b).is_some());
+        assert_eq!(hp.h.prio_levels.bits, 0);
+        hp.turn();
+        assert_eq!(
+            hp.h.urgency_drives, n,
+            "the connection did not go back to the single pass"
+        );
+        assert!(hp.h.proxy_streams.contains_key(&a));
+    }
+
+    /// F-360: クライアントが `priority` の行 `prio` を付けた GET を送る（パケットはまだ渡さない）。ストリームの ID を返す
+    fn f360_send_request(hp: &mut HandlerPair, prio: &[&str]) -> u64 {
+        let mut req = vec![
+            h3::Header::new(b":method", b"GET"),
+            h3::Header::new(b":scheme", b"https"),
+            h3::Header::new(b":authority", b"localhost"),
+            h3::Header::new(b":path", b"/"),
+        ];
+        for v in prio {
+            req.push(h3::Header::new(b"priority", v.as_bytes()));
+        }
+        hp.ch3.send_request(&mut hp.client, &req, true).unwrap()
+    }
+
+    /// F-360: クライアントの送れるパケットを渡さずに取っておく
+    fn f360_hold_client(hp: &mut HandlerPair) -> Vec<Vec<u8>> {
+        let mut held = Vec::new();
+        let mut buf = [0u8; 1500];
+        while let Ok((n, _)) = hp.client.send(&mut buf) {
+            held.push(buf[..n].to_vec());
+        }
+        held
+    }
+
+    /// F-360: 取っておいたパケットをサーバへ渡す
+    fn f360_feed(hp: &mut HandlerPair, held: Vec<Vec<u8>>) {
+        for mut pkt in held {
+            let _ = hp.h.conn.recv(
+                &mut pkt,
+                quiche::RecvInfo {
+                    from: hp.c,
+                    to: hp.s,
+                },
+            );
+        }
+    }
+
+    /// F-360: 見出しより前に届いた PRIORITY_UPDATE（RFC 9218 §7）は、ID の大きい要求の見出しを先に受けた後でも、要求の
+    /// 見出しの `priority` より勝つ。パケットの順が入れ替わり、要求 B（ストリーム 4）の見出しが A（0）より先に届いた後に、
+    /// A への PRIORITY_UPDATE（`u=0`）、最後に A の見出し（`priority: u=5`）が届く。見出しを受けた最大の ID（`next_req_stream`）
+    /// はどの要求を受けたかの記録ではないので、それで見分けると A の値を取り出して捨ててしまう
+    #[test]
+    fn f360_early_update_wins_after_a_later_request() {
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        let a = f360_send_request(&mut hp, &["u=5"]);
+        let a_head = f360_hold_client(&mut hp);
+        let b = f360_send_request(&mut hp, &[]);
+        hp.deliver_client();
+        hp.turn();
+        assert!(hp.h.proxy_streams.contains_key(&b) && !hp.h.proxy_streams.contains_key(&a));
+        hp.ch3
+            .send_priority_update_for_request(&mut hp.client, a, &h3::Priority::new(0, false))
+            .unwrap();
+        hp.deliver_client();
+        hp.turn();
+        assert!(hp.h.ev_prio.is_empty());
+        f360_feed(&mut hp, a_head);
+        hp.turn();
+        assert_eq!(
+            hp.h.proxy_streams[&a].prio, 0,
+            "the header's u=5 beat the PRIORITY_UPDATE that came first"
+        );
+        assert_eq!(hp.h.prio_levels.count, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// F-360: 同じ束で届いた PRIORITY_UPDATE と要求の見出しでも、PRIORITY_UPDATE が見出しの `priority` より勝つ（ID の大きい
+    /// 要求の見出しを先に受けた後。パケットを渡す順は両方）。quiche は同じ `poll` の中で制御ストリームを先に読むので、
+    /// イベントの順はどちらも PRIORITY_UPDATE が先。veil は束の見出しを全部分類してから値を当てるので、順に依らない
+    #[test]
+    fn f360_early_update_in_the_same_batch() {
+        for update_first in [true, false] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            let a = f360_send_request(&mut hp, &["u=5"]);
+            let a_head = f360_hold_client(&mut hp);
+            let b = f360_send_request(&mut hp, &[]);
+            hp.deliver_client();
+            hp.turn();
+            assert!(hp.h.proxy_streams.contains_key(&b));
+            hp.ch3
+                .send_priority_update_for_request(&mut hp.client, a, &h3::Priority::new(0, false))
+                .unwrap();
+            let update = f360_hold_client(&mut hp);
+            if update_first {
+                f360_feed(&mut hp, update);
+                f360_feed(&mut hp, a_head);
+            } else {
+                f360_feed(&mut hp, a_head);
+                f360_feed(&mut hp, update);
+            }
+            hp.turn();
+            assert_eq!(
+                hp.h.proxy_streams[&a].prio, 0,
+                "update_first={update_first}: the header's u=5 won"
+            );
+            assert!(hp.h.ev_prio.is_empty());
+        }
+    }
+
+    /// F-360: 見出しの届かない要求への PRIORITY_UPDATE が 2 つ届けば後のものが勝つ（RFC 9218 §7。値は quiche がストリーム
+    /// ごとに 1 つ持ち、新しい値で上書きする。quiche は 2 つ目ではイベントを出さない）
+    #[test]
+    fn f360_second_early_update_wins() {
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        for u in [1u8, 6] {
+            hp.ch3
+                .send_priority_update_for_request(&mut hp.client, 0, &h3::Priority::new(u, false))
+                .unwrap();
+            hp.deliver_client();
+            hp.turn();
+        }
+        assert!(hp.h.prio_early && hp.h.ev_prio.is_empty());
+        let a = f360_send_request(&mut hp, &["u=2"]);
+        assert_eq!(a, 0);
+        hp.deliver_client();
+        hp.turn();
+        assert_eq!(hp.h.proxy_streams[&a].prio, 6);
+    }
+
+    /// F-360: 見出しを送らずに PRIORITY_UPDATE(X) と RESET_STREAM(X) を繰り返すクライアント（X = 0, 4, 8, …）。veil は周を
+    /// またいで ID を持たない: 周ごとに `ev_prio` は空に戻り、容量も増えない（1 周の仕事は、その周に届いた
+    /// PRIORITY_UPDATE の数で決まり、それまでに届いた数に依らない）。値は quiche がストリームごとに 1 つ持つ
+    #[test]
+    fn f360_junk_priority_updates_keep_no_state() {
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        let mut cap = None;
+        for x in (0..12u64).map(|n| n * 4) {
+            hp.ch3
+                .send_priority_update_for_request(&mut hp.client, x, &h3::Priority::new(0, false))
+                .unwrap();
+            let _ = hp.client.stream_send(x, b"", false);
+            hp.client
+                .stream_shutdown(x, quiche::Shutdown::Write, 0x10c)
+                .unwrap();
+            hp.deliver_client();
+            hp.turn();
+            assert!(
+                hp.h.ev_prio.is_empty(),
+                "stream {x}: ids kept across batches"
+            );
+            let c = hp.h.ev_prio.capacity();
+            assert!(
+                c <= *cap.get_or_insert(c),
+                "stream {x}: ev_prio grew to {c}"
+            );
+            assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+        }
+        assert!(hp.h.prio_early);
+        assert!(hp.h.proxy_streams.is_empty());
+    }
+
+    /// F-360 の試験の舞台（[`f360_fill_then_park`]）: クライアントの MAX_DATA（16 KiB）を使い切った大きな応答 A と、
+    /// その後ろで見出しが送り直しを待つ B
+    struct F360Parked {
+        hp: HandlerPair,
+        a: u64,
+        b: u64,
+        /// 要求の本文の受け手（A・B）と A の応答の送り手（落とすと A の応答が終わる）
+        _keep: (
+            crate::http3_stream::Receiver<Bytes>,
+            crate::http3_stream::Receiver<Bytes>,
+            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+        ),
+    }
+
+    /// 大きな応答 A（既定の優先度）が接続の送信の枠（クライアントの MAX_DATA 16 KiB）を使い切り、その後ろで B（要求の
+    /// 優先度 `b_prio`）の応答（見出し・本文 `small`・終わり）の見出しが送り直しを待つ。表の順は A が先（以前の駆動の順では
+    /// A が空いた枠を先に使う。試験の前提として確かめる）
+    fn f360_fill_then_park(b_prio: u8) -> F360Parked {
+        use crate::http3_stream::RespMsg;
+        let mut p = BlockedPair::new(16 * 1024);
+        let (a, b) = (p.request(), p.request());
+        let mut hp = HandlerPair::new(p);
+        let (ra, ta) = hp.stream(a);
+        let head = || RespMsg::Head {
+            status: 200,
+            headers: Vec::new(),
+            own_server: false,
+        };
+        assert!(ta.try_send(head()).is_ok());
+        assert!(ta
+            .try_send(RespMsg::Body(Bytes::from(vec![b'a'; 256 * 1024])))
+            .is_ok());
+        // A が枠を使い切るまで回す（クライアントは A を読まないので枠は戻らない）
+        for _ in 0..16 {
+            hp.turn();
+            hp.pump();
+        }
+        let (rb, tb) = hp.stream_prio(b, b_prio);
+        assert!(tb.try_send(head()).is_ok());
+        assert!(tb
+            .try_send(RespMsg::Body(Bytes::from_static(b"small")))
+            .is_ok());
+        drop(tb);
+        hp.turn();
+        hp.pump();
+        assert!(
+            hp.h.proxy_streams[&b].head_pending.is_some(),
+            "precondition: A left credit for B's head"
+        );
+        let order: Vec<u64> = hp.h.proxy_streams.keys().copied().collect();
+        assert_eq!(
+            order,
+            [a, b],
+            "precondition: the table order drives A first"
+        );
+        F360Parked {
+            hp,
+            a,
+            b,
+            _keep: (ra, rb, ta),
+        }
+    }
+
+    /// クライアントが A を読んで枠を返し、メインループが 1 周した後にクライアントが受けた B（見出しの数・本文・終わり）
+    fn f360_b_after_credit(t: &mut F360Parked) -> Option<(usize, Vec<u8>, bool)> {
+        assert!(t.hp.read_body(t.a) > 0);
+        t.hp.turn();
+        let mut got = HashMap::new();
+        t.hp.client_receive(&mut got, Some(t.a));
+        assert!(!t.hp.client.is_closed(), "{:?}", t.hp.client.peer_error());
+        got.remove(&t.b).map(|r| (r.0, r.1, r.2))
+    }
+
+    /// F-360: 接続の送信の枠を大きな応答 A が使い切っている間に、urgency 0（RFC 9218 §4.1）の要求 B の応答が送り直しを
+    /// 待つと、空いた次の枠は B が先に使う（見出し・本文・終わりが届く）。以前は表の順に駆動し、A が枠を使い切って、B は A の
+    /// 残り（240 KiB）を全部送るまで待った
+    #[test]
+    fn f360_urgent_stream_gets_the_next_credit() {
+        let mut t = f360_fill_then_park(0);
+        assert_eq!(
+            f360_b_after_credit(&mut t),
+            Some((1, b"small".to_vec(), true)),
+            "B did not get the credit first"
+        );
+    }
+
+    /// F-360: 優先度の信号の無い要求でも、送り直しを待つ見出しは内部の urgency 0 で、空いた次の枠を先に使う（本文は
+    /// 同じ urgency の A と表の順に枠を取り合う）。以前は A が枠を使い切り、B の見出しも A の残りを全部送るまで待った
+    #[test]
+    fn f360_parked_head_goes_first_without_priority() {
+        let mut t = f360_fill_then_park(H3_PRIORITY_DEFAULT);
+        assert!(
+            t.hp.h.prio_levels.urgent(),
+            "B's parked head is not internal urgent work"
+        );
+        let got = f360_b_after_credit(&mut t);
+        assert_eq!(
+            got.as_ref().map(|r| r.0),
+            Some(1),
+            "B's head did not get the credit first: {got:?}"
+        );
+    }
+
+    /// F-360（R6-1）: 信号の無い接続の表を 1 回回す駆動で B の見出しが送り直しを待つと、載せた所
+    /// （`drive_response_flush`）が [`PRIO_URGENT_WORK`] を立てる（表を 1 回回す駆動はストリームを見直さない）。次の駆動は
+    /// urgency ごとに回す関数で、空いた枠で B の見出しを先に送る
+    #[test]
+    fn f360_parked_head_flags_the_next_drive() {
+        let mut t = f360_fill_then_park(H3_PRIORITY_DEFAULT);
+        assert_eq!(
+            t.hp.h.urgency_drives, 0,
+            "precondition: the connection without a signal drove in the single pass only"
+        );
+        assert_eq!(
+            t.hp.h.prio_levels.bits, PRIO_URGENT_WORK,
+            "parking B's head in the single pass did not set the flag"
+        );
+        let got = f360_b_after_credit(&mut t);
+        assert_eq!(
+            t.hp.h.urgency_drives, 1,
+            "the drive after the park did not take the urgency method"
+        );
+        assert_eq!(
+            got.as_ref().map(|r| r.0),
+            Some(1),
+            "B's head did not go first: {got:?}"
+        );
+    }
+
+    /// F-360（R6-1）: urgency ごとに回す駆動が B の見出しを送ると、内部の urgency 0 の仕事が無くなり、その駆動の終わりに
+    /// [`PRIO_URGENT_WORK`] が下りる。その次の駆動はまた表を 1 回回す（F-360 より前と同じループ）
+    #[test]
+    fn f360_urgent_flag_clears_and_the_single_pass_returns() {
+        let mut t = f360_fill_then_park(H3_PRIORITY_DEFAULT);
+        let _ = f360_b_after_credit(&mut t);
+        let b = t.b;
+        assert!(
+            t.hp.h
+                .proxy_streams
+                .get(&b)
+                .is_none_or(|ps| ps.head_pending.is_none() && !ps.canned),
+            "precondition: B's head was sent"
+        );
+        assert_eq!(
+            t.hp.h.prio_levels.bits, 0,
+            "the urgency method did not clear the flag"
+        );
+        let n = t.hp.h.urgency_drives;
+        // クライアントが A を読み続け、接続が A・B の残りを送る（内部の urgency 0 の仕事は作らない）
+        for _ in 0..4 {
+            let _ = t.hp.read_body(t.a);
+            t.hp.turn();
+            t.hp.pump();
+        }
+        assert_eq!(
+            t.hp.h.urgency_drives, n,
+            "the connection did not go back to the single pass"
+        );
+        assert_eq!(t.hp.h.prio_levels.bits, 0);
+    }
+
+    /// F-360: quiche のクライアントが送った PRIORITY_UPDATE（RFC 9218 §7）を当てる。送り直しを待つ B を urgency 0 にすると、
+    /// 空いた次の枠は B が先に使う。見出しを送った A は quiche のストリームの優先度も変える（urgency 7・incremental）。
+    /// 駆動の順の数（`PrioLevels`）も一緒に動く
+    #[test]
+    fn f360_priority_update_from_a_quiche_client() {
+        let mut t = f360_fill_then_park(H3_PRIORITY_DEFAULT);
+        let (a, b) = (t.a, t.b);
+        for (sid, u, inc) in [(b, 0u8, false), (a, 7, true)] {
+            t.hp.ch3
+                .send_priority_update_for_request(&mut t.hp.client, sid, &h3::Priority::new(u, inc))
+                .unwrap();
+        }
+        t.hp.pump();
+        t.hp.turn();
+        assert_eq!(t.hp.h.proxy_streams[&b].prio, 0);
+        assert_eq!(t.hp.h.proxy_streams[&a].prio, 7 | H3_PRIORITY_INCREMENTAL);
+        assert_eq!(t.hp.h.prio_levels.count, [1, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(t.hp.h.prio_levels.mask(), 1 | (1 << 7));
+        assert_eq!(t.hp.h.prio_levels.signalled, 2);
+        assert!(t.hp.h.ev_prio.is_empty());
+        assert_eq!(
+            f360_b_after_credit(&mut t),
+            Some((1, b"small".to_vec(), true)),
+            "B did not get the credit first after its PRIORITY_UPDATE"
         );
     }
 }

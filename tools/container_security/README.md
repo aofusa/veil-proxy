@@ -184,6 +184,7 @@ FUZZ_RUNS=2000 FUZZ_MAX_TIME=120 ./tools/container_security/fuzz/run_libfuzzer.s
 | `http_response_parse` | 上流の応答のヘッダの解析と chunked の復号（一括と 1 バイトずつ・厳格と緩いの一致。F-279） |
 | `path_norm` | パスの正規化（ドットのセグメントが残らない・クエリを保つ。F-279） |
 | `h3_field_section` | HTTP/3 の要求のフィールドセクションの検査（RFC 9114 §4.3.1。F-279） |
+| `h3_priority` | HTTP/3 の要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE の値）の読み取り（panic しない・結果が範囲内。F-360） |
 | `wasm_abi` | WASM モジュール/ABI 境界（`fuzz_api::wasm_module_smoke`、F-70。`--features wasm` で有効化。手元では `cargo fuzz run wasm_abi --features wasm`） |
 | `wasm_host_abi` | WASM ホスト ABI 境界＝ゲスト→ホスト マップ復元の冪等性（`fuzz_api::wasm_host_abi_map_smoke`、F-70。`--features wasm`。`RUN_WASM_FUZZ=1` で有効化） |
 
