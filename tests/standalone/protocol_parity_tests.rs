@@ -2126,14 +2126,8 @@ body = "ok"
 #[cfg(all(feature = "http3", target_os = "linux"))]
 fn b508_landlock_reload(sighup: bool) {
     let dir = tempfile::tempdir().unwrap();
-    for allowed in ["/etc", "/usr", "/lib", "/lib64"] {
-        if dir.path().starts_with(allowed) {
-            eprintln!(
-                "skipped: the temporary directory {} is under the allowed path {allowed}",
-                dir.path().display()
-            );
-            return;
-        }
+    if !super::privilege_tests::temp_dir_outside_the_allowed_paths(dir.path()) {
+        return;
     }
     replace_server_cert(dir.path());
     let extra = if sighup {

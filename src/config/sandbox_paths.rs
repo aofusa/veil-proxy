@@ -590,7 +590,7 @@ pub(super) fn landlock_private_key_warnings(
         for e in list.iter().filter(|e| !e.is_empty()) {
             let real = landlock_real_path(Path::new(e), cwd);
             let lexical = cwd.join(e);
-            // 名前解決（offload のプールとヘルスチェック。どちらも Landlock の中）が読むファイルをこの項目が覆うか。
+            // 名前解決（offload のプール・ヘルスチェック。どれも全体の Landlock の中）が読むファイルをこの項目が覆うか。
             // 書かれたとおりの祖先（利用者から見た形）か、実体の祖先なら覆うと見る
             let resolver: Vec<&'static str> = NAME_RESOLUTION_FILES
                 .iter()
@@ -702,7 +702,7 @@ struct KeyDirWarning {
     resolver: Vec<&'static str>,
 }
 
-/// ワーカー側の名前解決（`getaddrinfo`。offload のプールとヘルスチェックで、どちらも Landlock の中）が読むファイル
+/// Landlock の全体の ruleset の中の名前解決（`getaddrinfo`。offload のプール・ヘルスチェック）が読むファイル
 #[cfg(target_os = "linux")]
 const NAME_RESOLUTION_FILES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 
@@ -716,10 +716,10 @@ fn join_and(items: &[&str]) -> String {
     }
 }
 
-/// 設定の本文から [`landlock_private_key_warnings`] を求める（相対パスはカレントディレクトリから）。解析できない
-/// 設定は空（設定の誤りは呼び出し側の解析が報告する）
+/// 設定の本文から、起動と `veil -t` が出す Landlock の許可の警告を求める（相対パスはカレントディレクトリから）。
+/// 秘密鍵（[`landlock_private_key_warnings`]。F-344）。解析できない設定は空（設定の誤りは呼び出し側の解析が報告する）
 #[cfg(target_os = "linux")]
-pub(super) fn landlock_private_key_warnings_in(
+pub(super) fn landlock_config_warnings_in(
     config_str: &str,
     security: &GlobalSecurityConfig,
 ) -> Vec<String> {

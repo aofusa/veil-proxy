@@ -93,8 +93,13 @@ If something else already serves port 80 (a load balancer, another proxy, a Kube
   Make `storage_dir` persistent (a volume in containers), otherwise a new account is created on every start and rate
   limits apply.
 - If the **Landlock** sandbox is enabled, you do not need to add the certificate directory or `storage_dir` to
-  `landlock_read_paths` or `landlock_write_paths`: the issuance thread starts before the sandbox and runs outside
-  Landlock. Leaving the directories out also lets you keep the private key unreadable from the workers, unless the
+  `landlock_read_paths` or `landlock_write_paths`: a helper thread that starts before the sandbox and runs outside
+  Landlock reads and writes them. The thread that talks to the CA and parses its responses cannot open, create,
+  remove or rename files. The name of `directory_url` is resolved by the control-plane name lookup threads, which
+  have their own Landlock ruleset that lets them read the name-resolution files whatever `landlock_read_paths` lists
+  (see [Security](security.md#name-resolution-under-landlock)). A lookup that does not answer within 30 seconds fails
+  that attempt.
+  Leaving the directories out also lets you keep the private key unreadable from the workers, unless the
   key is under a directory that `landlock_read_paths` already lists (the default list contains `/etc`, which covers
   the `/etc/veil/tls` of the example above). seccomp must allow the usual network syscalls (it does by default). For containers, see
   [TLS in containers](tls.md#certificates-and-keys-in-containers).
