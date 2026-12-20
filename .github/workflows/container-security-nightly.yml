@@ -44,6 +44,10 @@ on:
         description: "chaos-extended / sanitizers ジョブも実行する（週次ジョブの手動実行）"
         type: boolean
         default: false
+      run_mesh_e2e:
+        description: "メッシュの E2E（kind の上の Istio・Linkerd。サイドカーを veil にする）も実行する（週次ジョブの手動実行）"
+        type: boolean
+        default: false
 
 concurrency:
   group: container-security-${{ github.ref }}
@@ -182,6 +186,57 @@ jobs:
             tools/container_security/results/
             !tools/container_security/results/cargo-target*/
           retention-days: 30
+
+  # F-376: メッシュのデータプレーンの E2E。kind のクラスタに Istio・Linkerd（制御プレーンは本家）を入れ、サイドカーを veil に
+  # して台本の全部を流す（veil と本家を混ぜた smoke も）。メッシュ（src/mesh/・Proxy-Wasm のメッシュ側）に触る変更は、
+  # main へ入れる前に手動でこの入力を立てて回す（docs/dev/workflow-and-testing.md）。週次でも回して、台本と土台の
+  # イメージの変化で壊れたままにしない。
+  mesh-e2e:
+    name: mesh E2E on kind (${{ matrix.mesh }})
+    if: github.event.schedule == '0 19 * * 6' || inputs.run_mesh_e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        mesh: [istio, linkerd]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tools (kind, istioctl, linkerd; pinned versions and checksums)
+        run: |
+          tools/release/install-k8s-tools.sh "$RUNNER_TEMP/bin"
+          tools/k8s/install-mesh-tools.sh "$RUNNER_TEMP/bin" "${{ matrix.mesh }}"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # サイドカーに入れる veil（静的リンク。io_uring を使わない epoll 版 = 注入された Pod の seccomp RuntimeDefault で動く）。
+      # Dockerfile.musl は、この feature の組で単体テストも回す
+      - name: Build Veil image (musl, mesh features)
+        run: |
+          docker build -f docker/Dockerfile.musl -t veil:musl-mesh \
+            --build-arg CARGO_FEATURES='mesh-istio,mesh-linkerd,epoll,wasm' .
+          # ビルドの層（cargo の target）を消して、クラスタのイメージのためのディスクを空ける
+          docker builder prune -af >/dev/null
+          df -h / | tail -1
+      - name: Mesh E2E (all suites with veil sidecars, smoke with veil and the stock proxy mixed)
+        env:
+          MESH_CI_OUT: ${{ runner.temp }}/mesh-ci
+        run: tools/k8s/ci-mesh-e2e.sh "${{ matrix.mesh }}"
+      - name: Publish summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/mesh-ci/summary.txt"
+          if [ -f "$f" ]; then
+            echo '### mesh E2E (${{ matrix.mesh }})' >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mesh-e2e-${{ matrix.mesh }}
+          path: ${{ runner.temp }}/mesh-ci/
+          retention-days: 14
 
   sanitizers:
     name: sanitizers (ASAN/TSAN E2E + ASAN libFuzzer)

@@ -68,6 +68,13 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と自己完結型 E2E）、
   `gh workflow run bindings.yml --ref <枝>`。手動の実行は、その枝にある workflow のファイルで走る（手動のトリガーは既定の枝の
   ファイルにも要る）。共有の計測機の列に検証を並べずに済む。
+- メッシュのデータプレーン（`src/mesh/`・Proxy-Wasm のメッシュの側・`docker/Dockerfile.mesh-*`・`tools/k8s/` の台本）に触る
+  変更は、main へ入れる前に kind の上の E2E を回す（F-376）:
+  `gh workflow run container-security-nightly.yml --ref <枝> -f run_mesh_e2e=true`。`mesh-e2e` のジョブが、musl の
+  `mesh-istio,mesh-linkerd,epoll,wasm` のイメージ（この feature の組の単体テストも Dockerfile の中で回る）からサイドカーの
+  イメージを作り、Istio と Linkerd のそれぞれで、サイドカーを全部 veil にした台本の全部と、本家と混ぜた smoke を流す
+  （`tools/k8s/ci-mesh-e2e.sh <istio|linkerd>`。手元でも同じ台本で回せる）。単体テストと xDS のフィクスチャ（`ci.yml` の
+  `mesh`）だけでは、本物の istiod・Linkerd の制御プレーン・注入された Pod の中での動きは確かめられない。週次でも回る。
 - GitHub のワークフローの段階で apt のパッケージを入れるときは、`tools/release/apt-install.sh [-q] <package>...` を使う
   （update を 3 回まで試し、update だけが失敗したら警告を出して install へ進む）。素の `apt-get update && apt-get install` は
   書かない。ランナーの第三者の apt ソース（packages.microsoft.com）が数分間 403 を返すと update が失敗し、必要なパッケージが
