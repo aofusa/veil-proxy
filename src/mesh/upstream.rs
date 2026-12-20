@@ -145,13 +145,30 @@ impl Picked {
         let Some(e) = self.endpoint() else { return };
         e.state.active.fetch_sub(1, Ordering::Relaxed);
         // 外れ値検出（連続 5xx / ゲートウェイエラー）
-        let Some(o) = &self.cfg.outlier else { return };
+        let Some(o) = &self.cfg.outlier else {
+            ftlog::info!(
+                "[b710] end {} cluster={} NO outlier cfg 5xx={} gw={}",
+                e.addr,
+                self.cfg.name,
+                status_5xx,
+                gateway_error
+            );
+            return;
+        };
         if status_5xx || gateway_error {
             let n = e.state.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
             let hit = (o.consecutive_5xx > 0 && n >= o.consecutive_5xx as usize)
                 || (gateway_error
                     && o.consecutive_gateway > 0
                     && n >= o.consecutive_gateway as usize);
+            ftlog::info!(
+                "[b710] end {} cluster={} FAIL n={} hit={} base_ejection_ms={}",
+                e.addr,
+                self.cfg.name,
+                n,
+                hit,
+                o.base_ejection.as_millis()
+            );
             if hit {
                 let total = self.eps.endpoints.len().max(1);
                 let ejected = self
@@ -166,10 +183,14 @@ impl Picked {
                     let until = super::httpcore::now_ms() + o.base_ejection.as_millis() as u64;
                     e.state.ejected_until_ms.store(until, Ordering::Relaxed);
                     e.state.consecutive_5xx.store(0, Ordering::Relaxed);
+                    ftlog::info!("[b710] EJECT {} until_ms={}", e.addr, until);
+                } else {
+                    ftlog::info!("[b710] eject of {} refused (max_ejection_percent)", e.addr);
                 }
             }
         } else {
             e.state.consecutive_5xx.store(0, Ordering::Relaxed);
+            ftlog::info!("[b710] end {} cluster={} ok", e.addr, self.cfg.name);
         }
     }
 }
@@ -246,6 +267,15 @@ pub fn pick(
         }
     };
     let ep = &eps.endpoints[idx];
+    ftlog::info!(
+        "[b710] pick {} cluster={} healthy={} endpoints={} ejected_now={} state_ptr={:p}",
+        ep.addr,
+        cfg.name,
+        n,
+        eps.endpoints.len(),
+        eps.endpoints.iter().filter(|x| x.is_ejected(now)).count(),
+        std::sync::Arc::as_ptr(&ep.state)
+    );
     let tls = match &ep.tls {
         Some(t) => Some(t.clone()),
         None => cfg.tls_for(ep).cloned(),

@@ -266,6 +266,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
                 match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
                     Ok(Some(pol)) => {
                         backoff = Duration::from_millis(100);
+                        ftlog::info!("[b710] outbound policy update for {}", dst);
                         match translate_outbound(&cfg, dst, &pol) {
                             Ok(oc) => t.cfg.store(Some(Arc::new(oc))),
                             Err(e) => ftlog::warn!("[linkerd] outbound policy for {}: {}", dst, e),
@@ -282,6 +283,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         }
         // 届かないうちは素通しにして待たせない
         if t.cfg.load().is_none() {
+            ftlog::info!("[b710] outbound {}: no policy yet, pass-through", dst);
             t.cfg
                 .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(&cfg, dst)))));
         }
@@ -374,6 +376,14 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
                         backoff = Duration::from_millis(100);
                         match u.update {
                             Some(p::update::Update::Add(set)) => {
+                                ftlog::info!(
+                                    "[b710] dst {} Add {:?}",
+                                    path,
+                                    set.addrs
+                                        .iter()
+                                        .filter_map(|w| w.addr.as_ref().and_then(|a| a.to_addr()))
+                                        .collect::<Vec<_>>()
+                                );
                                 let labels = Arc::new(set.metric_labels);
                                 for wa in set.addrs {
                                     if let Some(a) = wa.addr.as_ref().and_then(|a| a.to_addr()) {
@@ -382,11 +392,22 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
                                 }
                             }
                             Some(p::update::Update::Remove(set)) => {
+                                ftlog::info!(
+                                    "[b710] dst {} Remove {:?}",
+                                    path,
+                                    set.addrs
+                                        .iter()
+                                        .filter_map(|a| a.to_addr())
+                                        .collect::<Vec<_>>()
+                                );
                                 for a in set.addrs.iter().filter_map(|a| a.to_addr()) {
                                     current.remove(&a);
                                 }
                             }
-                            Some(p::update::Update::NoEndpoints(_)) => current.clear(),
+                            Some(p::update::Update::NoEndpoints(_)) => {
+                                ftlog::info!("[b710] dst {} NoEndpoints", path);
+                                current.clear()
+                            }
                             None => continue,
                         }
                         let eps: Vec<MeshEndpoint> = current
@@ -397,9 +418,12 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
                         slot.replace_endpoints(EndpointSet::new(eps));
                         mark_resolved(&slot.name);
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        ftlog::info!("[b710] dst {} stream ended", path);
+                        break;
+                    }
                     Err(e) => {
-                        ftlog::debug!("[linkerd] destination {}: {}", path, e);
+                        ftlog::info!("[b710] dst {} stream error: {}", path, e);
                         break;
                     }
                 }
@@ -557,6 +581,13 @@ fn backend_slot(
             s
         }
     };
+    ftlog::info!(
+        "[b710] backend_slot {} outlier={:?}",
+        key,
+        outlier
+            .as_ref()
+            .map(|o| (o.consecutive_5xx, o.base_ejection))
+    );
     slot.cfg
         .store(Arc::new(Some(Arc::new(backend_cfg(cfg, &key, outlier)))));
     Some(slot)

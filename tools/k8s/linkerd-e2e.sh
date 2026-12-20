@@ -398,39 +398,29 @@ spec:
   ports: [{name: http, port: 80, targetPort: 5678}]
 EOF
   kubectl -n "$NS" rollout status deploy/echo-good deploy/echo-bad --timeout=240s >/dev/null || bad "echo deploy"
-  # 失敗する方が外れるまで待つ: 失敗する方の応答（500）を 1 回以上見た後に 15 回続けて 200（30 秒まで）。決まった回数の
-  # 慣らしは、クライアントのプロキシの釣り合わせが失敗する方を数える前に終わり得る（宛先の最初の更新に失敗する方が
-  # まだ無い・ポリシーの購読が遅れて元の宛先へそのまま送った、など。B-710）。失敗する方に届いたと言えるのは 500
-  # だけ（接続の失敗〈000〉・プロキシの 502/503 などは届いた証にならないので別に数える）。500 を一度も見なければ
-  # 確かめていないので落とす
-  local seen=0 other=0 run=0 tries=0 end=$((SECONDS + 30))
-  while [ $SECONDS -lt $end ]; do
-    tries=$((tries+1))
-    out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
-    case "$out" in
-      200) run=$((run+1)) ;;
-      500) seen=$((seen+1)); run=0 ;;
-      *) other=$((other+1)); run=0 ;;
-    esac
-    [ $seen -ge 1 ] && [ $run -ge 15 ] && break
+  # PROBE (never merged, B-710): observe which requests reach the failing endpoint over ~75 s, with the client pod named
+  # explicitly, and print what the client's proxy saw (destination updates, picks, ejections).
+  local cpod seqf="$TMPDIR/b710-$MODE.seq" t0 i
+  echo "      b710: client pods at the start:"; kubectl -n "$NS" get pods -l app=client -o wide 2>&1 | sed 's/^/      /'
+  echo "      b710: echo pods at the start:"; kubectl -n "$NS" get pods -l app=echo -o wide 2>&1 | sed 's/^/      /'
+  cpod="$(injected_pods client | head -1)"
+  echo "      b710: requests go through pod $cpod"
+  t0="$(date +%s.%N)"; : > "$seqf"
+  for i in $(seq 420); do
+    out="$(kubectl -n "$NS" exec "$cpod" -c curl -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/ 2>/dev/null)" || true
+    printf '%s %s\n' "$(date +%s.%N)" "${out:-none}" >> "$seqf"
   done
-  n=0
-  for i in $(seq 20); do
-    out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
-    [ "$out" = 200 ] && n=$((n+1))
-  done
-  local warm="warm-up: $tries requests, $seen from the failing endpoint (500), $other other"
-  if [ "$seen" -eq 0 ]; then
-    bad "failure accrual: the failing endpoint was never reached ($warm)"
-  elif [ "$n" -ge 18 ]; then
-    ok "failure accrual ejects the failing endpoint ($n/20 ok; $warm)"
-  else
-    bad "failure accrual: $n/20 ($warm)"
-    # 後から原因を分けるための材料（クライアントのプロキシの再起動・宛先に失敗する方が載ったか・プロキシのログ）
-    kubectl -n "$NS" get pods -l app=client -o wide 2>&1 | sed 's/^/      /'
-    kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=echo -o wide 2>&1 | sed 's/^/      /'
-    kubectl -n "$NS" logs deploy/client -c linkerd-proxy --tail=40 2>&1 | sed 's/^/      /'
-  fi
+  echo "      b710: sequence (2 = 200, 5 = 500, x = other), then each 500 with its time:"
+  awk -v t0="$t0" '{ c = ($2 == "200") ? "2" : (($2 == "500") ? "5" : "x"); s = s c; if (c != "2") printf "      b710: %s at +%.1fs (request %d)\n", $2, $1 - t0, NR } END { n = length(s); for (i = 1; i <= n; i += 100) printf "      b710: %s\n", substr(s, i, 100); printf "      b710: total %d, 200=%d\n", n, gsub(/2/, "", s) }' "$seqf"
+  echo "      b710: echo endpoint slices:"; kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=echo -o yaml 2>&1 | grep -E "creationTimestamp|addresses|^  - |ready|serving|terminating|name: echo|resourceVersion" | sed 's/^/      /'
+  echo "      b710: echo pod conditions:"; kubectl -n "$NS" get pods -l app=echo -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.podIP}{" created="}{.metadata.creationTimestamp}{" "}{range .status.conditions[*]}{.type}{"="}{.status}{"@"}{.lastTransitionTime}{" "}{end}{"\n"}{end}' 2>&1 | sed 's/^/      /'
+  echo "      b710: events about echo:"; kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>&1 | grep -i echo | tail -40 | sed 's/^/      /'
+  echo "      b710: client pods at the end:"; kubectl -n "$NS" get pods -l app=client -o wide 2>&1 | sed 's/^/      /'
+  echo "      b710: client proxy log (probe lines about echo's endpoints, policy and ejections):"
+  kubectl -n "$NS" logs "$cpod" -c linkerd-proxy --since=15m 2>&1 | grep -F "[b710]" | grep -Ev " ok$" | tail -700 | cut -c1-260 | sed 's/^/      /'
+  echo "      b710: counts of probe lines by kind:"
+  kubectl -n "$NS" logs "$cpod" -c linkerd-proxy --since=15m 2>&1 | grep -F "[b710]" | sed -E 's/.*\[b710\] ([a-zA-Z_]+( [A-Z]+)?).*/\1/' | sort | uniq -c | sed 's/^/      /'
+  bad "b710 probe run (always reported as a failure so that the lines above are kept)"
   kubectl -n "$NS" delete deploy echo-good echo-bad >/dev/null 2>&1
   kubectl -n "$NS" delete svc echo >/dev/null 2>&1
 }
