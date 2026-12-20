@@ -2133,6 +2133,181 @@ body = "file"
     }
 }
 
+/// B-696: 起動の途中（VDS の最初のスナップショットの待ち。降格の前）に届いた SIGHUP は、起動を終えてから 1 回だけ
+/// 処理する。以前はリロードのスレッドが降格とサンドボックスの前から働き、起動の途中の要求を root のまま処理し得た。
+/// 待ちの間、制御プレーンは root だけが読める鍵（Landlock の許可の下の 0600）を `memory` のルートに指すスナップショットを
+/// 出し続け（手伝いのスレッドが降格先として断る）、ローカルの設定もその鍵を指すように書き換えてから SIGHUP を 3 回
+/// 送る。起動の後、リロードは 1 回だけで、降格の後に走り、降格先として鍵を読めずに断る（前の設定のまま）。鍵の中身は
+/// どこにも出ない。旧版の窓（リロードのスレッドを作ってから降格まで）は、起動のその区間が 500 ms を超えるときだけ
+/// 開くので、この試験は旧版でも通り得る（旧版で必ず落ちるのは単体試験 `b696_reload_gate_tests`）
+#[cfg(all(target_os = "linux", feature = "vds"))]
+#[test]
+fn privileged_b696_sighup_during_startup_reloads_once_after_the_drop() {
+    use super::{replace_file_atomically, spawn_vds_control_plane, VdsControlPlane};
+    use std::os::unix::fs::PermissionsExt;
+
+    if !privileged_ready(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    if !temp_dir_outside_the_allowed_paths(dir.path()) {
+        return;
+    }
+    let d = tp(dir.path());
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(dir.path(), 0o755);
+    for sub in ["www", "secret"] {
+        std::fs::create_dir(dir.path().join(sub)).unwrap();
+        mode(&dir.path().join(sub), 0o755);
+    }
+    std::fs::write(dir.path().join("www/page.html"), "public").unwrap();
+    mode(&dir.path().join("www/page.html"), 0o644);
+    const KEY: &str = "ROOT-ONLY-KEY-MATERIAL-0696";
+    let key = format!("{d}/secret/key.pem");
+    std::fs::write(&key, KEY).unwrap();
+    mode(std::path::Path::new(&key), 0o600);
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    mode(&token, 0o644);
+    let memory = |p: &str| {
+        format!(
+            "[[route]]\n[route.conditions]\npath = \"/page\"\n[route.action]\ntype = \"File\"\npath = \"{p}\"\nmode = \"memory\"\n"
+        )
+    };
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, memory(&key)).unwrap();
+    let cp_port = free_port();
+    let _cp = spawn_vds_control_plane(VdsControlPlane::Python, &snap, cp_port, &token, None);
+
+    let port = free_port();
+    let config = |page: &str| {
+        format!(
+            r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+transport = "rest"
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+token_file = "{d}/token"
+initial_fetch_timeout_ms = 10000
+retry_initial_ms = 100
+retry_max_ms = 500
+[security]
+drop_privileges_user = "nobody"
+enable_seccomp = false
+enable_landlock = true
+landlock_read_paths = ["/etc", "/usr", "/lib", "/lib64", "/proc", "{d}/www", "{d}/secret"]
+landlock_write_paths = []
+{route}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "file"
+"#,
+            route = memory(page)
+        )
+    };
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, config(&format!("{d}/www/page.html"))).unwrap();
+    mode(&cfg, 0o644);
+    let mut veil = VeilProcess::spawn(&cfg, &[], &[]);
+    // 待ちに入り、制御プレーンの鍵を指すスナップショットを手伝いのスレッドが断るまで待つ（降格の前）
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let log = veil.log();
+            log.contains("waiting up to")
+                && log
+                    .lines()
+                    .any(|l| l.contains("[VDS] rejected snapshot") && l.contains(&key))
+        }),
+        "the snapshot naming the key was not rejected during the initial wait\n{}",
+        veil.log()
+    );
+    // ローカルの設定も鍵を指すように書き換え、SIGHUP を 3 回送る（まだ起動の途中）
+    replace_file_atomically(&cfg, &config(&key));
+    mode(&cfg, 0o644);
+    for _ in 0..3 {
+        veil.sighup();
+    }
+    assert!(
+        !veil.log().contains("Dropped user privileges"),
+        "the start passed the privilege drop before the SIGHUPs were sent\n{}",
+        veil.log()
+    );
+    if !landlock_started(&mut veil, port) {
+        return;
+    }
+    const RELOAD: &str = "SIGHUP received, reloading configuration";
+    assert!(
+        wait_until(Duration::from_secs(20), || veil.log().contains(RELOAD)),
+        "the SIGHUP sent during startup was not handled after startup\n{}",
+        veil.log()
+    );
+    // 起動の後の要求の確かめの周期（500 ms）の 4 回分待って、2 回目のリロードが無いことを確かめる
+    assert!(
+        !wait_until(Duration::from_secs(2), || veil
+            .log()
+            .matches(RELOAD)
+            .count()
+            > 1),
+        "the SIGHUPs sent during startup were handled more than once\n{}",
+        veil.log()
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || veil
+            .log()
+            .contains("Failed to reload configuration")),
+        "the deferred reload did not finish\n{}",
+        veil.log()
+    );
+    let log = veil.log();
+    let dropped = log
+        .find("Dropped user privileges")
+        .unwrap_or_else(|| panic!("privileges were not dropped\n{log}"));
+    let reload = log.find(RELOAD).unwrap();
+    assert!(
+        reload > dropped,
+        "the reload ran before the privilege drop\n{log}"
+    );
+    // 降格先として読んだので、鍵を読めずに断った（root なら読めて、設定に入っていた）
+    let failed = log
+        .lines()
+        .find(|l| l.contains("Failed to reload configuration"))
+        .unwrap();
+    assert!(
+        failed.contains(&key) && failed.contains("ermission denied"),
+        "the deferred reload did not read the key as the drop user\n{log}"
+    );
+    assert_eq!(
+        http1_get(port, "/page").map(|r| (r.status, r.text())).ok(),
+        Some((200, "public".to_string())),
+        "{log}"
+    );
+    let status = http1_request(
+        cp_port,
+        "GET",
+        "/v1/status",
+        &[("Authorization", "Bearer s3cret")],
+        b"",
+    )
+    .map(|r| r.text())
+    .unwrap_or_default();
+    for text in [status, veil.log()] {
+        assert!(!text.contains(KEY), "{text}");
+    }
+}
+
 /// root の 0600 で root が読める `/proc/sys` のエントリ（実効の uid・gid で判定するので、ファイルの身元だけを変えた
 /// スレッドには読めてしまう）。よく在るものを先に見て、無ければ `/proc/sys` の下を浅く探す
 #[cfg(all(target_os = "linux", feature = "vds"))]

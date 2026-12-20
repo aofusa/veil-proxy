@@ -133,11 +133,40 @@ pub fn setup_signal_handler() {
     }
 }
 
+/// 起動を終えたか（B-696）。`run_server` が始めに下ろし（同じプロセスで起動し直すライブラリが、前の起動の印を
+/// 見ない）、降格とサンドボックスの後に立てる（[`mark_startup_complete`]）。リロードのスレッドは、立つまで
+/// リロードを始めない
+static STARTUP_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 起動を始める（`run_server` の始め。B-696）
+pub(crate) fn begin_startup() {
+    STARTUP_COMPLETE.store(false, Ordering::SeqCst);
+}
+
+/// 起動を終えた（B-696）。これより後、リロードのスレッドはリロードの要求を処理する。起動の途中に届いた要求
+/// （SIGHUP）は旗に残っていて、ここから後に 1 回処理する
+pub(crate) fn mark_startup_complete() {
+    STARTUP_COMPLETE.store(true, Ordering::Release);
+}
+
+/// リロードの要求を 1 つ取る（B-696）。起動を終えていなければ取らずに旗に残す（起動の途中に届いた要求を捨てずに、
+/// 起動を終えてから 1 回処理する。いくつ届いても 1 回）
+fn take_reload_request(
+    startup_complete: &std::sync::atomic::AtomicBool,
+    requested: &std::sync::atomic::AtomicBool,
+) -> bool {
+    startup_complete.load(Ordering::Acquire) && requested.swap(false, Ordering::SeqCst)
+}
+
 /// 設定リロードスレッドを起動
 ///
 /// RELOAD_FLAG を監視し、シグナルを受け取ったら設定をリロードします。
 /// ワーカースレッドは CURRENT_CONFIG を参照するため、
 /// リロード後の新規リクエストは自動的に新しい設定を使用します。
+///
+/// B-696: 起動を終える（`mark_startup_complete`。降格とサンドボックスの後）までは、リロードを始めない。このスレッドは
+/// 降格とサンドボックスの前に作るので、以前は起動の途中に届いた SIGHUP を root のまま処理し得た（VDS の手伝いの
+/// スレッドが降格先の利用者として断ったファイルも、root として読めた）。
 // 理由付き allow: 専用リロード監視スレッド上の待機（イベントループ外）。
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_reload_thread() {
@@ -152,8 +181,8 @@ pub fn spawn_reload_thread() {
                 break;
             }
 
-            // リロードフラグをチェック
-            if RELOAD_FLAG.swap(false, Ordering::SeqCst) {
+            // リロードフラグをチェック（起動の途中は旗に残す。B-696）
+            if take_reload_request(&STARTUP_COMPLETE, &RELOAD_FLAG) {
                 info!("SIGHUP received, reloading configuration...");
 
                 // グローバル変数から設定ファイルパスを取得
@@ -1552,5 +1581,45 @@ mod uds_tests {
             CHILD_ENV,
         );
         eprintln!("{report}");
+    }
+}
+
+// B-696: 起動の途中に届いたリロードの要求は、起動を終えるまで旗に残り、起動を終えてから 1 回だけ処理する
+#[cfg(test)]
+mod b696_reload_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn reload_request_during_startup_waits_and_runs_once() {
+        let started = AtomicBool::new(false);
+        let requested = AtomicBool::new(false);
+        // 起動の途中に要求が届く（SIGHUP を何度か）: リロードのスレッドが何度見ても取らず、旗に残る
+        requested.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(
+                !take_reload_request(&started, &requested),
+                "a reload request was taken before the end of startup"
+            );
+            requested.store(true, Ordering::SeqCst);
+        }
+        assert!(
+            requested.load(Ordering::SeqCst),
+            "the request made during startup was dropped"
+        );
+        // 起動を終えた: 1 回だけ取る
+        started.store(true, Ordering::SeqCst);
+        assert!(
+            take_reload_request(&started, &requested),
+            "the request made during startup did not run after startup"
+        );
+        assert!(
+            !take_reload_request(&started, &requested),
+            "the request made during startup ran twice"
+        );
+        // 起動の後の要求は今までどおりすぐ取る
+        requested.store(true, Ordering::SeqCst);
+        assert!(take_reload_request(&started, &requested));
+        assert!(!requested.load(Ordering::SeqCst));
     }
 }

@@ -260,10 +260,79 @@ pub fn resolve_config_path(
 pub static CONFIG_PATH: Lazy<ArcSwap<PathBuf>> =
     Lazy::new(|| ArcSwap::from_pointee(default_config_path()));
 
+/// 設定を読み込んで入れ替える処理を 1 つずつにする錠（B-622）。
+///
+/// 握るのは、入れ替える読み込み（[`reload_config`]: 読み込み・`CURRENT_CONFIG` の入れ替え・静的配信のルートの
+/// ハンドルの後片付け〈`cache::root::after_store`〉・監視の付け直し〈`cache::watch::after_reload`〉まで）と、VDS の
+/// 手伝いのスレッドの適用（オーバーレイの差し替えから、読み直し、断ったときの戻しまで。`vds::apply_overlay_file_side`）。
+/// 制御プレーンのスレッドだけが握り、要求の経路・ワーカーは握らない。以前は錠が無く、SIGHUP・管理 API のリロードと
+/// VDS の適用が同時に走ると、(1) 読み込みの番号（`cache::root::begin_load`）が入れ違い、後に終わった読み込みの
+/// 後片付けが、入れた設定のルートのハンドルを退かせた（その設定のキャッシュが効かない）・先に読み込んだ設定が後から
+/// 入って、後から読み込んだ設定を上書きした。(2) 手伝いのスレッドが差し替えてから戻すまでの間の、まだ受け入れて
+/// いないスナップショットを、別のスレッドの読み込みが拾えた。
+/// 起動の読み込み（`load_config`）と、`veil -t`・ライブラリの事前の検査（`test_config_for_startup`・`test_config_file`）は
+/// 入れ替えないので握らない。起動の入れ替え（`run_server` の `CURRENT_CONFIG.store`）は、VDS のスレッドとリロードの
+/// スレッドを作る前に済む。
+static CONFIG_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 設定の入れ替えの錠（[`CONFIG_INSTALL`]）を握っている印。[`reload_config_locked`] へ渡す（錠を 2 度握らない）
+pub(crate) struct ConfigInstallGuard {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+/// 設定の入れ替えの錠を握る（B-622）。読み込みの途中の panic で毒になった錠も、そのまま握る（守る中身は無いので、
+/// 1 回の panic で後のリロードを全部止めない）
+pub(crate) fn lock_config_install() -> ConfigInstallGuard {
+    // 試験だけ: ほかのスレッドが握っていて待つことを、試験の差し込み口へ知らせる（試験の同期に使う。眠らずに待ち合わせる）
+    #[cfg(test)]
+    if matches!(
+        CONFIG_INSTALL.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ) {
+        install_test_hook::at("waiting");
+    }
+    ConfigInstallGuard {
+        _held: CONFIG_INSTALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
+}
+
+/// 設定の入れ替えの錠の試験の差し込み口（B-622）。置いたスレッドの読み込みだけに効く（同じプロセスで並んで走る
+/// ほかの試験の読み込みには効かない）
+#[cfg(test)]
+pub(crate) mod install_test_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn Fn(&'static str)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// このスレッドの差し込み口を置く。段は `"waiting"`（錠をほかのスレッドが握っていて、待つ前）・`"loaded"`（入れ替える
+    /// 読み込みが読み込みを終え、入れ替える前）・`"swapped"`（VDS の適用がオーバーレイを差し替えた直後）。置く試験は
+    /// 平文のリスナーの設定を子のプロセスで読み込む（Linux・http2）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    pub(crate) fn set(hook: impl Fn(&'static str) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn at(stage: &'static str) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(stage);
+            }
+        });
+    }
+}
+
 /// 設定をホットリロードする
 ///
 /// 実行中のリクエストは古い設定を参照し続け、
 /// 新規リクエストは新しい設定を使用します。
+///
+/// 設定の入れ替えの錠（B-622）を握り、読み込みから入れ替えの後片付けまでを、ほかのリロード・VDS の適用と重ねずに行う。
 ///
 /// ## TLS に関する注意
 ///
@@ -271,7 +340,16 @@ pub static CONFIG_PATH: Lazy<ArcSwap<PathBuf>> =
 /// 証明書のリロードのスレッド（SIGHUP・管理 API・`auto_reload` / ACME のときは定期の確かめ）が読み直します。
 /// このスレッドはサンドボックスの前に起動していて、Landlock の外で動きます。
 pub fn reload_config(path: &Path) -> io::Result<()> {
+    let held = lock_config_install();
+    reload_config_locked(path, &held)
+}
+
+/// [`reload_config`] の本体。設定の入れ替えの錠を握って呼ぶ（VDS の手伝いのスレッドは、オーバーレイを差し替える前に
+/// 錠を握り、差し替えたまま読み直す。B-622）
+pub(crate) fn reload_config_locked(path: &Path, _held: &ConfigInstallGuard) -> io::Result<()> {
     let loaded = load_config_without_tls(path)?;
+    #[cfg(test)]
+    install_test_hook::at("loaded");
 
     // 現在のTLS設定を維持（ホットリロード対象外）
     let current = CURRENT_CONFIG.load();
@@ -3422,5 +3500,167 @@ mod r3a_single_file_agreement_tests {
                 );
             }
         }
+    }
+}
+
+// B-622: 設定を入れ替える読み込み（SIGHUP・管理 API のリロード、VDS の適用）は 1 つずつ。`CURRENT_CONFIG`・静的配信の
+// ルートの登録簿・読み込みの番号はプロセスで 1 つなので、子プロセスで確かめる（同じプロセスのほかの試験の読み込みが
+// 番号を進めない）。待ち合わせは試験の差し込み口（`install_test_hook`）で行い、眠って待たない。平文のリスナーの設定で
+// 組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, target_os = "linux", feature = "http2"))]
+mod b622_install_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD_ENV: &str = "VEIL_B622_RELOAD_CHILD";
+    const WAIT: Duration = Duration::from_secs(60);
+
+    /// `dir` を配る File のルートだけの設定を `name` に書く
+    // 理由付き allow: 試験の設定を書く（データプレーン外）
+    #[allow(clippy::disallowed_methods)]
+    fn write_config(base: &Path, name: &str, dir: &Path) -> PathBuf {
+        let cfg = base.join(name);
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+                 [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = {:?}\n",
+                dir.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        cfg
+    }
+
+    /// 動いている設定の File のルートのハンドル: 指すディレクトリと、まだ新しい要求に使うハンドルか
+    fn installed_root() -> Option<(PathBuf, bool)> {
+        let cfg = CURRENT_CONFIG.load();
+        match cfg.route.first()?.resolved_backend.as_ref()? {
+            Backend::SendFile(_, true, _, _, _, _, root, _, _, _) => {
+                let h = root.slot().latest()?;
+                Some((h.canonical().to_path_buf(), h.is_current()))
+            }
+            _ => None,
+        }
+    }
+
+    /// 2 つのスレッドが同時にリロードする: 後のスレッドは先のスレッドの入れ替えの後片付けまで待ち、最後に読み込んだ
+    /// 設定が入り、そのルートのハンドルは退いていない。読み込みの途中の panic で毒になった錠も、後のリロードを止めない
+    #[test]
+    fn concurrent_reloads_install_one_after_another() {
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(child(Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-b622-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "config::loaded::b622_install_lock_tests::concurrent_reloads_install_one_after_another",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（ファイルを作る）
+    #[allow(clippy::disallowed_methods)]
+    fn child(base: &Path) -> i32 {
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            std::fs::write(base.join(d).join("index.html"), d).unwrap();
+        }
+        let canonical = |d: &str| base.join(d).canonicalize().unwrap();
+        let cfg_a = write_config(base, "a.toml", &base.join("a"));
+        let cfg_b = write_config(base, "b.toml", &base.join("b"));
+        let cfg_a_again = cfg_a.clone();
+
+        // 1 本目（A）: 読み込みを終えて入れ替える前で止まる（錠を握ったまま）
+        let (loaded_tx, loaded_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            install_test_hook::set(move |stage| {
+                if stage == "loaded" {
+                    let _ = loaded_tx.send(());
+                    let _ = go_rx.recv_timeout(WAIT);
+                }
+            });
+            reload_config(&cfg_a).map_err(|e| e.to_string())
+        });
+        check(
+            loaded_rx.recv_timeout(WAIT).is_ok(),
+            "the first reload did not reach the point between its load and its install",
+        );
+
+        // 2 本目（B）: 1 本目が止まっている間に始める。錠を待つ（待つ前に "waiting" を知らせる）か、終わる（錠が無い）
+        let (event_tx, event_rx) = mpsc::channel::<&'static str>();
+        let second = std::thread::spawn(move || {
+            let waiting_tx = event_tx.clone();
+            install_test_hook::set(move |stage| {
+                if stage == "waiting" {
+                    let _ = waiting_tx.send("waiting");
+                }
+            });
+            let r = reload_config(&cfg_b).map_err(|e| e.to_string());
+            let _ = event_tx.send("done");
+            r
+        });
+        let event = event_rx.recv_timeout(WAIT);
+        check(
+            event == Ok("waiting"),
+            &format!(
+                "the second reload did not wait for the first one (first event {event:?}; it must wait, \
+                 not finish, while the first reload is between its load and its install)"
+            ),
+        );
+        let _ = go_tx.send(());
+        let r = first.join().unwrap();
+        check(r.is_ok(), &format!("the first reload: {r:?}"));
+        if event == Ok("waiting") {
+            check(
+                event_rx.recv_timeout(WAIT) == Ok("done"),
+                "the second reload did not finish after the first one",
+            );
+        }
+        let r = second.join().unwrap();
+        check(r.is_ok(), &format!("the second reload: {r:?}"));
+
+        // 最後に読み込んだ設定（B）が入り、そのルートのハンドルは退いていない（B-621 の後片付けが入れ違わない）
+        let root = installed_root();
+        check(
+            root.as_ref().map(|(p, _)| p) == Some(&canonical("b")),
+            &format!("the configuration loaded last is not the one installed: {root:?}"),
+        );
+        check(
+            root.as_ref().is_some_and(|(_, current)| *current),
+            &format!("the installed configuration's static root handle was retired: {root:?}"),
+        );
+
+        // 錠を握ったまま panic したスレッド（読み込みの途中の panic）: 錠は毒になるが、後のリロードは動く
+        let panicked = std::thread::spawn(|| {
+            let _held = lock_config_install();
+            panic!("a reload panicked while holding the install lock");
+        })
+        .join();
+        check(panicked.is_err(), "the panicking thread did not panic");
+        let r = std::thread::spawn(move || reload_config(&cfg_a_again).map_err(|e| e.to_string()))
+            .join();
+        check(
+            matches!(r, Ok(Ok(()))),
+            &format!("a reload after a panic inside another reload: {r:?}"),
+        );
+        let root = installed_root();
+        check(
+            root.as_ref()
+                .is_some_and(|(p, current)| *p == canonical("a") && *current),
+            &format!("the reload after the panic did not install its configuration: {root:?}"),
+        );
+        fails
     }
 }

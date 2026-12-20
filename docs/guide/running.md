@@ -47,7 +47,8 @@ veil always reads a configuration file; there is no built-in configuration. The 
 
 When the file does not exist, veil exits with status 1 and names the path it looked for. The startup log shows the
 file and where its path came from (`Config File: /etc/veil/config.toml (from default path)`). A SIGHUP reload reads the
-same file again.
+same file again. A SIGHUP that arrives while veil is still starting (for example while it waits for the first VDS
+snapshot) is not lost: veil handles it once, after the start has finished (after the privilege drop and the sandbox).
 
 #### Where the packages put the default configuration
 

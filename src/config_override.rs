@@ -79,6 +79,10 @@ static VDS_OVERLAY: once_cell::sync::Lazy<arc_swap::ArcSwapOption<toml::Value>> 
     once_cell::sync::Lazy::new(|| arc_swap::ArcSwapOption::from(None));
 
 /// VDS オーバーレイを差し替え、前の値を返す（失敗時に戻すため）。
+///
+/// 本番で呼ぶのは VDS の手伝いのスレッドの適用（`vds::apply_overlay_file_side`）だけで、設定の入れ替えの錠
+/// （`config::lock_config_install`。B-622）を握って差し替え、読み直し、断ったら戻す。錠を握らない呼び出しは試験だけ
+/// （差し替えから戻すまでの窓を作って、ほかのスレッドの読み込みを確かめる）。
 #[cfg(feature = "vds")]
 pub fn swap_vds_overlay(
     overlay: Option<std::sync::Arc<toml::Value>>,

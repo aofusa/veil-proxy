@@ -1061,14 +1061,22 @@ fn take_drop_identity(_drop_to: Option<DropTarget>) -> Result<(), String> {
 /// B-657: ここは何も切り替えない。クライアントへ返すために読むファイル（memory のルートの本体と事前圧縮した兄弟）を
 /// Landlock の許可の下に限るのは、設定の読み込みそのもの（当てたオーバーレイが `route` を持てば、その読み込みの残りを
 /// 限る。`config_override::apply_to_toml_str`）。差し替えた後は、どのスレッドの読み込みも同じく限られる: この読み直し、
-/// 差し替えから戻すまでの間に別のスレッドが行う SIGHUP・管理 API のリロード、受け入れた後のローカルのリロード。外なら
-/// 読み込みの誤りで、何も差し替えない（NACK）。`route` を持たないスナップショットのルートはローカルの設定のもの。
+/// 受け入れた後のローカルのリロード（SIGHUP・管理 API）。外なら読み込みの誤りで、何も差し替えない（NACK）。`route` を
+/// 持たないスナップショットのルートはローカルの設定のもの。
+///
+/// B-622: 差し替えから、読み直し、断ったときの戻しまでを、設定の入れ替えの錠（`config::lock_config_install`）を
+/// 握ったまま行う。SIGHUP・管理 API のリロードは錠を待つので、まだ受け入れていないスナップショット（差し替えてから
+/// 戻すまでの間のオーバーレイ）で読み込むことは無い。上の限りは、錠を握らずにオーバーレイを差し替える試験
+/// （`every_load_is_limited_while_the_overlay_supplies_routes`）の窓でも、どのスレッドの読み込みにも効く。
 fn apply_overlay_file_side(
     overlay: toml::Value,
     config_path: &std::path::Path,
 ) -> Result<(), String> {
+    let held = crate::config::lock_config_install();
     let previous = crate::config_override::swap_vds_overlay(Some(Arc::new(overlay)));
-    if let Err(e) = crate::config::reload_config(config_path) {
+    #[cfg(test)]
+    crate::config::install_test_hook::at("swapped");
+    if let Err(e) = crate::config::reload_config_locked(config_path, &held) {
         // 失敗: オーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
         crate::config_override::swap_vds_overlay(previous);
         return Err(e.to_string());
@@ -1221,6 +1229,120 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(r, Ok(()));
+    }
+
+    /// B-622: VDS の適用がオーバーレイを差し替えてから、読み直し、断って戻すまでの間、別のスレッドのリロード（SIGHUP・
+    /// 管理 API）は始まらない（設定の入れ替えの錠を待つ）。待ったリロードは、戻した後のオーバーレイ（ここでは無し）で
+    /// 読み込む。以前は差し替えてから戻すまでの、まだ受け入れていないスナップショットで読み込めた。オーバーレイと動いて
+    /// いる設定はプロセスで 1 つなので、子プロセスで確かめる。待ち合わせは試験の差し込み口で行い、眠って待たない
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[test]
+    fn reload_waits_while_a_snapshot_is_being_applied() {
+        const CHILD_ENV: &str = "VEIL_B622_APPLY_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(apply_window_child(std::path::Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-b622-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::reload_waits_while_a_snapshot_is_being_applied",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（設定のファイルを書く）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[allow(clippy::disallowed_methods)]
+    fn apply_window_child(base: &std::path::Path) -> i32 {
+        use std::sync::mpsc;
+        const WAIT: Duration = Duration::from_secs(60);
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        let cfg = base.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"local\"\n",
+        )
+        .unwrap();
+        // 断られるスナップショット: 無いファイルを指す memory のルート（読み込みが開けずに誤り）
+        let missing = base.join("missing.html");
+        let snapshot: toml::Value = toml::from_str(&format!(
+            "[[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\npath = {:?}\nmode = \"memory\"\n",
+            missing.to_str().unwrap()
+        ))
+        .unwrap();
+
+        // 適用（手伝いのスレッドと同じ関数）: 差し替えた直後で止まる
+        let (swapped_tx, swapped_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let path = cfg.clone();
+        let applying = std::thread::spawn(move || {
+            crate::config::install_test_hook::set(move |stage| {
+                if stage == "swapped" {
+                    let _ = swapped_tx.send(());
+                    let _ = go_rx.recv_timeout(WAIT);
+                }
+            });
+            apply_overlay_file_side(snapshot, &path)
+        });
+        check(
+            swapped_rx.recv_timeout(WAIT).is_ok(),
+            "the apply did not reach the point right after its swap",
+        );
+
+        // その間に別のスレッドがリロードする: 錠を待つ（待つ前に "waiting" を知らせる）か、終わる（錠を握らない適用）
+        let (event_tx, event_rx) = mpsc::channel::<&'static str>();
+        let path = cfg.clone();
+        let reloading = std::thread::spawn(move || {
+            let waiting_tx = event_tx.clone();
+            crate::config::install_test_hook::set(move |stage| {
+                if stage == "waiting" {
+                    let _ = waiting_tx.send("waiting");
+                }
+            });
+            let r = crate::config::reload_config(&path).map_err(|e| e.to_string());
+            let _ = event_tx.send("done");
+            r
+        });
+        let event = event_rx.recv_timeout(WAIT);
+        check(
+            event == Ok("waiting"),
+            &format!(
+                "a reload on another thread did not wait while the apply was between its swap and its swap back \
+                 (first event {event:?})"
+            ),
+        );
+        let _ = go_tx.send(());
+        let applied = applying.join().unwrap();
+        check(
+            applied.is_err(),
+            &format!("the snapshot naming a missing file was not refused: {applied:?}"),
+        );
+        if event == Ok("waiting") {
+            check(
+                event_rx.recv_timeout(WAIT) == Ok("done"),
+                "the waiting reload did not finish after the apply",
+            );
+        }
+        let r = reloading.join().unwrap();
+        check(
+            r.is_ok(),
+            &format!(
+                "the reload on another thread loaded the snapshot that was being refused: {r:?}"
+            ),
+        );
+        // 断ったスナップショットは戻してある
+        let current = crate::config_override::swap_vds_overlay(None);
+        check(current.is_none(), "the refused snapshot was left in place");
+        fails
     }
 
     /// B-657 の子プロセスの試験の共通: 試験の木（www は許可・secret は外。www/link は www/index.html を、
