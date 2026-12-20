@@ -6080,6 +6080,32 @@ impl<F: BufFactory> Connection<F> {
         stream.recv.is_fin()
     }
 
+    /// veil: `stream_finished()` for the HTTP/3 layer, which removes its entry
+    /// for the stream when this returns true. Marks the stream as released
+    /// (`Stream::h3_released`) so that collecting it is not reported to the
+    /// HTTP/3 layer, unless the peer reset it: a reset not read yet makes
+    /// `h3::Connection::poll()` create the entry again when it reads it, so a
+    /// reset stream is always reported (one load and branch instead of asking
+    /// whether the stream is still readable). A stream with unread data and no
+    /// reset is not finished, so it is not marked either (B-695,
+    /// README.veil.md item 15).
+    #[inline]
+    pub(crate) fn stream_finished_release(&mut self, stream_id: u64) -> bool {
+        let stream = match self.streams.get_mut(stream_id) {
+            Some(v) => v,
+
+            None => return true,
+        };
+
+        let finished = stream.recv.is_fin();
+
+        if finished && !stream.recv.is_reset() {
+            stream.h3_released = true;
+        }
+
+        finished
+    }
+
     /// veil: returns true if the application wrote the FIN on the stream's
     /// send side, that is, the whole response was handed to quiche (it may
     /// still be unsent or unacked). Returns false for a stream quiche does not

@@ -7649,6 +7649,71 @@ mod tests {
         assert!(hp.h.proxy_streams.is_empty());
     }
 
+    /// B-695: 見出しを送らずにリセットした要求のストリーム（256 本。PRIORITY_UPDATE 無しと付き）は、quiche の h3 の層に
+    /// 項目を残さない。以前は 1 本ごとに項目が 1 つ（受けていれば値も）残り、接続が続く限り増えた（256 本で 260）。
+    /// vendoring の quiche が、トランスポートが片付けたストリームの項目を `poll` の始めに消す（README.veil.md の 15）。
+    /// 途中もストリームの数の上限（16）と、上限の 1 つ先の ID（PRIORITY_UPDATE の検査が通す）を超えない
+    #[test]
+    fn b695_resets_before_headers_leave_no_h3_state() {
+        const N: u64 = 256;
+        fn entries(hp: &HandlerPair) -> usize {
+            hp.h.h3_conn.as_ref().unwrap().stream_entries()
+        }
+        for with_pu in [false, true] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let base = entries(&hp);
+            let mut peak = base;
+            for i in 0..N {
+                let id = i * 4;
+                let mut waits = 0;
+                while hp.client.peer_streams_left_bidi() == 0 {
+                    hp.pump();
+                    hp.turn();
+                    hp.pump();
+                    waits += 1;
+                    assert!(
+                        waits < 50,
+                        "PRIORITY_UPDATE {with_pu}: no credit for stream {id}"
+                    );
+                }
+                if with_pu {
+                    hp.ch3
+                        .send_priority_update_for_request(
+                            &mut hp.client,
+                            id,
+                            &h3::Priority::new(0, false),
+                        )
+                        .unwrap();
+                }
+                hp.client.stream_send(id, b"", false).unwrap();
+                hp.client
+                    .stream_shutdown(id, quiche::Shutdown::Write, 0x10c)
+                    .unwrap();
+                hp.deliver_client();
+                hp.turn();
+                peak = peak.max(entries(&hp));
+                hp.pump();
+            }
+            for _ in 0..8 {
+                hp.pump();
+                hp.turn();
+                hp.pump();
+            }
+            let end = entries(&hp);
+            assert!(
+                end == base && peak <= base + 17,
+                "PRIORITY_UPDATE {with_pu}: quiche h3 entries {end} after {N} resets \
+                 (base {base}, peak {peak})"
+            );
+            assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+            assert!(hp.h.proxy_streams.is_empty() && hp.h.ev_prio.is_empty());
+        }
+    }
+
     /// F-360 の試験の舞台（[`f360_fill_then_park`]）: クライアントの MAX_DATA（16 KiB）を使い切った大きな応答 A と、
     /// その後ろで見出しが送り直しを待つ B
     struct F360Parked {

@@ -421,6 +421,14 @@ impl RecvBuf {
         self.drain
     }
 
+    /// veil: returns true if the peer reset the stream (RESET_STREAM was
+    /// received), whether or not the application has read the reset yet
+    /// (B-695, README.veil.md item 15).
+    #[inline]
+    pub fn is_reset(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// Returns true if the stream has data to be read.
     pub fn ready(&self) -> bool {
         let (_, buf) = match self.data.first_key_value() {

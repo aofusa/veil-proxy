@@ -1486,7 +1486,7 @@ impl Connection {
             Ok(false) => return Err(Error::StreamBlocked),
 
             Err(e) => {
-                if conn.stream_finished(stream_id) {
+                if conn.stream_finished_release(stream_id) {
                     self.streams.remove(&stream_id);
                 }
 
@@ -1536,7 +1536,7 @@ impl Connection {
             s.initialize_local();
         }
 
-        if fin && conn.stream_finished(stream_id) {
+        if fin && conn.stream_finished_release(stream_id) {
             self.streams.remove(&stream_id);
         }
 
@@ -1706,7 +1706,7 @@ impl Connection {
             Ok(v) => v,
 
             Err(e) => {
-                if conn.stream_finished(stream_id) {
+                if conn.stream_finished_release(stream_id) {
                     self.streams.remove(&stream_id);
                 }
 
@@ -1772,7 +1772,7 @@ impl Connection {
             let _ = conn.stream_writable(stream_id, overhead + 1);
         }
 
-        if fin && written == len && conn.stream_finished(stream_id) {
+        if fin && written == len && conn.stream_finished_release(stream_id) {
             self.streams.remove(&stream_id);
         }
 
@@ -2128,7 +2128,25 @@ impl Connection {
             return Ok((finished, Event::Finished));
         }
 
+        // veil: drop the entries of the streams the transport collected while
+        // this layer still held them, once per batch of events: the
+        // application calls this method until it returns `Done`. Until then a
+        // stale entry only makes a late `send_*()` call fail (the transport no
+        // longer knows the stream) and is not acted on otherwise; the early
+        // `Done` above (a local close) leaves them to be dropped with the
+        // connection (B-695, README.veil.md item 15).
+        if conn.streams.has_unreleased_collected() {
+            self.forget_collected_streams(conn);
+        }
+
         Err(Error::Done)
+    }
+
+    /// veil: the number of streams this layer holds state for (request and
+    /// unidirectional streams). For tests (B-695, README.veil.md item 15).
+    #[doc(hidden)]
+    pub fn stream_entries(&self) -> usize {
+        self.streams.len()
     }
 
     /// Sends a GOAWAY frame to initiate graceful connection closure.
@@ -2297,7 +2315,7 @@ impl Connection {
             Ok(v) => v,
 
             Err(e) => {
-                if conn.stream_finished(stream_id) {
+                if conn.stream_finished_release(stream_id) {
                     self.streams.remove(&stream_id);
                 }
 
@@ -2420,6 +2438,13 @@ impl Connection {
     fn send_settings<F: BufFactory>(
         &mut self, conn: &mut super::Connection<F>,
     ) -> Result<()> {
+        // veil: every HTTP/3 connection sends its SETTINGS once on its
+        // transport (`with_transport()`): from now on the transport reports
+        // the streams it collects while this layer still holds an entry for
+        // them, and `poll()` drops those entries (B-695, README.veil.md item
+        // 15).
+        conn.streams.set_report_unreleased(true);
+
         let stream_id = match self
             .open_uni_stream(conn, stream::HTTP3_CONTROL_STREAM_TYPE_ID)
         {
@@ -2869,6 +2894,20 @@ impl Connection {
         Err(Error::Done)
     }
 
+    /// veil: removes the entries of the streams the transport collected while
+    /// this layer still held them (no `send_*()` call removed them: reset
+    /// before or after the request headers, a response finished before the
+    /// request, a stream the application reset at the transport). B-695,
+    /// README.veil.md item 15.
+    #[cold]
+    fn forget_collected_streams<F: BufFactory>(
+        &mut self, conn: &mut super::Connection<F>,
+    ) {
+        for stream_id in conn.streams.drain_unreleased_collected() {
+            self.streams.remove(&stream_id);
+        }
+    }
+
     fn process_finished_stream(&mut self, stream_id: u64) {
         let stream = match self.streams.get_mut(&stream_id) {
             Some(v) => v,
@@ -3160,6 +3199,15 @@ impl Connection {
                     .streams
                     .entry(prioritized_element_id)
                     .or_insert_with(|| {
+                        // veil: the entry of a stream that ended (request and
+                        // response) is created again until the stream is
+                        // collected: have `collect` report it (B-695).
+                        if let Some(s) =
+                            conn.streams.get_mut(prioritized_element_id)
+                        {
+                            s.h3_released = false;
+                        }
+
                         <stream::Stream>::new(
                             prioritized_element_id,
                             false,
@@ -7773,6 +7821,622 @@ mod tests {
         assert_eq!(s.poll_client(), Ok((stream, Event::Finished)));
         assert_eq!(s.poll_client(), Err(Error::Done));
     }
+
+    // veil: B-695 (README.veil.md item 15). Every way a request stream ends
+    // leaves no HTTP/3 entry once the transport collected the stream, and the
+    // entries never exceed the stream window in between.
+
+    /// B-695: the server's (and client's) bidirectional stream window.
+    const B695_WINDOW: u64 = 8;
+
+    /// B-695: a session with a window of `B695_WINDOW` streams and enough
+    /// flow-control credit for 256 requests.
+    fn b695_session() -> Session {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cert = dir.join("examples/cert.crt");
+        let key = dir.join("examples/cert.key");
+
+        let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        config.set_application_protos(&[b"h3"]).unwrap();
+        config.set_initial_max_data(1_000_000);
+        config.set_initial_max_stream_data_bidi_local(100_000);
+        config.set_initial_max_stream_data_bidi_remote(100_000);
+        config.set_initial_max_stream_data_uni(100_000);
+        config.set_initial_max_streams_bidi(B695_WINDOW);
+        config.set_initial_max_streams_uni(5);
+        config.verify_peer(false);
+        config.set_ack_delay_exponent(8);
+
+        let mut s =
+            Session::with_configs(&mut config, &Config::new().unwrap()).unwrap();
+        s.handshake().unwrap();
+        s
+    }
+
+    fn b695_request() -> Vec<Header> {
+        vec![
+            Header::new(b":method", b"GET"),
+            Header::new(b":scheme", b"https"),
+            Header::new(b":authority", b"quic.tech"),
+            Header::new(b":path", b"/b695"),
+        ]
+    }
+
+    fn b695_response() -> Vec<Header> {
+        vec![Header::new(b":status", b"200")]
+    }
+
+    /// B-695: polls both ends until `Done` and returns the streams the server
+    /// got request headers on. The server reads request bodies and, like veil
+    /// (`end_reset_request`), resets the send side of a request the client
+    /// reset unless the response FIN was written.
+    fn b695_poll(s: &mut Session) -> Vec<u64> {
+        let mut buf = [0; 256];
+        let mut headers = Vec::new();
+
+        loop {
+            match s.server.poll(&mut s.pipe.server) {
+                Ok((id, Event::Headers { .. })) => headers.push(id),
+
+                Ok((id, Event::Data)) => {
+                    while s
+                        .server
+                        .recv_body(&mut s.pipe.server, id, &mut buf)
+                        .is_ok()
+                    {}
+                },
+
+                Ok((id, Event::Reset(_))) => {
+                    if !s.pipe.server.stream_fin_written(id) {
+                        s.pipe
+                            .server
+                            .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                            .ok();
+                    }
+                },
+
+                Ok(_) => (),
+
+                Err(Error::Done) => break,
+
+                Err(e) => panic!("server poll: {e:?}"),
+            }
+        }
+
+        loop {
+            match s.client.poll(&mut s.pipe.client) {
+                Ok((id, Event::Data)) => {
+                    while s
+                        .client
+                        .recv_body(&mut s.pipe.client, id, &mut buf)
+                        .is_ok()
+                    {}
+                },
+
+                Ok(_) => (),
+
+                Err(Error::Done) => break,
+
+                Err(e) => panic!("client poll: {e:?}"),
+            }
+        }
+
+        headers
+    }
+
+    /// B-695: exchanges packets and polls until both ends are idle, keeping
+    /// the most entries the server's HTTP/3 layer held after a poll.
+    fn b695_settle(s: &mut Session, peak: &mut usize) {
+        for _ in 0..4 {
+            s.advance().ok();
+            b695_poll(s);
+            *peak = (*peak).max(s.server.stream_entries());
+        }
+    }
+
+    /// B-695: the entry and stream counts after the handshake settled.
+    fn b695_base(s: &mut Session) -> (usize, usize) {
+        let mut peak = 0;
+        b695_settle(s, &mut peak);
+        (s.server.stream_entries(), s.pipe.server.streams.len())
+    }
+
+    /// B-695: the server's HTTP/3 layer is back at its entries from the
+    /// handshake, it never held more than the stream window (plus the one ID
+    /// a PRIORITY_UPDATE may name beyond it), and the transport collected
+    /// every stream.
+    fn b695_check(s: &Session, base: (usize, usize), peak: usize, what: &str) {
+        let entries = s.server.stream_entries();
+        let streams = s.pipe.server.streams.len();
+        assert!(
+            entries == base.0 &&
+                peak <= base.0 + B695_WINDOW as usize + 1 &&
+                streams == base.1,
+            "{what}: HTTP/3 entries {entries} (base {}, peak {peak}, window \
+             {B695_WINDOW}), transport streams {streams} (base {})",
+            base.0,
+            base.1,
+        );
+    }
+
+    /// B-695: the client opens a window of request streams and resets them
+    /// without sending headers (optionally after a PRIORITY_UPDATE for each),
+    /// 256 in all.
+    fn b695_reset_before_headers(priority_update: bool) {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+        let mut id = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            for _ in 0..B695_WINDOW {
+                if priority_update {
+                    s.client
+                        .send_priority_update_for_request(
+                            &mut s.pipe.client,
+                            id,
+                            &Priority {
+                                urgency: 0,
+                                incremental: false,
+                            },
+                        )
+                        .unwrap();
+                }
+
+                s.pipe.client.stream_send(id, b"", false).unwrap();
+                s.pipe
+                    .client
+                    .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                    .unwrap();
+
+                id += 4;
+            }
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        assert_eq!(id, 1024);
+        b695_check(&s, base, peak, "reset before headers");
+    }
+
+    #[test]
+    fn b695_reset_before_headers_leaves_no_entry() {
+        b695_reset_before_headers(false);
+    }
+
+    #[test]
+    fn b695_reset_before_headers_with_priority_update_leaves_no_entry() {
+        b695_reset_before_headers(true);
+    }
+
+    /// B-695: requests reset by the client after their headers, half of them
+    /// with the response headers already sent.
+    #[test]
+    fn b695_reset_after_headers_leaves_no_entry() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            let mut ids = Vec::new();
+
+            for _ in 0..B695_WINDOW {
+                ids.push(
+                    s.client
+                        .send_request(&mut s.pipe.client, &b695_request(), false)
+                        .unwrap(),
+                );
+            }
+
+            s.advance().ok();
+
+            for id in b695_poll(&mut s) {
+                if id % 8 == 4 {
+                    s.server
+                        .send_response(
+                            &mut s.pipe.server,
+                            id,
+                            &b695_response(),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }
+
+            for id in ids {
+                s.pipe
+                    .client
+                    .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                    .unwrap();
+            }
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "reset after headers");
+    }
+
+    /// B-695: the server writes the response FIN before the request body
+    /// ends; the client then finishes the body (`reset` false) or resets the
+    /// request (`reset` true).
+    fn b695_early_response(reset: bool) {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            let mut ids = Vec::new();
+
+            for _ in 0..B695_WINDOW {
+                ids.push(
+                    s.client
+                        .send_request(&mut s.pipe.client, &b695_request(), false)
+                        .unwrap(),
+                );
+            }
+
+            s.advance().ok();
+
+            for id in b695_poll(&mut s) {
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+            }
+
+            b695_settle(&mut s, &mut peak);
+
+            for id in ids {
+                if reset {
+                    s.pipe
+                        .client
+                        .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                        .unwrap();
+                } else {
+                    s.client
+                        .send_body(&mut s.pipe.client, id, b"body", true)
+                        .unwrap();
+                }
+            }
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "early response");
+    }
+
+    #[test]
+    fn b695_early_response_then_body_leaves_no_entry() {
+        b695_early_response(false);
+    }
+
+    #[test]
+    fn b695_early_response_then_reset_leaves_no_entry() {
+        b695_early_response(true);
+    }
+
+    /// B-695: the client resets requests after their headers, and the server
+    /// writes the response FIN before it polls the reset. `stream_finished()`
+    /// is already true (the reset), so `send_response()` removes the entry,
+    /// and `poll()` creates it again to return the reset.
+    #[test]
+    fn b695_reset_polled_after_the_response_fin_leaves_no_entry() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            for _ in 0..B695_WINDOW {
+                s.client
+                    .send_request(&mut s.pipe.client, &b695_request(), false)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            let ids = b695_poll(&mut s);
+            assert_eq!(ids.len(), B695_WINDOW as usize);
+
+            for &id in &ids {
+                s.pipe
+                    .client
+                    .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            for &id in &ids {
+                assert!(s.pipe.server.stream_finished(id));
+                assert!(s.pipe.server.stream_readable(id));
+
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+            }
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "reset polled after the response FIN");
+    }
+
+    /// B-695: a request whose body (with the FIN, no reset) the server has
+    /// not read when it writes the response FIN is not finished, so its
+    /// stream is not marked released: the entry stays while the server reads
+    /// the body, and collecting the stream reports it (the reset check in
+    /// `stream_finished_release()` is not reached).
+    #[test]
+    fn b695_unread_body_without_reset_is_not_released() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+        let mut buf = [0; 64];
+
+        for _ in 0..256 / B695_WINDOW {
+            for _ in 0..B695_WINDOW {
+                let id = s
+                    .client
+                    .send_request(&mut s.pipe.client, &b695_request(), false)
+                    .unwrap();
+
+                s.client
+                    .send_body(&mut s.pipe.client, id, b"body", true)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            let mut ids = Vec::new();
+
+            loop {
+                match s.server.poll(&mut s.pipe.server) {
+                    Ok((id, Event::Headers { .. })) => ids.push(id),
+
+                    Ok(_) => (),
+
+                    Err(Error::Done) => break,
+
+                    Err(e) => panic!("server poll: {e:?}"),
+                }
+            }
+
+            assert_eq!(ids.len(), B695_WINDOW as usize);
+
+            for &id in &ids {
+                assert!(!s.pipe.server.stream_finished(id));
+
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+
+                let stream = s.pipe.server.streams.get(id).unwrap();
+                assert!(!stream.h3_released && !stream.recv.is_reset());
+
+                while s
+                    .server
+                    .recv_body(&mut s.pipe.server, id, &mut buf)
+                    .is_ok()
+                {}
+
+                assert!(s.pipe.server.stream_finished(id));
+            }
+
+            peak = peak.max(s.server.stream_entries());
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "unread body without a reset");
+    }
+
+    /// B-695: a PRIORITY_UPDATE that arrives after the request and response
+    /// ended (the entry was removed) but before the stream is collected
+    /// creates the entry again, with the value.
+    #[test]
+    fn b695_priority_update_after_the_response_fin_leaves_no_entry() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            for _ in 0..B695_WINDOW {
+                s.client
+                    .send_request(&mut s.pipe.client, &b695_request(), true)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            let ids = b695_poll(&mut s);
+            assert_eq!(ids.len(), B695_WINDOW as usize);
+
+            for &id in &ids {
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+            }
+
+            assert_eq!(s.server.stream_entries(), base.0);
+
+            for &id in &ids {
+                s.client
+                    .send_priority_update_for_request(
+                        &mut s.pipe.client,
+                        id,
+                        &Priority {
+                            urgency: 1,
+                            incremental: false,
+                        },
+                    )
+                    .unwrap();
+            }
+
+            // Only the client's packets: the responses are not sent yet, so
+            // the server cannot collect the streams.
+            let flight =
+                crate::test_utils::emit_flight(&mut s.pipe.client).unwrap();
+            crate::test_utils::process_flight(&mut s.pipe.server, flight)
+                .unwrap();
+
+            let mut updates = 0;
+
+            while let Ok((id, ev)) = s.server.poll(&mut s.pipe.server) {
+                assert!(ids.contains(&id) && ev == Event::PriorityUpdate);
+                assert!(!s.pipe.server.streams.is_collected(id));
+                updates += 1;
+            }
+
+            assert_eq!(updates, ids.len());
+            assert_eq!(s.server.stream_entries(), base.0 + ids.len());
+
+            b695_settle(&mut s, &mut peak);
+        }
+
+        b695_check(&s, base, peak, "PRIORITY_UPDATE after the response FIN");
+    }
+
+    /// B-695: PRIORITY_UPDATEs for request streams the client did not open
+    /// yet create entries up to the stream window (and the one ID beyond it
+    /// the check lets through); opening and resetting the streams removes
+    /// them.
+    #[test]
+    fn b695_priority_update_ahead_is_bounded_by_the_window() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let mut peak = 0;
+
+        for i in 0..=B695_WINDOW {
+            s.client
+                .send_priority_update_for_request(
+                    &mut s.pipe.client,
+                    i * 4,
+                    &Priority {
+                        urgency: 2,
+                        incremental: false,
+                    },
+                )
+                .unwrap();
+        }
+
+        b695_settle(&mut s, &mut peak);
+        assert_eq!(
+            s.server.stream_entries(),
+            base.0 + B695_WINDOW as usize + 1
+        );
+
+        for i in 0..=B695_WINDOW {
+            if i == B695_WINDOW {
+                // The window moved when the first streams were collected.
+                b695_settle(&mut s, &mut peak);
+            }
+
+            s.pipe.client.stream_send(i * 4, b"", false).unwrap();
+            s.pipe
+                .client
+                .stream_shutdown(i * 4, crate::Shutdown::Write, 0x10c)
+                .unwrap();
+        }
+
+        b695_settle(&mut s, &mut peak);
+        b695_check(&s, base, peak, "PRIORITY_UPDATE ahead");
+    }
+
+    /// B-695: requests that end normally (request FIN read before the
+    /// response FIN is written) are removed by `send_response()`, and their
+    /// collection is not reported to the HTTP/3 layer. The client's entries
+    /// (removed only through the report) are back at their base too.
+    #[test]
+    fn b695_normal_requests_are_not_reported() {
+        let mut s = b695_session();
+        let base = b695_base(&mut s);
+        let client_base = s.client.stream_entries();
+        let mut peak = 0;
+
+        for _ in 0..256 / B695_WINDOW {
+            for _ in 0..B695_WINDOW {
+                s.client
+                    .send_request(&mut s.pipe.client, &b695_request(), true)
+                    .unwrap();
+            }
+
+            s.advance().ok();
+
+            let ids = b695_poll(&mut s);
+            assert_eq!(ids.len(), B695_WINDOW as usize);
+
+            for id in ids {
+                s.server
+                    .send_response(&mut s.pipe.server, id, &b695_response(), true)
+                    .unwrap();
+            }
+
+            assert_eq!(s.server.stream_entries(), base.0);
+
+            s.advance().ok();
+            assert!(!s.pipe.server.streams.has_unreleased_collected());
+
+            b695_settle(&mut s, &mut peak);
+            assert!(!s.pipe.server.streams.has_unreleased_collected());
+        }
+
+        b695_check(&s, base, peak, "normal requests");
+        assert_eq!(s.client.stream_entries(), client_base);
+    }
+
+    /// B-695: a transport connection without HTTP/3 does not record the
+    /// streams it collects.
+    #[test]
+    fn b695_transport_without_h3_records_nothing() {
+        let mut pipe = crate::test_utils::Pipe::new("cubic").unwrap();
+        assert_eq!(pipe.handshake(), Ok(()));
+
+        let mut buf = [0; 16];
+
+        for i in 0..256 {
+            let id = i * 4;
+
+            for _ in 0..8 {
+                if pipe.client.peer_streams_left_bidi() > 0 {
+                    break;
+                }
+
+                pipe.advance().ok();
+            }
+
+            pipe.client.stream_send(id, b"", false).unwrap();
+            pipe.client
+                .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                .unwrap();
+            pipe.advance().ok();
+
+            assert_eq!(
+                pipe.server.stream_recv(id, &mut buf),
+                Err(crate::Error::StreamReset(0x10c))
+            );
+            pipe.server
+                .stream_shutdown(id, crate::Shutdown::Write, 0x10c)
+                .unwrap();
+            pipe.advance().ok();
+
+            assert_eq!(
+                pipe.client.stream_recv(id, &mut buf),
+                Err(crate::Error::StreamReset(0x10c))
+            );
+            pipe.advance().ok();
+
+            assert!(pipe.server.streams.is_collected(id));
+            assert!(!pipe.server.streams.has_unreleased_collected());
+        }
+
+        assert_eq!(pipe.server.streams.len(), 0);
+    }
+
 }
 
 #[cfg(feature = "ffi")]

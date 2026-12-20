@@ -229,6 +229,14 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
 
     /// The maximum size of a stream window.
     max_stream_window: u64,
+
+    /// veil: whether `collect()` records the streams the HTTP/3 layer did not
+    /// release (`Stream::h3_released`). Turned on by `h3::Connection` (B-695).
+    report_unreleased: bool,
+
+    /// veil: IDs of collected streams the HTTP/3 layer did not release, until
+    /// it takes them (`h3::Connection::poll()`, B-695).
+    unreleased_collected: Vec<u64>,
 }
 
 impl<F: BufFactory> StreamMap<F> {
@@ -616,6 +624,12 @@ impl<F: BufFactory> StreamMap<F> {
 
         let s = self.streams.remove(&stream_id).unwrap();
 
+        // veil: let the HTTP/3 layer drop the state it may still keep for the
+        // stream (B-695, README.veil.md item 15).
+        if !s.h3_released && self.report_unreleased {
+            self.unreleased_collected.push(stream_id);
+        }
+
         self.remove_readable(&s.priority_key);
 
         self.remove_writable(&s.priority_key);
@@ -664,6 +678,25 @@ impl<F: BufFactory> StreamMap<F> {
     /// Returns true if the stream has been collected.
     pub fn is_collected(&self, stream_id: u64) -> bool {
         self.collected.contains(stream_id)
+    }
+
+    /// veil: makes `collect()` record the streams the HTTP/3 layer did not
+    /// release (B-695).
+    pub fn set_report_unreleased(&mut self, v: bool) {
+        self.report_unreleased = v;
+    }
+
+    /// veil: returns true if streams the HTTP/3 layer did not release were
+    /// collected since it last took them (B-695).
+    #[inline]
+    pub fn has_unreleased_collected(&self) -> bool {
+        !self.unreleased_collected.is_empty()
+    }
+
+    /// veil: takes the IDs of the collected streams the HTTP/3 layer did not
+    /// release (B-695).
+    pub fn drain_unreleased_collected(&mut self) -> std::vec::Drain<'_, u64> {
+        self.unreleased_collected.drain(..)
     }
 
     /// Returns true if there are any streams that have data to write.
@@ -743,6 +776,11 @@ pub struct Stream<F: BufFactory = DefaultBufFactory> {
     pub incremental: bool,
 
     pub priority_key: Arc<StreamPriorityKey>,
+
+    /// veil: the HTTP/3 layer holds no entry for the stream (it removed the
+    /// entry when the request and response ended). Collecting a stream
+    /// without it is reported to the HTTP/3 layer (B-695).
+    pub h3_released: bool,
 }
 
 impl<F: BufFactory> Stream<F> {
@@ -765,6 +803,7 @@ impl<F: BufFactory> Stream<F> {
             urgency: priority_key.urgency,
             incremental: priority_key.incremental,
             priority_key,
+            h3_released: false,
         }
     }
 
