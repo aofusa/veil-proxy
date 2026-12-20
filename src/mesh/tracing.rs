@@ -451,7 +451,9 @@ fn report_loop(
             }
             Some(t) => {
                 let name = super::upstream::server_name(&t.sni, ep.addr);
-                let Ok(conn) = rustls::ClientConnection::new(t.h1.clone(), name) else {
+                let Ok(conn) =
+                    rustls::ClientConnection::new(t.config(super::model::UpTlsUse::H1), name)
+                else {
                     continue;
                 };
                 let mut ts = rustls::StreamOwned::new(conn, s);
@@ -555,6 +557,8 @@ mod tests {
             mesh_mtls: false,
             transport: None,
             principal: None,
+            trust_gen: crate::mesh::identity::trust_generation(),
+            regen: Default::default(),
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

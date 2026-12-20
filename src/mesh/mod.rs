@@ -46,7 +46,7 @@ pub mod xds;
 #[cfg(feature = "mesh-linkerd")]
 pub mod linkerd;
 
-/// veil が Envoy として起動されたか（argv[0] のファイル名が `envoy`、または第 1 引数が `envoy`）。
+/// veil が Envoy として起動されたか（`argv[0]` のファイル名が `envoy`、または第 1 引数が `envoy`）。
 ///
 /// Istio の pilot-agent は `ProxyConfig.binaryPath`（既定 `/usr/local/bin/envoy`）を起動するので、
 /// メッシュ用イメージでは veil をその位置に置く（または `envoy` という名前のリンクにする）。
@@ -66,7 +66,7 @@ pub fn envoy_invocation() -> Option<Vec<String>> {
     None
 }
 
-/// Linkerd のプロキシとして起動されたか（argv[0] が `linkerd2-proxy`、第 1 引数が `linkerd-proxy`、
+/// Linkerd のプロキシとして起動されたか（`argv[0]` が `linkerd2-proxy`、第 1 引数が `linkerd-proxy`、
 /// または環境変数 `LINKERD2_PROXY_IDENTITY_DIR` 等の proxy-injector が渡す設定がある）。
 #[cfg(feature = "mesh-linkerd")]
 pub fn linkerd_invocation() -> bool {

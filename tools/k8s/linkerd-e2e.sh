@@ -398,14 +398,39 @@ spec:
   ports: [{name: http, port: 80, targetPort: 5678}]
 EOF
   kubectl -n "$NS" rollout status deploy/echo-good deploy/echo-bad --timeout=240s >/dev/null || bad "echo deploy"
-  sleep 5
-  for i in $(seq 20); do cexec curl -s -m 5 -o /dev/null http://echo/ || true; done
+  # 失敗する方が外れるまで待つ: 失敗する方の応答（500）を 1 回以上見た後に 15 回続けて 200（30 秒まで）。決まった回数の
+  # 慣らしは、クライアントのプロキシの釣り合わせが失敗する方を数える前に終わり得る（宛先の最初の更新に失敗する方が
+  # まだ無い・ポリシーの購読が遅れて元の宛先へそのまま送った、など。B-710）。失敗する方に届いたと言えるのは 500
+  # だけ（接続の失敗〈000〉・プロキシの 502/503 などは届いた証にならないので別に数える）。500 を一度も見なければ
+  # 確かめていないので落とす
+  local seen=0 other=0 run=0 tries=0 end=$((SECONDS + 30))
+  while [ $SECONDS -lt $end ]; do
+    tries=$((tries+1))
+    out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
+    case "$out" in
+      200) run=$((run+1)) ;;
+      500) seen=$((seen+1)); run=0 ;;
+      *) other=$((other+1)); run=0 ;;
+    esac
+    [ $seen -ge 1 ] && [ $run -ge 15 ] && break
+  done
   n=0
   for i in $(seq 20); do
     out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
     [ "$out" = 200 ] && n=$((n+1))
   done
-  if [ "$n" -ge 18 ]; then ok "failure accrual ejects the failing endpoint ($n/20 ok)"; else bad "failure accrual: $n/20"; fi
+  local warm="warm-up: $tries requests, $seen from the failing endpoint (500), $other other"
+  if [ "$seen" -eq 0 ]; then
+    bad "failure accrual: the failing endpoint was never reached ($warm)"
+  elif [ "$n" -ge 18 ]; then
+    ok "failure accrual ejects the failing endpoint ($n/20 ok; $warm)"
+  else
+    bad "failure accrual: $n/20 ($warm)"
+    # 後から原因を分けるための材料（クライアントのプロキシの再起動・宛先に失敗する方が載ったか・プロキシのログ）
+    kubectl -n "$NS" get pods -l app=client -o wide 2>&1 | sed 's/^/      /'
+    kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=echo -o wide 2>&1 | sed 's/^/      /'
+    kubectl -n "$NS" logs deploy/client -c linkerd-proxy --tail=40 2>&1 | sed 's/^/      /'
+  fi
   kubectl -n "$NS" delete deploy echo-good echo-bad >/dev/null 2>&1
   kubectl -n "$NS" delete svc echo >/dev/null 2>&1
 }
@@ -491,28 +516,77 @@ print(yaml.safe_dump_all(docs))' "$VEIL_IMAGE" "$VEIL_VERSION" ;;
   if [ "$KEEP" != "--keep" ]; then kubectl delete ns "$NS-emojivoto" "$NS-booksapp" --wait=false >/dev/null 2>&1; fi
 }
 
+# injected_pods <deploy>: 終わりかけでない（deletionTimestamp の無い）Pod の名前を出す。その Pod が 1 つ以上あり、全部に
+# linkerd-proxy が注入されていれば 0。再起動の後に残る終わりかけの古い Pod の注入は数えない（B-712）
+injected_pods() {
+  kubectl -n "$NS" get pod -l app="$1" -o jsonpath='{range .items[*]}{.metadata.name}{" del="}{.metadata.deletionTimestamp}{" c="}{.spec.initContainers[*].name}{" "}{.spec.containers[*].name}{"\n"}{end}' 2>/dev/null \
+    | awk '$2 == "del=" { n++; if ($0 ~ /linkerd-proxy/) print $1; else miss++ } END { exit !(n > 0 && miss == 0) }'
+}
+
+# 後から原因を分けるための材料（Pod の行・proxy-injector の最近のイベントとログ）
+certs_diag() {
+  kubectl -n "$NS" get pod -l app="$1" -o wide 2>&1 | sed 's/^/      /'
+  kubectl -n linkerd get events --sort-by=.lastTimestamp 2>&1 | grep -i injector | tail -10 | sed 's/^/      /'
+  kubectl -n linkerd logs deploy/linkerd-proxy-injector --tail=20 2>&1 | sed 's/^/      /'
+}
+
+# ensure_injected <deploy>: 注入された Pod だけになるまで作り直す（3 回まで）。webhook は失敗を無視するので、
+# proxy-injector の準備の前に作った Pod は注入されない
+ensure_injected() {
+  local i
+  for i in 1 2 3; do
+    injected_pods "$1" >/dev/null && return 0
+    kubectl -n "$NS" rollout restart deploy/"$1" >/dev/null
+    kubectl -n "$NS" rollout status deploy/"$1" --timeout=300s >/dev/null
+  done
+  injected_pods "$1" >/dev/null && return 0
+  bad "certs: $1 pods are not injected after 3 restarts"
+  certs_diag "$1"
+  return 1
+}
+
+# cert_exp <pod>: その Pod のプロキシの証明書の期限（UNIX 秒。読めなければ空。30 秒まで待つ）
+cert_exp() {
+  local e _
+  for _ in $(seq 15); do
+    e="$(linkerd diagnostics proxy-metrics -n "$NS" "po/$1" 2>/dev/null | awk '/^control_identity_cert_expiration_timestamp_seconds/{print $2; exit}')"
+    [ -n "$e" ] && break
+    sleep 2
+  done
+  echo "$e"
+}
+
 # 証明書の更新（ワークロードの証明書の有効期間を 1 分にして、更新の後も通信が続く）
 certs() {
   log "certs ($MODE)"
-  local e1 e2
+  local e1 e2 pod
   linkerd upgrade --set identity.issuer.issuanceLifetime=1m0s 2>/dev/null | kubectl apply -f - >/dev/null 2>&1
   # upgrade は proxy-injector も作り直す。準備ができる前に Pod を作ると注入されない（webhook は失敗を無視する）
   kubectl -n linkerd rollout status deploy/linkerd-identity deploy/linkerd-proxy-injector deploy/linkerd-destination --timeout=300s >/dev/null
   kubectl -n "$NS" rollout restart deploy/whoami deploy/client >/dev/null
   kubectl -n "$NS" rollout status deploy/whoami deploy/client --timeout=300s >/dev/null
-  local d
-  for d in whoami client; do
-    if ! kubectl -n "$NS" get pod -l app=$d -o jsonpath='{.items[*].spec.initContainers[*].name} {.items[*].spec.containers[*].name}' | grep -q linkerd-proxy; then
-      kubectl -n "$NS" rollout restart deploy/$d >/dev/null
-      kubectl -n "$NS" rollout status deploy/$d --timeout=300s >/dev/null
+  if ensure_injected whoami && ensure_injected client; then
+    # 期限は名前で決めた同じ Pod から 2 回読む（deploy/whoami は終わりかけの古い Pod を選び得る。B-712）
+    pod="$(injected_pods whoami | head -1)"
+    e1="$(cert_exp "$pod")"
+    # 最初の期限が 1 時間より先なら、寿命の設定が効く前に発行した証明書（24 時間）なので、もう 1 回作り直す
+    if [ -n "$e1" ] && awk -v a="$e1" -v now="$(date +%s)" 'BEGIN{exit !(a > now + 3600)}'; then
+      kubectl -n "$NS" rollout restart deploy/whoami >/dev/null
+      kubectl -n "$NS" rollout status deploy/whoami --timeout=300s >/dev/null
+      if ensure_injected whoami; then pod="$(injected_pods whoami | head -1)"; e1="$(cert_exp "$pod")"; else e1=""; fi
     fi
-  done
-  e1="$(linkerd diagnostics proxy-metrics -n "$NS" deploy/whoami 2>/dev/null | awk '/^control_identity_cert_expiration_timestamp_seconds/{print $2; exit}')"
-  sleep 75
-  e2="$(linkerd diagnostics proxy-metrics -n "$NS" deploy/whoami 2>/dev/null | awk '/^control_identity_cert_expiration_timestamp_seconds/{print $2; exit}')"
-  # 期限が変わり、まだ切れていないこと（最初の証明書は寿命の設定が効く前の 24 時間のものの場合があり、更新後の方が早く切れる）
-  if [ -n "$e1" ] && [ -n "$e2" ] && awk -v a="$e1" -v b="$e2" -v now="$(date +%s)" 'BEGIN{exit !(b != a && b > now)}'; then ok "workload certificate renewed ($e1 -> $e2)"; else bad "certificate not renewed: $e1 -> $e2"; fi
-  if retry 30 sh -c "kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 http://whoami/ | grep -q '^L5d-Client-Id: client'"; then ok "mTLS keeps working after the renewal"; else bad "mTLS after renewal"; fi
+    sleep 75
+    e2=""
+    [ -n "$e1" ] && e2="$(cert_exp "$pod")"
+    # 期限が変わり、まだ切れていないこと（更新後の方が早く切れることがある）
+    if [ -n "$e1" ] && [ -n "$e2" ] && awk -v a="$e1" -v b="$e2" -v now="$(date +%s)" 'BEGIN{exit !(b != a && b > now)}'; then
+      ok "workload certificate renewed ($pod: $e1 -> $e2)"
+    else
+      bad "certificate not renewed ($pod): $e1 -> $e2"
+      certs_diag whoami
+    fi
+    if retry 30 sh -c "kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 http://whoami/ | grep -q '^L5d-Client-Id: client'"; then ok "mTLS keeps working after the renewal"; else bad "mTLS after renewal"; fi
+  fi
   linkerd upgrade --set identity.issuer.issuanceLifetime=24h0m0s 2>/dev/null | kubectl apply -f - >/dev/null 2>&1
   kubectl -n linkerd rollout status deploy/linkerd-identity deploy/linkerd-proxy-injector deploy/linkerd-destination --timeout=300s >/dev/null
 }

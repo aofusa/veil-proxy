@@ -217,7 +217,7 @@ pub(super) async fn accept_tls(
             crate::simple_tls::accept_with_peer_cert(stream, server_config(), Some(initial)).await
         }
     };
-    let (ds, cert) = match crate::runtime::timeout(Duration::from_secs(10), accept).await {
+    let (ds, cert) = match crate::runtime::timeout(ACCEPT_TIMEOUT, accept).await {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => {
             ftlog::debug!("[linkerd] TLS from {} failed: {}", peer, e);
@@ -235,6 +235,9 @@ pub(super) async fn accept_tls(
     });
     Some((ds, client_id))
 }
+
+/// 受け口の TLS のハンドシェイクの期限。`identity::RESUMPTION_SETTLE` はこれより長くする（B-705。`const` の検査がある）。
+pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn server_config() -> Arc<rustls::ServerConfig> {
     static CFG: OnceCell<Arc<rustls::ServerConfig>> = OnceCell::new();

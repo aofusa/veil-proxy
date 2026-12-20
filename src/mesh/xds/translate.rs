@@ -272,12 +272,10 @@ fn san_matchers(v: Option<&p::CertificateValidationContext>) -> R<Vec<StringMatc
 }
 
 /// 検査を実装していない検証の設定を拒否する（黙って捨てると、設定した検証が外れたまま接続を通す）。
-/// 失効リスト（`crl`。B-323）、証明書のハッシュ・SPKI のピン留め・SCT の要求・インラインでない信頼アンカー
-/// （ファイル・環境変数・ディレクトリの監視・証明書の提供者・システムのルート）・独自の検証器（B-442）。
+/// 証明書のハッシュ・SPKI のピン留め・SCT の要求・インラインでない信頼アンカー（ファイル・環境変数・
+/// ディレクトリの監視・証明書の提供者・システムのルート）・独自の検証器（B-442）。失効リスト（`crl`）は
+/// 拒否しない（F-377。読むのは [`revocation_lists`]。B-323 から B-704 までは、空のものも含めて拒否していた）。
 pub(crate) fn reject_unsupported_validation(v: &p::CertificateValidationContext) -> R<()> {
-    if v.crl.is_some() {
-        return Err("certificate revocation lists (crl) are not supported".into());
-    }
     if !v.verify_certificate_hash.is_empty() || !v.verify_certificate_spki.is_empty() {
         return Err("certificate pinning (verify_certificate_hash/spki) is not supported".into());
     }
@@ -306,8 +304,135 @@ pub(crate) fn reject_unsupported_validation(v: &p::CertificateValidationContext)
     Ok(())
 }
 
-/// 共通の TLS 設定から（自分の証明書の名前・信頼アンカーの名前・SAN の条件・ALPN）。
-fn common_tls(c: &p::CommonTlsContext) -> R<(Option<String>, Option<String>, Vec<StringMatcher>)> {
+/// 失効リストのファイルの大きさの上限（10 万件の失効リストで約 4 MB。F-377）。
+const CRL_FILE_MAX: u64 = 32 * 1024 * 1024;
+
+/// 検証コンテキストの失効リスト（`crl` と `only_verify_leaf_cert_crl`。F-377）。
+///
+/// 制御のスレッド（SDS の秘密・xDS の TLS コンテキストの適用）で呼ぶ。ファイルはここで読み、ハンドシェイクでは
+/// 読まない。`crl` が無い・中身の指定が無い・空・空白だけは `None`（失効リストなし。Envoy と同じく、istio-agent が
+/// 既定で送る空の `ca-crl.pem` はこれ。B-704）。読めないファイル・環境変数・壊れた PEM は誤り（NACK）。
+pub fn revocation_lists(
+    v: &p::CertificateValidationContext,
+) -> R<Option<crate::mesh::identity::RevocationLists>> {
+    revocation_lists_and_file(v).map(|(l, _)| l)
+}
+
+/// [`revocation_lists`] と、失効リストをファイルで指していれば、読んだファイルの印（読んだ記述子の `fstat`）。
+/// SDS の秘密の失効リストのファイルを見張るのに使う（F-377。中身が空でも印を返す。空から中身のある失効リストへの
+/// 差し替えも見る）。
+pub fn revocation_lists_and_file(
+    v: &p::CertificateValidationContext,
+) -> R<(
+    Option<crate::mesh::identity::RevocationLists>,
+    Option<CrlFileId>,
+)> {
+    use p::data_source::Specifier as S;
+    let Some(src) = &v.crl else {
+        return Ok((None, None));
+    };
+    let only_leaf = v.only_verify_leaf_cert_crl;
+    match &src.specifier {
+        None => Ok((None, None)),
+        Some(S::InlineBytes(b)) => {
+            crate::mesh::identity::RevocationLists::from_pem(b, only_leaf).map(|l| (l, None))
+        }
+        Some(S::InlineString(t)) => {
+            crate::mesh::identity::RevocationLists::from_pem(t.as_bytes(), only_leaf)
+                .map(|l| (l, None))
+        }
+        Some(S::Filename(path)) => {
+            let (pem, id) = read_crl_file(path)?;
+            crate::mesh::identity::RevocationLists::from_pem(&pem, only_leaf)
+                .map(|l| (l, Some(id)))
+                .map_err(|e| format!("{path}: {e}"))
+        }
+        Some(S::EnvironmentVariable(_)) => Err(
+            "certificate revocation lists (crl) from an environment variable are not supported"
+                .into(),
+        ),
+    }
+}
+
+/// 失効リストのファイルの印（開いた記述子の `fstat` の装置・inode・大きさ・更新時刻・状態の変更時刻）。ConfigMap の
+/// `..data` の付け替え（別の inode）も、その場の書き換え（大きさ・時刻）も変わる（F-377）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrlFileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl CrlFileId {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        CrlFileId {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+/// 失効リストのファイルを開き、読まずに印だけを返す（見張りの確かめ。開けない・普通のファイルでなければ `None`）。
+pub fn crl_file_id(path: &str) -> Option<CrlFileId> {
+    let f = open_crl_file(path).ok()?;
+    let m = f.metadata().ok()?;
+    m.is_file().then(|| CrlFileId::of(&m))
+}
+
+fn open_crl_file(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// 失効リストのファイルを読む（制御のスレッドだけ。F-377）。普通のファイルだけを上限まで読む（FIFO・装置で
+/// SDS・xDS のスレッドを止めない。`O_NONBLOCK` で開くので FIFO の open も待たない）。誤りの文はパスを名指し、
+/// 中身は載せない（NACK として制御プレーンへ返るため）。
+fn read_crl_file(path: &str) -> R<(Vec<u8>, CrlFileId)> {
+    use std::io::Read as _;
+    let err =
+        |e: std::io::Error| format!("cannot read the certificate revocation list {path}: {e}");
+    let f = open_crl_file(path).map_err(err)?;
+    let meta = f.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err(format!(
+            "the certificate revocation list {path} is not a regular file"
+        ));
+    }
+    let too_large =
+        || format!("the certificate revocation list {path} is larger than {CRL_FILE_MAX} bytes");
+    if meta.len() > CRL_FILE_MAX {
+        return Err(too_large());
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(CRL_FILE_MAX + 1)
+        .read_to_end(&mut buf)
+        .map_err(err)?;
+    if buf.len() as u64 > CRL_FILE_MAX {
+        return Err(too_large());
+    }
+    Ok((buf, CrlFileId::of(&meta)))
+}
+
+/// 共通の TLS 設定の値（自分の証明書の名前・信頼アンカーの名前・SAN の条件・インラインの信頼アンカーの名前の
+/// 貸し出し）。貸し出しは rustls の設定を作り終えるまで持つ（その間に `prune_inline_roots` に消させない。F-377）。
+type CommonTls = (
+    Option<String>,
+    Option<String>,
+    Vec<StringMatcher>,
+    Option<Arc<crate::mesh::identity::InlineRootsLease>>,
+);
+
+/// 共通の TLS 設定から（自分の証明書の名前・信頼アンカーの名前・SAN の条件・貸し出し）。
+fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
     // 参照された秘密（ゲートウェイの credentialName・DestinationRule の credentialName 等）を SDS で購読する
     for sc in &c.tls_certificate_sds_secret_configs {
         crate::mesh::envoy::sds::want(&sc.name);
@@ -327,24 +452,54 @@ fn common_tls(c: &p::CommonTlsContext) -> R<(Option<String>, Option<String>, Vec
         .first()
         .map(|s| s.name.clone());
     use p::common_tls_context::ValidationContextType as V;
+    let mut lease = None;
     let (roots, sans) = match &c.validation_context_type {
-        Some(V::CombinedValidationContext(cv)) => (
-            cv.validation_context_sds_secret_config
-                .as_ref()
-                .map(|s| s.name.clone()),
-            san_matchers(cv.default_validation_context.as_ref())?,
-        ),
+        Some(V::CombinedValidationContext(cv)) => {
+            let sans = san_matchers(cv.default_validation_context.as_ref())?;
+            // F-377: 既定の側の失効リストは SDS の信頼アンカーと合わせて検査する形を持たない（Envoy は 2 つを
+            // 合わせる）。中身のある失効リストと葉だけの指定は、黙って捨てずに拒否する。空の失効リストは無いのと同じ
+            if let Some(dv) = &cv.default_validation_context {
+                if revocation_lists(dv)?.is_some() {
+                    return Err("a certificate revocation list (crl) in default_validation_context is not supported; put it in the SDS validation context secret".into());
+                }
+                if dv.only_verify_leaf_cert_crl {
+                    return Err("only_verify_leaf_cert_crl in default_validation_context is not supported; put it in the SDS validation context secret".into());
+                }
+            }
+            (
+                cv.validation_context_sds_secret_config
+                    .as_ref()
+                    .map(|s| s.name.clone()),
+                sans,
+            )
+        }
         Some(V::ValidationContextSdsSecretConfig(s)) => (Some(s.name.clone()), Vec::new()),
         Some(V::ValidationContext(v)) => {
             // 扱えない検証の設定（インラインでない trusted_ca 等）は先に拒否する（B-442。以前は信頼アンカー無しとして
             // 扱い、どの証明書も通していた）
             let sans = san_matchers(Some(v))?;
-            // インラインの信頼アンカー（ゲートウェイの DestinationRule 等）
+            let crls = revocation_lists(v)?;
+            // インラインの信頼アンカー（ゲートウェイの DestinationRule 等）。失効リストがあれば、その中身も名前に
+            // 入れる（同じ信頼アンカーで失効リストの違う検証コンテキストを別のものにする。F-377）。使われなくなった
+            // 名前は LDS・CDS の適用の後に消す（`identity::prune_inline_roots`）
             let name = match v.trusted_ca.as_ref().and_then(|d| d.inline()) {
                 Some(pem) => {
-                    let n = format!("inline:{}", crate::mesh::identity::cert_sha256_hex(pem));
-                    crate::mesh::identity::set_roots_pem(&n, pem)?;
+                    let prefix = crate::mesh::identity::INLINE_ROOTS_PREFIX;
+                    let sha = crate::mesh::identity::cert_sha256_hex(pem);
+                    let n = match &crls {
+                        None => format!("{prefix}{sha}"),
+                        Some(l) => format!("{prefix}{sha}:crl:{}", l.id()),
+                    };
+                    lease = Some(crate::mesh::identity::set_inline_roots(
+                        &n,
+                        pem,
+                        crls.as_ref(),
+                    )?);
                     Some(n)
+                }
+                // 信頼アンカーの無い失効リストは検査する相手が無い（黙って捨てない）
+                None if crls.is_some() => {
+                    return Err("a certificate revocation list (crl) requires trusted_ca".into())
                 }
                 None => None,
             };
@@ -356,12 +511,12 @@ fn common_tls(c: &p::CommonTlsContext) -> R<(Option<String>, Option<String>, Vec
     if roots.is_none() && !sans.is_empty() {
         return Err("subject alt name matchers require trusted_ca".into());
     }
-    Ok((cert, roots, sans))
+    Ok((cert, roots, sans, lease))
 }
 
 fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
-    let (cert, roots, sans) = common_tls(&common)?;
+    let (cert, roots, sans, _lease) = common_tls(&common)?;
     let cert_name = cert.unwrap_or_else(|| "default".to_string());
     let require = ctx
         .require_client_certificate
@@ -409,7 +564,7 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
 /// 名前が IP でも証明書を検査する（B-375）。
 pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<UpstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
-    let (cert, roots, sans) = common_tls(&common)?;
+    let (cert, roots, sans, _lease) = common_tls(&common)?;
     let xds_alpn: Vec<&[u8]> = common.alpn_protocols.iter().map(|a| a.as_bytes()).collect();
     let mesh_mtls = common
         .alpn_protocols
@@ -456,6 +611,8 @@ pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<Upstre
             },
             _ => None,
         },
+        trust_gen: crate::mesh::identity::trust_generation(),
+        regen: Default::default(),
     }))
 }
 
@@ -1676,13 +1833,206 @@ mod tests {
             assert!(common_tls(&combined).is_err());
         }
         // 検証の設定が空なら従来どおり信頼アンカー無し
-        let (_, roots, _) = common_tls(&ctx(Default::default())).unwrap();
+        let (_, roots, _, _) = common_tls(&ctx(Default::default())).unwrap();
         assert!(roots.is_none());
         let downstream = |require: bool| p::DownstreamTlsContext {
             common_tls_context: Some(ctx(Default::default())),
             require_client_certificate: Some(p::BoolValue { value: require }),
         };
         assert!(downstream_tls(&downstream(true)).is_err());
+    }
+
+    /// F-377・B-704: 失効リストの与え方（Envoy と同じ）。空・空白だけのファイル（istio-agent が既定で送る空の
+    /// `ca-crl.pem`）は失効リストなし、読めないファイル・壊れた中身・環境変数は拒否（文はパスを名指し、中身を載せない）
+    #[test]
+    fn crl_sources_follow_envoy() {
+        use crate::mesh::identity::test_pki::*;
+        use p::data_source::Specifier as S;
+        let ca = root("tr-crl-src-ca");
+        let list = crl_pem(&ca, &[5], false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let vc = |s: Option<S>, only_leaf: bool| p::CertificateValidationContext {
+            crl: Some(p::DataSource { specifier: s }),
+            only_verify_leaf_cert_crl: only_leaf,
+            ..Default::default()
+        };
+        // crl が無い・中身の指定が無い・空
+        assert!(revocation_lists(&Default::default()).unwrap().is_none());
+        assert!(revocation_lists(&vc(None, false)).unwrap().is_none());
+        assert!(
+            revocation_lists(&vc(Some(S::InlineBytes(Vec::new())), false))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            revocation_lists(&vc(Some(S::InlineString(" \n".into())), true))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            revocation_lists(&vc(Some(S::Filename(file("empty.pem", b""))), false))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            revocation_lists(&vc(Some(S::Filename(file("ws.pem", b"\n \r\n\t"))), false))
+                .unwrap()
+                .is_none()
+        );
+        // 中身のある失効リスト（インライン・ファイル）。葉だけの指定もそのまま渡す
+        let l = revocation_lists(&vc(Some(S::InlineString(list.clone())), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.crls.len(), 1);
+        assert!(l.only_leaf);
+        let l = revocation_lists(&vc(Some(S::InlineBytes(list.clone().into_bytes())), false))
+            .unwrap()
+            .unwrap();
+        assert!(!l.only_leaf);
+        let good = file("ca-crl.pem", list.as_bytes());
+        assert_eq!(
+            revocation_lists(&vc(Some(S::Filename(good)), false))
+                .unwrap()
+                .unwrap()
+                .crls
+                .len(),
+            1
+        );
+        // 読めないファイル（無い・ディレクトリ）
+        let missing = dir.path().join("missing.pem").to_str().unwrap().to_string();
+        let e = revocation_lists(&vc(Some(S::Filename(missing.clone())), false)).unwrap_err();
+        assert!(e.contains(&missing), "{e}");
+        let d = dir.path().to_str().unwrap().to_string();
+        let e = revocation_lists(&vc(Some(S::Filename(d.clone())), false)).unwrap_err();
+        assert!(e.contains(&d) && e.contains("not a regular file"), "{e}");
+        // 壊れた中身（パスを名指し、中身は載せない）
+        let bad = file("bad.pem", b"s3cr3t-not-a-crl");
+        let e = revocation_lists(&vc(Some(S::Filename(bad.clone())), false)).unwrap_err();
+        assert!(e.contains(&bad) && !e.contains("s3cr3t"), "{e}");
+        // 環境変数
+        let e =
+            revocation_lists(&vc(Some(S::EnvironmentVariable("CRL".into())), false)).unwrap_err();
+        assert!(e.contains("environment variable"), "{e}");
+        // FIFO: 開くときに書き手を待たず（`O_NONBLOCK`）、普通のファイルでないとして断る（SDS・xDS のスレッドを
+        // 止めない）。待ってしまう退行は時間切れで落とす
+        let fifo = dir.path().join("fifo.pem");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` は NUL で終わるパスで、呼び出しの間生きている。mkfifo はそのパスに FIFO を作るだけ
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let fifo = fifo.to_str().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let vc_fifo = vc(Some(S::Filename(fifo.clone())), false);
+        std::thread::spawn(move || {
+            let _ = tx.send(revocation_lists(&vc_fifo).map(|l| l.is_some()));
+        });
+        let e = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading a FIFO as a revocation list blocked")
+            .unwrap_err();
+        assert!(e.contains(&fifo) && e.contains("not a regular file"), "{e}");
+        // 装置へのシンボリックリンク
+        let dev = dir.path().join("dev.pem");
+        std::os::unix::fs::symlink("/dev/zero", &dev).unwrap();
+        let dev = dev.to_str().unwrap().to_string();
+        let e = revocation_lists(&vc(Some(S::Filename(dev.clone())), false)).unwrap_err();
+        assert!(e.contains(&dev) && e.contains("not a regular file"), "{e}");
+        // 上限より 1 バイト大きいファイル（疎なファイル）
+        let big = dir.path().join("big.pem");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(CRL_FILE_MAX + 1)
+            .unwrap();
+        let big = big.to_str().unwrap().to_string();
+        let e = revocation_lists(&vc(Some(S::Filename(big.clone())), false)).unwrap_err();
+        assert!(e.contains(&big) && e.contains("larger than"), "{e}");
+    }
+
+    /// F-377: 置き場所。インラインの検証コンテキスト（自前の trusted_ca）は検査し、結合した検証の既定の側の中身の
+    /// ある失効リストと葉だけの指定は SDS の秘密へ置くよう拒否する（空は受ける）。trusted_ca の無い失効リストは拒否
+    #[test]
+    fn crl_placement_in_tls_contexts() {
+        use crate::mesh::identity::test_pki::*;
+        use p::common_tls_context::ValidationContextType as V;
+        use p::data_source::Specifier as S;
+        let ca = root("tr-crl-place-ca");
+        let list = crl_pem(&ca, &[9], false);
+        let inline = |s: &str| {
+            Some(p::DataSource {
+                specifier: Some(S::InlineString(s.to_string())),
+            })
+        };
+        let ctx = |v: p::CertificateValidationContext| p::CommonTlsContext {
+            validation_context_type: Some(V::ValidationContext(v)),
+            ..Default::default()
+        };
+        // インラインの信頼アンカー + 失効リスト: 名前に失効リストの印が入り、失効リストが効く
+        let (_, roots, _, _lease_list) = common_tls(&ctx(p::CertificateValidationContext {
+            trusted_ca: inline(&ca.pem),
+            crl: inline(&list),
+            ..Default::default()
+        }))
+        .unwrap();
+        let n = roots.unwrap();
+        assert!(n.contains(":crl:"), "{n}");
+        assert_eq!(crate::mesh::identity::roots(&n).unwrap().crl_count, 1);
+        // 空の失効リストは失効リストなし（名前も失効リストの無いものと同じ）
+        let (_, roots_empty, _, _lease_empty) = common_tls(&ctx(p::CertificateValidationContext {
+            trusted_ca: inline(&ca.pem),
+            crl: inline(""),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (_, roots_none, _, _lease_none) = common_tls(&ctx(p::CertificateValidationContext {
+            trusted_ca: inline(&ca.pem),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(roots_empty, roots_none);
+        let n = roots_none.unwrap();
+        assert!(!n.contains(":crl:"));
+        assert_eq!(crate::mesh::identity::roots(&n).unwrap().crl_count, 0);
+        // trusted_ca の無い失効リスト
+        assert!(common_tls(&ctx(p::CertificateValidationContext {
+            crl: inline(&list),
+            ..Default::default()
+        }))
+        .unwrap_err()
+        .contains("requires trusted_ca"));
+        // 結合した検証（Istio の ISTIO_MUTUAL）の既定の側
+        let combined = |dv: p::CertificateValidationContext| p::CommonTlsContext {
+            validation_context_type: Some(V::CombinedValidationContext(
+                p::CombinedCertificateValidationContext {
+                    default_validation_context: Some(dv),
+                    validation_context_sds_secret_config: Some(p::SdsSecretConfig {
+                        name: "ROOTCA".into(),
+                    }),
+                },
+            )),
+            ..Default::default()
+        };
+        let e = common_tls(&combined(p::CertificateValidationContext {
+            crl: inline(&list),
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert!(e.contains("SDS validation context secret"), "{e}");
+        let e = common_tls(&combined(p::CertificateValidationContext {
+            only_verify_leaf_cert_crl: true,
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert!(e.contains("only_verify_leaf_cert_crl"), "{e}");
+        let (_, roots, _, _) = common_tls(&combined(p::CertificateValidationContext {
+            crl: inline("\n"),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(roots.as_deref(), Some("ROOTCA"));
     }
 
     /// B-375: `upstream_http_protocol_options` の auto_sni・auto_san_validation を読む

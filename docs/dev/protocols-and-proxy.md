@@ -20,6 +20,40 @@
 - TLS に関わる規則のうち、セッション再開のチケット鍵・キャッシュ（プロセス共有）は
   [runtime-and-platforms.md](runtime-and-platforms.md) の「アロケータ・メモリ」、乱数生成器の最初の利用
   （`tls_provider::warm_up_rng`）は同じ文書の「リスナー・ワーカー」にある。
+- メッシュの信頼アンカーと失効リストは `mesh::identity::set_roots` で 1 つの値として一緒に差し替える（全部作ってから 1 回で
+  入れ替える。誤りなら前の両方が残る）。失効リストの無い信頼アンカーは、失効リストを扱う前と同じ検証器・同じ関数を通す
+  （空の失効リストもこれ。データプレーンの命令を増やさない。F-377）。
+- 失効リスト付きの送り側の検証（`MeshServerVerifier::verify_with_crls`）は、rustls の `WebPkiServerVerifier::verify_server_cert`
+  が連鎖と失効を先に・名前を最後に検査し、名前の不一致だけを `NotValidForName(Context)` で返すことに頼る。**rustls・
+  rustls-webpki を上げたら `mesh::identity::tests::crl_server_verifier_checks_name_last` が通ることを確かめる**（通らなければ
+  順が変わった。名前の誤りに見えて失効を飛ばす恐れがある。F-377）。
+- rustls-webpki は証明書ごとに並びの最初の「効く」失効リストだけを使う（`RevocationOptions::check` の `find`）。配布点で分けた
+  失効リスト（issuingDistributionPoint の distributionPoint）を CRL 配布点の無い証明書にも効くとみなし、authority key id を
+  見ない。`RevocationLists::from_pem` は「配布点で分けたか（偽が先）、`thisUpdate` の新しい順」で並べる（新しい順だけだと、分けた
+  新しい失効リストが発行者の全部の証明書の古い失効リストを隠し、古い方の失効を見落とす）。失効リストを検証器へ渡す経路を足すときは
+  `RevocationLists` を通す。**rustls-webpki を上げたら `mesh::identity::tests` の `crl_lists_of_one_issuer_use_the_newest`・
+  `crl_complete_list_is_used_before_a_newer_partitioned_list` と `crl_envoy_difference_` で始まる 3 件が通ることを確かめる**
+  （選び方が変わると失効を見落とすか、Envoy との違いが変わる。違いは F-377 の「Envoy との違い」に書き直す。F-377・F-379・B-711）。
+- メッシュの TLS のセッションの再開は信頼の世代（`mesh::identity::trust_generation`）に結ぶ。信頼アンカー・失効リストの中身を
+  変える適用は `set_roots` を通す（世代を進める）。受け側の rustls の設定は `identity::server_config` で作り（`TrustBoundServerSessions`）、
+  送り側は `UpstreamTls::config` で取る（`tcp`・`h1`・`h2`・`transport` を接続に直接使わない）。受け口の TLS のハンドシェイクの
+  期限を延ばすときは `identity::RESUMPTION_SETTLE` より短く保つ（`const` の `assert!` がある。B-705）。受け側の表へ入れる
+  判定（`TrustBoundServerSessions::writable`）は、世代を読む → 表へ入れない時間を見る → 読んだ世代と同じ世代の表にだけ入れる、
+  の順を崩さない（世代を進める側は時刻を書いてから世代を進める。順を逆にすると、前の世代で検証したセッションが新しい世代の表に
+  入る。`resumption_put_and_can_cache_race_with_a_bump` が固定する）。
+- SDS の秘密が指すファイル（失効リスト）は SDS のスレッドの見張り（`envoy::sds::poll_crl_files`、約 5 秒）が読み直す。istio-agent は
+  ファイルが変わっても秘密を送り直さない（拒否〈NACK〉した後も）。見張りは名前ごとに 2 つの枠を持つ: 受け入れた最後の秘密と、
+  それより後に届いて拒否した秘密。拒否した秘密はファイルが変わったら試して通れば受け入れた枠へ移し、受け入れた秘密はファイルが
+  変わったら適用し直す。拒否した秘密が受け入れた秘密の見張りを止めない（止めると、今効いている秘密のファイルに入る失効が効かない）。
+  受け入れた秘密より前に届いた秘密を適用し直さない。秘密がファイルを指す項目を足すときは見張りに入れる（F-377）。
+- インラインの信頼アンカーの名前（`inline:`。中身の印を持ち、出し直すたびに増える）は `identity::set_inline_roots` で入れ、
+  rustls の設定を作り終えるまで返った貸し出しを持つ。設定は `identity::server_config`・`client_config` で作る（検証器がその名前の
+  貸し出しを持つ）。LDS・CDS の適用の後の `identity::prune_inline_roots` が、`set_inline_roots` が入れた名前のうち貸し出しの無い
+  ものを消すので、名前だけを覚えて後で引く経路を足さない（使っている名前を消す）。消す名前は入れた名前で決め、接頭辞では決めない
+  （SDS の秘密の名前も `inline:` で始まり得る。F-377）。
+- 検査しない設定を「黙って捨てずに拒否（NACK）する」ときは、制御プレーンが既定で送る形を拒否しないかを確かめる（istio-agent の
+  `ROOTCA` は CA に失効リストが無くても空の `crl.filename` を付ける。拒否すると信頼アンカーが入らず、mTLS が全部失敗したまま
+  ポッドは ready になった。B-704・B-706）。
 
 ## HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ
 

@@ -377,6 +377,9 @@ pub fn select_chain<'a>(l: &'a MeshListener, f: &ConnFacts<'_>) -> Option<&'a Ar
     cands.first().copied().or(l.default_chain.as_ref())
 }
 
+/// 受け口の TLS のハンドシェイクの期限。`identity::RESUMPTION_SETTLE` はこれより長くする（B-705。`const` の検査がある）。
+pub(crate) const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn tls_accept(
     stream: TcpStream,
     tls: &DownstreamTls,
@@ -418,7 +421,7 @@ async fn tls_accept(
             crate::simple_tls::accept_with_peer_cert(stream, server_config, Some(initial)).await
         }
     };
-    match crate::runtime::timeout(Duration::from_secs(15), fut).await {
+    match crate::runtime::timeout(TLS_ACCEPT_TIMEOUT, fut).await {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,

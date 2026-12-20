@@ -444,6 +444,8 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
         mesh_mtls: true,
         transport: mk(&[p::TRANSPORT_ALPN]),
         principal: None,
+        trust_gen: crate::mesh::identity::trust_generation(),
+        regen: Default::default(),
     });
     cache.insert(key, t.clone());
     Some(t)

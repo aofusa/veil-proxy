@@ -379,11 +379,12 @@ pub async fn connect(p: &Picked, alpn: Alpn) -> io::Result<UpIo> {
     let Some(tls) = &p.tls else {
         return Ok(UpIo::Plain(tcp));
     };
+    // 信頼アンカーか失効リストが変わった後は、前のセッションを再開しない設定（B-705）
     let cfg = match (&tls.transport, tagged, &alpn) {
-        (Some(t), Some(_), _) => t.clone(),
-        (_, _, Alpn::H1) => tls.h1.clone(),
-        (_, _, Alpn::H2) => tls.h2.clone(),
-        (_, _, Alpn::Tcp) => tls.tcp.clone(),
+        (Some(_), Some(_), _) => tls.config(UpTlsUse::Transport),
+        (_, _, Alpn::H1) => tls.config(UpTlsUse::H1),
+        (_, _, Alpn::H2) => tls.config(UpTlsUse::H2),
+        (_, _, Alpn::Tcp) => tls.config(UpTlsUse::Tcp),
     };
     let name = match &p.sni {
         Some(host) => match request_server_name(host) {
@@ -712,6 +713,10 @@ mod tests {
     }
 
     fn slot_with(eps: Vec<&str>, lb: LbPolicy) -> ClusterSlot {
+        slot_with_outlier(eps, lb, None)
+    }
+
+    fn slot_with_outlier(eps: Vec<&str>, lb: LbPolicy, outlier: Option<OutlierCfg>) -> ClusterSlot {
         let s = ClusterSlot::new("c");
         s.cfg.store(Arc::new(Some(Arc::new(ClusterCfg {
             name: "c".into(),
@@ -725,7 +730,7 @@ mod tests {
             proto: UpstreamProto::Http1,
             idle_timeout: Duration::from_secs(60),
             max_requests_per_conn: 0,
-            outlier: None,
+            outlier,
             max_connections: 1024,
             max_pending: 1024,
             max_requests: 1024,
@@ -743,6 +748,78 @@ mod tests {
                 .collect(),
         )));
         s
+    }
+
+    /// Linkerd の consecutive failure accrual（`discovery::outlier` の形。B-710）: 失敗の数えはエンドポイントごとに 1 つで、
+    /// どのワーカー（スレッド）・どの接続の要求も同じ数えに入る。宛先の更新（同じアドレス）は数えと外れを引き継ぐ。
+    /// 最大の回数の連続した失敗で外れ、外れている間は選ばれない。成功した要求は数えを 0 に戻す
+    #[test]
+    fn linkerd_failure_accrual_counts_failures_from_every_worker() {
+        let out = OutlierCfg {
+            consecutive_5xx: 3,
+            consecutive_gateway: 3,
+            base_ejection: Duration::from_secs(30),
+            max_ejection_percent: 100,
+            interval: Duration::from_secs(1),
+        };
+        let good: SocketAddr = "10.0.0.1:80".parse().unwrap();
+        let bad: SocketAddr = "10.0.0.2:80".parse().unwrap();
+        let s = Arc::new(slot_with_outlier(
+            vec!["10.0.0.1:80", "10.0.0.2:80"],
+            LbPolicy::LeastRequest,
+            Some(out),
+        ));
+        // 別のスレッドで、失敗する方を選んだ 1 要求を失敗で終える（1000 回選んで一度も出なければ落とす。止まらない）
+        let fail_once = |s: &Arc<ClusterSlot>| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let p = (0..1000)
+                    .find_map(|_| {
+                        let p = pick(&s, None, None, &[]).unwrap();
+                        (p.addr == bad).then_some(p)
+                    })
+                    .expect("the failing endpoint was not picked in 1000 picks");
+                p.begin();
+                p.end(true, false);
+            })
+            .join()
+            .unwrap();
+        };
+        let state = |s: &ClusterSlot, a: SocketAddr| {
+            let eps = s.endpoints.load();
+            let e = eps.endpoints.iter().find(|e| e.addr == a).unwrap();
+            (
+                e.state.consecutive_5xx.load(Ordering::Relaxed),
+                e.is_ejected(crate::mesh::httpcore::now_ms()),
+            )
+        };
+        fail_once(&s);
+        fail_once(&s);
+        assert_eq!(state(&s, bad), (2, false));
+        // 宛先の更新（同じアドレスの集合）は数えを引き継ぐ
+        s.replace_endpoints(EndpointSet::new(vec![
+            MeshEndpoint::new(good),
+            MeshEndpoint::new(bad),
+        ]));
+        assert_eq!(state(&s, bad), (2, false));
+        // 3 回目（また別のスレッド）で外れる
+        fail_once(&s);
+        assert_eq!(state(&s, bad), (0, true));
+        for _ in 0..200 {
+            let p = pick(&s, None, None, &[]).unwrap();
+            assert_eq!(p.addr, good, "an ejected endpoint was picked");
+            p.begin();
+            p.end(false, false);
+        }
+        // 成功は数えを 0 に戻す
+        let p = pick(&s, None, None, &[]).unwrap();
+        p.begin();
+        p.end(true, false);
+        assert_eq!(state(&s, good).0, 1);
+        let p = pick(&s, None, None, &[]).unwrap();
+        p.begin();
+        p.end(false, false);
+        assert_eq!(state(&s, good), (0, false));
     }
 
     #[test]

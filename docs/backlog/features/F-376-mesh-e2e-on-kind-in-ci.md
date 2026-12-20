@@ -60,7 +60,25 @@ B-646〉を main へ入れる前の確認で）
 台本を 10 月の手元の実行から変えずに、最初の実行で両方のメッシュが最後まで流れた（kind v0.30.0・Istio 1.31.1 の ambient の
 プロファイル・Linkerd edge-26.10.1）。
 
+B-704 の修正の後の実行（integ/v0120-crl 2bdbbce1。実行 50630560834）:
+
+- `mesh E2E on kind (istio)`: **成功**（`veil all` 87 件・`mixed smoke` 26 件。イメージのビルドの中の単体 1,366 件）。
+- `mesh E2E on kind (linkerd)`: `veil all` の failure accrual の確かめが 1 回だけ `17/20` で落ち、再実行で通った。測った 20 回の
+  失敗がちょうど `max-failures`（3）で、慣らしの 20 回をクライアントの釣り合わせが数えていなかった形（宛先の更新・ポリシーの
+  購読の時間に台本が頼っていた）。台本を、失敗する方が外れるのを待ってから測る形に直した（B-710）。それまでの標本: main のコード
+  20/20・B-704 の枝 17/20 と 20/20・その土台の枝 20/20。
+
+2 回目の見直しの後の木の実行（integ/v0120-crl d9a94d1b）:
+
+- `mesh E2E on kind (istio)`: **成功**。
+- `mesh E2E on kind (linkerd)`（実行 50677846878）: `veil all` が pass=37 で、`certs` の 2 件（`FAIL certificate not renewed:
+  1797886864 -> `・`FAIL mTLS after renewal`）で落ちた。B-710 の直しの failure accrual の確かめは
+  `20/20 ok; warm-up: 24 requests, 3 failed` で通った。`certs` の作り直しで新しい whoami の Pod に linkerd-proxy が注入されず
+  （成果物の Pod の一覧で whoami が 1/1、client は 3/3）、注入の確かめは終わりかけの古い Pod で満たされ、最初の期限もその古い Pod
+  （24 時間の証明書）から読んでいた。台本の穴で、veil の変更とは関係しない（B-712。終わりかけでない Pod の全部の注入を確かめて
+  作り直し、期限は名前で決めた同じ Pod から 2 回読む形に直した）。
+
 ## 関連
 
-- B-704（このジョブの最初の実行で見つかった退行。修正と一緒に票が入る）・[F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
+- B-704（このジョブの最初の実行で見つかった退行。修正と一緒に票が入る）・B-710（Linkerd の failure accrual の確かめの台本の前提）・B-712（Linkerd の証明書の更新の確かめの台本の穴）・[F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
   枝を GitHub で検証する）・B-646（この確認が要った束。Proxy-Wasm の属性の束と一緒に入る）

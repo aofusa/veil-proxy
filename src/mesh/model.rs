@@ -1118,6 +1118,90 @@ pub struct UpstreamTls {
     /// 上流の ID（SAN の期待値が SPIFFE ID 1 つだけのとき。検証を通った相手はこの ID。outbound の
     /// destination_principal。Envoy は上流の証明書の URI SAN を使う）
     pub principal: Option<Arc<str>>,
+    /// 上の設定（`tcp`・`h1`・`h2`・`transport`）を作ったときの信頼の世代（`identity::trust_generation`。B-705）
+    pub trust_gen: u64,
+    /// 信頼の世代が進んだ後の接続に使う設定（セッションの表だけを新しくした写し。その世代の最初の接続で作る。B-705）
+    pub regen: arc_swap::ArcSwapOption<UpTlsConfigs>,
+}
+
+/// 信頼の世代（B-705）が進んだ後に作り直した、上流への TLS の設定の組。
+#[derive(Debug)]
+pub struct UpTlsConfigs {
+    pub gen: u64,
+    pub tcp: Arc<rustls::ClientConfig>,
+    pub h1: Arc<rustls::ClientConfig>,
+    pub h2: Arc<rustls::ClientConfig>,
+    pub transport: Option<Arc<rustls::ClientConfig>>,
+}
+
+/// 上流への接続の使い道（どの rustls の設定を使うか）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpTlsUse {
+    Tcp,
+    H1,
+    H2,
+    /// Linkerd の opaque transport（`transport` が無ければ `tcp`。呼び手は `transport.is_some()` を確かめてから使う）
+    Transport,
+}
+
+impl UpstreamTls {
+    /// 接続に使う rustls の設定（B-705）。
+    ///
+    /// TLS のセッションの再開は証明書の検証を飛ばすので、信頼アンカーか失効リストの中身が変わった（信頼の世代が
+    /// 進んだ）後の接続は、前の世代のセッションを使わない設定で張る。設定はセッションの表だけを新しくした写しで、
+    /// 世代ごとに 1 回作る（その世代の最初の接続）。前の世代の接続が後から受けたチケットは、その接続の設定（前の
+    /// 表）へ入るので、新しい接続では使われない（Envoy は秘密が変わると TLS のコンテキストを作り直す）。
+    /// 世代が変わっていなければ、費用は世代の読み取りと比較だけ。
+    #[inline]
+    pub fn config(&self, u: UpTlsUse) -> Arc<rustls::ClientConfig> {
+        let gen = crate::mesh::identity::trust_generation();
+        if gen == self.trust_gen {
+            return match u {
+                UpTlsUse::Tcp => self.tcp.clone(),
+                UpTlsUse::H1 => self.h1.clone(),
+                UpTlsUse::H2 => self.h2.clone(),
+                UpTlsUse::Transport => self.transport.as_ref().unwrap_or(&self.tcp).clone(),
+            };
+        }
+        self.regenerated(gen, u)
+    }
+
+    #[cold]
+    fn regenerated(&self, gen: u64, u: UpTlsUse) -> Arc<rustls::ClientConfig> {
+        let pick = |c: &UpTlsConfigs| match u {
+            UpTlsUse::Tcp => c.tcp.clone(),
+            UpTlsUse::H1 => c.h1.clone(),
+            UpTlsUse::H2 => c.h2.clone(),
+            UpTlsUse::Transport => c.transport.as_ref().unwrap_or(&c.tcp).clone(),
+        };
+        if let Some(c) = &*self.regen.load() {
+            if c.gen >= gen {
+                return pick(c);
+            }
+        }
+        // セッションの表だけを新しくした写し（検証器・証明書のリゾルバ・ALPN は同じ。検証器は信頼アンカーを
+        // ハンドシェイクのたびに名前で引くので、新しい世代で検証する）
+        let fresh_store = |c: &Arc<rustls::ClientConfig>| {
+            let mut n = (**c).clone();
+            n.resumption = rustls::client::Resumption::default();
+            Arc::new(n)
+        };
+        let fresh = Arc::new(UpTlsConfigs {
+            gen,
+            tcp: fresh_store(&self.tcp),
+            h1: fresh_store(&self.h1),
+            h2: fresh_store(&self.h2),
+            transport: self.transport.as_ref().map(fresh_store),
+        });
+        self.regen.rcu(|cur| match cur {
+            Some(c) if c.gen >= gen => Some(Arc::clone(c)),
+            _ => Some(Arc::clone(&fresh)),
+        });
+        match &*self.regen.load() {
+            Some(c) => pick(c),
+            None => pick(&fresh),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

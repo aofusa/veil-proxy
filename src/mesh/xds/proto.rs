@@ -1558,9 +1558,13 @@ pub struct CertificateValidationContext {
     pub ca_certificate_provider_instance: Option<Empty>,
     #[prost(message, optional, tag = "17")]
     pub system_root_certs: Option<Empty>,
-    /// 失効リスト。検査を実装していないので、あれば拒否する（黙って捨てない。B-323）
+    /// 失効リスト（PEM。F-377）。空の内容は失効リストなし。中身があれば、受けた証明書と上流の証明書の両方で
+    /// 失効を検査する（B-323 までは検査せずに拒否していた）
     #[prost(message, optional, tag = "7")]
     pub crl: Option<DataSource>,
+    /// 失効リストで葉の証明書だけを検査する（偽なら連鎖の全部。F-377）
+    #[prost(bool, tag = "14")]
+    pub only_verify_leaf_cert_crl: bool,
     #[prost(message, repeated, tag = "9")]
     pub match_subject_alt_names: Vec<StringMatcher>,
     #[prost(message, repeated, tag = "15")]
