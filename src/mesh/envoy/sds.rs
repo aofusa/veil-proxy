@@ -309,6 +309,8 @@ pub fn apply(sec: &p::Secret) -> Result<(), String> {
             // 拒否した、ファイルを指す秘密: 拒否した枠に覚え、ファイルが変わったら試す（istio-agent は NACK の後も
             // 送り直さない）。受け入れた枠には触れない（今効いている秘密のファイルの見張りを続ける）
             (Err(_), Some(path)) => {
+                // MUTANT MB (never merged): a rejected push drops the accepted slot
+                w.accepted = None;
                 w.pending = Some(WatchedSecret {
                     vc: vc.clone(),
                     path: path.to_string(),

@@ -107,7 +107,8 @@ impl RevocationLists {
         crls.sort_by_cached_key(|c| {
             let d = c.as_ref();
             (
-                crate::x509_san::parse_crl_partitioned(d),
+                // MUTANT MA (never merged): no scope part in the sort key
+                false,
                 std::cmp::Reverse(crate::x509_san::parse_crl_this_update(d)),
             )
         });
@@ -647,10 +648,16 @@ fn inline_lease(name: &str) -> Option<Arc<InlineRootsLease>> {
 /// 使う名前は、検証器が貸し出しを持つので消えない。
 pub fn prune_inline_roots() -> usize {
     let mut leases = INLINE_LEASES.lock().unwrap_or_else(|e| e.into_inner());
-    let unused: Vec<String> = leases
-        .iter()
-        .filter(|(_, w)| w.strong_count() == 0)
-        .map(|(k, _)| k.clone())
+    // MUTANT MC (never merged): prune by the name prefix
+    let unused: Vec<String> = STORE
+        .load()
+        .roots
+        .keys()
+        .filter(|k| {
+            k.starts_with(INLINE_ROOTS_PREFIX)
+                && leases.get(k.as_str()).is_none_or(|w| w.strong_count() == 0)
+        })
+        .cloned()
         .collect();
     if unused.is_empty() {
         return 0;
