@@ -77,7 +77,7 @@ run() { # run <mode> <suite>
     | xargs -r kubectl delete ns --wait=false >/dev/null 2>&1
 }
 
-# PROBE (never merged, B-710): only the tasks suite with veil as every proxy
-run veil tasks
+# PROBE (never merged, B-710): the real order up to the failure-accrual check (smoke, then tasks), veil as every proxy
+run veil all
 echo "== $MESH: $([ $RC = 0 ] && echo ALL OK || echo FAILED)" | tee -a "$OUT/summary.txt"
 exit $RC

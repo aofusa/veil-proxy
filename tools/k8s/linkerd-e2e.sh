@@ -410,6 +410,7 @@ EOF
     out="$(kubectl -n "$NS" exec "$cpod" -c curl -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/ 2>/dev/null)" || true
     printf '%s %s\n' "$(date +%s.%N)" "${out:-none}" >> "$seqf"
   done
+  awk 'BEGIN{seen=0;run=0;brk=0} { if (!brk) { tries++; if ($2=="200") run++; else if ($2=="500") {seen++; run=0} else run=0; if (seen>=1 && run>=15) brk=NR } else if (NR<=brk+20) { if ($2=="200") ok20++ } } END { printf "      b710: as the real check would see it: warm-up %d requests, %d from the failing endpoint, then %d/20\n", tries, seen, ok20 }' "$seqf"
   echo "      b710: sequence (2 = 200, 5 = 500, x = other), then each 500 with its time:"
   awk -v t0="$t0" '{ c = ($2 == "200") ? "2" : (($2 == "500") ? "5" : "x"); s = s c; if (c != "2") printf "      b710: %s at +%.1fs (request %d)\n", $2, $1 - t0, NR } END { n = length(s); for (i = 1; i <= n; i += 100) printf "      b710: %s\n", substr(s, i, 100); printf "      b710: total %d, 200=%d\n", n, gsub(/2/, "", s) }' "$seqf"
   echo "      b710: echo endpoint slices:"; kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=echo -o yaml 2>&1 | grep -E "creationTimestamp|addresses|^  - |ready|serving|terminating|name: echo|resourceVersion" | sed 's/^/      /'
@@ -417,7 +418,7 @@ EOF
   echo "      b710: events about echo:"; kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>&1 | grep -i echo | tail -40 | sed 's/^/      /'
   echo "      b710: client pods at the end:"; kubectl -n "$NS" get pods -l app=client -o wide 2>&1 | sed 's/^/      /'
   echo "      b710: client proxy log (probe lines about echo's endpoints, policy and ejections):"
-  kubectl -n "$NS" logs "$cpod" -c linkerd-proxy --since=15m 2>&1 | grep -F "[b710]" | grep -Ev " ok$" | tail -700 | cut -c1-260 | sed 's/^/      /'
+  kubectl -n "$NS" logs "$cpod" -c linkerd-proxy --since=15m 2>&1 | grep -F "[b710]" | grep -E "echo|outbound|EJECT|eject|10\.244\.0\.(1[0-9]|2[0-9]):5678" | sed -E 's/ [0-9]+ms INFO type=app [a-z0-9-]+ \[src[^]]*\]//' | tail -1100 | cut -c1-230 | sed 's/^/      /'
   echo "      b710: counts of probe lines by kind:"
   kubectl -n "$NS" logs "$cpod" -c linkerd-proxy --since=15m 2>&1 | grep -F "[b710]" | sed -E 's/.*\[b710\] ([a-zA-Z_]+( [A-Z]+)?).*/\1/' | sort | uniq -c | sed 's/^/      /'
   bad "b710 probe run (always reported as a failure so that the lines above are kept)"
@@ -595,7 +596,7 @@ case "$SUITE" in
   ops) ops ;;
   viz) viz ;;
   certs) certs ;;
-  all) smoke; tasks; ops; certs; viz ;;
+  all) smoke; tasks ;;  # PROBE (never merged): stop after tasks
 esac
 cleanup
 echo "== $MODE/$SUITE: pass=$PASS $([ $FAIL = 0 ] && echo ALL OK || echo FAILED)"
