@@ -4092,15 +4092,8 @@ fn b626r3_alert_records(raw: &[u8]) -> usize {
 /// その数は名前空間全体の累計で、同じ試験のバイナリのほかの試験〈b520〉も動かすので、kTLS に移らなくても通り得た）
 #[cfg(unix)]
 fn b626r3_ktls_listener() -> bool {
-    if !cfg!(all(target_os = "linux", feature = "ktls")) {
-        return false;
-    }
-    let ulp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
-    if ulp.split_whitespace().any(|u| u == "tls") {
-        return true;
-    }
-    eprintln!("skipped the kTLS listener: the kernel tls ULP is not available ({ulp:?})");
-    false
+    // 飛ばす判定は 1 つの補助関数へ集めてある（B-694。`VEIL_E2E_REQUIRE_KTLS=1` なら飛ばさずに失敗させる）
+    ktls_case_runs()
 }
 
 /// B-626 の見直し 3 の試験の veil（`/r/*` を `up` へ中継する）。`ktls` は TLS の待ち受けで kTLS を使う

@@ -178,6 +178,35 @@ jobs:
       - name: istiod xDS fixtures
         run: cargo test --test mesh_istio_fixtures --features full,mesh-istio,mesh-linkerd
 
+  # B-625: `full` に無い feature の組み合わせでだけ作られる単体試験（`cache` の無いビルドの `nocache_file_info_tests`・
+  # `handler-pool` の `b467_tests`・`inbox_tests`・`handler` の `request_task::tests`）を走らせる。どちらも wasmtime などの `full` の重い依存
+  # を要らないので軽い（依存が空の target で、ビルド 1 分前後・試験は数秒。aofish の WSL2 で計測）。名前を確かめるのは、
+  # `cfg` が変わって対象の試験が黙って 0 件になっても緑にならないようにするため
+  feature-sets:
+    name: unit (feature sets outside full)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: tools/release/apt-install.sh cmake nasm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Unit tests (lib, http2 only; cache off)
+        run: |
+          set -o pipefail
+          cargo test --lib --no-default-features --features http2 2>&1 | tee "$RUNNER_TEMP/http2.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/http2.log"
+          grep -q 'cache::nocache_file_info_tests::.* ok' "$RUNNER_TEMP/http2.log"
+      - name: Unit tests (lib, handler + http3; cache off)
+        run: |
+          set -o pipefail
+          cargo test --lib --no-default-features --features handler,http3 2>&1 | tee "$RUNNER_TEMP/handler.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/handler.log"
+          grep -q 'cache::nocache_file_info_tests::.* ok' "$RUNNER_TEMP/handler.log"
+          grep -q 'runtime::offload::b467_tests::.* ok' "$RUNNER_TEMP/handler.log"
+          grep -q 'runtime::offload::inbox_tests::.* ok' "$RUNNER_TEMP/handler.log"
+          grep -q 'http3_server::request_task::tests::.* ok' "$RUNNER_TEMP/handler.log"
+
   e2e:
     name: e2e (features full)
     # E2E はローカルで ./tests/e2e_setup.sh test を運用しているため、この workflow では

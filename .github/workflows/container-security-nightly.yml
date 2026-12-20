@@ -311,9 +311,21 @@ jobs:
         run: tools/release/apt-install.sh cmake nasm protobuf-compiler
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # B-694: kTLS の場合が黙って飛ばされないよう、カーネルの tls モジュールを読み込み、ULP に挙がっていなければ失敗させる
+      - name: Load the kernel tls module (kTLS cases must run)
+        run: |
+          sudo modprobe tls
+          echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
+          if ! tr ' ' '\n' < /proc/sys/net/ipv4/tcp_available_ulp | grep -qx tls; then
+            echo "::error::the kernel tls ULP is not available (tcp_available_ulp lacks tls); kTLS cases would be skipped (B-694)"
+            exit 1
+          fi
       - name: Build the standalone E2E
         run: cargo test --test standalone_e2e --features "${{ matrix.features }}" --no-run
       - name: Run the standalone E2E
+        env:
+          # B-694: kTLS の場合（b520・B-626 の見直し）はカーネルの tls ULP が無ければ飛ばさずに失敗させる
+          VEIL_E2E_REQUIRE_KTLS: "1"
         run: |
           set -o pipefail
           cargo test --test standalone_e2e --features "${{ matrix.features }}" 2>&1 | tee "$RUNNER_TEMP/standalone.log"
@@ -331,6 +343,7 @@ jobs:
   # 試験のバイナリは普通の利用者でビルドし、root で新しい netns の中で走らせる（新しい netns は
   # net.ipv4.ip_unprivileged_port_start が既定の 1024 で、80・443・853 も空いている）。
   # VEIL_E2E_REQUIRE_ROOT=1: 前提（root・特権ポート）を満たさないときは飛ばさずに失敗させる
+  # VEIL_E2E_REQUIRE_KTLS=1: kTLS の場合もカーネルの tls ULP が無ければ飛ばさずに失敗させる（B-694）
   privileged-e2e:
     name: privileged e2e (${{ matrix.backend }})
     if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
@@ -350,6 +363,15 @@ jobs:
         run: tools/release/apt-install.sh cmake nasm protobuf-compiler jq
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # B-694: kTLS の場合が黙って飛ばされないよう、カーネルの tls モジュールを読み込み、ULP に挙がっていなければ失敗させる
+      - name: Load the kernel tls module (kTLS cases must run)
+        run: |
+          sudo modprobe tls
+          echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
+          if ! tr ' ' '\n' < /proc/sys/net/ipv4/tcp_available_ulp | grep -qx tls; then
+            echo "::error::the kernel tls ULP is not available (tcp_available_ulp lacks tls); kTLS cases would be skipped (B-694)"
+            exit 1
+          fi
       - name: Build the standalone E2E
         run: |
           set -o pipefail
@@ -361,7 +383,7 @@ jobs:
         run: |
           set -o pipefail
           bin="$(cat "$RUNNER_TEMP/standalone_e2e.path")"
-          sudo env VEIL_E2E_REQUIRE_ROOT=1 unshare --net sh -c \
+          sudo env VEIL_E2E_REQUIRE_ROOT=1 VEIL_E2E_REQUIRE_KTLS=1 unshare --net sh -c \
             "ip link set lo up && exec '$bin' privileged_ --test-threads=1 --nocapture" | tee "$RUNNER_TEMP/privileged.log"
           # 走った試験が 0 件なら失敗にする（名前の変更で空振りしたまま緑にしない）
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/privileged.log"

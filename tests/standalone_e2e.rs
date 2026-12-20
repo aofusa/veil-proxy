@@ -2140,9 +2140,8 @@ expected_san = ["spiffe://test/other"]
 #[cfg(all(target_os = "linux", feature = "ktls"))]
 #[test]
 fn b520_route_mtls_upstream_over_ktls() {
-    let ulp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
-    if !ulp.split_whitespace().any(|u| u == "tls") {
-        eprintln!("skipped: the kernel tls ULP is not available ({ulp:?})");
+    // 飛ばす判定は補助関数へ集めてある（B-694。`VEIL_E2E_REQUIRE_KTLS=1` なら飛ばさずに失敗させる）
+    if !ktls_case_runs() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

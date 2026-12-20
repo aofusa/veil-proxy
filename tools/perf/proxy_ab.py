@@ -16,6 +16,11 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 カーネルが数えさせないとき（`perf_event_paranoid`・ハードウェアカウンタの無い VM）は理由を 1 回出して `-` を書く。
 要求数は負荷ツール自身の数（wrk の `N requests in`、h2load の `succeeded`）で、rps × 指定の秒数の見積りではない（B-608）。
 
+列 `elapsed_s` は負荷ツールの実行の秒数（単調時計）、`stretched` は外す回の印（1）。指定の秒数の 1.5 倍を越えて走った回、または
+`errors`・`wrk_timeouts` が 0 でない回に付く。`--summary` はその回を中央値・比・勝ち数から外し、ケースごとに外した回数
+（`cut b/n` = base/new）を出す。`--summary r.tsv --excluded-only` は外した回だけを並べる。外した回の負荷ツールの出力は
+`<out>.raw/<周>-<側>-<ケース>.txt` に残る。外した回は自動ではやり直さない（混んだ時間帯を避けた回だけが残って偏るため。B-677）。
+
 同じバイナリの実行時の切り替えは `--base-env`・`--new-env` で片側だけに環境変数を渡して比べる（B-339）。IP 制限のあるルート
 （`--ip-restriction`）と、本文を HEADERS の後から送る HTTP/2 の POST（`--h2-post`）も測れる（F-337）。`--wasm` は転送のルートに
 Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` のルート（`/baseline11`）の行を足す（F-336）。
@@ -39,7 +44,9 @@ from api_ab import cpu_ticks, port_open, wait_port  # noqa: E402
 import istat  # noqa: E402
 
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
-           "sys_us_per_req", "insn_per_req", "cycles_per_req"]
+           "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched"]
+# 負荷が指定の秒数のこの倍を越えて延びた回は `stretched`（B-677。止まった接続が負荷ツールを待たせた回）
+STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
 BODY_54K = 54576
 POST_BODY = 102400
@@ -272,11 +279,49 @@ def load_cmd(args, name, tool, url, secs):
 
 
 def run_load(cmd, parse):
+    """負荷を回し、(解析した値, 負荷ツールの出力, 実行の秒数) を返す。秒数は単調時計で測る（壁時計は WSL2 で戻る。B-357）。"""
+    t0 = time.monotonic()
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    elapsed = time.monotonic() - t0
     try:
-        return parse(r.stdout)
+        return parse(r.stdout), r.stdout, elapsed
     except AttributeError:
         raise SystemExit(f"could not parse the load tool output:\n{r.stdout[-1500:]}")
+
+
+def mark_stretched(elapsed, duration, errors, timeouts):
+    """延びた回か（B-677）。指定の秒数の 1.5 倍を越えて走った回、またはエラー・タイムアウトの数が 0 でない回。"""
+    if elapsed is not None and elapsed > duration * STRETCH_FACTOR:
+        return True
+    return bool(errors) or bool(timeouts)
+
+
+def row_stretched(row):
+    """TSV の 1 行が外す回か。`stretched` の列があればそれに従い、無い古い TSV はエラー・タイムアウトの数だけで決める。"""
+    flag = row.get("stretched")
+    if flag in ("0", "1"):
+        return flag == "1"
+    return any((num(row.get(k)) or 0) > 0 for k in ("errors", "wrk_timeouts"))
+
+
+def split_rows(rows):
+    """(中央値などに使う行, 外す行)。"""
+    kept = [r for r in rows if not row_stretched(r)]
+    cut = [r for r in rows if row_stretched(r)]
+    return kept, cut
+
+
+def cut_counts(cut, name):
+    """ケース `name` で外した回数の (base, new)。"""
+    return tuple(sum(r["case"] == name and r["target"] == t for r in cut) for t in ("base", "new"))
+
+
+def paired_wins(base, new):
+    """同じラウンドの両側が残っている組だけで、new の rps が勝った数と組の数を返す。"""
+    nb = {r["round"]: float(r["rps"]) for r in base}
+    nn = {r["round"]: float(r["rps"]) for r in new}
+    rounds = [k for k in nb if k in nn]
+    return sum(nb[k] < nn[k] for k in rounds), len(rounds)
 
 
 def stop(proc):
@@ -322,7 +367,7 @@ def measure(args, binary, config, target, rnd, case, writer):
             note_no_counters(istat.last_reason)
         u0, s0 = cpu_ticks(srv.pid)
         i0 = counters.read() if counters else None
-        rps, p99, errs, timeouts, reqs = run_load(cmd, parse)
+        (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse)
         i1 = counters.read() if counters else None
         u1, s1 = cpu_ticks(srv.pid)
         if counters:
@@ -335,7 +380,14 @@ def measure(args, binary, config, target, rnd, case, writer):
     n = max(float(reqs) if reqs is not None else rps * args.duration, 1.0)
     insn, cycles = ("-", "-") if i0 is None else (f"{(i1[0] - i0[0]) / n:.0f}", f"{(i1[1] - i0[1]) / n:.0f}")
     row = [rnd, target, name, f"{rps:.0f}", f"{p99:.0f}", errs, timeouts, f"{(u1 - u0 + s1 - s0) * 1e6 / n:.2f}",
-           f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}", insn, cycles]
+           f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}", insn, cycles, f"{elapsed:.2f}"]
+    stretched = mark_stretched(elapsed, args.duration, errs, timeouts)
+    row.append(int(stretched))
+    if stretched:
+        # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
+        raw_dir = Path(f"{args.out}.raw")
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"{rnd}-{target}-{name}.txt").write_text(raw)
     writer.writerow(row)
     print("\t".join(str(x) for x in row), flush=True)
 
@@ -348,8 +400,10 @@ def num(value):
         return None
 
 
-def summarize_counts(rows, names):
-    """ケースごとの要求あたりの命令数・サイクル数の中央値・最小値と new/base の比。先頭に出す。"""
+def summarize_counts(rows, names, cut=()):
+    """ケースごとの要求あたりの命令数・サイクル数の中央値・最小値と new/base の比。先頭に出す。
+
+    `rows` は外した回（`cut`）を除いた行。`cut` の回数はケースごとに base・new 別で出す（B-677）。"""
     printed = False
     for name in names:
         col = {t: [r for r in rows if r["case"] == name and r["target"] == t] for t in ("base", "new")}
@@ -362,7 +416,7 @@ def summarize_counts(rows, names):
         if not printed:
             print("user-space instructions and cycles per request (median / best-of = min; ratio = new/base)")
             print(f"{'case':<20}{'insn base':>12}{'insn new':>12}{'med ratio':>10}{'min ratio':>10}"
-                  f"{'cyc base':>12}{'cyc new':>12}{'med ratio':>10}{'min ratio':>10}")
+                  f"{'cyc base':>12}{'cyc new':>12}{'med ratio':>10}{'min ratio':>10}{'cut b/n':>9}")
             printed = True
         cells = []
         for key in ("insn_per_req", "cycles_per_req"):
@@ -372,30 +426,53 @@ def summarize_counts(rows, names):
                 continue
             mb, mn = statistics.median(b), statistics.median(n)
             cells.append(f"{mb:>12.0f}{mn:>12.0f}{mn / mb:>10.4f}{min(n) / min(b):>10.4f}")
-        print(f"{name:<20}" + "".join(cells))
+        cb, cn = cut_counts(cut, name)
+        print(f"{name:<20}" + "".join(cells) + f"{f'{cb}/{cn}':>9}")
     if printed:
         print()
 
 
-def summarize(path):
+def print_excluded(cut):
+    """外した回だけを並べる（`--excluded-only`）。"""
+    print(f"{'round':>5} {'target':<6}{'case':<20}{'rps':>10}{'errors':>8}{'timeouts':>9}{'elapsed_s':>10}")
+    for r in cut:
+        print(f"{r['round']:>5} {r['target']:<6}{r['case']:<20}{r['rps']:>10}{r['errors']:>8}{r['wrk_timeouts']:>9}"
+              f"{(r.get('elapsed_s') or '-'):>10}")
+    print(f"{len(cut)} run(s) left out")
+
+
+def summarize(path, excluded_only=False):
     with open(path) as f:
-        rows = list(csv.DictReader(f, delimiter="\t"))
-    names = list(dict.fromkeys(r["case"] for r in rows))
-    summarize_counts(rows, names)
-    print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}")
+        all_rows = list(csv.DictReader(f, delimiter="\t"))
+    names = list(dict.fromkeys(r["case"] for r in all_rows))
+    rows, cut = split_rows(all_rows)
+    if excluded_only:
+        print_excluded(cut)
+        return
+    summarize_counts(rows, names, cut)
+    print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}"
+          f"{'cut b/n':>9}")
     for name in names:
         col = {}
         for t in ("base", "new"):
             col[t] = [r for r in rows if r["case"] == name and r["target"] == t]
+        cb, cn = cut_counts(cut, name)
+        # errs は外した回も含めた合計（エラーのある回を外しても、エラーがあったことは見えるように）
+        errs = sum(int(r["errors"]) for r in all_rows if r["case"] == name)
         if not col["base"] or not col["new"]:
+            all_here = [r for r in all_rows if r["case"] == name]
+            if all_here:
+                print(f"{name:<20}  all runs of one side were left out{errs:>40}{f'{cb}/{cn}':>9}")
             continue
         med = {t: statistics.median(float(r["rps"]) for r in col[t]) for t in col}
         cpu = {t: statistics.median(float(r["cpu_us_per_req"]) for r in col[t]) for t in col}
-        wins = sum(float(b["rps"]) < float(n["rps"]) for b, n in zip(col["base"], col["new"]))
-        errs = sum(int(r["errors"]) for t in col for r in col[t])
+        win, pairs = paired_wins(col["base"], col["new"])
         ratio = med["new"] / med["base"] if med["base"] else 0.0
-        print(f"{name:<20}{med['base']:>12.0f}{med['new']:>12.0f}{ratio:>10.3f}{wins:>4}/{len(col['new'])}"
-              f"{cpu['base']:>10.2f}{cpu['new']:>9.2f}{errs:>6}")
+        print(f"{name:<20}{med['base']:>12.0f}{med['new']:>12.0f}{ratio:>10.3f}{win:>4}/{pairs}"
+              f"{cpu['base']:>10.2f}{cpu['new']:>9.2f}{errs:>6}{f'{cb}/{cn}':>9}")
+    if cut:
+        print(f"\n{len(cut)} run(s) left out of the medians, ratios and wins (ran longer than {STRETCH_FACTOR}x the duration, "
+              f"or had errors/timeouts); list them with --summary FILE --excluded-only")
 
 
 def main():
@@ -407,7 +484,9 @@ def main():
     ap.add_argument("--base-env", action="append", default=[], metavar="KEY=VALUE",
                     help="extra environment variable for the --base server (repeatable)")
     ap.add_argument("--out", default="proxy_ab.tsv")
-    ap.add_argument("--summary", help="print the medians of a TSV and exit")
+    ap.add_argument("--summary", help="print the medians of a TSV and exit (runs marked stretched are left out; B-677)")
+    ap.add_argument("--excluded-only", action="store_true",
+                    help="with --summary: list only the runs that were left out (stretched or with errors/timeouts)")
     ap.add_argument("--cases", default=".", help="regular expression over the case names")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--duration", type=int, default=5)
@@ -438,7 +517,7 @@ def main():
     ap.add_argument("--wasm-no-reuse", action="store_true", help="run the --wasm module without instance_reuse")
     args = ap.parse_args()
     if args.summary:
-        summarize(args.summary)
+        summarize(args.summary, args.excluded_only)
         return
     if not args.base or not args.new:
         ap.error("--base and --new are required")

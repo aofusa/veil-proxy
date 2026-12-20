@@ -467,6 +467,13 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
   割り当てなので、ほかの機械では `lscpu -e` を見て兄弟のスレッドが両側にまたがらないように変える。
 - kTLS は既定で切る。`--ktls` で両方を有効にする（`tls` モジュールが要る）。
 - 表の `wins` は同じラウンドで new が勝った回数。`errs` が 0 でない行はスループットより先に見る。
+- 延びた回は集計から外す（B-677）。TSV の `elapsed_s` は負荷ツールの実行の秒数（`time.monotonic()`。壁時計は WSL2 で戻る。B-357）、
+  `stretched` は外す回の印（1）で、指定の秒数（`--duration`）の 1.5 倍を越えて走った回、または `errors`・`wrk_timeouts` が 0 でない回に付く。
+  `--summary` は印の回を中央値・`new/base`・`wins`（両側が残ったラウンドの組だけ）・命令数の表から外し、各表の `cut b/n` に外した回数を
+  base・new 別に出す（片側に偏っていれば、それ自体が結果）。`errs` は外した回も含む合計のまま。`python3 tools/perf/proxy_ab.py --summary r.tsv
+  --excluded-only` は外した回だけを並べる。外した回の負荷ツールの出力は `r.tsv.raw/<周>-<側>-<ケース>.txt`（`--out` の横）に残る。外した回は
+  やり直さない（混んだ時間帯を避けた回だけが残って偏る）。既存の列の並びは変えず、2 列を末尾に足しただけなので、列名で読む側はそのまま動く。
+  古い TSV（`stretched` の無いもの）は `errors`・`wrk_timeouts` だけで決めるので、エラーのある回が外れて表示が変わる。
 - 差が小さい行は、同じバイナリを `--base` と `--new` に渡した A/A で計測器のぶれを先に見る。
 - `insn_per_req`・`cycles_per_req`（F-357）は、負荷の間のサーバの**ユーザー空間**の命令数・サイクル数を要求数で割った値
   （`tools/perf/istat.py` が `perf_event_open` を直接呼ぶ。`perf` コマンドも Docker も要らない）。カーネルの中の仕事は数えないので、

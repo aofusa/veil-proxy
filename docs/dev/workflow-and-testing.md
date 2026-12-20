@@ -75,11 +75,19 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 
 - `http2` / `grpc` 系 feature が無いとコンパイルできない箇所がある。テストは十分な feature（`full`）で行う。
 - feature に依る単体テスト（その feature が無いと期待と合わない・組めない試験）には、その `#[cfg(feature = "…")]` を付ける。
-  無いビルドの動きは `#[cfg(not(feature = "…"))]` の試験で確かめる。CI は単体テストを `full`（と各 OS の feature セット）でしか
-  回さないので、feature の前提のある試験を足したり変えたりしたら、`cargo test --lib --no-default-features`・
+  無いビルドの動きは `#[cfg(not(feature = "…"))]` の試験で確かめる。CI の単体テストは `full`（と各 OS の feature セット）が
+  中心で、`full` 外は `feature-sets` のジョブが `http2`・`handler,http3` で回すだけ（B-625）なので、feature の前提のある試験を足したり変えたりしたら、`cargo test --lib --no-default-features`・
   `cargo test --lib --no-default-features --features http2`・`cargo test --lib --no-default-features --features http2,http3` も回す
   （B-607。依存をビルド済みの target なら 3 つで 1 分ほど。平文のリスナーは `http2` が要るので、平文のリスナーで設定を組む試験にも
   `http2` の `cfg` が要る。`cfg` で使われなくなる助け・定数にも同じ `cfg` を付ける〈`--no-default-features` の clippy が dead code で落ちる〉）。
+- `cfg(all(test, not(feature = "…")))` の試験、または `full` に入っていない feature（`handler`・`handler-pool` など）の下の試験は、
+  それを走らせる CI のジョブを**同じ変更で足す**（足さないと、コンパイルされても走らない。B-625）。名前で絞って回すジョブは、
+  走った試験が 0 件のまま緑にならないよう `grep -Eq 'test result: ok\. [1-9][0-9]* passed'` で確かめる。
+- kTLS の場合を回す自己完結型 E2E（`b520`・B-626 の見直しの kTLS の待ち受け）は、飛ばす判定を `tests/standalone/mod.rs` の
+  `ktls_case_runs()` 1 つに集める。Linux の `ktls` の feature があり、カーネルの `tcp_available_ulp` に `tls` が無いときは既定で
+  飛ばすが、`VEIL_E2E_REQUIRE_KTLS=1` のときは panic で失敗させる。CI は `sudo modprobe tls` で読み込んでからこの変数を立てて回し、
+  kTLS の場合が黙って飛ばされたまま緑にならないようにする（`VEIL_E2E_REQUIRE_ROOT` と同じ形。B-694）。新しい kTLS の場合は
+  ULP を自前で読まずにこの関数を通す。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
 - **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
   `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら
@@ -170,7 +178,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - ベースラインは `git worktree` で対象コミットを取り出してビルドする（`docker build` は作業ツリーをコピーする）。
 - errors 列が跳ねている行はスループットより先に見る（0 rps は「測れていない」可能性）。
 - HTTP/3 で 1 接続が止まって負荷ツールが指定の秒数を越えた回（h2load の `errored` が `-m` の倍数）は、比べる前に外し、外した回数を
-  側ごとに書く（`proxy_ab.py` はまだ混ぜる。B-677。止まる原因は再現できていない。B-609）。
+  側ごとに書く（`proxy_ab.py` は 1.5 倍を越えた回・エラーのある回に `stretched` を付けて `--summary` で外し、外した回数を `cut b/n` に出す。
+  外した回の出力は `<out>.raw/` に残る。B-677。止まる原因は再現できていない。B-609）。
 - 速さの判定はサイクルと rps で行う。命令数は下がっても速くなるとは限らない（F-297）。フューチャの大きさを出す一時的なパッチを入れた
   ビルドは計測に使わない（要求ごとに +3,900 サイクルになった）。
 - ビルドごとのコードの配置だけで JSON の行が 15% 動く（命令数は同じでフロントエンドの停止・分岐予測ミスが増える）。小さな変更の効果は、

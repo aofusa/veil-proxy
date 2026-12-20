@@ -18,6 +18,31 @@ pub fn veil_bin() -> PathBuf {
     bin
 }
 
+/// kTLS の場合を回すか（B-694）。自己完結型 E2E の kTLS の場合は、飛ばす判定をここへ集める。
+///
+/// Linux の `ktls` の feature のビルドで、カーネルが `/proc/sys/net/ipv4/tcp_available_ulp` に `tls` を挙げているときに
+/// true。ULP が無いときは、既定では理由を標準エラーへ出して false（その場合を飛ばす）。`VEIL_E2E_REQUIRE_KTLS=1` のときは
+/// 飛ばさずに panic する（CI で黙って飛ばされ、走ったかがログから分からなくなるのを防ぐ）。Linux 以外・`ktls` の無いビルドでは
+/// kTLS が走り得ないので、変数によらず panic せずに false を返す（呼ぶ試験が unix だけなので、Windows では作らない）。
+#[cfg(unix)]
+pub fn ktls_case_runs() -> bool {
+    if !cfg!(all(target_os = "linux", feature = "ktls")) {
+        return false;
+    }
+    let ulp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp").unwrap_or_default();
+    if ulp.split_whitespace().any(|u| u == "tls") {
+        return true;
+    }
+    if std::env::var("VEIL_E2E_REQUIRE_KTLS").as_deref() == Ok("1") {
+        panic!(
+            "VEIL_E2E_REQUIRE_KTLS=1 but the kernel tls ULP is not available \
+             (tcp_available_ulp = {ulp:?}); load it with `modprobe tls`"
+        );
+    }
+    eprintln!("skipped the kTLS case: the kernel tls ULP is not available ({ulp:?})");
+    false
+}
+
 /// NetBSD は PaX MPROTECT がシステム全体で有効で、veil の WASM（wasmtime）の起動が EACCES で失敗する（B-60）。
 /// E2E（`tests/e2e_setup.sh`）と同じくバイナリに `paxctl +m` を掛ける（自己完結型 E2E は掛けておらず、WASM を使う試験が
 /// 落ちていた。B-365）。最初の 1 回だけ働く。
