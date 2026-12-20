@@ -173,7 +173,12 @@ renaming or executing), under:
 - for each of `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/gai.conf`, `/etc/host.conf` and
   `/etc/services` that is a link to a file outside those directories, the directory that holds the file (for example
   `/run/systemd/resolve` when `/etc/resolv.conf` is the systemd-resolved link), so a file replaced by renaming stays
-  readable. veil follows the links once, when it applies the sandbox;
+  readable. A file directly under `/` is the exception: veil allows only that file, not `/`, so a file that replaces it
+  by renaming is not readable. veil follows the links once, when it applies the sandbox. When the target of a link
+  does not exist yet, veil follows the chain of links to the last target and allows the directory that would hold it
+  if that directory exists and is not `/`, so the file is readable once it is created there; otherwise veil logs a
+  warning at start-up naming the link and the missing target, and the name resolution of the control plane cannot
+  read that file;
 - the entries of `landlock_read_paths`.
 
 Missing paths are skipped. Narrowing `landlock_read_paths` therefore does not break these lookups. The OpenTelemetry

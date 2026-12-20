@@ -1601,11 +1601,14 @@ fn apply_landlock(config: &SecurityConfig) -> io::Result<()> {
     #[cfg(any(feature = "vds", feature = "acme"))]
     {
         debug_assert_eq!(attr.handled_access_fs, landlock_fs_rights(abi_version));
-        let paths = resolver_read_paths(
+        let (paths, warnings) = resolver_read_paths(
             &RESOLVER_BASE_DIRS,
             &RESOLVER_FILES,
             &config.landlock_read_paths,
         );
+        for w in warnings {
+            warn!("{}", w);
+        }
         match create_read_only_ruleset(attr.handled_access_fs, &paths) {
             Ok(fd) => LANDLOCK_RESOLVER_FD.store(fd, std::sync::atomic::Ordering::Release),
             Err(e) => {
@@ -1816,37 +1819,54 @@ const RESOLVER_FILES: [&str; 6] = [
 #[cfg(all(target_os = "linux", any(feature = "vds", feature = "acme")))]
 const RESOLVER_BASE_DIRS: [&str; 4] = ["/etc", "/usr", "/lib", "/lib64"];
 
-/// 制御プレーンの名前解決のスレッドの ruleset が読み取りを許すパス（F-345）。
+/// 制御プレーンの名前解決のスレッドの ruleset が読み取りを許すパス（F-345）と、起動の警告の文。
 ///
 /// `base` のディレクトリと、名前解決のファイル（`files`）のうち実体（シンボリックリンクを辿った先）が `base` の下に
 /// 無いものの、実体を置くディレクトリ（systemd-resolved の `/etc/resolv.conf` → `/run/systemd/resolve/stub-resolv.conf`
 /// なら `/run/systemd/resolve`）と、`read_paths`（設定の `landlock_read_paths`）。Landlock は辿った先の inode で判定する
 /// ので、リンクの名前だけを許しても読めない。ファイルでなくディレクトリに許すのは、名前の付け替えで置き換わった
 /// ファイルも読めるようにするため（ファイルの規則は元の inode に付く）。実体は作るときに 1 回だけ解決する。
-/// 無いファイルは飛ばす（無いパスの規則は、作るとき `create_read_only_ruleset` が飛ばす）。
+/// ルートの直下の実体は、ルート全体でなくそのファイルだけを許す（名前の付け替えで置き換わると読めない）。
+///
+/// 先の無いリンク（作るときに先がまだ無い）は、リンクの鎖を字面で辿り（[`dangling_link_target_dir`]）、最後の先を置く
+/// ディレクトリが在ってルートでなければ、そのディレクトリを許す（後で先ができれば読める）。何も許せなければ、ファイルと
+/// 最後の先を示す警告の文を返す（呼び出し側が起動のログに出す）。リンクでない無いファイルは黙って飛ばす（無くてよい
+/// ファイルがある。無いパスの規則は、作るとき `create_read_only_ruleset` が飛ばす）。
 #[cfg(all(target_os = "linux", any(feature = "vds", feature = "acme")))]
 fn resolver_read_paths(
     base: &[&str],
     files: &[&str],
     read_paths: &[String],
-) -> Vec<std::path::PathBuf> {
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
     use std::path::{Path, PathBuf};
     // 理由付き allow: サンドボックスを掛けるとき（起動）に 1 回だけ呼ぶ
     #[allow(clippy::disallowed_methods)]
     let real = |p: &str| std::fs::canonicalize(p).ok();
     let real_base: Vec<PathBuf> = base.iter().filter_map(|b| real(b)).collect();
     let mut out: Vec<PathBuf> = base.iter().map(PathBuf::from).collect();
+    let mut warnings = Vec::new();
     for f in files {
-        let Some(file) = real(f) else {
-            continue;
-        };
-        if real_base.iter().any(|b| file.starts_with(b)) {
-            continue;
-        }
-        // ルートの直下のファイルは、ルート全体でなくそのファイルだけを許す
-        let allow = match file.parent() {
-            Some(dir) if dir != Path::new("/") => dir.to_path_buf(),
-            _ => file,
+        let allow = match real(f) {
+            Some(file) if real_base.iter().any(|b| file.starts_with(b)) => continue,
+            // ルートの直下のファイルは、ルート全体でなくそのファイルだけを許す
+            Some(file) => match file.parent() {
+                Some(dir) if dir != Path::new("/") => dir.to_path_buf(),
+                _ => file,
+            },
+            None => match dangling_link_target_dir(Path::new(f)) {
+                DanglingLink::NotALink => continue,
+                DanglingLink::Dir(dir) if real_base.iter().any(|b| dir.starts_with(b)) => continue,
+                DanglingLink::Dir(dir) => dir,
+                DanglingLink::Unallowable(target) => {
+                    warnings.push(format!(
+                        "Landlock: {} links to {}, which does not exist, and veil cannot allow its directory (it is \
+                         missing or is /); the control-plane name resolution will not read it",
+                        f,
+                        target.display()
+                    ));
+                    continue;
+                }
+            },
         };
         if !out.contains(&allow) {
             out.push(allow);
@@ -1858,7 +1878,48 @@ fn resolver_read_paths(
             .filter(|p| !p.is_empty())
             .map(PathBuf::from),
     );
-    out
+    (out, warnings)
+}
+
+/// [`dangling_link_target_dir`] の答え
+#[cfg(all(target_os = "linux", any(feature = "vds", feature = "acme")))]
+#[derive(Debug, PartialEq)]
+enum DanglingLink {
+    /// リンクでない（無いファイル）
+    NotALink,
+    /// 最後の先を置くディレクトリ（実体のパス。在って `/` でない）
+    Dir(std::path::PathBuf),
+    /// 許せない（最後の先を置くディレクトリが無い・`/`、またはリンクの鎖が長すぎる）。値は辿れた最後の先
+    Unallowable(std::path::PathBuf),
+}
+
+/// 先の無いリンク `link` の鎖を字面で辿り（相対の先はそのリンクのあるディレクトリから。`MAX_HOPS` 回まで）、最後の先を
+/// 置くディレクトリを返す（実体のパス。カーネルと同じく、ディレクトリの途中のリンクと `..` は `canonicalize` が解決する）
+#[cfg(all(target_os = "linux", any(feature = "vds", feature = "acme")))]
+// 理由付き allow: サンドボックスを掛けるとき（起動）に 1 回だけ呼ぶ
+#[allow(clippy::disallowed_methods)]
+fn dangling_link_target_dir(link: &std::path::Path) -> DanglingLink {
+    /// Linux がパスの解決で辿るリンクの数の上限（`MAXSYMLINKS`）と同じ
+    const MAX_HOPS: usize = 40;
+    let mut target = link.to_path_buf();
+    let mut hops = 0;
+    while let Ok(next) = std::fs::read_link(&target) {
+        if hops == MAX_HOPS {
+            return DanglingLink::Unallowable(target);
+        }
+        hops += 1;
+        target = match target.parent() {
+            Some(dir) if next.is_relative() => dir.join(next),
+            _ => next,
+        };
+    }
+    if hops == 0 {
+        return DanglingLink::NotALink;
+    }
+    match target.parent().and_then(|d| std::fs::canonicalize(d).ok()) {
+        Some(dir) if dir != std::path::Path::new("/") => DanglingLink::Dir(dir),
+        _ => DanglingLink::Unallowable(target),
+    }
 }
 
 /// `paths` の読み取り（ファイルを読む・ディレクトリを読む）だけを許す ruleset を作る（F-345）。`handled` は扱う
@@ -7004,35 +7065,93 @@ mod landlock_resolver_tests {
             root.join("etc/resolv.conf"),
         )
         .unwrap();
+        // 先の無いリンク: 先（run/gone）を置くディレクトリ（run）は在る
         std::os::unix::fs::symlink(root.join("run/gone"), root.join("etc/dangling")).unwrap();
+        // 先が base の下で無い: base が許すので何も足さない
+        std::os::unix::fs::symlink("later.conf", root.join("etc/dangling-in-base")).unwrap();
         let base = s(&root.join("etc"));
         let files = [
             s(&root.join("etc/resolv.conf")),
             s(&root.join("etc/hosts")),
             s(&root.join("etc/missing")),
             s(&root.join("etc/dangling")),
+            s(&root.join("etc/dangling-in-base")),
         ];
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        let paths = resolver_read_paths(
+        let (paths, warnings) = resolver_read_paths(
             &[base.as_str()],
             &files,
             &["/srv/www".into(), String::new()],
         );
-        // リンクの先のディレクトリが入る。base の下の通常のファイル・無いファイル・先の無いリンクは何も足さない。
-        // landlock_read_paths の項目は最後に（空の項目は飛ばす）
+        // リンクの先のディレクトリと、先の無いリンクの先を置くディレクトリが入る。base の下の通常のファイル・無いファイル・
+        // 先が base の下のリンクは何も足さない。landlock_read_paths の項目は最後に（空の項目は飛ばす）
         assert_eq!(
             paths,
             [
                 root.join("etc"),
                 root.join("run/resolve"),
+                root.join("run"),
                 PathBuf::from("/srv/www")
             ]
         );
+        assert!(warnings.is_empty(), "{warnings:?}");
         // base の外の通常のファイルは、そのディレクトリが入る
         let other = s(&root.join("run/resolve/stub-resolv.conf"));
         assert_eq!(
             resolver_read_paths(&[], &[other.as_str()], &[]),
-            [root.join("run/resolve")]
+            (vec![root.join("run/resolve")], vec![])
+        );
+    }
+
+    /// 先の無いリンクの鎖（相対の先はリンクのあるディレクトリから）は、最後の先を置くディレクトリを許す。そのディレクトリが
+    /// 無い・ルート（`/`）・鎖が長すぎる（輪）なら何も許さず、ファイルと最後の先を示す警告を 1 つ返す
+    // 理由: 試験
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn resolver_paths_follow_dangling_link_chains() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        for d in ["etc", "run/later"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        // etc/a → b（相対）→ ../link-to-run/later/c.conf（相対。`..` とディレクトリのリンク link-to-run → run を通る）
+        std::os::unix::fs::symlink("b", root.join("etc/a")).unwrap();
+        std::os::unix::fs::symlink("../link-to-run/later/c.conf", root.join("etc/b")).unwrap();
+        std::os::unix::fs::symlink("run", root.join("link-to-run")).unwrap();
+        let chain = s(&root.join("etc/a"));
+        assert_eq!(
+            resolver_read_paths(&[], &[chain.as_str()], &[]),
+            (vec![root.join("run/later")], vec![])
+        );
+        // 最後の先を置くディレクトリが無い・ルートの直下・輪
+        std::os::unix::fs::symlink(root.join("nowhere/x.conf"), root.join("etc/no-dir")).unwrap();
+        let top = format!("/veil-no-such-file-{}", std::process::id());
+        std::os::unix::fs::symlink(&top, root.join("etc/top")).unwrap();
+        std::os::unix::fs::symlink("loop2", root.join("etc/loop1")).unwrap();
+        std::os::unix::fs::symlink("loop1", root.join("etc/loop2")).unwrap();
+        for (name, target) in [
+            ("no-dir", s(&root.join("nowhere/x.conf"))),
+            ("top", top.clone()),
+        ] {
+            let f = s(&root.join("etc").join(name));
+            let (paths, warnings) = resolver_read_paths(&[], &[f.as_str()], &[]);
+            assert!(paths.is_empty(), "{name}: {paths:?}");
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(
+                warnings[0].contains(&f) && warnings[0].contains(&target),
+                "{name}: {warnings:?}"
+            );
+        }
+        let f = s(&root.join("etc/loop1"));
+        let (paths, warnings) = resolver_read_paths(&[], &[f.as_str()], &[]);
+        assert!(paths.is_empty(), "{paths:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&f), "{warnings:?}");
+        // 無い（リンクでない）ファイルは黙って飛ばす
+        let missing = s(&root.join("etc/missing"));
+        assert_eq!(
+            resolver_read_paths(&[], &[missing.as_str()], &[]),
+            (vec![], vec![])
         );
     }
 
@@ -7105,7 +7224,7 @@ mod landlock_resolver_tests {
 
         // 1. リンクの先のディレクトリへの規則: 掛けた後に名前の付け替えで置き換わったファイルも読める
         let link = format!("{base}/etc/resolv.conf");
-        let paths = resolver_read_paths(&[], &[link.as_str()], &[]);
+        let (paths, _) = resolver_read_paths(&[], &[link.as_str()], &[]);
         check(
             paths == [std::fs::canonicalize(format!("{base}/run/resolve")).unwrap()],
             &format!("the paths for the link: {paths:?}"),
@@ -7149,7 +7268,57 @@ mod landlock_resolver_tests {
         }
         unsafe { libc::close(fd) };
 
-        // 2. サンドボックスの前に作ったスレッドが、全体の ruleset でなく専用の ruleset を自分に掛ける
+        // 2. 先の無いリンクの鎖（etc/late.conf → late-hop → ../run/later/late.conf）: 最後の先を置くディレクトリへの規則。
+        // 掛けた後に先ができれば、リンクから読める
+        let late = format!("{base}/etc/late.conf");
+        let (paths, warnings) = resolver_read_paths(&[], &[late.as_str()], &[]);
+        check(
+            paths == [std::fs::canonicalize(format!("{base}/run/later")).unwrap()]
+                && warnings.is_empty(),
+            &format!("the paths for the dangling link: {paths:?} {warnings:?}"),
+        );
+        let fd = match create_read_only_ruleset(landlock_fs_rights(abi), &paths) {
+            Ok(fd) => fd,
+            Err(e) => return super::landlock_child::unavailable(&e),
+        };
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let t = {
+            let base = base.clone();
+            std::thread::spawn(move || {
+                unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+                let ok = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) } == 0;
+                ready_tx.send(ok).unwrap();
+                if !ok || go_rx.recv().is_err() {
+                    return Vec::new();
+                }
+                vec![
+                    (
+                        "reads the target that appeared after the ruleset, through the links",
+                        std::fs::read(format!("{base}/etc/late.conf"))
+                            .ok()
+                            .as_deref()
+                            == Some(&b"late"[..]),
+                    ),
+                    (
+                        "does not read outside",
+                        denied(std::fs::read(format!("{base}/outside/f"))),
+                    ),
+                ]
+            })
+        };
+        check(
+            ready_rx.recv_timeout(wait) == Ok(true),
+            "the thread restricts itself (dangling link)",
+        );
+        std::fs::write(format!("{base}/run/later/late.conf"), b"late").unwrap();
+        go_tx.send(()).unwrap();
+        for (what, ok) in t.join().unwrap() {
+            check(ok, &format!("dangling link ruleset: {what}"));
+        }
+        unsafe { libc::close(fd) };
+
+        // 3. サンドボックスの前に作ったスレッドが、全体の ruleset でなく専用の ruleset を自分に掛ける
         let hosts = Path::new("/etc/hosts").exists();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let (before_tx, before_rx) = mpsc::channel::<()>();
@@ -7236,7 +7405,7 @@ mod landlock_resolver_tests {
             std::process::exit(child());
         }
         let base = std::env::temp_dir().join(format!("veil-f345-dns-{}", std::process::id()));
-        for d in ["etc", "run/resolve", "outside", "listed"] {
+        for d in ["etc", "run/resolve", "run/later", "outside", "listed"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         // 理由: 試験
@@ -7252,6 +7421,9 @@ mod landlock_resolver_tests {
             base.join("etc/resolv.conf"),
         )
         .unwrap();
+        // 先の無いリンクの鎖（先は子が ruleset を作った後に作る）
+        std::os::unix::fs::symlink("late-hop", base.join("etc/late.conf")).unwrap();
+        std::os::unix::fs::symlink("../run/later/late.conf", base.join("etc/late-hop")).unwrap();
         let _cleanup = super::landlock_child::RemoveOnDrop(base.clone());
         super::landlock_child::run(
             "security::landlock_resolver_tests::resolver_threads_read_only_the_name_resolution_files",
