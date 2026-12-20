@@ -370,6 +370,13 @@ dist の io_uring、交互 A/B 7 回（要求あたりのユーザー空間の�
 - `docs/dev/runtime-and-platforms.md` の譲り方の項は、両方の作業の内容を 1 つにまとめた（できるなら実行器を通る読み取りで書く・
   復号した中身が要るループはユーザー空間の TLS の接続でだけ `yield_now` で譲る・期限 0 の `sleep` は譲るために使わない）。
 
+## 試験の判定の直し（2026-12-20。B-713）
+
+`b610_a_yield_runs_the_completion_work_the_kernel_flagged` の「1 件の完了のために入るのは 1 回まで」は、カーネルの順（旗を
+立ててから後処理を積む）に合わず、GitHub で 1 回落ちた。判定を「旗も SQE も無い譲りは入らない」「入る回数は旗が立って
+いるのを見た譲りの数まで」に変えた（[B-713](B-713-b610-test-counts-an-enter-in-the-taskrun-flag-window.md)）。上の「試験」の
+項の「1 回だけ入る」は、この直しの前の記述。
+
 ## 関連
 
 - [B-601](B-601-h1-lingering-drain-never-yields-on-userspace-tls.md)・B-332（reactor の `EVENT_INTERVAL`・`COOP_BUDGET`）・

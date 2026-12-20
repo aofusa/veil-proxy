@@ -477,8 +477,13 @@ mod tests {
     }
 
     /// B-610: `COOP_TASKRUN` のリングでは、別のスレッドの書き込みで終わった待ちは、このスレッドがカーネルへ入るまで CQ に
-    /// 書かれない（`IORING_SQ_TASKRUN` が立つだけ）。何も積まれていない `yield_now` はその旗を見たときだけ 1 回入り
-    /// （`run_task_work`）、待っていたタスクを走らせる。旗を見ない形では、譲り続ける間この完了は届かない。
+    /// 書かれない（`IORING_SQ_TASKRUN` が立つだけ）。何も積まれていない `yield_now` はその旗を見たときだけ入り
+    /// （`run_task_work`）、待っていたタスクを走らせる。旗を見ない形では、譲り続ける間この完了は届かない。旗も積まれた
+    /// SQE も無い譲りは、入らない。
+    ///
+    /// 1 件の完了に入る回数は 1 回とは限らない（B-713）: カーネルは旗を立ててから後処理を積む（`io_req_normal_work_add` の
+    /// `atomic_or(IORING_SQ_TASKRUN)` の後に `task_work_add`）ので、その間に入った `enter` は走らせる後処理が無いまま戻り、
+    /// 旗は立ったままで、次の譲りがもう一度入る。回数は「旗が立っているのを見た譲りの数」で上から押さえる。
     ///
     /// カーネルは、割り込みから戻るときにも後処理を走らせる（旗を見る前に CQ へ書かれ、譲りは入らずに受け取る）。そうなった
     /// 回は数え方を確かめられないので、3 回までやり直し、3 回ともそうなら見えるように書いて終える。旗の無いリング（古い
@@ -493,6 +498,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::time::Instant;
+        /// 入らないことを確かめる譲りの回数
+        const QUIET_YIELDS: u32 = 64;
         if super::ring::IoUring::new(8, 0).is_err() {
             eprintln!(
                 "io_uring unavailable; skipping b610_a_yield_runs_the_completion_work_the_kernel_flagged"
@@ -516,6 +523,15 @@ mod tests {
                 super::yield_now().await;
                 super::yield_now().await;
                 let before = super::ring::enter_calls();
+                // 待ちがまだ終わっていない間（積まれた SQE も、処理を待つ完了も無い）の譲りは、カーネルへ入らない
+                for _ in 0..QUIET_YIELDS {
+                    super::yield_now().await;
+                }
+                assert_eq!(
+                    super::ring::enter_calls(),
+                    before,
+                    "a yield with nothing queued and no flagged completion entered the kernel"
+                );
                 // 書いたことは原子的な旗で渡す（この試験のスレッドは譲る間システムコールを打たない。打つとその戻りで
                 // カーネルが後処理を走らせ、旗が消える）
                 let written = Arc::new(AtomicBool::new(false));
@@ -525,11 +541,12 @@ mod tests {
                     wr.store(true, Ordering::Release);
                     tx
                 });
-                let mut saw_flag = false;
+                // 旗が立っているのを見てから譲った回数
+                let mut flagged = 0u64;
                 let mut spins = 0u32;
                 let started = Instant::now();
                 while !written.load(Ordering::Acquire) {
-                    saw_flag |= super::executor::with_ring(|r| r.taskrun_pending());
+                    flagged += u64::from(super::executor::with_ring(|r| r.taskrun_pending()));
                     super::yield_now().await;
                     // 時刻は 4096 回に 1 回だけ読む（vDSO の無い時計ではシステムコールになる）
                     spins += 1;
@@ -547,7 +564,7 @@ mod tests {
                 let bound = if flagged_ring { 4 } else { u32::MAX };
                 let waited = Instant::now();
                 while !woke.get() && yields < bound {
-                    saw_flag |= super::executor::with_ring(|r| r.taskrun_pending());
+                    flagged += u64::from(super::executor::with_ring(|r| r.taskrun_pending()));
                     super::yield_now().await;
                     yields += 1;
                     if !flagged_ring && yields >= 4096 && waited.elapsed() > Duration::from_secs(5)
@@ -560,6 +577,15 @@ mod tests {
                     "the waiting task did not run within {yields} yields after the write (flagged ring: {flagged_ring})"
                 );
                 let spent = super::ring::enter_calls() - before;
+                // 受け取った後の譲りも、入らない
+                for _ in 0..QUIET_YIELDS {
+                    super::yield_now().await;
+                }
+                assert_eq!(
+                    super::ring::enter_calls() - before,
+                    spent,
+                    "a yield after the completion was delivered entered the kernel"
+                );
                 drop((writer.join(), rx));
                 if !flagged_ring {
                     assert_eq!(
@@ -571,15 +597,17 @@ mod tests {
                     );
                     return;
                 }
+                // 入るのは旗の立っている譲りだけ。+2 は、この試験が旗を読んでから譲りの中の読みまでの間に旗が立つ分と、
+                // 実行器の `SUBMIT_INTERVAL` 回ごとの刈り取りが入る分（旗が立ったままの間が長いときは、2 倍の側が覆う）
                 assert!(
-                    spent <= 1,
-                    "{spent} io_uring_enter calls for one flagged completion (a yield with nothing queued enters once at most)"
+                    spent <= 2 * flagged + 2,
+                    "{spent} io_uring_enter calls although the flag was seen before only {flagged} yields (a yield enters only for a flagged completion)"
                 );
-                if saw_flag && spent == 1 {
+                if flagged >= 1 && spent >= 1 {
                     return;
                 }
                 eprintln!(
-                    "B610 TASKRUN: attempt {attempt}: the kernel ran the completion work before a yield entered for the flag (saw flag: {saw_flag}); retrying"
+                    "B610 TASKRUN: attempt {attempt}: the kernel ran the completion work before a yield entered for the flag (flag seen before {flagged} yields, {spent} enters); retrying"
                 );
             }
             eprintln!(
