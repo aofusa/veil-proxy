@@ -349,19 +349,14 @@ fn h1_fixed_bytes(
         v.extend_from_slice(
             format!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)).as_bytes(),
         );
-        // B-271: 他の応答と同じく Server（有効なときだけ）と HTTP/3 の広告を付ける。どちらも設定のロード時に
-        // ルートより先に決まり、リロードでは固定応答ごと作り直す
+        // B-271: 他の応答と同じく Server（有効なときだけ）と HTTP/3 の広告を付ける。リロードでは固定応答ごと作り直す。
+        // B-682: 値は、設定の読み込みの途中なら読み込んだ値（プロセス全体へは読み込みが通った後で反映する）
         let has = |n: &[u8]| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
-        if !drop_server && !has(b"server") {
-            crate::pool::append_server_header_line(&mut v);
-        }
-        if !drop_alt_svc && !has(b"alt-svc") {
-            if let Some(g) = crate::pool::get_alt_svc_guard() {
-                v.extend_from_slice(b"Alt-Svc: ");
-                v.extend_from_slice(g.value());
-                v.extend_from_slice(b"\r\n");
-            }
-        }
+        crate::pool::append_fixed_response_own_lines(
+            &mut v,
+            !drop_server && !has(b"server"),
+            !drop_alt_svc && !has(b"alt-svc"),
+        );
         for (k, val) in headers {
             v.extend_from_slice(k);
             v.extend_from_slice(b": ");
@@ -1404,5 +1399,46 @@ split = [{ url = "http://127.0.0.1:1", weight = 1 }, { url = "http://127.0.0.1:2
         assert!(v.security().cors_actual.is_some());
         assert!(base.security().cors_actual.is_none());
         assert_eq!(v.security().rate_limit_zone, Arc::as_ptr(&sec) as usize);
+    }
+
+    /// B-682: 設定の読み込みの途中に作る固定応答は、まだ反映していない読み込みの `Server`・`Alt-Svc` を使う（読み込みが
+    /// 通った後でプロセス全体へ反映する）。ルートの `remove_response_headers` と応答の設定のヘッダは今までどおり優先する。
+    /// 読み込みの外（守りを落とした後）は反映済みの値を使う。値はほかの試験が使わないもの
+    #[test]
+    fn fixed_response_built_during_a_load_uses_the_values_of_that_load() {
+        let text = |r: &FixedResponse| String::from_utf8_lossy(&r.h1_keepalive).into_owned();
+        let ok = || FixedResponse::new(200, vec![], Bytes::from_static(b"ok"));
+        {
+            let _loading = crate::pool::LoadingOwnHeadersGuard::new(
+                true,
+                "b682-loading",
+                true,
+                "h3=\":1682\"; ma=1",
+            );
+            let t = text(&ok());
+            assert!(t.contains("Server: b682-loading\r\n"), "{t}");
+            assert!(t.contains("Alt-Svc: h3=\":1682\"; ma=1\r\n"), "{t}");
+            // ルートが消す・自分で書くヘッダは付けない
+            let sec = SecurityConfig {
+                remove_response_headers: vec!["Server".into(), "Alt-Svc".into()],
+                ..Default::default()
+            };
+            let t = text(&ok().with_security(Arc::new(sec)));
+            assert!(!t.contains("b682-loading") && !t.contains("1682"), "{t}");
+            let own = FixedResponse::new(
+                200,
+                vec![(Bytes::from_static(b"server"), Bytes::from_static(b"mine"))],
+                Bytes::new(),
+            );
+            assert!(!text(&own).contains("b682-loading"), "{}", text(&own));
+            // 読み込みで無効にした値は付けない
+            let _loading =
+                crate::pool::LoadingOwnHeadersGuard::new(false, "b682-off", false, "h3=\":1683\"");
+            let t = text(&ok());
+            assert!(!t.contains("b682-off") && !t.contains("1683"), "{t}");
+        }
+        // 読み込みの外: 読み込みの値は残らない
+        let t = text(&ok());
+        assert!(!t.contains("b682-loading") && !t.contains("1682"), "{t}");
     }
 }

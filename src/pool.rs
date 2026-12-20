@@ -1772,6 +1772,91 @@ pub(crate) fn via_header_value(proto: ViaProto) -> Option<Bytes> {
     Some(VIA_VALUES.load()[proto as usize].clone())
 }
 
+// ====================
+// 読み込みの途中の自分の見出し（B-682）
+// ====================
+//
+// 設定の読み込みは `Server`・`Via`・`Alt-Svc` を、失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）を通った後で
+// プロセス全体へ反映する（断られたリロードの値を残さない）。ルートの解決は、固定応答（`type = "Respond"`・フォルト・
+// CORS・JWT の応答）の HTTP/1.1 の応答全体を作るときに `Server`・`Alt-Svc` を読む（B-271）ので、その間だけ読み込みの
+// スレッドに、まだ反映していない値を見せる（`trust_store::PendingGuard` と同じ形。F-259）。見るのは読み込みの間の固定応答の
+// 組み立てだけで、要求の経路は反映済みの値を読む（要求ごとの費用は変わらない）。`Via` は読み込みが読まない。
+
+/// 読み込みのスレッドに見せる、まだ反映していない値（`None` は付けない）
+struct LoadingOwnHeaders {
+    server: Option<Bytes>,
+    alt_svc: Option<Bytes>,
+}
+
+thread_local! {
+    static LOADING_OWN_HEADERS: RefCell<Option<LoadingOwnHeaders>> = const { RefCell::new(None) };
+}
+
+/// 設定の読み込みの間（このスレッドだけ）、固定応答の組み立てに読み込んだ `Server`・`Alt-Svc` を見せる（B-682）。
+/// 落とすと見せるのをやめる（読み込みの誤り・panic でも）
+pub(crate) struct LoadingOwnHeadersGuard(());
+
+impl LoadingOwnHeadersGuard {
+    /// 値の決め方は [`init_server_header`]・[`init_alt_svc`] と同じ（有効で値が空の `Server` は前の値を使い続ける）
+    pub(crate) fn new(
+        server_enabled: bool,
+        server_value: &str,
+        alt_svc_enabled: bool,
+        alt_svc_value: &str,
+    ) -> Self {
+        let server = if !server_enabled {
+            None
+        } else if server_value.is_empty() {
+            Some(SERVER_HEADER_VALUE.load_full())
+                .filter(|v| !v.is_empty())
+                .map(|v| (*v).clone())
+        } else {
+            Some(Bytes::copy_from_slice(server_value.as_bytes()))
+        };
+        let alt_svc = (alt_svc_enabled && !alt_svc_value.is_empty())
+            .then(|| Bytes::copy_from_slice(alt_svc_value.as_bytes()));
+        LOADING_OWN_HEADERS.with(|c| *c.borrow_mut() = Some(LoadingOwnHeaders { server, alt_svc }));
+        LoadingOwnHeadersGuard(())
+    }
+}
+
+impl Drop for LoadingOwnHeadersGuard {
+    fn drop(&mut self) {
+        LOADING_OWN_HEADERS.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// 固定応答（設定の読み込みで作る HTTP/1.1 の応答全体）へ自分の `Server` 行（`server` のとき）と `Alt-Svc` 行
+/// （`alt_svc` のとき）を足す（B-271）。読み込みの途中なら読み込んだ値、そうでなければ反映済みの値（B-682）
+pub(crate) fn append_fixed_response_own_lines(buf: &mut Vec<u8>, server: bool, alt_svc: bool) {
+    let line = |buf: &mut Vec<u8>, name: &[u8], value: &Option<Bytes>| {
+        if let Some(v) = value {
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(v);
+            buf.extend_from_slice(b"\r\n");
+        }
+    };
+    let shown = LOADING_OWN_HEADERS.with(|c| {
+        let c = c.borrow();
+        let l = c.as_ref()?;
+        if server {
+            line(buf, b"Server: ", &l.server);
+        }
+        if alt_svc {
+            line(buf, b"Alt-Svc: ", &l.alt_svc);
+        }
+        Some(())
+    });
+    if shown.is_none() {
+        if server {
+            append_server_header_line(buf);
+        }
+        if alt_svc {
+            append_alt_svc_header_line(buf);
+        }
+    }
+}
+
 /// HTTP/3 リッスンアドレスから標準的な Alt-Svc 値を構築する（コールドパス）。
 ///
 /// `listen` 例: `"127.0.0.1:8443"` / `"[::]:443"` / `"0.0.0.0:443"`

@@ -662,29 +662,18 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     #[cfg(feature = "http3")]
     let http3_config = config.http3.clone();
 
-    // Serverヘッダー設定を更新（リロード対応）
-    init_server_header(
-        config.server.server_header_enabled,
-        &config.server.server_header_value,
-    );
-    // Via（B-484。上流への要求に付ける値を作っておき、要求ごとに設定を読まない）
-    crate::pool::init_via_header(
-        config.performance.via_header_enabled,
-        config
-            .performance
-            .via_header_hostname
-            .as_deref()
-            .unwrap_or("veil"),
-    );
-
-    // Alt-Svc（HTTP/3 広告、F-94）— リロードでも同期。広告するポートは起動時に開いた HTTP/3 のリスナーのもの
-    // （リスナーはリロードで開き直さない。F-260）
-    apply_alt_svc_from_config(
+    // 応答に付ける自分の見出し（Server・Via・Alt-Svc。Alt-Svc は HTTP/3 の広告、F-94）。B-682: ここでは値を作るだけで、
+    // プロセス全体への反映は失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）の後（下の `own_headers.commit()`）。
+    // 以前はここで反映していて、断られたリロードの値が残った。その間のルートの解決（固定応答に Server・Alt-Svc を含める）
+    // には、このスレッドだけに読み込んだ値を見せる（`_pending_ca` と同じ形）。広告するポートは起動時に開いた HTTP/3 の
+    // リスナーのもの（リスナーはリロードで開き直さない。F-260）
+    let own_headers = OwnHeaderSettings::from_config(
         &config,
         STARTUP_LISTENER_SPECS
             .get()
             .map_or(listeners.as_slice(), Vec::as_slice),
     );
+    let _pending_headers = own_headers.show_to_this_load();
 
     // F-272: ルートの Backend の組み立てはディスク監視の既定値を読む。B-185: 既定値は引数で渡し、プロセス全体の
     // キャッシュ設定はルートの解決（失敗し得る）の後で書き換える（拒否されたリロードの値を残さない）
@@ -703,6 +692,9 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     // 読み直す）。失敗したらリロードを断る（前の設定のまま）。プロセス全体の値を書き換える処理より前に置く
     #[cfg(feature = "wasm")]
     let wasm_filter_engine = reload_wasm_engine(config.wasm.as_ref())?;
+
+    // B-682: 失敗し得る段を通った。応答に付ける自分の見出しをプロセス全体へ反映する
+    own_headers.commit();
 
     // グローバルの open_file_cache・静的コンテンツキャッシュの設定を適用する（F-146・F-272）。B-185: この後に
     // 失敗する処理は無い（リロードで拒否された設定の値がプロセス全体に効かないよう、ルートの解決より後に置く）
@@ -1134,23 +1126,11 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
         h
     };
 
-    // Serverヘッダー設定を初期化
-    init_server_header(
-        config.server.server_header_enabled,
-        &config.server.server_header_value,
-    );
-    // Via（B-484）
-    crate::pool::init_via_header(
-        config.performance.via_header_enabled,
-        config
-            .performance
-            .via_header_hostname
-            .as_deref()
-            .unwrap_or("veil"),
-    );
-
-    // Alt-Svc（HTTP/3 広告、F-94）
-    apply_alt_svc_from_config(&config, &listeners);
+    // 応答に付ける自分の見出し（Server・Via・Alt-Svc。Alt-Svc は HTTP/3 の広告、F-94）。B-682: リロードと同じく、値を
+    // 作るだけで、プロセス全体への反映はルートの解決の後（下の `own_headers.commit()`）。その間のルートの解決（固定応答）
+    // には、このスレッドだけに読み込んだ値を見せる
+    let own_headers = OwnHeaderSettings::from_config(&config, &listeners);
+    let _pending_headers = own_headers.show_to_this_load();
 
     // バッファプール設定を初期化
     init_buffer_pool_config(config.buffer_pool.clone());
@@ -1188,6 +1168,9 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
 
     // OptimizedRouter を構築（Phase 1-4 最適化）
     let optimized_router = build_optimized_router(&routes);
+
+    // B-682: 応答に付ける自分の見出しをプロセス全体へ反映する（リロードと同じく、ルートの解決の後）
+    own_headers.commit();
 
     // グローバルの open_file_cache・静的コンテンツキャッシュの設定を適用する（F-146・F-272）。B-185: この後に
     // 失敗する処理は無い（リロードで拒否された設定の値がプロセス全体に効かないよう、ルートの解決より後に置く）
@@ -2627,6 +2610,43 @@ mod b185_reload_tests {
         assert_ne!(cache::open_file_cache_global_max_entries(), 4185);
         let sfc = cache::effective_static_content_cache_config(None);
         assert_ne!(sfc.max_entries, 4185);
+    }
+}
+
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
+// 理由付き allow: 一時ディレクトリへ試験用の設定を書く（データプレーン外のテスト）。
+#[allow(clippy::disallowed_methods)]
+mod b682_reload_tests {
+    use super::*;
+
+    /// B-682: ルートの解決で拒否されたリロードは、応答に付ける自分の `Server`・`Via` を変えない（値はほかの試験が
+    /// 使わないもの。`Alt-Svc` は HTTP/3 のリスナーが要るので E2E〈`b682_…`〉が確かめる）
+    #[test]
+    fn rejected_reload_leaves_server_and_via_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir(&root).unwrap();
+        let cfg = dir.path().join("config.toml");
+        // CORS の `"*"` と credentials の組は `route_traffic::resolve`（ルートの解決）で拒否される（B-185 の試験と同じ）
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+                 server_header_enabled = true\nserver_header_value = \"b682-rejected\"\n\
+                 [performance]\nvia_header_enabled = true\nvia_header_hostname = \"b682-rejected\"\n\
+                 [[route]]\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"File\"\npath = {root:?}\n\
+                 [route.traffic.cors]\nallow_origins = [\"*\"]\nallow_credentials = true\n"
+            ),
+        )
+        .unwrap();
+        let e = reload_config(&cfg).unwrap_err();
+        assert!(e.to_string().contains("allow_credentials"), "{e}");
+        let server = crate::pool::get_server_header_guard().map(|g| g.value().to_vec());
+        assert_ne!(server.as_deref(), Some(&b"b682-rejected"[..]));
+        let via = crate::pool::via_header_value(crate::pool::ViaProto::Http11);
+        assert_ne!(via.as_deref(), Some(&b"1.1 b682-rejected"[..]));
     }
 }
 

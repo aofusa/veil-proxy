@@ -138,6 +138,10 @@
 - ワーカースレッドは `runtime::block_on` を抜けた直後に `runtime::shutdown_thread()` を呼ぶ（残った接続タスクが
   スレッドローカルの破棄中に drop されると破棄済みの op テーブルに触れて abort する。B-118）。
 - 動的設定は ArcSwap とリロード経路の不変条件を維持する。`unsafe` は最小限で、拡大時は不変条件をコメントで明示する。
+- 設定の読み込み（`load_config`・`load_config_without_tls`）がプロセス全体の値（キャッシュの設定・`Server`・`Via`・`Alt-Svc`
+  など）を書き換えるのは、失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）の後。読み込みの途中で使う値は引数で渡す
+  （`WatchDefaults`）か、読み込みのスレッドだけに見せる未反映の値（`trust_store::PendingGuard`・`pool::LoadingOwnHeadersGuard`）で
+  渡し、反映は通った後に 1 回（断られたリロードの値が動いている設定のまま残った。B-185・B-682）。
 
 ## アロケータ・メモリ（F-183）
 
