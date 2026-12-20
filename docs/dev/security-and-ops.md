@@ -147,6 +147,11 @@
 - 応答の br は本文の全量を 1 回で渡す（`compress_stream`）。`BrotliCompress` は 8 MiB のリングバッファを `mmap` する（B-331）。
   ライブラリの既定の順は gzip → br（既定の品質で gzip の方が速くて同じ大きさ。F-296）。
 - VDS・ACME の通信は専用スレッドの `ctrl_http`（ブロッキング）で行い、データプレーンに触れない。ACME の HTTP-01 は専用リスナー。
+- VDS を始める準備（`[vds]` の読み込み・URL・TLS の CA・クライアント証明書・鍵の読み込み）は、`vds::spawn_if_enabled` の中で
+  main が VDS のスレッドを作る前に終える（transport によらない）。失敗したら `error!` を出して `NotWaited`（待たずにファイルの
+  設定で起動を続ける）。最初のスナップショットの待ちに入った後で失敗し得るものを VDS のスレッドへ置かない。VDS のスレッドは
+  `spawn_vds_thread` で作り、本体の終わり（panic も）を待ちへ知らせる（`ThreadEndNotice`。待ちは `ThreadStopped` ですぐに
+  抜ける）。gRPC だけ TLS の準備をスレッドの始めで行い、失敗すると起動が `initial_fetch_timeout_ms` いっぱい待った（B-658）。
 - crates/（veil-macros・veil-capi・veil-python）はワークスペースメンバー。Dockerfile の cacher 段と `.dockerignore` に `crates/`・`benches/` が要る。
 - Kubernetes の Service に `appProtocol` を付けない（Linkerd は `http` を HTTP/1.1 固定と解釈し h2c が壊れる。F-196）。
 

@@ -329,9 +329,79 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// 最初のスナップショットを適用したか（`initial_fetch_timeout_ms` の待ち）。
-static INITIAL: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+/// 最初のスナップショットの待ち（`initial_fetch_timeout_ms`）が見る状態（適用したか・VDS のスレッドが終わったか）。
+static INITIAL: (std::sync::Mutex<InitialState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(InitialState::new()),
+    std::sync::Condvar::new(),
+);
+
+/// [`INITIAL`] の中身
+#[derive(Debug)]
+struct InitialState {
+    /// 最初のスナップショットを適用した
+    applied: bool,
+    /// VDS のスレッドが終わった（B-658。`Some(true)` は panic）
+    thread_ended: Option<bool>,
+    /// 何番目に作った VDS のスレッドか（同じプロセスの前の起動〈ライブラリ〉のスレッドの終わりを、後の起動の待ちが見ない）
+    generation: u64,
+}
+
+impl InitialState {
+    const fn new() -> Self {
+        Self {
+            applied: false,
+            thread_ended: None,
+            generation: 0,
+        }
+    }
+}
+
+/// VDS のスレッドの終わりを、最初のスナップショットの待ちへ知らせる（B-658）。スレッドの本体の始めに作り、本体が
+/// 返っても panic で巻き戻っても `Drop` で知らせる。以前はスレッドが終わっても待ちは起きず、`initial_fetch_timeout_ms`
+/// いっぱい待ってから期限切れを出した
+struct ThreadEndNotice {
+    initial: &'static (std::sync::Mutex<InitialState>, std::sync::Condvar),
+    generation: u64,
+}
+
+impl Drop for ThreadEndNotice {
+    fn drop(&mut self) {
+        let mut state = self.initial.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == self.generation {
+            state.thread_ended = Some(std::thread::panicking());
+            self.initial.1.notify_all();
+        }
+    }
+}
+
+/// VDS のスレッドを作る（本体の終わりを最初のスナップショットの待ちへ知らせる。B-658）
+fn spawn_vds_thread(body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    spawn_vds_thread_on(&INITIAL, body)
+}
+
+/// `spawn_vds_thread` の本体。単体試験はプロセスで共有の状態の代わりを渡す
+fn spawn_vds_thread_on(
+    initial: &'static (std::sync::Mutex<InitialState>, std::sync::Condvar),
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    // 同じプロセスの前の起動（ライブラリ）のスレッドの終わりを、この起動の待ちが見ない
+    let generation = {
+        let mut state = initial.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation += 1;
+        state.thread_ended = None;
+        state.generation
+    };
+    std::thread::Builder::new()
+        .name("veil-vds".into())
+        .spawn(move || {
+            let _end = ThreadEndNotice {
+                initial,
+                generation,
+            };
+            body();
+        })
+        .map(drop)
+}
 
 /// The way the start-up wait for the first snapshot (`initial_fetch_timeout_ms`) ended, as returned by
 /// [`spawn_if_enabled`].
@@ -346,6 +416,12 @@ pub enum InitialSnapshot {
     Applied,
     /// The time limit passed without a snapshot; the server starts with the file configuration.
     TimedOut,
+    /// The VDS thread stopped during the wait (`panicked` tells whether it panicked); the server starts with
+    /// the file configuration at once instead of waiting for the time limit.
+    ThreadStopped {
+        /// The thread panicked (otherwise it ended after logging why).
+        panicked: bool,
+    },
     /// A stop (SIGINT, SIGTERM or a shutdown request) came during the wait; the caller must end the start
     /// without opening the listeners.
     StopRequested,
@@ -362,26 +438,33 @@ fn wait_initial(timeout: Duration) -> InitialSnapshot {
 /// `wait_initial` の本体。単体試験はプロセスで共有の状態と停止の印の代わりを渡す（`SHUTDOWN_FLAG` を立てると
 /// 同じプロセスのほかの試験が止まる）。
 fn wait_initial_on(
-    initial: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    initial: &(std::sync::Mutex<InitialState>, std::sync::Condvar),
     stop: &std::sync::atomic::AtomicBool,
     timeout: Duration,
 ) -> InitialSnapshot {
     let deadline = std::time::Instant::now() + timeout;
-    let mut done = initial.0.lock().unwrap();
-    while !*done && !stop.load(Ordering::Relaxed) {
+    let mut state = initial.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.applied && state.thread_ended.is_none() && !stop.load(Ordering::Relaxed) {
         let now = std::time::Instant::now();
         if now >= deadline {
             break;
         }
         // 停止を見逃さないよう短い間隔で起きる
         let step = (deadline - now).min(Duration::from_millis(200));
-        done = initial.1.wait_timeout(done, step).unwrap().0;
+        state = initial
+            .1
+            .wait_timeout(state, step)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
-    // B-597: 停止の要求を先に見る（同じ時に適用していても、止めるサーバの待ち受けは開かない）
+    // B-597: 停止の要求を先に見る（同じ時に適用していても、止めるサーバの待ち受けは開かない）。B-658: 適用してから
+    // 終わったスレッドは適用を返す
     if stop.load(Ordering::Relaxed) {
         InitialSnapshot::StopRequested
-    } else if *done {
+    } else if state.applied {
         InitialSnapshot::Applied
+    } else if let Some(panicked) = state.thread_ended {
+        InitialSnapshot::ThreadStopped { panicked }
     } else {
         InitialSnapshot::TimedOut
     }
@@ -390,12 +473,14 @@ fn wait_initial_on(
 /// Starts the subscription to the control plane on a dedicated thread when `[vds] enabled = true`.
 ///
 /// With `initial_fetch_timeout_ms` > 0 it then blocks until the first snapshot is applied, the time limit
-/// passes or a stop is requested, and returns which of these happened (the listeners are not open yet).
-// 待ちの終わり方（B-597 で確かめた）:
-// - 設定の誤り（`[vds]` を読めない・server が無い・URL の誤り・transport の誤り）、REST の TLS の準備の失敗、
+/// passes, the VDS thread stops or a stop is requested, and returns which of these happened (the listeners
+/// are not open yet).
+// 待ちの終わり方（B-597 で確かめた。B-658 で直した）:
+// - 設定の誤り（`[vds]` を読めない・server が無い・URL の誤り・transport の誤り）、TLS の準備（CA・クライアント証明書・鍵の
+//   読み込み）の失敗（REST・gRPC とも。B-658 の前は gRPC だけ VDS のスレッドの中で行い、待ちが期限まで続いた）、
 //   スレッドを作れない: error を出して VDS を始めず、待たない（`NotWaited`。ファイルの設定ですぐ起動を続ける）。
-// - 待ちの間に VDS のスレッドが終わる（gRPC の TLS の準備の失敗〈`vds_grpc::run_async`〉・panic）: 待ちは期限まで
-//   続き、`TimedOut`（期限切れの警告を出してファイルの設定で始める）。スレッドの終わりは待ちを起こさない。
+// - 待ちの間に VDS のスレッドが終わる（panic、または理由をログに出して終わった）: すぐに抜けて `ThreadStopped`
+//   （原因をログに出してファイルの設定で始める。B-658 の前は期限まで待って期限切れの警告を出した）。
 // - 制御プレーンに繋がらない・スナップショットを拒否した（NACK）: 適用するまで待つので、期限までに適用が無ければ `TimedOut`。
 // - 停止の合図（SIGTERM・SIGINT・`veil::shutdown()`）: `StopRequested`（200ms 以内に抜ける）。
 //
@@ -418,10 +503,14 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
         error!("[VDS] vds.server (or vds.servers) is required");
         return InitialSnapshot::NotWaited;
     }
+    let mut any_tls = false;
     for s in &servers {
-        if let Err(e) = crate::ctrl_http::parse_url(s) {
-            error!("[VDS] vds.server '{}': {}", s, e);
-            return InitialSnapshot::NotWaited;
+        match crate::ctrl_http::parse_url(s) {
+            Ok(u) => any_tls |= u.tls,
+            Err(e) => {
+                error!("[VDS] vds.server '{}': {}", s, e);
+                return InitialSnapshot::NotWaited;
+            }
         }
     }
     let wait = Duration::from_millis(cfg.initial_fetch_timeout_ms);
@@ -450,10 +539,22 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
     // F-345: 制御プレーンの名前解決のスレッドも、ここ（サンドボックスの前・ファイルを開けなくする前）で作る
     crate::ctrl_http::start_resolver();
     if cfg.transport == "grpc" {
+        // B-658: TLS の準備（CA・クライアント証明書・鍵を読む）は REST と同じく、ここ（main・VDS のスレッドを作る前・
+        // 降格とサンドボックスの前）で行う。失敗したら error を出して待たずに起動を続ける（以前は VDS のスレッドの
+        // 始めで行い、失敗するとスレッドが warn を出して終わったまま、起動は `initial_fetch_timeout_ms` いっぱい待った）
+        let tls = if any_tls {
+            match crate::vds_grpc::connector(&cfg) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    error!("[VDS] TLS setup failed: {}", e);
+                    return InitialSnapshot::NotWaited;
+                }
+            }
+        } else {
+            None
+        };
         start_status(&servers[0]);
-        let spawned = std::thread::Builder::new()
-            .name("veil-vds".into())
-            .spawn(move || crate::vds_grpc::run(cfg, files));
+        let spawned = spawn_vds_thread(move || crate::vds_grpc::run(cfg, files, tls));
         if let Err(e) = spawned {
             error!("[VDS] failed to spawn the VDS thread: {}", e);
             return InitialSnapshot::NotWaited;
@@ -476,9 +577,7 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
         }
     };
     start_status(&servers[0]);
-    let spawned = std::thread::Builder::new()
-        .name("veil-vds".into())
-        .spawn(move || run_loop(cfg, client, files));
+    let spawned = spawn_vds_thread(move || run_loop(cfg, client, files));
     if let Err(e) = spawned {
         error!("[VDS] failed to spawn the VDS thread: {}", e);
         return InitialSnapshot::NotWaited;
@@ -507,6 +606,13 @@ fn wait_initial_snapshot(wait: Duration) -> InitialSnapshot {
         InitialSnapshot::TimedOut => warn!(
             "[VDS] no snapshot within initial_fetch_timeout_ms ({} ms); starting with the file configuration",
             wait.as_millis()
+        ),
+        // B-658: 期限を待たずに、原因を示して始める
+        InitialSnapshot::ThreadStopped { panicked: true } => error!(
+            "[VDS] the VDS thread panicked before the initial snapshot; starting with the file configuration without VDS"
+        ),
+        InitialSnapshot::ThreadStopped { panicked: false } => error!(
+            "[VDS] the VDS thread stopped before the initial snapshot (see the log above); starting with the file configuration without VDS"
         ),
         // B-597: 期限は過ぎていないので上の警告は出さない（起動をやめたことは呼び出し側の run_server が出す）
         InitialSnapshot::StopRequested | InitialSnapshot::NotWaited | InitialSnapshot::Failed => {}
@@ -636,9 +742,9 @@ pub(crate) fn record_applied(version_info: &str) {
     });
     #[cfg(feature = "metrics")]
     crate::metrics::vds_record_update(Some(version_info), now);
-    let mut done = INITIAL.0.lock().unwrap();
-    if !*done {
-        *done = true;
+    let mut state = INITIAL.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.applied {
+        state.applied = true;
         INITIAL.1.notify_all();
     }
 }
@@ -1716,7 +1822,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn initial_wait_distinguishes_applied_timeout_and_stop() {
         // 期限切れ
-        let state = (Mutex::new(false), Condvar::new());
+        let state = (Mutex::new(InitialState::new()), Condvar::new());
         let stop = AtomicBool::new(false);
         let t = std::time::Instant::now();
         assert_eq!(
@@ -1726,18 +1832,22 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(50));
 
         // 適用済み
-        let state = (Mutex::new(true), Condvar::new());
+        let applied = || InitialState {
+            applied: true,
+            ..InitialState::new()
+        };
+        let state = (Mutex::new(applied()), Condvar::new());
         assert_eq!(
             wait_initial_on(&state, &stop, Duration::from_secs(30)),
             InitialSnapshot::Applied
         );
 
         // 待ちの途中で適用される（別のスレッドが印を立てて起こす）
-        let state = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let state = std::sync::Arc::new((Mutex::new(InitialState::new()), Condvar::new()));
         let s2 = std::sync::Arc::clone(&state);
         let setter = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            *s2.0.lock().unwrap() = true;
+            s2.0.lock().unwrap().applied = true;
             s2.1.notify_all();
         });
         assert_eq!(
@@ -1747,7 +1857,7 @@ mod tests {
         setter.join().unwrap();
 
         // 待ちの途中で停止を求められる: 期限（30 秒）を待たずに抜ける
-        let state = (Mutex::new(false), Condvar::new());
+        let state = (Mutex::new(InitialState::new()), Condvar::new());
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stop2 = std::sync::Arc::clone(&stop);
         let stopper = std::thread::spawn(move || {
@@ -1763,11 +1873,81 @@ mod tests {
         stopper.join().unwrap();
 
         // 停止の要求は適用より先に見る（止めるサーバの待ち受けを開かない）
-        let state = (Mutex::new(true), Condvar::new());
+        let state = (Mutex::new(applied()), Condvar::new());
         let stop = AtomicBool::new(true);
         assert_eq!(
             wait_initial_on(&state, &stop, Duration::from_secs(30)),
             InitialSnapshot::StopRequested
+        );
+    }
+
+    /// B-658: 待ちの間に VDS のスレッドが終わったら（panic も）、期限（30 秒）を待たずに抜け、終わり方を返す。適用して
+    /// から終わったスレッドは適用を返し、停止の要求はどれより先に見る。以前はスレッドの終わりが待ちを起こさず、期限まで
+    /// 待った。スレッドは本番と同じく `spawn_vds_thread_on` で作る（状態はこの試験のもの）
+    #[test]
+    fn initial_wait_ends_when_the_vds_thread_stops() {
+        static PANICKED: (Mutex<InitialState>, Condvar) =
+            (Mutex::new(InitialState::new()), Condvar::new());
+        static RETURNED: (Mutex<InitialState>, Condvar) =
+            (Mutex::new(InitialState::new()), Condvar::new());
+        static APPLIED: (Mutex<InitialState>, Condvar) =
+            (Mutex::new(InitialState::new()), Condvar::new());
+        let stop = AtomicBool::new(false);
+        for (state, panics) in [(&PANICKED, true), (&RETURNED, false)] {
+            // スレッドは待ちが始まる前にも後にも終わり得る（後なら待ちの中で起こされ、前なら待ちがすぐに見る）。どちらも同じ結果
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            spawn_vds_thread_on(state, move || {
+                let _ = go_rx.recv();
+                if panics {
+                    panic!("a test panic in the VDS thread");
+                }
+            })
+            .unwrap();
+            let t = std::time::Instant::now();
+            go_tx.send(()).unwrap();
+            assert_eq!(
+                wait_initial_on(state, &stop, Duration::from_secs(30)),
+                InitialSnapshot::ThreadStopped { panicked: panics }
+            );
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        }
+        // 適用してから終わった: 適用
+        APPLIED.0.lock().unwrap().applied = true;
+        spawn_vds_thread_on(&APPLIED, || {}).unwrap();
+        assert_eq!(
+            wait_initial_on(&APPLIED, &stop, Duration::from_secs(30)),
+            InitialSnapshot::Applied
+        );
+        // 停止の要求が先
+        let stopping = AtomicBool::new(true);
+        assert_eq!(
+            wait_initial_on(&RETURNED, &stopping, Duration::from_secs(30)),
+            InitialSnapshot::StopRequested
+        );
+        // 前に作ったスレッドの終わりは、後に作ったスレッドの待ちに数えない（後のスレッドは動いている）
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<()>();
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<()>();
+        let (old_done_tx, old_done_rx) = std::sync::mpsc::channel::<()>();
+        spawn_vds_thread_on(&RETURNED, move || {
+            let _ = old_rx.recv();
+            // 本体の終わりの印。スレッドの終わりの知らせ（`Drop`）はこの直後で、下の待ち（300ms）の間に届く
+            drop(old_done_tx);
+        })
+        .unwrap();
+        spawn_vds_thread_on(&RETURNED, move || {
+            let _ = new_rx.recv();
+        })
+        .unwrap();
+        old_tx.send(()).unwrap();
+        let _ = old_done_rx.recv();
+        assert_eq!(
+            wait_initial_on(&RETURNED, &stop, Duration::from_millis(300)),
+            InitialSnapshot::TimedOut
+        );
+        new_tx.send(()).unwrap();
+        assert_eq!(
+            wait_initial_on(&RETURNED, &stop, Duration::from_secs(30)),
+            InitialSnapshot::ThreadStopped { panicked: false }
         );
     }
 
