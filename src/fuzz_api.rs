@@ -310,6 +310,33 @@ pub fn h3_field_section_smoke(data: &[u8]) {
     }
 }
 
+// F-360: HTTP/3 の要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE の値）
+/// Reads `data` as an RFC 9218 priority field value: as one line on top of every possible earlier value, and split at
+/// `\n` into field lines combined in order. Must not panic; a result always holds an urgency of 0..=7 and the
+/// incremental bit only, and a value without members leaves the earlier value unchanged.
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub fn h3_priority_smoke(data: &[u8]) {
+    use crate::h3_fields::{h3_priority_parse, H3PriorityLines};
+
+    let blank = data.iter().all(|&b| b == b' ');
+    for base in 0..16u8 {
+        if let Some(p) = h3_priority_parse(data, base) {
+            assert!(p < 16, "out of range: {p} for base {base}");
+            if blank {
+                assert_eq!(p, base, "a value without members changed the priority");
+            }
+        } else {
+            assert!(!blank, "an empty dictionary failed to parse");
+        }
+    }
+    // 改行で分けた行を `priority` の複数の行として重ねる（`classify` と同じ重ね方）
+    let acc = data
+        .split(|&b| b == b'\n')
+        .fold(H3PriorityLines::new(), |acc, line| acc.line(line))
+        .value();
+    assert!(acc < 16, "out of range: {acc}");
+}
+
 // F-279: HTTP/2 の接続状態機械（SETTINGS・ストリームの列・CONTINUATION）
 /// Feeds the client preface and `data[1..]` (read in pieces of `data[0] + 1` bytes) to an HTTP/2
 /// server connection and checks the resource limits after each frame (must not panic).
@@ -389,6 +416,24 @@ mod f279_smoke_tests {
             b"",
         ] {
             h3_field_section_smoke(input);
+        }
+    }
+
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn f360_h3_priority_smoke_handles_representative_inputs() {
+        for input in [
+            &b"u=5, i"[..],
+            b"u=1\ni",
+            b"u=9;x=\"y\", i=?0",
+            b"u=(1 2);a, b=:AA==:, c=-1.5",
+            b"u=1,",
+            b"   ",
+            b"",
+            b"\n\n",
+            b"\xff",
+        ] {
+            h3_priority_smoke(input);
         }
     }
 

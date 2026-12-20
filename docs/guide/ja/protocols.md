@@ -210,6 +210,24 @@ HTTP/3（RFC 9114）をQUIC/UDPベースでサポートします。Cloudflare製
   プールします。`[security] max_idle_connections_per_host` と `idle_connection_timeout_secs` が効き、アイドルの接続は再利用の前に
   生存を確かめます（HTTP/1.1・HTTP/2 と同じです）。
 
+### 応答の優先度
+
+veil は HTTP/3 の要求の優先度（RFC 9218、Extensible Prioritization Scheme for HTTP）に従います。
+
+- **信号**: 要求の `priority` ヘッダ（`u` = urgency 0〜7。小さいほど先。既定 3。`i` = incremental）と、制御ストリームの
+  PRIORITY_UPDATE フレームです。PRIORITY_UPDATE はヘッダの値を置き換えます（要求そのものより先に届いても効きます）。知らない
+  パラメータは無視し、範囲の外・別の型の urgency は既定として扱い、Structured Fields の Dictionary として読めない値は値ごと
+  無視します。
+- **効果**: 接続が一度に全部を送れないとき（クライアントのフロー制御の窓や輻輳窓が一杯のとき）、urgency の小さい応答が次に空いた
+  枠を先に使い、quiche もそのバイトを先にパケットへ詰めます。同じ urgency の応答の間に veil は順を付けません。枠が足りない
+  とき、veil はそれらのバイトを内部の表の順（ストリームの ID の順ではありません）に quiche へ渡し、その順で先の応答が、次の
+  応答より前に空いた枠を全部使うことがあります（`i` もこの順を変えません）。quiche は、受け取ったバイトの中では incremental
+  でない応答をストリームの ID の順に、incremental な応答は帯域を分け合って送ります。veil が自分で返す小さなエラー応答
+  （502・413 など）と、枠を待っている応答の見出しは、同じ接続の応答の本文より先に送ります。
+- **スイッチはありません**: 優先度は要求したクライアント自身のストリームの順を、その接続の中で決めるだけなので、止める設定は
+  置いていません。優先度の信号の無い要求は前と同じに送ります（urgency 3・incremental なし）。上流の応答の `priority` ヘッダとの
+  合成（RFC 9218 §8）と、HTTP/2 の優先度は扱いません。
+
 ### 有効化
 
 ```bash

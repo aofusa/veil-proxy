@@ -239,8 +239,50 @@
   `body_pending`）を通す。StreamBlocked で撃ちっ放しにしない。FIN もリセットも送らずに `resp_fin_sent` を立てない
   （送れない誤りは送信側をリセットして終える。トレーラの代わりの空の DATA + FIN も断られたときも。相手の STOP_SENDING で
   止まったストリームは quiche が相手の値でリセットするので上書きしない。B-617）。送り直しを待つ応答に期限は無い: 送れない
-  ままの期限（B-487）は接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待つ（駆動の順は
-  表の順で、優先度は見ない。F-360）。
+  ままの期限（B-487）は接続そのものが進まないときだけ打ち切り、同じ接続のほかのストリームが送り続ける間は待つ（どれが先に
+  送るかは次の駆動の順。F-360）。
+- HTTP/3 の応答の優先度（RFC 9218。F-360）: 要求の `priority` ヘッダ（`u`・`i`）と PRIORITY_UPDATE を読み、応答の見出しを
+  その優先度で送る（`h3_send_head`。信号の無い要求は以前と同じ `send_response`）。quiche の優先度が決めるのは quiche に渡した
+  後のバイトをパケットに詰める順だけで、接続の送信の枠（MAX_DATA・輻輳窓）は veil が `send_body` を呼んだ順に取られる。
+  そのため `drive_proxy_streams` は、要求の urgency が 2 つ以上ある接続（`PrioLevels` のビット）では urgency の小さい順に
+  表を回す（各ストリームを丸ごと駆動するのは 1 回の駆動につき 1 回）。メインループが代わりに返す決まった応答（413・502・504。
+  `ProxyStream::canned`）と送り直しを待つ見出し（`head_pending`）は内部の urgency 0 として最初の回で送る（見出しは小さく、
+  クライアントは応答を待っている）。urgency が 1 つだけで内部の urgency 0 の仕事も残っていない接続（優先度の信号を送らない
+  接続は普通いつも）は、表を 1 回回す以前の経路のまま。`proxy_streams` へ入れる・外すのは `insert_proxy_stream`・
+  `remove_proxy_stream` だけ（urgency ごとの数を一緒に動かす。表に直接 `insert`・`remove` しない）、表にあるストリームの
+  `prio` を変えるのは `apply_priority_updates` だけ。信号の無い要求に費用を足さない: `PrioLevels` は信号を送った要求だけを
+  数え（信号の無い要求は比較 1 回で通す）、信号のある要求の見出しの送り方（`h3_send_head_with_priority`）・送り直しを
+  待つ見出しだけを送る `drive_pending_head`・見出しより前の PRIORITY_UPDATE を取り出す `take_early_priority` は
+  `#[cold]`・`#[inline(never)]` の外の関数に置く。駆動は入口で `PrioLevels::bits` を 1 回見て 2 つのループの片方を回す:
+  0 なら `drive_proxy_streams` の中の F-360 より前と同じループ（ストリームごとの文を足さない）、0 でなければ `#[cold]` の
+  `drive_proxy_streams_by_urgency`。内部の urgency 0 の仕事のビット（`PRIO_URGENT_WORK`）は仕事を作った所が立てる:
+  駆動は接続の `PrioLevels` を `drive_proxy_stream`・`drive_response_flush` へ `&mut` で渡し、上流の見出しを送り直しに
+  載せた所と `park_simple_h3_error`（`canned` を立てるのはここだけ）が書く。`head_pending` を載せる・`canned` を立てる所を
+  足すときは、そこでもビットを立てる（urgency ごとに回す関数の中だけで動く所は要らない。そこは回す前に下ろして数え直す）。
+  1 回の駆動がストリームを見直してビットを立てる形（F-360 の 5 巡目）は、送れないストリームの数だけ毎回の駆動に費用が
+  載る（epoll の `h3_proxy_54k` の +0.2% の元と読み、6 巡目で対の差の中央値が +620 から +122 になった。負荷の載った 1 回の
+  計測）。成り立つこと「1 回の駆動へ来たストリームは、前の駆動から内部の urgency 0
+  の仕事を持ち越していない」は、試験のビルドで 1 回の駆動の `debug_assert!` と B-617 の試験の `b617_drive` が確かめる。urgency ごとの回を信号の無い接続も
+  通るループに入れると、表のストリームごとの比較と回のための値がループの間ずっと残り、信号の無い要求の命令数/要求が
+  `h3_file_3b` で約 +110 増えた（F-360 の 4 巡目）。呼び元が 2 つになった `drive_proxy_stream`・`drive_request_pump`・
+  `drive_response_flush` と、その中の受信（`Receiver::try_recv_inline`）・表へ入れる `insert_proxy_stream` は
+  `#[inline(always)]` にする（呼び元が 2 つあると LLVM はそれを関数として残し、メインループの命令数が増える）。関数や
+  呼び元を足すときは、シンボルを残した dist（`CARGO_PROFILE_DIST_STRIP=none`。命令の並びは同じ）を `nm -C --size-sort`
+  で HTTP/3 の経路（`http3_server`・`http3_stream`・`quiche::h3`）に絞り、変更の前のバイナリと「関数として残った名前」の
+  集まりを比べる（増えてよいのは信号のある要求だけが通る関数）。命令数は `proxy_ab.py` の `insn_per_req` で確かめる。
+  信号のある要求の見出しは `send_response_with_priority` 1 回で送る（`send_response` の後に `stream_priority` を呼ぶと
+  quiche が優先度を 2 回付け替え、信号のある要求が約 +400）。そのため quiche の `send_response_with_priority` は呼び元が
+  2 つになり、`send_response` の中へ展開されない（信号の無い要求で約 +8）。vendoring の quiche の
+  `send_response_with_priority` に `#[inline(always)]` を足す案は、`send_headers` が代わりに関数として残り、A/B で良く
+  ならなかった（F-360 の 5 巡目。quiche は変えていない）。PRIORITY_UPDATE の ID は周をまたいで持たない: 表に無い
+  ID（見出しがまだ届いていない要求）の値は取り出さずに quiche に残し（quiche がストリームごとに最後の値を 1 つ持つ）、
+  `prio_early` を立て、見出しが届いたら `classify` が取り出す（ID を veil が持つと、見出しの無いまま閉じるストリームへの
+  更新で限りなく増え、周ごとに全部を見直すことになる。見出しを受けた最大の ID は「どの要求を受けたか」の記録ではないので、
+  それで「開く前」を見分けない）。`priority` の複数の行は `H3PriorityLines` で重ねる（つないだ 1 つの値と同じ結果。
+  `classify` と fuzz が同じものを使う）。`partial_responses`（`classify` の直接の 4xx）は全部が内部の urgency 0 で、
+  `drive_proxy_streams` より前に回る。見出しを送った後の PRIORITY_UPDATE は quiche の `stream_priority` へ veil が写す
+  （`H3_URGENCY_OFFSET` = vendoring の quiche の非公開の値。ずれると試験 `f360_urgency_offset_matches_quiche` が落ちる）。
+  優先度の信号は同じ接続の自分のストリームの順だけを決めるので、設定のスイッチは置かない。
 - HTTP/3 の要求の本文を「終わった」として扱う前に、リセットでないかを確かめる。quiche の `poll` は、DATA フレームの途中で
   届いたリセットを Data と Finished で返す。本文が開いている要求の Finished は `request_reset_pending` で確かめ、溜める経路・
   分類前の `recv_body` の `StreamReset` はリセットとして扱う（B-648）。本文の無い要求の Finished には確かめを足さない

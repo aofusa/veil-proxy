@@ -124,6 +124,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h3_priority"
+path = "fuzz_targets/h3_priority.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ws_frame_decode"
 path = "fuzz_targets/ws_frame_decode.rs"
 test = false

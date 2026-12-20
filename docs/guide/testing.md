@@ -27,7 +27,8 @@ ever runs while the table is borrowed. `http2_connection_state` feeds frame sequ
 connection and checks the HPACK table, the number of concurrent streams and the buffered header block
 against their limits after every frame; `http_response_parse` checks the upstream response parser and the
 chunked decoder (fed whole and byte by byte, strict and lenient agree on where a body ends); `path_norm` and
-`h3_field_section` check path normalization and the HTTP/3 request field-section check.
+`h3_field_section` check path normalization and the HTTP/3 request field-section check; `h3_priority` checks the
+reader of the HTTP/3 request priority (RFC 9218 `priority` header and PRIORITY_UPDATE value).
 
 Hot-path discipline (the "no blocking calls on the event loop" rule) is enforced at the AST level
 by clippy `disallowed-methods` in [`clippy.toml`](../../clippy.toml): synchronous `std::fs`,
