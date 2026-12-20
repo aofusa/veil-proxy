@@ -1,6 +1,7 @@
 # F-376: メッシュのデータプレーンの E2E（kind の上の Istio・Linkerd）を GitHub のジョブで回す
 
-**状態: 対応中（2026-12-20 起票・ジョブを足した。GitHub のランナーでの最初の結果を下に書く）**
+**状態: 完了（2026-12-20 起票・ジョブを足した。GitHub のランナーで両方のメッシュの台本が回る。最初の実行で
+B-704 = Istio のサイドカーが v0.11.0 から mTLS を張れない退行が見つかった。Istio のジョブは B-704 の修正が入ると通る）**
 
 ## 見つけたこと（2026-12-20、Proxy-Wasm の属性の束〈[B-562](../bugs/B-562-wasm-source-destination-address-differ-from-envoy.md)・
 B-646〉を main へ入れる前の確認で）
@@ -39,11 +40,27 @@ B-646〉を main へ入れる前の確認で）
   `kind-e2e.sh`（メッシュの中のアプリのサイドカーとしての veil）は、このジョブに入れない。
 - 台本が使う試験のアプリのイメージ（`fortio/fortio:latest` など）の版の固定。
 
-## 検証
+## 検証（2026-12-20、GitHub のランナー `ubuntu-24.04`）
 
-（最初の実行の結果をここに書く）
+最初の実行（main 267c8358 のコード + このジョブ。実行 50598820720）:
+
+| ジョブ | 道具（チェックサム） | musl のビルド（単体テスト込み） | E2E | かかった時間 |
+|---|---|---|---|---|
+| `mesh E2E on kind (linkerd)` | 成功 | 成功（`mesh-istio,mesh-linkerd,epoll,wasm` の単体 1,341 件） | **成功**（`veil all` 39 件・`mixed smoke` 14 件） | ビルド 13 分 + E2E 18 分 |
+| `mesh E2E on kind (istio)` | 成功 | 成功（同じ 1,341 件） | **失敗**（`veil all` は 30 件だけ通り、基本の疎通から 503。`mixed smoke` は veil の側だけ失敗し、Envoy 同士は通る） | ビルド 9 分 + E2E 28 分 |
+
+- Istio の失敗の原因は veil の側の退行（B-704）: istio-agent は既定で ROOTCA の秘密に `crl`（ファイル名。中身は空）を付け、
+  veil は B-323（v0.11.0）から `crl` を持つ検証コンテキストを断るので、信頼アンカーが入らず mTLS が全部落ちる。失敗した回の
+  診断（成果物 `mesh-e2e-istio` の `diag-istio-veil-all/`）の istio-agent のログ
+  `ADS:SDS: ACK ERROR 2 InvalidArgument:certificate revocation lists (crl) are not supported` で分かった。
+- 切り分けの実行（捨てた枝。空の失効リストを「無し」として通す 1 か所だけを変えた。実行 50603123422）では Istio のジョブが
+  **成功**（`veil all` 87 件・`mixed smoke` 26 件）。ほかの失敗は隠れていない。台本・道具・ランナーの側の直しは要らなかった。
+- 同じ実行の、いつもの nightly のジョブ（suite・e2e・standalone-e2e・privileged-e2e・SBOM・Windows と macOS の単体）は全部成功。
+
+台本を 10 月の手元の実行から変えずに、最初の実行で両方のメッシュが最後まで流れた（kind v0.30.0・Istio 1.31.1 の ambient の
+プロファイル・Linkerd edge-26.10.1）。
 
 ## 関連
 
-- [F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
+- B-704（このジョブの最初の実行で見つかった退行。修正と一緒に票が入る）・[F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
   枝を GitHub で検証する）・B-646（この確認が要った束。Proxy-Wasm の属性の束と一緒に入る）
