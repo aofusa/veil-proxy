@@ -83,8 +83,13 @@ veil に届くかは、veil の設定とホスト関数のコードから判断�
 
 ## 残り
 
-- NetBSD 向けの `cargo check`（ターゲット未導入）と、vendoring 版の実機（NetBSD・FreeBSD/OpenBSD aarch64）での `veil` のビルド・単体試験・E2E は回していない（B-528 と同じ）。
-- 共有の環境の E2E・reactor の E2E・コンテナのイメージ・container-security の nightly（docker の中）はこの作業では回していない。
+- vendoring 版の実機のうち、NetBSD x86_64（QEMU のゲスト。常に vendoring 版・Pulley）では確かめた（2026-12-20、daf62ad7）:
+  `cargo build --no-default-features --features full-netbsd` が通り（`veil-proxy-wasmtime v36.0.25`・`pulley-interpreter v36.0.25` を
+  コンパイル）、Wasm の単体（`cargo test --lib … -- wasm::`）は 262 passed・0 failed、Proxy-Wasm の自己完結型 E2E
+  （`cargo test --test standalone_e2e … -- wasm`）は 15 passed・0 failed。
+- FreeBSD/OpenBSD aarch64 の実機と、NetBSD 向けの `cargo check`（担当の端末にターゲットが無い）は回していない（B-528 と同じ）。
+- GitHub の枝の実行（daf62ad7）: ci・bindings は成功、container-security の nightly は `cargo_audit` の段が通るようになった
+  （「run.sh (glibc)」「run.sh (musl)」とも成功。残った失敗は glibc の土台の 1 件 = [B-693](B-693-nightly-glibc-base-image-cves-2026-12.md) の除外の前）。
 
 ## 関連
 
