@@ -310,7 +310,7 @@ pub(super) fn drain_wake_queue(
     // borrow は drain 中だけ（`mark_dirty` は `wake_queue` に触れないため二重借用にならない）。
     let mut q = wake_queue.borrow_mut();
     while let Some((key, queued)) = q.pop_front() {
-        queued.set(false);
+        queued.drained();
         mark_dirty(conns, dirty_queue, &key);
     }
 }

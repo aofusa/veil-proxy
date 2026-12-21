@@ -37,6 +37,10 @@ pub mod server;
 pub mod state;
 pub mod stats;
 pub mod tcp;
+// 理由付き allow: 試験の前提（下流と上流のソケット）を同期の I/O で作る（データプレーンの外）
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) mod testing;
 pub mod tracing;
 pub mod upstream;
 #[cfg(feature = "wasm")]

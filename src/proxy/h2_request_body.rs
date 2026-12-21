@@ -68,7 +68,7 @@ where
 
 /// HTTP/2 応答ヘッダーへ WASM レスポンスフィルタを適用（B-30）
 #[cfg(all(feature = "http2", feature = "wasm"))]
-pub(super) async fn apply_h2_wasm_response_headers(
+pub(super) async fn apply_h2_wasm_response_headers<const UPSTREAM: bool>(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     status: u16,
     header_store: Vec<(Bytes, Bytes)>,
@@ -80,6 +80,8 @@ pub(super) async fn apply_h2_wasm_response_headers(
     let Some(wasm_engine) = wasm_modules.engine() else {
         return Ok(header_store);
     };
+    // B-564: 応答の出どころ（`response.code_details`。`UPSTREAM` は呼び出し元が型で決める。Wasm の無いルートは上で返る）
+    wasm_modules.set_response_origin(UPSTREAM);
 
     // WASM エンジン API（`src/wasm/engine.rs`）は `Vec<(Vec<u8>, Vec<u8>)>` 前提
     // （エンジン内部の型は本タスクの対象ファイル範囲外のため変更しない）。
@@ -130,7 +132,7 @@ pub(super) async fn apply_h2_wasm_response_trailers(
         .collect();
 
     match wasm_engine
-        .on_response_trailers_with_modules(wasm_modules, vec_trailers)
+        .on_response_trailers_with_modules(wasm_modules, vec_trailers, wasm_modules.sessions())
         .await
     {
         crate::wasm::FilterResult::Continue { headers, .. } => headers

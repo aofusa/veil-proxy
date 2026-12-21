@@ -274,6 +274,89 @@ pub struct LocalResponse {
     pub status_code: u16,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
+    // B-564: `response.code_details` になる details はここに持たない（ローカル応答の無い要求でも段の呼び出しごとに
+    // `Option<LocalResponse>` を写すので、1 語でも足すと写しの命令が増える）。フィルタの details は
+    // `proxy_send_local_response` が context の `HttpContext::code_details` に置き、エンジンがローカル応答を取り出すところで
+    // 要求の並びへ渡す。`fail_closed` の 503 の値はエンジンが要求の並びへ置く
+}
+
+// B-564: `LocalResponse` に欄を足すと、ローカル応答の無い要求でも段の呼び出しごとの `Option<LocalResponse>` の写しが増える
+// （上の注記。命令数の退行は A/B でしか見えない）。欄を足すとここでビルドが止まるので、B-564 の費用を測り直してから値を直す
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LocalResponse>() == 56);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<LocalResponse>>() == 56);
+
+/// Response code details (the `response.code_details` property, Envoy's `StreamInfo::responseCodeDetails`)
+#[derive(Debug, Clone)]
+pub enum CodeDetails {
+    /// A value veil chooses (Envoy's `ResponseCodeDetails` value closest to the response's origin)
+    Static(&'static str),
+    /// The details a filter passed to `proxy_send_local_response`, with whitespace replaced by `_`
+    Local(std::sync::Arc<[u8]>),
+}
+
+impl CodeDetails {
+    /// The value's bytes
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            CodeDetails::Static(s) => s.as_bytes(),
+            CodeDetails::Local(b) => b,
+        }
+    }
+
+    /// フィルタが `proxy_send_local_response` に渡した details の値。空白（空白・タブ・改行・復帰・垂直タブ・改ページ）を
+    /// 1 文字ずつ `_` にする（Envoy v1.36.0 の `Context::sendLocalResponse` が `StringUtil::replaceAllEmptySpace` を通して
+    /// `sendLocalReply` へ渡すのと同じ）。空なら確保しない
+    pub(crate) fn from_filter(details: &[u8]) -> Self {
+        if details.is_empty() {
+            return CodeDetails::Static("");
+        }
+        let replaced: Vec<u8> = details
+            .iter()
+            .map(|&c| {
+                if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                    b'_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        CodeDetails::Local(replaced.into())
+    }
+}
+
+/// veil が置く `response.code_details` の値（Envoy v1.36.0 の `StreamInfo::ResponseCodeDetailValues` の値）
+pub(crate) mod code_details {
+    /// 上流の応答
+    pub(crate) const VIA_UPSTREAM: &str = "via_upstream";
+    /// veil 自身が返した応答（静的な応答・ファイル・リダイレクト等。Envoy のルートの直接の応答）
+    pub(crate) const DIRECT_RESPONSE: &str = "direct_response";
+    /// 上流へ繋がらない・応答の前に切れた・応答が壊れていた（502）
+    pub(crate) const UPSTREAM_RESET: &str = "upstream_reset_before_response_started";
+    /// 使える上流が無い（503）
+    pub(crate) const NO_HEALTHY_UPSTREAM: &str = "no_healthy_upstream";
+    /// 上流の応答を待ちきれなかった（504）
+    pub(crate) const RESPONSE_TIMEOUT: &str = "response_timeout";
+    /// 要求の本文が上限を超えた（413）
+    pub(crate) const REQUEST_PAYLOAD_TOO_LARGE: &str = "request_payload_too_large";
+    /// 要求を受け終わる前に時間切れになった（408）
+    pub(crate) const REQUEST_OVERALL_TIMEOUT: &str = "request_overall_timeout";
+    /// Wasm のフィルタが失敗した（Envoy の `Context::failStream` と同じ値）
+    pub(crate) const WASM_FAIL_STREAM: &str = "wasm_fail_stream";
+
+    /// ほかの何も値を置かなかった応答（veil 自身の応答）の値を、クライアントへ送ったステータスから選ぶ（0 は応答が無い）
+    pub(crate) fn for_own_response(status: u16) -> Option<&'static str> {
+        Some(match status {
+            0 => return None,
+            502 => UPSTREAM_RESET,
+            503 => NO_HEALTHY_UPSTREAM,
+            504 => RESPONSE_TIMEOUT,
+            413 => REQUEST_PAYLOAD_TOO_LARGE,
+            408 => REQUEST_OVERALL_TIMEOUT,
+            _ => DIRECT_RESPONSE,
+        })
+    }
 }
 
 /// Pending HTTP call with full request data
