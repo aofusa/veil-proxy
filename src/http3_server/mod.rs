@@ -7656,6 +7656,296 @@ mod tests {
         assert!(hp.h.proxy_streams.is_empty());
     }
 
+    /// B-695: 見出しを送らずにリセットした要求のストリーム（256 本。PRIORITY_UPDATE 無しと付き）は、quiche の h3 の層に
+    /// 項目を残さない。以前は 1 本ごとに項目が 1 つ（受けていれば値も）残り、接続が続く限り増えた（256 本で 260）。
+    /// vendoring の quiche が、トランスポートが片付けたストリームの項目を、`poll` が最後に `Done` を返す直前（イベントの
+    /// 束ごとに 1 回）に消す（README.veil.md の 15）。
+    /// 途中もストリームの数の上限（16）と、上限の 1 つ先の ID（PRIORITY_UPDATE の検査が通す）を超えない
+    #[test]
+    fn b695_resets_before_headers_leave_no_h3_state() {
+        const N: u64 = 256;
+        fn entries(hp: &HandlerPair) -> usize {
+            hp.h.h3_conn.as_ref().unwrap().stream_entries()
+        }
+        for with_pu in [false, true] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let base = entries(&hp);
+            let mut peak = base;
+            for i in 0..N {
+                let id = i * 4;
+                let mut waits = 0;
+                while hp.client.peer_streams_left_bidi() == 0 {
+                    hp.pump();
+                    hp.turn();
+                    hp.pump();
+                    waits += 1;
+                    assert!(
+                        waits < 50,
+                        "PRIORITY_UPDATE {with_pu}: no credit for stream {id}"
+                    );
+                }
+                if with_pu {
+                    hp.ch3
+                        .send_priority_update_for_request(
+                            &mut hp.client,
+                            id,
+                            &h3::Priority::new(0, false),
+                        )
+                        .unwrap();
+                }
+                hp.client.stream_send(id, b"", false).unwrap();
+                hp.client
+                    .stream_shutdown(id, quiche::Shutdown::Write, 0x10c)
+                    .unwrap();
+                hp.deliver_client();
+                hp.turn();
+                peak = peak.max(entries(&hp));
+                hp.pump();
+            }
+            for _ in 0..8 {
+                hp.pump();
+                hp.turn();
+                hp.pump();
+            }
+            let end = entries(&hp);
+            assert!(
+                end == base && peak <= base + 17,
+                "PRIORITY_UPDATE {with_pu}: quiche h3 entries {end} after {N} resets \
+                 (base {base}, peak {peak})"
+            );
+            assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+            assert!(hp.h.proxy_streams.is_empty() && hp.h.ev_prio.is_empty());
+        }
+    }
+
+    /// B-700: 応答の FIN がクライアントに ACK された後で veil が要求の本文を読むのをやめた（STOP_SENDING）ストリームを、
+    /// クライアントのリセットが届いても quiche が片付けず、ストリームのクレジットが戻らなかった。`initial_max_streams_bidi`
+    /// （16）件で接続は新しい要求を開けなくなった（17 件目が StreamLimit）。読むのをやめるのは、応答を済ませて追跡して
+    /// いない要求に本文が届いたとき（B-368 の枝。試験は veil の h3 の接続で即時に応答し、表に何も入れない）と、本文を
+    /// 待たずに中継した要求で上流が応答を終えた後に本文を要らなくなったとき（`abandon_request_body`。上流のタスクが
+    /// 要求の本文のチャネルを閉じる）
+    #[test]
+    fn b700_stopping_an_answered_request_keeps_the_connection_usable() {
+        use crate::http3_stream::RespMsg;
+        const N: usize = 48;
+        fn entries(hp: &HandlerPair) -> usize {
+            hp.h.h3_conn.as_ref().unwrap().stream_entries()
+        }
+        for streamed in [false, true] {
+            let ctx = if streamed {
+                "abandon_request_body"
+            } else {
+                "B-368"
+            };
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let base = entries(&hp);
+            let stopped = hp.h.conn.stats().stopped_stream_count_local;
+            let req = [
+                h3::Header::new(b":method", b"POST"),
+                h3::Header::new(b":scheme", b"https"),
+                h3::Header::new(b":authority", b"localhost"),
+                h3::Header::new(b":path", b"/"),
+            ];
+            for i in 0..N {
+                let sid = match hp.ch3.send_request(&mut hp.client, &req, false) {
+                    Ok(sid) => sid,
+                    Err(e) => panic!(
+                        "{ctx}: request {i} refused: {e:?} (stream credit {}, quiche h3 entries {})",
+                        hp.client.peer_streams_left_bidi(),
+                        entries(&hp)
+                    ),
+                };
+                hp.pump();
+                // 見出しはサーバの h3 から直に取り出す（veil の分類の代わり）
+                let sh3 = hp.h.h3_conn.as_mut().unwrap();
+                loop {
+                    match sh3.poll(&mut hp.h.conn) {
+                        Ok((id, h3::Event::Headers { .. })) if id == sid => break,
+                        Ok(_) => continue,
+                        Err(e) => panic!("{ctx}: server poll: {e:?}"),
+                    }
+                }
+                let channel = if streamed {
+                    let (req_rx, resp_tx) = hp.stream(sid);
+                    let head = RespMsg::Head {
+                        status: 200,
+                        headers: Vec::new(),
+                        own_server: true,
+                    };
+                    assert!(resp_tx.try_send(head).is_ok());
+                    // 上流の応答の終わり（要求の本文のチャネルは開いたまま）
+                    drop(resp_tx);
+                    for _ in 0..4 {
+                        hp.turn();
+                    }
+                    assert!(hp.h.proxy_streams.contains_key(&sid), "{ctx} {i}");
+                    Some(req_rx)
+                } else {
+                    let status = [h3::Header::new(b":status", b"403")];
+                    hp.h.h3_conn
+                        .as_mut()
+                        .unwrap()
+                        .send_response(&mut hp.h.conn, sid, &status, true)
+                        .unwrap();
+                    None
+                };
+                assert!(hp.h.conn.stream_fin_written(sid), "{ctx} {i}");
+                // クライアントが応答を読み、ACK する
+                let mut got: HashMap<u64, B650Received> = HashMap::new();
+                hp.client_receive(&mut got, None);
+                assert!(
+                    got.get(&sid).is_some_and(|r| r.2),
+                    "{ctx} {i}: no response FIN"
+                );
+                if let Some(req_rx) = channel {
+                    // 上流のタスクが要求の本文を要らなくなる
+                    drop(req_rx);
+                    hp.turn();
+                    assert!(!hp.h.proxy_streams.contains_key(&sid), "{ctx} {i}");
+                } else {
+                    // 応答の後で本文が届く
+                    hp.send_client_body(sid, b"late body", false);
+                    hp.turn();
+                }
+                assert_eq!(
+                    hp.h.conn.stats().stopped_stream_count_local,
+                    stopped + i as u64 + 1,
+                    "{ctx} {i}: veil did not stop reading"
+                );
+                // STOP_SENDING を受けたクライアントがリセットする
+                hp.pump();
+                hp.turn();
+                hp.pump();
+            }
+            hp.turn();
+            hp.pump();
+            assert_eq!(
+                (hp.client.peer_streams_left_bidi(), entries(&hp)),
+                (16, base),
+                "{ctx}: stream credit and quiche h3 entries after {N} requests"
+            );
+            assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+        }
+    }
+
+    /// B-708: veil が応答の FIN を書いた後、クライアントに届く前にクライアントが要求をやめた（STOP_SENDING。ブラウザの
+    /// 取り消し）ストリームを quiche が片付けず、ストリームのクレジットが戻らなかった。quiche は STOP_SENDING を受けた
+    /// ストリームを書ける側の表に入れ（応答を書き続けるアプリケーションに `StreamStopped` を知らせるため）、表に入った
+    /// ストリームを ACK では片付けない。FIN を書き終えた veil はそのストリームをもう見ないので、`initial_max_streams_bidi`
+    /// （16）件で接続は新しい要求を開けなくなった（17 件目が StreamLimit）。応答は veil の h3 の接続で即時に送るもの
+    /// （B-368 の枝と同じ）と、本文を待たずに中継する要求の応答の経路（`drive_proxy_streams`）で書くもの。GET の要求は
+    /// FIN まで届いている
+    #[test]
+    fn b708_requests_stopped_before_the_response_keep_the_connection_usable() {
+        use crate::http3_stream::RespMsg;
+        const N: usize = 48;
+        fn entries(hp: &HandlerPair) -> usize {
+            hp.h.h3_conn.as_ref().unwrap().stream_entries()
+        }
+        for streamed in [false, true] {
+            let ctx = if streamed {
+                "drive_proxy_streams"
+            } else {
+                "send_response"
+            };
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let base = entries(&hp);
+            let stopped = hp.h.conn.stats().stopped_stream_count_remote;
+            let req = [
+                h3::Header::new(b":method", b"GET"),
+                h3::Header::new(b":scheme", b"https"),
+                h3::Header::new(b":authority", b"localhost"),
+                h3::Header::new(b":path", b"/"),
+            ];
+            for i in 0..N {
+                let sid = match hp.ch3.send_request(&mut hp.client, &req, true) {
+                    Ok(sid) => sid,
+                    Err(e) => panic!(
+                        "{ctx}: request {i} refused: {e:?} (stream credit {}, quiche h3 entries {})",
+                        hp.client.peer_streams_left_bidi(),
+                        entries(&hp)
+                    ),
+                };
+                hp.pump();
+                // 見出しはサーバの h3 から直に取り出す（veil の分類の代わり）
+                let sh3 = hp.h.h3_conn.as_mut().unwrap();
+                loop {
+                    match sh3.poll(&mut hp.h.conn) {
+                        Ok((id, h3::Event::Headers { .. })) if id == sid => break,
+                        Ok(_) => continue,
+                        Err(e) => panic!("{ctx}: server poll: {e:?}"),
+                    }
+                }
+                let channels = if streamed {
+                    let (req_rx, resp_tx) = hp.stream(sid);
+                    let head = RespMsg::Head {
+                        status: 200,
+                        headers: Vec::new(),
+                        own_server: true,
+                    };
+                    assert!(resp_tx.try_send(head).is_ok());
+                    // 上流の応答の終わり
+                    drop(resp_tx);
+                    for _ in 0..4 {
+                        hp.turn();
+                    }
+                    Some(req_rx)
+                } else {
+                    let status = [h3::Header::new(b":status", b"403")];
+                    hp.h.h3_conn
+                        .as_mut()
+                        .unwrap()
+                        .send_response(&mut hp.h.conn, sid, &status, true)
+                        .unwrap();
+                    hp.turn();
+                    None
+                };
+                assert!(hp.h.conn.stream_fin_written(sid), "{ctx} {i}");
+                // 応答はまだサーバの quiche の中にある。クライアントが取り消す（STOP_SENDING だけを渡す）
+                hp.client
+                    .stream_shutdown(sid, quiche::Shutdown::Read, 0x10c)
+                    .unwrap();
+                hp.deliver_client();
+                // `stream_capacity` などで確かめない（StreamStopped を返すときにストリームを片付けてしまう）
+                assert_eq!(
+                    hp.h.conn.stats().stopped_stream_count_remote,
+                    stopped + i as u64 + 1,
+                    "{ctx} {i}: the STOP_SENDING did not arrive"
+                );
+                // サーバが RESET_STREAM を送り、クライアントが ACK する
+                for _ in 0..2 {
+                    hp.turn();
+                    hp.pump();
+                }
+                drop(channels);
+                if streamed {
+                    hp.turn();
+                    assert!(!hp.h.proxy_streams.contains_key(&sid), "{ctx} {i}");
+                }
+            }
+            hp.turn();
+            hp.pump();
+            assert_eq!(
+                (hp.client.peer_streams_left_bidi(), entries(&hp)),
+                (16, base),
+                "{ctx}: stream credit and quiche h3 entries after {N} requests"
+            );
+            assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+        }
+    }
+
     /// F-360 の試験の舞台（[`f360_fill_then_park`]）: クライアントの MAX_DATA（16 KiB）を使い切った大きな応答 A と、
     /// その後ろで見出しが送り直しを待つ B
     struct F360Parked {

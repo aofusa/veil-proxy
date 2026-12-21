@@ -273,9 +273,140 @@ quiche へ渡した。まだ送っていない・ACK を受けていないこと
 （`stream_shutdown(Write)`）でも相手の STOP_SENDING でもないときだけ `true`。quiche が持っていないストリーム（開いていない・
 片付けた）は `false`。`grep -n 'veil:' src/lib.rs` の `stream_fin_written`。
 
+### 15. `src/stream/mod.rs`・`src/lib.rs`・`src/h3/mod.rs`: トランスポートが片付けたストリームの h3 の項目を消す（B-695、0.24.9-veil.5）
+
+h3 の層の `Connection::streams`（ストリームごとの `h3::stream::Stream`。PRIORITY_UPDATE の値も持つ）の項目を消すのは、送る側の
+5 か所（`send_headers` の 2 つ・`do_send_body`〈`send_body`・`send_body_zc`〉の 2 つ・`send_grease_frames`）の「受け取る側が
+終わっていれば」（`stream_finished`）だけだった。そこを通らずに終わるストリーム（見出しの前・後に相手がリセットした要求、要求の
+本文が終わる前に応答の FIN を書いた要求、アプリケーションがトランスポートの `stream_shutdown` で閉じた要求、クライアントの役の
+要求）の項目は、トランスポートのストリームが片付いた（`StreamMap::collect`）後も接続が終わるまで残った。相手はリセットを送るだけで
+サーバのメモリを増やせた（veil の確かめで 256 本のリセットで 260 項目）。
+
+- `stream::Stream::h3_released`（既定は偽）: h3 の層がこのストリームの項目を持たない印。
+- `Connection::stream_finished_release()`（`pub(crate)`）: 上の 5 か所で `stream_finished()` の代わりに呼ぶ。探しは同じ 1 回、
+  戻り値も同じで、真のときに印を付ける。ただし相手がリセットしたストリーム（`RecvBuf::is_reset()`。RESET_STREAM を受けたか。
+  読み 1 回と分岐 1 回）には付けない。読んでいないリセットでも `stream_finished()` は真になり、h3 の `poll()` がリセットを
+  読むときに項目を作り直すので、リセットされたストリームは読んだかに依らず片付けで知らせる。リセットされていなければ、
+  読んでいない本文の残る受け取る側は終わっていない（`stream_finished()` が偽）ので印は付かない。
+- `StreamMap::collect()`: `set_report_unreleased(true)` のとき（h3 の `send_settings()` が入れる。既定は切）、印の無い
+  ストリームの ID を `unreleased_collected` に積む。普通に終わった要求は積まない（分岐 1 つ）。
+- `h3::Connection::poll()` が最後に `Done` を返す直前（アプリケーションは `Done` まで呼ぶので、イベントの束ごとに 1 回）: 積まれて
+  いれば（`has_unreleased_collected()`。読み 1 回と分岐 1 回）取り出して `streams` から消す（`#[cold]
+  forget_collected_streams()`）。PRIORITY_UPDATE の値は項目と一緒に消える。始めの `local_error` での `Done`（接続を閉じた後）
+  では消さない（項目は接続と一緒に消える）。片付けから消すまでの間に残る項目は、遅れて来た `send_*()` を誤り（トランスポートが
+  ストリームを知らない `InvalidStreamState`。その枝が項目を消す）にするだけで、片付いた ID への PRIORITY_UPDATE は upstream のまま
+  `is_collected()` で捨てる。`finished_streams`（まだ返していない Finished のイベント）は消さない（`poll()` が 1 つずつ返し、
+  `Done` の前に空になる。消すとアプリケーションが待つ Finished が届かない）。
+- `process_frame()` の `Frame::PriorityUpdateRequest`: 項目を作り直す（応答を終えて項目を消した、まだ片付いていない
+  ストリームへの PRIORITY_UPDATE）ときは、トランスポートのストリームの印を消す。片付いた ID への PRIORITY_UPDATE は
+  upstream のまま `is_collected()` で捨て、まだ開いていない ID の項目は upstream の検査（`max_streams_bidi() * 4` を超えない）で
+  ストリームの数の上限（と、その 1 つ先の ID）までに限られる。
+- `h3::Connection::stream_entries()`（`#[doc(hidden)]`）: 項目の数。veil の単体の試験だけが使う（データの経路では呼ばない）。
+- 試験: `h3::tests` の `b695_*`（`grep -n 'B-695' src/h3/mod.rs`）。
+
+普通に終わる要求に足したのは、消す所の印の書き込み 1 つとリセットの確かめ（読み 1 回と分岐 1 回）、`collect()` の分岐 1 つ、
+`poll()` の束ごとの読み 1 回と分岐 1 回、`Stream::new()` の印の初期化（veil の h3_file_3b の命令数は B-695 の「費用」）。再適用は
+`grep -rn 'B-695' src/` と、消す 5 か所の `grep -n 'stream_finished_release' src/h3/mod.rs`。upstream がトランスポートの片付けを
+h3 の層へ伝えるようになったら外す。
+
+### 16. `src/stream/mod.rs`・`src/lib.rs`: 読むのをやめたストリームを、受け取る側が後で終わったときに片付ける（B-700、0.24.9-veil.5）
+
+トランスポートがストリームを片付ける（`StreamMap::collect()`。相手が開いたストリームならクレジットを返す）のは、こちらの送ったもの
+（STREAM の FIN・RESET_STREAM）の ACK を受けたとき、アプリケーションが読んだとき（`stream_recv()`）、送る側の `StreamStopped` を
+返したときだけで、受けた RESET_STREAM・STREAM（FIN）では片付けない。アプリケーションが読むのをやめた（`stream_shutdown(Read)`。
+STOP_SENDING）ストリームは読めるようにならないので、送る側の FIN が ACK された後で受け取る側が終わる（相手の RESET_STREAM・FIN）
+と、どこも片付けず、相手のクレジットが戻らない。そうした要求が `initial_max_streams_bidi` 件に達した接続は、新しい要求を開けなくなる
+（相手の `stream_send()` が `StreamLimit`）。相手が開いた単方向のストリームを h3 の層が読み捨てた（知らない型）場合も同じ。
+
+- `stream::Stream::is_drained_and_complete()`: 読むのをやめていて（`RecvBuf::is_draining()`）、両方の側が終わり（`is_complete()`）、
+  送る側がリセットされていない（`SendBuf::is_shutdown()`・`is_stopped()` が偽。送る側を FIN で終え、その ACK を受けた）か、送る側の
+  RESET_STREAM の ACK を受けた（`SendBuf::is_reset_acked()`。17 で足した。相手が止めた送る側は、アプリケーションに知らせた後だけ）。
+  送る側をリセットしたストリームは、こちらの RESET_STREAM の ACK の前には片付けない（片付けた後に失われた RESET_STREAM は
+  送り直さない）。その ACK で片付くか、ACK の後に受け取る側が終わればここで片付く（相手の STOP_SENDING で quiche がリセットした
+  ものの片付けは 17）。
+- `process_frame()` の `Frame::Stream`: 読むのをやめていたストリーム（`was_draining` の枝の中。普通のストリームは通らない）で、
+  受けた STREAM で上が真になれば片付ける（ストリームを探し直す 1 回は、この枝の中だけ）。
+- `process_frame()` の `Frame::ResetStream`: 受けたリセットで上が真になれば片付ける。
+- `stream_shutdown(Read)`: 受け取る側が既に FIN を受けていて（STOP_SENDING を送らない）、上が真なら片付ける（この後に届く
+  フレームは無い）。
+- 試験: `src/tests.rs` の `b700_*`（終わり方の順ごと）と `h3::tests` の `b700_*`（`grep -rn 'B-700' src/`）。
+
+普通に終わる要求（要求の FIN を受けた後に応答の FIN の ACK を受ける）は、足した 3 か所のどれも通らない（読むのをやめていない
+ストリームの STREAM は `was_draining` の枝に入らず、RESET_STREAM を受けず、`stream_shutdown()` を呼ばない）。upstream が受けた
+フレームで片付けるようになったら外す。
+
+### 17. `src/lib.rs`・`src/stream/mod.rs`・`src/stream/send_buf.rs`: 相手が止めたストリームを、こちらの RESET_STREAM の ACK で片付ける（B-708、0.24.9-veil.5）
+
+STOP_SENDING を受けると、quiche は送る側をリセットし（`SendBuf::stop()`。送る側はその場で「終わった」になる）、RESET_STREAM を積み、
+ストリームが書けない（`is_writable()` が偽）なら書ける側の表（`writable`）に入れる（書き続けるアプリケーションに `StreamStopped`
+を知らせるため）。表に入った止められたストリームは、STREAM の ACK でも RESET_STREAM の ACK でも片付けない（アプリケーションの
+`stream_capacity()`・`stream_send()`・`stream_writable_next()` などが `StreamStopped` を返すときに片付ける）。FIN を書いた
+ストリームは書けないので必ず表に入るが、FIN を書き終えたアプリケーション（veil・quiche の h3 の層）はそのストリームをもう見ない。
+応答の FIN を書いた後、その ACK の前に相手が STOP_SENDING を送ると、ストリームは接続が終わるまで残り、相手のストリームのクレジットも
+戻らなかった（そうした要求が `initial_max_streams_bidi` 件に達した接続は、新しい要求を開けない）。ブラウザが届く前の応答を取り消す
+（GET の応答の FIN を書いた後の STOP_SENDING）、読むのをやめた要求（16）を相手が STOP_SENDING と RESET_STREAM で取り消す、の
+どちらでも起きる。
+
+- `process_frame()` の `Frame::StopSending`: アプリケーションが FIN を書いていた（`SendBuf::is_fin()` を `stop()` の前に読む。
+  `stop()` は終わりの位置を決めるので、後では常に真）ストリームは表に入れない。アプリケーションの `Shutdown::Write` の後に届いた
+  STOP_SENDING も同じ（`reset()` が終わりの位置を決めている。アプリケーションはもう書かない）。
+- `recv_single()` の STREAM の ACK: 相手が止めたストリーム（`SendBuf::is_stopped()`）は片付けない（upstream は表に入ったものだけを
+  除いていた）。上で表に入らなくなったストリームを、最初の STREAM の ACK が RESET_STREAM の ACK より前に片付けないため（失われた
+  RESET_STREAM は、ストリームが無ければ積み直さない）。止められたストリームは、RESET_STREAM の ACK（表に入っていなければ）か、
+  アプリケーションが `StreamStopped` を受ける所か、終わりを読む所（`stream_recv()`）か、受け取る側が後で終わったときの 16 の所
+  （下の印があり、知らせた後）で片付く。`is_linked()` を読むためだけの
+  `Arc` の複製（参照の数の増減 2 つ）を消した。
+- `recv_single()` の RESET_STREAM の ACK: 片付けられないとき（受け取る側がまだ終わっていない・読めるものが残る・表に入っている）は
+  `SendBuf::set_reset_acked()` で ACK を受けたことを記す（送る側に送り直すものは残らない）。
+- `SendBuf::reset_acked`（既定は偽）と `is_reset_acked()`。`Stream::is_drained_and_complete()`（16）がこれを送る側の終わりとして
+  受け入れる。読むのをやめたストリームで、こちらの RESET_STREAM の ACK の後に受け取る側が終わる順（相手が止めた・アプリケーションの
+  `Shutdown::Write`）も、終わったときに片付く。
+- `stream_capacity()`（`stream_writable()` も通る）と `stream_send()`・`stream_send_zc()`（`stream_do_send()`）: `StreamStopped` を
+  返すときに片付けない（受け取る側が終わっていない・読めるものが残る）なら、表から外す（`StreamMap::unlink_stopped()`。
+  `#[cold]`・`#[inline(never)]` の関数で、ストリームを引き直して `remove_writable()` を呼ぶ。`collect()` と同じく表と ID だけを取る。
+  呼ぶ側の枝に書く形と `Connection` 全体を取る形は、`stream_capacity()` の保存するレジスタが増え、止められていないときの経路にも
+  命令が足された。この形で `stream_capacity()` と `stream_send_zc()`（h3 の `send_body_zc()` の中）の止められていない経路は
+  元のまま、`stream_send()` の経路はレジスタの移しと読み直しの 2 命令が増える。B-708 の「費用」）。表は知らせるためのもの
+  なので、表に入った止められたストリーム ＝ アプリケーションにまだ知らせていないもの、になる。知らせた後は RESET_STREAM の
+  ACK の枝（受け取る側が終わっていれば）か、上の印で 16 の所（受け取る側が後で終われば）が片付ける。外さなかった頃は、
+  アプリケーションが見た後に読むのをやめ、相手が ACK と自分の RESET_STREAM を 1 つのパケットで返す普通の順（veil が
+  書いている応答を止められたとき）で、どこも片付けなかった（パケットのフレームを先に処理し、ACK されたフレームを後で処理する
+  ので、RESET_STREAM のときには印が無く、ACK のときには表に入っている）。
+- `Stream::is_drained_and_complete()`: 止められた送る側は、印に加えて表に入っていない（知らせた）ときだけ終わりとみなす。この
+  fork が足した片付け（16 の 3 か所。印の有る無しによらない）は、送る側が止められたことをアプリケーションにまだ知らせていない
+  ストリームを片付けない（片付ければ、まだ書いているアプリケーションは `StreamStopped` の代わりに `InvalidStreamState`・`Done` を
+  受ける）。そうしたストリームは、アプリケーションが次に見たとき（`StreamStopped` を返し、両方の側が終わっていれば片付ける）に
+  片付く。upstream の、アプリケーションが受け取る側の終わりを読んだとき（`stream_recv()`）の片付けは変えていないので、知らせる前に
+  終わりを読んだアプリケーションは、その後に `InvalidStreamState`・`Done` を受ける（upstream と v0.11.0 と同じ）。
+- upstream の試験 `stop_sending_stream_ack_race` は、FIN を書いたストリームでも `writable()` が返すことを確かめていた。サーバが
+  ストリームを開けたままにする形にした（書き続けるアプリケーションの競合を確かめる元の目的は保つ）。
+- 試験: `src/tests.rs` の `b708_*`（止められたストリームの状態 5 つ〈知らせる前・`stream_capacity()` で知らせた・`stream_send()` で
+  知らせた・`stream_writable_next()` で取り出して知らせた・FIN 済み〉× 受け取る側の終わる時 3 つ × 読むか読み捨てるかの 30 通りを、
+  各段の後にアプリケーションが見る形でも回す。失われた RESET_STREAM の送り直し 4 通り、256 本、知らせた後の ACK と RESET_STREAM の
+  1 つのパケット、アプリケーションの `Shutdown::Write` の ACK の後の終わり）と `b700_peer_stop_then_reset_returns_the_credit`、
+  `h3::tests` の `b708_*`（`grep -rn 'B-708' src/`）。
+
+upstream から見える違いは 2 つ: `writable()`・`stream_writable_next()` は、FIN を書いた後に止められたストリームを返さない（上の
+試験の形を変えた）。一度 `StreamStopped` を返した止められたストリームも返さなくなる（upstream は片付くまで返し続け、
+`stream_capacity()` も `StreamStopped` を返し続けた。ここでは、知らせた後に RESET_STREAM の ACK などで片付けば、その後は
+`InvalidStreamState`・`Done`）。veil と quiche の h3 の層は 2 回目を待たない: veil は最初の `StreamStopped` で応答を終え
+（`end_stream_on_send_error`・送りかけの応答の表から外す）、`reset_send_side` の `stream_capacity()` も同じ周回の中でまだ片付いて
+いないストリームに `StreamStopped` を受けて戻る。h3 の層の `send_headers`・`do_send_body` は受け取る側が終わっていれば自分の項目を
+消し、残る項目は片付けのときに 15 で消える。
+
+変えずに残すもの（upstream のまま）: アプリケーションの `Shutdown::Write` のストリーム（相手が止めていない）は、STREAM の ACK で
+RESET_STREAM の ACK より前に片付くことがある。アプリケーションが終わりを読んだとき（`stream_recv()`）と `StreamStopped` を返した
+ときも、RESET_STREAM の ACK を待たずに片付ける。どれも、その後に失われた RESET_STREAM は送り直さない（相手の受け取る側が終わらない
+だけで、こちらの状態は残らない）。
+
+普通の要求（相手が止めない）は、STOP_SENDING の処理・RESET_STREAM の ACK の枝・`StreamStopped` を返す枝・止められた送る側の判定を
+通らない。STREAM の ACK の枝は `Arc` の複製と表の印の読みが `is_stopped()` の読み 1 つに替わる。足したのは `Stream::new()` の印の
+初期化だけ（veil の h3_file_3b の命令数は B-708 の「費用」）。upstream が FIN を書いた止められたストリームを表に入れなくなり、
+知らせたストリームを表から外し、RESET_STREAM の ACK を受け取る側の終わりの後まで覚えるようになったら外す。
+
 ## 追従手順
 
-quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜14 を再適用する
+quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜17 を再適用する
 （`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -rn 'veil:' src/`
 で該当箇所が見つかる）。
 upstream がこの挙動を既定にした場合は vendoring を撤去し `[patch.crates-io]` を消す。
@@ -293,7 +424,7 @@ path 依存になると cargo が lint を抑制しなくなるため veil の�
 
 veil を crates.io に出すため、`[patch.crates-io]` で差し替えるのをやめ、別のパッケージとして公開する。
 
-- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11・12・13・14）。
+- `Cargo.toml`: パッケージ名 `veil-proxy-quiche`・版 `0.24.9-veil.5`（`[lib] name = "quiche"` はそのまま。veil.2 は上の 5、veil.3 は上の 6、veil.4 は上の 7、veil.5 は上の 8・9・10・11・12・13・14・15・16・17）。
   既定の feature を空にした（`boringssl-vendored` は取り込んでいない `deps/boringssl` を要るため）。
   `[lints]` で veil の clippy（`-D warnings`）の対象から外す。
 - `rustfmt.toml`: `disable_all_formatting = true`（path 依存になり、veil の `cargo fmt` の対象に入ったため）。
