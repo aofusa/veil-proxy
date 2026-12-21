@@ -1210,7 +1210,11 @@ pub struct EndpointSet {
     /// 健康なエンドポイントの添字（優先度 0 のうち健康なもの。全滅なら全員＝パニック）
     pub healthy: Vec<usize>,
     pub rr: AtomicUsize,
+    /// `weights` の和。`healthy` の数と同じなら重みは全部等しい（単純なラウンドロビン）
     pub total_weight: u64,
+    /// `healthy` と同じ並びの各エンドポイントの重みを、それらの重みの最大公約数で割ったもの（1 以上。Linkerd の宛先は
+    /// 全部 10000 なので 1 になる。B-710）
+    pub weights: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -1301,15 +1305,22 @@ impl EndpointSet {
             // パニックモード（全員を対象にする。Envoy の healthy_panic_threshold）
             healthy = (0..endpoints.len()).collect();
         }
-        let total_weight = healthy
+        // 重みを最大公約数で割る（等しい重み〈Linkerd の 10000 ずつ〉は重みの無い場合と同じになる。B-710）
+        let g = healthy
             .iter()
-            .map(|&i| endpoints[i].weight.max(1) as u64)
-            .sum();
+            .fold(0u32, |g, &i| gcd(g, endpoints[i].weight.max(1)))
+            .max(1);
+        let weights: Vec<u32> = healthy
+            .iter()
+            .map(|&i| endpoints[i].weight.max(1) / g)
+            .collect();
+        let total_weight = weights.iter().map(|&w| w as u64).sum();
         EndpointSet {
             endpoints,
             healthy,
             rr: AtomicUsize::new(0),
             total_weight,
+            weights,
         }
     }
 
@@ -1332,6 +1343,13 @@ impl EndpointSet {
         self.rr = AtomicUsize::new(prev.rr.load(Ordering::Relaxed));
         self
     }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 impl ClusterSlot {

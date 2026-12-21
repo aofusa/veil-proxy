@@ -85,8 +85,11 @@ B-704 の修正の後の実行（integ/v0120-crl 2bdbbce1。実行 50630560834�
   1797806664 -> 1797806720)`）。failure accrual の確かめが `17/20 (warm-up: 172 requests, 23 from the failing endpoint (500),
   0 other)` で落ちた。直した台本が数えを出したので、外した上流が 30 秒外れたままになっていないことが見えた（B-710 は
   未解決に戻した。製品の側の原因を調べる）。
+- 原因は veil の上流の選択（`upstream::pick`）だった（2026-12-21。B-710 を書き直した）: Linkerd の重み 10000 で `rr_pick` の
+  選び直しが外れた方に留まり、最後の 1 行が `usable` を見ずに選んだ。エンドポイントの並び次第でプロセスの約半分で起き、
+  外れている間の選択の約 1 割が外れた方へ行った（main の調べの実行 50696355911。並べた 3 本のうち 1 本）。
 
 ## 関連
 
-- B-704（このジョブの最初の実行で見つかった退行。修正と一緒に票が入る）・B-710（Linkerd の failure accrual の確かめの台本の前提）・B-712（Linkerd の証明書の更新の確かめの台本の穴）・[F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
+- B-704（このジョブの最初の実行で見つかった退行。修正と一緒に票が入る）・B-710（メッシュの上流の選択が外れたエンドポイントを返した。Linkerd の failure accrual の確かめで見つかった）・B-712（Linkerd の証明書の更新の確かめの台本の穴）・[F-225](F-225-mesh-conformance-perf-harness.md)（台本を作った）・[F-364](F-364-ci-manual-run-on-branch.md)（main へ入れる前の
   枝を GitHub で検証する）・B-646（この確認が要った束。Proxy-Wasm の属性の束と一緒に入る）

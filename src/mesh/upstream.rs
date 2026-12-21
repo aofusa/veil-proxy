@@ -202,17 +202,21 @@ pub fn pick(
         return Err(ResponseFlag::NoHealthyUpstream);
     }
     let now = super::httpcore::now_ms();
-    let usable = |i: usize| {
-        let e = &eps.endpoints[i];
-        !e.is_ejected(now) && !exclude.contains(&e.addr)
-    };
+    // どの方式も、使える（外れていない・`exclude` に無い）エンドポイントがある間は使えないものを返さない。全部使えない
+    // ときだけ使えないものを返す（パニック。B-710）
     let n = eps.healthy.len();
     let idx = if n == 1 {
         eps.healthy[0]
     } else if let Some(h) = hash {
-        // 一貫性ハッシュ（jump consistent hash。リング・Maglev の代わり）
+        // 一貫性ハッシュ（jump consistent hash。リング・Maglev の代わり）。選んだものが使えなければ並びの次の使えるものへ
+        // （ほかの鍵は自分のエンドポイントのまま）
         let b = jump_hash(h, n as i32) as usize;
-        eps.healthy[b]
+        let i = eps.healthy[b];
+        if usable(&eps, i, now, exclude) {
+            i
+        } else {
+            next_usable(&eps, b, now, exclude).unwrap_or(i)
+        }
     } else {
         match cfg.lb {
             LbPolicy::LeastRequest => {
@@ -220,7 +224,7 @@ pub fn pick(
                 let mut best = None;
                 for _ in 0..2 {
                     let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
-                    if !usable(i) {
+                    if !usable(&eps, i, now, exclude) {
                         continue;
                     }
                     let a = eps.endpoints[i].state.active.load(Ordering::Relaxed);
@@ -231,18 +235,18 @@ pub fn pick(
                 }
                 match best {
                     Some((i, _)) => i,
-                    None => rr_pick(&eps, &usable),
+                    None => rr_pick(&eps, now, exclude),
                 }
             }
             LbPolicy::Random => {
                 let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
-                if usable(i) {
+                if usable(&eps, i, now, exclude) {
                     i
                 } else {
-                    rr_pick(&eps, &usable)
+                    rr_pick(&eps, now, exclude)
                 }
             }
-            _ => rr_pick(&eps, &usable),
+            _ => rr_pick(&eps, now, exclude),
         }
     };
     let ep = &eps.endpoints[idx];
@@ -265,31 +269,69 @@ pub fn pick(
     })
 }
 
-fn rr_pick(eps: &EndpointSet, usable: &dyn Fn(usize) -> bool) -> usize {
+/// 使える（外れ値検出で外れていない・`exclude` に無い）エンドポイントか。閉包にせず値で渡す（`&dyn Fn` で渡すと閉包の中身を
+/// 毎回スタックに作り、使えないものの無い選択にも命令が載る。B-710）。
+#[inline(always)]
+fn usable(eps: &EndpointSet, i: usize, now: u64, exclude: &[SocketAddr]) -> bool {
+    let e = &eps.endpoints[i];
+    !e.is_ejected(now) && !exclude.contains(&e.addr)
+}
+
+/// ラウンドロビン（重みがあれば重み付き。重みは最大公約数で割ってあり、等しければ単純なラウンドロビン）の次の 1 つ。
+/// 使えなければ、使えるものの中から重みに比例して選ぶ（[`usable_by_weight`]）。使えるものが無ければ次の 1 つ（パニック）。
+fn rr_pick(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> usize {
     let n = eps.healthy.len();
-    // 重み付き（重みが全部 1 なら単純なラウンドロビン）
-    let weighted = eps.total_weight != n as u64;
-    for _ in 0..n {
-        let i = if weighted {
-            let mut r = (eps.rr.fetch_add(1, Ordering::Relaxed) as u64) % eps.total_weight.max(1);
-            let mut pick = eps.healthy[0];
-            for &h in &eps.healthy {
-                let w = eps.endpoints[h].weight.max(1) as u64;
-                if r < w {
-                    pick = h;
-                    break;
-                }
-                r -= w;
+    let c = eps.rr.fetch_add(1, Ordering::Relaxed);
+    let i = if eps.total_weight != n as u64 {
+        // 重み付き: 各エンドポイントが重みの数だけ続けて選ばれる（大きな重みは偏って続く。B-710）
+        let mut r = (c as u64) % eps.total_weight.max(1);
+        let mut pick = eps.healthy[0];
+        for (&h, &w) in eps.healthy.iter().zip(&eps.weights) {
+            let w = w as u64;
+            if r < w {
+                pick = h;
+                break;
             }
-            pick
-        } else {
-            eps.healthy[eps.rr.fetch_add(1, Ordering::Relaxed) % n]
-        };
-        if usable(i) {
-            return i;
+            r -= w;
+        }
+        pick
+    } else {
+        eps.healthy[c % n]
+    };
+    if usable(eps, i, now, exclude) {
+        return i;
+    }
+    usable_by_weight(eps, now, exclude).unwrap_or(i)
+}
+
+/// 使えるエンドポイントから、重みに比例して 1 つ選ぶ（健康な並びを 1 回だけ走査する重み付きの貯留抽出。確保しない）。
+/// 使えるものが無ければ `None`。選んだものが使えなかったときだけ通る。
+#[cold]
+#[inline(never)]
+fn usable_by_weight(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> Option<usize> {
+    let mut total = 0u64;
+    let mut pick = None;
+    for (&h, &w) in eps.healthy.iter().zip(&eps.weights) {
+        if !usable(eps, h, now, exclude) {
+            continue;
+        }
+        let w = w as u64;
+        total += w;
+        if super::httpcore::rand_u64() % total < w {
+            pick = Some(h);
         }
     }
-    eps.healthy[eps.rr.fetch_add(1, Ordering::Relaxed) % n]
+    pick
+}
+
+/// 健康な並びの `b` 番目の次から順に見て、最初の使えるエンドポイント（一貫性ハッシュの選んだものが使えないとき）。
+#[cold]
+#[inline(never)]
+fn next_usable(eps: &EndpointSet, b: usize, now: u64, exclude: &[SocketAddr]) -> Option<usize> {
+    let n = eps.healthy.len();
+    (1..n)
+        .map(|k| eps.healthy[(b + k) % n])
+        .find(|&i| usable(eps, i, now, exclude))
 }
 
 fn jump_hash(mut key: u64, buckets: i32) -> i32 {
@@ -820,6 +862,179 @@ mod tests {
         p.begin();
         p.end(false, false);
         assert_eq!(state(&s, good), (0, false));
+    }
+
+    /// 重み付きのエンドポイント（`(アドレス, 重み)` の並び）のクラスタ
+    fn weighted_slot(eps: &[(&str, u32)], lb: LbPolicy) -> ClusterSlot {
+        let s = slot_with(vec![], lb);
+        s.endpoints.store(Arc::new(EndpointSet::new(
+            eps.iter()
+                .map(|(a, w)| {
+                    let mut e = MeshEndpoint::new(a.parse().unwrap());
+                    e.weight = *w;
+                    e
+                })
+                .collect(),
+        )));
+        s
+    }
+
+    /// エンドポイントを外れたことにする（外れ値検出の 30 秒の代わりに、ずっと）
+    fn eject(s: &ClusterSlot, a: SocketAddr) {
+        let eps = s.endpoints.load();
+        let e = eps.endpoints.iter().find(|e| e.addr == a).unwrap();
+        e.state.ejected_until_ms.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    const POLICIES: [LbPolicy; 3] = [
+        LbPolicy::LeastRequest,
+        LbPolicy::Random,
+        LbPolicy::RoundRobin,
+    ];
+
+    /// B-710: Linkerd の宛先は全部の重みが 10000。外れた（または `exclude` の）エンドポイントは、使えるものがある間は
+    /// LEAST_REQUEST・RANDOM・ROUND_ROBIN・一貫性ハッシュのどれでも選ばれない。並びの両方の順と、ラウンドロビンの位置の
+    /// 両方の範囲（直す前は 10000 ずつの範囲で、外れた方の範囲にいると同じ方を続けて試し、最後の 1 行が偶奇で選んで
+    /// 外れた方へ送った）で確かめる
+    #[test]
+    fn pick_never_returns_an_unusable_endpoint_with_linkerd_weights() {
+        let good: SocketAddr = "10.0.0.1:80".parse().unwrap();
+        let bad: SocketAddr = "10.0.0.2:80".parse().unwrap();
+        let orders = [
+            [("10.0.0.1:80", 10000), ("10.0.0.2:80", 10000)],
+            [("10.0.0.2:80", 10000), ("10.0.0.1:80", 10000)],
+        ];
+        let ex = [bad];
+        for order in orders {
+            for lb in POLICIES {
+                for ejected in [true, false] {
+                    let s = weighted_slot(&order, lb);
+                    let exclude: &[SocketAddr] = if ejected {
+                        eject(&s, bad);
+                        &[]
+                    } else {
+                        &ex
+                    };
+                    let what = if ejected { "ejected" } else { "excluded" };
+                    for start in [0usize, 1, 5_000, 9_999, 10_000, 10_001, 15_000, 19_999] {
+                        s.endpoints.load().rr.store(start, Ordering::Relaxed);
+                        for _ in 0..200 {
+                            let p = pick(&s, None, None, exclude).unwrap();
+                            assert_eq!(
+                                p.addr, good,
+                                "{lb:?}: {what} endpoint picked (order {order:?}, rr {start})"
+                            );
+                        }
+                    }
+                    for h in 0..2_000u64 {
+                        let p = pick(&s, None, Some(h), exclude).unwrap();
+                        assert_eq!(
+                            p.addr, good,
+                            "hash {h}: {what} endpoint picked (order {order:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// B-710: 重みは健康なものの最大公約数で割る（等しい重みは重みの無い場合と同じ単純なラウンドロビンになる）
+    #[test]
+    fn endpoint_weights_are_divided_by_their_gcd() {
+        let w = |eps: &[(&str, u32)]| {
+            let s = weighted_slot(eps, LbPolicy::RoundRobin);
+            let e = s.endpoints.load();
+            (e.total_weight, e.weights.clone())
+        };
+        let (a, b, c) = ("10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80");
+        assert_eq!(w(&[(a, 10000), (b, 10000)]), (2, vec![1, 1]));
+        assert_eq!(w(&[(a, 30), (b, 10), (c, 30)]), (7, vec![3, 1, 3]));
+        assert_eq!(w(&[(a, 7), (b, 5)]), (12, vec![7, 5]));
+        assert_eq!(
+            w(&[(a, 0), (b, 0)]),
+            (2, vec![1, 1]),
+            "weight 0 counts as 1"
+        );
+        assert_eq!(w(&[(a, u32::MAX), (b, u32::MAX)]), (2, vec![1, 1]));
+        assert_eq!(w(&[(a, 10000)]), (1, vec![1]));
+        // 等しい重みは単純なラウンドロビン（1 つおき。以前は 10000 回ずつ続いた）
+        let s = weighted_slot(&[(a, 10000), (b, 10000)], LbPolicy::RoundRobin);
+        let p: Vec<SocketAddr> = (0..4)
+            .map(|_| pick(&s, None, None, &[]).unwrap().addr)
+            .collect();
+        assert!(p[0] != p[1] && p[0] == p[2] && p[1] == p[3], "{p:?}");
+    }
+
+    /// 重みの違うエンドポイント（3:1）と、外れたもの: 外れたものは選ばれず、ROUND_ROBIN は使えるものの重みの比（3:1）を
+    /// 保つ（外れたものの番のときは、使えるものの中から重みに比例して選ぶ）。一貫性ハッシュは、選んだものが使えれば
+    /// 外れる前と同じエンドポイント（ほかの鍵は動かない）
+    #[test]
+    fn weighted_pick_skips_unusable_endpoints_and_keeps_the_ratio() {
+        let (a, b, x) = ("10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80");
+        let xa: SocketAddr = x.parse().unwrap();
+        for order in [[(a, 30), (b, 10), (x, 30)], [(x, 30), (b, 10), (a, 30)]] {
+            for lb in POLICIES {
+                let s = weighted_slot(&order, lb);
+                let before: Vec<SocketAddr> = (0..500u64)
+                    .map(|h| pick(&s, None, Some(h), &[]).unwrap().addr)
+                    .collect();
+                eject(&s, xa);
+                let (mut na, mut nb) = (0, 0);
+                for _ in 0..4_200 {
+                    let p = pick(&s, None, None, &[]).unwrap();
+                    assert_ne!(
+                        p.addr, xa,
+                        "{lb:?}: ejected endpoint picked (order {order:?})"
+                    );
+                    if p.addr == a.parse().unwrap() {
+                        na += 1;
+                    } else {
+                        nb += 1;
+                    }
+                }
+                if lb == LbPolicy::RoundRobin {
+                    // 期待は B が 1,050（重みの番の 600 と、外れたものの番 1,800 の 4 分の 1）。標準偏差は約 18
+                    assert!(
+                        (950..=1150).contains(&nb),
+                        "3:1 not kept: a={na} b={nb} (order {order:?})"
+                    );
+                }
+                for (h, &prev) in before.iter().enumerate() {
+                    let now = pick(&s, None, Some(h as u64), &[]).unwrap().addr;
+                    assert_ne!(
+                        now, xa,
+                        "hash {h}: ejected endpoint picked (order {order:?})"
+                    );
+                    if prev != xa {
+                        assert_eq!(now, prev, "hash {h}: a key of a usable endpoint moved");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 全部使えない（外れた・`exclude`）ときは、今までどおり 1 つを返す（パニック）
+    #[test]
+    fn pick_with_every_endpoint_unusable_still_returns_one() {
+        let all: [SocketAddr; 2] = [
+            "10.0.0.1:80".parse().unwrap(),
+            "10.0.0.2:80".parse().unwrap(),
+        ];
+        for lb in POLICIES {
+            for w in [1, 10000] {
+                let s = weighted_slot(&[("10.0.0.1:80", w), ("10.0.0.2:80", w)], lb);
+                for _ in 0..50 {
+                    assert!(all.contains(&pick(&s, None, None, &all).unwrap().addr));
+                    assert!(all.contains(&pick(&s, None, Some(9), &all).unwrap().addr));
+                }
+                eject(&s, all[0]);
+                eject(&s, all[1]);
+                for _ in 0..50 {
+                    assert!(all.contains(&pick(&s, None, None, &[]).unwrap().addr));
+                    assert!(all.contains(&pick(&s, None, Some(9), &[]).unwrap().addr));
+                }
+            }
+        }
     }
 
     #[test]
