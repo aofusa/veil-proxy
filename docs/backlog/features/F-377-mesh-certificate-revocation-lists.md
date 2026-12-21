@@ -321,6 +321,23 @@ GitHub のランナーで確かめた（担当の共有機の確認〈20 回の�
   | 同上 | `mesh::envoy::sds::tests::sds_rejected_secret_on_another_file_is_installed_when_that_file_is_valid` | 信頼アンカーの比較（受け入れた秘密の更新が反映されない） |
   | MC: 名前の接頭辞で後片付けする | `mesh::xds::ads::tests::prune_keeps_sds_secrets_with_an_inline_name` | `an SDS secret named inline:... was pruned` |
 
+### 3 巡目の確認（2026-12-21。担当の共有機 aofish）
+
+- 3 巡目の木（土台 267c8358 + 3 巡目の変更。ログの名前の無害化の前）: fmt・clippy（`--all-targets -D warnings`。
+  full,mesh-istio,mesh-linkerd と mesh-istio,mesh-linkerd,epoll,wasm）が通り、単体の `mesh::`・`x509_san` の 102 件と
+  フィクスチャの 3 件が io_uring・epoll とも通る。
+- 20 回: 3 巡目の新しい・変えた単体の試験 19 件（SDS の見張りの 8 件・失効リストの並べ方と Envoy との違いの 6 件・
+  `x509_san` の 2 件・ADS の後片付けの 2 件・B-710 の 1 件）を io_uring・epoll で各 20 回、フィクスチャを各 20 回、全部通る。
+- ログの名前の無害化の後の木: main 225d19fd + B-710 の直しの上で、fmt・clippy の 2 組が通り、単体の `mesh::`・`x509_san`
+  （106 件）が io_uring・epoll とも通る。上の 18 件（B-710 の 1 件を除く）は B-710 の試験と一緒に io_uring・epoll で各 20 回、
+  全部通る。
+- 変異 MA・MB・MC（GitHub と同じ 3 つ。B-710 の変異と同じビルドで、別々の試験で捕まるものだけを組にした）: MA は
+  `crl_complete_list_is_used_before_a_newer_partitioned_list`（「order 0: Ok(())」）と
+  `crl_envoy_difference_leaf_with_crldp_uses_the_complete_list`（「order 0: Err(Server(InvalidCertificate(Revoked)))」）、MB は
+  `sds_rejected_newer_secret_keeps_watching_the_accepted_file`（「a new revocation in the accepted secret's file was not
+  applied」）と `sds_rejected_secret_on_another_file_is_installed_when_that_file_is_valid`（信頼アンカーの比較）、MC は
+  `prune_keeps_sds_secrets_with_an_inline_name`（「an SDS secret named inline:... was pruned」）だけが落ちた（GitHub と同じ）。
+
 ## 残り
 
 - (c) 結合した検証の既定の側の失効リスト（拒否のまま。Istio は使わない）。必要になったら、既定の側の失効リストを SDS の秘密の

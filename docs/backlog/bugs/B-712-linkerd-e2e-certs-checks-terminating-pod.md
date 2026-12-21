@@ -57,5 +57,5 @@
 
 ## 関連
 
-- [F-376](../features/F-376-mesh-e2e-on-kind-in-ci.md)（このジョブ）・[B-710](B-710-linkerd-e2e-failure-accrual-warm-up-not-counted.md)・
+- [F-376](../features/F-376-mesh-e2e-on-kind-in-ci.md)（このジョブ）・[B-710](B-710-mesh-pick-returns-unusable-endpoint.md)・
   F-225（台本）
