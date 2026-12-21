@@ -249,13 +249,20 @@ Closed ──(failure_threshold exceeded)──▶ Open
 
 - **Closed**: Normal operation. Failures are tracked in a sliding window.
 - **Open**: All requests are rejected immediately (fast-fail). After `open_duration_secs`, transitions to HalfOpen.
-- **HalfOpen**: A limited number of probe requests are allowed. On sufficient successes → Closed. On failure → Open again.
+- **HalfOpen**: A limited number of probe requests (`half_open_probes`) are sent to the server. On sufficient successes →
+  Closed. On failure → Open again. A probe whose request ends without a result (the client went away, or its request body
+  ended on the client side) is given back, so another request can probe. If the probes are used up and no result arrives
+  within `open_duration_secs`, the breaker stays HalfOpen and sends a new set of probes; the successes counted so far are
+  kept, so the results of slow probes (long responses, streams) still count when they arrive.
 
 When **all** servers in a pool have open circuit breakers, the pool falls back to healthy servers to avoid complete service unavailability.
 
 Results are recorded for requests from every client protocol (HTTP/1.1, HTTP/2, HTTP/3) and every upstream protocol
 (HTTP/1.1, h2c, HTTPS). A request counts as a failure when the upstream returns a `5xx` status or the connection or request
-fails or times out. A request the client abandons before the response is not counted.
+fails or times out. A request the client abandons before the response is not counted, and neither is an HTTP/1.1
+request whose body the client breaks, stops sending or cuts off (veil answers `400` or `408`, or nothing when the
+client has closed the connection). A client that leaves or stops reading after the response has started does not
+make the request a failure either: it is recorded with the upstream's status.
 
 ### Configuration
 
@@ -285,6 +292,10 @@ servers = ["http://api1:8080", "http://api2:8080"]
 | `half_open_probes` | Number of probe requests in HalfOpen | `3` |
 | `success_threshold` | Successes in HalfOpen to close | `2` |
 | `trip_on_timeout` | Treat connection timeouts as failures | `true` |
+
+With `enabled = true`, `half_open_probes` must be at least 1 and `success_threshold` must be at most `half_open_probes`
+(otherwise one round of probes cannot close a breaker that opened, and the server stays out of rotation for further waits
+of `open_duration_secs`). A configuration that breaks this is refused at startup, on reload and by `veil -t`.
 
 ### Outlier Detection (Passive Ejection)
 

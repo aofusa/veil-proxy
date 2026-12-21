@@ -27,7 +27,8 @@ Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` �
 `--precompressed` は圧縮するルート（`/z/`）・事前圧縮した兄弟のあるルート（`/pc/`）と、gzip を受け付ける要求の
 `*_zfile_54k`・`*_pcfile_54k` の行を足す（静的配信のキャッシュの経路。F-361）。`--content-only` は open_file_cache の無い
 File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k` の行を足す（HTTP/2・HTTP/3 が要求ごとに本体を読んで同じ版を
-入れ直す経路。F-361 の見直し）。
+入れ直す経路。F-361 の見直し）。`--buffered` は
+`[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す経路）の行を足す（F-374）。
 """
 
 import argparse
@@ -65,7 +66,8 @@ def cases():
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
-        for kind, prefix in (("file", "/"), ("proxy", "/p/")):
+        # `buffered` は `--buffered` のときだけ（F-374）
+        for kind, prefix in (("file", "/"), ("proxy", "/p/"), ("buffered", "/b/")):
             clear = f"http://127.0.0.1:{CLEAR}{prefix}{name}"
             tls = f"https://127.0.0.1:{TLS}{prefix}{name}"
             out += [
@@ -113,7 +115,7 @@ def accepts_gzip(name):
 
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
-                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False):
+                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -202,6 +204,19 @@ allowed_methods = ["HEAD", "GET"]{ip_rules}
 [route.open_file_cache]
 enabled = false
 """ if content_only else ""
+    # `--buffered`: 上流の応答を溜めてから返す転送のルート（F-374。付けなければ構成は前と同じ）
+    buffered_route = f"""
+[[route]]
+[route.conditions]
+path = "/b/*"
+[route.action]
+type = "Proxy"
+upstream = "backend"
+[route.buffering]
+mode = "full"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+""" if buffered else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -238,7 +253,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{respond_route}{compressed_route}{precompressed_route}{content_route}
+{buffered_route}{respond_route}{compressed_route}{precompressed_route}{content_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -289,9 +304,10 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False):
     if precompressed:
         (work / "pcw" / "index.html.gz").write_bytes(gzip.compress(text, 6, mtime=0))
     (up / "p").mkdir(parents=True)
+    (up / "b").mkdir()
     (work / "nginx-tmp").mkdir()
     # 静的配信と上流で根を分ける（ルートを間違えると 404 で errs に出る）。上流は接頭辞の有無のどちらでも返す
-    for d in (www, up, up / "p"):
+    for d in (www, up, up / "p", up / "b"):
         (d / "3b.html").write_bytes(b"abc")
         (d / "index.html").write_bytes(b"x" * BODY_54K)
     subprocess.run(
@@ -601,6 +617,8 @@ def main():
     ap.add_argument("--content-only", action="store_true",
                     help="add a File route without open_file_cache (/c/, the content cache stays on) and the *_cfile_54k cases "
                          "(HTTP/2 and HTTP/3 read the file and put the same version again on every request)")
+    ap.add_argument("--buffered", action="store_true",
+                    help='add the *_buffered_* cases (a proxy route at /b/ with [route.buffering] mode = "full")')
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
@@ -616,7 +634,8 @@ def main():
     selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
                 and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
                 and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
-                and ("_cfile_" not in c[0] or args.content_only)]
+                and ("_cfile_" not in c[0] or args.content_only)
+                and ("_buffered_" not in c[0] or args.buffered)]
     # 前の実行の nginx が残っていると、こちらの起動は bind で失敗しても wait_port は残りの応答で通り、`--backend-*` の効かない
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
@@ -630,7 +649,7 @@ def main():
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
-                     args.compressed, args.precompressed, args.content_only)
+                     args.compressed, args.precompressed, args.content_only, args.buffered)
         nginx_conf = work / "nginx.conf"
         write_nginx(nginx_conf, work, args.backend_workers, args.h2_post)
         backend = subprocess.Popen(

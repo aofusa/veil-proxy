@@ -213,5 +213,41 @@ class StaticCacheOptionsTest(unittest.TestCase):
         self.assertFalse(proxy_ab.accepts_gzip("h1_file_54k"))
 
 
+class BufferedTest(unittest.TestCase):
+    """F-374: `--buffered` の行とルート。付けなければ構成は前と同じ"""
+
+    def config(self, **kw):
+        # 作業ディレクトリは構成に入るので、比べる 2 つで同じにする
+        path = Path(self.dir.name) / "config.toml"
+        proxy_ab.write_config(path, Path(self.dir.name), 1, False, True, None, **kw)
+        return path.read_text()
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_cases_are_listed_for_every_protocol_and_size(self):
+        names = [c[0] for c in proxy_ab.cases() if "_buffered_" in c[0]]
+        self.assertEqual(len(names), 10)
+        self.assertIn("h1_buffered_3b", names)
+        self.assertIn("h2_buffered_54k", names)
+        url = [c[2] for c in proxy_ab.cases() if c[0] == "h1_buffered_3b"][0]
+        self.assertIn("/b/3b.html", url)
+
+    def test_route_only_with_the_flag(self):
+        plain = self.config()
+        self.assertNotIn('"/b/*"', plain)
+        self.assertNotIn("[route.buffering]", plain)
+        with_flag = self.config(buffered=True)
+        self.assertIn('path = "/b/*"', with_flag)
+        self.assertIn('[route.buffering]\nmode = "full"', with_flag)
+        # 足したルートを除くと、付けないときと 1 バイトも変わらない
+        start = with_flag.index('\n[[route]]\n[route.conditions]\npath = "/b/*"')
+        end = with_flag.index('allowed_methods = ["HEAD", "GET"]\n', start) + len('allowed_methods = ["HEAD", "GET"]\n')
+        self.assertEqual(with_flag[:start] + with_flag[end:], plain)
+
+
 if __name__ == "__main__":
     unittest.main()

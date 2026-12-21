@@ -508,6 +508,9 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - `--content-only` は `/c/` の File ルート（静的配信のルートと同じ文書。`[route.open_file_cache] enabled = false`）と
   `*_cfile_54k` の行を足す。open_file_cache が当たらないので、HTTP/2・HTTP/3 は要求ごとにファイルを開いて読み、本体の
   キャッシュへ同じ版を入れ直す（F-361 の見直しで、入れ直しが表を読むだけになった経路）。付けなければ構成は前と同じ。
+- `--buffered` は `[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す `proxy_request_buffered` の
+  経路）と、`h1_buffered_3b`・`h1tls_buffered_54k`・`h2c_buffered_3b` などの行（静的配信・転送と同じ 5 プロトコル × 3B・54KB。
+  HTTP/3 は `--h3load` のときだけ）を足す（F-374）。付けなければ構成は前と同じ。
 - 転送の行の上流は veil より速くないといけない。nginx が同じ物理コアの 2 スレッドだけだと、nginx 直でも 8 万 rps で飽和して、大きさにもプロトコルにも
   関係なく 6〜7 万に揃う（veil は 6 割しか動かず、比べられない）。物理コア 2 つの 4 ワーカーなら nginx 直で 28 万、転送で 20 万を超える。
   `listen` の `reuseport` を外すとワーカーの負荷が偏る。行が頭打ちに見えたら、上流へ直接 wrk を当てて確かめる。

@@ -1826,6 +1826,7 @@ url = "http://127.0.0.1:{up}/p"
 
 /// B-293: プロキシの splice の経路で要求の本文が途中で終わっても、同じ上流の接続へ要求の head を書き直さない
 /// （以前は `None` を返し、通常の経路が head と最初の本文をもう一度書いた＝上流から見て本文の途中に 2 つ目の要求）。
+/// クライアントへは何も書かない（B-627）。
 #[test]
 fn b293_truncated_request_body_is_not_resent_upstream() {
     use std::io::{Read, Write};
@@ -1885,9 +1886,7 @@ url = "http://127.0.0.1:{up}/p"
         raw.len(),
         veil.log()
     );
-    assert!(
-        resp.starts_with(b"HTTP/1.1 502"),
-        "{}",
-        String::from_utf8_lossy(&resp)
-    );
+    // B-627: 本文の途中で閉じたクライアント（ここでは送信側を閉じた）には何も書かない（以前は 502 を書き、上流の失敗に
+    // 数えた）
+    assert!(resp.is_empty(), "{}", String::from_utf8_lossy(&resp));
 }

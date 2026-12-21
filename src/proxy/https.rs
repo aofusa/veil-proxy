@@ -242,19 +242,21 @@ pub(super) async fn proxy_https_pooled(
                 let should_close = client_wants_close || status_code == 408 || client_must_close;
                 return Some((client_stream, status_code, total, should_close));
             }
-            Relay::Unanswered(status_code) => {
-                // プールから取り出した接続が応答前に死んでいた（応答を受け取れずにクライアントへ未送信の 502）。
-                // 新規接続で一度だけ透過リトライ。死んだ接続はプールに戻さない。
-                if status_code == 502 && from_pool && replayable && attempt < 2 {
-                    crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
-                    continue;
-                }
-                // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、
-                // エラーページ（502/504）を即時送出してクローズする（本文を上流へ送る途中で失敗した要求を含む）。
-                // B-602: 応答を書いたかは中継の戻り値で見る（大きさとステータスから推し量らない）
-                return super::forward::write_gateway_error(
+            // プールから取り出した接続が応答前に死んでいた（要求を書けなかった・応答の最初のバイトの前の EOF・エラー）。
+            // 新規接続で一度だけ透過リトライ。死んだ接続はプールに戻さない。それ以外の応答を得られなかった中継
+            // （見出しの期限切れ・答え始めた後の失敗など）は再送しない（B-629）
+            Relay::Dead if from_pool && replayable && attempt < 2 => {
+                crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
+                continue;
+            }
+            // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、
+            // エラーページ（502/504）を即時送出してクローズする（本文を上流へ送る途中で失敗した要求を含む）。
+            // B-602: 応答を書いたかは中継の戻り値で見る（大きさとステータスから推し量らない）。要求の本文がクライアントの側で
+            // 終わった `Client` は上流の接続を戻さず stale-if-error も返さない（B-627）
+            unanswered => {
+                return super::forward::answer_unrelayed(
                     client_stream,
-                    status_code,
+                    unanswered.unrelayed_code(),
                     cache_ctx.as_deref(),
                     security,
                     request_body_unread(content_length, is_chunked, initial_body),
@@ -290,7 +292,8 @@ pub(super) async fn proxy_https_request_with_compression(
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        return Relay::Unanswered(502);
+        // 要求を書けなかった: 上流の接続が切れていた（F-177 の再送の候補。B-629）
+        return Relay::Dead;
     }
 
     // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
@@ -298,7 +301,8 @@ pub(super) async fn proxy_https_request_with_compression(
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return Relay::Unanswered(502);
+            // 要求を書けなかった（B-629）
+            return Relay::Dead;
         }
     }
 
@@ -310,35 +314,38 @@ pub(super) async fn proxy_https_request_with_compression(
             initial_body,
             max_chunked_body_size,
             pipelined,
+            // B-697: ルートの本文の期限（クライアントの読み取りの待ちごと。408）
+            body_idle_timeout(security.client_body_timeout_secs),
         )
         .await
         {
             ChunkedTransferResult::Complete => {}
-            ChunkedTransferResult::Failed => return Relay::Unanswered(502),
-            // 不正なチャンク形式（要求の密輸の防止で打ち切る）
-            ChunkedTransferResult::Invalid => return Relay::Unanswered(502),
-            // B-555: 上限を超えた本文は 413（以前は 502）
-            ChunkedTransferResult::SizeLimitExceeded => {
-                return reply_chunked_too_large(client_stream).await;
-            }
+            // B-627: 上流へ書けなかった（上流の側の失敗。502。chunked の要求は再送しない）
+            ChunkedTransferResult::Ended(BodyEnd::Upstream) => return Relay::Dead,
+            // B-627: クライアントの側で終わった（チャンクの形の誤りは 400・止まった本文は 408・上限を超えた本文は 413〈B-555〉・
+            // 閉じたクライアントには書かない。以前は 413 のほかは 502 で、上流の失敗に数えた）
+            other => return Relay::Client(other.client_status()),
         }
     } else {
         let remaining = content_length.saturating_sub(initial_body.len());
         if remaining > 0 {
-            let body_timeout = Duration::from_secs(security.client_body_timeout_secs);
-            let timed_out = futures::select_biased! {
-                _ = futures::FutureExt::fuse(crate::runtime::time::sleep(body_timeout)) => {
-                    true
-                }
-                transferred = futures::FutureExt::fuse(transfer_exact_bytes(client_stream, backend_stream, remaining, pipelined)) => {
-                    if transferred < remaining as u64 { return Relay::Unanswered(502); }
-                    false
-                }
-            };
-            if timed_out {
-                // B-632: 本文の途中で 408 を返して閉じる（書き込みの期限・読み捨ての印は `answer_body_timeout`）
-                super::transfer::answer_body_timeout(client_stream).await;
-                return Relay::Answered(408, 0, false, true);
+            // B-707: 本文の期限はクライアントの読み取りの待ちごと（届かなくなってから。408）。上流への書き込みの待ちは
+            // `WRITE_TIMEOUT`（502）。以前は中継の全体を本文の期限で包み（B-632）、届き続けている長いアップロードを 408 で
+            // 切り、読まなくなった上流もクライアントの 408 にしていた
+            let end = transfer_exact_bytes(
+                client_stream,
+                backend_stream,
+                remaining,
+                pipelined,
+                body_idle_timeout(security.client_body_timeout_secs),
+            )
+            .await;
+            match end {
+                BodyEnd::Done => {}
+                // B-627: 上流へ書けなかった（上流の側の失敗。502）
+                BodyEnd::Upstream => return Relay::Dead,
+                // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は期限切れのほかは 502 で、上流の失敗に数えた
+                end => return Relay::Client(end.client_status()),
             }
         }
     }
@@ -394,7 +401,10 @@ pub(super) async fn transfer_https_response_with_compression(
             Ok(0) => {
                 buf_put(returned_buf);
                 warn!("Backend closed connection without sending response (read returned 0 bytes)");
-                return Relay::Unanswered(502);
+                // まだ 1 バイトも読んでいなければ上流の接続が切れていた（F-177 の再送の候補。B-629）
+                return super::compress::head_relay(super::compress::head_read_ended(
+                    accumulated.capacity(),
+                ));
             }
             Ok(n) => n,
             Err(e) => {
@@ -409,7 +419,9 @@ pub(super) async fn transfer_https_response_with_compression(
                 } else {
                     warn!("Backend read error: {}", e);
                 }
-                return Relay::Unanswered(502);
+                return super::compress::head_relay(super::compress::head_read_ended(
+                    accumulated.capacity(),
+                ));
             }
         };
 

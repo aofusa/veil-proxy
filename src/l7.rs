@@ -27,6 +27,9 @@ use std::sync::Arc;
 /// バッファ経路はルートの検査（`check_security` の本文の上限）が END_STREAM の後にしか走らず、受信の
 /// フロー制御のクレジットは受け取るたびに返すので、上限が無いと終わらない本文で無限に溜められた
 /// （F-236 の再走査の F3・F4）。ストリームに積む時点で、どのルートでも許されない大きさを断る。
+///
+/// HTTP/1.1 の経路を見る前の本文の断り（Content-Length が 10 MiB を超えるときだけ読む）も、この値と比べる（B-709。
+/// どのルートでも許されない大きさだけを断り、ルートの上限は経路を見た後に決める）。
 static MAX_BUFFERED_REQUEST_BODY: AtomicUsize = AtomicUsize::new(crate::pool::MAX_BODY_SIZE);
 
 /// 設定のロード・リロードで [`max_buffered_request_body`] を決め直す
@@ -41,7 +44,8 @@ pub fn set_max_buffered_request_body(routes: &[crate::config::Route]) {
     MAX_BUFFERED_REQUEST_BODY.store(max, Ordering::Relaxed);
 }
 
-/// バッファ経路の要求本文の上限（[`set_max_buffered_request_body`] 参照）
+/// 全ルートの要求本文の上限の最大（HTTP/2・HTTP/3 のバッファ経路の上限と、HTTP/1.1 の経路を見る前の断り。
+/// [`set_max_buffered_request_body`] 参照）
 #[inline]
 pub fn max_buffered_request_body() -> usize {
     MAX_BUFFERED_REQUEST_BODY.load(Ordering::Relaxed)

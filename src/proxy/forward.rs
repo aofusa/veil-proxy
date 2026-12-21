@@ -146,6 +146,8 @@ pub(super) async fn handle_proxy(
 
     // 接続カウンターを増加（Least Connections 用）
     server.acquire();
+    // HalfOpen のサーキットブレーカーのプローブを使う（結果を記録するか、記録しないなら返す。B-651）
+    server.admit();
 
     // F-06: リクエスト結果記録用の開始時刻（記録は `UpstreamGroup::record_request`。B-272）
     // 粗い時計（起床時に読んだ時刻）を使う: 遅延は負荷分散・異常検知の平均にしか使わず、ミリ秒の精度で足りる。
@@ -296,13 +298,10 @@ pub(super) async fn handle_proxy(
                 name.eq_ignore_ascii_case(b"content-type") && value.starts_with(b"application/grpc")
             });
             if is_grpc && content_length > MAX_GRPC_BODY_SIZE {
-                let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
-                let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(err_buf)).await;
                 // 本文を読まずに断った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で応答が届かない。
                 // B-102。下の本文の読み取りの失敗と同じ。B-580）。読み捨ては要求の処理のループが閉じる箇所で記録の後に
-                // 行う（B-613: 以前はここで読み捨ててから戻り、記録が読み捨ての最大 2 秒の後になっていた）
-                client_stream.defer_body_drain();
-                Some((client_stream, 413, 0, true))
+                // 行う（B-613）。クライアントの要求の誤りなので上流の結果に数えない（B-627。以前は成功に数えた）
+                answer_client_body_end(client_stream, 413).await
             } else {
                 // B-420: 上流の h2c へは本文の全量を送る。以前は見出しと一緒に読めた分だけを送って END_STREAM にし、
                 // 残りの本文をクライアントの接続の次の要求として読んでいた（要求の密輸）。chunked はフレーミングごと送っていた
@@ -363,16 +362,10 @@ pub(super) async fn handle_proxy(
                         .await
                     }
                     Err(status) => {
-                        let err: &[u8] = match status {
-                            413 => ERR_MSG_REQUEST_TOO_LARGE,
-                            _ => ERR_MSG_BAD_REQUEST,
-                        };
-                        let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(err.to_vec())).await;
-                        // 本文の途中で打ち切った: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で
+                        // 本文の途中で打ち切った（400・408・413）: 送信中の本文を読み捨ててから閉じる（未読のまま閉じると RST で
                         // 応答が届かない。B-102。HTTP/1.1 の上流の 413 と同じ。B-555）。読み捨ては要求の処理のループが
-                        // 閉じる箇所で記録の後に行う（B-613）
-                        client_stream.defer_body_drain();
-                        Some((client_stream, status, 0, true))
+                        // 閉じる箇所で記録の後に行う（B-613）。上流の結果に数えない（B-627。以前は成功に数えた）
+                        answer_client_body_end(client_stream, status).await
                     }
                 }
             }
@@ -425,15 +418,14 @@ pub(super) async fn handle_proxy(
     // 接続カウンターを減少（Least Connections 用）
     server.release();
 
-    // F-06: リクエスト結果をサーキットブレーカー・異常検知へ反映（5xx をバックエンド障害として扱う）
-    let success = match &result {
-        Some((_, status, _, _)) => *status < 500,
-        None => false,
-    };
-    upstream_group.record_request(server, resilience_start, success);
-
-    // stale-if-error は応答を書く前に決める（`write_gateway_error`・`cache_lookup::gateway_error_stale`。B-492）
-    result
+    // F-06: リクエスト結果をサーキットブレーカー・異常検知へ反映（5xx をバックエンド障害として扱う）。クライアントの側で
+    // 終わった要求（`CLIENT_ENDED` の印。500 以上に見える）は数えない（B-627。`record_unsuccessful`）
+    if matches!(&result, Some((_, status, _, _)) if *status < 500) {
+        upstream_group.record_request(server, resilience_start, true);
+        // stale-if-error は応答を書く前に決める（`write_gateway_error`・`cache_lookup::gateway_error_stale`。B-492）
+        return result;
+    }
+    record_unsuccessful(upstream_group, server, resilience_start, result)
 }
 
 /// キャッシュの当たりを返す要求の本文の残りが、まだ届いていない（読んでいない）か（B-600）。`Content-Length` が見出しと
@@ -457,6 +449,84 @@ fn hit_leaves_body_unread(
         client_stream.defer_body_drain();
     }
     unread
+}
+
+/// `handle_proxy` の下の HTTP/1.1 の中継（`proxy_http_pooled`・`proxy_https_pooled`・h2c の本文の読み取り）が返すステータスに
+/// 足す印: 要求の本文がクライアントの側で終わった要求（B-627）。`handle_proxy` は成功でない枝（まれ）でだけ見て、上流の結果に
+/// 数えずに印を外してから返す（受け付けた要求の比較は `status < 500` の 1 つのまま）。HTTP のステータスは 999 までなので
+/// 重ならない
+pub(super) const CLIENT_ENDED: u16 = 0x8000;
+
+/// 要求の本文がクライアントの側で終わった要求（[`Relay::Client`]・h2c の本文の読み取りの失敗・gRPC の大きすぎる本文）に答える
+/// （B-627）。`status` は 400（チャンクの形の誤り）・408（止まった本文: 本文の期限 `client_body_timeout_secs` が切れた・1 回の
+/// 読み取りが `READ_TIMEOUT` を越えた。B-632）・413（上限を超えた本文。B-555）・0（クライアントが閉じた。何も書かない）。
+///
+/// 応答は既製の `Connection: close` のもので、書き込みにも期限（`WRITE_TIMEOUT`）を掛ける（B-626 の見直し）。送られてくる本文は、
+/// 要求の処理のループが閉じる箇所で記録の後に読み捨てる印を付ける（未読のまま閉じると RST で応答が届かない。B-102・B-613。
+/// `CloseDrain`）。戻り値のステータスには [`CLIENT_ENDED`] を足す（`handle_proxy` が上流の結果に数えずに外す。0 は応答なし＝
+/// `handle_proxy` が `None` にする）。stale-if-error は返さない（上流は失敗していない）。まれな経路なので呼び出し側の `poll` に
+/// 展開させない（B-602 の見直しの A4。以前の `answer_body_timeout`・`reply_chunked_too_large`）
+#[cold]
+#[inline(never)]
+pub(super) async fn answer_client_body_end(
+    mut client_stream: ServerTls,
+    status: u16,
+) -> Option<(ServerTls, u16, u64, bool)> {
+    let msg: &[u8] = match status {
+        // クライアントは閉じた: 書かない（読み捨てるものも無い）
+        0 => return Some((client_stream, CLIENT_ENDED, 0, true)),
+        400 => ERR_MSG_BAD_REQUEST,
+        408 => ERR_MSG_REQUEST_TIMEOUT,
+        _ => ERR_MSG_REQUEST_TOO_LARGE,
+    };
+    let _ = timeout(WRITE_TIMEOUT, client_stream.write_all(msg.to_vec())).await;
+    client_stream.defer_body_drain();
+    Some((client_stream, status | CLIENT_ENDED, 0, true))
+}
+
+/// 上流の結果を記録する（`handle_proxy` の成功でない枝。B-627）。クライアントの側で終わった要求（[`CLIENT_ENDED`] の印）は
+/// 数えずに（HalfOpen のサーキットブレーカーのプローブは返す。B-651）印を外して返し（閉じたクライアントは `None`。アクセス
+/// ログも書かない）、ほかは上流の失敗として数える。受け付けた要求の `poll` に展開させない（B-602 の見直しの A4）
+#[cold]
+#[inline(never)]
+fn record_unsuccessful(
+    upstream_group: &UpstreamGroup,
+    server: &UpstreamServer,
+    resilience_start: std::time::Instant,
+    result: Option<(ServerTls, u16, u64, bool)>,
+) -> Option<(ServerTls, u16, u64, bool)> {
+    match result {
+        Some((stream, status, total, close)) if status & CLIENT_ENDED != 0 => {
+            upstream_group.record_unfinished(server);
+            let status = status & !CLIENT_ENDED;
+            (status != 0).then_some((stream, status, total, close))
+        }
+        result => {
+            upstream_group.record_request(server, resilience_start, false);
+            result
+        }
+    }
+}
+
+/// 中継がクライアントへ何も書かずに終わった要求に答える。`code` は [`Relay::unrelayed_code`]（[`Relay::Unanswered`] はその
+/// ステータス、[`Relay::Dead`] は 502〈再送しなかった〉、[`Relay::Client`] は [`CLIENT_ENDED`] を足したステータスで
+/// [`answer_client_body_end`] へ）。プールの関数（`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
+/// （以前の待ちは `Unanswered` の 1 つだけで、B-627・B-629 で増えた待ちが受け付けた要求の `poll` の命令数を増やした）。
+/// `Relay::Answered` では呼ばない。`Relay` でなく数を受け取る（W17a の 7 段目: `Relay` を渡すと、受け付けた要求の
+/// `Relay::Answered` までスタックに組み立てられた）
+#[cold]
+#[inline(never)]
+pub(super) async fn answer_unrelayed(
+    client_stream: ServerTls,
+    code: u16,
+    cache_ctx: Option<&CacheSaveContext>,
+    security: &SecurityConfig,
+    body_unread: bool,
+) -> Option<(ServerTls, u16, u64, bool)> {
+    if code & CLIENT_ENDED != 0 {
+        return answer_client_body_end(client_stream, code & !CLIENT_ENDED).await;
+    }
+    write_gateway_error(client_stream, code, cache_ctx, security, body_unread).await
 }
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の
@@ -786,10 +856,11 @@ pub(super) async fn proxy_http_pooled(
             .await
         };
 
-        // F-177: プールから取り出した接続が応答の前に切れていた（応答未受信の 502 / エラー）なら、
-        // クライアントへ未送信のうちに新しい接続で 1 回だけ再送する（冪等・本文受信済みの要求のみ）。
+        // F-177: プールから取り出した接続が応答の前に切れていた（要求を書けなかった・応答の最初のバイトの前の EOF・エラー）なら、
+        // クライアントへ未送信のうちに新しい接続で 1 回だけ再送する（冪等・本文受信済みの要求のみ）。それ以外の応答を得られ
+        // なかった中継（見出しの期限切れ・答え始めた後の失敗など）は再送しない（B-629）。
         // 応答を得られなかった中継を先に見る（受け付けた要求は比較 1 つで抜ける。B-602 の見直しの A4）
-        if matches!(result, Relay::Unanswered(502)) && from_pool && replayable && attempt == 1 {
+        if matches!(result, Relay::Dead) && from_pool && replayable && attempt == 1 {
             crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
             continue;
         }
@@ -816,11 +887,13 @@ pub(super) async fn proxy_http_pooled(
             // B-17: クライアントへ 1 バイトも送らないままバックエンド異常で終わった場合、エラーページ（502/504）を即時
             // 送出してクローズする（従来はクライアントが自身のタイムアウトまでハングしていた）。本文を上流へ送る途中で
             // 失敗した要求もここへ来る（splice の経路の 502）。B-602: 応答を書いたかは中継の戻り値で見る（以前は
-            // 「大きさが 0 でステータスが 500 以上」で推し量り、507 を書いた後に 502 も書いていた）
-            Relay::Unanswered(status_code) => {
-                write_gateway_error(
+            // 「大きさが 0 でステータスが 500 以上」で推し量り、507 を書いた後に 502 も書いていた）。上流の接続が切れていて
+            // 再送しない `Dead` は 502（B-629）、要求の本文がクライアントの側で終わった `Client` は上流の接続を戻さず
+            // stale-if-error も返さない（B-627）
+            unanswered => {
+                answer_unrelayed(
                     client_stream,
-                    status_code,
+                    unanswered.unrelayed_code(),
                     cache_ctx.as_deref(),
                     security,
                     request_body_unread(content_length, is_chunked, initial_body),
@@ -1141,7 +1214,8 @@ pub(super) async fn proxy_h1_via_https_h2(
             Ok((Ok(()), _, _)) => {
                 H1ViaH2::Done(Some((client_stream, status, sent, client_wants_close)))
             }
-            _ => H1ViaH2::Done(None),
+            // B-699: クライアントへ書けなかった（去った・読まない）。上流は答えたので上流のステータスで記録して閉じる
+            _ => H1ViaH2::Done(Some((client_stream, status, 0, true))),
         };
     }
 
@@ -1181,7 +1255,9 @@ pub(super) async fn proxy_h1_via_https_h2(
         timeout(WRITE_TIMEOUT, client_stream.write_all(head)).await,
         Ok((Ok(_), _))
     ) {
-        return H1ViaH2::Done(None);
+        // B-699: クライアントへ書けなかった（上流の失敗ではない。HTTP/1.1 の上流の中継と同じく上流のステータスで記録して
+        // 閉じる。以前は `None` で上流の失敗に数えた）
+        return H1ViaH2::Done(Some((client_stream, status, 0, true)));
     }
     if no_body {
         return H1ViaH2::Done(Some((client_stream, status, 0, client_wants_close)));
@@ -1226,7 +1302,8 @@ pub(super) async fn proxy_h1_via_https_h2(
                     )
                 };
                 if !ok {
-                    return H1ViaH2::Done(None);
+                    // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
+                    return H1ViaH2::Done(Some((client_stream, status, sent, true)));
                 }
             }
             Ok(Some(UpResp::Trailers(t))) => trailers = Some(t),
@@ -1256,7 +1333,8 @@ pub(super) async fn proxy_h1_via_https_h2(
             timeout(WRITE_TIMEOUT, client_stream.write_all(tail)).await,
             Ok((Ok(_), _))
         ) {
-            return H1ViaH2::Done(None);
+            // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
+            return H1ViaH2::Done(Some((client_stream, status, sent, true)));
         }
     }
     if trailers.is_none() {
@@ -1270,7 +1348,8 @@ pub(super) async fn proxy_h1_via_https_h2(
 // B-420
 /// HTTP/1.1 で受けた要求の本文を、上流の h2c へ送るために全部読む（chunked は復号する。上限は Content-Length の
 /// 要求が `max_request_body_size`、chunked が `max_chunked_body_size`、gRPC は `MAX_GRPC_BODY_SIZE` まで）。
-/// 本文の後ろまで読んだ分（次の要求）は `pipelined` に足す（B-626）。失敗はステータス（上限超過 413、それ以外 400）。
+/// 本文の後ろまで読んだ分（次の要求）は `pipelined` に足す（B-626）。失敗はステータス（上限超過 413、本文が止まった 408〈ルートの
+/// `client_body_timeout_secs`。B-707〉、それ以外 400）。
 #[cfg(feature = "http2")]
 async fn read_h2c_request_body(
     client_stream: &mut ServerTls,
@@ -1310,6 +1389,8 @@ async fn read_h2c_request_body(
         initial_body,
         limit,
         pipelined,
+        // B-697・B-707: ルートの本文の期限（読み取りの待ちごと。止まった本文は 408）
+        body_idle_timeout(security.client_body_timeout_secs),
     )
     .await
 }
@@ -1512,14 +1593,18 @@ pub(super) async fn proxy_h2c(
             Ok(h) => h,
             // 応答ヘッダの段のローカルレスポンス（B-300。本文は受信済みなので接続は続けられる）
             Err(resp) => {
-                return super::sendfile::write_h1_wasm_local(
+                let written = super::sendfile::write_h1_wasm_local(
                     &mut client_stream,
                     &resp,
                     method == b"HEAD",
                     client_wants_close,
                 )
-                .await
-                .map(|(st, n)| (client_stream, st, n, client_wants_close));
+                .await;
+                return match written {
+                    Some((st, n)) => Some((client_stream, st, n, client_wants_close)),
+                    // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
+                    None => Some((client_stream, status_code, 0, true)),
+                };
             }
         };
         if !no_body {
@@ -1531,7 +1616,10 @@ pub(super) async fn proxy_h2c(
         // クライアントに送信
         let write_result = timeout(WRITE_TIMEOUT, client_stream.write_all(http11_response)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return None;
+            // B-699: クライアントへ書けなかった（去った・読まない）。上流は答えたので、HTTP/1.1 の上流の中継と同じく上流の
+            // ステータスで記録して閉じる（以前は `None` で上流の失敗に数え、クライアントが健全な上流のサーキット
+            // ブレーカーを開かせ得た）
+            return Some((client_stream, status_code, 0, true));
         }
         resp_size
     };

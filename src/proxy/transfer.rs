@@ -16,51 +16,86 @@ fn keep_pipelined(excess: &mut BytesMut, bytes: &[u8]) {
     excess.extend_from_slice(bytes);
 }
 
-/// 本文の中継の途中で本文の期限（`client_body_timeout_secs`）が切れた要求に 408 を書き、送られてくる本文を、要求の
-/// 処理のループが閉じる箇所で記録の後に読み捨てる印を付ける（未読のまま閉じると RST で 408 が届かない。B-102・B-632）。
-/// 書き込みにも期限（`WRITE_TIMEOUT`）を掛ける（B-626 の見直し: 以前は期限なしで書き、受信窓を閉じたまま読まない相手に
-/// 対して接続と上流の接続を持ち続けた）。まれな経路なので中継の `poll` に展開させない（B-602 の見直しの A4）
-#[cold]
-#[inline(never)]
-pub(super) async fn answer_body_timeout(client_stream: &mut ServerTls) {
-    let _ = timeout(
-        WRITE_TIMEOUT,
-        client_stream.write_all(ERR_MSG_REQUEST_TIMEOUT.to_vec()),
-    )
-    .await;
-    client_stream.defer_body_drain();
+/// 要求の本文の 1 回の読み取りの待ちの期限（ルートの `client_body_timeout_secs`。B-697・B-707）。本文の期限は「本文が
+/// 届かなくなってから」の期限（HTTP/2・HTTP/3・利用者の文書と同じ。nginx の `client_body_timeout` と同じ意味）で、クライアント
+/// の読み取りの待ちごとに掛ける（データが届けば次の待ちで数え直す）。上流への書き込みの待ちには掛けない（`WRITE_TIMEOUT`。
+/// 上流の失敗の 502）。
+///
+/// 0 はルートの値なし（`READ_TIMEOUT`。HTTP/2 が接続の既定へ戻り、HTTP/3 が見張らないのと同じく、すぐの 408 にしない）。
+/// 大きすぎる値は [`BODY_IDLE_MAX`] に抑える（タイマーを作るときに時刻へ足して溢れない。秒の値をそのまま足すと 2^63 秒を
+/// 超える値で panic する）
+#[inline]
+pub(super) fn body_idle_timeout(secs: u64) -> Duration {
+    if secs == 0 {
+        READ_TIMEOUT
+    } else {
+        Duration::from_secs(secs).min(BODY_IDLE_MAX)
+    }
+}
+
+/// [`body_idle_timeout`] の上限（約 100 年。これより長い待ちは「期限なし」と区別しない）
+const BODY_IDLE_MAX: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// 要求の本文の中継の終わり（[`transfer_exact_bytes`]・[`transfer_chunked_body`]・splice の経路。B-627: どちらの側で
+/// 終わったかを返す。以前は送ったバイト数・`Failed` だけを返し、クライアントが閉じた・止まった本文と上流へ書けなかった本文を
+/// 見分けず、どれも上流の失敗の 502 にしていた）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BodyEnd {
+    /// 本文を終わりまで上流へ送った
+    Done,
+    /// クライアントが本文の途中で閉じた（EOF・読み取りの誤り）。応答は書かない
+    ClientClosed,
+    /// クライアントの本文が止まった（1 回の読み取りの待ちが本文の期限〈[`body_idle_timeout`]〉を越えた）。408
+    ClientStalled,
+    /// 上流へ書けなかった（上流の側の失敗。502）
+    Upstream,
+}
+
+impl BodyEnd {
+    /// クライアントの側の終わりに返すステータス（[`Relay::Client`]。閉じたクライアントは 0 = 応答なし）
+    #[inline]
+    pub(super) fn client_status(self) -> u16 {
+        match self {
+            BodyEnd::ClientStalled => 408,
+            _ => 0,
+        }
+    }
 }
 
 /// 正確なバイト数を転送
 ///
 /// `remaining` より後ろまで読めた分（同じ読み取りに入ったパイプラインの次の要求）は上流へ送らず、`excess` の後ろに
-/// 足す（呼び出し側が次の要求として扱う。B-626: 以前は捨てて接続を続け、次の要求の本文を要求として解析していた）
+/// 足す（呼び出し側が次の要求として扱う。B-626: 以前は捨てて接続を続け、次の要求の本文を要求として解析していた）。
+/// 戻り値は本文がどちらの側で終わったか（B-627。以前は送ったバイト数を返し、短いときにどちらの側かを見分けなかった）。
+///
+/// `idle` はクライアントの読み取りの待ちごとの期限（[`body_idle_timeout`]。届けば数え直す）。切れたら `ClientStalled`（408）。
+/// 上流への書き込みの待ちは `WRITE_TIMEOUT` で、切れたら `Upstream`（502）。B-707: 以前は呼び出し側が中継の全体を本文の
+/// 期限で包み、本文が届き続けている長いアップロードも 408 で切り、上流が読まなくなった本文もクライアントの 408 にした
 pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
     reader: &mut R,
     writer: &mut W,
     mut remaining: usize,
     excess: &mut BytesMut,
-) -> u64 {
-    let mut total = 0u64;
-
+    idle: Duration,
+) -> BodyEnd {
     while remaining > 0 {
         let buf = buf_get();
-        let read_result = timeout(READ_TIMEOUT, reader.read_buf(buf)).await;
+        let read_result = timeout(idle, reader.read_buf(buf)).await;
 
         let (res, mut returned_buf) = match read_result {
             Ok(result) => result,
-            Err(_) => return total,
+            Err(_) => return BodyEnd::ClientStalled,
         };
 
         let n = match res {
             Ok(0) => {
                 buf_put(returned_buf);
-                break;
+                return BodyEnd::ClientClosed;
             }
             Ok(n) => n,
             Err(_) => {
                 buf_put(returned_buf);
-                break;
+                return BodyEnd::ClientClosed;
             }
         };
 
@@ -84,16 +119,15 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
             }
             Ok((Err(_), returned)) => {
                 buf_put_vec(returned);
-                break;
+                return BodyEnd::Upstream;
             }
-            Err(_) => break,
+            Err(_) => return BodyEnd::Upstream,
         }
 
-        total += n as u64;
         remaining -= n;
     }
 
-    total
+    BodyEnd::Done
 }
 
 // ====================
@@ -136,12 +170,27 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
 pub(super) enum ChunkedTransferResult {
     /// 転送完了
     Complete,
-    /// 転送失敗（I/Oエラー等）
-    Failed,
+    /// 本文の途中で終わった（どちらの側か。B-627: 以前は `Failed` 1 つで、クライアントが閉じた・止まった本文も上流の失敗の
+    /// 502 にしていた）。`Done` は入らない
+    Ended(BodyEnd),
     /// サイズ制限超過（DoS対策）
     SizeLimitExceeded,
     /// フレーミングが RFC 9112 §7.1 に合わない（厳格な解析。要求の密輸の防止）
     Invalid,
+}
+
+impl ChunkedTransferResult {
+    /// クライアントの側の終わりに返すステータス（[`Relay::Client`]。形の誤りは 400、上限超えは 413、止まった本文は 408、
+    /// 閉じたクライアントは 0 = 応答なし）。`Complete`・上流の失敗では呼ばない
+    #[inline]
+    pub(super) fn client_status(self) -> u16 {
+        match self {
+            ChunkedTransferResult::Invalid => 400,
+            ChunkedTransferResult::SizeLimitExceeded => 413,
+            ChunkedTransferResult::Ended(end) => end.client_status(),
+            ChunkedTransferResult::Complete => 0,
+        }
+    }
 }
 
 /// Chunkedボディを転送（ステートマシンベース）
@@ -153,7 +202,12 @@ pub(super) enum ChunkedTransferResult {
 ///
 /// `initial_body` もここで上流へ送る（呼び出し側は送らない）。上限・フレーミングを見てから送るので、上限を超える
 /// 本文・不正な本文は 1 バイトも上流へ送らない（B-555）。`SizeLimitExceeded` のとき、クライアントへはまだ何も
-/// 書いていない（呼び出し側が [`reply_chunked_too_large`] で 413 を返す）。
+/// 書いていない（呼び出し側が `forward::answer_client_body_end` で 413 を返す。B-627）。
+///
+/// 見出しと一緒に届かなかった本文の読み取りの待ちごとに `idle`（ルートの `client_body_timeout_secs`。[`body_idle_timeout`]）を
+/// 掛け、切れたら `Ended(ClientStalled)`（408）にする。`Content-Length` の本文（[`transfer_exact_bytes`]）と同じ「本文が届かなく
+/// なってから」の期限（B-697: 以前は固定の `READ_TIMEOUT` で、ルートの値が効かなかった）。見出しと一緒に揃った本文には
+/// タイマーを作らない。上流への書き込みの待ちは `WRITE_TIMEOUT`（`Ended(Upstream)`。502）。
 ///
 /// # Arguments
 /// * `reader` - 読み取り元ストリーム
@@ -161,12 +215,14 @@ pub(super) enum ChunkedTransferResult {
 /// * `initial_body` - 初期ボディデータ（ヘッダー後に既に読み取り済みのデータ）
 /// * `max_body_size` - 最大許容ボディサイズ（0の場合は制限なし）
 /// * `excess` - 終端より後ろまで読めた分（同じ読み取りに入ったパイプラインの次の要求）を足す先（B-626）
+/// * `idle` - クライアントの読み取りの待ちごとの期限（B-697・B-707）
 pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     reader: &mut R,
     writer: &mut W,
     initial_body: &[u8],
     max_body_size: u64,
     excess: &mut BytesMut,
+    idle: Duration,
 ) -> ChunkedTransferResult {
     // 要求の本文は厳格に読み、終端（0 チャンク + トレーラーの空行）より後ろのバイトを上流へ送らない
     // （緩い解析や終端の後ろの転送は、上流で別の要求になる。F-236 の再走査の F1・F5）。
@@ -186,7 +242,7 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
         }
         match timeout(WRITE_TIMEOUT, writer.write_buf(initial_body.to_vec())).await {
             Ok((Ok(_), _)) => {}
-            _ => return ChunkedTransferResult::Failed,
+            _ => return ChunkedTransferResult::Ended(BodyEnd::Upstream),
         }
         if fed == ChunkedFeedResult::Complete {
             return ChunkedTransferResult::Complete;
@@ -195,22 +251,23 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
 
     loop {
         let buf = buf_get();
-        let read_result = timeout(READ_TIMEOUT, reader.read_buf(buf)).await;
+        // B-697: クライアントの読み取りの待ちごとにルートの本文の期限（届かなくなってから。B-707）
+        let read_result = timeout(idle, reader.read_buf(buf)).await;
 
         let (res, mut returned_buf) = match read_result {
             Ok(result) => result,
-            Err(_) => return ChunkedTransferResult::Failed,
+            Err(_) => return ChunkedTransferResult::Ended(BodyEnd::ClientStalled),
         };
 
         let n = match res {
             Ok(0) => {
                 buf_put(returned_buf);
-                break;
+                return ChunkedTransferResult::Ended(BodyEnd::ClientClosed);
             }
             Ok(n) => n,
             Err(_) => {
                 buf_put(returned_buf);
-                return ChunkedTransferResult::Failed;
+                return ChunkedTransferResult::Ended(BodyEnd::ClientClosed);
             }
         };
 
@@ -249,9 +306,9 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
             }
             Ok((Err(_), returned)) => {
                 buf_put_vec(returned);
-                return ChunkedTransferResult::Failed;
+                return ChunkedTransferResult::Ended(BodyEnd::Upstream);
             }
-            Err(_) => return ChunkedTransferResult::Failed,
+            Err(_) => return ChunkedTransferResult::Ended(BodyEnd::Upstream),
         }
 
         // 終端チェック
@@ -259,38 +316,50 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
             return ChunkedTransferResult::Complete;
         }
     }
-
-    ChunkedTransferResult::Failed
 }
 
 /// HTTP/1.1 の上流への中継（`proxy_http_request_with_compression`・`proxy_https_request_with_compression`・
 /// `proxy_request_buffered`・splice の経路）の結果。クライアントへ応答を書いたかを、ステータスと大きさから推し量らずに
 /// 持つ（B-602: 以前は「大きさが 0 でステータスが 500 以上」をまだ何も書いていない印として扱い、507 を書いた後に
-/// 502 も書いていた）
+/// 502 も書いていた）。上流の接続が切れていた（再送してよい）か・クライアントの側で終わった（上流の結果に数えない）かも
+/// 分ける（B-627・B-629）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Relay {
     /// クライアントへ応答を書いた（書き始めた。書き込みに失敗したものを含む）。呼び出し側はもう何も書かない。
     /// (ステータス, 送ったバイト数, 上流の接続をプールへ戻せるか, クライアントの接続を閉じるか)
     Answered(u16, u64, bool, bool),
     /// クライアントへまだ何も書いていない（上流の応答を得られなかった）。呼び出し側がこのステータス（502・504）を返す。
-    /// プールから取り出した上流の接続の 502 は、冪等で本文を受け取り済みの要求なら新しい接続で 1 回だけ再送する（F-177）
+    /// 再送しない（上流が答え始めた後の失敗・見出しの期限切れ・食い違うフレーミング・大きすぎる見出し・veil 自身のディスクの
+    /// 書き込みの失敗など。B-629: 以前は 502 のどれでも F-177 の再送をして、遅いだけの上流へ同じ要求を 2 回送った）
     Unanswered(u16),
+    /// 上流の接続が応答の前に切れていた: 要求（見出し・本文）を書けなかった、または応答の最初のバイトの前に EOF・読み取りの誤りに
+    /// なった（クライアントへはまだ何も書いていない）。プールから取り出した接続なら、冪等で本文を受け取り済みの要求を新しい接続で
+    /// 1 回だけ再送する（F-177。HTTP/2 の `retry_on_empty` と同じ考え）。再送しないときは 502（B-629）
+    Dead,
+    /// 要求の本文がクライアントの側で終わった（クライアントへはまだ何も書いていない）。呼び出し側が
+    /// `forward::answer_client_body_end` でこのステータス（400: チャンクの形の誤り、408: 止まった本文、413: 上限を超えた chunked の
+    /// 本文〈B-555〉、0: クライアントが閉じた＝何も書かない）を返す。上流の結果に数えず、stale-if-error も返さず、上流の接続は
+    /// プールへ戻さず（本文の終わりを送っていない）、クライアントの接続は閉じる（B-627: 以前は 413・本文の期限切れの 408 のほかは
+    /// 502 で、上流の失敗に数え、健全なサーバをサーキットブレーカー・外れ値の排除で外させ得た）
+    Client(u16),
 }
 
-/// chunked の要求本文が `max_chunked_body_size` を超えた（[`transfer_chunked_body`] の `SizeLimitExceeded`。クライアント
-/// へはまだ何も書いていない）要求に 413 を返す（B-555。以前はほかの失敗と同じく 502 にしていた）。応答は
-/// `[route.security]` の 413 と同じで、`Connection: close`。残りの本文は読まず、送信中の本文を上限付きで読み捨ててから
-/// 閉じる（未読のまま閉じると RST で 413 が届かない。B-102）。読み捨ては要求の処理のループが閉じる箇所で、記録の後に
-/// 行う（`defer_body_drain`。B-613: 以前はここで読み捨ててから戻り、記録が読み捨ての最大 2 秒の後になっていた）。
-/// 上流の接続はプールへ戻さない（終端を送っていない）。chunked の要求は再送しない（F-177）
-pub(super) async fn reply_chunked_too_large(client: &mut ServerTls) -> Relay {
-    let _ = timeout(
-        WRITE_TIMEOUT,
-        client.write_all(ERR_MSG_REQUEST_TOO_LARGE.to_vec()),
-    )
-    .await;
-    client.defer_body_drain();
-    Relay::Answered(413, 0, false, true)
+impl Relay {
+    /// 応答を書かずに終わった中継（`Answered` 以外）のステータスを 1 つの数にする（[`forward::answer_unrelayed`] へ渡す）:
+    /// `Unanswered(s)` は `s`、`Dead` は 502、`Client(s)` は `s | CLIENT_ENDED`（[`forward::CLIENT_ENDED`]）。W17a の 7 段目:
+    /// 以前は `Relay` をそのまま `#[inline(never)]` の関数へ渡し、受け付けた要求の `Relay::Answered` までスタックに組み立て
+    /// させていた（数を渡せば、まれな枝でだけ作る）
+    ///
+    /// [`forward::answer_unrelayed`]: super::forward::answer_unrelayed
+    /// [`forward::CLIENT_ENDED`]: super::forward::CLIENT_ENDED
+    #[inline(always)]
+    pub(super) fn unrelayed_code(self) -> u16 {
+        match self {
+            Relay::Unanswered(status) => status,
+            Relay::Client(status) => status | super::forward::CLIENT_ENDED,
+            Relay::Dead | Relay::Answered(..) => 502,
+        }
+    }
 }
 
 // ====================
