@@ -210,6 +210,14 @@ impl Drop for SendBatch<'_> {
         if !self.armed || self.remaining == 0 {
             return;
         }
+        // B-729: スレッドの終わりのスレッドローカルの破棄の中ではリングか op の表が先に破棄されていることがある。
+        // そのときは完了を待てないので、待たずに切り離す（表が無ければ `detach_op` が msghdr 等を漏らす）
+        if !super::executor::ring_alive() {
+            for slot in self.inner.slots.iter_mut() {
+                slot.detach_keep_alive();
+            }
+            return;
+        }
         for slot in self.inner.slots.iter() {
             if slot.submitted {
                 cancel_op(slot.user_data);

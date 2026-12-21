@@ -1361,7 +1361,9 @@ fn acquire_sendmsg_state() -> Box<SendMsgState> {
 }
 
 fn release_sendmsg_state(state: Box<SendMsgState>) {
-    SENDMSG_STATE_POOL.with(|pool| {
+    // B-729: 切り離した op の後始末（`SendMsgFuture` の drop）からも呼ばれ、スレッドの終わりの破棄の中でもあり得る。
+    // プールが先に破棄されていたら返さずに解放する
+    let _ = SENDMSG_STATE_POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
         if pool.len() < SENDMSG_STATE_POOL_MAX {
             pool.push(state);
@@ -1808,6 +1810,17 @@ pub fn wait_writable_fd(fd: RawFd) -> WritableFd {
 mod tests {
     use super::*;
     use std::io::Read as _;
+
+    /// B-729: `sendmsg` の状態を、切り離した op の後始末（`SendMsgFuture` の drop）と同じく、スレッドの終わりの破棄の
+    /// 中でプールへ返しても abort しない（プールが先に破棄されていたら返さずに解放する。保持が先で、直す前は abort した）
+    fn b729_sendmsg_state() -> crate::runtime::exit_order::OnDrop<impl FnOnce()> {
+        let state = acquire_sendmsg_state();
+        crate::runtime::exit_order::OnDrop::new(move || release_sendmsg_state(state))
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_sendmsg_state_at_thread_exit,
+        b729_sendmsg_state
+    );
 
     /// io_uring が利用可能か（生成できるか）を検査する。
     /// io_uring を許可しない環境（Docker ビルドサンドボックス・古いカーネル・

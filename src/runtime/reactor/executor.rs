@@ -90,7 +90,9 @@ pub fn init_reactor() -> std::io::Result<()> {
 /// 実行をするための分岐に使う（uring 版の `has_ring()` に相当）。
 #[cfg(any(veil_poller_epoll, veil_poller_kqueue, veil_poller_wsapoll))]
 pub fn has_driver() -> bool {
-    POLLER.with(|p| p.borrow().is_some())
+    // B-729: drop（`tokio::net` の `IoSourceRef`）からも呼ばれ、スレッドの終わりの破棄の中では `POLLER` が先に
+    // 破棄されていることがある（破棄済みならドライバは無い）
+    POLLER.try_with(|p| p.borrow().is_some()).unwrap_or(false)
 }
 
 /// このスレッドの kqueue fd を取得する（F-127 AIO の `SIGEV_KEVENT` 通知先設定に使う）。
@@ -1141,15 +1143,19 @@ pub fn init_executor() {
 /// I/O Future の Drop が破棄済みのスレッドローカル（poller・fd 表）に触れ得るので、生きているうちに
 /// drop する。readiness 型なのでカーネル側に完了待ちの操作は残らない（`drain` は io_uring 版用）。
 pub fn shutdown_tasks(_drain: std::time::Duration) {
+    // B-729: `tokio` 互換の層はスレッドローカルの破棄の中（`DriverGuard`）から呼ぶ。実行器の状態が先に破棄されて
+    // いたら落とすタスクも無い
     loop {
-        let bodies: Vec<TaskBody> = EXEC_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.ready.clear();
-            st.slots
-                .iter_mut()
-                .filter_map(|slot| slot.body.take())
-                .collect()
-        });
+        let bodies: Vec<TaskBody> = EXEC_STATE
+            .try_with(|s| {
+                let mut st = s.borrow_mut();
+                st.ready.clear();
+                st.slots
+                    .iter_mut()
+                    .filter_map(|slot| slot.body.take())
+                    .collect()
+            })
+            .unwrap_or_default();
         if bodies.is_empty() {
             break;
         }

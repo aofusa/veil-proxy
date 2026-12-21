@@ -834,7 +834,9 @@ pub(crate) fn hpack_encode_buf_get() -> Vec<u8> {
 #[inline]
 pub(crate) fn hpack_encode_buf_put(mut buf: Vec<u8>) {
     buf.clear();
-    HPACK_ENCODE_POOL.with(|p| {
+    // B-729: `EncodedHeaderBlock` の drop から呼ばれる（スレッドの終わりの破棄の中でもあり得る）。プールが先に
+    // 破棄されていたら返さずに解放する
+    let _ = HPACK_ENCODE_POOL.try_with(|p| {
         let mut pool = p.borrow_mut();
         if pool.len() < HPACK_ENCODE_POOL_MAX {
             pool.push(buf);
@@ -916,7 +918,9 @@ impl Drop for PooledSplicePipe {
             // 残データあり or ioctl 失敗: 破棄（SplicePipe::drop が fd をクローズ）
             return;
         }
-        SPLICE_PIPE_POOL.with(|pool| {
+        // B-729: スレッドの終わりの破棄の中で落とされることがある。プールが先に破棄されていたら返さずに
+        // 閉じる（閉包ごと `pipe` が落ち、`SplicePipe::drop` が fd を閉じる）
+        let _ = SPLICE_PIPE_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < SPLICE_PIPE_POOL_MAX {
                 pool.push(pipe);
@@ -1211,7 +1215,9 @@ pub(crate) fn buf_put(buf: SafeReadBuffer) {
 #[inline(always)]
 #[allow(clippy::uninit_vec)]
 pub(crate) fn buf_put_vec(mut buf: Vec<u8>) {
-    BUF_POOL.with(|p| {
+    // B-729: drop（`proxy::h2` の `PooledBuf`）からも呼ばれ、スレッドの終わりの破棄の中で呼ばれることがある。プールが
+    // 先に破棄されていたら返さずに解放する（閉包ごと `buf` が落ちる）
+    let _ = BUF_POOL.try_with(|p| {
         let mut pool = p.borrow_mut();
         if pool.len() < BUF_POOL_CAP {
             // バッファの容量が十分であることを確認
@@ -2823,4 +2829,64 @@ mod safe_read_buffer_tests {
         b.set_valid_len(1000);
         assert_eq!(b.valid_len(), 64);
     }
+}
+
+/// B-729: スレッドの終わりのスレッドローカルの破棄の中で、値の drop がこのファイルのプールへ返しても abort しない
+/// （プールが先に破棄されていたら返さずに解放する）。保持を先に使う順（プールが先に破棄される）と後に使う順の両方
+#[cfg(test)]
+mod b729_tests {
+    use super::*;
+    use crate::runtime::exit_order::{exit_order_tests, OnDrop};
+
+    /// 読みのバッファ（`proxy::h2` の `PooledBuf` の drop が `buf_put` で返す）
+    fn read_buffer() -> OnDrop<impl FnOnce()> {
+        let b = buf_get();
+        OnDrop::new(move || buf_put(b))
+    }
+    exit_order_tests!(read_buffer_at_thread_exit, read_buffer);
+
+    /// splice のパイプ（`PooledSplicePipe` の drop がプールへ返す）
+    #[cfg(all(veil_ktls, target_os = "linux"))]
+    fn splice_pipe() -> PooledSplicePipe {
+        get_splice_pipe().expect("pipe")
+    }
+    #[cfg(all(veil_ktls, target_os = "linux"))]
+    exit_order_tests!(splice_pipe_at_thread_exit, splice_pipe);
+
+    /// 上流の接続のプール（`HTTP_POOL` と同じ型）に、ランタイムに登録した（読みを一度待った）接続を入れたもの。
+    /// reactor の登録の解除は前から `try_with`、io_uring の接続の drop は閉じるだけで、直す前から abort しない（網羅のため）
+    #[cfg(unix)]
+    fn pool_with_idle_connection() -> Option<(HttpConnectionPool, std::os::unix::net::UnixStream)> {
+        use std::future::Future as _;
+        use std::os::unix::io::IntoRawFd as _;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return None;
+        }
+        let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        a.set_nonblocking(true).expect("nonblocking");
+        let fd = a.into_raw_fd();
+        let stream = crate::runtime::block_on(async move {
+            // SAFETY: socketpair が返した所有 fd を一度だけ移す
+            let mut stream = unsafe { TcpStream::from_raw_fd(fd) };
+            {
+                let mut read = std::pin::pin!(crate::runtime::io::AsyncReadRent::read(
+                    &mut stream,
+                    vec![0u8; 8]
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(read.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            stream
+        });
+        let mut pool = HttpConnectionPool::new();
+        pool.put("b729", stream, 4, 60);
+        Some((pool, b))
+    }
+    #[cfg(unix)]
+    exit_order_tests!(connection_pool_at_thread_exit, pool_with_idle_connection);
 }

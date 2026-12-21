@@ -1616,6 +1616,70 @@ mod tests {
     }
 
     /// アクターの終了を待つ（タスクを残したままランタイムを抜けないため）。
+    /// B-729: プールに入れた上流の HTTP/2 接続（`H2_MUX_POOL`）と、アイドルのタイマーを待つその接続のアクタのタスクを
+    /// 残したまま、`shutdown_thread` を呼ばずにスレッドを終えても、スレッドは abort せずに終わる（B-729 の発端の mesh の
+    /// 試験と同じ形。reactor の `block_on` は残ったタスクを落とさず、タスクは実行器のスレッドローカルの破棄の中で落ちる）。
+    /// `pool_first` はプールを実行器より先に使う順。直す前の reactor は、どちらの順でもアクタの中の Sleep が破棄済みの
+    /// `TIMERS` に触れて abort した（実行器は必ずタイマーより先に使われ、後に破棄される）
+    fn b729_pooled(key: &str) -> bool {
+        H2_MUX_POOL.with(|p| {
+            p.borrow()
+                .get(key)
+                .is_some_and(|conns| conns.iter().any(|m| !m.is_dead()))
+        })
+    }
+
+    fn b729_pooled_mux_left_at_thread_exit(pool_first: bool) {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let srv = std::thread::spawn(move || {
+            if pool_first {
+                assert!(!b729_pooled("b729"));
+            }
+            let (client, server) = pair();
+            let srv = std::thread::spawn(move || {
+                let mut p = Peer::new(server, &[]);
+                let (id, _, _) = p.read_headers();
+                p.respond(id, b"200", b"ok");
+                // クライアントが閉じるまで待つ（スレッドの終わりの破棄で閉じる）
+                let mut buf = [0u8; 64];
+                while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
+            });
+            crate::runtime::block_on(async move {
+                let mux = H2Mux::start(client, false, Duration::from_secs(60));
+                let s = mux
+                    .open(b"GET", b"/", b"up", std::iter::empty(), true)
+                    .unwrap();
+                assert!(collect_response(&s, true, Duration::from_secs(5))
+                    .await
+                    .is_ok());
+                drop(s);
+                // アクタがストリームの終わりを見て、アイドルのタイマーを待つまで進める
+                crate::runtime::time::sleep(Duration::from_millis(50)).await;
+                assert!(!mux.is_dead());
+                pool_insert("b729", mux);
+            });
+            assert!(b729_pooled("b729"));
+            // `shutdown_thread` を呼ばない
+            srv
+        })
+        .join()
+        .expect("the thread ends normally");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn b729_pooled_mux_left_at_thread_exit_pool_first() {
+        b729_pooled_mux_left_at_thread_exit(true);
+    }
+
+    #[test]
+    fn b729_pooled_mux_left_at_thread_exit_pool_last() {
+        b729_pooled_mux_left_at_thread_exit(false);
+    }
+
     async fn wait_dead(m: &H2Mux) {
         for _ in 0..500 {
             if m.is_dead() {

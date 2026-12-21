@@ -139,6 +139,16 @@
   無くなった接続から CONNECTION_CLOSE（F-187）。
 - ワーカースレッドは `runtime::block_on` を抜けた直後に `runtime::shutdown_thread()` を呼ぶ（残った接続タスクが
   スレッドローカルの破棄中に drop されると破棄済みの op テーブルに触れて abort する。B-118）。
+- スレッドの終わりに落ち得る値の drop（`impl Drop` と、そこから呼ぶプールへの返却・登録の解除・取り消し・数え）は、
+  スレッドローカルに `try_with` だけで触り、破棄済みのときの扱いを決めてコメントに書く（タイマーは取り消さない・バッファは
+  解放する・カーネルが書き得るバッファは漏らす・数えない）。プール・タスクの列・利用者のスレッドローカルに残った値は、
+  スレッドローカルの破棄の中で落ちる。std は初めて使った順の逆に破棄する（glibc・musl・OpenBSD とも）ので、値を持つ方を先に
+  使っていれば、drop が触るランタイムのスレッドローカルはもう無い。破棄済みの `with` は panic し、破棄の中の panic は abort
+  （`fatal runtime error: thread local panicked on drop`）。OpenBSD はデストラクタの無い `Cell` も破棄する。`with` は
+  `try_with` に `expect` を付けたものなので、平常の経路は変わらない。reactor の `block_on` は残ったタスクを落とさない
+  （io_uring は落とす）ので、`shutdown_thread` を呼ばないスレッドではタスクの中の値もここで落ちる。試験は
+  `runtime::exit_order` の `exit_order_tests!` で、値を持つスレッドローカルをランタイムより先に使う順と後に使う順の両方を、
+  普通に終わるスレッドで作り、両バックエンドで回す（B-729）。
 - 動的設定は ArcSwap とリロード経路の不変条件を維持する。`unsafe` は最小限で、拡大時は不変条件をコメントで明示する。
 - 設定の読み込み（`load_config`・`load_config_without_tls`）がプロセス全体の値（キャッシュの設定・`Server`・`Via`・`Alt-Svc`
   など）を書き換えるのは、失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）の後。読み込みの途中で使う値は引数で渡す

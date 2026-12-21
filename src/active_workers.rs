@@ -85,7 +85,13 @@ mod imp {
     #[inline(always)]
     fn current_meter() -> Option<&'static WorkerMeter> {
         // SAFETY: 設定されるポインタは 'static の `ActiveSet` の中を指すか null（`ActiveSet::attach_current_worker`）
-        CURRENT.with(|c| unsafe { c.get().as_ref() })
+        // B-729: `ConnectionTicket` の drop から呼ばれ、スレッドの終わりの破棄の中でもあり得る。スレッドローカルを OS の
+        // キーで持つ環境（OpenBSD）では、デストラクタの無い `Cell` も破棄される（破棄済みなら数えない）。ネイティブの
+        // スレッドローカルでは破棄されないので、`with` と同じ機械語になる
+        CURRENT
+            .try_with(|c| unsafe { c.get().as_ref() })
+            .ok()
+            .flatten()
     }
 
     /// 時刻の基点
@@ -1049,6 +1055,14 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// B-729: 接続の数の札（`ConnectionTicket`）を、スレッドの終わりの破棄の中で落としても abort しない。ネイティブの
+        /// スレッドローカルでは `CURRENT`（デストラクタの無い `Cell`）は破棄されず、直す前から abort しない。OS のキーで
+        /// 持つ環境（OpenBSD）では破棄されるので `try_with` にした（網羅のため。Linux では赤にならない）
+        fn b729_ticket() -> ConnectionTicket {
+            ConnectionTicket::new()
+        }
+        crate::runtime::exit_order::exit_order_tests!(b729_ticket_at_thread_exit, b729_ticket);
 
         /// 試験の接続の数（N を変えたときの数と同じにして、急増と見なさない）
         const CONNS: u32 = 100;

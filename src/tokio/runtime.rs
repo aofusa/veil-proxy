@@ -457,9 +457,11 @@ impl Drop for Runtime {
         }
         // ランタイムを作ったスレッド（block_on したスレッド）で drop したら、そこに残ったタスクを片付ける
         // （tokio と同じく取り消し）
+        // B-729: `Runtime` はスレッドローカルに置かれてスレッドの終わりの破棄の中で落とされることがある（破棄済みなら
+        // 片付けない。実行器の状態も破棄の途中で、`shutdown_tasks` は残ったものだけを触る）
         if std::thread::current().id() == self.owner
-            && OWN_DRIVER.with(|o| o.get())
-            && !IN_BLOCK_ON.with(|b| b.get())
+            && OWN_DRIVER.try_with(|o| o.get()).unwrap_or(false)
+            && !IN_BLOCK_ON.try_with(|b| b.get()).unwrap_or(true)
         {
             crate::runtime::shutdown_thread();
         }
@@ -751,6 +753,24 @@ fn worker_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-729: 一度 `block_on` したランタイム（タスクを 1 つ残す）を、スレッドの終わりまでスレッドローカルに持たせても、
+    /// スレッドは abort せずに終わる（drop がこのスレッドのタスクを片付けるとき、実行器の状態が先に破棄されていたら
+    /// 落とすタスクは無い。保持が先 = 実行器が先に破棄される順で、直す前は abort した）
+    fn b729_runtime() -> Option<Runtime> {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return None;
+        }
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            drop(super::super::task::spawn(std::future::pending::<()>()));
+            super::super::task::yield_now().await;
+        });
+        Some(rt)
+    }
+    crate::runtime::exit_order::exit_order_tests!(b729_runtime_at_thread_exit, b729_runtime);
 
     #[test]
     fn current_thread_block_on_and_spawn() {

@@ -59,7 +59,7 @@ use std::task::{Context, Poll};
 
 use super::executor::{
     alloc_multishot_op, alloc_op, detach_op, remove_op, set_op_waker, submit_sqes,
-    take_multishot_cqe, take_op_result, with_ring, OpGuard,
+    take_multishot_cqe, take_op_result, try_with_ring, with_ring, OpGuard,
 };
 use super::ring::{
     IoUringBuf, IoUringRecvmsgOut, IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER, IORING_OP_RECVMSG,
@@ -953,7 +953,8 @@ impl Drop for MultishotUdpRecv {
                     // multishot RECVMSG）の完了/キャンセルを終えており、以後
                     // ring_ptr/buf_ptr を参照しない。unregister はベストエフォート
                     // （リング自体が後続で破棄される場合は失敗しても解放を続行する）。
-                    let _ = with_ring(|ring| ring.unregister_buf_ring(bgid));
+                    // B-729: リングが先に破棄されていたら登録の解除は要らない（閉じたリングと一緒に消えた）
+                    let _ = try_with_ring(|ring| ring.unregister_buf_ring(bgid));
                     unsafe {
                         libc::munmap(ring_ptr as *mut libc::c_void, ring_size);
                         libc::munmap(buf_ptr as *mut libc::c_void, buf_region_size);
@@ -962,8 +963,9 @@ impl Drop for MultishotUdpRecv {
             );
             self.user_data = 0;
         } else {
-            // in-flight op なし: 直ちに解放してよい。
-            let _ = with_ring(|ring| ring.unregister_buf_ring(self.bgid));
+            // in-flight op なし: 直ちに解放してよい。B-729: スレッドの終わりの破棄でリングが先に破棄されていたら
+            // 登録の解除は要らない
+            let _ = try_with_ring(|ring| ring.unregister_buf_ring(self.bgid));
             unsafe {
                 libc::munmap(self.ring_ptr as *mut libc::c_void, self.ring_size);
                 libc::munmap(self.buf_ptr as *mut libc::c_void, self.buf_region_size);

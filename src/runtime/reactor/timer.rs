@@ -361,7 +361,10 @@ impl futures::future::FusedFuture for Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         if self.registered {
-            TIMERS.with(|t| t.borrow_mut().cancel(self.token));
+            // B-729: スレッドの終わりのスレッドローカルの破棄の中で落とされることがある（プールやタスクの列に残った値の
+            // 中の Sleep）。`TIMERS` が先に破棄されていたら取り消すものは無い（ヒープごと無い）。`with` は破棄済みで
+            // panic し、破棄の中の panic はプロセスを abort する
+            let _ = TIMERS.try_with(|t| t.borrow_mut().cancel(self.token));
         }
     }
 }
@@ -422,6 +425,20 @@ impl std::error::Error for Elapsed {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-729: 一度 poll した（`TIMERS` に載った）Sleep を、スレッドの終わりまでスレッドローカルに持たせても、スレッドは
+    /// abort せずに終わる（`TIMERS` が先に破棄されていたら取り消さない。保持が先 = `TIMERS` が先に破棄される順で、
+    /// 直す前は abort した）
+    fn b729_polled_sleep() -> std::pin::Pin<Box<Sleep>> {
+        let mut s = Box::pin(sleep(Duration::from_secs(3600)));
+        let waker = futures::task::noop_waker();
+        assert!(s
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending());
+        s
+    }
+    crate::runtime::exit_order::exit_order_tests!(b729_sleep_at_thread_exit, b729_polled_sleep);
 
     /// I/O が先に終わってキャンセルされたタイマーがヒープに溜まり続けないこと。
     #[test]

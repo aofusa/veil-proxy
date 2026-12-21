@@ -185,6 +185,16 @@ struct OpTable {
     free: Vec<u32>,
 }
 
+/// B-729: 表はスレッドの終わりのスレッドローカルの破棄で落ちる。そのとき切り離した op（完了を待つガード）が残って
+/// いれば、ガードは解放せずに漏らす（リングがまだ生きていればカーネルはバッファへ書き得る。B-223 の
+/// `leak_detached_guards` と同じ）。`shutdown_tasks` の後なら残っていない。破棄の順でプールなどの値が表より先に
+/// 落ち、その中の Future が切り離した op がここに残る
+impl Drop for OpTable {
+    fn drop(&mut self) {
+        self.leak_detached_guards();
+    }
+}
+
 impl OpTable {
     fn new() -> Self {
         let mut slots = Vec::with_capacity(OP_TABLE_PREALLOC);
@@ -781,7 +791,27 @@ pub fn init_ring(entries: u32, flags: u32) -> std::io::Result<()> {
 /// FS オフロード（F-29）が、リングのあるワーカースレッドでは eventfd ベースの非同期待機を、
 /// リングの無いコンテキスト（単体テスト等）では同期インライン実行をするための分岐に使う。
 pub fn has_ring() -> bool {
-    RING.with(|r| r.borrow().is_some())
+    // B-729: drop（`tokio::net` の `IoSourceRef` 等）からも呼ばれ、スレッドの終わりの破棄の中では `RING` が先に
+    // 破棄されていることがある（破棄済みならリングは無い）
+    RING.try_with(|r| r.borrow().is_some()).unwrap_or(false)
+}
+
+/// リングがあればクロージャを実行する（B-729: drop の経路用。スレッドの終わりの破棄で `RING` が先に破棄されていたら、
+/// あるいはリングが無ければ `None`）。リングを閉じるとカーネルが残った op を取り消すので、取り消しや無効化は要らない
+#[inline]
+pub(crate) fn try_with_ring<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut IoUring) -> R,
+{
+    RING.try_with(|r| r.borrow_mut().as_mut().map(f))
+        .ok()
+        .flatten()
+}
+
+/// このスレッドのリングと op テーブルが両方とも使えるか（B-729: スレッドの終わりの破棄の中の drop が、完了を待つ・
+/// 回収する前に確かめる。破棄は 1 つずつ順に進むので、drop の最初に確かめれば drop の間は変わらない）
+pub(crate) fn ring_alive() -> bool {
+    OP_TABLE.try_with(|_| ()).is_ok() && has_ring()
 }
 
 /// スレッドローカルな io_uring リングを取得してクロージャを実行
@@ -837,8 +867,9 @@ pub fn set_op_waker(user_data: u64, waker: Waker) {
 pub fn process_cqe(cqe: &IoUringCqe) {
     let guard = OP_TABLE.with(|t| t.borrow_mut().on_cqe_take_guard(cqe).1);
     if let Some(g) = guard {
-        // B-224: RING の借用（consume_cqes の中）を手放した後で走らせる
-        DEFERRED_GUARDS.with(|d| d.borrow_mut().push(g));
+        // B-224: RING の借用（consume_cqes の中）を手放した後で走らせる。B-729: スレッドの終わりの破棄の中で
+        // `DEFERRED_GUARDS` が先に破棄されていたら、走らせずに落とす（CQE が来たのでカーネルはもうバッファを触らない）
+        let _ = DEFERRED_GUARDS.try_with(|d| d.borrow_mut().push(g));
     }
 }
 
@@ -850,11 +881,16 @@ thread_local! {
 /// consume_cqes の中で溜めたガードを走らせる（RING・OP_TABLE を借りていない所で呼ぶ）。
 #[inline]
 fn run_deferred_guards() {
-    if DEFERRED_GUARDS.with(|d| d.borrow().is_empty()) {
+    if DEFERRED_GUARDS
+        .try_with(|d| d.borrow().is_empty())
+        .unwrap_or(true)
+    {
         return;
     }
     // ガードが更に op を detach しても（その CQE は次の poll で来る）借用が重ならないよう取り出してから走らせる
-    let guards = DEFERRED_GUARDS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    let guards = DEFERRED_GUARDS
+        .try_with(|d| std::mem::take(&mut *d.borrow_mut()))
+        .unwrap_or_default();
     for (guard, res) in guards {
         guard.run(res);
     }
@@ -882,9 +918,19 @@ pub fn remove_op(user_data: u64) {
 /// クローズ等）を行う。これにより「タイムアウト等で in-flight Future を drop した際に
 /// カーネルが参照中のメモリを解放してしまう use-after-free」や「孤立した accept が後続の
 /// 接続を奪って捨ててしまう問題」を防ぐ。
+///
+/// B-729: Future はスレッドの終わりのスレッドローカルの破棄の中で落とされることがある（プール・タスクの列に残った
+/// 値の中の Future）。`OP_TABLE` が先に破棄されていたら、ガードは漏らす（カーネルがまだ書き得るバッファを持つので
+/// 解放しない。B-223 と同じ。`ManuallyDrop` に包んで閉包へ渡すので、`try_with` が閉包を呼ばずに落としても中身は
+/// 落ちない）。取り消しと未提出の SQE の無効化は、リングが残っていれば続けて行う
 pub fn detach_op(user_data: u64, guard: OpGuard) {
-    let (should_cancel, run) =
-        OP_TABLE.with(|t| t.borrow_mut().detach_take_guard(user_data, guard));
+    let guard = std::mem::ManuallyDrop::new(guard);
+    let (should_cancel, run) = OP_TABLE
+        .try_with(move |t| {
+            t.borrow_mut()
+                .detach_take_guard(user_data, std::mem::ManuallyDrop::into_inner(guard))
+        })
+        .unwrap_or((true, None));
     if let Some((guard, res)) = run {
         guard.run(res);
     }
@@ -892,7 +938,7 @@ pub fn detach_op(user_data: u64, guard: OpGuard) {
         submit_cancel(user_data);
         // 持ち主はこの後で fd を閉じ、その番号は他のスレッドの接続が受け取り得る。提出が通らずに SQE が残っていたら
         // （B-242 の一時的なエラー・途中までの提出）、閉じた番号へ届かないように無効にする（B-337）
-        with_ring(|ring| {
+        let _ = try_with_ring(|ring| {
             if ring.sq_pending() != 0 {
                 ring.disarm_pending(user_data);
             }
@@ -906,7 +952,14 @@ pub fn detach_op(user_data: u64, guard: OpGuard) {
 /// キャンセル SQE + 即時 submit のシステムコールを節約する（`timeout()` で内側 Future が
 /// 勝つたびに発生するホットパス）。スロットは自然完了の CQE 到着時に解放される。
 pub fn detach_op_no_cancel(user_data: u64, guard: OpGuard) {
-    let (_, run) = OP_TABLE.with(|t| t.borrow_mut().detach_take_guard(user_data, guard));
+    // B-729: `detach_op` と同じ（表が先に破棄されていたらガードを漏らす）
+    let guard = std::mem::ManuallyDrop::new(guard);
+    let (_, run) = OP_TABLE
+        .try_with(move |t| {
+            t.borrow_mut()
+                .detach_take_guard(user_data, std::mem::ManuallyDrop::into_inner(guard))
+        })
+        .unwrap_or((false, None));
     if let Some((guard, res)) = run {
         guard.run(res);
     }
@@ -919,8 +972,11 @@ pub fn cancel_op(user_data: u64) {
 }
 
 /// 指定した user_data の in-flight op に ASYNC_CANCEL を投げる（ベストエフォート）。
+///
+/// B-729: drop の経路から呼ばれる。リングが無い・先に破棄された（スレッドの終わり）なら何もしない（リングを閉じると
+/// カーネルが残った op を取り消す）
 fn submit_cancel(target_user_data: u64) {
-    with_ring(|ring| {
+    let queued = try_with_ring(|ring| {
         // B-24: SQ 満杯なら提出してスロットを確保してからキャンセル SQE を積む
         //（ベストエフォート。取得できなくても副作用はない）。
         if let Some(sqe) = ring.get_sqe_or_submit() {
@@ -932,7 +988,9 @@ fn submit_cancel(target_user_data: u64) {
             sqe.user_data = CANCEL_SENTINEL_USER_DATA;
         }
     });
-    let _ = submit_sqes();
+    if queued.is_some() {
+        let _ = submit_sqes();
+    }
 }
 
 // ====================
@@ -1638,27 +1696,38 @@ pub fn init_executor() {
 /// スレッドローカルが生きているうちに drop し、detach（キャンセル要求）した op の完了を最大 `drain`
 /// だけ刈り取る（カーネルが参照し得るバッファを op テーブルに残したままリングより先に解放しない）。
 pub fn shutdown_tasks(drain: std::time::Duration) {
+    // B-729: `tokio` 互換の層はスレッドローカルの破棄の中（`DriverGuard`）から呼ぶ。そこで先に破棄されたものは
+    // 触らない（実行器の状態が無ければ落とすタスクも無い。リングか表が無ければ完了を待てない）
     // drop 中に別タスクの wake・spawn が EXEC_STATE を借りるので、取り出してから borrow の外で落とす
     loop {
-        let bodies: Vec<TaskBody> = EXEC_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.ready.clear();
-            st.slots
-                .iter_mut()
-                .filter_map(|slot| slot.body.take())
-                .collect()
-        });
+        let bodies: Vec<TaskBody> = EXEC_STATE
+            .try_with(|s| {
+                let mut st = s.borrow_mut();
+                st.ready.clear();
+                st.slots
+                    .iter_mut()
+                    .filter_map(|slot| slot.body.take())
+                    .collect()
+            })
+            .unwrap_or_default();
         if bodies.is_empty() {
             break;
         }
         drop(bodies);
     }
     // park 用にアームしたカーネルの TIMEOUT も取り消す（期限まで完了しないため）
-    if let Some(old) = ARMED_TIMER.with(|a| a.borrow_mut().take()) {
+    if let Some(old) = ARMED_TIMER
+        .try_with(|a| a.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
         detach_op(old.user_data, OpGuard::Noop);
     }
     let deadline = Instant::now() + drain;
-    while OP_TABLE.with(|t| t.borrow().has_pending_ops()) && Instant::now() < deadline {
+    while ring_alive()
+        && OP_TABLE.with(|t| t.borrow().has_pending_ops())
+        && Instant::now() < deadline
+    {
         let _ = submit_sqes();
         poll_completions();
         // 理由付き allow: スレッド終了時に一度だけ通るシャットダウン経路（データプレーン外）。
@@ -1666,7 +1735,9 @@ pub fn shutdown_tasks(drain: std::time::Duration) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     // B-223（RT-04）: 期限までに CQE の来なかった op のバッファは解放しない（リングを閉じた後もカーネルが書き得る）
-    let leaked = OP_TABLE.with(|t| t.borrow_mut().leak_detached_guards());
+    let leaked = OP_TABLE
+        .try_with(|t| t.borrow_mut().leak_detached_guards())
+        .unwrap_or(0);
     if leaked > 0 {
         ftlog::debug!("shutdown: left {leaked} in-flight io_uring buffers allocated");
     }

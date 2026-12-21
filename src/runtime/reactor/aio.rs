@@ -524,7 +524,14 @@ impl<T: IoBufMut> Drop for AioReadFuture<T> {
     fn drop(&mut self) {
         if let OpState::Submitted(token) = self.state {
             if let Some(buf) = self.buf.take() {
-                with_table(|t| t.detach(token, Box::new(move |_result| drop(buf))));
+                // B-729: スレッドの終わりの破棄の中で `AIO_TABLE` が先に破棄されていたら、バッファは漏らす（カーネルの
+                // aio がまだ読み書きし得る。`ManuallyDrop` に包んで渡すので、閉包が呼ばれずに落ちても解放されない）
+                let buf = std::mem::ManuallyDrop::new(buf);
+                let _ = AIO_TABLE.try_with(move |t| {
+                    let buf = std::mem::ManuallyDrop::into_inner(buf);
+                    t.borrow_mut()
+                        .detach(token, Box::new(move |_result| drop(buf)));
+                });
             }
         }
     }
@@ -633,7 +640,14 @@ impl<T: IoBuf> Drop for AioWriteFuture<T> {
     fn drop(&mut self) {
         if let OpState::Submitted(token) = self.state {
             if let Some(buf) = self.buf.take() {
-                with_table(|t| t.detach(token, Box::new(move |_result| drop(buf))));
+                // B-729: スレッドの終わりの破棄の中で `AIO_TABLE` が先に破棄されていたら、バッファは漏らす（カーネルの
+                // aio がまだ読み書きし得る。`ManuallyDrop` に包んで渡すので、閉包が呼ばれずに落ちても解放されない）
+                let buf = std::mem::ManuallyDrop::new(buf);
+                let _ = AIO_TABLE.try_with(move |t| {
+                    let buf = std::mem::ManuallyDrop::into_inner(buf);
+                    t.borrow_mut()
+                        .detach(token, Box::new(move |_result| drop(buf)));
+                });
             }
         }
     }

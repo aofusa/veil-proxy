@@ -44,6 +44,10 @@ pub mod offload;
 #[cfg(feature = "l4-proxy")]
 pub mod udp;
 
+// B-729: 試験用。スレッドの終わりのスレッドローカルの破棄の順を両方とも作る
+#[cfg(test)]
+pub(crate) mod exit_order;
+
 #[cfg(veil_rt_reactor)]
 mod reactor;
 #[cfg(veil_rt_uring)]
@@ -250,6 +254,91 @@ pub mod time {
 #[cfg(test)]
 mod tests {
     use super::time::Duration;
+
+    /// B-729: このスレッドのドライバ（io_uring のリング・reactor の poller）と実行器を用意する。io_uring を作れない環境
+    /// では false
+    fn b729_init_driver() -> bool {
+        #[cfg(veil_rt_uring)]
+        {
+            if super::executor::init_ring(8, 0).is_err() {
+                eprintln!("io_uring unavailable; skipping");
+                return false;
+            }
+        }
+        #[cfg(veil_rt_reactor)]
+        super::executor::init_reactor().expect("reactor");
+        super::executor::init_executor();
+        true
+    }
+
+    /// B-729: 待ちの op（io_uring は読みの SQE、reactor は読めるのを待つ登録）を持った読みの Future を、スレッドの終わり
+    /// までスレッドローカルに持たせても、スレッドは abort せずに終わる（op の表・リングが先に破棄されていたら、取り消さずに
+    /// バッファを漏らす。保持が先 = 表が先に破棄される順で、直す前の io_uring は abort した）
+    #[cfg(unix)]
+    fn b729_pending_read() -> Option<(
+        std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>>>>,
+        std::os::unix::net::UnixStream,
+    )> {
+        use std::os::unix::io::IntoRawFd as _;
+        if !b729_init_driver() {
+            return None;
+        }
+        let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        a.set_nonblocking(true).expect("nonblocking");
+        // SAFETY: socketpair が返した所有 fd を一度だけ移す
+        let stream = unsafe { super::tcp::TcpStream::from_raw_fd(a.into_raw_fd()) };
+        let mut read: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>>>> =
+            Box::pin(async move {
+                let mut stream = stream;
+                let (res, _buf) = super::io::AsyncReadRent::read(&mut stream, vec![0u8; 64]).await;
+                res
+            });
+        let waker = futures::task::noop_waker();
+        assert!(read
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending());
+        Some((read, b))
+    }
+    #[cfg(unix)]
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_pending_read_at_thread_exit,
+        b729_pending_read
+    );
+
+    /// B-729: スレッドの終わりの破棄の中から `shutdown_thread` を呼んでも（`tokio` 互換の層の `DriverGuard`・`Runtime`
+    /// の drop）、スレッドは abort せずに終わる（実行器の状態が先に破棄されていたら落とすタスクは無い。保持が先 = 実行器が
+    /// 先に破棄される順で、直す前は abort した）
+    fn b729_shutdown_in_drop() -> Option<crate::runtime::exit_order::OnDrop<fn()>> {
+        if !b729_init_driver() {
+            return None;
+        }
+        super::spawn(std::future::pending::<()>());
+        Some(crate::runtime::exit_order::OnDrop::new(
+            super::shutdown_thread as fn(),
+        ))
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_shutdown_thread_at_thread_exit,
+        b729_shutdown_in_drop
+    );
+
+    /// B-729: スレッドの終わりの破棄の中でドライバの有無を見ても（`tokio::net` の `IoSourceRef` の drop）、スレッドは
+    /// abort せずに終わる（ドライバのスレッドローカルが先に破棄されていたら「無い」。保持が先で、直す前は abort した）
+    fn b729_has_driver_in_drop() -> Option<crate::runtime::exit_order::OnDrop<fn()>> {
+        if !b729_init_driver() {
+            return None;
+        }
+        assert!(super::has_driver());
+        fn look() {
+            let _ = super::has_driver();
+        }
+        Some(crate::runtime::exit_order::OnDrop::new(look as fn()))
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_has_driver_at_thread_exit,
+        b729_has_driver_in_drop
+    );
 
     /// B-610: `yield_now` を回し続けるタスクがいても、譲った時点で期限の過ぎたタイマーで起きるタスクは、`yield_now` が
     /// 戻るまでに走る（両バックエンド。修正の前の io_uring は列が空になるまで park せず、タイマーを起こさなかった。
