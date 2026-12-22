@@ -59,7 +59,7 @@ impl AsyncReadRent for UpIo {
     fn eof_was_clean(&self) -> bool {
         match self {
             UpIo::Plain(s) => s.eof_was_clean(),
-            UpIo::Tls(s) => s.eof_was_clean(),
+            UpIo::Tls(_) => true,
             #[cfg(feature = "mesh-linkerd")]
             UpIo::Tracked(s, _) => s.eof_was_clean(),
         }
