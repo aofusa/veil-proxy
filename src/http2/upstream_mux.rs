@@ -68,6 +68,13 @@ const READ_CHUNK: usize = 64 * 1024;
 /// 終わるようにする。
 const DELIVER_STALL_LIMIT: Duration = Duration::from_secs(300);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// 試験の [`write_stall_limit`]・[`unwritable_limit`]
+    static LIMITS: Cell<(Duration, Duration)> =
+        const { Cell::new((crate::pool::WRITE_TIMEOUT, crate::pool::READ_TIMEOUT)) };
+}
+
 const ERR_NO_ERROR: u32 = 0x0;
 const ERR_PROTOCOL: u32 = 0x1;
 const ERR_FLOW_CONTROL: u32 = 0x3;
@@ -4020,6 +4027,493 @@ mod tests {
             b790_wait(&rx).await;
             drop(cancelled);
             b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793 の試験の接続の、書き込みの振る舞い
+    #[derive(Clone, Copy, PartialEq)]
+    enum B793Write {
+        Pass,
+        /// `BrokenPipe` で失敗する
+        Broken,
+        /// 終わらない（読まない上流で送信バッファが一杯）
+        Stuck,
+    }
+
+    struct B793Ctl {
+        mode: Cell<B793Write>,
+        /// 失敗した・止まった書き込みの数
+        refused: Cell<usize>,
+        /// 最初に書き込みが止まった所で 1 回呼ぶ（書き込みの途中に開かれるストリームを、時間に頼らずに作る）
+        on_stuck: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    /// 読み取りは本物のソケット、書き込みは [`B793Ctl`] のとおりの接続
+    struct B793Io {
+        inner: TcpStream,
+        ctl: Rc<B793Ctl>,
+    }
+
+    impl AsRawFd for B793Io {
+        fn as_raw_fd(&self) -> crate::runtime::handle::RawFd {
+            self.inner.as_raw_fd()
+        }
+    }
+
+    impl BufferedReadState for B793Io {
+        fn has_buffered_read_data(&self) -> bool {
+            false
+        }
+    }
+
+    impl AsyncReadRent for B793Io {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            AsyncReadRent::read(&mut self.inner, buf).await
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for B793Io {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            use crate::runtime::io::AsyncWriteRent;
+            match self.ctl.mode.get() {
+                B793Write::Pass => AsyncWriteRent::write(&mut self.inner, buf).await,
+                B793Write::Broken => {
+                    self.ctl.refused.set(self.ctl.refused.get() + 1);
+                    (Err(std::io::ErrorKind::BrokenPipe.into()), buf)
+                }
+                B793Write::Stuck => {
+                    self.ctl.refused.set(self.ctl.refused.get() + 1);
+                    let hook = self.ctl.on_stuck.borrow_mut().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    std::future::pending().await
+                }
+            }
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn b793_start(client: TcpStream) -> (H2Mux, Rc<B793Ctl>) {
+        let ctl = Rc::new(B793Ctl {
+            mode: Cell::new(B793Write::Pass),
+            refused: Cell::new(0),
+            on_stuck: RefCell::new(None),
+        });
+        let io = B793Io {
+            inner: client,
+            ctl: ctl.clone(),
+        };
+        (H2Mux::start(io, false, Duration::from_secs(600)), ctl)
+    }
+
+    /// 書き込みの期限（止まりの見張り）と、書けなくなった後に読み続ける期限を、このスレッドだけ変える
+    fn b793_limits(stall: Duration, drain: Duration) {
+        LIMITS.with(|l| l.set((stall, drain)));
+    }
+
+    /// veil が閉じるまで読む（読み取りの期限の前に閉じなければ落ちる）
+    fn b793_until_closed(p: &mut Peer) {
+        let mut buf = [0u8; 4096];
+        loop {
+            match p.s.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Err(e) => panic!("the connection stays open: {e}"),
+            }
+        }
+    }
+
+    /// 書き込みが失敗する・止まるまで待つ
+    async fn b793_wait_refused(ctl: &B793Ctl) {
+        let t = Instant::now();
+        while ctl.refused.get() == 0 {
+            assert!(t.elapsed() < 2 * B790_LIMIT, "no write");
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// 共有の状態を持つのがこのハンドルだけになる（= アクターのタスクが終わる）まで待つ
+    async fn b793_wait_actor_gone(mux: &H2Mux) {
+        let t = Instant::now();
+        while Rc::strong_count(&mux.sh) > 1 {
+            assert!(t.elapsed() < 2 * B790_LIMIT, "the actor does not end");
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// WINDOW_UPDATE を返す量（128 KiB）を超え、ストリームのウィンドウ（256 KiB）に収まる応答の本文
+    fn b793_body(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i / 1000) as u8).collect()
+    }
+
+    /// `body` の応答（見出しと、END_STREAM で終わる DATA）
+    fn b793_response(
+        p: &mut Peer<impl Read + Write>,
+        id: u32,
+        status: &[u8],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let block = p.henc.encode(&[(b":status", status, false)]).unwrap();
+        p.enc
+            .encode_headers_into(&mut out, id, &block, false, true, None);
+        let last = body.chunks(16_384).count();
+        for (i, chunk) in body.chunks(16_384).enumerate() {
+            p.enc.encode_data_into(&mut out, id, chunk, i + 1 == last);
+        }
+        out
+    }
+
+    /// B-793: 上流が応答を END_STREAM まで送って閉じたとき、veil の書き込み（WINDOW_UPDATE・SETTINGS の ACK）が失敗しても、
+    /// 届いている応答は全部渡り、正常に終わる（以前は書き込みの失敗ですぐ終わり、残りを読まずに `Reset` を渡した）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_response_is_delivered_after_a_write_failure() {
+        const LEN: usize = 200 * 1024;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let (id, _, _) = p.read_headers();
+            got_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let out = b793_response(&mut p, id, b"200", &b793_body(LEN));
+            // 途中で veil が閉じても、落ちるのは受け手の側の確かめ
+            let _ = p.s.write_all(&out);
+        });
+        run(async move {
+            let (mux, ctl) = b793_start(client);
+            let s = b790_open(&mux);
+            b790_wait(&got_rx).await;
+            ctl.mode.set(B793Write::Broken);
+            go_tx.send(()).unwrap();
+            let (body, end) = b790_read(&s).await;
+            assert!(ctl.refused.get() > 0, "no write failed");
+            assert!(end.is_none(), "{} bytes, then {end:?}", body.len());
+            assert!(body == b793_body(LEN), "the body differs");
+            b793_wait_actor_gone(&mux).await;
+            assert!(mux.is_dead());
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793: 要求の本文を送っている途中で書けなくなっても、上流が返した応答（413 など）は渡る。本文の送り手は待たせず、
+    /// 応答を渡し終えたら、上流が閉じるのを待たずに接続を閉じる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_early_response_is_delivered_after_the_upload_fails() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let (id, end, _) = p.read_headers();
+            assert!(!end);
+            got_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let out = b793_response(&mut p, id, b"413", b"too large");
+            let _ = p.s.write_all(&out);
+            b793_until_closed(&mut p);
+        });
+        run(async move {
+            // 期限では終わらない長さ（閉じるのは、ストリームが 0 になったから）
+            b793_limits(Duration::from_secs(600), Duration::from_secs(600));
+            let (mux, ctl) = b793_start(client);
+            let s = mux
+                .open(b"POST", b"/up", b"up", std::iter::empty(), false)
+                .unwrap();
+            b790_wait(&got_rx).await;
+            ctl.mode.set(B793Write::Broken);
+            let upload = async {
+                let tx = s.req_tx.as_ref().unwrap();
+                while tx.send(Bytes::from_static(&[7; 1000])).await.is_ok() {}
+            };
+            assert!(
+                crate::runtime::time::timeout(B790_LIMIT, upload)
+                    .await
+                    .is_ok(),
+                "the request body sender is kept waiting"
+            );
+            assert!(mux.is_dead() && !mux.has_capacity());
+            go_tx.send(()).unwrap();
+            let r = collect_response(&s, false, B790_LIMIT).await.unwrap();
+            assert_eq!((r.status, &r.body[..]), (413, &b"too large"[..]));
+            b793_wait_actor_gone(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793: 書けなくなった接続で、上流が応答を返さず閉じもしなければ、期限で切る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_silent_upstream_is_cut_after_a_write_failure() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            p.read_headers();
+            got_tx.send(()).unwrap();
+            b793_until_closed(&mut p);
+        });
+        run(async move {
+            b793_limits(Duration::from_secs(600), Duration::from_millis(50));
+            let (mux, ctl) = b793_start(client);
+            let s = mux
+                .open(b"POST", b"/up", b"up", std::iter::empty(), false)
+                .unwrap();
+            b790_wait(&got_rx).await;
+            ctl.mode.set(B793Write::Broken);
+            let _ = s
+                .req_tx
+                .as_ref()
+                .unwrap()
+                .send(Bytes::from_static(b"x"))
+                .await;
+            let (_, end) = b790_read(&s).await;
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: false })),
+                "{end:?}"
+            );
+            b793_wait_actor_gone(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793: 上流が読むのをやめて書き込みが終わらなくても、期限の後に、届いている応答は渡る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_response_is_delivered_when_the_upstream_stops_reading() {
+        const LEN: usize = 200 * 1024;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let (id, _, _) = p.read_headers();
+            p.read_headers();
+            got_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let out = b793_response(&mut p, id, b"200", &b793_body(LEN));
+            let _ = p.s.write_all(&out);
+            b793_until_closed(&mut p);
+        });
+        run(async move {
+            b793_limits(Duration::from_millis(50), Duration::from_secs(600));
+            let (mux, ctl) = b793_start(client);
+            let s = b790_open(&mux);
+            let up = mux
+                .open(b"POST", b"/up", b"up", std::iter::empty(), false)
+                .unwrap();
+            b790_wait(&got_rx).await;
+            ctl.mode.set(B793Write::Stuck);
+            let tx = up.req_tx.as_ref().unwrap();
+            assert!(tx.send(Bytes::from_static(&[7; 1000])).await.is_ok());
+            b793_wait_refused(&ctl).await;
+            go_tx.send(()).unwrap();
+            let (body, end) = b790_read(&s).await;
+            assert!(end.is_none(), "{} bytes, then {end:?}", body.len());
+            assert!(body == b793_body(LEN), "the body differs");
+            // 残りのストリームが無くなれば、期限を待たずに閉じる
+            drop(up);
+            b793_wait_actor_gone(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793: PING を送り続けて自分は読まない上流（同時数は大きく知らせる）。返事の書き込みが止まっている間に開かれた
+    /// ストリームは溜まるが、期限の後は新しい要求を受けず、溜まったものは片付く。送っていない要求は、別の接続でやり直せる
+    /// 誤りで終わる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_streams_opened_during_a_stalled_write_are_released() {
+        const OPENED: usize = 1000;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[(0x3, 1_000_000)]);
+            p.s.set_read_timeout(Some(B790_LIMIT)).unwrap();
+            p.read_headers();
+            // PING の返事 = SETTINGS（同時数）も処理済み
+            b790_exchange(&mut p, Vec::new());
+            got_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let ping = p.enc.encode_ping(b"b793ping", false).repeat(100);
+            let _ = p.s.write_all(&ping);
+            b793_until_closed(&mut p);
+        });
+        run(async move {
+            b793_limits(Duration::from_millis(50), Duration::from_millis(50));
+            let (mux, ctl) = b793_start(client);
+            let sent = b790_open(&mux);
+            b790_wait(&got_rx).await;
+            let last = Rc::new(RefCell::new(None));
+            let (m, l) = (mux.clone(), last.clone());
+            *ctl.on_stuck.borrow_mut() = Some(Box::new(move || {
+                // 受け手がすぐ去るものと、待つもの 1 つ
+                for _ in 0..OPENED {
+                    drop(b790_open(&m));
+                }
+                *l.borrow_mut() = Some(b790_open(&m));
+                assert!(m.sh.inner.borrow().streams.len() > OPENED);
+            }));
+            ctl.mode.set(B793Write::Stuck);
+            go_tx.send(()).unwrap();
+            b793_wait_refused(&ctl).await;
+            let unsent = last.borrow_mut().take().unwrap();
+            let (_, end) = b790_read(&unsent).await;
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: true })),
+                "a request that was never sent ended with {end:?}"
+            );
+            assert!(mux.is_dead() && !mux.has_capacity());
+            assert!(mux
+                .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                .is_none());
+            // 送った要求は、上流が処理したかもしれない
+            let (_, end) = b790_read(&sent).await;
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: false })),
+                "{end:?}"
+            );
+            b793_wait_actor_gone(&mux).await;
+            let g = mux.sh.inner.borrow();
+            assert!(g.streams.is_empty());
+            assert_eq!(g.out.capacity(), 0, "the send queue is kept");
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-793: 本物の TCP で、応答の全部がカーネルの受信の列に入った後に RST が届き、書き込みが失敗しても、列に残った分は読めて
+    /// 全部渡る（Linux。ほかの OS は RST で受信の列を捨てることがある）
+    #[cfg(target_os = "linux")]
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b793_received_response_survives_a_tcp_reset() {
+        use std::os::unix::io::IntoRawFd as _;
+        const LEN: usize = 140 * 1024;
+        fn set_int<T>(fd: libc::c_int, name: libc::c_int, value: &T) {
+            // SAFETY: 有効なソケット。value はこの呼び出しの間生きていて、長さはその大きさ
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    name,
+                    (value as *const T).cast(),
+                    std::mem::size_of::<T>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt({name})");
+        }
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // 応答の全部が、veil が読まなくても受信の列に入るようにする（ウィンドウの上限は接続の前の大きさで決まる）
+        // SAFETY: 引数は定数。戻り値は下で確かめる
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        // SAFETY: 上で作った所有する fd を一度だけ所有権移動する
+        let ours = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        set_int::<libc::c_int>(fd, libc::SO_RCVBUF, &(1024 * 1024));
+        // SAFETY: sockaddr_in は全部 0 が有効な初期値
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = l.local_addr().unwrap().port().to_be();
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        // SAFETY: addr は有効な sockaddr_in で、長さはその大きさ
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&addr as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "connect");
+        ours.set_nonblocking(true).unwrap();
+        let (server, _) = l.accept().unwrap();
+        server.set_read_timeout(Some(B790_LIMIT)).unwrap();
+        let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::start(server, &[]);
+            let (id, _, _) = p.read_headers();
+            got_tx.send(()).unwrap();
+            let out = b793_response(&mut p, id, b"200", &b793_body(LEN));
+            p.s.write_all(&out).unwrap();
+            // 相手のカーネルが全部受け取る（送信の列が空になる）まで待つ。先に RST を送ると、列の残りは失われる
+            let t = Instant::now();
+            loop {
+                let mut left: libc::c_int = 0;
+                // SAFETY: 有効なソケットと、書き込み先の int
+                let rc = unsafe { libc::ioctl(p.s.as_raw_fd(), libc::TIOCOUTQ, &mut left) };
+                assert_eq!(rc, 0);
+                if left == 0 {
+                    break;
+                }
+                assert!(t.elapsed() < B790_LIMIT, "{left} bytes are not received");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            set_int(p.s.as_raw_fd(), libc::SO_LINGER, &linger);
+            // 閉じると RST
+            drop(p);
+            closed_tx.send(()).unwrap();
+        });
+        run(async move {
+            // SAFETY: 所有する fd を一度だけ所有権移動する
+            let client = unsafe { TcpStream::from_raw_fd(ours.into_raw_fd()) };
+            let mux = H2Mux::start(client, false, Duration::from_secs(600));
+            let s = b790_open(&mux);
+            b790_wait(&got_rx).await;
+            // 実行器ごと止めて待つ: RST が届くまで、アクターに何も読ませない
+            closed_rx.recv_timeout(2 * B790_LIMIT).unwrap();
+            let (body, end) = b790_read(&s).await;
+            assert!(end.is_none(), "{} bytes, then {end:?}", body.len());
+            assert!(body == b793_body(LEN), "the body differs");
         });
         srv.join().unwrap();
     }
