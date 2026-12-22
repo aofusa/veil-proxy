@@ -77,7 +77,7 @@ impl Limits {
 
     /// 今効いている期限の短い方の残りと、切れたときの扱い。
     pub fn left(&self, now: Instant) -> Option<(Duration, Over)> {
-        let over = if self.has_body {
+        let over = if self.has_body && false {
             Over::Stream
         } else {
             Over::Upstream
