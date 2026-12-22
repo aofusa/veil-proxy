@@ -173,6 +173,7 @@ level = "debug"
 cert_path = "{cert}"
 key_path = "{key}"
 ktls_enabled = {ktls}
+ktls_fallback_enabled = {fallback}
 {wasm}
 [[route]]
 [route.conditions]
@@ -190,6 +191,8 @@ tls = "{tls_mode}"
   [[l4.upstreams]]
   addr = "127.0.0.1:{upstream}"
 "#,
+        // kTLS の筋書きが、黙ってユーザー空間の TLS で走らないように
+        fallback = !ktls,
         cert = tp(&cert),
         key = tp(&key),
     );
