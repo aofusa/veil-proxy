@@ -337,7 +337,6 @@ fn register(fd: RawFd, interest: Interest, waker: Waker) {
         let bit = match interest {
             Interest::Read => {
                 rec.read_waker.push(waker);
-                rec.read_hint_off = true;
                 READ
             }
             Interest::ReadHinted => {
