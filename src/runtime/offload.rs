@@ -401,8 +401,8 @@ impl Drop for DetachedJob {
 /// B-628 の見直し 2・3: 停止の最後（ワーカーを join した後）に `entry::run_server` がこれが 0 になるのを上限付きで待つ。
 /// 待たずに抜けるとプロセスが終わり、FS のプールの列に残った後片付け（退避したファイルの削除。キャッシュの解放は
 /// プロセスの終わりにカーネルが fd を閉じるので残らない）が走らずに残る。待つ
-/// ループは `runtime` に置かない（FreeBSD の capability mode では `std::thread::sleep` が panic するので、待つ側が
-/// `server::cap_safe_sleep` で眠る。`runtime` は `server` に依存しない）
+/// ループは `runtime` に置かない（待つのは停止の手順の側。FreeBSD の capability mode では `std::thread::sleep` が panic
+/// するので、待つ側は [`crate::runtime::cap_safe_sleep`] で眠る）
 pub fn detached_jobs() -> usize {
     DETACHED_JOBS.load(Ordering::Acquire)
 }
