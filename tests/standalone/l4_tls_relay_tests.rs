@@ -3,6 +3,9 @@
 //! 上流と下流のどちらか一方だけが間を置いて 5 回送り、毎回、送ってから [`MAX_LATENCY`] の中に相手へ届くことを
 //! 確かめる。`idle_timeout` は既定（600 秒）のままで、待たされる中継は読み取りの期限（[`READ_DEADLINE`]）で失敗する。
 //! 同じ上流を TLS 無しの L4（splice の経路）へつないだ試験は、治具の側の対照。
+//!
+//! ほかに、片方向の書き込みが止まっている間ももう片方向が流れること・半クローズ・TLS の中に残った平文・`idle_timeout` を、
+//! ユーザー空間の TLS・kTLS（カーネルが対応するとき）・Proxy-Wasm のネットワークフィルタのある接続で確かめる。
 
 #![cfg(feature = "l4-proxy")]
 
@@ -109,10 +112,56 @@ struct Relay {
     _dir: tempfile::TempDir,
 }
 
+/// 中継の作り
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// ユーザー空間の TLS
+    Rustls,
+    /// カーネルの TLS
+    #[cfg(unix)]
+    Ktls,
+    /// ユーザー空間の TLS + Proxy-Wasm のネットワークフィルタ（[`FILTER`]）
+    #[cfg(feature = "wasm")]
+    Filter,
+}
+
 fn spawn_relay(tls_mode: &str, upstream: u16) -> Relay {
+    spawn_relay_with(tls_mode, upstream, Kind::Rustls, "")
+}
+
+/// `l4_extra` は `[[l4]]` に足すキー
+fn spawn_relay_with(tls_mode: &str, upstream: u16, kind: Kind, l4_extra: &str) -> Relay {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let (https, l4) = (free_port(), free_port());
+    #[cfg(unix)]
+    let ktls = kind == Kind::Ktls;
+    #[cfg(not(unix))]
+    let ktls = false;
+    let (mut wasm, mut l4_extra) = (String::new(), l4_extra.to_owned());
+    #[cfg(feature = "wasm")]
+    if kind == Kind::Filter {
+        let wat = dir.path().join("filter.wat");
+        std::fs::write(&wat, FILTER).unwrap();
+        l4_extra.push_str("\nwasm_modules = [\"filter\"]");
+        wasm = format!(
+            r#"
+[wasm]
+enabled = true
+[[wasm.modules]]
+name = "filter"
+path = "{}"
+[wasm.modules.capabilities]
+allow_downstream_data_read = true
+allow_downstream_data_write = true
+allow_upstream_data_read = true
+allow_upstream_data_write = true
+"#,
+            tp(&wat)
+        );
+    }
+    // feature が無いビルドで使わない変数にしない
+    let _ = (&mut wasm, &mut l4_extra, kind);
     let config = format!(
         r#"
 [server]
@@ -123,8 +172,8 @@ level = "debug"
 [tls]
 cert_path = "{cert}"
 key_path = "{key}"
-ktls_enabled = false
-
+ktls_enabled = {ktls}
+{wasm}
 [[route]]
 [route.conditions]
 path = "/*"
@@ -137,6 +186,7 @@ body = "ok"
 name = "relay"
 listen = "127.0.0.1:{l4}"
 tls = "{tls_mode}"
+{l4_extra}
   [[l4.upstreams]]
   addr = "127.0.0.1:{upstream}"
 "#,
@@ -274,4 +324,496 @@ fn b774_tls_half_close_then_upstream_stream() {
     c.flush().unwrap();
     let got = read_all(&mut c, base);
     check("C (close_notify, then upstream)", got, &relay.veil.log());
+}
+
+// ---- 片方向が止まっている間・半クローズ・TLS の中の平文・アイドルの期限 ----
+
+/// 先頭の 1 バイトで振る舞いを変えるネットワークフィルタ（どちらの方向も同じ）: `m` は `!` に書き換える、`P` は Pause（次に
+/// 読んだ分と合わせてもう一度呼ばれる）、`C` は接続を閉じる。それ以外は変えない
+#[cfg(feature = "wasm")]
+const FILTER: &str = r#"(module
+  (import "env" "proxy_get_buffer_bytes"
+    (func $get (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_buffer_bytes"
+    (func $set (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_close_stream" (func $close (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "!")
+  (func (export "proxy_abi_version_0_2_1"))
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_new_connection") (param i32) (result i32) (i32.const 0))
+  (func $data (param $which i32) (param $len i32) (result i32)
+    (local $first i32)
+    (drop (call $get (local.get $which) (i32.const 0) (i32.const 1) (i32.const 16) (i32.const 20)))
+    (local.set $first (i32.load8_u (i32.load (i32.const 16))))
+    ;; `P` だけの 1 件は持たせ、続きが付いたら `!` に書き換えて通す
+    (if (i32.and (i32.eq (local.get $first) (i32.const 0x50)) (i32.eq (local.get $len) (i32.const 4)))
+      (then (return (i32.const 1))))
+    (if (i32.eq (local.get $first) (i32.const 0x43))
+      (then (drop (call $close (i32.const 0))) (return (i32.const 0))))
+    (if (i32.or (i32.eq (local.get $first) (i32.const 0x6d)) (i32.eq (local.get $first) (i32.const 0x50)))
+      (then (drop (call $set (local.get $which) (i32.const 0) (i32.const 1) (i32.const 32) (i32.const 1)))))
+    (i32.const 0))
+  (func (export "proxy_on_downstream_data") (param i32 i32 i32) (result i32)
+    (call $data (i32.const 2) (local.get 1)))
+  (func (export "proxy_on_upstream_data") (param i32 i32 i32) (result i32)
+    (call $data (i32.const 3) (local.get 1)))
+)"#;
+
+/// 待ちの上限（届かなければ失敗。負荷の高いランナーでも超えない余裕）
+const DEADLINE: Duration = Duration::from_secs(60);
+/// 止まっている方向と反対に流す量
+const BULK: usize = 2 << 20;
+
+/// `at` バイト目の中身（位置で決まる。フィルタの `m`・`P`・`C` に当たらないよう 0x80 以上）
+fn pattern(at: usize) -> u8 {
+    0x80 | ((at ^ (at >> 8) ^ (at >> 16)) as u8 & 0x7f)
+}
+
+fn pattern_chunk(at: usize, len: usize) -> Vec<u8> {
+    (at..at + len).map(pattern).collect()
+}
+
+fn check_pattern(what: &str, got: &[u8]) {
+    if let Some(at) = got.iter().enumerate().position(|(i, b)| *b != pattern(i)) {
+        panic!("{what}: wrong byte at {at} of {}", got.len());
+    }
+}
+
+/// 待たずに読み書きする TLS のクライアント（読まずに送り続ける・送りが止まったまま読む）
+struct Duplex {
+    conn: rustls::ClientConnection,
+    sock: TcpStream,
+    /// 相手から届いた平文
+    got: Vec<u8>,
+    /// 相手の close_notify を受けた
+    closed: bool,
+}
+
+impl Duplex {
+    /// ハンドシェイクを済ませる。`early` は Finished と同じ便で送る
+    fn connect(port: u16, early: &[u8]) -> Self {
+        let mut config = tls_client_config(b"http/1.1");
+        config.alpn_protocols.clear();
+        let mut conn = rustls::ClientConnection::new(
+            Arc::new(config),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        conn.set_buffer_limit(None);
+        conn.writer().write_all(early).unwrap();
+        let mut sock = tcp_client(port);
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).unwrap();
+        }
+        while conn.wants_write() {
+            conn.write_tls(&mut sock).unwrap();
+        }
+        sock.set_nonblocking(true).unwrap();
+        Self {
+            conn,
+            sock,
+            got: Vec::new(),
+            closed: false,
+        }
+    }
+
+    /// 送信待ちの暗号文を、待たずに書けるだけ書く。進んだら真
+    fn flush(&mut self) -> bool {
+        let mut moved = false;
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut self.sock) {
+                Ok(_) => moved = true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("client write: {e}"),
+            }
+        }
+        moved
+    }
+
+    /// 待たずに 1 回読む。進んだら真
+    fn fill(&mut self) -> bool {
+        match self.conn.read_tls(&mut self.sock) {
+            Ok(0) if self.closed => return false,
+            Ok(0) => panic!("the connection ended without close_notify"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) => panic!("client read: {e}"),
+        }
+        let state = self.conn.process_new_packets().unwrap();
+        let at = self.got.len();
+        self.got.resize(at + state.plaintext_bytes_to_read(), 0);
+        self.conn.reader().read_exact(&mut self.got[at..]).unwrap();
+        self.closed |= state.peer_has_closed();
+        true
+    }
+
+    /// `done` まで、送信待ちを書きながら読む
+    fn run_until(&mut self, what: &str, log: &dyn Fn() -> String, done: impl Fn(&Self) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            assert!(
+                started.elapsed() < DEADLINE,
+                "{what}: got {} bytes, closed {}\n{}",
+                self.got.len(),
+                self.closed,
+                log()
+            );
+            let moved = self.flush();
+            if (!self.closed && self.fill()) || moved {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// veil からの上流への接続を 1 つ受ける
+fn accept(l: &TcpListener) -> TcpStream {
+    l.set_nonblocking(true).unwrap();
+    let started = Instant::now();
+    loop {
+        match l.accept() {
+            Ok((c, _)) => {
+                c.set_nonblocking(false).unwrap();
+                c.set_read_timeout(Some(DEADLINE)).unwrap();
+                c.set_write_timeout(Some(DEADLINE)).unwrap();
+                return c;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "veil did not connect upstream"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
+}
+
+/// `step`（送った量を返す。送れなければ 0）を、500 ms 進まなくなるまで続ける。送った量の合計を返す
+fn send_until_stalled(mut step: impl FnMut(usize) -> usize) -> usize {
+    // 相手も veil も読み続けてしまう作りでも終わるように、上限を置く
+    const LIMIT: usize = 256 << 20;
+    let (mut sent, mut last) = (0, Instant::now());
+    while last.elapsed() < Duration::from_millis(500) {
+        assert!(sent < LIMIT, "the write never stalled");
+        match step(sent) {
+            0 => std::thread::sleep(Duration::from_millis(5)),
+            n => {
+                sent += n;
+                last = Instant::now();
+            }
+        }
+    }
+    sent
+}
+
+/// 片方向の書き込みが止まる（受け手が読まない）まで送り、その間にもう片方向で [`BULK`] を流し切る。両方の向きで行い、その後に
+/// 止まっていた分も欠けずに届くこと・両側の半クローズで終わることを確かめる
+fn run_stalled(kind: Kind) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, "");
+    let log = || relay.veil.log();
+
+    // 1. 上流が読まない間に、上流 → クライアント
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    let sent = send_until_stalled(|at| {
+        // 前の分が書けるまで次を積まない
+        if c.conn.wants_write() {
+            c.flush();
+            return 0;
+        }
+        c.conn
+            .writer()
+            .write_all(&pattern_chunk(at, 16 * 1024))
+            .unwrap();
+        c.flush();
+        16 * 1024
+    });
+    let mut writer = up.try_clone().unwrap();
+    let t = std::thread::spawn(move || writer.write_all(&pattern_chunk(0, BULK)).unwrap());
+    c.run_until("client reads while its writes are stalled", &log, |c| {
+        c.got.len() >= BULK
+    });
+    t.join().unwrap();
+    check_pattern("upstream to client", &c.got);
+    // 上流が読み始めると、止まっていた分が全部届く
+    c.conn.send_close_notify();
+    let t = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        up.read_to_end(&mut got).unwrap();
+        (got, up)
+    });
+    c.run_until("client drains", &log, |c| !c.conn.wants_write());
+    let (got, up) = t.join().unwrap();
+    assert_eq!(got.len(), sent, "{}", log());
+    check_pattern("client to upstream", &got);
+    drop(up);
+    c.run_until("client sees the end", &log, |c| c.closed);
+    assert_eq!(c.got.len(), BULK);
+
+    // 2. クライアントが読まない間に、クライアント → 上流
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    up.set_nonblocking(true).unwrap();
+    let sent = send_until_stalled(|at| match up.write(&pattern_chunk(at, 16 * 1024)) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        Err(e) => panic!("upstream write: {e}"),
+    });
+    up.set_nonblocking(false).unwrap();
+    c.conn.writer().write_all(&pattern_chunk(0, BULK)).unwrap();
+    let t = std::thread::spawn(move || {
+        let mut got = vec![0; BULK];
+        up.read_exact(&mut got).map(|()| (got, up))
+    });
+    let started = Instant::now();
+    while !t.is_finished() {
+        assert!(started.elapsed() < DEADLINE * 2, "{}", log());
+        if !c.flush() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (got, up) = t
+        .join()
+        .unwrap()
+        .unwrap_or_else(|e| panic!("upstream reads while the client does not: {e}\n{}", log()));
+    check_pattern("client to upstream", &got);
+    drop(up);
+    c.run_until("client drains", &log, |c| c.closed);
+    assert_eq!(c.got.len(), sent, "{}", log());
+    check_pattern("upstream to client", &c.got);
+}
+
+/// 上流が先に半クローズする: クライアントは close_notify を受け、その後もクライアント → 上流は届く
+fn run_upstream_half_close(kind: Kind) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, "");
+    let log = || relay.veil.log();
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    up.write_all(b"bye").unwrap();
+    up.shutdown(std::net::Shutdown::Write).unwrap();
+    c.run_until("the upstream's half close", &log, |c| c.closed);
+    assert_eq!(c.got, b"bye");
+    for i in 0..3 {
+        c.conn.writer().write_all(b"still").unwrap();
+        while c.conn.wants_write() {
+            c.flush();
+        }
+        let mut got = [0; 5];
+        up.read_exact(&mut got)
+            .unwrap_or_else(|e| panic!("write {i} after the half close: {e}\n{}", log()));
+        assert_eq!(&got, b"still");
+        std::thread::sleep(GAP);
+    }
+    c.conn.send_close_notify();
+    while c.conn.wants_write() {
+        c.flush();
+    }
+    let n = up.read(&mut [0; 8]);
+    assert!(matches!(n, Ok(0)), "{n:?}\n{}", log());
+}
+
+/// ソケットの可読では通知されないもの: Finished と同じ便で届いたデータ、1 回の読み取りより大きい塊、その塊と同じ便の
+/// close_notify（TCP は開けたまま）
+fn run_buffered(kind: Kind) {
+    const BLOCK: usize = 300 * 1024;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, "");
+    let log = || relay.veil.log();
+    for early in [16, BLOCK] {
+        // ハンドシェイクの間は、送信待ちが空くまで書く（塊がソケットのバッファより大きいことがある）
+        let port = relay.l4;
+        let t = std::thread::spawn(move || Duplex::connect(port, &pattern_chunk(0, early)));
+        let mut up = accept(&l);
+        let mut got = vec![0; early];
+        up.read_exact(&mut got)
+            .unwrap_or_else(|e| panic!("{early} bytes with Finished: {e}\n{}", log()));
+        check_pattern("sent with Finished", &got);
+        let mut c = t.join().unwrap();
+
+        up.write_all(&pattern_chunk(0, BLOCK)).unwrap();
+        c.run_until("a block from the upstream", &log, |c| c.got.len() >= BLOCK);
+        check_pattern("a block from the upstream", &c.got);
+
+        c.conn.writer().write_all(&pattern_chunk(0, early)).unwrap();
+        c.conn.send_close_notify();
+        let t = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            up.read_to_end(&mut got).map(|_| (got, up))
+        });
+        c.run_until("client drains", &log, |c| !c.conn.wants_write());
+        let (got, up) = t
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("data and close_notify in one flight: {e}\n{}", log()));
+        assert_eq!(got.len(), early, "{}", log());
+        check_pattern("sent with close_notify", &got);
+        drop(up);
+        c.run_until("the end", &log, |c| c.closed);
+    }
+}
+
+/// アイドルの期限（秒）と、片方向だけに流す間隔・回数（合わせて期限の 2 倍流す。間隔の余裕は 2.7 秒）
+const IDLE: u64 = 3;
+const TICK: Duration = Duration::from_millis(300);
+const TICKS: usize = 20;
+
+/// 片方向だけに流れている間は閉じず、どちらも黙ると `idle_timeout` で閉じる
+fn run_idle(kind: Kind, from_client: bool) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let extra = format!("idle_timeout_secs = {IDLE}");
+    let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, &extra);
+    let log = || relay.veil.log();
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    for i in 0..TICKS {
+        std::thread::sleep(TICK);
+        if from_client {
+            c.conn.writer().write_all(b"t").unwrap();
+            while c.conn.wants_write() {
+                c.flush();
+            }
+            up.read_exact(&mut [0])
+                .unwrap_or_else(|e| panic!("tick {i}: {e}\n{}", log()));
+        } else {
+            up.write_all(b"t").unwrap();
+            c.run_until("a tick", &log, |c| c.got.len() > i || c.closed);
+            assert!(!c.closed, "closed at tick {i}\n{}", log());
+        }
+    }
+    let silent = Instant::now();
+    c.run_until("the idle timeout", &log, |c| c.closed);
+    let waited = silent.elapsed();
+    // 期限は粗い時計で測る（少し早まることがある）
+    assert!(
+        waited > Duration::from_millis(IDLE * 1000 - 1000),
+        "closed after {waited:?}\n{}",
+        log()
+    );
+    let n = up.read(&mut [0; 8]);
+    assert!(matches!(n, Ok(0)), "{n:?}\n{}", log());
+}
+
+/// 半クローズの後、残った方向が黙っていれば `idle_timeout` で閉じる
+fn run_idle_after_half_close(kind: Kind) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = spawn_relay_with(
+        "terminate",
+        l.local_addr().unwrap().port(),
+        kind,
+        "idle_timeout_secs = 1",
+    );
+    let log = || relay.veil.log();
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    c.conn.send_close_notify();
+    while c.conn.wants_write() {
+        c.flush();
+    }
+    let n = up.read(&mut [0; 8]);
+    assert!(matches!(n, Ok(0)), "{n:?}\n{}", log());
+    c.run_until("the idle timeout", &log, |c| c.closed);
+}
+
+#[test]
+fn b774_one_stalled_direction_does_not_stop_the_other() {
+    run_stalled(Kind::Rustls);
+}
+
+#[test]
+fn b774_upstream_half_close_keeps_the_client_direction() {
+    run_upstream_half_close(Kind::Rustls);
+}
+
+#[test]
+fn b774_buffered_plaintext_is_not_left_behind() {
+    run_buffered(Kind::Rustls);
+}
+
+#[test]
+fn b774_idle_timeout_counts_both_directions() {
+    run_idle(Kind::Rustls, false);
+    run_idle(Kind::Rustls, true);
+}
+
+#[test]
+fn b774_idle_timeout_after_a_half_close() {
+    run_idle_after_half_close(Kind::Rustls);
+}
+
+/// 同じ筋書きを kTLS で（カーネルが対応していなければ飛ばす）
+#[cfg(unix)]
+#[test]
+fn b774_ktls_relay() {
+    if !ktls_case_runs() {
+        return;
+    }
+    run_stalled(Kind::Ktls);
+    run_upstream_half_close(Kind::Ktls);
+    run_buffered(Kind::Ktls);
+    run_idle(Kind::Ktls, false);
+    run_idle_after_half_close(Kind::Ktls);
+}
+
+/// 同じ筋書きを、Proxy-Wasm のネットワークフィルタのある接続で
+#[cfg(feature = "wasm")]
+#[test]
+fn b774_filtered_relay() {
+    run_stalled(Kind::Filter);
+    run_upstream_half_close(Kind::Filter);
+    run_buffered(Kind::Filter);
+    run_idle(Kind::Filter, false);
+}
+
+/// フィルタは方向ごとに、書き換え・Pause（次の分と合わせてもう一度）・Close が今までどおり効く。片側だけが続けて送っても届く
+#[cfg(feature = "wasm")]
+#[test]
+fn b774_filter_actions() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = spawn_relay_with(
+        "terminate",
+        l.local_addr().unwrap().port(),
+        Kind::Filter,
+        "",
+    );
+    let log = || relay.veil.log();
+    let mut c = Duplex::connect(relay.l4, b"");
+    let mut up = accept(&l);
+    // 上流だけが続けて送る（書き換え）
+    for i in 1..=MESSAGES {
+        up.write_all(b"mmm\n").unwrap();
+        c.run_until("a rewritten message", &log, |c| c.got.len() >= 4 * i);
+    }
+    assert_eq!(c.got, b"!mm\n".repeat(MESSAGES));
+    // Pause した分は、次の分と一緒に届く
+    up.write_all(b"Pau\n").unwrap();
+    std::thread::sleep(GAP);
+    up.write_all(b"se\n").unwrap();
+    c.got.clear();
+    c.run_until("a paused message", &log, |c| c.got.len() >= 7);
+    assert_eq!(c.got, b"!au\nse\n");
+    // クライアントだけが続けて送る
+    for _ in 0..MESSAGES {
+        c.conn.writer().write_all(b"mmm\n").unwrap();
+        while c.conn.wants_write() {
+            c.flush();
+        }
+        let mut got = [0; 4];
+        up.read_exact(&mut got)
+            .unwrap_or_else(|e| panic!("{e}\n{}", log()));
+        assert_eq!(&got, b"!mm\n");
+    }
+    // Close は両側を閉じ、そのデータは届かない
+    c.conn.writer().write_all(b"Close").unwrap();
+    while c.conn.wants_write() {
+        c.flush();
+    }
+    let n = up.read(&mut [0; 8]);
+    assert!(matches!(n, Ok(0)), "{n:?}\n{}", log());
+    c.run_until("the filter's close", &log, |c| c.closed);
 }
