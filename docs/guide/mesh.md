@@ -63,6 +63,11 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   inbound from `127.0.0.6`), peer metadata exchange (Istio's telemetry labels).
 - Traffic management tasks: fault injection (abort, delay), timeouts, retries, header changes, traffic shifting,
   rewrites and subsets, mirroring, circuit breaking and outlier detection, consistent hashing.
+  - Outlier detection ejects and readmits as Envoy does. The ejection time is `baseEjectionTime` times the number of
+    consecutive ejections, up to Envoy's `max_ejection_time` (300 s by default); that number goes down by one per
+    `interval` without an ejection. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
+    to be ejected: with Istio's default of 10 %, a service with fewer than ten endpoints never ejects one. To eject in
+    a small service, raise `maxEjectionPercent` in the DestinationRule (for example 50 for one of two endpoints).
 - Security: `AuthorizationPolicy` (HTTP and TCP), `RequestAuthentication` (JWT with inline JWKS).
   - Paths are normalized once before routing, RBAC and JWT matching, and the normalized path is sent upstream
     (HCM `normalize_path`, `merge_slashes`, `path_with_escaped_slashes_action`; Istio's `BASE` normalization by
@@ -127,6 +132,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   header), `l5d-client-id` to the application, `l5d-proxy-error` on proxy-generated responses.
 - Tasks: Automatic mTLS, Restricting Access To Services, Per-Route Policy, Retries, Timeouts, Traffic Split,
   Circuit Breaking (failure accrual); certificate renewal with short-lived certificates; control plane restarts.
+  - Failure accrual works as in linkerd2-proxy: after `max-failures` consecutive failures the endpoint gets no
+    requests for the penalty (`min-penalty`, doubled after each failed probe up to `max-penalty`, plus up to
+    `jitter-ratio` of it). When the penalty ends, one request probes the endpoint: success readmits it (the next
+    penalty starts again from `min-penalty`), failure starts the next penalty.
 - Observability: `/metrics` with linkerd2-proxy's names and labels (`request_total`, `response_total`,
   `response_latency_ms`, `tcp_*`, `control_identity_cert_expiration_timestamp_seconds`), so `linkerd viz stat` and
   `edges` work; tap on 4190 (`linkerd viz tap` / `top`), accepted only from the tap service identity.
@@ -156,6 +165,14 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   Envoy ends the wait when it rejects a secret and becomes ready without it. veil differs on purpose: when the
   replacement data plane rejects a secret that Envoy would accept, every handshake that needs the secret would fail,
   so the first Pod of a rollout stays unready and stops the rollout instead of taking traffic.
+- Outlier detection (Istio) implements the consecutive 5xx and consecutive gateway error detectors only, and
+  `splitExternalLocalOriginErrors` is ignored (failures to reach an endpoint always count as errors). An ejected
+  endpoint comes back as soon as its ejection time ends; Envoy brings it back at the next `interval`.
+- Failure accrual (Linkerd): when a probe has not finished after 10 seconds, the next request probes too, and the first
+  result decides (linkerd2-proxy waits for the one probe without a limit). The success-rate part of the `unified`
+  failure accrual is not implemented; only its consecutive failures are.
+- When every endpoint of a service is ejected, veil still sends requests to one of them. linkerd2-proxy, and Envoy with
+  the panic threshold of 0 that Istio sets by default (`minHealthPercent`), fail them instead.
 - X.509 v1 client certificates are rejected (webpki); Envoy (BoringSSL) accepts them. Certificates issued by the
   meshes are v3.
 - The mesh listeners do not limit the size of a request body, as with Envoy when no filter buffers it

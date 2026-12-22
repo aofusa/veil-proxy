@@ -1600,6 +1600,8 @@ mod tests {
                 let new = pick_until(&s, bad);
                 assert_ne!(new.probe.get(), 0, "{what}: taken over");
                 assert_never_picked(&s, bad, &format!("{what}: one takeover"));
+                // 期限は奇数なので、罰が丸められないよう時計を偶数にする
+                clock.advance(1);
                 let (a, b) = if old_first { (old, new) } else { (new, old) };
                 a.end(fail, false);
                 if fail {
