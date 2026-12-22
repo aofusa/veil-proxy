@@ -274,18 +274,20 @@ fn release_h2_write_buf(mut buf: Vec<u8>) {
     });
 }
 
-/// [`Http2Connection::close_with_goaway`] の読み捨て（EOF・読み取りの失敗・64 KiB のどれかで終わる。時間の上限は呼び出し側）
-async fn discard_input<R: AsyncReadRent>(input: &mut R) {
+/// [`Http2Connection::close_with_goaway`] の読み捨て（EOF・読み取りの失敗・64 KiB のどれかで終わる。時間の上限は呼び出し側）。
+/// 毎回 `buf` の先頭から上書きし、終わったら返す
+async fn discard_input<R: AsyncReadRent>(input: &mut R, mut buf: Vec<u8>) -> Vec<u8> {
     const MAX_DRAIN: usize = 64 * 1024;
     let mut drained = 0usize;
     while drained < MAX_DRAIN {
-        let (result, buf) = input.read(crate::pool::buf_get()).await;
-        crate::pool::buf_put(buf);
+        let (result, view) = input.read(OffsetBufMut::new(buf, 0)).await;
+        buf = view.into_inner();
         match result {
             Ok(n) if n > 0 => drained += n,
             _ => break,
         }
     }
+    buf
 }
 
 impl<S> Drop for Http2Connection<S> {
@@ -458,18 +460,26 @@ where
     /// （B-119 / F-187）と不正なプリフェースの拒否で使う。
     ///
     /// 受信をユーザー空間の rustls が復号する接続は、復号せずに生のソケットを読み捨てる（B-687。close_notify を送った後の
-    /// rustls へ受信を渡さない。HTTP/1.1 の `lingering_drain_before_close` と同じ）。平文と kTLS はストリームの `read`
+    /// rustls へ受信を渡さない。HTTP/1.1 の `lingering_drain_before_close` と同じ）。平文と kTLS はストリームの `read`。
+    /// ただし平文の h2c の `TcpStream` は `shutdown` が受信側も閉じる（`SHUT_RDWR`）ので、送信側だけを閉じるのは TLS の接続
     pub async fn close_with_goaway(&mut self, error_code: Http2ErrorCode, debug_data: &[u8]) {
         const LINGER: std::time::Duration = std::time::Duration::from_millis(500);
         let _ = self.send_goaway(error_code, debug_data).await;
         let _ = self.stream.shutdown().await;
-        let _ = crate::runtime::time::timeout(LINGER, async {
+        // この接続の読み込みはもう終わり: 読み込みバッファを読み捨てに使う（期限で打ち切った読み取りのバッファは戻らない）
+        let buf = std::mem::take(&mut self.read_buf);
+        self.buf_start = 0;
+        self.buf_end = 0;
+        if let Ok(buf) = crate::runtime::time::timeout(LINGER, async {
             match self.stream.socket_under_user_space_tls() {
-                Some(socket) => discard_input(socket).await,
-                None => discard_input(&mut self.stream).await,
+                Some(socket) => discard_input(socket, buf).await,
+                None => discard_input(&mut self.stream, buf).await,
             }
         })
-        .await;
+        .await
+        {
+            self.read_buf = buf;
+        }
     }
 
     /// SETTINGS フレームを送信
@@ -4184,6 +4194,8 @@ mod tests {
         assert!(conn.stream.shut);
         assert_eq!(conn.stream.reads_before_shutdown, 0);
         assert_eq!(conn.stream.reads_after_shutdown, 66);
+        // 接続の読み込みバッファで読み、終わったら戻す（接続の drop がプールへ返す）
+        assert!(conn.read_buf.capacity() >= H2_READ_BUF_SIZE);
     }
 
     /// B-489: 分けて送られた cookie は `"; "` でつないで最初の位置の 1 つにする（1 つだけ・無いときは触らない）

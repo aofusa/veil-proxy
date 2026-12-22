@@ -4556,12 +4556,11 @@ fn b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// [`b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic`] の、次の要求を待つ接続を閉じる GOAWAY（NO_ERROR）の経路。
-/// アイドルタイムアウト（60 秒の定数）の満了と graceful shutdown は同じ待ち（`timeout_idle`）の満了で同じ GOAWAY を送るので、
-/// SIGTERM で満了させる（B-687）。2 本の接続に別々の壊れたレコードを送り、veil は猶予の期限を待たずに終了コード 0 で終わる
+/// [`b687_h2_garbage_after_an_idle_goaway_does_not_panic`] の 1 回: 2 本の接続（次の要求を待つ）を張った veil に SIGTERM を送り、
+/// それぞれの GOAWAY の後に別々の壊れたレコードを送る。panic・終了コード・GOAWAY の誤りは `Err`。戻り値は、壊れたレコードが
+/// 2 本とも読み捨てに届いたか（書き込みが断られた・待つ間に RST が届いたなら、veil が閉じた後に届いた）
 #[cfg(all(unix, feature = "http2"))]
-#[test]
-fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
+fn b687_idle_goaway_round() -> Result<bool, Vec<String>> {
     let dir = tempfile::tempdir().unwrap();
     let (mut veil, ports) = b687_spawn_veil(dir.path());
     let mut failures = Vec::new();
@@ -4591,6 +4590,7 @@ fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
     unsafe {
         libc::kill(veil.pid(), libc::SIGTERM);
     }
+    let mut delivered = true;
     for (kind, garbage, s, tcp) in &mut conns {
         let mut raw = Vec::new();
         let end = b600_read_to_eof(&mut **s, &mut raw);
@@ -4598,18 +4598,11 @@ fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
             failures.push(format!(
                 "{kind}: expected GOAWAY(NO_ERROR) and close_notify, got {raw:?} ({end:?})"
             ));
-            continue;
         }
-        if let Err(e) = tcp.write_all(garbage) {
-            failures.push(format!("{kind}: writing the garbage failed: {e}"));
-        }
+        delivered &= tcp.write_all(garbage).is_ok();
     }
     std::thread::sleep(B687_HOLD);
-    for (kind, _, _, tcp) in &conns {
-        if let Err(e) = b626r3_not_reset(tcp) {
-            failures.push(format!("{kind}: {e}"));
-        }
-    }
+    delivered &= conns.iter().all(|c| b626r3_not_reset(&c.3).is_ok());
     let status = veil.wait_exit(Duration::from_secs(15));
     if !status.is_some_and(|s| s.success()) {
         failures.push(format!(
@@ -4620,10 +4613,31 @@ fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
     if log.contains("panicked") {
         failures.push("a task panicked".to_string());
     }
-    if !failures.is_empty() {
-        failures.push(log);
+    if failures.is_empty() {
+        return Ok(delivered);
     }
-    assert!(failures.is_empty(), "{failures:#?}");
+    failures.push(log);
+    Err(failures)
+}
+
+/// [`b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic`] の、次の要求を待つ接続を閉じる GOAWAY（NO_ERROR）の経路。
+/// アイドルタイムアウト（60 秒の定数）の満了と graceful shutdown は同じ待ち（`timeout_idle`）の満了で同じ GOAWAY を送るので、
+/// SIGTERM で満了させる（B-687）。veil のログに panic が無く、猶予の期限を待たずに終了コード 0 で終わること。
+///
+/// RST は合否にしない: GOAWAY の時刻は SIGTERM から最大 1 秒ほど揺れて試験から分からず、混んだ機械では壊れたレコードを書く前に
+/// 500ms の読み捨てが終わり得る。そのときは何も確かめていないので、veil を起動し直してやり直す
+#[cfg(all(unix, feature = "http2"))]
+#[test]
+fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
+    const ROUNDS: usize = 5;
+    for round in 1..=ROUNDS {
+        match b687_idle_goaway_round() {
+            Ok(true) => return,
+            Ok(false) => eprintln!("round {round}: the garbage arrived after veil had closed"),
+            Err(failures) => panic!("round {round}: {failures:#?}"),
+        }
+    }
+    panic!("the garbage never arrived while veil was draining ({ROUNDS} rounds)");
 }
 
 /// 本文を溜めるルートのディスクへ溢れた上流の応答（`disk_buffer_path`）のファイルは、本文を送らずに捨てる経路でも消える
