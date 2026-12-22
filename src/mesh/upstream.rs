@@ -301,7 +301,7 @@ fn try_eject(eps: &EndpointSet, e: &MeshEndpoint, o: &OutlierCfg, v: u64) {
     let now = clock_ms();
     let ejected = eps.endpoints.iter().filter(|x| x.is_ejected(now)).count();
     let within = (ejected + 1) * 100 <= eps.endpoints.len() * o.max_ejection_percent as usize;
-    if !within && !(o.always_eject_one && ejected == 0) {
+    if !(within || (o.always_eject_one && ejected == 0)) {
         return;
     }
     let st = &e.state;
