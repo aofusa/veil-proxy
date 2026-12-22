@@ -826,7 +826,10 @@ where
             loop {
                 if acc.is_empty() {
                     reading.set(true);
-                    read_body(r, acc).await?;
+                    if let Err(e) = read_body(r, acc).await {
+                        let _ = w.write_all(Bytes::from_static(b"0\r\n\r\n")).await;
+                        return Err(e);
+                    }
                     reading.set(false);
                 }
                 let end = chunked_end(&mut dec, acc)?;
@@ -1947,7 +1950,9 @@ async fn dechunk_into<S: AsyncReadRent>(
     let mut dec = ChunkedDecoder::new_request(0);
     loop {
         if acc.is_empty() {
-            read_body(io, acc).await?;
+            if read_body(io, acc).await.is_err() {
+                return Ok(());
+            }
         }
         let (data, complete) = take_chunk_data(&mut dec, acc)?;
         if let Some(chunk) = data {
@@ -1970,7 +1975,9 @@ async fn length_into<S: AsyncReadRent>(
 ) -> io::Result<()> {
     while n > 0 {
         if acc.is_empty() {
-            read_body(io, acc).await?;
+            if read_body(io, acc).await.is_err() {
+                return Ok(());
+            }
         }
         let take = (acc.len() as u64).min(n) as usize;
         let chunk = acc.split_to(take).freeze();
