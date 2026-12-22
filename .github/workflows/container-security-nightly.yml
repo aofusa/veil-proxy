@@ -18,6 +18,7 @@
 #   sbom            毎日。SBOM 生成 + grype による SBOM ベースの脆弱性照合（F-81）
 #   unit (windows)  毎日。Windows の単体試験（--lib）と clippy（F-346）
 #   unit (macos)    毎日。macOS の単体試験（--lib）と clippy（F-346）
+#   quiche-lib      毎日。vendoring の quiche の lib の試験（ci.yml の同名のジョブと同じ台本。B-742）
 name: container-security-nightly
 
 on:
@@ -541,3 +542,24 @@ jobs:
         run: cargo test --lib --no-default-features --features full-macos
       - name: Clippy (full-macos)
         run: cargo clippy --all-targets --no-default-features --features full-macos -- -D warnings
+
+  # B-742: vendoring の quiche の lib の試験（ci.yml の quiche-lib と同じ）。依存の版の更新や toolchain の更新で
+  # 落ちるようになったことを、push の無い日にも見つける
+  quiche-lib:
+    name: unit (vendored quiche)
+    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: tools/release/apt-install.sh cmake nasm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # rust-cache の鍵が lock を読むので、入力の用意（lock の写し・証明書の取得）を先に置く
+      - name: Prepare the vendored quiche tests
+        run: tools/release/quiche-lib-test.sh prepare
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: third_party/quiche
+      - name: Unit tests (vendored quiche, lib)
+        run: tools/release/quiche-lib-test.sh test

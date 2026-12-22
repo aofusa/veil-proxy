@@ -3758,39 +3758,20 @@ fn stream_round_robin(
     // Skip ACK frame.
     iter.next();
 
-    assert_eq!(
-        iter.next(),
-        Some(&frame::Frame::Stream {
-            stream_id: 8,
-            data: <RangeBuf>::from(b"aaaaa", 0, false),
-        })
-    );
+    // veil: STREAM フレームは 1 つのパケットに詰まる（README.veil.md の 1）ので、
+    // 送る順はパケットの中のフレームの順で確かめる（B-742）。
+    for stream_id in [8, 0, 4] {
+        assert_eq!(
+            iter.next(),
+            Some(&frame::Frame::Stream {
+                stream_id,
+                data: <RangeBuf>::from(b"aaaaa", 0, false),
+            })
+        );
+    }
 
-    let (len, _) = pipe.client.send(&mut buf).unwrap();
-
-    let frames =
-        test_utils::decode_pkt(&mut pipe.server, &mut buf[..len]).unwrap();
-
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 0,
-            data: <RangeBuf>::from(b"aaaaa", 0, false),
-        })
-    );
-
-    let (len, _) = pipe.client.send(&mut buf).unwrap();
-
-    let frames =
-        test_utils::decode_pkt(&mut pipe.server, &mut buf[..len]).unwrap();
-
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 4,
-            data: <RangeBuf>::from(b"aaaaa", 0, false),
-        })
-    );
+    assert_eq!(iter.next(), None);
+    assert_eq!(pipe.client.send(&mut buf), Err(Error::Done));
 }
 
 #[rstest]
@@ -5693,6 +5674,9 @@ fn sends_ack_only_pkt_when_full_cwnd_and_ack_elicited(
             Ok(12000)
         } else if cfg!(feature = "openssl") {
             Ok(12345)
+        } else if cfg!(feature = "aws-lc-sys") {
+            // veil: aws-lc の握手は BoringSSL より 8 バイト長い（B-742）
+            Ok(12307)
         } else {
             Ok(12299)
         }
@@ -5770,6 +5754,9 @@ fn sends_ack_only_pkt_when_full_cwnd_and_ack_elicited_despite_max_unacknowledgin
             Ok(12000)
         } else if cfg!(feature = "openssl") {
             Ok(12345)
+        } else if cfg!(feature = "aws-lc-sys") {
+            // veil: aws-lc の握手は BoringSSL より 8 バイト長い（B-742）
+            Ok(12307)
         } else {
             Ok(12299)
         }
@@ -6630,62 +6617,151 @@ fn stream_reprioritize(
     // Stream 0 is re-prioritized!!!
     assert_eq!(pipe.server.stream_priority(0, 20, true), Ok(()));
 
-    // First is stream 8.
+    // First is stream 8, then stream 0, then streams 12 and 4 with the same
+    // priority (in the order of `stream_send()`).
+    //
+    // veil: STREAM フレームは 1 つのパケットに詰まる（README.veil.md の 1）ので、
+    // 送る順はパケットの中のフレームの順で確かめる（B-742）。
     let (len, _) = pipe.server.send(&mut buf).unwrap();
 
     let frames =
         test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
 
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 8,
+    let expected: Vec<_> = [8, 0, 12, 4]
+        .iter()
+        .map(|&stream_id| frame::Frame::Stream {
+            stream_id,
             data: <RangeBuf>::from(b"b", 0, false),
         })
-    );
+        .collect();
 
-    // Then is stream 0.
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
-
-    let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
-
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 0,
-            data: <RangeBuf>::from(b"b", 0, false),
-        })
-    );
-
-    // Then are stream 12 and 4, with the same priority.
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
-
-    let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
-
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 12,
-            data: <RangeBuf>::from(b"b", 0, false),
-        })
-    );
-
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
-
-    let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
-
-    assert_eq!(
-        frames.first(),
-        Some(&frame::Frame::Stream {
-            stream_id: 4,
-            data: <RangeBuf>::from(b"b", 0, false),
-        })
-    );
+    assert_eq!(frames, expected);
 
     assert_eq!(pipe.server.send(&mut buf), Err(Error::Done));
+}
+
+// veil: B-742。1 つのパケットに詰めた STREAM フレームの順が、ストリームの優先度の順
+// （urgency・同じ urgency の非 incremental は ID の順・incremental はその後ろで
+// 送った順）になること。veil の HTTP/3 の応答の順（小さい応答の多重化）はこの順に頼る。
+#[rstest]
+fn b742_coalesced_stream_frames_follow_priority(
+    #[values("cubic", "bbr2", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(100);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_streams_bidi(6);
+    config.verify_peer(false);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    for stream_id in [0, 4, 8, 12, 16, 20] {
+        assert_eq!(pipe.client.stream_send(stream_id, b"a", false), Ok(1));
+        assert_eq!(pipe.advance(), Ok(()));
+        stream_recv_discard(&mut pipe.server, false, stream_id).unwrap();
+    }
+
+    // (stream ID, urgency, incremental) in the order of `stream_send()`.
+    for (stream_id, urgency, incremental) in [
+        (16, 3, true),
+        (12, 3, false),
+        (0, 3, true),
+        (4, 3, false),
+        (8, 3, false),
+        (20, 1, true),
+    ] {
+        assert_eq!(
+            pipe.server
+                .stream_priority(stream_id, urgency, incremental),
+            Ok(())
+        );
+        assert_eq!(pipe.server.stream_send(stream_id, b"b", false), Ok(1));
+    }
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+    let order: Vec<u64> = frames
+        .iter()
+        .filter_map(|f| match f {
+            frame::Frame::Stream { stream_id, .. } => Some(*stream_id),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(order, [20, 4, 8, 12, 16, 0]);
+    assert_eq!(pipe.server.send(&mut buf), Err(Error::Done));
+}
+
+// veil: B-742。ほかの試験は鍵共有のグループを古典のものに絞る。ここは TLS ライブラリの
+// 既定のまま（aws-lc はポスト量子のハイブリッドが先頭）、ClientHello が 2 つの
+// Initial に分かれる握手が通り、データが届くこと。
+#[cfg(feature = "aws-lc-sys")]
+#[rstest]
+fn b742_default_groups_handshake_with_two_initials(
+    #[values("cubic", "bbr2", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config =
+        tls::with_default_groups(|| Config::new(PROTOCOL_VERSION)).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(30);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_streams_bidi(3);
+    config.verify_peer(false);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(flight.len(), 2);
+
+    for (packet, _) in &flight {
+        let mut packet = packet.clone();
+        let hdr = Header::from_slice(&mut packet, MAX_CONN_ID_LEN).unwrap();
+        assert_eq!(hdr.ty, Type::Initial);
+    }
+
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert_eq!(
+        pipe.server.handshake.curve().as_deref(),
+        Some("X25519MLKEM768")
+    );
+
+    assert_eq!(pipe.client.stream_send(0, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut buf = [0; 16];
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((5, true)));
+    assert_eq!(&buf[..5], b"hello");
 }
 
 #[rstest]
