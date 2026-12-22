@@ -6169,6 +6169,184 @@ mod tests {
         srv.join().unwrap();
     }
 
+    impl B832Ctl {
+        /// 書かれた最初の GOAWAY の誤りの番号
+        fn b856_goaway_code(&self) -> Option<u32> {
+            let written = self.written.borrow();
+            let mut rest = &written[defaults::CONNECTION_PREFACE.len()..];
+            while let Some((h, body)) = rest.split_first_chunk::<{ FrameHeader::SIZE }>() {
+                let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+                if h[3] == FrameType::GoAway as u8 {
+                    let code = body.get(4..8)?;
+                    return Some(u32::from_be_bytes([code[0], code[1], code[2], code[3]]));
+                }
+                rest = body.get(len..).unwrap_or_default();
+            }
+            None
+        }
+    }
+
+    /// B-856: 接続の受信ウィンドウの超過で積んだ GOAWAY を運ぶ書き込みは、待たされても、続きを読んだだけでは捨てない。
+    /// 書けるようになれば GOAWAY が出て、接続が終わる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b856_goaway_is_written_when_its_write_has_to_wait() {
+        const STREAMS: usize = (CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b833_peer(server);
+            go_rx.recv().unwrap();
+            let ids: Vec<u32> = (0..=STREAMS as u32).map(|i| 2 * i + 1).collect();
+            let mut out = Vec::new();
+            for &id in &ids {
+                b790_head(&mut p, &mut out, id);
+            }
+            for &id in &ids[..STREAMS] {
+                for _ in 0..B790_FULL {
+                    p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
+                }
+            }
+            // 返事が書かれれば、ここまで処理されている
+            out.extend_from_slice(&p.enc.encode_ping(b"b856full", false));
+            p.s.write_all(&out).unwrap();
+            go_rx.recv().unwrap();
+            out.clear();
+            p.enc.encode_data_into(&mut out, ids[STREAMS], b"y", false);
+            p.s.write_all(&out).unwrap();
+            go_rx.recv().unwrap();
+            let ping = p.enc.encode_ping(b"b856last", false);
+            for _ in 0..4 {
+                // 直す前は接続が切れ得るので、失敗は見ない（試験の側で確かめる）
+                let _ = p.s.write_all(&ping);
+            }
+            done_tx.send(()).unwrap();
+            // 試験が終わるまで接続を開けておく
+            let _ = go_rx.recv();
+        });
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let streams: Vec<UpStream> = (0..=STREAMS).map(|_| b790_open(&mux)).collect();
+            let t = Instant::now();
+            while ctl.header_ids().len() < streams.len() {
+                assert!(t.elapsed() < B790_LIMIT, "a request is not written");
+                crate::runtime::yield_now().await;
+            }
+            go_tx.send(()).unwrap();
+            let t = Instant::now();
+            while !ctl
+                .b833_frames()
+                .iter()
+                .any(|f| f.0 == FrameType::Ping as u8 && f.1 & FrameFlags::ACK != 0)
+            {
+                assert!(t.elapsed() < B790_LIMIT, "the data is not processed");
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(!mux.sh.inner.borrow().closing, "a full window is allowed");
+
+            // 以後の書き込みは待つ。超過に気づいて積む GOAWAY の書き込みが、待たされる
+            ctl.budget.set(0);
+            go_tx.send(()).unwrap();
+            let t = Instant::now();
+            while !(mux.sh.inner.borrow().closing && ctl.parked.borrow().is_some()) {
+                assert!(t.elapsed() < B790_LIMIT, "the overrun is not noticed");
+                mux.sh.wake.notify.notify();
+                crate::runtime::yield_now().await;
+                crate::runtime::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(ctl.b856_goaway_code(), None);
+
+            // 書き込みが待つ間に続きが届く
+            go_tx.send(()).unwrap();
+            b790_wait(&done_rx).await;
+            for _ in 0..5 {
+                mux.sh.wake.notify.notify();
+                crate::runtime::yield_now().await;
+                crate::runtime::time::sleep(Duration::from_millis(4)).await;
+            }
+            assert!(!mux.sh.dead.get(), "the write of the GOAWAY was abandoned");
+            b833_assert_stalled(&ctl);
+
+            ctl.grant(usize::MAX);
+            b790_wait_dead(&mux).await;
+            assert_eq!(ctl.b856_goaway_code(), Some(ERR_FLOW_CONTROL));
+            for s in &streams {
+                let (_, end) = b790_read(s).await;
+                assert!(
+                    matches!(end, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}"
+                );
+            }
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-856: 書き込みが止まっている間の超過に、接続を読まない駆動で気づいても、接続を終える（後ろに積まれた GOAWAY は書けない）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b856_overrun_found_while_driving_ends_a_stalled_connection() {
+        const STREAMS: usize = (CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<u32>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b833_peer(server);
+            let extra = go_rx.recv().unwrap();
+            let ids: Vec<u32> = (0..=STREAMS as u32).map(|i| 2 * i + 1).collect();
+            let mut out = Vec::new();
+            for &id in &ids {
+                b790_head(&mut p, &mut out, id);
+            }
+            for &id in ids.iter().filter(|&&id| id != extra) {
+                for _ in 0..B790_FULL {
+                    p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
+                }
+            }
+            p.enc.encode_data_into(&mut out, extra, b"y", false);
+            p.s.write_all(&out).unwrap();
+            // 続きは何も送らず、試験が終わるまで接続を開けておく
+            let _ = go_rx.recv();
+        });
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let streams: Vec<UpStream> = (0..=STREAMS).map(|_| b790_open(&mux)).collect();
+            let up = b833_stall(&mux, &ctl).await;
+            // 超過の 1 バイトは、`pump_streams` の走査の順で最後のストリームへ送る: その駆動の中では、前のストリームの
+            // 判定に 1 バイトが入らないので、超過に気づくのは次の駆動（読まずに駆動する）になる
+            let up_id = 2 * streams.len() as u32 + 1;
+            let extra = mux.sh.inner.borrow().streams.keys().copied();
+            let extra = extra.filter(|&id| id != up_id).last().unwrap();
+            go_tx.send(extra).unwrap();
+            let t = Instant::now();
+            while !mux.is_dead() {
+                assert!(t.elapsed() < B790_LIMIT, "the connection stays open");
+                mux.sh.wake.notify.notify();
+                crate::runtime::yield_now().await;
+                crate::runtime::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(ctl.budget.get(), 0);
+            for s in streams.iter().chain([&up]) {
+                let (_, end) = b790_read(s).await;
+                assert!(
+                    matches!(end, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}"
+                );
+            }
+            drop(go_tx);
+        });
+        srv.join().unwrap();
+    }
+
     /// B-833: 可読の待ちを張れなかった（SQE が取れない）ときは、可読とみなさず、張り直すためにアクターを起こす。ほかの誤りは、続く
     /// 読み取りに見せる
     #[test]
