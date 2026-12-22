@@ -309,7 +309,6 @@ async fn upstream_to_client<C: RelayClient>(
             Ok(0) if !shared.upstream_reset.get() => break,
             Ok(n) if n > 0 => total += n as u64,
             _ => {
-                client.borrow().mark_truncated();
                 return Err(Stop);
             }
         }
