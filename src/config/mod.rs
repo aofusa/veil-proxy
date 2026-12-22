@@ -1997,6 +1997,22 @@ mod blocklist_tests {
         assert!(!is_ip_blocked(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))));
         assert!(!is_ip_blocked(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
 
+        // B-781: 検査（前後の空白を許す）を通った項目は、適用でも効く（同じ大域の一覧を書くので、この試験に入れる）
+        set_global_blocked_ips(&[
+            " 203.0.113.0/24".to_string(),
+            "198.51.100.7 ".to_string(),
+            "\t2001:db8:1::/48\n".to_string(),
+            "\u{3000}2001:db8:2::7\u{3000}".to_string(),
+        ]);
+        for ip in [
+            "203.0.113.5",
+            "198.51.100.7",
+            "2001:db8:1::5",
+            "2001:db8:2::7",
+        ] {
+            assert!(is_ip_blocked(ip.parse().unwrap()), "{ip}");
+        }
+
         // グローバル状態を空に戻す（他テストへの影響を避ける）
         set_global_blocked_ips(&[]);
     }

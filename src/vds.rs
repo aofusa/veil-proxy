@@ -2837,6 +2837,14 @@ mod tests {
             );
         }
 
+        // B-781: 前後の空白の付いた項目も、配られたら効く（検査と適用で同じ読み方）
+        let r =
+            apply(json!({"security": {"blocked_ips": [" 203.0.113.0/24\t", "\n2001:db8::7 "]}}));
+        check(
+            r.is_ok() && blocked("203.0.113.7") && blocked("2001:db8::7"),
+            &format!("padded blocked_ips entries are not in effect: {r:?}"),
+        );
+
         // 誤りが 1 つでもあれば何も変わらない（正しい値も入らず、前に配られた値が残る）
         let r = apply(json!({"security": {"escaped_slashes": "reject"}}));
         check(r.is_ok(), &format!("escaped_slashes: {r:?}"));
