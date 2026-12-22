@@ -210,12 +210,13 @@ pub async fn on_request(
     }
 }
 
-/// 上流の応答の応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`（上流の応答の代わりに返す。B-300）。
+/// 上流の応答の応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`（上流の応答の代わりに返す。B-300）。`Ok` の値は、
+/// プラグインが `connection: close` を書いて応答の後に閉じるよう求めたか（B-746）
 pub async fn on_response(
     ran: &Ran,
     status: u16,
     headers: &mut Vec<(Bytes, Bytes)>,
-) -> Result<(), LocalReply> {
+) -> Result<bool, LocalReply> {
     ran.set_origin(code_details::VIA_UPSTREAM);
     response_phase(ran, status, headers).await
 }
@@ -246,7 +247,10 @@ pub async fn on_local_reply(
     };
     complete(&mut lr, is_grpc);
     match response_phase(ran, status, &mut lr.headers).await {
-        Ok(()) => lr,
+        Ok(close) => {
+            lr.close |= close;
+            lr
+        }
         Err(mut replaced) => {
             replaced.flag = lr.flag;
             replaced
@@ -337,12 +341,12 @@ fn reply_details(lr: &LocalReply, forwarding: bool) -> &'static str {
     }
 }
 
-/// 応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`
+/// 応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`、`Ok` の値はプラグインが閉じるよう求めたか
 async fn response_phase(
     ran: &Ran,
     status: u16,
     headers: &mut Vec<(Bytes, Bytes)>,
-) -> Result<(), LocalReply> {
+) -> Result<bool, LocalReply> {
     for w in ran.filters.iter().rev() {
         let hv: Vec<(Vec<u8>, Vec<u8>)> = headers
             .iter()
@@ -365,7 +369,7 @@ async fn response_phase(
             FilterResult::LocalResponse(resp) => return Err(local_reply(resp)),
         }
     }
-    Ok(())
+    Ok(ran.sessions.as_ref().is_some_and(|s| s.close_requested()))
 }
 
 /// プラグインのローカル応答（要求の段・応答ヘッダの段・`failure_policy` の拒否）。ヘッダは [`complete`] で枠のヘッダを
@@ -778,6 +782,36 @@ pub(crate) mod fixture {
         ])
     }
 
+    /// 要求ヘッダの段で、枠付けを替える（B-746）: `content-length` を `5` に替えて 2 つ目の `7` を足し、
+    /// `transfer-encoding: chunked` を足す
+    pub(crate) const REQUEST_FRAMING: &str = "
+    (drop (call $rep (i32.const 0) (i32.const 0) (i32.const 14) (i32.const 224) (i32.const 1)))
+    (drop (call $add (i32.const 0) (i32.const 0) (i32.const 14) (i32.const 240) (i32.const 1)))
+    (drop (call $add (i32.const 0) (i32.const 336) (i32.const 17) (i32.const 360) (i32.const 7)))
+    (i32.const 0)";
+
+    /// 要求ヘッダの段で `content-length`・`transfer-encoding` を消す（B-746）
+    pub(crate) const REMOVE_REQUEST_FRAMING: &str = "
+    (drop (call $del (i32.const 0) (i32.const 0) (i32.const 14)))
+    (drop (call $del (i32.const 0) (i32.const 336) (i32.const 17)))
+    (i32.const 0)";
+
+    /// 要求ヘッダの段で `upgrade` を消す（B-746）
+    pub(crate) const REMOVE_UPGRADE: &str = "
+    (drop (call $del (i32.const 0) (i32.const 368) (i32.const 7)))
+    (i32.const 0)";
+
+    /// 応答ヘッダの段で、`transfer-encoding: chunked` を足して `content-length` を消す（B-746）
+    pub(crate) const RESPONSE_CHUNKED: &str = "
+    (drop (call $add (i32.const 2) (i32.const 336) (i32.const 17) (i32.const 360) (i32.const 7)))
+    (drop (call $del (i32.const 2) (i32.const 0) (i32.const 14)))
+    (i32.const 0)";
+
+    /// 応答ヘッダの段で `connection: close` を書く（B-746。閉じる求め）
+    pub(crate) const RESPONSE_CLOSE: &str = "
+    (drop (call $rep (i32.const 2) (i32.const 376) (i32.const 10) (i32.const 392) (i32.const 5)))
+    (i32.const 0)";
+
     /// [`SEE_AND_SET`] が置く `date` の値
     pub(crate) const FILTER_DATE: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
 
@@ -843,6 +877,11 @@ pub(crate) mod fixture {
   (data (i32.const 300) ":method")
   (data (i32.const 312) "GET")
   (data (i32.const 320) "HEAD")
+  (data (i32.const 336) "transfer-encoding")
+  (data (i32.const 360) "chunked")
+  (data (i32.const 368) "upgrade")
+  (data (i32.const 376) "connection")
+  (data (i32.const 392) "close")
   (data (i32.const 2048) "{map}")
   (data (i32.const 2560) "{bad}")
   (data (i32.const 3072) "{close}")

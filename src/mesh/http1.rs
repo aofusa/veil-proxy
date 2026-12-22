@@ -183,6 +183,9 @@ where
             },
         )
         .await;
+        // B-746: フィルタが `upgrade` を消したアップグレードの要求は、普通の要求として上流へ渡す（`connection` も渡さない）
+        #[cfg(feature = "wasm")]
+        let upgrade = upgrade && headers.iter().any(|(k, _)| k.as_ref() == b"upgrade");
         let view = ReqView {
             method: &method,
             path: &path,
@@ -1253,16 +1256,20 @@ where
         let upstream_ms = started.elapsed().as_millis() as u64;
         out.upstream_ms = Some(upstream_ms);
         let mut resp_headers = rh.headers;
-        if let Err(lr) = f.response_filters(rh.status, &mut resp_headers).await {
-            // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は捨てる。外れ値検出は上流のステータスで
-            // 数える（B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
-            picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
-            out.status = lr.status;
-            out.keep_alive = false;
-            out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
-            let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
-            return out;
-        }
+        // フィルタが閉じるよう求めたか（B-746）
+        let filter_close = match f.response_filters(rh.status, &mut resp_headers).await {
+            Ok(close) => close,
+            Err(lr) => {
+                // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は捨てる。外れ値検出は上流のステータスで
+                // 数える（B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
+                picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
+                out.status = lr.status;
+                out.keep_alive = false;
+                out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
+                let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
+                return out;
+            }
+        };
         let peer_resp = l7::downstream_response_headers(
             ctx,
             Some(f),
@@ -1279,7 +1286,7 @@ where
         // （上流の `content-length` のまま送ると、クライアントは来ない本文を待った）
         let down_no_body = head_req || rh.status == 204 || rh.status == 304;
         let empty = !down_no_body && rh.status != 101 && rh.framing == Framing::None;
-        let mut keep = keep_alive && rh.status != 101;
+        let mut keep = keep_alive && !filter_close && rh.status != 101;
         let mut hb = BytesMut::with_capacity(256 + resp_headers.len() * 48);
         status_line(&mut hb, rh.status);
         for (k, v) in &resp_headers {
@@ -1613,14 +1620,18 @@ where
                 status,
                 mut headers,
             }) => {
-                if let Err(lr) = f.response_filters(status, &mut headers).await {
-                    // Wasm のローカル応答（B-300）。外れ値検出は上流のステータスで数える（B-646。この経路は上流の 502〜504 を
-                    // ゲートウェイの誤りに数えない〈B-719〉。応答の前の切断・リセットは `replied_after_reset` が数える）
-                    picked.end(status >= 500, false);
-                    out.status = lr.status;
-                    out.keep_alive = false;
-                    let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
-                    return H2Result::Done(out);
+                match f.response_filters(status, &mut headers).await {
+                    // フィルタが閉じるよう求めた（B-746）
+                    Ok(close) => keep &= !close,
+                    Err(lr) => {
+                        // Wasm のローカル応答（B-300）。外れ値検出は上流のステータスで数える（B-646。この経路は上流の 502〜504 を
+                        // ゲートウェイの誤りに数えない〈B-719〉。応答の前の切断・リセットは `replied_after_reset` が数える）
+                        picked.end(status >= 500, false);
+                        out.status = lr.status;
+                        out.keep_alive = false;
+                        let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
+                        return H2Result::Done(out);
+                    }
                 }
                 let peer_resp = l7::downstream_response_headers(
                     ctx,
@@ -2982,6 +2993,196 @@ mod tests {
             }
             (close, keep)
         });
+    }
+
+    /// 受けた生のバイト列を記録する HTTP/1.1 の上流（接続を 1 本受ける）。要求の本文の終わりは印 [`END`] で見分け（枠付けが
+    /// 壊れていても読める）、1 つ読むごとに 200（本文 `hello`）を返す
+    #[cfg(feature = "wasm")]
+    fn raw_upstream() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = seen.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            loop {
+                while !whole(&buf) {
+                    let mut b = [0u8; 4096];
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&std::mem::take(&mut buf)).into_owned();
+                out.lock().unwrap().push(raw);
+                if s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    /// [`raw_upstream`] が要求の終わりと見る印
+    #[cfg(feature = "wasm")]
+    const END: &[u8] = b"~end~";
+
+    /// 印まで（チャンクの大きさの行〈`c`〉があれば終わりのチャンクまで）届いたか
+    #[cfg(feature = "wasm")]
+    fn whole(buf: &[u8]) -> bool {
+        let has = |p: &[u8]| memchr::memmem::find(buf, p).is_some();
+        has(END) && (!has(b"\r\nc\r\n") || has(b"~end~\r\n0\r\n\r\n"))
+    }
+
+    /// B-746: 要求ヘッダの段のフィルタが書いた `content-length`・`transfer-encoding`（替える・2 つ目を足す・消す）は上流へ
+    /// 届かず、上流が受ける枠付けはクライアントの本文のもの（以前は `content-length: 5` と `7` が届き、残りの本文が上流には
+    /// 次の要求に見えた）。Content-Length の要求も chunked の要求も。キープアライブの 2 つ目の応答もずれない
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b746_filter_request_framing_does_not_reach_the_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const LEN: &[u8] = b"POST /l HTTP/1.1\r\nhost: a\r\ncontent-length: 12\r\n\r\nhello, ~end~";
+        const CHUNKED: &[u8] =
+            b"POST /c HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nc\r\nhello, ~end~\r\n0\r\n\r\n";
+        for filter in [fixture::REQUEST_FRAMING, fixture::REMOVE_REQUEST_FRAMING] {
+            for (r, chunked) in [(LEN, false), (CHUNKED, true)] {
+                let (addr, seen) = raw_upstream();
+                let m = fixture::mesh_with(
+                    &[(filter, fixture::PASS)],
+                    Opts {
+                        upstream: Some(addr),
+                        ..Opts::default()
+                    },
+                );
+                let m = crate::runtime::block_on(async move {
+                    for r in h1_exchange(&m.ctx, &[r, r]).await {
+                        assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]));
+                    }
+                    m
+                });
+                drop(m);
+                let seen = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(seen.len(), 2, "{seen:?}");
+                for (i, raw) in seen.iter().enumerate() {
+                    let head = raw.split("\r\n\r\n").next().unwrap();
+                    let count = |l: &str| head.split("\r\n").filter(|h| *h == l).count();
+                    let named = |n: &str| head.split("\r\n").filter(|h| h.starts_with(n)).count();
+                    let want = if chunked { (0, 1) } else { (1, 0) };
+                    assert_eq!(
+                        (
+                            named("content-length:"),
+                            named("transfer-encoding:"),
+                            count("content-length: 12"),
+                            count("transfer-encoding: chunked")
+                        ),
+                        (want.0, want.1, want.0, want.1),
+                        "request {i}: {raw:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// B-746: 応答ヘッダの段のフィルタが書いた `transfer-encoding`・`content-length` は届かず（続く応答もずれない）、
+    /// `connection: close` は閉じる求め（`connection: close` を 1 つ書いて応答の後にメッシュが閉じる）。転送した応答
+    /// （HTTP/1.1・HTTP/2 の上流）とメッシュのローカル応答（フォルトの注入）のどちらも
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b746_filter_response_framing_and_connection_close() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let up = |h2: bool, abort: Option<u16>| Opts {
+            upstream: Some(if h2 {
+                testing::h2_upstream(8)
+            } else {
+                testing::h1_upstream(8)
+            }),
+            proto: if h2 {
+                UpstreamProto::Http2
+            } else {
+                UpstreamProto::Http1
+            },
+            abort,
+            ..Opts::default()
+        };
+        let mesh = |f: &str, o: Opts| fixture::mesh_with(&[(fixture::PASS, f)], o);
+        crate::runtime::block_on(async move {
+            for h2 in [false, true] {
+                let m = mesh(fixture::RESPONSE_CHUNKED, up(h2, None));
+                for r in h1_exchange(&m.ctx, &[GET, GET]).await {
+                    assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "h2: {h2}");
+                    // HTTP/2 の上流の本文はフィルタに関わらず chunked で中継する
+                    let (len, te) = if h2 { (0, 1) } else { (1, 0) };
+                    assert_eq!(values(&r.headers, "content-length").len(), len, "h2: {h2}");
+                    assert_eq!(values(&r.headers, "transfer-encoding").len(), te);
+                    assert!(values(&r.headers, "connection").is_empty());
+                }
+                let c = mesh(fixture::RESPONSE_CLOSE, up(h2, None));
+                let rs = testing::h1_exchange_closed(&c.ctx, &[GET]).await;
+                assert_eq!((rs[0].status, &rs[0].body[..]), (200, &b"hello"[..]));
+                assert_eq!(values(&rs[0].headers, "connection"), [b"close"], "h2: {h2}");
+            }
+            let c = mesh(fixture::RESPONSE_CLOSE, up(false, Some(503)));
+            let rs = testing::h1_exchange_closed(&c.ctx, &[GET]).await;
+            assert_eq!(rs[0].status, 503);
+            assert_eq!(values(&rs[0].headers, "connection"), [b"close"], "local");
+        });
+    }
+
+    /// B-746: 要求ヘッダの段のフィルタが `upgrade` を消した WebSocket の要求は、普通の要求として上流へ渡す（`connection` も
+    /// 渡さず、応答の後も接続を保つ）。消さなければアップグレードの要求のまま
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b746_removing_upgrade_forwards_an_ordinary_request() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: a\r\nconnection: Upgrade\r\nupgrade: websocket\r\nx-mark: ~end~\r\n\r\n";
+        for (filter, removed) in [(fixture::REMOVE_UPGRADE, true), (fixture::PASS, false)] {
+            let (addr, seen) = raw_upstream();
+            let mut m = fixture::mesh_with(
+                &[(filter, fixture::PASS)],
+                Opts {
+                    upstream: Some(addr),
+                    ..Opts::default()
+                },
+            );
+            let ctx = std::sync::Arc::get_mut(&mut m.ctx).unwrap();
+            std::sync::Arc::get_mut(&mut ctx.hcm).unwrap().websocket = true;
+            let reqs: &[&'static [u8]] = if removed { &[WS, WS] } else { &[WS] };
+            let m = crate::runtime::block_on(async move {
+                for r in h1_exchange(&m.ctx, reqs).await {
+                    assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]));
+                }
+                m
+            });
+            drop(m);
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), reqs.len(), "{seen:?}");
+            for raw in &seen {
+                let lower = raw.to_ascii_lowercase();
+                assert_eq!(lower.contains("\r\nupgrade:"), !removed, "{raw:?}");
+                assert_eq!(
+                    lower.contains("\r\nconnection: upgrade"),
+                    !removed,
+                    "{raw:?}"
+                );
+            }
+        }
     }
 
     /// B-701 の見直し（R8-7）: アクセスログ（要求のメトリクスも同じ値）の送った本文のバイト数は書き手が実際に送ったもの:

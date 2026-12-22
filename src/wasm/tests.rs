@@ -2819,6 +2819,7 @@ mod f331_request_reuse_tests {
         let modules = new();
         let first: *const crate::wasm::RequestSessions = modules.sessions().unwrap();
         modules.sessions().unwrap().set_logged();
+        modules.sessions().unwrap().set_close_requested(true);
         modules
             .sessions()
             .unwrap()
@@ -2835,6 +2836,8 @@ mod f331_request_reuse_tests {
         let next = new();
         let s = next.sessions().unwrap();
         assert!(std::ptr::eq(s, first));
+        // B-746: 前の要求の「応答の後に閉じる」求めが残らない
+        assert!(!s.close_requested());
         assert!(!s.logged() && s.request_line().is_none() && s.request_info().is_none());
         assert_eq!(s.len(), 0);
         drop(next);
@@ -4578,5 +4581,396 @@ mod f336_on_log_tests {
         assert_eq!(local(&r), Some((403, &x_l(b'h')[..])));
         let (rec, n) = f.record(0);
         assert!(rec.is_none() && n == 0);
+    }
+}
+
+// B-746: フィルタが転送する要求・応答のヘッダの表に書いた枠付け・接続のヘッダは、段の出口で元の行に戻す
+mod b746_framing_tests {
+    use crate::wasm::context::{is_framing_name, FramingWrite, HttpContext};
+    use crate::wasm::{
+        FailurePolicy, FilterEngine, FilterResult, ModuleCapabilities, ModuleConfig,
+        RequestSessions, WasmConfig,
+    };
+    use crate::wasm_plugin_config::ModuleRef;
+    use std::sync::Arc;
+
+    type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    fn rows(r: &[(&str, &str)]) -> Rows {
+        r.iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    fn with_request(r: &[(&str, &str)]) -> HttpContext {
+        let mut ctx = HttpContext::new(1, ModuleCapabilities::default());
+        ctx.set_request(
+            Arc::from("POST"),
+            Arc::from("/"),
+            rows(r),
+            Arc::from("127.0.0.1"),
+        );
+        ctx
+    }
+
+    /// 対象の名前は 8 つだけ（大文字小文字を区別しない）
+    #[test]
+    fn framing_names() {
+        for n in [
+            "content-length",
+            "Transfer-Encoding",
+            "CONNECTION",
+            "keep-alive",
+            "Proxy-Connection",
+            "upgrade",
+            "Trailer",
+            "TE",
+        ] {
+            assert!(is_framing_name(n.as_bytes()), "{n}");
+        }
+        for n in [
+            "",
+            "x-",
+            "x-trace",
+            "user-agent",
+            "content-type",
+            "x-content-len0",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-forwarded-proto1",
+            "content-lengths",
+        ] {
+            assert!(!is_framing_name(n.as_bytes()), "{n}");
+        }
+    }
+
+    /// 要求: 触れなければ表をそのまま（写さずに）返す。触れたら段の中の書き込みは表に見え、取り出すと元の行だけに戻る
+    /// （何度書いても控えは最初の 1 回。ほかのヘッダの書き込みは残る）
+    #[test]
+    fn request_rows_are_put_back() {
+        let mut ctx = with_request(&[("a", "1"), ("content-length", "5")]);
+        let ptr = ctx.request_headers.as_ptr();
+        let out = ctx.take_request_headers();
+        assert_eq!(out.as_ptr(), ptr);
+
+        let mut ctx = with_request(&[("Content-Length", "5"), ("a", "1"), ("te", "trailers")]);
+        ctx.note_request_framing();
+        ctx.request_headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(b"content-length"));
+        ctx.request_headers.extend(rows(&[
+            ("content-length", "999"),
+            ("transfer-encoding", "chunked"),
+            ("connection", "x-ok"),
+            ("x-ok", "1"),
+        ]));
+        // Pause の後の再開・トラップの前後など、同じ段の続く書き込みは控えを取り直さない
+        ctx.note_request_framing();
+        ctx.request_headers
+            .push((b"trailer".to_vec(), b"x".to_vec()));
+        assert!(ctx
+            .request_headers
+            .contains(&(b"content-length".to_vec(), b"999".to_vec())));
+        let mut out = ctx.take_request_headers();
+        out.sort();
+        assert_eq!(
+            out,
+            rows(&[
+                ("Content-Length", "5"),
+                ("a", "1"),
+                ("te", "trailers"),
+                ("x-ok", "1")
+            ])
+        );
+        // 取り出したら控えは残らない
+        ctx.request_headers = rows(&[("b", "2")]);
+        assert_eq!(ctx.take_request_headers(), rows(&[("b", "2")]));
+    }
+
+    /// 要求の `upgrade`: 消したら消したまま、替えた・足した値は元の行（無ければ無し）に戻る
+    #[test]
+    fn a_removed_upgrade_stays_removed() {
+        let ws = [("connection", "Upgrade"), ("upgrade", "websocket")];
+        let after = |change: &dyn Fn(&mut Rows), from: &[(&str, &str)]| {
+            let mut ctx = with_request(from);
+            ctx.note_request_framing();
+            change(&mut ctx.request_headers);
+            ctx.take_request_headers()
+        };
+        let del = |t: &mut Rows| t.retain(|(k, _)| k != b"upgrade");
+        assert_eq!(after(&del, &ws), rows(&[("connection", "Upgrade")]));
+        let set = |t: &mut Rows| {
+            t.retain(|(k, _)| k != b"upgrade");
+            t.push((b"Upgrade".to_vec(), b"h2c".to_vec()));
+        };
+        assert_eq!(after(&set, &ws), rows(&ws));
+        assert_eq!(after(&set, &[("a", "1")]), rows(&[("a", "1")]));
+        // `connection` だけを消しても元に戻る（アップグレードは止まらない）
+        let conn = |t: &mut Rows| t.retain(|(k, _)| k != b"connection");
+        let mut out = after(&conn, &ws);
+        out.sort();
+        assert_eq!(out, rows(&ws));
+    }
+
+    /// 応答: 元の行に戻し、フィルタが書いた `connection: close` だけを閉じる求めとして要求の並びに置く
+    #[test]
+    fn response_rows_are_put_back_and_close_is_noted() {
+        let run = |from: &[(&str, &str)], f: &dyn Fn(&mut HttpContext)| {
+            let mut ctx = HttpContext::new(1, ModuleCapabilities::default());
+            ctx.set_response(200, rows(from));
+            f(&mut ctx);
+            let s = RequestSessions::default();
+            let out = ctx.take_response_headers(Some(&s));
+            (out, s.close_requested())
+        };
+        let from = [("content-length", "5"), ("connection", "close")];
+        let write = |ctx: &mut HttpContext, k: &str, w: FramingWrite<'_>| {
+            ctx.note_response_framing(k.as_bytes(), w);
+            if !matches!(w, FramingWrite::Add(_)) {
+                ctx.response_headers.retain(|(n, _)| n != k.as_bytes());
+            }
+            if let FramingWrite::Add(v) | FramingWrite::Replace(v) = w {
+                ctx.response_headers
+                    .push((k.as_bytes().to_vec(), v.to_vec()));
+            }
+        };
+        // 上流の `connection: close` は求めではない
+        assert_eq!(run(&from, &|_| {}), (rows(&from), false));
+        assert_eq!(
+            run(&from, &|c| write(
+                c,
+                "content-length",
+                FramingWrite::Replace(b"9")
+            )),
+            (rows(&from), false)
+        );
+        let close = |ops: &[FramingWrite<'static>]| {
+            let ops = ops.to_vec();
+            run(&[("content-length", "5")], &move |c| {
+                for &w in &ops {
+                    write(c, "connection", w);
+                }
+            })
+        };
+        for (ops, want) in [
+            (&[FramingWrite::Add(b"x-a, Close")][..], true),
+            (&[FramingWrite::Add(b"keep-alive")], false),
+            (&[FramingWrite::Replace(b"close")], true),
+            (
+                &[FramingWrite::Add(b"close"), FramingWrite::Add(b"x-a")],
+                true,
+            ),
+            (
+                &[FramingWrite::Add(b"close"), FramingWrite::Replace(b"x-a")],
+                false,
+            ),
+            (&[FramingWrite::Add(b"close"), FramingWrite::Remove], false),
+        ] {
+            assert_eq!(close(ops), (rows(&[("content-length", "5")]), want));
+        }
+        // 表の置き換え: 読んだ組の往復（上流の `close` がそのまま並ぶ）は求めにせず、足した `close` は求め
+        let pairs = |from: &[(&str, &str)], new: &[(&str, &str)]| {
+            let new = rows(new);
+            run(from, &move |c| {
+                c.note_response_framing_table(&new);
+                c.response_headers = new.clone();
+            })
+        };
+        assert_eq!(pairs(&from, &from), (rows(&from), false));
+        assert_eq!(
+            pairs(
+                &from[..1],
+                &[("connection", "close"), ("content-length", "1")]
+            ),
+            (rows(&from[..1]), true)
+        );
+        assert_eq!(pairs(&from, &[]), (rows(&from), false));
+    }
+
+    /// 使い回す context に、前の要求の行の控えが残らない（context を空へ戻す・要求か応答の表を置き直す・段を移る、の
+    /// どれでも捨てる）
+    #[test]
+    fn saved_rows_do_not_outlive_the_request() {
+        let touched = || {
+            let mut ctx = with_request(&[("content-length", "111")]);
+            ctx.note_request_framing();
+            ctx.note_response_framing(b"connection", FramingWrite::Add(b"close"));
+            ctx
+        };
+        let resets: [(&str, fn(&mut HttpContext)); 4] = [
+            ("recycle", HttpContext::recycle),
+            ("log", HttpContext::enter_log),
+            ("set_request", |c| {
+                c.set_request(Arc::from("GET"), Arc::from("/"), vec![], Arc::from(""))
+            }),
+            ("set_response", |c| c.set_response(200, vec![])),
+        ];
+        for (name, reset) in resets {
+            let mut ctx = touched();
+            reset(&mut ctx);
+            ctx.request_headers = rows(&[("content-length", "7")]);
+            ctx.note_request_framing();
+            assert_eq!(
+                ctx.take_request_headers(),
+                rows(&[("content-length", "7")]),
+                "{name}"
+            );
+            let mut ctx = touched();
+            reset(&mut ctx);
+            ctx.response_headers = rows(&[("x", "1")]);
+            let s = RequestSessions::default();
+            assert_eq!(
+                ctx.take_response_headers(Some(&s)),
+                rows(&[("x", "1")]),
+                "{name}"
+            );
+            assert!(!s.close_requested(), "{name}");
+        }
+    }
+
+    struct Fixture {
+        engine: FilterEngine,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 要求ヘッダ・要求本文の段の本体（WAT）が `headers`・`body` のモジュール 1 つのエンジン。`(call $len)` は要求ヘッダの
+    /// `content-length` を `9` に替える
+    fn build(headers: &str, body: &str, reuse: bool, policy: FailurePolicy) -> Fixture {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "veil-b746-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.wat");
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_replace_header_map_value"
+    (func $rep (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "content-length")
+  (data (i32.const 16) "9")
+  (func $len (drop (call $rep (i32.const 0) (i32.const 0) (i32.const 14) (i32.const 16) (i32.const 1))))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) {headers})
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) {body})
+)"#
+        );
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&path, wat).unwrap();
+        let config = WasmConfig {
+            enabled: true,
+            defaults: Default::default(),
+            modules: vec![ModuleConfig {
+                name: "m".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                capabilities: ModuleCapabilities {
+                    allow_request_headers_read: true,
+                    allow_request_headers_write: true,
+                    allow_request_body_read: true,
+                    ..Default::default()
+                },
+                instance_reuse: reuse,
+                failure_policy: Some(policy),
+                ..Default::default()
+            }],
+            interpreter: false,
+            grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
+            http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
+            metering: Default::default(),
+        };
+        let engine = FilterEngine::new(&config).unwrap();
+        engine.validate().unwrap();
+        Fixture { engine, dir }
+    }
+
+    /// `content-length: <len>` の要求を通し、上流へ送る `content-length` の値を返す
+    fn run(f: &Fixture, len: &str, chained: bool) -> Vec<String> {
+        let modules = [ModuleRef::from_name("m")];
+        let s = RequestSessions::default();
+        let (path, method, ip) = (Arc::from("/"), Arc::from("POST"), Arc::from("127.0.0.1"));
+        let headers = rows(&[("content-length", len), ("a", "1")]);
+        let r = if chained {
+            let body = bytes::Bytes::from(vec![b'x'; len.parse().unwrap()]);
+            futures::executor::block_on(f.engine.on_request_with_body(
+                &modules,
+                &path,
+                &method,
+                headers,
+                &ip,
+                body,
+                Some(&s),
+            ))
+        } else {
+            futures::executor::block_on(f.engine.on_request_headers_with_modules(
+                &modules,
+                &path,
+                &method,
+                headers,
+                &ip,
+                false,
+                Some(&s),
+            ))
+        };
+        futures::executor::block_on(f.engine.on_log_with_modules(&modules, Some(&s)));
+        match r {
+            FilterResult::Continue { headers, .. } => headers
+                .into_iter()
+                .filter(|(k, _)| k == b"content-length")
+                .map(|(_, v)| String::from_utf8(v).unwrap())
+                .collect(),
+            FilterResult::LocalResponse(r) => panic!("unexpected {}", r.status_code),
+        }
+    }
+
+    /// 続ける・Pause（本文の段で再開する）・トラップ（`fail_open`）のどれで段を出ても、上流へ送るのは元の `content-length`
+    #[test]
+    fn every_exit_of_the_header_phase_puts_the_rows_back() {
+        for (name, headers) in [
+            ("continue", "(call $len) (i32.const 0)"),
+            ("pause", "(call $len) (i32.const 1)"),
+            ("trap", "(call $len) unreachable"),
+        ] {
+            for reuse in [false, true] {
+                let f = build(
+                    headers,
+                    "(call $len) (i32.const 0)",
+                    reuse,
+                    FailurePolicy::FailOpen,
+                );
+                for chained in [false, true] {
+                    let what = format!("{name} reuse={reuse} chained={chained}");
+                    for len in ["5", "6"] {
+                        assert_eq!(run(&f, len, chained), [len], "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 本文の段で書いた控えが、同じインスタンスを使い回す次の要求の `content-length` にならない（別の要求のヘッダが見える）
+    #[test]
+    fn a_reused_instance_does_not_restore_another_requests_rows() {
+        let f = build(
+            "(call $len) (i32.const 0)",
+            "(call $len) (i32.const 0)",
+            true,
+            FailurePolicy::FailClosed,
+        );
+        for len in ["11", "22", "33"] {
+            assert_eq!(run(&f, len, true), [len]);
+        }
+        assert_eq!(run(&f, "44", false), ["44"]);
+        assert_eq!(f.engine.pooled_instances("m"), 1);
     }
 }
