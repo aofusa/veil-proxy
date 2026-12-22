@@ -2080,11 +2080,15 @@ mod failure_policy_tests {
     }
 
     impl Drop for Fixture {
+        // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self._dir);
         }
     }
 
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn build(
         module_wat: &str,
         policy: Option<FailurePolicy>,
@@ -2415,6 +2419,8 @@ mod b408_pseudo_header_phase_tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn response_phase_sees_request_path_and_status() {
         let dir = std::env::temp_dir().join(format!("veil-b408-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2468,6 +2474,8 @@ mod b408_pseudo_header_phase_tests {
     // B-501: 要求の並びのエンジンはワーカーの写し。同じエンジンなら同じ写しを返し（要求ごとに共有の `Arc` を
     // 複製しない）、設定のエンジンが変わったらアイドル点で古い写しを手放す（要求が持っている写しは生きたまま）
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn worker_engine_follows_the_configured_engine() {
         use std::rc::Rc;
         let dir = std::env::temp_dir().join(format!("veil-b501-{}", std::process::id()));
@@ -2730,6 +2738,8 @@ mod f331_request_reuse_tests {
     /// プールの新しい context（`proxy_on_context_create` を要求ヘッダの段と続けて呼ぶ）にも、使い回さないモジュールにも、
     /// その要求のメソッドとパスが見える（前の要求の値は見えない）
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn context_create_sees_the_request_line() {
         let dir = std::env::temp_dir().join(format!("veil-f331-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2755,6 +2765,8 @@ mod f331_request_reuse_tests {
 
     /// 要求の並びの複製が残っているうちは要求ごとの状態を使い回さず、最後の複製を手放したときに空にして次の要求に使う
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn request_sessions_are_reused_after_the_last_clone() {
         let dir = std::env::temp_dir().join(format!("veil-f331r-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2798,6 +2810,8 @@ mod f331_request_reuse_tests {
     /// ログの段まで行かずに手放した要求（接続の切断等）の状態を使い回すときも、context を消す表へ積み、インスタンスの
     /// 次の利用で `proxy_on_delete` する（`RequestSessions` の `Drop` と同じ）
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn a_request_dropped_before_the_log_phase_is_deleted_on_the_next_use() {
         let dir = std::env::temp_dir().join(format!("veil-f331d-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2852,6 +2866,8 @@ mod f331_request_reuse_tests {
     /// （メモリの終わりちょうどまでは OK。失敗した呼び出しは値も場所も書かない）、読めないパス（長さ 0 を含む）は
     /// PARSE_FAILURE、アロケータが 0 を返したら INTERNAL_FAILURE（使い回すモジュールとそうでないもので同じ）
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn get_property_paths_permissions_and_bad_pointers() {
         use crate::wasm::constants::{
             PROXY_RESULT_INTERNAL_FAILURE as INTERNAL,
@@ -3373,12 +3389,16 @@ mod f329_chained_request_tests {
     }
 
     impl Drop for Fixture {
+        // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
     /// `names` の数だけ同じモジュールを並べたエンジン
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn build(names: &[&str], reuse: bool, policy: Option<FailurePolicy>) -> Fixture {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4180,6 +4200,8 @@ mod f336_on_log_tests {
     }
 
     impl Drop for Fixture {
+        // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             // ワーカーのエンジンの写しはスレッドローカルの破棄の前に手放す
             crate::wasm::release_worker_engine();
@@ -4188,6 +4210,8 @@ mod f336_on_log_tests {
     }
 
     /// `count` 個のモジュール（共有データはモジュールの名前ごとなので、試験ごとに名前を変える）
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn build(test: &str, count: usize, reuse: bool) -> Fixture {
         let dir = std::env::temp_dir().join(format!("veil-f336-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

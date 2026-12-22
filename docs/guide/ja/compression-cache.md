@@ -210,7 +210,7 @@ url = "http://localhost:8080"
 | `memory_threshold` | これより大きいレスポンスはディスクへ（バイト。まだ使わない） | 64KB |
 | `default_ttl_secs` | Cache-Controlがない場合のデフォルトTTL | 300 |
 | `methods` | キャッシュ対象HTTPメソッド | ["GET", "HEAD"] |
-| `cacheable_statuses` | キャッシュ対象ステータスコード | [200, 301, 302, 304] |
+| `cacheable_statuses` | キャッシュ対象ステータスコード。206（部分の応答）は設定の誤りです（`veil -t`・起動・リロードが拒みます） | [200, 301, 302, 304] |
 | `bypass_patterns` | キャッシュスキップ用globパターン（パスに当て、クエリは見ない）。glob として組み立てられないパターン（例: `[z`）は設定の誤りになり、`veil -t`・起動・リロードが拒みます | [] |
 | `respect_vary` | Varyヘッダーによるキャッシュ分離を尊重 | true |
 | `enable_etag` | ETag/If-None-Match検証を有効化 | true |

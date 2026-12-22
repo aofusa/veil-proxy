@@ -2787,6 +2787,8 @@ static MOUNT_STATUS: std::sync::Mutex<Option<(usize, Vec<String>)>> = std::sync:
 
 /// バインドマウントを適用
 #[cfg(target_os = "linux")]
+// 理由付き allow: 起動時のサンドボックスの準備（ワーカーを起こす前。データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn apply_bind_mount(source: &str, dest: &str, readonly: bool) -> io::Result<()> {
     use nix::mount::{mount, MsFlags};
     use std::path::Path;
@@ -2844,6 +2846,8 @@ fn apply_bind_mount(source: &str, dest: &str, readonly: bool) -> io::Result<()> 
 
 /// tmpfsをマウント
 #[cfg(target_os = "linux")]
+// 理由付き allow: 起動時のサンドボックスの準備（ワーカーを起こす前。データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn apply_tmpfs_mount(path: &str) -> io::Result<()> {
     use nix::mount::{mount, MsFlags};
     use std::path::Path;
@@ -2867,6 +2871,8 @@ fn apply_tmpfs_mount(path: &str) -> io::Result<()> {
 
 /// /proc をマウント
 #[cfg(target_os = "linux")]
+// 理由付き allow: 起動時のサンドボックスの準備（ワーカーを起こす前。データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn apply_proc_mount() -> io::Result<()> {
     use nix::mount::{mount, MsFlags};
     use std::path::Path;
@@ -2890,6 +2896,8 @@ fn apply_proc_mount() -> io::Result<()> {
 
 /// /dev に最小限のデバイスノードを作成
 #[cfg(target_os = "linux")]
+// 理由付き allow: 起動時のサンドボックスの準備（ワーカーを起こす前。データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn apply_dev_mount() -> io::Result<()> {
     use nix::mount::{mount, MsFlags};
     use std::path::Path;
@@ -6649,6 +6657,8 @@ pub(crate) mod landlock_child {
     pub(crate) struct RemoveOnDrop(pub(crate) std::path::PathBuf);
 
     impl Drop for RemoveOnDrop {
+        // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -6762,6 +6772,8 @@ mod landlock_b230_tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn landlock_restricts_special_files() {
         if std::env::var(CHILD_ENV).is_ok() {
             std::process::exit(child());
@@ -6836,6 +6848,8 @@ mod landlock_b514_tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn fs_offload_pool_created_before_the_sandbox_is_restricted() {
         if std::env::var(CHILD_ENV).is_ok() {
             std::process::exit(child());
@@ -7029,6 +7043,8 @@ mod landlock_f345_tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn threads_without_file_access_leave_files_to_a_helper() {
         if std::env::var(CHILD_ENV).is_ok() {
             std::process::exit(child());
@@ -7424,6 +7440,8 @@ mod landlock_resolver_tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn resolver_threads_read_only_the_name_resolution_files() {
         if std::env::var(CHILD_ENV).is_ok() {
             std::process::exit(child());

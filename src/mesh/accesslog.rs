@@ -369,6 +369,8 @@ struct Writer {
 
 static WRITER: Lazy<Mutex<Option<Writer>>> = Lazy::new(|| Mutex::new(None));
 
+// 理由付き allow: ファイルを開くのは書き込みのスレッド（veil-accesslog）の中だけ（データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn writer() -> Option<SyncSender<(String, String)>> {
     let mut g = WRITER.lock().ok()?;
     if g.is_none() {

@@ -124,14 +124,21 @@ impl CacheIndex {
     }
 
     /// エントリを挿入または更新する。入れた後の使用量（概算）が `max_memory` を超えるなら入れずに、入れようとした
-    /// エントリの大きさを `Err` で返す（B-570。検査はシャードのロックを取る前に使用量を 1 回読むだけなので、同時に入れる
-    /// ワーカーはそれぞれエントリ 1 つ分まで上限を超え得る）
+    /// エントリの大きさを `Err` で返す（B-570）。
+    ///
+    /// 同じキーの置き換えでも、新しいエントリの全部を先に予約する（古いエントリの分は入れた後に引く）。古い分を先に
+    /// 引くと、引いた後に断られたときに戻す場所が無い。断られた置き換えは古いエントリに触らない（残り、期限まで
+    /// 今までどおり返る）
     pub fn insert(&self, key: CacheKey, entry: CacheEntry, max_memory: usize) -> Result<(), usize> {
         let hash = key.hash_value();
         let memory = IndexEntry::memory_of(&key, &entry);
-        if self.memory_usage().saturating_add(memory) > max_memory {
+        // 予約してから入れる（比べて交換するので、同時に入れるワーカーがいても使用量は上限を超えない。F-355。以前は
+        // 読んでから足したので、それぞれ応答 1 つ分まで超え得た）。置き換えた古いエントリの分は入れた後で引く
+        if !reserve_memory(&self.memory_usage, memory, max_memory) {
             return Err(memory);
         }
+        // 件数も入れる前に足す（入れた後で足すと、その間にほかのスレッドが消したとき件数が 0 の下へ回る）
+        self.entry_count.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(entry);
 
         let index_entry = IndexEntry {
@@ -141,19 +148,10 @@ impl CacheIndex {
             access_count: 0,
         };
 
-        // 既存エントリがある場合はメモリ使用量を調整
+        // 既存エントリがある場合は古い分を引く
         if let Some(old) = self.entries.insert(hash, index_entry) {
-            let old_memory = old.memory();
-            if memory > old_memory {
-                self.memory_usage
-                    .fetch_add(memory - old_memory, Ordering::Relaxed);
-            } else {
-                self.memory_usage
-                    .fetch_sub(old_memory - memory, Ordering::Relaxed);
-            }
-        } else {
-            self.entry_count.fetch_add(1, Ordering::Relaxed);
-            self.memory_usage.fetch_add(memory, Ordering::Relaxed);
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+            self.memory_usage.fetch_sub(old.memory(), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -283,11 +281,15 @@ impl CacheIndex {
         evicted
     }
 
-    /// 全エントリを削除
+    /// 全エントリを削除（消したエントリの分だけ引く。0 を書くと、同時に入れたエントリの分が数から消え、そのエントリを
+    /// 消すときに数が 0 の下へ回った。F-355）
     pub fn clear(&self) {
-        self.entries.clear();
-        self.entry_count.store(0, Ordering::Relaxed);
-        self.memory_usage.store(0, Ordering::Relaxed);
+        self.entries.retain(|_, entry| {
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+            self.memory_usage
+                .fetch_sub(entry.memory(), Ordering::Relaxed);
+            false
+        });
     }
 
     /// 統計情報をリセット
@@ -409,6 +411,21 @@ impl CacheIndex {
 impl Default for CacheIndex {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// `total` に `n` を上限 `max` の中で予約する（比べて交換する。足した後が上限を超えるなら何も変えずに偽）
+#[inline]
+fn reserve_memory(total: &AtomicUsize, n: usize, max: usize) -> bool {
+    let mut cur = total.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(n).filter(|&v| v <= max) else {
+            return false;
+        };
+        match total.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
     }
 }
 
@@ -582,6 +599,95 @@ mod tests {
         assert!(index.remove(&long).is_some());
         assert_eq!(index.memory_usage(), one);
         assert_eq!(index.evict_lru_to(0), 1);
+        assert_eq!((index.len(), index.memory_usage()), (0, 0));
+    }
+
+    /// F-355: 置き換えは新しいエントリの全部を先に予約する。断られた置き換えは古いエントリも数も変えない（古い分を
+    /// 引けば入る大きさでも断る）。予約が入れば置き換わり、古い分が引かれる
+    #[test]
+    fn a_refused_replacement_keeps_the_old_entry() {
+        let index = CacheIndex::new();
+        let key = create_test_key("/r");
+        let size = |n: usize| IndexEntry::memory_of(&key, &create_test_entry(60, &vec![0; n]));
+        let max = size(300) + size(100);
+        index
+            .insert(key.clone(), create_test_entry(60, &[1; 300]), max)
+            .unwrap();
+        let before = (index.len(), index.memory_usage());
+        assert_eq!(before, (1, size(300)));
+        assert!(size(200) <= max);
+        assert_eq!(
+            index.insert(key.clone(), create_test_entry(60, &[2; 200]), max),
+            Err(size(200))
+        );
+        assert_eq!((index.len(), index.memory_usage()), before);
+        let kept = index.get(&key).unwrap();
+        assert_eq!(kept.memory_body().map(|b| &b[..]), Some(&[1u8; 300][..]));
+        index
+            .insert(key.clone(), create_test_entry(60, &[3; 100]), max)
+            .unwrap();
+        assert_eq!((index.len(), index.memory_usage()), (1, size(100)));
+        let new = index.get(&key).unwrap();
+        assert_eq!(new.memory_body().map(|b| &b[..]), Some(&[3u8; 100][..]));
+    }
+
+    /// F-355: 上限は予約してから入れるので、多くのスレッドが同時に入れても使用量は上限を超えない（見張りのスレッドが
+    /// 入れている間ずっと見る）。同時に全部を消しても数はずれない（`clear` は消したエントリの分だけ引く）
+    #[test]
+    fn concurrent_inserts_never_exceed_the_limit() {
+        use std::sync::atomic::AtomicBool;
+        let index = Arc::new(CacheIndex::new());
+        let probe =
+            IndexEntry::memory_of(&create_test_key("/0-0"), &create_test_entry(60, &[0; 300]));
+        let max = probe * 40;
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (index, done) = (Arc::clone(&index), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut peak = 0;
+                while !done.load(Ordering::Relaxed) {
+                    peak = peak.max(index.memory_usage());
+                    // 件数は 0 の下へ回らない（8 本のスレッドの 64 のキーより多くならない）
+                    assert!(index.len() <= 8 * 64 + 8, "{}", index.len());
+                    std::hint::spin_loop();
+                }
+                peak
+            })
+        };
+        let workers: Vec<_> = (0..8)
+            .map(|t| {
+                let index = Arc::clone(&index);
+                std::thread::spawn(move || {
+                    let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ t;
+                    for i in 0..3000u64 {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let key = create_test_key(&format!("/{t}-{}", seed % 64));
+                        match seed % 7 {
+                            0 => {
+                                index.remove(&key);
+                            }
+                            1 if i % 100 == 0 => index.clear(),
+                            _ => {
+                                let body = vec![0u8; 100 + (seed % 400) as usize];
+                                let _ = index.insert(key, create_test_entry(60, &body), max);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        let peak = watcher.join().unwrap();
+        assert!(peak <= max, "peak {peak} > max {max}");
+        let held: usize = index.entries.iter().map(|e| e.value().memory()).sum();
+        assert_eq!(index.memory_usage(), held);
+        assert_eq!(index.len(), index.entries.len());
+        index.clear();
         assert_eq!((index.len(), index.memory_usage()), (0, 0));
     }
 }

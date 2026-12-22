@@ -385,6 +385,8 @@ pub fn crl_file_id(path: &str) -> Option<CrlFileId> {
     m.is_file().then(|| CrlFileId::of(&m))
 }
 
+// 理由付き allow: 失効リストを開くのは設定の組み立てと SDS のスレッドだけ（データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn open_crl_file(path: &str) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()

@@ -219,14 +219,6 @@ impl CacheKey {
     pub fn heap_size(&self) -> usize {
         self.host.len() + self.path.len() + self.vary_key.as_deref().map_or(0, str::len)
     }
-
-    /// ディスクキャッシュ用のファイルパス部分を生成
-    pub fn to_path_components(&self) -> (String, String, String) {
-        let dir1 = format!("{:02x}", (self.hash >> 56) as u8);
-        let dir2 = format!("{:02x}", (self.hash >> 48) as u8);
-        let filename = format!("{:016x}.cache", self.hash);
-        (dir1, dir2, filename)
-    }
 }
 
 impl Hash for CacheKey {
@@ -353,16 +345,6 @@ mod tests {
         let key2 = CacheKey::new(CacheableMethod::Get, "example.com", "/api/products", None);
 
         assert_ne!(key1.hash_value(), key2.hash_value());
-    }
-
-    #[test]
-    fn test_path_components() {
-        let key = CacheKey::new(CacheableMethod::Get, "example.com", "/api/users", None);
-
-        let (dir1, dir2, filename) = key.to_path_components();
-        assert_eq!(dir1.len(), 2);
-        assert_eq!(dir2.len(), 2);
-        assert!(filename.ends_with(".cache"));
     }
 
     #[test]

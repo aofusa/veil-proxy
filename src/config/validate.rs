@@ -782,6 +782,21 @@ pub(super) fn validate_route_config(
             ),
         ));
     }
+    // B-715: 206（部分の応答）は要求した範囲だけを持つ。保存したエントリは Range の無い要求にもそのまま返るので、全体の
+    // 代わりに一部を返してしまう。読み込み（起動・リロード・`veil -t`）で断る（以前は黙って保存した）
+    if route
+        .cache
+        .as_ref()
+        .is_some_and(|c| c.cacheable_statuses.contains(&206))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{route_name}: [route.cache] cacheable_statuses contains 206; partial responses cannot be cached \
+                 (a 206 holds only the requested range, and a cached entry is also served to requests without Range)"
+            ),
+        ));
+    }
     match &route.action {
         BackendConfig::Proxy { url, .. } => {
             if ProxyTarget::parse(url).is_none() {
@@ -1351,5 +1366,35 @@ mod b698_tests {
         ] {
             validate_config(&config(good)).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
+    }
+}
+
+// B-715: `cacheable_statuses` に 206 を並べた設定は検査の誤り（I/O の無い検査。起動・リロード・`veil -t`・ライブラリの
+// 起動前の検査が同じ文を返す）
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
+mod b715_tests {
+    use super::*;
+
+    fn config(statuses: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [[route]]\n[route.conditions]\npath = \"/\"\n[route.action]\ntype = \"Respond\"\nstatus = 200\n\
+             body = \"ok\"\n[route.cache]\nenabled = true\ncacheable_statuses = {statuses}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cacheable_statuses_reject_206() {
+        let e = validate_config(&config("[200, 206]")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            e.to_string(),
+            "route[0]: [route.cache] cacheable_statuses contains 206; partial responses cannot be cached \
+             (a 206 holds only the requested range, and a cached entry is also served to requests without Range)"
+        );
+        validate_config(&config("[200, 301, 302, 304]")).unwrap();
+        validate_config(&config("[200, 203, 204, 300, 404, 410]")).unwrap();
     }
 }

@@ -1259,6 +1259,8 @@ impl TempUpload {
 
 /// Creates an anonymous file in `dir` (Linux: `O_TMPFILE`; elsewhere a created and immediately removed file).
 /// Blocking: call it inside `offload`.
+// 理由付き allow: offload の中だけで呼ぶ（上の Blocking の注記）
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn temp_file_in(dir: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
@@ -1322,6 +1324,8 @@ pub(crate) fn temp_file_in(dir: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(not(unix))]
+// 理由付き allow: temp_file_in（offload の中）だけから呼ぶ
+#[allow(clippy::disallowed_methods)]
 fn windows_delete_on_close(p: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_DELETE_ON_CLOSE は DELETE のアクセス権で開いたハンドルにしか付けられない（read・write だけだと

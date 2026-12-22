@@ -3114,6 +3114,8 @@ mod b383_wasm_section_tests {
     /// B-404: seccomp を掛けた後のリロードは、同じ `[wasm]`・同じファイルなら今のエンジンを使い続けられ、
     /// 変わっていればコンパイルが要る。WASM を使わない・Pulley のリロードは作り直してよい
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn b404_compiled_engine_is_reused_only_without_changes() {
         let fixture = "tests/fixtures/wasm/header_filter.wasm";
         if !Path::new(fixture).exists() {
@@ -3584,6 +3586,8 @@ mod b622_install_lock_tests {
     /// 2 つのスレッドが同時にリロードする: 後のスレッドは先のスレッドの入れ替えの後片付けまで待ち、最後に読み込んだ
     /// 設定が入り、そのルートのハンドルは退いていない。読み込みの途中の panic で毒になった錠も、後のリロードを止めない
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn concurrent_reloads_install_one_after_another() {
         if let Ok(base) = std::env::var(CHILD_ENV) {
             std::process::exit(child(Path::new(&base)));

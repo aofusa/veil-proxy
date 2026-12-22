@@ -878,6 +878,8 @@ fn served_file_outside(what: &dyn Fn() -> String) -> io::Error {
 ///
 /// 設定の値のうち、ファイルの中身をクライアントへ返すのはこの 2 つだけ（`Respond` の本文は設定に直に書く。
 /// `jwks_path`・上流の CA と mTLS の PEM・Proxy-Wasm のモジュールは読むが、中身をクライアントへ返さない）。
+// 理由付き allow: 起動・リロード時の設定の読み込み（データプレーン外）
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn open_served_file(
     path: &Path,
     nonblocking: bool,
@@ -1020,6 +1022,8 @@ mod landlock_key_tests {
         landlock_private_key_warnings(&raw, &security, cwd)
     }
 
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn mkdir(p: &Path) {
         std::fs::create_dir_all(p).unwrap();
     }

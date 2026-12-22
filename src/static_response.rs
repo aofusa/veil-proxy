@@ -1577,6 +1577,8 @@ mod tests {
     }
 
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn memory_sibling_selected_and_varies() {
         let dir = std::env::temp_dir().join(format!("veil-pre-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

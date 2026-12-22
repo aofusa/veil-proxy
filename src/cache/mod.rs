@@ -10,7 +10,8 @@
 //! - **上限**: 入れると上限を超える応答は保存せず、掃除のスレッドが古い順に減らす（B-570）
 //! - **Cache-Control対応**: TTL、Vary、ETagのサポート
 //!
-//! ディスクキャッシュ（`disk`）はまだデータプレーンで使わない（試験だけ。F-355）。
+//! ディスクの層（`disk`。1 つの `disk_path` に 1 つ、層のスレッドがファイルを持つ）はまだデータプレーンで使わない
+//! （試験のビルドだけにある。F-355 の第 1 段）。
 //! cache feature が無効の場合、スタブ実装を提供します。
 //!
 //! ## アーキテクチャ
@@ -62,8 +63,9 @@ pub(crate) mod local;
 // DashMap依存モジュール（cache feature 有効時のみ）
 #[cfg(feature = "cache")]
 mod content_cache;
-// FreeBSD: 静的コンテンツキャッシュの本体を共有メモリに置き、h2c の DATA を sendfile(2) で送る（v0.8.0）
-#[cfg(feature = "cache")]
+// プロキシのキャッシュのディスクの層（F-355）。第 1 段は層の核だけで、試験からしか届かないので、試験のビルドだけで
+// コンパイルする（`allow(dead_code)` を使わず、公開もしない）。第 2 段で Linux のデータプレーンへ配線するときに `test` を外す
+#[cfg(all(test, target_os = "linux"))]
 mod disk;
 #[cfg(feature = "cache")]
 mod file_cache;
@@ -75,6 +77,7 @@ mod manager;
 mod memory;
 #[cfg(feature = "cache")]
 mod revalidation;
+// FreeBSD: 静的コンテンツキャッシュの本体を共有メモリに置き、h2c の DATA を sendfile(2) で送る（v0.8.0）
 #[cfg(all(feature = "cache", target_os = "freebsd"))]
 pub(crate) mod shm;
 // F-272: 静的配信のキャッシュをディスクの変更に追従させる（通知 + 世代番号）
@@ -108,8 +111,6 @@ pub use content_cache::{
     len as content_cache_len, misses as content_cache_misses, static_file_cache_watch_enabled,
     StaticContentCacheConfig, StaticContentCacheRouteConfig,
 };
-#[cfg(feature = "cache")]
-pub use disk::DiskCache;
 #[cfg(all(test, feature = "cache"))]
 pub(crate) use file_cache::global_max_entries as open_file_cache_global_max_entries;
 #[cfg(feature = "cache")]

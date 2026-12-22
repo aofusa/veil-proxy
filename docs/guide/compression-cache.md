@@ -213,7 +213,7 @@ url = "http://localhost:8080"
 | `memory_threshold` | Responses larger than this go to disk (bytes; not used yet) | 64KB |
 | `default_ttl_secs` | Default TTL when Cache-Control is absent | 300 |
 | `methods` | HTTP methods to cache | ["GET", "HEAD"] |
-| `cacheable_statuses` | Status codes to cache | [200, 301, 302, 304] |
+| `cacheable_statuses` | Status codes to cache. 206 (a partial response) is a configuration error: `veil -t`, start-up and reload reject it | [200, 301, 302, 304] |
 | `bypass_patterns` | Glob patterns to skip caching, matched against the path (the query string is ignored). A pattern that is not a valid glob (for example `[z`) is a configuration error: `veil -t`, start-up and reload reject it | [] |
 | `respect_vary` | Honor Vary header for cache separation | true |
 | `enable_etag` | Enable ETag/If-None-Match validation | true |
