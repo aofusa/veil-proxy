@@ -24,7 +24,7 @@
   | 入力 | 中身 |
   |---|---|
   | `command` | `test-lib`（`cargo test --lib`）・`test-target`（`cargo test --test <target>`）・`clippy`（`--all-targets … -- -D warnings`）・`build`・`doc`（`RUSTDOCFLAGS=-D warnings cargo doc --no-deps`） |
-  | `features` | feature の並び（コンマ区切り。空 = 既定の feature。既定値は `full`） |
+  | `features` | feature の並び（コンマ区切り。空 = 既定の feature。既定値は `full`）。`none` = feature を渡さない（手動実行は空の入力を既定値に置き換えるので、空は渡せない。既定の feature だけなら `none`、feature なしなら `none` と `no_default_features=true`） |
   | `no_default_features` | `--no-default-features` を付ける |
   | `target` | `test-target` のときの試験ターゲット（`tests/<名前>.rs`） |
   | `filter` | 試験名の絞り込み（空白区切りで複数。空 = 全部） |
@@ -57,6 +57,7 @@
 - 独立の見直し（2026-12-22。入力からの注入・権限とキャッシュ・動きの誤りの 3 観点）: 止めるものは無し。直したもの 4 件 =
   語ごとの当たりの確かめ（上）・C ロケールでの検査（UTF-8 のロケールで回数に全角の「１」を渡すと、検査を通って試験を
   1 件も回さずに成功した）・feature の語が `-` で始まるのを断る・`persist-credentials: false`。
+- 2026-12-22: 空の入力が既定値に置き換わることが担当の実行（50967737947 の前後）で分かり、`none` を足した。
 
 ## 関連
 

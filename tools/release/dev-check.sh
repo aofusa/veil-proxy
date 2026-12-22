@@ -12,7 +12,9 @@
 #   IN_COMMAND     test-lib | test-target | clippy | build | doc | quiche-lib
 #                  quiche-lib は vendoring の quiche の lib の試験（tools/release/quiche-lib-test.sh。B-742）。
 #                  feature は固定なので IN_FEATURES は空か full（workflow の既定）のまま、IN_NO_DEFAULT は false
-#   IN_FEATURES    feature の並び（コンマ区切り。空 = 既定の feature）
+#   IN_FEATURES    feature の並び（コンマ区切り。空 = 既定の feature）。`none` = feature を渡さない。手動実行は空の
+#                  入力を既定値（full）に置き換えるので、空は渡せない。既定の feature だけなら `none`、feature なしなら
+#                  `none` と IN_NO_DEFAULT=true
 #   IN_NO_DEFAULT  true | false（--no-default-features）
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
 #   IN_FILTER      試験名の絞り込み（空白区切りで複数。空 = 全部）
@@ -60,6 +62,9 @@ case "$no_default" in
 esac
 if [ -n "$features" ] && ! [[ "$features" =~ $re_features ]]; then
   die "features must be a comma-separated list of feature names"
+fi
+if [ "$features" = none ]; then
+  features=""
 fi
 if ! [[ "$repeat" =~ $re_repeat ]] || [ "$((10#$repeat))" -lt 1 ] || [ "$((10#$repeat))" -gt 50 ]; then
   die "repeat must be a number from 1 to 50"

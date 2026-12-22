@@ -5,6 +5,7 @@
 #   gh workflow run dev-check.yml --ref <枝> -f command=test-target -f target=standalone_e2e \
 #     -f features=full,epoll -f filter='b749_ route_preview' -f repeat=20
 #   gh workflow run dev-check.yml --ref <枝> -f command=quiche-lib -f filter='stream_reprioritize' -f repeat=20
+#   gh workflow run dev-check.yml --ref <枝> -f command=build -f features=none -f no_default_features=true
 #
 # ci.yml・nightly・bindings の全部を回すのは統合した枝だけにし、途中の確かめ（コンパイルが通るか・足した試験が通るか・
 # 新しい試験の 20 回）はここで済ませる。
@@ -30,7 +31,7 @@ on:
           - doc
           - quiche-lib
       features:
-        description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd"
+        description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd。none = feature を渡さない（空の入力は既定値の full に置き換わる）"
         type: string
         default: "full"
       no_default_features:

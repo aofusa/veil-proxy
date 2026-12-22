@@ -76,6 +76,7 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 途中の確かめ（コンパイルが通るか・足した試験が通るか・新しい試験の 20 回）は、全部のジョブを回さずに `dev-check.yml` で
   1 種類の cargo の呼び出しだけを回す（F-387）: `gh workflow run dev-check.yml --ref <枝> -f command=<test-lib|test-target|clippy|build|doc|quiche-lib>
   -f features=<feature の並び> [-f no_default_features=true] [-f target=<試験ターゲット>] [-f filter='<試験名 …>'] [-f repeat=<1〜50>]`。
+  `features=none` は feature を渡さない指定（手動実行は空の入力を既定値の `full` に置き換えるので、空は渡せない）。
   権限は読み取りだけで、キャッシュは main の `ci.yml` の同じ種類のジョブのものを読むだけ（保存しない）。入力は
   `tools/release/dev-check.sh` が検査してから cargo の引数にする（workflow の式をシェルの文へ展開しない。入力を足すときも
   この形を守る）。`ci.yml`・nightly・bindings の全部を回すのは、統合した枝だけにする。reactor に触れた変更は `full,epoll` でも回す。
