@@ -690,14 +690,14 @@ mod tests {
 
     /// 呼ばれた方向を記し、`keep` が偽なら全部捨てるフィルタ
     #[cfg(veil_rt_uring)]
-    struct Recorder<'a> {
+    struct Recorder {
         name: char,
         keep: bool,
-        calls: &'a RefCell<String>,
+        calls: std::rc::Rc<RefCell<String>>,
     }
 
     #[cfg(veil_rt_uring)]
-    impl DataFilter for Recorder<'_> {
+    impl DataFilter for Recorder {
         fn apply(&mut self, mut buf: Vec<u8>) -> impl Future<Output = Option<Vec<u8>>> {
             self.calls.borrow_mut().push(self.name);
             if !self.keep {
@@ -731,13 +731,13 @@ mod tests {
         }
         up.write_all(b"reply").unwrap();
         up.shutdown(std::net::Shutdown::Write).unwrap();
-        let calls = RefCell::new(String::new());
-        let filter = |name, keep| Recorder {
-            name,
-            keep,
-            calls: &calls,
-        };
-        crate::runtime::block_on(async {
+        let calls = crate::runtime::block_on(async move {
+            let calls = std::rc::Rc::new(RefCell::new(String::new()));
+            let filter = |name, keep| Recorder {
+                name,
+                keep,
+                calls: calls.clone(),
+            };
             let mut client = ServerTls::for_test(ours, server);
             relay(
                 &mut client,
@@ -748,8 +748,8 @@ mod tests {
                 filter('u', true),
             )
             .await;
+            calls.take()
         });
-        let calls = calls.into_inner();
         assert_eq!(calls.matches('c').count(), RECORDS, "{calls}");
         assert!(calls.find('u').unwrap() < 3, "{calls}");
     }
