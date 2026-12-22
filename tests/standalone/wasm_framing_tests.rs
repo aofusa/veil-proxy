@@ -6,7 +6,7 @@
 //!   要求の本文は「次の要求」の形にしてあり、枠付けがずれれば上流が 1 つ多く要求を受ける（要求の密輸）。同じ接続で 2 つ続けて送り、
 //!   続く応答がずれないことも見る
 //! - 書いた値はその段の中で読める（読んだ値を `x-seen` として届ける）。後のフィルタが見るのは元の行
-//! - 本文を替えるために `content-length` を消すフィルタは今までどおり働く（要求）
+//! - 本文を替えるために `content-length` を消すフィルタは今までどおり働く（要求・応答）
 //! - 応答の `connection: close` は閉じる求め: HTTP/1.1 は `Connection: close` を 1 つ書いて veil が閉じ、HTTP/2・HTTP/3 は
 //!   ヘッダを出さない
 //! - 要求の `upgrade` を消したら、WebSocket のアップグレードの要求も普通の要求として上流へ渡す。後ろに届いていた次の要求は、
@@ -34,7 +34,7 @@ enum Op {
 }
 use Op::*;
 
-/// 要求ヘッダの段で `req`、応答ヘッダの段で `resp` をするモジュール。`new_body` なら要求本文を `replaced!` に替える
+/// 要求ヘッダの段で `req`、応答ヘッダの段で `resp` をするモジュール。`new_body` なら要求本文と応答本文を `replaced!` に替える
 fn module(req: &[Op], resp: &[Op], new_body: bool) -> String {
     let mut data = String::from("(data (i32.const 16) \"x-seen\") (data (i32.const 32) \"-none-\") (data (i32.const 48) \"replaced!\")\n");
     let mut at = 1024usize;
@@ -70,6 +70,9 @@ fn module(req: &[Op], resp: &[Op], new_body: bool) -> String {
     let body = if new_body {
         "(func (export \"proxy_on_request_body\") (param i32 i32 i32) (result i32)
     (drop (call $setbuf (i32.const 0) (i32.const 0) (local.get 1) (i32.const 48) (i32.const 9)))
+    (i32.const 0))
+  (func (export \"proxy_on_response_body\") (param i32 i32 i32) (result i32)
+    (drop (call $setbuf (i32.const 1) (i32.const 0) (local.get 1) (i32.const 48) (i32.const 9)))
     (i32.const 0))"
     } else {
         ""
@@ -251,7 +254,8 @@ fn start() -> Env {
                  [wasm.modules.capabilities]\nallow_request_headers_read = true\n\
                  allow_request_headers_write = true\nallow_response_headers_read = true\n\
                  allow_response_headers_write = true\nallow_request_body_read = {body}\n\
-                 allow_request_body_write = {body}\n",
+                 allow_request_body_write = {body}\n\
+                 allow_response_body_read = {body}\nallow_response_body_write = {body}\n",
                 tp(&wat),
                 // 使い回すインスタンスと要求ごとに作るインスタンスの両方
                 n % 2 == 0,
@@ -296,7 +300,11 @@ fn start() -> Env {
     );
     add(
         "/body",
-        &[module(&[Del("content-length")], &[], true)],
+        &[module(
+            &[Del("content-length")],
+            &[Del("content-length")],
+            true,
+        )],
         &proxy,
     );
     add(
@@ -342,7 +350,7 @@ impl Env {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
 
-    /// `path` へ `n` 回 POST（`body`）を送る。HTTP/1.1 は 1 本のキープアライブの接続で、`chunked` なら chunked で送る
+    /// `path` へ 2 回 POST（`body`）を送る。HTTP/1.1 は 1 本のキープアライブの接続で、`chunked` なら chunked で送る
     fn post(&self, proto: Proto, path: &str, body: &str, chunked: bool) -> Vec<HttpResponse> {
         if proto != Proto::H1 {
             return (0..2)
@@ -488,7 +496,14 @@ fn run_requests(proto: Proto) {
         );
     }
     // 本文を替えるために `content-length` を消すフィルタ
-    e.post(proto, "/body", SMUGGLED, false);
+    for r in e.post(proto, "/body", SMUGGLED, false) {
+        assert_eq!((r.status, &r.body[..]), (200, &b"replaced!"[..]));
+        let len = values(&r, "content-length");
+        assert!(
+            len == ["9"] || (len.is_empty() && proto != Proto::H1),
+            "{len:?}"
+        );
+    }
     let seen = e.take();
     assert_eq!(seen.len(), 2, "{proto:?}: {seen:?}");
     for u in &seen {
