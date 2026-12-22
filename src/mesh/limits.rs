@@ -61,7 +61,7 @@ impl Limits {
         Limits {
             window: t.response,
             stream: t.stream.map(|d| Instant::now() + d),
-            response: None,
+            response: t.response.map(|d| Instant::now() + d),
             has_body,
         }
     }
