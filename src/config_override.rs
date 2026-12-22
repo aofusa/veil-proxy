@@ -565,7 +565,10 @@ where
         let error = ConfigTextError::merged::<T>(s, &e);
         #[cfg(feature = "vds")]
         let error = match vds.as_deref() {
-            Some(overlay) => error.check_snapshot::<T>(overlay, &e),
+            Some(overlay) => {
+                let _ = overlay;
+                error
+            }
             None => error,
         };
         LoadError::Text(error)
