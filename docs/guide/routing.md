@@ -569,6 +569,8 @@ after the response.
 
 **H2C Backend Connection Multiplexing**: each worker keeps a pool of upstream HTTP/2 connections keyed by backend address, and **many requests share one connection concurrently** (one actor task per connection writes HEADERS/DATA and dispatches received frames to per-stream channels). A new connection is opened only when every pooled connection has reached the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` or received GOAWAY. Request bodies respect both the connection and the stream flow-control windows, and received DATA is acknowledged with WINDOW_UPDATE only after the downstream has consumed it. A connection with no streams is closed with GOAWAY after `idle_connection_timeout_secs` (`0` disables pooling); the actor notices an upstream close immediately, so stale connections are not handed out. Streams refused by the upstream (REFUSED_STREAM, or above GOAWAY's `last_stream_id`) and idempotent requests that fail before the response head are retried once on a fresh stream. This is what makes gRPC relaying (`client → veil (TLS h2/h3) → backend (h2c)`) avoid a handshake per call and per-call upstream connections.
 
+When the upstream closes the connection, responses that veil has fully received but not yet handed over are still delivered; if none of the responses left on that connection is read any further for 5 minutes, veil gives up and ends them as cut off (`UNAVAILABLE` in the gRPC client API). This limit applies only after the connection has ended. The same applies to HTTP/2 connections to HTTPS backends.
+
 > **Note**: H2C cannot be used with HTTPS backends (TLS connections). Use only in environments where TLS is not required, such as gRPC communication within internal networks.
 
 #### SNI (Server Name Indication) Configuration
