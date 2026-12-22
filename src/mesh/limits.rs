@@ -126,7 +126,7 @@ impl Limits {
 
     fn sent_at(&mut self, attempt: u32, now: Instant) -> Option<(Duration, Over)> {
         self.first_attempt = attempt == 1;
-        self.client_time = self.client_time && self.early.is_none_or(|early| now > early);
+        let _ = self.early;
         self.own_window = self.response.is_none();
         if self.own_window {
             self.response = self.window.and_then(|w| now.checked_add(w));
