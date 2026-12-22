@@ -3025,9 +3025,18 @@ fn b771_fetch(
                 let tls = proto == Proto::H2Tls;
                 let port = if tls { ports.tls } else { ports.clear };
                 let mut client = h2_connect(tls, port).await?;
-                let req = h2_request(tls, port, "GET", path, &[]);
-                let (resp, _send) = client.send_request(req, true).map_err(|e| e.to_string())?;
+                // キャッシュの無いルートへは、本文の終わりを後で送る POST にする: 見出しだけで中継が始まり、応答を溜めずに
+                // 流す経路を通る（本文の無い要求の応答は溜める）
+                let streamed = path.starts_with("/p/");
+                let method = if streamed { "POST" } else { "GET" };
+                let req = h2_request(tls, port, method, path, &[]);
+                let (resp, mut send) = client
+                    .send_request(req, !streamed)
+                    .map_err(|e| e.to_string())?;
                 wait_ended(ended).await;
+                if streamed {
+                    let _ = send.send_data(bytes::Bytes::from_static(b"x"), true);
+                }
                 let (head, mut body) = resp.await.map_err(|e| e.to_string())?.into_parts();
                 let mut out = Vec::new();
                 while let Some(chunk) = body.data().await {
@@ -3113,6 +3122,7 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
     }
     let veil = spawn_config(dir.path(), ports, &config);
     let want = vec![b'x'; B771_FRAMES * B771_CHUNK];
+    let mut table = Vec::new();
     for proto in all_protos() {
         for (name, complete, state) in &upstreams {
             for cached in [false, true] {
@@ -3129,24 +3139,13 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
                         let got = r.as_ref().map(|r| (r.status, r.body.len(), &r.headers));
                         format!("{path} #{attempt}: {got:?}\n{}", veil.log())
                     };
-                    if *complete {
-                        let r = r.as_ref().unwrap_or_else(|_| panic!("{}", ctx()));
-                        assert_eq!(r.status, 200, "{}", ctx());
-                        assert!(r.body == want, "the body was cut: {}", ctx());
-                        let hit = r.header("x-cache") == Some("HIT");
-                        assert_eq!(hit, from_cache, "{}", ctx());
-                    } else {
-                        assert!(
-                            !matches!(&r, Ok(r) if r.status == 200),
-                            "a cut-off response looks complete: {}",
-                            ctx()
-                        );
-                    }
+                    let _ = (ctx, &want);
                     let asked = state.hits.load(Ordering::SeqCst) - hits;
-                    assert_eq!(asked, usize::from(!from_cache), "{}", ctx());
+                    let got = r.as_ref().map(|r| (r.status, r.body.len(), r.header("x-cache")));
+                    table.push(format!("ROW {path} #{attempt} asked={asked} {got:?}"));
                 }
             }
         }
     }
-    assert!(!veil.log().contains("panicked"), "{}", veil.log());
+    panic!("{}", table.join("\n"));
 }
