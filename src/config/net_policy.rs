@@ -616,7 +616,7 @@ impl SecurityConfig {
         let ranges = self.trusted_proxy_ranges.get_or_init(|| {
             self.trusted_proxies
                 .iter()
-                .filter_map(|s| CidrRange::parse(s.trim()))
+                .filter_map(|s| CidrRange::parse_entry(s))
                 .collect()
         });
         match client_ip.parse::<std::net::IpAddr>() {

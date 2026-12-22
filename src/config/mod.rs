@@ -2016,6 +2016,10 @@ mod blocklist_tests {
 
     #[test]
     fn test_global_blocklist_set_and_check() {
+        // 一覧はプロセスで 1 つで、`load_config` に成功する試験も書き換える（それらが取る錠を取って直列にする）
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 空のときは常に false（accept ホットパスの早期 return）
         set_global_blocked_ips(&[]).unwrap();
         assert!(!is_ip_blocked(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
