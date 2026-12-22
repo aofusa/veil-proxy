@@ -143,6 +143,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   イメージを作り、Istio と Linkerd のそれぞれで、サイドカーを全部 veil にした台本の全部と、本家と混ぜた smoke を流す
   （`tools/k8s/ci-mesh-e2e.sh <istio|linkerd>`。手元でも同じ台本で回せる）。単体テストと xDS のフィクスチャ（`ci.yml` の
   `mesh`）だけでは、本物の istiod・Linkerd の制御プレーン・注入された Pod の中での動きは確かめられない。週次でも回る。
+- メッシュの E2E の台本で、設定を当てた直後の確かめは、反映の前でも偶然通る形にしない（宛先が v1・v2 の両方にある時の 1 本の
+  確かめ、複数の資源の一部だけが反映された状態でも通る確かめ）。性質そのもの（全部の本数・関係する全員の結果・経由地の記録）で
+  収束を待ち、その後に（または同じ回の値で）判定する。期待の値・本数は緩めない。失敗の文には最後の回の内訳を入れる（B-848）。
 - GitHub のワークフローの段階で apt のパッケージを入れるときは、`tools/release/apt-install.sh [-q] <package>...` を使う
   （update を 3 回まで試し、update だけが失敗したら警告を出して install へ進む）。素の `apt-get update && apt-get install` は
   書かない。ランナーの第三者の apt ソース（packages.microsoft.com）が数分間 403 を返すと update が失敗し、必要なパッケージが

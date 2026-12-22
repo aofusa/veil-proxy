@@ -80,6 +80,8 @@
   （`has_buffered_read_data` を見て `wait_readable_fd`）は、TCP が閉じるまで終わりに気づかない（B-770。未修正）。WebSocket のトンネル 2 つも同じで、アイドルの期限まで残る。
 - クライアントの側のストリーム（`KtlsServerStream`・`SimpleTlsServerStream`）は平文・kTLS の接続でも値で移る。ユーザー空間の TLS
   だけの状態は欄にせず、`read` の周ごとの局所の値にする（B-691。`b691_server_stream_did_not_grow` が 96・72 バイトを見張る）。
+- 上流の応答を `UpIo` のような包みで読むときは `eof_was_clean` を中へ渡す。長さの無い本文の終わりは `Ok(0)` かつ `eof_was_clean` が
+  真のときだけ（読み取りの誤りは終わりにしない。F-282・B-775）。
 
 ## HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ
 
@@ -135,6 +137,13 @@
 - 上流の HTTP/2 の接続に新しい要求を割り当てるかは `H2Mux::has_capacity` だけで決める。未送信の列の上限（`MAX_UNSENT`）もここで見る。
   当たった接続はプールが飛ばして次か新しい接続を使うので、上限を足すときも新しい誤りを作らず、同時数の上限と同じ道を通す（B-832）。
 - 少しずつ進む書き込みの試験は、許した分だけ進む接続（`B832Io`）で作り、書いたものをソケットへ出さない（B-832）。
+- 上流の HTTP/2 のアクターは、書き込みを待つ間も読む（`upstream_mux` の `WriteWatch`）。io_uring の書き込みの「2 度目の Pending」は
+  止まりの印にならない（SEND は park まで提出されず、その前の通知でアクターが起きる）。待つ間に見るものは `Alarm` のビットで知らせ、
+  待たされた書き込みにタイマー・SQE・システムコールを足さない（B-833）。
+- ソケットを読むのは `WriteWatch::poll_readable` が真を返した直後の 1 回だけにする。可読の待ちを張ったまま読むと、古い可読が残り、
+  io_uring の RECV が次のデータまで待って、通知も期限も見なくなる（B-833）。
+- 書けない間は、要求の本文を積まず、読んで生まれる返事は `MAX_UNANSWERED` までにする（B-833）。
+- 書き込みが止まっている間の接続の終わり方は、EOF でも誤りでも、`first_unsent` 以降をやり直せる誤りにする（B-833）。
 - 書き込みの後の失敗を見る試験は、アクターが応答を先に読み終えると、直さなくても通る。書き込みを失敗させる接続（`B793Io`）を使うか、
   上流に送らせる前に実行器ごと止める（B-793 の TCP の RST の試験は、1 度これで素通りした）。
 - 上流のホスト名解決は `runtime::dns::resolve`（offload + キャッシュ）。`ToSocketAddrs` は clippy で禁止
@@ -292,9 +301,8 @@
   - `HTTPS_POOL`: `HttpsConnectionPool::put` の最初で、ストリームの `eof_was_clean` を見る。
   - HTTP/3 の上流のプール: 応答の後に返す前の `BackendIo::is_clean` が、TLS の close_notify の印と復号済みの平文の残り（B-104）を
     見る。
-  - メッシュの HTTP/1.1 のプール: `mesh::upstream::h1_put` の最初で、中の TLS のストリーム（`UpIo::Tls`・`mesh-linkerd` の
-    `UpIo::Tracked`）の `eof_was_clean` を見る。`UpIo` の `eof_was_clean` は中へ渡さず既定の真を返すので、`UpIo` では呼ばない。
-    平文の接続は見ない。
+  - メッシュの HTTP/1.1 のプール: `mesh::upstream::h1_put` の最初で、`UpIo` の `eof_was_clean`（中の接続へ渡す。B-775）を
+    見る。平文の接続は常に真を返すので除く。
   - 多重化の接続（`H2_MUX_POOL`・メッシュの `H2_POOL`・`HBONE_POOL`）: 返す処理が無い。接続ごとのアクタが読み続け、GOAWAY で
     新しいストリームを割り当てなくなり（`has_capacity`）、TCP の EOF・読み取りの誤りで閉じた印（`is_dead`）が立つ。
   - 新しいプールを足すときも、返す処理を持つなら同じ確かめを入れる。
