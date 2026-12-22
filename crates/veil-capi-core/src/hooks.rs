@@ -758,7 +758,7 @@ pub unsafe extern "C" fn veil_config_serve_dir(
                 Err(e) => {
                     return fail(
                         VEIL_ERR_CONFIG,
-                        format!("invalid route options: {}", e.message()),
+                        format!("invalid route options: {}", e),
                     )
                 }
             }
