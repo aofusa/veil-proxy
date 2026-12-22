@@ -1149,17 +1149,7 @@ impl Worker {
                 return publish(None);
             }
         };
-        // 閉じてから名前を変える（書き込みの fd を残さない）
-        temp.file = None;
-        if let Err(e) = injected(t, INJECT_RENAME).and_then(|()| self.fs.publish(id)) {
-            self.fail(Op::Rename, &e);
-            self.discard(id, temp, reserved);
-            return publish(None);
-        }
         let charge = round_up(len, PAGE);
-        debug_assert!(reserved >= charge);
-        // 使わなかった予約を返す（ファイルの数はファイルを消すまで返さない）
-        t.release(reserved.saturating_sub(charge), 0);
         publish(Some(DiskBody {
             tier: t,
             name: full_name(&t.gen, id),
@@ -1168,6 +1158,16 @@ impl Worker {
             dev,
             ino,
         }));
+        // 閉じてから名前を変える（書き込みの fd を残さない）
+        temp.file = None;
+        if let Err(e) = injected(t, INJECT_RENAME).and_then(|()| self.fs.publish(id)) {
+            self.fail(Op::Rename, &e);
+            self.discard(id, temp, reserved);
+            return;
+        }
+        debug_assert!(reserved >= charge);
+        // 使わなかった予約を返す（ファイルの数はファイルを消すまで返さない）
+        t.release(reserved.saturating_sub(charge), 0);
     }
 
     /// 公開しない書きかけを消して予約を返す。消せなければ書いた分だけ数えたまま消し直す
