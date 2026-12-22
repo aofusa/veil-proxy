@@ -28,7 +28,7 @@
   ランタイムのスレッドローカルはもう破棄されている。
 - 破棄済みのスレッドローカルへの `LocalKey::with` は panic する（`AccessError`。破棄の印は値を落とす前に立つので、自分の
   破棄の中から自分に触っても同じ）。スレッドローカルの破棄の中の panic は、std がプロセスを abort する。これはネイティブの
-  スレッドローカル（Linux・FreeBSD・NetBSD・macOS・Windows）の動きで、OS のキーで持つ環境（OpenBSD）は違う（下の
+  スレッドローカル（Linux・FreeBSD・NetBSD・macOS・Windows〈MSVC〉）の動きで、OS のキーで持つ環境（OpenBSD）は違う（下の
   「スレッドローカルを OS のキーで持つ環境」）。
 - 直す前の drop の経路には `with` が多く残っていた（下の「調べた範囲」）。例: `Sleep` の drop（`TIMERS`）・`Http2Connection` の
   drop（読み書きのバッファのプール）・io_uring の Future の drop（`detach_op` の `OP_TABLE`・`with_ring` の `RING`）・
@@ -51,7 +51,7 @@
 
 std（1.99.1 の `library/std/src/sys/thread_local`）は、ネイティブのスレッドローカル（`target_thread_local`）の無い環境では
 値を OS のキー（pthread のキー）で持つ（`os.rs`。veil の対象では OpenBSD。`rustc --print cfg` で `target_thread_local` が
-無いのは OpenBSD だけ）。値は型によらずヒープに置いてキーへ登録し、破棄（`destroy_value`）はキーに印（1）を置いてから値を
+無いのは OpenBSD だけ。`x86_64-pc-windows-gnu` も OpenBSD と同じく OS のキーで持つが、veil は今そのターゲットをビルドしない）。値は型によらずヒープに置いてキーへ登録し、破棄（`destroy_value`）はキーに印（1）を置いてから値を
 落とし、終わったらキーを空（null）に戻す。なので:
 
 - 値自身の破棄の**中**から触ると、印を見て `with` は panic・`try_with` は `Err`（ネイティブと同じ）。
@@ -64,8 +64,8 @@ drop の経路を `try_with` にすること（ネイティブで abort しな�
 
 ## 修正
 
-drop の経路のスレッドローカルを `try_with` で触り、破棄済みなら次のとおりにする（`with` は `try_with` に `expect` を付けた
-ものなので、平常の経路は変わらない。下の「平常の経路」）。ほかの動きは変えていない（1 つだけ例外がある: `OpTable` の drop）。
+drop の経路のスレッドローカルを `try_with` で触り、破棄済みなら次のとおりにする（std の `with` は `try_with` を呼び、
+`Err` なら `panic_access_error` で panic するだけなので、平常の経路は変わらない。下の「平常の経路」）。ほかの動きは変えていない（1 つだけ例外がある: `OpTable` の drop）。
 
 | 経路 | 破棄済みのとき | 理由 |
 |---|---|---|
@@ -142,7 +142,7 @@ drop の経路のスレッドローカルを `try_with` で触り、破棄済み
 ### ネイティブのスレッドローカルでは破棄されないもの
 
 デストラクタの無いスレッドローカル（`const` の `Cell<Copy>`、中身にデストラクタの無い `RefCell` など）は、ネイティブの
-スレッドローカル（Linux・FreeBSD・NetBSD・macOS・Windows）では破棄されず、`with` が失敗しない。OpenBSD（OS のキー）は
+スレッドローカル（Linux・FreeBSD・NetBSD・macOS・Windows〈MSVC〉）では破棄されず、`with` が失敗しない。OpenBSD（OS のキー）は
 型にかかわらず破棄するが、破棄の後に触ると作り直すので、こちらでも `with` は失敗しない（上の「スレッドローカルを OS の
 キーで持つ環境」）。なので、これらの `try_with` はどの環境でも赤にできない（書き方をそろえただけ。試験は足さない。最初の
 納品で足した `active_workers` の試験は消した）。drop の経路で触るもの: `CURRENT`・`OWN_DRIVER`・`IN_BLOCK_ON`・io_uring の
@@ -230,6 +230,54 @@ std の破棄の順は libc によらない（上）ので、**直す前に abor
 - `detach_op_no_cancel` は park（`arm_kernel_timeout_if_needed`）だけから呼ばれ、drop の経路に無い（スレッドローカルの
   破棄の中では呼ばれない。赤にできない。書き方をそろえただけ）。
 
+### 箇所ごとの赤（2 回目の納品）
+
+直した `try_with` の箇所ごとに、選んだ番号のときだけ、そのスレッドローカルが破棄済みなら印
+（`B729-MUT <番号>: <スレッドローカル> is destroyed`）を出して `with` で触る（戻した `with` と同じく panic して abort する）
+差し込みを置いた木（試験の台本だけ。配る木には無い。番号は環境変数 `B729_MUT` で選ぶ）で、足した試験を 1 本ずつ回した
+（aofish の WSL・glibc、main 5ebc03a1 の上。記録は `b729s2-r3.log`）。18 番だけは差し込みでなく、`SendBatch` の drop の
+`ring_alive()` の分岐を飛ばす。番号を選ばない木では、`full` 31 本・`full,epoll` 22 本・`full,api` 33 本が全部通った。
+赤は abort（印の行が出た）、緑は通った。予想と違った結果は 3 つの features とも 0。
+
+| 箇所 | スレッドローカル（印） | 試験 | 結果 |
+|---|---|---|---|
+| 1 | `TIMERS`（io_uring の `Sleep` の drop） | `runtime::uring::timer` の `b729_sleep_at_thread_exit::holder_first` | 赤（`full`） |
+| 2 | `TIMERS`（reactor の `Sleep` の drop） | `runtime::reactor::timer` の `b729_sleep_at_thread_exit::holder_first` | 赤（`full,epoll`） |
+| 2 | 同上 | `http2::upstream_mux` の `b729_pooled_mux_left_at_thread_exit_pool_first` | 赤（`full,epoll`） |
+| 2 | 同上 | `http2::upstream_mux` の `b729_pooled_mux_left_at_thread_exit_pool_last` | 赤（`full,epoll`） |
+| 3 | `H2_READ_BUF_POOL`（`release_h2_read_buf`） | `http2::connection` の `b729_connection_at_thread_exit::holder_first` | 赤（`full`） |
+| 4 | `H2_WRITE_BUF_POOL`（`release_h2_write_buf`） | 同上 | 赤（`full`） |
+| 5 | `HPACK_ENCODE_POOL`（`pool::hpack_encode_buf_put`） | `http2::hpack::encoder` の `b729_encoded_block_at_thread_exit::holder_first` | 赤（`full`） |
+| 6 | `SPLICE_PIPE_POOL`（`PooledSplicePipe` の drop） | `pool::b729_tests::splice_pipe_at_thread_exit::holder_first` | 赤（`full`） |
+| 7 | `BUF_POOL`（`pool::buf_put_vec`） | `pool::b729_tests::read_buffer_at_thread_exit::holder_first` | 赤（`full`） |
+| 8 | `response_hold::POOL`（`recycle`） | `response_hold` の `b729_recycle_at_thread_exit::holder_first` | 赤（`full`） |
+| 9 | `OP_TABLE`（`detach_op`） | `runtime` の `b729_pending_read_at_thread_exit::holder_first` | 赤（`full`） |
+| 9 | 同上 | `runtime::uring::udp_send` の `b729_uring_udp_send_at_thread_exit::holder_first` | 赤（`full`） |
+| 9 | 同上 | `runtime::uring::executor` の `b729_deferred_guards_destroyed_before_the_holder` | 緑（予想どおり。対照: この試験の順では保持の drop の間 `OP_TABLE` はまだ生きている） |
+| 10 | `OP_TABLE`（`detach_op_no_cancel`） | （回していない） | 赤にできない（上の項: park だけから呼ばれ、drop の経路に無い） |
+| 11 | `RING`（`submit_cancel`） | `runtime` の `b729_pending_read_at_thread_exit::holder_first` | 赤（`full`） |
+| 12 | `RING`（`detach_op` の未提出の SQE の無効化） | 同上 | 赤（`full`） |
+| 13 | `DEFERRED_GUARDS`（`process_cqe`） | `runtime::uring::executor` の `b729_deferred_guards_destroyed_before_the_holder` | 赤（`full`） |
+| 14 | `DEFERRED_GUARDS`（`run_deferred_guards` の空の確かめ） | 同上 | 赤（`full`） |
+| 15 | `DEFERRED_GUARDS`（`run_deferred_guards` の取り出し） | 同上 | 緑（予想どおり。破棄済みなら 14 の確かめが先に戻るので、ここへは届かない） |
+| 16 | `RING`（`MultishotUdpRecv` の待ちの op の後始末の閉包） | `runtime::uring::udp_recv` の `b729_multishot_recv_at_thread_exit::holder_first` | 緑（予想どおり。上の項: 閉包は CQE を回収したときだけ走り、回収はリングを借りて行うので、リングが破棄された後には走らない） |
+| 17 | `RING`（待ちの op の無い `MultishotUdpRecv` の drop） | 同上 | 赤（`full`） |
+| 18 | `SendBatch` の drop の `ring_alive()` の分岐（印 `the ring or the op table is destroyed`） | `runtime::uring::udp_send` の `b729_send_batch_at_thread_exit::holder_first` | 赤（`full`） |
+| 18 | 同上 | `runtime::uring::udp_send` の `b729_send_batch_at_thread_exit::holder_last` | 緑（予想どおり。対照: 値が先に落ち、リングと表は生きている） |
+| 19 | `EXEC_STATE`（io_uring の `shutdown_tasks`） | `runtime` の `b729_shutdown_thread_at_thread_exit::holder_first` | 赤（`full`） |
+| 19 | 同上 | `tokio::runtime` の `b729_runtime_at_thread_exit::holder_first` | 赤（`full,api`） |
+| 20 | `ARMED_TIMER`（io_uring の `shutdown_tasks`） | `runtime` の `b729_shutdown_thread_at_thread_exit::holder_first` | 緑（予想どおり。Linux では赤にできない: デストラクタの無い値で、ネイティブのスレッドローカルでは破棄されない。上の「ネイティブのスレッドローカルでは破棄されないもの」） |
+| 21 | `OP_TABLE`（`shutdown_tasks` の待ちの条件 `has_pending_ops`） | 同上 | 赤（`full`） |
+| 22 | `OP_TABLE`（`shutdown_tasks` の `leak_detached_guards`） | 同上 | 赤（`full`） |
+| 23 | `EXEC_STATE`（reactor の `shutdown_tasks`） | 同上 | 赤（`full,epoll`） |
+| 24 | `RING`（`has_ring`） | `runtime` の `b729_has_driver_at_thread_exit::holder_first` | 赤（`full`） |
+| 25 | `POLLER`（`has_driver`） | 同上 | 赤（`full,epoll`） |
+| 26 | `SENDMSG_STATE_POOL`（`release_sendmsg_state`） | `runtime::uring::tcp` の `b729_sendmsg_state_at_thread_exit::holder_first` | 赤（`full`） |
+| 27 | `OWN_DRIVER`（`tokio::runtime::Runtime` の drop） | `tokio::runtime` の `b729_runtime_at_thread_exit::holder_first` | 緑（予想どおり。Linux では赤にできない: `Cell` で、ネイティブのスレッドローカルでは破棄されない） |
+| 28 | `IN_BLOCK_ON`（同上） | 同上 | 緑（予想どおり。27 と同じ） |
+
+FreeBSD の AIO の Future の `AIO_TABLE`（`--features aio`）は、この表に無い（Linux ではビルドされない。上の項）。
+
 ## 製品で起きるか
 
 **今の版の graceful stop では起きない、と読んだ**（musl でも glibc でも、上流の HTTP/2 の接続をプールに持っていても）。
@@ -252,8 +300,8 @@ std の破棄の順は libc によらない（上）ので、**直す前に abor
 
 ## 平常の経路
 
-`with` は `try_with(f).expect(..)` なので、直した `try_with` は平常の経路の機械語を変えず、破棄済みの枝（`expect` の panic の
-呼び出し）を消すだけ。io_uring の `Sleep` の drop を、release（既定の features）のビルドの逆アセンブルで比べた:
+std の `with` は `try_with(f)` を呼び、`Err` なら `panic_access_error` で panic するだけなので、直した `try_with` は平常の
+経路の機械語を変えず、破棄済みの枝（`panic_access_error` の呼び出し）を消すだけ。io_uring の `Sleep` の drop を、release（既定の features）のビルドの逆アセンブルで比べた:
 
 aofish で既定の features（io_uring）の lib を release でビルドし、`objdump -d` の `<Sleep as Drop>::drop` を、基準
 （225d19fd）と修正後で比べた（台本 `b729-asm.sh`、出力は aofish の `veil-tmp/b729-asm-base.txt`・`b729-asm-new.txt`）。
@@ -271,6 +319,8 @@ LLVM が `TimerState::cancel` を `Sleep::drop` の中へ展開した分で（�
 
 ## 検査
 
+### 最初の納品
+
 aofish（WSL・glibc・rustc 1.99.1）で、`flock /tmp/vp-bench.lock timeout -k 30 1200` の中で回した（台本 `b729all2.sh`・
 `b729grp.sh`・`b729-tests.sh`、記録は aofish の `veil-tmp/b729-*.log`・`b729all2-first.log`・`b729all3.log`）。
 
@@ -284,15 +334,28 @@ aofish（WSL・glibc・rustc 1.99.1）で、`flock /tmp/vp-bench.lock timeout -k
 - 変異（赤）: 直した箇所を全部戻し、試験だけを当てた木（225d19fd + 試験）で、足した試験を 1 本ずつ `--exact`・
   `RUST_BACKTRACE=1` で回した（`full`・`full,epoll`・`full,api`）。abort の判定は終了の状態 134 と
   `fatal runtime error: thread local panicked on drop`、どの修正の試験かは backtrace の `with` を呼んだ枠で見た（上の赤の表）。
-  直した箇所を 1 つずつ戻した木は作っていない。1 本の試験が最初に当たる `with` は 1 つなので、枠がその試験の受け持つ修正を
-  名指す。同じ経路の 2 番目以降の箇所（`shutdown_tasks` の `ARMED_TIMER`・`OP_TABLE`、`release_h2_write_buf`、
-  `detach_op_no_cancel`、`submit_cancel`、`run_deferred_guards`・`process_cqe`、UDP、AIO）は、赤で abort を見せた試験が無い
-  （同じ形の直し）。`tokio::runtime` の `OWN_DRIVER`・`IN_BLOCK_ON` と `active_workers` の `CURRENT` は `Cell` で、Linux では
-  破棄されないので赤にならない（OpenBSD のための直し。試験は Linux では平常の経路だけを通す）。
+  最初の納品では、直した箇所を 1 つずつ戻した木は作らなかった（2 回目の納品で作った。上の「箇所ごとの赤」）。
 - 平常の経路: 上の逆アセンブルの比較。
 - seccomp の許可の表に足す syscall は無い（新しい syscall を使っていない）。
 - この端末（Linux）では cargo を回していない。FreeBSD・OpenBSD・macOS・Windows では回していない。
 
+### 2 回目の納品
+
+- `cargo fmt --check` と `cargo clippy --all-targets -- -D warnings`: `--features full`・`--features full,epoll`・
+  `--features full,api`・`--no-default-features` の 4 つが通った。
+- 終わりの順の試験（31 本）: io_uring（`full`）・epoll（`full,epoll`）・`full,api` で 20 回とも全部通った。
+- `runtime::`・`http2::`・`pool::` の lib の試験: 両バックエンド（io_uring・epoll）で通った。
+- GitHub: 2 回目の納品の木で、ci（実行 50748171139）・nightly（メッシュの E2E の 2 つのジョブを含む。実行 50748177156）・
+  bindings（実行 50748184961）が通った。
+- 変異（箇所ごとの赤）: 上の「箇所ごとの赤」。回し直しで、予想と違った結果は 0。
+
 ## 経緯
 
-- 2026-12-21: 起票・修正。
+- 2026-12-21: 起票・修正（最初の納品）。
+- 2026-12-21〜22: 2 回目の納品。見直しの指摘を入れ、箇所ごとに 1 つずつ戻す変異で赤を確かめた（上の「箇所ごとの赤」。予想と
+  違った結果は 0）。fmt・clippy（4 つの features）・終わりの順の試験 31 本の 20 回（io_uring・epoll・`full,api`）・
+  `runtime::`・`http2::`・`pool::` の lib の試験（両バックエンド）・GitHub の ci（50748171139）・nightly（メッシュの E2E の
+  2 つのジョブを含む。50748177156）・bindings（50748184961）が通った。
+- 2026-12-22: main 995de5bc の上へ載せ直した。規則の文を直した（std の `with` は `try_with` を呼び、`Err` なら
+  `panic_access_error` で panic する。ネイティブのスレッドローカルの環境は Windows〈MSVC〉で、`x86_64-pc-windows-gnu` は
+  OpenBSD と同じく OS のキーで持つ）。
