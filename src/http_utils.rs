@@ -63,6 +63,20 @@ impl IpStr {
         // SAFETY: IpAddr の Display 出力は ASCII のみ。
         unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
     }
+
+    /// [`Self::as_str`] の範囲の検査を省いた版。HTTP/2 の接続ごとの `H2Client` の IP（要求ごとに数回読む）だけが使う
+    /// （B-562: 以前の `Rc<str>` に無かった比較と分岐が 1 回ごとに載っていた）。`as_str` を検査なしにすると、`as_str` を
+    /// インライン化する HTTP/3 のイベントの処理（`process_h3_events`）のレジスタの割り当てまで変わり、`--profile dist` で
+    /// Wasm のルートの要求が約 40 命令増えた（HTTP/2 の無いビルドには無い）
+    #[cfg(feature = "http2")]
+    #[inline]
+    pub(crate) fn as_str_no_bounds_check(&self) -> &str {
+        debug_assert!(self.len as usize <= self.buf.len());
+        // SAFETY: `len` を置くのは `new`（46 バイトの `buf` の上の `Cursor` の位置。`buf` を超えて書けない）と
+        // `from_ip_text`（46 バイト以下を確かめてから置く）だけなので、常に `buf.len()` 以下。中身は IpAddr の Display
+        // 出力（ASCII のみ）か、`from_ip_text` が確かめた ASCII の文字だけ。
+        unsafe { std::str::from_utf8_unchecked(self.buf.get_unchecked(..self.len as usize)) }
+    }
 }
 
 /// `host:port` をスタックバッファへフォーマットする（`format!` のヒープ確保排除）。
@@ -2977,6 +2991,33 @@ mod stack_fmt_tests {
         let long: std::net::IpAddr = "::ffff:255.255.255.255".parse().unwrap();
         let s = IpStr::new(long);
         assert_eq!(s.as_str(), long.to_string());
+    }
+
+    /// `as_str_no_bounds_check` は範囲の検査を省くので（B-562）、`from_ip_text` が置く長さは `buf` の 46 バイトを超えない
+    #[test]
+    fn ip_str_from_ip_text_keeps_len_within_buf() {
+        let max = "0123456789abcdef:0123456789abcdef:0123456789a.";
+        assert_eq!(max.len(), 46);
+        assert_eq!(IpStr::from_ip_text(max).unwrap().as_str(), max);
+        #[cfg(feature = "http2")]
+        {
+            assert_eq!(
+                IpStr::from_ip_text(max).unwrap().as_str_no_bounds_check(),
+                max
+            );
+            let v6: std::net::IpAddr = "::ffff:255.255.255.255".parse().unwrap();
+            assert_eq!(
+                IpStr::new(v6).as_str_no_bounds_check(),
+                "::ffff:255.255.255.255"
+            );
+        }
+        assert!(IpStr::from_ip_text(&format!("{max}1")).is_none());
+        assert!(IpStr::from_ip_text("").is_none());
+        assert!(IpStr::from_ip_text("10.0.0.1 ").is_none());
+        assert_eq!(
+            IpStr::from_ip_text("2001:db8::1").unwrap().as_str(),
+            "2001:db8::1"
+        );
     }
 
     #[test]

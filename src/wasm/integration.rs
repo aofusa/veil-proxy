@@ -31,7 +31,7 @@ pub fn on_request_complete(engine: &Arc<FilterEngine>, modules: &[ModuleRef]) {
 /// Wasm の無いルートの要求ごとに全ワーカーが同じ参照カウントへ書く）
 pub fn empty_wasm_modules() -> crate::wasm_plugin_config::WasmModules {
     thread_local! {
-        static EMPTY: Arc<Vec<ModuleRef>> = Arc::new(Vec::new());
+        static EMPTY: Arc<crate::wasm_plugin_config::ModuleList> = Arc::default();
     }
     crate::wasm_plugin_config::WasmModules::shared(EMPTY.with(Arc::clone))
 }
@@ -130,10 +130,34 @@ pub async fn on_request_complete_async(
             return;
         }
         s.set_response_status(status);
+        // B-564: エンジンが上流の応答・ローカル応答で値を置かなかった応答は veil 自身の応答（Envoy の近い値）。どの
+        // モジュールも `response.code_details` を読めないルートでは選ばない
+        if s.attrs() & crate::wasm::attr_group::DETAILS != 0 && !s.has_code_details() {
+            if let Some(d) = crate::wasm::types::code_details::for_own_response(status) {
+                s.set_code_details_if_unset(d);
+            }
+        }
     }
     if let Some(engine) = modules.engine() {
         engine.on_log_with_modules_async(modules).await;
     }
+}
+
+/// トンネル（HTTP/1.1 の WebSocket・HTTP/2 と HTTP/3 の拡張 CONNECT）の要求の終わり（[`on_request_complete_async`]）。
+///
+/// トンネルの応答（`101`・`200`・上流が断った応答）は応答ヘッダの段を通らないので、ここで出どころを置く（B-564）: veil が
+/// 上流へ繋げなかった・待ちきれなかった応答（`502`・`503`・`504`）と応答の無いもの（0）のほかは上流の応答
+pub async fn on_tunnel_complete_async(
+    modules: &crate::wasm_plugin_config::WasmModules,
+    status: u16,
+) {
+    if modules.is_empty() {
+        return;
+    }
+    if !matches!(status, 0 | 502..=504) {
+        modules.set_response_origin(true);
+    }
+    on_request_complete_async(modules, status).await;
 }
 
 /// ワーカーのエンジンの写し（B-501）。要求の並びはこれを `Rc` で持つ（要求ごとに全ワーカー共有の `Arc` の

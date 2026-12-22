@@ -42,8 +42,8 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "proxy_send_local_response",
         |mut caller: Caller<'_, HostState>,
          status_code: i32,
-         _status_msg_ptr: i32,
-         _status_msg_size: i32,
+         details_ptr: i32,
+         details_size: i32,
          body_ptr: i32,
          body_size: i32,
          headers_ptr: i32,
@@ -51,12 +51,19 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
          _grpc_status: i32|
          -> i32 {
             // Check capability
-            {
+            // B-564: details はルートのどれかのモジュールが `response.code_details` を読めるときだけ持つ（読めなければ
+            // 確保しない。要求の属性の無い context〈メッシュ・試験〉は持つ）
+            let keep_details = {
                 let state = caller.data();
                 if !state.http_ctx.capabilities.allow_send_local_response {
                     return PROXY_RESULT_NOT_ALLOWED;
                 }
-            }
+                state
+                    .http_ctx
+                    .request_info
+                    .as_ref()
+                    .is_none_or(|i| i.attrs & crate::wasm::attr_group::DETAILS != 0)
+            };
 
             // Read body from WASM memory
             let memory = match caller.guest_memory() {
@@ -89,15 +96,39 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             } else {
                 Vec::new()
             };
-            // 範囲外のステータスは 500（u16 への切り詰めで 0 や別の値にしない）
-            let status_code = if (100..=599).contains(&status_code) {
+            // `response.code_details` になる details（SDK の `status_code_details`。Envoy と同じく空白は `_` にする）。
+            // 範囲は読むかどうかにかかわらず確かめる
+            let details: &[u8] = if details_size == 0 {
+                b""
+            } else {
+                let start = details_ptr as u32 as usize;
+                match start
+                    .checked_add(details_size as u32 as usize)
+                    .and_then(|end| data.get(start..end))
+                {
+                    Some(d) => d,
+                    None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                }
+            };
+            // 範囲外のステータスは 500（u16 への切り詰めで 0 や別の値にしない）。ローカル応答は最後の応答なので 1xx も
+            // 範囲外（B-725。以前は 1xx をそのまま送り、HTTP/2 は END_STREAM の付いた 1xx の HEADERS〈malformed〉、HTTP/1.1 の
+            // クライアントは最後の応答を待ち続けた）
+            let status_code = if (200..=599).contains(&status_code) {
                 status_code as u16
             } else {
                 500
             };
 
+            // `response.code_details`（B-564）: ローカル応答の値には持たず、context に置く（エンジンがローカル応答を取り出す
+            // ところで要求の並びへ渡す。この後で同じフィルタが読めばこの値。Envoy の `sendLocalReply` も details をすぐ置く）
+            let details =
+                keep_details.then(|| crate::wasm::types::CodeDetails::from_filter(details));
+
             // Set local response
             let state = caller.data_mut();
+            if details.is_some() {
+                state.http_ctx.code_details = details;
+            }
             state.http_ctx.local_response = Some(LocalResponse {
                 status_code,
                 headers,
@@ -201,13 +232,16 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
 /// `proxy_send_local_response` のヘッダ（直列化した表）を、どのプロトコルでもそのまま書ける形で取り出す。モジュールの返す
 /// ヘッダはそのままクライアントへ書かれるので、名前は小文字にし（HTTP/2・HTTP/3 は大文字を PROTOCOL_ERROR にする）、
-/// CR・LF・NUL を含むもの・空の名前は捨てる（HTTP/1.1 のヘッダの注入を防ぐ）。表が壊れていれば空（今までと同じ）。
-/// ゲストのメモリから 1 回の走査で取り出し、捨てる組は写さない（F-330）
+/// フィールドとして書けない組は捨てる: 名前が token でない（空・空白・`:` を含む。疑似ヘッダの `:status` 等も）、値に CR・LF・
+/// NUL がある（ヘッダの表に書くときの `guest_field_ok` と同じ検査で、疑似ヘッダは許さない）。表が壊れていれば空（今までと
+/// 同じ）。ゲストのメモリから 1 回の走査で取り出し、捨てる組は写さない（F-330）
+// B-724: 以前は CR・LF・NUL だけを見た。`content-length `（後ろに空白）・`x:y`・`:status` の名前も通り、書き手は名前が
+// 合うものだけを自分の値に置き換えるので、HTTP/1.1 は書き手の `content-length` の隣に `content-length : 3` を書き、HTTP/2 は
+// 通常のヘッダの後ろに疑似ヘッダを置いた（malformed）
 fn local_response_headers(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let bad = |b: &u8| matches!(*b, b'\r' | b'\n' | 0);
     let mut headers = Vec::with_capacity(pairs_hint(data));
     let complete = visit_headers(data, |name, value| {
-        if !name.is_empty() && !name.iter().any(bad) && !value.iter().any(bad) {
+        if crate::http_utils::is_writable_h1_field(name, value) {
             headers.push((name.to_ascii_lowercase(), value.to_vec()));
         }
     });
@@ -235,15 +269,45 @@ mod local_response_tests {
             (b"x-lf".to_vec(), b"a\nb".to_vec()),
             (b"bad\rname".to_vec(), b"v".to_vec()),
             (b"bad\0name".to_vec(), b"v".to_vec()),
-            // ASCII でないバイトはそのまま（小文字にするのは ASCII だけ）
-            (b"X-\xC3\x84b".to_vec(), b"\xC3\x84".to_vec()),
+            // 値の ASCII でないバイトはそのまま（obs-text）
+            (b"X-Utf8".to_vec(), b"\xC3\x84".to_vec()),
         ]);
         assert_eq!(
             local_response_headers(&map),
             vec![
                 (b"x-blocked".to_vec(), b"1".to_vec()),
                 (b"content-type".to_vec(), b"text/plain".to_vec()),
-                (b"x-\xC3\x84b".to_vec(), b"\xC3\x84".to_vec()),
+                (b"x-utf8".to_vec(), b"\xC3\x84".to_vec()),
+            ]
+        );
+    }
+
+    /// B-724: 名前が token でない組（後ろに空白のある `content-length `・`:` を含む名前・疑似ヘッダ・空白・ASCII でない名前）は
+    /// 捨てる（書き手は名前の合う `content-length` 等だけを自分の値に置き換えるので、残すと HTTP/1.1 は 2 つ目の長さに見える
+    /// 行を、HTTP/2 は通常のヘッダの後ろの疑似ヘッダを送った）。token の名前（大文字・記号を含む）と値はそのまま
+    #[test]
+    fn local_response_headers_keep_only_field_names() {
+        let map = serialize_headers(&[
+            (b"content-length ".to_vec(), b"3".to_vec()),
+            (b" content-type".to_vec(), b"text/html".to_vec()),
+            (b"x:y".to_vec(), b"1".to_vec()),
+            (b":status".to_vec(), b"200".to_vec()),
+            (b":path".to_vec(), b"/admin".to_vec()),
+            (b"a b".to_vec(), b"1".to_vec()),
+            (b"x-\xC3\x84".to_vec(), b"1".to_vec()),
+            (b"x-tab\t".to_vec(), b"1".to_vec()),
+            (b"X-Wasm_Ok.1!#$%&'*+^`|~".to_vec(), b"v".to_vec()),
+            (b"Content-Type".to_vec(), b"application/json".to_vec()),
+            (b"www-authenticate".to_vec(), b"Bearer realm=\"x\"".to_vec()),
+            (b"x-empty".to_vec(), Vec::new()),
+        ]);
+        assert_eq!(
+            local_response_headers(&map),
+            vec![
+                (b"x-wasm_ok.1!#$%&'*+^`|~".to_vec(), b"v".to_vec()),
+                (b"content-type".to_vec(), b"application/json".to_vec()),
+                (b"www-authenticate".to_vec(), b"Bearer realm=\"x\"".to_vec()),
+                (b"x-empty".to_vec(), Vec::new()),
             ]
         );
     }

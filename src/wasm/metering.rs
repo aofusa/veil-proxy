@@ -56,7 +56,7 @@ pub(crate) fn resolve(config: &WasmConfig) -> Metering {
 }
 
 /// `fuel` の方式でエポックを進める間隔（B-173。`Window::fuel_ticks` と合わせて実時間の上限になる）
-const FUEL_EPOCH_TICK: Duration = Duration::from_millis(100);
+pub(crate) const FUEL_EPOCH_TICK: Duration = Duration::from_millis(100);
 
 /// `clock` の方式で、呼び出しが無い間にエポックを進める間隔（実時間の上限の検査がこれより遅れない）
 const IDLE_TICK: Duration = Duration::from_millis(100);
@@ -349,6 +349,11 @@ fn thread_cpu_time() -> Option<Duration> {
 }
 
 /// コールバックを呼ぶ前に上限を入れる（呼び出しごと。`clock` は時刻の読み取りもしない）
+///
+/// インライン化しない: 段を続けて呼ぶ `exports::run_chain` のループに入ると、LLVM が上限の計算（`Duration` の掛け算・
+/// 割り算）を入れ直す段の分岐の外（関数の入口）へ持ち上げ、入れ直さない呼び出し（要求あたり 2 回）まで払う
+/// （epoll のビルドで要求あたり約 +118 命令。B-562 の第 2 段で、`run_chain` の別の関数の中身が変わっただけでこう変わった）
+#[inline(never)]
 pub(crate) fn arm(
     mut ctx: impl AsContextMut<Data = HostState>,
     limits: &Limits,
@@ -539,6 +544,9 @@ pub(crate) struct Ticker {
     busy: AtomicBool,
     /// 専用スレッド（眠っているときに起こす）
     thread: OnceLock<std::thread::Thread>,
+    /// 試験用: 立っている間、専用スレッドはエポックを進めない（[`Ticker::hold`]。B-680）
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 impl Ticker {
@@ -551,6 +559,14 @@ impl Ticker {
     /// 長く走るゲストがいる（`clock`。エポックのコールバックから）
     fn hurry(&self) {
         self.raise(&self.busy);
+    }
+
+    /// 試験用: 専用スレッドがエポックを進めるのを止める（時間の経過を止め、締切を実時間に頼らずに試す。B-680）。
+    /// 止めるのは専用スレッドだけで、それ以外の `increment_epoch` は止めない。呼んだ時点で進めかけていた 1 回は
+    /// そのまま進むことがある（ティックは高々 1 つ）
+    #[cfg(test)]
+    pub(crate) fn hold(&self) {
+        self.held.store(true, Ordering::Release);
     }
 
     /// 印を立て、下りていたら専用スレッドを起こす（すぐに間隔を縮める）
@@ -571,6 +587,8 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
         active: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         thread: OnceLock::new(),
+        #[cfg(test)]
+        held: AtomicBool::new(false),
     });
     let weak = engine.weak();
     let state = Arc::clone(&ticker);
@@ -585,6 +603,11 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
                 crate::security::landlock_restrict_current_thread();
                 match weak.upgrade() {
                     Some(engine) => {
+                        // 試験で止められている間は進めない（エンジンが捨てられたら終わるのは同じ）
+                        #[cfg(test)]
+                        if state.held.load(Ordering::Acquire) {
+                            return true;
+                        }
                         engine.increment_epoch();
                         true
                     }
@@ -1053,6 +1076,7 @@ mod tests {
             active: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             thread: OnceLock::new(),
+            held: AtomicBool::new(false),
         });
         let mut store = Store::new(
             &engine,

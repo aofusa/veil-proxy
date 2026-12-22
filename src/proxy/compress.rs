@@ -529,7 +529,8 @@ async fn wasm_on_full_head(
     }
     let mut lines = head;
     lines.truncate(lines.len() - 2);
-    let mut out = super::sendfile::h1_wasm_response_head(lines, status, wasm_modules).await?;
+    let mut out =
+        super::sendfile::h1_wasm_response_head::<true>(lines, status, wasm_modules).await?;
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }

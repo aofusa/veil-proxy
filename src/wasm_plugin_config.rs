@@ -179,6 +179,58 @@ fn encode_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// ルート（バックエンド）に並べた Proxy-Wasm のモジュールの参照と、そのどれかが読める属性の群（B-562・B-563・B-564）。
+///
+/// 群（[`crate::wasm::attr_group`]）は設定のロードでモジュールの `allowed_properties` から 1 回だけ求める
+/// （`config::validate::resolve_route_modules`）。要求の経路は要求の並び（[`WasmModules::for_request`]）を作るときにこれを
+/// 1 回読み、どのモジュールも読めない群の値を作らない。設定のリロードは新しい並び（と新しい群）を作るので、変えた
+/// `allowed_properties` はリロードの後の要求から効く
+#[derive(Debug, Clone, Default)]
+pub struct ModuleList {
+    refs: Vec<ModuleRef>,
+    /// どれかのモジュールが読める属性の群（[`crate::wasm::attr_group`] のビット）
+    #[cfg(feature = "wasm")]
+    attrs: u8,
+}
+
+impl ModuleList {
+    /// 属性の群を全部とする並び（設定のロードで群を求めない並び〈試験・メッシュ・L4〉。要求の属性をすべて作る）
+    pub fn new(refs: Vec<ModuleRef>) -> Self {
+        Self {
+            refs,
+            #[cfg(feature = "wasm")]
+            attrs: crate::wasm::attr_group::ALL,
+        }
+    }
+
+    /// 設定のロードで求めた属性の群を持つ並び
+    #[cfg(feature = "wasm")]
+    pub fn with_attrs(refs: Vec<ModuleRef>, attrs: u8) -> Self {
+        Self { refs, attrs }
+    }
+
+    /// どれかのモジュールが読める属性の群（[`crate::wasm::attr_group`] のビット）
+    #[cfg(feature = "wasm")]
+    #[inline]
+    pub fn attrs(&self) -> u8 {
+        self.attrs
+    }
+}
+
+impl From<Vec<ModuleRef>> for ModuleList {
+    fn from(refs: Vec<ModuleRef>) -> Self {
+        Self::new(refs)
+    }
+}
+
+impl std::ops::Deref for ModuleList {
+    type Target = Vec<ModuleRef>;
+
+    fn deref(&self) -> &Vec<ModuleRef> {
+        &self.refs
+    }
+}
+
 /// 1 つの要求に適用する WASM モジュールの並びと、その要求の HTTP context（B-177）。
 ///
 /// 要求の始めにルートのモジュールから [`WasmModules::for_request`] で作り、各フェーズ（要求ヘッダ・本文・
@@ -191,7 +243,7 @@ fn encode_json_string(s: &str, out: &mut String) {
 /// 持つと、arc_swap のスレッドの速いスロットが埋まる。B-501）。
 #[derive(Clone, Default)]
 pub struct WasmModules {
-    modules: Arc<Vec<ModuleRef>>,
+    modules: Arc<ModuleList>,
     #[cfg(feature = "wasm")]
     sessions: Option<std::rc::Rc<crate::wasm::RequestSessions>>,
     #[cfg(feature = "wasm")]
@@ -200,7 +252,7 @@ pub struct WasmModules {
 
 impl WasmModules {
     /// 要求ごとの状態を持たない並び（フェーズごとに context を作る。テスト・要求に紐づかない呼び出し用）
-    pub fn shared(modules: Arc<Vec<ModuleRef>>) -> Self {
+    pub fn shared(modules: Arc<ModuleList>) -> Self {
         Self {
             modules,
             #[cfg(feature = "wasm")]
@@ -211,23 +263,51 @@ impl WasmModules {
     }
 
     /// 1 つの要求の並び（モジュールがあるときだけ要求ごとの状態を 1 つ確保する）。`engine` は要求の入口で
-    /// 設定から取ったエンジン（[`crate::wasm::worker_engine`] のワーカーの写し）
+    /// 設定から取ったエンジン（[`crate::wasm::worker_engine`] のワーカーの写し）。要求ごとの状態にルートの属性の群を置く
+    /// （B-562・B-563・B-564: 群の無い属性の値は要求の経路が作らない）
     #[cfg(feature = "wasm")]
     pub fn for_request(
-        modules: Arc<Vec<ModuleRef>>,
+        modules: Arc<ModuleList>,
         engine: std::rc::Rc<crate::wasm::WorkerEngine>,
     ) -> Self {
         let any = !modules.is_empty();
         Self {
-            sessions: any.then(crate::wasm::RequestSessions::take),
+            sessions: any.then(|| {
+                let s = crate::wasm::RequestSessions::take();
+                s.set_attrs(modules.attrs);
+                s
+            }),
             engine: any.then_some(engine),
             modules,
         }
     }
 
+    /// 呼び出し元が持つ要求の状態を付けた並び（メッシュ。エンジンは呼び出し元が持つ。B-646）。最後の参照を手放すところで
+    /// 要求の状態を使い回しに戻す（[`Drop`]）
+    #[cfg(feature = "wasm")]
+    pub fn with_sessions(
+        modules: Arc<ModuleList>,
+        sessions: std::rc::Rc<crate::wasm::RequestSessions>,
+    ) -> Self {
+        Self {
+            modules,
+            sessions: Some(sessions),
+            engine: None,
+        }
+    }
+
     /// モジュールの並び
-    pub fn modules(&self) -> &Arc<Vec<ModuleRef>> {
+    pub fn modules(&self) -> &Arc<ModuleList> {
         &self.modules
+    }
+
+    /// ルートのモジュールのどれかが読める属性の群（[`crate::wasm::attr_group`]。要求ごとの状態の無い並びは 0）
+    #[cfg(feature = "wasm")]
+    #[inline]
+    pub fn attrs(&self) -> u8 {
+        self.sessions
+            .as_deref()
+            .map_or(0, crate::wasm::RequestSessions::attrs)
     }
 
     /// 要求のモジュールを走らせるエンジン（[`Self::for_request`] で置いたもの。要求に紐づかない並びは `None`）
@@ -246,10 +326,46 @@ impl WasmModules {
 
     /// ゲストに見せる要求の属性（`:authority`・`:scheme`・プロトコル。B-408）を置く。要求ごとの状態が無い並び
     /// （モジュールが無い・[`Self::shared`]）では何もしない
+    ///
+    /// インライン化する: 呼び出し元が組み立てた値をそのまま要求の並びへ置く（呼び出しにすると値をスタックに組み立ててから
+    /// 写し直す。base はインライン化されていて、属性の群の分岐が足されて外に出たときに要求あたり約 30 命令増えた。B-562）
     #[cfg(feature = "wasm")]
+    #[inline]
     pub fn set_request_info(&self, info: crate::wasm::RequestInfo) {
         if let Some(s) = &self.sessions {
             s.set_request_info(info);
+        }
+    }
+
+    /// 要求の属性と大きさ（B-563。`request.size`・`request.total_size`）を置く。ルートのモジュールのどれかが大きさを
+    /// 読めるとき（[`crate::wasm::attr_group::SIZES`]）だけ呼ぶ（読めないルートは [`Self::set_request_info`]）
+    #[cfg(feature = "wasm")]
+    pub fn set_request_info_and_sizes(
+        &self,
+        info: crate::wasm::RequestInfo,
+        sizes: crate::wasm::RequestSizes,
+    ) {
+        if let Some(s) = &self.sessions {
+            s.set_request_info_and_sizes(info, sizes);
+        }
+    }
+
+    /// 応答ヘッダの段に入る応答の出どころを置く（B-564。`response.code_details`。`upstream` は上流の応答で `via_upstream`、
+    /// そうでなければ veil 自身の応答〈ファイル・静的な応答〉で `direct_response`）。ほかの値（ローカル応答）が先に
+    /// 置かれていれば変えない。Wasm のルートの応答ヘッダの段からだけ呼ぶ
+    /// どのモジュールも `response.code_details` を読めないルートでは何もしない（印を置かない）
+    #[cfg(feature = "wasm")]
+    #[inline]
+    pub(crate) fn set_response_origin(&self, upstream: bool) {
+        use crate::wasm::code_details::{DIRECT_RESPONSE, VIA_UPSTREAM};
+        if let Some(s) = &self.sessions {
+            if s.attrs() & crate::wasm::attr_group::DETAILS != 0 {
+                s.set_code_details_if_unset(if upstream {
+                    VIA_UPSTREAM
+                } else {
+                    DIRECT_RESPONSE
+                });
+            }
         }
     }
 }
@@ -268,13 +384,13 @@ impl std::ops::Deref for WasmModules {
     type Target = Vec<ModuleRef>;
 
     fn deref(&self) -> &Vec<ModuleRef> {
-        &self.modules
+        &self.modules.refs
     }
 }
 
 impl std::fmt::Debug for WasmModules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.modules.fmt(f)
+        self.modules.refs.fmt(f)
     }
 }
 

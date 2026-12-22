@@ -1002,7 +1002,8 @@ pub(super) async fn render_h2_upstream_head(
     // F-94: HTTP/3 広告（Alt-Svc）
     crate::pool::append_own_alt_svc_line(&mut head, security);
     #[cfg(feature = "wasm")]
-    let mut head = super::sendfile::h1_wasm_response_head(head, status, wasm_modules).await?;
+    let mut head =
+        super::sendfile::h1_wasm_response_head::<true>(head, status, wasm_modules).await?;
     head.extend_from_slice(framing);
     head.extend_from_slice(if client_wants_close {
         b"Connection: close\r\n\r\n"

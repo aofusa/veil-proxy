@@ -903,10 +903,7 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
             Some(p::http_filter::Kind::FailureInjector(fi)) => {
                 r.fault = Some(Arc::new(FaultCfg {
                     delay: None,
-                    abort_http: Some((
-                        fi.status.clamp(100, 599) as u16,
-                        ratio_per_million(&fi.ratio),
-                    )),
+                    abort_http: Some((failure_status(fi.status), ratio_per_million(&fi.ratio))),
                     abort_grpc: None,
                     headers: Vec::new(),
                 }));
@@ -939,6 +936,16 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
             }
             None => {}
         }
+    }
+}
+
+/// Linkerd の FailureInjector の断るステータス。599 を超える値は 599 にする（今までと同じ）。最後の応答なので 200 未満
+/// （1xx と、既定値の 0）は 500 にする（B-725: 以前は 100 に切り上げ、長さも本文も無い 1xx を最後の応答として送った）
+fn failure_status(status: u32) -> u16 {
+    match status {
+        200..=599 => status as u16,
+        600.. => 599,
+        _ => 500,
     }
 }
 
@@ -1502,4 +1509,28 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
         Arc::new(t)
     })
     .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_status;
+
+    /// B-725: FailureInjector の断るステータスは最後の応答なので 1xx にしない（200 未満は 500、599 を超えるものは 599）
+    #[test]
+    fn failure_injector_status_is_a_final_status() {
+        for (given, sent) in [
+            (0, 500),
+            (100, 500),
+            (103, 500),
+            (199, 500),
+            (200, 200),
+            (204, 204),
+            (503, 503),
+            (599, 599),
+            (600, 599),
+            (u32::MAX, 599),
+        ] {
+            assert_eq!(failure_status(given), sent, "{given}");
+        }
+    }
 }
