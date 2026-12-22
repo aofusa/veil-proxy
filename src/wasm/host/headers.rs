@@ -6,10 +6,11 @@ use wasmtime::{Caller, Linker};
 use std::borrow::Cow;
 
 use crate::wasm::constants::*;
-use crate::wasm::context::{HostState, HttpContext};
+use crate::wasm::context::{is_framing_name, FramingWrite, HostState, HttpContext};
 
 // B-19: マップ直列化は SDK 互換のワイヤ形式を実装する共通モジュールへ集約
 use super::abi::{deserialize_headers, serialize_pairs};
+use super::stream::{has_ctl, trim_sp_htab};
 
 /// ゲストに見せる疑似ヘッダの名前（B-408）。Envoy と同じく、要求ヘッダの表には `:authority`・`:path`・`:method`・
 /// `:scheme`、応答ヘッダの表には `:status` がある（Envoy 向けのフィルタは `:path` 等をヘッダとして読む）。
@@ -84,12 +85,58 @@ fn pseudo_write(ctx: &HttpContext, map_type: i32, name: &[u8], value: &[u8]) -> 
     }
 }
 
-/// ゲストの書くヘッダが名前は token（擬似ヘッダの `:` は許す）、値に CR・LF・NUL が無いか。
-/// B-318: 満たさないものは BadArgument にする（HTTP/1.1 の上流への要求・クライアントへの応答へそのまま
-/// 書かれ、要求の密輸・応答の分割になっていた。F40）
-fn guest_field_ok(name: &[u8], value: &[u8]) -> bool {
+/// ゲストの書くヘッダを確かめ、値の前後の SP・HTAB を除く（写さずにその場で縮める）。名前が token でない（擬似ヘッダの `:`
+/// は許す）・値に HTAB 以外の制御文字があるときは偽で、呼び出し側は BadArgument にする。
+///
+/// B-318: CR・LF・NUL は HTTP/1.1 の上流への要求・クライアントへの応答へそのまま書かれ、要求の密輸・応答の分割になっていた
+/// （F40）。B-746: ほかの制御文字と前後の空白も、HTTP/2・HTTP/3 では malformed な HEADERS になっていた（ローカル応答と同じ
+/// 規則。B-745）
+fn normalize_guest_field(name: &[u8], value: &mut Vec<u8>) -> bool {
     let n = name.strip_prefix(b":").unwrap_or(name);
-    crate::http_utils::is_valid_header_name(n) && crate::http_utils::is_valid_header_value(value)
+    if !crate::http_utils::is_valid_header_name(n) {
+        return false;
+    }
+    let kept = trim_sp_htab(value);
+    if has_ctl(kept) {
+        return false;
+    }
+    let len = kept.len();
+    if len != value.len() {
+        let start = value
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t'))
+            .unwrap_or(0);
+        value.copy_within(start..start + len, 0);
+        value.truncate(len);
+    }
+    true
+}
+
+/// [`normalize_guest_field`] が断った行が、今の表に既にある行か（B-746。表の全部を読んで 1 つだけ変えて戻す往復では、
+/// 受けた値がそのまま並ぶ。HTTP/2 の上流の応答の値は CR・LF・NUL だけを断つので、ほかの制御文字が入っていることがある。
+/// 断ると SDK が panic して応答が 503 になる）。新しく持ち込む値と、CR・LF・NUL・token でない名前（B-318）はいつも断る
+#[cold]
+#[inline(never)]
+fn is_current_row(state: &HostState, map_type: i32, name: &[u8], value: &[u8]) -> bool {
+    let n = name.strip_prefix(b":").unwrap_or(name);
+    crate::http_utils::is_valid_header_name(n)
+        && crate::http_utils::is_valid_header_value(value)
+        && get_headers(state, map_type)
+            .is_some_and(|t| t.iter().any(|(k, v)| k == name && v == value))
+}
+
+/// ゲストが `name` を書く前に呼ぶ（B-746）。枠付け・接続のヘッダなら、触れる前の行を控える（段の出口で戻す。
+/// [`crate::wasm::context::SavedFraming`]）。ほかの名前は長さの分岐 1 つ（同じ長さの名前だけ比較 1〜2 回）で抜ける。
+/// トレーラの表は枠付けに使わないので見ない
+#[inline]
+fn note_framing_write(ctx: &mut HttpContext, map_type: i32, name: &[u8], write: FramingWrite<'_>) {
+    if is_framing_name(name) {
+        match map_type {
+            HTTP_REQUEST_HEADERS => ctx.note_request_framing(),
+            HTTP_RESPONSE_HEADERS => ctx.note_response_framing(name, write),
+            _ => {}
+        }
+    }
 }
 
 /// Get headers by map type
@@ -358,11 +405,13 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 return PROXY_RESULT_INVALID_MEMORY_ACCESS;
             }
 
-            let headers = match deserialize_headers(&data[start..end]) {
+            let mut headers = match deserialize_headers(&data[start..end]) {
                 Some(h) => h,
                 None => return PROXY_RESULT_PARSE_FAILURE,
             };
-            if !headers.iter().all(|(k, v)| guest_field_ok(k, v)) {
+            if !headers.iter_mut().all(|(k, v)| {
+                normalize_guest_field(k, v) || is_current_row(caller.data(), map_type, k, v)
+            }) {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
             // B-408: 読んだ組をそのまま戻す往復では疑似ヘッダも並ぶ。今と同じ値なら受け付けて保持しない
@@ -372,7 +421,6 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }) {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
-            let mut headers = headers;
             if virtual_pseudo(&caller.data().http_ctx) {
                 headers.retain(|(k, _)| !k.starts_with(b":"));
             }
@@ -381,10 +429,13 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             let state = caller.data_mut();
             match map_type {
                 HTTP_REQUEST_HEADERS => {
+                    // B-746: 枠付け・接続の行を変える置き換えなら、元の行を控える
+                    state.http_ctx.note_request_framing_table(&headers);
                     state.http_ctx.replace_request_headers(headers);
                     state.http_ctx.request_headers_modified = true;
                 }
                 HTTP_RESPONSE_HEADERS => {
+                    state.http_ctx.note_response_framing_table(&headers);
                     state.http_ctx.response_headers = headers;
                     state.http_ctx.response_headers_modified = true;
                 }
@@ -507,11 +558,11 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
 
-            let value = match read_string(&mut caller, value_ptr, value_size) {
-                Some(v) => v,
+            let mut value = match read_string(&mut caller, value_ptr, value_size) {
+                Some(v) => v.into_bytes(),
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
-            if !guest_field_ok(key.as_bytes(), value.as_bytes()) {
+            if !normalize_guest_field(key.as_bytes(), &mut value) {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
             // B-408: 疑似ヘッダは足せない（もうある。2 つ目の値は不正）
@@ -520,12 +571,18 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             let state = caller.data_mut();
+            note_framing_write(
+                &mut state.http_ctx,
+                map_type,
+                key.as_bytes(),
+                FramingWrite::Add(&value),
+            );
             let headers = match get_headers_mut(state, map_type) {
                 Some(h) => h,
                 None => return PROXY_RESULT_BAD_ARGUMENT,
             };
 
-            headers.push((key.into_bytes(), value.into_bytes()));
+            headers.push((key.into_bytes(), value));
 
             // Mark as modified
             match map_type {
@@ -574,24 +631,29 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
 
-            let value = match read_string(&mut caller, value_ptr, value_size) {
-                Some(v) => v,
+            let mut value = match read_string(&mut caller, value_ptr, value_size) {
+                Some(v) => v.into_bytes(),
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
-            if !guest_field_ok(key.as_bytes(), value.as_bytes()) {
+            if !normalize_guest_field(key.as_bytes(), &mut value)
+                && !is_current_row(caller.data(), map_type, key.as_bytes(), &value)
+            {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
             // B-408: 疑似ヘッダは今と同じ値に置くことだけを受け付ける（何も変えない）
-            if let Some(status) = pseudo_write(
-                &caller.data().http_ctx,
-                map_type,
-                key.as_bytes(),
-                value.as_bytes(),
-            ) {
+            if let Some(status) =
+                pseudo_write(&caller.data().http_ctx, map_type, key.as_bytes(), &value)
+            {
                 return status;
             }
 
             let state = caller.data_mut();
+            note_framing_write(
+                &mut state.http_ctx,
+                map_type,
+                key.as_bytes(),
+                FramingWrite::Replace(&value),
+            );
             let headers = match get_headers_mut(state, map_type) {
                 Some(h) => h,
                 None => return PROXY_RESULT_BAD_ARGUMENT,
@@ -599,7 +661,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
             // Remove existing and add new
             headers.retain(|(k, _)| !k.eq_ignore_ascii_case(key.as_bytes()));
-            headers.push((key.into_bytes(), value.into_bytes()));
+            headers.push((key.into_bytes(), value));
 
             // Mark as modified
             match map_type {
@@ -652,6 +714,12 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             let state = caller.data_mut();
+            note_framing_write(
+                &mut state.http_ctx,
+                map_type,
+                key.as_bytes(),
+                FramingWrite::Remove,
+            );
             let headers = match get_headers_mut(state, map_type) {
                 Some(h) => h,
                 None => return PROXY_RESULT_BAD_ARGUMENT,
@@ -679,13 +747,44 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// [`super::normalize_guest_field`] の後の値（受け付けなければ `None`）
+    fn field(name: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+        let mut v = value.to_vec();
+        super::normalize_guest_field(name, &mut v).then_some(v)
+    }
+
     /// B-318: ゲストの書くヘッダは CR・LF・NUL を含めない（擬似ヘッダの名前は許す）
     #[test]
-    fn guest_field_ok_rejects_crlf() {
-        assert!(super::guest_field_ok(b"x-a", b"v"));
-        assert!(super::guest_field_ok(b":path", b"/a"));
-        assert!(!super::guest_field_ok(b"x-a", b"v\r\nx: y"));
-        assert!(!super::guest_field_ok(b"x-a", b"v\0"));
-        assert!(!super::guest_field_ok(b"x\na", b"v"));
+    fn guest_field_rejects_crlf() {
+        assert!(field(b"x-a", b"v").is_some());
+        assert!(field(b":path", b"/a").is_some());
+        assert!(field(b"x-a", b"v\r\nx: y").is_none());
+        assert!(field(b"x-a", b"v\0").is_none());
+        assert!(field(b"x\na", b"v").is_none());
+    }
+
+    /// B-746: 値の前後の SP・HTAB は除き（中のものは残す）、HTAB 以外の制御文字のある値と token でない名前は断る
+    /// （ローカル応答のヘッダと同じ規則。前後の改行は空白として除かない）
+    #[test]
+    fn guest_field_values_are_trimmed_and_control_characters_rejected() {
+        for (raw, kept) in [
+            (&b" \t v \t"[..], &b"v"[..]),
+            (b"a\tb c", b"a\tb c"),
+            (b"  ab", b"ab"),
+            (b"ab\t", b"ab"),
+            (b" \t ", b""),
+            (b"", b""),
+            (b" \xc3\x84", b"\xc3\x84"),
+        ] {
+            assert_eq!(field(b"x-a", raw).as_deref(), Some(kept), "{raw:?}");
+        }
+        for b in (0u8..0x20).filter(|&b| b != b'\t').chain([0x7f]) {
+            assert!(field(b"x-a", &[b'a', b, b'b']).is_none(), "{b:#x}");
+            assert!(field(b"x-a", &[b, b'a']).is_none(), "{b:#x}");
+            assert!(field(b"x-a", &[b'a', b' ', b]).is_none(), "{b:#x}");
+        }
+        for name in [&b""[..], b"x a", b"x-a ", b"x:y", b"x\xc3"] {
+            assert!(field(name, b"v").is_none(), "{name:?}");
+        }
     }
 }

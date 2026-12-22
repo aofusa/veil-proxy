@@ -482,8 +482,8 @@ fn enter_step(caller: &mut Caller<'_, HostState>, step: Step) -> Enter {
             if exports.chain_io.body.is_none() {
                 return Enter::Stop;
             }
-            // 上流へ送るのはヘッダの段の後のヘッダ
-            let headers = std::mem::take(&mut ctx.request_headers);
+            // 上流へ送るのはヘッダの段の後のヘッダ（B-746: 枠付け・接続の行はフィルタが触れる前のものに戻す）
+            let headers = ctx.take_request_headers();
             if present(&exports.on_request_body).is_none() {
                 // ヘッダの段で本文のバッファに書いていても、本文は変えていない
                 ctx.request_body_modified = false;

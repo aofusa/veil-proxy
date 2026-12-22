@@ -303,19 +303,20 @@ impl Forward {
     }
 
     /// 応答ヘッダの段の Wasm のフィルタ（無ければ何もしない）。プラグインのローカル応答（`failure_policy` の
-    /// 拒否を含む）は `Err`。呼び出し元は上流の応答の代わりにそれを返す（B-300）。
+    /// 拒否を含む）は `Err`。呼び出し元は上流の応答の代わりにそれを返す（B-300）。`Ok` の値は、フィルタが
+    /// `connection: close` を書いて応答の後に閉じるよう求めたか（B-746。HTTP/1.1 の書き手だけが見る）。
     pub async fn response_filters(
         &self,
         status: u16,
         headers: &mut Vec<(Bytes, Bytes)>,
-    ) -> Result<(), LocalReply> {
+    ) -> Result<bool, LocalReply> {
         #[cfg(feature = "wasm")]
         if !self.wasm.is_empty() {
             return super::wasm::on_response(&self.wasm, status, headers).await;
         }
         #[cfg(not(feature = "wasm"))]
         let _ = (status, headers);
-        Ok(())
+        Ok(false)
     }
 
     /// 転送の段でメッシュが作ったローカル応答（使える上流が無い・繋がらない・時間切れ等）を、要求の段を通った Wasm の

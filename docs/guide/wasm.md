@@ -211,6 +211,52 @@ difference on the wire. Of the other headers, those whose name is not a field na
 pseudo-header such as `:status`) or whose value has a control character other than a tab (a CR, LF or NUL included) are
 dropped, spaces and tabs at either end of a value are removed, and names are sent in lower case.
 
+### Message Framing and Connection Headers
+
+veil decides the message framing and the connection handling of the requests and responses it forwards. In the header
+maps of `on_http_request_headers` and `on_http_response_headers`, a filter can add, replace and remove these headers:
+
+`content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `upgrade`, `trailer`, `te`
+
+The write returns `Ok`, and the filter reads its own value back for the rest of that callback. When the module's phase
+ends, veil puts back the rows the message arrived with, so:
+
+- The upstream or the client never receives the filter's value. The length sent always matches the body sent. A filter
+  that removes `content-length` before it replaces a body keeps working: veil sends the length of the new body.
+- The next module on the route sees the original rows. In Envoy it sees the previous filter's value.
+
+Three writes still have an effect:
+
+- **`connection: close` in the response headers** closes the client connection after the response. On HTTP/1.1 veil sends
+  its own `Connection: close`; HTTP/2 and HTTP/3 ignore the request. A `connection: close` that came from the upstream is
+  not such a request.
+- **Removing `upgrade` from the request headers** cancels a WebSocket upgrade: veil forwards an ordinary request. Removing
+  only `connection` does not cancel it. Adding or changing `upgrade` has no effect. A WebSocket request over HTTP/2 or
+  HTTP/3 has no `upgrade` header; answer it with `send_local_response` to refuse it.
+- **`te: trailers` in the request headers** reaches HTTP/2 upstreams, so a filter can turn a request into a gRPC request
+  (`content-type: application/grpc` and `te: trailers`). The value must be exactly `trailers`; with any other value, such
+  as `gzip` or `trailers, deflate`, veil puts the original row back. A `te` that the filter removes stays removed.
+
+These filters stop working, because their change no longer reaches the other side:
+
+- A filter that adds `keep-alive`, `upgrade` or `trailer` to a response to tell the client something (for example
+  `upgrade: h2c`, or the names of the trailers).
+- A filter that sets its own `content-length` on the response to a `HEAD` request or on a `304`.
+- A filter that removes only `content-length` from an HTTP/2 or HTTP/3 response without replacing the body.
+- In the service mesh, a filter that removes only `connection` to stop an upgrade. Remove `upgrade` instead.
+
+Header values follow the same rules in every header map and on every protocol. Spaces and tabs at either end are removed.
+A value with a control character other than a tab (a CR, LF or NUL included) and a name that is not a field name return
+`BadArgument`, and the map does not change. The Rust SDK panics when a header write does not return `Ok`, so check a
+value that comes from outside before you set it. A filter that reads the whole map, changes one header and writes the map
+back can keep a value veil received with such a character (other than CR, LF and NUL).
+
+In the service mesh data plane, the same rules apply.
+
+Changes from veil 0.11: a filter's `content-length` or `transfer-encoding` could reach the upstream on some routes and
+disagree with the body, its connection headers could reach HTTP/2 and HTTP/3 clients, removing `upgrade` had no effect
+on HTTP/1.1 WebSocket routes, and values with control characters other than CR, LF and NUL were accepted.
+
 ### What `on_log` Sees
 
 `on_log` runs once for every request whose request phases have run. On every route, whatever the number of modules and

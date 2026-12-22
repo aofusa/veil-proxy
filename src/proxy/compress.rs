@@ -574,6 +574,10 @@ async fn wasm_on_full_head<const BODY_PHASE: bool>(
         super::sendfile::h1_wasm_response_head::<true, BODY_PHASE>(lines, status, wasm_modules)
             .await?;
     out.extend_from_slice(b"\r\n");
+    // B-746: フィルタが `connection: close` を書いた応答（呼び出し元の要求のループが応答の後に閉じる）
+    if wasm_modules.close_requested() {
+        set_h1_close(&mut out);
+    }
     Ok(out)
 }
 

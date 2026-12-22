@@ -275,6 +275,65 @@ pub(crate) enum UpstreamRequestHeaders {
     Saved(Vec<(Vec<u8>, Vec<u8>)>),
 }
 
+/// 枠付けと接続のヘッダか（B-746。大文字小文字を区別しない）: `content-length`・`transfer-encoding`・`connection`・
+/// `keep-alive`・`proxy-connection`・`upgrade`・`trailer`・`te`。転送する要求・応答ではホストが決め、フィルタの値は届けない。
+/// ホスト関数の書き込みのたびに見るので、先に長さで分ける（ふつうの名前は長さの分岐 1 つで抜ける）
+#[inline]
+pub(crate) fn is_framing_name(name: &[u8]) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
+        7 => name.eq_ignore_ascii_case(b"upgrade") || name.eq_ignore_ascii_case(b"trailer"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"content-length"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// フィルタが枠付け・接続のヘッダ（[`is_framing_name`]）に触れる前の行の控え（B-746）。
+///
+/// ヘッダの表へ書くホスト関数が、対象の名前に最初に触れたときだけ作る（触れない要求は確保も走査もしない）。段の中では
+/// フィルタが書いた値が表にあり（SDK のフィルタはそのまま動く）、エンジンが表を取り戻すところ
+/// （[`HttpContext::take_request_headers`]・[`HttpContext::take_response_headers`]）で元の行に戻す。書き手はどのプロトコルでも
+/// 元の行と本文の区切りから枠付けを決めるので、フィルタの値で食い違うことがない
+#[derive(Default)]
+pub(crate) struct SavedFraming {
+    /// 要求ヘッダの表の元の行（触れていなければ `None`）
+    request: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// 応答ヘッダの表の元の行（触れていなければ `None`）
+    response: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// フィルタが応答ヘッダの表に `connection: close` を書いた（応答の後に閉じる求め）
+    close: bool,
+}
+
+/// ヘッダの表のうち枠付け・接続の行の写し
+fn framing_rows(table: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    table
+        .iter()
+        .filter(|(k, _)| is_framing_name(k))
+        .cloned()
+        .collect()
+}
+
+/// 2 つの表の枠付け・接続の行（名前と値の並び）が同じか（写さない）
+fn same_framing_rows(a: &[(Vec<u8>, Vec<u8>)], b: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    a.iter()
+        .filter(|(k, _)| is_framing_name(k))
+        .eq(b.iter().filter(|(k, _)| is_framing_name(k)))
+}
+
+/// 枠付け・接続のヘッダへの 1 つの書き込み（[`HttpContext::note_response_framing`]）
+#[derive(Clone, Copy)]
+pub(crate) enum FramingWrite<'a> {
+    /// 行を足す
+    Add(&'a [u8]),
+    /// その名前の行を全部この値の 1 行にする
+    Replace(&'a [u8]),
+    /// その名前の行を全部消す
+    Remove,
+}
+
 /// [`HttpContext::reset_values`] で残すもの（モジュールのものはいつも残す）
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Keep {
@@ -300,6 +359,10 @@ pub struct HttpContext {
     pub request_headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// 本文の段で `request_headers` が上流へ送る表か（F-330。[`UpstreamRequestHeaders`]）
     pub(crate) upstream_request_headers: UpstreamRequestHeaders,
+    /// The rows a filter's framing or connection header writes replaced (`None`: the filter has not touched them)
+    // B-746: 表を取り戻すとき・表を置き直すとき・context を空へ戻すときに必ず捨てる（残すと、使い回す context で次の要求に
+    // 前の要求の行が見える）
+    framing: Option<Box<SavedFraming>>,
     /// Request body（F-61: CoW バッファ。共有 Bytes で受け取り書き換え時のみ所有化）
     pub request_body: BodyBuffer,
     /// Request trailers (binary)
@@ -534,6 +597,7 @@ impl HttpContext {
             root_context_id: 0,
             request_headers: Vec::new(),
             upstream_request_headers: UpstreamRequestHeaders::Elsewhere,
+            framing: None,
             request_body: BodyBuffer::empty(),
             request_trailers: Vec::new(),
             request_path: empty_str(),
@@ -613,6 +677,7 @@ impl HttpContext {
             root_context_id,
             request_headers,
             upstream_request_headers,
+            framing,
             request_body,
             request_trailers,
             request_path,
@@ -690,6 +755,7 @@ impl HttpContext {
         }
         request_headers.clear();
         *upstream_request_headers = UpstreamRequestHeaders::Elsewhere;
+        *framing = None;
         *request_body = BodyBuffer::empty();
         request_trailers.clear();
         *request_body_complete = false;
@@ -743,6 +809,8 @@ impl HttpContext {
     ) {
         self.set_request_line(method, path);
         self.request_headers = headers;
+        // B-746: 表を置く前（`proxy_on_context_create`・`proxy_on_delete`）の書き込みの控えは、この表のものではない
+        self.framing = None;
         self.client_ip = client_ip;
     }
 
@@ -806,6 +874,8 @@ impl HttpContext {
     pub fn set_response(&mut self, status: u16, headers: Vec<(Vec<u8>, Vec<u8>)>) {
         self.response_status = status;
         self.response_headers = headers;
+        // B-746: `set_request` と同じ
+        self.framing = None;
     }
 
     /// Set response body（F-61: 共有 `Bytes` をゼロコピーで受け取る）
@@ -910,6 +980,96 @@ impl HttpContext {
         }
     }
 
+    /// ゲストが要求ヘッダの表の枠付け・接続のヘッダに触れる前に呼ぶ（B-746。最初の 1 回だけ元の行を控える）
+    #[cold]
+    pub(crate) fn note_request_framing(&mut self) {
+        let saved = self.framing.get_or_insert_with(Default::default);
+        if saved.request.is_none() {
+            saved.request = Some(framing_rows(&self.request_headers));
+        }
+    }
+
+    /// ゲストが要求ヘッダの表を `new` で置き換える前に呼ぶ（B-746）。表の全部を読んで 1 つだけ変えて戻す書き方（SDK の
+    /// `set_http_request_headers`）はふつう枠付けの行を変えないので、同じなら控えない（走査だけで、確保しない）
+    #[inline]
+    pub(crate) fn note_request_framing_table(&mut self, new: &[(Vec<u8>, Vec<u8>)]) {
+        if !same_framing_rows(&self.request_headers, new) {
+            self.note_request_framing();
+        }
+    }
+
+    /// ゲストが応答ヘッダの表の枠付け・接続のヘッダ `name` に書く前に呼ぶ（B-746。最初の 1 回だけ元の行を控える）。
+    /// `connection` の値に `close` の token があれば、応答の後に閉じる求めとして覚える
+    #[cold]
+    pub(crate) fn note_response_framing(&mut self, name: &[u8], write: FramingWrite<'_>) {
+        let saved = self.framing.get_or_insert_with(Default::default);
+        if saved.response.is_none() {
+            saved.response = Some(framing_rows(&self.response_headers));
+        }
+        if name.eq_ignore_ascii_case(b"connection") {
+            let asks = |v: &[u8]| crate::http_utils::has_token(v, b"close");
+            match write {
+                FramingWrite::Add(v) => saved.close |= asks(v),
+                FramingWrite::Replace(v) => saved.close = asks(v),
+                FramingWrite::Remove => saved.close = false,
+            }
+        }
+    }
+
+    /// ゲストが応答ヘッダの表を `new` で置き換える前に呼ぶ（B-746）。枠付けの行が今の表と同じなら控えない
+    /// （[`HttpContext::note_request_framing_table`] と同じ）
+    #[inline]
+    pub(crate) fn note_response_framing_table(&mut self, new: &[(Vec<u8>, Vec<u8>)]) {
+        if !same_framing_rows(&self.response_headers, new) {
+            self.note_replaced_response_framing(new);
+        }
+    }
+
+    /// 枠付けの行を変える応答ヘッダの表の置き換え。読んだ組を戻す往復では上流の `connection: close` も並ぶので、元の行に
+    /// 無かった `close` だけを閉じる求めにする
+    #[cold]
+    fn note_replaced_response_framing(&mut self, new: &[(Vec<u8>, Vec<u8>)]) {
+        let saved = self.framing.get_or_insert_with(Default::default);
+        let rows = saved
+            .response
+            .get_or_insert_with(|| framing_rows(&self.response_headers));
+        let closes = |t: &[(Vec<u8>, Vec<u8>)]| {
+            crate::http_utils::header_has_token(t, b"connection", b"close")
+        };
+        saved.close = closes(new) && (saved.close || !closes(rows));
+    }
+
+    /// 枠付けの行の控えがあるか（試験）
+    #[cfg(test)]
+    pub(crate) fn has_saved_framing(&self) -> bool {
+        self.framing.is_some()
+    }
+
+    /// 要求ヘッダの表を取り出す（要求ヘッダの段の出口。ムーブ）。フィルタが枠付け・接続のヘッダに触れていれば元の行に
+    /// 戻す（B-746）
+    #[inline]
+    pub(crate) fn take_request_headers(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut table = std::mem::take(&mut self.request_headers);
+        if let Some(saved) = self.framing.take() {
+            restore_request_framing(*saved, &mut table);
+        }
+        table
+    }
+
+    /// 応答ヘッダの表を取り出す（応答ヘッダの段の出口。ムーブ）。フィルタが枠付け・接続のヘッダに触れていれば元の行に
+    /// 戻し、閉じる求めを要求の並びに置く（B-746）
+    #[inline]
+    pub(crate) fn take_response_headers(
+        &mut self,
+        sessions: Option<&super::RequestSessions>,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut table = std::mem::take(&mut self.response_headers);
+        if let Some(saved) = self.framing.take() {
+            restore_response_framing(*saved, &mut table, sessions);
+        }
+        table
+    }
+
     /// 本文の段を呼んだ要求の、上流へ送る要求ヘッダ（F-330。本文の段で書き換えられていれば書き換える前の表、そうでなければ
     /// context の表を取り出す）。本文の段を呼んでいなければ `None`
     pub(crate) fn take_upstream_request_headers(&mut self) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1002,6 +1162,54 @@ impl HttpContext {
     #[cfg(feature = "grpc")]
     pub fn take_pending_grpc_calls(&mut self) -> HashMap<u32, (String, Bytes, u32)> {
         std::mem::take(&mut self.pending_grpc_calls)
+    }
+}
+
+/// 要求ヘッダの表の枠付け・接続の行を、フィルタが触れる前のものに戻す（B-746）。足した・替えた値は届けない。枠付けを変えない
+/// 次のものだけは、フィルタの書いたとおりにする:
+///
+/// - `upgrade` を消した: 消したままにする（アップグレードを止めるフィルタの指示。その要求は普通の要求として上流へ渡す）
+/// - `te` が `trailers` ちょうど: 1 行だけ届ける（gRPC の要求に直すフィルタ。gRPC の上流は `te: trailers` を求める）。消した
+///   ときは消したままにする。ほかの値（`gzip`・`trailers, deflate`）は元の行に戻す
+#[cold]
+fn restore_request_framing(saved: SavedFraming, table: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    let Some(rows) = saved.request else {
+        return;
+    };
+    let is_upgrade = |k: &[u8]| k.eq_ignore_ascii_case(b"upgrade");
+    let is_te = |k: &[u8]| k.eq_ignore_ascii_case(b"te");
+    let keeps_upgrade = table.iter().any(|(k, _)| is_upgrade(k));
+    let has_te = table.iter().any(|(k, _)| is_te(k));
+    // `te` が無くても真（`all`）。元の `te` の行を使うのは、フィルタの後の表に `trailers` でない `te` があるときだけ
+    let filter_te = table
+        .iter()
+        .filter(|(k, _)| is_te(k))
+        .all(|(_, v)| v.trim_ascii().eq_ignore_ascii_case(b"trailers"));
+    table.retain(|(k, _)| !is_framing_name(k));
+    table.extend(
+        rows.into_iter()
+            .filter(|(k, _)| (keeps_upgrade || !is_upgrade(k)) && !(filter_te && is_te(k))),
+    );
+    if has_te && filter_te {
+        table.push((b"te".to_vec(), b"trailers".to_vec()));
+    }
+}
+
+/// 応答ヘッダの表の枠付け・接続の行を、フィルタが触れる前のものに戻す（B-746）。フィルタが `connection: close` を書いて
+/// いれば、ヘッダは届けずに閉じる求めとして要求の並びに置く（HTTP/1.1 の書き手が自分の `Connection: close` を書いて閉じる）
+#[cold]
+fn restore_response_framing(
+    saved: SavedFraming,
+    table: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    sessions: Option<&super::RequestSessions>,
+) {
+    let Some(rows) = saved.response else {
+        return;
+    };
+    table.retain(|(k, _)| !is_framing_name(k));
+    table.extend(rows);
+    if let (true, Some(s)) = (saved.close, sessions) {
+        s.set_close_requested(true);
     }
 }
 

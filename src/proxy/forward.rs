@@ -1002,10 +1002,16 @@ pub(super) async fn render_h2_upstream_head<const BODY_PHASE: bool>(
     }
     // F-94: HTTP/3 広告（Alt-Svc）
     crate::pool::append_own_alt_svc_line(&mut head, security);
+    // B-746: フィルタが `connection: close` を書いたら、応答の後に閉じる（閉じるのは呼び出し元の要求のループ）
     #[cfg(feature = "wasm")]
-    let mut head =
-        super::sendfile::h1_wasm_response_head::<true, BODY_PHASE>(head, status, wasm_modules)
-            .await?;
+    let (mut head, client_wants_close) = if wasm_modules.is_empty() {
+        (head, client_wants_close)
+    } else {
+        let head =
+            super::sendfile::h1_wasm_response_head::<true, BODY_PHASE>(head, status, wasm_modules)
+                .await?;
+        (head, client_wants_close || wasm_modules.close_requested())
+    };
     head.extend_from_slice(framing);
     head.extend_from_slice(if client_wants_close {
         b"Connection: close\r\n\r\n"

@@ -1074,6 +1074,9 @@ pub(super) async fn handle_requests(
                 // B-307: WebSocket のトンネルは Proxy のルートだけ。他のルート（ハンドラ・File・Respond・Redirect）は
                 // 通常の経路へ進める（ハンドラは 101 を返して接続を引き取る。F-261。認可・fault の応答はそのまま返る）
                 let is_websocket = is_websocket && matches!(backend, Backend::Proxy(..));
+                // B-746: 要求ヘッダの段のフィルタが `upgrade` を消したら、普通の要求として続ける
+                #[cfg(feature = "wasm")]
+                let mut is_websocket = is_websocket;
 
                 // セキュリティ設定を取得
                 let security = backend.security();
@@ -1320,7 +1323,7 @@ pub(super) async fn handle_requests(
                                 None
                             };
                             let body_read = full_body.is_some();
-                            let wasm_result = match full_body {
+                            let mut wasm_result = match full_body {
                                 Some(body) => {
                                     wasm_engine
                                         .on_request_with_body_async(
@@ -1349,6 +1352,19 @@ pub(super) async fn handle_requests(
                                 }
                             };
 
+                            // B-746: フィルタが `upgrade` を消したら、トンネルにせず普通の要求として続ける（壊れた chunked は
+                            // 400 のローカル応答に替わり、下の枝が書いて閉じる）。Wasm のルートの WebSocket の要求だけ
+                            if is_websocket
+                                && cancel_upgrade(
+                                    &mut wasm_result,
+                                    &mut initial_body,
+                                    content_length,
+                                    is_chunked,
+                                    &mut pipelined,
+                                )
+                            {
+                                is_websocket = false;
+                            }
                             match wasm_result {
                                 crate::wasm::FilterResult::Continue {
                                     headers: modified_headers,
@@ -1851,11 +1867,16 @@ pub(super) async fn handle_requests(
                             "",
                         );
 
-                        // WASMライフサイクルコールバック: リクエスト完了
+                        // WASMライフサイクルコールバック: リクエスト完了。
+                        // B-746: 応答ヘッダの段のフィルタが `connection: close` を書いた応答は、応答の後に閉じる
+                        // （モジュールの無いルートは今までと同じ分岐 1 つ）
                         #[cfg(feature = "wasm")]
-                        {
+                        let should_close = if modules_to_apply.is_empty() {
+                            should_close
+                        } else {
                             crate::wasm::on_request_complete_async(&modules_to_apply, status).await;
-                        }
+                            should_close || modules_to_apply.close_requested()
+                        };
 
                         tls_stream = stream_back;
 
@@ -1933,6 +1954,104 @@ pub(super) async fn handle_requests(
                 // B-592: 解析できなかった要求は本文の有無が分からない。読み捨ててから閉じる（RST で 400 が消えない）
                 return CloseDrain::later(tls_stream, connection_metric);
             }
+        }
+    }
+}
+
+/// トンネルにするつもりで本文の後ろを切り分けていない要求（`body` は届いている分の全部）を、普通の要求として続けるために
+/// 切り分ける（B-746）。`body` に本文だけを残し、後ろ（次の要求）を返す。chunked の形が壊れていれば `None`（400 にする）。
+/// 本文がまだ届き切っていなければ後ろは無い
+#[cfg(feature = "wasm")]
+fn split_after_body(
+    body: &mut Vec<u8>,
+    content_length: usize,
+    is_chunked: bool,
+) -> Option<BytesMut> {
+    let end = if is_chunked {
+        match ChunkedDecoder::new_request(0).feed_counted(body) {
+            (ChunkedFeedResult::Complete, k) => k,
+            (ChunkedFeedResult::Invalid, _) => return None,
+            _ => body.len(),
+        }
+    } else {
+        content_length.min(body.len())
+    };
+    let rest = BytesMut::from(&body[end..]);
+    body.truncate(end);
+    Some(rest)
+}
+
+/// トンネルにするつもりだった要求（WebSocket）の要求ヘッダの段の結果を見て、フィルタが `upgrade` を消していれば真を返す
+/// （B-746）。本文の後ろに届いていた次の要求は `pipelined` へ切り分ける（上流へそのまま渡すと、経路と検査を通していない
+/// 次の要求になる）。
+///
+/// chunked の形が壊れていれば、結果を閉じる求めの付いた 400 のローカル応答に替えて偽を返す（呼び出し元はローカル応答の枝で
+/// 書いて閉じる。呼び出し元の `handle_requests` に 400 を書く `.await` を足さないため。足すと、Wasm の無いルートの経路の
+/// コード生成とフューチャの大きさまで変わる）
+#[cfg(feature = "wasm")]
+#[cold]
+#[inline(never)]
+fn cancel_upgrade(
+    result: &mut crate::wasm::FilterResult,
+    body: &mut Vec<u8>,
+    content_length: usize,
+    is_chunked: bool,
+    pipelined: &mut BytesMut,
+) -> bool {
+    let crate::wasm::FilterResult::Continue { headers, .. } = result else {
+        return false;
+    };
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(b"upgrade"))
+    {
+        return false;
+    }
+    match split_after_body(body, content_length, is_chunked) {
+        Some(rest) => {
+            *pipelined = rest;
+            true
+        }
+        None => {
+            *result = crate::wasm::FilterResult::LocalResponse(crate::wasm::LocalResponse {
+                status_code: 400,
+                headers: Vec::new(),
+                body: Vec::new(),
+                close: true,
+            });
+            false
+        }
+    }
+}
+
+#[cfg(all(test, feature = "wasm"))]
+mod split_after_body_tests {
+    use super::split_after_body;
+
+    /// B-746: 本文だけを残して後ろを返す。本文が届き切っていなければ後ろは無く、壊れた chunked は `None`
+    #[test]
+    fn splits_the_next_request_off() {
+        for (body, len, chunked, want) in [
+            (&b"GET /"[..], 0, false, Some((&b""[..], &b"GET /"[..]))),
+            (b"abcGET /", 3, false, Some((b"abc", b"GET /"))),
+            (b"ab", 3, false, Some((b"ab", b""))),
+            (
+                b"1\r\na\r\n0\r\n\r\nGET /",
+                0,
+                true,
+                Some((b"1\r\na\r\n0\r\n\r\n", b"GET /")),
+            ),
+            (b"3\r\na", 0, true, Some((b"3\r\na", b""))),
+            (b"zz\r\n", 0, true, None),
+        ] {
+            let mut b = body.to_vec();
+            let rest = split_after_body(&mut b, len, chunked);
+            assert_eq!(
+                rest.as_ref().map(|r| (&b[..], &r[..])),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
         }
     }
 }
@@ -2605,25 +2724,26 @@ pub(super) async fn handle_backend(
                 security,
             );
             // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
+            // B-746: フィルタが `connection: close` を書いたら、応答の後に閉じる
             #[cfg(feature = "wasm")]
-            let mut header = match sendfile::h1_wasm_response_head::<false, false>(
-                header,
-                status,
-                &wasm_modules,
-            )
-            .await
-            {
-                Ok(h) => h,
-                Err(resp) => {
-                    return sendfile::write_h1_wasm_local(
-                        &mut tls_stream,
-                        &resp,
-                        sreq.head,
-                        client_wants_close,
-                    )
+            let (mut header, client_wants_close) = if wasm_modules.is_empty() {
+                (header, client_wants_close)
+            } else {
+                match sendfile::h1_wasm_response_head::<false, false>(header, status, &wasm_modules)
                     .await
-                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                    .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
+                {
+                    Ok(h) => (h, client_wants_close || wasm_modules.close_requested()),
+                    Err(resp) => {
+                        return sendfile::write_h1_wasm_local(
+                            &mut tls_stream,
+                            &resp,
+                            sreq.head,
+                            client_wants_close,
+                        )
+                        .await
+                        // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                        .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
+                    }
                 }
             };
             #[cfg(not(feature = "wasm"))]
