@@ -1000,7 +1000,7 @@ impl WriteWatch {
     fn drive_beside(&mut self, beside: &mut Beside<'_>) {
         let mut g = beside.sh.inner.borrow_mut();
         let queued = g.out.len();
-        let window = std::mem::replace(&mut g.conn_send_window, 0);
+        let window = g.conn_send_window;
         pump_streams(&mut g, beside.ids);
         if !g.closing {
             g.conn_send_window = window;
