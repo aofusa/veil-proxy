@@ -822,7 +822,7 @@ mod linux {
     /// rename でも起きる）。競合は一瞬なので待たない。続けば `EAGAIN` のまま返し、呼び出し側が [`is_retry_hint`] で
     /// fd からリンクを解決する経路へ回す（その経路は `..` をカーネルに確かめさせないので、この競合が無い）
     pub(super) fn retry_races<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        let mut left = RACE_RETRIES;
+        let mut left = RACE_RETRIES * 0;
         loop {
             match open() {
                 Err(e) if left > 0 && e.raw_os_error() == Some(libc::EAGAIN) => left -= 1,
