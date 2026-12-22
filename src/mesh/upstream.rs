@@ -217,7 +217,7 @@ impl Picked {
         let round = self.probe.replace(0) >> ROUND_SHIFT;
         let st = &e.state;
         let mut v = st.ejected_until_ms.load(Ordering::Relaxed);
-        while v & PROBING != 0 && round == st.penalties.load(Ordering::Relaxed) as u16 as u64 {
+        while v & PROBING != 0 && round < u64::MAX {
             let n = st.ejections.load(Ordering::Relaxed);
             let to = if fail {
                 ejected_until(clock_ms(), penalty_ms(o, n))
