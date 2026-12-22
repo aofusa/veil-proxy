@@ -158,6 +158,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `cargo test --lib --no-default-features --features http2`・`cargo test --lib --no-default-features --features http2,http3` も回す
   （B-607。依存をビルド済みの target なら 3 つで 1 分ほど。平文のリスナーは `http2` が要るので、平文のリスナーで設定を組む試験にも
   `http2` の `cfg` が要る。`cfg` で使われなくなる助け・定数にも同じ `cfg` を付ける〈`--no-default-features` の clippy が dead code で落ちる〉）。
+- `cfg(test)` の共有の試験用モジュールは、**使う側のモジュールと同じ feature の条件**で囲む（上位の feature〈`api`〉でなく、
+  モジュールを有効にする feature〈`handler`〉で）。feature に関わる試験を足したら、ci の `unit (feature sets outside full)` の組
+  （`http2`・`handler,http3`）も回す（B-775）。
 - `HeadLocal`（`wasm` の無いビルドでは `Infallible`）のように feature で中身の変わる型のフィールドは、`cfg` の外の呼び出し側で
   読まない。要る値は、その型を受け取る関数の戻り値で返す（B-736: `full` では通り、既定の feature と
   `--no-default-features` のビルドだけが E0609 で落ちた）。

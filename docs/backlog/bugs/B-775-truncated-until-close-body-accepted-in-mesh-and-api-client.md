@@ -50,4 +50,5 @@ close_notify 無しで切る偽の上流で、クライアントに完了（最�
 - 変異: メッシュの判定を外す（`probe/b775-mut1`。51149293368）と HTTP/1.1・HTTP/2 の 2 件が赤、API のクライアントの判定を外す
   （`probe/b775-mut2`。51149301795）と API の 1 件が赤。
 - 確かめていないこと: kind の E2E・BSD・性能・kTLS を有効にした場合。
-
+- ci の `unit (feature sets outside full)`（`handler,http3`）で、試験の上流のモジュールの feature の条件の不一致が見つかり、直した
+  （`handler`・`mesh` で囲む）。
