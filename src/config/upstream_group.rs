@@ -179,7 +179,7 @@ fn health_change_text(host: &str, port: u16, healthy: bool) -> String {
     let state = if healthy { "healthy" } else { "unhealthy" };
     format!(
         "Upstream {}:{port} is now {state}",
-        crate::config::shown_url(host)
+        host
     )
 }
 

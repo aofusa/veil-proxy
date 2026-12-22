@@ -269,7 +269,7 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
 
 /// 接続の時間切れの文（ログと管理 API の最後の誤り。B-806: `addr` のホスト名は URL の利用者名を含み得る）
 fn connect_timeout_text(addr: &str) -> String {
-    format!("connect to {} timed out", crate::config::shown_url(addr))
+    format!("connect to {} timed out", addr)
 }
 
 /// 1 本のストリーム（接続 → 初回要求 → 応答ごとに適用して ACK/NACK）。

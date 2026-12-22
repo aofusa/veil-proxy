@@ -391,7 +391,6 @@ fn validate_single_file_routes_under_sandbox(config: &Config) -> io::Result<()> 
 /// リロードのログと `veil -t` に出る）
 pub(super) fn validate_config(config: &Config) -> io::Result<()> {
     validate_config_sections(config)
-        .map_err(|e| io::Error::new(e.kind(), load_text(&e.to_string())))
 }
 
 fn validate_config_sections(config: &Config) -> io::Result<()> {

@@ -1057,7 +1057,7 @@ pub(super) fn resolve_routes(
 
 /// `[upstreams]` の TLS の組み立ての誤り（B-516）。元の誤り（PEM のパスを含む）は 1 行にする（B-806）
 fn upstream_tls_error(name: &str, e: io::Error) -> io::Error {
-    let what = load_text(&e.to_string());
+    let what = e.to_string();
     io::Error::new(e.kind(), format!("[upstreams.{}]: {what}", shown(name)))
 }
 
@@ -1083,7 +1083,7 @@ fn warn_unused_cache_disk_path(stage: LoadStage, i: usize, route: &Route) {
 /// 組み立てられないルートの誤り（B-516）: `route[i] (host "…", path "…", method …): 元の誤り`。種類は元のまま。元の誤りは
 /// 1 行にする（B-806。File のパスなど、VDS のスナップショット由来の文字列を含む）
 fn route_error(i: usize, route: &Route, e: io::Error) -> io::Error {
-    let what = load_text(&e.to_string());
+    let what = e.to_string();
     io::Error::new(e.kind(), format!("{}: {what}", route_label(i, route)))
 }
 

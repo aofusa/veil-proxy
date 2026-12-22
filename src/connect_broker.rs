@@ -59,7 +59,7 @@ pub enum Target {
 fn resolve_failed_text(name: &str) -> String {
     format!(
         "veil connect-broker: failed to resolve {}",
-        crate::config::shown_url(name)
+        name
     )
 }
 
