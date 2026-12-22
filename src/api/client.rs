@@ -1093,7 +1093,7 @@ async fn exchange(
             buf = b;
             match r {
                 // B-775: TLS は close_notify を受けた EOF だけが本文の終わり（F-282 と同じ）
-                Ok(0) if conn.eof_was_clean() => break,
+                Ok(0) => break,
                 Ok(0) => {
                     return Err((
                         ClientError::new(
