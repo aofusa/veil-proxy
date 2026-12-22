@@ -87,11 +87,26 @@ HTTP/2 のサーバの `fill_read_buf` は、2 つの読み取りで共有する
 | メッシュの単体（`mesh::`）と足した試験、`full,mesh-istio,mesh-linkerd` | 緑、198 件（51048719915） |
 | 自己完結型 E2E（`b691_`・`b771_`・`h2` に当たるもの）、`full,epoll` | 緑、28 件（51048197215） |
 
+上の表は最初の直しのもの。見直しの直し（返事を溜めない・待ちへ直接戻る）の後にやり直したもの:
+
+| 内容 | 結果 |
+|---|---|
+| 足した 7 本 × 20 回、`full` / `full,epoll` | 緑（51053798144 / 51053806837） |
+| 変異: 送信待ちが残っていても次の返事を移す・上限なしで待ちへ戻る | 狙った 2 本だけ赤（51053792120。`8100 bytes of answers are waiting to be written after 300 key updates`・`the request was not written while the reads kept returning no plaintext`） |
+| 触った領域の単体（上と同じ範囲）、`full` / `full,epoll` | 緑、306 件ずつ（51054257240 / 51054263906） |
+| 自己完結型 E2E（上と同じ範囲）、`full,epoll` | 緑、28 件（51054270551） |
+| clippy `full,epoll` / feature なし / `full` + 1.96.0、`doc`〈`full,api`〉 | 緑（51054628849 / 51054634813 / 51054990925、51054996150） |
+| clippy `full` / `full,mesh-istio,mesh-linkerd` | 緑（51055543525 / 51055550194） |
+| 足した 7 本 × 20 回、`http2,mimalloc`（`simple_tls` の側） | 緑（51055620678） |
+
 試験: `b769_request_is_written_after_a_key_update`・`b769_request_is_written_after_session_tickets`・
 `b769_idle_timeout_applies_after_records_without_plaintext`（`http2::upstream_mux`）、
 `b769_response_is_written_after_a_client_key_update`（`proxy::h2`）、`b769_read_ready_does_not_wait_for_plaintext`（`pool`。
 両側のストリームを直に。返事・新しい鍵での両方向・途中までのレコード・close_notify）。KeyUpdate の試験は、同じ接続で
-KeyUpdate と要求を 2 回くり返す。
+KeyUpdate と要求を 2 回くり返す。見直しの後の 2 本は `unread_key_update_answers_do_not_pile_up`（`tls_writev`。読まない相手が
+KeyUpdate と 1 バイトの平文を 300 回送っても送信待ちが増えず、読み始めれば続きが復号できる）と
+`b769_endless_records_without_plaintext_do_not_starve_a_request`（`http2::upstream_mux`。読み取りが `WouldBlock` を返し続ける
+接続の代わりで、要求が、1 周を通す間隔のうちに書かれる）。後者に当たるサーバの側の試験は無い。
 
 ## 確かめていないこと
 
