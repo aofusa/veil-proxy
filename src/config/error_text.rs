@@ -77,7 +77,8 @@ pub(crate) fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
                 .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
         })
         .map_or(0, |i| i + 3);
-    match url[start..].rfind('@') {
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    match url[start..end].rfind('@') {
         Some(at) => format!("{}***{}", &url[..start], &url[start + at..]).into(),
         None => url.into(),
     }
