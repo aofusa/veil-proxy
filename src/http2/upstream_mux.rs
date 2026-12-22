@@ -927,6 +927,7 @@ impl WriteWatch {
             {
                 break;
             }
+            let _ = self.poll_readable();
             let n = match self.read_beside(io, beside) {
                 Ok(n) => n,
                 Err(end) => return Attended::End(end),
