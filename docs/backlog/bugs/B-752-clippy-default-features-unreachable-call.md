@@ -11,6 +11,9 @@
 - `ci.yml` の clippy のジョブが回す組は `full`・`full,epoll`・メッシュ・feature なし（`--no-default-features`）で、既定の
   feature の組は回していない。ビルド（`build` のジョブ）は既定の feature で通る（`-D warnings` の clippy でだけ失敗になる）。
 - 利用者への影響は無い（lint だけ）。既定の feature は利用者が `cargo install` で作る組なので、lint の対象にしておく。
+- `wasm,http3,system-allocator`（既定の feature 無し）と `http3` だけの組の clippy が、`src/http3_server/mod.rs` の
+  `needless_borrow`（木によって 3122 行・3139 行）で落ちる（B-771・B-758 の担当が別々に報告。1 行を直した probe では成功
+  = 実行 50992546448）。B-752（feature の部分集合の clippy）で一緒に直す。
 
 ## 案
 
