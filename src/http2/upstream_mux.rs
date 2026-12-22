@@ -3799,7 +3799,18 @@ mod tests {
                     break;
                 }
             }
-            b790_drain(&mut p);
+            // GOAWAY の後に本文は続かない（続くと、送信ウィンドウが尽きるまで終わらない）
+            let (mut buf, mut after) = ([0u8; 4096], 0usize);
+            while let Ok(n @ 1..) = p.s.read(&mut buf) {
+                after += n;
+                if after > 64 * 1024 {
+                    break;
+                }
+            }
+            assert!(
+                after <= 64 * 1024,
+                "the request body goes on after the GOAWAY"
+            );
             writer.join().unwrap();
         });
         run(async move {
@@ -3810,7 +3821,8 @@ mod tests {
                 .unwrap();
             let upload = async {
                 let tx = up.req_tx.as_ref().unwrap();
-                let chunk = Bytes::from(vec![7u8; 16 * 1024]);
+                // ソケットのバッファより大きいので、書き出しは毎回待ち、その間に次の断片がチャネルに入る
+                let chunk = Bytes::from(vec![7u8; 1024 * 1024]);
                 while tx.send(chunk.clone()).await.is_ok() {}
             };
             assert!(
