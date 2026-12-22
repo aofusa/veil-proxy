@@ -2606,22 +2606,26 @@ pub(super) async fn handle_backend(
             );
             // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
             #[cfg(feature = "wasm")]
-            let mut header =
-                match sendfile::h1_wasm_response_head::<false>(header, status, &wasm_modules).await
-                {
-                    Ok(h) => h,
-                    Err(resp) => {
-                        return sendfile::write_h1_wasm_local(
-                            &mut tls_stream,
-                            &resp,
-                            sreq.head,
-                            client_wants_close,
-                        )
-                        .await
-                        // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                        .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
-                    }
-                };
+            let mut header = match sendfile::h1_wasm_response_head::<false, false>(
+                header,
+                status,
+                &wasm_modules,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(resp) => {
+                    return sendfile::write_h1_wasm_local(
+                        &mut tls_stream,
+                        &resp,
+                        sreq.head,
+                        client_wants_close,
+                    )
+                    .await
+                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                    .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
+                }
+            };
             #[cfg(not(feature = "wasm"))]
             let mut header = header;
 

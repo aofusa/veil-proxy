@@ -1660,7 +1660,9 @@ impl FilterEngine {
                     config,
                     status,
                     current_headers,
-                    end_of_stream,
+                    // B-758: このモジュールの本文の段が後で呼ばれるときだけ偽（本文を読む権限の無いモジュールが、
+                    // 隣のモジュールのために偽を受けて Pause すると `unsupported_pause` になる）
+                    end_of_stream || !module.capabilities.allow_response_body_read,
                     sessions,
                 )
                 .await;

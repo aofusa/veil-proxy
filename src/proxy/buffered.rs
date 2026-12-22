@@ -186,9 +186,42 @@ where
                     return Relay::Answered(st, len, false, must_close);
                 }
             }
+            // F-285: Wasm の応答本文のフェーズ（メモリに溜まった本文だけ。ディスクへ溢れた本文はかけずに流す）。B-758: 本文の
+            // 段を呼ぶ応答はここで分け、応答ヘッダの段から先を別の関数で送る（下の経路のヘッダの段の `end_of_stream` は真）
+            #[cfg(feature = "wasm")]
+            let mut body_result = body_result;
+            #[cfg(feature = "wasm")]
+            if let (Some((compression, client_encoding)), BufferedBodyResult::Memory(raw)) =
+                (wasm_body, &mut body_result)
+            {
+                if !is_head && !matches!(status_code, 100..=199 | 204 | 304) {
+                    let raw = std::mem::take(raw);
+                    let body = if _chunked {
+                        crate::http_utils::decode_chunked_body(&raw)
+                    } else {
+                        raw
+                    };
+                    // Wasm の本文の段の無い要求のフューチャに載せない（B-240 と同じ）
+                    return Box::pin(send_wasm_filtered(
+                        client_stream,
+                        &headers_data,
+                        status_code,
+                        Bytes::from(body),
+                        buffering_config,
+                        compression,
+                        client_encoding,
+                        security,
+                        wasm_modules,
+                        close,
+                        backend_wants_keep_alive,
+                        until_close,
+                    ))
+                    .await;
+                }
+            }
             // ステータス行を HTTP/1.1 に直し、応答ヘッダの方針・Alt-Svc・Wasm・CORS をかける（他の HTTP/1.1 の
             // 経路と同じ。以前は上流の head をそのまま返していた。B-267・B-268・B-271）
-            let head = super::compress::finish_h1_upstream_head(
+            let head = super::compress::finish_h1_upstream_head::<false>(
                 &headers_data,
                 status_code,
                 close,
@@ -259,68 +292,6 @@ where
                     backend_wants_keep_alive && out.reusable(kind),
                     out.client_must_close(kind),
                 );
-            }
-            #[cfg(feature = "wasm")]
-            let mut body_result = body_result;
-            // F-285: Wasm の応答本文のフェーズ（メモリに溜まった本文だけ。ディスクへ溢れた本文はかけずに流す）
-            #[cfg(feature = "wasm")]
-            if let (Some((compression, client_encoding)), BufferedBodyResult::Memory(raw)) =
-                (wasm_body, &mut body_result)
-            {
-                if !is_head && !matches!(status_code, 100..=199 | 204 | 304) {
-                    let raw = std::mem::take(raw);
-                    let decoded = if _chunked {
-                        crate::http_utils::decode_chunked_body(&raw)
-                    } else {
-                        raw
-                    };
-                    match super::compress::wasm_filter_response_body(
-                        wasm_modules,
-                        Bytes::from(decoded),
-                    )
-                    .await
-                    {
-                        Ok(b) => {
-                            let (ct, ce) = h1_head_content_type_encoding(&headers_data);
-                            let enc = compression.should_compress(
-                                client_encoding,
-                                ct.as_deref(),
-                                Some(b.len()),
-                                ce.as_deref(),
-                            );
-                            let body = match enc {
-                                Some(enc) => {
-                                    super::compress::add_h1_content_encoding(
-                                        &mut headers_data,
-                                        enc,
-                                    );
-                                    crate::static_response::compress_body(&b, enc, compression)
-                                }
-                                None => b.to_vec(),
-                            };
-                            super::compress::set_h1_content_length(&mut headers_data, body.len());
-                            body_result = BufferedBodyResult::Memory(body);
-                        }
-                        Err(mut local) => {
-                            let (len, _) = super::h1::write_wasm_local_response_h1(
-                                client_stream,
-                                &mut local,
-                                is_head,
-                                close,
-                                false,
-                                Duration::from_secs(buffering_config.client_write_timeout_secs),
-                            )
-                            .await;
-                            return Relay::Answered(
-                                local.status_code,
-                                len,
-                                backend_wants_keep_alive,
-                                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                                local.close,
-                            );
-                        }
-                    }
-                }
             }
             // B-262: 接続の終わりで区切る本文は長さが分かったので Content-Length を付ける。veil はクライアントの
             // 接続を閉じるときに close_notify を送らないので、閉じるだけでは厳格な TLS クライアントは切り詰めと区別できない
@@ -500,9 +471,100 @@ where
     }
 }
 
-/// HTTP/1.1 の応答ヘッダの `Content-Type`・`Content-Encoding` の値（F-285 の圧縮の判定）
+/// メモリに溜めた応答を、Wasm の応答ヘッダの段・応答本文の段・圧縮の順に通して送る（F-285）。`head` は上流の見出し
+/// （空行まで）、`body` は区切りを解いた本文。上流の本文は読み切ってあるので、どの終わり方でも上流の接続は `reusable` に従う。
+///
+/// B-758: 応答ヘッダの段には `end_of_stream = false` を渡し、必ず応答本文の段を続ける（本文を待つ Pause が効く）
 #[cfg(feature = "wasm")]
-fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+#[allow(clippy::too_many_arguments)]
+async fn send_wasm_filtered(
+    client_stream: &mut ServerTls,
+    head: &[u8],
+    status_code: u16,
+    body: Bytes,
+    buffering_config: &buffering::BufferingConfig,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    security: &SecurityConfig,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+    close: bool,
+    reusable: bool,
+    // 上流が接続を閉じて本文を終えた（クライアントの接続も閉じる。B-262）
+    until_close: bool,
+) -> Relay {
+    let write_timeout = Duration::from_secs(buffering_config.client_write_timeout_secs);
+    let filtered = match super::compress::finish_h1_upstream_head::<true>(
+        head,
+        status_code,
+        close,
+        security,
+        wasm_modules,
+    )
+    .await
+    {
+        Ok(head) => {
+            super::compress::wasm_filter_h1_body(
+                head,
+                body,
+                compression,
+                client_encoding,
+                wasm_modules,
+            )
+            .await
+        }
+        Err(local) => Err(local),
+    };
+    let (mut head, body) = match filtered {
+        Ok(r) => r,
+        // どちらの段のローカル応答も、上流の応答の代わりに送る（B-300・F-285）
+        Err(mut local) => {
+            let (len, written) = super::h1::write_wasm_local_response_h1(
+                client_stream,
+                &mut local,
+                false,
+                close,
+                false,
+                write_timeout,
+            )
+            .await;
+            return if written {
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                Relay::Answered(local.status_code, len, reusable, local.close)
+            } else {
+                // 書けなかった（書きかけかもしれないので閉じる）
+                Relay::Answered(status_code, 0, reusable, true)
+            };
+        }
+    };
+    let head_len = head.len() as u64;
+    let body_len = body.len() as u64;
+    let body = if buffering_config.buffer_headers {
+        head.extend_from_slice(&body);
+        Bytes::new()
+    } else {
+        body
+    };
+    if !matches!(
+        timeout(write_timeout, client_stream.write_all(head)).await,
+        Ok((Ok(_), _))
+    ) {
+        return Relay::Answered(status_code, 0, reusable, true);
+    }
+    if !body.is_empty()
+        && !matches!(
+            timeout(write_timeout, client_stream.write_all(body)).await,
+            Ok((Ok(_), _))
+        )
+    {
+        return Relay::Answered(status_code, head_len, reusable, true);
+    }
+    Relay::Answered(status_code, head_len + body_len, reusable, until_close)
+}
+
+/// HTTP/1.1 の応答ヘッダの `Content-Type`・`Content-Encoding` の値（F-285 の圧縮の判定）。`Content-Encoding` は全部の行を見る
+/// （[`crate::config::effective_content_encoding`]）
+#[cfg(feature = "wasm")]
+pub(super) fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let mut storage = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut storage);
     if resp.parse(head).is_err() {
@@ -514,7 +576,13 @@ fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8
             .find(|h| h.name.eq_ignore_ascii_case(n))
             .map(|h| h.value.to_vec())
     };
-    (find("content-type"), find("content-encoding"))
+    let encoding = crate::config::effective_content_encoding(
+        resp.headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+            .map(|h| h.value),
+    );
+    (find("content-type"), encoding.map(<[u8]>::to_vec))
 }
 
 /// 応答ヘッダ（`\r\n\r\n` で終わる）の終わりに `Content-Length` を足す。`Transfer-Encoding` があるときは足さない

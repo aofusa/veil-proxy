@@ -66,9 +66,10 @@ where
     Ok(())
 }
 
-/// HTTP/2 応答ヘッダーへ WASM レスポンスフィルタを適用（B-30）
+/// HTTP/2 応答ヘッダーへ WASM レスポンスフィルタを適用（B-30）。`BODY_PHASE` は、この後に応答本文の段を必ず呼ぶか
+/// （B-758。`h1_wasm_response_head` と同じ）
 #[cfg(all(feature = "http2", feature = "wasm"))]
-pub(super) async fn apply_h2_wasm_response_headers<const UPSTREAM: bool>(
+pub(super) async fn apply_h2_wasm_response_headers<const UPSTREAM: bool, const BODY_PHASE: bool>(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     status: u16,
     header_store: Vec<(Bytes, Bytes)>,
@@ -92,7 +93,7 @@ pub(super) async fn apply_h2_wasm_response_headers<const UPSTREAM: bool>(
         .collect();
 
     let wasm_result = wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, vec_headers, true)
+        .on_response_headers_with_modules_async(wasm_modules, status, vec_headers, !BODY_PHASE)
         .await;
 
     match wasm_result {
