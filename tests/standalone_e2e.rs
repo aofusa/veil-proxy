@@ -51,6 +51,10 @@ mod http3_group_tests;
 #[path = "standalone/l4_shutdown_tests.rs"]
 mod l4_shutdown_tests;
 
+// B-774: L4 の TLS 終端の中継で、片側だけが続けて送る
+#[path = "standalone/l4_tls_relay_tests.rs"]
+mod l4_tls_relay_tests;
+
 // B-510・B-511・B-521: 管理 API の応答の長さ・証明書の再読み込み（SIGHUP・管理 API）・アクセスログの status
 #[path = "standalone/admin_reload_tests.rs"]
 mod admin_reload_tests;
