@@ -899,7 +899,6 @@ impl WriteWatch {
         }
         if self.alarm.look() & LOOK_STALLED != 0 {
             self.alarm.lower(LOOK_STALLED);
-            self.unanswered = 0;
         }
         Ok(buf)
     }
