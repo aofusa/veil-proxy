@@ -96,6 +96,14 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - `istioctl proxy-status` / `proxy-config` (listeners, routes, clusters, endpoints, secrets) through Envoy's
   admin API on 15000 (`/config_dump`, `/clusters?format=json`, `/stats`, `/ready`, `/drain_listeners`,
   `/quitquitquit`).
+- Readiness (`/ready`, `server.state` in `/stats`, which pilot-agent's readiness check reads): as with Envoy, the
+  proxy is not ready until the first listeners and clusters have arrived and every SDS secret they reference
+  (`default` and `ROOTCA` for sidecars, `credentialName` for gateways) has arrived or the reference's
+  `initial_fetch_timeout` has passed (15 seconds when it is not set; `0s` means no limit). istiod sends `0s` for
+  `default` and `ROOTCA`, so a sidecar waits for them however long they take, and sets no timeout for `credentialName`,
+  so a gateway whose Kubernetes secret is missing becomes ready after 15 seconds; a warning then names the secrets that
+  did not arrive. Once ready, the proxy stays ready (a later problem with a secret does not make it unready). A
+  configuration that references no SDS secret becomes ready as soon as its listeners and clusters arrive.
 
 ## Linkerd
 
@@ -143,6 +151,11 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 
 - Envoy filters veil does not implement are rejected (NACK) unless the filter is marked optional; the previous
   configuration stays in effect, as with Envoy. `config_dump` contains what istioctl reads, not every field.
+- A rejected SDS secret counts as not arrived for readiness: the proxy keeps waiting for an accepted version under the
+  same `initial_fetch_timeout` (with `0s`, until one is accepted) and logs one error naming the secret and the reason.
+  Envoy ends the wait when it rejects a secret and becomes ready without it. veil differs on purpose: when the
+  replacement data plane rejects a secret that Envoy would accept, every handshake that needs the secret would fail,
+  so the first Pod of a rollout stays unready and stops the rollout instead of taking traffic.
 - X.509 v1 client certificates are rejected (webpki); Envoy (BoringSSL) accepts them. Certificates issued by the
   meshes are v3.
 - The mesh listeners do not limit the size of a request body, as with Envoy when no filter buffers it

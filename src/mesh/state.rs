@@ -125,4 +125,12 @@ impl MeshState {
     pub fn ready(&self) -> bool {
         self.lds_ready.load(Ordering::Relaxed) && self.cds_ready.load(Ordering::Relaxed)
     }
+
+    /// 準備ができたか（Envoy の LIVE。`/ready`・`server.state`）: 最初の LDS・CDS が届き、ワーカーが動き、受け入れた
+    /// 受け口・クラスタが参照する SDS の秘密が全部届いた（か、参照の `initial_fetch_timeout` を過ぎた。B-706）。
+    /// 一度真になったら戻らない。秘密を参照しない構成は、LDS・CDS とワーカーだけで決まる（B-706 の前と同じ）。
+    pub fn live(&self) -> bool {
+        let pre = self.ready() && super::stats::WORKERS_STARTED.load(Ordering::Relaxed) > 0;
+        super::envoy::sds::live(pre)
+    }
 }

@@ -461,6 +461,8 @@ impl Drop for CxGuard {
 pub fn envoy_stats_text(filter: Option<&str>) -> String {
     let st = super::state::state();
     let workers = WORKERS_STARTED.load(Ordering::Relaxed) > 0;
+    // 参照する SDS の秘密を待つ間は LIVE にしない（B-706）
+    let live = st.live();
     let items: Vec<(String, i64)> = vec![
         (
             "cluster_manager.cds.update_success".into(),
@@ -484,13 +486,13 @@ pub fn envoy_stats_text(filter: Option<&str>) -> String {
             // 0 = LIVE, 1 = DRAINING, 2 = PRE_INITIALIZING, 3 = INITIALIZING
             if st.draining.load(Ordering::Relaxed) {
                 1
-            } else if st.ready() && workers {
+            } else if live {
                 0
             } else {
                 3
             },
         ),
-        ("server.live".into(), (st.ready() && workers) as i64),
+        ("server.live".into(), live as i64),
         (
             "http.inbound.downstream_cx_active".into(),
             DOWNSTREAM_CX_ACTIVE.load(Ordering::Relaxed),
@@ -604,7 +606,7 @@ pub fn prometheus_text() -> String {
     // Envoy 互換の主要な値（ダッシュボードの補助）
     let _ = writeln!(out, "# TYPE envoy_server_live gauge");
     let st = super::state::state();
-    let _ = writeln!(out, "envoy_server_live {}", st.ready() as u8);
+    let _ = writeln!(out, "envoy_server_live {}", st.live() as u8);
     let _ = writeln!(out, "# TYPE envoy_http_downstream_cx_active gauge");
     let _ = writeln!(
         out,
