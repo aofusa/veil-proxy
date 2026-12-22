@@ -4690,7 +4690,13 @@ mod tests {
             assert_eq!(watch.mark, 9);
             // 張り直してから進まないまま満了した → 諦める
             fire(&watch);
-            assert!(watch.write_all(&mut io, b"abc".to_vec()).await.is_none());
+            let write = watch.write_all(&mut io, b"abc".to_vec());
+            let mut write = std::pin::pin!(write);
+            poll_fn(|cx| {
+                assert!(matches!(write.as_mut().poll(cx), Poll::Ready(None)));
+                Poll::Ready(())
+            })
+            .await;
         });
     }
 
