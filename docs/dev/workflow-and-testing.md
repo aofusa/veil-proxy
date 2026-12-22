@@ -97,6 +97,16 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   では `dev-check.yml` の `toolchain=1.96.0` で `full`・`full,epoll`・`full,mesh-istio,mesh-linkerd` の 3 組を流す。
 - macOS のランナーが取れないとき、ジョブは `cancelled`（注釈は "The job was not acquired by Runner of type hosted even
   after multiple attempts"）で、実行は `failure` になる。コードの失敗と区別して、`gh run rerun <番号> --failed` で流し直す。
+- `crates/` の下の Rust の単体は、ルートの `cargo test --lib` では走らない。`ci.yml` の `unit + integration` が
+  `-p` で名指しして回す（Windows は nightly の `unit (windows)` が `veil-capi-core` だけ）。単体を持つクレートを `crates/` に
+  足したら、`ci.yml` の段階の `-p` と結果の行の数、`tools/release/dev-check.sh` の名前の表へ足す（B-814）。
+- 手直しの確かめは `dev-check.yml` の `package`（`command=test-lib` と `clippy` だけ）:
+  `gh workflow run dev-check.yml --ref <枝> -f command=test-lib -f package=veil-capi-core -f features=none -f filter='b801_'`。
+  `features` はそのクレートの feature で、自分の feature を持つのは `veil-proxy-kit` だけ（`features=full`）、ほかは
+  `features=none`（既定の `full` のままだと断る）。指定した clippy はそのクレートだけを検査する（`--no-deps`。本体は
+  その feature の組でビルドするだけ）。`os=windows` でも `no_default_features` は要らない。
+- 「届いたものを veil が読み終えた後」を作る試験は、socketpair で相手が書き終えた合図を受けた後、veil の側の端の受信の列が
+  空になるのを `MSG_PEEK` で待つ（`pool::idle_tls_test_util::wait_until_read`。待つ長さで決めない。B-769）。
 - 秘密が誤りの文・ログに写らないことを確かめる試験では、秘密の代わりの値を `veil-b<票の番号>-marker` の形にする
   （gitleaks の許可に入っている）。`secret = "…"`・`token: …` の形に、それらしい長い値を書くと、nightly の gitleaks が落ちる。
 - 試験の中の作り物の PEM（`-----BEGIN … PRIVATE KEY-----`）は、ソースの字面がその形にならないように書く（1 文字を `\x4b` の
@@ -145,6 +155,16 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   段が数秒〜数十秒かかり、時間の窓が正しい理由で過ぎて、別の退行として失敗する。Proxy-Wasm のエポックは試験のビルドだけ
   専用スレッドを止められる（`metering::Ticker::hold`。B-680）。止められないものは、かかった時間を測り、窓を超えた回は見える
   注記で終える（黙って通さない）。
+- 「遅いと落ちる」向きの試験（実時間の短い上限・短い `sleep` での順序付け・2 秒以下の待ち）を足さない。待ちは届くのを待つ
+  だけなら長くする（失敗のときに遅いだけ）。「期限を待たずに抜けた」は、長い期限を渡して「期限より前に戻った」を見る
+  （B-808）。
+- どうしても実時間の余裕が要る単体は `crate::test_timing::retry_on_stall(閾値, 本体)` で包む。閾値は余裕の半分が目安。
+  本体はソケット・実行器・エンジンを毎回作り直す。期限を延ばして遅い試験にしない（B-808）。
+- ログの `<試験名>: timing-sensitive test retried after a stall of N ms` は、機械の止まりで失敗してやり直した跡。
+  `failed without a stall (widest gap N ms, …)` は止まりで説明できない失敗（本物の退行として調べる）。ゲストの試験の
+  後は `grep 'timing-sensitive test'` で拾う。この行は標準エラーへ直接書くので、成功した実行のログにも出る。
+- 別スレッドの列の様子を試すときは、そのスレッドを仕事の中の門（チャネルの `recv`）で止め、溜めてから開ける（`cache::disk` の試験の
+  `hold`）。溜まる様子が決まった順になり、時間の長さに頼らない（F-355）。
 - **Linux の既定ビルドは `src/runtime/reactor/` を 1 行もコンパイルしない。** reactor に触れたら epoll の E2E を必ず回す（F-145）。
 - **メッシュの feature（`mesh`・`mesh-istio`・`mesh-linkerd`）は `full` に入っていない。** `src/mesh/` は本体の型（HTTP/2 の
   `H2Service`・`H2StreamPlan`、Proxy-Wasm のエンジンの入口など）を使うので、それらを変えたら

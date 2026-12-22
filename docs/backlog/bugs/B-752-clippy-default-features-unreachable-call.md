@@ -14,6 +14,8 @@
 - `wasm,http3,system-allocator`（既定の feature 無し）と `http3` だけの組の clippy が、`src/http3_server/mod.rs` の
   `needless_borrow`（木によって 3122 行・3139 行）で落ちる（B-771・B-758 の担当が別々に報告。1 行を直した probe では成功
   = 実行 50992546448）。B-752（feature の部分集合の clippy）で一緒に直す。
+- 2026-12-22、B-814 の担当も同じものを見た（`handler` あり・`wasm` なしで、`src/proxy/h2.rs` の 4 か所
+  〈4031・4405・4470・4626 行あたり〉に `unreachable_code`）。
 
 ## 案
 
