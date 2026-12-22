@@ -34,7 +34,7 @@ use super::entry::CacheEntry;
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -59,10 +59,12 @@ pub(crate) const QUEUE_JOBS: u64 = 16_384;
 pub(crate) const BACKOFF: Duration = Duration::from_secs(10);
 /// 消せなかったファイルを消し直す・使い始めるまでの段（前の世代を消す・この世代を作る）をやり直す間隔の既定
 const RETRY: Duration = Duration::from_secs(1);
-/// 使い始めるまでの段を [`RETRY`] の間隔でやり直す回数。その後は [`START_SLOWDOWN`] 倍の間隔にする（諦めはしない:
-/// 運用者が場所を空ける・許可を直せば、起動し直さなくても使える）
-const START_TRIES: u32 = 60;
-const START_SLOWDOWN: u32 = 60;
+/// 続けて失敗しても [`RETRY`] の間隔でやり直す回数（使い始めるまでの段・消し直し）。その後は [`RETRY_SLOWDOWN`] 倍の間隔に
+/// する（諦めはしない: 運用者が場所を空ける・許可を直せば、起動し直さなくても使える）
+const RETRY_TRIES: u32 = 60;
+const RETRY_SLOWDOWN: u32 = 60;
+/// 1 巡で消し直すファイルの数の既定（読み取り専用に変わったファイルシステムで何十万件が残っても、1 巡は短く終わる）
+const RETRY_BATCH: usize = 1024;
 /// [`DiskTier::stop`] が、期限の後に層のスレッドが抜けるのを待つ分
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// 世代のディレクトリの名前の長さ（`live-` + 16 桁）
@@ -92,6 +94,9 @@ const INJECT_FULL: u32 = 64;
 /// 次の仕事で層のスレッドが panic する
 #[cfg(test)]
 const INJECT_PANIC: u32 = 128;
+/// 公開したファイルを消すのが `EROFS` で失敗する（読み取り専用に変わったファイルシステム。1 回で下りない）
+#[cfg(test)]
+const INJECT_READ_ONLY: u32 = 256;
 
 /// `n` を `unit` の倍数へ切り上げる
 #[inline]
@@ -270,6 +275,8 @@ pub(crate) struct TierLimits {
     pub(crate) backoff: Duration,
     /// 消せなかったものを消し直す間隔
     pub(crate) retry: Duration,
+    /// 1 巡で消し直すファイルの数
+    pub(crate) retry_batch: usize,
 }
 
 impl TierLimits {
@@ -282,6 +289,7 @@ impl TierLimits {
             queue_jobs: QUEUE_JOBS,
             backoff: BACKOFF,
             retry: RETRY,
+            retry_batch: RETRY_BATCH,
         }
     }
 }
@@ -348,6 +356,8 @@ pub(crate) struct DiskTier {
     backoff: Duration,
     /// 消せなかったものを消し直す・使い始めるまでの段をやり直す間隔
     retry: Duration,
+    /// 1 巡で消し直すファイルの数
+    retry_batch: usize,
     /// 予約した大きさ（書いている途中の予約 + 消し終えていないファイルの大きさ）
     used_bytes: AtomicU64,
     /// 予約したファイルの数（同じ数え方）
@@ -385,9 +395,12 @@ pub(crate) struct DiskTier {
     /// 試験用: 次の操作を 1 回だけ失敗させる（`INJECT_*` のビット）
     #[cfg(test)]
     inject: AtomicU32,
-    /// 試験用: 層のスレッドが消し直し・やり直しを 1 回終えるたびに知らせる先
+    /// 試験用: 層のスレッドが使い始めるまでの段・消し直しを 1 巡終えるたびに、次までの間隔を知らせる先
     #[cfg(test)]
-    retried: Mutex<Option<mpsc::Sender<()>>>,
+    retried: Mutex<Option<mpsc::Sender<Duration>>>,
+    /// 試験用: 記録に出した文（`disk_path` の後）
+    #[cfg(test)]
+    notices: Mutex<Vec<String>>,
 }
 
 impl DiskTier {
@@ -447,6 +460,7 @@ impl DiskTier {
             queue_jobs: limits.queue_jobs,
             backoff: limits.backoff,
             retry: limits.retry,
+            retry_batch: limits.retry_batch,
             used_bytes: AtomicU64::new(0),
             used_files: AtomicU64::new(0),
             queued_bytes: AtomicU64::new(0),
@@ -467,6 +481,8 @@ impl DiskTier {
             inject: AtomicU32::new(0),
             #[cfg(test)]
             retried: Mutex::new(None),
+            #[cfg(test)]
+            notices: Mutex::new(Vec::new()),
         }
     }
 
@@ -642,6 +658,16 @@ impl DiskTier {
         self.backoff_until_ms.fetch_max(until, Ordering::Relaxed) <= now
     }
 
+    /// 層のことを記録に出す（どの層のことか分かるように `disk_path` を付ける。層のスレッド）
+    fn note(&self, level: ftlog::Level, text: String) {
+        ftlog::log!(level, "cache disk {}: {}", self.path.display(), text);
+        #[cfg(test)]
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text);
+    }
+
     /// 予約を返す（層のスレッドと、層が止まった後の [`DiskWrite`]）
     #[inline]
     fn release(&self, bytes: u64, files: u64) {
@@ -716,12 +742,25 @@ impl DiskTier {
         self.inject.fetch_or(bits, Ordering::Relaxed);
     }
 
-    /// 試験用: 層のスレッドが消し直し・やり直しを 1 回終えるたびに届く知らせ
+    /// 試験用: 1 回で下りない注入を下ろす
     #[cfg(test)]
-    pub(crate) fn on_retry(&self) -> mpsc::Receiver<()> {
+    pub(crate) fn heal(&self, bits: u32) {
+        self.inject.fetch_and(!bits, Ordering::Relaxed);
+    }
+
+    /// 試験用: 層のスレッドが使い始めるまでの段・消し直しを 1 巡終えるたびに届く、次までの間隔
+    #[cfg(test)]
+    pub(crate) fn on_retry(&self) -> mpsc::Receiver<Duration> {
         let (tx, rx) = mpsc::channel();
         *self.retried.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
         rx
+    }
+
+    /// 試験用: 記録に出した文のうち `what` を含むもの
+    #[cfg(test)]
+    pub(crate) fn notices(&self, what: &str) -> Vec<String> {
+        let all = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().filter(|n| n.contains(what)).cloned().collect()
     }
 
     /// 試験用: ここまでに渡した仕事を層のスレッドが終えるまで待つ（`retry` なら消し直しも今行う）
@@ -996,13 +1035,15 @@ struct Worker {
     fs: sys::ThreadFs,
     temps: HashMap<u64, Temp>,
     /// 消せなかった公開のファイル・書きかけ（ルートからの名前と、まだ数えている大きさ）
-    unlinks: Vec<(CString, u64)>,
+    unlinks: VecDeque<(CString, u64)>,
+    /// 1 つも消せなかった消し直しの巡が続いた回数
+    unlink_tries: u32,
     /// 使い始めるまでの段（前の世代を消す・この世代を作る）が終わっていない（層は `STARTING` のまま）
     starting: bool,
     /// その段に失敗した回数
     tries: u32,
-    /// その段の失敗を警告した（操作ごとに 1 回。やり直すたびには出さない）
-    warned: [bool; Op::COUNT],
+    /// 警告した（操作, errno）。理由ごとに 1 回だけ出す（やり直すたびには出さない。理由が変わればもう 1 回出す）
+    warned: Vec<(Op, Option<i32>)>,
     next_retry: Instant,
 }
 
@@ -1010,6 +1051,13 @@ impl Drop for Worker {
     /// 層のスレッドが終わる（panic でも）: 新しい保存を断り、当たりがルートの fd を使わないようにしてから、fd を閉じる
     /// （`fs` はこの後に落ちる）
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // panic の記録（フック）はスレッドの名前だけで、どのディレクトリか分からない
+            self.tier.note(
+                ftlog::Level::Error,
+                "its thread panicked; responses stay in memory until veil is restarted".to_owned(),
+            );
+        }
         self.tier.state.store(STOPPING, Ordering::Release);
         self.tier.root.store(-1, Ordering::Release);
     }
@@ -1033,13 +1081,15 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
         tier,
         fs: sys::ThreadFs::new(owned),
         temps: HashMap::new(),
-        unlinks: Vec::new(),
+        unlinks: VecDeque::new(),
+        unlink_tries: 0,
         starting: true,
         tries: 0,
-        warned: [false; Op::COUNT],
+        warned: Vec::new(),
         next_retry: Instant::now(),
     };
-    w.start();
+    // 使い始めるまでの段の 1 回目
+    w.retry(true);
     loop {
         let job = if !w.pending() {
             match rx.recv() {
@@ -1073,17 +1123,37 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
 }
 
 impl Worker {
-    /// 誤りを数える。書き込み・名前の変更の誤りの後は、新しい保存にしばらくディスクを使わない
-    fn fail(&self, op: Op, e: &io::Error) {
+    /// この操作のこの理由の失敗を、初めて警告する
+    fn first_time(&mut self, op: Op, errno: Option<i32>) -> bool {
+        let new = !self.warned.contains(&(op, errno));
+        if new {
+            self.warned.push((op, errno));
+        }
+        new
+    }
+
+    /// 誤りを数える。書き込み・名前の変更の誤りの後は、新しい保存にしばらくディスクを使わない。消せなかったことは、理由
+    /// ごとに 1 回だけ記録する（消すのは何度でもやり直す）
+    fn fail(&mut self, op: Op, e: &io::Error) {
         let t = self.tier;
         t.errors[op as usize].fetch_add(1, Ordering::Relaxed);
         if matches!(op, Op::Write | Op::Rename) && t.enter_backoff(t.now_ms()) {
-            ftlog::warn!(
-                "cache disk {}: {} failed ({}); new responses are not stored on disk for {} s",
-                t.path.display(),
-                op.label(),
-                e,
-                t.backoff.as_secs()
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "{} failed ({}); new responses are not stored on disk for {} s",
+                    op.label(),
+                    e,
+                    t.backoff.as_secs()
+                ),
+            );
+        }
+        if op == Op::Unlink && self.first_time(op, e.raw_os_error()) {
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "cannot delete a cached file ({e}); its size counts against max_disk_size until veil can delete it"
+                ),
             );
         }
     }
@@ -1269,57 +1339,71 @@ impl Worker {
                 let kept = round_up(temp.written, PAGE).min(reserved);
                 t.release(reserved - kept, 0);
                 self.schedule_retry();
-                self.unlinks.push((full_temp(&t.gen, id), kept));
+                self.unlinks.push_back((full_temp(&t.gen, id), kept));
             }
         }
     }
 
     /// 公開したファイルを消し、消せたら（無くなっていても）予約を返す。消せなければ数えたまま消し直す
     fn unlink(&mut self, name: &CStr, charge: u64) {
-        match injected(self.tier, INJECT_UNLINK).and_then(|()| self.fs.unlink(name)) {
+        let r = injected(self.tier, INJECT_UNLINK);
+        #[cfg(test)]
+        let r = r.and_then(|()| injected_read_only(self.tier));
+        match r.and_then(|()| self.fs.unlink(name)) {
             Ok(()) => self.tier.release(charge, 1),
             Err(e) => {
                 self.fail(Op::Unlink, &e);
                 self.schedule_retry();
-                self.unlinks.push((name.to_owned(), charge));
+                self.unlinks.push_back((name.to_owned(), charge));
             }
         }
     }
 
     /// 使い始める: 前の世代を消し、それからこの起動の世代を作って、層を使えるようにする。消せない・調べられない・層の
     /// 作った形でないものが残る間と、作れない間は、使えるようにせずに後でやり直す（残り物の上に新しい保存を重ねると、
-    /// 実際の大きさが上限を超える）
-    fn start(&mut self) {
+    /// 実際の大きさが上限を超える）。やり直すまでの間隔を返す
+    fn start(&mut self) -> Duration {
         let t = self.tier;
         let r = injected(t, INJECT_DELETE_OLD)
-            .map_err(|e| format!("cannot list the directory: {e}"))
+            .map_err(|e| sys::Blocked::new("cannot list the directory", &e))
             .and_then(|()| self.fs.delete_old(&t.gen, &|| t.stopping()))
             .map_err(|why| (Op::DeleteOld, why))
-            .and_then(|()| self.make_gen().map_err(|e| (Op::Write, e.to_string())));
+            .and_then(|()| {
+                self.make_gen()
+                    .map_err(|e| (Op::Write, sys::Blocked::new("", &e)))
+            });
         let Err((op, why)) = r else {
             self.starting = false;
+            if self.tries > 0 && !t.stopping() {
+                t.note(
+                    ftlog::Level::Info,
+                    "is usable now; responses are stored on disk".to_owned(),
+                );
+            }
             let _ = t
                 .state
                 .compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Relaxed);
-            return;
+            return Duration::ZERO;
         };
         if t.stopping() {
-            return;
+            return t.retry;
         }
         t.errors[op as usize].fetch_add(1, Ordering::Relaxed);
-        if !std::mem::replace(&mut self.warned[op as usize], true) {
-            ftlog::warn!(
-                "cache disk {}: {} ({}); responses stay in memory until this succeeds",
-                t.path.display(),
-                match op {
-                    Op::DeleteOld => "cannot delete the files of an earlier start",
-                    _ => "cannot create the directories of this start",
-                },
-                why
+        if self.first_time(op, why.errno) {
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "{} ({}); responses stay in memory until this succeeds",
+                    match op {
+                        Op::DeleteOld => "cannot delete the files of an earlier start",
+                        _ => "cannot create the directories of this start",
+                    },
+                    why.what
+                ),
             );
         }
         self.tries = self.tries.saturating_add(1);
-        self.next_retry = Instant::now() + t.retry * start_slowdown(self.tries);
+        t.retry * retry_slowdown(self.tries)
     }
 
     /// この起動の世代を作る
@@ -1343,22 +1427,18 @@ impl Worker {
         }
     }
 
-    /// 消せなかったものを消し直す（`retry` の間隔ごと。`force` なら今）
+    /// 使い始めるまでの段をやり直すか、消せなかったものを消し直す（`next_retry` を過ぎていれば。`force` なら今）
     fn retry(&mut self, force: bool) {
-        if !self.pending() {
+        if !self.pending() || (!force && Instant::now() < self.next_retry) {
             return;
         }
-        let now = Instant::now();
-        if !force && now < self.next_retry {
-            return;
-        }
-        self.next_retry = now + self.tier.retry;
-        for (name, charge) in std::mem::take(&mut self.unlinks) {
-            self.unlink(&name, charge);
-        }
-        if self.starting {
-            self.start();
-        }
+        // 使い始めるまでは書くものが無いので、消し直すものも無い
+        let wait = if self.starting {
+            self.start()
+        } else {
+            self.retry_unlinks()
+        };
+        self.next_retry = Instant::now() + wait;
         #[cfg(test)]
         if let Some(tx) = &*self
             .tier
@@ -1366,8 +1446,31 @@ impl Worker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
         {
-            let _ = tx.send(());
+            let _ = tx.send(wait);
         }
+    }
+
+    /// 消せなかったものを 1 巡（[`TierLimits::retry_batch`] 件まで。古い順）消し直す。次までの間隔を返す: 全部消せたら残りも
+    /// すぐに、消せないものがあれば `retry`、1 つも消せない巡が続けば間を空ける
+    fn retry_unlinks(&mut self) -> Duration {
+        let t = self.tier;
+        let tried = self.unlinks.len().min(t.retry_batch);
+        let batch: Vec<_> = self.unlinks.drain(..tried).collect();
+        let before = self.unlinks.len();
+        for (name, charge) in batch {
+            self.unlink(&name, charge);
+        }
+        let failed = self.unlinks.len() - before;
+        if failed == 0 {
+            self.unlink_tries = 0;
+            return Duration::ZERO;
+        }
+        self.unlink_tries = if failed < tried {
+            0
+        } else {
+            self.unlink_tries.saturating_add(1)
+        };
+        t.retry * retry_slowdown(self.unlink_tries)
     }
 
     /// 止まる: 期限までにこの世代のファイル（書きかけも）を消す（残りは次の起動が消す）
@@ -1378,13 +1481,22 @@ impl Worker {
     }
 }
 
-/// 使い始めるまでの段に `tries` 回失敗した後の、やり直す間隔（`retry` の倍数）
-fn start_slowdown(tries: u32) -> u32 {
-    if tries > START_TRIES {
-        START_SLOWDOWN
+/// 続けて `tries` 回失敗した後の、やり直す間隔（`retry` の倍数）
+fn retry_slowdown(tries: u32) -> u32 {
+    if tries > RETRY_TRIES {
+        RETRY_SLOWDOWN
     } else {
         1
     }
+}
+
+/// 試験の読み取り専用のファイルシステム（[`INJECT_READ_ONLY`]）
+#[cfg(test)]
+fn injected_read_only(t: &DiskTier) -> io::Result<()> {
+    if t.inject.load(Ordering::Relaxed) & INJECT_READ_ONLY == 0 {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(libc::EROFS))
 }
 
 /// 試験の満杯のディスク（[`INJECT_FULL`]）: ルートにこの起動のほかの世代が残っている間は `ENOSPC`
@@ -1463,6 +1575,53 @@ mod sys {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// 使い始められない理由（残っているもの・作れない訳）
+    pub(super) struct Blocked {
+        pub(super) what: String,
+        /// 誤りの番号（知らない名前なら無い。同じ理由の警告を重ねないため）
+        pub(super) errno: Option<i32>,
+    }
+
+    impl Blocked {
+        pub(super) fn new(at: &str, e: &io::Error) -> Self {
+            Self {
+                what: if at.is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{at}: {e}")
+                },
+                errno: e.raw_os_error(),
+            }
+        }
+    }
+
+    /// 試験が割り込む所（ほかの利用者がその間に入れ替える・名前を足す）
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// 無いルートを作った後、開く前
+        Created,
+        /// グループに開いたルートの許可を落とした後、もう一度調べる前
+        Closed,
+    }
+
+    #[cfg(test)]
+    type Hook = (Moment, Box<dyn FnOnce()>);
+
+    #[cfg(test)]
+    thread_local! {
+        /// このスレッドの準備が `Moment` に来たら 1 回呼ぶもの
+        pub(super) static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn reached(at: Moment) {
+        let hook = HOOK.with_borrow_mut(|h| h.take_if(|(m, _)| *m == at));
+        if let Some((_, f)) = hook {
+            f();
+        }
+    }
+
     /// `dirfd` の下に `name` を 0700 で作る（あれば何もしない）
     fn mkdir_at(dirfd: RawFd, name: &CStr) -> io::Result<()> {
         // SAFETY: name は NUL 終端、dirfd は開いている fd
@@ -1521,11 +1680,30 @@ mod sys {
         Ok(())
     }
 
-    /// 開けなかったディレクトリの理由（`O_DIRECTORY|O_NOFOLLOW` はリンクに ELOOP か ENOTDIR を返す。どちらかは
-    /// メッセージのためだけにリンクの属性で見分ける）
-    fn open_error(path: &Path, e: &io::Error) -> String {
+    /// 親のディレクトリを 1 回だけ開く（途中のリンクは辿る）。`mkdirat` と `openat` を同じ親に対して行うため: パスで 2 回
+    /// 解決すると、途中のディレクトリに書けるほかの利用者が、その間に別の場所へ向けられる。`O_PATH` なので、中を読めない
+    /// 親（辿れるだけの許可）でもよい
+    fn open_parent(path: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: path は NUL 終端
+        let fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat が返した、ほかに持ち主の無い fd
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// 開けなかったルートの理由（`O_DIRECTORY|O_NOFOLLOW` はリンクに ELOOP か ENOTDIR を返す。どちらかはメッセージのため
+    /// だけに属性で見分ける）
+    fn open_error(path: &Path, parent: RawFd, name: &CStr, e: &io::Error) -> String {
         if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
-            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            if stat_at(parent, name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFLNK) {
                 return msg(
                     path,
                     "is a symbolic link; set disk_path to the directory itself",
@@ -1552,35 +1730,55 @@ mod sys {
 
     /// 層のルートを（リンクを辿らずに）開き、開いた fd で持ち主と許可のビットを確かめる。無ければ最後の段だけ 0700 で作る。
     /// 親の持ち主と許可は見ない: k8s のボリューム（root の持ち物で 0777・グループが書ける）の下に置けなくなり、親に
-    /// 書ける利用者も、ここを通るディレクトリ（実行の利用者の持ち物で、ほかの利用者に開いていない）は作れない
-    fn open_root(path: &Path, run_as: Option<(u32, u32)>) -> Result<OwnedFd, String> {
+    /// 書ける利用者も、ここを通るディレクトリ（実行の利用者の持ち物で、ほかの利用者に開いていない）は作れない。
+    ///
+    /// 許可がちょうど [`FS_GROUP_MODE`] なら真も返す（呼び出し側が、中を調べてから 0700 に落とす）
+    fn open_root(path: &Path, run_as: Option<(u32, u32)>) -> Result<(OwnedFd, bool), String> {
         // SAFETY: 引数の無い読み取りだけの呼び出し
         let euid = unsafe { libc::geteuid() };
         let uid = run_as.map_or(euid, |(u, _)| u);
-        let c = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| msg(path, "contains a NUL byte"))?;
+        let c_name = |s: &std::ffi::OsStr| {
+            CString::new(s.as_bytes()).map_err(|_| msg(path, "contains a NUL byte"))
+        };
+        let Some(name) = path.file_name() else {
+            return Err(msg(
+                path,
+                "does not end in the name of a directory; use a directory of its own",
+            ));
+        };
+        let name = c_name(name)?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => c_name(p.as_os_str())?,
+            _ => c_name(".".as_ref())?,
+        };
+        let parent = open_parent(&parent).map_err(|e| {
+            msg(
+                path,
+                format!(
+                    "cannot open the parent directory (veil creates only the last component): {e}"
+                ),
+            )
+        })?;
+        let parent = parent.as_raw_fd();
         let mut created = false;
-        let root = match open_dir(libc::AT_FDCWD, &c) {
+        let root = match open_dir(parent, &name) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                 // 作るのは最後の段だけ（root で作った 0700 の親は降格した利用者が辿れない）
-                // SAFETY: c は NUL 終端
-                if unsafe { libc::mkdir(c.as_ptr(), 0o700) } == 0 {
+                // SAFETY: parent はこの関数の終わりまで開いている fd、name は NUL 終端
+                if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } == 0 {
                     created = true;
                 } else {
                     let e = io::Error::last_os_error();
                     if e.raw_os_error() != Some(libc::EEXIST) {
-                        return Err(msg(
-                            path,
-                            format!(
-                                "cannot create the directory (veil creates only the last component): {e}"
-                            ),
-                        ));
+                        return Err(msg(path, format!("cannot create the directory: {e}")));
                     }
                 }
-                open_dir(libc::AT_FDCWD, &c).map_err(|e| open_error(path, &e))?
+                #[cfg(test)]
+                reached(Moment::Created);
+                open_dir(parent, &name).map_err(|e| open_error(path, parent, &name, &e))?
             }
-            Err(e) => return Err(open_error(path, &e)),
+            Err(e) => return Err(open_error(path, parent, &name, &e)),
         };
         if created {
             check_created(&root, euid)
@@ -1602,7 +1800,8 @@ mod sys {
                 ),
             ));
         }
-        if mode & 0o077 != 0 {
+        let fs_group = mode & 0o7777 == FS_GROUP_MODE;
+        if mode & 0o077 != 0 && !fs_group {
             return Err(msg(
                 path,
                 format!(
@@ -1611,7 +1810,43 @@ mod sys {
                 ),
             ));
         }
-        Ok(root)
+        Ok((root, fs_group))
+    }
+
+    /// kubelet が、`fsGroup` を付けたボリュームをマウントするたびに 0700 のディレクトリを変える形（グループの読み書きと
+    /// setgid を足す）。veil の作った `disk_path` が、Pod を作り直した後にこの形で見つかる
+    const FS_GROUP_MODE: u32 = 0o2770;
+
+    /// グループに開いたルート（[`FS_GROUP_MODE`]）を 0700 に落とす。ほかの許可は直さずに断る（書き間違えた `disk_path` の、
+    /// ほかの者が使っている許可を壊さない）
+    fn close_to_group(root: &OwnedFd) -> io::Result<()> {
+        // SAFETY: root は開いている fd
+        if unsafe { libc::fchmod(root.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if stat_fd(root)?.st_mode & 0o7777 != 0o700 {
+            return Err(io::Error::other("the file system did not change the mode"));
+        }
+        Ok(())
+    }
+
+    /// 中に層の作った形でない名前があれば断る
+    fn check_names(
+        path: &Path,
+        root: &OwnedFd,
+        dev: u64,
+        roots: &[(u64, u64)],
+    ) -> Result<(), String> {
+        match scan(root, dev, roots) {
+            Ok(None) => Ok(()),
+            Ok(Some(what)) => Err(msg(
+                path,
+                format!(
+                    "holds {what}; use a directory of its own, because veil deletes what an earlier start left in it"
+                ),
+            )),
+            Err(e) => Err(msg(path, format!("cannot list the directory: {e}"))),
+        }
     }
 
     /// 錠を取る（1 つのディレクトリを使う veil は 1 つ）
@@ -1639,16 +1874,20 @@ mod sys {
         Ok(lock)
     }
 
-    /// 全部の層のルートを開いて確かめ、錠を取る。断るときは、錠のファイルも作らない（ここまでに作り得るのは、無かった
-    /// ルートの空のディレクトリだけ）
+    /// 全部の層のルートを開いて確かめ、錠を取る。順は、全部を開く → 全部の中を調べる → グループに開いたものを 0700 に
+    /// 落としてもう一度調べる（落とすまではグループの者が名前を足せた）→ 錠。
+    ///
+    /// 錠より前に断ったときに残り得るのは、無かったルートの空のディレクトリと、落とした許可だけ。錠で断ったときは、それまでの
+    /// 層の `.lock` のファイルも残る（次の起動はそのまま使う。錠は fd と一緒に外れる）
     pub(super) fn prepare(
         paths: &[PathBuf],
         run_as: Option<(u32, u32)>,
     ) -> Result<Vec<Owned>, String> {
         let mut roots = Vec::with_capacity(paths.len());
         let mut ids: Vec<(u64, u64)> = Vec::with_capacity(paths.len());
+        let mut open_to_group = Vec::with_capacity(paths.len());
         for path in paths {
-            let root = open_root(path, run_as)?;
+            let (root, fs_group) = open_root(path, run_as)?;
             let st = stat_fd(&root).map_err(|e| msg(path, format!("cannot inspect: {e}")))?;
             let id = (st.st_dev, st.st_ino);
             // 書き方の違う同じディレクトリ（途中のリンク・同じ場所のマウント）は、開いた後の番号で分かる
@@ -1663,19 +1902,28 @@ mod sys {
             }
             roots.push(root);
             ids.push(id);
+            open_to_group.push(fs_group);
         }
         // ほかの層のルートの中に作った層も、全部を開いた後なので名前が見える
         for ((path, root), (dev, _)) in paths.iter().zip(&roots).zip(&ids) {
-            if let Some(what) = scan(root, *dev, &ids)
-                .map_err(|e| msg(path, format!("cannot list the directory: {e}")))?
-            {
-                return Err(msg(
-                    path,
-                    format!(
-                        "holds {what}; use a directory of its own, because veil deletes what an earlier start left in it"
-                    ),
-                ));
+            check_names(path, root, *dev, &ids)?;
+        }
+        for (i, path) in paths.iter().enumerate() {
+            if !open_to_group[i] {
+                continue;
             }
+            close_to_group(&roots[i])
+                .map_err(|e| msg(path, format!("cannot change mode 2770 to 0700: {e}")))?;
+            #[cfg(test)]
+            reached(Moment::Closed);
+            check_names(path, &roots[i], ids[i].0, &ids)?;
+            ftlog::warn!(
+                "{}",
+                msg(
+                    path,
+                    "was open to its group (mode 2770, which a Kubernetes fsGroup sets); veil changed it to 0700"
+                )
+            );
         }
         let mut out = Vec::with_capacity(paths.len());
         for ((path, root), (dev, _)) in paths.iter().zip(roots).zip(ids) {
@@ -1881,8 +2129,14 @@ mod sys {
                 }
                 break;
             }
-            // SAFETY: ent は NULL でない有効な dirent で、d_name は NUL 終端
-            let (name, d_type) = unsafe { (CStr::from_ptr((*ent).d_name.as_ptr()), (*ent).d_type) };
+            // SAFETY: ent は NULL でない有効な dirent で、d_name は NUL 終端。名前はアドレスだけを取って読む（dirent の実体は
+            // 名前の長さまでしか無いことがあり、宣言の長さの配列への参照を作ると、実体の外まで指す）
+            let (name, d_type) = unsafe {
+                (
+                    CStr::from_ptr((&raw const (*ent).d_name).cast()),
+                    (*ent).d_type,
+                )
+            };
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
@@ -1941,7 +2195,7 @@ mod sys {
         /// 最初の、層の作った形でないもの
         foreign: Option<String>,
         /// 最初の、読めない・消せないもの
-        stuck: Option<String>,
+        stuck: Option<Blocked>,
     }
 
     /// `at` の下の `name`（メッセージ。ルートからの名前）
@@ -1970,7 +2224,7 @@ mod sys {
 
         fn stuck(&mut self, at: &str, e: &io::Error) {
             if self.stuck.is_none() {
-                self.stuck = Some(format!("{at:?}: {e}"));
+                self.stuck = Some(Blocked::new(&format!("{at:?}"), e));
             }
         }
 
@@ -2187,15 +2441,16 @@ mod sys {
             &self,
             gen: &[u8; GEN_LEN],
             stop: &dyn Fn() -> bool,
-        ) -> Result<(), String> {
+        ) -> Result<(), Blocked> {
             let mut w = self.walk(stop);
             w.root(&self.root, gen)
-                .map_err(|e| format!("cannot list the directory: {e}"))?;
+                .map_err(|e| Blocked::new("cannot list the directory", &e))?;
+            let foreign = |what| Blocked { what, errno: None };
             if stop() {
-                return Err("stopped".into());
+                return Err(foreign("stopped".to_owned()));
             }
-            match w.foreign.or(w.stuck) {
-                Some(what) => Err(what),
+            match w.foreign.map(foreign).or(w.stuck) {
+                Some(b) => Err(b),
                 None => Ok(()),
             }
         }
