@@ -1198,7 +1198,6 @@ where
                         match end {
                             WriteEnd::Unwritable => unwritable = Some(unsent_from),
                             WriteEnd::Conn => {
-                                refuse_unsent(&mut sh.inner.borrow_mut(), unsent_from);
                             }
                         }
                         return Err(ConnError);
