@@ -1534,8 +1534,8 @@ mod tests {
     }
 
     /// テスト用の同期 HTTP/2 サーバ側の最小実装。
-    struct Peer {
-        s: UnixStream,
+    struct Peer<S = UnixStream> {
+        s: S,
         enc: FrameEncoder,
         dec: FrameDecoder,
         hdec: HpackDecoder,
@@ -1543,8 +1543,15 @@ mod tests {
     }
 
     impl Peer {
-        fn new(mut s: UnixStream, settings: &[(u16, u32)]) -> Self {
+        fn new(s: UnixStream, settings: &[(u16, u32)]) -> Self {
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            Self::start(s, settings)
+        }
+    }
+
+    impl<S: Read + Write> Peer<S> {
+        /// 接続のプリフェースを読んで SETTINGS を送る（`s` の読み取りの期限は呼び出し側が付ける）
+        fn start(mut s: S, settings: &[(u16, u32)]) -> Self {
             let mut preface = [0u8; 24];
             s.read_exact(&mut preface).unwrap();
             assert_eq!(&preface, defaults::CONNECTION_PREFACE);
@@ -1795,6 +1802,211 @@ mod tests {
             assert!(mux.has_capacity());
             wait_dead(&mux).await;
             assert!(!mux.has_capacity());
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-771: 上流が応答を送った後の、接続の終え方
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        /// 平文の接続の FIN
+        Fin,
+        /// TLS の close_notify（TCP は開けたまま）
+        CloseNotify,
+        /// 平文の TCP の RST
+        Rst,
+    }
+
+    const B771_ENDS: [End; 3] = [End::Fin, End::CloseNotify, End::Rst];
+    /// 応答の DATA フレームの数（応答のチャネルの容量より多い。続く PING までに全部アクターの列に入る）
+    const B771_FRAMES: usize = 5 * RESP_CHAN_CAP;
+
+    fn b771_body() -> Vec<u8> {
+        (0..B771_FRAMES).flat_map(|i| [i as u8; 1000]).collect()
+    }
+
+    /// 要求を 1 つ読み、長さの無い応答を [`B771_FRAMES`] 個の DATA で送る（`complete` なら最後に END_STREAM）。アクターが全部の
+    /// フレームを処理したこと（PING の返事）を見てから戻るので、続けて接続を閉じても届く順は決まっている
+    fn b771_respond<S: Read + Write>(p: &mut Peer<S>, complete: bool) {
+        let (id, _, _) = p.read_headers();
+        let block = p.henc.encode(&[(b":status", b"200", false)]).unwrap();
+        let mut out = Vec::new();
+        p.enc
+            .encode_headers_into(&mut out, id, &block, false, true, None);
+        for (i, chunk) in b771_body().chunks(1000).enumerate() {
+            let last = complete && i + 1 == B771_FRAMES;
+            p.enc.encode_data_into(&mut out, id, chunk, last);
+        }
+        out.extend_from_slice(&p.enc.encode_ping(b"b771sync", false));
+        p.s.write_all(&out).unwrap();
+        p.s.flush().unwrap();
+        while !matches!(p.read_frame(), Frame::Ping { ack: true, .. }) {}
+    }
+
+    /// [`b771_respond`] の応答を返して `end` で接続を終える上流を起こす。戻り値は (アクターを起こす関数, 上流のスレッド)
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b771_upstream(
+        end: End,
+        complete: bool,
+    ) -> (Box<dyn FnOnce() -> H2Mux>, std::thread::JoinHandle<()>) {
+        use std::os::unix::io::IntoRawFd as _;
+        const IDLE: Duration = Duration::from_secs(60);
+        match end {
+            End::Fin => {
+                let (client, server) = pair();
+                let srv = std::thread::spawn(move || {
+                    b771_respond(&mut Peer::new(server, &[]), complete);
+                });
+                (Box::new(move || H2Mux::start(client, false, IDLE)), srv)
+            }
+            End::CloseNotify => {
+                use crate::pool::idle_tls_test_util as util;
+                let p = util::prepare(util::Sent::Nothing);
+                let (server, sock) = p.upstream.expect("upstream kept open").into_parts();
+                let srv = std::thread::spawn(move || {
+                    let mut peer = Peer::start(rustls::StreamOwned::new(server, sock), &[]);
+                    b771_respond(&mut peer, complete);
+                    peer.s.conn.send_close_notify();
+                    peer.s.flush().unwrap();
+                    // TCP は開けたまま、veil が閉じるのを待つ
+                    let mut buf = [0u8; 256];
+                    while matches!(peer.s.sock.read(&mut buf), Ok(n) if n > 0) {}
+                });
+                let (ours, client) = (p.ours, p.client);
+                (
+                    Box::new(move || {
+                        let tls = crate::pool::ClientTls::for_test(ours, client);
+                        H2Mux::start(tls, true, IDLE)
+                    }),
+                    srv,
+                )
+            }
+            End::Rst => {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let ours = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                ours.set_nonblocking(true).unwrap();
+                let (server, _) = l.accept().unwrap();
+                server
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let srv = std::thread::spawn(move || {
+                    let mut peer = Peer::start(server, &[]);
+                    b771_respond(&mut peer, complete);
+                    let linger = libc::linger {
+                        l_onoff: 1,
+                        l_linger: 0,
+                    };
+                    // SAFETY: 有効なソケット。linger はこの呼び出しの間生きていて、長さはその大きさ
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            peer.s.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_LINGER,
+                            (&linger as *const libc::linger).cast(),
+                            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                        )
+                    };
+                    assert_eq!(rc, 0, "setsockopt(SO_LINGER)");
+                    // 閉じると RST
+                });
+                // SAFETY: 所有する fd を一度だけ所有権移動する
+                let client = unsafe { TcpStream::from_raw_fd(ours.into_raw_fd()) };
+                (Box::new(move || H2Mux::start(client, false, IDLE)), srv)
+            }
+        }
+    }
+
+    /// B-771: 受け手が読まない間に、上流が長さの無い応答を END_STREAM まで送って接続を終えたら、受け手は後から本文を全部
+    /// 受け取り、正常な終わりになる（以前はチャネルに入らない分を捨て、切れた本文が正常な終わりに見えた）
+    #[test]
+    fn b771_complete_response_is_delivered_after_the_connection_ends() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for end in B771_ENDS {
+            let (start, srv) = b771_upstream(end, true);
+            run(async move {
+                let mux = start();
+                let s = mux
+                    .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                    .unwrap();
+                wait_dead(&mux).await;
+                let r = collect_response(&s, true, Duration::from_secs(5))
+                    .await
+                    .unwrap_or_else(|e| panic!("{end:?}: {e:?}"));
+                assert_eq!(r.status, 200, "{end:?}");
+                assert_eq!(r.body.len(), b771_body().len(), "{end:?}: body length");
+                assert!(r.body == b771_body(), "{end:?}: body differs");
+            });
+            srv.join().unwrap();
+        }
+    }
+
+    /// B-771: 上流が本文の途中で接続を終えたら、チャネルが満杯でも、受け手は入っていた分を読んだ後に誤りの終わりを受け取る
+    /// （以前は `Reset` がチャネルに入らずに捨てられ、正常な終わりに見えた）
+    #[test]
+    fn b771_cut_off_response_is_an_error_even_when_the_channel_is_full() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for end in B771_ENDS {
+            let (start, srv) = b771_upstream(end, false);
+            run(async move {
+                let mux = start();
+                let s = mux
+                    .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                    .unwrap();
+                wait_dead(&mux).await;
+                let mut data = 0;
+                let last = loop {
+                    match s.resp_rx.recv().await {
+                        Some(UpResp::Head { status, .. }) => assert_eq!(status, 200, "{end:?}"),
+                        Some(UpResp::Data(_)) => data += 1,
+                        other => break other,
+                    }
+                };
+                // チャネルは満杯だった（見出しと DATA で容量ちょうど）
+                assert_eq!(data, RESP_CHAN_CAP - 1, "{end:?}");
+                assert!(
+                    matches!(last, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}: a cut-off response ended with {last:?}"
+                );
+            });
+            srv.join().unwrap();
+        }
+    }
+
+    /// B-771: 接続が終わった後、渡し切れていない応答の受け手が去ったら、残りを捨ててアクターが終わる
+    #[test]
+    fn b771_actor_ends_when_the_receiver_leaves_after_the_connection_ended() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (start, srv) = b771_upstream(End::Fin, true);
+        run(async move {
+            let mux = start();
+            let s = mux
+                .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                .unwrap();
+            wait_dead(&mux).await;
+            // 共有の状態を持つのは、このハンドルと、残りを渡しているアクター
+            assert_eq!(
+                Rc::strong_count(&mux.sh),
+                2,
+                "the actor dropped a complete response"
+            );
+            drop(s);
+            for _ in 0..500 {
+                if Rc::strong_count(&mux.sh) == 1 {
+                    return;
+                }
+                crate::runtime::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the actor did not end after the receiver left");
         });
         srv.join().unwrap();
     }

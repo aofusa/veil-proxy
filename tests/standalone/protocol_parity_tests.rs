@@ -2873,3 +2873,280 @@ use_h2c = true
         }
     }
 }
+
+/// B-771 の試験の上流が送る DATA フレームの数と大きさ（合わせて veil のストリームのウィンドウ 256 KiB に収まる）
+const B771_FRAMES: usize = 2400;
+const B771_CHUNK: usize = 100;
+
+/// B-771 の試験の上流が数えるもの
+#[derive(Default)]
+struct B771Upstream {
+    /// 受けた要求
+    hits: std::sync::atomic::AtomicUsize,
+    /// 応答を送って終えた接続
+    closed: std::sync::atomic::AtomicUsize,
+}
+
+/// B-771 の試験の HTTP/2 の上流（`tls` があれば TLS〈ALPN h2〉、無ければ h2c。1 接続に 1 要求）。長さの無い応答を小さな DATA
+/// フレームに分けて送り、`complete` なら END_STREAM を付ける。veil が全部のフレームを処理したこと（PING の返事）を見てから
+/// 接続を閉じる（TLS は close_notify も送る）
+fn b771_spawn_upstream(
+    tls: Option<Arc<rustls::ServerConfig>>,
+    complete: bool,
+) -> (u16, Arc<B771Upstream>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&[kind, flags]);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    /// 次のフレームの (種別, フラグ, ストリーム)。中身は読み捨てる
+    fn next(s: &mut impl Read) -> std::io::Result<(u8, u8, u32)> {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h)?;
+        let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+        s.read_exact(&mut payload)?;
+        Ok((h[3], h[4], u32::from_be_bytes([h[5], h[6], h[7], h[8]])))
+    }
+    fn serve<S: Read + Write>(
+        s: &mut S,
+        complete: bool,
+        state: &B771Upstream,
+    ) -> std::io::Result<()> {
+        s.read_exact(&mut [0u8; 24])?;
+        let mut out = Vec::new();
+        frame(&mut out, 4, 0, 0, b"");
+        s.write_all(&out)?;
+        s.flush()?;
+        let stream = loop {
+            let (kind, _, stream) = next(s)?;
+            if kind == 1 {
+                break stream;
+            }
+        };
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        out.clear();
+        // HPACK: `:status: 200` と、索引に入れない 2 つのフィールド
+        let head = b"\x88\x00\x0dcache-control\x0amax-age=60\x00\x0ccontent-type\x0atext/plain";
+        frame(&mut out, 1, 0x4, stream, head);
+        for i in 1..=B771_FRAMES {
+            let end = u8::from(complete && i == B771_FRAMES);
+            frame(&mut out, 0, end, stream, &[b'x'; B771_CHUNK]);
+        }
+        frame(&mut out, 6, 0, 0, b"b771sync");
+        s.write_all(&out)?;
+        s.flush()?;
+        loop {
+            if matches!(next(s)?, (6, 1, _)) {
+                return Ok(());
+            }
+        }
+    }
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let state = Arc::new(B771Upstream::default());
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let (tls, state) = (tls.clone(), shared.clone());
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let _ = s.set_nodelay(true);
+                match tls {
+                    Some(config) => {
+                        let conn = rustls::ServerConnection::new(config).unwrap();
+                        let mut s = rustls::StreamOwned::new(conn, s);
+                        let _ = serve(&mut s, complete, &state);
+                        s.conn.send_close_notify();
+                        let _ = s.flush();
+                    }
+                    None => {
+                        let _ = serve(&mut s, complete, &state);
+                        drop(s);
+                    }
+                }
+                state.closed.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, state)
+}
+
+/// B-771: `path` を取る。応答は `ended`（上流が接続を終えた）になるまで読まない（最長 10 秒）。HTTP/2 のクライアントは
+/// 受信のウィンドウ（64 KiB）を返さないので、veil は残りを持ったまま上流の終わりを見る。途中で切れた応答は `Err`
+fn b771_fetch(
+    proto: Proto,
+    ports: Ports,
+    path: &str,
+    ended: &dyn Fn() -> bool,
+) -> Result<HttpResponse, String> {
+    use std::io::{Read, Write};
+    if proto == Proto::H1 {
+        let e = |e: std::io::Error| e.to_string();
+        let mut s = connect_local(ports.clear, Duration::from_secs(5)).map_err(e)?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .map_err(e)?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).map_err(e)?;
+        wait_until(Duration::from_secs(10), ended);
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).map_err(e)?;
+        return parse_http1_response(&raw).map_err(e);
+    }
+    async fn wait_ended(ended: &dyn Fn() -> bool) {
+        for _ in 0..2000 {
+            if ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    fn response(head: http::response::Parts, body: Vec<u8>) -> HttpResponse {
+        let headers = head.headers.iter().map(|(n, v)| {
+            let value = String::from_utf8_lossy(v.as_bytes()).into_owned();
+            (n.as_str().to_string(), value)
+        });
+        HttpResponse {
+            status: head.status.as_u16(),
+            headers: headers.collect(),
+            body,
+        }
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let run = async {
+            if proto != Proto::H3 {
+                let tls = proto == Proto::H2Tls;
+                let port = if tls { ports.tls } else { ports.clear };
+                let mut client = h2_connect(tls, port).await?;
+                let req = h2_request(tls, port, "GET", path, &[]);
+                let (resp, _send) = client.send_request(req, true).map_err(|e| e.to_string())?;
+                wait_ended(ended).await;
+                let (head, mut body) = resp.await.map_err(|e| e.to_string())?.into_parts();
+                let mut out = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                    out.extend_from_slice(&chunk);
+                }
+                return Ok(response(head, out));
+            }
+            #[cfg(feature = "http3")]
+            {
+                use bytes::Buf;
+                let (_endpoint, mut send) = h3_connect(ports.tls).await?;
+                let req = h3_request(ports.tls, "GET", path, &[]);
+                let mut stream = send.send_request(req).await.map_err(|e| e.to_string())?;
+                stream.finish().await.map_err(|e| e.to_string())?;
+                wait_ended(ended).await;
+                let resp = stream.recv_response().await.map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.map_err(|e| e.to_string())? {
+                    let n = chunk.remaining();
+                    out.extend_from_slice(&chunk.copy_to_bytes(n));
+                }
+                Ok(response(resp.into_parts().0, out))
+            }
+            #[cfg(not(feature = "http3"))]
+            {
+                Err("http3 feature is disabled".to_string())
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .map_err(|_| "timed out".to_string())?
+    })
+}
+
+/// B-771: HTTP/2 の上流が応答の後にすぐ接続を閉じても、
+/// - END_STREAM まで届いた応答は、クライアントが後から読んでも全部届く（キャッシュにも全部入る）。
+/// - 途中で切れた応答（長さは分からない）は、どのプロトコルのクライアントにも完了として届かず、キャッシュにも入らない。
+///
+/// 以前は、応答のチャネルに入らない分と、切れたことの知らせを捨てていて、どちらも短い本文が正常に終わったように見えた
+#[test]
+fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (tls, ca) = upstream_tls_server_config(dir.path());
+    let mut tls = (*tls).clone();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = Arc::new(tls);
+    let ports = Ports::alloc();
+    let mut config = listeners_toml(ports, &cert, &key);
+    let mut upstreams = Vec::new();
+    for (name, over_tls, complete) in [
+        ("full-tls", true, true),
+        ("full-h2c", false, true),
+        ("cut-tls", true, false),
+        ("cut-h2c", false, false),
+    ] {
+        let (port, state) = b771_spawn_upstream(over_tls.then(|| tls.clone()), complete);
+        config.push_str(&if over_tls {
+            format!(
+                "\n[upstreams.\"{name}\"]\nservers = [{{ url = \"https://127.0.0.1:{port}\", http2 = \"on\" }}]\ntls_ca = \"{}\"\n",
+                tp(&ca)
+            )
+        } else {
+            format!(
+                "\n[upstreams.\"{name}\"]\nservers = [{{ url = \"http://127.0.0.1:{port}\", use_h2c = true }}]\n"
+            )
+        });
+        for (prefix, cache) in [
+            ("p", ""),
+            (
+                "k",
+                "[route.cache]\nenabled = true\nmethods = [\"GET\"]\ncacheable_statuses = [200]\n",
+            ),
+        ] {
+            config.push_str(&format!(
+                "\n[[route]]\n[route.conditions]\npath = \"/{prefix}/{name}/*\"\n[route.action]\ntype = \"Proxy\"\nupstream = \"{name}\"\n{cache}"
+            ));
+        }
+        upstreams.push((name, complete, state));
+    }
+    let veil = spawn_config(dir.path(), ports, &config);
+    let want = vec![b'x'; B771_FRAMES * B771_CHUNK];
+    for proto in all_protos() {
+        for (name, complete, state) in &upstreams {
+            for cached in [false, true] {
+                let prefix = if cached { "k" } else { "p" };
+                let path = format!("/{prefix}/{name}/{proto:?}");
+                for attempt in 1..=2 {
+                    let hits = state.hits.load(Ordering::SeqCst);
+                    let closed = state.closed.load(Ordering::SeqCst);
+                    // 2 回目のキャッシュのあるルートの完了した応答だけは、上流へ行かない
+                    let from_cache = *complete && cached && attempt == 2;
+                    let ended = || from_cache || state.closed.load(Ordering::SeqCst) > closed;
+                    let r = b771_fetch(proto, ports, &path, &ended);
+                    let ctx = || {
+                        let got = r.as_ref().map(|r| (r.status, r.body.len(), &r.headers));
+                        format!("{path} #{attempt}: {got:?}\n{}", veil.log())
+                    };
+                    if *complete {
+                        let r = r.as_ref().unwrap_or_else(|_| panic!("{}", ctx()));
+                        assert_eq!(r.status, 200, "{}", ctx());
+                        assert!(r.body == want, "the body was cut: {}", ctx());
+                        let hit = r.header("x-cache") == Some("HIT");
+                        assert_eq!(hit, from_cache, "{}", ctx());
+                    } else {
+                        assert!(
+                            !matches!(&r, Ok(r) if r.status == 200),
+                            "a cut-off response looks complete: {}",
+                            ctx()
+                        );
+                    }
+                    let asked = state.hits.load(Ordering::SeqCst) - hits;
+                    assert_eq!(asked, usize::from(!from_cache), "{}", ctx());
+                }
+            }
+        }
+    }
+    assert!(!veil.log().contains("panicked"), "{}", veil.log());
+}
