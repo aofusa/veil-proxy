@@ -3025,9 +3025,18 @@ fn b771_fetch(
                 let tls = proto == Proto::H2Tls;
                 let port = if tls { ports.tls } else { ports.clear };
                 let mut client = h2_connect(tls, port).await?;
-                let req = h2_request(tls, port, "GET", path, &[]);
-                let (resp, _send) = client.send_request(req, true).map_err(|e| e.to_string())?;
+                // キャッシュの無いルートへは、本文の終わりを後で送る POST にする: 見出しだけで中継が始まり、応答を溜めずに
+                // 流す経路を通る（本文の無い要求の応答は溜める）
+                let streamed = path.starts_with("/p/");
+                let method = if streamed { "POST" } else { "GET" };
+                let req = h2_request(tls, port, method, path, &[]);
+                let (resp, mut send) = client
+                    .send_request(req, !streamed)
+                    .map_err(|e| e.to_string())?;
                 wait_ended(ended).await;
+                if streamed {
+                    let _ = send.send_data(bytes::Bytes::from_static(b"x"), true);
+                }
                 let (head, mut body) = resp.await.map_err(|e| e.to_string())?.into_parts();
                 let mut out = Vec::new();
                 while let Some(chunk) = body.data().await {
