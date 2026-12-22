@@ -233,8 +233,10 @@ where
     // ストリームがあって待つときだけ 1 秒のタイマーを 1 本張って使い回す（I/O・要求ごとにタイマーを張らない）。
     let mut recv_sweep = std::pin::pin!(None::<crate::runtime::time::Sleep>);
     let mut stalled: Vec<u32> = Vec::new();
+    // 平文の出なかった読み取りの数（下の 4。ユーザー空間の TLS だけが数える。B-769）
+    let mut quiet_reads = 0u8;
 
-    loop {
+    'lap: loop {
         // 1. 各ストリームのレスポンスを送出（HPACK エンコードは送信順にここでのみ行う）。
         drive_h2_streams(conn, &mut streams, &mut drive_scratch).await?;
         // 2. 1 イテレーション 1 回のフラッシュ（複数ストリームの write_buf 合流を 1 回で送出）。
@@ -454,77 +456,94 @@ where
         //     drive へ戻り、回復したウィンドウで pending_body を直ちに送出する。
         // (c) それ以外（idle / `read_buf` 内の分割フレーム待ち）は `select2` で待機する。分割フレーム
         //     の続きは POLLIN で発火し、タスク出力は notify で発火する（Notify は取りこぼさない）。
-        let need_fill = if conn.has_stream_buffered_read_data() {
-            true
-        } else if processed_any {
-            // 進捗ありだが追加入力はまだ。drive へ戻る（fill しない）。
-            continue;
-        } else if streams.is_empty() && !conn.has_partial_frame() && conn.has_no_streams() {
-            // 処理中のストリームも分割フレームの続きも無い＝次の要求を待っているだけ（本文を溜めている
-            // 途中のストリームがあればここに来ない。B-274）。
-            // アイドルタイムアウト（B-119: 以前は無期限に待っていた）と graceful shutdown
-            // （F-187: `expire_idle_timeouts` で即座に満了）で GOAWAY を送って閉じる。
-            match timeout_idle(
-                IDLE_TIMEOUT,
-                true,
-                h2_select_readable_or_notify(conn.raw_fd(), &notify),
-            )
-            .await
-            {
-                Ok(readable) => readable,
-                Err(_) => {
-                    conn.close_with_goaway(http2::Http2ErrorCode::NoError, b"")
-                        .await;
-                    break;
+        'wait: loop {
+            let need_fill = if conn.has_stream_buffered_read_data() {
+                true
+            } else if processed_any {
+                // 進捗ありだが追加入力はまだ。drive へ戻る（fill しない）。
+                continue 'lap;
+            } else if streams.is_empty() && !conn.has_partial_frame() && conn.has_no_streams() {
+                // 処理中のストリームも分割フレームの続きも無い＝次の要求を待っているだけ（本文を溜めている
+                // 途中のストリームがあればここに来ない。B-274）。
+                // アイドルタイムアウト（B-119: 以前は無期限に待っていた）と graceful shutdown
+                // （F-187: `expire_idle_timeouts` で即座に満了）で GOAWAY を送って閉じる。
+                match timeout_idle(
+                    IDLE_TIMEOUT,
+                    true,
+                    h2_select_readable_or_notify(conn.raw_fd(), &notify),
+                )
+                .await
+                {
+                    Ok(readable) => readable,
+                    Err(_) => {
+                        conn.close_with_goaway(http2::Http2ErrorCode::NoError, b"")
+                            .await;
+                        break 'lap;
+                    }
                 }
-            }
-        } else {
-            // 処理中のストリームがある: 可読 or notify を待つ。可読なら fill する。
-            // 見回りは受信中のストリームか、応答をフロー制御で送れないストリーム（B-487）があるときだけ
-            // （応答を返しているだけならタイマーを張らない）
-            if recv_sweep.is_none() && (drive_scratch.send_blocked || conn.has_receiving_streams())
-            {
-                recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
-            }
-            match h2_select_readable_notify_or_sweep(
-                conn.raw_fd(),
-                &notify,
-                recv_sweep.as_mut().as_pin_mut(),
-            )
-            .await
-            {
-                H2Wake::Readable => true,
-                H2Wake::Notify => false,
-                H2Wake::Sweep => {
-                    recv_sweep.set(None);
-                    h2_reset_stalled_streams(conn, &mut streams, &mut stalled, &mut drive_scratch)
+            } else {
+                // 処理中のストリームがある: 可読 or notify を待つ。可読なら fill する。
+                // 見回りは受信中のストリームか、応答をフロー制御で送れないストリーム（B-487）があるときだけ
+                // （応答を返しているだけならタイマーを張らない）
+                if recv_sweep.is_none()
+                    && (drive_scratch.send_blocked || conn.has_receiving_streams())
+                {
+                    recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
+                }
+                match h2_select_readable_notify_or_sweep(
+                    conn.raw_fd(),
+                    &notify,
+                    recv_sweep.as_mut().as_pin_mut(),
+                )
+                .await
+                {
+                    H2Wake::Readable => true,
+                    H2Wake::Notify => false,
+                    H2Wake::Sweep => {
+                        recv_sweep.set(None);
+                        h2_reset_stalled_streams(
+                            conn,
+                            &mut streams,
+                            &mut stalled,
+                            &mut drive_scratch,
+                        )
                         .await?;
-                    continue;
+                        continue 'lap;
+                    }
                 }
-            }
-        };
+            };
 
-        if need_fill {
-            // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
-            match conn.fill_read_buf_ready().await {
-                Ok(_) => {}
-                Err(Http2Error::ConnectionClosed) => break,
-                Err(Http2Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(Http2Error::Io(ref e)) if is_connection_closed_error(e) => {
-                    debug!(
-                        "[HTTP/2] Connection closed by client (expected): {} (client: {})",
-                        e,
-                        client.ip()
-                    );
-                    break;
-                }
-                Err(e) => {
-                    let _ = conn
-                        .send_goaway(e.error_code(), e.to_string().as_bytes())
-                        .await;
-                    return Err(e);
+            if need_fill {
+                // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
+                match conn.fill_read_buf_ready().await {
+                    Ok(_) => {}
+                    Err(Http2Error::ConnectionClosed) => break 'lap,
+                    Err(Http2Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // 平文が出ていないのでストリームの状態は変わっていない: 1〜3 を通らずに待ちへ戻る
+                        if conn.reads_may_complete_inline() {
+                            quiet_reads = quiet_reads.wrapping_add(1);
+                            if quiet_reads % http2::QUIET_READS_PER_LAP != 0 {
+                                continue 'wait;
+                            }
+                        }
+                    }
+                    Err(Http2Error::Io(ref e)) if is_connection_closed_error(e) => {
+                        debug!(
+                            "[HTTP/2] Connection closed by client (expected): {} (client: {})",
+                            e,
+                            client.ip()
+                        );
+                        break 'lap;
+                    }
+                    Err(e) => {
+                        let _ = conn
+                            .send_goaway(e.error_code(), e.to_string().as_bytes())
+                            .await;
+                        return Err(e);
+                    }
                 }
             }
+            break;
         }
     }
 

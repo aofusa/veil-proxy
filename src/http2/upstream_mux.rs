@@ -31,7 +31,7 @@ use ftlog::{debug, warn};
 use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder, FrameHeader};
 use crate::http2::hpack::{HeaderField, HpackDecoder, HpackEncoder};
 use crate::http2::settings::defaults;
-use crate::http2::NameSlot;
+use crate::http2::{NameSlot, QUIET_READS_PER_LAP};
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt, BufferedReadState};
 use crate::stream_channel::{channel, Notify, Receiver, Sender, TryRecv, TrySendError};
@@ -477,8 +477,11 @@ where
     let mut idle_since: Option<Instant> = None;
     let mut eof = false;
 
+    // 平文の出なかった読み取りの数（下の 5。ユーザー空間の TLS だけが数える）
+    let mut quiet_reads = 0u8;
+
     let _result: Result<(), ConnError> = async {
-        loop {
+        'lap: loop {
             // 1. 受信済みの完全フレームを処理し、ストリームを駆動して送信キューを作る。
             {
                 let mut g = sh.inner.borrow_mut();
@@ -535,35 +538,48 @@ where
                 }
             }
 
-            // 4. 待つ: ソケット可読 / 新規ストリーム・キャンセル / 要求本文 / 応答チャネルの空き。
-            if !io.has_buffered_read_data() {
-                let woke = wait_for_work(&sh, fd, idle_deadline).await;
-                if !woke {
-                    continue; // 本文・チャネルの空き・notify・タイマー → 1 へ。
-                }
-            }
-
-            // 5. 読む（可読になっている / TLS の復号済み平文がある）。平文の出ない TLS のレコード（KeyUpdate・
-            //    NewSessionTicket）だけなら、読み取りの中で次の平文を待たずに `WouldBlock` で戻る（B-769。待つと、新しい
-            //    ストリームの HEADERS も本文も書けず、アイドルの期限も働かなかった）。
-            let (res, buf) = io.read_ready(std::mem::take(&mut scratch)).await;
-            scratch = buf;
-            match res {
-                Ok(0) => {
-                    eof = true;
-                }
-                Ok(n) => {
-                    if rs.start > 0 && rs.start == rs.buf.len() {
-                        rs.buf.clear();
-                        rs.start = 0;
+            'wait: loop {
+                // 4. 待つ: ソケット可読 / 新規ストリーム・キャンセル / 要求本文 / 応答チャネルの空き。
+                if !io.has_buffered_read_data() {
+                    let woke = wait_for_work(&sh, fd, idle_deadline).await;
+                    if !woke {
+                        continue 'lap; // 本文・チャネルの空き・notify・タイマー → 1 へ。
                     }
-                    rs.buf.extend_from_slice(&scratch[..n]);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => {
-                    debug!("[h2-upstream] read error: {}", e);
-                    return Err(ConnError);
+
+                // 5. 読む（可読になっている / TLS の復号済み平文がある）。平文の出ない TLS のレコード（KeyUpdate・
+                //    NewSessionTicket）だけなら、読み取りの中で次の平文を待たずに `WouldBlock` で戻る（B-769。待つと、新しい
+                //    ストリームの HEADERS も本文も書けず、アイドルの期限も働かなかった）。
+                let (res, buf) = io.read_ready(std::mem::take(&mut scratch)).await;
+                scratch = buf;
+                match res {
+                    Ok(0) => {
+                        eof = true;
+                    }
+                    Ok(n) => {
+                        if rs.start > 0 && rs.start == rs.buf.len() {
+                            rs.buf.clear();
+                            rs.start = 0;
+                        }
+                        rs.buf.extend_from_slice(&scratch[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // 平文が出ていないのでストリームの状態は変わっていない: 1〜3 を通らずに待ちへ戻る（途中までの
+                        // レコードごとに通ると、大きな応答で 1 レコードにつき数周になる）
+                        if io.reads_may_complete_inline() {
+                            quiet_reads = quiet_reads.wrapping_add(1);
+                            if quiet_reads % QUIET_READS_PER_LAP != 0 {
+                                scratch.clear();
+                                continue 'wait;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!("[h2-upstream] read error: {}", e);
+                        return Err(ConnError);
+                    }
                 }
+                break;
             }
             scratch.clear();
         }
@@ -2105,6 +2121,95 @@ mod tests {
             "the idle connection was not closed at its idle timeout"
         );
         drop(upstream);
+    }
+
+    /// B-769: 平文の出ない読み取りが途切れずに続く（常に可読で、待ちが通知・期限を見る番が来ない）接続の代わり。
+    /// `has_buffered_read_data` が真なので待たずに読み、読み取りは毎回 `WouldBlock`
+    struct NeverPlaintext {
+        fd: UnixStream,
+        reads: Rc<Cell<usize>>,
+        written: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl AsRawFd for NeverPlaintext {
+        fn as_raw_fd(&self) -> crate::runtime::handle::RawFd {
+            self.fd.as_raw_fd()
+        }
+    }
+
+    impl BufferedReadState for NeverPlaintext {
+        fn has_buffered_read_data(&self) -> bool {
+            true
+        }
+    }
+
+    impl AsyncReadRent for NeverPlaintext {
+        fn reads_may_complete_inline(&self) -> bool {
+            true
+        }
+
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            self.reads.set(self.reads.get() + 1);
+            crate::runtime::yield_now().await;
+            (Err(std::io::ErrorKind::WouldBlock.into()), buf)
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for NeverPlaintext {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            let n = buf.bytes_init();
+            // SAFETY: IoBuf の契約で、read_ptr から bytes_init バイトは初期化済み
+            let data = unsafe { std::slice::from_raw_parts(buf.read_ptr(), n) };
+            self.written.borrow_mut().extend_from_slice(data);
+            (Ok(n), buf)
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// B-769: 平文の出ない読み取りの後は待ちへ直接戻るが、それが途切れずに続いても、開いたストリームの HEADERS は
+    /// [`QUIET_READS_PER_LAP`] 回のうちに書かれる
+    #[test]
+    fn b769_endless_records_without_plaintext_do_not_starve_a_request() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        run(async move {
+            let (fd, _peer) = UnixStream::pair().unwrap();
+            let reads = Rc::new(Cell::new(0));
+            let written = Rc::new(RefCell::new(Vec::new()));
+            let io = NeverPlaintext {
+                fd,
+                reads: reads.clone(),
+                written: written.clone(),
+            };
+            let mux = H2Mux::start(io, true, Duration::from_secs(600));
+            // プリフェースを書き終えて、読み取りの続きに入ってから開く
+            while reads.get() < 3 {
+                crate::runtime::yield_now().await;
+            }
+            let (before, at) = (written.borrow().len(), reads.get());
+            let _stream = mux.open(b"GET", b"/", b"up", std::iter::empty(), true);
+            let limit = usize::from(QUIET_READS_PER_LAP) + 1;
+            while written.borrow().len() == before && reads.get() <= at + limit {
+                crate::runtime::yield_now().await;
+            }
+            out_tx.send(written.borrow().len() > before).unwrap();
+        });
+        assert!(
+            out_rx.recv().unwrap(),
+            "the request was not written while the reads kept returning no plaintext"
+        );
     }
 
     /// B-771: 上流が応答を送った後の、接続の終え方

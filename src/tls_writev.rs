@@ -371,9 +371,15 @@ pub(crate) fn write_tls_now(fd: RawFd, conn: &mut impl TlsWriteSink) -> io::Resu
 /// B-769: 平文の出ないレコードを取り込んだ後、rustls が返したいもの（KeyUpdate への返事・TLS 1.2 の再ハンドシェイクの断り）を、
 /// 待たずに書けるだけ書く。rustls は KeyUpdate への返事を次の書き込みの前まで手元に持つ（RFC 8446 §4.6.3 はそれでよい）ので、
 /// 空の書き込みで送信待ちへ移す（レコードは増えない）。書き切れない分は rustls に残り、次の書き込みが先に送る。失敗しても
-/// ここでは何もしない（閉じた接続は次の読み取りが見つける）
+/// ここでは何もしない（閉じた接続は次の読み取りが見つける）。
+///
+/// 送信待ちが残っている間は、次の返事を移さない。rustls が手元に持つ返事は 1 つだけで、その間の KeyUpdate には返事を増やさない
+/// （まとめて 1 つで答えてよい）。移し続けると、読まない相手が KeyUpdate を送るだけで送信待ちが上限なく伸びる（rustls の上限は
+/// 平文の書き込みにしか掛からない）
 pub(crate) fn answer_records_now<D>(fd: RawFd, conn: &mut rustls::ConnectionCommon<D>) {
-    let _ = conn.writer().write(&[]);
+    if !conn.wants_write() {
+        let _ = conn.writer().write(&[]);
+    }
     while conn.wants_write() {
         if !matches!(conn.write_tls(&mut no_wait_writer(fd)), Ok(n) if n > 0) {
             break;
@@ -935,10 +941,11 @@ mod plaintext_pair_tests {
 
 #[cfg(all(test, unix))]
 mod close_notify_tests {
+    use super::answer_records_now;
     use super::read_tls_all;
     use super::read_tls_all_tests::pair_until_client_finished;
     use super::send_close_notify_now;
-    use std::io;
+    use std::io::{self, Read as _, Write as _};
 
     /// メモリ上でハンドシェイクを終わらせる（クライアントの Finished をサーバへ、サーバの残り（TLS 1.3 のチケット）を
     /// クライアントへ渡す）。
@@ -982,6 +989,74 @@ mod close_notify_tests {
                 return out;
             }
             out.extend_from_slice(&chunk[..n as usize]);
+        }
+    }
+
+    /// B-769: 読まない相手が KeyUpdate（と、rustls の回数の制限を戻す平文）を送り続けても、送信待ちの返事は溜まらない。
+    /// 相手が読み始めたら、残りの返事と平文が順に届いて復号できる
+    #[test]
+    fn unread_key_update_answers_do_not_pile_up() {
+        const ROUNDS: usize = 300;
+        let (mut client, mut server) = established_pair();
+        let (tx, rx) = socketpair(true);
+        // SAFETY: tx は上で作った有効なソケット。フラグを読んで O_NONBLOCK を足すだけ
+        unsafe {
+            let flags = libc::fcntl(tx, libc::F_GETFL, 0);
+            assert_eq!(libc::fcntl(tx, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+        }
+        // 送信のバッファを一杯にする（相手は読まない）。最後は 1 バイトずつ詰める（BSD は大きな書き込みを、空きが少し残って
+        // いても断る。残すと返事が何十個も入る）
+        let junk = [0u8; 4096];
+        let mut filled = 0;
+        for len in [junk.len(), 1] {
+            loop {
+                // SAFETY: junk は len バイト以上読める。tx は有効なソケット
+                let n = unsafe { libc::write(tx, junk.as_ptr().cast(), len) };
+                if n < 0 {
+                    assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+                filled += n as usize;
+            }
+        }
+        let feed = |client: &mut rustls::ClientConnection,
+                    server: &mut rustls::ServerConnection| {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            read_tls_all(server, &wire).unwrap();
+        };
+        let mut most = 0;
+        let mut byte = [0u8; 4];
+        for _ in 0..ROUNDS {
+            client.refresh_traffic_keys().unwrap();
+            feed(&mut client, &mut server);
+            answer_records_now(tx, &mut server);
+            most = most.max(server.process_new_packets().unwrap().tls_bytes_to_write());
+            client.writer().write_all(b"x").unwrap();
+            feed(&mut client, &mut server);
+            assert_eq!(server.reader().read(&mut byte).unwrap(), 1);
+        }
+        // 返事 1 つは 30 バイトほど
+        assert!(
+            most < 256,
+            "{most} bytes of answers are waiting to be written after {ROUNDS} key updates"
+        );
+        // 相手が読み始める
+        let mut wire = read_available(rx);
+        answer_records_now(tx, &mut server);
+        server.writer().write_all(b"done").unwrap();
+        super::write_tls_now(tx, &mut server).unwrap();
+        assert!(!server.wants_write());
+        wire.extend_from_slice(&read_available(rx));
+        read_tls_all(&mut client, &wire[filled..]).unwrap();
+        assert_eq!(client.reader().read(&mut byte).unwrap(), 4);
+        assert_eq!(&byte, b"done");
+        // SAFETY: 上で作った 2 つの fd を 1 度ずつ閉じる
+        unsafe {
+            libc::close(tx);
+            libc::close(rx);
         }
     }
 

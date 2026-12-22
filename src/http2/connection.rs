@@ -604,6 +604,12 @@ where
         self.end_fill(result, view)
     }
 
+    /// 中の接続のとおり（ユーザー空間の TLS だけが `true`。B-769）
+    #[inline]
+    pub(crate) fn reads_may_complete_inline(&self) -> bool {
+        self.stream.reads_may_complete_inline()
+    }
+
     /// 読み込み先のビュー（バッファの末尾 `buf_end` 以降）を用意する
     #[inline]
     fn begin_fill(&mut self) -> OffsetBufMut {
