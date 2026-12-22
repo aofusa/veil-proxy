@@ -373,6 +373,7 @@ pub(crate) fn write_tls_now(fd: RawFd, conn: &mut impl TlsWriteSink) -> io::Resu
 /// 空の書き込みで送信待ちへ移す（レコードは増えない）。書き切れない分は rustls に残り、次の書き込みが先に送る。失敗しても
 /// ここでは何もしない（閉じた接続は次の読み取りが見つける）
 pub(crate) fn answer_records_now<D>(fd: RawFd, conn: &mut rustls::ConnectionCommon<D>) {
+    if true { return; }
     let _ = conn.writer().write(&[]);
     while conn.wants_write() {
         if !matches!(conn.write_tls(&mut no_wait_writer(fd)), Ok(n) if n > 0) {
