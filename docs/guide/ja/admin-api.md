@@ -14,7 +14,7 @@ Admin APIは設定可能なプレフィックス（デフォルト: `/__admin`�
 |---------|------|------|
 | `GET` | `/__admin/config` | 現在の設定をJSONダンプ（secretはマスク） |
 | `GET` | `/__admin/stats` | ランタイム統計（`{"uptime_secs":N}`: 起動からの秒数） |
-| `GET` | `/__admin/vds` | VDS クライアントの状態: 接続・制御プレーン・適用中の版・最後の NACK の理由・回数（VDS 無効時は `{"enabled":false}`） |
+| `GET` | `/__admin/vds` | VDS クライアントの状態: 接続・制御プレーン・適用中の版・最後の NACK の理由・回数・配信された実行時の値のうち効いているものとローカルの上書きに隠れたもの（VDS 無効時は `{"enabled":false}`） |
 | `POST` | `/__admin/reload` | 設定ホットリロードをトリガー |
 | `POST` | `/__admin/tls/reload` | 証明書と秘密鍵のファイルを読み直す（`[tls]` を設定していれば `auto_reload` の値にかかわらず動作。TLS を設定していないと `409`） |
 | `POST` | `/__admin/cache/purge` | キャッシュPurge（詳細は下記参照） |

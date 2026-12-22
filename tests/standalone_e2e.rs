@@ -1671,6 +1671,176 @@ retry_max_ms = 500
     drop(cp2);
 }
 
+/// F-391: 制御プレーンから実行時の値（`Runtime`）を配る。`blocked_ips` を配ると新しい接続から断られ、消すと戻る。
+/// 表の外・`[vds] runtime_keys` の外のキーは、名前の入った NACK になり、同じスナップショットのほかの値も入らない。
+#[cfg(feature = "vds")]
+#[test]
+fn f391_vds_runtime_values_grpc() {
+    vds_runtime_values("grpc");
+}
+
+#[cfg(feature = "vds")]
+#[test]
+fn f391_vds_runtime_values_rest() {
+    vds_runtime_values("rest");
+}
+
+#[cfg(feature = "vds")]
+fn vds_runtime_values(transport: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, "[runtime.prometheus]\nenabled = true\n").unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let cp_port = free_port();
+    let _cp = spawn_vds_control_plane(VdsControlPlane::Rust, &snap, cp_port, &token, None);
+
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[admin]
+enabled = true
+secret = "adm"
+allowed_ips = ["127.0.0.1"]
+[prometheus]
+path = "/metrics"
+allowed_ips = ["127.0.0.1"]
+[vds]
+enabled = true
+transport = "{transport}"
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+token_file = "{token}"
+poll_timeout_secs = 5
+retry_initial_ms = 100
+retry_max_ms = 1000
+runtime_keys = ["security.blocked_ips", "prometheus.enabled"]
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "local"
+"#,
+        token = tp(&token),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(port, Duration::from_secs(20)),
+        "{}",
+        veil.log()
+    );
+    // ファイルのルートで応答するか（断られた接続は、応答が無い）
+    let served = || {
+        http1_get(port, "/x")
+            .map(|r| r.status == 200 && r.text() == "local")
+            .unwrap_or(false)
+    };
+    // メトリクスのエンドポイントが開いているか（閉じていれば、同じパスがファイルのルートに当たる）
+    let metrics = || {
+        http1_get(port, "/metrics")
+            .map(|r| r.text().contains("veil_proxy_vds_connected 1"))
+            .unwrap_or(false)
+    };
+    let admin_vds = || {
+        http1_request(
+            port,
+            "GET",
+            "/__admin/vds",
+            &[("Authorization", "Bearer adm")],
+            b"",
+        )
+        .map(|r| r.text())
+        .unwrap_or_default()
+    };
+    let cp_status = || {
+        http1_request(
+            cp_port,
+            "GET",
+            "/v1/status",
+            &[("Authorization", "Bearer s3cret")],
+            b"",
+        )
+        .map(|r| r.text())
+        .unwrap_or_default()
+    };
+    let wait = Duration::from_secs(20);
+
+    // Runtime だけのスナップショット: 値が効き、ルートはファイルのまま
+    assert!(
+        wait_until(wait, metrics),
+        "{transport}: prometheus.enabled not applied: {}; log:\n{}",
+        admin_vds(),
+        veil.log()
+    );
+    assert!(served(), "{transport}: the routes of the file must stay");
+    let s = admin_vds();
+    assert!(
+        s.contains(r#""runtime":["prometheus.enabled"]"#) && s.contains(r#""overridden":[]"#),
+        "{transport}: /__admin/vds: {s}"
+    );
+
+    // blocked_ips を配ると、新しい接続から断られる
+    replace_file_atomically(&snap, "[runtime.security]\nblocked_ips = [\"127.0.0.1\"]\n");
+    assert!(
+        wait_until(wait, || !served()) && !served() && !served(),
+        "{transport}: blocked_ips not applied; log:\n{}",
+        veil.log()
+    );
+
+    // 消すと戻る（前に配った prometheus.enabled も、ファイルの値〈無効〉へ戻っている）
+    replace_file_atomically(&snap, "[runtime]\n");
+    assert!(
+        wait_until(wait, served),
+        "{transport}: blocked_ips stayed after its removal; log:\n{}",
+        veil.log()
+    );
+    assert!(!metrics(), "{transport}: prometheus.enabled stayed");
+    let s = admin_vds();
+    assert!(
+        s.contains(r#""runtime":[]"#) && s.contains(r#""updates_nacked":0"#),
+        "{transport}: /__admin/vds after the removal: {s}"
+    );
+
+    // 許していないキー・表に無いキー: 名前の入った NACK。同じスナップショットの許したキーも入らない
+    for (table, key) in [
+        (
+            "[runtime.security]\npath_normalization = \"off\"\n",
+            "security.path_normalization",
+        ),
+        ("[runtime.server]\nthreads = 4\n", "server.threads"),
+    ] {
+        replace_file_atomically(
+            &snap,
+            &format!("[runtime.prometheus]\nenabled = true\n{table}"),
+        );
+        assert!(
+            wait_until(wait, || cp_status().contains(key)),
+            "{transport}: no NACK naming {key}: {}; log:\n{}",
+            cp_status(),
+            veil.log()
+        );
+        let s = admin_vds();
+        assert!(
+            s.contains(key) && s.contains(r#""runtime":[]"#),
+            "{transport}: /__admin/vds after the NACK of {key}: {s}"
+        );
+        assert!(
+            served() && !metrics(),
+            "{transport}: the refused snapshot ({key}) changed something"
+        );
+    }
+}
+
 /// F-211: `initial_fetch_timeout_ms` の間は最初のスナップショットが届くまでリスナーを開かない。
 /// 期限を過ぎたらファイルの設定で開始する。
 #[cfg(feature = "vds")]

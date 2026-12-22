@@ -3054,7 +3054,7 @@ watch = false
 # 受け取ったスナップショットは route 配列と upstreams 表を丸ごと置き換え（config.toml のルートは
 # マージされません）、通常のリロード経路（検証 → ArcSwap）で無停止に適用されます。検証に失敗した
 # スナップショットは拒否（NACK）され、前の設定のまま動きます。listen・TLS・[[l4]] など
-# route / upstreams 以外は変更できません（再起動が必要）。
+# route / upstreams 以外は変更できません。例外は下の runtime_keys で許した実行時の値だけです。
 # 優先順位: config.toml < VDS < 環境変数 VEIL_OVERRIDE_<n> < CLI --override
 # `vds` feature が必要です（full に含まれます）。[vds] は起動時に読まれ、SIGHUP では反映されません。
 # 詳細は docs/guide/vds.md。参照制御プレーンは tools/vds/server（Rust、gRPC + REST）と
@@ -3100,6 +3100,12 @@ watch = false
 # # 降格先が読める必要がある。読めないと待ちの間のスナップショットは全部 NACK になり、期限の後にログ
 # # 「no snapshot within initial_fetch_timeout_ms」を出してファイルの設定で始める
 # initial_fetch_timeout_ms = 0
+# # 制御プレーンが変えてよい実行時の値のキー（既定は空 = 何も変えられない）。書けるのは次の 4 つだけで、ほかのキーは
+# # 設定の誤りになる（サンドボックス・権限・待ち受け・TLS・[admin]・[vds] 自身・ファイルのパスは配れない）:
+# #   security.blocked_ips / security.path_normalization / security.escaped_slashes / prometheus.enabled
+# # 許したキーは弱める向き（blocked_ips を空にする・正規化を切る）にも変えられる。ここに無いキーを含むスナップショットは
+# # 全体を NACK する。配られなくなった値はこのファイルの値へ戻る。VEIL_OVERRIDE_<n>・--override の値が勝つ
+# runtime_keys = []                       # 例: ["security.blocked_ips"]
 #
 # 状態は Prometheus（veil_proxy_vds_connected・veil_proxy_vds_applied_info{version_info}・
 # veil_proxy_vds_updates_total{result="applied|rejected"}・veil_proxy_vds_last_update_timestamp_seconds）と

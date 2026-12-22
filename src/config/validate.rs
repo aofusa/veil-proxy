@@ -389,6 +389,10 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_ip_list("[security] blocked_ips", &config.security.blocked_ips)?;
     validate_sandbox_namespaces(&config.security)?;
+    // F-391: 配れないキーを許す設定は誤り
+    #[cfg(feature = "vds")]
+    crate::vds::validate_runtime_keys(&config.vds.runtime_keys)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // B-322: OTLP のエクスポータは TLS を持たない（https:// を平文で送らない。F37）
     if config.opentelemetry.enabled
         && config

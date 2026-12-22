@@ -46,6 +46,7 @@ token_file = "/etc/veil/vds/token"
 | `max_response_bytes` | `16777216` | これを超える応答（gRPC はメッセージ）は拒否する（16 MiB） |
 | `max_resources` | `10000` | これを超える数のリソースを持つスナップショットは拒否する |
 | `initial_fetch_timeout_ms` | `0` | 起動時、最初のスナップショットを適用するまでリスナーを開かずに待つ上限（`0` は待たない）。期限を過ぎたらファイルの設定で開始します。VDS を始められないとき（`[vds]` の誤り、`ca_cert`・`client_cert`・`client_key` を読めない〈ログに `[VDS] TLS setup failed`〉）は、どちらの `transport` でも待たずに、すぐにファイルの設定で開始します。待っている間に VDS のスレッドが止まったら、ログに出して、期限を待たずにファイルの設定で開始します。待っている間に停止（SIGTERM・SIGINT、ライブラリでは `veil::shutdown()`）を受けると、リスナーを開かずに、通常の停止と同じく終わります（終了コード 0）。古いルートで要求を受けてはいけない Kubernetes のサイドカー向け |
+| `runtime_keys` | `[]` | 制御プレーンがこのノードで変えてよい[実行時の値](#実行時の値)のキー。例 `["security.blocked_ips"]`。空なら何も変えられない。VDS で配れないキーを書くと設定の誤りになる（起動せず、`veil -t` も報告する） |
 
 VDS も設定の一部なので、`VEIL_OVERRIDE_<n>` と `--override` が使えます
 （[起動・運用](running.md#環境変数による設定の上書きveil_override_n)を参照）。例: `VEIL_OVERRIDE_1='vds.server = "http://cp:18000"'`。
@@ -65,25 +66,66 @@ VDS が有効なとき、クライアントの状態を Prometheus（`[prometheu
 
 ```json
 {"enabled":true,"connected":true,"server":"http://cp-1:18000","version_info":"3f2a9c1d04b7e612",
- "last_error":null,"updates_acked":4,"updates_nacked":1,"last_update_unix":1791700000}
+ "last_error":null,"updates_acked":4,"updates_nacked":1,"last_update_unix":1791700000,
+ "runtime":["security.blocked_ips"],"overridden":["prometheus.enabled"]}
 ```
 
-`last_error` は最後に拒否したスナップショットの理由（または最後の接続エラー）です。VDS が無効なら
-`{"enabled":false}` を返します。
+`last_error` は最後に拒否したスナップショットの理由（または最後の接続エラー）です。`runtime` は、配信された[実行時の値](#実行時の値)の
+うち効いているキー、`overridden` は、配信されたのにローカルの上書き（`VEIL_OVERRIDE_<n>`・`--override`、ライブラリではアプリの設定）が
+別の値にしているため効いていないキーです。VDS が無効なら `{"enabled":false}` を返します。
 
 ## スナップショットで制御できるもの
 
-スナップショットはルートとアップストリームの **完全な** 集合（State-of-the-World）です。差分ではなく、毎回前のものを置き換えます。
+スナップショットはルート・アップストリーム・実行時の値の **完全な** 集合（State-of-the-World）です。差分ではなく、毎回前のものを置き換えます。
 
 - `[[route]]` は全体が置き換わります。`config.toml` のルートは **マージされません**。ルートを含むスナップショットを受け取っている間、
   `config.toml` のルートは使われません。フォールバックが要るなら、スナップショットに含めてください。
 - `[upstreams.<name>]` も同様に全体が置き換わります。
 - ルートだけを含むスナップショットは `config.toml` の `upstreams` に触れません（逆も同じ）。
-- **空のスナップショット**（`"resources": []`）は「ルートもアップストリームも無し」を意味し、両方を空にします。
+- [実行時の値](#実行時の値)はキー 1 つずつの上書きです。次のスナップショットに無くなったキーは `config.toml` の値へ戻ります。
+- **空のスナップショット**（`"resources": []`）は「ルートもアップストリームも無し」を意味し、両方を空にします。実行時の値だけを配る
+  制御プレーンが値を取り消すときは、空のスナップショットではなく、キーの無い `Runtime` のリソースを送ってください。
 - 最初のスナップショットを受け取るまで（および制御プレーンに届かない間）は、`config.toml` と最後に適用したスナップショットで動き続けます。
 
-**VDS では変更できないもの**（再起動が必要）: `[server]` のリスナー、`[tls]`、`[[l4]]`、`[security]` などその他すべてのセクション。
-置き換わるのは `route` と `upstreams` だけです。
+**VDS では変更できないもの**: `[server]` のリスナー、`[tls]`、`[[l4]]` などその他すべてのセクションとキー。例外は、このノードが
+許した下の実行時の値だけです。
+
+### 実行時の値
+
+`Runtime` のリソースは、いくつかの全体の設定を、再起動も SIGHUP も無しで変えます。守りは 2 段で、両方にあるキーだけが配れます。
+
+1. **veil が配れるキー**（veil の中で固定）:
+
+   | キー | 変えたときの効き方 |
+   |------|--------------------|
+   | `security.blocked_ips` | そのアドレスからの新しい TCP の接続・HTTP/3 の接続・UDP のセッションを断る。開いている接続はそのまま |
+   | `security.path_normalization` | 次の要求から効く |
+   | `security.escaped_slashes` | 次の要求から効く |
+   | `prometheus.enabled` | メトリクスのエンドポイントを開閉し、記録も始める・止める。`path`・`allowed_ips` はローカルのまま |
+
+2. **このノードが許すキー**: ローカルの設定の `[vds] runtime_keys`。既定は空なので、キーを書くまで制御プレーンは何も変えられません。
+   `[vds]` は起動時にだけ読み、配信もできないので、制御プレーンがこの一覧を広げることはできません。
+
+```toml
+[vds]
+enabled = true
+server = "https://cp.example.com:18000"
+runtime_keys = ["security.blocked_ips"]
+```
+
+- それ以外のキーが 1 つでもあると、スナップショット全体を拒否します。NACK にキーの名前が出て、動いている設定はそのままです
+  （そのスナップショットのルート・アップストリーム・ほかの値も適用しません）。値の型が違うとき、検証を通らないときも同じです。
+- **許したキーは、どちらの向きにも変えられます。** `security.blocked_ips` を許した制御プレーンは一覧を空にもでき、
+  `security.path_normalization` を許した制御プレーンは正規化を切れます（ルートのパスの検査が弱くなります）。制御プレーンに
+  任せてよいキーだけを書いてください。
+- 配信された値は、そのキーの値の全体を置き換えます。VDS の `security.blocked_ips` は `config.toml` の一覧に足すのではなく、一覧を
+  置き換えます。同じセクションのほかのキーはローカルの値のままです。
+- **ローカルの上書きが勝ちます。** `VEIL_OVERRIDE_<n>` と `--override` は、配信された値の上に当たります。隠れたキーは
+  [管理 API](#状態-メトリクスと管理-api) の `overridden` に出ます。
+
+次の設定は、`runtime_keys` に何を書いても配れません。サンドボックスと権限（seccomp・Landlock・名前空間のサンドボックス・capability mode・
+unveil・pledge・特権の降格・`chroot_dir`）、`[server]`・`[[listener]]`・`[[l4]]`・`[http3]`・`[tls]`・`[tls_client]`・`[vds]`・`[acme]`・
+`[admin]`、ファイルのパスを取るキー。
 
 ### 優先順位
 
@@ -111,6 +153,8 @@ service VeilDiscoveryService {
 }
 message DiscoveryRequest  { string version_info = 1; Node node = 2; string type_url = 3;
                             string response_nonce = 4; ErrorDetail error_detail = 5; }
+message Node { string id = 1; string cluster = 2; string user_agent_name = 3; string user_agent_version = 4;
+               repeated string supported_types = 5; }
 message DiscoveryResponse { string version_info = 1; string nonce = 2; string type_url = 3;
                             repeated Resource resources = 4; }
 message Resource { string type_url = 1; string name = 2; string json = 3; }
@@ -141,7 +185,12 @@ TLS + ALPN `h2`（`https://`）で開きます（veil 自身の HTTP/2 クライ
     "id": "edge-1",
     "cluster": "prod",
     "user_agent_name": "veil",
-    "user_agent_version": "0.11.0"
+    "user_agent_version": "0.11.0",
+    "supported_types": [
+      "type.veil.dev/veil.v1.Route",
+      "type.veil.dev/veil.v1.Upstream",
+      "type.veil.dev/veil.v1.Runtime"
+    ]
   },
   "type_url": "type.veil.dev/veil.v1.Snapshot",
   "response_nonce": "17",
@@ -152,7 +201,7 @@ TLS + ALPN `h2`（`https://`）で開きます（veil 自身の HTTP/2 クライ
 | フィールド | 意味 |
 |------------|------|
 | `version_info` | 最後に **適用に成功した** バージョン。最初のスナップショットの前は空文字 |
-| `node` | `id`（`node_id`）・`cluster`・veil のバージョン（`user_agent_*`） |
+| `node` | `id`（`node_id`）・`cluster`・veil のバージョン（`user_agent_*`）・`supported_types`（この veil が解釈できるリソースの種類）。veil は知らない種類を 1 つでも含むスナップショットを全体で拒否するので、一覧に無い種類は送らないでください。一覧を送らない veil が解釈できるのは `Route` と `Upstream` だけです。ノードがどの実行時の値を許しているかは、この一覧では分かりません |
 | `type_url` | 常に `type.veil.dev/veil.v1.Snapshot` |
 | `response_nonce` | このクライアントが最後に処理した（適用または拒否した）応答の `nonce`。最初は空 |
 | `poll_timeout_secs` | サーバがこの要求を保留してよい最長時間 |
@@ -193,8 +242,9 @@ TLS + ALPN `h2`（`https://`）で開きます（veil 自身の HTTP/2 クライ
 |---------|------|
 | `type.veil.dev/veil.v1.Route` | `[[route]]` 1 件。TOML と同じ形の JSON（`conditions`・`action`・`security` など）。`name` フィールドは無視される |
 | `type.veil.dev/veil.v1.Upstream` | `[upstreams.<name>]` 1 件。必須の `name` がテーブル名で、残りのフィールドがテーブルの内容（`servers`・`algorithm` など） |
+| `type.veil.dev/veil.v1.Runtime` | [実行時の値](#実行時の値)。TOML と同じ入れ子で書く: `{"security": {"blocked_ips": ["203.0.113.0/24"]}}`。1 つのスナップショットに 1 つまで。`name` フィールドは無視される |
 
-JSON の `null` は取り除かれます（TOML に null は無いため）。未知の `@type`、オブジェクトでないリソース、`name` の無いアップストリーム、
+JSON の `null` は取り除かれます（TOML に null は無いため）。未知の `@type`、オブジェクトでないリソース、`name` の無いアップストリーム、2 つ目の `Runtime`、
 `max_resources` を超える数のリソースがあると、スナップショット全体が拒否されます。`Route` リソースの並びが評価順（先頭から一致したものを採用）で、
 ファイルの場合と同じです。
 
@@ -307,6 +357,8 @@ python3 tools/vds/vds_server.py --snapshot snapshot.toml --listen 0.0.0.0:18000 
 ```
 
 スナップショットは `[[route]]` と `[upstreams.<name>]` だけを `config.toml` とまったく同じ書式で書いた TOML ファイルです。
+Rust のサーバは、`[runtime]` の下に書いた[実行時の値](#実行時の値)も送ります（例: `[runtime.security]` に
+`blocked_ips = ["203.0.113.0/24"]`）。取り消すときは、空の `[runtime]` のテーブルを残してください。
 
 ```toml
 [upstreams.api]

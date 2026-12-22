@@ -11,8 +11,9 @@
 //!   `version_info` と `error_detail` を送る（NACK）。前の設定はそのまま残る。
 //!
 //! 受け取ったリソース（`type.veil.dev/veil.v1.Route` = `[[route]]`、`type.veil.dev/veil.v1.Upstream` =
-//! `[upstreams.<name>]`）は 1 個のスナップショットとして「VDS オーバーレイ」に置き、設定ロードの単一
-//! チョークポイント（`config_override::apply_to_toml_str`）で `route` 配列・`upstreams` 表を置き換える。
+//! `[upstreams.<name>]`、`type.veil.dev/veil.v1.Runtime` = 実行時の値〈F-391〉）は 1 個のスナップショットとして
+//! 「VDS オーバーレイ」に置き、設定ロードの単一チョークポイント（`config_override::apply_to_toml_str`）で `route` 配列・
+//! `upstreams` 表を置き換え、実行時の値は葉のキーごとに上書きする（配れるキーは [`RUNTIME_KEYS`] ∩ `[vds] runtime_keys`）。
 //! 既存のリロード経路（検証 → ArcSwap）をそのまま使うので、SIGHUP リロードでも同じオーバーレイが当たる。
 //! 優先順位: config.toml < VDS < 環境変数 `VEIL_OVERRIDE_<n>` < CLI `--override`。
 //! listen・TLS・L4 は対象外（再起動が必要なため）。
@@ -46,6 +47,28 @@ pub const TYPE_SNAPSHOT: &str = "type.veil.dev/veil.v1.Snapshot";
 pub const TYPE_ROUTE: &str = "type.veil.dev/veil.v1.Route";
 /// `[upstreams.<name>]` 1 件（`name` キーが表の名前）。
 pub const TYPE_UPSTREAM: &str = "type.veil.dev/veil.v1.Upstream";
+/// 実行時の値（F-391。1 スナップショットに 1 つまで。本体は設定と同じ入れ子の JSON で、配れるキーだけを書く）。
+pub const TYPE_RUNTIME: &str = "type.veil.dev/veil.v1.Runtime";
+/// この veil が解釈できるリソースの種類（`Node.supported_types` で制御プレーンへ伝える。F-391）。知らない種類は
+/// スナップショットの全体を拒否するので、制御プレーンはこれを見て送り分ける。種類を足したらここにも足す
+pub const SUPPORTED_TYPES: &[&str] = &[TYPE_ROUTE, TYPE_UPSTREAM, TYPE_RUNTIME];
+
+/// `Runtime` で配れるキーの表（F-391）。ローカルの `[vds] runtime_keys` に書いたものだけが実際に配れる（2 段の守り）。
+///
+/// 足してよいのは、リロードで本当に効き、サンドボックス・権限・待ち受け・TLS・制御の境界（`[vds]`・`[admin]` など）・
+/// ファイルのパスに関わらないキーだけ（`runtime_key_table_is_fixed_and_safe` が禁じたキーを断る）。足したら
+/// `every_runtime_key_takes_effect_on_apply_and_reverts` に、効いたことの確かめを足す（無いと落ちる）。
+pub const RUNTIME_KEYS: &[&str] = &[
+    "prometheus.enabled",
+    "security.blocked_ips",
+    "security.escaped_slashes",
+    "security.path_normalization",
+];
+
+/// オーバーレイの中で実行時の値を置く表の名前（中のキーは [`RUNTIME_KEYS`] の綴りのまま）
+const OVERLAY_RUNTIME: &str = "runtime";
+/// 断ったキーを誤りの文に並べる数の上限（文は NACK とログに出る）
+const MAX_NAMED_KEYS: usize = 10;
 
 /// `[vds]` セクション。
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +105,8 @@ pub struct VdsConfig {
     /// 起動時に最初のスナップショットを適用するまでリスナーを開かずに待つ上限（ミリ秒、0 = 待たない。F-211）。
     /// 期限を過ぎたらファイルの設定で開始する（Envoy の `initial_fetch_timeout` 相当）。
     pub initial_fetch_timeout_ms: u64,
+    /// 制御プレーンが `Runtime` で配ってよいキー（[`RUNTIME_KEYS`] の部分集合。空 = 何も配れない。F-391）。
+    pub runtime_keys: Vec<String>,
 }
 
 impl Default for VdsConfig {
@@ -104,6 +129,7 @@ impl Default for VdsConfig {
             max_response_bytes: 16 * 1024 * 1024,
             max_resources: 10_000,
             initial_fetch_timeout_ms: 0,
+            runtime_keys: Vec::new(),
         }
     }
 }
@@ -172,12 +198,125 @@ pub fn load_vds_config(path: &std::path::Path) -> std::io::Result<VdsConfig> {
     Ok(root.vds)
 }
 
+/// `[vds] runtime_keys` の検査（起動・リロード・`veil -t`。F-391）。表に無いキーは誤り（許したつもりのキーが配れない
+/// ことを、NACK が出るまで気づかない設定にしない）
+pub(crate) fn validate_runtime_keys(keys: &[String]) -> Result<(), String> {
+    match keys.iter().find(|k| !RUNTIME_KEYS.contains(&k.as_str())) {
+        Some(bad) => Err(format!(
+            "[vds] runtime_keys: {:?} is not a key that VDS can deliver (the keys are {})",
+            bad,
+            RUNTIME_KEYS.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
 // ===================== オーバーレイ =====================
 
-/// 受け取ったスナップショットを、設定の `route` 配列・`upstreams` 表へ当てる値に変換する。
+/// `Runtime` の本体（設定と同じ入れ子の JSON）を、[`RUNTIME_KEYS`] の綴りをキーにした平らな表にする（F-391）。
 ///
-/// 戻り値は `{ route = [...], upstreams = { name = {...} } }`（スナップショットに含まれる種類だけ）。
-pub fn resources_to_overlay(resources: &[Value], max: usize) -> Result<toml::Value, String> {
+/// 表に無いキー・`allowed`（`[vds] runtime_keys`）に無いキーが 1 つでもあれば、名前を挙げて全体を断る。値の型は、当てた
+/// 後の設定の読み込みが確かめる。`null` はほかのリソースと同じく「書いていない」とみなす。
+fn runtime_values(
+    body: serde_json::Map<String, Value>,
+    allowed: &[String],
+) -> Result<toml::Table, String> {
+    #[derive(Default)]
+    struct Refused {
+        names: Vec<String>,
+        more: usize,
+    }
+    impl Refused {
+        fn push(&mut self, path: &[String]) {
+            if self.names.len() == MAX_NAMED_KEYS {
+                self.more += 1;
+                return;
+            }
+            // 裸のキーに使えない文字を含むもの（"a.b" など）は引用符で囲む（入れ子の a.b と区別し、制御文字も出さない）
+            let bare = |s: &String| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            };
+            let name: Vec<String> = path
+                .iter()
+                .map(|s| if bare(s) { s.clone() } else { format!("{s:?}") })
+                .collect();
+            self.names.push(name.join("."));
+        }
+        fn list(&self) -> String {
+            match self.more {
+                0 => self.names.join(", "),
+                n => format!("{} and {} more", self.names.join(", "), n),
+            }
+        }
+    }
+    struct Walk<'a> {
+        allowed: &'a [String],
+        path: Vec<String>,
+        values: toml::Table,
+        unknown: Refused,
+        not_allowed: Refused,
+    }
+    impl Walk<'_> {
+        fn visit(&mut self, v: Value) -> Result<(), String> {
+            let key = RUNTIME_KEYS
+                .iter()
+                .find(|k| k.split('.').eq(self.path.iter().map(String::as_str)));
+            match (key, v) {
+                (None, Value::Object(o)) => {
+                    for (k, v) in o {
+                        self.path.push(k);
+                        self.visit(v)?;
+                        self.path.pop();
+                    }
+                }
+                (None, _) => self.unknown.push(&self.path),
+                (Some(key), _) if !self.allowed.iter().any(|a| a == key) => {
+                    self.not_allowed.push(&self.path)
+                }
+                (Some(_), Value::Null) => {}
+                (Some(key), v) => {
+                    let v = json_to_toml(v).map_err(|e| format!("{key}: {e}"))?;
+                    self.values.insert(key.to_string(), v);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut walk = Walk {
+        allowed,
+        path: Vec::new(),
+        values: toml::Table::new(),
+        unknown: Refused::default(),
+        not_allowed: Refused::default(),
+    };
+    walk.visit(Value::Object(body))?;
+    if !walk.unknown.names.is_empty() {
+        return Err(format!(
+            "these keys cannot be delivered by VDS: {}",
+            walk.unknown.list()
+        ));
+    }
+    if !walk.not_allowed.names.is_empty() {
+        return Err(format!(
+            "these keys are not listed in [vds] runtime_keys of this node: {}",
+            walk.not_allowed.list()
+        ));
+    }
+    Ok(walk.values)
+}
+
+/// 受け取ったスナップショットを、設定の `route` 配列・`upstreams` 表・実行時の値へ当てる値に変換する。`runtime_keys` は
+/// ローカルが許した実行時の値のキー（`[vds] runtime_keys`）。
+///
+/// 戻り値は `{ route = [...], upstreams = { name = {...} }, runtime = { "security.blocked_ips" = [...] } }`
+/// （スナップショットに含まれる種類だけ）。
+pub fn resources_to_overlay(
+    resources: &[Value],
+    max: usize,
+    runtime_keys: &[String],
+) -> Result<toml::Value, String> {
     if resources.len() > max {
         return Err(format!(
             "too many resources: {} (max_resources = {})",
@@ -189,6 +328,7 @@ pub fn resources_to_overlay(resources: &[Value], max: usize) -> Result<toml::Val
     let mut upstreams = toml::Table::new();
     let mut has_routes = false;
     let mut has_upstreams = false;
+    let mut runtime: Option<toml::Table> = None;
     for (i, r) in resources.iter().enumerate() {
         let obj = r
             .as_object()
@@ -217,6 +357,19 @@ pub fn resources_to_overlay(resources: &[Value], max: usize) -> Result<toml::Val
                         .map_err(|e| format!("resource[{}]: {}", i, e))?,
                 );
             }
+            TYPE_RUNTIME => {
+                if runtime.is_some() {
+                    return Err(format!(
+                        "resource[{}]: a snapshot can have only one Runtime resource",
+                        i
+                    ));
+                }
+                body.remove("name");
+                runtime = Some(
+                    runtime_values(body, runtime_keys)
+                        .map_err(|e| format!("resource[{}]: Runtime: {}", i, e))?,
+                );
+            }
             other => return Err(format!("resource[{}]: unknown @type '{}'", i, other)),
         }
     }
@@ -227,6 +380,9 @@ pub fn resources_to_overlay(resources: &[Value], max: usize) -> Result<toml::Val
     }
     if has_upstreams || resources.is_empty() {
         overlay.insert("upstreams".into(), toml::Value::Table(upstreams));
+    }
+    if let Some(values) = runtime.filter(|t| !t.is_empty()) {
+        overlay.insert(OVERLAY_RUNTIME.into(), toml::Value::Table(values));
     }
     Ok(toml::Value::Table(overlay))
 }
@@ -265,9 +421,10 @@ fn json_to_toml(v: Value) -> Result<toml::Value, String> {
     })
 }
 
-/// オーバーレイを設定の値木へ当てる（`config_override::apply_to_toml_str` から呼ばれる）。当てるのは `route` と
-/// `upstreams` だけ（`[security]` などほかの表は、スナップショットに書かれていても当てない）。`route` を当てたら真
-/// （設定のルートがスナップショットから来る。B-657）。
+/// オーバーレイを設定の値木へ当てる（`config_override::apply_to_toml_str` から呼ばれる）。当てるのは `route`・
+/// `upstreams`（表ごと置き換え）と、[`RUNTIME_KEYS`] の実行時の値（葉のキーごとの上書き。同じ表のほかのキーはファイルの
+/// まま。F-391）だけで、`[security]` などほかの表は、オーバーレイに書かれていても当てない。スナップショットから消えた値は、
+/// 当てないのでファイルの値へ戻る。`route` を当てたら真（設定のルートがスナップショットから来る。B-657）。
 pub fn apply_overlay(root: &mut toml::Value, overlay: &toml::Value) -> bool {
     let (Some(root), Some(ov)) = (root.as_table_mut(), overlay.as_table()) else {
         return false;
@@ -279,7 +436,66 @@ pub fn apply_overlay(root: &mut toml::Value, overlay: &toml::Value) -> bool {
             routes |= key == "route";
         }
     }
+    for (key, v) in overlay_runtime(overlay) {
+        set_key(root, key, v.clone());
+    }
     routes
+}
+
+/// オーバーレイの実行時の値（[`RUNTIME_KEYS`] にあるものだけ）
+fn overlay_runtime(overlay: &toml::Value) -> impl Iterator<Item = (&'static str, &toml::Value)> {
+    let values = overlay.get(OVERLAY_RUNTIME).and_then(|v| v.as_table());
+    RUNTIME_KEYS
+        .iter()
+        .filter_map(move |&key| Some((key, values?.get(key)?)))
+}
+
+/// ドット区切りの `key` の葉だけを `value` にする（途中の表が無ければ作る）。途中が表でない設定（`security = 1` など）は
+/// 触らず、後の読み込みに設定の誤りとして報告させる
+fn set_key(root: &mut toml::Table, key: &str, value: toml::Value) {
+    let (parents, name) = match key.rsplit_once('.') {
+        Some((p, n)) => (Some(p), n),
+        None => (None, key),
+    };
+    let mut table = root;
+    for p in parents.into_iter().flat_map(|p| p.split('.')) {
+        let next = table
+            .entry(p.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let Some(next) = next.as_table_mut() else {
+            return;
+        };
+        table = next;
+    }
+    table.insert(name.to_string(), value);
+}
+
+/// 配られた実行時の値のうち、効いているキーと、ローカルの上書きに隠れて効いていないキー（管理 API の表示。F-391）
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RuntimeEffect {
+    runtime: Vec<&'static str>,
+    overridden: Vec<&'static str>,
+}
+
+thread_local! {
+    /// このスレッドの最後の設定の読み込みでの [`RuntimeEffect`]（適用した手伝いのスレッドが、読み直しの後に取り出す）
+    static RUNTIME_EFFECT: std::cell::RefCell<RuntimeEffect> = std::cell::RefCell::new(RuntimeEffect::default());
+}
+
+/// 全部の層（環境変数・CLI・ライブラリのインラインとビルダ）を当てた後の設定 `root` と配られた値を比べて、効いているかを
+/// 控える（`config_override::apply_to_toml_str` から）。値で比べるので、上書きの書き方（表ごと・配列の要素だけ・ライブラリの
+/// 設定）によらない
+pub(crate) fn note_runtime_effect(root: &toml::Value, overlay: &toml::Value) {
+    let mut effect = RuntimeEffect::default();
+    for (key, delivered) in overlay_runtime(overlay) {
+        let current = key.split('.').try_fold(root, |v, k| v.get(k));
+        if current == Some(delivered) {
+            effect.runtime.push(key);
+        } else {
+            effect.overridden.push(key);
+        }
+    }
+    RUNTIME_EFFECT.with(|e| *e.borrow_mut() = effect);
 }
 
 // ===================== 状態・ループ =====================
@@ -296,6 +512,10 @@ pub struct VdsStatus {
     pub updates_nacked: u64,
     /// 最後に適用・拒否した時刻（UNIX 秒）。
     pub last_update_unix: Option<u64>,
+    /// 適用中のスナップショットの実行時の値のうち、効いているキー（F-391）。
+    pub runtime: Vec<&'static str>,
+    /// 配られたが、ローカルの上書き（`VEIL_OVERRIDE_<n>`・`--override`・ライブラリの設定）に隠れて効いていないキー（F-391）。
+    pub overridden: Vec<&'static str>,
 }
 
 static STATUS: std::sync::Mutex<Option<VdsStatus>> = std::sync::Mutex::new(None);
@@ -630,6 +850,17 @@ pub(crate) fn node_id(cfg: &VdsConfig) -> String {
         .unwrap_or_else(|| "veil".into())
 }
 
+/// REST の `DiscoveryRequest.node`
+fn rest_node(id: &str, cluster: &str) -> Value {
+    json!({
+        "id": id,
+        "cluster": cluster,
+        "user_agent_name": "veil",
+        "user_agent_version": env!("CARGO_PKG_VERSION"),
+        "supported_types": SUPPORTED_TYPES,
+    })
+}
+
 fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHelper) {
     let node = node_id(&cfg);
     let servers = cfg.server_list();
@@ -649,12 +880,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
         crate::security::landlock_deny_files_current_thread("VDS");
         let mut req = json!({
             "version_info": version_info,
-            "node": {
-                "id": node,
-                "cluster": cfg.cluster,
-                "user_agent_name": "veil",
-                "user_agent_version": env!("CARGO_PKG_VERSION"),
-            },
+            "node": rest_node(&node, &cfg.cluster),
             "type_url": TYPE_SNAPSHOT,
             "response_nonce": nonce,
             "poll_timeout_secs": cfg.poll_timeout_secs,
@@ -842,8 +1068,8 @@ pub(crate) fn apply_snapshot(
     if !type_url.is_empty() && type_url != TYPE_SNAPSHOT {
         return Err((nonce, format!("unexpected type_url '{}'", type_url)));
     }
-    let overlay =
-        resources_to_overlay(resources, cfg.max_resources).map_err(|e| (nonce.clone(), e))?;
+    let overlay = resources_to_overlay(resources, cfg.max_resources, &cfg.runtime_keys)
+        .map_err(|e| (nonce.clone(), e))?;
     files.apply(overlay).map_err(|e| (nonce.clone(), e))?;
     Ok((version_info, nonce))
 }
@@ -1204,6 +1430,12 @@ fn apply_overlay_file_side(
         Ok(()) => {
             // 受け入れた: オーバーレイはそのまま
             restore.previous = None;
+            // F-391: 効いている実行時の値を状態へ（読み直しは同じスレッドなので、控えはこの適用のもの）
+            let effect = RUNTIME_EFFECT.with(|e| e.take());
+            update_status(|s| {
+                s.runtime = effect.runtime;
+                s.overridden = effect.overridden;
+            });
             Ok(())
         }
         // 失敗: 番人がオーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
@@ -2066,7 +2298,7 @@ mod tests {
                    "conditions": {"path": "/a"}, "action": {"type": "Proxy", "upstream": "pool"}}),
             json!({"@type": TYPE_UPSTREAM, "name": "pool", "servers": ["127.0.0.1:1"], "x": null}),
         ];
-        let ov = resources_to_overlay(&res, 10).unwrap();
+        let ov = resources_to_overlay(&res, 10, &[]).unwrap();
         assert_eq!(ov["route"][0]["conditions"]["path"].as_str(), Some("/a"));
         assert!(ov["route"][0].get("name").is_none());
         assert_eq!(
@@ -2097,6 +2329,465 @@ mod tests {
             root["upstreams"]["pool"]["servers"][0].as_str(),
             Some("127.0.0.1:2")
         );
+    }
+
+    fn all_runtime_keys() -> Vec<String> {
+        RUNTIME_KEYS.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn runtime_resource(body: Value) -> Value {
+        let mut r = body;
+        r["@type"] = json!(TYPE_RUNTIME);
+        r
+    }
+
+    /// F-391: 配れるキーの表は固定で、サンドボックス・権限・待ち受け・TLS・制御の境界・ファイルのパスのキーを含まない。
+    /// キーを足すときは、リロードで本当に効くことを確かめてから、下の一覧と
+    /// `every_runtime_key_takes_effect_on_apply_and_reverts` を一緒に直す
+    #[test]
+    fn runtime_key_table_is_fixed_and_safe() {
+        assert_eq!(
+            RUNTIME_KEYS,
+            [
+                "prometheus.enabled",
+                "security.blocked_ips",
+                "security.escaped_slashes",
+                "security.path_normalization",
+            ]
+        );
+        const FORBIDDEN_SECTIONS: &[&str] = &[
+            "server",
+            "listener",
+            "l4",
+            "http3",
+            "tls",
+            "tls_client",
+            "vds",
+            "acme",
+            "admin",
+            "api",
+            "wasm",
+            "route",
+            "upstreams",
+        ];
+        const FORBIDDEN_WORDS: &[&str] = &[
+            "seccomp",
+            "landlock",
+            "sandbox",
+            "capsicum",
+            "jail",
+            "unveil",
+            "pledge",
+            "job_object",
+            "privileges",
+            "chroot",
+            "allow_security_failures",
+        ];
+        for key in RUNTIME_KEYS {
+            let (section, _) = key.split_once('.').expect("a key inside a table");
+            assert!(!FORBIDDEN_SECTIONS.contains(&section), "{key}");
+            for w in FORBIDDEN_WORDS {
+                assert!(!key.contains(w), "{key} contains {w}");
+            }
+            // ファイルのパスを取るキー（この設定では `path`・`*_path(s)`・`*_dir`・`*_file` の名前）
+            let last = key.rsplit('.').next().unwrap();
+            for suffix in ["path", "paths", "dir", "file", "cert", "key"] {
+                assert!(!last.ends_with(suffix), "{key} ends with {suffix}");
+            }
+        }
+    }
+
+    /// F-391: 表に無いキー・`[vds] runtime_keys` に無いキーは、名前を挙げてスナップショットの全体を断る
+    #[test]
+    fn runtime_keys_outside_the_table_or_the_local_list_are_refused() {
+        let build = |body: Value, allowed: &[String]| {
+            resources_to_overlay(&[runtime_resource(body)], 10, allowed)
+        };
+        let all = all_runtime_keys();
+
+        // 表に無いキー: 全部の名前が出る。ローカルが許しても（検査を通らない設定だが）配れない
+        let mut wide = all.clone();
+        wide.extend(["security.enable_landlock".into(), "server.threads".into()]);
+        let e = build(
+            json!({"security": {"blocked_ips": ["192.0.2.1"], "enable_landlock": false}, "server": {"threads": 1}}),
+            &wide,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("cannot be delivered by VDS")
+                && e.contains("security.enable_landlock")
+                && e.contains("server.threads")
+                && !e.contains("blocked_ips"),
+            "{e}"
+        );
+        // 表の値・表の途中の値もキーとして断る（表ごとの置き換えはできない）
+        for (body, name) in [
+            (json!({"security": null}), "security"),
+            (json!({"security": []}), "security"),
+            (json!({"vds": {"runtime_keys": ["x"]}}), "vds.runtime_keys"),
+            // ドットを含む 1 個のキーは入れ子の security.blocked_ips ではない
+            (
+                json!({"security.blocked_ips": []}),
+                r#""security.blocked_ips""#,
+            ),
+        ] {
+            let e = build(body, &all).unwrap_err();
+            assert!(e.ends_with(&format!("by VDS: {name}")), "{name}: {e}");
+        }
+        // 並べる名前の数には上限がある
+        let many: serde_json::Map<String, Value> =
+            (0..13).map(|i| (format!("k{i:02}"), json!(1))).collect();
+        let e = build(Value::Object(many), &all).unwrap_err();
+        assert!(e.contains("k09") && e.ends_with("and 3 more"), "{e}");
+
+        // 表にあるがローカルが許していないキー（既定は何も許さない）
+        let body = json!({"security": {"blocked_ips": ["192.0.2.1"], "path_normalization": "off"}});
+        let e = build(body.clone(), &["security.blocked_ips".into()]).unwrap_err();
+        assert!(
+            e.contains("[vds] runtime_keys")
+                && e.contains("security.path_normalization")
+                && !e.contains("blocked_ips"),
+            "{e}"
+        );
+        assert!(VdsConfig::default().runtime_keys.is_empty());
+        let e = build(body.clone(), &VdsConfig::default().runtime_keys).unwrap_err();
+        assert!(e.contains("security.blocked_ips"), "{e}");
+        assert!(build(body, &all).is_ok());
+
+        // 1 スナップショットに 1 つまで
+        let one = runtime_resource(json!({}));
+        let e = resources_to_overlay(&[one.clone(), one], 10, &all).unwrap_err();
+        assert!(e.contains("resource[1]") && e.contains("only one"), "{e}");
+    }
+
+    /// F-391: 実行時の値は葉のキーだけを上書きし、消えたキーはファイルの値へ戻る。ルートと上流には触れない
+    #[test]
+    fn runtime_values_overwrite_only_their_leaf() {
+        let file = || -> toml::Value {
+            toml::from_str(
+                "[security]\nenable_landlock = true\nblocked_ips = [\"192.0.2.1\"]\n\
+                 [[route]]\naction = { type = \"File\", path = \"/\" }\n",
+            )
+            .unwrap()
+        };
+        let overlay = |body: Value| {
+            resources_to_overlay(&[runtime_resource(body)], 10, &all_runtime_keys()).unwrap()
+        };
+        let mut root = file();
+        let ov = overlay(json!({
+            "name": "ignored",
+            "security": {"blocked_ips": ["203.0.113.0/24"], "escaped_slashes": null},
+            "prometheus": {"enabled": true},
+        }));
+        assert!(
+            !apply_overlay(&mut root, &ov),
+            "a Runtime resource supplies no routes"
+        );
+        assert_eq!(
+            root["security"]["blocked_ips"],
+            toml::Value::Array(vec!["203.0.113.0/24".into()])
+        );
+        assert_eq!(root["security"]["enable_landlock"].as_bool(), Some(true));
+        assert!(root["security"].get("escaped_slashes").is_none());
+        // ファイルに無い表は作る
+        assert_eq!(root["prometheus"]["enabled"].as_bool(), Some(true));
+        assert_eq!(root["route"], file()["route"]);
+        assert!(root.get("upstreams").is_none() && root.get(OVERLAY_RUNTIME).is_none());
+
+        // 値の無い Runtime は何も当てない（「空のスナップショット」ではないので、ルートも空にしない）
+        for body in [json!({}), json!({"security": {}})] {
+            let mut root = file();
+            assert!(!apply_overlay(&mut root, &overlay(body)));
+            assert_eq!(root, file());
+        }
+
+        // オーバーレイに表の外のキーが紛れても当てない
+        let ov: toml::Value =
+            toml::from_str("[runtime]\n\"security.enable_landlock\" = false\n").unwrap();
+        let mut root = file();
+        apply_overlay(&mut root, &ov);
+        assert_eq!(root, file());
+    }
+
+    /// F-391: 表に無いキーを `[vds] runtime_keys` に書いた設定は、起動・`veil -t` が誤りにする
+    #[test]
+    // 理由付き allow: 試験のフィクスチャの作成
+    #[allow(clippy::disallowed_methods)]
+    fn unknown_runtime_keys_are_a_configuration_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let check = |keys: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+                     [vds]\nruntime_keys = {keys}\n"
+                ),
+            )
+            .unwrap();
+            crate::config::test_config_file(&path).map_err(|e| e.to_string())
+        };
+        assert_eq!(check("[]"), Ok(()));
+        assert_eq!(check(&format!("{:?}", all_runtime_keys())), Ok(()));
+        for bad in [
+            "security.enable_seccomp",
+            "vds.server",
+            "security",
+            "blocked_ips",
+        ] {
+            let e = check(&format!("[\"security.blocked_ips\", {bad:?}]")).unwrap_err();
+            assert!(
+                e.contains("[vds] runtime_keys") && e.contains(&format!("{bad:?}")),
+                "{bad}: {e}"
+            );
+        }
+        assert!(check("\"security.blocked_ips\"").is_err());
+        assert_eq!(
+            load_vds_config(&path).map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    /// F-391: 要求は、解釈できるリソースの種類を制御プレーンへ伝える（gRPC の側は `vds_grpc` の試験）
+    #[test]
+    fn rest_node_lists_the_supported_types() {
+        let n = rest_node("n1", "c1");
+        assert_eq!(n["id"], "n1");
+        assert_eq!(n["cluster"], "c1");
+        assert_eq!(
+            n["supported_types"],
+            json!([TYPE_ROUTE, TYPE_UPSTREAM, TYPE_RUNTIME])
+        );
+    }
+
+    /// F-391: 表の全部のキーが、スナップショットの適用（リロードの経路）で実際に効き、消すとファイルの値へ戻る。誤りの
+    /// あるスナップショットは何も変えない。ローカルの上書きは勝ち、`overridden` に出る。設定・上書き・ライブラリのフックは
+    /// プロセスで 1 つなので、子プロセスで確かめる
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[test]
+    fn every_runtime_key_takes_effect_on_apply_and_reverts() {
+        const CHILD_ENV: &str = "VEIL_F391_RUNTIME_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            std::process::exit(runtime_values_child(std::path::Path::new(&base)));
+        }
+        let base = std::env::temp_dir().join(format!("veil-f391-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::every_runtime_key_takes_effect_on_apply_and_reverts",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（設定のファイルを書く）
+    #[cfg(all(target_os = "linux", feature = "http2"))]
+    #[allow(clippy::disallowed_methods)]
+    fn runtime_values_child(base: &std::path::Path) -> i32 {
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                eprintln!("FAILED: {what}");
+                fails += 1;
+            }
+        };
+        let blocked = |ip: &str| crate::config::is_ip_blocked(ip.parse().unwrap());
+        // キーごとの、配る値と、それが効いているか（ワーカーが読む所で確かめる）
+        let sample = |key: &str| -> Option<(Value, bool)> {
+            use crate::path_norm::normalize_request_path;
+            Some(match key {
+                "prometheus.enabled" => (
+                    json!({"prometheus": {"enabled": true}}),
+                    crate::config::CURRENT_CONFIG
+                        .load()
+                        .prometheus_config
+                        .enabled
+                        && crate::metrics::metrics_runtime_enabled(),
+                ),
+                "security.blocked_ips" => (
+                    json!({"security": {"blocked_ips": ["203.0.113.0/24"]}}),
+                    blocked("203.0.113.7") && !blocked("192.0.2.1"),
+                ),
+                "security.escaped_slashes" => (
+                    json!({"security": {"escaped_slashes": "reject"}}),
+                    normalize_request_path(b"/a%2Fb").is_err(),
+                ),
+                "security.path_normalization" => (
+                    json!({"security": {"path_normalization": "merge_slashes"}}),
+                    matches!(normalize_request_path(b"/a//b"), Ok(Some(p)) if p == b"/a/b"),
+                ),
+                _ => return None,
+            })
+        };
+        let in_effect = |key: &str| sample(key).is_some_and(|(_, on)| on);
+        let cfg = base.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n\
+             [security]\nblocked_ips = [\"192.0.2.1\"]\n",
+        )
+        .unwrap();
+        let files = match FileHelper::spawn(String::new(), cfg.clone(), None) {
+            Ok(f) => f,
+            Err(_) => panic!("cannot start the file thread"),
+        };
+        let apply_with = |body: Value, runtime_keys: Vec<String>| -> Result<(), String> {
+            let vds = VdsConfig {
+                runtime_keys,
+                ..Default::default()
+            };
+            apply_snapshot(
+                "v".into(),
+                "n".into(),
+                TYPE_SNAPSHOT,
+                &[runtime_resource(body)],
+                &vds,
+                &files,
+            )
+            .map(|_| ())
+            .map_err(|(_, e)| e)
+        };
+        let apply = |body: Value| apply_with(body, all_runtime_keys());
+        let shown = || status().map(|s| (s.runtime, s.overridden));
+
+        for &key in RUNTIME_KEYS {
+            let Some((body, _)) = sample(key) else {
+                check(
+                    false,
+                    &format!("{key}: no check that the delivered value takes effect"),
+                );
+                continue;
+            };
+            let r = apply(json!({}));
+            check(
+                r.is_ok() && !in_effect(key) && blocked("192.0.2.1"),
+                &format!("{key}: not the file value before the delivery: {r:?}"),
+            );
+            let r = apply(body);
+            check(
+                r.is_ok() && in_effect(key),
+                &format!("{key}: the delivered value is not in effect: {r:?}"),
+            );
+            check(
+                shown() == Some((vec![key], vec![])),
+                &format!("{key}: status {:?}", shown()),
+            );
+            // ローカルのリロード（SIGHUP）でも配られた値のまま
+            let r = crate::config::reload_config(&cfg).map_err(|e| e.to_string());
+            check(
+                r.is_ok() && in_effect(key),
+                &format!("{key}: lost by a local reload: {r:?}"),
+            );
+            // 消したらファイルの値へ戻る
+            let r = apply(json!({}));
+            check(
+                r.is_ok() && !in_effect(key) && blocked("192.0.2.1"),
+                &format!("{key}: not back to the file value after its removal: {r:?}"),
+            );
+            check(
+                shown() == Some((vec![], vec![])),
+                &format!("{key}: status after its removal {:?}", shown()),
+            );
+        }
+
+        // 誤りが 1 つでもあれば何も変わらない（正しい値も入らず、前に配られた値が残る）
+        let r = apply(json!({"security": {"escaped_slashes": "reject"}}));
+        check(r.is_ok(), &format!("escaped_slashes: {r:?}"));
+        for (body, keys, name) in [
+            // 型の違う値・読めない値（リロードの検証が断る）
+            (
+                json!({"prometheus": {"enabled": true}, "security": {"blocked_ips": "203.0.113.7"}}),
+                all_runtime_keys(),
+                "security.blocked_ips",
+            ),
+            (
+                json!({"prometheus": {"enabled": true}, "security": {"blocked_ips": ["not an address"]}}),
+                all_runtime_keys(),
+                "[security] blocked_ips",
+            ),
+            (
+                json!({"prometheus": {"enabled": true}, "security": {"path_normalization": "sometimes"}}),
+                all_runtime_keys(),
+                "security.path_normalization",
+            ),
+            // 表の外・許しの外
+            (
+                json!({"prometheus": {"enabled": true}, "security": {"enable_seccomp": false}}),
+                all_runtime_keys(),
+                "security.enable_seccomp",
+            ),
+            (
+                json!({"prometheus": {"enabled": true}, "security": {"blocked_ips": []}}),
+                vec!["prometheus.enabled".into()],
+                "security.blocked_ips",
+            ),
+        ] {
+            let r = apply_with(body, keys);
+            check(
+                r.as_ref().is_err_and(|e| e.contains(name)),
+                &format!("{name}: not refused by name: {r:?}"),
+            );
+            check(
+                !in_effect("prometheus.enabled")
+                    && in_effect("security.escaped_slashes")
+                    && blocked("192.0.2.1"),
+                &format!("{name}: the refused snapshot changed something"),
+            );
+            check(
+                shown() == Some((vec!["security.escaped_slashes"], vec![])),
+                &format!("{name}: status after the refusal {:?}", shown()),
+            );
+        }
+
+        // 環境変数・CLI の上書きが勝つ（表ごとの上書きも）。隠れたキーは overridden に出る
+        let mut overrides = crate::config_override::env_overrides_from(vec![(
+            "VEIL_OVERRIDE_1",
+            r#"security.blocked_ips = ["198.51.100.1"]"#,
+        )])
+        .unwrap();
+        overrides.push(
+            crate::config_override::ConfigOverride::parse("prometheus = { path = \"/m\" }")
+                .unwrap(),
+        );
+        crate::config_override::set_global_overrides(overrides);
+        let body = json!({
+            "prometheus": {"enabled": true},
+            "security": {"blocked_ips": ["203.0.113.0/24"], "escaped_slashes": "reject"},
+        });
+        let r = apply(body.clone());
+        check(
+            r.is_ok()
+                && blocked("198.51.100.1")
+                && !blocked("203.0.113.7")
+                && !in_effect("prometheus.enabled")
+                && in_effect("security.escaped_slashes"),
+            &format!("the local overrides did not win: {r:?}"),
+        );
+        check(
+            shown()
+                == Some((
+                    vec!["security.escaped_slashes"],
+                    vec!["prometheus.enabled", "security.blocked_ips"],
+                )),
+            &format!("status under overrides {:?}", shown()),
+        );
+        // ライブラリの設定（インライン・ビルダ）も勝つ
+        #[cfg(feature = "handler")]
+        {
+            crate::config_override::set_library_hook(Box::new(|root: &mut toml::Value| {
+                crate::config_override::ConfigOverride::parse("security.escaped_slashes = keep")?
+                    .apply(root)
+            }))
+            .unwrap();
+            let r = apply(body);
+            check(
+                r.is_ok()
+                    && !in_effect("security.escaped_slashes")
+                    && shown().is_some_and(|(on, hidden)| on.is_empty() && hidden.len() == 3),
+                &format!("the library configuration did not win: {r:?} {:?}", shown()),
+            );
+        }
+        fails
     }
 
     #[test]
@@ -2133,13 +2824,13 @@ mod tests {
     #[test]
     fn overlay_limits_and_errors() {
         let res = vec![json!({"@type": TYPE_ROUTE}); 3];
-        assert!(resources_to_overlay(&res, 2)
+        assert!(resources_to_overlay(&res, 2, &[])
             .unwrap_err()
             .contains("too many"));
-        assert!(resources_to_overlay(&[json!({"@type": "x"})], 5).is_err());
-        assert!(resources_to_overlay(&[json!({"@type": TYPE_UPSTREAM})], 5).is_err());
+        assert!(resources_to_overlay(&[json!({"@type": "x"})], 5, &[]).is_err());
+        assert!(resources_to_overlay(&[json!({"@type": TYPE_UPSTREAM})], 5, &[]).is_err());
         // 空のスナップショットは「全部空」
-        let ov = resources_to_overlay(&[], 5).unwrap();
+        let ov = resources_to_overlay(&[], 5, &[]).unwrap();
         assert_eq!(ov["route"].as_array().unwrap().len(), 0);
     }
 }

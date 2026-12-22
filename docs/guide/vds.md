@@ -48,6 +48,7 @@ token_file = "/etc/veil/vds/token"
 | `max_response_bytes` | `16777216` | reject responses (gRPC: messages) larger than this (16 MiB) |
 | `max_resources` | `10000` | reject snapshots with more resources than this |
 | `initial_fetch_timeout_ms` | `0` | at startup, wait up to this long for the first snapshot before opening the listeners (`0` = do not wait). When it expires veil starts with the file configuration. veil does not wait, and starts with the file configuration at once, when VDS cannot start: an error in `[vds]`, or a `ca_cert`, `client_cert` or `client_key` that cannot be read (`[VDS] TLS setup failed` in the log), with either transport. If the VDS thread stops during the wait, veil logs it and starts with the file configuration without waiting for the time limit. A stop (SIGTERM, SIGINT, or `veil::shutdown()` in the library) during the wait ends veil without opening the listeners, as a normal stop (exit status 0). Useful for a Kubernetes sidecar that must not serve stale routes |
+| `runtime_keys` | `[]` | the [runtime values](#runtime-values) that the control plane may change on this node, for example `["security.blocked_ips"]`; empty = none. A key that VDS cannot deliver is a configuration error (veil does not start, and `veil -t` reports it) |
 
 Because VDS is just configuration, it also accepts `VEIL_OVERRIDE_<n>` and `--override`
 (see [Running](running.md#configuration-override-via-environment-variables-veil_override_n)), for example
@@ -68,15 +69,18 @@ The [admin API](admin-api.md) returns the same as JSON at `GET {path_prefix}/vds
 
 ```json
 {"enabled":true,"connected":true,"server":"http://cp-1:18000","version_info":"3f2a9c1d04b7e612",
- "last_error":null,"updates_acked":4,"updates_nacked":1,"last_update_unix":1791700000}
+ "last_error":null,"updates_acked":4,"updates_nacked":1,"last_update_unix":1791700000,
+ "runtime":["security.blocked_ips"],"overridden":["prometheus.enabled"]}
 ```
 
-`last_error` is the reason of the last rejected snapshot (or the last connection error). Without VDS the endpoint
-returns `{"enabled":false}`.
+`last_error` is the reason of the last rejected snapshot (or the last connection error). `runtime` lists the keys of
+the delivered [runtime values](#runtime-values) that are in effect, and `overridden` the delivered keys that have no
+effect because a local override (`VEIL_OVERRIDE_<n>`, `--override`, or the application's own configuration in the
+library) sets another value. Without VDS the endpoint returns `{"enabled":false}`.
 
 ## What a snapshot controls
 
-A snapshot is the **complete** set of routes and upstreams (State-of-the-World): each time it replaces the previous one,
+A snapshot is the **complete** set of routes, upstreams and runtime values (State-of-the-World): each time it replaces the previous one,
 it is not a patch.
 
 - `[[route]]` entries are replaced as a whole. Routes written in `config.toml` are **not merged**: while the control plane
@@ -84,12 +88,55 @@ it is not a patch.
   snapshot if you need one.
 - `[upstreams.<name>]` tables are replaced as a whole in the same way.
 - A snapshot that contains only routes leaves `upstreams` from `config.toml` untouched, and vice versa.
-- An **empty snapshot** (`"resources": []`) means "no routes and no upstreams": it empties both.
+- [Runtime values](#runtime-values) overwrite single keys. A key that a later snapshot no longer contains goes back to
+  the value in `config.toml`.
+- An **empty snapshot** (`"resources": []`) means "no routes and no upstreams": it empties both. A control plane that
+  delivers only runtime values therefore clears them with a `Runtime` resource without keys, not with an empty snapshot.
 - Until the first snapshot arrives (or while the control plane is unreachable), veil keeps using
   `config.toml` and the last applied snapshot.
 
-**Cannot be changed by VDS** (they need a restart): `[server]` listeners, `[tls]`, `[[l4]]`, `[security]` and every
-other section. Only `route` and `upstreams` are replaced.
+**Cannot be changed by VDS**: `[server]` listeners, `[tls]`, `[[l4]]` and every other section and key, except the
+runtime values below that this node allows.
+
+### Runtime values
+
+A `Runtime` resource changes a few global settings without a restart or a SIGHUP. Two lists guard it, and a key must be
+in both:
+
+1. **The keys veil can deliver** (fixed in veil):
+
+   | Key | Effect of a change |
+   |-----|--------------------|
+   | `security.blocked_ips` | new TCP connections, HTTP/3 connections and UDP sessions from these addresses are refused; connections that are already open stay open |
+   | `security.path_normalization` | applies to the next request |
+   | `security.escaped_slashes` | applies to the next request |
+   | `prometheus.enabled` | opens or closes the metrics endpoint, and starts or stops recording. `path` and `allowed_ips` stay local |
+
+2. **The keys this node allows**: `[vds] runtime_keys` in the local configuration. It is empty by default, so a control
+   plane can change nothing until you list a key. `[vds]` is read only at startup and cannot be delivered, so a control
+   plane cannot widen the list.
+
+```toml
+[vds]
+enabled = true
+server = "https://cp.example.com:18000"
+runtime_keys = ["security.blocked_ips"]
+```
+
+- A snapshot with any other key is rejected as a whole. The NACK names the keys, and the running configuration stays:
+  routes, upstreams and the other values of that snapshot are not applied either. The same happens when a value has the
+  wrong type or does not pass validation.
+- **An allowed key can be changed in both directions.** A control plane that may set `security.blocked_ips` can also
+  empty the list, and one that may set `security.path_normalization` can turn normalization off, which weakens the path
+  checks of your routes. List only the keys that you trust the control plane with.
+- A delivered value replaces the whole value of the key: `security.blocked_ips` from VDS replaces the list in
+  `config.toml`, it is not added to it. The other keys of the same section keep their local values.
+- **Local overrides win.** `VEIL_OVERRIDE_<n>` and `--override` are applied on top of the delivered values. A key hidden
+  this way is listed in `overridden` in the [admin API](#status-metrics-and-admin-api).
+
+These settings can never be delivered, whatever `runtime_keys` says: the sandbox and privileges (seccomp, Landlock, the
+namespace sandbox, capability mode, unveil, pledge, the privilege drop, `chroot_dir`), `[server]`, `[[listener]]`,
+`[[l4]]`, `[http3]`, `[tls]`, `[tls_client]`, `[vds]`, `[acme]`, `[admin]`, and any key that takes a file path.
 
 ### Precedence
 
@@ -118,6 +165,8 @@ service VeilDiscoveryService {
 }
 message DiscoveryRequest  { string version_info = 1; Node node = 2; string type_url = 3;
                             string response_nonce = 4; ErrorDetail error_detail = 5; }
+message Node { string id = 1; string cluster = 2; string user_agent_name = 3; string user_agent_version = 4;
+               repeated string supported_types = 5; }
 message DiscoveryResponse { string version_info = 1; string nonce = 2; string type_url = 3;
                             repeated Resource resources = 4; }
 message Resource { string type_url = 1; string name = 2; string json = 3; }
@@ -152,7 +201,12 @@ request carries `Authorization: Bearer <token>`.
     "id": "edge-1",
     "cluster": "prod",
     "user_agent_name": "veil",
-    "user_agent_version": "0.11.0"
+    "user_agent_version": "0.11.0",
+    "supported_types": [
+      "type.veil.dev/veil.v1.Route",
+      "type.veil.dev/veil.v1.Upstream",
+      "type.veil.dev/veil.v1.Runtime"
+    ]
   },
   "type_url": "type.veil.dev/veil.v1.Snapshot",
   "response_nonce": "17",
@@ -163,7 +217,7 @@ request carries `Authorization: Bearer <token>`.
 | Field | Meaning |
 |-------|---------|
 | `version_info` | the last **successfully applied** version; empty (`""`) before the first snapshot |
-| `node` | `id` (`node_id`), `cluster`, and the veil version (`user_agent_*`) |
+| `node` | `id` (`node_id`), `cluster`, the veil version (`user_agent_*`) and `supported_types`: the resource types this veil understands. veil rejects a whole snapshot that contains a type it does not know, so do not send a type that is not in the list. A veil that sends no list understands only `Route` and `Upstream`. The list does not tell which runtime values the node allows |
 | `type_url` | always `type.veil.dev/veil.v1.Snapshot` |
 | `response_nonce` | the `nonce` of the last response this client handled (applied or rejected); empty before the first |
 | `poll_timeout_secs` | the longest the server may hold this request |
@@ -204,9 +258,10 @@ request carries `Authorization: Bearer <token>`.
 |---------|---------|
 | `type.veil.dev/veil.v1.Route` | one `[[route]]` entry, as JSON in the same shape as the TOML (`conditions`, `action`, `security`, ...). A `name` field is ignored. |
 | `type.veil.dev/veil.v1.Upstream` | one `[upstreams.<name>]` table. The required `name` is the table name; the remaining fields are the table (`servers`, `algorithm`, ...). |
+| `type.veil.dev/veil.v1.Runtime` | [runtime values](#runtime-values), nested like the TOML: `{"security": {"blocked_ips": ["203.0.113.0/24"]}}`. At most one per snapshot. A `name` field is ignored. |
 
 JSON `null` values are dropped (TOML has no null). Any other `@type`, a non-object resource, an upstream without
-`name`, or more than `max_resources` resources rejects the whole snapshot. The order of `Route` resources is the
+`name`, a second `Runtime`, or more than `max_resources` resources rejects the whole snapshot. The order of `Route` resources is the
 order of evaluation (first match wins), the same as in the file.
 
 Everything a route or upstream can contain in `config.toml` is allowed — see the
@@ -333,7 +388,8 @@ python3 tools/vds/vds_server.py --snapshot snapshot.toml --listen 0.0.0.0:18000 
 ```
 
 The snapshot is a TOML file containing only `[[route]]` and `[upstreams.<name>]`, written exactly like
-`config.toml`:
+`config.toml`. The Rust server also sends [runtime values](#runtime-values), written under `[runtime]` (for example
+`[runtime.security]` with `blocked_ips = ["203.0.113.0/24"]`); leave an empty `[runtime]` table to clear them:
 
 ```toml
 [upstreams.api]

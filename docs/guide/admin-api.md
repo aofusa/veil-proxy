@@ -14,7 +14,7 @@ The endpoints and the `PURGE` method are answered the same way on HTTP/1.1, HTTP
 |--------|------|-------------|
 | `GET` | `/__admin/config` | Dump current config as JSON (secrets masked) |
 | `GET` | `/__admin/stats` | Runtime stats (`{"uptime_secs":N}`: seconds since start) |
-| `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts (`{"enabled":false}` without VDS) |
+| `GET` | `/__admin/vds` | VDS client status: connected, control plane, applied version, last NACK reason, counts, delivered runtime values in effect or overridden locally (`{"enabled":false}` without VDS) |
 | `POST` | `/__admin/reload` | Trigger config hot-reload |
 | `POST` | `/__admin/tls/reload` | Re-read the certificate and key files (works whenever `[tls]` is configured, whatever `auto_reload` says; answers `200` once the request is accepted, the result is in the log; `409` when the reload is not available) |
 | `POST` | `/__admin/cache/purge` | Cache purge (see Cache Purge section) |
