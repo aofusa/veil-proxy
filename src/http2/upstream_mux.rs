@@ -6324,8 +6324,8 @@ mod tests {
             // 超過の 1 バイトは、`pump_streams` の走査の順で最後のストリームへ送る: その駆動の中では、前のストリームの
             // 判定に 1 バイトが入らないので、超過に気づくのは次の駆動（読まずに駆動する）になる
             let up_id = 2 * streams.len() as u32 + 1;
-            let extra = mux.sh.inner.borrow().streams.keys().copied();
-            let extra = extra.filter(|&id| id != up_id).last().unwrap();
+            let order: Vec<u32> = mux.sh.inner.borrow().streams.keys().copied().collect();
+            let extra = order.into_iter().filter(|&id| id != up_id).last().unwrap();
             go_tx.send(extra).unwrap();
             let t = Instant::now();
             while !mux.is_dead() {
