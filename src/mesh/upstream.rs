@@ -119,7 +119,7 @@ pub struct Picked {
     /// TLS の名前にする要求の Host（ポートを除く）。`ClusterCfg::auto_sni` の HTTP の要求だけ（B-375）
     pub sni: Option<Bytes>,
     /// Linkerd の形の外れ値検出の探り（B-728）: 0 は探りでない。探りなら、取ったときにエンドポイントの
-    /// `ejected_until_ms` へ書いた値（探りの期限。下の [`ROUND_SHIFT`] ビット）と、罰の回の印（その上の 16 ビット）。
+    /// `ejected_until_ms` へ書いた値（探りの期限。下の `ROUND_SHIFT` ビット）と、罰の回の印（その上の 16 ビット）。
     /// `end`・`abandon`・Drop が 0 に戻す
     pub probe: Cell<u64>,
 }
