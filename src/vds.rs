@@ -13,7 +13,7 @@
 //! 受け取ったリソース（`type.veil.dev/veil.v1.Route` = `[[route]]`、`type.veil.dev/veil.v1.Upstream` =
 //! `[upstreams.<name>]`、`type.veil.dev/veil.v1.Runtime` = 実行時の値〈F-391〉）は 1 個のスナップショットとして
 //! 「VDS オーバーレイ」に置き、設定ロードの単一チョークポイント（`config_override::apply_to_toml_str`）で `route` 配列・
-//! `upstreams` 表を置き換え、実行時の値は葉のキーごとに上書きする（配れるキーは [`RUNTIME_KEYS`] ∩ `[vds] runtime_keys`）。
+//! `upstreams` 表を置き換え、実行時の値は葉のキーごとに上書きする（配れるキーは `RUNTIME_KEYS` ∩ `[vds] runtime_keys`）。
 //! 既存のリロード経路（検証 → ArcSwap）をそのまま使うので、SIGHUP リロードでも同じオーバーレイが当たる。
 //! 優先順位: config.toml < VDS < 環境変数 `VEIL_OVERRIDE_<n>` < CLI `--override`。
 //! listen・TLS・L4 は対象外（再起動が必要なため）。
