@@ -249,5 +249,93 @@ class BufferedTest(unittest.TestCase):
         self.assertEqual(with_flag[:start] + with_flag[end:], plain)
 
 
+class H2UpstreamTest(unittest.TestCase):
+    """F-395: `--h2-upstream` のルート・upstream・ケース。付けなければ構成は前と同じ"""
+
+    NAMES = ["h1_h2cup_3b", "h1_h2cup_54k", "h1_h2cup4k_54k", "h1_h2cup512_54k",
+             "h2c_h2cup_3b", "h2c_h2cup_54k", "h2c_h2cup512_54k"]
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.work = Path(self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def config(self, **kw):
+        path = self.work / "config.toml"
+        proxy_ab.write_config(path, self.work, 1, False, True, None, **kw)
+        return path.read_text()
+
+    def nginx(self, **kw):
+        path = self.work / "nginx.conf"
+        proxy_ab.write_nginx(path, self.work, 4, **kw)
+        return path.read_text()
+
+    def test_cases_are_added_only_with_the_flag(self):
+        plain, with_flag = proxy_ab.cases(), proxy_ab.cases(True)
+        self.assertFalse(any("h2cup" in c[0] for c in plain))
+        self.assertEqual(with_flag[:len(plain)], plain)
+        added = with_flag[len(plain):]
+        self.assertEqual([c[0] for c in added], self.NAMES)
+        self.assertTrue(all(c[1] == ("wrk" if c[0].startswith("h1_") else "h2load") for c in added))
+        self.assertTrue(all(proxy_ab.is_proxied(c[0]) for c in added))
+        ports = {c[0]: proxy_ab.h2_upstream_port(c[2]) for c in added}
+        self.assertEqual(ports["h1_h2cup_3b"], 18082)
+        self.assertEqual(ports["h1_h2cup4k_54k"], 18083)
+        self.assertEqual(ports["h2c_h2cup512_54k"], 18084)
+        self.assertTrue(all(proxy_ab.h2_upstream_port(c[2]) is None for c in plain))
+
+    def test_config_only_adds_the_upstreams_and_routes(self):
+        plain, with_flag = self.config(), self.config(h2_upstream=True)
+        self.assertNotIn("use_h2c", plain)
+        rest = with_flag
+        for name, prefix, port, _ in proxy_ab.H2_UPSTREAMS:
+            upstream = (f'\n[upstreams."{name}"]\nalgorithm = "round_robin"\n'
+                        f'servers = [{{ url = "http://127.0.0.1:{port}/", use_h2c = true }}]\n')
+            route = (f'\n[[route]]\n[route.conditions]\npath = "/{prefix}/*"\n[route.action]\ntype = "Proxy"\n'
+                     f'upstream = "{name}"\n[route.security]\nallowed_methods = ["HEAD", "GET"]\n')
+            for block in (upstream, route):
+                self.assertEqual(rest.count(block), 1, block)
+                rest = rest.replace(block, "")
+        self.assertEqual(rest, plain)
+
+    def test_nginx_without_the_flag_has_one_server(self):
+        text = self.nginx()
+        self.assertEqual(text.count("server {"), 1)
+        self.assertNotIn("http2", text)
+        self.assertNotIn("abprobe", text)
+        self.assertTrue(text.endswith(f"        root {self.work}/up;\n    }}\n}}\n"))
+
+    def test_nginx_http2_directive_follows_the_version(self):
+        plain = self.nginx()
+        new = self.nginx(h2_version=(1, 25, 1))
+        old = self.nginx(h2_version=(1, 25, 0))
+        for text in (new, old):
+            self.assertTrue(text.startswith(plain[:-2]))  # HTTP/1.1 の上流はそのまま
+            self.assertEqual(text.count("server {"), 4)
+            self.assertEqual(text.count("http2_chunk_size"), 2)
+            self.assertIn("http2_chunk_size 4k;", text)
+            self.assertIn("http2_chunk_size 512;", text)
+            self.assertEqual(text.count("abprobe if=$http_x_veil_ab_probe;"), 3)
+        self.assertEqual(new.count("http2 on;"), 3)
+        self.assertNotIn("reuseport http2;", new)
+        self.assertEqual(old.count("reuseport http2;"), 3)
+        self.assertNotIn("http2 on;", old)
+
+    def test_nginx_version(self):
+        self.assertEqual(proxy_ab.parse_nginx_version("nginx version: nginx/1.24.0 (Ubuntu)\n"), (1, 24, 0))
+        self.assertEqual(proxy_ab.parse_nginx_version("nginx version: openresty/1.27.1.2\n"), (1, 27, 1))
+        with self.assertRaises(SystemExit):
+            proxy_ab.parse_nginx_version("command not found")
+
+    def test_probe_log_lines(self):
+        self.assertIsNone(proxy_ab.check_probe(["HTTP/2.0 18083 200"], 18083))
+        self.assertIsNotNone(proxy_ab.check_probe([], 18083))
+        self.assertIsNotNone(proxy_ab.check_probe(["HTTP/1.1 18083 200"], 18083))
+        self.assertIsNotNone(proxy_ab.check_probe(["HTTP/2.0 18082 200"], 18083))
+        self.assertIsNotNone(proxy_ab.check_probe(["HTTP/2.0 18083 404"], 18083))
+
+
 if __name__ == "__main__":
     unittest.main()
