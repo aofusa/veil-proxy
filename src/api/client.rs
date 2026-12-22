@@ -886,6 +886,14 @@ impl Conn {
         }
     }
 
+    /// 直前の EOF が相手の正しい終了か（TLS は close_notify を受けたときだけ。平文は常に真）
+    fn eof_was_clean(&self) -> bool {
+        match self {
+            Conn::Tcp(s) => AsyncReadRent::eof_was_clean(s),
+            Conn::Tls(s) => AsyncReadRent::eof_was_clean(&**s),
+        }
+    }
+
     async fn write_all(&mut self, buf: Bytes) -> std::io::Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -1084,7 +1092,17 @@ async fn exchange(
             let (r, b) = conn.read(buf).await;
             buf = b;
             match r {
-                Ok(0) => break,
+                // B-775: TLS は close_notify を受けた EOF だけが本文の終わり（F-282 と同じ）
+                Ok(0) if conn.eof_was_clean() => break,
+                Ok(0) => {
+                    return Err((
+                        ClientError::new(
+                            ErrorKind::Protocol,
+                            "connection closed in the middle of the body",
+                        ),
+                        false,
+                    ))
+                }
                 Ok(_) => {}
                 Err(e) => return Err(io_err(e, false)),
             }
@@ -1567,6 +1585,58 @@ mod tests {
         assert_eq!(base64_std(b"fo"), "Zm8=");
         assert_eq!(base64_std(b"foo"), "Zm9v");
         assert_eq!(base64_std(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    /// 長さの無い応答を返す上流（TLS。`close_notify` を送るかを選ぶ）か平文の上流（`None`）へ GET する
+    // 理由付き allow: 試験の上流を同期のソケットとスレッドで作る（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b775_get(close_notify: Option<bool>) -> Result<Bytes, ClientError> {
+        use std::io::{Read, Write};
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        let url = match close_notify {
+            Some(clean) => {
+                let (addr, _) = crate::test_tls_upstream::upstream(1, REPLY, clean);
+                format!("https://{addr}/")
+            }
+            None => {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = l.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    let Ok((mut s, _)) = l.accept() else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(REPLY);
+                });
+                format!("http://{addr}/")
+            }
+        };
+        // 試験のビルドは暗号プロバイダの feature が 2 つ有効なので、既定を選んでおく
+        let _ = crate::tls_provider::provider::default_provider().install_default();
+        let c = Client::builder()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        crate::runtime::block_on(async move { c.get(&url).send().await.map(|r| r.into_bytes()) })
+    }
+
+    /// B-775: 長さの無い応答の本文の途中で TLS が close_notify 無しに切れたら誤り。close_notify の後の EOF と平文の EOF は
+    /// 今までどおり本文の終わり
+    #[test]
+    fn b775_truncated_until_close_body_is_an_error() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let e = b775_get(Some(false)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Protocol, "{e:?}");
+        for close_notify in [Some(true), None] {
+            assert_eq!(
+                b775_get(close_notify).unwrap(),
+                Bytes::from_static(b"hello"),
+                "{close_notify:?}"
+            );
+        }
     }
 
     #[test]

@@ -1372,10 +1372,15 @@ async fn to_h1(
                 let (r, b) = up.read(b).await;
                 match r {
                     Ok(n) if n > 0 => rbuf.extend_from_slice(&b[..n]),
-                    _ => {
+                    r => {
                         keep = false;
-                        // 長さ・chunked で区切った本文が途中で切れたら、切り詰めを正常な終わりに見せない
-                        if dec.is_some() || remaining.is_some() {
+                        // 長さ・chunked で区切った本文が途中で切れたら、切り詰めを正常な終わりに見せない。接続が閉じるまでの
+                        // 本文は、TLS なら close_notify を受けた EOF だけが終わり（B-775。F-282 と同じ。読み取りの誤りは
+                        // 終わりにしない）
+                        if dec.is_some()
+                            || remaining.is_some()
+                            || !(r.is_ok() && up.eof_was_clean())
+                        {
                             let _ = send(tx, notify, H2RespMsg::Reset(2)).await;
                         }
                         break;
@@ -1437,6 +1442,41 @@ mod tests {
     use crate::mesh::testing::{self, h2_frames, h2_request, values, Opts};
     #[cfg(feature = "wasm")]
     use crate::mesh::wasm::fixture;
+
+    /// B-775: HTTP/2 の下流 → HTTP/1.1 の上流でも、長さの無い応答の本文の途中で上流の TLS が close_notify 無しに切れたら
+    /// END_STREAM でなく RST_STREAM で終える。close_notify の後の EOF と平文の上流の EOF は今までどおり完了にする
+    #[test]
+    fn b775_truncated_until_close_body_resets_the_stream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        for (close_notify, reset) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let m = match close_notify {
+                Some(clean) => {
+                    let (addr, cert) = crate::test_tls_upstream::upstream(1, REPLY, clean);
+                    testing::mesh(Opts {
+                        upstream: Some(addr),
+                        tls: Some(testing::upstream_tls(cert)),
+                        ..Opts::default()
+                    })
+                }
+                None => testing::mesh(Opts {
+                    upstream: Some(testing::upstream(1, Some(REPLY))),
+                    ..Opts::default()
+                }),
+            };
+            crate::runtime::block_on(async move {
+                let r = h2_frames(&m.ctx, b"GET", b"/").await;
+                assert_eq!(
+                    (r.status, &r.body[..], r.reset),
+                    (200, &b"hello"[..], reset),
+                    "{close_notify:?}: {r:?}"
+                );
+            });
+        }
+    }
 
     /// ルートの直接の応答の本文（要求の中身を返すローカル応答の代わり）
     const DIRECT_BODY: &[u8] = b"direct body";

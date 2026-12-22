@@ -857,7 +857,8 @@ It uses the proxy's upstream building blocks: name resolution on the offload poo
 anchors from `[tls_client] ca`, or `ClientBuilder::ca`; `client_cert` for mTLS), multiplexed HTTP/2 connections and a
 per-worker HTTP/1.1 pool. `Http2::Auto` (default) negotiates h2 or HTTP/1.1 by ALPN over TLS and uses HTTP/1.1 in
 plain text, `Http2::On` uses h2 and h2c with prior knowledge, `Http2::Off` HTTP/1.1. With
-`ClientBuilder::unix_sockets(true)`, `http://unix:/path.sock:/x` connects to a Unix socket (off by default). Response bodies are read whole (`max_response_size`, 64 MiB by default). Errors have a
+`ClientBuilder::unix_sockets(true)`, `http://unix:/path.sock:/x` connects to a Unix socket (off by default). Response bodies are read whole (`max_response_size`, 64 MiB by default). A body that ends with the
+connection over TLS must end with close_notify; otherwise it may be truncated and the request fails. Errors have a
 `kind()` and convert into a 502 or 504 `Response` with a generic body (log the error for the details). Details: [library-kit.md](library-kit.md#http-client).
 
 ## GraphQL

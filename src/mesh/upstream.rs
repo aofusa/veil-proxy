@@ -54,6 +54,17 @@ impl AsyncReadRent for UpIo {
         }
     }
 
+    /// 中の接続のとおり（B-775。長さの無い応答の EOF が close_notify の後かを見る）
+    #[inline]
+    fn eof_was_clean(&self) -> bool {
+        match self {
+            UpIo::Plain(s) => s.eof_was_clean(),
+            UpIo::Tls(s) => s.eof_was_clean(),
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.eof_was_clean(),
+        }
+    }
+
     /// 中の接続のとおり（B-612）
     #[inline]
     fn reads_may_complete_inline(&self) -> bool {
@@ -978,14 +989,8 @@ pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
     // B-661: TLS のセッションが応答を読む間に close_notify を受けた接続（上流が応答の最後のレコードのすぐ後ろに送り、TCP は
     // 開けたまま）は返さない。ソケットに読めるものが残らないので、取り出すときの `still_open` は開いていると見て渡し、次の
     // 要求が書いた先で EOF を読んで 503 になった。印は読み取りが立てる F-282 の `eof_was_clean`（TLS は close_notify を
-    // 受けたか）。`UpIo` の `eof_was_clean` は中のストリームへ渡さず既定の真を返すので、中の TLS のストリームで見る
-    let closed = match &io {
-        UpIo::Plain(_) => false,
-        UpIo::Tls(s) => AsyncReadRent::eof_was_clean(&**s),
-        #[cfg(feature = "mesh-linkerd")]
-        UpIo::Tracked(s, _) => AsyncReadRent::eof_was_clean(&**s),
-    };
-    if closed {
+    // 受けたか）。平文は常に真を返すので除く
+    if !matches!(io, UpIo::Plain(_)) && io.eof_was_clean() {
         return;
     }
     if p.cfg.max_requests_per_conn > 0 && uses >= p.cfg.max_requests_per_conn {
