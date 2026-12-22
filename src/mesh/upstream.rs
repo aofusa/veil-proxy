@@ -511,7 +511,7 @@ fn settle(
         }
         if v <= now {
             let to = if linkerd {
-                now.saturating_add(PROBE_DEADLINE_MS) | PROBING
+                0 & (now.saturating_add(PROBE_DEADLINE_MS) | PROBING)
             } else {
                 // 次に外すときに、ここから `interval` ごとに外した回数を減らす（後戻りさせない）
                 st.readmitted_ms.fetch_max(v, Ordering::Relaxed);
