@@ -2087,3 +2087,10 @@ mod veil_test_support {
         buf
     }
 }
+
+#[test]
+fn b829_probe_plain_engine() {
+    let _a = wasmtime::Config::new();
+    let _b = wasmtime::Config::default();
+    let _c = Engine::default();
+}
