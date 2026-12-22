@@ -258,7 +258,7 @@ pub(crate) const COUNT_RAW_READS: bool = cfg!(veil_rt_reactor);
 /// ソケットを生の `read(2)` で読む前に、協調の予算を 1 回数える（B-816）。平文・kTLS の読み取りが `ReadFuture` で数えるのと
 /// 同じ規則（ソケットから 1 回読むごとに 1 回）。使い切っていれば、自分を起こして 1 度 `Pending` を返す（何も読んで
 /// いないので、失うものは無い）。数えないと、相手が途切れずに送る間、タスクが 1 度も `Pending` を返さない
-#[cfg(veil_rt_reactor)]
+#[cfg(any())]
 #[inline]
 pub(crate) async fn coop_before_raw_read() {
     std::future::poll_fn(|cx| {
