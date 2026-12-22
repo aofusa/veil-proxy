@@ -210,12 +210,13 @@ pub async fn on_request(
     }
 }
 
-/// 上流の応答の応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`（上流の応答の代わりに返す。B-300）。
+/// 上流の応答の応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`（上流の応答の代わりに返す。B-300）。`Ok` の値は、
+/// プラグインが `connection: close` を書いて応答の後に閉じるよう求めたか（B-746）
 pub async fn on_response(
     ran: &Ran,
     status: u16,
     headers: &mut Vec<(Bytes, Bytes)>,
-) -> Result<(), LocalReply> {
+) -> Result<bool, LocalReply> {
     ran.set_origin(code_details::VIA_UPSTREAM);
     response_phase(ran, status, headers).await
 }
@@ -246,7 +247,10 @@ pub async fn on_local_reply(
     };
     complete(&mut lr, is_grpc);
     match response_phase(ran, status, &mut lr.headers).await {
-        Ok(()) => lr,
+        Ok(close) => {
+            lr.close |= close;
+            lr
+        }
         Err(mut replaced) => {
             replaced.flag = lr.flag;
             replaced
@@ -337,12 +341,12 @@ fn reply_details(lr: &LocalReply, forwarding: bool) -> &'static str {
     }
 }
 
-/// 応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`
+/// 応答ヘッダの段（逆順）。プラグインのローカル応答は `Err`、`Ok` の値はプラグインが閉じるよう求めたか
 async fn response_phase(
     ran: &Ran,
     status: u16,
     headers: &mut Vec<(Bytes, Bytes)>,
-) -> Result<(), LocalReply> {
+) -> Result<bool, LocalReply> {
     for w in ran.filters.iter().rev() {
         let hv: Vec<(Vec<u8>, Vec<u8>)> = headers
             .iter()
@@ -365,7 +369,7 @@ async fn response_phase(
             FilterResult::LocalResponse(resp) => return Err(local_reply(resp)),
         }
     }
-    Ok(())
+    Ok(ran.sessions.as_ref().is_some_and(|s| s.close_requested()))
 }
 
 /// プラグインのローカル応答（要求の段・応答ヘッダの段・`failure_policy` の拒否）。ヘッダは [`complete`] で枠のヘッダを

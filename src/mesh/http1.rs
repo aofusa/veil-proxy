@@ -183,6 +183,9 @@ where
             },
         )
         .await;
+        // B-746: フィルタが `upgrade` を消したアップグレードの要求は、普通の要求として上流へ渡す（`connection` も渡さない）
+        #[cfg(feature = "wasm")]
+        let upgrade = upgrade && headers.iter().any(|(k, _)| k.as_ref() == b"upgrade");
         let view = ReqView {
             method: &method,
             path: &path,
@@ -1253,16 +1256,20 @@ where
         let upstream_ms = started.elapsed().as_millis() as u64;
         out.upstream_ms = Some(upstream_ms);
         let mut resp_headers = rh.headers;
-        if let Err(lr) = f.response_filters(rh.status, &mut resp_headers).await {
-            // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は捨てる。外れ値検出は上流のステータスで
-            // 数える（B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
-            picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
-            out.status = lr.status;
-            out.keep_alive = false;
-            out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
-            let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
-            return out;
-        }
+        // フィルタが閉じるよう求めたか（B-746）
+        let filter_close = match f.response_filters(rh.status, &mut resp_headers).await {
+            Ok(close) => close,
+            Err(lr) => {
+                // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は捨てる。外れ値検出は上流のステータスで
+                // 数える（B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
+                picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
+                out.status = lr.status;
+                out.keep_alive = false;
+                out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
+                let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
+                return out;
+            }
+        };
         let peer_resp = l7::downstream_response_headers(
             ctx,
             Some(f),
@@ -1279,7 +1286,7 @@ where
         // （上流の `content-length` のまま送ると、クライアントは来ない本文を待った）
         let down_no_body = head_req || rh.status == 204 || rh.status == 304;
         let empty = !down_no_body && rh.status != 101 && rh.framing == Framing::None;
-        let mut keep = keep_alive && rh.status != 101;
+        let mut keep = keep_alive && !filter_close && rh.status != 101;
         let mut hb = BytesMut::with_capacity(256 + resp_headers.len() * 48);
         status_line(&mut hb, rh.status);
         for (k, v) in &resp_headers {
@@ -1613,14 +1620,18 @@ where
                 status,
                 mut headers,
             }) => {
-                if let Err(lr) = f.response_filters(status, &mut headers).await {
-                    // Wasm のローカル応答（B-300）。外れ値検出は上流のステータスで数える（B-646。この経路は上流の 502〜504 を
-                    // ゲートウェイの誤りに数えない〈B-719〉。応答の前の切断・リセットは `replied_after_reset` が数える）
-                    picked.end(status >= 500, false);
-                    out.status = lr.status;
-                    out.keep_alive = false;
-                    let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
-                    return H2Result::Done(out);
+                match f.response_filters(status, &mut headers).await {
+                    // フィルタが閉じるよう求めた（B-746）
+                    Ok(close) => keep &= !close,
+                    Err(lr) => {
+                        // Wasm のローカル応答（B-300）。外れ値検出は上流のステータスで数える（B-646。この経路は上流の 502〜504 を
+                        // ゲートウェイの誤りに数えない〈B-719〉。応答の前の切断・リセットは `replied_after_reset` が数える）
+                        picked.end(status >= 500, false);
+                        out.status = lr.status;
+                        out.keep_alive = false;
+                        let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
+                        return H2Result::Done(out);
+                    }
                 }
                 let peer_resp = l7::downstream_response_headers(
                     ctx,

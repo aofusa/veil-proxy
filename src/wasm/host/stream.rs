@@ -261,7 +261,7 @@ fn local_response_headers(data: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
             close |= crate::http_utils::has_token(value, b"close");
             return;
         }
-        if is_framing_field(name) {
+        if crate::wasm::context::is_framing_name(name) {
             return;
         }
         headers.push((name.to_ascii_lowercase(), value.to_vec()));
@@ -272,21 +272,9 @@ fn local_response_headers(data: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
     (headers, close)
 }
 
-/// ローカル応答から捨てる枠付けと接続のヘッダ（`connection` 以外。B-736）
-#[inline]
-fn is_framing_field(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"content-length")
-        || name.eq_ignore_ascii_case(b"transfer-encoding")
-        || name.eq_ignore_ascii_case(b"keep-alive")
-        || name.eq_ignore_ascii_case(b"proxy-connection")
-        || name.eq_ignore_ascii_case(b"upgrade")
-        || name.eq_ignore_ascii_case(b"te")
-        || name.eq_ignore_ascii_case(b"trailer")
-}
-
 /// 前後の SP・HTAB を除いた部分（B-745。ほかの空白〈CR・LF 等〉は残して [`has_ctl`] が捨てる）
 #[inline]
-fn trim_sp_htab(v: &[u8]) -> &[u8] {
+pub(super) fn trim_sp_htab(v: &[u8]) -> &[u8] {
     let ows = |b: &u8| *b == b' ' || *b == b'\t';
     let start = v.iter().position(|b| !ows(b)).unwrap_or(v.len());
     let end = v.iter().rposition(|b| !ows(b)).map_or(start, |i| i + 1);
@@ -295,7 +283,7 @@ fn trim_sp_htab(v: &[u8]) -> &[u8] {
 
 /// HTAB 以外の制御文字（0x00〜0x08・0x0a〜0x1f・0x7f）を含むか（B-745。RFC 9110 §5.5 の field-value に無い）
 #[inline]
-fn has_ctl(v: &[u8]) -> bool {
+pub(super) fn has_ctl(v: &[u8]) -> bool {
     v.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 

@@ -318,6 +318,14 @@ impl WasmModules {
             .map(crate::wasm::WorkerEngine::engine)
     }
 
+    /// 応答ヘッダの段のフィルタが `connection: close` を書いて、応答の後に接続を閉じるよう求めたか（B-746）
+    #[cfg(feature = "wasm")]
+    pub fn close_requested(&self) -> bool {
+        self.sessions
+            .as_deref()
+            .is_some_and(crate::wasm::RequestSessions::close_requested)
+    }
+
     /// 要求ごとの状態
     #[cfg(feature = "wasm")]
     pub fn sessions(&self) -> Option<&crate::wasm::RequestSessions> {

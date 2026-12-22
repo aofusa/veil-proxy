@@ -267,6 +267,8 @@ pub struct RequestSessions {
     request_line: std::cell::OnceCell<(Arc<str>, Arc<str>)>,
     /// ログの段を呼んだ（ローカル応答の要求の要求の段の続き〈F-329〉か `on_log`。後の `on_log` は何もしない。B-504）
     logged: std::cell::Cell<bool>,
+    /// 応答ヘッダの段のフィルタが `connection: close` を書いた（B-746。HTTP/1.1 は応答の後に閉じる。HTTP/2・HTTP/3 は見ない）
+    close_requested: std::cell::Cell<bool>,
     /// 応答のステータス（F-336。`on_log` の context の `response.code`・`:status`。0 はまだ無い）。エンジンが応答ヘッダの段の
     /// 入口とローカル応答を決めたときに置き、プロトコルの側が送った値で上書きする（`on_request_complete_async`）
     response_status: std::cell::Cell<u16>,
@@ -349,6 +351,7 @@ impl RequestSessions {
             request_info,
             request_line,
             logged,
+            close_requested,
             response_status,
             code_details,
             filter_details,
@@ -360,6 +363,7 @@ impl RequestSessions {
         *request_info = std::cell::OnceCell::new();
         *request_line = std::cell::OnceCell::new();
         logged.set(false);
+        close_requested.set(false);
         response_status.set(0);
         // 属性の群の値は、その群を読めるルートの要求でだけ置く（`set_request_info_and_sizes`・`count_request_body`・
         // `set_code_details`・`set_code_details_if_unset` の呼び出し元が群を見る）ので、戻すのも同じ群のときだけでよい
@@ -519,6 +523,17 @@ impl RequestSessions {
     /// ログの段を呼んだか（F-329・B-504。後の `on_log` を飛ばす）
     pub fn logged(&self) -> bool {
         self.logged.get()
+    }
+
+    /// 応答ヘッダの段のフィルタが閉じるよう求めた（真）・その応答を別の応答に替えた（偽。B-746）
+    pub(crate) fn set_close_requested(&self, close: bool) {
+        self.close_requested.set(close);
+    }
+
+    /// 応答ヘッダの段のフィルタが、応答の後に接続を閉じるよう求めたか（B-746）
+    #[inline]
+    pub fn close_requested(&self) -> bool {
+        self.close_requested.get()
     }
 
     /// 応答のステータスを置く（F-336。後に置いた値が勝つ。0 は「分からない」なので何もしない）
