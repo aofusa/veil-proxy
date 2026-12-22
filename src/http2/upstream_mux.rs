@@ -815,7 +815,7 @@ enum Attended {
 /// 張ったものを使い回し、満了したときに、張ってから書き込みが進んだかを見る。時計とタイマーの表に触るのは、満了したときだけ。
 ///
 /// **可読の待ち**: 接続に 1 つを張りっぱなしにする（io_uring では POLL_ADD 1 つ。通知で起きても取り消さない）。書き込みを待つ間に
-/// 可読になれば [`LOOK_READABLE`] が立ち、[`Self::attend`] が読む。
+/// 可読になれば [`LOOK_READABLE`] が立ち、[`Self::attend`] が読む（接続を閉じると決まってから始めた書き込みでは、読まない）。
 ///
 /// 不変条件: ソケットを読むのは、[`Self::poll_readable`] が真を返した直後の 1 回だけ。真を返すと待ちは消費済みで、次に
 /// `poll_readable` を呼ぶまで張られない = 張ってある間に読むことは無いので、可読で終わった待ちは必ず、まだ読んでいないデータか
@@ -905,6 +905,9 @@ impl WriteWatch {
     }
 
     /// 書き込みを待つ間に印が立っていた: 見張りの満了を見て、可読なら読み、止まっている間のストリームの世話をする。
+    ///
+    /// 待つ間に接続を閉じると決まったら（[`Inner::closing`]）、その場で書き込みを諦める（後ろに積まれた GOAWAY は書けない）。
+    /// 閉じると決まってから始めた書き込みは、超過の GOAWAY などを運ぶので、読まずに、完了か見張りの期限を待つ（B-856）。
     #[cold]
     #[inline(never)]
     fn attend<S: MuxIo>(
@@ -916,6 +919,10 @@ impl WriteWatch {
         let look = self.alarm.look();
         if look & LOOK_TIMER != 0 && self.check() {
             return Attended::End(WriteEnd::Unwritable);
+        }
+        // 待つ間に閉じると決まれば下でその場で終えるので、ここで閉じると決まっているのは、この書き込みを始める前から
+        if beside.sh.inner.borrow().closing {
+            return Attended::Wait;
         }
         self.alarm.lower(LOOK_HELD | LOOK_DROPPED);
         // 保留だけなら、書き込みの直前に駆動したばかりなので、空きを待つ登録だけでよい
@@ -943,7 +950,9 @@ impl WriteWatch {
             drive &= n == 0;
         }
         if drive {
-            self.drive_beside(beside);
+            if self.drive_beside(beside) {
+                return Attended::End(WriteEnd::Unwritable);
+            }
             worked = true;
         }
         if worked || look & LOOK_HELD != 0 {
@@ -993,17 +1002,16 @@ impl WriteWatch {
                 return Err(WriteEnd::Conn);
             }
         }
-        self.drive_beside(beside);
-        // 接続の受信ウィンドウの超過。GOAWAY は書けない
-        if beside.sh.inner.borrow().closing {
+        // 書き込みを待つ間に決まった接続の受信ウィンドウの超過。今の書き込みの後ろに積まれた GOAWAY は書けない
+        if self.drive_beside(beside) {
             return Err(WriteEnd::Unwritable);
         }
         Ok(n)
     }
 
     /// 書けない間の [`pump_streams`]: 応答を渡し、去った受け手を片付ける。要求の本文は積まない（送信ウィンドウが無いことにする。
-    /// 戻すまでに抜ける道は無い）
-    fn drive_beside(&mut self, beside: &mut Beside<'_>) {
+    /// 戻すまでに抜ける道は無い）。接続を閉じると決まっていれば真
+    fn drive_beside(&mut self, beside: &mut Beside<'_>) -> bool {
         let mut g = beside.sh.inner.borrow_mut();
         let queued = g.out.len();
         let window = std::mem::replace(&mut g.conn_send_window, 0);
@@ -1012,6 +1020,7 @@ impl WriteWatch {
             g.conn_send_window = window;
         }
         self.unanswered += g.out.len() - queued;
+        g.closing
     }
 
     /// 満了した・張っていない: 張ってから 1 回も進んでいなければ真、そうでなければ張り直す。
@@ -1572,7 +1581,8 @@ fn note_backlog(st: &mut StreamSlot, delivered: u32) -> u32 {
 /// 上流が接続の受信ウィンドウを超えて送った: GOAWAY を積み、書き出したら接続を終える（B-790）。
 ///
 /// 呼び出し側は、続けて接続の送信ウィンドウを 0 にする。`closing` を見るのは送信キューが空のときだけなので（書き出しの経路に
-/// 判定を足さない）、要求の本文を送り続けると、いつまでも終わらない。以後はフレームを読まないので、ウィンドウは戻らない。
+/// 判定を足さない）、要求の本文を送り続けると、いつまでも終わらない。以後はフレームを読まないので、ウィンドウは戻らない
+/// （書き込みを待つ間も読まない。[`WriteWatch::attend`]）。
 #[cold]
 fn refuse_connection(
     closing: &mut bool,
