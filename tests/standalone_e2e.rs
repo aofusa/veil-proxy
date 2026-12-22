@@ -5208,3 +5208,7 @@ path = "{www}"
     let status = veil.0.wait().unwrap();
     assert!(status.success(), "exit status after SIGTERM: {status:?}");
 }
+
+#[cfg(feature = "wasm")]
+#[path = "standalone/wasm_response_eos_tests.rs"]
+mod wasm_response_eos_tests;
