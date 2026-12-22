@@ -4665,28 +4665,48 @@ const BASELINE_IO_TIMEOUT: Duration = Duration::from_secs(30);
 fn wait_baseline_wasm_serving(veil: &mut VeilProcess, port: u16) {
     use std::io::Write;
     let started = std::time::Instant::now();
-    loop {
+    // 接続の失敗の回数・そのうち一度受けた後の回数・最後の種類。受ける前の拒否は起動中なら起きるが、受けた後の拒否は
+    // 起きないはずなので、待ちの終わりに残す（成功した試験の出力にも残るように、標準エラーへ直接書く）
+    let (mut failures, mut after_accept, mut last_error) = (0u32, 0u32, None);
+    let mut accepted = false;
+    let failed = loop {
         if let Some(status) = veil.wait_exit(Duration::ZERO) {
-            panic!("veil exited during startup: {status:?}\n{}", veil.log());
+            break Some(format!("veil exited during startup: {status:?}"));
         }
-        if let Ok(mut s) = connect_local(port, Duration::from_secs(1)) {
-            let _ = s.set_read_timeout(Some(BASELINE_IO_TIMEOUT));
-            let sent = s.write_all(
-                b"GET /baseline11?a=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            );
-            if sent.is_ok()
-                && read_one_response(&mut s, &mut Vec::new(), false)
-                    .is_some_and(|r| r.status == 200 && r.text() == "1")
-            {
-                return;
+        match connect_local(port, Duration::from_secs(1)) {
+            Ok(mut s) => {
+                accepted = true;
+                let _ = s.set_read_timeout(Some(BASELINE_IO_TIMEOUT));
+                let sent = s.write_all(
+                    b"GET /baseline11?a=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                );
+                if sent.is_ok()
+                    && read_one_response(&mut s, &mut Vec::new(), false)
+                        .is_some_and(|r| r.status == 200 && r.text() == "1")
+                {
+                    break None;
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                after_accept += u32::from(accepted);
+                last_error = Some(e.kind());
             }
         }
-        assert!(
-            started.elapsed() < WASM_STARTUP,
-            "veil did not answer within {WASM_STARTUP:?}\n{}",
-            veil.log()
-        );
+        if started.elapsed() >= WASM_STARTUP {
+            break Some(format!("veil did not answer within {WASM_STARTUP:?}"));
+        }
         std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(last) = last_error {
+        let _ = writeln!(
+            std::io::stderr(),
+            "veil startup wait on port {port}: {failures} failed connects \
+             ({after_accept} after a connect had succeeded), last error {last:?}"
+        );
+    }
+    if let Some(why) = failed {
+        panic!("{why}\n{}", veil.log());
     }
 }
 

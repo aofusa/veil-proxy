@@ -2242,9 +2242,17 @@ mod tests {
 
     /// B-597: 最初のスナップショットの待ちは、適用・期限切れ・停止の要求を分けて返す。停止は適用より先に見る。
     #[test]
+    fn initial_wait_distinguishes_applied_timeout_and_stop() {
+        // B-808: 「すぐ抜ける」の上限（5 秒）は、待ちの刻みが延びる退行を見る。1 秒以上の止まりを見た試行だけやり直す
+        crate::test_timing::retry_on_stall(Duration::from_secs(1), initial_wait_cases);
+    }
+
+    /// [`initial_wait_distinguishes_applied_timeout_and_stop`] の 1 回分（状態とスレッドを毎回作る）
     // 理由付き allow: 試験の中で、印を立てる側のスレッドを少し遅らせる
     #[allow(clippy::disallowed_methods)]
-    fn initial_wait_distinguishes_applied_timeout_and_stop() {
+    fn initial_wait_cases() {
+        /// 待ちの途中の適用・停止に気付いて戻るまでの上限
+        const PROMPT: Duration = Duration::from_secs(5);
         // 期限切れ
         let state = (Mutex::new(InitialState::new()), Condvar::new());
         let stop = AtomicBool::new(false);
@@ -2274,10 +2282,12 @@ mod tests {
             s2.0.lock().unwrap().applied = true;
             s2.1.notify_all();
         });
+        let t = std::time::Instant::now();
         assert_eq!(
-            wait_initial_on(&state, &stop, Duration::from_secs(30)),
+            wait_initial_on(&state, &stop, FAR_DEADLINE),
             InitialSnapshot::Applied
         );
+        assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
         setter.join().unwrap();
 
         // 待ちの途中で停止を求められる: 期限を待たずに抜ける
@@ -2293,7 +2303,7 @@ mod tests {
             wait_initial_on(&state, &stop, FAR_DEADLINE),
             InitialSnapshot::StopRequested
         );
-        assert!(t.elapsed() < FAR_DEADLINE, "{:?}", t.elapsed());
+        assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
         stopper.join().unwrap();
 
         // 停止の要求は適用より先に見る（止めるサーバの待ち受けを開かない）

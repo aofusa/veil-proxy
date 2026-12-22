@@ -19,6 +19,9 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
 /// 試行の回数の上限
 const MAX_ATTEMPTS: u32 = 3;
 
+/// やり直しの行に添える panic の文の長さの上限（バイト）
+const MAX_PANIC_TEXT: usize = 300;
+
 /// 1 回の試行の間の止まりの見張り（試験は読みを差し替える）
 trait StallProbe {
     /// 見張りを終え、試行の間に見た最も広い間隔を返す
@@ -76,6 +79,20 @@ pub(crate) fn retry_on_stall<T: Send>(threshold: Duration, body: impl Fn() -> T 
     )
 }
 
+/// 失敗した試行の panic の文を 1 行にして返す（`grep` で行ごと拾えるように改行は空白にし、長い文は文字の境界で切る）
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic>");
+    let mut end = text.len().min(MAX_PANIC_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].replace('\n', " ")
+}
+
 fn retry_with_probe<T: Send, P: StallProbe>(
     threshold: Duration,
     mut watch: impl FnMut() -> P,
@@ -117,9 +134,11 @@ fn retry_with_probe<T: Send, P: StallProbe>(
             ));
             std::panic::resume_unwind(payload);
         }
+        // やり直して成功すると libtest は試行の出力（断言の文）を出さないので、この行に残す
         report(&format!(
             "{name}: timing-sensitive test retried after a stall of {gap} ms \
-             (attempt {attempt} of {MAX_ATTEMPTS} failed)"
+             (attempt {attempt} of {MAX_ATTEMPTS} failed: {})",
+            panic_text(payload.as_ref())
         ));
         attempt += 1;
     }
@@ -177,6 +196,35 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("retried after a stall of 500 ms"));
+    }
+
+    #[test]
+    fn the_retry_line_carries_the_panic_of_the_failed_attempt() {
+        let calls = AtomicU32::new(0);
+        let mut lines = Vec::new();
+        retry_with_probe(
+            THRESHOLD,
+            || Injected(THRESHOLD),
+            |line| lines.push(line.to_owned()),
+            || match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => panic!("first attempt\nsecond line"),
+                // 301 バイト目が文字の途中になる長い文
+                1 => panic!("x{}", "あ".repeat(200)),
+                _ => {}
+            },
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("failed: first attempt second line)"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with(&format!("failed: x{})", "あ".repeat(99))),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(panic_text(&7u8), "<non-string panic>");
     }
 
     #[test]

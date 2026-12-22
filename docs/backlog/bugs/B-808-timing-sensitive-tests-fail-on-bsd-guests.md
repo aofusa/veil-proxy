@@ -40,11 +40,14 @@
 - `request_body_phase_sees_path_and_can_answer_or_rewrite`: 道具で包む（500ms）。コードからの読み（再現はしていない）:
   既定の `clock` の計り方は 1 回のコールバックに実時間 1 秒の上限（設定で延ばせない）を持つ。止まりが越えると時間切れで
   トラップし、`fail_closed` の本文の無い 503 になる = 「ローカル応答の本文が空」。
-- `initial_wait_distinguishes_applied_timeout_and_stop`: 5 秒の上限をやめた。停止の印は期限切れより先に見るので、期限を
-  過ぎて抜けても `StopRequested` が返り、**返った種類だけでは見分けられない**。待ちの期限を 120 秒にして「期限より前に
-  戻った」を見る。同じ形の `initial_wait_ends_when_the_vds_thread_stops` も同じに直した。
+- `initial_wait_distinguishes_applied_timeout_and_stop`: 停止の印は期限切れより先に見るので、期限を過ぎて抜けても
+  `StopRequested` が返り、**返った種類だけでは見分けられない**。待ちの期限を 120 秒にして、「5 秒未満で戻る」の上限は残し
+  （待ちの刻みが延びる退行を見る）、道具で包む（1 秒）。適用の側も同じ形。同じ形の
+  `initial_wait_ends_when_the_vds_thread_stops` は、状態が `static` でやり直せないので包まず、「期限（120 秒）より前に
+  戻った」を見る。
 - E2E `b189_…`（`b186_…`・`b188_…` も同じ起動の道具）: ポートが受けるまででなく、veil が要求に `200` で答えるまで待つ
-  （veil が終われば待たずに落とす）。接続と読み取りの期限は 30 秒。接続の失敗は veil のログを添える。
+  （veil が終われば待たずに落とす）。接続と読み取りの期限は 30 秒。`200` の後の接続の失敗は veil のログを添えて落とす。
+  `200` の前の接続の失敗は、回数（うち一度受けた後の回数）と最後の誤りの種類を、待ちの終わりに標準エラーへ 1 行残す。
   **拒否された原因は分かっていない**（ポートを受けるのを見た直後の connect が拒否された）。
 - ほかに直した 4 か所: `an_endless_guest_yields_and_is_cut_by_the_cpu_budget`（道具・500ms）・
   `abandoned_exporter_stops_without_a_final_export`（2 → 60 秒）・
