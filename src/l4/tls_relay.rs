@@ -531,3 +531,146 @@ async fn close_client_write<C: RelayClient>(
     }
     let _ = client.borrow().socket().shutdown(std::net::Shutdown::Write);
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::pool::idle_tls_test_util as util;
+    use std::io::{Read, Write};
+
+    #[cfg(veil_ktls)]
+    use crate::ktls_rustls::KtlsServerStream as ServerTls;
+    #[cfg(not(veil_ktls))]
+    use crate::simple_tls::SimpleTlsServerStream as ServerTls;
+
+    // 理由付き allow: 試験のスレッド
+    #[allow(clippy::disallowed_methods)]
+    fn pause(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn pattern(at: usize) -> u8 {
+        (at ^ (at >> 8) ^ (at >> 16)) as u8
+    }
+
+    /// 上流が応答を書いて閉じ、上流への書き込みが誤りになっても、読まずにいたクライアントへ残りが全部届き、close_notify で
+    /// 終わる
+    #[test]
+    fn b774_an_upstream_write_error_keeps_the_response() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (mut client, server, _) = util::handshake(0);
+        let (ours, mut client_sock) = util::plain_pair();
+        let (upstream, mut up) = util::plain_pair();
+        let peer = std::thread::spawn(move || {
+            // クライアントは読まない。書けなくなったまま 1 秒進まなければ、中継はクライアントへの書き込みで止まっている
+            up.set_nonblocking(true).unwrap();
+            let (mut sent, mut stalled) = (0, 0);
+            while stalled < 100 {
+                let block: Vec<u8> = (sent..sent + 8192).map(pattern).collect();
+                match up.write(&block) {
+                    Ok(n) => (sent, stalled) = (sent + n, 0),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        stalled += 1;
+                        pause(10);
+                    }
+                    Err(e) => panic!("upstream write: {e}"),
+                }
+            }
+            drop(up);
+            // 上流が閉じた後の要求の続きが、書き込みの誤りになる
+            client.writer().write_all(b"rest of the request").unwrap();
+            while client.wants_write() {
+                client.write_tls(&mut client_sock).unwrap();
+            }
+            pause(300);
+            let mut got = Vec::new();
+            let clean = loop {
+                if client.read_tls(&mut client_sock).unwrap() == 0 {
+                    break false;
+                }
+                let state = client.process_new_packets().unwrap();
+                let at = got.len();
+                got.resize(at + state.plaintext_bytes_to_read(), 0);
+                client.reader().read_exact(&mut got[at..]).unwrap();
+                if state.peer_has_closed() {
+                    break true;
+                }
+            };
+            (sent, got, clean)
+        });
+        crate::runtime::block_on(async move {
+            let mut client = ServerTls::for_test(ours, server);
+            relay(
+                &mut client,
+                &upstream,
+                Duration::from_secs(20),
+                "test",
+                PassThrough,
+                PassThrough,
+            )
+            .await;
+        });
+        let (sent, got, clean) = peer.join().unwrap();
+        assert_eq!(got.len(), sent, "close_notify: {clean}");
+        assert!(got.iter().enumerate().all(|(i, b)| *b == pattern(i)));
+        assert!(clean, "the response ended without close_notify");
+    }
+
+    /// 途中までのレコードが届いても、書く側を起こすのは、書く側が TLS の送信の空きを待っている間だけ
+    #[test]
+    fn b774_a_partial_record_wakes_only_a_waiting_writer() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for waiting in [false, true] {
+            let (mut client, server, _) = util::handshake(0);
+            let (ours, mut client_sock) = util::plain_pair();
+            let peer = std::thread::spawn(move || {
+                client.writer().write_all(&[7; 1000]).unwrap();
+                let mut record = Vec::new();
+                client.write_tls(&mut record).unwrap();
+                for part in record.chunks(400) {
+                    client_sock.write_all(part).unwrap();
+                    pause(100);
+                }
+                client_sock
+            });
+            let (n, bits) = crate::runtime::block_on(async move {
+                let mut client = ServerTls::for_test(ours, server);
+                let mut readable = wait_readable_fd(client.socket().as_raw_fd());
+                let client = RefCell::new(&mut client);
+                let signals = Signals {
+                    bits: AtomicU8::new(0),
+                    task: poll_fn(|cx| Poll::Ready(cx.waker().clone())).await,
+                };
+                let shared = Shared::default();
+                shared.tls_write_waiting.set(waiting);
+                let (res, _) = read_tls(
+                    &client,
+                    &mut readable,
+                    &signals,
+                    &shared,
+                    false,
+                    relay_buf(),
+                )
+                .await;
+                (res.unwrap(), signals.take())
+            });
+            drop(peer.join().unwrap());
+            assert_eq!(n, 1000);
+            assert_eq!(bits, if waiting { UPSTREAM_TO_CLIENT } else { 0 });
+        }
+    }
+
+    /// フィルタが伸ばした `Vec` はプールへ返らない
+    #[test]
+    fn b774_an_oversized_buffer_does_not_enter_the_pool() {
+        recycle(relay_buf());
+        recycle(Vec::with_capacity(crate::pool::BUF_SIZE * 2));
+        assert_eq!(relay_buf().capacity(), crate::pool::BUF_SIZE);
+    }
+}
