@@ -1651,7 +1651,7 @@ pub(super) async fn handle_requests(
                                         // 言っていない）はいつも（まだ読んでいない次の要求が受信の列に残り得る）
                                         if tls_stream.take_body_drain()
                                             | !pipelined.is_empty()
-                                            | !client_wants_close
+                                            | !wants_close
                                         {
                                             return CloseDrain::later(
                                                 tls_stream,
