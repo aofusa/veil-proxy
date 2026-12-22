@@ -566,6 +566,10 @@ struct Config {
     #[cfg(feature = "acme")]
     #[serde(default)]
     acme: AcmeListenSection,
+    /// `[vds]` のうち、設定の誤りとして起動・`veil -t` で断る部分（F-391。本体は `vds::load_vds_config` が読む）
+    #[cfg(feature = "vds")]
+    #[serde(default)]
+    vds: VdsRuntimeSection,
     /// 省略可（平文専用サーバ構成のときだけ。`validate_tls_presence` 参照）。
     #[serde(default = "default_tls_section")]
     tls: TlsConfigSection,
@@ -646,6 +650,14 @@ struct AcmeListenSection {
     enabled: bool,
     #[serde(default = "default_acme_challenge_listen")]
     challenge_listen: String,
+}
+
+/// `[vds]` の実行時の値の許し（F-391。検査は `vds::validate_runtime_keys`）
+#[cfg(feature = "vds")]
+#[derive(Deserialize, Default)]
+struct VdsRuntimeSection {
+    #[serde(default)]
+    runtime_keys: Vec<String>,
 }
 
 #[cfg(feature = "acme")]

@@ -31,7 +31,7 @@ The following table lists default values for major configuration options:
 | `[logging]` | `flush_interval_ms` | `1000` | Flush interval (ms) |
 | `[logging]` | `app_file_path` | none (stdout) | App log (INFO/WARN/DEBUG) output path |
 | `[logging]` | `error_file_path` | none (stderr) | Error log (ERROR) output path |
-| `[vds]` | `enabled` | `false` | Receive routes/upstreams from a control plane (see [VDS](vds.md)) |
+| `[vds]` | `enabled` | `false` | Receive routes, upstreams and allowed runtime values from a control plane (see [VDS](vds.md)) |
 | `[acme]` | `enabled` | `false` | Automatic certificate issuance/renewal (see [ACME](acme.md)) |
 | `[prometheus]` | `enabled` | `false` | Enable Prometheus metrics |
 | `[prometheus]` | `path` | `"/__metrics"` | Metrics endpoint path |
@@ -620,9 +620,9 @@ listeners to untrusted networks.
 
 ## VDS (`[vds]`)
 
-Routes and upstreams delivered by a control plane. Keys: `enabled`, `server`, `servers`, `transport`,
+Routes, upstreams and the runtime values listed in `runtime_keys`, delivered by a control plane. Keys: `enabled`, `server`, `servers`, `transport`,
 `keepalive_secs`, `node_id`, `cluster`, `token_file`, `ca_cert`, `client_cert`, `client_key`, `poll_timeout_secs`,
-`retry_initial_ms`, `retry_max_ms`, `max_response_bytes`, `max_resources`, `initial_fetch_timeout_ms`. Requires the `vds` feature (in `full`). Precedence:
+`retry_initial_ms`, `retry_max_ms`, `max_response_bytes`, `max_resources`, `initial_fetch_timeout_ms`, `runtime_keys`. Requires the `vds` feature (in `full`). Precedence:
 `config.toml` < VDS < `VEIL_OVERRIDE_<n>` < `--override`. See [VDS](vds.md).
 
 ## ACME (`[acme]`)

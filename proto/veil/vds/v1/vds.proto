@@ -21,6 +21,9 @@ message Node {
   string cluster = 2;
   string user_agent_name = 3;
   string user_agent_version = 4;
+  // veil が解釈できるリソースの type_url。知らない種類が 1 つでもあると veil はスナップショットの全体を拒否するので、
+  // 制御プレーンは、ここに無い種類をその veil へ送らない（空 = この項目より前の veil: Route と Upstream だけ）。
+  repeated string supported_types = 5;
 }
 
 message ErrorDetail {
@@ -37,9 +40,9 @@ message DiscoveryRequest {
 }
 
 message Resource {
-  string type_url = 1;        // type.veil.dev/veil.v1.Route / type.veil.dev/veil.v1.Upstream
+  string type_url = 1;        // type.veil.dev/veil.v1.Route / type.veil.dev/veil.v1.Upstream / type.veil.dev/veil.v1.Runtime
   string name = 2;            // Upstream の表の名前（Route では任意）
-  string json = 3;            // [[route]] / [upstreams.<name>] と同じスキーマの JSON オブジェクト（REST 版の resources[] の 1 要素から @type と name を除いたもの）
+  string json = 3;            // [[route]] / [upstreams.<name>] と同じスキーマの JSON オブジェクト（REST 版の resources[] の 1 要素から @type と name を除いたもの）。Runtime は {"security":{"blocked_ips":[…]}} の形で、1 スナップショットに 1 つまで
 }
 
 message DiscoveryResponse {
