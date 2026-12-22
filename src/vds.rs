@@ -1419,6 +1419,15 @@ fn apply_overlay_file_side(
     }
 
     let held = crate::config::lock_config_install();
+    let mut overlay = overlay;
+    let previous = crate::config_override::swap_vds_overlay(None);
+    if let (Some(t), Some(old)) = (
+        overlay.as_table_mut(),
+        previous.as_deref().and_then(|p| p.get(OVERLAY_RUNTIME)),
+    ) {
+        t.entry(OVERLAY_RUNTIME.to_string()).or_insert_with(|| old.clone());
+    }
+    crate::config_override::swap_vds_overlay(previous);
     let mut restore = RestoreOverlay {
         previous: Some(crate::config_override::swap_vds_overlay(Some(Arc::new(
             overlay,
