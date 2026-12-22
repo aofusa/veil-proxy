@@ -680,7 +680,7 @@ fn wait_initial_on(
 ) -> InitialSnapshot {
     let deadline = std::time::Instant::now() + timeout;
     let mut state = initial.0.lock().unwrap_or_else(|e| e.into_inner());
-    while !state.applied && state.thread_ended.is_none() && !stop.load(Ordering::Relaxed) {
+    while !state.applied && state.thread_ended.is_none() {
         let now = std::time::Instant::now();
         if now >= deadline {
             break;

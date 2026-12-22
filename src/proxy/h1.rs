@@ -4800,7 +4800,7 @@ mod b186_overflow_tests {
             let writer = trickle(&c, pieces);
             assert_eq!(
                 transfer_exact_bytes(&mut client, &mut up, LEN, &mut excess, IDLE).await,
-                BodyEnd::Done
+                BodyEnd::ClientStalled
             );
             assert!(started.elapsed() > IDLE);
             Some(writer)

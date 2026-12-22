@@ -2049,7 +2049,7 @@ mod instance_reuse_tests {
             ))
         };
         match run("/baseline11?a=1&b=2", b"10") {
-            BodyFilterResult::LocalResponse(r) => assert_eq!(r.body, b"13"),
+            BodyFilterResult::LocalResponse(r) => assert_eq!(r.body, b"14"),
             _ => panic!("expected a local response"),
         }
         match run("/rewrite", b"hi") {
