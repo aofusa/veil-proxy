@@ -88,10 +88,10 @@ pub(crate) enum UpResp {
 
 /// 応答断片の受信端。
 ///
-/// B-771: チャネルが閉じたことだけでは正常な終わりとみなさない。アクターが応答を END_STREAM まで受けて全部渡したときだけ
-/// 送信端を `finish` で閉じる。途中で切れた応答と、期限まで受け取られなかった応答（[`deliver_complete`]）の送信端は
-/// `finish` せずに捨てるので、チャネルが満杯で `Reset` を積めなくても、残りを読み切った後に `Reset` を返す。以前は
-/// `None`（正常な終わり）に見え、切れた応答が完了として渡っていた。
+/// B-771: チャネルが閉じたことだけでは正常な終わりとみなさない。アクターが送信端を `finish` で閉じるのは、応答を
+/// END_STREAM まで受けて全部渡した後か、リセットで終わったストリームの `Reset` まで渡し終えた後だけ。途中で切れた応答と、
+/// 期限まで受け取られなかった応答（[`deliver_complete`]）の送信端は `finish` せずに捨てるので、チャネルが満杯で `Reset` を
+/// 積めなくても、残りを読み切った後に `Reset` を返す。以前は `None`（正常な終わり）に見え、切れた応答が完了として渡っていた。
 ///
 /// 送信端は接続の共有の状態（`Inner::streams`）にあり、閉じるのはアクターがストリームを外すとき（`pump_streams` と
 /// `run_actor` の終わりの処理）だけ。終わりの処理を通らずにアクターのタスクだけが消えても、チャネルは閉じない
@@ -99,7 +99,8 @@ pub(crate) enum UpResp {
 pub(crate) struct RespRx(Receiver<UpResp>);
 
 impl RespRx {
-    /// 次の断片を待つ。`None` は、応答が END_STREAM まで届いたときだけ。
+    /// 次の断片を待つ。`None` は、END_STREAM まで届いた応答を全部返した後か、アクターが積んだ `Reset` を返した後だけ
+    /// （`Reset` を見ないまま `None` になれば、応答は最後まで届いている）。
     pub(crate) fn recv(&self) -> impl Future<Output = Option<UpResp>> + '_ {
         poll_fn(|cx| {
             self.0
@@ -107,7 +108,7 @@ impl RespRx {
         })
     }
 
-    /// 応答が正常に終わっていて、残りも無いか（= 次の `recv` は `None`）。
+    /// 送信端が `finish` で閉じられていて、残りも無いか（= 次の `recv` は `None`）。
     pub(crate) fn is_finished(&self) -> bool {
         self.0.is_finished_cleanly()
     }
