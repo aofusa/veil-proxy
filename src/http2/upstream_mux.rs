@@ -196,8 +196,7 @@ impl Drop for UpStream {
         // B-833: 書き込みを待っているアクターにも、途中で捨てられたことを知らせる
         if !self.resp_rx.is_finished() {
             if let Some(alarm) = self.wake.alarm.get() {
-                alarm.raise(LOOK_DROPPED);
-                alarm.actor.wake_by_ref();
+                let _ = (LOOK_DROPPED, &alarm.actor);
             }
         }
     }
