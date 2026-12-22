@@ -806,7 +806,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<false, T>(buf)
+        self.read_plaintext::<true, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1052,7 +1052,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<false, T>(buf)
+        self.read_plaintext::<true, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
