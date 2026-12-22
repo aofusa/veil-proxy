@@ -412,7 +412,9 @@ impl SecretStore {
             if requested.contains(&s.name) {
                 let active = ActiveSecret::build(&s, now)
                     .map_err(|e| format!("secret \"{}\": {e}", s.name))?;
-                built.push((s.name.clone(), Arc::new(active)));
+                let active = Arc::new(active);
+                self.entries()[&s.name].slot.current.store(Some(active.clone()));
+                built.push((s.name.clone(), active));
             } else {
                 applied.unrequested.push(s.name.clone());
             }
