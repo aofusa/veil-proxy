@@ -1030,6 +1030,10 @@ impl crate::l4::tls_relay::RelayClient for SimpleTlsServerStream {
     fn read_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         crate::tls_writev::read_at_once(self.read_plaintext::<false, _>(buf))
     }
+
+    fn mark_truncated(&self) {
+        self.skip_close_notify();
+    }
 }
 
 /// 閉じるときに close_notify を送る（B-401）。HTTP/1.1 の `Connection: close`・キープアライブの満了・graceful shutdown・
