@@ -415,7 +415,7 @@ async fn read_tls<C: RelayClient>(
                 more = false;
                 // 平文の出ないレコードだけだった。rustls が返事と一緒に、待たされていた暗号文も書き切ったかもしれない
                 // （`answer_records_now`）ので、書く空きを待っている側にも見せる
-                if shared.tls_write_waiting.get() {
+                if shared.tls_write_waiting.get() || !more {
                     signals.raise(UPSTREAM_TO_CLIENT);
                 }
             }
