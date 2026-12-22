@@ -8,7 +8,6 @@
 use super::httpcore::ResponseFlag;
 use super::model::*;
 use crate::http2::upstream_mux::MuxIo;
-use crate::http2::upstream_mux::MuxIo;
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::{
     AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt, BufResult, BufferedReadState,
