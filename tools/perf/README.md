@@ -521,6 +521,35 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
   数える（WSL2 は 30 秒ごとに約 75 ms 戻り、1 回の実行で 100 件前後の偽の `timeout` になる。Max の遅延は動かない）。
   戻りが大きいとき（v0.12.0 の最後の計測では約 29 秒ごとに合わせて 1.6 秒）は wrk の `Requests/sec` が高く出るので（4 秒の実行で 1.7 倍）、`proxy_ab.py` と `run_perf.sh` は要求数を設定の秒数で割る（[B-357](../../docs/backlog/bugs/B-357-wrk-rps-wall-clock-jump.md)）。
 
+### 上流が HTTP/2（h2c）の転送（`--h2-upstream`、F-395）
+
+`h2c_*`・`h2_*` の場合が HTTP/2 なのはクライアントの側だけで、上流は HTTP/1.1 になる。上流の HTTP/2 の受信（DATA の経路）を
+変えたときは、`--h2-upstream` を付けて測る。付けなければ、設定・場合の一覧・出力は変わらない。
+
+```bash
+python3 tools/perf/proxy_ab.py --base A --new B --h2-upstream --cases '_h2cup' --rounds 5 --out r.tsv
+```
+
+nginx に平文の HTTP/2 を受けるサーバを 3 つ足し、veil のそれぞれへの転送のルート（`use_h2c = true` の upstream）を足す。
+
+| ルート | nginx のポート | `http2_chunk_size` | 測るもの |
+|---|---|---|---|
+| `/u/` | 18082 | 既定（8k） | 普通の応答。54 KB は 8 KiB の DATA で、受け手が追いつく限り、保留の印は立たない |
+| `/u4k/` | 18083 | 4k | 1 回の読み取り（64 KiB）に、1 本のストリーム宛ての断片が 8 個を超えやすい。印は立つが、まとめは起きない |
+| `/u512/` | 18084 | 512 | 1 KiB 未満の DATA が 1 応答に 100 個を超える。印が立ち、列が 64 個を超えるとまとめる |
+
+場合は、クライアントが HTTP/1.1（wrk）の `h1_h2cup_3b`・`h1_h2cup_54k`・`h1_h2cup4k_54k`・`h1_h2cup512_54k` と、h2c（h2load）の
+`h2c_h2cup_3b`・`h2c_h2cup_54k`・`h2c_h2cup512_54k`。負荷の CPU は転送の場合（`--proxy-load-*`）を使う。`--wasm`・`--h2-post`・
+`--buffered` は、この 3 つのルートには効かない。
+
+- **上流が HTTP/2 で話したことの確かめ**: 場合ごと・起動ごとに、暖機の前に 1 要求を送り（クライアントと同じプロトコル。ヘッダ
+  `x-veil-ab-probe`）、nginx がその要求を `HTTP/2.0`・そのルートのポート・200 で記録したことを見る。nginx はこのヘッダのある要求だけを
+  記録するので、計測の間の要求は記録しない。違えばその場合は測らず、理由を標準エラーに出して、最後に 0 以外で終わる。
+- 起動の前に `nginx -t` で設定を確かめる。平文の HTTP/2 の書き方は、`nginx -v` の版で切り替える（1.25.1 から `http2 on;`、
+  それより前は `listen ... http2;`）。
+- **読み方**: HTTP/2 の中継は命令数/要求が 2 つの山に分かれ、同じバイナリどうし（A/A）でも数 % 動くことがある（F-395）。
+  A/B の比だけで判定せず、同じ掛け方の A/A（`--base X --new X`）の幅と比べる。
+
 ## kTLS + HTTP/2 の回帰の手順（`ktls_h2_repro.sh`、B-75・F-297）
 
 reactor の待ち方（武装・確認の `poll(2)`・起こす順番）や kTLS の読み取りに手を入れたら、epoll と io_uring の両方のバイナリで回す。

@@ -29,11 +29,14 @@ Proxy-Wasm のモジュールを付け、モジュールの付いた `Respond` �
 File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k` の行を足す（HTTP/2・HTTP/3 が要求ごとに本体を読んで同じ版を
 入れ直す経路。F-361 の見直し）。`--buffered` は
 `[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す経路）の行を足す（F-374）。
+`--h2-upstream` は上流が HTTP/2（h2c）の転送のルート（`/u/`・`/u4k/`・`/u512/`）と `*_h2cup*` の行を足す。場合ごとに、上流が
+本当に HTTP/2 で話したことを計測の前に 1 回確かめる（F-395）。
 """
 
 import argparse
 import csv
 import gzip
+import http.client
 import os
 import re
 import shutil
@@ -54,6 +57,11 @@ COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts",
 # 負荷が指定の秒数のこの倍を越えて延びた回は `stretched`（B-677。止まった接続が負荷ツールを待たせた回）
 STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
+# `--h2-upstream` の h2c の上流（F-395）。(upstream の名前, ルートの接頭辞, nginx の待ち受けポート, `http2_chunk_size`。None は既定の 8k)
+H2_UPSTREAMS = (("h2up", "u", 18082, None), ("h2up4k", "u4k", 18083, "4k"), ("h2up512", "u512", 18084, "512"))
+# 上流の確かめの要求に付けるヘッダ。nginx はこのヘッダのある要求だけを記録する（計測の間の要求は記録しない）
+PROBE_HEADER = "x-veil-ab-probe"
+PROBE_LOG = "h2probe.log"
 BODY_54K = 54576
 POST_BODY = 102400
 # `--ip-restriction` の一覧（F-337）。クライアント（127.0.0.1）は拒否リストを全部見て当たらず、許可リストの 4 つ目で当たる
@@ -62,7 +70,7 @@ allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "
 denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
-def cases():
+def cases(h2_upstream=False):
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
@@ -106,7 +114,29 @@ def cases():
             (f"h2_{kind}_54k", "h2load", tls),
             (f"h3_{kind}_54k", "h3load", tls),
         ]
+    # `--h2-upstream` のときだけ: 上流が h2c の転送（F-395）。クライアントは HTTP/1.1（wrk）と h2c（h2load）
+    if h2_upstream:
+        for name, tool, prefix, file in (
+            ("h1_h2cup_3b", "wrk", "u", "3b.html"), ("h1_h2cup_54k", "wrk", "u", "index.html"),
+            ("h1_h2cup4k_54k", "wrk", "u4k", "index.html"), ("h1_h2cup512_54k", "wrk", "u512", "index.html"),
+            ("h2c_h2cup_3b", "h2load", "u", "3b.html"), ("h2c_h2cup_54k", "h2load", "u", "index.html"),
+            ("h2c_h2cup512_54k", "h2load", "u512", "index.html"),
+        ):
+            out.append((name, tool, f"http://127.0.0.1:{CLEAR}/{prefix}/{file}"))
     return out
+
+
+def is_proxied(name):
+    """上流の nginx が働くケースか（負荷の CPU を減らす）。"""
+    return "_proxy_" in name or "_h2cup" in name
+
+
+def h2_upstream_port(url):
+    """`--h2-upstream` のケースの URL が向く上流のポート。それ以外の URL は None。"""
+    for _, prefix, port, _ in H2_UPSTREAMS:
+        if f":{CLEAR}/{prefix}/" in url:
+            return port
+    return None
 
 
 def accepts_gzip(name):
@@ -115,7 +145,7 @@ def accepts_gzip(name):
 
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
-                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False):
+                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -217,6 +247,22 @@ mode = "full"
 [route.security]
 allowed_methods = ["HEAD", "GET"]{ip_rules}
 """ if buffered else ""
+    # `--h2-upstream`: 上流が h2c の upstream と転送のルート（F-395。付けなければ構成は前と同じ）
+    h2_upstreams = "".join(f"""
+[upstreams."{name}"]
+algorithm = "round_robin"
+servers = [{{ url = "http://127.0.0.1:{port}/", use_h2c = true }}]
+""" for name, _, port, _ in H2_UPSTREAMS) if h2_upstream else ""
+    h2_routes = "".join(f"""
+[[route]]
+[route.conditions]
+path = "/{prefix}/*"
+[route.action]
+type = "Proxy"
+upstream = "{name}"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+""" for name, prefix, _, _ in H2_UPSTREAMS) if h2_upstream else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -244,7 +290,7 @@ listen = "127.0.0.1:{TLS}"
 [upstreams."backend"]
 algorithm = "round_robin"
 servers = ["http://127.0.0.1:{BACKEND}/"]
-
+{h2_upstreams}
 [[route]]
 {modules}[route.conditions]
 path = "/p/*"
@@ -253,7 +299,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{buffered_route}{respond_route}{compressed_route}{precompressed_route}{content_route}
+{buffered_route}{h2_routes}{respond_route}{compressed_route}{precompressed_route}{content_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -265,9 +311,43 @@ allowed_methods = ["HEAD", "GET"]{ip_rules}
 {route_cache}""")
 
 
-def write_nginx(path, work, workers, h2_post=False):
+def nginx_version(binary):
+    """`nginx -v` の版 (major, minor, patch)。"""
+    r = subprocess.run([binary, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return parse_nginx_version(r.stdout)
+
+
+def parse_nginx_version(out):
+    m = re.search(r"nginx version: [^/]+/(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        raise SystemExit(f"could not read the nginx version from: {out.strip()!r}")
+    return tuple(int(x) for x in m.groups())
+
+
+def h2_servers(work, version, post):
+    """平文の HTTP/2 の上流のサーバと、確かめの要求だけを書くログ。`http2 on;` は 1.25.1 から（前は `listen ... http2;`）。"""
+    out = f"""    log_format abprobe '$server_protocol $server_port $status';
+"""
+    for _, _, port, chunk in H2_UPSTREAMS:
+        if version >= (1, 25, 1):
+            listen = f"listen 127.0.0.1:{port} reuseport;\n        http2 on;"
+        else:
+            listen = f"listen 127.0.0.1:{port} reuseport http2;"
+        size = f"\n        http2_chunk_size {chunk};" if chunk else ""
+        out += f"""    server {{
+        {listen}{size}
+        access_log {work}/{PROBE_LOG} abprobe if=$http_{PROBE_HEADER.replace("-", "_")};
+        root {work}/up;{post}
+    }}
+"""
+    return out
+
+
+def write_nginx(path, work, workers, h2_post=False, h2_version=None):
+    """`h2_version`（nginx の版）を渡すと `--h2-upstream` のサーバを足す。"""
     # `--h2-post`: 静的なファイルへの POST は 405 になるので、本文を読み捨てて同じファイルを返す
     post = "\n        error_page 405 =200 $uri;" if h2_post else ""
+    h2 = h2_servers(work, h2_version, post) if h2_version else ""
     path.write_text(f"""worker_processes {workers};
 daemon off;
 pid {work}/nginx.pid;
@@ -288,11 +368,11 @@ http {{
         listen 127.0.0.1:{BACKEND} reuseport;
         root {work}/up;{post}
     }}
-}}
+{h2}}}
 """)
 
 
-def prepare(work, h2_post=False, compressed=False, precompressed=False):
+def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False):
     www, up = work / "www", work / "up"
     www.mkdir()
     # 圧縮の効く 54KB の文書（`--compressed`・`--precompressed`）。兄弟は元のファイルの後に書く（古い兄弟は使わない）
@@ -306,8 +386,11 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False):
     (up / "p").mkdir(parents=True)
     (up / "b").mkdir()
     (work / "nginx-tmp").mkdir()
+    h2_dirs = [up / prefix for _, prefix, _, _ in H2_UPSTREAMS] if h2_upstream else []
+    for d in h2_dirs:
+        d.mkdir()
     # 静的配信と上流で根を分ける（ルートを間違えると 404 で errs に出る）。上流は接頭辞の有無のどちらでも返す
-    for d in (www, up, up / "p", up / "b"):
+    for d in [www, up, up / "p", up / "b"] + h2_dirs:
         (d / "3b.html").write_bytes(b"abc")
         (d / "index.html").write_bytes(b"x" * BODY_54K)
     subprocess.run(
@@ -350,7 +433,7 @@ def parse_h2load(out):
 
 def load_cmd(args, name, tool, url, secs):
     # 転送の行は上流に CPU を渡すぶん負荷の CPU を減らす（静的配信の行は上流が眠っているので 12・13 も使える）
-    proxied = "_proxy_" in name
+    proxied = is_proxied(name)
     pin = ["taskset", "-c", args.proxy_load_cpus if proxied else args.load_cpus]
     t = str(args.proxy_load_threads if proxied else args.load_threads)
     if tool == "wrk":
@@ -380,6 +463,50 @@ def run_load(cmd, parse):
         return parse(r.stdout), r.stdout, elapsed
     except AttributeError:
         raise SystemExit(f"could not parse the load tool output:\n{r.stdout[-1500:]}")
+
+
+class ProbeError(Exception):
+    """上流が HTTP/2 で話したことを確かめられなかった（そのケースは失敗にする）。"""
+
+
+def check_probe(lines, port):
+    """確かめの要求の nginx のログの行を調べる。よければ None、だめなら理由。"""
+    if not lines:
+        return "the probe request did not reach any of the HTTP/2 upstream servers"
+    for line in lines:
+        got = line.split()
+        if got != ["HTTP/2.0", str(port), "200"]:
+            return f"expected 'HTTP/2.0 {port} 200' (protocol, upstream port, status) in the nginx log, got '{line}'"
+    return None
+
+
+def probe_upstream(tool, url, log, port):
+    """ケースのクライアントと同じプロトコルで 1 要求を送り、nginx が HTTP/2 で受けたことを確かめる。違えば ProbeError。"""
+    before = log.stat().st_size if log.exists() else 0
+    try:
+        if tool == "h2load":
+            subprocess.run(["h2load", "-n", "1", "-c", "1", "-H", f"{PROBE_HEADER}: 1", url],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            host, path = url.split("://", 1)[1].split("/", 1)
+            conn = http.client.HTTPConnection(host, timeout=10)
+            try:
+                conn.request("GET", "/" + path, headers={PROBE_HEADER: "1"})
+                conn.getresponse().read()
+            finally:
+                conn.close()
+    except (OSError, http.client.HTTPException, subprocess.TimeoutExpired) as e:
+        raise ProbeError(f"the probe request failed: {e!r}")
+    # nginx は応答を送り終えてから記録するので、少し待つ
+    end = time.monotonic() + 2
+    while True:
+        text = log.read_bytes()[before:].decode(errors="replace") if log.exists() else ""
+        if text.endswith("\n") or time.monotonic() > end:
+            break
+        time.sleep(0.02)
+    reason = check_probe(text.splitlines(), port)
+    if reason:
+        raise ProbeError(reason)
 
 
 def mark_stretched(elapsed, duration, errors, timeouts):
@@ -451,6 +578,9 @@ def measure(args, binary, config, target, rnd, case, writer):
     try:
         wait_port(addr, srv)
         time.sleep(0.3)
+        port = h2_upstream_port(url)
+        if port:
+            probe_upstream(tool, url, config.parent / PROBE_LOG, port)
         cmd, parse = load_cmd(args, name, tool, url, 1)
         run_load(cmd, parse)  # 暖機（キャッシュと上流のプールを埋める）
         cmd, parse = load_cmd(args, name, tool, url, args.duration)
@@ -619,6 +749,9 @@ def main():
                          "(HTTP/2 and HTTP/3 read the file and put the same version again on every request)")
     ap.add_argument("--buffered", action="store_true",
                     help='add the *_buffered_* cases (a proxy route at /b/ with [route.buffering] mode = "full")')
+    ap.add_argument("--h2-upstream", action="store_true",
+                    help="add proxy routes to HTTP/2 (h2c) upstreams (/u/, /u4k/, /u512/: nginx http2_chunk_size 8k, 4k, 512) "
+                         "and the *_h2cup* cases")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
@@ -631,7 +764,7 @@ def main():
     except ValueError:
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
-    selected = [c for c in cases() if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
+    selected = [c for c in cases(args.h2_upstream) if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
                 and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
                 and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
                 and ("_cfile_" not in c[0] or args.content_only)
@@ -640,24 +773,40 @@ def main():
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
         raise SystemExit(f"127.0.0.1:{BACKEND} is already in use")
+    h2_version = None
+    if args.h2_upstream:
+        h2_version = nginx_version(args.nginx)
+        for _, _, port, _ in H2_UPSTREAMS:
+            if port_open(f"127.0.0.1:{port}"):
+                raise SystemExit(f"127.0.0.1:{port} is already in use")
+    failed = {}  # ケース名 → 上流の確かめに失敗した理由
     # kill で止められたときも finally で上流を止める
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
-        prepare(work, args.h2_post, args.compressed, args.precompressed)
+        prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream)
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
-                     args.compressed, args.precompressed, args.content_only, args.buffered)
+                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream)
         nginx_conf = work / "nginx.conf"
-        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post)
+        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version)
+        if args.h2_upstream:
+            # 下の起動は出力を捨てるので、設定の誤りは先に読める形で出す
+            r = subprocess.run([args.nginx, "-t", "-p", str(work), "-c", str(nginx_conf)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if r.returncode:
+                raise SystemExit(f"nginx rejected the config:\n{r.stdout}")
         backend = subprocess.Popen(
             ["taskset", "-c", args.backend_cpus, args.nginx, "-p", str(work), "-c", str(nginx_conf)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
             wait_port(f"127.0.0.1:{BACKEND}", backend)
+            if args.h2_upstream:
+                for _, _, port, _ in H2_UPSTREAMS:
+                    wait_port(f"127.0.0.1:{port}", backend)
             with open(args.out, "w", newline="") as f:
                 writer = csv.writer(f, delimiter="\t", lineterminator="\n")
                 writer.writerow(COLUMNS)
@@ -667,11 +816,20 @@ def main():
                         if (rnd + i) % 2:
                             order.reverse()
                         for target, binary in order:
-                            measure(args, os.path.abspath(binary), config, target, rnd, case, writer)
+                            if case[0] in failed:
+                                break
+                            try:
+                                measure(args, os.path.abspath(binary), config, target, rnd, case, writer)
+                            except ProbeError as e:
+                                failed[case[0]] = f"{target}: {e}"
+                                print(f"error: case {case[0]} failed ({failed[case[0]]})", file=sys.stderr, flush=True)
                             f.flush()
         finally:
             stop(backend)
     summarize(args.out)
+    if failed:
+        raise SystemExit("\n".join(["cases that failed the HTTP/2 upstream check (not measured):"]
+                                   + [f"  {name}: {reason}" for name, reason in failed.items()]))
 
 
 if __name__ == "__main__":
