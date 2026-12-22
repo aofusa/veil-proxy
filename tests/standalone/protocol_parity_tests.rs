@@ -3146,9 +3146,26 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
                         let hit = r.header("x-cache") == Some("HIT");
                         assert_eq!(hit, from_cache, "{}", ctx());
                     } else {
+                        // 溜めてから返す経路は 502。流す経路は 200 の見出しの後で、HTTP/1.1 は最後のチャンクの無いまま接続が
+                        // 終わり、HTTP/2・HTTP/3 はストリームがリセットされる（時間切れ・接続ごとの誤りは数えない）
+                        let over_tls = name.ends_with("-tls");
+                        let buffered = match proto {
+                            Proto::H1 => !over_tls,
+                            Proto::H2c | Proto::H2Tls => cached,
+                            Proto::H3 => false,
+                        };
+                        let as_expected = match &r {
+                            Ok(r) => buffered && r.status == 502,
+                            Err(_) if buffered => false,
+                            Err(e) => match proto {
+                                Proto::H1 => e == "bad chunked body",
+                                Proto::H2c | Proto::H2Tls => e.starts_with("stream error received"),
+                                Proto::H3 => e.starts_with("Remote reset"),
+                            },
+                        };
                         assert!(
-                            !matches!(&r, Ok(r) if r.status == 200),
-                            "a cut-off response looks complete: {}",
+                            as_expected,
+                            "a cut-off response did not end as one: {}",
                             ctx()
                         );
                     }

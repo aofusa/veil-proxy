@@ -80,16 +80,22 @@ pub(crate) enum UpResp {
     /// トレーラー（gRPC の grpc-status 等）。この後チャネルが閉じる。
     Trailers(Vec<(Bytes, Bytes)>),
     /// ストリームの異常終了（RST_STREAM・GOAWAY・接続断）。
-    /// `retryable` は上流が要求を処理していないことが確実な場合（REFUSED_STREAM、
-    /// GOAWAY の last_stream_id より後、応答 head より前の接続断）。
+    /// `retryable` は上流が要求を処理していないことが確実な場合（REFUSED_STREAM、GOAWAY の
+    /// last_stream_id より後）だけ。接続断は応答 head より前でも `false` で、冪等な要求を
+    /// 再送するかは受け手が決める（[`collect_response`]）。
     Reset { retryable: bool },
 }
 
 /// 応答断片の受信端。
 ///
 /// B-771: チャネルが閉じたことだけでは正常な終わりとみなさない。アクターが応答を END_STREAM まで受けて全部渡したときだけ
-/// 送信端を `finish` で閉じ、それ以外（接続の終わり・アクターの破棄）は、チャネルが満杯で `Reset` を積めなくても、
-/// 残りを読み切った後に `Reset` を返す。以前は `None`（正常な終わり）に見え、切れた応答が完了として渡っていた。
+/// 送信端を `finish` で閉じる。途中で切れた応答と、期限まで受け取られなかった応答（[`deliver_complete`]）の送信端は
+/// `finish` せずに捨てるので、チャネルが満杯で `Reset` を積めなくても、残りを読み切った後に `Reset` を返す。以前は
+/// `None`（正常な終わり）に見え、切れた応答が完了として渡っていた。
+///
+/// 送信端は接続の共有の状態（`Inner::streams`）にあり、閉じるのはアクターがストリームを外すとき（`pump_streams` と
+/// `run_actor` の終わりの処理）だけ。終わりの処理を通らずにアクターのタスクだけが消えても、チャネルは閉じない
+/// （ランタイムの停止では受け手も一緒に捨てられるので、待ち続ける受け手は残らない）。
 pub(crate) struct RespRx(Receiver<UpResp>);
 
 impl RespRx {
@@ -1906,22 +1912,32 @@ mod tests {
         (0..B771_FRAMES).flat_map(|i| [i as u8; 1000]).collect()
     }
 
-    /// 要求を 1 つ読み、長さの無い応答を [`B771_FRAMES`] 個の DATA で送る（`complete` なら最後に END_STREAM）。アクターが全部の
-    /// フレームを処理したこと（PING の返事）を見てから戻るので、続けて接続を閉じても届く順は決まっている
-    fn b771_respond<S: Read + Write>(p: &mut Peer<S>, complete: bool) {
-        let (id, _, _) = p.read_headers();
+    /// 長さの無い応答（見出しと [`B771_FRAMES`] 個の DATA。`complete` なら最後に END_STREAM）を `out` に足す
+    fn b771_response<S>(p: &mut Peer<S>, out: &mut Vec<u8>, id: u32, complete: bool) {
         let block = p.henc.encode(&[(b":status", b"200", false)]).unwrap();
-        let mut out = Vec::new();
         p.enc
-            .encode_headers_into(&mut out, id, &block, false, true, None);
+            .encode_headers_into(out, id, &block, false, true, None);
         for (i, chunk) in b771_body().chunks(1000).enumerate() {
             let last = complete && i + 1 == B771_FRAMES;
-            p.enc.encode_data_into(&mut out, id, chunk, last);
+            p.enc.encode_data_into(out, id, chunk, last);
         }
+    }
+
+    /// `out` を送り、アクターが全部のフレームを処理したこと（PING の返事）を見てから戻る（続けて接続を閉じても、届く順は
+    /// 決まっている）
+    fn b771_send<S: Read + Write>(p: &mut Peer<S>, mut out: Vec<u8>) {
         out.extend_from_slice(&p.enc.encode_ping(b"b771sync", false));
         p.s.write_all(&out).unwrap();
         p.s.flush().unwrap();
         while !matches!(p.read_frame(), Frame::Ping { ack: true, .. }) {}
+    }
+
+    /// 要求を 1 つ読み、[`b771_response`] の応答を返す
+    fn b771_respond<S: Read + Write>(p: &mut Peer<S>, complete: bool) {
+        let (id, _, _) = p.read_headers();
+        let mut out = Vec::new();
+        b771_response(p, &mut out, id, complete);
+        b771_send(p, out);
     }
 
     /// [`b771_respond`] の応答を返して `end` で接続を終える上流を起こす。戻り値は (アクターを起こす関数, 上流のスレッド)
@@ -2090,6 +2106,150 @@ mod tests {
             panic!("the actor did not end after the receiver left");
         });
         srv.join().unwrap();
+    }
+
+    /// B-771: 要求の本文を送っている最中に、応答が END_STREAM まで届いて接続が終わったら、応答の残りを渡し終える前でも、
+    /// 本文の送り手（ウィンドウとチャネルの空きを待って止まっている）を待たせ続けない。応答は全部届き、正常な終わりになる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b771_request_body_sender_is_released_when_the_connection_ends() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[]);
+            let (id, end_stream, _) = p.read_headers();
+            assert!(!end_stream);
+            // ウィンドウ（既定の 65,535）を使い切るまで受け、返さない: 送り手は本文の途中で止まる
+            let mut got = 0;
+            while got < defaults::INITIAL_WINDOW_SIZE as usize {
+                if let Frame::Data { data, .. } = p.read_frame() {
+                    got += data.len();
+                }
+            }
+            let mut out = Vec::new();
+            b771_response(&mut p, &mut out, id, true);
+            b771_send(&mut p, out);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(60));
+            let s = mux
+                .open(b"POST", b"/x", b"up", std::iter::empty(), false)
+                .unwrap();
+            // 応答は読まずに、受け付けられる限り本文を送り続ける
+            let upload = async {
+                let tx = s.req_tx.as_ref().unwrap();
+                let chunk = Bytes::from(vec![7u8; 16 * 1024]);
+                while tx.send(chunk.clone()).await.is_ok() {}
+            };
+            assert!(
+                crate::runtime::time::timeout(Duration::from_secs(5), upload)
+                    .await
+                    .is_ok(),
+                "the request body sender still waits after the connection ended"
+            );
+            assert!(mux.is_dead());
+            assert_eq!(
+                Rc::strong_count(&mux.sh),
+                2,
+                "the actor must still hold the rest of the response"
+            );
+            let r = collect_response(&s, false, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(r.body == b771_body(), "{} bytes", r.body.len());
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-771: GOAWAY の範囲外で終わったストリームの `Reset` が、満杯のチャネルに入らないまま接続が終わっても、受け手には
+    /// 再送してよい失敗（`retryable: true`）のまま届く（接続断の `false` にも、正常な終わりにもならない）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b771_queued_reset_keeps_its_retryable_flag() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[]);
+            let (id, _, _) = p.read_headers();
+            let mut out = Vec::new();
+            b771_response(&mut p, &mut out, id, false);
+            out.extend_from_slice(&p.enc.encode_goaway(0, ERR_NO_ERROR, &[]));
+            b771_send(&mut p, out);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(60));
+            let s = mux
+                .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                .unwrap();
+            wait_dead(&mux).await;
+            let mut data = 0;
+            let last = loop {
+                match s.resp_rx.recv().await {
+                    Some(UpResp::Head { .. }) => {}
+                    Some(UpResp::Data(_)) => data += 1,
+                    other => break other,
+                }
+            };
+            assert!(
+                matches!(last, Some(UpResp::Reset { retryable: true })),
+                "a stream above last_stream_id ended with {last:?}"
+            );
+            assert_eq!(data, B771_FRAMES);
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-771: 接続が終わった後、1 つのストリームの受け手が止まっていても、ほかのストリームの応答はトレーラーまで渡り切る。
+    /// 止まっていた受け手も、後から全部受け取る（どちらが止まっても同じ）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b771_stalled_receiver_does_not_hold_back_another_stream() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for stalled in [0, 1] {
+            let (client, server) = pair();
+            let srv = std::thread::spawn(move || {
+                let mut p = Peer::new(server, &[]);
+                let ids = [p.read_headers().0, p.read_headers().0];
+                let mut out = Vec::new();
+                for id in ids {
+                    b771_response(&mut p, &mut out, id, false);
+                    let block = p.henc.encode(&[(b"grpc-status", b"0", false)]).unwrap();
+                    p.enc
+                        .encode_headers_into(&mut out, id, &block, true, true, None);
+                }
+                b771_send(&mut p, out);
+            });
+            run(async move {
+                let mux = H2Mux::start(client, false, Duration::from_secs(60));
+                let open = |path: &[u8]| {
+                    mux.open(b"POST", path, b"up", std::iter::empty(), true)
+                        .unwrap()
+                };
+                let streams = [open(b"/a"), open(b"/b")];
+                wait_dead(&mux).await;
+                for i in [1 - stalled, stalled] {
+                    let r = collect_response(&streams[i], false, Duration::from_secs(5))
+                        .await
+                        .unwrap_or_else(|e| panic!("stalled {stalled}, stream {i}: {e:?}"));
+                    assert!(r.body == b771_body(), "stream {i}: {} bytes", r.body.len());
+                    assert_eq!(r.trailers.len(), 1, "stream {i}");
+                    assert_eq!(r.trailers[0].0.as_ref(), b"grpc-status", "stream {i}");
+                }
+            });
+            srv.join().unwrap();
+        }
     }
 
     /// B-771: 受け手が読みも去りもしなければ、期限で諦めて終わる。受け手には、入っていた分の後に誤りの終わりが見える
