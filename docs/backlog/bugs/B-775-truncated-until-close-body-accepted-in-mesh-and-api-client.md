@@ -44,4 +44,10 @@ close_notify 無しで切る偽の上流で、クライアントに完了（最�
   `mesh::h2::tests::b775_truncated_until_close_body_resets_the_stream`・
   `api::client::tests::b775_truncated_until_close_body_is_an_error`。close_notify の有無を選べる TLS の上流の代わり
   （`src/test_tls_upstream.rs`）で、切り詰め・close_notify の後の EOF・平文の 3 通り。
+- dev-check: `b775_` を 20 回（`full,api,mesh-istio,mesh-linkerd` と同 + `epoll`。51149172135・51149180574）、`mesh:: api::` の単体
+  370 件（51149929300）、`tests/mesh_istio_fixtures`（51150740263）、clippy（`full`・`full,epoll`・メッシュ・`full,api`・feature
+  なし・1.96.0）、doc（51151438630）が成功。
+- 変異: メッシュの判定を外す（`probe/b775-mut1`。51149293368）と HTTP/1.1・HTTP/2 の 2 件が赤、API のクライアントの判定を外す
+  （`probe/b775-mut2`。51149301795）と API の 1 件が赤。
+- 確かめていないこと: kind の E2E・BSD・性能・kTLS を有効にした場合。
 
