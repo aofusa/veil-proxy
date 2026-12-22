@@ -181,7 +181,7 @@ impl Limits {
             }
             // 起こされたのが最初とタイマーの 2 回だけで、その間ずっと書き込みを待っていた = 1 度も進んでいない（途中までクライアントを
             // 待っていたなら、書き始めたばかりかもしれない）
-            if polls.get() <= 2 && !waited.get() {
+            if polls.get() <= 2 && !client_waits() {
                 return Err(Over::Shared);
             }
         }
