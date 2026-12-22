@@ -787,7 +787,7 @@ pub(super) fn validate_route_config(
     if route
         .cache
         .as_ref()
-        .is_some_and(|c| c.cacheable_statuses.contains(&206))
+        .is_some_and(|c| c.cacheable_statuses.contains(&1206))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
