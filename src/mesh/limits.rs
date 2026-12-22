@@ -201,19 +201,21 @@ mod tests {
             has_body: true,
         };
         crate::runtime::block_on(async move {
-            let stuck = window().send(|| false, std::future::pending::<()>());
+            let l = window();
+            let stuck = l.send(|| false, std::future::pending::<()>());
             assert_eq!(stuck.await, Err(Over::Upstream));
-            let client = window().send(|| true, sleep(ms(450)));
+            let client = l.send(|| true, sleep(ms(450)));
             assert_eq!(client.await, Ok(()));
         });
         crate::test_timing::retry_on_stall(ms(40), || {
             crate::runtime::block_on(async move {
-                let moving = window().send(|| false, async {
+                let l = window();
+                let steps = async {
                     for _ in 0..30 {
                         sleep(ms(15)).await;
                     }
-                });
-                assert_eq!(moving.await, Ok(()));
+                };
+                assert_eq!(l.send(|| false, steps).await, Ok(()));
             });
         });
     }

@@ -69,6 +69,11 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     shorter than its `base_ejection_time` is rejected (NACK), and the previous configuration stays in effect. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
     to be ejected: with Istio's default of 10 %, a service with fewer than ten endpoints never ejects one. To eject in
     a small service, raise `maxEjectionPercent` in the DestinationRule (for example 50 for one of two endpoints).
+  - A route's `timeout` starts when the whole request has been sent to the upstream, so the time a client takes to upload
+    a body does not count, as with Envoy. When it expires the client gets 504 and the endpoint gets one failure for outlier
+    detection. While the body is being sent, a client that stops sending is ended by the idle limits (HTTP/1.1: 300
+    seconds; HTTP/2: `[http2] stream_idle_timeout_secs`), and an upstream that accepts no more of the body for the length
+    of `timeout` also gets 504 and one failure.
 - Security: `AuthorizationPolicy` (HTTP and TCP), `RequestAuthentication` (JWT with inline JWKS).
   - Paths are normalized once before routing, RBAC and JWT matching, and the normalized path is sent upstream
     (HCM `normalize_path`, `merge_slashes`, `path_with_escaped_slashes_action`; Istio's `BASE` normalization by
@@ -162,6 +167,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   header), `l5d-client-id` to the application, `l5d-proxy-error` on proxy-generated responses.
 - Tasks: Automatic mTLS, Restricting Access To Services, Per-Route Policy, Retries, Timeouts, Traffic Split,
   Circuit Breaking (failure accrual); certificate renewal with short-lived certificates; control plane restarts.
+  - Route timeouts: `response` starts when the whole request has been sent, `request` when the request begins, and both
+    apply when both are set. `response` answers 504 and counts as a failure of the endpoint. `request` answers 408 while the
+    client is still sending the body and 504 afterwards; it counts as a failure of the endpoint only when the request has
+    no body, because the time the client spent sending cannot be told apart from the upstream's.
   - Failure accrual works as in linkerd2-proxy: after `max-failures` consecutive failures the endpoint gets no
     requests for the penalty (`min-penalty`, doubled after each failed probe up to `max-penalty`, plus up to
     `jitter-ratio` of it; the sum never exceeds `max-penalty`). When the penalty ends, one request probes the endpoint: success readmits it (the next
@@ -210,6 +219,8 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   result decides (linkerd2-proxy waits for one response without a limit). Only a probe's response decides; linkerd2-proxy
   also accepts the response to an earlier request that arrives while it probes. The success-rate part of the `unified`
   failure accrual is not implemented; only its consecutive failures are.
+- Route timeouts (Istio and Linkerd) apply until the response headers arrive. Envoy and linkerd2-proxy also limit the time
+  the response body takes.
 - When every endpoint of a service is ejected, veil still sends requests to one of them. linkerd2-proxy, and Envoy with
   the panic threshold of 0 that Istio sets by default (`minHealthPercent`), fail them instead.
 - X.509 v1 client certificates are rejected (webpki); Envoy (BoringSSL) accepts them. Certificates issued by the

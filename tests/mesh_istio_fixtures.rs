@@ -266,7 +266,12 @@ fn istio_outbound_config_translates_without_nack() {
             "{v}: {:?}",
             r
         );
-        assert_eq!(fw.timeout, Some(std::time::Duration::from_secs(3)), "{v}");
+        let timeout = fw.timeout.expect("a route timeout");
+        assert_eq!(
+            (timeout.response, timeout.stream),
+            (Some(std::time::Duration::from_secs(3)), None),
+            "{v}"
+        );
         assert_eq!(fw.mirrors.len(), 1, "{v}: mirror");
         assert_eq!(fw.mirrors[0].1, 250_000, "{v}: mirror percentage");
         assert!(
