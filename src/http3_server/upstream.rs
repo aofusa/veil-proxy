@@ -40,7 +40,7 @@ pub(super) async fn apply_h3_wasm_response_headers<const UPSTREAM: bool, const B
 
     // ヘッダはエンジンへムーブする（エンジンは成功でも失敗でも回収して返す。F-43）
     match wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, header_store, !BODY_PHASE)
+        .on_response_headers_with_modules_async(wasm_modules, status, header_store, true)
         .await
     {
         crate::wasm::FilterResult::Continue { headers, .. } => Ok(headers),
