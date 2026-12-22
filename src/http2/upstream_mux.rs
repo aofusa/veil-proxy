@@ -963,17 +963,15 @@ fn padded_data(g: &mut Inner, stream_id: u32, end_stream: bool, mut payload: Vec
             if !st.is(ST_TRACKED) {
                 note_backlog(st, 0);
             }
-            st.recv_unacked += overhead;
             // 超えていれば返さない（下の `gated_data` が断る）
             if st.recv_unacked + data.len() as u32 <= STREAM_RECV_WINDOW {
-                st.recv_delivered += overhead;
                 if st.recv_delivered >= STREAM_RECV_WINDOW / 2 {
                     credit_stream(st, stream_id, &mut g.out, &g.fenc);
                 }
             }
         }
     }
-    g.conn_recv_delivered += overhead;
+    let _ = overhead;
     stream_data(g, stream_id, end_stream, data);
 }
 
