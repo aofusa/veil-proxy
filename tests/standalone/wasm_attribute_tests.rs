@@ -24,6 +24,11 @@
 //! - L4 のネットワークフィルタ（`w7`）も接続の両端を読む（TLS を終端する L4 のリスナーも）
 //! - B-724・B-725: プラグインのローカル応答のヘッダのうちフィールドとして書けない名前（後ろに空白のある `content-length `・
 //!   疑似ヘッダの `:status`・`x:y`）は捨て、書けるもの（`content-type`・`x-ok`）は残る。1xx のローカル応答は 500 で届く
+//! - B-736: プラグインのローカル応答の枠付けと接続のヘッダ（`content-length`・`transfer-encoding`・`keep-alive`・
+//!   `proxy-connection`・`upgrade`・`te`・`trailer`・`connection`）は届かず、長さは書き手が本文から決める。`connection` に
+//!   `close` を入れた応答は、HTTP/1.1 では `Connection: close` を 1 つ書いて veil が閉じる（ほかの token だけなら保つ）
+//! - B-737: 本文を付けた 204・304 のローカル応答は本文も `content-length` も送らない（HTTP/2・HTTP/3 も）
+//! - B-745: ローカル応答のヘッダの値の前後の SP・HTAB は除き、HTAB 以外の制御文字のある組は捨てる
 //!
 //! モジュールは値を共有データ（モジュールの名前ごと）に書き、`/<組>/dump/<キー>` で返す（`a` は `w1`、`b` は `w2`、`c` は
 //! `w3`、`d` は `w4`、`e` は `w5`、`f` は `w6`、`g` は `w7`）。値の形: 属性ごとに 4 バイトの LE の長さと値（値が無ければ長さが
@@ -41,7 +46,12 @@ use std::time::{Duration, Instant};
 /// 変える: `du`（`/<組>/dump/<キー>`）は共有データの `<キー>` を本文にして 200 を返す（記録しない）。`ld` は要求ヘッダの段で
 /// details `denied by<TAB>filter` の 403 を返す。`lh` は本文 `denied by<TAB>filter` の 403 を、512 に置いたヘッダの表
 /// （`content-length : 3`・`:status: 200`・`x:y: 1`・`content-type: application/json`・`x-ok: 1`）を付けて返す（記録しない。
-/// B-724）。`eh` は 103 のローカル応答を返す（記録しない。B-725）。それ以外は続ける
+/// B-724）。`eh` は 103 のローカル応答を返す（記録しない。B-725）。`lf` は本文 `abc` の 200 を、2048 に置いた枠付けと接続の
+/// ヘッダ（`content-length: 99`・`transfer-encoding: chunked`・`keep-alive`・`proxy-connection`・`upgrade`・`te`・`trailer`・
+/// `connection: x-foo, close`）と `x-ok: 1` を付けて返す（B-736）。`lk` は同じで `connection: keep-alive, x-foo`（2560）。
+/// `lv` は本文 `abc` の 200 を、3072 に置いた値の組（`x-pad: " \t v \t"`・`x-in: "a\tb"`・`x-ctl: "a\x01b"`・
+/// `x-del: "a\x7fb"`・`x-ok: 1`）を付けて返す（B-745）。`n4`・`n3` は本文 `abc` の 204・304 を返す（B-737）。どれも記録
+/// しない。それ以外は続ける
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -64,6 +74,10 @@ const MODULE: &str = r#"(module
   (data (i32.const 176) "denied by\09filter")
   (data (i32.const 224) "response\00code")
   (data (i32.const 240) "n")
+  (data (i32.const 2048) "\09\00\00\00\0e\00\00\00\02\00\00\00\11\00\00\00\07\00\00\00\0a\00\00\00\09\00\00\00\10\00\00\00\0a\00\00\00\07\00\00\00\03\00\00\00\02\00\00\00\08\00\00\00\07\00\00\00\03\00\00\00\0a\00\00\00\0c\00\00\00\04\00\00\00\01\00\00\00content-length\0099\00transfer-encoding\00chunked\00keep-alive\00timeout=5\00proxy-connection\00keep-alive\00upgrade\00h2c\00te\00trailers\00trailer\00x-t\00connection\00x-foo, close\00x-ok\001\00")
+  (data (i32.const 2560) "\09\00\00\00\0e\00\00\00\02\00\00\00\11\00\00\00\07\00\00\00\0a\00\00\00\09\00\00\00\10\00\00\00\0a\00\00\00\07\00\00\00\03\00\00\00\02\00\00\00\08\00\00\00\07\00\00\00\03\00\00\00\0a\00\00\00\11\00\00\00\04\00\00\00\01\00\00\00content-length\0099\00transfer-encoding\00chunked\00keep-alive\00timeout=5\00proxy-connection\00keep-alive\00upgrade\00h2c\00te\00trailers\00trailer\00x-t\00connection\00keep-alive, x-foo\00x-ok\001\00")
+  (data (i32.const 3072) "\05\00\00\00\05\00\00\00\06\00\00\00\04\00\00\00\03\00\00\00\05\00\00\00\03\00\00\00\05\00\00\00\03\00\00\00\04\00\00\00\01\00\00\00x-pad\00 \09 v \09\00x-in\00a\09b\00x-ctl\00a\01b\00x-del\00a\7fb\00x-ok\001\00")
+  (data (i32.const 3584) "abc")
   (data (i32.const 512) "\05\00\00\00\0f\00\00\00\01\00\00\00\07\00\00\00\03\00\00\00\03\00\00\00\01\00\00\00\0c\00\00\00\10\00\00\00\04\00\00\00\01\00\00\00content-length \003\00:status\00200\00x:y\001\00content-type\00application/json\00x-ok\001\00")
   (global $bump (mut i32) (i32.const 4096))
   (global $pos (mut i32) (i32.const 1024))
@@ -123,6 +137,31 @@ const MODULE: &str = r#"(module
     (if (i32.eq (local.get $t) (i32.const 0x6865))
       (then
         (drop (call $slr (i32.const 103) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+          (i32.const 0) (i32.const 0) (i32.const -1)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x666c))
+      (then
+        (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 3584) (i32.const 3)
+          (i32.const 2048) (i32.const 236) (i32.const -1)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x6b6c))
+      (then
+        (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 3584) (i32.const 3)
+          (i32.const 2560) (i32.const 241) (i32.const -1)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x766c))
+      (then
+        (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 3584) (i32.const 3)
+          (i32.const 3072) (i32.const 93) (i32.const -1)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x346e))
+      (then
+        (drop (call $slr (i32.const 204) (i32.const 0) (i32.const 0) (i32.const 3584) (i32.const 3)
+          (i32.const 0) (i32.const 0) (i32.const -1)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $t) (i32.const 0x336e))
+      (then
+        (drop (call $slr (i32.const 304) (i32.const 0) (i32.const 0) (i32.const 3584) (i32.const 3)
           (i32.const 0) (i32.const 0) (i32.const -1)))
         (return (i32.const 1))))
     (global.set $pos (i32.const 1024))
@@ -236,6 +275,9 @@ allowed_properties = {allowed}
         ));
     }
     let respond = "type = \"Respond\"\nstatus = 200\nbody = \"fixed\"";
+    // B-737: 本文を付けた 204・304 の固定応答（読み込みで本文を捨てる）
+    let respond204 = "type = \"Respond\"\nstatus = 204\nbody = \"abc\"";
+    let respond304 = "type = \"Respond\"\nstatus = 304\nbody = \"abc\"";
     let proxy = format!("type = \"Proxy\"\nurl = \"http://127.0.0.1:{upstream}\"");
     let h2c = format!("type = \"Proxy\"\nurl = \"http://127.0.0.1:{grpc}\"\nuse_h2c = true");
     for (path, modules, action) in [
@@ -250,6 +292,13 @@ allowed_properties = {allowed}
         ("/a/ld", "\"w1\", \"w2\"", respond),
         ("/a/lh", "\"w1\"", respond),
         ("/a/eh", "\"w1\"", respond),
+        ("/a/lf", "\"w1\"", respond),
+        ("/a/lk", "\"w1\"", respond),
+        ("/a/lv", "\"w1\"", respond),
+        ("/a/n4", "\"w1\"", respond),
+        ("/a/n3", "\"w1\"", respond),
+        ("/a/r4", "\"w1\"", respond204),
+        ("/a/r3", "\"w1\"", respond304),
         ("/a/gr", "\"w1\"", h2c.as_str()),
         ("/c/px", "\"w3\"", proxy.as_str()),
         ("/c/mx", "\"w3\", \"w1\"", proxy.as_str()),
@@ -1454,6 +1503,157 @@ fn run_local_reply_fields(proto: Proto) {
     );
     let r = fetch(proto, ports, "GET", "/a/eh", &[], b"");
     assert_eq!(r.status, 500, "{proto:?}: {:?}\n{}", r.headers, veil.log());
+
+    // B-736: 枠付けと接続のヘッダは届かず、長さは書き手が本文から決める（HTTP/2・HTTP/3 では接続ごとのヘッダは malformed）
+    let framing = |r: &HttpResponse, what: &str| {
+        let what = format!("{proto:?} {what}: {:?}\n{}", r.headers, veil.log());
+        assert_eq!((r.status, &r.body[..]), (200, &b"abc"[..]), "{what}");
+        let len = values(r, "content-length");
+        assert!(len.len() <= 1 && len.iter().all(|v| *v == "3"), "{what}");
+        for n in [
+            "transfer-encoding",
+            "keep-alive",
+            "proxy-connection",
+            "upgrade",
+            "te",
+            "trailer",
+        ] {
+            assert!(values(r, n).is_empty(), "{n}: {what}");
+        }
+        assert_eq!(values(r, "x-ok"), ["1"], "{what}");
+    };
+    if proto == Proto::H1 {
+        // `connection` に `close` を求めた応答は `Connection: close` を 1 つ書き、veil が閉じる（クライアントは閉じない）
+        let (rs, closed) = h1_keepalive(ports.clear, &["/a/lf"]);
+        framing(&rs[0], "close");
+        assert_eq!(values(&rs[0], "connection"), ["close"], "{}", veil.log());
+        assert!(
+            closed,
+            "veil keeps the connection after a close request\n{}",
+            veil.log()
+        );
+        // ほかの token だけ（`keep-alive, x-foo`）なら `connection` を書かずに保つ（続く要求にも答える）
+        let (rs, _) = h1_keepalive(ports.clear, &["/a/lk", "/a/lk"]);
+        for r in &rs {
+            framing(r, "keep");
+            assert!(values(r, "connection").is_empty(), "{:?}", r.headers);
+        }
+    } else {
+        for path in ["/a/lf", "/a/lk"] {
+            let r = fetch(proto, ports, "GET", path, &[], b"");
+            framing(&r, path);
+            assert!(
+                values(&r, "connection").is_empty(),
+                "{proto:?}: {:?}",
+                r.headers
+            );
+        }
+    }
+
+    // B-745: 値の前後の SP・HTAB は除き（中の HTAB は残す）、HTAB 以外の制御文字のある組は捨てる
+    let r = fetch(proto, ports, "GET", "/a/lv", &[], b"");
+    let what = format!("{proto:?}: {:?}\n{}", r.headers, veil.log());
+    assert_eq!((r.status, &r.body[..]), (200, &b"abc"[..]), "{what}");
+    assert_eq!(values(&r, "x-pad"), ["v"], "{what}");
+    assert_eq!(values(&r, "x-in"), ["a\tb"], "{what}");
+    assert!(
+        values(&r, "x-ctl").is_empty() && values(&r, "x-del").is_empty(),
+        "{what}"
+    );
+    assert_eq!(values(&r, "x-ok"), ["1"], "{what}");
+    if proto == Proto::H1 {
+        // 読み手（`parse_http1_response`）は値の前後の空白を除くので、書いたバイト列で見る
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET /a/lv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw);
+        assert!(
+            raw.contains("\r\nx-pad: v\r\n") && raw.contains("\r\nx-in: a\tb\r\n"),
+            "{raw:?}"
+        );
+    }
+
+    // B-737: 本文を付けた 204・304 のローカル応答・`Respond` の固定応答も本文と `content-length` を送らない
+    for (path, status) in [
+        ("/a/n4", 204),
+        ("/a/n3", 304),
+        ("/a/r4", 204),
+        ("/a/r3", 304),
+    ] {
+        let r = fetch(proto, ports, "GET", path, &[], b"");
+        let what = format!("{proto:?} {path}: {:?}\n{}", r.headers, veil.log());
+        assert_eq!(r.status, status, "{what}");
+        assert!(r.body.is_empty(), "{what}");
+        assert!(values(&r, "content-length").is_empty(), "{what}");
+    }
+    if proto == Proto::H1 {
+        // キープアライブの接続で続く応答がずれない（以前の `Respond` の 204・304 は `Content-Length: 3` と本文を書き、
+        // クライアントは本文を次の応答の先頭として読んだ）
+        let (rs, _) = h1_keepalive(ports.clear, &["/a/r4", "/a/r3", "/a/n4", "/a/lk"]);
+        let got: Vec<u16> = rs.iter().map(|r| r.status).collect();
+        assert_eq!(got, [204, 304, 204, 200], "{}", veil.log());
+        assert_eq!(rs[3].body, b"abc");
+    }
+}
+
+/// 応答ヘッダの名前 `name`（大文字小文字を区別しない）の値を全部
+fn values<'a>(r: &'a HttpResponse, name: &str) -> Vec<&'a str> {
+    r.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// HTTP/1.1 の接続を 1 本張って `paths` へ GET を順に送り（`Connection` を付けない。キープアライブ）、応答を 1 つずつ読む
+/// （本文は `content-length` の分。204・304 は無し）。最後の応答の後に veil が接続を閉じたか（10 秒以内に閉じれば真）も返す
+fn h1_keepalive(port: u16, paths: &[&str]) -> (Vec<HttpResponse>, bool) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    fn more(s: &mut std::net::TcpStream, buf: &mut Vec<u8>) {
+        let mut b = [0u8; 4096];
+        let n = s.read(&mut b).unwrap_or(0);
+        assert!(
+            n > 0,
+            "closed before a response: {:?}",
+            String::from_utf8_lossy(buf)
+        );
+        buf.extend_from_slice(&b[..n]);
+    }
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    for p in paths {
+        s.write_all(format!("GET {p} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            more(&mut s, &mut buf);
+        };
+        let mut r = parse_http1_response(&buf[..end]).unwrap();
+        let len = if matches!(r.status, 204 | 304) {
+            0
+        } else {
+            values(&r, "content-length")[0].parse().unwrap()
+        };
+        while buf.len() < end + len {
+            more(&mut s, &mut buf);
+        }
+        r.body = buf[end..end + len].to_vec();
+        buf.drain(..end + len);
+        out.push(r);
+    }
+    let closed = buf.is_empty()
+        && match s.read(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        };
+    (out, closed)
 }
 
 #[test]

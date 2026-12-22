@@ -97,7 +97,18 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   these replies are never sent chunked. A reply to `HEAD` carries the headers the reply to `GET` would carry, without the
   body, a 204 reply has neither `content-length` nor a body, and a 304 reply has no body. The same holds for a response
   relayed from the upstream: a response to `HEAD`, a 204 and a 304 end after their headers (a body the upstream sends
-  anyway is not passed on), and the client's own method decides it even when a filter rewrote `:method`. A reply is
+  anyway is not passed on), and the client's own method decides it even when a filter rewrote `:method`. Such a response
+  is finished as soon as its headers are written, without waiting for the rest of the upstream stream (an HTTP/2
+  upstream's stream is reset if it is still open), so an upstream that keeps streaming does not hold the client's
+  keep-alive connection. The `content-length` of a response to `HEAD` and of a 304 relayed from an HTTP/2 upstream to an
+  HTTP/1.1 client is kept only when every value reads as the same number; otherwise it is dropped. A filter's local reply
+  does not carry the framing and connection headers the filter passes (`content-length`, `transfer-encoding`,
+  `keep-alive`, `proxy-connection`, `upgrade`, `te`, `trailer`, `connection`); if the filter's `connection` value has
+  the token `close`, an HTTP/1.1 reply carries `Connection: close` and the mesh closes the connection after it (HTTP/2
+  ignores it). Spaces and tabs at either end of the filter's header values are removed, and a header whose value has a
+  control character other than a tab is dropped. For the mesh's own replies and a filter's local reply, the bytes sent
+  that the access log and the request metrics record are the body bytes written: 0 for a reply to `HEAD`, a 204, a 304
+  and a reply that could not be written. A reply is
   never a `1xx`: a filter's local reply with a status outside 200–599 is sent as 500, an xDS `direct_response` or fault
   abort with such a status is rejected (the previous route configuration stays), and a Linkerd failure injector status
   below 200 is sent as 500. A filter's local reply keeps its own

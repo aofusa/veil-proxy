@@ -180,6 +180,8 @@ async fn connect_terminate(
 /// 1xx・204 は長さも本文も、304 は本文を送らない（[`super::httpcore::local_content_length`]）
 // B-701: 以前はどの要求・ステータスにも本文を DATA で送った（204 には `content-length` と DATA が届いた。HEAD の DATA は
 // 接続の層〈`crate::proxy::h2` の送り出し。B-266〉が捨てていた）
+///
+/// 戻り値は応答を全部渡せたか（偽なら送った本文のバイト数は 0。B-701 の見直し）
 async fn local(
     tx: &Sender<H2RespMsg>,
     notify: &Notify,
@@ -187,7 +189,7 @@ async fn local(
     is_grpc: bool,
     head_req: bool,
     hcm: &super::model::HttpCm,
-) {
+) -> bool {
     #[cfg(feature = "wasm")]
     if lr.complete_headers {
         return local_complete(tx, notify, lr, is_grpc, head_req, hcm).await;
@@ -215,7 +217,7 @@ async fn local(
             headers.push((Bytes::from_static(b"grpc-message"), lr.body.clone()));
         }
         // Trailers-Only（HEADERS に END_STREAM）
-        send(
+        return send(
             tx,
             notify,
             H2RespMsg::Head {
@@ -225,7 +227,6 @@ async fn local(
             },
         )
         .await;
-        return;
     }
     let len = super::httpcore::local_content_length(lr.status, lr.body.len());
     if let Some(n) = len {
@@ -242,7 +243,7 @@ async fn local(
         ));
     }
     let send_body = super::httpcore::local_sends_body(lr.status, lr.body.len(), head_req);
-    if send(
+    send(
         tx,
         notify,
         H2RespMsg::Head {
@@ -252,10 +253,7 @@ async fn local(
         },
     )
     .await
-        && send_body
-    {
-        send(tx, notify, H2RespMsg::Body(lr.body.clone())).await;
-    }
+        && (!send_body || send(tx, notify, H2RespMsg::Body(lr.body.clone())).await)
 }
 
 /// Wasm のフィルタの応答ヘッダの段を通したローカル応答（`complete_headers`。B-646）を送る。ヘッダはフィルタが残したものを
@@ -274,7 +272,7 @@ async fn local_complete(
     is_grpc: bool,
     head_req: bool,
     hcm: &super::model::HttpCm,
-) {
+) -> bool {
     // 1 つだけ付けるヘッダ（Linkerd は `server` を置き換えない）
     let own: &[u8] = if hcm.linkerd {
         b"l5d-proxy-error"
@@ -307,7 +305,7 @@ async fn local_complete(
             ));
         }
     }
-    if send(
+    send(
         tx,
         notify,
         H2RespMsg::Head {
@@ -317,10 +315,7 @@ async fn local_complete(
         },
     )
     .await
-        && send_body
-    {
-        send(tx, notify, H2RespMsg::Body(lr.body.clone())).await;
-    }
+        && (!send_body || send(tx, notify, H2RespMsg::Body(lr.body.clone())).await)
 }
 
 /// 転送の段でメッシュが作るローカル応答。要求の段を通った Wasm のフィルタの応答ヘッダの段に通してから送り（B-646。
@@ -404,9 +399,13 @@ async fn task(
     };
     match decision {
         Decision::Local(lr) => {
-            local(tx, notify, &lr, is_grpc, head_req, &c.hcm).await;
-            // 送った本文のバイト数（HEAD・204・304 と gRPC の形は 0）
-            let sent = lr.body_sent(is_grpc, head_req);
+            let delivered = local(tx, notify, &lr, is_grpc, head_req, &c.hcm).await;
+            // 送った本文のバイト数（HEAD・204・304 と gRPC の形は 0。渡せなければ 0。B-701 の見直し）
+            let sent = if delivered {
+                lr.body_sent(is_grpc, head_req)
+            } else {
+                0
+            };
             let labels = c.labels(None, None, is_grpc);
             if c.stats {
                 super::stats::record_request(
@@ -1336,7 +1335,7 @@ async fn to_h1(
 mod tests {
     use super::*;
     use crate::mesh::model::UpstreamProto;
-    use crate::mesh::testing::{self, h2_request, h2_request_to, values, Opts};
+    use crate::mesh::testing::{self, h2_frames, h2_request, values, Opts};
     #[cfg(feature = "wasm")]
     use crate::mesh::wasm::fixture;
 
@@ -1627,10 +1626,12 @@ mod tests {
         ));
         crate::runtime::block_on(async move {
             for (name, m) in &cases {
-                let r = h2_request(&m.ctx, b"GET", false).await;
+                // フレームの単位で見る（END_STREAM は HEADERS に付き、空の DATA も来ない。R8-3）
+                let r = h2_frames(&m.ctx, b"GET", b"/").await;
                 assert_eq!(r.status, 204, "{name}");
                 assert!(values(&r.headers, "content-length").is_empty(), "{name}");
-                assert_eq!((r.data, r.body.len()), (0, 0), "{name}: no DATA");
+                assert!(r.end_on_headers, "{name}: END_STREAM on HEADERS");
+                assert_eq!((r.data_frames, r.body.len()), (0, 0), "{name}: no DATA");
                 #[cfg(feature = "wasm")]
                 if *name == "filter" {
                     assert_eq!(values(&r.headers, "x-seen-cl"), [b"-none-"]);
@@ -1730,7 +1731,9 @@ mod tests {
 
     /// B-722・B-723: HTTP/2 の上流から中継する本文を持たない応答（204・304）は HEADERS で終わり、上流が付けた DATA は
     /// 中継しない（以前は 204・304 に付いた DATA をそのまま送り、`content-length` の無い 204 に DATA の付いた応答になった）。
-    /// HEAD への応答も DATA を持たない（接続の層も捨てる。B-266）
+    /// HEAD への応答も DATA を持たない（接続の層も捨てる。B-266）。本文を持たない応答の後に上流が送るトレーラ（`/trailers`）・
+    /// RST_STREAM（`/reset`）も中継しない。クライアントはフレームの単位で見る（END_STREAM は HEADERS に付き、空の DATA も
+    /// 来ない。R8-3: 多重化の層を通す読み手は空の DATA を渡さないので、以前の試験は END_STREAM の場所を見ていなかった）
     #[test]
     fn no_body_responses_from_an_h2_upstream_carry_no_data() {
         #[cfg(veil_rt_uring)]
@@ -1743,19 +1746,27 @@ mod tests {
             ..Opts::default()
         });
         crate::runtime::block_on(async move {
-            let cases: [(&'static [u8], &'static [u8], u16, Option<&[u8]>); 6] = [
+            let cases: [(&'static [u8], &'static [u8], u16, Option<&[u8]>); 12] = [
                 (b"GET", b"/204", 204, None),
                 (b"GET", b"/304", 304, Some(b"5")),
                 (b"HEAD", b"/", 200, Some(b"5")),
                 (b"GET", b"/rude/204", 204, None),
                 (b"GET", b"/rude/304", 304, Some(b"5")),
                 (b"HEAD", b"/rude", 200, Some(b"5")),
+                (b"GET", b"/trailers/204", 204, None),
+                (b"GET", b"/trailers/304", 304, Some(b"5")),
+                (b"HEAD", b"/trailers", 200, Some(b"5")),
+                (b"GET", b"/reset/204", 204, None),
+                (b"GET", b"/reset/304", 304, Some(b"5")),
+                (b"HEAD", b"/reset", 200, Some(b"5")),
             ];
             for (method, path, status, len) in cases {
                 let name = String::from_utf8_lossy(path).into_owned();
-                let r = h2_request_to(&m.ctx, method, path, &[]).await;
+                let r = h2_frames(&m.ctx, method, path).await;
                 assert_eq!(r.status, status, "{name}");
-                assert_eq!(r.data, 0, "{name}: no DATA");
+                assert!(r.end_on_headers, "{name}: END_STREAM on HEADERS");
+                assert_eq!(r.data_frames, 0, "{name}: no DATA");
+                assert!(!r.trailers && !r.reset, "{name}: {r:?}");
                 assert_eq!(
                     values(&r.headers, "content-length"),
                     len.into_iter().collect::<Vec<_>>(),
@@ -1796,11 +1807,27 @@ mod tests {
         }
         crate::runtime::block_on(async move {
             for (proto, to_get, to_head) in &cases {
-                let r = h2_request_to(&to_get.ctx, b"HEAD", b"/", &[]).await;
-                assert_eq!((r.status, r.data), (200, 0), "{proto:?}: HEAD to GET");
+                let r = h2_frames(&to_get.ctx, b"HEAD", b"/").await;
+                assert_eq!(
+                    (r.status, r.data_frames),
+                    (200, 0),
+                    "{proto:?}: HEAD to GET"
+                );
+                assert!(r.end_on_headers, "{proto:?}: HEAD to GET ends on HEADERS");
                 assert_eq!(values(&r.headers, "content-length"), [b"5"], "{proto:?}");
-                let r = h2_request(&to_head.ctx, b"GET", false).await;
-                assert_eq!((r.status, r.data), (200, 0), "{proto:?}: GET to HEAD");
+                // R8-1: 流し続ける上流（ストリームを終えない）でも HEADERS で終える
+                if *proto == UpstreamProto::Http2 {
+                    let r = h2_frames(&to_get.ctx, b"HEAD", b"/stream").await;
+                    assert_eq!((r.status, r.data_frames), (200, 0), "streaming upstream");
+                    assert!(r.end_on_headers, "streaming upstream: ends on HEADERS");
+                }
+                let r = h2_frames(&to_head.ctx, b"GET", b"/").await;
+                assert_eq!(
+                    (r.status, r.data_frames),
+                    (200, 0),
+                    "{proto:?}: GET to HEAD"
+                );
+                assert!(r.end_on_headers, "{proto:?}: GET to HEAD ends on HEADERS");
                 assert!(
                     values(&r.headers, "content-length").is_empty(),
                     "{proto:?}: GET to HEAD drops the upstream length"
@@ -1859,5 +1886,95 @@ mod tests {
             }
             m
         });
+    }
+
+    /// B-736・B-745: プラグインのローカル応答の枠付けと接続のヘッダは HEADERS に載らず（HTTP/2 では malformed）、
+    /// `content-length` は送る DATA の大きさ 1 つ。`connection: close` の求めは HTTP/2 では見ない。値の前後の空白は除き
+    /// （前後に空白のある値は HTTP/2 では malformed）、制御文字のある組は捨てる
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn plugin_reply_framing_and_connection_fields() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let ms = [
+            fixture::mesh_with(
+                &[(fixture::FRAMING_CLOSE_REPLY, fixture::PASS)],
+                Opts::default(),
+            ),
+            fixture::mesh_with(
+                &[(fixture::FRAMING_KEEP_REPLY, fixture::PASS)],
+                Opts::default(),
+            ),
+        ];
+        crate::runtime::block_on(async move {
+            let len = fixture::PLUGIN_BODY.len().to_string();
+            for m in &ms {
+                let r = h2_frames(&m.ctx, b"GET", b"/").await;
+                assert_eq!((r.status, &r.body[..]), (200, fixture::PLUGIN_BODY));
+                assert_eq!(values(&r.headers, "content-length"), [len.as_bytes()]);
+                for n in [
+                    "connection",
+                    "transfer-encoding",
+                    "keep-alive",
+                    "proxy-connection",
+                    "upgrade",
+                    "te",
+                    "trailer",
+                    "x-ctl",
+                ] {
+                    assert!(values(&r.headers, n).is_empty(), "{n}: {:?}", r.headers);
+                }
+                assert_eq!(values(&r.headers, "x-ok"), [b"1"]);
+                assert_eq!(values(&r.headers, "x-pad"), [b"v"]);
+                assert!(!r.reset);
+            }
+            ms
+        });
+    }
+
+    /// B-701 の見直し（R8-7）: アクセスログの送った本文のバイト数は書き手が実際に送ったもの: HEAD への応答・本文を付けた
+    /// 204 の直接の応答は 0、GET は本文の大きさ
+    #[test]
+    // 理由付き allow: 試験のアクセスログのファイルを消す（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn access_log_records_the_body_bytes_sent() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let logs = [
+            testing::access_log_path("h2-200"),
+            testing::access_log_path("h2-204"),
+        ];
+        let direct = |status: u16, log: &std::path::Path| {
+            testing::mesh(Opts {
+                direct: Some((status, DIRECT_BODY)),
+                access_log: Some(log.to_path_buf()),
+                ..Opts::default()
+            })
+        };
+        let ms = [direct(200, &logs[0]), direct(204, &logs[1])];
+        let ms = crate::runtime::block_on(async move {
+            for (m, status) in ms.iter().zip([200, 204]) {
+                let methods: [&'static [u8]; 2] = [b"GET", b"HEAD"];
+                for method in methods {
+                    let r = h2_request(&m.ctx, method, false).await;
+                    assert_eq!(r.status, status);
+                }
+            }
+            ms
+        });
+        let lines: Vec<Vec<String>> = logs
+            .iter()
+            .map(|l| testing::access_log_lines(l, 2))
+            .collect();
+        for l in &logs {
+            let _ = std::fs::remove_file(l);
+        }
+        drop(ms);
+        assert_eq!(lines[0], ["200 11", "200 0"]);
+        assert_eq!(lines[1], ["204 0", "204 0"]);
     }
 }

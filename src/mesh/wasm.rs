@@ -374,6 +374,8 @@ async fn response_phase(
 /// 〈`Ran` が空〉ときもここで整える）。プラグインの応答は gRPC の形にしない（`grpc_status` を持たない）ので `is_grpc` は偽
 fn local_reply(resp: crate::wasm::LocalResponse) -> LocalReply {
     let mut lr = LocalReply::new(resp.status_code, ResponseFlag::None);
+    // 閉じる求め（B-736。HTTP/1.1 の書き手が応答の後に閉じる）
+    lr.close = resp.close;
     lr.body = Bytes::from(resp.body);
     lr.headers = resp
         .headers
@@ -739,6 +741,43 @@ pub(crate) mod fixture {
                      (i32.const 0) (i32.const 0) (i32.const -1)))
     (i32.const 1)";
 
+    /// 要求ヘッダの段で、本文 [`PLUGIN_BODY`] の 200 のローカル応答を、枠付けと接続のヘッダ（`content-length: 99`・
+    /// `transfer-encoding: chunked`・`keep-alive`・`proxy-connection`・`upgrade`・`te`・`trailer`）・`connection: x-foo, close`・
+    /// `x-ok: 1`・前後に空白のある `x-pad: " \t v \t"`・制御文字のある `x-ctl: "a\x01b"` を付けて返す（B-736・B-745。ヘッダの
+    /// 表は [`module`] が 3072 に置く。大きさは [`FRAMING_HEADERS_LEN`]）
+    pub(crate) const FRAMING_CLOSE_REPLY: &str = "
+    (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 256) (i32.const 18)
+                     (i32.const 3072) (i32.const 275) (i32.const -1)))
+    (i32.const 1)";
+
+    /// [`FRAMING_CLOSE_REPLY`] と同じだが、`connection` は `keep-alive, x-foo`（閉じる求めでない。ヘッダの表は 3584。大きさは
+    /// [`FRAMING_KEEP_HEADERS_LEN`]）
+    pub(crate) const FRAMING_KEEP_REPLY: &str = "
+    (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 256) (i32.const 18)
+                     (i32.const 3584) (i32.const 280) (i32.const -1)))
+    (i32.const 1)";
+
+    /// [`FRAMING_CLOSE_REPLY`]・[`FRAMING_KEEP_REPLY`] のヘッダの表の大きさ
+    const FRAMING_HEADERS_LEN: usize = 275;
+    const FRAMING_KEEP_HEADERS_LEN: usize = 280;
+
+    /// [`FRAMING_CLOSE_REPLY`] のヘッダ（`connection` は `connection` の値）
+    fn framing_headers(connection: &[u8]) -> Vec<u8> {
+        crate::wasm::host::abi::serialize_headers(&[
+            (b"content-length".to_vec(), b"99".to_vec()),
+            (b"transfer-encoding".to_vec(), b"chunked".to_vec()),
+            (b"keep-alive".to_vec(), b"timeout=5".to_vec()),
+            (b"proxy-connection".to_vec(), b"keep-alive".to_vec()),
+            (b"upgrade".to_vec(), b"h2c".to_vec()),
+            (b"te".to_vec(), b"trailers".to_vec()),
+            (b"trailer".to_vec(), b"x-t".to_vec()),
+            (b"connection".to_vec(), connection.to_vec()),
+            (b"x-ok".to_vec(), b"1".to_vec()),
+            (b"x-pad".to_vec(), b" \t v \t".to_vec()),
+            (b"x-ctl".to_vec(), b"a\x01b".to_vec()),
+        ])
+    }
+
     /// [`SEE_AND_SET`] が置く `date` の値
     pub(crate) const FILTER_DATE: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
 
@@ -765,7 +804,12 @@ pub(crate) mod fixture {
             (b"content-type".to_vec(), b"application/json".to_vec()),
         ]);
         assert_eq!(bad.len(), BAD_HEADERS_LEN);
+        let close = framing_headers(b"x-foo, close");
+        assert_eq!(close.len(), FRAMING_HEADERS_LEN);
+        let keep = framing_headers(b"keep-alive, x-foo");
+        assert_eq!(keep.len(), FRAMING_KEEP_HEADERS_LEN);
         let (map, bad, body) = (wat_bytes(&map), wat_bytes(&bad), wat_bytes(PLUGIN_BODY));
+        let (close, keep) = (wat_bytes(&close), wat_bytes(&keep));
         format!(
             r#"(module
   (import "env" "proxy_get_header_map_value"
@@ -801,6 +845,8 @@ pub(crate) mod fixture {
   (data (i32.const 320) "HEAD")
   (data (i32.const 2048) "{map}")
   (data (i32.const 2560) "{bad}")
+  (data (i32.const 3072) "{close}")
+  (data (i32.const 3584) "{keep}")
   (global $bump (mut i32) (i32.const 4096))
   (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
     (local $p i32)

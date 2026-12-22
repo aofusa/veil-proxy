@@ -302,6 +302,7 @@ mod context_tests {
             status_code: 403,
             headers: vec![],
             body: b"Forbidden".to_vec(),
+            close: false,
         });
 
         assert!(ctx.should_send_local_response());
@@ -902,6 +903,7 @@ mod host_function_tests {
             status_code: 403,
             headers: vec![(b"x-blocked".to_vec(), b"true".to_vec())],
             body: b"Forbidden".to_vec(),
+            close: false,
         });
 
         assert!(ctx.should_send_local_response());
@@ -3034,6 +3036,7 @@ mod f318_recycle_tests {
             status_code: 403,
             headers: vec![],
             body: b"no".to_vec(),
+            close: false,
         });
         ctx.downstream_data = crate::wasm::context::BodyBuffer::Owned(b"d".to_vec());
         ctx.downstream_data_modified = true;
@@ -3177,6 +3180,7 @@ mod f318_recycle_tests {
             status_code: 403,
             headers: vec![],
             body: b"no".to_vec(),
+            close: false,
         });
         ctx.custom_properties.insert("k".into(), b"v".to_vec());
         ctx.next_metric_id = 9;

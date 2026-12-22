@@ -41,9 +41,21 @@ HTTP/1.1 の接続を使い回すクライアント・前段（ゲートウェ�
 ## 修正
 
 - `forward_to_h2` は、クライアントの要求が `HEAD`（`H2Again::head_req`。Wasm のフィルタが `:method` を書き換える前の値）か、
-  ステータスが 204・304 なら、応答をヘッダで終える: `transfer-encoding` も終端も書かない。`content-length` は `HEAD` と 304 は
-  上流の値をそのまま渡し、204 は書かない。上流がそれでも送る DATA とトレーラはクライアントへ書かず、送ったバイトにも数えない
-  （ストリームの終わりまで読んで捨てる）。本文のある応答は今までどおり chunked。
+  ステータスが 204・304 なら、応答をヘッダで終える: `transfer-encoding` も終端も書かない。`content-length` は、`HEAD` と 304 は
+  上流の値を、どのフィールドも数として読め（`http_utils::parse_content_length_field`。`5, 5` の並びも）全部が同じときだけ 1 つ
+  書き、読めない・食い違う値なら書かない。204 は書かない（第 8 段の R8-2。以前は上流の行をそのまま渡し、`abc` や `5` と `6` の
+  2 行も届いた）。本文のある応答は今までどおり chunked で、上流の `content-length` は捨てる。
+- 第 8 段の R8-1: ヘッダを書いたら上流のストリームはもう読まない（`picked.end(..)` で結果を数え、`out.keep_alive` を決めて
+  `Done` で返す。以前はストリームの終わりまで DATA・トレーラを読んで捨てたので、`HEAD` を `GET` に替えるフィルタの前の流し
+  続ける上流〈SSE 等〉では、クライアントのキープアライブの接続の次の要求に答えなかった）。ストリームの応答のハンドルを捨てると、
+  上流の多重化（`src/http2/upstream_mux.rs`）は次の通りにする（2026-12-21 に読んで確かめた）:
+  - まだ開いているストリームだけ RST_STREAM(CANCEL) を送る（925〜928 行目: `st.reset` でも両側が閉じてもいなければ）。上流が
+    END_STREAM を送り終えていれば何も送らない。
+  - 受けていて渡していない DATA（`resp_queue`）の分の接続のウィンドウを返し（929〜934 行目）、ストリームを表から外す。チャネル
+    へ渡した DATA の分は渡したときに返している（956 行目）。
+  - 外した後に来る DATA は、知らないストリーム宛てとして接続のウィンドウだけをすぐ返す（762〜766 行目）。HEADERS（トレーラ）は
+    HPACK の状態のために復号して捨て、RST_STREAM は無視する。
+  - なので接続のウィンドウは減ったままにならず、同じ上流の接続の別のストリームは止まらない。
 - HTTP/2 のクライアントの経路（`src/mesh/h2.rs` の `forward`）も、204・304 は HEADERS に END_STREAM を付けて上流の DATA を中継
   しない（以前は 204・304 に付いた DATA をそのまま送った。`HEAD` の DATA は HTTP/2 の接続の層が捨てる〈B-266〉。B-722 で
   `HEAD` も HEADERS で終える）。
@@ -57,6 +69,19 @@ HTTP/1.1 の接続を使い回すクライアント・前段（ゲートウェ�
   （`mesh::testing::h1_exchange`。応答の前・最後の応答の後に余分なバイトがあれば落ちる）。DATA を付ける上流でも 3 つとも。
 - `mesh::h2::tests::no_body_responses_from_an_h2_upstream_carry_no_data`: HTTP/2 のクライアントで、204・304・`HEAD` の応答に
   DATA が届かない（上流が付けても）。
+- 第 8 段（R8-3）で足した:
+  - HTTP/2 のクライアントの試験はフレームの単位で読む（`mesh::testing::h2_frames`。生の HTTP/2 のクライアントで、END_STREAM が
+    HEADERS に付いたか・DATA のフレームの数・トレーラ・RST_STREAM を記録する）。以前の読み手（多重化の層を通す）は空の DATA を
+    渡さないので、END_STREAM が空の DATA に付いても見分けられなかった。`HEAD`・204・304 で END_STREAM が HEADERS に付き、DATA の
+    フレームが 0 であることを見る（`no_body_responses_from_an_h2_upstream_carry_no_data`・`relay_body_follows_the_method_the_client_sent`・
+    `local_reply_204_has_no_length_and_no_data`）。
+  - 本文を持たない応答の後に、上流がトレーラを送る（`/trailers`）・RST_STREAM を送る（`/reset`）経路を、HTTP/1.1 と HTTP/2 の
+    クライアントの両方で。
+  - フィルタが `HEAD` を `GET` に替え、上流がストリームを終えずに本文を流し続ける（`/stream`）: HTTP/1.1 はキープアライブの
+    接続の次の要求に答え（`mesh::http1::tests::a_no_body_response_does_not_wait_for_a_streaming_upstream`）、HTTP/2 は HEADERS で
+    終わる（`relay_body_follows_the_method_the_client_sent`）。
+  - R8-2: 上流の `content-length` が同じ 2 行（`/cl/agree`）・並び（`/cl/list` の `5, 5`）なら 1 つの `5`、食い違う 2 行
+    （`/cl/differ`）・数でない値（`/cl/bad`）なら書かない（`HEAD` と 304 で）。
 
 ## 確かめ
 
@@ -129,6 +154,9 @@ aofish（WSL2・glibc）で 2026-12-21 に回した。B-722〜B-725 と送った
 - [B-722](B-722-mesh-relay-body-decided-by-rewritten-method.md)（フィルタがメソッドを書き換えた要求の中継）
 - [B-266](B-266-head-local-responses-send-body.md)（HTTP/2 の接続の層が HEAD への応答の本文を捨てる）
 - [B-727](B-727-mesh-chunked-responses-to-http10-clients.md)（同じ経路が HTTP/1.0 のクライアントにも chunked で返す。未着手）
-- B-729（スレッドの終わりの破棄の中で、スレッドローカルを `with` で触る Drop。この件の HTTP/2 の試験が表に出した。別の担当が
-  main で直している。この木には票が無いのでリンクしない）
+- [B-729](B-729-drop-at-thread-exit-touches-destroyed-thread-locals.md)（スレッドの終わりの破棄の中で、スレッドローカルを `with` で
+  触る Drop。この件の HTTP/2 の試験が表に出した。別の担当が直した）
+- [B-736](B-736-wasm-local-reply-framing-headers.md)・[B-737](B-737-h2-h3-local-reply-204-304-body.md)・
+  [B-738](B-738-config-local-status-1xx.md)・[B-745](B-745-wasm-local-reply-header-values.md)・
+  [B-746](B-746-wasm-forwarded-header-map-framing.md)（第 8 段で足した・見つけた件）
 - [F-339](../features/F-339-v0120-user-docs-review.md) のリリースノートへ渡す表（セキュリティの修正）

@@ -498,10 +498,21 @@
   HEAD に替えれば上流は本文を返さず、クライアントへは長さ 0 の本文で返す）。メッシュのローカル応答の書き手（B-701）と中継の 4 経路
   （HTTP/1.1 の `forward`・`forward_to_h2`、HTTP/2 の `forward`・`to_h1`）がこの規則で、経路を足すときは HEAD・204・304・
   メソッドの書き換えを、キープアライブの接続で応答を厳密に区切る読み手（`mesh::testing::h1_exchange`）で試す（B-722・B-723）。
+  本文を持たない応答はヘッダを書いたら終え、上流のストリームの残り（DATA・トレーラ・RST_STREAM）を待たない（流し続ける上流で
+  クライアントの接続が止まる。B-723 の R8-1）。HTTP/2 のクライアントの試験はフレームの単位で読む（`mesh::testing::h2_frames`。
+  多重化の層を通す読み手は空の DATA を渡さず、END_STREAM の場所を見分けられない）。
+- 204・304 の本文はどのプロトコルでも送らない（HTTP/2・HTTP/3 も END_STREAM のヘッダで終える）。固定応答（`Respond`・フォルトの
+  中断）は読み込みで本文を捨てる（B-737）。
 - 最後の応答として送るローカル応答のステータスは 200〜599（1xx は中間の応答の経路だけ）。Proxy-Wasm の `send_local_response` は
   範囲の外を 500 にし、xDS の `direct_response`・フォルトの注入の abort は拒否し、Linkerd の FailureInjector は 200 未満を 500 に
-  する（B-725）。プラグインのローカル応答のヘッダは、ヘッダの表に書くときと同じ検査（名前が token・値に CR・LF・NUL が無い・
-  疑似ヘッダは許さない）を通ったものだけを書く（B-724）。
+  する（B-725）。設定の `Respond` の `status`・`abort_status` も 200〜599 の外を読み込みで拒否する（B-738）。ステータスの生産者を
+  足すときは B-738 の表に足し、範囲を決める（ハンドラだけは未検査）。プラグインのローカル応答のヘッダは、ヘッダの表に書くときと
+  同じ検査（名前が token・値に CR・LF・NUL が無い・疑似ヘッダは許さない）を通ったものだけを書く（B-724）。値は前後の SP・HTAB を
+  除き、HTAB 以外の制御文字のある組は捨てる（B-745）。
+- ローカル応答の枠付けは書き手が送る本文から決める。ホスト（`local_response_headers`）が `content-length`・`transfer-encoding`・
+  `keep-alive`・`proxy-connection`・`upgrade`・`te`・`trailer`・`connection` を 1 か所で捨て、`connection` の token `close` だけを
+  `LocalResponse::close`（閉じる求め）として残す。HTTP/1.1 の書き手は `Connection: close` を書いて応答の後に閉じ、HTTP/2・HTTP/3
+  は見ない。書き手でモジュールの値を探さない（B-736）。転送する要求・応答のヘッダの表の操作には、まだこの規則が無い（B-746）。
 
 ## プロトコル準拠・vendoring の差分
 

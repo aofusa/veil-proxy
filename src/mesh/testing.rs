@@ -1,7 +1,7 @@
-//! メッシュの HTTP/1.1・HTTP/2 の下流の単体試験の前提（`super::http1`・`super::h2` の試験。B-646・B-701・B-722・B-723）。
-//! 1 つのクラスタへ転送するメッシュ（ルートの直接の応答・フォルトの注入も選べる）、上流の代わり（ソケット・HTTP/1.1・HTTP/2）、
-//! HTTP/1.1 の接続で要求を順に送って応答を厳密に区切る読み手、HTTP/2 の要求。Wasm の無いビルドでも使う（Wasm のフィルタは
-//! `super::wasm::fixture`）
+//! メッシュの HTTP/1.1・HTTP/2 の下流の単体試験の前提（`super::http1`・`super::h2` の試験。B-646・B-701・B-722・B-723・
+//! B-736）。1 つのクラスタへ転送するメッシュ（ルートの直接の応答・フォルトの注入・アクセスログも選べる）、上流の代わり
+//! （ソケット・HTTP/1.1・HTTP/2）、HTTP/1.1 の接続で要求を順に送って応答を厳密に区切る読み手、HTTP/2 の要求（多重化の層を
+//! 通すものと、フレームの単位で見るもの）。Wasm の無いビルドでも使う（Wasm のフィルタは `super::wasm::fixture`）
 
 use super::l7::ConnCtx;
 use super::model::*;
@@ -55,6 +55,8 @@ pub(crate) struct Opts {
     pub(crate) abort: Option<u16>,
     /// ルートの動作を直接の応答（ステータスと本文）にする
     pub(crate) direct: Option<(u16, &'static [u8])>,
+    /// アクセスログ（`%RESPONSE_CODE% %BYTES_SENT%` の行）を書くファイル（B-701 の見直し）
+    pub(crate) access_log: Option<std::path::PathBuf>,
 }
 
 impl Default for Opts {
@@ -67,6 +69,7 @@ impl Default for Opts {
             consecutive_gateway: 0,
             abort: None,
             direct: None,
+            access_log: None,
         }
     }
 }
@@ -187,7 +190,18 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
         direction: Direction::Inbound,
         stream_idle_timeout: None,
         trace_sampling: 0,
-        access_logs: Vec::new(),
+        access_logs: o
+            .access_log
+            .iter()
+            .map(|p| {
+                Arc::new(super::accesslog::AccessLogCfg {
+                    path: p.to_string_lossy().into_owned(),
+                    format: super::accesslog::Format::Text(super::accesslog::parse_format(
+                        "%RESPONSE_CODE% %BYTES_SENT%\n",
+                    )),
+                })
+            })
+            .collect(),
         tracer: None,
         linkerd: false,
     });
@@ -275,6 +289,11 @@ pub(crate) fn h1_upstream(n: usize) -> SocketAddr {
 /// - パスが `/204` で終わる: 204（長さも本文も無い）。`/304` で終わる: 304（`content-length: 5`。表現の大きさ）
 /// - ほか: 200（`content-length: 5`・`content-type: text/plain`）。HEAD には HEADERS だけ、ほかには本文 `hello` の DATA
 /// - パスが `/rude` で始まる: HEAD・204・304 にも本文 `hello` の DATA を付ける（本文を持たない応答に DATA を送る上流）
+/// - パスが `/trailers` で始まる: 応答の後にトレーラ（`x-trailer: 1`）の HEADERS で終える（本文を持たない応答にも）
+/// - パスが `/reset` で始まる: 応答の後に RST_STREAM(INTERNAL_ERROR) で終える（本文を持たない応答にも）
+/// - パスが `/stream` で始まる: 長さの無い 200 に本文 `hello` の DATA を送り、ストリームを終えない（流し続ける上流）
+/// - パスが `/cl/` で始まる: `content-length` を `/cl/agree`（`5` を 2 つ）・`/cl/list`（`5, 5`）・`/cl/differ`（`5` と `6`）・
+///   `/cl/bad`（`abc`）にする（R8-2）
 pub(crate) fn h2_upstream(n: usize) -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -337,30 +356,55 @@ fn serve_h2_upstream(mut s: std::net::TcpStream) {
                         .unwrap_or_default()
                 };
                 let (method, path) = (field(b":method"), field(b":path"));
-                let five: &[u8] = b"5";
-                let (status, len): (&[u8], Option<&[u8]>) = if path.ends_with(b"/204") {
-                    (&b"204"[..], None)
+                let has = |p: &[u8]| path.starts_with(p);
+                let status: &[u8] = if path.ends_with(b"/204") {
+                    b"204"
                 } else if path.ends_with(b"/304") {
-                    (&b"304"[..], Some(five))
+                    b"304"
                 } else {
-                    (&b"200"[..], Some(five))
+                    b"200"
                 };
-                let data = (status == &b"200"[..] && method.as_slice() != &b"HEAD"[..])
-                    || path.starts_with(b"/rude");
-                let mut resp: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(3);
+                let stream = has(b"/stream");
+                let lens: &[&[u8]] = if status == b"204" || stream {
+                    &[]
+                } else if has(b"/cl/agree") {
+                    &[b"5", b"5"]
+                } else if has(b"/cl/list") {
+                    &[b"5, 5"]
+                } else if has(b"/cl/differ") {
+                    &[b"5", b"6"]
+                } else if has(b"/cl/bad") {
+                    &[b"abc"]
+                } else {
+                    &[b"5"]
+                };
+                let (trailers, reset) = (has(b"/trailers"), has(b"/reset"));
+                let data = (status == b"200" && method.as_slice() != b"HEAD") || has(b"/rude");
+                let mut resp: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(4);
                 resp.push((&b":status"[..], status, false));
-                if let Some(l) = len {
-                    resp.push((&b"content-length"[..], l, false));
+                for l in lens {
+                    resp.push((&b"content-length"[..], *l, false));
                 }
-                if status == &b"200"[..] {
+                if status == b"200" {
                     resp.push((&b"content-type"[..], &b"text/plain"[..], false));
                 }
                 let Ok(block) = henc.encode(&resp) else {
                     return;
                 };
-                enc.encode_headers_into(&mut out, stream_id, &block, !data, true, None);
-                if data {
-                    enc.encode_data_into(&mut out, stream_id, b"hello", true);
+                let more = data || stream || trailers || reset;
+                enc.encode_headers_into(&mut out, stream_id, &block, !more, true, None);
+                if data || stream {
+                    let end = !(stream || trailers || reset);
+                    enc.encode_data_into(&mut out, stream_id, b"hello", end);
+                }
+                if trailers {
+                    let Ok(t) = henc.encode(&[(&b"x-trailer"[..], &b"1"[..], false)]) else {
+                        return;
+                    };
+                    enc.encode_headers_into(&mut out, stream_id, &t, true, true, None);
+                }
+                if reset {
+                    out.extend_from_slice(&enc.encode_rst_stream(stream_id, 0x2));
                 }
             }
             Frame::GoAway { .. } => return,
@@ -416,7 +460,10 @@ pub(crate) struct H1Resp {
 /// 受けたバイト列の先頭から応答を 1 つ取り出す（RFC 9112 §6.3 の区切り方。`head_req` は要求が HEAD か、`eof` は相手が閉じたか）。
 /// 足りなければ `None`。応答の前に応答でないバイト（前の応答の本文の残り）があれば、`content-length` が 1 つでなければ落ちる
 fn take_response(buf: &mut Vec<u8>, head_req: bool, eof: bool) -> Option<H1Resp> {
-    if buf.len() >= 7 && !buf.starts_with(b"HTTP/1.") {
+    // 7 バイトに満たない先頭も比べる（以前は 7 バイト以上だけを見て、残った 5 バイトの chunked の終端だけが届くとステータスの
+    // 切り出しの添字の範囲外で落ち、何が残ったかが分からなかった）
+    let n = buf.len().min(7);
+    if buf[..n] != b"HTTP/1."[..n] {
         panic!(
             "stray bytes before a response: {:?}",
             String::from_utf8_lossy(buf)
@@ -523,6 +570,16 @@ fn take_response(buf: &mut Vec<u8>, head_req: bool, eof: bool) -> Option<H1Resp>
 /// 落ちる（B-701: 前の応答の本文の残りが次の応答の前に来ないこと）。最後の応答を読んだら書く側を閉じ、メッシュが閉じるまで
 /// 読んで、接続のタスクが終わるのを待つ
 pub(crate) async fn h1_exchange(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> Vec<H1Resp> {
+    exchange(ctx, reqs, true).await
+}
+
+/// [`h1_exchange`] と同じだが、最後の応答の後にクライアントは閉じず、メッシュが閉じるのを待つ（10 秒閉じなければ落ちる。
+/// 応答の後に閉じる接続の試験。B-736）
+pub(crate) async fn h1_exchange_closed(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> Vec<H1Resp> {
+    exchange(ctx, reqs, false).await
+}
+
+async fn exchange(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]], client_closes: bool) -> Vec<H1Resp> {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, _) = l.accept().unwrap();
@@ -548,7 +605,9 @@ pub(crate) async fn h1_exchange(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> V
             eof = read_more(&mut c, &mut buf).await;
         }
     }
-    let _ = closer.shutdown(std::net::Shutdown::Write);
+    if client_closes {
+        let _ = closer.shutdown(std::net::Shutdown::Write);
+    }
     while !eof {
         eof = read_more(&mut c, &mut buf).await;
     }
@@ -561,6 +620,53 @@ pub(crate) async fn h1_exchange(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> V
     drop(closer);
     wait_done(&done).await;
     out
+}
+
+/// HTTP/1.1 の接続でメッシュへ `req` を送り、応答を読まずに（届いたものを残したまま）閉じる（残したまま閉じるので RST に
+/// なる）。応答の本文が受け手と送り手のバッファより大きければ、メッシュの書き込みは失敗する。メッシュの接続のタスクが終わるのを
+/// 待つ（B-701 の見直し: 書けなかった応答の送ったバイト数）
+pub(crate) async fn h1_abandon(ctx: &Arc<ConnCtx>, req: &'static [u8]) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (d, ctx) = (done.clone(), ctx.clone());
+    crate::runtime::spawn(async move {
+        super::http1::serve(rt(s), Vec::new(), ctx).await;
+        d.set(true);
+    });
+    let mut c = rt(c);
+    assert!(c.write_all(Bytes::from_static(req)).await.0.is_ok());
+    // メッシュが要求を読んで書き始め、バッファが埋まるまで待つ
+    crate::runtime::time::sleep(Duration::from_millis(300)).await;
+    drop(c);
+    wait_done(&done).await;
+}
+
+/// 試験のアクセスログのファイル（[`Opts::access_log`]。消すのは呼び出し側）
+pub(crate) fn access_log_path(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    std::env::temp_dir().join(format!(
+        "veil-mesh-log-{tag}-{}-{}.log",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+/// アクセスログ（[`Opts::access_log`]）が `n` 行になるまで待って行を返す（書き出しは別のスレッド。5 秒で落ちる）
+pub(crate) fn access_log_lines(path: &std::path::Path, n: usize) -> Vec<String> {
+    for _ in 0..500 {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.lines().count() >= n {
+            return text.lines().map(str::to_string).collect();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "the access log {} did not reach {n} lines: {:?}",
+        path.display(),
+        std::fs::read_to_string(path).unwrap_or_default()
+    );
 }
 
 /// 接続から読んで `buf` に足す。相手が閉じた（読めない）なら `true`。10 秒届かなければ落ちる（応答の区切りを誤った
@@ -648,5 +754,154 @@ pub(crate) async fn h2_request_to(
         headers,
         body,
         data,
+    }
+}
+
+/// HTTP/2 の応答をフレームの単位で見たもの（[`h2_frames`]）
+#[derive(Debug, Default)]
+pub(crate) struct H2Frames {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(Bytes, Bytes)>,
+    /// 応答の HEADERS に END_STREAM が付いていた（本文を持たない応答は HEADERS で終わる）
+    pub(crate) end_on_headers: bool,
+    /// 受けた DATA フレームの数（空の DATA も数える）
+    pub(crate) data_frames: usize,
+    pub(crate) body: Vec<u8>,
+    /// 応答の後にトレーラの HEADERS を受けた
+    pub(crate) trailers: bool,
+    /// RST_STREAM を受けた
+    pub(crate) reset: bool,
+}
+
+/// HTTP/2 の接続を 1 本張ってメッシュ（`super::h2::serve`）へ要求（ヘッダだけ）を 1 つ送り、応答をフレームの単位で記録する
+/// （[`h2_request_to`] の多重化の層は空の DATA を渡さず、END_STREAM がどのフレームに付いたかも見せない。R8-3）。クライアントは
+/// 別のスレッドで普通のソケットを使い、応答が終わったら閉じる。メッシュの接続のタスクが終わるのを待って返す
+pub(crate) async fn h2_frames(
+    ctx: &Arc<ConnCtx>,
+    method: &'static [u8],
+    path: &'static [u8],
+) -> H2Frames {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (d, ctx) = (done.clone(), ctx.clone());
+    crate::runtime::spawn(async move {
+        super::h2::serve(rt(s), Vec::new(), ctx).await;
+        d.set(true);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(raw_h2_exchange(c, method, path));
+    });
+    let r = loop {
+        match rx.try_recv() {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("the HTTP/2 client thread ended without a result")
+            }
+        }
+    };
+    wait_done(&done).await;
+    r.unwrap_or_else(|e| {
+        panic!(
+            "{} {}: {e}",
+            String::from_utf8_lossy(method),
+            String::from_utf8_lossy(path)
+        )
+    })
+}
+
+/// [`h2_frames`] のクライアント（ブロックするソケット。10 秒読めなければ誤り）
+fn raw_h2_exchange(
+    mut s: std::net::TcpStream,
+    method: &[u8],
+    path: &[u8],
+) -> Result<H2Frames, String> {
+    use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
+    use crate::http2::hpack::{HpackDecoder, HpackEncoder};
+    use crate::http2::settings::defaults;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let dec = FrameDecoder::new(1 << 20);
+    let mut hdec = HpackDecoder::new(4096);
+    let mut henc = HpackEncoder::new(4096);
+    let mut out = defaults::CONNECTION_PREFACE.to_vec();
+    out.extend_from_slice(&enc.encode_settings(&[], false));
+    let block = henc
+        .encode(&[
+            (&b":method"[..], method, false),
+            (&b":scheme"[..], &b"http"[..], false),
+            (&b":path"[..], path, false),
+            (&b":authority"[..], &b"svc"[..], false),
+        ])
+        .map_err(|e| format!("encode: {e:?}"))?;
+    enc.encode_headers_into(&mut out, 1, &block, true, true, None);
+    s.write_all(&out).map_err(|e| e.to_string())?;
+    let mut r = H2Frames::default();
+    loop {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h)
+            .map_err(|e| format!("reading a frame: {e} ({r:?})"))?;
+        let header = dec.decode_header(&h).map_err(|e| format!("{e:?}"))?;
+        let mut payload = vec![0u8; header.length as usize];
+        s.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        let frame = dec
+            .decode(&header, &payload)
+            .map_err(|e| format!("{e:?}"))?;
+        match frame {
+            Frame::Settings { ack: false, .. } => {
+                s.write_all(&enc.encode_settings_ack())
+                    .map_err(|e| e.to_string())?;
+            }
+            Frame::Headers {
+                stream_id: 1,
+                end_stream,
+                header_block,
+                ..
+            } => {
+                let fields = hdec
+                    .decode(&header_block)
+                    .map_err(|e| format!("hpack: {e:?}"))?;
+                if r.status == 0 {
+                    for f in fields {
+                        if f.name.as_ref() == b":status" {
+                            r.status = std::str::from_utf8(&f.value)
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .ok_or("a bad :status")?;
+                        } else {
+                            r.headers.push((f.name, f.value));
+                        }
+                    }
+                    r.end_on_headers = end_stream;
+                } else {
+                    r.trailers = true;
+                }
+                if end_stream {
+                    return Ok(r);
+                }
+            }
+            Frame::Data {
+                stream_id: 1,
+                end_stream,
+                data,
+            } => {
+                r.data_frames += 1;
+                r.body.extend_from_slice(&data);
+                if end_stream {
+                    return Ok(r);
+                }
+            }
+            Frame::RstStream { stream_id: 1, .. } => {
+                r.reset = true;
+                return Ok(r);
+            }
+            Frame::GoAway { .. } => return Err(format!("GOAWAY before the end ({r:?})")),
+            _ => {}
+        }
     }
 }

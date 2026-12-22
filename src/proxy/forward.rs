@@ -1521,7 +1521,13 @@ pub(super) async fn proxy_h2c(
                     WRITE_TIMEOUT,
                 )
                 .await;
-                return Some((client_stream, local.status_code, len, client_wants_close));
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                return Some((
+                    client_stream,
+                    local.status_code,
+                    len,
+                    client_wants_close || local.close,
+                ));
             }
         }
     }
@@ -1602,7 +1608,8 @@ pub(super) async fn proxy_h2c(
                 )
                 .await;
                 return match written {
-                    Some((st, n)) => Some((client_stream, st, n, client_wants_close)),
+                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                    Some((st, n)) => Some((client_stream, st, n, client_wants_close || resp.close)),
                     // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
                     None => Some((client_stream, status_code, 0, true)),
                 };
