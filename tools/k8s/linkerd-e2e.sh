@@ -335,11 +335,19 @@ spec:
   targetRef: {group: policy.linkerd.io, kind: Server, name: whoami-http}
   requiredAuthenticationRefs: [{name: client-only, kind: MeshTLSAuthentication, group: policy.linkerd.io}]
 EOF
-  if retry 60 sh -c "kubectl -n $NS exec deploy/client2 -c curl -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://whoami/ | grep -q 403"; then ok "AuthorizationPolicy denies client2 (403)"; else bad "authz client2: $(c2exec curl -s -m 5 -o /dev/null -w '%{http_code}' http://whoami/)"; fi
-  out="$(cexec curl -s -m 10 -o /dev/null -w '%{http_code}' http://whoami/)" || true
-  if [ "$out" = 200 ]; then ok "AuthorizationPolicy allows client"; else bad "authz client: $out"; fi
-  out="$(pexec curl -s -m 10 -o /dev/null -w '%{http_code}' "http://whoami.$NS/")" || true
-  if [ "$out" = 403 ]; then ok "AuthorizationPolicy denies unmeshed (403)"; else bad "authz unmeshed: $out"; fi
+  # B-848: Server だけが反映されて AuthorizationPolicy がまだだと、client も 403 になる（Server は許可が無ければ拒む）。
+  # client2 の 403 だけで先へ進まず、3 者の結果がそろうまでを 1 回分として待つ
+  local az_c2="" az_c="" az_p=""
+  authz_converged() {
+    az_c2="$(c2exec curl -s -m 5 -o /dev/null -w '%{http_code}' http://whoami/ 2>/dev/null)" || true
+    az_c="$(cexec curl -s -m 10 -o /dev/null -w '%{http_code}' http://whoami/ 2>/dev/null)" || true
+    az_p="$(pexec curl -s -m 10 -o /dev/null -w '%{http_code}' "http://whoami.$NS/" 2>/dev/null)" || true
+    [ "$az_c2" = 403 ] && [ "$az_c" = 200 ] && [ "$az_p" = 403 ]
+  }
+  retry 60 authz_converged || true
+  if [ "$az_c2" = 403 ]; then ok "AuthorizationPolicy denies client2 (403)"; else bad "authz client2: $az_c2"; fi
+  if [ "$az_c" = 200 ]; then ok "AuthorizationPolicy allows client"; else bad "authz client: $az_c"; fi
+  if [ "$az_p" = 403 ]; then ok "AuthorizationPolicy denies unmeshed (403)"; else bad "authz unmeshed: $az_p"; fi
   # Per-route policy（Server を parentRef にした HTTPRoute + ルート単位の AuthorizationPolicy）
   cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: policy.linkerd.io/v1beta3

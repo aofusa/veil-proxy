@@ -424,6 +424,10 @@ spec:
     mirrorPercentage: {value: 100}
 EOF
   sleep 5
+  # B-848: 前の VirtualService の既定のルートは x-veil-test を付ける。付かない 200 が返れば新しいルートが載っている
+  # （前のルートの既定の再送〈503 を含む〉でも、下の再送の本数は偶然通り得る）
+  retry 60 sh -c "kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 -D- -o /dev/null http://fortio.$NS:8080/echo | awk 'NR==1{c=\$2} tolower(\$0) ~ /^x-veil-test:/{h=1} END{exit !(c==200 && !h)}'" \
+    || echo "  warn the retries/mirror VirtualService is not visible after 60s" >&2
   local okn loop50
   loop50='for i in $(seq 50); do curl -s -m 5 -o /dev/null -w "%{http_code}\n" "$0"; done'
   okn="$(cexec sh -c "$loop50" "http://fortio.$NS:8080/retry?status=503:50" | grep -c '^200$')"
@@ -750,10 +754,21 @@ spec:
     route: [{destination: {host: ext.example.com, port: {number: 80}}}]
 EOF
   kubectl -n "$NS" rollout status deploy/egress --timeout=240s >/dev/null || bad "egress deploy"
-  if retry 90 sh -c "kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 --resolve ext.example.com:80:240.240.0.1 http://ext.example.com/ | grep -q '^Hostname: plain'"; then
-    ok "egress gateway: mesh -> egress -> external service"; else bad "egress gateway: $(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' --resolve ext.example.com:80:240.240.0.1 http://ext.example.com/)"; fi
-  out="$(kubectl -n "$NS" exec deploy/egress -- pilot-agent request GET stats/prometheus 2>/dev/null | grep istio_requests_total | grep -c 'ext.example.com')" || true
-  if [ "${out:-0}" -gt 0 ]; then ok "egress gateway reports the external request"; else bad "egress gateway metrics: no ext.example.com"; fi
+  # B-848: ServiceEntry だけが反映されて VirtualService がまだだと、要求は egress を通らずに直接届いて 200 になる。
+  # egress のメトリクスに現れるまでを 1 回分として待つ
+  local eg_plain=0 eg_n=0
+  egress_converged() {
+    eg_plain=0
+    cexec curl -s -m 5 --resolve ext.example.com:80:240.240.0.1 http://ext.example.com/ 2>/dev/null | grep -q '^Hostname: plain' && eg_plain=1
+    eg_n="$(kubectl -n "$NS" exec deploy/egress -- pilot-agent request GET stats/prometheus 2>/dev/null | grep istio_requests_total | grep -c 'ext.example.com')" || true
+    [ "$eg_plain" = 1 ] && [ "${eg_n:-0}" -gt 0 ]
+  }
+  if retry 90 egress_converged; then
+    ok "egress gateway: mesh -> egress -> external service"; ok "egress gateway reports the external request"
+  else
+    bad "egress gateway: $(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' --resolve ext.example.com:80:240.240.0.1 http://ext.example.com/) (last: response from plain=$eg_plain, egress ext.example.com metric lines=${eg_n:-0})"
+    if [ "${eg_n:-0}" -gt 0 ]; then ok "egress gateway reports the external request"; else bad "egress gateway metrics: no ext.example.com"; fi
+  fi
   kubectl -n "$NS" delete virtualservice via-egress >/dev/null 2>&1
   kubectl -n "$NS" delete gateway.networking.istio.io egress-gw >/dev/null 2>&1
   kubectl -n "$NS" delete serviceentry ext >/dev/null 2>&1
@@ -919,6 +934,30 @@ EOF
   if retry 60 sh -c "kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://whoami.$NS/ | grep -q 200"; then ok "WasmPlugin removed -> 200"; else bad "WasmPlugin removal not applied"; fi
 }
 
+# B-848: 6 本送り、宛先を数える（呼び出し元の $aexec を使う）。S_V1・S_V2 と、それ以外の状態コードごとの数 S_OTHER
+whoami_sample() { # whoami_sample <curl の追加の引数...>
+  local i out others=""
+  S_V1=0; S_V2=0
+  for i in 1 2 3 4 5 6; do
+    out="$($aexec curl -s -m 5 -w '\n%{http_code}' "$@" http://whoami/ 2>/dev/null)" || true
+    if echo "$out" | grep -q '^Hostname: whoami-v1'; then S_V1=$((S_V1+1))
+    elif echo "$out" | grep -q '^Hostname: whoami-v2'; then S_V2=$((S_V2+1))
+    else out="$(echo "$out" | tail -n 1)"; others="$others${out:-none}"$'\n'
+    fi
+  done
+  S_OTHER="$(printf '%s' "$others" | sort | uniq -c | awk '{printf "%s%sx%s", (NR>1?",":""), $2, $1}')"
+  S_OTHER="${S_OTHER:-0}"
+}
+# B-848: HTTPRoute の反映の収束を性質そのもので待つ 1 回分（ヘッダありの 6 本が v2 かつ ヘッダ無しの 6 本が v1）。
+# whoami の Service は v1・v2 の両方を選ぶので、反映の前は 1 本の確かめが半分の確率で通る
+ambient_route_converged() {
+  whoami_sample -H 'x-canary: 1'
+  C_V2=$S_V2; C_SUM="v1=$S_V1 v2=$S_V2 other=$S_OTHER"
+  whoami_sample
+  D_V1=$S_V1; D_SUM="v2=$S_V2 other=$S_OTHER"
+  [ "$C_V2" = 6 ] && [ "$D_V1" = 6 ]
+}
+
 ambient() {
   log "ambient waypoint ($MODE)"
   local ans="$NS-amb" wimg out
@@ -1066,12 +1105,10 @@ spec:
     backendRefs: [{name: whoami-v2, port: 80}]
   - backendRefs: [{name: whoami-v1, port: 80}]
 EOF
-  if retry 90 sh -c "$aexec curl -s -m 5 -H 'x-canary: 1' http://whoami/ | grep -q '^Hostname: whoami-v2'"; then ok "ambient HTTPRoute: header match -> v2"; else bad "ambient HTTPRoute header match"; fi
-  local v1=0 i
-  for i in 1 2 3 4 5 6; do
-    $aexec curl -s -m 5 http://whoami/ | grep -q '^Hostname: whoami-v1' && v1=$((v1+1))
-  done
-  if [ "$v1" = 6 ]; then ok "ambient HTTPRoute: default -> v1 (6/6)"; else bad "ambient HTTPRoute default: v1=$v1/6"; fi
+  local S_V1 S_V2 S_OTHER C_V2=0 C_SUM="not sampled" D_V1=0 D_SUM="not sampled"
+  retry 90 ambient_route_converged || true
+  if [ "$C_V2" = 6 ]; then ok "ambient HTTPRoute: header match -> v2"; else bad "ambient HTTPRoute header match ($C_SUM)"; fi
+  if [ "$D_V1" = 6 ]; then ok "ambient HTTPRoute: default -> v1 (6/6)"; else bad "ambient HTTPRoute default: v1=$D_V1/6 ($D_SUM)"; fi
   kubectl -n "$ans" delete httproutes.gateway.networking.k8s.io whoami >/dev/null
   # L7 の認可（waypoint が適用する AuthorizationPolicy）
   cat <<EOF | kubectl -n "$ans" apply -f - >/dev/null
