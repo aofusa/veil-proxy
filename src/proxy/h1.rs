@@ -2015,6 +2015,38 @@ fn split_after_body(
     Some(rest)
 }
 
+#[cfg(all(test, feature = "wasm"))]
+mod split_after_body_tests {
+    use super::split_after_body;
+
+    /// B-746: 本文だけを残して後ろを返す。本文が届き切っていなければ後ろは無く、壊れた chunked は `None`
+    #[test]
+    fn splits_the_next_request_off() {
+        for (body, len, chunked, want) in [
+            (&b"GET /"[..], 0, false, Some((&b""[..], &b"GET /"[..]))),
+            (b"abcGET /", 3, false, Some((b"abc", b"GET /"))),
+            (b"ab", 3, false, Some((b"ab", b""))),
+            (
+                b"1\r\na\r\n0\r\n\r\nGET /",
+                0,
+                true,
+                Some((b"1\r\na\r\n0\r\n\r\n", b"GET /")),
+            ),
+            (b"3\r\na", 0, true, Some((b"3\r\na", b""))),
+            (b"zz\r\n", 0, true, None),
+        ] {
+            let mut b = body.to_vec();
+            let rest = split_after_body(&mut b, len, chunked);
+            assert_eq!(
+                rest.as_ref().map(|r| (&b[..], &r[..])),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+}
+
 /// 本文の無い要求の後ろに次の要求が届いている（クライアントは要求をパイプラインで送っている。B-500）。後ろが CR・LF
 /// だけなら数えない（[`carries_a_request`]。B-626 の見直し 4）。後ろが空の要求（1 つずつ送る接続）は今までどおり長さの
 /// 比較 1 つで決まる。
