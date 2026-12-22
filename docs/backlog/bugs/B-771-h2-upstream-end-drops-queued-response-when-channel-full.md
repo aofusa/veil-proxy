@@ -31,13 +31,15 @@
 
 - **正常な終わりは、アクターが送信端を `finish` で閉じたときだけ。** チャネルの共有の状態には、要求の本文のために
   「`finish` で閉じた」印が既にある（`stream_channel::Sender::finish`。B-187）。これを応答の側でも使う。アクターは、
-  END_STREAM まで受けて列を全部渡し終えたストリームを外すときに `finish` を呼ぶ。ほかの閉じ方（接続の終わり・アクターの破棄）
+  END_STREAM まで受けて列を全部渡し終えたストリームを外すときに `finish` を呼ぶ。ほかの閉じ方（途中で切れた応答・渡し切る期限切れ）
   では印が立たない。印を立て忘れた・途中で捨てた場合に誤りの側へ倒れるので、「誤りで閉じた」印を立てる形より安全。
+  （終わりの処理を通らずにアクターのタスクだけが消えると、送信端は接続の共有の状態に残り、チャネルは閉じない。ランタイムの
+  停止でしか起きず、そのときは受け手も一緒に捨てられる。）
   リセットで終わったストリームも、`Reset` を渡し終えてから `finish` で閉じる（受け手は `Reset` で読むのをやめる）。
 - **受け手は型で守る。** `UpStream` の受信端を `RespRx` で包み、`recv` は、印の無い終わりで `None` でなく
   `Reset { retryable: false }` を返す。`is_finished`（最後の断片・見出しに END_STREAM を載せるための先読み）も、印のある終わり
   だけを終わりと答える。受け手の側のコードは変えていない。後から足す受け手も同じ扱いになる。
-- **受け終えた応答は、接続が終わった後も渡し切る。** アクターは接続を閉じて受信のバッファを手放した後、END_STREAM まで受けた
+- **veil が受け取り終えた応答は、接続が終わった後も渡し切る。** アクターは接続を閉じて受信のバッファを手放した後、END_STREAM まで受けた
   （かリセットで終わった）ストリームの列を、チャネルの空きに合わせて渡し続ける（`deliver_complete`。I/O は無い）。その間、
   要求の本文の送り手は待たせない（受信端を捨てる）。接続は先に「終わった」印が立つので、新しいストリームは割り当てられない。
 - 途中で切れた応答は、渡せる分だけ渡して送信端を捨てる。
@@ -77,7 +79,7 @@
 | VDS（制御プレーンの配信） | `vds_grpc.rs` | 誤りとして繋ぎ直す |
 | メッシュ HTTP/2 → HTTP/2 | `mesh/h2.rs` | 見出しの前は 503、後は RST_STREAM |
 | メッシュ HTTP/1.1 → HTTP/2 | `mesh/http1.rs` | 見出しの前は 503、後は最後のチャンクを送らずに閉じる |
-| メッシュ HBONE（CONNECT のトンネル） | `mesh/hbone.rs` | 両方向を閉じる |
+| メッシュ HBONE（CONNECT のトンネル） | `mesh/hbone.rs` | 両方向を閉じる（内側には普通の EOF に見える。B-794） |
 | メッシュの制御（xDS・SDS・Linkerd） | `mesh/xds/ads.rs`・`mesh/envoy/sds.rs`・`mesh/linkerd/control.rs` | 誤りとして繋ぎ直す |
 
 ## 同じ形の点検
@@ -88,7 +90,7 @@
 | 同じファイルの平常の受け渡し（`pump_streams`） | 満杯なら列へ戻す。受け手が去ったときだけ捨てる |
 | 要求の本文（HTTP/2・HTTP/3 のサーバ → タスク） | `finish` と `is_cut_off` で見分けている（B-187・B-277） |
 | 応答（タスク → HTTP/2・HTTP/3 のサーバ） | `try_send` を使わず空きを待って送り、誤りは `Reset`・`Error` を送ってから閉じる |
-| メッシュの HTTP/2 の要求の本文 | `is_cut_off` を見ていない（別の原因。下の「残り」） |
+| メッシュの HTTP/2 の要求の本文 | `is_cut_off` を見ていない（別の原因。B-792） |
 
 ## 試験
 
@@ -97,11 +99,15 @@
   - `b771_complete_response_is_delivered_after_the_connection_ends`（FIN・close_notify・RST）
   - `b771_cut_off_response_is_an_error_even_when_the_channel_is_full`（同じ 3 つ）
   - `b771_actor_ends_when_the_receiver_leaves_after_the_connection_ended`
+  - `b771_request_body_sender_is_released_when_the_connection_ends`（要求の本文を送っている最中に終わる）
+  - `b771_queued_reset_keeps_its_retryable_flag`（GOAWAY の範囲外の `Reset { retryable: true }` が列に残ったまま終わる）
+  - `b771_stalled_receiver_does_not_hold_back_another_stream`（2 ストリーム・最後がトレーラー。どちらの受け手が止まっても）
   - `b771_delivery_gives_up_on_a_receiver_that_never_reads`（期限）
 - `stream_channel::tests::poll_recv_or_tells_a_cut_off_end_from_a_finished_one`
 - `protocol_parity_tests::b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one`（自己完結型 E2E。
   HTTP/1.1・h2c・HTTP/2・HTTP/3 のクライアント × TLS と h2c の上流 × キャッシュの有無 × END_STREAM まで届いた・途中で切れた。
-  クライアントは上流が閉じるまで読まない。HTTP/2 のクライアントは受信のウィンドウも返さない）
+  クライアントは上流が閉じるまで読まない。HTTP/2 のクライアントは受信のウィンドウも返さない。切れた応答は、溜める経路は 502、
+  流す経路は HTTP/1.1 なら最後のチャンクの無い終わり、HTTP/2・HTTP/3 ならストリームのリセットであることまで見る）
 
 ## 確かめ（GitHub の dev-check）
 
@@ -120,6 +126,12 @@
   `full`（50986564720）・`full,epoll`（50986572679）で緑。
 - 変異（受信端が印の無い終わりを `None` で返す。`probe/b771-mut`、`full`）: 単体 2 つ（`a cut-off response ended with None`・期限の
   試験）と E2E（`a cut-off response looks complete: /p/cut-tls/H1 #1`）が赤（50984488127・50984477819）。
+- 見直しの後に足した試験と、強めた E2E の断言: 単体（`b771_` の 7 つと `stream_channel` の 1 つ）を 20 回ずつ、`full`（50992561549）・
+  `full,epoll`（50992568534）で緑。E2E を 20 回ずつ、`full`（50992575327）・`full,epoll`（50993116685）で緑。clippy は `full`
+  （50993577969）・`full,epoll`（50993122515）・`full,mesh-istio,mesh-linkerd`（50993128319）が緑。
+- 足した 3 つの変異（`full`。どれも狙った 1 つだけが赤）: 要求の本文の受信端を捨てない（`probe/b771-mut-a`、50992078972。5 秒の
+  期限で落ちる）、リセットで終わったストリームを切れた扱いにする（`probe/b771-mut-b`、50992085137。`retryable: false` になる）、
+  渡せないストリームで巡回を止める（`probe/b771-mut-c`、50992091031）。
 - 既存の試験: 自己完結型 E2E の `parity_tests`・`protocol_parity_tests`・B-699 の 42 件（`full`、50985026719）（E2E の 2 つの
   コミットは試験だけを変えた）、単体の `http2::`・`stream_channel::`・`http3_stream::`・`mesh::`・`grpc::` の 305 件
   （`full,mesh-istio,mesh-linkerd`、50987128491）が緑。
@@ -128,11 +140,13 @@
 
 ## 残り（この票では直していない）
 
-- 上流が応答を全部送ってすぐ閉じ、その後に veil が書いた（SETTINGS の返事・WINDOW_UPDATE）ために RST が返ると、アクターは書き込みの
-  誤りで終わり、カーネルに届いていて読んでいない分は失われる。受け手には誤りとして伝わる（完了には見えない）。
-- 受信のウィンドウを超えて送る上流を断っていない（列に上限が無い）。END_STREAM の後の DATA も、列に残りがある間は本文に足す。
-- メッシュの HTTP/2 → HTTP/2 の中継（`mesh/h2.rs` の `Ev::Req(None)`）は、クライアントが途中で切った要求の本文も END_STREAM で
-  終える（コードの読みだけ）。
+- 書き込みが失敗すると、アクターはすぐ終わり、カーネルに届いていて読んでいない分を読まない（B-793）。例: 上流が 128 KiB を超える
+  応答を END_STREAM まで送ってすぐ閉じ、veil が WINDOW_UPDATE を書いて EPIPE になる。渡し切るのは veil が受け取り終えた応答だけ
+  なので、この応答は誤りとして終わる（完了には見えない）。
+- 受信のウィンドウを超えて送る上流を断っていない（列に上限が無い。B-790）。END_STREAM の後の DATA も、列に残りがある間は本文に
+  足す（B-791）。
+- メッシュの HTTP/2 の中継は、クライアントが途中で切った要求の本文も END_STREAM で終える（コードの読みだけ。B-792）。
+- HBONE は、切れた終わり（`Reset`）を内側へ普通の EOF として伝える（B-794）。
 
 ## 関連
 
