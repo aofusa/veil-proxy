@@ -44,6 +44,7 @@ pub fn is_valid_name(name: &str) -> bool {
 }
 
 /// 破棄するときに中身をゼロにするバイト列。`Debug` は長さだけを出す。
+#[derive(Debug)]
 pub struct WipeOnDrop<B: AsMut<[u8]>>(B);
 
 impl<B: AsMut<[u8]>> Drop for WipeOnDrop<B> {
@@ -52,15 +53,11 @@ impl<B: AsMut<[u8]>> Drop for WipeOnDrop<B> {
     }
 }
 
-impl fmt::Debug for WipeOnDrop<Vec<u8>> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} bytes>", self.0.len())
-    }
-}
 
 /// 制御プレーンから受けた秘密 1 件。どの項目も PEM で、使わない項目は空。
 ///
 /// 証明書の鎖と鍵は組で持つ（片方だけは誤り）。CA は単独でも、組と一緒でもよい。
+#[derive(Debug)]
 pub struct VdsSecret {
     name: String,
     certificate_chain: Vec<u8>,
@@ -85,16 +82,6 @@ impl VdsSecret {
     }
 }
 
-impl fmt::Debug for VdsSecret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VdsSecret")
-            .field("name", &self.name)
-            .field("certificate_chain_len", &self.certificate_chain.len())
-            .field("private_key_len", &self.private_key.0.len())
-            .field("trusted_ca_len", &self.trusted_ca.len())
-            .finish()
-    }
-}
 
 /// 証明書と鍵の組（組の一致と期限を確かめた後）。
 struct Identity {
