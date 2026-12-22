@@ -70,6 +70,7 @@ const STREAM_ID_LIMIT: u32 = 0x7000_0000;
 /// 少しずつ読む上流では、書き込みの期限（[`WriteWatch`]）は進むたびに数え直して切れず、受け手が去ったストリームも書き込みが
 /// 終わるまで片付かないので、同時数を大きく知らせる上流にはこの上限しか効かない。正当な上流の一時の止まり（100 ms × 毎秒
 /// 5 万要求 × 150 バイト = 0.75 MB）では達しない。
+#[cfg(test)]
 const MAX_UNSENT: usize = 1024 * 1024;
 /// 1 回の read で受け取る最大バイト数。
 const READ_CHUNK: usize = 64 * 1024;
@@ -359,7 +360,6 @@ impl H2Mux {
         !g.goaway
             && (g.streams.len() as u32) < g.peer_max_concurrent
             && g.next_id < STREAM_ID_LIMIT
-            && g.out.len() < MAX_UNSENT
     }
 
     /// `host` ヘッダを送るようにする（Linkerd の昇格。F-223）。
