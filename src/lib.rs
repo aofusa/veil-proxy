@@ -364,6 +364,11 @@ pub mod tokio;
 #[cfg(feature = "vds")]
 #[doc(hidden)]
 pub mod vds_grpc;
+// VDS で配る証明書・鍵・CA の置き場（メモリだけ。F-390）。`///` にすると、モジュールの中の `//!` のリンクがここから解決
+// されて切れる
+#[cfg(feature = "vds")]
+#[doc(hidden)]
+pub mod vds_secrets;
 #[doc(hidden)]
 pub use crate::config::*;
 #[doc(hidden)]

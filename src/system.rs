@@ -821,7 +821,8 @@ pub(crate) fn build_namespace_only_config(
 /// メモリ上の機密データを安全にゼロ化します。
 /// コンパイラによる最適化（デッドストア削除）を防ぐため、
 /// volatile 書き込みを使用します。
-#[cfg(feature = "http3")]
+// 使うのは HTTP/3 の証明書・鍵の平文と、VDS で受けた鍵（`vds_secrets`。F-390）
+#[cfg(any(feature = "http3", feature = "vds"))]
 pub(crate) fn secure_zero(data: &mut [u8]) {
     // volatile 書き込みで最適化を防止
     for byte in data.iter_mut() {
