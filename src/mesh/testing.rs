@@ -244,9 +244,9 @@ pub(crate) fn upstream(n: usize, reply: Option<&'static [u8]>) -> SocketAddr {
     addr
 }
 
-/// 上流の HTTP/1.1 の代わり（キープアライブ。接続を `n` 本まで順に受ける）。どの要求にも 200（`content-length: 5`・
-/// `content-type: text/plain`）を返し、HEAD 以外には本文 `hello` を付ける（要求の本文は無いものとして読む。メソッドを
-/// 書き換えるフィルタの試験だけが使う）
+/// 上流の HTTP/1.1 の代わり（キープアライブ。接続を `n` 本まで順に受ける）。パスが `/304` の要求には本文の無い
+/// 304（`content-length: 5`。表現の大きさ）を、ほかには 200（`content-length: 5`・`content-type: text/plain`）を返し、
+/// 200 は HEAD 以外に本文 `hello` を付ける（要求の本文は無いものとして読む。メソッドを書き換えるフィルタの試験だけが使う）
 #[cfg(feature = "wasm")]
 pub(crate) fn h1_upstream(n: usize) -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -268,11 +268,15 @@ pub(crate) fn h1_upstream(n: usize) -> SocketAddr {
                     }
                 };
                 let head = buf.starts_with(b"HEAD ");
+                let not_modified = buf.split(|&b| b == b' ').nth(1) == Some(&b"/304"[..]);
                 buf.drain(..end);
-                let mut r =
+                let mut r = if not_modified {
+                    b"HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n".to_vec()
+                } else {
                     b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-type: text/plain\r\n\r\n"
-                        .to_vec();
-                if !head {
+                        .to_vec()
+                };
+                if !head && !not_modified {
                     r.extend_from_slice(b"hello");
                 }
                 if s.write_all(&r).is_err() {

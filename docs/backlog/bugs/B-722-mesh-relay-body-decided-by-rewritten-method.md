@@ -40,7 +40,8 @@
 - 見直し（第 9 段）: HTTP/2 の上流の 2 つ（`forward`（HTTP/2）・`forward_to_h2`）は、上流へ `HEAD` を送ってクライアントが `GET`
   のとき、上流の終わりを待ってから終えていた（HTTP/2 のクライアントへは空の DATA、HTTP/1.1 のクライアントへは空の chunked。
   上流が `HEAD` に DATA を付ければ中継し、ストリームを終えなければ待ち続けた）。HTTP/1.1 の上流の 2 つと同じく、ヘッダで終える
-  （HTTP/2 は END_STREAM の付いた HEADERS、HTTP/1.1 は `content-length: 0`）。
+  （HTTP/2 は END_STREAM の付いた HEADERS、HTTP/1.1 は `content-length: 0`）。304 の `content-length`（表現の大きさ）は 4 つの
+  どれも上流の値を残す（HTTP/2 → HTTP/2 だけが捨てていた）。
 
 ## 試験
 
@@ -48,7 +49,7 @@
   `:method` を `GET` に替えるフィルタと `HEAD` に替えるフィルタ（`mesh::wasm::fixture::TO_GET`・`TO_HEAD`）を、HTTP/1.1 の上流
   （`mesh::testing::h1_upstream`）と HTTP/2 の上流（`h2_upstream`）で。HTTP/1.1 のクライアントはキープアライブで 2 回ずつ送り、
   応答を厳密に区切って読む。第 9 段で、`GET` を `HEAD` に替える場合に、`HEAD` にも DATA を付ける上流（`/rude`）と
-  ストリームを終えない上流（`/stream`）を足した（HTTP/2 の上流）。
+  ストリームを終えない上流（`/stream`）を足した（HTTP/2 の上流）。304（`/304`）は 4 つの中継の全部で。
 
 ## 確かめ
 

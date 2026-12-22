@@ -2836,6 +2836,14 @@ mod tests {
                         assert_eq!(values(&r.headers, "content-length"), [b"0"], "{name}");
                         assert!(values(&r.headers, "transfer-encoding").is_empty(), "{name}");
                     }
+                    // 304 の `content-length` は表現の大きさなので、上流の値を残す（4 つの中継で同じ）
+                    let rs = h1_exchange(&m.ctx, &[req("GET", "/304"), GET]).await;
+                    let got: Vec<_> = rs
+                        .iter()
+                        .map(|r| (r.status, values(&r.headers, "content-length")))
+                        .collect();
+                    let want: [(u16, Vec<&[u8]>); 2] = [(304, vec![b"5"]), (200, vec![b"0"])];
+                    assert_eq!(got, want, "{name}");
                 }
             }
             cases

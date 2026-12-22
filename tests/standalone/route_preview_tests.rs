@@ -4349,19 +4349,24 @@ fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// 要求ヘッダの段（本文の無い要求）か要求本文の段（本文のある要求）で上流 `hold` へ `http_call` を出して待ち、その応答で
-/// `connection: close` を付けた 200（本文 `answered`）のローカル応答を返すモジュール（B-736 の見直し）
+/// 要求ヘッダの段と要求本文の段で上流 `hold` へ `http_call` を出して待つモジュール（B-736 の見直し）。本文の無い要求の
+/// ヘッダの段と本文の段は、その応答で `connection: close` を付けた 200（本文 `answered`）のローカル応答を返す。本文のある
+/// 要求のヘッダの段（`end_of_stream` が 0）は、応答を受けたら続ける（本文が届く前にヘッダの段が走ったことを試験が `hold` で
+/// 見る）
 #[cfg(all(unix, feature = "wasm"))]
 const B736_CLOSE_AFTER_CALL: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "proxy_http_call"
     (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 16) "answered")
   (data (i32.const 32) "hold")
   (data (i32.const 64) "\01\00\00\00\0a\00\00\00\05\00\00\00connection\00close\00")
   (global $bump (mut i32) (i32.const 4096))
+  ;; 待っている `http_call` の応答でローカル応答を返すか（0 なら続ける）
+  (global $answer (mut i32) (i32.const 0))
   (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
     (local $p i32)
     (if (i32.gt_u (i32.add (global.get $bump) (local.get $n)) (i32.const 65536))
@@ -4369,29 +4374,59 @@ const B736_CLOSE_AFTER_CALL: &str = r#"(module
     (local.set $p (global.get $bump))
     (global.set $bump (i32.add (global.get $bump) (local.get $n)))
     (local.get $p))
-  (func $call
+  (func $call (param $a i32)
+    (global.set $answer (local.get $a))
     (drop (call $http_call (i32.const 32) (i32.const 4) (i32.const 0) (i32.const 0)
       (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))))
   (func (export "proxy_on_context_create") (param i32 i32))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_request_headers") (param $ctx i32) (param $n i32) (param $eos i32) (result i32)
-    (if (i32.eqz (local.get $eos)) (then (return (i32.const 0))))
-    (call $call)
+    (call $call (local.get $eos))
     (i32.const 1))
   (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32)
-    (call $call)
+    (call $call (i32.const 1))
     (i32.const 1))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (if (i32.eqz (global.get $answer))
+      (then (drop (call $continue (i32.const 0))) (return)))
     (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 8)
       (i32.const 64) (i32.const 29) (i32.const -1))))
 )
 "#;
 
+/// モジュールの `http_call` が `hold` に届くのを待ち、要求の見出しを読む（モジュールは答えるまで待つ）
+#[cfg(all(unix, feature = "wasm"))]
+fn b736_accept_call(hold: &TcpListener) -> Result<std::net::TcpStream, String> {
+    let mut call = None;
+    wait_until(Duration::from_secs(10), || {
+        call = hold.accept().ok();
+        call.is_some()
+    });
+    let Some((mut call, _)) = call else {
+        return Err("the module's call did not reach its upstream".to_string());
+    };
+    call.set_nonblocking(false).map_err(|e| e.to_string())?;
+    call.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    b600_read_until(&mut call, &mut Vec::new(), |r| {
+        r.windows(4).any(|w| w == b"\r\n\r\n")
+    })
+    .map_err(|e| format!("reading the module's call failed: {e}"))?;
+    Ok(call)
+}
+
+/// [`b736_accept_call`] の呼び出しに答える（モジュールが動き出す）
+#[cfg(all(unix, feature = "wasm"))]
+fn b736_answer_call(mut call: std::net::TcpStream) -> Result<(), String> {
+    call.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("answering the module's call failed: {e}"))
+}
+
 /// [`b736_h1_plugin_close_request_is_not_reset_by_a_request_written_while_waiting`] の 1 つの場合。要求を書き、モジュールの
 /// `http_call` が `hold` に届いた（veil はクライアントを読まない）のを見てから次の要求を書き、`hold` に答えさせる。
-/// `body` は本文のある要求（見出しと本文を分けて書く。一緒に読まれるとヘッダの段と一度に呼ばれ、要求ヘッダの段と同じ
-/// 閉じ方を通る〈F-329〉）
+/// `body` は本文のある要求。ヘッダの段の `http_call` が届いたのを見てから本文を書く: 見出しと本文を一緒に読むと 2 つの段を
+/// 一度に呼び、要求ヘッダの段の閉じ方を通る（F-329）ので、本文の無いままヘッダの段が走ったことを確かめる
 #[cfg(all(unix, feature = "wasm"))]
 fn b736_close_request_case(
     port: u16,
@@ -4405,39 +4440,23 @@ fn b736_close_request_case(
         s.write_all(b"POST /w/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
             .and_then(|()| s.flush())
             .map_err(failed)?;
-        std::thread::sleep(Duration::from_millis(200));
+        let headers_phase = b736_accept_call(hold).map_err(|e| format!("request headers: {e}"))?;
         s.write_all(b"body")
             .and_then(|()| s.flush())
             .map_err(failed)?;
+        b736_answer_call(headers_phase)?;
     } else {
         s.write_all(b"GET /w/x HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .and_then(|()| s.flush())
             .map_err(failed)?;
     }
-    let mut call = None;
-    let called = wait_until(Duration::from_secs(10), || {
-        call = hold.accept().ok();
-        call.is_some()
-    });
-    let Some((mut call, _)) = call.filter(|_| called) else {
-        return Err("the module's call did not reach its upstream".to_string());
-    };
-    call.set_nonblocking(false).map_err(|e| e.to_string())?;
-    call.set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-    let mut head = Vec::new();
-    b600_read_until(&mut call, &mut head, |r| {
-        r.windows(4).any(|w| w == b"\r\n\r\n")
-    })
-    .map_err(|e| format!("reading the module's call failed: {e}"))?;
+    let call = b736_accept_call(hold)?;
     s.write_all(b"GET /w/next HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .and_then(|()| s.flush())
         .map_err(|e| format!("writing the next request failed: {e}"))?;
     // 次の要求が veil の受信の列に届くのを待ってから答える
     std::thread::sleep(Duration::from_millis(100));
-    call.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .map_err(|e| format!("answering the module's call failed: {e}"))?;
-    drop(call);
+    b736_answer_call(call)?;
     let mut raw = Vec::new();
     let end = b600_read_to_eof(&mut *s, &mut raw);
     let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();

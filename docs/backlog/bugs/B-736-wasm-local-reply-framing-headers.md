@@ -69,7 +69,8 @@ HTTP/2・HTTP/3 ではストリームが失敗した。例のフィルタ（`exa
   HTTP/1.1 は `Connection` を付けない接続で、`close` の求めに veil が閉じること・ほかの token なら続く要求にも答えること。
 - 自己完結型 E2E の `route_preview_tests::b736_h1_plugin_close_request_is_not_reset_by_a_request_written_while_waiting`
   （第 9 段）: モジュールが `http_call` の応答を待つ間にクライアントが次の要求を書く。閉じる求めの応答が最後まで届き、EOF で閉じ、
-  RST が届かない。要求ヘッダの段と要求本文の段、平文と TLS。
+  RST が届かない。要求ヘッダの段と要求本文の段、平文と TLS。本文の段は、ヘッダの段の `http_call` が届いたのを見てから本文を書く
+  （見出しと一緒に読まれると要求ヘッダの段の閉じ方を通る。F-329）。
 
 ## 確かめ
 
@@ -80,4 +81,5 @@ HTTP/2・HTTP/3 ではストリームが失敗した。例のフィルタ（`exa
 - [B-724](B-724-wasm-local-response-header-names-not-checked.md)（同じ関数の、名前の検査）・[B-745](B-745-wasm-local-reply-header-values.md)
   （同じ関数の、値の検査）
 - [B-746](B-746-wasm-forwarded-header-map-framing.md)（フィルタがヘッダの表で、転送する要求・応答に同じ名前を置ける）
+- [B-754](B-754-mesh-http1-close-without-drain.md)（メッシュの HTTP/1.1 は、閉じる出口で読み捨てない。チケットだけ）
 - [F-339](../features/F-339-v0120-user-docs-review.md) のリリースノートへ渡す表（動きの変更）

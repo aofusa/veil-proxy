@@ -842,10 +842,11 @@ async fn forward(
                     }
                     // B-722: フィルタが GET を HEAD に替えた要求への上流の応答は DATA を持たない。クライアントは HEAD を
                     // 送っていないので、上流の `content-length` を捨てる（残すと `content-length` と DATA が食い違う。
-                    // RFC 9113 §8.1.1）。HEAD を GET に替えた要求への応答の DATA は、接続の層がクライアントの HEAD を見て
-                    // 捨てる（B-266）
+                    // RFC 9113 §8.1.1）。304 の長さは表現の大きさなので残す（ほかの 3 つの中継と同じ）。HEAD を GET に替えた要求への
+                    // 応答の DATA は、接続の層がクライアントの HEAD を見て捨てる（B-266）
                     let up_head = rq.method.as_ref() == b"HEAD";
-                    if !head_req && up_head {
+                    let down_no_body = head_req || status == 204 || status == 304;
+                    if up_head && !down_no_body {
                         headers.retain(|(k, _)| k.as_ref() != b"content-length");
                     }
                     // Trailers-Only（grpc-status が HEADERS にある）なら END_STREAM。本文を持たない応答（クライアントが送った HEAD
@@ -853,11 +854,7 @@ async fn forward(
                     // GET に替えた要求には上流が本文を返し、204・304 に DATA を付ける上流もある。以前は DATA を中継した）。上流へ
                     // 送った HEAD（フィルタが GET を替えた要求）への応答も本文を持たないので、上流の終わりを待たずにヘッダで終える
                     // （HTTP/1.1 の上流の `to_h1` と同じ。以前は上流の終わりの後に空の DATA で終えた）
-                    let end = (grpc.is_some() && is_grpc)
-                        || head_req
-                        || up_head
-                        || status == 204
-                        || status == 304;
+                    let end = (grpc.is_some() && is_grpc) || down_no_body || up_head;
                     if !send(
                         tx,
                         notify,
@@ -1842,6 +1839,15 @@ mod tests {
                         "{name}: drops the upstream length"
                     );
                 }
+                // 304 の `content-length` は表現の大きさなので、上流の値を残す（4 つの中継で同じ）
+                let r = h2_frames(&to_head.ctx, b"GET", b"/304").await;
+                assert_eq!((r.status, r.data_frames), (304, 0), "{proto:?}: 304");
+                assert!(r.end_on_headers, "{proto:?}: 304 ends on HEADERS");
+                assert_eq!(
+                    values(&r.headers, "content-length"),
+                    [b"5"],
+                    "{proto:?}: 304 keeps the upstream length"
+                );
             }
             cases
         });
