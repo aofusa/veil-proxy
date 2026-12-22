@@ -198,7 +198,7 @@ listen = "127.0.0.1:{l4}"
     );
     // 停止の後は受理しない（リスナーを閉じるので、新しい接続は断られる）
     assert!(
-        wait_until(Duration::from_secs(5), || connect_local(
+        wait_until(Duration::from_secs(5), || connect_once(
             l4,
             Duration::from_millis(300)
         )

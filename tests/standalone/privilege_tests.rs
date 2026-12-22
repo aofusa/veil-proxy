@@ -68,7 +68,7 @@ body = "ok"
     assert_startup_stops(veil, &format!("127.0.0.1:{taken}"));
     // 塞がっていない方のリスナーも残っていない（プロセスごと終わっている）
     assert!(
-        connect_local(tls_port, Duration::from_millis(500)).is_err(),
+        connect_once(tls_port, Duration::from_millis(500)).is_err(),
         "the TLS listener is still accepting"
     );
 }
@@ -109,7 +109,7 @@ body = "ok"
     let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
     assert_startup_stops(veil, "HTTP/3");
     assert!(
-        connect_local(port, Duration::from_millis(500)).is_err(),
+        connect_once(port, Duration::from_millis(500)).is_err(),
         "the TCP listener is still accepting"
     );
 }
@@ -158,7 +158,7 @@ protocol = "{protocol}"
         let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
         assert_startup_stops(veil, "L4 listener \"taken\"");
         assert!(
-            connect_local(http_port, Duration::from_millis(500)).is_err(),
+            connect_once(http_port, Duration::from_millis(500)).is_err(),
             "the HTTP listener is still accepting ({protocol})"
         );
     }

@@ -599,7 +599,7 @@ fn h1_exchange(
     n: usize,
     veil: &VeilProcess,
 ) -> (Vec<HttpResponse>, bool) {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut buf = Vec::new();
     let mut out: Vec<HttpResponse> = Vec::new();
@@ -975,7 +975,7 @@ fn b746_removing_upgrade_makes_an_ordinary_request_on_http1() {
     assert!(e.take().is_empty());
     // 消さなければ（`connection` だけを消しても）アップグレードの要求のまま上流へ届く
     for path in ["/up/none", "/up/conn"] {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", e.ports.clear)).unwrap();
+        let mut s = connect(e.ports.clear).unwrap();
         s.write_all(ws(path, "", "").as_bytes()).unwrap();
         assert!(
             wait_until(Duration::from_secs(20), || !e

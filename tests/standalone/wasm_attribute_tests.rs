@@ -440,7 +440,7 @@ fn send(
     let pair = |n: &str, v: &str| (n.len() + v.len()) as u64;
     match proto {
         Proto::H1 => {
-            let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+            let mut s = connect(ports.clear).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
             let local = s.local_addr().unwrap();
             let cl = body.len().to_string();
@@ -962,7 +962,7 @@ fn run_keepalive(proto: Proto) {
     let paths = ["/e/px", "/f/px", "/c/px"];
     let (client, listener) = match proto {
         Proto::H1 => {
-            let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+            let mut s = connect(ports.clear).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
             let local = s.local_addr().unwrap();
             for path in paths {
@@ -1057,7 +1057,7 @@ impl KeepAlive {
         };
         match proto {
             Proto::H1 => {
-                let s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+                let s = connect(ports.clear).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
                 KeepAlive::H1(s)
             }
@@ -1390,7 +1390,7 @@ fn run_l4() {
         assert_eq!(text(&n[2]), Some(format!("127.0.0.1:{port}")), "{what}");
         assert_eq!(int(&n[3]), Some(u64::from(port)), "{what}");
     };
-    let mut c = std::net::TcpStream::connect(("127.0.0.1", l4)).unwrap();
+    let mut c = connect(l4).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let client = c.local_addr().unwrap();
     c.write_all(b"ping").unwrap();
@@ -1399,7 +1399,7 @@ fn run_l4() {
     assert_eq!(&got, b"ping", "{}", veil.log());
     check("L4", client, l4);
 
-    let tcp = std::net::TcpStream::connect(("127.0.0.1", l4t)).unwrap();
+    let tcp = connect(l4t).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let client = tcp.local_addr().unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -1563,7 +1563,7 @@ fn run_local_reply_fields(proto: Proto) {
     assert_eq!(values(&r, "x-ok"), ["1"], "{what}");
     if proto == Proto::H1 {
         // 読み手（`parse_http1_response`）は値の前後の空白を除くので、書いたバイト列で見る
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut c = connect(ports.clear).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         c.write_all(b"GET /a/lv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .unwrap();
@@ -1611,7 +1611,7 @@ fn values<'a>(r: &'a HttpResponse, name: &str) -> Vec<&'a str> {
 /// HTTP/1.1 の接続を 1 本張って `paths` へ GET を順に送り（`Connection` を付けない。キープアライブ）、応答を 1 つずつ読む
 /// （本文は `content-length` の分。204・304 は無し）。最後の応答の後に veil が接続を閉じたか（10 秒以内に閉じれば真）も返す
 fn h1_keepalive(port: u16, paths: &[&str]) -> (Vec<HttpResponse>, bool) {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     fn more(s: &mut std::net::TcpStream, buf: &mut Vec<u8>) {
         let mut b = [0u8; 4096];

@@ -117,7 +117,7 @@ impl RefusingPort {
     #[cfg(unix)]
     pub fn reserve() -> Self {
         let (fd, port) = Self::bind_without_listening();
-        match connect_local(port, REFUSAL_PROBE) {
+        match connect_once(port, REFUSAL_PROBE) {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 Self { fd: Some(fd), port }
             }
@@ -212,7 +212,7 @@ fn b626_refusing_port_is_refused_in_both_shapes() {
         ("reserve", RefusingPort::reserve()),
         ("closed", RefusingPort::closed()),
     ] {
-        let got = connect_local(dead.port, Duration::from_secs(5));
+        let got = connect_once(dead.port, Duration::from_secs(5));
         assert!(
             matches!(&got, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused),
             "{shape}: a connect to port {} was not refused: {:?}",
@@ -458,13 +458,16 @@ impl Drop for VeilProcess {
     }
 }
 
-/// `127.0.0.1:port` へ接続する。NetBSD では拒否された接続でも std の `connect_timeout` が `Ok` を
-/// 返してエラーを `SO_ERROR` に残すので（B-91）、`take_error` まで確かめる。
+/// `127.0.0.1:port` へ期限内に 1 回だけ接続する（やり直さない）。起動・停止の待ちの短い試行と、拒まれる・つながらないことを
+/// 確かめる所に使う。要求を送る接続は [`connect`]・[`connect_local`]。
+///
+/// NetBSD では拒否された接続でも std の `connect_timeout` が `Ok` を返してエラーを `SO_ERROR` に残すので（B-91）、
+/// `take_error` まで確かめる。
 ///
 /// Windows では確かめない（B-532）。std の `connect_timeout` は拒否を誤りで返し（`select` の例外の集合を見る）、
 /// 非ブロッキングの connect の後の `getsockopt(SO_ERROR)` は半分ほどがスケジューラの刻み（約 15 ms）戻らない
 /// （300 本続けて張ると約 2.7 秒かかり、B-497 の試験の 500 ms の上限を超えた）。
-pub fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+pub fn connect_once(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), timeout)?;
     if cfg!(windows) {
         return Ok(s);
@@ -473,6 +476,114 @@ pub fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream>
         Some(e) => Err(e),
         None => Ok(s),
     }
+}
+
+/// [`connect`] の期限
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 試験の生のクライアントが veil・偽の上流へつなぐ入口（B-823）。期限なしのブロッキングの `TcpStream::connect` を使わない
+/// （OpenBSD のゲストで、確立済みの接続の `connect(2)` が戻らず、試験が終わらなかった。libtest は試験に期限を持たない）。
+pub fn connect(port: u16) -> std::io::Result<TcpStream> {
+    connect_local(port, CONNECT_TIMEOUT)
+}
+
+/// [`connect_once`] と同じ接続で、**期限で失敗したときだけ** 1 回やり直す（B-823）。拒否などほかの誤りはやり直さない
+/// （veil が落ちた・口が開いていないことを隠さない）。
+///
+/// Windows は閉じた番号への接続が拒まれるまで 2 秒ほどかかり、2 秒の期限では拒否が期限切れに化ける（拒まれることを
+/// 見込んだ `http1_get` がやり直して行を出した）。拒否を拒否として返すために、Windows では期限を 5 秒以上にする。
+pub fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let timeout = if cfg!(windows) {
+        timeout.max(Duration::from_secs(5))
+    } else {
+        timeout
+    };
+    retry_connect_on_timeout(
+        port,
+        timeout,
+        || connect_once(port, timeout),
+        // `eprintln!` は成功した試験では libtest が捕まえて出さないので、標準エラーへ直接書く
+        |line| {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        },
+    )
+}
+
+/// [`connect_local`] のやり直しの判断（試験は接続の関数と行の出し先を差し替える）
+fn retry_connect_on_timeout<T>(
+    port: u16,
+    timeout: Duration,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    report: impl FnOnce(&str),
+) -> std::io::Result<T> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match attempt() {
+        Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => {
+            let second = attempt();
+            let outcome = match &second {
+                Ok(_) => "connected".to_owned(),
+                Err(e) => format!("failed: {e}"),
+            };
+            report(&format!(
+                "timing-sensitive test: connect to 127.0.0.1:{port} timed out after {} ms; \
+                 retried once ({outcome})",
+                timeout.as_millis()
+            ));
+            second
+        }
+        first => first,
+    }
+}
+
+/// B-823: 差し替えた接続の関数が返す誤りの列を順に返して、呼んだ回数と出した行を返す
+#[cfg(test)]
+fn b823_run(
+    results: &[Result<(), std::io::ErrorKind>],
+) -> (Result<(), std::io::ErrorKind>, usize, Vec<String>) {
+    let mut calls = 0;
+    let mut lines = Vec::new();
+    let got = retry_connect_on_timeout(
+        4321,
+        Duration::from_millis(10_000),
+        || {
+            let result = results[calls];
+            calls += 1;
+            result.map_err(std::io::Error::from)
+        },
+        |line| lines.push(line.to_owned()),
+    );
+    (got.map_err(|e| e.kind()), calls, lines)
+}
+
+#[test]
+fn b823_a_refused_connect_is_not_retried() {
+    use std::io::ErrorKind::ConnectionRefused;
+    let (got, calls, lines) = b823_run(&[Err(ConnectionRefused), Ok(())]);
+    assert_eq!(got, Err(ConnectionRefused));
+    assert_eq!(calls, 1);
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn b823_a_timed_out_connect_is_retried_once() {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    for first in [TimedOut, WouldBlock] {
+        let (got, calls, lines) = b823_run(&[Err(first), Ok(())]);
+        assert_eq!(got, Ok(()), "{first:?}");
+        assert_eq!(calls, 2, "{first:?}");
+        assert_eq!(
+            lines,
+            [
+                "timing-sensitive test: connect to 127.0.0.1:4321 timed out after 10000 ms; \
+              retried once (connected)"
+            ]
+        );
+    }
+    // 2 回目も期限切れなら、誤りを返す（3 回目は無い）
+    let (got, calls, lines) = b823_run(&[Err(TimedOut), Err(TimedOut), Ok(())]);
+    assert_eq!(got, Err(TimedOut));
+    assert_eq!(calls, 2);
+    assert!(lines[0].contains("retried once (failed: "), "{lines:?}");
 }
 
 /// Proxy-Wasm のモジュールを読む veil の起動を待つ上限。debug ビルドの veil は wasm を最適化していない Cranelift で
@@ -485,7 +596,7 @@ pub const WASM_STARTUP: Duration = Duration::from_secs(120);
 /// `port` に接続できるようになるまで待つ。
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
     wait_until(timeout, || {
-        connect_local(port, Duration::from_millis(200)).is_ok()
+        connect_once(port, Duration::from_millis(200)).is_ok()
     })
 }
 

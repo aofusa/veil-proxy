@@ -1400,7 +1400,7 @@ fn b555_chunked_post(
     gzip: bool,
 ) -> (std::io::Result<usize>, Vec<u8>) {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let ae = if gzip {
         "Accept-Encoding: gzip\r\n"
@@ -1548,7 +1548,7 @@ fn b580_post_unread(
     extra: &str,
 ) -> (std::io::Result<usize>, Vec<u8>) {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
     let head = format!(
@@ -1728,7 +1728,7 @@ body = "ok"
     // veil 全体の本文の上限（`Content-Length` だけで断る。本文は送らない）
     {
         use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut s = connect(port).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s.write_all(
             b"POST /huge HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999\r\n\r\n",
@@ -1793,7 +1793,7 @@ fn b579_raw(port: u16, raw: &[u8]) -> Result<u16, String> {
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name)
         .map_err(|e| e.to_string())?;
-    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    let sock = connect(port).map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| e.to_string())?;
     let mut tls = rustls::StreamOwned::new(conn, sock);
@@ -2044,7 +2044,7 @@ body = "any-host"
     );
     let veil = spawn_config(dir.path(), ports, &config);
     let connect = || {
-        let s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let s = connect(ports.clear).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s
     };
@@ -2194,7 +2194,7 @@ fn b592_send_unread(
     body: &[u8],
 ) -> (std::io::Result<usize>, Vec<u8>) {
     let port = if tls { ports.tls } else { ports.clear };
-    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let sock = connect(port).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(15)))
@@ -2343,7 +2343,7 @@ body = "ok"
         listeners = listeners_toml(ports, &cert, &key),
     );
     let veil = spawn_config(dir.path(), ports, &config);
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+    let mut s = connect(ports.clear).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     // 64 KiB のチャンクの後ろに壊れたチャンク
     let mut req =
@@ -2465,7 +2465,7 @@ fn b600_head_fields(raw: &[u8]) -> (u16, Option<String>, Option<String>) {
 
 /// 平文か TLS（ALPN `http/1.1`）の接続（読み書きの期限 5 秒）
 fn b600_connect(port: u16, tls: bool) -> Box<dyn B592Stream> {
-    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let sock = connect(port).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -2788,7 +2788,7 @@ body = "smuggled-answer"
     // 対照: 本文を見出しと一緒に読み切った当たりは keep-alive。同じ書き込みの次の要求にちょうど 1 回答える（2 つの応答を
     // 読んだら送信側を閉じ、veil が閉じるまでに 3 つ目が来ないこと）
     {
-        let mut sock = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut sock = connect(ports.clear).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut first = req("GET", "/c/a", "", 5);
         first.extend_from_slice(b"hello");
@@ -2885,7 +2885,7 @@ body = "ok"
     cfg.max_fragment_size = Some(32);
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
-    let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+    let sock = connect(ports.tls).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(10)))
@@ -2996,7 +2996,7 @@ body = "ok"
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
         )
         .unwrap();
-        let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+        let sock = connect(ports.tls).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut b = rustls::StreamOwned::new(conn, sock);
@@ -4024,7 +4024,7 @@ fn b626r3_connect_alpn(
     Arc<Mutex<Vec<u8>>>,
     std::net::TcpStream,
 ) {
-    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let sock = connect(port).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -6350,7 +6350,7 @@ body = "ok"
     cfg.max_fragment_size = Some(32);
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
-    let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+    let sock = connect(ports.tls).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(30)))
@@ -6453,7 +6453,7 @@ body = "ok"
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
         )
         .unwrap();
-        let sock = std::net::TcpStream::connect(("127.0.0.1", ports.tls)).unwrap();
+        let sock = connect(ports.tls).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut b = rustls::StreamOwned::new(conn, sock);
@@ -7246,7 +7246,7 @@ upstream = "b651"
     // 3. 取り消し: 本文の途中で閉じる。上流が見出しを受け取った後に閉じ、veil が上流の接続を閉じた（要求を終えた）のを待つ
     for i in 0..2 {
         let path = format!("/b651-cancel-{i}");
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut c = connect(ports.clear).unwrap();
         c.write_all(
             format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789")
                 .as_bytes(),
@@ -7598,7 +7598,7 @@ upstream = "b699t"
     let veil = spawn_config(dir.path(), ports, &config);
     for group in ["c", "t"] {
         for i in 0..3 {
-            let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+            let mut s = connect(ports.clear).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let req = format!("GET /{group}/big-{i} HTTP/1.1\r\nHost: localhost\r\n\r\n");
             s.write_all(req.as_bytes()).unwrap();
@@ -7832,7 +7832,7 @@ fn b707_upload(
         B707Body::Stall => (8, 1, Duration::ZERO),
         B707Body::Pause => (2, 1024, Duration::from_millis(1500)),
     };
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     let framing = if chunked {
         "Transfer-Encoding: chunked".to_string()
     } else {
@@ -8120,7 +8120,7 @@ tls_ca = "{ca}"
         .into_iter()
         .map(|group| {
             std::thread::spawn(move || {
-                let s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+                let s = connect(ports.clear).unwrap();
                 let extra = if group == "su" {
                     "Accept-Encoding: gzip\r\n"
                 } else {

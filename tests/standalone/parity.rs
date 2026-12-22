@@ -176,8 +176,7 @@ pub fn fetch_until(
     let has = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle);
     match proto {
         Proto::H1 => {
-            let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear))
-                .map_err(|e| e.to_string())?;
+            let mut s = connect(ports.clear).map_err(|e| e.to_string())?;
             let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
             for (n, v) in headers {
                 req.push_str(&format!("{n}: {v}\r\n"));

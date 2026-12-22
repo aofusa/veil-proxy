@@ -775,7 +775,7 @@ fn b122_cleartext_waits_for_late_and_fragmented_first_bytes() {
     let veil = spawn_cleartext(dir.path(), port, "enable_secure_redirect = false");
 
     let get = |chunks: &[(&[u8], u64)]| -> String {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut s = connect(port).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         for (bytes, delay_ms) in chunks {
             std::thread::sleep(Duration::from_millis(*delay_ms));
@@ -804,7 +804,7 @@ fn b122_cleartext_waits_for_late_and_fragmented_first_bytes() {
 
     // 何も送らずに閉じる接続（TCP のヘルスチェック）を繰り返しても、その後の要求は通り WARN も出ない
     for _ in 0..5 {
-        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+        drop(connect(port).unwrap());
     }
     let resp = http1_get(port, "/index.html").expect("plain HTTP/1.1 after empty connections");
     assert_eq!(resp.status, 200, "{}", veil.log());
@@ -1040,7 +1040,7 @@ fn blocked_ips_apply_to_http3_and_l4() {
         }
     });
     let l4_echo = |port: u16| -> Option<Vec<u8>> {
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        let mut c = connect(port).ok()?;
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c.write_all(b"ping").ok()?;
         let mut got = [0u8; 4];
@@ -1362,7 +1362,7 @@ fn spawn_vds_control_plane(
         if let Ok(Some(st)) = guard.0.try_wait() {
             panic!("control plane exited: {st}");
         }
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if connect_once(port, Duration::from_millis(200)).is_ok() {
             return guard;
         }
         assert!(
@@ -2093,7 +2093,7 @@ path = "{www}"
         veil.log()
     );
     assert!(
-        connect_local(port, Duration::from_millis(200)).is_err(),
+        connect_once(port, Duration::from_millis(200)).is_err(),
         "listener opened before the initial snapshot; log:\n{}",
         veil.log()
     );
@@ -2104,7 +2104,7 @@ path = "{www}"
     let sent = std::time::Instant::now();
     let mut opened = false;
     let status = loop {
-        if connect_local(port, Duration::from_millis(100)).is_ok() {
+        if connect_once(port, Duration::from_millis(100)).is_ok() {
             opened = true;
         }
         if let Some(st) = veil.wait_exit(Duration::ZERO) {
@@ -4677,7 +4677,7 @@ fn wait_baseline_wasm_serving(veil: &mut VeilProcess, port: u16) {
         if let Some(status) = veil.wait_exit(Duration::ZERO) {
             break Some(format!("veil exited during startup: {status:?}"));
         }
-        match connect_local(port, Duration::from_secs(1)) {
+        match connect_once(port, Duration::from_secs(1)) {
             Ok(mut s) => {
                 accepted = true;
                 let _ = s.set_read_timeout(Some(BASELINE_IO_TIMEOUT));
@@ -5011,7 +5011,7 @@ path = "{www}"
     // 上限を超える数の接続を張る（受理されない分はバックログに残る）
     let mut held = Vec::new();
     for _ in 0..200 {
-        if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+        if let Ok(s) = connect_once(port, Duration::from_secs(2)) {
             held.push(s);
         }
     }
@@ -5080,7 +5080,7 @@ max_request_body_size = 1000
     );
     // 本文を送らずに最初の応答行を読む
     let first_line = |len: usize| -> String {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut s = connect(port).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(
             s,
@@ -5515,7 +5515,7 @@ path = "{www}"
     );
     // 落ちたら 20 秒待たずに分かるように、終了も見ながら待つ（修正前は起動中に 134 で abort した）
     wait_until(Duration::from_secs(20), || {
-        connect_local(port, Duration::from_millis(200)).is_ok()
+        connect_once(port, Duration::from_millis(200)).is_ok()
             || !matches!(veil.0.try_wait(), Ok(None))
     });
     assert!(
