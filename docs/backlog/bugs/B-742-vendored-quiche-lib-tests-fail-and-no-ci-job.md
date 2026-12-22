@@ -1,7 +1,7 @@
 # B-742: vendoring の quiche の lib の試験が 75 件落ちたままで、CI のどのジョブも quiche の試験を回していない
 
-**状態: 未着手（2026-12-21 起票。B-708 の 4 周目の後のまとめ役の確認〈part 0〉で、落ちる 75 件を分けて原因を確かめた。
-チケットだけ。直すのは別の作業）**
+**状態: 修正済み（2026-12-22。試験のビルドと試験のコードだけを直し、製品のコードの動きは変えていない。`ci.yml` と
+nightly の `quiche-lib` のジョブで関門にした）**
 
 ## 事象
 
@@ -43,41 +43,44 @@
 - 3 つの組を合わせて 75 件（同じ 75 件が、aofish で全部の試験を 20 回回したどの回でも落ち、それ以外は落ちなかった。B-708 の
   part 0）。
 
-## 試験を関門にするには（計画）
+## 直し方（2026-12-22）
 
-1. **A**: 試験のビルドだけ、TLS の文脈のグループを古典のもの（`X25519:P-256:P-384`）にする（上の確かめと同じ 1 か所。
-   `#[cfg(all(test, feature = "aws-lc-sys"))]`。製品のビルドは変わらない）。upstream の期待値はそのまま使える。ポスト量子の
-   既定の握手（2 つの Initial）は、試験の文脈ごとに外せる形（試験だけのスレッドローカルの旗など）にして、veil の試験を
-   1〜2 件足して確かめる（今は veil の HTTP/3 の E2E が既定のまま握手を通すことだけが確かめ）。
-2. **B**: veil が意図して変えた所なので、期待値を詰め合わせのある形に直す。送る順は 1 つのパケットの中のフレームの順として
-   残るので、パケットの並びでなく「パケットの中の STREAM フレームのストリームの順」で確かめる形にする（`#[ignore]` で外すと、
-   F-360・F-373 が頼る順を確かめる試験が無くなる）。直した所は README.veil.md の 1 に書く。
-3. **C**: `cfg!(feature = "aws-lc-sys")` の枝（12,307）を足す（upstream の `openssl` の枝と同じ形）。
-4. **証明書**: upstream 0.24.9 のパッケージの `examples/` の 4 つ（`cert.crt`・`cert.key`・`cert-big.crt`・`rootca.crt`）を
-   `third_party/quiche/examples/` に取り込み、由来を README.veil.md に書く（`Cargo.toml` の `include` は既に `/examples` を
-   含む。upstream のパッケージも同じものを配っている）。`cert.key` は upstream の公開の試験の鍵だが、秘密鍵の検出
-   （GitGuardian）に掛かるので、取り込む前に除外の設定を人が入れる。試験の中で作る（rcgen など）案は採らない:
-   `cert-big.crt` の大きさが握手のバイト数を決め、`limit_handshake_data` などの期待値が変わる。
-5. **lock**: `third_party/quiche` は workspace の外なので、ルートの `Cargo.lock` を写してからビルドする（製品と同じ依存の版で
-   試す。B-708 の確かめもこの形）。`third_party/quiche` 用の lock を別に置く案は、`cargo audit` の対象と更新の手間が増えるので
-   採らない。cargo はルートの `.cargo/config.toml` の `[env]` が効くよう `third_party/quiche` の中から呼ぶ（ルートから
-   `--manifest-path` で呼ぶと `[env]` が効かず、aws-lc-sys のリンクに失敗する）。
-6. **CI のジョブ**: `ci.yml` に「quiche（vendoring の lib の試験）」のジョブを足す（Linux・x86_64、`aws-lc-sys` feature。
-   `third_party/quiche/**` と `Cargo.lock` が変わった push・PR と nightly）。1〜5 の後は落ちる試験が 0 件になるので、1 件でも
-   落ちたら失敗にする。
-7. **手順**: [docs/dev/](../../dev/README.md) のビルドと試験の文書と README.veil.md の「追従手順」に、quiche を直したら lib の
-   試験を回すこと・落ちる試験を `#[ignore]` で黙らせないこと（外すなら理由を `#[ignore = "..."]` に書き、この票に足す）を書く。
+起票時の計画から変えたのは証明書の置き方だけ（リポジトリに取り込まず、試験の前に取り出す）。
 
-### 時間（2026-12-21、aofish の WSL。ほかの作業で load average 20 前後）
+- A（62 件）: `src/tls/mod.rs` の `Context::new` に `#[cfg(all(test, feature = "aws-lc-sys"))]` で鍵共有のグループを
+  `X25519:P-256:P-384` に絞る所を足した。ポスト量子の既定のままの握手は `tls::with_default_groups` で作る文脈で試す。
+- B（9 件。`stream_round_robin`・`stream_reprioritize`）: 1 つのパケットの中の STREAM フレームの並びの完全な一致と、後に
+  送る物が無いこと（`Err(Done)`）で確かめる形に直した。`#[ignore]` は使っていない。
+- C（4 件）: `cfg!(feature = "aws-lc-sys")` の枝（12,307）を足した。
+- 足した試験（各 3 つの輻輳制御）: `b742_default_groups_handshake_with_two_initials`（最初のフライトが Initial の 2 つ・
+  合意したグループが X25519MLKEM768・データが届く）、`b742_coalesced_stream_frames_follow_priority`（詰めたパケットの中の順が
+  urgency・非 incremental の ID の順・incremental の送った順）。
+- 証明書: `tools/release/quiche-lib-test.sh` が upstream の `quiche-0.24.9.crate` を取得し、SHA-256
+  （`ba053386c3a3b16441cb8a34574f91a9178fd3d813c0639514fcd8e4f274a44b`）を照合してから `examples/` の 4 つだけを
+  `third_party/quiche/examples/` へ取り出す（管理外。照合に失敗したら何も取り出さずに失敗）。
+- lock: 同じ台本がルートの `Cargo.lock` を `third_party/quiche` へ写し、cargo はその中から呼ぶ。
+- CI: `ci.yml` に `quiche-lib` のジョブ（push・PR のたび。パスの絞り込みはしない）、nightly にも同じジョブ、
+  `dev-check.yml` に `command=quiche-lib`（`filter`・`repeat` が効く）。
+
+## 確かめ（2026-12-22、GitHub の dev-check）
+
+| 実行 | 内容 | 結果 |
+|---|---|---|
+| 50967133247 | 直す前（台本と入口だけ足した木） | 1,230 件中 75 件が失敗（A 62・B 9・C 4） |
+| 50967584074 | 直した後の全部 | 1,236 件が通り、失敗 0・無視 0 |
+| 50967642568 | B の 9 件・C の 4 件を含む試験と足した試験の 21 件を 20 回 | 20 回とも通過 |
+| 50967637679 | 変異（`probe/b742-mut`: `peek_flushable` を `back()` にして送る順を逆にする 1 行） | 12 件中 12 件が順の断言で失敗 |
+
+### 時間（GitHub の `ubuntu-latest`。キャッシュ無し）
 
 | | 時間 |
 |---|---|
-| 試験のビルド（空の target から。aws-lc-sys の C のビルドを含む） | 87 秒 |
-| 試験の実行（1,231 件） | 約 10 秒 |
-| quiche の 1 ファイルを変えた後のビルド | 13 秒 |
+| 試験のビルド（aws-lc-sys の C のビルドを含む） | 約 50〜59 秒 |
+| 試験の実行（1,236 件） | 約 15 秒 |
+| ジョブの全体（apt・toolchain・入力の用意を含む） | 約 83〜100 秒 |
 
-GitHub の Linux のランナー（4 vCPU）は aofish より CPU が少ないので、空のキャッシュでビルド 3〜5 分ほど、rust-cache が効けば
-1 分ほどと見込む（ジョブを足した最初の実行で測って、この票に書く）。
+rust-cache が効くときの時間は測っていない（キャッシュは `ci.yml` の `quiche-lib` が main で保存してから効く。dev-check は
+保存しない）。aofish の WSL（2026-12-21、load average 20 前後）では空の target から 87 秒 + 実行約 10 秒。
 
 ## upstream への覚え書き（送らない。この票だけ）
 
@@ -90,4 +93,4 @@ GitHub の Linux のランナー（4 vCPU）は aofish より CPU が少ない�
 - [B-708](B-708-h3-stream-stopped-after-response-fin-not-collected.md)（part 0 でこの分け方を確かめた）
 - [F-360](../features/F-360-h3-response-priority-rfc9218.md)・[F-373](../features/F-373-h3-order-within-one-urgency-rfc9218.md)
   （B の試験が確かめる quiche の順に頼る）
-- `third_party/quiche/README.veil.md` の 1（詰め合わせ）・7（試験の 75 件）
+- `third_party/quiche/README.veil.md` の 1（詰め合わせ）・18（lib の試験と回し方）
