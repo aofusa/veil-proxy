@@ -574,8 +574,7 @@ fn b755_cut_short_body_is_not_ended_upstream() {
                 };
                 let limit = (end == End::ClientStalls).then_some(STALL_LIMIT);
                 let (ctx, st) = mesh(addr, proto, RouteTimeout::new(None, limit));
-                let (hold, _) = std::sync::mpsc::channel();
-                drive(down_h2, up_h2, ctx, st, hold, move |c| {
+                drive(down_h2, up_h2, ctx, st, (), move |c| {
                     if down_h2 {
                         h2_client(c, end, false, seen)
                     } else {

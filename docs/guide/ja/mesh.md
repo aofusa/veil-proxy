@@ -66,10 +66,11 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     いるエンドポイントの割合の上限で、これから外すものも数えます。Istio の既定の 10 % では、エンドポイントが 10 未満の
     サービスは 1 つも外しません。小さいサービスで外すには、DestinationRule の `maxEjectionPercent` を上げてください
     （2 つのエンドポイントの 1 つなら 50 など）。
-  - ルートの `timeout` は、要求を上流へ全部送り終えた時点から数えます。クライアントが本文を送る時間は含みません（Envoy と
-    同じです）。切れるとクライアントへ 504 を返し、外れ値検出ではそのエンドポイントの失敗に数えます。本文を送っている間は、
-    クライアントが送るのをやめればアイドルの上限（HTTP/1.1 は 300 秒、HTTP/2 は `[http2] stream_idle_timeout_secs`）で終え、
-    上流が `timeout` の長さのあいだ本文をまったく受け取らなければ、同じく 504 と失敗にします。
+  - ルートの `timeout` は、要求を上流へ全部送り終えた時点から数えます。クライアントが本文を送る時間は含みません。切れると
+    クライアントへ 504 を返し、外れ値検出ではそのエンドポイントの失敗に数えます。再試行をまたいで 1 つなので、前の試行から
+    引き継いだ `timeout` が切れたときは、その試行のエンドポイントの失敗に数えません。本文を送っている間は、クライアントが
+    送るのをやめればアイドルの上限（HTTP/1.1 は 300 秒、HTTP/2 は `[http2] stream_idle_timeout_secs`）で終えます。期限の
+    あるルートでは、上流が 300〜600 秒のあいだ本文をまったく受け取らなければ 504 で終えます（エンドポイントの失敗には数えません）。
 - セキュリティ: `AuthorizationPolicy`（HTTP・TCP）、`RequestAuthentication`（インラインの JWKS の JWT）。
   - パスは、ルート・RBAC・JWT の照合の前に 1 回だけ正規化し、正規化したパスを上流へ送ります（HCM の `normalize_path`・
     `merge_slashes`・`path_with_escaped_slashes_action`。既定は Istio の `BASE` と同じで、HCM が `normalize_path` を
@@ -152,9 +153,11 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 - タスク: Automatic mTLS・Restricting Access To Services・Per-Route Policy・Retries・Timeouts・Traffic Split・
   Circuit Breaking（failure accrual）。短い有効期間の証明書の更新、制御プレーンの再起動。
   - ルートの期限: `response` は要求を全部送り終えた時点から、`request` は要求の始まりから数え、両方を設定すれば両方が
-    効きます。`response` が切れると 504 を返し、エンドポイントの失敗に数えます。`request` が切れると、クライアントがまだ本文を
-    送っていれば 408、送り終えた後なら 504 を返し、エンドポイントの失敗に数えるのは本文の無い要求だけです（本文を送るのに
-    クライアントが使った時間と、上流が使った時間を分けられないため）。
+    効きます。`response` の動きは、上の Istio の `timeout` と同じです。`request` が切れると、クライアントがまだ本文を送って
+    いれば 408、送り終えた後なら 504 を返します。エンドポイントの失敗に数えるのは、最初の試行で、プロキシが転送を始めた
+    ときにクライアントの送るものが残っていなかった要求だけです（本文の無い要求と、本文〈64 KiB まで〉が既に届いていた
+    HTTP/1.1 の要求）。本文のある HTTP/2 の要求（gRPC の呼び出しを含みます）は数えないので、応答しないエンドポイントを
+    見つけるには `response` も設定してください。
   - failure accrual は linkerd2-proxy と同じに動きます。`max-failures` 回続けて失敗したエンドポイントには、罰の間、要求を
     送りません（罰は `min-penalty` から、探りが失敗するたびに倍で `max-penalty` まで。その `jitter-ratio` 倍までの
     ゆらぎを足します。足した合計は `max-penalty` を超えません）。罰が明けると 1 つの要求だけが探りとして届き、成功なら戻し（次の罰は `min-penalty` から）、
@@ -253,8 +256,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   （linkerd2-proxy は 1 つの応答を期限なしで待ちます）。結果にするのは探りの応答だけです（linkerd2-proxy は、探りの間に
   届いた、前に送った要求の応答も結果にします）。`unified` の failure accrual の成功率の側は実装せず、
   続けての失敗の側だけを使います。
-- ルートの期限（Istio・Linkerd）は、応答のヘッダが届くまでに効きます。Envoy と linkerd2-proxy は、応答の本文の時間も
-  制限します。
+- ルートの期限（Istio・Linkerd）は、応答のヘッダが届くまでに効きます。応答の本文にかかる時間は制限しません。
 - サービスの全部のエンドポイントが外れているとき、veil はその 1 つへ要求を送り続けます。linkerd2-proxy と、Istio が既定で
   パニックのしきい値を 0 にする（`minHealthPercent`）Envoy は、要求を失敗させます。
 - X.509 v1 のクライアント証明書は受け付けません（webpki）。Envoy（BoringSSL）は受け付けます。メッシュが発行する証明書は v3 です。
