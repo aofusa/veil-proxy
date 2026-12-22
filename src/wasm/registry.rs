@@ -183,6 +183,9 @@ impl ModuleRegistry {
     /// Create Wasmtime engine with pooling allocator
     fn create_engine(wasm_config: &WasmConfig) -> anyhow::Result<Engine> {
         let pooling = &wasm_config.defaults.pooling;
+        // 理由付き allow: 製品のエンジンの組み立て。OpenBSD のファイバーの設定は下で入れる。
+        // wasmtime-plain-engine-ok: the production engine; adds the OpenBSD fiber stack settings below
+        #[allow(clippy::disallowed_methods)]
         let mut config = wasmtime::Config::new();
 
         // Enable AOT compilation
@@ -570,6 +573,7 @@ mod tests {
         let path = dir.join("m.wasm");
         let legacy = dir.join("m.wasm.cwasm");
         std::fs::write(&legacy, b"legacy").unwrap();
+        // wasmtime-plain-engine-ok: compile and cache only; no guest code runs, so no fiber is created
         let engine = Engine::default();
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         let put = |text: &str, mtime: Option<std::time::SystemTime>| {

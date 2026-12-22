@@ -125,6 +125,9 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
 /// 止められ、試験のバイナリごと落ちる（B-52・B-634）。割り当ては既定の OnDemand のままにする（`with_host_stack` は
 /// プーリングでは効かない）。
 pub fn build_conformance_test_engine() -> anyhow::Result<wasmtime::Engine> {
+    // 理由付き allow: この関数が正しい入口の 1 つ。下で OpenBSD のファイバーの設定を入れる（B-828）。
+    // wasmtime-plain-engine-ok: this entry point adds the OpenBSD fiber stack settings below
+    #[allow(clippy::disallowed_methods)]
     let mut config = wasmtime::Config::new();
     config.async_support(true);
     #[cfg(target_os = "openbsd")]

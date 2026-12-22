@@ -25,6 +25,10 @@ disallowed-methods = [
     { path = "std::fs::remove_dir_all", reason = "ホットパス禁止（AGENTS.md）: 同期 FS。起動/リロード・専用スレッド・offload 内・テストのみ理由付き allow 可" },
     { path = "std::fs::OpenOptions::open", reason = "ホットパス禁止（AGENTS.md）: 同期 open。runtime の非同期 open / offload を使う。起動/リロード・専用スレッド・offload 内・テストのみ理由付き allow 可" },
     { path = "std::io::copy", reason = "ホットパス禁止（AGENTS.md）: 同期コピー。splice / 非同期 I/O を使う" },
+    # B-829: 素の設定のエンジン。`Default` の 2 つはトレイトのメソッドで指せないかもしれない（tools/lint/check-wasmtime-engine.py）
+    { path = "wasmtime::Config::new", reason = "OpenBSD requires MAP_STACK for fiber stacks: use ModuleRegistry::test_engine or build_conformance_test_engine; allow with a reason only where no fiber is used" },
+    { path = "wasmtime::Config::default", reason = "OpenBSD requires MAP_STACK for fiber stacks: use ModuleRegistry::test_engine or build_conformance_test_engine; allow with a reason only where no fiber is used" },
+    { path = "wasmtime::Engine::default", reason = "OpenBSD requires MAP_STACK for fiber stacks: use ModuleRegistry::test_engine or build_conformance_test_engine; allow with a reason only where no fiber is used" },
     { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "ホットパス禁止（AGENTS.md、B-107）: 同期 DNS（getaddrinfo）。runtime::dns::resolve を使う。起動時・専用スレッド・offload 内のみ理由付き allow 可" },
 ]
 
