@@ -586,6 +586,8 @@ fn upload(c: &mut TcpStream, down_h2: bool, body: Body) -> (u16, Duration) {
     let mut start = Instant::now();
     if body == Body::Slow {
         c.write_all(&first).unwrap();
+        // 理由付き allow: 試験のクライアントのスレッドで、本文の途中で止まる（データプレーンの外）
+        #[allow(clippy::disallowed_methods)]
         std::thread::sleep(PAUSE);
         start = Instant::now();
         c.write_all(&last).unwrap();
@@ -692,12 +694,12 @@ fn b777_stream_limit_counts_only_requests_without_a_body() {
 /// B-777: 本文の途中で全体の上限が過ぎれば 408（応答の窓が一緒に在っても）
 #[test]
 fn b777_stream_limit_while_the_client_sends_the_body() {
-    check_limits(None, Some(SHORT), Body::Stalled, true, (408, NOT_COUNTED));
+    check_limits(None, Some(SHORT), Body::Stalled, false, (408, NOT_COUNTED));
     check_limits(
         Some(LONG),
         Some(SHORT),
         Body::Stalled,
-        true,
+        false,
         (408, NOT_COUNTED),
     );
 }
