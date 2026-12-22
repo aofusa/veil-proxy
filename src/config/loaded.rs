@@ -958,7 +958,8 @@ pub(super) fn resolve_routes(
                 if cfg.tls.is_set() {
                     // B-516: どの upstream の誤りかを前に付ける（ファイルのパスは `intern` が付ける）
                     let tls = crate::upstream_tls::intern(&cfg.tls, ktls).map_err(|e| {
-                        io::Error::new(e.kind(), format!("[upstreams.{}]: {e}", shown(name)))
+                        let what = load_text(&e.to_string());
+                        io::Error::new(e.kind(), format!("[upstreams.{}]: {what}", shown(name)))
                     })?;
                     group = group.with_tls_client(tls);
                 }
@@ -1066,7 +1067,8 @@ fn warn_unused_cache_disk_path(stage: LoadStage, i: usize, route: &Route) {
         "{}: [route.cache] disk_path \"{}\" is not used: the disk cache is not available in this version, \
          so cached responses stay in memory (up to max_memory_size)",
         route_label(i, route),
-        dir.display()
+        // B-806: `disk_path` は VDS のスナップショットからも来る
+        load_text(&dir.display().to_string())
     );
     match stage {
         LoadStage::Startup | LoadStage::Reload => warn!("{}", msg),
@@ -1074,9 +1076,11 @@ fn warn_unused_cache_disk_path(stage: LoadStage, i: usize, route: &Route) {
     }
 }
 
-/// 組み立てられないルートの誤り（B-516）: `route[i] (host "…", path "…", method …): 元の誤り`。種類は元のまま
+/// 組み立てられないルートの誤り（B-516）: `route[i] (host "…", path "…", method …): 元の誤り`。種類は元のまま。元の誤りは
+/// 1 行にする（B-806。File のパスなど、VDS のスナップショット由来の文字列を含む）
 fn route_error(i: usize, route: &Route, e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", route_label(i, route)))
+    let what = load_text(&e.to_string());
+    io::Error::new(e.kind(), format!("{}: {what}", route_label(i, route)))
 }
 
 /// 読み込みの文に出すルートの名前（`route[i] (host "…", path "…", method …)`。B-516）
@@ -1669,6 +1673,13 @@ pub(super) fn check_capability_mode_reload(config: &Config) -> io::Result<()> {
             crate::connect_broker::Target::Unix(p) => a.index_of_unix(p).is_some(),
         });
         if !ok {
+            // B-806: 上流の URL の利用者名はホスト名の一部になる。誤りの文（ログ・NACK・管理 API）では伏せる
+            let t = match t {
+                crate::connect_broker::Target::Host(h) => crate::connect_broker::Target::Host(
+                    crate::config::without_userinfo(&h).into_owned(),
+                ),
+                other => other,
+            };
             return reject(format!(
                 "upstream {:?} is not in the connect allowlist fixed at startup",
                 t
@@ -1936,7 +1947,16 @@ fn bind_static_root(backend: Backend) -> Backend {
 /// 組み立てた Backend で有効になった機能（H2C・圧縮・バッファリング・キャッシュ）をログに出す（起動・リロードの
 /// 読み込みだけ）。B-516: 以前は `build_backend` の中にあり、要求の時の組み立てでも要求ごとに出ていた
 fn log_backend_features(route: &Route, backend: &Backend) {
+    for line in backend_feature_lines(route, backend) {
+        info!("{}", line);
+    }
+}
+
+/// [`log_backend_features`] が出す行（試験が文を確かめられるように分けた）。ルートは VDS のスナップショットからも来るので、
+/// URL は利用者名・パスワードを伏せ、URL・upstream の名前・パスは 1 行にして切る（B-806）
+fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
     fn proxy(
+        lines: &mut Vec<String>,
         kind: &str,
         name: &str,
         compression: &CompressionConfig,
@@ -1944,48 +1964,62 @@ fn log_backend_features(route: &Route, backend: &Backend) {
         cache: &cache::CacheConfig,
     ) {
         if compression.enabled {
-            info!(
+            lines.push(format!(
                 "Response compression enabled for {}: {} (gzip_level={}, brotli_level={})",
                 kind, name, compression.gzip_level, compression.brotli_level
-            );
+            ));
         }
         if buffering.is_enabled() {
-            info!(
+            lines.push(format!(
                 "Response buffering enabled for {}: {} (mode={:?}, max_memory={})",
                 kind, name, buffering.mode, buffering.max_memory_buffer
-            );
+            ));
         }
         if cache.enabled {
-            info!(
+            lines.push(format!(
                 "Proxy cache enabled for {}: {} (max_memory={}, ttl={}s)",
                 kind, name, cache.max_memory_size, cache.default_ttl_secs
-            );
+            ));
         }
     }
+    let mut lines = Vec::new();
     match (&route.action, backend) {
         (
             BackendConfig::Proxy { url, use_h2c, .. },
             Backend::Proxy(group, _, compression, buffering, cache, _),
         ) => {
+            let url = shown_url(url);
             if *use_h2c && !group.servers.first().is_some_and(|s| s.target.use_tls) {
-                info!("H2C (HTTP/2 over cleartext) enabled for backend: {}", url);
+                lines.push(format!(
+                    "H2C (HTTP/2 over cleartext) enabled for backend: {url}"
+                ));
             }
-            proxy("backend", url, compression, buffering, cache);
+            proxy(&mut lines, "backend", &url, compression, buffering, cache);
         }
         (
             BackendConfig::ProxyUpstream { upstream, .. },
             Backend::Proxy(_, _, compression, buffering, cache, _),
-        ) => proxy("upstream", upstream, compression, buffering, cache),
+        ) => proxy(
+            &mut lines,
+            "upstream",
+            &shown(upstream),
+            compression,
+            buffering,
+            cache,
+        ),
         (BackendConfig::File { path, .. }, _) => {
             if let Some(cache) = route.cache.as_ref().filter(|c| c.enabled) {
-                info!(
+                lines.push(format!(
                     "File cache enabled for path: {} (max_memory={}, ttl={}s)",
-                    path, cache.max_memory_size, cache.default_ttl_secs
-                );
+                    shown(path),
+                    cache.max_memory_size,
+                    cache.default_ttl_secs
+                ));
             }
         }
         _ => {}
     }
+    lines
 }
 
 /// 読み込み中の設定のディスク監視の既定値（F-272）。B-185: プロセス全体の値（`cache::configure_global_*`）は
@@ -2690,6 +2724,142 @@ mod b682_reload_tests {
         assert_ne!(server.as_deref(), Some(&b"b682-rejected"[..]));
         let via = crate::pool::via_header_value(crate::pool::ViaProto::Http11);
         assert_ne!(via.as_deref(), Some(&b"1.1 b682-rejected"[..]));
+    }
+}
+
+/// B-806: 設定・VDS 由来の URL・名前・パスが、読み込みのログと誤りの文に 1 行で、URL の利用者名を伏せて出る
+#[cfg(test)]
+mod b806_load_text_tests {
+    use super::*;
+
+    const SECRET: &str = "veil-b806-secret";
+
+    fn route(action: &str) -> Route {
+        toml::from_str(&format!(
+            "{action}\n[conditions]\npath = \"/*\"\n[compression]\nenabled = true\n\
+             [buffering]\nmode = \"full\"\n[cache]\nenabled = true\n"
+        ))
+        .expect("the test route parses")
+    }
+
+    fn assert_one_line(text: &str) {
+        assert!(!text.contains(['\n', '\r', '\u{1b}']), "{text:?}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    /// 「有効になった機能」のログの行（Proxy の URL・H2C・upstream の名前・File のパス）
+    #[test]
+    fn b806_backend_feature_lines_mask_escape_and_cut() {
+        let long = "y".repeat(500);
+        let proxy = route(&format!(
+            "[action]\ntype = \"Proxy\"\nuse_h2c = true\n\
+             url = \"http://{SECRET}@h:1/a\\nFAKE/{long}\""
+        ));
+        let backend = build_backend(&proxy, &HashMap::new(), false).expect("builds");
+        let lines = backend_feature_lines(&proxy, &backend);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for line in &lines {
+            assert_one_line(line);
+            assert!(line.contains("http://***@h:1/a\\nFAKE/yyy"), "{line}");
+            assert!(line.contains("yyy...") && line.len() < 250, "{line}");
+        }
+
+        let name = format!("u\nFAKE{long}");
+        let upstream = route(&format!(
+            "[action]\ntype = \"Proxy\"\nupstream = \"u\\nFAKE{long}\""
+        ));
+        let target = ProxyTarget::parse("http://127.0.0.1:1").expect("parses");
+        let groups = HashMap::from([(name, Arc::new(UpstreamGroup::single(target)))]);
+        let group_backend = build_backend(&upstream, &groups, false).expect("builds");
+        let lines = backend_feature_lines(&upstream, &group_backend);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            assert_one_line(line);
+            assert!(line.contains("upstream: u\\nFAKEyyy"), "{line}");
+            assert!(line.contains("yyy...") && line.len() < 250, "{line}");
+        }
+
+        // File のルートの行は `[route.cache]` だけを見る（Backend は使わない）
+        let file = route(&format!(
+            "[action]\ntype = \"File\"\npath = \"/srv/a\\nFAKE/{long}\""
+        ));
+        let lines = backend_feature_lines(&file, &backend);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_one_line(&lines[0]);
+        assert!(lines[0].contains("path: /srv/a\\nFAKE/yyy"), "{lines:?}");
+        assert!(lines[0].len() < 200, "{lines:?}");
+    }
+
+    fn resolve_error(body: &str) -> String {
+        let mut config: Config = toml::from_str(body).expect("the test config parses");
+        match resolve_routes(&mut config, LoadStage::Test, WatchDefaults::default()) {
+            Ok(_) => panic!("the routes were built"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// ルート・upstream の組み立ての誤り（起動・リロードのログ）は 1 行
+    #[test]
+    fn b806_build_errors_are_one_line() {
+        let upstream = resolve_error(
+            "[upstreams.\"u\\nFAKE\"]\nservers = [\"https://127.0.0.1:1\"]\n\
+             [upstreams.\"u\\nFAKE\".tls]\ntls_ca = \"/nonexistent/veil-b806\\nFAKE.pem\"\n",
+        );
+        assert_one_line(&upstream);
+        assert!(
+            upstream.starts_with("[upstreams.u\\nFAKE]: ") && upstream.contains("b806\\nFAKE.pem"),
+            "{upstream}"
+        );
+        let file = resolve_error(
+            "[[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\n\
+             path = \"/nonexistent/veil-b806\\nFAKE\"\n",
+        );
+        assert_one_line(&file);
+        assert!(file.contains("veil-b806\\nFAKE"), "{file}");
+    }
+
+    /// 検査の誤り（起動・リロード・`veil -t`）: upstream の名前は切り、ファイルのパスの改行はエスケープする
+    // 平文のリスナーの設定で組むので http2 feature が要る（B-607・B-660）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b806_validation_errors_are_one_line_with_cut_names() {
+        let error = |body: &str| {
+            let text = format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n{body}"
+            );
+            let config: Config = toml::from_str(&text).expect("the test config parses");
+            validate_config(&config).expect_err("rejected").to_string()
+        };
+        let long = "y".repeat(500);
+        for (body, want) in [
+            (
+                format!("[upstreams.\"u\\nFAKE{long}\"]\nservers = []\n"),
+                "has no servers configured",
+            ),
+            (
+                format!("[upstreams.\"u\\nFAKE{long}\"]\nservers = [\"http://{SECRET}@h:x\"]\n"),
+                "Invalid server URL in upstream",
+            ),
+            (
+                format!(
+                    "[upstreams.\"u\\nFAKE{long}\"]\nservers = [\"http://127.0.0.1:1\"]\n\
+                     [upstreams.\"u\\nFAKE{long}\".circuit_breaker]\nenabled = true\n\
+                     half_open_probes = 0\n"
+                ),
+                "circuit_breaker.half_open_probes",
+            ),
+        ] {
+            let e = error(&body);
+            assert_one_line(&e);
+            assert!(e.contains(want) && e.contains("u\\nFAKEyyy"), "{e}");
+            assert!(e.contains("yyy...") && e.len() < 500, "{e}");
+        }
+        let e = error(
+            "[[route]]\n[route.conditions]\npath = \"/*\"\n[route.action]\ntype = \"File\"\n\
+             path = \"/nonexistent/veil-b806\\nFAKE\"\n",
+        );
+        assert_one_line(&e);
+        assert!(e.contains("veil-b806\\nFAKE"), "{e}");
     }
 }
 

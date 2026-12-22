@@ -191,11 +191,7 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => urls.push(u),
             Err(e) => {
-                warn!(
-                    "[VDS] vds.server '{}': {}",
-                    crate::config::without_userinfo(s),
-                    e
-                );
+                warn!("[VDS] vds.server '{}': {}", crate::config::shown_url(s), e);
                 return;
             }
         }
@@ -208,8 +204,8 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
     let node = subscriber_node(crate::vds::node_id(&cfg), cfg.cluster.clone());
     info!(
         "[VDS] subscribing to {} (gRPC) as node '{}'",
-        servers.join(", "),
-        node.id
+        crate::vds::server_list_text(&servers),
+        crate::config::shown(&node.id)
     );
     let mut state = State::default();
     let initial = cfg.retry_initial_ms.max(50);
@@ -234,12 +230,15 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         )
         .await
         {
-            Ok(()) => info!("[VDS] stream to {} ended; reconnecting", servers[i]),
+            Ok(()) => info!(
+                "[VDS] stream to {} ended; reconnecting",
+                crate::config::shown_url(&servers[i])
+            ),
             Err(e) => {
                 // B-779: 制御プレーンが送った `grpc-message` を含み得る
                 warn!(
                     "[VDS] stream to {} failed: {}",
-                    servers[i],
+                    crate::config::shown_url(&servers[i]),
                     crate::config::single_line(&e, crate::config::MAX_ERROR_DETAIL_BYTES)
                 );
                 crate::vds::record_connection(false, Some(e));
@@ -303,7 +302,8 @@ async fn session(
         Err(last)
     })
     .await
-    .map_err(|_| format!("connect to {} timed out", addr))??;
+    // B-806: `addr` のホスト名は URL の利用者名を含み得る
+    .map_err(|_| format!("connect to {} timed out", crate::config::shown_url(&addr)))??;
     let _ = tcp.set_nodelay(true);
     set_keepalive(&tcp, cfg.keepalive_secs);
 

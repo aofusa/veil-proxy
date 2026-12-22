@@ -729,7 +729,9 @@ fn run_loop(files: FileThread) {
     crate::security::landlock_deny_files_current_thread("ACME issuance");
     info!(
         "[ACME] managing a certificate for {:?} via {}",
-        st.cfg.domains, st.cfg.directory_url
+        st.cfg.domains,
+        // B-806: URL の利用者名・パスワードは伏せる
+        crate::config::shown_url(&st.cfg.directory_url)
     );
     let mut retry = Duration::from_secs(5);
     while !crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -741,7 +743,12 @@ fn run_loop(files: FileThread) {
                     retry = Duration::from_secs(5);
                 }
                 Err(e) => {
-                    warn!("[ACME] issuance failed (retry in {:?}): {}", retry, e);
+                    // B-806: CA の応答の URL・値を含み得るので 1 行にする
+                    warn!(
+                        "[ACME] issuance failed (retry in {:?}): {}",
+                        retry,
+                        crate::config::bounded_line(&e, crate::config::MAX_ERROR_DETAIL_BYTES)
+                    );
                     sleep_interruptible(retry);
                     retry = (retry * 2).min(Duration::from_secs(3600));
                     continue;

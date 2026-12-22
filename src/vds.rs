@@ -33,8 +33,8 @@
 //! 手伝いのスレッド（`veil-vds-files`。Landlock の外）へ決まった頼みで渡す（`FileHelper`）。
 
 use crate::config::{
-    bounded_line, shown, single_line, truncate_with_ellipsis, without_userinfo, ConfigTextError,
-    MAX_ERROR_DETAIL_BYTES, MAX_SHOWN_BYTES, SHUTDOWN_FLAG,
+    bounded_line, shown, shown_url, single_line, truncate_with_ellipsis, without_userinfo,
+    ConfigTextError, MAX_ERROR_DETAIL_BYTES, MAX_SHOWN_BYTES, SHUTDOWN_FLAG,
 };
 use ftlog::{error, info, warn};
 use serde::Deserialize;
@@ -744,7 +744,7 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => any_tls |= u.tls,
             Err(e) => {
-                error!("[VDS] vds.server '{}': {}", without_userinfo(s), e);
+                error!("[VDS] vds.server '{}': {}", shown_url(s), e);
                 return InitialSnapshot::NotWaited;
             }
         }
@@ -753,7 +753,7 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
     if cfg.transport != "grpc" && cfg.transport != "rest" {
         error!(
             "[VDS] vds.transport must be \"grpc\" or \"rest\" (got \"{}\")",
-            cfg.transport
+            shown(&cfg.transport)
         );
         return InitialSnapshot::NotWaited;
     }
@@ -821,8 +821,18 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
     wait_initial_snapshot(wait)
 }
 
+/// 制御プレーンの一覧をログに出す形（B-806。`vds.server` の URL は利用者名・パスワードを含み得る）
+pub(crate) fn server_list_text(servers: &[String]) -> String {
+    servers
+        .iter()
+        .map(|s| shown_url(s))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn start_status(server: &str) {
-    update_status(|s| s.server = server.to_string());
+    // B-806: 状態は管理 API に出るので、URL の利用者名・パスワードを伏せて持つ
+    update_status(|s| s.server = without_userinfo(server).into_owned());
     #[cfg(feature = "metrics")]
     crate::metrics::vds_set_connected(false);
 }
@@ -883,8 +893,8 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
     let mut rot = ServerRotation::new(servers.len());
     info!(
         "[VDS] subscribing to {} as node '{}'",
-        servers.join(", "),
-        node
+        server_list_text(&servers),
+        shown(&node)
     );
     let mut version_info = String::new();
     let mut nonce = String::new();
@@ -960,7 +970,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
             Err(e) => {
                 warn!(
                     "[VDS] request to {} failed: {}",
-                    server,
+                    shown_url(server),
                     error_detail_text(&e)
                 );
                 record_connection(false, Some(e));
@@ -1040,10 +1050,11 @@ pub(crate) fn record_connection(connected: bool, error: Option<String>) {
 
 /// `server` から応答を受け取れた（接続中）。
 pub(crate) fn record_connection_to(server: &str) {
+    let server = without_userinfo(server);
     update_status(|s| {
         s.connected = true;
         if s.server != server {
-            s.server = server.to_string();
+            s.server = server.into_owned();
         }
     });
     #[cfg(feature = "metrics")]
@@ -3170,6 +3181,51 @@ mod tests {
             let nack = apply_overlay_file_side(bad_route(), &path).unwrap_err();
             assert!(!nack.contains(MARKER), "{nack}");
         }
+    }
+
+    /// B-806: 購読の開始などのログに出す制御プレーンの一覧は、利用者名を伏せて 1 行にして切る
+    #[test]
+    fn b806_server_list_in_logs_is_masked_and_one_line() {
+        let servers = [
+            "https://veil-b806-token@cp:1/a\nFAKE".to_string(),
+            format!("http://cp2/{}", "y".repeat(500)),
+        ];
+        let text = server_list_text(&servers);
+        assert!(
+            !text.contains("veil-b806") && !text.contains('\n'),
+            "{text:?}"
+        );
+        assert!(
+            text.starts_with("https://***@cp:1/a\\nFAKE, http://cp2/yyy"),
+            "{text}"
+        );
+        assert!(text.ends_with("...") && text.len() < 150, "{text}");
+    }
+
+    /// B-806: 管理 API の状態の `server` は URL の利用者名・パスワードを出さない。状態はプロセスで 1 つなので、子プロセスで
+    /// 確かめる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b806_status_server_has_no_userinfo() {
+        const CHILD_ENV: &str = "VEIL_B806_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let server = || {
+                let json: Value = serde_json::from_str(&status_json()).unwrap();
+                json["server"].as_str().unwrap().to_string()
+            };
+            start_status("https://veil-b806-token@cp:1");
+            assert_eq!(server(), "https://***@cp:1");
+            record_connection_to("https://veil-b806-u:p/w@cp2");
+            assert_eq!(server(), "https://***@cp2");
+            record_connection_to("http://cp3:2");
+            assert_eq!(server(), "http://cp3:2");
+            return;
+        }
+        crate::security::landlock_child::run(
+            "vds::tests::b806_status_server_has_no_userinfo",
+            (CHILD_ENV, std::path::Path::new("1")),
+            Duration::from_secs(120),
+        );
     }
 
     /// B-779: 資源の名前の制御文字は断る（名前は読み込みのログに出るので、偽の行を足せた）

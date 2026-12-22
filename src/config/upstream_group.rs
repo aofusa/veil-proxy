@@ -311,7 +311,9 @@ impl UpstreamServer {
             self.healthy.store(true, Ordering::SeqCst);
             info!(
                 "Upstream {}:{} is now healthy",
-                self.target.host, self.target.port
+                // B-806: URL の利用者名はホスト名の一部になる。改行も `ProxyTarget::parse` を通る
+                crate::config::shown_url(&self.target.host),
+                self.target.port
             );
         }
     }
@@ -326,7 +328,8 @@ impl UpstreamServer {
             self.healthy.store(false, Ordering::SeqCst);
             warn!(
                 "Upstream {}:{} is now unhealthy",
-                self.target.host, self.target.port
+                crate::config::shown_url(&self.target.host),
+                self.target.port
             );
         }
     }

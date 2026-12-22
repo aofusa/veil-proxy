@@ -576,7 +576,9 @@ pub fn run_server(opts: ServerOptions) -> bool {
             });
             info!(
                 "OpenTelemetry enabled: exporting to {} (interval: {}s)",
-                otel.endpoint, otel.batch_interval_secs
+                // B-806: URL の利用者名・パスワードは伏せる
+                crate::config::shown_url(&otel.endpoint),
+                otel.batch_interval_secs
             );
         }
     }
