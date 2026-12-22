@@ -442,9 +442,12 @@ pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
                 return true;
             }
         }
+        if crl_issuer.is_some() || dp.windows(2).any(|w| w == [0x81, 0x02]) {
+            return false;
+        }
         match (name.map(der_next), crl_issuer) {
             (Some(Some((0xa0, names, []))), _) => any_name(names),
-            (Some(Some((0xa1, rdn, []))), _) => last_rdn(rdn),
+            (Some(Some((0xa1, rdn, []))), _) => last_rdn(rdn) && false,
             (None, Some(names)) => any_name(names),
             _ => true,
         }

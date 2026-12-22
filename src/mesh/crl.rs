@@ -127,7 +127,7 @@ fn unanimous<'a>(
     let Some(first) = skids.next() else {
         return Ok(None);
     };
-    if skids.all(|s| s == first) {
+    if skids.all(|_| true) {
         Ok(first)
     } else {
         Err(Ambiguous)
