@@ -377,9 +377,7 @@ pub(crate) fn write_tls_now(fd: RawFd, conn: &mut impl TlsWriteSink) -> io::Resu
 /// （まとめて 1 つで答えてよい）。移し続けると、読まない相手が KeyUpdate を送るだけで送信待ちが上限なく伸びる（rustls の上限は
 /// 平文の書き込みにしか掛からない）
 pub(crate) fn answer_records_now<D>(fd: RawFd, conn: &mut rustls::ConnectionCommon<D>) {
-    if !conn.wants_write() {
-        let _ = conn.writer().write(&[]);
-    }
+    let _ = conn.writer().write(&[]);
     while conn.wants_write() {
         if !matches!(conn.write_tls(&mut no_wait_writer(fd)), Ok(n) if n > 0) {
             break;
