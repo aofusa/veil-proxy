@@ -178,6 +178,27 @@ phase replaces the upstream response. The phase is skipped for `HEAD`, `1xx`, `2
 responses of such routes are not stored in `[route.cache]` (a cache hit would skip the filter). Routes without such a module
 keep streaming responses.
 
+The response phases also run in Proxy-Wasm order (headers, then body) on every protocol. When a body phase follows,
+`on_http_response_headers` sees the `content-length` and `content-encoding` of the upstream response (not the length of a
+replaced body, and no encoding added by veil; for HTTP/3 clients of an HTTP/1.1 upstream veil does not pass the
+`content-length` to the filter), and `[route.compression]` decides whether to compress from the
+`content-type` and `content-encoding` that the header phase leaves. Changes that `on_http_response_body` makes to the
+response headers do not reach the client, although the host call returns `Ok`; change headers in
+`on_http_response_headers`.
+
+The `end_of_stream` of `on_http_response_headers` tells a module whether its body phase follows: it is `false` when the
+module has `allow_response_body_read = true` and the response gets a body phase, and `true` otherwise. It is therefore
+`true` even though the response has a body for a module without that capability (whatever the other modules of the route
+have), for gRPC responses over HTTP/2 upstreams, for static files, and for a response spilled to `disk_buffer_path`.
+Unlike Envoy, an upstream response with `Content-Length: 0` gets `false`, followed by a body phase with an empty body.
+
+A filter that returns `Pause` from `on_http_response_headers` to decide on the body must do so only when
+`end_of_stream` is `false`; the body phase then continues, rewrites or rejects the response. As in Envoy, the body phase
+also decides after a `dispatch_http_call` whose callback neither resumes the response nor sends a local response:
+`Continue` from the body phase (the default of the Rust SDK) lets the response through. A filter that has to hold the
+response back sends a local response, or returns `Pause` from the body phase as well (an `unsupported_pause` failure,
+handled by `failure_policy`).
+
 On HTTP/1.1 the connection stays open after a filter's local response (`send_local_response`), and a request that
 was pipelined behind the body is served next. If the `connection` header the filter passes has the token `close`, veil
 sends `Connection: close` and closes the connection after the response instead; other `connection` tokens are dropped,
@@ -545,11 +566,13 @@ Each failure counts in `veil_wasm_failures_total{filter, phase, reason, action}`
 `Pause` is honored when veil can wait for what the filter waits for: a `dispatch_http_call` made in any phase
 (resolved inline, see [External Service Integration](#external-service-integration-http-calls)), or the request body
 when `on_http_request_headers` returns `Pause` before the body (`end_of_stream = false`) and the module reads the body
-(`allow_request_body_read`); the same for the response. A `Pause` that waits for a `proxy_grpc_call`/`proxy_grpc_stream`,
+(`allow_request_body_read`); the same for the response (`on_http_response_headers` with `end_of_stream = false` and
+`allow_response_body_read`). A `Pause` that waits for a `proxy_grpc_call`/`proxy_grpc_stream`,
 or that has nothing to wait for, is an `unsupported_pause` failure. After a `dispatch_http_call`, the request goes on
 only when `proxy_on_http_call_response` resumes it (`resume_http_request`, i.e. `proxy_continue_stream`) or sends a
 local response; a filter that does neither, or that still has calls pending after `max_http_calls` rounds, stays paused
-and is handled as above. WebSocket upgrades (HTTP/1.1 and the extended CONNECT of
+and is handled as above. A response-headers `Pause` on a response with a body phase is instead settled by the body phase
+(see [Filter Phases by Protocol](#filter-phases-by-protocol)). WebSocket upgrades (HTTP/1.1 and the extended CONNECT of
 HTTP/2 and HTTP/3) run no body phase, so `on_http_request_headers` sees `end_of_stream = true` there.
 
 L4 network filters (`[[l4]] wasm_modules`) follow the same `failure_policy`: under `fail_closed` (the default) a failing

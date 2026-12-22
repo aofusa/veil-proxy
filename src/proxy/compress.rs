@@ -294,7 +294,7 @@ pub(super) async fn transfer_response_with_compression(
 
                 // ヘッダーを修正（remove_response_headers・add_response_headers・Alt-Svc・Wasm・CORS）。1 本のバッファへ
                 // 直接書く（以前は Wasm のあるルートでヘッダの行ごとに `format!` と `Vec` を作って連結していた）
-                let modified_headers = match finish_h1_upstream_head(
+                let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
                     close,
@@ -477,26 +477,65 @@ pub(super) fn set_h1_content_length(head: &mut Vec<u8>, len: usize) {
     if !head.ends_with(b"\r\n\r\n") {
         return;
     }
-    let mut out = Vec::with_capacity(head.len() + 24);
-    let mut first = true;
-    for line in head[..head.len() - 2].split_inclusive(|&b| b == b'\n') {
-        if !first {
-            let name = line.split(|&b| b == b':').next().unwrap_or(b"");
-            let name = name.trim_ascii();
-            if name.eq_ignore_ascii_case(b"content-length")
-                || name.eq_ignore_ascii_case(b"transfer-encoding")
-            {
-                continue;
-            }
-        }
-        first = false;
-        out.extend_from_slice(line);
-    }
-    out.extend_from_slice(b"Content-Length: ");
+    remove_h1_lines(head, &[b"content-length", b"transfer-encoding"]);
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(b"Content-Length: ");
     let mut n = itoa::Buffer::new();
-    out.extend_from_slice(n.format(len).as_bytes());
-    out.extend_from_slice(b"\r\n\r\n");
+    head.extend_from_slice(n.format(len).as_bytes());
+    head.extend_from_slice(b"\r\n\r\n");
+}
+
+/// HTTP/1.1 の応答ヘッダ（空行まで）から、名前が `names`（小文字）のどれかの行を除く（ステータス行と空行は残す）
+#[cfg(feature = "wasm")]
+fn remove_h1_lines(head: &mut Vec<u8>, names: &[&[u8]]) {
+    let mut out = Vec::with_capacity(head.len() + 24);
+    for (i, line) in head.split_inclusive(|&b| b == b'\n').enumerate() {
+        let name = line
+            .split(|&b| b == b':')
+            .next()
+            .unwrap_or(b"")
+            .trim_ascii();
+        if i == 0 || !names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            out.extend_from_slice(line);
+        }
+    }
     *head = out;
+}
+
+/// 応答ヘッダの段を通した HTTP/1.1 の head（空行まで）と溜めた本文に、Wasm の応答本文の段と圧縮をかける（F-285）。
+/// 戻り値は `Content-Length` を付け直した head と、送る本文
+#[cfg(feature = "wasm")]
+pub(super) async fn wasm_filter_h1_body(
+    mut head: Vec<u8>,
+    body: Bytes,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+) -> Result<(Vec<u8>, Bytes), crate::wasm::LocalResponse> {
+    let body = wasm_filter_response_body(wasm_modules, body).await?;
+    let (ct, ce) = super::buffered::h1_head_content_type_encoding(&head);
+    let body = match compression.should_compress(
+        client_encoding,
+        ct.as_deref(),
+        Some(body.len()),
+        ce.as_deref(),
+    ) {
+        Some(enc) => {
+            // 圧縮するのは `Content-Encoding` が無い・`identity` のときだけ（後者の行は落とす）
+            if ce.is_some() {
+                remove_h1_lines(&mut head, &[b"content-encoding"]);
+            }
+            add_h1_content_encoding(&mut head, enc);
+            Bytes::from(crate::static_response::compress_body(
+                &body,
+                enc,
+                compression,
+            ))
+        }
+        None => body,
+    };
+    set_h1_content_length(&mut head, body.len());
+    Ok((head, body))
 }
 
 /// HTTP/1.1 の応答ヘッダへ `Content-Encoding` と `Vary: Accept-Encoding` を足す（F-285 の溜めた本文の圧縮）
@@ -518,9 +557,10 @@ pub(super) fn add_h1_content_encoding(head: &mut Vec<u8>, enc: AcceptedEncoding)
     head.extend_from_slice(b"\r\nVary: Accept-Encoding\r\n\r\n");
 }
 
-/// 空行まで含む HTTP/1.1 の応答ヘッダに Wasm の `on_http_response_headers` をかける（モジュールが無ければそのまま）
+/// 空行まで含む HTTP/1.1 の応答ヘッダに Wasm の `on_http_response_headers` をかける（モジュールが無ければそのまま）。
+/// `BODY_PHASE` は `h1_wasm_response_head` と同じ（B-758）
 #[cfg(feature = "wasm")]
-async fn wasm_on_full_head(
+async fn wasm_on_full_head<const BODY_PHASE: bool>(
     head: Vec<u8>,
     status: u16,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -531,14 +571,16 @@ async fn wasm_on_full_head(
     let mut lines = head;
     lines.truncate(lines.len() - 2);
     let mut out =
-        super::sendfile::h1_wasm_response_head::<true>(lines, status, wasm_modules).await?;
+        super::sendfile::h1_wasm_response_head::<true, BODY_PHASE>(lines, status, wasm_modules)
+            .await?;
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }
 
 /// 上流の応答のヘッダ（ステータス行から空行まで）をクライアントへ返す形にし（`render_response_head`）、Wasm の
 /// `on_http_response_headers`（B-268）と CORS（F-273）をかける。`buffering = "full"` の経路が使う（B-267）。
-pub(super) async fn finish_h1_upstream_head(
+/// `BODY_PHASE` は、呼び出し側がこの後に Wasm の応答本文の段を必ず呼ぶか（B-758。`wasm` の無いビルドでは使わない）
+pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
     raw: &[u8],
     status: u16,
     close: bool,
@@ -547,7 +589,7 @@ pub(super) async fn finish_h1_upstream_head(
 ) -> Result<Vec<u8>, super::sendfile::HeadLocal> {
     let head = render_response_head(raw, status, security);
     #[cfg(feature = "wasm")]
-    let head = wasm_on_full_head(head, status, wasm_modules).await?;
+    let head = wasm_on_full_head::<BODY_PHASE>(head, status, wasm_modules).await?;
     let mut head = head;
     // `[route.traffic.cors]` の実際の応答のヘッダ（F-273。CORS の無いルートは分岐だけ）
     crate::route_cors::apply_h1(&mut head, security);
@@ -812,7 +854,8 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     );
     // Wasm の `on_http_response_headers` は圧縮した後のヘッダに（B-268。区切りの行は元のまま残る）
     #[cfg(feature = "wasm")]
-    let new_headers = match wasm_on_full_head(new_headers, status_code, wasm_modules).await {
+    let new_headers = match wasm_on_full_head::<false>(new_headers, status_code, wasm_modules).await
+    {
         Ok(h) => h,
         // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読み切っている）
         Err(resp) => {
@@ -1049,6 +1092,22 @@ keep-alive: timeout=5\r\nCONNECTION: Keep-Alive, foo\r\nX-Connection-Id: 7\r\n\r
         );
     }
 
+    /// B-758: 長さの付け直しは元の区切りの行だけを除き、ステータス行・ほかの行・空行は残す
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b758_set_h1_content_length_replaces_the_framing_lines() {
+        let mut head =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\
+            Content-Encoding: identity\r\n\r\n"
+                .to_vec();
+        remove_h1_lines(&mut head, &[b"content-encoding"]);
+        set_h1_content_length(&mut head, 5);
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 5\r\n\r\n"
+        );
+    }
+
     /// B-360: `buffering = "full"` 等の経路の応答ヘッダも閉じるときだけ `Connection: close` になる
     #[test]
     fn finish_h1_upstream_head_marks_close() {
@@ -1057,7 +1116,7 @@ keep-alive: timeout=5\r\nCONNECTION: Keep-Alive, foo\r\nX-Connection-Id: 7\r\n\r
         let run = |close| {
             // Wasm のモジュールが無ければ await しないので、io_uring の無い環境でも回せる実行器で足りる
             futures::executor::block_on(async {
-                finish_h1_upstream_head(
+                finish_h1_upstream_head::<false>(
                     raw,
                     200,
                     close,
