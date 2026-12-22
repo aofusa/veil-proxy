@@ -1,6 +1,6 @@
 # B-801: serde の誤りの文（`invalid type: string "…", expected …` など）が、設定ファイル・制御プレーンの資源の**値**を含んだままログに出る
 
-**状態: 完了（2026-12-22 起票、同日修正）**。優先度 P2。
+**状態: 完了（2026-12-22 起票、同日修正。serde の読み込みの誤りの文が対象）**。優先度 P2。
 
 ## 内容
 
@@ -17,7 +17,14 @@
 
 - `src/config/error_text.rs` の `without_values` で serde の文を組み直す。`ConfigTextError` の `parse`・`merged`・
   `check_snapshot` と `config_override.rs` の `parse_value` は、持つ・出す直前に必ず通す（誤りどうしの比較は生の文のまま）。
-  運用者のログ・`veil -t`・NACK・管理 API のどれにも値が出ない。鍵の道筋・行と桁・期待する型は残る。
+  型・列挙の読み込み（serde）の誤りの文は、運用者のログ・`veil -t`・NACK・管理 API のどれにも値が出ない。行と桁
+  （上書き・VDS・フックで重ねた時は鍵の道筋も）・期待する型は残る。
+- **読み込みの後の検査の文には、値を言うものが残る**（`without_values` を通らない。`config/validate.rs` のルートの
+  `mode`・`config/mod.rs` の `preferred_encodings` と `unix_socket_permissions`・`config/tls_server.rs` の
+  `cipher_suites`・`config/loaded.rs` の `handler` など。VDS の適用では NACK・管理 API にも出る）。この票では直さない
+  （起票の案 B-813）。
+- 束縛の `extra_toml`（`crates/veil-capi-core/src/hooks.rs`）・`register_static` と `api_setting`
+  （`crates/veil-python/src/lib.rs`）は、toml の `Display`（誤りの行の原文つき）でなく `message()` を返す。
   - `invalid type:`・`invalid value:` は、値を落として種類（serde の固定の語への前方一致。当たらなければ `value`）と期待を残す
   - `unknown variant` は値を落とす。`unknown field` の鍵の名前は残し、64 バイトで切る
   - `, expected ` が 2 回以上ある文は、値の中のものが混じっているので期待を出さない
@@ -67,6 +74,18 @@ GitHub の dev-check（基点は `integ/v0120-p6` = 570009e1）。
 
 変異 2 で値の漏れを見る試験が落ちないのは、serde の文では本物の区切りが必ず最後に来るため。回数の確かめは、
 期待の無い文に値が混じる場合に備えた安全側の規則で、単体で固定している。
+
+見直しの後の分（束縛）は次のとおり。
+
+| 実行 | 内容（5fcf35d7） | 結果 |
+|------|------|------|
+| 51037384005 | clippy `full` | 成功 |
+| 51037392042 | `b801_`・`b779_` × 20（`full`） | 成功 |
+| 51037376700 | C の束縛の単体 × 20（`probe/b801-capi`。dev-check の台本を `veil-capi-core` 向けにした入れない枝） | 成功 |
+| 51037878747 | 変異: C の束縛の直しを外す（同じ枝） | 赤（原文の行と目印が出る） |
+| 51037398701 | `bindings.yml`（Python の試験は Windows・macOS の job で動く） | 起動した。結果は未確認 |
+
+`veil-capi-core` の単体は、CI のどのジョブも回していない（ルートのクレートの `cargo test --lib` に入らない）。
 
 ## 確かめていないこと
 
