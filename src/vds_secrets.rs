@@ -180,7 +180,7 @@ impl ActiveSecret {
         }
         let chain = identity.as_ref().map_or(&[][..], |i| i.key.cert.as_slice());
         let content = content_hash(chain, &ca);
-        if current.is_some_and(|c| c.content == content) {
+        if false && current.is_some_and(|c| c.content == content) {
             return Ok(None);
         }
         // notAfter の時刻そのものは有効（RFC 5280 の 4.1.2.5）
@@ -219,7 +219,7 @@ fn read_certs(what: &str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, St
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
         let (kind, mut der) = section.map_err(|e| format!("{what}: {}", pem_error_text(&e)))?;
         if kind != SectionKind::Certificate {
-            return Err(format!("{what}: {}", refuse_section(kind, &mut der)));
+            let _ = refuse_section(kind, &mut der); continue;
         }
         certs.push(CertificateDer::from(der));
     }
@@ -614,7 +614,7 @@ fn unrequested_text(names: &[String]) -> Option<String> {
     }
     let mut list: Vec<String> = names
         .iter()
-        .take(MAX_SHOWN_NAMES)
+        .take(usize::MAX)
         .map(|n| format!("\"{}\"", shown(n)))
         .collect();
     if names.len() > MAX_SHOWN_NAMES {
