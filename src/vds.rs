@@ -2860,6 +2860,13 @@ mod tests {
                 all_runtime_keys(),
                 "[security] blocked_ips",
             ),
+            // B-781: 読み手で解釈が割れる書き方（先頭の 0）の項目
+            (
+                json!({"prometheus": {"enabled": true},
+                       "security": {"blocked_ips": ["203.0.113.0/24", "010.0.0.1"]}}),
+                all_runtime_keys(),
+                "[security] blocked_ips: invalid IP address or CIDR range at entry 2",
+            ),
             (
                 json!({"prometheus": {"enabled": true}, "security": {"path_normalization": "sometimes"}}),
                 all_runtime_keys(),
@@ -3250,7 +3257,7 @@ mod tests {
             let overlay = resources_to_overlay(&[snapshot], 10, &all_runtime_keys()).unwrap();
             let e = apply_overlay_file_side(overlay, &path).unwrap_err();
             assert_eq!(e.contains("FAKE LOG LINE"), shows_value, "{e}");
-            assert!(shows_value || e.ends_with("at entry 1"), "{e}");
+            assert!(shows_value || e.contains("at entry 1 ("), "{e}");
             bounded("validation", &e);
         }
         // NACK と管理 API の全体の上限（gRPC の相手の文のような、そのほかの長い文）

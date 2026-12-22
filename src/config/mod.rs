@@ -1992,7 +1992,6 @@ mod blocklist_tests {
             (" 10.0.0.0/8\t", "10.0.0.0/8"),
             ("10.1.2.3/8", "10.0.0.0/8"),
             ("\n192.0.2.1 ", "192.0.2.1"),
-            ("192.000.002.001", "192.0.2.1"),
             ("192.0.2.1/32", "192.0.2.1/32"),
             ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
             ("::ffff:10.0.0.1", "10.0.0.1"),
@@ -2010,7 +2009,8 @@ mod blocklist_tests {
         let e = super::net_policy::normalize_ip_list("source_ip", &mut bad).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "source_ip: invalid IP address or CIDR range at entry 1"
+            "source_ip: invalid IP address or CIDR range at entry 1 \
+             (plain decimal octets and prefix length; no leading zeros or signs)"
         );
     }
 
@@ -2057,7 +2057,8 @@ mod blocklist_tests {
                 .to_string();
             assert_eq!(
                 e,
-                "[security] blocked_ips: invalid IP address or CIDR range at entry 2"
+                "[security] blocked_ips: invalid IP address or CIDR range at entry 2 \
+                 (plain decimal octets and prefix length; no leading zeros or signs)"
             );
             assert!(is_ip_blocked("203.0.113.5".parse().unwrap()), "{bad:?}");
             assert!(!is_ip_blocked("192.0.2.1".parse().unwrap()), "{bad:?}");

@@ -51,13 +51,12 @@ body = "ok"
 }
 
 /// ルートの条件の `source_ip`。拒否の応答を返すルートの項目が効かないと、後ろのルートへ流れる。
-/// 前後の空白のほか、検査は読めてルーターの文字列の解析では読めなかった表記（先頭の 0・IPv4 射影の CIDR）も確かめる。
+/// 前後の空白のほか、検査は読めてルーターの文字列の解析では読めなかった表記（IPv4 射影の CIDR）も確かめる。
 #[test]
 fn b781_source_ip_entries_accepted_by_validation_are_applied() {
     let entries = [
         r#"" 127.0.0.0/8 ""#,
         r#""\t127.0.0.1\n""#,
-        r#""127.000.000.001""#,
         r#""::ffff:127.0.0.0/104""#,
     ];
     let dir = tempfile::tempdir().unwrap();

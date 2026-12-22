@@ -1174,6 +1174,72 @@ mod b422_tests {
     }
 }
 
+// B-781: 読み手で解釈が割れる書き方は、どの IP の一覧でも読み込みの誤り。誤りの文は値を写さず、何番目の項目かを言う
+// 平文のリスナーの設定で組むので http2 feature が要る
+#[cfg(all(test, feature = "http2"))]
+mod b781_tests {
+    use super::*;
+
+    fn cfg(security: &str, conditions: &str, route_security: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [security]\n{security}\n\
+             [[route]]\n[route.conditions]\npath = \"/*\"\n{conditions}\n\
+             [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"ok\"\n\
+             [route.security]\n{route_security}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_ip_list_rejects_ambiguous_entries_without_echoing_them() {
+        // 直す前は 10 進の 10.231.7.9 として読めていた（`blocked_ips` 以外は効いていた）
+        for bad in ["010.231.7.9", "+10.231.7.9", "10.231.7.9/255"] {
+            let list = format!("[\"192.0.2.1\", \"{bad}\"]");
+            for (what, config) in [
+                (
+                    "[security] blocked_ips",
+                    cfg(&format!("blocked_ips = {list}"), "", ""),
+                ),
+                (
+                    "route 'route[0]' conditions.source_ip",
+                    cfg("", &format!("source_ip = {list}"), ""),
+                ),
+                (
+                    "route 'route[0]' security.allowed_ips",
+                    cfg("", "", &format!("allowed_ips = {list}")),
+                ),
+                (
+                    "route 'route[0]' security.denied_ips",
+                    cfg("", "", &format!("denied_ips = {list}")),
+                ),
+                (
+                    "route 'route[0]' security.trusted_proxies",
+                    cfg("", "", &format!("trusted_proxies = {list}")),
+                ),
+            ] {
+                let e = validate_config(&config).expect_err(what).to_string();
+                assert_eq!(
+                    e,
+                    format!(
+                        "{what}: invalid IP address or CIDR range at entry 2 \
+                         (plain decimal octets and prefix length; no leading zeros or signs)"
+                    ),
+                    "{bad}"
+                );
+            }
+        }
+        // 対照: 読める書き方は通る
+        let ok = "[\"192.0.2.1\", \" ::ffff:10.0.0.0/104 \"]";
+        validate_config(&cfg(
+            &format!("blocked_ips = {ok}"),
+            &format!("source_ip = {ok}"),
+            &format!("allowed_ips = {ok}\ndenied_ips = {ok}\ntrusted_proxies = {ok}"),
+        ))
+        .unwrap();
+    }
+}
+
 // B-550: 疑似ヘッダの名前の header 条件は設定の誤り（どの要求にも当たらない）
 // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
 #[cfg(all(test, feature = "http2"))]
