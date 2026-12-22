@@ -97,7 +97,7 @@ impl RespRx {
     pub(crate) fn recv(&self) -> impl Future<Output = Option<UpResp>> + '_ {
         poll_fn(|cx| {
             self.0
-                .poll_recv_or(cx, || Some(UpResp::Reset { retryable: false }))
+                .poll_recv_or(cx, || None)
         })
     }
 
