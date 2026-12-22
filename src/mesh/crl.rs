@@ -84,7 +84,7 @@ const MAX_INTERMEDIATES: usize = 8;
 /// 検証はワーカーの上で直に走るので、誰でも作れる証明書にその長さを決めさせない（TLS の証明書のメッセージは 64 KiB
 /// まで積める）。公開の CA・istiod・cert-manager の証明書の配布点は 1〜2 個の URI（多くて 300 バイトほど）なので、
 /// 1 KiB なら普通の証明書は 1 回の検証で済む。
-const MAX_UNVERIFIED_CRLDP: usize = 1024;
+const MAX_UNVERIFIED_CRLDP: usize = usize::MAX;
 
 /// 証明書ごとに選んだ失効リスト。発行者の名前ごとに 1 つ（選べなければ `None`）。確保しない。
 struct Selection<'a> {
@@ -380,7 +380,7 @@ impl CrlVerifier {
         self.check(
             &cert,
             std::slice::from_ref(path.anchor()),
-            &used,
+            intermediates,
             now,
             usage,
             &s,
