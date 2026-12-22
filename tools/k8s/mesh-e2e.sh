@@ -26,6 +26,14 @@ PASS=0
 ok()   { echo "  ok   $*"; PASS=$((PASS+1)); }
 bad()  { echo "  FAIL $*"; FAIL=1; }
 log()  { echo "== $*"; }
+# B-750: Gateway API の CRD が API に載る（Established）まで待つ。`kubectl apply` は CRD の登録を待たないので、直後に
+# その種類の資源を作ると「no matches for kind "HTTPRoute"」で落ちることがある（既に載っていれば、すぐ戻る）
+gateway_api_crds_ready() {
+  kubectl wait --for=condition=Established --timeout=120s \
+    crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
+    crd/httproutes.gateway.networking.k8s.io >/dev/null 2>&1 \
+    || echo "  warn Gateway API CRDs are not established after 120s" >&2
+}
 retry() { # retry <seconds> <command...>
   local t="$1"; shift
   local end=$((SECONDS + t))
@@ -755,6 +763,7 @@ EOF
   if ! kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
     kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml >/dev/null 2>&1
   fi
+  gateway_api_crds_ready
   # 生成されるゲートウェイの Deployment は ConfigMap のオーバーレイ（parametersRef）でイメージを差し替える
   local gimg="docker.io/istio/proxyv2:$ISTIO_VERSION"
   case "$gw_ann" in *proxyImage*) gimg="$VEIL_PROXY" ;; esac

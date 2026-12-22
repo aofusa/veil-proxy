@@ -69,6 +69,11 @@ install_mesh() {
         log "Linkerd を導入"
         # 近年の Linkerd は Gateway API の CRD を前提にする
         kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml >/dev/null
+        # B-750: CRD が API に載るまで待つ（apply は登録を待たない）
+        kubectl wait --for=condition=Established --timeout=120s \
+          crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
+          crd/httproutes.gateway.networking.k8s.io >/dev/null 2>&1 \
+          || echo "  warn Gateway API CRDs are not established after 120s" >&2
         linkerd install --crds | kubectl apply -f - >/dev/null || exit 1
         linkerd install | kubectl apply -f - >/dev/null || exit 1
       fi
