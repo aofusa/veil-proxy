@@ -84,7 +84,8 @@ whole process with `SIGSYS`, whichever thread made the call.
 > contains `..` but stays inside, when renames or mounts anywhere on the system keep coinciding with the lookup) is
 > resolved from the directory descriptors with `newfstatat` and `readlinkat`, which the allowlist, both container
 > profiles and the systemd `@system-service` set include; a custom profile without them gets 404 for such links
-> (`filter`) or stops the process (`strict`). Without `faccessat2`, file lookups for static files fail with `EPERM` and the requests get 404.
+> (`filter`) or stops the process (`strict`). Without `faccessat2`, file lookups for static files fail with `EPERM`
+> and the requests get 404.
 >
 > For `watch = true` on the static file caches ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)),
 > the allowlist and both container profiles also include `inotify_init1`, `inotify_add_watch` and
