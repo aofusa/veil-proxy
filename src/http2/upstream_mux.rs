@@ -71,6 +71,7 @@ const DELIVER_STALL_LIMIT: Duration = Duration::from_secs(300);
 const ERR_NO_ERROR: u32 = 0x0;
 const ERR_PROTOCOL: u32 = 0x1;
 const ERR_FLOW_CONTROL: u32 = 0x3;
+const ERR_STREAM_CLOSED: u32 = 0x5;
 const ERR_REFUSED_STREAM: u32 = 0x7;
 const ERR_CANCEL: u32 = 0x8;
 
@@ -871,7 +872,7 @@ fn refuse_connection(
 #[inline(always)]
 fn stream_data(g: &mut Inner, stream_id: u32, end_stream: bool, data: Vec<u8>) {
     match g.streams.get_mut(&stream_id) {
-        Some(st) if !st.is(ST_RESET | ST_TRACKED) => {
+        Some(st) if st.state == 0 => {
             if !data.is_empty() {
                 st.resp_queue.push_back(UpResp::Data(Bytes::from(data)));
             }
@@ -893,7 +894,18 @@ fn stream_data(g: &mut Inner, stream_id: u32, end_stream: bool, data: Vec<u8>) {
     }
 }
 
-/// [`stream_data`] の続き: 受信ウィンドウを数えているストリームと、断ったストリーム宛ての DATA。
+/// END_STREAM まで受けたストリームに、さらに DATA・HEADERS が届いた: RST_STREAM(STREAM_CLOSED) で断る（RFC 9113 §5.1。
+/// B-791）。受け終えた応答はそのまま渡し切り、正常に終える。断るのは 1 回だけ（以後は [`ST_RESET`] で読み捨てる）。
+#[cold]
+fn refuse_after_end(st: &mut StreamSlot, id: u32, out: &mut Vec<u8>, fenc: &FrameEncoder) {
+    st.state |= ST_RESET;
+    st.local_closed = true;
+    st.req_rx = None;
+    st.req_chunk = None;
+    out.extend_from_slice(&fenc.encode_rst_stream(id, ERR_STREAM_CLOSED));
+}
+
+/// [`stream_data`] の続き: 受信ウィンドウを数えているストリームと、終わった・断ったストリーム宛ての DATA。
 #[inline(never)]
 fn gated_data(
     st: &mut StreamSlot,
@@ -905,9 +917,12 @@ fn gated_data(
     fenc: &FrameEncoder,
 ) {
     let len = data.len() as u32;
-    if st.is(ST_RESET) {
-        // キャンセルした・断ったストリーム宛て: 接続ウィンドウだけ即座に返す。
+    if st.is(ST_RESET | ST_REMOTE_CLOSED) {
+        // キャンセルした・断ったストリーム宛てと、END_STREAM の後: 本文に足さず、接続ウィンドウだけ即座に返す。
         *conn_recv_delivered += len;
+        if !st.is(ST_RESET) {
+            refuse_after_end(st, id, out, fenc);
+        }
         return;
     }
     if st.recv_unacked + len > STREAM_RECV_WINDOW {
@@ -1161,7 +1176,11 @@ fn on_headers(
     let Some(st) = g.streams.get_mut(&stream_id) else {
         return Ok(());
     };
-    if st.is(ST_RESET) {
+    if st.is(ST_RESET | ST_REMOTE_CLOSED) {
+        // B-791: 終わった後のトレーラーも足さない（以前は 1 つごとに応答の列へ足していた）
+        if !st.is(ST_RESET) {
+            refuse_after_end(st, stream_id, &mut g.out, &g.fenc);
+        }
         return Ok(());
     }
     // B-318: 上流の応答のフィールドは名前が token、値に CR・LF・NUL が無いものだけ受ける（RFC 9113 §8.2.1。
@@ -3607,5 +3626,54 @@ mod tests {
             assert!(s.resp_rx.recv().await.is_none(), "one `Reset` only");
         });
         srv.join().unwrap();
+    }
+
+    /// B-791: END_STREAM の後に同じストリームへ届いた DATA とトレーラーは、応答に足さずに RST_STREAM(STREAM_CLOSED) で
+    /// 1 回だけ断る（RFC 9113 §5.1）。END_STREAM まで届いた応答は、そのまま正常に終わる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b791_frames_after_end_stream_are_refused() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for trailers_first in [false, true] {
+            let (client, server) = pair();
+            let srv = std::thread::spawn(move || {
+                let mut p = b790_peer(server);
+                let id = p.read_headers().0;
+                let mut out = Vec::new();
+                // 受け手が読まない間、ストリームは列に残りがあるので表に残る
+                b771_response(&mut p, &mut out, id, true);
+                let seen = b790_exchange(&mut p, out);
+                assert!(b790_resets(&seen).is_empty());
+                let mut out = Vec::new();
+                for i in 0..6 {
+                    if (i % 2 == 0) == trailers_first {
+                        let block = p.henc.encode(&[(b"x-late", b"1", false)]).unwrap();
+                        p.enc
+                            .encode_headers_into(&mut out, id, &block, true, true, None);
+                    } else {
+                        p.enc.encode_data_into(&mut out, id, b"late", i == 5);
+                    }
+                }
+                let seen = b790_exchange(&mut p, out);
+                assert_eq!(
+                    b790_resets(&seen),
+                    [(id, crate::http2::Http2ErrorCode::StreamClosed as u32)],
+                    "trailers first: {trailers_first}"
+                );
+            });
+            run(async move {
+                let mux = H2Mux::start(client, false, Duration::from_millis(200));
+                let s = b790_open(&mux);
+                b790_wait_dead(&mux).await;
+                let (got, end) = b790_read(&s).await;
+                assert!(got == b771_body(), "{} bytes", got.len());
+                assert!(end.is_none(), "trailers first {trailers_first}: {end:?}");
+            });
+            srv.join().unwrap();
+        }
     }
 }
