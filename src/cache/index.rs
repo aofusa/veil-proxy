@@ -631,6 +631,25 @@ mod tests {
         assert_eq!(new.memory_body().map(|b| &b[..]), Some(&[3u8; 100][..]));
     }
 
+    /// F-355: 断られる予約は、数を一瞬も動かさない（足してから戻す形だと、その間の数が上限を超え、ほかの予約も断られる）。窓は
+    /// 数 ns なので、断られるだけの予約を多くのスレッドで回し続け、どのスレッドからも動いて見えないことを確かめる
+    #[test]
+    fn a_refused_reservation_never_moves_the_count() {
+        let total = AtomicUsize::new(90);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200_000 {
+                        assert!(!reserve_memory(&total, 20, 100));
+                        assert_eq!(total.load(Ordering::Relaxed), 90);
+                    }
+                });
+            }
+        });
+        assert!(reserve_memory(&total, 10, 100));
+        assert_eq!(total.load(Ordering::Relaxed), 100);
+    }
+
     /// F-355: 上限は予約してから入れるので、多くのスレッドが同時に入れても使用量は上限を超えない（見張りのスレッドが
     /// 入れている間ずっと見る）。同時に全部を消しても数はずれない（`clear` は消したエントリの分だけ引く）
     #[test]

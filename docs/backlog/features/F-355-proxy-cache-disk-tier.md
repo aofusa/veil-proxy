@@ -108,6 +108,7 @@
 | `a_second_tier_on_the_directory_is_refused_by_the_lock` | 1 つのディレクトリに層は 1 つ（錠）。止めれば錠は空く |
 | `start_deletes_earlier_generations_and_leftovers`・`start_charges_what_it_cannot_delete_and_retries`・`start_is_not_ready_until_the_directory_was_listed` | 起動は前の世代・書きかけ・ほかの名前を消してから使える。消せない分は数え、消せたら返す |
 | `concurrent_reservations_stay_within_the_limits_and_return_to_zero` | 8 本のスレッドが予約・書き込み・公開・やめる・落とす・書き込みの失敗（注入）を重ねても、見張りのスレッドが見る予約の数は上限を一度も超えず、全部を落とせば 0 に戻り、ファイルも残らない |
+| `a_refused_reservation_never_moves_the_count`（`cache::disk` と `cache::index`） | 断られる予約は数を一瞬も動かさない（足してから戻す形を、4 本のスレッドで断られ続けて見つける。上の試験の見張りはこの窓〈数 ns〉を見つけられなかった） |
 | `refused_reservations_roll_back`・`abort_releases_the_reservation_and_deletes_the_temp`・`failed_writes_release_everything_and_back_off`・`a_failed_unlink_stays_charged_until_retried`・`a_failed_write_that_cannot_be_deleted_stays_charged`・`unlink_is_retried_without_new_jobs` | どの経路の後も数えた量が合う |
 | `no_partial_file_is_ever_visible`・`a_wrong_length_is_not_published`・`a_body_with_a_refused_chunk_is_never_published`・`create_never_writes_through_a_planted_name` | 書きかけは見えない・長さの違う本文は公開しない・書きかけの名前に置かれたファイルやリンクに書かない |
 | `open_refuses_a_truncated_file`・`open_refuses_a_replaced_or_foreign_file`・`open_refuses_a_symbolic_link` | 同一性の確かめ |

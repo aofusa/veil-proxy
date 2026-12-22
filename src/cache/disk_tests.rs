@@ -573,6 +573,25 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
     assert!(files_under(&t.root()).is_empty());
 }
 
+/// 断られる予約は、数を一瞬も動かさない（足してから戻す形だと、その間の数が上限を超え、ほかの予約も断られる）。窓は
+/// 数 ns なので、断られるだけの予約を多くのスレッドで回し続け、どのスレッドからも動いて見えないことを確かめる
+#[test]
+fn a_refused_reservation_never_moves_the_count() {
+    let total = AtomicU64::new(90);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..200_000 {
+                    assert!(!reserve(&total, 20, 100));
+                    assert_eq!(total.load(Ordering::Relaxed), 90);
+                }
+            });
+        }
+    });
+    assert!(reserve(&total, 10, 100));
+    assert_eq!(total.load(Ordering::Relaxed), 100);
+}
+
 /// 上限に入らない予約は何も残さない（先に取ったファイルの数も戻す）
 #[test]
 fn refused_reservations_roll_back() {
