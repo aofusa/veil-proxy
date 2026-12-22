@@ -1220,8 +1220,7 @@ impl Worker {
                     );
                 }
                 self.schedule_retry();
-                self.old_pending = true;
-                return;
+                Vec::new()
             }
         };
         self.old_pending = false;
