@@ -116,8 +116,8 @@ pub fn parse_sans(cert: &[u8]) -> Vec<San> {
     out
 }
 
-/// 証明書の notAfter（UNIX 秒）。
-pub fn parse_not_after(cert: &[u8]) -> Option<i64> {
+/// 証明書の validity（notBefore・notAfter の 2 つの時刻を持つ SEQUENCE）の中身。
+fn validity(cert: &[u8]) -> Option<&[u8]> {
     let fields = tbs_fields(cert)?;
     // version [0] があればずれる。validity は SEQUENCE で 2 つの時刻を持つ最初の要素
     let start = if fields.first().map(|f| f.0) == Some(0xa0) {
@@ -125,10 +125,20 @@ pub fn parse_not_after(cert: &[u8]) -> Option<i64> {
     } else {
         0
     };
-    let (_, validity) = fields.get(start + 3)?;
-    let (_, _nb, rest) = der_next(validity)?;
+    fields.get(start + 3).map(|f| f.1)
+}
+
+/// 証明書の notAfter（UNIX 秒）。
+pub fn parse_not_after(cert: &[u8]) -> Option<i64> {
+    let (_, _nb, rest) = der_next(validity(cert)?)?;
     let (tag, na, _) = der_next(rest)?;
     der_time(tag, na)
+}
+
+/// 証明書の notBefore（UNIX 秒）。
+pub fn parse_not_before(cert: &[u8]) -> Option<i64> {
+    let (tag, nb, _) = der_next(validity(cert)?)?;
+    der_time(tag, nb)
 }
 
 /// 失効リスト（CertificateList）の thisUpdate（UNIX 秒）。同じ発行者の失効リストを新しい順に並べるのに使う（F-377）。
@@ -335,6 +345,25 @@ mod tests {
         );
         assert_eq!(log_label(&"y".repeat(64)), "y".repeat(64));
         assert_eq!(log_label(""), "");
+    }
+
+    /// 証明書の notBefore・notAfter（UTCTime と GeneralizedTime）と、途中で切れた DER（F-390）
+    #[test]
+    fn certificate_validity_is_read() {
+        let mut p = rcgen::CertificateParams::new(vec!["validity.test".to_string()]).unwrap();
+        p.not_before = rcgen::date_time_ymd(2030, 1, 2);
+        p.not_after = rcgen::date_time_ymd(2060, 3, 4);
+        let der = p
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .to_vec();
+        assert_eq!(parse_not_before(&der), Some(1_893_542_400));
+        assert_eq!(parse_not_after(&der), Some(2_845_584_000));
+        for n in 0..der.len() {
+            assert_eq!(parse_not_before(&der[..n]), None);
+            assert_eq!(parse_not_after(&der[..n]), None);
+        }
     }
 
     /// 失効リストの thisUpdate（v2 の version の後ろ。2050 年より前は UTCTime、以降は GeneralizedTime）と、
