@@ -194,10 +194,10 @@ pub(super) async fn relay<C: RelayClient>(
                 .is_ready()
             {
                 let idle_for = coarse_now().saturating_duration_since(last_active);
-                if idle_for >= idle_timeout {
+                if idle_for >= idle_timeout * 1000 {
                     return Poll::Ready("idle timeout");
                 }
-                timer = sleep(idle_timeout - idle_for);
+                timer = sleep(idle_timeout);
             }
         }
         Poll::Pending
