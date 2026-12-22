@@ -8,7 +8,7 @@
 //!
 //! 守ること: 渡す並びには、発行者の名前ごとに高々 1 つの失効リストしか入れない。同じ発行者の名前の証明書が違う
 //! 失効リストを選んだとき（または片方だけが選べないとき）に両方を渡すと、`find` がある証明書に別の証明書の失効リスト
-//! （範囲の狭いもの）を当て、失効した証明書を通し得る。示された連鎖には、相手が何でも混ぜられる（[`CrlVerifier::verify`]）。
+//! （範囲の狭いもの）を当て、失効した証明書を通し得る。示された連鎖には、相手が何でも混ぜられる（`CrlVerifier::verify`）。
 
 use super::identity::PROVIDER;
 use crate::x509_san::{crldp_matches, parse_cert_crl_scope, parse_crl_scope, CertCrlScope};

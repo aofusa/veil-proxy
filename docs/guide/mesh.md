@@ -177,20 +177,17 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Certificate revocation lists (`crl` in a validation context, PEM given inline or as a file) are checked for client
   certificates on inbound connections and for server certificates on upstream connections. As with Envoy, every
   certificate in the chain except the trust anchor must be covered by a list from its issuer, and a certificate whose
-  issuer has no list fails; with `only_verify_leaf_cert_crl` only the leaf certificate is checked. A list past its next
-  update time fails the handshake. When several lists come from the same issuer, veil uses the one issued last
-  (`thisUpdate`) among the lists that cover all of the issuer's certificates (no `issuingDistributionPoint` naming a
-  distribution point). Lists partitioned by distribution point are used only for an issuer that has no such complete
-  list, and a warning names each issuer that has both kinds (its partitioned lists are not used). If the chosen list
-  is past its next update time the handshake fails, even when an older list from the same issuer is still current
-  (Envoy uses the older list). Envoy chooses a list for each certificate, so three cases differ: a certificate without
-  a CRL distribution point whose issuer has only partitioned lists is checked against the newest of them (Envoy
-  refuses it as outside the lists' scope); a certificate whose distribution point matches a newer partitioned list is
-  checked against its issuer's complete list instead (Envoy uses the newer list); and when two CAs share a name but
-  not a key and both publish lists, the certificates of the CA that did not issue the newest list are refused with a
-  list signature error (Envoy tells the lists apart by the authority key identifier). Keep one complete list per
-  issuer, use partitioned lists only for an issuer whose certificates all carry the distribution point, and give a
-  CA whose key is replaced a new name. An empty (or whitespace-only) list means no list:
+  issuer has no list fails; with `only_verify_leaf_cert_crl` only the leaf certificate is checked. As with
+  Envoy, veil chooses the list for each certificate: among the lists from the certificate's issuer (same name, and the
+  same authority key identifier when both the list and the certificate have one) whose scope covers the certificate, it
+  uses the one issued last (`thisUpdate`) that is valid now. A list whose `issuingDistributionPoint` names a
+  distribution point covers only certificates with a matching CRL distribution point (URI names are compared); a list
+  without one covers all of the issuer's certificates. The handshake fails when no list covers the certificate, or when
+  the only lists that do are past their next update time or not yet valid. Two cases are stricter than Envoy: a chain
+  in which two CA keys share one name and need different lists (a cross-signed CA certificate during a key replacement)
+  is refused unless the CA that issued the leaf certificate is itself a trust anchor, and a certificate without an
+  authority key identifier can be refused with a list signature error when two CAs of the same name publish lists.
+  An empty (or whitespace-only) list means no list:
   istio-agent always sends `ca-crl.pem`, which is empty when the CA publishes no list. A list file that cannot be read
   or parsed, and a list given in an environment variable, are rejected (NACK) and the previous trust anchors and lists
   stay in effect.
@@ -205,7 +202,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Every full handshake checks the list's signature once per checked certificate, which hashes the whole list, so the
   handshake cost grows with the size of the list: on one core of a recent desktop CPU, checking one certificate took
   about 0.04 ms without a list, about 0.1 ms with 1,000 entries and about 2 ms with 100,000 entries (5 MB of PEM), and
-  a list of 100,000 entries used about 40 to 60 MB of memory. Resumed handshakes do not check certificates: after
+  a list of 100,000 entries can use up to about 60 MB of memory. Resumed handshakes do not check certificates: after
   the trust anchors or lists change, sessions from before the change are not resumed, and for 20 seconds after a
   change the inbound side does not store new sessions.
 - Validation settings that veil does not check are rejected (NACK): a `trusted_ca` that is not inline (a file or an
