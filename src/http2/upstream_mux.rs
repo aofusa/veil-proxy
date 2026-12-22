@@ -627,8 +627,10 @@ pub(crate) trait MuxIo: AsyncReadRent + BufferedReadState + AsRawFd {
 
 #[cfg(not(veil_aio))]
 type SocketWriteFuture = crate::runtime::tcp::WriteFuture<SlicedIoBuf<Vec<u8>>>;
+/// FreeBSD の `aio`（既定で切）の書き込みの型は、ランタイムの外に出ていない
 #[cfg(veil_aio)]
-type SocketWriteFuture = crate::runtime::reactor::aio::AioWriteFuture<SlicedIoBuf<Vec<u8>>>;
+type SocketWriteFuture =
+    std::pin::Pin<Box<dyn Future<Output = BufResult<usize, SlicedIoBuf<Vec<u8>>>>>>;
 
 /// 本物の接続の書き込み
 pub(crate) enum MuxWrite {
@@ -643,7 +645,10 @@ impl MuxWrite {
     pub(crate) fn socket(io: &TcpStream, buf: Vec<u8>, at: usize) -> Self {
         let mut buf = SlicedIoBuf::new(buf);
         buf.advance(at);
-        Self::Socket(io.write(buf))
+        let write = io.write(buf);
+        #[cfg(veil_aio)]
+        let write = Box::pin(write);
+        Self::Socket(write)
     }
 
     #[inline]
