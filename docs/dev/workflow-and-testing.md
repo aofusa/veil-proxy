@@ -107,6 +107,16 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   その feature の組でビルドするだけ）。`os=windows` でも `no_default_features` は要らない。
 - 「届いたものを veil が読み終えた後」を作る試験は、socketpair で相手が書き終えた合図を受けた後、veil の側の端の受信の列が
   空になるのを `MSG_PEEK` で待つ（`pool::idle_tls_test_util::wait_until_read`。待つ長さで決めない。B-769）。
+- Wasm のエンジンを試験で作るときは、素の `wasmtime::Config`・`Engine::default()` から作って非同期の呼び出し（ファイバー）を
+  使わない。`ModuleRegistry::test_engine`（製品と同じ設定）か `build_conformance_test_engine`（ホスト関数だけを見る最小の
+  設定。OpenBSD では Pulley と `MAP_STACK` のスタックを入れる）を使う。素の設定のファイバーは、OpenBSD では切り替えた所で
+  SIGSEGV になり、単体試験のバイナリごと落ちる（結果の行が出ず、その後ろの試験は 1 本も走らない。B-52・B-634・B-828）。
+- BSD のゲストの段の合否は、段の戻り値でなく、集計の行（`ok=`・`bad=`）と `test result` の行の有無で見る。試験のバイナリが
+  信号で落ちると `error: test failed, to rerun pass --lib` だけが出る。その時は、終わっていなかった試験（`-- --list` の一覧と、
+  結果の出た試験の差）の先頭の数本を `--exact` で 1 本ずつ回すと、数分で特定できる（B-828）。
+- OpenBSD のゲストで、動いているプロセスに lldb を付けない（付けた所で相手が落ちる）。コアを読むデバッガ（egdb）を試験と
+  並べて回さない（ゲストが 10 分以上応答しなくなった）。ゲストへ複数行の台本を `bsd-vm.sh run` の引数で渡さない
+  （OpenBSD の ksh が引用を読めない。1 行の base64 にして送り、ゲストの中でファイルに戻して回す）。
 - 秘密が誤りの文・ログに写らないことを確かめる試験では、秘密の代わりの値を `veil-b<票の番号>-marker` の形にする
   （gitleaks の許可に入っている）。`secret = "…"`・`token: …` の形に、それらしい長い値を書くと、nightly の gitleaks が落ちる。
 - 試験の中の作り物の PEM（`-----BEGIN … PRIVATE KEY-----`）は、ソースの字面がその形にならないように書く（1 文字を `\x4b` の

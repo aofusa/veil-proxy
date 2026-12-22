@@ -180,6 +180,12 @@
   `config::without_userinfo` を通す（`shown_url` は 256 バイトまで）。名前は `shown`（64 バイト）、パスを含む読み込みの誤りの文は全体を `config::load_text`（1 行・4,096 バイト。
   `\` は Windows のパスのためにそのまま）に通す。ホスト名にも URL の userinfo と改行が入り得る（`ProxyTarget::parse`・
   `ctrl_http::parse_url` は userinfo をホスト名の一部にする）ので、ホスト名を出す所も同じ（B-806）。
+- 設定の IP・CIDR の項目は `CidrRange::parse_entry` で読む（検査と適用で同じ）。適用の側は、読めない項目を黙って
+  捨てない: `blocked_ips`・`source_ip` は誤り、`IpFilter::from_lists` は閉じる側へ倒す（B-781）。
+- 読み手で解釈が割れる書き方（先頭の 0・符号・長すぎる接頭辞）は、そろえて 1 つの読み方にせず、設定の誤りにする
+  （更新しただけで許可が広がる。先頭の 0 は 8 進と読む実装がある。B-781）。
+- 設定の文字列を別の読み手が解析する一覧（`source_ip`）は、読み込みで `normalize_ip_list` を通して表記をそろえる。
+  表記をそろえて当たる項目が増える変更は、許可に使う一覧で通る接続元が増えるので、利用者に見える変更に書く。
 - 制御プレーンから受けた秘密（証明書の鍵など）を持つ型は、`Debug` を手で書き（名前・長さ・指紋だけ。derive しない。
   `prost::Message` の derive は `Debug` も作るので、そのまま使わない）、`Clone` を付けず、受けたバッファを全部 `Drop` でゼロにする
   （証明書の欄に鍵が混ざって届くことがある。`vds_secrets::WipeOnDrop`。新しい `unsafe` を書かず `system::secure_zero` を使う）。

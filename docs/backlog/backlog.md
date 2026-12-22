@@ -1181,7 +1181,7 @@
 | B-778 | P2 | 未着手（2026-12-22 起票。B-728 の 2 巡目の見直しで、コードの読みで見つけた。再現はまだ。チケットだけ） | [bugs/B-778-mesh-early-upstream-response-during-body-becomes-503.md](bugs/B-778-mesh-early-upstream-response-during-body-becomes-503.md) | メッシュの中継で、上流が要求の本文の途中で早い応答（401・413 など）を返して閉じると、その応答を読まずに 503 と上流の失敗にする（クライアントに本当の応答が届かない・健全な上流を外せる） |
 | B-779 | P1 | 修正済み（2026-12-22、未リリース。v0.8.0〜v0.11.0） | [bugs/B-779-vds-nack-leaks-config-file-line-on-toml-error.md](bugs/B-779-vds-nack-leaks-config-file-line-on-toml-error.md) | 設定ファイルが構文の誤りで壊れている間に VDS のスナップショットが届くと、誤りの文に設定ファイルの**その行の原文**が入り、NACK で制御プレーンへ送られ、ログと管理 API（`/__admin/vds`）にも出る（秘密の値が漏れ得る） |
 | B-780 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-780-blocked-ips-linear-scan-per-accept.md](bugs/B-780-blocked-ips-linear-scan-per-accept.md) | `security.blocked_ips` の照合が線形走査（受理ごと・UDP の新しいセッションごとに全件をなめる。上限も無い） |
-| B-781 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-781-blocked-ips-entry-with-spaces-validated-but-ignored.md](bugs/B-781-blocked-ips-entry-with-spaces-validated-but-ignored.md) | `security.blocked_ips` の項目に前後の空白があると、検証は通るのに遮断されない（黙って捨てられる） |
+| B-781 | P2 | 直した（2026-12-22。fix/v0120-b781-blocked-ips-whitespace。IP・CIDR の項目の読み方を検査と適用で 1 つにし、適用の側は読めない項目を黙って捨てない。`conditions.source_ip` の IPv4 射影の CIDR が当たらない同じ形も直した。先頭の 0・符号・長すぎる接頭辞・`/255` は、そろえて読まず、全部の IP の一覧で設定の誤りにした） | [bugs/B-781-blocked-ips-entry-with-spaces-validated-but-ignored.md](bugs/B-781-blocked-ips-entry-with-spaces-validated-but-ignored.md) | `security.blocked_ips` の項目に前後の空白があると、検証は通るのに遮断されない（黙って捨てられる） |
 | B-782 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-782-reload-swaps-normalization-mode-before-routes.md](bugs/B-782-reload-swaps-normalization-mode-before-routes.md) | リロードは、パスの正規化のモードをルートの表より先に差し替えるので、両方を同時に変えた瞬間の要求は、新しいモードと古いルート（またはその逆）の組で判定され得る |
 | B-783 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-783-wasm-header-changes-in-body-stage-are-dropped.md](bugs/B-783-wasm-header-changes-in-body-stage-are-dropped.md) | Proxy-Wasm のフィルタが本文の段で変えたヘッダが、黙って捨てられる（`set_http_response_header` などは `Ok` を返すのに、応答・要求に届かない。Envoy では、ヘッダの段を Pause しておけば届く） |
 | B-784 | P4 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-784-h3-head-adds-content-length-zero-when-upstream-has-none.md](bugs/B-784-h3-head-adds-content-length-zero-when-upstream-has-none.md) | HTTP/3 の HEAD で、上流の応答に `content-length` が無いと、veil が `content-length: 0` を付ける |
@@ -1222,7 +1222,11 @@
 | B-819 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-819-crates-doctests-and-clippy-not-run-in-ci.md](bugs/B-819-crates-doctests-and-clippy-not-run-in-ci.md) | `crates/` の doctest と、`crates/` の試験コードの clippy が、CI で回っていない |
 | B-820 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-820-wasm-unit-tests-have-wall-clock-limit.md](bugs/B-820-wasm-unit-tests-have-wall-clock-limit.md) | Wasm の単体は、どれも 1 回のコールバックの実時間の上限（1 秒）を持ち、機械が止まると落ち得る |
 | B-821 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-821-e2e-free-port-overlaps-bsd-ephemeral-range.md](bugs/B-821-e2e-free-port-overlaps-bsd-ephemeral-range.md) | E2E の `free_port` の範囲が、FreeBSD・OpenBSD のエフェメラルの範囲と重なる |
+| B-822 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-822-metrics-and-admin-allowed-ips-unvalidated.md](bugs/B-822-metrics-and-admin-allowed-ips-unvalidated.md) | `[prometheus]`・`[admin]` の `allowed_ips` は検査が無く、読めない項目を黙って許可せず、IPv4 射影の接続元にも当たらない |
+| B-823 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-823-e2e-client-blocking-connect-has-no-timeout.md](bugs/B-823-e2e-client-blocking-connect-has-no-timeout.md) | E2E のクライアントが、期限なしのブロッキングの `connect(2)` を使う（OpenBSD のゲストで、確立済みの接続の `connect` が戻らず、試験が終わらなかった） |
 | B-824 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-824-h2-server-idle-timeout-rearmed-without-requests.md](bugs/B-824-h2-server-idle-timeout-rearmed-without-requests.md) | アイドルの期限が、要求を送らない PING・SETTINGS・平文の出ない TLS のレコードで張り直される |
+| B-828 | P1 | 直した（p7。OpenBSD のゲストで確かめ中） | [bugs/B-828-openbsd-unit-tests-sigsegv-plain-wasm-engine.md](bugs/B-828-openbsd-unit-tests-sigsegv-plain-wasm-engine.md) | OpenBSD: 単体試験のバイナリが SIGSEGV で落ちる（B-746 の試験の治具が素の設定の Wasm のエンジンでファイバーを使う） |
+| B-829 | P3 | 未着手 | [bugs/B-829-plain-wasmtime-config-guard.md](bugs/B-829-plain-wasmtime-config-guard.md) | 素の `wasmtime::Config` からエンジンを作る場所を clippy で止める（OpenBSD でだけ落ちる罠の再発防止） |
 
 ---
 
