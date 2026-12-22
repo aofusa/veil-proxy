@@ -2236,11 +2236,23 @@ mod tests {
         fails
     }
 
+    /// 「期限を待たずに抜けた」を見る待ちの期限。B-808: 期限を過ぎて抜けても同じ種類が返り得るので、種類に加えて
+    /// 「期限より前に戻った」を見る。期限は、機械が数秒止まっても届かない長さにする（短い上限を置かない）
+    const FAR_DEADLINE: Duration = Duration::from_secs(120);
+
     /// B-597: 最初のスナップショットの待ちは、適用・期限切れ・停止の要求を分けて返す。停止は適用より先に見る。
     #[test]
+    fn initial_wait_distinguishes_applied_timeout_and_stop() {
+        // B-808: 「すぐ抜ける」の上限（5 秒）は、待ちの刻みが延びる退行を見る。1 秒以上の止まりを見た試行だけやり直す
+        crate::test_timing::retry_on_stall(Duration::from_secs(1), initial_wait_cases);
+    }
+
+    /// [`initial_wait_distinguishes_applied_timeout_and_stop`] の 1 回分（状態とスレッドを毎回作る）
     // 理由付き allow: 試験の中で、印を立てる側のスレッドを少し遅らせる
     #[allow(clippy::disallowed_methods)]
-    fn initial_wait_distinguishes_applied_timeout_and_stop() {
+    fn initial_wait_cases() {
+        /// 待ちの途中の適用・停止に気付いて戻るまでの上限
+        const PROMPT: Duration = Duration::from_secs(5);
         // 期限切れ
         let state = (Mutex::new(InitialState::new()), Condvar::new());
         let stop = AtomicBool::new(false);
@@ -2270,13 +2282,15 @@ mod tests {
             s2.0.lock().unwrap().applied = true;
             s2.1.notify_all();
         });
+        let t = std::time::Instant::now();
         assert_eq!(
-            wait_initial_on(&state, &stop, Duration::from_secs(30)),
+            wait_initial_on(&state, &stop, FAR_DEADLINE),
             InitialSnapshot::Applied
         );
+        assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
         setter.join().unwrap();
 
-        // 待ちの途中で停止を求められる: 期限（30 秒）を待たずに抜ける
+        // 待ちの途中で停止を求められる: 期限を待たずに抜ける
         let state = (Mutex::new(InitialState::new()), Condvar::new());
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stop2 = std::sync::Arc::clone(&stop);
@@ -2286,10 +2300,10 @@ mod tests {
         });
         let t = std::time::Instant::now();
         assert_eq!(
-            wait_initial_on(&state, &stop, Duration::from_secs(30)),
+            wait_initial_on(&state, &stop, FAR_DEADLINE),
             InitialSnapshot::StopRequested
         );
-        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
         stopper.join().unwrap();
 
         // 停止の要求は適用より先に見る（止めるサーバの待ち受けを開かない）
@@ -2301,7 +2315,7 @@ mod tests {
         );
     }
 
-    /// B-658: 待ちの間に VDS のスレッドが終わったら（panic も）、期限（30 秒）を待たずに抜け、終わり方を返す。適用して
+    /// B-658: 待ちの間に VDS のスレッドが終わったら（panic も）、期限を待たずに抜け、終わり方を返す。適用して
     /// から終わったスレッドは適用を返し、停止の要求はどれより先に見る。以前はスレッドの終わりが待ちを起こさず、期限まで
     /// 待った。スレッドは本番と同じく `spawn_vds_thread_on` で作る（状態はこの試験のもの）
     #[test]
@@ -2326,10 +2340,10 @@ mod tests {
             let t = std::time::Instant::now();
             go_tx.send(()).unwrap();
             assert_eq!(
-                wait_initial_on(state, &stop, Duration::from_secs(30)),
+                wait_initial_on(state, &stop, FAR_DEADLINE),
                 InitialSnapshot::ThreadStopped { panicked: panics }
             );
-            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+            assert!(t.elapsed() < FAR_DEADLINE, "{:?}", t.elapsed());
         }
         // 適用してから終わった: 適用
         APPLIED.0.lock().unwrap().applied = true;

@@ -2015,6 +2015,16 @@ mod instance_reuse_tests {
 
     #[test]
     fn request_body_phase_sees_path_and_can_answer_or_rewrite() {
+        // B-808: 1 回のコールバックの実時間の上限（1 秒。設定で延ばせない）を機械の止まりが越えると、トラップして
+        // 本文の無い 503 になる。上限の半分以上の止まりを見た試行だけやり直す
+        crate::test_timing::retry_on_stall(
+            std::time::Duration::from_millis(500),
+            request_body_phase_case,
+        );
+    }
+
+    /// [`request_body_phase_sees_path_and_can_answer_or_rewrite`] の 1 回分（エンジンを毎回作る）
+    fn request_body_phase_case() {
         let Some(engine) = engine(true, None) else {
             eprintln!("wasm fixture missing; skipping");
             return;

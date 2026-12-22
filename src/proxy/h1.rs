@@ -4734,8 +4734,23 @@ mod b186_overflow_tests {
     /// 期限、ほかは固定の `READ_TIMEOUT`（30 秒。止まった本文はその後に 400）。0 はルートの値なし（`READ_TIMEOUT`）で、大きすぎる
     /// 値でもタイマーを作れる（時刻に足して溢れない）
     #[test]
-    #[allow(clippy::disallowed_methods)] // 試験: 本文を少しずつ書く相手のスレッドで眠る
     fn b707_body_readers_use_an_idle_timeout() {
+        assert_eq!(body_idle_timeout(0), READ_TIMEOUT);
+        assert_eq!(body_idle_timeout(7), Duration::from_secs(7));
+        assert!(body_idle_timeout(u64::MAX) >= Duration::from_secs(50 * 365 * 24 * 3600));
+        // 大きすぎる値でもタイマーを作れる
+        drop(crate::runtime::time::sleep(body_idle_timeout(u64::MAX)));
+        if !runtime_available() {
+            return;
+        }
+        // B-808: 期限は読み取りごと（合計でない）を見るので、期限は延ばさない。書くスレッドの寝過ごしの余裕（1.25 秒）の
+        // 半分以上の止まりを見た試行だけやり直す
+        crate::test_timing::retry_on_stall(Duration::from_millis(600), b707_idle_timeout_cases);
+    }
+
+    /// [`b707_body_readers_use_an_idle_timeout`] の 1 回分（ソケット・書くスレッド・実行器を毎回作る）
+    #[allow(clippy::disallowed_methods)] // 試験: 本文を少しずつ書く相手のスレッドで眠る
+    fn b707_idle_timeout_cases() {
         // 書く間隔（`GAP`）と期限（`IDLE`）の差を大きく取る: 書くスレッドが 1 回で 1.25 秒寝過ごしても期限に届かない
         // （以前は 400ms と 150ms で、負荷 12 の機械の FreeBSD のゲストで試験の起動が重なったときに、書くスレッドが 250ms
         // 以上寝過ごして Content-Length の本文が止まった終わりになった）。小さな場合はそれぞれ自分のソケットの組と書くスレッドを
@@ -4768,14 +4783,6 @@ mod b186_overflow_tests {
         type Case = std::pin::Pin<
             Box<dyn std::future::Future<Output = Option<std::thread::JoinHandle<UnixStream>>>>,
         >;
-        assert_eq!(body_idle_timeout(0), READ_TIMEOUT);
-        assert_eq!(body_idle_timeout(7), Duration::from_secs(7));
-        assert!(body_idle_timeout(u64::MAX) >= Duration::from_secs(50 * 365 * 24 * 3600));
-        // 大きすぎる値でもタイマーを作れる
-        drop(crate::runtime::time::sleep(body_idle_timeout(u64::MAX)));
-        if !runtime_available() {
-            return;
-        }
         // 7 回 × 250ms（期限より長い）。`Content-Length: 35` と、6 つのチャンクと終端
         let length: Vec<&'static [u8]> = vec![&b"aaaaa"[..]; PIECES];
         let mut chunks: Vec<&'static [u8]> = vec![&b"1\r\na\r\n"[..]; PIECES - 1];

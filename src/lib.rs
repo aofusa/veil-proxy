@@ -411,3 +411,7 @@ pub use veil_macros::{l4_handler, main, route, Schema};
 // bin(旧 main.rs）から移設したクレート内部テスト群（lib+bin 構成対応）
 #[cfg(test)]
 mod legacy_bin_tests;
+
+// B-808: 時間に敏感な単体試験の、止まりの見張りとやり直し（試験だけ）
+#[cfg(test)]
+mod test_timing;

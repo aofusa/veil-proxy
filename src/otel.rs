@@ -507,8 +507,9 @@ mod tests {
         let exporter = start(cfg).unwrap();
         let t0 = std::time::Instant::now();
         exporter.abandon();
+        // B-808: 次の送り出し（3600 秒後）を待たないことだけを見る。機械が数秒止まっても届かない長さにする
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(60),
             "the exporter thread took {:?} to stop",
             t0.elapsed()
         );

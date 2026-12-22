@@ -3950,7 +3950,7 @@ watch = false
         assert_eq!(st, 200, "{p}\n{}", veil.log());
         String::from_utf8_lossy(&body).into_owned()
     };
-    // 全プロトコルで 2 秒以内に `want` になるのを待つ
+    // 全プロトコルで `want` になるのを待つ
     let wait_all = |p: &str, want: &str, what: &str| {
         let t = std::time::Instant::now();
         for (proto, get) in &protocols {
@@ -3959,8 +3959,10 @@ watch = false
                 if got == want {
                     break;
                 }
+                // B-808: 通知が届かなければ有効期限（600 秒）まで古いままなので、上限は長くてよい
+                // （機械が数秒止まっても落ちない）
                 assert!(
-                    t.elapsed() < Duration::from_secs(2),
+                    t.elapsed() < Duration::from_secs(60),
                     "{proto} {p}: still {got:?} after {what} (want {want:?})\n{}",
                     veil.log()
                 );
@@ -4647,9 +4649,74 @@ url = "http://127.0.0.1:{echo}"
     );
     let cfg_path = dir.join("config.toml");
     std::fs::write(&cfg_path, config).unwrap();
-    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
-    assert!(wait_for_port(port, WASM_STARTUP), "{}", veil.log());
+    let mut veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    wait_baseline_wasm_serving(&mut veil, port);
     (veil, port)
+}
+
+/// [`spawn_baseline_wasm`] の veil との接続と読み取りの期限（B-808: 届くのを待つだけなので長くする。機械が数秒止まっても
+/// 落ちない）
+#[cfg(feature = "wasm")]
+const BASELINE_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 起動した veil が要求に答えるまで待つ（B-808）。ポートが受けるだけでは足りない（FreeBSD のゲストで、受けたのを見た直後の
+/// connect が拒否された）ので、応答まで確かめる。veil が終わったら待たずに落とす。上限は固まった veil を切り上げるためだけ
+#[cfg(feature = "wasm")]
+fn wait_baseline_wasm_serving(veil: &mut VeilProcess, port: u16) {
+    use std::io::Write;
+    let started = std::time::Instant::now();
+    // 接続の失敗の回数・そのうち一度受けた後の回数・最後の種類。受ける前の拒否は起動中なら起きるが、受けた後の拒否は
+    // 起きないはずなので、待ちの終わりに残す（成功した試験の出力にも残るように、標準エラーへ直接書く）
+    let (mut failures, mut after_accept, mut last_error) = (0u32, 0u32, None);
+    let mut accepted = false;
+    let failed = loop {
+        if let Some(status) = veil.wait_exit(Duration::ZERO) {
+            break Some(format!("veil exited during startup: {status:?}"));
+        }
+        match connect_local(port, Duration::from_secs(1)) {
+            Ok(mut s) => {
+                accepted = true;
+                let _ = s.set_read_timeout(Some(BASELINE_IO_TIMEOUT));
+                let sent = s.write_all(
+                    b"GET /baseline11?a=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                );
+                if sent.is_ok()
+                    && read_one_response(&mut s, &mut Vec::new(), false)
+                        .is_some_and(|r| r.status == 200 && r.text() == "1")
+                {
+                    break None;
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                after_accept += u32::from(accepted);
+                last_error = Some(e.kind());
+            }
+        }
+        if started.elapsed() >= WASM_STARTUP {
+            break Some(format!("veil did not answer within {WASM_STARTUP:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(last) = last_error {
+        let _ = writeln!(
+            std::io::stderr(),
+            "veil startup wait on port {port}: {failures} failed connects \
+             ({after_accept} after a connect had succeeded), last error {last:?}"
+        );
+    }
+    if let Some(why) = failed {
+        panic!("{why}\n{}", veil.log());
+    }
+}
+
+/// [`spawn_baseline_wasm`] の veil へ接続する（失敗は veil のログを添えて落とす）
+#[cfg(feature = "wasm")]
+fn connect_baseline(veil: &VeilProcess, port: u16) -> std::net::TcpStream {
+    let s = connect_local(port, BASELINE_IO_TIMEOUT)
+        .unwrap_or_else(|e| panic!("connect to veil: {e}\n{}", veil.log()));
+    s.set_read_timeout(Some(BASELINE_IO_TIMEOUT)).unwrap();
+    s
 }
 
 /// HTTP/1.1 の応答を 1 つ読む（`head` は HEAD の応答＝Content-Length があっても本文を読まない）。
@@ -4726,8 +4793,7 @@ fn b186_wasm_paths_keep_pipelined_request_after_body() {
             "",
         ),
     ] {
-        let mut s = connect_local(port, Duration::from_secs(2)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = connect_baseline(&veil, port);
         s.write_all(first).unwrap();
         // veil がヘッダと本文の先頭を読んでから、本文の残りと次の要求を 1 回で送る
         std::thread::sleep(Duration::from_millis(300));
@@ -4754,8 +4820,7 @@ fn b188_wasm_local_response_to_head_has_no_body() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let (veil, port) = spawn_baseline_wasm(dir.path());
-    let mut s = connect_local(port, Duration::from_secs(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut s = connect_baseline(&veil, port);
     s.write_all(b"HEAD /baseline11?a=12345 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /baseline11?a=7 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     let mut buf = Vec::new();
     let r1 = read_one_response(&mut s, &mut buf, true).expect("HEAD response");
@@ -4773,8 +4838,7 @@ fn b189_wasm_body_phase_sends_100_continue_for_chunked() {
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
     let (veil, port) = spawn_baseline_wasm(dir.path());
-    let mut s = connect_local(port, Duration::from_secs(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut s = connect_baseline(&veil, port);
     s.write_all(b"POST /baseline11?a=1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n").unwrap();
     // 本文を送る前に 100 Continue が届く
     let mut got = Vec::new();

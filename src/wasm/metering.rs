@@ -1050,15 +1050,19 @@ mod tests {
     /// 緩めない。待ちが粗いティッカー（B-533 の Windows・B-540 の macOS の park）は 2〜4 回で、どの回も届かない
     #[test]
     fn an_endless_guest_yields_and_is_cut_by_the_cpu_budget() {
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let yields = endless_guest_yields();
-            if yields >= 5 {
-                return;
+        // B-808: 機械の止まりが実時間の上限（1 秒）を越えると、CPU の上限でなく時間切れで打ち切る。上限の半分以上の
+        // 止まりを見た試行だけやり直す
+        crate::test_timing::retry_on_stall(Duration::from_millis(500), || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let yields = endless_guest_yields();
+                if yields >= 5 {
+                    return;
+                }
+                seen.push(yields);
             }
-            seen.push(yields);
-        }
-        panic!("the guest must yield about every millisecond: {seen:?}");
+            panic!("the guest must yield about every millisecond: {seen:?}");
+        });
     }
 
     // F-329: 上限を入れるたびに、眠っている専用スレッドを起こす（段を続けて呼ぶ `call_chain` が段の間に入れ直すとき、
