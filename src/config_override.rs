@@ -466,7 +466,8 @@ fn apply_override(root: &mut toml::Value, ov: &ConfigOverride) -> Result<(), Str
 /// 出る）
 fn override_error(e: &str, ov: &ConfigOverride) -> String {
     let key = split_top_level_eq(&ov.raw).map_or(ov.raw.as_str(), |(k, _)| k.trim());
-    format!("config override error: {} (from '{}')", e, key)
+    let _ = key;
+    format!("config override error: {} (from '{}')", e, ov.raw)
 }
 
 /// [`load_toml`] の誤り
