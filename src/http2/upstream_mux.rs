@@ -23,7 +23,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::rc::Rc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -33,6 +35,7 @@ use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder, FrameFlags, FrameHe
 use crate::http2::hpack::{HeaderField, HpackDecoder, HpackEncoder};
 use crate::http2::settings::defaults;
 use crate::http2::{NameSlot, QUIET_READS_PER_LAP};
+use crate::runtime::buf::SlicedIoBuf;
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt, BufferedReadState};
 use crate::stream_channel::{channel, Notify, Receiver, Sender, TryRecv, TrySendError};
@@ -68,18 +71,34 @@ const READ_CHUNK: usize = 64 * 1024;
 /// 終わるようにする。
 const DELIVER_STALL_LIMIT: Duration = Duration::from_secs(300);
 
+/// 上流への書き込みが 1 バイトも進まないまま待つ上限（[`WriteWatch`]。B-793）。HTTP/1.1 の上流への書き込みの期限と同じ長さ。
+fn write_stall_limit() -> Duration {
+    #[cfg(all(test, unix))]
+    {
+        LIMITS.with(|l| l.get().0)
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        crate::pool::WRITE_TIMEOUT
+    }
+}
+
 /// 書けなくなった接続（[`read_out`]）で、届いている・届く途中の応答を読むのを待つ上限（B-793）。上流の応答の読み取りの期限と
 /// 同じ長さで、開いているストリームの全部に対して 1 つ。WINDOW_UPDATE を返せないので、上流が送れるのは残りのウィンドウの分だけ。
 fn unwritable_limit() -> Duration {
     #[cfg(all(test, unix))]
-    return LIMITS.with(|l| l.get().1);
+    {
+        LIMITS.with(|l| l.get().1)
+    }
     #[cfg(not(all(test, unix)))]
-    crate::pool::READ_TIMEOUT
+    {
+        crate::pool::READ_TIMEOUT
+    }
 }
 
 #[cfg(all(test, unix))]
 thread_local! {
-    /// 試験の `write_stall_limit`・[`unwritable_limit`]
+    /// 試験の [`write_stall_limit`]・[`unwritable_limit`]
     static LIMITS: Cell<(Duration, Duration)> =
         const { Cell::new((crate::pool::WRITE_TIMEOUT, crate::pool::READ_TIMEOUT)) };
 }
@@ -512,6 +531,104 @@ struct RecvState {
 /// 接続エラー（アクターを終了させる）。
 struct ConnError;
 
+/// [`WriteWatch`] のタイマーの満了を覚えてアクターを起こす。
+///
+/// 覚えるのは、書き込みを待っていない間に満了したことを、次の書き込みがタイマーの表を引かずに知るため。アクターのタスクは移らず、
+/// Waker も変わらないので、張ったときの Waker を持ち続けてよい。
+struct StallAlarm {
+    fired: AtomicBool,
+    actor: Waker,
+}
+
+impl Wake for StallAlarm {
+    fn wake(self: Arc<Self>) {
+        self.fired.store(true, Ordering::Relaxed);
+        self.actor.wake_by_ref();
+    }
+}
+
+/// 上流への書き込みの止まりの見張り（B-793）。[`write_stall_limit`] からその 2 倍までの間、書き込みが 1 回も進まなければ
+/// 諦める。測るのは進みで、全体の時間ではない（大きい本文を 1 回で書く・遅い回線でも、進んでいれば切らない）。
+///
+/// 考え方はサーバの側（`http2::connection` の `watch_write`。B-487）と同じ: 書き込みごとにタイマーを張らず、張ったものを使い回し、
+/// 満了したときに、張ってから書き込みが進んだかを見る。その場で終わる書き込み（reactor の大半）は何も見ない。待たされた書き込み
+/// （io_uring では毎回）が見るのは、張ってあるか・満了したかだけで、時計もタイマーの表も触らない。
+#[derive(Default)]
+struct WriteWatch {
+    timer: Option<(Arc<StallAlarm>, crate::runtime::time::Sleep)>,
+    /// 進んだ書き込みの数
+    done: u32,
+    /// タイマーを張ったときの `done`
+    mark: u32,
+}
+
+impl WriteWatch {
+    /// `buf` を全部書いて返す。失敗した・止まったら `None`（以後この接続には書けない）。
+    async fn write_all<S: AsyncWriteRentExt>(
+        &mut self,
+        io: &mut S,
+        buf: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let mut left = buf.len();
+        let mut buf = SlicedIoBuf::new(buf);
+        while left > 0 {
+            let write = io.write(buf);
+            let mut write = std::pin::pin!(write);
+            let (res, returned) = poll_fn(|cx| match write.as_mut().poll(cx) {
+                Poll::Ready(r) => Poll::Ready(Some(r)),
+                Poll::Pending if self.stalled(cx) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            })
+            .await?;
+            buf = returned;
+            match res {
+                Ok(n) if n > 0 => {
+                    self.done = self.done.wrapping_add(1);
+                    left = left.saturating_sub(n);
+                    buf.advance(n);
+                }
+                // 送信バッファの空き待ちは `write` の実装に任せる（`AsyncWriteRentExt::write_all` と同じ）
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                res => {
+                    debug!("[h2-upstream] write error: {:?}", res);
+                    return None;
+                }
+            }
+        }
+        Some(buf.into_inner())
+    }
+
+    /// 待たされた書き込みが止まっているか。
+    #[inline(always)]
+    fn stalled(&mut self, cx: &mut Context<'_>) -> bool {
+        match &self.timer {
+            Some((alarm, _)) if !alarm.fired.load(Ordering::Relaxed) => false,
+            _ => self.check(cx),
+        }
+    }
+
+    /// 張っていない・満了した: 張ってから 1 回も進んでいなければ真、そうでなければ張り直す。
+    #[cold]
+    #[inline(never)]
+    fn check(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.timer.take().is_some() && self.mark == self.done {
+            debug!("[h2-upstream] write stalled: the upstream does not read");
+            return true;
+        }
+        self.mark = self.done;
+        let alarm = Arc::new(StallAlarm {
+            fired: AtomicBool::new(false),
+            actor: cx.waker().clone(),
+        });
+        let mut sleep = crate::runtime::time::sleep(write_stall_limit());
+        // 登録だけ（最初の poll では終わらない）
+        let waker = Waker::from(alarm.clone());
+        let _ = std::pin::Pin::new(&mut sleep).poll(&mut Context::from_waker(&waker));
+        self.timer = Some((alarm, sleep));
+        false
+    }
+}
+
 async fn run_actor<S>(mut io: S, sh: Rc<Shared>, idle_timeout: Duration)
 where
     S: AsyncReadRent + AsyncWriteRentExt + AsRawFd + BufferedReadState + Unpin,
@@ -530,8 +647,9 @@ where
     let mut ids: Vec<u32> = Vec::new();
     let mut idle_since: Option<Instant> = None;
 
-    // 書き込みが失敗したとき、HEADERS を 1 バイトも書いていない最初のストリーム（B-793）
+    // 書き込みが失敗した・止まったとき、HEADERS を 1 バイトも書いていない最初のストリーム（B-793）
     let mut unwritable: Option<u32> = None;
+    let mut watch = WriteWatch::default();
     // 平文の出なかった読み取りの数（下の 5。ユーザー空間の TLS だけが数える）
     let mut quiet_reads = 0u8;
 
@@ -566,12 +684,10 @@ where
                 }
             };
             if let Some((out, next_id)) = out {
-                let (res, mut returned) = io.write_all(out).await;
-                if let Err(e) = res {
-                    debug!("[h2-upstream] write error: {}", e);
+                let Some(mut returned) = watch.write_all(&mut io, out).await else {
                     unwritable = Some(next_id);
                     return Err(ConnError);
-                }
+                };
                 returned.clear();
                 let mut g = sh.inner.borrow_mut();
                 if g.out.is_empty() {
@@ -588,7 +704,7 @@ where
                     // 先に dead にしてから書く（書き出しの待ちの間にストリームを割り当てさせない）。
                     sh.dead.set(true);
                     let frame = sh.inner.borrow().fenc.encode_goaway(0, ERR_NO_ERROR, &[]);
-                    let _ = io.write_all(frame).await;
+                    let _ = watch.write_all(&mut io, frame).await;
                     return Ok(());
                 }
             }
@@ -643,6 +759,7 @@ where
 
     // 終了: 以後は割り当てない。ソケットと受信のバッファは、下で受け手を待つ間に持たない。
     sh.dead.set(true);
+    drop(watch);
     if let Some(unsent_from) = unwritable {
         let _ = read_out(&mut io, &sh, &mut rs, &mut scratch, &mut ids, unsent_from).await;
     }
@@ -763,7 +880,7 @@ async fn deliver_complete(mut rest: Vec<StreamSlot>, stall: Duration) {
 
 /// チャネルに空きのある分だけ渡し、渡し終えたストリーム（受け手が去ったものを含む）を `rest` から除く。1 つも進まなければ
 /// `Pending`（満杯のチャネルの全部に起床を登録してある）。
-fn deliver_step(rest: &mut Vec<StreamSlot>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+fn deliver_step(rest: &mut Vec<StreamSlot>, cx: &mut Context<'_>) -> Poll<()> {
     let mut progress = false;
     let mut i = 0;
     while let Some(st) = rest.get_mut(i) {
@@ -4514,6 +4631,67 @@ mod tests {
         srv.join().unwrap();
     }
 
+    /// B-793: 書き込みが進んでいれば、見張りが何度満了しても（書き込みを待っていない間でも）止まったとみなさない。進まないまま
+    /// 満了したときだけ諦める
+    #[test]
+    fn b793_progress_rearms_the_stall_watch() {
+        /// 1 回に 1 バイトずつ、1 度待ってから書く。`stuck` を立てると終わらない
+        struct OneByte {
+            stuck: bool,
+        }
+        impl crate::runtime::io::AsyncWriteRent for OneByte {
+            async fn write<T: crate::runtime::buf::IoBuf>(
+                &mut self,
+                buf: T,
+            ) -> crate::runtime::io::BufResult<usize, T> {
+                if self.stuck {
+                    std::future::pending::<()>().await;
+                }
+                crate::runtime::yield_now().await;
+                (Ok(1), buf)
+            }
+
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        run(async {
+            // 実際には満了しない長さ。満了は印を直接立てて作る
+            b793_limits(Duration::from_secs(600), Duration::from_secs(600));
+            let mut watch = WriteWatch::default();
+            let fire = |w: &WriteWatch| {
+                let (alarm, _) = w.timer.as_ref().expect("the watch is armed");
+                alarm.fired.store(true, Ordering::Relaxed);
+            };
+            let mut io = OneByte { stuck: false };
+            for _ in 0..3 {
+                let wrote = watch.write_all(&mut io, b"abc".to_vec()).await;
+                assert_eq!(wrote.as_deref(), Some(&b"abc"[..]));
+                fire(&watch);
+            }
+            assert_eq!(watch.done, 9);
+            // 満了していて、張ってから進んでいる → 張り直すだけ
+            io.stuck = true;
+            let write = watch.write_all(&mut io, b"abc".to_vec());
+            {
+                let mut write = std::pin::pin!(write);
+                poll_fn(|cx| {
+                    assert!(write.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            assert_eq!(watch.mark, 9);
+            // 張り直してから進まないまま満了した → 諦める
+            fire(&watch);
+            assert!(watch.write_all(&mut io, b"abc".to_vec()).await.is_none());
+        });
+    }
+
     /// B-793: 本物の TCP で、応答の全部がカーネルの受信の列に入った後に RST が届き、書き込みが失敗しても、列に残った分は読めて
     /// 全部渡る（Linux。ほかの OS は RST で受信の列を捨てることがある）
     #[cfg(target_os = "linux")]
@@ -4566,12 +4744,16 @@ mod tests {
         let (server, _) = l.accept().unwrap();
         server.set_read_timeout(Some(B790_LIMIT)).unwrap();
         let (got_tx, got_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             let mut p = Peer::start(server, &[]);
             let (id, _, _) = p.read_headers();
             got_tx.send(()).unwrap();
-            let out = b793_response(&mut p, id, b"200", &b793_body(LEN));
+            go_rx.recv().unwrap();
+            // 先頭の PING の返事は、RST の後に書くので必ず失敗する（応答の大半はまだ列にある）
+            let mut out = p.enc.encode_ping(b"b793ping", false);
+            out.extend(b793_response(&mut p, id, b"200", &b793_body(LEN)));
             p.s.write_all(&out).unwrap();
             // 相手のカーネルが全部受け取る（送信の列が空になる）まで待つ。先に RST を送ると、列の残りは失われる
             let t = Instant::now();
@@ -4601,7 +4783,8 @@ mod tests {
             let mux = H2Mux::start(client, false, Duration::from_secs(600));
             let s = b790_open(&mux);
             b790_wait(&got_rx).await;
-            // 実行器ごと止めて待つ: RST が届くまで、アクターに何も読ませない
+            // 上流に送らせてから、実行器ごと止めて待つ: RST が届くまで、アクターに何も読ませない
+            go_tx.send(()).unwrap();
             closed_rx.recv_timeout(2 * B790_LIMIT).unwrap();
             let (body, end) = b790_read(&s).await;
             assert!(end.is_none(), "{} bytes, then {end:?}", body.len());
