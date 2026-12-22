@@ -1,0 +1,367 @@
+//! B-816: ユーザー空間の TLS の HTTP/2 で、相手が途切れずに送る間、同じワーカーのほかの接続が進むこと。
+//!
+//! 接続 A に平文を大量に届け（暗号化は先に済ませてから書くので、送る側は veil の受信より速い）、その間、別の接続 B
+//! （平文の HTTP/1.1 の小さな GET）の 1 本ごとの所要時間を測る。ワーカーは 1 本。
+//!
+//! - サーバの側の輪（`proxy/h2.rs`）: クライアントが、溜める経路のルートへ大きな本文を送り続ける／無視されるフレーム
+//!   （未知の種別）を送り続ける
+//! - 上流のアクター（`http2/upstream_mux.rs`）: TLS の HTTP/2 の上流が、応答の途中で未知の種別のフレームを送り続ける
+
+use super::standalone::parity::*;
+use super::standalone::*;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+/// TLS のレコード 1 つ（フレーム 1 つ）の中身の大きさ
+const PAYLOAD: usize = 32;
+/// 送り続けるレコードの数
+const RECORDS: usize = 2_000_000;
+/// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない
+const STALL: Duration = Duration::from_millis(500);
+/// 送り続ける時間がこれより短いと、待たされないことを確かめたことにならない
+const MIN_FLOOD: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+enum Flood {
+    /// DATA（ストリーム 1 の要求の本文）
+    Body,
+    /// 未知の種別のフレーム（受けた側は読み捨てる）
+    Ignored,
+}
+
+fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(&[kind, flags]);
+    out.extend_from_slice(&stream.to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// `one` を 1 レコードずつ [`RECORDS`] 回暗号化して、暗号文を返す（送る時に暗号化の時間が掛からない）
+fn encrypt_records<D>(conn: &mut rustls::ConnectionCommon<D>, one: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RECORDS * (one.len() + 22));
+    for _ in 0..RECORDS {
+        conn.writer().write_all(one).unwrap();
+        while conn.wants_write() {
+            conn.write_tls(&mut out).unwrap();
+        }
+    }
+    out
+}
+
+/// 届くものを読み捨てる（相手の書き込みが止まらないように）
+fn drain(mut sock: TcpStream, done: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = vec![0u8; 65536];
+        while !done.load(Ordering::SeqCst) {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// 送り続けた区間
+struct Window {
+    start: Instant,
+    end: Instant,
+    result: std::io::Result<()>,
+}
+
+/// B を 50 ms おきに送り、(送り始め, 所要時間) を記録する
+fn probe(
+    port: u16,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<(Instant, Duration, u16)>> {
+    std::thread::spawn(move || {
+        let mut samples = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            let at = Instant::now();
+            let status = http1_get(port, "/ping").map(|r| r.status).unwrap_or(0);
+            samples.push((at, at.elapsed(), status));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        samples
+    })
+}
+
+fn median_max(mut v: Vec<Duration>) -> (Duration, Duration, usize) {
+    v.sort();
+    match v.len() {
+        0 => (Duration::ZERO, Duration::ZERO, 0),
+        n => (v[n / 2], v[n - 1], n),
+    }
+}
+
+/// B の所要時間を A の無い時と A の送信中とで並べて出し、送信中に [`STALL`] を超えて待たされたら落とす。`flood` は
+/// A を始めて、送り続けた区間を返す
+fn measure(label: &str, veil: &VeilProcess, clear: u16, flood: impl FnOnce() -> Window) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let prober = probe(clear, stop.clone());
+    let base_from = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    let base_to = Instant::now();
+    let w = flood();
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::SeqCst);
+    let samples = prober.join().unwrap();
+
+    let base = samples
+        .iter()
+        .filter(|(at, d, _)| *at >= base_from && *at + *d <= base_to)
+        .map(|s| s.1)
+        .collect();
+    let during = samples
+        .iter()
+        .filter(|(at, d, _)| *at < w.end && *at + *d > w.start)
+        .map(|s| s.1)
+        .collect();
+    let (base_med, base_max, base_n) = median_max(base);
+    let (med, max, n) = median_max(during);
+    let flood_time = w.end - w.start;
+    // libtest が捕まえないように標準エラーへ直接書く（緑の実行でも値が残る）
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "B816 {label} [{}]: flood {flood_time:?} ({:?}); B without A: median {base_med:?} max {base_max:?} n={base_n}; \
+         B during A: median {med:?} max {max:?} n={n}",
+        if cfg!(feature = "epoll") { "epoll" } else { "default backend" },
+        w.result.as_ref().map_err(|e| e.kind()),
+    );
+    assert!(
+        samples.iter().all(|s| s.2 == 200),
+        "B failed: {:?}\n{}",
+        samples.iter().map(|s| s.2).collect::<Vec<_>>(),
+        veil.log()
+    );
+    assert!(w.result.is_ok(), "A: {:?}\n{}", w.result, veil.log());
+    assert!(
+        flood_time >= MIN_FLOOD,
+        "{label}: the flood was too short to judge: {flood_time:?}"
+    );
+    assert!(
+        max < STALL.max(base_max * 10),
+        "{label}: another connection on the same worker waited {max:?} while A was sending \
+         (median {med:?}, n={n}; without A: median {base_med:?} max {base_max:?}; flood {flood_time:?})"
+    );
+}
+
+const PING_ROUTE: &str = r#"
+[[route]]
+[route.conditions]
+path = "/ping"
+[route.action]
+type = "Respond"
+status = 200
+body = "pong"
+"#;
+
+/// サーバの側: A = TLS の HTTP/2 のクライアントが途切れずに送る
+fn server_side(label: &str, kind: Flood) {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(PING_ROUTE);
+    config.push_str(
+        r#"
+[[route]]
+[route.conditions]
+path = "/sink"
+[route.action]
+type = "Respond"
+status = 200
+body = "sink"
+[route.security]
+max_request_body_size = 1000000000
+"#,
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+
+    let _ = veil::tls_provider::provider::default_provider().install_default();
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(tls), name).unwrap();
+    let mut sock = connect_local(ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
+
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut hello, 4, 0, 0, b"");
+    frame(&mut hello, 4, 1, 0, b"");
+    if matches!(kind, Flood::Body) {
+        // HPACK: `:method: POST`・`:scheme: https`・`:path: /sink`・`:authority: localhost`
+        frame(
+            &mut hello,
+            1,
+            0x4,
+            1,
+            b"\x83\x87\x04\x05/sink\x01\x09localhost",
+        );
+    }
+    conn.writer().write_all(&hello).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    let mut one = Vec::new();
+    match kind {
+        Flood::Body => frame(&mut one, 0, 0, 1, &[b'x'; PAYLOAD]),
+        Flood::Ignored => frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]),
+    }
+    let cipher = encrypt_records(&mut conn, &one);
+    let done = Arc::new(AtomicBool::new(false));
+    drain(sock.try_clone().unwrap(), done.clone());
+
+    measure(label, &veil, ports.clear, || {
+        let start = Instant::now();
+        let result = sock.write_all(&cipher);
+        Window {
+            start,
+            end: Instant::now(),
+            result,
+        }
+    });
+    done.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn b816_server_loop_large_request_body_does_not_starve_the_worker() {
+    server_side("server/body", Flood::Body);
+}
+
+#[test]
+fn b816_server_loop_ignored_frames_do_not_starve_the_worker() {
+    server_side("server/ignored", Flood::Ignored);
+}
+
+/// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
+/// DATA を送る。送り続けた区間を `tx` へ返す
+fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>) -> u16 {
+    fn next(s: &mut impl Read) -> std::io::Result<u8> {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h)?;
+        let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+        s.read_exact(&mut payload)?;
+        Ok(h[3])
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(sock) = sock else { continue };
+            let (config, tx) = (config.clone(), tx.clone());
+            std::thread::spawn(move || -> std::io::Result<()> {
+                sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+                sock.set_write_timeout(Some(Duration::from_secs(60)))?;
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut s = rustls::StreamOwned::new(conn, sock);
+                s.read_exact(&mut [0u8; 24])?;
+                let mut out = Vec::new();
+                frame(&mut out, 4, 0, 0, b"");
+                frame(&mut out, 4, 1, 0, b"");
+                s.write_all(&out)?;
+                s.flush()?;
+                while next(&mut s)? != 1 {}
+                out.clear();
+                // HPACK: `:status: 200`
+                frame(&mut out, 1, 0x4, 1, b"\x88");
+                s.write_all(&out)?;
+                s.flush()?;
+                let mut one = Vec::new();
+                frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]);
+                let mut cipher = encrypt_records(&mut s.conn, &one);
+                out.clear();
+                frame(&mut out, 0, 1, 1, b"ok");
+                s.conn.writer().write_all(&out)?;
+                while s.conn.wants_write() {
+                    s.conn.write_tls(&mut cipher)?;
+                }
+                let done = Arc::new(AtomicBool::new(false));
+                drain(s.sock.try_clone()?, done.clone());
+                let start = Instant::now();
+                let result = s.sock.write_all(&cipher);
+                let _ = tx.send(Window {
+                    start,
+                    end: Instant::now(),
+                    result,
+                });
+                // veil が読み終えて応答を返すまで、接続を閉じない
+                std::thread::sleep(Duration::from_secs(30));
+                done.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn b816_upstream_actor_ignored_frames_do_not_starve_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let (tls, ca) = upstream_tls_server_config(dir.path());
+    let mut tls = (*tls).clone();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let (tx, rx) = mpsc::channel();
+    let upstream = flooding_upstream(Arc::new(tls), tx);
+    let ports = Ports::alloc();
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(&format!(
+        r#"
+[upstreams."flood"]
+servers = [{{ url = "https://127.0.0.1:{upstream}", http2 = "on" }}]
+tls_ca = "{ca}"
+"#,
+        ca = tp(&ca),
+    ));
+    config.push_str(PING_ROUTE);
+    config.push_str(
+        r#"
+[[route]]
+[route.conditions]
+path = "/up"
+[route.action]
+type = "Proxy"
+upstream = "flood"
+"#,
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+
+    let mut a = None;
+    measure("upstream/ignored", &veil, ports.clear, || {
+        let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        s.write_all(b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let w = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        a = Some(s);
+        w
+    });
+    let mut raw = Vec::new();
+    a.unwrap().read_to_end(&mut raw).unwrap();
+    assert!(
+        raw.starts_with(b"HTTP/1.1 200"),
+        "{}\n{}",
+        String::from_utf8_lossy(&raw),
+        veil.log()
+    );
+}
