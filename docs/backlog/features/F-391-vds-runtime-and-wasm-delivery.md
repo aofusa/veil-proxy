@@ -99,5 +99,17 @@ GitHub の dev-check（2026-12-22。コードは d067be2d。後の変更は `src
 | 50980006986 | 変異: ローカルの許しの守りを外す | 赤（`security.blocked_ips: not refused by name: Ok(())`、`runtime_keys_outside_…` の `unwrap_err`） |
 | 50980027254 | 変異: 消えた値を前のスナップショットから引き継ぐ | 赤（4 つのキー全部で `not back to the file value after its removal`） |
 
+見直しの後の手直し（NACK のキーの名前の切り詰め・起動の後に変えた `runtime_keys` の警告・試験と文書）は、統合の枝 p3 へ載せた
+コミットで確かめた:
+
+| 番号 | 内容 | 結果 |
+|---|---|---|
+| 50988115367・50988125423・50988364724 | clippy: `full`・`full,epoll`・feature なし | 成功 |
+| 50988138041 | 単体 `full,api`: `vds::`・`vds_grpc::`・`config_override::`（46 件） | 成功 |
+| 50988373917・50988514259 | 足した・直した単体 3 件 × 20 回: `full`・`full,epoll` | 成功 |
+| 50988776775・50989467128 | `f391_` の E2E 3 件 × 20 回: `full`・`full,epoll` | 成功 |
+| 50988786777 | 既存の E2E `full`（VDS・`blocked_ips` の 9 件） | 成功 |
+| 50988943309 | 変異: `set_global_blocked_ips` をルートの組み立ての前へ | 赤（`[upstreams.bad]: the refused snapshot changed a runtime value`） |
+
 確かめていないこと: Linux 以外の OS での実行、HTTP/3・L4・UDP の `blocked_ips` の E2E（共通の `is_ip_blocked` が替わることは単体で
 確かめた）、性能（要求の経路のコードは変えていないので測っていない）。
