@@ -42,24 +42,41 @@
 - rustls が受け取らない（`read_tls` が 0。close_notify の後だけ）ときは、平文が残っていなければその場で EOF にする。
 - `fill_plaintext_nonblocking`・`take_pending_plaintext` は、close_notify を受けていれば「`read` が待たずに返る」（真）と答える。
 - 平常の経路に足したもの: ソケットが `WouldBlock` を返して待つ 1 回につき、印の読み 1 つと分岐 1 つ。データが既に届いていて
-  待たない読み取りには足していない。kTLS・平文の分岐のコードは変えていない（サーバ側のストリームの型に `bool` を 1 つ足した）。
+  待たない読み取りには足していない。kTLS・平文の分岐のコードは変えていない。
+- クライアントの側の印は型の欄にせず、`read` の周ごとの局所の値にした。周の先頭の取り出しは毎周走り、rustls の `Reader` は
+  close_notify を受けた後ずっと `Ok(0)` を返す。このストリームは平文・kTLS の接続でも HTTP/1.1 の各ハンドラへ値で移るので、
+  欄を足すと使わない接続まで太る（最初の版は `KtlsServerStream` が 96 から 104 バイトになっていた。見直しの指摘）。
 
 ## 動きの変わる所
 
 - クライアントが close_notify を送ったら、TCP が開いたままでも接続の終わりとして扱う（kTLS・TCP の FIN と同じ）。HTTP/2 では
   応答を送っている途中のストリームも打ち切る。
+- L4 の TLS 終端（`src/l4/proxy.rs` の `bidirectional_forward_tls_terminate`）は、クライアントの読み取りの `Ok(0)` で両方向を
+  閉じる。要求の後に close_notify で送信だけを終えて受け取りを続けるクライアントは、最初の 1 回の読み取り分（最大 64 KiB）より
+  後の応答を受け取れない。以前は、クライアントの読み取りが `idle_timeout` で切れるたびに 1 回分ずつ届いていた。
+- HTTP/1.1 の WebSocket のトンネル（`src/proxy/websocket.rs` の `relay_once`）は、どちらかの側の close_notify で両方を閉じる。
+
+どれも TCP の FIN を受けたときの動きと同じ。
+
+## B-771 との関係
+
+上流の HTTP/2 の接続の終わりの処理（`src/http2/upstream_mux.rs` の `run_actor` の最後）は、応答のチャネルが満杯だと、END_STREAM
+まで受けたストリームの残りを黙って捨てる（B-771）。前からある不具合だが、この票の直しで出る場面が増える: close_notify だけを
+送って TCP を開けておく上流では、以前は受け手の時間切れ（誤り）になったが、今はすぐに接続の終わりになり、切れた応答が完了に
+見え得る。**この票の変更は B-771 の直しと同じ統合でだけ入れる。**
 
 ## 多重化のアクターの読み取りの待ち（コードを読んで確かめたこと。直していない）
 
-- **アプリケーションでないレコードだけが届くと、アクターの仕事は全部止まる。** `run_actor`（`src/http2/upstream_mux.rs`）は
+- **アプリケーションでないレコードだけが届くと、アクターの仕事は全部止まる（B-769）。** `run_actor`（`src/http2/upstream_mux.rs`）は
   ソケットの可読・新しいストリームの知らせ・本文・アイドルの期限を `wait_for_work` で一緒に待つが、可読になった後は
   `io.read(..).await` だけを待つ。届いたのが NewSessionTicket・KeyUpdate だけだと、読み取りは平文が出るまで中で待ち、その間は
   新しいストリームの HEADERS も本文も書かれず、アイドルの期限も働かない。アクターが唯一の書き手なので、上流が何か送るまで
   続く。close_notify だけが届いた場合は、この票の直しで `Ok(0)` が返り、接続を使うのをやめる。
-- **データと close_notify が 1 回の読み取りに入ると、アクターは終わりに気づかない。** 読み取りはデータを返し、アクターは
+- **データと close_notify が 1 回の読み取りに入ると、アクターは終わりに気づかない（B-770）。** 読み取りはデータを返し、アクターは
   ソケットの可読を待つ。close_notify はもう読み終えているので、TCP が閉じるまで可読にならない（`has_buffered_read_data` は
   平文の残りだけを見る）。その間の新しい要求はこの接続に割り当てられる。HTTP/1.1 のキープアライブの待ち
   （`wait_next_request`）・HTTP/2 のサーバの待ちも同じ（こちらは TCP が閉じるかアイドルの期限まで接続が残るだけ）。
+  WebSocket のトンネル 2 つ（`websocket.rs` の `websocket_relay`・`ws_tunnel.rs` の中継）も同じで、アイドルの期限まで残る。
   `has_buffered_read_data` に印を足すと kTLS・平文の経路にも読みと分岐が増えるので、この票では直さず、別の票に分ける。
 
 ## 案
@@ -76,10 +93,13 @@
 ## 試験
 
 - `pool::b691_tls_eof_tests`（単体。上流の側とクライアントの側）: データの直後の close_notify・データを読み終えた後の
-  close_notify・その後もバイトを送る相手・読まずに閉じる相手（RST）の 4 つで、データを全部返してから期限内に EOF になる。
+  close_notify・その後もバイトを送る相手・読まずに閉じる相手（RST）・close_notify を送らずに FIN だけを送る相手の 5 つで、
+  データを全部返してから期限内に EOF になる。上流の側の `eof_was_clean` は最後の 1 つでだけ偽（切り詰めを正しい終了と取り違え
+  ない。F-282）。クライアントの側の型が太っていないこと。
   NewSessionTicket・KeyUpdate だけなら待ち続ける。L4 転送が見る 2 つの答え。
-- `http3_stream::tests::b691_tls_backend_read_returns_eof_on_close_notify_without_fin`（単体。HTTP/3 の上流。同じ 4 つ）
+- `http3_stream::tests::b691_tls_backend_read_returns_eof_on_close_notify_without_fin`（単体。HTTP/3 の上流。同じ 5 つ）
 - `http2::upstream_mux::tests::b691_close_notify_without_fin_retires_the_connection`（単体。アイドルの多重化の接続）
+- `mesh::tcp::tests::b691_client_close_notify_half_closes_the_upstream`（単体。メッシュの L4 転送の半クローズ）
 - `parity_tests::b691_tls_upstream_close_notify_without_fin_completes_the_response`（自己完結型 E2E。流す経路・溜める経路、
   HTTP/1.1・h2c・HTTP/2・HTTP/3 のクライアント、rustls と kTLS）
 - close_notify の後にバイトを送り続ける相手で読み取りがすぐ終わること（`read_tls` が 0 の腕）だけを見分ける試験は無い

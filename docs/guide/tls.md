@@ -139,6 +139,9 @@ connection open. If the connection closes without close_notify, the body may hav
 a buffered or compressed response and a response to an HTTP/2 client become 502, and otherwise the client connection
 is closed without close_notify (an HTTP/3 client sees the stream reset).
 
+On an HTTP/2 connection and an HTTP/1.1 WebSocket tunnel, a close_notify from the other side ends the connection in
+both directions, as a TCP FIN does, so data still being sent to that side is cut off.
+
 veil itself sends close_notify before it closes a TLS connection (RFC 8446 §6.1), to clients and to upstreams, with
 or without kTLS: after a `Connection: close` response, when a keep-alive connection times out or the server shuts
 down, after an error response, and before the TCP half-close of a WebSocket tunnel to a TLS upstream. A client
