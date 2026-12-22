@@ -179,8 +179,8 @@ const PAUSE: &str = r#"(module
     (drop (call $continue (select (i32.const 1) (i32.const 0) (global.get $map)))))
 )"#;
 
-/// 本文を chunked で返す HTTP/1.1 の上流（要求は本文の無い GET だけ）
-fn spawn_chunked_upstream() -> u16 {
+/// 本文の無い要求 1 つごとに `reply` をそのまま書く HTTP/1.1 の上流（`close` なら書いてから閉じる）
+fn spawn_raw_upstream(reply: &'static [u8], close: bool) -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -192,12 +192,7 @@ fn spawn_chunked_upstream() -> u16 {
                 loop {
                     while let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         buf.drain(..i + 4);
-                        if s.write_all(
-                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
-                              2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
-                        )
-                        .is_err()
-                        {
+                        if s.write_all(reply).is_err() || close {
                             return;
                         }
                     }
@@ -358,6 +353,8 @@ const RESPONSES: &[(&str, &[Op], &str)] = &[
         ],
         "2",
     ),
+    // HTTP/3 では、応答の表に上流の `content-length` が無い（往復しなくても同じ）
+    ("/r/see", &[See("content-length")], "5"),
     ("/r/round", &[RoundTrip, See("content-length")], "5"),
     (
         "/r/conn",
@@ -392,8 +389,15 @@ fn start() -> Env {
     let (up, seen) =
         spawn_recording_upstream(|_| (200, "X-Up: 1\r\n".to_string(), b"hello".to_vec()));
     let (h2c, h2c_seen) = spawn_recording_h2c_upstream();
-    let chunked = spawn_chunked_upstream();
-    let (hold, _) = spawn_recording_upstream(|_| (200, String::new(), Vec::new()));
+    let chunked = spawn_raw_upstream(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
+        false,
+    );
+    // `http_call` は応答を EOF まで読む
+    let hold = spawn_raw_upstream(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        true,
+    );
     std::fs::write(dir.path().join("f.txt"), "hello").unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let mut c = listeners_toml(ports, &cert, &key);
@@ -581,20 +585,18 @@ fn h1_exchange(
         }
         loop {
             if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let r = parse_http1_response(&buf[..end + 4]).unwrap();
-                let len: Option<usize> = if values(&r, "transfer-encoding").is_empty() {
-                    let len = values(&r, "content-length");
+                // chunked の本文は小さいので、終わりのチャンクを探すだけでよい
+                let last = |w: &[u8]| w == b"\r\n0\r\n\r\n";
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len: Option<usize> = if head_values(&head, "transfer-encoding").is_empty() {
+                    let len = head_values(&head, "content-length");
                     Some(len.first().map_or(0, |v| v.parse().unwrap()))
                 } else {
-                    // chunked の本文は小さいので、終わりのチャンクを探すだけでよい（本文は書かれたとおりのバイト列）
-                    let body = &buf[end + 4..];
-                    let last = |w: &[u8]| w == b"\r\n0\r\n\r\n";
-                    body.windows(7).position(last).map(|i| i + 7)
+                    buf[end + 4..].windows(7).position(last).map(|i| i + 7)
                 };
-                if let Some(len) = len.filter(|len| buf.len() >= end + 4 + len) {
-                    let body = buf[end + 4..end + 4 + len].to_vec();
-                    buf.drain(..end + 4 + len);
-                    out.push(HttpResponse { body, ..r });
+                if let Some(end) = len.map(|n| end + 4 + n).filter(|&end| buf.len() >= end) {
+                    out.push(parse_http1_response(&buf[..end]).unwrap());
+                    buf.drain(..end);
                     break;
                 }
             }
@@ -787,25 +789,21 @@ fn run_responses(proto: Proto) {
                 "{what}: {:?}",
                 r.headers
             );
-            assert_eq!(values(&r, "x-seen"), [*read], "{what}");
+            let read = match *path {
+                "/r/see" | "/r/round" if proto == Proto::H3 => "-none-",
+                _ => *read,
+            };
+            assert_eq!(values(&r, "x-seen"), [read], "{what}");
         }
     }
     // 上流の応答が chunked: フィルタの `content-length` は届かず、本文は最後まで届く
     for r in get("/k/len") {
         let what = format!("{proto:?} chunked upstream: {:?}", r.headers);
-        assert_eq!(r.status, 200, "{what}");
+        assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "{what}");
         assert!(values(&r, "content-length").is_empty(), "{what}");
         if proto == Proto::H1 {
             assert_eq!(values(&r, "transfer-encoding"), ["chunked"], "{what}");
-            let mut wire = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
-            wire.extend_from_slice(&r.body);
-            assert_eq!(
-                parse_http1_response(&wire).unwrap().body,
-                b"hello",
-                "{what}"
-            );
         } else {
-            assert_eq!(r.body, b"hello", "{what}");
             hop(&r, &what);
         }
     }

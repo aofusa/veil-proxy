@@ -204,7 +204,7 @@ ends, veil puts back the rows the message arrived with, so:
   that removes `content-length` before it replaces a body keeps working: veil sends the length of the new body.
 - The next module on the route sees the original rows. In Envoy it sees the previous filter's value.
 
-Two writes still have an effect:
+Three writes still have an effect:
 
 - **`connection: close` in the response headers** closes the client connection after the response. On HTTP/1.1 veil sends
   its own `Connection: close`; HTTP/2 and HTTP/3 ignore the request. A `connection: close` that came from the upstream is
@@ -212,11 +212,23 @@ Two writes still have an effect:
 - **Removing `upgrade` from the request headers** cancels a WebSocket upgrade: veil forwards an ordinary request. Removing
   only `connection` does not cancel it. Adding or changing `upgrade` has no effect. A WebSocket request over HTTP/2 or
   HTTP/3 has no `upgrade` header; answer it with `send_local_response` to refuse it.
+- **`te: trailers` in the request headers** reaches HTTP/2 upstreams, so a filter can turn a request into a gRPC request
+  (`content-type: application/grpc` and `te: trailers`). The value must be exactly `trailers`; with any other value, such
+  as `gzip` or `trailers, deflate`, veil puts the original row back. A `te` that the filter removes stays removed.
+
+These filters stop working, because their change no longer reaches the other side:
+
+- A filter that adds `keep-alive`, `upgrade` or `trailer` to a response to tell the client something (for example
+  `upgrade: h2c`, or the names of the trailers).
+- A filter that sets its own `content-length` on the response to a `HEAD` request or on a `304`.
+- A filter that removes only `content-length` from an HTTP/2 or HTTP/3 response without replacing the body.
+- In the service mesh, a filter that removes only `connection` to stop an upgrade. Remove `upgrade` instead.
 
 Header values follow the same rules in every header map and on every protocol. Spaces and tabs at either end are removed.
 A value with a control character other than a tab (a CR, LF or NUL included) and a name that is not a field name return
 `BadArgument`, and the map does not change. The Rust SDK panics when a header write does not return `Ok`, so check a
-value that comes from outside before you set it.
+value that comes from outside before you set it. A filter that reads the whole map, changes one header and writes the map
+back can keep a value veil received with such a character (other than CR, LF and NUL).
 
 In the service mesh data plane, the same rules apply.
 

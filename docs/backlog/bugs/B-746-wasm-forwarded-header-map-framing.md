@@ -40,14 +40,20 @@
   context に控える（`HttpContext::framing`。触れない要求は確保も走査もしない）。段の中ではフィルタの値が表にある。
 - エンジンが表を取り戻すところ（`take_request_headers`・`take_response_headers`）で、控えがあれば対象の行を全部落として元の行に
   戻す。続ける・Pause の後の再開・トラップ（`fail_open`）のどの出方でも同じ所を通る。
-- 効かせる書き込みは 2 つ。応答の `connection: close` は閉じる求めとして要求の並び（`RequestSessions::close_requested`）に置き、
+- 効かせる書き込みは 3 つ。応答の `connection: close` は閉じる求めとして要求の並び（`RequestSessions::close_requested`）に置き、
   HTTP/1.1 の書き手が自分の `Connection: close` を書いて応答の後に閉じる（上流から来た `close` の往復は求めにしない）。HTTP/2・
   HTTP/3 は見ない。要求の `upgrade` を消したら消したままで、普通の要求として上流へ渡す（足す・替えるは届かない）。
+  要求の `te` は、値が `trailers` ちょうどのときだけ 1 行届け、消したら消したまま（gRPC-Web・JSON の要求を gRPC に直して HTTP/2 の
+  上流へ送るフィルタ。枠付けは変わらない。ほかの値は元の行に戻す）。
+- `proxy_set_header_map_pairs` は、新しい組の枠付けの行が今の表と同じなら控えない（表の全部を読んで 1 つだけ変えて戻す SDK の
+  書き方で、要求ごとの確保を足さない）。
 - `upgrade` を消した要求: メッシュでない HTTP/1.1 は、トンネルの要求の本文の後ろを切り分けていないので、そこで切り分けてから普通の
   経路へ進む（`split_after_body`。切らないと、後ろに届いていた次の要求を veil の経路と検査を通さずに上流へ渡す。壊れた chunked は
-  400）。メッシュは `connection: upgrade` も渡さず、HTTP/2 の上流も使える。HTTP/2・HTTP/3 の WebSocket（拡張 CONNECT）の
+  400。結果を 400 のローカル応答に替えて既にある枝で書くので、`handle_requests` に `.await` は足していない）。メッシュは `connection: upgrade` も渡さず、HTTP/2 の上流も使える。HTTP/2・HTTP/3 の WebSocket（拡張 CONNECT）の
   要求には `upgrade` ヘッダが無く、消すものが無い。安全に出来ない経路は無かった。
 - 値はローカル応答（B-745）と同じ規則: 前後の SP・HTAB を除き、HTAB 以外の制御文字のある値は `BadArgument`（表は変わらない）。
+  断るときだけ、同じ名前・同じ値の行が今の表にあるかを見て、あれば通す（HTTP/2 の上流の応答の値は CR・LF・NUL だけを断つので、
+  受けた値の往復が 503 になっていた。CR・LF・NUL はいつも断る。add は対象外）。
   名前の規則は前から同じ（token。擬似ヘッダの `:` は許す）。
 - 控えは、表を置くとき・context を空へ戻すとき・段を移るときに捨てる。閉じる求めは要求の並びの `reset` で消す。
 
@@ -64,28 +70,36 @@ HTTP/3（`request_task.rs`・`upstream.rs`）・HTTP/2 と HTTP/3 の WebSocket�
 
 - モジュールの無いルート・`wasm` の無いビルド: 要求の経路に足した分岐は無い（`is_empty` の検査を呼ばれる側から呼ぶ側へ移した所が
   ある）。フィルタの無いメッシュの要求は真偽値の `&&` が 1 つ。
-- モジュールがあり、対象の名前に触れない要求: 表を取り戻すごと・置くごと・context を空へ戻すごとに控えの有無の検査 1 つ、応答の後に
-  閉じる求めの検査 1 つ。ヘッダを 1 つ書くごとに名前の長さの分岐 1 つと、値の走査 1 回（前の CR・LF・NUL の走査と置き換え）。
+- モジュールがあり、対象の名前に触れない要求: 表を取り戻すごと・置くごと・context を空へ戻すごとに控えの有無の検査 1 つ、HTTP/1.1 の
+  応答では閉じる求めの検査 2 つ（ヘッダを書くとき・応答の後）。ヘッダを 1 つ書くごとに名前の長さの分岐 1 つと、値の走査 1 回（前の CR・LF・NUL の走査と置き換え）。
+  表の全部の置き換え（set_pairs）では、前と後の表の名前の走査 1 回ずつ。どれも確保は無い。
+- 枠付けの行を変えた要求だけ: 控えの確保（`Box` 1 つ・`Vec` 1 つ・元の行 1 つにつき 2 つ）と、出口での戻し。
+
+### 動かなくなる書き方
+
+- 応答に `keep-alive`・`upgrade`・`trailer` を載せてクライアントへ知らせる。
+- HEAD への応答・304 に自分の `content-length` を付ける。本文を替えずに、HTTP/2・HTTP/3 の応答から `content-length` だけを消す。
+- メッシュで `connection` だけを消してアップグレードを止める（`upgrade` を消す）。
 
 ## 試験
 
 | 試験 | 確かめること |
 |---|---|
-| `wasm::tests::b746_framing_tests`（7 件） | 名前の表・控えと戻し（同じ段の続く書き込み）・`upgrade` の例外・閉じる求め・控えが前の要求から残らない・続ける／Pause／トラップの出方・使い回すインスタンス |
+| `wasm::tests::b746_framing_tests`（10 件） | `te: trailers`・表の往復が控えを取らない・受けた値の往復・名前の表・控えと戻し（同じ段の続く書き込み）・`upgrade` の例外・閉じる求め・控えが前の要求から残らない・続ける／Pause／トラップの出方・使い回すインスタンス |
 | `wasm::host::headers::tests`・`tests/proxy_wasm_conformance.rs` の `b746_framing_writes_are_visible_within_the_phase` | 値の規則・書いた値が段の中で読める |
-| `standalone_e2e` の `wasm_framing_tests`（4 プロトコル。9 件） | 上流とクライアントが受けた枠付け（短く・長く・2 つ目・消す・`transfer-encoding`）、続く要求と応答がずれない、本文を替えるフィルタ、後のフィルタに元の行が見える、`connection: close`（中継・h2c の上流・静的ファイル 2 つ）、`upgrade` を消した要求と後ろの次の要求、値 |
-| `mesh::http1::tests::b746_*`（3 件） | メッシュの要求（Content-Length・chunked）と応答（HTTP/1.1・HTTP/2 の上流）、閉じる求め、`upgrade` |
+| `standalone_e2e` の `wasm_framing_tests`（4 プロトコル。9 件） | 上流とクライアントが受けた枠付け（短く・長く・2 つ目・消す・`transfer-encoding`・表の全部の置き換え・chunked の上流の応答・`http_call` を待つ Pause の後）、`te: trailers`、続く要求と応答がずれない、本文を替えるフィルタ、後のフィルタに元の行が見える、`connection: close`（中継・h2c の上流・静的ファイル 2 つ）、`upgrade` を消した要求と後ろの次の要求、値 |
+| `mesh::http1::tests::b746_*`（5 件） | `te: trailers`（HTTP/2 の上流）・chunked の応答に足した `content-length`・ メッシュの要求（Content-Length・chunked）と応答（HTTP/1.1・HTTP/2 の上流）、閉じる求め、`upgrade` |
 | `proxy::h1::split_after_body_tests` | 本文の後ろの切り分け |
 
 修正前の木では E2E の 9 件とメッシュの 3 件がすべて赤で、HTTP/1.1 の E2E では上流が `GET /smuggled` を別の要求として受けた。
-変異（戻しを外す・控えの後始末を外す・値の検査を外す）はどれも赤になる。
+変異（戻しを外す・控えの後始末を外す・値の検査を外す・`te` の例外を外す・set_pairs の控えを外す・いつも控える・受けた値の例外を
+外す）はどれも赤になる。
 
 ## 確かめていないこと
 
 - 性能（命令数の比較はしていない）。
-- HTTP 呼び出しを待つ Pause からの再開は、本物の呼び出しでは試していない（同じ段の続く書き込みと、本文を待つ Pause は試した）。
 - メッシュの HTTP/2 のクライアントの応答（`src/mesh/h2.rs`）はコードの読みだけ。Istio の実機の E2E は回していない。
-- トレーラの表に書いた枠付けの名前は対象にしていない（枠付けには使わない。HTTP/2・HTTP/3 のトレーラに載れば malformed になり得る）。
+- トレーラの表に書いた枠付けの名前は対象にしていない（B-789）。
 
 ## 関連
 
