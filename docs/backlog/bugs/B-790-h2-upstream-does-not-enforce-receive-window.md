@@ -92,8 +92,8 @@ WINDOW_UPDATE していない分は、渡した分（128 KiB に達した時点�
 | clippy `full` / `full,epoll` / `full,mesh-istio,mesh-linkerd` | 51059743773 / 51059985576 / 51060801214 | 緑 |
 | 変異 a（`probe/b790-mut-a`: ストリーム・接続の超過の判定と、終わった後の判定を外す） | 51059952270 | 赤: 超過の 3 本・詰め物の 1 本・`b791_` の 1 本（「one byte over the stream window」など） |
 | 変異 b（`probe/b790-mut-b`: 詰め物を数えない・返さない） | 51060138106 | 赤: 詰め物の 2 本だけ（「one byte over the stream window, padding included」と、512 バイトで止まる） |
-| 単体 `mesh::`・`http2::`、`full,mesh-istio,mesh-linkerd` | 51061128985 | 実行待ち（この文を書いた時点） |
-| clippy feature なし / `full` を Rust 1.96.0 / doc `full,api` | 51061369045 / 51061424039 / 51061431028 | 実行待ち（同上） |
+| 単体 `mesh::`・`http2::`、`full,mesh-istio,mesh-linkerd` | 51061128985 | 緑 |
+| clippy feature なし / `full` を Rust 1.96.0 / doc `full,api` | 51061369045 / 51061424039 / 51061431028 | 緑 |
 
 題を直すためにコミットを作り直したので、番号の小さい実行（51060138106 まで）のコミットは今の枝に無い。コードの木は同じ。
 
