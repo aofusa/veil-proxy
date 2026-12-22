@@ -280,7 +280,6 @@ async fn client_to_upstream<C: RelayClient>(
         }
         buf = filter.apply(buf).await.ok_or(Stop)?;
         // 書く物が無い周は書き込みで実行器へ戻らないので、続きが在る見込みでも可読を待つ（もう片方の方向を待たせない）
-        more &= !buf.is_empty();
         buf = match write_socket(|buf| upstream.write(buf), buf).await {
             Ok(buf) => buf,
             Err(e) => {
