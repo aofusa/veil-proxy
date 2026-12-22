@@ -406,27 +406,33 @@ pub(crate) fn parse_idp(value: &[u8]) -> Result<CrlIdp<'_>, &'static str> {
 /// 証明書の CRL 配布点（[`CertCrlScope::crldp`]）のどれかが、失効リストの issuingDistributionPoint の fullName
 /// （[`CrlIdp::full_name`]）を指し得るか（F-379）。確保しない。
 ///
-/// 名前は全部の種類を GeneralName の符号化（タグと中身）の一致で比べる。rustls-webpki が権限を認めるのは reasons・
-/// cRLIssuer の無い配布点の URI だけだが、ここは「指していないと言い切れる」ときだけ偽を返す: 偽なら呼び手はその失効
-/// リストを外し、もっと古い範囲の広いものを使い得る。真でも権限を認めるのは rustls-webpki で、認めなければ失効の状態が
-/// 分からないとして断られる。言い切れないのは次のもの:
+/// directoryName は [`names_may_match`]、ほかの種類の名前は GeneralName の符号化（タグと中身）の一致で比べる。
+/// rustls-webpki が権限を認めるのは reasons・cRLIssuer の無い配布点の URI だけだが、ここは「指していないと言い切れる」
+/// ときだけ偽を返す: 偽なら呼び手はその失効リストを外し、もっと古い範囲の広いものを使い得る。真でも権限を認めるのは
+/// rustls-webpki で、認めなければ失効の状態が分からないとして断られる。言い切れないのは次のもの:
 /// - reasons・cRLIssuer のある配布点: 名前だけを見る（RFC 5280 6.3.3 (b)(2)(i)。名前が無ければ cRLIssuer の名前）
-/// - 発行者からの相対の名前: issuingDistributionPoint の directoryName の最後の RDN が同じなら合うとする
+/// - 符号化だけが違うかもしれない directoryName（B-776）
+/// - 発行者からの相対の名前: issuingDistributionPoint の directoryName の最後の RDN が同じかもしれないなら合うとする
 /// - 名前の無い配布点・壊れた配布点・空の拡張: 何とでも合うとする
 pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
     let any_name = |names: &[u8]| {
         names.is_empty()
             || DerSeq(names).any(|n| match n {
-                Ok(n) => DerSeq(idp_full_name).flatten().any(|i| i == n),
+                Ok(n) => DerSeq(idp_full_name).flatten().any(|i| {
+                    i == n || (i.0 == 0xa4 && n.0 == 0xa4 && dir_names_may_match(i.1, n.1))
+                }),
                 Err(()) => true,
             })
     };
     let last_rdn = |rdn: &[u8]| {
         DerSeq(idp_full_name).flatten().any(|(t, name)| {
             t == 0xa4
-                && der_only(name, 0x30)
-                    .and_then(|rdns| DerSeq(rdns).flatten().last())
-                    .is_some_and(|(_, last)| last == rdn)
+                && match der_only(name, 0x30).map(|rdns| DerSeq(rdns).last()) {
+                    Some(Some(Ok((0x31, last)))) => rdns_may_match(last, rdn),
+                    // 空の名前
+                    Some(None) => false,
+                    _ => true,
+                }
         })
     };
     let point_matches = |dp: &[u8]| {
@@ -481,9 +487,306 @@ fn der_time(tag: u8, body: &[u8]) -> Option<i64> {
     Some(days * 86400 + h * 3600 + mi * 60 + se)
 }
 
+// ---------------------------------------------------------------------------
+// 符号化だけが違う同じ名前（B-776）
+// ---------------------------------------------------------------------------
+
+/// 2 つの名前（Name の DER の中身 = RDN の並び）が同じかもしれないか（B-776）。偽は「違うと言い切れる」ときだけ。
+///
+/// Envoy（BoringSSL の `X509_NAME_cmp`。`x_name.c` の `asn1_string_canon`）は、値の文字列を UTF-8 に直し、ASCII の大文字を
+/// 小文字にし、前後の空白を除き、間の空白の連なりを 1 つにしてから比べる。ここでは次のように比べる:
+/// - RDN の数・属性の種類（OID）が違えば、違う
+/// - 値が UTF8String・ASCII だけの PrintableString・ASCII だけの IA5String どうしなら、Envoy と同じに揃えて比べる
+/// - ほかの型（BMPString・TeletexString など）・ASCII でない PrintableString と IA5String・属性を 2 つ以上持つ RDN は、
+///   揃えるのに変換か並べ替えが要るので、同じかもしれないとする（名前のほかの所が違えば、違う）
+/// - 読めない DER・空の RDN（BoringSSL は読み飛ばす）がどちらかにあれば、同じかもしれないとする
+///
+/// 確保・再帰をせず、両方の長さの和に比例した時間で終わる。
+pub(crate) fn names_may_match(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (mut a, mut b) = (DerSeq(a), DerSeq(b));
+    let mut differ = false;
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            return !differ;
+        }
+        // 違いが見つかっても最後まで読む（後ろに読めない所があれば、違うと言い切らない）
+        let mut rdns = [None, None];
+        for (slot, e) in rdns.iter_mut().zip([x, y]) {
+            *slot = match e {
+                None => None,
+                Some(Ok((0x31, set))) => match Rdn::read(set) {
+                    None => return true,
+                    rdn => rdn,
+                },
+                Some(_) => return true,
+            };
+        }
+        differ |= match rdns {
+            [Some(x), Some(y)] => x.differs(&y),
+            _ => true,
+        };
+    }
+}
+
+/// directoryName（GeneralName の `[4]` の中身 = Name の DER）どうしの [`names_may_match`]。
+fn dir_names_may_match(a: &[u8], b: &[u8]) -> bool {
+    match (der_only(a, 0x30), der_only(b, 0x30)) {
+        (Some(a), Some(b)) => names_may_match(a, b),
+        _ => true,
+    }
+}
+
+/// RDN（SET の中身）どうしの [`names_may_match`]。
+fn rdns_may_match(a: &[u8], b: &[u8]) -> bool {
+    match (Rdn::read(a), Rdn::read(b)) {
+        (Some(a), Some(b)) => !a.differs(&b),
+        _ => true,
+    }
+}
+
+/// 名前の 1 段（RDN）。
+enum Rdn<'a> {
+    /// 属性が 1 つ（種類の OID・値のタグと中身）
+    One(&'a [u8], u8, &'a [u8]),
+    /// 属性が 2 つ以上
+    Many,
+}
+
+impl<'a> Rdn<'a> {
+    /// SET の中身を読む。空・読めないなら `None`。
+    fn read(set: &'a [u8]) -> Option<Self> {
+        let mut out = None;
+        for e in DerSeq(set) {
+            let (0x30, attr) = e.ok()? else {
+                return None;
+            };
+            let Some((0x06, oid, value)) = der_next(attr) else {
+                return None;
+            };
+            let Some((tag, value, [])) = der_next(value) else {
+                return None;
+            };
+            out = Some(match out {
+                None => Rdn::One(oid, tag, value),
+                Some(_) => Rdn::Many,
+            });
+        }
+        out
+    }
+
+    /// 違うと言い切れるか。
+    fn differs(&self, other: &Self) -> bool {
+        let (Rdn::One(oid, tag, value), Rdn::One(oid2, tag2, value2)) = (self, other) else {
+            return false;
+        };
+        oid != oid2
+            || (is_plain_text(*tag, value)
+                && is_plain_text(*tag2, value2)
+                && !folded(value).eq(folded(value2)))
+    }
+}
+
+/// 中身のバイトが、そのまま UTF-8 の文字列として読める型か。
+fn is_plain_text(tag: u8, value: &[u8]) -> bool {
+    match tag {
+        // UTF8String
+        0x0c => std::str::from_utf8(value).is_ok(),
+        // PrintableString・IA5String（BoringSSL は ASCII でないバイトを Latin-1 として UTF-8 に直す）
+        0x13 | 0x16 => value.is_ascii(),
+        _ => false,
+    }
+}
+
+/// 前後の空白を除き、間の空白の連なりを 1 つにし、ASCII の大文字を小文字にした値（空白は BoringSSL の
+/// `OPENSSL_isspace` と同じ 6 つ。`u8::is_ascii_whitespace` は垂直タブを含まない）。
+fn folded(value: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut started = false;
+    let mut gap = false;
+    // 空白は溜めておき、次の空白でない文字の前に 1 つだけ出す（先頭と末尾の空白は出ない）
+    value
+        .iter()
+        .flat_map(move |&b| {
+            if matches!(b, b' ' | 0x09..=0x0d) {
+                gap = started;
+                return [None, None];
+            }
+            started = true;
+            [
+                std::mem::take(&mut gap).then_some(b' '),
+                Some(b.to_ascii_lowercase()),
+            ]
+        })
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-776: 名前の緩い比べ。符号化だけの違いは同じかもしれない・違う名前は違うと言い切る・判断できないものは
+    /// 同じかもしれない
+    #[test]
+    fn names_differing_only_in_encoding_may_match() {
+        const CN: u8 = 3;
+        const O: u8 = 10;
+        const UTF8: u8 = 0x0c;
+        const PRINTABLE: u8 = 0x13;
+        const IA5: u8 = 0x16;
+        const TELETEX: u8 = 0x14;
+        const BMP: u8 = 0x1e;
+        let tlv = |tag: u8, body: &[u8]| [&[tag, body.len() as u8][..], body].concat();
+        let attr = |id: u8, tag: u8, v: &[u8]| {
+            tlv(0x30, &[&[6, 3, 0x55, 4, id][..], &tlv(tag, v)].concat())
+        };
+        let rdn = |id: u8, tag: u8, v: &[u8]| tlv(0x31, &attr(id, tag, v));
+        let cn = |tag: u8, v: &[u8]| rdn(CN, tag, v);
+        let org = |v: &[u8]| rdn(O, UTF8, v);
+        let two = tlv(0x31, &[attr(CN, UTF8, b"a"), attr(O, UTF8, b"b")].concat());
+        let owt = tlv(0x31, &[attr(O, UTF8, b"b"), attr(CN, UTF8, b"a")].concat());
+        // 長さを長い形で書いた同じ CN（BER）
+        let mut long = vec![0x31, 0x81];
+        long.extend_from_slice(&cn(UTF8, b"a")[1..]);
+        let yes = true;
+        let no = false;
+        for (what, a, b, same) in [
+            ("same bytes", cn(UTF8, b"a"), cn(UTF8, b"a"), yes),
+            (
+                "string type",
+                cn(UTF8, b"Acme CA"),
+                cn(PRINTABLE, b"Acme CA"),
+                yes,
+            ),
+            ("ia5", cn(IA5, b"a"), cn(PRINTABLE, b"a"), yes),
+            ("case", cn(UTF8, b"Acme CA"), cn(UTF8, b"ACME ca"), yes),
+            ("outer spaces", cn(UTF8, b" a "), cn(UTF8, b"a"), yes),
+            (
+                "inner spaces",
+                cn(UTF8, b"a b"),
+                cn(UTF8, b"a \t\x0b\n b"),
+                yes,
+            ),
+            ("only spaces", cn(UTF8, b"  "), cn(PRINTABLE, b""), yes),
+            ("length form", cn(UTF8, b"a"), long, yes),
+            ("inner space or none", cn(UTF8, b"a b"), cn(UTF8, b"ab"), no),
+            ("other value", cn(UTF8, b"ca 1"), cn(UTF8, b"ca 2"), no),
+            (
+                "other value and type",
+                cn(UTF8, b"ca 1"),
+                cn(PRINTABLE, b"ca 2"),
+                no,
+            ),
+            ("prefix", cn(UTF8, b"ca"), cn(UTF8, b"ca 1"), no),
+            ("empty value", cn(UTF8, b""), cn(UTF8, b"a"), no),
+            ("other attribute", cn(UTF8, b"a"), rdn(O, UTF8, b"a"), no),
+            ("no name", Vec::new(), Vec::new(), yes),
+            ("no name and one", Vec::new(), cn(UTF8, b"a"), no),
+            (
+                "one more level",
+                cn(UTF8, b"a"),
+                [cn(UTF8, b"a"), cn(UTF8, b"a")].concat(),
+                no,
+            ),
+            (
+                "second level",
+                [org(b"x"), cn(UTF8, b"A")].concat(),
+                [org(b"X"), cn(PRINTABLE, b"a")].concat(),
+                yes,
+            ),
+            (
+                "second level, other value",
+                [org(b"x"), cn(UTF8, b"a")].concat(),
+                [org(b"x"), cn(PRINTABLE, b"b")].concat(),
+                no,
+            ),
+            (
+                "order of levels",
+                [org(b"x"), cn(UTF8, b"a")].concat(),
+                [cn(UTF8, b"a"), org(b"x")].concat(),
+                no,
+            ),
+            // ASCII でない UTF8String どうしはバイトで決まる（ASCII の文字だけを揃える）
+            (
+                "utf-8",
+                cn(UTF8, "é CA".as_bytes()),
+                cn(UTF8, "é  ca".as_bytes()),
+                yes,
+            ),
+            (
+                "utf-8 case",
+                cn(UTF8, "é".as_bytes()),
+                cn(UTF8, "É".as_bytes()),
+                no,
+            ),
+            (
+                "utf-8 and ascii",
+                cn(UTF8, "é".as_bytes()),
+                cn(PRINTABLE, b"e"),
+                no,
+            ),
+            // 判断できないもの
+            (
+                "latin-1",
+                cn(UTF8, "é".as_bytes()),
+                cn(PRINTABLE, b"\xe9"),
+                yes,
+            ),
+            ("not utf-8", cn(UTF8, b"\xe9"), cn(UTF8, b"a"), yes),
+            ("teletex", cn(TELETEX, b"a"), cn(UTF8, b"b"), yes),
+            ("bmp", cn(BMP, b"\0a"), cn(UTF8, b"a"), yes),
+            ("two attributes", two.clone(), owt, yes),
+            ("two attributes and one", two.clone(), cn(UTF8, b"a"), yes),
+            (
+                "two attributes, other level differs",
+                [org(b"x"), two.clone()].concat(),
+                [org(b"y"), two].concat(),
+                no,
+            ),
+            (
+                "unknown type, other level differs",
+                [org(b"x"), cn(BMP, b"\0a")].concat(),
+                [org(b"y"), cn(UTF8, b"a")].concat(),
+                no,
+            ),
+            // 読めないもの・空の RDN は、ほかの所が違っていても言い切らない
+            ("cut", cn(UTF8, b"a"), vec![0x31, 9, 0x30], yes),
+            ("not a set", cn(UTF8, b"a"), tlv(0x30, b""), yes),
+            (
+                "empty set",
+                cn(UTF8, b"a"),
+                [cn(UTF8, b"a"), tlv(0x31, b"")].concat(),
+                yes,
+            ),
+            (
+                "no value",
+                cn(UTF8, b"a"),
+                tlv(0x31, &tlv(0x30, &[6, 1, 1])),
+                yes,
+            ),
+            (
+                "bytes after the value",
+                cn(UTF8, b"a"),
+                tlv(0x31, &tlv(0x30, &[6, 1, 1, 0x0c, 0, 0])),
+                yes,
+            ),
+            (
+                "cut after a difference",
+                cn(UTF8, b"a"),
+                [cn(UTF8, b"b"), vec![0x31]].concat(),
+                yes,
+            ),
+        ] {
+            assert_eq!(names_may_match(&a, &b), same, "{what}");
+            assert_eq!(names_may_match(&b, &a), same, "{what} (swapped)");
+            // 末尾のどこで切っても panic しない
+            for n in 0..b.len() {
+                let _ = names_may_match(&a, &b[..n]);
+            }
+        }
+    }
 
     fn crl_der(this_update: (i32, u8, u8)) -> Vec<u8> {
         use rcgen::{
@@ -647,7 +950,10 @@ mod tests {
             (z_uri.clone(), true),
             (y_uri.clone(), false),
             (dir(&[b"ca", b"p1"]), true),
+            (dir(&[b"CA ", b" P1"]), true),
             (dir(&[b"ca", b"p2"]), false),
+            (dir(&[b"ca"]), false),
+            (tlv(0xa4, &[0x30]), true),
             (tlv(0x82, b"crl.test"), true),
             (tlv(0x81, b"crl.test"), false),
             ([&y_uri[..], &dir(&[b"ca", b"p1"])].concat(), true),
@@ -692,7 +998,13 @@ mod tests {
                 false,
             ),
             ("relative", point(&[&rel(b"p1")]), true),
+            ("relative, other case", point(&[&rel(b"P1")]), true),
             ("relative, other name", point(&[&rel(b"p2")]), false),
+            (
+                "relative, broken",
+                point(&[&tlv(0xa0, &tlv(0xa1, &[0x30]))]),
+                true,
+            ),
             ("no name", point(&[]), true),
             ("reasons only", point(&[reasons]), true),
             ("empty full name", point(&[&full(b"")]), true),

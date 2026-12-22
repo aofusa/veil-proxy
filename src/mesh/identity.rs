@@ -385,11 +385,11 @@ pub fn set_roots_pem(name: &str, pem: &[u8]) -> Result<(), String> {
 pub fn set_roots(name: &str, pem: &[u8], crls: Option<&RevocationLists>) -> Result<(), String> {
     let roots = Arc::new(build_roots(pem, crls)?);
     let mut changed = false;
+    let mut same = false;
     STORE.rcu(|cur| {
-        changed = cur
-            .roots
-            .get(name)
-            .is_some_and(|old| old.pem != roots.pem || old.crl_id != roots.crl_id);
+        let old = cur.roots.get(name);
+        same = old.is_some_and(|old| old.pem == roots.pem && old.crl_id == roots.crl_id);
+        changed = old.is_some() && !same;
         let mut r = cur.roots.clone();
         r.insert(name.to_string(), roots.clone());
         Store {
@@ -399,6 +399,21 @@ pub fn set_roots(name: &str, pem: &[u8], crls: Option<&RevocationLists>) -> Resu
     });
     if changed {
         bump_trust_generation();
+    }
+    // B-776: 拒否（NACK）にすると前の失効リストのままになり、新しい失効が効かない。受け取って、証明書ごとに断る
+    let clash = roots
+        .crl_server_verifier
+        .as_ref()
+        .and_then(|v| v.name_clash());
+    if let (false, Some((a, b))) = (same, clash) {
+        ftlog::warn!(
+            "[mesh] trust anchors {}: the issuer names of CRL #{} and CRL #{} may be the same name in different encodings; \
+             a certificate is rejected while the newest list that applies to it has the other encoding of its issuer's \
+             name. Publish the CA's lists with the same encoding of the name as in its certificates",
+            crate::config::shown(name),
+            a,
+            b
+        );
     }
     Ok(())
 }
@@ -1091,15 +1106,24 @@ pub(crate) mod test_pki {
         tlv(0x86, uri.as_bytes())
     }
 
-    /// 相対の識別名（CN 1 つ）の SET の中身。
-    fn rdn(cn: &str) -> Vec<u8> {
-        let atv = [&[6, 3, 0x55, 4, 3][..], &tlv(0x0c, cn.as_bytes())].concat();
+    /// UTF8String・PrintableString のタグ
+    pub const UTF8: u8 = 0x0c;
+    pub const PRINTABLE: u8 = 0x13;
+
+    /// 相対の識別名（CN 1 つ。値の文字列の型は `tag`）の SET の中身。
+    fn rdn(tag: u8, cn: &str) -> Vec<u8> {
+        let atv = [&[6, 3, 0x55, 4, 3][..], &tlv(tag, cn.as_bytes())].concat();
         tlv(0x30, &atv)
     }
 
     /// GeneralName の directoryName（CN 1 つ）。
     pub fn gn_dir(cn: &str) -> Vec<u8> {
-        tlv(0xa4, &tlv(0x30, &tlv(0x31, &rdn(cn))))
+        gn_dir_as(UTF8, cn)
+    }
+
+    /// 値の文字列の型を指定した [`gn_dir`]。
+    pub fn gn_dir_as(tag: u8, cn: &str) -> Vec<u8> {
+        tlv(0xa4, &tlv(0x30, &tlv(0x31, &rdn(tag, cn))))
     }
 
     /// `[0]` distributionPoint の fullName（`names` は GeneralName を並べたもの）。
@@ -1109,7 +1133,22 @@ pub(crate) mod test_pki {
 
     /// `[0]` distributionPoint の、発行者からの相対の名前（CN 1 つ）。
     pub fn dp_relative(cn: &str) -> Vec<u8> {
-        tlv(0xa0, &tlv(0xa1, &rdn(cn)))
+        dp_relative_as(UTF8, cn)
+    }
+
+    /// 値の文字列の型を指定した [`dp_relative`]。
+    pub fn dp_relative_as(tag: u8, cn: &str) -> Vec<u8> {
+        tlv(0xa0, &tlv(0xa1, &rdn(tag, cn)))
+    }
+
+    /// `ca` の、発行者の名前を PrintableString の `cn` で書くもの（鍵は同じ。rcgen の既定は UTF8String）。
+    pub fn printable_name(ca: &Ca, cn: &str) -> Ca {
+        signing_as(ca, |p| {
+            let mut dn = DistinguishedName::new();
+            let cn = rcgen::string::PrintableString::try_from(cn).unwrap();
+            dn.push(DnType::CommonName, rcgen::DnValue::PrintableString(cn));
+            p.distinguished_name = dn;
+        })
     }
 
     /// CRL 配布点の拡張（配布点は 1 つ。`point` は DistributionPoint の要素を並べたもの）。
@@ -2431,6 +2470,147 @@ mod tests {
             let (r, n) = go(&who(&rogue, 0x3a40_0002, pad));
             both(r, &format!("forged, {pad} more names"), bad_signature);
             assert_eq!(n > 0, pad == 0, "{n} comparisons with {pad} more names");
+        }
+    }
+
+    /// B-776: 同じ CA の新しい失効リストが、発行者の名前を証明書と違う符号化（文字列の型・大文字と小文字・空白）で書いて
+    /// いるとき、符号化の同じ古い失効リストで失効済みの証明書を通さない（Envoy は同じ名前とみなして新しい方で断る。veil は
+    /// rustls-webpki に渡せないので、失効の状態が分からないとして断る）
+    #[test]
+    fn crl_newer_list_with_a_differently_encoded_issuer_is_not_ignored() {
+        let ca = root("crl enc");
+        let n = "crl-enc";
+        let bad = leaf(&ca, 0x3b00_0001, "srv.test", URI_S);
+        let good = leaf(&ca, 0x3b00_0002, "srv.test", URI_S);
+        let old = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let go = |pems: &[&str], l: &Leaf| judge(n, &ca.pem, pems, &[&l.der]);
+        // 警告に載せる組（失効リストの番号）
+        let clash = || {
+            let r = roots(n).unwrap();
+            r.crl_server_verifier.as_ref().unwrap().name_clash()
+        };
+        for name in ["crl enc", "CRL Enc", " crl   enc "] {
+            let new = crl_pem_at(
+                &printable_name(&ca, name),
+                &[0x3b00_0001],
+                (2022, 1, 1),
+                FAR,
+            );
+            for pems in [[&*old, &*new], [&*new, &*old]] {
+                both(go(&pems, &bad), &format!("revoked, {name:?}"), unknown);
+                // 失効していない証明書も断る（渡せない失効リストの中身は見ない）
+                both(go(&pems, &good), &format!("good, {name:?}"), unknown);
+                assert_eq!(clash(), Some((1, 2)), "{name:?}");
+            }
+        }
+        let other = printable_name(&ca, "crl enc");
+        // 符号化の同じ失効リストの方が新しければ、それで判定する
+        let new = crl_pem_at(&other, &[], (2022, 1, 1), FAR);
+        let newest = crl_pem_at(&ca, &[0x3b00_0001], (2023, 1, 1), FAR);
+        both(go(&[&old, &new, &newest], &bad), "newest", revoked);
+        both(go(&[&old, &new, &newest], &good), "newest", passes);
+        // 発行の時刻が同じなら断る（どちらが後か言えない）
+        let same = crl_pem_at(&other, &[], (2020, 1, 1), FAR);
+        both(go(&[&old, &same], &good), "same time", unknown);
+        // 符号化の違う方が期限切れ・範囲の外・別の鍵なら、今までどおり符号化の同じ方で判定する
+        let expired = crl_pem_at(&other, &[], (2022, 1, 1), (2023, 1, 1));
+        both(go(&[&old, &expired], &good), "expired", passes);
+        let part = crl_pem_idp(&other, &[], (2022, 1, 1), FAR, Some(DP));
+        both(go(&[&old, &part], &good), "out of scope", passes);
+        let stranger = printable_name(&root("crl enc"), "crl enc");
+        let theirs = crl_pem_at(&stranger, &[], (2022, 1, 1), FAR);
+        both(go(&[&old, &theirs], &good), "other key", passes);
+        // 名前の違う CA の失効リストは関わらない
+        let apart = crl_pem_at(&root("crl enc 2"), &[], (2022, 1, 1), FAR);
+        both(go(&[&old, &apart], &good), "other name", passes);
+        assert_eq!(clash(), None);
+    }
+
+    /// B-776: 失効リストと証明書の配布点の directoryName の符号化だけが違うとき、新しい分割した失効リストを範囲の外と
+    /// みなして古い全体の失効リストで通さない。名前の違う分割は今までどおり選び分ける
+    #[test]
+    fn crl_differently_encoded_directory_name_is_not_out_of_scope() {
+        let ca = root("crl-dirname");
+        let all = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let part = |revoked: &[u64], year, uri: &str, dir: &str| {
+            let names = [gn_uri(uri), gn_dir(dir)].concat();
+            let pem = crl_pem_at(&ca, revoked, (year, 1, 1), FAR);
+            crl_with_exts(&pem, &ca, &[(EXT_IDP, tlv(0x30, &dp_full(&names)))])
+        };
+        let who = |serial, point: &[u8]| {
+            leaf_edit(&ca, serial, "srv.test", URI_S, |p| {
+                p.custom_extensions.push(crldp_ext(point))
+            })
+        };
+        let bad = 0x3b10_0001;
+        let p1 = part(&[bad], 2022, DP, "p 1");
+        for (what, point) in [
+            ("printable", dp_full(&gn_dir_as(PRINTABLE, "p 1"))),
+            ("case", dp_full(&gn_dir("P 1"))),
+            ("spaces", dp_full(&gn_dir(" p  1 "))),
+            (
+                "with another URI",
+                dp_full(&[gn_uri("http://crl.test/other"), gn_dir_as(PRINTABLE, "p 1")].concat()),
+            ),
+            ("relative", dp_relative_as(PRINTABLE, "P 1")),
+        ] {
+            let l = who(bad, &point);
+            both(
+                judge("crl-dirname", &ca.pem, &[&all, &p1], &[&l.der]),
+                what,
+                unknown,
+            );
+        }
+        // URI と directoryName の両方を持つ普通の分割: 名前の違う（もっと新しい）分割は選ばない
+        let p2 = part(&[], 2023, "http://crl.test/p2", "p 2");
+        let own = dp_full(&[gn_uri(DP), gn_dir("p 1")].concat());
+        for (serial, ok) in [
+            (bad, revoked as fn(&Result<(), Side>) -> bool),
+            (0x3b10_0002, passes as fn(&Result<(), Side>) -> bool),
+        ] {
+            let l = who(serial, &own);
+            let r = judge("crl-dirname", &ca.pem, &[&all, &p1, &p2], &[&l.der]);
+            both(r, "two partitions", ok);
+        }
+    }
+
+    /// B-776: 署名を確かめる前に突き合わせる CRL 配布点の長さの上限は、示された証明書の全部の合計で数える（1 枚ずつは上限の
+    /// 内でも、枚数を増やして費用を積ませない）
+    #[test]
+    fn crl_distribution_point_limit_counts_all_presented_certificates() {
+        use crate::mesh::crl::tests::COMPARED;
+        let ca = root("crl-total");
+        let rogue = root("crl-total");
+        let all = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let part = crl_pem_idp(&ca, &[0x3b20_0001], (2022, 1, 1), FAR, Some(DP));
+        // 配布点の拡張は 1 枚で約 600 バイト
+        let who = |ca: &Ca, serial| {
+            let mut names: Vec<u8> = (0..20)
+                .flat_map(|i| gn_uri(&format!("http://crl.test/pad/{i:04}")))
+                .collect();
+            names.extend(gn_uri(DP));
+            leaf_edit(ca, serial, "srv.test", URI_S, |p| {
+                p.custom_extensions.push(crldp_ext(&dp_full(&names)))
+            })
+        };
+        let go = |chain: &[&Leaf]| {
+            COMPARED.set(0);
+            let ders: Vec<_> = chain.iter().map(|l| &l.der).collect();
+            let r = judge("crl-total", &ca.pem, &[&all, &part], &ders);
+            (r, COMPARED.get())
+        };
+        let forged = who(&rogue, 0x3b20_0003);
+        let (_, n) = go(&[&forged]);
+        assert!(n > 0, "one certificate is within the limit");
+        let (r, n) = go(&[&forged, &forged]);
+        both(r, "forged", |r| r.is_err());
+        assert_eq!(n, 0, "comparisons before any signature was checked");
+        // 正しい証明書は、合計が上限を超えても今までどおり判定する
+        for (serial, ok) in [
+            (0x3b20_0001, revoked as fn(&Result<(), Side>) -> bool),
+            (0x3b20_0002, passes as fn(&Result<(), Side>) -> bool),
+        ] {
+            both(go(&[&who(&ca, serial), &forged]).0, "over the limit", ok);
         }
     }
 
