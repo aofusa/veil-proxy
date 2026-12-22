@@ -745,6 +745,11 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         self.decrypts_in_user_space()
     }
 
+    /// HTTP/1.1 の閉じる前の読み捨てと同じ述語（[`Self::decrypts_in_user_space`]）で決める（B-687）
+    fn socket_under_user_space_tls(&mut self) -> Option<&mut TcpStream> {
+        self.decrypts_in_user_space().then_some(&mut self.inner)
+    }
+
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
         if !self.held.is_empty() {
             // F-322: 溜めた応答を先に送る（溜めない読み書きが続いた。まれなので Box に入れてフューチャを太らせない）

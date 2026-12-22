@@ -65,6 +65,11 @@ impl<S: AsyncReadRent + Unpin> AsyncReadRent for BufferedStream<S> {
         self.inner.reads_may_complete_inline()
     }
 
+    /// 中の接続のとおり（先読みの残りは読み捨てる相手ではない。B-687）
+    fn socket_under_user_space_tls(&mut self) -> Option<&mut crate::runtime::tcp::TcpStream> {
+        self.inner.socket_under_user_space_tls()
+    }
+
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
         if let Some(ref b) = self.buffer {
             let remaining = b.len() - self.pos;
