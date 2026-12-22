@@ -84,6 +84,8 @@ nightly の `quiche-lib` のジョブで関門にした）**
 10 GB に近く、足すと main のほかのジョブのキャッシュが追い出される。無しでも全体 1 分半ほど）。aofish の WSL
 （2026-12-21、load average 20 前後）では空の target から 87 秒 + 実行約 10 秒。
 
+2026-12-22: `integ/v0120-p1` の ci 50972079323 と nightly 50972083821 の `unit (vendored quiche)` のジョブが成功（1,236 件）
+
 ## upstream への覚え書き（送らない。この票だけ）
 
 - upstream の試験の期待値は BoringSSL の既定のグループ（古典だけ）の握手の形を前提にしている。aws-lc（既定でポスト量子の
