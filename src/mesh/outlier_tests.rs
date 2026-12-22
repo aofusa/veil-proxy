@@ -605,6 +605,9 @@ const LAST: &[u8] = b"LAST-PART";
 /// 短い期限と、それより長い（効かない）期限
 const SHORT: Duration = Duration::from_millis(600);
 const LONG: Duration = Duration::from_secs(60);
+/// [`Body::Split`] に掛けるストリームの全体の上限。送り終えるのは 1/8（150 ms）の 450 ms 後、上限の 600 ms 前で、どちらの余裕も
+/// やり直す止まりの長さ（`SHORT / 2`）より長い
+const SPLIT_LIMIT: Duration = Duration::from_millis(1200);
 /// 期限より長くかけて本文を送るときの、断片の間
 const PAUSE: Duration = Duration::from_millis(1500);
 
@@ -616,7 +619,7 @@ enum Body {
     Once,
     /// 本文の途中で [`PAUSE`] だけ止まる
     Slow,
-    /// 本文を、期限の中で（1/8 は過ぎてから）2 回に分けて送る
+    /// 本文を、[`SHORT`] だけ間を置いて 2 回に分けて送る（全体の上限が [`SPLIT_LIMIT`] なら、1/8 を過ぎてから、期限の中で）
     Split,
     /// 本文の途中で止まったまま、応答を待つ
     Stalled,
@@ -697,7 +700,7 @@ fn upload(c: &mut TcpStream, down_h2: bool, body: Body) -> (u16, Duration) {
         let slow = body == Body::Slow;
         // 理由付き allow: 試験のクライアントのスレッドで、本文の途中で止まる（データプレーンの外）
         #[allow(clippy::disallowed_methods)]
-        std::thread::sleep(if slow { PAUSE } else { SHORT / 4 });
+        std::thread::sleep(if slow { PAUSE } else { SHORT });
         if slow {
             start = Instant::now();
         }
@@ -786,9 +789,15 @@ fn b777_silent_upstream_after_the_request_is_sent() {
 #[test]
 fn b777_stream_limit_counts_only_requests_sent_early() {
     check_limits(None, Some(SHORT), Body::None, false, (504, COUNTED));
-    // 1/8 が、やり直す止まりの長さ（SHORT / 2）より長くなる上限
+    // 1/8（450 ms）が、やり直す止まりの長さ（`SHORT / 2`）より長くなる上限
     check_limits(None, Some(SHORT * 6), Body::Once, false, (504, COUNTED));
-    check_limits(None, Some(SHORT), Body::Split, false, (504, NOT_COUNTED));
+    check_limits(
+        None,
+        Some(SPLIT_LIMIT),
+        Body::Split,
+        false,
+        (504, NOT_COUNTED),
+    );
 }
 
 /// B-777: 本文の途中で全体の上限が過ぎれば 408（応答の窓が一緒に在っても）
@@ -807,9 +816,10 @@ fn b777_stream_limit_while_the_client_sends_the_body() {
 /// B-777: 応答の窓と全体の上限が両方在れば、短い方が効く
 #[test]
 fn b777_the_shorter_of_both_limits_ends_the_request() {
-    let (short, long) = (Some(SHORT), Some(LONG));
-    check_limits(short, long, Body::Split, false, (504, COUNTED));
-    check_limits(long, short, Body::Split, false, (504, NOT_COUNTED));
+    let long = Some(LONG);
+    check_limits(Some(SHORT), long, Body::Split, false, (504, COUNTED));
+    let stream = Some(SPLIT_LIMIT);
+    check_limits(long, stream, Body::Split, false, (504, NOT_COUNTED));
 }
 
 /// `body` の間だけ、このスレッドの、書き込みの止まりの上限を替える
@@ -1018,55 +1028,57 @@ fn failing_first(
     addr
 }
 
-/// B-777: 応答の窓は再試行をまたいで 1 つ。1 つ目の上流が 503 を返し、2 つ目が黙ったら、窓の残りだけで切れた 2 つ目の失敗には
-/// 数えない（1 つ目の 503 は数える）。HTTP/2 → HTTP/1.1 は再試行しない
+/// B-777: 応答の窓も全体の上限も、再試行をまたいで 1 つ。1 つ目の上流が 503 を返し、2 つ目が黙ったら、残りだけで切れた 2 つ目の
+/// 失敗には数えない（1 つ目の 503 は数える）。HTTP/2 → HTTP/1.1 は再試行しない
 #[test]
-fn b777_a_retry_that_inherits_the_window_is_not_counted() {
+fn b777_a_retry_that_inherits_a_limit_is_not_counted() {
     #[cfg(veil_rt_uring)]
     if crate::runtime::IoUring::new(8, 0).is_err() {
         return;
     }
     for (down_h2, up_h2) in [(false, false), (false, true), (true, true)] {
-        // 1 つ目の応答が窓の中で届くことに頼るので、機械が止まったときだけやり直す
-        crate::test_timing::retry_on_stall(SHORT / 2, || {
-            let what = format!("down_h2 {down_h2}, up_h2 {up_h2}");
-            let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (addrs, holds): (Vec<_>, Vec<_>) = (0..2)
-                .map(|_| {
-                    let (hold, hold_rx) = std::sync::mpsc::channel();
-                    (failing_first(up_h2, order.clone(), hold_rx), hold)
-                })
-                .unzip();
-            let retry = Arc::new(RetryPolicy {
-                num_retries: 1,
-                per_try_timeout: None,
-                on_5xx: true,
-                on_gateway_error: false,
-                on_connect_failure: false,
-                on_reset: false,
-                on_refused_stream: false,
-                on_reset_before_request: false,
-                on_retriable_status: false,
-                retriable_status_codes: Vec::new(),
-                grpc_codes: Vec::new(),
+        for (response, stream) in [(Some(SHORT), None), (None, Some(SHORT))] {
+            // 1 つ目の応答が期限の中で届くことに頼るので、機械が止まったときだけやり直す
+            crate::test_timing::retry_on_stall(SHORT / 2, || {
+                let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, response {response:?}");
+                let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (addrs, holds): (Vec<_>, Vec<_>) = (0..2)
+                    .map(|_| {
+                        let (hold, hold_rx) = std::sync::mpsc::channel();
+                        (failing_first(up_h2, order.clone(), hold_rx), hold)
+                    })
+                    .unzip();
+                let retry = Arc::new(RetryPolicy {
+                    num_retries: 1,
+                    per_try_timeout: None,
+                    on_5xx: true,
+                    on_gateway_error: false,
+                    on_connect_failure: false,
+                    on_reset: false,
+                    on_refused_stream: false,
+                    on_reset_before_request: false,
+                    on_retriable_status: false,
+                    retriable_status_codes: Vec::new(),
+                    grpc_codes: Vec::new(),
+                });
+                let timeout = RouteTimeout::new(response, stream);
+                let (ctx, states) = mesh_of(&addrs, proto_of(up_h2), timeout, Some(retry));
+                for st in &states {
+                    st.consecutive_5xx.store(1, Ordering::Relaxed);
+                }
+                let (status, _) = drive(down_h2, up_h2, ctx, states[0].clone(), holds, move |c| {
+                    upload(c, down_h2, Body::None)
+                });
+                let mut failures: Vec<_> = states
+                    .iter()
+                    .map(|st| st.consecutive_5xx.load(Ordering::Relaxed))
+                    .collect();
+                failures.sort_unstable();
+                assert_eq!(order.load(Ordering::Relaxed), 2, "{what}: attempts");
+                let want = (504, vec![NOT_COUNTED, COUNTED]);
+                assert_eq!((status, failures), want, "{what}");
             });
-            let timeout = RouteTimeout::new(Some(SHORT), None);
-            let (ctx, states) = mesh_of(&addrs, proto_of(up_h2), timeout, Some(retry));
-            for st in &states {
-                st.consecutive_5xx.store(1, Ordering::Relaxed);
-            }
-            let (status, _) = drive(down_h2, up_h2, ctx, states[0].clone(), holds, move |c| {
-                upload(c, down_h2, Body::None)
-            });
-            let mut failures: Vec<_> = states
-                .iter()
-                .map(|st| st.consecutive_5xx.load(Ordering::Relaxed))
-                .collect();
-            failures.sort_unstable();
-            assert_eq!(order.load(Ordering::Relaxed), 2, "{what}: attempts");
-            let want = (504, vec![NOT_COUNTED, COUNTED]);
-            assert_eq!((status, failures), want, "{what}");
-        });
+        }
     }
 }
 

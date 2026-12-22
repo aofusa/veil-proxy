@@ -171,10 +171,14 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   Circuit Breaking (failure accrual); certificate renewal with short-lived certificates; control plane restarts.
   - Route timeouts: `response` starts when the whole request has been sent, `request` when the request begins, and both
     apply when both are set. `response` works like Istio's `timeout` above. `request` answers 408 while the client is still
-    sending the body and 504 afterwards. It counts as a failure of the endpoint only on the first attempt, and only when
-    the client did not use up the time: the request had no body, its body (HTTP/1.1, up to 64 KiB) had already arrived when
-    the proxy started to forward it, or the whole request was sent within the first 1/8 of `request`. A unary gRPC call
-    normally is. To detect an endpoint that does not answer slower uploads, set `response` as well.
+    sending the body and 504 afterwards. The 504 counts as a failure of the endpoint when the
+    request had no body, when its body (HTTP/1.1, up to 64 KiB) had already arrived when the proxy started to forward it, or
+    when the whole request was sent within the first 1/8 of `request`, which is normal for a unary gRPC call. It does not
+    count when a request with a body took longer than that to send, when the attempt is a retry, or when the time ran out
+    while the request was still being sent. To detect an endpoint that does not answer slower uploads, set `response` as
+    well. For both timeouts, a request is sent when the proxy has handed all of it to the kernel (HTTP/1.1 upstream) or to
+    the HTTP/2 connection, so the time the upstream takes to read the rest of the body counts as the upstream's: with
+    `request`, a large body that the client sends quickly can count as a failure when the upstream reads it slowly.
   - Failure accrual works as in linkerd2-proxy: after `max-failures` consecutive failures the endpoint gets no
     requests for the penalty (`min-penalty`, doubled after each failed probe up to `max-penalty`, plus up to
     `jitter-ratio` of it; the sum never exceeds `max-penalty`). When the penalty ends, one request probes the endpoint: success readmits it (the next

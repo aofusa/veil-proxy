@@ -672,6 +672,7 @@ async fn forward(
                 out,
                 origin,
                 &mut limits,
+                attempt,
             )
             .await;
         }
@@ -1025,6 +1026,7 @@ async fn to_h1(
     mut out: Outcome,
     origin: Option<&Bytes>,
     limits: &mut Option<Limits>,
+    attempt: u32,
 ) -> Outcome {
     picked.begin();
     let started = Instant::now();
@@ -1202,8 +1204,8 @@ async fn to_h1(
     }
     // 応答
     let mut rbuf = BytesMut::with_capacity(16 * 1024);
-    // この組は再試行しない
-    let mut left = limits.as_mut().and_then(|l| l.sent(1));
+    // ここでは再試行しないが、前の試行（HTTP/2 の上流）の後にクラスタの設定が HTTP/1.1 に変わって来ることがある
+    let mut left = limits.as_mut().and_then(|l| l.sent(attempt));
     let head = loop {
         if let Some(i) = memchr::memmem::find(&rbuf, b"\r\n\r\n") {
             break rbuf.split_to(i + 4).freeze();
