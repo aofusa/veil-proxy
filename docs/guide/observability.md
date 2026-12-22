@@ -167,7 +167,8 @@ Entries of both lists are read like those of `[security] blocked_ips`: spaces ar
 entry that cannot be read (including one with a leading zero, a sign, or a prefix longer than the address) is a
 configuration error, so veil does not start, and a reload or `veil -t` fails. On a dual-stack `[::]` listener an IPv4
 client appears as `::ffff:a.b.c.d` and is matched as IPv4: IPv4 entries apply to it, and an IPv6 range shorter than
-`::ffff:0:0/96` (such as `::/0`) does not.
+`::ffff:0:0/96` (such as `::/0`) does not. `::ffff:a.b.c.d` and a mapped range of length `::ffff:0:0/96` or longer
+are read as IPv4 entries (they match IPv4 clients on any listener).
 
 | Format | Example |
 |--------|---------|

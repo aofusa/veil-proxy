@@ -1251,6 +1251,9 @@ mod b781_tests {
                 "2001:db8::/129",
                 "10.0.0.0 /8",
                 "",
+                "10.0.0.0/+8",
+                "010.0.0.1",
+                "fe80::1%eth0",
             ] {
                 let e = with(&format!(r#"["192.0.2.1", "{bad}"]"#))
                     .expect_err(bad)
@@ -1289,6 +1292,37 @@ mod b781_tests {
         let empty = list(&[]);
         assert!(empty.allows("::1") && empty.allows("::ffff:127.0.0.1"));
         assert!(!empty.allows("192.0.2.1"));
+    }
+
+    // 閉じる側の境界（検査を通らない経路でも、読めない項目が許可を広げない）
+    #[test]
+    fn b822_allowed_ips_closed_side_boundaries() {
+        let check = |entries: &[&str], allowed: &[&str], denied: &[&str]| {
+            let list = AllowedIps::from(entries.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            for ip in allowed {
+                assert!(list.allows(ip), "{entries:?} must allow {ip:?}");
+            }
+            for ip in denied {
+                assert!(!list.allows(ip), "{entries:?} must deny {ip:?}");
+            }
+        };
+        // 読めない項目だけの一覧は、空の一覧（loopback）の扱いにならない
+        check(&["bogus"], &[], &["127.0.0.1", "::1"]);
+        check(
+            &["bogus", "10.0.0.0/8"],
+            &["10.0.0.1"],
+            &["127.0.0.1", "192.0.2.1"],
+        );
+        check(&["0.0.0.0/0", "::/0"], &[], &["", "not-an-ip"]);
+        check(&["0.0.0.0/0"], &[], &["2001:db8::1"]);
+        check(&["::/0"], &[], &["192.0.2.1"]);
+        check(
+            &["::ffff:10.0.0.0/104"],
+            &["10.1.2.3", "::ffff:10.1.2.3"],
+            &["11.0.0.1", "::ffff:11.0.0.1"],
+        );
+        // IPv4 互換の表記は IPv6 の項目のまま
+        check(&["::192.0.2.1"], &[], &["192.0.2.1"]);
     }
 
     #[test]

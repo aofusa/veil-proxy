@@ -343,7 +343,9 @@ fn in_ranges<T: Ord + Copy>(ranges: &[(T, T)], x: T) -> bool {
 }
 
 /// `[prometheus]`・`[admin]` の `allowed_ips`。項目は読み込みの時に範囲の並び（[`BlockedIps`] と同じ形）にして持ち、
-/// 要求ごとには解析しない。読めない項目は `validate_config` が設定の誤りにする（ここでは範囲に入れない = 許可しない）
+/// 要求ごとには解析しない。読めない項目は `validate_config` が設定の誤りにする（ここでは範囲に入れない = 許可しない）。
+/// 射影の項目（`::ffff:a.b.c.d`・`/96` 以上の射影の CIDR）は IPv4 の範囲として持つので、IPv4 のリスナー・UDS の接続元にも当たる
+/// （以前は IPv6 と IPv4 の不一致で当たらなかった）
 // B-822: 以前は検査が無く、要求ごとに項目を解析して、読めない項目を黙って捨てていた。接続元を `to_canonical` しないので、
 // 二重スタックのリスナーでは IPv4 の項目が `::ffff:a.b.c.d` の接続元に当たらなかった
 #[derive(Deserialize, Clone)]
