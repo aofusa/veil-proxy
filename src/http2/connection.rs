@@ -227,7 +227,9 @@ fn release_h2_read_buf(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    H2_READ_BUF_POOL.with(|p| {
+    // B-729: 接続の drop から呼ばれ、接続はスレッドの終わりの破棄の中で落とされることがある（タスクの列・プールに
+    // 残った接続）。プールが先に破棄されていたら返さずに解放する（閉包ごと `buf` が落ちる）
+    let _ = H2_READ_BUF_POOL.try_with(|p| {
         let mut pool = p.borrow_mut();
         if pool.len() < H2_READ_BUF_POOL_MAX {
             pool.push(buf);
@@ -262,7 +264,9 @@ fn release_h2_write_buf(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    H2_WRITE_BUF_POOL.with(|p| {
+    // B-729: 接続の drop から呼ばれ、接続はスレッドの終わりの破棄の中で落とされることがある（タスクの列・プールに
+    // 残った接続）。プールが先に破棄されていたら返さずに解放する（閉包ごと `buf` が落ちる）
+    let _ = H2_WRITE_BUF_POOL.try_with(|p| {
         let mut pool = p.borrow_mut();
         if pool.len() < H2_READ_BUF_POOL_MAX {
             pool.push(buf);
@@ -3199,6 +3203,17 @@ mod tests {
 
     /// 読むと EOF、書いたものは捨てるだけのソケット（フレーム処理の単体テスト用）。
     struct NullIo;
+
+    /// B-729: 接続（読み・送りのバッファをスレッドのプールから借りている）を、スレッドの終わりまでスレッドローカルに
+    /// 持たせても、スレッドは abort せずに終わる（プールが先に破棄されていたらバッファは返さずに解放する。保持が先 =
+    /// プールが先に破棄される順で、直す前は abort した）。送りのバッファは借りた時点では容量が 0 で、0 のバッファは
+    /// プールに触らずに捨てる（`release_h2_write_buf` の最初の分岐）ので、容量を持たせて送りのプールの返却まで通す
+    fn b729_connection() -> Http2Connection<NullIo> {
+        let mut conn = Http2Connection::new(NullIo, Http2Settings::default());
+        conn.write_buf.reserve(64);
+        conn
+    }
+    crate::runtime::exit_order::exit_order_tests!(b729_connection_at_thread_exit, b729_connection);
 
     impl crate::runtime::io::AsyncReadRent for NullIo {
         async fn read<T: crate::runtime::buf::IoBufMut>(

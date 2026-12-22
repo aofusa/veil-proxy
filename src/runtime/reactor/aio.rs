@@ -38,6 +38,14 @@
 //! （`Active`→ 結果格納→ `take_outcome` で消費、または `Detached` → 即時解放）
 //! がこの一回性を構造的に保証する。
 //!
+//! ## スレッドの終わり（B-730）
+//!
+//! 完了 kevent を受け取るのはこのスレッドの kqueue のループだけなので、ループが止まった後（graceful stop の
+//! `shutdown_thread`）に切り離した op は、そのままでは誰も回収しない。`shutdown_thread`（reactor の
+//! `shutdown_tasks`）はタスクを落とした後で [`drain_detached`] を呼び、完了した op を回収し（`aio_return` まで）、
+//! 終わっていない op は自分の aiocb の列だけで `aio_suspend` して上限まで待つ。待ちきれなかった op と、表が破棄される
+//! ときに残っている op は、[`AioTable`] の `Drop` が aiocb とバッファを解放せずに漏らす（カーネルが後から読み書きし得る）。
+//!
 //! ## EAGAIN フォールバック
 //!
 //! `vfs.aio.max_aio_queue_per_proc` 等の上限に達すると `aio_read`/`aio_write` が
@@ -57,6 +65,7 @@ use std::io;
 use std::os::unix::io::RawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
 use crate::runtime::executor::coop_proceed;
@@ -297,6 +306,67 @@ impl AioTable {
             }
         }
     }
+
+    /// B-730: 終わった `Detached` の op を、完了 kevent を待たずに回収する（[`complete`](Self::complete) の
+    /// `Detached` の枝と同じ: [`reap`] で `aio_error` と `aio_return` を一度だけ呼び、スロットを解放し、`cleanup`
+    /// でバッファを解放する）。まだ終わっていない（`aio_error` が `EINPROGRESS`）`Detached` の op の aiocb を
+    /// `in_progress` に入れ（先に空にする）、その数を返す。
+    ///
+    /// `aio_return` を呼ぶのは `reap` だけで、一度だけ: ここで回収したスロットは `free_slot` が世代を進めるので、後から
+    /// 同じ token の完了 kevent が届いても、`complete` の `resolve` が世代の違いで弾いて何もしない（二度目の
+    /// `aio_return` は起きない）。
+    fn reap_detached(&mut self, in_progress: &mut Vec<*const libc::aiocb>) -> usize {
+        in_progress.clear();
+        for i in 0..self.slots.len() {
+            let AioSlotState::Detached { cb, .. } = &self.slots[i].state else {
+                continue;
+            };
+            let cb: *const libc::aiocb = &**cb;
+            // SAFETY: cb は submit 済みで、まだ `aio_return` していない aiocb（`Detached` の間は固定アドレスで生きている）。
+            // `aio_error` は状態を読むだけ。
+            if unsafe { libc::aio_error(cb) } == libc::EINPROGRESS {
+                in_progress.push(cb);
+                continue;
+            }
+            if let AioSlotState::Detached { mut cb, cleanup } =
+                std::mem::replace(&mut self.slots[i].state, AioSlotState::Free)
+            {
+                let result = reap(&mut cb);
+                self.free_slot(i);
+                cleanup(result);
+            }
+        }
+        in_progress.len()
+    }
+}
+
+/// B-730: 表が破棄されるとき（スレッドの終わりのスレッドローカルの破棄）、カーネルがまだ参照し得る op は解放せずに漏らす。
+///
+/// 不変条件: submit した aiocb は `aio_return` まで固定アドレスで生きていなければならず、バッファは op が終わるまで
+/// 生きていなければならない（`aio_read(2)`・`aio_write(2)`）。ここで終わったかを確かめる手立ては無い（`aio_return`
+/// していない op は、完了していてもカーネルの記録が残る）ので:
+///
+/// - `Detached`（Future は落ちた。`cleanup` がバッファを持つ）: aiocb と `cleanup` の両方を漏らす
+/// - `Active` で結果が無い（Future がまだどこかに生きている。バッファは Future が持ち、Future の drop が
+///   `AIO_TABLE` に触れなければ漏らす。B-729）: aiocb を漏らす
+/// - `Active` で結果がある（`reap` 済み）・`Free`: 普通に解放する
+///
+/// `shutdown_thread` を通ったワーカーでは、[`drain_detached`] が回収しきれなかった op だけがここに残る。
+impl Drop for AioTable {
+    fn drop(&mut self) {
+        for slot in self.slots.iter_mut() {
+            match std::mem::replace(&mut slot.state, AioSlotState::Free) {
+                AioSlotState::Detached { cb, cleanup } => {
+                    std::mem::forget(cb);
+                    std::mem::forget(cleanup);
+                }
+                AioSlotState::Active {
+                    cb, outcome: None, ..
+                } => std::mem::forget(cb),
+                other => drop(other),
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -322,6 +392,64 @@ fn reap(cb: &mut libc::aiocb) -> io::Result<usize> {
 /// kevent ドレインループから呼ばれる完了ハンドラ（`ev.udata` を token として渡す）。
 pub(crate) fn handle_completion(token: u64) {
     with_table(|t| t.complete(token));
+}
+
+/// B-730: 切り離した op（Future が完了前に落ちた）を、最大 `drain` だけ待って回収する（reactor の
+/// `shutdown_tasks` が、タスクを落とした後で呼ぶ。シャットダウンの経路で、要求の経路ではない）。
+///
+/// kqueue のループが止まった後は完了 kevent を誰も受け取らないので、`aio_error` で終わった op を見つけて回収し
+/// （[`AioTable::reap_detached`]。`aio_return` まで）、終わっていない op は**このスレッドの aiocb の列だけ**で
+/// `aio_suspend(2)` して待つ（`aio_waitcomplete(2)` はプロセスのどの要求でも取るので、ほかのワーカーの完了を奪う。
+/// 使わない）。取り消した op は `aio_error` がすぐ `ECANCELED` を返すので、普通は待たない。期限を過ぎて残った op は、
+/// 表の `Drop` が漏らす（カーネルがまだ読み書きし得る）。
+///
+/// スレッドの終わりの破棄の中から呼ばれ、表が先に破棄されていたら何もしない（表の `Drop` が漏らした後）。
+pub(crate) fn drain_detached(drain: Duration) {
+    let deadline = Instant::now() + drain;
+    let mut in_progress: Vec<*const libc::aiocb> = Vec::new();
+    loop {
+        let Ok(left) = AIO_TABLE.try_with(|t| t.borrow_mut().reap_detached(&mut in_progress))
+        else {
+            return;
+        };
+        if left == 0 {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            ftlog::debug!("shutdown: left {left} in-flight AIO operations allocated");
+            return;
+        }
+        let ts = libc::timespec {
+            tv_sec: remaining.as_secs() as libc::time_t,
+            tv_nsec: remaining.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: in_progress の aiocb は表の `Detached` のスロットが持ち、`aio_return` していない（このループの
+        // 次の回収までは表から外れない）。列の長さは in_progress の要素数で、ts は生存する timespec。
+        let r = unsafe {
+            libc::aio_suspend(in_progress.as_ptr(), in_progress.len() as libc::c_int, &ts)
+        };
+        if r == -1 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                // シグナルで起きた: 回り直す
+                Some(libc::EINTR) => {}
+                // 期限まで 1 つも終わらなかった
+                Some(libc::EAGAIN) => {
+                    ftlog::debug!("shutdown: left {left} in-flight AIO operations allocated");
+                    return;
+                }
+                // ほかの誤り（列が `vfs.aio.max_aio_queue_per_proc` より長い・正しくない要求がある〈EINVAL〉など）:
+                // 回り直すと眠らずに回収と呼び出しを期限まで繰り返すので、ここでやめて残りは表の `Drop` に任せる
+                _ => {
+                    ftlog::debug!(
+                        "shutdown: aio_suspend failed ({e}); left {left} in-flight AIO operations allocated"
+                    );
+                    return;
+                }
+            }
+        }
+    }
 }
 
 // ====================
@@ -524,7 +652,14 @@ impl<T: IoBufMut> Drop for AioReadFuture<T> {
     fn drop(&mut self) {
         if let OpState::Submitted(token) = self.state {
             if let Some(buf) = self.buf.take() {
-                with_table(|t| t.detach(token, Box::new(move |_result| drop(buf))));
+                // B-729: スレッドの終わりの破棄の中で `AIO_TABLE` が先に破棄されていたら、バッファは漏らす（カーネルの
+                // aio がまだ読み書きし得る。`ManuallyDrop` に包んで渡すので、閉包が呼ばれずに落ちても解放されない）
+                let buf = std::mem::ManuallyDrop::new(buf);
+                let _ = AIO_TABLE.try_with(move |t| {
+                    let buf = std::mem::ManuallyDrop::into_inner(buf);
+                    t.borrow_mut()
+                        .detach(token, Box::new(move |_result| drop(buf)));
+                });
             }
         }
     }
@@ -633,7 +768,14 @@ impl<T: IoBuf> Drop for AioWriteFuture<T> {
     fn drop(&mut self) {
         if let OpState::Submitted(token) = self.state {
             if let Some(buf) = self.buf.take() {
-                with_table(|t| t.detach(token, Box::new(move |_result| drop(buf))));
+                // B-729: スレッドの終わりの破棄の中で `AIO_TABLE` が先に破棄されていたら、バッファは漏らす（カーネルの
+                // aio がまだ読み書きし得る。`ManuallyDrop` に包んで渡すので、閉包が呼ばれずに落ちても解放されない）
+                let buf = std::mem::ManuallyDrop::new(buf);
+                let _ = AIO_TABLE.try_with(move |t| {
+                    let buf = std::mem::ManuallyDrop::into_inner(buf);
+                    t.borrow_mut()
+                        .detach(token, Box::new(move |_result| drop(buf)));
+                });
             }
         }
     }
@@ -643,8 +785,10 @@ impl<T: IoBuf> Drop for AioWriteFuture<T> {
 mod tests {
     use super::*;
     use crate::runtime::reactor::executor::{
-        current_executor, init_executor, init_reactor, yield_now,
+        current_executor, init_executor, init_reactor, spawn, yield_now,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     /// つながった非ブロッキングの UNIX ドメインのストリームの対を作る。
     fn stream_pair() -> (RawFd, RawFd) {
@@ -798,6 +942,211 @@ mod tests {
             "the Pending came from the budget, not from a full socket"
         );
         assert!(resumed > 0, "the same future writes again after yielding");
+        // SAFETY: このテストが作った fd を 1 度だけ閉じる。
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    /// 落ちたことを記録するバッファ（AIO の読みに渡す。B-730 の試験）
+    struct Tracked {
+        buf: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // SAFETY: write_ptr は buf の容量分の書き込める領域を指し、bytes_total はその容量、set_init は容量以下の長さだけを
+    // 設定する（`Vec<u8>` の実装と同じ）
+    unsafe impl IoBufMut for Tracked {
+        fn write_ptr(&mut self) -> *mut u8 {
+            self.buf.as_mut_ptr()
+        }
+
+        fn bytes_total(&mut self) -> usize {
+            self.buf.capacity()
+        }
+
+        unsafe fn set_init(&mut self, pos: usize) {
+            if pos > self.buf.len() {
+                self.buf.set_len(pos);
+            }
+        }
+    }
+
+    /// 読めるデータの無いソケットへ AIO の読みを投げる（一度 poll する）
+    fn submit_read(fd: RawFd, dropped: &Arc<AtomicBool>) -> AioReadFuture<Tracked> {
+        let mut fut = AioReadFuture::new(
+            fd,
+            Tracked {
+                buf: Vec::with_capacity(64),
+                dropped: dropped.clone(),
+            },
+        );
+        assert!(Pin::new(&mut fut)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        fut
+    }
+
+    /// このスレッドの表の `Detached`（`true`）か `Active`（`false`）のスロットの数
+    fn slots(detached: bool) -> usize {
+        AIO_TABLE.with(|t| {
+            t.borrow()
+                .slots
+                .iter()
+                .filter(|s| match s.state {
+                    AioSlotState::Detached { .. } => detached,
+                    AioSlotState::Active { .. } => !detached,
+                    AioSlotState::Free => false,
+                })
+                .count()
+        })
+    }
+
+    /// `vfs.aio.max_aio_queue_per_proc`（`aio_return` していない op を含めた、プロセスの AIO の要求の上限）
+    fn max_aio_queue_per_proc() -> usize {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: 名前は NUL で終わる文字列、value と len は生存する int と size_t（len は value の大きさ）。読むだけ
+        let r = unsafe {
+            libc::sysctlbyname(
+                c"vfs.aio.max_aio_queue_per_proc".as_ptr(),
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(
+            r,
+            0,
+            "sysctl vfs.aio.max_aio_queue_per_proc: {}",
+            io::Error::last_os_error()
+        );
+        value as usize
+    }
+
+    /// B-730（`drain_detached` そのもの）: Future を落として切り離した AIO の読み（取り消した）を、kqueue のループを
+    /// 回さずに回収する。バッファは `cleanup` が解放し、`Detached` のスロットは残らず、カーネルの記録も消える
+    /// （`aio_return`）。記録が消えることは、`vfs.aio.max_aio_queue_per_proc` より多く繰り返しても、投げた読みが
+    /// readiness へフォールバックしないことで見る: `aio_return` を呼ばずにスロットを捨てると、取り消した読みの記録が
+    /// プロセスの終わりまで残って上限を数え、上限の回数のあたりで `aio_read` が EAGAIN を返し、読みが `Fallback` に
+    /// なる（最初の assert が落ちる）
+    #[test]
+    fn b730_drain_reaps_detached_reads() {
+        init_reactor().unwrap();
+        init_executor();
+        let (r, w) = stream_pair();
+        let limit = max_aio_queue_per_proc();
+        let cycles = limit + 16;
+        for i in 0..cycles {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let fut = submit_read(r, &dropped);
+            assert!(
+                matches!(fut.state, OpState::Submitted(_)),
+                "B-730 (the drain): cycle {i} of {cycles}: the AIO read fell back to readiness (EAGAIN): earlier \
+                 cancelled reads were not aio_return'ed and still count against vfs.aio.max_aio_queue_per_proc = \
+                 {limit}"
+            );
+            drop(fut);
+            assert_eq!(slots(true), 1, "the dropped read is detached");
+            drain_detached(Duration::from_secs(5));
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "B-730 (the drain): cycle {i}: the buffer of the cancelled read was not freed"
+            );
+            assert_eq!(
+                slots(true),
+                0,
+                "B-730 (the drain): cycle {i}: a Detached slot is left"
+            );
+        }
+        // SAFETY: このテストが作った fd を 1 度だけ閉じる。
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    /// B-730（`AioTable` の `Drop`）: 切り離した AIO の読みを残したまま（drain を呼ばずに）スレッドが終わると、表の破棄は
+    /// バッファを解放せずに漏らす（取り消せなかった op〈`AIO_NOTCANCELED`〉は、カーネルがまだ書き得る。表の側からは
+    /// 見分けられないので、どの `Detached` も漏らす）
+    #[test]
+    fn b730_table_drop_leaks_detached_buffers() {
+        let (r, w) = stream_pair();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let d = dropped.clone();
+        std::thread::Builder::new()
+            .name(concat!(module_path!(), "::b730_table_drop_leaks_detached_buffers").to_owned())
+            .spawn(move || {
+                init_reactor().unwrap();
+                init_executor();
+                let fut = submit_read(r, &d);
+                assert!(
+                    matches!(fut.state, OpState::Submitted(_)),
+                    "the AIO read was submitted"
+                );
+                drop(fut);
+                assert_eq!(slots(true), 1, "the dropped read is detached");
+            })
+            .unwrap()
+            .join()
+            .expect("the thread ends normally");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "B-730 (AioTable's Drop): destroying the table at thread exit freed the buffer of a Detached AIO read \
+             (the kernel may still write into it)"
+        );
+        // SAFETY: このテストが作った fd を 1 度だけ閉じる（漏らした読みはもう取り消してある）。
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    /// B-730（reactor の `shutdown_tasks` が呼ぶ drain）: AIO の読みを待つタスクを残して `shutdown_thread` を呼ぶと、
+    /// タスクを落として切り離した読みを回収する（`Detached` のスロットが残らず、バッファは解放される）
+    #[test]
+    fn b730_shutdown_thread_reaps_reads_of_dropped_tasks() {
+        init_reactor().unwrap();
+        init_executor();
+        let (r, w) = stream_pair();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let d = dropped.clone();
+        current_executor().block_on(async move {
+            spawn(async move {
+                let tracked = Tracked {
+                    buf: Vec::with_capacity(64),
+                    dropped: d,
+                };
+                let _ = AioReadFuture::new(r, tracked).await;
+            });
+            // タスクが読みを投げるまで進める
+            for _ in 0..100 {
+                if slots(false) == 1 {
+                    break;
+                }
+                yield_now().await;
+            }
+        });
+        assert_eq!(slots(false), 1, "the task's AIO read is in flight");
+        crate::runtime::shutdown_thread();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "B-730 (the drain call in the reactor's shutdown_tasks): shutdown_thread did not free the buffer of the \
+             dropped task's AIO read"
+        );
+        assert_eq!(
+            slots(true),
+            0,
+            "B-730 (the drain call in the reactor's shutdown_tasks): shutdown_thread left a Detached AIO slot"
+        );
         // SAFETY: このテストが作った fd を 1 度だけ閉じる。
         unsafe {
             libc::close(r);
