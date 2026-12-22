@@ -571,6 +571,8 @@ after the response.
 
 When the upstream closes the connection, responses that veil has fully received but not yet handed over are still delivered; if none of the responses left on that connection is read any further for 5 minutes, veil gives up and ends them as cut off (`UNAVAILABLE` in the gRPC client API). This limit applies only after the connection has ended. The same applies to HTTP/2 connections to HTTPS backends.
 
+When writing to the upstream fails (for example, the upstream closes right after sending its response, or answers an upload with 413 and closes), or when the upstream stops reading and a write makes no progress for 30 seconds (noticed after 60 seconds at the latest), veil stops sending on that connection, assigns no new requests to it, and keeps reading for up to 30 seconds. Responses that arrive completely in that time are delivered to the client; the others end as cut off. Requests of which nothing had been sent are known not to have been processed, so they are eligible for the retry described above.
+
 > **Note**: H2C cannot be used with HTTPS backends (TLS connections). Use only in environments where TLS is not required, such as gRPC communication within internal networks.
 
 #### SNI (Server Name Indication) Configuration
