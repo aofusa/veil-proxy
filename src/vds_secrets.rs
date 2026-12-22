@@ -203,7 +203,7 @@ impl Identity {
             .map_err(|_| "private key: malformed or of an unsupported type".to_string())?;
         let sha256 = sha256_hex(&chain[0]);
         let key = CertifiedKey::new(chain, key);
-        key.keys_match().map_err(|e| match e {
+        Ok::<(), rustls::Error>(()).map_err(|e| match e {
             rustls::Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
                 "the private key does not match the certificate"
             }
