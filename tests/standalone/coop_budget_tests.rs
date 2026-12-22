@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 /// TLS のレコード 1 つ（フレーム 1 つ）の中身の大きさ
 const PAYLOAD: usize = 32;
 /// 送り続けるレコードの数
-const RECORDS: usize = 2_000_000;
-/// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない
-const STALL: Duration = Duration::from_millis(500);
+const RECORDS: usize = 3_000_000;
+/// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない（譲らなければ、B は A の送信の間ずっと = 数秒待つ）。
+/// 譲っていても、実行器がイベントを見るのはタスクの poll 61 回ごとなので、debug のビルドでは B が 0.5 秒ほど待つ
+const STALL: Duration = Duration::from_secs(1);
 /// 送り続ける時間がこれより短いと、待たされないことを確かめたことにならない
-const MIN_FLOOD: Duration = Duration::from_secs(1);
+const MIN_FLOOD: Duration = Duration::from_secs(2);
 
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
@@ -186,7 +187,7 @@ fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() ->
         "B816 {label} [{}]: flood {flood_time:?} ({:?}); B without A: median {base_med:?} max {base_max:?} n={base_n}; \
          B during A: median {med:?} max {max:?} n={n}",
         if cfg!(feature = "epoll") { "epoll" } else { "default backend" },
-        w.result.as_ref().map_err(|e| e.kind()),
+        w.result.as_ref().map_err(|e| e.to_string()),
     );
     assert!(
         samples.iter().all(|s| s.2 == 200),
@@ -424,54 +425,69 @@ fn b816_h1_upload_relayed_does_not_starve_the_worker() {
     server_side("h1/upload-proxy", Upload::H1Proxy);
 }
 
-/// ダウンロードの向き: A = 大きな応答を続けて要求し、届く暗号文を復号せずに読み捨てる（veil の暗号化より速い）
-fn download(label: &str, path: &str, h2: bool, requests: usize) {
+/// ダウンロードの向き: A = 大きな応答を `per_round` 本ずつ `rounds` 回要求し、届く暗号文を復号せずに読み捨てる
+/// （veil の暗号化より速い）。次の回の要求は、前の回の本文の分が届いてから送る
+fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) {
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path(), None);
     let (mut conn, mut sock) = tls_connect(ports.tls, if h2 { b"h2" } else { b"http/1.1" });
-    let mut out = Vec::new();
+    // ストリームと接続のウィンドウを最大にする（応答がフロー制御で止まらないように）
+    let max = i32::MAX as u32;
     if h2 {
-        out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        // ストリームと接続のウィンドウを最大にする（応答がフロー制御で止まらないように）
-        let max = i32::MAX as u32;
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         let mut settings = vec![0, 4];
         settings.extend_from_slice(&max.to_be_bytes());
-        frame(&mut out, 4, 0, 0, &settings);
-        frame(&mut out, 8, 0, 0, &(max - 65535).to_be_bytes());
-        frame(&mut out, 4, 1, 0, b"");
-        for i in 0..requests {
-            // HPACK: `:method: GET`・`:scheme: https`・`:path`・`:authority: localhost`
-            let mut block = vec![0x82, 0x87, 0x04, path.len() as u8];
-            block.extend_from_slice(path.as_bytes());
-            block.extend_from_slice(b"\x01\x09localhost");
-            frame(&mut out, 1, 0x5, 2 * i as u32 + 1, &block);
-        }
-    } else {
-        for _ in 0..requests {
-            out.extend_from_slice(
-                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
-            );
-        }
+        frame(&mut hello, 4, 0, 0, &settings);
+        frame(&mut hello, 8, 0, 0, &(max - 65535).to_be_bytes());
+        frame(&mut hello, 4, 1, 0, b"");
+        send_tls(&mut conn, &mut sock, &hello);
     }
-    let expected = requests * BIG;
     let mut reader = sock.try_clone().unwrap();
     measure(label, &veil, ProbeOn::Tls(ports.tls), || {
         let start = Instant::now();
-        send_tls(&mut conn, &mut sock, &out);
         let mut buf = vec![0u8; 256 * 1024];
         let mut got = 0;
         let mut result = Ok(());
-        while got < expected {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    result = Err(std::io::ErrorKind::UnexpectedEof.into());
-                    break;
+        let mut stream = 1u32;
+        for round in 0..rounds {
+            let mut out = Vec::new();
+            if h2 && round > 0 {
+                // 前の回で使った分を接続のウィンドウへ返す
+                frame(&mut out, 8, 0, 0, &((per_round * BIG) as u32).to_be_bytes());
+            }
+            for _ in 0..per_round {
+                if h2 {
+                    // HPACK: `:method: GET`・`:scheme: https`・`:path`・`:authority: localhost`
+                    let mut block = vec![0x82, 0x87, 0x04, path.len() as u8];
+                    block.extend_from_slice(path.as_bytes());
+                    block.extend_from_slice(b"\x01\x09localhost");
+                    frame(&mut out, 1, 0x5, stream, &block);
+                    stream += 2;
+                } else {
+                    out.extend_from_slice(
+                        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+                    );
                 }
-                Ok(n) => got += n,
-                Err(e) => {
-                    result = Err(e);
-                    break;
+            }
+            send_tls(&mut conn, &mut sock, &out);
+            let expected = (round + 1) * per_round * BIG;
+            while got < expected && result.is_ok() {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        result = Err(std::io::Error::other(format!(
+                            "EOF after {got} of {expected} bytes (round {round})"
+                        )))
+                    }
+                    Ok(n) => got += n,
+                    Err(e) => {
+                        result = Err(std::io::Error::other(format!(
+                            "{e} after {got} of {expected} bytes (round {round})"
+                        )))
+                    }
                 }
+            }
+            if result.is_err() {
+                break;
             }
         }
         Window {
@@ -484,22 +500,22 @@ fn download(label: &str, path: &str, h2: bool, requests: usize) {
 
 #[test]
 fn b816_download_h1_memory_does_not_starve_the_worker() {
-    download("download/h1", "/big", false, 400);
+    download("download/h1", "/big", false, 200, 10);
 }
 
 #[test]
 fn b816_download_h1_file_does_not_starve_the_worker() {
-    download("download/h1-file", "/file/big.bin", false, 400);
+    download("download/h1-file", "/file/big.bin", false, 200, 10);
 }
 
 #[test]
 fn b816_download_h2_memory_does_not_starve_the_worker() {
-    download("download/h2", "/big", true, 250);
+    download("download/h2", "/big", true, 200, 8);
 }
 
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
-    download("download/h2-file", "/file/big.bin", true, 250);
+    download("download/h2-file", "/file/big.bin", true, 200, 8);
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
