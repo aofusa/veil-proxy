@@ -184,8 +184,8 @@ impl ModuleRegistry {
     fn create_engine(wasm_config: &WasmConfig) -> anyhow::Result<Engine> {
         let pooling = &wasm_config.defaults.pooling;
         // 理由付き allow: 製品のエンジンの組み立て。OpenBSD のファイバーの設定は下で入れる。
-        // wasmtime-plain-engine-ok: the production engine; adds the OpenBSD fiber stack settings below
         #[allow(clippy::disallowed_methods)]
+        // wasmtime-plain-engine-ok: the production engine; adds the OpenBSD fiber stack settings below
         let mut config = wasmtime::Config::new();
 
         // Enable AOT compilation
