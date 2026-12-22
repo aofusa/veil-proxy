@@ -63,6 +63,14 @@
 - 検査しない設定を「黙って捨てずに拒否（NACK）する」ときは、制御プレーンが既定で送る形を拒否しないかを確かめる（istio-agent の
   `ROOTCA` は CA に失効リストが無くても空の `crl.filename` を付ける。拒否すると信頼アンカーが入らず、mTLS が全部失敗したまま
   ポッドは ready になった。B-704・B-706）。
+- ユーザー空間の TLS の読み取り（`ktls_rustls`・`simple_tls`・HTTP/3 の上流の `TlsBackend`）は、close_notify を受けていて平文が
+  残っていなければ、ソケットを待たずに `Ok(0)` を返す（kTLS と同じ）。印は rustls から平文を取り出す所が立てる（`Reader` が
+  空でない buffer に `Ok(0)` を返すのは close_notify の後だけ。平常の経路は `WouldBlock` の腕を通るので、レコードごとの確かめが
+  要らない）。見るのはソケットを待つ直前だけにする。読み取りの経路を足すときも同じ形にする（B-691）。
+- 平文と close_notify が 1 回の読み取りに入ると、ソケットは可読にならない。`read` を呼ばずに可読だけを待つ所
+  （`has_buffered_read_data` を見て `wait_readable_fd`）は、TCP が閉じるまで終わりに気づかない（B-770。未修正）。WebSocket のトンネル 2 つも同じで、アイドルの期限まで残る。
+- クライアントの側のストリーム（`KtlsServerStream`・`SimpleTlsServerStream`）は平文・kTLS の接続でも値で移る。ユーザー空間の TLS
+  だけの状態は欄にせず、`read` の周ごとの局所の値にする（B-691。`b691_server_stream_did_not_grow` が 96・72 バイトを見張る）。
 
 ## HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ
 

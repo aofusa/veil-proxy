@@ -364,7 +364,7 @@ impl TlsBackend {
             {
                 let mut conn = cell.borrow_mut();
                 let mut d = self.drained.borrow_mut();
-                drain_plaintext(&mut d, &mut conn.reader());
+                drain_plaintext(&mut d, &self.close_notify, &mut conn.reader());
             }
             if let Some(n) = self.copy_drained(&mut buf) {
                 return (Ok(n), buf);
@@ -384,6 +384,12 @@ impl TlsBackend {
                         let mut err = None;
                         while consumed < n {
                             match conn.read_tls(&mut &cipher[consumed..n]) {
+                                // rustls は close_notify の後のデータを受け取らない（捨てる）。平文を返し終えていれば
+                                // 読み続けずに EOF を返す（B-691）
+                                Ok(0) if self.drained.borrow().is_empty() => {
+                                    self.read_scratch.replace(cipher);
+                                    return (Ok(0), buf);
+                                }
                                 Ok(0) => break,
                                 Ok(r) => consumed += r,
                                 Err(e) => {
@@ -391,17 +397,9 @@ impl TlsBackend {
                                     break;
                                 }
                             }
-                            match conn.process_new_packets() {
-                                // F-282: close_notify を受けたか（EOF で区切る応答の完了の判定に使う）
-                                Ok(state) => {
-                                    if state.peer_has_closed() {
-                                        self.close_notify.set(true);
-                                    }
-                                }
-                                Err(e) => {
-                                    err = Some(io::Error::new(io::ErrorKind::InvalidData, e));
-                                    break;
-                                }
+                            if let Err(e) = conn.process_new_packets() {
+                                err = Some(io::Error::new(io::ErrorKind::InvalidData, e));
+                                break;
                             }
                             // 復号済み平文を都度退避する。rustls は受信平文が 16KB
                             // （DEFAULT_RECEIVED_PLAINTEXT_LIMIT）を超えると次の read_tls を
@@ -409,8 +407,9 @@ impl TlsBackend {
                             // （最大 16KB の暗号文 = 複数レコード）をまとめて投入すると
                             // 平文を排出しないまま上限に達してエラーになる
                             // （macOS 実機の E2E で 1.2MB のアップロード折り返しが途中で切れた）。
+                            // close_notify を受けたかの印（F-282: EOF で区切る応答の完了の判定に使う）も、ここで立つ
                             let mut d = self.drained.borrow_mut();
-                            drain_plaintext(&mut d, &mut conn.reader());
+                            drain_plaintext(&mut d, &self.close_notify, &mut conn.reader());
                         }
                         err
                     };
@@ -419,6 +418,12 @@ impl TlsBackend {
                         return (Err(e), buf);
                     }
                     // ループ先頭で平文を排出して返す。
+                }
+                // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の RST も
+                // 誤りにしない）。kTLS の受信と同じ
+                Err(_) if self.close_notify.get() => {
+                    self.read_scratch.replace(cipher);
+                    return (Ok(0), buf);
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.read_scratch.replace(cipher);
@@ -554,8 +559,9 @@ impl Drop for TlsBackend {
     }
 }
 
-/// rustls セッションに滞留する復号済み平文を `dst` の未初期化スペアへ排出する。
-fn drain_plaintext(dst: &mut Vec<u8>, rd: &mut dyn std::io::Read) {
+/// rustls セッションに滞留する復号済み平文を `dst` の未初期化スペアへ排出する。相手の close_notify を受けていて、平文を
+/// 全部取り出したら `close_notify` を立てる（B-691。下ろさない）。
+fn drain_plaintext(dst: &mut Vec<u8>, close_notify: &Cell<bool>, rd: &mut dyn std::io::Read) {
     loop {
         dst.reserve(TLS_SCRATCH);
         let spare = dst.spare_capacity_mut();
@@ -563,7 +569,11 @@ fn drain_plaintext(dst: &mut Vec<u8>, rd: &mut dyn std::io::Read) {
         let sbuf =
             unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, spare.len()) };
         match rd.read(sbuf) {
-            Ok(0) => break,
+            // 空でない buffer への 0 は、相手の close_notify を受けていて取り出せる平文がもう無いとき（rustls の `Reader`）
+            Ok(0) => {
+                close_notify.set(true);
+                break;
+            }
             Ok(n) => unsafe { dst.set_len(dst.len() + n) },
             Err(_) => break, // WouldBlock = 平文なし
         }
@@ -2957,6 +2967,67 @@ mod tests {
                 "close_notify sent: {send_close_notify}"
             );
         }
+    }
+
+    /// B-691: HTTP/3 の上流の TLS の読み取りも、close_notify を受けていて平文が残っていなければ、TCP が閉じるのを待たずに
+    /// EOF を返す（`pool::b691_tls_eof_tests` と同じ場合）
+    #[cfg(unix)]
+    #[test]
+    fn b691_tls_backend_read_returns_eof_on_close_notify_without_fin() {
+        use crate::pool::idle_tls_test_util as util;
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let mut wrong = Vec::new();
+        for how in util::CLOSINGS {
+            let p = util::prepare(util::Sent::Nothing);
+            let (server, sock) = p.upstream.expect("upstream kept open").into_parts();
+            let mut peer = util::ClosingPeer::new(server, sock, how);
+            let backend = BackendIo::Tls(Box::new(TlsBackend::new(
+                p.ours,
+                Some(p.client),
+                Vec::new(),
+            )));
+            let r: Result<(), String> = crate::runtime::block_on(async move {
+                // `Closing::Reset` の相手が読まずに閉じるもの
+                backend
+                    .write_all(Bytes::from_static(b"unread"))
+                    .await
+                    .expect("write");
+                let want = peer.send_data();
+                let mut got = Vec::new();
+                let read = crate::runtime::time::timeout(Duration::from_secs(10), async {
+                    let mut told = false;
+                    loop {
+                        let (r, b) = backend.read_into(Vec::with_capacity(4096)).await;
+                        match r {
+                            Ok(0) => return Ok(()),
+                            Ok(n) => got.extend_from_slice(&b[..n]),
+                            Err(e) => return Err(format!("read: {e}")),
+                        }
+                        if !told && got.len() >= want.len() {
+                            told = true;
+                            peer.data_was_read();
+                        }
+                    }
+                })
+                .await;
+                read.map_err(|_| "no EOF within the limit".to_string())??;
+                if got != want {
+                    return Err(format!("read {} of {} bytes", got.len(), want.len()));
+                }
+                if backend.eof_was_clean() != how.is_clean() {
+                    return Err(format!("eof_was_clean: {}", backend.eof_was_clean()));
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                wrong.push(format!("{how:?}: {e}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

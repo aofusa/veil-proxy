@@ -1008,6 +1008,105 @@ tls_ca = "{ca}"
     }
 }
 
+/// B-691: TLS の上流が、接続の終わりで区切る応答（長さも chunked も無い）と close_notify を送って TCP を開けたままに
+/// しても、応答はすぐに完了する。以前はユーザー空間の TLS（rustls）の読み取りが TCP の FIN まで待ち、読み取りの期限
+/// （30 秒）で切れた応答になった。流す経路・溜める経路と、4 つのプロトコルのクライアントで確かめる。kTLS は比べる対象
+/// （前から close_notify で終わる）
+#[test]
+fn b691_tls_upstream_close_notify_without_fin_completes_the_response() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let body: Vec<u8> = (0..40_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let (server_config, ca) = upstream_tls_server_config(dir.path());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap().port();
+    let up_body = body.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let (config, body) = (server_config.clone(), up_body.clone());
+            std::thread::spawn(move || {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, s);
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = tls.write_all(&body);
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                // TCP は、veil が閉じるまで開けたままにする
+                while matches!(tls.sock.read(&mut buf), Ok(n) if n > 0) {}
+            });
+        }
+    });
+    #[cfg(unix)]
+    let with_ktls = ktls_case_runs();
+    #[cfg(not(unix))]
+    let with_ktls = false;
+    for ktls in [false, true] {
+        if ktls && !with_ktls {
+            continue;
+        }
+        let ports = Ports::alloc();
+        let mut listeners = listeners_toml(ports, &cert, &key);
+        if ktls {
+            listeners = listeners.replace("ktls_enabled = false", "ktls_enabled = true");
+        }
+        let config = format!(
+            r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/stream/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{up}/"
+tls_ca = "{ca}"
+
+[[route]]
+[route.conditions]
+path = "/full/*"
+[route.action]
+type = "Proxy"
+url = "https://127.0.0.1:{up}/"
+tls_ca = "{ca}"
+[route.buffering]
+mode = "full"
+"#,
+            ca = tp(&ca),
+        );
+        let veil = spawn_config(dir.path(), ports, &config);
+        for proto in all_protos() {
+            for path in ["/stream/a", "/full/a"] {
+                let ctx = format!("ktls={ktls} {proto:?} {path}");
+                let started = Instant::now();
+                let r = fetch(proto, ports, "GET", path, &[], b"");
+                let took = started.elapsed();
+                assert_eq!(r.status, 200, "{ctx}\n{}", veil.log());
+                assert!(
+                    r.body == body,
+                    "{ctx}: {} of {} bytes\n{}",
+                    r.body.len(),
+                    body.len(),
+                    veil.log()
+                );
+                // veil の読み取りの期限は 30 秒、試験のクライアントの期限は 10 秒以上
+                assert!(
+                    took < Duration::from_secs(10),
+                    "{ctx}: the response took {took:?}\n{}",
+                    veil.log()
+                );
+            }
+        }
+    }
+}
+
 /// HTTP/3 の POST のストリームの先頭（h3 の層を通さずに書く）: HEADERS フレーム（QPACK は静的表だけ）と、10 バイトを
 /// 告げる DATA フレームの見出しに続く `k` バイト（k < 10。フレームの途中）
 #[cfg(feature = "http3")]

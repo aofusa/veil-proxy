@@ -238,4 +238,44 @@ mod tests {
         app_t.join().unwrap();
         echo_t.join().unwrap();
     }
+
+    /// B-691: クライアント（ユーザー空間の TLS）が close_notify を送ったら、TCP が開いたままでも上流へ送信の終わりを伝え、
+    /// 上流の残りはクライアントへ返し続ける（半クローズ）。以前は TCP が閉じるまで伝えなかった
+    #[test]
+    fn b691_client_close_notify_half_closes_the_upstream() {
+        use crate::pool::idle_tls_test_util as util;
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        // データと一緒に届く close_notify（ソケットの可読では通知されない）と、後から届く close_notify
+        for how in [util::Closing::WithData, util::Closing::AfterData] {
+            let (client, server, _) = util::handshake(0);
+            let (ours, sock) = util::plain_pair();
+            let mut peer = util::ClosingPeer::new(client, sock, how);
+            let (b_cli, mut up) = pair();
+            let up_t = std::thread::spawn(move || {
+                up.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let want = peer.send_data();
+                let mut got = vec![0u8; want.len()];
+                up.read_exact(&mut got).unwrap();
+                assert!(got == want);
+                peer.data_was_read();
+                assert_eq!(
+                    up.read(&mut [0u8; 16]).expect("the end was not relayed"),
+                    0,
+                    "{how:?}"
+                );
+                up.write_all(b"reply").unwrap();
+                peer
+            });
+            crate::runtime::block_on(async move {
+                let mut a = super::super::server::DownStream::for_test(ours, server);
+                let mut b = to_rt(b_cli);
+                let moved = relay(&mut a, &mut b, Duration::from_secs(15)).await;
+                assert_eq!(moved, (20_000, 5), "{how:?}");
+            });
+            drop(up_t.join().unwrap());
+        }
+    }
 }

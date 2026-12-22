@@ -1836,6 +1836,50 @@ mod tests {
         assert_eq!(ids, vec![1, 3], "both streams must share one connection");
     }
 
+    /// B-691: アイドルの多重化の接続に上流が GOAWAY 無しで close_notify を送ったら、TCP が開いたままでも接続を使うのを
+    /// やめる（新しいストリームを割り当てない）。以前は TCP が閉じるまで知らず、次の要求をその接続へ書いた
+    #[test]
+    // 理由付き allow: テスト用の同期サーバスレッド（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b691_close_notify_without_fin_retires_the_connection() {
+        use crate::pool::idle_tls_test_util as util;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let p = util::prepare(util::Sent::Nothing);
+        let (server, sock) = p.upstream.expect("upstream kept open").into_parts();
+        let srv = std::thread::spawn(move || {
+            let mut tls = rustls::StreamOwned::new(server, sock);
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            tls.write_all(&enc.encode_settings(&[], false)).unwrap();
+            // SETTINGS の ACK まで待つ（アクターが SETTINGS を読み終えてから、close_notify だけを届ける）
+            let ack = enc.encode_settings(&[], true).to_vec();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(ack.len()).any(|w| w == &ack[..]) {
+                let n = tls.read(&mut buf).unwrap();
+                assert!(n > 0, "the connection was closed before the SETTINGS ACK");
+                got.extend_from_slice(&buf[..n]);
+            }
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+            // TCP は開けたまま、veil が閉じるのを待つ
+            while matches!(tls.sock.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        run(async move {
+            let mux = H2Mux::start(
+                crate::pool::ClientTls::for_test(p.ours, p.client),
+                true,
+                Duration::from_secs(60),
+            );
+            assert!(mux.has_capacity());
+            wait_dead(&mux).await;
+            assert!(!mux.has_capacity());
+        });
+        srv.join().unwrap();
+    }
+
     /// REFUSED_STREAM は再送してよい失敗、それ以外の RST_STREAM は再送しない失敗になる。
     #[test]
     // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）

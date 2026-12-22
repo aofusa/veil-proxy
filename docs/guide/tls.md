@@ -134,10 +134,14 @@ from an upstream are discarded, close_notify ends the stream, other alerts abort
 KeyUpdate closes the connection with a warning (kTLS cannot apply new keys; rustls without kTLS handles it).
 
 An upstream response without `Content-Length` or chunked encoding ends when the upstream closes the connection.
-With TLS (with or without kTLS) veil treats it as complete only if the upstream sent close_notify first; otherwise
-the body may have been cut off, so it is not cached, a buffered or compressed response and a response to an
-HTTP/2 client become 502, and otherwise the client connection is closed without close_notify (an HTTP/3 client sees
-the stream reset).
+With TLS (with or without kTLS) it ends at the upstream's close_notify, even if the upstream leaves the TCP
+connection open. If the connection closes without close_notify, the body may have been cut off, so it is not cached,
+a buffered or compressed response and a response to an HTTP/2 client become 502, and otherwise the client connection
+is closed without close_notify (an HTTP/3 client sees the stream reset).
+
+On an HTTP/2 connection and an HTTP/1.1 WebSocket tunnel, a close_notify from the other side ends the connection in
+both directions, as a TCP FIN does, so data still being sent to that side is cut off. A WebSocket tunnel for an HTTP/2 or HTTP/3 client also ends in
+both directions when its TLS upstream sends close_notify.
 
 veil itself sends close_notify before it closes a TLS connection (RFC 8446 §6.1), to clients and to upstreams, with
 or without kTLS: after a `Connection: close` response, when a keep-alive connection times out or the server shuts
