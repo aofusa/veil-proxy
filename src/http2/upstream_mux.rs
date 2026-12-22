@@ -1156,7 +1156,7 @@ where
                     None
                 } else {
                     if std::mem::take(&mut g.held) {
-                        watch.alarm.raise(LOOK_HELD);
+                        {}
                     }
                     Some(std::mem::take(&mut g.out))
                 }
