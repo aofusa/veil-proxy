@@ -16,12 +16,13 @@
   `lingering_drain_before_close`）で同じ形を直した（B-626 の見直し 4 の 3: ユーザー空間の TLS の接続は復号せずに生のソケットを
   読み捨てる）が、HTTP/2 のこの読み捨ては直していない。
 
-## 影響（読みからの推定）
+## 影響（起票のときの読み。変異の実行で、そのとおりだった）
 
 - debug ビルドだけ: GOAWAY の後に相手が壊れたレコードを送ると、その接続のタスクが panic する（`CatchUnwindFuture` が捕まえて
-  そのタスクだけが終わり、ワーカーは残る見込み。ログに panic が残る）。HTTP/1.1 の場合は修正を外した木でそうなった
+  そのタスクだけが終わり、ワーカーとほかの接続は残る。ログに panic が残る）。HTTP/1.1 の場合は修正を外した木でそうなった
   （B-626 の票の「確認の結果（4 回目）」）。
-- release ビルド: panic しない（`debug_assert!`）。捨てるデータを復号する手間が無駄になるだけ（上限 64 KiB）。
+- release ビルド: panic しない（`debug_assert!`）。捨てるデータを復号する手間が無駄になるだけ（上限 64 KiB）。直した後に変わる
+  動きは、壊れたレコードの後も上限まで読み捨てる点だけ（直す前は復号の誤りでそこで閉じた）。
 - 平文（h2c）と kTLS の受信は rustls を通らないので関係しない。
 
 ## 直す向き
@@ -44,7 +45,8 @@
   `read` で読み捨てる）。`KtlsServerStream`・`SimpleTlsServerStream` は、HTTP/1.1 の読み捨てと同じ述語
   （`decrypts_in_user_space`）が `true` のときだけ中の `TcpStream` を返す。`BufferedStream` は中の接続に渡す。
 - `close_with_goaway` は、`shutdown()` の後、これがソケットを返せばそのソケットを、返さなければストリームを読み捨てる
-  （`discard_input`）。読み捨てはプールのバッファ（`pool::buf_get`）で読み、`read_buf` を使わない。上限（500ms・64 KiB）は同じ。
+  （`discard_input`）。読み捨ては、もう読み込みに使わない接続の `read_buf` で読む（プールからもう 1 本借りない）。上限（500ms・
+  64 KiB）は同じ。
   ユーザー空間の TLS では、64 KiB は復号する前のバイト数で数える。
 - 要求の経路（フレームの読み書き）には何も足していない。
 - `Http2Connection` を使うメッシュ（`src/mesh/`）の受け口も同じ経路で直る。
@@ -52,11 +54,13 @@
 ## 試験
 
 - 自己完結型 E2E（`tests/standalone/route_preview_tests.rs`。どちらも 2 種類の壊れたレコードを送り、veil のログに `panicked` が
-  無いこと・閉じずに 800ms 待っても RST が届かないことを見る）:
+  無いことを見る）:
   - `b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic`: 不正なプリフェースの GOAWAY（PROTOCOL_ERROR）の後。同じ
-    ワーカーが次の接続に答えることも見る。
+    ワーカーが次の接続に答えること・閉じずに 800ms 待っても RST が届かないことも見る。
   - `b687_h2_garbage_after_an_idle_goaway_does_not_panic`: 次の要求を待つ接続の GOAWAY（NO_ERROR）の後。アイドルタイムアウトは
     60 秒の定数なので、同じ待ちの満了で同じ GOAWAY を送る graceful shutdown（SIGTERM）で出させる。
+    終了コード 0 も見る。RST は合否にしない（GOAWAY の時刻が揺れ、混んだ機械では壊れたレコードが読み捨ての後に届き得る。届か
+    なかった回は veil を起動し直してやり直す。5 回まで）。
 - 単体 `b687_goaway_drain_reads_the_stream_up_to_the_limit`: 生のソケットを返さないストリームは、送信側を閉じた後にストリームの
   `read` で読み捨て、64 KiB を超えたところでやめる。
 
@@ -72,12 +76,18 @@
 - clippy: `full`（50973309574）・`full,epoll`（50974038377）・`full,mesh-istio,mesh-linkerd`（50973733757）・feature なし
   （50974572130）は成功。`http2` だけ（50974044997）は、この変更と関係の無い `src/proxy/h2.rs` の `unreachable call` 4 件
   （B-752）で落ちる。
+- 見直しの後（923bbb31。`read_buf` で読み捨てる・試験のやり直し）: E2E の 3 本は `full`（50985487960）・`full,epoll`（50985495286）とも
+  20 回続けて成功。`http2::` の単体 117 件（50986328976）、clippy の `full`（50986437420）・`full,epoll`（50985480962）も成功。
+  生のソケットを読む枝を外した木（50986313718）では、新しい E2E の 2 本とも同じ `a task panicked` で落ちた（4 接続で 4 回の
+  `assertion failed: !self.sent_fatal_alert`）。
 - 確かめていないこと: h2spec 3.5/2（nightly で見る）・FreeBSD / macOS / Windows の実機・アイドルタイムアウト 60 秒の満了そのもの。
 
 ## 関連
 
 - B-626（見直し 4 の 3: HTTP/1.1 の読み捨てで同じ形を直した）・B-102（閉じる前の読み捨て）・B-119・F-187（アイドルタイムアウトと
   graceful shutdown の GOAWAY）・B-601（読み捨てが譲ること）
+- B-772（平文の h2c の読み捨てが効いていない: `TcpStream` の `shutdown` が `SHUT_RDWR`）
+- B-773（HTTP/2・HTTP/3 の WebSocket のトンネルが、上流へ close_notify を送った後も復号を続ける。同じ panic の形。debug ビルドだけ）
 
 ## メタ
 
