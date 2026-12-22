@@ -138,6 +138,8 @@ With TLS (with or without kTLS) it ends at the upstream's close_notify, even if 
 connection open. If the connection closes without close_notify, the body may have been cut off, so it is not cached,
 a buffered or compressed response and a response to an HTTP/2 client become 502, and otherwise the client connection
 is closed without close_notify (an HTTP/3 client sees the stream reset).
+The service mesh data plane applies the same rule: the client connection is closed before the last chunk, and an
+HTTP/2 client sees the stream reset. The HTTP client of `veil::api` returns a protocol error.
 
 On an HTTP/2 connection and an HTTP/1.1 WebSocket tunnel, a close_notify from the other side ends the connection in
 both directions, as a TCP FIN does, so data still being sent to that side is cut off. A WebSocket tunnel for an HTTP/2 or HTTP/3 client also ends in
