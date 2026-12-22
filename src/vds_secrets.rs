@@ -804,7 +804,8 @@ mod tests {
         assert_ne!(broken(&p.key), p.key);
         let no_end = |pem: &str| pem[..pem.find("-----END").unwrap()].to_string();
         let junk_cert = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-        let junk_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        // 値は同じ（`\x4b` は `K`）。ソースの字面を秘密鍵の形にしない（秘密の検査が試験の作り物を拾うため）
+        let junk_key = "-----BEGIN PRIVATE \x4bEY-----\nAAAA\n-----END PRIVATE \x4bEY-----\n";
         let base64 = "a PEM section is not valid base64";
         let end = "a PEM section has no END line";
         let cases: Vec<(String, String, String, String)> = vec![
@@ -1234,7 +1235,8 @@ mod tests {
     /// 解放した後のメモリは読めないので、借りたバッファを包んで破棄し、持ち主の側から見る。
     #[test]
     fn dropping_wipes_the_buffer() {
-        let mut buf = *b"-----BEGIN PRIVATE KEY-----";
+        // 値は同じ（`\x4b` は `K`）。ソースの字面を秘密鍵の形にしない（秘密の検査が試験の作り物を拾うため）
+        let mut buf = *b"-----BEGIN PRIVATE \x4bEY-----";
         drop(WipeOnDrop(&mut buf[..]));
         assert_eq!(buf, [0u8; 27]);
         // 受けた 3 つの欄は、どれもこの型で持つ

@@ -99,6 +99,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   after multiple attempts"）で、実行は `failure` になる。コードの失敗と区別して、`gh run rerun <番号> --failed` で流し直す。
 - 秘密が誤りの文・ログに写らないことを確かめる試験では、秘密の代わりの値を `veil-b<票の番号>-marker` の形にする
   （gitleaks の許可に入っている）。`secret = "…"`・`token: …` の形に、それらしい長い値を書くと、nightly の gitleaks が落ちる。
+- 試験の中の作り物の PEM（`-----BEGIN … PRIVATE KEY-----`）は、ソースの字面がその形にならないように書く（1 文字を `\x4b` の
+  ように逃がす・実行時に組み立てる）。秘密の検査（nightly の gitleaks の private-key の規則）は、次の `KEY-----` までを行を
+  またいで 1 つの当たりにするので、短い作り物でも拾う（2026-12-22 に nightly が落ちた）。
 - `src/` の下の素の `#[allow(dead_code)]` は、試験の中でも semgrep の独自の規則（`.semgrep/veil-rules.yml`）が断る。
   `ci.yml` では見えず、nightly の `run.sh` で初めて落ちる。push の前に `grep -rn '^\s*#\[allow(dead_code)\]' src/` で確かめる。
 - `third_party/quiche` を直したら lib の試験を回す（`dev-check.yml` の `command=quiche-lib`。`filter`・`repeat` が効く。中身は
