@@ -51,8 +51,8 @@ fn encrypt_records<D>(conn: &mut rustls::ConnectionCommon<D>, one: &[u8]) -> Vec
     out
 }
 
-/// 届くものを読み捨てる（相手の書き込みが止まらないように）
-fn drain(mut sock: TcpStream, done: Arc<AtomicBool>) {
+/// 届くものを読み捨てる（相手の書き込みが止まらないように）。veil が接続を閉じたら終わる
+fn drain(mut sock: TcpStream, done: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
         let mut buf = vec![0u8; 65536];
@@ -68,7 +68,7 @@ fn drain(mut sock: TcpStream, done: Arc<AtomicBool>) {
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 /// 送り続けた区間
@@ -399,18 +399,21 @@ fn server_side(label: &str, kind: Upload) {
     send_tls(&mut conn, &mut sock, &hello);
     let cipher = encrypt_records(&mut conn, &one);
     let done = Arc::new(AtomicBool::new(false));
-    drain(sock.try_clone().unwrap(), done.clone());
+    let reader = drain(sock.try_clone().unwrap(), done);
 
     measure(label, &veil, ProbeOn::Tls(ports.tls), || {
         let start = Instant::now();
         let result = sock.write_all(&cipher);
+        // 書き終えた時刻は veil が読み終えた時刻ではない（Windows のループバックは書いた全部をすぐ受け取る）。送る向きを
+        // 閉じ、veil が最後まで読んで接続を閉じるまでを区間にする
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        reader.join().unwrap();
         Window {
             start,
             end: Instant::now(),
             result,
         }
     });
-    done.store(true, Ordering::SeqCst);
 }
 
 #[test]
@@ -622,7 +625,7 @@ upstream = "flood"
     );
     let veil = spawn_config(dir.path(), ports, &config);
 
-    let mut a = None;
+    let mut raw = Vec::new();
     measure(
         "upstream/ignored",
         &veil,
@@ -633,12 +636,14 @@ upstream = "flood"
             s.write_all(b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .unwrap();
             let w = rx.recv_timeout(Duration::from_secs(120)).unwrap();
-            a = Some(s);
-            w
+            // 上流が書き終えた時刻ではなく、veil が読み終えて応答を返し終えた時刻までを区間にする（上と同じ）
+            s.read_to_end(&mut raw).unwrap();
+            Window {
+                end: Instant::now(),
+                ..w
+            }
         },
     );
-    let mut raw = Vec::new();
-    a.unwrap().read_to_end(&mut raw).unwrap();
     assert!(
         raw.starts_with(b"HTTP/1.1 200"),
         "{}\n{}",
