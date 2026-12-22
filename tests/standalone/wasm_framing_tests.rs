@@ -7,7 +7,8 @@
 //!   続く応答がずれないことも見る
 //! - 表の全部の置き換え（`proxy_set_header_map_pairs`）・上流の応答が chunked のとき・Pause して `http_call` の応答で再開する
 //!   段でも同じ
-//! - 要求の `te: trailers` だけは届く（gRPC の要求に直すフィルタ。HTTP/2 の上流だけ）
+//! - 応答は h2c の上流でも同じ。本文の段のあるフィルタ（書き手が別）でも同じ
+//! - 要求の `te: trailers` だけは届く（gRPC の要求に直すフィルタ。HTTP/1.1 の上流へは、クライアントのものと同じ扱い）
 //! - 書いた値はその段の中で読める（読んだ値を `x-seen` として届ける）。後のフィルタが見るのは元の行
 //! - 本文を替えるために `content-length` を消すフィルタは今までどおり働く（要求・応答）
 //! - 応答の `connection: close` は閉じる求め: HTTP/1.1 は `Connection: close` を 1 つ書いて veil が閉じ、HTTP/2・HTTP/3 は
@@ -371,6 +372,15 @@ const RESPONSES: &[(&str, &[Op], &str)] = &[
     ),
 ];
 
+/// h2c の上流の応答の枠付けを変えようとするフィルタ（本文の段の無いモジュールは `/h/*`、有るモジュールは `/hb/*`）
+const H2C_RESPONSES: &[(&str, &[Op])] = &[
+    ("len", &[Add("content-length", b"2"), Add("x-seen", b"1")]),
+    (
+        "te",
+        &[Rep("transfer-encoding", b"chunked"), Add("x-seen", b"1")],
+    ),
+];
+
 /// `connection: close` を書くフィルタ（`/c/*`）
 const CLOSE: &[Op] = &[Add("connection", b"x-foo, Close"), See("connection")];
 
@@ -453,6 +463,19 @@ fn start() -> Env {
     ] {
         add(path, &[module(&[], CLOSE, false)], &action);
     }
+    // 本文の段のあるフィルタ（HTTP/1.1 のクライアントでは書き手が別）と、本文のある応答を返す h2c の上流（veil の `/` の
+    // ルート。上の h2c の上流の応答には本文が無い）
+    let to_self = format!(
+        "type = \"Proxy\"\nurl = \"http://127.0.0.1:{}\"\nuse_h2c = true",
+        ports.clear
+    );
+    add("/", &[], "type = \"Respond\"\nbody = \"hello\"");
+    for (name, ops) in H2C_RESPONSES {
+        add(&format!("/h/{name}"), &[module(&[], ops, false)], &to_self);
+        add(&format!("/hb/{name}"), &[module(&[], ops, true)], &to_self);
+    }
+    add("/cb/h1", &[module(&[], CLOSE, true)], &proxy);
+    add("/cb/h2", &[module(&[], CLOSE, true)], &to_self);
     for (path, ops, _) in TE {
         add(path, &[module(ops, &[], false)], &to_h2c);
     }
@@ -716,10 +739,14 @@ fn run_requests(proto: Proto) {
         assert_eq!(got, want, "{proto:?} {path}: {seen:?}");
         assert_eq!((seen[0].body_len, seen[0].complete), (3, true));
     }
-    // HTTP/1.1 の上流へは、クライアントが送った gRPC の要求の `te: trailers` と同じ扱い（HTTP/2・HTTP/3 のクライアントの
-    // gRPC の要求だけ `te` を渡す。前からの扱い）。枠付けは変わらない
+    // HTTP/1.1 の上流へは、クライアントが送った `te: trailers` と同じ扱い（HTTP/2・HTTP/3 のクライアントなら gRPC に限らず
+    // 渡し、HTTP/1.1 のクライアントのものは落とす。前からの扱い）。枠付けは変わらない
     let grpc = &[("te", "trailers"), ("content-type", "application/grpc")][..];
-    for (path, sent) in [("/te/h1", &[][..]), ("/te/pass", grpc)] {
+    for (path, sent) in [
+        ("/te/h1", &[][..]),
+        ("/te/pass", grpc),
+        ("/te/pass", &grpc[..1]),
+    ] {
         let r = fetch(proto, e.ports, "POST", path, sent, SMUGGLED.as_bytes());
         assert_eq!(r.status, 200, "{proto:?} {path}\n{}", e.veil.log());
         let seen = e.take();
@@ -829,8 +856,29 @@ fn run_responses(proto: Proto) {
             hop(&r, &what);
         }
     }
-    // 閉じる求め（転送する応答の書き手ごと）
-    for path in ["/c/h1", "/c/h2", "/c/mem", "/c/send"] {
+    // h2c の上流の応答。本文の段のあるフィルタは本文も替える（長さは veil が送る本文から付ける）
+    for (name, _) in H2C_RESPONSES {
+        for (path, body) in [("h", "hello"), ("hb", "replaced!")] {
+            let path = format!("/{path}/{name}");
+            for r in get(&path) {
+                let what = format!("{proto:?} {path}: {:?}", r.headers);
+                assert_eq!(
+                    (r.status, &*String::from_utf8_lossy(&r.body)),
+                    (200, body),
+                    "{what}"
+                );
+                let len = values(&r, "content-length");
+                assert!(
+                    len == [body.len().to_string()] || (len.is_empty() && proto != Proto::H1),
+                    "{what}"
+                );
+                hop(&r, &what);
+                assert_eq!(values(&r, "x-seen"), ["1"], "{what}");
+            }
+        }
+    }
+    // 閉じる求め（転送する応答の書き手ごと。`/cb/*` は本文の段のあるフィルタ）
+    for path in ["/c/h1", "/c/h2", "/c/mem", "/c/send", "/cb/h1", "/cb/h2"] {
         let what = format!("{proto:?} {path}");
         let r = if proto == Proto::H1 {
             let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -851,6 +899,9 @@ fn run_responses(proto: Proto) {
         };
         assert_eq!(r.status, 200, "{what}");
         assert_eq!(values(&r, "x-seen"), ["x-foo, Close"], "{what}");
+        if path.starts_with("/cb/") {
+            assert_eq!(r.body, b"replaced!", "{what}");
+        }
         hop(&r, &what);
     }
     // 値

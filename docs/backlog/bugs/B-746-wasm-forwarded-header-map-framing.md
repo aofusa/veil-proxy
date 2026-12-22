@@ -45,9 +45,10 @@
   HTTP/3 は見ない。要求の `upgrade` を消したら消したままで、普通の要求として上流へ渡す（足す・替えるは届かない）。
   要求の `te` は、値が `trailers` ちょうどのときだけ 1 行届け、消したら消したまま（gRPC-Web・JSON の要求を gRPC に直して HTTP/2 の
   上流へ送るフィルタ。枠付けは変わらない。ほかの値は元の行に戻す）。HTTP/1.1 の上流へは、クライアントが
-  送った `te: trailers` と同じ扱いになる（HTTP/2・HTTP/3 の gRPC の要求とメッシュでは前から渡している。長さには関わらない）。
+  送った `te: trailers` と同じ扱いになる: HTTP/2・HTTP/3 のクライアントなら gRPC に限らず渡し（`write_h1_forward_headers` は `te` を
+  落とさない）、HTTP/1.1 のクライアントなら落とす。メッシュの HTTP/1.1 どうしでは渡す。前からの扱いで、枠付けには関わらない（B-805）。
 - `proxy_set_header_map_pairs` は、新しい組の枠付けの行が今の表と同じなら控えない（表の全部を読んで 1 つだけ変えて戻す SDK の
-  書き方で、要求ごとの確保を足さない）。
+  書き方で、要求ごとの確保を足さない）。消す操作は、その名前の行が今の表に無ければ控えない（何も変わらない）。
 - `upgrade` を消した要求: メッシュでない HTTP/1.1 は、トンネルの要求の本文の後ろを切り分けていないので、そこで切り分けてから普通の
   経路へ進む（`split_after_body`。切らないと、後ろに届いていた次の要求を veil の経路と検査を通さずに上流へ渡す。壊れた chunked は
   400。結果を 400 のローカル応答に替えて既にある枝で書くので、`handle_requests` に `.await` は足していない）。メッシュは `connection: upgrade` も渡さず、HTTP/2 の上流も使える。HTTP/2・HTTP/3 の WebSocket（拡張 CONNECT）の
@@ -74,7 +75,8 @@ HTTP/3（`request_task.rs`・`upstream.rs`）・HTTP/2 と HTTP/3 の WebSocket�
 - モジュールがあり、対象の名前に触れない要求: 表を取り戻すごと・置くごと・context を空へ戻すごとに控えの有無の検査 1 つ、HTTP/1.1 の
   応答では閉じる求めの検査 2 つ（ヘッダを書くとき・応答の後）。ヘッダを 1 つ書くごとに名前の長さの分岐 1 つと、値の走査 1 回（前の CR・LF・NUL の走査と置き換え）。
   表の全部の置き換え（set_pairs）では、前と後の表の名前の走査 1 回ずつ。どれも確保は無い。
-- 枠付けの行を変えた要求だけ: 控えの確保（`Box` 1 つ・`Vec` 1 つ・元の行 1 つにつき 2 つ）と、出口での戻し。
+- 対象の名前に書いた要求だけ（add・replace は値が同じでも。消す操作はその名前の行が表にあるとき、set_pairs は枠付けの行が変わる
+  ときだけ）: 控えの確保（`Box` 1 つ・`Vec` 1 つ・元の行 1 つにつき 2 つ）と、出口での戻し。
 
 ### 動かなくなる書き方
 
@@ -86,9 +88,9 @@ HTTP/3（`request_task.rs`・`upstream.rs`）・HTTP/2 と HTTP/3 の WebSocket�
 
 | 試験 | 確かめること |
 |---|---|
-| `wasm::tests::b746_framing_tests`（10 件） | `te: trailers`・表の往復が控えを取らない・受けた値の往復・名前の表・控えと戻し（同じ段の続く書き込み）・`upgrade` の例外・閉じる求め・控えが前の要求から残らない・続ける／Pause／トラップの出方・使い回すインスタンス |
+| `wasm::tests::b746_framing_tests`（11 件） | `te: trailers`・表に無い名前を消しても控えない・表の往復が控えを取らない・受けた値の往復・名前の表・控えと戻し（同じ段の続く書き込み）・`upgrade` の例外・閉じる求め・控えが前の要求から残らない・続ける／Pause／トラップの出方・使い回すインスタンス |
 | `wasm::host::headers::tests`・`tests/proxy_wasm_conformance.rs` の `b746_framing_writes_are_visible_within_the_phase` | 値の規則・書いた値が段の中で読める |
-| `standalone_e2e` の `wasm_framing_tests`（4 プロトコル。9 件） | 上流とクライアントが受けた枠付け（短く・長く・2 つ目・消す・`transfer-encoding`・表の全部の置き換え・chunked の上流の応答・`http_call` を待つ Pause の後）、`te: trailers`、続く要求と応答がずれない、本文を替えるフィルタ、後のフィルタに元の行が見える、`connection: close`（中継・h2c の上流・静的ファイル 2 つ）、`upgrade` を消した要求と後ろの次の要求、値 |
+| `standalone_e2e` の `wasm_framing_tests`（4 プロトコル。9 件） | 上流とクライアントが受けた枠付け（短く・長く・2 つ目・消す・`transfer-encoding`・表の全部の置き換え・chunked の上流の応答・`http_call` を待つ Pause の後）、`te: trailers`、続く要求と応答がずれない、本文を替えるフィルタ、後のフィルタに元の行が見える、h2c の上流の応答と本文の段のあるフィルタ、`connection: close`（中継・h2c の上流〈本文の段の有無〉・静的ファイル 2 つ）、`upgrade` を消した要求と後ろの次の要求、値 |
 | `mesh::http1::tests::b746_*`（5 件） | `te: trailers`（HTTP/2 の上流）・chunked の応答に足した `content-length`・ メッシュの要求（Content-Length・chunked）と応答（HTTP/1.1・HTTP/2 の上流）、閉じる求め、`upgrade` |
 | `proxy::h1::split_after_body_tests` | 本文の後ろの切り分け |
 
@@ -100,7 +102,15 @@ HTTP/3（`request_task.rs`・`upstream.rs`）・HTTP/2 と HTTP/3 の WebSocket�
 
 - 性能（命令数の比較はしていない）。
 - メッシュの HTTP/2 のクライアントの応答（`src/mesh/h2.rs`）はコードの読みだけ。Istio の実機の E2E は回していない。
-- トレーラの表に書いた枠付けの名前は対象にしていない（B-789）。
+- `upgrade` を消した WebSocket の要求では、要求ヘッダの段に渡す `end_of_stream` は真のまま（`src/proxy/h1.rs` の
+  `on_request_headers_with_modules_async` の呼び出し。段の前にはアップグレードと見ているため）。本文付きの GET のアップグレードだけに
+  関わる。試していない。
+
+## 残り（別の票）
+
+- トレーラの表に書いた枠付けの名前は対象にしていない: B-789。
+- 平文の `proxy_http_call` は応答を EOF まで読むので、接続を閉じない上流では期限まで待つ: B-804。
+- `Connection: te` を付けずに `te` を HTTP/1.1 の上流へ渡す（RFC 9110 10.1.4 の MUST に合わない。前から）: B-805。
 
 ## 関連
 

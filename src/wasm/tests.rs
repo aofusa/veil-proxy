@@ -4864,6 +4864,42 @@ mod b746_framing_tests {
         }
     }
 
+    /// 消す操作は、その名前の行が表にあるときだけ控える（`te`・`connection` をいつも消すフィルタで、要求ごとの確保を足さない）。
+    /// 表にある行を消せば今までどおり控えて元の行に戻り、フィルタが足した `connection: close` を消せば閉じる求めも消える
+    #[test]
+    fn removing_an_absent_framing_header_saves_nothing() {
+        use crate::wasm::{HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS};
+        const REMOVE: &str = "test_proxy_remove_header_map_value";
+        const ADD: &str = "test_proxy_add_header_map_value";
+        let from = rows(&[("Content-Length", "5"), ("a", "1")]);
+        for map in [HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS] {
+            let mut h = Host::new(from.clone(), from.clone());
+            for name in [&b"te"[..], b"connection", b"upgrade", b"transfer-encoding"] {
+                assert_eq!(h.call(REMOVE, map, &[name]), 0);
+                assert!(!h.ctx().has_saved_framing(), "map {map}: {name:?}");
+            }
+            assert_eq!(h.call(REMOVE, map, &[b"content-length"]), 0);
+            assert!(h.ctx().has_saved_framing(), "map {map}");
+            let s = RequestSessions::default();
+            let mut got = if map == HTTP_REQUEST_HEADERS {
+                assert_eq!(h.ctx().request_headers, from[1..]);
+                h.ctx().take_request_headers()
+            } else {
+                assert_eq!(h.ctx().response_headers, from[1..]);
+                h.ctx().take_response_headers(Some(&s))
+            };
+            got.sort();
+            assert_eq!(got, from, "map {map}");
+        }
+        let mut h = Host::new(vec![], from.clone());
+        let map = HTTP_RESPONSE_HEADERS;
+        assert_eq!(h.call(ADD, map, &[b"connection", b"close"]), 0);
+        assert_eq!(h.call(REMOVE, map, &[b"connection"]), 0);
+        let s = RequestSessions::default();
+        h.ctx().take_response_headers(Some(&s));
+        assert!(!s.close_requested());
+    }
+
     /// 受けた値に制御文字があっても（HTTP/2 の上流の応答の値は CR・LF・NUL だけを断つ）、読んだとおりに戻す往復は通る。
     /// 新しく持ち込む値・ほかの名前へ写した値・足す行は断り、表は変わらない
     #[test]

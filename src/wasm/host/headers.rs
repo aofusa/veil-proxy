@@ -127,14 +127,25 @@ fn is_current_row(state: &HostState, map_type: i32, name: &[u8], value: &[u8]) -
 
 /// ゲストが `name` を書く前に呼ぶ（B-746）。枠付け・接続のヘッダなら、触れる前の行を控える（段の出口で戻す。
 /// [`crate::wasm::context::SavedFraming`]）。ほかの名前は長さの分岐 1 つ（同じ長さの名前だけ比較 1〜2 回）で抜ける。
-/// トレーラの表は枠付けに使わないので見ない
+/// トレーラの表は枠付けに使わないので見ない。消す操作は、その名前の行が表に無ければ何も変えないので控えない（`te`・`connection`
+/// をいつも消すフィルタで、要求ごとの確保を足さない）
 #[inline]
 fn note_framing_write(ctx: &mut HttpContext, map_type: i32, name: &[u8], write: FramingWrite<'_>) {
     if is_framing_name(name) {
-        match map_type {
-            HTTP_REQUEST_HEADERS => ctx.note_request_framing(),
-            HTTP_RESPONSE_HEADERS => ctx.note_response_framing(name, write),
-            _ => {}
+        let table = match map_type {
+            HTTP_REQUEST_HEADERS => &ctx.request_headers,
+            HTTP_RESPONSE_HEADERS => &ctx.response_headers,
+            _ => return,
+        };
+        if matches!(write, FramingWrite::Remove)
+            && !table.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        if map_type == HTTP_REQUEST_HEADERS {
+            ctx.note_request_framing();
+        } else {
+            ctx.note_response_framing(name, write);
         }
     }
 }
