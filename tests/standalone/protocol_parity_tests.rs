@@ -2874,9 +2874,10 @@ use_h2c = true
     }
 }
 
-/// B-771 の試験の上流が送る DATA フレームの数と大きさ（合わせて veil のストリームのウィンドウ 256 KiB に収まる）
-const B771_FRAMES: usize = 2400;
-const B771_CHUNK: usize = 100;
+/// B-771 の試験の上流が送る DATA フレームの数と大きさ（合わせて veil のストリームのウィンドウ 256 KiB に収まる。
+/// 100 バイトずつ 2,400 個だと、溜めて読む試験のクライアント〈h2 クレート〉が `too_many_data_frames` で接続を切る）
+const B771_FRAMES: usize = 240;
+const B771_CHUNK: usize = 1000;
 
 /// B-771 の試験の上流が数えるもの
 #[derive(Default)]
