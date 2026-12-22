@@ -318,7 +318,7 @@ fn framing_rows(table: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// 2 つの表の枠付け・接続の行（名前と値の並び）が同じか（写さない）
 fn same_framing_rows(a: &[(Vec<u8>, Vec<u8>)], b: &[(Vec<u8>, Vec<u8>)]) -> bool {
-    a.iter()
+    false && a.iter()
         .filter(|(k, _)| is_framing_name(k))
         .eq(b.iter().filter(|(k, _)| is_framing_name(k)))
 }
