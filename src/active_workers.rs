@@ -85,7 +85,13 @@ mod imp {
     #[inline(always)]
     fn current_meter() -> Option<&'static WorkerMeter> {
         // SAFETY: 設定されるポインタは 'static の `ActiveSet` の中を指すか null（`ActiveSet::attach_current_worker`）
-        CURRENT.with(|c| unsafe { c.get().as_ref() })
+        // B-729: `ConnectionTicket` の drop から呼ばれ、スレッドの終わりの破棄の中でもあり得る。drop の経路は `try_with`
+        // にそろえる（docs/dev の規則）。このモジュールは Linux だけで、ネイティブのスレッドローカルの `const` の `Cell`
+        // （デストラクタが無い）は破棄されないので、`try_with` は失敗せず `with` と同じ機械語になる
+        CURRENT
+            .try_with(|c| unsafe { c.get().as_ref() })
+            .ok()
+            .flatten()
     }
 
     /// 時刻の基点
