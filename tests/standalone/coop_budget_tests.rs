@@ -24,14 +24,6 @@ const STALL: Duration = Duration::from_millis(500);
 /// 送り続ける時間がこれより短いと、待たされないことを確かめたことにならない
 const MIN_FLOOD: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy)]
-enum Flood {
-    /// DATA（ストリーム 1 の要求の本文）
-    Body,
-    /// 未知の種別のフレーム（受けた側は読み捨てる）
-    Ignored,
-}
-
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
     out.extend_from_slice(&[kind, flags]);
@@ -224,14 +216,51 @@ status = 200
 body = "pong"
 "#;
 
-/// サーバの側: A = TLS の HTTP/2 のクライアントが途切れずに送る
-fn server_side(label: &str, kind: Flood) {
-    let dir = tempfile::tempdir().unwrap();
-    let (cert, key) = write_self_signed(dir.path());
+/// 大きな応答のダウンロードの 1 本の本文の長さ
+const BIG: usize = 4 * 1024 * 1024;
+
+/// ALPN を `alpn` にして TLS のハンドシェイクを済ませる
+fn tls_connect(port: u16, alpn: &[u8]) -> (rustls::ClientConnection, TcpStream) {
+    let _ = veil::tls_provider::provider::default_provider().install_default();
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(tls), name).unwrap();
+    let mut sock = connect_local(port, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    sock.set_write_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    assert_eq!(conn.alpn_protocol(), Some(alpn));
+    (conn, sock)
+}
+
+/// 平文を暗号化して送る
+fn send_tls(conn: &mut rustls::ClientConnection, sock: &mut TcpStream, plain: &[u8]) {
+    for chunk in plain.chunks(16 * 1024) {
+        conn.writer().write_all(chunk).unwrap();
+        while conn.wants_write() {
+            conn.write_tls(sock).unwrap();
+        }
+    }
+}
+
+/// `/ping` と、大きな本文を受ける・返すルートの設定を作って veil を起動する。`upstream` は `/up` の上流（平文の HTTP/1.1）
+fn spawn_server(dir: &std::path::Path, upstream: Option<u16>) -> (VeilProcess, Ports) {
+    let (cert, key) = write_self_signed(dir);
+    let www = dir.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("big.bin"), vec![b'f'; BIG]).unwrap();
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
     config.push_str(PING_ROUTE);
-    config.push_str(
+    config.push_str(&format!(
         r#"
 [[route]]
 [route.conditions]
@@ -242,50 +271,122 @@ status = 200
 body = "sink"
 [route.security]
 max_request_body_size = 1000000000
+
+[[route]]
+[route.conditions]
+path = "/big"
+[route.action]
+type = "Respond"
+status = 200
+body = "{big}"
+
+[[route]]
+[route.conditions]
+path = "/file/*"
+[route.action]
+type = "File"
+path = "{www}"
 "#,
-    );
-    let veil = spawn_config(dir.path(), ports, &config);
+        big = "b".repeat(BIG),
+        www = tp(&www),
+    ));
+    if let Some(port) = upstream {
+        config.push_str(&format!(
+            r#"
+[[route]]
+[route.conditions]
+path = "/up"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{port}"
+[route.security]
+max_request_body_size = 1000000000
+"#
+        ));
+    }
+    (spawn_config(dir, ports, &config), ports)
+}
 
-    let _ = veil::tls_provider::provider::default_provider().install_default();
-    let mut tls = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
-    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let mut conn = rustls::ClientConnection::new(Arc::new(tls), name).unwrap();
-    let mut sock = connect_local(ports.tls, Duration::from_secs(5)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    sock.set_write_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
-    while conn.is_handshaking() {
-        conn.complete_io(&mut sock).unwrap();
-    }
-    assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
+/// 本文を読み捨てる平文の上流（`total` バイト届いたら応答する）
+fn discard_upstream(total: usize) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { continue };
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                let mut got = 0;
+                while got < total {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got += n,
+                    }
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                std::thread::sleep(Duration::from_secs(30));
+            });
+        }
+    });
+    port
+}
 
-    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    frame(&mut hello, 4, 0, 0, b"");
-    frame(&mut hello, 4, 1, 0, b"");
-    if matches!(kind, Flood::Body) {
-        // HPACK: `:method: POST`・`:scheme: https`・`:path: /sink`・`:authority: localhost`
-        frame(
-            &mut hello,
-            1,
-            0x4,
-            1,
-            b"\x83\x87\x04\x05/sink\x01\x09localhost",
-        );
-    }
-    conn.writer().write_all(&hello).unwrap();
-    while conn.wants_write() {
-        conn.write_tls(&mut sock).unwrap();
-    }
+/// A が送り続けるもの（サーバの側）
+#[derive(Clone, Copy)]
+enum Upload {
+    /// HTTP/2 の DATA（ストリーム 1 の要求の本文）
+    H2Body,
+    /// HTTP/2 の未知の種別のフレーム（受けた側は読み捨てる）
+    H2Ignored,
+    /// HTTP/1.1 の要求の本文（応える側が読み捨てる）
+    H1Sink,
+    /// HTTP/1.1 の要求の本文（上流へ中継する）
+    H1Proxy,
+}
+
+/// サーバの側: A = TLS のクライアントが途切れずに送る
+fn server_side(label: &str, kind: Upload) {
+    let dir = tempfile::tempdir().unwrap();
+    let total = RECORDS * PAYLOAD;
+    let upstream = matches!(kind, Upload::H1Proxy).then(|| discard_upstream(total));
+    let (veil, ports) = spawn_server(dir.path(), upstream);
+    let h2 = matches!(kind, Upload::H2Body | Upload::H2Ignored);
+    let (mut conn, mut sock) = tls_connect(ports.tls, if h2 { b"h2" } else { b"http/1.1" });
+
+    let mut hello = Vec::new();
     let mut one = Vec::new();
-    match kind {
-        Flood::Body => frame(&mut one, 0, 0, 1, &[b'x'; PAYLOAD]),
-        Flood::Ignored => frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]),
+    if h2 {
+        hello.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        frame(&mut hello, 4, 0, 0, b"");
+        frame(&mut hello, 4, 1, 0, b"");
     }
+    match kind {
+        Upload::H2Body => {
+            // HPACK: `:method: POST`・`:scheme: https`・`:path: /sink`・`:authority: localhost`
+            frame(
+                &mut hello,
+                1,
+                0x4,
+                1,
+                b"\x83\x87\x04\x05/sink\x01\x09localhost",
+            );
+            frame(&mut one, 0, 0, 1, &[b'x'; PAYLOAD]);
+        }
+        Upload::H2Ignored => frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]),
+        Upload::H1Sink | Upload::H1Proxy => {
+            let path = if matches!(kind, Upload::H1Sink) {
+                "/sink"
+            } else {
+                "/up"
+            };
+            hello = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {total}\r\n\r\n"
+            )
+            .into_bytes();
+            one = vec![b'x'; PAYLOAD];
+        }
+    }
+    send_tls(&mut conn, &mut sock, &hello);
     let cipher = encrypt_records(&mut conn, &one);
     let done = Arc::new(AtomicBool::new(false));
     drain(sock.try_clone().unwrap(), done.clone());
@@ -304,12 +405,100 @@ max_request_body_size = 1000000000
 
 #[test]
 fn b816_server_loop_large_request_body_does_not_starve_the_worker() {
-    server_side("server/body", Flood::Body);
+    server_side("server/body", Upload::H2Body);
 }
 
 #[test]
 fn b816_server_loop_ignored_frames_do_not_starve_the_worker() {
-    server_side("server/ignored", Flood::Ignored);
+    server_side("server/ignored", Upload::H2Ignored);
+}
+
+#[test]
+fn b816_h1_upload_discarded_does_not_starve_the_worker() {
+    server_side("h1/upload-sink", Upload::H1Sink);
+}
+
+#[test]
+fn b816_h1_upload_relayed_does_not_starve_the_worker() {
+    server_side("h1/upload-proxy", Upload::H1Proxy);
+}
+
+/// ダウンロードの向き: A = 大きな応答を続けて要求し、届く暗号文を復号せずに読み捨てる（veil の暗号化より速い）
+fn download(label: &str, path: &str, h2: bool, requests: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path(), None);
+    let (mut conn, mut sock) = tls_connect(ports.tls, if h2 { b"h2" } else { b"http/1.1" });
+    let mut out = Vec::new();
+    if h2 {
+        out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        // ストリームと接続のウィンドウを最大にする（応答がフロー制御で止まらないように）
+        let max = i32::MAX as u32;
+        let mut settings = vec![0, 4];
+        settings.extend_from_slice(&max.to_be_bytes());
+        frame(&mut out, 4, 0, 0, &settings);
+        frame(&mut out, 8, 0, 0, &(max - 65535).to_be_bytes());
+        frame(&mut out, 4, 1, 0, b"");
+        for i in 0..requests {
+            // HPACK: `:method: GET`・`:scheme: https`・`:path`・`:authority: localhost`
+            let mut block = vec![0x82, 0x87, 0x04, path.len() as u8];
+            block.extend_from_slice(path.as_bytes());
+            block.extend_from_slice(b"\x01\x09localhost");
+            frame(&mut out, 1, 0x5, 2 * i as u32 + 1, &block);
+        }
+    } else {
+        for _ in 0..requests {
+            out.extend_from_slice(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+        }
+    }
+    let expected = requests * BIG;
+    let mut reader = sock.try_clone().unwrap();
+    measure(label, &veil, ProbeOn::Tls(ports.tls), || {
+        let start = Instant::now();
+        send_tls(&mut conn, &mut sock, &out);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut got = 0;
+        let mut result = Ok(());
+        while got < expected {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    result = Err(std::io::ErrorKind::UnexpectedEof.into());
+                    break;
+                }
+                Ok(n) => got += n,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        Window {
+            start,
+            end: Instant::now(),
+            result,
+        }
+    });
+}
+
+#[test]
+fn b816_download_h1_memory_does_not_starve_the_worker() {
+    download("download/h1", "/big", false, 400);
+}
+
+#[test]
+fn b816_download_h1_file_does_not_starve_the_worker() {
+    download("download/h1-file", "/file/big.bin", false, 400);
+}
+
+#[test]
+fn b816_download_h2_memory_does_not_starve_the_worker() {
+    download("download/h2", "/big", true, 250);
+}
+
+#[test]
+fn b816_download_h2_file_does_not_starve_the_worker() {
+    download("download/h2-file", "/file/big.bin", true, 250);
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
