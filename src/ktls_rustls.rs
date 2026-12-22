@@ -1761,6 +1761,51 @@ impl crate::runtime::io::AsyncWriteRent for KtlsServerStream {
     }
 }
 
+/// L4 の TLS 終端の中継（B-774）
+#[cfg(feature = "l4-proxy")]
+impl crate::l4::tls_relay::RelayClient for KtlsServerStream {
+    #[inline]
+    fn socket(&self) -> &TcpStream {
+        &self.inner
+    }
+
+    #[inline]
+    fn tls(&mut self) -> Option<&mut ServerConnection> {
+        self.conn.as_deref_mut()
+    }
+
+    #[inline]
+    fn take_unread(&mut self) -> bool {
+        self.take_pending_plaintext()
+    }
+
+    fn read_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(
+            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+        )
+    }
+
+    // `read_plaintext` と同じ（平文以外のレコードでは EIO になる。B-259）
+    #[cfg(target_os = "linux")]
+    fn kernel_read_error(&mut self, e: io::Error) -> io::Result<bool> {
+        if e.raw_os_error() != Some(libc::EIO) {
+            return Err(e);
+        }
+        crate::ktls::consume_control_record(self.inner.as_raw_fd(), e)
+            .map(|record| record == crate::ktls::ControlRecord::CloseNotify)
+    }
+
+    fn send_kernel_close_notify(&mut self) -> io::Result<()> {
+        if self.mode == TlsMode::Plain || self.sent_close_notify {
+            return Ok(());
+        }
+        let sent = crate::ktls::send_close_notify_alert(self.inner.as_raw_fd());
+        // 一杯で送れなかったときだけ、もう一度送る
+        self.sent_close_notify = !matches!(&sent, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        sent
+    }
+}
+
 /// 閉じるときに close_notify を送る（B-401）。HTTP/1.1 の `Connection: close`・キープアライブの満了・graceful shutdown・
 /// 誤りの応答の後など、どの経路で閉じても通るように `Drop` で送る。待てないので 1 回だけ試す。
 impl Drop for KtlsServerStream {
@@ -2062,7 +2107,7 @@ impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
         let fd = self.inner.as_raw_fd();
         Self::Write::Tls(crate::tls_writev::ClientTlsWrite::begin(
             fd,
-            self.conn.as_mut(),
+            self.conn.as_deref_mut(),
             buf,
             at,
         ))
@@ -2079,7 +2124,7 @@ impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
 
     fn try_read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         if self.mode == TlsMode::Rustls || !self.drained_buffer.is_empty() {
-            return crate::http2::upstream_mux::read_at_once(
+            return crate::tls_writev::read_at_once(
                 self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
             );
         }

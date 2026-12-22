@@ -657,7 +657,7 @@ impl MuxWrite {
             Self::Socket(write) => std::pin::Pin::new(write)
                 .poll(cx)
                 .map(|(res, buf)| (res, buf.into_inner())),
-            Self::Tls(write) => write.poll(fd, conn, cx),
+            Self::Tls(write) => write.poll(fd, conn.map(|conn| &mut **conn), cx),
         }
     }
 }
@@ -698,17 +698,6 @@ pub(crate) fn recv_into(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
-    })
-}
-
-/// 待たない読み取り（ユーザー空間の TLS の `read_ready`・復号済みの平文の取り出し）を、その場で終わらせる
-pub(crate) fn read_at_once(
-    read: impl Future<Output = BufResult<usize, Vec<u8>>>,
-) -> BufResult<usize, Vec<u8>> {
-    use futures::FutureExt;
-    read.now_or_never().unwrap_or_else(|| {
-        let e = std::io::Error::other("a read that never waits was left pending");
-        (Err(e), Vec::new())
     })
 }
 
