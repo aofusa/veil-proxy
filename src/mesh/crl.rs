@@ -87,7 +87,10 @@ impl<'a> Selection<'a> {
                     (None, None) => true,
                     _ => false,
                 };
-                return if same { Ok(()) } else { Err(Ambiguous) };
+                if same {
+                    return Ok(());
+                }
+                continue; // MUTANT: keep both lists of one issuer name
             }
         }
         let slot = self.by_issuer.get_mut(self.len).ok_or(Ambiguous)?;
