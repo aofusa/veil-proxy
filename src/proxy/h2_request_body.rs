@@ -93,7 +93,7 @@ pub(super) async fn apply_h2_wasm_response_headers<const UPSTREAM: bool, const B
         .collect();
 
     let wasm_result = wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, vec_headers, !BODY_PHASE)
+        .on_response_headers_with_modules_async(wasm_modules, status, vec_headers, true)
         .await;
 
     match wasm_result {
