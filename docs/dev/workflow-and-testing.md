@@ -97,6 +97,10 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   では `dev-check.yml` の `toolchain=1.96.0` で `full`・`full,epoll`・`full,mesh-istio,mesh-linkerd` の 3 組を流す。
 - macOS のランナーが取れないとき、ジョブは `cancelled`（注釈は "The job was not acquired by Runner of type hosted even
   after multiple attempts"）で、実行は `failure` になる。コードの失敗と区別して、`gh run rerun <番号> --failed` で流し直す。
+- 秘密が誤りの文・ログに写らないことを確かめる試験では、秘密の代わりの値を `veil-b<票の番号>-marker` の形にする
+  （gitleaks の許可に入っている）。`secret = "…"`・`token: …` の形に、それらしい長い値を書くと、nightly の gitleaks が落ちる。
+- `src/` の下の素の `#[allow(dead_code)]` は、試験の中でも semgrep の独自の規則（`.semgrep/veil-rules.yml`）が断る。
+  `ci.yml` では見えず、nightly の `run.sh` で初めて落ちる。push の前に `grep -rn '^\s*#\[allow(dead_code)\]' src/` で確かめる。
 - `third_party/quiche` を直したら lib の試験を回す（`dev-check.yml` の `command=quiche-lib`。`filter`・`repeat` が効く。中身は
   `tools/release/quiche-lib-test.sh` で、`ci.yml`・nightly の `quiche-lib` と同じ）。ルートの `cargo test` は quiche の試験を
   ビルドしない。落ちる試験を `#[ignore]` で黙らせない（外すなら理由を `#[ignore = "..."]` に書き、チケットを起こす）。

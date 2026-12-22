@@ -332,9 +332,9 @@ mod tests {
     fn b779_config_text_error_has_position_and_no_source_line() {
         #[derive(Debug, serde::Deserialize)]
         struct C {
-            #[allow(dead_code)]
             n: Option<usize>,
         }
+        assert_eq!(toml::from_str::<C>("n = 3").unwrap().n, Some(3));
         for (text, want) in [
             ("# 日本語\r\nn = true # marker\r\n", "2 column 5"),
             ("x = 1\ny = 2\nn = true # marker", "3 column 5"),

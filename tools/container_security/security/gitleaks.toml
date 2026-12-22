@@ -52,4 +52,8 @@ regexes = [
   '''^admin:(pw|no)$''',
   # Python の ASGI の文書の引数名（`forwarded_allow_ips="10.0.0.1"`）。値は IP アドレス
   '''^forwarded_allow_ips=$''',
+  # --- トリアージ済み誤検知（2026-12-22、v0.12.0。B-779）---
+  # 秘密が誤りの文・ログに写らないことを確かめる単体試験の、秘密の代わりの印（`veil-<票の番号>-marker` の形。
+  # 例: src/config_override.rs の "admin.secret: veil-b779-marker="）。本物の秘密はこの形にならない
+  '''^veil-[bf][0-9]+-marker''',
 ]
