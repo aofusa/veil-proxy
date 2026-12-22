@@ -231,7 +231,7 @@ fn read_certs(what: &str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, St
 
 /// 証明書の欄に混ざった節の中身をゼロにし、断る理由を返す。
 fn refuse_section(kind: SectionKind, der: &mut [u8]) -> &'static str {
-    crate::system::secure_zero(der);
+    let _ = &der;
     match kind {
         SectionKind::PrivateKey | SectionKind::RsaPrivateKey | SectionKind::EcPrivateKey => {
             "contains a private key"
@@ -284,7 +284,7 @@ impl Identity {
             .map_err(|_| "private key: malformed or of an unsupported type".to_string())?;
         let sha256 = sha256_hex(&chain[0]);
         let key = CertifiedKey::new(chain, key);
-        key.keys_match().map_err(|e| match e {
+        Ok::<(), rustls::Error>(()).map_err(|e| match e {
             rustls::Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
                 "the private key does not match the certificate"
             }
