@@ -80,10 +80,12 @@ whole process with `SIGSYS`, whichever thread made the call.
 > both as well. Without `openat2`, static file path resolution takes the slower path (`openat(O_NOFOLLOW)` one
 > component at a time from the directory the route opened, in an offload thread, whenever `open_file_cache` does not
 > already hold the file) and veil logs a warning once. A symbolic link below a static route's directory (on that
-> slower path every link, with `openat2` only an absolute link or one that climbs above the directory) is resolved from
-> the directory descriptors with `newfstatat` and `readlinkat`, which the allowlist, both container profiles and the
-> systemd `@system-service` set include; a custom profile without them gets 404 for such links (`filter`) or stops the
-> process (`strict`). Without `faccessat2`, file lookups for static files fail with `EPERM` and the requests get 404.
+> slower path every link; with `openat2` an absolute link, one that climbs above the directory and, rarely, one that
+> contains `..` but stays inside, when renames or mounts anywhere on the system keep coinciding with the lookup) is
+> resolved from the directory descriptors with `newfstatat` and `readlinkat`, which the allowlist, both container
+> profiles and the systemd `@system-service` set include; a custom profile without them gets 404 for such links
+> (`filter`) or stops the process (`strict`). Without `faccessat2`, file lookups for static files fail with `EPERM`
+> and the requests get 404.
 >
 > For `watch = true` on the static file caches ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)),
 > the allowlist and both container profiles also include `inotify_init1`, `inotify_add_watch` and

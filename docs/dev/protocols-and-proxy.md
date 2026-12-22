@@ -105,8 +105,12 @@
   F-172）。ストリームの送る順は quiche の lib の試験（パケットの中の STREAM フレームの順）が確かめる。
   `crate-type` は `["lib"]` だけにする（cdylib を戻すと cargo-zigbuild の macOS クロスビルドがリンクで失敗する。F-184）。
 - 静的配信のパス解決に `canonicalize()` を使わない（dirfd 相対 `openat2`/`O_RESOLVE_BENEATH`。`openat2` は seccomp 許可必須。F-153）。
-  絶対シンボリックリンクは Linux=`EXDEV`・FreeBSD=`ENOTCAPABLE` で拒否されるので、その場合だけ同じディレクトリの fd の下を 1 段ずつ
-  たどって再判定する（B-89・B-621）。
+  同じディレクトリの fd の下を 1 段ずつたどって再判定するのは、カーネルが絶対シンボリックリンクなどを断ったとき（Linux=`EXDEV`・
+  `ELOOP`、FreeBSD=`ENOTCAPABLE`。B-89・B-621）と、Linux の `openat2` の `EAGAIN` がやり直しの後も続いたとき（B-753）だけ。
+- `RESOLVE_CACHED` の無い `openat2(RESOLVE_BENEATH)` の `EAGAIN` は失敗ではない（`..` の確かめが、システムのどこかの rename・mount と
+  重なった。世代はシステムに 1 つなので関係の無いディレクトリでも起きる）。待たずに決まった回数だけやり直し（`retry_races`）、
+  続けば上の再判定へ回す。`RESOLVE_CACHED` 付き（ワーカーの上）の `EAGAIN` は offload へ回し、ワーカーの上ではやり直さない。
+  `openat2` を呼ぶ所を足すときも同じにする（B-753）。
 - 静的配信の要求は、自分のルートが開いたディレクトリのハンドル（`cache::StaticRoot`）の下だけを開く。ルートをパスで選ばない
   （深い順の前方一致・ルートの表の検索をしない）。要求の名前（`rel`）を絶対パスへ組み直して名前で開き直さない（索引・事前圧縮の
   兄弟も同じハンドルの下の `rel`）。開く関数そのものが `..`・`.`・空・絶対の段を断る（`check_rel`。どの OS でも）。開けていない

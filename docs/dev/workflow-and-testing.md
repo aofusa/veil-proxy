@@ -226,6 +226,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - inode の番号の使い回しを再現する試験は、消す前に open_file_cache のエントリを外して fd を閉じる（開いている間は番号が空かない）。
   使い回すかはファイルシステムによる（tmpfs・btrfs は使い回さない）ので、確かめられなかったときは出力に印を出し、緑だけで確かめた
   ことにしない（`B-624: not exercised` が無いことを見る。B-624）。
+- 競合を直した試験は、競合を実際に起こせた回数を数え、0 回なら失敗にする。`openat2` の `..` の競合は、`..` を多く通る長いリンクと、
+  別のディレクトリの rename を往復するスレッドで確実に起こせる（B-753）。
 - E2E は直接 `cargo test` せず `tests/e2e_setup.sh` を使う。残存プロセスは `pkill -x veil` で止める（`-f` は自シェルを巻き込む）。
 - 詳細は [docs/guide/testing.md](../guide/testing.md)・[tests/README.md](../../tests/README.md)。
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・
