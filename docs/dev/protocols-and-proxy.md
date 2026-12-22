@@ -196,7 +196,12 @@
 - UDS バックエンドの接続先表記は `ProxyTarget::conn_addr()` が唯一の入口（TCP では従来の `host:port` と 1 バイトも
   変えない）。同期プローブは `upstream::connect_probe`（F-170）。
 - 上流のプール接続が応答の前に切れていたら、本文受信済みの冪等な要求だけ新しい接続で 1 回再送する（F-177）。
-  POST 等は再送しない。再送用の複製は要求バッファのプールから取る（`clone()` しない）。
+  POST 等は再送しない。再送用の複製は要求バッファのプールから取る（`clone()` しない）。「切れていた」は、要求（見出し・本文）を
+  書けなかった、または応答の最初のバイトの前に EOF・読み取りの誤りになったときだけ（`Relay::Dead`）。見出しの期限切れ・上流が
+  答え始めた後の失敗（1xx の後を含む）・食い違うフレーミング・大きすぎる見出し・veil 自身のディスクの書き込みの失敗は再送しない
+  （遅いだけの上流へ同じ要求を 2 回送る。B-629）。最初のバイトの前かは受け付けた要求に命令を足さずに見る（ユーザー空間の中継は
+  蓄積の `Vec` の容量が 0 のままか、splice の経路は 0 で埋めた見出しのバッファの先頭）。応答の見出しの期限は流す経路も溜める経路も
+  `BACKEND_HEADER_TIMEOUT`（10 秒）で 504。
 - 上流のプール接続はアイドル 1ms 以上のものだけ `MSG_PEEK` で生存確認して取り出す（B-93）。閾値を外して毎回確認すると
   プロキシ要求ごとに syscall が 1 本増える。平文は未読データも破棄する。TLS（ユーザー空間の rustls）は、`MSG_PEEK` が未読の
   データを見つけたときだけ、届いたレコードをブロックせずに読み切って rustls へ渡して調べ（`pool::tls_unread_only_handshake`。
@@ -247,9 +252,53 @@
   （以前のユーザー空間の TLS の `read` は受信の列にデータがある間は待たずに返したので、`runtime::park_round` で park を通ら
   なかった周回だけ期限 0 の `sleep` を足していた。B-601。生のソケットを読むようにして外した）。
 - HTTP/1.1 の中継の関数は、クライアントへ書いたかを `Relay` で返す（`Answered`: 書いた・書き始めた。書き込みの失敗を含み、
-  呼び出し側はもう何も書かない。`Unanswered`: まだ何も書いていない。呼び出し側が 502・504 を返す）。送ったバイト数とステータスから
-  推し量らない。F-177 の再送は `Unanswered(502)` のときだけ（B-602。`Unanswered(502)` には「プールの接続が応答の前に切れていた」
-  以外の失敗も入っている。B-629）。
+  呼び出し側はもう何も書かない。`Unanswered`: まだ何も書いていない。呼び出し側が 502・504 を返す。`Dead`: 上流の接続が応答の前に
+  切れていた。F-177 の再送の唯一の候補で、再送しなければ 502。`Client`: 要求の本文がクライアントの側で終わった）。送ったバイト数と
+  ステータスから推し量らない（B-602・B-629）。
+- 要求の本文の中継は、どちらの側で終わったかを返す（`BodyEnd`・`ChunkedTransferResult::Ended`）。クライアントの側の終わり（チャンクの
+  形の誤り 400・止まった本文 408〈本文の期限 `client_body_timeout_secs`〉・上限を超えた chunked の
+  本文 413・閉じたクライアントには書かない）は上流の失敗でない: `Relay::Client` で返し、`forward::answer_client_body_end` が答えて
+  読み捨ての印を付け（`CloseDrain`）、上流の接続はプールへ戻さず、stale-if-error も返さず、サーキットブレーカー・外れ値の排除に
+  数えない。上流へ書けなかったときだけ 502（B-627）。
+  数えない印はステータスに足す `CLIENT_ENDED`（`handle_proxy` が成功でない枝〈`record_unsuccessful`。`#[cold]`〉でだけ見て外す。
+  受け付けた要求の比較は `status < 500` の 1 つのまま）。h2c の本文の読み取りの失敗・gRPC の大きすぎる本文も同じ。
+- **要求の本文の期限は、中継のクライアントの側の「届かなくなってから」の期限（idle timeout）。上流への書き込みの待ちを決して
+  その期限で包まない。** ルートの `client_body_timeout_secs`（`transfer::body_idle_timeout`。0 はルートの値なしで `READ_TIMEOUT`、
+  大きすぎる値は溢れない上限に抑える）を、クライアントの読み取り・読めるまでの待ちごとに掛ける（届けば次の待ちで数え直す）。
+  HTTP/1.1 の全部の本文の読み手（`transfer_exact_bytes`・`transfer_chunked_body`・splice の `splice_body_transfer`・
+  `read_full_request_body`〈h2c の上流・Proxy-Wasm の要求本文の段・ハンドラ〉・`pump_api_body`・`pump_api_chunked_body`・
+  本文を使わないルート〈Respond・File・Memory・Redirect〉が応える前の `drain_request_body`〈止まれば 408〉）が同じ。応えた後の
+  読み捨て（Proxy-Wasm のローカル応答の後の `drain_request_body`・`CloseDrain`）は応答を済ませているので、固定の期限のまま。
+  中継の全体を本文の期限の `timeout` で包むと、届き続けている長いアップロードを 408 で切り、上流が読まなくなった本文（上流の
+  失敗。`WRITE_TIMEOUT` の後に `BodyEnd::Upstream` → 502・記録）をクライアントの 408 にして記録しない（B-707。v0.11.0 までの
+  ユーザー空間の `Content-Length` の中継がそうだった）。HTTP/2・HTTP/3・利用者の文書（`routing.md`）・nginx の
+  `client_body_timeout` も同じ意味。費用は以前の `timeout(READ_TIMEOUT, read)` と同じ（待ちごとにタイマー 1 つ。見出しと一緒に
+  揃った本文にはタイマーを作らない）。本文の全体の期限・最低の速さ（少しずつ送り続けて接続を持ち続けるクライアントへの備え）は
+  別の機能（F-378）。
+- **要求の本文の大きさの上限はルートの `max_request_body_size`（chunked は `max_chunked_body_size`）で、どのプロトコルでも同じ
+  （10 MiB より上げられる）。** veil 全体の値は経路を見る前の安い断りと、ルートが決まる前に溜める量の上限にだけ使い、その値は
+  全ルートの上限の最大（`l7::max_buffered_request_body`。最低 10 MiB。設定の読み込み・リロードで決め直す）にする。固定の
+  `MAX_BODY_SIZE` を天井にしない（B-709: HTTP/1.1 は経路を見る前に 10 MiB で断り、ルートの上限を上げても受け取れなかった）。
+  経路を見る前の断りは、まず定数と比べ、超えたときだけ共有の値を読む（10 MiB 以下の要求の費用を変えない）。本文を溜めてから
+  送る経路（Proxy-Wasm の要求本文の段・h2c の上流・HTTP/2・HTTP/3 の溜める経路・ハンドラ）は、溜める量に必ず上限（ルートの
+  上限・全ルートの最大・`[api] max_body_size`）を持たせる。
+- 応答を書き始めた後にクライアントへ書けなかった（去った・読まない）要求は、上流のステータスで記録して閉じる（中継の関数は
+  `Relay::Answered(status, .., true)`、HTTP/2 の上流への中継〈`proxy_h2c`・`proxy_h1_via_https_h2`〉は `Some((stream, status, ..,
+  true))`）。`None` を返して上流の失敗に数えない（クライアントが健全な上流のサーキットブレーカーを開かせる。B-699）。中継が返す `None` は
+  502・504 を書けなかったときだけ。
+- サーキットブレーカーの HalfOpen のプローブ（B-651）: サーバを選ぶ前の候補の絞り込み（`UpstreamGroup::candidates`）はプローブを
+  使わずに見る（`CircuitBreaker::would_allow`）。使うのは、選んだサーバへ送ると決めて結果を記録する経路だけ
+  （`UpstreamServer::admit`。HTTP/1.1 の `handle_proxy`、HTTP/2 の溜める経路・流す経路、HTTP/3 の溜める経路・流す経路の
+  `classify`）。結果を記録しない経路（WebSocket・キャッシュの裏の取り直し・Proxy-Wasm の呼び出し・gRPC の実行器）は `admit` を
+  呼ばない。`admit` した要求は、結果を記録する（`record_request`）か、記録しないで終われば `UpstreamGroup::record_unfinished` で
+  プローブを返す（クライアントが去った・要求の本文がクライアントの側で終わった・HTTP/3 の上流へ送る前に断った。新しい「切れた」
+  経路を足したら、ここも呼ぶ）。返せないで終わる要求（フューチャが落とされた）は HalfOpen の時計（使い切ってから
+  `open_duration_secs` の間に結論が出なければ、HalfOpen のまま新しいプローブを配る。成功の数は残す）が拾う。時計で Open へ
+  戻さない: 応答が `open_duration_secs` より長いプローブ（SSE・ロングポーリング・大きなダウンロード）はまだ走っているだけで、
+  Open へ戻すと後から届いた成功が捨てられ、ブレーカーが閉じなくなる（W17a の見直し）。Closed の速い道（`allow_request`・`record_success`・
+  `record_failure` の Closed の枝）には何も足さない: `admit` は状態のコード（遷移のたびに錠の中で書くアトミック）を 1 回読むだけで
+  錠を取らず、HalfOpen の判定・プローブの返しは `#[cold]` の関数に置く。1 回分のプローブで閉じられない値（`half_open_probes = 0`、
+  `success_threshold > half_open_probes`）は設定の検査（`validate_config`。起動・リロード・`veil -t`）で断る。黙って直さない（B-698）。
 - 要求の本文の終わりより後ろまで読めたバイトは次の要求のもの。呼び出し側へ返し（`pipelined`）、捨てない（捨てて接続を続けると、
   次の要求の残りを要求として解析する＝要求の密輸。返せない経路は応答の後に閉じる。B-626）。上流へも送らない（F-236）。h2c の上流も
   返す。ループへ戻すのは `hand_back_pipelined` だけで、CR・LF 以外を戻した接続はパイプラインとして数える（集約〈F-303〉で

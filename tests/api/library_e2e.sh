@@ -329,6 +329,42 @@ except socket.timeout:
     pass
 t = re.sub(r"\r\n[0-9a-f]+\r\n", "", out.decode("latin-1"))  # chunked の区切りを外す
 print("|".join(w for w in ("HELLOWORLD", "Hello, World!") if w in t))' "$P"
+  # B-611: 本文を読まずに先にストリーミングで応えるハンドラ（/early-stream）。本文（8 MiB）を送り続ける `Connection: close` の
+  # クライアントも応答を最後まで受け取り、接続は EOF で終わる（以前は veil が本文を読み捨てずに閉じ、RST で応答が欠け・
+  # ECONNRESET になった。閉じると言っていないクライアントは B-626 の見直し 3 の規則で以前から読み捨てていた）
+  expect "early streaming response while the body is still being sent (HTTP/1.1, Connection: close)" "complete 1000 lines, clean end" "$PY3" -I -c '
+import re, socket, sys, threading
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20)
+size = 8 * 1024 * 1024
+s.sendall(b"POST /early-stream HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % size)
+sent = {"n": 0, "err": None}
+def send():
+    chunk = b"z" * 65536
+    try:
+        while sent["n"] < size:
+            s.sendall(chunk)
+            sent["n"] += len(chunk)
+        s.shutdown(socket.SHUT_WR)
+    except OSError as e:
+        sent["err"] = e
+t = threading.Thread(target=send)
+t.start()
+out, err = b"", None
+try:
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        out += b
+except OSError as e:
+    err = e
+t.join()
+head, _, body = out.partition(b"\r\n\r\n")
+lines = re.findall(rb"early (\d{4}) y{1000}\n", re.sub(rb"\r\n[0-9a-f]+\r\n", b"", b"\r\n" + body))
+if head.startswith(b"HTTP/1.1 200") and body.endswith(b"\r\n0\r\n\r\n") and len(lines) == 1000 and err is None:
+    print("complete %d lines, clean end" % len(lines))
+else:
+    print("got %r, %d lines, ends %r, read error %r, sent %d (%r)" % (head[:40], len(lines), body[-16:], err, sent["n"], sent["err"]))' "$P"
   run_rust_multipart "$B" "$W" "$PID"
   # F-270: [api] compression = true（ルートの compress = false・256 バイト未満・ストリーミング）
   comp_suite "rust" "$B" /dataset/200 /dataset-raw/200 - /stream-big

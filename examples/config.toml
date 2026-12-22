@@ -1872,8 +1872,8 @@ watch = false
 #   failure_threshold = 5       # この失敗回数で Open
 #   failure_window_secs = 60
 #   open_duration_secs = 30     # Open 維持時間（経過後 HalfOpen）
-#   half_open_probes = 3
-#   success_threshold = 2       # HalfOpen でこの成功回数で Closed
+#   half_open_probes = 3        # HalfOpen で通すプローブの数（1 以上）
+#   success_threshold = 2       # HalfOpen でこの成功回数で Closed（half_open_probes 以下。超えると設定の誤り）
 #   trip_on_timeout = true
 #
 #   # 異常検知（パッシブ Outlier Detection）
@@ -2251,6 +2251,9 @@ watch = false
 # url = "http://localhost:8080/app/"
 # [route.security]
 # allowed_methods = ["GET", "POST", "PUT"]
+# # 要求本文の上限（バイト。既定 10_485_760 = 10MB。超えたら 413）。HTTP/1.1・HTTP/2・HTTP/3 で効き、10MB より上げられる
+# # （HTTP/1.1 の `Content-Length` も）。本文を溜めてから送る経路（Proxy-Wasm の要求本文の段・HTTP/1.1 の要求を h2c の
+# # 上流へ送る経路・HTTP/2・HTTP/3 の溜める経路）は、要求ごとにこの大きさまでメモリを使う。ハンドラのルートは `[api] max_body_size` も見る
 # max_request_body_size = 5_242_880
 # backend_connect_timeout_secs = 10
 # # クライアント IP・ルートごと、全ワーカー共通の分間上限（0 = 無制限）
@@ -2258,15 +2261,18 @@ watch = false
 
 # --- [route.security] のその他の設定キー（デフォルト値と説明） ---
 #
-# Chunked 転送時の累積最大ボディサイズ（バイト）
+# Chunked 転送時の累積最大ボディサイズ（バイト）。HTTP/1.1 の `Transfer-Encoding: chunked` の本文（本文を使わないルートが
+# 応える前に読み捨てる本文も）。HTTP/2・HTTP/3 の長さを宣言しない本文は `max_request_body_size` で数える
 # max_chunked_body_size = 10_485_760
 #
 # クライアントヘッダー受信タイムアウト（秒）: 使われない（要求のヘッダが揃うまでルートが決まらない）。
 # 互換のため受け付け、書くと起動時に警告を出す
 # client_header_timeout_secs = 30
 #
-# クライアントボディ受信タイムアウト（秒）: 要求本文が届かなくなってから打ち切るまで（応答を始めるまで）。
-# HTTP/1.1 は 408、HTTP/2 は RST_STREAM(CANCEL)、HTTP/3 は H3_REQUEST_CANCELLED。gRPC のクライアントストリーミングにも効く
+# クライアントボディ受信タイムアウト（秒）: 要求本文が届かなくなってから打ち切るまで（応答を始めるまで）。本文の全体の
+# 時間ではない（届き続けていれば、どれだけ長いアップロードも打ち切らない。HTTP/1.1 で上流が本文を読まなくなったときは上流の失敗で 502）。
+# HTTP/1.1 は 408、HTTP/2 は RST_STREAM(CANCEL)、HTTP/3 は H3_REQUEST_CANCELLED。gRPC のクライアントストリーミングにも効く。
+# 0 はルートの値なし（HTTP/1.1 は 30 秒、HTTP/2 は stream_idle_timeout_secs、HTTP/3 は見張らない）
 # client_body_timeout_secs = 30
 #
 # ルートの要求ヘッダの大きさの上限（バイト）。超えた要求は HTTP/1.1・HTTP/2・HTTP/3 とも 431。

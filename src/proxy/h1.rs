@@ -152,6 +152,29 @@ fn unread_body_may_follow(headers: &[(Bytes, Bytes)], buffered: usize) -> bool {
     declared.unwrap_or(0) != buffered
 }
 
+/// 断って閉じる（veil から閉じる）接続の閉じ方（B-686）。クライアントが閉じると言っていない（`Connection: close` でも
+/// keep-alive の無い HTTP/1.0 でもない）なら、後ろに何も届いていなくても、送信側を閉じてから読み捨てて閉じる
+/// （[`CloseDrain`]）: 応答を待たずに書かれた次の要求（パイプライン）が、読んだ後・閉じる前に届くと、閉じたときに RST になり、
+/// 断りの応答が相手に届かない（B-102 と同じ形。要求の後の閉じの B-626 の見直し 3 と同じ規則）。閉じると言ったクライアントは、
+/// 本文・次の要求が続き得るとき（[`unread_body_may_follow`]）だけ。費用は断って閉じる接続だけ（`shutdown(2)` 1 回と、
+/// クライアントの EOF までの読み取り。無通信 200ms・全体 2 秒が上限）。断る枝だけから呼ぶ
+#[cold]
+#[inline(never)]
+fn refusal_close(
+    stream: ServerTls,
+    metric: ActiveConnectionMetric,
+    headers: &[(Bytes, Bytes)],
+    buffered: usize,
+    http10: bool,
+) -> Option<CloseDrain> {
+    let client_closes = crate::http_utils::header_has_token(headers, b"connection", b"close")
+        || (http10 && !crate::http_utils::header_has_token(headers, b"connection", b"keep-alive"));
+    if !client_closes || unread_body_may_follow(headers, buffered) {
+        return CloseDrain::later(stream, metric);
+    }
+    None
+}
+
 /// 要求の本文の残りがまだ届いていない（読んでいない）か（B-600）。`initial_body` は見出しと一緒に読めた本文（chunked は
 /// 要求の処理のループが終端の直後で切った分）。`Content-Length` は読めた分より大きいとき、chunked は終端まで読めていない
 /// とき `true`。キャッシュの当たりは、本文の無い要求を呼ぶ前の比較（`is_chunked | (content_length > initial_body.len())`）で
@@ -540,12 +563,14 @@ pub(super) async fn handle_requests(
                                         400,
                                         client_ip,
                                     );
-                                    // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 400 が消えない）
-                                    if unread_body_may_follow(&headers_for_proxy, accumulated.len())
-                                    {
-                                        return CloseDrain::later(tls_stream, connection_metric);
-                                    }
-                                    return None;
+                                    // B-592・B-686: 読み捨ててから閉じる（RST で 400 が消えない。[`refusal_close`]）
+                                    return refusal_close(
+                                        tls_stream,
+                                        connection_metric,
+                                        &headers_for_proxy,
+                                        accumulated.len(),
+                                        http10,
+                                    );
                                 }
                             }
                         }
@@ -562,11 +587,14 @@ pub(super) async fn handle_requests(
                                 400,
                                 client_ip,
                             );
-                            // B-592: 本文が続いているなら読み捨ててから閉じる
-                            if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                                return CloseDrain::later(tls_stream, connection_metric);
-                            }
-                            return None;
+                            // B-592・B-686: 読み捨ててから閉じる（[`refusal_close`]）
+                            return refusal_close(
+                                tls_stream,
+                                connection_metric,
+                                &headers_for_proxy,
+                                accumulated.len(),
+                                http10,
+                            );
                         }
                     };
 
@@ -594,11 +622,14 @@ pub(super) async fn handle_requests(
                         400,
                         client_ip,
                     );
-                    // B-592: 本文が続いているなら読み捨ててから閉じる
-                    if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        return CloseDrain::later(tls_stream, connection_metric);
-                    }
-                    return None;
+                    // B-592・B-686: 読み捨ててから閉じる（[`refusal_close`]）
+                    return refusal_close(
+                        tls_stream,
+                        connection_metric,
+                        &headers_for_proxy,
+                        accumulated.len(),
+                        http10,
+                    );
                 }
 
                 // B-317: 値は数字だけを受ける（`+5`・Unicode の空白を受け付けると、生の値を受け取る上流と本文の
@@ -622,11 +653,14 @@ pub(super) async fn handle_requests(
                                 400,
                                 client_ip,
                             );
-                            // B-592: 本文が続いているなら読み捨ててから閉じる
-                            if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                                return CloseDrain::later(tls_stream, connection_metric);
-                            }
-                            return None;
+                            // B-592・B-686: 読み捨ててから閉じる（[`refusal_close`]）
+                            return refusal_close(
+                                tls_stream,
+                                connection_metric,
+                                &headers_for_proxy,
+                                accumulated.len(),
+                                http10,
+                            );
                         }
                     }
                 } else {
@@ -658,11 +692,14 @@ pub(super) async fn handle_requests(
                             400,
                             client_ip,
                         );
-                        // B-592: 本文が続いているなら読み捨ててから閉じる
-                        if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                            return CloseDrain::later(tls_stream, connection_metric);
-                        }
-                        return None;
+                        // B-592・B-686: 読み捨ててから閉じる（[`refusal_close`]）
+                        return refusal_close(
+                            tls_stream,
+                            connection_metric,
+                            &headers_for_proxy,
+                            accumulated.len(),
+                            http10,
+                        );
                     }
                 };
 
@@ -715,17 +752,19 @@ pub(super) async fn handle_requests(
                         b"websocket",
                     );
 
-                // F-266: ライブラリのビルドでは、上限を超える本文は経路を見てから判断する（ストリーミング受信の
-                // ハンドラは本文を溜めないので通す）。本体のビルドは今までどおりここで 413
-                #[cfg(feature = "handler")]
-                let defer_size = !is_chunked && content_length > MAX_BODY_SIZE;
+                // ボディサイズ制限（経路を見る前の安い断り）。B-709: どのルートの上限（`[route.security]
+                // max_request_body_size`）も超える Content-Length だけを断る（以前は 10 MiB〈`MAX_BODY_SIZE`〉で断り、
+                // ルートの上限を上げても HTTP/1.1 は 10 MiB を超える本文を受け取れなかった）。10 MiB 以下の要求は今までどおり
+                // 定数と比べるだけで、超えるときだけ全ルートの上限の最大（設定の読み込み・リロードで決め直す
+                // `l7::max_buffered_request_body`。最低でも 10 MiB）を読む。ルートの上限は経路を見た後の `check_security`
+                // が決める。
+                // F-266: ライブラリのビルドでは経路を見るまで断らない（ストリーミング受信のハンドラは本文を溜めないので
+                // 大きさを見ない。ほかのルートは `check_security` がルートの上限で断る）
                 #[cfg(not(feature = "handler"))]
-                let defer_size = false;
-                #[cfg(feature = "handler")]
-                let expect_continue = check_expect_continue(&headers_for_proxy);
-
-                // ボディサイズ制限
-                if !is_chunked && content_length > MAX_BODY_SIZE && !defer_size {
+                if !is_chunked
+                    && content_length > MAX_BODY_SIZE
+                    && content_length > crate::l7::max_buffered_request_body()
+                {
                     let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
                     // B-557: アクセスログ・メトリクスに記録する
@@ -758,19 +797,24 @@ pub(super) async fn handle_requests(
                         400,
                         client_ip,
                     );
-                    // B-592: 本文が続いているなら読み捨ててから閉じる
-                    if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        return CloseDrain::later(tls_stream, connection_metric);
-                    }
-                    return None;
+                    // B-592・B-686: 読み捨ててから閉じる（[`refusal_close`]）
+                    return refusal_close(
+                        tls_stream,
+                        connection_metric,
+                        &headers_for_proxy,
+                        accumulated.len(),
+                        http10,
+                    );
                 }
 
                 // Expect: 100-continue ヘッダーがある場合、ボディ送信前に 100 Continue を返す。
                 // B-210: 返すのはルートの検査（`[route.security]` の本文の上限・IP・メソッド・レート制限）を通った後
                 // （以前はここで返していたため、ルートの上限で 413 にする要求もクライアントが本文を送り始め、
                 // Windows では未読の本文を残して閉じた RST で 413 が届かなかった）
+                // B-709: 10 MiB を超える本文の要求（ライブラリのビルドでは経路を見るまで断らない）も、ルートの検査を
+                // 通った後に返す（以前はストリーミング受信のハンドラへの要求だけ、ルートの検査の前に返していた）
                 let early_continue =
-                    content_length > 0 && !defer_size && check_expect_continue(&headers_for_proxy);
+                    content_length > 0 && check_expect_continue(&headers_for_proxy);
 
                 // 設定はここから経路の解決まで 1 回読んだものを使う（読み取りは 1 回 100 命令ほどかかる）。Guard は
                 // この区画の中だけで使い、`.await` へ持ち越さない（arc_swap のスレッドの速いスロットは 8 個で、埋まると
@@ -873,12 +917,14 @@ pub(super) async fn handle_requests(
                         );
                     }
                     // メトリクス・管理 API の応答は常に接続を閉じる（応答は `Connection: close`。本文を読まずに続けることはない）。
-                    // B-599: 本文・次の要求が続いているなら読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102）
-                    if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                        return CloseDrain::later(tls_stream, connection_metric);
-                    }
-                    accumulated.clear();
-                    return None;
+                    // B-599・B-686: 読み捨ててから閉じる（未読のまま閉じると RST で応答が消える。B-102。[`refusal_close`]）
+                    return refusal_close(
+                        tls_stream,
+                        connection_metric,
+                        &headers_for_proxy,
+                        accumulated.len(),
+                        http10,
+                    );
                 }
 
                 // F-321: ルートの値はワーカーの表から借りる（要求ごとに共有の `Arc` を複製しない）
@@ -897,11 +943,14 @@ pub(super) async fn handle_requests(
                             404,
                             client_ip,
                         );
-                        // B-592: 本文が続いているなら読み捨ててから閉じる（RST で 404 が消えない）
-                        if unread_body_may_follow(&headers_for_proxy, accumulated.len()) {
-                            return CloseDrain::later(tls_stream, connection_metric);
-                        }
-                        return None;
+                        // B-592・B-686: 読み捨ててから閉じる（RST で 404 が消えない。[`refusal_close`]）
+                        return refusal_close(
+                            tls_stream,
+                            connection_metric,
+                            &headers_for_proxy,
+                            accumulated.len(),
+                            http10,
+                        );
                     }
                 };
 
@@ -924,35 +973,8 @@ pub(super) async fn handle_requests(
                 };
                 #[cfg(not(feature = "handler"))]
                 let checked_length = content_length;
-                #[cfg(feature = "handler")]
-                if defer_size {
-                    if checked_length != 0 {
-                        let err_buf = ERR_MSG_REQUEST_TOO_LARGE.to_vec();
-                        let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
-                        // B-557: アクセスログ・メトリクスに記録する
-                        log_h1_refusal(
-                            &method_bytes,
-                            &host_bytes,
-                            &path_bytes,
-                            &user_agent,
-                            content_length as u64,
-                            413,
-                            client_ip,
-                        );
-                        // 未読の本文を残して閉じると RST で 413 が届かない（B-102・B-211）
-                        return CloseDrain::later(tls_stream, connection_metric);
-                    }
-                    if expect_continue {
-                        let write_result = timeout(
-                            WRITE_TIMEOUT,
-                            tls_stream.write_all(HTTP_100_CONTINUE.to_vec()),
-                        )
-                        .await;
-                        if let Err(_) | Ok((Err(_), _)) = write_result {
-                            return None;
-                        }
-                    }
-                }
+                // B-709: 10 MiB を超える本文も、ルートの上限（`check_security`）が決める（以前のライブラリのビルドは、
+                // ストリーミング受信のハンドラ以外のルートをここで上限を見ずに 413 にしていた）
                 // IP 制限・許可メソッド・本文の大きさ（chunked 以外）・レート制限（F-234: 3 経路で共通の検査と順）
                 let check = check_security(
                     security,
@@ -976,11 +998,15 @@ pub(super) async fn handle_requests(
                     );
                     // 本文をまだ受け取り切っていない要求（413 等）は、未読のまま閉じると RST になり、
                     // 書いた応答がクライアントに届かないことがある（macOS で再現）。読み捨ててから閉じる（B-102）。
-                    // B-599: 本文より多く読んでいる（パイプラインの次の要求が届いている）ときも
-                    if is_chunked || content_length != accumulated.len() {
-                        return CloseDrain::later(tls_stream, connection_metric);
-                    }
-                    return None;
+                    // B-599: 本文より多く読んでいる（パイプラインの次の要求が届いている）ときも。B-686: veil から閉じる
+                    // ときはいつも（[`refusal_close`]）
+                    return refusal_close(
+                        tls_stream,
+                        connection_metric,
+                        &headers_for_proxy,
+                        accumulated.len(),
+                        http10,
+                    );
                 }
                 // B-211: 本文を溜めるハンドラのルートは `[api] max_body_size` も 100 Continue の前に見る
                 // （B-210 はルートの上限だけで、こちらは 100 を返してから本文の途中で 413 にして閉じていた）
@@ -1007,11 +1033,15 @@ pub(super) async fn handle_requests(
                             client_ip,
                             "",
                         );
-                        // B-599: 本文より多く読んでいる（パイプライン）ときも読み捨てる
-                        if content_length != accumulated.len() {
-                            return CloseDrain::later(tls_stream, connection_metric);
-                        }
-                        return None;
+                        // B-599: 本文より多く読んでいる（パイプライン）ときも読み捨てる。B-686: veil から閉じるときは
+                        // いつも（[`refusal_close`]）
+                        return refusal_close(
+                            tls_stream,
+                            connection_metric,
+                            &headers_for_proxy,
+                            accumulated.len(),
+                            http10,
+                        );
                     }
                 }
                 if early_continue {
@@ -1262,6 +1292,9 @@ pub(super) async fn handle_requests(
                                                 is_chunked && chunked_end.is_none(),
                                                 &initial_body,
                                                 &mut pipelined,
+                                                // 応えた後の読み捨て（期限はルートの値でなく固定）
+                                                READ_TIMEOUT,
+                                                security.max_chunked_body_size,
                                             )
                                             .await,
                                             BodyDrain::Done
@@ -1274,13 +1307,16 @@ pub(super) async fn handle_requests(
                                         // 超えた・チャンクの形の誤り）とき、本文を読まずに閉じるとき、後ろに次の要求が
                                         // 届いているとき。以前はどれも読み捨てずに閉じた（`Connection: close` の要求・
                                         // B-590 からは `keep-alive` の無い HTTP/1.0 の要求も）
-                                        // 集約（F-303）で閉じる接続（印。B-626 の見直し 4）も
+                                        // 集約（F-303）で閉じる接続（印。B-626 の見直し 4）も。B-686: veil から閉じるとき
+                                        // （クライアントは閉じると言っていない: WebSocket のアップグレードの要求・
+                                        // 100 Continue を待つ要求へのローカル応答）はいつも（[`refusal_close`] と同じ規則）
                                         if tls_stream.take_body_drain()
                                             || drain_failed
                                             || !pipelined.is_empty()
                                             || (!body_read
                                                 && ((is_chunked && chunked_end.is_none())
                                                     || content_length > initial_body.len()))
+                                            || !client_wants_close
                                         {
                                             return CloseDrain::later(
                                                 tls_stream,
@@ -1356,15 +1392,17 @@ pub(super) async fn handle_requests(
                                 &initial_body,
                                 limit,
                                 &mut pipelined,
+                                body_idle_timeout(security.client_body_timeout_secs),
                             )
                             .await
                             {
                                 Ok(b) => b,
                                 Err(status) => {
-                                    let err: &[u8] = if status == 413 {
-                                        ERR_MSG_REQUEST_TOO_LARGE
-                                    } else {
-                                        ERR_MSG_BAD_REQUEST
+                                    let err: &[u8] = match status {
+                                        413 => ERR_MSG_REQUEST_TOO_LARGE,
+                                        // B-707: 本文が止まった（ルートの本文の期限）
+                                        408 => ERR_MSG_REQUEST_TIMEOUT,
+                                        _ => ERR_MSG_BAD_REQUEST,
                                     };
                                     let _ =
                                         timeout(WRITE_TIMEOUT, tls_stream.write_all(err.to_vec()))
@@ -1381,7 +1419,7 @@ pub(super) async fn handle_requests(
                                         client_ip,
                                     );
                                     // B-504: 本文のエラー（上限の 413・壊れた chunked・本文の読み取りの
-                                    // タイムアウトの 400）で終える要求もログの段を呼ぶ（以前は呼ばず、context は
+                                    // タイムアウトの 408）で終える要求もログの段を呼ぶ（以前は呼ばず、context は
                                     // 次の利用で消すだけだった）。読み捨ての前に呼ぶ（読み捨ては相手が送り終えるまで待つ）
                                     crate::wasm::on_request_complete_async(
                                         &modules_to_apply,
@@ -1552,7 +1590,14 @@ pub(super) async fn handle_requests(
                                 #[cfg(feature = "wasm")]
                                 crate::wasm::on_request_complete_async(&modules_to_apply, 502)
                                     .await;
-                                return None;
+                                // B-686: veil から閉じる（[`refusal_close`]。蓄積はもう空にした）
+                                return refusal_close(
+                                    tls_stream,
+                                    connection_metric,
+                                    &headers_for_proxy,
+                                    0,
+                                    http10,
+                                );
                             }
                         };
 
@@ -2161,16 +2206,26 @@ pub(super) use drain_loop;
 ///
 /// 本文の終わりより後ろまで読んだ分（同じセグメントで届いた次の要求＝パイプライン）は `overflow` の後ろに
 /// 足す（B-186。以前は捨てていたので、接続を続けると次の要求が消えた）。
+///
+/// `idle` は読み取りの待ちごとの期限（届けば数え直す）。応える前の読み捨て（[`handle_backend`]）はルートの
+/// `client_body_timeout_secs`（`transfer::body_idle_timeout`）で、止まった本文は [`BodyDrain::Stalled`]（408）。
+/// 応えた後の読み捨て（Proxy-Wasm のローカル応答の後）は `READ_TIMEOUT`（B-707 の見直し）。
+///
+/// `chunked_limit` は chunked の本文の累積の上限（ルートの `max_chunked_body_size`。超えたら [`BodyDrain::TooLarge`]。
+/// B-709: 以前は `MAX_BODY_SIZE` の固定で、ルートの上限を上げてもローカル応答のルートは 10 MiB で 413 にした）。
+/// Content-Length の本文は長さの分だけ読む（長さはルートの `max_request_body_size` の検査を通っている）
 pub(super) async fn drain_request_body(
     stream: &mut ServerTls,
     content_length: usize,
     is_chunked: bool,
     initial_body: &[u8],
     overflow: &mut BytesMut,
+    idle: Duration,
+    chunked_limit: usize,
 ) -> BodyDrain {
     if is_chunked {
-        // DoS 対策の上限は MAX_BODY_SIZE を流用（リクエスト本文の上限）。
-        let mut decoder = ChunkedDecoder::new_request(MAX_BODY_SIZE as u64);
+        // DoS 対策の上限（溜めずに読み捨てるが、終わらない本文を読み続けない）
+        let mut decoder = ChunkedDecoder::new_request(chunked_limit as u64);
         match decoder.feed(initial_body) {
             ChunkedFeedResult::Complete => return BodyDrain::Done,
             ChunkedFeedResult::SizeLimitExceeded => return BodyDrain::TooLarge,
@@ -2179,7 +2234,7 @@ pub(super) async fn drain_request_body(
         }
         drain_loop!(stream, true, {
             let buf = buf_get();
-            match timeout(READ_TIMEOUT, stream.read(buf)).await {
+            match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
                     buf_put(b);
                     return BodyDrain::Failed;
@@ -2199,14 +2254,15 @@ pub(super) async fn drain_request_body(
                         ChunkedFeedResult::Continue => {}
                     }
                 }
-                _ => return BodyDrain::Failed, // 読み取りエラー or タイムアウト
+                Ok((Err(_), _)) => return BodyDrain::Failed, // 読み取りエラー
+                Err(_) => return BodyDrain::Stalled,         // 本文が止まった（期限切れ）
             }
         })
     } else {
         let mut remaining = content_length.saturating_sub(initial_body.len());
         drain_loop!(stream, remaining > 0, {
             let buf = buf_get();
-            match timeout(READ_TIMEOUT, stream.read(buf)).await {
+            match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
                     buf_put(b);
                     return BodyDrain::Failed;
@@ -2219,7 +2275,8 @@ pub(super) async fn drain_request_body(
                     buf_put(b);
                     remaining = remaining.saturating_sub(n);
                 }
-                _ => return BodyDrain::Failed, // 読み取りエラー or タイムアウト
+                Ok((Err(_), _)) => return BodyDrain::Failed, // 読み取りエラー
+                Err(_) => return BodyDrain::Stalled,         // 本文が止まった（期限切れ）
             }
         });
         BodyDrain::Done
@@ -2227,12 +2284,15 @@ pub(super) async fn drain_request_body(
 }
 
 /// 本文を読み捨てた結果（[`drain_request_body`]）を、断りの既製の応答とステータスへ写す（`Done` は断らない）。上限を超えた
-/// chunked の本文は 413（中継のルートと同じ。B-555・B-599）、途中で止まった・閉じた・形の壊れた本文は 400
+/// chunked の本文は 413（中継のルートと同じ。B-555・B-599）、ルートの期限（`client_body_timeout_secs`）を過ぎて止まった
+/// 本文は 408（中継のルートと同じ。B-707 の見直し。以前は固定の `READ_TIMEOUT` を待って 400）、途中で閉じた・形の壊れた
+/// 本文は 400
 #[inline]
 fn body_drain_refusal(drain: BodyDrain) -> Option<(&'static [u8], u16)> {
     match drain {
         BodyDrain::Done => None,
         BodyDrain::TooLarge => Some((ERR_MSG_REQUEST_TOO_LARGE, 413)),
+        BodyDrain::Stalled => Some((ERR_MSG_REQUEST_TIMEOUT, 408)),
         BodyDrain::Failed => Some((ERR_MSG_BAD_REQUEST, 400)),
     }
 }
@@ -2242,9 +2302,11 @@ fn body_drain_refusal(drain: BodyDrain) -> Option<(&'static [u8], u16)> {
 pub(super) enum BodyDrain {
     /// 本文を終わりまで読んだ（接続を続けてよい）
     Done,
-    /// chunked の本文が上限（`MAX_BODY_SIZE`）を超えた
+    /// chunked の本文が上限（ルートの `max_chunked_body_size`）を超えた
     TooLarge,
-    /// 本文の途中で閉じた・止まった（期限切れ）・チャンクの形が壊れていた
+    /// 本文が読み取りの期限（`idle`）を過ぎても届かなかった
+    Stalled,
+    /// 本文の途中で閉じた・読み取りに失敗した・チャンクの形が壊れていた
     Failed,
 }
 
@@ -2278,6 +2340,7 @@ pub(super) async fn handle_backend(
         // 呼び出し側は戻り値のステータスを記録するので、記録と送った応答が合うよう、ここで書く
         // （以前は何も書かずに閉じ、クライアントは受け取っていない 400 が記録された。B-593）。
         // B-599: chunked の本文が上限を超えたら 413（中継のルートと同じ。B-555。以前は 400）
+        // B-707 の見直し: 待ちごとの期限はルートの `client_body_timeout_secs`（中継のルートと同じ。止まれば 408）
         let refusal = body_drain_refusal(
             drain_request_body(
                 &mut tls_stream,
@@ -2285,6 +2348,8 @@ pub(super) async fn handle_backend(
                 is_chunked,
                 initial_body,
                 pipelined,
+                body_idle_timeout(backend.security().client_body_timeout_secs),
+                backend.security().max_chunked_body_size,
             )
             .await,
         );
@@ -2663,6 +2728,7 @@ pub(super) async fn handle_api_handler(
             initial_body,
             limit,
             overflow,
+            body_idle_timeout(security.client_body_timeout_secs),
         ))
         .await
         {
@@ -2670,10 +2736,11 @@ pub(super) async fn handle_api_handler(
             Err(status) => {
                 let resp = crate::api::response::Response::error(
                     status,
-                    if status == 413 {
-                        "Payload Too Large"
-                    } else {
-                        "Bad Request"
+                    match status {
+                        413 => "Payload Too Large",
+                        // B-707: 本文が止まった（ルートの本文の期限）
+                        408 => "Request Timeout",
+                        _ => "Bad Request",
                     },
                 );
                 let mut out = crate::api::dispatch::http1_head(&resp, false);
@@ -2796,6 +2863,8 @@ async fn handle_api_streaming(
         Pumped(bool),
         Held,
     }
+    // B-707: 本文の読み取りの待ちごとの期限（ルートの `client_body_timeout_secs`）
+    let idle = body_idle_timeout(security.client_body_timeout_secs);
     let (tx, slot) = crate::api::stream::request_body_channel(8);
     let mut req = crate::api::dispatch::build_request_from(
         method.clone(),
@@ -2827,11 +2896,13 @@ async fn handle_api_streaming(
         ));
         if is_chunked {
             set.push(Box::pin(
-                pump_api_chunked_body(&mut tls_stream, initial_body, tx, overflow).map(Ev::Pumped),
+                pump_api_chunked_body(&mut tls_stream, initial_body, tx, overflow, idle)
+                    .map(Ev::Pumped),
             ));
         } else {
             set.push(Box::pin(
-                pump_api_body(&mut tls_stream, content_length, first, tx, overflow).map(Ev::Pumped),
+                pump_api_body(&mut tls_stream, content_length, first, tx, overflow, idle)
+                    .map(Ev::Pumped),
             ));
         }
         let mut early: Option<crate::api::response::Response> = None;
@@ -2877,18 +2948,29 @@ async fn handle_api_streaming(
         let before: Vec<BodyChunk> = std::mem::take(&mut *held.borrow_mut());
         resp.stream = Some(Box::pin(futures::stream::iter(before).chain(rest)));
     }
-    write_api_response(
+    let mut written = write_api_response(
         tls_stream,
         resp,
         security,
         client_wants_close || !body_done,
         api_cache,
     )
-    .await
+    .await;
+    // B-611: 本文を読み終える前に応えた（ハンドラが本文を読まずに応答を返した・本文を受け取るのをやめた）。応答を書き
+    // 終えたら読み捨ての印を付ける: 要求の処理のループが閉じる箇所で（記録の後に）送信側を閉じてから、送られてくる本文を
+    // 読み捨てて閉じる（`CloseDrain`。以前は印が無く、クライアントが閉じると言った扱いの閉じで読み捨てずに閉じたので、
+    // 送信中の本文が受信の列に残って RST になり、応答の末尾が消え・`ECONNRESET` になった。B-102・B-599・B-600 と同じ形）
+    if !body_done {
+        if let Some((stream, ..)) = written.as_mut() {
+            stream.defer_body_drain();
+        }
+    }
+    written
 }
 
 /// 要求本文（Content-Length）を読みながらハンドラの本文のチャネルへ送る（F-266）。全部読めたら `true`。
-/// 本文の終わりより後ろまで読んだ分（次の要求）は `overflow` の後ろに足す（B-186）。
+/// 本文の終わりより後ろまで読んだ分（次の要求）は `overflow` の後ろに足す（B-186）。`idle` は読み取りの待ちごとの期限
+/// （ルートの `client_body_timeout_secs`。届けば数え直す。B-707: 以前は固定の `READ_TIMEOUT`）。切れたら中断（`abort`）
 #[cfg(feature = "handler")]
 async fn pump_api_body(
     stream: &mut ServerTls,
@@ -2896,6 +2978,7 @@ async fn pump_api_body(
     first: Option<Bytes>,
     mut tx: crate::api::stream::RequestBodySender,
     overflow: &mut BytesMut,
+    idle: Duration,
 ) -> bool {
     let mut got = 0usize;
     if let Some(b) = first {
@@ -2906,7 +2989,7 @@ async fn pump_api_body(
     }
     while got < content_length {
         let buf = buf_get();
-        match timeout(READ_TIMEOUT, stream.read(buf)).await {
+        match timeout(idle, stream.read(buf)).await {
             Ok((Ok(n), mut b)) if n > 0 => {
                 b.set_valid_len(n);
                 let s = b.as_valid_slice();
@@ -2941,13 +3024,15 @@ async fn pump_api_body(
 /// 1 つの断片にまとめる（`Content-Length` の [`pump_api_body`] と同じ単位）。終端のチャンクとトレーラまで読めたら `true`。
 /// 枠が壊れた・途中で切れた・読み取りが止まったら中断（`abort`）して `false`。枠の検査は本文を溜める経路と同じ厳格な
 /// デコーダ（サイズの行・拡張・トレーラの上限。B-372）。本文の大きさは見ない（ストリーミング受信の `Content-Length`・
-/// HTTP/2 と同じ）。終端より後ろまで読んだ分（次の要求）は `overflow` の後ろに足す（B-186）。
+/// HTTP/2 と同じ）。終端より後ろまで読んだ分（次の要求）は `overflow` の後ろに足す（B-186）。`idle` は読み取りの待ちごとの
+/// 期限（ルートの `client_body_timeout_secs`。届けば数え直す。B-697・B-707: 以前は固定の `READ_TIMEOUT`）。
 #[cfg(feature = "handler")]
 async fn pump_api_chunked_body(
     stream: &mut ServerTls,
     initial: &[u8],
     mut tx: crate::api::stream::RequestBodySender,
     overflow: &mut BytesMut,
+    idle: Duration,
 ) -> bool {
     let mut decoder = ChunkedDecoder::new_request(0);
     let mut piece = Vec::with_capacity(initial.len());
@@ -2965,7 +3050,7 @@ async fn pump_api_chunked_body(
             }
         }
         let buf = buf_get();
-        match timeout(READ_TIMEOUT, stream.read(buf)).await {
+        match timeout(idle, stream.read(buf)).await {
             Ok((Ok(n), mut b)) if n > 0 => {
                 b.set_valid_len(n);
                 piece = Vec::with_capacity(n);
@@ -3280,8 +3365,11 @@ fn decode_chunked_into(
 }
 
 /// ハンドラ用に HTTP/1.1 のリクエスト本文を全部読む（Content-Length / chunked、上限 `limit`）。
-/// 失敗はステータス（上限超過 413、それ以外 400）。Wasm の要求本文のフェーズ（F-271）も使う。
+/// 失敗はステータス（上限超過 413、本文が止まった 408、それ以外 400）。Wasm の要求本文のフェーズ（F-271）も使う。
 /// 本文の終わりより後ろまで読んだ分（次の要求）は `overflow` の後ろに足す（B-186）。上流の h2c へ送る要求（B-420）も使う。
+///
+/// `idle` は読み取りの待ちごとの期限（ルートの `client_body_timeout_secs`。`transfer::body_idle_timeout`。届けば数え直す）。
+/// 切れたら 408（B-697・B-707。以前は固定の `READ_TIMEOUT` で、切れたら 400 だった）
 #[cfg(any(feature = "handler", feature = "wasm", feature = "http2"))]
 pub(super) async fn read_full_request_body(
     stream: &mut ServerTls,
@@ -3290,6 +3378,7 @@ pub(super) async fn read_full_request_body(
     initial_body: &[u8],
     limit: usize,
     overflow: &mut BytesMut,
+    idle: Duration,
 ) -> Result<Bytes, u16> {
     if is_chunked {
         // B-372: 本文のデータだけを溜める（以前はフレーミングごと溜めてから復号していて、本文の上限が数えない
@@ -3299,7 +3388,7 @@ pub(super) async fn read_full_request_body(
         let mut state = decode_chunked_into(&mut decoder, initial_body, &mut body, overflow);
         while matches!(state, ChunkedFeedResult::Continue) {
             let buf = buf_get();
-            match timeout(READ_TIMEOUT, stream.read(buf)).await {
+            match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(n), mut b)) if n > 0 => {
                     b.set_valid_len(n);
                     state =
@@ -3310,7 +3399,8 @@ pub(super) async fn read_full_request_body(
                     buf_put(b);
                     return Err(400);
                 }
-                Err(_) => return Err(400),
+                // 本文が止まった（B-627 の 408）
+                Err(_) => return Err(408),
             }
         }
         match state {
@@ -3326,7 +3416,7 @@ pub(super) async fn read_full_request_body(
         body.extend_from_slice(&initial_body[..initial_body.len().min(content_length)]);
         while body.len() < content_length {
             let buf = buf_get();
-            match timeout(READ_TIMEOUT, stream.read(buf)).await {
+            match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(n), mut b)) if n > 0 => {
                     b.set_valid_len(n);
                     let want = content_length - body.len();
@@ -3341,7 +3431,8 @@ pub(super) async fn read_full_request_body(
                     buf_put(b);
                     return Err(400);
                 }
-                Err(_) => return Err(400),
+                // 本文が止まった（B-627 の 408）
+                Err(_) => return Err(408),
             }
         }
         Ok(Bytes::from(body))
@@ -3485,12 +3576,17 @@ mod body_predicate_tests {
         ));
     }
 
-    /// B-599: 本文の読み捨ての結果の写し方（読み切った: 断らない、上限超過: 413、途中で止まった・形の誤り: 400。
+    /// B-599: 本文の読み捨ての結果の写し方（読み切った: 断らない、上限超過: 413、期限を過ぎて止まった: 408〈B-707 の
+    /// 見直し〉、途中で閉じた・形の誤り: 400。
     /// どちらも `Connection: close` の既製の応答）
     #[test]
     fn body_drain_refusal_maps_each_outcome() {
         assert!(body_drain_refusal(BodyDrain::Done).is_none());
-        for (drain, status) in [(BodyDrain::TooLarge, 413u16), (BodyDrain::Failed, 400)] {
+        for (drain, status) in [
+            (BodyDrain::TooLarge, 413u16),
+            (BodyDrain::Stalled, 408),
+            (BodyDrain::Failed, 400),
+        ] {
             let (resp, got) = body_drain_refusal(drain).unwrap();
             assert_eq!(got, status);
             let head = std::str::from_utf8(resp).unwrap();
@@ -3859,8 +3955,8 @@ mod b186_overflow_tests {
             send_rest(&c, b"hello");
             let mut excess = BytesMut::new();
             assert_eq!(
-                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess).await,
-                5
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess, READ_TIMEOUT).await,
+                BodyEnd::Done
             );
             assert_eq!(&excess[..], NEXT);
             assert_eq!(forwarded(up, peer), b"hello");
@@ -3871,8 +3967,8 @@ mod b186_overflow_tests {
             c.write_all(b"hello").unwrap();
             let mut excess = BytesMut::new();
             assert_eq!(
-                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess).await,
-                5
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess, READ_TIMEOUT).await,
+                BodyEnd::Done
             );
             assert!(excess.is_empty());
             assert_eq!(forwarded(up, peer), b"hello");
@@ -3883,7 +3979,15 @@ mod b186_overflow_tests {
             send_rest(&c, b"5\r\nhello\r\n0\r\n\r\n");
             let mut excess = BytesMut::new();
             assert_eq!(
-                transfer_chunked_body(&mut client, &mut up, b"", 0, &mut excess).await,
+                transfer_chunked_body(
+                    &mut client,
+                    &mut up,
+                    b"",
+                    0,
+                    &mut excess,
+                    Duration::from_secs(30)
+                )
+                .await,
                 ChunkedTransferResult::Complete
             );
             assert_eq!(&excess[..], NEXT);
@@ -3894,11 +3998,126 @@ mod b186_overflow_tests {
             let (mut up, peer) = pair();
             let mut excess = BytesMut::new();
             assert_eq!(
-                transfer_chunked_body(&mut client, &mut up, b"0\r\n\r\n", 0, &mut excess).await,
+                transfer_chunked_body(
+                    &mut client,
+                    &mut up,
+                    b"0\r\n\r\n",
+                    0,
+                    &mut excess,
+                    Duration::from_secs(30)
+                )
+                .await,
                 ChunkedTransferResult::Complete
             );
             assert!(excess.is_empty());
             assert_eq!(forwarded(up, peer), b"0\r\n\r\n");
+        });
+    }
+
+    /// B-627: 上流へ中継する本文の転送は、どちらの側で終わったかを返す（クライアントが閉じた・形の誤り・上限超え・上流へ
+    /// 書けなかった）。以前は送ったバイト数・`Failed` だけで、呼び出し側はどれも上流の失敗の 502 にしていた。止まった本文
+    /// （`READ_TIMEOUT`・本文の期限）は E2E（`b627_client_body_failures_are_not_upstream_failures`）で見る
+    #[test]
+    fn transfer_helpers_report_which_side_ended() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            // Content-Length: クライアントが本文の途中で閉じた
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            c.write_all(b"he").unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess, READ_TIMEOUT).await,
+                BodyEnd::ClientClosed
+            );
+            // Content-Length: 上流が閉じていて書けない
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            drop(peer);
+            c.write_all(b"hello").unwrap();
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, 5, &mut excess, READ_TIMEOUT).await,
+                BodyEnd::Upstream
+            );
+            // chunked: クライアントが本文の途中で閉じた
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            c.write_all(b"5\r\nhe").unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut excess = BytesMut::new();
+            let got = transfer_chunked_body(
+                &mut client,
+                &mut up,
+                b"",
+                0,
+                &mut excess,
+                Duration::from_secs(30),
+            )
+            .await;
+            assert_eq!(got, ChunkedTransferResult::Ended(BodyEnd::ClientClosed));
+            assert_eq!(got.client_status(), 0);
+            // chunked: チャンクの形の誤り（見出しの後に届いた）は 400
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            send_rest(&c, b"zz\r\n");
+            let mut excess = BytesMut::new();
+            let got = transfer_chunked_body(
+                &mut client,
+                &mut up,
+                b"",
+                0,
+                &mut excess,
+                Duration::from_secs(30),
+            )
+            .await;
+            assert_eq!(got, ChunkedTransferResult::Invalid);
+            assert_eq!(got.client_status(), 400);
+            // chunked: 上限を超えた本文は 413
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            send_rest(&c, b"10\r\n0123456789abcdef\r\n0\r\n\r\n");
+            let mut excess = BytesMut::new();
+            let got = transfer_chunked_body(
+                &mut client,
+                &mut up,
+                b"",
+                8,
+                &mut excess,
+                Duration::from_secs(30),
+            )
+            .await;
+            assert_eq!(got, ChunkedTransferResult::SizeLimitExceeded);
+            assert_eq!(got.client_status(), 413);
+            // chunked: 上流が閉じていて書けない
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, peer) = pair();
+            drop(peer);
+            send_rest(&c, b"5\r\nhello\r\n0\r\n\r\n");
+            let mut excess = BytesMut::new();
+            assert_eq!(
+                transfer_chunked_body(
+                    &mut client,
+                    &mut up,
+                    b"",
+                    0,
+                    &mut excess,
+                    Duration::from_secs(30)
+                )
+                .await,
+                ChunkedTransferResult::Ended(BodyEnd::Upstream)
+            );
+            // 止まった本文は 408
+            assert_eq!(BodyEnd::ClientStalled.client_status(), 408);
         });
     }
 
@@ -3914,7 +4133,16 @@ mod b186_overflow_tests {
             send_rest(&c, b"lo world");
             let mut over = BytesMut::new();
             assert!(matches!(
-                drain_request_body(&mut tls, 11, false, b"hel", &mut over).await,
+                drain_request_body(
+                    &mut tls,
+                    11,
+                    false,
+                    b"hel",
+                    &mut over,
+                    READ_TIMEOUT,
+                    MAX_BODY_SIZE,
+                )
+                .await,
                 BodyDrain::Done
             ));
             assert_eq!(&over[..], NEXT);
@@ -3924,7 +4152,16 @@ mod b186_overflow_tests {
             send_rest(&c, b"lo\r\n0\r\n\r\n");
             let mut over = BytesMut::new();
             assert!(matches!(
-                drain_request_body(&mut tls, 0, true, b"5\r\nhel", &mut over).await,
+                drain_request_body(
+                    &mut tls,
+                    0,
+                    true,
+                    b"5\r\nhel",
+                    &mut over,
+                    READ_TIMEOUT,
+                    MAX_BODY_SIZE,
+                )
+                .await,
                 BodyDrain::Done
             ));
             assert_eq!(&over[..], NEXT);
@@ -3935,14 +4172,64 @@ mod b186_overflow_tests {
             let mut over = BytesMut::new();
             let over_limit = format!("{:x}\r\n", MAX_BODY_SIZE + 1);
             assert!(matches!(
-                drain_request_body(&mut tls, 0, true, over_limit.as_bytes(), &mut over).await,
+                drain_request_body(
+                    &mut tls,
+                    0,
+                    true,
+                    over_limit.as_bytes(),
+                    &mut over,
+                    READ_TIMEOUT,
+                    MAX_BODY_SIZE,
+                )
+                .await,
                 BodyDrain::TooLarge
             ));
             assert!(matches!(
-                drain_request_body(&mut tls, 0, true, b"zz\r\n", &mut over).await,
+                drain_request_body(
+                    &mut tls,
+                    0,
+                    true,
+                    b"zz\r\n",
+                    &mut over,
+                    READ_TIMEOUT,
+                    MAX_BODY_SIZE,
+                )
+                .await,
                 BodyDrain::Failed
             ));
             assert!(over.is_empty());
+            // B-709: chunked の上限は渡した値（ルートの `max_chunked_body_size`）。固定の MAX_BODY_SIZE ではない
+            assert!(matches!(
+                drain_request_body(&mut tls, 0, true, b"5\r\n", &mut over, READ_TIMEOUT, 4).await,
+                BodyDrain::TooLarge
+            ));
+            // B-707 の見直し: 止まった本文は、渡した期限（ルートの `client_body_timeout_secs`）で `Stalled`（408）。
+            // 固定の READ_TIMEOUT（30 秒）を待たない（Content-Length・chunked の両方）
+            const IDLE: Duration = Duration::from_millis(300);
+            let stalls = [(11usize, false, &b"hel"[..]), (0, true, &b"5\r\nhel"[..])];
+            for (len, chunked, head) in stalls {
+                let (s, _c) = pair();
+                let mut tls = server(s).await;
+                let started = std::time::Instant::now();
+                assert!(matches!(
+                    drain_request_body(
+                        &mut tls,
+                        len,
+                        chunked,
+                        head,
+                        &mut over,
+                        IDLE,
+                        MAX_BODY_SIZE,
+                    )
+                    .await,
+                    BodyDrain::Stalled
+                ));
+                let took = started.elapsed();
+                assert!(
+                    took >= IDLE / 2 && took < Duration::from_secs(5),
+                    "chunked={chunked}: {took:?}"
+                );
+            }
         });
     }
 
@@ -3970,7 +4257,9 @@ mod b186_overflow_tests {
                 let mut tls = server(s).await;
                 send_rest(&c, &case);
                 let mut over = BytesMut::new();
-                let r = read_full_request_body(&mut tls, 0, true, b"", 1024, &mut over).await;
+                let r =
+                    read_full_request_body(&mut tls, 0, true, b"", 1024, &mut over, READ_TIMEOUT)
+                        .await;
                 assert_eq!(r.err(), Some(400));
             }
             // 1 バイトずつのチャンク（データよりフレーミングが多い）も上限の範囲なら読める。溜めるのはデータだけ
@@ -3983,9 +4272,10 @@ mod b186_overflow_tests {
             let mut tls = server(s).await;
             send_rest(&c, &small);
             let mut over = BytesMut::new();
-            let body = read_full_request_body(&mut tls, 0, true, b"", 1024, &mut over)
-                .await
-                .unwrap();
+            let body =
+                read_full_request_body(&mut tls, 0, true, b"", 1024, &mut over, READ_TIMEOUT)
+                    .await
+                    .unwrap();
             assert_eq!(&body[..], &[b'x'; 512][..]);
             assert_eq!(&over[..], NEXT);
         });
@@ -4002,18 +4292,27 @@ mod b186_overflow_tests {
             let mut tls = server(s).await;
             send_rest(&c, b"lo world");
             let mut over = BytesMut::new();
-            let body = read_full_request_body(&mut tls, 11, false, b"hel", 1024, &mut over)
-                .await
-                .unwrap();
+            let body =
+                read_full_request_body(&mut tls, 11, false, b"hel", 1024, &mut over, READ_TIMEOUT)
+                    .await
+                    .unwrap();
             assert_eq!(&body[..], b"hello world");
             assert_eq!(&over[..], NEXT);
             let (s, c) = pair();
             let mut tls = server(s).await;
             send_rest(&c, b"lo\r\n0\r\n\r\n");
             let mut over = BytesMut::new();
-            let body = read_full_request_body(&mut tls, 0, true, b"5\r\nhel", 1024, &mut over)
-                .await
-                .unwrap();
+            let body = read_full_request_body(
+                &mut tls,
+                0,
+                true,
+                b"5\r\nhel",
+                1024,
+                &mut over,
+                READ_TIMEOUT,
+            )
+            .await
+            .unwrap();
             assert_eq!(&body[..], b"hello");
             assert_eq!(&over[..], NEXT);
         });
@@ -4034,7 +4333,7 @@ mod b186_overflow_tests {
             let mut rx = slot.lock().unwrap().take().unwrap();
             let mut over = BytesMut::new();
             let first = Some(Bytes::from_static(b"hel"));
-            assert!(pump_api_body(&mut tls, 11, first, tx, &mut over).await);
+            assert!(pump_api_body(&mut tls, 11, first, tx, &mut over, READ_TIMEOUT).await);
             let mut got = Vec::new();
             while let Some(b) = rx.next().await {
                 got.extend_from_slice(&b);
@@ -4052,7 +4351,7 @@ mod b186_overflow_tests {
             let mut rx = slot.lock().unwrap().take().unwrap();
             let mut over = BytesMut::new();
             let first = Some(Bytes::from_static(b"hel"));
-            assert!(!pump_api_body(&mut tls, 11, first, tx, &mut over).await);
+            assert!(!pump_api_body(&mut tls, 11, first, tx, &mut over, READ_TIMEOUT).await);
             let mut got = Vec::new();
             while let Some(b) = rx.next().await {
                 got.extend_from_slice(&b);
@@ -4079,7 +4378,13 @@ mod b186_overflow_tests {
             let mut rx = slot.lock().unwrap().take().unwrap();
             let mut over = BytesMut::new();
             // 見出しと一緒に届いた分（1 つ目のチャンクと 2 つ目の途中）
-            let pump = pump_api_chunked_body(&mut tls, b"5\r\nhello\r\n6\r\n wo", tx, &mut over);
+            let pump = pump_api_chunked_body(
+                &mut tls,
+                b"5\r\nhello\r\n6\r\n wo",
+                tx,
+                &mut over,
+                READ_TIMEOUT,
+            );
             let consume = async {
                 // 残りを送る前に、届いた分が断片として渡る
                 assert_eq!(rx.next().await.as_deref(), Some(&b"hello wo"[..]));
@@ -4114,7 +4419,10 @@ mod b186_overflow_tests {
             let (tx, slot) = crate::api::stream::request_body_channel(8);
             let mut rx = slot.lock().unwrap().take().unwrap();
             let mut over = BytesMut::new();
-            assert!(!pump_api_chunked_body(&mut tls, b"5\r\nhello\r\n", tx, &mut over).await);
+            assert!(
+                !pump_api_chunked_body(&mut tls, b"5\r\nhello\r\n", tx, &mut over, READ_TIMEOUT)
+                    .await
+            );
             let mut got = Vec::new();
             while let Some(b) = rx.next().await {
                 got.extend_from_slice(&b);
@@ -4130,7 +4438,7 @@ mod b186_overflow_tests {
             let (tx, slot) = crate::api::stream::request_body_channel(8);
             let mut rx = slot.lock().unwrap().take().unwrap();
             let mut over = BytesMut::new();
-            assert!(!pump_api_chunked_body(&mut tls, b"", tx, &mut over).await);
+            assert!(!pump_api_chunked_body(&mut tls, b"", tx, &mut over, READ_TIMEOUT).await);
             let mut got = Vec::new();
             while let Some(b) = rx.next().await {
                 got.extend_from_slice(&b);
@@ -4139,6 +4447,228 @@ mod b186_overflow_tests {
             assert!(rx.is_aborted());
             drop(c);
         });
+    }
+
+    /// B-697・B-707: HTTP/1.1 の要求の本文を読む全部の経路（上流への中継の `transfer_exact_bytes`・`transfer_chunked_body`、
+    /// h2c の上流・Proxy-Wasm の要求本文の段・ハンドラの `read_full_request_body`、ストリーミング受信のハンドラの
+    /// `pump_api_body`・`pump_api_chunked_body`）は、ルートの本文の期限（[`body_idle_timeout`]）をクライアントの読み取りの
+    /// 待ちごとに掛ける（届けば数え直す）。期限より長くかかっても、期限より短い間隔で届き続ける本文は終わりまで読み、止まった
+    /// 本文は期限の後に止まった終わり（`ClientStalled`・408・中断）にする。以前は `transfer_chunked_body` が読み始めからの全体の
+    /// 期限、ほかは固定の `READ_TIMEOUT`（30 秒。止まった本文はその後に 400）。0 はルートの値なし（`READ_TIMEOUT`）で、大きすぎる
+    /// 値でもタイマーを作れる（時刻に足して溢れない）
+    #[test]
+    #[allow(clippy::disallowed_methods)] // 試験: 本文を少しずつ書く相手のスレッドで眠る
+    fn b707_body_readers_use_an_idle_timeout() {
+        // 書く間隔（`GAP`）と期限（`IDLE`）の差を大きく取る: 書くスレッドが 1 回で 1.25 秒寝過ごしても期限に届かない
+        // （以前は 400ms と 150ms で、負荷 12 の機械の FreeBSD のゲストで試験の起動が重なったときに、書くスレッドが 250ms
+        // 以上寝過ごして Content-Length の本文が止まった終わりになった）。小さな場合はそれぞれ自分のソケットの組と書くスレッドを
+        // 持ち、1 つの実行器で並べて走らせる（全体で約 2 秒）
+        const IDLE: Duration = Duration::from_millis(1500);
+        const GAP: Duration = Duration::from_millis(250);
+        /// 書く回数（`PIECES` × `GAP` は `IDLE` より長い）
+        const PIECES: usize = 7;
+        /// `Content-Length` の本文の長さ（5 バイトを `PIECES` 回）
+        const LEN: usize = 5 * PIECES;
+        /// `pieces` を `GAP` おきに書く（書き終えても閉じない）
+        fn trickle(
+            c: &UnixStream,
+            pieces: Vec<&'static [u8]>,
+        ) -> std::thread::JoinHandle<UnixStream> {
+            let mut c = c.try_clone().unwrap();
+            std::thread::spawn(move || {
+                for p in pieces {
+                    std::thread::sleep(GAP);
+                    c.write_all(p).unwrap();
+                }
+                c
+            })
+        }
+        /// 止まった本文の終わりが、期限の後・`READ_TIMEOUT`（30 秒）よりずっと前に来たか
+        fn stalled_in_time(started: std::time::Instant) -> bool {
+            let e = started.elapsed();
+            e >= IDLE / 2 && e < Duration::from_secs(10)
+        }
+        type Case = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<std::thread::JoinHandle<UnixStream>>>>,
+        >;
+        assert_eq!(body_idle_timeout(0), READ_TIMEOUT);
+        assert_eq!(body_idle_timeout(7), Duration::from_secs(7));
+        assert!(body_idle_timeout(u64::MAX) >= Duration::from_secs(50 * 365 * 24 * 3600));
+        // 大きすぎる値でもタイマーを作れる
+        drop(crate::runtime::time::sleep(body_idle_timeout(u64::MAX)));
+        if !runtime_available() {
+            return;
+        }
+        // 7 回 × 250ms（期限より長い）。`Content-Length: 35` と、6 つのチャンクと終端
+        let length: Vec<&'static [u8]> = vec![&b"aaaaa"[..]; PIECES];
+        let mut chunks: Vec<&'static [u8]> = vec![&b"1\r\na\r\n"[..]; PIECES - 1];
+        chunks.push(b"0\r\n\r\n");
+        let mut cases: Vec<Case> = Vec::new();
+
+        // 上流への中継（Content-Length）
+        let pieces = length.clone();
+        cases.push(Box::pin(async move {
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            let mut excess = BytesMut::new();
+            let started = std::time::Instant::now();
+            let writer = trickle(&c, pieces);
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, LEN, &mut excess, IDLE).await,
+                BodyEnd::Done
+            );
+            assert!(started.elapsed() > IDLE);
+            Some(writer)
+        }));
+        cases.push(Box::pin(async move {
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            let mut excess = BytesMut::new();
+            c.write_all(b"abc").unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(
+                transfer_exact_bytes(&mut client, &mut up, LEN, &mut excess, IDLE).await,
+                BodyEnd::ClientStalled
+            );
+            assert!(stalled_in_time(started), "{:?}", started.elapsed());
+            None
+        }));
+
+        // 上流への中継（chunked）
+        let pieces = chunks.clone();
+        cases.push(Box::pin(async move {
+            let (s, c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            let mut excess = BytesMut::new();
+            let started = std::time::Instant::now();
+            let writer = trickle(&c, pieces);
+            assert!(matches!(
+                transfer_chunked_body(&mut client, &mut up, b"", 0, &mut excess, IDLE).await,
+                ChunkedTransferResult::Complete
+            ));
+            assert!(started.elapsed() > IDLE);
+            Some(writer)
+        }));
+        cases.push(Box::pin(async move {
+            let (s, mut c) = pair();
+            let mut client = server(s).await;
+            let (mut up, _peer) = pair();
+            let mut excess = BytesMut::new();
+            c.write_all(b"1\r\na\r\n").unwrap();
+            let started = std::time::Instant::now();
+            assert!(matches!(
+                transfer_chunked_body(&mut client, &mut up, b"", 0, &mut excess, IDLE).await,
+                ChunkedTransferResult::Ended(BodyEnd::ClientStalled)
+            ));
+            assert!(stalled_in_time(started), "{:?}", started.elapsed());
+            assert!(excess.is_empty());
+            None
+        }));
+
+        // h2c の上流・Proxy-Wasm の要求本文の段・ハンドラ（止まった本文は 408）
+        #[cfg(any(feature = "handler", feature = "wasm", feature = "http2"))]
+        for chunked in [false, true] {
+            let stalled: &[u8] = if chunked { b"1\r\na\r\n" } else { b"abc" };
+            let pieces = if chunked {
+                chunks.clone()
+            } else {
+                length.clone()
+            };
+            cases.push(Box::pin(async move {
+                let (s, c) = pair();
+                let mut tls = server(s).await;
+                let mut over = BytesMut::new();
+                let writer = trickle(&c, pieces);
+                let body =
+                    read_full_request_body(&mut tls, LEN, chunked, b"", 1024, &mut over, IDLE)
+                        .await
+                        .unwrap();
+                assert_eq!(body.len(), if chunked { PIECES - 1 } else { LEN });
+                Some(writer)
+            }));
+            cases.push(Box::pin(async move {
+                let (s, mut c) = pair();
+                let mut tls = server(s).await;
+                let mut over = BytesMut::new();
+                c.write_all(stalled).unwrap();
+                let started = std::time::Instant::now();
+                let r = read_full_request_body(&mut tls, LEN, chunked, b"", 1024, &mut over, IDLE)
+                    .await;
+                assert_eq!(r.err(), Some(408), "chunked = {chunked}");
+                assert!(stalled_in_time(started), "{:?}", started.elapsed());
+                None
+            }));
+        }
+
+        // ストリーミング受信のハンドラ（止まった本文は中断）
+        #[cfg(feature = "handler")]
+        for chunked in [false, true] {
+            use futures::StreamExt;
+            let stalled: &[u8] = if chunked { b"1\r\na\r\n" } else { b"abc" };
+            let pieces = if chunked {
+                chunks.clone()
+            } else {
+                length.clone()
+            };
+            cases.push(Box::pin(async move {
+                let (s, c) = pair();
+                let mut tls = server(s).await;
+                let mut over = BytesMut::new();
+                let (tx, slot) = crate::api::stream::request_body_channel(8);
+                let mut rx = slot.lock().unwrap().take().unwrap();
+                let writer = trickle(&c, pieces);
+                let pump = async {
+                    if chunked {
+                        pump_api_chunked_body(&mut tls, b"", tx, &mut over, IDLE).await
+                    } else {
+                        pump_api_body(&mut tls, LEN, None, tx, &mut over, IDLE).await
+                    }
+                };
+                // 受け手は並べて読む（チャネルの容量を超える断片でも、送り手が待ち続けない）
+                let consume = async {
+                    let mut got = Vec::new();
+                    while let Some(b) = rx.next().await {
+                        got.extend_from_slice(&b);
+                    }
+                    got
+                };
+                let (done, got) = futures::future::join(pump, consume).await;
+                assert!(done, "chunked = {chunked}");
+                assert_eq!(got.len(), if chunked { PIECES - 1 } else { LEN });
+                assert!(!rx.is_aborted());
+                Some(writer)
+            }));
+            cases.push(Box::pin(async move {
+                let (s, mut c) = pair();
+                let mut tls = server(s).await;
+                let mut over = BytesMut::new();
+                c.write_all(stalled).unwrap();
+                let (tx, slot) = crate::api::stream::request_body_channel(8);
+                let mut rx = slot.lock().unwrap().take().unwrap();
+                let started = std::time::Instant::now();
+                let done = if chunked {
+                    pump_api_chunked_body(&mut tls, b"", tx, &mut over, IDLE).await
+                } else {
+                    pump_api_body(&mut tls, LEN, None, tx, &mut over, IDLE).await
+                };
+                assert!(!done, "chunked = {chunked}");
+                assert!(stalled_in_time(started), "{:?}", started.elapsed());
+                while rx.next().await.is_some() {}
+                assert!(rx.is_aborted());
+                None
+            }));
+        }
+
+        let started = std::time::Instant::now();
+        let writers = crate::runtime::block_on(futures::future::join_all(cases));
+        // 並べて走らせた: 全体は書く時間（`PIECES` × `GAP`）に近い（一つずつなら場合の数を掛けた長さ）
+        eprintln!("b707: {} cases in {:?}", writers.len(), started.elapsed());
+        for writer in writers.into_iter().flatten() {
+            let _ = writer.join();
+        }
     }
 }
 

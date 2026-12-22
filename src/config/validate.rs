@@ -502,6 +502,24 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
                 ));
             }
 
+            // B-698: 1 回分のプローブで閉じられないサーキットブレーカー（成功の閾値がプローブの数より多い・プローブが 0）は
+            // 誤り。v0.11.0 までは受け付け、一度開いたサーバは戻らなかった（HalfOpen の時計〈B-651〉の後も、閉じるまで
+            // `open_duration_secs` の待ちを余計に重ねる）
+            let cb = &upstream.circuit_breaker;
+            if cb.enabled
+                && (cb.half_open_probes == 0 || cb.success_threshold > cb.half_open_probes)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Upstream '{}': circuit_breaker.success_threshold ({}) must be at most \
+                         circuit_breaker.half_open_probes ({}), and half_open_probes must be at least 1 \
+                         (otherwise one round of probes cannot close an open breaker)",
+                        name, cb.success_threshold, cb.half_open_probes
+                    ),
+                ));
+            }
+
             for entry in &upstream.servers {
                 if ProxyTarget::parse(&entry.url).is_none() {
                     return Err(io::Error::new(
@@ -1294,6 +1312,44 @@ mod r3b_single_file_root_tests {
             );
         } else {
             assert!(got.is_none());
+        }
+    }
+}
+
+// B-698: 1 回分のプローブで閉じられないサーキットブレーカーの値は断る（無効なブレーカーの値は見ない）。全部の OS で回る
+// （自己完結型 E2E は SIGHUP のリロードも見るので Unix だけ）
+// 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+#[cfg(all(test, feature = "http2"))]
+mod b698_tests {
+    use super::*;
+
+    fn config(breaker: &str) -> Config {
+        toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [upstreams.\"b698\"]\nservers = [\"http://127.0.0.1:1\"]\ncircuit_breaker = {{ {breaker} }}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn breaker_that_one_round_of_probes_cannot_close_is_refused() {
+        for bad in [
+            "enabled = true, half_open_probes = 1, success_threshold = 2",
+            "enabled = true, half_open_probes = 0, success_threshold = 0",
+        ] {
+            let e = validate_config(&config(bad)).unwrap_err().to_string();
+            assert!(
+                e.contains("must be at most circuit_breaker.half_open_probes")
+                    && e.contains("'b698'"),
+                "{bad}: {e}"
+            );
+        }
+        for good in [
+            "enabled = true, half_open_probes = 2, success_threshold = 2",
+            "enabled = true, half_open_probes = 3, success_threshold = 1",
+            "enabled = false, half_open_probes = 1, success_threshold = 5",
+        ] {
+            validate_config(&config(good)).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
     }
 }

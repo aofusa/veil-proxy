@@ -170,6 +170,20 @@ async fn upper(req: &Request) -> Response {
     Response::stream(200, body).with_header("content-type", "text/plain")
 }
 
+/// 要求本文を読まずに、先にストリーミングで応える（ストリーミング受信のルート。HTTP/1.1 は応答の後、送られてくる本文を
+/// 読み捨ててから接続を閉じる。B-611）
+#[veil::route(path = "/early-stream", method = "POST", streaming = true, tags = ["demo"])]
+async fn early_stream() -> Response {
+    let chunks = (1..=1000).map(|i| {
+        BodyChunk::Data(bytes::Bytes::from(format!(
+            "early {:04} {}\n",
+            i,
+            "y".repeat(1000)
+        )))
+    });
+    Response::stream(200, futures::stream::iter(chunks)).with_header("content-type", "text/plain")
+}
+
 /// プロフィールのフォーム（multipart/form-data のファイルでないフィールド。F-266）
 #[derive(Debug, Deserialize, veil::Schema)]
 struct Profile {

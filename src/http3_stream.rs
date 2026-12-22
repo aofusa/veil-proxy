@@ -960,14 +960,14 @@ async fn backend_task(
     params.server.release();
     if let Some(group) = &params.resilience {
         // head 送出後のエラー（Err）も上流の失敗として数える
-        // Err(0) はクライアントが去った（B-277。上流の成否ではない）
+        // Err(0) はクライアントが去った（B-277。上流の成否ではない。HalfOpen のプローブは返す。B-651）
         match outcome {
             Ok(()) => group.record_request(
                 &params.server,
                 resilience_start,
                 (1..500).contains(&params.resp_status.get()),
             ),
-            Err(0) => {}
+            Err(0) => group.record_unfinished(&params.server),
             Err(_) => group.record_request(&params.server, resilience_start, false),
         }
     }

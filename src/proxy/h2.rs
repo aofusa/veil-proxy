@@ -2825,6 +2825,8 @@ pub(super) async fn h2_proxy(
             }
         };
     server.acquire();
+    // HalfOpen のサーキットブレーカーのプローブを使う（結果を記録するか、記録しないなら返す。B-651）
+    server.admit();
     if buffering_full {
         crate::metrics::record_buffering_used(&server.target.host);
     }
@@ -2832,9 +2834,11 @@ pub(super) async fn h2_proxy(
     let resilience_start = crate::runtime::time::coarse_now();
     let finish = |result: (u16, u64)| {
         server.release();
-        // 0 はクライアントの切断（上流の成否ではない）
+        // 0 はクライアントの切断（上流の成否ではない。HalfOpen のプローブは返す。B-651）
         if result.0 != 0 {
             upstream_group.record_request(server, resilience_start, result.0 < 500);
+        } else {
+            upstream_group.record_unfinished(server);
         }
         result
     };
@@ -5273,11 +5277,15 @@ pub(super) async fn h2_serve_streaming(
     // F-171 / F-175: 上流 HTTP/2（h2c、または ALPN で h2 を選んだ HTTPS 上流）は全二重で中継する。
     // HTTPS 上流が HTTP/1.1 を選んだら、ネゴシエーションに使った接続を下の HTTP/1.1 経路で使う。
     let mut preconnected: Option<Box<ClientTls>> = None;
-    // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（0 はクライアントの切断で数えない）
+    // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（0 はクライアントの切断で数えない。HalfOpen のプローブは
+    // 返す。B-651）。プローブは HTTP/2 の上流から HTTP/1.1 の経路へ移っても 1 回だけ使う
+    server.admit();
     let resilience_start = crate::runtime::time::coarse_now();
     let record = |status: u16| {
         if status != 0 {
             upstream_group.record_request(server, resilience_start, status < 500);
+        } else {
+            upstream_group.record_unfinished(server);
         }
     };
     if server.target.use_h2c || upstream_group.use_h2c() || server.target.h2_over_tls() {

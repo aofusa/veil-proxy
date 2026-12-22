@@ -30,6 +30,12 @@ use super::*;
 /// `IORING_OP_SPLICE` はソケットが相手でも常にカーネルのワーカースレッドへ回され（その場で発行しない）、54KB の応答で
 /// 要求あたりの命令数が 1.5 倍になった。両端とも非ブロッキング（ソケットは `SOCK_NONBLOCK`、パイプは `O_NONBLOCK`、
 /// `SPLICE_F_NONBLOCK`）なので待たずに `EAGAIN` で戻る（reactor の `runtime::splice` と同じ）。
+///
+/// 戻り値は（動かしたバイト数, どこで終わったか）。終わりは要求の本文の向き（src = クライアント、dst = 上流）の名前で、
+/// `ClientClosed` は src の EOF・誤り、`ClientStalled` は src の読み取りの待ちが `src_idle` を越えた、`Upstream` は dst へ
+/// 書けなかった（dst の書き込みの待ちは `WRITE_TIMEOUT`）（B-627。要求の本文の中継が、クライアントの側の終わりを上流の失敗と
+/// 見分ける。応答の向きの呼び出し側は使わない）。`src_idle` は要求の本文ではルートの本文の期限（[`body_idle_timeout`]。
+/// 届かなくなってから。B-707）、応答の本文では `READ_TIMEOUT`
 #[cfg(all(veil_ktls, target_os = "linux"))]
 pub(super) async fn splice_body_transfer(
     src_stream: &TcpStream,
@@ -37,7 +43,8 @@ pub(super) async fn splice_body_transfer(
     pipe: &SplicePipe,
     mut remaining: usize,
     direct: bool,
-) -> u64 {
+    src_idle: Duration,
+) -> (u64, BodyEnd) {
     use crate::runtime::splice::{splice as iouring_splice, splice_more as iouring_splice_more};
     use std::os::unix::io::AsRawFd;
 
@@ -55,7 +62,7 @@ pub(super) async fn splice_body_transfer(
         }
     };
 
-    'outer: while remaining > 0 {
+    while remaining > 0 {
         let chunk_size = remaining.min(chunk_size_config);
 
         // Step 1: src → pipe（io_uring 非同期 splice）
@@ -65,20 +72,21 @@ pub(super) async fn splice_body_transfer(
             iouring_splice(src_fd, pipe.write_fd(), chunk_size).await
         };
         let n = match step {
-            Ok(0) => break, // src EOF
+            Ok(0) => return (total, BodyEnd::ClientClosed), // src EOF
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // src にデータが無い → 読み取り可能になるまで待機（POLL_ADD）
-                // B-17: 無応答の上流で永久待機しないよう READ_TIMEOUT で打ち切る
-                match timeout(READ_TIMEOUT, src_stream.readable()).await {
+                // B-17: 無応答の相手で永久待機しないよう打ち切る（要求の本文はルートの本文の期限。B-707）
+                match timeout(src_idle, src_stream.readable()).await {
                     Ok(Ok(())) => {}
-                    _ => break,
+                    Ok(Err(_)) => return (total, BodyEnd::ClientClosed),
+                    Err(_) => return (total, BodyEnd::ClientStalled),
                 }
                 continue;
             }
             Err(e) => {
                 warn!("splice body transfer error (src→pipe): {}", e);
-                break;
+                return (total, BodyEnd::ClientClosed);
             }
         };
 
@@ -101,19 +109,19 @@ pub(super) async fn splice_body_transfer(
                 iouring_splice(pipe.read_fd(), dst_fd, n - moved).await
             };
             match splice_step {
-                Ok(0) => break 'outer, // dst クローズ
+                Ok(0) => return (total, BodyEnd::Upstream), // dst クローズ
                 Ok(m) => moved += m,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // dst 送信バッファ満杯 → 書き込み可能になるまで待機（POLL_ADD）
                     // B-17: 受信停止したクライアントで永久待機しないよう WRITE_TIMEOUT で打ち切る
                     match timeout(WRITE_TIMEOUT, dst_stream.writable()).await {
                         Ok(Ok(())) => {}
-                        _ => break 'outer,
+                        _ => return (total, BodyEnd::Upstream),
                     }
                 }
                 Err(e) => {
                     warn!("splice body transfer error (pipe→dst): {}", e);
-                    break 'outer;
+                    return (total, BodyEnd::Upstream);
                 }
             }
         }
@@ -131,7 +139,7 @@ pub(super) async fn splice_body_transfer(
         }
     }
 
-    total
+    (total, BodyEnd::Done)
 }
 
 /// その場の splice で譲るまでに動かす量（B-295。平文の sendfile の 1 回の上限と同じ）
@@ -332,37 +340,46 @@ pub(super) async fn proxy_http_request_splice(
 
     // B-293: ここから先は上流へ書き始める。途中で失敗しても `None`（＝呼び出し側が通常の経路で同じ上流の接続へ
     // 要求を書き直す）を返さない。書き直すと上流から見て 1 つ目の要求の本文の途中に 2 つ目の head が入り、本文の残りを
-    // 別の要求として解釈させられる（要求の密輸）。502 で両方の接続を閉じる（上流はプールへ戻さない）
-    // （クライアントへはまだ何も書いていない）
-    const ABORT: Relay = Relay::Unanswered(502);
+    // 別の要求として解釈させられる（要求の密輸）。失敗は `Relay` で返し、両方の接続を閉じる（上流はプールへ戻さない）
+    // （クライアントへはまだ何も書いていない）。要求を書けなかったのは上流の接続が切れていた（`Dead`。F-177 の再送は
+    // 新しい接続で行う。B-629）
 
     // 1. リクエストヘッダーをバックエンドに送信（raw_write）
     if let Err(e) = timed_raw_write(backend_stream, request).await {
         warn!("Failed to send request header: {}", e);
-        return Some(ABORT);
+        return Some(Relay::Dead);
     }
 
     // 2. 初期ボディがあれば送信
     if !initial_body.is_empty() {
         if let Err(e) = timed_raw_write(backend_stream, initial_body).await {
             warn!("Failed to send initial body: {}", e);
-            return Some(ABORT);
+            return Some(Relay::Dead);
         }
     }
 
     // 3. 残りのリクエストボディを転送
     if remaining_body > 0 {
         // Content-Length の場合: splice でゼロコピー転送
-        // kTLS クライアント → バックエンド TCP
-        let transferred =
-            splice_body_transfer(client_tcp, backend_stream, pipe, remaining_body, true).await;
-
-        if transferred < remaining_body as u64 {
-            warn!(
-                "Request body transfer incomplete: {} < {}",
-                transferred, remaining_body
-            );
-            return Some(ABORT);
+        // kTLS クライアント → バックエンド TCP。本文の期限（`client_body_timeout_secs`）はクライアントの読み取りの待ちごと
+        // （届かなくなってから。ユーザー空間の中継と同じ。B-627・B-707: 以前は固定の `READ_TIMEOUT` で、ルートの値が効かな
+        // かった）。上流への書き込みの待ちは `WRITE_TIMEOUT`（502）。途中で終わってパイプに残ったデータは、パイプを返すときの
+        // 残りの検査で捨てる（`SplicePipe` の `Drop`）
+        let (_, end) = splice_body_transfer(
+            client_tcp,
+            backend_stream,
+            pipe,
+            remaining_body,
+            true,
+            body_idle_timeout(security.client_body_timeout_secs),
+        )
+        .await;
+        match end {
+            BodyEnd::Done => {}
+            // B-627: 上流へ書けなかった（上流の側の失敗。502）
+            BodyEnd::Upstream => return Some(Relay::Dead),
+            // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は 502 で、上流の失敗に数えた
+            end => return Some(Relay::Client(end.client_status())),
         }
     }
 
@@ -378,6 +395,24 @@ pub(super) async fn proxy_http_request_splice(
     .await;
 
     Some(result)
+}
+
+/// splice の経路の応答の見出しを読む途中の EOF・読み取りの誤り（B-629）。`first_byte` は見出しの読み取りバッファの先頭
+/// （0 で埋めて始める）: 0 のままならまだ 1 バイトも読んでいない＝上流の接続が応答の前に切れていた（`Relay::Dead`。プールの
+/// 接続なら F-177 の再送の候補）、読んだ後なら再送しない 502。戻り値は「まだ 1 バイトも読んでいない」で、`Relay` は呼び出し側が
+/// 定数で作る（[`compress::head_relay`](super::compress::head_relay)）。
+///
+/// W17a の 7 段目: 6 段目までは `Relay` を返していた。呼ばれない枝でも、関数から返る `Relay`（中身の分からない 16 バイト）が
+/// `splice_transfer_response_ktls` の戻り値と合流するため、受け付けた要求の `Relay::Answered` がレジスタでなくスタックに
+/// 組み立てられ、上の段（`proxy_http_request_splice`・`proxy_http_pooled`）でも何度も写された（`h1_proxy_3b` で要求あたり
+/// 約 37 命令）。`#[cold]` の呼び出しは残す（見出しの読み取りの EOF・誤りの枝をまれな枝と見せる。`#[inline(always)]` で
+/// `Relay` を返す形〈7 段目の最初の候補〉では、受け付けた要求の道の小さな関数〈`Vec::extend_from_slice`・
+/// `ParsedResponse::body`・スレッドごとのバッファの出し入れ〉が畳み込まれなくなった）
+#[cfg(all(veil_ktls, target_os = "linux"))]
+#[cold]
+#[inline(never)]
+fn splice_head_read_ended(first_byte: u8) -> bool {
+    first_byte == 0
 }
 
 #[cfg(all(veil_ktls, target_os = "linux"))]
@@ -409,7 +444,9 @@ pub(super) async fn splice_transfer_response_ktls(
     let mut total = 0u64;
     let mut accumulated = Vec::with_capacity(4096);
 
-    // ヘッダー読み取り用バッファ
+    // ヘッダー読み取り用バッファ。0 で埋めて始めるので、先頭が 0 のままなら応答をまだ 1 バイトも読んでいない（応答の最初の
+    // バイトは `H`。0 で始まる応答は `response_head_invalid` で先に 502 になる）。見出しの前の EOF・誤りを、再送してよい
+    // 切れた接続か（`Dead`）に分けるのに使う（B-629。受け付けた要求に命令を足さない）
     let mut header_buf = [0u8; 8192];
 
     // 1. ヘッダーを読み取り（raw_read + パース）
@@ -423,13 +460,14 @@ pub(super) async fn splice_transfer_response_ktls(
         .await
         {
             Ok(Ok(0)) => {
-                // B-17: ヘッダー完了前の EOF は 502 として即時応答する
-                return Relay::Unanswered(502);
+                // B-17: ヘッダー完了前の EOF は 502 として即時応答する（まだ 1 バイトも読んでいなければ上流の接続が
+                // 切れていた: F-177 の再送の候補。B-629）
+                return head_relay(splice_head_read_ended(header_buf[0]));
             }
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 warn!("Failed to read response header: {}", e);
-                return Relay::Unanswered(502);
+                return head_relay(splice_head_read_ended(header_buf[0]));
             }
             Err(_) => {
                 warn!("Backend response header read timeout (splice)");
@@ -526,7 +564,7 @@ pub(super) async fn splice_transfer_response_ktls(
                     // Content-Length 転送: splice でゼロコピー
                     let remaining = content_length.saturating_sub(start.send);
                     if remaining > 0 {
-                        let transferred = splice_body_transfer(
+                        let (transferred, _) = splice_body_transfer(
                             backend_stream,
                             client_tcp,
                             pipe,
@@ -534,6 +572,7 @@ pub(super) async fn splice_transfer_response_ktls(
                             // kTLS も平文と同じくその場で splice する（io_uring の splice はカーネルのワーカースレッドへ
                             // 回る。F-292 の交互 A/B で決めた）
                             true,
+                            READ_TIMEOUT,
                         )
                         .await;
                         total += transferred;

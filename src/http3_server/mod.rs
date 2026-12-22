@@ -2249,6 +2249,10 @@ impl Http3Handler {
                     let body = self.stream_bodies.remove(&stream_id);
                     if ps.take_first_body(&mut self.conn, stream_id, body) {
                         (self.backend_spawner)(params, req_rx, resp_tx, self.notify.clone());
+                    } else if let Some(group) = &params.resilience {
+                        // 上流へ送らずに断った（大きすぎる・長さの合わない本文。クライアントの側の終わり）: `classify` で
+                        // 使った HalfOpen のプローブを返す（B-651）
+                        group.record_unfinished(&params.server);
                     }
                     self.insert_proxy_stream(stream_id, ps);
                 }
@@ -3131,9 +3135,12 @@ impl Http3Handler {
         let sni = server.target.sni().to_string();
         let tls_profile = upstream_group.tls_profile();
 
-        let resilience = upstream_group
-            .records_outcomes(&server)
-            .then(|| upstream_group.clone());
+        // 結果を記録するグループだけ: HalfOpen のサーキットブレーカーのプローブを使う（要求のタスクが記録するか、クライアントが
+        // 去ったら返す。B-651）
+        let resilience = upstream_group.records_outcomes(&server).then(|| {
+            server.admit();
+            upstream_group.clone()
+        });
         Decision::Stream(crate::http3_stream::BackendTaskParams {
             server,
             resilience,

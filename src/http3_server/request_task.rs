@@ -1574,6 +1574,9 @@ impl H3BufferedTask {
         };
 
         server.acquire();
+        // HalfOpen のサーキットブレーカーのプローブを使う（下で必ず結果を記録する。クライアントが去ってタスクが落とされたら
+        // 記録も返しもされず、HalfOpen の時計が Open へ戻す。B-651）
+        server.admit();
         if buffering_full {
             crate::metrics::record_buffering_used(&server.target.host);
         }

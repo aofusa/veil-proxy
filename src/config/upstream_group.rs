@@ -268,6 +268,19 @@ impl UpstreamServer {
         }
     }
 
+    /// 選んだこのサーバへ要求を送ると決めた（結果を [`UpstreamGroup::record_request`] で記録するか、記録しないで終われば
+    /// [`UpstreamGroup::record_unfinished`] を呼ぶ経路だけが呼ぶ。HTTP/1.1・HTTP/2・HTTP/3 の Proxy の要求）。サーキット
+    /// ブレーカーが HalfOpen ならプローブを 1 つ使う（B-651）。結果を記録しない経路（WebSocket・裏の取り直し・Proxy-Wasm の
+    /// 呼び出しなど）は呼ばない（使ったプローブが返らない）。候補が全部使えないときの逃げ道で選んだサーバ（許さない）でも
+    /// 要求は送る（以前と同じ）。プローブを使えなかった要求（同時に選ばれて最後のプローブを先に取られた等）も送り、記録しない
+    /// で終われば返しもする（返し過ぎは HalfOpen のプローブが 1 つ増えるだけで、閉じなくなることはない）
+    #[inline]
+    pub fn admit(&self) {
+        if let Some(cb) = &self.circuit_breaker {
+            cb.admit();
+        }
+    }
+
     /// 接続カウンターを増加
     pub fn acquire(&self) {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
@@ -500,7 +513,9 @@ impl UpstreamGroup {
 
     /// 選択候補となるサーバーを抽出（healthy かつ排除されていないもの）
     ///
-    /// サーキットブレーカーが Open のサーバーも除外する。
+    /// サーキットブレーカーが許さないサーバーも除外する。許すかは HalfOpen のプローブを使わずに見る（`would_allow`。使うのは
+    /// 選んだサーバへ送ると決めた経路の [`UpstreamServer::admit`] だけ。B-651: 以前はここで全部のサーバの `allow_request` を
+    /// 呼び、選ばれなかったサーバのプローブも使って、記録されないまま HalfOpen から出られなくした）
     fn candidates(&self) -> Vec<(usize, &UpstreamServer)> {
         let avail: Vec<(usize, &UpstreamServer)> = self
             .servers
@@ -508,7 +523,7 @@ impl UpstreamGroup {
             .enumerate()
             .filter(|(_, s)| s.is_healthy() && !s.is_ejected())
             .filter(|(_, s)| match &s.circuit_breaker {
-                Some(cb) => cb.allow_request(),
+                Some(cb) => cb.would_allow(),
                 None => true,
             })
             .collect();
@@ -779,6 +794,17 @@ impl UpstreamGroup {
                 let addr = server.target.conn_addr();
                 crate::metrics::set_outlier_ejected(&self.name, addr.as_str(), ejected);
             }
+        }
+    }
+
+    /// [`UpstreamServer::admit`] した要求が結果を記録しないで終わった（クライアントが去った・要求の本文がクライアントの側で
+    /// 終わった。上流の成否ではない）。HalfOpen のサーキットブレーカーのプローブを返す（B-651: 以前は返さず、許したプローブが
+    /// 全部そう終わると、そのサーバは HalfOpen のまま二度と選ばれなかった）。まれな経路だけが呼ぶ
+    #[cold]
+    #[inline(never)]
+    pub fn record_unfinished(&self, server: &UpstreamServer) {
+        if let Some(cb) = &server.circuit_breaker {
+            cb.release_probe();
         }
     }
 

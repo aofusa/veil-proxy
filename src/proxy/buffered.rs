@@ -82,7 +82,8 @@ where
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
     if !matches!(write_result, Ok((Ok(_), _))) {
-        return Relay::Unanswered(502);
+        // 要求を書けなかった: 上流の接続が切れていた（F-177 の再送の候補。B-629）
+        return Relay::Dead;
     }
 
     // 2. リクエストボディ送信（chunked は上限を見てから `transfer_chunked_body` が送る。B-555）
@@ -90,7 +91,8 @@ where
         let body_buf = initial_body.to_vec();
         let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(body_buf)).await;
         if !matches!(write_result, Ok((Ok(_), _))) {
-            return Relay::Unanswered(502);
+            // 要求を書けなかった（B-629）
+            return Relay::Dead;
         }
     }
 
@@ -102,35 +104,38 @@ where
             initial_body,
             max_chunked_body_size,
             pipelined,
+            // B-697: ルートの本文の期限（クライアントの読み取りの待ちごと。408）
+            body_idle_timeout(security.client_body_timeout_secs),
         )
         .await
         {
             ChunkedTransferResult::Complete => {}
-            ChunkedTransferResult::Failed => return Relay::Unanswered(502),
-            // 不正なチャンク形式（要求の密輸の防止で打ち切る）
-            ChunkedTransferResult::Invalid => return Relay::Unanswered(502),
-            // B-555: 上限を超えた本文は 413（以前は 502）
-            ChunkedTransferResult::SizeLimitExceeded => {
-                return reply_chunked_too_large(client_stream).await
-            }
+            // B-627: 上流へ書けなかった（上流の側の失敗。502。chunked の要求は再送しない）
+            ChunkedTransferResult::Ended(BodyEnd::Upstream) => return Relay::Dead,
+            // B-627: クライアントの側で終わった（チャンクの形の誤りは 400・止まった本文は 408・上限を超えた本文は 413〈B-555〉・
+            // 閉じたクライアントには書かない。以前は 413 のほかは 502 で、上流の失敗に数えた）
+            other => return Relay::Client(other.client_status()),
         }
     } else {
         let remaining = content_length.saturating_sub(initial_body.len());
         if remaining > 0 {
-            let body_timeout = Duration::from_secs(security.client_body_timeout_secs);
-            match timeout(
-                body_timeout,
-                transfer_exact_bytes(client_stream, backend_stream, remaining, pipelined),
+            // B-707: 本文の期限はクライアントの読み取りの待ちごと（届かなくなってから。408）。上流への書き込みの待ちは
+            // `WRITE_TIMEOUT`（502）。以前は中継の全体を本文の期限で包み（B-632）、届き続けている長いアップロードを 408 で
+            // 切り、読まなくなった上流もクライアントの 408 にしていた
+            let end = transfer_exact_bytes(
+                client_stream,
+                backend_stream,
+                remaining,
+                pipelined,
+                body_idle_timeout(security.client_body_timeout_secs),
             )
-            .await
-            {
-                Ok(transferred) if transferred >= remaining as u64 => {}
-                Ok(_) => return Relay::Unanswered(502),
-                Err(_) => {
-                    // B-632: 本文の途中で 408 を返して閉じる（書き込みの期限・読み捨ての印は `answer_body_timeout`）
-                    super::transfer::answer_body_timeout(client_stream).await;
-                    return Relay::Answered(408, 0, false, true);
-                }
+            .await;
+            match end {
+                BodyEnd::Done => {}
+                // B-627: 上流へ書けなかった（上流の側の失敗。502）
+                BodyEnd::Upstream => return Relay::Dead,
+                // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は期限切れのほかは 502 で、上流の失敗に数えた
+                end => return Relay::Client(end.client_status()),
             }
         }
     }
@@ -151,13 +156,13 @@ where
     )
     .await;
     if buffering_config.mode == crate::buffering::BufferingMode::Adaptive
-        && matches!(&buffered, Some((_, _, b, ..)) if !matches!(b, BufferedBodyResult::Stream { .. }))
+        && matches!(&buffered, Ok((_, _, b, ..)) if !matches!(b, BufferedBodyResult::Stream { .. }))
     {
         record_buffering_used(metrics_host);
     }
 
     match buffered {
-        Some((
+        Ok((
             status_code,
             headers_data,
             body_result,
@@ -489,7 +494,7 @@ where
             // 本文の終わりを伝える（閉じないとクライアントは本文の続きを待ち続ける）
             Relay::Answered(status_code, total, backend_wants_keep_alive, until_close)
         }
-        None => Relay::Unanswered(502),
+        Err(relay) => relay,
     }
 }
 
@@ -531,7 +536,9 @@ fn add_content_length(headers_data: &mut Vec<u8>, len: u64) {
 
 /// バックエンドからレスポンスを受信してバッファリング
 ///
-/// 戻り値: Option<(status_code, headers_data, body_result, backend_wants_keep_alive, until_close)>
+/// 戻り値: Ok((status_code, headers_data, body_result, backend_wants_keep_alive, until_close, chunked))、見出しを得られ
+/// なければ呼び出し側が返す `Err(Relay)`（B-629: 見出しの期限切れは `Unanswered(504)`、最初のバイトの前の EOF・読み取りの
+/// 誤りは `Dead`〈F-177 の再送の候補〉、ほかは再送しない `Unanswered(502)`。以前はどれも `None` で、再送する 502 にしていた）
 ///
 /// `until_close` は上流が接続を閉じて本文を終えた応答か（長さの無いままクライアントへ送るので、送った後に閉じる）。
 pub(super) async fn receive_and_buffer_response<R>(
@@ -541,34 +548,47 @@ pub(super) async fn receive_and_buffer_response<R>(
     is_head: bool,
     // `mode = "adaptive"` で閾値を超える・長さの分からない応答を溜めずに返してよいか（B-296）
     allow_stream: bool,
-) -> Option<(u16, Vec<u8>, BufferedBodyResult, bool, bool, bool)>
+) -> Result<(u16, Vec<u8>, BufferedBodyResult, bool, bool, bool), Relay>
 where
     R: AsyncReadRent + Unpin,
 {
+    // 見出しの蓄積は先に `BUF_SIZE` を確保する（1 回の読み取りで見出しが揃う応答は伸ばさない）。応答をまだ 1 バイトも
+    // 読んでいないかは `read_any` で見る（B-629。1 xx の中間応答を読み捨てると蓄積は空に戻るので、蓄積の長さでは見ない。
+    // W17a の 6 段目までは蓄積を `Vec::new()` で始めて容量 0 を印にしていたが、最初の読み取りで伸ばす確保になり、要求あたり
+    // 88〜96 命令増えた）
     let mut accumulated = Vec::with_capacity(BUF_SIZE);
+    let mut read_any = false;
 
     // ヘッダー読み取り
     loop {
         let read_buf = buf_get();
-        let read_result = timeout(READ_TIMEOUT, backend_stream.read(read_buf)).await;
+        // B-629: 見出しは流す経路と同じ `BACKEND_HEADER_TIMEOUT`（10 秒）で打ち切って 504 にする（以前は `READ_TIMEOUT`
+        // の 30 秒で、再送する 502 にしていた）
+        let read_result = timeout(BACKEND_HEADER_TIMEOUT, backend_stream.read(read_buf)).await;
 
         let (res, mut returned_buf) = match read_result {
             Ok(result) => result,
-            Err(_) => return None,
+            Err(_) => {
+                warn!("Backend response header read timeout (buffering)");
+                return Err(Relay::Unanswered(504));
+            }
         };
 
         let n = match res {
-            Ok(0) => {
+            Ok(n) if n > 0 => n,
+            _ => {
                 buf_put(returned_buf);
-                return None;
-            }
-            Ok(n) => n,
-            Err(_) => {
-                buf_put(returned_buf);
-                return None;
+                // まだ 1 バイトも読んでいなければ上流の接続が応答の前に切れていた（`Dead`: F-177 の再送の候補）、読んだ後なら
+                // 再送しない 502（B-629）
+                return Err(if read_any {
+                    Relay::Unanswered(502)
+                } else {
+                    Relay::Dead
+                });
             }
         };
 
+        read_any = true;
         returned_buf.set_valid_len(n);
         accumulated.extend_from_slice(returned_buf.as_valid_slice());
         buf_put(returned_buf);
@@ -581,7 +601,7 @@ where
             // B-246: Content-Length の食い違い・Transfer-Encoding との併記は本文の区切りが決まらない（502）
             if parsed.framing_invalid {
                 warn!("Backend response has conflicting Content-Length / Transfer-Encoding");
-                return None;
+                return Err(Relay::Unanswered(502));
             }
             let status_code = parsed.status_code;
 
@@ -617,7 +637,7 @@ where
                     ResponseBody::Chunked | ResponseBody::UntilClose => false,
                 };
                 if !small {
-                    return Some((
+                    return Ok((
                         status_code,
                         headers_data,
                         BufferedBodyResult::Stream {
@@ -641,7 +661,7 @@ where
             // B-244: 本文を区切りどおりに読み切った接続だけを戻す
             let backend_wants_keep_alive = !parsed.is_connection_close && reusable;
 
-            return Some((
+            return Ok((
                 status_code,
                 headers_data,
                 body_result,
@@ -656,7 +676,7 @@ where
         if accumulated.len() > MAX_HEADER_SIZE
             || crate::http_utils::response_head_invalid(&accumulated)
         {
-            return None;
+            return Err(Relay::Unanswered(502));
         }
     }
 }
@@ -886,6 +906,36 @@ mod tests {
     #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
     fn runtime_available() -> bool {
         true
+    }
+
+    /// B-629: 応答の見出しの前に上流が閉じたとき、まだ 1 バイトも読んでいなければ `Dead`（F-177 の再送の候補）、見出しの
+    /// 途中まで読んだ・1xx の中間応答だけを読んだ後なら再送しない `Unanswered(502)`（W17a の 7 段目: 蓄積の容量を印に
+    /// しなくなったので、ここで見る）
+    #[test]
+    fn head_read_ended_tells_no_byte_from_some_bytes() {
+        use super::{receive_and_buffer_response, Relay};
+        use crate::buffering::BufferingConfig;
+        if !runtime_available() {
+            return;
+        }
+        let cfg = BufferingConfig::default();
+        crate::runtime::block_on(async move {
+            let cases: [(Option<&'static [u8]>, bool); 3] = [
+                (None, true),
+                (Some(&b"HTTP/1.1 200 OK\r\nContent-Le"[..]), false),
+                (Some(&b"HTTP/1.1 100 Continue\r\n\r\n"[..]), false),
+            ];
+            for (resp, dead) in cases {
+                let mut up = OneShot(resp);
+                let got = receive_and_buffer_response(&mut up, &cfg, None, false, false).await;
+                match got {
+                    Err(Relay::Dead) => assert!(dead, "{resp:?}: Dead"),
+                    Err(Relay::Unanswered(502)) => assert!(!dead, "{resp:?}: Unanswered(502)"),
+                    Err(other) => panic!("{resp:?}: {other:?}"),
+                    Ok(_) => panic!("{resp:?}: a response"),
+                }
+            }
+        });
     }
 
     /// B-296: adaptive は応答の Content-Length で決める（閾値以下は溜め、超える・chunked は流す）。
