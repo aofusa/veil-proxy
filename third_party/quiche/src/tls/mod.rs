@@ -145,6 +145,31 @@ unsafe extern "C" fn session_clock_cb(
     (*out_clock).tv_usec = now.subsec_micros() as _;
 }
 
+// veil: true の間に作る文脈は、TLS ライブラリの既定のグループのままにする（試験だけ。B-742）
+#[cfg(all(test, feature = "aws-lc-sys"))]
+std::thread_local! {
+    static TEST_DEFAULT_GROUPS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// veil: runs `f` with contexts keeping the TLS library's default groups
+/// (tests only).
+#[cfg(all(test, feature = "aws-lc-sys"))]
+pub(crate) fn with_default_groups<T>(f: impl FnOnce() -> T) -> T {
+    // `f` がパニックしても旗を戻す（同じスレッドで走る後ろの試験へ残さない）
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DEFAULT_GROUPS.set(false);
+        }
+    }
+
+    TEST_DEFAULT_GROUPS.set(true);
+    let _restore = Restore;
+    f()
+}
+
 impl Context {
     // Note: some vendor-specific methods are implemented by each vendor's
     // submodule (openssl-quictls / boringssl).
@@ -155,6 +180,17 @@ impl Context {
             let mut ctx = Context(ctx_raw);
 
             ctx.set_session_callback();
+
+            // veil: 試験のビルドだけ、鍵共有のグループを古典のものに絞る（B-742）。aws-lc の
+            // 既定はポスト量子のハイブリッドが先頭で ClientHello が 2 つの Initial に分かれ、
+            // upstream の試験の期待値（パケットの数・番号・大きさ）と合わない。
+            #[cfg(all(test, feature = "aws-lc-sys"))]
+            if !TEST_DEFAULT_GROUPS.get() {
+                map_result(crate::veil_ffi::sys::SSL_CTX_set1_groups_list(
+                    ctx.as_mut_ptr().cast(),
+                    c"X25519:P-256:P-384".as_ptr(),
+                ))?;
+            }
 
             ctx.load_ca_certs()?;
 

@@ -4,11 +4,14 @@
 # 入力は環境変数（IN_*）で受け取り、ここで検査してから cargo の引数にする。workflow の式（`${{ inputs.* }}`）を
 # シェルの文へ直接展開しないための入口で、検査を通らない入力では cargo を 1 度も呼ばない。
 #
-#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id）を `cache=<名前>` の形で標準出力へ出す
+#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id。使わないときは none）を
+#                       `cache=<名前>` の形で標準出力へ出す
 #   dev-check.sh run    入力を検査してから、cargo を 1 種類だけ回す
 #
 # 入力（どれも環境変数）:
-#   IN_COMMAND     test-lib | test-target | clippy | build | doc
+#   IN_COMMAND     test-lib | test-target | clippy | build | doc | quiche-lib
+#                  quiche-lib は vendoring の quiche の lib の試験（tools/release/quiche-lib-test.sh。B-742）。
+#                  feature は固定なので IN_FEATURES は空か full（workflow の既定）のまま、IN_NO_DEFAULT は false
 #   IN_FEATURES    feature の並び（コンマ区切り。空 = 既定の feature）
 #   IN_NO_DEFAULT  true | false（--no-default-features）
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
@@ -48,8 +51,8 @@ case "$mode" in
   *) die "usage: dev-check.sh plan|run" ;;
 esac
 case "$command" in
-  test-lib | test-target | clippy | build | doc) ;;
-  *) die "command must be one of test-lib, test-target, clippy, build, doc" ;;
+  test-lib | test-target | clippy | build | doc | quiche-lib) ;;
+  *) die "command must be one of test-lib, test-target, clippy, build, doc, quiche-lib" ;;
 esac
 case "$no_default" in
   true | false) ;;
@@ -71,7 +74,7 @@ fi
 filters=()
 if [ -n "$filter" ]; then
   case "$command" in
-    test-lib | test-target) ;;
+    test-lib | test-target | quiche-lib) ;;
     *) die "filter is only for the test commands" ;;
   esac
   [[ "$filter" =~ $re_filter ]] || die "filter must be test name fragments (letters, digits, '_', ':') separated by single spaces"
@@ -79,9 +82,15 @@ if [ -n "$filter" ]; then
 fi
 if [ "$repeat" -ne 1 ]; then
   case "$command" in
-    test-lib | test-target) ;;
+    test-lib | test-target | quiche-lib) ;;
     *) die "repeat is only for the test commands" ;;
   esac
+fi
+
+if [ "$command" = quiche-lib ]; then
+  if [ "$no_default" = true ] || { [ -n "$features" ] && [ "$features" != full ]; }; then
+    die "quiche-lib has a fixed feature set; leave features and no_default_features as they are"
+  fi
 fi
 
 if [ -n "$orig_lc_all_set" ]; then
@@ -99,11 +108,13 @@ if [ -n "$features" ]; then
 fi
 
 # 読むキャッシュ = 同じ種類のビルドを main で回している ci.yml のジョブの id（rust-cache の鍵の一部）。
-# 保存はしない（workflow の側で save-if: false）
+# 保存はしない（workflow の側で save-if: false）。`none` はキャッシュを使わない（workflow が rust-cache の段階を飛ばす）
 cache=test
 case "$command" in
   clippy) cache=clippy ;;
   doc) cache=docs ;;
+  # ci.yml の quiche-lib はキャッシュを持たない（リポジトリのキャッシュの上限。無しでも 1 分半ほど）
+  quiche-lib) cache=none ;;
   *)
     if [[ ",$features" == *,mesh* ]]; then
       cache=mesh
@@ -121,6 +132,9 @@ if [ "$mode" = plan ]; then
 fi
 
 case "$command" in
+  quiche-lib)
+    exec tools/release/quiche-lib-test.sh test "$repeat" "${filters[@]}"
+    ;;
   build)
     exec cargo build "${feat[@]}"
     ;;

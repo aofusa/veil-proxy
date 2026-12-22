@@ -100,8 +100,9 @@
 - BSD は上限を超える `SO_RCVBUF`/`SO_SNDBUF` を `ENOBUFS` で拒否して既定値のまま残す（Linux は黙って切り詰める）。
   失敗を無視せず通る最大値まで下げる（B-95）。負荷ツール側のソケットも同じ（取りこぼしがサーバの PTO として計測に乗る）。
   試験の補助の AF_UNIX の socketpair も同じ（NetBSD の AF_UNIX は約 230KiB まで。B-636）。
-- quiche は `third_party/quiche` の vendoring 版を `[patch.crates-io]` で使う。主な差分は「複数ストリームの STREAM フレームを
-  1 パケットへ詰める」1 行（upstream は fuzzing 時のみ。外すと小応答が 1 リクエスト 1 パケットに戻る。F-172）。
+- quiche は `third_party/quiche` の vendoring 版を path 依存の `veil-proxy-quiche` で使う（F-238）。主な差分は「複数ストリームの
+  STREAM フレームを 1 パケットへ詰める」1 行（upstream は fuzzing 時のみ。外すと小応答が 1 リクエスト 1 パケットに戻る。
+  F-172）。ストリームの送る順は quiche の lib の試験（パケットの中の STREAM フレームの順）が確かめる。
   `crate-type` は `["lib"]` だけにする（cdylib を戻すと cargo-zigbuild の macOS クロスビルドがリンクで失敗する。F-184）。
 - 静的配信のパス解決に `canonicalize()` を使わない（dirfd 相対 `openat2`/`O_RESOLVE_BENEATH`。`openat2` は seccomp 許可必須。F-153）。
   絶対シンボリックリンクは Linux=`EXDEV`・FreeBSD=`ENOTCAPABLE` で拒否されるので、その場合だけ同じディレクトリの fd の下を 1 段ずつ

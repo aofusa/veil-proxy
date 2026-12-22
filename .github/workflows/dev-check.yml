@@ -4,6 +4,7 @@
 #   gh workflow run dev-check.yml --ref <枝> -f command=test-lib -f features=full -f filter='proxy::h1::tests::'
 #   gh workflow run dev-check.yml --ref <枝> -f command=test-target -f target=standalone_e2e \
 #     -f features=full,epoll -f filter='b749_ route_preview' -f repeat=20
+#   gh workflow run dev-check.yml --ref <枝> -f command=quiche-lib -f filter='stream_reprioritize' -f repeat=20
 #
 # ci.yml・nightly・bindings の全部を回すのは統合した枝だけにし、途中の確かめ（コンパイルが通るか・足した試験が通るか・
 # 新しい試験の 20 回）はここで済ませる。
@@ -18,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: "test-lib = cargo test --lib / test-target = cargo test --test <target> / clippy（--all-targets -D warnings）/ build / doc（-D warnings）"
+        description: "test-lib = cargo test --lib / test-target = cargo test --test <target> / clippy（--all-targets -D warnings）/ build / doc（-D warnings）/ quiche-lib = vendoring の quiche の lib の試験（features は使わない）"
         type: choice
         default: test-lib
         options:
@@ -27,6 +28,7 @@ on:
           - clippy
           - build
           - doc
+          - quiche-lib
       features:
         description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd"
         type: string
@@ -83,9 +85,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: clippy
+      # vendoring の quiche の試験の入力（lock の写し・証明書）
+      - name: Prepare the vendored quiche tests
+        if: inputs.command == 'quiche-lib'
+        run: tools/release/quiche-lib-test.sh prepare
       # shared-key に ci.yml のジョブの id を渡すと、そのジョブが main で保存したキャッシュと同じ鍵になる。
-      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs のどれか）で、入力そのものではない
+      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs のどれか。quiche-lib は none でこの段階を
+      # 飛ばす）で、入力そのものではない
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.plan.outputs.cache != 'none'
         with:
           shared-key: ${{ steps.plan.outputs.cache }}
           save-if: "false"

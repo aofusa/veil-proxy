@@ -6,7 +6,7 @@ crates.io の [`quiche` 0.24.9](https://crates.io/crates/quiche/0.24.9) をそ�
 （`~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/quiche-0.24.9/` から）。
 取り込んだのは `Cargo.toml` / `COPYING` / `README.md` / `include/` / `src/` のみ。
 `deps/`（boringssl ソース 20MB）・`examples/`・`Cargo.lock`・`Cargo.toml.orig` は
-取り込んでいない。veil は quiche を `default-features = false`（Linux）または
+取り込んでいない（lib の試験が読む `examples/` の証明書は、試験の台本が取り出す。差分 18）。veil は quiche を `default-features = false`（Linux）または
 `boringssl-boring-crate`（非 Linux）で使い、どちらも `boringssl-vendored` を有効にしない
 ため `deps/boringssl` を参照しない。
 
@@ -45,6 +45,13 @@ FreeBSD 14.3 aarch64（QEMU/HVF、`tools/perf/freebsd/syscalls_per_req.sh h3_fil
 この経路は upstream の fuzzing ビルドで常用されており（複数フレームを詰めても `left` は
 `push_frame_to_pkt!` が減算するため境界は守られる）、ロジック自体は upstream 由来である。
 incremental ストリームの末尾への並べ替え（ラウンドロビン）も従来どおり行われる。
+
+試験（B-742）: upstream の `stream_round_robin`・`stream_reprioritize` はパケットごとにストリームが 1 つと決めて
+送る順を確かめるので、`src/tests.rs` ではパケットの中の STREAM フレームの順（全部の並びの一致と、後に送る物が無いこと）で
+確かめる形に直した。`b742_coalesced_stream_frames_follow_priority`（veil の試験）は、詰めたパケットの中の順が
+urgency の順・同じ urgency の非 incremental は ID の順・incremental はその後ろで送った順になることを確かめる
+（veil の HTTP/3 の応答の順がこの順に頼る）。パケットをまたぐ incremental の順の回し方は upstream の `stream_priority` が
+確かめる。
 
 ### 2. `Cargo.toml`
 
@@ -126,9 +133,7 @@ upstream の 0.29.3 の 7 コミットを 0.24.9 の上へ順に cherry-pick し
 （既定 64KiB）で上書きする）、`8215ecdd74`（qpack: fix size calculation when decoding。`octets` 0.3.6 の
 `get_huffman_decoded_with_max_length` を使うので `Cargo.toml` の `octets` を 0.3.6 以上にした）、`f61d62d94e`（h3: incrementally
 allocate state buffer for large frames）、`439795b00f`（fix: bound PathEvent queue by deferring events until path insertion）。
-上流の試験もそのまま入る（`cargo test -p veil-proxy-quiche --features aws-lc-sys --lib`。`examples/` の証明書は取り込んでいないので、
-試すときは upstream の 0.24.9 の `quiche/examples/{cert.crt,cert.key,cert-big.crt,rootca.crt}` を置く。aws-lc で動かすと
-0-RTT などの 75 件が当てる前から失敗する。当てて増えた 19 件はすべて通る）。veil 側は `path_event_next()` を受信のたびに取り出す。
+上流の試験もそのまま入る（回し方は差分 18）。veil 側は `path_event_next()` を受信のたびに取り出す。
 
 ### 8. `src/packet.rs`・`src/lib.rs`: パケット番号を飛ばす頻度（`Config::set_pn_skip_policy`、F-306、0.24.9-veil.5）
 
@@ -404,12 +409,36 @@ RESET_STREAM の ACK より前に片付くことがある。アプリケーシ�
 初期化だけ（veil の h3_file_3b の命令数は B-708 の「費用」）。upstream が FIN を書いた止められたストリームを表に入れなくなり、
 知らせたストリームを表から外し、RESET_STREAM の ACK を受け取る側の終わりの後まで覚えるようになったら外す。
 
+### 18. lib の試験を aws-lc で通し、CI の関門にする（B-742。試験のビルドと試験のコードだけ）
+
+veil が使う構成（`--no-default-features --features aws-lc-sys`）の lib の試験は、upstream の期待値が BoringSSL の既定の
+握手の形を前提にしているので、そのままでは 75 件が落ちる。製品のビルドは変えずに、次を足した。
+
+- `src/tls/mod.rs`（`#[cfg(all(test, feature = "aws-lc-sys"))]` だけ）: `Context::new` で鍵共有のグループを
+  `X25519:P-256:P-384` に絞る。aws-lc の既定はポスト量子のハイブリッド（X25519MLKEM768）が先頭で、ClientHello が 2 つの
+  Initial に分かれる（パケットの数・番号・大きさ・握手の後の輻輳窓が期待値と合わない。62 件）。`tls::with_default_groups`
+  の中で作った文脈は既定のままにする。
+- `src/tests.rs`: 詰め合わせ（差分 1）に合わせた `stream_round_robin`・`stream_reprioritize` の期待値（9 件）、BBR2 の窓の
+  期待値の aws-lc の枝（握手が BoringSSL より 8 バイト長い。12,307。4 件）、veil の試験
+  `b742_default_groups_handshake_with_two_initials`（既定のグループのまま握手が通り、最初のフライトが Initial の 2 つ）と
+  `b742_coalesced_stream_frames_follow_priority`。
+
+回し方は `tools/release/quiche-lib-test.sh`（ルートの `Cargo.lock` を写し、試験の証明書〈`examples/` の 4 つ。秘密鍵を
+含むのでリポジトリに入れない〉を upstream のパッケージから SHA-256 を照合して取り出し、このディレクトリの中から cargo を
+呼ぶ）。`ci.yml` と nightly の `quiche-lib` のジョブ、`dev-check.yml` の `command=quiche-lib` が同じ台本を呼ぶ。1 件でも
+落ちたら・走った試験が 0 件なら失敗にする。
+
 ## 追従手順
 
-quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜17 を再適用する
+quiche を更新するときは、新バージョンを同じ手順でコピーし直して上記 1〜18 を再適用する
 （`grep -n 'Coalesce STREAM frames when fuzzing' src/lib.rs` と `grep -rn 'veil:' src/`
 で該当箇所が見つかる）。
 upstream がこの挙動を既定にした場合は vendoring を撤去し `[patch.crates-io]` を消す。
+
+- `tools/release/quiche-lib-test.sh` の版（`upstream_version`）とパッケージの SHA-256（`upstream_sha256`）を新しい版に
+  書き直す。
+- quiche を直したら lib の試験を回す（手元ではビルドせず `dev-check.yml` の `command=quiche-lib`）。落ちる試験を
+  `#[ignore]` で黙らせない（外すなら理由を `#[ignore = "..."]` に書き、チケットを起こす）。
 
 ### 3. `src/crypto/boringssl.rs`（警告修正のみ・挙動不変）
 
