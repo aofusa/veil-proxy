@@ -73,6 +73,12 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と自己完結型 E2E）、
   `gh workflow run bindings.yml --ref <枝>`。手動の実行は、その枝にある workflow のファイルで走る（手動のトリガーは既定の枝の
   ファイルにも要る）。共有の計測機の列に検証を並べずに済む。
+- 途中の確かめ（コンパイルが通るか・足した試験が通るか・新しい試験の 20 回）は、全部のジョブを回さずに `dev-check.yml` で
+  1 種類の cargo の呼び出しだけを回す（F-387）: `gh workflow run dev-check.yml --ref <枝> -f command=<test-lib|test-target|clippy|build|doc>
+  -f features=<feature の並び> [-f no_default_features=true] [-f target=<試験ターゲット>] [-f filter='<試験名 …>'] [-f repeat=<1〜50>]`。
+  権限は読み取りだけで、キャッシュは main の `ci.yml` の同じ種類のジョブのものを読むだけ（保存しない）。入力は
+  `tools/release/dev-check.sh` が検査してから cargo の引数にする（workflow の式をシェルの文へ展開しない。入力を足すときも
+  この形を守る）。`ci.yml`・nightly・bindings の全部を回すのは、統合した枝だけにする。reactor に触れた変更は `full,epoll` でも回す。
 - メッシュのデータプレーン（`src/mesh/`・Proxy-Wasm のメッシュの側・`docker/Dockerfile.mesh-*`・`tools/k8s/` の台本）に触る
   変更は、main へ入れる前に kind の上の E2E を回す（F-376）:
   `gh workflow run container-security-nightly.yml --ref <枝> -f run_mesh_e2e=true`。`mesh-e2e` のジョブが、musl の

@@ -1,0 +1,109 @@
+# F-387: 手直しの確かめ用の、手動で回す 1 ジョブ。feature と試験名を指定して、cargo の 1 種類の呼び出しだけを回す。
+#
+#   gh workflow run dev-check.yml --ref <枝> -f command=clippy -f features=full,epoll
+#   gh workflow run dev-check.yml --ref <枝> -f command=test-lib -f features=full -f filter='proxy::h1::tests::'
+#   gh workflow run dev-check.yml --ref <枝> -f command=test-target -f target=standalone_e2e \
+#     -f features=full,epoll -f filter='b749_ route_preview' -f repeat=20
+#
+# ci.yml・nightly・bindings の全部を回すのは統合した枝だけにし、途中の確かめ（コンパイルが通るか・足した試験が通るか・
+# 新しい試験の 20 回）はここで済ませる。
+#
+# - 権限は読み取りだけ（秘密も使わない）
+# - 入力は環境変数で tools/release/dev-check.sh へ渡し、検査してから cargo の引数にする（式をシェルの文へ展開しない）
+# - キャッシュは main の ci.yml の同じ種類のジョブのものを読むだけで、保存しない（枝ごとのキャッシュで上限を使わない）
+name: dev-check
+run-name: "dev-check: ${{ inputs.command }} [${{ inputs.features }}] ${{ inputs.target }} ${{ inputs.filter }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "test-lib = cargo test --lib / test-target = cargo test --test <target> / clippy（--all-targets -D warnings）/ build / doc（-D warnings）"
+        type: choice
+        default: test-lib
+        options:
+          - test-lib
+          - test-target
+          - clippy
+          - build
+          - doc
+      features:
+        description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd"
+        type: string
+        default: "full"
+      no_default_features:
+        description: "--no-default-features を付ける"
+        type: boolean
+        default: false
+      target:
+        description: "test-target のときの試験ターゲット（例: standalone_e2e・integration_tests・mesh_istio_fixtures）"
+        type: string
+        default: ""
+      filter:
+        description: "試験名の絞り込み（空白区切りで複数。空 = 全部）"
+        type: string
+        default: ""
+      repeat:
+        description: "試験を繰り返す回数（1〜50。最初の失敗で止まる）"
+        type: string
+        default: "1"
+
+# ci.yml と同じ値にする。rust-cache の鍵は CARGO*・RUST* などの環境変数のハッシュを含むので、ずらすと main の
+# キャッシュに当たらない（ジョブ・段階の env にも、rust-cache の段階より前に CARGO・CC・CFLAGS・CXX・CMAKE・RUST で
+# 始まる名前を足さない）
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check the inputs
+        id: plan
+        env:
+          IN_COMMAND: ${{ inputs.command }}
+          IN_FEATURES: ${{ inputs.features }}
+          IN_NO_DEFAULT: ${{ inputs.no_default_features }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_FILTER: ${{ inputs.filter }}
+          IN_REPEAT: ${{ inputs.repeat }}
+        run: tools/release/dev-check.sh plan >> "$GITHUB_OUTPUT"
+      - name: Install build deps
+        run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      # shared-key に ci.yml のジョブの id を渡すと、そのジョブが main で保存したキャッシュと同じ鍵になる。
+      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs のどれか）で、入力そのものではない
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ steps.plan.outputs.cache }}
+          save-if: "false"
+      # kTLS の場合が黙って飛ばされないよう、カーネルの tls モジュールを読み込む（nightly の standalone-e2e と同じ）
+      - name: Load the kernel tls module (kTLS cases must run)
+        run: |
+          sudo modprobe tls
+          echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
+          if ! tr ' ' '\n' < /proc/sys/net/ipv4/tcp_available_ulp | grep -qx tls; then
+            echo "::error::the kernel tls ULP is not available (tcp_available_ulp lacks tls); kTLS cases would be skipped"
+            exit 1
+          fi
+      - name: Run
+        env:
+          IN_COMMAND: ${{ inputs.command }}
+          IN_FEATURES: ${{ inputs.features }}
+          IN_NO_DEFAULT: ${{ inputs.no_default_features }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_FILTER: ${{ inputs.filter }}
+          IN_REPEAT: ${{ inputs.repeat }}
+          # 前提を満たさない試験（Landlock・kTLS）を、飛ばさずに失敗させる（ci.yml・nightly と同じ）
+          VEIL_E2E_REQUIRE_KTLS: "1"
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
+        run: tools/release/dev-check.sh run

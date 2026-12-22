@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# dev-check.yml（手動で回す 1 ジョブの確かめ。F-387）の中身。
+#
+# 入力は環境変数（IN_*）で受け取り、ここで検査してから cargo の引数にする。workflow の式（`${{ inputs.* }}`）を
+# シェルの文へ直接展開しないための入口で、検査を通らない入力では cargo を 1 度も呼ばない。
+#
+#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id）を `cache=<名前>` の形で標準出力へ出す
+#   dev-check.sh run    入力を検査してから、cargo を 1 種類だけ回す
+#
+# 入力（どれも環境変数）:
+#   IN_COMMAND     test-lib | test-target | clippy | build | doc
+#   IN_FEATURES    feature の並び（コンマ区切り。空 = 既定の feature）
+#   IN_NO_DEFAULT  true | false（--no-default-features）
+#   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
+#   IN_FILTER      試験名の絞り込み（空白区切りで複数。空 = 全部）
+#   IN_REPEAT      試験を繰り返す回数（1〜50。最初の失敗で止まる）
+set -euo pipefail
+
+mode="${1:-}"
+command="${IN_COMMAND:-test-lib}"
+features="${IN_FEATURES:-}"
+no_default="${IN_NO_DEFAULT:-false}"
+target="${IN_TARGET:-}"
+filter="${IN_FILTER:-}"
+repeat="${IN_REPEAT:-1}"
+
+die() {
+  echo "::error::dev-check: $*" >&2
+  exit 2
+}
+
+# 正規表現は変数に置く（`[[ =~ ]]` の右辺を引用符で囲むと文字どおりの比較になる）。どれも文字列の全体に当てるので、
+# 改行・空白・シェルの記号を含む入力はここで落ちる
+re_features='^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$'
+re_target='^[A-Za-z0-9_]+$'
+re_filter='^[A-Za-z0-9_:]+( [A-Za-z0-9_:]+)*$'
+re_repeat='^[0-9]{1,2}$'
+
+case "$mode" in
+  plan | run) ;;
+  *) die "usage: dev-check.sh plan|run" ;;
+esac
+case "$command" in
+  test-lib | test-target | clippy | build | doc) ;;
+  *) die "command must be one of test-lib, test-target, clippy, build, doc" ;;
+esac
+case "$no_default" in
+  true | false) ;;
+  *) die "no_default_features must be true or false" ;;
+esac
+if [ -n "$features" ] && ! [[ "$features" =~ $re_features ]]; then
+  die "features must be a comma-separated list of feature names"
+fi
+if ! [[ "$repeat" =~ $re_repeat ]] || [ "$((10#$repeat))" -lt 1 ] || [ "$((10#$repeat))" -gt 50 ]; then
+  die "repeat must be a number from 1 to 50"
+fi
+repeat="$((10#$repeat))"
+if [ "$command" = test-target ]; then
+  [[ "$target" =~ $re_target ]] || die "target must be the name of a test target (tests/<name>.rs)"
+  [ -f "tests/$target.rs" ] || die "tests/$target.rs does not exist"
+elif [ -n "$target" ]; then
+  die "target is only for the test-target command"
+fi
+filters=()
+if [ -n "$filter" ]; then
+  case "$command" in
+    test-lib | test-target) ;;
+    *) die "filter is only for the test commands" ;;
+  esac
+  [[ "$filter" =~ $re_filter ]] || die "filter must be test name fragments (letters, digits, '_', ':') separated by single spaces"
+  read -r -a filters <<<"$filter"
+fi
+if [ "$repeat" -ne 1 ]; then
+  case "$command" in
+    test-lib | test-target) ;;
+    *) die "repeat is only for the test commands" ;;
+  esac
+fi
+
+feat=()
+if [ "$no_default" = true ]; then
+  feat+=(--no-default-features)
+fi
+if [ -n "$features" ]; then
+  feat+=(--features "$features")
+fi
+
+# 読むキャッシュ = 同じ種類のビルドを main で回している ci.yml のジョブの id（rust-cache の鍵の一部）。
+# 保存はしない（workflow の側で save-if: false）
+cache=test
+case "$command" in
+  clippy) cache=clippy ;;
+  doc) cache=docs ;;
+  *)
+    if [[ ",$features" == *,mesh* ]]; then
+      cache=mesh
+    elif [ "$no_default" = true ]; then
+      cache=feature-sets
+    fi
+    ;;
+esac
+
+if [ "$mode" = plan ]; then
+  echo "dev-check: command=$command features=${features:-<default>} no_default_features=$no_default" \
+    "target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
+  echo "cache=$cache"
+  exit 0
+fi
+
+case "$command" in
+  build)
+    exec cargo build "${feat[@]}"
+    ;;
+  clippy)
+    exec cargo clippy --all-targets "${feat[@]}" -- -D warnings
+    ;;
+  doc)
+    RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps "${feat[@]}"
+    ;;
+  test-lib)
+    sel=(--lib)
+    ;;
+  test-target)
+    sel=(--test "$target")
+    ;;
+esac
+
+log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-check.log"
+cargo test "${sel[@]}" "${feat[@]}" --no-run
+i=1
+while [ "$i" -le "$repeat" ]; do
+  echo "::group::dev-check: run $i of $repeat"
+  if ! cargo test "${sel[@]}" "${feat[@]}" -- "${filters[@]}" 2>&1 | tee "$log"; then
+    echo "::endgroup::"
+    die "run $i of $repeat failed"
+  fi
+  echo "::endgroup::"
+  # 絞り込みに当たる試験が 1 件も無いまま緑にしない
+  grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || die "no test ran (run $i of $repeat)"
+  i=$((i + 1))
+done
+echo "dev-check: $repeat of $repeat runs passed"
