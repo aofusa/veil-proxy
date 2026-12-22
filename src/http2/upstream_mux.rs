@@ -966,7 +966,8 @@ fn gated_data(
 /// 詰め物つきの DATA（`payload` は長さの 1 バイト・中身・詰め物。デコーダが長さを確かめてある）。
 ///
 /// 詰め物と長さの 1 バイトもウィンドウを使う（RFC 9113 §6.9.1）。溜めないので、受けた時点で渡したものとして返す
-/// （返さないと、詰め物を付ける上流は、詰め物の累計がウィンドウに達したところで送れなくなる。B-790）。
+/// （返さないと、詰め物の累計がウィンドウの半分〈ストリーム 128 KiB・接続 2 MiB〉を超えると、上流が送れなくなり、応答が止まり得る。
+/// B-790）。
 #[cold]
 fn padded_data(g: &mut Inner, stream_id: u32, end_stream: bool, mut payload: Vec<u8>) {
     let pad = payload.first().copied().unwrap_or(0) as usize;
@@ -3321,6 +3322,8 @@ mod tests {
             assert!(b790_resets(&seen).is_empty(), "a full window is allowed");
             let mut out = Vec::new();
             p.enc.encode_data_into(&mut out, ids[STREAMS], b"y", false);
+            // 超過に気づくのは次の周回になり得る（表の並びによる）ので、PING の返事でもう 1 周させる
+            out.extend_from_slice(&p.enc.encode_ping(b"b790last", false));
             p.s.write_all(&out).unwrap();
             loop {
                 match p.read_frame() {
@@ -3513,8 +3516,8 @@ mod tests {
         srv.join().unwrap();
     }
 
-    /// B-790: 詰め物の分はすぐ返す（返さないと、詰め物を付ける上流は、ストリームは累計 256 KiB、接続は累計 4 MiB の
-    /// 詰め物で送れなくなる）
+    /// B-790: 詰め物の分はすぐ返す（返さないと、詰め物の累計がウィンドウの半分〈ストリーム 128 KiB・接続 2 MiB〉を超えると、
+    /// 上流が送れなくなり、応答が止まり得る）
     #[test]
     // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
@@ -3999,6 +4002,8 @@ mod tests {
             let mut out = Vec::new();
             p.enc
                 .encode_data_into(&mut out, ids[FULL_STREAMS + 2], b"y", false);
+            // 超過に気づくのは次の周回になり得る（表の並びによる）ので、PING の返事でもう 1 周させる
+            out.extend_from_slice(&p.enc.encode_ping(b"b790last", false));
             p.s.write_all(&out).unwrap();
             loop {
                 if let Frame::GoAway { error_code, .. } = p.read_frame() {
