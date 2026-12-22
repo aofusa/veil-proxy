@@ -1581,7 +1581,7 @@ fn refused_h2(c: &mut TcpStream, declared: bool, closed: Receiver<()>) -> Got {
                 }
                 3 => break 'io,
                 4 if flags & 1 == 0 => {
-                    for s in p.chunks_exact(6) {
+                    for s in p.chunks(6).filter(|s| s.len() == 6) {
                         if u16::from_be_bytes([s[0], s[1]]) == 4 {
                             let v = i64::from(u32::from_be_bytes([s[2], s[3], s[4], s[5]]));
                             stream += v - initial;
