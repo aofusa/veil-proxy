@@ -1485,7 +1485,10 @@ async fn copy_resp_body<W: AsyncWriteRentExt>(
                     let b: Vec<u8> = Vec::with_capacity(READ_CHUNK);
                     let (r, b) = up.read(b).await;
                     match r {
-                        Ok(0) => break,
+                        // B-775: TLS は close_notify を受けた EOF だけが本文の終わり（F-282 と同じ）。受けずに切れたら
+                        // 切り詰めなので、終わりのチャンクを書かずに失敗にする（平文の `eof_was_clean` は常に真）
+                        Ok(0) if up.eof_was_clean() => break,
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(n) => rbuf.extend_from_slice(&b[..n]),
                         Err(e) => return Err(e),
                     }
@@ -2255,6 +2258,53 @@ mod tests {
         assert_eq!(buffered_body(&acc, Framing::Length(6)), None);
         let acc = BytesMut::from(&b"0\r\n\r\n"[..]);
         assert_eq!(buffered_body(&acc, Framing::Chunked), Some(5));
+    }
+
+    /// 長さの無い応答を返す上流（TLS。`close_notify` を送るかを選ぶ）か平文の上流（`None`）への要求を HTTP/1.1 の下流で
+    /// 中継して、下流に届いたバイトを返す
+    fn b775_downstream(close_notify: Option<bool>) -> Vec<u8> {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        let m = match close_notify {
+            Some(clean) => {
+                let (addr, cert) = crate::test_tls_upstream::upstream(1, REPLY, clean);
+                testing::mesh(Opts {
+                    upstream: Some(addr),
+                    tls: Some(testing::upstream_tls(cert)),
+                    ..Opts::default()
+                })
+            }
+            None => testing::mesh(Opts {
+                upstream: Some(testing::upstream(1, Some(REPLY))),
+                ..Opts::default()
+            }),
+        };
+        crate::runtime::block_on(async move {
+            testing::h1_raw(
+                &m.ctx,
+                b"GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+            )
+            .await
+        })
+    }
+
+    /// B-775: 長さの無い応答の本文の途中で上流の TLS が close_notify 無しに切れたら、終わりのチャンクを書かずに閉じる
+    /// （下流から切り詰めが分かる）。close_notify の後の EOF と平文の上流の EOF は、終わりのチャンクで完了にする
+    #[test]
+    fn b775_truncated_until_close_body_is_not_completed() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const END: &[u8] = b"0\r\n\r\n";
+        for (close_notify, complete) in [(Some(false), false), (Some(true), true), (None, true)] {
+            let got = b775_downstream(close_notify);
+            let text = String::from_utf8_lossy(&got);
+            assert!(
+                got.starts_with(b"HTTP/1.1 200 ") && text.contains("5\r\nhello\r\n"),
+                "{close_notify:?}: {text:?}"
+            );
+            assert_eq!(got.ends_with(END), complete, "{close_notify:?}: {text:?}");
+        }
     }
 
     /// B-661: TLS の上流が keep-alive の応答と close_notify を 1 回の書き込みで送り、TCP は開けたままにしたとき、次の要求は

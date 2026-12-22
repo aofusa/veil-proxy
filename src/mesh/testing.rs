@@ -48,6 +48,8 @@ pub(crate) struct Opts {
     /// クラスタのただ 1 つのエンドポイント（`None` なら空。使える上流が無い 503 になる）
     pub(crate) upstream: Option<SocketAddr>,
     pub(crate) proto: UpstreamProto,
+    /// 上流を TLS にする（`None` は平文）
+    pub(crate) tls: Option<Arc<UpstreamTls>>,
     /// 外れ値検出（`consecutive_5xx`・`consecutive_gateway`。0 は使わない）
     pub(crate) consecutive_5xx: u32,
     pub(crate) consecutive_gateway: u32,
@@ -65,6 +67,7 @@ impl Default for Opts {
             filters: Vec::new(),
             upstream: None,
             proto: UpstreamProto::Http1,
+            tls: None,
             consecutive_5xx: 5,
             consecutive_gateway: 0,
             abort: None,
@@ -84,7 +87,7 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
         connect_timeout: Duration::from_secs(5),
         bind: None,
         tls_matches: Vec::new(),
-        tls_default: None,
+        tls_default: o.tls,
         auto_sni: false,
         proto: o.proto,
         idle_timeout: Duration::from_secs(60),
@@ -428,6 +431,54 @@ fn serve_h2_upstream(mut s: std::net::TcpStream) {
             return;
         }
     }
+}
+
+/// `cert` を信頼する上流の TLS の設定（`crate::test_tls_upstream` の相手）
+pub(crate) fn upstream_tls(cert: rustls::pki_types::CertificateDer<'static>) -> Arc<UpstreamTls> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::tls_provider::provider::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    Arc::new(UpstreamTls {
+        sni: "localhost".into(),
+        san_matchers: Vec::new(),
+        tcp: cfg.clone(),
+        h1: cfg.clone(),
+        h2: cfg,
+        mesh_mtls: false,
+        transport: None,
+        principal: None,
+        trust_gen: super::identity::trust_generation(),
+        regen: Default::default(),
+    })
+}
+
+/// HTTP/1.1 の接続を 1 本張ってメッシュ（`super::http1::serve`）へ `req` を送り、メッシュが閉じるまでに届いたバイトを
+/// そのまま返す（`req` は `connection: close` を付ける）
+pub(crate) async fn h1_raw(ctx: &Arc<ConnCtx>, req: &'static [u8]) -> Vec<u8> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (d, ctx) = (done.clone(), ctx.clone());
+    crate::runtime::spawn(async move {
+        super::http1::serve(rt(s), Vec::new(), ctx).await;
+        d.set(true);
+    });
+    let mut c = rt(c);
+    assert!(c.write_all(Bytes::from_static(req)).await.0.is_ok());
+    let mut buf = Vec::new();
+    while !read_more(&mut c, &mut buf).await {}
+    drop(c);
+    wait_done(&done).await;
+    buf
 }
 
 /// 上流の 503（本文なし）

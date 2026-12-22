@@ -415,3 +415,12 @@ mod legacy_bin_tests;
 // B-808: 時間に敏感な単体試験の、止まりの見張りとやり直し（試験だけ）
 #[cfg(test)]
 mod test_timing;
+
+// B-775: close_notify の有無を選べる TLS の上流の代わり（試験だけ）
+#[cfg(all(
+    test,
+    any(feature = "api", feature = "mesh-istio", feature = "mesh-linkerd")
+))]
+// 理由付き allow: 試験の上流を同期のソケットとスレッドで作る（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+mod test_tls_upstream;
