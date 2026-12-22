@@ -847,13 +847,38 @@ fn run_early_response_and_close(kind: Kind) {
     }
 }
 
+/// RST で閉じる。unix は `SO_LINGER` 0 で確実に出す（未読を残した close が FIN になる OS がある）。Windows は未読を残して
+/// 閉じると RST になる
+fn close_with_reset(s: TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: 有効なソケット fd と、正しい大きさの `linger`
+        let r = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0);
+    }
+    drop(s);
+}
+
 /// 上流が応答の途中でリセットする: クライアントには close_notify の無い終わり（切り詰め）に見える
 fn run_upstream_reset(kind: Kind) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, "");
     let log = || relay.veil.log();
 
-    // 1. 読み取りがリセットを受け取る。未読を残して閉じると RST になる
+    // 1. 読み取りがリセットを受け取る
     let mut c = Duplex::connect(relay.l4, b"");
     let mut up = accept(&l);
     c.send(b"unread");
@@ -861,7 +886,7 @@ fn run_upstream_reset(kind: Kind) {
     up.write_all(b"part").unwrap();
     c.run_until("a part of the response", &log, |c| c.got.len() == 4);
     c.may_cut = true;
-    drop(up);
+    close_with_reset(up);
     c.run_until("the reset", &log, |c| c.closed || c.ended);
     assert!(!c.closed, "a reset looked like a clean end\n{}", log());
 
@@ -878,7 +903,7 @@ fn run_upstream_reset(kind: Kind) {
         Err(e) => panic!("upstream write: {e}"),
     });
     c.may_cut = true;
-    drop(up);
+    close_with_reset(up);
     std::thread::sleep(GAP);
     c.send(b"after the reset");
     std::thread::sleep(GAP);
