@@ -205,10 +205,13 @@ mod tests {
 
     fn uring_unavailable() -> bool {
         #[cfg(veil_rt_uring)]
-        if crate::runtime::IoUring::new(8, 0).is_err() {
-            return true;
+        {
+            crate::runtime::IoUring::new(8, 0).is_err()
         }
-        false
+        #[cfg(not(veil_rt_uring))]
+        {
+            false
+        }
     }
 
     /// B-777: 応答の窓は送り終えるまで始まらず、再試行で送り直しても延びない。引き継いだ窓が切れても、その上流の失敗にしない
