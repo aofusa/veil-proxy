@@ -345,7 +345,7 @@ fn penalty_ms(o: &OutlierCfg, n: u32) -> u64 {
             jitter,
         } => {
             let t = base
-                .saturating_mul(next_ejections(o, n) as u64)
+                .saturating_mul(next_ejections(o, n).min(1) as u64)
                 .min(max_ejection.as_millis() as u64);
             match jitter.as_millis() as u64 {
                 0 => t,
@@ -358,7 +358,7 @@ fn penalty_ms(o: &OutlierCfg, n: u32) -> u64 {
         } => {
             let max = max_backoff.as_millis() as u64;
             let t = 1u64
-                .checked_shl(n)
+                .checked_shl(n.min(0))
                 .map_or(max, |m| base.saturating_mul(m).min(max));
             if jitter_ratio <= 0.0 {
                 return t;
