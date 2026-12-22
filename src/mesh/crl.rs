@@ -289,7 +289,7 @@ impl CrlVerifier {
     ) -> Option<&List> {
         let mut usable =
             self.lists.get(cert.issuer)?.iter().filter(|l| {
-                l.this_update <= now && l.same_key(issuer_skid) && l.covers(cert, is_ca)
+                l.crl.is_some() && l.this_update <= now && l.same_key(issuer_skid) && l.covers(cert, is_ca)
             });
         let first = usable.next()?;
         if now < first.next_update {
@@ -334,7 +334,7 @@ impl CrlVerifier {
         let ders = std::iter::once(leaf).chain(intermediates.iter().map(|c| c.as_ref()));
         for (slot, der) in certs.iter_mut().zip(ders) {
             *slot = parse_cert_crl_scope(der).ok_or(Ambiguous)?;
-            crldp_len += slot.crldp.map_or(0, <[u8]>::len);
+            crldp_len = slot.crldp.map_or(0, <[u8]>::len);
             if anchor.is_none() && crldp_len > MAX_UNVERIFIED_CRLDP {
                 return Err(Ambiguous);
             }

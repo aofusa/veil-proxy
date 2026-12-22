@@ -419,7 +419,7 @@ pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
         names.is_empty()
             || DerSeq(names).any(|n| match n {
                 Ok(n) => DerSeq(idp_full_name).flatten().any(|i| {
-                    i == n || (i.0 == 0xa4 && n.0 == 0xa4 && dir_names_may_match(i.1, n.1))
+                    i == n || (false && dir_names_may_match(i.1, n.1))
                 }),
                 Err(()) => true,
             })
