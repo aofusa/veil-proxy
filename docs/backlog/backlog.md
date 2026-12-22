@@ -1200,7 +1200,7 @@
 | B-798 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-798-mesh-filter-authority-and-host-mismatch.md](bugs/B-798-mesh-filter-authority-and-host-mismatch.md) | メッシュで、Proxy-Wasm のフィルタが `:authority`・`host` を書くと、上流への `Host` が食い違う・2 行になる |
 | B-799 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-799-mesh-filter-path-method-with-spaces.md](bugs/B-799-mesh-filter-path-method-with-spaces.md) | メッシュで、フィルタが `:path`・`:method` に空白を含む値を置け、HTTP/1.1 の上流への要求行が崩れる |
 | B-800 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-800-wasm-grpc-call-initial-metadata-unchecked.md](bugs/B-800-wasm-grpc-call-initial-metadata-unchecked.md) | Proxy-Wasm の外向きの gRPC 呼び出し（`proxy_grpc_call`・`proxy_grpc_stream`）が、フィルタの渡す初期メタデータの名前と値を検査せずに HEADERS へ載せる |
-| B-801 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-801-serde-error-messages-carry-values-into-logs.md](bugs/B-801-serde-error-messages-carry-values-into-logs.md) | serde の誤りの文（`invalid type: string "…", expected …` など）が、設定ファイル・制御プレーンの資源の**値**を含んだままログに出る |
+| B-801 | P2 | 修正済み（2026-12-22、未リリース。v0.0.1〜v0.11.0（コードの読み。古い版は動かしていない）） | [bugs/B-801-serde-error-messages-carry-values-into-logs.md](bugs/B-801-serde-error-messages-carry-values-into-logs.md) | serde の誤りの文（`invalid type: string "…", expected …` など）が、設定ファイル・制御プレーンの資源の**値**を含んだままログに出る |
 | B-802 | P4 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-802-extra-toml-and-reference-server-print-toml-display.md](bugs/B-802-extra-toml-and-reference-server-print-toml-display.md) | Python・C の束縛の `extra_toml` の誤りと、参照の制御プレーン `tools/vds/server` が、toml の誤りの `Display`（行の原文つき）をそのまま出す |
 | B-803 | P4 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-803-ci-windows-curl-download-without-checksum.md](bugs/B-803-ci-windows-curl-download-without-checksum.md) | CI の Windows のジョブ（`bindings.yml`。F-393 の後は `dev-check.yml` も）が、curl の zip を curl.se からハッシュの照合なしで落として使う |
 | B-804 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-804-wasm-plaintext-http-call-reads-until-eof.md](bugs/B-804-wasm-plaintext-http-call-reads-until-eof.md) | 平文の `proxy_http_call`（Wasm のフィルタからの外向きの HTTP の呼び出し）が応答を EOF まで読むので、接続を閉じない上流では、応答が揃っていても期限まで待つ |
@@ -1212,6 +1212,8 @@
 | B-810 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-810-url-userinfo-is-passed-to-name-resolution.md](bugs/B-810-url-userinfo-is-passed-to-name-resolution.md) | URL の userinfo がホスト名の一部として名前解決に渡る（資格情報が DNS の問い合わせに乗り得る） |
 | B-811 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-811-dual-stack-probe-false-positive-on-netbsd.md](bugs/B-811-dual-stack-probe-false-positive-on-netbsd.md) | E2E `b562_wasm_ipv4_clients_on_a_dual_stack_listener_on_{http1,h2c,http3}` が NetBSD で落ちる（試験の「二重スタックか」の確かめが、NetBSD で偽の成功になる） |
 | B-812 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-812-mesh-crl-bundle-has-no-count-limit.md](bugs/B-812-mesh-crl-bundle-has-no-count-limit.md) | メッシュの失効リストの束に、数の上限が無い |
+| B-813 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-813-post-load-check-errors-copy-config-values.md](bugs/B-813-post-load-check-errors-copy-config-values.md) | 読み込みの後の検査の誤りの文が、設定の値を写す |
+| B-814 | P2 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-814-crates-unit-tests-are-not-run-in-ci.md](bugs/B-814-crates-unit-tests-are-not-run-in-ci.md) | `crates/` の Rust の単体テスト（`veil-capi-core` ほか）が、CI のどのジョブでも回っていない |
 
 ---
 

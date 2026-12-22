@@ -172,6 +172,10 @@
 - URL を文に入れるときは `config::without_userinfo` を通す。authority を切り出さず最後の `@` まで伏せる（パスワードは `/?#` を
   含み得る。B-779）。
 - PEM の誤りは `tls_reload::pem_error_text` で文にする（`Display`・`Debug` はファイルのバイトを含む。B-779）。
+- serde の誤りの文（`toml::de::Error::message()`・`serde_json::Error` の `Display`）は値を写す。ログ・誤りの文に入れる前に
+  `config::without_values`（serde_json は `config::json_without_values`）を通す。誤りどうしの比較は生の文のまま。
+  `Deserialize` の手書きの実装の `custom` の文には値を入れない（B-801）。
+  serde の後の検査の文は `without_values` を通らないので、値を入れないことは、文を書く側が守る。
 - 設定・VDS 由来の URL をログ・誤りの文に出すときは `config::shown_url`（伏せ字 + `shown`）、管理 API の JSON へは
   `config::without_userinfo` を通す（`shown_url` は 256 バイトまで）。名前は `shown`（64 バイト）、パスを含む読み込みの誤りの文は全体を `config::load_text`（1 行・4,096 バイト。
   `\` は Windows のパスのためにそのまま）に通す。ホスト名にも URL の userinfo と改行が入り得る（`ProxyTarget::parse`・
