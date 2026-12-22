@@ -308,19 +308,23 @@ pub(super) async fn handle_sendfile(
     );
 
     // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
+    // B-746: フィルタが `connection: close` を書いたら、応答の後に閉じる
     #[cfg(feature = "wasm")]
-    let mut header_buf =
+    let (mut header_buf, client_wants_close) = if wasm_modules.is_empty() {
+        (header_buf, client_wants_close)
+    } else {
         match h1_wasm_response_head::<false, false>(header_buf, response_status, &wasm_modules)
             .await
         {
-            Ok(h) => h,
+            Ok(h) => (h, client_wants_close || wasm_modules.close_requested()),
             Err(resp) => {
                 return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
                     .await
                     // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
                     .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
             }
-        };
+        }
+    };
     #[cfg(not(feature = "wasm"))]
     let mut header_buf = header_buf;
 
@@ -978,7 +982,8 @@ pub(super) fn build_h1_static_head(
 ///
 /// ステータス行と本文の区切り（`Content-Length`・`Transfer-Encoding`・`Connection`）は元のまま残し、モジュールには
 /// 変えさせない（送る本文と食い違うと接続が壊れる。以前の静的配信は 206・304 でも 200 に作り直し、`Content-Length` を
-/// 二重に付けていた。B-268）。
+/// 二重に付けていた。B-268）。フィルタが `connection: close` を書いた閉じる求めは `wasm_modules.close_requested()` で分かる
+/// （B-746。`Connection: close` は呼び出し元が書く）。
 ///
 /// モジュールがローカルレスポンスを返した（`send_local_response`、または `failure_policy` で拒否した）ら `Err` で返す。
 /// 呼び出し元は元の応答の代わりにそれを送る（B-300。以前は捨てて元の応答を送っていた）。

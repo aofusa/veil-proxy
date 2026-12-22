@@ -576,7 +576,17 @@
 - ローカル応答の枠付けは書き手が送る本文から決める。ホスト（`local_response_headers`）が `content-length`・`transfer-encoding`・
   `keep-alive`・`proxy-connection`・`upgrade`・`te`・`trailer`・`connection` を 1 か所で捨て、`connection` の token `close` だけを
   `LocalResponse::close`（閉じる求め）として残す。HTTP/1.1 の書き手は `Connection: close` を書いて応答の後に閉じ、HTTP/2・HTTP/3
-  は見ない。書き手でモジュールの値を探さない（B-736）。転送する要求・応答のヘッダの表の操作には、まだこの規則が無い（B-746）。
+  は見ない。書き手でモジュールの値を探さない（B-736）。転送する要求・応答のヘッダの表の操作の規則は次の項（B-746）。
+- Proxy-Wasm のフィルタが転送する要求・応答の枠付けと接続の扱いは、ホストが決める。守りは、エンジンが context からヘッダの表を取り戻す
+  1 か所（`HttpContext::take_request_headers`・`take_response_headers`）で、書き手ごとに直さない。表を取り戻す所を足すときは
+  `mem::take` を直に書かず、この 2 つを使う。対象の名前を足すのは `context::is_framing_name` だけ。効かせる書き込みは、応答の
+  `connection: close`（閉じる求め）・要求の `upgrade` を消すこと・要求の `te: trailers` の 3 つ（B-746）。
+- `handle_requests`（HTTP/1.1 の要求のループ）に、機能の誤りの応答を書く `.await` を足さない。結果を既にある枝の形（ローカル応答）に
+  替える同期の `#[cold]` の関数に出す（B-746）。
+- 要求ごとの控えを使い回す構造（`HttpContext`・`RequestSessions`）に足したら、空へ戻す所・表を置き直す所のすべてで捨て、後始末を
+  外した変異で赤になる試験を置く（残すと、次の要求に別の要求のヘッダが見える。B-746 の変異 2 で実際に見えた）。
+- HTTP/1.1 のアップグレードの要求は、本文の後ろを切り分けずに持っている。後から普通の要求に戻す経路は、先に `split_after_body` で
+  切り分ける（切らないと、後ろの次の要求を経路と検査を通さずに上流へ渡す。B-746）。
 
 ## プロトコル準拠・vendoring の差分
 
