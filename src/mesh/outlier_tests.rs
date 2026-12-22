@@ -3,7 +3,6 @@
 
 use super::l7::ConnCtx;
 use super::model::*;
-use crate::http2::upstream_mux::{H2Mux, UpResp};
 use bytes::Bytes;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -224,7 +223,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// HTTP/1.1 のクライアント: 見出しと本文の最初の断片を送り、上流に届いたら `end` の形で終わらせ、応答のステータスを返す
-fn h1_client(mut c: TcpStream, end: End, chunked: bool, seen: Receiver<()>) -> u16 {
+fn h1_client(c: &mut TcpStream, end: End, chunked: bool, seen: Receiver<()>) -> u16 {
     let (length, part) = if chunked {
         let mut b = format!("{:x}\r\n", PART.len()).into_bytes();
         b.extend_from_slice(PART);
@@ -272,32 +271,62 @@ fn h1_client(mut c: TcpStream, end: End, chunked: bool, seen: Receiver<()>) -> u
         .unwrap_or_else(|| panic!("no response: {text:?}"))
 }
 
-/// HTTP/2 のクライアント: [`h1_client`] と同じ。応答のヘッダが無ければ 0
-async fn h2_client(mux: &H2Mux, end: End, declared: bool, seen: Receiver<()>) -> u16 {
-    let headers: &[(&[u8], &[u8])] = if declared {
-        &[(b"content-length", DECLARED)]
-    } else {
-        &[]
-    };
-    let st = mux
-        .open(b"POST", b"/", b"svc", headers.iter().copied(), false)
-        .expect("a stream");
-    let body = st.req_tx.as_ref().unwrap();
-    body.send(Bytes::from_static(PART)).await.unwrap();
-    until("the body reaches the upstream", || seen.try_recv().is_ok()).await;
+/// HTTP/2 のクライアント: [`h1_client`] と同じ。応答のヘッダが無ければ 0。接続を閉じるのは呼び手（切断もクライアントの側の
+/// 終わりなので、混ぜない）。上流向けの多重化（`H2Mux`）は `content-length` を送らないので、フレームを直接書く
+fn h2_client(c: &mut TcpStream, end: End, declared: bool, seen: Receiver<()>) -> u16 {
+    use crate::http2::frame::FrameEncoder;
+    use crate::http2::hpack::{HpackDecoder, HpackEncoder};
+    use crate::http2::settings::defaults;
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let mut fields: Vec<(&[u8], &[u8], bool)> = vec![
+        (b":method", b"POST", false),
+        (b":scheme", b"http", false),
+        (b":path", b"/", false),
+        (b":authority", b"svc", false),
+    ];
+    if declared {
+        fields.push((b"content-length", DECLARED, false));
+    }
+    let block = HpackEncoder::new(4096).encode(&fields).unwrap();
+    let mut out = defaults::CONNECTION_PREFACE.to_vec();
+    out.extend_from_slice(&enc.encode_settings(&[], false));
+    enc.encode_headers_into(&mut out, 1, &block, false, true, None);
+    enc.encode_data_into(&mut out, 1, PART, false);
+    c.write_all(&out).unwrap();
+    seen.recv_timeout(WAIT)
+        .expect("the body reaches the upstream");
     if end == End::Client {
-        // 捨てるとストリームをリセットする
+        c.write_all(&enc.encode_rst_stream(1, 0x8)).unwrap();
         return 0;
     }
+    c.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
     for _ in 0..40 {
         if end == End::Upstream {
-            let _ = body.send(Bytes::from_static(PART)).await;
+            let mut data = Vec::new();
+            enc.encode_data_into(&mut data, 1, PART, false);
+            c.write_all(&data).unwrap();
         }
-        let r = crate::runtime::timeout(Duration::from_millis(500), st.resp_rx.recv()).await;
-        match r {
-            Ok(Some(UpResp::Head { status, .. })) => return status,
-            Ok(_) => break,
-            Err(_) => {}
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(_) => continue,
+        }
+        // フレーム（長さ 3 バイト・種類・フラグ・ストリーム 4 バイト）を順に見て、応答の HEADERS（種類 1）を探す
+        while got.len() >= 9 {
+            let len = u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize;
+            if got.len() < 9 + len {
+                break;
+            }
+            let frame: Vec<u8> = got.drain(..9 + len).collect();
+            if frame[3] == 1 {
+                let fields = HpackDecoder::new(4096).decode(&frame[9..]).unwrap();
+                let status = fields.iter().find(|f| f.name.as_ref() == b":status");
+                let status = status.expect("a status");
+                return std::str::from_utf8(&status.value).unwrap().parse().unwrap();
+            }
         }
     }
     0
@@ -328,31 +357,31 @@ fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
     let status = crate::runtime::block_on(async move {
         let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let d = done.clone();
-        let status = if down_h2 {
-            crate::runtime::spawn(async move {
+        crate::runtime::spawn(async move {
+            if down_h2 {
                 super::h2::serve(rt(s), Vec::new(), ctx).await;
-                d.set(true);
-            });
-            let closer = c.try_clone().unwrap();
-            let mux = H2Mux::start(rt(c), false, Duration::from_secs(60));
-            let status = h2_client(&mux, end, declared, seen).await;
-            // 要求のタスクが結果を渡すのを待ってから接続を閉じる（接続の切断もクライアントの終わりなので、混ぜない）
-            until("the request ends", || {
-                state.active.load(Ordering::Relaxed) == 0
-            })
-            .await;
-            let _ = closer.shutdown(Shutdown::Both);
-            until("the client connection ends", || mux.is_dead()).await;
-            status
-        } else {
-            let client = std::thread::spawn(move || h1_client(c, end, !declared, seen));
-            crate::runtime::spawn(async move {
+            } else {
                 super::http1::serve(rt(s), Vec::new(), ctx).await;
-                d.set(true);
-            });
-            until("the client ends", || client.is_finished()).await;
-            client.join().unwrap()
-        };
+            }
+            d.set(true);
+        });
+        let client = std::thread::spawn(move || {
+            let mut c = c;
+            let status = if down_h2 {
+                h2_client(&mut c, end, declared, seen)
+            } else {
+                h1_client(&mut c, end, !declared, seen)
+            };
+            (c, status)
+        });
+        until("the client ends", || client.is_finished()).await;
+        let (c, status) = client.join().unwrap();
+        // 要求が結果を渡してから、接続を閉じる
+        until("the request ends", || {
+            state.active.load(Ordering::Relaxed) == 0
+        })
+        .await;
+        drop(c);
         until("the mesh connection ends", || done.get()).await;
         // 上流を閉じ、プールの多重化接続のタスクも終わらせる（残すとスレッドの終わりに捨てられる）
         drop(hold);
