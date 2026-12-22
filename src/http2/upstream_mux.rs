@@ -776,7 +776,6 @@ impl Wake for ReadableWake {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.raise(LOOK_READABLE);
         self.0.actor.wake_by_ref();
     }
 }
