@@ -44,6 +44,10 @@ pub mod offload;
 #[cfg(feature = "l4-proxy")]
 pub mod udp;
 
+// B-729: 試験用。スレッドの終わりのスレッドローカルの破棄の順を両方とも作る
+#[cfg(test)]
+pub(crate) mod exit_order;
+
 #[cfg(veil_rt_reactor)]
 mod reactor;
 #[cfg(veil_rt_uring)]
@@ -166,6 +170,49 @@ pub fn shutdown_thread() {
     executor::shutdown_tasks(std::time::Duration::from_millis(500));
 }
 
+/// capability mode（FreeBSD capsicum）セーフなスリープ。
+///
+/// FreeBSD の capability mode（`cap_enter(2)`）下では `std::thread::sleep` が内部で
+/// 使う `clock_nanosleep(CLOCK_MONOTONIC)` が `ECAPMODE`（os error 94）で失敗し、
+/// std 内部のアサーションで panic する（F-123 の VM 検証で発見）。設定/TLS リロード
+/// 等の背景監視スレッドと、ワーカーの終了のときの FreeBSD の AIO の回収（B-730）は capability mode 内でも眠るため、capsicum セーフ
+/// な `select(2)` タイムアウト（fd 集合なし = 権利不要）で代替する。他 OS では
+/// `std::thread::sleep` に委譲し挙動を変えない。
+// 理由付き allow: 非 FreeBSD 経路は従来どおり std スリープ（イベントループ外の
+// 背景スレッド用ラッパ）。
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn cap_safe_sleep(dur: std::time::Duration) {
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut tv = libc::timeval {
+            tv_sec: dur.as_secs() as libc::time_t,
+            tv_usec: dur.subsec_micros() as libc::suseconds_t,
+        };
+        loop {
+            let ret = unsafe {
+                libc::select(
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut tv,
+                )
+            };
+            if ret >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+            // EINTR: FreeBSD の select は tv に残余時間を書き戻すため、そのまま継続。
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        std::thread::sleep(dur);
+    }
+}
+
 /// 設定付きでランタイムを初期化して Future を実行する
 pub fn block_on_with_config<F, R>(future: F, config: &RuntimeConfig) -> R
 where
@@ -250,6 +297,96 @@ pub mod time {
 #[cfg(test)]
 mod tests {
     use super::time::Duration;
+
+    /// B-729: このスレッドのドライバ（io_uring のリング・reactor の poller）と実行器を用意する。io_uring を作れない環境
+    /// では false
+    fn b729_init_driver() -> bool {
+        #[cfg(veil_rt_uring)]
+        {
+            if super::executor::init_ring(8, 0).is_err() {
+                eprintln!("io_uring unavailable; skipping");
+                return false;
+            }
+        }
+        #[cfg(veil_rt_reactor)]
+        super::executor::init_reactor().expect("reactor");
+        super::executor::init_executor();
+        true
+    }
+
+    /// B-729: 待ちの op（io_uring は読みの SQE、reactor は読めるのを待つ登録）を持った読みの Future を、スレッドの終わり
+    /// までスレッドローカルに持たせても、スレッドは abort せずに終わる（op の表・リングが先に破棄されていたら、取り消さずに
+    /// バッファを漏らす。保持が先 = 表が先に破棄される順で、直す前の io_uring は abort した）
+    #[cfg(unix)]
+    fn b729_pending_read() -> Option<(
+        std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>>>>,
+        std::os::unix::net::UnixStream,
+    )> {
+        use std::os::unix::io::IntoRawFd as _;
+        if !b729_init_driver() {
+            return None;
+        }
+        let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        a.set_nonblocking(true).expect("nonblocking");
+        // SAFETY: socketpair が返した所有 fd を一度だけ移す
+        let stream = unsafe { super::tcp::TcpStream::from_raw_fd(a.into_raw_fd()) };
+        let mut read: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>>>> =
+            Box::pin(async move {
+                let mut stream = stream;
+                let (res, _buf) = super::io::AsyncReadRent::read(&mut stream, vec![0u8; 64]).await;
+                res
+            });
+        let waker = futures::task::noop_waker();
+        assert!(read
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending());
+        Some((read, b))
+    }
+    #[cfg(unix)]
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_pending_read_at_thread_exit,
+        b729_pending_read
+    );
+
+    /// B-729: スレッドの終わりの破棄の中から `shutdown_thread` を呼んでも（`tokio` 互換の層の `DriverGuard`・`Runtime`
+    /// の drop）、スレッドは abort せずに終わる（実行器の状態が先に破棄されていたら落とすタスクは無い。io_uring は、
+    /// park のタイマー〈`ARMED_TIMER`〉と op の表が先に破棄されていたら取り消しも完了の待ちもしない。保持が先 = それらが
+    /// 先に破棄される順で、直す前は abort した）。先に 1 ms 眠る `block_on` を回し、io_uring は park がカーネルの
+    /// TIMEOUT をアームする（`ARMED_TIMER` と op の表を保持より後に使う。使わないままだと、破棄の中で初めて使われて
+    /// 作られるだけで、`shutdown_tasks` のその 3 か所〈`ARMED_TIMER`・待ちの条件の op の表・`leak_detached_guards`〉を
+    /// 戻しても赤にならない）
+    fn b729_shutdown_in_drop() -> Option<crate::runtime::exit_order::OnDrop<fn()>> {
+        if !b729_init_driver() {
+            return None;
+        }
+        super::block_on(async { super::time::sleep(Duration::from_millis(1)).await });
+        super::spawn(std::future::pending::<()>());
+        Some(crate::runtime::exit_order::OnDrop::new(
+            super::shutdown_thread as fn(),
+        ))
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_shutdown_thread_at_thread_exit,
+        b729_shutdown_in_drop
+    );
+
+    /// B-729: スレッドの終わりの破棄の中でドライバの有無を見ても（`tokio::net` の `IoSourceRef` の drop）、スレッドは
+    /// abort せずに終わる（ドライバのスレッドローカルが先に破棄されていたら「無い」。保持が先で、直す前は abort した）
+    fn b729_has_driver_in_drop() -> Option<crate::runtime::exit_order::OnDrop<fn()>> {
+        if !b729_init_driver() {
+            return None;
+        }
+        assert!(super::has_driver());
+        fn look() {
+            let _ = super::has_driver();
+        }
+        Some(crate::runtime::exit_order::OnDrop::new(look as fn()))
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_has_driver_at_thread_exit,
+        b729_has_driver_in_drop
+    );
 
     /// B-610: `yield_now` を回し続けるタスクがいても、譲った時点で期限の過ぎたタイマーで起きるタスクは、`yield_now` が
     /// 戻るまでに走る（両バックエンド。修正の前の io_uring は列が空になるまで park せず、タイマーを起こさなかった。

@@ -5372,7 +5372,7 @@ pub mod windows_security {
 /// 止めないよう、`waitpid(WNOHANG)` を期限まで回し、期限を過ぎたら子を SIGKILL して試験を失敗させる。
 /// `exec` しない子で触ってよいものの規則は docs/dev/workflow-and-testing.md。
 ///
-/// 使う試験（seccomp の 4 つ〈Linux x86_64〉と capsicum の 1 つ〈FreeBSD〉）と同じ `cfg` にする（ほかの OS で
+/// 使う試験（seccomp の 4 つ〈Linux x86_64〉、capsicum の 1 つと AIO の 1 つ〈FreeBSD〉）と同じ `cfg` にする（ほかの OS で
 /// 使われない関数が残ると clippy の `dead_code` で落ちる）。
 #[cfg(all(
     test,

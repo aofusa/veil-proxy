@@ -90,7 +90,9 @@ pub fn init_reactor() -> std::io::Result<()> {
 /// 実行をするための分岐に使う（uring 版の `has_ring()` に相当）。
 #[cfg(any(veil_poller_epoll, veil_poller_kqueue, veil_poller_wsapoll))]
 pub fn has_driver() -> bool {
-    POLLER.with(|p| p.borrow().is_some())
+    // B-729: drop（`tokio::net` の `IoSourceRef`）からも呼ばれ、スレッドの終わりの破棄の中では `POLLER` が先に
+    // 破棄されていることがある（破棄済みならドライバは無い）
+    POLLER.try_with(|p| p.borrow().is_some()).unwrap_or(false)
 }
 
 /// このスレッドの kqueue fd を取得する（F-127 AIO の `SIGEV_KEVENT` 通知先設定に使う）。
@@ -1139,22 +1141,35 @@ pub fn init_executor() {
 ///
 /// スレッドローカルの破棄（`EXEC_STATE` のデストラクタ）の中でタスクを drop すると、タスク内の
 /// I/O Future の Drop が破棄済みのスレッドローカル（poller・fd 表）に触れ得るので、生きているうちに
-/// drop する。readiness 型なのでカーネル側に完了待ちの操作は残らない（`drain` は io_uring 版用）。
-pub fn shutdown_tasks(_drain: std::time::Duration) {
+/// drop する。readiness 型なのでカーネル側に完了待ちの操作は残らない。例外は FreeBSD の AIO（`veil_aio`）で、
+/// 落としたタスクの中の読み書きが切り離した op を、最大 `drain` だけ待って回収する（B-730。`reactor::aio` の
+/// `drain_detached`）。
+pub fn shutdown_tasks(drain: std::time::Duration) {
+    // B-729: `tokio` 互換の層はスレッドローカルの破棄の中（`DriverGuard`）から呼ぶ。実行器の状態が先に破棄されて
+    // いたら落とすタスクも無い
     loop {
-        let bodies: Vec<TaskBody> = EXEC_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.ready.clear();
-            st.slots
-                .iter_mut()
-                .filter_map(|slot| slot.body.take())
-                .collect()
-        });
+        let bodies: Vec<TaskBody> = EXEC_STATE
+            .try_with(|s| {
+                let mut st = s.borrow_mut();
+                st.ready.clear();
+                st.slots
+                    .iter_mut()
+                    .filter_map(|slot| slot.body.take())
+                    .collect()
+            })
+            .unwrap_or_default();
         if bodies.is_empty() {
             break;
         }
         drop(bodies);
     }
+    // B-730: タスクの中の AIO の Future が落ちて切り離した op は、kqueue のループが止まった後は誰も回収しない。
+    // タスクを全部落とした後で、完了を待って回収する（待ちきれなかった op は表の `Drop` が漏らす）
+    #[cfg(veil_aio)]
+    super::aio::drain_detached(drain);
+    // AIO の無いビルドでは待つものが無い（カーネルに完了待ちの操作を残さない）
+    #[cfg(not(veil_aio))]
+    let _ = drain;
 }
 
 /// Future をスポーンする（現在のスレッドのエグゼキュータに）。
