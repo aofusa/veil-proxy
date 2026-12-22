@@ -795,7 +795,7 @@ fn a_new_reason_is_warned_about_again() {
     // 読めないシャード（EACCES）
     fs::remove_file(root.join("notes.txt")).unwrap();
     let shard = old_generation(&root).join("00");
-    fs::set_permissions(&shard, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
     t.flush(true);
     t.flush(true);
     assert_eq!((t.errors(Op::DeleteOld), deletes()), (5, 2));
