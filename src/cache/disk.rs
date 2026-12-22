@@ -1800,7 +1800,7 @@ mod sys {
                 ),
             ));
         }
-        let fs_group = mode & 0o7777 == FS_GROUP_MODE;
+        let fs_group = mode & 0o7777 == FS_GROUP_MODE || mode & 0o077 != 0;
         if mode & 0o077 != 0 && !fs_group {
             return Err(msg(
                 path,
