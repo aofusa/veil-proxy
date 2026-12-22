@@ -251,6 +251,15 @@ impl TlsWriteSink for rustls::ClientConnection {
     }
 }
 
+/// ユーザー空間の TLS の `read_plaintext` の形（定数引数 `MODE`）: 1 回だけ poll して終える読み取り（`try_read`）。
+/// 協調の予算を数えず、`Pending` を返さない（`read_at_once` が頼っている。B-816）
+pub(crate) const READ_TRY: u8 = 0;
+/// `read_ready`（平文が出なければ `WouldBlock`。B-769）。reactor は生の `read(2)` の前に予算を数える。io_uring は数えないので
+/// [`READ_TRY`] と同じ値（実体を増やさない）
+pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
+/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
+pub(crate) const READ_WAIT: u8 = 2;
+
 /// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
 /// 読み書きが `ReadFuture`・`WriteFuture` で数えるのと同じ。使い切っていれば、自分を起こして 1 度 `Pending` を返す（まだ何も
 /// していないので、失うものは無い）。数えないと、相手が途切れずに送る間、タスクが 1 度も `Pending` を返さない。1 回だけ

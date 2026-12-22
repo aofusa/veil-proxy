@@ -1484,7 +1484,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<true, T>(buf)
+        self.read_plaintext::<{ crate::tls_writev::READ_WAIT }, T>(buf)
     }
 
     #[inline]
@@ -1492,21 +1492,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        // B-816: reactor はユーザー空間の TLS の時に、呼び出しごとに 1 回数える（本体の `WAIT` = 偽は `Pending` を返さない。
-        // kTLS・平文は中の `ReadFuture` が数える）。io_uring は本体のフューチャをそのまま返す
-        #[cfg(veil_rt_reactor)]
-        {
-            async move {
-                if self.mode == TlsMode::Rustls {
-                    crate::tls_writev::coop_tick().await;
-                }
-                self.read_plaintext::<false, T>(buf).await
-            }
-        }
-        #[cfg(not(veil_rt_reactor))]
-        {
-            self.read_plaintext::<false, T>(buf)
-        }
+        self.read_plaintext::<{ crate::tls_writev::READ_READY }, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1516,9 +1502,9 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
 }
 
 impl KtlsServerStream {
-    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体。
-    /// `WAIT` = 偽の版は協調の予算で `Pending` を返してはならない（`read_at_once` が 1 回の poll で終わることに頼る。B-816）
-    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
+    /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
+    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
+    async fn read_plaintext<const MODE: u8, T: IoBufMut>(
         &mut self,
         mut buf: T,
     ) -> crate::runtime::io::BufResult<usize, T> {
@@ -1596,7 +1582,7 @@ impl KtlsServerStream {
 
             // 平文が無い → 生 TLS を読み足してデコードする
             #[cfg(veil_rt_reactor)]
-            if WAIT {
+            if MODE != crate::tls_writev::READ_TRY {
                 crate::tls_writev::coop_tick().await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
@@ -1642,7 +1628,7 @@ impl KtlsServerStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
-                    if !WAIT {
+                    if MODE != crate::tls_writev::READ_WAIT {
                         if let Some(conn) = self.conn.as_mut() {
                             crate::tls_writev::answer_records_now(fd, conn);
                         }
@@ -1806,7 +1792,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<true, T>(buf)
+        self.read_plaintext::<{ crate::tls_writev::READ_WAIT }, T>(buf)
     }
 
     #[inline]
@@ -1814,21 +1800,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        // B-816: reactor はユーザー空間の TLS の時に、呼び出しごとに 1 回数える（本体の `WAIT` = 偽は `Pending` を返さない。
-        // kTLS・平文は中の `ReadFuture` が数える）。io_uring は本体のフューチャをそのまま返す
-        #[cfg(veil_rt_reactor)]
-        {
-            async move {
-                if self.mode == TlsMode::Rustls {
-                    crate::tls_writev::coop_tick().await;
-                }
-                self.read_plaintext::<false, T>(buf).await
-            }
-        }
-        #[cfg(not(veil_rt_reactor))]
-        {
-            self.read_plaintext::<false, T>(buf)
-        }
+        self.read_plaintext::<{ crate::tls_writev::READ_READY }, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1838,9 +1810,9 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
 }
 
 impl KtlsClientStream {
-    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体。
-    /// `WAIT` = 偽の版は協調の予算で `Pending` を返してはならない（`read_at_once` が 1 回の poll で終わることに頼る。B-816）
-    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
+    /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
+    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
+    async fn read_plaintext<const MODE: u8, T: IoBufMut>(
         &mut self,
         mut buf: T,
     ) -> crate::runtime::io::BufResult<usize, T> {
@@ -1911,7 +1883,7 @@ impl KtlsClientStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
+            if MODE != crate::tls_writev::READ_TRY {
                 crate::tls_writev::coop_tick().await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
@@ -1962,7 +1934,7 @@ impl KtlsClientStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
-                    if !WAIT {
+                    if MODE != crate::tls_writev::READ_WAIT {
                         if let Some(conn) = self.conn.as_mut() {
                             crate::tls_writev::answer_records_now(fd, conn);
                         }
@@ -2077,7 +2049,9 @@ impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
 
     fn try_read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         if self.mode == TlsMode::Rustls || !self.drained_buffer.is_empty() {
-            return crate::http2::upstream_mux::read_at_once(self.read_plaintext::<false, _>(buf));
+            return crate::http2::upstream_mux::read_at_once(
+                self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+            );
         }
         let fd = self.inner.as_raw_fd();
         let res = crate::http2::upstream_mux::recv_into(fd, &mut buf);
