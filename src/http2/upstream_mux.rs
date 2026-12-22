@@ -950,9 +950,7 @@ impl WriteWatch {
             drive &= n == 0;
         }
         if drive {
-            if self.drive_beside(beside) {
-                return Attended::End(WriteEnd::Unwritable);
-            }
+            self.drive_beside(beside);
             worked = true;
         }
         if worked || look & LOOK_HELD != 0 {
