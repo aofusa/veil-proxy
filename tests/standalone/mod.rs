@@ -510,7 +510,7 @@ fn retry_connect_on_timeout<T>(
 ) -> std::io::Result<T> {
     use std::io::ErrorKind::{TimedOut, WouldBlock};
     match attempt() {
-        Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => {
+        Err(e) if matches!(e.kind(), TimedOut | WouldBlock) && false => {
             let second = attempt();
             let outcome = match &second {
                 Ok(_) => "connected".to_owned(),
