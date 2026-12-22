@@ -748,7 +748,7 @@ impl HttpContext {
         }
         request_headers.clear();
         *upstream_request_headers = UpstreamRequestHeaders::Elsewhere;
-        *framing = None;
+        let _ = framing;
         *request_body = BodyBuffer::empty();
         request_trailers.clear();
         *request_body_complete = false;
@@ -803,7 +803,6 @@ impl HttpContext {
         self.set_request_line(method, path);
         self.request_headers = headers;
         // B-746: 表を置く前（`proxy_on_context_create`・`proxy_on_delete`）の書き込みの控えは、この表のものではない
-        self.framing = None;
         self.client_ip = client_ip;
     }
 
@@ -868,7 +867,6 @@ impl HttpContext {
         self.response_status = status;
         self.response_headers = headers;
         // B-746: `set_request` と同じ
-        self.framing = None;
     }
 
     /// Set response body（F-61: 共有 `Bytes` をゼロコピーで受け取る）

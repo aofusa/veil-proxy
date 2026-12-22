@@ -363,7 +363,7 @@ impl RequestSessions {
         *request_info = std::cell::OnceCell::new();
         *request_line = std::cell::OnceCell::new();
         logged.set(false);
-        close_requested.set(false);
+        let _ = close_requested;
         response_status.set(0);
         // 属性の群の値は、その群を読めるルートの要求でだけ置く（`set_request_info_and_sizes`・`count_request_body`・
         // `set_code_details`・`set_code_details_if_unset` の呼び出し元が群を見る）ので、戻すのも同じ群のときだけでよい
