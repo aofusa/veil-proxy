@@ -177,22 +177,24 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Certificate revocation lists (`crl` in a validation context, PEM given inline or as a file) are checked for client
   certificates on inbound connections and for server certificates on upstream connections. As with Envoy, every
   certificate in the chain except the trust anchor must be covered by a list from its issuer, and a certificate whose
-  issuer has no list fails; with `only_verify_leaf_cert_crl` only the leaf certificate is checked. As with
-  Envoy, veil chooses the list for each certificate: among the lists from the certificate's issuer (same name, and the
-  same authority key identifier when both the list and the certificate have one) whose scope covers the certificate, it
-  uses the one issued last (`thisUpdate`) that is valid now. A list whose `issuingDistributionPoint` names a
-  distribution point covers only certificates with a matching CRL distribution point (URI names are compared); a list
-  without one covers all of the issuer's certificates. The handshake fails when no list covers the certificate, or when
-  the only lists that do are past their next update time or not yet valid. Two cases are stricter than Envoy: a chain
-  in which two CA keys share one name and need different lists (a cross-signed CA certificate during a key replacement)
-  is refused unless the CA that issued the leaf certificate is itself a trust anchor, and a certificate without an
-  authority key identifier can be refused with a list signature error when two CAs of the same name publish lists.
-  An empty (or whitespace-only) list means no list:
-  istio-agent always sends `ca-crl.pem`, which is empty when the CA publishes no list. A list file that cannot be read
-  or parsed, and a list given in an environment variable, are rejected (NACK) and the previous trust anchors and lists
-  stay in effect.
-  Lists that webpki does not support (version 1, delta, indirect lists and lists partitioned by reason) are rejected
-  too.
+  issuer has no list fails; with `only_verify_leaf_cert_crl` only the leaf certificate is checked. As with Envoy, veil
+  chooses the list for each certificate: among the lists from the certificate's issuer (same name, and an authority
+  key identifier that matches the issuer certificate's subject key identifier when both are present) whose scope
+  covers the certificate, it uses the one issued last (`thisUpdate`) that is valid now. A list whose
+  `issuingDistributionPoint` names a distribution point covers only certificates with a matching CRL distribution
+  point; a list without one covers all of the issuer's certificates. The handshake fails when no list covers the
+  certificate, or when the only lists that do are past their next update time or not yet valid. Some cases are
+  stricter than Envoy. A chain in which two CA keys share one name and need different lists (a cross-signed CA
+  certificate during a key replacement) is refused unless the CA that issued the leaf certificate is itself a trust
+  anchor. Distribution points are matched by URI: a certificate that points to a list only by another kind of name, or
+  through a distribution point with `reasons` or `cRLIssuer`, is refused. Two cases are less strict: directory names
+  in distribution points are compared byte for byte, so a list named with a different encoding of the same name does
+  not cover the certificate, and a trust anchor's list is accepted even if its key usage does not include CRL signing
+  (the signature is checked). An empty (or whitespace-only) list means no list: istio-agent always sends `ca-crl.pem`,
+  which is empty when the CA publishes no list. A list file that cannot be read or parsed, and a list given in an
+  environment variable, are rejected (NACK) and the previous trust anchors and lists stay in effect. Lists that webpki
+  does not support (version 1, delta, indirect lists and lists partitioned by reason) are rejected too, and so are
+  lists whose distribution point has no URI name.
 - List files named by SDS secrets are checked about every 5 seconds, and a changed file takes effect within about that
   interval (an empty file removes the lists). A secret rejected because its list file could not be read is applied
   once the file changes and can be read; until then the last accepted secret stays in effect, and its own list file

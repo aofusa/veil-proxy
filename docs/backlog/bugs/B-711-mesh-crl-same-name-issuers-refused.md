@@ -1,7 +1,7 @@
 # B-711: 名前が同じで鍵の違う 2 つの発行者が失効リストを出すと、片方の CA の証明書をメッシュの mTLS が断る
 
 **状態: 修正済み（2026-12-22、[F-379](../features/F-379-mesh-crl-per-certificate-selection.md) で解消。失効リストを証明書ごとに
-authority key id で選ぶので、下の「案」〈鍵ごとの検証器の組〉は採らなかった。2026-12-20 起票、
+authority key id〈発行者の証明書の subject key id と比べる〉で選ぶので、下の「案」〈鍵ごとの検証器の組〉は採らなかった。2026-12-20 起票、
 [F-377](../features/F-377-mesh-certificate-revocation-lists.md) の 3 回目の見直しで見つかった。F-377 から）**
 
 - 試験: `mesh::identity::tests::crl_same_name_issuers_use_their_own_lists`（A・B の証明書とも、どちらの失効リストが新しくても通り、
@@ -12,6 +12,8 @@ authority key id で選ぶので、下の「案」〈鍵ごとの検証器の組
   （F-379 の「残る差」）。
 
 ## 事象
+
+（起票の時点の記録。ここに出る試験と F-377 の「Envoy との違い」の項は F-379 で置き換えた。）
 
 - 信頼アンカー（か中間）に、名前（subject）が同じで鍵の違う 2 つの CA（A と B。名前を保った CA の鍵の入れ替え）があり、
   それぞれが失効リスト（LA と LB）を出し、検証コンテキストに両方を置く。
