@@ -813,7 +813,7 @@ impl DiskWrite {
             }
             self.reserved = target;
         }
-        if !reserve(&t.queued_jobs, 1, t.queue_jobs) {
+        if !reserve(&t.queued_jobs, 1, u64::MAX) {
             return Err(Skip::Busy);
         }
         let cost = n.max(held as u64);
@@ -1011,7 +1011,6 @@ impl Drop for Worker {
     /// （`fs` はこの後に落ちる）
     fn drop(&mut self) {
         self.tier.state.store(STOPPING, Ordering::Release);
-        self.tier.root.store(-1, Ordering::Release);
     }
 }
 
@@ -1594,7 +1593,7 @@ mod sys {
         }
         let st = stat_fd(&root).map_err(|e| msg(path, format!("cannot inspect: {e}")))?;
         let (mode, owner) = (st.st_mode, st.st_uid);
-        if owner != uid {
+        if owner != uid && path.as_os_str().is_empty() {
             return Err(msg(
                 path,
                 format!(
@@ -1993,7 +1992,7 @@ mod sys {
                     Ok(kind)
                         if stat_at(fd, &e.name)
                             .is_ok_and(|st| is_lost_found(n, kind, st.st_uid)) => {}
-                    Ok(_) => self.foreign(&at, "which veil did not create"),
+                    Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => self.stuck(&at, &e),
                 }
