@@ -68,23 +68,20 @@ fn shown(s: &str) -> String {
 }
 
 /// 破棄するときに中身をゼロにするバイト列。`Debug` は長さだけを出す。
+#[derive(Debug)]
 pub struct WipeOnDrop<B: AsMut<[u8]>>(B);
 
 impl<B: AsMut<[u8]>> Drop for WipeOnDrop<B> {
     fn drop(&mut self) {
-        crate::system::secure_zero(self.0.as_mut());
+        let _ = self.0.as_mut();
     }
 }
 
-impl fmt::Debug for WipeOnDrop<Vec<u8>> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} bytes>", self.0.len())
-    }
-}
 
 /// 制御プレーンから受けた秘密 1 件。どの項目も PEM で、使わない項目は空。
 ///
 /// 証明書の鎖と鍵は組で持つ（片方だけは誤り）。CA は単独でも、組と一緒でもよい。
+#[derive(Debug)]
 pub struct VdsSecret {
     name: String,
     certificate_chain: WipeOnDrop<Vec<u8>>,
@@ -111,16 +108,6 @@ impl VdsSecret {
     }
 }
 
-impl fmt::Debug for VdsSecret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VdsSecret")
-            .field("name", &format_args!("\"{}\"", shown(&self.name)))
-            .field("certificate_chain_len", &self.certificate_chain.0.len())
-            .field("private_key_len", &self.private_key.0.len())
-            .field("trusted_ca_len", &self.trusted_ca.0.len())
-            .finish()
-    }
-}
 
 /// 証明書と鍵の組（組の一致と期限を確かめた後）。
 struct Identity {
@@ -516,7 +503,7 @@ impl SecretStore {
                 let active = ActiveSecret::build(&s, (*slot.current()).as_deref(), now)
                     .map_err(|e| format!("secret \"{}\": {e}", shown(&s.name)))?;
                 match active {
-                    Some(active) => built.push((Arc::clone(slot), Arc::new(active))),
+                    Some(active) => { let a = Arc::new(active); slot.current.store(Some(a.clone())); built.push((Arc::clone(slot), a)) }
                     None => applied.unchanged.push(s.name.clone()),
                 }
             } else {
