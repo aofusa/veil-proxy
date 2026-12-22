@@ -135,5 +135,6 @@ kqueue（BSD・macOS）の実測、命令数（epoll の A/B）、release ビル
   「veil が読み終えるまで」に直す前の試験で回した。
 - 単体: `full,epoll` の全部 51171666766、`b816_` × 20 51185120721、`b833_` × 20 51172232879。feature の組は `http2` 51185749093、
   `handler,http3` 51185743015（土台の B-775 の直しを取り込んだ枝で。取り込まない枝は土台と同じくコンパイルできない）。
-  Windows（`full-windows`。`http2:: pool::`）51177619526。
+  Windows（`full-windows`。`http2:: pool::`）51177619526、macOS（`full-macos`。同じ語）51192055568。clippy は `full`・
+  `full,epoll`・`full,mesh-istio,mesh-linkerd`・feature なし・1.96.0、doc は `full,api`。
 
