@@ -286,6 +286,93 @@ pub(crate) async fn flush_tls_writev(
     Ok(())
 }
 
+/// 上流の HTTP/2 の、ユーザー空間の TLS の書き込み 1 回（B-833）。暗号化は [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の
+/// 間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を読める）。`write` + [`flush_tls_writev`] と同じ
+/// 順に同じバイトを書く。
+#[cfg(feature = "http2")]
+pub(crate) struct ClientTlsWrite {
+    /// 完了で返す平文
+    buf: Vec<u8>,
+    /// rustls が受け取った平文の長さ
+    accepted: io::Result<usize>,
+    /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
+    waiting: bool,
+    writable: crate::runtime::tcp::WritableFd,
+}
+
+#[cfg(feature = "http2")]
+impl ClientTlsWrite {
+    /// `buf[at..]` を、rustls が受け取れる分だけ暗号化して送信待ちに積む（残りは呼び出し側が次の書き込みで続ける）
+    pub(crate) fn begin(
+        fd: RawFd,
+        conn: Option<&mut rustls::ClientConnection>,
+        buf: Vec<u8>,
+        at: usize,
+    ) -> Self {
+        let plain = &buf[at..];
+        let accepted = match conn {
+            Some(conn) => match conn.writer().write(plain) {
+                Ok(0) if !plain.is_empty() => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "rustls writer accepted 0 bytes",
+                )),
+                res => res,
+            },
+            None => Err(io::Error::other("No TLS connection")),
+        };
+        Self {
+            buf,
+            accepted,
+            waiting: false,
+            writable: crate::runtime::tcp::wait_writable_fd(fd),
+        }
+    }
+
+    /// 送信待ちの暗号文を書き切るまで進める。`Ready` の後は poll しない
+    pub(crate) fn poll(
+        &mut self,
+        fd: RawFd,
+        conn: Option<&mut rustls::ClientConnection>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
+        use std::future::Future;
+        use std::task::Poll;
+        if let (Ok(_), Some(conn)) = (&self.accepted, conn) {
+            // 待つ間の読み取り（`answer_records_now`）が先に書き切ることもあるので、待ちより先に残りを見る
+            while conn.wants_write() {
+                if self.waiting {
+                    match std::pin::Pin::new(&mut self.writable).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => self.waiting = false,
+                        // SQE が取れなかっただけ（B-24）。誤りで返すと、暗号化済みの平文をもう一度書かせてしまう
+                        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.accepted = Err(e);
+                            break;
+                        }
+                    }
+                }
+                match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.waiting = true,
+                    Err(e) => {
+                        self.accepted = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        Poll::Ready((
+            std::mem::replace(&mut self.accepted, Ok(0)),
+            std::mem::take(&mut self.buf),
+        ))
+    }
+}
+
 // ====================
 // close_notify（B-401）
 // ====================

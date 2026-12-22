@@ -95,6 +95,44 @@ impl AsyncWriteRent for UpIo {
     }
 }
 
+/// 上流の HTTP/2 の接続（B-833）
+impl crate::http2::upstream_mux::MuxIo for UpIo {
+    type Write = crate::http2::upstream_mux::MuxWrite;
+
+    #[inline]
+    fn begin_write(&mut self, buf: Vec<u8>, at: usize) -> Self::Write {
+        match self {
+            UpIo::Plain(s) => Self::Write::socket(s, buf, at),
+            UpIo::Tls(s) => s.begin_write(buf, at),
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.begin_write(buf, at),
+        }
+    }
+
+    #[inline]
+    fn poll_write(
+        &mut self,
+        write: &mut Self::Write,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
+        match self {
+            UpIo::Plain(s) => write.poll(s.as_raw_fd(), None, cx),
+            UpIo::Tls(s) => s.poll_write(write, cx),
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.poll_write(write, cx),
+        }
+    }
+
+    fn try_read(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        match self {
+            UpIo::Plain(s) => s.try_read(buf),
+            UpIo::Tls(s) => s.try_read(buf),
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.try_read(buf),
+        }
+    }
+}
+
 impl AsRawFd for UpIo {
     fn as_raw_fd(&self) -> crate::runtime::handle::RawFd {
         match self {
