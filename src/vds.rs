@@ -1082,14 +1082,23 @@ struct DiscoveryResponse {
     resources: Vec<Value>,
 }
 
+// B-801: serde_json の誤りの文は値を含むので、除いてから NACK とログへ出す
+fn parse_discovery_response(body: &[u8]) -> Result<DiscoveryResponse, String> {
+    serde_json::from_slice(body).map_err(|e| {
+        format!(
+            "invalid DiscoveryResponse: {}",
+            crate::config::json_without_values(&e)
+        )
+    })
+}
+
 /// スナップショットを検証・適用する。成功は (version_info, nonce)、失敗は (nonce, 理由)。
 fn handle_response(
     body: &[u8],
     cfg: &VdsConfig,
     files: &FileHelper,
 ) -> Result<(String, String), (String, String)> {
-    let resp: DiscoveryResponse = serde_json::from_slice(body)
-        .map_err(|e| (String::new(), format!("invalid DiscoveryResponse: {}", e)))?;
+    let resp = parse_discovery_response(body).map_err(|e| (String::new(), e))?;
     apply_snapshot(
         resp.version_info,
         resp.nonce,
@@ -3014,6 +3023,37 @@ mod tests {
         // 空のスナップショットは「全部空」
         let ov = resources_to_overlay(&[], 5, &[]).unwrap();
         assert_eq!(ov["route"].as_array().unwrap().len(), 0);
+    }
+
+    /// B-801: 応答そのものの型の誤りの文も値を含まない（位置と期待する型は残す）
+    #[test]
+    fn b801_discovery_response_errors_carry_no_values() {
+        for (body, want) in [
+            (
+                r#"{"version_info": "1", "resources": "veil-b801-marker"}"#,
+                "invalid type: string, expected a sequence at line 1 column ",
+            ),
+            (
+                r#"{"version_info": "1", "nonce": ["veil-b801-marker"]}"#,
+                "invalid type: sequence, expected a string at line 1 column ",
+            ),
+            (
+                r#"{"version_info": null, "x": "veil-b801-marker"}"#,
+                "invalid type: null, expected a string at line 1 column ",
+            ),
+            (
+                r#"{"nonce": "veil-b801-marker"}"#,
+                "missing field `version_info` at line 1 column ",
+            ),
+            (r#"{"version_info": "veil-b801-marker"#, "EOF while parsing"),
+        ] {
+            let e = parse_discovery_response(body.as_bytes()).err().expect(body);
+            assert!(!e.contains("veil-b801"), "{body}: {e}");
+            assert!(
+                e.starts_with("invalid DiscoveryResponse: ") && e.contains(want),
+                "{body}: {e}"
+            );
+        }
     }
 
     /// B-801: 制御プレーンが配った値の型・値の誤りは、NACK・管理 API・ログのどの文にも値を出さない。オーバーレイと管理

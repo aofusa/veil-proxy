@@ -297,18 +297,18 @@ impl Precompressed {
     pub fn parse<S: AsRef<str>>(names: &[S]) -> Result<Self, String> {
         let mut order = [None; 3];
         for (i, name) in names.iter().enumerate() {
-            let enc = match name.as_ref() {
-                "br" => AcceptedEncoding::Brotli,
-                "gzip" => AcceptedEncoding::Gzip,
-                "zstd" => AcceptedEncoding::Zstd,
-                other => {
-                    return Err(format!(
-                    "invalid precompressed encoding: {:?} (expected \"br\", \"gzip\" or \"zstd\")",
-                    other
-                ))
-                }
-            };
+            let enc =
+                match name.as_ref() {
+                    "br" => AcceptedEncoding::Brotli,
+                    "gzip" => AcceptedEncoding::Gzip,
+                    "zstd" => AcceptedEncoding::Zstd,
+                    _ => return Err(
+                        "invalid precompressed encoding (expected \"br\", \"gzip\" or \"zstd\")"
+                            .to_string(),
+                    ),
+                };
             if order.contains(&Some(enc)) {
+                // ここの名前は上の 3 つの語のどれか（値をそのまま出してよい）
                 return Err(format!(
                     "duplicate precompressed encoding: {:?}",
                     name.as_ref()
