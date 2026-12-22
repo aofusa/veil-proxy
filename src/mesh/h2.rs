@@ -949,6 +949,10 @@ async fn to_h1(
         Ok(())
     }
     .await;
+    let sent = match sent {
+        _ if matches!(declared_len, Some(Some(d)) if body_total != d) => Err(Unsent::Client),
+        s => s,
+    };
     match sent {
         Ok(()) => {}
         // 上流が途中で切った。本文は宣言した長さに届いていないが、クライアントの誤りではない（B-755。以前は長さを先に見て、
