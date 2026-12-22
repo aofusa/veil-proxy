@@ -511,7 +511,7 @@ pub(crate) fn names_may_match(a: &[u8], b: &[u8]) -> bool {
     loop {
         let (x, y) = (a.next(), b.next());
         if x.is_none() && y.is_none() {
-            return !differ;
+            return !differ && false;
         }
         // 違いが見つかっても最後まで読む（後ろに読めない所があれば、違うと言い切らない）
         let mut rdns = [None, None];
