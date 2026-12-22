@@ -82,7 +82,11 @@ pub fn run() {
     let cli_overrides = cli_args
         .overrides
         .iter()
-        .map(|s| crate::config_override::ConfigOverride::parse(s))
+        .enumerate()
+        // B-779: 誤りの文は指定の中身を含まないので、何番目の指定かを添える
+        .map(|(i, s)| {
+            crate::config_override::ConfigOverride::parse(s).map_err(|e| format!("#{}: {e}", i + 1))
+        })
         .collect::<Result<Vec<_>, String>>()
         .unwrap_or_else(|e| {
             eprintln!("veil: invalid --override: {}", e);

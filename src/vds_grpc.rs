@@ -191,7 +191,11 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => urls.push(u),
             Err(e) => {
-                warn!("[VDS] vds.server '{}': {}", s, e);
+                warn!(
+                    "[VDS] vds.server '{}': {}",
+                    crate::config::without_userinfo(s),
+                    e
+                );
                 return;
             }
         }
@@ -232,7 +236,12 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         {
             Ok(()) => info!("[VDS] stream to {} ended; reconnecting", servers[i]),
             Err(e) => {
-                warn!("[VDS] stream to {} failed: {}", servers[i], e);
+                // B-779: 制御プレーンが送った `grpc-message` を含み得る
+                warn!(
+                    "[VDS] stream to {} failed: {}",
+                    servers[i],
+                    crate::config::single_line(&e, crate::config::MAX_ERROR_DETAIL_BYTES)
+                );
                 crate::vds::record_connection(false, Some(e));
                 // 次の制御プレーンへ（全部を 1 周したらバックオフ）。nonce は制御プレーンごとのもの
                 state.nonce.clear();
@@ -437,9 +446,8 @@ fn handle(
             state.error_detail = None;
         }
         Err((n, e)) => {
-            crate::vds::record_rejected(&state.version_info, &e);
+            state.error_detail = Some(crate::vds::record_rejected(&state.version_info, &e));
             state.nonce = n;
-            state.error_detail = Some(e);
         }
     }
 }

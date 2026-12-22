@@ -32,7 +32,10 @@
 //! 開けなくする。ファイルの仕事（`token_file` の読み直し・スナップショットの適用＝設定の読み直し）は、同時に作る
 //! 手伝いのスレッド（`veil-vds-files`。Landlock の外）へ決まった頼みで渡す（`FileHelper`）。
 
-use crate::config::SHUTDOWN_FLAG;
+use crate::config::{
+    bounded_line, shown, single_line, truncate_with_ellipsis, without_userinfo, ConfigTextError,
+    MAX_ERROR_DETAIL_BYTES, MAX_SHOWN_BYTES, SHUTDOWN_FLAG,
+};
 use ftlog::{error, info, warn};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,9 +72,6 @@ pub const RUNTIME_KEYS: &[&str] = &[
 const OVERLAY_RUNTIME: &str = "runtime";
 /// 断ったキーを誤りの文に並べる数の上限（文は NACK とログに出る）
 const MAX_NAMED_KEYS: usize = 10;
-/// NACK とログに出すキーの名前 1 つの長さの上限（バイト。制御プレーンが送った巨大な名前をそのまま出さない。超えた分は
-/// `...` にする）
-const MAX_NAMED_KEY_BYTES: usize = 64;
 
 /// `[vds]` セクション。
 #[derive(Debug, Clone, Deserialize)]
@@ -196,8 +196,7 @@ struct VdsRoot {
 /// 設定ファイル（上書き込み）から `[vds]` を読む。
 pub fn load_vds_config(path: &std::path::Path) -> std::io::Result<VdsConfig> {
     let text = crate::config::read_config_text(path)?;
-    let root: VdsRoot = crate::config_override::apply_to_toml_str(&text)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let root: VdsRoot = crate::config_override::apply_to_toml_str_at(path, &text)?;
     Ok(root.vds)
 }
 
@@ -246,14 +245,8 @@ fn runtime_values(
                 .map(|s| if bare(s) { s.clone() } else { format!("{s:?}") })
                 .collect();
             let mut name = name.join(".");
-            if name.len() > MAX_NAMED_KEY_BYTES {
-                let mut end = MAX_NAMED_KEY_BYTES;
-                while !name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                name.truncate(end);
-                name.push_str("...");
-            }
+            // 制御プレーンが送った巨大な名前をそのまま出さない
+            truncate_with_ellipsis(&mut name, MAX_SHOWN_BYTES);
             self.names.push(name);
         }
         fn list(&self) -> String {
@@ -348,6 +341,17 @@ pub fn resources_to_overlay(
         let ty = obj.get("@type").and_then(|t| t.as_str()).unwrap_or("");
         let mut body = obj.clone();
         body.remove("@type");
+        // B-779: 名前は設定の読み込みのログや誤りの文に出るので、制御文字（偽の行を足せる）を受けない
+        if body
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "resource[{}]: the resource name contains control characters",
+                i
+            ));
+        }
         match ty {
             TYPE_ROUTE => {
                 has_routes = true;
@@ -382,7 +386,7 @@ pub fn resources_to_overlay(
                         .map_err(|e| format!("resource[{}]: Runtime: {}", i, e))?,
                 );
             }
-            other => return Err(format!("resource[{}]: unknown @type '{}'", i, other)),
+            other => return Err(format!("resource[{}]: unknown @type '{}'", i, shown(other))),
         }
     }
     let mut overlay = toml::Table::new();
@@ -740,7 +744,7 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => any_tls |= u.tls,
             Err(e) => {
-                error!("[VDS] vds.server '{}': {}", s, e);
+                error!("[VDS] vds.server '{}': {}", without_userinfo(s), e);
                 return InitialSnapshot::NotWaited;
             }
         }
@@ -933,9 +937,8 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                     }
                     Err((n, e)) => {
                         // NACK: 前の version_info のまま error_detail を返す（前の設定は残る）
-                        record_rejected(&version_info, &e);
+                        error_detail = Some(record_rejected(&version_info, &e));
                         nonce = n;
-                        error_detail = Some(e);
                     }
                 }
                 // ACK/NACK はすぐ次の要求で伝える
@@ -945,7 +948,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                 warn!(
                     "[VDS] control plane returned {}: {}",
                     r.status,
-                    String::from_utf8_lossy(&r.body[..r.body.len().min(200)])
+                    response_body_text(&r.body)
                 );
                 record_connection(false, Some(format!("HTTP {}", r.status)));
                 // 制御プレーンが替わったら nonce は意味を持たない（版は SotW なのでそのまま伝える）
@@ -955,7 +958,11 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                 }
             }
             Err(e) => {
-                warn!("[VDS] request to {} failed: {}", server, e);
+                warn!(
+                    "[VDS] request to {} failed: {}",
+                    server,
+                    error_detail_text(&e)
+                );
                 record_connection(false, Some(e));
                 nonce.clear();
                 if rot.failed() {
@@ -969,7 +976,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
 
 /// 適用に成功した版を記録する（ACK の前）。
 pub(crate) fn record_applied(version_info: &str) {
-    info!("[VDS] applied snapshot version '{}'", version_info);
+    info!("[VDS] applied snapshot version '{}'", shown(version_info));
     let now = unix_now();
     update_status(|s| {
         s.connected = true;
@@ -987,24 +994,40 @@ pub(crate) fn record_applied(version_info: &str) {
     }
 }
 
-/// 拒否した版を記録する（NACK の前）。
-pub(crate) fn record_rejected(kept_version: &str, error: &str) {
+/// 誤りの文を、ログ・NACK・管理 API へ出す形にする（B-779。1 行・全体で `MAX_ERROR_DETAIL_BYTES` まで。制御プレーンや
+/// 設定の値を含み得る）
+fn error_detail_text(error: &str) -> String {
+    // `...` を足しても上限を超えない位置で切る
+    bounded_line(error, MAX_ERROR_DETAIL_BYTES - 3)
+}
+
+/// 200・304 でない応答の本文の先頭を、ログの 1 行にする（B-779）
+fn response_body_text(body: &[u8]) -> String {
+    single_line(&String::from_utf8_lossy(&body[..body.len().min(200)]), 200)
+}
+
+/// 拒否した版を記録し、NACK の `error_detail` に載せる文を返す。
+pub(crate) fn record_rejected(kept_version: &str, error: &str) -> String {
+    let detail = error_detail_text(error);
     warn!(
         "[VDS] rejected snapshot (keeping version '{}'): {}",
-        kept_version, error
+        shown(kept_version),
+        detail
     );
     let now = unix_now();
     update_status(|s| {
-        s.last_error = Some(error.to_string());
+        s.last_error = Some(detail.clone());
         s.updates_nacked += 1;
         s.last_update_unix = Some(now);
     });
     #[cfg(feature = "metrics")]
     crate::metrics::vds_record_update(None, now);
+    detail
 }
 
 /// 接続状態を記録する。
 pub(crate) fn record_connection(connected: bool, error: Option<String>) {
+    let error = error.map(|e| error_detail_text(&e));
     update_status(|s| {
         s.connected = connected;
         if error.is_some() {
@@ -1078,7 +1101,7 @@ pub(crate) fn apply_snapshot(
     files: &FileHelper,
 ) -> Result<(String, String), (String, String)> {
     if !type_url.is_empty() && type_url != TYPE_SNAPSHOT {
-        return Err((nonce, format!("unexpected type_url '{}'", type_url)));
+        return Err((nonce, format!("unexpected type_url '{}'", shown(type_url))));
     }
     let overlay = resources_to_overlay(resources, cfg.max_resources, &cfg.runtime_keys)
         .map_err(|e| (nonce.clone(), e))?;
@@ -1451,7 +1474,24 @@ fn apply_overlay_file_side(
             Ok(())
         }
         // 失敗: 番人がオーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(apply_error_text(&e)),
+    }
+}
+
+/// 適用の誤りのうち、VDS の外（NACK・管理 API）へ返す文。
+///
+/// B-779: 設定ファイルの toml の誤りは、位置と種類だけを返す（`message()` はファイルの値を含み得る）。運用者には、
+/// ここでパスと `message()` をログへ出す
+fn apply_error_text(e: &std::io::Error) -> String {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ConfigTextError>())
+    {
+        Some(text) => {
+            warn!("[VDS] cannot load the configuration: {}", text);
+            text.external()
+        }
+        None => e.to_string(),
     }
 }
 
@@ -2548,7 +2588,7 @@ mod tests {
         )
         .unwrap_err();
         for name in [
-            format!("{}...", "x".repeat(MAX_NAMED_KEY_BYTES)),
+            format!("{}...", "x".repeat(MAX_SHOWN_BYTES)),
             format!("security.\"a{}...", "あ".repeat(17)),
         ] {
             assert!(e.contains(&name), "{name}: {e}");
@@ -2963,5 +3003,197 @@ mod tests {
         // 空のスナップショットは「全部空」
         let ov = resources_to_overlay(&[], 5, &[]).unwrap();
         assert_eq!(ov["route"].as_array().unwrap().len(), 0);
+    }
+
+    /// B-779: 設定ファイルが壊れている間の適用の誤りは、ファイルの中身（目印）を、NACK・管理 API・ログのどの文にも
+    /// 出さない。以前は toml の `Display`（誤りの行の原文つき）や serde の文（値つき）がそのまま出た。スナップショットの値
+    /// だけが原因の誤りは理由を返し、制御プレーンが送った文字列は切り詰めて 1 行にする。オーバーレイと管理 API の状態は
+    /// プロセスで 1 つ（適用の途中のオーバーレイは、同じプロセスのほかの読み込みからも見える）なので、子プロセスで確かめる
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b779_error_texts_carry_no_file_content_and_bounded_remote_strings() {
+        const CHILD_ENV: &str = "VEIL_B779_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            b779_child(std::path::Path::new(&base));
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("veil-b779-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::b779_error_texts_carry_no_file_content_and_bounded_remote_strings",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（設定のファイルを書く）
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(target_os = "linux")]
+    fn b779_child(base: &std::path::Path) {
+        const MARKER: &str = "veil-b779-marker";
+        let path = base.join("config.toml");
+        let empty = || toml::Value::Table(toml::Table::new());
+        // (設定ファイル, message() にも目印が出ない誤りか, NACK の文の始まり)
+        let cases = [
+            // 構文: 閉じ忘れの文字列
+            (
+                format!("[admin]\nsecret = \"{MARKER}\n"),
+                true,
+                "config file parse error at line 2 column ",
+            ),
+            // 型: 誤りの行のコメントに目印
+            (
+                format!("[server]\nenable_secure_redirect = 5 # {MARKER}\n"),
+                true,
+                "config file is invalid at line 2 column 26",
+            ),
+            // 型: 値そのものが目印（運用者のログの message() は値を含むので、ログは確かめない）
+            (
+                format!("[server]\nenable_secure_redirect = \"{MARKER}\"\n"),
+                false,
+                "config file is invalid at line 2 column 26",
+            ),
+        ];
+        for (text, check_log, want) in cases {
+            std::fs::write(&path, &text).unwrap();
+            // NACK の文（手伝いのスレッドの適用と同じ関数。空のオーバーレイは何も差し替えない）
+            let nack = apply_overlay_file_side(empty(), &path).unwrap_err();
+            assert!(!nack.contains(MARKER), "NACK: {nack}");
+            assert!(nack.starts_with(want), "NACK: {nack}");
+            // 管理 API の文
+            record_rejected("v1", &nack);
+            let admin = status_json();
+            assert!(!admin.contains(MARKER), "admin: {admin}");
+            assert!(admin.contains(want), "admin: {admin}");
+            if !check_log {
+                continue;
+            }
+            // ログの文（SIGHUP のリロード・`veil -t`・`[vds]` の読み込み。起動も同じ読み込み）
+            let prefix = format!("{}:2:", path.display());
+            let mut logs = vec![
+                crate::config::reload_config(&path).unwrap_err().to_string(),
+                crate::config::test_config_file(&path)
+                    .unwrap_err()
+                    .to_string(),
+            ];
+            // `[vds]` の読み込みは `[server]` の型を見ないので、構文の誤りでだけ失敗する
+            match load_vds_config(&path) {
+                Err(e) => logs.push(e.to_string()),
+                Ok(_) => assert!(!want.contains("parse"), "[vds] was read from a broken file"),
+            }
+            for log in logs {
+                assert!(!log.contains(MARKER), "log: {log}");
+                assert!(log.starts_with(&prefix), "log: {log}");
+                assert!(!log.contains('\n'), "log: {log:?}");
+            }
+        }
+
+        // 制御プレーンが送った文字列: 長さを切り、制御文字をエスケープする（ログの行を増やさせない）
+        std::fs::write(
+            &path,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n",
+        )
+        .unwrap();
+        let evil = format!("x\nFAKE LOG LINE\u{1b}[31m{}", "y".repeat(5000));
+        let bounded = |what: &str, e: &str| {
+            assert!(
+                !e.contains('\n') && !e.contains('\u{1b}'),
+                "{what}: control characters: {e:?}"
+            );
+            assert!(e.len() < 300, "{what}: {} bytes", e.len());
+        };
+        let e = resources_to_overlay(&[json!({"@type": evil})], 10, &[]).unwrap_err();
+        assert!(e.contains("unknown @type 'x\\nFAKE"), "{e}");
+        bounded("@type", &e);
+        // 検査の誤り（設定の読み直しを通る）: IP の一覧とルートの上流の URL
+        for snapshot in [
+            json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
+            json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
+                   "action": {"type": "Proxy", "url": evil.clone()}}),
+        ] {
+            let overlay = resources_to_overlay(&[snapshot], 10, &all_runtime_keys()).unwrap();
+            let e = apply_overlay_file_side(overlay, &path).unwrap_err();
+            assert!(e.contains("FAKE LOG LINE"), "{e}");
+            bounded("validation", &e);
+        }
+        // NACK と管理 API の全体の上限（gRPC の相手の文のような、そのほかの長い文）
+        record_rejected("v1", &format!("a\nb{}", "z".repeat(5000)));
+        let last = status().unwrap().last_error.unwrap();
+        assert!(last.len() <= 1024, "{} bytes", last.len());
+        assert!(last.starts_with("a\\nb") && last.ends_with("..."), "{last}");
+        record_connection(false, Some(format!("c\nd{}", "w".repeat(5000))));
+        let last = status().unwrap().last_error.unwrap();
+        assert!(last.len() <= 1024, "{} bytes", last.len());
+        assert!(last.starts_with("c\\nd"), "{last}");
+
+        // スナップショットの値だけが原因の型・値の誤り: 理由と、何番目のルートかを返す。ファイルのせいにしない
+        let respond = json!({"@type": TYPE_ROUTE, "conditions": {"path": "/a"},
+                             "action": {"type": "Respond", "status": 200, "body": "a"}});
+        let no_url = json!({"@type": TYPE_ROUTE, "conditions": {"path": "/b"},
+                            "action": {"type": "Proxy"}});
+        let bad_route =
+            || resources_to_overlay(&[respond.clone(), no_url.clone()], 10, &[]).unwrap();
+        let nack = apply_overlay_file_side(bad_route(), &path).unwrap_err();
+        assert!(
+            nack.starts_with("snapshot is invalid (in `route[1].action`): ")
+                && nack.contains("url or upstream"),
+            "{nack}"
+        );
+        record_rejected("v1", &nack);
+        assert_eq!(status().unwrap().last_error.as_deref(), Some(nack.as_str()));
+        let runtime = resources_to_overlay(
+            &[json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": "203.0.113.7"}})],
+            10,
+            &all_runtime_keys(),
+        )
+        .unwrap();
+        let nack = apply_overlay_file_side(runtime, &path).unwrap_err();
+        assert!(
+            nack.starts_with("snapshot is invalid (in `security.blocked_ips`): invalid type: "),
+            "{nack}"
+        );
+
+        // ファイルの型の誤りは、スナップショットを当てても理由を返さない（message はファイルの値を含む）
+        std::fs::write(&path, format!("[security]\nblocked_ips = \"{MARKER}\"\n")).unwrap();
+        let good = resources_to_overlay(std::slice::from_ref(&respond), 10, &[]).unwrap();
+        let nack = apply_overlay_file_side(good, &path).unwrap_err();
+        assert_eq!(nack, "config file is invalid at line 2 column 15");
+        // ファイルとスナップショットの両方に誤りがあっても、ファイルの値は外向きの文に出ない（どちらが先に読まれても）
+        for text in [
+            format!("[server]\nenable_secure_redirect = \"{MARKER}\"\n"),
+            format!("[admin]\nenabled = \"{MARKER}\"\n"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let nack = apply_overlay_file_side(bad_route(), &path).unwrap_err();
+            assert!(!nack.contains(MARKER), "{nack}");
+        }
+    }
+
+    /// B-779: 資源の名前の制御文字は断る（名前は読み込みのログに出るので、偽の行を足せた）
+    #[test]
+    fn b779_resource_names_with_control_characters_are_rejected() {
+        for ty in [TYPE_UPSTREAM, TYPE_ROUTE] {
+            let e = resources_to_overlay(
+                &[json!({"@type": ty, "name": "a\nFAKE LOG LINE", "servers": ["127.0.0.1:1"]})],
+                10,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(
+                e,
+                "resource[0]: the resource name contains control characters"
+            );
+        }
+    }
+
+    /// B-779: 制御プレーンの応答の本文に改行があっても、ログは 1 行
+    #[test]
+    fn b779_rest_response_body_is_one_log_line() {
+        let text = response_body_text(b"a\r\nFAKE LOG LINE\n\x1b[31m");
+        assert_eq!(text, "a\\r\\nFAKE LOG LINE\\n\\u{1b}[31m");
+        assert!(response_body_text(&[b'x'; 1000]).len() <= 203);
     }
 }

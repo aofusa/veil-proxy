@@ -103,7 +103,11 @@ pub(super) fn load_tls_config(
         .map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Certificate parse error: {}", e),
+                // B-779: PEM の誤りの `Display` はファイルのバイトを含む
+                format!(
+                    "Certificate parse error: {}",
+                    crate::tls_reload::pem_error_text(&e)
+                ),
             )
         })?;
 
@@ -111,7 +115,10 @@ pub(super) fn load_tls_config(
     let keys: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_reader(key_reader).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Private key parse error: {}", e),
+            format!(
+                "Private key parse error: {}",
+                crate::tls_reload::pem_error_text(&e)
+            ),
         )
     })?;
 
@@ -313,7 +320,7 @@ pub(super) fn client_cert_verifier(
         let c = c.map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("[tls] client_ca: {}", e),
+                format!("[tls] client_ca: {}", crate::tls_reload::pem_error_text(&e)),
             )
         })?;
         roots.add(c).map_err(|e| {
@@ -585,5 +592,29 @@ mod f314_h3_tls_tests {
         let e =
             settings("cipher_suites = [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]").unwrap_err();
         assert!(e.to_string().contains("no TLS 1.3 cipher suite"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod b779_tests {
+    use super::*;
+
+    /// B-779: 壊れた PEM の誤りの文（起動・証明書のリロードのログ）に、ファイルのバイトを載せない
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn b779_server_certificate_parse_error_carries_no_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, "-----BEGIN veil-b779-marker\n").unwrap();
+        std::fs::write(&key, "-----BEGIN veil-b779-marker\n").unwrap();
+        let tls: TlsConfigSection =
+            toml::from_str(&format!("cert_path = {cert:?}\nkey_path = {key:?}\n")).unwrap();
+        let e = load_tls_config(&tls, false, false).unwrap_err().to_string();
+        // 元の誤りの `Display` は行のバイトを数の列で持つ（`v` = 118, `e` = 101, …）
+        assert!(
+            !e.contains("veil-b779") && !e.contains("118, 101, 105, 108"),
+            "{e}"
+        );
     }
 }

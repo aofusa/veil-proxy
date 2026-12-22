@@ -99,7 +99,11 @@ impl<'a> AcmeClient<'a> {
                     "ACME {} returned {}: {}",
                     url,
                     r.status,
-                    String::from_utf8_lossy(&r.body[..r.body.len().min(500)])
+                    // B-779: サーバの本文はログの 1 行にして出す
+                    crate::config::single_line(
+                        &String::from_utf8_lossy(&r.body[..r.body.len().min(500)]),
+                        500
+                    )
                 ));
             }
             return Ok(r);

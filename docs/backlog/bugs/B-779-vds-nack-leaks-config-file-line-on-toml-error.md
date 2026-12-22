@@ -1,6 +1,6 @@
 # B-779: 設定ファイルが構文の誤りで壊れている間に VDS のスナップショットが届くと、誤りの文に設定ファイルの**その行の原文**が入り、NACK で制御プレーンへ送られ、ログと管理 API（`/__admin/vds`）にも出る（秘密の値が漏れ得る）
 
-**状態: 未着手（2026-12-22 起票。チケットだけ）**。優先度 P1。
+**状態: 修正済み（2026-12-22、未リリース。v0.8.0〜v0.11.0）**。優先度 P1。
 
 ## 見つけた所
 
@@ -28,3 +28,84 @@ F-391 の R1 の見直し（2026-12-22。コードの読み。確信は高。実
 ## 確認
 
 壊れた設定ファイル（秘密の値のある行）+ スナップショット → NACK・管理 API・ログのどれにも、その値が出ない。変異で赤。
+
+## 再現（直す前の木 = 06304491）
+
+枝 `probe/b779-red`（dev-check 50999871427）で 3 本が赤。NACK の文に `2 | secret = "veil-b779-marker` の行がそのまま入った。
+PEM の誤り（`[tls]` の証明書）はファイルのバイトの列、`--override` の値の誤りは値の行がそのまま出た。
+
+## 直し
+
+- `src/config/error_text.rs`（新規）: toml の誤りを位置（行・列。列は文字の数）と `message()` に直す型 `ConfigTextError`、制御文字の
+  エスケープと切り詰め（`single_line`・`shown` = 64 バイト・全体の 1,024 バイト）。行と列を数える関数は `line_column` 1 つ。
+- 運用者のログ（起動・SIGHUP・`veil -t`・VDS の読み直し・API ライブラリの `Config`）: `<パス>:<行>:<列>: <message()>`。原文は出ない。
+- 外へ返す文（NACK の `error_detail`・`/__admin/vds` の `last_error`）: `config file parse error at line L column C`／
+  `config file is invalid at line L column C`。`message()` もパスも入れない。
+- **スナップショットの値だけが原因の型・値の誤りは理由を返す**: 空の表にオーバーレイだけを当てて同じ型へ読み、同じ誤り
+  （`message()` とキーの道筋が一致）なら ``snapshot is invalid (in `route[1].action`): missing field `url or upstream` `` の形
+  （理由は 256 バイトまで。ルートは 1 つずつ読んで何番目かを足す）。ログもファイルを名指ししない。一致しなければ上の形のまま
+  （ファイル・上書きの値は外へ出ない）。
+- **決めたこと**: 行が分からない型・値の誤り（スナップショット・上書き・ライブラリの値が原因。重ねた後の値の木には位置が無い）は、
+  外へ返す文にキーの道筋だけを足す（``config file is invalid (in `security.blocked_ips`)``）。どの値が悪いかが制御プレーンに
+  分からなくなるのを避けるため（F-391 の R1 の試験 `every_runtime_key_takes_effect_on_apply_and_reverts` がキーの名前を求める）。
+  値は入らない。ファイルだけの読み込みが同じ理由で失敗するなら、その行と列を使う。キーの道筋は全体で 256 バイトまで。
+- NACK・管理 API の最後の誤り・接続の誤り（`grpc-message` を含む）は 1 行・1,024 バイトまで。`unknown @type`・`type_url`・版（ログ）・
+  検査の誤り（IP の一覧・上流の URL〈利用者名とパスワードは `***`〉・upstream・handler・mode・モジュール名・ルートの host と path）の
+  文字列は 64 バイトまで（F-391 の R1 の切り詰めを共通の関数にした）。
+- `--override`・`VEIL_OVERRIDE_<n>` の誤りは値を出さない。値の誤り・当てられない上書き（NACK にもなる）はキーの道筋と理由だけ。
+  `=` の無い指定・キーの形の誤りは指定の中身を写さず、何番目の指定か（`#2`）・変数名と理由だけ。
+- URL の伏せ字（`without_userinfo`）は、authority を切り出さず `://` より後ろの全体の最後の `@` までを `***` にする
+  （パスワードの中の `/`・`?`・`#` で漏れる穴を塞いだ）。`ctrl_http::parse_url` の誤りの文と `[VDS] vds.server '…'` のログにも当てる。
+- 1 行にする関数は双方向の制御文字と `\` もエスケープする。upstream の名前の読み込みのログは `shown(name)` を通し、VDS の資源の
+  名前の制御文字はスナップショットを拒否する。
+
+## 点検（ファイルの中身・外から来た文字列を誤りの文に入れる所）
+
+| 所 | 結果 |
+|---|---|
+| `[tls]` の証明書・鍵・`client_ca` の PEM の誤り | ファイルのバイトが入っていた。`pem_error_text` にした |
+| メッシュの SDS の証明書・鍵・信頼の束の PEM の誤り（`mesh/identity.rs`） | 同じ（`{e:?}`）。`pem_error_text` にした |
+| 上流の mTLS・制御プレーンの TLS・信頼ストア・CRL の PEM | 前から `pem_error_text`（直す所なし） |
+| ACME のサーバの本文（`acme/client.rs`） | 長さの上限だけだった。1 行にした |
+| 制御プレーンの HTTP の応答の本文（REST の 200・304 以外） | 生のままログへ。1 行にした |
+| Wasm のプラグインの設定（`WasmConfig::validate`・data ファイルの読み込み） | 名前・パス・I/O の誤りだけ（直す所なし） |
+| 管理 API の誤りの応答 | 固定の文だけ（直す所なし） |
+| Python・C の束縛の `extra_toml` の誤り | 呼び出し側のコードの文字列（ファイルではない）。直していない |
+| `ctrl_http::parse_url` の誤り（ACME・VDS の URL） | URL の全体（利用者名・パスワード）が入っていた。伏せた |
+| upstream の名前の読み込みのログ（`config/loaded.rs`） | 生の名前だった。`shown` にした |
+| 検査の誤りが設定ファイルの値を名指しする（パス・名前・IP） | 仕様（どの値が悪いかを出す）。VDS の適用では NACK に出るが 1 行・1,024 バイトまで |
+
+## 残り
+
+- **型の誤りの理由には、その鍵の値が入る**（veil のログと端末の出力。ファイル・上書きの値は、NACK・管理 API には出ない〈スナップショットが原因の誤りでは、
+  スナップショットの値は NACK の理由に入る〉）。例: `secret = 12345678` で
+  ログに ``…:2:10: invalid type: integer `12345678`, expected a string``。B-801（P2）で直す。
+- Python・C の束縛の `extra_toml` と、参照の制御プレーン `tools/vds/server` の誤りは toml の `Display` のまま（B-802）。
+- 設定・VDS 由来の URL・名前を伏せ字・エスケープなしでログと管理 API に出す所が、前から残っている（[B-806](B-806-config-urls-and-names-logged-raw.md)）。
+- 版（`version_info`）の長さの上限は起票しない: ログは 64 バイトで、状態の JSON はエスケープされ、メトリクスの系列は 1 つ。
+
+## 確かめ
+
+最終のコード（368a76d4）:
+
+| 何を | dev-check | 結果 |
+|---|---|---|
+| clippy `full`／`full,epoll`／`full,mesh-istio,mesh-linkerd`／feature なし／`vds,wasm` | 51007859531・51009010519・51007866215・51007872494・51009020048 | 成功 |
+| 単体の全部（`full,mesh-istio,mesh-linkerd`。`b779_` の 11 本を含む） | 51009028892 | 2097 本成功・1 ignored |
+| `b779_` 20 回（`full`／`full,epoll`） | 51009647487・51009657781 | 成功 |
+| E2E `standalone_e2e`（`vds f391_ reload`） | 51009665756 | 63 本成功 |
+| `library_startup`（`full,handler`。起動の設定の誤りの文を見る） | 51010333975 | 11 本成功 |
+
+赤の確かめ:
+
+| 何を | dev-check | 結果 |
+|---|---|---|
+| 直す前の木 | 50999871427 | 3 本が失敗 |
+| 変異 1（外向きの形と全体の上限を外す。`probe/b779-mut`） | 51002104454 | `NACK: …/config.toml:2:27: invalid basic string` で失敗 |
+| 変異 2（全体の上限と上書きの値を戻す。`probe/b779-mut2`） | 51003097932 | 上書きの値が出る・`5003 bytes` で 2 本が失敗 |
+| 変異 3（スナップショット起因の理由を返さない。`probe/b779-mut3`） | 51008443003 | ``config file is invalid (in `route.action`)`` で失敗 |
+| 変異 4（authority の中の `@` だけを伏せる。`probe/b779-mut4`） | 51008452155 | `http://svc:p/ss@db:80` が伏せられず 2 本が失敗 |
+
+## 確かめていないこと
+
+Linux 以外の OS（Windows・macOS・BSD）。性能（ホットパスは変えていないので測っていない）。

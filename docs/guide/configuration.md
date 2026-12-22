@@ -358,7 +358,10 @@ veil builds every `[upstreams]` entry and every `[[route]]` when it loads the co
 (SIGHUP, the admin API, a VDS snapshot) and with `veil -t`. A route that cannot be built is a configuration error that
 names the route (`route[2] (host "example.com", path "/api/*"): ...`), so `veil -t` fails, a start exits with status 1
 and a reload is rejected (the previous configuration keeps serving). Requests never fall through to a later route
-because an earlier one could not be built. The errors are:
+because an earlier one could not be built. A syntax or type error in the file is reported as
+`<path>:<line>:<column>: <reason>`. The source line of the file is not printed, because the file can hold secrets; the
+reason of a type error can still contain the value of that key (in veil's own log and terminal output only, never in the
+VDS NACK or the admin API). The errors are:
 
 - `upstream = "<name>"` (in `[route.action]` or in a `[route.traffic] split` entry, including entries with weight 0)
   with no `[upstreams."<name>"]` entry.

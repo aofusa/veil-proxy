@@ -29,10 +29,12 @@ pub struct Url {
 /// B-397: 空白・制御文字（CR・LF を含む）の入った URL は断る。パスはそのまま要求行に書くので、ACME の
 /// サーバが返した URL（JSON の `\r\n`・Location の裸の LF）で任意の行を足した要求を任意の宛先へ送れた。
 pub fn parse_url(url: &str) -> Result<Url, String> {
+    // B-779: 誤りの文はログに出るので、利用者名・パスワードは伏せる
+    let masked = || crate::config::without_userinfo(url);
     if url.bytes().any(|b| b <= b' ' || b == 0x7F) {
         return Err(format!(
             "URL contains whitespace or control characters ({})",
-            url.escape_debug()
+            masked().escape_debug()
         ));
     }
     let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -40,7 +42,10 @@ pub fn parse_url(url: &str) -> Result<Url, String> {
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err(format!("URL must start with http:// or https:// ({})", url));
+        return Err(format!(
+            "URL must start with http:// or https:// ({})",
+            masked()
+        ));
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
@@ -62,12 +67,12 @@ pub fn parse_url(url: &str) -> Result<Url, String> {
     };
     let port = match port {
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Err(format!("invalid port in URL ({})", url)),
+        Some(Err(_)) => return Err(format!("invalid port in URL ({})", masked())),
         None if tls => 443,
         None => 80,
     };
     if host.is_empty() {
-        return Err(format!("missing host in URL ({})", url));
+        return Err(format!("missing host in URL ({})", masked()));
     }
     Ok(Url {
         tls,
@@ -602,6 +607,16 @@ mod tests {
         assert!(parse_url("https://acme.example/a\tb").is_err());
         assert!(parse_url("https://acme.example/a\u{7f}").is_err());
         assert!(parse_url("http://x:bad").is_err());
+        // B-779: 誤りの文に利用者名・パスワードを出さない
+        for url in [
+            "https://user:veil-b779@cp",
+            "ftp://user:veil-b779@cp",
+            "http://user:veil-b779/x@cp:1",
+            "https://user:veil-b779 x@cp",
+        ] {
+            let e = parse_url(url).unwrap_err();
+            assert!(!e.contains("veil-b779"), "{url}: {e}");
+        }
     }
 
     #[test]

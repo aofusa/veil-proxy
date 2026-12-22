@@ -161,9 +161,17 @@
   スナップショットの全体を拒否するので、制御プレーンはこれを見て送り分ける（F-391）。
 - VDS の規則は「配られていない種類は、ファイルの値」。Route が 1 つも無く、ほかのリソースがあるスナップショットはファイルの
   ルートに戻り、空のスナップショットだけが「ルート無し」になる。新しい種類を足すときも同じにする（F-391）。
-- 制御プレーンが送った名前を NACK・ログに出すときは、数と長さの上限を掛ける（`vds::MAX_NAMED_KEYS`・`MAX_NAMED_KEY_BYTES`。F-391）。
+- 制御プレーンが送った名前を NACK・ログに出すときは、数と長さの上限を掛ける（`vds::MAX_NAMED_KEYS`・`config::MAX_SHOWN_BYTES`。F-391・B-779）。
 - crates/（veil-macros・veil-capi・veil-python）はワークスペースメンバー。Dockerfile の cacher 段と `.dockerignore` に `crates/`・`benches/` が要る。
 - Kubernetes の Service に `appProtocol` を付けない（Linkerd は `http` を HTTP/1.1 固定と解釈し h2c が壊れる。F-196）。
+- 設定の toml の誤りは `config_override::apply_to_toml_str_at` を通し、`toml::de::Error` の `Display` をそのまま文にしない（原文の行を
+  含む）。VDS の外（NACK・管理 API）へ返すのは `ConfigTextError::external`。ファイルから来る `message()` は入れない。理由を返すのは、
+  オーバーレイだけを読んで同じ誤りになる（スナップショットの値だけで決まる）ときに限る（B-779）。
+- 制御プレーンが送った文字列を誤りの文に入れるときは `config::shown`（64 バイト・制御文字と双方向の制御文字と `\` のエスケープ）を
+  通す。NACK と管理 API の最後の誤りは `record_rejected`・`record_connection` が 1 行・1,024 バイトにする（B-779）。
+- URL を文に入れるときは `config::without_userinfo` を通す。authority を切り出さず最後の `@` まで伏せる（パスワードは `/?#` を
+  含み得る。B-779）。
+- PEM の誤りは `tls_reload::pem_error_text` で文にする（`Display`・`Debug` はファイルのバイトを含む。B-779）。
 
 ## 配布（F-247〜F-256）
 

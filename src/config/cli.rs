@@ -275,8 +275,7 @@ fn check_config_file(path: &Path) -> io::Result<Config> {
 
     // TOMLパース（--override 適用込み。src/config_override.rs の単一チョークポイント）
     let config_str = read_config_text(path)?;
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let config: Config = crate::config_override::apply_to_toml_str_at(path, &config_str)?;
 
     // 設定バリデーション
     validate_config(&config)?;

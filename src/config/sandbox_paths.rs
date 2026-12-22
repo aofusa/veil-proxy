@@ -147,8 +147,7 @@ pub struct UnveilPaths {
 #[allow(clippy::disallowed_methods)]
 pub fn collect_unveil_paths(config_path: &Path) -> io::Result<UnveilPaths> {
     let config_str = read_config_text(config_path)?;
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let config: Config = crate::config_override::apply_to_toml_str_at(config_path, &config_str)?;
 
     let mut read_only = vec![config_path.to_path_buf()];
     let mut read_write_create = Vec::new();
@@ -230,8 +229,7 @@ pub fn collect_macos_sandbox_paths(
     use crate::security::macos_sandbox::SandboxPaths;
 
     let config_str = read_config_text(config_path)?;
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let config: Config = crate::config_override::apply_to_toml_str_at(config_path, &config_str)?;
 
     let mut static_roots = Vec::new();
     // 平文専用サーバ（`[tls]` 無し）では証明書パスが空なので含めない。
@@ -283,8 +281,7 @@ pub fn collect_macos_sandbox_paths(
     // 設定の中のファイルのパスを表すキー（CA・クライアント証明書・JWKS・トークン等。ネストした
     // `[[listener]]`・SNI のものも）を全部集める。
     read_only.push(config_path.to_path_buf());
-    let raw: toml::Value = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let raw: toml::Value = crate::config_override::apply_to_toml_str_at(config_path, &config_str)?;
     collect_sandbox_file_keys(&raw, &mut read_only, &mut read_write);
 
     let cwd = std::env::current_dir()?;

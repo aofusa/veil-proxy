@@ -315,11 +315,17 @@ pub fn set_cert_pem(name: &str, chain_pem: &[u8], key_pem: &[u8]) -> Result<(), 
     use rustls::pki_types::pem::PemObject;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("certificate chain: {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "certificate chain: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
     if chain.is_empty() {
         return Err("empty certificate chain".into());
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("private key: {e:?}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| format!("private key: {}", crate::tls_reload::pem_error_text(&e)))?;
     set_cert_der(name, chain, key)
 }
 
@@ -402,7 +408,12 @@ fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, Stri
     use rustls::pki_types::pem::PemObject;
     let mut store = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pem) {
-        let c = c.map_err(|e| format!("root certificate: {e:?}"))?;
+        let c = c.map_err(|e| {
+            format!(
+                "root certificate: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
         store.add(c).map_err(|e| format!("root certificate: {e}"))?;
     }
     if store.is_empty() {
@@ -432,7 +443,12 @@ fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, Stri
     // 失効リストの鍵は CA の証明書の subject key id で見分ける。`store` は持たないので、もう一度 PEM から読む
     let anchors = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("root certificate: {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "root certificate: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
     let verifier = Arc::new(
         super::crl::CrlVerifier::new(store.clone(), &anchors, &crls.crls, crls.only_leaf)
             .map_err(|e| format!("certificate revocation list: {e}"))?,
@@ -1451,6 +1467,25 @@ pub(crate) mod test_pki {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-779: SDS の証明書・鍵・信頼の束の PEM の誤りの文に、入力のバイトを載せない（ログと NACK に出る）
+    #[test]
+    fn b779_sds_pem_errors_carry_no_input_bytes() {
+        const BROKEN: &[u8] = b"-----BEGIN veil-b779-marker\n";
+        const CHAIN: &[u8] = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for r in [
+            set_cert_pem("b779", BROKEN, BROKEN),
+            set_cert_pem("b779", CHAIN, BROKEN),
+            set_roots_pem("b779", BROKEN),
+        ] {
+            let e = r.unwrap_err();
+            // 元の誤りの `Debug` は行のバイトを数の列で持つ（`v` = 118, `e` = 101, …）
+            assert!(
+                !e.contains("veil-b779") && !e.contains("118, 101, 105, 108"),
+                "{e}"
+            );
+        }
+    }
 
     thread_local! {
         /// サーバ証明書の検証がどちらの経路を通ったか（失効リストなし, 失効リストあり）。試験だけ

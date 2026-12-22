@@ -32,6 +32,8 @@
 //! は親が配列であることと、インデックスが範囲内であることを要求する（範囲外は
 //! エラー。配列の自動拡張はしない）。
 
+use crate::config::ConfigTextError;
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// パスの 1 セグメント。
@@ -140,8 +142,7 @@ impl ConfigOverride {
 
     /// TOML 値木へ適用する（ライブラリのビルダが使う）。
     pub fn apply(&self, root: &mut toml::Value) -> Result<(), String> {
-        apply_override(root, self)
-            .map_err(|e| format!("config override error: {} (from '{}')", e, self.raw))
+        apply_override(root, self).map_err(|e| override_error(&e, self))
     }
 }
 
@@ -172,7 +173,8 @@ fn parse_value(raw: &str) -> Result<toml::Value, String> {
                 .chars()
                 .any(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}'));
             if has_symbol {
-                Err(format!("invalid TOML value '{}': {}", trimmed, e))
+                // B-779: 値（秘密を含み得る）と、値の行を含む toml の `Display` は出さない
+                Err(format!("invalid TOML value: {}", e.message()))
             } else {
                 // クオート無しの裸トークン（記号を含まない）は文字列リテラルとして扱う。
                 Ok(toml::Value::String(trimmed.to_string()))
@@ -203,10 +205,8 @@ fn split_top_level_eq(s: &str) -> Result<(&str, &str), String> {
             }
         }
     }
-    Err(format!(
-        "missing '=' in override '{}': expected '<path> = <value>'",
-        s
-    ))
+    // B-779: 指定の全体は値（秘密を含み得る）を持つので出さない
+    Err("missing '=' in override: expected '<path> = <value>'".to_string())
 }
 
 /// パス文字列をドット区切りの生セグメント（テキスト、クオート由来かどうか）に分解する。
@@ -291,16 +291,22 @@ impl ConfigOverride {
         let (path_str, value_str) = split_top_level_eq(s)?;
         let path_str = path_str.trim();
         if path_str.is_empty() {
-            return Err(format!("empty path in override '{}'", s));
+            return Err("empty path in override: expected '<path> = <value>'".to_string());
         }
 
-        let raw_segments = tokenize_path(path_str)?;
+        // B-779: `=` の前は値を含み得る（`admin.secret: c2VjcmV0=` の形）ので、誤りの文にキーの部分を写さない
+        let bad_path = |_: String| {
+            "invalid path in override: each segment must be [A-Za-z0-9_-]+, a quoted string or a decimal \
+             index"
+                .to_string()
+        };
+        let raw_segments = tokenize_path(path_str).map_err(bad_path)?;
         let mut path = Vec::with_capacity(raw_segments.len());
         for (text, was_quoted) in &raw_segments {
-            path.push(to_segment(text, *was_quoted)?);
+            path.push(to_segment(text, *was_quoted).map_err(bad_path)?);
         }
 
-        let value = parse_value(value_str)?;
+        let value = parse_value(value_str).map_err(|e| format!("{}: {}", path_str, e))?;
 
         Ok(ConfigOverride {
             path,
@@ -460,12 +466,51 @@ fn apply_override(root: &mut toml::Value, ov: &ConfigOverride) -> Result<(), Str
     Ok(())
 }
 
+/// 上書きを当てられなかった誤りの文。添えるのはキーの道筋だけ（B-779。値は秘密を含み得て、この文は VDS の NACK にも
+/// 出る）
+fn override_error(e: &str, ov: &ConfigOverride) -> String {
+    let key = split_top_level_eq(&ov.raw).map_or(ov.raw.as_str(), |(k, _)| k.trim());
+    format!("config override error: {} (from '{}')", e, key)
+}
+
+/// [`load_toml`] の誤り
+enum LoadError {
+    /// 設定の文字列の toml の誤り（位置つき。原文は持たない。B-779）
+    Text(Box<ConfigTextError>),
+    /// 上書き・ライブラリのフックの誤り
+    Other(String),
+}
+
 /// TOML 文字列を [`global_overrides`] を適用した上で `T` にデシリアライズする。
 ///
-/// `src/config.rs` の設定ロード経路（起動時・ホットリロード・`-t` 検証すべて）の
-/// **単一チョークポイント**。オーバーライドが 0 件のときは `toml::Value` への
-/// 中間変換を経ない高速経路（従来どおり `toml::from_str` 直呼び）を通る。
+/// 誤りの文は位置と toml の `message()` で作り、原文の行を含まない（B-779）。ファイルから読んだ設定には
+/// `apply_to_toml_str_at` を使う（パスが付き、VDS が外へ返す形を取り出せる）。
 pub fn apply_to_toml_str<T>(s: &str) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    load_toml(s).map_err(|e| match e {
+        LoadError::Text(e) => e.to_string(),
+        LoadError::Other(e) => e,
+    })
+}
+
+/// [`apply_to_toml_str`] の、ファイル `path` から読んだ設定の版。誤りは `InvalidData` で、toml の誤りなら中身が
+/// [`ConfigTextError`]（`<パス>:<行>:<列>: <message>`）。
+pub(crate) fn apply_to_toml_str_at<T>(path: &Path, s: &str) -> std::io::Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    use std::io::{Error, ErrorKind};
+    load_toml(s).map_err(|e| match e {
+        LoadError::Text(e) => Error::new(ErrorKind::InvalidData, (*e).in_file(path)),
+        LoadError::Other(e) => Error::new(ErrorKind::InvalidData, e),
+    })
+}
+
+/// 設定の読み込みの **単一チョークポイント**（起動時・ホットリロード・`-t` 検証すべて）。オーバーライドが 0 件の
+/// ときは `toml::Value` への中間変換を経ない高速経路（従来どおり `toml::from_str` 直呼び）を通る。
+fn load_toml<T>(s: &str) -> Result<T, LoadError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -479,11 +524,12 @@ where
     #[cfg(not(feature = "vds"))]
     let vds: Option<()> = None;
     if overrides.is_empty() && hook.is_none() && vds.is_none() {
-        return toml::from_str::<T>(s).map_err(|e| format!("TOML parse error: {}", e));
+        return toml::from_str::<T>(s)
+            .map_err(|e| LoadError::Text(Box::new(ConfigTextError::parse(s, &e))));
     }
 
     let mut root: toml::Value =
-        toml::from_str(s).map_err(|e| format!("TOML parse error: {}", e))?;
+        toml::from_str(s).map_err(|e| LoadError::Text(Box::new(ConfigTextError::parse(s, &e))))?;
 
     // 優先順位: ファイル < VDS < 環境変数 < CLI（< ライブラリのビルダ上書き）
     #[cfg(feature = "vds")]
@@ -502,13 +548,12 @@ where
     }
 
     for ov in overrides {
-        apply_override(&mut root, ov)
-            .map_err(|e| format!("config override error: {} (from '{}')", e, ov.raw))?;
+        apply_override(&mut root, ov).map_err(|e| LoadError::Other(override_error(&e, ov)))?;
     }
 
     #[cfg(feature = "handler")]
     if let Some(hook) = hook {
-        hook(&mut root)?;
+        hook(&mut root).map_err(LoadError::Other)?;
     }
 
     // F-391: 配られた実行時の値が、上の層に隠れずに効いているか（管理 API の表示）
@@ -517,8 +562,15 @@ where
         crate::vds::note_runtime_effect(&root, ov);
     }
 
-    root.try_into::<T>()
-        .map_err(|e| format!("config override error: {}", e))
+    root.try_into::<T>().map_err(|e| {
+        let error = ConfigTextError::merged::<T>(s, &e);
+        #[cfg(feature = "vds")]
+        let error = match vds.as_deref() {
+            Some(overlay) => error.check_snapshot::<T>(overlay, &e),
+            None => error,
+        };
+        LoadError::Text(Box::new(error))
+    })
 }
 
 #[cfg(test)]
@@ -795,5 +847,47 @@ mod tests {
         ovs.push(ConfigOverride::parse("server.threads = 8").unwrap());
         let v = apply_list("[server]\nthreads = 1\n", &ovs);
         assert_eq!(v["server"]["threads"].as_integer(), Some(8));
+    }
+
+    // B-779: 上書きの値（秘密を含み得る。環境変数からも来る）を、誤りの文に出さない
+    #[test]
+    fn b779_override_parse_error_does_not_echo_the_value() {
+        let e = ConfigOverride::parse("admin.secret = [\"veil-b779-marker\"").unwrap_err();
+        assert!(!e.contains("veil-b779-marker"), "{e}");
+        assert!(e.starts_with("admin.secret: "), "{e}");
+    }
+
+    // B-779: `=` の無い指定・キーの無い指定・キーの形の誤りも、指定の中身を写さない
+    #[test]
+    fn b779_override_syntax_errors_carry_no_part_of_the_argument() {
+        for arg in [
+            "admin.secret: \"veil-b779-marker\"",
+            "= veil-b779-marker",
+            "admin.secret: veil-b779-marker=",
+            "\"veil-b779-marker = 1",
+        ] {
+            let e = ConfigOverride::parse(arg).unwrap_err();
+            assert!(!e.contains("veil-b779"), "{arg}: {e}");
+        }
+        let e = env_overrides_from(vec![(
+            "VEIL_OVERRIDE_7",
+            "admin.secret: \"veil-b779-marker\"",
+        )])
+        .unwrap_err();
+        assert!(
+            e.starts_with("VEIL_OVERRIDE_7: missing '='") && !e.contains("veil-b779"),
+            "{e}"
+        );
+    }
+
+    // B-779: 当てられなかった上書きの誤り（VDS の適用では NACK になる）も、値を出さない
+    #[test]
+    fn b779_override_apply_error_names_the_key_only() {
+        let mut root: toml::Value = toml::from_str("route = []\n").unwrap();
+        let ov = ConfigOverride::parse("route.0.token = veil-b779-marker").unwrap();
+        let e = apply_override(&mut root, &ov).unwrap_err();
+        let e = override_error(&e, &ov);
+        assert!(!e.contains("veil-b779-marker"), "{e}");
+        assert!(e.ends_with("(from 'route.0.token')"), "{e}");
     }
 }

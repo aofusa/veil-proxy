@@ -33,6 +33,18 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+// B-779: toml の誤りは位置と `message()` だけにする（`Display` は誤りの行の原文を含み、設定には秘密が書かれる）
+fn parse_toml_value(text: &str, path: Option<&Path>) -> Result<toml::Value, ConfigError> {
+    toml::from_str(text).map_err(|e| {
+        let e = crate::config::ConfigTextError::parse(text, &e);
+        let e = match path {
+            Some(p) => e.in_file(p),
+            None => e,
+        };
+        ConfigError(e.to_string())
+    })
+}
+
 /// Library-mode configuration (`Config` in the prelude).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -83,8 +95,7 @@ impl Config {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|e| ConfigError(format!("failed to read {}: {}", path.display(), e)))?;
-        toml::from_str::<toml::Value>(&text)
-            .map_err(|e| ConfigError(format!("{}: {}", path.display(), e)))?;
+        parse_toml_value(&text, Some(path))?;
         Ok(Config {
             file: Some(path.to_path_buf()),
             ..Config::new()
@@ -93,8 +104,7 @@ impl Config {
 
     /// Imports a TOML string in place of a file, deep-merged over the defaults.
     pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
-        let v: toml::Value =
-            toml::from_str(text).map_err(|e| ConfigError(format!("TOML parse error: {}", e)))?;
+        let v = parse_toml_value(text, None)?;
         Ok(Config {
             inline: Some(v),
             ..Config::new()
@@ -152,8 +162,7 @@ impl Config {
             #[allow(clippy::disallowed_methods)]
             let text = std::fs::read_to_string(path)
                 .map_err(|e| ConfigError(format!("failed to read {}: {}", path.display(), e)))?;
-            root = toml::from_str(&text)
-                .map_err(|e| ConfigError(format!("{}: {}", path.display(), e)))?;
+            root = parse_toml_value(&text, Some(path))?;
         }
         compose(&mut root, self.inline.as_ref(), &self.overrides).map_err(ConfigError)?;
         Ok(root)
