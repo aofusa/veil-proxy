@@ -458,4 +458,118 @@ mod tests {
             assert_eq!(without_userinfo(url), want, "{url}");
         }
     }
+
+    /// `text`（`v = …` の 1 行）を `T` の鍵 `v` に読んだ誤りの、ログと外向きの文のすべて（そのまま読む・重ねた値の木から
+    /// 読む）
+    fn b801_texts<T: serde::de::DeserializeOwned>(text: &str) -> Vec<String> {
+        #[derive(serde::Deserialize)]
+        struct W<T> {
+            v: T,
+        }
+        let read = |w: W<T>| w.v;
+        let direct = toml::from_str::<W<T>>(text).map(read).err().expect(text);
+        let tree = toml::from_str::<toml::Value>(text).expect(text);
+        let merged = tree.try_into::<W<T>>().map(read).err().expect(text);
+        let errors = [
+            ConfigTextError::parse(text, &direct),
+            ConfigTextError::merged::<W<T>>(text, &merged),
+        ];
+        let mut out = Vec::new();
+        for e in errors {
+            out.push(e.to_string());
+            out.push(e.clone().in_file(Path::new("/c.toml")).to_string());
+            #[cfg(feature = "vds")]
+            out.push(e.external());
+        }
+        out
+    }
+
+    /// B-801: ログの文は鍵の道筋・位置・期待する型を残して値を含まず、外向きの文も値を含まない
+    fn b801_check<T: serde::de::DeserializeOwned>(text: &str, secret: &str, want: &str) {
+        for (i, out) in b801_texts::<T>(text).iter().enumerate() {
+            assert!(!out.contains(secret), "{text} [{i}]: {out}");
+            // 外向きの文（vds のとき 3 つ目ごと）は位置と種類だけ
+            if !out.starts_with("config file is ") {
+                assert!(out.contains(want), "{text} [{i}]: {out}");
+                assert!(
+                    out.contains("line 1 column") || out.contains("in `v"),
+                    "{text} [{i}]: {out}"
+                );
+            }
+        }
+    }
+
+    /// B-801: 型の違う値（serde の `invalid type`・`invalid value`・`unknown variant`）
+    #[test]
+    fn b801_type_and_variant_errors_carry_no_values() {
+        const M: &str = "veil-b801-marker";
+        b801_check::<bool>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "invalid type: string, expected a boolean",
+        );
+        b801_check::<usize>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "invalid type: string, expected usize",
+        );
+        b801_check::<String>(
+            "v = 424242",
+            "424242",
+            "invalid type: integer, expected a string",
+        );
+        b801_check::<u8>(
+            "v = 424242",
+            "424242",
+            "invalid value: integer, expected u8",
+        );
+        b801_check::<crate::config::UpstreamHttp2>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "unknown variant, expected one of `off`, `auto`, `on`",
+        );
+        // 値の中の `, expected `・`` ` ``・`"`・改行
+        for text in [
+            "v = \"veil-b801-marker, expected veil-b801-marker\"",
+            "v = \"`veil-b801-marker`, expected \\\"veil-b801-marker\\\"\"",
+            "v = \"a\\nveil-b801-marker, expected b\"",
+        ] {
+            b801_check::<bool>(text, M, "invalid type: string");
+            b801_check::<crate::config::UpstreamHttp2>(text, M, "unknown variant");
+        }
+    }
+
+    /// B-801: veil の自前の検査の誤り
+    #[test]
+    fn b801_custom_deserialize_errors_carry_no_values() {
+        use crate::config::*;
+        const M: &str = "veil-b801-marker";
+        const TEXT: &str = "v = \"veil-b801-marker\"";
+        b801_check::<HashKey>(TEXT, M, "invalid hash_key, expected 'ip'");
+        b801_check::<LoadBalanceAlgorithm>(TEXT, M, "unknown load balance algorithm, expected ");
+        b801_check::<crate::buffering::BufferingMode>(TEXT, M, "unknown buffering mode, expected ");
+        b801_check::<WebSocketPollMode>(TEXT, M, "unknown websocket_poll_mode, expected ");
+        b801_check::<ReuseportBalancing>(TEXT, M, "unknown reuseport_balancing value, expected ");
+        b801_check::<ChunkSizeMode>(TEXT, M, "unknown chunk_size_mode value, expected ");
+        b801_check::<BackendConfig>(
+            "v = { type = \"Respond\", status = 107 }",
+            "107",
+            "of a Respond action is not a final HTTP status (200..=599)",
+        );
+        b801_check::<BackendConfig>(
+            "v = { type = \"Redirect\", redirect_url = \"/\", redirect_status = 399 }",
+            "399",
+            "invalid redirect_status, expected 301, 302, 303, 307, or 308",
+        );
+        b801_check::<BackendConfig>(
+            "v = { path = \"/\", precompressed = [\"veil-b801-marker\"] }",
+            M,
+            "invalid precompressed encoding (expected ",
+        );
+        b801_check::<BackendConfig>(
+            "v = { type = \"Proxy\", url = \"http://h\", http2 = \"veil-b801-marker\" }",
+            M,
+            "unknown variant, expected one of",
+        );
+    }
 }

@@ -3016,6 +3016,74 @@ mod tests {
         assert_eq!(ov["route"].as_array().unwrap().len(), 0);
     }
 
+    /// B-801: 制御プレーンが配った値の型・値の誤りは、NACK・管理 API・ログのどの文にも値を出さない。オーバーレイと管理
+    /// API の状態はプロセスで 1 つなので、子プロセスで確かめる
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b801_snapshot_values_stay_out_of_every_error_text() {
+        const CHILD_ENV: &str = "VEIL_B801_CHILD";
+        if let Ok(base) = std::env::var(CHILD_ENV) {
+            b801_child(std::path::Path::new(&base));
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("veil-b801-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = crate::security::landlock_child::RemoveOnDrop(base.clone());
+        crate::security::landlock_child::run(
+            "vds::tests::b801_snapshot_values_stay_out_of_every_error_text",
+            (CHILD_ENV, &base),
+            Duration::from_secs(120),
+        );
+    }
+
+    // 理由付き allow: 試験の子プロセス（設定のファイルを書く）
+    #[allow(clippy::disallowed_methods)]
+    #[cfg(target_os = "linux")]
+    fn b801_child(base: &std::path::Path) {
+        const MARKER: &str = "veil-b801-marker";
+        let path = base.join("config.toml");
+        std::fs::write(
+            &path,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n",
+        )
+        .unwrap();
+        let cases = [
+            (
+                json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": MARKER}}),
+                "invalid type: string, expected a sequence",
+            ),
+            (
+                json!({"@type": TYPE_UPSTREAM, "name": "u", "algorithm": MARKER,
+                       "servers": ["http://127.0.0.1:1"]}),
+                "unknown load balance algorithm, expected ",
+            ),
+            (
+                json!({"@type": TYPE_ROUTE, "conditions": {"path": "/a"},
+                       "action": {"type": "Redirect", "redirect_url": "/", "redirect_status": MARKER}}),
+                "invalid type: string, expected u16",
+            ),
+        ];
+        for (resource, want) in cases {
+            let overlay = resources_to_overlay(&[resource], 10, &all_runtime_keys()).unwrap();
+            // ログの文（適用の間のリロードの誤りの `Display`）
+            let previous =
+                crate::config_override::swap_vds_overlay(Some(Arc::new(overlay.clone())));
+            let log = crate::config::reload_config(&path).unwrap_err().to_string();
+            crate::config_override::swap_vds_overlay(previous);
+            assert!(!log.contains(MARKER), "log: {log}");
+            assert!(log.contains(want), "log: {log}");
+            // NACK と管理 API の文
+            let nack = apply_overlay_file_side(overlay, &path).unwrap_err();
+            assert!(!nack.contains(MARKER), "NACK: {nack}");
+            assert!(nack.contains(want), "NACK: {nack}");
+            record_rejected("v1", &nack);
+            let admin = status_json();
+            assert!(!admin.contains(MARKER), "admin: {admin}");
+        }
+    }
+
     /// B-779: 設定ファイルが壊れている間の適用の誤りは、ファイルの中身（目印）を、NACK・管理 API・ログのどの文にも
     /// 出さない。以前は toml の `Display`（誤りの行の原文つき）や serde の文（値つき）がそのまま出た。スナップショットの値
     /// だけが原因の誤りは理由を返し、制御プレーンが送った文字列は切り詰めて 1 行にする。オーバーレイと管理 API の状態は
@@ -3047,7 +3115,7 @@ mod tests {
         const MARKER: &str = "veil-b779-marker";
         let path = base.join("config.toml");
         let empty = || toml::Value::Table(toml::Table::new());
-        // (設定ファイル, message() にも目印が出ない誤りか, NACK の文の始まり)
+        // (設定ファイル, ログの文も確かめるか, NACK の文の始まり)
         let cases = [
             // 構文: 閉じ忘れの文字列
             (
@@ -3061,10 +3129,10 @@ mod tests {
                 true,
                 "config file is invalid at line 2 column 26",
             ),
-            // 型: 値そのものが目印（運用者のログの message() は値を含むので、ログは確かめない）
+            // 型: 値そのものが目印（B-801: ログの文にも値を出さない）
             (
                 format!("[server]\nenable_secure_redirect = \"{MARKER}\"\n"),
-                false,
+                true,
                 "config file is invalid at line 2 column 26",
             ),
         ];
