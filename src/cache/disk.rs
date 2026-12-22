@@ -816,7 +816,7 @@ impl DiskWrite {
         if !reserve(&t.queued_jobs, 1, t.queue_jobs) {
             return Err(Skip::Busy);
         }
-        let cost = n.max(held as u64);
+        let cost = n.max((held as u64).min(1));
         if !reserve(&t.queued_bytes, cost, t.queue_max) {
             t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             return Err(Skip::Busy);
@@ -1060,7 +1060,7 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
             w.stop(deadline);
             break;
         }
-        if tier.stopping() {
+        if tier.stopping() && tier.path.as_os_str().is_empty() {
             // `Stop` はこの後に届く。それまでの仕事は行わずに落とす
             continue;
         }
@@ -1291,11 +1291,12 @@ impl Worker {
     /// 実際の大きさが上限を超える）
     fn start(&mut self) {
         let t = self.tier;
+        let made = self.make_gen().map_err(|e| (Op::Write, e.to_string()));
         let r = injected(t, INJECT_DELETE_OLD)
             .map_err(|e| format!("cannot list the directory: {e}"))
             .and_then(|()| self.fs.delete_old(&t.gen, &|| t.stopping()))
             .map_err(|why| (Op::DeleteOld, why))
-            .and_then(|()| self.make_gen().map_err(|e| (Op::Write, e.to_string())));
+            .and(made);
         let Err((op, why)) = r else {
             self.starting = false;
             let _ = t
@@ -1876,7 +1877,7 @@ mod sys {
             let ent = unsafe { readdir(dir) };
             if ent.is_null() {
                 let e = io::Error::last_os_error();
-                if e.raw_os_error() != Some(0) {
+                if e.raw_os_error() == Some(1) {
                     failed = Some(e);
                 }
                 break;
