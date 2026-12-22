@@ -14,7 +14,7 @@ use crate::runtime::io::{
 use crate::runtime::tcp::TcpStream;
 use crate::runtime::{IoBuf, IoBufMut};
 use bytes::Bytes;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -107,7 +107,8 @@ impl BufferedReadState for UpIo {
     }
 }
 
-/// 選んだエンドポイント。
+/// 選んだエンドポイント。[`Picked::begin`] を呼んだら、要求の終わりに [`Picked::end`]（上流が答えた・上流の側で失敗した）
+/// か [`Picked::abandon`]（上流の答えが無い）をちょうど 1 回呼ぶ。どちらも呼ばずに捨てたら、探りだけは返す（Drop。B-728）。
 pub struct Picked {
     pub cfg: Arc<ClusterCfg>,
     pub eps: Arc<EndpointSet>,
@@ -117,6 +118,26 @@ pub struct Picked {
     pub tls: Option<Arc<UpstreamTls>>,
     /// TLS の名前にする要求の Host（ポートを除く）。`ClusterCfg::auto_sni` の HTTP の要求だけ（B-375）
     pub sni: Option<Bytes>,
+    /// Linkerd の形の外れ値検出の探り（B-728）: 0 は探りでない。探りなら、取ったときにエンドポイントの
+    /// `ejected_until_ms` へ書いた値（探りの期限）。`end`・`abandon`・Drop が 0 に戻す
+    pub probe: Cell<u64>,
+}
+
+/// 探りの期限（ミリ秒。B-728）: 探りがこの時間を過ぎても終わらなければ、次の要求も探りとして通す（linkerd2-proxy の探りに
+/// 期限は無い。終わらない探りでエンドポイントが外れたままにならないように置く）。結果は先に出た方で決める。
+const PROBE_DEADLINE_MS: u64 = 10_000;
+
+/// 外れの 1 語（`EndpointState::ejected_until_ms`）の最下位のビット: 1 なら Linkerd の探りの最中、0 なら罰（B-728）。
+const PROBING: u64 = 1;
+
+/// 外れ値検出の今（`httpcore::now_ms`）。試験ではスレッドごとに時計を渡せる。
+#[inline]
+fn clock_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = tests::TEST_CLOCK.with(Cell::get) {
+        return t;
+    }
+    super::httpcore::now_ms()
 }
 
 impl Picked {
@@ -141,35 +162,210 @@ impl Picked {
         }
     }
 
+    /// 上流が答えた（か、上流の側で失敗した）要求の終わり。`status_5xx` は 5xx の応答、`gateway_error` は 502・503・504 の
+    /// 応答と上流の側の失敗（接続できない・リセット・タイムアウト）。どちらも偽なら成功。成功の続く経路では、失敗の数えを
+    /// 読んで 0 と比べるだけで、共有の語へ書かない（B-728）。探りなら結果を書く（成功で戻し、失敗で次の罰）。
     pub fn end(&self, status_5xx: bool, gateway_error: bool) {
         let Some(e) = self.endpoint() else { return };
         e.state.active.fetch_sub(1, Ordering::Relaxed);
         // 外れ値検出（連続 5xx / ゲートウェイエラー）
         let Some(o) = &self.cfg.outlier else { return };
-        if status_5xx || gateway_error {
-            let n = e.state.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
-            let hit = (o.consecutive_5xx > 0 && n >= o.consecutive_5xx as usize)
-                || (gateway_error
-                    && o.consecutive_gateway > 0
-                    && n >= o.consecutive_gateway as usize);
-            if hit {
-                let total = self.eps.endpoints.len().max(1);
-                let ejected = self
-                    .eps
-                    .endpoints
-                    .iter()
-                    .filter(|x| x.is_ejected(super::httpcore::now_ms()))
-                    .count();
-                if (ejected + 1) * 100 <= total * o.max_ejection_percent.max(1) as usize
-                    || ejected == 0
-                {
-                    let until = super::httpcore::now_ms() + o.base_ejection.as_millis() as u64;
-                    e.state.ejected_until_ms.store(until, Ordering::Relaxed);
-                    e.state.consecutive_5xx.store(0, Ordering::Relaxed);
-                }
-            }
-        } else {
+        let fail = status_5xx || gateway_error;
+        if self.probe.get() != 0 && self.end_probe(e, o, fail) {
+            return;
+        }
+        if fail {
+            failed(&self.eps, e, o, gateway_error);
+        } else if e.state.consecutive_5xx.load(Ordering::Relaxed) != 0 {
             e.state.consecutive_5xx.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// 上流の答えの無い終わり（下流の誤り・ローカルの応答など）: 同時要求数だけを戻し、外れ値検出には成功にも失敗にも
+    /// 数えない。探りなら探りを返す（次の要求がすぐ探りを取れる。B-728）。
+    pub fn abandon(&self) {
+        let Some(e) = self.endpoint() else { return };
+        e.state.active.fetch_sub(1, Ordering::Relaxed);
+        if self.probe.get() != 0 {
+            self.give_back_probe(e);
+        }
+    }
+
+    /// 探りの結果（Linkerd の probation）: 成功なら戻し（罰の回数を 0 に。次の罰は最小から）、失敗なら次の罰（倍。最大まで）。
+    /// 期限を過ぎて次の探りが出ていても、先に出た結果で決める（要求がどれも期限より長いエンドポイントが、戻れない・罰が
+    /// 延びないままにならない）。探りの段が既に終わっていれば（ほかの探りの結果で決まった）偽を返し、普通の要求として扱う。
+    #[cold]
+    #[inline(never)]
+    fn end_probe(&self, e: &MeshEndpoint, o: &OutlierCfg, fail: bool) -> bool {
+        self.probe.set(0);
+        let st = &e.state;
+        let mut v = st.ejected_until_ms.load(Ordering::Relaxed);
+        while v & PROBING != 0 {
+            let n = st.ejections.load(Ordering::Relaxed);
+            let to = if fail {
+                ejected_until(clock_ms(), penalty_ms(o, n))
+            } else {
+                0
+            };
+            match st
+                .ejected_until_ms
+                .compare_exchange(v, to, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) if fail => {
+                    st.ejections.store(n.saturating_add(1), Ordering::Relaxed);
+                    return true;
+                }
+                Ok(_) => {
+                    st.ejections.store(0, Ordering::Relaxed);
+                    st.consecutive_5xx.store(0, Ordering::Relaxed);
+                    return true;
+                }
+                Err(cur) => v = cur,
+            }
+        }
+        false
+    }
+
+    /// 結果の無いまま終わった探りを返す: 罰の明けた値に戻し、次の要求が探りを取れるようにする（ほかの要求が引き継いだ・
+    /// 結果が決まった後の状態は上書きしない）。
+    #[cold]
+    #[inline(never)]
+    fn give_back_probe(&self, e: &MeshEndpoint) {
+        let p = self.probe.replace(0);
+        let over = (clock_ms().min(p) & !PROBING).max(2);
+        let _ = e.state.ejected_until_ms.compare_exchange(
+            p,
+            over,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for Picked {
+    /// `end`・`abandon` を呼ばずに捨てた探り（要求のフューチャの取り消し・送る前の終わり）を返す（B-728）。
+    #[inline]
+    fn drop(&mut self) {
+        if self.probe.get() != 0 {
+            if let Some(e) = self.endpoint() {
+                self.give_back_probe(e);
+            }
+        }
+    }
+}
+
+/// 上流の側の失敗 1 回: 続けての失敗を 1 足し、回数に達したら数えを 0 にして外すかを決める（外さなくても 0 にする。Envoy の
+/// `onConsecutiveErrorWorker`）。外している間の失敗は数えない（Envoy は外したホストで検出せず、戻すときに数えを 0 にする。
+/// Linkerd は門の閉じた間の応答を捨てるので、罰が明けて探りを待つ間も数えない）。
+#[cold]
+#[inline(never)]
+fn failed(eps: &EndpointSet, e: &MeshEndpoint, o: &OutlierCfg, gateway_error: bool) {
+    let st = &e.state;
+    let v = st.ejected_until_ms.load(Ordering::Relaxed);
+    if v != 0 && !(matches!(o.readmit, Readmit::Envoy { .. }) && v <= clock_ms()) {
+        return;
+    }
+    let n = st.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
+    let hit = (o.consecutive_5xx > 0 && n >= o.consecutive_5xx as usize)
+        || (gateway_error && o.consecutive_gateway > 0 && n >= o.consecutive_gateway as usize);
+    if hit {
+        st.consecutive_5xx.store(0, Ordering::Relaxed);
+        try_eject(eps, e, o, v);
+    }
+}
+
+/// 回数に達したエンドポイントを外す（Envoy の `ejectHost`）。`v` は呼び手が読んだ外れの 1 語（0 か、Envoy の時間の過ぎた値）。
+/// - 上限（B-733）: 外れているものに 1 足した割合が `max_ejection_percent` 以下のときだけ外す（0 % は外さない）。
+///   `always_eject_one` なら、外れているものが無いときは上限を超えても外す。
+/// - 外す時間（B-728）: [`penalty_ms`]。Envoy の回数は、戻してから過ぎた `interval` の数だけ減らしてから数える（Envoy は
+///   `interval` ごとの見回りで 1 ずつ減らす。時計の仕事をデータプレーンに足さないよう、次に外すときにまとめて引く）。
+/// - `v` からの compare-exchange で書き、同時に回数に達した要求が 2 回外さない。
+fn try_eject(eps: &EndpointSet, e: &MeshEndpoint, o: &OutlierCfg, v: u64) {
+    let now = clock_ms();
+    let ejected = eps.endpoints.iter().filter(|x| x.is_ejected(now)).count();
+    let within = (ejected + 1) * 100 <= eps.endpoints.len() * o.max_ejection_percent as usize;
+    if !within && !(o.always_eject_one && ejected == 0) {
+        return;
+    }
+    let st = &e.state;
+    let n = match o.readmit {
+        Readmit::Envoy { .. } => {
+            // 戻した時刻（時間が過ぎてまだ選ばれていなければ、過ぎた時刻）
+            let back = match v {
+                0 => st.readmitted_ms.load(Ordering::Relaxed),
+                v => v,
+            };
+            let quiet = now
+                .saturating_sub(back)
+                .checked_div(o.interval.as_millis() as u64)
+                .unwrap_or(0);
+            st.ejections
+                .load(Ordering::Relaxed)
+                .saturating_sub(quiet.min(u32::MAX as u64) as u32)
+        }
+        // 門が開いていた（戻した）後の最初の罰は最小から
+        Readmit::Linkerd { .. } => 0,
+    };
+    let until = ejected_until(now, penalty_ms(o, n));
+    if st
+        .ejected_until_ms
+        .compare_exchange(v, until, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        st.ejections.store(next_ejections(o, n), Ordering::Relaxed);
+    }
+}
+
+/// 外れの 1 語に書く、外す時間の終わり（0 でなく、探りの印の無い値）。
+fn ejected_until(now: u64, penalty: u64) -> u64 {
+    (now.saturating_add(penalty).saturating_add(1) & !PROBING).max(2)
+}
+
+/// 今までの回数 `n` から外した後の回数（Envoy は `n × base < max + base` の間だけ増やす。Linkerd は罰の回数）。
+fn next_ejections(o: &OutlierCfg, n: u32) -> u32 {
+    if let Readmit::Envoy { max_ejection, .. } = o.readmit {
+        let base = o.base_ejection.as_millis() as u64;
+        let max = max_ejection.as_millis() as u64;
+        if (n as u64).saturating_mul(base) >= max.saturating_add(base) {
+            return n;
+        }
+    }
+    n.saturating_add(1)
+}
+
+/// 外す時間（ミリ秒。B-728）。`n` は今までの回数（Envoy は減らした後の数、Linkerd は罰の回数）。
+/// - Envoy: `min(base × 外した後の回数, max_ejection)` に 0〜`jitter` のゆらぎを足す（`checkHostForUneject`）。
+/// - Linkerd: `min(min_backoff × 2^n, max_backoff)` に、その `jitter_ratio` 倍までのゆらぎを足す（足して `max_backoff` を
+///   超えない。linkerd2-proxy の `ExponentialBackoff`）。
+fn penalty_ms(o: &OutlierCfg, n: u32) -> u64 {
+    let base = o.base_ejection.as_millis() as u64;
+    match o.readmit {
+        Readmit::Envoy {
+            max_ejection,
+            jitter,
+        } => {
+            let t = base
+                .saturating_mul(next_ejections(o, n) as u64)
+                .min(max_ejection.as_millis() as u64);
+            match jitter.as_millis() as u64 {
+                0 => t,
+                j => t.saturating_add(super::httpcore::rand_u64() % j.saturating_add(1)),
+            }
+        }
+        Readmit::Linkerd {
+            max_backoff,
+            jitter_ratio,
+        } => {
+            let max = max_backoff.as_millis() as u64;
+            let t = 1u64
+                .checked_shl(n)
+                .map_or(max, |m| base.saturating_mul(m).min(max));
+            if jitter_ratio <= 0.0 {
+                return t;
+            }
+            let r = (super::httpcore::rand_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            let j = (t as f64 * jitter_ratio as f64 * r) as u64;
+            t.saturating_add(j.min(max.saturating_sub(t)))
         }
     }
 }
@@ -196,59 +392,24 @@ pub fn pick(
             addr,
             tls,
             sni: None,
+            probe: Cell::new(0),
         });
     }
     if eps.healthy.is_empty() {
         return Err(ResponseFlag::NoHealthyUpstream);
     }
-    let now = super::httpcore::now_ms();
-    // どの方式も、使える（外れていない・`exclude` に無い）エンドポイントがある間は使えないものを返さない。全部使えない
-    // ときだけ使えないものを返す（パニック。B-710）
-    let n = eps.healthy.len();
-    let idx = if n == 1 {
-        eps.healthy[0]
-    } else if let Some(h) = hash {
-        // 一貫性ハッシュ（jump consistent hash。リング・Maglev の代わり）。選んだものが使えなければ並びの次の使えるものへ
-        // （ほかの鍵は自分のエンドポイントのまま）
-        let b = jump_hash(h, n as i32) as usize;
-        let i = eps.healthy[b];
-        if usable(&eps, i, now, exclude) {
-            i
-        } else {
-            next_usable(&eps, b, now, exclude).unwrap_or(i)
-        }
-    } else {
-        match cfg.lb {
-            LbPolicy::LeastRequest => {
-                // power of two choices（Envoy の LEAST_REQUEST と同じ）
-                let mut best = None;
-                for _ in 0..2 {
-                    let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
-                    if !usable(&eps, i, now, exclude) {
-                        continue;
-                    }
-                    let a = eps.endpoints[i].state.active.load(Ordering::Relaxed);
-                    match best {
-                        Some((_, ba)) if ba <= a => {}
-                        _ => best = Some((i, a)),
-                    }
-                }
-                match best {
-                    Some((i, _)) => i,
-                    None => rr_pick(&eps, now, exclude),
-                }
-            }
-            LbPolicy::Random => {
-                let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
-                if usable(&eps, i, now, exclude) {
-                    i
-                } else {
-                    rr_pick(&eps, now, exclude)
-                }
-            }
-            _ => rr_pick(&eps, now, exclude),
-        }
-    };
+    let mut idx = select(&eps, &cfg, hash, exclude);
+    // 外れの 1 語が 0 でないもの（外す時間が過ぎた・全部使えないので外れたものを選んだ）だけ、戻す・探りを取る（B-728）。
+    // 外していないエンドポイントは、この 1 回の読みと 0 との比べだけ（時計は読まない）
+    let mut probe = 0;
+    if eps.endpoints[idx]
+        .state
+        .ejected_until_ms
+        .load(Ordering::Relaxed)
+        != 0
+    {
+        (idx, probe) = settle(&eps, &cfg, idx, hash, exclude);
+    }
     let ep = &eps.endpoints[idx];
     let tls = match &ep.tls {
         Some(t) => Some(t.clone()),
@@ -266,20 +427,132 @@ pub fn pick(
         addr,
         tls,
         sni: None,
+        probe: Cell::new(probe),
     })
 }
 
-/// 使える（外れ値検出で外れていない・`exclude` に無い）エンドポイントか。閉包にせず値で渡す（`&dyn Fn` で渡すと閉包の中身を
-/// 毎回スタックに作り、使えないものの無い選択にも命令が載る。B-710）。
+/// 釣り合わせの方式で 1 つ選ぶ。どの方式も、使える（外れていない・外す時間が過ぎた・`exclude` に無い）エンドポイントがある
+/// 間は使えないものを返さない。全部使えないときだけ使えないものを返す（パニック。B-710）。
 #[inline(always)]
-fn usable(eps: &EndpointSet, i: usize, now: u64, exclude: &[SocketAddr]) -> bool {
+fn select(eps: &EndpointSet, cfg: &ClusterCfg, hash: Option<u64>, exclude: &[SocketAddr]) -> usize {
+    let n = eps.healthy.len();
+    if n == 1 {
+        eps.healthy[0]
+    } else if let Some(h) = hash {
+        // 一貫性ハッシュ（jump consistent hash。リング・Maglev の代わり）。選んだものが使えなければ並びの次の使えるものへ
+        // （ほかの鍵は自分のエンドポイントのまま）
+        let b = jump_hash(h, n as i32) as usize;
+        let i = eps.healthy[b];
+        if usable(eps, i, exclude) {
+            i
+        } else {
+            next_usable(eps, b, exclude).unwrap_or(i)
+        }
+    } else {
+        match cfg.lb {
+            LbPolicy::LeastRequest => {
+                // power of two choices（Envoy の LEAST_REQUEST と同じ）
+                let mut best = None;
+                for _ in 0..2 {
+                    let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
+                    if !usable(eps, i, exclude) {
+                        continue;
+                    }
+                    let a = eps.endpoints[i].state.active.load(Ordering::Relaxed);
+                    match best {
+                        Some((_, ba)) if ba <= a => {}
+                        _ => best = Some((i, a)),
+                    }
+                }
+                match best {
+                    Some((i, _)) => i,
+                    None => rr_pick(eps, exclude),
+                }
+            }
+            LbPolicy::Random => {
+                let i = eps.healthy[super::httpcore::rand_u32() as usize % n];
+                if usable(eps, i, exclude) {
+                    i
+                } else {
+                    rr_pick(eps, exclude)
+                }
+            }
+            _ => rr_pick(eps, exclude),
+        }
+    }
+}
+
+/// 選んだものの外れの 1 語が 0 でないとき（B-728）: 外す時間が過ぎていれば、Envoy の形は戻し、Linkerd の形は探りを取る
+/// （`(添字, 探りの値)` を返す）。まだ外れている（全部使えないので選んだ〈パニック〉）ならそのまま送る（探りではないので、
+/// 結果は数えない）。選んだ後にほかの要求が探りを取った・外したなら、使えるものがある間は選び直す。
+#[cold]
+#[inline(never)]
+fn settle(
+    eps: &EndpointSet,
+    cfg: &ClusterCfg,
+    mut idx: usize,
+    hash: Option<u64>,
+    exclude: &[SocketAddr],
+) -> (usize, u64) {
+    let linkerd = matches!(
+        cfg.outlier,
+        Some(OutlierCfg {
+            readmit: Readmit::Linkerd { .. },
+            ..
+        })
+    );
+    // 選び直すのは、同じエンドポイントをほかの要求と取り合って負けたときだけ（エンドポイントの数で止める）
+    for _ in 0..=eps.healthy.len() {
+        let st = &eps.endpoints[idx].state;
+        let now = clock_ms();
+        let v = st.ejected_until_ms.load(Ordering::Relaxed);
+        if v == 0 {
+            return (idx, 0);
+        }
+        if v <= now {
+            let to = if linkerd {
+                now.saturating_add(PROBE_DEADLINE_MS) | PROBING
+            } else {
+                // 次に外すときに、ここから `interval` ごとに外した回数を減らす（後戻りさせない）
+                st.readmitted_ms.fetch_max(v, Ordering::Relaxed);
+                0
+            };
+            if st
+                .ejected_until_ms
+                .compare_exchange(v, to, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return (idx, to);
+            }
+        }
+        if !eps.healthy.iter().any(|&h| usable(eps, h, exclude)) {
+            return (idx, 0);
+        }
+        idx = select(eps, cfg, hash, exclude);
+    }
+    (idx, 0)
+}
+
+/// 使える（外れていない〈外れの 1 語が 0〉か外す時間が過ぎた・`exclude` に無い）エンドポイントか。閉包にせず値で渡す
+/// （`&dyn Fn` で渡すと閉包の中身を毎回スタックに作り、使えないものの無い選択にも命令が載る。B-710）。外していない
+/// エンドポイントは 1 回の読みと 0 との比べだけで、時計を読まない（B-728）。
+#[inline(always)]
+fn usable(eps: &EndpointSet, i: usize, exclude: &[SocketAddr]) -> bool {
     let e = &eps.endpoints[i];
-    !e.is_ejected(now) && !exclude.contains(&e.addr)
+    let v = e.state.ejected_until_ms.load(Ordering::Relaxed);
+    (v == 0 || time_over(v)) && !exclude.contains(&e.addr)
+}
+
+/// 外れの 1 語が 0 でないエンドポイントの、外す時間（か探りの期限）が過ぎたか（B-728）。
+#[cold]
+#[inline(never)]
+fn time_over(v: u64) -> bool {
+    v <= clock_ms()
 }
 
 /// ラウンドロビン（重みがあれば重み付き。重みは最大公約数で割ってあり、等しければ単純なラウンドロビン）の次の 1 つ。
 /// 使えなければ、使えるものの中から重みに比例して選ぶ（[`usable_by_weight`]）。使えるものが無ければ次の 1 つ（パニック）。
-fn rr_pick(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> usize {
+fn rr_pick(eps: &EndpointSet, exclude: &[SocketAddr]) -> usize {
     let n = eps.healthy.len();
     let c = eps.rr.fetch_add(1, Ordering::Relaxed);
     let i = if eps.total_weight != n as u64 {
@@ -298,21 +571,21 @@ fn rr_pick(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> usize {
     } else {
         eps.healthy[c % n]
     };
-    if usable(eps, i, now, exclude) {
+    if usable(eps, i, exclude) {
         return i;
     }
-    usable_by_weight(eps, now, exclude).unwrap_or(i)
+    usable_by_weight(eps, exclude).unwrap_or(i)
 }
 
 /// 使えるエンドポイントから、重みに比例して 1 つ選ぶ（健康な並びを 1 回だけ走査する重み付きの貯留抽出。確保しない）。
 /// 使えるものが無ければ `None`。選んだものが使えなかったときだけ通る。
 #[cold]
 #[inline(never)]
-fn usable_by_weight(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> Option<usize> {
+fn usable_by_weight(eps: &EndpointSet, exclude: &[SocketAddr]) -> Option<usize> {
     let mut total = 0u64;
     let mut pick = None;
     for (&h, &w) in eps.healthy.iter().zip(&eps.weights) {
-        if !usable(eps, h, now, exclude) {
+        if !usable(eps, h, exclude) {
             continue;
         }
         let w = w as u64;
@@ -327,11 +600,11 @@ fn usable_by_weight(eps: &EndpointSet, now: u64, exclude: &[SocketAddr]) -> Opti
 /// 健康な並びの `b` 番目の次から順に見て、最初の使えるエンドポイント（一貫性ハッシュの選んだものが使えないとき）。
 #[cold]
 #[inline(never)]
-fn next_usable(eps: &EndpointSet, b: usize, now: u64, exclude: &[SocketAddr]) -> Option<usize> {
+fn next_usable(eps: &EndpointSet, b: usize, exclude: &[SocketAddr]) -> Option<usize> {
     let n = eps.healthy.len();
     (1..n)
         .map(|k| eps.healthy[(b + k) % n])
-        .find(|&i| usable(eps, i, now, exclude))
+        .find(|&i| usable(eps, i, exclude))
 }
 
 fn jump_hash(mut key: u64, buckets: i32) -> i32 {
@@ -699,6 +972,11 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// 外れ値検出の試験の時計（`None` は本物。スレッドごと）
+        pub(super) static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
     /// B-375: 要求の Host からポートを除いて TLS の名前にする（名前にならない Host は繋がない）
     #[test]
     fn request_host_becomes_tls_server_name() {
@@ -797,13 +1075,7 @@ mod tests {
     /// 最大の回数の連続した失敗で外れ、外れている間は選ばれない。成功した要求は数えを 0 に戻す
     #[test]
     fn linkerd_failure_accrual_counts_failures_from_every_worker() {
-        let out = OutlierCfg {
-            consecutive_5xx: 3,
-            consecutive_gateway: 3,
-            base_ejection: Duration::from_secs(30),
-            max_ejection_percent: 100,
-            interval: Duration::from_secs(1),
-        };
+        let out = linkerd_outlier(3, 30, 60);
         let good: SocketAddr = "10.0.0.1:80".parse().unwrap();
         let bad: SocketAddr = "10.0.0.2:80".parse().unwrap();
         let s = Arc::new(slot_with_outlier(
@@ -1034,6 +1306,518 @@ mod tests {
                     assert!(all.contains(&pick(&s, None, Some(9), &[]).unwrap().addr));
                 }
             }
+        }
+    }
+
+    /// 外れ値検出の試験の時計（このスレッドだけ。捨てると本物に戻る）
+    struct TestClock;
+
+    /// 試験の時計の始まり（偶数: 外れの 1 語が丸められない）
+    const T0: u64 = 1_000_000;
+
+    impl TestClock {
+        fn at(ms: u64) -> TestClock {
+            TEST_CLOCK.with(|c| c.set(Some(ms)));
+            TestClock
+        }
+        fn set(&self, ms: u64) {
+            TEST_CLOCK.with(|c| c.set(Some(ms)));
+        }
+        fn advance(&self, ms: u64) {
+            self.set(clock_ms() + ms);
+        }
+    }
+
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            TEST_CLOCK.with(|c| c.set(None));
+        }
+    }
+
+    /// Linkerd の consecutive failures（`max` 回・`min_backoff` 秒・`max_backoff` 秒・ゆらぎ無し）
+    fn linkerd_outlier(max: u32, min_s: u64, max_s: u64) -> OutlierCfg {
+        OutlierCfg {
+            consecutive_5xx: max,
+            consecutive_gateway: max,
+            base_ejection: Duration::from_secs(min_s),
+            max_ejection_percent: 100,
+            always_eject_one: false,
+            interval: Duration::from_secs(1),
+            readmit: Readmit::Linkerd {
+                max_backoff: Duration::from_secs(max_s),
+                jitter_ratio: 0.0,
+            },
+        }
+    }
+
+    /// Envoy の外れ値検出（連続 5xx `c5` 回・base 秒・max 秒・ゆらぎ無し・上限 100 %・interval 10 秒）
+    fn envoy_outlier(c5: u32, base_s: u64, max_s: u64) -> OutlierCfg {
+        OutlierCfg {
+            consecutive_5xx: c5,
+            consecutive_gateway: 0,
+            base_ejection: Duration::from_secs(base_s),
+            max_ejection_percent: 100,
+            always_eject_one: false,
+            interval: Duration::from_secs(10),
+            readmit: Readmit::Envoy {
+                max_ejection: Duration::from_secs(max_s),
+                jitter: Duration::ZERO,
+            },
+        }
+    }
+
+    /// 重み付きで外れ値検出のあるクラスタ
+    fn outlier_slot(eps: &[(&str, u32)], lb: LbPolicy, out: OutlierCfg) -> ClusterSlot {
+        let s = slot_with_outlier(vec![], lb, Some(out));
+        s.endpoints.store(Arc::new(EndpointSet::new(
+            eps.iter()
+                .map(|(a, w)| {
+                    let mut e = MeshEndpoint::new(a.parse().unwrap());
+                    e.weight = *w;
+                    e
+                })
+                .collect(),
+        )));
+        s
+    }
+
+    fn state_of(s: &ClusterSlot, a: SocketAddr) -> Arc<EndpointState> {
+        let eps = s.endpoints.load();
+        eps.endpoints
+            .iter()
+            .find(|e| e.addr == a)
+            .unwrap()
+            .state
+            .clone()
+    }
+
+    /// 外す時間の残り（ミリ秒）
+    fn remaining(st: &EndpointState) -> u64 {
+        st.ejected_until_ms
+            .load(Ordering::Relaxed)
+            .saturating_sub(clock_ms())
+    }
+
+    fn word(st: &EndpointState) -> u64 {
+        st.ejected_until_ms.load(Ordering::Relaxed)
+    }
+
+    fn count(st: &EndpointState) -> u32 {
+        st.ejections.load(Ordering::Relaxed)
+    }
+
+    /// `a` を選ぶまで選び（ほかを選んだら成功で終える）、選んだもの（`begin` 済み）を返す（1000 回で出なければ落とす）
+    fn pick_until(s: &ClusterSlot, a: SocketAddr) -> Picked {
+        for _ in 0..1000 {
+            let p = pick(s, None, None, &[]).unwrap();
+            p.begin();
+            if p.addr == a {
+                return p;
+            }
+            p.end(false, false);
+        }
+        panic!("{a} was not picked in 1000 picks");
+    }
+
+    /// `a` が選ばれない（200 回と、一貫性ハッシュの 200 個の鍵）
+    fn assert_never_picked(s: &ClusterSlot, a: SocketAddr, what: &str) {
+        for _ in 0..200 {
+            assert_ne!(pick(s, None, None, &[]).unwrap().addr, a, "{what}");
+        }
+        for h in 0..200u64 {
+            let p = pick(s, None, Some(h), &[]).unwrap();
+            assert_ne!(p.addr, a, "{what}: hash {h}");
+        }
+    }
+
+    const GOOD: &str = "10.0.0.1:80";
+    const BAD: &str = "10.0.0.2:80";
+
+    /// 失敗する方が先・後の 2 つの並びと、重み 1・10000（Linkerd）
+    fn orders() -> Vec<[(&'static str, u32); 2]> {
+        let mut v = Vec::new();
+        for w in [1, 10000] {
+            v.push([(GOOD, w), (BAD, w)]);
+            v.push([(BAD, w), (GOOD, w)]);
+        }
+        v
+    }
+
+    /// B-728（Linkerd）: 最大の回数の失敗で外れ、罰の間は選ばれない。罰が明けたら探りの 1 要求だけが届き、探りの失敗は
+    /// 罰を倍にして最大で止める（30→60→120→120 秒）。探りの成功で戻り（探りでない要求が届く）、次の罰は最小から
+    #[test]
+    fn b728_linkerd_penalty_probe_and_backoff() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for order in orders() {
+            for lb in POLICIES {
+                let what = format!("{lb:?} {order:?}");
+                let clock = TestClock::at(T0);
+                let s = outlier_slot(&order, lb, linkerd_outlier(3, 30, 120));
+                let st = state_of(&s, bad);
+                for _ in 0..3 {
+                    pick_until(&s, bad).end(true, false);
+                }
+                assert_eq!(remaining(&st), 30_000, "{what}");
+                for want in [60_000, 120_000, 120_000] {
+                    clock.set(word(&st) - 1);
+                    assert_never_picked(&s, bad, &format!("{what}: during the penalty"));
+                    clock.advance(1);
+                    let probe = pick_until(&s, bad);
+                    assert_ne!(probe.probe.get(), 0, "{what}: not a probe");
+                    assert_never_picked(&s, bad, &format!("{what}: while probing"));
+                    probe.end(true, false);
+                    assert_eq!(remaining(&st), want, "{what}: after a failed probe");
+                }
+                clock.set(word(&st));
+                pick_until(&s, bad).end(false, false);
+                assert_eq!((word(&st), count(&st)), (0, 0), "{what}: readmitted");
+                let p = pick_until(&s, bad);
+                assert_eq!(p.probe.get(), 0, "{what}: an ordinary request");
+                p.end(false, false);
+                for _ in 0..3 {
+                    pick_until(&s, bad).end(true, false);
+                }
+                assert_eq!(remaining(&st), 30_000, "{what}: the next penalty");
+                assert_eq!(st.active.load(Ordering::Relaxed), 0, "{what}");
+            }
+        }
+    }
+
+    /// B-728（Linkerd）: 罰が明けた後に同時に来た要求（8 つのスレッドの 400 の要求を、全部持ったまま）のうち、失敗する方へ
+    /// 届くのはちょうど 1 つ（探り）。結果の無いまま捨てた探りは返り、次の要求がまた探りを取る
+    #[test]
+    fn b728_linkerd_one_probe_among_simultaneous_requests() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for order in orders() {
+            for lb in POLICIES {
+                let what = format!("{lb:?} {order:?}");
+                let clock = TestClock::at(T0);
+                let s = Arc::new(outlier_slot(&order, lb, linkerd_outlier(1, 30, 120)));
+                let st = state_of(&s, bad);
+                pick_until(&s, bad).end(true, false);
+                clock.set(word(&st));
+                let now = clock_ms();
+                // 全部のスレッドが選び終わるまで、選んだものを持ったままにする（探りを返さない）
+                let sync = Arc::new(std::sync::Barrier::new(8));
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        let (s, sync) = (s.clone(), sync.clone());
+                        std::thread::spawn(move || {
+                            let _clock = TestClock::at(now);
+                            sync.wait();
+                            let held: Vec<Picked> = (0..50)
+                                .map(|_| pick(&s, None, None, &[]).unwrap())
+                                .collect();
+                            sync.wait();
+                            (
+                                held.iter().filter(|p| p.addr == bad).count(),
+                                held.iter().filter(|p| p.probe.get() != 0).count(),
+                            )
+                        })
+                    })
+                    .collect();
+                let (mut to_bad, mut probes) = (0, 0);
+                for t in threads {
+                    let (b, p) = t.join().unwrap();
+                    to_bad += b;
+                    probes += p;
+                }
+                assert_eq!((to_bad, probes), (1, 1), "{what}");
+                assert_eq!(word(&st), now, "{what}: the dropped probe is given back");
+                let p = pick_until(&s, bad);
+                assert_ne!(p.probe.get(), 0, "{what}: the next request probes");
+                p.end(false, false);
+                assert_eq!(word(&st), 0, "{what}");
+            }
+        }
+    }
+
+    /// B-728（Linkerd）: 上流の答えの無い終わり（`abandon`）と、捨てた探りは、探りを返すだけで罰の回数を変えない。返した
+    /// 探りの後の状態は、返した側が書き換えない
+    #[test]
+    fn b728_linkerd_probe_without_a_result_is_given_back() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        let clock = TestClock::at(T0);
+        let s = outlier_slot(
+            &[(GOOD, 1), (BAD, 1)],
+            LbPolicy::LeastRequest,
+            linkerd_outlier(1, 30, 120),
+        );
+        let st = state_of(&s, bad);
+        pick_until(&s, bad).end(true, false);
+        clock.set(word(&st));
+        let p = pick_until(&s, bad);
+        assert_ne!(p.probe.get(), 0);
+        p.abandon();
+        assert_eq!((word(&st), count(&st)), (clock_ms(), 1), "abandon");
+        assert_eq!(st.active.load(Ordering::Relaxed), 0, "abandon");
+        // 期限を過ぎて引き継がれた探りを捨てても、後の探りはそのまま
+        let old = pick_until(&s, bad);
+        clock.set(old.probe.get());
+        let new = pick_until(&s, bad);
+        assert_ne!(new.probe.get(), 0, "taken over");
+        drop(old);
+        assert_eq!(word(&st), new.probe.get(), "the later probe still runs");
+        assert_never_picked(&s, bad, "while the later probe runs");
+        drop(new);
+        // 返した値は、今（奇数なら 1 つ前の偶数）: 次の要求がすぐ探りを取れる
+        assert_eq!((word(&st), count(&st)), (clock_ms() & !1, 1), "drop");
+        // 探りでない要求の `abandon` は、失敗の数えに触らない
+        let s = outlier_slot(
+            &[(GOOD, 1), (BAD, 1)],
+            LbPolicy::LeastRequest,
+            linkerd_outlier(3, 30, 120),
+        );
+        let st = state_of(&s, bad);
+        pick_until(&s, bad).end(true, false);
+        pick_until(&s, bad).abandon();
+        assert_eq!(st.consecutive_5xx.load(Ordering::Relaxed), 1);
+    }
+
+    /// B-728（Linkerd）: 期限を過ぎた探りは次の要求が引き継ぎ、結果は先に出た方で決める（期限より長くかかる要求だけの
+    /// エンドポイントも、成功で戻り、失敗で罰が延びる）。後の結果は罰を 2 回進めず、戻した後なら普通の要求として数える
+    #[test]
+    fn b728_linkerd_first_result_of_overlapping_probes_decides() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for old_first in [true, false] {
+            for fail in [true, false] {
+                let what = format!("old first {old_first}, fail {fail}");
+                let clock = TestClock::at(T0);
+                let s = outlier_slot(
+                    &[(GOOD, 1), (BAD, 1)],
+                    LbPolicy::LeastRequest,
+                    linkerd_outlier(2, 30, 120),
+                );
+                let st = state_of(&s, bad);
+                for _ in 0..2 {
+                    pick_until(&s, bad).end(true, false);
+                }
+                clock.set(word(&st));
+                let old = pick_until(&s, bad);
+                clock.set(old.probe.get() - 1);
+                assert_never_picked(&s, bad, &format!("{what}: before the deadline"));
+                clock.advance(1);
+                let new = pick_until(&s, bad);
+                assert_ne!(new.probe.get(), 0, "{what}: taken over");
+                assert_never_picked(&s, bad, &format!("{what}: one takeover"));
+                let (a, b) = if old_first { (old, new) } else { (new, old) };
+                a.end(fail, false);
+                if fail {
+                    assert_eq!((remaining(&st), count(&st)), (60_000, 2), "{what}");
+                } else {
+                    assert_eq!((word(&st), count(&st)), (0, 0), "{what}");
+                }
+                let after = word(&st);
+                b.end(true, false);
+                assert_eq!(word(&st), after, "{what}: the second result");
+                let failures = st.consecutive_5xx.load(Ordering::Relaxed);
+                assert_eq!(failures, !fail as usize, "{what}: failures counted");
+                assert_eq!(count(&st), if fail { 2 } else { 0 }, "{what}");
+            }
+        }
+    }
+
+    /// B-728（Linkerd）: エンドポイントが 1 つで外れている間は、今までどおりそこへ送り（パニック）、その結果は罰を変えない。
+    /// 罰が明けた後の最初の要求が探りで、その成功で戻る
+    #[test]
+    fn b728_linkerd_single_endpoint_recovers_through_a_probe() {
+        let clock = TestClock::at(T0);
+        let bad: SocketAddr = BAD.parse().unwrap();
+        let s = outlier_slot(
+            &[(BAD, 1)],
+            LbPolicy::LeastRequest,
+            linkerd_outlier(1, 30, 120),
+        );
+        let st = state_of(&s, bad);
+        pick_until(&s, bad).end(true, false);
+        for fail in [true, false] {
+            let p = pick_until(&s, bad);
+            assert_eq!(p.probe.get(), 0);
+            p.end(fail, false);
+            assert_eq!((remaining(&st), count(&st)), (30_000, 1), "fail {fail}");
+        }
+        clock.set(word(&st));
+        let probe = pick_until(&s, bad);
+        assert_ne!(probe.probe.get(), 0);
+        let other = pick_until(&s, bad);
+        assert_eq!(other.probe.get(), 0, "only one probe");
+        other.end(false, false);
+        assert_ne!(
+            word(&st),
+            0,
+            "a request that is not the probe does not readmit"
+        );
+        probe.end(false, false);
+        assert_eq!(word(&st), 0);
+    }
+
+    /// B-728（Linkerd）: 罰とゆらぎ（linkerd2-proxy の `ExponentialBackoff`: min × 2^n を max で止め、その jitter_ratio 倍
+    /// までを足し、足して max を超えない）
+    #[test]
+    fn b728_linkerd_penalty_and_jitter() {
+        let mut o = linkerd_outlier(1, 1, 10);
+        let want = [1_000, 2_000, 4_000, 8_000, 10_000, 10_000];
+        for (n, w) in want.iter().enumerate() {
+            assert_eq!(penalty_ms(&o, n as u32), *w, "n={n}");
+        }
+        for n in [63, 64, u32::MAX] {
+            assert_eq!(penalty_ms(&o, n), 10_000, "n={n}");
+        }
+        o.readmit = Readmit::Linkerd {
+            max_backoff: Duration::from_secs(10),
+            jitter_ratio: 0.5,
+        };
+        let (mut lo, mut hi) = (u64::MAX, 0);
+        for _ in 0..2_000 {
+            let t = penalty_ms(&o, 1);
+            (lo, hi) = (lo.min(t), hi.max(t));
+            assert!((2_000..=3_000).contains(&t), "{t}");
+            let t = penalty_ms(&o, 3);
+            assert!((8_000..=10_000).contains(&t), "capped at max: {t}");
+            assert_eq!(penalty_ms(&o, 4), 10_000, "no jitter past max");
+        }
+        assert!(lo < 2_200 && hi > 2_800, "jitter range {lo}..{hi}");
+    }
+
+    /// B-728（Envoy）: 外す時間は base × 続けて外した回数（`max_ejection_time` で止め、回数は `n × base < max + base` の間だけ
+    /// 増える）。時間が過ぎたら探り無しで戻る（次に選ばれたとき）
+    #[test]
+    fn b728_envoy_ejection_time_grows_and_is_capped() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for order in orders() {
+            for lb in POLICIES {
+                let what = format!("{lb:?} {order:?}");
+                let clock = TestClock::at(T0);
+                let s = outlier_slot(&order, lb, envoy_outlier(2, 30, 100));
+                let st = state_of(&s, bad);
+                for (want, n) in [
+                    (30_000, 1),
+                    (60_000, 2),
+                    (90_000, 3),
+                    (100_000, 4),
+                    (100_000, 5),
+                    (100_000, 5),
+                ] {
+                    let ended = word(&st);
+                    // 2 つの要求を同時に持てる（探りの 1 つに絞らない）
+                    let (a, b) = (pick_until(&s, bad), pick_until(&s, bad));
+                    assert_eq!((a.probe.get(), b.probe.get()), (0, 0), "{what}: no probe");
+                    assert_eq!(word(&st), 0, "{what}: readmitted when picked");
+                    assert_eq!(st.readmitted_ms.load(Ordering::Relaxed), ended, "{what}");
+                    a.end(true, false);
+                    b.end(true, false);
+                    assert_eq!((remaining(&st), count(&st)), (want, n), "{what}");
+                    clock.set(word(&st) - 1);
+                    assert_never_picked(&s, bad, &format!("{what}: ejection {n}"));
+                    clock.advance(1);
+                }
+            }
+        }
+        let o = envoy_outlier(1, 30, 100);
+        let times: Vec<u64> = (0..6).map(|n| penalty_ms(&o, n)).collect();
+        assert_eq!(times, [30_000, 60_000, 90_000, 100_000, 100_000, 100_000]);
+        // ゆらぎは 0〜max_ejection_time_jitter
+        let mut j = envoy_outlier(1, 30, 100);
+        j.readmit = Readmit::Envoy {
+            max_ejection: Duration::from_secs(100),
+            jitter: Duration::from_millis(500),
+        };
+        let all: Vec<u64> = (0..2_000).map(|_| penalty_ms(&j, 0)).collect();
+        assert!(all.iter().all(|t| (30_000..=30_500).contains(t)));
+        assert!(all.iter().any(|&t| t < 30_050) && all.iter().any(|&t| t > 30_450));
+    }
+
+    /// B-728（Envoy）: 続けて外した回数は、戻してから（外す時間が過ぎてから）`interval` ごとに 1 減る
+    #[test]
+    fn b728_envoy_ejection_count_decays_per_interval() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        let clock = TestClock::at(T0);
+        let o = envoy_outlier(1, 30, 300);
+        let s = outlier_slot(&[(GOOD, 1), (BAD, 1)], LbPolicy::LeastRequest, o.clone());
+        let st = state_of(&s, bad);
+        // 戻してからの時間（interval は 10 秒）と、減らした後の回数
+        for (quiet, left) in [
+            (0, 5),
+            (9_999, 5),
+            (10_000, 4),
+            (25_000, 3),
+            (40_000, 1),
+            (50_000, 0),
+            (1_000_000, 0),
+        ] {
+            st.ejections.store(5, Ordering::Relaxed);
+            st.ejected_until_ms.store(T0, Ordering::Relaxed);
+            st.readmitted_ms.store(0, Ordering::Relaxed);
+            clock.set(T0);
+            let p = pick_until(&s, bad);
+            clock.advance(quiet);
+            p.end(true, false);
+            let what = format!("{quiet} ms after readmission");
+            assert_eq!(count(&st), left + 1, "{what}");
+            // 外れの 1 語は偶数へ切り上げる
+            let want = 30_000 * (left as u64 + 1);
+            assert!(remaining(&st) - want <= 1, "{what}: {}", remaining(&st));
+        }
+        // 時間が過ぎて、まだ選ばれていない（戻していない）なら、過ぎた時刻から数える
+        let eps = s.endpoints.load();
+        let e = eps.endpoints.iter().find(|e| e.addr == bad).unwrap();
+        st.ejections.store(3, Ordering::Relaxed);
+        st.readmitted_ms.store(0, Ordering::Relaxed);
+        st.ejected_until_ms.store(T0, Ordering::Relaxed);
+        clock.set(T0 + 20_000);
+        failed(&eps, e, &o, false);
+        assert_eq!((remaining(&st), count(&st)), (60_000, 2));
+        // 外れている間の失敗と、同時に回数に達した要求は、外し直さない
+        failed(&eps, e, &o, false);
+        try_eject(&eps, e, &o, 0);
+        assert_eq!((remaining(&st), count(&st)), (60_000, 2));
+        assert_eq!(st.consecutive_5xx.load(Ordering::Relaxed), 0);
+    }
+
+    /// B-733: 外れの上限は Envoy の `ejectHost` と同じ: 外れているものに 1 足した割合が `max_ejection_percent` 以下のときだけ
+    /// 外す（Istio の既定の 10 % は、10 未満のエンドポイントでは外さない。0 % は外さない）。`always_eject_one` なら、外れて
+    /// いるものが無いときだけ 1 つは外す
+    #[test]
+    fn b733_ejection_cap_follows_envoy() {
+        let _clock = TestClock::at(T0);
+        let ejected = |pct: u32, always: bool, n: usize| {
+            let mut o = envoy_outlier(2, 30, 300);
+            o.max_ejection_percent = pct;
+            o.always_eject_one = always;
+            let addrs: Vec<String> = (1..=n).map(|i| format!("10.0.0.{i}:80")).collect();
+            let eps: Vec<(&str, u32)> = addrs.iter().map(|a| (a.as_str(), 1)).collect();
+            let s = outlier_slot(&eps, LbPolicy::RoundRobin, o.clone());
+            let set = s.endpoints.load();
+            for e in &set.endpoints {
+                failed(&set, e, &o, false);
+                failed(&set, e, &o, false);
+                // 外さなかったときも、回数に達した数えは 0 にする
+                assert_eq!(e.state.consecutive_5xx.load(Ordering::Relaxed), 0);
+            }
+            set.endpoints.iter().filter(|e| e.is_ejected(T0)).count()
+        };
+        // (上限, always_eject_one_host, エンドポイントの数, 外れる数)
+        for (pct, always, n, want) in [
+            (10, false, 1, 0),
+            (10, false, 2, 0),
+            (10, false, 9, 0),
+            (10, false, 10, 1),
+            (10, false, 19, 1),
+            (10, false, 20, 2),
+            (10, true, 3, 1),
+            (10, true, 20, 2),
+            (0, false, 3, 0),
+            (0, false, 100, 0),
+            (0, true, 3, 1),
+            (50, false, 2, 1),
+            (50, false, 3, 1),
+            (66, false, 3, 1),
+            (67, false, 3, 2),
+            (100, false, 1, 1),
+            (100, false, 3, 3),
+        ] {
+            let got = ejected(pct, always, n);
+            assert_eq!(got, want, "{pct} % of {n}, always_eject_one {always}");
         }
     }
 

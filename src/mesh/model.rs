@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1095,9 +1095,34 @@ impl ClusterCfg {
 pub struct OutlierCfg {
     pub consecutive_5xx: u32,
     pub consecutive_gateway: u32,
+    /// 最初に外す時間（Envoy の `base_ejection_time`、Linkerd の `min_backoff`）
     pub base_ejection: Duration,
+    /// 外れているものに 1 足した割合がこれ以下のときだけ外す（%。0 は外さない。B-733）
     pub max_ejection_percent: u32,
+    /// 外れているものが無ければ、上限を超えても 1 つは外す（Envoy の `always_eject_one_host`。B-733）
+    pub always_eject_one: bool,
+    /// Envoy の `interval`（続けて外した回数を、外していない間この時間ごとに 1 減らす。B-728）
     pub interval: Duration,
+    /// 外した後の戻し方（B-728）
+    pub readmit: Readmit,
+}
+
+/// 外れ値検出で外した後の戻し方（B-728）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Readmit {
+    /// Envoy: 外す時間 = `base_ejection` × 続けて外した回数（`max_ejection` で止める）+ 0〜`jitter` のゆらぎ。時間が過ぎたら
+    /// 次に選ばれたときに戻す（探りは無い）。回数は外していない間 `interval` ごとに 1 減る（次に外すときに数える）
+    Envoy {
+        max_ejection: Duration,
+        jitter: Duration,
+    },
+    /// Linkerd（consecutive failure accrual）: 罰 = `base_ejection` × 2^(罰の回数)、`max_backoff` まで、罰の `jitter_ratio`
+    /// 倍までのゆらぎ（足して `max_backoff` を超えない）。罰が明けたら探りの 1 要求だけを通し、成功で戻し（次の罰は最小
+    /// から）、失敗で次の罰へ
+    Linkerd {
+        max_backoff: Duration,
+        jitter_ratio: f32,
+    },
 }
 
 /// 上流への TLS（mTLS のクライアント側）。ALPN ごとに rustls の設定を持つ。
@@ -1248,9 +1273,17 @@ pub struct MeshEndpoint {
 pub struct EndpointState {
     /// 同時要求数（LEAST_REQUEST）
     pub active: AtomicUsize,
-    /// 外れ値検出の状態
+    /// 外れ値検出の続けての失敗の数（成功した要求は、0 でないときだけ 0 を書く）
     pub consecutive_5xx: AtomicUsize,
+    /// 外れの 1 語（`httpcore::now_ms` のミリ秒。B-728）: 0 = 外していない（戻した）、`> 今` = 外している、
+    /// `0 < v ≤ 今` = 時間が過ぎた（Envoy は次に選ばれたときに 0 へ戻す。Linkerd は次に選んだ要求が探り）。最下位のビットが
+    /// 1 なら Linkerd の探りの最中（値は探りの期限）、0 なら罰。外していないエンドポイントの選択は、この 1 回の読みと 0 との
+    /// 比べだけ
     pub ejected_until_ms: AtomicU64,
+    /// 続けて外した回数（Envoy: 外す時間の倍数。戻した後に `interval` ごとに減る。Linkerd: 罰の回数。戻すと 0）
+    pub ejections: AtomicU32,
+    /// 戻した時刻（外す時間の過ぎた時刻。Envoy の回数の減りを次に外すときに数える。0 は戻したことが無い）
+    pub readmitted_ms: AtomicU64,
 }
 
 impl MeshEndpoint {

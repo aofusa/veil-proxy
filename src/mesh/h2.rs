@@ -834,7 +834,8 @@ async fn to_h1(
     // HTTP/1.1 の上流へ送ると、足りない分を次の要求（プールの接続）で埋められて密輸になる
     if let Some(d) = declared_len {
         if d.is_none() || (req_rx.is_none() && d != Some(first_body.len() as u64)) {
-            picked.end(false, false);
+            // 上流の答えが無い終わり（B-728）
+            picked.abandon();
             out.status = 400;
             local(
                 tx,
@@ -919,7 +920,7 @@ async fn to_h1(
     // 宣言より短い・長い本文: 上流の接続は捨てる（プールへ返さない）、クライアントへは 400
     if matches!(declared_len, Some(Some(d)) if body_total != d) {
         drop(up);
-        picked.end(false, false);
+        picked.abandon();
         out.status = 400;
         local(
             tx,
@@ -1049,7 +1050,8 @@ async fn to_h1(
     )
     .await
     {
-        picked.end(false, false);
+        // 客が切れただけで、上流は答えている（B-728）
+        picked.end(status >= 500, matches!(status, 502..=504));
         return out;
     }
     if !no_body {

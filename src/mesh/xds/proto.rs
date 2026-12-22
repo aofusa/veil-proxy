@@ -696,6 +696,15 @@ pub struct OutlierDetection {
     pub split_external_local_origin_errors: bool,
     #[prost(message, optional, tag = "13")]
     pub consecutive_local_origin_failure: Option<UInt32Value>,
+    /// 外す時間の上限（既定は 300 秒と `base_ejection_time` の大きい方。B-728）
+    #[prost(message, optional, tag = "21")]
+    pub max_ejection_time: Option<Duration>,
+    /// 外す時間に足すゆらぎの上限（既定 0。B-728）
+    #[prost(message, optional, tag = "22")]
+    pub max_ejection_time_jitter: Option<Duration>,
+    /// 外れているものが無ければ上限を超えても 1 つは外す（既定 false。B-733）
+    #[prost(message, optional, tag = "25")]
+    pub always_eject_one_host: Option<BoolValue>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -1036,8 +1036,8 @@ where
         if let Err(e) = sent {
             if is_bad_chunked(&e) {
                 // B-369: 下流の本文のフレーミングが不正。途中まで送った上流の接続は捨て、400 で閉じる
-                // （上流の失敗には数えない）
-                picked.end(false, false);
+                // （上流の答えが無いので、外れ値検出には成功にも失敗にも数えない。B-728）
+                picked.abandon();
                 out.status = 400;
                 out.flag = ResponseFlag::DownstreamProtocolError;
                 out.keep_alive = false;
@@ -1181,7 +1181,8 @@ where
         hb.put_slice(b"\r\n");
         let (wr, _) = io.write_all(hb.freeze()).await;
         if wr.is_err() {
-            picked.end(false, false);
+            // 客が切れただけで、上流は答えている（探りの結果にもなる。B-728）
+            picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
             out.flag = ResponseFlag::DownstreamConnectionTermination;
             out.keep_alive = false;
             return out;

@@ -1524,6 +1524,33 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
 // クラスタ・エンドポイント
 // ---------------------------------------------------------------------------
 
+/// Envoy の `OutlierDetection`。読むのは連続 5xx・連続ゲートウェイの失敗の回数、外す時間とその延び・上限・ゆらぎ・`interval`
+/// （B-728）、外れの上限（B-733）。無いフィールドは Envoy の `DetectorConfig` の既定（ゲートウェイの失敗だけは、強制の割合を
+/// 読むまで検出しない。B-734）。`max_ejection_time` が `base_ejection_time` より短いクラスタは Envoy と同じく拒否する。
+fn outlier_detection(name: &str, o: &p::OutlierDetection) -> R<OutlierCfg> {
+    let u32_or = |v: &Option<p::UInt32Value>, d: u32| v.as_ref().map_or(d, |x| x.value);
+    let base_ejection = dur(&o.base_ejection_time).unwrap_or(Duration::from_secs(30));
+    let max_ejection =
+        dur(&o.max_ejection_time).unwrap_or_else(|| base_ejection.max(Duration::from_secs(300)));
+    if max_ejection < base_ejection {
+        return Err(format!(
+            "cluster {name}: outlier detection max_ejection_time is shorter than base_ejection_time"
+        ));
+    }
+    Ok(OutlierCfg {
+        consecutive_5xx: u32_or(&o.consecutive_5xx, 5),
+        consecutive_gateway: u32_or(&o.consecutive_gateway_failure, 0),
+        base_ejection,
+        max_ejection_percent: u32_or(&o.max_ejection_percent, 10).min(100),
+        always_eject_one: o.always_eject_one_host.as_ref().is_some_and(|b| b.value),
+        interval: dur(&o.interval).unwrap_or(Duration::from_secs(10)),
+        readmit: Readmit::Envoy {
+            max_ejection,
+            jitter: dur(&o.max_ejection_time_jitter).unwrap_or_default(),
+        },
+    })
+}
+
 pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
     let kind = match c.r#type {
         0 => ClusterKind::Static,
@@ -1604,21 +1631,10 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .and_then(|cb| cb.thresholds.iter().find(|t| t.priority == 0).cloned())
         .unwrap_or_default();
     let lim = |v: &Option<p::UInt32Value>, d: u32| v.as_ref().map(|x| x.value).unwrap_or(d);
-    let outlier = c.outlier_detection.as_ref().map(|o| OutlierCfg {
-        consecutive_5xx: o.consecutive_5xx.as_ref().map(|x| x.value).unwrap_or(5),
-        consecutive_gateway: o
-            .consecutive_gateway_failure
-            .as_ref()
-            .map(|x| x.value)
-            .unwrap_or(0),
-        base_ejection: dur(&o.base_ejection_time).unwrap_or(Duration::from_secs(30)),
-        max_ejection_percent: o
-            .max_ejection_percent
-            .as_ref()
-            .map(|x| x.value)
-            .unwrap_or(10),
-        interval: dur(&o.interval).unwrap_or(Duration::from_secs(10)),
-    });
+    let outlier = match &c.outlier_detection {
+        Some(o) => Some(outlier_detection(&c.name, o)?),
+        None => None,
+    };
     let (mut service_host, mut service_name, mut service_namespace) =
         (Bytes::new(), Bytes::new(), Bytes::new());
     if let Some(md) = &c.metadata {
@@ -1774,6 +1790,77 @@ fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
     use crate::mesh::state::Registry;
+
+    /// B-728・B-733: `OutlierDetection` の読み。無いフィールドは Envoy の既定（上限 10 %、`max_ejection_time` は 300 秒と base の
+    /// 大きい方、ゆらぎ 0、`always_eject_one_host` は偽）、割合は 100 で止め、0 は 0 のまま。`max_ejection_time` が base より
+    /// 短いものは拒否する
+    #[test]
+    fn outlier_detection_is_read_like_envoy() {
+        let u = |v: u32| Some(p::UInt32Value { value: v });
+        let d = |s: i64| {
+            Some(p::Duration {
+                seconds: s,
+                nanos: 0,
+            })
+        };
+        let o = outlier_detection("c", &p::OutlierDetection::default()).unwrap();
+        assert_eq!(o.consecutive_5xx, 5);
+        assert_eq!(o.base_ejection, Duration::from_secs(30));
+        assert_eq!(o.interval, Duration::from_secs(10));
+        assert_eq!((o.max_ejection_percent, o.always_eject_one), (10, false));
+        assert_eq!(
+            o.readmit,
+            Readmit::Envoy {
+                max_ejection: Duration::from_secs(300),
+                jitter: Duration::ZERO
+            }
+        );
+        let o = outlier_detection(
+            "c",
+            &p::OutlierDetection {
+                consecutive_5xx: u(7),
+                base_ejection_time: d(400),
+                max_ejection_percent: u(150),
+                max_ejection_time_jitter: d(3),
+                always_eject_one_host: Some(p::BoolValue { value: true }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(o.consecutive_5xx, 7);
+        assert_eq!((o.max_ejection_percent, o.always_eject_one), (100, true));
+        assert_eq!(
+            o.readmit,
+            Readmit::Envoy {
+                max_ejection: Duration::from_secs(400),
+                jitter: Duration::from_secs(3)
+            },
+            "max_ejection_time defaults to base when base is longer than 300 s"
+        );
+        let o = outlier_detection(
+            "c",
+            &p::OutlierDetection {
+                max_ejection_time: d(60),
+                max_ejection_percent: u(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(o.max_ejection_percent, 0);
+        assert!(
+            matches!(o.readmit, Readmit::Envoy { max_ejection, .. } if max_ejection == Duration::from_secs(60))
+        );
+        let e = outlier_detection(
+            "c",
+            &p::OutlierDetection {
+                base_ejection_time: d(60),
+                max_ejection_time: d(30),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("max_ejection_time"), "{e}");
+    }
 
     /// B-442: 扱えない検証の設定（インラインでない trusted_ca・ピン留め・他の信頼アンカー）は、信頼アンカー無し
     /// （どの証明書も通す）として受けずに拒否する。必須のクライアント証明書に信頼アンカーが無いのも拒否する
