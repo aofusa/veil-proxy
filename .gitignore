@@ -61,6 +61,11 @@ packaging/rpm/RPMS/
 packaging/rpm/SPECS/
 packaging/rpm/SRPM/
 packaging/rpm/SOURCES/rootfs/
+# B-742: vendoring の quiche の lib の試験の入力と成果物（tools/release/quiche-lib-test.sh が作る。証明書は
+# upstream のパッケージから取り出すもので、秘密鍵を含むのでリポジトリに入れない）
+/third_party/quiche/examples/
+/third_party/quiche/Cargo.lock
+/third_party/quiche/target/
 # container_security ハーネス Rust ツールのビルド成果物
 tools/container_security/harness/tools/target/
 # container_security 実行レポート（run.sh 毎回生成）

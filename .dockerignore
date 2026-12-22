@@ -43,3 +43,7 @@
 !proto/
 !tools/vds/server/
 tools/vds/server/target/
+# B-742: vendoring の quiche の lib の試験の入力と成果物（手元で回した残りをコンテナへ送らない）
+third_party/quiche/examples/
+third_party/quiche/Cargo.lock
+third_party/quiche/target/

@@ -8,7 +8,9 @@
 #   dev-check.sh run    入力を検査してから、cargo を 1 種類だけ回す
 #
 # 入力（どれも環境変数）:
-#   IN_COMMAND     test-lib | test-target | clippy | build | doc
+#   IN_COMMAND     test-lib | test-target | clippy | build | doc | quiche-lib
+#                  quiche-lib は vendoring の quiche の lib の試験（tools/release/quiche-lib-test.sh。B-742）。
+#                  feature は固定なので IN_FEATURES は空か full（workflow の既定）のまま、IN_NO_DEFAULT は false
 #   IN_FEATURES    feature の並び（コンマ区切り。空 = 既定の feature）
 #   IN_NO_DEFAULT  true | false（--no-default-features）
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
@@ -41,8 +43,8 @@ case "$mode" in
   *) die "usage: dev-check.sh plan|run" ;;
 esac
 case "$command" in
-  test-lib | test-target | clippy | build | doc) ;;
-  *) die "command must be one of test-lib, test-target, clippy, build, doc" ;;
+  test-lib | test-target | clippy | build | doc | quiche-lib) ;;
+  *) die "command must be one of test-lib, test-target, clippy, build, doc, quiche-lib" ;;
 esac
 case "$no_default" in
   true | false) ;;
@@ -64,7 +66,7 @@ fi
 filters=()
 if [ -n "$filter" ]; then
   case "$command" in
-    test-lib | test-target) ;;
+    test-lib | test-target | quiche-lib) ;;
     *) die "filter is only for the test commands" ;;
   esac
   [[ "$filter" =~ $re_filter ]] || die "filter must be test name fragments (letters, digits, '_', ':') separated by single spaces"
@@ -72,9 +74,15 @@ if [ -n "$filter" ]; then
 fi
 if [ "$repeat" -ne 1 ]; then
   case "$command" in
-    test-lib | test-target) ;;
+    test-lib | test-target | quiche-lib) ;;
     *) die "repeat is only for the test commands" ;;
   esac
+fi
+
+if [ "$command" = quiche-lib ]; then
+  if [ "$no_default" = true ] || { [ -n "$features" ] && [ "$features" != full ]; }; then
+    die "quiche-lib has a fixed feature set; leave features and no_default_features as they are"
+  fi
 fi
 
 feat=()
@@ -88,9 +96,15 @@ fi
 # 読むキャッシュ = 同じ種類のビルドを main で回している ci.yml のジョブの id（rust-cache の鍵の一部）。
 # 保存はしない（workflow の側で save-if: false）
 cache=test
+# rust-cache の workspaces の値。vendoring の quiche は workspace の外なので、その target を読む
+workspaces=". -> target"
 case "$command" in
   clippy) cache=clippy ;;
   doc) cache=docs ;;
+  quiche-lib)
+    cache=quiche-lib
+    workspaces=third_party/quiche
+    ;;
   *)
     if [[ ",$features" == *,mesh* ]]; then
       cache=mesh
@@ -104,10 +118,14 @@ if [ "$mode" = plan ]; then
   echo "dev-check: command=$command features=${features:-<default>} no_default_features=$no_default" \
     "target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
   echo "cache=$cache"
+  echo "workspaces=$workspaces"
   exit 0
 fi
 
 case "$command" in
+  quiche-lib)
+    exec tools/release/quiche-lib-test.sh test "$repeat" "${filters[@]}"
+    ;;
   build)
     exec cargo build "${feat[@]}"
     ;;
