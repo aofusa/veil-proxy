@@ -430,12 +430,12 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             match map_type {
                 HTTP_REQUEST_HEADERS => {
                     // B-746: 枠付け・接続の行を変える置き換えなら、元の行を控える
-                    state.http_ctx.note_request_framing_table(&headers);
+                    
                     state.http_ctx.replace_request_headers(headers);
                     state.http_ctx.request_headers_modified = true;
                 }
                 HTTP_RESPONSE_HEADERS => {
-                    state.http_ctx.note_response_framing_table(&headers);
+                    
                     state.http_ctx.response_headers = headers;
                     state.http_ctx.response_headers_modified = true;
                 }
