@@ -48,9 +48,9 @@ const MAX_HEADER_LIST: u32 = 64 * 1024;
 const MAX_HEADER_BLOCK: usize = 256 * 1024;
 /// 応答チャネルの容量（アイテム数）。
 const RESP_CHAN_CAP: usize = 8;
-/// 保留中の断片がこの数を超えたストリームは、数え始めるときに小さい断片をまとめる（[`note_backlog`]。B-790）。
+/// 保留中の断片がこの数に達するまでは、小さい DATA もまとめずにそのまま積む（[`push_data`]。B-790）。
 const RESP_QUEUE_COMPACT: usize = 64;
-/// 保留するとき、これより小さい DATA は直前の断片の後ろへ写す（[`push_data`]。B-790）。
+/// 断片が [`RESP_QUEUE_COMPACT`] 個溜まった後は、これより小さい DATA を直前の断片の後ろへ写す（[`push_data`]。B-790）。
 const SMALL_DATA: usize = 1024;
 /// 小さい DATA を写し足してよい断片の大きさの上限。
 const MERGED_DATA_MAX: usize = 4 * 1024;
@@ -798,22 +798,28 @@ fn credit_stream(st: &mut StreamSlot, id: u32, out: &mut Vec<u8>, fenc: &FrameEn
     }
 }
 
-/// 本文の断片を保留の列に積む。小さい断片は直前の断片の後ろへ写す（B-790: 1 バイトの DATA を大量に送られると、ウィンドウの
-/// 中でも、1 バイトごとに `Bytes` とその確保を 1 つずつ溜めていた）。[`SMALL_DATA`] より小さい断片が列に残るのは、直前の断片が
-/// `MERGED_DATA_MAX - SMALL_DATA` より大きいときだけなので、列の断片は、ウィンドウを [`SMALL_DATA`] で割った数ほどまで。
+/// 本文の断片を保留の列に積む。断片が [`RESP_QUEUE_COMPACT`] 個溜まっていれば、小さい断片は直前の断片の後ろへ写す（B-790:
+/// 1 バイトの DATA を大量に送られると、ウィンドウの中でも、1 バイトごとに `Bytes` とその確保を 1 つずつ溜めていた）。
+///
+/// 溜まるまでは写さない（ゼロコピーのまま）。[`ST_TRACKED`] は、受け手が追いついていても、読み取り 1 回にそのストリームの断片が
+/// チャネルの容量より多く入っていれば立つので、小さいメッセージのストリーミングでも普通にここを通る。溜まった後に
+/// [`SMALL_DATA`] より小さい断片が残るのは、直前の断片が `MERGED_DATA_MAX - SMALL_DATA` より大きいときだけなので、列の断片は
+/// [`RESP_QUEUE_COMPACT`] + ウィンドウ / [`SMALL_DATA`]（約 320 個）まで。
 fn push_data(queue: &mut VecDeque<UpResp>, data: Bytes) {
     if data.len() < SMALL_DATA {
         if data.is_empty() {
             return;
         }
-        if let Some(UpResp::Data(tail)) = queue.back_mut() {
-            if tail.len() + data.len() <= MERGED_DATA_MAX {
-                let mut merged = std::mem::take(tail)
-                    .try_into_mut()
-                    .unwrap_or_else(|shared| BytesMut::from(&shared[..]));
-                merged.extend_from_slice(&data);
-                *tail = merged.freeze();
-                return;
+        if queue.len() >= RESP_QUEUE_COMPACT {
+            if let Some(UpResp::Data(tail)) = queue.back_mut() {
+                if tail.len() + data.len() <= MERGED_DATA_MAX {
+                    let mut merged = std::mem::take(tail)
+                        .try_into_mut()
+                        .unwrap_or_else(|shared| BytesMut::from(&shared[..]));
+                    merged.extend_from_slice(&data);
+                    *tail = merged.freeze();
+                    return;
+                }
             }
         }
     }
@@ -3675,5 +3681,69 @@ mod tests {
             });
             srv.join().unwrap();
         }
+    }
+
+    /// B-790: 印（`ST_TRACKED`）が立っていても、保留の断片が少ない間（受け手が追いついているとき）は、小さい DATA をまとめずに
+    /// 受けた断片のまま渡す（まとめるのは写しと確保を伴う）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_small_data_is_not_copied_while_the_queue_is_short() {
+        const LEN: usize = 100;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (drained_tx, drained) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            // 1 束目でチャネルが満杯になって印が立ち、2 束目は印のある列へ、3 束目は印が残ったまま空になった列へ入る
+            for n in [20, 20, 5] {
+                if n == 5 {
+                    drained.recv_timeout(2 * B790_LIMIT).unwrap();
+                }
+                for _ in 0..n {
+                    p.enc.encode_data_into(&mut out, id, &[b'x'; LEN], false);
+                }
+                let seen = b790_exchange(&mut p, std::mem::take(&mut out));
+                assert!(b790_resets(&seen).is_empty());
+                tx.send(()).unwrap();
+            }
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            let tracked = || {
+                let g = mux.sh.inner.borrow();
+                g.streams.values().all(|st| st.is(ST_TRACKED))
+            };
+            b790_wait(&rx).await;
+            b790_wait(&rx).await;
+            assert!(tracked());
+            assert!(matches!(
+                s.resp_rx.recv().await,
+                Some(UpResp::Head { status: 200, .. })
+            ));
+            for i in 0..45 {
+                if i == 40 {
+                    assert!(tracked(), "the mark stays until the next WINDOW_UPDATE");
+                    drained_tx.send(()).unwrap();
+                    b790_wait(&rx).await;
+                }
+                match s.resp_rx.recv().await {
+                    Some(UpResp::Data(b)) => assert_eq!(b.len(), LEN, "piece {i} was merged"),
+                    other => panic!("piece {i}: {other:?}"),
+                }
+            }
+            drop(s);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
     }
 }
