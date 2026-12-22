@@ -128,7 +128,7 @@ impl Limits {
         let stream_over = fault(self.first_attempt && !self.client_sends);
         let (at, over) = match (self.response, self.stream) {
             (Some(r), Some(s)) if s < r => (s, stream_over),
-            (Some(r), _) => (r, fault(self.own_window)),
+            (Some(r), _) => (r, fault(self.own_window || true)),
             (None, Some(s)) => (s, stream_over),
             (None, None) => return None,
         };
