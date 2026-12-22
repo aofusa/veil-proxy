@@ -7,14 +7,18 @@
 //!
 //! - **TLS のストリームを待ちをまたいで借りない**: 両方向が同じ rustls の状態を使うので、`RefCell` の借用は 1 回の poll の中の
 //!   同期の区間だけ。待つもの（可読・書き込み・受信の操作）は方向の側に持つ。
-//! - **ユーザー空間の TLS を読むのは、可読の待ちが終わった直後の 1 回だけ**（B-833）。待ちは終わるまで張ったままにし、別の方向で
-//!   起きても張り直さない。待つ前に、rustls が復号済みで持っている平文と close_notify を見る（ソケットの可読では通知されない）。
+//! - **ユーザー空間の TLS は、可読の待ちを張っていない間だけ読む**（B-833）。待ちは張ったら終わるまで持ち続け（別の方向で起きても
+//!   張り直さない）、終わってから読む。待たずに読むのは、続きが在る見込みのとき（rustls が復号済みの平文か close_notify を
+//!   持っている = ソケットの可読では通知されない・直前の読みが満杯のレコード 1 つ分以上だった）だけで、`WouldBlock` なら必ず
+//!   待ちへ戻る。[`ReadableFd`] は poll されたときだけ待ちを張り、終わると張っていない状態に戻るので、待たない読みの後に古い
+//!   完了は残らない。
 //! - **平文・kTLS のソケットの受信（io_uring の RECV）は、始めたら完了まで持ち続ける**（途中で捨てると、カーネルが受け取った
 //!   データを失う）。捨てるのは接続を終えるときだけ。
 //! - **起きた方向だけを poll する**（[`Signals`]）。両方を poll すると、reactor では起きていない側が `read(2)` を空打ちする（F-173）。
+//!   読む側が書く側を起こすのは、書く側が TLS の送信の空きを待っている間だけ（[`Shared::tls_write_waiting`]）。
 //! - 断片ごとの確保・タイマー・ロックは無い。バッファは方向ごとに 1 つ、アイドルの期限は接続に 1 つ。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
@@ -52,6 +56,9 @@ pub(crate) trait RelayClient {
     fn kernel_read_error(&mut self, e: io::Error) -> io::Result<bool> {
         Err(e)
     }
+
+    /// 上流が途中で切れた: 閉じるときに close_notify を送らない（クライアントに、切り詰めを正しい終わりと見せない）
+    fn mark_truncated(&self);
 
     /// kTLS の接続に close_notify を送る（送り済みなら何もしない）。送信バッファが一杯なら `WouldBlock`
     fn send_kernel_close_notify(&mut self) -> io::Result<()> {
@@ -125,13 +132,29 @@ fn signal_waker<const BIT: u8>(signals: &Arc<Signals>) -> Waker {
     Waker::from(Arc::new(SignalWake::<BIT>(signals.clone())))
 }
 
-/// 接続を終える（読み書きの誤り・フィルタの Close）。両側を閉じる
+/// 方向の間で見せ合う状態（どちらの方向も同じタスクの中なので、`Cell` で足りる）
+#[derive(Default)]
+struct Shared {
+    /// 上流 → クライアントが、TLS の暗号文を書く空きを待っている
+    tls_write_waiting: Cell<bool>,
+    /// 上流への書き込みが、上流のリセットを受け取った。カーネルはリセットを 1 度しか返さず、この後の読みは残りのデータの後に
+    /// EOF になるので、その EOF は正しい終わりではない
+    upstream_reset: Cell<bool>,
+}
+
+/// 直前の読みがこれ以上なら、続きが在る見込みとみなして待たずに読む（TLS の満杯のレコード 1 つ分の平文）。往復の形の短い読みは
+/// これに届かず、空振りの `read(2)` をしない
+const FULL_RECORD: usize = 16 * 1024;
+
+/// 接続を終える（クライアントの側の誤り・上流の読み取りの誤り・フィルタの Close）。両側を閉じる
 struct Stop;
 
 /// クライアントと上流の間を、両側が閉じるまで中継する。
 ///
-/// 片側の終わり（EOF・close_notify）は、もう片側の書き込みを閉じて伝え、残った方向は続ける。誤りは両方を閉じる。`idle_timeout`
-/// の間どちらの方向も進まなければ閉じる（片方向だけが流れている間は閉じない）。戻った後、呼び出し側がストリームを落とす。
+/// 片側の終わり（EOF・close_notify）は、もう片側の書き込みを閉じて伝え、残った方向は続ける。上流への書き込みの誤りは
+/// クライアント → 上流だけを終え、上流から届いている応答は渡し切る。ほかの誤りは両方を閉じ、上流の読み取りの誤りでは
+/// close_notify を送らない。`idle_timeout` の間どちらの方向も進まなければ閉じる（片方向だけが流れている間は閉じない）。戻った後、
+/// 呼び出し側がストリームを落とす。
 pub(super) async fn relay<C: RelayClient>(
     client: &mut C,
     upstream: &TcpStream,
@@ -151,13 +174,20 @@ pub(super) async fn relay<C: RelayClient>(
     let timer_waker = signal_waker::<TIMER>(&signals);
 
     let client = RefCell::new(client);
+    let shared = Shared::default();
     let mut c2u = std::pin::pin!(client_to_upstream(
         &client,
         upstream,
         &signals,
+        &shared,
         &mut downstream_filter
     ));
-    let mut u2c = std::pin::pin!(upstream_to_client(&client, upstream, &mut upstream_filter));
+    let mut u2c = std::pin::pin!(upstream_to_client(
+        &client,
+        upstream,
+        &shared,
+        &mut upstream_filter
+    ));
     let (mut c2u_bytes, mut u2c_bytes) = (None, None);
 
     // 期限は接続に 1 つ: 進むたびに張り直さず、満了したときに、最後に進んでからの時間を見て残りで張り直す
@@ -209,11 +239,13 @@ pub(super) async fn relay<C: RelayClient>(
     );
 }
 
-/// クライアントから読んで上流へ書く。クライアントの終わり（close_notify・EOF）で上流の書き込みの側を閉じ、流したバイト数を返す
+/// クライアントから読んで上流へ書く。クライアントの終わり（close_notify・EOF）で上流の書き込みの側を閉じ、読んだバイト数を返す。
+/// 上流へ書けなくなったときも、この方向だけを終える（この後はクライアントから読まない）
 async fn client_to_upstream<C: RelayClient>(
     client: &RefCell<&mut C>,
     upstream: &TcpStream,
     signals: &Signals,
+    shared: &Shared,
     filter: &mut impl DataFilter,
 ) -> Result<u64, Stop> {
     let (fd, user_space) = {
@@ -223,31 +255,48 @@ async fn client_to_upstream<C: RelayClient>(
     let mut readable = wait_readable_fd(fd);
     let mut buf = relay_buf();
     let mut total = 0;
+    // 続きが在る見込み（可読を待たずに読む）
+    let mut more = false;
     loop {
         let (res, returned) = if user_space {
-            read_tls(client, &mut readable, signals, buf).await
+            read_tls(client, &mut readable, signals, shared, more, buf).await
         } else {
             read_ktls(client, buf).await
         };
         buf = returned;
         match res {
             Ok(0) => break,
-            Ok(n) => total += n as u64,
+            Ok(n) => {
+                total += n as u64;
+                more = n >= FULL_RECORD;
+            }
             Err(_) => return Err(Stop),
         }
         buf = filter.apply(buf).await.ok_or(Stop)?;
-        buf = write_socket(upstream, buf).await?;
+        buf = match write_socket(|buf| upstream.write(buf), buf).await {
+            Ok(buf) => buf,
+            Err(e) => {
+                // 上流が要求を読み切らずに応答して閉じた形: 届いている応答は、もう片方の方向が渡し切る
+                shared
+                    .upstream_reset
+                    .set(e.kind() == io::ErrorKind::ConnectionReset);
+                let _ = upstream.shutdown(std::net::Shutdown::Write);
+                return Ok(total);
+            }
+        };
         buf.clear();
     }
-    crate::pool::buf_put_vec(buf);
+    recycle(buf);
     let _ = upstream.shutdown(std::net::Shutdown::Write);
     Ok(total)
 }
 
-/// 上流から読んでクライアントへ書く。上流の EOF でクライアントへ close_notify を送って書き込みの側を閉じ、流したバイト数を返す
+/// 上流から読んでクライアントへ書く。上流の EOF でクライアントへ close_notify を送って書き込みの側を閉じ、流したバイト数を返す。
+/// 上流が途中で切れたら、close_notify を送らずに接続を終える
 async fn upstream_to_client<C: RelayClient>(
     client: &RefCell<&mut C>,
     upstream: &TcpStream,
+    shared: &Shared,
     filter: &mut impl DataFilter,
 ) -> Result<u64, Stop> {
     let user_space = client.borrow_mut().tls().is_some();
@@ -257,21 +306,26 @@ async fn upstream_to_client<C: RelayClient>(
         let (res, returned) = read_socket(|buf| upstream.read(buf), buf).await;
         buf = returned;
         match res {
-            Ok(0) => break,
-            Ok(n) => total += n as u64,
-            Err(_) => return Err(Stop),
+            Ok(0) if !shared.upstream_reset.get() => break,
+            Ok(n) if n > 0 => total += n as u64,
+            _ => {
+                client.borrow().mark_truncated();
+                return Err(Stop);
+            }
         }
         buf = filter.apply(buf).await.ok_or(Stop)?;
         buf = if user_space {
-            write_tls(client, buf).await?
+            write_tls(client, shared, buf).await?
         } else {
             // kTLS: カーネルが暗号化する
-            write_socket_with(|buf| client.borrow().socket().write(buf), buf).await?
+            write_socket(|buf| client.borrow().socket().write(buf), buf)
+                .await
+                .map_err(|_| Stop)?
         };
         buf.clear();
     }
-    crate::pool::buf_put_vec(buf);
-    close_client_write(client, user_space).await;
+    recycle(buf);
+    close_client_write(client, shared, user_space).await;
     Ok(total)
 }
 
@@ -280,6 +334,13 @@ fn relay_buf() -> Vec<u8> {
     let mut buf = crate::pool::buf_get().into_pool_vec();
     buf.clear();
     buf
+}
+
+/// 方向のバッファをプールへ返す。フィルタが容量を伸ばした `Vec` は返さずに落とす（プールは容量の上限を見ない）
+fn recycle(buf: Vec<u8>) {
+    if buf.capacity() <= crate::pool::BUF_SIZE {
+        crate::pool::buf_put_vec(buf);
+    }
 }
 
 /// 実行器へ 1 回戻る。SQE が取れなかった操作（B-24。`WouldBlock`）のやり直しの前だけに使う
@@ -333,23 +394,31 @@ async fn read_ktls<C: RelayClient>(
     }
 }
 
-/// ユーザー空間の TLS のクライアントから 1 回読む。`Ok(0)` はクライアントの終わり
+/// ユーザー空間の TLS のクライアントから 1 回読む。`Ok(0)` はクライアントの終わり。`more` なら、最初の 1 回は可読を待たずに読む
+/// （空振りの `read(2)` は 1 回まで）
 async fn read_tls<C: RelayClient>(
     client: &RefCell<&mut C>,
     readable: &mut ReadableFd,
     signals: &Signals,
+    shared: &Shared,
+    mut more: bool,
     mut buf: Vec<u8>,
 ) -> BufResult<usize, Vec<u8>> {
     loop {
-        if !client.borrow_mut().take_unread() {
+        if !client.borrow_mut().take_unread() && !more {
             wait_readable(readable).await;
         }
         let (res, returned) = client.borrow_mut().read_now(buf);
         buf = returned;
         match res {
-            // 平文の出ないレコードだけだった。rustls が返事と一緒に、待たされていた暗号文も書き切ったかもしれない
-            // （`answer_records_now`）ので、クライアントへ書く側にも見せる
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => signals.raise(UPSTREAM_TO_CLIENT),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                more = false;
+                // 平文の出ないレコードだけだった。rustls が返事と一緒に、待たされていた暗号文も書き切ったかもしれない
+                // （`answer_records_now`）ので、書く空きを待っている側にも見せる
+                if shared.tls_write_waiting.get() {
+                    signals.raise(UPSTREAM_TO_CLIENT);
+                }
+            }
             res => return (res, buf),
         }
     }
@@ -368,16 +437,11 @@ async fn wait_readable(readable: &mut ReadableFd) {
     .await
 }
 
-#[inline]
-async fn write_socket(io: &TcpStream, buf: Vec<u8>) -> Result<Vec<u8>, Stop> {
-    write_socket_with(|buf| io.write(buf), buf).await
-}
-
 /// `buf` を全部、ソケットへ書いて返す（残りは詰めずに、オフセットで続ける）
-async fn write_socket_with<F>(
+async fn write_socket<F>(
     start: impl Fn(SlicedIoBuf<Vec<u8>>) -> F,
     buf: Vec<u8>,
-) -> Result<Vec<u8>, Stop>
+) -> io::Result<Vec<u8>>
 where
     F: Future<Output = BufResult<usize, SlicedIoBuf<Vec<u8>>>>,
 {
@@ -387,12 +451,13 @@ where
         let (res, returned) = start(buf).await;
         buf = returned;
         match res {
-            Ok(n) if n > 0 => {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
                 buf.advance(n);
                 left = left.saturating_sub(n);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => yield_once().await,
-            _ => return Err(Stop),
+            Err(e) => return Err(e),
         }
     }
     Ok(buf.into_inner())
@@ -401,6 +466,7 @@ where
 /// `buf` を全部、ユーザー空間の TLS で書いて返す。送信バッファの空きを待つ間は、接続を借りない
 async fn write_tls<C: RelayClient>(
     client: &RefCell<&mut C>,
+    shared: &Shared,
     mut buf: Vec<u8>,
 ) -> Result<Vec<u8>, Stop> {
     let mut at = 0;
@@ -410,7 +476,7 @@ async fn write_tls<C: RelayClient>(
             let fd = client.socket().as_raw_fd();
             ClientTlsWrite::begin(fd, client.tls().map(|conn| &mut **conn), buf, at)
         };
-        let (res, returned) = finish_tls_write(client, &mut write).await;
+        let (res, returned) = finish_tls_write(client, shared, &mut write).await;
         buf = returned;
         match res {
             Ok(n) if n > 0 => at += n,
@@ -422,26 +488,33 @@ async fn write_tls<C: RelayClient>(
 
 async fn finish_tls_write<C: RelayClient>(
     client: &RefCell<&mut C>,
+    shared: &Shared,
     write: &mut ClientTlsWrite,
 ) -> BufResult<usize, Vec<u8>> {
     poll_fn(|cx| {
         let mut client = client.borrow_mut();
         let fd = client.socket().as_raw_fd();
-        write.poll(fd, client.tls().map(|conn| &mut **conn), cx)
+        let polled = write.poll(fd, client.tls().map(|conn| &mut **conn), cx);
+        shared.tls_write_waiting.set(polled.is_pending());
+        polled
     })
     .await
 }
 
 /// クライアントへ close_notify を送り、書き込みの側を閉じる（クライアントからの読み取りは続けられる）。送信バッファの空きを待つ
 /// 上限は、接続のアイドルの期限。送れなくても閉じることに変わりは無い
-async fn close_client_write<C: RelayClient>(client: &RefCell<&mut C>, user_space: bool) {
+async fn close_client_write<C: RelayClient>(
+    client: &RefCell<&mut C>,
+    shared: &Shared,
+    user_space: bool,
+) {
     if user_space {
         let mut write = {
             let mut client = client.borrow_mut();
             let fd = client.socket().as_raw_fd();
             ClientTlsWrite::close_notify(fd, client.tls().map(|conn| &mut **conn))
         };
-        let _ = finish_tls_write(client, &mut write).await;
+        let _ = finish_tls_write(client, shared, &mut write).await;
     } else {
         let mut writable = wait_writable_fd(client.borrow().socket().as_raw_fd());
         loop {

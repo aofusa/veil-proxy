@@ -1785,6 +1785,10 @@ impl crate::l4::tls_relay::RelayClient for KtlsServerStream {
         )
     }
 
+    fn mark_truncated(&self) {
+        self.skip_close_notify();
+    }
+
     // `read_plaintext` と同じ（平文以外のレコードでは EIO になる。B-259）
     #[cfg(target_os = "linux")]
     fn kernel_read_error(&mut self, e: io::Error) -> io::Result<bool> {
