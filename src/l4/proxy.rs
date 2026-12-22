@@ -2322,8 +2322,9 @@ mod tests {
             );
         });
 
+        // B-808: 届くのを待つだけなので長くする（機械が数秒止まっても落ちない）
         let received = data_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(60))
             .expect("dst peer thread must report a result");
         assert_eq!(
             received, 0,
