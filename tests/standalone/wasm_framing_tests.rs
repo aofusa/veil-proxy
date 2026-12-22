@@ -477,7 +477,7 @@ fn run_requests(proto: Proto) {
             let seen = e.take();
             assert_eq!(seen.len(), 2, "{what}: {seen:?}");
             for u in &seen {
-                assert!(u.head.starts_with(&format!("POST {path} ")), "{what}");
+                assert!(u.head.starts_with("POST "), "{what}: {u:?}");
                 assert_framed(u, SMUGGLED, &what);
                 let got = head_values(&u.head, "x-seen");
                 assert_eq!(got.len(), 1, "{what}: {u:?}");
@@ -616,10 +616,10 @@ fn b746_removing_upgrade_makes_an_ordinary_request_on_http1() {
     let ws = |path: &str, framing: &str, body: &str| {
         format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}\r\n{body}"
+             X-Req: ws\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}\r\n{body}"
         )
     };
-    let next = "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let next = "GET /plain HTTP/1.1\r\nHost: localhost\r\nX-Req: next\r\n\r\n";
     let cl = format!("Content-Length: {}\r\n", SMUGGLED.len());
     let chunks = format!("{:x}\r\n{SMUGGLED}\r\n0\r\n\r\n", SMUGGLED.len());
     for (framing, wire, body) in [
@@ -634,8 +634,9 @@ fn b746_removing_upgrade_makes_an_ordinary_request_on_http1() {
         }
         let seen = e.take();
         assert_eq!(seen.len(), 2, "{framing}: {seen:?}");
-        assert!(seen[0].head.starts_with("GET /up/del "), "{seen:?}");
-        assert!(seen[1].head.starts_with("GET /plain "), "{seen:?}");
+        // 1 つ目が WebSocket の要求、2 つ目は veil が経路を決めた次の要求（上流へ渡すパスはどちらも `/` になる）
+        assert_eq!(head_values(&seen[0].head, "x-req"), ["ws"], "{seen:?}");
+        assert_eq!(head_values(&seen[1].head, "x-req"), ["next"], "{seen:?}");
         assert_eq!(String::from_utf8_lossy(&seen[0].body), body, "{seen:?}");
         assert!(seen[0].complete, "{seen:?}");
         for u in &seen {
