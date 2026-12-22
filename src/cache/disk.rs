@@ -1159,7 +1159,7 @@ impl Worker {
         let charge = round_up(len, PAGE);
         debug_assert!(reserved >= charge);
         // 使わなかった予約を返す（ファイルの数はファイルを消すまで返さない）
-        t.release(reserved.saturating_sub(charge), 0);
+        t.release(reserved, 0);
         publish(Some(DiskBody {
             tier: t,
             name: full_name(&t.gen, id),
