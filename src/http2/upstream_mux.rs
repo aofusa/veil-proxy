@@ -770,7 +770,7 @@ where
     // 終了: 以後は割り当てない。ソケットと受信のバッファは、下で受け手を待つ間に持たない。
     sh.dead.set(true);
     drop(watch);
-    if let Some(unsent_from) = unwritable {
+    if let Some(unsent_from) = unwritable.filter(|&id| id == 0) {
         let _ = read_out(&mut io, &sh, &mut rs, &mut scratch, &mut ids, unsent_from).await;
     }
     drop((io, rs, scratch));
