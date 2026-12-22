@@ -509,23 +509,23 @@ fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) 
 
 #[test]
 fn b816_download_h1_memory_does_not_starve_the_worker() {
-    download("download/h1", "/big", false, 200, 10);
+    download("download/h1", "/big", false, 200, 14);
 }
 
 #[test]
 fn b816_download_h1_file_does_not_starve_the_worker() {
-    download("download/h1-file", "/file/big.bin", false, 200, 10);
+    download("download/h1-file", "/file/big.bin", false, 200, 14);
 }
 
 #[test]
 fn b816_download_h2_memory_does_not_starve_the_worker() {
-    download("download/h2", "/big", true, 200, 8);
+    download("download/h2", "/big", true, 200, 14);
 }
 
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
     // 1 回に 32 本まで（静的ファイルの HTTP/2 で 200 本を同時に求めると、64 本分で応答が止まる。B-816 の前から）
-    download("download/h2-file", "/file/big.bin", true, 32, 50);
+    download("download/h2-file", "/file/big.bin", true, 32, 60);
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
