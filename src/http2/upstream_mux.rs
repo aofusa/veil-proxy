@@ -611,7 +611,7 @@ async fn deliver_complete(mut rest: Vec<StreamSlot>, stall: Duration) {
 /// `Pending`（満杯のチャネルの全部に起床を登録してある）。
 fn deliver_step(rest: &mut Vec<StreamSlot>, cx: &mut std::task::Context<'_>) -> Poll<()> {
     let mut progress = false;
-    let mut i = 0;
+    let i = 0;
     while let Some(st) = rest.get_mut(i) {
         while !st.resp_queue.is_empty() && st.resp_tx.poll_ready(cx).is_ready() {
             progress = true;
@@ -626,7 +626,7 @@ fn deliver_step(rest: &mut Vec<StreamSlot>, cx: &mut std::task::Context<'_>) -> 
             progress = true;
             rest.swap_remove(i).resp_tx.finish();
         } else {
-            i += 1;
+            break;
         }
     }
     if progress {
