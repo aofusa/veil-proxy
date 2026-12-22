@@ -119,7 +119,8 @@ pub struct Picked {
     /// TLS の名前にする要求の Host（ポートを除く）。`ClusterCfg::auto_sni` の HTTP の要求だけ（B-375）
     pub sni: Option<Bytes>,
     /// Linkerd の形の外れ値検出の探り（B-728）: 0 は探りでない。探りなら、取ったときにエンドポイントの
-    /// `ejected_until_ms` へ書いた値（探りの期限）。`end`・`abandon`・Drop が 0 に戻す
+    /// `ejected_until_ms` へ書いた値（探りの期限。下の [`ROUND_SHIFT`] ビット）と、罰の回の印（その上の 16 ビット）。
+    /// `end`・`abandon`・Drop が 0 に戻す
     pub probe: Cell<u64>,
 }
 
@@ -129,6 +130,21 @@ const PROBE_DEADLINE_MS: u64 = 10_000;
 
 /// 外れの 1 語（`EndpointState::ejected_until_ms`）の最下位のビット: 1 なら Linkerd の探りの最中、0 なら罰（B-728）。
 const PROBING: u64 = 1;
+
+/// [`Picked::probe`] の、罰の回の印（[`EndpointState::penalties`] の下の 16 ビット）の位置。時刻（ミリ秒）は 48 ビットに
+/// 収まる。1 語にまとめ、探りでない要求の [`Picked`] を大きくしない・書く語を増やさない（B-728）。
+const ROUND_SHIFT: u32 = 48;
+
+/// 探りを取ったときの [`Picked::probe`] の値（探りの期限と、今の罰の回）。
+fn probe_token(st: &EndpointState, deadline: u64) -> u64 {
+    (deadline & ((1 << ROUND_SHIFT) - 1))
+        | (st.penalties.load(Ordering::Relaxed) as u64) << ROUND_SHIFT
+}
+
+/// [`Picked::probe`] の探りの期限。
+fn probe_deadline(token: u64) -> u64 {
+    token & ((1 << ROUND_SHIFT) - 1)
+}
 
 /// 外れ値検出の今（`httpcore::now_ms`）。試験ではスレッドごとに時計を渡せる。
 #[inline]
@@ -191,33 +207,34 @@ impl Picked {
         }
     }
 
-    /// 探りの結果（Linkerd の probation）: 成功なら戻し（罰の回数を 0 に。次の罰は最小から）、失敗なら次の罰（倍。最大まで）。
-    /// 期限を過ぎて次の探りが出ていても、先に出た結果で決める（要求がどれも期限より長いエンドポイントが、戻れない・罰が
-    /// 延びないままにならない）。探りの段が既に終わっていれば（ほかの探りの結果で決まった）偽を返し、普通の要求として扱う。
+    /// 探りの結果（Linkerd の probation）: 成功なら戻し（次の罰は最小から）、失敗なら次の罰（倍。最大まで）。期限を過ぎて次の
+    /// 探りが出ていても、同じ罰の後の探りの間では先に出た結果で決める（要求がどれも期限より長いエンドポイントが、戻れない・
+    /// 罰が延びないままにならない）。探りの段が既に終わっていれば（ほかの探りの結果で決まった。その後の罰の探りが出ている
+    /// ものを含む）何も書かずに偽を返し、普通の要求として扱う（戻していれば数え、外れている間なら捨てる）。
     #[cold]
     #[inline(never)]
     fn end_probe(&self, e: &MeshEndpoint, o: &OutlierCfg, fail: bool) -> bool {
-        self.probe.set(0);
+        let round = self.probe.replace(0) >> ROUND_SHIFT;
         let st = &e.state;
         let mut v = st.ejected_until_ms.load(Ordering::Relaxed);
-        while v & PROBING != 0 {
+        while v & PROBING != 0 && round == st.penalties.load(Ordering::Relaxed) as u16 as u64 {
             let n = st.ejections.load(Ordering::Relaxed);
             let to = if fail {
                 ejected_until(clock_ms(), penalty_ms(o, n))
             } else {
+                // 戻す前に 0 にする（戻した後の失敗の数えを消さない）。罰の回数は、次に外すときに最初から数える
+                st.consecutive_5xx.store(0, Ordering::Relaxed);
                 0
             };
             match st
                 .ejected_until_ms
                 .compare_exchange(v, to, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) if fail => {
-                    st.ejections.store(n.saturating_add(1), Ordering::Relaxed);
-                    return true;
-                }
                 Ok(_) => {
-                    st.ejections.store(0, Ordering::Relaxed);
-                    st.consecutive_5xx.store(0, Ordering::Relaxed);
+                    if fail {
+                        st.ejections.store(n.saturating_add(1), Ordering::Relaxed);
+                        st.penalties.fetch_add(1, Ordering::Relaxed);
+                    }
                     return true;
                 }
                 Err(cur) => v = cur,
@@ -231,7 +248,7 @@ impl Picked {
     #[cold]
     #[inline(never)]
     fn give_back_probe(&self, e: &MeshEndpoint) {
-        let p = self.probe.replace(0);
+        let p = probe_deadline(self.probe.replace(0));
         let over = (clock_ms().min(p) & !PROBING).max(2);
         let _ = e.state.ejected_until_ms.compare_exchange(
             p,
@@ -313,6 +330,7 @@ fn try_eject(eps: &EndpointSet, e: &MeshEndpoint, o: &OutlierCfg, v: u64) {
         .is_ok()
     {
         st.ejections.store(next_ejections(o, n), Ordering::Relaxed);
+        st.penalties.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -509,6 +527,8 @@ fn settle(
         if v == 0 {
             return (idx, 0);
         }
+        #[cfg(test)]
+        tests::between_read_and_exchange();
         if v <= now {
             let to = if linkerd {
                 now.saturating_add(PROBE_DEADLINE_MS) | PROBING
@@ -522,7 +542,7 @@ fn settle(
                 .compare_exchange(v, to, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                return (idx, to);
+                return (idx, if linkerd { probe_token(st, to) } else { 0 });
             }
         }
         if !eps.healthy.iter().any(|&h| usable(eps, h, exclude)) {
@@ -968,6 +988,19 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
     Ok(mux)
 }
 
+/// このスレッドの HTTP/2 のプールの接続が全部終わるのを待つ（上流を閉じた後に呼ぶ。試験の後始末）。
+#[cfg(test)]
+pub(super) async fn h2_pool_drained() {
+    let live = || H2_POOL.with(|p| p.borrow().values().flatten().any(|m| !m.is_dead()));
+    for _ in 0..4000 {
+        if !live() {
+            return;
+        }
+        crate::runtime::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("an upstream HTTP/2 connection does not end after the upstream closes");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,6 +1008,16 @@ mod tests {
     thread_local! {
         /// 外れ値検出の試験の時計（`None` は本物。スレッドごと）
         pub(super) static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// `settle` が外れの 1 語を読んでから書くまでの間に 1 回だけ割り込む、ほかの要求（B-728）
+        static OTHER_REQUEST: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// `settle` の読みと compare-exchange の間（ほかのワーカーが先に書く順を、1 つのスレッドで必ず作る）
+    pub(super) fn between_read_and_exchange() {
+        let other = OTHER_REQUEST.with(|o| o.borrow_mut().take());
+        if let Some(f) = other {
+            f();
+        }
     }
 
     /// B-375: 要求の Host からポートを除いて TLS の名前にする（名前にならない Host は繋がない）
@@ -1470,7 +1513,7 @@ mod tests {
                 }
                 clock.set(word(&st));
                 pick_until(&s, bad).end(false, false);
-                assert_eq!((word(&st), count(&st)), (0, 0), "{what}: readmitted");
+                assert_eq!(word(&st), 0, "{what}: readmitted");
                 let p = pick_until(&s, bad);
                 assert_eq!(p.probe.get(), 0, "{what}: an ordinary request");
                 p.end(false, false);
@@ -1497,32 +1540,28 @@ mod tests {
                 pick_until(&s, bad).end(true, false);
                 clock.set(word(&st));
                 let now = clock_ms();
-                // 全部のスレッドが選び終わるまで、選んだものを持ったままにする（探りを返さない）
-                let sync = Arc::new(std::sync::Barrier::new(8));
+                // 選んだものは、全部のスレッドを待ってから捨てる（探りを返さない）。待ち合わせは始まりの 1 回だけにして、
+                // 途中で落ちたスレッドをほかが待ち続けないようにする（落ちれば `join` の失敗になる）
+                let start = Arc::new(std::sync::Barrier::new(8));
                 let threads: Vec<_> = (0..8)
                     .map(|_| {
-                        let (s, sync) = (s.clone(), sync.clone());
+                        let (s, start) = (s.clone(), start.clone());
                         std::thread::spawn(move || {
+                            start.wait();
                             let _clock = TestClock::at(now);
-                            sync.wait();
-                            let held: Vec<Picked> = (0..50)
+                            (0..50)
                                 .map(|_| pick(&s, None, None, &[]).unwrap())
-                                .collect();
-                            sync.wait();
-                            (
-                                held.iter().filter(|p| p.addr == bad).count(),
-                                held.iter().filter(|p| p.probe.get() != 0).count(),
-                            )
+                                .collect::<Vec<Picked>>()
                         })
                     })
                     .collect();
-                let (mut to_bad, mut probes) = (0, 0);
-                for t in threads {
-                    let (b, p) = t.join().unwrap();
-                    to_bad += b;
-                    probes += p;
-                }
+                let held: Vec<Vec<Picked>> =
+                    threads.into_iter().map(|t| t.join().unwrap()).collect();
+                let all = || held.iter().flatten();
+                let to_bad = all().filter(|p| p.addr == bad).count();
+                let probes = all().filter(|p| p.probe.get() != 0).count();
                 assert_eq!((to_bad, probes), (1, 1), "{what}");
+                drop(held);
                 assert_eq!(word(&st), now, "{what}: the dropped probe is given back");
                 let p = pick_until(&s, bad);
                 assert_ne!(p.probe.get(), 0, "{what}: the next request probes");
@@ -1553,11 +1592,12 @@ mod tests {
         assert_eq!(st.active.load(Ordering::Relaxed), 0, "abandon");
         // 期限を過ぎて引き継がれた探りを捨てても、後の探りはそのまま
         let old = pick_until(&s, bad);
-        clock.set(old.probe.get());
+        clock.set(probe_deadline(old.probe.get()));
         let new = pick_until(&s, bad);
         assert_ne!(new.probe.get(), 0, "taken over");
         drop(old);
-        assert_eq!(word(&st), new.probe.get(), "the later probe still runs");
+        let running = probe_deadline(new.probe.get());
+        assert_eq!(word(&st), running, "the later probe still runs");
         assert_never_picked(&s, bad, "while the later probe runs");
         drop(new);
         // 返した値は、今（奇数なら 1 つ前の偶数）: 次の要求がすぐ探りを取れる
@@ -1594,7 +1634,7 @@ mod tests {
                 }
                 clock.set(word(&st));
                 let old = pick_until(&s, bad);
-                clock.set(old.probe.get() - 1);
+                clock.set(probe_deadline(old.probe.get()) - 1);
                 assert_never_picked(&s, bad, &format!("{what}: before the deadline"));
                 clock.advance(1);
                 let new = pick_until(&s, bad);
@@ -1607,14 +1647,113 @@ mod tests {
                 if fail {
                     assert_eq!((remaining(&st), count(&st)), (60_000, 2), "{what}");
                 } else {
-                    assert_eq!((word(&st), count(&st)), (0, 0), "{what}");
+                    assert_eq!(word(&st), 0, "{what}");
                 }
-                let after = word(&st);
+                let after = (word(&st), count(&st));
                 b.end(true, false);
-                assert_eq!(word(&st), after, "{what}: the second result");
+                assert_eq!((word(&st), count(&st)), after, "{what}: the second result");
                 let failures = st.consecutive_5xx.load(Ordering::Relaxed);
                 assert_eq!(failures, !fail as usize, "{what}: failures counted");
-                assert_eq!(count(&st), if fail { 2 } else { 0 }, "{what}");
+            }
+        }
+    }
+
+    /// B-728: 外す時間の過ぎた値を読んでから書くまでの間に、ほかの要求が先に書いたら、その値を上書きしない。Linkerd は、
+    /// ほかの要求が取った探りをもう 1 つ出さず（使えるものを選び直す）、探りの失敗で始まった次の罰を消さない。Envoy は、
+    /// 戻してからまた外したものを戻さない
+    #[test]
+    fn b728_settle_does_not_overwrite_another_request() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for linkerd in [true, false] {
+            for fail in [true, false] {
+                for lb in POLICIES {
+                    let what = format!("linkerd {linkerd}, fail {fail}, {lb:?}");
+                    let clock = TestClock::at(T0);
+                    let out = if linkerd {
+                        linkerd_outlier(1, 30, 120)
+                    } else {
+                        envoy_outlier(1, 30, 300)
+                    };
+                    let s = Arc::new(outlier_slot(&[(GOOD, 1), (BAD, 1)], lb, out));
+                    let st = state_of(&s, bad);
+                    pick_until(&s, bad).end(true, false);
+                    clock.set(word(&st));
+                    let first: Rc<RefCell<Option<Picked>>> = Rc::default();
+                    let other = {
+                        let (s, first) = (s.clone(), first.clone());
+                        Box::new(move || {
+                            let p = pick_until(&s, bad);
+                            if fail {
+                                p.end(true, false);
+                            }
+                            *first.borrow_mut() = Some(p);
+                        })
+                    };
+                    OTHER_REQUEST.with(|o| *o.borrow_mut() = Some(other));
+                    // `bad` を選んで割り込まれるまで選ぶ
+                    let mut picked = pick(&s, None, None, &[]).unwrap();
+                    for _ in 0..1000 {
+                        if first.borrow().is_some() {
+                            break;
+                        }
+                        picked = pick(&s, None, None, &[]).unwrap();
+                    }
+                    let first = first.borrow_mut().take().expect("not interrupted");
+                    assert_eq!(picked.probe.get(), 0, "{what}: a second probe");
+                    if fail {
+                        let want = (60_000, 2);
+                        assert_eq!((remaining(&st), count(&st)), want, "{what}: ejected again");
+                        assert_ne!(picked.addr, bad, "{what}");
+                    } else if linkerd {
+                        assert_eq!(word(&st), probe_deadline(first.probe.get()), "{what}");
+                        assert_ne!(picked.addr, bad, "{what}: only the probe goes there");
+                    } else {
+                        assert_eq!(word(&st), 0, "{what}: readmitted once");
+                    }
+                }
+            }
+        }
+    }
+
+    /// B-728（Linkerd）: 期限を過ぎた探りの結果は、その後の罰（引き継いだ探りの失敗・戻した後にまた外した罰）の探りが出て
+    /// いる間に届いたら捨てる。後の探りの段を終わらせず、罰も進めない。後の探りは自分の結果で決まる
+    #[test]
+    fn b728_linkerd_late_probe_result_does_not_decide_a_later_round() {
+        let bad: SocketAddr = BAD.parse().unwrap();
+        for readmitted in [true, false] {
+            for late_fail in [true, false] {
+                let what = format!("readmitted {readmitted}, late fail {late_fail}");
+                let clock = TestClock::at(T0);
+                let s = outlier_slot(
+                    &[(GOOD, 1), (BAD, 1)],
+                    LbPolicy::LeastRequest,
+                    linkerd_outlier(1, 30, 120),
+                );
+                let st = state_of(&s, bad);
+                pick_until(&s, bad).end(true, false);
+                clock.set(word(&st));
+                let late = pick_until(&s, bad);
+                clock.set(probe_deadline(late.probe.get()) + 1);
+                pick_until(&s, bad).end(!readmitted, false);
+                if readmitted {
+                    pick_until(&s, bad).end(true, false);
+                }
+                let n = if readmitted { 1 } else { 2 };
+                assert_eq!(count(&st), n, "{what}");
+                clock.set(word(&st));
+                let running = pick_until(&s, bad);
+                assert_ne!(running.probe.get(), 0, "{what}: the next round probes");
+                let before = word(&st);
+                late.end(late_fail, false);
+                assert_eq!(
+                    (word(&st), count(&st)),
+                    (before, n),
+                    "{what}: the late result"
+                );
+                clock.advance(2);
+                running.end(true, false);
+                let want = if readmitted { 60_000 } else { 120_000 };
+                assert_eq!(remaining(&st), want, "{what}: its own result decides");
             }
         }
     }

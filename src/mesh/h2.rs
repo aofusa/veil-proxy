@@ -618,7 +618,12 @@ async fn forward(
                     lr.grpc_status = Some(4);
                 }
                 local(tx, notify, &lr, is_grpc, &c.hcm).await;
-                picked.end(false, true);
+                if req_rx.is_some() {
+                    // 要求がまだ終わっていない（クライアントを待っている間に期限が過ぎた）: 上流の失敗に数えない（B-755）
+                    picked.abandon();
+                } else {
+                    picked.end(false, true);
+                }
                 return out;
             }
             enum Ev {
@@ -665,6 +670,18 @@ async fn forward(
                     if let Some(t) = &st.req_tx {
                         let _ = t.send(chunk).await;
                     }
+                }
+                Ev::Req(None) if req_rx.as_ref().is_some_and(Receiver::is_cut_off) => {
+                    // クライアントが要求の途中でストリームを終えた（リセット・切断）: 切れた本文を正常な終わりに見せず、
+                    // 上流のストリームをリセットする（`st` を捨てる）。応答のヘッダが届いていればその状態を結果にし、
+                    // 届いていなければ上流の結果にしない（B-755）
+                    out.flag = ResponseFlag::DownstreamConnectionTermination;
+                    if head_sent {
+                        break;
+                    }
+                    picked.abandon();
+                    out.status = 400;
+                    return out;
                 }
                 Ev::Req(None) => {
                     req_rx = None;
@@ -891,10 +908,17 @@ async fn to_h1(
         }
     };
     let mut body_total = first_body.len() as u64;
-    let ok = async {
-        up.write_all(head.freeze()).await.0?;
+    // 要求を送れなかった側（B-755）
+    enum Unsent {
+        Upstream,
+        Client,
+    }
+    let up_failed = |_: std::io::Error| Unsent::Upstream;
+    let sent = async {
+        up.write_all(head.freeze()).await.0.map_err(up_failed)?;
         if !first_body.is_empty() {
-            up.write_all(write_chunk(first_body.clone())).await.0?;
+            let b = write_chunk(first_body.clone());
+            up.write_all(b).await.0.map_err(up_failed)?;
         }
         if let Some(rx) = &req_rx {
             while let Some(b) = rx.recv().await {
@@ -902,42 +926,49 @@ async fn to_h1(
                 out.req_bytes += b.len() as u64;
                 body_total += b.len() as u64;
                 if matches!(declared_len, Some(Some(d)) if body_total > d) {
-                    return Err(std::io::Error::other(
-                        "request body longer than content-length",
-                    ));
+                    return Err(Unsent::Client);
                 }
                 if !b.is_empty() {
-                    up.write_all(write_chunk(b)).await.0?;
+                    up.write_all(write_chunk(b)).await.0.map_err(up_failed)?;
                 }
             }
+            // クライアントが途中でストリームを終えた（リセット・切断）: 切れた本文を正常な終わりに見せない
+            if rx.is_cut_off() {
+                out.flag = ResponseFlag::DownstreamConnectionTermination;
+                return Err(Unsent::Client);
+            }
             if streaming {
-                up.write_all(Bytes::from_static(b"0\r\n\r\n")).await.0?;
+                let end = Bytes::from_static(b"0\r\n\r\n");
+                up.write_all(end).await.0.map_err(up_failed)?;
             }
         }
-        Ok::<(), std::io::Error>(())
+        // 宣言より短い本文（F-236）
+        if matches!(declared_len, Some(Some(d)) if body_total != d) {
+            return Err(Unsent::Client);
+        }
+        Ok(())
     }
     .await;
-    // 宣言より短い・長い本文: 上流の接続は捨てる（プールへ返さない）、クライアントへは 400
-    if matches!(declared_len, Some(Some(d)) if body_total != d) {
-        drop(up);
-        picked.abandon();
-        out.status = 400;
-        local(
-            tx,
-            notify,
-            &LocalReply::new(400, ResponseFlag::None),
-            is_grpc,
-            &c.hcm,
-        )
-        .await;
-        return out;
-    }
-    if ok.is_err() {
-        picked.end(false, true);
-        out.status = 503;
-        out.flag = ResponseFlag::UpstreamConnectionTermination;
-        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
-        return out;
+    match sent {
+        Ok(()) => {}
+        // 上流が途中で切った。本文は宣言した長さに届いていないが、クライアントの誤りではない（B-755。以前は長さを先に見て、
+        // 400 を返し上流の失敗に数えなかった）
+        Err(Unsent::Upstream) => {
+            picked.end(false, true);
+            out.status = 503;
+            out.flag = ResponseFlag::UpstreamConnectionTermination;
+            local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+            return out;
+        }
+        // 宣言より短い・長い本文、途中で切れた本文: 上流の接続は捨てる（プールへ返さない）、クライアントへは 400
+        Err(Unsent::Client) => {
+            drop(up);
+            picked.abandon();
+            out.status = 400;
+            let lr = LocalReply::new(400, ResponseFlag::None);
+            local(tx, notify, &lr, is_grpc, &c.hcm).await;
+            return out;
+        }
     }
     // 応答
     let mut rbuf = BytesMut::with_capacity(16 * 1024);

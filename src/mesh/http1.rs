@@ -13,6 +13,7 @@ use crate::http_utils::{ChunkedDecoder, ChunkedFeedResult};
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt, BufferedReadState};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::cell::Cell;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,6 +25,8 @@ const READ_CHUNK: usize = 16 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// リトライのために手元に置ける本文の上限（Envoy の per_request_buffer_limit の既定に近い）
 const RETRY_BODY_LIMIT: usize = 64 * 1024;
+/// 本文の続きが届かないまま待つ上限
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
@@ -552,8 +555,48 @@ impl std::fmt::Display for BadChunked {
 
 impl std::error::Error for BadChunked {}
 
-fn is_bad_chunked(e: &io::Error) -> bool {
-    e.get_ref().is_some_and(|x| x.is::<BadChunked>())
+/// 本文が、送る側（要求ならクライアント）で終わった: 途中で閉じた・読み取りの誤り・止まった（[`io::ErrorKind::TimedOut`]）。
+/// 上流へ書けなかった誤りと見分ける印（B-755）。
+#[derive(Debug)]
+struct BodyCutOff;
+
+impl std::fmt::Display for BodyCutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the peer stopped sending the body")
+    }
+}
+
+impl std::error::Error for BodyCutOff {}
+
+/// 要求の本文を送れなかった誤りがクライアントの側のものなら、返すステータスとフラグ（400 = 形の誤り・途中で閉じた、408 =
+/// 止まった）。上流の側の失敗なら `None`。クライアントの側の誤りは上流の結果ではないので、外れ値検出に数えない（B-755。
+/// 数えると、本文を途中で切るだけで、健全な上流を外させ、外れた上流の罰を延ばせる）。
+#[cold]
+fn client_body_fault(e: &io::Error) -> Option<(u16, ResponseFlag)> {
+    let cause = e.get_ref()?;
+    if cause.is::<BadChunked>() {
+        Some((400, ResponseFlag::DownstreamProtocolError))
+    } else if !cause.is::<BodyCutOff>() {
+        None
+    } else if e.kind() == io::ErrorKind::TimedOut {
+        Some((408, ResponseFlag::None))
+    } else {
+        Some((400, ResponseFlag::DownstreamConnectionTermination))
+    }
+}
+
+/// 本文の続きを 1 回読む。読めなければ [`BodyCutOff`] の誤り。
+async fn read_body<S: AsyncReadRent>(io: &mut S, acc: &mut BytesMut) -> io::Result<()> {
+    let buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let kind = match crate::runtime::timeout(BODY_IDLE_TIMEOUT, io.read(buf)).await {
+        Ok((Ok(n), buf)) if n > 0 => {
+            acc.extend_from_slice(&buf[..n]);
+            return Ok(());
+        }
+        Ok(_) => io::ErrorKind::UnexpectedEof,
+        Err(_) => io::ErrorKind::TimedOut,
+    };
+    Err(io::Error::new(kind, BodyCutOff))
 }
 
 /// chunked の本文の終端を探す（中身はそのまま転送する）。終端が `data` の中にあればその直後の位置を返す。
@@ -633,12 +676,14 @@ async fn discard_body<S: AsyncReadRent>(
     }
 }
 
-/// 下流の本文を上流へ流す（`acc` は読み済みの分。本文より後ろは残す＝パイプライン）。
+/// 下流の本文を上流へ流す（`acc` は読み済みの分。本文より後ろは残す＝パイプライン）。`reading` は、本文の続きを待って
+/// いる間だけ真（全体の期限で打ち切ったときに、どちらの側を待っていたかを見分ける。B-755）。
 async fn copy_req_body<R, W>(
     r: &mut R,
     acc: &mut BytesMut,
     w: &mut W,
     framing: Framing,
+    reading: &Cell<bool>,
 ) -> io::Result<u64>
 where
     R: AsyncReadRent,
@@ -649,8 +694,10 @@ where
         Framing::None | Framing::UntilClose => Ok(0),
         Framing::Length(mut n) => {
             while n > 0 {
-                if acc.is_empty() && !read_more(r, acc, Duration::from_secs(300)).await? {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                if acc.is_empty() {
+                    reading.set(true);
+                    read_body(r, acc).await?;
+                    reading.set(false);
                 }
                 let take = (acc.len() as u64).min(n) as usize;
                 let chunk = acc.split_to(take).freeze();
@@ -664,8 +711,10 @@ where
         Framing::Chunked => {
             let mut dec = ChunkedDecoder::new_request(0);
             loop {
-                if acc.is_empty() && !read_more(r, acc, Duration::from_secs(300)).await? {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                if acc.is_empty() {
+                    reading.set(true);
+                    read_body(r, acc).await?;
+                    reading.set(false);
                 }
                 let end = chunked_end(&mut dec, acc)?;
                 let take = end.unwrap_or(acc.len());
@@ -1013,6 +1062,7 @@ where
             },
         };
         // 要求を送る
+        let reading = Cell::new(false);
         let send = async {
             let (r, _) = up.write_all(head.clone()).await;
             r?;
@@ -1024,24 +1074,31 @@ where
                     Ok::<u64, io::Error>(n as u64)
                 }
                 Some(_) => Ok(0),
-                None => copy_req_body(io, acc, &mut up, framing).await,
+                None => copy_req_body(io, acc, &mut up, framing, &reading).await,
             }
         };
         let sent = match deadline {
             Some(d) => crate::runtime::timeout(d.saturating_duration_since(Instant::now()), send)
                 .await
-                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"))),
+                .unwrap_or_else(|_| {
+                    Err(if reading.get() {
+                        // クライアントの本文を待っている間にルートの期限が過ぎた（上流は遅くない。B-755）
+                        io::Error::new(io::ErrorKind::TimedOut, BodyCutOff)
+                    } else {
+                        io::Error::new(io::ErrorKind::TimedOut, "timeout")
+                    })
+                }),
             None => send.await,
         };
         if let Err(e) = sent {
-            if is_bad_chunked(&e) {
-                // B-369: 下流の本文のフレーミングが不正。途中まで送った上流の接続は捨て、400 で閉じる
-                // （上流の答えが無いので、外れ値検出には成功にも失敗にも数えない。B-728）
+            if let Some((status, flag)) = client_body_fault(&e) {
+                // 下流の本文が不正（B-369）か、途中で終わった（B-755）。途中まで送った上流の接続は捨て、400・408 で
+                // 閉じる（上流の答えが無いので、外れ値検出には成功にも失敗にも数えない）
                 picked.abandon();
-                out.status = 400;
-                out.flag = ResponseFlag::DownstreamProtocolError;
+                out.status = status;
+                out.flag = flag;
                 out.keep_alive = false;
-                let _ = write_local(io, &fail(400, out.flag), is_grpc, ctx, true).await;
+                let _ = write_local(io, &fail(status, flag), is_grpc, ctx, true).await;
                 return out;
             }
             picked.end(false, true);
@@ -1237,7 +1294,9 @@ async fn copy_resp_body<W: AsyncWriteRentExt>(
 ) -> io::Result<u64> {
     match framing {
         Framing::None => Ok(0),
-        Framing::Length(_) | Framing::Chunked => copy_req_body(up, rbuf, w, framing).await,
+        Framing::Length(_) | Framing::Chunked => {
+            copy_req_body(up, rbuf, w, framing, &Cell::new(false)).await
+        }
         Framing::UntilClose => {
             let mut total = 0u64;
             loop {
@@ -1358,41 +1417,32 @@ where
     }
     // 本文: Content-Length はそのまま、chunked は中身を取り出して送る
     if !no_body && !replay {
-        let r = match framing {
-            Framing::Length(mut n) => {
-                let mut ok = true;
-                while n > 0 {
-                    if acc.is_empty()
-                        && !read_more(io, acc, Duration::from_secs(300))
-                            .await
-                            .unwrap_or(false)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    let take = (acc.len() as u64).min(n) as usize;
-                    let chunk = acc.split_to(take).freeze();
-                    n -= take as u64;
-                    out.req_bytes += take as u64;
-                    if let Some(tx) = &st.req_tx {
-                        if tx.send(chunk).await.is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                ok
-            }
+        let sent = match framing {
+            Framing::Length(n) => length_into(io, acc, &st, n, &mut out.req_bytes).await,
             Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
-            _ => true,
+            _ => Ok(()),
         };
-        st.finish_request();
-        if !r {
-            picked.end(false, true);
-            out.status = 400;
+        if let Err(e) = sent {
+            // 本文の途中なので終端（END_STREAM）は送らない（`st` を捨てるとリセットになる）。クライアントの側で終わった
+            // 本文は、上流の結果にしない（B-755）
+            let (status, flag) = match client_body_fault(&e) {
+                Some(fault) => {
+                    picked.abandon();
+                    fault
+                }
+                None => {
+                    picked.end(false, true);
+                    (503, ResponseFlag::UpstreamConnectionTermination)
+                }
+            };
+            drop(st);
+            out.status = status;
+            out.flag = flag;
             out.keep_alive = false;
+            let _ = write_local(io, &LocalReply::new(status, flag), is_grpc, ctx, true).await;
             return H2Result::Done(out);
         }
+        st.finish_request();
     }
     let mut keep = keep_alive;
     let mut head_sent = false;
@@ -1601,30 +1651,53 @@ async fn dechunk_into<S: AsyncReadRent>(
     acc: &mut BytesMut,
     st: &crate::http2::upstream_mux::UpStream,
     total: &mut u64,
-) -> bool {
+) -> io::Result<()> {
     let mut dec = ChunkedDecoder::new_request(0);
     loop {
-        if acc.is_empty()
-            && !read_more(io, acc, Duration::from_secs(300))
-                .await
-                .unwrap_or(false)
-        {
-            return false;
+        if acc.is_empty() {
+            read_body(io, acc).await?;
         }
-        let Ok((data, complete)) = take_chunk_data(&mut dec, acc) else {
-            return false;
-        };
+        let (data, complete) = take_chunk_data(&mut dec, acc)?;
         if let Some(chunk) = data {
             *total += chunk.len() as u64;
-            if let Some(tx) = &st.req_tx {
-                if tx.send(chunk).await.is_err() {
-                    return false;
-                }
-            }
+            send_h2_body(st, chunk).await?;
         }
         if complete {
-            return true;
+            return Ok(());
         }
+    }
+}
+
+/// Content-Length の本文を HTTP/2 のストリームへ送る。
+async fn length_into<S: AsyncReadRent>(
+    io: &mut S,
+    acc: &mut BytesMut,
+    st: &crate::http2::upstream_mux::UpStream,
+    mut n: u64,
+    total: &mut u64,
+) -> io::Result<()> {
+    while n > 0 {
+        if acc.is_empty() {
+            read_body(io, acc).await?;
+        }
+        let take = (acc.len() as u64).min(n) as usize;
+        let chunk = acc.split_to(take).freeze();
+        n -= take as u64;
+        *total += take as u64;
+        send_h2_body(st, chunk).await?;
+    }
+    Ok(())
+}
+
+/// 本文の断片を HTTP/2 のストリームへ渡す。上流がストリーム（か接続）を終えていれば誤り。
+#[inline]
+async fn send_h2_body(st: &crate::http2::upstream_mux::UpStream, chunk: Bytes) -> io::Result<()> {
+    match &st.req_tx {
+        Some(tx) => tx
+            .send(chunk)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe)),
+        None => Ok(()),
     }
 }
 
@@ -1853,9 +1926,18 @@ mod tests {
         ] {
             let mut dec = ChunkedDecoder::new_request(0);
             let e = chunked_end(&mut dec, bad).unwrap_err();
-            assert!(is_bad_chunked(&e), "{:?}", String::from_utf8_lossy(bad));
+            let want = Some((400, ResponseFlag::DownstreamProtocolError));
+            assert_eq!(
+                client_body_fault(&e),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
         }
-        assert!(!is_bad_chunked(&io::Error::other("other")));
+        // 上流へ書けなかった誤りは、クライアントの側の誤りではない（B-755）
+        assert_eq!(client_body_fault(&io::Error::other("other")), None);
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(client_body_fault(&reset), None);
     }
 
     #[test]

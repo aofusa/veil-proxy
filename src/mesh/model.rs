@@ -1280,8 +1280,12 @@ pub struct EndpointState {
     /// 1 なら Linkerd の探りの最中（値は探りの期限）、0 なら罰。外していないエンドポイントの選択は、この 1 回の読みと 0 との
     /// 比べだけ
     pub ejected_until_ms: AtomicU64,
-    /// 続けて外した回数（Envoy: 外す時間の倍数。戻した後に `interval` ごとに減る。Linkerd: 罰の回数。戻すと 0）
+    /// 続けて外した回数（Envoy: 外す時間の倍数。戻した後に `interval` ごとに減る。Linkerd: 続けての罰の回数。戻した後の
+    /// 最初の罰で 1 から数え直す）
     pub ejections: AtomicU32,
+    /// 罰を始めた通しの回数（Linkerd の探りが、どの罰の後の探りかを見分ける印。期限を過ぎてから届いた前の罰の探りの結果で、
+    /// 後の罰の探りを決めない）
+    pub penalties: AtomicU32,
     /// 戻した時刻（外す時間の過ぎた時刻。Envoy の回数の減りを次に外すときに数える。0 は戻したことが無い）
     pub readmitted_ms: AtomicU64,
 }
