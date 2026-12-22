@@ -2,7 +2,8 @@
 
 [← Documentation index](README.md) · [日本語](ja/vds.md)
 
-VDS (Veil Discovery Service) lets a **control plane** push the routes and upstreams of a running veil. It is a
+VDS (Veil Discovery Service) lets a **control plane** push the routes, the upstreams and the
+[runtime values](#runtime-values) that the node allows to a running veil. It is a
 minimal subset of Envoy's xDS (State-of-the-World) with the same semantics: a version, a nonce and ACK/NACK,
 carried over a gRPC bidirectional stream (default) or REST-JSON long polling. When the control plane publishes a new snapshot, veil validates it, swaps it in with
 its normal hot-reload path (zero downtime) and acknowledges it. A snapshot that fails validation is rejected
@@ -88,12 +89,17 @@ it is not a patch.
   snapshot if you need one.
 - `[upstreams.<name>]` tables are replaced as a whole in the same way.
 - A snapshot that contains only routes leaves `upstreams` from `config.toml` untouched, and vice versa.
+- **A kind of resource that a snapshot does not contain takes the values of `config.toml`**, even if an earlier
+  snapshot delivered it. For example, if you deliver routes and a `Runtime` resource, then withdraw all routes and
+  deliver only the `Runtime` resource, the routes of `config.toml` are used again. To serve no route at all, deliver a
+  `/*` `Route` that responds with 404.
 - [Runtime values](#runtime-values) overwrite single keys. A key that a later snapshot no longer contains goes back to
   the value in `config.toml`.
 - An **empty snapshot** (`"resources": []`) means "no routes and no upstreams": it empties both. A control plane that
   delivers only runtime values therefore clears them with a `Runtime` resource without keys, not with an empty snapshot.
-- Until the first snapshot arrives (or while the control plane is unreachable), veil keeps using
-  `config.toml` and the last applied snapshot.
+- Until the first snapshot arrives (right after startup, and after a restart while the control plane is still down),
+  veil runs with the values in `config.toml`, so write there the values to use until then. When the control plane
+  becomes unreachable later, the last applied snapshot stays in effect.
 
 **Cannot be changed by VDS**: `[server]` listeners, `[tls]`, `[[l4]]` and every other section and key, except the
 runtime values below that this node allows.
@@ -107,14 +113,15 @@ in both:
 
    | Key | Effect of a change |
    |-----|--------------------|
-   | `security.blocked_ips` | new TCP connections, HTTP/3 connections and UDP sessions from these addresses are refused; connections that are already open stay open |
+   | `security.blocked_ips` | new TCP connections, HTTP/3 connections and UDP sessions from these addresses are refused, and so is each datagram to a library UDP handler (`l4-handler`); connections that are already open stay open |
    | `security.path_normalization` | applies to the next request |
    | `security.escaped_slashes` | applies to the next request |
    | `prometheus.enabled` | opens or closes the metrics endpoint, and starts or stops recording. `path` and `allowed_ips` stay local |
 
 2. **The keys this node allows**: `[vds] runtime_keys` in the local configuration. It is empty by default, so a control
    plane can change nothing until you list a key. `[vds]` is read only at startup and cannot be delivered, so a control
-   plane cannot widen the list.
+   plane cannot widen the list. A reload that finds a changed `runtime_keys` logs a warning and keeps the list of the
+   startup; restart veil to apply the change.
 
 ```toml
 [vds]
@@ -123,7 +130,7 @@ server = "https://cp.example.com:18000"
 runtime_keys = ["security.blocked_ips"]
 ```
 
-- A snapshot with any other key is rejected as a whole. The NACK names the keys, and the running configuration stays:
+- A snapshot with any other key is rejected as a whole. The NACK names the keys (long names are shortened), and the running configuration stays:
   routes, upstreams and the other values of that snapshot are not applied either. The same happens when a value has the
   wrong type or does not pass validation.
 - **An allowed key can be changed in both directions.** A control plane that may set `security.blocked_ips` can also
@@ -131,6 +138,12 @@ runtime_keys = ["security.blocked_ips"]
   checks of your routes. List only the keys that you trust the control plane with.
 - A delivered value replaces the whole value of the key: `security.blocked_ips` from VDS replaces the list in
   `config.toml`, it is not added to it. The other keys of the same section keep their local values.
+- An array such as `security.blocked_ips` is overwritten as a whole. Do not combine a delivered array with a
+  `VEIL_OVERRIDE_<n>` or `--override` that points at one of its elements (such as `security.blocked_ips.0`): the
+  override changes whatever element the delivered list has at that position, and rejects the snapshot if the list is
+  shorter.
+- `security.blocked_ips` is checked by walking the list from the start (for every accepted connection and every new
+  UDP session): keep the list small.
 - **Local overrides win.** `VEIL_OVERRIDE_<n>` and `--override` are applied on top of the delivered values. A key hidden
   this way is listed in `overridden` in the [admin API](#status-metrics-and-admin-api).
 
@@ -379,6 +392,7 @@ Two reference implementations ship with veil. Both serve a snapshot file and kee
 |---|---|---|
 | transports | gRPC **and** REST on one port (HTTP/1.1, h2c, TLS) | REST only |
 | run | `cargo run --release --manifest-path tools/vds/server/Cargo.toml -- ...` or the `docker/Dockerfile.vds-server` image | `python3 tools/vds/vds_server.py ...` (3.11+, standard library only) |
+| [runtime values](#runtime-values) | sent (`[runtime]`) | not supported |
 
 ```bash
 veil-vds-server --snapshot snapshot.toml --listen 0.0.0.0:18000 \
@@ -389,7 +403,11 @@ python3 tools/vds/vds_server.py --snapshot snapshot.toml --listen 0.0.0.0:18000 
 
 The snapshot is a TOML file containing only `[[route]]` and `[upstreams.<name>]`, written exactly like
 `config.toml`. The Rust server also sends [runtime values](#runtime-values), written under `[runtime]` (for example
-`[runtime.security]` with `blocked_ips = ["203.0.113.0/24"]`); leave an empty `[runtime]` table to clear them:
+`[runtime.security]` with `blocked_ips = ["203.0.113.0/24"]`); leave an empty `[runtime]` table to clear them.
+`vds_server.py` ignores `[runtime]`. The Rust server does not choose what to send by the node's `supported_types`: while
+the file has a `[runtime]` table, a veil that does not know runtime values (an older version) rejects the whole snapshot
+(NACK), routes included.
+
 
 ```toml
 [upstreams.api]

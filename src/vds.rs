@@ -69,6 +69,9 @@ pub const RUNTIME_KEYS: &[&str] = &[
 const OVERLAY_RUNTIME: &str = "runtime";
 /// 断ったキーを誤りの文に並べる数の上限（文は NACK とログに出る）
 const MAX_NAMED_KEYS: usize = 10;
+/// NACK とログに出すキーの名前 1 つの長さの上限（バイト。制御プレーンが送った巨大な名前をそのまま出さない。超えた分は
+/// `...` にする）
+const MAX_NAMED_KEY_BYTES: usize = 64;
 
 /// `[vds]` セクション。
 #[derive(Debug, Clone, Deserialize)]
@@ -242,7 +245,16 @@ fn runtime_values(
                 .iter()
                 .map(|s| if bare(s) { s.clone() } else { format!("{s:?}") })
                 .collect();
-            self.names.push(name.join("."));
+            let mut name = name.join(".");
+            if name.len() > MAX_NAMED_KEY_BYTES {
+                let mut end = MAX_NAMED_KEY_BYTES;
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                name.truncate(end);
+                name.push_str("...");
+            }
+            self.names.push(name);
         }
         fn list(&self) -> String {
             match self.more {
@@ -2509,6 +2521,71 @@ mod tests {
         assert_eq!(root, file());
     }
 
+    /// F-391: NACK・ログに出すキーの名前は 1 つ 64 バイトまで（UTF-8 の境界で切り、省略の印を付ける）
+    #[test]
+    fn refused_key_names_are_truncated() {
+        let long = "x".repeat(10_000);
+        // 引用符で囲む名前。64 バイト目が 3 バイトの文字の途中になる
+        let wide = format!("a{}", "あ".repeat(100));
+        let mut body = serde_json::Map::new();
+        body.insert(long, json!(1));
+        body.insert(
+            "security".into(),
+            Value::Object([(wide, json!(1))].into_iter().collect()),
+        );
+        let e = resources_to_overlay(
+            &[runtime_resource(Value::Object(body))],
+            10,
+            &all_runtime_keys(),
+        )
+        .unwrap_err();
+        for name in [
+            format!("{}...", "x".repeat(MAX_NAMED_KEY_BYTES)),
+            format!("security.\"a{}...", "あ".repeat(17)),
+        ] {
+            assert!(e.contains(&name), "{name}: {e}");
+        }
+        assert!(e.len() < 250, "{}: {e}", e.len());
+    }
+
+    /// F-391: 「配られていない種類は、ファイルの値」。ルートを含むスナップショットの後で、ルートの無い（実行時の値だけの）
+    /// スナップショットが来ると、ファイルのルートに戻る。ルート無しになるのは、空のスナップショットだけ
+    #[test]
+    fn a_snapshot_without_routes_falls_back_to_the_file_routes() {
+        let file: toml::Value = toml::from_str(
+            "[[route]]\n[route.conditions]\npath = \"/file\"\n\
+             [route.action]\ntype = \"Respond\"\nstatus = 200\n",
+        )
+        .unwrap();
+        let runtime = runtime_resource(json!({"prometheus": {"enabled": true}}));
+        let route = json!({"@type": TYPE_ROUTE, "conditions": {"path": "/vds"},
+                           "action": {"type": "Respond", "status": 404}});
+        // スナップショットは毎回、ファイルの設定へ当て直す（前のスナップショットの上には重ねない）
+        let load = |resources: &[Value]| {
+            let overlay = resources_to_overlay(resources, 10, &all_runtime_keys()).unwrap();
+            let mut root = file.clone();
+            let routes = apply_overlay(&mut root, &overlay);
+            (routes, root)
+        };
+
+        let (routes, root) = load(&[route, runtime.clone()]);
+        assert!(routes);
+        assert_eq!(
+            root["route"][0]["conditions"]["path"].as_str(),
+            Some("/vds")
+        );
+        assert_eq!(root["prometheus"]["enabled"].as_bool(), Some(true));
+
+        let (routes, root) = load(&[runtime]);
+        assert!(!routes);
+        assert_eq!(root["route"], file["route"]);
+        assert_eq!(root["prometheus"]["enabled"].as_bool(), Some(true));
+
+        let (routes, root) = load(&[]);
+        assert!(routes);
+        assert_eq!(root["route"].as_array().map(Vec::len), Some(0));
+    }
+
     /// F-391: 表に無いキーを `[vds] runtime_keys` に書いた設定は、起動・`veil -t` が誤りにする
     #[test]
     // 理由付き allow: 試験のフィクスチャの作成
@@ -2563,6 +2640,8 @@ mod tests {
     /// F-391: 表の全部のキーが、スナップショットの適用（リロードの経路）で実際に効き、消すとファイルの値へ戻る。誤りの
     /// あるスナップショットは何も変えない。ローカルの上書きは勝ち、`overridden` に出る。設定・上書き・ライブラリのフックは
     /// プロセスで 1 つなので、子プロセスで確かめる
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
     #[cfg(all(target_os = "linux", feature = "http2"))]
     #[test]
     fn every_runtime_key_takes_effect_on_apply_and_reverts() {
@@ -2736,6 +2815,50 @@ mod tests {
             check(
                 shown() == Some((vec!["security.escaped_slashes"], vec![])),
                 &format!("{name}: status after the refusal {:?}", shown()),
+            );
+        }
+
+        // ルートで断られるスナップショットの blocked_ips は効かない（プロセス全体への反映は、ルートの組み立ての後）。
+        // 2 つ目は設定の検査を通り、ルートの組み立て（上流の TLS のファイルの読み込み）で失敗する
+        let missing_ca = base.join("missing-ca.pem");
+        for (upstream, route_to, name) in [
+            (json!(null), "nowhere", "Unknown upstream 'nowhere'"),
+            (
+                json!({"@type": TYPE_UPSTREAM, "name": "bad", "servers": ["https://127.0.0.1:1"],
+                       "tls_ca": missing_ca.to_string_lossy()}),
+                "bad",
+                "[upstreams.bad]",
+            ),
+        ] {
+            let mut resources = vec![
+                runtime_resource(json!({"security": {"blocked_ips": ["203.0.113.0/24"]}})),
+                json!({"@type": TYPE_ROUTE, "conditions": {"path": "/*"},
+                       "action": {"type": "Proxy", "upstream": route_to}}),
+            ];
+            if !upstream.is_null() {
+                resources.push(upstream);
+            }
+            let vds = VdsConfig {
+                runtime_keys: all_runtime_keys(),
+                ..Default::default()
+            };
+            let r = apply_snapshot(
+                "v".into(),
+                "n".into(),
+                TYPE_SNAPSHOT,
+                &resources,
+                &vds,
+                &files,
+            );
+            check(
+                r.as_ref().is_err_and(|(_, e)| e.contains(name)),
+                &format!("{name}: not refused: {r:?}"),
+            );
+            check(
+                blocked("192.0.2.1")
+                    && !blocked("203.0.113.7")
+                    && in_effect("security.escaped_slashes"),
+                &format!("{name}: the refused snapshot changed a runtime value"),
             );
         }
 

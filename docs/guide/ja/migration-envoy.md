@@ -28,7 +28,7 @@ Envoy 1.36 と veil 0.9 で確かめました。下の完全な設定例はす�
 | `load_assignment.endpoints` | `servers = [...]` | 重み付きの URL。 |
 | HTTP のフィルタ（`envoy.filters.http.*`） | ルートの設定と Proxy-Wasm のモジュール | 下の表。 |
 | `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動きます（`:path` 等の疑似ヘッダも、Envoy と同じ形のプロパティも読めます）。動きが違うのは次の点です: 疑似ヘッダの書き換えはできません（[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。無いプロパティや値の違うプロパティがあります（[wasm.md](wasm.md#プロパティの値)）。`on_log` から要求ヘッダとプロキシした応答のヘッダは見えません（[wasm.md](wasm.md#on_log-から見えるもの)）。ローカル応答・`Respond` のルート・veil 自身のエラー応答は応答のフェーズを通りません（[wasm.md](wasm.md#プロトコルごとのフィルタのフェーズ)）。 |
-| xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルートと上流だけ、State-of-the-World。リスナーと TLS の変更は再起動が要ります。 |
+| xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルート・上流と、ノードが許した[実行時の値](vds.md#実行時の値)だけ、State-of-the-World。リスナーと TLS の変更は再起動が要ります。 |
 | `admin` | `[admin]`、`[prometheus]` | 読み直しの状態、`/__metrics` のメトリクス。 |
 | hot restart | `SIGHUP` | 同じプロセスのまま止めずに読み直します。リスナーはそのままです。 |
 
@@ -311,7 +311,7 @@ Delta xDS、リソースの種類をまたぐ ADS、on-demand（VHDS）は VDS �
 | Envoy | veil |
 |---|---|
 | `envoy --mode validate -c envoy.yaml` | `veil -t -c config.toml` |
-| hot restart・xDS の更新 | `SIGHUP`（ファイル全体）・VDS（ルートと上流） |
+| hot restart・xDS の更新 | `SIGHUP`（ファイル全体）・VDS（ルート・上流と、許した実行時の値） |
 | `/ready`・`/stats`・`/config_dump`（admin） | `/__metrics`、`[admin]`（読み直し・状態） |
 | drain（`/drain_listeners`・`--drain-time-s`） | `SIGTERM`: 処理中の要求を終えてから止める（`graceful_shutdown_timeout_secs`） |
 | `--concurrency` | `[server] threads`（0 = CPU ごとに 1 つ） |

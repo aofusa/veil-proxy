@@ -53,10 +53,15 @@
   `blocked_ips` は受理のときに見るので、効くのは次の要求でなく次の**接続**から（開いている接続は切らない。SIGHUP と同じ）。
 - **守り 2（ローカルの `[vds] runtime_keys`）**: 既定は空。購読を始めるときに 1 回だけ読んだ値を使う。表に無いキーを書いた設定は、
   起動・リロード・`veil -t` の検証が誤りにする（`vds::validate_runtime_keys`）。
-- 外れたキーは全部（10 個まで）名前を挙げて NACK する。どちらの守りもオーバーレイを作る前に見るので、スナップショットの全体が
+- 外れたキーは名前を挙げて NACK する（10 個まで。1 つの名前は 64 バイトまでで、超えた分は `...`）。表に無いキーがあると、
+  表に無いキーだけを挙げ、許しの外のキーは同じ NACK には出ない。どちらの守りもオーバーレイを作る前に見るので、スナップショットの全体が
   入らない。値の型・中身の誤りは設定の読み込みが断り、オーバーレイを前のものへ戻す（今までと同じ経路）。
 - `{"security.blocked_ips": …}` のようにドットを含む 1 個のキーは、入れ子のキーと同じには扱わず断る（同じ値を 2 通りに書けると、
   どちらが勝つかが決まらない）。`null` はほかの資源と同じく「書いていない」。
+- 配られていない種類のリソースは、ファイルの値になる。Route が 1 つも無く、ほかのリソースがあるスナップショットは、ファイルの
+  ルートに戻る（空のスナップショット `[]` だけが「ルート無し」）。
+- `[vds] runtime_keys` を書き換えて SIGHUP すると、`[vds] runtime_keys changed; …` の警告を読み直しごとに 1 回出し、許しは起動時の
+  まま（並び・重複だけの違いは出さない）。
 - 値の無い `Runtime`（`{}`）は受け入れる。`Runtime` だけを配る制御プレーンが値を消すとき、資源の無いスナップショットを送ると、
   今までの意味どおりルートと上流も空になるため。
 - **`Node.supported_types`**（タグ 5）: veil が解釈できる `@type` の一覧。ローカルの許しでは変えない（許していないのに `Runtime` を
@@ -70,10 +75,13 @@
 
 - 単体（`src/vds.rs`）: `runtime_key_table_is_fixed_and_safe`・`runtime_keys_outside_the_table_or_the_local_list_are_refused`・
   `runtime_values_overwrite_only_their_leaf`・`unknown_runtime_keys_are_a_configuration_error`・`rest_node_lists_the_supported_types`・
+  `refused_key_names_are_truncated`・`a_snapshot_without_routes_falls_back_to_the_file_routes`・
   `every_runtime_key_takes_effect_on_apply_and_reverts`（子プロセス。表のキーごとに、適用 → ワーカーの読む所で効いている → SIGHUP でも
-  残る → 消すと戻る。確かめの無いキーを表に足すと落ちる。誤りのあるスナップショットは何も変えない・上書きが勝つことも見る）。
+  残る → 消すと戻る。確かめの無いキーを表に足すと落ちる。誤りのあるスナップショットは何も変えない・ルートで断られる
+  スナップショットの `blocked_ips` は効かない・上書きが勝つことも見る）。
   `src/vds_grpc.rs`: `node_carries_the_supported_types_in_a_new_field`。
-- E2E（`tests/standalone_e2e.rs`）: `f391_vds_runtime_values_grpc`・`f391_vds_runtime_values_rest`。
+- E2E（`tests/standalone_e2e.rs`）: `f391_vds_runtime_values_grpc`・`f391_vds_runtime_values_rest`・
+  `f391_vds_runtime_keys_are_read_only_at_startup`（SIGHUP の警告と、許しが変わらないこと。unix だけ）。
 
 ### 確かめ
 

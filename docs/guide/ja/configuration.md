@@ -31,7 +31,7 @@
 | `[logging]` | `flush_interval_ms` | `1000` | フラッシュ間隔（ミリ秒） |
 | `[logging]` | `app_file_path` | なし（標準出力） | アプリ本体ログ（INFO/WARN/DEBUG）の出力先パス |
 | `[logging]` | `error_file_path` | なし（標準エラー出力） | エラーログ（ERROR）の出力先パス |
-| `[vds]` | `enabled` | `false` | 制御プレーンからルート・アップストリームを受け取る（[VDS](vds.md)を参照） |
+| `[vds]` | `enabled` | `false` | 制御プレーンからルート・アップストリームと、許した実行時の値を受け取る（[VDS](vds.md)を参照） |
 | `[acme]` | `enabled` | `false` | 証明書の自動発行・更新（[ACME](acme.md)を参照） |
 | `[prometheus]` | `enabled` | `false` | Prometheusメトリクスを有効化 |
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |

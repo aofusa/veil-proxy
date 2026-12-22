@@ -616,6 +616,25 @@ fn warn_listener_changes(config: &Config) {
     }
 }
 
+/// 起動時の `[vds] runtime_keys`（リロードの比較の基準。F-391）
+#[cfg(feature = "vds")]
+static STARTUP_VDS_RUNTIME_KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// リロードした設定の `[vds] runtime_keys` が起動時と違えば、再起動が要ることを 1 回警告する（制御プレーンへの許しは
+/// 起動時にだけ読む。F-391）。並びと重複は許しを変えないので比べない
+#[cfg(feature = "vds")]
+fn warn_vds_runtime_keys_change(config: &Config) {
+    let Some(startup) = STARTUP_VDS_RUNTIME_KEYS.get() else {
+        return;
+    };
+    let new = &config.vds.runtime_keys;
+    if !startup.iter().all(|k| new.contains(k)) || !new.iter().all(|k| startup.contains(k)) {
+        warn!(
+            "[vds] runtime_keys changed; it is read only at startup and is not applied by reload, restart veil to apply it"
+        );
+    }
+}
+
 /// TLS証明書を除いた設定をロード（ホットリロード用）
 ///
 /// 証明書・鍵のファイルは証明書のリロードのスレッド（Landlock の外）が読み直すため、
@@ -645,6 +664,8 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     validate_config(&config)?;
     warn_unbuilt_sections(&config);
     warn_listener_changes(&config);
+    #[cfg(feature = "vds")]
+    warn_vds_runtime_keys_change(&config);
     let listeners = normalize_listeners(&config)?;
 
     // F-259: 外向きの TLS の既定の信頼アンカーは先に解決するだけで公開しない。上流の `intern`
@@ -1097,6 +1118,8 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     // リロードの比較の基準（最初に読んだ設定を残す）
     let _ = STARTUP_LISTENERS.set(ListenerSettings::from_config(&config));
     let _ = STARTUP_LISTENER_SPECS.set(listeners.clone());
+    #[cfg(feature = "vds")]
+    let _ = STARTUP_VDS_RUNTIME_KEYS.set(config.vds.runtime_keys.clone());
 
     // F-259: 外向きの TLS の既定の信頼アンカー。上流の `intern` より先に決める。
     // `"system"` はここ（サンドボックスを掛ける前）で OS の信頼ストアを読む

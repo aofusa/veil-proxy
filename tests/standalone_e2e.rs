@@ -1841,6 +1841,98 @@ body = "local"
     }
 }
 
+/// F-391: `[vds] runtime_keys` は起動時だけ読む。起動の後に許しを足して SIGHUP しても、警告が 1 回出るだけで許しは
+/// 変わらない（足したキーは NACK のまま）。Windows に SIGHUP は無い。
+#[cfg(all(unix, feature = "vds"))]
+#[test]
+fn f391_vds_runtime_keys_are_read_only_at_startup() {
+    const WARNING: &str = "[vds] runtime_keys changed";
+    let dir = tempfile::tempdir().unwrap();
+    let snap = dir.path().join("snapshot.toml");
+    std::fs::write(&snap, "[runtime.prometheus]\nenabled = true\n").unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let cp_port = free_port();
+    let _cp = spawn_vds_control_plane(VdsControlPlane::Rust, &snap, cp_port, &token, None);
+
+    let port = free_port();
+    let config = format!(
+        r#"
+[server]
+listen_cleartext = "127.0.0.1:{port}"
+enable_secure_redirect = false
+threads = 1
+[logging]
+level = "info"
+[vds]
+enabled = true
+server = "http://127.0.0.1:{cp_port}"
+node_id = "e2e"
+token_file = "{token}"
+retry_initial_ms = 100
+retry_max_ms = 1000
+runtime_keys = ["prometheus.enabled"]
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "local"
+"#,
+        token = tp(&token),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(port, Duration::from_secs(20)),
+        "{}",
+        veil.log()
+    );
+    let wait = Duration::from_secs(20);
+    assert!(
+        wait_until(wait, || veil.log().contains("[VDS] applied")),
+        "the first snapshot was not applied; log:\n{}",
+        veil.log()
+    );
+    assert!(!veil.log().contains(WARNING), "{}", veil.log());
+
+    std::fs::write(
+        &cfg_path,
+        config.replace(
+            r#"["prometheus.enabled"]"#,
+            r#"["prometheus.enabled", "security.blocked_ips"]"#,
+        ),
+    )
+    .unwrap();
+    veil.sighup();
+    assert!(
+        wait_until(wait, || veil.log().contains(WARNING)),
+        "no warning after SIGHUP; log:\n{}",
+        veil.log()
+    );
+
+    // 許しは起動時のまま: 足したキーは名前を挙げて NACK され、接続は断られない
+    replace_file_atomically(&snap, "[runtime.security]\nblocked_ips = [\"127.0.0.1\"]\n");
+    let refused =
+        "these keys are not listed in [vds] runtime_keys of this node: security.blocked_ips";
+    assert!(
+        wait_until(wait, || veil.log().contains(refused)),
+        "no NACK for the added key; log:\n{}",
+        veil.log()
+    );
+    assert!(
+        http1_get(port, "/x")
+            .map(|r| r.status == 200 && r.text() == "local")
+            .unwrap_or(false),
+        "the refused snapshot changed something; log:\n{}",
+        veil.log()
+    );
+    // 断ったスナップショットは設定を読み直さないので、警告は SIGHUP の 1 回だけ
+    assert_eq!(veil.log().matches(WARNING).count(), 1, "{}", veil.log());
+}
+
 /// F-211: `initial_fetch_timeout_ms` の間は最初のスナップショットが届くまでリスナーを開かない。
 /// 期限を過ぎたらファイルの設定で開始する。
 #[cfg(feature = "vds")]

@@ -3105,6 +3105,7 @@ watch = false
 # #   security.blocked_ips / security.path_normalization / security.escaped_slashes / prometheus.enabled
 # # 許したキーは弱める向き（blocked_ips を空にする・正規化を切る）にも変えられる。ここに無いキーを含むスナップショットは
 # # 全体を NACK する。配られなくなった値はこのファイルの値へ戻る。VEIL_OVERRIDE_<n>・--override の値が勝つ
+# # 配った blocked_ips は次の接続から効く（開いている接続は切らない）
 # runtime_keys = []                       # 例: ["security.blocked_ips"]
 #
 # 状態は Prometheus（veil_proxy_vds_connected・veil_proxy_vds_applied_info{version_info}・

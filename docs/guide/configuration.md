@@ -31,7 +31,7 @@ The following table lists default values for major configuration options:
 | `[logging]` | `flush_interval_ms` | `1000` | Flush interval (ms) |
 | `[logging]` | `app_file_path` | none (stdout) | App log (INFO/WARN/DEBUG) output path |
 | `[logging]` | `error_file_path` | none (stderr) | Error log (ERROR) output path |
-| `[vds]` | `enabled` | `false` | Receive routes/upstreams from a control plane (see [VDS](vds.md)) |
+| `[vds]` | `enabled` | `false` | Receive routes, upstreams and allowed runtime values from a control plane (see [VDS](vds.md)) |
 | `[acme]` | `enabled` | `false` | Automatic certificate issuance/renewal (see [ACME](acme.md)) |
 | `[prometheus]` | `enabled` | `false` | Enable Prometheus metrics |
 | `[prometheus]` | `path` | `"/__metrics"` | Metrics endpoint path |
