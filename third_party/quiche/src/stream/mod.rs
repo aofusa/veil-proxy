@@ -494,7 +494,7 @@ impl<F: BufFactory> StreamMap<F> {
     }
 
     pub fn peek_flushable(&self) -> Option<Arc<StreamPriorityKey>> {
-        self.flushable.front().clone_pointer()
+        self.flushable.back().clone_pointer()
     }
 
     /// Updates the priorities of a stream.
