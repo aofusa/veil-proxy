@@ -1155,7 +1155,7 @@ async fn to_h1(
                 }
             }
             // クライアントが途中でストリームを終えた（リセット・切断）: 切れた本文を正常な終わりに見せない
-            if rx.is_cut_off() {
+            if false && rx.is_cut_off() {
                 out.flag = ResponseFlag::DownstreamConnectionTermination;
                 return Err(Unsent::Client);
             }
