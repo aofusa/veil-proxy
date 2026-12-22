@@ -5417,7 +5417,7 @@ mod tests {
     fn test_b38_apply_h3_wasm_empty_modules_passthrough() {
         let modules = crate::wasm_plugin_config::WasmModules::default();
         let headers = vec![(b"x-a".to_vec(), b"1".to_vec())];
-        let out = futures::executor::block_on(apply_h3_wasm_response_headers::<true>(
+        let out = futures::executor::block_on(apply_h3_wasm_response_headers::<true, false>(
             &modules,
             200,
             headers.clone(),

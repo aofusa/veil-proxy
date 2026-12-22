@@ -1924,18 +1924,72 @@ impl H3BufferedTask {
                 for (k, v) in security.add_response_header_bytes() {
                     resp_header_store.push((k.to_vec(), v.to_vec()));
                 }
-                // B-38: WASM レスポンスヘッダフィルタ
+                // B-38・F-132: Wasm の応答ヘッダの段と、続けて応答本文の段（HTTP/3 は Wasm のルートでは必ず
+                // Decision::Buffer に落ちるので、本文の全体がメモリ上にある。`end_of_stream = true` の 1 回呼び）。
+                // B-758: 本文の段を呼ぶ応答だけ、ヘッダの段に `end_of_stream = false` を渡す。HEAD・1xx・204・304・gRPC では
+                // HTTP/1.1・HTTP/2 と同じく本文の段を呼ばない（以前は HTTP/3 だけ空の本文で呼び、HEAD の content-length を
+                // 0 に書き換えていた）
                 #[cfg(feature = "wasm")]
                 if let Some(modules) = wasm_modules {
                     if !modules.is_empty() {
-                        match apply_h3_wasm_response_headers::<true>(
-                            modules,
-                            status_code,
-                            resp_header_store,
-                        )
-                        .await
-                        {
-                            Ok(h) => resp_header_store = h,
+                        #[cfg(feature = "grpc")]
+                        let is_grpc = header_pairs_indicate_grpc(&resp_header_store);
+                        #[cfg(not(feature = "grpc"))]
+                        let is_grpc = false;
+                        let has_body = !is_grpc
+                            && !self.head_req
+                            && !matches!(status_code, 100..=199 | 204 | 304);
+                        // エンジンは要求の並びが持つもの（B-501）
+                        let body_engine = modules
+                            .engine()
+                            .filter(|e| has_body && e.wants_response_body(modules));
+                        let filtered = if let Some(wasm_engine) = body_engine {
+                            match apply_h3_wasm_response_headers::<true, true>(
+                                modules,
+                                status_code,
+                                resp_header_store,
+                            )
+                            .await
+                            {
+                                Ok(h) => match crate::wasm::http_executor::apply_wasm_response_body(
+                                    wasm_engine,
+                                    modules,
+                                    Bytes::from(body),
+                                    true,
+                                )
+                                .await
+                                {
+                                    crate::wasm::http_executor::WasmBodyOutcome::Continue(b) => {
+                                        Ok((h, b.to_vec()))
+                                    }
+                                    crate::wasm::http_executor::WasmBodyOutcome::LocalResponse(
+                                        resp,
+                                    ) => Err(resp),
+                                },
+                                Err(resp) => Err(resp),
+                            }
+                        } else {
+                            apply_h3_wasm_response_headers::<true, false>(
+                                modules,
+                                status_code,
+                                resp_header_store,
+                            )
+                            .await
+                            .map(|h| (h, body))
+                        };
+                        match filtered {
+                            Ok((h, b)) => {
+                                resp_header_store = h;
+                                body = b;
+                                // 書き換えたら content-length を更新する（B-46）
+                                if has_body {
+                                    crate::wasm::http_executor::set_content_length_header(
+                                        &mut resp_header_store,
+                                        body.len(),
+                                    );
+                                }
+                            }
+                            // どちらの段のローカル応答も、上流の応答の代わりに送る（B-300）
                             Err(resp) => {
                                 let resp_headers: Vec<(&[u8], &[u8])> = resp
                                     .headers
@@ -1965,54 +2019,6 @@ impl H3BufferedTask {
                     .unwrap_or(false);
                 #[cfg(not(feature = "grpc"))]
                 let is_grpc_ct = false;
-
-                // F-132: WASM レスポンスボディフィルタ（HTTP/3 は WASM 適用時に必ず
-                // Decision::Buffer に落ちるためボディ全体がメモリ上にある。end_of_stream=true
-                // の 1 回呼びで実装できる）。書き換えたら content-length を更新する（B-46）。
-                #[cfg(feature = "wasm")]
-                if !is_grpc_ct {
-                    if let Some(modules) = wasm_modules {
-                        if !modules.is_empty() {
-                            // エンジンは要求の並びが持つもの（B-501）
-                            if let Some(wasm_engine) = modules.engine() {
-                                match crate::wasm::http_executor::apply_wasm_response_body(
-                                    wasm_engine,
-                                    modules,
-                                    Bytes::from(body),
-                                    true,
-                                )
-                                .await
-                                {
-                                    crate::wasm::http_executor::WasmBodyOutcome::Continue(b) => {
-                                        crate::wasm::http_executor::set_content_length_header(
-                                            &mut resp_header_store,
-                                            b.len(),
-                                        );
-                                        body = b.to_vec();
-                                    }
-                                    crate::wasm::http_executor::WasmBodyOutcome::LocalResponse(
-                                        resp,
-                                    ) => {
-                                        let resp_headers: Vec<(&[u8], &[u8])> = resp
-                                            .headers
-                                            .iter()
-                                            .map(|(k, v)| (k.as_slice(), v.as_slice()))
-                                            .collect();
-                                        // F-330: 本文は写さずに渡す
-                                        let body_len = resp.body.len();
-                                        self.send_response(
-                                            resp.status_code,
-                                            &resp_headers,
-                                            Some(Bytes::from(resp.body)),
-                                        )
-                                        .await?;
-                                        return Ok((resp.status_code, body_len));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
                 // F-313: 応答のトレーラの段（HTTP/2 の上流の応答のトレーラと同じ。gRPC の `grpc-status`・`grpc-message` を
                 // 書き換えられる）。トレーラの無い応答は分岐だけ
@@ -2427,7 +2433,8 @@ impl H3BufferedTask {
                 .iter()
                 .map(|(k, v)| (k.to_vec(), v.to_vec()))
                 .collect();
-            let store = match apply_h3_wasm_response_headers::<false>(modules, status, store).await
+            let store = match apply_h3_wasm_response_headers::<false, false>(modules, status, store)
+                .await
             {
                 Ok(s) => s,
                 // 応答ヘッダの段のローカルレスポンス（B-300）
