@@ -3235,15 +3235,22 @@ mod tests {
         let e = resources_to_overlay(&[json!({"@type": evil})], 10, &[]).unwrap_err();
         assert!(e.contains("unknown @type 'x\\nFAKE"), "{e}");
         bounded("@type", &e);
-        // 検査の誤り（設定の読み直しを通る）: IP の一覧とルートの上流の URL
-        for snapshot in [
-            json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
-            json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
-                   "action": {"type": "Proxy", "url": evil.clone()}}),
+        // 検査の誤り（設定の読み直しを通る）: IP の一覧（B-781: 値は写さず、何番目の項目かだけ）とルートの上流の URL
+        for (snapshot, shows_value) in [
+            (
+                json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
+                false,
+            ),
+            (
+                json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
+                       "action": {"type": "Proxy", "url": evil.clone()}}),
+                true,
+            ),
         ] {
             let overlay = resources_to_overlay(&[snapshot], 10, &all_runtime_keys()).unwrap();
             let e = apply_overlay_file_side(overlay, &path).unwrap_err();
-            assert!(e.contains("FAKE LOG LINE"), "{e}");
+            assert_eq!(e.contains("FAKE LOG LINE"), shows_value, "{e}");
+            assert!(shows_value || e.ends_with("at entry 1"), "{e}");
             bounded("validation", &e);
         }
         // NACK と管理 API の全体の上限（gRPC の相手の文のような、そのほかの長い文）
