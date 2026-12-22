@@ -2833,4 +2833,615 @@ mod tests {
             srv.join().unwrap();
         }
     }
+
+    /// B-790 の試験で、起きるはずのことを待つ上限（壊れているときだけ、この長さで落ちる）
+    const B790_LIMIT: Duration = Duration::from_secs(30);
+    /// 広告したストリームのウィンドウをちょうど使い切る、16 KiB の DATA の数
+    const B790_FULL: usize = STREAM_RECV_WINDOW as usize / 16_384;
+
+    fn b790_peer(s: UnixStream) -> Peer {
+        let p = Peer::new(s, &[]);
+        p.s.set_read_timeout(Some(B790_LIMIT)).unwrap();
+        p
+    }
+
+    /// 応答の見出しだけを `out` に足す
+    fn b790_head(p: &mut Peer, out: &mut Vec<u8>, id: u32) {
+        let block = p.henc.encode(&[(b":status", b"200", false)]).unwrap();
+        p.enc
+            .encode_headers_into(out, id, &block, false, true, None);
+    }
+
+    /// 詰め物つきの DATA を `out` に足す（ウィンドウを使う量は `1 + data.len() + pad`）
+    fn b790_padded(out: &mut Vec<u8>, id: u32, data: &[u8], pad: u8) {
+        use crate::http2::frame::{FrameFlags, FrameType};
+        let len = 1 + data.len() + pad as usize;
+        let mut h = [0u8; FrameHeader::SIZE];
+        FrameHeader::new(FrameType::Data, FrameFlags::PADDED, id, len as u32).encode(&mut h);
+        out.extend_from_slice(&h);
+        out.push(pad);
+        out.extend_from_slice(data);
+        out.resize(out.len() + pad as usize, 0);
+    }
+
+    /// `out` を送り、アクターが全部のフレームを処理する（PING の返事）までに届いたフレームを返す
+    fn b790_exchange(p: &mut Peer, mut out: Vec<u8>) -> Vec<Frame> {
+        out.extend_from_slice(&p.enc.encode_ping(b"b790sync", false));
+        p.s.write_all(&out).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match p.read_frame() {
+                Frame::Ping { ack: true, .. } => return seen,
+                f => seen.push(f),
+            }
+        }
+    }
+
+    /// `seen` の RST_STREAM の `(ストリーム, 誤りの番号)`。GOAWAY があれば落ちる
+    fn b790_resets(seen: &[Frame]) -> Vec<(u32, u32)> {
+        seen.iter()
+            .filter_map(|f| match f {
+                Frame::RstStream {
+                    stream_id,
+                    error_code,
+                } => Some((*stream_id, *error_code)),
+                Frame::GoAway { .. } => panic!("unexpected {f:?}"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 相手が閉じるまで読み捨てる
+    fn b790_drain(p: &mut Peer) {
+        let mut buf = [0u8; 4096];
+        while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
+    }
+
+    /// 上流のスレッドの合図を待つ（上流が落ちて合図が来なければ、ここで落ちる）
+    async fn b790_wait(rx: &std::sync::mpsc::Receiver<()>) {
+        use std::sync::mpsc::TryRecvError;
+        let t = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(()) => return,
+                Err(TryRecvError::Disconnected) => panic!("the upstream thread ended early"),
+                Err(TryRecvError::Empty) => assert!(t.elapsed() < 2 * B790_LIMIT, "no signal"),
+            }
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// アクターの終了を待つ
+    async fn b790_wait_dead(mux: &H2Mux) {
+        let t = Instant::now();
+        while !mux.is_dead() {
+            assert!(t.elapsed() < 2 * B790_LIMIT, "the connection stays open");
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// 応答を終わりまで読み、`(本文, 終わりの種類)` を返す
+    async fn b790_read(s: &UpStream) -> (Vec<u8>, Option<UpResp>) {
+        let mut body = Vec::new();
+        loop {
+            let m = crate::runtime::time::timeout(B790_LIMIT, s.resp_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no end of the response after {} bytes", body.len()));
+            match m {
+                Some(UpResp::Head { status, .. }) => assert_eq!(status, 200),
+                Some(UpResp::Data(b)) => body.extend_from_slice(&b),
+                end => return (body, end),
+            }
+        }
+    }
+
+    fn b790_open(mux: &H2Mux) -> UpStream {
+        mux.open(b"GET", b"/x", b"up", std::iter::empty(), true)
+            .unwrap()
+    }
+
+    /// B-790: ストリームの受信ウィンドウは、ちょうど使い切るまでは通り、1 バイトでも超えたら、そのストリームだけを
+    /// RST_STREAM(FLOW_CONTROL_ERROR) で断る。受け手には、切れた応答が誤りの終わりとして見え、ほかのストリームは続く
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_stream_window_overrun_resets_only_that_stream() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let (a, b) = (p.read_headers().0, p.read_headers().0);
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, a);
+            for _ in 0..B790_FULL {
+                p.enc.encode_data_into(&mut out, a, &[b'x'; 16_384], false);
+            }
+            let seen = b790_exchange(&mut p, out);
+            assert!(b790_resets(&seen).is_empty(), "a full window is allowed");
+            let mut out = Vec::new();
+            p.enc.encode_data_into(&mut out, a, b"y", false);
+            let seen = b790_exchange(&mut p, out);
+            assert_eq!(
+                b790_resets(&seen),
+                [(a, ERR_FLOW_CONTROL)],
+                "one byte over the stream window"
+            );
+            p.respond(b, b"200", b"other");
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let (a, b) = (b790_open(&mux), b790_open(&mux));
+            let (body, end) = b790_read(&b).await;
+            assert_eq!(body, b"other");
+            assert!(end.is_none(), "{end:?}");
+            let (body, end) = b790_read(&a).await;
+            assert_eq!(body.len(), STREAM_RECV_WINDOW as usize);
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: false })),
+                "{end:?}"
+            );
+            drop((a, b));
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 受け手が読まない間、ウィンドウを無視して送り続ける上流が居ても、応答の列は広告したウィンドウを超えない
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_response_queue_is_bounded_by_the_window() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            for _ in 0..4 * B790_FULL {
+                p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
+            }
+            b790_exchange(&mut p, out);
+            tx.send(()).unwrap();
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            b790_wait(&rx).await;
+            let queued: usize = mux
+                .sh
+                .inner
+                .borrow()
+                .streams
+                .values()
+                .flat_map(|st| st.resp_queue.iter())
+                .map(|m| match m {
+                    UpResp::Data(b) => b.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert!(
+                queued <= STREAM_RECV_WINDOW as usize,
+                "{queued} bytes queued for one stream"
+            );
+            drop(s);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 接続の受信ウィンドウも、ちょうど使い切るまでは通り、1 バイトでも超えたら（ストリームのウィンドウには余裕が
+    /// あっても）GOAWAY(FLOW_CONTROL_ERROR) で接続を終える。切れた応答はどれも誤りの終わりになる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_connection_window_overrun_closes_the_connection() {
+        const STREAMS: usize = (CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let ids: Vec<u32> = (0..=STREAMS).map(|_| p.read_headers().0).collect();
+            let mut out = Vec::new();
+            for &id in &ids {
+                b790_head(&mut p, &mut out, id);
+            }
+            for &id in &ids[..STREAMS] {
+                for _ in 0..B790_FULL {
+                    p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
+                }
+            }
+            let seen = b790_exchange(&mut p, out);
+            assert!(b790_resets(&seen).is_empty(), "a full window is allowed");
+            // 1 往復おいて、使い切った状態で駆動した後にも断られていないことを見る
+            let seen = b790_exchange(&mut p, Vec::new());
+            assert!(b790_resets(&seen).is_empty(), "a full window is allowed");
+            let mut out = Vec::new();
+            p.enc.encode_data_into(&mut out, ids[STREAMS], b"y", false);
+            p.s.write_all(&out).unwrap();
+            loop {
+                match p.read_frame() {
+                    Frame::GoAway { error_code, .. } => {
+                        assert_eq!(error_code, ERR_FLOW_CONTROL);
+                        break;
+                    }
+                    Frame::RstStream { .. } => panic!("no stream window was exceeded"),
+                    _ => {}
+                }
+            }
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(600));
+            let streams: Vec<UpStream> = (0..=STREAMS).map(|_| b790_open(&mux)).collect();
+            b790_wait_dead(&mux).await;
+            for s in &streams {
+                let (_, end) = b790_read(s).await;
+                assert!(
+                    matches!(end, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}"
+                );
+            }
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 詰め物（長さの 1 バイトを含む）もウィンドウに数える（RFC 9113 §6.9.1）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_padding_counts_against_the_window() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            for _ in 0..B790_FULL {
+                b790_padded(&mut out, id, &[b'x'; 16_384 - 256], 255);
+            }
+            let seen = b790_exchange(&mut p, out);
+            assert!(b790_resets(&seen).is_empty(), "a full window is allowed");
+            let mut out = Vec::new();
+            p.enc.encode_data_into(&mut out, id, b"y", false);
+            let seen = b790_exchange(&mut p, out);
+            assert_eq!(
+                b790_resets(&seen),
+                [(id, ERR_FLOW_CONTROL)],
+                "one byte over the stream window, padding included"
+            );
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            // 上流が確かめ終えるまで読まない（読むとウィンドウが戻る）: 断られた後の `Reset` は列の最後に入る
+            let t = Instant::now();
+            while !srv.is_finished()
+                && !mux
+                    .sh
+                    .inner
+                    .borrow()
+                    .streams
+                    .values()
+                    .any(|st| matches!(st.resp_queue.back(), Some(UpResp::Reset { .. })))
+            {
+                assert!(t.elapsed() < 2 * B790_LIMIT, "the stream was not refused");
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            if !srv.is_finished() {
+                let (body, end) = b790_read(&s).await;
+                assert_eq!(body.len(), B790_FULL * (16_384 - 256));
+                assert!(
+                    matches!(end, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}"
+                );
+            }
+            drop(s);
+            b790_wait_dead(&mux).await;
+            srv.join().unwrap();
+        });
+    }
+
+    /// 上流が見ている veil の受信ウィンドウ（送る前に確かめ、尽きたら WINDOW_UPDATE を待つ）
+    struct B790Window {
+        stream: usize,
+        conn: usize,
+    }
+
+    impl B790Window {
+        /// SETTINGS と接続の WINDOW_UPDATE は要求の見出しより前に届いている（`read_headers` が読み飛ばした）
+        fn new() -> Self {
+            Self {
+                stream: STREAM_RECV_WINDOW as usize,
+                conn: CONN_RECV_WINDOW as usize,
+            }
+        }
+
+        fn available(&self) -> usize {
+            self.stream.min(self.conn)
+        }
+
+        fn take(&mut self, n: usize) {
+            self.stream -= n;
+            self.conn -= n;
+        }
+
+        /// WINDOW_UPDATE を 1 つ受けて足す
+        fn wait(&mut self, p: &mut Peer) {
+            loop {
+                match p.read_frame() {
+                    Frame::WindowUpdate {
+                        stream_id,
+                        increment,
+                    } => {
+                        *(if stream_id == 0 {
+                            &mut self.conn
+                        } else {
+                            &mut self.stream
+                        }) += increment as usize;
+                        return;
+                    }
+                    f @ (Frame::RstStream { .. } | Frame::GoAway { .. }) => {
+                        panic!("a conforming upstream was refused: {f:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// B-790: ウィンドウを守る上流は、受け手が止まってウィンドウを使い切った後も、WINDOW_UPDATE の分だけ送って最後まで
+    /// 届く（接続のウィンドウの 1 周分より長い本文。大きさの混ざった DATA で、中身と順も変わらない）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_window_updates_reopen_the_window() {
+        const TOTAL: usize = 6 * 1024 * 1024;
+        const SIZES: [usize; 8] = [16_384, 1, 100, 4096, 1023, 1024, 3000, 7];
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let body: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        let (client, server) = pair();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent = body.clone();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            let mut w = B790Window::new();
+            let (mut off, mut i) = (0, 0);
+            while off < TOTAL {
+                if w.available() == 0 {
+                    p.s.write_all(&std::mem::take(&mut out)).unwrap();
+                    // 受け手は、最初に使い切るまで読み始めない
+                    let _ = tx.send(());
+                    w.wait(&mut p);
+                    continue;
+                }
+                let n = SIZES[i % SIZES.len()].min(w.available()).min(TOTAL - off);
+                i += 1;
+                w.take(n);
+                off += n;
+                p.enc
+                    .encode_data_into(&mut out, id, &sent[off - n..off], off == TOTAL);
+            }
+            p.s.write_all(&out).unwrap();
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            b790_wait(&rx).await;
+            let (got, end) = b790_read(&s).await;
+            assert!(end.is_none(), "{end:?} after {} bytes", got.len());
+            assert_eq!(got.len(), TOTAL);
+            assert!(got == body, "the body differs");
+            drop(s);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 詰め物の分はすぐ返す（返さないと、詰め物を付ける上流は、ストリームは累計 256 KiB、接続は累計 4 MiB の
+    /// 詰め物で送れなくなる）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_padding_is_returned_to_the_window() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            let mut w = B790Window::new();
+            // 1 フレームで 256 バイト（中身は 1 つおきに 1 バイト）。合計は接続のウィンドウを超える
+            for i in 0..5 * 1024 * 4 {
+                while w.available() < 256 {
+                    p.s.write_all(&std::mem::take(&mut out)).unwrap();
+                    w.wait(&mut p);
+                }
+                w.take(256);
+                if i % 2 == 0 {
+                    b790_padded(&mut out, id, &[], 255);
+                } else {
+                    b790_padded(&mut out, id, b"z", 254);
+                }
+            }
+            p.enc.encode_data_into(&mut out, id, &[], true);
+            p.s.write_all(&out).unwrap();
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            let (got, end) = b790_read(&s).await;
+            assert!(end.is_none(), "{end:?} after {} bytes", got.len());
+            assert_eq!(got, vec![b'z'; 5 * 1024 * 2]);
+            drop(s);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 受け手が読まない間に、上流がウィンドウの中で 1 バイトの DATA を大量に送っても、断片を 1 バイトごとに 1 つ
+    /// 溜めない。後から読めば、中身は順のとおりで、正常な終わりになる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_one_byte_frames_do_not_pile_up() {
+        const N: usize = 100_000;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, id);
+            for i in 0..N {
+                p.enc
+                    .encode_data_into(&mut out, id, &[(i % 251) as u8], i + 1 == N);
+            }
+            let seen = b790_exchange(&mut p, out);
+            assert!(b790_resets(&seen).is_empty());
+            tx.send(()).unwrap();
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            b790_wait(&rx).await;
+            let pieces: usize = mux
+                .sh
+                .inner
+                .borrow()
+                .streams
+                .values()
+                .map(|st| st.resp_queue.len())
+                .sum();
+            assert!(pieces <= 512, "{pieces} pieces queued for {N} bytes");
+            let (got, end) = b790_read(&s).await;
+            assert!(end.is_none(), "{end:?}");
+            assert_eq!(got.len(), N);
+            assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+            drop(s);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 送信ウィンドウをあふれさせる WINDOW_UPDATE を繰り返されても、断るのは 1 回だけ（以前は 1 つごとに
+    /// RST_STREAM を返し、応答の列に `Reset` を 1 つ足していた）
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_repeated_window_overflow_is_refused_once() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = b790_peer(server);
+            let id = p.read_headers().0;
+            let mut out = Vec::new();
+            // 受け手が読まない間、ストリームは列に残りがあるので表に残る
+            b771_response(&mut p, &mut out, id, false);
+            for _ in 0..5 {
+                out.extend_from_slice(&p.enc.encode_window_update(id, i32::MAX as u32));
+            }
+            let seen = b790_exchange(&mut p, out);
+            assert_eq!(b790_resets(&seen), [(id, ERR_FLOW_CONTROL)]);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_millis(200));
+            let s = b790_open(&mux);
+            b790_wait_dead(&mux).await;
+            let (got, end) = b790_read(&s).await;
+            assert!(got == b771_body(), "{} bytes", got.len());
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: false })),
+                "{end:?}"
+            );
+            assert!(s.resp_rx.recv().await.is_none(), "one `Reset` only");
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-791: END_STREAM の後に同じストリームへ届いた DATA とトレーラーは、応答に足さずに RST_STREAM(STREAM_CLOSED) で
+    /// 1 回だけ断る（RFC 9113 §5.1）。END_STREAM まで届いた応答は、そのまま正常に終わる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b791_frames_after_end_stream_are_refused() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for trailers_first in [false, true] {
+            let (client, server) = pair();
+            let srv = std::thread::spawn(move || {
+                let mut p = b790_peer(server);
+                let id = p.read_headers().0;
+                let mut out = Vec::new();
+                // 受け手が読まない間、ストリームは列に残りがあるので表に残る
+                b771_response(&mut p, &mut out, id, true);
+                let seen = b790_exchange(&mut p, out);
+                assert!(b790_resets(&seen).is_empty());
+                let mut out = Vec::new();
+                for i in 0..6 {
+                    if (i % 2 == 0) == trailers_first {
+                        let block = p.henc.encode(&[(b"x-late", b"1", false)]).unwrap();
+                        p.enc
+                            .encode_headers_into(&mut out, id, &block, true, true, None);
+                    } else {
+                        p.enc.encode_data_into(&mut out, id, b"late", i == 5);
+                    }
+                }
+                let seen = b790_exchange(&mut p, out);
+                assert_eq!(
+                    b790_resets(&seen),
+                    [(id, crate::http2::Http2ErrorCode::StreamClosed as u32)],
+                    "trailers first: {trailers_first}"
+                );
+            });
+            run(async move {
+                let mux = H2Mux::start(client, false, Duration::from_millis(200));
+                let s = b790_open(&mux);
+                b790_wait_dead(&mux).await;
+                let (got, end) = b790_read(&s).await;
+                assert!(got == b771_body(), "{} bytes", got.len());
+                assert!(end.is_none(), "trailers first {trailers_first}: {end:?}");
+            });
+            srv.join().unwrap();
+        }
+    }
 }
