@@ -29,9 +29,16 @@ die() {
   exit 2
 }
 
+# 検査の間だけ C ロケールにする。`[0-9]`・`[A-Za-z]` の範囲はロケールに依り、UTF-8 のロケールでは全角の数字などが
+# 通ってしまう（回数の全角の「１」は検査を通った後、算術で 0 回になり、試験を 1 件も回さずに成功した）。
+# cargo と試験には元のロケールを渡す（下の検査の後で戻す）
+orig_lc_all_set="${LC_ALL+set}"
+orig_lc_all="${LC_ALL-}"
+LC_ALL=C
+
 # 正規表現は変数に置く（`[[ =~ ]]` の右辺を引用符で囲むと文字どおりの比較になる）。どれも文字列の全体に当てるので、
 # 改行・空白・シェルの記号を含む入力はここで落ちる
-re_features='^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$'
+re_features='^[A-Za-z0-9_][A-Za-z0-9_-]*(,[A-Za-z0-9_][A-Za-z0-9_-]*)*$'
 re_target='^[A-Za-z0-9_]+$'
 re_filter='^[A-Za-z0-9_:]+( [A-Za-z0-9_:]+)*$'
 re_repeat='^[0-9]{1,2}$'
@@ -75,6 +82,12 @@ if [ "$repeat" -ne 1 ]; then
     test-lib | test-target) ;;
     *) die "repeat is only for the test commands" ;;
   esac
+fi
+
+if [ -n "$orig_lc_all_set" ]; then
+  LC_ALL="$orig_lc_all"
+else
+  unset LC_ALL
 fi
 
 feat=()
@@ -127,6 +140,15 @@ esac
 
 log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-check.log"
 cargo test "${sel[@]}" "${feat[@]}" --no-run
+# 絞り込みの語のどれかが 1 件にも当たらないまま、ほかの語の試験だけで緑にしない（綴りの違う語は、足した試験を
+# 20 回回したつもりで 0 回になる）。語ごとに一覧を取り、当たる試験が無ければ止める
+for f in "${filters[@]}"; do
+  n="$(cargo test "${sel[@]}" "${feat[@]}" -- "$f" --list 2>/dev/null | grep -c ': test$' || true)"
+  if [ "${n:-0}" -lt 1 ]; then
+    die "filter '$f' matches no test"
+  fi
+  echo "dev-check: filter '$f' matches $n test(s)"
+done
 i=1
 while [ "$i" -le "$repeat" ]; do
   echo "::group::dev-check: run $i of $repeat"
