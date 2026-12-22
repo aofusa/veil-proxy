@@ -139,6 +139,12 @@ pub(crate) fn take_read_hint(fd: RawFd) -> usize {
         .unwrap_or(0)
 }
 
+/// 今のヒントを、消費せずに見る（試験用）。
+#[cfg(all(test, veil_poller_kqueue))]
+pub(crate) fn peek_read_hint(fd: RawFd) -> usize {
+    FD_TABLE.with(|t| t.borrow_mut().get_mut(fd).map_or(0, |r| r.read_hint))
+}
+
 /// F-155: fd の直近の `EVFILT_WRITE` readiness ヒント（送信可能バイト数の
 /// スナップショット、`poller::FdRecord::write_hint` 参照）を **消費**（0 にリセット）
 /// しつつ取得する。
