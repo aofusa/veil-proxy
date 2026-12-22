@@ -1,5 +1,5 @@
 //! 転送の経路（HTTP/1.1・HTTP/2 の下流 × HTTP/1.1・HTTP/2 の上流）が、要求の本文の途中の終わりを外れ値検出へどう渡すかの
-//! 試験（B-755）。実際のソケットで、クライアントが切ったのか、上流が切ったのかを作り分ける。
+//! 試験（B-755）と、ルートの期限の数え方の試験（B-777）。実際のソケットで、どちらが切った・止まったのかを作り分ける。
 
 use super::l7::ConnCtx;
 use super::model::*;
@@ -10,13 +10,15 @@ use std::os::fd::{AsRawFd as _, IntoRawFd};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 要求の本文の最初の断片（上流はこれが届くまで読む）
 const PART: &[u8] = b"BODY-PART";
 /// 宣言する本文の長さ（送り切らない）
 const DECLARED: &[u8] = b"1000000";
 const WAIT: Duration = Duration::from_secs(20);
+/// [`End::ClientStalls`] のストリームの全体の上限
+const STALL_LIMIT: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -24,7 +26,7 @@ enum End {
     Client,
     /// 上流が本文の途中で接続をリセットする
     Upstream,
-    /// クライアントが本文の続きを送らないまま、ルートの期限が過ぎる
+    /// クライアントが本文の続きを送らないまま、ストリームの全体の上限が過ぎる
     ClientStalls,
 }
 
@@ -32,8 +34,19 @@ enum End {
 fn mesh(
     upstream: SocketAddr,
     proto: UpstreamProto,
-    timeout: Option<Duration>,
+    timeout: Option<RouteTimeout>,
 ) -> (Arc<ConnCtx>, Arc<EndpointState>) {
+    let (ctx, mut states) = mesh_of(&[upstream], proto, timeout, None);
+    (ctx, states.remove(0))
+}
+
+/// [`mesh`] の、上流がいくつかで、再試行の方針を持つもの
+fn mesh_of(
+    upstreams: &[SocketAddr],
+    proto: UpstreamProto,
+    timeout: Option<RouteTimeout>,
+    retry: Option<Arc<RetryPolicy>>,
+) -> (Arc<ConnCtx>, Vec<Arc<EndpointState>>) {
     let slot = Arc::new(ClusterSlot::new("c"));
     slot.cfg.store(Arc::new(Some(Arc::new(ClusterCfg {
         name: "c".into(),
@@ -70,10 +83,9 @@ fn mesh(
         svc_labels: None,
         port_override: None,
     }))));
-    let endpoint = MeshEndpoint::new(upstream);
-    let state = endpoint.state.clone();
-    slot.endpoints
-        .store(Arc::new(EndpointSet::new(vec![endpoint])));
+    let endpoints: Vec<_> = upstreams.iter().map(|a| MeshEndpoint::new(*a)).collect();
+    let states = endpoints.iter().map(|e| e.state.clone()).collect();
+    slot.endpoints.store(Arc::new(EndpointSet::new(endpoints)));
     let mut table = RouteTable::empty("t");
     table.vhosts.push(VirtualHost {
         name: "*".into(),
@@ -89,7 +101,7 @@ fn mesh(
                 target: ClusterTarget::Single(slot),
                 timeout,
                 idle_timeout: None,
-                retry: None,
+                retry,
                 prefix_rewrite: None,
                 regex_rewrite: None,
                 host_rewrite: None,
@@ -153,7 +165,7 @@ fn mesh(
         table_version: 0,
         stats: false,
     });
-    (ctx, state)
+    (ctx, states)
 }
 
 /// 接続を 1 本受け、[`PART`] が届いたら知らせる上流（HTTP/1.1 でも HTTP/2 でも、本文は平文のまま流れる）。`reset` なら
@@ -332,29 +344,18 @@ fn h2_client(c: &mut TcpStream, end: End, declared: bool, seen: Receiver<()>) ->
     0
 }
 
-/// 1 つの要求を通して、終わった後の（続けての失敗の数, 外れの 1 語, 罰の回数, 今）と、応答のステータスを確かめる
-fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
-    let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {end:?}, probe {probe}, {declared}");
-    let (seen_tx, seen) = std::sync::mpsc::channel();
-    let (hold, hold_rx) = std::sync::mpsc::channel();
-    let addr = upstream(end == End::Upstream, seen_tx, hold_rx);
-    let proto = if up_h2 {
-        UpstreamProto::Http2
-    } else {
-        UpstreamProto::Http1
-    };
-    let timeout = (end == End::ClientStalls).then_some(Duration::from_millis(700));
-    let (ctx, st) = mesh(addr, proto, timeout);
-    if probe {
-        // 1 回目の罰が明けた所（次の要求が探りを取る）
-        st.ejections.store(1, Ordering::Relaxed);
-        st.ejected_until_ms.store(2, Ordering::Relaxed);
-    } else {
-        st.consecutive_5xx.store(1, Ordering::Relaxed);
-    }
+/// 1 本の接続をメッシュに渡し、別のスレッドの `client` を走らせて、その値を返す。要求が結果を渡した後に接続を閉じ、`hold`
+/// （上流が開いている間の印）を捨てる
+fn drive<R: Send + 'static>(
+    down_h2: bool,
+    up_h2: bool,
+    ctx: Arc<ConnCtx>,
+    state: Arc<EndpointState>,
+    hold: impl Sized + 'static,
+    client: impl FnOnce(&mut TcpStream) -> R + Send + 'static,
+) -> R {
     let (c, s) = pair();
-    let state = st.clone();
-    let status = crate::runtime::block_on(async move {
+    crate::runtime::block_on(async move {
         let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let d = done.clone();
         crate::runtime::spawn(async move {
@@ -367,15 +368,11 @@ fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
         });
         let client = std::thread::spawn(move || {
             let mut c = c;
-            let status = if down_h2 {
-                h2_client(&mut c, end, declared, seen)
-            } else {
-                h1_client(&mut c, end, !declared, seen)
-            };
-            (c, status)
+            let r = client(&mut c);
+            (c, r)
         });
         until("the client ends", || client.is_finished()).await;
-        let (c, status) = client.join().unwrap();
+        let (c, r) = client.join().unwrap();
         // 要求が結果を渡してから、接続を閉じる
         until("the request ends", || {
             state.active.load(Ordering::Relaxed) == 0
@@ -388,7 +385,42 @@ fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
         if up_h2 {
             super::upstream::h2_pool_drained().await;
         }
-        status
+        r
+    })
+}
+
+/// （HTTP/2 の下流か, HTTP/2 の上流か）
+const PAIRS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// 1 つの要求を通して、終わった後の（続けての失敗の数, 外れの 1 語, 罰の回数, 今）と、応答のステータスを確かめる
+fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
+    let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {end:?}, probe {probe}, {declared}");
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let (hold, hold_rx) = std::sync::mpsc::channel();
+    let addr = upstream(end == End::Upstream, seen_tx, hold_rx);
+    let proto = if up_h2 {
+        UpstreamProto::Http2
+    } else {
+        UpstreamProto::Http1
+    };
+    let timeout = (end == End::ClientStalls).then_some(RouteTimeout {
+        response: None,
+        stream: Some(STALL_LIMIT),
+    });
+    let (ctx, st) = mesh(addr, proto, timeout);
+    if probe {
+        // 1 回目の罰が明けた所（次の要求が探りを取る）
+        st.ejections.store(1, Ordering::Relaxed);
+        st.ejected_until_ms.store(2, Ordering::Relaxed);
+    } else {
+        st.consecutive_5xx.store(1, Ordering::Relaxed);
+    }
+    let status = drive(down_h2, up_h2, ctx, st.clone(), hold, move |c| {
+        if down_h2 {
+            h2_client(c, end, declared, seen)
+        } else {
+            h1_client(c, end, !declared, seen)
+        }
     });
     let word = st.ejected_until_ms.load(Ordering::Relaxed);
     let now = super::httpcore::now_ms();
@@ -419,8 +451,7 @@ fn check(down_h2: bool, up_h2: bool, end: End, probe: bool, declared: bool) {
         (End::Upstream, _) => 503,
         (End::Client, false) => 400,
         (End::Client, true) => 0,
-        (End::ClientStalls, false) => 408,
-        (End::ClientStalls, true) => 504,
+        (End::ClientStalls, _) => 408,
     };
     assert_eq!(status, want, "{what}: status");
 }
@@ -433,7 +464,13 @@ fn check_all(down_h2: bool, up_h2: bool, ends: &[End]) {
     for &end in ends {
         for probe in [false, true] {
             for declared in [true, false] {
-                check(down_h2, up_h2, end, probe, declared);
+                let one = || check(down_h2, up_h2, end, probe, declared);
+                if end == End::ClientStalls {
+                    // 期限の中で本文の断片が上流へ届くことに頼るので、機械が止まったときだけやり直す
+                    crate::test_timing::retry_on_stall(STALL_LIMIT / 2, one);
+                } else {
+                    one();
+                }
             }
         }
     }
@@ -465,9 +502,609 @@ fn b755_body_cut_short_h2_to_h2() {
     check_all(true, true, &[End::Client, End::Upstream]);
 }
 
-/// B-755: クライアントが本文の続きを送らないままルートの期限が過ぎても、上流の失敗に数えない
+/// B-755・B-777: クライアントが本文の続きを送らないままストリームの全体の上限が過ぎたら 408 で、上流の失敗に数えない
 #[test]
 fn b755_route_timeout_while_the_client_sends_the_body() {
-    check_all(false, false, &[End::ClientStalls]);
-    check_all(true, true, &[End::ClientStalls]);
+    for (down_h2, up_h2) in PAIRS {
+        check_all(down_h2, up_h2, &[End::ClientStalls]);
+    }
+}
+
+/// 本文の途中で終わった要求の、上流に届いた全部のバイトを返す上流: HTTP/1.1 なら接続が閉じるまで、HTTP/2 ならストリームの
+/// RST_STREAM が届くまで読む
+fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut told = false;
+        loop {
+            let n = s.read(&mut buf).expect("the mesh ends the request");
+            got.extend_from_slice(&buf[..n]);
+            if !told && memchr::memmem::find(&got, PART).is_some() {
+                told = true;
+                let _ = seen.send(());
+            }
+            if n == 0 || (up_h2 && h2_frames(&got).iter().any(|f| f.0 == 3)) {
+                return got;
+            }
+        }
+    });
+    (addr, t)
+}
+
+/// クライアントの側の HTTP/2 の接続のバイト列の、揃っているフレーム（種類, フラグ, ストリーム）
+fn h2_frames(bytes: &[u8]) -> Vec<(u8, u8, u32)> {
+    let mut rest = &bytes[24.min(bytes.len())..];
+    let mut out = Vec::new();
+    while rest.len() >= 9 {
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        if rest.len() < 9 + len {
+            break;
+        }
+        let stream = u32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]);
+        out.push((rest[3], rest[4], stream));
+        rest = &rest[9 + len..];
+    }
+    out
+}
+
+/// B-755: 長さの宣言の無い本文が途中で終わったら（クライアントが切った・全体の上限が過ぎた）、上流へ本文の終わりを送らない。
+/// HTTP/1.1 の上流には chunked の終端を送らずに接続を閉じ、HTTP/2 の上流には END_STREAM でなく RST_STREAM を送る
+#[test]
+fn b755_cut_short_body_is_not_ended_upstream() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for (down_h2, up_h2) in PAIRS {
+        for end in [End::Client, End::ClientStalls] {
+            // 全体の上限の中で本文の断片が上流へ届くことに頼るので、機械が止まったときだけやり直す
+            crate::test_timing::retry_on_stall(STALL_LIMIT / 2, || {
+                let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {end:?}");
+                let (seen_tx, seen) = std::sync::mpsc::channel();
+                let (addr, upstream) = recording(up_h2, seen_tx);
+                let proto = if up_h2 {
+                    UpstreamProto::Http2
+                } else {
+                    UpstreamProto::Http1
+                };
+                let limit = (end == End::ClientStalls).then_some(STALL_LIMIT);
+                let (ctx, st) = mesh(addr, proto, RouteTimeout::new(None, limit));
+                drive(down_h2, up_h2, ctx, st, (), move |c| {
+                    if down_h2 {
+                        h2_client(c, end, false, seen)
+                    } else {
+                        h1_client(c, end, true, seen)
+                    }
+                });
+                let got = upstream.join().unwrap();
+                if up_h2 {
+                    let frames = h2_frames(&got);
+                    let ended = frames.iter().any(|f| f.0 == 0 && f.1 & 1 != 0);
+                    assert!(!ended, "{what}: END_STREAM was sent: {frames:?}");
+                    assert!(frames.contains(&(3, 0, 1)), "{what}: no RST_STREAM");
+                } else {
+                    assert!(
+                        memchr::memmem::find(&got, b"\r\n0\r\n").is_none(),
+                        "{what}: the chunked body was ended"
+                    );
+                }
+            });
+        }
+    }
+}
+
+// ここから B-777: ルートの期限の数え方
+
+/// 要求の本文の最後の断片（上流はこれが届いたら応える）
+const LAST: &[u8] = b"LAST-PART";
+/// 短い期限と、それより長い（効かない）期限
+const SHORT: Duration = Duration::from_millis(600);
+const LONG: Duration = Duration::from_secs(60);
+/// [`Body::Split`] に掛けるストリームの全体の上限。送り終えるのは 1/8（150 ms）の 450 ms 後、上限の 600 ms 前で、どちらの余裕も
+/// やり直す止まりの長さ（`SHORT / 2`）より長い
+const SPLIT_LIMIT: Duration = Duration::from_millis(1200);
+/// 期限より長くかけて本文を送るときの、断片の間
+const PAUSE: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Body {
+    /// 本文の無い要求
+    None,
+    /// 本文を一度に送る
+    Once,
+    /// 本文の途中で [`PAUSE`] だけ止まる
+    Slow,
+    /// 本文を、[`SHORT`] だけ間を置いて 2 回に分けて送る（全体の上限が [`SPLIT_LIMIT`] なら、1/8 を過ぎてから、期限の中で）
+    Split,
+    /// 本文の途中で止まったまま、応答を待つ
+    Stalled,
+}
+
+/// 接続を 1 本受ける上流。`answers` なら [`LAST`] が届いたら 200 を返し、そうでなければ何も読まずに黙る
+fn answering(up_h2: bool, answers: bool, hold: Receiver<()>) -> SocketAddr {
+    use crate::http2::{frame::FrameEncoder, hpack::HpackEncoder, settings::defaults};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        if answers {
+            s.set_read_timeout(Some(WAIT)).unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while memchr::memmem::find(&got, LAST).is_none() {
+                match s.read(&mut buf) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => return,
+                }
+            }
+            let mut out = Vec::new();
+            if up_h2 {
+                let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+                let head: [(&[u8], &[u8], bool); 1] = [(b":status", b"200", false)];
+                let block = HpackEncoder::new(4096).encode(&head).unwrap();
+                out.extend_from_slice(&enc.encode_settings(&[], false));
+                enc.encode_headers_into(&mut out, 1, &block, true, true, None);
+            } else {
+                out.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+            s.write_all(&out).unwrap();
+        }
+        let _ = hold.recv();
+    });
+    addr
+}
+
+/// 要求を 1 つ送り、応答のステータスと、送り始めてから（[`Body::Slow`] は最後の断片を送る直前から）応答までの時間を返す
+fn upload(c: &mut TcpStream, down_h2: bool, body: Body) -> (u16, Duration) {
+    use crate::http2::frame::FrameEncoder;
+    use crate::http2::hpack::HpackEncoder;
+    use crate::http2::settings::defaults;
+    c.set_read_timeout(Some(WAIT)).unwrap();
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    let has_body = body != Body::None;
+    if down_h2 {
+        let method: &[u8] = if has_body { b"POST" } else { b"GET" };
+        let fields: [(&[u8], &[u8], bool); 4] = [
+            (b":method", method, false),
+            (b":scheme", b"http", false),
+            (b":path", b"/", false),
+            (b":authority", b"svc", false),
+        ];
+        let block = HpackEncoder::new(4096).encode(&fields).unwrap();
+        first.extend_from_slice(defaults::CONNECTION_PREFACE);
+        first.extend_from_slice(&enc.encode_settings(&[], false));
+        enc.encode_headers_into(&mut first, 1, &block, !has_body, true, None);
+        if has_body {
+            enc.encode_data_into(&mut first, 1, PART, false);
+            enc.encode_data_into(&mut last, 1, LAST, true);
+        }
+    } else if has_body {
+        let len = PART.len() + LAST.len();
+        first = format!("POST / HTTP/1.1\r\nhost: svc\r\ncontent-length: {len}\r\n\r\n").into();
+        first.extend_from_slice(PART);
+        last.extend_from_slice(LAST);
+    } else {
+        first.extend_from_slice(b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n");
+    }
+    let mut start = Instant::now();
+    if matches!(body, Body::Slow | Body::Split) {
+        c.write_all(&first).unwrap();
+        let slow = body == Body::Slow;
+        // 理由付き allow: 試験のクライアントのスレッドで、本文の途中で止まる（データプレーンの外）
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(if slow { PAUSE } else { SHORT });
+        if slow {
+            start = Instant::now();
+        }
+        c.write_all(&last).unwrap();
+    } else {
+        if body != Body::Stalled {
+            first.extend_from_slice(&last);
+        }
+        c.write_all(&first).unwrap();
+    }
+    if down_h2 {
+        let status = h2_response(c).remove(0);
+        assert_eq!(status.0, ":status");
+        return (status.1.parse().unwrap(), start.elapsed());
+    }
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while got.len() < 12 {
+        let n = c.read(&mut buf).expect("a response");
+        assert_ne!(n, 0, "closed without a response: {got:?}");
+        got.extend_from_slice(&buf[..n]);
+    }
+    let status = std::str::from_utf8(&got[9..12]).unwrap().parse().unwrap();
+    (status, start.elapsed())
+}
+
+/// 続けての失敗の数（前は 1）: 上流の成功・上流の結果にしない・上流の失敗
+const SUCCESS: usize = 0;
+const NOT_COUNTED: usize = 1;
+const COUNTED: usize = 2;
+
+/// 4 つの組で要求を 1 つずつ通し、ステータスと外れ値検出への渡し方を確かめる
+fn check_limits(
+    response: Option<Duration>,
+    stream: Option<Duration>,
+    body: Body,
+    answers: bool,
+    want: (u16, usize),
+) {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for (down_h2, up_h2) in PAIRS {
+        // 期限の中で応答が届く（本文を送り切る）余裕に頼るので、機械が止まったときだけやり直す
+        crate::test_timing::retry_on_stall(SHORT / 2, || {
+            let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {body:?}, answers {answers}");
+            let (hold, hold_rx) = std::sync::mpsc::channel();
+            let addr = answering(up_h2, answers, hold_rx);
+            let proto = if up_h2 {
+                UpstreamProto::Http2
+            } else {
+                UpstreamProto::Http1
+            };
+            let (ctx, st) = mesh(addr, proto, RouteTimeout::new(response, stream));
+            st.consecutive_5xx.store(1, Ordering::Relaxed);
+            let (status, waited) = drive(down_h2, up_h2, ctx, st.clone(), hold, move |c| {
+                upload(c, down_h2, body)
+            });
+            let failures = st.consecutive_5xx.load(Ordering::Relaxed);
+            assert_eq!((status, failures), want, "{what}: (status, failures)");
+            if status == 504 {
+                // 最後の断片を送ってから、窓の全部を待った（全体の上限だけなら、始まりから）
+                assert!(waited >= SHORT, "{what}: gave up after {waited:?}");
+            }
+        });
+    }
+}
+
+/// B-777: 応答の窓（Istio の `timeout`・Linkerd の `response`）は、クライアントが本文を送る時間を含まない。窓より長くかけて送った
+/// 後に上流がすぐ応えれば、応答が届く
+#[test]
+fn b777_slow_upload_then_a_prompt_answer() {
+    check_limits(Some(SHORT), None, Body::Slow, true, (200, SUCCESS));
+}
+
+/// B-777: 送り終えた後に上流が黙れば、送り終えてから窓の長さで 504 になり、上流の失敗に数える
+#[test]
+fn b777_silent_upstream_after_the_request_is_sent() {
+    check_limits(Some(SHORT), None, Body::Slow, false, (504, COUNTED));
+    check_limits(Some(SHORT), None, Body::None, false, (504, COUNTED));
+}
+
+/// B-777: ストリームの全体の上限（Linkerd の `request`）が切れたのを上流の失敗に数えるのは、転送の始まりで要求が全部届いていたか、
+/// 上限の 1/8 までに送り終えたときだけ。HTTP/2 のタスクは HEADERS で始まるので、続けて届く本文（gRPC の単項の呼び出しなど）は後者
+#[test]
+fn b777_stream_limit_counts_only_requests_sent_early() {
+    check_limits(None, Some(SHORT), Body::None, false, (504, COUNTED));
+    // 1/8（450 ms）が、やり直す止まりの長さ（`SHORT / 2`）より長くなる上限
+    check_limits(None, Some(SHORT * 6), Body::Once, false, (504, COUNTED));
+    check_limits(
+        None,
+        Some(SPLIT_LIMIT),
+        Body::Split,
+        false,
+        (504, NOT_COUNTED),
+    );
+}
+
+/// B-777: 本文の途中で全体の上限が過ぎれば 408（応答の窓が一緒に在っても）
+#[test]
+fn b777_stream_limit_while_the_client_sends_the_body() {
+    check_limits(None, Some(SHORT), Body::Stalled, false, (408, NOT_COUNTED));
+    check_limits(
+        Some(LONG),
+        Some(SHORT),
+        Body::Stalled,
+        false,
+        (408, NOT_COUNTED),
+    );
+}
+
+/// B-777: 応答の窓と全体の上限が両方在れば、短い方が効く
+#[test]
+fn b777_the_shorter_of_both_limits_ends_the_request() {
+    let long = Some(LONG);
+    check_limits(Some(SHORT), long, Body::Split, false, (504, COUNTED));
+    let stream = Some(SPLIT_LIMIT);
+    check_limits(long, stream, Body::Split, false, (504, NOT_COUNTED));
+}
+
+/// `body` の間だけ、このスレッドの、書き込みの止まりの上限を替える
+fn with_write_stall_limit<R>(limit: Duration, body: impl FnOnce() -> R) -> R {
+    use super::limits::TEST_WRITE_STALL_LIMIT;
+    let before = TEST_WRITE_STALL_LIMIT.replace(limit);
+    let r = body();
+    TEST_WRITE_STALL_LIMIT.set(before);
+    r
+}
+
+fn proto_of(up_h2: bool) -> UpstreamProto {
+    if up_h2 {
+        UpstreamProto::Http2
+    } else {
+        UpstreamProto::Http1
+    }
+}
+
+/// B-777: 上流が本文を読まずに止まったら（クライアントは送り続けている）、応答の窓を何倍過ぎても待ち、書き込みの止まりの上限で
+/// 終える。上流だけのせいとは言えないので、失敗に数えない
+#[test]
+fn b777_upstream_that_stops_reading_the_body() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for up_h2 in [false, true] {
+        let (hold, hold_rx) = std::sync::mpsc::channel();
+        let addr = answering(up_h2, false, hold_rx);
+        let timeout = RouteTimeout::new(Some(SHORT / 6), None);
+        let (ctx, st) = mesh(addr, proto_of(up_h2), timeout);
+        st.consecutive_5xx.store(1, Ordering::Relaxed);
+        let waited = with_write_stall_limit(SHORT, || {
+            drive(false, up_h2, ctx, st.clone(), hold, |c| {
+                let start = Instant::now();
+                let head = "POST / HTTP/1.1\r\nhost: svc\r\ncontent-length: 1099511627776\r\n\r\n";
+                c.write_all(head.as_bytes()).unwrap();
+                // メッシュが接続を閉じるまで送り続ける
+                c.set_write_timeout(Some(WAIT)).unwrap();
+                let part = vec![0u8; 64 * 1024];
+                let e = loop {
+                    if let Err(e) = c.write_all(&part) {
+                        break e;
+                    }
+                };
+                assert!(
+                    !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
+                    "the mesh keeps waiting for the upstream: {e}"
+                );
+                start.elapsed()
+            })
+        });
+        assert!(waited >= SHORT, "up_h2 {up_h2}: gave up after {waited:?}");
+        let failures = st.consecutive_5xx.load(Ordering::Relaxed);
+        assert_eq!(failures, NOT_COUNTED, "up_h2 {up_h2}");
+    }
+}
+
+/// HTTP/2 のクライアントが受けた最初の応答のヘッダ（名前, 値）
+fn h2_response(c: &mut TcpStream) -> Vec<(String, String)> {
+    use crate::http2::hpack::HpackDecoder;
+    c.set_read_timeout(Some(WAIT)).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = c.read(&mut buf).expect("a response");
+        assert_ne!(n, 0, "closed without a response");
+        got.extend_from_slice(&buf[..n]);
+        while got.len() >= 9 {
+            let len = u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize;
+            if got.len() < 9 + len {
+                break;
+            }
+            let frame: Vec<u8> = got.drain(..9 + len).collect();
+            assert_ne!(frame[3], 3, "the stream is reset");
+            if frame[3] == 1 {
+                let fields = HpackDecoder::new(4096).decode(&frame[9..]).unwrap();
+                let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+                return fields
+                    .iter()
+                    .map(|f| (text(f.name.as_ref()), text(f.value.as_ref())))
+                    .collect();
+            }
+        }
+    }
+}
+
+/// HTTP/2 の要求の始まり（プリフェイス・SETTINGS・HEADERS）
+fn h2_request_head(extra: &[(&[u8], &[u8], bool)], end_stream: bool) -> Vec<u8> {
+    use crate::http2::{frame::FrameEncoder, hpack::HpackEncoder, settings::defaults};
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let mut fields: Vec<(&[u8], &[u8], bool)> = vec![
+        (b":method", b"POST", false),
+        (b":scheme", b"http", false),
+        (b":path", b"/", false),
+        (b":authority", b"svc", false),
+    ];
+    fields.extend_from_slice(extra);
+    let block = HpackEncoder::new(4096).encode(&fields).unwrap();
+    let mut out = defaults::CONNECTION_PREFACE.to_vec();
+    out.extend_from_slice(&enc.encode_settings(&[], false));
+    enc.encode_headers_into(&mut out, 1, &block, end_stream, true, None);
+    out
+}
+
+/// B-777: 同じ。HTTP/2 → HTTP/2 で、上流がストリームのウィンドウを開けない（504・失敗に数えない）
+#[test]
+fn b777_h2_upstream_that_never_opens_the_window() {
+    use crate::http2::{frame::FrameEncoder, settings::defaults};
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (hold, hold_rx) = std::sync::mpsc::channel::<()>();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+        // SETTINGS_INITIAL_WINDOW_SIZE = 0
+        s.write_all(&enc.encode_settings(&[(4, 0)], false)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        // SETTINGS の ACK が届けば、ウィンドウは 0 になっている
+        while !h2_frames(&got).iter().any(|f| f.0 == 4 && f.1 & 1 != 0) {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let _ = ready_tx.send(());
+        let _ = hold_rx.recv();
+    });
+    let timeout = RouteTimeout::new(Some(SHORT / 6), None);
+    let (ctx, st) = mesh(addr, UpstreamProto::Http2, timeout);
+    st.consecutive_5xx.store(1, Ordering::Relaxed);
+    let (status, waited) = with_write_stall_limit(SHORT, || {
+        drive(true, true, ctx, st.clone(), hold, move |c| {
+            c.write_all(&h2_request_head(&[], false)).unwrap();
+            ready.recv_timeout(WAIT).expect("the upstream is ready");
+            let start = Instant::now();
+            // チャネルの容量より多い断片（クライアントのウィンドウには収まる）
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            let mut data = Vec::new();
+            for _ in 0..64 {
+                enc.encode_data_into(&mut data, 1, PART, false);
+            }
+            c.write_all(&data).unwrap();
+            (h2_response(c).remove(0), start.elapsed())
+        })
+    });
+    assert_eq!(status, (":status".to_string(), "504".to_string()));
+    assert!(waited >= SHORT, "gave up after {waited:?}");
+    assert_eq!(st.consecutive_5xx.load(Ordering::Relaxed), NOT_COUNTED);
+}
+
+/// 要求のヘッダが届いたら、`order` で最初に受けたものだけが 503 を返し、2 つ目からは黙る上流
+fn failing_first(
+    up_h2: bool,
+    order: Arc<std::sync::atomic::AtomicUsize>,
+    hold: Receiver<()>,
+) -> SocketAddr {
+    use crate::http2::{frame::FrameEncoder, hpack::HpackEncoder, settings::defaults};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let whole = |got: &[u8]| {
+            if up_h2 {
+                h2_frames(got).iter().any(|f| f.0 == 1)
+            } else {
+                got.ends_with(b"\r\n\r\n")
+            }
+        };
+        while !whole(&got) {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        if order.fetch_add(1, Ordering::Relaxed) == 0 {
+            let mut out = Vec::new();
+            if up_h2 {
+                let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+                let head: [(&[u8], &[u8], bool); 1] = [(b":status", b"503", false)];
+                let block = HpackEncoder::new(4096).encode(&head).unwrap();
+                out.extend_from_slice(&enc.encode_settings(&[], false));
+                enc.encode_headers_into(&mut out, 1, &block, true, true, None);
+            } else {
+                out.extend_from_slice(b"HTTP/1.1 503 Service Unavailable\r\n");
+                out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\n\r\n");
+            }
+            s.write_all(&out).unwrap();
+        }
+        let _ = hold.recv();
+    });
+    addr
+}
+
+/// B-777: 応答の窓も全体の上限も、再試行をまたいで 1 つ。1 つ目の上流が 503 を返し、2 つ目が黙ったら、残りだけで切れた 2 つ目の
+/// 失敗には数えない（1 つ目の 503 は数える）。HTTP/2 → HTTP/1.1 は再試行しない
+#[test]
+fn b777_a_retry_that_inherits_a_limit_is_not_counted() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for (down_h2, up_h2) in [(false, false), (false, true), (true, true)] {
+        for (response, stream) in [(Some(SHORT), None), (None, Some(SHORT))] {
+            // 1 つ目の応答が期限の中で届くことに頼るので、機械が止まったときだけやり直す
+            crate::test_timing::retry_on_stall(SHORT / 2, || {
+                let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, response {response:?}");
+                let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (addrs, holds): (Vec<_>, Vec<_>) = (0..2)
+                    .map(|_| {
+                        let (hold, hold_rx) = std::sync::mpsc::channel();
+                        (failing_first(up_h2, order.clone(), hold_rx), hold)
+                    })
+                    .unzip();
+                let retry = Arc::new(RetryPolicy {
+                    num_retries: 1,
+                    per_try_timeout: None,
+                    on_5xx: true,
+                    on_gateway_error: false,
+                    on_connect_failure: false,
+                    on_reset: false,
+                    on_refused_stream: false,
+                    on_reset_before_request: false,
+                    on_retriable_status: false,
+                    retriable_status_codes: Vec::new(),
+                    grpc_codes: Vec::new(),
+                });
+                let timeout = RouteTimeout::new(response, stream);
+                let (ctx, states) = mesh_of(&addrs, proto_of(up_h2), timeout, Some(retry));
+                for st in &states {
+                    st.consecutive_5xx.store(1, Ordering::Relaxed);
+                }
+                let (status, _) = drive(down_h2, up_h2, ctx, states[0].clone(), holds, move |c| {
+                    upload(c, down_h2, Body::None)
+                });
+                let mut failures: Vec<_> = states
+                    .iter()
+                    .map(|st| st.consecutive_5xx.load(Ordering::Relaxed))
+                    .collect();
+                failures.sort_unstable();
+                assert_eq!(order.load(Ordering::Relaxed), 2, "{what}: attempts");
+                let want = (504, vec![NOT_COUNTED, COUNTED]);
+                assert_eq!((status, failures), want, "{what}");
+            });
+        }
+    }
+}
+
+/// B-777: gRPC の要求の期限切れは、Trailers-Only の `grpc-status: 4`（DEADLINE_EXCEEDED）で返す（応答の窓・全体の上限）
+#[test]
+fn b777_grpc_deadline_is_deadline_exceeded() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for up_h2 in [false, true] {
+        for (response, stream) in [(Some(SHORT), None), (None, Some(SHORT))] {
+            let (hold, hold_rx) = std::sync::mpsc::channel();
+            let addr = answering(up_h2, false, hold_rx);
+            let timeout = RouteTimeout::new(response, stream);
+            let (ctx, st) = mesh(addr, proto_of(up_h2), timeout);
+            let fields = drive(true, up_h2, ctx, st, hold, |c| {
+                let kind: &[u8] = b"application/grpc";
+                let head = h2_request_head(&[(b"content-type", kind, false)], true);
+                c.write_all(&head).unwrap();
+                h2_response(c)
+            });
+            let field = |name: &str| fields.iter().find(|f| f.0 == name).map(|f| f.1.as_str());
+            let what = format!("up_h2 {up_h2}, response {response:?}, stream {stream:?}");
+            assert_eq!(field(":status"), Some("200"), "{what}: {fields:?}");
+            assert_eq!(field("grpc-status"), Some("4"), "{what}: {fields:?}");
+        }
+    }
 }

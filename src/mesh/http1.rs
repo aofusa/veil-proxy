@@ -8,6 +8,7 @@
 
 use super::httpcore::{self, ResponseFlag};
 use super::l7::{self, ConnCtx, Decision, Forward, LocalReply, ReqView};
+use super::limits::{Limits, Over};
 use super::upstream::{self, Alpn, UpIo};
 use crate::http_utils::{ChunkedDecoder, ChunkedFeedResult};
 use crate::runtime::handle::AsRawFd;
@@ -1048,7 +1049,12 @@ where
     let up_path: &[u8] = new_path.as_deref().unwrap_or(path);
     let host_rw: Option<Bytes> = f.action.host_rewrite.clone();
     let mut tried: Vec<std::net::SocketAddr> = Vec::new();
-    let deadline = f.action.timeout.map(|t| Instant::now() + t);
+    // 本文が全部手元に在れば（本文の無い要求も）、この後にクライアントを待つことは無い
+    let mut limits = f
+        .action
+        .timeout
+        .as_ref()
+        .map(|t| Limits::new(t, !replayable));
     let mut attempt = 0u32;
     loop {
         attempt += 1;
@@ -1115,7 +1121,7 @@ where
             let again = H2Again {
                 retry: retry.as_deref().filter(|_| attempt < max_attempts),
                 body_len: body_len.filter(|_| framing != Framing::Chunked),
-                deadline,
+                limits: &mut limits,
                 attempt,
                 head_req,
             };
@@ -1197,17 +1203,14 @@ where
                 None => copy_req_body(io, acc, &mut up, framing, &reading).await,
             }
         };
-        let sent = match deadline {
-            Some(d) => crate::runtime::timeout(d.saturating_duration_since(Instant::now()), send)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(if reading.get() {
-                        // クライアントの本文を待っている間にルートの期限が過ぎた（上流は遅くない。B-755）
-                        io::Error::new(io::ErrorKind::TimedOut, BodyCutOff)
-                    } else {
-                        io::Error::new(io::ErrorKind::TimedOut, "timeout")
-                    })
-                }),
+        let sent = match &limits {
+            Some(l) => match l.send(|| reading.get(), send).await {
+                Ok(r) => r,
+                Err(over) => {
+                    out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
+                    return route_over(io, ctx, f, &picked, over, is_grpc, head_req, out).await;
+                }
+            },
             None => send.await,
         };
         if let Err(e) = sent {
@@ -1247,21 +1250,29 @@ where
         // 応答のヘッダ
         let mut rbuf = BytesMut::with_capacity(READ_CHUNK);
         let per_try = retry.as_ref().and_then(|r| r.per_try_timeout);
-        let wait = match (per_try, deadline) {
-            (Some(p), Some(d)) => Some(p.min(d.saturating_duration_since(Instant::now()))),
-            (Some(p), None) => Some(p),
-            (None, Some(d)) => Some(d.saturating_duration_since(Instant::now())),
+        let left = limits.as_mut().and_then(|l| l.sent(attempt));
+        let wait = match (per_try, left) {
+            (Some(p), Some((w, _))) if p < w => Some((p, None)),
+            (_, Some((w, over))) => Some((w, Some(over))),
+            (Some(p), None) => Some((p, None)),
             (None, None) => None,
         };
         let head_res = match wait {
-            Some(w) => match crate::runtime::timeout(
+            Some((w, over)) => match crate::runtime::timeout(
                 w,
                 read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD"),
             )
             .await
             {
                 Ok(r) => r,
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout")),
+                Err(_) => {
+                    // ルートの期限（再試行をまたいで 1 つ）が切れたら、やり直さない
+                    if let Some(over) = over {
+                        out.peer = l7::peer_workload(ctx, peer_req, None, picked.endpoint());
+                        return route_over(io, ctx, f, &picked, over, is_grpc, head_req, out).await;
+                    }
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"))
+                }
             },
             None => read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD").await,
         };
@@ -1432,6 +1443,29 @@ where
     }
 }
 
+/// ルートの期限が切れた要求を終える（本文か応答の途中なので、上流の接続も下流の接続も使い回さない）。
+#[cold]
+#[allow(clippy::too_many_arguments)]
+async fn route_over<S: AsyncWriteRentExt>(
+    io: &mut S,
+    ctx: &ConnCtx,
+    f: &Forward,
+    picked: &upstream::Picked,
+    over: Over,
+    is_grpc: bool,
+    head_req: bool,
+    mut out: Outcome,
+) -> Outcome {
+    over.settle(picked);
+    let lr = over.reply();
+    out.flag = lr.flag;
+    out.keep_alive = false;
+    let lr = f.local_reply(lr, is_grpc).await;
+    out.status = lr.status;
+    let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
+    out
+}
+
 /// 上流の応答本文を下流へ（長さ不明は chunked に直す）。
 async fn copy_resp_body<W: AsyncWriteRentExt>(
     up: &mut UpIo,
@@ -1585,10 +1619,36 @@ where
     }
     // 本文: Content-Length はそのまま、chunked は中身を取り出して送る
     if !no_body && !replay {
-        let sent = match framing {
-            Framing::Length(n) => length_into(io, acc, &st, n, &mut out.req_bytes).await,
-            Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
-            _ => Ok(()),
+        let sent = match &*again.limits {
+            None => match framing {
+                Framing::Length(n) => length_into(io, acc, &st, n, &mut out.req_bytes).await,
+                Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
+                _ => Ok(()),
+            },
+            Some(l) => {
+                let send = async {
+                    match framing {
+                        Framing::Length(n) => {
+                            length_into(io, acc, &st, n, &mut out.req_bytes).await
+                        }
+                        Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
+                        _ => Ok(()),
+                    }
+                };
+                // 上流へのチャネルが満杯でなければ、待っているのはクライアントの本文
+                let client_waits = || !st.req_tx.as_ref().is_some_and(|t| t.is_full());
+                match l.send(client_waits, send).await {
+                    Ok(r) => r,
+                    Err(over) => {
+                        // 本文の途中なので終端は送らない（`st` を捨てるとリセットになる）
+                        drop(st);
+                        let head_req = again.head_req;
+                        return H2Result::Done(
+                            route_over(io, ctx, f, picked, over, is_grpc, head_req, out).await,
+                        );
+                    }
+                }
+            }
         };
         if let Err(e) = sent {
             // 本文の途中なので終端（END_STREAM）は送らない（`st` を捨てるとリセットになる）。クライアントの側で終わった
@@ -1613,24 +1673,24 @@ where
         }
         st.finish_request();
     }
+    let left = again.limits.as_mut().and_then(|l| l.sent(again.attempt));
     let mut keep = keep_alive;
     let mut head_sent = false;
     let mut trailers_grpc = None;
     loop {
-        // 応答のヘッダまでのタイムアウト（ルートの timeout。Linkerd の HTTPRoute の timeouts.request も）
-        let item = match again.deadline.filter(|_| !head_sent) {
-            Some(d) => {
-                let left = d.saturating_duration_since(Instant::now());
-                match crate::runtime::time::timeout(left, st.resp_rx.recv()).await {
+        // 応答のヘッダまでの期限（最初に届くのはヘッダかリセットなので、待つのは 1 回）
+        let item = match left.filter(|_| !head_sent) {
+            Some((wait, over)) => {
+                match crate::runtime::time::timeout(wait, st.resp_rx.recv()).await {
                     Ok(i) => i,
                     Err(_) => {
-                        picked.end(false, true);
-                        out.status = 504;
-                        out.flag = ResponseFlag::UpstreamTimeout;
+                        over.settle(picked);
+                        let lr = over.reply();
+                        out.flag = lr.flag;
                         if let Some(n) = again.body_len.filter(|_| replay) {
                             acc.advance(n.min(acc.len()));
                         }
-                        let lr = f.local_reply(LocalReply::new(504, out.flag), is_grpc).await;
+                        let lr = f.local_reply(lr, is_grpc).await;
                         out.status = lr.status;
                         out.keep_alive = keep_after_local(&lr, keep_alive);
                         let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, !out.keep_alive)
@@ -1825,8 +1885,8 @@ struct H2Again<'a> {
     retry: Option<&'a super::model::RetryPolicy>,
     /// 読み込み済みの本文の長さ（`acc` の先頭。chunked は除く）
     body_len: Option<usize>,
-    /// 応答のヘッダまでの期限
-    deadline: Option<Instant>,
+    /// ルートの期限（応答の窓は再試行をまたいで 1 つなので、呼び手が持つ）
+    limits: &'a mut Option<Limits>,
     attempt: u32,
     /// クライアントの要求が HEAD か（フィルタが書き換える前。ローカル応答の本文を送らない〈B-701〉。上流の応答もヘッダだけで
     /// 終える〈B-723〉）
@@ -2340,7 +2400,7 @@ mod tests {
             .store(Arc::new(EndpointSet::new(vec![MeshEndpoint::new(up_addr)])));
         let action = Arc::new(ForwardAction {
             target: ClusterTarget::Single(cluster),
-            timeout: Some(Duration::from_secs(3)),
+            timeout: crate::mesh::model::RouteTimeout::new(Some(Duration::from_secs(3)), None),
             idle_timeout: None,
             retry: None,
             prefix_rewrite: None,

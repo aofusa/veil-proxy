@@ -796,8 +796,8 @@ pub enum RouteAction {
 #[derive(Debug)]
 pub struct ForwardAction {
     pub target: ClusterTarget,
-    /// 要求全体のタイムアウト（None = 無制限。Istio の既定は 0s = 無制限）
-    pub timeout: Option<Duration>,
+    /// ルートの期限（None = 無制限。Istio の既定は 0s = 無制限）
+    pub timeout: Option<RouteTimeout>,
     pub idle_timeout: Option<Duration>,
     pub retry: Option<Arc<RetryPolicy>>,
     pub prefix_rewrite: Option<Bytes>,
@@ -812,6 +812,22 @@ pub struct ForwardAction {
     pub connect_terminate: bool,
     /// ルートのクラスタが無いときのステータス（`cluster_not_found_response_code`）
     pub cluster_not_found: u16,
+}
+
+/// ルートの期限。どちらも応答のヘッダが届くまでを見る（数え方は `limits`）。少なくとも一方は在る。
+// 期限の無いルートの分岐を 1 つのままにするため、`ForwardAction` の欄は 1 つにする（B-777）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteTimeout {
+    /// 応答の窓: 要求を上流へ送り終えた時点から（Istio の `timeout`・Linkerd の `timeouts.response`）
+    pub response: Option<Duration>,
+    /// ストリームの全体の上限: 要求の始まりから（Linkerd の `timeouts.request`・古い `request_timeout`）
+    pub stream: Option<Duration>,
+}
+
+impl RouteTimeout {
+    pub fn new(response: Option<Duration>, stream: Option<Duration>) -> Option<Self> {
+        (response.is_some() || stream.is_some()).then_some(RouteTimeout { response, stream })
+    }
 }
 
 #[derive(Debug)]

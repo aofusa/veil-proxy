@@ -29,6 +29,7 @@ pub mod httpcore;
 pub mod identity;
 pub mod jwt;
 pub mod l7;
+mod limits;
 pub mod mirror;
 pub mod model;
 pub mod net;
