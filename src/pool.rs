@@ -2554,6 +2554,41 @@ pub(crate) mod idle_tls_test_util {
         })
     }
 
+    /// B-769: 順序を合図で決める試験の、どの待ちにも付ける上限（直っていればすぐ終わる）
+    #[cfg(feature = "http2")]
+    pub(crate) const LIMIT: Duration = Duration::from_secs(10);
+
+    /// 読み手の側の端 `fd` に届いたバイトを、読み手が全部読むまで待つ。偽なら [`LIMIT`] の間に読まれなかった。
+    /// socketpair の書き込みは戻った時点で相手の受信の列に入っているので、相手が書き終えたと知らせた後に呼べば、
+    /// 空になったことが「読み手が読んだ」を表す
+    #[cfg(feature = "http2")]
+    pub(crate) async fn wait_until_read(fd: crate::runtime::handle::RawFd) -> bool {
+        let deadline = std::time::Instant::now() + LIMIT;
+        while super::peek_pooled_peer(fd) == super::PooledPeerState::HasData {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            crate::runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
+    /// 相手のスレッドからの合図を、ランタイムを止めずに待つ。`None` は [`LIMIT`] の間に来なかったか、スレッドが先に終わった
+    #[cfg(feature = "http2")]
+    pub(crate) async fn recv_signal<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<T> {
+        use std::sync::mpsc::TryRecvError;
+        let deadline = std::time::Instant::now() + LIMIT;
+        loop {
+            match rx.try_recv() {
+                Ok(v) => return Some(v),
+                Err(TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                    crate::runtime::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では、要求の往復を確かめずに飛ばす）
     #[cfg(all(veil_rt_uring, target_os = "linux"))]
     pub(crate) fn runtime_available() -> bool {

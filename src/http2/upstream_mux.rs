@@ -1975,6 +1975,136 @@ mod tests {
         srv.join().unwrap();
     }
 
+    /// B-769: 上流から TLS のレコードだけ（平文は出ない）が届いた接続で、アクターがそれを読み終えた後に開いたストリームの
+    /// HEADERS が上流に届き、応答が返る。`key_update` なら SETTINGS のやり取りの済んだ接続へ KeyUpdate だけを 2 回（回ごとに
+    /// 要求を 1 つ）、偽なら SETTINGS より先に NewSessionTicket だけを送る。以前は読み取りの中で次の平文を待ち、HEADERS を
+    /// 書かなかった（上流は要求が来るまで何も送らないので、見出しの期限まで止まった）
+    // 理由付き allow: テスト用の同期サーバスレッド（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b769_request_after_records(key_update: bool) {
+        use crate::pool::idle_tls_test_util as util;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let p = util::prepare(if key_update {
+            util::Sent::Nothing
+        } else {
+            util::Sent::Tickets
+        });
+        let rounds = if key_update { 2 } else { 1 };
+        let (server, sock) = p.upstream.expect("upstream kept open").into_parts();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let mut tls = rustls::StreamOwned::new(server, sock);
+            if !key_update {
+                // チケットはもう届いている。SETTINGS は最初の要求の後に送る
+                sent_tx.send(()).unwrap();
+                let mut head = [0u8; 24];
+                tls.read_exact(&mut head).unwrap();
+                assert_eq!(&head, defaults::CONNECTION_PREFACE);
+                let mut peer = Peer {
+                    s: tls,
+                    enc: FrameEncoder::new(defaults::MAX_FRAME_SIZE),
+                    dec: FrameDecoder::new(1 << 20),
+                    hdec: HpackDecoder::new(4096),
+                    henc: HpackEncoder::new(4096),
+                };
+                let (id, _, _) = peer.read_headers();
+                let settings = peer.enc.encode_settings(&[], false);
+                peer.s.write_all(&settings).unwrap();
+                peer.respond(id, b"200", b"ok");
+                return peer.s;
+            }
+            let mut peer = Peer::start(tls, &[]);
+            // SETTINGS の ACK まで待つ（アクターが SETTINGS を読み終えてから、KeyUpdate だけを届ける）
+            while !matches!(peer.read_frame(), Frame::Settings { ack: true, .. }) {}
+            for _ in 0..rounds {
+                peer.s.conn.refresh_traffic_keys().unwrap();
+                peer.s.flush().unwrap();
+                sent_tx.send(()).unwrap();
+                let (id, _, _) = peer.read_headers();
+                peer.respond(id, b"200", b"ok");
+            }
+            peer.s
+        });
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        run(async move {
+            let fd = p.ours.as_raw_fd();
+            let mux = H2Mux::start(
+                crate::pool::ClientTls::for_test(p.ours, p.client),
+                true,
+                Duration::from_secs(600),
+            );
+            for round in 0..rounds {
+                let sent = util::recv_signal(&sent_rx).await.is_some();
+                let read = util::wait_until_read(fd).await;
+                let got = match mux.open(b"GET", b"/", b"up", std::iter::empty(), true) {
+                    Some(s) => collect_response(&s, false, util::LIMIT)
+                        .await
+                        .map(|r| r.status)
+                        .map_err(|e| format!("{e:?}")),
+                    None => Err("no capacity".to_string()),
+                };
+                let ok = sent && read && got == Ok(200);
+                out_tx.send((round, sent, read, got)).unwrap();
+                if !ok {
+                    break;
+                }
+            }
+        });
+        // 判定は、残ったタスクを片付けた後（`run` の外）で行う
+        let got: Vec<_> = out_rx.iter().collect();
+        let want: Vec<_> = (0..rounds).map(|r| (r, true, true, Ok(200))).collect();
+        assert_eq!(
+            got, want,
+            "(round, records sent, records read, response status)"
+        );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn b769_request_is_written_after_a_key_update() {
+        b769_request_after_records(true);
+    }
+
+    #[test]
+    fn b769_request_is_written_after_session_tickets() {
+        b769_request_after_records(false);
+    }
+
+    /// B-769: 平文の出ない TLS のレコード（NewSessionTicket・KeyUpdate）だけを受けたアイドルの接続も、アイドルの期限で終わる。
+    /// 以前は読み取りの中で次の平文を待ち、期限が働かなかった
+    #[test]
+    fn b769_idle_timeout_applies_after_records_without_plaintext() {
+        use crate::pool::idle_tls_test_util as util;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        // レコードはアクターを始める前に届いている。上流の側は落とすまで開いたまま（何も送らない）
+        let p = util::prepare(util::Sent::KeyUpdate);
+        let (ours, client, upstream) = (p.ours, p.client, p.upstream);
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        run(async move {
+            let mux = H2Mux::start(
+                crate::pool::ClientTls::for_test(ours, client),
+                true,
+                Duration::from_millis(200),
+            );
+            let deadline = Instant::now() + util::LIMIT;
+            while !mux.is_dead() && Instant::now() < deadline {
+                crate::runtime::time::sleep(Duration::from_millis(10)).await;
+            }
+            out_tx.send(mux.is_dead()).unwrap();
+        });
+        assert!(
+            out_rx.recv().unwrap(),
+            "the idle connection was not closed at its idle timeout"
+        );
+        drop(upstream);
+    }
+
     /// B-771: 上流が応答を送った後の、接続の終え方
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum End {

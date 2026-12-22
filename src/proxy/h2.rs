@@ -5947,3 +5947,169 @@ mod connect_gate_tests {
         });
     }
 }
+
+/// B-769: クライアントが平文の出ない TLS のレコード（KeyUpdate）だけを送った接続でも、要求のタスクが後から返した応答を送る
+#[cfg(all(test, unix, feature = "http2"))]
+mod b769_tests {
+    use super::*;
+    use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder, FrameHeader};
+    use crate::http2::hpack::HpackEncoder;
+    use crate::http2::settings::defaults;
+    use crate::pool::idle_tls_test_util as util;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::rc::Rc;
+
+    type Pending = Rc<
+        RefCell<
+            Vec<(
+                crate::stream_channel::Sender<H2RespMsg>,
+                crate::stream_channel::Notify,
+            )>,
+        >,
+    >;
+
+    /// 要求を受けても応答せず、応答の送信端を試験へ渡すサービス
+    struct Held(Pending);
+
+    impl H2Service for Held {
+        fn streaming_plan<S>(
+            &self,
+            _conn: &http2::Http2Connection<S>,
+            _stream_id: u32,
+            _client_ip: &str,
+            _client_socket_addr: SocketAddr,
+        ) -> H2StreamPlan
+        where
+            S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+        {
+            H2StreamPlan::BUFFERED
+        }
+
+        fn spawn(
+            &self,
+            _ctx: H2RequestCtx,
+            _req_rx: Option<crate::stream_channel::Receiver<Bytes>>,
+            resp_tx: crate::stream_channel::Sender<H2RespMsg>,
+            notify: crate::stream_channel::Notify,
+        ) {
+            self.0.borrow_mut().push((resp_tx, notify));
+        }
+    }
+
+    fn read_frame(s: &mut impl Read, dec: &mut FrameDecoder) -> Frame {
+        let mut h = [0u8; FrameHeader::SIZE];
+        s.read_exact(&mut h).unwrap();
+        let header = dec.decode_header(&h).unwrap();
+        let mut payload = vec![0u8; header.length as usize];
+        s.read_exact(&mut payload).unwrap();
+        dec.decode(&header, &payload).unwrap()
+    }
+
+    /// 要求 → （veil が要求を受けた）→ クライアントの KeyUpdate だけ → （veil が読み終えた）→ 応答、を同じ接続で 2 回。
+    /// 以前は読み取りの中で次の平文を待ち、応答を書かなかった
+    #[test]
+    // 理由付き allow: テスト用の同期クライアントのスレッド（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b769_response_is_written_after_a_client_key_update() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const ROUNDS: u32 = 2;
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let (answered_tx, answered_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut tls = rustls::StreamOwned::new(client, sock);
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            let mut dec = FrameDecoder::new(1 << 20);
+            let mut hpack = HpackEncoder::new(4096);
+            let mut out = defaults::CONNECTION_PREFACE.to_vec();
+            out.extend_from_slice(&enc.encode_settings(&[], false));
+            for round in 0..ROUNDS {
+                let id = 1 + 2 * round;
+                let block = hpack
+                    .encode(&[
+                        (b":method", b"GET", false),
+                        (b":scheme", b"https", false),
+                        (b":authority", b"localhost", false),
+                        (b":path", b"/", false),
+                    ])
+                    .unwrap();
+                enc.encode_headers_into(&mut out, id, &block, true, true, None);
+                tls.write_all(&out).unwrap();
+                tls.flush().unwrap();
+                out.clear();
+                // veil が要求を受けてから、KeyUpdate だけを送る
+                go_rx.recv().unwrap();
+                tls.conn.refresh_traffic_keys().unwrap();
+                tls.flush().unwrap();
+                sent_tx.send(()).unwrap();
+                loop {
+                    if let Frame::Headers { stream_id, .. } = read_frame(&mut tls, &mut dec) {
+                        assert_eq!(stream_id, id);
+                        break;
+                    }
+                }
+                answered_tx.send(()).unwrap();
+            }
+            tls
+        });
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        crate::runtime::block_on(async move {
+            let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let fd = ours.as_raw_fd();
+            let pending = Pending::default();
+            let svc = Held(pending.clone());
+            crate::runtime::spawn(async move {
+                let mut conn = http2::Http2Connection::new(
+                    ServerTls::for_test(ours, server),
+                    http2::Http2Settings::default(),
+                );
+                conn.handshake().await.expect("handshake");
+                let mut metric = ActiveConnectionMetric::new(false);
+                let client = H2ClientConn::new("127.0.0.1", addr, conn.raw_fd());
+                let _ =
+                    handle_http2_requests_with(&mut conn, client.client(), &mut metric, None, &svc)
+                        .await;
+            });
+            for round in 0..ROUNDS {
+                let deadline = Instant::now() + util::LIMIT;
+                while pending.borrow().is_empty() && Instant::now() < deadline {
+                    crate::runtime::time::sleep(Duration::from_millis(1)).await;
+                }
+                let Some((tx, notify)) = pending.borrow_mut().pop() else {
+                    out_tx.send((round, false, false, false)).unwrap();
+                    break;
+                };
+                go_tx.send(()).unwrap();
+                let sent = util::recv_signal(&sent_rx).await.is_some();
+                let read = util::wait_until_read(fd).await;
+                let head = H2RespMsg::Head {
+                    status: 204,
+                    headers: Vec::new(),
+                    end_stream: true,
+                };
+                assert!(tx.try_send(head).is_ok());
+                notify.notify();
+                let answered = util::recv_signal(&answered_rx).await.is_some();
+                out_tx.send((round, sent, read, answered)).unwrap();
+                if !answered {
+                    break;
+                }
+            }
+        });
+        // B-118: 残ったタスクを片付けてから判定する
+        crate::runtime::shutdown_thread();
+        let got: Vec<_> = out_rx.iter().collect();
+        let want: Vec<_> = (0..ROUNDS).map(|r| (r, true, true, true)).collect();
+        assert_eq!(
+            got, want,
+            "(round, key update sent, key update read, response received)"
+        );
+        peer.join().unwrap();
+    }
+}
