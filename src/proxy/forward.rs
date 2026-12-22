@@ -953,10 +953,11 @@ fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize
 /// ステータス行は `HTTP/1.1`、ホップバイホップと `remove_response_headers` を落とし、`add_response_headers`・Alt-Svc を足し
 /// （B-267・B-271）、Wasm の `on_http_response_headers`（B-268）・CORS（F-273）をかける。HTTP/1.1 の上流の
 /// `render_response_head` と同じ順。`framing` は送り方で決まる `Content-Length`・`Transfer-Encoding` の行（空なら上流の
-/// `content-length` をそのまま使う）。`extra` は head に並べる追加のヘッダ（h2c の gRPC の trailers）。
+/// `content-length` をそのまま使う）。`extra` は head に並べる追加のヘッダ（h2c の gRPC の trailers）。`BODY_PHASE` は、
+/// 呼び出し側がこの後に Wasm の応答本文の段を必ず呼ぶか（B-758。`wasm` の無いビルドでは使わない）。
 #[cfg(feature = "http2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn render_h2_upstream_head(
+pub(super) async fn render_h2_upstream_head<const BODY_PHASE: bool>(
     status: u16,
     headers: &[(Bytes, Bytes)],
     extra: &[(Bytes, Bytes)],
@@ -1003,7 +1004,8 @@ pub(super) async fn render_h2_upstream_head(
     crate::pool::append_own_alt_svc_line(&mut head, security);
     #[cfg(feature = "wasm")]
     let mut head =
-        super::sendfile::h1_wasm_response_head::<true>(head, status, wasm_modules).await?;
+        super::sendfile::h1_wasm_response_head::<true, BODY_PHASE>(head, status, wasm_modules)
+            .await?;
     head.extend_from_slice(framing);
     head.extend_from_slice(if client_wants_close {
         b"Connection: close\r\n\r\n"
@@ -1191,7 +1193,7 @@ pub(super) async fn proxy_h1_via_https_h2(
         framing.extend_from_slice(lb.format(compressed.len()).as_bytes());
         framing.extend_from_slice(b"\r\n");
         // この経路は Wasm モジュールの無いルートだけ（呼び出し側の条件）なのでローカルレスポンスは無い
-        let Some(head) = render_h2_upstream_head(
+        let Some(head) = render_h2_upstream_head::<false>(
             status,
             &resp_headers,
             &[],
@@ -1238,7 +1240,7 @@ pub(super) async fn proxy_h1_via_https_h2(
         }
         _ => b"",
     };
-    let Some(head) = render_h2_upstream_head(
+    let Some(head) = render_h2_upstream_head::<false>(
         status,
         &resp_headers,
         &[],
@@ -1396,6 +1398,76 @@ async fn read_h2c_request_body(
     .await
 }
 
+/// h2c の上流の応答を、Wasm の応答ヘッダの段・応答本文の段・圧縮の順に通して HTTP/1.1 で送る（F-285）。
+/// 戻り値は `(ステータス, 書いた長さ, 応答の後に閉じるか)`。
+///
+/// B-758: 応答ヘッダの段には `end_of_stream = false` を渡し、必ず応答本文の段を続ける（本文を待つ Pause が効く）
+#[cfg(all(feature = "http2", feature = "wasm"))]
+async fn send_h2c_wasm_filtered(
+    client_stream: &mut ServerTls,
+    response: http2::upstream_mux::H2cResponse,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    security: &SecurityConfig,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+    client_wants_close: bool,
+) -> (u16, u64, bool) {
+    let status = response.status;
+    // `Content-Length` は上流のままフィルタに見せ、本文の段の後で付け直す（HTTP/1.1 の上流と同じ）
+    let filtered = match render_h2_upstream_head::<true>(
+        status,
+        &response.headers,
+        &response.trailers,
+        b"",
+        security,
+        wasm_modules,
+        client_wants_close,
+    )
+    .await
+    {
+        Ok(head) => {
+            super::compress::wasm_filter_h1_body(
+                head,
+                response.body,
+                compression,
+                client_encoding,
+                wasm_modules,
+            )
+            .await
+        }
+        Err(local) => Err(local),
+    };
+    let (mut head, body) = match filtered {
+        Ok(r) => r,
+        // どちらの段のローカル応答も、上流の応答の代わりに送る（本文は受信済みなので接続は続けられる。B-300・F-285）
+        Err(mut local) => {
+            let (len, written) = super::h1::write_wasm_local_response_h1(
+                client_stream,
+                &mut local,
+                false,
+                client_wants_close,
+                false,
+                WRITE_TIMEOUT,
+            )
+            .await;
+            return if written {
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                (local.status_code, len, client_wants_close || local.close)
+            } else {
+                // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
+                (status, 0, true)
+            };
+        }
+    };
+    head.extend_from_slice(&body);
+    let size = head.len() as u64;
+    match timeout(WRITE_TIMEOUT, client_stream.write_all(head)).await {
+        Ok((Ok(_), _)) => (status, size, client_wants_close),
+        // B-699: 同上
+        _ => (status, 0, true),
+    }
+}
+
 /// H2C (HTTP/2 over cleartext) プロキシ
 ///
 /// HTTP/2 Prior Knowledge モードでバックエンドに接続し、
@@ -1499,7 +1571,9 @@ pub(super) async fn proxy_h2c(
         ctx.append_body(&response.body);
     }
 
-    // F-285: Wasm の応答本文のフェーズ（受けるモジュールのあるルートだけ。圧縮の前。gRPC・本文の無い応答は除く）
+    // F-285: Wasm の応答本文のフェーズ（受けるモジュールのあるルートだけ。圧縮の前。gRPC・本文の無い応答は除く）。
+    // B-758: 本文の段を呼ぶ応答はここで分け、応答ヘッダの段から先を別の関数で送る（下のヘッダの段の `end_of_stream` は真。
+    // 以前は本文の段をヘッダの段より先に呼んでいた）
     #[cfg(feature = "wasm")]
     if !(method == b"HEAD"
         || matches!(status_code, 100..=199 | 204 | 304)
@@ -1508,28 +1582,17 @@ pub(super) async fn proxy_h2c(
         }))
         && super::compress::wasm_wants_response_body(wasm_modules)
     {
-        let body = std::mem::take(&mut response.body);
-        match super::compress::wasm_filter_response_body(wasm_modules, body).await {
-            Ok(b) => response.body = b,
-            Err(mut local) => {
-                let (len, _) = super::h1::write_wasm_local_response_h1(
-                    &mut client_stream,
-                    &mut local,
-                    false,
-                    client_wants_close,
-                    false,
-                    WRITE_TIMEOUT,
-                )
-                .await;
-                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                return Some((
-                    client_stream,
-                    local.status_code,
-                    len,
-                    client_wants_close || local.close,
-                ));
-            }
-        }
+        let (status, sent, must_close) = Box::pin(send_h2c_wasm_filtered(
+            &mut client_stream,
+            response,
+            compression,
+            client_encoding,
+            security,
+            wasm_modules,
+            client_wants_close,
+        ))
+        .await;
+        return Some((client_stream, status, sent, must_close));
     }
 
     // B-270: HTTP/1.1・TLS の h2 の上流と同じく圧縮する（gRPC・本文の無い応答は除く）
@@ -1582,7 +1645,7 @@ pub(super) async fn proxy_h2c(
         framing.extend_from_slice(b"\r\n");
     }
     // トレーラーヘッダー（gRPC-status など）はレスポンスヘッダーとして転送する
-    let head = render_h2_upstream_head(
+    let head = render_h2_upstream_head::<false>(
         status_code,
         &response.headers,
         &response.trailers,

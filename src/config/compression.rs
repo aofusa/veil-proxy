@@ -949,6 +949,23 @@ pub(super) fn default_landlock_write_paths() -> Vec<String> {
     vec!["/var/log".to_string(), "/tmp".to_string()]
 }
 
+/// 応答の `Content-Encoding` の行の値から、[`CompressionConfig::should_compress`] へ渡す 1 つを選ぶ。`identity` でも空でも
+/// ない値が 1 つでもあればそれを返す（圧縮しない。1 行だけを見て圧縮すると、ほかの行の符号化の印が失われて本文が
+/// 壊れる。B-758）。行の走査だけで確保しない。
+#[cfg(any(feature = "wasm", feature = "http3"))]
+pub(crate) fn effective_content_encoding<'a>(
+    values: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<&'a [u8]> {
+    let mut seen = None;
+    for v in values {
+        if !v.is_empty() && !v.eq_ignore_ascii_case(b"identity") {
+            return Some(v);
+        }
+        seen = Some(v);
+    }
+    seen
+}
+
 #[cfg(test)]
 mod client_accept_tests {
     use super::*;

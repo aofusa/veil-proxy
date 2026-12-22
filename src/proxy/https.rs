@@ -512,7 +512,7 @@ pub(super) async fn transfer_https_response_with_compression(
                 return compressed;
             } else {
                 // 圧縮無効: そのまま転送（応答ヘッダの方針・Alt-Svc・Wasm・CORS を `compress` の平文の経路と共有）
-                let modified_headers = match finish_h1_upstream_head(
+                let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
                     close,

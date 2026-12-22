@@ -20,9 +20,10 @@ pub struct BackendProxyResult {
     pub trailers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// B-38: HTTP/3 経路で WASM on_response_headers を適用する
+/// B-38: HTTP/3 経路で WASM on_response_headers を適用する。`BODY_PHASE` は、この後に応答本文の段を必ず呼ぶか
+/// （B-758。HTTP/1.1 の `h1_wasm_response_head` と同じ）
 #[cfg(feature = "wasm")]
-pub(super) async fn apply_h3_wasm_response_headers<const UPSTREAM: bool>(
+pub(super) async fn apply_h3_wasm_response_headers<const UPSTREAM: bool, const BODY_PHASE: bool>(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     status: u16,
     header_store: Vec<(Vec<u8>, Vec<u8>)>,
@@ -39,7 +40,7 @@ pub(super) async fn apply_h3_wasm_response_headers<const UPSTREAM: bool>(
 
     // ヘッダはエンジンへムーブする（エンジンは成功でも失敗でも回収して返す。F-43）
     match wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, header_store, true)
+        .on_response_headers_with_modules_async(wasm_modules, status, header_store, !BODY_PHASE)
         .await
     {
         crate::wasm::FilterResult::Continue { headers, .. } => Ok(headers),

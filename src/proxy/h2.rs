@@ -1907,9 +1907,10 @@ fn h2_fixed_headers(r: &crate::route_traffic::FixedResponse) -> Vec<(Bytes, Byte
 
 /// 上流の応答のヘッダの仕上げ: `remove_response_headers`・`add_response_headers`（B-267）→ Wasm の
 /// `on_http_response_headers`（B-268）→ CORS（F-273）。HTTP/1.1 の `render_response_head` と同じ順。
-/// 方針・モジュール・CORS の無いルートは分岐だけ。
+/// 方針・モジュール・CORS の無いルートは分岐だけ。`BODY_PHASE` は、呼び出し側がこの後に Wasm の応答本文の段を必ず呼ぶか
+/// （B-758。`wasm` の無いビルドでは使わない）。
 #[cfg(feature = "http2")]
-pub(super) async fn h2_finish_upstream_headers(
+pub(super) async fn h2_finish_upstream_headers<const BODY_PHASE: bool>(
     mut headers: Vec<(Bytes, Bytes)>,
     status: u16,
     security: &SecurityConfig,
@@ -1917,11 +1918,82 @@ pub(super) async fn h2_finish_upstream_headers(
 ) -> Result<Vec<(Bytes, Bytes)>, super::sendfile::HeadLocal> {
     security.apply_response_headers(&mut headers);
     #[cfg(feature = "wasm")]
-    let mut headers = apply_h2_wasm_response_headers::<true>(wasm_modules, status, headers).await?;
+    let mut headers =
+        apply_h2_wasm_response_headers::<true, BODY_PHASE>(wasm_modules, status, headers).await?;
     #[cfg(not(feature = "wasm"))]
     let _ = status;
     crate::route_cors::apply_bytes(&mut headers, security);
     Ok(headers)
+}
+
+/// 溜めた上流の応答を、応答ヘッダの仕上げ（Wasm の応答ヘッダの段を含む）・Wasm の応答本文の段・圧縮の順に通す（F-285）。
+/// `headers` は上流のヘッダに自分のヘッダを足したもの（`content-length` は上流のままフィルタに見せ、本文の段の後で
+/// 付け直す。HTTP/1.1・HTTP/3 と同じ）。`Err` はどちらかの段のローカル応答を送った結果 `(status, body_len)`。
+///
+/// B-758: 応答ヘッダの段には `end_of_stream = false` を渡し、必ず応答本文の段を続ける（本文を待つ Pause が効く。以前は
+/// 本文の段をヘッダの段より先に呼んでいた）
+#[cfg(all(feature = "http2", feature = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+async fn h2_wasm_filter_response(
+    headers: Vec<(Bytes, Bytes)>,
+    status: u16,
+    body: Bytes,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    security: &SecurityConfig,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+    resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
+    notify: &crate::stream_channel::Notify,
+) -> Result<(Vec<(Bytes, Bytes)>, Bytes), (u16, u64)> {
+    let mut headers =
+        match h2_finish_upstream_headers::<true>(headers, status, security, wasm_modules).await {
+            Ok(h) => h,
+            Err(local) => return Err(h2_emit_head_local(resp_tx, notify, local).await),
+        };
+    let mut body = match super::compress::wasm_filter_response_body(wasm_modules, body).await {
+        Ok(b) => b,
+        Err(local) => return Err(h2_emit_wasm_local_response(resp_tx, notify, local).await),
+    };
+    let find = |name: &[u8]| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_ref())
+    };
+    // `Content-Encoding` は全部の行を見る（圧縮するときは下で全部の行を除くので。B-758）
+    let encoding = crate::config::effective_content_encoding(
+        headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-encoding"))
+            .map(|(_, v)| v.as_ref()),
+    );
+    let should_compress = compression.should_compress(
+        client_encoding,
+        find(b"content-type"),
+        Some(body.len()),
+        encoding,
+    );
+    headers.retain(|(n, _)| {
+        !n.eq_ignore_ascii_case(b"content-length")
+            && !(should_compress.is_some() && n.eq_ignore_ascii_case(b"content-encoding"))
+    });
+    if let Some(enc) = should_compress {
+        body = Bytes::from(compress_body_h2(&body, enc, compression));
+        headers.push((
+            Bytes::from_static(b"content-encoding"),
+            Bytes::from_static(enc.as_header_value()),
+        ));
+        headers.push((
+            Bytes::from_static(b"vary"),
+            Bytes::from_static(b"Accept-Encoding"),
+        ));
+    }
+    let mut len = itoa::Buffer::new();
+    headers.push((
+        Bytes::from_static(b"content-length"),
+        Bytes::copy_from_slice(len.format(body.len()).as_bytes()),
+    ));
+    Ok((headers, body))
 }
 
 /// 応答ヘッダの段のローカルレスポンスを元の応答の代わりに送る（B-300）。戻り値 `(status, body_len)`。
@@ -2648,7 +2720,7 @@ pub(super) async fn h2_dispatch(
                 // `proxy_on_log` を呼ばなかった）
                 #[cfg(feature = "wasm")]
                 {
-                    match apply_h2_wasm_response_headers::<false>(
+                    match apply_h2_wasm_response_headers::<false, false>(
                         &wasm_modules_to_apply,
                         status,
                         built_headers,
@@ -3867,79 +3939,97 @@ pub(super) async fn h2_emit_upstream_response(
         );
         ctx.append_body(&h2c_resp.body);
     }
-    // F-285: Wasm の応答本文のフェーズ（受けるモジュールのあるルートだけ。圧縮の前。gRPC は対象外）
-    #[cfg(feature = "wasm")]
-    if !matches!(h2c_resp.status, 100..=199 | 204 | 304)
-        && super::compress::wasm_wants_response_body(wasm_modules)
-        && !header_store.iter().any(|(n, v)| {
-            n.eq_ignore_ascii_case(b"content-type") && v.starts_with(b"application/grpc")
-        })
-    {
-        let body = std::mem::take(&mut h2c_resp.body);
-        match super::compress::wasm_filter_response_body(wasm_modules, body).await {
-            Ok(b) => {
-                header_store.retain(|(n, _)| !n.eq_ignore_ascii_case(b"content-length"));
-                let mut len = itoa::Buffer::new();
-                header_store.push((
-                    Bytes::from_static(b"content-length"),
-                    Bytes::copy_from_slice(len.format(b.len()).as_bytes()),
-                ));
-                h2c_resp.body = b;
-            }
-            Err(local) => return h2_emit_wasm_local_response(resp_tx, notify, local).await,
-        }
-    }
-    if let Some((compression, client_encoding)) = compress {
-        let header = |name: &[u8]| {
-            header_store
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
-        };
-        let content_type = header(b"content-type");
-        let is_grpc = content_type
-            .as_deref()
-            .is_some_and(|ct| ct.starts_with(b"application/grpc"));
-        let should = if is_grpc || h2c_resp.body.is_empty() {
-            None
-        } else {
-            compression.should_compress(
-                client_encoding,
-                content_type.as_deref(),
-                Some(h2c_resp.body.len()),
-                header(b"content-encoding").as_deref(),
-            )
-        };
-        if let Some(enc) = should {
-            // 圧縮して返す応答は保存しない（HTTP/1.1 と同じ。F-257）
-            cache = None;
-            h2c_resp.body = Bytes::from(compress_body_h2(&h2c_resp.body, enc, compression));
-            header_store.retain(|(n, _)| {
-                !n.eq_ignore_ascii_case(b"content-length")
-                    && !n.eq_ignore_ascii_case(b"content-encoding")
-            });
-            header_store.push((
-                Bytes::from_static(b"content-encoding"),
-                Bytes::from_static(enc.as_header_value()),
-            ));
-            header_store.push((
-                Bytes::from_static(b"vary"),
-                Bytes::from_static(b"Accept-Encoding"),
-            ));
-        }
-    }
-    h2_append_base_headers(&mut header_store, true);
-    let header_store = match h2_finish_upstream_headers(
-        header_store,
-        h2c_resp.status,
-        security,
+    #[cfg_attr(not(feature = "wasm"), allow(unused_labels))] // `break` は Wasm の分岐だけ
+    let header_store = 'head: {
+        // F-285: Wasm の応答本文のフェーズ（受けるモジュールのあるルートだけ。圧縮の前。HEAD・gRPC は対象外）。
+        // B-758: 本文の段を呼ぶ応答はここで分ける（下の経路のヘッダの段の `end_of_stream` は真）
         #[cfg(feature = "wasm")]
-        wasm_modules,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
+        if !matches!(h2c_resp.status, 100..=199 | 204 | 304)
+            && super::compress::wasm_wants_response_body(wasm_modules)
+            && !wasm_modules.request_is_head()
+            && !header_store.iter().any(|(n, v)| {
+                n.eq_ignore_ascii_case(b"content-type") && v.starts_with(b"application/grpc")
+            })
+        {
+            h2_append_base_headers(&mut header_store, true);
+            // 圧縮しない呼び出し（`compress` が `None`）は、圧縮の無い設定で通す
+            let (compression, client_encoding) = compress.unwrap_or((
+                crate::static_response::no_compression(),
+                crate::config::ClientAccept::default(),
+            ));
+            // Wasm の本文の段の無い要求のフューチャに載せない（B-240 と同じ）
+            match Box::pin(h2_wasm_filter_response(
+                header_store,
+                h2c_resp.status,
+                std::mem::take(&mut h2c_resp.body),
+                compression,
+                client_encoding,
+                security,
+                wasm_modules,
+                resp_tx,
+                notify,
+            ))
+            .await
+            {
+                Ok((headers, body)) => {
+                    h2c_resp.body = body;
+                    break 'head headers;
+                }
+                Err(sent) => return sent,
+            }
+        }
+        if let Some((compression, client_encoding)) = compress {
+            let header = |name: &[u8]| {
+                header_store
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            };
+            let content_type = header(b"content-type");
+            let is_grpc = content_type
+                .as_deref()
+                .is_some_and(|ct| ct.starts_with(b"application/grpc"));
+            let should = if is_grpc || h2c_resp.body.is_empty() {
+                None
+            } else {
+                compression.should_compress(
+                    client_encoding,
+                    content_type.as_deref(),
+                    Some(h2c_resp.body.len()),
+                    header(b"content-encoding").as_deref(),
+                )
+            };
+            if let Some(enc) = should {
+                // 圧縮して返す応答は保存しない（HTTP/1.1 と同じ。F-257）
+                cache = None;
+                h2c_resp.body = Bytes::from(compress_body_h2(&h2c_resp.body, enc, compression));
+                header_store.retain(|(n, _)| {
+                    !n.eq_ignore_ascii_case(b"content-length")
+                        && !n.eq_ignore_ascii_case(b"content-encoding")
+                });
+                header_store.push((
+                    Bytes::from_static(b"content-encoding"),
+                    Bytes::from_static(enc.as_header_value()),
+                ));
+                header_store.push((
+                    Bytes::from_static(b"vary"),
+                    Bytes::from_static(b"Accept-Encoding"),
+                ));
+            }
+        }
+        h2_append_base_headers(&mut header_store, true);
+        match h2_finish_upstream_headers::<false>(
+            header_store,
+            h2c_resp.status,
+            security,
+            #[cfg(feature = "wasm")]
+            wasm_modules,
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
+        }
     };
 
     let has_body = !h2c_resp.body.is_empty();
@@ -4300,7 +4390,7 @@ where
                 // ヘッダー抽出（上のループ）が済んだ時点で `data`（= `response_buf`/
                 // `body` の借用元）はもう参照されないため、ここで `Bytes` へ消費
                 // 変換してゼロコピーでボディを渡す（F-165 R4）。
-                let headers = match h2_finish_upstream_headers(
+                let headers = match h2_finish_upstream_headers::<false>(
                     headers,
                     status,
                     security,
@@ -4366,7 +4456,7 @@ where
                 ));
             }
             // 同上（F-165 R4）: ヘッダー抽出後に `data` を `Bytes` へ消費変換する。
-            let headers = match h2_finish_upstream_headers(
+            let headers = match h2_finish_upstream_headers::<false>(
                 headers,
                 status,
                 security,
@@ -4417,21 +4507,46 @@ where
             h2_capture_h1_head(ctx, resp.headers, status);
         }
         let final_body = cache_lookup::capture(cache.as_deref_mut(), final_body);
-        // F-285: 溜めた本文へ Wasm の応答本文のフェーズをかける（圧縮の前）
+        // F-285: 溜めた本文へ Wasm の応答本文のフェーズをかける（圧縮の前）。B-758: 本文の段を呼ぶ応答はここで分ける
+        // （下の経路のヘッダの段の `end_of_stream` は真）
         #[cfg(feature = "wasm")]
-        let final_body = if wasm_body {
-            match super::compress::wasm_filter_response_body(wasm_modules, Bytes::from(final_body))
-                .await
-            {
-                Ok(b) => b.to_vec(),
-                Err(local) => {
-                    let (s, sz) = h2_emit_wasm_local_response(resp_tx, notify, local).await;
-                    return (s, sz, backend_reusable);
+        if wasm_body {
+            let mut headers = h2_base_headers(true);
+            let own_server = h2_has_own_server(&headers);
+            for header in resp.headers.iter() {
+                if header.name.is_empty()
+                    || header.name.eq_ignore_ascii_case("connection")
+                    || header.name.eq_ignore_ascii_case("keep-alive")
+                    || header.name.eq_ignore_ascii_case("transfer-encoding")
+                    || header.name.eq_ignore_ascii_case("upgrade")
+                    || (own_server && header.name.eq_ignore_ascii_case("server"))
+                {
+                    continue;
                 }
+                headers.push((
+                    Bytes::copy_from_slice(header.name.as_bytes()),
+                    Bytes::copy_from_slice(header.value),
+                ));
             }
-        } else {
-            final_body
-        };
+            // Wasm の本文の段の無い要求のフューチャに載せない（B-240 と同じ）
+            let (s, sz) = match Box::pin(h2_wasm_filter_response(
+                headers,
+                status,
+                Bytes::from(final_body),
+                compression,
+                client_encoding,
+                security,
+                wasm_modules,
+                resp_tx,
+                notify,
+            ))
+            .await
+            {
+                Ok((headers, body)) => h2_emit_full(resp_tx, notify, status, headers, body).await,
+                Err(sent) => sent,
+            };
+            return (s, sz, backend_reusable);
+        }
 
         let should_compress = compression.should_compress(
             client_encoding,
@@ -4483,10 +4598,6 @@ where
             {
                 continue;
             }
-            // F-285: 書き換えた本文の長さは下で付け直す
-            if wasm_body && header.name.eq_ignore_ascii_case("content-length") {
-                continue;
-            }
             // 応答ヘッダはパース元バッファ（プールへ返却される）を参照しているため、
             // `Bytes::copy_from_slice` による 1 回のコピーが必要（従来の `to_vec()` と同等）。
             headers.push((
@@ -4500,14 +4611,7 @@ where
         } else {
             final_body
         };
-        if wasm_body && should_compress.is_none() {
-            let mut len = itoa::Buffer::new();
-            headers.push((
-                Bytes::from_static(b"content-length"),
-                Bytes::copy_from_slice(len.format(response_body.len()).as_bytes()),
-            ));
-        }
-        let headers = match h2_finish_upstream_headers(
+        let headers = match h2_finish_upstream_headers::<false>(
             headers,
             status,
             security,
@@ -5017,7 +5121,9 @@ pub(super) async fn h2_sendfile(
     };
     #[cfg(feature = "wasm")]
     let header_store =
-        match apply_h2_wasm_response_headers::<false>(wasm_modules, status, built_headers).await {
+        match apply_h2_wasm_response_headers::<false, false>(wasm_modules, status, built_headers)
+            .await
+        {
             Ok(h) => h,
             Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
         };
