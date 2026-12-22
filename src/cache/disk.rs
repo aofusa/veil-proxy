@@ -769,6 +769,7 @@ impl DiskWrite {
 
     /// 書き終えた（ワーカーは待たない）。層のスレッドが書き終えたのを確かめて名前を変え、[`DiskBody`] を `publish` へ
     /// 渡す（層のスレッドで呼ぶ）。確かめられなければファイルを消して予約を返し、`publish(None)`
+    /// （層を止めている最中に列に残った分は、呼ばずに落とす。`publish` が持つものはそのとき落ちる）
     pub(crate) fn commit(mut self, publish: impl FnOnce(Option<DiskBody>) + Send + 'static) {
         self.open = false;
         let job = Job::Commit {
