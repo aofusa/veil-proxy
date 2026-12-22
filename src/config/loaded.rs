@@ -667,6 +667,7 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     #[cfg(feature = "vds")]
     warn_vds_runtime_keys_change(&config);
     let listeners = normalize_listeners(&config)?;
+    set_global_blocked_ips(&config.security.blocked_ips);
 
     // F-259: 外向きの TLS の既定の信頼アンカーは先に解決するだけで公開しない。上流の `intern`
     // （`tls_ca` を書かない mTLS の設定が既定を使う）はこのスレッドの間だけ未反映の値を見て、
@@ -730,7 +731,6 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     // F-35: グローバル IP ブロックリストを適用（起動時・SIGHUP リロード時の両方で本関数が
     // 呼ばれるためここで一元的に適用する）。CIDR はパース済みで保持され accept ホットパスでは
     // 文字列解析を行わない。
-    set_global_blocked_ips(&config.security.blocked_ips);
 
     // AdminConfig の事前計算フィールドを補完
     #[cfg(feature = "admin")]
