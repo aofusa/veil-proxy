@@ -518,7 +518,8 @@ fn b755_route_timeout_while_the_client_sends_the_body() {
 }
 
 /// 本文の途中で終わった要求の、上流に届いた全部のバイトを返す上流: HTTP/1.1 なら接続が閉じるまで、HTTP/2 ならストリームの
-/// RST_STREAM が届くまで読む
+/// RST_STREAM が届くまで読む。
+/// 本文の終わり（END_STREAM・終わりのチャンク）が届いたら、そこまでを返す
 fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -535,7 +536,16 @@ fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHan
                 told = true;
                 let _ = seen.send(());
             }
-            if n == 0 || (up_h2 && h2_frames(&got).iter().any(|f| f.0 == 3)) {
+            // 本文の終わりが届いたら（断言に掛かる側の誤り）、読むのをやめて閉じる（応答を待ち続ける要求を終わらせて、
+            // 時間切れでなく断言で落とす）
+            let ended = if up_h2 {
+                h2_frames(&got)
+                    .iter()
+                    .any(|f| f.0 == 3 || (f.0 <= 1 && f.2 == 1 && f.1 & 1 != 0))
+            } else {
+                got.ends_with(b"\r\n0\r\n\r\n")
+            };
+            if n == 0 || ended {
                 return got;
             }
         }
