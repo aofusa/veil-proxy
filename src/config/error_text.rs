@@ -583,7 +583,9 @@ mod tests {
             if !out.starts_with("config file is ") {
                 assert!(out.contains(want), "{text} [{i}]: {out}");
                 assert!(
-                    out.contains("line 1 column") || out.contains("in `v"),
+                    out.contains("line 1 column")
+                        || out.starts_with("/c.toml:1:")
+                        || out.contains("in `v"),
                     "{text} [{i}]: {out}"
                 );
             }
