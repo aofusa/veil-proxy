@@ -1,5 +1,5 @@
 //! 転送の経路（HTTP/1.1・HTTP/2 の下流 × HTTP/1.1・HTTP/2 の上流）が、要求の本文の途中の終わりを外れ値検出へどう渡すかの
-//! 試験（B-755）と、ルートの期限の数え方の試験（B-777）。実際のソケットで、どちらが切った・止まったのかを作り分ける。
+//! 試験（B-755。途中で切れた要求を上流で完結させないことは B-792）と、ルートの期限の数え方の試験（B-777）。実際のソケットで、どちらが切った・止まったのかを作り分ける。
 
 use super::l7::ConnCtx;
 use super::model::*;
@@ -283,11 +283,10 @@ fn h1_client(c: &mut TcpStream, end: End, chunked: bool, seen: Receiver<()>) -> 
         .unwrap_or_else(|| panic!("no response: {text:?}"))
 }
 
-/// HTTP/2 のクライアント: [`h1_client`] と同じ。応答のヘッダが無ければ 0。接続を閉じるのは呼び手（切断もクライアントの側の
-/// 終わりなので、混ぜない）。上流向けの多重化（`H2Mux`）は `content-length` を送らないので、フレームを直接書く
-fn h2_client(c: &mut TcpStream, end: End, declared: bool, seen: Receiver<()>) -> u16 {
+/// HTTP/2 の接続を開き、ストリーム 1 の要求の見出し（`declared` なら `content-length` 付き）と本文の最初の断片を送る
+fn h2_open(c: &mut TcpStream, declared: bool) -> crate::http2::frame::FrameEncoder {
     use crate::http2::frame::FrameEncoder;
-    use crate::http2::hpack::{HpackDecoder, HpackEncoder};
+    use crate::http2::hpack::HpackEncoder;
     use crate::http2::settings::defaults;
     let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
     let mut fields: Vec<(&[u8], &[u8], bool)> = vec![
@@ -305,6 +304,14 @@ fn h2_client(c: &mut TcpStream, end: End, declared: bool, seen: Receiver<()>) ->
     enc.encode_headers_into(&mut out, 1, &block, false, true, None);
     enc.encode_data_into(&mut out, 1, PART, false);
     c.write_all(&out).unwrap();
+    enc
+}
+
+/// HTTP/2 のクライアント: [`h1_client`] と同じ。応答のヘッダが無ければ 0。接続を閉じるのは呼び手（切断もクライアントの側の
+/// 終わりなので、混ぜない）。上流向けの多重化（`H2Mux`）は `content-length` を送らないので、フレームを直接書く
+fn h2_client(c: &mut TcpStream, end: End, declared: bool, seen: Receiver<()>) -> u16 {
+    use crate::http2::hpack::HpackDecoder;
+    let enc = h2_open(c, declared);
     seen.recv_timeout(WAIT)
         .expect("the body reaches the upstream");
     if end == End::Client {
@@ -511,7 +518,8 @@ fn b755_route_timeout_while_the_client_sends_the_body() {
 }
 
 /// 本文の途中で終わった要求の、上流に届いた全部のバイトを返す上流: HTTP/1.1 なら接続が閉じるまで、HTTP/2 ならストリームの
-/// RST_STREAM が届くまで読む
+/// RST_STREAM が届くまで読む。
+/// 本文の終わり（END_STREAM・終わりのチャンク）が届いたら、そこまでを返す
 fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -528,7 +536,16 @@ fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHan
                 told = true;
                 let _ = seen.send(());
             }
-            if n == 0 || (up_h2 && h2_frames(&got).iter().any(|f| f.0 == 3)) {
+            // 本文の終わりが届いたら（断言に掛かる側の誤り）、読むのをやめて閉じる（応答を待ち続ける要求を終わらせて、
+            // 時間切れでなく断言で落とす）
+            let ended = if up_h2 {
+                h2_frames(&got)
+                    .iter()
+                    .any(|f| f.0 == 3 || (f.0 <= 1 && f.2 == 1 && f.1 & 1 != 0))
+            } else {
+                got.ends_with(b"\r\n0\r\n\r\n")
+            };
+            if n == 0 || ended {
                 return got;
             }
         }
@@ -596,6 +613,203 @@ fn b755_cut_short_body_is_not_ended_upstream() {
             });
         }
     }
+}
+
+// ここから B-792: 途中で切れた要求の本文を、上流で完結させない（4 つの組 × 本文の長さの宣言 × 切り方）
+
+/// クライアントの切り方
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// HTTP/2 のストリームのリセット
+    Stream,
+    /// 送る側を閉じる（FIN）
+    Fin,
+    /// 接続を捨てる（TCP の RST）
+    Abort,
+}
+
+/// HTTP/1.1 の下流の本文をどこで切るか
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    /// `content-length` の途中
+    Length,
+    /// チャンクの中身の途中
+    ChunkData,
+    /// チャンクとチャンクの間（終わりのチャンクの前）
+    BetweenChunks,
+    /// 次のチャンクの大きさの行の途中
+    ChunkSize,
+    /// 終わりのチャンクの大きさの行の後（最後の空行の前）
+    LastChunk,
+}
+
+/// 接続を閉じる（`Abort` は RST で捨てて、`c` を別のつながっていないソケットに置き換える）
+fn cut_connection(c: &mut TcpStream, cut: Cut) {
+    if cut == Cut::Fin {
+        c.shutdown(Shutdown::Write).unwrap();
+        return;
+    }
+    let real = std::mem::replace(c, pair().0);
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: 有効なソケット fd と、正しい大きさの `linger`
+    let r = unsafe {
+        libc::setsockopt(
+            real.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(r, 0);
+    drop(real);
+}
+
+/// 上流に届いた要求が完結していないことを確かめる。HTTP/2 は END_STREAM が無く RST_STREAM が在る。HTTP/1.1 は、
+/// `content-length` なら宣言より短いまま、chunked なら終わりまで読めないまま接続が閉じている（[`recording`] は閉じるまで
+/// 読むので、返ってきた接続はプールへ戻っていない）
+fn assert_cut(up_h2: bool, got: &[u8], declared: bool, what: &str) {
+    if up_h2 {
+        let frames = h2_frames(got);
+        let ended = frames.iter().any(|f| f.0 <= 1 && f.2 == 1 && f.1 & 1 != 0);
+        assert!(!ended, "{what}: END_STREAM was sent: {frames:?}");
+        let reset = frames.iter().any(|f| f.0 == 3 && f.2 == 1);
+        assert!(reset, "{what}: no RST_STREAM: {frames:?}");
+        return;
+    }
+    let end = memchr::memmem::find(got, b"\r\n\r\n").expect("a request head") + 4;
+    let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+    let body = &got[end..];
+    if declared {
+        let length = format!("content-length: {}\r\n", String::from_utf8_lossy(DECLARED));
+        assert!(head.contains(&length), "{what}: {head}");
+        assert!(body.len() < 1_000_000, "{what}: the whole body was sent");
+    } else {
+        assert!(
+            head.contains("transfer-encoding: chunked"),
+            "{what}: {head}"
+        );
+        let mut dec = crate::http_utils::ChunkedDecoder::new_request(0);
+        let (fed, _) = dec.feed_counted(body);
+        assert!(
+            !matches!(fed, crate::http_utils::ChunkedFeedResult::Complete),
+            "{what}: the chunked body was ended: {:?}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+/// 1 つの要求を通して `client` に切らせ、上流に届いたものを確かめる
+fn check_cut(
+    down_h2: bool,
+    up_h2: bool,
+    declared: bool,
+    what: &str,
+    client: impl FnOnce(&mut TcpStream, Receiver<()>) + Send + 'static,
+) {
+    let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {what}");
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let (addr, upstream) = recording(up_h2, seen_tx);
+    let proto = if up_h2 {
+        UpstreamProto::Http2
+    } else {
+        UpstreamProto::Http1
+    };
+    let (ctx, st) = mesh(addr, proto, None);
+    drive(down_h2, up_h2, ctx, st, (), move |c| client(c, seen));
+    assert_cut(up_h2, &upstream.join().unwrap(), declared, &what);
+}
+
+/// B-792: HTTP/1.1 の下流が本文の途中（`content-length` の途中・チャンクの中身・チャンクの間・大きさの行・終わりの
+/// チャンクの後）で接続を閉じたら、上流の要求を完結させない
+fn h1_cuts(up_h2: bool) {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let part = String::from_utf8_lossy(PART).into_owned();
+    let full = format!("{:x}\r\n{part}\r\n", PART.len());
+    for at in [
+        At::Length,
+        At::ChunkData,
+        At::BetweenChunks,
+        At::ChunkSize,
+        At::LastChunk,
+    ] {
+        let declared = at == At::Length;
+        let (length, body) = match at {
+            At::Length => (
+                format!("content-length: {}", String::from_utf8_lossy(DECLARED)),
+                part.clone(),
+            ),
+            At::ChunkData => (String::new(), format!("100\r\n{part}")),
+            At::BetweenChunks => (String::new(), full.clone()),
+            At::ChunkSize => (String::new(), format!("{full}1")),
+            At::LastChunk => (String::new(), format!("{full}0\r\n")),
+        };
+        let length = if declared {
+            length
+        } else {
+            "transfer-encoding: chunked".to_string()
+        };
+        let request = format!("POST / HTTP/1.1\r\nhost: svc\r\n{length}\r\n\r\n{body}");
+        for cut in [Cut::Fin, Cut::Abort] {
+            let request = request.clone();
+            let what = format!("{at:?}, {cut:?}");
+            check_cut(false, up_h2, declared, &what, move |c, seen| {
+                c.write_all(request.as_bytes()).unwrap();
+                seen.recv_timeout(WAIT)
+                    .expect("the body reaches the upstream");
+                cut_connection(c, cut);
+            });
+        }
+    }
+}
+
+/// B-792: HTTP/2 の下流が本文の途中でストリームをリセットする・接続を閉じたら、上流の要求を完結させない
+fn h2_cuts(up_h2: bool) {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for declared in [true, false] {
+        for cut in [Cut::Stream, Cut::Fin, Cut::Abort] {
+            let what = format!("declared {declared}, {cut:?}");
+            check_cut(true, up_h2, declared, &what, move |c, seen| {
+                let enc = h2_open(c, declared);
+                seen.recv_timeout(WAIT)
+                    .expect("the body reaches the upstream");
+                if cut == Cut::Stream {
+                    c.write_all(&enc.encode_rst_stream(1, 0x8)).unwrap();
+                } else {
+                    cut_connection(c, cut);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn b792_cut_request_h1_to_h1() {
+    h1_cuts(false);
+}
+
+#[test]
+fn b792_cut_request_h1_to_h2() {
+    h1_cuts(true);
+}
+
+#[test]
+fn b792_cut_request_h2_to_h1() {
+    h2_cuts(false);
+}
+
+#[test]
+fn b792_cut_request_h2_to_h2() {
+    h2_cuts(true);
 }
 
 // ここから B-777: ルートの期限の数え方
