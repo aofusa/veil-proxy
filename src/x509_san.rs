@@ -416,7 +416,7 @@ pub(crate) fn parse_idp(value: &[u8]) -> Result<CrlIdp<'_>, &'static str> {
 /// 証明書の CRL 配布点（[`CertCrlScope::crldp`]）のどれかが、失効リストの issuingDistributionPoint の fullName
 /// （[`CrlIdp::full_name`]）を指し得るか（F-379）。確保しない。
 ///
-/// directoryName は [`names_may_match`]、ほかの種類の名前は GeneralName の符号化（タグと中身）の一致で比べる。
+/// directoryName は `names_may_match`、ほかの種類の名前は GeneralName の符号化（タグと中身）の一致で比べる。
 /// rustls-webpki が権限を認めるのは reasons・cRLIssuer の無い配布点の URI だけだが、ここは「指していないと言い切れる」
 /// ときだけ偽を返す: 偽なら呼び手はその失効リストを外し、もっと古い範囲の広いものを使い得る。真でも権限を認めるのは
 /// rustls-webpki で、認めなければ失効の状態が分からないとして断られる。言い切れないのは次のもの:
