@@ -112,6 +112,19 @@ fn normalize_guest_field(name: &[u8], value: &mut Vec<u8>) -> bool {
     true
 }
 
+/// [`normalize_guest_field`] が断った行が、今の表に既にある行か（B-746。表の全部を読んで 1 つだけ変えて戻す往復では、
+/// 受けた値がそのまま並ぶ。HTTP/2 の上流の応答の値は CR・LF・NUL だけを断つので、ほかの制御文字が入っていることがある。
+/// 断ると SDK が panic して応答が 503 になる）。新しく持ち込む値と、CR・LF・NUL・token でない名前（B-318）はいつも断る
+#[cold]
+#[inline(never)]
+fn is_current_row(state: &HostState, map_type: i32, name: &[u8], value: &[u8]) -> bool {
+    let n = name.strip_prefix(b":").unwrap_or(name);
+    crate::http_utils::is_valid_header_name(n)
+        && crate::http_utils::is_valid_header_value(value)
+        && get_headers(state, map_type)
+            .is_some_and(|t| t.iter().any(|(k, v)| k == name && v == value))
+}
+
 /// ゲストが `name` を書く前に呼ぶ（B-746）。枠付け・接続のヘッダなら、触れる前の行を控える（段の出口で戻す。
 /// [`crate::wasm::context::SavedFraming`]）。ほかの名前は長さの分岐 1 つ（同じ長さの名前だけ比較 1〜2 回）で抜ける。
 /// トレーラの表は枠付けに使わないので見ない
@@ -396,7 +409,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Some(h) => h,
                 None => return PROXY_RESULT_PARSE_FAILURE,
             };
-            if !headers.iter_mut().all(|(k, v)| normalize_guest_field(k, v)) {
+            if !headers.iter_mut().all(|(k, v)| {
+                normalize_guest_field(k, v) || is_current_row(caller.data(), map_type, k, v)
+            }) {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
             // B-408: 読んだ組をそのまま戻す往復では疑似ヘッダも並ぶ。今と同じ値なら受け付けて保持しない
@@ -412,20 +427,15 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
             // Set headers
             let state = caller.data_mut();
-            // B-746: 置き換える前か後の表に枠付け・接続のヘッダがあれば、元の行を控える
-            let framing = |t: &[(Vec<u8>, Vec<u8>)]| t.iter().any(|(k, _)| is_framing_name(k));
             match map_type {
                 HTTP_REQUEST_HEADERS => {
-                    if framing(&headers) || framing(&state.http_ctx.request_headers) {
-                        state.http_ctx.note_request_framing();
-                    }
+                    // B-746: 枠付け・接続の行を変える置き換えなら、元の行を控える
+                    state.http_ctx.note_request_framing_table(&headers);
                     state.http_ctx.replace_request_headers(headers);
                     state.http_ctx.request_headers_modified = true;
                 }
                 HTTP_RESPONSE_HEADERS => {
-                    if framing(&headers) || framing(&state.http_ctx.response_headers) {
-                        state.http_ctx.note_response_framing_table(&headers);
-                    }
+                    state.http_ctx.note_response_framing_table(&headers);
                     state.http_ctx.response_headers = headers;
                     state.http_ctx.response_headers_modified = true;
                 }
@@ -625,7 +635,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Some(v) => v.into_bytes(),
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
-            if !normalize_guest_field(key.as_bytes(), &mut value) {
+            if !normalize_guest_field(key.as_bytes(), &mut value)
+                && !is_current_row(caller.data(), map_type, key.as_bytes(), &value)
+            {
                 return PROXY_RESULT_BAD_ARGUMENT;
             }
             // B-408: 疑似ヘッダは今と同じ値に置くことだけを受け付ける（何も変えない）

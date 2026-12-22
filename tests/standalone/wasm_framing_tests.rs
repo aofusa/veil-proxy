@@ -5,6 +5,9 @@
 //!   `keep-alive`・`proxy-connection`・`te`・`trailer`・`upgrade`（足す）は届かず、上流・クライアントが受けるのは元の行と本文。
 //!   要求の本文は「次の要求」の形にしてあり、枠付けがずれれば上流が 1 つ多く要求を受ける（要求の密輸）。同じ接続で 2 つ続けて送り、
 //!   続く応答がずれないことも見る
+//! - 表の全部の置き換え（`proxy_set_header_map_pairs`）・上流の応答が chunked のとき・Pause して `http_call` の応答で再開する
+//!   段でも同じ
+//! - 要求の `te: trailers` だけは届く（gRPC の要求に直すフィルタ。HTTP/2 の上流だけ）
 //! - 書いた値はその段の中で読める（読んだ値を `x-seen` として届ける）。後のフィルタが見るのは元の行
 //! - 本文を替えるために `content-length` を消すフィルタは今までどおり働く（要求・応答）
 //! - 応答の `connection: close` は閉じる求め: HTTP/1.1 は `Connection: close` を 1 つ書いて veil が閉じ、HTTP/2・HTTP/3 は
@@ -29,6 +32,10 @@ enum Op {
     Add(&'static str, &'static [u8]),
     Rep(&'static str, &'static [u8]),
     Del(&'static str),
+    /// 表の全部をこの組に置き換える（`proxy_set_header_map_pairs`）
+    Pairs(&'static [(&'static str, &'static str)]),
+    /// 表の全部を読んで、そのまま戻す
+    RoundTrip,
     /// ヘッダの値を読んで `x-seen` として足す（無ければ `-none-`）
     See(&'static str),
 }
@@ -61,6 +68,14 @@ fn module(req: &[Op], resp: &[Op], new_body: bool) -> String {
                     "(drop (call $del (i32.const {map}) {}))\n",
                     put(k.as_bytes())
                 ),
+                Pairs(rows) => format!(
+                    "(drop (call $set_pairs (i32.const {map}) {}))\n",
+                    put(&serialize(rows))
+                ),
+                RoundTrip => format!(
+                    "(drop (call $get_pairs (i32.const {map}) (i32.const 0) (i32.const 4)))\n\
+                     (drop (call $set_pairs (i32.const {map}) (i32.load (i32.const 0)) (i32.load (i32.const 4))))\n"
+                ),
                 See(k) => format!("(call $see (i32.const {map}) {})\n", put(k.as_bytes())),
             });
         }
@@ -89,6 +104,10 @@ fn module(req: &[Op], resp: &[Op], new_body: bool) -> String {
     (func $del (param i32 i32 i32) (result i32)))
   (import "env" "proxy_set_buffer_bytes"
     (func $setbuf (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_header_map_pairs"
+    (func $get_pairs (param i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_header_map_pairs"
+    (func $set_pairs (param i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
   {data}
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
@@ -108,6 +127,89 @@ fn module(req: &[Op], resp: &[Op], new_body: bool) -> String {
   {body}
 )"#
     )
+}
+
+/// Proxy-Wasm ABI のヘッダの表（組の数・名前と値の長さの表・NUL 終端のデータ）
+fn serialize(rows: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = (rows.len() as u32).to_le_bytes().to_vec();
+    for (k, v) in rows {
+        out.extend((k.len() as u32).to_le_bytes());
+        out.extend((v.len() as u32).to_le_bytes());
+    }
+    for (k, v) in rows {
+        out.extend(k.bytes().chain([0]).chain(v.bytes()).chain([0]));
+    }
+    out
+}
+
+/// 要求ヘッダと応答ヘッダの段で、枠付けのヘッダを書いてから上流 `hold` へ `http_call` を出して Pause し、その応答の
+/// コールバックで枠付けのヘッダをもう 1 度書いて再開するモジュール（要求: `content-length` を `0`、応答: `2` を足す）
+const PAUSE: &str = r#"(module
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_replace_header_map_value"
+    (func $rep (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "content-length")
+  (data (i32.const 32) "hold")
+  (data (i32.const 40) "0")
+  (data (i32.const 48) "2")
+  (data (i32.const 56) "x-seen")
+  (global $map (mut i32) (i32.const 0))
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func $pause (param $m i32) (result i32)
+    (global.set $map (local.get $m))
+    (drop (call $rep (local.get $m) (i32.const 16) (i32.const 14) (i32.const 40) (i32.const 1)))
+    (call $http_call (i32.const 32) (i32.const 4) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))
+    (if (result i32) (then unreachable) (else (i32.const 1))))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (call $pause (i32.const 0)))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (call $pause (i32.const 2)))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (drop (call $add (global.get $map) (i32.const 16) (i32.const 14) (i32.const 48) (i32.const 1)))
+    (drop (call $add (global.get $map) (i32.const 56) (i32.const 6) (i32.const 48) (i32.const 1)))
+    (drop (call $continue (select (i32.const 1) (i32.const 0) (global.get $map)))))
+)"#;
+
+/// 本文を chunked で返す HTTP/1.1 の上流（要求は本文の無い GET だけ）
+fn spawn_chunked_upstream() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    while let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        buf.drain(..i + 4);
+                        if s.write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                              2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    match s.read(&mut tmp) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    port
 }
 
 /// 要求の本文（枠付けがずれると、上流には次の要求に見える）
@@ -162,6 +264,19 @@ const REQUESTS: &[(&str, &[Op], &str)] = &[
         "chunked",
     ),
     (
+        "/q/pairs",
+        &[
+            Pairs(&[
+                ("host", "localhost"),
+                ("content-length", "0"),
+                ("transfer-encoding", "chunked"),
+            ]),
+            See("content-length"),
+        ],
+        "0",
+    ),
+    ("/q/round", &[RoundTrip, See("content-length")], ""),
+    (
         "/q/conn",
         &[
             Rep("connection", b"close, x-ok"),
@@ -173,6 +288,31 @@ const REQUESTS: &[(&str, &[Op], &str)] = &[
             See("upgrade"),
         ],
         "h2c",
+    ),
+];
+
+/// 要求の `te` を書くフィルタ（gRPC の要求に直す形）: 経路・すること・h2c の上流に届く `te`
+const TE: &[(&str, &[Op], bool)] = &[
+    (
+        "/te/add",
+        &[
+            Rep("content-type", b"application/grpc"),
+            Rep("te", b" Trailers"),
+        ],
+        true,
+    ),
+    (
+        "/te/gzip",
+        &[Rep("content-type", b"application/grpc"), Rep("te", b"gzip")],
+        false,
+    ),
+    (
+        "/te/list",
+        &[
+            Rep("content-type", b"application/grpc"),
+            Rep("te", b"trailers, deflate"),
+        ],
+        false,
     ),
 ];
 
@@ -207,6 +347,19 @@ const RESPONSES: &[(&str, &[Op], &str)] = &[
         "chunked",
     ),
     (
+        "/r/pairs",
+        &[
+            Pairs(&[
+                ("content-length", "2"),
+                ("transfer-encoding", "chunked"),
+                ("te", "trailers"),
+            ]),
+            See("content-length"),
+        ],
+        "2",
+    ),
+    ("/r/round", &[RoundTrip, See("content-length")], "5"),
+    (
         "/r/conn",
         &[
             Rep("connection", b"x-foo"),
@@ -229,6 +382,8 @@ struct Env {
     ports: Ports,
     veil: VeilProcess,
     seen: Arc<Mutex<Vec<UpstreamSeen>>>,
+    /// h2c の上流が受けたもの
+    h2c_seen: Arc<Mutex<Vec<H2UpstreamSeen>>>,
 }
 
 fn start() -> Env {
@@ -236,7 +391,9 @@ fn start() -> Env {
     let ports = Ports::alloc();
     let (up, seen) =
         spawn_recording_upstream(|_| (200, "X-Up: 1\r\n".to_string(), b"hello".to_vec()));
-    let (h2c, _) = spawn_recording_h2c_upstream();
+    let (h2c, h2c_seen) = spawn_recording_h2c_upstream();
+    let chunked = spawn_chunked_upstream();
+    let (hold, _) = spawn_recording_upstream(|_| (200, String::new(), Vec::new()));
     std::fs::write(dir.path().join("f.txt"), "hello").unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let mut c = listeners_toml(ports, &cert, &key);
@@ -255,10 +412,12 @@ fn start() -> Env {
                  allow_request_headers_write = true\nallow_response_headers_read = true\n\
                  allow_response_headers_write = true\nallow_request_body_read = {body}\n\
                  allow_request_body_write = {body}\n\
-                 allow_response_body_read = {body}\nallow_response_body_write = {body}\n",
+                 allow_response_body_read = {body}\nallow_response_body_write = {body}\n\
+                 allow_http_calls = {}\n",
                 tp(&wat),
                 // 使い回すインスタンスと要求ごとに作るインスタンスの両方
                 n % 2 == 0,
+                m.contains("proxy_http_call"),
                 body = m.contains("proxy_on_request_body"),
             ));
             names.push(format!("\"m{n}\""));
@@ -284,12 +443,23 @@ fn start() -> Env {
     }
     for (path, action) in [
         ("/c/h1", proxy.clone()),
-        ("/c/h2", to_h2c),
+        ("/c/h2", to_h2c.clone()),
         ("/c/mem", file("memory")),
         ("/c/send", file("sendfile")),
     ] {
         add(path, &[module(&[], CLOSE, false)], &action);
     }
+    for (path, ops, _) in TE {
+        add(path, &[module(ops, &[], false)], &to_h2c);
+    }
+    add("/te/del", &[module(&[Del("te")], &[], false)], &to_h2c);
+    add("/te/h1", &[module(TE[0].1, &[], false)], &proxy);
+    add(
+        "/k/len",
+        &[module(&[], &[Rep("content-length", b"4000")], false)],
+        &format!("type = \"Proxy\"\nurl = \"http://127.0.0.1:{chunked}\""),
+    );
+    add("/pause", &[PAUSE.to_string()], &proxy);
     add(
         "/chain",
         &[
@@ -334,6 +504,9 @@ fn start() -> Env {
     );
     add("/up/none", &[module(&[], &[], false)], &proxy);
     add("/plain", &[module(&[], &[], false)], &proxy);
+    c.push_str(&format!(
+        "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n"
+    ));
     c.push_str(&routes);
     let veil = spawn_config(dir.path(), ports, &c);
     Env {
@@ -341,6 +514,7 @@ fn start() -> Env {
         ports,
         veil,
         seen,
+        h2c_seen,
     }
 }
 
@@ -408,10 +582,16 @@ fn h1_exchange(
         loop {
             if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 let r = parse_http1_response(&buf[..end + 4]).unwrap();
-                let len: usize = values(&r, "content-length")
-                    .first()
-                    .map_or(0, |v| v.parse().unwrap());
-                if buf.len() >= end + 4 + len {
+                let len: Option<usize> = if values(&r, "transfer-encoding").is_empty() {
+                    let len = values(&r, "content-length");
+                    Some(len.first().map_or(0, |v| v.parse().unwrap()))
+                } else {
+                    // chunked の本文は小さいので、終わりのチャンクを探すだけでよい（本文は書かれたとおりのバイト列）
+                    let body = &buf[end + 4..];
+                    let last = |w: &[u8]| w == b"\r\n0\r\n\r\n";
+                    body.windows(7).position(last).map(|i| i + 7)
+                };
+                if let Some(len) = len.filter(|len| buf.len() >= end + 4 + len) {
                     let body = buf[end + 4..end + 4 + len].to_vec();
                     buf.drain(..end + 4 + len);
                     out.push(HttpResponse { body, ..r });
@@ -484,6 +664,54 @@ fn run_requests(proto: Proto) {
                 assert!(read.is_empty() || got == [*read], "{what}: {u:?}");
             }
         }
+    }
+    // Pause して `http_call` の応答で再開する段も、出口で元の行に戻る
+    for r in e.post(proto, "/pause", SMUGGLED, false) {
+        let what = format!("{proto:?} pause: {:?}\n{}", r.headers, e.veil.log());
+        assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "{what}");
+        assert_eq!(values(&r, "x-seen"), ["2"], "{what}");
+        let len = values(&r, "content-length");
+        assert!(
+            len == ["5"] || (len.is_empty() && proto != Proto::H1),
+            "{what}"
+        );
+    }
+    let seen = e.take();
+    assert_eq!(seen.len(), 2, "{proto:?}: {seen:?}");
+    for u in &seen {
+        assert_framed(u, SMUGGLED, "pause");
+        assert_eq!(head_values(&u.head, "x-seen"), ["2"], "{u:?}");
+    }
+    // `te: trailers` ちょうどだけ、HTTP/2 の上流へ届く（消したら消えたまま）。HTTP/1.1 の上流へは出ない
+    for (path, te) in TE
+        .iter()
+        .map(|&(p, _, te)| (p, te))
+        .chain([("/te/del", false)])
+    {
+        let sent: &[(&str, &str)] = if path == "/te/del" {
+            &[("te", "trailers"), ("content-type", "application/grpc")]
+        } else {
+            &[]
+        };
+        let r = fetch(proto, e.ports, "POST", path, sent, b"abc");
+        assert_eq!(r.status, 200, "{proto:?} {path}\n{}", e.veil.log());
+        let seen = std::mem::take(&mut *e.h2c_seen.lock().unwrap());
+        assert_eq!(seen.len(), 1, "{proto:?} {path}: {seen:?}");
+        let got: Vec<&str> = seen[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "te")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let want: &[&str] = if te { &["trailers"] } else { &[] };
+        assert_eq!(got, want, "{proto:?} {path}: {seen:?}");
+        assert_eq!((seen[0].body_len, seen[0].complete), (3, true));
+    }
+    e.post(proto, "/te/h1", SMUGGLED, false);
+    let seen = e.take();
+    assert_eq!(seen.len(), 2, "{proto:?}: {seen:?}");
+    for u in &seen {
+        assert_framed(u, SMUGGLED, "te on an HTTP/1.1 upstream");
     }
     // 後のフィルタが見るのは元の行（前のフィルタの値ではない）
     e.post(Proto::H1, "/chain", SMUGGLED, false);
@@ -560,6 +788,25 @@ fn run_responses(proto: Proto) {
                 r.headers
             );
             assert_eq!(values(&r, "x-seen"), [*read], "{what}");
+        }
+    }
+    // 上流の応答が chunked: フィルタの `content-length` は届かず、本文は最後まで届く
+    for r in get("/k/len") {
+        let what = format!("{proto:?} chunked upstream: {:?}", r.headers);
+        assert_eq!(r.status, 200, "{what}");
+        assert!(values(&r, "content-length").is_empty(), "{what}");
+        if proto == Proto::H1 {
+            assert_eq!(values(&r, "transfer-encoding"), ["chunked"], "{what}");
+            let mut wire = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+            wire.extend_from_slice(&r.body);
+            assert_eq!(
+                parse_http1_response(&wire).unwrap().body,
+                b"hello",
+                "{what}"
+            );
+        } else {
+            assert_eq!(r.body, b"hello", "{what}");
+            hop(&r, &what);
         }
     }
     // 閉じる求め（転送する応答の書き手ごと）

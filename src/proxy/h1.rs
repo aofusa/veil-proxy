@@ -1323,7 +1323,7 @@ pub(super) async fn handle_requests(
                                 None
                             };
                             let body_read = full_body.is_some();
-                            let wasm_result = match full_body {
+                            let mut wasm_result = match full_body {
                                 Some(body) => {
                                     wasm_engine
                                         .on_request_with_body_async(
@@ -1352,6 +1352,19 @@ pub(super) async fn handle_requests(
                                 }
                             };
 
+                            // B-746: フィルタが `upgrade` を消したら、トンネルにせず普通の要求として続ける（壊れた chunked は
+                            // 400 のローカル応答に替わり、下の枝が書いて閉じる）。Wasm のルートの WebSocket の要求だけ
+                            if is_websocket
+                                && cancel_upgrade(
+                                    &mut wasm_result,
+                                    &mut initial_body,
+                                    content_length,
+                                    is_chunked,
+                                    &mut pipelined,
+                                )
+                            {
+                                is_websocket = false;
+                            }
                             match wasm_result {
                                 crate::wasm::FilterResult::Continue {
                                     headers: modified_headers,
@@ -1362,55 +1375,10 @@ pub(super) async fn handle_requests(
                                     // F-43/F-168: 所有権ムーブで変換（deep copy しない）。
                                     // `Bytes::from(Vec<u8>)` はバッファの所有権を引き継ぐだけで
                                     // memcpy を伴わない。
-                                    let headers: Vec<(Bytes, Bytes)> = modified_headers
+                                    modified_headers
                                         .into_iter()
                                         .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
-                                        .collect();
-                                    // B-746: フィルタが `upgrade` を消したら、トンネルにせず普通の要求として上流へ渡す
-                                    // （Wasm のルートの WebSocket の要求だけが見る）
-                                    if is_websocket
-                                        && !headers
-                                            .iter()
-                                            .any(|(k, _)| k.eq_ignore_ascii_case(b"upgrade"))
-                                    {
-                                        is_websocket = false;
-                                        // トンネルの要求は本文の後ろを切り分けていない（上流へそのまま渡すと、経路と検査を
-                                        // 通していない次の要求になる。B-129・F-236 の再走査の F1 と同じ切り方）
-                                        match split_after_body(
-                                            &mut initial_body,
-                                            content_length,
-                                            is_chunked,
-                                        ) {
-                                            Some(rest) => pipelined = rest,
-                                            None => {
-                                                let _ = timeout(
-                                                    WRITE_TIMEOUT,
-                                                    tls_stream
-                                                        .write_all(ERR_MSG_BAD_REQUEST.to_vec()),
-                                                )
-                                                .await;
-                                                log_h1_refusal(
-                                                    &method_bytes,
-                                                    &host_bytes,
-                                                    &path_bytes,
-                                                    &user_agent,
-                                                    0,
-                                                    400,
-                                                    client_ip,
-                                                );
-                                                crate::wasm::on_request_complete_async(
-                                                    &modules_to_apply,
-                                                    400,
-                                                )
-                                                .await;
-                                                return CloseDrain::later(
-                                                    tls_stream,
-                                                    connection_metric,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    headers
+                                        .collect()
                                 }
                                 crate::wasm::FilterResult::LocalResponse(mut resp) => {
                                     // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる。閉じるのは veil なので
@@ -1994,8 +1962,6 @@ pub(super) async fn handle_requests(
 /// 切り分ける（B-746）。`body` に本文だけを残し、後ろ（次の要求）を返す。chunked の形が壊れていれば `None`（400 にする）。
 /// 本文がまだ届き切っていなければ後ろは無い
 #[cfg(feature = "wasm")]
-#[cold]
-#[inline(never)]
 fn split_after_body(
     body: &mut Vec<u8>,
     content_length: usize,
@@ -2013,6 +1979,49 @@ fn split_after_body(
     let rest = BytesMut::from(&body[end..]);
     body.truncate(end);
     Some(rest)
+}
+
+/// トンネルにするつもりだった要求（WebSocket）の要求ヘッダの段の結果を見て、フィルタが `upgrade` を消していれば真を返す
+/// （B-746）。本文の後ろに届いていた次の要求は `pipelined` へ切り分ける（上流へそのまま渡すと、経路と検査を通していない
+/// 次の要求になる）。
+///
+/// chunked の形が壊れていれば、結果を閉じる求めの付いた 400 のローカル応答に替えて偽を返す（呼び出し元はローカル応答の枝で
+/// 書いて閉じる。呼び出し元の `handle_requests` に 400 を書く `.await` を足さないため。足すと、Wasm の無いルートの経路の
+/// コード生成とフューチャの大きさまで変わる）
+#[cfg(feature = "wasm")]
+#[cold]
+#[inline(never)]
+fn cancel_upgrade(
+    result: &mut crate::wasm::FilterResult,
+    body: &mut Vec<u8>,
+    content_length: usize,
+    is_chunked: bool,
+    pipelined: &mut BytesMut,
+) -> bool {
+    let crate::wasm::FilterResult::Continue { headers, .. } = result else {
+        return false;
+    };
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(b"upgrade"))
+    {
+        return false;
+    }
+    match split_after_body(body, content_length, is_chunked) {
+        Some(rest) => {
+            *pipelined = rest;
+            true
+        }
+        None => {
+            *result = crate::wasm::FilterResult::LocalResponse(crate::wasm::LocalResponse {
+                status_code: 400,
+                headers: Vec::new(),
+                body: Vec::new(),
+                close: true,
+            });
+            false
+        }
+    }
 }
 
 #[cfg(all(test, feature = "wasm"))]

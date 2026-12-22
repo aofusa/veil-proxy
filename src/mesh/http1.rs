@@ -3142,6 +3142,64 @@ mod tests {
         });
     }
 
+    /// B-746: 要求ヘッダの段のフィルタが足した `te: trailers` は HTTP/2 の上流に届く（gRPC の要求に直すフィルタ）。
+    /// `te: trailers, deflate` は届かない
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b746_filter_te_trailers_reaches_an_h2_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        crate::runtime::block_on(async move {
+            for (filter, te) in [
+                (fixture::ADD_TE_TRAILERS, &b"trailers"[..]),
+                (fixture::ADD_TE_LIST, b""),
+                (fixture::PASS, b""),
+            ] {
+                let m = fixture::mesh_with(
+                    &[(filter, fixture::PASS)],
+                    Opts {
+                        upstream: Some(testing::h2_upstream(8)),
+                        proto: UpstreamProto::Http2,
+                        ..Opts::default()
+                    },
+                );
+                let rs = h1_exchange(&m.ctx, &[req("GET", "/te")]).await;
+                assert_eq!((rs[0].status, &rs[0].body[..]), (200, &b"hello"[..]));
+                assert_eq!(values(&rs[0].headers, "x-te"), [te]);
+            }
+        });
+    }
+
+    /// B-746: 上流（HTTP/1.1）の応答が chunked のとき、フィルタが足した `content-length`（2 つ）は届かず、クライアントには
+    /// `transfer-encoding: chunked` 1 つと本文の全部が届く
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b746_filter_length_on_a_chunked_response_is_dropped() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        // 応答ごとに上流の接続を張り直す（`connection: close`）。クライアントの接続は保つ
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let m = fixture::mesh_with(
+            &[(fixture::PASS, fixture::LONG_AND_SECOND_LENGTH)],
+            Opts {
+                upstream: Some(testing::upstream(2, Some(REPLY))),
+                ..Opts::default()
+            },
+        );
+        crate::runtime::block_on(async move {
+            for r in h1_exchange(&m.ctx, &[GET, GET]).await {
+                assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]));
+                assert!(values(&r.headers, "content-length").is_empty());
+                assert_eq!(values(&r.headers, "transfer-encoding"), [b"chunked"]);
+            }
+            m
+        });
+    }
+
     /// B-746: 要求ヘッダの段のフィルタが `upgrade` を消した WebSocket の要求は、普通の要求として上流へ渡す（`connection` も
     /// 渡さず、応答の後も接続を保つ）。消さなければアップグレードの要求のまま
     #[cfg(feature = "wasm")]

@@ -801,6 +801,16 @@ pub(crate) mod fixture {
     (drop (call $del (i32.const 0) (i32.const 368) (i32.const 7)))
     (i32.const 0)";
 
+    /// 要求ヘッダの段で `te: trailers` を足す（gRPC の要求に直すフィルタの形。B-746）
+    pub(crate) const ADD_TE_TRAILERS: &str = "
+    (drop (call $rep (i32.const 0) (i32.const 400) (i32.const 2) (i32.const 404) (i32.const 8)))
+    (i32.const 0)";
+
+    /// 要求ヘッダの段で `te: trailers, deflate` を足す（B-746。届かない）
+    pub(crate) const ADD_TE_LIST: &str = "
+    (drop (call $rep (i32.const 0) (i32.const 400) (i32.const 2) (i32.const 404) (i32.const 17)))
+    (i32.const 0)";
+
     /// 応答ヘッダの段で、`transfer-encoding: chunked` を足して `content-length` を消す（B-746）
     pub(crate) const RESPONSE_CHUNKED: &str = "
     (drop (call $add (i32.const 2) (i32.const 336) (i32.const 17) (i32.const 360) (i32.const 7)))
@@ -882,6 +892,8 @@ pub(crate) mod fixture {
   (data (i32.const 368) "upgrade")
   (data (i32.const 376) "connection")
   (data (i32.const 392) "close")
+  (data (i32.const 400) "te")
+  (data (i32.const 404) "trailers, deflate")
   (data (i32.const 2048) "{map}")
   (data (i32.const 2560) "{bad}")
   (data (i32.const 3072) "{close}")

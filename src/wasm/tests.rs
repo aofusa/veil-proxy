@@ -4704,11 +4704,174 @@ mod b746_framing_tests {
         };
         assert_eq!(after(&set, &ws), rows(&ws));
         assert_eq!(after(&set, &[("a", "1")]), rows(&[("a", "1")]));
+        // `upgrade` のほかの行を触っただけなら、`te` も元のまま
+        let te = [("te", "gzip"), ("upgrade", "websocket")];
+        assert_eq!(after(&del, &te), rows(&te[..1]));
         // `connection` だけを消しても元に戻る（アップグレードは止まらない）
         let conn = |t: &mut Rows| t.retain(|(k, _)| k != b"connection");
         let mut out = after(&conn, &ws);
         out.sort();
         assert_eq!(out, rows(&ws));
+    }
+
+    /// 要求の `te`: 値が `trailers` ちょうどなら 1 行だけ届き（gRPC の要求に直すフィルタ）、消したら消したまま。ほかの値は
+    /// 元の行（無ければ無し）に戻る
+    #[test]
+    fn only_te_trailers_is_delivered() {
+        let te = |from: &[(&str, &str)], new: &[&str]| {
+            let mut ctx = with_request(from);
+            ctx.note_request_framing();
+            ctx.request_headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case(b"te"));
+            for v in new {
+                ctx.request_headers
+                    .push((b"TE".to_vec(), v.as_bytes().to_vec()));
+            }
+            ctx.take_request_headers()
+        };
+        let trailers = rows(&[("te", "trailers")]);
+        assert_eq!(te(&[], &["trailers"]), trailers);
+        assert_eq!(te(&[], &["Trailers", "trailers"]), trailers);
+        assert_eq!(te(&[("te", "gzip")], &["trailers"]), trailers);
+        for v in [
+            &["gzip"][..],
+            &["trailers, deflate"],
+            &["trailers;q=1"],
+            &["trailers", "gzip"],
+            &[""],
+        ] {
+            assert_eq!(te(&[], v), rows(&[]), "{v:?}");
+            assert_eq!(te(&[("te", "trailers")], v), trailers, "{v:?}");
+        }
+        assert_eq!(
+            te(&[("te", "trailers"), ("a", "1")], &[]),
+            rows(&[("a", "1")])
+        );
+    }
+
+    /// ホスト関数（`proxy_*_header_map_*`）を要求・応答の表に直に呼ぶ
+    struct Host {
+        store: wasmtime::Store<crate::wasm::HostState>,
+        instance: wasmtime::Instance,
+    }
+
+    impl Host {
+        fn new(request: Rows, response: Rows) -> Self {
+            let engine = crate::wasm::build_conformance_test_engine().unwrap();
+            let linker = crate::wasm::build_conformance_test_linker(&engine).unwrap();
+            let wat = include_str!("../../tests/fixtures/wasm/abi_harness.wat");
+            let module = wasmtime::Module::new(&engine, wat).unwrap();
+            let caps = ModuleCapabilities {
+                allow_request_headers_read: true,
+                allow_request_headers_write: true,
+                allow_response_headers_read: true,
+                allow_response_headers_write: true,
+                ..Default::default()
+            };
+            let mut ctx = HttpContext::new(1, caps);
+            ctx.set_request(Arc::from("GET"), Arc::from("/"), request, Arc::from(""));
+            ctx.set_response(200, response);
+            let mut store = wasmtime::Store::new(&engine, crate::wasm::HostState::new(ctx));
+            let instance =
+                futures::executor::block_on(linker.instantiate_async(&mut store, &module)).unwrap();
+            Host { store, instance }
+        }
+
+        fn ctx(&mut self) -> &mut HttpContext {
+            &mut self.store.data_mut().http_ctx
+        }
+
+        /// `func` を呼ぶ。`args` は表の種類の後の引数で、バイト列はメモリに置いてポインタと長さにする
+        fn call(&mut self, func: &str, map: i32, args: &[&[u8]]) -> i32 {
+            let memory = self.instance.get_memory(&mut self.store, "memory").unwrap();
+            let mut params = vec![wasmtime::Val::I32(map)];
+            let mut at = 0x2000usize;
+            for a in args {
+                memory.write(&mut self.store, at, a).unwrap();
+                params.push(wasmtime::Val::I32(at as i32));
+                params.push(wasmtime::Val::I32(a.len() as i32));
+                at += 0x1000;
+            }
+            let f = self.instance.get_func(&mut self.store, func).unwrap();
+            let mut out = [wasmtime::Val::I32(-1)];
+            futures::executor::block_on(f.call_async(&mut self.store, &params, &mut out)).unwrap();
+            out[0].unwrap_i32()
+        }
+
+        fn set_pairs(&mut self, map: i32, r: &Rows) -> i32 {
+            let raw = crate::wasm::host::abi::serialize_headers(r);
+            self.call("test_proxy_set_header_map_pairs", map, &[&raw])
+        }
+    }
+
+    /// 表の全部を読んで 1 つだけ変えて戻す往復（SDK の `set_http_request_headers`・`set_http_response_headers`）は、枠付けの
+    /// 行を変えていなければ控えを取らない（要求ごとの確保を足さない）。変えた往復は控えを取り、元の行に戻る
+    #[test]
+    fn a_round_trip_saves_nothing_unless_framing_rows_change() {
+        use crate::wasm::{HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS};
+        let from = rows(&[("content-length", "5"), ("a", "1"), ("connection", "close")]);
+        for map in [HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS] {
+            let mut h = Host::new(from.clone(), from.clone());
+            let take = |h: &mut Host| {
+                let s = RequestSessions::default();
+                let t = if map == HTTP_REQUEST_HEADERS {
+                    h.ctx().take_request_headers()
+                } else {
+                    h.ctx().take_response_headers(Some(&s))
+                };
+                (t, s.close_requested())
+            };
+            let mut same = from.clone();
+            same.insert(1, (b"x-ok".to_vec(), b"1".to_vec()));
+            assert_eq!(h.set_pairs(map, &same), 0);
+            assert!(!h.ctx().has_saved_framing(), "map {map}");
+            assert_eq!(take(&mut h), (same.clone(), false), "map {map}");
+
+            let mut h = Host::new(from.clone(), from.clone());
+            same[0].1 = b"9".to_vec();
+            assert_eq!(h.set_pairs(map, &same), 0);
+            assert!(h.ctx().has_saved_framing(), "map {map}");
+            let (mut got, close) = take(&mut h);
+            got.sort();
+            let mut want = from.clone();
+            want.push((b"x-ok".to_vec(), b"1".to_vec()));
+            want.sort();
+            assert_eq!((got, close), (want, false), "map {map}");
+        }
+    }
+
+    /// 受けた値に制御文字があっても（HTTP/2 の上流の応答の値は CR・LF・NUL だけを断つ）、読んだとおりに戻す往復は通る。
+    /// 新しく持ち込む値・ほかの名前へ写した値・足す行は断り、表は変わらない
+    #[test]
+    fn a_received_value_with_a_control_character_can_be_written_back() {
+        use crate::wasm::{HTTP_RESPONSE_HEADERS, PROXY_RESULT_BAD_ARGUMENT};
+        const REPLACE: &str = "test_proxy_replace_header_map_value";
+        const ADD: &str = "test_proxy_add_header_map_value";
+        let from = rows(&[("x-up", "a\x01b"), ("a", "1"), ("x-nl", "a\nb")]);
+        let map = HTTP_RESPONSE_HEADERS;
+        let mut h = Host::new(vec![], from.clone());
+        let mut back = from[..2].to_vec();
+        back.push((b"x-ok".to_vec(), b"1".to_vec()));
+        for bad in [
+            rows(&[("x-up", "a\x02b")]),
+            rows(&[("x-new", "a\x01b")]),
+            // 改行はもう表にあっても断る
+            from.clone(),
+        ] {
+            assert_eq!(h.set_pairs(map, &bad), PROXY_RESULT_BAD_ARGUMENT, "{bad:?}");
+            assert_eq!(h.ctx().response_headers, from);
+        }
+        assert_eq!(h.call(REPLACE, map, &[b"x-up", b"a\x01b"]), 0);
+        assert_eq!(
+            h.call(REPLACE, map, &[b"a", b"a\x01b"]),
+            PROXY_RESULT_BAD_ARGUMENT
+        );
+        assert_eq!(
+            h.call(ADD, map, &[b"x-up", b"a\x01b"]),
+            PROXY_RESULT_BAD_ARGUMENT
+        );
+        assert_eq!(h.set_pairs(map, &back), 0);
+        assert_eq!(h.ctx().response_headers, back);
     }
 
     /// 応答: 元の行に戻し、フィルタが書いた `connection: close` だけを閉じる求めとして要求の並びに置く
@@ -4833,6 +4996,8 @@ mod b746_framing_tests {
     }
 
     impl Drop for Fixture {
+        // 理由付き allow: テストのフィクスチャの片付け（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -4840,6 +5005,8 @@ mod b746_framing_tests {
 
     /// 要求ヘッダ・要求本文の段の本体（WAT）が `headers`・`body` のモジュール 1 つのエンジン。`(call $len)` は要求ヘッダの
     /// `content-length` を `9` に替える
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
     fn build(headers: &str, body: &str, reuse: bool, policy: FailurePolicy) -> Fixture {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4864,8 +5031,6 @@ mod b746_framing_tests {
   (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) {body})
 )"#
         );
-        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
-        #[allow(clippy::disallowed_methods)]
         std::fs::write(&path, wat).unwrap();
         let config = WasmConfig {
             enabled: true,

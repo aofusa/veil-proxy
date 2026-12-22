@@ -296,6 +296,7 @@ pub(crate) fn h1_upstream(n: usize) -> SocketAddr {
 /// - パスが `/trailers` で始まる: 応答の後にトレーラ（`x-trailer: 1`）の HEADERS で終える（本文を持たない応答にも）
 /// - パスが `/reset` で始まる: 応答の後に RST_STREAM(INTERNAL_ERROR) で終える（本文を持たない応答にも）
 /// - パスが `/stream` で始まる: 長さの無い 200 に本文 `hello` の DATA を送り、ストリームを終えない（流し続ける上流）
+/// - パスが `/te` で始まる: 受けた要求の `te` の値（無ければ空）を `x-te` に載せる（B-746）
 /// - パスが `/cl/` で始まる: `content-length` を `/cl/agree`（`5` を 2 つ）・`/cl/list`（`5, 5`）・`/cl/differ`（`5` と `6`）・
 ///   `/cl/bad`（`abc`）にする（R8-2）
 pub(crate) fn h2_upstream(n: usize) -> SocketAddr {
@@ -391,6 +392,10 @@ fn serve_h2_upstream(mut s: std::net::TcpStream) {
                 }
                 if status == b"200" {
                     resp.push((&b"content-type"[..], &b"text/plain"[..], false));
+                }
+                let te = field(b"te");
+                if has(b"/te") {
+                    resp.push((&b"x-te"[..], te.as_slice(), false));
                 }
                 let Ok(block) = henc.encode(&resp) else {
                     return;
