@@ -407,7 +407,7 @@ pub(crate) fn handle_completion(token: u64) {
 /// 眠って見直すのは、FreeBSD の AIO の完了を期限つきで待つ syscall では期限を守れないため: カーネルは、プロセスの
 /// どの AIO の要求が終わっても起き、渡した期限の全部で初めから眠り直す（ほかのワーカーが AIO を終え続けるプロセスでは、
 /// 待ちが上限で終わらない）。
-/// 眠りは `server::cap_safe_sleep`（Capsicum の capability mode では `std::thread::sleep` の `clock_nanosleep` が
+/// 眠りは `runtime::cap_safe_sleep`（Capsicum の capability mode では `std::thread::sleep` の `clock_nanosleep` が
 /// `ECAPMODE` で失敗して panic する。`select(2)` で眠る）。
 ///
 /// スレッドの終わりの破棄の中から呼ばれ、表が先に破棄されていたら何もしない（表の `Drop` が漏らした後）。
@@ -424,7 +424,7 @@ pub(crate) fn drain_detached(drain: Duration) {
             ftlog::debug!("shutdown: left {left} in-flight AIO operations allocated");
             return;
         }
-        crate::server::cap_safe_sleep(Duration::from_millis(1));
+        crate::runtime::cap_safe_sleep(Duration::from_millis(1));
     }
 }
 
@@ -1171,7 +1171,7 @@ mod tests {
         Ok(())
     }
 
-    /// 取り消した op が終わるまで `aio_error` で見直し（`server::cap_safe_sleep` で 1 ミリ秒ずつ眠る。約 2 秒まで）、
+    /// 取り消した op が終わるまで `aio_error` で見直し（`runtime::cap_safe_sleep` で 1 ミリ秒ずつ眠る。約 2 秒まで）、
     /// `aio_return` で回収する（停止の回収 `drain_detached` と同じ呼び出しの並び）
     fn reap_plain(
         cb: &mut libc::aiocb,
@@ -1192,7 +1192,7 @@ mod tests {
                     errno: libc::EINPROGRESS,
                 });
             }
-            crate::server::cap_safe_sleep(Duration::from_millis(1));
+            crate::runtime::cap_safe_sleep(Duration::from_millis(1));
         }
         // 取り消した op の `aio_return` は -1 を返す（errno は `ECANCELED`）。capability mode で断られた（`ECAPMODE`）
         // ときだけを失敗にする
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     /// B-730: データプレーンの AIO の呼び出し（`aio_read`・Future の drop の `aio_cancel`）と、停止の回収
-    /// （`drain_detached` の `aio_error`・`aio_return`・`server::cap_safe_sleep`）が、Capsicum の capability mode で断られない
+    /// （`drain_detached` の `aio_error`・`aio_return`・`runtime::cap_safe_sleep`）が、Capsicum の capability mode で断られない
     /// （`ECAPMODE` にならない）。capability mode の前に投げた要求（1 番）と、中で投げた要求（2 番）の両方を見る。
     /// `cap_enter` は戻せないので fork した子で確かめる（`security::capsicum` の capability mode の試験と同じ形）。
     /// 子は通知なしの素の libc の呼び出しだけを使い（ランタイムの kqueue を通さない）、開く fd はパイプと socketpair の
@@ -1331,8 +1331,7 @@ mod tests {
             return;
         }
         assert_eq!(
-            code,
-            0,
+            code, 0,
             "B-730 (capability mode): an AIO call of the data plane or the shutdown drain \
              failed in capability mode: {line}"
         );
