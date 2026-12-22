@@ -2115,12 +2115,43 @@ mod tests {
         true
     }
 
+    /// `fd` の送受信バッファを 212,992 バイトにする。上限を超える値を断る OS では、半分ずつ下げる
+    fn widen_buffers(fd: libc::c_int) {
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let mut size: libc::c_int = 212_992;
+            loop {
+                // SAFETY: fd は呼び出し側が開いている有効なソケット。size は呼び出しの間生きている c_int で、長さはその大きさ
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&size as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let e = std::io::Error::last_os_error();
+                assert!(size > 16 * 1024, "setsockopt({size}): {e}");
+                size /= 2;
+            }
+        }
+    }
+
     /// (クライアント側の非ブロッキング `TcpStream`, サーバ側の同期 `UnixStream`)。
     fn pair() -> (TcpStream, UnixStream) {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: fds は 2 要素の有効な配列。
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         assert_eq!(rc, 0);
+        // B-836: AF_UNIX の送受信バッファの既定は、BSD・macOS では 8 KiB（Linux は約 208 KiB）。Linux の既定の大きさに
+        // そろえる（試験の筋書きは、片方が読まずに書いた分がバッファに収まることを前提にし得る）。書き込みの失敗・停止を
+        // 作る試験（B-793）は [`B793Io`] で作るので、大きさに依らない
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            fds.into_iter().for_each(widen_buffers);
+        }
         // SAFETY: socketpair が返した有効な fd。
         unsafe {
             let fl = libc::fcntl(fds[0], libc::F_GETFL);
@@ -3341,8 +3372,85 @@ mod tests {
         p
     }
 
+    /// B-836: 読み取りを別のスレッドで回す、偽の上流の接続。偽の上流が大きい塊を書いている間も veil の返事を読み続ける
+    /// ので、veil の書き込みが止まらず、ソケットのバッファの大きさに依らずに両側が進む
+    struct B836Pumped {
+        s: UnixStream,
+        rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        chunk: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl B836Pumped {
+        // 理由付き allow: テストの模擬上流サーバの読み取りスレッド（データプレーンではない）
+        #[allow(clippy::disallowed_methods)]
+        fn new(s: UnixStream) -> Self {
+            let mut r = s.try_clone().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let got = match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => Ok(buf[..n].to_vec()),
+                        Err(e) => Err(e),
+                    };
+                    let failed = got.is_err();
+                    if tx.send(got).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            Self {
+                s,
+                rx,
+                chunk: Default::default(),
+            }
+        }
+    }
+
+    impl Read for B836Pumped {
+        /// 読み取りの期限は [`B790_LIMIT`]
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                let n = self.chunk.read(out)?;
+                if n > 0 || out.is_empty() {
+                    return Ok(n);
+                }
+                match self.rx.recv_timeout(B790_LIMIT) {
+                    Ok(got) => self.chunk = std::io::Cursor::new(got?),
+                    Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                    Err(RecvTimeoutError::Timeout) => {
+                        return Err(std::io::ErrorKind::TimedOut.into())
+                    }
+                }
+            }
+        }
+    }
+
+    impl Write for B836Pumped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.s.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.s.flush()
+        }
+    }
+
+    impl Drop for B836Pumped {
+        /// 読み取りのスレッドが複製した fd を持っているので、閉じるだけでは接続が切れない
+        fn drop(&mut self) {
+            let _ = self.s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn b836_peer(s: UnixStream) -> Peer<B836Pumped> {
+        Peer::start(B836Pumped::new(s), &[])
+    }
+
     /// 応答の見出しだけを `out` に足す
-    fn b790_head(p: &mut Peer, out: &mut Vec<u8>, id: u32) {
+    fn b790_head(p: &mut Peer<impl Read + Write>, out: &mut Vec<u8>, id: u32) {
         let block = p.henc.encode(&[(b":status", b"200", false)]).unwrap();
         p.enc
             .encode_headers_into(out, id, &block, false, true, None);
@@ -3361,7 +3469,7 @@ mod tests {
     }
 
     /// `out` を送り、アクターが全部のフレームを処理する（PING の返事）までに届いたフレームを返す
-    fn b790_exchange(p: &mut Peer, mut out: Vec<u8>) -> Vec<Frame> {
+    fn b790_exchange(p: &mut Peer<impl Read + Write>, mut out: Vec<u8>) -> Vec<Frame> {
         out.extend_from_slice(&p.enc.encode_ping(b"b790sync", false));
         p.s.write_all(&out).unwrap();
         let mut seen = Vec::new();
@@ -3388,7 +3496,7 @@ mod tests {
     }
 
     /// 相手が閉じるまで読み捨てる
-    fn b790_drain(p: &mut Peer) {
+    fn b790_drain(p: &mut Peer<impl Read + Write>) {
         let mut buf = [0u8; 4096];
         while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
     }
@@ -3682,7 +3790,7 @@ mod tests {
         }
 
         /// WINDOW_UPDATE を 1 つ受けて足す
-        fn wait(&mut self, p: &mut Peer) {
+        fn wait(&mut self, p: &mut Peer<impl Read + Write>) {
             loop {
                 match p.read_frame() {
                     Frame::WindowUpdate {
@@ -3772,7 +3880,8 @@ mod tests {
         }
         let (client, server) = pair();
         let srv = std::thread::spawn(move || {
-            let mut p = b790_peer(server);
+            // B-836: veil は詰め物の分の WINDOW_UPDATE をフレームごとに返し、偽の上流はそれを必要な分しか読まない
+            let mut p = b836_peer(server);
             let id = p.read_headers().0;
             let mut out = Vec::new();
             b790_head(&mut p, &mut out, id);
@@ -4020,7 +4129,9 @@ mod tests {
         }
         let (client, server) = pair();
         let srv = std::thread::spawn(move || {
-            let mut p = b790_peer(server);
+            // B-836: 偽の上流が 4 MiB を書く間に、veil は要求の本文を書く。veil は書き込みを待つ間は読まない（B-833）ので、
+            // 別のスレッドで読み続ける（読まないと、バッファが小さい OS で両側が書き込みで止まる）
+            let mut p = b836_peer(server);
             let ids: Vec<u32> = (0..STREAMS + 2).map(|_| p.read_headers().0).collect();
             let mut out = Vec::new();
             for &id in &ids {
@@ -4163,7 +4274,12 @@ mod tests {
                     p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
                 }
             }
-            p.s.write_all(&out).unwrap();
+            // B-836: veil は超過に気づいた所で GOAWAY を送って閉じる。末尾を書き切る前に閉じられ得る（バッファが小さいほど
+            // 起きやすい）ので、その書き込みの失敗は許す（確かめるのは veil の側の結果）
+            if let Err(e) = p.s.write_all(&out) {
+                use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+                assert!(matches!(e.kind(), BrokenPipe | ConnectionReset), "{e}");
+            }
             loop {
                 if let Frame::GoAway { error_code, .. } = p.read_frame() {
                     assert_eq!(error_code, ERR_FLOW_CONTROL);
