@@ -63,3 +63,28 @@ xDS（メッシュ）の CIDR は設定の文字列でなく protobuf の値な�
 
 macOS・BSD、性能（要求・受理の経路のコードは変えていない）。空白の付いた項目での HTTP/3・L4 の遮断の E2E（一覧は全部の
 リスナーで同じ 1 つ）。
+
+## 2 巡目（独立の見直しと、設計の決定）
+
+見直しで、1 巡目の直しが `conditions.source_ip` に「前は不一致 → 後は一致」を作ると分かった（先頭の 0・`+`・`/255`・
+IPv4 射影の CIDR・`::ffff:0:0/96`）。この条件を許可に使うルートでは、更新だけで通る接続元が増える。
+
+決めたこと: 読み手で解釈が割れる書き方（先頭の 0・符号・長すぎる接頭辞・`/255`）は、そろえて読まず、読み込みで断る。
+先頭の 0 は 8 進と読む実装があり、`/255` は内部の印との衝突で、書いた人の意図が定まらない。IPv4 射影の CIDR は意味の
+とおり IPv4 の範囲として読み、文書に書く。
+
+- `CidrRange::parse`: IPv4 は std の `Ipv4Addr` の解析、接頭辞の長さは数字だけ（1〜3 桁・先頭の 0 なし）でアドレスの長さ
+  以下。全部の IP の一覧に掛かる。上の「同じ形の点検」の表の `source_ip` の「先頭の 0・`/255` は当たらない → そろえる」は、
+  「設定の誤り」に変わった。ルートの 3 つの一覧と `blocked_ips` で 10 進として効いていた先頭の 0 の項目も誤りになる。
+- `IpFilter::from_lists`: `denied_ips` に読めない項目が 1 つでもあれば全部拒否する（`allowed_ips` は `::/128`）。
+- 読む関数の製品の呼び出し元は、`parse_ip_list`（検査と `set_global_blocked_ips`）・`normalize_ip_list`（`resolve_routes`）・
+  `IpFilter::from_lists`・`is_trusted_proxy`。`IpFilter`・`trusted_proxies` は検査（`validate_config`）を通った一覧から作る。
+  メッシュの `CidrRange` は protobuf の別の型。
+- リポジトリの中の設定の例・試験の治具・E2E・Helm の値・文書に、断られる書き方は無い（`git grep`。今回の試験の断る表を
+  除く）。
+- 大域の一覧を書く単体は `trust_store::DEFAULT_TEST_LOCK` を取る。
+- 2 巡目の確かめ（8f19dfb3）: 足した・直した単体 8 件 × 20（51063155537）、`config::`・`trust_store` × 20（51063161493）、
+  `config::`・`vds::`・`net_policy` の単体（`full` 51064129974・`full,epoll` 51063624319）、E2E 13 件（51063631567）、Windows
+  の単体（51064139965）、clippy `full`（51063166985）・feature なし（51064209004）・1.96.0（51064559041）、doc
+  （51064569492）。文法を元へ戻す変異（`probe/b781-mut2`。51063641293）は 4 件が赤。
+- 回していない: `source_ip` を使う `tests/e2e_tests`（`e2e_setup.sh` の環境が要る）、macOS・BSD、性能。
