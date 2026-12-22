@@ -152,13 +152,17 @@ done
 i=1
 while [ "$i" -le "$repeat" ]; do
   echo "::group::dev-check: run $i of $repeat"
-  if ! cargo test "${sel[@]}" "${feat[@]}" -- "${filters[@]}" 2>&1 | tee "$log"; then
+  if ! cargo test "${sel[@]}" "${feat[@]}" -- "${filters[@]}" --nocapture 2>&1 | tee "$log"; then
     echo "::endgroup::"
-    die "run $i of $repeat failed"
+    red=$((${red:-0} + 1))
+    echo "::endgroup::"
+    i=$((i + 1))
+    continue
   fi
   echo "::endgroup::"
   # 絞り込みに当たる試験が 1 件も無いまま緑にしない
   grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || die "no test ran (run $i of $repeat)"
   i=$((i + 1))
 done
-echo "dev-check: $repeat of $repeat runs passed"
+echo "PROBE: red ${red:-0} of $repeat"
+[ "${red:-0}" -eq 0 ] || exit 1
