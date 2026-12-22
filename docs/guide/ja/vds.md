@@ -277,6 +277,11 @@ JSON の `null` は取り除かれます（TOML に null は無いため）。�
      `[upstreams]` を置き換えます）、上流の mTLS のファイル（`tls_ca`・`tls_client_cert`・`tls_client_key`）が無い・
      PEM として正しくない、`mode = "memory"` のルートの `path` がディレクトリか読めない、のどれかです。
      `error_detail.message` はリロードのエラーで、ルートが出ます（例 `route[3] (path "/api/*"): ...`）。
+     `config.toml` 自体が構文の誤り・型の誤りのときは、`error_detail.message`（と管理 API の `last_error`）には位置だけが
+     入り（`config file parse error at line 12 column 9`・`config file is invalid at line 12 column 9`）、ファイルの中身は
+     入りません。パスと理由は veil のログに出ます。スナップショットやローカルの上書きから来た値の型の誤りには行が無いので、
+     キーの名前が出ます（``config file is invalid (in `security.blocked_ips`)``）。どちらの文も 1 行で 1024 バイトまでで、制御プレーンが送った長い名前は
+     省略します。
 5. それ以外のステータスやネットワークエラー: 警告をログに出し、指数バックオフ（`retry_initial_ms` から `retry_max_ms` まで倍々）で待って再試行します。
    最後に正常だった設定は動き続けます。
 

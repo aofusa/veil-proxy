@@ -3013,15 +3013,15 @@ mod tests {
             ),
             // 型: 誤りの行のコメントに目印
             (
-                format!("[server]\nthreads = true # {MARKER}\n"),
+                format!("[server]\nenable_secure_redirect = 5 # {MARKER}\n"),
                 true,
-                "config file is invalid at line 2 column 11",
+                "config file is invalid at line 2 column 26",
             ),
             // 型: 値そのものが目印（運用者のログの message() は値を含むので、ログは確かめない）
             (
-                format!("[server]\nthreads = \"{MARKER}\"\n"),
+                format!("[server]\nenable_secure_redirect = \"{MARKER}\"\n"),
                 false,
-                "config file is invalid at line 2 column 11",
+                "config file is invalid at line 2 column 26",
             ),
         ];
         for (text, check_log, want) in cases {

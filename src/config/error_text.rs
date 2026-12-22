@@ -75,6 +75,9 @@ pub(crate) struct ConfigTextError {
     /// 構文の誤り（偽なら型・値の誤り）
     #[cfg(feature = "vds")]
     syntax: bool,
+    /// 行が分からない型・値の誤り（上の層の値が原因）の、キーの道筋（`security.blocked_ips`。値は含まない）
+    #[cfg(feature = "vds")]
+    key: Option<String>,
     message: String,
 }
 
@@ -86,6 +89,8 @@ impl ConfigTextError {
             position: e.span().map(|s| line_column(text, s.start)),
             #[cfg(feature = "vds")]
             syntax: toml::from_str::<toml::Table>(text).is_err(),
+            #[cfg(feature = "vds")]
+            key: None,
             message: single_line(e.message(), MAX_ERROR_DETAIL_BYTES),
         }
     }
@@ -104,11 +109,25 @@ impl ConfigTextError {
             None => e.to_string().trim_end().replace('\n', " "),
             Some(_) => e.message().to_string(),
         };
+        // 位置の無い誤りの `Display` は `<message>\nin `<キーの道筋>`\n`。message の後ろだけを見る（message の中の値を
+        // キーの道筋と取り違えない）
+        #[cfg(feature = "vds")]
+        let key = match position {
+            Some(_) => None,
+            None => e
+                .to_string()
+                .strip_prefix(e.message())
+                .and_then(|rest| rest.trim().strip_prefix("in `"))
+                .and_then(|rest| rest.strip_suffix('`'))
+                .map(shown),
+        };
         ConfigTextError {
             path: None,
             position,
             #[cfg(feature = "vds")]
             syntax: false,
+            #[cfg(feature = "vds")]
+            key,
             message: single_line(&detail, MAX_ERROR_DETAIL_BYTES),
         }
     }
@@ -119,7 +138,8 @@ impl ConfigTextError {
         self
     }
 
-    /// 外へ返す文（VDS の NACK・管理 API）。ファイルの中身から来る `message` とパスは入れない
+    /// 外へ返す文（VDS の NACK・管理 API）。ファイルの中身から来る `message` とパスは入れない。位置は行と列で、行が
+    /// 無ければキーの道筋（スナップショットの値の型の誤りは、どのキーかが制御プレーンに分かる）
     #[cfg(feature = "vds")]
     pub(crate) fn external(&self) -> String {
         let what = if self.syntax {
@@ -127,9 +147,10 @@ impl ConfigTextError {
         } else {
             "config file is invalid"
         };
-        match self.position {
-            Some((line, column)) => format!("{what} at line {line} column {column}"),
-            None => what.to_string(),
+        match (self.position, &self.key) {
+            (Some((line, column)), _) => format!("{what} at line {line} column {column}"),
+            (None, Some(key)) => format!("{what} (in `{key}`)"),
+            (None, None) => what.to_string(),
         }
     }
 }
@@ -238,8 +259,9 @@ mod tests {
             m.to_string().starts_with("TOML parse error: invalid type"),
             "{m}"
         );
+        // 行が無ければキーの道筋だけ（値は入らない）
         #[cfg(feature = "vds")]
-        assert_eq!(m.external(), "config file is invalid");
+        assert_eq!(m.external(), "config file is invalid (in `n`)");
     }
 
     #[test]

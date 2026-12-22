@@ -296,7 +296,12 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
      is not defined in the resulting configuration (a snapshot with `Upstream` resources replaces the `[upstreams]`
      of `config.toml`), an upstream mTLS file (`tls_ca`, `tls_client_cert`, `tls_client_key`) that is missing or not
      valid PEM, or a `mode = "memory"` route whose `path` is a directory or unreadable. `error_detail.message` is the
-     reload error, which names the route (for example `route[3] (path "/api/*"): ...`).
+     reload error, which names the route (for example `route[3] (path "/api/*"): ...`). When `config.toml` itself does
+     not parse, or holds a value of the wrong type, the message (and `last_error` of the admin API) carries only the
+     position (`config file parse error at line 12 column 9`, `config file is invalid at line 12 column 9`), never the
+     text of the file; the veil log has the path and the reason. A value of the wrong type that comes from the snapshot
+     or from a local override has no line, so the message names the key (``config file is invalid (in `security.blocked_ips`)``). Both texts are a single line of at most 1024 bytes,
+     and long names sent by the control plane are shortened.
 5. Any other status or a network error: veil logs a warning, waits with exponential backoff
    (`retry_initial_ms` doubling up to `retry_max_ms`) and tries again. The last good configuration keeps serving.
 
