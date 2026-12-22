@@ -650,6 +650,28 @@ mod tests {
         assert_eq!(total.load(Ordering::Relaxed), 100);
     }
 
+    /// F-355: 競い合う予約（2 つは入らない大きさ）でも、数は上限を一瞬も超えない（先に読んで確かめ、足してから戻す形は、同じ値を
+    /// 読んだ 2 本が両方足す。各スレッドが自分の予約の直後に数を見る）
+    #[test]
+    fn racing_reservations_never_pass_the_limit() {
+        let total = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200_000 {
+                        let reserved = reserve_memory(&total, 60, 100);
+                        let seen = total.load(Ordering::Relaxed);
+                        assert!(seen <= 100, "{seen}");
+                        if reserved {
+                            total.fetch_sub(60, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+    }
+
     /// F-355: 上限は予約してから入れるので、多くのスレッドが同時に入れても使用量は上限を超えない（見張りのスレッドが
     /// 入れている間ずっと見る）。同時に全部を消しても数はずれない（`clear` は消したエントリの分だけ引く）
     #[test]

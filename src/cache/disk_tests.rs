@@ -592,6 +592,28 @@ fn a_refused_reservation_never_moves_the_count() {
     assert_eq!(total.load(Ordering::Relaxed), 100);
 }
 
+/// 競い合う予約（2 つは入らない大きさ）でも、数は上限を一瞬も超えない（先に読んで確かめ、足してから戻す形は、同じ値を
+/// 読んだ 2 本が両方足す。各スレッドが自分の予約の直後に数を見る）
+#[test]
+fn racing_reservations_never_pass_the_limit() {
+    let total = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..200_000 {
+                    let reserved = reserve(&total, 60, 100);
+                    let seen = total.load(Ordering::Relaxed);
+                    assert!(seen <= 100, "{seen}");
+                    if reserved {
+                        total.fetch_sub(60, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
 /// 上限に入らない予約は何も残さない（先に取ったファイルの数も戻す）
 #[test]
 fn refused_reservations_roll_back() {
