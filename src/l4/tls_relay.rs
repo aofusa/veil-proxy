@@ -306,7 +306,7 @@ async fn upstream_to_client<C: RelayClient>(
         let (res, returned) = read_socket(|buf| upstream.read(buf), buf).await;
         buf = returned;
         match res {
-            Ok(0) if !shared.upstream_reset.get() => break,
+            Ok(0) if !shared.upstream_reset.get() || total > 0 => break,
             Ok(n) if n > 0 => total += n as u64,
             _ => {
                 client.borrow().mark_truncated();
