@@ -1519,14 +1519,15 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
             _ => 503,
         },
         target,
-        timeout: dur_nonzero(&ra.timeout).or_else(|| {
-            // Istio は既定で 0s（無制限）を明示する。未指定の Envoy の既定は 15s
+        // Envoy は要求を受け終えてから数える（応答の窓）。Istio は既定で 0s（無制限）を明示する。未指定の Envoy の既定は 15s
+        timeout: RouteTimeout::new(
             if ra.timeout.is_some() {
-                None
+                dur_nonzero(&ra.timeout)
             } else {
                 Some(Duration::from_secs(15))
-            }
-        }),
+            },
+            None,
+        ),
         idle_timeout: dur_nonzero(&ra.idle_timeout),
         retry: ra.retry_policy.as_ref().map(retry_policy),
         prefix_rewrite: (!ra.prefix_rewrite.is_empty())

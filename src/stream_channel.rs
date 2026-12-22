@@ -297,6 +297,12 @@ impl<T> Receiver<T> {
         s.sender_closed && s.queue.is_empty()
     }
 
+    /// 今、次の項目を待っているか（空のキューを poll した後で、まだ何も届いていない）。受け取った項目を処理している間は偽。
+    #[cfg(feature = "mesh")]
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.sh.borrow().recv_waker.is_some()
+    }
+
     /// 受信端の持ち主（メインループ）が、送信端の持ち主（要求のタスク）に代わってクライアントへ応えたことを記す
     /// （HTTP/2 の本文の上限の 413。タスクは [`Sender::answered`] で読んで、アクセスログ・メトリクスに記録する。
     /// B-586）。`body_len` は送った本文の長さ（u16 を超える分は切り詰める）

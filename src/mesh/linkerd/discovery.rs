@@ -820,9 +820,13 @@ fn forward_action(
             }
         }
     };
-    let timeout = timeouts
-        .and_then(|t| dur(&t.request).or_else(|| dur(&t.response)))
-        .or_else(|| dur(request_timeout));
+    // `response` は要求を送り終えてから、`request`（と古い `request_timeout`）は要求の始まりから数える。両方在れば両方効く
+    let timeout = RouteTimeout::new(
+        timeouts.and_then(|t| dur(&t.response)),
+        timeouts
+            .and_then(|t| dur(&t.request))
+            .or_else(|| dur(request_timeout)),
+    );
     Some(ForwardAction {
         cluster_not_found: 503,
         target,
@@ -1550,6 +1554,38 @@ mod tests {
         ] {
             assert_eq!(failure_status(given), sent, "{given}");
         }
+    }
+
+    /// B-777: `response` は応答の窓、`request`（無ければ古い `request_timeout`）は全体の上限へ写し、両方在れば両方を持つ
+    #[test]
+    fn b777_route_timeouts_keep_both_limits() {
+        let d = |s: i64| p::Duration {
+            seconds: s,
+            nanos: 0,
+        };
+        let read = |response: Option<i64>, request: Option<i64>, old: Option<i64>| {
+            let t = p::Timeouts {
+                response: response.map(d),
+                request: request.map(d),
+                idle: None,
+            };
+            let slot = Arc::new(ClusterSlot::new("c"));
+            forward_action(vec![(slot, 1)], Some(&t), &old.map(d), None)
+                .unwrap()
+                .timeout
+                .map(|t| {
+                    (
+                        t.response.map(|d| d.as_secs()),
+                        t.stream.map(|d| d.as_secs()),
+                    )
+                })
+        };
+        assert_eq!(read(None, None, None), None);
+        assert_eq!(read(Some(3), None, None), Some((Some(3), None)));
+        assert_eq!(read(None, Some(5), None), Some((None, Some(5))));
+        assert_eq!(read(Some(3), Some(5), None), Some((Some(3), Some(5))));
+        assert_eq!(read(Some(3), None, Some(7)), Some((Some(3), Some(7))));
+        assert_eq!(read(None, Some(5), Some(7)), Some((None, Some(5))));
     }
 
     /// B-728: failure accrual の `backoff` の読み（`max_backoff` が無い・最小より小さいなら最小、範囲の外のゆらぎは 0〜100 に

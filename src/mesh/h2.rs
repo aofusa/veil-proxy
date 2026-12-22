@@ -6,6 +6,7 @@
 
 use super::httpcore::ResponseFlag;
 use super::l7::{self, ConnCtx, Decision, Forward, LocalReply, ReqView};
+use super::limits::{Limits, Over};
 use super::upstream::{self, Alpn};
 use crate::http2::upstream_mux::UpResp;
 use crate::proxy::{H2RequestCtx, H2RespMsg, H2Service};
@@ -577,7 +578,12 @@ async fn forward(
         .host_rewrite
         .clone()
         .unwrap_or_else(|| rq.authority.clone());
-    let deadline = f.action.timeout.map(|t| Instant::now() + t);
+    // 本文の無い要求は HEADERS の END_STREAM で終わる（`content-length: 0` でも、終わりを後から送る要求は本文が在るとみなす）
+    let mut limits = f
+        .action
+        .timeout
+        .as_ref()
+        .map(|t| Limits::new(t, req_rx.is_some() || !first_body.is_empty()));
     let mut tried = Vec::new();
     let mut attempt = 0;
     loop {
@@ -664,6 +670,7 @@ async fn forward(
                 head_req,
                 out,
                 origin,
+                &mut limits,
             )
             .await;
         }
@@ -728,6 +735,9 @@ async fn forward(
         }
         if req_rx.is_none() {
             st.finish_request();
+            if let Some(l) = &mut limits {
+                l.sent();
+            }
         }
         // 要求本文（チャネル）と応答を同時に流す
         let mut head_sent = false;
@@ -738,24 +748,17 @@ async fn forward(
         let mut retry_now = false;
         let mut done = false;
         while !done {
-            let wait_left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            if wait_left == Some(Duration::ZERO) && !head_sent {
-                out.status = 504;
-                out.flag = ResponseFlag::UpstreamTimeout;
-                let mut lr = LocalReply::new(504, out.flag);
-                if is_grpc {
-                    lr.grpc_status = Some(4);
-                }
-                out.status =
-                    local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
-                if req_rx.is_some() {
-                    // 要求がまだ終わっていない（クライアントを待っている間に期限が過ぎた）: 上流の失敗に数えない（B-755）
-                    picked.abandon();
-                } else {
-                    picked.end(false, true);
-                }
-                return out;
+            // 期限は応答のヘッダまで（届いた後は待ちを張らない）
+            let left = match &limits {
+                Some(l) if !head_sent => l.left(Instant::now()),
+                _ => None,
+            };
+            if let Some((Duration::ZERO, over)) = left {
+                // 要求がまだ終わっていなければ、待っているのはクライアント（B-755）
+                let over = if req_rx.is_some() { Over::Client } else { over };
+                return route_over(tx, notify, c, f, &picked, over, is_grpc, head_req, out).await;
             }
+            let wait_left = left.map(|(d, _)| d);
             enum Ev {
                 Req(Option<Bytes>),
                 Resp(Option<UpResp>),
@@ -798,7 +801,20 @@ async fn forward(
                     notify.notify();
                     out.req_bytes += chunk.len() as u64;
                     if let Some(t) = &st.req_tx {
-                        let _ = t.send(chunk).await;
+                        match &limits {
+                            Some(l) if !head_sent => {
+                                // 待つのは、上流がフロー制御の窓を開けずにチャネルが満杯のときだけ
+                                if let Err(over) = l.send(|| false, t.send(chunk)).await {
+                                    return route_over(
+                                        tx, notify, c, f, &picked, over, is_grpc, head_req, out,
+                                    )
+                                    .await;
+                                }
+                            }
+                            _ => {
+                                let _ = t.send(chunk).await;
+                            }
+                        }
                     }
                 }
                 Ev::Req(None) if req_rx.as_ref().is_some_and(Receiver::is_cut_off) => {
@@ -816,6 +832,9 @@ async fn forward(
                 Ev::Req(None) => {
                     req_rx = None;
                     st.finish_request();
+                    if let Some(l) = &mut limits {
+                        l.sent();
+                    }
                 }
                 Ev::Resp(Some(UpResp::Head {
                     status,
@@ -958,6 +977,30 @@ async fn forward(
     }
 }
 
+/// ルートの期限が切れた要求を終える。
+#[cold]
+#[allow(clippy::too_many_arguments)]
+async fn route_over(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    c: &ConnCtx,
+    f: &Forward,
+    picked: &upstream::Picked,
+    over: Over,
+    is_grpc: bool,
+    head_req: bool,
+    mut out: Outcome,
+) -> Outcome {
+    over.settle(picked);
+    let mut lr = over.reply();
+    out.flag = lr.flag;
+    if is_grpc {
+        lr.grpc_status = Some(4);
+    }
+    out.status = local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
+    out
+}
+
 /// HTTP/2 の下流 → HTTP/1.1 の上流。
 #[allow(clippy::too_many_arguments)]
 async fn to_h1(
@@ -977,6 +1020,7 @@ async fn to_h1(
     head_req: bool,
     mut out: Outcome,
     origin: Option<&Bytes>,
+    limits: &mut Option<Limits>,
 ) -> Outcome {
     picked.begin();
     let started = Instant::now();
@@ -1086,7 +1130,7 @@ async fn to_h1(
         Client,
     }
     let up_failed = |_: std::io::Error| Unsent::Upstream;
-    let sent = async {
+    let send = async {
         up.write_all(head.freeze()).await.0.map_err(up_failed)?;
         if !first_body.is_empty() {
             let b = write_chunk(first_body.clone());
@@ -1119,8 +1163,19 @@ async fn to_h1(
             return Err(Unsent::Client);
         }
         Ok(())
-    }
-    .await;
+    };
+    let sent = match &*limits {
+        Some(l) => {
+            let client_waits = || req_rx.as_ref().is_some_and(Receiver::is_awaited);
+            match l.send(client_waits, send).await {
+                Ok(r) => r,
+                Err(over) => {
+                    return route_over(tx, notify, c, f, picked, over, is_grpc, head_req, out).await
+                }
+            }
+        }
+        None => send.await,
+    };
     match sent {
         Ok(()) => {}
         // 上流が途中で切った。本文は宣言した長さに届いていないが、クライアントの誤りではない（B-755。以前は長さを先に見て、
@@ -1143,6 +1198,7 @@ async fn to_h1(
     }
     // 応答
     let mut rbuf = BytesMut::with_capacity(16 * 1024);
+    let mut left = limits.as_mut().and_then(Limits::sent);
     let head = loop {
         if let Some(i) = memchr::memmem::find(&rbuf, b"\r\n\r\n") {
             break rbuf.split_to(i + 4).freeze();
@@ -1164,7 +1220,19 @@ async fn to_h1(
             return out;
         }
         let b: Vec<u8> = Vec::with_capacity(16 * 1024);
-        let (r, b) = up.read(b).await;
+        let (r, b) = match left {
+            Some((wait, over)) => match crate::runtime::timeout(wait, up.read(b)).await {
+                Ok(r) => {
+                    // ヘッダが分かれて届くときの次の読みまでの残り
+                    left = limits.as_ref().and_then(|l| l.left(Instant::now()));
+                    r
+                }
+                Err(_) => {
+                    return route_over(tx, notify, c, f, picked, over, is_grpc, head_req, out).await
+                }
+            },
+            None => up.read(b).await,
+        };
         match r {
             Ok(n) if n > 0 => rbuf.extend_from_slice(&b[..n]),
             _ => {
