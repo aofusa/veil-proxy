@@ -5116,6 +5116,375 @@ mod tests {
         });
     }
 
+    // B-833 の試験: 書き込みは [`B832Ctl`] で止める（ソケットへ書かないので、バッファの大きさに依らない）。書き込みの期限は切れない
+    // 長さにするので、応答が渡るのは、書き込みを待つ間に読んだときだけ
+
+    /// 書けない間に読んで生まれる送信（PING の返事など）を溜めてよい量
+    const B833_UNANSWERED: usize = 64 * 1024;
+
+    impl B832Ctl {
+        /// 書かれたフレームの `(種類, フラグ, ストリーム ID, 長さ)`（書かれた順）
+        fn b833_frames(&self) -> Vec<(u8, u8, u32, usize)> {
+            let written = self.written.borrow();
+            let mut rest = &written[defaults::CONNECTION_PREFACE.len()..];
+            let mut frames = Vec::new();
+            while let Some((h, body)) = rest.split_first_chunk::<{ FrameHeader::SIZE }>() {
+                let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+                let id = u32::from_be_bytes([h[5], h[6], h[7], h[8]]);
+                frames.push((h[3], h[4], id, len));
+                rest = body.get(len..).unwrap_or_default();
+            }
+            frames
+        }
+
+        /// `id` の要求の本文が `len` バイトと END_STREAM まで書かれるのを待つ
+        async fn b833_wait_body(&self, id: u32, len: usize) {
+            let t = Instant::now();
+            loop {
+                let (mut sent, mut ended) = (0, false);
+                for (kind, flags, stream, n) in self.b833_frames() {
+                    if kind == FrameType::Data as u8 && stream == id {
+                        sent += n;
+                        ended |= flags & FrameFlags::END_STREAM != 0;
+                    }
+                }
+                if ended {
+                    assert_eq!(sent, len, "the request body");
+                    return;
+                }
+                assert!(t.elapsed() < B790_LIMIT, "{sent} bytes of the body");
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    }
+
+    /// 偽の上流の、フレームを作って書くだけの側（veil の書いたものは [`B832Ctl`] に溜まるので、ソケットからは読まない）
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_peer(mut s: UnixStream) -> Peer {
+        let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+        s.write_all(&enc.encode_settings(&[(0x3, 1000)], false))
+            .unwrap();
+        Peer {
+            s,
+            enc,
+            dec: FrameDecoder::new(1 << 20),
+            hdec: HpackDecoder::new(4096),
+            henc: HpackEncoder::new(4096),
+        }
+    }
+
+    /// 接続を始め、上流の SETTINGS の処理を待つ
+    async fn b833_start(client: TcpStream) -> (H2Mux, Rc<B832Ctl>) {
+        b793_limits(Duration::from_secs(600), Duration::from_secs(600));
+        let ctl = Rc::new(B832Ctl {
+            budget: Cell::new(usize::MAX),
+            parked: RefCell::new(None),
+            written: RefCell::new(Vec::new()),
+        });
+        let io = B832Io {
+            inner: client,
+            ctl: ctl.clone(),
+        };
+        let mux = H2Mux::start(io, false, Duration::from_millis(200));
+        // ストリームが無い間のアイドルの切断より先に、呼び出し側が開く
+        let t = Instant::now();
+        while mux.sh.inner.borrow().peer_max_concurrent != 1000 {
+            assert!(t.elapsed() < B790_LIMIT, "SETTINGS are not applied");
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+        (mux, ctl)
+    }
+
+    /// 要求の本文（1000 バイト）の書き込みで、アクターを止める
+    async fn b833_stall(mux: &H2Mux, ctl: &B832Ctl) -> UpStream {
+        let up = mux
+            .open(b"POST", b"/up", b"up", std::iter::empty(), false)
+            .unwrap();
+        let t = Instant::now();
+        while ctl.header_ids().len() < mux.sh.inner.borrow().streams.len() {
+            assert!(t.elapsed() < B790_LIMIT, "a request is not written");
+            crate::runtime::yield_now().await;
+        }
+        ctl.budget.set(0);
+        let tx = up.req_tx.as_ref().unwrap();
+        assert!(tx.send(Bytes::from_static(&[7; 1000])).await.is_ok());
+        ctl.wait_parked().await;
+        up
+    }
+
+    /// 書き込みがまだ待っている（試験が許していない）
+    fn b833_assert_stalled(ctl: &B832Ctl) {
+        assert_eq!(ctl.budget.get(), 0);
+        assert!(ctl.parked.borrow().is_some(), "the write is over");
+    }
+
+    /// B-833: 1 本の要求の本文の書き込みが止まっている間に届いた、別のストリームの完結した応答は、止まりが解ける前に渡る。解けたら、
+    /// 本文は続きから欠けずに書かれる
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_response_is_delivered_while_a_write_is_stalled() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let mut p = b833_peer(server);
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let a = b790_open(&mux);
+            let mut up = b833_stall(&mux, &ctl).await;
+            p.respond(1, b"200", b"early");
+            let (body, end) = b790_read(&a).await;
+            assert_eq!(body, b"early");
+            assert!(end.is_none(), "{end:?}");
+            b833_assert_stalled(&ctl);
+
+            ctl.grant(usize::MAX);
+            up.finish_request();
+            ctl.b833_wait_body(3, 1000).await;
+            p.respond(3, b"200", b"late");
+            let (body, end) = b790_read(&up).await;
+            assert_eq!(body, b"late");
+            assert!(end.is_none(), "{end:?}");
+            drop((a, up));
+            b790_wait_dead(&mux).await;
+        });
+    }
+
+    /// B-833: 応答を書き切るまで読まない上流へ、veil が要求の本文を書いている（両側が書いている）。veil が読むので上流は書き終え、
+    /// 期限を待たずに両方が終わる。応答の合計（1.6 MB）は、ソケットのバッファのどの大きさよりも大きい
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_both_sides_writing_make_progress() {
+        const STREAMS: u32 = 8;
+        const LEN: usize = 200 * 1024;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let mut p = b833_peer(server);
+            go_rx.recv().unwrap();
+            for i in 0..STREAMS {
+                let out = b793_response(&mut p, 2 * i + 1, b"200", &b793_body(LEN));
+                p.s.write_all(&out).unwrap();
+            }
+            // ここから読む
+            done_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            p.respond(2 * STREAMS + 1, b"200", b"uploaded");
+            b790_drain(&mut p);
+        });
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let gets: Vec<UpStream> = (0..STREAMS).map(|_| b790_open(&mux)).collect();
+            let mut up = b833_stall(&mux, &ctl).await;
+            go_tx.send(()).unwrap();
+            b790_wait(&done_rx).await;
+            b833_assert_stalled(&ctl);
+            ctl.grant(usize::MAX);
+            for s in &gets {
+                let (body, end) = b790_read(s).await;
+                assert!(end.is_none(), "{} bytes, then {end:?}", body.len());
+                assert!(body == b793_body(LEN), "the body differs");
+            }
+            up.finish_request();
+            ctl.b833_wait_body(2 * STREAMS + 1, 1000).await;
+            go_tx.send(()).unwrap();
+            let (body, end) = b790_read(&up).await;
+            assert_eq!(body, b"uploaded");
+            assert!(end.is_none(), "{end:?}");
+            drop((gets, up));
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-833: 書けない間も読むが、返事（PING の ACK）が上限まで溜まったら読むのを止める。PING を送り続けて読まない上流に、メモリを
+    /// 使わせない。書けるようになれば、返事は全部出る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_replies_queued_while_stalled_are_bounded() {
+        const PINGS: usize = 60_000;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b833_peer(server);
+            go_rx.recv().unwrap();
+            let pings = p.enc.encode_ping(b"b833ping", false).repeat(PINGS);
+            p.s.write_all(&pings).unwrap();
+            go_rx.recv().unwrap();
+        });
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let up = b833_stall(&mux, &ctl).await;
+            go_tx.send(()).unwrap();
+            let queued = || mux.sh.inner.borrow().out.len();
+            let t = Instant::now();
+            while queued() < B833_UNANSWERED {
+                assert!(
+                    t.elapsed() < B790_LIMIT,
+                    "only {} bytes of replies: the connection is not read",
+                    queued()
+                );
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            // まだ読むなら、この間に増える（上限を超えてよいのは、最後の 1 回の読み取りの分だけ）
+            crate::runtime::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                queued() <= B833_UNANSWERED + READ_CHUNK + 1024,
+                "{} bytes of replies are queued",
+                queued()
+            );
+            b833_assert_stalled(&ctl);
+
+            ctl.grant(usize::MAX);
+            let t = Instant::now();
+            let acks = || {
+                let ping = |f: &&(u8, u8, u32, usize)| f.0 == FrameType::Ping as u8;
+                ctl.b833_frames().iter().filter(ping).count()
+            };
+            while acks() < PINGS {
+                assert!(t.elapsed() < B790_LIMIT, "{} replies", acks());
+                crate::runtime::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!mux.is_dead());
+            go_tx.send(()).unwrap();
+            drop(up);
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-833: 書き込みが止まっている間に届いた GOAWAY に、止まりが解ける前に気づく: 処理されない要求はやり直せる誤りで終わり、
+    /// 新しい要求は受けず、処理される要求の応答は渡る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_goaway_is_noticed_while_a_write_is_stalled() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let mut p = b833_peer(server);
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let (a, b) = (b790_open(&mux), b790_open(&mux));
+            let up = b833_stall(&mux, &ctl).await;
+            p.s.write_all(&p.enc.encode_goaway(1, ERR_NO_ERROR, &[]))
+                .unwrap();
+            let (_, end) = b790_read(&b).await;
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: true })),
+                "{end:?}"
+            );
+            assert!(!mux.has_capacity());
+            p.respond(1, b"200", b"last");
+            let (body, end) = b790_read(&a).await;
+            assert_eq!(body, b"last");
+            assert!(end.is_none(), "{end:?}");
+            b833_assert_stalled(&ctl);
+            ctl.grant(usize::MAX);
+            drop((a, b, up, p));
+            b790_wait_dead(&mux).await;
+        });
+    }
+
+    /// B-833: 書き込みが止まっている間にストリームの受信ウィンドウを超えた上流に、止まりが解ける前に気づく: そのストリームだけが、
+    /// ウィンドウの分の本文の後に誤りで終わり、後に続く別の応答は渡る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_window_overrun_is_noticed_while_a_write_is_stalled() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut p = b833_peer(server);
+            go_rx.recv().unwrap();
+            let mut out = Vec::new();
+            b790_head(&mut p, &mut out, 1);
+            for _ in 0..B790_FULL {
+                p.enc.encode_data_into(&mut out, 1, &[b'x'; 16_384], false);
+            }
+            p.enc.encode_data_into(&mut out, 1, b"y", false);
+            p.s.write_all(&out).unwrap();
+            p.respond(3, b"200", b"other");
+            go_rx.recv().unwrap();
+        });
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let (a, b) = (b790_open(&mux), b790_open(&mux));
+            let up = b833_stall(&mux, &ctl).await;
+            go_tx.send(()).unwrap();
+            // `b` の応答は超過の後に届くので、渡れば超過も処理済み（`a` はそれまで読まない）
+            let (body, end) = b790_read(&b).await;
+            assert_eq!(body, b"other");
+            assert!(end.is_none(), "{end:?}");
+            let (body, end) = b790_read(&a).await;
+            assert_eq!(body.len(), STREAM_RECV_WINDOW as usize);
+            assert!(
+                matches!(end, Some(UpResp::Reset { retryable: false })),
+                "{end:?}"
+            );
+            b833_assert_stalled(&ctl);
+            ctl.grant(usize::MAX);
+            go_tx.send(()).unwrap();
+            drop((a, b, up));
+            b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-833: 書き込みが止まっている間に受け手が去ったストリームは、止まりが解ける前に片付き、チャネルに残っていた要求の本文も
+    /// 放される
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b833_abandoned_request_is_released_while_a_write_is_stalled() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let p = b833_peer(server);
+        run(async move {
+            let (mux, ctl) = b833_start(client).await;
+            let a = b790_open(&mux);
+            let up = b833_stall(&mux, &ctl).await;
+            let body = Bytes::from(vec![8u8; 1000]);
+            let tx = up.req_tx.as_ref().unwrap();
+            assert!(tx.send(body.clone()).await.is_ok());
+            assert!(!body.is_unique());
+            drop(up);
+            let t = Instant::now();
+            while mux.sh.inner.borrow().streams.len() > 1 {
+                assert!(t.elapsed() < B790_LIMIT, "the abandoned stream is kept");
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(body.is_unique(), "the request body is kept");
+            b833_assert_stalled(&ctl);
+            ctl.grant(usize::MAX);
+            drop((a, p));
+            b790_wait_dead(&mux).await;
+        });
+    }
+
     /// B-793: 本物の TCP で、応答の全部がカーネルの受信の列に入った後に RST が届き、書き込みが失敗しても、列に残った分は読めて
     /// 全部渡る（Linux。ほかの OS は RST で受信の列を捨てることがある）
     #[cfg(target_os = "linux")]
