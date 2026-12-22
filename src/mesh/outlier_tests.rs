@@ -626,9 +626,9 @@ fn upload(c: &mut TcpStream, down_h2: bool, body: Body) -> (u16, Duration) {
 }
 
 /// 続けての失敗の数（前は 1）: 上流の成功・上流の結果にしない・上流の失敗
-const SUCCESS: u32 = 0;
-const NOT_COUNTED: u32 = 1;
-const COUNTED: u32 = 2;
+const SUCCESS: usize = 0;
+const NOT_COUNTED: usize = 1;
+const COUNTED: usize = 2;
 
 /// 4 つの組で要求を 1 つずつ通し、ステータスと外れ値検出への渡し方を確かめる
 fn check_limits(
@@ -636,7 +636,7 @@ fn check_limits(
     stream: Option<Duration>,
     body: Body,
     answers: bool,
-    want: (u16, u32),
+    want: (u16, usize),
 ) {
     #[cfg(veil_rt_uring)]
     if crate::runtime::IoUring::new(8, 0).is_err() {

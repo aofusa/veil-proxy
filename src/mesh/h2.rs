@@ -1130,7 +1130,7 @@ async fn to_h1(
         Client,
     }
     let up_failed = |_: std::io::Error| Unsent::Upstream;
-    let send = async {
+    let sending = async {
         up.write_all(head.freeze()).await.0.map_err(up_failed)?;
         if !first_body.is_empty() {
             let b = write_chunk(first_body.clone());
@@ -1167,14 +1167,14 @@ async fn to_h1(
     let sent = match &*limits {
         Some(l) => {
             let client_waits = || req_rx.as_ref().is_some_and(Receiver::is_awaited);
-            match l.send(client_waits, send).await {
+            match l.send(client_waits, sending).await {
                 Ok(r) => r,
                 Err(over) => {
                     return route_over(tx, notify, c, f, picked, over, is_grpc, head_req, out).await
                 }
             }
         }
-        None => send.await,
+        None => sending.await,
     };
     match sent {
         Ok(()) => {}

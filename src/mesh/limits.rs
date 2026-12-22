@@ -138,8 +138,13 @@ impl Limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::time::sleep;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
 
     fn limits(response: Option<u64>, stream: Option<u64>, has_body: bool) -> (Limits, Instant) {
         let now = Instant::now();
@@ -189,8 +194,6 @@ mod tests {
         if crate::runtime::IoUring::new(8, 0).is_err() {
             return;
         }
-        let ms = Duration::from_millis;
-        let sleep = crate::runtime::time::sleep;
         let window = || Limits {
             window: Some(ms(100)),
             stream: None,
