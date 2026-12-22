@@ -2124,9 +2124,11 @@ mod tests {
     }
 
     /// B-769: 平文の出ない読み取りが途切れずに続く（常に可読で、待ちが通知・期限を見る番が来ない）接続の代わり。
-    /// `has_buffered_read_data` が真なので待たずに読み、読み取りは毎回 `WouldBlock`
+    /// `has_buffered_read_data` が真なので待たずに読み、読み取りは毎回 `WouldBlock`。`ended` を立てると EOF を返す（実行器は
+    /// 自分を起こし続けるタスクが残る間 `block_on` から戻らないので、試験の終わりに立てる）
     struct NeverPlaintext {
         fd: UnixStream,
+        ended: Rc<Cell<bool>>,
         reads: Rc<Cell<usize>>,
         written: Rc<RefCell<Vec<u8>>>,
     }
@@ -2152,6 +2154,9 @@ mod tests {
             &mut self,
             buf: T,
         ) -> crate::runtime::io::BufResult<usize, T> {
+            if self.ended.get() {
+                return (Ok(0), buf);
+            }
             self.reads.set(self.reads.get() + 1);
             crate::runtime::yield_now().await;
             (Err(std::io::ErrorKind::WouldBlock.into()), buf)
@@ -2188,8 +2193,10 @@ mod tests {
             let (fd, _peer) = UnixStream::pair().unwrap();
             let reads = Rc::new(Cell::new(0));
             let written = Rc::new(RefCell::new(Vec::new()));
+            let ended = Rc::new(Cell::new(false));
             let io = NeverPlaintext {
                 fd,
+                ended: ended.clone(),
                 reads: reads.clone(),
                 written: written.clone(),
             };
@@ -2205,6 +2212,7 @@ mod tests {
                 crate::runtime::yield_now().await;
             }
             out_tx.send(written.borrow().len() > before).unwrap();
+            ended.set(true);
         });
         assert!(
             out_rx.recv().unwrap(),
