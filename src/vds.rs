@@ -271,7 +271,7 @@ fn runtime_values(
                         self.path.pop();
                     }
                 }
-                (None, _) => self.unknown.push(&self.path),
+                (None, _) => {}
                 (Some(key), _) if !self.allowed.iter().any(|a| a == key) => {
                     self.not_allowed.push(&self.path)
                 }
