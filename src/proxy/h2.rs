@@ -4011,7 +4011,7 @@ pub(super) async fn h2_emit_upstream_response(
             }
         }
         h2_append_base_headers(&mut header_store, true);
-        match h2_finish_upstream_headers::<false>(
+        match h2_finish_upstream_headers::<true>(
             header_store,
             h2c_resp.status,
             security,
@@ -4383,7 +4383,7 @@ where
                 // ヘッダー抽出（上のループ）が済んだ時点で `data`（= `response_buf`/
                 // `body` の借用元）はもう参照されないため、ここで `Bytes` へ消費
                 // 変換してゼロコピーでボディを渡す（F-165 R4）。
-                let headers = match h2_finish_upstream_headers::<false>(
+                let headers = match h2_finish_upstream_headers::<true>(
                     headers,
                     status,
                     security,
@@ -4449,7 +4449,7 @@ where
                 ));
             }
             // 同上（F-165 R4）: ヘッダー抽出後に `data` を `Bytes` へ消費変換する。
-            let headers = match h2_finish_upstream_headers::<false>(
+            let headers = match h2_finish_upstream_headers::<true>(
                 headers,
                 status,
                 security,
@@ -4604,7 +4604,7 @@ where
         } else {
             final_body
         };
-        let headers = match h2_finish_upstream_headers::<false>(
+        let headers = match h2_finish_upstream_headers::<true>(
             headers,
             status,
             security,
