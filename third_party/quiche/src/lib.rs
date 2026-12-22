@@ -3429,35 +3429,31 @@ impl<F: BufFactory> Connection<F> {
 
                         stream.send.ack_and_drop(offset, length);
 
-                        let priority_key = Arc::clone(&stream.priority_key);
-
                         // Only collect the stream if it is complete and not
-                        // readable or writable.
+                        // readable or stopped by the peer.
                         //
                         // If it is readable, it will get collected when
                         // stream_recv() is next used.
                         //
-                        // If it is writable, it might mean that the stream
-                        // has been stopped by the peer (i.e. a STOP_SENDING
-                        // frame is received), in which case before collecting
-                        // the stream we will need to propagate the
-                        // `StreamStopped` error to the application. It will
-                        // instead get collected when one of stream_capacity(),
-                        // stream_writable(), stream_send(), ... is next called.
-                        //
-                        // Note that we can't use `is_writable()` here because
-                        // it returns false if the stream is stopped. Instead,
-                        // since the stream is marked as writable when a
-                        // STOP_SENDING frame is received, we check the writable
-                        // queue directly instead.
-                        let is_writable = priority_key.writable.is_linked() &&
-                            // Ensure that the stream is actually stopped.
-                            stream.send.is_stopped();
+                        // veil: a stream the peer stopped (a STOP_SENDING
+                        // frame was received) is complete as soon as quiche
+                        // reset its send side, before the RESET_STREAM it
+                        // owes the peer is acknowledged, and a RESET_STREAM
+                        // lost after the stream is collected is not sent
+                        // again. Such a stream is left to the acknowledgement
+                        // of the RESET_STREAM, or, while it is linked as
+                        // writable to bring `StreamStopped` to the
+                        // application, to stream_capacity(),
+                        // stream_writable(), stream_send(), ... Upstream
+                        // skipped only the linked ones; a stream stopped after
+                        // the application wrote its FIN is no longer linked
+                        // (B-708, README.veil.md item 17).
+                        let is_stopped = stream.send.is_stopped();
 
                         let is_complete = stream.is_complete();
                         let is_readable = stream.is_readable();
 
-                        if is_complete && !is_readable && !is_writable {
+                        if is_complete && !is_readable && !is_stopped {
                             let local = stream.local;
                             self.streams.collect(stream_id, local);
                         }
@@ -3509,6 +3505,14 @@ impl<F: BufFactory> Connection<F> {
                         if is_complete && !is_readable && !is_writable {
                             let local = stream.local;
                             self.streams.collect(stream_id, local);
+                        } else {
+                            // veil: nothing is left to send or retransmit on
+                            // the send side, so a receive side the application
+                            // stopped reading may let the stream go when it
+                            // finishes later, once the application was told
+                            // of a stop (B-708, README.veil.md item 17;
+                            // `Stream::is_drained_and_complete()`).
+                            stream.send.set_reset_acked();
                         }
                     },
 
@@ -5590,6 +5594,10 @@ impl<F: BufFactory> Connection<F> {
             if is_complete && !is_readable {
                 let local = stream.local;
                 self.streams.collect(stream_id, local);
+            } else {
+                // veil: the application is told now (B-708, README.veil.md
+                // item 17).
+                self.streams.unlink_stopped(stream_id);
             }
 
             return Err(Error::StreamStopped(e));
@@ -5808,6 +5816,14 @@ impl<F: BufFactory> Connection<F> {
 
                 if !stream.recv.is_fin() {
                     self.streams.insert_stopped(stream_id, err);
+                } else if stream.is_drained_and_complete() {
+                    // veil: the peer had finished its send side (the FIN was
+                    // received, the data not read) and the send side here had
+                    // finished too: no STOP_SENDING is sent and no frame will
+                    // come to collect the stream (B-700, README.veil.md item
+                    // 16).
+                    let local = stream.local;
+                    self.streams.collect(stream_id, local);
                 }
 
                 // Once shutdown, the stream is guaranteed to be non-readable.
@@ -5895,6 +5911,10 @@ impl<F: BufFactory> Connection<F> {
                     if stream.is_complete() && !stream.is_readable() {
                         let local = stream.local;
                         self.streams.collect(stream_id, local);
+                    } else {
+                        // veil: the application is told now (B-708,
+                        // README.veil.md item 17).
+                        self.streams.unlink_stopped(stream_id);
                     }
 
                     return Err(Error::StreamStopped(e));
@@ -6078,6 +6098,32 @@ impl<F: BufFactory> Connection<F> {
         };
 
         stream.recv.is_fin()
+    }
+
+    /// veil: `stream_finished()` for the HTTP/3 layer, which removes its entry
+    /// for the stream when this returns true. Marks the stream as released
+    /// (`Stream::h3_released`) so that collecting it is not reported to the
+    /// HTTP/3 layer, unless the peer reset it: a reset not read yet makes
+    /// `h3::Connection::poll()` create the entry again when it reads it, so a
+    /// reset stream is always reported (one load and branch instead of asking
+    /// whether the stream is still readable). A stream with unread data and no
+    /// reset is not finished, so it is not marked either (B-695,
+    /// README.veil.md item 15).
+    #[inline]
+    pub(crate) fn stream_finished_release(&mut self, stream_id: u64) -> bool {
+        let stream = match self.streams.get_mut(stream_id) {
+            Some(v) => v,
+
+            None => return true,
+        };
+
+        let finished = stream.recv.is_fin();
+
+        if finished && !stream.recv.is_reset() {
+            stream.h3_released = true;
+        }
+
+        finished
     }
 
     /// veil: returns true if the application wrote the FIN on the stream's
@@ -7973,6 +8019,13 @@ impl<F: BufFactory> Connection<F> {
                     consumed_flowcontrol,
                 } = stream.recv.reset(error_code, final_size)?;
 
+                // veil: the reset finishes the receive side of a stream the
+                // application stopped reading; collect it below if the send
+                // side finished too, as nothing else will (B-700,
+                // README.veil.md item 16).
+                let drained_local =
+                    stream.is_drained_and_complete().then_some(stream.local);
+
                 if max_data_delta > max_rx_data_left {
                     return Err(Error::FlowControl);
                 }
@@ -7993,6 +8046,10 @@ impl<F: BufFactory> Connection<F> {
 
                 self.reset_stream_remote_count =
                     self.reset_stream_remote_count.saturating_add(1);
+
+                if let Some(local) = drained_local {
+                    self.streams.collect(stream_id, local);
+                }
             },
 
             frame::Frame::StopSending {
@@ -8025,6 +8082,12 @@ impl<F: BufFactory> Connection<F> {
                 };
 
                 let was_writable = stream.is_writable();
+
+                // veil: whether the application had written the FIN. Read it
+                // before `stop()`, which sets the final size and makes
+                // `is_fin()` true in every case (B-708, README.veil.md item
+                // 17).
+                let fin_written = stream.send.is_fin();
 
                 let priority_key = Arc::clone(&stream.priority_key);
 
@@ -8070,7 +8133,15 @@ impl<F: BufFactory> Connection<F> {
 
                     self.streams.insert_reset(stream_id, error_code, final_size);
 
-                    if !was_writable {
+                    // veil: the writable link only brings `StreamStopped` to
+                    // an application that is still writing. One that wrote
+                    // the FIN has nothing left to write and does not look at
+                    // the stream again, and a linked stream is never
+                    // collected by the acknowledgements, so it stayed until
+                    // the connection ended. Unlinked, the acknowledgement of
+                    // the RESET_STREAM collects it (B-708, README.veil.md
+                    // item 17).
+                    if !was_writable && !fin_written {
                         self.streams.insert_writable(&priority_key);
                     }
 
@@ -8171,6 +8242,17 @@ impl<F: BufFactory> Connection<F> {
 
                     if self.should_update_max_data() {
                         self.almost_full = true;
+                    }
+
+                    // veil: a FIN finishes the receive side of a stream the
+                    // application stopped reading; collect it now if the send
+                    // side finished too, as nothing else will (B-700,
+                    // README.veil.md item 16).
+                    if let Some(stream) = self.streams.get(stream_id) {
+                        if stream.is_drained_and_complete() {
+                            let local = stream.local;
+                            self.streams.collect(stream_id, local);
+                        }
                     }
                 }
             },

@@ -229,6 +229,14 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
 
     /// The maximum size of a stream window.
     max_stream_window: u64,
+
+    /// veil: whether `collect()` records the streams the HTTP/3 layer did not
+    /// release (`Stream::h3_released`). Turned on by `h3::Connection` (B-695).
+    report_unreleased: bool,
+
+    /// veil: IDs of collected streams the HTTP/3 layer did not release, until
+    /// it takes them (`h3::Connection::poll()`, B-695).
+    unreleased_collected: Vec<u64>,
 }
 
 impl<F: BufFactory> StreamMap<F> {
@@ -444,6 +452,24 @@ impl<F: BufFactory> StreamMap<F> {
         c.remove();
     }
 
+    /// veil: takes a stream out of the writable set when the application is
+    /// told that the peer stopped its send side. Left linked, it would keep
+    /// the acknowledgement of our RESET_STREAM, and the peer's end of a
+    /// receive side the application stopped reading, from collecting the
+    /// stream (B-708, README.veil.md item 17). Cold and out of line, and on
+    /// the map (the callers keep it and the ID for `collect()` anyway), so
+    /// that `stream_capacity()` and the zero-copy send keep their paths for
+    /// streams that were not stopped; `stream_send()` gains two register
+    /// moves there (the cost section of B-708).
+    #[cold]
+    #[inline(never)]
+    pub fn unlink_stopped(&mut self, stream_id: u64) {
+        if let Some(stream) = self.streams.get(&stream_id) {
+            let priority_key = Arc::clone(&stream.priority_key);
+            self.remove_writable(&priority_key);
+        }
+    }
+
     /// Adds the stream ID to the flushable streams set.
     ///
     /// If the stream was already in the list, this does nothing.
@@ -616,6 +642,12 @@ impl<F: BufFactory> StreamMap<F> {
 
         let s = self.streams.remove(&stream_id).unwrap();
 
+        // veil: let the HTTP/3 layer drop the state it may still keep for the
+        // stream (B-695, README.veil.md item 15).
+        if !s.h3_released && self.report_unreleased {
+            self.unreleased_collected.push(stream_id);
+        }
+
         self.remove_readable(&s.priority_key);
 
         self.remove_writable(&s.priority_key);
@@ -664,6 +696,25 @@ impl<F: BufFactory> StreamMap<F> {
     /// Returns true if the stream has been collected.
     pub fn is_collected(&self, stream_id: u64) -> bool {
         self.collected.contains(stream_id)
+    }
+
+    /// veil: makes `collect()` record the streams the HTTP/3 layer did not
+    /// release (B-695).
+    pub fn set_report_unreleased(&mut self, v: bool) {
+        self.report_unreleased = v;
+    }
+
+    /// veil: returns true if streams the HTTP/3 layer did not release were
+    /// collected since it last took them (B-695).
+    #[inline]
+    pub fn has_unreleased_collected(&self) -> bool {
+        !self.unreleased_collected.is_empty()
+    }
+
+    /// veil: takes the IDs of the collected streams the HTTP/3 layer did not
+    /// release (B-695).
+    pub fn drain_unreleased_collected(&mut self) -> std::vec::Drain<'_, u64> {
+        self.unreleased_collected.drain(..)
     }
 
     /// Returns true if there are any streams that have data to write.
@@ -743,6 +794,11 @@ pub struct Stream<F: BufFactory = DefaultBufFactory> {
     pub incremental: bool,
 
     pub priority_key: Arc<StreamPriorityKey>,
+
+    /// veil: the HTTP/3 layer holds no entry for the stream (it removed the
+    /// entry when the request and response ended). Collecting a stream
+    /// without it is reported to the HTTP/3 layer (B-695).
+    pub h3_released: bool,
 }
 
 impl<F: BufFactory> Stream<F> {
@@ -765,12 +821,48 @@ impl<F: BufFactory> Stream<F> {
             urgency: priority_key.urgency,
             incremental: priority_key.incremental,
             priority_key,
+            h3_released: false,
         }
     }
 
     /// Returns true if the stream has data to read.
     pub fn is_readable(&self) -> bool {
         self.recv.ready()
+    }
+
+    /// veil: returns true if the application stopped reading the stream
+    /// (`Shutdown::Read`), the peer finished its send side (FIN or
+    /// RESET_STREAM), and the send side here finished with all its data and
+    /// the FIN acknowledged. Nothing else collects such a stream when the
+    /// acknowledgement came before the receive side finished: it is never
+    /// readable, so `stream_recv()` is not called for it (B-700,
+    /// README.veil.md item 16).
+    ///
+    /// A send side that was reset (the application's `Shutdown::Write`, or
+    /// quiche's answer to the peer's STOP_SENDING) counts as finished only
+    /// once the peer acknowledged our RESET_STREAM
+    /// (`SendBuf::is_reset_acked()`), as a RESET_STREAM lost after the
+    /// stream is collected is not sent again. If the receive side finished
+    /// before that acknowledgement, the acknowledgement collects the stream.
+    ///
+    /// A send side the peer stopped also needs the application to have been
+    /// told: while the stream is linked as writable, `StreamStopped` has not
+    /// been returned yet, and the application's next stream_capacity(),
+    /// stream_send(), ... returns it and collects the stream. Collected here,
+    /// the application would get `InvalidStreamState` or `Done` instead
+    /// (B-708, README.veil.md item 17).
+    #[inline]
+    pub fn is_drained_and_complete(&self) -> bool {
+        if !self.recv.is_draining() || !self.is_complete() {
+            return false;
+        }
+
+        if self.send.is_stopped() {
+            return self.send.is_reset_acked() &&
+                !self.priority_key.writable.is_linked();
+        }
+
+        !self.send.is_shutdown() || self.send.is_reset_acked()
     }
 
     /// Returns true if the stream has enough flow control capacity to be
