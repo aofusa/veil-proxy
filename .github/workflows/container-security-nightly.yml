@@ -523,6 +523,9 @@ jobs:
         run: cargo test --lib --no-default-features --features full-windows
       - name: Clippy (full-windows)
         run: cargo clippy --all-targets --no-default-features --features full-windows -- -D warnings
+      # B-814: C の API のクレートの単体（Windows だけの経路を持つ。Linux は ci.yml の test のジョブ）
+      - name: Unit tests (lib, veil-capi-core)
+        run: cargo test --lib -p veil-capi-core
 
   # F-346: unit (windows) と同じ理由。macOS は quiche の BoringSSL に cmake を使う（bindings.yml の macOS も入れていないので、ランナーに入っている前提）
   unit-macos:

@@ -4,6 +4,8 @@
 #   gh workflow run dev-check.yml --ref <枝> -f command=test-lib -f features=full -f filter='proxy::h1::tests::'
 #   gh workflow run dev-check.yml --ref <枝> -f command=test-target -f target=standalone_e2e \
 #     -f features=full,epoll -f filter='b749_ route_preview' -f repeat=20
+#   gh workflow run dev-check.yml --ref <枝> -f command=test-lib -f package=veil-capi-core -f features=none -f filter='b801_'
+#   gh workflow run dev-check.yml --ref <枝> -f command=clippy -f package=veil-proxy-kit -f features=full
 #   gh workflow run dev-check.yml --ref <枝> -f command=quiche-lib -f filter='stream_reprioritize' -f repeat=20
 #   gh workflow run dev-check.yml --ref <枝> -f command=build -f features=none -f no_default_features=true
 #   gh workflow run dev-check.yml --ref <枝> -f os=macos -f command=test-lib -f features=full-macos \
@@ -20,7 +22,7 @@
 # - キャッシュは main の ci.yml の同じ種類のジョブ（macos・windows は bindings.yml のジョブ）のものを読むだけで、
 #   保存しない（枝ごとのキャッシュで上限を使わない）。toolchain が stable でないときは当たらない
 name: dev-check
-run-name: "dev-check: ${{ inputs.os }} ${{ inputs.toolchain }} ${{ inputs.command }} [${{ inputs.features }}] ${{ inputs.target }} ${{ inputs.filter }}"
+run-name: "dev-check: ${{ inputs.os }} ${{ inputs.toolchain }} ${{ inputs.command }} ${{ inputs.package }} [${{ inputs.features }}] ${{ inputs.target }} ${{ inputs.filter }}"
 
 on:
   workflow_dispatch:
@@ -58,6 +60,10 @@ on:
         default: false
       target:
         description: "test-target のときの試験ターゲット（例: standalone_e2e・integration_tests・mesh_istio_fixtures）"
+        type: string
+        default: ""
+      package:
+        description: "crates/ の下のクレートの名前（空 = 本体。test-lib と clippy で効く）。例: veil-capi-core・veil-proxy-kit。features はそのクレートのもの（veil-proxy-kit のほかは none）"
         type: string
         default: ""
       filter:
@@ -101,6 +107,7 @@ jobs:
           IN_FEATURES: ${{ inputs.features }}
           IN_NO_DEFAULT: ${{ inputs.no_default_features }}
           IN_TARGET: ${{ inputs.target }}
+          IN_PACKAGE: ${{ inputs.package }}
           IN_FILTER: ${{ inputs.filter }}
           IN_REPEAT: ${{ inputs.repeat }}
           IN_OS: ${{ inputs.os }}
@@ -169,6 +176,7 @@ jobs:
           IN_FEATURES: ${{ inputs.features }}
           IN_NO_DEFAULT: ${{ inputs.no_default_features }}
           IN_TARGET: ${{ inputs.target }}
+          IN_PACKAGE: ${{ inputs.package }}
           IN_FILTER: ${{ inputs.filter }}
           IN_REPEAT: ${{ inputs.repeat }}
           IN_OS: ${{ inputs.os }}

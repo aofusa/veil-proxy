@@ -17,6 +17,10 @@
 #                  `none` と IN_NO_DEFAULT=true
 #   IN_NO_DEFAULT  true | false（--no-default-features）
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
+#   IN_PACKAGE     crates/ の下のクレートの名前（空 = 本体。B-814）。test-lib と clippy で使う。IN_FEATURES はその
+#                  クレートの feature になる（自分の feature を持つのは veil-proxy-kit だけで、ほかは `none`）。
+#                  本体の feature の OS ごとの決まり（下の IN_OS）は掛けない。clippy はそのクレートだけを検査する
+#                  （`--no-deps`。依存の本体は、その feature の組でビルドするだけ）
 #   IN_FILTER      試験名の絞り込み（空白区切りで複数。空 = 全部）
 #   IN_REPEAT      試験を繰り返す回数（1〜50。最初の失敗で止まる）
 #   IN_OS          linux | macos | windows（回すランナーの OS。F-393）。macos・windows は IN_NO_DEFAULT=true が要り
@@ -32,6 +36,7 @@ command="${IN_COMMAND:-test-lib}"
 features="${IN_FEATURES:-}"
 no_default="${IN_NO_DEFAULT:-false}"
 target="${IN_TARGET:-}"
+package="${IN_PACKAGE:-}"
 filter="${IN_FILTER:-}"
 repeat="${IN_REPEAT:-1}"
 os="${IN_OS:-linux}"
@@ -74,9 +79,22 @@ case "$os" in
   *) die "os must be one of linux, macos, windows" ;;
 esac
 [[ "$toolchain" =~ $re_toolchain ]] || die "toolchain must be 'stable', 1.NN or 1.NN.P"
+# 許す名前の表（crates/ の下のワークスペースのクレート）。値は `-p` の引数になるので、表に無いものは通さない
+case "$package" in
+  "") ;;
+  -*) die "package must be a crate name, not an option" ;;
+  veil-capi | veil-capi-core | veil-capi-helpers | veil-proxy-build | veil-proxy-kit | veil-proxy-macros | veil-python) ;;
+  *) die "package must be one of veil-capi, veil-capi-core, veil-capi-helpers, veil-proxy-build, veil-proxy-kit, veil-proxy-macros, veil-python" ;;
+esac
+if [ -n "$package" ]; then
+  case "$command" in
+    test-lib | clippy) ;;
+    *) die "package is only for the test-lib and clippy commands" ;;
+  esac
+fi
 if [ "$os" != linux ]; then
   [ "$command" != quiche-lib ] || die "quiche-lib runs on linux only"
-  if [ "$no_default" != true ]; then
+  if [ -z "$package" ] && [ "$no_default" != true ]; then
     die "the default features assume Linux; on $os set features=full-$os and no_default_features=true"
   fi
 fi
@@ -84,7 +102,7 @@ if [ -n "$features" ] && ! [[ "$features" =~ $re_features ]]; then
   die "features must be a comma-separated list of feature names"
 fi
 # `full`（Linux 向けの組）は macOS・Windows では使わない。語の単位で見る（full-macos・full-windows は別の feature）
-if [ "$os" != linux ]; then
+if [ "$os" != linux ] && [ -z "$package" ]; then
   case ",$features," in
     *,full,*)
       os_name=macOS
@@ -95,6 +113,9 @@ if [ "$os" != linux ]; then
 fi
 if [ "$features" = none ]; then
   features=""
+fi
+if [ -n "$package" ] && [ "$package" != veil-proxy-kit ] && [ -n "$features" ]; then
+  die "$package has no features of its own; set features=none"
 fi
 if ! [[ "$repeat" =~ $re_repeat ]] || [ "$((10#$repeat))" -lt 1 ] || [ "$((10#$repeat))" -gt 50 ]; then
   die "repeat must be a number from 1 to 50"
@@ -134,6 +155,13 @@ else
   unset LC_ALL
 fi
 
+pkg=()
+lint_args=(-D warnings)
+if [ -n "$package" ]; then
+  pkg=(-p "$package")
+  lint_args=(--no-deps -D warnings)
+fi
+
 feat=()
 if [ "$no_default" = true ]; then
   feat+=(--no-default-features)
@@ -166,7 +194,7 @@ fi
 if [ "$mode" = plan ]; then
   echo "dev-check: os=$os toolchain=$toolchain bash=$BASH_VERSION" >&2
   echo "dev-check: command=$command features=${features:-<default>} no_default_features=$no_default" \
-    "target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
+    "package=${package:-<root>} target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
   echo "cache=$cache"
   echo "toolchain=$toolchain"
   exit 0
@@ -180,13 +208,13 @@ case "$command" in
     exec cargo build ${feat[@]+"${feat[@]}"}
     ;;
   clippy)
-    exec cargo clippy --all-targets ${feat[@]+"${feat[@]}"} -- -D warnings
+    exec cargo clippy --all-targets ${pkg[@]+"${pkg[@]}"} ${feat[@]+"${feat[@]}"} -- "${lint_args[@]}"
     ;;
   doc)
     RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps ${feat[@]+"${feat[@]}"}
     ;;
   test-lib)
-    sel=(--lib)
+    sel=(--lib ${pkg[@]+"${pkg[@]}"})
     ;;
   test-target)
     sel=(--test "$target")
