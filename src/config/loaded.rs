@@ -2947,7 +2947,8 @@ mod b516_route_resolution_tests {
     }
 
     /// B-738: 固定応答（`type = "Respond"`）の `status` とフォルトの中断の `fault.abort_status` は最後の応答なので
-    /// 200..=599。1xx・600 以上は起動とリロードの両方が拒み、誤りの文は鍵の名前と値を言う（以前は 100..=599 を受け、
+    /// 200..=599。1xx・600 以上は起動とリロードの両方が拒み、誤りの文は鍵の名前と範囲を言う（`fault.abort_status` は値も。
+    /// `status` の文は serde の読み込みの中の検査なので値を入れない。B-801）（以前は 100..=599 を受け、
     /// 本文の付いた 103 が HTTP/1.1 のクライアントの応答の列をずらした）。200・599 は通る
     // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
     #[cfg(feature = "http2")]
@@ -2970,7 +2971,7 @@ mod b516_route_resolution_tests {
         for st in [100u16, 103, 199, 600] {
             let n = st.to_string();
             let cfg = write_config(dir.path(), &respond(st));
-            assert_rejected(&cfg, &["[route.action] status", &n, "200..=599"]);
+            assert_rejected(&cfg, &["[route.action] status", "200..=599"]);
             let cfg = write_config(dir.path(), &abort(st));
             assert_rejected(&cfg, &["fault.abort_status", &n, "200..=599"]);
         }
