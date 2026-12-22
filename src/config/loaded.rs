@@ -2803,7 +2803,7 @@ mod b806_load_text_tests {
     fn b806_build_errors_are_one_line() {
         let upstream = resolve_error(
             "[upstreams.\"u\\nFAKE\"]\nservers = [\"https://127.0.0.1:1\"]\n\
-             [upstreams.\"u\\nFAKE\".tls]\ntls_ca = \"/nonexistent/veil-b806\\nFAKE.pem\"\n",
+             tls_ca = \"/nonexistent/veil-b806\\nFAKE.pem\"\n",
         );
         assert_one_line(&upstream);
         assert!(
