@@ -429,7 +429,7 @@ EOF
     # 失敗する方へは探りの 1 要求だけが届き、その失敗で次の罰（倍。既定の max-penalty の 60 秒）に入る。直す前は罰の後に
     # 全部の要求の候補へ戻し、max-failures の 3 回の失敗をまた客へ返した。眠って待たず、1 秒ごとに送って 500 を待つ
     # （90 秒まで）
-    local waited=-1 after=0
+    local waited=-1 after=0 after_ok=0
     end=$((last500 + 90))
     while [ $SECONDS -lt $end ]; do
       out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
@@ -438,16 +438,19 @@ EOF
     done
     for i in $(seq 20); do
       out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
-      [ "$out" = 500 ] && after=$((after+1))
+      case "$out" in
+        500) after=$((after+1)) ;;
+        200) after_ok=$((after_ok+1)) ;;
+      esac
     done
     if [ $waited -lt 0 ]; then
       bad "failure accrual: no probe reached the failing endpoint within 90 s of the ejection"
     elif [ $waited -lt 28 ]; then
       bad "failure accrual: the failing endpoint got a request ${waited}s after the ejection (min-penalty 30s)"
-    elif [ $after -eq 0 ]; then
-      ok "failure accrual: one probe ${waited}s after the ejection, none of the next 20 requests reach the failing endpoint"
+    elif [ $after -eq 0 ] && [ $after_ok -ge 18 ]; then
+      ok "failure accrual: one probe ${waited}s after the ejection, none of the next 20 requests reach the failing endpoint ($after_ok/20 ok)"
     else
-      bad "failure accrual: $after of the 20 requests after the failed probe reached the failing endpoint (want 0)"
+      bad "failure accrual: of the 20 requests after the failed probe, $after got 500 (want 0) and $after_ok got 200 (want at least 18)"
     fi
   else
     bad "failure accrual: $n/20 ($warm)"

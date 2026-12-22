@@ -1534,7 +1534,7 @@ fn outlier_detection(name: &str, o: &p::OutlierDetection) -> R<OutlierCfg> {
         dur(&o.max_ejection_time).unwrap_or_else(|| base_ejection.max(Duration::from_secs(300)));
     if max_ejection < base_ejection {
         return Err(format!(
-            "cluster {name}: outlier detection max_ejection_time is shorter than base_ejection_time"
+            "cluster {name}: outlier detection max_ejection_time ({max_ejection:?}) is shorter than base_ejection_time ({base_ejection:?})"
         ));
     }
     Ok(OutlierCfg {

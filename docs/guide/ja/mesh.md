@@ -61,7 +61,8 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 - トラフィック管理のタスク: フォルト注入（abort・delay）、タイムアウト、リトライ、ヘッダの変更、トラフィックの移行、
   書き換えとサブセット、ミラーリング、サーキットブレーカと外れ値検出、一貫性ハッシュ。
   - 外れ値検出の外し方と戻し方は Envoy と同じです。外す時間は `baseEjectionTime` × 続けて外した回数で、Envoy の
-    `max_ejection_time`（既定 300 秒）まで延び、回数は外さない `interval` ごとに 1 減ります。`maxEjectionPercent` は外れて
+    `max_ejection_time`（既定は 300 秒と `baseEjectionTime` の大きいほう）まで延び、回数は外さない `interval` ごとに 1
+    減ります。`max_ejection_time` が `base_ejection_time` より短いクラスタは拒否（NACK）し、前の設定を残します。`maxEjectionPercent` は外れて
     いるエンドポイントの割合の上限で、これから外すものも数えます。Istio の既定の 10 % では、エンドポイントが 10 未満の
     サービスは 1 つも外しません。小さいサービスで外すには、DestinationRule の `maxEjectionPercent` を上げてください
     （2 つのエンドポイントの 1 つなら 50 など）。
@@ -126,7 +127,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   Circuit Breaking（failure accrual）。短い有効期間の証明書の更新、制御プレーンの再起動。
   - failure accrual は linkerd2-proxy と同じに動きます。`max-failures` 回続けて失敗したエンドポイントには、罰の間、要求を
     送りません（罰は `min-penalty` から、探りが失敗するたびに倍で `max-penalty` まで。その `jitter-ratio` 倍までの
-    ゆらぎを足します）。罰が明けると 1 つの要求だけが探りとして届き、成功なら戻し（次の罰は `min-penalty` から）、
+    ゆらぎを足します。足した合計は `max-penalty` を超えません）。罰が明けると 1 つの要求だけが探りとして届き、成功なら戻し（次の罰は `min-penalty` から）、
     失敗なら次の罰に入ります。
 - 観測: `/metrics` は linkerd2-proxy と同じ名前とラベル（`request_total`・`response_total`・`response_latency_ms`・
   `tcp_*`・`control_identity_cert_expiration_timestamp_seconds`）なので `linkerd viz stat`・`edges` が動きます。4190 の
@@ -206,9 +207,16 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   ままにして、流量を受けずに展開を止めます。
 - 外れ値検出（Istio）は、続けての 5xx と続けてのゲートウェイの失敗の検出だけを実装し、`splitExternalLocalOriginErrors` は
   無視します（エンドポイントに届かない失敗は、いつも失敗に数えます）。外したエンドポイントは外す時間が終わるとすぐ戻ります
-  （Envoy は次の `interval` で戻します）。
+  （Envoy は次の `interval` で戻します）。5xx の応答とゲートウェイの失敗を 1 つの数えで数えるので、
+  `consecutiveGatewayErrors: 3` では 500・500・502 と続いても外します（Envoy は外しません）。`enforcing_*` の割合は使わず、
+  回数に達した検出はいつも外し、ゲートウェイの失敗の検出は `consecutive_gateway_failure` があるときだけ動きます（Istio の
+  作る設定では差は出ません）。外すかどうかはワーカーごとに決めるので、いくつものエンドポイントが同じ瞬間に失敗すると、外れた
+  割合が `maxEjectionPercent` を一時的に超えることがあります。
+- 外れ値検出と failure accrual は、HTTP のステータスと接続の失敗で成否を決めます。gRPC のステータスは見ないので、
+  `grpc-status: 14` の付いた `200` の応答や、ヘッダの後でリセットされた応答は成功に数えます。
 - failure accrual（Linkerd）: 探りが 10 秒たっても終わらなければ次の要求も探りとして送り、先に出た結果で決めます
-  （linkerd2-proxy は 1 つの探りを期限なしで待ちます）。`unified` の failure accrual の成功率の側は実装せず、
+  （linkerd2-proxy は 1 つの応答を期限なしで待ちます）。結果にするのは探りの応答だけです（linkerd2-proxy は、探りの間に
+  届いた、前に送った要求の応答も結果にします）。`unified` の failure accrual の成功率の側は実装せず、
   続けての失敗の側だけを使います。
 - サービスの全部のエンドポイントが外れているとき、veil はその 1 つへ要求を送り続けます。linkerd2-proxy と、Istio が既定で
   パニックのしきい値を 0 にする（`minHealthPercent`）Envoy は、要求を失敗させます。

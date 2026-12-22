@@ -64,8 +64,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Traffic management tasks: fault injection (abort, delay), timeouts, retries, header changes, traffic shifting,
   rewrites and subsets, mirroring, circuit breaking and outlier detection, consistent hashing.
   - Outlier detection ejects and readmits as Envoy does. The ejection time is `baseEjectionTime` times the number of
-    consecutive ejections, up to Envoy's `max_ejection_time` (300 s by default); that number goes down by one per
-    `interval` without an ejection. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
+    consecutive ejections, up to Envoy's `max_ejection_time` (by default 300 s or `baseEjectionTime`, whichever is
+    longer); that number goes down by one per `interval` without an ejection. A cluster whose `max_ejection_time` is
+    shorter than its `base_ejection_time` is rejected (NACK), and the previous configuration stays in effect. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
     to be ejected: with Istio's default of 10 %, a service with fewer than ten endpoints never ejects one. To eject in
     a small service, raise `maxEjectionPercent` in the DestinationRule (for example 50 for one of two endpoints).
 - Security: `AuthorizationPolicy` (HTTP and TCP), `RequestAuthentication` (JWT with inline JWKS).
@@ -134,7 +135,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   Circuit Breaking (failure accrual); certificate renewal with short-lived certificates; control plane restarts.
   - Failure accrual works as in linkerd2-proxy: after `max-failures` consecutive failures the endpoint gets no
     requests for the penalty (`min-penalty`, doubled after each failed probe up to `max-penalty`, plus up to
-    `jitter-ratio` of it). When the penalty ends, one request probes the endpoint: success readmits it (the next
+    `jitter-ratio` of it; the sum never exceeds `max-penalty`). When the penalty ends, one request probes the endpoint: success readmits it (the next
     penalty starts again from `min-penalty`), failure starts the next penalty.
 - Observability: `/metrics` with linkerd2-proxy's names and labels (`request_total`, `response_total`,
   `response_latency_ms`, `tcp_*`, `control_identity_cert_expiration_timestamp_seconds`), so `linkerd viz stat` and
@@ -168,8 +169,17 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Outlier detection (Istio) implements the consecutive 5xx and consecutive gateway error detectors only, and
   `splitExternalLocalOriginErrors` is ignored (failures to reach an endpoint always count as errors). An ejected
   endpoint comes back as soon as its ejection time ends; Envoy brings it back at the next `interval`.
+  veil keeps one count for 5xx responses and gateway errors, so with `consecutiveGatewayErrors: 3` the sequence
+  500, 500, 502 ejects an endpoint, which Envoy does not do. The `enforcing_*` percentages are ignored: a detector that
+  reaches its count always ejects, and the gateway error detector is off unless `consecutive_gateway_failure` is set
+  (Istio's own configuration is not affected). Each worker decides on its own, so when several endpoints fail at the
+  same moment the share of ejected endpoints can briefly exceed `maxEjectionPercent`.
+- Outlier detection and failure accrual judge a request by its HTTP status and by connection failures. The gRPC status
+  is not read: a `200` response with `grpc-status: 14`, or one whose stream is reset after the headers, counts as a
+  success.
 - Failure accrual (Linkerd): when a probe has not finished after 10 seconds, the next request probes too, and the first
-  result decides (linkerd2-proxy waits for the one probe without a limit). The success-rate part of the `unified`
+  result decides (linkerd2-proxy waits for one response without a limit). Only a probe's response decides; linkerd2-proxy
+  also accepts the response to an earlier request that arrives while it probes. The success-rate part of the `unified`
   failure accrual is not implemented; only its consecutive failures are.
 - When every endpoint of a service is ejected, veil still sends requests to one of them. linkerd2-proxy, and Envoy with
   the panic threshold of 0 that Istio sets by default (`minHealthPercent`), fail them instead.

@@ -42,14 +42,19 @@ kind の上の E2E は統合の後）**
 - Linkerd の形（`Readmit::Linkerd`。`linkerd::discovery::outlier` が `max_backoff`・`jitter_ratio` も読む）:
   - 罰 = `min(min_backoff × 2^n, max_backoff)` + `[0, その × jitter_ratio]` のゆらぎ（足して `max_backoff` を超えない）。
     `n` は今までの罰の回数（最初の罰は 0）。
-  - 探りの成功で戻し（回数も数えも 0。次の罰は最小から）、失敗で次の罰。
+  - 探りの成功で戻し（数えは 0。罰の回数は次に外すときに最初から数えるので、戻すときには書かない）、失敗で次の罰。
   - 結果の無い探り（`Picked::abandon`、`end`・`abandon` を呼ばずに捨てた `Picked` の Drop）は返し、次の要求がすぐ探りを取れる。
-    後の探り・結果の決まった後の状態は書き換えない。
+    後の探り・結果の決まった後の状態は書き換えない。クライアントが要求の本文の途中で切った探りも返す
+    （[B-755](B-755-mesh-client-body-abort-counted-as-upstream-failure.md)）。
   - 終わらない探りは、`PROBE_DEADLINE_MS`（10 秒）を過ぎたら次の要求も探りとして通し、**先に出た結果で決める**。前の探りの結果を
     捨てる形にすると、どの要求も 10 秒より長いエンドポイント（長いストリーム・時間切れまで待つ上流）が、戻れない・罰が
     延びないままになる。後から出た結果は、探りの段が終わっていれば普通の要求として扱う（罰を 2 回進めない）。
-    linkerd2-proxy の探りに期限は無い（`probation` は次の応答 1 つを待つ）。
-  - 罰の間・探りの最中・探り待ちの間の、探りでない要求の結果は数えない（門の閉じた間の応答を捨てる linkerd2-proxy と同じ）。
+    先に出た結果で決めるのは、同じ罰の後の探りの間だけ: `Picked::probe` は罰の通しの回数（`EndpointState::penalties`）の下の
+    16 ビットを持ち、その後に別の罰が始まっていれば、前の探りの結果は捨てる（後の探りの段を終わらせず、罰も延ばさない）。
+    linkerd2-proxy の探りに期限は無い。
+  - 罰の間・探りの最中・探り待ちの間の、探りでない要求の結果は数えず、戻しも外しもしない。linkerd2-proxy は、罰の間に届いた
+    応答は捨てるが、`probation` の間は届いた次の応答 1 つで決めるので、外す前に送った要求の応答が先に届くとそれが結果になる。
+    veil は探りとして送った要求の結果だけで決める（ガイドの違いの節に書いた）。
 - Envoy の形（`Readmit::Envoy`。`translate::outlier_detection` が `max_ejection_time`・`max_ejection_time_jitter` を読む）:
   - 外す時間 = `min(base_ejection_time × 外した後の回数, max_ejection_time)` + `[0, max_ejection_time_jitter]` ミリ秒。回数は
     `n × base < max + base` の間だけ増える。`max_ejection_time` の既定は 300 秒と base の大きい方で、base より短い設定は拒否する
@@ -70,7 +75,8 @@ kind の上の E2E は統合の後）**
   既定で `healthy_panic_threshold` を 0 にする（`applyOutlierDetection` の `minHealthPercent`）ので、Envoy もパニックにせず要求を
   失敗させる（veil は `healthy_panic_threshold` を読まない）。変えていない。`mesh.md` に書いた。
 - Envoy は外すかどうかを主スレッド 1 つで決める。veil はワーカーごとに決めるので、別々のエンドポイントが同じ瞬間に回数に
-  達すると、上限を 1 つ超えて外し得る（前から）。
+  達すると、どれも「まだ上限の内」と読んで外し、N ワーカーで最大 N−1 個まで上限を超え得る（`always_eject_one` の 1 つも同じ。
+  前から）。
 
 ## `Picked` の使い方（呼び手がすること）
 
@@ -83,8 +89,8 @@ kind の上の E2E は統合の後）**
     上流の状態で呼ぶ。
   - `abandon()`（新しい）: 上流の答えが無い終わり（下流の本文の誤りなど）。同時要求数だけを戻し、外れ値検出には数えず、探りなら
     返す。
-- このチケットで替えた呼び手: 下流の不正な chunked（`http1.rs`）・宣言と合わない本文（`h2.rs` の `to_h1` の 2 か所）は
-  `abandon()`、応答のヘッダを客へ書けなかった終わり（`http1.rs`・`h2.rs` の `to_h1`）は上流の状態で `end`。前はどれも
+- このチケットで替えた呼び手: 下流の不正な chunked（`http1.rs`）・宣言と合わない本文（`h2.rs` の `to_h1`）は `abandon()`
+  （途中で切れた本文・上流への書き込みの失敗との見分けは B-755）、応答のヘッダを客へ書けなかった終わり（`http1.rs`・`h2.rs` の `to_h1`）は上流の状態で `end`。前はどれも
   `end(false, false)`（成功）で、探りなら壊れたエンドポイントを戻した。Wasm のローカル応答の `end(false, false)` は、Wasm の束の
   枝が上流の状態に直している。
 - どちらも呼ばずに `Picked` を捨てると（フューチャの取り消し）、探りは Drop で返る。同時要求数は戻らない（今と同じ）。
@@ -153,6 +159,11 @@ Istio 1.31.1 が DestinationRule から書くのは 1〜6・10〜15（`applyOutl
     ROUND_ROBIN × 失敗する方が先・後 × 重み 1・10000。
   - `b728_linkerd_one_probe_among_simultaneous_requests`: 8 つのスレッドが同時に選んだ 400 の要求のうち、失敗する方へ届くのは
     ちょうど 1 つで、それが探り。捨てた探りは返る。
+  - `b728_settle_does_not_overwrite_another_request`: 外れの 1 語を読んでから書くまでの間に、ほかの要求を必ず割り込ませる
+    （試験のビルドだけの差し込み点）。ほかの要求が取った探りを 2 つ目の探りにしない、ほかの要求が始めた罰を消さない（Linkerd・
+    Envoy の形、釣り合わせの 3 つの方式）。
+  - `b728_linkerd_late_probe_result_does_not_decide_a_later_round`: 期限を過ぎて引き継がれた探りの結果が、後の罰の探りの最中に
+    届いても、成功・失敗のどちらも何も変えない。
   - `b728_linkerd_probe_without_a_result_is_given_back`: `abandon` と Drop は探りを返し、罰の回数・後の探りを変えない。
   - `b728_linkerd_first_result_of_overlapping_probes_decides`: 期限の前は引き継がない、過ぎたら 1 つだけ引き継ぐ、前・後の
     どちらが先に終わっても、成功なら戻り失敗なら 60 秒、後の結果は罰を進めない。
@@ -177,6 +188,7 @@ Istio 1.31.1 が DestinationRule から書くのは 1〜6・10〜15（`applyOutl
 
 ## 関連
 
+- [B-755](B-755-mesh-client-body-abort-counted-as-upstream-failure.md)（クライアントの側の終わりを数えない）
 - [B-710](B-710-mesh-pick-returns-unusable-endpoint.md)（見つけた調べ）・F-218（外れ値検出の状態の引き継ぎ）・F-223（Linkerd の
   互換）・[B-733](B-733-mesh-max-ejection-percent-differs-from-envoy.md)・[B-734](B-734-mesh-outlier-enforcing-percentages-ignored.md)・
   [B-735](B-735-mesh-outlier-counters-differ-from-envoy.md)・[B-747](B-747-mesh-linkerd-unified-failure-accrual-success-rate.md)・
