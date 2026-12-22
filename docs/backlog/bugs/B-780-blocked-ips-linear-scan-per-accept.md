@@ -1,6 +1,6 @@
 # B-780: `security.blocked_ips` の照合が線形走査（受理ごと・UDP の新しいセッションごとに全件をなめる。上限も無い）
 
-**状態: 未着手（2026-12-22 起票。チケットだけ）**。優先度 P2。
+**状態: 実装済み（2026-12-22。枝 `perf/v0120-b780-blocked-ips-binary-search`。命令数は未測定）**。優先度 P2。
 
 ## 見つけた所
 
@@ -21,3 +21,18 @@ F-391 の R1 の見直し（2026-12-22）。`src/config/runtime_state.rs:51` あ
 ## 確認
 
 単体（境界・重なり・IPv4 射影の IPv6）・命令数（0 件・数件・10 万件）。
+
+## 直し方（2026-12-22）
+
+- `BlockedIps`（`src/config/net_policy.rs`）: IPv4・IPv6 を分け、両端を含む範囲を始まりの順に並べて重なりと隣り合いを
+  まとめた `Box<[_]>`。起動・リロード・VDS の適用（`set_global_blocked_ips`）で作る。
+- 照合（`is_ip_blocked`）: `ArcSwap` の読み → 空なら分岐 1 つで抜ける → `to_canonical` 1 回 → `partition_point` → 終わりと
+  比べる。件数が少ないときの線形の分岐は足さない（以前は項目ごとに `to_canonical`・族の判定・マスクの組み立てをしていた）。
+- IPv4 射影の IPv6 は以前と同じく IPv4 として比べる（IPv6 の範囲〈`::/0` など〉は射影のクライアントに当たらない）。
+- 上限: `security.blocked_ips` は 1,000,000 件まで（`validate_config`。起動・リロード・VDS の適用・`veil -t`）。
+- ルートの `allowed_ips`・`denied_ips`・`trusted_proxies`、起動ログの件数（設定に書いた項目の数）は変えていない。
+
+## 試験
+
+`config::net_policy::blocked_ips_tests`（境界・まとめ・10 万件・以前の線形の照合との差分）、
+`config::validate` の `b780_blocked_ips_entry_limit`、VDS の実行時の値の試験に上限超えの NACK を追加。

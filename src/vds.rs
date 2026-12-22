@@ -2881,6 +2881,13 @@ mod tests {
                 all_runtime_keys(),
                 "[security] blocked_ips: invalid IP address or CIDR range at entry 2",
             ),
+            // B-780: 件数の上限を超える一覧
+            (
+                json!({"prometheus": {"enabled": true},
+                       "security": {"blocked_ips": vec!["203.0.113.9"; 1_000_001]}}),
+                all_runtime_keys(),
+                "[security] blocked_ips: 1000001 entries exceed the limit of 1000000",
+            ),
             (
                 json!({"prometheus": {"enabled": true}, "security": {"path_normalization": "sometimes"}}),
                 all_runtime_keys(),

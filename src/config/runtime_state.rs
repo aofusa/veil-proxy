@@ -28,20 +28,20 @@ pub static TLS_RELOADER_ACTIVE: AtomicBool = AtomicBool::new(false);
 ///
 /// `accept` 直後（TLS ハンドシェイク前・ハンドラ spawn 前）に評価し、ブロック対象 IP の
 /// 接続を即座に切断することで、既知の不正 IP に対する TLS ハンドシェイク等の高コスト処理を
-/// 行わずに弾く。CIDR は起動時にパース済み（`CidrRange`）で保持し、accept ホットパスでは
-/// 文字列パースを行わない。`ArcSwap` により SIGHUP ホットリロードに対応する。
+/// 行わずに弾く。起動時・リロード時に整列した範囲の並び（[`BlockedIps`]）にして保持し、accept ホットパスでは
+/// 文字列パースをせず二分探索する。`ArcSwap` により SIGHUP ホットリロードに対応する。
 ///
 /// 注: NIC ドライバ段でドロップする XDP/eBPF（F-35 の本来の設計）は、ビルドに nightly +
 /// bpf-linker、実行に CAP_BPF/対応 NIC を要し本リポジトリのサンドボックスでは検証不能なため、
 /// 検証可能な「ユーザースペース最前線（accept 段の事前ドロップ）」をまず実装する。
-pub static GLOBAL_BLOCKED_IPS: Lazy<ArcSwap<Vec<CidrRange>>> =
-    Lazy::new(|| ArcSwap::from_pointee(Vec::new()));
+pub static GLOBAL_BLOCKED_IPS: Lazy<ArcSwap<BlockedIps>> =
+    Lazy::new(|| ArcSwap::from_pointee(BlockedIps::from_ranges(&[])));
 
 /// グローバル IP ブロックリストを設定する（起動・リロード・制御プレーンの適用で呼ぶ）。
 /// 項目の読み方は設定の検査と同じ。読めない項目が 1 つでもあれば、一覧を変えずに誤りを返す。
 pub fn set_global_blocked_ips(cidrs: &[String]) -> io::Result<()> {
     let parsed = super::net_policy::parse_ip_list("[security] blocked_ips", cidrs)?;
-    GLOBAL_BLOCKED_IPS.store(Arc::new(parsed));
+    GLOBAL_BLOCKED_IPS.store(Arc::new(BlockedIps::from_ranges(&parsed)));
     Ok(())
 }
 
@@ -50,11 +50,7 @@ pub fn set_global_blocked_ips(cidrs: &[String]) -> io::Result<()> {
 /// ブロックリスト未設定（空）時は即 `false` を返し、ホットパスのオーバーヘッドを発生させない。
 #[inline]
 pub fn is_ip_blocked(ip: std::net::IpAddr) -> bool {
-    let list = GLOBAL_BLOCKED_IPS.load();
-    if list.is_empty() {
-        return false;
-    }
-    list.iter().any(|cidr| cidr.contains_addr(ip))
+    GLOBAL_BLOCKED_IPS.load().contains(ip)
 }
 
 /// グレースフルシャットダウンタイムアウト（秒）

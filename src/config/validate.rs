@@ -396,7 +396,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
 
 fn validate_config_sections(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
-    validate_ip_list("[security] blocked_ips", &config.security.blocked_ips)?;
+    validate_blocked_ips(&config.security.blocked_ips)?;
     validate_sandbox_namespaces(&config.security)?;
     // F-391: 配れないキーを許す設定は誤り
     #[cfg(feature = "vds")]
@@ -737,6 +737,25 @@ fn validate_config_sections(config: &Config) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// `[security] blocked_ips` に書ける項目の数の上限
+// B-780: VDS の応答の大きさのほかに上限が無かった
+pub(super) const MAX_BLOCKED_IPS: usize = 1_000_000;
+
+/// `[security] blocked_ips` の件数と全部の項目を確かめる。起動・リロード・制御プレーンの適用・`veil -t` が通る。
+/// 件数の誤りの文は件数と上限だけ
+fn validate_blocked_ips(list: &[String]) -> io::Result<()> {
+    if list.len() > MAX_BLOCKED_IPS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "[security] blocked_ips: {} entries exceed the limit of {MAX_BLOCKED_IPS}",
+                list.len()
+            ),
+        ));
+    }
+    validate_ip_list("[security] blocked_ips", list)
 }
 
 /// ルート設定の妥当性チェック
@@ -1189,6 +1208,19 @@ mod b781_tests {
              [route.security]\n{route_security}\n"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn b780_blocked_ips_entry_limit() {
+        let mut config = cfg("", "", "");
+        config.security.blocked_ips = vec!["192.0.2.1".to_string(); MAX_BLOCKED_IPS];
+        validate_config(&config).unwrap();
+        config.security.blocked_ips.push("192.0.2.1".to_string());
+        let e = validate_config(&config).expect_err("over the limit");
+        assert_eq!(
+            e.to_string(),
+            "[security] blocked_ips: 1000001 entries exceed the limit of 1000000"
+        );
     }
 
     #[test]

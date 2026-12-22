@@ -273,6 +273,75 @@ fn invalid_ip_entry(what: &str, index: usize) -> io::Error {
     )
 }
 
+/// `[security] blocked_ips` の照合に使う形。IPv4・IPv6 を分け、両端を含む範囲を始まりの順に並べて、重なりと
+/// 隣り合いをまとめてある（適用の時に作る。照合は二分探索で、確保しない）
+// B-780: 以前は一覧を先頭から全部調べていて、受理ごと・UDP の新しいセッションごとの命令数が件数に比例した
+#[derive(Debug)]
+pub struct BlockedIps {
+    /// 1 件も無い（照合を分岐 1 つで抜ける）
+    empty: bool,
+    v4: Box<[(u32, u32)]>,
+    v6: Box<[(u128, u128)]>,
+}
+
+impl BlockedIps {
+    /// 読んだ範囲の並びから作る（起動・リロードの時。要求の経路では呼ばない）
+    pub fn from_ranges(ranges: &[CidrRange]) -> Self {
+        let v6_len = ranges.iter().filter(|r| r.is_ipv6).count();
+        let mut v4 = Vec::with_capacity(ranges.len() - v6_len);
+        let mut v6 = Vec::with_capacity(v6_len);
+        for r in ranges {
+            if r.is_ipv6 {
+                v6.push((r.network, r.network | !CidrRange::mask_v6(r.prefix_len)));
+            } else {
+                // IPv4 の範囲は下位 32 ビットに持つ
+                let start = r.network as u32;
+                v4.push((start, start | !(CidrRange::mask_v4(r.prefix_len) as u32)));
+            }
+        }
+        Self {
+            empty: ranges.is_empty(),
+            v4: merge_ranges(v4, |end| end.saturating_add(1)),
+            v6: merge_ranges(v6, |end| end.saturating_add(1)),
+        }
+    }
+
+    /// `ip` がどれかの範囲に入るか。IPv4 射影の IPv6 は IPv4 として比べる（[`CidrRange::contains_addr`] と同じ）
+    #[inline]
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        if self.empty {
+            return false;
+        }
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => in_ranges(&self.v4, u32::from(v4)),
+            std::net::IpAddr::V6(v6) => in_ranges(&self.v6, u128::from(v6)),
+        }
+    }
+}
+
+/// 始まりの順に並べ、重なる・隣り合う範囲をまとめる。`next` は終わりの次の値（最大値はそのまま）
+fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>, next: fn(T) -> T) -> Box<[(T, T)]> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|range, kept| {
+        let joins = range.0 <= next(kept.1);
+        if joins {
+            kept.1 = kept.1.max(range.1);
+        }
+        joins
+    });
+    ranges.into_boxed_slice()
+}
+
+/// まとめた並び（[`merge_ranges`]）に `x` が入るか: 始まりが `x` 以下の最後の範囲の終わりと比べる
+#[inline]
+fn in_ranges<T: Ord + Copy>(ranges: &[(T, T)], x: T) -> bool {
+    let after = ranges.partition_point(|&(start, _)| start <= x);
+    // `after` が 0 のときは `usize::MAX` になり、`get` が `None` を返す
+    ranges
+        .get(after.wrapping_sub(1))
+        .is_some_and(|&(_, end)| x <= end)
+}
+
 /// IPフィルター（許可/拒否リスト）
 #[derive(Clone, Debug, Default)]
 pub struct IpFilter {
@@ -1060,5 +1129,230 @@ mod tests {
         let v6 = CidrRange::parse("2001:db8::/32").unwrap();
         assert!(v6.contains("2001:db8::1"));
         assert!(!v6.contains("10.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod blocked_ips_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn ranges<S: AsRef<str>>(list: &[S]) -> Vec<CidrRange> {
+        list.iter()
+            .map(|s| CidrRange::parse_entry(s.as_ref()).unwrap())
+            .collect()
+    }
+
+    fn set<S: AsRef<str>>(list: &[S]) -> BlockedIps {
+        BlockedIps::from_ranges(&ranges(list))
+    }
+
+    fn check(list: &[&str], inside: &[&str], outside: &[&str]) {
+        let set = set(list);
+        for (ips, expected) in [(inside, true), (outside, false)] {
+            for ip in ips {
+                assert_eq!(set.contains(ip.parse().unwrap()), expected, "{list:?} {ip}");
+            }
+        }
+    }
+
+    #[test]
+    fn b780_boundaries_and_families() {
+        check(&[], &[], &["0.0.0.0", "255.255.255.255", "::", "::1"]);
+        check(
+            &["192.0.2.64/26"],
+            &["192.0.2.64", "192.0.2.127", "::ffff:192.0.2.64"],
+            &["192.0.2.63", "192.0.2.128", "::192.0.2.64", "::1"],
+        );
+        check(
+            &["192.0.2.7/32", "2001:db8::7/128"],
+            &["192.0.2.7", "2001:db8::7"],
+            &["192.0.2.6", "192.0.2.8", "2001:db8::6", "2001:db8::8"],
+        );
+        check(
+            &["2001:db8:1::/48"],
+            &["2001:db8:1::", "2001:db8:1:ffff:ffff:ffff:ffff:ffff"],
+            &[
+                "2001:db8:0:ffff:ffff:ffff:ffff:ffff",
+                "2001:db8:2::",
+                "192.0.2.1",
+            ],
+        );
+        check(
+            &["0.0.0.0/0"],
+            &["0.0.0.0", "255.255.255.255", "::ffff:10.0.0.1"],
+            &["::", "::1"],
+        );
+        // IPv6 の全体は、IPv4 射影のクライアント（IPv4 として比べる）には当たらない
+        check(
+            &["::/0"],
+            &["::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"],
+            &["192.0.2.1", "::ffff:192.0.2.1"],
+        );
+        // `/96` 未満で射影の帯を含む項目は IPv6 の範囲に残る。射影の接続元は IPv4 として比べるので当たらない
+        let list = ["::ffff:0:0/95"];
+        check(&list, &["::fffe:0:1"], &["::ffff:10.0.0.1", "10.0.0.1"]);
+        let (linear, set) = (ranges(&list), set(&list));
+        for ip in ["::fffe:0:1", "::ffff:10.0.0.1", "10.0.0.1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let expected = linear.iter().any(|r| r.contains_addr(ip));
+            assert_eq!(set.contains(ip), expected, "{ip}");
+        }
+        check(
+            &["::ffff:10.0.0.0/104"],
+            &["10.0.0.0", "10.255.255.255", "::ffff:10.1.2.3"],
+            &["9.255.255.255", "11.0.0.0"],
+        );
+    }
+
+    #[test]
+    fn b780_overlapping_and_adjacent_ranges_are_merged() {
+        // 内包・重複・隣り合い（順不同）。後ろの小さい範囲が、前の大きい範囲の終わりを縮めない
+        let list = [
+            "10.0.1.0/24",
+            "10.0.0.0/24",
+            "10.0.0.5",
+            "10.0.0.5",
+            "10.1.0.0/16",
+            "10.1.2.3",
+            "10.3.0.0",
+            "2001:db8::1",
+            "2001:db8::",
+            "2001:db8::2/127",
+            "255.255.255.255",
+            "255.255.255.254",
+        ];
+        let merged = set(&list);
+        assert_eq!((merged.v4.len(), merged.v6.len()), (4, 1), "{merged:?}");
+        check(
+            &list,
+            &[
+                "10.0.0.0",
+                "10.0.0.6",
+                "10.0.1.255",
+                "10.1.2.4",
+                "10.1.255.255",
+                "10.3.0.0",
+                "255.255.255.255",
+                "2001:db8::3",
+            ],
+            &[
+                "9.255.255.255",
+                "10.0.2.0",
+                "10.0.255.255",
+                "10.2.0.0",
+                "10.3.0.1",
+                "255.255.255.253",
+                "2001:db8::4",
+            ],
+        );
+    }
+
+    #[test]
+    fn b780_one_hundred_thousand_entries() {
+        // 1 つおきのアドレス（まとまらない）
+        let list: Vec<String> = (0..100_000u32)
+            .map(|i| Ipv4Addr::from(0x0a00_0000 + i * 2).to_string())
+            .collect();
+        let set = set(&list);
+        assert_eq!(set.v4.len(), 100_000);
+        for i in [0u32, 1, 50_000, 99_999] {
+            let start = 0x0a00_0000 + i * 2;
+            assert!(set.contains(IpAddr::V4(start.into())), "{i}");
+            assert!(!set.contains(IpAddr::V4((start + 1).into())), "{i}");
+        }
+        assert!(!set.contains("9.255.255.255".parse().unwrap()));
+    }
+
+    /// 乱数で作った一覧と問い合わせで、二分探索の答えが、先頭から順に調べる照合
+    /// （[`CidrRange::contains_addr`]）と全部一致する
+    #[test]
+    fn b780_matches_the_linear_scan() {
+        // xorshift64*（種は固定）
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for round in 0..300 {
+            let len = (rnd() % 40) as usize;
+            let list: Vec<String> = (0..len)
+                .map(|_| {
+                    // 狭い範囲に集めて、重なりと隣り合いを作る。ときどき短い接頭辞と端の値
+                    let low = (rnd() % 1024) as u32;
+                    let short = rnd() % 16 == 0;
+                    let top = rnd() % 8 == 0;
+                    match rnd() % 3 {
+                        0 => {
+                            let base = if top { 0xffff_fc00 } else { 0x0a00_0000 };
+                            let prefix = if short { rnd() % 33 } else { 22 + rnd() % 11 };
+                            format!("{}/{prefix}", Ipv4Addr::from(base + low))
+                        }
+                        1 => {
+                            let base = if top {
+                                u128::MAX - 1023
+                            } else {
+                                0x2001_0db8u128 << 96
+                            };
+                            let prefix = if short { rnd() % 129 } else { 118 + rnd() % 11 };
+                            format!("{}/{prefix}", Ipv6Addr::from(base + u128::from(low)))
+                        }
+                        _ => {
+                            let prefix = if short {
+                                96 + rnd() % 33
+                            } else {
+                                118 + rnd() % 11
+                            };
+                            format!("::ffff:{}/{prefix}", Ipv4Addr::from(0x0a00_0000 + low))
+                        }
+                    }
+                })
+                .collect();
+            let linear = ranges(&list);
+            let set = BlockedIps::from_ranges(&linear);
+
+            let mut queries: Vec<IpAddr> = Vec::new();
+            for r in &linear {
+                if r.is_ipv6 {
+                    let end = r.network | !CidrRange::mask_v6(r.prefix_len);
+                    for a in [
+                        r.network,
+                        end,
+                        r.network.wrapping_sub(1),
+                        end.wrapping_add(1),
+                    ] {
+                        queries.push(IpAddr::V6(a.into()));
+                    }
+                } else {
+                    let start = r.network as u32;
+                    let end = start | !(CidrRange::mask_v4(r.prefix_len) as u32);
+                    for a in [start, end, start.wrapping_sub(1), end.wrapping_add(1)] {
+                        let v4 = Ipv4Addr::from(a);
+                        queries.push(IpAddr::V4(v4));
+                        queries.push(IpAddr::V6(v4.to_ipv6_mapped()));
+                    }
+                }
+            }
+            for _ in 0..50 {
+                let low = (rnd() % 2048) as u32;
+                queries.push(IpAddr::V4((0x0a00_0000 + low).into()));
+                queries.push(IpAddr::V6(
+                    ((0x2001_0db8u128 << 96) + u128::from(low)).into(),
+                ));
+                queries.push(IpAddr::V4((rnd() as u32).into()));
+                let wide = u128::from(rnd()) << 64 | u128::from(rnd());
+                queries.push(IpAddr::V6(wide.into()));
+            }
+            for ip in queries {
+                let expected = linear.iter().any(|r| r.contains_addr(ip));
+                assert_eq!(
+                    set.contains(ip),
+                    expected,
+                    "round {round}: {ip} in {list:?}"
+                );
+            }
+        }
     }
 }

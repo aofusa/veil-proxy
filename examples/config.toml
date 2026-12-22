@@ -757,7 +757,8 @@ watch = false
 # HTTP の TLS・平文のリスナー、L4 の TCP、HTTP/3 の新しい接続の Initial（Retry も返さない）、
 # L4 の UDP の新しいセッション、ライブラリの UDP のハンドラ（l4-handler）へのデータグラムのすべてに掛かる。
 # 既知の不正 IP に対する TLS ハンドシェイク等の高コスト処理を回避する。
-# CIDR は起動時にパース済みで保持され、accept ホットパスでは文字列解析を行わない。
+# 設定を当てるときに整列した範囲の並びにして保持し、accept ホットパスでは二分探索だけを行う（文字列解析はしない）。
+# 項目は 1,000,000 件まで（超えると設定の誤り）。
 # SIGHUP でホットリロード可能。ルート単位の denied_ips（[route.security]）より前段で弾く。
 # 例: blocked_ips = ["203.0.113.0/24", "198.51.100.7", "2001:db8::/32"]
 # IP・CIDR の一覧の読み方（下の source_ip・allowed_ips・denied_ips・trusted_proxies も同じ）: 項目の前後の空白は無視し、
