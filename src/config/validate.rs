@@ -741,21 +741,9 @@ fn validate_config_sections(config: &Config) -> io::Result<()> {
 
 /// ルート設定の妥当性チェック
 /// IP・CIDR のリストの全要素が読めるか（B-322: 読めない要素は黙って捨てていて、`allowed_ips` が全部読めないと
-/// 空＝全許可になっていた。F46）
+/// 空＝全許可になっていた。F46）。読み方は適用の側と同じ
 fn validate_ip_list(what: &str, list: &[String]) -> io::Result<()> {
-    match list
-        .iter()
-        .find(|s| super::net_policy::CidrRange::parse(s.trim()).is_none())
-    {
-        Some(bad) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{what}: invalid IP address or CIDR range: \"{}\"",
-                shown(bad)
-            ),
-        )),
-        None => Ok(()),
-    }
+    super::net_policy::parse_ip_list(what, list).map(drop)
 }
 
 pub(super) fn validate_route_config(

@@ -92,6 +92,13 @@ impl CidrRange {
         is_ipv6: true,
     };
 
+    /// 設定の IP・CIDR の一覧の項目 1 つを読む。検査と適用はどちらもこれを使う（前後の空白は許す）。検査を通った
+    /// 項目が、適用で黙って落ちないようにする
+    // B-781: 以前は検査だけが空白を落としていて、`blocked_ips` の空白の付いた項目は通るのに遮断しなかった
+    pub fn parse_entry(s: &str) -> Option<Self> {
+        Self::parse(s.trim())
+    }
+
     /// CIDR文字列をパース（例: "192.168.1.0/24" または "10.0.0.1"）
     pub fn parse(s: &str) -> Option<Self> {
         let (ip_str, prefix_len) = if let Some(idx) = s.find('/') {
@@ -220,6 +227,49 @@ impl CidrRange {
     }
 }
 
+/// 一覧の全部の項目を読む。読めない項目が 1 つでもあれば誤り（黙って落とすと、遮断や制限が外れる）。
+/// 誤りの文には何番目の項目か（1 始まり）だけを入れ、値は写さない
+// B-801: 設定の値は誤りの文に出さない
+pub(super) fn parse_ip_list(what: &str, list: &[String]) -> io::Result<Vec<CidrRange>> {
+    list.iter()
+        .enumerate()
+        .map(|(i, s)| CidrRange::parse_entry(s).ok_or_else(|| invalid_ip_entry(what, i)))
+        .collect()
+}
+
+/// 検査を通った一覧の項目を、文字列のまま持って別の読み手が解析する一覧（`conditions.source_ip`）向けの表記に
+/// そろえる。[`CidrRange::parse_entry`] が読んだ範囲そのものを、標準の表記で書き直す（`/` の有無は保つので、
+/// ルーターの完全一致の表と範囲の表の使い分けは変わらない）
+// B-781: ルーターの照合は `IpAddr` の解析で読むので、空白・先頭の 0・IPv4 射影の CIDR の項目が、検査を通るのに
+// 一致しなかった。照合の側は変えず、設定の読み込みで表記をそろえる
+pub(super) fn normalize_ip_list(what: &str, list: &mut [String]) -> io::Result<()> {
+    for (i, entry) in list.iter_mut().enumerate() {
+        let range = CidrRange::parse_entry(entry).ok_or_else(|| invalid_ip_entry(what, i))?;
+        let network = if range.is_ipv6 {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(range.network))
+        } else {
+            // IPv4 の範囲は下位 32 ビットに持つ
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(range.network as u32))
+        };
+        *entry = if entry.contains('/') {
+            format!("{network}/{}", range.prefix_len)
+        } else {
+            network.to_string()
+        };
+    }
+    Ok(())
+}
+
+fn invalid_ip_entry(what: &str, index: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{what}: invalid IP address or CIDR range at entry {}",
+            index + 1
+        ),
+    )
+}
+
 /// IPフィルター（許可/拒否リスト）
 #[derive(Clone, Debug, Default)]
 pub struct IpFilter {
@@ -234,12 +284,12 @@ impl IpFilter {
     pub fn from_lists(allowed_ips: &[String], denied_ips: &[String]) -> Self {
         let allowed: Vec<CidrRange> = allowed_ips
             .iter()
-            .filter_map(|s| CidrRange::parse(s.trim()))
+            .filter_map(|s| CidrRange::parse_entry(s))
             .collect();
 
         let denied: Vec<CidrRange> = denied_ips
             .iter()
-            .filter_map(|s| CidrRange::parse(s.trim()))
+            .filter_map(|s| CidrRange::parse_entry(s))
             .collect();
 
         // B-322: 許可リストを書いたのに 1 つも読めなければ全部拒否する（空＝全許可に倒さない。設定の検査が

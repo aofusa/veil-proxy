@@ -714,6 +714,12 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     #[cfg(feature = "wasm")]
     let wasm_filter_engine = reload_wasm_engine(config.wasm.as_ref())?;
 
+    // F-35: グローバル IP ブロックリストを適用（起動時・SIGHUP リロード時の両方で本関数が
+    // 呼ばれるためここで一元的に適用する）。CIDR はパース済みで保持され accept ホットパスでは
+    // 文字列解析を行わない。B-781: 読めない項目は誤りにするので、プロセス全体の値を書き換える最初に置く
+    // （誤りのときは何も変わらない。B-185）
+    set_global_blocked_ips(&config.security.blocked_ips)?;
+
     // B-682: 失敗し得る段を通った。応答に付ける自分の見出しをプロセス全体へ反映する
     own_headers.commit();
 
@@ -725,11 +731,6 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
         &routes,
         watch_defaults,
     );
-
-    // F-35: グローバル IP ブロックリストを適用（起動時・SIGHUP リロード時の両方で本関数が
-    // 呼ばれるためここで一元的に適用する）。CIDR はパース済みで保持され accept ホットパスでは
-    // 文字列解析を行わない。
-    set_global_blocked_ips(&config.security.blocked_ips);
 
     // AdminConfig の事前計算フィールドを補完
     #[cfg(feature = "admin")]
@@ -1018,6 +1019,13 @@ pub(super) fn resolve_routes(
         for (i, mut route) in routes_config.into_iter().enumerate() {
             #[cfg(target_os = "macos")]
             absolutize_file_root(&mut route);
+            // B-781: ルーターが読む前に、`source_ip` の項目を検査と同じ読み方の表記にそろえる
+            if let Some(list) = &mut route.conditions.source_ip {
+                super::net_policy::normalize_ip_list(
+                    &format!("route[{i}] conditions.source_ip"),
+                    list,
+                )?;
+            }
             // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
             // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。
             resolve_route_modules(
@@ -1207,6 +1215,11 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     // OptimizedRouter を構築（Phase 1-4 最適化）
     let optimized_router = build_optimized_router(&routes);
 
+    // F-35: グローバル IP ブロックリストを適用（起動時・SIGHUP リロード時の両方で本関数が
+    // 呼ばれるためここで一元的に適用する）。CIDR はパース済みで保持され accept ホットパスでは
+    // 文字列解析を行わない。B-781: 読めない項目は起動の失敗にする
+    set_global_blocked_ips(&config.security.blocked_ips)?;
+
     // B-682: 応答に付ける自分の見出しをプロセス全体へ反映する（リロードと同じく、ルートの解決の後）
     own_headers.commit();
 
@@ -1218,11 +1231,6 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
         &routes,
         watch_defaults,
     );
-
-    // F-35: グローバル IP ブロックリストを適用（起動時・SIGHUP リロード時の両方で本関数が
-    // 呼ばれるためここで一元的に適用する）。CIDR はパース済みで保持され accept ホットパスでは
-    // 文字列解析を行わない。
-    set_global_blocked_ips(&config.security.blocked_ips);
 
     // スレッド数の決定: 未指定または0の場合はCPUコア数を使用
     let num_threads = match config.server.threads {

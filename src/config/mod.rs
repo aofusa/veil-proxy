@@ -1985,13 +1985,43 @@ mod blocklist_tests {
         assert!(!cidr.contains_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
+    /// B-781: 検査が読む項目は、ルーターが読める表記になる。`/` の有無（完全一致か範囲か）は保つ
+    #[test]
+    fn b781_source_ip_entries_are_normalized_to_what_validation_reads() {
+        let cases = [
+            (" 10.0.0.0/8\t", "10.0.0.0/8"),
+            ("10.1.2.3/8", "10.0.0.0/8"),
+            ("\n192.0.2.1 ", "192.0.2.1"),
+            ("192.000.002.001", "192.0.2.1"),
+            ("192.0.2.1/32", "192.0.2.1/32"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::ffff:10.0.0.1", "10.0.0.1"),
+            (" 2001:DB8::/32 ", "2001:db8::/32"),
+            ("\u{3000}2001:db8::7", "2001:db8::7"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("::/0", "::/0"),
+        ];
+        let mut list: Vec<String> = cases.iter().map(|(i, _)| i.to_string()).collect();
+        super::net_policy::normalize_ip_list("source_ip", &mut list).unwrap();
+        for ((input, want), got) in cases.iter().zip(&list) {
+            assert_eq!(got, want, "{input:?}");
+        }
+        let mut bad = vec!["veil-b781-marker".to_string()];
+        let e = super::net_policy::normalize_ip_list("source_ip", &mut bad).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "source_ip: invalid IP address or CIDR range at entry 1"
+        );
+    }
+
     #[test]
     fn test_global_blocklist_set_and_check() {
         // 空のときは常に false（accept ホットパスの早期 return）
-        set_global_blocked_ips(&[]);
+        set_global_blocked_ips(&[]).unwrap();
         assert!(!is_ip_blocked(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
 
-        set_global_blocked_ips(&["203.0.113.0/24".to_string(), "198.51.100.7".to_string()]);
+        set_global_blocked_ips(&["203.0.113.0/24".to_string(), "198.51.100.7".to_string()])
+            .unwrap();
         assert!(is_ip_blocked(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
         assert!(is_ip_blocked(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))));
         assert!(!is_ip_blocked(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))));
@@ -2003,7 +2033,8 @@ mod blocklist_tests {
             "198.51.100.7 ".to_string(),
             "\t2001:db8:1::/48\n".to_string(),
             "\u{3000}2001:db8:2::7\u{3000}".to_string(),
-        ]);
+        ])
+        .unwrap();
         for ip in [
             "203.0.113.5",
             "198.51.100.7",
@@ -2013,8 +2044,27 @@ mod blocklist_tests {
             assert!(is_ip_blocked(ip.parse().unwrap()), "{ip}");
         }
 
+        // B-781: 適用の側に読めない項目が来たら、黙って捨てずに誤りにする（一覧は前のまま。誤りの文は番号だけ）
+        for bad in [
+            "veil-b781-marker",
+            "\u{200b}192.0.2.1",
+            "192.0.2.0 /24",
+            "192.0.2.0/ 24",
+            "",
+        ] {
+            let e = set_global_blocked_ips(&["192.0.2.1".to_string(), bad.to_string()])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                "[security] blocked_ips: invalid IP address or CIDR range at entry 2"
+            );
+            assert!(is_ip_blocked("203.0.113.5".parse().unwrap()), "{bad:?}");
+            assert!(!is_ip_blocked("192.0.2.1".parse().unwrap()), "{bad:?}");
+        }
+
         // グローバル状態を空に戻す（他テストへの影響を避ける）
-        set_global_blocked_ips(&[]);
+        set_global_blocked_ips(&[]).unwrap();
     }
 }
 
