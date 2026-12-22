@@ -1776,7 +1776,8 @@ mod sys {
                 }
                 #[cfg(test)]
                 reached(Moment::Created);
-                open_dir(parent, &name).map_err(|e| open_error(path, parent, &name, &e))?
+                open_dir(libc::AT_FDCWD, &c_name(path.as_os_str())?)
+                    .map_err(|e| open_error(path, parent, &name, &e))?
             }
             Err(e) => return Err(open_error(path, parent, &name, &e)),
         };
