@@ -52,10 +52,9 @@ impl<'de> serde::Deserialize<'de> for ReuseportBalancing {
         match s.as_str() {
             "kernel" => Ok(ReuseportBalancing::Kernel),
             "cbpf" => Ok(ReuseportBalancing::Cbpf),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown reuseport_balancing value: '{}', expected 'kernel' or 'cbpf'",
-                other
-            ))),
+            _ => Err(serde::de::Error::custom(
+                "unknown reuseport_balancing value, expected 'kernel' or 'cbpf'",
+            )),
         }
     }
 }
@@ -82,10 +81,9 @@ impl<'de> serde::Deserialize<'de> for ChunkSizeMode {
         match s.as_str() {
             "dynamic" | "Dynamic" => Ok(ChunkSizeMode::Dynamic),
             "manual" | "Manual" => Ok(ChunkSizeMode::Manual),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown chunk_size_mode value: '{}', expected 'dynamic' or 'manual'",
-                other
-            ))),
+            _ => Err(serde::de::Error::custom(
+                "unknown chunk_size_mode value, expected 'dynamic' or 'manual'",
+            )),
         }
     }
 }
@@ -290,10 +288,9 @@ impl<'de> serde::Deserialize<'de> for BackendConfig {
                         // 固定応答は最後の応答なので 200..=599（B-738。以前は 1xx も受け、本文の付いた 103 を最後の応答として
                         // 送り、HTTP/1.1 のクライアントは次の応答を待ってずれた）
                         if !(200..=599).contains(&status) {
-                            return Err(serde::de::Error::custom(format!(
-                                "[route.action] status = {} of a Respond action is not a final HTTP status (200..=599)",
-                                status
-                            )));
+                            return Err(serde::de::Error::custom(
+                                "[route.action] status of a Respond action is not a final HTTP status (200..=599)",
+                            ));
                         }
                         Ok(BackendConfig::Respond {
                             status,
@@ -307,10 +304,9 @@ impl<'de> serde::Deserialize<'de> for BackendConfig {
                         let redirect_status = redirect_status.unwrap_or(301);
                         // ステータスコードの検証（301, 302, 303, 307, 308のみ許可）
                         if !matches!(redirect_status, 301 | 302 | 303 | 307 | 308) {
-                            return Err(serde::de::Error::custom(format!(
-                                "invalid redirect_status: {}, expected 301, 302, 303, 307, or 308",
-                                redirect_status
-                            )));
+                            return Err(serde::de::Error::custom(
+                                "invalid redirect_status, expected 301, 302, 303, 307, or 308",
+                            ));
                         }
                         let preserve_path = preserve_path.unwrap_or(false);
                         Ok(BackendConfig::Redirect {

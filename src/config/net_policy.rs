@@ -310,10 +310,9 @@ impl<'de> serde::Deserialize<'de> for WebSocketPollMode {
         match s.to_lowercase().as_str() {
             "fixed" => Ok(WebSocketPollMode::Fixed),
             "adaptive" => Ok(WebSocketPollMode::Adaptive),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown websocket_poll_mode: '{}', expected 'fixed' or 'adaptive'",
-                other
-            ))),
+            _ => Err(serde::de::Error::custom(
+                "unknown websocket_poll_mode, expected 'fixed' or 'adaptive'",
+            )),
         }
     }
 }

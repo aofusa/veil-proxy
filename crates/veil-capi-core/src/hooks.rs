@@ -754,7 +754,13 @@ pub unsafe extern "C" fn veil_config_serve_dir(
         if let Some(t) = tryc!(opt_cstr(o.extra_toml)) {
             match t.parse::<toml::Table>() {
                 Ok(t) => so.extra = Some(t),
-                Err(e) => return fail(VEIL_ERR_CONFIG, format!("invalid route options: {}", e)),
+                // B-801: toml の `Display` は誤りの行の原文（秘密を含み得る）を含むので、`message()` だけにする
+                Err(e) => {
+                    return fail(
+                        VEIL_ERR_CONFIG,
+                        format!("invalid route options: {}", e.message()),
+                    )
+                }
             }
         }
     }
@@ -922,6 +928,32 @@ mod tests {
             .filter(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
             .map(|(_, v)| String::from_utf8(v.to_vec()).unwrap())
             .collect()
+    }
+
+    // B-801: extra_toml の構文の誤りは、原文の行（値を含み得る）を最後の誤りに入れない
+    #[test]
+    fn b801_route_options_error_does_not_echo_the_source_line() {
+        let (prefix, dir) = (c("/static"), c("."));
+        let extra = c("secret = \"veil-b801-marker");
+        let opts = veil_serve_options_t {
+            size: std::mem::size_of::<veil_serve_options_t>(),
+            index: ptr::null(),
+            cache: 0,
+            compression: 0,
+            extra_toml: extra.as_ptr(),
+        };
+        // SAFETY: 設定のハンドルは直前に作り、文字列とオプションは呼び出しの間生きている
+        unsafe {
+            let cfg = veil_config_new();
+            assert_eq!(
+                veil_config_serve_dir(cfg, prefix.as_ptr(), dir.as_ptr(), &opts),
+                VEIL_ERR_CONFIG
+            );
+            let e = CStr::from_ptr(crate::veil_last_error()).to_string_lossy();
+            assert!(e.starts_with("invalid route options: "), "{e}");
+            assert!(!e.contains("veil-b801-marker"), "{e}");
+            veil_config_free(cfg);
+        }
     }
 
     #[test]

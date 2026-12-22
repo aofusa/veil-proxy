@@ -186,10 +186,10 @@ fn register_static(
     precompressed: Vec<String>,
 ) -> PyResult<()> {
     let extra = match extra_toml {
-        Some(t) => Some(
-            toml::from_str::<toml::Table>(&t)
-                .map_err(|e| PyValueError::new_err(format!("invalid route options: {}", e)))?,
-        ),
+        // B-801: toml の `Display` は誤りの行の原文（秘密を含み得る）を含むので、`message()` だけにする
+        Some(t) => Some(toml::from_str::<toml::Table>(&t).map_err(|e| {
+            PyValueError::new_err(format!("invalid route options: {}", e.message()))
+        })?),
         None => None,
     };
     let opts = veil::api::ServeOptions {
@@ -378,7 +378,9 @@ impl PyConfig {
     /// The value of `[api] <name>` in the merged configuration (`str`, `int`, `float` or `bool`), or `None`.
     fn api_setting(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
         let text = self.inner.to_toml_string().map_err(cfg_err)?;
-        let v: toml::Value = toml::from_str(&text).map_err(cfg_err)?;
+        // B-801: 合成した設定は秘密を含むので、toml の `Display`（原文の行つき）は使わない
+        let v: toml::Value =
+            toml::from_str(&text).map_err(|e: toml::de::Error| cfg_err(e.message()))?;
         let Some(x) = v.get("api").and_then(|a| a.get(name)) else {
             return Ok(None);
         };

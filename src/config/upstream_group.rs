@@ -75,10 +75,8 @@ impl HashKey {
         if let Some(rest) = s.strip_prefix("cookie:") {
             return Ok(HashKey::Cookie(rest.trim().to_string()));
         }
-        Err(format!(
-            "invalid hash_key: '{}', expected 'ip', 'header:NAME', or 'cookie:NAME'",
-            s
-        ))
+        // B-801: 値は誤りの文に入れない（この下の自前の検査の文も同じ）
+        Err("invalid hash_key, expected 'ip', 'header:NAME', or 'cookie:NAME'".to_string())
     }
 }
 
@@ -126,10 +124,9 @@ impl<'de> serde::Deserialize<'de> for LoadBalanceAlgorithm {
             "consistent_hash" | "consistenthash" => Ok(LoadBalanceAlgorithm::ConsistentHash {
                 hash_key: HashKey::Ip,
             }),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown load balance algorithm: '{}', expected 'round_robin', 'least_conn', 'ip_hash', 'weighted', or 'consistent_hash'",
-                other
-            ))),
+            _ => Err(serde::de::Error::custom(
+                "unknown load balance algorithm, expected 'round_robin', 'least_conn', 'ip_hash', 'weighted', or 'consistent_hash'",
+            )),
         }
     }
 }

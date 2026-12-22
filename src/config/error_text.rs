@@ -2,9 +2,11 @@
 //!
 //! toml の誤りの `Display` は、誤りのある行の原文と位置の印を含む。設定ファイルには秘密（管理 API の `secret` など）が
 //! 書かれるので、原文はどの出力にも使わず、位置と `message()` から文を作る。`message()` も値を含み得るので
-//! （`invalid type: string "…"`）、外へ返す文（VDS の NACK・管理 API）は位置と種類だけにする。起動・リロード・VDS の
-//! 適用の誤りの経路だけで動く（ホットパス外）。
+//! （`invalid type: string "…"`）、持つ・出す直前に必ず [`without_values`] を通し（B-801。運用者のログと端末にも値を
+//! 出さない）、外へ返す文（VDS の NACK・管理 API）は位置と種類だけにする。起動・リロード・VDS の適用の誤りの経路だけで
+//! 動く（ホットパス外）。
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +66,92 @@ pub(crate) fn single_line(s: &str, max: usize) -> String {
 /// しない
 pub(crate) fn bounded_line(s: &str, max: usize) -> String {
     escape_into_line(s, max, false)
+}
+
+/// serde の `Unexpected` の `Display` が値の前に書く固定の語（`null` は serde_json が unit に使う）
+const UNEXPECTED_KINDS: &[&str] = &[
+    "boolean",
+    "integer",
+    "floating point",
+    "character",
+    "string",
+    "byte array",
+    "unit value",
+    "Option value",
+    "newtype struct",
+    "sequence",
+    "map",
+    "enum",
+    "unit variant",
+    "newtype variant",
+    "tuple variant",
+    "struct variant",
+    "null",
+];
+
+/// serde の誤りの文から値を除く（B-801）。
+///
+/// - `invalid type: <種類> <値>, expected <期待>`（`invalid value:` も）は、値を落として種類と期待を残す。種類は
+///   [`UNEXPECTED_KINDS`] に前方一致した語だけで、当たらなければ `value`
+/// - `unknown variant `<値>`, expected …` は値を落とす
+/// - `unknown field `<鍵>`, …` の鍵は値でないので残し、[`MAX_SHOWN_BYTES`] で切る
+/// - `<期待>` は固定の文。`, expected ` が 2 回以上ある文は値の中のものが混じっているので、`<期待>` を出さない
+/// - ほかの形（toml の構文の誤り・`missing field`・veil の自前の検査の文）はそのまま。自前の文は値を入れない
+///
+/// 改行などはエスケープしないので、呼び出し側は [`single_line`] を通す。
+pub(crate) fn without_values(message: &str) -> Cow<'_, str> {
+    let expected = || {
+        let mut found = message.match_indices(", expected ");
+        match (found.next(), found.next()) {
+            (Some((i, _)), None) => &message[i..],
+            _ => "",
+        }
+    };
+    for head in ["invalid type: ", "invalid value: "] {
+        if let Some(rest) = message.strip_prefix(head) {
+            let kind = UNEXPECTED_KINDS
+                .iter()
+                .find(|k| rest.starts_with(**k))
+                .copied()
+                .unwrap_or("value");
+            return format!("{head}{kind}{}", expected()).into();
+        }
+    }
+    if message.starts_with("unknown variant `") {
+        let tail = if message.ends_with("`, there are no variants") {
+            ", there are no variants"
+        } else {
+            expected()
+        };
+        return format!("unknown variant{tail}").into();
+    }
+    if let Some(rest) = message.strip_prefix("unknown field `") {
+        // 期待の一覧は固定の鍵の名前なので、最後の区切りより前が鍵の全部
+        let end = rest
+            .rfind("`, expected ")
+            .max(rest.rfind("`, there are no fields"));
+        let Some(end) = end else {
+            return "unknown field".into();
+        };
+        let mut name = rest[..end].to_string();
+        truncate_with_ellipsis(&mut name, MAX_SHOWN_BYTES);
+        return format!("unknown field `{name}`{}", &rest[end + 1..]).into();
+    }
+    message.into()
+}
+
+/// serde_json の誤りの文から値を除いて 1 行にする（B-801。末尾の位置は残す）
+#[cfg(feature = "vds")]
+pub(crate) fn json_without_values(e: &serde_json::Error) -> String {
+    let text = e.to_string();
+    // 位置の無い誤り（行が 0）には、末尾の位置が付かない
+    let at = match e.line() {
+        0 => String::new(),
+        line => format!(" at line {line} column {}", e.column()),
+    };
+    let message = text.strip_suffix(&at).unwrap_or(&text);
+    let message = single_line(&without_values(message), MAX_ERROR_DETAIL_BYTES);
+    format!("{message}{at}")
 }
 
 /// URL の利用者名・パスワードを `***` にする（B-779）。パスワードは `/`・`?`・`#` を含み得る（base64 など）ので、
@@ -167,7 +255,7 @@ impl ConfigTextError {
             key: None,
             #[cfg(feature = "vds")]
             snapshot: None,
-            message: single_line(e.message(), MAX_ERROR_DETAIL_BYTES),
+            message: single_line(&without_values(e.message()), MAX_ERROR_DETAIL_BYTES),
         }
     }
 
@@ -180,11 +268,14 @@ impl ConfigTextError {
             .filter(|f| f.message() == e.message())
             .and_then(|f| f.span())
             .map(|s| line_column(text, s.start));
-        // 位置の無い誤りの `Display` は message とキーの道筋だけ（位置のある誤りの `Display` は原文を含むので使わない）
-        let detail = match e.span() {
-            None => e.to_string().trim_end().replace('\n', " "),
-            Some(_) => e.message().to_string(),
-        };
+        // 位置の無い誤りの `Display` は message とキーの道筋だけ（位置のある誤りの `Display` は原文を含むので使わない）。
+        // 値を除くのは message の部分だけで、後ろのキーの道筋はそのまま足す
+        let mut detail = without_values(e.message()).into_owned();
+        if e.span().is_none() {
+            if let Some(keys) = e.to_string().strip_prefix(e.message()) {
+                detail.push_str(&keys.trim_end().replace('\n', " "));
+            }
+        }
         #[cfg(feature = "vds")]
         let key = match position {
             Some(_) => None,
@@ -236,7 +327,7 @@ impl ConfigTextError {
         }
         self.snapshot = Some(SnapshotError {
             key,
-            reason: found.message().to_string(),
+            reason: without_values(found.message()).into_owned(),
         });
         self
     }
@@ -457,5 +548,195 @@ mod tests {
         ] {
             assert_eq!(without_userinfo(url), want, "{url}");
         }
+    }
+
+    /// `text`（`v = …` の 1 行）を `T` の鍵 `v` に読んだ誤りの、ログと外向きの文のすべて（そのまま読む・重ねた値の木から
+    /// 読む）
+    fn b801_texts<T: serde::de::DeserializeOwned>(text: &str) -> Vec<String> {
+        #[derive(serde::Deserialize)]
+        struct W<T> {
+            v: T,
+        }
+        let read = |w: W<T>| w.v;
+        let direct = toml::from_str::<W<T>>(text).map(read).err().expect(text);
+        let tree = toml::from_str::<toml::Value>(text).expect(text);
+        let merged = tree.try_into::<W<T>>().map(read).err().expect(text);
+        let errors = [
+            ConfigTextError::parse(text, &direct),
+            ConfigTextError::merged::<W<T>>(text, &merged),
+        ];
+        let mut out = Vec::new();
+        for e in errors {
+            out.push(e.to_string());
+            out.push(e.clone().in_file(Path::new("/c.toml")).to_string());
+            #[cfg(feature = "vds")]
+            out.push(e.external());
+        }
+        out
+    }
+
+    /// B-801: ログの文は鍵の道筋・位置・期待する型を残して値を含まず、外向きの文も値を含まない
+    fn b801_check<T: serde::de::DeserializeOwned>(text: &str, secret: &str, want: &str) {
+        for (i, out) in b801_texts::<T>(text).iter().enumerate() {
+            assert!(!out.contains(secret), "{text} [{i}]: {out}");
+            // 外向きの文（vds のとき 3 つ目ごと）は位置と種類だけ
+            if !out.starts_with("config file is ") {
+                assert!(out.contains(want), "{text} [{i}]: {out}");
+                assert!(
+                    out.contains("line 1 column")
+                        || out.starts_with("/c.toml:1:")
+                        || out.contains("in `v"),
+                    "{text} [{i}]: {out}"
+                );
+            }
+        }
+    }
+
+    /// B-801: 型の違う値（serde の `invalid type`・`invalid value`・`unknown variant`）
+    #[test]
+    fn b801_type_and_variant_errors_carry_no_values() {
+        const M: &str = "veil-b801-marker";
+        b801_check::<bool>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "invalid type: string, expected a boolean",
+        );
+        b801_check::<usize>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "invalid type: string, expected usize",
+        );
+        b801_check::<String>(
+            "v = 424242",
+            "424242",
+            "invalid type: integer, expected a string",
+        );
+        b801_check::<u8>(
+            "v = 424242",
+            "424242",
+            "invalid value: integer, expected u8",
+        );
+        b801_check::<crate::config::UpstreamHttp2>(
+            "v = \"veil-b801-marker\"",
+            M,
+            "unknown variant, expected one of `off`, `auto`, `on`",
+        );
+        // 値の中の `, expected `・`` ` ``・`"`・改行
+        for text in [
+            "v = \"veil-b801-marker, expected veil-b801-marker\"",
+            "v = \"`veil-b801-marker`, expected \\\"veil-b801-marker\\\"\"",
+            "v = \"a\\nveil-b801-marker, expected b\"",
+        ] {
+            b801_check::<bool>(text, M, "invalid type: string");
+            b801_check::<crate::config::UpstreamHttp2>(text, M, "unknown variant");
+        }
+    }
+
+    /// B-801: veil の自前の検査の誤り
+    #[test]
+    fn b801_custom_deserialize_errors_carry_no_values() {
+        use crate::config::*;
+        const M: &str = "veil-b801-marker";
+        const TEXT: &str = "v = \"veil-b801-marker\"";
+        b801_check::<HashKey>(TEXT, M, "invalid hash_key, expected 'ip'");
+        b801_check::<LoadBalanceAlgorithm>(TEXT, M, "unknown load balance algorithm, expected ");
+        b801_check::<crate::buffering::BufferingMode>(TEXT, M, "unknown buffering mode, expected ");
+        b801_check::<WebSocketPollMode>(TEXT, M, "unknown websocket_poll_mode, expected ");
+        b801_check::<ReuseportBalancing>(TEXT, M, "unknown reuseport_balancing value, expected ");
+        b801_check::<ChunkSizeMode>(TEXT, M, "unknown chunk_size_mode value, expected ");
+        b801_check::<BackendConfig>(
+            "v = { type = \"Respond\", status = 107 }",
+            "107",
+            "of a Respond action is not a final HTTP status (200..=599)",
+        );
+        b801_check::<BackendConfig>(
+            "v = { type = \"Redirect\", redirect_url = \"/\", redirect_status = 399 }",
+            "399",
+            "invalid redirect_status, expected 301, 302, 303, 307, or 308",
+        );
+        b801_check::<BackendConfig>(
+            "v = { path = \"/\", precompressed = [\"veil-b801-marker\"] }",
+            M,
+            "invalid precompressed encoding (expected ",
+        );
+        b801_check::<BackendConfig>(
+            "v = { type = \"Proxy\", url = \"http://h\", http2 = \"veil-b801-marker\" }",
+            M,
+            "unknown variant, expected one of",
+        );
+    }
+
+    /// B-801: 値を除く組み直しの規則（serde の実際の文の組み立てを通す）
+    #[test]
+    fn b801_without_values_keeps_kind_and_expected_only() {
+        use serde::de::{Error as _, Unexpected};
+        type E = toml::de::Error;
+        let check = |e: E, want: &str| assert_eq!(without_values(e.message()), want);
+        for value in [
+            "veil-b801-marker",
+            "a, expected b",
+            "`x`",
+            "\"q\"",
+            "a\nb",
+            "x`, expected `y",
+        ] {
+            let got = E::invalid_type(Unexpected::Str(value), &"a boolean");
+            let want = if value.contains(", expected ") {
+                "invalid type: string"
+            } else {
+                "invalid type: string, expected a boolean"
+            };
+            check(got, want);
+            let got = E::unknown_variant(value, &["a", "b"]);
+            let want = if value.contains(", expected ") {
+                "unknown variant"
+            } else {
+                "unknown variant, expected `a` or `b`"
+            };
+            check(got, want);
+            check(
+                E::unknown_variant(value, &[]),
+                "unknown variant, there are no variants",
+            );
+        }
+        check(
+            E::invalid_value(Unexpected::Signed(-5), &"usize"),
+            "invalid value: integer, expected usize",
+        );
+        check(
+            E::invalid_type(Unexpected::Float(1.5), &"u8"),
+            "invalid type: floating point, expected u8",
+        );
+        check(
+            E::invalid_type(Unexpected::Other("veil-b801-marker"), &"u8"),
+            "invalid type: value, expected u8",
+        );
+        // 鍵の名前は値でないので残す（長さは切る。エスケープは呼び出し側の `single_line`）
+        check(
+            E::unknown_field("thread", &["threads"]),
+            "unknown field `thread`, expected `threads`",
+        );
+        check(
+            E::unknown_field("a`, expected b", &["x", "y"]),
+            "unknown field `a`, expected b`, expected `x` or `y`",
+        );
+        check(
+            E::unknown_field("a", &[]),
+            "unknown field `a`, there are no fields",
+        );
+        check(
+            E::unknown_field(&"k".repeat(200), &[]),
+            &format!(
+                "unknown field `{}...`, there are no fields",
+                "k".repeat(MAX_SHOWN_BYTES)
+            ),
+        );
+        // 値を含まない形はそのまま
+        check(E::missing_field("url"), "missing field `url`");
+        check(E::duplicate_field("url"), "duplicate field `url`");
+        check(
+            E::invalid_length(3, &"a tuple of size 2"),
+            "invalid length 3, expected a tuple of size 2",
+        );
     }
 }

@@ -32,7 +32,7 @@
 //! は親が配列であることと、インデックスが範囲内であることを要求する（範囲外は
 //! エラー。配列の自動拡張はしない）。
 
-use crate::config::ConfigTextError;
+use crate::config::{single_line, without_values, ConfigTextError, MAX_ERROR_DETAIL_BYTES};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -174,7 +174,10 @@ fn parse_value(raw: &str) -> Result<toml::Value, String> {
                 .any(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}'));
             if has_symbol {
                 // B-779: 値（秘密を含み得る）と、値の行を含む toml の `Display` は出さない
-                Err(format!("invalid TOML value: {}", e.message()))
+                Err(format!(
+                    "invalid TOML value: {}",
+                    single_line(&without_values(e.message()), MAX_ERROR_DETAIL_BYTES)
+                ))
             } else {
                 // クオート無しの裸トークン（記号を含まない）は文字列リテラルとして扱う。
                 Ok(toml::Value::String(trimmed.to_string()))

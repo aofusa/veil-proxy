@@ -651,5 +651,16 @@ class TestGrpcDefaultAppWarning(unittest.TestCase):
         self.assertEqual(self._warnings(self.default), [])
 
 
+class RouteOptionErrorTest(unittest.TestCase):
+    def test_invalid_route_options_do_not_echo_the_source_line(self):
+        from veil import _veil
+
+        with self.assertRaises(ValueError) as ctx:
+            _veil.register_static("/static", ".", None, True, 'secret = "veil-b801-marker', [])
+        message = str(ctx.exception)
+        self.assertTrue(message.startswith("invalid route options: "), message)
+        self.assertNotIn("veil-b801-marker", message)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

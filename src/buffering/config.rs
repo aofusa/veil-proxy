@@ -36,10 +36,9 @@ impl<'de> Deserialize<'de> for BufferingMode {
             "streaming" => Ok(BufferingMode::Streaming),
             "full" => Ok(BufferingMode::Full),
             "adaptive" => Ok(BufferingMode::Adaptive),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown buffering mode: '{}', expected 'streaming', 'full', or 'adaptive'",
-                other
-            ))),
+            _ => Err(serde::de::Error::custom(
+                "unknown buffering mode, expected 'streaming', 'full', or 'adaptive'",
+            )),
         }
     }
 }
