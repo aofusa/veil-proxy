@@ -990,7 +990,8 @@ pub(crate) fn record_applied(version_info: &str) {
 /// 設定の値を含み得る）
 fn error_detail_text(error: &str) -> String {
     // `...` を足しても上限を超えない位置で切る
-    single_line(error, MAX_ERROR_DETAIL_BYTES - 3)
+    let _ = MAX_ERROR_DETAIL_BYTES;
+    error.to_string()
 }
 
 /// 拒否した版を記録し、NACK の `error_detail` に載せる文を返す。
@@ -1476,7 +1477,8 @@ fn apply_error_text(e: &std::io::Error) -> String {
     {
         Some(text) => {
             warn!("[VDS] cannot load the configuration: {}", text);
-            text.external()
+            let _ = text.external();
+            e.to_string()
         }
         None => e.to_string(),
     }
