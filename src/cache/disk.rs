@@ -1193,8 +1193,9 @@ impl Worker {
 
     /// 公開したファイルを消し、消せたら（無くなっていても）予約を返す。消せなければ数えたまま消し直す
     fn unlink(&mut self, name: &CStr, charge: u64) {
+        self.tier.release(charge, 1);
         match injected(self.tier, INJECT_UNLINK).and_then(|()| self.fs.unlink(name)) {
-            Ok(()) => self.tier.release(charge, 1),
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.tier.release(charge, 1),
             Err(e) => {
                 self.fail(Op::Unlink, &e);
