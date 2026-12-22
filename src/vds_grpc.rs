@@ -191,11 +191,7 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => urls.push(u),
             Err(e) => {
-                warn!(
-                    "[VDS] vds.server '{}': {}",
-                    crate::config::without_userinfo(s),
-                    e
-                );
+                warn!("[VDS] vds.server '{}': {}", crate::config::shown_url(s), e);
                 return;
             }
         }
@@ -208,8 +204,8 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
     let node = subscriber_node(crate::vds::node_id(&cfg), cfg.cluster.clone());
     info!(
         "[VDS] subscribing to {} (gRPC) as node '{}'",
-        servers.join(", "),
-        node.id
+        crate::vds::server_list_text(&servers),
+        crate::config::shown(&node.id)
     );
     let mut state = State::default();
     let initial = cfg.retry_initial_ms.max(50);
@@ -234,12 +230,15 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         )
         .await
         {
-            Ok(()) => info!("[VDS] stream to {} ended; reconnecting", servers[i]),
+            Ok(()) => info!(
+                "[VDS] stream to {} ended; reconnecting",
+                crate::config::shown_url(&servers[i])
+            ),
             Err(e) => {
                 // B-779: 制御プレーンが送った `grpc-message` を含み得る
                 warn!(
                     "[VDS] stream to {} failed: {}",
-                    servers[i],
+                    crate::config::shown_url(&servers[i]),
                     crate::config::single_line(&e, crate::config::MAX_ERROR_DETAIL_BYTES)
                 );
                 crate::vds::record_connection(false, Some(e));
@@ -266,6 +265,11 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         }
         backoff = (backoff * 2).min(cfg.retry_max_ms.max(100));
     }
+}
+
+/// 接続の時間切れの文（ログと管理 API の最後の誤り。B-806: `addr` のホスト名は URL の利用者名を含み得る）
+fn connect_timeout_text(addr: &str) -> String {
+    format!("connect to {} timed out", crate::config::shown_url(addr))
 }
 
 /// 1 本のストリーム（接続 → 初回要求 → 応答ごとに適用して ACK/NACK）。
@@ -303,7 +307,7 @@ async fn session(
         Err(last)
     })
     .await
-    .map_err(|_| format!("connect to {} timed out", addr))??;
+    .map_err(|_| connect_timeout_text(&addr))??;
     let _ = tcp.set_nodelay(true);
     set_keepalive(&tcp, cfg.keepalive_secs);
 
@@ -519,6 +523,22 @@ fn set_keepalive(tcp: &crate::runtime::tcp::TcpStream, secs: u64) {
 
 #[cfg(not(unix))]
 fn set_keepalive(_tcp: &crate::runtime::tcp::TcpStream, _secs: u64) {}
+
+#[cfg(test)]
+mod b806_tests {
+    /// B-806: 接続の時間切れの文は、ホスト名の利用者名を伏せる
+    #[test]
+    fn b806_connect_timeout_text_masks_the_userinfo() {
+        assert_eq!(
+            super::connect_timeout_text("veil-b806-token@cp:1"),
+            "connect to ***@cp:1 timed out"
+        );
+        assert_eq!(
+            super::connect_timeout_text("[veil-b806-u:p@cp]:2"),
+            "connect to ***@cp]:2 timed out"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

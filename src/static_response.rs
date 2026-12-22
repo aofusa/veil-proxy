@@ -350,9 +350,10 @@ impl MemoryContent {
             let sib_mtime = meta.modified().ok();
             if let (Some(o), Some(s)) = (modified, sib_mtime) {
                 if s < o {
+                    // B-806: パスは VDS のスナップショット由来にもなる
                     ftlog::warn!(
                         "Ignoring precompressed file older than the original: {}",
-                        sib.display()
+                        crate::config::load_text(&sib.display().to_string())
                     );
                     continue;
                 }

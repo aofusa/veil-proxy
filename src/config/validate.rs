@@ -84,7 +84,7 @@ impl OwnHeaderSettings {
 /// ビルドの場合はその旨を明示する。
 pub(super) fn proxy_url_invalid_reason(url: &str) -> String {
     // B-779: 利用者名・パスワードは伏せ、長い URL は切る（この文は VDS の NACK にも出る）
-    let url = &shown(&without_userinfo(url));
+    let url = &shown_url(url);
     #[cfg(not(unix))]
     {
         let rest = url
@@ -387,7 +387,14 @@ fn validate_single_file_routes_under_sandbox(config: &Config) -> io::Result<()> 
     Ok(())
 }
 
+/// 設定の検査。誤りの文は 1 行（B-806。File のルートのパスなど、VDS のスナップショット由来の文字列を含み得て、起動・
+/// リロードのログと `veil -t` に出る）
 pub(super) fn validate_config(config: &Config) -> io::Result<()> {
+    validate_config_sections(config)
+        .map_err(|e| io::Error::new(e.kind(), load_text(&e.to_string())))
+}
+
+fn validate_config_sections(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_ip_list("[security] blocked_ips", &config.security.blocked_ips)?;
     validate_sandbox_namespaces(&config.security)?;
@@ -504,7 +511,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
             if upstream.servers.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Upstream '{}' has no servers configured", name),
+                    format!("Upstream '{}' has no servers configured", shown(name)),
                 ));
             }
 
@@ -521,7 +528,9 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
                         "Upstream '{}': circuit_breaker.success_threshold ({}) must be at most \
                          circuit_breaker.half_open_probes ({}), and half_open_probes must be at least 1 \
                          (otherwise one round of probes cannot close an open breaker)",
-                        name, cb.success_threshold, cb.half_open_probes
+                        shown(name),
+                        cb.success_threshold,
+                        cb.half_open_probes
                     ),
                 ));
             }
@@ -532,7 +541,7 @@ pub(super) fn validate_config(config: &Config) -> io::Result<()> {
                         io::ErrorKind::InvalidInput,
                         format!(
                             "Invalid server URL in upstream '{}': {}",
-                            name,
+                            shown(name),
                             proxy_url_invalid_reason(&entry.url)
                         ),
                     ));
