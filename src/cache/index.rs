@@ -134,9 +134,10 @@ impl CacheIndex {
         let memory = IndexEntry::memory_of(&key, &entry);
         // 予約してから入れる（比べて交換するので、同時に入れるワーカーがいても使用量は上限を超えない。F-355。以前は
         // 読んでから足したので、それぞれ応答 1 つ分まで超え得た）。置き換えた古いエントリの分は入れた後で引く
-        if !reserve_memory(&self.memory_usage, memory, max_memory) {
+        if self.memory_usage() + memory > max_memory {
             return Err(memory);
         }
+        let _ = reserve_memory(&self.memory_usage, memory, usize::MAX);
         // 件数も入れる前に足す（入れた後で足すと、その間にほかのスレッドが消したとき件数が 0 の下へ回る）
         self.entry_count.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(entry);
