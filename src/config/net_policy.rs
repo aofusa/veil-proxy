@@ -108,19 +108,20 @@ impl CidrRange {
     // 先頭の 0 は 8 進と読む実装があるので、黙って 1 つの読み方にそろえず、設定の誤りにする
     pub fn parse(s: &str) -> Option<Self> {
         let (ip_str, prefix) = match s.split_once('/') {
-            Some((ip, prefix)) => (ip, Some(Self::parse_prefix_len(prefix)?)),
+            Some((ip, prefix)) => (ip, prefix.parse::<u8>().ok().map(Some)?),
             // プレフィックスなし = 単一IP
             None => (s, None),
         };
+        let prefix = prefix.filter(|&p| p != 255);
 
         // IPv4をパース
-        if let Ok(ipv4) = ip_str.parse::<std::net::Ipv4Addr>() {
+        if let Some(ipv4) = Self::parse_ipv4(ip_str) {
             let prefix = prefix.unwrap_or(32);
             if prefix > 32 {
                 return None;
             }
             // IPv4を128ビットの上位に配置（IPv6-mapped形式ではなく単純に格納）
-            let network = u128::from(u32::from(ipv4)) & Self::mask_v4(prefix);
+            let network = u128::from(ipv4) & Self::mask_v4(prefix);
             return Some(CidrRange {
                 network,
                 prefix_len: prefix,
@@ -157,17 +158,18 @@ impl CidrRange {
         None
     }
 
-    /// 接頭辞の長さ（`/` の後ろ）: ASCII の数字だけ・1〜3 桁・先頭の 0 なし（`0` そのものは可）。アドレスの長さとの
-    /// 比較は呼び出し側
-    fn parse_prefix_len(s: &str) -> Option<u8> {
-        let digits = s.as_bytes();
-        if !(1..=3).contains(&digits.len())
-            || !digits.iter().all(u8::is_ascii_digit)
-            || (digits.len() > 1 && digits[0] == b'0')
-        {
+    fn parse_ipv4(s: &str) -> Option<u32> {
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() != 4 {
             return None;
         }
-        s.parse().ok()
+
+        let mut result: u32 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let octet: u8 = part.parse().ok()?;
+            result |= (octet as u32) << (24 - i * 8);
+        }
+        Some(result)
     }
 
     /// IPv4用のネットマスクを生成
