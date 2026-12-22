@@ -128,6 +128,8 @@ fn signal_waker<const BIT: u8>(signals: &Arc<Signals>) -> Waker {
 /// 接続を終える（読み書きの誤り・フィルタの Close）。両側を閉じる
 struct Stop;
 
+thread_local!(static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 /// クライアントと上流の間を、両側が閉じるまで中継する。
 ///
 /// 片側の終わり（EOF・close_notify）は、もう片側の書き込みを閉じて伝え、残った方向は続ける。誤りは両方を閉じる。`idle_timeout`
@@ -178,7 +180,12 @@ pub(super) async fn relay<C: RelayClient>(
                 Poll::Pending => {}
             }
         }
-        if ready & UPSTREAM_TO_CLIENT != 0 && u2c_bytes.is_none() {
+        if ready & UPSTREAM_TO_CLIENT != 0 && WRITING.with(|w| w.get()) {
+            let bits = signals.bits.load(Ordering::Relaxed);
+            signals
+                .bits
+                .store(bits | UPSTREAM_TO_CLIENT, Ordering::Relaxed);
+        } else if ready & UPSTREAM_TO_CLIENT != 0 && u2c_bytes.is_none() {
             match u2c.as_mut().poll(&mut Context::from_waker(&u2c_waker)) {
                 Poll::Ready(Ok(n)) => u2c_bytes = Some(n),
                 Poll::Ready(Err(Stop)) => return Poll::Ready("stopped"),
@@ -236,7 +243,10 @@ async fn client_to_upstream<C: RelayClient>(
             Err(_) => return Err(Stop),
         }
         buf = filter.apply(buf).await.ok_or(Stop)?;
-        buf = write_socket(upstream, buf).await?;
+        WRITING.with(|w| w.set(true));
+        let written = write_socket(upstream, buf).await;
+        WRITING.with(|w| w.set(false));
+        buf = written?;
         buf.clear();
     }
     crate::pool::buf_put_vec(buf);
