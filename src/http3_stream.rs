@@ -3501,4 +3501,18 @@ mod tests {
             "the HTTP/3 upstream pool decided wrongly: {wrong:?}"
         );
     }
+
+    #[test]
+    fn b691_probe_sizes() {
+        #[cfg(veil_ktls)]
+        use crate::ktls_rustls::{KtlsClientStream as C, KtlsServerStream as S};
+        #[cfg(not(veil_ktls))]
+        use crate::simple_tls::{SimpleTlsClientStream as C, SimpleTlsServerStream as S};
+        panic!(
+            "SIZES server={} client={} tls_backend={}",
+            std::mem::size_of::<S>(),
+            std::mem::size_of::<C>(),
+            std::mem::size_of::<TlsBackend>()
+        );
+    }
 }
