@@ -819,18 +819,6 @@ async fn forward(
                         }
                     }
                 }
-                Ev::Req(None) if req_rx.as_ref().is_some_and(Receiver::is_cut_off) => {
-                    // クライアントが要求の途中でストリームを終えた（リセット・切断）: 切れた本文を正常な終わりに見せず、
-                    // 上流のストリームをリセットする（`st` を捨てる）。応答のヘッダが届いていればその状態を結果にし、
-                    // 届いていなければ上流の結果にしない（B-755）
-                    out.flag = ResponseFlag::DownstreamConnectionTermination;
-                    if head_sent {
-                        break;
-                    }
-                    picked.abandon();
-                    out.status = 400;
-                    return out;
-                }
                 Ev::Req(None) => {
                     req_rx = None;
                     st.finish_request();
