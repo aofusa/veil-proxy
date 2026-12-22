@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_SHOWN_BYTES: usize = 64;
 /// 誤りの文の全体の上限（バイト。NACK の `error_detail`・管理 API の最後の誤り・toml の `message()`）
 pub(crate) const MAX_ERROR_DETAIL_BYTES: usize = 1024;
-/// 外へ返す文の中の、キーの道筋と理由 1 つずつの上限（バイト。超えた分は `...`）
-#[cfg(feature = "vds")]
+/// 読み込みの誤り・警告の文 1 つの上限（バイト。運用者のログと `veil -t`。NACK と管理 API は別に
+/// [`MAX_ERROR_DETAIL_BYTES`] で切る）
+pub(crate) const MAX_LOAD_ERROR_BYTES: usize = 4096;
+/// 外へ返す文の中の、キーの道筋と理由 1 つずつと、URL・ホスト名（[`shown_url`]）の上限（バイト。超えた分は `...`）
 pub(crate) const MAX_PART_BYTES: usize = 256;
 
 const ELLIPSIS: &str = "...";
@@ -60,7 +62,6 @@ pub(crate) fn single_line(s: &str, max: usize) -> String {
 
 /// [`single_line`] の、組み立て済みの誤りの文の版。中の外から来た文字列はエスケープ済みなので、`\` は重ねてエスケープ
 /// しない
-#[cfg(feature = "vds")]
 pub(crate) fn bounded_line(s: &str, max: usize) -> String {
     escape_into_line(s, max, false)
 }
@@ -86,6 +87,18 @@ pub(crate) fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
 /// 外から来た文字列 1 つを誤りの文に出す形
 pub(crate) fn shown(s: &str) -> String {
     single_line(s, MAX_SHOWN_BYTES)
+}
+
+/// 設定・VDS 由来の URL・ホスト名（利用者名・パスワードを含み得る）をログや誤りの文に出す形（伏せてから 1 行にする。
+/// B-806。長い k8s・DNS の名前の末尾が消えないように、上限は [`MAX_PART_BYTES`]）
+pub(crate) fn shown_url(url: &str) -> String {
+    single_line(&without_userinfo(url), MAX_PART_BYTES)
+}
+
+/// 読み込みの誤り・警告の文の全体を 1 行にする（中の設定・VDS 由来の名前・パスの改行と制御文字をエスケープする。`\` は
+/// パス（Windows）のためにそのまま。B-806）
+pub(crate) fn load_text(text: &str) -> String {
+    bounded_line(text, MAX_LOAD_ERROR_BYTES)
 }
 
 /// `text` の先頭から `offset` バイトの位置の行と列（どちらも 1 始まり。列は文字の数）
@@ -399,6 +412,29 @@ mod tests {
         // 組み立て済みの文は `\` を重ねてエスケープしない
         #[cfg(feature = "vds")]
         assert_eq!(bounded_line("a\\nb\nc\u{202a}", 100), "a\\nb\\nc\\u{202a}");
+    }
+
+    /// B-806: URL は利用者名・パスワードを伏せて 1 行にして切る。読み込みの文は改行だけをエスケープし、`\` は残す
+    #[test]
+    fn b806_urls_and_load_texts_are_masked_and_one_line() {
+        assert_eq!(shown_url("http://h:80/a"), "http://h:80/a");
+        assert_eq!(
+            shown_url("http://tok@h:80/a\nFAKE"),
+            "http://***@h:80/a\\nFAKE"
+        );
+        assert_eq!(shown_url("https://u:p/w@cp"), "https://***@cp");
+        assert_eq!(shown_url("tok@cp"), "***@cp");
+        assert_eq!(
+            shown_url(&format!("http://h/{}", "p".repeat(500))).len(),
+            MAX_PART_BYTES + 3
+        );
+        let long_name = format!("http://{}.svc.cluster.local:8080", "s".repeat(100));
+        assert_eq!(shown_url(&long_name), long_name);
+        assert_eq!(
+            load_text("C:\\www\\a\nFAKE\u{1b}"),
+            "C:\\www\\a\\nFAKE\\u{1b}"
+        );
+        assert!(load_text(&"x".repeat(10_000)).len() <= MAX_LOAD_ERROR_BYTES + 3);
     }
 
     /// B-779: URL の利用者名・パスワードは、パスワードがどの文字を含んでも伏せる
