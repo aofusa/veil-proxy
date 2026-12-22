@@ -186,7 +186,8 @@ case "$command" in
     RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps ${feat[@]+"${feat[@]}"}
     ;;
   test-lib)
-    sel=(--lib)
+    sel=(-p veil-capi-core --lib)
+    feat=()
     ;;
   test-target)
     sel=(--test "$target")
