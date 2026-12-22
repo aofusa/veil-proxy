@@ -412,7 +412,7 @@ async fn read_tls<C: RelayClient>(
         buf = returned;
         match res {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                more = false;
+                more |= false;
                 // 平文の出ないレコードだけだった。rustls が返事と一緒に、待たされていた暗号文も書き切ったかもしれない
                 // （`answer_records_now`）ので、書く空きを待っている側にも見せる
                 if shared.tls_write_waiting.get() {
