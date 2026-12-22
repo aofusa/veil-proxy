@@ -24,8 +24,10 @@ fn limits(max: u64) -> TierLimits {
         threshold: 0,
         queue_max: QUEUE_MAX,
         queue_jobs: QUEUE_JOBS,
-        backoff: Duration::from_secs(60),
+        // 試験の間に過ぎない長さ
+        backoff: Duration::from_secs(365 * 24 * 3600),
         retry: Duration::from_secs(3600),
+        retry_batch: RETRY_BATCH,
     }
 }
 
@@ -385,6 +387,104 @@ fn a_created_directory_is_checked_before_it_is_handed_over() {
     assert!(sys::check_created(&fd(), uid).is_err());
 }
 
+/// 準備が `at` に来たら `f` を 1 回呼ぶ（このスレッド）
+fn interrupt(at: sys::Moment, f: impl FnOnce() + 'static) {
+    sys::HOOK.with_borrow_mut(|h| *h = Some((at, Box::new(f))));
+}
+
+/// 作ってから開くまでの間に、途中のディレクトリを別の場所へのリンクに替えられても、別の場所のディレクトリを使わない
+/// （渡さない）。親は 1 回だけ開き、作るのも開くのも同じ親の下
+#[test]
+fn a_parent_swapped_while_creating_does_not_redirect_the_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
+    mkdir(&base.join("x"), 0o777);
+    mkdir(&base.join("other"), 0o700);
+    // 持ち主・許可・空であることの検査を通る、別の者のディレクトリ
+    let victim = base.join("other/proxy");
+    mkdir(&victim, 0o700);
+    let b = base.clone();
+    interrupt(sys::Moment::Created, move || {
+        fs::rename(b.join("x"), b.join("moved")).unwrap();
+        symlink(b.join("other"), b.join("x")).unwrap();
+    });
+    let t = match DiskTier::prepare(&base.join("x/proxy"), Some(uid_gid()), limits(1 << 20)) {
+        Ok(t) => t,
+        Err(e) => panic!("prepare: {e}"),
+    };
+    assert!(names_in(&victim).is_empty());
+    assert_eq!(
+        names_in(&base.join("moved/proxy")),
+        vec![".lock".to_owned()]
+    );
+    assert!(t.stop(Instant::now()));
+}
+
+/// 作ってから開くまでの間に、作ったディレクトリそのものを（ほかの検査は通る）別のものへ替えられたら断る
+#[test]
+fn a_directory_swapped_while_creating_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let r = root.clone();
+    interrupt(sys::Moment::Created, move || {
+        fs::remove_dir(&r).unwrap();
+        old_generation(&r);
+    });
+    let e = refused(&root, None);
+    assert!(e.contains("another user replaced it"), "{e}");
+    assert_eq!(files_under(&root).len(), 2);
+    assert!(!root.join(".lock").exists());
+}
+
+/// kubelet が `fsGroup` で 0700 に足した形（ちょうど 02770）だけは 0700 に落として使う。ほかの許可は断り、変えない
+#[test]
+fn only_the_mode_a_kubernetes_fs_group_sets_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let set = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    for mode in [0o750, 0o755, 0o777, 0o770, 0o2775, 0o2750, 0o3770] {
+        set(mode);
+        let e = refused(&root, None);
+        assert!(
+            e.contains(&format!("mode {mode:04o} lets other users")),
+            "{e}"
+        );
+        assert_eq!(mode_of(&root), mode);
+    }
+    set(0o2770);
+    // 持ち主が違えば直さない
+    let (uid, gid) = uid_gid();
+    let e = refused(&root, Some((uid + 1, gid)));
+    assert!(e.contains(&format!("owned by uid {uid}")), "{e}");
+    assert_eq!(mode_of(&root), 0o2770);
+    // 知らない名前があれば、許可にも触らない
+    fs::write(root.join("notes.txt"), b"user data").unwrap();
+    let e = refused(&root, None);
+    assert!(e.contains("holds \"notes.txt\""), "{e}");
+    assert_eq!(mode_of(&root), 0o2770);
+    fs::remove_file(root.join("notes.txt")).unwrap();
+    drop(prepared(&root));
+    assert_eq!(mode_of(&root), 0o700);
+}
+
+/// 許可を落とすまでの間にグループの者が足した名前も、落とした後にもう一度調べて断る
+#[test]
+fn names_added_before_the_mode_was_repaired_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o2770)).unwrap();
+    let r = root.clone();
+    interrupt(sys::Moment::Closed, move || {
+        fs::write(r.join("notes.txt"), b"user data").unwrap();
+    });
+    let e = refused(&root, None);
+    assert!(e.contains("holds \"notes.txt\""), "{e}");
+    assert!(root.join("notes.txt").exists());
+    assert!(!root.join(".lock").exists());
+}
+
 /// 層の作った形でない名前が 1 つでもあれば、名前を 1 つ書いて断り、何も消さず・作らない（書き間違えた `disk_path` の
 /// 中身を消さない）
 #[test]
@@ -662,18 +762,61 @@ fn start_retries_to_create_the_generation() {
     let retried = t.on_retry();
     t.inject(INJECT_MAKE_GEN);
     t.t.spawn(0).unwrap();
-    retried.recv_timeout(LONG).unwrap();
+    // 1 回目は失敗、2 回目で使えるようになる（使えるようになったことも 1 回記録する）
+    assert_eq!(retried.recv_timeout(LONG), Ok(Duration::from_millis(1)));
+    assert_eq!(retried.recv_timeout(LONG), Ok(Duration::ZERO));
     assert!(t.is_ready());
     assert_eq!(t.errors(Op::Write), 1);
+    assert_eq!(t.notices("cannot create the directories").len(), 1);
+    assert_eq!(t.notices("is usable now").len(), 1);
+    assert!(tier(1 << 20).notices("is usable now").is_empty());
+}
+
+/// 同じ理由の失敗は 1 回だけ警告し、理由（操作か errno）が変わればもう 1 回警告する
+#[test]
+fn a_new_reason_is_warned_about_again() {
+    if uid_gid().0 == 0 {
+        eprintln!("F-355: not exercised as root");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let t = prepared(&root);
+    let deletes = || {
+        t.notices("cannot delete the files of an earlier start")
+            .len()
+    };
+    // 知らない名前（errno 無し）
+    fs::write(root.join("notes.txt"), b"user data").unwrap();
+    t.t.spawn(0).unwrap();
+    t.flush(true);
+    t.flush(true);
+    assert_eq!((t.errors(Op::DeleteOld), deletes()), (3, 1));
+    // 読めないシャード（EACCES）
+    fs::remove_file(root.join("notes.txt")).unwrap();
+    let shard = old_generation(&root).join("00");
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
+    t.flush(true);
+    t.flush(true);
+    assert_eq!((t.errors(Op::DeleteOld), deletes()), (5, 2));
+    // 作れない（別の操作）
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+    t.inject(INJECT_MAKE_GEN);
+    t.flush(true);
+    assert_eq!(deletes(), 2);
+    assert_eq!(t.notices("cannot create the directories").len(), 1);
+    t.flush(true);
+    assert!(t.is_ready());
+    assert_eq!(t.notices("is usable now").len(), 1);
 }
 
 /// やり直しは、決まった回数の後は間隔を空ける（諦めはしない）
 #[test]
-fn start_retries_slow_down() {
-    assert_eq!(start_slowdown(1), 1);
-    assert_eq!(start_slowdown(START_TRIES), 1);
-    assert_eq!(start_slowdown(START_TRIES + 1), START_SLOWDOWN);
-    assert_eq!(start_slowdown(u32::MAX), START_SLOWDOWN);
+fn retries_slow_down() {
+    assert_eq!(retry_slowdown(1), 1);
+    assert_eq!(retry_slowdown(RETRY_TRIES), 1);
+    assert_eq!(retry_slowdown(RETRY_TRIES + 1), RETRY_SLOWDOWN);
+    assert_eq!(retry_slowdown(u32::MAX), RETRY_SLOWDOWN);
 }
 
 /// 消せない・読めない前の世代が残る間は使わない（大きさの分からない残り物の上に保存すると、上限を超える）。消せる
@@ -779,7 +922,8 @@ fn directories_deleted_under_a_running_tier_are_created_again() {
 
 /// 多くのスレッドが同時に予約・書き込み・公開・やめる・落とす・書き込みの失敗を重ねても、予約の数は上限を一度も超えず
 /// （見張りのスレッドがずっと見る）、全部を落とせば 0 に戻り、ファイルも残らない
-// Reserve の断りの断言は複数のスレッドの予約が同時に残ることに（1 本ずつ順に走ると上限にまず届かない）、samples は見張りが CPU を貰えることに依る
+// スレッドがどう並んでも（1 本ずつ順に走っても）上限に届くように、始める前に上限の 3/4 を埋めておく。見張りが何回見られたかは
+// 問わない（一瞬の超過は `racing_reservations_never_pass_the_limit` が見る）
 #[test]
 fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
     let max = 1 << 20;
@@ -787,18 +931,23 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
     l.backoff = Duration::ZERO;
     let t = start(tempfile::tempdir().unwrap(), l);
     let tier = t.t;
+    let ballast: Vec<DiskBody> = (0..6)
+        .map(|k| put(tier, 1000 + k, &body(1 << 17, k as u8), true).unwrap())
+        .collect();
+    assert_eq!(t.used_bytes(), max / 4 * 3);
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
         let done = Arc::clone(&done);
         std::thread::spawn(move || {
-            let (mut bytes, mut files, mut samples) = (0u64, 0u64, 0u64);
-            while !done.load(Ordering::Relaxed) {
+            let (mut bytes, mut files) = (0u64, 0u64);
+            loop {
                 bytes = bytes.max(tier.used_bytes());
                 files = files.max(tier.used_files());
-                samples += 1;
+                if done.load(Ordering::Relaxed) {
+                    return (bytes, files);
+                }
                 std::hint::spin_loop();
             }
-            (bytes, files, samples)
         })
     };
     let workers: Vec<_> = (0..8u64)
@@ -852,16 +1001,16 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
         published += p;
         refused += r;
     }
+    drop(ballast);
     t.settle();
     assert_eq!(t.queued_jobs(), 0);
     done.store(true, Ordering::Relaxed);
-    let (peak_bytes, peak_files, samples) = watcher.join().unwrap();
+    let (peak_bytes, peak_files) = watcher.join().unwrap();
     assert!(peak_bytes <= max, "peak {peak_bytes} > {max}");
     assert!(peak_files <= max / PAGE, "peak files {peak_files}");
-    assert!(samples > 1000, "{samples}");
     // 上限・同じキー・大きすぎる本文で断った書き込みも、公開した書き込みも十分にあった
     assert!(
-        published > 100 && refused > 10,
+        published > 20 && refused > 10,
         "published {published} refused {refused}"
     );
     assert!(t.skipped(Skip::Reserve) > 0 && t.skipped(Skip::TooLarge) > 0);
@@ -1045,10 +1194,46 @@ fn unlink_is_retried_without_new_jobs() {
     assert_eq!(t.errors(Op::Unlink), 1);
 }
 
+/// ファイルシステムが読み取り専用に変わって多くが消せないとき、1 巡の件数に上限があり、続けば間隔を空け、警告は 1 回だけ。
+/// 直れば、残りの全部を続けて消す
+#[test]
+fn unlinks_that_keep_failing_are_bounded_and_slow_down() {
+    let mut l = limits(1 << 20);
+    l.retry_batch = 3;
+    let retry = l.retry;
+    let t = start(tempfile::tempdir().unwrap(), l);
+    let bodies: Vec<DiskBody> = (0..7)
+        .map(|k| put(t.t, k, &body(5000, k as u8), true).unwrap())
+        .collect();
+    let retried = t.on_retry();
+    t.inject(INJECT_READ_ONLY);
+    drop(bodies);
+    t.settle();
+    assert_eq!(t.errors(Op::Unlink), 7);
+    for round in 1..=RETRY_TRIES + 2 {
+        t.flush(true);
+        let wait = retried.recv_timeout(LONG).unwrap();
+        assert_eq!(wait, retry * retry_slowdown(round), "{round}");
+        assert_eq!(t.errors(Op::Unlink), 7 + 3 * u64::from(round));
+    }
+    assert_eq!(usage(&t), (7 * 8192, 7, 0));
+    assert_eq!(t.notices("cannot delete a cached file").len(), 1);
+    // 直ったら、次の巡で始め、残りは間を置かずに（新しい仕事が来なくても）消す
+    t.heal(INJECT_READ_ONLY);
+    t.flush(true);
+    for _ in 0..3 {
+        assert_eq!(retried.recv_timeout(LONG), Ok(Duration::ZERO));
+    }
+    assert_eq!(usage(&t), (0, 0, 0));
+    assert!(files_under(&t.root()).is_empty());
+}
+
 /// 書き込みの誤りの後の間は、過ぎた後の次の誤りで始め直す（間の終わりを見た保存が、次の誤りの分を消さない）
 #[test]
 fn a_later_failure_starts_the_backoff_again() {
-    let t = tier(1 << 20);
+    let mut l = limits(1 << 20);
+    l.backoff = Duration::from_secs(60);
+    let t = start(tempfile::tempdir().unwrap(), l);
     assert!(t.enter_backoff(1000));
     assert_eq!(t.not_backing_off(60_999), Err(Skip::Backoff));
     assert_eq!(t.not_backing_off(61_000), Ok(()));
@@ -1343,8 +1528,8 @@ fn labels_and_settings() {
     let given = dir.path().join("./c/");
     let l = TierLimits::new(1 << 20, 65_536);
     assert_eq!(
-        (l.queue_max, l.queue_jobs, l.backoff, l.retry),
-        (QUEUE_MAX, QUEUE_JOBS, BACKOFF, RETRY)
+        (l.queue_max, l.queue_jobs, l.backoff, l.retry, l.retry_batch),
+        (QUEUE_MAX, QUEUE_JOBS, BACKOFF, RETRY, RETRY_BATCH)
     );
     let t = match DiskTier::prepare(&given, None, l) {
         Ok(t) => t,
@@ -1559,6 +1744,7 @@ fn a_panic_on_the_tier_thread_turns_the_tier_off() {
     assert_eq!(t.t.begin(Some(1), 3).err(), Some(Skip::NotReady));
     assert_eq!(w.append(Bytes::from_static(b"x"), 0), Err(Skip::NotReady));
     assert_eq!(t.t.root.load(Ordering::Acquire), -1);
+    assert_eq!(t.notices("its thread panicked").len(), 1);
     assert_eq!(b.open().unwrap_err().kind(), io::ErrorKind::NotFound);
     // 終えられない書き込みは、受け取る先へ「無し」を渡す
     let (tx, rx) = mpsc::channel();

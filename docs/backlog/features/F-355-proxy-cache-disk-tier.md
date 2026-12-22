@@ -65,20 +65,25 @@
    - 準備は前の世代の全部の名前を読む（`readdir` だけ。種類を教えないファイルシステムでは 1 つずつ `fstatat`）。普通に止めた後は
      世代が残らないので、ファイルの数に比例する時間が掛かるのは異常終了の後の起動だけ（測っていない）。
    - 同じファイルシステムの bind mount は `st_dev` が同じなので見分けない（形の合う名前の中だけの話）。
-2. **親の持ち主・権限を見ない**（`sys::open_root`）。`disk_path` の最後の成分を `O_DIRECTORY|O_NOFOLLOW` で開き、開いた fd の
-   `fstat` で持ち主（実行時の利用者）と `mode & 0o077 == 0` を確かめる。以後は全部その fd から相対。`canonicalize` は使わない。
+2. **親の持ち主・権限を見ない**（`sys::open_root`）。親を `O_PATH|O_DIRECTORY` で 1 回だけ開き、`disk_path` の最後の成分は、
+   その fd の下で作り（`mkdirat`）、`O_DIRECTORY|O_NOFOLLOW` で開く（パスで 2 回解決すると、途中のディレクトリに書ける利用者が、
+   作ってから開くまでの間に別の場所へ向けられる）。開いた fd の `fstat` で持ち主（実行時の利用者）と `mode & 0o077 == 0` を確かめる。以後は全部その fd から相対。`canonicalize` は使わない。
    - 無ければ最後の成分だけ 0700 で作り、開いた fd で、作った利用者の持ち物・0700・空であることを確かめてから（`check_created`）
      降格先へ `fchown` し、同じ規則で確かめ直す。
    - `..` のある `disk_path` は断る。
+   - 許可がちょうど 02770 で、持ち主が自分のときだけ、`fchmod` で 0700 に落として続ける（警告を 1 回）。kubelet が `fsGroup` を
+     付けたボリュームをマウントするたびに 0700 のディレクトリへ足す形で、直さないと Pod を作り直した後に起動を断る。ほかの許可
+     （0750・0755・0770・0777・02775 など）は、書き間違えた `disk_path` のほかの者の許可を壊さないように、今までどおり断る。
+     順は「全部の層の中を調べる → `fchmod` → `fstat` で確かめ直す → もう一度中を調べる → 錠」。実機の kubelet では確かめていない。
    - 層どうしの重なりは、全部の層を開いてから見る（`DiskTier::prepare_all`。第 2 段はこれを 1 回だけ呼ぶ）: ルートの
      （`st_dev`, `st_ino`）が同じなら断り、入れ子は 1 の知らない名前か、辿ったディレクトリの番号の一致で断る。
    - ガイドに書くこと（第 4 段）: 専用のサブディレクトリを指定する（例 `/var/cache/veil/proxy`。k8s ではマウントした場所の下）。
      veil が 0700 で作る。veil が信用するのはそのディレクトリ自身だけで、親に書ける別の利用者はキャッシュを使えなくできる（中身は
      読めない・差し替えられない）。
 3. **前の世代を消してから新しい世代を作る**（`Worker::start`）。失敗したら `retry`（1 秒）の間隔でやり直し、60 回の後は 60 倍の
-   間隔にする（諦めない: 場所が空けば、起動し直さなくても使える）。途中まで作った世代は足りないものだけを作る。
+   間隔にする（諦めない: 場所が空けば、起動し直さなくても使える）。使えるようになったら `info` を 1 回出す。途中まで作った世代は足りないものだけを作る。
 4. **残り物があれば READY にしない**。前の世代の読めないもの・消せないもの・知らない名前が 1 つでも残る間は使わず、消せるものは
-   消し、残ったものの名前と理由を 1 回だけ警告してやり直す。消せない残りを数えて使い始める形（第 1 段の `orphans`・
+   消し、残ったものの名前と理由を、理由（操作と errno）ごとに 1 回だけ警告してやり直す。消せない残りを数えて使い始める形（第 1 段の `orphans`・
    `orphan_bytes`）は消したので、使った量は、超えて数えることが無くなり、いつも上限の中。検討の 7 節のメトリクス
    `veil_proxy_cache_disk_orphan_bytes` は出すものが無い（第 4 段で落とす）。
 5. **列の上限をバイトと件数の両方で持つ**。`Create`・`Append`・`Commit`・`Abort` を `queue_jobs`（16384）で数え、終わりの 1 つは始める
@@ -91,6 +96,10 @@
    - backoff は状態に混ぜず、終わりの時刻だけで持つ（戻す操作が無いので、同時に起きた次の誤りの分を消さない）。
    - `ThreadFs` を作るのは失敗しない（世代を作るのは 3 の段で、fd と錠を持ったままやり直す）ので、`root` を -1 にするのは
      スレッドが終わるときの 1 か所だけになった。
+   - この起動のファイルの消し直しも、1 巡の件数に上限（1024）があり、1 つも消せない巡が 60 回続けば 60 倍の間隔にする（読み取り
+     専用に変わったファイルシステムに何十万件が残ると、毎秒全部を試して層のスレッドが 1 コアを使い続けた）。警告は理由ごとに 1 回。
+     1 巡の全部を消せたら、残りは間を置かずに続ける。
+   - 層のスレッドが panic したら、`disk_path` の付いた 1 行を記録に出す。
    - `stop` を呼んだ後は、列に残った仕事をせずに落とす（書いてもすぐ消す）。前の世代を消している途中でもやめる。
    - 動いている層の下のシャード・世代を運用者が消したら、次の書き込みで作り直す。ルートそのもの（`disk_path`）を消したときは、
      起動し直すまで書けない（パスを解決し直さない。10 秒ごとに 1 回試して失敗する）。
@@ -106,7 +115,7 @@ seccomp の一覧は、イメージの `docker/assets/security/seccomp.json`・`
 
 | いつ・どこ | システムコール | 一覧 |
 |---|---|---|
-| 準備（起動のスレッド。組み込みの seccomp・Landlock の前） | `openat`・`mkdir`（aarch64 は `mkdirat`）・`fstat`・`fcntl(F_DUPFD_CLOEXEC)`・`lseek`・`getdents64`・`newfstatat` | イメージの 2 つに在る |
+| 準備（起動のスレッド。組み込みの seccomp・Landlock の前） | `openat`（親は `O_PATH`）・`mkdirat`・`fchmod`（02770 を直すときだけ）・`fstat`・`fcntl(F_DUPFD_CLOEXEC)`・`lseek`・`getdents64`・`newfstatat` | イメージの 2 つに在る |
 | 準備（同じ） | `fchown`（root で作って渡すときだけ）・`flock` | **イメージの 2 つに無い**。組み込みの一覧は準備の後に掛かるので要らない |
 | 層のスレッド | `openat`・`mkdirat`・`unlinkat`・`renameat`・`pwrite64`・`fstat`・`statx`・`newfstatat`・`fcntl(F_DUPFD_CLOEXEC)`・`lseek`・`getdents64`・`close`・`futex` | 全部に在る |
 | 当たり（`DiskBody::open`） | `openat2`（無ければ `openat`）・`statx`・`close` | 全部に在る |
@@ -122,15 +131,19 @@ seccomp の一覧は、イメージの `docker/assets/security/seccomp.json`・`
 `a_created_directory_is_checked_before_it_is_handed_over`・`prepare_refuses_a_directory_with_names_veil_did_not_create`・
 `prepare_refuses_links_with_the_names_of_the_tier`・`only_the_lost_and_found_of_root_is_ignored`・`another_file_system_is_not_entered`・
 `prepare_all_refuses_overlapping_directories`・`a_readdir_error_is_not_the_end_of_the_directory`・`start_deletes_earlier_generations`・
-`start_frees_the_disk_before_it_creates_anything`・`start_retries_to_create_the_generation`・`start_retries_slow_down`・
+`start_frees_the_disk_before_it_creates_anything`・`start_retries_to_create_the_generation`・`retries_slow_down`・
 `start_stays_off_while_an_earlier_generation_remains`・`a_name_that_appears_after_the_checks_is_not_deleted`・
 `directories_deleted_under_a_running_tier_are_created_again`・`a_later_failure_starts_the_backoff_again`・`the_queue_is_bounded_in_jobs`・
 `the_queue_counts_the_memory_a_slice_keeps_alive`・`stop_does_not_wait_for_a_busy_thread`・`stop_drops_the_queued_writes`・
-`a_panic_on_the_tier_thread_turns_the_tier_off`。消した試験は、取り下げた親の検査の 2 つと、消せない残りを数えて使う 1 つ。
+`a_panic_on_the_tier_thread_turns_the_tier_off`。独立の見直しの後に足した試験: `a_parent_swapped_while_creating_does_not_redirect_the_tier`・
+`a_directory_swapped_while_creating_is_refused`・`only_the_mode_a_kubernetes_fs_group_sets_is_repaired`・
+`names_added_before_the_mode_was_repaired_are_found`・`unlinks_that_keep_failing_are_bounded_and_slow_down`・
+`a_new_reason_is_warned_about_again`。消した試験は、取り下げた親の検査の 2 つと、消せない残りを数えて使う 1 つ。
 実時間に頼っていた 2 本（`unlink_is_retried_without_new_jobs`、`stop_keeps_to_its_deadline` → `stop_after_its_deadline_deletes_nothing`）は、
-層のスレッドの知らせと門（チャネル）で順を決める形にした。
+層のスレッドの知らせと門（チャネル）で順を決める形にした。遅い機械で落ちる向きだった 2 本（`concurrent_reservations_…` の見張りの
+回数、`failed_writes_release_everything_and_back_off` の 60 秒）も直した。
 
-変異（`probe/f355s1b-mut-a`・`-b`、`full`。どれも赤。落ちた断言はログの行で確かめた）:
+変異（書いていない行は `probe/f355s1b-mut-a`・`-b`、`full`。どれも赤。落ちた断言はログの行で確かめた）:
 
 | 変異 | 落ちた試験（断言） |
 |---|---|
@@ -141,6 +154,9 @@ seccomp の一覧は、イメージの `docker/assets/security/seccomp.json`・`
 | 切れ端の元の大きさを数えない（5） | `the_queue_counts_the_memory_a_slice_keeps_alive`（65536 のはずが 10） |
 | `readdir` の誤りを終わりと読む（6） | `a_readdir_error_is_not_the_end_of_the_directory` |
 | スレッドが終わるときに `root` を -1 にしない（6） | `a_panic_on_the_tier_thread_turns_the_tier_off`（-1 のはずが 6） |
+| 作った後、親の fd でなくパスで開き直す（2。`probe/f355s1b-mut-c`） | `a_parent_swapped_while_creating_does_not_redirect_the_tier`（別の場所のディレクトリに錠のファイルを作った） |
+| 作ったものの検査（`check_created`）を呼ばない（2。`probe/f355s1b-mut-e`） | `a_directory_swapped_while_creating_is_refused`（断らなかった） |
+| グループ・その他に開いた許可を全部直す（2。`probe/f355s1b-mut-d`） | `only_the_mode_a_kubernetes_fs_group_sets_is_repaired`（0750 を断らなかった）・`prepare_refuses_a_mode_open_to_others` |
 | 止め始めても列の書き込みをする（7） | `stop_drops_the_queued_writes`（誤りの数 0 のはずが 1） |
 
 確かめていないこと: root で起動して降格する経路（`fchown`・root の `lost+found`）は、試験が root でないので関数ごとにしか見ていない。
