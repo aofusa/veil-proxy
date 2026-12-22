@@ -2268,7 +2268,7 @@ pub(crate) mod idle_tls_test_util {
 
     /// TLS 1.3 の握手をメモリの上で済ませ、サーバが握手の後に送る NewSessionTicket（`tickets` 枚）の暗号文を、クライアント
     /// へ渡さずに返す
-    fn handshake(tickets: usize) -> (ClientConnection, ServerConnection, Vec<u8>) {
+    pub(crate) fn handshake(tickets: usize) -> (ClientConnection, ServerConnection, Vec<u8>) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let provider = Arc::new(crate::tls_provider::provider::default_provider());
         let cert_der = ck.cert.der().clone();
@@ -2384,7 +2384,92 @@ pub(crate) mod idle_tls_test_util {
         }
     }
 
+    /// B-691: 相手がデータの後にどう終えるか（どれも close_notify を送る）
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Closing {
+        /// データの最後のレコードのすぐ後ろに、1 回の書き込みで close_notify を送る。TCP は開けたまま
+        WithData,
+        /// 読み手がデータを読み終えてから close_notify だけを送る。TCP は開けたまま
+        AfterData,
+        /// [`Closing::WithData`] の後、読み手がデータを読み終えてからも、さらにバイトを送る（TLS では捨てる）
+        BytesAfter,
+        /// [`Closing::WithData`] の後、読み手の送ったものを読まずに閉じる（Linux では、読み手の次の読み取りが
+        /// ECONNRESET になる）
+        Reset,
+    }
+
+    pub(crate) const CLOSINGS: [Closing; 4] = [
+        Closing::WithData,
+        Closing::AfterData,
+        Closing::BytesAfter,
+        Closing::Reset,
+    ];
+
+    /// B-691: 読み手の相手（rustls のセッションと socketpair の端）。落とすまで TCP を開けておく（[`Closing::Reset`] の
+    /// 他）
+    pub(crate) struct ClosingPeer {
+        conn: rustls::Connection,
+        sock: Option<UnixStream>,
+        how: Closing,
+    }
+
+    impl ClosingPeer {
+        pub(crate) fn new(
+            conn: impl Into<rustls::Connection>,
+            sock: UnixStream,
+            how: Closing,
+        ) -> Self {
+            ClosingPeer {
+                conn: conn.into(),
+                sock: Some(sock),
+                how,
+            }
+        }
+
+        fn send(&mut self, data: &[u8], close_notify: bool) {
+            self.conn.writer().write_all(data).unwrap();
+            if close_notify {
+                self.conn.send_close_notify();
+            }
+            let mut wire = Vec::new();
+            while self.conn.wants_write() {
+                self.conn.write_tls(&mut wire).unwrap();
+            }
+            self.sock.as_mut().unwrap().write_all(&wire).unwrap();
+        }
+
+        /// データ（2 つのレコードに分かれる大きさ）を送り、送ったものを返す。[`Closing::Reset`] は、読み手が先に何か
+        /// 書いておく（読まれないまま閉じるため）
+        pub(crate) fn send_data(&mut self) -> Vec<u8> {
+            let data: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+            self.send(&data, self.how != Closing::AfterData);
+            if self.how == Closing::Reset {
+                self.sock = None;
+            }
+            data
+        }
+
+        /// 読み手がデータを読み終えた後に呼ぶ
+        pub(crate) fn data_was_read(&mut self) {
+            match self.how {
+                Closing::WithData | Closing::Reset => {}
+                Closing::AfterData => self.send(b"", true),
+                Closing::BytesAfter => self.write_raw(&[0x17; 4096]),
+            }
+        }
+
+        /// 暗号化せずにそのまま送る
+        pub(crate) fn write_raw(&mut self, bytes: &[u8]) {
+            self.sock.as_mut().unwrap().write_all(bytes).unwrap();
+        }
+    }
+
     impl Upstream {
+        /// 上流の側のセッションとソケットを取り出す
+        pub(crate) fn into_parts(self) -> (ServerConnection, UnixStream) {
+            (self.server, self.sock)
+        }
+
         /// 頼まれる前に [`RESPONSE`] を書いたことにする（`close_notify` なら、その最後のレコードのすぐ後ろに close_notify を
         /// 付けて 1 回の書き込みで送る。TCP は開けたまま）。試験は [`read_response`] でこの応答を読む
         pub(crate) fn respond(&mut self, close_notify: bool) {
@@ -2580,6 +2665,166 @@ mod b661_https_pool_tests {
             wrong.is_empty(),
             "HTTPS_POOL.get decided wrongly: {wrong:?}"
         );
+    }
+}
+
+/// B-691: ユーザー空間の TLS の読み取りは、相手の close_notify を受けていて取り出せる平文が無ければ、TCP が閉じるのを
+/// 待たずに EOF（`Ok(0)`）を返す。以前はソケットの次の受信（TCP の FIN）まで待ち、接続の終わりで区切る応答の完了が遅れた。
+/// 上流の側（`ClientTls`）とクライアントの側（`ServerTls`）の両方で確かめる
+#[cfg(all(test, unix))]
+mod b691_tls_eof_tests {
+    use super::idle_tls_test_util as util;
+    use super::*;
+    #[cfg(veil_ktls)]
+    use crate::ktls_rustls::KtlsServerStream as ServerTls;
+    use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt};
+    #[cfg(not(veil_ktls))]
+    use crate::simple_tls::SimpleTlsServerStream as ServerTls;
+    use util::{Closing, ClosingPeer};
+
+    /// 直っていない読み取りは戻らないので、この期限で打ち切って落とす
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn client_side(how: Closing) -> (ClientTls, ClosingPeer) {
+        let p = util::prepare(util::Sent::Nothing);
+        let (server, sock) = p.upstream.expect("upstream kept open").into_parts();
+        (
+            ClientTls::for_test(p.ours, p.client),
+            ClosingPeer::new(server, sock, how),
+        )
+    }
+
+    fn server_side(how: Closing) -> (ServerTls, ClosingPeer) {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        (
+            ServerTls::for_test(ours, server),
+            ClosingPeer::new(client, sock, how),
+        )
+    }
+
+    /// 相手がデータと close_notify を送る接続を EOF まで読む。読めたデータ・EOF が正しい終了か・期限内に EOF になったかを
+    /// 確かめて、違えば理由を返す
+    fn read_to_eof<S>(mut s: S, mut peer: ClosingPeer) -> Result<bool, String>
+    where
+        S: AsyncReadRent + AsyncWriteRentExt + 'static,
+    {
+        crate::runtime::block_on(async move {
+            // `Closing::Reset` の相手が読まずに閉じるもの
+            let (r, _) = s.write_all(b"unread".to_vec()).await;
+            r.expect("write");
+            let want = peer.send_data();
+            let mut got = Vec::new();
+            let read = crate::runtime::time::timeout(LIMIT, async {
+                let mut told = false;
+                loop {
+                    let (r, b) = s.read(Vec::with_capacity(4096)).await;
+                    match r {
+                        Ok(0) => return Ok(()),
+                        Ok(n) => got.extend_from_slice(&b[..n]),
+                        Err(e) => return Err(format!("read: {e}")),
+                    }
+                    if !told && got.len() >= want.len() {
+                        told = true;
+                        peer.data_was_read();
+                    }
+                }
+            })
+            .await;
+            read.map_err(|_| "no EOF within the limit".to_string())??;
+            if got != want {
+                return Err(format!("read {} of {} bytes", got.len(), want.len()));
+            }
+            // 続けて読んでも EOF のまま
+            let again = crate::runtime::time::timeout(LIMIT, s.read(Vec::with_capacity(16))).await;
+            match again {
+                Ok((Ok(0), _)) => Ok(s.eof_was_clean()),
+                Ok((r, _)) => Err(format!("the read after EOF returned {r:?}")),
+                Err(_) => Err("the read after EOF did not return".to_string()),
+            }
+        })
+    }
+
+    #[test]
+    fn b691_read_returns_eof_on_close_notify_without_fin() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        // 違う場合を全部集めてから落とす
+        let mut wrong = Vec::new();
+        for how in util::CLOSINGS {
+            let (s, peer) = client_side(how);
+            let r = read_to_eof(s, peer);
+            // F-282: 上流の側は、close_notify を受けた終わりだと分かる
+            if r != Ok(true) {
+                wrong.push(format!("upstream side, {how:?}: {r:?}"));
+            }
+            let (s, peer) = server_side(how);
+            if let Err(e) = read_to_eof(s, peer) {
+                wrong.push(format!("client side, {how:?}: {e}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// 握手のレコード（NewSessionTicket・KeyUpdate）だけが届いた接続の読み取りは EOF にならない（待ち続ける）
+    #[test]
+    fn b691_read_keeps_waiting_on_handshake_records() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for sent in [util::Sent::Tickets, util::Sent::KeyUpdate] {
+            let p = util::prepare(sent);
+            let mut s = ClientTls::for_test(p.ours, p.client);
+            let r = crate::runtime::block_on(async move {
+                crate::runtime::time::timeout(
+                    Duration::from_millis(200),
+                    s.read(Vec::with_capacity(16)),
+                )
+                .await
+                .map(|(r, _)| r)
+            });
+            assert!(r.is_err(), "{sent:?}: the read returned {r:?}");
+            drop(p.upstream);
+        }
+        // 打ち切った読み取りの op を残したままスレッドを終えない（B-118）
+        crate::runtime::shutdown_thread();
+    }
+
+    /// メッシュの L4 転送が待つ前に見る 2 つ（`take_pending_plaintext`・`fill_plaintext_nonblocking`）は、close_notify を
+    /// 受けた接続でも「`read` が待たずに返る」と答える
+    #[test]
+    fn b691_l4_readiness_reports_close_notify() {
+        macro_rules! check {
+            ($side:ident) => {{
+                let side = stringify!($side);
+                // close_notify だけが届く
+                let (mut s, mut peer) = $side(Closing::AfterData);
+                assert!(!s.take_pending_plaintext(), "{side}: nothing arrived");
+                assert!(!s.fill_plaintext_nonblocking().unwrap(), "{side}: idle");
+                peer.data_was_read();
+                assert!(s.fill_plaintext_nonblocking().unwrap(), "{side}: closed");
+                assert!(s.take_pending_plaintext(), "{side}: closed, no plaintext");
+                // close_notify の後のバイトは捨てる
+                let (mut s, mut peer) = $side(Closing::AfterData);
+                peer.data_was_read();
+                assert!(s.fill_plaintext_nonblocking().unwrap(), "{side}: closed");
+                peer.write_raw(&[0x17; 4096]);
+                assert!(
+                    s.fill_plaintext_nonblocking().unwrap(),
+                    "{side}: bytes after close_notify"
+                );
+            }};
+        }
+        check!(client_side);
+        check!(server_side);
+        // 握手のレコードだけなら、まだ読めない
+        let p = util::prepare(util::Sent::Tickets);
+        let mut s = ClientTls::for_test(p.ours, p.client);
+        assert!(!s.fill_plaintext_nonblocking().unwrap());
+        assert!(!s.take_pending_plaintext());
     }
 }
 

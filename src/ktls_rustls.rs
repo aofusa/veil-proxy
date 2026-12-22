@@ -83,6 +83,9 @@ pub struct KtlsServerStream {
     /// 要求の本文の残りを読まずに応えた: 閉じる前に、送られてくる本文を読み捨てる（B-600・B-599。
     /// [`Self::defer_body_drain`]）
     drain_body_before_close: bool,
+    /// 相手（クライアント）の close_notify を受けた（B-691: 平文が残っていなければ読み取りは TCP が閉じるのを待たずに
+    /// EOF を返す）
+    close_notify: bool,
 }
 
 impl crate::runtime::io::BufferedReadState for KtlsServerStream {
@@ -96,6 +99,24 @@ impl crate::runtime::io::BufferedReadState for KtlsServerStream {
 }
 
 impl KtlsServerStream {
+    /// 試験用: ハンドシェイクの済んだ rustls のセッションと接続（非ブロッキングのソケット）から、ユーザー空間の TLS で
+    /// 読み書きするストリームを作る（使う試験は socketpair を使うので unix だけ）
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test(inner: TcpStream, conn: ServerConnection) -> Self {
+        KtlsServerStream {
+            inner,
+            conn: Some(Box::new(conn)),
+            mode: TlsMode::Rustls,
+            alpn_protocol: None,
+            drained_buffer: Vec::new(),
+            sent_close_notify: false,
+            truncated: std::cell::Cell::new(false),
+            held: Default::default(),
+            drain_body_before_close: false,
+            close_notify: false,
+        }
+    }
+
     /// 応答の本文が途中で切れた（上流が区切りの前に止まった・close_notify 無しで切れた等）: 閉じるときに close_notify を
     /// 送らない（F-284）。送ると、接続の終わりで区切る応答の切り詰めがクライアントからは正しい終わりに見える。
     /// close_notify の無い EOF なら、厳格なクライアント（rustls・OpenSSL 3 等）は不完全と分かる（nginx も誤りで閉じるときは
@@ -194,11 +215,20 @@ impl KtlsServerStream {
         crate::response_hold::recycle(data);
     }
 
-    /// rustls が復号済みで抱えている平文をドレインバッファへ移し、未読があれば `true`（メッシュの L4 転送。
+    /// rustls が復号済みで抱えている平文をドレインバッファへ移し、未読があるか相手が close_notify を送っていれば
+    /// `true`（どちらも `read` が待たずに返る。メッシュの L4 転送。
     /// ハンドシェイクと同じ便で届いたアプリデータはソケットの可読では通知されない）。
     pub fn take_pending_plaintext(&mut self) -> bool {
         if let Some(conn) = self.conn.as_mut() {
-            drain_rustls_into(&mut self.drained_buffer, conn.reader());
+            drain_rustls_into(
+                &mut self.drained_buffer,
+                &mut self.close_notify,
+                conn.reader(),
+            );
+            // B-691: close_notify はソケットの可読では通知されない（平文と一緒に読み終えている）
+            if self.close_notify {
+                return true;
+            }
         }
         !self.drained_buffer.is_empty()
     }
@@ -224,16 +254,21 @@ impl KtlsServerStream {
                     while consumed < n {
                         let r = conn.read_tls(&mut &buf[consumed..n])?;
                         if r == 0 {
-                            break;
+                            // rustls は close_notify の後のデータを受け取らない: `read` は待たずに返る（B-691）
+                            return Ok(true);
                         }
                         consumed += r;
                         conn.process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                        drain_rustls_into(
+                            &mut self.drained_buffer,
+                            &mut self.close_notify,
+                            conn.reader(),
+                        );
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(!self.drained_buffer.is_empty());
+                    return Ok(!self.drained_buffer.is_empty() || self.close_notify);
                 }
                 Err(e) => return Err(e),
             }
@@ -446,7 +481,15 @@ impl KtlsClientStream {
     /// [`KtlsServerStream::take_pending_plaintext`] のクライアント側。
     pub fn take_pending_plaintext(&mut self) -> bool {
         if let Some(conn) = self.conn.as_mut() {
-            drain_rustls_into(&mut self.drained_buffer, conn.reader());
+            drain_rustls_into(
+                &mut self.drained_buffer,
+                &mut self.close_notify,
+                conn.reader(),
+            );
+            // B-691: close_notify はソケットの可読では通知されない（平文と一緒に読み終えている）
+            if self.close_notify {
+                return true;
+            }
         }
         !self.drained_buffer.is_empty()
     }
@@ -472,16 +515,21 @@ impl KtlsClientStream {
                     while consumed < n {
                         let r = conn.read_tls(&mut &buf[consumed..n])?;
                         if r == 0 {
-                            break;
+                            // rustls は close_notify の後のデータを受け取らない: `read` は待たずに返る（B-691）
+                            return Ok(true);
                         }
                         consumed += r;
                         conn.process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                        drain_rustls_into(
+                            &mut self.drained_buffer,
+                            &mut self.close_notify,
+                            conn.reader(),
+                        );
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(!self.drained_buffer.is_empty());
+                    return Ok(!self.drained_buffer.is_empty() || self.close_notify);
                 }
                 Err(e) => return Err(e),
             }
@@ -622,8 +670,10 @@ fn raw_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
 /// （`drained` の容量は接続構造体に保持され再利用される）。`received_plaintext`（rustls
 /// 既定 16KB 上限）を空に保ち、後続の生 TLS 投入での上限超過を防ぐために使う。
 /// SafeReadBuffer / quiche recv_body と同じ uninit 直書き方針。
+///
+/// 相手の close_notify を受けていて、平文を全部取り出したら `close_notify` を立てる（B-691。下ろさない）。
 #[inline]
-fn drain_rustls_into<R: std::io::Read>(drained: &mut Vec<u8>, mut rd: R) {
+fn drain_rustls_into<R: std::io::Read>(drained: &mut Vec<u8>, close_notify: &mut bool, mut rd: R) {
     loop {
         drained.reserve(16384);
         let start = drained.len();
@@ -633,7 +683,12 @@ fn drain_rustls_into<R: std::io::Read>(drained: &mut Vec<u8>, mut rd: R) {
         let spare_u8 =
             unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) };
         match rd.read(spare_u8) {
-            Ok(0) => break,
+            // 空でない buffer への 0 は、相手の close_notify を受けていて取り出せる平文がもう無いとき（rustls の
+            // `Reader`。受けていなければ `WouldBlock`）。ここでだけ印を立て、レコードごとの確かめを足さない（B-691）
+            Ok(0) => {
+                *close_notify = true;
+                break;
+            }
             Ok(m) => unsafe { drained.set_len(start + m) },
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(_) => break,
@@ -1123,6 +1178,7 @@ pub async fn accept_plain(
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
         drain_body_before_close: false,
+        close_notify: false,
     })
 }
 
@@ -1220,6 +1276,7 @@ pub async fn accept(
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
         drain_body_before_close: false,
+        close_notify: false,
     })
 }
 
@@ -1320,6 +1377,7 @@ pub async fn accept_with_peer_cert(
             truncated: std::cell::Cell::new(false),
             held: Default::default(),
             drain_body_before_close: false,
+            close_notify: false,
         },
         peer_cert,
     ))
@@ -1477,7 +1535,11 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
                     Some(c) => c,
                     None => return (Err(io::Error::other("No TLS connection")), buf),
                 };
-                drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                drain_rustls_into(
+                    &mut self.drained_buffer,
+                    &mut self.close_notify,
+                    conn.reader(),
+                );
             }
 
             // 取り出した平文をユーザーバッファへ返す
@@ -1514,13 +1576,22 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
                     while consumed < n {
                         let r = conn.read_tls(&mut &read_buf[consumed..n])?;
                         if r == 0 {
-                            break; // rustls がこれ以上読めない（close_notify 受信後）
+                            // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
+                            // 読み続けずに EOF を返す（B-691）
+                            if self.drained_buffer.is_empty() {
+                                return Ok(crate::tls_writev::RxFed::Eof);
+                            }
+                            break;
                         }
                         consumed += r;
                         conn.process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                         // 各 process 後に平文を退避し received_plaintext を空に保つ。
-                        drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                        drain_rustls_into(
+                            &mut self.drained_buffer,
+                            &mut self.close_notify,
+                            conn.reader(),
+                        );
                     }
                     Ok(crate::tls_writev::RxFed::Fed)
                 },
@@ -1528,6 +1599,11 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
             match fed {
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
+                // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の
+                // RST も誤りにしない）。kTLS の受信と同じ
+                Ok(crate::tls_writev::RxFed::WouldBlock) | Err(_) if self.close_notify => {
+                    return (Ok(0), buf);
+                }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
                     if let Err(e) = self.inner.readable().await {
                         return (Err(e), buf);
@@ -1733,7 +1809,11 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
                     Some(c) => c,
                     None => return (Err(io::Error::other("No TLS connection")), buf),
                 };
-                drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                drain_rustls_into(
+                    &mut self.drained_buffer,
+                    &mut self.close_notify,
+                    conn.reader(),
+                );
             }
 
             if !self.drained_buffer.is_empty() {
@@ -1768,16 +1848,23 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
                     while consumed < n {
                         let r = conn.read_tls(&mut &read_buf[consumed..n])?;
                         if r == 0 {
-                            break; // rustls がこれ以上読めない（close_notify 受信後）
+                            // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
+                            // 読み続けずに EOF を返す（B-691）
+                            if self.drained_buffer.is_empty() {
+                                return Ok(crate::tls_writev::RxFed::Eof);
+                            }
+                            break;
                         }
                         consumed += r;
-                        let state = conn
-                            .process_new_packets()
+                        conn.process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        // F-282: close_notify を受けたか（EOF で区切る応答の完了の判定に使う）
-                        self.close_notify |= state.peer_has_closed();
-                        // 各 process 後に平文を退避し received_plaintext を空に保つ。
-                        drain_rustls_into(&mut self.drained_buffer, conn.reader());
+                        // 各 process 後に平文を退避し received_plaintext を空に保つ。close_notify を受けたかの印
+                        // （F-282: EOF で区切る応答の完了の判定に使う）も、ここで立つ
+                        drain_rustls_into(
+                            &mut self.drained_buffer,
+                            &mut self.close_notify,
+                            conn.reader(),
+                        );
                     }
                     Ok(crate::tls_writev::RxFed::Fed)
                 },
@@ -1785,6 +1872,11 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
             match fed {
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
+                // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の
+                // RST も誤りにしない）。kTLS の受信と同じ
+                Ok(crate::tls_writev::RxFed::WouldBlock) | Err(_) if self.close_notify => {
+                    return (Ok(0), buf);
+                }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
                     if let Err(e) = self.inner.readable().await {
                         return (Err(e), buf);
