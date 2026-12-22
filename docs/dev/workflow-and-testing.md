@@ -87,6 +87,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   権限は読み取りだけで、キャッシュは main の `ci.yml` の同じ種類のジョブのものを読むだけ（保存しない）。入力は
   `tools/release/dev-check.sh` が検査してから cargo の引数にする（workflow の式をシェルの文へ展開しない。入力を足すときも
   この形を守る）。`ci.yml`・nightly・bindings の全部を回すのは、統合した枝だけにする。reactor に触れた変更は `full,epoll` でも回す。
+  macOS・Windows の単体・E2E は `-f os=<macos|windows> -f features=<full-macos|full-windows> -f no_default_features=true` で回す
+  （F-393。この 2 つの OS では、feature の語 `full` は断られる）。BSD のゲストと同じ版の clippy は、統合の枝で先に回す（`-f command=clippy -f toolchain=1.96.0`。版が違うと出る
+  指摘が違い、ゲスト試験は 1 巡が数時間かかる）。
 - `third_party/quiche` を直したら lib の試験を回す（`dev-check.yml` の `command=quiche-lib`。`filter`・`repeat` が効く。中身は
   `tools/release/quiche-lib-test.sh` で、`ci.yml`・nightly の `quiche-lib` と同じ）。ルートの `cargo test` は quiche の試験を
   ビルドしない。落ちる試験を `#[ignore]` で黙らせない（外すなら理由を `#[ignore = "..."]` に書き、チケットを起こす）。
