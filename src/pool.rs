@@ -2384,7 +2384,7 @@ pub(crate) mod idle_tls_test_util {
         }
     }
 
-    /// B-691: 相手がデータの後にどう終えるか（どれも close_notify を送る）
+    /// B-691: 相手がデータの後にどう終えるか（[`Closing::Abrupt`] の他は close_notify を送る）
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Closing {
         /// データの最後のレコードのすぐ後ろに、1 回の書き込みで close_notify を送る。TCP は開けたまま
@@ -2396,13 +2396,23 @@ pub(crate) mod idle_tls_test_util {
         /// [`Closing::WithData`] の後、読み手の送ったものを読まずに閉じる（Linux では、読み手の次の読み取りが
         /// ECONNRESET になる）
         Reset,
+        /// close_notify を送らずに FIN だけを送る（切り詰めかもしれない終わり。F-282）
+        Abrupt,
     }
 
-    pub(crate) const CLOSINGS: [Closing; 4] = [
+    impl Closing {
+        /// 読み手から見て、正しい終了（close_notify を受けた）か
+        pub(crate) fn is_clean(self) -> bool {
+            self != Closing::Abrupt
+        }
+    }
+
+    pub(crate) const CLOSINGS: [Closing; 5] = [
         Closing::WithData,
         Closing::AfterData,
         Closing::BytesAfter,
         Closing::Reset,
+        Closing::Abrupt,
     ];
 
     /// B-691: 読み手の相手（rustls のセッションと socketpair の端）。落とすまで TCP を開けておく（[`Closing::Reset`] の
@@ -2442,9 +2452,20 @@ pub(crate) mod idle_tls_test_util {
         /// 書いておく（読まれないまま閉じるため）
         pub(crate) fn send_data(&mut self) -> Vec<u8> {
             let data: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 26) as u8).collect();
-            self.send(&data, self.how != Closing::AfterData);
-            if self.how == Closing::Reset {
-                self.sock = None;
+            self.send(
+                &data,
+                !matches!(self.how, Closing::AfterData | Closing::Abrupt),
+            );
+            match self.how {
+                Closing::Reset => self.sock = None,
+                // 読み手の送ったものを読んでいないので、閉じずに送信側だけを閉じる（閉じると RST になる）
+                Closing::Abrupt => self
+                    .sock
+                    .as_ref()
+                    .unwrap()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap(),
+                _ => {}
             }
             data
         }
@@ -2452,7 +2473,7 @@ pub(crate) mod idle_tls_test_util {
         /// 読み手がデータを読み終えた後に呼ぶ
         pub(crate) fn data_was_read(&mut self) {
             match self.how {
-                Closing::WithData | Closing::Reset => {}
+                Closing::WithData | Closing::Reset | Closing::Abrupt => {}
                 Closing::AfterData => self.send(b"", true),
                 Closing::BytesAfter => self.write_raw(&[0x17; 4096]),
             }
@@ -2756,8 +2777,8 @@ mod b691_tls_eof_tests {
         for how in util::CLOSINGS {
             let (s, peer) = client_side(how);
             let r = read_to_eof(s, peer);
-            // F-282: 上流の側は、close_notify を受けた終わりだと分かる
-            if r != Ok(true) {
+            // F-282: 上流の側は、close_notify を受けた終わりと、受けていない終わり（切り詰めかもしれない）を見分ける
+            if r != Ok(how.is_clean()) {
                 wrong.push(format!("upstream side, {how:?}: {r:?}"));
             }
             let (s, peer) = server_side(how);
@@ -2766,6 +2787,16 @@ mod b691_tls_eof_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// クライアントの側のストリームは、平文・kTLS の接続でも HTTP/1.1 の各ハンドラへ値で移る。ユーザー空間の TLS だけの
+    /// 状態の欄を足して太らせない（close_notify の印を欄にしたら 96 から 104 バイトになった）
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn b691_server_stream_did_not_grow() {
+        let limit = if cfg!(veil_ktls) { 96 } else { 72 };
+        let size = std::mem::size_of::<ServerTls>();
+        assert!(size <= limit, "the server stream is {size} bytes");
     }
 
     /// 握手のレコード（NewSessionTicket・KeyUpdate）だけが届いた接続の読み取りは EOF にならない（待ち続ける）

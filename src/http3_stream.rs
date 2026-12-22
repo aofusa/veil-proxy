@@ -2966,8 +2966,8 @@ mod tests {
                 if got != want {
                     return Err(format!("read {} of {} bytes", got.len(), want.len()));
                 }
-                if !backend.eof_was_clean() {
-                    return Err("the EOF was not reported as clean".to_string());
+                if backend.eof_was_clean() != how.is_clean() {
+                    return Err(format!("eof_was_clean: {}", backend.eof_was_clean()));
                 }
                 Ok(())
             });

@@ -153,9 +153,6 @@ pub struct SimpleTlsServerStream {
     /// 要求の本文の残りを読まずに応えた: 閉じる前に、送られてくる本文を読み捨てる（B-600・B-599。
     /// [`Self::defer_body_drain`]）
     drain_body_before_close: bool,
-    /// 相手（クライアント）の close_notify を受けた（B-691: 平文が残っていなければ読み取りは TCP が閉じるのを待たずに
-    /// EOF を返す）
-    close_notify: bool,
 }
 
 impl crate::runtime::io::BufferedReadState for SimpleTlsServerStream {
@@ -180,7 +177,6 @@ impl SimpleTlsServerStream {
             truncated: std::cell::Cell::new(false),
             held: Default::default(),
             drain_body_before_close: false,
-            close_notify: false,
         }
     }
 
@@ -281,18 +277,12 @@ impl SimpleTlsServerStream {
     /// rustls が復号済みで抱えている平文をドレインバッファへ移し、未読があるか相手が close_notify を送っていれば
     /// `true`（どちらも `read` が待たずに返る。メッシュの L4 転送）。
     pub fn take_pending_plaintext(&mut self) -> bool {
+        let mut close_notify = false;
         if let Some(conn) = self.conn.as_mut() {
-            drain_rustls_into(
-                &mut self.drained_buffer,
-                &mut self.close_notify,
-                conn.reader(),
-            );
-            // B-691: close_notify はソケットの可読では通知されない（平文と一緒に読み終えている）
-            if self.close_notify {
-                return true;
-            }
+            drain_rustls_into(&mut self.drained_buffer, &mut close_notify, conn.reader());
         }
-        !self.drained_buffer.is_empty()
+        // B-691: close_notify はソケットの可読では通知されない（平文と一緒に読み終えている）
+        !self.drained_buffer.is_empty() || close_notify
     }
 
     /// 可読になったソケットから、ブロックせずに読めるだけ TLS レコードを取り込み、復号した平文を
@@ -307,6 +297,9 @@ impl SimpleTlsServerStream {
         let Some(conn) = self.conn.as_mut() else {
             return Ok(true);
         };
+        // 前の読み取りで close_notify まで読み終えていれば、ここで分かる（rustls の `Reader` は毎回答える。B-691）
+        let mut close_notify = false;
+        drain_rustls_into(&mut self.drained_buffer, &mut close_notify, conn.reader());
         let mut buf = [0u8; 16384];
         loop {
             match raw_read(fd, &mut buf) {
@@ -324,13 +317,13 @@ impl SimpleTlsServerStream {
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                         drain_rustls_into(
                             &mut self.drained_buffer,
-                            &mut self.close_notify,
+                            &mut close_notify,
                             conn.reader(),
                         );
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(!self.drained_buffer.is_empty() || self.close_notify);
+                    return Ok(!self.drained_buffer.is_empty() || close_notify);
                 }
                 Err(e) => return Err(e),
             }
@@ -717,7 +710,6 @@ pub async fn accept(
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
         drain_body_before_close: false,
-        close_notify: false,
     })
 }
 
@@ -745,7 +737,6 @@ pub async fn accept_with_peer_cert(
             truncated: std::cell::Cell::new(false),
             held: Default::default(),
             drain_body_before_close: false,
-            close_notify: false,
         },
         peer_cert,
     ))
@@ -764,7 +755,6 @@ pub async fn accept_plain(
         truncated: std::cell::Cell::new(false),
         held: Default::default(),
         drain_body_before_close: false,
-        close_notify: false,
     })
 }
 
@@ -825,17 +815,17 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         loop {
             // rustls が復号済みの平文を drained_buffer の uninit スペアへ直書きで取り出す
             // （received_plaintext 既定 16KB 上限の溢れ防止。大容量 h2/TLS アップロード対応）。
-            {
+            // 相手の close_notify を受けたかは、ここで毎周分かる（rustls の `Reader` は受けた後ずっと `Ok(0)` を返す）ので、
+            // 型に欄を足さない。参照を取る変数はブロックの中に閉じ、待ちをまたいでフューチャに残さない（B-691）
+            let close_notify = {
                 let conn = match self.conn.as_mut() {
                     Some(c) => c,
                     None => return (Err(io::Error::other("TLS connection closed")), buf),
                 };
-                drain_rustls_into(
-                    &mut self.drained_buffer,
-                    &mut self.close_notify,
-                    conn.reader(),
-                );
-            }
+                let mut seen = false;
+                drain_rustls_into(&mut self.drained_buffer, &mut seen, conn.reader());
+                seen
+            };
 
             if !self.drained_buffer.is_empty() {
                 let len = std::cmp::min(self.drained_buffer.len(), buf.bytes_total());
@@ -879,12 +869,8 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
                         consumed += r;
                         conn.process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        // 各 process 後に平文を退避し received_plaintext を空に保つ。
-                        drain_rustls_into(
-                            &mut self.drained_buffer,
-                            &mut self.close_notify,
-                            conn.reader(),
-                        );
+                        // 各 process 後に平文を退避し received_plaintext を空に保つ（close_notify は次の周の先頭で見る）。
+                        drain_rustls_into(&mut self.drained_buffer, &mut false, conn.reader());
                     }
                     Ok(crate::tls_writev::RxFed::Fed)
                 },
@@ -894,7 +880,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
                 // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の
                 // RST も誤りにしない）。kTLS の受信と同じ
-                Ok(crate::tls_writev::RxFed::WouldBlock) | Err(_) if self.close_notify => {
+                Ok(crate::tls_writev::RxFed::WouldBlock) | Err(_) if close_notify => {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
