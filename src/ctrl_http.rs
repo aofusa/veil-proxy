@@ -29,12 +29,12 @@ pub struct Url {
 /// B-397: 空白・制御文字（CR・LF を含む）の入った URL は断る。パスはそのまま要求行に書くので、ACME の
 /// サーバが返した URL（JSON の `\r\n`・Location の裸の LF）で任意の行を足した要求を任意の宛先へ送れた。
 pub fn parse_url(url: &str) -> Result<Url, String> {
-    // B-779: 誤りの文はログに出るので、利用者名・パスワードは伏せる
-    let masked = || crate::config::without_userinfo(url);
+    // B-779: 誤りの文はログに出るので、利用者名・パスワードは伏せる（B-806: 1 行にして切る）
+    let masked = || crate::config::shown_url(url);
     if url.bytes().any(|b| b <= b' ' || b == 0x7F) {
         return Err(format!(
             "URL contains whitespace or control characters ({})",
-            masked().escape_debug()
+            masked()
         ));
     }
     let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -407,8 +407,12 @@ pub(crate) fn resolve(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
-    let tx = resolver()
-        .ok_or_else(|| format!("resolve {}: the lookup threads are not running", host))?;
+    let tx = resolver().ok_or_else(|| {
+        format!(
+            "resolve {}: the lookup threads are not running",
+            crate::config::shown_url(host)
+        )
+    })?;
     resolve_on(tx, host, port, LOOKUP_TIMEOUT)
 }
 
@@ -419,6 +423,8 @@ fn resolve_on(
     port: u16,
     timeout: Duration,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
+    // B-806: 制御プレーンの URL の利用者名はホスト名の一部として渡る。誤りの文（ログ・管理 API）では伏せる
+    let named = || crate::config::shown_url(host);
     let (reply, rx) = std::sync::mpsc::channel();
     tx.send(Lookup {
         host: host.to_string(),
@@ -426,17 +432,18 @@ fn resolve_on(
         deadline: std::time::Instant::now() + timeout,
         reply,
     })
-    .map_err(|_| format!("resolve {}: the lookup threads have stopped", host))?;
+    .map_err(|_| format!("resolve {}: the lookup threads have stopped", named()))?;
     match rx.recv_timeout(timeout) {
-        Ok(r) => r.map_err(|e| format!("resolve {}: {}", host, e)),
+        Ok(r) => r.map_err(|e| format!("resolve {}: {}", named(), e)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
             "resolve {}: no answer within {} s",
-            host,
+            named(),
             timeout.as_secs()
         )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(format!("resolve {}: the lookup threads have stopped", host))
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "resolve {}: the lookup threads have stopped",
+            named()
+        )),
     }
 }
 
@@ -587,6 +594,24 @@ mod tests {
         .unwrap();
         let e = resolve_on(&tx, "x.test", 1, Duration::from_secs(10)).unwrap_err();
         assert!(e.contains("not confined"), "{e}");
+    }
+
+    /// B-806: 名前解決の誤りの文（ログ・管理 API の最後の誤り）は URL の利用者名を出さない。引く名前は変えない
+    #[test]
+    fn b806_resolve_errors_mask_the_userinfo() {
+        const HOST: &str = "veil-b806-token@cp";
+        let (tx, rx) = std::sync::mpsc::channel::<Lookup>();
+        let answer = std::thread::spawn(move || {
+            let job = rx.recv().expect("a lookup");
+            let asked = job.host.clone();
+            let _ = job.reply.send(Err(std::io::Error::other("no such host")));
+            asked
+        });
+        let e = resolve_on(&tx, HOST, 1, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(e, "resolve ***@cp: no such host");
+        assert_eq!(answer.join().expect("the lookup thread"), HOST);
+        let e = resolve_on(&tx, HOST, 1, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(e, "resolve ***@cp: the lookup threads have stopped");
     }
 
     #[test]

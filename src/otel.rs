@@ -353,7 +353,7 @@ fn parse_endpoint(endpoint: &str) -> anyhow::Result<(String, u16, String)> {
     {
         return Err(anyhow::anyhow!(
             "https:// OTLP endpoints are not supported (the exporter sends plain HTTP): {}",
-            endpoint
+            crate::config::shown_url(endpoint)
         ));
     }
     let without_scheme = endpoint.strip_prefix("http://").unwrap_or(endpoint);
@@ -366,14 +366,21 @@ fn parse_endpoint(endpoint: &str) -> anyhow::Result<(String, u16, String)> {
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (
             h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| anyhow::anyhow!("invalid port in endpoint: {}", endpoint))?,
+            p.parse::<u16>().map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid port in endpoint: {}",
+                    crate::config::shown_url(endpoint)
+                )
+            })?,
         ),
         None => (host_port.to_string(), 4318u16),
     };
 
     if host.is_empty() {
-        return Err(anyhow::anyhow!("empty host in endpoint: {}", endpoint));
+        return Err(anyhow::anyhow!(
+            "empty host in endpoint: {}",
+            crate::config::shown_url(endpoint)
+        ));
     }
     Ok((host, port, path.to_string()))
 }
@@ -406,6 +413,22 @@ mod tests {
         let (h, p, _) = parse_endpoint("collector").unwrap();
         assert_eq!(h, "collector");
         assert_eq!(p, 4318);
+    }
+
+    /// B-806: エンドポイントの誤りの文は利用者名・パスワードを出さず、1 行
+    #[test]
+    fn b806_endpoint_errors_mask_the_userinfo() {
+        for endpoint in [
+            "https://veil-b806-token@c\nFAKE",
+            "http://veil-b806-token@c\nFAKE:x",
+            "http://veil-b806-token@c:99999",
+        ] {
+            let e = parse_endpoint(endpoint).unwrap_err().to_string();
+            assert!(
+                !e.contains("veil-b806") && !e.contains('\n') && e.contains("***@c"),
+                "{e:?}"
+            );
+        }
     }
 
     #[test]
