@@ -35,6 +35,10 @@ mod pipeline_tests;
 #[path = "standalone/accept_burst_tests.rs"]
 mod accept_burst_tests;
 
+// B-781: IP・CIDR の一覧の項目は、検査を通ったら適用される
+#[path = "standalone/ip_list_tests.rs"]
+mod ip_list_tests;
+
 // B-507: INET のリスナーを特権の降格の前に bind する・bind の失敗は起動の失敗
 #[path = "standalone/privilege_tests.rs"]
 mod privilege_tests;

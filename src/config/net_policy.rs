@@ -92,24 +92,35 @@ impl CidrRange {
         is_ipv6: true,
     };
 
+    /// 設定の IP・CIDR の一覧の項目 1 つを読む。検査と適用はどちらもこれを使う（前後の空白は許す）。検査を通った
+    /// 項目が、適用で黙って落ちないようにする
+    // B-781: 以前は検査だけが空白を落としていて、`blocked_ips` の空白の付いた項目は通るのに遮断しなかった
+    pub fn parse_entry(s: &str) -> Option<Self> {
+        Self::parse(s.trim())
+    }
+
     /// CIDR文字列をパース（例: "192.168.1.0/24" または "10.0.0.1"）
+    ///
+    /// 読み手で解釈が割れる書き方は読まない: IPv4 は std の [`std::net::Ipv4Addr`] の解析（10 進の 4 組。先頭の 0・
+    /// 符号は誤り）、接頭辞の長さは ASCII の数字だけ（先頭の 0 なし）でアドレスの長さ以下。前後の空白も誤り
+    /// （設定の項目は [`CidrRange::parse_entry`] で読む）。
+    // B-781: 以前は `010.1.2.3` を 10 進、`+10.0.0.1` を `10.0.0.1`、`/255` を「接頭辞なし」として読んでいた。
+    // 先頭の 0 は 8 進と読む実装があるので、黙って 1 つの読み方にそろえず、設定の誤りにする
     pub fn parse(s: &str) -> Option<Self> {
-        let (ip_str, prefix_len) = if let Some(idx) = s.find('/') {
-            let prefix: u8 = s[idx + 1..].parse().ok()?;
-            (&s[..idx], prefix)
-        } else {
+        let (ip_str, prefix) = match s.split_once('/') {
+            Some((ip, prefix)) => (ip, Some(Self::parse_prefix_len(prefix)?)),
             // プレフィックスなし = 単一IP
-            (s, 255) // 255は後で適切な値に変換
+            None => (s, None),
         };
 
         // IPv4をパース
-        if let Some(ipv4) = Self::parse_ipv4(ip_str) {
-            let prefix = if prefix_len == 255 { 32 } else { prefix_len };
+        if let Ok(ipv4) = ip_str.parse::<std::net::Ipv4Addr>() {
+            let prefix = prefix.unwrap_or(32);
             if prefix > 32 {
                 return None;
             }
             // IPv4を128ビットの上位に配置（IPv6-mapped形式ではなく単純に格納）
-            let network = (ipv4 as u128) & Self::mask_v4(prefix);
+            let network = u128::from(u32::from(ipv4)) & Self::mask_v4(prefix);
             return Some(CidrRange {
                 network,
                 prefix_len: prefix,
@@ -122,7 +133,7 @@ impl CidrRange {
         // 表記（`1:2:3:4:5:6:7::8:9`）で `8 - 左 - 右` が桁あふれしていた（デバッグビルドは panic、リリースは
         // でたらめな範囲として読んだ）
         if let Some(ipv6) = ip_str.parse::<std::net::Ipv6Addr>().ok().map(u128::from) {
-            let prefix = if prefix_len == 255 { 128 } else { prefix_len };
+            let prefix = prefix.unwrap_or(128);
             if prefix > 128 {
                 return None;
             }
@@ -146,19 +157,17 @@ impl CidrRange {
         None
     }
 
-    /// IPv4アドレス文字列をパース
-    fn parse_ipv4(s: &str) -> Option<u32> {
-        let parts: Vec<&str> = s.split('.').collect();
-        if parts.len() != 4 {
+    /// 接頭辞の長さ（`/` の後ろ）: ASCII の数字だけ・1〜3 桁・先頭の 0 なし（`0` そのものは可）。アドレスの長さとの
+    /// 比較は呼び出し側
+    fn parse_prefix_len(s: &str) -> Option<u8> {
+        let digits = s.as_bytes();
+        if !(1..=3).contains(&digits.len())
+            || !digits.iter().all(u8::is_ascii_digit)
+            || (digits.len() > 1 && digits[0] == b'0')
+        {
             return None;
         }
-
-        let mut result: u32 = 0;
-        for (i, part) in parts.iter().enumerate() {
-            let octet: u8 = part.parse().ok()?;
-            result |= (octet as u32) << (24 - i * 8);
-        }
-        Some(result)
+        s.parse().ok()
     }
 
     /// IPv4用のネットマスクを生成
@@ -220,6 +229,50 @@ impl CidrRange {
     }
 }
 
+/// 一覧の全部の項目を読む。読めない項目が 1 つでもあれば誤り（黙って落とすと、遮断や制限が外れる）。
+/// 誤りの文には何番目の項目か（1 始まり）だけを入れ、値は写さない
+// B-801: 設定の値は誤りの文に出さない
+pub(super) fn parse_ip_list(what: &str, list: &[String]) -> io::Result<Vec<CidrRange>> {
+    list.iter()
+        .enumerate()
+        .map(|(i, s)| CidrRange::parse_entry(s).ok_or_else(|| invalid_ip_entry(what, i)))
+        .collect()
+}
+
+/// 検査を通った一覧の項目を、文字列のまま持って別の読み手が解析する一覧（`conditions.source_ip`）向けの表記に
+/// そろえる。[`CidrRange::parse_entry`] が読んだ範囲そのものを、標準の表記で書き直す（`/` の有無は保つので、
+/// ルーターの完全一致の表と範囲の表の使い分けは変わらない）
+// B-781: ルーターの照合は `IpAddr` の解析で読むので、IPv4 射影の CIDR の項目が、検査を通るのに一致しなかった。
+// 照合の側は変えず、設定の読み込みで表記をそろえる（前後の空白・射影の範囲・ホストのビットの丸め）
+pub(super) fn normalize_ip_list(what: &str, list: &mut [String]) -> io::Result<()> {
+    for (i, entry) in list.iter_mut().enumerate() {
+        let range = CidrRange::parse_entry(entry).ok_or_else(|| invalid_ip_entry(what, i))?;
+        let network = if range.is_ipv6 {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(range.network))
+        } else {
+            // IPv4 の範囲は下位 32 ビットに持つ
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(range.network as u32))
+        };
+        *entry = if entry.contains('/') {
+            format!("{network}/{}", range.prefix_len)
+        } else {
+            network.to_string()
+        };
+    }
+    Ok(())
+}
+
+fn invalid_ip_entry(what: &str, index: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{what}: invalid IP address or CIDR range at entry {} \
+             (plain decimal octets and prefix length; no leading zeros or signs)",
+            index + 1
+        ),
+    )
+}
+
 /// IPフィルター（許可/拒否リスト）
 #[derive(Clone, Debug, Default)]
 pub struct IpFilter {
@@ -231,20 +284,24 @@ pub struct IpFilter {
 
 impl IpFilter {
     /// 文字列リストからIpFilterを構築
+    ///
+    /// 読めない項目は閉じる側へ倒す: `denied_ips` に 1 つでもある、または `allowed_ips` の全部が読めないときは、
+    /// どの接続元も拒否する（`allowed_ips` の一部が読めないときは、読めた範囲だけを許可する）
     pub fn from_lists(allowed_ips: &[String], denied_ips: &[String]) -> Self {
         let allowed: Vec<CidrRange> = allowed_ips
             .iter()
-            .filter_map(|s| CidrRange::parse(s.trim()))
+            .filter_map(|s| CidrRange::parse_entry(s))
             .collect();
 
         let denied: Vec<CidrRange> = denied_ips
             .iter()
-            .filter_map(|s| CidrRange::parse(s.trim()))
+            .filter_map(|s| CidrRange::parse_entry(s))
             .collect();
 
         // B-322: 許可リストを書いたのに 1 つも読めなければ全部拒否する（空＝全許可に倒さない。設定の検査が
-        // 先に断るので、ここは検査を通らない経路の安全網。F46）
-        if allowed.is_empty() && !allowed_ips.is_empty() {
+        // 先に断るので、ここは検査を通らない経路の安全網。F46）。B-781: 拒否リストは 1 つでも読めなければ全部拒否する
+        // （黙って落とすと、拒否したい接続元が通る）
+        if denied.len() != denied_ips.len() || (allowed.is_empty() && !allowed_ips.is_empty()) {
             return Self {
                 allowed: vec![CidrRange::DENY_ALL],
                 denied,
@@ -559,7 +616,7 @@ impl SecurityConfig {
         let ranges = self.trusted_proxy_ranges.get_or_init(|| {
             self.trusted_proxies
                 .iter()
-                .filter_map(|s| CidrRange::parse(s.trim()))
+                .filter_map(|s| CidrRange::parse_entry(s))
                 .collect()
         });
         match client_ip.parse::<std::net::IpAddr>() {
@@ -725,6 +782,107 @@ mod tests {
         let f = IpFilter::from_lists(&[" 10.0.0.0/8 ".to_string()], &[]);
         assert!(f.is_allowed("10.1.2.3"));
         assert!(!f.is_allowed("11.1.2.3"));
+    }
+
+    /// B-781: 読み手で解釈が割れる書き方（先頭の 0・符号・長すぎる接頭辞・`/255`）と、形の崩れた項目は読まない
+    #[test]
+    fn b781_ambiguous_and_malformed_entries_are_rejected() {
+        for bad in [
+            "010.1.2.3",
+            "192.168.001.1",
+            "010.0.0.0/8",
+            "+10.0.0.1",
+            "-10.0.0.1",
+            "10.0.0.1/+8",
+            "10.0.0.0/08",
+            "10.0.0.0/00",
+            "10.0.0.0/008",
+            "10.0.0.0/255",
+            "2001:db8::7/255",
+            "2001:db8::/032",
+            "10.0.0.0/256",
+            "10.0.0.0/1000",
+            "10.0.0.0/33",
+            "::1/129",
+            "::ffff:010.0.0.1",
+            "::ffff:10.0.0.0/+104",
+            "10.0.0.0 /8",
+            "10.0.0.0/ 8",
+            "10.0.0.0//8",
+            "10.0.0.0/8/8",
+            "10.0.0.0/",
+            "/8",
+            "1.2.3",
+            "1.2.3.4.5",
+            "0x0a.0.0.1",
+            "",
+            "   ",
+        ] {
+            assert!(CidrRange::parse_entry(bad).is_none(), "{bad:?}");
+            assert!(CidrRange::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// B-781: 通る書き方と、それが表す範囲（ネットワーク・接頭辞の長さ・IPv6 か）
+    #[test]
+    fn b781_accepted_entries_and_their_ranges() {
+        let v4 = |a: [u8; 4]| u128::from(u32::from(std::net::Ipv4Addr::from(a)));
+        let v6 = |s: &str| u128::from(s.parse::<std::net::Ipv6Addr>().unwrap());
+        for (entry, network, prefix, is_ipv6) in [
+            ("10.0.0.1", v4([10, 0, 0, 1]), 32, false),
+            ("10.0.0.0/8", v4([10, 0, 0, 0]), 8, false),
+            ("0.0.0.0/0", 0, 0, false),
+            ("10.0.0.1/8", v4([10, 0, 0, 0]), 8, false),
+            ("10.0.0.1/32", v4([10, 0, 0, 1]), 32, false),
+            ("::1", v6("::1"), 128, true),
+            ("::1/128", v6("::1"), 128, true),
+            ("2001:db8::/32", v6("2001:db8::"), 32, true),
+            ("::/0", 0, 0, true),
+            ("::ffff:10.0.0.1", v4([10, 0, 0, 1]), 32, false),
+            ("::ffff:10.0.0.0/104", v4([10, 0, 0, 0]), 8, false),
+            // 射影の全体は IPv4 の /0（全部の IPv4）
+            ("::ffff:0:0/96", 0, 0, false),
+            // /96 より短いものは IPv6 の範囲のまま
+            ("::ffff:0:0/95", v6("::fffe:0:0"), 95, true),
+            (" 10.0.0.0/8 ", v4([10, 0, 0, 0]), 8, false),
+            ("\t10.0.0.1\n", v4([10, 0, 0, 1]), 32, false),
+            ("\u{3000}2001:db8::7\u{3000}", v6("2001:db8::7"), 128, true),
+        ] {
+            let r = CidrRange::parse_entry(entry).unwrap_or_else(|| panic!("{entry:?}"));
+            assert_eq!(
+                (r.network, r.prefix_len, r.is_ipv6),
+                (network, prefix, is_ipv6),
+                "{entry:?}"
+            );
+        }
+    }
+
+    /// B-781: 拒否リストに読めない項目が 1 つでもあれば、IPv4・IPv6 とも全部拒否する（許可リストがあっても）
+    #[test]
+    fn b781_unparsable_deny_entry_denies_all() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for allowed in [v(&[]), v(&["0.0.0.0/0", "::/0"])] {
+            for bad in ["010.0.0.1", "veil-b781-marker", ""] {
+                let f = IpFilter::from_lists(&allowed, &v(&["192.0.2.1", bad]));
+                for ip in [
+                    "10.0.0.1",
+                    "192.0.2.2",
+                    "::1",
+                    "2001:db8::1",
+                    "::ffff:10.0.0.1",
+                ] {
+                    assert!(!f.is_allowed(ip), "{allowed:?} {bad:?} {ip}");
+                    assert!(
+                        !f.is_allowed_addr(ip.parse().unwrap()),
+                        "{allowed:?} {bad:?} {ip}"
+                    );
+                }
+            }
+        }
+        // 対照: 全部読めれば、挙げた範囲だけを拒否する
+        let f = IpFilter::from_lists(&[], &v(&[" 192.0.2.1 "]));
+        assert!(f.is_allowed("192.0.2.2"));
+        assert!(!f.is_allowed("192.0.2.1"));
     }
 
     /// 区切りの多すぎる IPv6 の表記は範囲として読まず、照合でも一致しない（以前は `8 - 左 - 右` が桁あふれした）

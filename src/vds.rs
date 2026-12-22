@@ -2851,6 +2851,14 @@ mod tests {
             );
         }
 
+        // B-781: 前後の空白の付いた項目も、配られたら効く（検査と適用で同じ読み方）
+        let r =
+            apply(json!({"security": {"blocked_ips": [" 203.0.113.0/24\t", "\n2001:db8::7 "]}}));
+        check(
+            r.is_ok() && blocked("203.0.113.7") && blocked("2001:db8::7"),
+            &format!("padded blocked_ips entries are not in effect: {r:?}"),
+        );
+
         // 誤りが 1 つでもあれば何も変わらない（正しい値も入らず、前に配られた値が残る）
         let r = apply(json!({"security": {"escaped_slashes": "reject"}}));
         check(r.is_ok(), &format!("escaped_slashes: {r:?}"));
@@ -2865,6 +2873,13 @@ mod tests {
                 json!({"prometheus": {"enabled": true}, "security": {"blocked_ips": ["not an address"]}}),
                 all_runtime_keys(),
                 "[security] blocked_ips",
+            ),
+            // B-781: 読み手で解釈が割れる書き方（先頭の 0）の項目
+            (
+                json!({"prometheus": {"enabled": true},
+                       "security": {"blocked_ips": ["203.0.113.0/24", "010.0.0.1"]}}),
+                all_runtime_keys(),
+                "[security] blocked_ips: invalid IP address or CIDR range at entry 2",
             ),
             (
                 json!({"prometheus": {"enabled": true}, "security": {"path_normalization": "sometimes"}}),
@@ -3241,15 +3256,22 @@ mod tests {
         let e = resources_to_overlay(&[json!({"@type": evil})], 10, &[]).unwrap_err();
         assert!(e.contains("unknown @type 'x\\nFAKE"), "{e}");
         bounded("@type", &e);
-        // 検査の誤り（設定の読み直しを通る）: IP の一覧とルートの上流の URL
-        for snapshot in [
-            json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
-            json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
-                   "action": {"type": "Proxy", "url": evil.clone()}}),
+        // 検査の誤り（設定の読み直しを通る）: IP の一覧（B-781: 値は写さず、何番目の項目かだけ）とルートの上流の URL
+        for (snapshot, shows_value) in [
+            (
+                json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
+                false,
+            ),
+            (
+                json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
+                       "action": {"type": "Proxy", "url": evil.clone()}}),
+                true,
+            ),
         ] {
             let overlay = resources_to_overlay(&[snapshot], 10, &all_runtime_keys()).unwrap();
             let e = apply_overlay_file_side(overlay, &path).unwrap_err();
-            assert!(e.contains("FAKE LOG LINE"), "{e}");
+            assert_eq!(e.contains("FAKE LOG LINE"), shows_value, "{e}");
+            assert!(shows_value || e.contains("at entry 1 ("), "{e}");
             bounded("validation", &e);
         }
         // NACK と管理 API の全体の上限（gRPC の相手の文のような、そのほかの長い文）

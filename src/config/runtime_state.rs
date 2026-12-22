@@ -37,11 +37,12 @@ pub static TLS_RELOADER_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static GLOBAL_BLOCKED_IPS: Lazy<ArcSwap<Vec<CidrRange>>> =
     Lazy::new(|| ArcSwap::from_pointee(Vec::new()));
 
-/// グローバル IP ブロックリストを設定する（起動時・SIGHUP リロード時に呼ぶ）。
-/// パース不能なエントリは黙って無視する（設定検証は別途 `validate` で行う）。
-pub fn set_global_blocked_ips(cidrs: &[String]) {
-    let parsed: Vec<CidrRange> = cidrs.iter().filter_map(|s| CidrRange::parse(s)).collect();
+/// グローバル IP ブロックリストを設定する（起動・リロード・制御プレーンの適用で呼ぶ）。
+/// 項目の読み方は設定の検査と同じ。読めない項目が 1 つでもあれば、一覧を変えずに誤りを返す。
+pub fn set_global_blocked_ips(cidrs: &[String]) -> io::Result<()> {
+    let parsed = super::net_policy::parse_ip_list("[security] blocked_ips", cidrs)?;
     GLOBAL_BLOCKED_IPS.store(Arc::new(parsed));
+    Ok(())
 }
 
 /// 指定 IP がグローバルブロックリストに含まれるか（accept ホットパス、ゼロアロケーション）。
