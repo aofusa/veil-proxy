@@ -1563,6 +1563,33 @@ mod tests {
     use super::*;
     use crate::config::{L4LbAlgorithm, L4ListenerConfig, L4TlsMode, L4UpstreamEntry};
 
+    fn b774_size_of<A, F: std::future::Future>(_: impl Fn(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    #[test]
+    fn b774_probe_future_sizes() {
+        type C = crate::ktls_rustls::KtlsServerStream;
+        type P = (&'static mut C, &'static IoUringTcpStream);
+        let relay =
+            b774_size_of(|(c, u): P| bidirectional_forward_tls_terminate(c, u, Duration::ZERO, ""));
+        let wasm = b774_size_of(|(c, u): P| {
+            bidirectional_forward_tls_terminate_wasm(c, u, Duration::ZERO, "", &[], None)
+        });
+        type A = (
+            IoUringTcpStream,
+            SocketAddr,
+            Arc<L4ListenerConfig>,
+            Arc<Vec<L4UpstreamTarget>>,
+            Arc<RoundRobinState>,
+            Arc<Vec<AtomicUsize>>,
+            Arc<L4ConnectionCounter>,
+            Arc<Vec<AtomicBool>>,
+        );
+        let all = b774_size_of(|a: A| handle_l4_connection(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7));
+        panic!("sizes: relay {relay} wasm {wasm} connection {all}");
+    }
+
     fn make_config_weighted(upstreams: Vec<(&str, u32)>, lb: L4LbAlgorithm) -> L4ListenerConfig {
         L4ListenerConfig {
             name: "test".to_string(),
