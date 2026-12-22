@@ -446,16 +446,12 @@ enum IdleRecv {
     Closed,
 }
 
-/// B-661: プールのアイドルの接続から、ブロックせずに読む（`MSG_DONTWAIT`。`peek_pooled_peer` と同じ種類の syscall で、
-/// io_uring のオペコードは使わない）。
-#[cfg(unix)]
+/// B-661: プールのアイドルの接続から、ブロックせずに読む（[`recv_now`]）
 fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) -> IdleRecv {
-    // SAFETY: buf は buf.len() バイト書き込める可変スライス。fd はプールが所有する有効なソケット。
-    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-    match r {
-        0 => IdleRecv::Closed,
-        n if n > 0 => IdleRecv::Data(n as usize),
-        _ => match std::io::Error::last_os_error().kind() {
+    match recv_now(fd, buf) {
+        Ok(0) => IdleRecv::Closed,
+        Ok(n) => IdleRecv::Data(n),
+        Err(e) => match e.kind() {
             std::io::ErrorKind::WouldBlock => IdleRecv::Empty,
             std::io::ErrorKind::Interrupted => IdleRecv::Interrupted,
             _ => IdleRecv::Closed,
@@ -463,15 +459,32 @@ fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) ->
     }
 }
 
-/// B-661: Windows 版。reactor の Winsock ソケットは非ブロッキングなので、フラグ無しの `recv` で待たない
+/// 待たずに 1 回読む。読めるものが無ければ `WouldBlock`（`MSG_DONTWAIT`。`peek_pooled_peer` と同じ種類の syscall で、
+/// io_uring のオペコードは使わない）。
+#[cfg(unix)]
+pub(crate) fn recv_now(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    // SAFETY: buf は buf.len() バイト書き込める可変スライス。fd は呼び出し側が所有する有効なソケット。
+    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    if r < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(r as usize)
+    }
+}
+
+/// Windows 版。reactor の Winsock ソケットは非ブロッキングなので、フラグ無しの `recv` で待たない
 /// （`peek_pooled_peer` と同じ）。
 #[cfg(windows)]
-fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) -> IdleRecv {
-    use windows_sys::Win32::Networking::WinSock::{
-        recv, WSAGetLastError, SOCKET_ERROR, WSAEINTR, WSAEWOULDBLOCK,
-    };
+pub(crate) fn recv_now(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use windows_sys::Win32::Networking::WinSock::{recv, WSAGetLastError};
     let len = buf.len().min(i32::MAX as usize) as i32;
-    // SAFETY: buf は len バイト書き込める可変スライス。fd はプールが所有する有効なソケット。
+    // SAFETY: buf は len バイト書き込める可変スライス。fd は呼び出し側が所有する有効なソケット。
     let r = unsafe {
         recv(
             crate::runtime::handle::win::to_socket(fd),
@@ -480,19 +493,13 @@ fn recv_pooled_nonblocking(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) ->
             0,
         )
     };
-    if r == 0 {
-        IdleRecv::Closed
-    } else if r > 0 {
-        IdleRecv::Data(r as usize)
-    } else if r == SOCKET_ERROR {
+    if r < 0 {
         // SAFETY: 引数を取らず、このスレッドの直前の Winsock の誤りを返すだけ。
-        match unsafe { WSAGetLastError() } {
-            WSAEWOULDBLOCK => IdleRecv::Empty,
-            WSAEINTR => IdleRecv::Interrupted,
-            _ => IdleRecv::Closed,
-        }
+        Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }))
     } else {
-        IdleRecv::Closed
+        Ok(r as usize)
     }
 }
 

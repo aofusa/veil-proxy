@@ -1216,6 +1216,36 @@ impl crate::runtime::io::AsyncWriteRent for SimpleTlsClientStream {
     }
 }
 
+/// 上流の HTTP/2 の接続（B-833）
+#[cfg(feature = "http2")]
+impl crate::http2::upstream_mux::MuxIo for SimpleTlsClientStream {
+    type Write = crate::http2::upstream_mux::MuxWrite;
+
+    #[inline]
+    fn begin_write(&mut self, buf: Vec<u8>, at: usize) -> Self::Write {
+        let fd = self.inner.as_raw_fd();
+        Self::Write::Tls(crate::tls_writev::ClientTlsWrite::begin(
+            fd,
+            Some(&mut self.conn),
+            buf,
+            at,
+        ))
+    }
+
+    #[inline]
+    fn poll_write(
+        &mut self,
+        write: &mut Self::Write,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
+        write.poll(self.inner.as_raw_fd(), Some(&mut self.conn), cx)
+    }
+
+    fn try_read(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::http2::upstream_mux::read_at_once(self.read_plaintext::<false, _>(buf))
+    }
+}
+
 /// 上流の接続を閉じるときも close_notify を送る（B-401。プールから捨てる・上流の `Connection: close` 等）。
 /// 待てないので 1 回だけ試す。
 impl Drop for SimpleTlsClientStream {

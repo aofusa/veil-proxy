@@ -2009,6 +2009,61 @@ impl crate::runtime::io::AsyncWriteRent for KtlsClientStream {
     }
 }
 
+/// 上流の HTTP/2 の接続（B-833）
+#[cfg(feature = "http2")]
+impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
+    type Write = crate::http2::upstream_mux::MuxWrite;
+
+    #[inline]
+    fn begin_write(&mut self, buf: Vec<u8>, at: usize) -> Self::Write {
+        if self.mode != TlsMode::Rustls {
+            return Self::Write::socket(&self.inner, buf, at);
+        }
+        let fd = self.inner.as_raw_fd();
+        Self::Write::Tls(crate::tls_writev::ClientTlsWrite::begin(
+            fd,
+            self.conn.as_mut(),
+            buf,
+            at,
+        ))
+    }
+
+    #[inline]
+    fn poll_write(
+        &mut self,
+        write: &mut Self::Write,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
+        write.poll(self.inner.as_raw_fd(), self.conn.as_mut(), cx)
+    }
+
+    fn try_read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        if self.mode == TlsMode::Rustls || !self.drained_buffer.is_empty() {
+            return crate::http2::upstream_mux::read_at_once(self.read_plaintext::<false, _>(buf));
+        }
+        let fd = self.inner.as_raw_fd();
+        let res = crate::http2::upstream_mux::recv_into(fd, &mut buf);
+        // 平文以外のレコード（`read_plaintext` と同じ）。読み捨てた後に続きがあれば、次の可読の待ちがすぐ終わる
+        #[cfg(target_os = "linux")]
+        let res = match res {
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                match crate::ktls::consume_control_record(fd, e) {
+                    Ok(crate::ktls::ControlRecord::Skipped) => {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Ok(crate::ktls::ControlRecord::CloseNotify) => {
+                        self.close_notify = true;
+                        Ok(0)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            res => res,
+        };
+        (res, buf)
+    }
+}
+
 /// 上流の接続を閉じるときも close_notify を送る（B-401。プールから捨てる・上流の `Connection: close` 等）。
 /// 待てないので 1 回だけ試す。
 impl Drop for KtlsClientStream {
