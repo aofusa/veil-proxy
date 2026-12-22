@@ -205,10 +205,8 @@ fn split_top_level_eq(s: &str) -> Result<(&str, &str), String> {
             }
         }
     }
-    Err(format!(
-        "missing '=' in override '{}': expected '<path> = <value>'",
-        s
-    ))
+    // B-779: 指定の全体は値（秘密を含み得る）を持つので出さない
+    Err("missing '=' in override: expected '<path> = <value>'".to_string())
 }
 
 /// パス文字列をドット区切りの生セグメント（テキスト、クオート由来かどうか）に分解する。
@@ -293,13 +291,19 @@ impl ConfigOverride {
         let (path_str, value_str) = split_top_level_eq(s)?;
         let path_str = path_str.trim();
         if path_str.is_empty() {
-            return Err(format!("empty path in override '{}'", s));
+            return Err("empty path in override: expected '<path> = <value>'".to_string());
         }
 
-        let raw_segments = tokenize_path(path_str)?;
+        // B-779: `=` の前は値を含み得る（`admin.secret: c2VjcmV0=` の形）ので、誤りの文にキーの部分を写さない
+        let bad_path = |_: String| {
+            "invalid path in override: each segment must be [A-Za-z0-9_-]+, a quoted string or a decimal \
+             index"
+                .to_string()
+        };
+        let raw_segments = tokenize_path(path_str).map_err(bad_path)?;
         let mut path = Vec::with_capacity(raw_segments.len());
         for (text, was_quoted) in &raw_segments {
-            path.push(to_segment(text, *was_quoted)?);
+            path.push(to_segment(text, *was_quoted).map_err(bad_path)?);
         }
 
         let value = parse_value(value_str).map_err(|e| format!("{}: {}", path_str, e))?;
@@ -557,8 +561,15 @@ where
         crate::vds::note_runtime_effect(&root, ov);
     }
 
-    root.try_into::<T>()
-        .map_err(|e| LoadError::Text(ConfigTextError::merged::<T>(s, &e)))
+    root.try_into::<T>().map_err(|e| {
+        let error = ConfigTextError::merged::<T>(s, &e);
+        #[cfg(feature = "vds")]
+        let error = match vds.as_deref() {
+            Some(overlay) => error.check_snapshot::<T>(overlay, &e),
+            None => error,
+        };
+        LoadError::Text(error)
+    })
 }
 
 #[cfg(test)]
@@ -843,6 +854,29 @@ mod tests {
         let e = ConfigOverride::parse("admin.secret = [\"veil-b779-marker\"").unwrap_err();
         assert!(!e.contains("veil-b779-marker"), "{e}");
         assert!(e.starts_with("admin.secret: "), "{e}");
+    }
+
+    // B-779: `=` の無い指定・キーの無い指定・キーの形の誤りも、指定の中身を写さない
+    #[test]
+    fn b779_override_syntax_errors_carry_no_part_of_the_argument() {
+        for arg in [
+            "admin.secret: \"veil-b779-marker\"",
+            "= veil-b779-marker",
+            "admin.secret: veil-b779-marker=",
+            "\"veil-b779-marker = 1",
+        ] {
+            let e = ConfigOverride::parse(arg).unwrap_err();
+            assert!(!e.contains("veil-b779"), "{arg}: {e}");
+        }
+        let e = env_overrides_from(vec![(
+            "VEIL_OVERRIDE_7",
+            "admin.secret: \"veil-b779-marker\"",
+        )])
+        .unwrap_err();
+        assert!(
+            e.starts_with("VEIL_OVERRIDE_7: missing '='") && !e.contains("veil-b779"),
+            "{e}"
+        );
     }
 
     // B-779: 当てられなかった上書きの誤り（VDS の適用では NACK になる）も、値を出さない

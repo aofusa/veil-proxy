@@ -100,17 +100,6 @@ pub(super) fn proxy_url_invalid_reason(url: &str) -> String {
     url.to_string()
 }
 
-/// URL の authority の利用者名・パスワードを `***` にする
-fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(at) => format!("{}***{}", &url[..start], &rest[at..]).into(),
-        None => url.into(),
-    }
-}
-
 #[cfg(test)]
 pub(super) mod proxy_url_invalid_reason_tests {
     use super::proxy_url_invalid_reason;

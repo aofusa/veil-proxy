@@ -274,7 +274,8 @@ request carries `Authorization: Bearer <token>`.
 | `type.veil.dev/veil.v1.Runtime` | [runtime values](#runtime-values), nested like the TOML: `{"security": {"blocked_ips": ["203.0.113.0/24"]}}`. At most one per snapshot. A `name` field is ignored. |
 
 JSON `null` values are dropped (TOML has no null). Any other `@type`, a non-object resource, an upstream without
-`name`, a second `Runtime`, or more than `max_resources` resources rejects the whole snapshot. The order of `Route` resources is the
+`name`, a `name` with control characters, a second `Runtime`, or more than `max_resources` resources rejects the whole
+snapshot. The order of `Route` resources is the
 order of evaluation (first match wins), the same as in the file.
 
 Everything a route or upstream can contain in `config.toml` is allowed — see the
@@ -299,9 +300,11 @@ Everything a route or upstream can contain in `config.toml` is allowed — see t
      reload error, which names the route (for example `route[3] (path "/api/*"): ...`). When `config.toml` itself does
      not parse, or holds a value of the wrong type, the message (and `last_error` of the admin API) carries only the
      position (`config file parse error at line 12 column 9`, `config file is invalid at line 12 column 9`), never the
-     text of the file; the veil log has the path and the reason. A value of the wrong type that comes from the snapshot
-     or from a local override has no line, so the message names the key (``config file is invalid (in `security.blocked_ips`)``). Both texts are a single line of at most 1024 bytes,
-     and long names sent by the control plane are shortened.
+     text of the file; the veil log has the path and the reason. When the values of the snapshot are wrong by
+     themselves (a missing field, a value of the wrong type), the message gives the key and the reason
+     (``snapshot is invalid (in `route[1].action`): missing field `url or upstream` ``). A wrong value that comes from a
+     local override has no line, so only the key is named (``config file is invalid (in `security.blocked_ips`)``).
+     Both texts are a single line of at most 1024 bytes, and long names sent by the control plane are shortened.
 5. Any other status or a network error: veil logs a warning, waits with exponential backoff
    (`retry_initial_ms` doubling up to `retry_max_ms`) and tries again. The last good configuration keeps serving.
 

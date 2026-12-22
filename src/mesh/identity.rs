@@ -1468,6 +1468,25 @@ pub(crate) mod test_pki {
 mod tests {
     use super::*;
 
+    /// B-779: SDS の証明書・鍵・信頼の束の PEM の誤りの文に、入力のバイトを載せない（ログと NACK に出る）
+    #[test]
+    fn b779_sds_pem_errors_carry_no_input_bytes() {
+        const BROKEN: &[u8] = b"-----BEGIN veil-b779-marker\n";
+        const CHAIN: &[u8] = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for r in [
+            set_cert_pem("b779", BROKEN, BROKEN),
+            set_cert_pem("b779", CHAIN, BROKEN),
+            set_roots_pem("b779", BROKEN),
+        ] {
+            let e = r.unwrap_err();
+            // 元の誤りの `Debug` は行のバイトを数の列で持つ（`v` = 118, `e` = 101, …）
+            assert!(
+                !e.contains("veil-b779") && !e.contains("118, 101, 105, 108"),
+                "{e}"
+            );
+        }
+    }
+
     thread_local! {
         /// サーバ証明書の検証がどちらの経路を通ったか（失効リストなし, 失効リストあり）。試験だけ
         pub(super) static SERVER_PATH: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };

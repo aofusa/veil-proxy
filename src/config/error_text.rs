@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_SHOWN_BYTES: usize = 64;
 /// 誤りの文の全体の上限（バイト。NACK の `error_detail`・管理 API の最後の誤り・toml の `message()`）
 pub(crate) const MAX_ERROR_DETAIL_BYTES: usize = 1024;
+/// 外へ返す文の中の、キーの道筋と理由 1 つずつの上限（バイト。超えた分は `...`）
+#[cfg(feature = "vds")]
+pub(crate) const MAX_PART_BYTES: usize = 256;
 
 const ELLIPSIS: &str = "...";
 
@@ -27,12 +30,16 @@ pub(crate) fn truncate_with_ellipsis(s: &mut String, max: usize) {
     }
 }
 
-/// 制御文字（と Unicode の行・段落の区切り）をエスケープして 1 行にし、`max` バイトで切る（ログの行を増やさせない・
-/// 端末の制御列を通さない）。長い入力は上限を超えた所で読むのをやめる
-pub(crate) fn single_line(s: &str, max: usize) -> String {
+/// 制御文字・Unicode の行と段落の区切り・双方向の制御文字（表示の順を入れ替える）
+fn is_unsafe_in_line(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn escape_into_line(s: &str, max: usize, backslash: bool) -> String {
     let mut out = String::with_capacity(s.len().min(max) + 16);
     for c in s.chars() {
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+        if is_unsafe_in_line(c) || (backslash && c == '\\') {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -43,6 +50,37 @@ pub(crate) fn single_line(s: &str, max: usize) -> String {
     }
     truncate_with_ellipsis(&mut out, max);
     out
+}
+
+/// 外から来た生の文字列を 1 行にし、`max` バイトで切る（制御文字・双方向の制御文字と `\` をエスケープする。ログの行を
+/// 増やさせない・端末の制御列を通さない）。長い入力は上限を超えた所で読むのをやめる
+pub(crate) fn single_line(s: &str, max: usize) -> String {
+    escape_into_line(s, max, true)
+}
+
+/// [`single_line`] の、組み立て済みの誤りの文の版。中の外から来た文字列はエスケープ済みなので、`\` は重ねてエスケープ
+/// しない
+#[cfg(feature = "vds")]
+pub(crate) fn bounded_line(s: &str, max: usize) -> String {
+    escape_into_line(s, max, false)
+}
+
+/// URL の利用者名・パスワードを `***` にする（B-779）。パスワードは `/`・`?`・`#` を含み得る（base64 など）ので、
+/// authority を切り出さず、`://` より後ろの全体の最後の `@` までを伏せる（パスの中の `@` まで伏せるのは許す）。
+/// `://` が無い（前がスキームの形でない）文字列は、先頭から伏せる
+pub(crate) fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
+    let start = url
+        .find("://")
+        .filter(|&i| {
+            url[..i]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        })
+        .map_or(0, |i| i + 3);
+    match url[start..].rfind('@') {
+        Some(at) => format!("{}***{}", &url[..start], &url[start + at..]).into(),
+        None => url.into(),
+    }
 }
 
 /// 外から来た文字列 1 つを誤りの文に出す形
@@ -78,7 +116,30 @@ pub(crate) struct ConfigTextError {
     /// 行が分からない型・値の誤り（上の層の値が原因）の、キーの道筋（`security.blocked_ips`。値は含まない）
     #[cfg(feature = "vds")]
     key: Option<String>,
+    /// 誤りがスナップショットだけから出たもの（[`Self::check_snapshot`]）
+    #[cfg(feature = "vds")]
+    snapshot: Option<SnapshotError>,
     message: String,
+}
+
+/// スナップショットの値だけで起きる誤り。ファイルの中身を含まないので、理由を外へ返せる
+#[cfg(feature = "vds")]
+#[derive(Debug, Clone)]
+struct SnapshotError {
+    key: Option<String>,
+    reason: String,
+}
+
+/// 位置の無い誤りのキーの道筋。`Display` は `<message>\nin `<キーの道筋>`\n` なので、message の後ろだけを見る
+/// （message の中の値をキーの道筋と取り違えない）。位置のある誤りの `Display` は message で始まらないので `None`
+#[cfg(feature = "vds")]
+fn key_path(e: &toml::de::Error) -> Option<String> {
+    e.to_string()
+        .strip_prefix(e.message())?
+        .trim()
+        .strip_prefix("in `")?
+        .strip_suffix('`')
+        .map(str::to_string)
 }
 
 impl ConfigTextError {
@@ -91,6 +152,8 @@ impl ConfigTextError {
             syntax: toml::from_str::<toml::Table>(text).is_err(),
             #[cfg(feature = "vds")]
             key: None,
+            #[cfg(feature = "vds")]
+            snapshot: None,
             message: single_line(e.message(), MAX_ERROR_DETAIL_BYTES),
         }
     }
@@ -109,17 +172,10 @@ impl ConfigTextError {
             None => e.to_string().trim_end().replace('\n', " "),
             Some(_) => e.message().to_string(),
         };
-        // 位置の無い誤りの `Display` は `<message>\nin `<キーの道筋>`\n`。message の後ろだけを見る（message の中の値を
-        // キーの道筋と取り違えない）
         #[cfg(feature = "vds")]
         let key = match position {
             Some(_) => None,
-            None => e
-                .to_string()
-                .strip_prefix(e.message())
-                .and_then(|rest| rest.trim().strip_prefix("in `"))
-                .and_then(|rest| rest.strip_suffix('`'))
-                .map(shown),
+            None => key_path(e),
         };
         ConfigTextError {
             path: None,
@@ -128,8 +184,62 @@ impl ConfigTextError {
             syntax: false,
             #[cfg(feature = "vds")]
             key,
+            #[cfg(feature = "vds")]
+            snapshot: None,
             message: single_line(&detail, MAX_ERROR_DETAIL_BYTES),
         }
+    }
+
+    /// 重ねた後の値の木の誤り `e` が、スナップショットだけから出たものかを確かめる。空の表にオーバーレイだけを当てて
+    /// 同じ型へ読み、同じ誤り（message とキーの道筋）なら、その文はスナップショットの値だけで決まるので、外へ返す文に
+    /// 理由を入れる。違えば（ファイル・上書き・ライブラリが原因）何も変えない
+    #[cfg(feature = "vds")]
+    pub(crate) fn check_snapshot<T: serde::de::DeserializeOwned>(
+        mut self,
+        overlay: &toml::Value,
+        e: &toml::de::Error,
+    ) -> Self {
+        let mut alone = toml::Value::Table(toml::Table::new());
+        crate::vds::apply_overlay(&mut alone, overlay);
+        let routes = alone.get("route").and_then(|r| r.as_array()).cloned();
+        let Err(found) = alone.try_into::<T>() else {
+            return self;
+        };
+        if found.message() != e.message() || key_path(&found) != key_path(e) {
+            return self;
+        }
+        let mut key = key_path(&found);
+        // 配列の添字はキーの道筋に入らないので、ルートは 1 つずつ読んで何番目かを足す
+        if let Some(rest) = key.as_deref().and_then(|k| k.strip_prefix("route")) {
+            if rest.is_empty() || rest.starts_with('.') {
+                let index = routes.into_iter().flatten().position(|r| {
+                    r.try_into::<crate::config::Route>()
+                        .is_err_and(|one| one.message() == e.message())
+                });
+                if let Some(i) = index {
+                    key = Some(format!("route[{i}]{rest}"));
+                }
+            }
+        }
+        self.snapshot = Some(SnapshotError {
+            key,
+            reason: found.message().to_string(),
+        });
+        self
+    }
+
+    /// スナップショットが原因の誤りの文（理由は `max` バイトまで）
+    #[cfg(feature = "vds")]
+    fn snapshot_text(&self, max: usize) -> Option<String> {
+        let s = self.snapshot.as_ref()?;
+        let key = match &s.key {
+            Some(k) => format!(" (in `{}`)", single_line(k, MAX_PART_BYTES)),
+            None => String::new(),
+        };
+        Some(format!(
+            "snapshot is invalid{key}: {}",
+            single_line(&s.reason, max)
+        ))
     }
 
     /// 読んだファイルを添える
@@ -139,9 +249,12 @@ impl ConfigTextError {
     }
 
     /// 外へ返す文（VDS の NACK・管理 API）。ファイルの中身から来る `message` とパスは入れない。位置は行と列で、行が
-    /// 無ければキーの道筋（スナップショットの値の型の誤りは、どのキーかが制御プレーンに分かる）
+    /// 無ければキーの道筋。誤りがスナップショットだけから出たもの（[`Self::check_snapshot`]）なら理由も返す
     #[cfg(feature = "vds")]
     pub(crate) fn external(&self) -> String {
+        if let Some(text) = self.snapshot_text(MAX_PART_BYTES) {
+            return text;
+        }
         let what = if self.syntax {
             "config file parse error"
         } else {
@@ -149,7 +262,7 @@ impl ConfigTextError {
         };
         match (self.position, &self.key) {
             (Some((line, column)), _) => format!("{what} at line {line} column {column}"),
-            (None, Some(key)) => format!("{what} (in `{key}`)"),
+            (None, Some(key)) => format!("{what} (in `{}`)", single_line(key, MAX_PART_BYTES)),
             (None, None) => what.to_string(),
         }
     }
@@ -157,6 +270,11 @@ impl ConfigTextError {
 
 impl fmt::Display for ConfigTextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // スナップショットが原因の誤りは、読んでいた設定ファイルを名指ししない
+        #[cfg(feature = "vds")]
+        if let Some(text) = self.snapshot_text(MAX_ERROR_DETAIL_BYTES) {
+            return f.write_str(&text);
+        }
         match (&self.path, self.position) {
             (Some(p), Some((line, column))) => {
                 write!(f, "{}:{line}:{column}: {}", p.display(), self.message)
@@ -273,5 +391,35 @@ mod tests {
         // UTF-8 の境界で切る（3 バイト × 21 = 63 バイト）
         assert_eq!(shown(&"日".repeat(100)), format!("{}...", "日".repeat(21)));
         assert!(single_line(&"\n".repeat(10_000), 100).len() <= 103);
+        // 双方向の制御文字と `\`
+        assert_eq!(
+            shown("a\u{202e}b\u{2066}c\u{2069}d\\n"),
+            "a\\u{202e}b\\u{2066}c\\u{2069}d\\\\n"
+        );
+        // 組み立て済みの文は `\` を重ねてエスケープしない
+        #[cfg(feature = "vds")]
+        assert_eq!(bounded_line("a\\nb\nc\u{202a}", 100), "a\\nb\\nc\\u{202a}");
+    }
+
+    /// B-779: URL の利用者名・パスワードは、パスワードがどの文字を含んでも伏せる
+    #[test]
+    fn b779_without_userinfo_masks_up_to_the_last_at_sign() {
+        for (url, want) in [
+            ("http://svc:p/ss@db:80", "http://***@db:80"),
+            ("http://svc:p#ss@db:80/x", "http://***@db:80/x"),
+            ("https://svc:p?ss@db", "https://***@db"),
+            ("http://a@b:c@d@db:80/y", "http://***@db:80/y"),
+            ("http://svc:p://w@db", "http://***@db"),
+            ("http://user:pw@[::1]:80/", "http://***@[::1]:80/"),
+            ("http://db/a@b", "http://***@b"),
+            ("svc:pw@db:80", "***@db:80"),
+            ("svc:p://w@db:80", "***@db:80"),
+            ("http://db:80/path", "http://db:80/path"),
+            ("http://[::1]:80", "http://[::1]:80"),
+            ("", ""),
+            ("@", "***@"),
+        ] {
+            assert_eq!(without_userinfo(url), want, "{url}");
+        }
     }
 }

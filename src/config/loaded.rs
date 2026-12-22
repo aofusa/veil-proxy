@@ -966,17 +966,17 @@ pub(super) fn resolve_routes(
                     LoadStage::Startup => {
                         info!(
                             "Loaded upstream '{}' with {} servers ({:?})",
-                            name,
+                            shown(name),
                             group.len(),
                             algorithm
                         );
                         if cfg.health_check.is_some() {
-                            info!("  Health check enabled for '{}'", name);
+                            info!("  Health check enabled for '{}'", shown(name));
                         }
                     }
                     LoadStage::Reload => info!(
                         "Reloaded upstream '{}' with {} servers ({:?})",
-                        name,
+                        shown(name),
                         group.len(),
                         algorithm
                     ),
@@ -990,10 +990,16 @@ pub(super) fn resolve_routes(
                 // ので、検査と構築の条件を変えるときは `b516_validated_upstream_always_builds` も直す
                 match stage {
                     LoadStage::Startup => {
-                        warn!("Failed to load upstream '{}': no valid servers", name)
+                        warn!(
+                            "Failed to load upstream '{}': no valid servers",
+                            shown(name)
+                        )
                     }
                     LoadStage::Reload => {
-                        warn!("Failed to reload upstream '{}': no valid servers", name)
+                        warn!(
+                            "Failed to reload upstream '{}': no valid servers",
+                            shown(name)
+                        )
                     }
                     LoadStage::Test => {}
                 }

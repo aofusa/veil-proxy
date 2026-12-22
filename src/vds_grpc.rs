@@ -191,7 +191,11 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
         match crate::ctrl_http::parse_url(s) {
             Ok(u) => urls.push(u),
             Err(e) => {
-                warn!("[VDS] vds.server '{}': {}", s, e);
+                warn!(
+                    "[VDS] vds.server '{}': {}",
+                    crate::config::without_userinfo(s),
+                    e
+                );
                 return;
             }
         }

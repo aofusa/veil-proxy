@@ -255,7 +255,7 @@ TLS + ALPN `h2`（`https://`）で開きます（veil 自身の HTTP/2 クライ
 | `type.veil.dev/veil.v1.Upstream` | `[upstreams.<name>]` 1 件。必須の `name` がテーブル名で、残りのフィールドがテーブルの内容（`servers`・`algorithm` など） |
 | `type.veil.dev/veil.v1.Runtime` | [実行時の値](#実行時の値)。TOML と同じ入れ子で書く: `{"security": {"blocked_ips": ["203.0.113.0/24"]}}`。1 つのスナップショットに 1 つまで。`name` フィールドは無視される |
 
-JSON の `null` は取り除かれます（TOML に null は無いため）。未知の `@type`、オブジェクトでないリソース、`name` の無いアップストリーム、2 つ目の `Runtime`、
+JSON の `null` は取り除かれます（TOML に null は無いため）。未知の `@type`、オブジェクトでないリソース、`name` の無いアップストリーム、制御文字を含む `name`、2 つ目の `Runtime`、
 `max_resources` を超える数のリソースがあると、スナップショット全体が拒否されます。`Route` リソースの並びが評価順（先頭から一致したものを採用）で、
 ファイルの場合と同じです。
 
@@ -279,9 +279,10 @@ JSON の `null` は取り除かれます（TOML に null は無いため）。�
      `error_detail.message` はリロードのエラーで、ルートが出ます（例 `route[3] (path "/api/*"): ...`）。
      `config.toml` 自体が構文の誤り・型の誤りのときは、`error_detail.message`（と管理 API の `last_error`）には位置だけが
      入り（`config file parse error at line 12 column 9`・`config file is invalid at line 12 column 9`）、ファイルの中身は
-     入りません。パスと理由は veil のログに出ます。スナップショットやローカルの上書きから来た値の型の誤りには行が無いので、
-     キーの名前が出ます（``config file is invalid (in `security.blocked_ips`)``）。どちらの文も 1 行で 1024 バイトまでで、制御プレーンが送った長い名前は
-     省略します。
+     入りません。パスと理由は veil のログに出ます。スナップショットの値そのものが誤り（必須の項目が無い・値の型が違う）の
+     ときは、キーと理由が出ます（``snapshot is invalid (in `route[1].action`): missing field `url or upstream` ``）。ローカルの
+     上書きから来た値の誤りには行が無いので、キーの名前だけが出ます（``config file is invalid (in `security.blocked_ips`)``）。
+     どちらの文も 1 行で 1024 バイトまでで、制御プレーンが送った長い名前は省略します。
 5. それ以外のステータスやネットワークエラー: 警告をログに出し、指数バックオフ（`retry_initial_ms` から `retry_max_ms` まで倍々）で待って再試行します。
    最後に正常だった設定は動き続けます。
 
