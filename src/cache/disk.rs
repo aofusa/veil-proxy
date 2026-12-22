@@ -855,7 +855,7 @@ impl DiskBody {
     /// ワーカーからは `offload` の中で呼ぶ
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
         let f = sys::open_body(self.tier.root.load(Ordering::Acquire), as_cstr(&self.name))?;
-        if sys::file_identity(&f)? != (self.dev, self.ino, self.len) {
+        if sys::file_identity(&f)? != (self.dev, self.ino, self.len) && self.len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the cached file changed on disk",
