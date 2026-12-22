@@ -1,6 +1,6 @@
 # F-348: メッシュの Proxy-Wasm（Istio の WasmPlugin）で `proxy_on_log` と本文の段を呼ぶ
 
-**状態: 未着手（2026-12-07、[F-336](F-336-wasm-on-log-response-values.md) 第 1 段の D5 で分けた。コードを読んだだけ）**
+**状態: 未着手（2026-12-07、[F-336](F-336-wasm-on-log-response-values.md) 第 1 段の D5 で分けた。コードを読んだだけ）**。優先度 P2（2026-12-22: B-757 のため P3 から上げた）。
 
 ガイド（英日）の `mesh.md` の WasmPlugin の項に、この制限を書いた（2026-12-08）。
 
@@ -41,3 +41,5 @@
 
 - [F-336](F-336-wasm-on-log-response-values.md)（分けた元）・[F-329](F-329-wasm-single-fiber-entry-per-request.md)（要求の並び）・
   [F-222](F-222-istio-sidecar-adapter.md)（メッシュの WasmPlugin）
+- [B-757](../bugs/B-757-mesh-wasm-body-pause-passes-without-body-stage.md)（本文を見て断る WasmPlugin が素通りになる）。本文の段の範囲は
+  B-757 の「決めたこと」（本文を待つ Pause を返した要求だけ溜める）に従う。
