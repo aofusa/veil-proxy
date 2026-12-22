@@ -59,6 +59,15 @@ pub trait AsyncReadRent {
     fn reads_may_complete_inline(&self) -> bool {
         false
     }
+
+    /// 送信側を閉じた（`shutdown`）後の読み捨てが、`read` の代わりに直に読むソケット（B-687）。受信をユーザー空間の rustls が
+    /// 復号する接続だけが返す: rustls は close_notify を送った後に致命的なアラートを送る理由（壊れたレコード・復号の失敗）に
+    /// 出会うと、debug ビルドでは `debug_assert!` で panic する。捨てるデータの復号も要らない。平文・kTLS（制御のレコードを
+    /// 知る読み取りが要る）と、それ以外は `None`（既定。今までどおり `read` で読み捨てる）。閉じる経路だけから呼ぶ
+    #[inline]
+    fn socket_under_user_space_tls(&mut self) -> Option<&mut super::tcp::TcpStream> {
+        None
+    }
 }
 
 /// 非同期書き込みトレイト（所有権ベース）

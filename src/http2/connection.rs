@@ -274,6 +274,22 @@ fn release_h2_write_buf(mut buf: Vec<u8>) {
     });
 }
 
+/// [`Http2Connection::close_with_goaway`] の読み捨て（EOF・読み取りの失敗・64 KiB のどれかで終わる。時間の上限は呼び出し側）。
+/// 毎回 `buf` の先頭から上書きし、終わったら返す
+async fn discard_input<R: AsyncReadRent>(input: &mut R, mut buf: Vec<u8>) -> Vec<u8> {
+    const MAX_DRAIN: usize = 64 * 1024;
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN {
+        let (result, view) = input.read(OffsetBufMut::new(buf, 0)).await;
+        buf = view.into_inner();
+        match result {
+            Ok(n) if n > 0 => drained += n,
+            _ => break,
+        }
+    }
+    buf
+}
+
 impl<S> Drop for Http2Connection<S> {
     fn drop(&mut self) {
         // 接続終了時に読み込みバッファをプールへ返却（再利用）。fill_read_buf の最中に
@@ -442,23 +458,28 @@ where
     /// GOAWAY を送って接続を閉じる（未読データで RST にならないよう、送信側を閉じてから
     /// 時間・量の上限付きで読み捨てる。B-102）。アイドルタイムアウト・graceful shutdown
     /// （B-119 / F-187）と不正なプリフェースの拒否で使う。
+    ///
+    /// 受信をユーザー空間の rustls が復号する接続は、復号せずに生のソケットを読み捨てる（B-687。close_notify を送った後の
+    /// rustls へ受信を渡さない。HTTP/1.1 の `lingering_drain_before_close` と同じ）。平文と kTLS はストリームの `read`。
+    /// ただし平文の h2c の `TcpStream` は `shutdown` が受信側も閉じる（`SHUT_RDWR`）ので、送信側だけを閉じるのは TLS の接続
     pub async fn close_with_goaway(&mut self, error_code: Http2ErrorCode, debug_data: &[u8]) {
         const LINGER: std::time::Duration = std::time::Duration::from_millis(500);
-        const MAX_DRAIN: usize = 64 * 1024;
         let _ = self.send_goaway(error_code, debug_data).await;
         let _ = self.stream.shutdown().await;
-        let _ = crate::runtime::time::timeout(LINGER, async {
-            let mut drained = 0usize;
-            while drained < MAX_DRAIN {
-                self.buf_start = 0;
-                self.buf_end = 0;
-                match self.fill_read_buf().await {
-                    Ok(n) => drained += n,
-                    Err(_) => break,
-                }
+        // この接続の読み込みはもう終わり: 読み込みバッファを読み捨てに使う（期限で打ち切った読み取りのバッファは戻らない）
+        let buf = std::mem::take(&mut self.read_buf);
+        self.buf_start = 0;
+        self.buf_end = 0;
+        if let Ok(buf) = crate::runtime::time::timeout(LINGER, async {
+            match self.stream.socket_under_user_space_tls() {
+                Some(socket) => discard_input(socket, buf).await,
+                None => discard_input(&mut self.stream, buf).await,
             }
         })
-        .await;
+        .await
+        {
+            self.read_buf = buf;
+        }
     }
 
     /// SETTINGS フレームを送信
@@ -4122,6 +4143,59 @@ mod tests {
         assert_eq!(error_code, Http2ErrorCode::ProtocolError as u32);
         // GOAWAY 1 フレームだけで、SETTINGS 等は送らない（ハンドシェイクを続けない）。
         assert_eq!(out.len(), 9 + 8 + b"invalid connection preface".len());
+    }
+
+    /// 送信側が閉じられた後の読み取りの回数を数える、送り続ける相手（1 回に 1000 バイト）
+    #[derive(Default)]
+    struct EndlessPeer {
+        shut: bool,
+        reads_before_shutdown: usize,
+        reads_after_shutdown: usize,
+    }
+
+    impl AsyncReadRent for EndlessPeer {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            mut buf: T,
+        ) -> BufResult<usize, T> {
+            if self.shut {
+                self.reads_after_shutdown += 1;
+            } else {
+                self.reads_before_shutdown += 1;
+            }
+            assert!(buf.bytes_total() >= 1000);
+            // SAFETY: 書き込み先は buf の容量の内側（すぐ上で確かめた）
+            unsafe {
+                std::ptr::write_bytes(buf.write_ptr(), b'x', 1000);
+                buf.set_init(1000);
+            }
+            (Ok(1000), buf)
+        }
+    }
+
+    impl AsyncWriteRent for EndlessPeer {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let n = buf.bytes_init();
+            (Ok(n), buf)
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            self.shut = true;
+            Ok(())
+        }
+    }
+
+    /// B-687: 生のソケットを返さないストリーム（平文・kTLS）は、送信側を閉じた後にストリームの `read` で読み捨て、
+    /// 64 KiB を超えたところでやめる（1000 バイトずつなら 66 回）
+    #[test]
+    fn b687_goaway_drain_reads_the_stream_up_to_the_limit() {
+        let mut conn = Http2Connection::new(EndlessPeer::default(), Http2Settings::default());
+        drive(conn.close_with_goaway(Http2ErrorCode::NoError, b""));
+        assert!(conn.stream.shut);
+        assert_eq!(conn.stream.reads_before_shutdown, 0);
+        assert_eq!(conn.stream.reads_after_shutdown, 66);
+        // 接続の読み込みバッファで読み、終わったら戻す（接続の drop がプールへ返す）
+        assert!(conn.read_buf.capacity() >= H2_READ_BUF_SIZE);
     }
 
     /// B-489: 分けて送られた cookie は `"; "` でつないで最初の位置の 1 つにする（1 つだけ・無いときは触らない）

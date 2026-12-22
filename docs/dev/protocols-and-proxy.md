@@ -264,9 +264,11 @@
   Proxy-Wasm のモジュールの閉じる求め（`LocalResponse::close`。B-736）で閉じるのも veil から閉じる: `client_wants_close` に畳まず
   別の値で持ち、書き手の `close` と「閉じるか」の判断にだけ使う。読み捨てを外してよいかは、いつもクライアントが閉じると言ったか
   （畳む前の `client_wants_close`）だけで決める（畳むと読み捨てずに閉じ、まだ読んでいない次の要求で RST になる）。
-- HTTP/1.1 の閉じる前の読み捨て（`lingering_drain_before_close`）は、close_notify を送った後の rustls へ受信を渡さない（HTTP/2 の
-  GOAWAY の後の読み捨て〈`close_with_goaway`〉はまだ渡している。B-687。ユーザー空間の TLS の接続は、復号せずに生の
-  ソケットを読み捨てる。`decrypts_in_user_space`。kTLS の受信と平文はストリームの `read`）。rustls は close_notify を送ると
+- HTTP/1.1 の閉じる前の読み捨て（`lingering_drain_before_close`）と HTTP/2 の GOAWAY の後の読み捨て（`close_with_goaway`。
+  B-687）は、close_notify を送った後の rustls へ受信を渡さない（ユーザー空間の TLS の接続は、復号せずに生のソケットを読み
+  捨てる。述語はどちらも `decrypts_in_user_space` で、型の分からない HTTP/2 は `AsyncReadRent::socket_under_user_space_tls`
+  で受け取る。ストリームを包む型を足すときは中へ渡す。既定の `None` のままだと rustls で読む。kTLS の受信と平文はストリームの
+  `read`）。rustls は close_notify を送ると
   致命的なアラートを送った印を立て、その後に壊れたレコード・復号できないレコードを受けると `debug_assert!` で panic する
   （debug ビルド。release でも捨てるデータの復号が無駄。B-626 の見直し 4）。どのモードの読み取りも実行器を通る（io_uring は
   読み取りごとに完了を待ち、reactor は `COOP_BUDGET`・`EVENT_INTERVAL` で譲る。FreeBSD の AIO は投げた読み取りは完了を待ち、

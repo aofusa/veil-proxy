@@ -4010,6 +4010,20 @@ fn b626r3_connect(
     Arc<Mutex<Vec<u8>>>,
     std::net::TcpStream,
 ) {
+    b626r3_connect_alpn(port, tls, b"http/1.1")
+}
+
+/// [`b626r3_connect`] の、TLS の ALPN を選べる形（B-687 は `h2`）
+#[cfg(unix)]
+fn b626r3_connect_alpn(
+    port: u16,
+    tls: bool,
+    alpn: &[u8],
+) -> (
+    Box<dyn B592Stream>,
+    Arc<Mutex<Vec<u8>>>,
+    std::net::TcpStream,
+) {
     let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(5)))
@@ -4028,7 +4042,7 @@ fn b626r3_connect(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();
-    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    c.alpn_protocols = vec![alpn.to_vec()];
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(c), name).unwrap();
     (Box::new(rustls::StreamOwned::new(conn, rec)), got, tcp)
@@ -4546,6 +4560,20 @@ body = "ok"
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// rustls が致命的なアラートを送る理由にする、壊れた TLS のレコード（B-626 の見直し 4・B-687 の試験が、veil の close_notify の
+/// 後に送る）。1 つ目: アプリケーションデータ（23）・TLS 1.2・長さ 64 の、鍵の合わないレコード（rustls は復号に失敗し
+/// bad_record_mac）。2 つ目: 種類の不正なレコード（255。rustls は decode_error）
+#[cfg(unix)]
+fn b626_broken_records() -> [(&'static str, Vec<u8>); 2] {
+    let mut undecryptable = vec![23u8, 3, 3, 0, 64];
+    undecryptable.resize(5 + 64, 0x5a);
+    let bad_type = vec![255u8, 3, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    [
+        ("an undecryptable record", undecryptable),
+        ("a record of no known type", bad_type),
+    ]
+}
+
 /// TLS の接続で veil から閉じた（送信側を閉じ、close_notify を送った）後にクライアントが閉じずに壊れたバイトを送っても、
 /// ワーカーは落ちず、次の接続に答える（B-626 の見直し 4: 閉じる前の読み捨てが受信を rustls へ渡していた。rustls は
 /// close_notify を送った後に致命的なアラートを送る理由〈復号できないレコード・壊れたレコードの見出し〉に出会うと、debug
@@ -4564,15 +4592,7 @@ fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
     let up = b626r3_spawn_upstream(tx, Arc::new(Mutex::new(Vec::new())));
     let (veil, ports) = b626r3_spawn_veil(dir.path(), &cert, &key, up, false);
     let mut failures = Vec::new();
-    // 1 つ目: アプリケーションデータ（23）・TLS 1.2・長さ 64 の、鍵の合わないレコード（rustls は復号に失敗し bad_record_mac）。
-    // 2 つ目: 種類の不正なレコード（255。rustls は decode_error）
-    let mut undecryptable = vec![23u8, 3, 3, 0, 64];
-    undecryptable.resize(5 + 64, 0x5a);
-    let bad_type = [255u8, 3, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
-    for (kind, garbage) in [
-        ("an undecryptable record", &undecryptable[..]),
-        ("a record of no known type", &bad_type[..]),
-    ] {
+    for (kind, garbage) in b626_broken_records() {
         let (mut s, _, mut tcp) = b626r3_connect(ports.tls, true);
         // 接続の終わりで区切る応答（veil から閉じる）
         if let Err(e) = s
@@ -4592,7 +4612,7 @@ fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
             continue;
         }
         // veil は送信側を閉じて読み捨てている（無通信の上限 200ms の内に送る）。閉じずに壊れたバイトを送る
-        if let Err(e) = tcp.write_all(garbage) {
+        if let Err(e) = tcp.write_all(&garbage) {
             failures.push(format!("{kind}: writing the garbage failed: {e}"));
         }
         // 閉じずに待つ（その間に veil は壊れたバイトを読み、読み捨ての無通信の上限で閉じる）。壊れたバイトが読み捨てに
@@ -4627,6 +4647,196 @@ fn b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down() {
         failures.push(log);
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// B-687 の試験で、壊れたバイトを書いた後、クライアントが閉じずに待つ長さ。HTTP/2 の GOAWAY の後の読み捨ての上限
+/// （500ms）より長く（その間に veil が閉じる）
+#[cfg(all(unix, feature = "http2"))]
+const B687_HOLD: Duration = Duration::from_millis(800);
+
+/// B-687 の試験の veil（TLS は rustls、`threads = 1`、どのパスにも 200）
+#[cfg(all(unix, feature = "http2"))]
+fn b687_spawn_veil(dir: &Path) -> (VeilProcess, Ports) {
+    let (cert, key) = write_self_signed(dir);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    (spawn_config(dir, ports, &config), ports)
+}
+
+/// 受け取った HTTP/2 のバイト列の最後のフレームが GOAWAY なら、その誤りの番号
+#[cfg(all(unix, feature = "http2"))]
+fn b687_last_goaway(raw: &[u8]) -> Option<u32> {
+    let mut at = 0;
+    let mut last = None;
+    while at + 9 <= raw.len() {
+        let len = u32::from_be_bytes([0, raw[at], raw[at + 1], raw[at + 2]]) as usize;
+        let payload = raw.get(at + 9..at + 9 + len)?;
+        last = (raw[at + 3] == 7 && len >= 8)
+            .then(|| u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]));
+        at += 9 + len;
+    }
+    last
+}
+
+/// TLS（ALPN `h2`）の接続で veil が GOAWAY と close_notify を送った後に、クライアントが閉じずに壊れたレコードを送っても、
+/// 接続のタスクは panic せず、同じワーカー（`threads = 1`）が次の接続に答える（B-687: GOAWAY の後の読み捨てが受信を rustls へ
+/// 渡していた。HTTP/1.1 の [`b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down`] と同じ形）。GOAWAY は不正な
+/// プリフェースで出させる。release ビルドでは修正の無い木でも panic しない（`debug_assert!`）。
+///
+/// 壊れたバイトが読み捨てに届いたことは、閉じずに待った後に RST が届いていないことで見る。読み捨ては GOAWAY から 500ms で
+/// 終わるので、プリフェースを書く前から壊れたバイトを書き終えるまでがそれに近ければ（混んだ機械）、その接続では判定せずに
+/// やり直す
+#[cfg(all(unix, feature = "http2"))]
+#[test]
+fn b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic() {
+    const TOO_LATE: Duration = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = b687_spawn_veil(dir.path());
+    let mut failures = Vec::new();
+    for (kind, garbage) in b626_broken_records() {
+        let mut judged = false;
+        for _ in 0..10 {
+            let (mut s, _, mut tcp) = b626r3_connect_alpn(ports.tls, true, b"h2");
+            // ハンドシェイクを済ませてから時間を測る（空の書き込みがハンドシェイクを進める）
+            s.flush().unwrap();
+            let start = std::time::Instant::now();
+            s.write_all(b"INVALID CONNECTION PREFACE\r\n\r\n")
+                .and_then(|()| s.flush())
+                .unwrap();
+            let mut raw = Vec::new();
+            let end = b600_read_to_eof(&mut *s, &mut raw);
+            // PROTOCOL_ERROR の GOAWAY と close_notify（close_notify の無い EOF は誤りになる）
+            if b687_last_goaway(&raw) != Some(1) || end.is_err() {
+                failures.push(format!(
+                    "{kind}: expected GOAWAY(PROTOCOL_ERROR) and close_notify, got {raw:?} ({end:?})"
+                ));
+                break;
+            }
+            let wrote = tcp.write_all(&garbage);
+            if start.elapsed() >= TOO_LATE {
+                continue;
+            }
+            judged = true;
+            if let Err(e) = wrote {
+                failures.push(format!("{kind}: writing the garbage failed: {e}"));
+            }
+            std::thread::sleep(B687_HOLD);
+            if let Err(e) = b626r3_not_reset(&tcp) {
+                failures.push(format!("{kind}: {e}"));
+            }
+            break;
+        }
+        if !judged && failures.is_empty() {
+            failures.push(format!("{kind}: this machine was too slow to judge"));
+        }
+        // 同じワーカーが次の接続に答える
+        let r = fetch(Proto::H2Tls, ports, "GET", "/next", &[], b"");
+        if r.status != 200 {
+            failures.push(format!("{kind}: the next connection got {}", r.status));
+        }
+    }
+    let log = veil.log();
+    if log.contains("panicked") {
+        failures.push("a task panicked".to_string());
+    }
+    if !failures.is_empty() {
+        failures.push(log);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// [`b687_h2_garbage_after_an_idle_goaway_does_not_panic`] の 1 回: 2 本の接続（次の要求を待つ）を張った veil に SIGTERM を送り、
+/// それぞれの GOAWAY の後に別々の壊れたレコードを送る。panic・終了コード・GOAWAY の誤りは `Err`。戻り値は、壊れたレコードが
+/// 2 本とも読み捨てに届いたか（書き込みが断られた・待つ間に RST が届いたなら、veil が閉じた後に届いた）
+#[cfg(all(unix, feature = "http2"))]
+fn b687_idle_goaway_round() -> Result<bool, Vec<String>> {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut veil, ports) = b687_spawn_veil(dir.path());
+    let mut failures = Vec::new();
+    let mut conns = Vec::new();
+    for (kind, garbage) in b626_broken_records() {
+        let (mut s, _, tcp) = b626r3_connect_alpn(ports.tls, true, b"h2");
+        // プリフェースと空の SETTINGS。veil の SETTINGS の ACK（veil がこちらの SETTINGS を処理した）まで読む
+        s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .and_then(|()| s.flush())
+            .unwrap();
+        const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while !raw.ends_with(&SETTINGS_ACK) {
+            let n = s.read(&mut tmp).unwrap();
+            assert!(
+                n > 0,
+                "closed before the SETTINGS ACK: {raw:?}\n{}",
+                veil.log()
+            );
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        // 受理の待ちの区切り（1 秒）の後で満了するので、読み取りの期限を延ばす
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        conns.push((kind, garbage, s, tcp));
+    }
+    unsafe {
+        libc::kill(veil.pid(), libc::SIGTERM);
+    }
+    let mut delivered = true;
+    for (kind, garbage, s, tcp) in &mut conns {
+        let mut raw = Vec::new();
+        let end = b600_read_to_eof(&mut **s, &mut raw);
+        if b687_last_goaway(&raw) != Some(0) || end.is_err() {
+            failures.push(format!(
+                "{kind}: expected GOAWAY(NO_ERROR) and close_notify, got {raw:?} ({end:?})"
+            ));
+        }
+        delivered &= tcp.write_all(garbage).is_ok();
+    }
+    std::thread::sleep(B687_HOLD);
+    delivered &= conns.iter().all(|c| b626r3_not_reset(&c.3).is_ok());
+    let status = veil.wait_exit(Duration::from_secs(15));
+    if !status.is_some_and(|s| s.success()) {
+        failures.push(format!(
+            "veil did not exit cleanly after SIGTERM: {status:?}"
+        ));
+    }
+    let log = veil.log();
+    if log.contains("panicked") {
+        failures.push("a task panicked".to_string());
+    }
+    if failures.is_empty() {
+        return Ok(delivered);
+    }
+    failures.push(log);
+    Err(failures)
+}
+
+/// [`b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic`] の、次の要求を待つ接続を閉じる GOAWAY（NO_ERROR）の経路。
+/// アイドルタイムアウト（60 秒の定数）の満了と graceful shutdown は同じ待ち（`timeout_idle`）の満了で同じ GOAWAY を送るので、
+/// SIGTERM で満了させる（B-687）。veil のログに panic が無く、猶予の期限を待たずに終了コード 0 で終わること。
+///
+/// RST は合否にしない: GOAWAY の時刻は SIGTERM から最大 1 秒ほど揺れて試験から分からず、混んだ機械では壊れたレコードを書く前に
+/// 500ms の読み捨てが終わり得る。そのときは何も確かめていないので、veil を起動し直してやり直す
+#[cfg(all(unix, feature = "http2"))]
+#[test]
+fn b687_h2_garbage_after_an_idle_goaway_does_not_panic() {
+    const ROUNDS: usize = 5;
+    for round in 1..=ROUNDS {
+        match b687_idle_goaway_round() {
+            Ok(true) => return,
+            Ok(false) => eprintln!("round {round}: the garbage arrived after veil had closed"),
+            Err(failures) => panic!("round {round}: {failures:#?}"),
+        }
+    }
+    panic!("the garbage never arrived while veil was draining ({ROUNDS} rounds)");
 }
 
 /// 本文を溜めるルートのディスクへ溢れた上流の応答（`disk_buffer_path`）のファイルは、本文を送らずに捨てる経路でも消える
