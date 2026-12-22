@@ -67,6 +67,9 @@ pub use reactor::splice;
 // `runtime::sendfile` パス自体を提供しない。
 #[cfg(all(veil_rt_reactor, target_os = "freebsd"))]
 pub use reactor::sendfile;
+// 上流の HTTP/2 が、書き込みのフューチャを確保なしで持ち回るために型を名指しする（B-833）
+#[cfg(all(veil_aio, feature = "http2"))]
+pub(crate) use reactor::aio::AioWriteFuture;
 #[cfg(veil_rt_uring)]
 pub use uring::{executor, ring, splice, tcp, timer};
 // udp_recv/udp_send は HTTP/3 io_uring 送受信専用（crate::udp を参照）。http3 無効時は
