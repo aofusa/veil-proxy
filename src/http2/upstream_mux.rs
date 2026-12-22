@@ -573,7 +573,7 @@ where
     let streams = std::mem::take(&mut sh.inner.borrow_mut().streams);
     let mut complete: Vec<StreamSlot> = Vec::new();
     for mut st in streams.into_values() {
-        if st.remote_closed {
+        if st.remote_closed && !st.reset {
             // 上流はもう読まない: 要求本文の送り手を待たせない
             st.req_rx = None;
             st.req_chunk = None;
