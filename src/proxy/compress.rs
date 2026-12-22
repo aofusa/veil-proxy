@@ -1092,6 +1092,22 @@ keep-alive: timeout=5\r\nCONNECTION: Keep-Alive, foo\r\nX-Connection-Id: 7\r\n\r
         );
     }
 
+    /// B-758: 長さの付け直しは元の区切りの行だけを除き、ステータス行・ほかの行・空行は残す
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b758_set_h1_content_length_replaces_the_framing_lines() {
+        let mut head =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\
+            Content-Encoding: identity\r\n\r\n"
+                .to_vec();
+        remove_h1_lines(&mut head, &[b"content-encoding"]);
+        set_h1_content_length(&mut head, 5);
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 5\r\n\r\n"
+        );
+    }
+
     /// B-360: `buffering = "full"` 等の経路の応答ヘッダも閉じるときだけ `Connection: close` になる
     #[test]
     fn finish_h1_upstream_head_marks_close() {
