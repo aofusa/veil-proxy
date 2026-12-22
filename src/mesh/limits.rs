@@ -7,8 +7,8 @@
 //! 切れたときに上流の失敗に数えるのは、その上流だけに時間を与えて切れたと言えるときだけ（ほかは成功にも失敗にも数えない。
 //! 数えると、クライアントの送り方やほかの要求のせいで健全な上流を外せる）:
 //! - 応答の窓は、その試行で始めたときだけ。再試行で引き継いだ窓は、前の上流が使った残りしか無い。
-//! - 全体の上限は、最初の試行で、転送を始めたときに要求が全部手元に在ったときだけ。クライアントが後から送る要求では、最後の 1 バイト
-//!   を期限の直前に送れば、上流に時間を与えずに切れる。
+//! - 全体の上限は、最初の試行で、転送を始めたときに要求が全部手元に在ったか、上限の 1/[`EARLY`] までに送り終えたときだけ。それより
+//!   遅い要求では、最後の 1 バイトを期限の直前に送れば、上流に時間を与えずに切れる。
 //! - 要求を送っている間に切れたものは数えない。上流が早い応答を書いて読むのをやめた・HTTP/2 の接続の送信ウィンドウをほかの要求が
 //!   使い切った、と分けられない。
 //!
@@ -25,6 +25,10 @@ use super::upstream::Picked;
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::time::{Duration, Instant};
+
+/// 全体の上限の 1/8 までに要求を送り終えていれば、上流には 7/8 以上が残っていたので、切れたのを上流の失敗とみなす。HTTP/2 の
+/// 要求のタスクは HEADERS で始まり、本文が続けて届く要求（gRPC の単項の呼び出し）も「後から送る」になるので、これで数える。
+const EARLY: u32 = 8;
 
 /// 上流への書き込みが 1 度も進まないまま待つ上限。書ける通知はまとめて届くので、遅くても読んでいる上流を切らないよう、ルートの
 /// 期限とは切り離した長い固定の値にする。
@@ -83,8 +87,10 @@ pub(super) struct Limits {
     stream: Option<Instant>,
     /// 応答の窓の終わり（最初に要求を送り終えたときに決まる）
     response: Option<Instant>,
-    /// 転送を始めた後にクライアントが送るもの（本文かその終わり）が残っていた
-    client_sends: bool,
+    /// ここまでに要求を送り終えれば、全体の上限が切れたのを上流の失敗とみなす（全体の上限が在るときだけ）
+    early: Option<Instant>,
+    /// クライアントが転送の始まりの後に送るもの（本文かその終わり）が在り、[`Self::early`] までに送り終えていない
+    client_time: bool,
     /// 応答の窓を今の試行で始めた
     own_window: bool,
     /// 今の試行が最初
@@ -94,12 +100,20 @@ pub(super) struct Limits {
 impl Limits {
     /// 転送の始まりに作る。`client_sends` は、クライアントがこの後に送るもの（本文かその終わり）が残っているか。
     pub fn new(t: &RouteTimeout, client_sends: bool) -> Self {
+        // 表せない先の時刻は期限なしと同じ
+        let (stream, early) = match t.stream {
+            Some(d) => {
+                let now = Instant::now();
+                (now.checked_add(d), now.checked_add(d / EARLY))
+            }
+            None => (None, None),
+        };
         Limits {
             window: t.response,
-            // 表せない先の時刻は期限なしと同じ
-            stream: t.stream.and_then(|d| Instant::now().checked_add(d)),
+            stream,
             response: None,
-            client_sends,
+            early,
+            client_time: client_sends,
             own_window: false,
             first_attempt: true,
         }
@@ -107,8 +121,12 @@ impl Limits {
 
     /// `attempt` 回目（1 から）の試行で要求を送り終えた: 応答の窓を始め（再試行では引き継ぐ）、[`Self::left`] を返す。
     pub fn sent(&mut self, attempt: u32) -> Option<(Duration, Over)> {
-        let now = Instant::now();
+        self.sent_at(attempt, Instant::now())
+    }
+
+    fn sent_at(&mut self, attempt: u32, now: Instant) -> Option<(Duration, Over)> {
         self.first_attempt = attempt == 1;
+        self.client_time = self.client_time && self.early.is_none_or(|early| now > early);
         self.own_window = self.response.is_none();
         if self.own_window {
             self.response = self.window.and_then(|w| now.checked_add(w));
@@ -125,7 +143,7 @@ impl Limits {
                 Over::Shared
             }
         };
-        let stream_over = fault(self.first_attempt && !self.client_sends);
+        let stream_over = fault(self.first_attempt && !self.client_time);
         let (at, over) = match (self.response, self.stream) {
             (Some(r), Some(s)) if s < r => (s, stream_over),
             (Some(r), _) => (r, fault(self.own_window)),
@@ -228,7 +246,31 @@ mod tests {
         assert_eq!(l.sent(2), Some((S(5), Over::Upstream)));
     }
 
-    /// B-777: 両方が在れば短い方が効く。全体の上限を上流の失敗にするのは、始めから要求が全部手元に在った最初の試行だけ
+    /// B-777: 全体の上限（8 秒）を上流の失敗にするのは、最初の試行で、始めから要求が全部手元に在ったか、1/8（1 秒）までに
+    /// 送り終えたときだけ
+    #[test]
+    fn b777_stream_limit_counts_a_request_sent_early() {
+        for (client_sends, attempt, sent, want) in [
+            (true, 1, ms(500), Over::Upstream),
+            (true, 1, ms(1000), Over::Upstream),
+            (true, 1, ms(1001), Over::Shared),
+            (true, 1, ms(2000), Over::Shared),
+            (true, 2, ms(500), Over::Shared),
+            (false, 1, ms(500), Over::Upstream),
+            (false, 1, ms(2000), Over::Upstream),
+            (false, 2, ms(500), Over::Shared),
+        ] {
+            let mut l = limits(None, Some(S(8)), client_sends);
+            let start = l.stream.unwrap() - S(8);
+            assert_eq!(
+                l.sent_at(attempt, start + sent),
+                Some((S(8) - sent, want)),
+                "client_sends {client_sends}, attempt {attempt}, sent after {sent:?}"
+            );
+        }
+    }
+
+    /// B-777: 両方が在れば短い方が効く
     #[test]
     fn b777_the_shorter_limit_applies() {
         for (client_sends, attempt, want) in [
@@ -238,7 +280,8 @@ mod tests {
         ] {
             let mut l = limits(Some(S(5)), Some(S(8)), client_sends);
             let stream = l.stream.unwrap();
-            assert_eq!(l.sent(attempt).unwrap().1, Over::Upstream);
+            let sent = l.sent_at(attempt, stream - S(6));
+            assert_eq!(sent, Some((S(5), Over::Upstream)));
             // 応答の窓が全体の上限より後に終わる
             l.response = Some(stream + S(1));
             assert_eq!(l.left(stream - S(8)), Some((S(8), want)));

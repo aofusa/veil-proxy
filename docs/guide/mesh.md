@@ -172,9 +172,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - Route timeouts: `response` starts when the whole request has been sent, `request` when the request begins, and both
     apply when both are set. `response` works like Istio's `timeout` above. `request` answers 408 while the client is still
     sending the body and 504 afterwards. It counts as a failure of the endpoint only on the first attempt, and only when
-    nothing was left for the client to send when the proxy started to forward the request: a request without a body, or an
-    HTTP/1.1 request whose body (up to 64 KiB) had already arrived. An HTTP/2 request with a body, which includes gRPC
-    calls, never counts here; set `response` as well so that endpoints that do not answer are detected.
+    the client did not use up the time: the request had no body, its body (HTTP/1.1, up to 64 KiB) had already arrived when
+    the proxy started to forward it, or the whole request was sent within the first 1/8 of `request`. A unary gRPC call
+    normally is. To detect an endpoint that does not answer slower uploads, set `response` as well.
   - Failure accrual works as in linkerd2-proxy: after `max-failures` consecutive failures the endpoint gets no
     requests for the penalty (`min-penalty`, doubled after each failed probe up to `max-penalty`, plus up to
     `jitter-ratio` of it; the sum never exceeds `max-penalty`). When the penalty ends, one request probes the endpoint: success readmits it (the next

@@ -616,7 +616,7 @@ enum Body {
     Once,
     /// 本文の途中で [`PAUSE`] だけ止まる
     Slow,
-    /// 本文を、期限の中で 2 回に分けて送る
+    /// 本文を、期限の中で（1/8 は過ぎてから）2 回に分けて送る
     Split,
     /// 本文の途中で止まったまま、応答を待つ
     Stalled,
@@ -737,17 +737,6 @@ fn check_limits(
     answers: bool,
     want: (u16, usize),
 ) {
-    check_limits_by(response, stream, body, answers, |_| want);
-}
-
-/// [`check_limits`] の、期待が下流（HTTP/2 か）で違うもの
-fn check_limits_by(
-    response: Option<Duration>,
-    stream: Option<Duration>,
-    body: Body,
-    answers: bool,
-    want: impl Fn(bool) -> (u16, usize) + Sync,
-) {
     #[cfg(veil_rt_uring)]
     if crate::runtime::IoUring::new(8, 0).is_err() {
         return;
@@ -769,11 +758,7 @@ fn check_limits_by(
                 upload(c, down_h2, body)
             });
             let failures = st.consecutive_5xx.load(Ordering::Relaxed);
-            assert_eq!(
-                (status, failures),
-                want(down_h2),
-                "{what}: (status, failures)"
-            );
+            assert_eq!((status, failures), want, "{what}: (status, failures)");
             if status == 504 {
                 // 最後の断片を送ってから、窓の全部を待った（全体の上限だけなら、始まりから）
                 assert!(waited >= SHORT, "{what}: gave up after {waited:?}");
@@ -796,16 +781,14 @@ fn b777_silent_upstream_after_the_request_is_sent() {
     check_limits(Some(SHORT), None, Body::None, false, (504, COUNTED));
 }
 
-/// B-777: ストリームの全体の上限（Linkerd の `request`）を上流の失敗に数えるのは、転送の始まりで要求が全部届いていたときだけ。
-/// HTTP/1.1 は本文が同じ読み取りで届いた要求を含む（HTTP/2 のタスクは HEADERS で始まるので、本文の在る要求は含まない）
+/// B-777: ストリームの全体の上限（Linkerd の `request`）が切れたのを上流の失敗に数えるのは、転送の始まりで要求が全部届いていたか、
+/// 上限の 1/8 までに送り終えたときだけ。HTTP/2 のタスクは HEADERS で始まるので、続けて届く本文（gRPC の単項の呼び出しなど）は後者
 #[test]
-fn b777_stream_limit_counts_only_requests_already_received() {
-    let limit = Some(SHORT);
-    check_limits(None, limit, Body::None, false, (504, COUNTED));
-    check_limits_by(None, limit, Body::Once, false, |down_h2| {
-        (504, if down_h2 { NOT_COUNTED } else { COUNTED })
-    });
-    check_limits(None, limit, Body::Split, false, (504, NOT_COUNTED));
+fn b777_stream_limit_counts_only_requests_sent_early() {
+    check_limits(None, Some(SHORT), Body::None, false, (504, COUNTED));
+    // 1/8 が、やり直す止まりの長さ（SHORT / 2）より長くなる上限
+    check_limits(None, Some(SHORT * 6), Body::Once, false, (504, COUNTED));
+    check_limits(None, Some(SHORT), Body::Split, false, (504, NOT_COUNTED));
 }
 
 /// B-777: 本文の途中で全体の上限が過ぎれば 408（応答の窓が一緒に在っても）

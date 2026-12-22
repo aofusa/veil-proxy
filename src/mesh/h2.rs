@@ -579,7 +579,7 @@ async fn forward(
         .clone()
         .unwrap_or_else(|| rq.authority.clone());
     // タスクは HEADERS を受けた所で始まるので、本文の在る要求（`content-length: 0` でも、終わりを後から送るものを含む）は、
-    // 続きが同じ読み取りで届いていても、まだクライアントが送っているとみなす
+    // 続きが同じ読み取りで届いていても、まだクライアントが送っているとみなす（すぐ送り終えたかは `Limits::sent` が見る）
     let mut limits = f
         .action
         .timeout
