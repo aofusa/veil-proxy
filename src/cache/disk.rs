@@ -522,8 +522,6 @@ impl DiskTier {
         }
         let reserved = len.map_or(0, |n| round_up(n, PAGE));
         if !reserve(&self.used_bytes, reserved, max) {
-            // 先に取ったファイルの予約を戻す
-            self.used_files.fetch_sub(1, Ordering::Relaxed);
             self.writing.remove(&key_hash);
             self.need.fetch_max(reserved, Ordering::Relaxed);
             return Err(Skip::Reserve);
