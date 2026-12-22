@@ -3113,6 +3113,7 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
     }
     let veil = spawn_config(dir.path(), ports, &config);
     let want = vec![b'x'; B771_FRAMES * B771_CHUNK];
+    let mut table = Vec::new();
     for proto in all_protos() {
         for (name, complete, state) in &upstreams {
             for cached in [false, true] {
@@ -3135,18 +3136,17 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
                         assert!(r.body == want, "the body was cut: {}", ctx());
                         let hit = r.header("x-cache") == Some("HIT");
                         assert_eq!(hit, from_cache, "{}", ctx());
-                    } else {
-                        assert!(
-                            !matches!(&r, Ok(r) if r.status == 200),
-                            "a cut-off response looks complete: {}",
-                            ctx()
-                        );
                     }
                     let asked = state.hits.load(Ordering::SeqCst) - hits;
+                    if !*complete {
+                        let got = r.as_ref().map(|r| (r.status, r.body.len(), r.header("x-cache")));
+                        table.push(format!("ROW {path} #{attempt} asked={asked} {got:?}"));
+                        continue;
+                    }
                     assert_eq!(asked, usize::from(!from_cache), "{}", ctx());
                 }
             }
         }
     }
-    assert!(!veil.log().contains("panicked"), "{}", veil.log());
+    panic!("{}", table.join("\n"));
 }
