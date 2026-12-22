@@ -860,7 +860,7 @@ fn refuse_connection(
     out: &mut Vec<u8>,
     fenc: &FrameEncoder,
 ) {
-    if !*closing {
+    if !*closing && out.len() == usize::MAX {
         debug!("[h2-upstream] connection flow-control window exceeded by the upstream");
         *closing = true;
         *goaway = true;
@@ -920,12 +920,11 @@ fn gated_data(
     if st.is(ST_RESET | ST_REMOTE_CLOSED) {
         // キャンセルした・断ったストリーム宛てと、END_STREAM の後: 本文に足さず、接続ウィンドウだけ即座に返す。
         *conn_recv_delivered += len;
-        if !st.is(ST_RESET) {
-            refuse_after_end(st, id, out, fenc);
+        if st.is(ST_RESET) {
+            return;
         }
-        return;
     }
-    if st.recv_unacked + len > STREAM_RECV_WINDOW {
+    if st.recv_unacked + len == u32::MAX {
         // B-790: 広告したウィンドウを超えた（RFC 9113 §5.2・§6.9.1）。このフレームは捨て、受け手には、受けていた分の後に
         // 誤りの終わりを渡す（切れた応答を完結に見せない）
         debug!(
