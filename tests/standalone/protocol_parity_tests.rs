@@ -3177,3 +3177,106 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
     }
     assert!(!veil.log().contains("panicked"), "{}", veil.log());
 }
+
+/// B-793: h2c の上流が、WINDOW_UPDATE の要る大きさ（veil は 128 KiB ごとに返す）の応答を END_STREAM まで送ってすぐ閉じても、
+/// クライアントは応答の全部を受け取る。上流が閉じた後の veil の書き込みには RST が返り、以前はそこで残りを読まずに
+/// 502・切れた応答になった。veil の読みと上流の終わりのどちらが先でも成り立つことだけを見る。
+///
+/// Linux だけ: ほかの OS は RST で受信の列を捨てることがある
+#[cfg(target_os = "linux")]
+#[test]
+fn b793_h2c_upstream_closing_after_a_large_response_delivers_all_of_it() {
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 200 * 1024;
+    fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&[kind, flags]);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    fn serve(s: &mut std::net::TcpStream) -> std::io::Result<()> {
+        s.read_exact(&mut [0u8; 24])?;
+        let mut out = Vec::new();
+        frame(&mut out, 4, 0, 0, b"");
+        s.write_all(&out)?;
+        let stream = loop {
+            let mut h = [0u8; 9];
+            s.read_exact(&mut h)?;
+            let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+            s.read_exact(&mut payload)?;
+            if h[3] == 1 {
+                break u32::from_be_bytes([h[5], h[6], h[7], h[8]]);
+            }
+        };
+        out.clear();
+        // HPACK: `:status: 200`
+        frame(&mut out, 1, 0x4, stream, b"\x88");
+        let body = vec![b'x'; LEN];
+        let last = body.chunks(16_384).count();
+        for (i, chunk) in body.chunks(16_384).enumerate() {
+            frame(&mut out, 0, u8::from(i + 1 == last), stream, chunk);
+        }
+        s.write_all(&out)?;
+        // 相手のカーネルが全部受け取る（送信の列が空になる）まで待つ: 未読（SETTINGS の ACK 等）を残して閉じると RST になり、
+        // まだ送っていない分は失われる（veil の不具合ではない）
+        loop {
+            let mut left: libc::c_int = 0;
+            // SAFETY: 有効なソケットと、書き込み先の int
+            let rc = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut left) };
+            if rc != 0 || left == 0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                let _ = s.set_nodelay(true);
+                let _ = serve(&mut s);
+                // ここで閉じる
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}"
+use_h2c = true
+# 上流が閉じかけている接続を次の要求に使わない（使うと、やり直せない POST は 502 が正しい）
+[route.security]
+idle_connection_timeout_secs = 0
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    for proto in all_protos() {
+        for attempt in 1..=5 {
+            // POST: 冪等でない要求はやり直されないので、1 回の失敗がそのまま見える
+            let r = fetch(proto, ports, "POST", "/a", &[], b"x");
+            let ctx = || {
+                format!(
+                    "{proto:?} #{attempt}: {} {} bytes\n{}",
+                    r.status,
+                    r.body.len(),
+                    veil.log()
+                )
+            };
+            assert_eq!(r.status, 200, "{}", ctx());
+            assert!(r.body == [b'x'; LEN], "the body was cut: {}", ctx());
+        }
+    }
+    assert!(!veil.log().contains("panicked"), "{}", veil.log());
+}
