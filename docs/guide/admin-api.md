@@ -104,7 +104,9 @@ curl -X POST "https://proxy.example.com/__admin/cache/purge?all=true" \
 | Success | `200 OK` with `{"purged": N}` |
 
 IP filtering is checked before authentication. When `allowed_ips` is empty (default), only loopback clients (and
-Unix-socket listeners) are allowed. Write `["0.0.0.0/0", "::/0"]` to allow everyone.
+Unix-socket listeners) are allowed. Write `["0.0.0.0/0", "::/0"]` to allow everyone. Entries are read the same way as
+those of [`[prometheus] allowed_ips`](observability.md#access-control): an entry that cannot be read is a
+configuration error, and IPv4 clients of a dual-stack listener match IPv4 entries.
 
 The secret is compared in constant time. After 10 failed authentications from one IP within a minute, that IP gets
 `401 Unauthorized` even with the right secret until the rate drops again. IPv6 clients are counted per /64 (changing

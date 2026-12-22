@@ -163,6 +163,13 @@ a private range such as `10.0.0.0/8` lets them through: list the scraper's addre
 of the Prometheus pods) and keep the metrics path from being forwarded by the proxy.
 When empty (the default), only loopback clients (and Unix-socket listeners) can access it. Write `["0.0.0.0/0", "::/0"]` to allow everyone. `[admin] allowed_ips` behaves the same way.
 
+Entries of both lists are read like those of `[security] blocked_ips`: spaces around an entry are ignored, and an
+entry that cannot be read (including one with a leading zero, a sign, or a prefix longer than the address) is a
+configuration error, so veil does not start, and a reload or `veil -t` fails. On a dual-stack `[::]` listener an IPv4
+client appears as `::ffff:a.b.c.d` and is matched as IPv4: IPv4 entries apply to it, and an IPv6 range shorter than
+`::ffff:0:0/96` (such as `::/0`) does not. `::ffff:a.b.c.d` and a mapped range of length `::ffff:0:0/96` or longer
+are read as IPv4 entries (they match IPv4 clients on any listener).
+
 | Format | Example |
 |--------|---------|
 | Single IPv4 | `127.0.0.1` |

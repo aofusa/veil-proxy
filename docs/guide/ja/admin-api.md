@@ -103,7 +103,7 @@ curl -X POST "https://proxy.example.com/__admin/cache/purge?all=true" \
 | 管理API無効 | `404 Not Found` |
 | 成功 | `200 OK`、`{"purged": N}` |
 
-IP制限は認証より先にチェックされます。`allowed_ips` が空（デフォルト）の場合は loopback（と UDS のリスナー）だけを許可します。すべてを許可するには `["0.0.0.0/0", "::/0"]` と書きます。
+IP制限は認証より先にチェックされます。`allowed_ips` が空（デフォルト）の場合は loopback（と UDS のリスナー）だけを許可します。すべてを許可するには `["0.0.0.0/0", "::/0"]` と書きます。項目の読み方は [`[prometheus] allowed_ips`](observability.md#アクセス制御) と同じで、読めない項目は設定の誤りになり、二重スタックのリスナーの IPv4 のクライアントには IPv4 の項目が当たります。
 
 秘密は定数時間で比べます。1 つの IP から 1 分間に 10 回認証に失敗すると、そのレートが下がるまでその IP は正しい秘密でも
 `401 Unauthorized` になります。

@@ -35,7 +35,7 @@ pub struct PrometheusConfig {
     /// 空の場合は loopback（と UDS のリスナー）だけ（B-231。全許可は `["0.0.0.0/0", "::/0"]`）
     /// 例: ["127.0.0.1", "10.0.0.0/8", "192.168.0.0/16"]
     #[serde(default)]
-    pub allowed_ips: Vec<String>,
+    pub allowed_ips: AllowedIps,
 }
 
 pub(super) fn default_prometheus_enabled() -> bool {
@@ -72,7 +72,7 @@ pub struct AdminConfig {
     /// アクセスを許可するIPアドレス/CIDR（空の場合は loopback だけ。B-231）
     /// 例: ["127.0.0.1", "10.0.0.0/8", "192.168.0.0/16"]
     #[serde(default)]
-    pub allowed_ips: Vec<String>,
+    pub allowed_ips: AllowedIps,
     /// キャッシュパージプレフィックス（事前計算、リクエスト毎の format! を回避）
     /// デシリアライズ時に自動計算される: "{path_prefix}/cache/purge"
     #[serde(skip)]
@@ -170,7 +170,7 @@ impl Default for AdminConfig {
             enabled: false,
             path_prefix,
             secret: String::new(),
-            allowed_ips: Vec::new(),
+            allowed_ips: AllowedIps::default(),
             cache_purge_prefix,
         }
     }
@@ -246,32 +246,7 @@ impl AdminConfig {
     ///
     /// `allowed_ips` が空の場合は loopback（UDS のリスナーの接続を含む）だけを許可する（B-231。以前は全 IP）。
     pub fn is_ip_allowed(&self, client_ip: &str) -> bool {
-        if self.allowed_ips.is_empty() {
-            return is_loopback_ip(client_ip);
-        }
-        let client_addr: std::net::IpAddr = match client_ip.parse() {
-            Ok(addr) => addr,
-            Err(_) => return false,
-        };
-        for allowed in &self.allowed_ips {
-            if allowed.contains('/') {
-                if let Some((network, prefix_len)) = allowed.split_once('/') {
-                    if let (Ok(network_addr), Ok(prefix)) = (
-                        network.parse::<std::net::IpAddr>(),
-                        prefix_len.parse::<u8>(),
-                    ) {
-                        if PrometheusConfig::ip_in_cidr(&client_addr, &network_addr, prefix) {
-                            return true;
-                        }
-                    }
-                }
-            } else if let Ok(allowed_addr) = allowed.parse::<std::net::IpAddr>() {
-                if client_addr == allowed_addr {
-                    return true;
-                }
-            }
-        }
-        false
+        self.allowed_ips.allows(client_ip)
     }
 }
 
@@ -280,83 +255,17 @@ impl Default for PrometheusConfig {
         Self {
             enabled: default_prometheus_enabled(),
             path: default_prometheus_path(),
-            allowed_ips: Vec::new(),
+            allowed_ips: AllowedIps::default(),
         }
     }
 }
 
 impl PrometheusConfig {
     /// IPアドレスがメトリクスエンドポイントへのアクセスを許可されているか確認
+    ///
+    /// `allowed_ips` が空なら loopback（UDS のリスナーの接続を含む）だけ（B-231。以前は全 IP）。
     pub fn is_ip_allowed(&self, client_ip: &str) -> bool {
-        // B-231: allowed_ips が空なら loopback（UDS のリスナーの接続を含む）だけ。以前は全 IP を許していた
-        if self.allowed_ips.is_empty() {
-            return is_loopback_ip(client_ip);
-        }
-
-        // クライアントIPをパース
-        let client_addr: std::net::IpAddr = match client_ip.parse() {
-            Ok(addr) => addr,
-            Err(_) => return false,
-        };
-
-        for allowed in &self.allowed_ips {
-            // CIDR表記かチェック
-            if allowed.contains('/') {
-                // CIDR表記の場合
-                if let Some((network, prefix_len)) = allowed.split_once('/') {
-                    if let (Ok(network_addr), Ok(prefix)) = (
-                        network.parse::<std::net::IpAddr>(),
-                        prefix_len.parse::<u8>(),
-                    ) {
-                        if Self::ip_in_cidr(&client_addr, &network_addr, prefix) {
-                            return true;
-                        }
-                    }
-                }
-            } else {
-                // 単一IPアドレスの場合
-                if let Ok(allowed_addr) = allowed.parse::<std::net::IpAddr>() {
-                    if client_addr == allowed_addr {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
-    }
-
-    /// IPアドレスがCIDRブロック内にあるかチェック
-    fn ip_in_cidr(ip: &std::net::IpAddr, network: &std::net::IpAddr, prefix_len: u8) -> bool {
-        match (ip, network) {
-            (std::net::IpAddr::V4(ip), std::net::IpAddr::V4(net)) => {
-                if prefix_len > 32 {
-                    return false;
-                }
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix_len)
-                };
-                let ip_bits = u32::from_be_bytes(ip.octets());
-                let net_bits = u32::from_be_bytes(net.octets());
-                (ip_bits & mask) == (net_bits & mask)
-            }
-            (std::net::IpAddr::V6(ip), std::net::IpAddr::V6(net)) => {
-                if prefix_len > 128 {
-                    return false;
-                }
-                let ip_bits = u128::from_be_bytes(ip.octets());
-                let net_bits = u128::from_be_bytes(net.octets());
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - prefix_len)
-                };
-                (ip_bits & mask) == (net_bits & mask)
-            }
-            _ => false, // IPv4とIPv6の混在は不一致
-        }
+        self.allowed_ips.allows(client_ip)
     }
 }
 

@@ -342,6 +342,68 @@ fn in_ranges<T: Ord + Copy>(ranges: &[(T, T)], x: T) -> bool {
         .is_some_and(|&(_, end)| x <= end)
 }
 
+/// `[prometheus]`・`[admin]` の `allowed_ips`。項目は読み込みの時に範囲の並び（[`BlockedIps`] と同じ形）にして持ち、
+/// 要求ごとには解析しない。読めない項目は `validate_config` が設定の誤りにする（ここでは範囲に入れない = 許可しない）。
+/// 射影の項目（`::ffff:a.b.c.d`・`/96` 以上の射影の CIDR）は IPv4 の範囲として持つので、IPv4 のリスナー・UDS の接続元にも当たる
+/// （以前は IPv6 と IPv4 の不一致で当たらなかった）
+// B-822: 以前は検査が無く、要求ごとに項目を解析して、読めない項目を黙って捨てていた。接続元を `to_canonical` しないので、
+// 二重スタックのリスナーでは IPv4 の項目が `::ffff:a.b.c.d` の接続元に当たらなかった
+#[derive(Deserialize, Clone)]
+#[serde(from = "Vec<String>")]
+pub struct AllowedIps {
+    /// 設定に書いたとおりの項目（ログ・管理 API の `/config` の表示と、検査に使う）
+    entries: Vec<String>,
+    set: Arc<BlockedIps>,
+}
+
+impl AllowedIps {
+    /// 設定に書いたとおりの項目
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    /// 一覧が空か
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 接続元が許可されるか（確保しない）。空の一覧は loopback（UDS のリスナーの接続を含む）だけ（B-231）。
+    /// IPv4 射影の IPv6 の接続元は IPv4 として比べる
+    pub fn allows(&self, client_ip: &str) -> bool {
+        if self.entries.is_empty() {
+            return super::prometheus::is_loopback_ip(client_ip);
+        }
+        client_ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| self.set.contains(addr))
+    }
+}
+
+impl From<Vec<String>> for AllowedIps {
+    fn from(entries: Vec<String>) -> Self {
+        let ranges: Vec<CidrRange> = entries
+            .iter()
+            .filter_map(|s| CidrRange::parse_entry(s))
+            .collect();
+        Self {
+            set: Arc::new(BlockedIps::from_ranges(&ranges)),
+            entries,
+        }
+    }
+}
+
+impl Default for AllowedIps {
+    fn default() -> Self {
+        Self::from(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for AllowedIps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+
 /// IPフィルター（許可/拒否リスト）
 #[derive(Clone, Debug, Default)]
 pub struct IpFilter {
