@@ -180,7 +180,8 @@ keep streaming responses.
 
 The response phases also run in Proxy-Wasm order (headers, then body) on every protocol. When a body phase follows,
 `on_http_response_headers` sees the `content-length` and `content-encoding` of the upstream response (not the length of a
-replaced body, and no encoding added by veil), and `[route.compression]` decides whether to compress from the
+replaced body, and no encoding added by veil; for HTTP/3 clients of an HTTP/1.1 upstream veil does not pass the
+`content-length` to the filter), and `[route.compression]` decides whether to compress from the
 `content-type` and `content-encoding` that the header phase leaves. Changes that `on_http_response_body` makes to the
 response headers do not reach the client, although the host call returns `Ok`; change headers in
 `on_http_response_headers`.

@@ -40,7 +40,8 @@
 
 本文の段を呼ぶ応答を既存の判定（`wasm_body`・`wasm_wants_response_body`）の分岐で分け、「応答ヘッダの段（偽）→ 応答本文の段 →
 圧縮 → 長さ」を 1 つの関数で続けて行う。どの経路でも同じ順で、ヘッダの段からは上流の `content-length`・`content-encoding` が
-見える。圧縮するかどうかは、ヘッダの段を通した後の `content-type`・`content-encoding` で決まる。
+見える（HTTP/3 のクライアントと HTTP/1.1 の上流だけは、前から `content-length` をフィルタの前に外すので見えない。
+`src/http3_stream.rs` の `exchange_buffered` の応答の組み立て。この直しでは変えていない）。圧縮するかどうかは、ヘッダの段を通した後の `content-type`・`content-encoding` で決まる。
 
 - `src/proxy/buffered.rs`: `send_wasm_filtered`（HTTP/1.1 のクライアント → HTTP/1.1 の上流。平文・TLS）。
 - `src/proxy/forward.rs`: `send_h2c_wasm_filtered`（HTTP/1.1 → h2c）。2 つは `compress.rs` の `wasm_filter_h1_body` を共有する。
@@ -69,7 +70,7 @@
 - `b758_response_end_of_stream_is_per_module`: 本文を読む権限の無いモジュール（偽なら Pause）と権限のあるモジュール（Pause →
   書き換え）が並ぶルート。前者は真・後者は偽を受けて、書き換えた応答が通る。
 - `b758_response_headers_phase_sees_the_upstream_framing`: ヘッダの段から見える `content-length`・`content-encoding` が上流の値
-  （本文の段の書き換えと veil の圧縮より前）。
+  （本文の段の書き換えと veil の圧縮より前。HTTP/3 と HTTP/1.1 の上流は長さが見えなくてもよい）。
 - `b758_response_compression_follows_the_filtered_content_type`: ヘッダの段が `content-type` を圧縮の対象の型・対象でない型に
   置き換えると、圧縮の有無がそれに従う。
 

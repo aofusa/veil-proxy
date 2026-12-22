@@ -175,7 +175,8 @@ veil は本文を全部読んでから（Content-Length・chunked。上限は `m
 
 応答のフェーズも、どのプロトコルでも Proxy-Wasm の順（ヘッダ → 本文）で走ります。本文のフェーズが続くとき、`on_http_response_headers` から
 見えるのは上流の応答の `content-length`・`content-encoding` です（書き換えた本文の長さではなく、veil が圧縮で足す `content-encoding` もまだ
-ありません）。`[route.compression]` は、ヘッダのフェーズを通した後の `content-type`・`content-encoding` で圧縮するかどうかを決めます。
+ありません。HTTP/3 のクライアントと HTTP/1.1 の上流では、veil は `content-length` をフィルタに渡しません）。
+`[route.compression]` は、ヘッダのフェーズを通した後の `content-type`・`content-encoding` で圧縮するかどうかを決めます。
 `on_http_response_body` で応答のヘッダを変えても、ホストの呼び出しは `Ok` を返しますがクライアントには届きません。ヘッダは
 `on_http_response_headers` で変えてください。
 

@@ -560,7 +560,8 @@ fn gunzip(data: &[u8]) -> Vec<u8> {
 }
 
 /// 本文の段が続く応答でも、応答ヘッダの段から見える `content-length`・`content-encoding` は上流の値（本文の段の
-/// 書き換えと veil の圧縮より前）
+/// 書き換えと veil の圧縮より前）。HTTP/3 のクライアントと HTTP/1.1 の上流では、veil がフィルタの前に上流の
+/// `content-length` を外すので、長さは見えないことがある（書き換えた後の値が見えないことは同じ）
 #[cfg(feature = "compression")]
 #[test]
 fn b758_response_headers_phase_sees_the_upstream_framing() {
@@ -576,19 +577,23 @@ fn b758_response_headers_phase_sees_the_upstream_framing() {
             assert_eq!(
                 (
                     r.status,
-                    r.header("x-seen-len"),
                     r.header("x-seen-ce"),
                     r.header("content-encoding")
                 ),
-                (
-                    200,
-                    Some(len.to_string().as_str()),
-                    Some(encoding),
-                    Some("gzip")
-                ),
+                (200, Some(encoding), Some("gzip")),
                 "{client:?} {path} {:?}\n{}",
                 r.headers,
                 veil.log()
+            );
+            let seen = r.header("x-seen-len");
+            #[cfg(feature = "http3")]
+            let hidden = client == Some(Proto::H3) && path.starts_with("/peek-h1/");
+            #[cfg(not(feature = "http3"))]
+            let hidden = false;
+            assert!(
+                seen == Some(len.to_string().as_str()) || (hidden && seen == Some("-")),
+                "{client:?} {path} {:?}",
+                r.headers
             );
             assert_eq!(gunzip(&r.body), b"after-headers", "{client:?} {path}");
         }
