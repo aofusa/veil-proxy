@@ -78,7 +78,9 @@ pub(crate) fn recycle(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    POOL.with(|p| {
+    // B-729: TLS のサーバの流れの drop（溜めた応答を送るとき）から呼ばれ、スレッドの終わりの破棄の中でもあり得る。
+    // プールが先に破棄されていたら返さずに解放する
+    let _ = POOL.try_with(|p| {
         let mut p = p.borrow_mut();
         if p.len() < POOL_CAP {
             p.push(buf);
@@ -89,6 +91,17 @@ pub(crate) fn recycle(mut buf: Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-729: 溜めた応答のバッファを、TLS のサーバの流れの drop（`flush_held_now`）と同じく、スレッドの終わりの破棄の
+    /// 中で `recycle` へ返しても abort しない（プールが先に破棄されていたら返さずに解放する。保持が先で、直す前は abort
+    /// した）
+    fn held_buffer() -> crate::runtime::exit_order::OnDrop<impl FnOnce()> {
+        let mut h = ResponseHold::default();
+        h.push(b"held");
+        let data = h.take();
+        crate::runtime::exit_order::OnDrop::new(move || recycle(data))
+    }
+    crate::runtime::exit_order::exit_order_tests!(b729_recycle_at_thread_exit, held_buffer);
 
     #[test]
     fn holds_until_the_limit_and_reuses_the_buffer() {

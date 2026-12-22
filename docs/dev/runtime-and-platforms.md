@@ -139,6 +139,38 @@
   無くなった接続から CONNECTION_CLOSE（F-187）。
 - ワーカースレッドは `runtime::block_on` を抜けた直後に `runtime::shutdown_thread()` を呼ぶ（残った接続タスクが
   スレッドローカルの破棄中に drop されると破棄済みの op テーブルに触れて abort する。B-118）。
+- スレッドの終わりに落ち得る値の drop（`impl Drop` と、そこから呼ぶプールへの返却・登録の解除・取り消し・数え）は、
+  スレッドローカルに `try_with` だけで触り、触れなかったときの扱いを決めてコメントに書く（タイマーは取り消さない・バッファは
+  解放する・カーネルが書き得るバッファは漏らす・数えない）。プール・タスクの列・利用者のスレッドローカルに残った値は、
+  スレッドローカルの破棄の中で落ちる。破棄の後に触ったときの動きは、std がスレッドローカルをどう持つかで違う
+  （`library/std/src/sys/thread_local`。rustc 1.99.1 で読んだ）:
+  - **ネイティブのスレッドローカル**（`target_thread_local`。Linux〈glibc・musl〉・FreeBSD・NetBSD・macOS・Windows〈MSVC〉）:
+    デストラクタのある値は、そのスレッドで初めて使った順の逆に破棄する（glibc の `__cxa_thread_atexit_impl`・それの無い
+    環境の std 自身の表。どちらも後から登録したものを先に）。値を持つ方を先に使っていれば、drop が触るランタイムの
+    スレッドローカルはもう無い。破棄済みの `with` は panic し、破棄の中の panic は abort
+    （`fatal runtime error: thread local panicked on drop`）。`try_with` は `Err` を返す。破棄の中で初めて触ったものは
+    その場で作られ、後で破棄される。デストラクタの無い値（`const` の `Cell<Copy>` など）は破棄されず、`with` は失敗しない
+  - **OS のキー**（ネイティブが無い環境。veil の対象では OpenBSD。`x86_64-pc-windows-gnu` も OpenBSD と同じく OS のキーで
+    持つが、veil は今そのターゲットをビルドしない）: 値は型によらずキーで持ち、破棄の間だけキーに印（1）を置いて、
+    終わったら空に戻す。破棄の**後**に触ると値を初期値で作り直し（`with` も `try_with` も成功する。作り直した値は後の回で
+    破棄されるか、回の上限を過ぎれば漏れる）、失敗するのはその値自身の破棄の**中**から触ったときだけ。ここでは
+    `try_with` は何も変えない
+
+  なので規則は: drop の経路は `try_with` にする（ネイティブで abort しない。std の `with` は `try_with` を呼び、`Err` なら
+  `panic_access_error` で panic するだけなので、平常の経路の機械語は変わらない）。作り直された値が前の中身を持っている
+  ことに頼らない（OS のキーの環境では、表・プール・リングが空で作り直される）。reactor の `block_on` は残ったタスクを落とさない（io_uring は落とす）ので、`shutdown_thread` を
+  呼ばないスレッドではタスクの中の値もここで落ちる。試験は `runtime::exit_order` の `exit_order_tests!` で、値を持つ
+  スレッドローカルをランタイムより先に使う順と後に使う順の両方を、普通に終わるスレッドで作り、両バックエンドで回す（B-729）。
+  破棄の順を手で決める試験は `Order::InMake` と `touch_holder`。ネイティブで破棄されないもの（デストラクタの無い値）の
+  `try_with` は、どの環境でも赤にできないので試験を足さない。
+- FreeBSD の AIO（`--features aio`）で Future が完了前に落ちて切り離した op は、完了 kevent を kqueue のループが受け取って
+  回収する。ループが止まった後（`shutdown_thread`）は誰も受け取らないので、reactor の `shutdown_tasks` がタスクを落とした
+  後で `reactor::aio::drain_detached` を呼び、終わった op を `aio_return` まで回収し、終わっていない op が残れば 1 ミリ秒ずつ
+  `server::cap_safe_sleep` で眠って `aio_error` で見直す（上限まで。ポーリングにするのは、FreeBSD のカーネルが AIO の完了の
+  期限つきの待ちを、プロセスのどの AIO の要求が終わっても渡した期限の全部で初めからやり直し、ほかのワーカーが AIO を終え
+  続けると上限で終わらないため。`std::thread::sleep` は capability mode で panic する）。待ちきれなかった op と、
+  表の破棄で残っている op（`Detached` と、結果の無い `Active`）は、表の `Drop` が aiocb とバッファを解放せずに漏らす
+  （aiocb は `aio_return` まで、バッファは op が終わるまでカーネルが参照する。B-730）。
 - 動的設定は ArcSwap とリロード経路の不変条件を維持する。`unsafe` は最小限で、拡大時は不変条件をコメントで明示する。
 - 設定の読み込み（`load_config`・`load_config_without_tls`）がプロセス全体の値（キャッシュの設定・`Server`・`Via`・`Alt-Svc`
   など）を書き換えるのは、失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）の後。読み込みの途中で使う値は引数で渡す

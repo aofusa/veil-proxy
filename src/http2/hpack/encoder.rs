@@ -313,6 +313,19 @@ impl Default for HpackEncoder {
 mod tests {
     use super::*;
 
+    /// B-729: エンコードした見出しの塊（出力のバッファをスレッドのプールから借りている）を、スレッドの終わりまで
+    /// スレッドローカルに持たせても、スレッドは abort せずに終わる（保持が先 = プールが先に破棄される順で、直す前は
+    /// abort した）
+    fn b729_encoded_block() -> EncodedHeaderBlock {
+        HpackEncoder::new(4096)
+            .encode(&[(&b":status"[..], &b"200"[..], false)])
+            .unwrap()
+    }
+    crate::runtime::exit_order::exit_order_tests!(
+        b729_encoded_block_at_thread_exit,
+        b729_encoded_block
+    );
+
     #[test]
     fn test_encode_indexed() {
         let encoder = HpackEncoder::new(4096);

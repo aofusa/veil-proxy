@@ -59,7 +59,7 @@ use std::task::{Context, Poll};
 
 use super::executor::{
     alloc_multishot_op, alloc_op, detach_op, remove_op, set_op_waker, submit_sqes,
-    take_multishot_cqe, take_op_result, with_ring, OpGuard,
+    take_multishot_cqe, take_op_result, try_with_ring, with_ring, OpGuard,
 };
 use super::ring::{
     IoUringBuf, IoUringRecvmsgOut, IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER, IORING_OP_RECVMSG,
@@ -953,7 +953,8 @@ impl Drop for MultishotUdpRecv {
                     // multishot RECVMSG）の完了/キャンセルを終えており、以後
                     // ring_ptr/buf_ptr を参照しない。unregister はベストエフォート
                     // （リング自体が後続で破棄される場合は失敗しても解放を続行する）。
-                    let _ = with_ring(|ring| ring.unregister_buf_ring(bgid));
+                    // B-729: リングが先に破棄されていたら登録の解除は要らない（閉じたリングと一緒に消えた）
+                    let _ = try_with_ring(|ring| ring.unregister_buf_ring(bgid));
                     unsafe {
                         libc::munmap(ring_ptr as *mut libc::c_void, ring_size);
                         libc::munmap(buf_ptr as *mut libc::c_void, buf_region_size);
@@ -962,8 +963,9 @@ impl Drop for MultishotUdpRecv {
             );
             self.user_data = 0;
         } else {
-            // in-flight op なし: 直ちに解放してよい。
-            let _ = with_ring(|ring| ring.unregister_buf_ring(self.bgid));
+            // in-flight op なし: 直ちに解放してよい。B-729: スレッドの終わりの破棄でリングが先に破棄されていたら
+            // 登録の解除は要らない
+            let _ = try_with_ring(|ring| ring.unregister_buf_ring(self.bgid));
             unsafe {
                 libc::munmap(self.ring_ptr as *mut libc::c_void, self.ring_size);
                 libc::munmap(self.buf_ptr as *mut libc::c_void, self.buf_region_size);
@@ -1306,4 +1308,53 @@ mod c2_tests {
         assert_eq!(u32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 3);
         assert_eq!(u32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 4);
     }
+}
+
+#[cfg(test)]
+mod b729_tests {
+    use super::super::executor::{cancel_op, init_executor, init_ring, poll_completions};
+    use super::*;
+    use crate::runtime::exit_order::exit_order_tests;
+    use std::net::UdpSocket;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    /// B-729: 受けの multishot（`MultishotUdpRecv`。バッファのリングを登録したまま、待ちの op は無い）を、スレッドの
+    /// 終わりまでスレッドローカルに持たせても、スレッドは abort せずに終わる。保持が先 = リングが先に破棄される順では、
+    /// 登録の解除はしない（リングと一緒に消えた。`try_with_ring`）。待ちの op の無い形は、multishot が ENOBUFS などで
+    /// 終わって張り直す前と同じで、試験では取り消して終わらせる。待ちの op がある形は `detach_op` が受け持つ
+    /// （`runtime` の `b729_pending_read_at_thread_exit`）。その後始末の閉包の `try_with_ring` は CQE を回収したとき
+    /// だけ走り、回収はリングを借りて行う（`poll_completions`）ので、リングが破棄された後には走らない
+    fn b729_multishot_recv() -> Option<(MultishotUdpRecv, UdpSocket)> {
+        if init_ring(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return None;
+        }
+        init_executor();
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let mut r = match MultishotUdpRecv::new(rx.as_raw_fd(), 4) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("multishot RECVMSG unavailable ({e}); skipping");
+                return None;
+            }
+        };
+        cancel_op(r.user_data);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.user_data != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled multishot RECVMSG did not finish"
+            );
+            let _ = submit_sqes();
+            poll_completions();
+            let _ = r.scan();
+            // 理由付き allow: 試験の待ち（取り消しの CQE はすぐ来る）
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Some((r, rx))
+    }
+    exit_order_tests!(b729_multishot_recv_at_thread_exit, b729_multishot_recv);
 }

@@ -210,6 +210,18 @@ impl Drop for SendBatch<'_> {
         if !self.armed || self.remaining == 0 {
             return;
         }
+        // B-729: スレッドの終わりのスレッドローカルの破棄の中ではリングか op の表が先に破棄されていることがある。
+        // そのときは取り消しを投げられず完了も待てないので、待たずに切り離す。生かすのは msghdr・iovec・アドレス・cmsg
+        // だけ（表があれば後始末の閉包として表に、表が無ければ `detach_op` が漏らす）。`iov_base` が指す送るデータは
+        // 呼び出し側のもので、ここでは守れない（取り消しも待ちもできない。B-225 の期限切れと同じ、受け入れた穴）。
+        // 製品はここへ来ない: SendBatch は HTTP/3 のタスクの中で await され、タスクは `DropTasks`・`shutdown_thread` が
+        // スレッドローカルの生きているうちに落とす
+        if !super::executor::ring_alive() {
+            for slot in self.inner.slots.iter_mut() {
+                slot.detach_keep_alive();
+            }
+            return;
+        }
         for slot in self.inner.slots.iter() {
             if slot.submitted {
                 cancel_op(slot.user_data);
@@ -321,4 +333,94 @@ impl Future for SendBatch<'_> {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod b729_tests {
+    use super::*;
+    use crate::runtime::exit_order::exit_order_tests;
+    use std::net::UdpSocket;
+    use std::os::unix::io::AsRawFd;
+    use std::task::Waker;
+
+    /// このスレッドのリングと実行器を用意する（io_uring を作れない環境では false）
+    fn ring() -> bool {
+        if super::super::executor::init_ring(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return false;
+        }
+        super::super::executor::init_executor();
+        true
+    }
+
+    /// 送るソケットと、宛先のソケット（同じ機械の UDP。受け取らないまま閉じる）
+    fn sockets() -> (UdpSocket, UdpSocket) {
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        (tx, rx)
+    }
+
+    /// 送るデータ（試験の間ずっと生きる。`iov_base` が指す）
+    fn entries(dest: std::net::SocketAddr) -> &'static [SendmmsgEntry<'static>] {
+        let data: &'static [u8] = Box::leak(vec![7u8; 32].into_boxed_slice());
+        Box::leak(
+            vec![SendmmsgEntry {
+                data,
+                seg_size: 32,
+                segments: 1,
+                dest,
+            }]
+            .into_boxed_slice(),
+        )
+    }
+
+    /// 一度 poll して SENDMSG を投げた（CQE はまだ回収していない）送りの束
+    struct HeldBatch {
+        _batch: SendBatch<'static>,
+        _sockets: (UdpSocket, UdpSocket),
+    }
+
+    /// B-729: 送りの束（`SendBatch`。取り消して完了を待つ drop）を、スレッドの終わりまでスレッドローカルに持たせても、
+    /// スレッドは abort せずに終わる。保持が先 = リングと op の表が先に破棄される順では、取り消しも待ちもできないので
+    /// 待たずに切り離す（`ring_alive()` の分岐。この分岐が無いと、待ちの `take_op_result` が破棄済みの op の表に `with`
+    /// で触れて abort する）。製品の束は HTTP/3 のタスクの中で await され、ここへは来ない
+    fn b729_send_batch() -> Option<HeldBatch> {
+        if !ring() {
+            return None;
+        }
+        let (tx, rx) = sockets();
+        // 束が借りる送りのセッションは試験の終わりまで生かす（束は 'static を借りる）
+        let send: &'static mut UringUdpSend =
+            Box::leak(Box::new(UringUdpSend::new(tx.as_raw_fd(), 2)));
+        let mut batch = send.send_batch(entries(rx.local_addr().expect("addr")));
+        assert!(Pin::new(&mut batch)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(batch.armed && batch.remaining == 1);
+        Some(HeldBatch {
+            _batch: batch,
+            _sockets: (tx, rx),
+        })
+    }
+    exit_order_tests!(b729_send_batch_at_thread_exit, b729_send_batch);
+
+    /// B-729: SENDMSG を投げたままの送りのセッション（`UringUdpSend`。製品では `URING_UDP_SEND` に置く）を、スレッドの
+    /// 終わりまでスレッドローカルに持たせても、スレッドは abort せずに終わる（drop の切り離しは `detach_op` で、op の表が
+    /// 先に破棄されていたら msghdr 等を漏らす）。投げたままにするため束は `forget` する（製品の束の drop は必ずスロットを
+    /// 空けるので、セッションの drop が切り離すのは束が漏れたときだけ）
+    fn b729_uring_udp_send() -> Option<(UringUdpSend, UdpSocket, UdpSocket)> {
+        if !ring() {
+            return None;
+        }
+        let (tx, rx) = sockets();
+        let mut send = UringUdpSend::new(tx.as_raw_fd(), 2);
+        let mut batch = send.send_batch(entries(rx.local_addr().expect("addr")));
+        assert!(Pin::new(&mut batch)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        std::mem::forget(batch);
+        assert!(send.slots.iter().any(|s| s.submitted));
+        Some((send, tx, rx))
+    }
+    exit_order_tests!(b729_uring_udp_send_at_thread_exit, b729_uring_udp_send);
 }
