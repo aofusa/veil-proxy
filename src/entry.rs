@@ -463,7 +463,10 @@ pub fn run_server(opts: ServerOptions) -> bool {
                     // ディスクキャッシュ/ログディレクトリは初回書き込み時に自動作成される
                     // 実装だが、unveil は不存在パスに対する効果を保証しないため、
                     // ここで事前に作成しておく（起動時コールドパスの同期 fs 操作）。
-                    if let Err(e) = std::fs::create_dir_all(p) {
+                    // 理由付き allow: 起動時、unveil と権限を落とす前（データプレーン外）
+                    #[allow(clippy::disallowed_methods)]
+                    let created = std::fs::create_dir_all(p);
+                    if let Err(e) = created {
                         warn!(
                             "unveil: failed to create directory '{}': {}",
                             p.display(),

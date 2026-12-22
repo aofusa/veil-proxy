@@ -1,7 +1,6 @@
 //! キャッシュエントリ
 
 use bytes::Bytes;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -161,16 +160,18 @@ impl CacheEntry {
     pub fn memory_body(&self) -> Option<&Bytes> {
         match &self.storage {
             CacheStorage::Memory(data) => Some(data),
-            _ => None,
+            #[cfg(all(test, feature = "cache", target_os = "linux"))]
+            CacheStorage::Disk(_) => None,
         }
     }
 
-    /// ディスクパスを取得
+    /// ディスクに置いた本文（F-355 の第 1 段では Linux の試験のビルドだけにある）
+    #[cfg(all(test, feature = "cache", target_os = "linux"))]
     #[inline]
-    pub fn disk_path(&self) -> Option<&PathBuf> {
+    pub(crate) fn disk_body(&self) -> Option<&Arc<super::disk::DiskBody>> {
         match &self.storage {
-            CacheStorage::Disk { path, .. } => Some(path),
-            _ => None,
+            CacheStorage::Disk(body) => Some(body),
+            CacheStorage::Memory(_) => None,
         }
     }
 
@@ -183,9 +184,11 @@ impl CacheEntry {
             size += name.len() + value.len();
         }
 
-        // ストレージサイズ
-        if let CacheStorage::Memory(data) = &self.storage {
-            size += data.len();
+        // ストレージサイズ（ディスクの本文は名前と同一性だけをメモリに持つ）
+        match &self.storage {
+            CacheStorage::Memory(data) => size += data.len(),
+            #[cfg(all(test, feature = "cache", target_os = "linux"))]
+            CacheStorage::Disk(_) => size += std::mem::size_of::<super::disk::DiskBody>(),
         }
 
         // オプショナルフィールド
@@ -224,8 +227,10 @@ impl CacheEntry {
 pub enum CacheStorage {
     /// インメモリキャッシュ（小さいレスポンス用、bytes::Bytes で参照カウント共有・ゼロコピー配信）
     Memory(Bytes),
-    /// ディスクキャッシュ（大きいレスポンス用）
-    Disk { path: PathBuf, size: u64 },
+    /// ディスクの層に置いた本文（大きいレスポンス用。F-355。最後の参照が落ちると層のスレッドがファイルを消す）。
+    /// 第 1 段では Linux の試験のビルドだけにある（第 2 段でデータプレーンへ配線するときに `cfg` を外す）
+    #[cfg(all(test, feature = "cache", target_os = "linux"))]
+    Disk(Arc<super::disk::DiskBody>),
 }
 
 impl CacheStorage {
@@ -233,7 +238,8 @@ impl CacheStorage {
     pub fn size(&self) -> u64 {
         match self {
             CacheStorage::Memory(data) => data.len() as u64,
-            CacheStorage::Disk { size, .. } => *size,
+            #[cfg(all(test, feature = "cache", target_os = "linux"))]
+            CacheStorage::Disk(body) => body.len(),
         }
     }
 }
@@ -331,12 +337,7 @@ mod tests {
     fn test_storage_size() {
         let memory = CacheStorage::Memory(vec![1, 2, 3, 4, 5].into());
         assert_eq!(memory.size(), 5);
-
-        let disk = CacheStorage::Disk {
-            path: PathBuf::from("/tmp/cache"),
-            size: 1000,
-        };
-        assert_eq!(disk.size(), 1000);
+        // ディスクの本文の大きさは層の試験（`cache::disk`）が見る
     }
 
     #[test]

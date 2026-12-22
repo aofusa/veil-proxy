@@ -452,6 +452,8 @@ mod tests {
 
     impl Drop for Plugins {
         fn drop(&mut self) {
+            // 理由付き allow: テストのフィクスチャの後片付け（ホットパス外）。
+            #[allow(clippy::disallowed_methods)]
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -463,6 +465,8 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
         std::fs::create_dir_all(&dir).unwrap();
         let one = |name: &str, wat: String| {
             let path = dir.join(format!("{name}.wat"));

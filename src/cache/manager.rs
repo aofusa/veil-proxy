@@ -4,7 +4,6 @@
 //! 配り（[`store_for`]）、要求の経路はルートの `[route.cache]` から借りて使う（B-494）。
 
 use super::config::CacheConfig;
-use super::disk::DiskCache;
 use super::entry::CacheEntry;
 use super::index::CacheIndex;
 use super::key::CacheKey;
@@ -23,17 +22,13 @@ pub struct StoreLimits {
 
 /// キャッシュマネージャー（ストア）
 ///
-/// インデックスと（試験だけで）ディスクキャッシュを持ちます。
+/// インデックスを持ちます（ディスクの層〈`cache::disk`〉はまだ持たない。F-355 の第 2 段で付ける）。
 /// スレッドセーフで、複数のワーカーから同時にアクセス可能です。
 pub struct CacheManager {
     /// 上限（ストアの見分け）
     limits: StoreLimits,
     /// キャッシュインデックス
     index: CacheIndex,
-    /// ディスクキャッシュ（試験だけが作る。データプレーンのストアは持たない。F-355）
-    disk: Option<DiskCache>,
-    /// これより大きい本文をディスクへ置く（ディスクの層があるときだけ使う）
-    memory_threshold: usize,
     /// 上限で保存を断った応答の数（掃除の周回が取り出してメトリクスへ足す。B-570）
     rejected: AtomicU64,
     /// 上限で断った応答のうち最大の大きさ（掃除の周回はこれが入るところまで減らす。B-570）
@@ -93,30 +88,10 @@ impl CacheManager {
         Self {
             limits,
             index: CacheIndex::new(),
-            disk: None,
-            memory_threshold: usize::MAX,
             rejected: AtomicU64::new(0),
             rejected_need: AtomicUsize::new(0),
             created_at: Instant::now(),
         }
-    }
-
-    /// ディスクの層を持つストア（試験だけ。ディスクの層はまだ本番に出せない。F-355）
-    #[cfg(test)]
-    pub(crate) fn with_disk(config: &CacheConfig) -> io::Result<Self> {
-        let mut store = Self::new(StoreLimits {
-            max_memory_size: config.max_memory_size,
-        });
-        if let Some(ref disk_path) = config.disk_path {
-            store.disk = Some(DiskCache::new(super::disk::DiskCacheConfig {
-                base_path: disk_path.clone(),
-                max_size: config.max_disk_size as u64,
-                extension: "cache".to_string(),
-                use_async_io: config.use_async_io,
-            })?);
-            store.memory_threshold = config.memory_threshold;
-        }
-        Ok(store)
     }
 
     /// 上限
@@ -142,8 +117,7 @@ impl CacheManager {
         }
     }
 
-    /// 応答を `policy` の設定で判定して保存する（試験用。ディスクへ置く本文は呼び出したスレッドで書く。データプレーンは
-    /// [`CacheManager::store_async`]）
+    /// 応答を `policy` の設定で判定して保存する（試験用。データプレーンは [`CacheManager::store_async`]）
     #[cfg(test)]
     pub(crate) fn store(
         &self,
@@ -156,17 +130,18 @@ impl CacheManager {
         let Some(prepared) = self.prepare(policy, status_code, headers, body, None) else {
             return false;
         };
-        if prepared.disk {
-            self.insert_disk(key, prepared)
-        } else {
-            self.insert_memory(key, prepared)
-        }
+        self.insert_memory(key, prepared)
+    }
+
+    /// 試験用: 作ったエントリをそのまま索引へ入れる（ディスクの層の試験が、ディスクのエントリの消え方を見る）
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn admit_for_test(&self, key: CacheKey, entry: CacheEntry) -> bool {
+        self.admit(key, entry)
     }
 
     /// データプレーンから応答を保存する。保存するか（状態・`Cache-Control`・`Vary`）は `route`（ルートの
-    /// `[route.cache]`）の設定で決め、ディスクへ置く本文は `offload` で書く（ワーカーのスレッドで同期の書き込みを
-    /// しない）。保存したら保存先（`"memory"`・`"disk"`。`veil_proxy_cache_stores_total` の `storage`）。ストアの上限に
-    /// 入らない応答は保存しない（`None`。B-570）。
+    /// `[route.cache]`）の設定で決める。保存したら保存先（`"memory"`。`veil_proxy_cache_stores_total` の `storage`。
+    /// ディスクの層〈`"disk"`〉は F-355 の第 2 段）。ストアの上限に入らない応答は保存しない（`None`。B-570）。
     ///
     /// B-491: 以前は全体のマネージャーの既定（`cacheable_statuses = [200, 301, 302, 304]`・`default_ttl_secs = 300`・
     /// 空の `key_headers`）で判定し、ルートの設定を見ていなかった。
@@ -180,14 +155,7 @@ impl CacheManager {
         vary_headers: Option<Vec<String>>,
     ) -> Option<&'static str> {
         let prepared = self.prepare(route, status_code, headers, body, vary_headers)?;
-        if !prepared.disk {
-            return self.insert_memory(key, prepared).then_some("memory");
-        }
-        // ディスクの層は試験のストアだけが持つ（offload の閉包へ移すためにここでだけ複製する）
-        let store = Arc::clone(self);
-        crate::runtime::offload::offload(move || store.insert_disk(key, prepared))
-            .await
-            .then_some("disk")
+        self.insert_memory(key, prepared).then_some("memory")
     }
 
     /// 保存してよい応答かを `policy` で判定し、保存する形に整える（[`normalize_for_store`]）。
@@ -249,15 +217,12 @@ impl CacheManager {
         });
 
         let (headers, body) = normalize_for_store(headers, body)?;
-        // ストレージ選択（ディスクはこのストアにあるときだけ。無ければメモリに）
-        let disk = self.disk.is_some() && body.len() > self.memory_threshold;
         Some(Prepared {
             status_code,
             headers,
             body,
             ttl,
             vary,
-            disk,
             stale_retention: policy.stale_retention_secs(),
         })
     }
@@ -276,41 +241,10 @@ impl CacheManager {
         self.admit(key, entry)
     }
 
-    /// 本文をディスクへ書いてから索引に載せる（同期の書き込み。データプレーンからは `offload` の中で呼ぶ）
-    // 理由付き allow: 索引の上限に入らなかった本文のファイルを消す（offload の閉包の中か試験。ディスクの層は試験だけ）
-    #[allow(clippy::disallowed_methods)]
-    fn insert_disk(&self, key: CacheKey, p: Prepared) -> bool {
-        use super::entry::CacheStorage;
-        let Some(ref disk) = self.disk else {
-            return false;
-        };
-        let path = match disk.write_sync(&key, &p.body) {
-            Ok(path) => path,
-            Err(_) => return false,
-        };
-        let size = p.body.len() as u64;
-        let entry = CacheEntry::with_vary(
-            p.status_code,
-            p.headers,
-            CacheStorage::Disk {
-                path: path.clone(),
-                size,
-            },
-            p.ttl,
-            p.vary,
-        )
-        .with_stale_retention(p.stale_retention);
-        let admitted = self.admit(key, entry);
-        if !admitted {
-            let _ = std::fs::remove_file(path);
-        }
-        admitted
-    }
-
     /// 索引へ入れる。入れるとストアの上限（`max_memory_size`）を超えるなら入れずに、断った数と大きさを記録して掃除の
     /// スレッドへ減らす周回を頼む（偽）。B-570: 以前は入れるときに上限を見ず、60 秒ごとの掃除までストアは際限なく
-    /// 大きくなった（クエリを変えた要求を送り続けるだけで増える）。同時に入れるワーカーは、それぞれ応答 1 つ分まで
-    /// 上限を超え得る
+    /// 大きくなった（クエリを変えた要求を送り続けるだけで増える）。上限は予約してから入れるので、同時に入れるワーカーが
+    /// いても超えない（F-355。以前は使用量を読んでから足したので、同時に入れるワーカーがそれぞれ応答 1 つ分まで超え得た）
     fn admit(&self, key: CacheKey, entry: CacheEntry) -> bool {
         match self.index.insert(key, entry, self.limits.max_memory_size) {
             Ok(()) => true,
@@ -342,20 +276,9 @@ impl CacheManager {
         self.rejected.swap(0, Ordering::Relaxed)
     }
 
-    /// エントリを削除
-    // 理由付き allow: キャッシュ無効化（purge 管理 API / 失効時）のコールドパス。ファイルを消すのはディスクの層を持つ
-    // ストア（試験だけ）のディスクのエントリだけで、データプレーンのストア（メモリだけ）は触らない
-    #[allow(clippy::disallowed_methods)]
+    /// エントリを削除（ディスクのエントリのファイルは、最後の参照が落ちたときに層のスレッドが消す。F-355）
     pub fn invalidate(&self, key: &CacheKey) {
-        // インデックスから削除
-        if let Some(entry) = self.index.remove(key) {
-            // ディスクファイルも削除
-            if let Some(path) = entry.disk_path() {
-                if self.disk.is_some() {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
+        self.index.remove(key);
     }
 
     /// パターンに一致するエントリを削除
@@ -371,9 +294,6 @@ impl CacheManager {
     ///
     /// 削除されたエントリ数
     pub fn invalidate_pattern(&self, pattern: &str) -> usize {
-        // ディスクキャッシュのクリーンアップは別途実行される
-        // (エントリ削除時にパスが失われるため、ここでは行わない)
-
         self.index.invalidate_pattern(pattern)
     }
 
@@ -404,22 +324,9 @@ impl CacheManager {
         self.index.evict_lru_to(low_water)
     }
 
-    /// ディスクエビクションを実行
-    pub fn evict_disk(&self) -> io::Result<usize> {
-        if let Some(ref disk) = self.disk {
-            let target = disk.max_size() * 9 / 10; // 90%
-            disk.evict_to_size(target)
-        } else {
-            Ok(0)
-        }
-    }
-
     /// 全エントリを削除
     pub fn clear(&self) -> io::Result<()> {
         self.index.clear();
-        if let Some(ref disk) = self.disk {
-            disk.clear()?;
-        }
         Ok(())
     }
 
@@ -475,9 +382,6 @@ impl CacheManager {
     pub fn purge_all(&self) -> usize {
         let n = self.index.len();
         self.index.clear();
-        if let Some(ref disk) = self.disk {
-            let _ = disk.clear();
-        }
         if n > 0 {
             crate::metrics::record_cache_eviction("purge", n);
         }
@@ -489,7 +393,8 @@ impl CacheManager {
         CacheStats {
             entries: self.index.len(),
             memory_usage: self.index.memory_usage(),
-            disk_usage: self.disk.as_ref().map(|d| d.current_size()).unwrap_or(0),
+            // ディスクの層はまだストアに付かない（F-355 の第 2 段）
+            disk_usage: 0,
             hits: self.index.hits(),
             misses: self.index.misses(),
             hit_rate: self.index.hit_rate(),
@@ -505,8 +410,6 @@ struct Prepared {
     body: Vec<u8>,
     ttl: u64,
     vary: Option<Vec<String>>,
-    /// 本文をディスクへ置く
-    disk: bool,
     /// 期限が切れてから残しておく期間（秒。B-492）
     stale_retention: u64,
 }
@@ -609,7 +512,6 @@ impl CacheStats {
 mod tests {
     use super::*;
     use crate::cache::key::CacheableMethod;
-    use tempfile::tempdir;
 
     fn create_test_config() -> CacheConfig {
         CacheConfig {
@@ -741,32 +643,6 @@ mod tests {
 
         manager.invalidate(&key);
         assert!(manager.get(&key).is_none());
-    }
-
-    #[test]
-    fn test_with_disk_cache() {
-        let dir = tempdir().unwrap();
-        let config = CacheConfig {
-            enabled: true,
-            // 索引（ディスクのエントリのメタデータも数える。B-570）が入る大きさ。本文は memory_threshold でディスクへ
-            max_memory_size: 64 * 1024,
-            memory_threshold: 10,
-            disk_path: Some(dir.path().to_path_buf()),
-            max_disk_size: 1024 * 1024,
-            ..Default::default()
-        };
-
-        let manager = CacheManager::with_disk(&config).unwrap();
-
-        let key = create_test_key("/large");
-        let headers = vec![];
-        let large_body = vec![0u8; 1000]; // memory_thresholdより大きい
-
-        let stored = manager.store(&config, key.clone(), 200, headers, large_body);
-        assert!(stored);
-
-        let entry = manager.get(&key);
-        assert!(entry.is_some());
     }
 
     #[test]
@@ -996,17 +872,19 @@ mod tests {
         }
     }
 
-    /// ディスクへ置く応答も `store_async` で保存できる（書き込みは offload。テストではその場で走る）
+    /// `disk_path` と `memory_threshold` を書いたルートの応答も、閾値より大きい本文をメモリに置く（ディスクの層は
+    /// まだストアに付かない。F-355 の第 1 段。B-494 の警告のとおり）
     #[test]
-    fn store_async_writes_disk_entries() {
-        let dir = tempdir().unwrap();
+    fn store_async_keeps_large_bodies_in_memory() {
         let config = CacheConfig {
             enabled: true,
-            disk_path: Some(dir.path().to_path_buf()),
+            disk_path: Some(std::path::PathBuf::from("/nonexistent/veil-f355")),
             memory_threshold: 4,
             ..Default::default()
         };
-        let manager = Arc::new(CacheManager::with_disk(&config).unwrap());
+        let manager = Arc::new(CacheManager::new(StoreLimits {
+            max_memory_size: config.max_memory_size,
+        }));
         let key = create_test_key("/big");
         let stored = futures::executor::block_on(manager.store_async(
             &config,
@@ -1016,14 +894,14 @@ mod tests {
             b"0123456789".to_vec(),
             None,
         ));
-        assert_eq!(stored, Some("disk"));
+        assert_eq!(stored, Some("memory"));
         let entry = manager.get(&key).unwrap();
-        let path = entry.disk_path().unwrap();
-        // 理由付き allow: テストの検証（データプレーンの外）
-        #[allow(clippy::disallowed_methods)]
-        let written = std::fs::read(path).unwrap();
-        assert_eq!(written, b"0123456789");
+        assert_eq!(
+            entry.memory_body().map(|b| &b[..]),
+            Some(&b"0123456789"[..])
+        );
         assert_eq!(header(&entry, "content-length"), Some(&b"10"[..]));
+        assert_eq!(manager.stats().disk_usage, 0);
     }
 
     #[test]

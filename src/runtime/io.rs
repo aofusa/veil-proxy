@@ -594,6 +594,8 @@ impl OpenOptions {
     ///
     /// B-621: 静的配信はここを使わない（ルートのハンドルの下だけを開く。`cache::root`）。以前の、パスで静的ルートを
     /// 選んで開く分岐は消した
+    // 理由付き allow: 開くのは offload の中
+    #[allow(clippy::disallowed_methods)]
     pub async fn open(self, path: impl AsRef<std::path::Path>) -> io::Result<File> {
         let path = path.as_ref().to_path_buf();
         let opened = crate::runtime::offload::offload(move || self.inner.open(&path)).await;

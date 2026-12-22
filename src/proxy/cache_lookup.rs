@@ -428,25 +428,15 @@ pub(crate) fn write_h1_stale<'a>(
     })
 }
 
-/// 当たりの応答の本文。メモリのエントリは写さずに返し、ディスクのエントリは offload で読む（読めなければ `None`）。
-/// 304 は空
+/// 当たりの応答の本文。メモリのエントリを写さずに返す（304 は空）。`None` なら呼び出し側は上流から取り直す。
+///
+/// データプレーンのストアはメモリのエントリだけを持つ。ディスクのエントリの当たりの経路は、F-355 の第 2 段で
+/// プロトコルごとに足す（以前ここにあった、`offload` で全部を読む経路は、本番のストアに届かなかった）
 pub(crate) async fn hit_body(hit: &CacheHit) -> Option<Bytes> {
     if hit.not_modified {
         return Some(Bytes::new());
     }
-    if let Some(body) = hit.entry.memory_body() {
-        return Some(body.clone());
-    }
-    let path = hit.entry.disk_path()?.to_path_buf();
-    // 理由付き allow: 同期 FS は offload 閉包内（専用ワーカースレッド）で実行され、イベントループを塞がない。
-    #[allow(clippy::disallowed_methods)]
-    match crate::runtime::offload::offload(move || std::fs::read(path)).await {
-        Ok(data) => Some(Bytes::from(data)),
-        Err(e) => {
-            error!("Failed to read disk cache file: {}", e);
-            None
-        }
-    }
+    hit.entry.memory_body().cloned()
 }
 
 #[cfg(all(test, feature = "cache"))]

@@ -384,6 +384,8 @@ fn writer() -> Option<SyncSender<(String, String)>> {
                         "/dev/stdout" => std::io::stdout().write_all(line.as_bytes()),
                         "/dev/stderr" => std::io::stderr().write_all(line.as_bytes()),
                         _ => {
+                            // 理由付き allow: ファイルを開くのは書き込みのスレッド（veil-accesslog）の中だけ（データプレーン外）
+                            #[allow(clippy::disallowed_methods)]
                             let f = match files.get_mut(&path) {
                                 Some(f) => f,
                                 None => match std::fs::OpenOptions::new()
