@@ -378,6 +378,8 @@ mod tests {
     /// 本体キャッシュに無い本体は、メタデータと同じ fd から読み、メタデータと本体が同じ版になること（B-349）。
     /// 差し替え（`mv`）でも、同じ inode のままの上書き（`cp`）でも、返す大きさと中身が揃う
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn content_miss_reopens_and_returns_one_version() {
         let (dir, root) = test_root();
         let ofc = test_ofc();
@@ -544,6 +546,8 @@ mod tests {
     /// エントリの fd と大きさが同じ版のままであること（B-348）
     #[cfg(unix)]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn content_path_keeps_an_fd_in_the_open_file_cache_entry() {
         use std::os::unix::fs::FileExt;
         let (dir, root) = test_root();
@@ -734,6 +738,8 @@ mod tests {
     /// `/private/var/...`〉・ルートを指すリンクを通るパスで書いたものは断る。B-621 の 4 回目）
     #[cfg(unix)]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn a_route_never_opens_outside_its_own_root() {
         let dir = tempdir().unwrap();
         // ルートの実体のパス（中を指す絶対リンクはこれで書く）
@@ -781,6 +787,8 @@ mod tests {
     /// ハンドルごとに別のエントリになる
     #[cfg(unix)]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn nested_root_link_cannot_escape_through_outer_root() {
         let (dir, outer) = test_root();
         let nested_dir = dir.path().join("nested");
@@ -894,6 +902,8 @@ mod tests {
 
     /// ディレクトリを指す名前を渡すと `Directory` が返り、本体は読まれないこと。
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn directory_returns_without_reading_body() {
         let (dir, root) = test_root();
         std::fs::create_dir(dir.path().join("subdir")).unwrap();

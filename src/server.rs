@@ -547,22 +547,12 @@ fn sweep_cache_stores() {
             record_cache_eviction("lru", lru_count);
         }
 
-        // 3. ディスクキャッシュのクリーンアップ（データプレーンのストアはディスクの層を持たない。F-355）
-        match store.evict_disk() {
-            Ok(disk_count) if disk_count > 0 => {
-                debug!("Cache cleanup: evicted {} disk entries", disk_count);
-                record_cache_eviction("disk", disk_count);
-            }
-            Err(e) => {
-                warn!("Cache disk cleanup error: {}", e);
-            }
-            _ => {}
-        }
+        // ディスクの層（F-355）はまだストアに付かない。付いたら、層ごとの予約と掃除をここへ足す（第 2 段）
 
         total.accumulate(&store.stats());
     }
 
-    // 4. メトリクスを更新（全部のストアの合計）
+    // 3. メトリクスを更新（全部のストアの合計）
     update_cache_size_metrics(&total);
 }
 

@@ -674,6 +674,8 @@ fn dated_log_path(base: &std::path::Path, day: u32) -> std::path::PathBuf {
 
 /// ログファイルを追記用に開く（無ければ作る）。FreeBSD の capability mode では、起動時に登録した親ディレクトリの
 /// fd から開く（B-344）。
+// 理由付き allow: ログを開くのは書き込みのスレッド（日付の切り替え）と起動時だけ（データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn open_log_append(path: &std::path::Path) -> io::Result<std::fs::File> {
     #[cfg(target_os = "freebsd")]
     if let Some(res) = crate::security::capsicum::open_log_file_append(path) {

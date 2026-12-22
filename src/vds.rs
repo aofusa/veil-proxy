@@ -1364,6 +1364,8 @@ mod tests {
     /// いる設定はプロセスで 1 つなので、子プロセスで確かめる。待ち合わせは試験の差し込み口で行い、眠って待たない
     #[cfg(all(target_os = "linux", feature = "http2"))]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn reload_waits_while_a_snapshot_is_being_applied() {
         const CHILD_ENV: &str = "VEIL_B622_APPLY_CHILD";
         if let Ok(base) = std::env::var(CHILD_ENV) {
@@ -1477,6 +1479,8 @@ mod tests {
     /// 子プロセスで確かめる
     #[cfg(all(target_os = "linux", feature = "http2"))]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn a_panicking_apply_restores_the_overlay() {
         const CHILD_ENV: &str = "VEIL_B622_PANIC_CHILD";
         if let Ok(base) = std::env::var(CHILD_ENV) {
@@ -1615,6 +1619,8 @@ mod tests {
     /// `--features full,api` でこの試験を回す）
     #[cfg(all(target_os = "linux", feature = "http2"))]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn overrides_and_the_library_hook_cannot_bypass_the_served_file_roots() {
         const CHILD_ENV: &str = "VEIL_B657_HOOK_CHILD";
         if let Ok(base) = std::env::var(CHILD_ENV) {
@@ -1740,6 +1746,8 @@ mod tests {
     /// 限られなかった。オーバーレイ・許可はプロセスで 1 つなので、子プロセスで確かめる（Landlock そのものは要らない）
     #[cfg(all(target_os = "linux", feature = "http2"))]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn every_load_is_limited_while_the_overlay_supplies_routes() {
         const CHILD_ENV: &str = "VEIL_B657_LOAD_CHILD";
         if let Ok(base) = std::env::var(CHILD_ENV) {

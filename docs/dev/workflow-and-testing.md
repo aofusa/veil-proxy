@@ -33,6 +33,13 @@
   doc の 2 か所が落ちたまま CI に見えていなかった）。
 - [clippy.toml](../../clippy.toml) の `disallowed-methods` がホットパスのブロッキングを検出する。正当な利用（offload 閉包内・
   専用スレッド・起動/リロード・テスト）は理由コメント付きの個別 `#[allow(clippy::disallowed_methods)]` で明示する。
+  ファイルを作る・名前を変える・消す同期の操作（`std::fs::{rename, create_dir, create_dir_all, remove_dir_all}`・
+  `std::fs::OpenOptions::open`）も対象（F-355。プロキシのキャッシュのディスクの層は、層のスレッドだけがファイルを触る）。
+  リストに足すときは、全部の feature 組と OS 別のコード（`cfg(windows)`・`cfg(target_os = "openbsd")` 等。Linux の clippy では
+  見えず、夜間の Windows・macOS の clippy や VM で初めて落ちる）の呼び出しを grep で拾い、同じ形で allow する。
+- 段に分けて入れる機能の、まだ試験からしか届かないモジュールは、`#[cfg(all(test, …))]` で試験のビルドだけに置く
+  （`allow(dead_code)`・使われない公開で警告を消さない。次の段が配線するときに `test` を外す。F-355）。feature に依る
+  モジュールならその feature も条件に入れる（`--no-default-features` の clippy だけが落ちる）。
 - 依存追加は慎重に。`ftlog` のレベル・頻度は既存に揃える。
 
 ## 作業フロー
@@ -233,6 +240,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 文書とメッセージの検査（CI の `messages` のジョブ。cargo は要らない）: `python3 tools/lint/check-messages.py`・
   `python3 tools/lint/check-user-docs.py`・`python3 tools/lint/check-agents-md.py`（`AGENTS.md` の憲章が変わっていないこと・
   `## ディレクトリ構成` の中身・`AGENTS.md` と `docs/dev/` の相対リンク）。
+- 上限を「一瞬も超えない」ことの試験は、見張りのスレッドが数を読み続けるだけでは足りない（先に読んで確かめ、足してから
+  戻す形の窓は数 ns で、見張りは見つけられずに通った。F-355 の変異）。予約の関数だけを複数のスレッドで回し続け、各スレッドが
+  自分の予約の直後に数を見る試験を別に置く（断られるだけの大きさと、2 つは入らない大きさの両方）。
 
 ## 計測の原則（交互 A/B）
 

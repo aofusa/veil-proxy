@@ -716,6 +716,8 @@ mod tests {
     /// `..data` を付け替えたら、差し替え先の mtime が古くてもリロードする。
     #[cfg(unix)]
     #[test]
+    // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
+    #[allow(clippy::disallowed_methods)]
     fn check_and_reload_follows_k8s_secret_symlink_swap_with_older_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let v1 = dir.path().join("..2026_10_12_01");

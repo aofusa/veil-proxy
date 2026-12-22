@@ -482,6 +482,8 @@ fn shutdown_on(current: &Current, timeout: Duration) -> bool {
 ///
 /// FreeBSD の capability mode では絶対パスの `open` ができないため、`cap_enter` 前に登録した
 /// 親ディレクトリ fd から開く（F-178。`security::capsicum::open_access_log_append`）。
+// 理由付き allow: アクセスログを開くのは書き込みのスレッドと起動時だけ（データプレーン外）
+#[allow(clippy::disallowed_methods)]
 fn open_log_file(path: &str) -> io::Result<std::fs::File> {
     #[cfg(target_os = "freebsd")]
     if let Some(res) = crate::security::capsicum::open_access_log_append(std::path::Path::new(path))
