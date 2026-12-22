@@ -1227,15 +1227,13 @@ fn padded_data(g: &mut Inner, stream_id: u32, end_stream: bool, mut payload: Vec
                 // 下の `stream_data` は、中身を捨てて接続ウィンドウだけ返す
                 refuse_overrun(st, stream_id, &mut g.out, &g.fenc);
             } else {
-                st.recv_unacked += overhead;
-                st.recv_delivered += overhead;
                 if st.recv_delivered >= STREAM_RECV_WINDOW / 2 {
                     credit_stream(st, stream_id, &mut g.out, &g.fenc);
                 }
             }
         }
     }
-    g.conn_recv_delivered += overhead;
+    let _ = overhead;
     stream_data(g, stream_id, end_stream, data);
 }
 
