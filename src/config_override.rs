@@ -796,4 +796,12 @@ mod tests {
         let v = apply_list("[server]\nthreads = 1\n", &ovs);
         assert_eq!(v["server"]["threads"].as_integer(), Some(8));
     }
+
+    // B-779: 上書きの値（秘密を含み得る。環境変数からも来る）を、誤りの文に出さない
+    #[test]
+    fn b779_override_parse_error_does_not_echo_the_value() {
+        let e = ConfigOverride::parse("admin.secret = [\"veil-b779-marker\"").unwrap_err();
+        assert!(!e.contains("veil-b779-marker"), "{e}");
+        assert!(e.starts_with("admin.secret: "), "{e}");
+    }
 }

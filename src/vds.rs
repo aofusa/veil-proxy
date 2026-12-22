@@ -2964,4 +2964,104 @@ mod tests {
         let ov = resources_to_overlay(&[], 5, &[]).unwrap();
         assert_eq!(ov["route"].as_array().unwrap().len(), 0);
     }
+
+    /// B-779: 設定ファイルが壊れている間の適用の誤りは、ファイルの中身（目印）を、NACK・管理 API・ログのどの文にも
+    /// 出さない。以前は toml の `Display`（誤りの行の原文つき）や serde の文（値つき）がそのまま出た。制御プレーンが
+    /// 送った文字列は切り詰めて 1 行にする。状態はプロセスで 1 つなので 1 本の試験で確かめる
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn b779_error_texts_carry_no_file_content_and_bounded_remote_strings() {
+        const MARKER: &str = "veil-b779-marker";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let empty = || toml::Value::Table(toml::Table::new());
+        // (設定ファイル, message() にも目印が出ない誤りか, NACK の文の始まり)
+        let cases = [
+            // 構文: 閉じ忘れの文字列
+            (
+                format!("[admin]\nsecret = \"{MARKER}\n"),
+                true,
+                "config file parse error at line 2 column ",
+            ),
+            // 型: 誤りの行のコメントに目印
+            (
+                format!("[server]\nthreads = true # {MARKER}\n"),
+                true,
+                "config file is invalid at line 2 column 11",
+            ),
+            // 型: 値そのものが目印（運用者のログの message() は値を含むので、ログは確かめない）
+            (
+                format!("[server]\nthreads = \"{MARKER}\"\n"),
+                false,
+                "config file is invalid at line 2 column 11",
+            ),
+        ];
+        for (text, check_log, want) in cases {
+            std::fs::write(&path, &text).unwrap();
+            // NACK の文（手伝いのスレッドの適用と同じ関数。空のオーバーレイは何も差し替えない）
+            let nack = apply_overlay_file_side(empty(), &path).unwrap_err();
+            assert!(!nack.contains(MARKER), "NACK: {nack}");
+            assert!(nack.starts_with(want), "NACK: {nack}");
+            // 管理 API の文
+            record_rejected("v1", &nack);
+            let admin = status_json();
+            assert!(!admin.contains(MARKER), "admin: {admin}");
+            assert!(admin.contains(want), "admin: {admin}");
+            if !check_log {
+                continue;
+            }
+            // ログの文（SIGHUP のリロード・`[vds]` の読み込み・`veil -t`。起動も同じ読み込み）
+            let prefix = format!("{}:2:", path.display());
+            for log in [
+                crate::config::reload_config(&path).unwrap_err().to_string(),
+                load_vds_config(&path).map(|_| ()).unwrap_err().to_string(),
+                crate::config::test_config_file(&path)
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(!log.contains(MARKER), "log: {log}");
+                assert!(log.starts_with(&prefix), "log: {log}");
+                assert!(!log.contains('\n'), "log: {log:?}");
+            }
+        }
+
+        // 制御プレーンが送った文字列: 長さを切り、制御文字をエスケープする（ログの行を増やさせない）
+        std::fs::write(
+            &path,
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n",
+        )
+        .unwrap();
+        let evil = format!("x\nFAKE LOG LINE\u{1b}[31m{}", "y".repeat(5000));
+        let bounded = |what: &str, e: &str| {
+            assert!(
+                !e.contains('\n') && !e.contains('\u{1b}'),
+                "{what}: control characters: {e:?}"
+            );
+            assert!(e.len() < 300, "{what}: {} bytes", e.len());
+        };
+        let e = resources_to_overlay(&[json!({"@type": evil})], 10, &[]).unwrap_err();
+        assert!(e.contains("unknown @type 'x\\nFAKE"), "{e}");
+        bounded("@type", &e);
+        // 検査の誤り（設定の読み直しを通る）: IP の一覧とルートの上流の URL
+        for snapshot in [
+            json!({"@type": TYPE_RUNTIME, "security": {"blocked_ips": [evil.clone()]}}),
+            json!({"@type": TYPE_ROUTE, "conditions": {"path": evil.clone()},
+                   "action": {"type": "Proxy", "url": evil.clone()}}),
+        ] {
+            let overlay = resources_to_overlay(&[snapshot], 10, &all_runtime_keys()).unwrap();
+            let e = apply_overlay_file_side(overlay, &path).unwrap_err();
+            assert!(e.contains("FAKE LOG LINE"), "{e}");
+            bounded("validation", &e);
+        }
+        // NACK と管理 API の全体の上限（gRPC の相手の文のような、そのほかの長い文）
+        record_rejected("v1", &format!("a\nb{}", "z".repeat(5000)));
+        let last = status().unwrap().last_error.unwrap();
+        assert!(last.len() <= 1024, "{} bytes", last.len());
+        assert!(last.starts_with("a\\nb") && last.ends_with("..."), "{last}");
+        record_connection(false, Some(format!("c\nd{}", "w".repeat(5000))));
+        let last = status().unwrap().last_error.unwrap();
+        assert!(last.len() <= 1024, "{} bytes", last.len());
+        assert!(last.starts_with("c\\nd"), "{last}");
+    }
 }
