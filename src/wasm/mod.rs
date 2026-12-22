@@ -119,9 +119,23 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
 
 /// 適合度テスト用の `Engine` を構築する（async host functions を使うため
 /// `async_support(true)` のみ必要）。
+///
+/// OpenBSD では、製品のエンジン（`registry.rs` の `create_engine`）と同じ 2 点を入れる（B-828）: Pulley（ネイティブのコードを
+/// 実行しない）と、`MAP_STACK` 付きのファイバーのスタック。素の設定のままだと、ファイバーへ切り替えた所でカーネルに SIGSEGV で
+/// 止められ、試験のバイナリごと落ちる（B-52・B-634）。割り当ては既定の OnDemand のままにする（`with_host_stack` は
+/// プーリングでは効かない）。
 pub fn build_conformance_test_engine() -> anyhow::Result<wasmtime::Engine> {
     let mut config = wasmtime::Config::new();
     config.async_support(true);
+    #[cfg(target_os = "openbsd")]
+    {
+        config.target(if cfg!(target_pointer_width = "64") {
+            "pulley64"
+        } else {
+            "pulley32"
+        })?;
+        config.with_host_stack(std::sync::Arc::new(openbsd_stack::MapStackCreator));
+    }
     wasmtime::Engine::new(&config)
 }
 
