@@ -217,7 +217,7 @@ fn files_are_0600_and_directories_0700() {
         assert_eq!(mode_of(&t.gen_dir().join(&s)), 0o700, "{s}");
     }
     // 書きかけも 0600
-    let mut w = t.begin(Some(10_000), 2).unwrap();
+    let mut w = t.t.begin(Some(10_000), 2).unwrap();
     w.append(Bytes::from(body(4000, 2))).unwrap();
     t.flush(false);
     let temp = t.gen_dir().join(format!("01/.w-{:016x}", w.id()));
@@ -582,11 +582,11 @@ fn refused_reservations_roll_back() {
         .map(|k| put(t.t, k, &body(8000, k as u8), true).unwrap())
         .collect();
     assert_eq!(usage(&t), (16 * PAGE, 8, 0));
-    assert_eq!(t.begin(Some(1), 100).err(), Some(Skip::Reserve));
+    assert_eq!(t.t.begin(Some(1), 100).err(), Some(Skip::Reserve));
     assert_eq!(usage(&t), (16 * PAGE, 8, 0));
     assert_eq!(t.take_need(), PAGE);
     // 長さの分からない本文は書くときに予約する
-    let mut w = t.begin(None, 101).unwrap();
+    let mut w = t.t.begin(None, 101).unwrap();
     assert_eq!(usage(&t), (16 * PAGE, 9, 0));
     assert_eq!(w.append(Bytes::from_static(b"x")), Err(Skip::Reserve));
     drop(w);
@@ -604,7 +604,7 @@ fn refused_reservations_roll_back() {
 #[test]
 fn abort_releases_the_reservation_and_deletes_the_temp() {
     let t = tier(1 << 20);
-    let mut w = t.begin(Some(10_000), 1).unwrap();
+    let mut w = t.t.begin(Some(10_000), 1).unwrap();
     w.append(Bytes::from(body(6000, 1))).unwrap();
     t.flush(false);
     let gen = t.generation().to_owned();
@@ -617,7 +617,7 @@ fn abort_releases_the_reservation_and_deletes_the_temp() {
     t.settle();
     assert_eq!(usage(&t), (0, 0, 0));
     assert!(files_under(&t.root()).is_empty());
-    assert!(t.begin(Some(1), 1).is_ok());
+    assert!(t.t.begin(Some(1), 1).is_ok());
 }
 
 /// 作る・書く・名前を変えるのに失敗した書き込みは公開せず、予約を全部返し、ファイルを残さず、しばらくディスクを使わない
@@ -636,7 +636,7 @@ fn failed_writes_release_everything_and_back_off() {
         assert!(files_under(&t.root()).is_empty(), "{op:?}");
         assert_eq!(t.errors(op), 1, "{op:?}");
         assert!(!t.is_ready());
-        assert_eq!(t.begin(Some(1), 8).err(), Some(Skip::Backoff));
+        assert_eq!(t.t.begin(Some(1), 8).err(), Some(Skip::Backoff));
         assert_eq!(t.skipped(Skip::Backoff), 1);
     }
 }
@@ -668,7 +668,7 @@ fn a_failed_write_that_cannot_be_deleted_stays_charged() {
         return;
     }
     let t = tier(1 << 20);
-    let mut w = t.begin(Some(100_000), 1).unwrap();
+    let mut w = t.t.begin(Some(100_000), 1).unwrap();
     w.append(Bytes::from(body(5000, 1))).unwrap();
     t.flush(false);
     // 書けないシャード（名前を消せない。開いてある書きかけには書ける）
@@ -718,7 +718,7 @@ fn unlink_is_retried_without_new_jobs() {
 fn no_partial_file_is_ever_visible() {
     let t = tier(1 << 20);
     let data = body(20_000, 9);
-    let mut w = t.begin(Some(20_000), 1).unwrap();
+    let mut w = t.t.begin(Some(20_000), 1).unwrap();
     let id = w.id();
     w.append(Bytes::copy_from_slice(&data[..12_000])).unwrap();
     t.flush(false);
@@ -748,21 +748,21 @@ fn no_partial_file_is_ever_visible() {
 #[test]
 fn a_wrong_length_is_not_published() {
     let t = tier(1 << 20);
-    let mut w = t.begin(Some(10_000), 1).unwrap();
+    let mut w = t.t.begin(Some(10_000), 1).unwrap();
     w.append(Bytes::from(body(6000, 1))).unwrap();
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
     assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
-    let w = t.begin(None, 2).unwrap();
+    let w = t.t.begin(None, 2).unwrap();
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
     assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
     // 長さを超えて渡そうとすると断る
-    let mut w = t.begin(Some(10), 3).unwrap();
+    let mut w = t.t.begin(Some(10), 3).unwrap();
     assert_eq!(w.append(Bytes::from(body(11, 1))), Err(Skip::TooLarge));
     drop(w);
     t.settle();
@@ -777,7 +777,7 @@ fn a_body_with_a_refused_chunk_is_never_published() {
     let mut l = limits(1 << 20);
     l.queue_max = 8192;
     let t = start(tempfile::tempdir().unwrap(), l);
-    let mut w = t.begin(None, 1).unwrap();
+    let mut w = t.t.begin(None, 1).unwrap();
     w.append(Bytes::from(body(100, 1))).unwrap();
     assert_eq!(w.append(Bytes::from(body(9000, 2))), Err(Skip::Busy));
     // 同じ理由を返し続け、数えるのは 1 回だけ
@@ -880,22 +880,22 @@ fn single_flight_and_skip_reasons() {
     let mut l = limits(1 << 20);
     l.queue_max = 8192;
     let t = start(tempfile::tempdir().unwrap(), l);
-    let w1 = t.begin(Some(100), 5).unwrap();
-    assert_eq!(t.begin(Some(100), 5).err(), Some(Skip::InFlight));
+    let w1 = t.t.begin(Some(100), 5).unwrap();
+    assert_eq!(t.t.begin(Some(100), 5).err(), Some(Skip::InFlight));
     drop(w1);
     t.settle();
-    drop(t.begin(Some(100), 5).unwrap());
+    drop(t.t.begin(Some(100), 5).unwrap());
     assert_eq!(
-        t.begin(Some((1 << 20) / 8 + 1), 6).err(),
+        t.t.begin(Some((1 << 20) / 8 + 1), 6).err(),
         Some(Skip::TooLarge)
     );
-    let mut w = t.begin(None, 6).unwrap();
+    let mut w = t.t.begin(None, 6).unwrap();
     assert_eq!(
         w.append(Bytes::from(vec![0u8; (1 << 20) / 8 + 1])),
         Err(Skip::TooLarge)
     );
     drop(w);
-    let mut w = t.begin(None, 7).unwrap();
+    let mut w = t.t.begin(None, 7).unwrap();
     assert_eq!(w.append(Bytes::from(vec![0u8; 9000])), Err(Skip::Busy));
     assert_eq!(w.sent(), 0);
     drop(w);
@@ -1069,13 +1069,13 @@ fn release_entries_drops_them_on_the_tier_thread() {
 fn stop_deletes_this_generation() {
     let t = tier(1 << 20);
     let b = put(t.t, 1, &body(5000, 1), true).unwrap();
-    let mut w = t.begin(Some(100_000), 9).unwrap();
+    let mut w = t.t.begin(Some(100_000), 9).unwrap();
     w.append(Bytes::from(body(40_000, 2))).unwrap();
     t.flush(false);
     assert!(t.stop(Instant::now() + Duration::from_secs(10)));
     assert_eq!(names_in(&t.root()), vec![".lock".to_owned()]);
     assert!(b.open().is_err());
-    assert_eq!(t.begin(Some(1), 3).err(), Some(Skip::NotReady));
+    assert_eq!(t.t.begin(Some(1), 3).err(), Some(Skip::NotReady));
     // 止めた後に落としても何も起きない
     drop((w, b));
     let dir = t.into_dir();
