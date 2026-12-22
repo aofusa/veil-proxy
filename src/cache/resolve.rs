@@ -13,7 +13,8 @@
 //! - **Windows**: 正規化したルートの下で、正規化したパスを名前で開く（以前と同じ。B-623）。
 //!
 //! カーネルが断ったリンク（ルートの中を指す絶対シンボリックリンク `current -> /srv/www/releases/5` は
-//! `RESOLVE_BENEATH`・`O_RESOLVE_BENEATH` が断り、1 段ずつ開く OS はどのリンクでも `O_NOFOLLOW` が断る）は、そのときだけ
+//! `RESOLVE_BENEATH`・`O_RESOLVE_BENEATH` が断り、1 段ずつ開く OS はどのリンクでも `O_NOFOLLOW` が断る）と、
+//! Linux で `EAGAIN` がやり直しの後も続いたもの（リンクの形に依らない。B-753）は、そのときだけ
 //! **fd からリンクを解決する経路**（unix の `resolve_beneath`。B-621 の 3 回目）で開き直す: ルートの fd から名前を 1 つずつ
 //! `O_NOFOLLOW` で開き、リンクに当たったら、そのリンクのあるディレクトリの fd から `readlinkat` で先を読んで残りの前へ
 //! つなぐ。`..` は開いたディレクトリの fd の積み重ねを 1 つ戻す（ルートより上へは出ない）。絶対の先は、ルートを開いたときに
@@ -324,7 +325,8 @@ mod unix {
 
     /// ルートの fd `root` の下の `rel` を、ディレクトリの fd に対する `*at()` だけで開く（B-621 の 3 回目。fd からリンクを
     /// 解決する経路）。カーネルの封じ込め（`openat2` の `RESOLVE_BENEATH`・FreeBSD の `O_RESOLVE_BENEATH`）がリンクを
-    /// 断ったとき、1 段ずつ開く OS でリンクに当たったときに呼ぶ（offload の中。設定の読み込みの検査も同じ関数で確かめる）。
+    /// 断ったとき・`openat2` の `EAGAIN` がやり直しの後も続いたとき（`linux::retry_races`。B-753）・1 段ずつ開く OS でリンクに
+    /// 当たったときに呼ぶ（offload の中。設定の読み込みの検査も同じ関数で確かめる）。
     ///
     /// - 名前を 1 つずつ `O_NOFOLLOW` で開く。途中の段はディレクトリとして開いて積み重ねる（`..` は 1 つ戻す。ルートより上は
     ///   [`leaves_root`] で断る）。
@@ -1584,10 +1586,12 @@ mod tests {
     }
 
     /// B-753: 関係の無いディレクトリで名前の付け替えが続いていても、`..` を通るリンクの先を必ず開ける。生の `openat2` が
-    /// `EAGAIN` を返したことを数え、1 回も起こせなければ失敗にする（競合の無いまま通ったことにしない）。
+    /// `EAGAIN` を返したことを数え、1 回も起こせなければ失敗にする（競合の無いまま通ったことにしない）。同じ競合の中で、
+    /// ルートの外へ出るリンクは毎回断る（やり直しと回り道が封じ込めを緩めない）。
     ///
     /// 長いリンク（`..` を 101 回通る）は解決に時間が掛かるので競合に当たりやすく、やり直しの上限を超えて fd から解決する
-    /// 経路へ回る場合も踏む
+    /// 経路へ回る場合も踏む。その回数は出力するだけで断言しない（競合の起きにくい機械で偽の赤にしない）。続いた `EAGAIN` が
+    /// 回り道へ回す誤りになることは、上の回数の試験が必ず見る（`open_file` が実際に回り道で開くことは、ここで踏んだときに見る）
     #[cfg(target_os = "linux")]
     #[test]
     fn dot_dot_links_open_while_unrelated_names_are_renamed() {
@@ -1614,6 +1618,11 @@ mod tests {
         symlink("../x.txt", root.join("sub/up.txt")).unwrap();
         let long = format!("{}../x.txt", "../sub/".repeat(100));
         symlink(long, root.join("sub/up_long.txt")).unwrap();
+        // ルートの外へ出るリンク（短いものと、競合に当たりやすい長いもの）
+        fs::write(base.join("secret.txt"), "secret").unwrap();
+        symlink("../../secret.txt", root.join("sub/esc.txt")).unwrap();
+        let long = format!("{}../../secret.txt", "../sub/".repeat(100));
+        symlink(long, root.join("sub/esc_long.txt")).unwrap();
         let dir = open_dir_for_test(&root);
         let root_fd = fs::File::open(&root).unwrap();
         let raw = |rel: &std::ffi::CStr| openat2(root_fd.as_raw_fd(), rel, RESOLVE);
@@ -1626,6 +1635,8 @@ mod tests {
         let stop = AtomicBool::new(false);
         // 生の openat2 の EAGAIN の数・やり直しの上限を超えた数・開いた回数
         let (mut raced, mut gave_up, mut opens) = (0u32, 0u32, 0u32);
+        // 外へ出るリンクで生の openat2 が EAGAIN を返した数（出力だけ）
+        let mut escapes_raced = 0u32;
         let start = Instant::now();
         std::thread::scope(|s| {
             let _stop = StopOnDrop(&stop);
@@ -1665,10 +1676,25 @@ mod tests {
                     );
                     opens += 1;
                 }
+                for (c, rel) in [
+                    (c"sub/esc.txt", "sub/esc.txt"),
+                    (c"sub/esc_long.txt", "sub/esc_long.txt"),
+                ] {
+                    match raw(c) {
+                        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => escapes_raced += 1,
+                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+                        other => panic!("{rel}: openat2: {other:?}"),
+                    }
+                    let got = read(&dir, rel);
+                    assert!(
+                        matches!(&got, Err(e) if is_leaves_root(e)),
+                        "{rel}: a link out of the root must be refused during unrelated renames: {got:?}"
+                    );
+                }
             }
         });
         eprintln!(
-            "B-753: {opens} opens in {:?}: {raced} raw EAGAIN, {gave_up} past the retries",
+            "B-753: {opens} opens in {:?}: {raced} raw EAGAIN, {gave_up} past the retries; {escapes_raced} raw EAGAIN on links out of the root",
             start.elapsed()
         );
         assert!(
