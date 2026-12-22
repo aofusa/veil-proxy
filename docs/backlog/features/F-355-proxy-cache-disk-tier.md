@@ -138,7 +138,29 @@
 
 ### 変異（`probe/f355s1-mut-*`、`full`）
 
-MUTANTS
+1 つの枝に 1 つの変異。どれも赤になった（落ちた断言はログの行で確かめた）。
+
+| 変異 | 落ちた試験（断言） |
+|---|---|
+| 予約を「足してから比べ、超えたら戻す」に（層・索引） | `a_refused_reservation_never_moves_the_count`（90 のはずが 110） |
+| 予約を「先に読んで確かめ、足してから比べて戻す」に（層・索引） | 層は `racing_reservations_never_pass_the_limit`（上限 100 で 120。この試験を足す前は通ってしまった）、索引は `concurrent_inserts_never_exceed_the_limit`（24201 > 23480） |
+| 大きさの予約に断られたとき、ファイルの数の予約を戻さない | `refused_reservations_roll_back`（ファイル 8 のはずが 9） |
+| 公開したときに予約の全部を返す（`Unlink` でもう一度返す） | `a_failed_unlink_stays_charged_until_retried`（8192 のはずが 0）ほか 6 件 |
+| 消す前に予約を返す | `a_failed_unlink_stays_charged_until_retried`（8192 のはずが 0）ほか 1 件 |
+| 名前を変える前に受け取る先へ渡す | `no_partial_file_is_ever_visible`（公開の名前が無く、書きかけの名前がある）ほか 3 件 |
+| `O_EXCL` を外す | `create_never_writes_through_a_planted_name`（置かれたファイルに書いて公開した） |
+| 開くときの同一性の検査を外す | `open_refuses_a_truncated_file`・`open_refuses_a_replaced_or_foreign_file`（開けた） |
+| 許可のビットの検査を外す | `prepare_refuses_a_mode_open_to_others`（断らなかった） |
+| 途中を断られた本文を公開する | `a_body_with_a_refused_chunk_is_never_published`（`publish` に本文が渡った） |
+| 書けなかった分を数えない | `a_failed_write_that_cannot_be_deleted_stays_charged`（16384 のはずが 8192） |
+| 索引の上限を「読んで比べてから足す」に（B-570 の前の形） | `concurrent_inserts_never_exceed_the_limit`（23974 > 23480） |
+| 206 の検査を外す | `cacheable_statuses_reject_206`（206 の設定が通った） |
+| ルートを調べられなくても使えるようにする | `start_is_not_ready_until_the_directory_was_listed`（使えるようになった） |
+
+- 等価な変異: 書きかけを作るときの `O_NOFOLLOW` を外す（`O_CREAT|O_EXCL` は最後の段のリンクを辿らず EEXIST になる）。
+- 未実施: `RESOLVE_NO_SYMLINKS` を外す（同一性の検査が通る同じ inode のリンクで見る試験 `open_refuses_a_symbolic_link` はある）、
+  持ち主・親・錠の検査を外す（それぞれを断る試験はある）、`readdir` の誤りを終わりと読む（誤りを起こす手段が無く、試験も無い）、
+  層のスレッドの panic の後始末（試験が無い）。
 
 ### `disallowed-methods` の 5 つに付けた `allow`（46 か所。呼び出しは 57 か所ほど）
 
