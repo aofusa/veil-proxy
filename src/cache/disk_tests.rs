@@ -516,19 +516,19 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
                 for i in 0..150u64 {
                     let n = 1 + (rng.next() % 150_000) as usize;
                     let data = body(n, (w ^ i) as u8);
-                    let known = rng.next() % 2 == 0;
+                    let known = rng.next().is_multiple_of(2);
                     let Ok(mut wr) = tier.begin(known.then_some(n as u64), rng.next() % 32) else {
                         refused += 1;
                         continue;
                     };
-                    if rng.next() % 16 == 0 {
+                    if rng.next().is_multiple_of(16) {
                         tier.inject(INJECT_WRITE);
                     }
                     let step = 1 + (rng.next() % 40_000) as usize;
                     let complete = data
                         .chunks(step)
                         .all(|c| wr.append(Bytes::copy_from_slice(c)).is_ok());
-                    if !complete || rng.next() % 8 == 0 {
+                    if !complete || rng.next().is_multiple_of(8) {
                         drop(wr);
                     } else {
                         let (tx, rx) = mpsc::channel();
@@ -542,7 +542,7 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
                             kept.push(b);
                         }
                     }
-                    if !kept.is_empty() && (kept.len() > 4 || rng.next() % 3 == 0) {
+                    if !kept.is_empty() && (kept.len() > 4 || rng.next().is_multiple_of(3)) {
                         let at = (rng.next() % kept.len() as u64) as usize;
                         kept.swap_remove(at);
                     }
@@ -647,6 +647,7 @@ fn a_failed_unlink_stays_charged_until_retried() {
     let t = tier(1 << 20);
     let b = put(t.t, 1, &body(5000, 3), true).unwrap();
     let path = t.root().join(b.name());
+    assert_eq!((b.len(), b.charge()), (5000, 8192));
     assert_eq!(usage(&t), (8192, 1, 0));
     t.inject(INJECT_UNLINK);
     drop(b);

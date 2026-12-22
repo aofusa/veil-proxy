@@ -814,7 +814,10 @@ impl Drop for DiskWrite {
 
 /// ディスクに置いた本文（`CacheStorage::Disk`。公開した後は変わらない）。最後の参照が落ちるとファイルを消す（消すのは
 /// 層のスレッドで、消し終えてから予約を返す。当たりが持っている間は消えない）
-pub(crate) struct DiskBody {
+///
+/// `pub` なのは、公開の列挙 `CacheStorage` の中身だから（`private_interfaces`）。モジュール `disk` は非公開で、再公開も
+/// しないので、クレートの外からは名前で届かない
+pub struct DiskBody {
     /// 層（プロセスの終わりまで動かない場所にある。当たりは参照を数えずに使う）
     tier: &'static DiskTier,
     /// 層のルートからの名前（`live-<16>/ab/<16>` + NUL。当たりごとに作らない）
@@ -833,12 +836,6 @@ impl DiskBody {
     #[inline]
     pub(crate) fn len(&self) -> u64 {
         self.len
-    }
-
-    /// 本文が空か（ディスクには空の本文を置かないので常に偽）
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// 予約している大きさ
