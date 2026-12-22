@@ -492,6 +492,92 @@ fn b755_route_timeout_while_the_client_sends_the_body() {
     }
 }
 
+/// 本文の途中で終わった要求の、上流に届いた全部のバイトを返す上流: HTTP/1.1 なら接続が閉じるまで、HTTP/2 ならストリームの
+/// RST_STREAM が届くまで読む
+fn recording(up_h2: bool, seen: Sender<()>) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut told = false;
+        loop {
+            let n = s.read(&mut buf).expect("the mesh ends the request");
+            got.extend_from_slice(&buf[..n]);
+            if !told && memchr::memmem::find(&got, PART).is_some() {
+                told = true;
+                let _ = seen.send(());
+            }
+            if n == 0 || (up_h2 && h2_frames(&got).iter().any(|f| f.0 == 3)) {
+                return got;
+            }
+        }
+    });
+    (addr, t)
+}
+
+/// クライアントの側の HTTP/2 の接続のバイト列の、揃っているフレーム（種類, フラグ, ストリーム）
+fn h2_frames(bytes: &[u8]) -> Vec<(u8, u8, u32)> {
+    let mut rest = &bytes[24.min(bytes.len())..];
+    let mut out = Vec::new();
+    while rest.len() >= 9 {
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        if rest.len() < 9 + len {
+            break;
+        }
+        let stream = u32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]);
+        out.push((rest[3], rest[4], stream));
+        rest = &rest[9 + len..];
+    }
+    out
+}
+
+/// B-755: 長さの宣言の無い本文が途中で終わったら（クライアントが切った・全体の上限が過ぎた）、上流へ本文の終わりを送らない。
+/// HTTP/1.1 の上流には chunked の終端を送らずに接続を閉じ、HTTP/2 の上流には END_STREAM でなく RST_STREAM を送る
+#[test]
+fn b755_cut_short_body_is_not_ended_upstream() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for (down_h2, up_h2) in PAIRS {
+        for end in [End::Client, End::ClientStalls] {
+            let what = format!("down_h2 {down_h2}, up_h2 {up_h2}, {end:?}");
+            let (seen_tx, seen) = std::sync::mpsc::channel();
+            let (addr, upstream) = recording(up_h2, seen_tx);
+            let proto = if up_h2 {
+                UpstreamProto::Http2
+            } else {
+                UpstreamProto::Http1
+            };
+            let limit = (end == End::ClientStalls).then_some(Duration::from_millis(700));
+            let (ctx, st) = mesh(addr, proto, RouteTimeout::new(None, limit));
+            let (hold, _) = std::sync::mpsc::channel();
+            drive(down_h2, up_h2, ctx, st, hold, move |c| {
+                if down_h2 {
+                    h2_client(c, end, false, seen)
+                } else {
+                    h1_client(c, end, true, seen)
+                }
+            });
+            let got = upstream.join().unwrap();
+            if up_h2 {
+                let frames = h2_frames(&got);
+                let ended = frames.iter().any(|f| f.0 == 0 && f.1 & 1 != 0);
+                assert!(!ended, "{what}: END_STREAM was sent: {frames:?}");
+                assert!(frames.contains(&(3, 0, 1)), "{what}: no RST_STREAM");
+            } else {
+                assert!(
+                    memchr::memmem::find(&got, b"\r\n0\r\n").is_none(),
+                    "{what}: the chunked body was ended"
+                );
+            }
+        }
+    }
+}
+
 // ここから B-777: ルートの期限の数え方
 
 /// 要求の本文の最後の断片（上流はこれが届いたら応える）
