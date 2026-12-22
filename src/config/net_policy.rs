@@ -276,7 +276,7 @@ fn invalid_ip_entry(what: &str, index: usize) -> io::Error {
 /// `[security] blocked_ips` の照合に使う形。IPv4・IPv6 を分け、両端を含む範囲を始まりの順に並べて、重なりと
 /// 隣り合いをまとめてある（適用の時に作る。照合は二分探索で、確保しない）
 // B-780: 以前は一覧を先頭から全部調べていて、受理ごと・UDP の新しいセッションごとの命令数が件数に比例した
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BlockedIps {
     /// 1 件も無い（照合を分岐 1 つで抜ける）
     empty: bool,
@@ -1189,6 +1189,15 @@ mod blocked_ips_tests {
             &["::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"],
             &["192.0.2.1", "::ffff:192.0.2.1"],
         );
+        // `/96` 未満で射影の帯を含む項目は IPv6 の範囲に残る。射影の接続元は IPv4 として比べるので当たらない
+        let list = ["::ffff:0:0/95"];
+        check(&list, &["::fffe:0:1"], &["::ffff:10.0.0.1", "10.0.0.1"]);
+        let (linear, set) = (ranges(&list), set(&list));
+        for ip in ["::fffe:0:1", "::ffff:10.0.0.1", "10.0.0.1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let expected = linear.iter().any(|r| r.contains_addr(ip));
+            assert_eq!(set.contains(ip), expected, "{ip}");
+        }
         check(
             &["::ffff:10.0.0.0/104"],
             &["10.0.0.0", "10.255.255.255", "::ffff:10.1.2.3"],
