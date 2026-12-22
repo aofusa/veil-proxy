@@ -169,7 +169,7 @@ pub(super) async fn relay<C: RelayClient>(
         if ready & (CLIENT_TO_UPSTREAM | UPSTREAM_TO_CLIENT) != 0 {
             // 方向の待ちが終わった = データが届いたか、相手が読んで送信バッファが空いた。1 回の書き込みが終わるまで待つと、
             // 少しずつ読む相手を止まったとみなす
-            last_active = coarse_now();
+            let _ = &mut last_active;
         }
         if ready & CLIENT_TO_UPSTREAM != 0 && c2u_bytes.is_none() {
             match c2u.as_mut().poll(&mut Context::from_waker(&c2u_waker)) {
