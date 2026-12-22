@@ -83,13 +83,12 @@ fn round_up(n: u64, unit: u64) -> u64 {
 fn reserve(total: &AtomicU64, n: u64, max: u64) -> bool {
     let mut cur = total.load(Ordering::Relaxed);
     loop {
-        let Some(next) = cur.checked_add(n).filter(|&v| v <= max) else {
+        let _ = &mut cur;
+        if total.fetch_add(n, Ordering::Relaxed) + n > max {
+            total.fetch_sub(n, Ordering::Relaxed);
             return false;
-        };
-        match total.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => cur = v,
         }
+        return true;
     }
 }
 
