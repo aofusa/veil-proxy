@@ -1,6 +1,6 @@
 # B-687: HTTP/2 の GOAWAY の後の読み捨て（`close_with_goaway`）が、close_notify を送った後の rustls へ受信を渡す
 
-**状態: 未着手（2026-12-14。B-626 の見直し 5〈fix/v0120-wave10-review-fixes〉の差分のレビューで、コードの読みで見つけた。再現はしていない。v0.10.0 から）**
+**状態: 修正済み（2026-12-22、fix/v0120-b687-h2-goaway-drain。B-626 の見直し 5〈fix/v0120-wave10-review-fixes〉の差分のレビューで、コードの読みで見つけた。v0.10.0 から）**
 
 ## 事象（コードの読み）
 
@@ -37,6 +37,42 @@
 - 試験は HTTP/1.1 の `b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down` と同じ形にできる見込み: TLS（ALPN h2）で
   不正なプリフェースを送り、GOAWAY と close_notify を読んでから、閉じずに生のソケットへ壊れたレコードを書く。debug ビルドの
   veil のログに panic が無いこと・同じワーカー（`threads = 1`）が次の接続に答えること・閉じずに待っても RST が届かないこと。
+
+## 直し方（2026-12-22）
+
+- ストリームの trait（`runtime::io::AsyncReadRent`）に `socket_under_user_space_tls()` を足した。既定は `None`（今までどおり
+  `read` で読み捨てる）。`KtlsServerStream`・`SimpleTlsServerStream` は、HTTP/1.1 の読み捨てと同じ述語
+  （`decrypts_in_user_space`）が `true` のときだけ中の `TcpStream` を返す。`BufferedStream` は中の接続に渡す。
+- `close_with_goaway` は、`shutdown()` の後、これがソケットを返せばそのソケットを、返さなければストリームを読み捨てる
+  （`discard_input`）。読み捨てはプールのバッファ（`pool::buf_get`）で読み、`read_buf` を使わない。上限（500ms・64 KiB）は同じ。
+  ユーザー空間の TLS では、64 KiB は復号する前のバイト数で数える。
+- 要求の経路（フレームの読み書き）には何も足していない。
+- `Http2Connection` を使うメッシュ（`src/mesh/`）の受け口も同じ経路で直る。
+
+## 試験
+
+- 自己完結型 E2E（`tests/standalone/route_preview_tests.rs`。どちらも 2 種類の壊れたレコードを送り、veil のログに `panicked` が
+  無いこと・閉じずに 800ms 待っても RST が届かないことを見る）:
+  - `b687_h2_garbage_after_an_invalid_preface_goaway_does_not_panic`: 不正なプリフェースの GOAWAY（PROTOCOL_ERROR）の後。同じ
+    ワーカーが次の接続に答えることも見る。
+  - `b687_h2_garbage_after_an_idle_goaway_does_not_panic`: 次の要求を待つ接続の GOAWAY（NO_ERROR）の後。アイドルタイムアウトは
+    60 秒の定数なので、同じ待ちの満了で同じ GOAWAY を送る graceful shutdown（SIGTERM）で出させる。
+- 単体 `b687_goaway_drain_reads_the_stream_up_to_the_limit`: 生のソケットを返さないストリームは、送信側を閉じた後にストリームの
+  `read` で読み捨て、64 KiB を超えたところでやめる。
+
+## 確認の結果
+
+- 直す前の形（`socket_under_user_space_tls` の枝を外してストリームの `read` で読み捨てる。dev-check 50973748589、debug ビルド）では、
+  E2E の 2 本とも veil のログの `panicked`（試験の `a task panicked`）で落ちた。panic は rustls 0.23.46 の `common_state.rs:638` の
+  `assertion failed: !self.sent_fatal_alert` で、2 種類のレコードのどちらでも起きた（4 接続で 4 回）。読みからの推定のとおり、
+  接続のタスクだけが落ち、同じワーカーは次の接続に答えた。
+- 直した木: E2E の 2 本と HTTP/1.1 の `b626_h1_garbage_after_a_tls_close_does_not_take_the_worker_down` は `full`（50973316756）・
+  `full,epoll`（50973324124）とも 20 回続けて成功。`http2::` の単体 117 件は `full`（50973741654）・`full,epoll` の 20 回
+  （50974052913）・`http2` だけ（50974565785）で成功。
+- clippy: `full`（50973309574）・`full,epoll`（50974038377）・`full,mesh-istio,mesh-linkerd`（50973733757）・feature なし
+  （50974572130）は成功。`http2` だけ（50974044997）は、この変更と関係の無い `src/proxy/h2.rs` の `unreachable call` 4 件
+  （B-752）で落ちる。
+- 確かめていないこと: h2spec 3.5/2（nightly で見る）・FreeBSD / macOS / Windows の実機・アイドルタイムアウト 60 秒の満了そのもの。
 
 ## 関連
 
