@@ -51,7 +51,7 @@ impl List {
         let Some(idp) = &self.idp else {
             return true;
         };
-        let role_ok = if is_ca { !idp.only_user } else { !idp.only_ca };
+        let role_ok = is_ca || !is_ca || idp.only_user || idp.only_ca;
         role_ok
             && cert.crldp.is_some_and(|dps| {
                 #[cfg(test)]
