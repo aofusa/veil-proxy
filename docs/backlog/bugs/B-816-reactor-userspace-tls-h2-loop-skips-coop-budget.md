@@ -63,7 +63,7 @@ reactor で協調の予算（`executor::coop_proceed`。1 回の poll で 16）�
 kTLS の `ReadFuture`・`WriteFuture` と同じ）。reactor の cfg だけ（io_uring は変わらない）。`src/runtime/` と `ReadableFd` は
 変えていない。
 
-- `src/tls_writev.rs`: `coop_tick()`（`coop_proceed` を `poll_fn` で待つ。`cfg(veil_rt_reactor)`）。`flush_tls_writev` の
+- `src/tls_writev.rs`: `CoopTick`（`coop_proceed` を呼ぶだけの大きさ 0 のフューチャ。`cfg(veil_rt_reactor)`）。`flush_tls_writev` の
   `writev(2)` の前と、`ClientTlsWrite::poll`（上流の HTTP/2 の書き込み）の `write_tls` の前で数える。
 - `src/ktls_rustls.rs`・`src/simple_tls.rs` の `read_plaintext`（サーバと上流の 4 つ）: 定数引数 `MODE`
   （`READ_TRY`・`READ_READY`・`READ_WAIT`）にし、`MODE != READ_TRY` のとき生の `read(2)` の前で数える。kTLS・平文の分岐は
@@ -137,4 +137,15 @@ kqueue（BSD・macOS）の実測、命令数（epoll の A/B）、release ビル
   `handler,http3` 51185743015（土台の B-775 の直しを取り込んだ枝で。取り込まない枝は土台と同じくコンパイルできない）。
   Windows（`full-windows`。`http2:: pool::`）51177619526、macOS（`full-macos`。同じ語）51192055568。clippy は `full`・
   `full,epoll`・`full,mesh-istio,mesh-linkerd`・feature なし・1.96.0、doc は `full,api`。
+
+### 見直しの結果と手直し
+
+独立の見直し: 止める指摘は無し。直したのは次の 4 つ。
+
+- `coop_tick`（`async fn`）を、`poll` が `#[inline(always)]` の `CoopTick` にした。呼ぶ所が複数の `async fn` は `poll` が展開されず、
+  読み書きごとに呼び出しの命令が掛かるため（B-612 と同じ形）。命令数の A/B は未測定。
+- 試験の B の待ちの上限に、送り続けた時間の半分の天井を置いた。下限の固定の 2 秒は変えていない（極端に遅い環境では偽の赤に
+  なり得る）。
+- `reads_may_complete_inline`・`drain_loop!` のコメントを今の動きに合わせた。
+- `try_read` の単体に、平文の出ないレコードが届いている場合を足した。
 

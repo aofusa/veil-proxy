@@ -207,8 +207,9 @@ fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() ->
         flood_time >= MIN_FLOOD,
         "{label}: the flood was too short to judge: {flood_time:?}"
     );
+    // 天井は送り続けた時間の半分（A の無い時の B が遅いランナーで、上限が送信の時間を超えて退行を見逃さないように）
     assert!(
-        max < STALL.max(base_max * 10),
+        max < STALL.max(base_max * 10).min(flood_time / 2),
         "{label}: another connection on the same worker waited {max:?} while A was sending \
          (median {med:?}, n={n}; without A: median {base_med:?} max {base_max:?}; flood {flood_time:?})"
     );

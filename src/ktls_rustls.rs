@@ -1583,7 +1583,7 @@ impl KtlsServerStream {
             // 平文が無い → 生 TLS を読み足してデコードする
             #[cfg(veil_rt_reactor)]
             if MODE != crate::tls_writev::READ_TRY {
-                crate::tls_writev::coop_tick().await;
+                crate::tls_writev::CoopTick.await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
@@ -1884,7 +1884,7 @@ impl KtlsClientStream {
 
             #[cfg(veil_rt_reactor)]
             if MODE != crate::tls_writev::READ_TRY {
-                crate::tls_writev::coop_tick().await;
+                crate::tls_writev::CoopTick.await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
