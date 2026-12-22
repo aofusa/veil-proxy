@@ -220,6 +220,26 @@ jobs:
           grep -q 'runtime::offload::inbox_tests::.* ok' "$RUNNER_TEMP/handler.log"
           grep -q 'http3_server::request_task::tests::.* ok' "$RUNNER_TEMP/handler.log"
 
+  # B-742: vendoring の quiche（third_party/quiche）は workspace の外なので、上のどのジョブも試験をビルドしない。
+  # veil が quiche に足した直し（HTTP/3 の応答の順・流量制御・ストリームの片付け）の試験はここでだけ走る。
+  # 1 件でも落ちたら・走った試験が 0 件なら失敗
+  quiche-lib:
+    name: unit (vendored quiche)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: tools/release/apt-install.sh cmake nasm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # rust-cache の鍵が lock を読むので、入力の用意（lock の写し・証明書の取得）を先に置く
+      - name: Prepare the vendored quiche tests
+        run: tools/release/quiche-lib-test.sh prepare
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: third_party/quiche
+      - name: Unit tests (vendored quiche, lib)
+        run: tools/release/quiche-lib-test.sh test
+
   e2e:
     name: e2e (features full)
     # E2E はローカルで ./tests/e2e_setup.sh test を運用しているため、この workflow では
