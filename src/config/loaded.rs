@@ -1988,7 +1988,6 @@ fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
             BackendConfig::Proxy { url, use_h2c, .. },
             Backend::Proxy(group, _, compression, buffering, cache, _),
         ) => {
-            let url = shown_url(url);
             if *use_h2c && !group.servers.first().is_some_and(|s| s.target.use_tls) {
                 lines.push(format!(
                     "H2C (HTTP/2 over cleartext) enabled for backend: {url}"
@@ -2002,7 +2001,7 @@ fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
         ) => proxy(
             &mut lines,
             "upstream",
-            &shown(upstream),
+            upstream,
             compression,
             buffering,
             cache,
@@ -2011,7 +2010,7 @@ fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
             if let Some(cache) = route.cache.as_ref().filter(|c| c.enabled) {
                 lines.push(format!(
                     "File cache enabled for path: {} (max_memory={}, ttl={}s)",
-                    shown(path),
+                    path,
                     cache.max_memory_size,
                     cache.default_ttl_secs
                 ));

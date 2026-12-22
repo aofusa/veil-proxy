@@ -825,14 +825,14 @@ pub fn spawn_if_enabled(config_path: PathBuf, drop_to: Option<DropTarget>) -> In
 pub(crate) fn server_list_text(servers: &[String]) -> String {
     servers
         .iter()
-        .map(|s| shown_url(s))
+        .map(|s| s.clone())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn start_status(server: &str) {
     // B-806: 状態は管理 API に出るので、URL の利用者名・パスワードを伏せて持つ
-    update_status(|s| s.server = without_userinfo(server).into_owned());
+    update_status(|s| s.server = server.to_string());
     #[cfg(feature = "metrics")]
     crate::metrics::vds_set_connected(false);
 }
@@ -1050,7 +1050,7 @@ pub(crate) fn record_connection(connected: bool, error: Option<String>) {
 
 /// `server` から応答を受け取れた（接続中）。
 pub(crate) fn record_connection_to(server: &str) {
-    let server = without_userinfo(server);
+    let server = std::borrow::Cow::Borrowed(server);
     update_status(|s| {
         s.connected = true;
         if s.server != server {

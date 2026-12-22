@@ -511,7 +511,7 @@ fn validate_config_sections(config: &Config) -> io::Result<()> {
             if upstream.servers.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Upstream '{}' has no servers configured", shown(name)),
+                    format!("Upstream '{}' has no servers configured", name),
                 ));
             }
 
