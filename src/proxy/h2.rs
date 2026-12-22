@@ -522,7 +522,7 @@ where
                         // 平文が出ていないのでストリームの状態は変わっていない: 1〜3 を通らずに待ちへ戻る
                         if conn.reads_may_complete_inline() {
                             quiet_reads = quiet_reads.wrapping_add(1);
-                            if quiet_reads % http2::QUIET_READS_PER_LAP != 0 {
+                            if !quiet_reads.is_multiple_of(http2::QUIET_READS_PER_LAP) {
                                 continue 'wait;
                             }
                         }

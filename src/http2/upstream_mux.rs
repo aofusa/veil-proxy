@@ -568,7 +568,7 @@ where
                         // レコードごとに通ると、大きな応答で 1 レコードにつき数周になる）
                         if io.reads_may_complete_inline() {
                             quiet_reads = quiet_reads.wrapping_add(1);
-                            if quiet_reads % QUIET_READS_PER_LAP != 0 {
+                            if !quiet_reads.is_multiple_of(QUIET_READS_PER_LAP) {
                                 scratch.clear();
                                 continue 'wait;
                             }
