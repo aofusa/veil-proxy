@@ -859,6 +859,9 @@ fn note_backlog(st: &mut StreamSlot, delivered: u32) -> u32 {
 }
 
 /// 上流が接続の受信ウィンドウを超えて送った: GOAWAY を積み、書き出したら接続を終える（B-790）。
+///
+/// 呼び出し側は、続けて接続の送信ウィンドウを 0 にする。`closing` を見るのは送信キューが空のときだけなので（書き出しの経路に
+/// 判定を足さない）、要求の本文を送り続けると、いつまでも終わらない。以後はフレームを読まないので、ウィンドウは戻らない。
 #[cold]
 fn refuse_connection(
     closing: &mut bool,
@@ -1287,6 +1290,7 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
                         > CONN_RECV_WINDOW
                     {
                         refuse_connection(&mut g.closing, &mut g.goaway, inner_out, fenc);
+                        conn_window = 0;
                     }
                     break;
                 }
@@ -1353,6 +1357,7 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
     if g.conn_recv_delivered >= CONN_RECV_WINDOW / 2 {
         if g.conn_recv_delivered + backlog > CONN_RECV_WINDOW {
             refuse_connection(&mut g.closing, &mut g.goaway, &mut g.out, &g.fenc);
+            g.conn_send_window = 0;
         }
         let n = g.conn_recv_delivered;
         let frame = g.fenc.encode_window_update(0, n);
@@ -3743,6 +3748,77 @@ mod tests {
             }
             drop(s);
             b790_wait_dead(&mux).await;
+        });
+        srv.join().unwrap();
+    }
+
+    /// B-790: 要求の本文を送り続けているストリームがあっても、接続のウィンドウの超過で GOAWAY を送ったら、アクターは終わる
+    /// （本文が続く限り送信キューが空にならず、終わらなかった）。本文の送り手も待たせ続けない
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b790_connection_overrun_ends_the_actor_during_an_upload() {
+        const STREAMS: usize = (CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            // 送信ウィンドウは、本文が尽きるまで止まらない大きさにする
+            let mut p = Peer::new(server, &[(0x4, i32::MAX as u32)]);
+            p.s.set_read_timeout(Some(B790_LIMIT)).unwrap();
+            let inc = i32::MAX as u32 - defaults::CONNECTION_WINDOW_SIZE;
+            p.s.write_all(&p.enc.encode_window_update(0, inc)).unwrap();
+            let ids: Vec<u32> = (0..=STREAMS).map(|_| p.read_headers().0).collect();
+            // 本文が流れ始めてから超過させる。本文は別のスレッドが読み続ける（どちらの向きの書き込みも止まらない）
+            while !matches!(p.read_frame(), Frame::Data { .. }) {}
+            let mut out = Vec::new();
+            for &id in &ids {
+                b790_head(&mut p, &mut out, id);
+                for _ in 0..B790_FULL {
+                    p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
+                }
+            }
+            let mut w = p.s.try_clone().unwrap();
+            let writer = std::thread::spawn(move || {
+                // 超過の後は、veil が閉じて書けなくなってよい
+                let _ = w.write_all(&out);
+            });
+            loop {
+                if let Frame::GoAway { error_code, .. } = p.read_frame() {
+                    assert_eq!(error_code, ERR_FLOW_CONTROL);
+                    break;
+                }
+            }
+            b790_drain(&mut p);
+            writer.join().unwrap();
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(600));
+            let streams: Vec<UpStream> = (0..STREAMS).map(|_| b790_open(&mux)).collect();
+            let up = mux
+                .open(b"POST", b"/up", b"up", std::iter::empty(), false)
+                .unwrap();
+            let upload = async {
+                let tx = up.req_tx.as_ref().unwrap();
+                let chunk = Bytes::from(vec![7u8; 16 * 1024]);
+                while tx.send(chunk.clone()).await.is_ok() {}
+            };
+            assert!(
+                crate::runtime::time::timeout(2 * B790_LIMIT, upload)
+                    .await
+                    .is_ok(),
+                "the actor still sends the request body after the GOAWAY"
+            );
+            assert!(mux.is_dead());
+            for s in streams.iter().chain([&up]) {
+                let (_, end) = b790_read(s).await;
+                assert!(
+                    matches!(end, Some(UpResp::Reset { retryable: false })),
+                    "{end:?}"
+                );
+            }
         });
         srv.join().unwrap();
     }
