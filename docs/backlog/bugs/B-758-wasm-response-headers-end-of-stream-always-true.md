@@ -27,16 +27,20 @@
 
 - 真偽は値の引数でなく const generic（`BODY_PHASE`。`UPSTREAM` と同じ形）で渡す。Wasm の無いルート・`wasm` の無いビルドに
   引数も分岐も増えない。
-- `end_of_stream` は応答ごと（ルートのどれかのモジュールに本文の段が続くか）で、モジュールごとではない。`allow_response_body_read`
-  の無いモジュールが偽を受けて Pause を返したら、エンジンが前からの検査で `unsupported_pause` にする（`src/wasm/engine.rs` は
-  変えていない）。
+- `end_of_stream` は**モジュールごと**（そのモジュールの本文の段が、この後に呼ばれるなら偽）。`src/wasm/engine.rs` の
+  `response_headers_phase` が `end_of_stream || !module.capabilities.allow_response_body_read` を渡す。はじめは応答ごと
+  （ルートのどれかのモジュールに本文の段が続くか）にしていて、見直しで退行と分かった: 本文を読む権限の無いモジュール A が、同じ
+  ルートの権限のあるモジュール B のために偽を受け、`if !end_of_stream { return Pause }`（Envoy 向けのフィルタの普通の書き方）
+  だと A の本文の段は呼ばれないので `unsupported_pause` の 503 になる（直す前は通っていた）。メッシュのモジュールは権限が
+  全部あるので変わらない。
 - HTTP/1.1 でディスクへ溢れた本文は本文の段を通らない（ガイドどおり）。真を渡すので、本文を待つ Pause は `failure_policy` に従う
   （`fail_closed` なら 503。黙って通さない）。
 
 ## 修正
 
 本文の段を呼ぶ応答を既存の判定（`wasm_body`・`wasm_wants_response_body`）の分岐で分け、「応答ヘッダの段（偽）→ 応答本文の段 →
-圧縮 → 長さ」を 1 つの関数で続けて行う。どの経路でも同じ順で、ヘッダの段からは上流の `content-length` が見える。
+圧縮 → 長さ」を 1 つの関数で続けて行う。どの経路でも同じ順で、ヘッダの段からは上流の `content-length`・`content-encoding` が
+見える。圧縮するかどうかは、ヘッダの段を通した後の `content-type`・`content-encoding` で決まる。
 
 - `src/proxy/buffered.rs`: `send_wasm_filtered`（HTTP/1.1 のクライアント → HTTP/1.1 の上流。平文・TLS）。
 - `src/proxy/forward.rs`: `send_h2c_wasm_filtered`（HTTP/1.1 → h2c）。2 つは `compress.rs` の `wasm_filter_h1_body` を共有する。
@@ -62,6 +66,13 @@
 - `b758_response_end_of_stream_follows_the_buffered_body`: chunked・接続の終わりで区切る上流（`Content-Length` は 1 行）、ディスクへ
   溢れた本文（HTTP/1.1 は真で、Pause は 503）。
 
+- `b758_response_end_of_stream_is_per_module`: 本文を読む権限の無いモジュール（偽なら Pause）と権限のあるモジュール（Pause →
+  書き換え）が並ぶルート。前者は真・後者は偽を受けて、書き換えた応答が通る。
+- `b758_response_headers_phase_sees_the_upstream_framing`: ヘッダの段から見える `content-length`・`content-encoding` が上流の値
+  （本文の段の書き換えと veil の圧縮より前）。
+- `b758_response_compression_follows_the_filtered_content_type`: ヘッダの段が `content-type` を圧縮の対象の型・対象でない型に
+  置き換えると、圧縮の有無がそれに従う。
+
 単体: `proxy::compress::tests::b758_set_h1_content_length_replaces_the_framing_lines`。
 
 ## 確かめ
@@ -86,16 +97,35 @@ GitHub の dev-check（2026-12-22）。
 
 - 性能（Wasm の無いルート・本文の段のあるルート）とフューチャの大きさ。kTLS・BSD・macOS・Windows の実機。
 - TLS の上流（HTTP/1.1・h2）で本文の段の Pause（平文の上流と同じ関数を通る。E2E は平文の上流だけ）。
+- 1xx・gRPC の応答でヘッダの段が真のままであることの試験は無い。204・304 は HTTP/1.1 の上流の試験だけ（204 は h2c の上流も）。
+- HTTP/3 の HEAD は、上流に `content-length` が無いと 0 が付く（前からの動き。B-784）。
+- 本文の段のある HTTP/2 のルートでは、圧縮が `remove_response_headers` より後になるので、`vary` を消す設定でも圧縮の `vary` が
+  付く（HTTP/1.1 と同じ動き）。
 - HTTP/3 の、フィルタが応答ヘッダの段で `content-type` を gRPC へ・gRPC から書き換えた応答（本文の段を呼ぶかは、書き換える前の
   上流の値で決める。HTTP/1.1・HTTP/2 と同じ）。
+- 本文の段を受けるモジュールのある並びで、`dispatch_http_call` のコールバックが再開もローカル応答もしない応答ヘッダの Pause の
+  試験は無い（エンジンのコードの読み）。
 
 ## 利用者に見える変更
 
 - 以前は 503（`fail_open` なら素通し）だった、応答の本文を待つ Pause が効く。
-- フィルタが応答ヘッダの段で受ける `end_of_stream` が、本文の段の続く応答で偽になる。
-- HTTP/2 のクライアントと h2c の上流で、応答ヘッダの段が本文の段より先に走る。ヘッダの段から見える `content-length` は上流の値で、
-  圧縮の `content-encoding` はまだ無い。
+- フィルタが応答ヘッダの段で受ける `end_of_stream` が、そのモジュールの本文の段が続く応答で偽になる。`end_of_stream` が真のときだけ
+  処理するフィルタは、本文の段のあるルートで動きが変わる。`Content-Length: 0` の応答も偽で、空の本文で本文の段が呼ばれる
+  （Envoy は真で、本文の段は無い）。
+- HTTP/2 のクライアントと h2c の上流で、応答ヘッダの段が本文の段より先に走る。ヘッダの段から見える `content-length` は上流の値
+  （以前は本文の段が書き換えた後の値）で、圧縮の `content-encoding` はまだ無い。
+- 本文の段が続く応答は、応答ヘッダの段を通した後の `content-type`・`content-encoding` で圧縮するかを決める（HTTP/2 の
+  クライアントと HTTP/1.1 → h2c は、以前は上流の値で決めた。HTTP/1.1 → HTTP/1.1 と HTTP/3 は前から段の後の値）。
+- 応答ヘッダの段で Pause して外部の呼び出し（`dispatch_http_call`）を待ち、コールバックで再開も拒否もしないフィルタは、本文の段が
+  続く応答では 503（`fail_closed`）でなく**本文の段の戻り値で決まる**（SDK の既定は `Continue` なので通る。Envoy と同じ）。応答を
+  止めるフィルタは、ローカル応答を送るか、本文の段でも Pause を返す。
 - HTTP/3（HEAD・204・304）と HTTP/2 → HTTP/2 の上流（HEAD）で、本文の段を呼ばず、HEAD の `content-length` を 0 にしない。
+
+## 残る制限
+
+- **本文の段で変えた応答のヘッダはクライアントに届かない**（ホストの呼び出しは `Ok` を返して捨てる。前からの制限だが、以前は
+  ヘッダの段で Pause する流れ自体が 503 だった）。B-783。
+- gRPC の応答を本文の段から除くかが経路で違う（B-785。この直しでは変えていない）。
 
 ## 関連
 

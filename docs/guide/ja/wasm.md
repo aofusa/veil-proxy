@@ -174,11 +174,21 @@ veil は本文を全部読んでから（Content-Length・chunked。上限は `m
 通らないため）。そういうモジュールの無いルートは応答をそのまま流します。
 
 応答のフェーズも、どのプロトコルでも Proxy-Wasm の順（ヘッダ → 本文）で走ります。本文のフェーズが続くとき、`on_http_response_headers` から
-見えるのは上流の `content-length` で、veil が圧縮で足す `content-encoding` はまだありません。`on_http_response_headers` の `end_of_stream` は、
-本文のフェーズが続くかを表します。ルートのモジュールのどれかの `on_http_response_body` をこの後に呼ぶなら `false`、呼ばないなら `true` です。
-そのため、応答に本文があっても、`allow_response_body_read = true` のモジュールの無いルート、HTTP/2 の上流の gRPC の応答、静的配信、
-`disk_buffer_path` へ溢れた応答では `true` になります。本文を見て決めるために `on_http_response_headers` から `Pause` を返すフィルタは、
-`end_of_stream` が `false` のときだけ返してください。続く本文のフェーズで、応答を続ける・書き換える・断ることができます。
+見えるのは上流の応答の `content-length`・`content-encoding` です（書き換えた本文の長さではなく、veil が圧縮で足す `content-encoding` もまだ
+ありません）。`[route.compression]` は、ヘッダのフェーズを通した後の `content-type`・`content-encoding` で圧縮するかどうかを決めます。
+`on_http_response_body` で応答のヘッダを変えても、ホストの呼び出しは `Ok` を返しますがクライアントには届きません。ヘッダは
+`on_http_response_headers` で変えてください。
+
+`on_http_response_headers` の `end_of_stream` は、そのモジュールの本文のフェーズが続くかを表します。モジュールが
+`allow_response_body_read = true` で、その応答に本文のフェーズがあれば `false`、そうでなければ `true` です。そのため、応答に本文があっても、
+この権限の無いモジュール（ルートのほかのモジュールの権限には依りません）、HTTP/2 の上流の gRPC の応答、静的配信、`disk_buffer_path` へ
+溢れた応答では `true` になります。Envoy と違い、`Content-Length: 0` の上流の応答は `false` を受け、空の本文で本文のフェーズが呼ばれます。
+
+本文を見て決めるために `on_http_response_headers` から `Pause` を返すフィルタは、`end_of_stream` が `false` のときだけ返してください。
+続く本文のフェーズで、応答を続ける・書き換える・断ることができます。`dispatch_http_call` の後、コールバックが応答を再開もローカル応答も
+しないときも、Envoy と同じく本文のフェーズが決めます。本文のフェーズが `Continue`（Rust SDK の既定）を返すと応答は通ります。応答を止める
+必要のあるフィルタは、ローカル応答を送るか、本文のフェーズでも `Pause` を返してください（`unsupported_pause` の失敗になり、
+`failure_policy` に従います）。
 
 HTTP/1.1 では、フィルタのローカル応答（`send_local_response`）の後も接続を続け、本文の後ろにパイプラインで届いた要求を
 続けて処理します。フィルタが渡す `connection` ヘッダに token の `close` があれば、代わりに `Connection: close` を送って応答の
@@ -513,7 +523,9 @@ Envoy の `FAIL_CLOSED` と違い、1 つの要求の失敗で後の要求は失
 `end_of_stream = false` の `on_http_response_headers` と `allow_response_body_read`）。`proxy_grpc_call`・`proxy_grpc_stream` を
 待つ `Pause` や、待つものの無い `Pause` は `unsupported_pause` の失敗になります。`dispatch_http_call` の後は、
 `proxy_on_http_call_response` が要求を再開する（`resume_http_request`、つまり `proxy_continue_stream`）かローカル応答を返したときだけ
-要求を続けます。どちらもしないフィルタや、`max_http_calls` 回を過ぎてもコールが残るフィルタは Pause のままで、上と同じに扱います。WebSocket のアップグレード（HTTP/1.1 と HTTP/2・HTTP/3 の拡張 CONNECT）は本文の段を走らせないので、
+要求を続けます。どちらもしないフィルタや、`max_http_calls` 回を過ぎてもコールが残るフィルタは Pause のままで、上と同じに扱います。
+ただし、本文のフェーズが続く応答の、応答ヘッダのフェーズの `Pause` は、本文のフェーズが決めます
+（「[プロトコルごとのフィルタのフェーズ](#プロトコルごとのフィルタのフェーズ)」）。WebSocket のアップグレード（HTTP/1.1 と HTTP/2・HTTP/3 の拡張 CONNECT）は本文の段を走らせないので、
 `on_http_request_headers` には `end_of_stream = true` を渡します。
 
 L4 のネットワークフィルタ（`[[l4]] wasm_modules`）も同じ `failure_policy` に従う: `fail_closed`（既定）では
