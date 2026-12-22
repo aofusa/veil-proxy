@@ -72,7 +72,7 @@ pub fn global_overrides() -> &'static [ConfigOverride] {
     GLOBAL_OVERRIDES.get().map(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// VDS（F-04、`vds` feature）で配信されたスナップショット（`route` 配列・`upstreams` 表）。
+/// VDS（F-04、`vds` feature）で配信されたスナップショット（`route` 配列・`upstreams` 表・実行時の値〈F-391〉）。
 /// 設定ファイルの上、環境変数・CLI の上書きの下に当てる。
 #[cfg(feature = "vds")]
 static VDS_OVERLAY: once_cell::sync::Lazy<arc_swap::ArcSwapOption<toml::Value>> =
@@ -509,6 +509,12 @@ where
     #[cfg(feature = "handler")]
     if let Some(hook) = hook {
         hook(&mut root)?;
+    }
+
+    // F-391: 配られた実行時の値が、上の層に隠れずに効いているか（管理 API の表示）
+    #[cfg(feature = "vds")]
+    if let Some(ov) = vds.as_deref() {
+        crate::vds::note_runtime_effect(&root, ov);
     }
 
     root.try_into::<T>()

@@ -152,6 +152,16 @@
   設定で起動を続ける）。最初のスナップショットの待ちに入った後で失敗し得るものを VDS のスレッドへ置かない。VDS のスレッドは
   `spawn_vds_thread` で作り、本体の終わり（panic も）を待ちへ知らせる（`ThreadEndNotice`。待ちは `ThreadStopped` ですぐに
   抜ける）。gRPC だけ TLS の準備をスレッドの始めで行い、失敗すると起動が `initial_fetch_timeout_ms` いっぱい待った（B-658）。
+- VDS で配れる全体の値（`Runtime`）は、コードの表 `vds::RUNTIME_KEYS` とローカルの `[vds] runtime_keys`（起動時だけ読む）の両方にある
+  キーだけにする。表に足してよいのは、リロードで本当に効き（ワーカーが読む所まで辿って確かめる）、サンドボックス・権限・待ち受け・
+  TLS・制御の境界（`[vds]`・`[admin]` など）・ファイルのパスに関わらないキーだけ。足すときは
+  `runtime_key_table_is_fixed_and_safe` の一覧と `every_runtime_key_takes_effect_on_apply_and_reverts` のキーごとの確かめを一緒に
+  直す（無いと落ちる）。ガイド（英日）・`vds-schema.json`・`examples/config.toml` のキーの表も同じ変更で直す（F-391）。
+- リソースの種類を足したら `vds::SUPPORTED_TYPES` にも足す（`Node.supported_types` で制御プレーンへ伝える）。知らない `@type` は
+  スナップショットの全体を拒否するので、制御プレーンはこれを見て送り分ける（F-391）。
+- VDS の規則は「配られていない種類は、ファイルの値」。Route が 1 つも無く、ほかのリソースがあるスナップショットはファイルの
+  ルートに戻り、空のスナップショットだけが「ルート無し」になる。新しい種類を足すときも同じにする（F-391）。
+- 制御プレーンが送った名前を NACK・ログに出すときは、数と長さの上限を掛ける（`vds::MAX_NAMED_KEYS`・`MAX_NAMED_KEY_BYTES`。F-391）。
 - crates/（veil-macros・veil-capi・veil-python）はワークスペースメンバー。Dockerfile の cacher 段と `.dockerignore` に `crates/`・`benches/` が要る。
 - Kubernetes の Service に `appProtocol` を付けない（Linkerd は `http` を HTTP/1.1 固定と解釈し h2c が壊れる。F-196）。
 

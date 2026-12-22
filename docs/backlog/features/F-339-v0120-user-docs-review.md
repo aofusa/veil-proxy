@@ -148,6 +148,7 @@ B-616・B-550 など）は、個別のセキュリティ勧告（GHSA・CVE）�
 | Proxy-Wasm の AOT のキャッシュの名前が中身の印付き（`<module>.wasm.<hash>.cwasm`、Pulley は `<module>.wasm.<hash>.pulley.cwasm`）になった。旧名の `<module>.wasm.cwasm` と `<module>.wasm.pulley.cwasm` は読まず消さない（設定で名指ししていなければ消してよい） | `wasm.md:12`（日本語版も。今は Pulley の旧名が無い。B-505） |
 | `[http3] gso_gro_enabled` の既定が true になった | `examples/config.toml:1549` |
 | Python のハンドラで `threading.local` の値がハンドラのスレッドに残り、同じスレッドの後の要求から見える（v0.11 までは要求ごとに空だった）。要求ごとの状態は `contextvars` を使う | `library.md:1316-1317`、`ja/library.md:1247` |
+| VDS で実行時の値を配れるようになった（F-391。新しいリソース `type.veil.dev/veil.v1.Runtime` と設定のキー `[vds] runtime_keys`）。配れるのは `security.blocked_ips`・`security.path_normalization`・`security.escaped_slashes`・`prometheus.enabled` のうち、ローカルの `runtime_keys` に書いたものだけ（既定は空 = 何も配れない）。それ以外のキーを含むスナップショットは、キーの名前を挙げて全体を NACK する。配られなくなった値はファイルの値へ戻り、`VEIL_OVERRIDE_<n>`・`--override` が勝つ。`runtime_keys` に配れないキーを書くと起動と `veil -t` が誤りにする。`runtime_keys` を書き換えたリロードは警告を出し、起動時の一覧のまま。`/__admin/vds` に `runtime`・`overridden` を足した。制御プレーンへの要求の `node` に `supported_types`（veil が解釈できるリソースの種類）を足した（gRPC は新しいフィールド 5、REST は新しい JSON のキー。前からあるものは変えていない） | `docs/guide/vds.md`・`configuration.md`・`admin-api.md`・`security.md`・`migration-envoy.md`・`features.md`（英日）・`vds-schema.json`・`examples/config.toml`・README（直し済み） |
 
 修正として書くもの（2026-11-30 から。fix/v0120-startup-config で直した分をここへ足していく）:
 

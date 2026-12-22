@@ -28,7 +28,7 @@ compared response by response (`tests/migration/`).
 | `load_assignment.endpoints` | `servers = [...]` | URLs with weights. |
 | HTTP filters (`envoy.filters.http.*`) | route-level settings and Proxy-Wasm modules | See the tables below. |
 | `envoy.filters.http.wasm` | `[wasm]` + route `modules` | Proxy-Wasm ABI 0.2.1: Envoy's Rust / C++ / TinyGo filters run unchanged, including reading `:path` and the other pseudo-headers and reading properties in Envoy's encoding. Where they behave differently: rewriting pseudo-headers is not supported ([wasm.md](wasm.md#pseudo-headers-and-request-properties)); some properties are missing or hold other values ([wasm.md](wasm.md#property-values)); `on_log` does not see the request headers or the headers of a proxied response ([wasm.md](wasm.md#what-on_log-sees)); local responses, `Respond` routes and veil's own error responses do not go through the response phases ([wasm.md](wasm.md#filter-phases-by-protocol)). |
-| xDS (LDS / RDS / CDS / EDS) | [VDS](vds.md) | Routes and upstreams only, State-of-the-World; listeners and TLS need a restart. |
+| xDS (LDS / RDS / CDS / EDS) | [VDS](vds.md) | Routes, upstreams and the [runtime values](vds.md#runtime-values) that the node allows, State-of-the-World; listeners and TLS need a restart. |
 | `admin` | `[admin]`, `[prometheus]` | Reload status, metrics on `/__metrics`. |
 | hot restart | `SIGHUP` | Zero-downtime reload in the same process; the listeners are kept. |
 
@@ -311,7 +311,7 @@ data plane instead ([mesh.md](mesh.md)), which speaks Delta ADS natively.
 | Envoy | veil |
 |---|---|
 | `envoy --mode validate -c envoy.yaml` | `veil -t -c config.toml` |
-| hot restart / xDS updates | `SIGHUP` (whole file) / VDS (routes and upstreams) |
+| hot restart / xDS updates | `SIGHUP` (whole file) / VDS (routes, upstreams and allowed runtime values) |
 | `/ready`, `/stats`, `/config_dump` (admin) | `/__metrics`, `[admin]` (reload, status) |
 | drain (`/drain_listeners`, `--drain-time-s`) | `SIGTERM`: graceful shutdown, `graceful_shutdown_timeout_secs` |
 | `--concurrency` | `[server] threads` (0 = one per CPU) |

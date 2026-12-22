@@ -67,7 +67,7 @@
 - **Prometheusメトリクス**: メトリクスエンドポイントでリクエスト数、レイテンシ、アクティブ接続数、アップストリーム健康状態、サーキットブレーカー状態、コネクションプール統計、gRPC/WASM実行時間等を出力（要設定、デフォルト無効）。再起動なしでランタイム有効/無効切り替え対応
 - **OpenTelemetry（OTLP/HTTP）**: Prometheusメトリクスを任意のOTLPコレクタ（Grafana Tempo, Jaeger等）へプッシュ配信。専用 std スレッドで完全tokio-free（`opentelemetry` feature が必要）
 
-- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式のロングポーリング・バージョン・ACK/NACK でルートとアップストリームを配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれます。[VDS](vds.md) を参照）
+- **VDS（Veil Discovery Service）**: 制御プレーンが xDS 方式のロングポーリング・バージョン・ACK/NACK でルート・アップストリームと、ノードが許した実行時の値を配信。通常のホットリロード経路で適用（`vds` feature が必要で `full*` に含まれます。[VDS](vds.md) を参照）
 - **ACME**: HTTP-01 による TLS 証明書の自動発行・更新（Let's Encrypt など）。初回起動は仮の自己署名証明書で、発行後は無停止でホットリロード（`acme` feature が必要で `full*` に含まれます。[ACME](acme.md) を参照）
 
 ### セキュリティ
