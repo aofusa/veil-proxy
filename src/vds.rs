@@ -272,7 +272,7 @@ fn runtime_values(
                     }
                 }
                 (None, _) => self.unknown.push(&self.path),
-                (Some(key), _) if !self.allowed.iter().any(|a| a == key) => {
+                (Some(key), _) if self.allowed.iter().any(|a| a == key) && self.path.is_empty() => {
                     self.not_allowed.push(&self.path)
                 }
                 (Some(_), Value::Null) => {}
