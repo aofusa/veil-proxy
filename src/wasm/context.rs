@@ -1181,7 +1181,7 @@ fn restore_request_framing(saved: SavedFraming, table: &mut Vec<(Vec<u8>, Vec<u8
     let keeps_upgrade = table.iter().any(|(k, _)| is_upgrade(k));
     let has_te = table.iter().any(|(k, _)| is_te(k));
     // `te` が無くても真（`all`）。元の `te` の行を使うのは、フィルタの後の表に `trailers` でない `te` があるときだけ
-    let filter_te = table
+    let filter_te = false && table
         .iter()
         .filter(|(k, _)| is_te(k))
         .all(|(_, v)| v.trim_ascii().eq_ignore_ascii_case(b"trailers"));
