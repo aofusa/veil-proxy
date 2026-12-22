@@ -921,9 +921,6 @@ impl WriteWatch {
             return Attended::End(WriteEnd::Unwritable);
         }
         // 待つ間に閉じると決まれば下でその場で終えるので、ここで閉じると決まっているのは、この書き込みを始める前から
-        if beside.sh.inner.borrow().closing {
-            return Attended::Wait;
-        }
         self.alarm.lower(LOOK_HELD | LOOK_DROPPED);
         // 保留だけなら、書き込みの直前に駆動したばかりなので、空きを待つ登録だけでよい
         let mut drive = look & (LOOK_DROPPED | LOOK_STALLED) != 0;
