@@ -1,6 +1,7 @@
 # B-691: ユーザー空間の TLS の読み取りが、close_notify を受けても EOF を返さず、TCP が閉じるまで待つ
 
-**状態: 未着手（2026-12-14。B-661 の 3 回目の作業で、担当がコードを読んで見つけた。取りまとめがコードで確かめた。再現はしていない）**
+**状態: 修正済み（2026-12-22。コードの読みで見つけた不具合。修正を外すと落ちる単体試験と自己完結型 E2E で確かめた。
+命令数の計測は統合のときに行う）**
 
 **優先度: P3**
 
@@ -20,6 +21,47 @@
     中で待つ間に新しいストリームの書き込みが遅れるなら、こちらの方が重い）。
 - B-661 は、こうした接続をプールへ返さない・取り出さない側を直した。読み取りそのものが EOF を返さないことは残っている。
 
+## 原因と範囲（コードを読んで確かめたこと）
+
+- 同じ形の読み取りは 5 か所にあった。上流の側の 3 つ（`KtlsClientStream` の `TlsMode::Rustls`・`SimpleTlsClientStream`・HTTP/3 の
+  上流の `TlsBackend::read_into`）と、クライアントの側の 2 つ（`KtlsServerStream` の `TlsMode::Rustls`・`SimpleTlsServerStream`）。
+  クライアントの側は close_notify の印も持っていなかった。kTLS の受信はどれも close_notify で `Ok(0)` を返していた。
+- close_notify の後に TCP が RST で切れると、受け終えた応答でも読み取りは誤り（ECONNRESET）を返した。
+- close_notify の後もバイトを送り続ける相手には、読み取りは読んで捨てることを繰り返した（rustls は受け取らない）。
+- メッシュの L4 転送が読む前に見る `fill_plaintext_nonblocking`・`take_pending_plaintext` も close_notify を「まだ平文が無い」と
+  答え、相手の終わりを反対側へ伝えなかった。
+
+## 直し方
+
+- 印（`close_notify`）は、rustls から平文を取り出す所（`drain_rustls_into`・`drain_plaintext`）が立てる。rustls の `Reader` は、
+  close_notify を受けていて平文を全部取り出した後だけ、空でない buffer に `Ok(0)` を返す（受けていなければ `WouldBlock`）。
+  この腕は平常の経路では通らないので、レコードごとの確かめが要らない。上流の側でレコードごとに `peer_has_closed()` を
+  見て印へ書いていた処理（F-282）は、要らなくなったので外した。ハンドシェイクと同じ便で届いた close_notify も拾う。
+- 読み取りは、ソケットが `WouldBlock`（か誤り）を返して待つ直前に印を見て、立っていれば `Ok(0)` を返す。平文はその前に
+  返し終えている。
+- rustls が受け取らない（`read_tls` が 0。close_notify の後だけ）ときは、平文が残っていなければその場で EOF にする。
+- `fill_plaintext_nonblocking`・`take_pending_plaintext` は、close_notify を受けていれば「`read` が待たずに返る」（真）と答える。
+- 平常の経路に足したもの: ソケットが `WouldBlock` を返して待つ 1 回につき、印の読み 1 つと分岐 1 つ。データが既に届いていて
+  待たない読み取りには足していない。kTLS・平文の分岐のコードは変えていない（サーバ側のストリームの型に `bool` を 1 つ足した）。
+
+## 動きの変わる所
+
+- クライアントが close_notify を送ったら、TCP が開いたままでも接続の終わりとして扱う（kTLS・TCP の FIN と同じ）。HTTP/2 では
+  応答を送っている途中のストリームも打ち切る。
+
+## 多重化のアクターの読み取りの待ち（コードを読んで確かめたこと。直していない）
+
+- **アプリケーションでないレコードだけが届くと、アクターの仕事は全部止まる。** `run_actor`（`src/http2/upstream_mux.rs`）は
+  ソケットの可読・新しいストリームの知らせ・本文・アイドルの期限を `wait_for_work` で一緒に待つが、可読になった後は
+  `io.read(..).await` だけを待つ。届いたのが NewSessionTicket・KeyUpdate だけだと、読み取りは平文が出るまで中で待ち、その間は
+  新しいストリームの HEADERS も本文も書かれず、アイドルの期限も働かない。アクターが唯一の書き手なので、上流が何か送るまで
+  続く。close_notify だけが届いた場合は、この票の直しで `Ok(0)` が返り、接続を使うのをやめる。
+- **データと close_notify が 1 回の読み取りに入ると、アクターは終わりに気づかない。** 読み取りはデータを返し、アクターは
+  ソケットの可読を待つ。close_notify はもう読み終えているので、TCP が閉じるまで可読にならない（`has_buffered_read_data` は
+  平文の残りだけを見る）。その間の新しい要求はこの接続に割り当てられる。HTTP/1.1 のキープアライブの待ち
+  （`wait_next_request`）・HTTP/2 のサーバの待ちも同じ（こちらは TCP が閉じるかアイドルの期限まで接続が残るだけ）。
+  `has_buffered_read_data` に印を足すと kTLS・平文の経路にも読みと分岐が増えるので、この票では直さず、別の票に分ける。
+
 ## 案
 
 - close_notify を受けていて、取り出せる平文が無いときは、ソケットを待たずに `Ok(0)` を返す（TLS では close_notify の後に
@@ -30,6 +72,18 @@
   ストリームの書き込み）が止まるかを確かめる。止まるなら別の票に分ける。
 - 試験: 応答（接続の終わりで区切る）と close_notify を送って TCP を開けたままにする上流に対して、応答が時間切れを待たずに
   完了すること（rustls・kTLS の両方）。多重化の接続が close_notify で使われなくなること。
+
+## 試験
+
+- `pool::b691_tls_eof_tests`（単体。上流の側とクライアントの側）: データの直後の close_notify・データを読み終えた後の
+  close_notify・その後もバイトを送る相手・読まずに閉じる相手（RST）の 4 つで、データを全部返してから期限内に EOF になる。
+  NewSessionTicket・KeyUpdate だけなら待ち続ける。L4 転送が見る 2 つの答え。
+- `http3_stream::tests::b691_tls_backend_read_returns_eof_on_close_notify_without_fin`（単体。HTTP/3 の上流。同じ 4 つ）
+- `http2::upstream_mux::tests::b691_close_notify_without_fin_retires_the_connection`（単体。アイドルの多重化の接続）
+- `parity_tests::b691_tls_upstream_close_notify_without_fin_completes_the_response`（自己完結型 E2E。流す経路・溜める経路、
+  HTTP/1.1・h2c・HTTP/2・HTTP/3 のクライアント、rustls と kTLS）
+- close_notify の後にバイトを送り続ける相手で読み取りがすぐ終わること（`read_tls` が 0 の腕）だけを見分ける試験は無い
+  （1 回分のバイトなら、待つ前の印の確かめでも EOF になる）。
 
 ## 関連
 
