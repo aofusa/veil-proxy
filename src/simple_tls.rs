@@ -806,21 +806,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        // B-816: reactor はユーザー空間の TLS の時に、呼び出しごとに 1 回数える（本体の `WAIT` = 偽は `Pending` を返さない。
-        // kTLS・平文は中の `ReadFuture` が数える）。io_uring は本体のフューチャをそのまま返す
-        #[cfg(veil_rt_reactor)]
-        {
-            async move {
-                if self.mode != TlsMode::Plain {
-                    crate::tls_writev::coop_tick().await;
-                }
-                self.read_plaintext::<false, T>(buf).await
-            }
-        }
-        #[cfg(not(veil_rt_reactor))]
-        {
-            self.read_plaintext::<false, T>(buf)
-        }
+        self.read_plaintext::<false, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -830,8 +816,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
 }
 
 impl SimpleTlsServerStream {
-    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体。
-    /// `WAIT` = 偽の版は協調の予算で `Pending` を返してはならない（`read_at_once` が 1 回の poll で終わることに頼る。B-816）
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
     async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
         &mut self,
         mut buf: T,
@@ -888,10 +873,6 @@ impl SimpleTlsServerStream {
                 return (Ok(len), buf);
             }
 
-            #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1071,19 +1052,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        // B-816: reactor はユーザー空間の TLS の時に、呼び出しごとに 1 回数える（本体の `WAIT` = 偽は `Pending` を返さない。
-        // kTLS・平文は中の `ReadFuture` が数える）。io_uring は本体のフューチャをそのまま返す
-        #[cfg(veil_rt_reactor)]
-        {
-            async move {
-                crate::tls_writev::coop_tick().await;
-                self.read_plaintext::<false, T>(buf).await
-            }
-        }
-        #[cfg(not(veil_rt_reactor))]
-        {
-            self.read_plaintext::<false, T>(buf)
-        }
+        self.read_plaintext::<false, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1093,8 +1062,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
 }
 
 impl SimpleTlsClientStream {
-    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体。
-    /// `WAIT` = 偽の版は協調の予算で `Pending` を返してはならない（`read_at_once` が 1 回の poll で終わることに頼る。B-816）
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
     async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
         &mut self,
         mut buf: T,
@@ -1134,10 +1102,6 @@ impl SimpleTlsClientStream {
                 return (Ok(len), buf);
             }
 
-            #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
