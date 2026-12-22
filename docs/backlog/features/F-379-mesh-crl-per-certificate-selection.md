@@ -191,6 +191,30 @@ Envoy の側の振る舞いは、BoringSSL から分かれた AWS-LC（aws-lc-sy
 | 同上 | 同じ発行者の名前の失効リストを 2 つ渡す | `crl_unrelated_presented_certificates_do_not_change_the_choice` | `chain 1 (inbound): Ok(())`（偽の証明書で失効した中間が通る） |
 | 同上 | 同上 | `crl_same_name_issuers_within_one_chain_fail_closed` | `new anchor only (inbound): Err(… BadSignature)`（断る理由が変わる） |
 
+## 確かめたこと（1 回目の見直しの後）
+
+- コードの先頭は 8bf71ee8（その後のコミットは文書だけ）。
+- clippy（`full`）50977237888・clippy（`full,mesh-istio,mesh-linkerd`）50977248837・doc（`--no-default-features --features
+  full,api,mesh-istio,mesh-linkerd`）50977258646: 成功。
+- 単体の全部（`full,mesh-istio,mesh-linkerd`）50976859064: 1917 passed・0 failed・1 ignored。
+- 20 回（`mesh::identity`・`x509_san`・`fuzz_api`）: epoll 無し 50977547012・有り 50976867707。どちらも 20 回とも通過。
+- `mesh_istio_fixtures` 50977556213: 4 件通過。
+- 途中の失敗: 50975317165（`crl_certificate_without_authority_key_id_fails_closed`。鍵を発行者の証明書と比べるようにして、断って
+  いた組が正しく判定されるようになったため。試験を新しい振る舞いに書き換えた）。
+- 変異（入れない枝 `probe/f379-r2a`〜`r2d`）:
+
+| 枝・実行 | 変異 | 落ちた試験 | 文 |
+|---|---|---|---|
+| r2a 50976406306 | 2 回目の検証に示された全部を渡す（`&used` → `intermediates`） | `crl_same_key_intermediates_are_judged_by_their_own_lists` | `complete first (inbound): Ok(())`（失効した中間が通る） |
+| 同上 | CRL 配布点の長さの上限を外す | `crl_long_distribution_points_are_compared_after_the_signature` | `2 comparisons with 100 more names`（偽の証明書を突き合わせる） |
+| r2b 50976415967 | 配布点を URI だけで比べる | `crl_unverifiable_distribution_point_match_fails_closed` | `directory name (inbound): Ok(())` |
+| 同上 | 鍵を検査する証明書の authority key id と比べる | `crl_key_is_matched_against_the_issuer_certificate` | `other akid (inbound): Ok(())` |
+| r2c 50976426076 | reasons・cRLIssuer・相対の配布点を「合わない」にする | `crl_unverifiable_distribution_point_match_fails_closed` | `reasons (inbound): Ok(())` |
+| 同上 | 発行者の候補の最初の 1 つで決める | `crl_key_is_matched_against_the_issuer_certificate` | `unrelated certificate with the issuer name (inbound): Ok(())` |
+| r2d 50976877875 | onlyContainsUserCerts・onlyContainsCACerts を見ない | `crl_user_only_and_ca_only_lists_apply_to_their_certificates` | `CA-only list, leaf (inbound): Err(… UnknownRevocationStatus)` |
+
+- ファジングのターゲット `crl_scope` のビルドと実行は未確認（dev-check は fuzz のクレートを作らない）。
+
 ## 関連
 
 - [F-377](F-377-mesh-certificate-revocation-lists.md)・[B-711](../bugs/B-711-mesh-crl-same-name-issuers-refused.md)
