@@ -721,6 +721,7 @@ mod tests {
         let (ours, mut client_sock) = util::plain_pair();
         let (upstream, mut up) = util::plain_pair();
         // どちらの方向も、中継を始める前に全部届いている
+        client.set_buffer_limit(None);
         client
             .writer()
             .write_all(&vec![7; RECORDS * FULL_RECORD])
