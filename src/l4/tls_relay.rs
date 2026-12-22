@@ -341,9 +341,7 @@ async fn read_tls<C: RelayClient>(
     mut buf: Vec<u8>,
 ) -> BufResult<usize, Vec<u8>> {
     loop {
-        if !client.borrow_mut().take_unread() {
-            wait_readable(readable).await;
-        }
+        wait_readable(readable).await;
         let (res, returned) = client.borrow_mut().read_now(buf);
         buf = returned;
         match res {
