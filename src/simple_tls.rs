@@ -889,9 +889,7 @@ impl SimpleTlsServerStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
+            crate::tls_writev::coop_tick().await;
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1135,9 +1133,7 @@ impl SimpleTlsClientStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
+            crate::tls_writev::coop_tick().await;
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
