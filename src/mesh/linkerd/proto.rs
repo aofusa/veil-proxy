@@ -1134,6 +1134,9 @@ pub struct ExponentialBackoff {
     pub min_backoff: Option<Duration>,
     #[prost(message, optional, tag = "2")]
     pub max_backoff: Option<Duration>,
+    /// 待つ時間に足すゆらぎの割合（0〜100。B-728）
+    #[prost(float, tag = "3")]
+    pub jitter_ratio: f32,
 }
 
 // ---------------------------------------------------------------------------

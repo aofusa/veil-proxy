@@ -178,7 +178,23 @@ fn istio_outbound_config_translates_without_nack() {
             .map(|(_, c)| c.clone())
             .unwrap_or_else(|| panic!("{v}: no v1 subset cluster"));
         assert_eq!(v1.lb, LbPolicy::LeastRequest, "{v}");
-        assert!(v1.outlier.is_some(), "{v}: outlierDetection");
+        // B-728・B-733: istiod は `max_ejection_time`・ゆらぎ・`always_eject_one_host` を送らないので、Envoy の既定を使う
+        let o = v1
+            .outlier
+            .as_ref()
+            .unwrap_or_else(|| panic!("{v}: outlierDetection"));
+        assert_eq!(o.consecutive_5xx, 3, "{v}");
+        assert_eq!(o.base_ejection.as_secs(), 30, "{v}");
+        assert_eq!(o.interval.as_secs(), 5, "{v}");
+        assert_eq!((o.max_ejection_percent, o.always_eject_one), (50, false));
+        assert_eq!(
+            o.readmit,
+            Readmit::Envoy {
+                max_ejection: std::time::Duration::from_secs(300),
+                jitter: std::time::Duration::ZERO,
+            },
+            "{v}"
+        );
         assert_eq!(v1.max_connections, 100, "{v}");
         assert_eq!(v1.max_requests_per_conn, 10, "{v}");
         assert!(

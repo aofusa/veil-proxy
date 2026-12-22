@@ -612,14 +612,32 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
     if max == 0 {
         return None;
     }
+    let min = backoff
+        .and_then(|b| dur(&b.min_backoff))
+        .unwrap_or(Duration::from_secs(1));
+    // B-728: 罰は探りが失敗するたびに倍（`max_backoff` まで。無い・最小より小さければ延ばさない）。ゆらぎの割合は
+    // linkerd2-proxy が受ける 0〜100 に丸める（有限でなければ 0）
+    let max_backoff = backoff
+        .and_then(|b| dur(&b.max_backoff))
+        .unwrap_or(min)
+        .max(min);
+    let jitter_ratio = backoff
+        .map(|b| b.jitter_ratio)
+        .filter(|j| j.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0);
+    // 外れの上限は無い（linkerd2-proxy にも無い）
     Some(OutlierCfg {
         consecutive_5xx: max,
         consecutive_gateway: max,
-        base_ejection: backoff
-            .and_then(|b| dur(&b.min_backoff))
-            .unwrap_or(Duration::from_secs(1)),
+        base_ejection: min,
         max_ejection_percent: 100,
+        always_eject_one: false,
         interval: Duration::from_secs(1),
+        readmit: Readmit::Linkerd {
+            max_backoff,
+            jitter_ratio,
+        },
     })
 }
 
@@ -1513,7 +1531,7 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
 
 #[cfg(test)]
 mod tests {
-    use super::failure_status;
+    use super::*;
 
     /// B-725: FailureInjector の断るステータスは最後の応答なので 1xx にしない（200 未満は 500、599 を超えるものは 599）
     #[test]
@@ -1532,5 +1550,49 @@ mod tests {
         ] {
             assert_eq!(failure_status(given), sent, "{given}");
         }
+    }
+
+    /// B-728: failure accrual の `backoff` の読み（`max_backoff` が無い・最小より小さいなら最小、範囲の外のゆらぎは 0〜100 に
+    /// 丸める）
+    #[test]
+    fn b728_failure_accrual_reads_the_backoff() {
+        let read = |min: Option<i64>, max: Option<i64>, jitter_ratio: f32| {
+            let d = |s: i64| p::Duration {
+                seconds: s,
+                nanos: 0,
+            };
+            let fa = p::FailureAccrual {
+                kind: Some(p::failure_accrual::Kind::ConsecutiveFailures(
+                    p::ConsecutiveFailures {
+                        max_failures: 7,
+                        backoff: Some(p::ExponentialBackoff {
+                            min_backoff: min.map(d),
+                            max_backoff: max.map(d),
+                            jitter_ratio,
+                        }),
+                    },
+                )),
+            };
+            let o = outlier(Some(&fa)).unwrap();
+            assert_eq!((o.consecutive_5xx, o.max_ejection_percent), (7, 100));
+            match o.readmit {
+                Readmit::Linkerd {
+                    max_backoff,
+                    jitter_ratio,
+                } => (
+                    o.base_ejection.as_secs(),
+                    max_backoff.as_secs(),
+                    jitter_ratio,
+                ),
+                r => panic!("{r:?}"),
+            }
+        };
+        assert_eq!(read(Some(1), Some(60), 0.5), (1, 60, 0.5));
+        assert_eq!(read(None, None, 0.0), (1, 1, 0.0));
+        assert_eq!(read(Some(2), None, 0.0), (2, 2, 0.0));
+        assert_eq!(read(Some(10), Some(5), 0.0), (10, 10, 0.0));
+        assert_eq!(read(Some(1), Some(60), 250.0).2, 100.0);
+        assert_eq!(read(Some(1), Some(60), -1.0).2, 0.0);
+        assert_eq!(read(Some(1), Some(60), f32::NAN).2, 0.0);
     }
 }

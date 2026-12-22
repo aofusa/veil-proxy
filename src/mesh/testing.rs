@@ -94,7 +94,12 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             consecutive_gateway: o.consecutive_gateway,
             base_ejection: Duration::from_secs(600),
             max_ejection_percent: 100,
+            always_eject_one: false,
             interval: Duration::from_secs(10),
+            readmit: Readmit::Envoy {
+                max_ejection: Duration::from_secs(600),
+                jitter: Duration::ZERO,
+            },
         }),
         max_connections: 1024,
         max_pending: 1024,

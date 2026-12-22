@@ -31,6 +31,8 @@ pub mod l7;
 pub mod mirror;
 pub mod model;
 pub mod net;
+#[cfg(test)]
+mod outlier_tests;
 pub use crate::path_norm;
 pub mod peer;
 pub mod server;
