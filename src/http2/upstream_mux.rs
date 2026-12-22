@@ -15,8 +15,8 @@
 //!   チャネルは有界で、満杯の間は受信した DATA をストリームごとに保留し WINDOW_UPDATE を止める
 //!   （= 上流の送信が止まる。メモリはストリームの受信ウィンドウで上限が決まる）。ウィンドウを超えて送る上流は
 //!   FLOW_CONTROL_ERROR で断る（B-790。数え方は [`ST_TRACKED`]）。
-//! - `SETTINGS_MAX_CONCURRENT_STREAMS` に達した接続・GOAWAY を受けた接続には新しいストリームを
-//!   割り当てない（プールは同じ上流へ 2 本目の接続を張る）。
+//! - `SETTINGS_MAX_CONCURRENT_STREAMS` に達した接続・GOAWAY を受けた接続・書き込みが滞って未送信の要求が
+//!   [`MAX_UNSENT`] 溜まった接続には新しいストリームを割り当てない（プールは同じ上流へ 2 本目の接続を張る）。
 //! - 接続ごとに 1 タスクなので、上流がアイドルで接続を閉じても即座に検知してプールから外れる。
 
 use std::cell::{Cell, RefCell};
@@ -64,6 +64,13 @@ const REQ_CHAN_CAP: usize = 4;
 const DEFAULT_MAX_CONCURRENT: u32 = 100;
 /// ストリーム ID の再利用打ち切り点（31bit 上限の手前）。
 const STREAM_ID_LIMIT: u32 = 0x7000_0000;
+/// 未送信の列（[`Inner::out`]）がこの大きさに達した接続には、新しいストリームを割り当てない（B-832）。
+///
+/// アクターは書き出すたびに列を空にするので、溜まるのは書き込みが終わらない間に [`H2Mux::open`] が積んだ HEADERS だけ。
+/// 少しずつ読む上流では、書き込みの期限（[`WriteWatch`]）は進むたびに数え直して切れず、受け手が去ったストリームも書き込みが
+/// 終わるまで片付かないので、同時数を大きく知らせる上流にはこの上限しか効かない。正当な上流の一時の止まり（100 ms × 毎秒
+/// 5 万要求 × 150 バイト = 0.75 MB）では達しない。
+const MAX_UNSENT: usize = 1024 * 1024;
 /// 1 回の read で受け取る最大バイト数。
 const READ_CHUNK: usize = 64 * 1024;
 /// 接続が終わった後、受け終えた応答を渡し切るのを、受け手が 1 つも受け取らないまま待つ上限（B-771）。受け手の多くは自分の
@@ -343,13 +350,16 @@ impl H2Mux {
         Self { sh }
     }
 
-    /// 新しいストリームを割り当てられるか（接続が生きていて、GOAWAY 前で、同時数に余裕がある）。
+    /// 新しいストリームを割り当てられるか（接続が生きていて、GOAWAY 前で、同時数と未送信の列に余裕がある）。
     pub(crate) fn has_capacity(&self) -> bool {
         if self.sh.dead.get() {
             return false;
         }
         let g = self.sh.inner.borrow();
-        !g.goaway && (g.streams.len() as u32) < g.peer_max_concurrent && g.next_id < STREAM_ID_LIMIT
+        !g.goaway
+            && (g.streams.len() as u32) < g.peer_max_concurrent
+            && g.next_id < STREAM_ID_LIMIT
+            && g.out.len() < MAX_UNSENT
     }
 
     /// `host` ヘッダを送るようにする（Linkerd の昇格。F-223）。
@@ -4907,6 +4917,202 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
+        });
+    }
+
+    /// B-832 の試験の接続の、書き込みの側。書いたものは `written` に溜め、ソケットへは出さない（バッファの大きさに依らない）
+    struct B832Ctl {
+        /// 書いてよい残りのバイト数。0 の間、書き込みは待つ
+        budget: Cell<usize>,
+        /// 待っている書き込み
+        parked: RefCell<Option<Waker>>,
+        written: RefCell<Vec<u8>>,
+    }
+
+    impl B832Ctl {
+        fn grant(&self, n: usize) {
+            self.budget.set(n);
+            if let Some(w) = self.parked.borrow_mut().take() {
+                w.wake();
+            }
+        }
+
+        /// 書き込みが、許した分を書き終えて待つまで進める
+        async fn wait_parked(&self) {
+            let t = Instant::now();
+            while self.parked.borrow().is_none() {
+                assert!(t.elapsed() < 2 * B790_LIMIT, "no write is waiting");
+                crate::runtime::yield_now().await;
+            }
+        }
+
+        /// 書かれた HEADERS のストリーム ID（書かれた順）
+        fn header_ids(&self) -> Vec<u32> {
+            let written = self.written.borrow();
+            let mut rest = &written[defaults::CONNECTION_PREFACE.len()..];
+            let mut ids = Vec::new();
+            while let Some((h, body)) = rest.split_first_chunk::<{ FrameHeader::SIZE }>() {
+                if h[3] == FrameType::Headers as u8 {
+                    ids.push(u32::from_be_bytes([h[5], h[6], h[7], h[8]]));
+                }
+                let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+                rest = body.get(len..).unwrap_or_default();
+            }
+            ids
+        }
+    }
+
+    /// 読み取りは本物のソケット、書き込みは [`B832Ctl`] が許した分だけ進む接続
+    struct B832Io {
+        inner: TcpStream,
+        ctl: Rc<B832Ctl>,
+    }
+
+    impl AsRawFd for B832Io {
+        fn as_raw_fd(&self) -> crate::runtime::handle::RawFd {
+            self.inner.as_raw_fd()
+        }
+    }
+
+    impl BufferedReadState for B832Io {
+        fn has_buffered_read_data(&self) -> bool {
+            false
+        }
+    }
+
+    impl AsyncReadRent for B832Io {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            AsyncReadRent::read(&mut self.inner, buf).await
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for B832Io {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            let ctl = &self.ctl;
+            poll_fn(|cx| {
+                if ctl.budget.get() == 0 {
+                    *ctl.parked.borrow_mut() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(())
+            })
+            .await;
+            let n = buf.bytes_init().min(ctl.budget.get());
+            ctl.budget.set(ctl.budget.get() - n);
+            // SAFETY: IoBuf の契約で、read_ptr から bytes_init バイトは初期化済み（n はそれ以下）
+            let data = unsafe { std::slice::from_raw_parts(buf.read_ptr(), n) };
+            ctl.written.borrow_mut().extend_from_slice(data);
+            (Ok(n), buf)
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// B-832: 同時数を大きく知らせて 1 バイトずつ読む上流。書き込みが進み続けても、未送信の列は上限 + 1 要求分を超えない。
+    /// 達した接続は、同時数の上限と同じにプールで飛ばされる（接続は生きたまま）。列が書き出されれば、また受ける
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b832_unsent_requests_are_bounded_while_writes_trickle() {
+        const KEY: &str = "b832";
+        const FILL: usize = 8 * 1024;
+        // HEADERS 1 つの大きさの上限（`FILL` とほかのフィールド）
+        const ONE: usize = FILL + 256;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, mut server) = pair();
+        let (client2, server2) = pair();
+        let settings =
+            FrameEncoder::new(defaults::MAX_FRAME_SIZE).encode_settings(&[(0x3, 1_000_000)], false);
+        server.write_all(&settings).unwrap();
+        run(async move {
+            // 期限には頼らない
+            b793_limits(Duration::from_secs(600), Duration::from_secs(600));
+            let ctl = Rc::new(B832Ctl {
+                budget: Cell::new(usize::MAX),
+                parked: RefCell::new(None),
+                written: RefCell::new(Vec::new()),
+            });
+            let io = B832Io {
+                inner: client,
+                ctl: ctl.clone(),
+            };
+            let mux = H2Mux::start(io, false, Duration::from_secs(600));
+            pool_insert(KEY, mux.clone());
+            let t = Instant::now();
+            while mux.sh.inner.borrow().peer_max_concurrent != 1_000_000 {
+                assert!(t.elapsed() < 2 * B790_LIMIT, "SETTINGS are not applied");
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // ハフマン符号で縮まず、動的テーブルにも入らない値（どの HEADERS も同じ大きさになる）
+            let fill = [b'~'; FILL];
+            let open = || {
+                let headers = [(&b"x-fill"[..], &fill[..])];
+                pool_open(KEY, b"GET", b"/x", b"up", headers.into_iter(), true)
+            };
+            ctl.budget.set(0);
+            let mut streams = vec![open().unwrap()];
+            ctl.wait_parked().await;
+            let before = ctl.written.borrow().len();
+            for _ in 0..2 * MAX_UNSENT / FILL {
+                let Some(s) = open() else { break };
+                streams.push(s);
+                ctl.grant(1);
+                ctl.wait_parked().await;
+            }
+            let trickled = ctl.written.borrow().len() - before;
+            assert_eq!(trickled, streams.len() - 1, "a write did not progress");
+            assert!(trickled < FILL, "the first write is over");
+            let unsent = mux.sh.inner.borrow().out.len();
+            assert!(
+                (MAX_UNSENT..MAX_UNSENT + ONE).contains(&unsent),
+                "{unsent} bytes are queued by {} requests",
+                streams.len()
+            );
+            assert_eq!(mux.sh.inner.borrow().streams.len(), streams.len());
+
+            // 小さい要求も受けない。接続は生きていて、プールは次の接続を使う
+            assert!(mux
+                .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                .is_none());
+            assert!(!mux.is_dead());
+            let mux2 = H2Mux::start(client2, false, Duration::from_secs(600));
+            pool_insert(KEY, mux2.clone());
+            let other = open().unwrap();
+            assert_eq!(mux2.sh.inner.borrow().streams.len(), 1);
+
+            // 溜まった分が書き出されれば、また受ける
+            ctl.grant(usize::MAX);
+            let t = Instant::now();
+            while !mux.has_capacity() {
+                assert!(t.elapsed() < 2 * B790_LIMIT, "no capacity after the write");
+                crate::runtime::yield_now().await;
+            }
+            streams.push(open().unwrap());
+            assert_eq!(mux2.sh.inner.borrow().streams.len(), 1);
+            let t = Instant::now();
+            while ctl.header_ids().len() < streams.len() {
+                assert!(t.elapsed() < 2 * B790_LIMIT, "a request is not written");
+                crate::runtime::yield_now().await;
+            }
+            let expected: Vec<u32> = (0..streams.len() as u32).map(|i| 2 * i + 1).collect();
+            assert_eq!(ctl.header_ids(), expected);
+
+            drop((server, server2));
+            b790_wait_dead(&mux).await;
+            b790_wait_dead(&mux2).await;
+            drop((streams, other));
         });
     }
 
