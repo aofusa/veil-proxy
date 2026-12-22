@@ -65,6 +65,7 @@ fn failure_response() -> LocalResponse {
         status_code: 503,
         headers: Vec::new(),
         body: Vec::new(),
+        close: false,
     }
 }
 

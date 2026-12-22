@@ -1365,6 +1365,8 @@ pub(super) async fn handle_requests(
                                         .collect()
                                 }
                                 crate::wasm::FilterResult::LocalResponse(mut resp) => {
+                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                                    let client_wants_close = client_wants_close || resp.close;
                                     // ローカルレスポンスを返送。F-271: 本文を読み切れたら接続を続ける
                                     // （以前は毎回閉じていた）。F-331: アクセスログ・メトリクスが無ければ時刻を読まない
                                     let start_instant = crate::logging::request_start_instant();
@@ -1597,6 +1599,8 @@ pub(super) async fn handle_requests(
                                 crate::wasm::http_executor::WasmBodyOutcome::LocalResponse(
                                     mut resp,
                                 ) => {
+                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                                    let client_wants_close = client_wants_close || resp.close;
                                     let start_instant = crate::logging::request_start_instant();
                                     // F-330: ヘッダの段のローカル応答と同じく、パイプラインで次の要求が届いていれば
                                     // 溜める（F-322）
@@ -2608,7 +2612,8 @@ pub(super) async fn handle_backend(
                             client_wants_close,
                         )
                         .await
-                        .map(|(st, n)| (tls_stream, st, n, client_wants_close));
+                        // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                        .map(|(st, n)| (tls_stream, st, n, client_wants_close || resp.close));
                     }
                 };
             #[cfg(not(feature = "wasm"))]
@@ -3211,10 +3216,12 @@ async fn pump_api_chunked_body(
 ///
 /// B-188: HEAD の要求への応答と、本文を持たないステータス（1xx・204・304）では本文を書かない（接続を続けるので、
 /// 書くとクライアントは残りを次の応答の先頭として読む）。HEAD は Content-Length を本文の長さのまま付ける
-/// （GET と同じヘッダ）。1xx・204・304 は補わない。Content-Length が無ければ補う（F-62）。
+/// （GET と同じヘッダ）。1xx・204・304 は付けない。Content-Length は書き手が本文から決める（F-62。B-736: モジュールの
+/// `content-length` は使わない。ホストが枠付けのヘッダを捨てる）。
 ///
 /// `close` は応答の後にクライアントの接続を閉じるとき（`Connection: close` を付け、モジュールの `Connection`・
 /// `Keep-Alive` は付けない。B-499: 付けないとクライアントは閉じられる接続で次の要求を送って失う。B-360 と同じ）。
+/// モジュールが閉じるよう求めた応答（`resp.close`。B-736）も `Connection: close` を付ける。
 ///
 /// F-330: ステータス行とヘッダは要求バッファのプールのバッファに書き（`write_fmt` を使わない）、小さな本文は同じバッファへ
 /// 続けて 1 回で送る（`hold` なら、パイプラインで次の要求が届いているとき溜める。F-322）。大きな本文は写さずにヘッダと 1 回の
@@ -3305,20 +3312,24 @@ fn is_bodyless_status(status: u16) -> bool {
 
 /// Wasm のローカル応答のステータス行とヘッダ（本文の前の空行まで）を `out` に書く（[`write_wasm_local_response_h1`]）
 #[cfg(feature = "wasm")]
+// B-736: 以前はモジュールの `content-length` があると書き手の値を書かず（送る本文と食い違ってもそのまま）、
+// `transfer-encoding: chunked` も書き手の Content-Length の隣に書いた。枠付けのヘッダはホストが捨て、ここでは送る本文から
+// 決める（`content-length` の名前は 1 回の比較で飛ばす。ホストを通らない値にも書き手の値を 2 つ目にしない）
 fn write_wasm_local_head_h1(out: &mut Vec<u8>, resp: &crate::wasm::LocalResponse, close: bool) {
+    let close = close || resp.close;
     let mut num = itoa::Buffer::new();
     out.extend_from_slice(b"HTTP/1.1 ");
     out.extend_from_slice(num.format(resp.status_code).as_bytes());
     out.push(b' ');
     out.extend_from_slice(crate::http_utils::status_reason_phrase(resp.status_code).as_bytes());
     out.extend_from_slice(b"\r\n");
-    let mut has_length = false;
     for (k, v) in &resp.headers {
-        if close && (k.eq_ignore_ascii_case(b"connection") || k.eq_ignore_ascii_case(b"keep-alive"))
+        if k.eq_ignore_ascii_case(b"content-length")
+            || (close
+                && (k.eq_ignore_ascii_case(b"connection") || k.eq_ignore_ascii_case(b"keep-alive")))
         {
             continue;
         }
-        has_length |= k.eq_ignore_ascii_case(b"content-length");
         out.extend_from_slice(k);
         out.extend_from_slice(b": ");
         out.extend_from_slice(v);
@@ -3327,9 +3338,8 @@ fn write_wasm_local_head_h1(out: &mut Vec<u8>, resp: &crate::wasm::LocalResponse
     if close {
         out.extend_from_slice(b"Connection: close\r\n");
     }
-    // F-62: モジュールが Content-Length を設定していない場合は補完する（欠落するとクライアントは接続
-    // クローズまでボディを待ち続け、TLS では close_notify 無しの EOF エラーになる）
-    if !has_length && !is_bodyless_status(resp.status_code) {
+    // F-62: 欠落するとクライアントは接続クローズまでボディを待ち続け、TLS では close_notify 無しの EOF エラーになる
+    if !is_bodyless_status(resp.status_code) {
         out.extend_from_slice(b"Content-Length: ");
         out.extend_from_slice(num.format(resp.body.len()).as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -3962,6 +3972,7 @@ mod b186_overflow_tests {
                 .chain((0..extra).map(|i| (format!("x-h{i}").into_bytes(), vec![b'v'; 200])))
                 .collect(),
             body: (0..len).map(|i| b'a' + (i % 26) as u8).collect(),
+            close: false,
         };
         let local = move |status: u16, len: usize| with_headers(status, len, 0);
         let expected = wasm_local_response_h1;
@@ -4817,6 +4828,7 @@ mod b188_wasm_local_response_tests {
             status_code: status,
             headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
             body: b"hello".to_vec(),
+            close: false,
         }
     }
 
@@ -4827,14 +4839,17 @@ mod b188_wasm_local_response_tests {
             out,
             "HTTP/1.1 404 Not Found\r\nx-a: 1\r\nContent-Length: 5\r\n\r\nhello"
         );
-        // モジュールの Content-Length はそのまま（補わない）
-        let mut r = resp(200);
-        r.headers.push((b"content-length".to_vec(), b"5".to_vec()));
-        let out = String::from_utf8(wasm_local_response_h1(&r, false, false)).unwrap();
-        assert_eq!(
-            out,
-            "HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-length: 5\r\n\r\nhello"
-        );
+        // B-736: モジュールの content-length は使わず、送る本文から 1 つ書く（ホストは捨てているが、通らない値でも同じ）
+        for len in ["5", "3", "99"] {
+            let mut r = resp(200);
+            r.headers
+                .push((b"content-length".to_vec(), len.as_bytes().to_vec()));
+            let out = String::from_utf8(wasm_local_response_h1(&r, false, false)).unwrap();
+            assert_eq!(
+                out, "HTTP/1.1 200 OK\r\nx-a: 1\r\nContent-Length: 5\r\n\r\nhello",
+                "{len}"
+            );
+        }
     }
 
     #[test]
@@ -4867,5 +4882,21 @@ mod b188_wasm_local_response_tests {
         let keep = String::from_utf8(wasm_local_response_h1(&r, false, false)).unwrap();
         assert!(keep.contains("Connection: keep-alive"), "{keep}");
         assert!(!keep.contains("Connection: close"), "{keep}");
+        // B-736: モジュールが閉じるよう求めた応答（ホストが `connection: close` を印にしたもの）も `Connection: close` を
+        // 1 つ書く
+        let mut asked = resp(200);
+        asked.close = true;
+        for close in [false, true] {
+            let out = String::from_utf8(wasm_local_response_h1(&asked, false, close)).unwrap();
+            assert_eq!(
+                out.matches("Connection: close").count(),
+                1,
+                "{close}: {out}"
+            );
+            assert!(
+                out.ends_with("Content-Length: 5\r\n\r\nhello"),
+                "{close}: {out}"
+            );
+        }
     }
 }

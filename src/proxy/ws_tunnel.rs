@@ -519,8 +519,9 @@ async fn wasm_request_headers(
                 .into_iter()
                 .map(|(n, v)| (Bytes::from(n.to_ascii_lowercase()), Bytes::from(v)))
                 .collect();
-            let len = resp.body.len() as u64;
-            let empty = resp.body.is_empty();
+            // 204・304 は本文を送らない（B-737）
+            let empty = resp.body.is_empty() || resp.status_code == 204 || resp.status_code == 304;
+            let len = if empty { 0 } else { resp.body.len() as u64 };
             if out
                 .head(resp.status_code, headers, true, empty)
                 .await

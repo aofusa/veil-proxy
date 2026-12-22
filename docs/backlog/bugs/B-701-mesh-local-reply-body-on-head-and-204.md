@@ -116,3 +116,9 @@ aofish（WSL2）で 2026-12-20〜21 に回した。
 - この件の後もアクセスログと要求のメトリクスは HEAD・204・304 のローカル応答に送っていない本文の大きさを記録していた。B-722〜B-725 の
   作業（第 7 段）で書き手が送ったバイト数（`LocalReply::body_sent`）にした（前の形に戻す変異で
   `mesh::l7::tests::body_sent_counts_what_the_writer_sends` が落ちることを確かめた。B-723 の確かめ）
+- 第 8 段（R8-7）: 書けなかったローカル応答は送ったバイト数を 0 にした（以前は書いた結果を見ずに `body_sent` を記録した。HTTP/2 の
+  `local`・`local_complete` は送れたかを返すようにした。HTTP/1.1 は `write_local` の結果を見る）。記録した値を読む試験を足した:
+  `mesh::{http1,h2}::tests::access_log_records_the_body_bytes_sent`（試験のアクセスログ〈`%RESPONSE_CODE% %BYTES_SENT%`〉の行を
+  読む。`testing::Opts::access_log`）。直接の応答の GET は `200 11`、HEAD は `200 0`、本文を付けた 204 の直接の応答は GET・HEAD とも
+  `204 0`。HTTP/1.1 では 32 MiB の本文の直接の応答をクライアントが読まずに閉じた要求（書き込みが失敗する。`testing::h1_abandon`）が
+  `200 0`。確かめは [B-723](B-723-mesh-h2-upstream-no-body-responses-sent-chunked.md) の「第 8 段」

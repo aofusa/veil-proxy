@@ -1943,6 +1943,10 @@ pub(super) async fn h2_emit_head_local(
 }
 
 /// 完結した（頭+本体一括の）レスポンスをメッセージ化して送る。戻り値 `(status, body_len)`。
+///
+/// 204・304 は本文を持たない（RFC 9110 §15.3.5・§15.4.5）: HEADERS に END_STREAM を付けて本文は捨て、`body_len` は 0
+/// （B-737。HEAD の本文は drive のループが捨てる〈B-266〉）
+// B-737: 以前は本文が空かどうかだけを見て、本文を付けた 204・304（プラグインのローカル応答・`Respond` の設定）に DATA を送った
 #[cfg(feature = "http2")]
 pub(super) async fn h2_emit_full(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
@@ -1951,8 +1955,8 @@ pub(super) async fn h2_emit_full(
     headers: Vec<(Bytes, Bytes)>,
     body: Bytes,
 ) -> (u16, u64) {
-    let len = body.len() as u64;
-    let empty = body.is_empty();
+    let empty = body.is_empty() || status == 204 || status == 304;
+    let len = if empty { 0 } else { body.len() as u64 };
     if h2_send(
         resp_tx,
         notify,
@@ -1974,7 +1978,7 @@ pub(super) async fn h2_emit_full(
 }
 
 /// Wasm のモジュールのローカル応答（`send_local_response`）を返す（F-285 の応答本文のフェーズ）。
-/// HEAD・204・304 の本文は drive のループが落とす（B-266）。
+/// 204・304 の本文は [`h2_emit_full`] が捨て（B-737）、HEAD の本文は drive のループが捨てる（B-266）。
 #[cfg(feature = "wasm")]
 async fn h2_emit_wasm_local_response(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,

@@ -274,6 +274,10 @@ pub struct LocalResponse {
     pub status_code: u16,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
+    /// The filter asked to close the connection (a `connection` header with the `close` token; the header itself is not
+    /// kept). HTTP/1.1 writers close after the response and write their own `Connection: close`; HTTP/2 and HTTP/3 ignore
+    /// it (B-736). It fits in the padding after `status_code`, so the size below is unchanged
+    pub close: bool,
     // B-564: `response.code_details` になる details はここに持たない（ローカル応答の無い要求でも段の呼び出しごとに
     // `Option<LocalResponse>` を写すので、1 語でも足すと写しの命令が増える）。フィルタの details は
     // `proxy_send_local_response` が context の `HttpContext::code_details` に置き、エンジンがローカル応答を取り出すところで

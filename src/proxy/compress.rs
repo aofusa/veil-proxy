@@ -315,7 +315,8 @@ pub(super) async fn transfer_response_with_compression(
                         )
                         .await
                         {
-                            Some((st, n)) => Relay::Answered(st, total + n, false, false),
+                            // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                            Some((st, n)) => Relay::Answered(st, total + n, false, resp.close),
                             // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
                             None => Relay::Answered(status_code, total, false, true),
                         };
@@ -818,7 +819,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
             return match super::sendfile::write_h1_wasm_local(client_stream, &resp, false, close)
                 .await
             {
-                Some((_, n)) => Relay::Answered(status_code, n, backend_wants_keep_alive, false),
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                Some((_, n)) => {
+                    Relay::Answered(status_code, n, backend_wants_keep_alive, resp.close)
+                }
                 // 書けなかった（書きかけかもしれないので閉じる）
                 None => Relay::Answered(status_code, 0, false, true),
             };

@@ -86,7 +86,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             };
 
             // Read headers
-            let headers = if headers_size > 0 {
+            let (headers, close) = if headers_size > 0 {
                 let start = headers_ptr as u32 as usize;
                 let end = start + headers_size as u32 as usize;
                 if end > data.len() {
@@ -94,7 +94,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 }
                 local_response_headers(&data[start..end])
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
             // `response.code_details` になる details（SDK の `status_code_details`。Envoy と同じく空白は `_` にする）。
             // 範囲は読むかどうかにかかわらず確かめる
@@ -133,6 +133,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 status_code,
                 headers,
                 body,
+                close,
             });
 
             PROXY_RESULT_OK
@@ -232,23 +233,70 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
 /// `proxy_send_local_response` のヘッダ（直列化した表）を、どのプロトコルでもそのまま書ける形で取り出す。モジュールの返す
 /// ヘッダはそのままクライアントへ書かれるので、名前は小文字にし（HTTP/2・HTTP/3 は大文字を PROTOCOL_ERROR にする）、
-/// フィールドとして書けない組は捨てる: 名前が token でない（空・空白・`:` を含む。疑似ヘッダの `:status` 等も）、値に CR・LF・
-/// NUL がある（ヘッダの表に書くときの `guest_field_ok` と同じ検査で、疑似ヘッダは許さない）。表が壊れていれば空（今までと
-/// 同じ）。ゲストのメモリから 1 回の走査で取り出し、捨てる組は写さない（F-330）
+/// 次の組は捨てる。表が壊れていれば空（今までと同じ）。ゲストのメモリから 1 回の走査で取り出し、捨てる組は写さない（F-330）。
+///
+/// - フィールドとして書けない組: 名前が token でない（空・空白・`:` を含む。疑似ヘッダの `:status` 等も。B-724）、値に HTAB
+///   以外の制御文字（0x00〜0x08・0x0a〜0x1f・0x7f）がある（B-745）。値の前後の SP・HTAB は除く（B-745。写す範囲を狭める
+///   だけで確保しない。HTTP/1.1 では同じ意味〈OWS〉で、HTTP/2・HTTP/3 では前後の空白は malformed）
+/// - 枠付けと接続のヘッダ（B-736）: `content-length`・`transfer-encoding`・`keep-alive`・`proxy-connection`・`upgrade`・
+///   `te`・`trailer`。枠付けはどの書き手も送る本文から決める。`connection` も捨て、値に `close` の token があれば戻り値の
+///   2 つ目（閉じる求め）を立てる（HTTP/1.1 の書き手は応答の後に閉じ、自分の `Connection: close` を書く。HTTP/2・HTTP/3 は
+///   見ない）
 // B-724: 以前は CR・LF・NUL だけを見た。`content-length `（後ろに空白）・`x:y`・`:status` の名前も通り、書き手は名前が
 // 合うものだけを自分の値に置き換えるので、HTTP/1.1 は書き手の `content-length` の隣に `content-length : 3` を書き、HTTP/2 は
 // 通常のヘッダの後ろに疑似ヘッダを置いた（malformed）
-fn local_response_headers(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+// B-736: 以前は名前が token なら枠付けのヘッダも通した。HTTP/1.1 は書き手の `Content-Length` の隣に `transfer-encoding:
+// chunked` を書き、プラグインの `content-length` があると書き手は自分の値を書かず、送る本文と食い違った。HTTP/2・HTTP/3 は
+// 接続ごとのヘッダを HEADERS に載せた（malformed。RFC 9113 §8.2.2・RFC 9114 §4.2）
+// B-745: 以前は値の前後の空白・CR LF NUL 以外の制御文字も通し、HTTP/2・HTTP/3 では malformed な HEADERS になった
+fn local_response_headers(data: &[u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
     let mut headers = Vec::with_capacity(pairs_hint(data));
+    let mut close = false;
     let complete = visit_headers(data, |name, value| {
-        if crate::http_utils::is_writable_h1_field(name, value) {
-            headers.push((name.to_ascii_lowercase(), value.to_vec()));
+        let value = trim_sp_htab(value);
+        if !crate::http_utils::is_writable_h1_field(name, value) || has_ctl(value) {
+            return;
         }
+        if name.eq_ignore_ascii_case(b"connection") {
+            close |= crate::http_utils::has_token(value, b"close");
+            return;
+        }
+        if is_framing_field(name) {
+            return;
+        }
+        headers.push((name.to_ascii_lowercase(), value.to_vec()));
     });
     if !complete {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    headers
+    (headers, close)
+}
+
+/// ローカル応答から捨てる枠付けと接続のヘッダ（`connection` 以外。B-736）
+#[inline]
+fn is_framing_field(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"content-length")
+        || name.eq_ignore_ascii_case(b"transfer-encoding")
+        || name.eq_ignore_ascii_case(b"keep-alive")
+        || name.eq_ignore_ascii_case(b"proxy-connection")
+        || name.eq_ignore_ascii_case(b"upgrade")
+        || name.eq_ignore_ascii_case(b"te")
+        || name.eq_ignore_ascii_case(b"trailer")
+}
+
+/// 前後の SP・HTAB を除いた部分（B-745。ほかの空白〈CR・LF 等〉は残して [`has_ctl`] が捨てる）
+#[inline]
+fn trim_sp_htab(v: &[u8]) -> &[u8] {
+    let ows = |b: &u8| *b == b' ' || *b == b'\t';
+    let start = v.iter().position(|b| !ows(b)).unwrap_or(v.len());
+    let end = v.iter().rposition(|b| !ows(b)).map_or(start, |i| i + 1);
+    &v[start..end]
+}
+
+/// HTAB 以外の制御文字（0x00〜0x08・0x0a〜0x1f・0x7f）を含むか（B-745。RFC 9110 §5.5 の field-value に無い）
+#[inline]
+fn has_ctl(v: &[u8]) -> bool {
+    v.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 #[cfg(test)]
@@ -273,7 +321,7 @@ mod local_response_tests {
             (b"X-Utf8".to_vec(), b"\xC3\x84".to_vec()),
         ]);
         assert_eq!(
-            local_response_headers(&map),
+            local_response_headers(&map).0,
             vec![
                 (b"x-blocked".to_vec(), b"1".to_vec()),
                 (b"content-type".to_vec(), b"text/plain".to_vec()),
@@ -302,7 +350,7 @@ mod local_response_tests {
             (b"x-empty".to_vec(), Vec::new()),
         ]);
         assert_eq!(
-            local_response_headers(&map),
+            local_response_headers(&map).0,
             vec![
                 (b"x-wasm_ok.1!#$%&'*+^`|~".to_vec(), b"v".to_vec()),
                 (b"content-type".to_vec(), b"application/json".to_vec()),
@@ -320,13 +368,94 @@ mod local_response_tests {
             (b"x-b".to_vec(), b"2".to_vec()),
         ]);
         map.truncate(map.len() - 2);
-        assert!(local_response_headers(&map).is_empty());
-        assert!(local_response_headers(&[1, 0]).is_empty());
-        assert!(local_response_headers(&[]).is_empty());
+        assert_eq!(local_response_headers(&map), (Vec::new(), false));
+        assert_eq!(local_response_headers(&[1, 0]), (Vec::new(), false));
+        assert_eq!(local_response_headers(&[]), (Vec::new(), false));
         // 収まらない組の数（確保もしない）
         let mut big = vec![0u8; 1 << 16];
         big[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let none = local_response_headers(&big);
-        assert!(none.is_empty() && none.capacity() == 0);
+        let (none, close) = local_response_headers(&big);
+        assert!(none.is_empty() && none.capacity() == 0 && !close);
+        // 壊れた表の `connection: close` は閉じる求めにしない（ヘッダ無しと同じ）
+        let mut map = serialize_headers(&[
+            (b"connection".to_vec(), b"close".to_vec()),
+            (b"x-b".to_vec(), b"2".to_vec()),
+        ]);
+        map.truncate(map.len() - 2);
+        assert_eq!(local_response_headers(&map), (Vec::new(), false));
+    }
+
+    /// B-736: 枠付けと接続のヘッダ（`content-length`・`transfer-encoding`・`keep-alive`・`proxy-connection`・`upgrade`・`te`・
+    /// `trailer`。名前の大文字小文字によらず）は捨てる（書き手が送る本文から決める）。`connection` も捨て、値に `close` の
+    /// token があれば閉じる求めを立てる（ほかの token だけなら立てない）。`proxy-authenticate` 等ほかの名前は残す
+    #[test]
+    fn local_response_framing_fields_are_dropped_and_close_is_recorded() {
+        let map = serialize_headers(&[
+            (b"Content-Length".to_vec(), b"99".to_vec()),
+            (b"transfer-encoding".to_vec(), b"chunked".to_vec()),
+            (b"Keep-Alive".to_vec(), b"timeout=5".to_vec()),
+            (b"proxy-connection".to_vec(), b"keep-alive".to_vec()),
+            (b"upgrade".to_vec(), b"h2c".to_vec()),
+            (b"TE".to_vec(), b"trailers".to_vec()),
+            (b"trailer".to_vec(), b"x-t".to_vec()),
+            (b"Connection".to_vec(), b"x-foo, Close".to_vec()),
+            (b"proxy-authenticate".to_vec(), b"Basic".to_vec()),
+            (b"x-ok".to_vec(), b"1".to_vec()),
+        ]);
+        assert_eq!(
+            local_response_headers(&map),
+            (
+                vec![
+                    (b"proxy-authenticate".to_vec(), b"Basic".to_vec()),
+                    (b"x-ok".to_vec(), b"1".to_vec()),
+                ],
+                true
+            )
+        );
+        for value in [&b"keep-alive"[..], b"x-foo, upgrade", b"closed", b""] {
+            let map = serialize_headers(&[
+                (b"connection".to_vec(), value.to_vec()),
+                (b"x-ok".to_vec(), b"1".to_vec()),
+            ]);
+            assert_eq!(
+                local_response_headers(&map),
+                (vec![(b"x-ok".to_vec(), b"1".to_vec())], false),
+                "{value:?}"
+            );
+        }
+        // 書けない値の `connection`（制御文字）は捨てるだけで閉じる求めにしない
+        let map = serialize_headers(&[(b"connection".to_vec(), b"close\x01".to_vec())]);
+        assert_eq!(local_response_headers(&map), (Vec::new(), false));
+    }
+
+    /// B-745: 値の前後の SP・HTAB は除き（中の HTAB・SP は残す）、HTAB 以外の制御文字（0x00〜0x08・0x0a〜0x1f・0x7f）の
+    /// ある組は捨てる。空白だけの値は空の値になる。ASCII でないバイト（obs-text）は残す
+    #[test]
+    fn local_response_values_are_trimmed_and_control_characters_dropped() {
+        let mut pairs = vec![
+            (b"x-pad".to_vec(), b" \t v \t".to_vec()),
+            (b"x-in".to_vec(), b"a\tb c".to_vec()),
+            (b"x-blank".to_vec(), b" \t ".to_vec()),
+            (b"x-hi".to_vec(), b" \xC3\x84".to_vec()),
+            (b"x-del".to_vec(), b"a\x7fb".to_vec()),
+            (b"x-ff".to_vec(), b"v\x0c".to_vec()),
+            (b"x-vt".to_vec(), b"\x0bv".to_vec()),
+        ];
+        for b in (0u8..0x20).filter(|&b| b != b'\t') {
+            pairs.push((format!("x-c{b:02x}").into_bytes(), vec![b'a', b, b'b']));
+        }
+        let map = serialize_headers(&pairs);
+        assert_eq!(
+            local_response_headers(&map),
+            (
+                vec![
+                    (b"x-pad".to_vec(), b"v".to_vec()),
+                    (b"x-in".to_vec(), b"a\tb c".to_vec()),
+                    (b"x-blank".to_vec(), Vec::new()),
+                    (b"x-hi".to_vec(), b"\xC3\x84".to_vec()),
+                ],
+                false
+            )
+        );
     }
 }

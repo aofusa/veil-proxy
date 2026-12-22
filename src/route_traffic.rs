@@ -227,6 +227,14 @@ pub struct FixedResponse {
 
 impl FixedResponse {
     pub fn new(status: u16, headers: Vec<(Bytes, Bytes)>, body: Bytes) -> Self {
+        // B-737: 204・304 は本文を持たない（RFC 9110 §15.3.5・§15.4.5）。本文はロード時に捨て、どのプロトコルでも送らない
+        // （以前は `Respond` の本文・フォルトの中断の `fault filter abort` を 204・304 にも付け、HTTP/1.1 では `Content-Length`
+        // と本文を書いて、キープアライブの接続ではクライアントが本文を次の応答の先頭として読んだ）
+        let body = if matches!(status, 204 | 304) {
+            Bytes::new()
+        } else {
+            body
+        };
         let (h1_keepalive, h1_close) = h1_fixed_bytes(status, &headers, &body, false, false);
         FixedResponse {
             status,
@@ -363,14 +371,11 @@ fn h1_fixed_bytes(
             v.extend_from_slice(val);
             v.extend_from_slice(b"\r\n");
         }
-        v.extend_from_slice(
-            format!(
-                "Content-Length: {}\r\nConnection: {}\r\n\r\n",
-                body.len(),
-                conn
-            )
-            .as_bytes(),
-        );
+        // B-737: 1xx・204・304 は `Content-Length` を持たない（RFC 9110 §8.6。304 の値は表現の大きさで、本文の 0 ではない）
+        if !matches!(status, 100..=199 | 204 | 304) {
+            v.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        v.extend_from_slice(format!("Connection: {}\r\n\r\n", conn).as_bytes());
         v.extend_from_slice(body);
         Bytes::from(v)
     };
@@ -689,9 +694,10 @@ pub fn resolve(
     let abort = match &t.fault {
         None => None,
         Some(f) => {
-            if !(100..=599).contains(&f.abort_status) {
+            // 中断の応答は最後の応答なので 200..=599（B-738。以前は 1xx も受けた）
+            if !(200..=599).contains(&f.abort_status) {
                 return Err(err(format!(
-                    "[route.traffic] fault.abort_status {} is not an HTTP status",
+                    "[route.traffic] fault.abort_status {} is not a final HTTP status (200..=599)",
                     f.abort_status
                 )));
             }
@@ -968,6 +974,38 @@ fn resolve_jwt(j: &JwtConfig, sec: &Arc<SecurityConfig>) -> io::Result<JwtRule> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-737: 204・304 の固定応答（`Respond`・フォルトの中断）は本文を持たず、HTTP/1.1 の応答に `Content-Length` も本文も
+    /// 書かない。ほかのステータスは本文と `Content-Length` を持つ
+    #[test]
+    fn fixed_204_and_304_have_no_body() {
+        let ct = || {
+            vec![(
+                Bytes::from_static(b"content-type"),
+                Bytes::from_static(b"text/plain"),
+            )]
+        };
+        for status in [204, 304] {
+            let r = FixedResponse::new(status, ct(), Bytes::from_static(b"fault filter abort"))
+                .with_security(Arc::new(SecurityConfig::default()));
+            assert!(r.body.is_empty(), "{status}");
+            for h1 in [&r.h1_keepalive, &r.h1_close] {
+                let text = String::from_utf8_lossy(h1);
+                assert!(text.ends_with("\r\n\r\n"), "{status}: {text:?}");
+                assert!(
+                    !text.to_ascii_lowercase().contains("content-length"),
+                    "{text:?}"
+                );
+            }
+        }
+        let r = FixedResponse::new(200, ct(), Bytes::from_static(b"ok"));
+        assert_eq!(&r.body[..], b"ok");
+        let text = String::from_utf8_lossy(&r.h1_keepalive);
+        assert!(
+            text.contains("Content-Length: 2\r\n") && text.ends_with("\r\n\r\nok"),
+            "{text:?}"
+        );
+    }
 
     /// F-321: ワーカーの写しはバイト列を別の領域に複製し、セキュリティ設定・モジュールは同じものを指す。
     /// 大きい応答は複製しない

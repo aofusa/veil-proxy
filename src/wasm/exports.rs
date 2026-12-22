@@ -1074,6 +1074,7 @@ mod tests {
             status_code: status,
             headers: vec![(b"x".to_vec(), b"y".to_vec())],
             body: b"denied".to_vec(),
+            close: false,
         }
     }
 

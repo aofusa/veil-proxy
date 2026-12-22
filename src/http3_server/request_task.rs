@@ -530,6 +530,9 @@ impl H3BufferedTask {
         body: Option<Bytes>,
     ) -> io::Result<()> {
         use crate::http3_stream::RespMsg;
+        // B-737: 204・304 は本文を持たない（RFC 9110 §15.3.5・§15.4.5）。本文も `content-length` も送らない（以前は本文を
+        // 付けた 204・304〈プラグインのローカル応答・`Respond` の設定〉に DATA と長さを送った。HEAD の本文は `send_msg` が捨てる）
+        let body = body.filter(|_| status != 204 && status != 304);
         // B-46: 既に content-length がある（プロキシ応答）なら重複させない。
         let has_cl = headers
             .iter()

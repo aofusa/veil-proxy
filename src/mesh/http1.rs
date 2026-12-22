@@ -216,10 +216,17 @@ where
             Decision::Local(lr) => {
                 // 本文は読み捨てる（キープアライブを保つ）
                 let ok = discard_body(&mut io, &mut acc, framing).await.is_ok();
-                let keep = keep_alive && ok;
-                let _ = write_local(&mut io, &lr, is_grpc, head_req, &ctx, !keep).await;
-                // 送った本文のバイト数（HEAD・204・304 と gRPC の形は 0）
-                let sent = lr.body_sent(is_grpc, head_req);
+                let keep = keep_after_local(&lr, keep_alive && ok);
+                let wrote = write_local(&mut io, &lr, is_grpc, head_req, &ctx, !keep)
+                    .await
+                    .is_ok();
+                // 送った本文のバイト数（HEAD・204・304 と gRPC の形は 0。書けなければ 0。B-701 の見直し）
+                let sent = if wrote {
+                    lr.body_sent(is_grpc, head_req)
+                } else {
+                    0
+                };
+                let keep = keep && wrote;
                 let labels = ctx.labels(None, None, is_grpc);
                 if ctx.stats {
                     super::stats::record_request(
@@ -462,6 +469,8 @@ async fn write_local<S: AsyncWriteRentExt>(
     ctx: &ConnCtx,
     close: bool,
 ) -> io::Result<()> {
+    // プラグインが閉じるよう求めた応答（B-736。呼び出し側も応答の後に閉じる: `keep_after_local`）
+    let close = close || lr.close_requested();
     #[cfg(feature = "wasm")]
     if lr.complete_headers {
         let (r, _) = io
@@ -682,9 +691,15 @@ async fn reply_before_body<S: AsyncReadRent + AsyncWriteRentExt>(
 ) -> bool {
     // 閉じるときも読み捨てる（未読のデータを残して閉じると RST になり、相手は応答を読めない）
     let discarded = discard_body(io, acc, framing).await.is_ok();
-    let keep = keep_alive && discarded;
+    let keep = keep_after_local(lr, keep_alive && discarded);
     let _ = write_local(io, lr, is_grpc, head_req, ctx, !keep).await;
     keep
+}
+
+/// ローカル応答の後に接続を保つか: 保てる接続で、プラグインが閉じるよう求めていない（B-736）
+#[inline]
+fn keep_after_local(lr: &LocalReply, keep: bool) -> bool {
+    keep && !lr.close_requested()
 }
 
 async fn discard_body<S: AsyncReadRent>(
@@ -1542,8 +1557,6 @@ where
     }
     let mut keep = keep_alive;
     let mut head_sent = false;
-    // 応答が本文を持たない（HEAD への応答・204・304）。ヘッダだけで応答が終わる（chunked も終端も書かない。B-723）
-    let mut no_body = false;
     let mut trailers_grpc = None;
     loop {
         // 応答のヘッダまでのタイムアウト（ルートの timeout。Linkerd の HTTPRoute の timeouts.request も）
@@ -1561,9 +1574,9 @@ where
                         }
                         let lr = f.local_reply(LocalReply::new(504, out.flag), is_grpc).await;
                         out.status = lr.status;
-                        let _ =
-                            write_local(io, &lr, is_grpc, again.head_req, ctx, !keep_alive).await;
-                        out.keep_alive = keep_alive;
+                        out.keep_alive = keep_after_local(&lr, keep_alive);
+                        let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, !out.keep_alive)
+                            .await;
                         return H2Result::Done(out);
                     }
                 }
@@ -1623,17 +1636,25 @@ where
                 // にも chunked と終端の `0\r\n\r\n` を書き、クライアントはヘッダで応答を区切るので、キープアライブの接続では
                 // 終端の 5 バイトが次の応答の先頭として読まれた）。長さは、HEAD と 304 は上流の値（表現の大きさ）を渡し、204 は
                 // 書かない。本文のある応答は今までどおり chunked で送る（上流の `content-length` は捨てる）
-                no_body = again.head_req || status == 204 || status == 304;
-                let keep_length = no_body && status != 204;
+                let no_body = again.head_req || status == 204 || status == 304;
+                // HEAD・304 の上流の `content-length` は、どのフィールドも数として読めて全部が同じときだけ 1 つ書く（読めない・
+                // 食い違う値は書かない。R8-2）。本文のある応答はここを通らない
+                let length = if no_body && status != 204 {
+                    agreed_content_length(&headers)
+                } else {
+                    None
+                };
                 let mut hb = BytesMut::with_capacity(256);
                 status_line(&mut hb, status);
                 for (k, v) in &headers {
-                    if httpcore::is_hop_by_hop(k)
-                        || (!keep_length && k.as_ref() == b"content-length")
-                    {
+                    if httpcore::is_hop_by_hop(k) || k.as_ref() == b"content-length" {
                         continue;
                     }
                     put_header(&mut hb, k, v);
+                }
+                if let Some(n) = length {
+                    let mut it = itoa::Buffer::new();
+                    put_header(&mut hb, b"content-length", it.format(n).as_bytes());
                 }
                 if !no_body {
                     put_header(&mut hb, b"transfer-encoding", b"chunked");
@@ -1647,12 +1668,18 @@ where
                     break;
                 }
                 head_sent = true;
+                if no_body {
+                    // 応答はヘッダで終わり。上流のストリームはもう読まずに捨てる（R8-1。後から来る DATA・トレーラ・
+                    // RST_STREAM を待たない。HEAD を GET に替えるフィルタの前の流し続ける上流〈SSE 等〉や、204・304 に DATA を
+                    // 付ける上流でも、クライアントのキープアライブの接続をすぐ次の要求へ返す。ほかの 3 つの中継と同じ）。
+                    // まだ開いているストリームだけ多重化の層が RST_STREAM(CANCEL) を送り、受けていた・後から来る DATA の
+                    // 接続のウィンドウは返す（`crate::http2::upstream_mux` の `pump_streams`・`Frame::Data`）
+                    picked.end(status >= 500, false);
+                    out.keep_alive = keep;
+                    return H2Result::Done(out);
+                }
             }
             Some(UpResp::Data(d)) => {
-                if no_body {
-                    // 本文を持たない応答に上流が送った DATA は捨てる（クライアントへ書かず、送ったバイトにも数えない）
-                    continue;
-                }
                 out.resp_bytes += d.len() as u64;
                 let mut c = BytesMut::with_capacity(d.len() + 16);
                 c.put_slice(format!("{:x}\r\n", d.len()).as_bytes());
@@ -1668,14 +1695,12 @@ where
                     .iter()
                     .find(|(k, _)| k.as_ref() == b"grpc-status")
                     .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse().ok());
-                if !no_body {
-                    let mut c = BytesMut::from(&b"0\r\n"[..]);
-                    for (k, v) in &t {
-                        put_header(&mut c, k, v);
-                    }
-                    c.put_slice(b"\r\n");
-                    let _ = io.write_all(c.freeze()).await;
+                let mut c = BytesMut::from(&b"0\r\n"[..]);
+                for (k, v) in &t {
+                    put_header(&mut c, k, v);
                 }
+                c.put_slice(b"\r\n");
+                let _ = io.write_all(c.freeze()).await;
                 picked.end(out.status >= 500, false);
                 out.grpc = trailers_grpc;
                 out.keep_alive = keep;
@@ -1693,9 +1718,7 @@ where
             }
             None => {
                 if head_sent {
-                    if !no_body {
-                        let _ = io.write_all(Bytes::from_static(b"0\r\n\r\n")).await;
-                    }
+                    let _ = io.write_all(Bytes::from_static(b"0\r\n\r\n")).await;
                 } else {
                     let lr = LocalReply::new(503, ResponseFlag::UpstreamConnectionTermination);
                     let lr = f.local_reply(lr, is_grpc).await;
@@ -1710,6 +1733,23 @@ where
     out.grpc = trailers_grpc;
     out.keep_alive = keep;
     H2Result::Done(out)
+}
+
+/// HEAD・304 の上流の応答の `content-length`（R8-2）: どのフィールドも数として読め（[`crate::http_utils::
+/// parse_content_length_field`]。同じ数の `,` の並びも 1 つ）、全部が同じ数のときだけその数。読めない・食い違う・無ければ
+/// `None`（書かない。表現の大きさは任意の情報なので、確かでない値は渡さない）
+fn agreed_content_length(headers: &[(Bytes, Bytes)]) -> Option<u64> {
+    let mut out = None;
+    for (k, v) in headers {
+        if k.as_ref() == b"content-length" {
+            let n = crate::http_utils::parse_content_length_field(v)?;
+            if out.is_some_and(|p| p != n) {
+                return None;
+            }
+            out = Some(n);
+        }
+    }
+    out
 }
 
 /// HTTP/2 の上流への 1 回の試行のリトライの条件。
@@ -2356,6 +2396,15 @@ mod tests {
     const GET_RUDE_304: &[u8] = b"GET /rude/304 HTTP/1.1\r\nhost: svc\r\n\r\n";
     const GET_RUDE_204: &[u8] = b"GET /rude/204 HTTP/1.1\r\nhost: svc\r\n\r\n";
 
+    /// `method path` の HTTP/1.1 の要求（`host: svc`。試験の間だけ使うので置き場は解放しない）
+    fn req(method: &str, path: &str) -> &'static [u8] {
+        Box::leak(
+            format!("{method} {path} HTTP/1.1\r\nhost: svc\r\n\r\n")
+                .into_bytes()
+                .into_boxed_slice(),
+        )
+    }
+
     /// B-646: フィルタが応答ヘッダの段で応答を 2xx に替えても、外れ値検出は上流の結果（応答の前に切れた HTTP/2 の上流の
     /// メッシュの 503・HTTP/1.1 の上流の 503）で数え、続けて 3 回で上流を外す（Envoy の外れ値検出はフィルタの前の上流の
     /// 結果を見る）。クライアントが受けるのはフィルタの 200
@@ -2658,7 +2707,11 @@ mod tests {
     /// 終端の `0\r\n\r\n` も書かない）。`content-length` は HEAD と 304 が上流の値（表現の大きさ）、204 は無し。キープ
     /// アライブの接続で続く GET の応答がずれずに読める（以前はどの応答にも chunked と終端を書き、クライアントはヘッダで応答を
     /// 区切るので、終端の 5 バイトが次の応答の前に残った）。本文を持たない応答に DATA を付ける上流（`/rude`）の DATA も
-    /// クライアントへ書かない
+    /// クライアントへ書かない。
+    ///
+    /// R8-1: 本文を持たない応答の後に上流が送るトレーラ（`/trailers`）・RST_STREAM（`/reset`）も読まずにヘッダで終える
+    /// （トレーラの終端を書かず、リセットで接続を閉じない）。R8-2: HEAD・304 の `content-length` は、どのフィールドも数として
+    /// 読めて全部が同じときだけ 1 つ書く（同じ値の 2 つ・`5, 5` の並びは 1 つの `5`、食い違う値・数でない値は書かない）
     #[test]
     fn no_body_responses_from_an_h2_upstream_end_on_the_head() {
         #[cfg(veil_rt_uring)]
@@ -2670,15 +2723,35 @@ mod tests {
             proto: UpstreamProto::Http2,
             ..Opts::default()
         });
+        let five = Some(&b"5"[..]);
+        let cases: Vec<(&str, &'static [u8], u16, Option<&[u8]>)> = vec![
+            ("HEAD", HEAD, 200, five),
+            ("304", GET_304, 304, five),
+            ("204", GET_204, 204, None),
+            ("HEAD, DATA anyway", HEAD_RUDE, 200, five),
+            ("304, DATA anyway", GET_RUDE_304, 304, five),
+            ("204, DATA anyway", GET_RUDE_204, 204, None),
+            ("HEAD, trailers", req("HEAD", "/trailers"), 200, five),
+            ("304, trailers", req("GET", "/trailers/304"), 304, five),
+            ("204, trailers", req("GET", "/trailers/204"), 204, None),
+            ("HEAD, reset", req("HEAD", "/reset"), 200, five),
+            ("304, reset", req("GET", "/reset/304"), 304, five),
+            ("204, reset", req("GET", "/reset/204"), 204, None),
+            ("HEAD, equal lengths", req("HEAD", "/cl/agree"), 200, five),
+            ("304, equal lengths", req("GET", "/cl/agree/304"), 304, five),
+            ("304, a list", req("GET", "/cl/list/304"), 304, five),
+            ("HEAD, lengths differ", req("HEAD", "/cl/differ"), 200, None),
+            (
+                "304, lengths differ",
+                req("GET", "/cl/differ/304"),
+                304,
+                None,
+            ),
+            ("HEAD, not a number", req("HEAD", "/cl/bad"), 200, None),
+            ("304, not a number", req("GET", "/cl/bad/304"), 304, None),
+        ];
         crate::runtime::block_on(async move {
-            for (name, first, status, len) in [
-                ("HEAD", HEAD, 200, Some(&b"5"[..])),
-                ("304", GET_304, 304, Some(&b"5"[..])),
-                ("204", GET_204, 204, None),
-                ("HEAD, DATA anyway", HEAD_RUDE, 200, Some(&b"5"[..])),
-                ("304, DATA anyway", GET_RUDE_304, 304, Some(&b"5"[..])),
-                ("204, DATA anyway", GET_RUDE_204, 204, None),
-            ] {
+            for (name, first, status, len) in cases {
                 let rs = h1_exchange(&m.ctx, &[first, GET]).await;
                 let r = &rs[0];
                 assert_eq!(r.status, status, "{name}");
@@ -2806,5 +2879,141 @@ mod tests {
             }
             m
         });
+    }
+
+    /// R8-1: 本文を持たない応答（クライアントの HEAD をフィルタが GET に替えた要求）は、HTTP/2 の上流が本文を流し続けても
+    /// （ストリームを終えない `/stream`）ヘッダで終え、キープアライブの接続の次の要求にすぐ答える（以前は上流のストリームが
+    /// 終わるまで DATA を読み捨て、次の要求に答えなかった）
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn a_no_body_response_does_not_wait_for_a_streaming_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let m = fixture::mesh_with(
+            &[(fixture::TO_GET, fixture::PASS)],
+            Opts {
+                upstream: Some(testing::h2_upstream(8)),
+                proto: UpstreamProto::Http2,
+                ..Opts::default()
+            },
+        );
+        crate::runtime::block_on(async move {
+            let rs = h1_exchange(&m.ctx, &[req("HEAD", "/stream"), GET]).await;
+            assert_eq!(rs[0].status, 200);
+            assert!(rs[0].body.is_empty());
+            assert!(values(&rs[0].headers, "transfer-encoding").is_empty());
+            assert!(values(&rs[0].headers, "content-length").is_empty());
+            assert_eq!((rs[1].status, &rs[1].body[..]), (200, &b"hello"[..]));
+            m
+        });
+    }
+
+    /// B-736・B-745: プラグインのローカル応答の枠付けと接続のヘッダ（`content-length: 99`・`transfer-encoding`・`keep-alive`・
+    /// `proxy-connection`・`upgrade`・`te`・`trailer`）は届かず、`content-length` は送る本文の大きさ 1 つ。`connection` の値に
+    /// `close` を入れた応答は `connection: close` を書いて応答の後にメッシュが閉じ（以前は `connection` を捨てて接続を保った）、
+    /// ほかの token だけなら接続を保つ（`connection` は書かない）。値の前後の空白は除き、制御文字のある組は捨てる
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn plugin_reply_framing_and_connection_fields() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let close = fixture::mesh_with(
+            &[(fixture::FRAMING_CLOSE_REPLY, fixture::PASS)],
+            Opts::default(),
+        );
+        let keep = fixture::mesh_with(
+            &[(fixture::FRAMING_KEEP_REPLY, fixture::PASS)],
+            Opts::default(),
+        );
+        let check = |r: &testing::H1Resp, name: &str| {
+            let len = fixture::PLUGIN_BODY.len().to_string();
+            assert_eq!(r.status, 200, "{name}");
+            assert_eq!(r.body, fixture::PLUGIN_BODY, "{name}");
+            assert_eq!(
+                values(&r.headers, "content-length"),
+                [len.as_bytes()],
+                "{name}"
+            );
+            for n in [
+                "transfer-encoding",
+                "keep-alive",
+                "proxy-connection",
+                "upgrade",
+                "te",
+                "trailer",
+                "x-ctl",
+            ] {
+                assert!(values(&r.headers, n).is_empty(), "{name}: {n}");
+            }
+            assert_eq!(values(&r.headers, "x-ok"), [b"1"], "{name}");
+            assert_eq!(values(&r.headers, "x-pad"), [b"v"], "{name}");
+        };
+        crate::runtime::block_on(async move {
+            let rs = testing::h1_exchange_closed(&close.ctx, &[GET]).await;
+            check(&rs[0], "close");
+            assert_eq!(values(&rs[0].headers, "connection"), [b"close"]);
+            for r in h1_exchange(&keep.ctx, &[GET, GET]).await {
+                check(&r, "keep-alive, x-foo");
+                assert!(values(&r.headers, "connection").is_empty());
+            }
+            (close, keep)
+        });
+    }
+
+    /// B-701 の見直し（R8-7）: アクセスログ（要求のメトリクスも同じ値）の送った本文のバイト数は書き手が実際に送ったもの:
+    /// HEAD への応答・本文を付けた 204 の直接の応答は 0、GET は本文の大きさ。書けなかった応答（クライアントが読まずに閉じた
+    /// 要求）は 0（以前は書いた結果を見ずに本文の大きさを記録した）
+    #[test]
+    // 理由付き allow: 試験のアクセスログのファイルを消す（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn access_log_records_the_body_bytes_sent() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let logs = [
+            testing::access_log_path("200"),
+            testing::access_log_path("204"),
+            testing::access_log_path("gone"),
+        ];
+        let direct = |status: u16, body: &'static [u8], log: &std::path::Path| {
+            testing::mesh(Opts {
+                direct: Some((status, body)),
+                access_log: Some(log.to_path_buf()),
+                ..Opts::default()
+            })
+        };
+        let big: &'static [u8] = Box::leak(vec![b'x'; 32 << 20].into_boxed_slice());
+        let ms = [
+            direct(200, DIRECT_BODY, &logs[0]),
+            direct(204, DIRECT_BODY, &logs[1]),
+            direct(200, big, &logs[2]),
+        ];
+        let ms = crate::runtime::block_on(async move {
+            let rs = h1_exchange(&ms[0].ctx, &[GET, HEAD]).await;
+            assert_eq!((rs[0].status, &rs[0].body[..]), (200, DIRECT_BODY));
+            assert_eq!((rs[1].status, rs[1].body.len()), (200, 0));
+            for r in h1_exchange(&ms[1].ctx, &[GET, HEAD]).await {
+                assert_eq!((r.status, r.body.len()), (204, 0));
+            }
+            testing::h1_abandon(&ms[2].ctx, GET).await;
+            ms
+        });
+        let lines: Vec<Vec<String>> = logs
+            .iter()
+            .zip([2, 2, 1])
+            .map(|(l, n)| testing::access_log_lines(l, n))
+            .collect();
+        for l in &logs {
+            let _ = std::fs::remove_file(l);
+        }
+        drop(ms);
+        assert_eq!(lines[0], ["200 11", "200 0"]);
+        assert_eq!(lines[1], ["204 0", "204 0"]);
+        assert_eq!(lines[2], ["200 0"]);
     }
 }

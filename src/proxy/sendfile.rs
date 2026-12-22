@@ -315,7 +315,8 @@ pub(super) async fn handle_sendfile(
             Err(resp) => {
                 return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
                     .await
-                    .map(|(st, n)| (tls_stream, st, n, client_wants_close));
+                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                    .map(|(st, n)| (tls_stream, st, n, client_wants_close || resp.close));
             }
         };
     #[cfg(not(feature = "wasm"))]

@@ -222,6 +222,10 @@ pub struct LocalReply {
     /// `www-authenticate`・CORS の `access-control-*` だけで、`content-length`・`content-type` は無い）
     #[cfg(feature = "wasm")]
     pub complete_headers: bool,
+    /// プラグインのローカル応答が接続を閉じるよう求めた（`connection` の値の `close`。ヘッダそのものはホストが捨てる。
+    /// B-736）。HTTP/1.1 の書き手は `connection: close` を書いて応答の後に閉じる。HTTP/2 は見ない
+    #[cfg(feature = "wasm")]
+    pub close: bool,
 }
 
 impl LocalReply {
@@ -234,6 +238,21 @@ impl LocalReply {
             grpc_status: None,
             #[cfg(feature = "wasm")]
             complete_headers: false,
+            #[cfg(feature = "wasm")]
+            close: false,
+        }
+    }
+
+    /// 応答の後に接続を閉じるか（プラグインが求めた。B-736。`wasm` feature が無ければ偽）
+    #[inline]
+    pub fn close_requested(&self) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            self.close
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            false
         }
     }
 

@@ -179,11 +179,16 @@ responses of such routes are not stored in `[route.cache]` (a cache hit would sk
 keep streaming responses.
 
 On HTTP/1.1 the connection stays open after a filter's local response (`send_local_response`), and a request that
-was pipelined behind the body is served next. The body of a local response is not sent for `HEAD` (the
-`Content-Length` stays the body's length) or for `204` and `304`. A local response is the final response, so a status
-outside `200`–`599` (a `1xx` included) is sent as `500`. Of the headers a filter passes, those whose name is not a field
-name (empty, with a space or a colon, or a pseudo-header such as `:status`) or whose value has a CR, LF or NUL are
-dropped, and names are sent in lower case.
+was pipelined behind the body is served next. If the `connection` header the filter passes has the token `close`, veil
+sends `Connection: close` and closes the connection after the response instead; other `connection` tokens are dropped,
+and HTTP/2 and HTTP/3 ignore the request. On every protocol, the body of a local response is not sent for `HEAD` (the
+`Content-Length` stays the body's length) or for `204` and `304` (which get no `Content-Length`). A local response is
+the final response, so a status outside `200`–`599` (a `1xx` included) is sent as `500`. veil sets the message framing
+from the body it sends: the `content-length`, `transfer-encoding`, `keep-alive`, `proxy-connection`, `upgrade`, `te` and
+`trailer` headers a filter passes are dropped, so a filter that sets `content-length` to the real length sees no
+difference on the wire. Of the other headers, those whose name is not a field name (empty, with a space or a colon, or a
+pseudo-header such as `:status`) or whose value has a control character other than a tab (a CR, LF or NUL included) are
+dropped, spaces and tabs at either end of a value are removed, and names are sent in lower case.
 
 ### What `on_log` Sees
 

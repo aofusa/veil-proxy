@@ -34,7 +34,9 @@ v0.10.0 までは取り出しで何も捨てていなかった（v0.10.1 の B-2
 `local_response_headers` は、ヘッダの表に書くときの検査（`headers.rs` の `guest_field_ok`）と同じ規則で、疑似ヘッダは許さない
 もの（`http_utils::is_writable_h1_field`: 名前が token で空でない・値に CR・LF・NUL が無い）を通った組だけを取る。名前は今までどおり
 小文字にする。表が壊れていれば今までどおりヘッダ無し。メッシュでもメッシュでない経路（HTTP/1.1・HTTP/2・HTTP/3）でも同じ
-取り出しを通る。値の検査は今までどおり CR・LF・NUL だけ（前後の空白は HTTP/2・HTTP/3 では malformed だが、この件では変えない）。
+取り出しを通る。値は、この件では CR・LF・NUL だけを確かめた。前後の空白（HTTP/2・HTTP/3 では malformed）と HTAB 以外の制御文字は
+第 8 段の [B-745](B-745-wasm-local-reply-header-values.md) で直した（前後の SP・HTAB を除き、制御文字のある組は捨てる）。枠付けと
+接続のヘッダは [B-736](B-736-wasm-local-reply-framing-headers.md) で捨てる。
 
 ## 試験
 
