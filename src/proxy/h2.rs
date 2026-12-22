@@ -1974,8 +1974,8 @@ async fn h2_wasm_filter_response(
         encoding,
     );
     headers.retain(|(n, _)| {
-        !n.eq_ignore_ascii_case(b"content-length")
-            && !(should_compress.is_some() && n.eq_ignore_ascii_case(b"content-encoding"))
+        !(n.eq_ignore_ascii_case(b"content-length")
+            || (should_compress.is_some() && n.eq_ignore_ascii_case(b"content-encoding")))
     });
     if let Some(enc) = should_compress {
         body = Bytes::from(compress_body_h2(&body, enc, compression));
