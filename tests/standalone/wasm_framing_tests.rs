@@ -458,6 +458,7 @@ fn start() -> Env {
     }
     add("/te/del", &[module(&[Del("te")], &[], false)], &to_h2c);
     add("/te/h1", &[module(TE[0].1, &[], false)], &proxy);
+    add("/te/pass", &[module(&[], &[], false)], &proxy);
     add(
         "/k/len",
         &[module(&[], &[Rep("content-length", b"4000")], false)],
@@ -626,6 +627,12 @@ fn h1_exchange(
 
 /// 上流が受けた要求 `u` の枠付けが、本文 `body` の長さと合う 1 つだけか（接続のヘッダのうちフィルタが置いた値も無い）
 fn assert_framed(u: &UpstreamSeen, body: &str, what: &str) {
+    assert!(head_values(&u.head, "te").is_empty(), "{what}: {u:?}");
+    assert_framed_but_te(u, body, what);
+}
+
+/// [`assert_framed`] の `te` を見ないもの
+fn assert_framed_but_te(u: &UpstreamSeen, body: &str, what: &str) {
     assert!(u.complete, "{what}: {u:?}");
     assert_eq!(String::from_utf8_lossy(&u.body), body, "{what}: {u:?}");
     let len = head_values(&u.head, "content-length");
@@ -636,7 +643,7 @@ fn assert_framed(u: &UpstreamSeen, body: &str, what: &str) {
             || (len.is_empty() && te.len() == 1 && te[0].eq_ignore_ascii_case("chunked")),
         "{what}: {u:?}"
     );
-    for name in ["keep-alive", "proxy-connection", "trailer", "te", "upgrade"] {
+    for name in ["keep-alive", "proxy-connection", "trailer", "upgrade"] {
         assert!(head_values(&u.head, name).is_empty(), "{what}: {u:?}");
     }
     for v in head_values(&u.head, "connection") {
@@ -684,7 +691,7 @@ fn run_requests(proto: Proto) {
         assert_framed(u, SMUGGLED, "pause");
         assert_eq!(head_values(&u.head, "x-seen"), ["2"], "{u:?}");
     }
-    // `te: trailers` ちょうどだけ、HTTP/2 の上流へ届く（消したら消えたまま）。HTTP/1.1 の上流へは出ない
+    // `te: trailers` ちょうどだけ、HTTP/2 の上流へ届く（消したら消えたまま）
     for (path, te) in TE
         .iter()
         .map(|&(p, _, te)| (p, te))
@@ -709,11 +716,21 @@ fn run_requests(proto: Proto) {
         assert_eq!(got, want, "{proto:?} {path}: {seen:?}");
         assert_eq!((seen[0].body_len, seen[0].complete), (3, true));
     }
-    e.post(proto, "/te/h1", SMUGGLED, false);
-    let seen = e.take();
-    assert_eq!(seen.len(), 2, "{proto:?}: {seen:?}");
-    for u in &seen {
-        assert_framed(u, SMUGGLED, "te on an HTTP/1.1 upstream");
+    // HTTP/1.1 の上流へは、クライアントが送った gRPC の要求の `te: trailers` と同じ扱い（HTTP/2・HTTP/3 のクライアントの
+    // gRPC の要求だけ `te` を渡す。前からの扱い）。枠付けは変わらない
+    let grpc = &[("te", "trailers"), ("content-type", "application/grpc")][..];
+    for (path, sent) in [("/te/h1", &[][..]), ("/te/pass", grpc)] {
+        let r = fetch(proto, e.ports, "POST", path, sent, SMUGGLED.as_bytes());
+        assert_eq!(r.status, 200, "{proto:?} {path}\n{}", e.veil.log());
+        let seen = e.take();
+        assert_eq!(seen.len(), 1, "{proto:?} {path}: {seen:?}");
+        assert_framed_but_te(&seen[0], SMUGGLED, path);
+        let want: &[&str] = if proto == Proto::H1 {
+            &[]
+        } else {
+            &["trailers"]
+        };
+        assert_eq!(head_values(&seen[0].head, "te"), want, "{proto:?} {path}");
     }
     // 後のフィルタが見るのは元の行（前のフィルタの値ではない）
     e.post(Proto::H1, "/chain", SMUGGLED, false);
@@ -800,7 +817,12 @@ fn run_responses(proto: Proto) {
     for r in get("/k/len") {
         let what = format!("{proto:?} chunked upstream: {:?}", r.headers);
         assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "{what}");
-        assert!(values(&r, "content-length").is_empty(), "{what}");
+        // HTTP/3 は veil が送る本文から付ける
+        let len = values(&r, "content-length");
+        assert!(
+            len.is_empty() || (proto == Proto::H3 && len == ["5"]),
+            "{what}"
+        );
         if proto == Proto::H1 {
             assert_eq!(values(&r, "transfer-encoding"), ["chunked"], "{what}");
         } else {
