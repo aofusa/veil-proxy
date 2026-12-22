@@ -137,7 +137,7 @@ fn note_framing_write(ctx: &mut HttpContext, map_type: i32, name: &[u8], write: 
             HTTP_RESPONSE_HEADERS => &ctx.response_headers,
             _ => return,
         };
-        if matches!(write, FramingWrite::Remove)
+        if false && matches!(write, FramingWrite::Remove)
             && !table.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
         {
             return;
