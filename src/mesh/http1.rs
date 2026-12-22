@@ -1049,10 +1049,12 @@ where
     let up_path: &[u8] = new_path.as_deref().unwrap_or(path);
     let host_rw: Option<Bytes> = f.action.host_rewrite.clone();
     let mut tried: Vec<std::net::SocketAddr> = Vec::new();
-    let mut limits = f.action.timeout.as_ref().map(|t| {
-        let has_body = !matches!(framing, Framing::None | Framing::Length(0));
-        Limits::new(t, has_body)
-    });
+    // 本文が全部手元に在れば（本文の無い要求も）、この後にクライアントを待つことは無い
+    let mut limits = f
+        .action
+        .timeout
+        .as_ref()
+        .map(|t| Limits::new(t, !replayable));
     let mut attempt = 0u32;
     loop {
         attempt += 1;
@@ -1248,7 +1250,7 @@ where
         // 応答のヘッダ
         let mut rbuf = BytesMut::with_capacity(READ_CHUNK);
         let per_try = retry.as_ref().and_then(|r| r.per_try_timeout);
-        let left = limits.as_mut().and_then(Limits::sent);
+        let left = limits.as_mut().and_then(|l| l.sent(attempt));
         let wait = match (per_try, left) {
             (Some(p), Some((w, _))) if p < w => Some((p, None)),
             (_, Some((w, over))) => Some((w, Some(over))),
@@ -1671,7 +1673,7 @@ where
         }
         st.finish_request();
     }
-    let left = again.limits.as_mut().and_then(Limits::sent);
+    let left = again.limits.as_mut().and_then(|l| l.sent(again.attempt));
     let mut keep = keep_alive;
     let mut head_sent = false;
     let mut trailers_grpc = None;

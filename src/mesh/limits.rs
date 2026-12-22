@@ -1,9 +1,19 @@
 //! ルートの期限（[`RouteTimeout`]）の数え方。HTTP/1.1・HTTP/2 の下流 × HTTP/1.1・HTTP/2 の上流の 4 つの組で同じ規則にする。
 //!
-//! - 応答の窓: 要求を上流へ送り終えた時点から、応答のヘッダが届くまで。再試行をまたいで 1 つ。上流は必ず窓の全部を与えられて
-//!   いるので、切れたら上流の失敗に数える。
-//! - ストリームの全体の上限: 要求の始まりから、応答のヘッダが届くまで。クライアントが本文を送る時間を含むので、本文の在った
-//!   要求では上流の失敗に数えない（数えると、本文の最後の 1 バイトを期限の直前に送るだけで、健全な上流を外せる）。
+//! - 応答の窓: 要求を上流へ送り終えた時点から、応答のヘッダが届くまで。再試行をまたいで 1 つ。
+//! - ストリームの全体の上限: 要求の始まりから、応答のヘッダが届くまで。
+//! - 本文の段の止まり: 上流への書き込みが [`write_stall_limit`] のあいだ進まない（期限の在るルートだけ）。
+//!
+//! 切れたときに上流の失敗に数えるのは、その上流だけに時間を与えて切れたと言えるときだけ（ほかは成功にも失敗にも数えない。
+//! 数えると、クライアントの送り方やほかの要求のせいで健全な上流を外せる）:
+//! - 応答の窓は、その試行で始めたときだけ。再試行で引き継いだ窓は、前の上流が使った残りしか無い。
+//! - 全体の上限は、最初の試行で、転送を始めたときに要求が全部手元に在ったときだけ。クライアントが後から送る要求では、最後の 1 バイト
+//!   を期限の直前に送れば、上流に時間を与えずに切れる。
+//! - 要求を送っている間に切れたものは数えない。上流が早い応答を書いて読むのをやめた・HTTP/2 の接続の送信ウィンドウをほかの要求が
+//!   使い切った、と分けられない。
+//!
+//! HTTP/2 の上流では、「送り終えた」は多重化の層のチャネルへ渡し終えた時点。まだ流量制御のウィンドウを待つ本文が残っていることが
+//! あり、その時間も応答の窓に入る。
 //!
 //! 期限の無いルートは [`Limits`] を作らず、ここのコードを通らない。
 // B-777: 以前は 1 つの期限を要求の始まりから数え、遅いアップロードの後の 504 を上流の失敗に数えた
@@ -16,13 +26,34 @@ use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::time::{Duration, Instant};
 
-/// 期限が切れたのは誰を待っている間か。
+/// 上流への書き込みが 1 度も進まないまま待つ上限。書ける通知はまとめて届くので、遅くても読んでいる上流を切らないよう、ルートの
+/// 期限とは切り離した長い固定の値にする。
+const WRITE_STALL_LIMIT: Duration = Duration::from_secs(300);
+
+fn write_stall_limit() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_WRITE_STALL_LIMIT.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        WRITE_STALL_LIMIT
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 試験の [`write_stall_limit`]
+    pub(super) static TEST_WRITE_STALL_LIMIT: Cell<Duration> = const { Cell::new(WRITE_STALL_LIMIT) };
+}
+
+/// 期限が切れた要求の終え方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Over {
     /// クライアントが本文を送っている途中（408。上流の結果にしない）
     Client,
-    /// 本文の在る要求の全体の上限（504。クライアントの使った時間と分けられないので、上流の結果にしない）
-    Stream,
+    /// 上流だけのせいとは言えない（504。上流の結果にしない）
+    Shared,
     /// 上流（504。上流の失敗に数える）
     Upstream,
 }
@@ -40,7 +71,7 @@ impl Over {
     pub fn reply(self) -> LocalReply {
         match self {
             Over::Client => LocalReply::new(408, ResponseFlag::None),
-            Over::Stream | Over::Upstream => LocalReply::new(504, ResponseFlag::UpstreamTimeout),
+            Over::Shared | Over::Upstream => LocalReply::new(504, ResponseFlag::UpstreamTimeout),
         }
     }
 }
@@ -52,40 +83,53 @@ pub(super) struct Limits {
     stream: Option<Instant>,
     /// 応答の窓の終わり（最初に要求を送り終えたときに決まる）
     response: Option<Instant>,
-    has_body: bool,
+    /// 転送を始めた後にクライアントが送るもの（本文かその終わり）が残っていた
+    client_sends: bool,
+    /// 応答の窓を今の試行で始めた
+    own_window: bool,
+    /// 今の試行が最初
+    first_attempt: bool,
 }
 
 impl Limits {
-    /// 要求の始まりに作る。`has_body` は、クライアントがヘッダの後に本文（か、その終わり）を送る要求か。
-    pub fn new(t: &RouteTimeout, has_body: bool) -> Self {
+    /// 転送の始まりに作る。`client_sends` は、クライアントがこの後に送るもの（本文かその終わり）が残っているか。
+    pub fn new(t: &RouteTimeout, client_sends: bool) -> Self {
         Limits {
             window: t.response,
-            stream: t.stream.map(|d| Instant::now() + d),
+            // 表せない先の時刻は期限なしと同じ
+            stream: t.stream.and_then(|d| Instant::now().checked_add(d)),
             response: None,
-            has_body,
+            client_sends,
+            own_window: false,
+            first_attempt: true,
         }
     }
 
-    /// 要求を送り終えた: 応答の窓を始め（再試行では最初のまま）、[`Self::left`] を返す。
-    pub fn sent(&mut self) -> Option<(Duration, Over)> {
+    /// `attempt` 回目（1 から）の試行で要求を送り終えた: 応答の窓を始め（再試行では引き継ぐ）、[`Self::left`] を返す。
+    pub fn sent(&mut self, attempt: u32) -> Option<(Duration, Over)> {
         let now = Instant::now();
-        if self.response.is_none() {
-            self.response = self.window.map(|w| now + w);
+        self.first_attempt = attempt == 1;
+        self.own_window = self.response.is_none();
+        if self.own_window {
+            self.response = self.window.and_then(|w| now.checked_add(w));
         }
         self.left(now)
     }
 
     /// 今効いている期限の短い方の残りと、切れたときの扱い。
     pub fn left(&self, now: Instant) -> Option<(Duration, Over)> {
-        let over = if self.has_body {
-            Over::Stream
-        } else {
-            Over::Upstream
+        let fault = |alone: bool| {
+            if alone {
+                Over::Upstream
+            } else {
+                Over::Shared
+            }
         };
+        let stream_over = fault(self.first_attempt && !self.client_sends);
         let (at, over) = match (self.response, self.stream) {
-            (Some(r), Some(s)) if s < r => (s, over),
-            (Some(r), _) => (r, Over::Upstream),
-            (None, Some(s)) => (s, over),
+            (Some(r), Some(s)) if s < r => (s, stream_over),
+            (Some(r), _) => (r, fault(self.own_window)),
+            (None, Some(s)) => (s, stream_over),
             (None, None) => return None,
         };
         Some((at.saturating_duration_since(now), over))
@@ -93,43 +137,52 @@ impl Limits {
 
     /// 要求（かその一部）を送る `fut` を、期限の下で待つ。`client_waits` は、`fut` が今クライアントの本文を待っているか。
     ///
-    /// 応答の窓はまだ始まっていないので、本文の段には掛けない。クライアントが止まったことは本文の読み取りの期限が見る。
-    /// 上流が読まずに止まったことを見る期限はほかに無いので、上流への書き込みが窓の長さのあいだ 1 度も進まなければ、上流の
-    /// 失敗として終える。
+    /// 応答の窓は始まっていないので掛けない（再試行で引き継いだものは掛ける）。クライアントが止まったことは本文の読み取りの期限が
+    /// 見る。上流への書き込みが止まったことは [`write_stall_limit`] で見る。
     pub async fn send<T>(
         &self,
         client_waits: impl Fn() -> bool,
         fut: impl Future<Output = T>,
     ) -> Result<T, Over> {
         let mut fut = std::pin::pin!(fut);
+        // 今の区切りで、`fut` が起こされた回数と、クライアントを待っていたことがあるか
         let polls = Cell::new(0u32);
-        let stall = self.window.filter(|_| self.response.is_none());
+        let waited = Cell::new(false);
+        let stall = write_stall_limit();
         loop {
-            let fixed = if self.stream.is_some() || self.response.is_some() {
+            let left = if self.stream.is_some() || self.response.is_some() {
                 self.left(Instant::now())
             } else {
                 None
             };
-            let (wait, over) = match (fixed, stall) {
-                (Some((left, _)), Some(w)) if w < left => (w, None),
-                (Some((left, over)), _) => (left, Some(over)),
-                (None, Some(w)) => (w, None),
-                (None, None) => return Ok(fut.await),
+            let (wait, limited) = match left {
+                Some((left, _)) if left <= stall => (left, true),
+                _ => (stall, false),
             };
             polls.set(0);
+            waited.set(false);
             let step = poll_fn(|cx| {
                 polls.set(polls.get().saturating_add(1));
-                fut.as_mut().poll(cx)
+                let r = fut.as_mut().poll(cx);
+                if r.is_pending() && client_waits() {
+                    waited.set(true);
+                }
+                r
             });
             if let Ok(r) = crate::runtime::timeout(wait, step).await {
                 return Ok(r);
             }
-            match over {
-                Some(_) if client_waits() => return Err(Over::Client),
-                Some(over) => return Err(over),
-                // `fut` が起こされたのは最初とタイマーの 2 回だけ = 書き込みはその間 1 度も進んでいない
-                None if polls.get() <= 2 && !client_waits() => return Err(Over::Upstream),
-                None => {}
+            if limited {
+                return Err(if client_waits() {
+                    Over::Client
+                } else {
+                    Over::Shared
+                });
+            }
+            // 起こされたのが最初とタイマーの 2 回だけで、その間ずっと書き込みを待っていた = 1 度も進んでいない（途中までクライアントを
+            // 待っていたなら、書き始めたばかりかもしれない）
+            if polls.get() <= 2 && !waited.get() {
+                return Err(Over::Shared);
             }
         }
     }
@@ -146,77 +199,97 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    fn limits(response: Option<u64>, stream: Option<u64>, has_body: bool) -> (Limits, Instant) {
-        let now = Instant::now();
-        let l = Limits {
-            window: response.map(S),
-            stream: stream.map(|s| now + S(s)),
-            response: None,
-            has_body,
-        };
-        (l, now)
+    fn limits(response: Option<Duration>, stream: Option<Duration>, client_sends: bool) -> Limits {
+        Limits::new(&RouteTimeout { response, stream }, client_sends)
     }
 
-    /// B-777: 応答の窓は送り終えるまで始まらず、再試行で送り直しても延びない
-    #[test]
-    fn b777_response_window_starts_when_the_request_is_sent() {
-        let (mut l, now) = limits(Some(5), None, true);
-        assert_eq!(l.left(now + S(100)), None);
-        let (left, over) = l.sent().unwrap();
-        assert_eq!((left, over), (S(5), Over::Upstream));
-        let first = l.response;
-        l.sent();
-        assert_eq!(l.response, first);
-    }
-
-    /// B-777: 両方が在れば短い方が効く。全体の上限は、本文の在った要求では上流の失敗にしない
-    #[test]
-    fn b777_the_shorter_limit_applies() {
-        for (has_body, stream_over) in [(true, Over::Stream), (false, Over::Upstream)] {
-            let (mut l, now) = limits(Some(5), Some(8), has_body);
-            // 本文の段は全体の上限だけ
-            assert_eq!(l.left(now), Some((S(8), stream_over)));
-            // 1 秒で送り終えた: 応答の窓（6 秒の所）が先
-            l.response = Some(now + S(6));
-            assert_eq!(l.left(now), Some((S(6), Over::Upstream)));
-            // 4 秒で送り終えた: 全体の上限（8 秒の所）が先
-            l.response = Some(now + S(9));
-            assert_eq!(l.left(now), Some((S(8), stream_over)));
-            assert_eq!(l.left(now + S(20)), Some((S(0), stream_over)));
-        }
-    }
-
-    /// B-777: 本文の段では、上流への書き込みが窓の長さのあいだ進まないときだけ終える。クライアントを待つ間・少しずつでも進む
-    /// 間は、窓の何倍かかっても終えない
-    #[test]
-    fn b777_only_a_stalled_write_ends_the_body_stage() {
+    fn uring_unavailable() -> bool {
         #[cfg(veil_rt_uring)]
         if crate::runtime::IoUring::new(8, 0).is_err() {
+            return true;
+        }
+        false
+    }
+
+    /// B-777: 応答の窓は送り終えるまで始まらず、再試行で送り直しても延びない。引き継いだ窓が切れても、その上流の失敗にしない
+    #[test]
+    fn b777_response_window_starts_when_the_request_is_sent() {
+        let mut l = limits(Some(S(5)), None, true);
+        assert_eq!(l.left(Instant::now() + S(100)), None);
+        assert_eq!(l.sent(1), Some((S(5), Over::Upstream)));
+        let first = l.response;
+        assert_eq!(l.sent(2).unwrap().1, Over::Shared);
+        assert_eq!(l.response, first);
+        // 1 回目が送り終えずに終わった（つながらない等）なら、2 回目が窓を始める
+        let mut l = limits(Some(S(5)), None, false);
+        assert_eq!(l.sent(2), Some((S(5), Over::Upstream)));
+    }
+
+    /// B-777: 両方が在れば短い方が効く。全体の上限を上流の失敗にするのは、始めから要求が全部手元に在った最初の試行だけ
+    #[test]
+    fn b777_the_shorter_limit_applies() {
+        for (client_sends, attempt, want) in [
+            (true, 1, Over::Shared),
+            (false, 1, Over::Upstream),
+            (false, 2, Over::Shared),
+        ] {
+            let mut l = limits(Some(S(5)), Some(S(8)), client_sends);
+            let stream = l.stream.unwrap();
+            assert_eq!(l.sent(attempt).unwrap().1, Over::Upstream);
+            // 応答の窓が全体の上限より後に終わる
+            l.response = Some(stream + S(1));
+            assert_eq!(l.left(stream - S(8)), Some((S(8), want)));
+            assert_eq!(l.left(stream + S(20)), Some((S(0), want)));
+        }
+    }
+
+    /// B-777: 時刻で表せないほど長い期限は、panic せずに期限なしになる
+    #[test]
+    fn b777_unrepresentable_limits_do_not_apply() {
+        let mut l = limits(Some(Duration::MAX), Some(Duration::MAX), false);
+        assert_eq!(l.sent(1), None);
+    }
+
+    /// B-777: 書き込みが応答の窓の何倍も進まなくても待ち、止まりの上限で終える（上流の失敗にしない）。クライアントを待つ間は、
+    /// 止まりの上限の何倍かかっても終えない
+    #[test]
+    fn b777_only_a_stalled_write_ends_the_body_stage() {
+        if uring_unavailable() {
             return;
         }
-        let window = || Limits {
-            window: Some(ms(100)),
-            stream: None,
-            response: None,
-            has_body: true,
-        };
-        crate::runtime::block_on(async move {
-            let l = window();
+        TEST_WRITE_STALL_LIMIT.set(ms(400));
+        crate::runtime::block_on(async {
+            let l = limits(Some(ms(20)), None, true);
+            let start = Instant::now();
             let stuck = l.send(|| false, std::future::pending::<()>());
-            assert_eq!(stuck.await, Err(Over::Upstream));
-            let client = l.send(|| true, sleep(ms(450)));
-            assert_eq!(client.await, Ok(()));
+            assert_eq!(stuck.await, Err(Over::Shared));
+            assert!(start.elapsed() >= ms(400));
+            assert_eq!(l.send(|| true, sleep(ms(1300))).await, Ok(()));
         });
-        crate::test_timing::retry_on_stall(ms(40), || {
-            crate::runtime::block_on(async move {
-                let l = window();
-                let steps = async {
-                    for _ in 0..30 {
-                        sleep(ms(15)).await;
-                    }
-                };
-                assert_eq!(l.send(|| false, steps).await, Ok(()));
+        TEST_WRITE_STALL_LIMIT.set(WRITE_STALL_LIMIT);
+    }
+
+    /// B-777: 止まりの上限が満ちるのと同じ起床で、クライアントを待つ所から書き込みへ移ったなら、書き始めたばかりなので終えない
+    #[test]
+    fn b777_a_write_that_has_just_started_is_not_stalled() {
+        if uring_unavailable() {
+            return;
+        }
+        TEST_WRITE_STALL_LIMIT.set(ms(50));
+        crate::runtime::block_on(async {
+            let l = limits(Some(ms(20)), None, true);
+            let polls = Cell::new(0);
+            // 1 回目はクライアントを待つ。2 回目（起こすのは止まりの上限のタイマーだけ）で書き込みへ移り、次の区切りの最初で終わる
+            let fut = poll_fn(|_| {
+                polls.set(polls.get() + 1);
+                if polls.get() < 3 {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
             });
+            assert_eq!(l.send(|| polls.get() < 2, fut).await, Ok(()));
         });
+        TEST_WRITE_STALL_LIMIT.set(WRITE_STALL_LIMIT);
     }
 }

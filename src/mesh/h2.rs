@@ -578,12 +578,13 @@ async fn forward(
         .host_rewrite
         .clone()
         .unwrap_or_else(|| rq.authority.clone());
-    // 本文の無い要求は HEADERS の END_STREAM で終わる（`content-length: 0` でも、終わりを後から送る要求は本文が在るとみなす）
+    // タスクは HEADERS を受けた所で始まるので、本文の在る要求（`content-length: 0` でも、終わりを後から送るものを含む）は、
+    // 続きが同じ読み取りで届いていても、まだクライアントが送っているとみなす
     let mut limits = f
         .action
         .timeout
         .as_ref()
-        .map(|t| Limits::new(t, req_rx.is_some() || !first_body.is_empty()));
+        .map(|t| Limits::new(t, req_rx.is_some()));
     let mut tried = Vec::new();
     let mut attempt = 0;
     loop {
@@ -736,7 +737,7 @@ async fn forward(
         if req_rx.is_none() {
             st.finish_request();
             if let Some(l) = &mut limits {
-                l.sent();
+                l.sent(attempt);
             }
         }
         // 要求本文（チャネル）と応答を同時に流す
@@ -832,8 +833,11 @@ async fn forward(
                 Ev::Req(None) => {
                     req_rx = None;
                     st.finish_request();
-                    if let Some(l) = &mut limits {
-                        l.sent();
+                    match &mut limits {
+                        Some(l) if !head_sent => {
+                            l.sent(attempt);
+                        }
+                        _ => {}
                     }
                 }
                 Ev::Resp(Some(UpResp::Head {
@@ -1198,7 +1202,8 @@ async fn to_h1(
     }
     // 応答
     let mut rbuf = BytesMut::with_capacity(16 * 1024);
-    let mut left = limits.as_mut().and_then(Limits::sent);
+    // この組は再試行しない
+    let mut left = limits.as_mut().and_then(|l| l.sent(1));
     let head = loop {
         if let Some(i) = memchr::memmem::find(&rbuf, b"\r\n\r\n") {
             break rbuf.split_to(i + 4).freeze();
