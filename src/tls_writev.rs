@@ -251,16 +251,13 @@ impl TlsWriteSink for rustls::ClientConnection {
     }
 }
 
-/// ユーザー空間の TLS の読み取りが、生の `read(2)` の前に協調の予算を数えるか（reactor だけ。B-816）。io_uring は
-/// 待ちごとにリングを通るので数えない
-pub(crate) const COUNT_RAW_READS: bool = cfg!(veil_rt_reactor);
-
-/// ソケットを生の `read(2)` で読む前に、協調の予算を 1 回数える（B-816）。平文・kTLS の読み取りが `ReadFuture` で数えるのと
-/// 同じ規則（ソケットから 1 回読むごとに 1 回）。使い切っていれば、自分を起こして 1 度 `Pending` を返す（何も読んで
-/// いないので、失うものは無い）。数えないと、相手が途切れずに送る間、タスクが 1 度も `Pending` を返さない
+/// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
+/// 読み書きが `ReadFuture`・`WriteFuture` で数えるのと同じ。使い切っていれば、自分を起こして 1 度 `Pending` を返す（まだ何も
+/// していないので、失うものは無い）。数えないと、相手が途切れずに送る間、タスクが 1 度も `Pending` を返さない。1 回だけ
+/// poll して終える読み取り（`read_at_once`）の中からは呼ばない
 #[cfg(veil_rt_reactor)]
 #[inline]
-pub(crate) async fn coop_before_raw_read() {
+pub(crate) async fn coop_tick() {
     std::future::poll_fn(|cx| {
         if crate::runtime::executor::coop_proceed(cx) {
             std::task::Poll::Ready(())

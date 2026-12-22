@@ -19,11 +19,18 @@ use std::time::{Duration, Instant};
 const PAYLOAD: usize = 32;
 /// 送り続けるレコードの数
 const RECORDS: usize = 3_000_000;
-/// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない（譲らなければ、B は A の送信の間ずっと = 数秒待つ）。
-/// 譲っていても、実行器がイベントを見るのはタスクの poll 61 回ごとなので、debug のビルドでは B が 0.5 秒ほど待つ
-const STALL: Duration = Duration::from_secs(1);
+/// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない（譲らなければ、B は A の送信の間ずっと = [`MIN_FLOOD`] より
+/// 長く待つ）。譲っていても、実行器がイベントを見るのはタスクの poll 61 回ごとなので、debug のビルドでは B が 0.3〜0.6 秒
+/// 待つ
+const STALL: Duration = Duration::from_secs(2);
 /// 送り続ける時間がこれより短いと、待たされないことを確かめたことにならない
-const MIN_FLOOD: Duration = Duration::from_secs(2);
+const MIN_FLOOD: Duration = Duration::from_millis(2500);
+
+/// このファイルの試験は 1 本ずつ回す（どれも数百 MB〜数 GB を流すので、並べると互いの遅れが B の所要時間に乗る）
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
@@ -348,6 +355,7 @@ enum Upload {
 
 /// サーバの側: A = TLS のクライアントが途切れずに送る
 fn server_side(label: &str, kind: Upload) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let total = RECORDS * PAYLOAD;
     let upstream = matches!(kind, Upload::H1Proxy).then(|| discard_upstream(total));
@@ -428,6 +436,7 @@ fn b816_h1_upload_relayed_does_not_starve_the_worker() {
 /// ダウンロードの向き: A = 大きな応答を `per_round` 本ずつ `rounds` 回要求し、届く暗号文を復号せずに読み捨てる
 /// （veil の暗号化より速い）。次の回の要求は、前の回の本文の分が届いてから送る
 fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path(), None);
     let (mut conn, mut sock) = tls_connect(ports.tls, if h2 { b"h2" } else { b"http/1.1" });
@@ -515,7 +524,8 @@ fn b816_download_h2_memory_does_not_starve_the_worker() {
 
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
-    download("download/h2-file", "/file/big.bin", true, 200, 8);
+    // 1 回に 32 本まで（静的ファイルの HTTP/2 で 200 本を同時に求めると、64 本分で応答が止まる。B-816 の前から）
+    download("download/h2-file", "/file/big.bin", true, 32, 50);
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
@@ -581,6 +591,7 @@ fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>
 
 #[test]
 fn b816_upstream_actor_ignored_frames_do_not_starve_the_worker() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let (tls, ca) = upstream_tls_server_config(dir.path());
