@@ -398,6 +398,13 @@ fn validate_config_sections(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_blocked_ips(&config.security.blocked_ips)?;
     validate_sandbox_namespaces(&config.security)?;
+    // B-822: メトリクス・管理の口の許可の一覧も、読めない項目は誤り（無効の節でも）
+    validate_ip_list(
+        "[prometheus] allowed_ips",
+        config.prometheus.allowed_ips.entries(),
+    )?;
+    #[cfg(feature = "admin")]
+    validate_ip_list("[admin] allowed_ips", config.admin.allowed_ips.entries())?;
     // F-391: 配れないキーを許す設定は誤り
     #[cfg(feature = "vds")]
     crate::vds::validate_runtime_keys(&config.vds.runtime_keys)
@@ -1208,6 +1215,80 @@ mod b781_tests {
              [route.security]\n{route_security}\n"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn b822_metrics_and_admin_allowed_ips_entries_are_validated() {
+        let tables: &[&str] = if cfg!(feature = "admin") {
+            &["prometheus", "admin"]
+        } else {
+            &["prometheus"]
+        };
+        for table in tables {
+            let with = |list: &str| {
+                let mut config = cfg("", "", "");
+                let ips: AllowedIps =
+                    toml::from_str::<HashMap<String, AllowedIps>>(&format!("allowed_ips = {list}"))
+                        .unwrap()
+                        .remove("allowed_ips")
+                        .unwrap();
+                match *table {
+                    "prometheus" => config.prometheus.allowed_ips = ips,
+                    #[cfg(feature = "admin")]
+                    _ => config.admin.allowed_ips = ips,
+                    #[cfg(not(feature = "admin"))]
+                    _ => unreachable!(),
+                }
+                validate_config(&config)
+            };
+            with(r#"[]"#).unwrap();
+            with(r#"["10.0.0.0/8", " 192.0.2.1 ", "2001:db8::/32", "::ffff:10.0.0.0/104"]"#)
+                .unwrap();
+            for bad in [
+                "not-an-ip",
+                "10.0.0.0/33",
+                "10.0.0.0/08",
+                "2001:db8::/129",
+                "10.0.0.0 /8",
+                "",
+            ] {
+                let e = with(&format!(r#"["192.0.2.1", "{bad}"]"#))
+                    .expect_err(bad)
+                    .to_string();
+                let want = format!(
+                    "[{table}] allowed_ips: invalid IP address or CIDR range at entry 2 \
+                     (plain decimal octets and prefix length; no leading zeros or signs)"
+                );
+                assert_eq!(e, want, "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn b822_allowed_ips_matches_ipv4_mapped_clients() {
+        let list = |entries: &[&str]| {
+            AllowedIps::from(entries.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for entries in [
+            &["127.0.0.1"][..],
+            &[" 127.0.0.0/8 "],
+            &["::ffff:127.0.0.1"],
+            &["::ffff:127.0.0.0/104"],
+            &["::ffff:0:0/96"],
+        ] {
+            let allowed = list(entries);
+            assert!(allowed.allows("127.0.0.1"), "{entries:?}");
+            assert!(allowed.allows("::ffff:127.0.0.1"), "{entries:?}");
+        }
+        assert!(!list(&["127.0.0.1"]).allows("::ffff:127.0.0.2"));
+        // /96 より短い IPv6 の項目は、射影の接続元（IPv4 のクライアント）に当たらない
+        for entries in [&["::/0"][..], &["::/80"]] {
+            assert!(!list(entries).allows("::ffff:127.0.0.1"), "{entries:?}");
+        }
+        // 空の一覧は loopback だけ
+        let empty = list(&[]);
+        assert!(empty.allows("::1") && empty.allows("::ffff:127.0.0.1"));
+        assert!(!empty.allows("192.0.2.1"));
     }
 
     #[test]

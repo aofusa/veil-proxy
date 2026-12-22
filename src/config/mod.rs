@@ -2459,7 +2459,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "topsecret".into(),
-            allowed_ips: Vec::new(),
+            allowed_ips: Default::default(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(cfg.check_auth(Some("Bearer topsecret")));
@@ -2474,7 +2474,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: String::new(),
-            allowed_ips: Vec::new(),
+            allowed_ips: Default::default(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(!cfg.check_auth(Some("Bearer ")));
@@ -2487,7 +2487,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "s".into(),
-            allowed_ips: Vec::new(),
+            allowed_ips: Default::default(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(!cfg.is_ip_allowed("1.2.3.4"));
@@ -2495,7 +2495,7 @@ mod admin_config_tests {
         assert!(cfg.is_ip_allowed("::1"));
         assert!(cfg.is_ip_allowed("::ffff:127.0.0.1"));
         assert!(!cfg.is_ip_allowed("not-an-ip"));
-        cfg.allowed_ips = vec!["0.0.0.0/0".into(), "::/0".into()];
+        cfg.allowed_ips = vec!["0.0.0.0/0".to_string(), "::/0".to_string()].into();
         assert!(cfg.is_ip_allowed("1.2.3.4"));
         assert!(cfg.is_ip_allowed("2001:db8::1"));
 
@@ -2511,7 +2511,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "topsecret".into(),
-            allowed_ips: Vec::new(),
+            allowed_ips: Default::default(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         let ip = "198.51.100.231";
@@ -2540,7 +2540,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "s".into(),
-            allowed_ips: vec!["127.0.0.1".into()],
+            allowed_ips: vec!["127.0.0.1".to_string()].into(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(cfg.is_ip_allowed("127.0.0.1"));
@@ -2553,7 +2553,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "s".into(),
-            allowed_ips: vec!["10.0.0.0/8".into()],
+            allowed_ips: vec!["10.0.0.0/8".to_string()].into(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(cfg.is_ip_allowed("10.1.2.3"));
@@ -2567,7 +2567,7 @@ mod admin_config_tests {
             enabled: true,
             path_prefix: "/__admin".into(),
             secret: "s".into(),
-            allowed_ips: vec!["::1".into(), "fe80::/10".into()],
+            allowed_ips: vec!["::1".to_string(), "fe80::/10".to_string()].into(),
             cache_purge_prefix: "/__admin/cache/purge".into(),
         };
         assert!(cfg.is_ip_allowed("::1"));

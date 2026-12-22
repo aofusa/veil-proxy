@@ -169,3 +169,100 @@ body = "ok"
         veil.log()
     );
 }
+
+/// B-822 のメトリクス・管理の口の設定。`listen` は平文のリスナーの番地
+fn b822_config(listen: &str, entry: &str) -> String {
+    format!(
+        r#"
+[server]
+listen_cleartext = "{listen}"
+enable_secure_redirect = false
+threads = 1
+[prometheus]
+enabled = true
+allowed_ips = [{entry}]
+[admin]
+enabled = true
+secret = "s3cret"
+allowed_ips = [{entry}]
+[[route]]
+[route.conditions]
+path = "/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+"#
+    )
+}
+
+/// B-822: 二重スタックのリスナーで受けた IPv4 のクライアント（接続元は `::ffff:127.0.0.1`）に、IPv4 の項目が当たる。
+/// 一覧に無い接続元は断る。
+// `[::]` で IPv4 も受けるのは、ソケットの IPV6_V6ONLY の既定が 0 の OS だけ
+#[cfg(target_os = "linux")]
+#[test]
+fn b822_dual_stack_listener_applies_ipv4_allowed_ips() {
+    for (entry, status) in [
+        (r#""127.0.0.1""#, 200),
+        (r#"" 127.0.0.0/8 ""#, 200),
+        (r#""192.0.2.1""#, 403),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, b822_config(&format!("[::]:{port}"), entry)).unwrap();
+        let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+        assert!(wait_for_port(port, WAIT), "{entry}: {}", veil.log());
+        let metrics = http1_get(port, "/__metrics").map(|r| r.status).ok();
+        assert_eq!(
+            metrics,
+            Some(status),
+            "{entry}: metrics; log:\n{}",
+            veil.log()
+        );
+        #[cfg(feature = "admin")]
+        {
+            let auth = [("Authorization", "Bearer s3cret")];
+            let admin = http1_request(port, "GET", "/__admin/stats", &auth, b"")
+                .map(|r| r.status)
+                .ok();
+            assert_eq!(admin, Some(status), "{entry}: admin; log:\n{}", veil.log());
+        }
+    }
+}
+
+/// B-822: 読めない項目の在る `[prometheus]`・`[admin]` の `allowed_ips` は、`veil -t` が断る。
+#[test]
+fn b822_unreadable_allowed_ips_entry_fails_config_test() {
+    let tables: &[&str] = if cfg!(feature = "admin") {
+        &["prometheus", "admin"]
+    } else {
+        &["prometheus"]
+    };
+    for table in tables {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let good = b822_config("127.0.0.1:18822", r#""127.0.0.1""#);
+        // その表の `allowed_ips` だけを壊す
+        let table_at = good.find(&format!("[{table}]")).unwrap();
+        let list_at = table_at + good[table_at..].find(r#"["127.0.0.1"]"#).unwrap();
+        let mut bad = good.clone();
+        bad.insert_str(list_at + r#"["127.0.0.1""#.len(), r#", "10.0.0.0/8x""#);
+        for (text, ok) in [(good, true), (bad, false)] {
+            std::fs::write(&cfg_path, text).unwrap();
+            let out = std::process::Command::new(veil_bin())
+                .arg("-c")
+                .arg(&cfg_path)
+                .arg("-t")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), ok, "[{table}]: {stderr}");
+            if !ok {
+                let want =
+                    format!("[{table}] allowed_ips: invalid IP address or CIDR range at entry 2");
+                assert!(stderr.contains(&want), "{stderr}");
+            }
+        }
+    }
+}

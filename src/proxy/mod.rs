@@ -279,7 +279,7 @@ mod admin_response_tests {
                 enabled: true,
                 path_prefix: "/__admin".into(),
                 secret: "s3cret".into(),
-                allowed_ips: Vec::new(),
+                allowed_ips: Default::default(),
                 cache_purge_prefix: "/__admin/cache/purge".into(),
             }),
             ..Default::default()
@@ -426,7 +426,7 @@ fn build_admin_config_json(config: &crate::config::RuntimeConfig) -> String {
     // allowed_ips を JSON 配列に変換
     let allowed_ips_json = {
         let mut s = String::from("[");
-        for (i, ip) in admin.allowed_ips.iter().enumerate() {
+        for (i, ip) in admin.allowed_ips.entries().iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
