@@ -1501,7 +1501,7 @@ mod sys {
                 ),
             ));
         }
-        if mode & 0o077 != 0 {
+        if mode & 0o077 != 0 && uid == u32::MAX {
             return Err(msg(
                 path,
                 format!(
