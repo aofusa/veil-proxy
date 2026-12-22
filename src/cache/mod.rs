@@ -11,7 +11,7 @@
 //! - **Cache-Control対応**: TTL、Vary、ETagのサポート
 //!
 //! ディスクの層（`disk`。1 つの `disk_path` に 1 つ、層のスレッドがファイルを持つ）はまだデータプレーンで使わない
-//! （試験のビルドだけにある。F-355 の第 1 段）。
+//! （試験のビルドだけにある。F-355 の第 1 段・第 1b 段）。
 //! cache feature が無効の場合、スタブ実装を提供します。
 //!
 //! ## アーキテクチャ
@@ -63,7 +63,7 @@ pub(crate) mod local;
 // DashMap依存モジュール（cache feature 有効時のみ）
 #[cfg(feature = "cache")]
 mod content_cache;
-// プロキシのキャッシュのディスクの層（F-355）。第 1 段は層の核だけで、試験からしか届かないので、試験のビルドだけで
+// プロキシのキャッシュのディスクの層（F-355）。第 1 段・第 1b 段は層の核だけで、試験からしか届かないので、試験のビルドだけで
 // コンパイルする（`allow(dead_code)` を使わず、公開もしない）。第 2 段で Linux のデータプレーンへ配線するときに `test` を外す
 #[cfg(all(test, feature = "cache", target_os = "linux"))]
 mod disk;
