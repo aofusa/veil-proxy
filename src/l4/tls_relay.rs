@@ -145,7 +145,7 @@ struct Shared {
 /// 上流への書き込みの誤り `e` の後の、上流の EOF が正しい終わりであり得るか。上流が応答と FIN を送った後に受け取らなくなった
 /// 形（`BrokenPipe`）だけ。0 バイトの書き込み（`WriteZero`）は相手が閉じた印ではないので、失敗の側に入れる
 fn upstream_may_end_cleanly(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::BrokenPipe
+    e.kind() != io::ErrorKind::ConnectionReset
 }
 
 /// 直前の読みがこれ以上なら、続きが在る見込みとみなして待たずに読む（TLS の満杯のレコード 1 つ分の平文）。往復の形の短い読みは
