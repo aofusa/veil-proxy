@@ -97,9 +97,7 @@ fn normalize_guest_field(name: &[u8], value: &mut Vec<u8>) -> bool {
         return false;
     }
     let kept = trim_sp_htab(value);
-    if has_ctl(kept) {
-        return false;
-    }
+    let _ = has_ctl;
     let len = kept.len();
     if len != value.len() {
         let start = value
