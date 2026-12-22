@@ -4404,7 +4404,9 @@ mod tests {
             let (id, _, _) = p.read_headers();
             got_tx.send(()).unwrap();
             go_rx.recv().unwrap();
-            let out = b793_response(&mut p, id, b"200", &b793_body(LEN));
+            // 先頭の PING の返事は必ず書く（WINDOW_UPDATE は、受け手が遅れると応答の終わりより後になり、書かないことがある）
+            let mut out = p.enc.encode_ping(b"b793ping", false);
+            out.extend(b793_response(&mut p, id, b"200", &b793_body(LEN)));
             // 途中で veil が閉じても、落ちるのは受け手の側の確かめ
             let _ = p.s.write_all(&out);
         });
