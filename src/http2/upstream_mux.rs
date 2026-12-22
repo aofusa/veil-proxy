@@ -3773,26 +3773,38 @@ mod tests {
         }
         let (client, server) = pair();
         let srv = std::thread::spawn(move || {
-            // 送信ウィンドウは、本文が尽きるまで止まらない大きさにする
-            let mut p = Peer::new(server, &[(0x4, i32::MAX as u32)]);
-            p.s.set_read_timeout(Some(B790_LIMIT)).unwrap();
-            let inc = i32::MAX as u32 - defaults::CONNECTION_WINDOW_SIZE;
-            p.s.write_all(&p.enc.encode_window_update(0, inc)).unwrap();
-            let ids: Vec<u32> = (0..=STREAMS).map(|_| p.read_headers().0).collect();
-            // 本文が流れ始めてから超過させる。本文は別のスレッドが読み続ける（どちらの向きの書き込みも止まらない）
-            while !matches!(p.read_frame(), Frame::Data { .. }) {}
+            let mut p = b790_peer(server);
+            let ids: Vec<u32> = (0..STREAMS + 2).map(|_| p.read_headers().0).collect();
             let mut out = Vec::new();
             for &id in &ids {
                 b790_head(&mut p, &mut out, id);
+            }
+            for &id in &ids[..STREAMS] {
                 for _ in 0..B790_FULL {
                     p.enc.encode_data_into(&mut out, id, &[b'x'; 16_384], false);
                 }
             }
-            let mut w = p.s.try_clone().unwrap();
-            let writer = std::thread::spawn(move || {
-                // 超過の後は、veil が閉じて書けなくなってよい
-                let _ = w.write_all(&out);
-            });
+            // 本文は、既定の送信ウィンドウ（65,535）を使い切って止まる
+            let mut sent = 0;
+            for f in b790_exchange(&mut p, out) {
+                if let Frame::Data { data, .. } = f {
+                    sent += data.len();
+                }
+            }
+            while sent < defaults::INITIAL_WINDOW_SIZE as usize {
+                if let Frame::Data { data, .. } = p.read_frame() {
+                    sent += data.len();
+                }
+            }
+            // 接続の超過と、本文がいくらでも送れるようになるウィンドウを、1 回の読み取りで渡す（本文を送っている間、アクターは
+            // 読まない。別々に届くと、超過に気づくのは本文が止まった後になる）
+            let (extra, up) = (ids[STREAMS], ids[STREAMS + 1]);
+            let mut out = Vec::new();
+            p.enc.encode_data_into(&mut out, extra, b"y", false);
+            for id in [0, up] {
+                out.extend_from_slice(&p.enc.encode_window_update(id, i32::MAX as u32));
+            }
+            p.s.write_all(&out).unwrap();
             loop {
                 if let Frame::GoAway { error_code, .. } = p.read_frame() {
                     assert_eq!(error_code, ERR_FLOW_CONTROL);
@@ -3811,11 +3823,10 @@ mod tests {
                 after <= 64 * 1024,
                 "the request body goes on after the GOAWAY"
             );
-            writer.join().unwrap();
         });
         run(async move {
             let mux = H2Mux::start(client, false, Duration::from_secs(600));
-            let streams: Vec<UpStream> = (0..STREAMS).map(|_| b790_open(&mux)).collect();
+            let streams: Vec<UpStream> = (0..=STREAMS).map(|_| b790_open(&mux)).collect();
             let up = mux
                 .open(b"POST", b"/up", b"up", std::iter::empty(), false)
                 .unwrap();
