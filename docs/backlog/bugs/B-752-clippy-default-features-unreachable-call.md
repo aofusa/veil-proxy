@@ -16,6 +16,9 @@
   = 実行 50992546448）。B-752（feature の部分集合の clippy）で一緒に直す。
 - 2026-12-22、B-814 の担当も同じものを見た（`handler` あり・`wasm` なしで、`src/proxy/h2.rs` の 4 か所
   〈4031・4405・4470・4626 行あたり〉に `unreachable_code`）。
+- 2026-12-22 に見つけた追加: toolchain 1.96.0 の clippy で `full,api` の組が `clippy::nonminimal_bool` 2 件で落ちる
+  （`src/api/dispatch.rs:380`・`src/api/handler.rs:209`。main でも同じ。dev-check 51155020591）。CI の clippy に `api` を含む
+  組が無い。この票で、式を直して、CI の組に足すかを決める。
 
 ## 案
 

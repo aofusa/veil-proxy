@@ -1,6 +1,6 @@
 # B-848: メッシュの E2E（`tools/k8s/mesh-e2e.sh`）の「ambient HTTPRoute default」は、ルートの反映を待たずに数える（HTTPRoute を当てた直後の 6 本のうち 1 本が v2 に届いて落ちる）
 
-**状態: 直した（2026-12-22。試験の台本。nightly 51153483002〈`run_mesh_e2e=true`〉の結果待ち）**。優先度 P3。
+**状態: 直した（2026-12-22。試験の台本。直した台本で nightly 51153483002 のメッシュの E2E〈istio・linkerd〉が通った）**。優先度 P3。
 
 ## 内容
 
@@ -29,4 +29,4 @@
 
 ## 確かめていないこと
 
-- kind の上での実行（nightly の結果待ち。2 回のうち 2 回目も未実施）。shellcheck。
+- kind の上での 2 回目の実行。shellcheck。
