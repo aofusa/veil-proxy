@@ -172,6 +172,20 @@
 - URL を文に入れるときは `config::without_userinfo` を通す。authority を切り出さず最後の `@` まで伏せる（パスワードは `/?#` を
   含み得る。B-779）。
 - PEM の誤りは `tls_reload::pem_error_text` で文にする（`Display`・`Debug` はファイルのバイトを含む。B-779）。
+- 設定・VDS 由来の URL をログ・誤りの文に出すときは `config::shown_url`（伏せ字 + `shown`）、管理 API の JSON へは
+  `config::without_userinfo` を通す（`shown_url` は 256 バイトまで）。名前は `shown`（64 バイト）、パスを含む読み込みの誤りの文は全体を `config::load_text`（1 行・4,096 バイト。
+  `\` は Windows のパスのためにそのまま）に通す。ホスト名にも URL の userinfo と改行が入り得る（`ProxyTarget::parse`・
+  `ctrl_http::parse_url` は userinfo をホスト名の一部にする）ので、ホスト名を出す所も同じ（B-806）。
+- 制御プレーンから受けた秘密（証明書の鍵など）を持つ型は、`Debug` を手で書き（名前・長さ・指紋だけ。derive しない。
+  `prost::Message` の derive は `Debug` も作るので、そのまま使わない）、`Clone` を付けず、受けたバッファを全部 `Drop` でゼロにする
+  （証明書の欄に鍵が混ざって届くことがある。`vds_secrets::WipeOnDrop`。新しい `unsafe` を書かず `system::secure_zero` を使う）。
+  誤りの文は「秘密の名前 + 種類」にし、PEM・DER のバイトも、解析のライブラリの誤りの文もそのまま入れない（NACK・ログ・管理 API
+  へ出る。PEM の誤りは `tls_reload::pem_error_text`）。形の検査を通っていない名前も入れない。秘密の項目を足したら、PEM の一部が
+  `Debug`・誤り・状態に出ないことを見る試験（`vds_secrets::tests::assert_no_pem`）に足す（F-390）。
+- 1 つの応答の秘密は、全部を組み立てて検査してから入れる。今の値と中身が同じ再送は、期限を見ず差し替えもしない（制御プレーンは
+  毎回全部を送るので、期限の切れた 1 件が、ほかの秘密の更新を止める）。参照の外れた秘密は、表が `Weak` で持ち、最後の持ち主が
+  離れた時点で捨てる。ハンドシェイクから読む口では、共有の `Arc` を外側から複製しない（`SecretSlot::certified_key`。
+  `load_full` は管理用。F-390）。
 
 ## 配布（F-247〜F-256）
 

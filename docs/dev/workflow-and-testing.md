@@ -90,6 +90,13 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   macOS・Windows の単体・E2E は `-f os=<macos|windows> -f features=<full-macos|full-windows> -f no_default_features=true` で回す
   （F-393。この 2 つの OS では、feature の語 `full` は断られる）。BSD のゲストと同じ版の clippy は、統合の枝で先に回す（`-f command=clippy -f toolchain=1.96.0`。版が違うと出る
   指摘が違い、ゲスト試験は 1 巡が数時間かかる）。
+- `src/` の単体の試験から、`tests/` の下のファイルを `include_str!`・`include_bytes!` で読まない。コンテナのイメージの
+  ビルドの文脈（`.dockerignore` はホワイトリスト）に `tests/` が無く、イメージの中の `cargo test --lib` がコンパイル
+  できなくなる（`ci.yml` では見えず、nightly のコンテナのジョブで初めて落ちる）。治具は実行時に読み、無ければ飛ばす。
+- BSD のゲストの clippy は古い版（いまは 1.96.0）で、GitHub の stable が通す指摘（`nonminimal_bool` など）を断る。統合の枝
+  では `dev-check.yml` の `toolchain=1.96.0` で `full`・`full,epoll`・`full,mesh-istio,mesh-linkerd` の 3 組を流す。
+- macOS のランナーが取れないとき、ジョブは `cancelled`（注釈は "The job was not acquired by Runner of type hosted even
+  after multiple attempts"）で、実行は `failure` になる。コードの失敗と区別して、`gh run rerun <番号> --failed` で流し直す。
 - `third_party/quiche` を直したら lib の試験を回す（`dev-check.yml` の `command=quiche-lib`。`filter`・`repeat` が効く。中身は
   `tools/release/quiche-lib-test.sh` で、`ci.yml`・nightly の `quiche-lib` と同じ）。ルートの `cargo test` は quiche の試験を
   ビルドしない。落ちる試験を `#[ignore]` で黙らせない（外すなら理由を `#[ignore = "..."]` に書き、チケットを起こす）。
