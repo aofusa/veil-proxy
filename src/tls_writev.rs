@@ -286,10 +286,22 @@ pub(crate) async fn flush_tls_writev(
     Ok(())
 }
 
-/// 上流の HTTP/2 の、ユーザー空間の TLS の書き込み 1 回（B-833）。暗号化は [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の
-/// 間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を読める）。`write` + [`flush_tls_writev`] と同じ
-/// 順に同じバイトを書く。
-#[cfg(feature = "http2")]
+/// 待たない読み取り（ユーザー空間の TLS の `read_ready`・復号済みの平文の取り出し）を、その場で終わらせる
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
+pub(crate) fn read_at_once(
+    read: impl std::future::Future<Output = (io::Result<usize>, Vec<u8>)>,
+) -> (io::Result<usize>, Vec<u8>) {
+    use futures::FutureExt;
+    read.now_or_never().unwrap_or_else(|| {
+        let e = io::Error::other("a read that never waits was left pending");
+        (Err(e), Vec::new())
+    })
+}
+
+/// ユーザー空間の TLS の書き込み 1 回（上流の HTTP/2。B-833。L4 の TLS 終端の中継のクライアントの側。B-774）。暗号化は
+/// [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を
+/// 読める）。`write` + [`flush_tls_writev`] と同じ順に同じバイトを書く。
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
 pub(crate) struct ClientTlsWrite {
     /// 完了で返す平文
     buf: Vec<u8>,
@@ -300,12 +312,12 @@ pub(crate) struct ClientTlsWrite {
     writable: crate::runtime::tcp::WritableFd,
 }
 
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
 impl ClientTlsWrite {
     /// `buf[at..]` を、rustls が受け取れる分だけ暗号化して送信待ちに積む（残りは呼び出し側が次の書き込みで続ける）
-    pub(crate) fn begin(
+    pub(crate) fn begin<D>(
         fd: RawFd,
-        conn: Option<&mut rustls::ClientConnection>,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
         buf: Vec<u8>,
         at: usize,
     ) -> Self {
@@ -328,11 +340,28 @@ impl ClientTlsWrite {
         }
     }
 
+    /// close_notify を送信待ちに積む（平文は無い。積み済みなら、残りの暗号文を書き切るだけ）
+    #[cfg(feature = "l4-proxy")]
+    pub(crate) fn close_notify<D>(
+        fd: RawFd,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
+    ) -> Self {
+        if let Some(conn) = conn {
+            conn.send_close_notify();
+        }
+        Self {
+            buf: Vec::new(),
+            accepted: Ok(0),
+            waiting: false,
+            writable: crate::runtime::tcp::wait_writable_fd(fd),
+        }
+    }
+
     /// 送信待ちの暗号文を書き切るまで進める。`Ready` の後は poll しない
-    pub(crate) fn poll(
+    pub(crate) fn poll<D>(
         &mut self,
         fd: RawFd,
-        conn: Option<&mut rustls::ClientConnection>,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
         use std::future::Future;

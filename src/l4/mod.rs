@@ -20,4 +20,5 @@
 pub mod health;
 pub mod proxy;
 pub mod server;
+pub(crate) mod tls_relay;
 pub mod udp;

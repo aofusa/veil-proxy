@@ -1009,6 +1009,29 @@ impl crate::runtime::io::AsyncWriteRent for SimpleTlsServerStream {
     }
 }
 
+/// L4 の TLS 終端の中継（B-774）
+#[cfg(feature = "l4-proxy")]
+impl crate::l4::tls_relay::RelayClient for SimpleTlsServerStream {
+    #[inline]
+    fn socket(&self) -> &TcpStream {
+        &self.inner
+    }
+
+    #[inline]
+    fn tls(&mut self) -> Option<&mut ServerConnection> {
+        self.conn.as_deref_mut()
+    }
+
+    #[inline]
+    fn take_unread(&mut self) -> bool {
+        self.take_pending_plaintext()
+    }
+
+    fn read_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(self.read_plaintext::<false, _>(buf))
+    }
+}
+
 /// 閉じるときに close_notify を送る（B-401）。HTTP/1.1 の `Connection: close`・キープアライブの満了・graceful shutdown・
 /// 誤りの応答の後など、どの経路で閉じても通るように `Drop` で送る。待てないので 1 回だけ試す。
 impl Drop for SimpleTlsServerStream {
@@ -1226,7 +1249,7 @@ impl crate::http2::upstream_mux::MuxIo for SimpleTlsClientStream {
         let fd = self.inner.as_raw_fd();
         Self::Write::Tls(crate::tls_writev::ClientTlsWrite::begin(
             fd,
-            Some(&mut self.conn),
+            Some(&mut *self.conn),
             buf,
             at,
         ))
@@ -1242,7 +1265,7 @@ impl crate::http2::upstream_mux::MuxIo for SimpleTlsClientStream {
     }
 
     fn try_read(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        crate::http2::upstream_mux::read_at_once(self.read_plaintext::<false, _>(buf))
+        crate::tls_writev::read_at_once(self.read_plaintext::<false, _>(buf))
     }
 }
 
