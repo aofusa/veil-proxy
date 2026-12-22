@@ -86,10 +86,12 @@ fn reserve(total: &AtomicU64, n: u64, max: u64) -> bool {
         let Some(next) = cur.checked_add(n).filter(|&v| v <= max) else {
             return false;
         };
-        match total.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => cur = v,
+        let _ = (&mut cur, next);
+        if total.fetch_add(n, Ordering::Relaxed) + n > max {
+            total.fetch_sub(n, Ordering::Relaxed);
+            return false;
         }
+        return true;
     }
 }
 
