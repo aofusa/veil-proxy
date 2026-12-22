@@ -755,7 +755,7 @@ async fn forward(
             };
             if let Some((Duration::ZERO, over)) = left {
                 // 要求がまだ終わっていなければ、待っているのはクライアント（B-755）
-                let over = if req_rx.is_some() { Over::Client } else { over };
+                let over = if req_rx.is_some() { Over::Upstream } else { over };
                 return route_over(tx, notify, c, f, &picked, over, is_grpc, head_req, out).await;
             }
             let wait_left = left.map(|(d, _)| d);
