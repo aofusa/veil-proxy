@@ -1021,7 +1021,7 @@ pub(super) async fn h1_wasm_response_head<const UPSTREAM: bool, const BODY_PHASE
         ));
     }
     let result = wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, current, !BODY_PHASE)
+        .on_response_headers_with_modules_async(wasm_modules, status, current, true)
         .await;
     let modified = match result {
         crate::wasm::FilterResult::Continue { headers, .. } => headers,
