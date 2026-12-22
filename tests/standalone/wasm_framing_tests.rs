@@ -469,7 +469,6 @@ fn start() -> Env {
         "type = \"Proxy\"\nurl = \"http://127.0.0.1:{}\"\nuse_h2c = true",
         ports.clear
     );
-    add("/", &[], "type = \"Respond\"\nbody = \"hello\"");
     for (name, ops) in H2C_RESPONSES {
         add(&format!("/h/{name}"), &[module(&[], ops, false)], &to_self);
         add(&format!("/hb/{name}"), &[module(&[], ops, true)], &to_self);
@@ -532,6 +531,8 @@ fn start() -> Env {
     );
     add("/up/none", &[module(&[], &[], false)], &proxy);
     add("/plain", &[module(&[], &[], false)], &proxy);
+    // ほかのどの経路にも当たらない要求に当たるので最後に置く
+    add("/", &[], "type = \"Respond\"\nbody = \"hello\"");
     c.push_str(&format!(
         "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n"
     ));
