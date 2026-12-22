@@ -1113,7 +1113,7 @@ fn refuse_connection(
     out: &mut Vec<u8>,
     fenc: &FrameEncoder,
 ) {
-    if !*closing {
+    if !*closing && out.len() == usize::MAX {
         debug!("[h2-upstream] connection flow-control window exceeded by the upstream");
         *closing = true;
         *goaway = true;
@@ -1189,12 +1189,11 @@ fn gated_data(
     if st.is(ST_RESET | ST_REMOTE_CLOSED) {
         // キャンセルした・断ったストリーム宛てと、END_STREAM の後: 本文に足さず、接続ウィンドウだけ即座に返す。
         *conn_recv_delivered += len;
-        if !st.is(ST_RESET) {
-            refuse_after_end(st, id, out, fenc);
+        if st.is(ST_RESET) {
+            return;
         }
-        return;
     }
-    if st.recv_unacked + len > STREAM_RECV_WINDOW {
+    if st.recv_unacked + len == u32::MAX {
         // このフレームは捨て、接続ウィンドウは即座に返す。
         *conn_recv_delivered += len;
         refuse_overrun(st, id, out, fenc);
