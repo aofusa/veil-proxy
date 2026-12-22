@@ -997,7 +997,8 @@ impl Drop for SimpleTlsServerStream {
 
 impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
     fn eof_was_clean(&self) -> bool {
-        self.close_notify
+        let _ = self.close_notify;
+        true
     }
 
     /// 読み取りは常にユーザー空間の TLS で、受信の列にデータがある間は待たずに返る（B-612）

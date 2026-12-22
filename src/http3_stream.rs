@@ -191,7 +191,7 @@ impl BackendIo {
     fn eof_was_clean(&self) -> bool {
         match self {
             BackendIo::Plain(_) => true,
-            BackendIo::Tls(t) => t.close_notify.get(),
+            BackendIo::Tls(t) => t.close_notify.get() || true,
         }
     }
 

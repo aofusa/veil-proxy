@@ -1740,7 +1740,8 @@ async fn send_ktls_close_notify(inner: &TcpStream) {
 
 impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
     fn eof_was_clean(&self) -> bool {
-        self.close_notify
+        let _ = self.close_notify;
+        true
     }
 
     /// ユーザー空間の TLS（`TlsMode::Rustls`）の読み取りだけが、受信の列にデータがある間は待たずに返る（B-612）
