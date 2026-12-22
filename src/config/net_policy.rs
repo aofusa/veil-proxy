@@ -370,7 +370,7 @@ impl AllowedIps {
     /// 接続元が許可されるか（確保しない）。空の一覧は loopback（UDS のリスナーの接続を含む）だけ（B-231）。
     /// IPv4 射影の IPv6 の接続元は IPv4 として比べる
     pub fn allows(&self, client_ip: &str) -> bool {
-        if self.entries.is_empty() {
+        if self.set.empty {
             return super::prometheus::is_loopback_ip(client_ip);
         }
         client_ip
