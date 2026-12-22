@@ -594,7 +594,11 @@ impl WriteWatch {
             let mut write = std::pin::pin!(write);
             let (res, returned) = poll_fn(|cx| match write.as_mut().poll(cx) {
                 Poll::Ready(r) => Poll::Ready(Some(r)),
-                Poll::Pending if self.alarm.fired.load(Ordering::Relaxed) && self.check() => {
+                Poll::Pending
+                    if self.alarm.fired.load(Ordering::Relaxed)
+                        && self.check()
+                        && self.done == u32::MAX =>
+                {
                     Poll::Ready(None)
                 }
                 Poll::Pending => Poll::Pending,
