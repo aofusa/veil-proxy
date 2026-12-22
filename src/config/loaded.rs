@@ -649,8 +649,7 @@ pub(super) fn load_config_without_tls(path: &Path) -> io::Result<LoadedConfigWit
     let config_str = read_config_source(path)?;
     // ホットリロード時も --override は同じグローバル集合が適用される
     // （src/config_override.rs の単一チョークポイント経由）。
-    let mut config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut config: Config = crate::config_override::apply_to_toml_str_at(path, &config_str)?;
 
     // F-178: capability mode 中のリロードは、cap_enter 後でも動く変更だけを受け入れる
     // （グローバルな状態を書き換える処理より前に判定し、拒否時は何も変えずに前の設定を保つ）。
@@ -959,7 +958,7 @@ pub(super) fn resolve_routes(
                 if cfg.tls.is_set() {
                     // B-516: どの upstream の誤りかを前に付ける（ファイルのパスは `intern` が付ける）
                     let tls = crate::upstream_tls::intern(&cfg.tls, ktls).map_err(|e| {
-                        io::Error::new(e.kind(), format!("[upstreams.{name}]: {e}"))
+                        io::Error::new(e.kind(), format!("[upstreams.{}]: {e}", shown(name)))
                     })?;
                     group = group.with_tls_client(tls);
                 }
@@ -1079,13 +1078,14 @@ fn route_label(i: usize, route: &Route) -> String {
     let c = &route.conditions;
     let mut parts = Vec::new();
     if let Some(h) = &c.host {
-        parts.push(format!("host {h:?}"));
+        // B-779: ルートは VDS のスナップショットからも来て、この文は NACK にも出る
+        parts.push(format!("host \"{}\"", shown(h)));
     }
     if let Some(p) = &c.path {
-        parts.push(format!("path {p:?}"));
+        parts.push(format!("path \"{}\"", shown(p)));
     }
     if let Some(m) = &c.method {
-        parts.push(format!("method {}", m.join("|")));
+        parts.push(format!("method {}", shown(&m.join("|"))));
     }
     let what = if parts.is_empty() {
         "any host, path and method".to_string()
@@ -1102,8 +1102,7 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     #[cfg(all(target_os = "linux", feature = "vds"))]
     let _served = super::ServedFileLoad::begin();
     let config_str = read_config_text(path)?;
-    let mut config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut config: Config = crate::config_override::apply_to_toml_str_at(path, &config_str)?;
 
     // 設定ファイルのバリデーション
     validate_config(&config)?;
@@ -1390,8 +1389,7 @@ impl EarlySections {
 #[allow(clippy::disallowed_methods)]
 pub fn load_early_sections(path: &Path) -> io::Result<EarlySections> {
     let config_str = read_config_text(path)?;
-    let config: Config = crate::config_override::apply_to_toml_str(&config_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let config: Config = crate::config_override::apply_to_toml_str_at(path, &config_str)?;
     Ok(EarlySections {
         logging: config.logging,
         security: config.security,

@@ -185,7 +185,8 @@ pub fn hand_over_created(owner: Option<DropTarget>) -> Result<(), String> {
 /// 起動時の準備。ACME が有効なら `Ok(true)`（呼び出し側は証明書ホットリロードを必ず有効にする）。
 pub fn bootstrap(config_path: &Path) -> Result<bool, String> {
     let text = crate::config::read_config_text(config_path).map_err(|e| e.to_string())?;
-    let root: Root = crate::config_override::apply_to_toml_str(&text)?;
+    let root: Root = crate::config_override::apply_to_toml_str_at(config_path, &text)
+        .map_err(|e| e.to_string())?;
     let cfg = root.acme;
     if !cfg.enabled {
         return Ok(false);

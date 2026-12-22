@@ -32,7 +32,10 @@
 //! 開けなくする。ファイルの仕事（`token_file` の読み直し・スナップショットの適用＝設定の読み直し）は、同時に作る
 //! 手伝いのスレッド（`veil-vds-files`。Landlock の外）へ決まった頼みで渡す（`FileHelper`）。
 
-use crate::config::SHUTDOWN_FLAG;
+use crate::config::{
+    shown, single_line, truncate_with_ellipsis, ConfigTextError, MAX_ERROR_DETAIL_BYTES,
+    MAX_SHOWN_BYTES, SHUTDOWN_FLAG,
+};
 use ftlog::{error, info, warn};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,9 +72,6 @@ pub const RUNTIME_KEYS: &[&str] = &[
 const OVERLAY_RUNTIME: &str = "runtime";
 /// 断ったキーを誤りの文に並べる数の上限（文は NACK とログに出る）
 const MAX_NAMED_KEYS: usize = 10;
-/// NACK とログに出すキーの名前 1 つの長さの上限（バイト。制御プレーンが送った巨大な名前をそのまま出さない。超えた分は
-/// `...` にする）
-const MAX_NAMED_KEY_BYTES: usize = 64;
 
 /// `[vds]` セクション。
 #[derive(Debug, Clone, Deserialize)]
@@ -196,8 +196,7 @@ struct VdsRoot {
 /// 設定ファイル（上書き込み）から `[vds]` を読む。
 pub fn load_vds_config(path: &std::path::Path) -> std::io::Result<VdsConfig> {
     let text = crate::config::read_config_text(path)?;
-    let root: VdsRoot = crate::config_override::apply_to_toml_str(&text)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let root: VdsRoot = crate::config_override::apply_to_toml_str_at(path, &text)?;
     Ok(root.vds)
 }
 
@@ -246,14 +245,8 @@ fn runtime_values(
                 .map(|s| if bare(s) { s.clone() } else { format!("{s:?}") })
                 .collect();
             let mut name = name.join(".");
-            if name.len() > MAX_NAMED_KEY_BYTES {
-                let mut end = MAX_NAMED_KEY_BYTES;
-                while !name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                name.truncate(end);
-                name.push_str("...");
-            }
+            // 制御プレーンが送った巨大な名前をそのまま出さない
+            truncate_with_ellipsis(&mut name, MAX_SHOWN_BYTES);
             self.names.push(name);
         }
         fn list(&self) -> String {
@@ -382,7 +375,7 @@ pub fn resources_to_overlay(
                         .map_err(|e| format!("resource[{}]: Runtime: {}", i, e))?,
                 );
             }
-            other => return Err(format!("resource[{}]: unknown @type '{}'", i, other)),
+            other => return Err(format!("resource[{}]: unknown @type '{}'", i, shown(other))),
         }
     }
     let mut overlay = toml::Table::new();
@@ -933,9 +926,8 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                     }
                     Err((n, e)) => {
                         // NACK: 前の version_info のまま error_detail を返す（前の設定は残る）
-                        record_rejected(&version_info, &e);
+                        error_detail = Some(record_rejected(&version_info, &e));
                         nonce = n;
-                        error_detail = Some(e);
                     }
                 }
                 // ACK/NACK はすぐ次の要求で伝える
@@ -945,7 +937,10 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                 warn!(
                     "[VDS] control plane returned {}: {}",
                     r.status,
-                    String::from_utf8_lossy(&r.body[..r.body.len().min(200)])
+                    single_line(
+                        &String::from_utf8_lossy(&r.body[..r.body.len().min(200)]),
+                        200
+                    )
                 );
                 record_connection(false, Some(format!("HTTP {}", r.status)));
                 // 制御プレーンが替わったら nonce は意味を持たない（版は SotW なのでそのまま伝える）
@@ -955,7 +950,11 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
                 }
             }
             Err(e) => {
-                warn!("[VDS] request to {} failed: {}", server, e);
+                warn!(
+                    "[VDS] request to {} failed: {}",
+                    server,
+                    error_detail_text(&e)
+                );
                 record_connection(false, Some(e));
                 nonce.clear();
                 if rot.failed() {
@@ -969,7 +968,7 @@ fn run_loop(cfg: VdsConfig, client: crate::ctrl_http::HttpClient, files: FileHel
 
 /// 適用に成功した版を記録する（ACK の前）。
 pub(crate) fn record_applied(version_info: &str) {
-    info!("[VDS] applied snapshot version '{}'", version_info);
+    info!("[VDS] applied snapshot version '{}'", shown(version_info));
     let now = unix_now();
     update_status(|s| {
         s.connected = true;
@@ -987,24 +986,35 @@ pub(crate) fn record_applied(version_info: &str) {
     }
 }
 
-/// 拒否した版を記録する（NACK の前）。
-pub(crate) fn record_rejected(kept_version: &str, error: &str) {
+/// 誤りの文を、ログ・NACK・管理 API へ出す形にする（B-779。1 行・全体で `MAX_ERROR_DETAIL_BYTES` まで。制御プレーンや
+/// 設定の値を含み得る）
+fn error_detail_text(error: &str) -> String {
+    // `...` を足しても上限を超えない位置で切る
+    single_line(error, MAX_ERROR_DETAIL_BYTES - 3)
+}
+
+/// 拒否した版を記録し、NACK の `error_detail` に載せる文を返す。
+pub(crate) fn record_rejected(kept_version: &str, error: &str) -> String {
+    let detail = error_detail_text(error);
     warn!(
         "[VDS] rejected snapshot (keeping version '{}'): {}",
-        kept_version, error
+        shown(kept_version),
+        detail
     );
     let now = unix_now();
     update_status(|s| {
-        s.last_error = Some(error.to_string());
+        s.last_error = Some(detail.clone());
         s.updates_nacked += 1;
         s.last_update_unix = Some(now);
     });
     #[cfg(feature = "metrics")]
     crate::metrics::vds_record_update(None, now);
+    detail
 }
 
 /// 接続状態を記録する。
 pub(crate) fn record_connection(connected: bool, error: Option<String>) {
+    let error = error.map(|e| error_detail_text(&e));
     update_status(|s| {
         s.connected = connected;
         if error.is_some() {
@@ -1078,7 +1088,7 @@ pub(crate) fn apply_snapshot(
     files: &FileHelper,
 ) -> Result<(String, String), (String, String)> {
     if !type_url.is_empty() && type_url != TYPE_SNAPSHOT {
-        return Err((nonce, format!("unexpected type_url '{}'", type_url)));
+        return Err((nonce, format!("unexpected type_url '{}'", shown(type_url))));
     }
     let overlay = resources_to_overlay(resources, cfg.max_resources, &cfg.runtime_keys)
         .map_err(|e| (nonce.clone(), e))?;
@@ -1451,7 +1461,24 @@ fn apply_overlay_file_side(
             Ok(())
         }
         // 失敗: 番人がオーバーレイを戻す（現在の設定は reload 失敗で変わっていない）
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(apply_error_text(&e)),
+    }
+}
+
+/// 適用の誤りのうち、VDS の外（NACK・管理 API）へ返す文。
+///
+/// B-779: 設定ファイルの toml の誤りは、位置と種類だけを返す（`message()` はファイルの値を含み得る）。運用者には、
+/// ここでパスと `message()` をログへ出す
+fn apply_error_text(e: &std::io::Error) -> String {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ConfigTextError>())
+    {
+        Some(text) => {
+            warn!("[VDS] cannot load the configuration: {}", text);
+            text.external()
+        }
+        None => e.to_string(),
     }
 }
 
@@ -2548,7 +2575,7 @@ mod tests {
         )
         .unwrap_err();
         for name in [
-            format!("{}...", "x".repeat(MAX_NAMED_KEY_BYTES)),
+            format!("{}...", "x".repeat(MAX_SHOWN_BYTES)),
             format!("security.\"a{}...", "あ".repeat(17)),
         ] {
             assert!(e.contains(&name), "{name}: {e}");

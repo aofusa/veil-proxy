@@ -315,11 +315,17 @@ pub fn set_cert_pem(name: &str, chain_pem: &[u8], key_pem: &[u8]) -> Result<(), 
     use rustls::pki_types::pem::PemObject;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("certificate chain: {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "certificate chain: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
     if chain.is_empty() {
         return Err("empty certificate chain".into());
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("private key: {e:?}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| format!("private key: {}", crate::tls_reload::pem_error_text(&e)))?;
     set_cert_der(name, chain, key)
 }
 
@@ -402,7 +408,12 @@ fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, Stri
     use rustls::pki_types::pem::PemObject;
     let mut store = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pem) {
-        let c = c.map_err(|e| format!("root certificate: {e:?}"))?;
+        let c = c.map_err(|e| {
+            format!(
+                "root certificate: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
         store.add(c).map_err(|e| format!("root certificate: {e}"))?;
     }
     if store.is_empty() {
@@ -432,7 +443,12 @@ fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, Stri
     // 失効リストの鍵は CA の証明書の subject key id で見分ける。`store` は持たないので、もう一度 PEM から読む
     let anchors = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("root certificate: {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "root certificate: {}",
+                crate::tls_reload::pem_error_text(&e)
+            )
+        })?;
     let verifier = Arc::new(
         super::crl::CrlVerifier::new(store.clone(), &anchors, &crls.crls, crls.only_leaf)
             .map_err(|e| format!("certificate revocation list: {e}"))?,

@@ -48,6 +48,8 @@ use crate::routing;
 // F-233: このファイルは設定の型（[server]・[[route]]・[[l4]]・[http2]・[http3] 等）と単体テストで 3,000 行を
 // 超える。設定の型は examples/config.toml の節と 1 対 1 に読めるよう、ここにまとめて置く。
 // F-233: 機能ごとのファイル（子モジュールは `use super::*;` で親の名前を見る）
+mod error_text;
+pub(crate) use self::error_text::*;
 mod net_policy;
 pub use self::net_policy::*;
 mod compression;

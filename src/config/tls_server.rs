@@ -103,7 +103,11 @@ pub(super) fn load_tls_config(
         .map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Certificate parse error: {}", e),
+                // B-779: PEM の誤りの `Display` はファイルのバイトを含む
+                format!(
+                    "Certificate parse error: {}",
+                    crate::tls_reload::pem_error_text(&e)
+                ),
             )
         })?;
 
@@ -111,7 +115,10 @@ pub(super) fn load_tls_config(
     let keys: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_reader(key_reader).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Private key parse error: {}", e),
+            format!(
+                "Private key parse error: {}",
+                crate::tls_reload::pem_error_text(&e)
+            ),
         )
     })?;
 
@@ -313,7 +320,7 @@ pub(super) fn client_cert_verifier(
         let c = c.map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("[tls] client_ca: {}", e),
+                format!("[tls] client_ca: {}", crate::tls_reload::pem_error_text(&e)),
             )
         })?;
         roots.add(c).map_err(|e| {

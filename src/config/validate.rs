@@ -83,6 +83,8 @@ impl OwnHeaderSettings {
 /// "invalid url" だけでは原因（UDS 非対応）が分からない。`unix:` 表記かつ非 unix
 /// ビルドの場合はその旨を明示する。
 pub(super) fn proxy_url_invalid_reason(url: &str) -> String {
+    // B-779: 利用者名・パスワードは伏せ、長い URL は切る（この文は VDS の NACK にも出る）
+    let url = &shown(&without_userinfo(url));
     #[cfg(not(unix))]
     {
         let rest = url
@@ -96,6 +98,17 @@ pub(super) fn proxy_url_invalid_reason(url: &str) -> String {
         }
     }
     url.to_string()
+}
+
+/// URL の authority の利用者名・パスワードを `***` にする
+fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{}***{}", &url[..start], &rest[at..]).into(),
+        None => url.into(),
+    }
 }
 
 #[cfg(test)]
@@ -738,7 +751,10 @@ fn validate_ip_list(what: &str, list: &[String]) -> io::Result<()> {
     {
         Some(bad) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{what}: invalid IP address or CIDR range: {bad:?}"),
+            format!(
+                "{what}: invalid IP address or CIDR range: \"{}\"",
+                shown(bad)
+            ),
         )),
         None => Ok(()),
     }
@@ -826,7 +842,8 @@ pub(super) fn validate_route_config(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Unknown upstream '{}' for route '{}' (no such entry in [upstreams])",
-                        upstream, route_name
+                        shown(upstream),
+                        route_name
                     ),
                 ));
             }
@@ -855,7 +872,8 @@ pub(super) fn validate_route_config(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Invalid mode for route '{}': {} (expected 'sendfile' or 'memory')",
-                        route_name, mode
+                        route_name,
+                        shown(mode)
                     ),
                 ));
             }
@@ -868,7 +886,8 @@ pub(super) fn validate_route_config(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Unknown handler '{}' for route '{}' (register it with #[veil::route] or App::route)",
-                        handler, route_name
+                        shown(handler),
+                        route_name
                     ),
                 ));
             }
@@ -901,7 +920,9 @@ pub(super) fn validate_route_config(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Unknown upstream '{}' in [route.traffic] split[{}] for route '{}' (no such entry in [upstreams])",
-                        u, i, route_name
+                        shown(u),
+                        i,
+                        route_name
                     ),
                 ));
             }
@@ -932,7 +953,8 @@ pub(super) fn validate_route_config(
                         io::ErrorKind::InvalidInput,
                         format!(
                             "Route '{}' references unknown WASM module: {}",
-                            route_name, module_name
+                            route_name,
+                            shown(module_name)
                         ),
                     ));
                 }
@@ -951,7 +973,8 @@ pub(super) fn validate_route_config(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Route '{}' has module_configuration for module '{}' which is not listed in its modules",
-                        route_name, key
+                        route_name,
+                        shown(key)
                     ),
                 ));
             }
