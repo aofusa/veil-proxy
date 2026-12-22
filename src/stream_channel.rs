@@ -312,6 +312,14 @@ impl<T> Receiver<T> {
         s.sender_closed && !s.finished
     }
 
+    /// 送信端が [`Sender::finish`] で閉じていて、キューに残りが無いか（[`Self::is_finished`] と違い、途中で切れた終わりを
+    /// 終わりと答えない。読む量は同じ。B-771）。
+    #[cfg(feature = "http2")]
+    pub(crate) fn is_finished_cleanly(&self) -> bool {
+        let s = self.sh.borrow();
+        s.finished && s.queue.is_empty()
+    }
+
     /// アイテムが来るまで待つ。送信端が閉じてキューも空なら `None`。
     pub async fn recv(&self) -> Option<T> {
         poll_fn(|cx: &mut Context<'_>| self.poll_recv(cx)).await
@@ -322,13 +330,25 @@ impl<T> Receiver<T> {
     /// 複数のチャネルと他の I/O をまとめて 1 つの `poll_fn` で待つ側（F-174 の上流
     /// HTTP/2 アクター）が使う。
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.poll_recv_or(cx, || None)
+    }
+
+    /// [`poll_recv`](Self::poll_recv) と同じで、送信端が [`Sender::finish`] を呼ばずに閉じていたら（途中で切れた終わり）、
+    /// キューを読み切った後に `None` でなく `cut_off()` を返す（B-771）。印を読むのは終わりに達したときだけで、アイテムを
+    /// 受け取る経路は変わらない。
+    #[inline(always)]
+    pub(crate) fn poll_recv_or(
+        &self,
+        cx: &mut Context<'_>,
+        cut_off: impl FnOnce() -> Option<T>,
+    ) -> Poll<Option<T>> {
         let (item, waker) = {
             let mut s = self.sh.borrow_mut();
             match s.queue.pop_front() {
                 Some(x) => (x, s.send_waker.take()),
                 None => {
                     if s.sender_closed {
-                        return Poll::Ready(None);
+                        return Poll::Ready(if s.finished { None } else { cut_off() });
                     }
                     s.recv_waker = Some(cx.waker().clone());
                     return Poll::Pending;
@@ -416,6 +436,30 @@ mod tests {
             drop(tx);
             assert_eq!(rx.recv().await, None);
         });
+    }
+
+    /// B-771: `finish` で閉じた終わりだけが正常な終わり。drop だけで閉じたら、残りを読み切った後に `cut_off` の値が返る
+    #[cfg(feature = "http2")]
+    #[test]
+    fn poll_recv_or_tells_a_cut_off_end_from_a_finished_one() {
+        let mut cx = Context::from_waker(Waker::noop());
+        for finish in [true, false] {
+            let (tx, rx) = channel::<u32>(2);
+            assert!(rx.poll_recv_or(&mut cx, || Some(9)).is_pending());
+            assert!(tx.try_send(1).is_ok());
+            if finish {
+                tx.finish();
+            } else {
+                drop(tx);
+            }
+            assert!(!rx.is_finished_cleanly());
+            assert_eq!(rx.poll_recv_or(&mut cx, || Some(9)), Poll::Ready(Some(1)));
+            assert!(rx.is_finished());
+            assert_eq!(rx.is_finished_cleanly(), finish);
+            let end = if finish { None } else { Some(9) };
+            assert_eq!(rx.poll_recv_or(&mut cx, || Some(9)), Poll::Ready(end));
+            assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(None));
+        }
     }
 
     /// B-586: 受信端が記した応答は、受信端を捨てた後も送信端から読める（メインループはストリームを除いてから

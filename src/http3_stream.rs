@@ -1259,7 +1259,7 @@ async fn relay_h2_stream(
 /// F-171: 圧縮対象の h2 応答を最後まで集めて圧縮し、head + 本文として送る。
 #[cfg(feature = "http2")]
 async fn h2_relay_compressed(
-    resp_rx: &Receiver<crate::http2::upstream_mux::UpResp>,
+    resp_rx: &crate::http2::upstream_mux::RespRx,
     status: u16,
     mut headers: RespHeaders,
     enc: AcceptedEncoding,
