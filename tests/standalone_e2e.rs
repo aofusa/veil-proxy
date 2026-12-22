@@ -89,6 +89,11 @@ mod wasm_response_eos_tests;
 #[path = "standalone/wasm_attribute_tests.rs"]
 mod wasm_attribute_tests;
 
+// B-746: Proxy-Wasm のフィルタが書いた枠付け・接続のヘッダと値（全プロトコル）
+#[cfg(feature = "wasm")]
+#[path = "standalone/wasm_framing_tests.rs"]
+mod wasm_framing_tests;
+
 use standalone::*;
 use std::time::Duration;
 

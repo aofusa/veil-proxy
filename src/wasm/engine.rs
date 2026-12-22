@@ -1420,8 +1420,9 @@ impl FilterEngine {
             Settled::Failed(e) => Err(e),
         };
 
-        // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
-        let headers = std::mem::take(&mut sess.store.data_mut().http_ctx.request_headers);
+        // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される。B-746: 枠付け・接続の行は
+        // フィルタが触れる前のものに戻る）
+        let headers = sess.store.data_mut().http_ctx.take_request_headers();
         self.close_session(module, sess, ok, sessions, false).await;
         (headers, result)
     }
@@ -1579,7 +1580,7 @@ impl FilterEngine {
                 Settled::Failed(e) => Err(e),
             };
             // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
-            let headers = std::mem::take(&mut sess.store.data_mut().http_ctx.request_headers);
+            let headers = sess.store.data_mut().http_ctx.take_request_headers();
             (headers, RequestStep::Headers(result))
         };
         self.close_session(module, sess, ok, Some(sessions), false)
@@ -1770,7 +1771,12 @@ impl FilterEngine {
         };
 
         // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
-        let headers = std::mem::take(&mut sess.store.data_mut().http_ctx.response_headers);
+        // B-746: 枠付け・接続の行はフィルタが触れる前のものに戻る
+        let headers = sess
+            .store
+            .data_mut()
+            .http_ctx
+            .take_response_headers(sessions);
         self.close_session(module, sess, ok, sessions, false).await;
         (headers, result)
     }
@@ -2396,6 +2402,8 @@ impl FilterEngine {
             return;
         };
         s.set_response_status(local.status_code);
+        // B-746: 閉じる求めは差し替えられた応答のもの（ローカル応答の求めは `LocalResponse::close`）
+        s.set_close_requested(false);
         // B-564: 応答の出どころは、フィルタの details はローカル応答を取り出したところ（`hand_over_code_details`）、
         // `fail_closed` の 503 は `record_failure` が要求の並びへ置いてある
         if s.logged() {

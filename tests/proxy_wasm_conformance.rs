@@ -833,6 +833,69 @@ async fn b408_caller_supplied_pseudo_headers_stay_writable() {
         .contains(&(b":path".to_vec(), b"/b".to_vec())));
 }
 
+/// B-746: 枠付け・接続のヘッダ（`content-length`・`transfer-encoding`・`connection` など）は、転送する要求・応答ではホストが
+/// 決めるが、フィルタが書いた値は同じ段の中で読める（Envoy と同じく書き込みは OK を返し、消した行は無くなる）。値の前後の
+/// 空白は除き、HTAB 以外の制御文字のある値は `BadArgument` で表は変わらない。
+#[tokio::test]
+async fn b746_framing_writes_are_visible_within_the_phase() {
+    use veil::wasm::{HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS};
+    const ADD: &str = "test_proxy_add_header_map_value";
+    const REPLACE: &str = "test_proxy_replace_header_map_value";
+
+    let mut ctx = HttpContext::new(1, Harness::all_caps());
+    let table = || vec![(b"content-length".to_vec(), b"5".to_vec())];
+    ctx.set_request("POST".into(), "/".into(), table(), "192.0.2.1".into());
+    ctx.set_response(200, table());
+    let mut h = Harness::with_ctx(ctx).await;
+    for map in [HTTP_REQUEST_HEADERS, HTTP_RESPONSE_HEADERS] {
+        for (func, key, value, read) in [
+            (REPLACE, &b"content-length"[..], &b"9"[..], &b"9"[..]),
+            (ADD, b"transfer-encoding", b"chunked", b"chunked"),
+            (REPLACE, b"connection", b" close\t", b"close"),
+            (ADD, b"x-pad", b" \t a\tb ", b"a\tb"),
+        ] {
+            assert_eq!(h.write_header(func, map, key, value).await, PROXY_RESULT_OK);
+            assert_eq!(
+                h.header_value(map, key).await,
+                (PROXY_RESULT_OK, read.to_vec())
+            );
+        }
+        h.write(scratch::KEY, b"content-length");
+        assert_eq!(
+            h.call(
+                "test_proxy_remove_header_map_value",
+                &[map, scratch::KEY, 14]
+            )
+            .await,
+            PROXY_RESULT_OK
+        );
+        assert!(!h
+            .header_pairs(map)
+            .await
+            .iter()
+            .any(|(k, _)| k == b"content-length"));
+        for value in [&b"a\x01b"[..], b"a\x7f", b"a\r\nb: c", b"a\0"] {
+            for func in [ADD, REPLACE] {
+                assert_eq!(
+                    h.write_header(func, map, b"x-pad", value).await,
+                    PROXY_RESULT_BAD_ARGUMENT,
+                    "{func} {value:?}"
+                );
+            }
+        }
+        assert_eq!(
+            h.header_value(map, b"x-pad").await,
+            (PROXY_RESULT_OK, b"a\tb".to_vec())
+        );
+    }
+
+    record(
+        "B-746: 枠付け・接続のヘッダと値",
+        Conformance::Partial,
+        "書いた値は同じ段の中で読める。転送する要求・応答の枠付け・接続のヘッダはホストが決めるので届かない（応答の connection: close は閉じる求め、要求の upgrade を消すのは有効）。値の前後の空白は除き、HTAB 以外の制御文字は BadArgument",
+    );
+}
+
 impl Harness {
     /// `proxy_get_property` の結果（状態と値）。`path` は SDK と同じ NUL 区切り（`request\0time`）。
     async fn property(&mut self, path: &[u8]) -> (i32, Vec<u8>) {
