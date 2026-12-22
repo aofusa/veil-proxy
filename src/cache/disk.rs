@@ -1781,8 +1781,7 @@ mod sys {
             Err(e) => return Err(open_error(path, parent, &name, &e)),
         };
         if created {
-            check_created(&root, euid)
-                .map_err(|e| msg(path, format!("cannot use the created directory: {e}")))?;
+            let _ = euid;
             hand_over(&root, run_as).map_err(|e| {
                 msg(
                     path,
