@@ -334,10 +334,6 @@ impl TlsBackend {
                             match conn.read_tls(&mut &cipher[consumed..n]) {
                                 // rustls は close_notify の後のデータを受け取らない（捨てる）。平文を返し終えていれば
                                 // 読み続けずに EOF を返す（B-691）
-                                Ok(0) if self.drained.borrow().is_empty() => {
-                                    self.read_scratch.replace(cipher);
-                                    return (Ok(0), buf);
-                                }
                                 Ok(0) => break,
                                 Ok(r) => consumed += r,
                                 Err(e) => {
@@ -366,12 +362,6 @@ impl TlsBackend {
                         return (Err(e), buf);
                     }
                     // ループ先頭で平文を排出して返す。
-                }
-                // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の RST も
-                // 誤りにしない）。kTLS の受信と同じ
-                Err(_) if self.close_notify.get() => {
-                    self.read_scratch.replace(cipher);
-                    return (Ok(0), buf);
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.read_scratch.replace(cipher);
