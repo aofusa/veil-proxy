@@ -7,12 +7,27 @@ use crate::http2::error::{Http2Error, Http2Result};
 pub struct FrameDecoder {
     /// 最大フレームサイズ
     max_frame_size: u32,
+    /// 詰め物つきの DATA を、中身を取り出さずに返す（[`Self::with_raw_padded_data`]）
+    raw_padded_data: bool,
 }
 
 impl FrameDecoder {
     /// 新しいデコーダを作成
     pub fn new(max_frame_size: u32) -> Self {
-        Self { max_frame_size }
+        Self {
+            max_frame_size,
+            raw_padded_data: false,
+        }
+    }
+
+    /// 詰め物つきの DATA を、詰め物の長さを確かめたうえで、`Frame::Unknown`（`frame_type` は DATA、`payload` は長さの
+    /// 1 バイトと詰め物を含む全体）で返すデコーダを作る。受信ウィンドウを数える受け手が、詰め物の無い DATA の経路に何も
+    /// 足さずに、詰め物の量を知るため（RFC 9113 §6.9.1 は詰め物もウィンドウに数える。B-790）
+    pub(crate) fn with_raw_padded_data(max_frame_size: u32) -> Self {
+        Self {
+            max_frame_size,
+            raw_padded_data: true,
+        }
     }
 
     /// 最大フレームサイズを設定
@@ -79,8 +94,29 @@ impl FrameDecoder {
             return Err(Http2Error::protocol_error("DATA frame with stream ID 0"));
         }
 
-        let (data, _pad_length) = self.extract_padding(header, payload)?;
+        if header.is_padded() {
+            return self.decode_padded_data(header, payload);
+        }
 
+        Ok(Frame::Data {
+            stream_id: header.stream_id,
+            end_stream: header.is_end_stream(),
+            data: payload.to_vec(),
+        })
+    }
+
+    /// 詰め物つきの DATA フレームをデコード
+    #[cold]
+    fn decode_padded_data(&self, header: &FrameHeader, payload: &[u8]) -> Http2Result<Frame> {
+        let (data, _pad_length) = self.extract_padding(header, payload)?;
+        if self.raw_padded_data {
+            return Ok(Frame::Unknown {
+                frame_type: header.frame_type,
+                flags: header.flags,
+                stream_id: header.stream_id,
+                payload: payload.to_vec(),
+            });
+        }
         Ok(Frame::Data {
             stream_id: header.stream_id,
             end_stream: header.is_end_stream(),
