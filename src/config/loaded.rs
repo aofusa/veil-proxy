@@ -957,10 +957,8 @@ pub(super) fn resolve_routes(
                 let mut group = group.with_resilience(&cfg.circuit_breaker, &cfg.outlier_detection);
                 if cfg.tls.is_set() {
                     // B-516: どの upstream の誤りかを前に付ける（ファイルのパスは `intern` が付ける）
-                    let tls = crate::upstream_tls::intern(&cfg.tls, ktls).map_err(|e| {
-                        let what = load_text(&e.to_string());
-                        io::Error::new(e.kind(), format!("[upstreams.{}]: {what}", shown(name)))
-                    })?;
+                    let tls = crate::upstream_tls::intern(&cfg.tls, ktls)
+                        .map_err(|e| upstream_tls_error(name, e))?;
                     group = group.with_tls_client(tls);
                 }
                 match stage {
@@ -1055,6 +1053,12 @@ pub(super) fn resolve_routes(
         upstream_groups,
         routes,
     })
+}
+
+/// `[upstreams]` の TLS の組み立ての誤り（B-516）。元の誤り（PEM のパスを含む）は 1 行にする（B-806）
+fn upstream_tls_error(name: &str, e: io::Error) -> io::Error {
+    let what = load_text(&e.to_string());
+    io::Error::new(e.kind(), format!("[upstreams.{}]: {what}", shown(name)))
 }
 
 /// `[route.cache] disk_path` を書いたルートを警告する（B-494。ディスクのキャッシュはまだ使えない。F-355）。起動・
@@ -1953,7 +1957,7 @@ fn log_backend_features(route: &Route, backend: &Backend) {
 }
 
 /// [`log_backend_features`] が出す行（試験が文を確かめられるように分けた）。ルートは VDS のスナップショットからも来るので、
-/// URL は利用者名・パスワードを伏せ、URL・upstream の名前・パスは 1 行にして切る（B-806）
+/// URL は利用者名・パスワードを伏せ、URL・upstream の名前は 1 行にして切り、パスは 1 行にする（B-806）
 fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
     fn proxy(
         lines: &mut Vec<String>,
@@ -2011,7 +2015,8 @@ fn backend_feature_lines(route: &Route, backend: &Backend) -> Vec<String> {
             if let Some(cache) = route.cache.as_ref().filter(|c| c.enabled) {
                 lines.push(format!(
                     "File cache enabled for path: {} (max_memory={}, ttl={}s)",
-                    shown(path),
+                    // 末尾が消えないように長く出し、Windows の `\` は重ねない
+                    load_text(path),
                     cache.max_memory_size,
                     cache.default_ttl_secs
                 ));
@@ -2761,7 +2766,7 @@ mod b806_load_text_tests {
         for line in &lines {
             assert_one_line(line);
             assert!(line.contains("http://***@h:1/a\\nFAKE/yyy"), "{line}");
-            assert!(line.contains("yyy...") && line.len() < 250, "{line}");
+            assert!(line.contains("yyy...") && line.len() < 400, "{line}");
         }
 
         let name = format!("u\nFAKE{long}");
@@ -2786,8 +2791,33 @@ mod b806_load_text_tests {
         let lines = backend_feature_lines(&file, &backend);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_one_line(&lines[0]);
-        assert!(lines[0].contains("path: /srv/a\\nFAKE/yyy"), "{lines:?}");
-        assert!(lines[0].len() < 200, "{lines:?}");
+        // パスは末尾まで出す
+        assert!(
+            lines[0].contains(&format!("path: /srv/a\\nFAKE/{long} (max_memory=")),
+            "{lines:?}"
+        );
+        let windows = route("[action]\ntype = \"File\"\npath = 'C:\\www\\static'");
+        let lines = backend_feature_lines(&windows, &backend);
+        assert!(lines[0].contains("path: C:\\www\\static ("), "{lines:?}");
+    }
+
+    /// ルートと upstream の TLS の組み立ての誤りの包み: 種類は変えず、元の誤りを 1 行にする
+    #[test]
+    fn b806_build_error_wrappers_keep_the_kind_and_one_line() {
+        let inner = || io::Error::new(io::ErrorKind::PermissionDenied, "file /a\nFAKE\u{1b}");
+        let file = route("[action]\ntype = \"File\"\npath = \"/srv\"");
+        for (e, prefix) in [
+            (route_error(3, &file, inner()), "route[3] (path \"/*\"): "),
+            (
+                upstream_tls_error("u\nFAKE", inner()),
+                "[upstreams.u\\nFAKE]: ",
+            ),
+        ] {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let text = e.to_string();
+            assert_one_line(&text);
+            assert_eq!(text, format!("{prefix}file /a\\nFAKE\\u{{1b}}"));
+        }
     }
 
     fn resolve_error(body: &str) -> String {

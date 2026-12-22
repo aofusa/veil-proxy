@@ -17,9 +17,15 @@
 
 ## userinfo の扱い（コードで確かめた）
 
-`vds.server`・上流の URL の userinfo は認証に使われない（`ctrl_http::parse_url`・`ProxyTarget::parse` はホスト名の一部として扱う。
-`user:pw@host` はポートの解析で断り、`token@host` はそのまま名前解決に渡るので普通は接続に失敗する）。VDS の認証は `token_file` だけ。
-受け入れる URL の形は変えていない。
+`vds.server`・上流の `url`・OTLP の `endpoint` の userinfo は認証に使われない（ホスト名の一部になる）。VDS の認証は
+`token_file` だけ。
+
+- `vds.server`（`ctrl_http::parse_url`）と OTLP の `endpoint`（`otel::parse_endpoint`）は、authority を**最後の** `:` で分けるので、
+  `https://user:pw@cp:8443` は通り、`user:pw@cp` がそのまま名前解決に渡る。ポートを省いた `user:pw@cp` はポートの解析で断る。
+  `token@cp` は通る。
+- 上流の `url`（`ProxyTarget::parse`）は**最初の** `:` で分けるので、`user:pw@host` は断り、`token@host` は通る。
+
+普通は名前解決に失敗して接続できない。受け入れる URL の形は変えていない。
 
 ## 直し
 
@@ -28,15 +34,27 @@
 - `log_backend_features`（url・upstream の名前・File の path）。文を作る `backend_feature_lines` に分けた。
 - `vds.server`: 購読・失敗・再接続のログは `shown_url`、管理 API の状態の `server` は `without_userinfo`。名前解決の失敗の文・
   接続の時間切れの文（ログと管理 API の最後の誤り）も伏せる。node 名・`transport` は `shown`。
+- URL・ホスト名の切り詰めは 256 バイト（`MAX_PART_BYTES`。長い k8s・DNS の名前の末尾を残す）、名前は 64 バイト、File の path は
+  `load_text`。
 - 検査の誤りの upstream の名前は `shown`。検査の誤り・ルートと上流の TLS の組み立ての誤り・`disk_path` の警告・古い事前圧縮
   ファイルの警告は `load_text`。
 - 同じ種類: 上流のヘルスチェックの状態変化のログ（ホスト名に userinfo・改行が入り得る）、OTLP の `endpoint`、ACME の
-  `directory_url` と発行の失敗の文、FreeBSD の capability mode の許可リストの断り。
+  `directory_url` と発行の失敗の文、FreeBSD の capability mode の許可リストの断りと接続ブローカーの名前解決の失敗の
+  標準エラー出力（解決に失敗するたび 1 秒ごとに出ていた）・長すぎる UDS のパスの文。
+
+## 残り（生で出る所）
+
+塞いだのは、起動・リロード・VDS の適用のログと誤りの文、VDS の状態の `server` の欄。次には設定・VDS 由来の URL・名前が生で残る。
+
+- メトリクス `http_upstream_health` の `server` ラベル（B-809）。
+- 要求の経路の失敗の warn（`http3_server/upstream.rs:142`・`http2/upstream_mux.rs:1490-1508` など。B-809）。
+- ヘルスチェックの失敗の `debug!`（`server.rs`）。
+- userinfo を含むホスト名が名前解決に渡ること自体（B-810）。
 
 ## 試験
 
-単体 `b806_`（ログの行・検査と組み立ての誤り・名前解決の誤り・OTLP の誤り・管理 API の JSON・制御プレーンの一覧・`shown_url`）。
-
+単体 `b806_`（ログの行・検査と組み立ての誤りとその包み・名前解決の誤り・接続の時間切れの文・ヘルスのログ・接続ブローカーの
+文・OTLP の誤り・管理 API の JSON・制御プレーンの一覧・`shown_url`）。
 
 ## 確かめ（dev-check）
 

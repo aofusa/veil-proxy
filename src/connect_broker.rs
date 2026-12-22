@@ -55,6 +55,14 @@ pub enum Target {
     Unix(PathBuf),
 }
 
+/// 名前を引けなかったときの 1 行（B-806: `name`〈`host:port`〉のホスト名は URL の利用者名を含み得る）
+fn resolve_failed_text(name: &str) -> String {
+    format!(
+        "veil connect-broker: failed to resolve {}",
+        crate::config::shown_url(name)
+    )
+}
+
 impl Target {
     /// `"host:port"` を IP リテラルならそのまま、ホスト名なら `Host` にする。
     pub fn from_host_port(s: &str) -> Target {
@@ -463,7 +471,7 @@ impl Table {
                         }
                     }
                     // 解決できなかったら前の結果を保つ（一時的な DNS 障害で接続を止めない）。
-                    _ => eprintln!("veil connect-broker: failed to resolve {}", name),
+                    _ => eprintln!("{}", resolve_failed_text(name)),
                 }
             }
         }
@@ -589,7 +597,11 @@ fn sockaddr_un(p: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     if b.len() >= addr.sun_path.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("unix socket path too long: {}", p.display()),
+            // B-806: パスは VDS のスナップショット由来にもなる
+            format!(
+                "unix socket path too long: {}",
+                crate::config::load_text(&p.display().to_string())
+            ),
         ));
     }
     for (i, &c) in b.iter().enumerate() {
@@ -1099,6 +1111,21 @@ mod tests {
         let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         s.set_nonblocking(false).unwrap();
         s
+    }
+
+    /// B-806: ブローカーの標準エラー出力と誤りの文は、利用者名を伏せて 1 行
+    #[test]
+    fn b806_broker_texts_mask_and_escape() {
+        assert_eq!(
+            resolve_failed_text("veil-b806-token@h\nFAKE:80"),
+            "veil connect-broker: failed to resolve ***@h\\nFAKE:80"
+        );
+        let path = format!("/a\nFAKE/{}", "p".repeat(200));
+        let e = sockaddr_un(Path::new(&path))
+            .err()
+            .expect("too long")
+            .to_string();
+        assert!(!e.contains('\n') && e.contains("/a\\nFAKE/ppp"), "{e}");
     }
 
     /// 許可リストの添字で TCP・ホスト名・UDS の上流へ接続できる。

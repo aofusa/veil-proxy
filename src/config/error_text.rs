@@ -15,8 +15,7 @@ pub(crate) const MAX_ERROR_DETAIL_BYTES: usize = 1024;
 /// 読み込みの誤り・警告の文 1 つの上限（バイト。運用者のログと `veil -t`。NACK と管理 API は別に
 /// [`MAX_ERROR_DETAIL_BYTES`] で切る）
 pub(crate) const MAX_LOAD_ERROR_BYTES: usize = 4096;
-/// 外へ返す文の中の、キーの道筋と理由 1 つずつの上限（バイト。超えた分は `...`）
-#[cfg(feature = "vds")]
+/// 外へ返す文の中の、キーの道筋と理由 1 つずつと、URL・ホスト名（[`shown_url`]）の上限（バイト。超えた分は `...`）
 pub(crate) const MAX_PART_BYTES: usize = 256;
 
 const ELLIPSIS: &str = "...";
@@ -90,9 +89,10 @@ pub(crate) fn shown(s: &str) -> String {
     single_line(s, MAX_SHOWN_BYTES)
 }
 
-/// 設定・VDS 由来の URL（利用者名・パスワードを含み得る）をログや誤りの文に出す形（伏せてから [`shown`]。B-806）
+/// 設定・VDS 由来の URL・ホスト名（利用者名・パスワードを含み得る）をログや誤りの文に出す形（伏せてから 1 行にする。
+/// B-806。長い k8s・DNS の名前の末尾が消えないように、上限は [`MAX_PART_BYTES`]）
 pub(crate) fn shown_url(url: &str) -> String {
-    shown(&without_userinfo(url))
+    single_line(&without_userinfo(url), MAX_PART_BYTES)
 }
 
 /// 読み込みの誤り・警告の文の全体を 1 行にする（中の設定・VDS 由来の名前・パスの改行と制御文字をエスケープする。`\` は
@@ -426,8 +426,10 @@ mod tests {
         assert_eq!(shown_url("tok@cp"), "***@cp");
         assert_eq!(
             shown_url(&format!("http://h/{}", "p".repeat(500))).len(),
-            MAX_SHOWN_BYTES + 3
+            MAX_PART_BYTES + 3
         );
+        let long_name = format!("http://{}.svc.cluster.local:8080", "s".repeat(100));
+        assert_eq!(shown_url(&long_name), long_name);
         assert_eq!(
             load_text("C:\\www\\a\nFAKE\u{1b}"),
             "C:\\www\\a\\nFAKE\\u{1b}"

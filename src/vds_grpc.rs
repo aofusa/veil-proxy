@@ -267,6 +267,11 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
     }
 }
 
+/// 接続の時間切れの文（ログと管理 API の最後の誤り。B-806: `addr` のホスト名は URL の利用者名を含み得る）
+fn connect_timeout_text(addr: &str) -> String {
+    format!("connect to {} timed out", crate::config::shown_url(addr))
+}
+
 /// 1 本のストリーム（接続 → 初回要求 → 応答ごとに適用して ACK/NACK）。
 #[allow(clippy::too_many_arguments)]
 async fn session(
@@ -302,8 +307,7 @@ async fn session(
         Err(last)
     })
     .await
-    // B-806: `addr` のホスト名は URL の利用者名を含み得る
-    .map_err(|_| format!("connect to {} timed out", crate::config::shown_url(&addr)))??;
+    .map_err(|_| connect_timeout_text(&addr))??;
     let _ = tcp.set_nodelay(true);
     set_keepalive(&tcp, cfg.keepalive_secs);
 
@@ -519,6 +523,22 @@ fn set_keepalive(tcp: &crate::runtime::tcp::TcpStream, secs: u64) {
 
 #[cfg(not(unix))]
 fn set_keepalive(_tcp: &crate::runtime::tcp::TcpStream, _secs: u64) {}
+
+#[cfg(test)]
+mod b806_tests {
+    /// B-806: 接続の時間切れの文は、ホスト名の利用者名を伏せる
+    #[test]
+    fn b806_connect_timeout_text_masks_the_userinfo() {
+        assert_eq!(
+            super::connect_timeout_text("veil-b806-token@cp:1"),
+            "connect to ***@cp:1 timed out"
+        );
+        assert_eq!(
+            super::connect_timeout_text("[veil-b806-u:p@cp]:2"),
+            "connect to ***@cp]:2 timed out"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

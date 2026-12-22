@@ -174,6 +174,15 @@ pub struct UpstreamServer {
     pub ejected_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
+/// ヘルスチェックの状態の変化のログの 1 行（B-806: URL の利用者名はホスト名の一部になり、改行も `ProxyTarget::parse` を通る）
+fn health_change_text(host: &str, port: u16, healthy: bool) -> String {
+    let state = if healthy { "healthy" } else { "unhealthy" };
+    format!(
+        "Upstream {}:{port} is now {state}",
+        crate::config::shown_url(host)
+    )
+}
+
 impl UpstreamServer {
     pub fn new(target: ProxyTarget) -> Self {
         Self {
@@ -310,10 +319,8 @@ impl UpstreamServer {
         if successes >= healthy_threshold as usize && !self.is_healthy() {
             self.healthy.store(true, Ordering::SeqCst);
             info!(
-                "Upstream {}:{} is now healthy",
-                // B-806: URL の利用者名はホスト名の一部になる。改行も `ProxyTarget::parse` を通る
-                crate::config::shown_url(&self.target.host),
-                self.target.port
+                "{}",
+                health_change_text(&self.target.host, self.target.port, true)
             );
         }
     }
@@ -327,9 +334,8 @@ impl UpstreamServer {
         if failures >= unhealthy_threshold as usize && self.is_healthy() {
             self.healthy.store(false, Ordering::SeqCst);
             warn!(
-                "Upstream {}:{} is now unhealthy",
-                crate::config::shown_url(&self.target.host),
-                self.target.port
+                "{}",
+                health_change_text(&self.target.host, self.target.port, false)
             );
         }
     }
@@ -875,6 +881,22 @@ impl UpstreamGroup {
                 .servers
                 .iter()
                 .all(|s| s.target.use_h2c || s.target.h2_over_tls())
+    }
+}
+
+#[cfg(test)]
+mod b806_tests {
+    /// B-806: ヘルスチェックの状態の変化のログは、ホスト名の利用者名を伏せて 1 行
+    #[test]
+    fn b806_health_change_text_masks_and_escapes_the_host() {
+        assert_eq!(
+            super::health_change_text("veil-b806-token@h\nFAKE", 80, false),
+            "Upstream ***@h\\nFAKE:80 is now unhealthy"
+        );
+        assert_eq!(
+            super::health_change_text("db", 1, true),
+            "Upstream db:1 is now healthy"
+        );
     }
 }
 
