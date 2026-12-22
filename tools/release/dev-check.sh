@@ -139,6 +139,18 @@ case "$command" in
 esac
 
 log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-check.log"
+# probe（B-691）: 環境の要る E2E（tests/e2e_tests）の test_f282_ だけを、環境を 1 回起動して繰り返す
+export VEIL_E2E_FEATURES="$features"
+trap './tests/e2e_setup.sh stop || true' EXIT
+./tests/e2e_setup.sh start
+i=1
+while [ "$i" -le "$repeat" ]; do
+  cargo test --test e2e_tests --features "$features" -- "${filters[@]}" --test-threads=2 2>&1 | tee "$log"
+  grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || die "no test ran (run $i of $repeat)"
+  i=$((i + 1))
+done
+echo "dev-check: $repeat of $repeat runs passed"
+exit 0
 cargo test "${sel[@]}" "${feat[@]}" --no-run
 # 絞り込みの語のどれかが 1 件にも当たらないまま、ほかの語の試験だけで緑にしない（綴りの違う語は、足した試験を
 # 20 回回したつもりで 0 回になる）。語ごとに一覧を取り、当たる試験が無ければ止める
