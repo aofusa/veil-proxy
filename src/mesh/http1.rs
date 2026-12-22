@@ -1094,7 +1094,7 @@ where
             if let Some((status, flag)) = client_body_fault(&e) {
                 // 下流の本文が不正（B-369）か、途中で終わった（B-755）。途中まで送った上流の接続は捨て、400・408 で
                 // 閉じる（上流の答えが無いので、外れ値検出には成功にも失敗にも数えない）
-                picked.abandon();
+                picked.end(false, true);
                 out.status = status;
                 out.flag = flag;
                 out.keep_alive = false;
@@ -1427,7 +1427,7 @@ where
             // 本文は、上流の結果にしない（B-755）
             let (status, flag) = match client_body_fault(&e) {
                 Some(fault) => {
-                    picked.abandon();
+                    picked.end(false, true);
                     fault
                 }
                 None => {
