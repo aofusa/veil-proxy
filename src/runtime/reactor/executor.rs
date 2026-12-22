@@ -104,8 +104,7 @@ pub(crate) fn current_kqueue_fd() -> Option<RawFd> {
 }
 
 /// F-141/F-166 A-1: fd の直近の read readiness ヒント（`poller::FdRecord::read_hint`
-/// 参照。kqueue はバイト数のスナップショット、epoll は `EPOLL_HINT_SENTINEL`）を
-/// **消費**（0 にリセット）しつつ取得する。
+/// 参照。読み取り可能バイト数のスナップショット）を **消費**（0 にリセット）しつつ取得する。
 ///
 /// consume-once（take）にする理由: `dispatch_event` が Waker を起こすのと同一
 /// スレッド・同一イベントループ周回内で、起こされたタスクが直後に再 poll される
@@ -115,15 +114,16 @@ pub(crate) fn current_kqueue_fd() -> Option<RawFd> {
 /// 古いヒントを誤って読み取って spurious な readiness を報告することを防ぐ
 /// （`reactor::tcp::ReadableFd`/`Readable` 参照）。
 ///
-/// ヒントが不正確だった場合（真に readable でなかった場合）も、呼び出し側は
-/// 元々 `Poll::Ready` 後に非ブロッキング read/recv を試して `WouldBlock` を
-/// 処理できる設計（try-first パターン）のため安全側（誤検知しても実害は
-/// 「1 回余分な read syscall」のみで、既存の epoll 版のレベルトリガ相当の
-/// spurious wake と同程度）。
+/// consume-once だけでは足りない（B-854）。ヒントを使わずに読む道のイベント（待つ読みの登録・確認の `poll(2)` に
+/// 追い越された登録）がヒントを残すと、もう読まれたデータを指す。偽の `Ready` は、可読を見てから**待つ読み**を
+/// する呼び出し側（HTTP/2 の上流のアクターなど）を読みの待ちに閉じ込めるので、`WouldBlock` で気付く前提には
+/// できない。そういう登録のイベントは `poller::FdRecord::read_hint_off` の印でヒントを残さない。
+/// 読む側が新しい道で fd を待つときは [`register_read`] を使う（[`register_read_hinted`] は、次の poll でヒントを
+/// 使う可読の待ちだけ）。
 ///
 /// ヒントは「確認の `poll(2)` を省略してよい」ことの十分条件であって必要条件ではない。
-/// ヒントを消費した側は必ず直後に非ブロッキング I/O を試し、ヒントが立っていないときは
-/// `poll(2)` で確かめる（F-141。epoll は B-75 以降レベルトリガなので、この関数は kqueue 専用）。
+/// ヒントが立っていないときは `poll(2)` で確かめる（F-141。epoll は B-75 以降レベルトリガなので、この関数は
+/// kqueue 専用）。
 ///
 /// reactor 未初期化のスレッドや、その fd に対する read イベントがまだ一度も
 /// 届いていない場合は `0` を返す。
@@ -191,10 +191,32 @@ fn with_poller<R>(f: impl FnOnce(&KqueuePoller) -> R) -> R {
     })
 }
 
-/// fd の読み取り可能待ちを（再）登録する。
+/// fd の読み取り可能待ちを（再）登録する。kqueue では、この登録のイベントはヒントを残さない（B-854）。
 #[cfg(any(veil_poller_epoll, veil_poller_kqueue, veil_poller_wsapoll))]
 pub(crate) fn register_read(fd: RawFd, waker: Waker) {
     register(fd, Interest::Read, waker);
+}
+
+/// 可読の待ち（`Readable`・`ReadableFd`・`ReadableLazy`）の登録。イベントがヒントを残し、次の poll が確認の
+/// `poll(2)` を省く（[`take_read_hint`]）。
+#[cfg(veil_poller_kqueue)]
+pub(crate) fn register_read_hinted(fd: RawFd, waker: Waker) {
+    register(fd, Interest::ReadHinted, waker);
+}
+
+/// ヒントの無い epoll では [`register_read`] と同じもの。
+#[cfg(veil_poller_epoll)]
+pub(crate) use self::register_read as register_read_hinted;
+
+/// 可読の待ちが確認の `poll(2)` で `Ready` を返すときに呼ぶ（B-854）。読みの登録がまだ張ってあれば、そのイベントは
+/// 今から読むデータのものなので、後から届いてもヒントを残させない。
+#[cfg(veil_poller_kqueue)]
+pub(crate) fn disown_read_event(fd: RawFd) {
+    let _ = FD_TABLE.try_with(|t| {
+        if let Some(rec) = t.borrow_mut().get_mut(fd) {
+            rec.read_hint_off |= rec.armed & READ != 0;
+        }
+    });
 }
 
 /// fd の書き込み可能待ちを（再）登録する。
@@ -314,6 +336,11 @@ fn register(fd: RawFd, interest: Interest, waker: Waker) {
         let prev = rec.armed;
         let bit = match interest {
             Interest::Read => {
+                rec.read_waker.push(waker);
+                rec.read_hint_off = true;
+                READ
+            }
+            Interest::ReadHinted => {
                 rec.read_waker.push(waker);
                 READ
             }
@@ -726,7 +753,12 @@ fn dispatch_event(fd: RawFd, flags: u32, data_hint: impl TryInto<i64>) {
             );
         };
         if flags & READ != 0 {
-            rec.read_hint = data_hint;
+            // B-854: 印のある登録のイベントは、もう読まれた（または、ヒントを使わずに読まれる）データのもの
+            rec.read_hint = if std::mem::take(&mut rec.read_hint_off) {
+                0
+            } else {
+                data_hint
+            };
         }
         // F-155: read_hint と対称に、waker が空でも（futures 側が readiness を
         // まだ待っていない場合でも）ヒントだけは保存する。次回 `Writable::poll` 等が

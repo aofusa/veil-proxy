@@ -21,7 +21,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
-use crate::runtime::executor::{coop_proceed, register_read, register_write, unregister};
+use crate::runtime::executor::{
+    coop_proceed, register_read, register_read_hinted, register_write, unregister,
+};
 
 // SO_* ソケットオプション
 const TCP_NODELAY: libc::c_int = 1;
@@ -672,10 +674,11 @@ impl TcpStream {
 
     /// 読み取り可能になるまで待つ（kqueue の readiness ヒントを信じず、必ず `poll(2)` で確かめる）。
     ///
-    /// ヒントは起床の後に別の読み取りがデータを読み切っていても残るので、`readable` は読めないのに
-    /// `Ready` を返し得る（呼び出し側は直後の非ブロッキング I/O の `WouldBlock` で気付く前提）。
+    /// 待つ読みの登録のイベントと、確認の `poll(2)` に追い越されたイベントは、ヒントを残さない（B-854）。残るのは、
+    /// 可読の待ちのイベントが届いた後、待ちを poll し直さずに別の道で読み切ったときで、`readable` は読めないのに
+    /// `Ready` を返し得る。
     /// 読み取り可能を見てから時間切れ付きで読む WebSocket の中継は、偽の `Ready` で片方向の読み取りに
-    /// 止まり、反対方向を中継しなくなる（B-309）。そういう呼び出し側はこちらを使う。
+    /// 止まり、反対方向を中継しなくなる（B-309）。両方向を並べて待つ中継はこちらを使う。
     /// epoll の `readable` はヒントを使わないので同じ動作。
     pub fn readable_confirmed(&self) -> Readable<'_> {
         Readable {
@@ -1459,8 +1462,7 @@ impl<'a> Future for Readable<'a> {
             return Poll::Pending;
         }
         // F-141: 直前の起床が kqueue でこの fd を readable と報告済みなら、確認用の `poll(2)` syscall を
-        // 省略する（`executor::take_read_hint` の doc 参照。consume-once のため、無関係な後続呼び出しに
-        // 古いヒントが漏れることはない）。
+        // 省略する（`executor::take_read_hint` の doc 参照）。
         // B-309: `readable_confirmed` はヒントを捨てるだけで信じない（古いヒントを残さない）
         #[cfg(veil_poller_kqueue)]
         if crate::runtime::executor::take_read_hint(self.fd) > 0 && self.trust_hint {
@@ -1476,9 +1478,11 @@ impl<'a> Future for Readable<'a> {
         // SAFETY: pfd は生存する pollfd 1 個で、nfds = 1、timeout 0 の非ブロッキング poll。
         let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
         if ret > 0 && pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            #[cfg(veil_poller_kqueue)]
+            crate::runtime::executor::disown_read_event(self.fd);
             return Poll::Ready(Ok(()));
         }
-        register_read(self.fd, cx.waker().clone());
+        register_read_hinted(self.fd, cx.waker().clone());
         Poll::Pending
     }
 }
@@ -1521,7 +1525,7 @@ impl ReadableLazy<'_> {
             }
             if !self.registered {
                 self.registered = true;
-                register_read(self.fd, cx.waker().clone());
+                register_read_hinted(self.fd, cx.waker().clone());
                 return Poll::Pending;
             }
         }
@@ -1536,9 +1540,11 @@ impl ReadableLazy<'_> {
         // SAFETY: pfd は生存する pollfd 1 個で、nfds = 1、timeout 0 の非ブロッキング poll。
         let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
         if ret > 0 && pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            #[cfg(veil_poller_kqueue)]
+            crate::runtime::executor::disown_read_event(self.fd);
             return Poll::Ready(Ok(()));
         }
-        register_read(self.fd, cx.waker().clone());
+        register_read_hinted(self.fd, cx.waker().clone());
         Poll::Pending
     }
 }
@@ -1611,9 +1617,11 @@ impl Future for ReadableFd {
         // SAFETY: pfd は生存する pollfd 1 個で、nfds = 1、timeout 0 の非ブロッキング poll。
         let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
         if ret > 0 && pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            #[cfg(veil_poller_kqueue)]
+            crate::runtime::executor::disown_read_event(self.fd);
             return Poll::Ready(Ok(()));
         }
-        register_read(self.fd, cx.waker().clone());
+        register_read_hinted(self.fd, cx.waker().clone());
         Poll::Pending
     }
 }
@@ -1868,18 +1876,12 @@ mod tests {
         (fds[0], fds[1])
     }
 
-    /// F-166 A-1/A-2: fd が readable になった時点で誰も待っていなくても（`register()` で
-    /// Waker を積んでいるタスクが 1 つも無くても）、`dispatch_event` は readiness ヒントを
-    /// 立てる。次に readable 待ちを行った future は、確認用 `poll(2)` を発行せず
-    /// ヒントのみで即座に `Ready` を返す（= 「ヒント経路」）。
-    ///
-    /// epoll（`EPOLLET` 常時登録・F-166 A-2）と kqueue（`EVFILT_READ` oneshot 再登録・
-    /// F-141）の両方で成立する不変条件のため、poller cfg で分岐せず両バックエンドで
-    /// 実行する共通テストにする。
+    /// 誰も待っていない（登録も無い）間に届いたデータは、次の readable 待ちがすぐに見つける。ヒントは無いので、
+    /// 見つけるのは確認の `poll(2)`（kqueue・epoll とも。ヒントの道は `read_hint` の試験）。
     #[test]
     // 理由付き allow: テストのブロッキング I/O（pipe セットアップ・後始末用の別スレッド）。
     #[allow(clippy::disallowed_methods)]
-    fn wait_readable_fd_reports_ready_via_hint_after_edge_with_no_waiter() {
+    fn wait_readable_fd_reports_ready_for_data_that_arrived_with_no_waiter() {
         let (rfd, wfd) = make_nonblocking_pipe();
         crate::runtime::block_on(async move {
             // 1) 最初の待機（Pending → register）→ 別スレッドが書き込み、起床させる。
@@ -1906,18 +1908,10 @@ mod tests {
             assert_eq!(n, 1);
 
             // 3) 短いタイマー sleep で実際に park()（epoll_wait/kevent）を経由させる。
-            //    ET（epoll）は edge 発生時点でカーネルの ready list に載るため、
-            //    このタイミングで待機者が居なくても dispatch_event が走り、
-            //    read_hint が立つ（`executor::dispatch_event` 参照。誰も待っていない
-            //    方向への「余分な起床」は `WakerSlot::wake_all()` が no-op になるだけで
-            //    実害が無い）。
             crate::runtime::timer::sleep(std::time::Duration::from_millis(50)).await;
 
-            // 4) 次の readable 待ちはヒントのみで即 Ready になる
-            //    （register() を一切呼ばずに `Poll::Ready` を返す）。
-            wait_readable_fd(rfd)
-                .await
-                .expect("second readable wait via hint");
+            // 4) 次の readable 待ちは、待たずに Ready になる。
+            wait_readable_fd(rfd).await.expect("second readable wait");
 
             let mut buf2 = [0u8; 1];
             // SAFETY: rfd は有効な pipe の読み取り端。buf2 は 1 バイトの書き込み可能な配列で、長さ 1 を渡す。
