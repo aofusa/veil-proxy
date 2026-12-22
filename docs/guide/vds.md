@@ -142,8 +142,8 @@ runtime_keys = ["security.blocked_ips"]
   `VEIL_OVERRIDE_<n>` or `--override` that points at one of its elements (such as `security.blocked_ips.0`): the
   override changes whatever element the delivered list has at that position, and rejects the snapshot if the list is
   shorter.
-- `security.blocked_ips` is checked by walking the list from the start (for every accepted connection and every new
-  UDP session): keep the list small.
+- `security.blocked_ips` takes up to 1,000,000 entries; a snapshot with more is rejected. The list is sorted and merged
+  when it is applied, and each check is a binary search.
 - **Local overrides win.** `VEIL_OVERRIDE_<n>` and `--override` are applied on top of the delivered values. A key hidden
   this way is listed in `overridden` in the [admin API](#status-metrics-and-admin-api).
 

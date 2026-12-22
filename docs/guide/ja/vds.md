@@ -129,8 +129,8 @@ runtime_keys = ["security.blocked_ips"]
 - `security.blocked_ips` のような配列は、全体を上書きします。配列の要素を 1 つ指す `VEIL_OVERRIDE_<n>`・`--override`
   （`security.blocked_ips.0` など）と一緒に使わないでください。配信された一覧のその位置にある要素が書き換わり、一覧がそれより
   短ければスナップショットは拒否されます。
-- `security.blocked_ips` の照合は、一覧を先頭から順に調べます（接続の受理ごと・UDP の新しいセッションごと）。件数は小さく保って
-  ください。
+- `security.blocked_ips` は 1,000,000 件までで、超えるスナップショットは断ります。一覧は当てるときに並べ替えてまとめ、照合は
+  二分探索です。
 - **ローカルの上書きが勝ちます。** `VEIL_OVERRIDE_<n>` と `--override` は、配信された値の上に当たります。隠れたキーは
   [管理 API](#状態-メトリクスと管理-api) の `overridden` に出ます。
 
