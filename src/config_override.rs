@@ -476,7 +476,7 @@ fn override_error(e: &str, ov: &ConfigOverride) -> String {
 /// [`load_toml`] の誤り
 enum LoadError {
     /// 設定の文字列の toml の誤り（位置つき。原文は持たない。B-779）
-    Text(ConfigTextError),
+    Text(Box<ConfigTextError>),
     /// 上書き・ライブラリのフックの誤り
     Other(String),
 }
@@ -503,7 +503,7 @@ where
 {
     use std::io::{Error, ErrorKind};
     load_toml(s).map_err(|e| match e {
-        LoadError::Text(e) => Error::new(ErrorKind::InvalidData, e.in_file(path)),
+        LoadError::Text(e) => Error::new(ErrorKind::InvalidData, (*e).in_file(path)),
         LoadError::Other(e) => Error::new(ErrorKind::InvalidData, e),
     })
 }
@@ -524,11 +524,12 @@ where
     #[cfg(not(feature = "vds"))]
     let vds: Option<()> = None;
     if overrides.is_empty() && hook.is_none() && vds.is_none() {
-        return toml::from_str::<T>(s).map_err(|e| LoadError::Text(ConfigTextError::parse(s, &e)));
+        return toml::from_str::<T>(s)
+            .map_err(|e| LoadError::Text(Box::new(ConfigTextError::parse(s, &e))));
     }
 
     let mut root: toml::Value =
-        toml::from_str(s).map_err(|e| LoadError::Text(ConfigTextError::parse(s, &e)))?;
+        toml::from_str(s).map_err(|e| LoadError::Text(Box::new(ConfigTextError::parse(s, &e))))?;
 
     // 優先順位: ファイル < VDS < 環境変数 < CLI（< ライブラリのビルダ上書き）
     #[cfg(feature = "vds")]
@@ -568,7 +569,7 @@ where
             Some(overlay) => error.check_snapshot::<T>(overlay, &e),
             None => error,
         };
-        LoadError::Text(error)
+        LoadError::Text(Box::new(error))
     })
 }
 
