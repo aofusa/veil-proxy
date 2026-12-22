@@ -471,10 +471,7 @@ where
         self.buf_start = 0;
         self.buf_end = 0;
         if let Ok(buf) = crate::runtime::time::timeout(LINGER, async {
-            match self.stream.socket_under_user_space_tls() {
-                Some(socket) => discard_input(socket, buf).await,
-                None => discard_input(&mut self.stream, buf).await,
-            }
+            discard_input(&mut self.stream, buf).await
         })
         .await
         {
