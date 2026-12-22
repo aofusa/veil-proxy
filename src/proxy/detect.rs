@@ -419,6 +419,7 @@ fn log_plain_426(head: &[u8], client_ip: &str, start: std::time::Instant) {
 pub async fn handle_h2c_connection(
     stream: TcpStream,
     client_ip: &str,
+    peer_addr: SocketAddr,
     initial_data: Vec<u8>,
     redirect_https: Option<u16>,
 ) {
@@ -453,6 +454,7 @@ pub async fn handle_h2c_connection(
     let result = handle_http2_requests(
         &mut conn,
         client_ip,
+        peer_addr,
         &mut connection_metric,
         redirect_https,
         false,
@@ -501,7 +503,7 @@ pub async fn handle_connection(stream: TcpStream, acceptor: RustlsAcceptor, peer
     // （リロード後の設定を見ると、h2 を出したまま HTTP/1.1 で処理してしまう）。
     #[cfg(feature = "http2")]
     if tls_stream.is_http2() {
-        handle_http2_connection(tls_stream, client_ip.as_str()).await;
+        handle_http2_connection(tls_stream, client_ip.as_str(), peer_addr).await;
         return;
     }
 
@@ -544,7 +546,7 @@ pub async fn handle_connection(
     // （リロード後の設定を見ると、h2 を出したまま HTTP/1.1 で処理してしまう）。
     #[cfg(feature = "http2")]
     if tls_stream.is_http2() {
-        handle_http2_connection(tls_stream, client_ip.as_str()).await;
+        handle_http2_connection(tls_stream, client_ip.as_str(), peer_addr).await;
         return;
     }
 

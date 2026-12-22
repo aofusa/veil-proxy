@@ -310,12 +310,13 @@ pub(super) async fn handle_sendfile(
     // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
     #[cfg(feature = "wasm")]
     let mut header_buf =
-        match h1_wasm_response_head(header_buf, response_status, &wasm_modules).await {
+        match h1_wasm_response_head::<false>(header_buf, response_status, &wasm_modules).await {
             Ok(h) => h,
             Err(resp) => {
                 return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
                     .await
-                    .map(|(st, n)| (tls_stream, st, n, client_wants_close));
+                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                    .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
             }
         };
     #[cfg(not(feature = "wasm"))]
@@ -980,7 +981,7 @@ pub(super) fn build_h1_static_head(
 /// モジュールがローカルレスポンスを返した（`send_local_response`、または `failure_policy` で拒否した）ら `Err` で返す。
 /// 呼び出し元は元の応答の代わりにそれを送る（B-300。以前は捨てて元の応答を送っていた）。
 #[cfg(feature = "wasm")]
-pub(super) async fn h1_wasm_response_head(
+pub(super) async fn h1_wasm_response_head<const UPSTREAM: bool>(
     head: Vec<u8>,
     status: u16,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -992,6 +993,8 @@ pub(super) async fn h1_wasm_response_head(
     let Some(wasm_engine) = wasm_modules.engine() else {
         return Ok(head);
     };
+    // B-564: 応答の出どころ（`response.code_details`。`UPSTREAM` は呼び出し元が型で決める。Wasm の無いルートは上で返る）
+    wasm_modules.set_response_origin(UPSTREAM);
     let status_end = match head.windows(2).position(|w| w == b"\r\n") {
         Some(i) => i + 2,
         None => return Ok(head),
@@ -1049,19 +1052,20 @@ pub(super) type HeadLocal = std::convert::Infallible;
 
 /// 応答ヘッダの段のローカルレスポンスを、元の応答の代わりに送る（B-300）。元の応答の本文は送らないので、
 /// 接続は続けられる（`client_wants_close` に従う）。`close` は応答の後に閉じるとき（`Connection: close` を付ける。
-/// B-499）。戻り値は `(ステータス, 書いた長さ)`、書けなければ `None`。
+/// B-499）。戻り値は `(ステータス, 書いた長さ, モジュールが閉じるよう求めたか)`、書けなければ `None`。3 つ目が真なら
+/// 呼び出し側は応答の後に閉じる（B-736。[`HeadLocal`] の中身は `wasm` の無いビルドに無いので、ここで取り出して返す）。
 pub(super) async fn write_h1_wasm_local<S: crate::runtime::io::AsyncWriteRentExt>(
     stream: &mut S,
     resp: &HeadLocal,
     head_method: bool,
     close: bool,
-) -> Option<(u16, u64)> {
+) -> Option<(u16, u64, bool)> {
     #[cfg(feature = "wasm")]
     {
         let bytes = super::h1::wasm_local_response_h1(resp, head_method, close);
         let len = bytes.len() as u64;
         match timeout(WRITE_TIMEOUT, stream.write_all(bytes)).await {
-            Ok((Ok(_), _)) => Some((resp.status_code, len)),
+            Ok((Ok(_), _)) => Some((resp.status_code, len, resp.close)),
             _ => None,
         }
     }

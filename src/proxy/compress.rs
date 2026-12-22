@@ -315,7 +315,8 @@ pub(super) async fn transfer_response_with_compression(
                         )
                         .await
                         {
-                            Some((st, n)) => Relay::Answered(st, total + n, false, false),
+                            // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                            Some((st, n, asked)) => Relay::Answered(st, total + n, false, asked),
                             // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
                             None => Relay::Answered(status_code, total, false, true),
                         };
@@ -529,7 +530,8 @@ async fn wasm_on_full_head(
     }
     let mut lines = head;
     lines.truncate(lines.len() - 2);
-    let mut out = super::sendfile::h1_wasm_response_head(lines, status, wasm_modules).await?;
+    let mut out =
+        super::sendfile::h1_wasm_response_head::<true>(lines, status, wasm_modules).await?;
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }
@@ -817,7 +819,10 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
             return match super::sendfile::write_h1_wasm_local(client_stream, &resp, false, close)
                 .await
             {
-                Some((_, n)) => Relay::Answered(status_code, n, backend_wants_keep_alive, false),
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                Some((_, n, asked)) => {
+                    Relay::Answered(status_code, n, backend_wants_keep_alive, asked)
+                }
                 // 書けなかった（書きかけかもしれないので閉じる）
                 None => Relay::Answered(status_code, 0, false, true),
             };

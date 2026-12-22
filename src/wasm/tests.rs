@@ -302,6 +302,7 @@ mod context_tests {
             status_code: 403,
             headers: vec![],
             body: b"Forbidden".to_vec(),
+            close: false,
         });
 
         assert!(ctx.should_send_local_response());
@@ -527,9 +528,9 @@ mod f132_h3_lifecycle_tests {
             return;
         };
         let engine = Arc::new(engine);
-        let modules = Arc::new(vec![crate::wasm_plugin_config::ModuleRef::from_name(
-            "header_filter",
-        )]);
+        let modules = Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+            crate::wasm_plugin_config::ModuleRef::from_name("header_filter"),
+        ]));
 
         let before = crate::wasm::get_context_stats().total_contexts;
 
@@ -902,6 +903,7 @@ mod host_function_tests {
             status_code: 403,
             headers: vec![(b"x-blocked".to_vec(), b"true".to_vec())],
             body: b"Forbidden".to_vec(),
+            close: false,
         });
 
         assert!(ctx.should_send_local_response());
@@ -1575,6 +1577,7 @@ mod f133_network_filter_tests {
             &[],
             data.clone(),
             false,
+            None,
         ));
         match result {
             NetworkFilterResult::Continue { data: out } => assert_eq!(out, data),
@@ -1591,7 +1594,8 @@ mod f133_network_filter_tests {
         let modules = vec![crate::wasm_plugin_config::ModuleRef::from_name(
             "network_filter",
         )];
-        let action = futures::executor::block_on(engine.on_new_connection_with_modules(&modules));
+        let action =
+            futures::executor::block_on(engine.on_new_connection_with_modules(&modules, None));
         assert_eq!(action, NetworkAction::Continue);
     }
 
@@ -1608,7 +1612,7 @@ mod f133_network_filter_tests {
         )];
         let data = Bytes::from_static(b"foofoo hello");
         let result = futures::executor::block_on(
-            engine.on_downstream_data_with_modules(&modules, data, false),
+            engine.on_downstream_data_with_modules(&modules, data, false, None),
         );
         match result {
             NetworkFilterResult::Continue { data } => {
@@ -1630,7 +1634,7 @@ mod f133_network_filter_tests {
         )];
         let data = Bytes::from_static(b"bar response");
         let result = futures::executor::block_on(
-            engine.on_upstream_data_with_modules(&modules, data, false),
+            engine.on_upstream_data_with_modules(&modules, data, false, None),
         );
         match result {
             NetworkFilterResult::Continue { data } => {
@@ -1653,7 +1657,7 @@ mod f133_network_filter_tests {
         )];
         let data = Bytes::from_static(b"please CLOSE_ME now");
         let result = futures::executor::block_on(
-            engine.on_downstream_data_with_modules(&modules, data, false),
+            engine.on_downstream_data_with_modules(&modules, data, false, None),
         );
         assert!(
             matches!(result, NetworkFilterResult::Close),
@@ -1677,6 +1681,7 @@ mod f133_network_filter_tests {
             &modules,
             data.clone(),
             false,
+            None,
         ));
         match result {
             NetworkFilterResult::Continue { data: out } => assert_eq!(out, data),
@@ -1694,8 +1699,8 @@ mod f133_network_filter_tests {
         let modules = vec![crate::wasm_plugin_config::ModuleRef::from_name(
             "network_filter",
         )];
-        futures::executor::block_on(engine.on_downstream_close_with_modules(&modules));
-        futures::executor::block_on(engine.on_upstream_close_with_modules(&modules));
+        futures::executor::block_on(engine.on_downstream_close_with_modules(&modules, None));
+        futures::executor::block_on(engine.on_upstream_close_with_modules(&modules, None));
     }
 }
 
@@ -2242,6 +2247,32 @@ mod failure_policy_tests {
         }
     }
 
+    /// B-725: ローカル応答は最後の応答なので、1xx は範囲外（100 未満・599 を超える値）と同じく 500 にする（以前は 1xx を
+    /// そのまま送り、HTTP/2 は END_STREAM の付いた 1xx の HEADERS、HTTP/1.1 のクライアントは最後の応答を待ち続けた）
+    #[test]
+    fn local_response_status_outside_200_to_599_is_500() {
+        for (code, sent) in [
+            (100, 500),
+            (101, 500),
+            (103, 500),
+            (199, 500),
+            (99, 500),
+            (600, 500),
+            (-1, 500),
+            (200, 200),
+            (204, 204),
+            (304, 304),
+            (599, 599),
+        ] {
+            let call = format!(
+                "(drop (call $slr (i32.const {code}) (i32.const 0) (i32.const 0) (i32.const 0) \
+                 (i32.const 6) (i32.const 0) (i32.const 0) (i32.const -1))) (i32.const 1)"
+            );
+            let f = build(&wat("(i32.const 1)", &call, ""), None, false, |_| {}).unwrap();
+            assert_eq!(status(&request(&f.engine, true)), Some(sent), "{code}");
+        }
+    }
+
     #[test]
     fn configure_returning_false_rejects_the_configuration() {
         // B-301: Envoy と同じく、on_configure が false なら設定を拒否する
@@ -2421,7 +2452,9 @@ mod b408_pseudo_header_phase_tests {
         for reuse in [false, true] {
             let engine = engine(&dir, reuse);
             let modules = WasmModules::for_request(
-                Arc::new(vec![ModuleRef::from_name("m")]),
+                Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+                    ModuleRef::from_name("m"),
+                ])),
                 crate::wasm::worker_engine(&engine),
             );
             modules.set_request_info(RequestInfo {
@@ -2429,7 +2462,12 @@ mod b408_pseudo_header_phase_tests {
                 scheme: "https",
                 protocol: "HTTP/2",
                 start: std::time::Instant::now(),
-                client_ip: Arc::from("192.0.2.7"),
+                conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                    "192.0.2.7:40000".parse().unwrap(),
+                    None,
+                    true,
+                ))),
+                attrs: crate::wasm::attr_group::ALL,
             });
             let r = futures::executor::block_on(engine.on_request_headers_with_modules_async(
                 &modules,
@@ -2490,10 +2528,17 @@ mod b408_pseudo_header_phase_tests {
         assert!(Rc::ptr_eq(&crate::wasm::worker_engine(&a), &a1));
 
         // 要求の並び: モジュールがあるときだけエンジンを持つ
-        let modules =
-            WasmModules::for_request(Arc::new(vec![ModuleRef::from_name("m")]), Rc::clone(&a1));
+        let modules = WasmModules::for_request(
+            Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+                ModuleRef::from_name("m"),
+            ])),
+            Rc::clone(&a1),
+        );
         assert!(modules.engine().is_some_and(|e| Arc::ptr_eq(e, &a)));
-        let empty = WasmModules::for_request(Arc::new(vec![]), Rc::clone(&a1));
+        let empty = WasmModules::for_request(
+            Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![])),
+            Rc::clone(&a1),
+        );
         assert!(empty.engine().is_none());
         drop(empty);
 
@@ -2709,7 +2754,9 @@ mod f331_request_reuse_tests {
     /// 1 つの要求を要求ヘッダの段まで通し、モジュールが足したヘッダを返す
     fn request(engine: &Arc<FilterEngine>, path: &str, method: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
         let modules = WasmModules::for_request(
-            Arc::new(vec![ModuleRef::from_name("m")]),
+            Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+                ModuleRef::from_name("m"),
+            ])),
             crate::wasm::worker_engine(engine),
         );
         let r = futures::executor::block_on(engine.on_request_headers_with_modules_async(
@@ -2761,8 +2808,14 @@ mod f331_request_reuse_tests {
         let engine = engine(&dir, MODULE, true);
         let w = crate::wasm::worker_engine(&engine);
         crate::wasm::RequestSessions::release_free();
-        let new =
-            || WasmModules::for_request(Arc::new(vec![ModuleRef::from_name("m")]), Rc::clone(&w));
+        let new = || {
+            WasmModules::for_request(
+                Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+                    ModuleRef::from_name("m"),
+                ])),
+                Rc::clone(&w),
+            )
+        };
         let modules = new();
         let first: *const crate::wasm::RequestSessions = modules.sessions().unwrap();
         modules.sessions().unwrap().set_logged();
@@ -2786,9 +2839,12 @@ mod f331_request_reuse_tests {
         assert_eq!(s.len(), 0);
         drop(next);
         // モジュールの無い並びは状態を持たない
-        assert!(WasmModules::for_request(Arc::new(vec![]), Rc::clone(&w))
-            .sessions()
-            .is_none());
+        assert!(WasmModules::for_request(
+            Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![])),
+            Rc::clone(&w)
+        )
+        .sessions()
+        .is_none());
         drop(w);
         crate::wasm::RequestSessions::release_free();
         crate::wasm::release_worker_engine();
@@ -2804,8 +2860,14 @@ mod f331_request_reuse_tests {
         let engine = engine(&dir, MODULE, true);
         let w = crate::wasm::worker_engine(&engine);
         crate::wasm::RequestSessions::release_free();
-        let new =
-            || WasmModules::for_request(Arc::new(vec![ModuleRef::from_name("m")]), Rc::clone(&w));
+        let new = || {
+            WasmModules::for_request(
+                Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+                    ModuleRef::from_name("m"),
+                ])),
+                Rc::clone(&w),
+            )
+        };
         let headers = |modules: &WasmModules, path: &str| match futures::executor::block_on(
             engine.on_request_headers_with_modules_async(
                 modules,
@@ -2954,7 +3016,12 @@ mod f318_recycle_tests {
             scheme: "https",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
-            client_ip: Arc::from("192.0.2.7"),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                "192.0.2.7:40000".parse().unwrap(),
+                None,
+                true,
+            ))),
+            attrs: crate::wasm::attr_group::ALL,
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];
@@ -2969,6 +3036,7 @@ mod f318_recycle_tests {
             status_code: 403,
             headers: vec![],
             body: b"no".to_vec(),
+            close: false,
         });
         ctx.downstream_data = crate::wasm::context::BodyBuffer::Owned(b"d".to_vec());
         ctx.downstream_data_modified = true;
@@ -3097,7 +3165,12 @@ mod f318_recycle_tests {
             scheme: "https",
             protocol: "HTTP/2",
             start: std::time::Instant::now(),
-            client_ip: Arc::from("192.0.2.7"),
+            conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                "192.0.2.7:40000".parse().unwrap(),
+                None,
+                true,
+            ))),
+            attrs: crate::wasm::attr_group::ALL,
         });
         ctx.set_request_body(Bytes::from_static(b"body"), true);
         ctx.request_trailers = vec![(b"t".to_vec(), b"1".to_vec())];
@@ -3107,6 +3180,7 @@ mod f318_recycle_tests {
             status_code: 403,
             headers: vec![],
             body: b"no".to_vec(),
+            close: false,
         });
         ctx.custom_properties.insert("k".into(), b"v".to_vec());
         ctx.next_metric_id = 9;
@@ -4158,8 +4232,8 @@ mod f336_on_log_tests {
         }
     }
 
-    /// 要求のクライアントのアドレス（[`Fixture::request`]・要求の属性）
-    const CLIENT: &[u8] = b"192.0.2.7";
+    /// 要求の属性の接続の相手（[`Fixture::request`]・要求の属性。B-562: `source.address` は `ip:port`）
+    const CLIENT: &[u8] = b"192.0.2.7:40000";
 
     /// ローカル応答のステータスとヘッダ
     fn local(r: &FilterResult) -> Option<(u16, &[(Vec<u8>, Vec<u8>)])> {
@@ -4238,14 +4312,21 @@ mod f336_on_log_tests {
         /// 1 つの要求の並び（プロトコルの経路と同じく要求の属性を置く）
         fn modules(&self) -> WasmModules {
             let refs = self.names.iter().map(|n| ModuleRef::from_name(n)).collect();
-            let m =
-                WasmModules::for_request(Arc::new(refs), crate::wasm::worker_engine(&self.engine));
+            let m = WasmModules::for_request(
+                Arc::new(crate::wasm_plugin_config::ModuleList::new(refs)),
+                crate::wasm::worker_engine(&self.engine),
+            );
             m.set_request_info(RequestInfo {
                 authority: Arc::from("a.example"),
                 scheme: "https",
                 protocol: "HTTP/2",
                 start: std::time::Instant::now(),
-                client_ip: Arc::from("192.0.2.7"),
+                conn: Some(Arc::new(crate::wasm::ConnAddrs::new(
+                    "192.0.2.7:40000".parse().unwrap(),
+                    None,
+                    true,
+                ))),
+                attrs: crate::wasm::attr_group::ALL,
             });
             m
         }
@@ -4483,7 +4564,9 @@ mod f336_on_log_tests {
     #[test]
     fn calls_without_request_sessions_do_not_log_the_local_response() {
         let f = build("shared", 1, true);
-        let m = WasmModules::shared(Arc::new(vec![ModuleRef::from_name(&f.names[0])]));
+        let m = WasmModules::shared(Arc::new(crate::wasm_plugin_config::ModuleList::new(vec![
+            ModuleRef::from_name(&f.names[0]),
+        ])));
         let r = futures::executor::block_on(f.engine.on_request_headers_with_modules_async(
             &m,
             Arc::from("/u/lh"),

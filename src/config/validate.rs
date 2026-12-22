@@ -961,13 +961,18 @@ pub(super) fn resolve_route_modules(
         return;
     };
 
+    // B-562・B-563・B-564: ルートのどれかのモジュールが読める属性の群（要求の経路はほかの群の値を作らない）
+    #[cfg(feature = "wasm")]
+    let mut attrs = 0u8;
     #[cfg(feature = "wasm")]
     let resolved: Vec<ModuleRef> = names
         .iter()
         .map(|name| {
-            let base = wasm_config
-                .and_then(|w| w.modules.iter().find(|m| &m.name == name))
-                .map(|m| &m.configuration);
+            let def = wasm_config.and_then(|w| w.modules.iter().find(|m| &m.name == name));
+            if let Some(def) = def {
+                attrs |= def.capabilities.attr_groups();
+            }
+            let base = def.map(|m| &m.configuration);
             let over = route
                 .module_configuration
                 .as_ref()
@@ -978,9 +983,11 @@ pub(super) fn resolve_route_modules(
             }
         })
         .collect();
+    #[cfg(feature = "wasm")]
+    let resolved = ModuleList::with_attrs(resolved, attrs);
 
     #[cfg(not(feature = "wasm"))]
-    let resolved: Vec<ModuleRef> = names.iter().map(|n| ModuleRef::from_name(n)).collect();
+    let resolved = ModuleList::new(names.iter().map(|n| ModuleRef::from_name(n)).collect());
 
     route.resolved_modules = Some(Arc::new(resolved));
 }
@@ -1037,6 +1044,76 @@ mod b383_tests {
                 .contains("wasm_modules are not supported for UDP"),
             "{e}"
         );
+    }
+}
+
+// B-562・B-563・B-564: ルートのモジュールの並びは、どれかのモジュールが `allowed_properties` で読める属性の群を持つ。群は
+// 設定を読み込むたびにその設定の `[wasm]` から求めて新しいルートの並びに置く（リロードは新しい並びに入れ替えるので、
+// `allowed_properties` を変えたリロードは、リロードの後の要求から効く）
+#[cfg(all(test, feature = "wasm"))]
+mod attr_group_tests {
+    use super::*;
+    use crate::wasm::attr_group::{ALL, DESTINATION, DETAILS, SIZES, SOURCE};
+
+    /// `m1`・`m2` の `allowed_properties` を置いた設定の、ルート `[m1]`・`[m2]`・`[m1, m2]`・`[未定義]` の群
+    fn groups(m1: &str, m2: &str) -> Vec<u8> {
+        let mut text = format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [wasm]\nenabled = true\n\
+             [[wasm.modules]]\nname = \"m1\"\npath = \"m1.wasm\"\n\
+             [wasm.modules.capabilities]\nallowed_properties = {m1}\n\
+             [[wasm.modules]]\nname = \"m2\"\npath = \"m2.wasm\"\n\
+             [wasm.modules.capabilities]\nallowed_properties = {m2}\n"
+        );
+        for modules in [r#"["m1"]"#, r#"["m2"]"#, r#"["m1", "m2"]"#, r#"["other"]"#] {
+            text.push_str(&format!(
+                "[[route]]\nmodules = {modules}\n[route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"ok\"\n"
+            ));
+        }
+        let mut config: Config = toml::from_str(&text).unwrap();
+        let wasm = config.wasm.as_ref();
+        config
+            .route
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .map(|route| {
+                resolve_route_modules(route, wasm);
+                route.resolved_modules.as_ref().unwrap().attrs()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn route_modules_carry_the_groups_their_modules_may_read() {
+        // 既定（空）はどの群も作らない
+        assert_eq!(groups("[]", "[]"), [0, 0, 0, 0]);
+        // 群の無いプロパティだけを許すモジュールも作らない
+        assert_eq!(
+            groups(r#"["request.path", "plugin_data.*"]"#, "[]"),
+            [0, 0, 0, 0]
+        );
+        // `"*"` は全部。並びはどれかのモジュールが読める群の和
+        assert_eq!(groups("[]", r#"["*"]"#), [0, ALL, ALL, 0]);
+        // 接頭辞と完全一致
+        assert_eq!(
+            groups(
+                r#"["source.*"]"#,
+                r#"["request.size", "response.code_details"]"#
+            ),
+            [SOURCE, SIZES | DETAILS, SOURCE | SIZES | DETAILS, 0]
+        );
+        assert_eq!(
+            groups(
+                r#"["destination.port"]"#,
+                r#"["request.*", "plugin_data.*"]"#
+            ),
+            [DESTINATION, SIZES, DESTINATION | SIZES, 0]
+        );
+        // 設定を読み直すと（リロード）、同じルートの並びは新しい設定の群を持つ
+        assert_eq!(groups(r#"["source.address"]"#, "[]")[0], SOURCE);
+        assert_eq!(groups(r#"["response.*"]"#, "[]")[0], DETAILS);
     }
 }
 

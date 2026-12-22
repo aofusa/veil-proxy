@@ -952,6 +952,9 @@ reject_disallowed = false    # true: answer 403 to requests whose Origin is not 
   responses on a CORS route take the user-space path (the `splice(2)` relay cannot add headers).
 - When the fault abort applies to a route, its requests take the buffered path on HTTP/2 and HTTP/3 (the decision
   is made once, when the request is dispatched).
+- The `status` of a `Respond` action and `abort_status` are final responses: a value outside `200`–`599` (a `1xx`
+  included) is rejected when the configuration is loaded (at start-up, on reload and by `veil -t`), with an error that
+  names the key. A `204` or `304` is sent without its `body` on every protocol.
 - Not available on TOML routes: per-route request timeouts, conditional retries, mirroring and fault delays.
   The mesh data plane implements them from Istio / Linkerd policies ([mesh.md](mesh.md)); for TOML routes use the
   upstream timeouts and the idempotent retry ([load-balancing.md](load-balancing.md)).

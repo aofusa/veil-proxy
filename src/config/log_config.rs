@@ -287,9 +287,11 @@ impl<'de> serde::Deserialize<'de> for BackendConfig {
                     }
                     "Respond" => {
                         let status = status.unwrap_or(200);
-                        if !(100..=599).contains(&status) {
+                        // 固定応答は最後の応答なので 200..=599（B-738。以前は 1xx も受け、本文の付いた 103 を最後の応答として
+                        // 送り、HTTP/1.1 のクライアントは次の応答を待ってずれた）
+                        if !(200..=599).contains(&status) {
                             return Err(serde::de::Error::custom(format!(
-                                "invalid status: {}",
+                                "[route.action] status = {} of a Respond action is not a final HTTP status (200..=599)",
                                 status
                             )));
                         }

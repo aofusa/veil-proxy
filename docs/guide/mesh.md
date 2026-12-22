@@ -86,8 +86,37 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   `failure_policy` (see [Proxy-Wasm failure handling](wasm.md#failure-handling)): a failing filter answers 503 or is
   skipped. With `FAIL_OPEN`, a module that cannot be loaded is skipped instead of rejecting the configuration.
   The mesh data plane calls a filter only in the request-headers and response-headers phases, each with a fresh
-  context. It does not call `proxy_on_log`, the request and response body phases or the trailer phases, so filters that
-  write access logs or metrics in `proxy_on_log`, or that read bodies, do not work there yet.
+  context. As in Envoy, the response-headers phase also runs for a reply the data plane makes after the filter's request
+  phase (an authorization denial, no route, no upstream, a timeout) and for a filter's local reply, and
+  `response.code_details` there tells where the response came from (see
+  [Proxy-Wasm property values](wasm.md#property-values)). In that phase a reply the data plane makes, and a filter's local
+  reply, also carry `content-length` and `content-type`. A reply the data plane makes to a gRPC request carries
+  `content-type`, `grpc-status` and `grpc-message` instead; a filter's own local reply to a gRPC request does not get
+  `grpc-status`. The filter can replace or remove `content-type` and the gRPC fields. The mesh sets `content-length` of
+  its own replies from the body it sends: a value a filter removes, changes or adds is replaced with that one value, and
+  these replies are never sent chunked. A reply to `HEAD` carries the headers the reply to `GET` would carry, without the
+  body, a 204 reply has neither `content-length` nor a body, and a 304 reply has no body. The same holds for a response
+  relayed from the upstream: a response to `HEAD`, a 204 and a 304 end after their headers (a body the upstream sends
+  anyway is not passed on), and the client's own method decides it even when a filter rewrote `:method`. Such a response
+  is finished as soon as its headers are written, without waiting for the rest of the upstream stream (an HTTP/2
+  upstream's stream is reset if it is still open), so an upstream that keeps streaming does not hold the client's
+  keep-alive connection. The `content-length` of a response to `HEAD` and of a 304 relayed from an HTTP/2 upstream to an
+  HTTP/1.1 client is kept only when every value reads as the same number; otherwise it is dropped. A filter's local reply
+  does not carry the framing and connection headers the filter passes (`content-length`, `transfer-encoding`,
+  `keep-alive`, `proxy-connection`, `upgrade`, `te`, `trailer`, `connection`); if the filter's `connection` value has
+  the token `close`, an HTTP/1.1 reply carries `Connection: close` and the mesh closes the connection after it (HTTP/2
+  ignores it). Spaces and tabs at either end of the filter's header values are removed, and a header whose value has a
+  control character other than a tab is dropped. For the mesh's own replies and a filter's local reply, the bytes sent
+  that the access log and the request metrics record are the body bytes written: 0 for a reply to `HEAD`, a 204, a 304
+  and a reply that could not be written. A reply is
+  never a `1xx`: a filter's local reply with a status outside 200–599 is sent as 500, an xDS `direct_response` or fault
+  abort with such a status is rejected (the previous route configuration stays), and a Linkerd failure injector status
+  below 200 is sent as 500. A filter's local reply keeps its own
+  `content-type` and gets `text/plain` only when it has a body and no `content-type`. As for a response from the upstream, a `server` the filter sets is replaced with the
+  data plane's own and a `date` it sets is kept. Outlier detection counts the upstream's result even when a filter
+  replaces the response. It does not call `proxy_on_log`, the request and response
+  body phases or the trailer phases, so filters that write access logs or metrics in `proxy_on_log`, or that read
+  bodies, do not work there yet.
 - Gateways: HTTP, HTTPS `SIMPLE` / `MUTUAL` with `credentialName`, TLS `PASSTHROUGH` (SNI), egress gateway,
   Gateway API `HTTPRoute`.
 - Ambient: veil as the **waypoint** (HBONE: HTTP/2 CONNECT over mTLS on 15008, Envoy's internal listeners,

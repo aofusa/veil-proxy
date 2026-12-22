@@ -2738,7 +2738,7 @@ watch = false
 # 固定応答（Envoy の direct_response 相当）
 # [route.action]
 # type = "Respond"
-# status = 200                 # 既定 200
+# status = 200                 # 既定 200。200〜599（1xx・600 以上は読み込みで拒否。204・304 は body を送らない）
 # body = "ok"
 # content_type = "text/plain"  # 任意
 #
@@ -2763,7 +2763,7 @@ watch = false
 # ]
 # # フォルト注入（中断）。HTTP/2・HTTP/3 ではこのルートの要求はバッファ経路になる
 # [route.traffic.fault]
-# abort_status = 503
+# abort_status = 503           # 200〜599（それ以外は読み込みで拒否）
 # abort_percent = 5.0          # 0〜100、既定 100
 # # CORS: プリフライト（OPTIONS + Origin + Access-Control-Request-Method）に 200 で答え、
 # # 実際の応答（File・Proxy・Handler・Redirect・Respond）にも許可したオリジンなら Access-Control-Allow-Origin 等を足す

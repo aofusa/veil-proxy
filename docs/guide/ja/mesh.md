@@ -81,9 +81,31 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   `FAIL_OPEN`。Envoy の `failure_policy` では `FAIL_CLOSED`・`FAIL_OPEN`・`FAIL_RELOAD`）は veil の `failure_policy` になります
   （[Proxy-Wasm の失敗の扱い](wasm.md#失敗の扱い)）。失敗したフィルタは 503 を返すか、飛ばされます。`FAIL_OPEN` では読み込めない
   モジュールも設定を拒否せずに飛ばします。
-  メッシュのデータプレーンがフィルタを呼ぶ段は、要求ヘッダと応答ヘッダだけで、段ごとに新しい context を作ります。`proxy_on_log`・
-  要求と応答の本文の段・トレーラの段は呼ばないので、アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタは
-  まだ動きません。
+  メッシュのデータプレーンがフィルタを呼ぶ段は、要求ヘッダと応答ヘッダだけで、段ごとに新しい context を作ります。Envoy と同じく、
+  フィルタの要求の段の後にデータプレーンが作った応答（認可の拒否・ルートが無い・上流が無い・時間切れ）とフィルタのローカル応答でも
+  応答ヘッダの段を呼び、そこでは `response.code_details` で応答の出どころを読めます
+  （[Proxy-Wasm のプロパティの値](wasm.md#プロパティの値)）。データプレーンが作った応答とフィルタのローカル応答は、その段で
+  `content-length` と `content-type` も持ちます。gRPC の要求へデータプレーンが作った応答は、代わりに `content-type`・
+  `grpc-status`・`grpc-message` を持ちます（gRPC の要求へのフィルタ自身のローカル応答には `grpc-status` が付きません）。フィルタは
+  `content-type` と gRPC の値を置き換え・削除できます。メッシュが自分で作った応答の `content-length` は、送る本文からメッシュが
+  決めます。フィルタが消した・替えた・足した値はその 1 つの値に置き換わり、chunked では送りません。`HEAD` への応答は `GET` への
+  応答と同じヘッダで本文を送らず、204 の応答は `content-length` も本文も持たず、304 の応答は本文を持ちません。上流から中継する
+  応答も同じで、`HEAD` への応答・204・304 はヘッダで終わり（上流が本文を送っても渡しません）、フィルタが `:method` を書き換えても
+  クライアント自身のメソッドで決めます。そうした応答はヘッダを書いたところで終え、上流のストリームの残りを待ちません（HTTP/2 の
+  上流のストリームは、まだ開いていればリセットします）。流し続ける上流があっても、クライアントのキープアライブの接続は止まり
+  ません。HTTP/2 の上流から HTTP/1.1 のクライアントへ中継する `HEAD` への応答と 304 の `content-length` は、どの値も同じ数として
+  読めるときだけ残し、そうでなければ捨てます。フィルタのローカル応答には、フィルタが渡す枠付けと接続のヘッダ（`content-length`・
+  `transfer-encoding`・`keep-alive`・`proxy-connection`・`upgrade`・`te`・`trailer`・`connection`）は載りません。フィルタの
+  `connection` の値に token の `close` があれば、HTTP/1.1 の応答は `Connection: close` を持ち、メッシュは応答の後に接続を閉じます
+  （HTTP/2 では見ません）。フィルタのヘッダの値の前後の空白とタブは除き、タブ以外の制御文字のある値のヘッダは捨てます。メッシュが
+  作った応答とフィルタのローカル応答で、アクセスログと要求のメトリクスが記録する送ったバイト数は、書いた本文のバイト数です
+  （`HEAD` への応答・204・304・書けなかった応答は 0）。応答は `1xx` になりません: 200〜599 の外のステータスのフィルタのローカル応答は 500 で送り、
+  そのステータスの xDS の `direct_response` とフォルトの注入の abort は拒否し（前のルートの設定のまま）、Linkerd の
+  FailureInjector の 200 未満のステータスは 500 で送ります。フィルタのローカル応答は自分の
+  `content-type` をそのまま使い、本文があって `content-type` が無いときだけ `text/plain` になります。
+  上流からの応答と同じく、フィルタが置いた `server` はデータプレーン自身のものに置き換わり、フィルタが置いた `date` はそのまま
+  送ります。外れ値検出は、フィルタが応答を替えても上流の結果で数えます。`proxy_on_log`・要求と応答の本文の段・トレーラの段は呼ばないので、
+  アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタはまだ動きません。
 - ゲートウェイ: HTTP、`credentialName` の HTTPS `SIMPLE` / `MUTUAL`、TLS の `PASSTHROUGH`（SNI）、egress ゲートウェイ、
   Gateway API の `HTTPRoute`。
 - ambient: veil を **waypoint** にします（HBONE: 15008 の mTLS の上の HTTP/2 CONNECT、Envoy の内部リスナー、

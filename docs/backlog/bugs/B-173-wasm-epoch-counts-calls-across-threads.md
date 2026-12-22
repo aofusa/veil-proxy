@@ -52,3 +52,9 @@ F-269（HttpArena の veil 単体の提出物）の validate で、`validate-fra
   合わせて `epoch_deadline` の 3 倍の呼び出し）。修正を当てる前の木では `wasm trap: interrupt` で失敗し、当てた後は通る
   （`cargo test --lib --features full wasm::` 144 件）。
 
+## 試験の見直し（2026-12-14、B-680）
+
+- `b173_other_calls_do_not_consume_an_armed_deadline` は専用スレッドのエポックを止めて回す（`metering::Ticker::hold`。試験の
+  ビルドだけ）。止めないと、遅い機械では他の呼び出しが 1 回のコールバックの実時間の窓（約 0.9〜1.0 秒）より長くかかり、締切が
+  時間で過ぎて、この試験が B-173 の退行として失敗していた（OpenBSD・FreeBSD の VM）。詳細は
+  [B-680](B-680-wasm-b173-test-depends-on-wall-clock.md)。

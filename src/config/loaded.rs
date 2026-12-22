@@ -2140,12 +2140,12 @@ pub(super) fn build_backend(
     // `resolved_modules` が未設定（安全網）の場合のみ、名前のみの `ModuleRef` を都度組み立てる。
     let modules_arc = route.resolved_modules.clone().or_else(|| {
         route.modules.as_ref().map(|names| {
-            Arc::new(
+            Arc::new(ModuleList::new(
                 names
                     .iter()
                     .map(|n| ModuleRef::from_name(n))
                     .collect::<Vec<_>>(),
-            )
+            ))
         })
     });
 
@@ -2715,6 +2715,46 @@ mod b516_route_resolution_tests {
         for msg in [&startup, &reload] {
             for w in want {
                 assert!(msg.contains(w), "{w:?} not in {msg:?}");
+            }
+        }
+    }
+
+    /// B-738: 固定応答（`type = "Respond"`）の `status` とフォルトの中断の `fault.abort_status` は最後の応答なので
+    /// 200..=599。1xx・600 以上は起動とリロードの両方が拒み、誤りの文は鍵の名前と値を言う（以前は 100..=599 を受け、
+    /// 本文の付いた 103 が HTTP/1.1 のクライアントの応答の列をずらした）。200・599 は通る
+    // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn final_local_statuses_are_200_to_599() {
+        let dir = tempfile::tempdir().unwrap();
+        let respond = |st: u16| {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/r\"\n\
+                 [route.action]\ntype = \"Respond\"\nstatus = {st}\nbody = \"x\"\n"
+            )
+        };
+        let abort = |st: u16| {
+            format!(
+                "[[route]]\n[route.conditions]\npath = \"/f\"\n\
+                 [route.action]\ntype = \"Respond\"\nstatus = 200\n\
+                 [route.traffic.fault]\nabort_status = {st}\n"
+            )
+        };
+        for st in [100u16, 103, 199, 600] {
+            let n = st.to_string();
+            let cfg = write_config(dir.path(), &respond(st));
+            assert_rejected(&cfg, &["[route.action] status", &n, "200..=599"]);
+            let cfg = write_config(dir.path(), &abort(st));
+            assert_rejected(&cfg, &["fault.abort_status", &n, "200..=599"]);
+        }
+        let _l = crate::trust_store::DEFAULT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for st in [200u16, 599] {
+            for body in [respond(st), abort(st)] {
+                let cfg = write_config(dir.path(), &body);
+                load_config(&cfg).unwrap_or_else(|e| panic!("{st}: {e}"));
+                load_config_without_tls(&cfg).unwrap_or_else(|e| panic!("{st}: {e}"));
             }
         }
     }

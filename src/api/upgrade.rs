@@ -172,7 +172,7 @@ pub(crate) async fn run_on_stream(
     on_upgrade: UpgradeFn,
     rx: Option<crate::stream_channel::Receiver<Bytes>>,
     out: crate::proxy::ws_tunnel::TunnelOut,
-    client_ip: &str,
+    client_ip: String,
 ) {
     let up = Upgraded {
         io: UpIo::Stream(StreamIo {
@@ -181,7 +181,7 @@ pub(crate) async fn run_on_stream(
             out: Some(out),
         }),
         prebuf: Bytes::new(),
-        client_ip: client_ip.to_string(),
+        client_ip,
         idle_timeout: idle_timeout(),
     };
     run_upgraded(on_upgrade, up, &mut super::dispatch::CallCache::default()).await;

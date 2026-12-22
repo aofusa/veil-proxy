@@ -1153,6 +1153,12 @@ fn http_cm(
 }
 
 fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
+    // B-725: 断る応答は最後の応答なので 200〜599（Envoy の検証も `gte: 200, lt: 600`。0 は HTTP の abort が無い）
+    if let Some(a) = &f.abort {
+        if a.http_status != 0 {
+            final_status(a.http_status, "fault abort http_status")?;
+        }
+    }
     Ok(FaultCfg {
         delay: f.delay.as_ref().and_then(|d| {
             Some((
@@ -1294,6 +1300,18 @@ fn per_filter_cors(
     })))
 }
 
+/// メッシュが自分で返す応答（直接の応答・フォルトの注入の abort）のステータス。最後の応答なので 200〜599 だけを受け、
+/// ほかは設定を拒否する（Envoy の検証も `gte: 200, lt: 600`。拒否したリソースは前の設定のまま。B-725: 以前は 1xx も受けて
+/// 長さも本文も無い 1xx を最後の応答として送り、HTTP/2 は malformed、HTTP/1.1 のクライアントは最後の応答を待ち続けた。
+/// `u16` に切り詰めて別の値にもしていた）
+fn final_status(status: u32, what: &str) -> R<u16> {
+    if (200..=599).contains(&status) {
+        Ok(status as u16)
+    } else {
+        Err(format!("{what} {status} is not in 200..=599"))
+    }
+}
+
 fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
     let mut routes = Vec::with_capacity(vh.routes.len());
     for r in &vh.routes {
@@ -1362,7 +1380,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
             },
         })),
         Some(p::route::Action::DirectResponse(d)) => RouteAction::Direct {
-            status: d.status as u16,
+            status: final_status(d.status, "direct_response status")?,
             body: d
                 .body
                 .as_ref()
@@ -2432,5 +2450,60 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    /// B-725: 直接の応答とフォルトの注入の abort のステータスは 200〜599 だけ（Envoy の検証と同じ）。1xx・範囲外は設定を
+    /// 拒否し（RDS・LDS の NACK。拒否したリソースは前の設定のまま）、どのルートか分かる理由を返す
+    #[test]
+    fn local_reply_statuses_outside_200_to_599_are_rejected() {
+        let direct = |status: u32| p::Route {
+            name: "d".into(),
+            action: Some(p::route::Action::DirectResponse(p::DirectResponseAction {
+                status,
+                body: None,
+            })),
+            ..Default::default()
+        };
+        let mut reg = Registry::default();
+        for bad in [0, 100, 103, 199, 600, 65_736] {
+            let e = route(&direct(bad), &mut reg).expect_err("rejected");
+            assert!(e.contains(&format!("direct_response status {bad}")), "{e}");
+        }
+        for ok in [200, 204, 304, 599] {
+            match route(&direct(ok), &mut reg).unwrap().action {
+                RouteAction::Direct { status, .. } => assert_eq!(u32::from(status), ok),
+                _ => panic!(),
+            }
+        }
+        // 経路の表（RDS）でも拒否する（ルートとバーチャルホストの名前が付く）
+        let rc = p::RouteConfiguration {
+            name: "rc".into(),
+            virtual_hosts: vec![p::VirtualHost {
+                name: "vh".into(),
+                domains: vec!["*".into()],
+                routes: vec![direct(103)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = route_table(&rc, &mut reg).expect_err("rejected");
+        assert!(e.contains("vhost vh") && e.contains("route d"), "{e}");
+        let abort = |http_status: u32| p::HttpFault {
+            abort: Some(p::FaultAbort {
+                http_status,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for bad in [100, 103, 199, 600] {
+            let e = fault_cfg(&abort(bad)).expect_err("rejected");
+            assert!(e.contains(&format!("fault abort http_status {bad}")), "{e}");
+        }
+        assert_eq!(
+            fault_cfg(&abort(503)).unwrap().abort_http.map(|a| a.0),
+            Some(503)
+        );
+        // 0 は HTTP の abort が無い（gRPC の abort だけのもの）
+        assert!(fault_cfg(&abort(0)).unwrap().abort_http.is_none());
     }
 }

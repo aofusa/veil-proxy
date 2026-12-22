@@ -235,7 +235,7 @@ pub(crate) async fn serve_extended_connect(
         req.path.clone(),
         headers,
         Bytes::new(),
-        &req.client_ip,
+        req.client_ip(&out),
         version,
     );
     r.tls = req.tls;
@@ -260,7 +260,9 @@ pub(crate) async fn serve_extended_connect(
             if out.head(200, headers, true, false).await.is_err() {
                 return (0, 0, 0);
             }
-            super::upgrade::run_on_stream(up.on_upgrade, req_rx, out, &req.client_ip).await;
+            // アップグレードの関数に渡す文字列（前と同じく 1 回だけ作る。HTTP/2 は `out` の接続のものを読むので先に写す）
+            let client_ip = req.client_ip(&out).to_string();
+            super::upgrade::run_on_stream(up.on_upgrade, req_rx, out, client_ip).await;
             return (200, 0, 0);
         }
         // 開発時の誤り: 要求と違うプロトコルへのアップグレード

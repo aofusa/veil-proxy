@@ -434,6 +434,8 @@ fn run_chain(mut caller: Caller<'_, HostState>) -> anyhow::Result<()> {
 /// `LogLocal` はその要求のローカル応答、`Log` は呼び出し元が渡した [`LogView`] を見せる
 fn lend_log(state: &mut HostState, step: Step, enter: bool) {
     let io = &mut state.exports.chain_io;
+    // B-564: 応答の出どころ（`response.code_details`）は context のまま（ローカル応答はそれを決めたフィルタが
+    // `proxy_send_local_response` で置いた値、プロキシした応答は段の前に要求の並びから写した値）
     let (status, headers) = match (step, io.local.as_mut()) {
         (Step::LogLocal(_), Some(local)) => (local.status_code, &mut local.headers),
         (Step::LogLocal(_), None) => return,
@@ -503,6 +505,8 @@ fn enter_step(caller: &mut Caller<'_, HostState>, step: Step) -> Enter {
                 return Enter::Stop;
             };
             exports.chain_io.local = Some(local);
+            // B-563: ログの段の大きさは本文の全体（要求の並びも呼び出し元が同じにする）
+            ctx.finish_request_sizes();
             if present(&exports.on_log).is_none() {
                 // 続く削除の段にもログの段と同じ見え方を渡す（別に呼んでいたときは応答の後の 1 回の呼び出しで、
                 // ログ・削除とも要求の属性だけが見えた）。どちらも無ければ context を作り直さない
@@ -1070,6 +1074,7 @@ mod tests {
             status_code: status,
             headers: vec![(b"x".to_vec(), b"y".to_vec())],
             body: b"denied".to_vec(),
+            close: false,
         }
     }
 

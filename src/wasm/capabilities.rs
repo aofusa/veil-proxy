@@ -225,6 +225,10 @@ impl CapabilityPreset {
 
 impl ModuleCapabilities {
     /// Check if a property path is allowed
+    // 常にインライン化する: プロパティを読むホストの関数（`proxy_get_property`）の中で照合する（呼び出し元が 1 つだった
+    // ときは LLVM がインライン化していた。設定のロードの `attr_groups` も呼ぶようになって外に出ると、`--profile dist` で
+    // プロパティを 1 回読むたびに約 36 命令増えた。B-562）
+    #[inline(always)]
     pub fn is_property_allowed(&self, path: &str) -> bool {
         if self.allowed_properties.is_empty() {
             return false;
@@ -247,6 +251,16 @@ impl ModuleCapabilities {
         false
     }
 
+    /// このモジュールが読める属性の群（[`attr_group`]）。読むときの照合（[`Self::is_property_allowed`]）と同じ関数で、群の
+    /// プロパティの名前を 1 つずつ照らす（`allowed_properties` の完全一致・接頭辞・`"*"` のどれでも、読めるものと群が
+    /// 必ず一致する）。設定のロードのときだけ呼ぶ
+    pub fn attr_groups(&self) -> u8 {
+        attr_group::PROPERTIES
+            .iter()
+            .filter(|(_, path)| self.is_property_allowed(path))
+            .fold(0, |groups, (group, _)| groups | group)
+    }
+
     /// Check if an upstream is allowed
     pub fn is_upstream_allowed(&self, upstream: &str) -> bool {
         if !self.allow_http_calls {
@@ -260,9 +274,69 @@ impl ModuleCapabilities {
     }
 }
 
+/// Proxy-Wasm の属性のうち、値を作るのに要求ごとの費用が掛かるものの群（B-562・B-563・B-564）。
+///
+/// 設定のロードでルートのモジュールの `allowed_properties` から群の集まりを 1 回だけ求め（[`ModuleCapabilities::attr_groups`]・
+/// [`crate::wasm_plugin_config::ModuleList`]）、要求の経路はどのモジュールも読めない群の値を作らない（読めないプロパティは
+/// 値が無い〈NotFound〉ので、作らなくてもフィルタからは見分けられない）。既定の `allowed_properties = []` ではどの群も
+/// 作らない。ほかの属性（`request.time`・`request.duration` 等）は前から持っている値から読むときに作るので群に入れない
+pub mod attr_group {
+    /// `source.address`・`source.port`（下流の接続の相手）
+    pub const SOURCE: u8 = 1;
+    /// `destination.address`・`destination.port`（下流の接続の自分の側。HTTP/1.1・HTTP/2 は接続ごとに 1 回 `getsockname`）
+    pub const DESTINATION: u8 = 1 << 1;
+    /// `request.size`・`request.total_size`（要求ヘッダの大きさの和と本文のバイト数）
+    pub const SIZES: u8 = 1 << 2;
+    /// `response.code_details`（応答の出どころの印）
+    pub const DETAILS: u8 = 1 << 3;
+    /// すべての群（設定のロードを通らないモジュールの並び〈試験・メッシュ〉は全部を作る）
+    pub const ALL: u8 = SOURCE | DESTINATION | SIZES | DETAILS;
+
+    /// 群ごとのプロパティ（読むときに `allowed_properties` と照らす名前）
+    pub(super) const PROPERTIES: [(u8, &str); 7] = [
+        (SOURCE, "source.address"),
+        (SOURCE, "source.port"),
+        (DESTINATION, "destination.address"),
+        (DESTINATION, "destination.port"),
+        (SIZES, "request.size"),
+        (SIZES, "request.total_size"),
+        (DETAILS, "response.code_details"),
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 群は読むときの照合と同じ規則で決まる: 既定（空）は群なし、`"*"` は全部、接頭辞は前方一致（`"source.*"` は
+    /// 接続の相手だけ、`"request.*"` は大きさ、`"response.*"` は出どころ）、完全一致はその名前の群だけ
+    #[test]
+    fn attr_groups_follow_allowed_properties() {
+        use attr_group::{ALL, DESTINATION, DETAILS, SIZES, SOURCE};
+        let groups = |allowed: &[&str]| {
+            ModuleCapabilities {
+                allowed_properties: allowed.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }
+            .attr_groups()
+        };
+        assert_eq!(groups(&[]), 0);
+        assert_eq!(ModuleCapabilities::default().attr_groups(), 0);
+        assert_eq!(groups(&["*"]), ALL);
+        assert_eq!(groups(&["request.path", "plugin_data.*"]), 0);
+        assert_eq!(groups(&["request.*", "plugin_data.*"]), SIZES);
+        assert_eq!(groups(&["source.*"]), SOURCE);
+        assert_eq!(groups(&["source.port"]), SOURCE);
+        assert_eq!(groups(&["destination.*"]), DESTINATION);
+        assert_eq!(groups(&["response.*"]), DETAILS);
+        assert_eq!(groups(&["response.code"]), 0);
+        assert_eq!(
+            groups(&["response.code_details", "request.size"]),
+            DETAILS | SIZES
+        );
+        // `is_property_allowed` の接頭辞は区切りを見ない（`"sour.*"` も `source.*` を許す）。群も同じになる
+        assert_eq!(groups(&["sour.*"]), SOURCE);
+    }
 
     #[test]
     fn test_default_all_false() {

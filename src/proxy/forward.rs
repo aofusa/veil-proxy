@@ -1002,7 +1002,8 @@ pub(super) async fn render_h2_upstream_head(
     // F-94: HTTP/3 広告（Alt-Svc）
     crate::pool::append_own_alt_svc_line(&mut head, security);
     #[cfg(feature = "wasm")]
-    let mut head = super::sendfile::h1_wasm_response_head(head, status, wasm_modules).await?;
+    let mut head =
+        super::sendfile::h1_wasm_response_head::<true>(head, status, wasm_modules).await?;
     head.extend_from_slice(framing);
     head.extend_from_slice(if client_wants_close {
         b"Connection: close\r\n\r\n"
@@ -1520,7 +1521,13 @@ pub(super) async fn proxy_h2c(
                     WRITE_TIMEOUT,
                 )
                 .await;
-                return Some((client_stream, local.status_code, len, client_wants_close));
+                // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                return Some((
+                    client_stream,
+                    local.status_code,
+                    len,
+                    client_wants_close || local.close,
+                ));
             }
         }
     }
@@ -1601,7 +1608,10 @@ pub(super) async fn proxy_h2c(
                 )
                 .await;
                 return match written {
-                    Some((st, n)) => Some((client_stream, st, n, client_wants_close)),
+                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
+                    Some((st, n, asked)) => {
+                        Some((client_stream, st, n, client_wants_close || asked))
+                    }
                     // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
                     None => Some((client_stream, status_code, 0, true)),
                 };
