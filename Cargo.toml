@@ -367,7 +367,7 @@ jwt = ["dep:serde_json"]
 # 設計: docs/backlog/features/F-215-service-mesh-dataplane.md
 # ====================
 # 共通部（メッシュモデル・透過転送・ワークロード ID の mTLS・L7・観測）
-mesh = ["dep:prost", "dep:serde_json", "dep:regex", "http2", "grpc", "jwt"]
+mesh = ["dep:prost", "dep:serde_json", "dep:regex", "dep:webpki", "http2", "grpc", "jwt"]
 # Istio のサイドカー・ゲートウェイ（Envoy 互換の起動・Envoy の xDS v3 の変換・SDS・管理 API の模倣。F-222・F-224）
 mesh-istio = ["mesh"]
 # Linkerd のプロキシ（linkerd2-proxy-api・プロキシ同士の取り決め。F-223）
@@ -601,6 +601,9 @@ webpki-roots = "1.0.4"
 # 外向きの TLS の信頼アンカーに OS の信頼ストアを使う（F-259）。Cargo.lock に間接依存で入っていた版
 rustls-native-certs = "0.8.4"
 rustls-pki-types = "1.13.2"
+# メッシュの失効リストを証明書ごとに選ぶ検証（F-379、src/mesh/crl.rs）。rustls が使うものと同じ 1 つの版にする（指定は
+# rustls 0.23.46 と同じ）。署名のアルゴリズムは rustls のプロバイダから取るので、暗号の feature は付けない
+webpki = { package = "rustls-webpki", version = "0.103.14", default-features = false, features = ["std"], optional = true }
 libc = "0.2.178"
 # mimalloc 高速メモリアロケータ（mimalloc feature で有効化）
 mimalloc = { version = "0.1.48", default-features = false, optional = true }

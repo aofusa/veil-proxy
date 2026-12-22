@@ -140,98 +140,257 @@ pub fn parse_crl_this_update(crl: &[u8]) -> Option<i64> {
     der_time(*tag, t)
 }
 
-/// 失効リストが配布点で分けた一部か（F-377）: crlExtensions（TBSCertList の最後の `[0] EXPLICIT`）に
-/// issuingDistributionPoint（2.5.29.28）があり、その最初の要素が distributionPoint（`[0]`）なら真。拡張を読めない
-/// （DER が壊れている）失効リストも真にする（後ろへ並べる。検証器の組み立てが拒否する）。拡張の無い失効リスト・
-/// 配布点の名前の無い issuingDistributionPoint は偽（発行者の全部の証明書の失効リスト）。
-pub fn parse_crl_partitioned(crl: &[u8]) -> bool {
-    let Some(fields) = tbs_fields(crl) else {
-        return true;
-    };
-    let start = usize::from(fields.first().map(|f| f.0) == Some(0x02));
-    // thisUpdate の後ろ（nextUpdate・revokedCertificates・crlExtensions）の `[0]` が crlExtensions
-    let Some((_, wrap)) = fields.iter().skip(start + 3).find(|(t, _)| *t == 0xa0) else {
-        return false;
-    };
-    let Some((0x30, exts, &[])) = der_next(wrap) else {
-        return true;
-    };
-    let mut rest = exts;
-    while !rest.is_empty() {
-        let Some((0x30, ext, r)) = der_next(rest) else {
-            return true;
-        };
-        rest = r;
-        let Some((0x06, oid, mut after)) = der_next(ext) else {
-            return true;
-        };
-        // critical（BOOLEAN）を飛ばす
-        if let Some((0x01, _, r2)) = der_next(after) {
-            after = r2;
+// ---------------------------------------------------------------------------
+// 失効リストを証明書ごとに選ぶための印（F-379。選ぶのは `mesh::crl`）
+// ---------------------------------------------------------------------------
+
+/// DER の要素を順に返す（確保しない）。壊れた要素は `Err` を 1 度返して終わる。
+struct DerSeq<'a>(&'a [u8]);
+
+impl<'a> Iterator for DerSeq<'a> {
+    type Item = Result<(u8, &'a [u8]), ()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
         }
-        let Some((0x04, octets, &[])) = der_next(after) else {
-            return true;
-        };
-        if oid != [0x55, 0x1d, 0x1c] {
+        match der_next(self.0) {
+            Some((tag, body, rest)) => {
+                self.0 = rest;
+                Some(Ok((tag, body)))
+            }
+            None => {
+                self.0 = &[];
+                Some(Err(()))
+            }
+        }
+    }
+}
+
+/// 指定したタグの 1 要素だけの DER の中身（後ろに余りがあれば `None`）。
+fn der_only(input: &[u8], want: u8) -> Option<&[u8]> {
+    match der_next(input) {
+        Some((tag, body, [])) if tag == want => Some(body),
+        _ => None,
+    }
+}
+
+/// 署名した部分（TBSCertificate・TBSCertList）の中身。
+fn tbs_body(der: &[u8]) -> Option<&[u8]> {
+    let (tag, tbs, _) = der_next(der_only(der, 0x30)?)?;
+    (tag == 0x30).then_some(tbs)
+}
+
+/// 拡張（`Extension` の中身）の OID と extnValue（OCTET STRING の中身）。
+fn extension(ext: &[u8]) -> Option<(&[u8], &[u8])> {
+    let Some((0x06, oid, mut after)) = der_next(ext) else {
+        return None;
+    };
+    // critical（BOOLEAN）を飛ばす
+    if let Some((0x01, _, r)) = der_next(after) {
+        after = r;
+    }
+    Some((oid, der_only(after, 0x04)?))
+}
+
+/// authorityKeyIdentifier（2.5.29.35）の値の keyIdentifier（`[0]`）。無ければ `Some(None)`、壊れていれば `None`。
+fn key_identifier(value: &[u8]) -> Option<Option<&[u8]>> {
+    let mut id = None;
+    for e in DerSeq(der_only(value, 0x30)?) {
+        let (tag, body) = e.ok()?;
+        if tag == 0x80 {
+            id = Some(body);
+        }
+    }
+    Some(id)
+}
+
+/// DistributionPointName（`[0]` distributionPoint の中身）の fullName（`[0]`。`GeneralNames` の中身）。
+fn full_name(dpn: &[u8]) -> Option<&[u8]> {
+    der_only(dpn, 0xa0)
+}
+
+const OID_IDP: [u8; 3] = [0x55, 0x1d, 0x1c];
+const OID_CRLDP: [u8; 3] = [0x55, 0x1d, 0x1f];
+const OID_AKID: [u8; 3] = [0x55, 0x1d, 0x23];
+
+/// 証明書の、失効リストを選ぶための印（F-379）。どれも DER の中を指す（確保しない。ハンドシェイクのたびに読む）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertCrlScope<'a> {
+    /// 発行者（Name の DER の中身。失効リストの発行者と同じ形で比べる）
+    pub issuer: &'a [u8],
+    /// authorityKeyIdentifier の keyIdentifier（発行者の鍵の印。無ければ `None`）
+    pub akid: Option<&'a [u8]>,
+    /// cRLDistributionPoints（2.5.29.31）の `SEQUENCE OF DistributionPoint` の中身（拡張が無ければ `None`）
+    pub crldp: Option<&'a [u8]>,
+}
+
+/// 証明書の発行者・authority key id・CRL 配布点を読む（F-379）。証明書・拡張が壊れている、同じ拡張が 2 つあるなら
+/// `None`（呼び手はその証明書を断る。壊れた拡張を「無い」と読むと範囲の広い失効リストを選び得る）。
+pub fn parse_cert_crl_scope(cert: &[u8]) -> Option<CertCrlScope<'_>> {
+    let mut f = DerSeq(tbs_body(cert)?);
+    // version [0] があれば飛ばす（次は serialNumber）
+    if f.next()?.ok()?.0 == 0xa0 {
+        f.next()?.ok()?;
+    }
+    f.next()?.ok()?; // signature
+    let (0x30, issuer) = f.next()?.ok()? else {
+        return None;
+    };
+    let mut out = CertCrlScope {
+        issuer,
+        akid: None,
+        crldp: None,
+    };
+    let mut seen_akid = false;
+    // validity・subject・subjectPublicKeyInfo・（issuerUniqueID・subjectUniqueID）の後の [3] が extensions
+    for e in f {
+        let (tag, wrap) = e.ok()?;
+        if tag != 0xa3 {
             continue;
         }
-        let Some((0x30, idp, &[])) = der_next(octets) else {
-            return true;
-        };
-        if idp.is_empty() {
-            return false;
-        }
-        return match der_next(idp) {
-            Some((tag, _, _)) => tag == 0xa0,
-            None => true,
-        };
-    }
-    false
-}
-
-/// 失効リストの発行者（Name の DER の中身。比べるため）。
-pub fn parse_crl_issuer(crl: &[u8]) -> Option<&[u8]> {
-    let fields = tbs_fields(crl)?;
-    let start = usize::from(fields.first().map(|f| f.0) == Some(0x02));
-    fields.get(start + 1).map(|f| f.1)
-}
-
-/// Name（DER の中身）の最初の commonName（2.5.4.3）。ログの表示用。
-pub fn name_common_name(name: &[u8]) -> Option<String> {
-    let mut rest = name;
-    while let Some((0x31, rdn, r)) = der_next(rest) {
-        rest = r;
-        let mut set = rdn;
-        while let Some((0x30, atv, r2)) = der_next(set) {
-            set = r2;
-            let Some((0x06, oid, after)) = der_next(atv) else {
-                continue;
+        for e in DerSeq(der_only(wrap, 0x30)?) {
+            let (0x30, ext) = e.ok()? else {
+                return None;
             };
-            if oid != [0x55, 0x04, 0x03] {
-                continue;
-            }
-            if let Some((0x0c | 0x13 | 0x16, v, _)) = der_next(after) {
-                return std::str::from_utf8(v).ok().map(str::to_string);
+            let (oid, value) = extension(ext)?;
+            if oid == OID_AKID {
+                if std::mem::replace(&mut seen_akid, true) {
+                    return None;
+                }
+                out.akid = key_identifier(value)?;
+            } else if oid == OID_CRLDP && out.crldp.replace(der_only(value, 0x30)?).is_some() {
+                return None;
             }
         }
     }
-    None
+    Some(out)
 }
 
-/// ログに出す名前: 制御の文字（`\r`・`\n`・`\t`・ESC・DEL・U+0080〜U+009F）を `?` に替え、64 文字を超えれば 64 文字で切って
-/// `...` を足す。失効リストの発行者の名前は置いたファイル・xDS のインラインの中身から来るので、改行・端末の制御・長い値で
-/// ログの行を壊さない・溢れさせない。
-pub fn log_label(s: &str) -> String {
-    const MAX: usize = 64;
-    let mut out = String::with_capacity(s.len().min(MAX * 4 + 3));
-    for (i, c) in s.chars().enumerate() {
-        if i == MAX {
-            out.push_str("...");
-            break;
-        }
-        out.push(if c.is_control() { '?' } else { c });
+/// 失効リストの issuingDistributionPoint（2.5.29.28）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrlIdp<'a> {
+    /// distributionPoint の fullName（`GeneralNames` の中身）
+    pub full_name: &'a [u8],
+    /// onlyContainsUserCerts
+    pub only_user: bool,
+    /// onlyContainsCACerts
+    pub only_ca: bool,
+}
+
+/// 失効リストの、証明書ごとに選ぶための印（F-379）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrlScope<'a> {
+    /// 発行者（Name の DER の中身）
+    pub issuer: &'a [u8],
+    /// thisUpdate（UNIX 秒）
+    pub this_update: i64,
+    /// nextUpdate（UNIX 秒）
+    pub next_update: i64,
+    /// authorityKeyIdentifier の keyIdentifier（無ければ `None`）
+    pub akid: Option<&'a [u8]>,
+    /// issuingDistributionPoint（無ければ `None` = 発行者の全部の証明書の失効リスト）
+    pub idp: Option<CrlIdp<'a>>,
+}
+
+/// 失効リストの発行者・thisUpdate・nextUpdate・authority key id・issuingDistributionPoint を読む（F-379。適用の時に
+/// 1 回）。nextUpdate が無い・拡張が壊れている・同じ拡張が 2 つある・issuingDistributionPoint に fullName の配布点が無い・
+/// 扱わない範囲（理由・間接・属性証明書）なら `None`（呼び手は失効リストを断る。範囲を狭める印を読み落とすと、範囲の
+/// 外の証明書を失効していないとみなし得る）。
+pub fn parse_crl_scope(crl: &[u8]) -> Option<CrlScope<'_>> {
+    let mut f = DerSeq(tbs_body(crl)?);
+    // version（INTEGER。v2 だけ）があれば飛ばす（次は signature）
+    if f.next()?.ok()?.0 == 0x02 {
+        f.next()?.ok()?;
     }
-    out
+    let (0x30, issuer) = f.next()?.ok()? else {
+        return None;
+    };
+    let (t, b) = f.next()?.ok()?;
+    let this_update = der_time(t, b)?;
+    let (t, b) = f.next()?.ok()?;
+    let next_update = der_time(t, b)?;
+    let mut out = CrlScope {
+        issuer,
+        this_update,
+        next_update,
+        akid: None,
+        idp: None,
+    };
+    let mut seen_akid = false;
+    // revokedCertificates（SEQUENCE）の後の [0] が crlExtensions
+    for e in f {
+        let (tag, wrap) = e.ok()?;
+        if tag != 0xa0 {
+            continue;
+        }
+        for e in DerSeq(der_only(wrap, 0x30)?) {
+            let (0x30, ext) = e.ok()? else {
+                return None;
+            };
+            let (oid, value) = extension(ext)?;
+            if oid == OID_AKID {
+                if std::mem::replace(&mut seen_akid, true) {
+                    return None;
+                }
+                out.akid = key_identifier(value)?;
+            } else if oid == OID_IDP && out.idp.replace(parse_idp(value)?).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_idp(value: &[u8]) -> Option<CrlIdp<'_>> {
+    let mut name = None;
+    let (mut only_user, mut only_ca) = (false, false);
+    let flag = |b: &[u8]| match b {
+        [0xff] => Some(true),
+        [0x00] => Some(false),
+        _ => None,
+    };
+    for e in DerSeq(der_only(value, 0x30)?) {
+        match e.ok()? {
+            // distributionPoint [0]（DistributionPointName の CHOICE を包む）
+            (0xa0, b) => name = Some(full_name(b)?),
+            (0x81, b) => only_user = flag(b)?,
+            (0x82, b) => only_ca = flag(b)?,
+            // indirectCRL [4]・onlyContainsAttributeCerts [5] は明示の偽だけ
+            (0x84 | 0x85, [0x00]) => {}
+            // onlySomeReasons [3]・ほか
+            _ => return None,
+        }
+    }
+    Some(CrlIdp {
+        full_name: name?,
+        only_user,
+        only_ca,
+    })
+}
+
+/// 証明書の CRL 配布点（[`CertCrlScope::crldp`]）のどれか（reasons・cRLIssuer の無いもの）の fullName の URI が、失効
+/// リストの issuingDistributionPoint の fullName（[`CrlIdp::full_name`]）の URI のどれかとバイトで同じか（F-379）。
+/// rustls-webpki の `IssuingDistributionPoint::authoritative_for` と同じく URI の名前だけを比べる。壊れた配布点は合わない
+/// とみなす（狭い側）。確保しない。
+pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
+    let has_uri = |uri: &[u8]| {
+        DerSeq(idp_full_name)
+            .flatten()
+            .any(|(t, u)| t == 0x86 && u == uri)
+    };
+    DerSeq(crldp).flatten().any(|(t, dp)| {
+        let mut names = None;
+        for e in DerSeq(dp) {
+            match e {
+                Ok((0xa0, b)) => names = full_name(b),
+                // reasons [1]・cRLIssuer [2]（理由で分けた・間接の失効リストの配布点）・壊れた配布点
+                _ => return false,
+            }
+        }
+        t == 0x30
+            && names.is_some_and(|n| DerSeq(n).flatten().any(|(t, u)| t == 0x86 && has_uri(u)))
+    })
 }
 
 /// DER の時刻（UTCTime `YYMMDDHHMMSSZ`・GeneralizedTime `YYYYMMDDHHMMSSZ`）を UNIX 秒にする。
@@ -264,21 +423,11 @@ mod tests {
     use super::*;
 
     fn crl_der(this_update: (i32, u8, u8)) -> Vec<u8> {
-        crl_der_with("crl-test-ca", this_update, None)
-    }
-
-    /// 発行者の commonName・thisUpdate・issuingDistributionPoint の配布点（URI）を指定した失効リスト（DER）。
-    fn crl_der_with(cn: &str, this_update: (i32, u8, u8), idp: Option<&str>) -> Vec<u8> {
         use rcgen::{
-            date_time_ymd, CertificateParams, CertificateRevocationListParams,
-            CrlDistributionPoint, CrlIssuingDistributionPoint, DistinguishedName, DnType, IsCa,
-            Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, SerialNumber,
+            date_time_ymd, CertificateParams, CertificateRevocationListParams, IsCa, Issuer,
+            KeyIdMethod, KeyPair, KeyUsagePurpose, SerialNumber,
         };
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::OrganizationName, "veil-test");
-        dn.push(DnType::CommonName, cn);
-        params.distinguished_name = dn;
         params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let key = KeyPair::generate().unwrap();
@@ -287,12 +436,7 @@ mod tests {
             this_update: date_time_ymd(y, m, d),
             next_update: date_time_ymd(4000, 1, 1),
             crl_number: SerialNumber::from(1u64),
-            issuing_distribution_point: idp.map(|u| CrlIssuingDistributionPoint {
-                distribution_point: CrlDistributionPoint {
-                    uris: vec![u.to_string()],
-                },
-                scope: None,
-            }),
+            issuing_distribution_point: None,
             revoked_certs: Vec::new(),
             key_identifier_method: KeyIdMethod::Sha256,
         }
@@ -302,39 +446,180 @@ mod tests {
         .to_vec()
     }
 
-    /// 配布点で分けた失効リスト（issuingDistributionPoint の distributionPoint）か・発行者・commonName（F-377 の
-    /// 並べ替えの鍵と警告）。壊れた DER と、正しい DER のどこで切っても panic しない（分けたものとして扱う）
+    /// F-379: 証明書の発行者・authority key id・CRL 配布点と、失効リストの発行者・時刻・authority key id・
+    /// issuingDistributionPoint を読み、配布点の URI を比べる。壊れた DER・どこで切った DER でも panic しない
     #[test]
-    fn crl_partition_and_issuer_are_read() {
-        let complete = crl_der_with("crl-part-ca", (2030, 1, 2), None);
-        let scoped = crl_der_with("crl-part-ca", (2030, 1, 2), Some("http://crl.test/p1"));
-        assert!(!parse_crl_partitioned(&complete));
-        assert!(parse_crl_partitioned(&scoped));
-        assert!(parse_crl_partitioned(b""));
-        assert!(parse_crl_partitioned(&[0x30, 0x03, 0x30, 0x01, 0x00]));
-        for der in [&complete, &scoped] {
-            for n in 0..der.len() {
-                let _ = parse_crl_partitioned(&der[..n]);
-                let _ = parse_crl_issuer(&der[..n]).map(name_common_name);
+    fn crl_selection_scopes_are_read() {
+        use rcgen::{
+            date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+            CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope as RcScope,
+            DistinguishedName, DnType, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose,
+            SerialNumber,
+        };
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "crl-sel-ca");
+        ca.distinguished_name = dn;
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_key = KeyPair::generate().unwrap();
+        let akid = ca.key_identifier(&ca_key);
+        let issuer = Issuer::from_params(&ca, &ca_key);
+        let points = |uris: &[&str]| CrlDistributionPoint {
+            uris: uris.iter().map(|s| s.to_string()).collect(),
+        };
+        let leaf = |akid: bool, dps: &[&[&str]]| -> Vec<u8> {
+            let mut p = CertificateParams::new(vec!["leaf.test".to_string()]).unwrap();
+            p.use_authority_key_identifier_extension = akid;
+            p.crl_distribution_points = dps.iter().map(|u| points(u)).collect();
+            p.signed_by(&KeyPair::generate().unwrap(), &issuer)
+                .unwrap()
+                .der()
+                .to_vec()
+        };
+        let crl = |idp: Option<(&[&str], Option<RcScope>)>, next: (i32, u8, u8)| -> Vec<u8> {
+            CertificateRevocationListParams {
+                this_update: date_time_ymd(2030, 1, 2),
+                next_update: date_time_ymd(next.0, next.1, next.2),
+                crl_number: SerialNumber::from(1u64),
+                issuing_distribution_point: idp.map(|(u, scope)| CrlIssuingDistributionPoint {
+                    distribution_point: points(u),
+                    scope,
+                }),
+                revoked_certs: Vec::new(),
+                key_identifier_method: KeyIdMethod::Sha256,
+            }
+            .signed_by(&issuer)
+            .unwrap()
+            .der()
+            .to_vec()
+        };
+
+        // 証明書: 発行者（失効リストと同じ形）・authority key id（あれば発行者の鍵の印）・CRL 配布点
+        let plain = leaf(false, &[]);
+        let full = leaf(true, &[&["http://crl.test/a", "http://crl.test/b"]]);
+        let p = parse_cert_crl_scope(&plain).unwrap();
+        assert_eq!((p.akid, p.crldp), (None, None));
+        let f = parse_cert_crl_scope(&full).unwrap();
+        assert_eq!((f.issuer, f.akid), (p.issuer, Some(&akid[..])));
+        let dps = f.crldp.unwrap();
+
+        // 失効リスト: 発行者・時刻・authority key id・配布点の範囲
+        let complete = crl(None, (2031, 1, 1));
+        assert_eq!(
+            parse_crl_scope(&complete),
+            Some(CrlScope {
+                issuer: p.issuer,
+                this_update: 1_893_542_400,
+                next_update: 1_924_992_000,
+                akid: Some(&akid[..]),
+                idp: None,
+            })
+        );
+        let part = crl(Some((&["http://crl.test/b"], None)), (2060, 3, 4));
+        let s = parse_crl_scope(&part).unwrap();
+        assert_eq!(s.next_update, 2_845_584_000);
+        let idp = s.idp.unwrap();
+        assert!(!idp.only_user && !idp.only_ca);
+        let names = idp.full_name;
+        for (scope, user, ca_only) in [
+            (RcScope::UserCertsOnly, true, false),
+            (RcScope::CaCertsOnly, false, true),
+        ] {
+            let d = crl(Some((&["http://crl.test/b"], Some(scope))), (2031, 1, 1));
+            assert_eq!(
+                parse_crl_scope(&d).unwrap().idp,
+                Some(CrlIdp {
+                    full_name: names,
+                    only_user: user,
+                    only_ca: ca_only
+                })
+            );
+        }
+
+        // 配布点の URI: どれか 1 つが同じなら合う（証明書の 2 つ目・失効リストの 2 つ目・2 つ目の配布点でも）
+        assert!(crldp_matches(dps, names));
+        let other = crl(
+            Some((&["http://crl.test/x", "http://crl.test/a"], None)),
+            (2031, 1, 1),
+        );
+        assert!(crldp_matches(
+            dps,
+            parse_crl_scope(&other).unwrap().idp.unwrap().full_name
+        ));
+        let none = crl(Some((&["http://crl.test/z"], None)), (2031, 1, 1));
+        let z = parse_crl_scope(&none).unwrap().idp.unwrap().full_name;
+        assert!(!crldp_matches(dps, z));
+        let two = leaf(false, &[&["http://crl.test/q"], &["http://crl.test/z"]]);
+        assert!(crldp_matches(
+            parse_cert_crl_scope(&two).unwrap().crldp.unwrap(),
+            z
+        ));
+
+        // 手で組んだ DER（長さは 127 まで）
+        let tlv = |tag: u8, body: &[u8]| [&[tag, body.len() as u8][..], body].concat();
+        // reasons・cRLIssuer のある配布点は合わない（URI は同じ）
+        let dpn = tlv(0xa0, &tlv(0xa0, &tlv(0x86, b"http://crl.test/z")));
+        for extra in [&[0x81, 0x02, 0x05, 0x60][..], &[0xa2, 0x00], &[]] {
+            let dp = tlv(0x30, &[&dpn[..], extra].concat());
+            assert_eq!(crldp_matches(&dp, z), extra.is_empty());
+        }
+        // URI でない名前は比べない
+        assert!(!crldp_matches(dps, &tlv(0x82, b"a")));
+        // issuingDistributionPoint: 配布点の名前が無い・発行者からの相対の名前・理由・間接・属性証明書は断る
+        assert!(parse_idp(&tlv(0x30, &dpn)).is_some());
+        for bad in [
+            Vec::new(),
+            tlv(0x81, &[0xff]),
+            tlv(0xa0, &tlv(0xa1, b"")),
+            [&dpn[..], &[0x83, 0x02, 0x05, 0x60]].concat(),
+            [&dpn[..], &[0x84, 0x01, 0xff]].concat(),
+            [&dpn[..], &[0x85, 0x01, 0xff]].concat(),
+            [&dpn[..], &[0x81, 0x01, 0x01]].concat(),
+            [&dpn[..], &[0x81]].concat(),
+        ] {
+            assert_eq!(parse_idp(&tlv(0x30, &bad)), None, "{bad:02x?}");
+        }
+
+        // authority key id: 鍵の印が無い（発行者とシリアルだけ）・壊れている
+        assert_eq!(key_identifier(&tlv(0x30, &tlv(0x82, &[1]))), Some(None));
+        assert_eq!(
+            key_identifier(&tlv(0x30, &tlv(0x80, &[7, 8]))),
+            Some(Some(&[7u8, 8][..]))
+        );
+        assert_eq!(key_identifier(&tlv(0x04, &[1])), None);
+        assert_eq!(key_identifier(&[0x30, 0x02, 0x80, 0x05]), None);
+
+        // 壊れた拡張を持つ証明書・失効リストは「拡張が無い」と読まずに断る（authority key id の値の SEQUENCE を壊す）
+        let at = |d: &[u8]| d.windows(3).position(|w| w == OID_AKID).unwrap();
+        for (der, is_crl) in [(&full, false), (&complete, true)] {
+            let mut d = der.clone();
+            let i = at(&d) + 5; // OID の 3 バイト・OCTET STRING のタグと長さの後ろ
+            assert_eq!(d[i], 0x30);
+            d[i] = 0x31;
+            if is_crl {
+                assert_eq!(parse_crl_scope(&d), None);
+            } else {
+                assert_eq!(parse_cert_crl_scope(&d), None);
             }
         }
-        let issuer = parse_crl_issuer(&scoped).unwrap();
-        assert_eq!(parse_crl_issuer(&complete), Some(issuer));
-        assert_eq!(name_common_name(issuer).as_deref(), Some("crl-part-ca"));
-        let other = crl_der_with("crl-part-other", (2030, 1, 2), None);
-        assert_ne!(parse_crl_issuer(&other), Some(issuer));
-        // ログの表示（警告の発行者の名前）: 制御の文字は `?`、64 文字を超えれば切って `...`
-        let hostile = format!("evil\n\u{1b}[31m{}", "x".repeat(80));
-        let der = crl_der_with(&hostile, (2030, 1, 2), None);
-        let raw = name_common_name(parse_crl_issuer(&der).unwrap()).unwrap();
-        assert_eq!(raw, hostile);
-        assert_eq!(log_label(&raw), format!("evil??[31m{}...", "x".repeat(54)));
-        assert_eq!(
-            log_label("a\r\tb\u{7f}\u{80}\u{9f}c\u{a0}"),
-            "a??b???c\u{a0}"
-        );
-        assert_eq!(log_label(&"y".repeat(64)), "y".repeat(64));
-        assert_eq!(log_label(""), "");
+
+        // 壊れた DER・どこで切っても panic せず、切った DER は読めない
+        assert_eq!(parse_cert_crl_scope(b""), None);
+        assert_eq!(parse_crl_scope(&[0x30, 0x03, 0x30, 0x01, 0x00]), None);
+        for der in [&plain, &full, &two] {
+            for n in 0..der.len() {
+                assert_eq!(parse_cert_crl_scope(&der[..n]), None);
+            }
+        }
+        for der in [&complete, &part, &other] {
+            for n in 0..der.len() {
+                assert_eq!(parse_crl_scope(&der[..n]), None);
+            }
+        }
+        for n in 0..dps.len() {
+            let _ = crldp_matches(&dps[..n], names);
+        }
     }
 
     /// 失効リストの thisUpdate（v2 の version の後ろ。2050 年より前は UTCTime、以降は GeneralizedTime）と、
