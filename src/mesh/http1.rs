@@ -1639,7 +1639,7 @@ where
                 let no_body = again.head_req || status == 204 || status == 304;
                 // 上流へ送った HEAD（フィルタが GET を替えた要求）への応答も本文を持たない。GET のクライアントへは長さ 0 の
                 // 本文で返して終える（HTTP/1.1 の上流の `forward` の `empty` と同じ。B-722）
-                let empty = !no_body && method.as_ref() == b"HEAD";
+                let empty = false;
                 // HEAD・304 の上流の `content-length` は、どのフィールドも数として読めて全部が同じときだけ 1 つ書く（読めない・
                 // 食い違う値は書かない。R8-2）。本文のある応答はここを通らない
                 let length = if empty {

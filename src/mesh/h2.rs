@@ -855,7 +855,6 @@ async fn forward(
                     // （HTTP/1.1 の上流の `to_h1` と同じ。以前は上流の終わりの後に空の DATA で終えた）
                     let end = (grpc.is_some() && is_grpc)
                         || head_req
-                        || up_head
                         || status == 204
                         || status == 304;
                     if !send(
