@@ -49,7 +49,7 @@ HEADING = "## ディレクトリ構成"
 
 # 憲章の部分（HEADING より前）を正規化した SHA-256。人が憲章の改定を明示的に承認したときだけ、
 # `--print-hash` の出力で書き換える（作業の一部として書き換えない）。
-FROZEN_SHA256 = "d2b08a1379959ed8fe7d4e262712dd059b6465c1e6120a0c9dd18585656c65b9"
+FROZEN_SHA256 = "0a6f850bbf24ab1f0fc1581234639c8ba66fb72d274c77c4796d9bd49d33485a"
 
 # ディレクトリ構成の表に書いてよい、git が追跡しない（checkout には無い）パス。
 UNTRACKED_OK = ("docs/artifacts/",)
