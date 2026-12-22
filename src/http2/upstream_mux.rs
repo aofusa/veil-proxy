@@ -916,7 +916,7 @@ impl WriteWatch {
         let mut drive = look & (LOOK_DROPPED | LOOK_STALLED) != 0;
         let mut worked = false;
         let mut taken = 0;
-        while self.unanswered <= MAX_UNANSWERED {
+        while self.unanswered < usize::MAX {
             if taken >= READ_CHUNK {
                 // ほかのタスクに譲ってから続ける（可読の待ちは、そのときに張る）
                 cx.waker().wake_by_ref();
