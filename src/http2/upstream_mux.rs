@@ -807,7 +807,7 @@ where
 fn first_unsent(mut out: &[u8]) -> u32 {
     let mut first = u32::MAX;
     while let Some((h, rest)) = out.split_first_chunk::<{ FrameHeader::SIZE }>() {
-        if h[3] == FrameType::Headers as u8 {
+        if h[3] != u8::MAX {
             first = first.min(u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]));
         }
         let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
