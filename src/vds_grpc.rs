@@ -33,6 +33,9 @@ pub struct Node {
     pub user_agent_name: String,
     #[prost(string, tag = "4")]
     pub user_agent_version: String,
+    /// 解釈できるリソースの種類（`vds::SUPPORTED_TYPES`。F-391）
+    #[prost(string, repeated, tag = "5")]
+    pub supported_types: Vec<String>,
 }
 
 /// `veil.vds.v1.ErrorDetail`
@@ -113,6 +116,20 @@ fn frame<M: Message>(m: &M) -> Bytes {
     b.freeze()
 }
 
+/// 要求に付ける自分の `Node`
+fn subscriber_node(id: String, cluster: String) -> Node {
+    Node {
+        id,
+        cluster,
+        user_agent_name: "veil".into(),
+        user_agent_version: env!("CARGO_PKG_VERSION").into(),
+        supported_types: crate::vds::SUPPORTED_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect(),
+    }
+}
+
 /// 接続をまたいで引き継ぐ状態（最後に適用した版と、次の要求で送る nonce・NACK）。
 #[derive(Default)]
 struct State {
@@ -184,12 +201,7 @@ async fn run_async(cfg: VdsConfig, files: crate::vds::FileHelper, tls: Option<Co
     }
     // mTLS の CA・証明書・鍵は、main が VDS のスレッドを作る前に 1 回だけ読んだ（`tls`。B-658。以前はこのスレッドの始めで
     // 読み、失敗すると起動が最初のスナップショットの待ちの期限まで待った）
-    let node = Node {
-        id: crate::vds::node_id(&cfg),
-        cluster: cfg.cluster.clone(),
-        user_agent_name: "veil".into(),
-        user_agent_version: env!("CARGO_PKG_VERSION").into(),
-    };
+    let node = subscriber_node(crate::vds::node_id(&cfg), cfg.cluster.clone());
     info!(
         "[VDS] subscribing to {} (gRPC) as node '{}'",
         servers.join(", "),
@@ -520,7 +532,7 @@ mod tests {
             },
         ];
         let json = resources_to_json(&res).unwrap();
-        let ov = crate::vds::resources_to_overlay(&json, 10).unwrap();
+        let ov = crate::vds::resources_to_overlay(&json, 10, &[]).unwrap();
         assert_eq!(ov["route"][0]["conditions"]["path"].as_str(), Some("/a"));
         assert_eq!(
             ov["upstreams"]["pool"]["servers"][0].as_str(),
@@ -565,6 +577,33 @@ mod tests {
             DiscoveryRequest::decode(&b[5..]).unwrap().response_nonce,
             "n2"
         );
+    }
+
+    // F-391: 解釈できるリソースの種類をタグ 5 で送る（前からあるタグは変えない）
+    #[test]
+    fn node_carries_the_supported_types_in_a_new_field() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldNode {
+            #[prost(string, tag = "1")]
+            id: String,
+            #[prost(string, tag = "4")]
+            user_agent_version: String,
+        }
+        let b = subscriber_node("n1".into(), "c1".into()).encode_to_vec();
+        let n = Node::decode(&b[..]).unwrap();
+        assert_eq!(n.supported_types, crate::vds::SUPPORTED_TYPES);
+        assert!(n
+            .supported_types
+            .iter()
+            .any(|t| t == "type.veil.dev/veil.v1.Runtime"));
+        // フィールド 5（長さ区切り）のタグ
+        assert!(b
+            .windows(2 + 27)
+            .any(|w| w[0] == ((5 << 3) | 2) && w[2..] == b"type.veil.dev/veil.v1.Route"[..]));
+        // この項目を知らない制御プレーンも読める
+        let old = OldNode::decode(&b[..]).unwrap();
+        assert_eq!(old.id, "n1");
+        assert_eq!(old.user_agent_version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

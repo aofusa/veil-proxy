@@ -31,7 +31,7 @@
 | `[logging]` | `flush_interval_ms` | `1000` | フラッシュ間隔（ミリ秒） |
 | `[logging]` | `app_file_path` | なし（標準出力） | アプリ本体ログ（INFO/WARN/DEBUG）の出力先パス |
 | `[logging]` | `error_file_path` | なし（標準エラー出力） | エラーログ（ERROR）の出力先パス |
-| `[vds]` | `enabled` | `false` | 制御プレーンからルート・アップストリームを受け取る（[VDS](vds.md)を参照） |
+| `[vds]` | `enabled` | `false` | 制御プレーンからルート・アップストリームと、許した実行時の値を受け取る（[VDS](vds.md)を参照） |
 | `[acme]` | `enabled` | `false` | 証明書の自動発行・更新（[ACME](acme.md)を参照） |
 | `[prometheus]` | `enabled` | `false` | Prometheusメトリクスを有効化 |
 | `[prometheus]` | `path` | `"/__metrics"` | メトリクスエンドポイントパス |
@@ -608,9 +608,9 @@ enable_secure_redirect = false      # 平文で配信する（既定は HTTPS �
 
 ## VDS（`[vds]`）
 
-制御プレーンから配信されるルートとアップストリーム。キー: `enabled`・`server`・`servers`・`transport`・`keepalive_secs`・`node_id`・`cluster`・
+制御プレーンから配信されるルート・アップストリームと、`runtime_keys` で許した実行時の値。キー: `enabled`・`server`・`servers`・`transport`・`keepalive_secs`・`node_id`・`cluster`・
 `token_file`・`ca_cert`・`client_cert`・`client_key`・`poll_timeout_secs`・`retry_initial_ms`・`retry_max_ms`・`max_response_bytes`・
-`max_resources`・`initial_fetch_timeout_ms`。`vds` feature（`full` に含まれる）が必要です。
+`max_resources`・`initial_fetch_timeout_ms`・`runtime_keys`。`vds` feature（`full` に含まれる）が必要です。
 優先順位は `config.toml` < VDS < `VEIL_OVERRIDE_<n>` < `--override` です。詳細は [VDS](vds.md)。
 
 ## ACME（`[acme]`）

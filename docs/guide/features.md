@@ -67,7 +67,7 @@
 - **Prometheus Metrics**: Export request counts, latency, active connections, upstream health, circuit breaker state, connection pool stats, gRPC/WASM durations, etc. via metrics endpoint (requires configuration, disabled by default); runtime enable/disable without restart
 - **OpenTelemetry (OTLP/HTTP)**: Push Prometheus metrics to any OTLP-compatible collector (Grafana Tempo, Jaeger, etc.) via a dedicated std thread — fully tokio-free (requires `opentelemetry` feature)
 
-- **VDS (Veil Discovery Service)**: a control plane pushes routes and upstreams with xDS-style long polling, versions and ACK/NACK; applied through the normal hot-reload path (requires `vds`, included in `full*`; see [VDS](vds.md))
+- **VDS (Veil Discovery Service)**: a control plane pushes routes, upstreams and the runtime values that the node allows with xDS-style long polling, versions and ACK/NACK; applied through the normal hot-reload path (requires `vds`, included in `full*`; see [VDS](vds.md))
 - **ACME**: automatic issuance and renewal of TLS certificates over HTTP-01 (Let's Encrypt etc.) with a temporary self-signed certificate at first start and zero-downtime hot reload (requires `acme`, included in `full*`; see [ACME](acme.md))
 
 ### Security

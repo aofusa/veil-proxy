@@ -23,7 +23,7 @@ HTTP/1.1・HTTP/2（TLS / h2c）・HTTP/3（QUIC）・gRPC・WebSocket・生の 
   ヘルスチェック、サーキットブレーカー、リトライ、レスポンス圧縮、プロキシキャッシュ、
   バッファリング、ヘッダーの書き換えなどがあります。
 - **拡張性** — 全プロトコルで Proxy-Wasm フィルタ（Wasmtime）。
-- **動的設定** — [VDS](../guide/ja/vds.md) で制御プレーンからルート・アップストリームを配信（xDS 方式のロングポーリング・ACK/NACK）、
+- **動的設定** — [VDS](../guide/ja/vds.md) で制御プレーンからルート・アップストリームと、許した実行時の値を配信（xDS 方式のロングポーリング・ACK/NACK）、
   組み込みの [ACME](../guide/ja/acme.md) で証明書を自動発行・更新（HTTP-01、Let's Encrypt）。
 - **組み込み可能** — veil を[ライブラリ](../guide/ja/library.md)として使い、同じ io_uring データプレーン上で Rust（マクロ・OpenAPI・tower・GraphQL・WebSocket・multipart・L4 ハンドラ）・
   C（`libveil`）・Python（FastAPI 互換・ASGI）の API サーバを書けます。ヘルパーのパッケージ `veil-proxy-kit`・`veil-api-kit` と

@@ -10,7 +10,12 @@
         "id": { "type": "string", "description": "[vds] node_id (the host name when empty)." },
         "cluster": { "type": "string", "description": "[vds] cluster." },
         "user_agent_name": { "type": "string", "const": "veil" },
-        "user_agent_version": { "type": "string", "description": "veil version." }
+        "user_agent_version": { "type": "string", "description": "veil version." },
+        "supported_types": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "@type values this veil understands. veil rejects a whole snapshot that contains any other type. When absent, veil understands only Route and Upstream."
+        }
       },
       "required": ["id"],
       "additionalProperties": true
@@ -49,6 +54,30 @@
       "required": ["@type", "name"],
       "additionalProperties": true
     },
+    "RuntimeResource": {
+      "type": "object",
+      "description": "Runtime values, nested like the TOML. At most one per snapshot. Every key must also be listed in [vds] runtime_keys of the node; any other key rejects the snapshot. A delivered value replaces the whole value of the key; a key that is absent has the node's local value. null values are dropped. A 'name' field is ignored.",
+      "properties": {
+        "@type": { "const": "type.veil.dev/veil.v1.Runtime" },
+        "name": { "type": "string" },
+        "security": {
+          "type": "object",
+          "properties": {
+            "blocked_ips": { "type": "array", "items": { "type": "string" }, "description": "IP addresses and CIDR ranges." },
+            "path_normalization": { "enum": ["off", "base", "merge_slashes"] },
+            "escaped_slashes": { "enum": ["keep", "reject", "unescape"] }
+          },
+          "additionalProperties": false
+        },
+        "prometheus": {
+          "type": "object",
+          "properties": { "enabled": { "type": "boolean" } },
+          "additionalProperties": false
+        }
+      },
+      "required": ["@type"],
+      "additionalProperties": false
+    },
     "DiscoveryRequest": {
       "type": "object",
       "properties": {
@@ -74,7 +103,8 @@
           "items": {
             "oneOf": [
               { "$ref": "#/$defs/RouteResource" },
-              { "$ref": "#/$defs/UpstreamResource" }
+              { "$ref": "#/$defs/UpstreamResource" },
+              { "$ref": "#/$defs/RuntimeResource" }
             ]
           }
         }

@@ -1,7 +1,7 @@
 //! VDS（Veil Discovery Service）の参照制御プレーン（F-04 / F-199）。
 //!
-//! スナップショット（veil の config.toml と同じ書式の `[[route]]` と `[upstreams.<name>]` だけを書いた TOML）を
-//! 監視し、変わったら配信する。xDS の State-of-the-World と同じ意味論（version_info・nonce・ACK/NACK）で、
+//! スナップショット（veil の config.toml と同じ書式の `[[route]]` と `[upstreams.<name>]`、実行時の値の
+//! `[runtime.<表>]`〈F-391〉だけを書いた TOML）を監視し、変わったら配信する。xDS の State-of-the-World と同じ意味論（version_info・nonce・ACK/NACK）で、
 //! 1 つのポートに次を載せる（HTTP/1.1・h2c、`--tls-cert`/`--tls-key` で TLS）:
 //!
 //! - gRPC `veil.vds.v1.VeilDiscoveryService/StreamSnapshots`（双方向ストリーム。版が変わったらすぐ押し出す）
@@ -37,6 +37,7 @@ use pb::veil_discovery_service_server::{VeilDiscoveryService, VeilDiscoveryServi
 const TYPE_SNAPSHOT: &str = "type.veil.dev/veil.v1.Snapshot";
 const TYPE_ROUTE: &str = "type.veil.dev/veil.v1.Route";
 const TYPE_UPSTREAM: &str = "type.veil.dev/veil.v1.Upstream";
+const TYPE_RUNTIME: &str = "type.veil.dev/veil.v1.Runtime";
 
 /// 現在の版。
 #[derive(Clone, Default)]
@@ -207,6 +208,13 @@ fn load(path: &str) -> Result<Option<(Vec<u8>, Snapshot)>, String> {
             o.insert("name".into(), json!(name));
             resources.push(v);
         }
+    }
+    // F-391: `[runtime.security] blocked_ips = [...]` を Runtime の 1 個のリソースにする（空の `[runtime]` は、値の無い
+    // Runtime。ルートも上流も書かないスナップショットを「全部空」にしない）
+    if let Some(rt) = doc.get("runtime") {
+        let mut v = serde_json::to_value(rt).map_err(|e| e.to_string())?;
+        v.as_object_mut().ok_or("runtime must be a table")?.insert("@type".into(), json!(TYPE_RUNTIME));
+        resources.push(v);
     }
     let version: String = Sha256::digest(&raw).iter().take(8).map(|b| format!("{:02x}", b)).collect();
     Ok(Some((raw, Snapshot { version, resources })))

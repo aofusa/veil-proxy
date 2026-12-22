@@ -21,7 +21,7 @@ HTTP/1.1, HTTP/2 (TLS and h2c), HTTP/3 (QUIC), gRPC, WebSocket and raw TCP/UDP (
 - **Proxy features** — path/host/header routing, load balancing, health checks, circuit
   breaker, retries, response compression, proxy cache, buffering, header rewriting.
 - **Extensible** — Proxy-Wasm filters (Wasmtime) on every protocol.
-- **Dynamic** — [VDS](docs/guide/vds.md) pushes routes and upstreams from a control plane (xDS-style long polling,
+- **Dynamic** — [VDS](docs/guide/vds.md) pushes routes, upstreams and allowed runtime values from a control plane (xDS-style long polling,
   ACK/NACK), and built-in [ACME](docs/guide/acme.md) issues and renews certificates (HTTP-01, Let's Encrypt).
 - **Embeddable** — use veil as a [library](docs/guide/library.md) to write API servers in Rust (macros, OpenAPI,
   tower, GraphQL, WebSocket, multipart, L4 handlers), C (`libveil`) or Python (FastAPI-compatible, ASGI) on the same
