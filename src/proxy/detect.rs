@@ -92,6 +92,14 @@ impl<S: AsyncReadRent + Unpin> AsyncReadRent for BufferedStream<S> {
         self.inner.read(buf).await
     }
 
+    /// 中の接続のとおり（先読みの残りがあれば、待たずに返る `read` でそれを返す。B-769）
+    async fn read_ready<T: IoBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
+        if self.buffer.is_some() {
+            return self.read(buf).await;
+        }
+        self.inner.read_ready(buf).await
+    }
+
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
         // 現在の実装では readv は使用しないため、バッファがある場合は未サポート
         if self.buffer.is_some() {

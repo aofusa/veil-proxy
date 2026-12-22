@@ -793,7 +793,34 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         self.decrypts_in_user_space().then_some(&mut self.inner)
     }
 
-    async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
+    #[inline]
+    fn read<T: IoBufMut>(
+        &mut self,
+        buf: T,
+    ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
+        self.read_plaintext::<true, T>(buf)
+    }
+
+    #[inline]
+    fn read_ready<T: IoBufMut>(
+        &mut self,
+        buf: T,
+    ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
+        self.read_plaintext::<false, T>(buf)
+    }
+
+    async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
+        // IoVec stub のため未サポート
+        (Err(io::Error::other("readv not supported")), buf)
+    }
+}
+
+impl SimpleTlsServerStream {
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
+    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
+        &mut self,
+        mut buf: T,
+    ) -> crate::runtime::io::BufResult<usize, T> {
         if !self.held.is_empty() {
             // F-322: 溜めた応答を先に送る（溜めない読み書きが続いた。まれなので Box に入れてフューチャを太らせない）
             if let Err(e) = Box::pin(self.flush_held()).await {
@@ -889,6 +916,12 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
+                    if !WAIT {
+                        if let Some(conn) = self.conn.as_mut() {
+                            crate::tls_writev::answer_records_now(fd, conn);
+                        }
+                        return (Err(io::ErrorKind::WouldBlock.into()), buf);
+                    }
                     if let Err(e) = self.inner.readable().await {
                         return (Err(e), buf);
                     }
@@ -896,11 +929,6 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
                 Err(e) => return (Err(e), buf),
             }
         }
-    }
-
-    async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
-        // IoVec stub のため未サポート
-        (Err(io::Error::other("readv not supported")), buf)
     }
 }
 
@@ -1011,7 +1039,34 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
         true
     }
 
-    async fn read<T: IoBufMut>(&mut self, mut buf: T) -> crate::runtime::io::BufResult<usize, T> {
+    #[inline]
+    fn read<T: IoBufMut>(
+        &mut self,
+        buf: T,
+    ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
+        self.read_plaintext::<true, T>(buf)
+    }
+
+    #[inline]
+    fn read_ready<T: IoBufMut>(
+        &mut self,
+        buf: T,
+    ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
+        self.read_plaintext::<false, T>(buf)
+    }
+
+    async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
+        // IoVec stub のため未サポート
+        (Err(io::Error::other("readv not supported")), buf)
+    }
+}
+
+impl SimpleTlsClientStream {
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
+    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
+        &mut self,
+        mut buf: T,
+    ) -> crate::runtime::io::BufResult<usize, T> {
         // ドレインバッファがあれば優先的に返す
         if !self.drained_buffer.is_empty() {
             let len = std::cmp::min(self.drained_buffer.len(), buf.bytes_total());
@@ -1092,6 +1147,10 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
+                    if !WAIT {
+                        crate::tls_writev::answer_records_now(fd, &mut self.conn);
+                        return (Err(io::ErrorKind::WouldBlock.into()), buf);
+                    }
                     if let Err(e) = self.inner.readable().await {
                         return (Err(e), buf);
                     }
@@ -1099,11 +1158,6 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
                 Err(e) => return (Err(e), buf),
             }
         }
-    }
-
-    async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
-        // IoVec stub のため未サポート
-        (Err(io::Error::other("readv not supported")), buf)
     }
 }
 

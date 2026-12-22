@@ -44,6 +44,16 @@ impl AsyncReadRent for UpIo {
         }
     }
 
+    /// 中の接続のとおり（B-769）
+    async fn read_ready<T: IoBufMut>(&mut self, buf: T) -> BufResult<usize, T> {
+        match self {
+            UpIo::Plain(s) => s.read_ready(buf).await,
+            UpIo::Tls(s) => s.read_ready(buf).await,
+            #[cfg(feature = "mesh-linkerd")]
+            UpIo::Tracked(s, _) => s.read_ready(buf).await,
+        }
+    }
+
     /// 中の接続のとおり（B-612）
     #[inline]
     fn reads_may_complete_inline(&self) -> bool {

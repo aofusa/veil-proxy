@@ -233,8 +233,10 @@ where
     // ストリームがあって待つときだけ 1 秒のタイマーを 1 本張って使い回す（I/O・要求ごとにタイマーを張らない）。
     let mut recv_sweep = std::pin::pin!(None::<crate::runtime::time::Sleep>);
     let mut stalled: Vec<u32> = Vec::new();
+    // 平文の出なかった読み取りの数（下の 4。ユーザー空間の TLS だけが数える。B-769）
+    let mut quiet_reads = 0u8;
 
-    loop {
+    'lap: loop {
         // 1. 各ストリームのレスポンスを送出（HPACK エンコードは送信順にここでのみ行う）。
         drive_h2_streams(conn, &mut streams, &mut drive_scratch).await?;
         // 2. 1 イテレーション 1 回のフラッシュ（複数ストリームの write_buf 合流を 1 回で送出）。
@@ -448,82 +450,100 @@ where
         // 4. 入力取得 / 待機。
         //
         // (a) TLS 復号済み平文がストリーム内部に滞留している場合は POLLIN では通知されないため、
-        //     待機せず `fill_read_buf` で能動的に読み出して再ループする（さもないと既読データが
+        //     待機せず `fill_read_buf_ready` で能動的に読み出して再ループする（さもないと既読データが
         //     残ったまま POLLIN を待ってデッドロック / CPU スピンする）。
         // (b) 本周でフレームを処理した場合（WINDOW_UPDATE で送信ウィンドウが回復した等）は待機せず
         //     drive へ戻り、回復したウィンドウで pending_body を直ちに送出する。
         // (c) それ以外（idle / `read_buf` 内の分割フレーム待ち）は `select2` で待機する。分割フレーム
         //     の続きは POLLIN で発火し、タスク出力は notify で発火する（Notify は取りこぼさない）。
-        let need_fill = if conn.has_stream_buffered_read_data() {
-            true
-        } else if processed_any {
-            // 進捗ありだが追加入力はまだ。drive へ戻る（fill しない）。
-            continue;
-        } else if streams.is_empty() && !conn.has_partial_frame() && conn.has_no_streams() {
-            // 処理中のストリームも分割フレームの続きも無い＝次の要求を待っているだけ（本文を溜めている
-            // 途中のストリームがあればここに来ない。B-274）。
-            // アイドルタイムアウト（B-119: 以前は無期限に待っていた）と graceful shutdown
-            // （F-187: `expire_idle_timeouts` で即座に満了）で GOAWAY を送って閉じる。
-            match timeout_idle(
-                IDLE_TIMEOUT,
-                true,
-                h2_select_readable_or_notify(conn.raw_fd(), &notify),
-            )
-            .await
-            {
-                Ok(readable) => readable,
-                Err(_) => {
-                    conn.close_with_goaway(http2::Http2ErrorCode::NoError, b"")
-                        .await;
-                    break;
+        'wait: loop {
+            let need_fill = if conn.has_stream_buffered_read_data() {
+                true
+            } else if processed_any {
+                // 進捗ありだが追加入力はまだ。drive へ戻る（fill しない）。
+                continue 'lap;
+            } else if streams.is_empty() && !conn.has_partial_frame() && conn.has_no_streams() {
+                // 処理中のストリームも分割フレームの続きも無い＝次の要求を待っているだけ（本文を溜めている
+                // 途中のストリームがあればここに来ない。B-274）。
+                // アイドルタイムアウト（B-119: 以前は無期限に待っていた）と graceful shutdown
+                // （F-187: `expire_idle_timeouts` で即座に満了）で GOAWAY を送って閉じる。
+                match timeout_idle(
+                    IDLE_TIMEOUT,
+                    true,
+                    h2_select_readable_or_notify(conn.raw_fd(), &notify),
+                )
+                .await
+                {
+                    Ok(readable) => readable,
+                    Err(_) => {
+                        conn.close_with_goaway(http2::Http2ErrorCode::NoError, b"")
+                            .await;
+                        break 'lap;
+                    }
                 }
-            }
-        } else {
-            // 処理中のストリームがある: 可読 or notify を待つ。可読なら fill する。
-            // 見回りは受信中のストリームか、応答をフロー制御で送れないストリーム（B-487）があるときだけ
-            // （応答を返しているだけならタイマーを張らない）
-            if recv_sweep.is_none() && (drive_scratch.send_blocked || conn.has_receiving_streams())
-            {
-                recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
-            }
-            match h2_select_readable_notify_or_sweep(
-                conn.raw_fd(),
-                &notify,
-                recv_sweep.as_mut().as_pin_mut(),
-            )
-            .await
-            {
-                H2Wake::Readable => true,
-                H2Wake::Notify => false,
-                H2Wake::Sweep => {
-                    recv_sweep.set(None);
-                    h2_reset_stalled_streams(conn, &mut streams, &mut stalled, &mut drive_scratch)
+            } else {
+                // 処理中のストリームがある: 可読 or notify を待つ。可読なら fill する。
+                // 見回りは受信中のストリームか、応答をフロー制御で送れないストリーム（B-487）があるときだけ
+                // （応答を返しているだけならタイマーを張らない）
+                if recv_sweep.is_none()
+                    && (drive_scratch.send_blocked || conn.has_receiving_streams())
+                {
+                    recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
+                }
+                match h2_select_readable_notify_or_sweep(
+                    conn.raw_fd(),
+                    &notify,
+                    recv_sweep.as_mut().as_pin_mut(),
+                )
+                .await
+                {
+                    H2Wake::Readable => true,
+                    H2Wake::Notify => false,
+                    H2Wake::Sweep => {
+                        recv_sweep.set(None);
+                        h2_reset_stalled_streams(
+                            conn,
+                            &mut streams,
+                            &mut stalled,
+                            &mut drive_scratch,
+                        )
                         .await?;
-                    continue;
+                        continue 'lap;
+                    }
                 }
-            }
-        };
+            };
 
-        if need_fill {
-            match conn.fill_read_buf().await {
-                Ok(_) => {}
-                Err(Http2Error::ConnectionClosed) => break,
-                Err(Http2Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(Http2Error::Io(ref e)) if is_connection_closed_error(e) => {
-                    debug!(
-                        "[HTTP/2] Connection closed by client (expected): {} (client: {})",
-                        e,
-                        client.ip()
-                    );
-                    break;
-                }
-                Err(e) => {
-                    let _ = conn
-                        .send_goaway(e.error_code(), e.to_string().as_bytes())
-                        .await;
-                    return Err(e);
+            if need_fill {
+                // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
+                match conn.fill_read_buf_ready().await {
+                    Ok(_) => {}
+                    Err(Http2Error::ConnectionClosed) => break 'lap,
+                    Err(Http2Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // 平文が出ていないのでストリームの状態は変わっていない: 1〜3 を通らずに待ちへ戻る
+                        if conn.reads_may_complete_inline() {
+                            quiet_reads = quiet_reads.wrapping_add(1);
+                            if !quiet_reads.is_multiple_of(http2::QUIET_READS_PER_LAP) {
+                                continue 'wait;
+                            }
+                        }
+                    }
+                    Err(Http2Error::Io(ref e)) if is_connection_closed_error(e) => {
+                        debug!(
+                            "[HTTP/2] Connection closed by client (expected): {} (client: {})",
+                            e,
+                            client.ip()
+                        );
+                        break 'lap;
+                    }
+                    Err(e) => {
+                        let _ = conn
+                            .send_goaway(e.error_code(), e.to_string().as_bytes())
+                            .await;
+                        return Err(e);
+                    }
                 }
             }
+            break;
         }
     }
 
@@ -5945,5 +5965,171 @@ mod connect_gate_tests {
                 "the 65th acquirer must resume after a slot is released"
             );
         });
+    }
+}
+
+/// B-769: クライアントが平文の出ない TLS のレコード（KeyUpdate）だけを送った接続でも、要求のタスクが後から返した応答を送る
+#[cfg(all(test, unix, feature = "http2"))]
+mod b769_tests {
+    use super::*;
+    use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder, FrameHeader};
+    use crate::http2::hpack::HpackEncoder;
+    use crate::http2::settings::defaults;
+    use crate::pool::idle_tls_test_util as util;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::rc::Rc;
+
+    type Pending = Rc<
+        RefCell<
+            Vec<(
+                crate::stream_channel::Sender<H2RespMsg>,
+                crate::stream_channel::Notify,
+            )>,
+        >,
+    >;
+
+    /// 要求を受けても応答せず、応答の送信端を試験へ渡すサービス
+    struct Held(Pending);
+
+    impl H2Service for Held {
+        fn streaming_plan<S>(
+            &self,
+            _conn: &http2::Http2Connection<S>,
+            _stream_id: u32,
+            _client_ip: &str,
+            _client_socket_addr: SocketAddr,
+        ) -> H2StreamPlan
+        where
+            S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+        {
+            H2StreamPlan::BUFFERED
+        }
+
+        fn spawn(
+            &self,
+            _ctx: H2RequestCtx,
+            _req_rx: Option<crate::stream_channel::Receiver<Bytes>>,
+            resp_tx: crate::stream_channel::Sender<H2RespMsg>,
+            notify: crate::stream_channel::Notify,
+        ) {
+            self.0.borrow_mut().push((resp_tx, notify));
+        }
+    }
+
+    fn read_frame(s: &mut impl Read, dec: &mut FrameDecoder) -> Frame {
+        let mut h = [0u8; FrameHeader::SIZE];
+        s.read_exact(&mut h).unwrap();
+        let header = dec.decode_header(&h).unwrap();
+        let mut payload = vec![0u8; header.length as usize];
+        s.read_exact(&mut payload).unwrap();
+        dec.decode(&header, &payload).unwrap()
+    }
+
+    /// 要求 → （veil が要求を受けた）→ クライアントの KeyUpdate だけ → （veil が読み終えた）→ 応答、を同じ接続で 2 回。
+    /// 以前は読み取りの中で次の平文を待ち、応答を書かなかった
+    #[test]
+    // 理由付き allow: テスト用の同期クライアントのスレッド（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b769_response_is_written_after_a_client_key_update() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const ROUNDS: u32 = 2;
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let (answered_tx, answered_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut tls = rustls::StreamOwned::new(client, sock);
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            let mut dec = FrameDecoder::new(1 << 20);
+            let mut hpack = HpackEncoder::new(4096);
+            let mut out = defaults::CONNECTION_PREFACE.to_vec();
+            out.extend_from_slice(&enc.encode_settings(&[], false));
+            for round in 0..ROUNDS {
+                let id = 1 + 2 * round;
+                let block = hpack
+                    .encode(&[
+                        (b":method", b"GET", false),
+                        (b":scheme", b"https", false),
+                        (b":authority", b"localhost", false),
+                        (b":path", b"/", false),
+                    ])
+                    .unwrap();
+                enc.encode_headers_into(&mut out, id, &block, true, true, None);
+                tls.write_all(&out).unwrap();
+                tls.flush().unwrap();
+                out.clear();
+                // veil が要求を受けてから、KeyUpdate だけを送る
+                go_rx.recv().unwrap();
+                tls.conn.refresh_traffic_keys().unwrap();
+                tls.flush().unwrap();
+                sent_tx.send(()).unwrap();
+                loop {
+                    if let Frame::Headers { stream_id, .. } = read_frame(&mut tls, &mut dec) {
+                        assert_eq!(stream_id, id);
+                        break;
+                    }
+                }
+                answered_tx.send(()).unwrap();
+            }
+            tls
+        });
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        crate::runtime::block_on(async move {
+            let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let fd = ours.as_raw_fd();
+            let pending = Pending::default();
+            let svc = Held(pending.clone());
+            crate::runtime::spawn(async move {
+                let mut conn = http2::Http2Connection::new(
+                    ServerTls::for_test(ours, server),
+                    http2::Http2Settings::default(),
+                );
+                conn.handshake().await.expect("handshake");
+                let mut metric = ActiveConnectionMetric::new(false);
+                let client = H2ClientConn::new("127.0.0.1", addr, conn.raw_fd());
+                let _ =
+                    handle_http2_requests_with(&mut conn, client.client(), &mut metric, None, &svc)
+                        .await;
+            });
+            for round in 0..ROUNDS {
+                let deadline = Instant::now() + util::LIMIT;
+                while pending.borrow().is_empty() && Instant::now() < deadline {
+                    crate::runtime::time::sleep(Duration::from_millis(1)).await;
+                }
+                let Some((tx, notify)) = pending.borrow_mut().pop() else {
+                    out_tx.send((round, false, false, false)).unwrap();
+                    break;
+                };
+                go_tx.send(()).unwrap();
+                let sent = util::recv_signal(&sent_rx).await.is_some();
+                let read = util::wait_until_read(fd).await;
+                let head = H2RespMsg::Head {
+                    status: 204,
+                    headers: Vec::new(),
+                    end_stream: true,
+                };
+                assert!(tx.try_send(head).is_ok());
+                notify.notify();
+                let answered = util::recv_signal(&answered_rx).await.is_some();
+                out_tx.send((round, sent, read, answered)).unwrap();
+                if !answered {
+                    break;
+                }
+            }
+        });
+        // B-118: 残ったタスクを片付けてから判定する
+        crate::runtime::shutdown_thread();
+        let got: Vec<_> = out_rx.iter().collect();
+        let want: Vec<_> = (0..ROUNDS).map(|r| (r, true, true, true)).collect();
+        assert_eq!(
+            got, want,
+            "(round, key update sent, key update read, response received)"
+        );
+        peer.join().unwrap();
     }
 }
