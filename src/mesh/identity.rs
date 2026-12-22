@@ -2544,7 +2544,7 @@ mod tests {
         let own = dp_full(&[gn_uri(DP), gn_dir("p 1")].concat());
         for (serial, ok) in [
             (bad, revoked as fn(&Result<(), Side>) -> bool),
-            (0x3b10_0002, passes),
+            (0x3b10_0002, passes as fn(&Result<(), Side>) -> bool),
         ] {
             let l = who(serial, &own);
             let r = judge("crl-dirname", &ca.pem, &[&all, &p1, &p2], &[&l.der]);
@@ -2586,7 +2586,7 @@ mod tests {
         // 正しい証明書は、合計が上限を超えても今までどおり判定する
         for (serial, ok) in [
             (0x3b20_0001, revoked as fn(&Result<(), Side>) -> bool),
-            (0x3b20_0002, passes),
+            (0x3b20_0002, passes as fn(&Result<(), Side>) -> bool),
         ] {
             both(go(&[&who(&ca, serial), &forged]).0, "over the limit", ok);
         }
