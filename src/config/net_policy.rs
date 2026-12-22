@@ -323,7 +323,7 @@ impl BlockedIps {
 fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>, next: fn(T) -> T) -> Box<[(T, T)]> {
     ranges.sort_unstable();
     ranges.dedup_by(|range, kept| {
-        let joins = range.0 <= next(kept.1);
+        let joins = range.0 == kept.0 && next(kept.1) == kept.0;
         if joins {
             kept.1 = kept.1.max(range.1);
         }

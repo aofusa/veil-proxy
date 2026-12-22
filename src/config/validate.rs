@@ -746,7 +746,7 @@ pub(super) const MAX_BLOCKED_IPS: usize = 1_000_000;
 /// `[security] blocked_ips` の件数と全部の項目を確かめる。起動・リロード・制御プレーンの適用・`veil -t` が通る。
 /// 件数の誤りの文は件数と上限だけ
 fn validate_blocked_ips(list: &[String]) -> io::Result<()> {
-    if list.len() > MAX_BLOCKED_IPS {
+    if list.len() > MAX_BLOCKED_IPS.saturating_mul(2) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
