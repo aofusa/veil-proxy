@@ -66,7 +66,21 @@
 
 ## 確かめ
 
-@@CHECKS@@
+GitHub の dev-check（2026-12-22）。
+
+| 何を | feature | 番号 | 結果 |
+|---|---|---|---|
+| 直す前の木に試験だけを足す（`probe/b758-red`） | `full` | 50980735761 | 3 件とも赤（`/rewrite-h1/x` が 503、`x-eos` が 1） |
+| 足した E2E 3 件 × 20 回 | `full` | 50981383431 | 成功 |
+| 同上 | `full,epoll` | 50981386987 | 成功 |
+| 変異: HTTP/1.1 の入口を真に戻す（`probe/b758-mut-h1`） | `full` | 50981074867 | 3 件とも赤（最初に落ちるのは H1。`/rewrite-h1/x` が 503） |
+| 変異: HTTP/2 の入口（`probe/b758-mut-h2`） | `full` | 50981079387 | 3 件とも赤（最初に落ちるのは H2c。同上） |
+| 変異: HTTP/3 の入口（`probe/b758-mut-h3`） | `full` | 50981083795 | 3 件とも赤（最初に落ちるのは H3。同上） |
+| 既存の E2E（`parity_tests::`・`wasm_`・`matrix_tests::`。`f329_…`・`f285_…`・`b268_…` を含む） | `full,epoll` | 50981855743 | 77 件成功 |
+| 単体（`proxy::`・`http3_server::`・`wasm::`・`wasm_plugin_config::`） | `full` | 50981849920 | 471 件成功 |
+| 適合試験 `proxy_wasm_conformance` | `full` | 50982453039 | 成功 |
+| clippy | `full` / `full,epoll` / `full,mesh-istio,mesh-linkerd` | 50980726146 / 50981379175 / 50982447346 | 成功 |
+| clippy（既定の feature なし） | なし / `system-allocator,wasm` | 50981861194 / 50982460423 | 成功 |
 
 ## 確かめていないこと
 
