@@ -1610,6 +1610,8 @@ mod tests {
                 format!("http://{addr}/")
             }
         };
+        // 試験のビルドは暗号プロバイダの feature が 2 つ有効なので、既定を選んでおく
+        let _ = crate::tls_provider::provider::default_provider().install_default();
         let c = Client::builder()
             .danger_accept_invalid_certs(true)
             .timeout(Duration::from_secs(10))
