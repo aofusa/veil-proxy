@@ -2099,6 +2099,26 @@ mod tests {
             });
         }
 
+        /// 追い越されたイベントが、読む前に届いてもヒントを残さない（`aio_read` は完了を待つ間に `kevent` へ戻る）。
+        /// 配るときに条件を確かめ直す核（macOS）でも、追い越しの印が無ければ落ちる
+        #[test]
+        fn b854_event_overtaken_by_the_confirming_poll_leaves_no_hint_before_the_read() {
+            crate::runtime::block_on(async {
+                let (ours, mut peer) = pair();
+                let fd = ours.as_raw_fd();
+                assert!(futures::poll!(wait_readable_fd(fd)).is_pending());
+                turn().await;
+                peer.write_all(b"one").expect("peer write");
+                assert!(futures::poll!(wait_readable_fd(fd)).is_ready());
+                turn().await; // 読む前にイベントが届く
+                assert_eq!(peek_read_hint(fd), 0, "an overtaken event left a hint");
+                let mut buf = [0u8; 64];
+                assert_eq!((&ours).read(&mut buf).expect("read"), 3);
+                assert!(futures::poll!(wait_readable_fd(fd)).is_pending());
+                unregister(fd);
+            });
+        }
+
         /// 可読の待ち（3 種とも）が張った登録のイベントはヒントを残し、次の poll がそれを使う（確認の `poll(2)` を省く。F-141）
         #[test]
         fn b854_event_of_a_readable_wait_still_leaves_a_hint() {
