@@ -1030,6 +1030,19 @@ pub(crate) mod test_pki {
         }
     }
 
+    /// subject key id の拡張の無い信頼アンカー（rcgen は CA なら必ず書くので、basicConstraints を手で書く）。
+    pub fn root_without_skid(cn: &str) -> Ca {
+        ca_with(cn, None, KeyPair::generate().unwrap(), |p| {
+            p.is_ca = IsCa::NoCa;
+            let mut bc = rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 19],
+                vec![0x30, 3, 1, 1, 0xff],
+            );
+            bc.set_criticality(true);
+            p.custom_extensions.push(bc);
+        })
+    }
+
     pub fn copy_key(key: &KeyPair) -> KeyPair {
         KeyPair::try_from(key.serialize_der()).unwrap()
     }
@@ -1994,32 +2007,40 @@ mod tests {
         }
     }
 
-    /// authority key id の無い証明書: 発行者の失効リストが 1 つなら検査できる。同じ名前の 2 つの CA の失効リストが
-    /// あれば最も新しいものを選び、違う鍵のものなら失効リストの署名の誤りで断る（通さない）
+    /// authority key id の無い証明書も、発行者の証明書の subject key id で正しい失効リストを選ぶ（同じ名前の 2 つの CA の
+    /// 失効リストがあっても）。発行者に subject key id が無ければ最も新しいものを選び、違う鍵のものなら失効リストの署名の
+    /// 誤りで断る（通さない）
     #[test]
-    fn crl_certificate_without_authority_key_id_fails_closed() {
+    fn crl_certificate_without_authority_key_id_is_checked() {
         let a = root("crl-noakid");
         let b = root("crl-noakid");
-        let far = (4000, 1, 1);
         let bare = |ca: &Ca, serial| leaf_with(ca, serial, "srv.test", URI_S, None, false);
-        let la = crl_pem_at(&a, &[0x3610_0002], (2020, 1, 1), far);
-        let lb = crl_pem_at(&b, &[], (2021, 1, 1), far);
+        let la = crl_pem_at(&a, &[0x3610_0002], (2020, 1, 1), FAR);
+        let lb = crl_pem_at(&b, &[0x3610_0001], (2021, 1, 1), FAR);
         let good = bare(&a, 0x3610_0001);
         let bad = bare(&a, 0x3610_0002);
-        both(
-            check_peer(&a, &a.pem, "crl-noakid-1", &[&la], &good),
-            "one list",
-            passes,
-        );
-        both(
-            check_peer(&a, &a.pem, "crl-noakid-1", &[&la], &bad),
-            "one list",
-            revoked,
-        );
-        for who in [&good, &bad] {
+        let two = format!("{}{}", b.pem, a.pem);
+        for (what, anchors, pems) in [
+            ("one list", &a.pem, &[&*la][..]),
+            ("two lists", &a.pem, &[&*la, &*lb]),
+            ("two lists, two anchors", &two, &[&*la, &*lb]),
+        ] {
+            let go = |who: &Leaf| check_peer(&a, anchors, "crl-noakid", pems, who);
+            both(go(&good), what, passes);
+            both(go(&bad), what, revoked);
+        }
+        let old = root_without_skid("crl-noakid");
+        let lo = crl_pem_at(&old, &[0x3610_0002], (2020, 1, 1), FAR);
+        for serial in [0x3610_0001, 0x3610_0002] {
             both(
-                check_peer(&a, &a.pem, "crl-noakid-2", &[&la, &lb], who),
-                "two lists",
+                check_peer(
+                    &old,
+                    &old.pem,
+                    "crl-noakid",
+                    &[&lo, &lb],
+                    &bare(&old, serial),
+                ),
+                "issuer without a subject key id",
                 |r| r.as_ref().is_err_and(is_crl_signature),
             );
         }
@@ -2251,16 +2272,9 @@ mod tests {
     /// 違っていても・CA に subject key id が無くても、新しい失効リストを外して古いもので通さない
     #[test]
     fn crl_key_is_matched_against_the_issuer_certificate() {
-        use rcgen::{CustomExtension, IsCa, KeyIdMethod, KeyPair};
+        use rcgen::KeyIdMethod;
         let with_skid = root("crl-skid");
-        // subject key id の無い CA（rcgen は CA なら必ず書くので、basicConstraints を手で書く）
-        let bare = ca_with("crl-noskid", None, KeyPair::generate().unwrap(), |p| {
-            p.is_ca = IsCa::NoCa;
-            let mut bc =
-                CustomExtension::from_oid_content(&[2, 5, 29, 19], vec![0x30, 3, 1, 1, 0xff]);
-            bc.set_criticality(true);
-            p.custom_extensions.push(bc);
-        });
+        let bare = root_without_skid("crl-noskid");
         let skid = |ca: &Ca| {
             crate::x509_san::parse_cert_crl_scope(&ca.der)
                 .unwrap()
