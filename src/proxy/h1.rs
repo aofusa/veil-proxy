@@ -313,6 +313,116 @@ pub(super) async fn keepalive_direct_read(
     }
 }
 
+/// Wasm のルートの要求の属性（`:authority`・`:scheme`・プロトコル〈B-408〉、接続の相手と自分の側〈B-562〉、要求ヘッダと本文の
+/// 大きさ〈B-563〉）を要求の並びに置く。ルートのモジュールのどれかが接続か大きさの属性を読めるときだけ呼ぶ（読めない
+/// ルートは呼び出し元が前と同じ値だけを置く。この関数の呼び出しと引数の受け渡しの費用を払わない）。
+///
+/// `handle_requests` の外に置き、インライン化しない: 本体を接続のループの中に書くと、ループの関数が大きくなって Wasm の無い
+/// ルートの経路のコード生成まで変わり、epoll のビルドで Wasm の無い要求の命令数が増えた（要求あたり約 +65〜150 命令。外に
+/// 出すと base と同じ）。
+///
+/// 接続と大きさの属性は、ルートのモジュールのどれかが読める群（[`crate::wasm::attr_group`]）の分だけ作る（既定の
+/// `allowed_properties` では作らない）。要求ヘッダの大きさは Envoy の `HeaderMap::byteSize` と同じく名前と値の長さの和で、
+/// 要求の行と `Host` を HTTP/2 と同じ擬似ヘッダ（`:method`・`:path`・`:scheme`・`:authority`）として数える。接続の両端は
+/// `conn`（接続の局所変数）に接続ごとに 1 つ持ち（[`h1_wasm_conn_addrs`]）、要求の属性は参照を持つ。
+#[cfg(feature = "wasm")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // 理由: 接続のループの局所変数をそのまま借りる（構造体に詰めると Wasm の無い経路でも組み立てる）
+fn h1_set_wasm_request_info(
+    modules_to_apply: &crate::wasm_plugin_config::WasmModules,
+    host_bytes: &[u8],
+    tls_stream: &ServerTls,
+    http10: bool,
+    method_bytes: &[u8],
+    path_bytes: &[u8],
+    headers_for_proxy: &[(Bytes, Bytes)],
+    peer_addr: SocketAddr,
+    conn: &mut Option<std::sync::Arc<crate::wasm::ConnAddrs>>,
+    body_size: u64,
+) {
+    use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+    use crate::wasm::{request_str, RequestStr};
+    let attrs = modules_to_apply.attrs();
+    let scheme = if tls_stream.is_plain() {
+        "http"
+    } else {
+        "https"
+    };
+    let info = crate::wasm::RequestInfo {
+        authority: request_str(RequestStr::Authority, host_bytes, ""),
+        scheme,
+        protocol: if http10 { "HTTP/1.0" } else { "HTTP/1.1" },
+        // `request.time`（F-338）。時刻を読まない（実行器が要求の頭を読み終えた周回に起きた時刻。アクセスログの開始時刻は
+        // 各分岐が後で取る）
+        start: crate::runtime::time::coarse_now(),
+        // B-562: 受け付けた接続の相手と、接続の自分の側（接続ごとに 1 つ作ったものの参照）
+        conn: if attrs & (SOURCE | DESTINATION) != 0 {
+            Some(h1_wasm_conn_addrs(
+                conn,
+                peer_addr,
+                tls_stream,
+                attrs & DESTINATION != 0,
+            ))
+        } else {
+            None
+        },
+        attrs,
+    };
+    if attrs & SIZES != 0 {
+        let header_size = headers_for_proxy.iter().fold(
+            (b":method".len() + method_bytes.len())
+                + (b":path".len() + path_bytes.len())
+                + (b":scheme".len() + scheme.len()),
+            |n, (k, v)| {
+                let name = if k.eq_ignore_ascii_case(b"host") {
+                    b":authority".len()
+                } else {
+                    k.len()
+                };
+                n + name + v.len()
+            },
+        );
+        modules_to_apply.set_request_info_and_sizes(
+            info,
+            crate::wasm::RequestSizes {
+                header: u32::try_from(header_size).unwrap_or(u32::MAX),
+                // B-563: `Content-Length`（chunked なら呼び出し元が 0 を渡し、本文の段が受けた分を数える）。要求ヘッダの段
+                // には受けた本文を見せない
+                content_length: body_size,
+                body: body_size,
+                received: 0,
+            },
+        );
+    } else {
+        modules_to_apply.set_request_info(info);
+    }
+}
+
+/// HTTP/1.1 の接続の両端（B-562）。接続の最初の要求で作り、`local` が要るのにまだ読んでいなければ（前の要求のルートの
+/// モジュールが `destination.*` を読めなかった）`getsockname` して作り直す（接続ごとに最大 1 回）。IPv4 射影のアドレスは
+/// IPv4 に、Unix ドメインソケットの接続はソケットの名前にする（[`crate::wasm::ConnAddrs::accepted`]）
+#[cfg(feature = "wasm")]
+#[inline(never)]
+fn h1_wasm_conn_addrs(
+    conn: &mut Option<std::sync::Arc<crate::wasm::ConnAddrs>>,
+    peer: SocketAddr,
+    tls_stream: &ServerTls,
+    local: bool,
+) -> std::sync::Arc<crate::wasm::ConnAddrs> {
+    match conn {
+        Some(c) if c.local_read || !local => c.clone(),
+        _ => {
+            let c = std::sync::Arc::new(crate::wasm::ConnAddrs::accepted(
+                peer,
+                Some(tls_stream.get_ref().as_raw_fd()),
+                local,
+            ));
+            *conn = Some(c.clone());
+            c
+        }
+    }
+}
+
 // 統一されたリクエスト処理ループ（型エイリアスを使用）。送られてくるデータを読み捨ててから閉じる接続は
 // `Some(CloseDrain)` で返し、呼び出し側が読み捨てる（B-602 の見直しの A4。ほかの終わり方は `None`）
 pub(super) async fn handle_requests(
@@ -328,6 +438,10 @@ pub(super) async fn handle_requests(
     let mut connection_metric = ActiveConnectionMetric::new(true);
     // 接続直後の 1 回目の読み取りか（待機先行は 2 回目以降のみ。ServerTls::wait_next_request 参照）
     let mut first_read = true;
+    // B-562: 接続の両端（Proxy-Wasm の `source.*`・`destination.*`）。それを読めるモジュールのルートの要求が来たときに接続ごとに
+    // 1 つ作る（受け付けたすべての接続では作らない。`getsockname` は `destination.*` を読めるときだけ）
+    #[cfg(feature = "wasm")]
+    let mut wasm_conn: Option<std::sync::Arc<crate::wasm::ConnAddrs>> = None;
     // B-129: 蓄積に次の要求のヘッダが揃っている（パイプライン）
     let mut pipelined_ready = false;
     // B-500: この接続は要求をパイプラインで送ってきた（本文の無い要求の後ろに次の要求が届いていたことがある）
@@ -1138,20 +1252,41 @@ pub(super) async fn handle_requests(
                     // F-331: 要求の文字列はスレッドで直前に作ったものと同じなら作り直さない
                     use crate::wasm::{request_str, RequestStr};
                     let ip_arc = request_str(RequestStr::ClientIp, client_ip.as_bytes(), "");
-                    modules_to_apply.set_request_info(crate::wasm::RequestInfo {
-                        authority: request_str(RequestStr::Authority, &host_bytes, ""),
-                        scheme: if tls_stream.is_plain() {
-                            "http"
+                    // B-562・B-563: どのモジュールも接続・大きさの属性を読めないルート（既定の `allowed_properties`）は、
+                    // 前と同じ値だけをここで置く（群の検査 1 回のほかは前と同じ）。読めるルートは接続のループの外の関数で
+                    // 組み立てる（理由はその関数の説明）
+                    let attrs = modules_to_apply.attrs();
+                    {
+                        use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+                        if attrs & (SOURCE | DESTINATION | SIZES) == 0 {
+                            modules_to_apply.set_request_info(crate::wasm::RequestInfo {
+                                authority: request_str(RequestStr::Authority, &host_bytes, ""),
+                                scheme: if tls_stream.is_plain() {
+                                    "http"
+                                } else {
+                                    "https"
+                                },
+                                protocol: if http10 { "HTTP/1.0" } else { "HTTP/1.1" },
+                                // `request.time`（F-338）。時刻を読まない（実行器が要求の頭を読み終えた周回に起きた時刻）
+                                start: crate::runtime::time::coarse_now(),
+                                conn: None,
+                                attrs,
+                            });
                         } else {
-                            "https"
-                        },
-                        protocol: if http10 { "HTTP/1.0" } else { "HTTP/1.1" },
-                        // `request.time`（F-338）。時刻を読まない（実行器が直前に起きた時刻。アクセスログの開始時刻は
-                        // 各分岐が後で取る）
-                        start: crate::runtime::time::coarse_now(),
-                        // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
-                        client_ip: ip_arc.clone(),
-                    });
+                            h1_set_wasm_request_info(
+                                &modules_to_apply,
+                                &host_bytes,
+                                &tls_stream,
+                                http10,
+                                &method_bytes,
+                                &path_bytes,
+                                &headers_for_proxy,
+                                peer_addr,
+                                &mut wasm_conn,
+                                if is_chunked { 0 } else { content_length as u64 },
+                            );
+                        }
+                    }
                     if let Some(wasm_engine) = modules_to_apply.engine() {
                         // routes内で指定されたmodulesを優先
 
@@ -1638,7 +1773,7 @@ pub(super) async fn handle_requests(
                         }
                         // WASMライフサイクルコールバック: リクエスト完了（B-504: 応答を書けなかった要求も）
                         #[cfg(feature = "wasm")]
-                        crate::wasm::on_request_complete_async(
+                        crate::wasm::on_tunnel_complete_async(
                             &modules_to_apply,
                             ws_result.map_or(0, |(s, _)| s),
                         )
@@ -2462,7 +2597,8 @@ pub(super) async fn handle_backend(
             // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
             #[cfg(feature = "wasm")]
             let mut header =
-                match sendfile::h1_wasm_response_head(header, status, &wasm_modules).await {
+                match sendfile::h1_wasm_response_head::<false>(header, status, &wasm_modules).await
+                {
                     Ok(h) => h,
                     Err(resp) => {
                         return sendfile::write_h1_wasm_local(
@@ -3255,7 +3391,7 @@ fn set_body_framing_headers(headers: &mut Vec<(Bytes, Bytes)>, len: usize) {
 pub(super) fn no_wasm_modules() -> crate::wasm_plugin_config::WasmModules {
     thread_local! {
         static EMPTY: crate::wasm_plugin_config::WasmModules =
-            crate::wasm_plugin_config::WasmModules::shared(Arc::new(Vec::new()));
+            crate::wasm_plugin_config::WasmModules::shared(Arc::default());
     }
     EMPTY.with(Clone::clone)
 }

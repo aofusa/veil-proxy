@@ -88,8 +88,15 @@ where
         ctx: std::cell::RefCell::new(ctx.clone()),
     };
     let ip = ctx.peer.ip().to_string();
-    if let Err(e) =
-        crate::proxy::handle_http2_requests_with(&mut conn, &ip, &mut metric, None, &svc).await
+    let client = crate::proxy::H2ClientConn::new(&ip, ctx.peer, conn.raw_fd());
+    if let Err(e) = crate::proxy::handle_http2_requests_with(
+        &mut conn,
+        client.client(),
+        &mut metric,
+        None,
+        &svc,
+    )
+    .await
     {
         ftlog::debug!("[mesh] h2 connection: {}", e);
     }
@@ -168,13 +175,23 @@ async fn connect_terminate(
     .await;
 }
 
+/// メッシュが作ったローカル応答を送る。`head_req` はクライアントの要求が HEAD か（フィルタが書き換える前の値）。HEAD への
+/// 応答は GET と同じヘッダ（`content-length` は本文の大きさ）で、HEADERS に END_STREAM を付けて本文（DATA）を送らない。
+/// 1xx・204 は長さも本文も、304 は本文を送らない（[`super::httpcore::local_content_length`]）
+// B-701: 以前はどの要求・ステータスにも本文を DATA で送った（204 には `content-length` と DATA が届いた。HEAD の DATA は
+// 接続の層〈`crate::proxy::h2` の送り出し。B-266〉が捨てていた）
 async fn local(
     tx: &Sender<H2RespMsg>,
     notify: &Notify,
     lr: &LocalReply,
     is_grpc: bool,
+    head_req: bool,
     hcm: &super::model::HttpCm,
 ) {
+    #[cfg(feature = "wasm")]
+    if lr.complete_headers {
+        return local_complete(tx, notify, lr, is_grpc, head_req, hcm).await;
+    }
     let mut headers = lr.headers.clone();
     if hcm.linkerd {
         headers.push((
@@ -210,32 +227,116 @@ async fn local(
         .await;
         return;
     }
-    if !lr.body.is_empty() {
+    let len = super::httpcore::local_content_length(lr.status, lr.body.len());
+    if let Some(n) = len {
+        if n > 0 {
+            headers.push((
+                Bytes::from_static(b"content-type"),
+                Bytes::from_static(b"text/plain"),
+            ));
+        }
+        let mut it = itoa::Buffer::new();
         headers.push((
-            Bytes::from_static(b"content-type"),
-            Bytes::from_static(b"text/plain"),
+            Bytes::from_static(b"content-length"),
+            Bytes::copy_from_slice(it.format(n).as_bytes()),
         ));
     }
-    let mut it = itoa::Buffer::new();
-    headers.push((
-        Bytes::from_static(b"content-length"),
-        Bytes::copy_from_slice(it.format(lr.body.len()).as_bytes()),
-    ));
-    let empty = lr.body.is_empty();
+    let send_body = super::httpcore::local_sends_body(lr.status, lr.body.len(), head_req);
     if send(
         tx,
         notify,
         H2RespMsg::Head {
             status: lr.status,
             headers,
-            end_stream: empty,
+            end_stream: !send_body,
         },
     )
     .await
-        && !empty
+        && send_body
     {
         send(tx, notify, H2RespMsg::Body(lr.body.clone())).await;
     }
+}
+
+/// Wasm のフィルタの応答ヘッダの段を通したローカル応答（`complete_headers`。B-646）を送る。ヘッダはフィルタが残したものを
+/// そのまま使い（`content-type`・gRPC の `grpc-status` 等を足さない）、`server` は転送した応答と同じくメッシュのものに置き換える
+/// （[`l7::downstream_response_headers`]。Linkerd は置き換えずに `l5d-proxy-error` を 1 つ付ける）。`date` は転送した応答と
+/// 同じく足さない。接続ごとのヘッダ（`connection`・`transfer-encoding` 等）は HTTP/2 では送れないので捨てる。
+///
+/// `content-length` は書き手が決める（B-646 の第 6 段）: フィルタが残した値は全部捨て、送る DATA の大きさを 1 つ置く（HEAD への
+/// 応答は GET と同じ値で DATA を送らない。1xx・204・304 は [`super::httpcore::local_content_length`]）。gRPC の形は Trailers-Only
+/// で `content-length` を置かない（メッシュの Wasm の無いローカル応答・Envoy と同じ。HEADERS の END_STREAM で終わる）
+#[cfg(feature = "wasm")]
+async fn local_complete(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    lr: &LocalReply,
+    is_grpc: bool,
+    head_req: bool,
+    hcm: &super::model::HttpCm,
+) {
+    // 1 つだけ付けるヘッダ（Linkerd は `server` を置き換えない）
+    let own: &[u8] = if hcm.linkerd {
+        b"l5d-proxy-error"
+    } else {
+        b"server"
+    };
+    let mut headers = lr.headers.clone();
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case(own)
+            && !k.eq_ignore_ascii_case(b"content-length")
+            && !super::httpcore::is_hop_by_hop(k)
+    });
+    if hcm.linkerd {
+        headers.push((
+            Bytes::from_static(b"l5d-proxy-error"),
+            Bytes::from_static(super::httpcore::reason(lr.status).as_bytes()),
+        ));
+    } else {
+        headers.push((Bytes::from_static(b"server"), hcm.server_name.clone()));
+    }
+    // gRPC の形は Trailers-Only（HEADERS に END_STREAM。本文は送らない）
+    let grpc = is_grpc && lr.grpc_status.is_some();
+    let send_body = !grpc && super::httpcore::local_sends_body(lr.status, lr.body.len(), head_req);
+    if !grpc {
+        if let Some(n) = super::httpcore::local_content_length(lr.status, lr.body.len()) {
+            let mut it = itoa::Buffer::new();
+            headers.push((
+                Bytes::from_static(b"content-length"),
+                Bytes::copy_from_slice(it.format(n).as_bytes()),
+            ));
+        }
+    }
+    if send(
+        tx,
+        notify,
+        H2RespMsg::Head {
+            status: if grpc { 200 } else { lr.status },
+            headers,
+            end_stream: !send_body,
+        },
+    )
+    .await
+        && send_body
+    {
+        send(tx, notify, H2RespMsg::Body(lr.body.clone())).await;
+    }
+}
+
+/// 転送の段でメッシュが作るローカル応答。要求の段を通った Wasm のフィルタの応答ヘッダの段に通してから送り（B-646。
+/// Envoy と同じくローカル応答もフィルタの並びを通る）、送ったステータスを返す（フィルタがローカル応答で替えたらその値）
+async fn local_after_filters(
+    tx: &Sender<H2RespMsg>,
+    notify: &Notify,
+    f: &Forward,
+    lr: LocalReply,
+    is_grpc: bool,
+    head_req: bool,
+    hcm: &super::model::HttpCm,
+) -> u16 {
+    let lr = f.local_reply(lr, is_grpc).await;
+    local(tx, notify, &lr, is_grpc, head_req, hcm).await;
+    lr.status
 }
 
 async fn task(
@@ -264,6 +365,8 @@ async fn task(
         }
         headers.push((h.name.clone(), h.value.clone()));
     }
+    // クライアントの要求が HEAD か。Wasm のフィルタが `:method` を書き換える前に取る（B-701）
+    let head_req = rq.method.as_ref() == b"HEAD";
     let filtered = l7::request_filters(
         &c,
         &mut l7::ReqParts {
@@ -290,12 +393,20 @@ async fn task(
         .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse().ok())
         .unwrap_or(rq.body.len() as u64);
     let decision = match filtered {
-        Ok((jwt, ran)) => l7::decide(&c, &view, jwt, ran),
+        // 要求の段を通った Wasm のフィルタは、ルートを選んだ後のローカル応答も応答ヘッダの段で見る（B-646）
+        Ok((jwt, mut ran)) => match l7::decide(&c, &view, jwt, &mut ran) {
+            Decision::Local(lr) => {
+                Decision::Local(l7::local_reply_filters(&ran, lr, is_grpc).await)
+            }
+            d => d,
+        },
         Err(lr) => Decision::Local(lr),
     };
     match decision {
         Decision::Local(lr) => {
-            local(tx, notify, &lr, is_grpc, &c.hcm).await;
+            local(tx, notify, &lr, is_grpc, head_req, &c.hcm).await;
+            // 送った本文のバイト数（HEAD・204・304 と gRPC の形は 0）
+            let sent = lr.body_sent(is_grpc, head_req);
             let labels = c.labels(None, None, is_grpc);
             if c.stats {
                 super::stats::record_request(
@@ -305,7 +416,7 @@ async fn task(
                     lr.flag,
                     start.elapsed().as_secs_f64() * 1000.0,
                     req_len,
-                    lr.body.len() as u64,
+                    sent,
                 );
             }
             l7::access_log(
@@ -316,7 +427,7 @@ async fn task(
                 lr.status,
                 lr.flag,
                 req_len,
-                lr.body.len() as u64,
+                sent,
                 start.elapsed().as_millis() as u64,
                 None,
                 None,
@@ -342,6 +453,7 @@ async fn task(
                 tx,
                 notify,
                 is_grpc,
+                head_req,
                 origin.as_ref(),
             )
             .await;
@@ -432,6 +544,7 @@ async fn forward(
     tx: &Sender<H2RespMsg>,
     notify: &Notify,
     is_grpc: bool,
+    head_req: bool,
     origin: Option<&Bytes>,
 ) -> Outcome {
     let svc = f
@@ -482,7 +595,8 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status =
+                    local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
                 return out;
             }
         };
@@ -516,7 +630,8 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status =
+                    local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
                 return out;
             }
         };
@@ -547,6 +662,7 @@ async fn forward(
                 tx,
                 notify,
                 is_grpc,
+                head_req,
                 out,
                 origin,
             )
@@ -574,7 +690,8 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(14);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status =
+                    local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
                 return out;
             }
         };
@@ -593,7 +710,16 @@ async fn forward(
             }
             out.status = 503;
             out.flag = ResponseFlag::UpstreamConnectFailure;
-            local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+            out.status = local_after_filters(
+                tx,
+                notify,
+                f,
+                LocalReply::new(503, out.flag),
+                is_grpc,
+                head_req,
+                &c.hcm,
+            )
+            .await;
             return out;
         };
         if !first_body.is_empty() {
@@ -606,6 +732,10 @@ async fn forward(
         }
         // 要求本文（チャネル）と応答を同時に流す
         let mut head_sent = false;
+        // 上流の応答の代わりに送ったステータス（メッシュのローカル応答・プラグインの応答をフィルタが替えた値）。`out.status` は
+        // `picked.end` までは上流の結果（上流のステータスか、メッシュが作った 503）のままにして外れ値検出に数え、その後で
+        // これにする（B-646。Envoy の外れ値検出はフィルタが替える前の上流の結果を見る）
+        let mut replied: Option<u16> = None;
         let mut retry_now = false;
         let mut done = false;
         while !done {
@@ -617,7 +747,8 @@ async fn forward(
                 if is_grpc {
                     lr.grpc_status = Some(4);
                 }
-                local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                out.status =
+                    local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
                 picked.end(false, true);
                 return out;
             }
@@ -690,9 +821,10 @@ async fn forward(
                     let ums = started.elapsed().as_millis() as u64;
                     out.upstream_ms = Some(ums);
                     if let Err(lr) = f.response_filters(status, &mut headers).await {
-                        // Wasm のローカル応答（B-300）。上流のストリームはここで捨てる
-                        out.status = lr.status;
-                        local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                        // Wasm のローカル応答（B-300）。上流のストリームはここで捨てる。外れ値検出は上流のステータスで数える
+                        out.status = status;
+                        replied = Some(lr.status);
+                        local(tx, notify, &lr, is_grpc, head_req, &c.hcm).await;
                         head_sent = true;
                         done = true;
                         continue;
@@ -709,8 +841,18 @@ async fn forward(
                     if grpc.is_some() {
                         out.grpc = grpc;
                     }
-                    // Trailers-Only（grpc-status が HEADERS にある）なら END_STREAM
-                    let end = grpc.is_some() && is_grpc;
+                    // B-722: フィルタが GET を HEAD に替えた要求への上流の応答は DATA を持たない。クライアントは HEAD を
+                    // 送っていないので、上流の `content-length` を捨てる（残すと `content-length` と DATA が食い違う。
+                    // RFC 9113 §8.1.1）。HEAD を GET に替えた要求への応答の DATA は、接続の層がクライアントの HEAD を見て
+                    // 捨てる（B-266）
+                    if !head_req && rq.method.as_ref() == b"HEAD" {
+                        headers.retain(|(k, _)| k.as_ref() != b"content-length");
+                    }
+                    // Trailers-Only（grpc-status が HEADERS にある）なら END_STREAM。本文を持たない応答（クライアントが送った HEAD
+                    // への応答・204・304）もヘッダで終え、上流の DATA は読まずにストリームを捨てる（B-722・B-723。フィルタが HEAD を
+                    // GET に替えた要求には上流が本文を返し、204・304 に DATA を付ける上流もある。以前は DATA を中継した）
+                    let end =
+                        (grpc.is_some() && is_grpc) || head_req || status == 204 || status == 304;
                     if !send(
                         tx,
                         notify,
@@ -756,7 +898,9 @@ async fn forward(
                         if is_grpc {
                             lr.grpc_status = Some(14);
                         }
-                        local(tx, notify, &lr, is_grpc, &c.hcm).await;
+                        replied = Some(
+                            local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await,
+                        );
                     } else {
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
                         send(tx, notify, H2RespMsg::Reset(0x2)).await;
@@ -767,7 +911,18 @@ async fn forward(
                     if !head_sent {
                         out.status = 503;
                         out.flag = ResponseFlag::UpstreamConnectionTermination;
-                        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                        replied = Some(
+                            local_after_filters(
+                                tx,
+                                notify,
+                                f,
+                                LocalReply::new(503, out.flag),
+                                is_grpc,
+                                head_req,
+                                &c.hcm,
+                            )
+                            .await,
+                        );
                     }
                     done = true;
                 }
@@ -777,6 +932,9 @@ async fn forward(
             continue;
         }
         picked.end(out.status >= 500, matches!(out.status, 502..=504));
+        if let Some(s) = replied {
+            out.status = s;
+        }
         return out;
     }
 }
@@ -797,6 +955,7 @@ async fn to_h1(
     tx: &Sender<H2RespMsg>,
     notify: &Notify,
     is_grpc: bool,
+    head_req: bool,
     mut out: Outcome,
     origin: Option<&Bytes>,
 ) -> Outcome {
@@ -810,7 +969,16 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectFailure;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    head_req,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         },
@@ -836,11 +1004,13 @@ async fn to_h1(
         if d.is_none() || (req_rx.is_none() && d != Some(first_body.len() as u64)) {
             picked.end(false, false);
             out.status = 400;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(400, ResponseFlag::None),
+                f,
+                LocalReply::new(400, ResponseFlag::None),
                 is_grpc,
+                head_req,
                 &c.hcm,
             )
             .await;
@@ -921,11 +1091,13 @@ async fn to_h1(
         drop(up);
         picked.end(false, false);
         out.status = 400;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(400, ResponseFlag::None),
+            f,
+            LocalReply::new(400, ResponseFlag::None),
             is_grpc,
+            head_req,
             &c.hcm,
         )
         .await;
@@ -935,7 +1107,16 @@ async fn to_h1(
         picked.end(false, true);
         out.status = 503;
         out.flag = ResponseFlag::UpstreamConnectionTermination;
-        local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+        out.status = local_after_filters(
+            tx,
+            notify,
+            f,
+            LocalReply::new(503, out.flag),
+            is_grpc,
+            head_req,
+            &c.hcm,
+        )
+        .await;
         return out;
     }
     // 応答
@@ -948,11 +1129,13 @@ async fn to_h1(
         if rbuf.len() > super::http1::MAX_HEAD_BYTES {
             picked.end(false, true);
             out.status = 502;
-            local(
+            out.status = local_after_filters(
                 tx,
                 notify,
-                &LocalReply::new(502, ResponseFlag::None),
+                f,
+                LocalReply::new(502, ResponseFlag::None),
                 is_grpc,
+                head_req,
                 &c.hcm,
             )
             .await;
@@ -966,7 +1149,16 @@ async fn to_h1(
                 picked.end(false, true);
                 out.status = 503;
                 out.flag = ResponseFlag::UpstreamConnectionTermination;
-                local(tx, notify, &LocalReply::new(503, out.flag), is_grpc, &c.hcm).await;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(503, out.flag),
+                    is_grpc,
+                    head_req,
+                    &c.hcm,
+                )
+                .await;
                 return out;
             }
         }
@@ -976,11 +1168,13 @@ async fn to_h1(
     if !matches!(resp.parse(&head), Ok(httparse::Status::Complete(_))) {
         picked.end(false, true);
         out.status = 502;
-        local(
+        out.status = local_after_filters(
             tx,
             notify,
-            &LocalReply::new(502, ResponseFlag::None),
+            f,
+            LocalReply::new(502, ResponseFlag::None),
             is_grpc,
+            head_req,
             &c.hcm,
         )
         .await;
@@ -1021,10 +1215,11 @@ async fn to_h1(
     let ums = started.elapsed().as_millis() as u64;
     out.upstream_ms = Some(ums);
     if let Err(lr) = f.response_filters(status, &mut headers).await {
-        // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は戻さない
-        picked.end(false, false);
+        // Wasm のローカル応答（B-300）。上流の本文は読まないので上流の接続は戻さない。外れ値検出は上流のステータスで数える
+        // （B-646。Envoy と同じ。以前は数えずに連続の 5xx を 0 に戻していた）
+        picked.end(status >= 500, matches!(status, 502..=504));
         out.status = lr.status;
-        local(tx, notify, &lr, is_grpc, &c.hcm).await;
+        local(tx, notify, &lr, is_grpc, head_req, &c.hcm).await;
         return out;
     }
     let peer_resp = l7::downstream_response_headers(c, Some(f), &mut headers, Some(ums), origin);
@@ -1037,7 +1232,18 @@ async fn to_h1(
     }
     out.peer = l7::peer_workload(c, peer_req, peer_resp, picked.endpoint());
     out.status = status;
-    let no_body = method.as_ref() == b"HEAD" || status == 204 || status == 304 || len == Some(0);
+    // 上流の応答の本文の有無は上流へ送ったメソッドで、クライアントへの本文の有無はクライアントが送ったメソッド（フィルタが
+    // 書き換える前）で決まる（B-722）。フィルタが HEAD を GET に替えれば上流の本文は読まずに捨て（上流の接続も捨てる）、GET を
+    // HEAD に替えれば上流は本文を返さないので `content-length` を捨てて DATA の無い応答にする（以前は上流の値のまま
+    // END_STREAM を付け、`content-length` と DATA が食い違う応答〈RFC 9113 §8.1.1 の malformed〉だった）
+    let up_head = method.as_ref() == b"HEAD";
+    let down_no_body = head_req || status == 204 || status == 304;
+    // 上流が本文を付けた応答をクライアントへ本文なしで返す（読まない本文が上流の接続に残る）
+    let unread = down_no_body && !up_head && status != 204 && status != 304 && len != Some(0);
+    let no_body = down_no_body || up_head || len == Some(0);
+    if up_head && !down_no_body {
+        headers.retain(|(k, _)| k.as_ref() != b"content-length");
+    }
     if !send(
         tx,
         notify,
@@ -1120,8 +1326,538 @@ async fn to_h1(
         }
     }
     picked.end(status >= 500, matches!(status, 502..=504));
-    if keep && rbuf.is_empty() && (len.is_some() || chunked) {
+    if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread {
         upstream::h1_put(picked, up, uses + 1);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::model::UpstreamProto;
+    use crate::mesh::testing::{self, h2_request, h2_request_to, values, Opts};
+    #[cfg(feature = "wasm")]
+    use crate::mesh::wasm::fixture;
+
+    /// ルートの直接の応答の本文（要求の中身を返すローカル応答の代わり）
+    const DIRECT_BODY: &[u8] = b"direct body";
+
+    /// B-646: フィルタが応答ヘッダの段で応答を 2xx に替えても、外れ値検出は上流の結果（応答の前に切れた HTTP/2 の上流の
+    /// メッシュの 503・HTTP/1.1 の上流の 503）で数え、続けて 3 回で上流を外す（Envoy の外れ値検出はフィルタの前の上流の
+    /// 結果を見る）。クライアントが受けるのはフィルタの 200
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn filter_replacing_a_reply_still_counts_the_upstream_failure() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        for (proto, reply) in [
+            (UpstreamProto::Http2, None),
+            (UpstreamProto::Http1, Some(fixture::UPSTREAM_503)),
+        ] {
+            let m = fixture::mesh(
+                fixture::REPLACE_WITH_200,
+                Some(fixture::upstream(3, reply)),
+                proto,
+                3,
+                None,
+            );
+            // `block_on` は `'static` の future を取るので、メッシュを渡して返してもらう
+            let m = crate::runtime::block_on(async move {
+                for i in 1..=3 {
+                    assert!(!m.ejected(), "{proto:?}: ejected before failure {i}");
+                    let r = h2_request(&m.ctx, b"GET", false).await;
+                    assert_eq!(
+                        (r.status, &r.body[..]),
+                        (200, &b"replaced"[..]),
+                        "{proto:?}"
+                    );
+                }
+                m
+            });
+            assert!(m.ejected(), "{proto:?}: three upstream failures eject it");
+        }
+    }
+
+    /// B-646: メッシュが作ったローカル応答（使える上流が無い 503）の応答ヘッダの段で、フィルタは書き手が足すヘッダ
+    /// （`content-length`・`content-type`。gRPC の形なら `content-type`・`grpc-status`）を読め、置き換えた `content-type` は
+    /// 1 つだけ出る。`server` は転送した応答と同じくメッシュのものに置き換わり、フィルタが置いた `date` はそのまま
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn filter_sees_and_replaces_the_headers_of_a_mesh_reply() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        // 使える上流が無い 503（転送の段）と、フォルトの注入の 503（ルートを選ぶ段。gRPC の要求には grpc-status 14）
+        let m = fixture::mesh(fixture::SEE_AND_SET, None, UpstreamProto::Http1, 5, None);
+        let grpc = fixture::mesh(
+            fixture::SEE_AND_SET,
+            None,
+            UpstreamProto::Http1,
+            5,
+            Some(503),
+        );
+        crate::runtime::block_on(async move {
+            let r = h2_request(&m.ctx, b"GET", false).await;
+            let (status, h, body) = (r.status, r.headers, r.body);
+            assert_eq!(status, 503);
+            assert_eq!(body, b"no healthy upstream");
+            let len = body.len().to_string();
+            assert_eq!(values(&h, "x-seen-cl"), [len.as_bytes()]);
+            assert_eq!(values(&h, "x-seen-ct"), [b"text/plain"]);
+            assert_eq!(values(&h, "x-seen-grpc"), [b"-none-"]);
+            assert_eq!(values(&h, "content-type"), [b"text/x-filter"]);
+            assert_eq!(values(&h, "content-length"), [len.as_bytes()]);
+            assert_eq!(values(&h, "server"), [b"veil-mesh"]);
+            assert_eq!(values(&h, "date"), [fixture::FILTER_DATE.as_bytes()]);
+
+            let r = h2_request(&grpc.ctx, b"GET", true).await;
+            let (status, h, body) = (r.status, r.headers, r.body);
+            assert_eq!(status, 200);
+            assert!(body.is_empty());
+            assert_eq!(values(&h, "x-seen-grpc"), [b"14"]);
+            assert_eq!(values(&h, "x-seen-ct"), [b"application/grpc"]);
+            assert_eq!(values(&h, "x-seen-cl"), [b"-none-"]);
+            assert_eq!(values(&h, "grpc-status"), [b"14"]);
+            assert_eq!(values(&h, "content-type"), [b"text/x-filter"]);
+            assert_eq!(values(&h, "server"), [b"veil-mesh"]);
+        });
+    }
+
+    /// B-701: メッシュが作ったローカル応答への HEAD は、GET と同じヘッダ（`content-length` は GET の本文の大きさ）で DATA を
+    /// 送らない。転送の段（使える上流が無い 503）・ルートを選ぶ段（直接の応答）、Wasm のビルドではフィルタを通したもの
+    /// （`complete_headers` の書き手）とプラグインのローカル応答も。HEAD の DATA は接続の層（B-266）も捨てるので、この試験は
+    /// クライアントから見た形を確かめる（書き手が DATA を送らないことは `head_and_204_replies_end_the_stream_on_headers` が見る）
+    #[test]
+    fn head_gets_the_get_headers_and_no_data() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let direct = || Opts {
+            direct: Some((200, DIRECT_BODY)),
+            ..Opts::default()
+        };
+        #[allow(unused_mut)]
+        let mut cases: Vec<(&str, testing::Mesh, u16, &'static [u8])> = vec![
+            (
+                "forward",
+                testing::mesh(Opts::default()),
+                503,
+                &b"no healthy upstream"[..],
+            ),
+            ("direct", testing::mesh(direct()), 200, DIRECT_BODY),
+        ];
+        #[cfg(feature = "wasm")]
+        cases.extend([
+            (
+                "forward, filter",
+                fixture::mesh_with(&[(fixture::PASS, fixture::SEE)], Opts::default()),
+                503,
+                &b"no healthy upstream"[..],
+            ),
+            (
+                "direct, filter",
+                fixture::mesh_with(&[(fixture::PASS, fixture::SEE)], direct()),
+                200,
+                DIRECT_BODY,
+            ),
+            (
+                "plugin reply",
+                fixture::plugin_reply_mesh(),
+                403,
+                fixture::PLUGIN_BODY,
+            ),
+        ]);
+        crate::runtime::block_on(async move {
+            for (name, m, status, body) in &cases {
+                let get = h2_request(&m.ctx, b"GET", false).await;
+                assert_eq!((get.status, &get.body[..]), (*status, *body), "{name}: GET");
+                let head = h2_request(&m.ctx, b"HEAD", false).await;
+                assert_eq!(head.status, *status, "{name}: HEAD");
+                assert_eq!(head.data, 0, "{name}: HEAD gets no DATA");
+                assert!(head.body.is_empty(), "{name}: HEAD gets no body");
+                let len = body.len().to_string();
+                for (r, what) in [(&get, "GET"), (&head, "HEAD")] {
+                    assert_eq!(
+                        values(&r.headers, "content-length"),
+                        [len.as_bytes()],
+                        "{name}: {what}"
+                    );
+                }
+                assert_eq!(
+                    values(&head.headers, "content-type"),
+                    values(&get.headers, "content-type"),
+                    "{name}: HEAD has the GET content-type"
+                );
+            }
+            cases
+        });
+    }
+
+    /// 書き手が受けたメッセージ（`H2RespMsg` は `Debug` を持たないので写す）
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Head {
+            status: u16,
+            length: Vec<Vec<u8>>,
+            end_stream: bool,
+        },
+        Body(Vec<u8>),
+        Other,
+    }
+
+    /// `lr` を書き手（[`local`]）へ渡し、送ったメッセージを返す
+    fn sent(lr: LocalReply, head_req: bool) -> Vec<Sent> {
+        let hcm = testing::mesh(Opts::default()).ctx.hcm.clone();
+        crate::runtime::block_on(async move {
+            let (tx, rx) = crate::stream_channel::channel(8);
+            let notify = Notify::new();
+            local(&tx, &notify, &lr, false, head_req, &hcm).await;
+            drop(tx);
+            let mut out = Vec::new();
+            while let Some(m) = rx.recv().await {
+                out.push(match m {
+                    H2RespMsg::Head {
+                        status,
+                        headers,
+                        end_stream,
+                    } => Sent::Head {
+                        status,
+                        length: values(&headers, "content-length")
+                            .into_iter()
+                            .map(|v| v.to_vec())
+                            .collect(),
+                        end_stream,
+                    },
+                    H2RespMsg::Body(b) => Sent::Body(b.to_vec()),
+                    _ => Sent::Other,
+                });
+            }
+            out
+        })
+    }
+
+    /// B-701: HEAD への応答は HEADERS に END_STREAM を付け、DATA を送らない（Wasm のフィルタを通した `complete_headers` の
+    /// 書き手も）。GET は本文を DATA で送る。204 は長さも DATA も無い
+    #[test]
+    fn head_and_204_replies_end_the_stream_on_headers() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let head = |length: &[u8], end_stream: bool, status: u16| Sent::Head {
+            status,
+            length: vec![length.to_vec()],
+            end_stream,
+        };
+        let lr = || LocalReply::new(503, ResponseFlag::NoHealthyUpstream);
+        assert_eq!(sent(lr(), true), [head(b"19", true, 503)]);
+        assert_eq!(
+            sent(lr(), false),
+            [
+                head(b"19", false, 503),
+                Sent::Body(b"no healthy upstream".to_vec())
+            ]
+        );
+        let no_content = || LocalReply::new(204, ResponseFlag::FaultInjected);
+        let empty = Sent::Head {
+            status: 204,
+            length: Vec::new(),
+            end_stream: true,
+        };
+        assert_eq!(sent(no_content(), false), [empty]);
+        #[cfg(feature = "wasm")]
+        {
+            // フィルタを通した応答（フィルタが `content-length` を違う値に替えていても書き手が決め直す）
+            let complete = |mut lr: LocalReply| {
+                lr.headers = vec![
+                    (
+                        Bytes::from_static(b"content-length"),
+                        Bytes::from_static(b"5"),
+                    ),
+                    (
+                        Bytes::from_static(b"content-type"),
+                        Bytes::from_static(b"text/plain"),
+                    ),
+                ];
+                lr.complete_headers = true;
+                lr
+            };
+            assert_eq!(sent(complete(lr()), true), [head(b"19", true, 503)]);
+            assert_eq!(
+                sent(complete(lr()), false),
+                [
+                    head(b"19", false, 503),
+                    Sent::Body(b"no healthy upstream".to_vec())
+                ]
+            );
+            assert_eq!(
+                sent(complete(no_content()), false),
+                [Sent::Head {
+                    status: 204,
+                    length: Vec::new(),
+                    end_stream: true,
+                }]
+            );
+        }
+    }
+
+    /// B-701: 204 のローカル応答（フォルトの注入）は `content-length` も本文も持たない（RFC 9110 §8.6。本文の
+    /// `fault filter abort` は送らない）。Wasm のフィルタを通したものも同じで、フィルタは `content-length` を見ない
+    #[test]
+    fn local_reply_204_has_no_length_and_no_data() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let abort = || Opts {
+            abort: Some(204),
+            ..Opts::default()
+        };
+        #[allow(unused_mut)]
+        let mut cases = vec![("no filter", testing::mesh(abort()))];
+        #[cfg(feature = "wasm")]
+        cases.push((
+            "filter",
+            fixture::mesh_with(&[(fixture::PASS, fixture::SEE)], abort()),
+        ));
+        crate::runtime::block_on(async move {
+            for (name, m) in &cases {
+                let r = h2_request(&m.ctx, b"GET", false).await;
+                assert_eq!(r.status, 204, "{name}");
+                assert!(values(&r.headers, "content-length").is_empty(), "{name}");
+                assert_eq!((r.data, r.body.len()), (0, 0), "{name}: no DATA");
+                #[cfg(feature = "wasm")]
+                if *name == "filter" {
+                    assert_eq!(values(&r.headers, "x-seen-cl"), [b"-none-"]);
+                }
+            }
+            cases
+        });
+    }
+
+    /// B-646 の第 6 段: メッシュのローカル応答の `content-length` は書き手が送る DATA の大きさから決める。フィルタが消した・
+    /// 短い値・長い値に替えた・2 つ目を足した応答も、`content-length` は 1 つで DATA と同じ大きさ
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn writer_owns_the_length_of_a_mesh_reply() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let cases: Vec<(&str, testing::Mesh)> = [
+            ("removed", fixture::REMOVE_LENGTH),
+            ("short", fixture::SHORT_LENGTH),
+            ("long and a second one", fixture::LONG_AND_SECOND_LENGTH),
+        ]
+        .into_iter()
+        .map(|(name, f)| {
+            (
+                name,
+                fixture::mesh_with(&[(fixture::PASS, f)], Opts::default()),
+            )
+        })
+        .collect();
+        crate::runtime::block_on(async move {
+            for (name, m) in &cases {
+                let r = h2_request(&m.ctx, b"GET", false).await;
+                assert_eq!(r.status, 503, "{name}");
+                assert_eq!(r.body, b"no healthy upstream", "{name}");
+                assert_eq!(values(&r.headers, "content-length"), [b"19"], "{name}");
+            }
+            cases
+        });
+    }
+
+    /// B-646 の第 6 段: プラグインのローカル応答が自分の `content-type`（と違う値の `content-length`）を付けても、
+    /// `content-type` はプラグインのもの 1 つ、`content-length` は本文の大きさ 1 つで届く。応答ヘッダの段のフィルタが読む
+    /// 値も同じ（以前は `content-type: text/plain` と `content-length` を足して 2 つずつになった）
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn plugin_reply_keeps_its_content_type_and_gets_one_length() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let m = fixture::plugin_reply_mesh();
+        crate::runtime::block_on(async move {
+            let r = h2_request(&m.ctx, b"GET", false).await;
+            let len = fixture::PLUGIN_BODY.len().to_string();
+            assert_eq!(r.status, 403);
+            assert_eq!(r.body, fixture::PLUGIN_BODY);
+            assert_eq!(values(&r.headers, "content-type"), [b"application/json"]);
+            assert_eq!(values(&r.headers, "content-length"), [len.as_bytes()]);
+            assert_eq!(values(&r.headers, "x-seen-ct"), [b"application/json"]);
+            assert_eq!(values(&r.headers, "x-seen-cl"), [len.as_bytes()]);
+        });
+    }
+
+    /// B-646 の第 6 段: 応答の前に切れる上流（HTTP/2 の上流は [`forward`]、HTTP/1.1 の上流は [`to_h1`]）は、ゲートウェイの
+    /// 誤りとしても数える（`consecutive_gateway` が 2、`consecutive_5xx` が 5 なら 2 回で外す。Envoy は切断・リセットを 503
+    /// として数える）
+    #[test]
+    fn upstream_resets_count_as_gateway_failures() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        for proto in [UpstreamProto::Http2, UpstreamProto::Http1] {
+            let m = testing::mesh(Opts {
+                upstream: Some(testing::upstream(2, None)),
+                proto,
+                consecutive_5xx: 5,
+                consecutive_gateway: 2,
+                ..Opts::default()
+            });
+            let m = crate::runtime::block_on(async move {
+                for i in 1..=2 {
+                    assert!(!m.ejected(), "{proto:?}: ejected before reset {i}");
+                    let r = h2_request(&m.ctx, b"GET", false).await;
+                    assert_eq!(r.status, 503, "{proto:?}");
+                }
+                m
+            });
+            assert!(
+                m.ejected(),
+                "HTTP/2 client, {proto:?} upstream: two resets eject it (consecutive_gateway = 2)"
+            );
+        }
+    }
+
+    /// B-722・B-723: HTTP/2 の上流から中継する本文を持たない応答（204・304）は HEADERS で終わり、上流が付けた DATA は
+    /// 中継しない（以前は 204・304 に付いた DATA をそのまま送り、`content-length` の無い 204 に DATA の付いた応答になった）。
+    /// HEAD への応答も DATA を持たない（接続の層も捨てる。B-266）
+    #[test]
+    fn no_body_responses_from_an_h2_upstream_carry_no_data() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let m = testing::mesh(Opts {
+            upstream: Some(testing::h2_upstream(8)),
+            proto: UpstreamProto::Http2,
+            ..Opts::default()
+        });
+        crate::runtime::block_on(async move {
+            let cases: [(&'static [u8], &'static [u8], u16, Option<&[u8]>); 6] = [
+                (b"GET", b"/204", 204, None),
+                (b"GET", b"/304", 304, Some(b"5")),
+                (b"HEAD", b"/", 200, Some(b"5")),
+                (b"GET", b"/rude/204", 204, None),
+                (b"GET", b"/rude/304", 304, Some(b"5")),
+                (b"HEAD", b"/rude", 200, Some(b"5")),
+            ];
+            for (method, path, status, len) in cases {
+                let name = String::from_utf8_lossy(path).into_owned();
+                let r = h2_request_to(&m.ctx, method, path, &[]).await;
+                assert_eq!(r.status, status, "{name}");
+                assert_eq!(r.data, 0, "{name}: no DATA");
+                assert_eq!(
+                    values(&r.headers, "content-length"),
+                    len.into_iter().collect::<Vec<_>>(),
+                    "{name}"
+                );
+            }
+            let get = h2_request(&m.ctx, b"GET", false).await;
+            assert_eq!((get.status, &get.body[..]), (200, &b"hello"[..]));
+            m
+        });
+    }
+
+    /// B-722: 中継する応答の本文の有無はクライアントが送ったメソッド（フィルタが書き換える前）で決める。フィルタが GET を
+    /// HEAD に替えれば上流は本文を返さないので、上流の `content-length: 5` を捨てて DATA の無い応答にする（以前は
+    /// `content-length: 5` のまま DATA の無い応答〈RFC 9113 §8.1.1 の malformed〉だった）。HEAD を GET に替えても、
+    /// クライアントへは DATA を送らず、`content-length` は上流の GET の値。HTTP/1.1・HTTP/2 の上流で
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn relay_body_follows_the_method_the_client_sent() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let mut cases = Vec::new();
+        for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
+            let up = || match proto {
+                UpstreamProto::Http2 => testing::h2_upstream(8),
+                _ => testing::h1_upstream(8),
+            };
+            let opts = || Opts {
+                upstream: Some(up()),
+                proto,
+                ..Opts::default()
+            };
+            let to_get = fixture::mesh_with(&[(fixture::TO_GET, fixture::PASS)], opts());
+            let to_head = fixture::mesh_with(&[(fixture::TO_HEAD, fixture::PASS)], opts());
+            cases.push((proto, to_get, to_head));
+        }
+        crate::runtime::block_on(async move {
+            for (proto, to_get, to_head) in &cases {
+                let r = h2_request_to(&to_get.ctx, b"HEAD", b"/", &[]).await;
+                assert_eq!((r.status, r.data), (200, 0), "{proto:?}: HEAD to GET");
+                assert_eq!(values(&r.headers, "content-length"), [b"5"], "{proto:?}");
+                let r = h2_request(&to_head.ctx, b"GET", false).await;
+                assert_eq!((r.status, r.data), (200, 0), "{proto:?}: GET to HEAD");
+                assert!(
+                    values(&r.headers, "content-length").is_empty(),
+                    "{proto:?}: GET to HEAD drops the upstream length"
+                );
+            }
+            cases
+        });
+    }
+
+    /// B-724: プラグインのローカル応答のヘッダのうち、フィールドとして書けない名前（後ろに空白のある `content-length `・
+    /// 疑似ヘッダの `:status`・`x:y`）は捨てる（以前は通常のヘッダの後ろに疑似ヘッダを置いた malformed な HEADERS になり、
+    /// クライアントはストリームをリセットした）
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn plugin_reply_drops_headers_that_are_not_fields() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let m = fixture::mesh_with(
+            &[(fixture::BAD_HEADER_REPLY, fixture::PASS)],
+            Opts::default(),
+        );
+        crate::runtime::block_on(async move {
+            let r = h2_request(&m.ctx, b"GET", false).await;
+            assert_eq!((r.status, &r.body[..]), (403, fixture::PLUGIN_BODY));
+            let len = fixture::PLUGIN_BODY.len().to_string();
+            assert_eq!(values(&r.headers, "content-length"), [len.as_bytes()]);
+            assert_eq!(values(&r.headers, "content-type"), [b"application/json"]);
+            assert!(
+                !r.headers
+                    .iter()
+                    .any(|(k, _)| k.iter().any(|b| matches!(*b, b':' | b' '))),
+                "{:?}",
+                r.headers
+            );
+            m
+        });
+    }
+
+    /// B-725: プラグインの 1xx のローカル応答は 500 で届く（以前は END_STREAM の付いた 103 の HEADERS を送り、クライアントは
+    /// 最後の応答を受けずにストリームが終わった）
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn plugin_reply_1xx_is_sent_as_500() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let m = fixture::mesh_with(&[(fixture::REPLY_103, fixture::PASS)], Opts::default());
+        crate::runtime::block_on(async move {
+            let methods: [&'static [u8]; 2] = [b"GET", b"HEAD"];
+            for method in methods {
+                let r = h2_request(&m.ctx, method, false).await;
+                assert_eq!(r.status, 500);
+            }
+            m
+        });
+    }
 }

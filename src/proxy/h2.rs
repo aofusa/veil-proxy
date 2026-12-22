@@ -19,7 +19,7 @@ use super::*;
 /// HTTP/2 コネクションのメインループを実行し、各ストリームのリクエストを処理します。
 /// HTTP/1.1 と同等のセキュリティチェック、ルーティング、プロキシ機能をサポート。
 #[cfg(feature = "http2")]
-pub(super) async fn handle_http2_connection<S>(tls_stream: S, client_ip: &str)
+pub(super) async fn handle_http2_connection<S>(tls_stream: S, client_ip: &str, peer: SocketAddr)
 where
     S: crate::runtime::io::AsyncReadRent
         + crate::runtime::io::AsyncWriteRentExt
@@ -48,8 +48,15 @@ where
     let mut connection_metric = ActiveConnectionMetric::new(true);
 
     // カスタムリクエストハンドラーを使用してメインループ実行
-    let result =
-        handle_http2_requests(&mut conn, client_ip, &mut connection_metric, None, true).await;
+    let result = handle_http2_requests(
+        &mut conn,
+        client_ip,
+        peer,
+        &mut connection_metric,
+        None,
+        true,
+    )
+    .await;
 
     match result {
         // B-487: 読まないクライアントで書き込みが止まって閉じた（相手の都合で起きるので debug!。B-235）
@@ -74,6 +81,8 @@ where
 pub(super) async fn handle_http2_requests<S>(
     conn: &mut http2::Http2Connection<S>,
     client_ip: &str,
+    // 受け付けた接続の相手（B-562。以前は IP の文字列からポート 80・0 で作り直していた）
+    peer: SocketAddr,
     connection_metric: &mut ActiveConnectionMetric,
     // F-200: 平文リスナー（`listen_cleartext`）で `enable_secure_redirect = true` のとき、
     // すべての要求を https へ 301 で返す（TLS の接続は常に None）。値はリダイレクト先のポート（F-260）。
@@ -96,7 +105,15 @@ where
         #[cfg(feature = "handler")]
         tls,
     };
-    handle_http2_requests_with(conn, client_ip, connection_metric, redirect_https, &svc).await
+    let client = H2ClientConn::new(client_ip, peer, conn.raw_fd());
+    handle_http2_requests_with(
+        conn,
+        client.client(),
+        connection_metric,
+        redirect_https,
+        &svc,
+    )
+    .await
 }
 
 /// HTTP/2 の per-stream 処理を差し替える口（F-222: メッシュのデータプレーンが自分のルーティングと上流で
@@ -190,7 +207,8 @@ impl H2Service for ProxyH2Service {
 #[cfg(feature = "http2")]
 pub(crate) async fn handle_http2_requests_with<S, V>(
     conn: &mut http2::Http2Connection<S>,
-    client_ip: &str,
+    // 下流の接続のクライアント（呼び出し元が接続ごとに 1 回 [`H2ClientConn`] で作り、接続を終えるときに後始末する）
+    client: &std::rc::Rc<H2Client>,
     connection_metric: &mut ActiveConnectionMetric,
     redirect_https: Option<u16>,
     svc: &V,
@@ -207,10 +225,6 @@ where
     use http2::Http2Error;
 
     let notify = crate::stream_channel::Notify::new();
-    // F-162: per-stream 固定費削減。`client_ip` の `Rc<str>` 化と `SocketAddr` 解決は
-    // 接続あたり 1 回だけ行い、以降は `Rc::clone`（参照カウント +1）と値渡し（Copy）で使い回す。
-    let client_ip_rc: std::rc::Rc<str> = std::rc::Rc::from(client_ip);
-    let client_socket_addr = h2_client_socket_addr(client_ip);
     let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
     // `drive_h2_streams` のストリーム ID 走査用バッファ（F-157）。コネクションごとに
     // 1 本持ち回して毎イテレーションのヒープ確保を避ける。
@@ -342,8 +356,7 @@ where
                             &mut streams,
                             &notify,
                             svc,
-                            &client_ip_rc,
-                            client_socket_addr,
+                            client,
                             connection_metric,
                             redirect_https,
                         );
@@ -390,8 +403,7 @@ where
                             &mut streams,
                             &notify,
                             svc,
-                            &client_ip_rc,
-                            client_socket_addr,
+                            client,
                             connection_metric,
                             redirect_https,
                         );
@@ -500,7 +512,8 @@ where
                 Err(Http2Error::Io(ref e)) if is_connection_closed_error(e) => {
                     debug!(
                         "[HTTP/2] Connection closed by client (expected): {} (client: {})",
-                        e, client_ip
+                        e,
+                        client.ip()
                     );
                     break;
                 }
@@ -573,10 +586,8 @@ pub(crate) struct H2RequestCtx {
     /// 無効時は誰も読まないためフィールド自体を無くす（dead_code 回避）。
     #[cfg(feature = "wasm")]
     trailers: Vec<crate::http2::hpack::HeaderField>,
-    /// 接続あたり 1 回だけ確保して `Rc::clone`（参照カウント +1）で使い回す（F-162）。
-    pub(crate) client_ip: std::rc::Rc<str>,
-    /// `client_ip` から解決した `SocketAddr`。接続確立時に 1 回だけ解決する（F-162）。
-    pub(crate) client_socket_addr: SocketAddr,
+    /// 下流の接続のクライアント。接続あたり 1 回だけ確保して `Rc::clone`（参照カウント +1）で使い回す（F-162・B-562）。
+    pub(crate) client: std::rc::Rc<H2Client>,
     /// 平文リスナーの `enable_secure_redirect`（F-200）。`Some(port)` なら要求を https の `port` へ 301 で返す（F-260）。
     pub(crate) redirect_https: Option<u16>,
     /// TLS（ALPN の h2）の接続か。平文の h2c・メッシュは false（B-204。ハンドラの `Request::is_tls`）。
@@ -686,8 +697,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
     streams: &mut http2::stream::StreamIdMap<H2ActiveStream>,
     notify: &crate::stream_channel::Notify,
     svc: &V,
-    client_ip: &std::rc::Rc<str>,
-    client_socket_addr: SocketAddr,
+    client: &std::rc::Rc<H2Client>,
     connection_metric: &mut ActiveConnectionMetric,
     redirect_https: Option<u16>,
 ) where
@@ -714,7 +724,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
         return;
     }
     let (plan, route, denied) = if body_pending && redirect_https.is_none() && !tunnel {
-        let plan = svc.streaming_plan(conn, stream_id, client_ip, client_socket_addr);
+        let plan = svc.streaming_plan(conn, stream_id, client.ip(), client.peer);
         if plan.body_timeout_secs > 0 {
             conn.set_stream_recv_timeout(stream_id, plan.body_timeout_secs);
         }
@@ -769,8 +779,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
         body: parts.body.freeze(),
         #[cfg(feature = "wasm")]
         trailers: parts.trailers,
-        client_ip: std::rc::Rc::clone(client_ip),
-        client_socket_addr,
+        client: std::rc::Rc::clone(client),
         redirect_https,
         #[cfg(feature = "handler")]
         tls: svc.tls(),
@@ -1454,7 +1463,7 @@ where
             Backend::Proxy(ug, sec, _comp, buf, cache, modules) => {
                 if modules
                     .as_ref()
-                    .is_some_and(|m: &Arc<Vec<crate::wasm_plugin_config::ModuleRef>>| !m.is_empty())
+                    .is_some_and(|m: &Arc<crate::wasm_plugin_config::ModuleList>| !m.is_empty())
                 {
                     break 'plan None;
                 }
@@ -1534,15 +1543,107 @@ where
     }
 }
 
-/// クライアント IP 文字列を `SocketAddr` に変換する（ルーティング入力）。
+/// 下流の HTTP/2 接続のクライアント（F-162・B-562）。接続ごとに 1 回だけ確保し、ストリームの要求には `Rc::clone` で渡す。
+///
+/// 以前は IP の文字列（`Rc<str>`）と、その文字列から作り直した `SocketAddr`（ポートは 80 か 0）を要求ごとに別に渡していた。
 #[cfg(feature = "http2")]
-pub(super) fn h2_client_socket_addr(client_ip: &str) -> SocketAddr {
-    if let Ok(addr) = client_ip.parse::<SocketAddr>() {
-        addr
-    } else if let Ok(ip) = client_ip.parse::<std::net::IpAddr>() {
-        SocketAddr::new(ip, 80)
-    } else {
-        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)), 0)
+pub(crate) struct H2Client {
+    /// クライアントの IP アドレスの文字列（ルーティング・ログ・セキュリティの検査に渡すもの）
+    pub(crate) ip: crate::http_utils::IpStr,
+    /// 受け付けた接続の相手のアドレス（ポートも本物。Proxy-Wasm の `source.address`・`source.port`）
+    pub(crate) peer: SocketAddr,
+    /// 接続のソケット（Proxy-Wasm の `destination.*` の `getsockname`。接続を終えた後は `None`）
+    #[cfg(feature = "wasm")]
+    fd: std::cell::Cell<Option<crate::runtime::handle::RawFd>>,
+    /// 接続の両端（Proxy-Wasm の `source.*`・`destination.*`。B-562）。それを読めるモジュールのルートの要求が最初に来たときに
+    /// 作る（[`Self::wasm_conn`]）
+    #[cfg(feature = "wasm")]
+    wasm_conn: std::cell::RefCell<Option<std::sync::Arc<crate::wasm::ConnAddrs>>>,
+}
+
+#[cfg(feature = "http2")]
+impl H2Client {
+    /// `client_ip` は呼び出し元が作った IP の文字列（IP の表記でなければ `peer` の IP）。`fd` は接続のソケット
+    pub(crate) fn new(
+        client_ip: &str,
+        peer: SocketAddr,
+        fd: crate::runtime::handle::RawFd,
+    ) -> Self {
+        #[cfg(not(feature = "wasm"))]
+        let _ = fd;
+        Self {
+            ip: crate::http_utils::IpStr::from_ip_text(client_ip)
+                .unwrap_or_else(|| crate::http_utils::IpStr::new(peer.ip())),
+            peer,
+            #[cfg(feature = "wasm")]
+            fd: std::cell::Cell::new(Some(fd)),
+            #[cfg(feature = "wasm")]
+            wasm_conn: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// クライアントの IP アドレスの文字列
+    #[inline]
+    pub(crate) fn ip(&self) -> &str {
+        self.ip.as_str_no_bounds_check()
+    }
+
+    /// 接続の両端（B-562）。接続の最初の要求で作り、`local` が要るのにまだ読んでいなければ（前の要求のルートのモジュールが
+    /// `destination.*` を読めなかった）`getsockname` して作り直す（接続ごとに最大 1 回。接続を終えた後は自分の側が無い）。
+    /// IPv4 射影のアドレスは IPv4 に、Unix ドメインソケットの接続はソケットの名前にする
+    /// （[`crate::wasm::ConnAddrs::accepted`]）
+    #[cfg(feature = "wasm")]
+    #[inline(never)]
+    pub(crate) fn wasm_conn(&self, local: bool) -> std::sync::Arc<crate::wasm::ConnAddrs> {
+        let mut conn = self.wasm_conn.borrow_mut();
+        match &*conn {
+            Some(c) if c.local_read || !local => c.clone(),
+            _ => {
+                let c = std::sync::Arc::new(crate::wasm::ConnAddrs::accepted(
+                    self.peer,
+                    self.fd.get(),
+                    local,
+                ));
+                *conn = Some(c.clone());
+                c
+            }
+        }
+    }
+}
+
+/// 1 つの接続の [`H2Client`]（F-162・B-562）。接続のループ（[`handle_http2_requests_with`]）を呼ぶ側が接続ごとに 1 回だけ作って
+/// ループに参照で渡し、ループはストリームの要求に `Rc::clone` で渡す。これを捨てるとき（ループが返った・接続の future が
+/// 捨てられた）に接続のソケットを手放させる（要求のタスクは接続より長く生き得るので、閉じた後に同じ番号で開いた別の
+/// ソケットを読まない）。
+///
+/// 作るのと後始末をループの外に置く: ループの関数の中で作り、後始末をスコープの守り（`Drop`）で持つと、Wasm の無いルートでも
+/// 接続のループのレジスタの割り当てとブロックの並びが変わり、`--profile dist` で要求あたり約 26 命令増えた（B-562）
+#[cfg(feature = "http2")]
+pub(crate) struct H2ClientConn(std::rc::Rc<H2Client>);
+
+#[cfg(feature = "http2")]
+impl H2ClientConn {
+    /// `client_ip` は呼び出し元が作った IP の文字列（IP の表記でなければ `peer` の IP）。`fd` は接続のソケット
+    pub(crate) fn new(
+        client_ip: &str,
+        peer: SocketAddr,
+        fd: crate::runtime::handle::RawFd,
+    ) -> Self {
+        Self(std::rc::Rc::new(H2Client::new(client_ip, peer, fd)))
+    }
+
+    /// 接続のループに渡すクライアント
+    #[inline]
+    pub(crate) fn client(&self) -> &std::rc::Rc<H2Client> {
+        &self.0
+    }
+}
+
+#[cfg(feature = "http2")]
+impl Drop for H2ClientConn {
+    fn drop(&mut self) {
+        #[cfg(feature = "wasm")]
+        self.0.fd.set(None);
     }
 }
 
@@ -1606,12 +1707,61 @@ pub(super) async fn h2_request_task(
             status,
             resp_size,
             ctx.start,
-            &ctx.client_ip,
+            ctx.client.ip(),
             "",
         );
     }
     // resp_tx / req_rx はここで drop → メインループへ EOF 伝播。
     notify.notify();
+}
+
+/// Wasm のルートの要求の属性のうち、接続の両端（B-562）と大きさ（B-563）を、ルートのモジュールのどれかが読める群の分だけ
+/// 作って置く（`h2_dispatch` の呼び出し元が、群の無いルートでは前と同じ値だけを置く。この関数はインライン化しない:
+/// 呼び出し元の要求ごとの経路に、群のあるルートの組み立てを載せない）
+#[cfg(all(feature = "http2", feature = "wasm"))]
+#[inline(never)]
+fn h2_set_wasm_request_info(
+    modules_to_apply: &crate::wasm_plugin_config::WasmModules,
+    ctx: &H2RequestCtx,
+    attrs: u8,
+) {
+    use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+    use crate::wasm::{request_str, RequestStr};
+    let info = crate::wasm::RequestInfo {
+        authority: request_str(RequestStr::Authority, &ctx.authority, ""),
+        scheme: h2_wasm_scheme(&ctx.headers),
+        protocol: "HTTP/2",
+        // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
+        start: ctx.start,
+        // B-562: 受け付けた接続の相手と、接続の自分の側（接続ごとに 1 つ作ったものの参照）
+        conn: if attrs & (SOURCE | DESTINATION) != 0 {
+            Some(ctx.client.wasm_conn(attrs & DESTINATION != 0))
+        } else {
+            None
+        },
+        attrs,
+    };
+    if attrs & SIZES != 0 {
+        // B-563: 復号した要求ヘッダの名前と値の長さの和（擬似ヘッダを含む。検査のために前から数えている）、`content-length`
+        // （無い・読めなければ 0）と、受け終えた本文（要求ヘッダの段には見せず、本文の段・その後の段で見せる）
+        let content_length = ctx
+            .headers
+            .iter()
+            .find(|h| h.name.as_ref() == b"content-length")
+            .and_then(|h| std::str::from_utf8(&h.value).ok()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        modules_to_apply.set_request_info_and_sizes(
+            info,
+            crate::wasm::RequestSizes {
+                header: u32::try_from(ctx.header_size).unwrap_or(u32::MAX),
+                content_length,
+                body: ctx.body.len() as u64,
+                received: 0,
+            },
+        );
+    } else {
+        modules_to_apply.set_request_info(info);
+    }
 }
 
 /// Proxy-Wasm のゲストに見せる要求の `:scheme`（B-408。`request.scheme` も同じ）。
@@ -1632,7 +1782,7 @@ async fn h2_serve_tunnel(
     resp_tx: crate::stream_channel::Sender<H2RespMsg>,
     notify: crate::stream_channel::Notify,
 ) -> (u16, u64, u64) {
-    let req = ws_tunnel::TunnelRequest {
+    let mut req = ws_tunnel::TunnelRequest {
         path: ctx.path.clone(),
         authority: ctx.authority.clone(),
         protocol: ctx.protocol.clone().unwrap_or_default(),
@@ -1645,8 +1795,10 @@ async fn h2_serve_tunnel(
             .filter(|h| !h.name.starts_with(b":"))
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect(),
-        client_ip: ctx.client_ip.clone(),
-        client_addr: ctx.client_socket_addr,
+        // HTTP/2 は接続の `H2Client` のものを読む（[`ws_tunnel::TunnelRequest::client_ip`]）
+        #[cfg(feature = "http3")]
+        h3_client_ip: None,
+        client_addr: ctx.client.peer,
         redirect_https: ctx.redirect_https,
         #[cfg(feature = "handler")]
         tls: ctx.tls,
@@ -1654,11 +1806,12 @@ async fn h2_serve_tunnel(
         start: ctx.start,
     };
     ws_tunnel::serve(
-        req,
+        &mut req,
         req_rx,
         ws_tunnel::TunnelOut::H2 {
             tx: resp_tx,
             notify,
+            client: std::rc::Rc::clone(&ctx.client),
         },
     )
     .await
@@ -1764,7 +1917,7 @@ pub(super) async fn h2_finish_upstream_headers(
 ) -> Result<Vec<(Bytes, Bytes)>, super::sendfile::HeadLocal> {
     security.apply_response_headers(&mut headers);
     #[cfg(feature = "wasm")]
-    let mut headers = apply_h2_wasm_response_headers(wasm_modules, status, headers).await?;
+    let mut headers = apply_h2_wasm_response_headers::<true>(wasm_modules, status, headers).await?;
     #[cfg(not(feature = "wasm"))]
     let _ = status;
     crate::route_cors::apply_bytes(&mut headers, security);
@@ -2005,7 +2158,7 @@ fn h2_route_request(
             method,
             headers_raw,
             raw_query,
-            &ctx.client_socket_addr,
+            &ctx.client.peer,
             true,
         );
         #[cfg(feature = "wasm")]
@@ -2045,7 +2198,7 @@ pub(super) async fn h2_dispatch(
 ) -> (u16, u64) {
     let method = &ctx.method[..];
     let path = &ctx.path[..];
-    let client_ip: &str = &ctx.client_ip;
+    let client_ip: &str = ctx.client.ip();
 
     // F-200: 平文リスナーの HTTPS リダイレクト。
     if let Some(port) = ctx.redirect_https {
@@ -2159,15 +2312,26 @@ pub(super) async fn h2_dispatch(
             if let Some(wasm_engine) = modules_to_apply.engine() {
                 // B-408: ゲストに見せる `:authority`・`:scheme`・プロトコル（疑似ヘッダはホストが context から作る）
                 let ip_arc = request_str(RequestStr::ClientIp, client_ip.as_bytes(), "");
-                modules_to_apply.set_request_info(crate::wasm::RequestInfo {
-                    authority: request_str(RequestStr::Authority, &ctx.authority, ""),
-                    scheme: h2_wasm_scheme(&ctx.headers),
-                    protocol: "HTTP/2",
-                    // `request.time`（F-338。アクセスログと同じ要求の開始時刻）
-                    start: ctx.start,
-                    // `source.address`（F-336。要求の段に渡すものと同じ `Arc`）
-                    client_ip: ip_arc.clone(),
-                });
+                // B-562・B-563: どのモジュールも接続・大きさの属性を読めないルート（既定の `allowed_properties`）は前と同じ
+                // 値だけを置く（群の検査 1 回のほかは前と同じ）。読めるルートはインライン化しない関数で組み立てる
+                let attrs = modules_to_apply.attrs();
+                {
+                    use crate::wasm::attr_group::{DESTINATION, SIZES, SOURCE};
+                    if attrs & (SOURCE | DESTINATION | SIZES) == 0 {
+                        modules_to_apply.set_request_info(crate::wasm::RequestInfo {
+                            authority: request_str(RequestStr::Authority, &ctx.authority, ""),
+                            scheme: h2_wasm_scheme(&ctx.headers),
+                            protocol: "HTTP/2",
+                            // `request.time`（F-338。アクセスログと同じ要求の開始時刻。Wasm のルートは本文を受け終えてから
+                            // タスクを始めるので、本文を複数の周回で受けた要求は最初のバイトより後になる）
+                            start: ctx.start,
+                            conn: None,
+                            attrs,
+                        });
+                    } else {
+                        h2_set_wasm_request_info(&modules_to_apply, ctx, attrs);
+                    }
+                }
                 // WASM ホスト API 境界は `Vec<u8>` 所有ペアを要求するため、ここでのみ
                 // `Bytes` → `Vec<u8>` へコピーする（guest 側は独立コピーを要するため
                 // 避けられない境界コスト。ホットパス本体〈R1/R2〉には影響しない）。
@@ -2396,8 +2560,7 @@ pub(super) async fn h2_dispatch(
             header_count: ctx.header_count,
             body: wasm_request_body_override.unwrap_or_else(|| ctx.body.clone()),
             trailers: ctx.trailers.clone(),
-            client_ip: ctx.client_ip.clone(),
-            client_socket_addr: ctx.client_socket_addr,
+            client: ctx.client.clone(),
             redirect_https: ctx.redirect_https,
             #[cfg(feature = "handler")]
             tls: ctx.tls,
@@ -2481,7 +2644,7 @@ pub(super) async fn h2_dispatch(
                 // `proxy_on_log` を呼ばなかった）
                 #[cfg(feature = "wasm")]
                 {
-                    match apply_h2_wasm_response_headers(
+                    match apply_h2_wasm_response_headers::<false>(
                         &wasm_modules_to_apply,
                         status,
                         built_headers,
@@ -2595,7 +2758,7 @@ pub(super) async fn h2_api_handler(
         ctx.path.clone(),
         headers,
         ctx.body.clone(),
-        &ctx.client_ip,
+        ctx.client.ip(),
         crate::api::request::HttpVersion::Http2,
     );
     req.tls = ctx.tls;
@@ -2768,7 +2931,7 @@ pub(super) async fn h2_proxy(
                     req_path,
                     prefix,
                     h2_header_pairs(&ctx.headers),
-                    &ctx.client_ip,
+                    ctx.client.ip(),
                 );
             }
             match h2_serve_hit(resp_tx, notify, hit, security).await {
@@ -2817,7 +2980,7 @@ pub(super) async fn h2_proxy(
     };
 
     let server =
-        match upstream_group.select_with_key(&ctx.client_ip, hash_key_owned.as_deref(), None) {
+        match upstream_group.select_with_key(ctx.client.ip(), hash_key_owned.as_deref(), None) {
             Some(s) => s,
             None => {
                 return h2_emit_gateway_error(resp_tx, notify, 502, cache_ctx.as_deref(), security)
@@ -2888,7 +3051,7 @@ pub(super) async fn h2_proxy(
             .any(|h| header_pair_is_grpc(&h.name, &h.value));
         let added = expanded_added_headers(
             security,
-            &ctx.client_ip,
+            ctx.client.ip(),
             &ctx.authority,
             std::str::from_utf8(req_path).unwrap_or("/"),
             ViaProto::Http2,
@@ -2970,7 +3133,7 @@ pub(super) async fn h2_proxy(
     request.extend_from_slice(b"\r\n");
     let added = expanded_added_headers(
         security,
-        &ctx.client_ip,
+        ctx.client.ip(),
         &ctx.authority,
         std::str::from_utf8(req_path).unwrap_or("/"),
         ViaProto::Http2,
@@ -3598,7 +3761,7 @@ pub(super) async fn h2_proxy_h2c(
     // ホップバイホップ・`te`（gRPC 以外）の除外は上流クライアント側（F-174）でも行う。
     let added = expanded_added_headers(
         security,
-        &ctx.client_ip,
+        ctx.client.ip(),
         &ctx.authority,
         std::str::from_utf8(&ctx.path).unwrap_or("/"),
         ViaProto::Http2,
@@ -4850,7 +5013,7 @@ pub(super) async fn h2_sendfile(
     };
     #[cfg(feature = "wasm")]
     let header_store =
-        match apply_h2_wasm_response_headers(wasm_modules, status, built_headers).await {
+        match apply_h2_wasm_response_headers::<false>(wasm_modules, status, built_headers).await {
             Ok(h) => h,
             Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
         };
@@ -4950,7 +5113,7 @@ pub(super) async fn h2_relay_h2_streaming(
     let addr = target.conn_addr();
     let added = expanded_added_headers(
         security,
-        &ctx.client_ip,
+        ctx.client.ip(),
         &ctx.authority,
         path_str,
         ViaProto::Http2,
@@ -5226,7 +5389,7 @@ pub(super) async fn h2_serve_streaming(
 ) -> (u16, u64, u64) {
     let method = &ctx.method[..];
     let path = &ctx.path[..];
-    let client_ip: &str = &ctx.client_ip;
+    let client_ip: &str = ctx.client.ip();
 
     // B-550: 下見（`h2_route_streaming_plan`）が選んで検査したルートで中継する（経路を解決し直さない。以前は解決し
     // 直していて、別のルートを選ぶと、そのルートの `[route.security]` を通らずに上流へ送っていた）。下見がストリーミング
@@ -5351,7 +5514,7 @@ pub(super) async fn h2_serve_streaming(
     request.extend_from_slice(b"\r\n");
     let added = expanded_added_headers(
         security,
-        &ctx.client_ip,
+        ctx.client.ip(),
         &ctx.authority,
         path_str,
         ViaProto::Http2,

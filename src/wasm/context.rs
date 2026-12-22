@@ -111,6 +111,12 @@ pub fn empty_plugin_data() -> PluginData {
 ///
 /// `:authority`・`:scheme` の疑似ヘッダと `request.host`・`request.scheme`・`request.protocol`・`request.time` の
 /// プロパティになる。要求ごとの [`super::RequestSessions`] に置き、要求のすべての段の context へ写す。
+///
+/// 接続の属性（B-562）は、ルートのモジュールのどれかが読める群（[`Self::attrs`]・[`super::attr_group`]）にあるときだけ
+/// プロトコルの側が入れる（無ければ `conn` は `None`。どのモジュールも読めない〈読めないプロパティは値が無い〉）。接続の
+/// 両端は接続ごとに 1 つの [`ConnAddrs`] を参照で持ち、要求ごとに写さない。大きさ（B-563）と応答の出どころ（B-564）は
+/// ここに持たず、群のあるルートでだけ段の始まりに context の [`HttpContext::request_sizes`]・
+/// [`HttpContext::code_details`] へ置く（群の無いルートの要求の属性は前と同じ大きさで、段ごとの写しも前と同じ）
 #[derive(Clone)]
 pub struct RequestInfo {
     /// `:authority`（HTTP/1.1 は `Host`）
@@ -123,9 +129,140 @@ pub struct RequestInfo {
     /// このために時刻を読まない（HTTP/2・HTTP/3 は要求のタスクの開始時刻、HTTP/1.1 と拡張 CONNECT のトンネルは実行器の
     /// 粗い時計〈`runtime::time::coarse_now`〉）
     pub start: std::time::Instant,
-    /// クライアントの IP アドレス（`source.address`。F-336: 要求の段の外〈応答の段・ログの段〉でも見せる）。プロトコルの側が
-    /// 要求の段に渡すものと同じ `Arc`（[`super::request_str`]）
-    pub client_ip: std::sync::Arc<str>,
+    /// 下流の接続の両端（`source.*`・`destination.*`。B-562）。ルートのモジュールのどれかが `source.*` か
+    /// `destination.*` を読めるときだけ `Some`（接続ごとに 1 つ作ったものの参照）
+    pub conn: Option<std::sync::Arc<ConnAddrs>>,
+    /// ルートのモジュールのどれかが読める属性の群（[`super::attr_group`]。プロトコルの側が要求の並びから写す）。
+    /// 大きさ・応答の出どころのプロパティは、この群があるときだけ context の値を読む
+    pub attrs: u8,
+}
+
+/// 要求の大きさ（B-563。`request.size`・`request.total_size`）。
+///
+/// Envoy と同じく、本文のバイト数は「その段までに受けた分」（`StreamInfo::bytesReceived`）: 要求ヘッダの段は 0、要求本文の段は
+/// その段が受けた分、その後の段（要求トレーラ・応答・ログ）は本文の全体。`request.size` は `Content-Length` があればその値、
+/// 無ければ受けた分
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct RequestSizes {
+    /// 要求ヘッダの大きさ（`request.total_size`。名前と値の長さの和。擬似ヘッダ〈HTTP/1.1 は要求の行と `Host` から作るもの〉を
+    /// 含む。Envoy の `HeaderMap::byteSize`）
+    pub header: u32,
+    /// 要求の `Content-Length` の値（`request.size`。無い・0 なら 0 で、受けた分を見せる。0 の本文は受けた分も 0）
+    pub content_length: u64,
+    /// 本文の全体のバイト数（プロトコルが要求の入口で知っているもの。HTTP/1.1 は `Content-Length`、HTTP/2・HTTP/3 は受け終えた
+    /// 本文。分からなければ〈HTTP/1.1 の chunked〉0 で、本文の段が数えた分だけになる）
+    pub body: u64,
+    /// 受けた本文のバイト数（Envoy の `bytesReceived`）。要求の並びでは本文の段が数えたもの、context ではその段から見える値
+    /// （[`crate::wasm::RequestSessions`] が段の始まりに決める）
+    pub received: u64,
+}
+
+impl RequestSizes {
+    /// 要求の本文を受け終えた後の段の値（受けた分と、プロトコルが知っている本文の全体の大きい方）
+    #[inline]
+    pub(crate) fn finished(mut self) -> Self {
+        self.received = self.received.max(self.body);
+        self
+    }
+}
+
+/// 下流の接続の両端のアドレス（Proxy-Wasm の `source.*`・`destination.*`。B-562）。
+///
+/// 接続ごとに、その接続で `source.*` か `destination.*` を読めるモジュールのルートの要求が最初に来たときに 1 つ作り、
+/// 要求の属性（[`RequestInfo::conn`]）は参照を持つ（要求ごとにアドレスを写さない）。L4 のネットワークフィルタは接続ごとに
+/// 1 つ作る（[`HttpContext::network_conn`]）。
+///
+/// IP のアドレスは Envoy と同じく IPv4 射影の IPv6 アドレス（`::ffff:a.b.c.d`。`[::]` で待ち受けたリスナーが IPv4 の
+/// クライアントから受けた接続）を IPv4 にする（[`Self::new`]）。Unix ドメインソケットの接続は Envoy の pipe と同じく、
+/// 両端ともリスナーのソケットの名前（[`Self::pipe`]）
+#[derive(Debug)]
+pub struct ConnAddrs {
+    /// 接続の相手（受け付けたときのもの。読むときにスタックで `ip:port` にする）
+    pub peer: std::net::SocketAddr,
+    /// 接続の自分の側。分からない・読んでいなければ `None`（HTTP/1.1・HTTP/2 は `destination.*` を読めるモジュールの
+    /// ルートの要求が来たときに接続ごとに 1 回だけ `getsockname` する。HTTP/3 はワーカーが受けているソケットのアドレス）
+    pub local: Option<std::net::SocketAddr>,
+    /// 自分の側を読んだ（読んでいなければ、`destination.*` を読めるモジュールのルートの要求が来たときに読んで作り直す）
+    pub local_read: bool,
+    /// Unix ドメインソケットの接続のとき、リスナーのソケットの名前（パス。抽象名前空間は NUL を `@` にしたもの）。`Some` なら
+    /// `source.address`・`destination.address` はどちらもこの値で、ポートは無い（Envoy v1.36.0 の `PipeInstance`。相手の
+    /// 名前は `getpeername` で分からないので、Envoy も自分の側の名前〈`getsockname`〉を相手のアドレスにする:
+    /// `IoSocketHandleBaseImpl::peerAddress`・`TcpListenerImpl::onSocketEvent`）
+    pub pipe: Option<Arc<[u8]>>,
+}
+
+impl ConnAddrs {
+    /// IP の接続の両端。IPv4 射影の IPv6 アドレスは IPv4 にする（Envoy v1.36.0 の `addressFromSockAddr` が受け付けた接続の
+    /// 相手と自分の側に `v6only = false` で行うのと同じ。`[::]` のリスナーに IPv4 のクライアントが繋ぐと、両端が
+    /// `::ffff:a.b.c.d` で届く）。IPv6 のスコープ ID は残す
+    pub fn new(
+        peer: std::net::SocketAddr,
+        local: Option<std::net::SocketAddr>,
+        local_read: bool,
+    ) -> Self {
+        Self {
+            peer: canonical_addr(peer),
+            local: local.map(canonical_addr),
+            local_read,
+            pipe: None,
+        }
+    }
+
+    /// 受け付けた接続（`fd`）の両端（B-562）。`local` なら自分の側を `getsockname` で読む。相手のポートが 0 なら（Unix
+    /// ドメインソケットのリスナーが受けた接続の仮の値〈`127.0.0.1:0`〉。TCP・QUIC の相手のポートは 0 にならない）自分の側の
+    /// 名前を読み、Unix ドメインソケットならその名前を両端にする（族を見てから変換するので、文字列を作るのは名前のときだけ）。
+    /// `fd` が無い（接続を終えた後）・読めないときは自分の側が無い
+    pub(crate) fn accepted(
+        peer: std::net::SocketAddr,
+        fd: Option<crate::runtime::handle::RawFd>,
+        local: bool,
+    ) -> Self {
+        if local || peer.port() == 0 {
+            if let Some(fd) = fd {
+                match crate::runtime::tcp::socket_local_name(fd) {
+                    Ok(crate::runtime::handle::LocalName::Inet(a)) => {
+                        return Self::new(peer, Some(a), true)
+                    }
+                    Ok(crate::runtime::handle::LocalName::Unix { path, len }) => {
+                        return Self {
+                            peer,
+                            local: None,
+                            local_read: true,
+                            pipe: Some(pipe_name(&path[..len.min(path.len())])),
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Self::new(peer, None, local)
+    }
+}
+
+/// IPv4 射影の IPv6 アドレス（`::ffff:a.b.c.d`）を IPv4 にする（それ以外はそのまま。IPv4 互換の `::a.b.c.d` は変えない。
+/// Envoy の `IN6_IS_ADDR_V4MAPPED` と同じ）
+pub(crate) fn canonical_addr(a: std::net::SocketAddr) -> std::net::SocketAddr {
+    match a {
+        std::net::SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => std::net::SocketAddr::new(v4.into(), v6.port()),
+            None => a,
+        },
+        v4 => v4,
+    }
+}
+
+/// `getsockname` の `sun_path`（[`crate::runtime::handle::LocalName::Unix`]）を Envoy の pipe の名前にする（Envoy v1.36.0 の
+/// `PipeInstance::initHelper`）: パス名は最初の NUL まで、抽象名前空間（先頭が NUL）は長さ全部で、NUL をすべて `@` にする
+pub(crate) fn pipe_name(path: &[u8]) -> Arc<[u8]> {
+    if path.first() == Some(&0) {
+        return path
+            .iter()
+            .map(|&c| if c == 0 { b'@' } else { c })
+            .collect::<Vec<u8>>()
+            .into();
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    Arc::from(&path[..end])
 }
 
 /// 本文の段の要求ヘッダの表と、上流へ送る表（F-330: 本文の段に写さずに見せる）
@@ -226,6 +363,18 @@ pub struct HttpContext {
     // === Local Response ===
     /// Local response to send (if set)
     pub local_response: Option<LocalResponse>,
+    /// Response code details of the request (`response.code_details`; `None`: no response yet)
+    // B-564: 応答の出どころを読めるルート（要求の属性の群。要求の属性の無い context は常に）でだけ、段の始まりに要求の並び
+    // （`RequestSessions`）から置き直す（`FilterEngine::set_request_attrs`。要求の並びの無い context は段の始まりに空にする）。
+    // フィルタの `proxy_send_local_response` はこの context に置き（ローカル応答の値には持たない）、エンジンがローカル応答を
+    // 取り出すところで要求の並びへ渡す。`reset_values` は戻さない: 群の無いルートでは置かず、読むときに群を見る
+    // （`get_property_value`）ので、前の要求の値は見えない
+    pub code_details: Option<super::types::CodeDetails>,
+    /// Request sizes (`request.size`, `request.total_size`)
+    // B-563: 大きさを読めるルートでだけ段の始まりに要求の並びから置き直す（`code_details` と同じく戻さず、読むときに群を見る）。
+    // 要求ヘッダの段から続けて呼ぶ本文の段・ログの段（F-329）は context を開き直さないので、その段の入口で足す
+    // （`enter_request_body`・`finish_request_sizes`）
+    pub request_sizes: RequestSizes,
     /// The log phase (`proxy_on_log`) is running: the header and trailer maps are read-only
     // F-336: Envoy と同じく、ログの段のヘッダ・トレーラの表への書き込みは `BadArgument`（貸したローカル応答のヘッダを
     // 書き換えさせない）
@@ -241,6 +390,10 @@ pub struct HttpContext {
     pub upstream_data: BodyBuffer,
     /// Upstream data がモジュールにより書き換えられたか。
     pub upstream_data_modified: bool,
+    /// 下流の接続の両端（`source.*`・`destination.*`。network filter 専用。B-562）。L4 のリスナーのモジュールのどれかが
+    /// `source.*` か `destination.*` を読めるときだけ、接続ごとに 1 つ作ったものを置く。HTTP の context は置かない（要求の
+    /// 属性の [`RequestInfo::conn`] を読む）
+    pub network_conn: Option<Arc<ConnAddrs>>,
     /// `proxy_close_stream` が呼ばれ、接続クローズが要求されたか（network filter 専用。
     /// Proxy-Wasm ABI の Action には Close が無いため、host 関数呼び出しで検知する）。
     pub close_requested: bool,
@@ -406,11 +559,14 @@ impl HttpContext {
             response_headers_modified: false,
             response_body_modified: false,
             local_response: None,
+            code_details: None,
+            request_sizes: RequestSizes::default(),
             log_phase: false,
             downstream_data: BodyBuffer::empty(),
             downstream_data_modified: false,
             upstream_data: BodyBuffer::empty(),
             upstream_data_modified: false,
+            network_conn: None,
             close_requested: false,
             stream_resumed: false,
             pending_http_calls: HashMap::new(),
@@ -482,11 +638,16 @@ impl HttpContext {
             response_headers_modified,
             response_body_modified,
             local_response,
+            // B-563・B-564: 戻さない（群のあるルートでだけ段の始まりに置き直し、読むときに群を見る。フィールドの説明）
+            code_details: _,
+            request_sizes: _,
             log_phase,
             downstream_data,
             downstream_data_modified,
             upstream_data,
             upstream_data_modified,
+            // L4 の context（呼び出しごとに新しいインスタンスで作る）だけが置く。HTTP の context は置かないので戻さない
+            network_conn: _,
             close_requested,
             stream_resumed,
             pending_http_calls,
@@ -699,7 +860,31 @@ impl HttpContext {
         self.reset_values(Keep::RequestLineAndClient);
         self.request_headers = headers;
         self.upstream_request_headers = UpstreamRequestHeaders::InContext;
+        // B-563: 要求ヘッダの段から続けて呼ぶ本文の段（F-329）は context を開き直さないので、受けた本文のバイト数をここで
+        // 足す（大きさを読めるルートだけ。要求の並びには呼び出し元が足してある）
+        if self
+            .request_info
+            .as_ref()
+            .is_some_and(|i| i.attrs & super::attr_group::SIZES != 0)
+        {
+            self.request_sizes.received = self
+                .request_sizes
+                .received
+                .saturating_add(body.len() as u64);
+        }
         self.set_request_body(body, true);
+    }
+
+    /// 要求の本文を受け終えた後の段の大きさにする（B-563。要求の段から続けて呼ぶローカル応答のログの段。大きさを読める
+    /// ルートだけ）
+    pub(crate) fn finish_request_sizes(&mut self) {
+        if self
+            .request_info
+            .as_ref()
+            .is_some_and(|i| i.attrs & super::attr_group::SIZES != 0)
+        {
+            self.request_sizes = self.request_sizes.finished();
+        }
     }
 
     /// ゲストが書き換える要求ヘッダの表（F-330: 本文の段で上流へ送る表を見せているなら、書き換える前に取っておく）
@@ -753,6 +938,8 @@ impl HttpContext {
     /// 置いた値をログの段で使う）。呼んだ後は、ゲストがトラップしても必ず [`Self::leave_log_phase`] で戻す
     pub(crate) fn enter_log_phase(&mut self, status: u16, lent: &mut Vec<(Vec<u8>, Vec<u8>)>) {
         self.response_status = status;
+        // B-564: 応答の出どころ（`code_details`）は変えない: ローカル応答はそれを決めた `proxy_send_local_response` が同じ
+        // context に置いた details、プロキシした応答は段の前に要求の並びから写した値
         std::mem::swap(&mut self.response_headers, lent);
         self.log_phase = true;
     }
