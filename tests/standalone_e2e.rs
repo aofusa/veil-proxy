@@ -79,6 +79,11 @@ mod wasm_chain_tests;
 #[path = "standalone/wasm_on_log_tests.rs"]
 mod wasm_on_log_tests;
 
+// B-758: Proxy-Wasm の応答ヘッダの段の `end_of_stream` と、応答の本文を待つ Pause（全プロトコル）
+#[cfg(feature = "wasm")]
+#[path = "standalone/wasm_response_eos_tests.rs"]
+mod wasm_response_eos_tests;
+
 // B-562・B-563・B-564: Proxy-Wasm の接続のアドレス・要求の大きさ・応答の出どころの属性（全プロトコル）
 #[cfg(feature = "wasm")]
 #[path = "standalone/wasm_attribute_tests.rs"]
