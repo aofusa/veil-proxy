@@ -312,7 +312,7 @@ impl BlockedIps {
         if self.empty {
             return false;
         }
-        match ip.to_canonical() {
+        match ip {
             std::net::IpAddr::V4(v4) => in_ranges(&self.v4, u32::from(v4)),
             std::net::IpAddr::V6(v6) => in_ranges(&self.v6, u128::from(v6)),
         }

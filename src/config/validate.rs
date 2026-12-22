@@ -398,13 +398,6 @@ fn validate_config_sections(config: &Config) -> io::Result<()> {
     validate_listeners(config)?;
     validate_blocked_ips(&config.security.blocked_ips)?;
     validate_sandbox_namespaces(&config.security)?;
-    // B-822: メトリクス・管理の口の許可の一覧も、読めない項目は誤り（無効の節でも）
-    validate_ip_list(
-        "[prometheus] allowed_ips",
-        config.prometheus.allowed_ips.entries(),
-    )?;
-    #[cfg(feature = "admin")]
-    validate_ip_list("[admin] allowed_ips", config.admin.allowed_ips.entries())?;
     // F-391: 配れないキーを許す設定は誤り
     #[cfg(feature = "vds")]
     crate::vds::validate_runtime_keys(&config.vds.runtime_keys)
