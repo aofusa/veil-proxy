@@ -68,9 +68,18 @@ const READ_CHUNK: usize = 64 * 1024;
 /// 終わるようにする。
 const DELIVER_STALL_LIMIT: Duration = Duration::from_secs(300);
 
+/// 書けなくなった接続（[`read_out`]）で、届いている・届く途中の応答を読むのを待つ上限（B-793）。上流の応答の読み取りの期限と
+/// 同じ長さで、開いているストリームの全部に対して 1 つ。WINDOW_UPDATE を返せないので、上流が送れるのは残りのウィンドウの分だけ。
+fn unwritable_limit() -> Duration {
+    #[cfg(all(test, unix))]
+    return LIMITS.with(|l| l.get().1);
+    #[cfg(not(all(test, unix)))]
+    crate::pool::READ_TIMEOUT
+}
+
 #[cfg(all(test, unix))]
 thread_local! {
-    /// 試験の [`write_stall_limit`]・[`unwritable_limit`]
+    /// 試験の `write_stall_limit`・[`unwritable_limit`]
     static LIMITS: Cell<(Duration, Duration)> =
         const { Cell::new((crate::pool::WRITE_TIMEOUT, crate::pool::READ_TIMEOUT)) };
 }
@@ -521,6 +530,8 @@ where
     let mut ids: Vec<u32> = Vec::new();
     let mut idle_since: Option<Instant> = None;
 
+    // 書き込みが失敗したとき、HEADERS を 1 バイトも書いていない最初のストリーム（B-793）
+    let mut unwritable: Option<u32> = None;
     // 平文の出なかった読み取りの数（下の 5。ユーザー空間の TLS だけが数える）
     let mut quiet_reads = 0u8;
 
@@ -551,13 +562,14 @@ where
                     }
                     None
                 } else {
-                    Some(std::mem::take(&mut g.out))
+                    Some((std::mem::take(&mut g.out), g.next_id))
                 }
             };
-            if let Some(out) = out {
+            if let Some((out, next_id)) = out {
                 let (res, mut returned) = io.write_all(out).await;
                 if let Err(e) = res {
                     debug!("[h2-upstream] write error: {}", e);
+                    unwritable = Some(next_id);
                     return Err(ConnError);
                 }
                 returned.clear();
@@ -631,8 +643,16 @@ where
 
     // 終了: 以後は割り当てない。ソケットと受信のバッファは、下で受け手を待つ間に持たない。
     sh.dead.set(true);
+    if let Some(unsent_from) = unwritable {
+        let _ = read_out(&mut io, &sh, &mut rs, &mut scratch, &mut ids, unsent_from).await;
+    }
     drop((io, rs, scratch));
-    let streams = std::mem::take(&mut sh.inner.borrow_mut().streams);
+    let streams = {
+        let mut g = sh.inner.borrow_mut();
+        // 送れなかったもの（プールやハンドルが共有の状態を持ち続けても残さない）
+        g.out = Vec::new();
+        std::mem::take(&mut g.streams)
+    };
     let mut complete: Vec<StreamSlot> = Vec::new();
     for mut st in streams.into_values() {
         if st.is(ST_REMOTE_CLOSED) {
@@ -651,6 +671,78 @@ where
         }
     }
     deliver_complete(complete, DELIVER_STALL_LIMIT).await;
+}
+
+/// 書けなくなった接続の残りを読む（B-793）: 送るのだけをやめ、開いているストリームが無くなる・上流が閉じる・期限
+/// （[`unwritable_limit`]）のどれかまで、届く応答を受けて渡す。上流が応答を END_STREAM まで送って閉じた・要求の本文の途中で
+/// 413 を返して閉じたときの応答は、書き込みが失敗した時点ではカーネルの受信の列にある（HTTP/1.1 が、本文の書き込みに失敗した後に
+/// 応答を読むのと同じ）。以前は読まずに終わり、受け手に `Reset` を渡していた。
+///
+/// 呼び出し側は先に `dead` を立てる（新しいストリームは割り当てられない）。`unsent_from` 以降のストリームは HEADERS を 1 バイトも
+/// 書いていないので、やり直せる誤りで終える。残ったストリームは、呼び出し側が接続の終わりと同じに片付ける。
+async fn read_out<S>(
+    io: &mut S,
+    sh: &Shared,
+    rs: &mut RecvState,
+    scratch: &mut Vec<u8>,
+    ids: &mut Vec<u32>,
+    unsent_from: u32,
+) -> Result<(), ConnError>
+where
+    S: AsyncReadRent + AsRawFd + BufferedReadState,
+{
+    let fd = io.as_raw_fd();
+    let deadline = Instant::now() + unwritable_limit();
+    {
+        let mut g = sh.inner.borrow_mut();
+        for (&id, st) in g.streams.iter_mut() {
+            // 本文の送り手を待たせない
+            st.local_closed = true;
+            st.req_rx = None;
+            st.req_chunk = None;
+            if id >= unsent_from {
+                st.state |= ST_RESET | ST_REMOTE_CLOSED;
+                st.resp_queue.push_back(UpResp::Reset { retryable: true });
+            }
+        }
+    }
+    loop {
+        {
+            let mut g = sh.inner.borrow_mut();
+            while let Some(frame) = next_frame(rs)? {
+                handle_frame(&mut g, rs, frame)?;
+            }
+            pump_streams(&mut g, ids);
+            // PING・SETTINGS の返事、WINDOW_UPDATE、RST_STREAM は送れない
+            g.out.clear();
+            if g.closing || g.streams.is_empty() {
+                return Ok(());
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            debug!("[h2-upstream] gave up reading a connection that cannot be written");
+            return Ok(());
+        }
+        if !io.has_buffered_read_data() && !wait_for_work(sh, fd, Some(deadline)).await {
+            continue;
+        }
+        let read = io.read_ready(std::mem::take(scratch));
+        let Ok((res, buf)) = crate::runtime::time::timeout(left, read).await else {
+            continue; // 期限（上で終わる）
+        };
+        *scratch = buf;
+        match res {
+            Ok(0) => sh.inner.borrow_mut().closing = true,
+            Ok(n) => rs.buf.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                debug!("[h2-upstream] read error: {}", e);
+                return Err(ConnError);
+            }
+        }
+        scratch.clear();
+    }
 }
 
 /// 接続が終わった後、最後まで受けた応答（とリセットで終わったもの）の残りを渡し切る（B-771。以前はチャネルに入らない分を
