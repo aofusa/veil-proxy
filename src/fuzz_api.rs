@@ -337,6 +337,72 @@ pub fn h3_priority_smoke(data: &[u8]) {
     assert!(acc < 16, "out of range: {acc}");
 }
 
+// F-379: 失効リストを選ぶための印（証明書・失効リストの DER、issuingDistributionPoint と CRL 配布点の突き合わせ）
+/// Reads `data` as a certificate, as a CRL and as an issuing distribution point extension value, and matches the CRL
+/// distribution points in `data[n + 1..]` against the names in `data[1..=n]` (`n` is `data[0]`). Must not panic; the
+/// readers must agree with each other, and a distribution point must match a list whose names it repeats.
+pub fn crl_scope_smoke(data: &[u8]) {
+    use crate::x509_san::{
+        crldp_matches, der_next, parse_cert_crl_scope, parse_crl_scope, parse_crl_this_update,
+        parse_idp,
+    };
+
+    // 中身を長い形（4 バイト）の長さで包む
+    fn wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag, 0x84];
+        v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+    fn check_idp(full_name: &[u8]) {
+        assert!(!full_name.is_empty(), "an accepted scope without a name");
+        let mut rest = full_name;
+        let mut uri = false;
+        while !rest.is_empty() {
+            let (tag, _, r) = der_next(rest).expect("an accepted scope with a broken name");
+            uri |= tag == 0x86;
+            // 同じ名前を 1 つだけ持つ配布点は合う
+            let one = &rest[..rest.len() - r.len()];
+            let point = wrap(0x30, &wrap(0xa0, &wrap(0xa0, one)));
+            assert!(
+                crldp_matches(&point, full_name),
+                "a repeated name must match"
+            );
+            rest = r;
+        }
+        assert!(uri, "an accepted scope without a URI");
+    }
+
+    if let Some(s) = parse_cert_crl_scope(data) {
+        // 同じ TBS を読む有効期限の読み手も panic しない
+        let _ = crate::x509_san::parse_not_after(data);
+        if let Some(dps) = s.crldp {
+            // 後ろに壊れた配布点を足すと「合わない」と言い切らない
+            let mut rest = dps;
+            while let Some((_, _, r)) = der_next(rest) {
+                rest = r;
+            }
+            if rest.is_empty() {
+                let broken = [dps, &[0x30, 0x7f]].concat();
+                assert!(crldp_matches(&broken, &[0x86, 0x01, b'x']));
+            }
+        }
+    }
+    if let Ok(s) = parse_crl_scope(data) {
+        assert_eq!(parse_crl_this_update(data), Some(s.this_update));
+        if let Some(idp) = s.idp {
+            check_idp(idp.full_name);
+        }
+    }
+    if let Ok(idp) = parse_idp(data) {
+        check_idp(idp.full_name);
+    }
+    if let Some((&n, rest)) = data.split_first() {
+        let (names, crldp) = rest.split_at(usize::from(n).min(rest.len()));
+        let _ = crldp_matches(crldp, names);
+    }
+}
+
 // F-279: HTTP/2 の接続状態機械（SETTINGS・ストリームの列・CONTINUATION）
 /// Feeds the client preface and `data[1..]` (read in pieces of `data[0] + 1` bytes) to an HTTP/2
 /// server connection and checks the resource limits after each frame (must not panic).
@@ -434,6 +500,53 @@ mod f279_smoke_tests {
             b"\xff",
         ] {
             h3_priority_smoke(input);
+        }
+    }
+
+    #[test]
+    fn f379_crl_scope_smoke_handles_representative_inputs() {
+        // issuingDistributionPoint（URI 1 つ・directoryName との組・URI 無し・間接・壊れた）
+        for input in [
+            &b"\x30\x07\xa0\x05\xa0\x03\x86\x01a"[..],
+            b"\x30\x0b\xa0\x09\xa0\x07\x86\x01a\xa4\x02\x30\x00",
+            b"\x30\x06\xa0\x04\xa0\x02\xa4\x00",
+            b"\x30\x0a\xa0\x05\xa0\x03\x86\x01a\x84\x01\xff",
+            b"\x30\x07\xa0\x05\xa0\x03\x86\x05a",
+            // 配布点の突き合わせ（名前 3 バイト + CRL 配布点）
+            b"\x03\x86\x01a\x30\x07\xa0\x05\xa0\x03\x86\x01a",
+            b"\x03\x86\x01a\x30\x04\xa0\x02\xa1\x00",
+            b"\xff\x86",
+            b"",
+        ] {
+            crl_scope_smoke(input);
+        }
+        // 証明書（自己署名。CRL 配布点あり）と失効リスト（分割）と、それをどこで切ったもの
+        let mut p = rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap();
+        let point = rcgen::CrlDistributionPoint {
+            uris: vec!["http://crl.test/a".into()],
+        };
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.crl_distribution_points = vec![point.clone()];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        let list = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2030, 1, 2),
+            next_update: rcgen::date_time_ymd(2031, 1, 2),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: Some(rcgen::CrlIssuingDistributionPoint {
+                distribution_point: point,
+                scope: None,
+            }),
+            revoked_certs: Vec::new(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&rcgen::Issuer::from_params(&p, &key))
+        .unwrap();
+        for der in [&cert.der()[..], &list.der()[..]] {
+            crl_scope_smoke(der);
+            for n in 0..der.len() {
+                crl_scope_smoke(&der[..n]);
+            }
         }
     }
 

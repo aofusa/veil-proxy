@@ -26,7 +26,8 @@ recv/send/accept/timer Future をランダムに Drop する `runtime_cancellati
 `http2_connection_state` は HTTP/2 のサーバの接続にフレームの列を流し、フレームごとに HPACK の表・同時ストリーム数・
 溜めたヘッダブロックが上限内かを確かめます。`http_response_parse` は上流の応答の解析と chunked の復号（一括と 1 バイトずつ、
 厳格と緩いの本文の終わりが一致する）、`path_norm`・`h3_field_section` はパスの正規化と HTTP/3 の要求のフィールドセクションの検査、
-`h3_priority` は HTTP/3 の要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE の値）の読み取りを確かめます。
+`h3_priority` は HTTP/3 の要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE の値）の読み取り、
+`crl_scope` は証明書に対応する失効リストを選ぶための読み取りを確かめます。
 
 ホットパス規則（「イベントループ上でブロッキング呼び出しをしない」）は
 [`clippy.toml`](../../../clippy.toml) の clippy `disallowed-methods` により AST レベルで強制します。

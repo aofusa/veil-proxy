@@ -60,7 +60,7 @@ impl std::fmt::Debug for Roots {
 /// 空の内容（長さ 0・空白だけ）は失効リストなし（`crl` が無いのと同じ）なので、この値を作らない。
 #[derive(Clone, Debug)]
 pub struct RevocationLists {
-    /// PEM から取り出した DER（1 つ以上。thisUpdate の新しい順。[`RevocationLists::from_pem`] が並べる）
+    /// PEM から取り出した DER（1 つ以上。ファイルの順。誤りの文の番号はこの順）
     pub crls: Vec<CertificateRevocationListDer<'static>>,
     /// 葉の証明書だけを検査する（`only_verify_leaf_cert_crl`）。偽なら連鎖の全部（信頼アンカーそのものを除く）を
     /// 検査し、発行者の失効リストが無い証明書は失敗にする（Envoy の既定。BoringSSL の `X509_V_FLAG_CRL_CHECK_ALL`）
@@ -75,7 +75,7 @@ impl RevocationLists {
         if pem.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(None);
         }
-        let mut crls: Vec<CertificateRevocationListDer<'static>> =
+        let crls: Vec<CertificateRevocationListDer<'static>> =
             CertificateRevocationListDer::pem_slice_iter(pem)
                 .collect::<Result<_, _>>()
                 .map_err(|e| {
@@ -89,18 +89,18 @@ impl RevocationLists {
                 "certificate revocation list: no PEM \"X509 CRL\" block in a non-empty list".into(),
             );
         }
-        // thisUpdate の新しい順（安定な並べ替え）: ファイルの順だけが違う中身を同じ印（`id`）にする。どれを使うかは
-        // 検証器が証明書ごとに選ぶ（F-379。`super::crl`）。読めない DER は後ろへ（検証器の組み立てが断る）
-        crls.sort_by_cached_key(|c| {
-            std::cmp::Reverse(crate::x509_san::parse_crl_this_update(c.as_ref()))
-        });
         Ok(Some(Self { crls, only_leaf }))
     }
 
-    /// 中身の印（全部の DER と葉だけかの SHA-256 の 16 進）。
+    /// 中身の印（全部の DER と葉だけかの SHA-256 の 16 進）。thisUpdate の新しい順（安定な並べ替え）に数え、ファイルの
+    /// 順だけが違う中身を同じ印にする。どれを使うかは検証器が証明書ごとに選ぶ（F-379。`super::crl`）。
     pub fn id(&self) -> String {
+        let mut crls: Vec<_> = self.crls.iter().collect();
+        crls.sort_by_cached_key(|c| {
+            std::cmp::Reverse(crate::x509_san::parse_crl_this_update(c.as_ref()))
+        });
         let mut b = Vec::new();
-        for c in &self.crls {
+        for c in crls {
             b.extend_from_slice(&(c.as_ref().len() as u64).to_be_bytes());
             b.extend_from_slice(c.as_ref());
         }
@@ -429,8 +429,12 @@ fn build_roots(pem: &[u8], crls: Option<&RevocationLists>) -> Result<Roots, Stri
     // F-377: 失効リストの方針は Envoy の既定に合わせる。連鎖の全部（信頼アンカーそのものを除く）を検査し、
     // 発行者の失効リストが無い証明書は失敗、次の更新の時刻を過ぎた失効リストだけなら失敗。
     // `only_verify_leaf_cert_crl` は葉だけを検査する。どの失効リストを使うかは証明書ごとに選ぶ（F-379）
+    // 失効リストの鍵は CA の証明書の subject key id で見分ける。`store` は持たないので、もう一度 PEM から読む
+    let anchors = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("root certificate: {e:?}"))?;
     let verifier = Arc::new(
-        super::crl::CrlVerifier::new(store.clone(), &crls.crls, crls.only_leaf)
+        super::crl::CrlVerifier::new(store.clone(), &anchors, &crls.crls, crls.only_leaf)
             .map_err(|e| format!("certificate revocation list: {e}"))?,
     );
     Ok(Roots {
@@ -1003,6 +1007,126 @@ pub(crate) mod test_pki {
         }
     }
 
+    /// 鍵と設定を指定した CA（`issuer` が `None` なら自己署名。`edit` は証明書の設定を変える）。
+    pub fn ca_with(
+        cn: &str,
+        issuer: Option<&Ca>,
+        key: KeyPair,
+        edit: impl FnOnce(&mut CertificateParams),
+    ) -> Ca {
+        let mut params = ca_params(cn);
+        params.use_authority_key_identifier_extension = issuer.is_some();
+        edit(&mut params);
+        let cert = match issuer {
+            Some(i) => params.signed_by(&key, &Issuer::from_params(&i.params, &i.key)),
+            None => params.self_signed(&key),
+        }
+        .unwrap();
+        Ca {
+            der: cert.der().clone(),
+            pem: cert.pem(),
+            params,
+            key,
+        }
+    }
+
+    pub fn copy_key(key: &KeyPair) -> KeyPair {
+        KeyPair::try_from(key.serialize_der()).unwrap()
+    }
+
+    /// `ca` の、発行と署名に使う設定だけを変えたもの（CA の証明書はそのまま）。
+    pub fn signing_as(ca: &Ca, edit: impl FnOnce(&mut CertificateParams)) -> Ca {
+        let mut params = ca.params.clone();
+        edit(&mut params);
+        Ca {
+            params,
+            key: copy_key(&ca.key),
+            der: ca.der.clone(),
+            pem: ca.pem.clone(),
+        }
+    }
+
+    /// DER の 1 要素。
+    pub fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let n = body.len();
+        let len = match n {
+            0..=0x7f => vec![n as u8],
+            0x80..=0xff => vec![0x81, n as u8],
+            _ => vec![0x82, (n >> 8) as u8, n as u8],
+        };
+        [&[tag][..], &len, body].concat()
+    }
+
+    /// GeneralName の URI。
+    pub fn gn_uri(uri: &str) -> Vec<u8> {
+        tlv(0x86, uri.as_bytes())
+    }
+
+    /// 相対の識別名（CN 1 つ）の SET の中身。
+    fn rdn(cn: &str) -> Vec<u8> {
+        let atv = [&[6, 3, 0x55, 4, 3][..], &tlv(0x0c, cn.as_bytes())].concat();
+        tlv(0x30, &atv)
+    }
+
+    /// GeneralName の directoryName（CN 1 つ）。
+    pub fn gn_dir(cn: &str) -> Vec<u8> {
+        tlv(0xa4, &tlv(0x30, &tlv(0x31, &rdn(cn))))
+    }
+
+    /// `[0]` distributionPoint の fullName（`names` は GeneralName を並べたもの）。
+    pub fn dp_full(names: &[u8]) -> Vec<u8> {
+        tlv(0xa0, &tlv(0xa0, names))
+    }
+
+    /// `[0]` distributionPoint の、発行者からの相対の名前（CN 1 つ）。
+    pub fn dp_relative(cn: &str) -> Vec<u8> {
+        tlv(0xa0, &tlv(0xa1, &rdn(cn)))
+    }
+
+    /// CRL 配布点の拡張（配布点は 1 つ。`point` は DistributionPoint の要素を並べたもの）。
+    pub fn crldp_ext(point: &[u8]) -> rcgen::CustomExtension {
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 31], tlv(0x30, &tlv(0x30, point)))
+    }
+
+    pub const EXT_IDP: u8 = 28;
+    pub const EXT_AKID: u8 = 35;
+
+    /// 失効リスト `pem` の拡張を `exts`（id-ce の下の番号と値の DER）に入れ替え、`signer` で署名し直す（rcgen は
+    /// issuingDistributionPoint に URI しか書けず、authority key id を必ず書く）。
+    pub fn crl_with_exts(pem: &str, signer: &Ca, exts: &[(u8, Vec<u8>)]) -> String {
+        use crate::x509_san::der_next;
+        use rcgen::SigningKey as _;
+        use rustls::pki_types::{pem::PemObject as _, CertificateRevocationListDer};
+        let der = CertificateRevocationListDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let (_, list, _) = der_next(der.as_ref()).unwrap();
+        let (_, mut fields, after) = der_next(list).unwrap();
+        let (_, _, sig) = der_next(after).unwrap();
+        let alg = &after[..after.len() - sig.len()];
+        let mut tbs = Vec::new();
+        while !fields.is_empty() {
+            let (tag, _, rest) = der_next(fields).unwrap();
+            if tag != 0xa0 {
+                tbs.extend_from_slice(&fields[..fields.len() - rest.len()]);
+            }
+            fields = rest;
+        }
+        let mut all = tlv(
+            0x30,
+            &[&[6, 3, 0x55, 0x1d, 20][..], &tlv(4, &[2, 1, 1])].concat(),
+        );
+        for (id, value) in exts {
+            let critical: &[u8] = if *id == EXT_IDP { &[1, 1, 0xff] } else { &[] };
+            let oid = [6, 3, 0x55, 0x1d, *id];
+            all.extend(tlv(0x30, &[&oid[..], critical, &tlv(4, value)].concat()));
+        }
+        tbs.extend(tlv(0xa0, &tlv(0x30, &all)));
+        let tbs = tlv(0x30, &tbs);
+        let sig = signer.key.sign(&tbs).unwrap();
+        let sig = tlv(3, &[&[0][..], &sig].concat());
+        super::der_to_pem(&tlv(0x30, &[&tbs[..], alg, &sig].concat()))
+            .replace("CERTIFICATE", "X509 CRL")
+    }
+
     /// `old` の名前と鍵を `new` が署名した証明書（名前を保った CA の鍵の入れ替えの間の相互の証明書）。
     pub fn cross_sign(old: &Ca, new: &Ca) -> CertificateDer<'static> {
         let mut params = old.params.clone();
@@ -1044,13 +1168,26 @@ pub(crate) mod test_pki {
         dp: Option<&str>,
         akid: bool,
     ) -> Leaf {
+        leaf_edit(issuer, serial, dns, uri, |params| {
+            params.use_authority_key_identifier_extension = akid;
+            if let Some(u) = dp {
+                params.crl_distribution_points = vec![CrlDistributionPoint {
+                    uris: vec![u.to_string()],
+                }];
+            }
+        })
+    }
+
+    /// 葉の証明書（`edit` は証明書の設定を変える）。
+    pub fn leaf_edit(
+        issuer: &Ca,
+        serial: u64,
+        dns: &str,
+        uri: &str,
+        edit: impl FnOnce(&mut CertificateParams),
+    ) -> Leaf {
         let mut params = CertificateParams::new(vec![dns.to_string()]).unwrap();
-        params.use_authority_key_identifier_extension = akid;
-        if let Some(u) = dp {
-            params.crl_distribution_points = vec![CrlDistributionPoint {
-                uris: vec![u.to_string()],
-            }];
-        }
+        params.use_authority_key_identifier_extension = true;
         params.subject_alt_names.push(SanType::URI(
             rcgen::string::Ia5String::try_from(uri).unwrap(),
         ));
@@ -1063,6 +1200,7 @@ pub(crate) mod test_pki {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        edit(&mut params);
         let key = KeyPair::generate().unwrap();
         let cert = params
             .signed_by(&key, &Issuer::from_params(&issuer.params, &issuer.key))
@@ -1678,12 +1816,12 @@ mod tests {
         let newer = crl_pem_at(&ca, &[0x3000_0001, 0x3000_0002], (2021, 1, 1), far);
         let expired_older = crl_pem_at(&ca, &[], (2019, 1, 1), (2020, 1, 1));
         let fresh_newer = crl_pem_at(&ca, &[], (2021, 1, 1), far);
-        // 並べ替え: 新しい方が先・ファイルの順に関わらず同じ中身の印
+        // ファイルの順に関わらず同じ中身の印（並びはファイルの順のまま）
         let a = lists(&[older.as_str(), newer.as_str()], false);
         let b = lists(&[newer.as_str(), older.as_str()], false);
         assert_eq!(a.id(), b.id());
         assert_eq!(
-            a.crls[0].as_ref(),
+            a.crls[1].as_ref(),
             lists(&[newer.as_str()], false).crls[0].as_ref()
         );
         let mut seq = 0;
@@ -2026,6 +2164,317 @@ mod tests {
         // 葉だけの検査なら、葉の失効リストだけを見るので通る
         set_roots(n, new.pem.as_bytes(), Some(&lists(&pems, true))).unwrap();
         both(verify_at(n, &chain, 2026), "leaf only", passes);
+    }
+
+    /// 信頼アンカーと失効リストを入れ、2026 年に連鎖を検証した結果
+    fn judge(
+        n: &str,
+        anchors: &str,
+        pems: &[&str],
+        chain: &[&CertificateDer<'static>],
+    ) -> [Result<(), Side>; 2] {
+        set_roots(n, anchors.as_bytes(), Some(&lists(pems, false))).unwrap();
+        let chain: Vec<_> = chain.iter().map(|c| (*c).clone()).collect();
+        verify_at(n, &chain, 2026)
+    }
+
+    const FAR: (i32, u8, u8) = (4000, 1, 1);
+
+    /// 失効リストの配布点の名前が URI でないものだけ・発行者からの相対の名前なら、適用の時に理由と番号を添えて断る
+    /// （受け取って証明書ごとに外すと、新しい失効が古い範囲の広い失効リストに隠れる）
+    #[test]
+    fn crl_distribution_point_without_uri_is_rejected_at_apply() {
+        let ca = root("crl-nouri");
+        let all = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let part = crl_pem_at(&ca, &[0x3a00_0001], (2022, 1, 1), FAR);
+        for (point, why) in [
+            (dp_full(&gn_dir("p1")), "no URI name"),
+            (dp_relative("p1"), "relative to the CRL issuer"),
+            (Vec::new(), "no distribution point name"),
+        ] {
+            let bad = crl_with_exts(&part, &ca, &[(EXT_IDP, tlv(0x30, &point))]);
+            let e = build_roots(ca.pem.as_bytes(), Some(&lists(&[&all, &bad], false))).unwrap_err();
+            assert!(e.contains(why) && e.contains("CRL #2 cannot"), "{e}");
+        }
+        // rustls-webpki が断るもの（版 1 = 拡張が無い失効リストなど）にも番号が付く
+        let l = lists(&[&all], false);
+        let mut two = l.clone();
+        two.crls.push(CertificateRevocationListDer::from(vec![
+            0x30, 0x03, 0x02, 0x01, 0x01,
+        ]));
+        let e = build_roots(ca.pem.as_bytes(), Some(&two)).unwrap_err();
+        assert!(e.contains("CRL #2 cannot be used: malformed CRL"), "{e}");
+    }
+
+    /// 証明書の配布点が新しい分割した失効リストを指すが、rustls-webpki が権限を認めない形（URI 以外の名前だけが合う・
+    /// reasons・cRLIssuer・相対の名前）なら、古い全体の失効リストで通さずに断る
+    #[test]
+    fn crl_unverifiable_distribution_point_match_fails_closed() {
+        let ca = root("crl-mixed");
+        let all = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let part = crl_pem_at(&ca, &[0x3a10_0001], (2022, 1, 1), FAR);
+        let names = [gn_uri(DP), gn_dir("p1")].concat();
+        let part = crl_with_exts(&part, &ca, &[(EXT_IDP, tlv(0x30, &dp_full(&names)))]);
+        let who = |serial, point: &[u8]| {
+            leaf_edit(&ca, serial, "srv.test", URI_S, |p| {
+                p.custom_extensions.push(crldp_ext(point))
+            })
+        };
+        let uri = dp_full(&gn_uri(DP));
+        let reasons: &[u8] = &[0x81, 0x02, 0x05, 0x60];
+        let crl_issuer = tlv(0xa2, &gn_dir("crl-mixed"));
+        let bad = 0x3a10_0001;
+        let pems = [&*all, &*part];
+        let go = |what: &str, leaf: &Leaf, ok: fn(&Result<(), Side>) -> bool| {
+            both(judge("crl-mixed", &ca.pem, &pems, &[&leaf.der]), what, ok);
+        };
+        go("uri", &who(bad, &uri), revoked);
+        go("uri, good", &who(0x3a10_0002, &uri), passes);
+        go(
+            "other name",
+            &who(0x3a10_0003, &dp_full(&gn_dir("p2"))),
+            passes,
+        );
+        for (what, point) in [
+            ("directory name", dp_full(&gn_dir("p1"))),
+            ("reasons", [&uri[..], reasons].concat()),
+            ("cRLIssuer", [&uri[..], &crl_issuer].concat()),
+            ("cRLIssuer only", tlv(0xa2, &gn_dir("p1"))),
+            ("relative name", dp_relative("p1")),
+            ("no name", Vec::new()),
+        ] {
+            go(what, &who(bad, &point), unknown);
+        }
+    }
+
+    /// 失効リストの authority key id は発行者の証明書の subject key id と比べる: 検査する証明書の authority key id が
+    /// 違っていても・CA に subject key id が無くても、新しい失効リストを外して古いもので通さない
+    #[test]
+    fn crl_key_is_matched_against_the_issuer_certificate() {
+        use rcgen::{CustomExtension, IsCa, KeyIdMethod, KeyPair};
+        let with_skid = root("crl-skid");
+        // subject key id の無い CA（rcgen は CA なら必ず書くので、basicConstraints を手で書く）
+        let bare = ca_with("crl-noskid", None, KeyPair::generate().unwrap(), |p| {
+            p.is_ca = IsCa::NoCa;
+            let mut bc =
+                CustomExtension::from_oid_content(&[2, 5, 29, 19], vec![0x30, 3, 1, 1, 0xff]);
+            bc.set_criticality(true);
+            p.custom_extensions.push(bc);
+        });
+        let skid = |ca: &Ca| {
+            crate::x509_san::parse_cert_crl_scope(&ca.der)
+                .unwrap()
+                .skid
+                .map(<[u8]>::to_vec)
+        };
+        let key_id = skid(&with_skid).unwrap();
+        assert_eq!(skid(&bare), None);
+        for (n, ca) in [("crl-skid", &with_skid), ("crl-noskid", &bare)] {
+            // 古い方は authority key id 無し（どの鍵とも合う）・何も載せない。新しい方が葉を失効させる
+            let old = crl_with_exts(&crl_pem_at(ca, &[], (2020, 1, 1), FAR), ca, &[]);
+            let new = crl_pem_at(ca, &[0x3a20_0001], (2022, 1, 1), FAR);
+            let odd = signing_as(ca, |p| {
+                p.key_identifier_method = KeyIdMethod::PreSpecified(vec![9; 20])
+            });
+            for (what, issuer) in [("same akid", ca), ("other akid", &odd)] {
+                let bad = leaf(issuer, 0x3a20_0001, "srv.test", URI_S);
+                let good = leaf(issuer, 0x3a20_0002, "srv.test", URI_S);
+                let go = |l: &Leaf| judge(n, &ca.pem, &[&old, &new], &[&l.der]);
+                both(go(&bad), what, revoked);
+                both(go(&good), what, passes);
+            }
+            // authority key id の発行者の番号だけが合わない失効リストも外さない（鍵は同じ。CA の証明書の出し直し）
+            let base = crl_pem_at(ca, &[0x3a20_0001], (2022, 1, 1), FAR);
+            let serial = tlv(0x30, &[tlv(0x80, &key_id), tlv(0x82, &[99])].concat());
+            let serial_only = tlv(0x30, &tlv(0x82, &[99]));
+            let akid = if n == "crl-skid" { serial } else { serial_only };
+            let renewed = crl_with_exts(&base, ca, &[(EXT_AKID, akid)]);
+            let bad = leaf(ca, 0x3a20_0001, "srv.test", URI_S);
+            both(
+                judge(n, &ca.pem, &[&old, &renewed], &[&bad.der]),
+                "other serial",
+                revoked,
+            );
+        }
+        // 相手が混ぜた、同じ名前で subject key id の違う偽の CA の証明書は選び方を変えない
+        let ca = &with_skid;
+        let old = crl_with_exts(&crl_pem_at(ca, &[], (2020, 1, 1), FAR), ca, &[]);
+        let new = crl_pem_at(ca, &[0x3a20_0001], (2022, 1, 1), FAR);
+        let fake = root("crl-skid");
+        let bad = leaf(ca, 0x3a20_0001, "srv.test", URI_S);
+        let good = leaf(ca, 0x3a20_0002, "srv.test", URI_S);
+        for (who, ok) in [
+            (&bad, revoked as fn(&Result<(), Side>) -> bool),
+            (&good, passes as fn(&Result<(), Side>) -> bool),
+        ] {
+            let r = judge("crl-skid", &ca.pem, &[&old, &new], &[&who.der, &fake.der]);
+            both(r, "unrelated certificate with the issuer name", ok);
+        }
+    }
+
+    /// 同じ名前・同じ鍵の中間が 2 枚あり、別々の失効リスト（全体と分割）で失効している: 選び直した後の検証には、作った
+    /// 連鎖の証明書だけを渡す（示された全部を渡すと、もう 1 枚を違う失効リストで見て通す）
+    #[test]
+    fn crl_same_key_intermediates_are_judged_by_their_own_lists() {
+        use rcgen::{CrlDistributionPoint, KeyPair, SerialNumber};
+        let ca = root("crl-twin-root");
+        let key = KeyPair::generate().unwrap();
+        let twin = |serial: u64, dp: bool| {
+            ca_with("crl-twin-int", Some(&ca), copy_key(&key), |p| {
+                p.serial_number = Some(SerialNumber::from(serial));
+                if dp {
+                    p.crl_distribution_points = vec![CrlDistributionPoint {
+                        uris: vec![DP.to_string()],
+                    }];
+                }
+            })
+        };
+        let (i1, i2) = (twin(0x3a30_0001, false), twin(0x3a30_0002, true));
+        let peer = leaf(&i1, 0x3a30_0003, "srv.test", URI_S);
+        let all = crl_pem_at(&ca, &[0x3a30_0001], (2020, 1, 1), FAR);
+        let part = crl_pem_idp(&ca, &[0x3a30_0002], (2022, 1, 1), FAR, Some(DP));
+        let of_int = crl_pem_at(&i1, &[], (2020, 1, 1), FAR);
+        for (what, chain) in [
+            ("complete first", [&peer.der, &i1.der, &i2.der]),
+            ("partitioned first", [&peer.der, &i2.der, &i1.der]),
+        ] {
+            let r = judge("crl-twin", &ca.pem, &[&all, &part, &of_int], &chain);
+            both(r, what, revoked);
+        }
+    }
+
+    /// 署名を確かめる前に突き合わせる CRL 配布点の長さの上限: 超える証明書は連鎖を作ってから判定する（正しいものは
+    /// 今までどおり判定し、署名の合わないものは突き合わせずに断る）
+    #[test]
+    fn crl_long_distribution_points_are_compared_after_the_signature() {
+        use crate::mesh::crl::tests::COMPARED;
+        let ca = root("crl-long");
+        let rogue = root("crl-long");
+        let all = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let part = crl_pem_idp(&ca, &[0x3a40_0001], (2022, 1, 1), FAR, Some(DP));
+        let who = |ca: &Ca, serial, pad: usize| {
+            let mut names: Vec<u8> = (0..pad)
+                .flat_map(|i| gn_uri(&format!("http://crl.test/pad/{i:04}")))
+                .collect();
+            names.extend(gn_uri(DP));
+            leaf_edit(ca, serial, "srv.test", URI_S, |p| {
+                p.custom_extensions.push(crldp_ext(&dp_full(&names)))
+            })
+        };
+        let go = |l: &Leaf| {
+            COMPARED.set(0);
+            let r = judge("crl-long", &ca.pem, &[&all, &part], &[&l.der]);
+            (r, COMPARED.get())
+        };
+        let bad_signature = |r: &Result<(), Side>| {
+            matches!(r, Err(e) if matches!(
+                e.error(),
+                rustls::Error::InvalidCertificate(CE::BadSignature)
+            ))
+        };
+        for pad in [0, 100] {
+            let (r, n) = go(&who(&ca, 0x3a40_0001, pad));
+            both(r, &format!("revoked, {pad} more names"), revoked);
+            assert!(n > 0);
+            let (r, n) = go(&who(&ca, 0x3a40_0002, pad));
+            both(r, &format!("good, {pad} more names"), passes);
+            assert!(n > 0);
+            let (r, n) = go(&who(&rogue, 0x3a40_0002, pad));
+            both(r, &format!("forged, {pad} more names"), bad_signature);
+            assert_eq!(n > 0, pad == 0, "{n} comparisons with {pad} more names");
+        }
+    }
+
+    /// onlyContainsUserCerts・onlyContainsCACerts の失効リストは、葉・中間のうち範囲に入る方だけに使う（外れた方は古い
+    /// 全体の失効リストで見る）
+    #[test]
+    fn crl_user_only_and_ca_only_lists_apply_to_their_certificates() {
+        use rcgen::{CrlDistributionPoint, KeyPair, SerialNumber};
+        let ca = root("crl-role-root");
+        let int = ca_with(
+            "crl-role-int",
+            Some(&ca),
+            KeyPair::generate().unwrap(),
+            |p| {
+                p.serial_number = Some(SerialNumber::from(0x3a50_0001u64));
+                p.crl_distribution_points = vec![CrlDistributionPoint {
+                    uris: vec![DP.to_string()],
+                }];
+            },
+        );
+        let peer = leaf_dp(&int, 0x3a50_0002, "srv.test", URI_S, Some(DP));
+        let (user_only, ca_only): (&[u8], &[u8]) = (&[0x81, 1, 0xff], &[0x82, 1, 0xff]);
+        let part = |by: &Ca, revoked: &[u64], flag: &[u8]| {
+            let idp = tlv(0x30, &[&dp_full(&gn_uri(DP))[..], flag].concat());
+            let pem = crl_pem_at(by, revoked, (2022, 1, 1), FAR);
+            crl_with_exts(&pem, by, &[(EXT_IDP, idp)])
+        };
+        let full = |by: &Ca, revoked: &[u64]| crl_pem_at(by, revoked, (2020, 1, 1), FAR);
+        let go = |what: &str, pems: &[&str], ok: fn(&Result<(), Side>) -> bool| {
+            let r = judge("crl-role", &ca.pem, pems, &[&peer.der, &int.der]);
+            both(r, what, ok);
+        };
+        let (int_id, leaf_id) = (&[0x3a50_0001][..], &[0x3a50_0002][..]);
+        let (root_ok, int_ok) = (full(&ca, &[]), full(&int, &[]));
+        go("both good", &[&root_ok, &int_ok], passes);
+        // 葉（発行者は中間）
+        let l = part(&int, leaf_id, user_only);
+        go("user-only list, leaf", &[&root_ok, &int_ok, &l], revoked);
+        let (l, all) = (part(&int, &[], ca_only), full(&int, leaf_id));
+        go("CA-only list, leaf", &[&root_ok, &all, &l], revoked);
+        let l = part(&int, leaf_id, ca_only);
+        go(
+            "CA-only list, leaf is out of scope",
+            &[&root_ok, &int_ok, &l],
+            passes,
+        );
+        // 中間（発行者は信頼アンカー）
+        let l = part(&ca, int_id, ca_only);
+        go(
+            "CA-only list, intermediate",
+            &[&root_ok, &int_ok, &l],
+            revoked,
+        );
+        let (l, all) = (part(&ca, &[], user_only), full(&ca, int_id));
+        go(
+            "user-only list, intermediate",
+            &[&all, &int_ok, &l],
+            revoked,
+        );
+        // 範囲に入る失効リストが無ければ断る
+        let l = part(&ca, &[], user_only);
+        go(
+            "only a user-only list, intermediate",
+            &[&int_ok, &l],
+            unknown,
+        );
+    }
+
+    /// keyUsage に cRLSign の無い中間 CA が署名した失効リストは使わない（断る）
+    #[test]
+    fn crl_signed_by_an_intermediate_without_crl_sign_is_refused() {
+        use rcgen::{KeyPair, KeyUsagePurpose};
+        let ca = root("crl-ku-root");
+        let int = ca_with("crl-ku-int", Some(&ca), KeyPair::generate().unwrap(), |p| {
+            p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        });
+        let signer = signing_as(&int, |p| p.key_usages = vec![KeyUsagePurpose::CrlSign]);
+        let peer = leaf(&int, 0x3a60_0001, "srv.test", URI_S);
+        let from_root = crl_pem_at(&ca, &[], (2020, 1, 1), FAR);
+        let from_int = crl_pem_at(&signer, &[], (2020, 1, 1), FAR);
+        let chain = [&peer.der, &int.der];
+        both(
+            judge("crl-ku", &ca.pem, &[&from_root, &from_int], &chain),
+            "no cRLSign",
+            |r| {
+                matches!(r, Err(e) if matches!(
+                    e.error(),
+                    rustls::Error::InvalidCertRevocationList(
+                        rustls::CertRevocationListError::IssuerInvalidForCrl
+                    )
+                ))
+            },
+        );
     }
 
     /// 受け側: 失効したクライアント証明書を断り、失効していないものは通す
