@@ -6,15 +6,21 @@
 #     -f features=full,epoll -f filter='b749_ route_preview' -f repeat=20
 #   gh workflow run dev-check.yml --ref <枝> -f command=quiche-lib -f filter='stream_reprioritize' -f repeat=20
 #   gh workflow run dev-check.yml --ref <枝> -f command=build -f features=none -f no_default_features=true
+#   gh workflow run dev-check.yml --ref <枝> -f os=macos -f command=test-lib -f features=full-macos \
+#     -f no_default_features=true -f filter='cache:: config::'
+#   gh workflow run dev-check.yml --ref <枝> -f os=windows -f command=clippy -f features=full-windows \
+#     -f no_default_features=true
+#   gh workflow run dev-check.yml --ref <枝> -f command=clippy -f toolchain=1.96.0
 #
 # ci.yml・nightly・bindings の全部を回すのは統合した枝だけにし、途中の確かめ（コンパイルが通るか・足した試験が通るか・
 # 新しい試験の 20 回）はここで済ませる。
 #
 # - 権限は読み取りだけ（秘密も使わない）
 # - 入力は環境変数で tools/release/dev-check.sh へ渡し、検査してから cargo の引数にする（式をシェルの文へ展開しない）
-# - キャッシュは main の ci.yml の同じ種類のジョブのものを読むだけで、保存しない（枝ごとのキャッシュで上限を使わない）
+# - キャッシュは main の ci.yml の同じ種類のジョブ（macos・windows は bindings.yml のジョブ）のものを読むだけで、
+#   保存しない（枝ごとのキャッシュで上限を使わない）。toolchain が stable でないときは当たらない
 name: dev-check
-run-name: "dev-check: ${{ inputs.command }} [${{ inputs.features }}] ${{ inputs.target }} ${{ inputs.filter }}"
+run-name: "dev-check: ${{ inputs.os }} ${{ inputs.toolchain }} ${{ inputs.command }} [${{ inputs.features }}] ${{ inputs.target }} ${{ inputs.filter }}"
 
 on:
   workflow_dispatch:
@@ -30,6 +36,18 @@ on:
           - build
           - doc
           - quiche-lib
+      os:
+        description: "回すランナーの OS。macos・windows は features=full-macos / full-windows と no_default_features=true を指定する"
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos
+          - windows
+      toolchain:
+        description: "Rust の版（stable か 1.NN か 1.NN.P。例: 1.96.0）"
+        type: string
+        default: "stable"
       features:
         description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd。none = feature を渡さない（空の入力は既定値の full に置き換わる）"
         type: string
@@ -64,8 +82,13 @@ permissions:
 jobs:
   check:
     name: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 入力の値をランナーのラベルに直接使わず、式で決まった名前へ写す
+    runs-on: ${{ inputs.os == 'macos' && 'macos-15' || inputs.os == 'windows' && 'windows-2022' || 'ubuntu-latest' }}
+    # macOS・Windows はキャッシュが無いとビルドが長い
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
     steps:
       # 読み取りだけのトークンも、枝のビルドの台本・試験から読める場所（.git/config）に残さない
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,19 +103,48 @@ jobs:
           IN_TARGET: ${{ inputs.target }}
           IN_FILTER: ${{ inputs.filter }}
           IN_REPEAT: ${{ inputs.repeat }}
+          IN_OS: ${{ inputs.os }}
+          IN_TOOLCHAIN: ${{ inputs.toolchain }}
         run: tools/release/dev-check.sh plan >> "$GITHUB_OUTPUT"
-      - name: Install build deps
+      # 自己完結型 E2E が使う Python（bindings.yml の macOS・Windows と同じ版）。Linux はランナーの python3
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: runner.os != 'Linux'
+        with:
+          python-version: "3.12"
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
         run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
+      # macOS・Windows の依存は bindings.yml の「install build deps」と同じ内容（理由もそちら）
+      - name: Install build deps (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install protobuf openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Install build deps (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm protoc -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+          v=8.23.0_1
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL --retry 3 -o "$tmp/curl.zip" "https://curl.se/windows/dl-$v/curl-$v-win64-mingw.zip"
+          # Git Bash に unzip は無い。7z へは Windows の形のパスを渡す（-o の後ろは MSYS が変換しない）
+          7z x -y -bso0 "-o$RUNNER_TEMP\\curl" "$RUNNER_TEMP\\curl.zip"
+          # GITHUB_PATH では Git の /mingw64/bin より前に来ないので、Run の段階で PATH の先頭に置く
+          echo "CURL_BIN=$tmp/curl/curl-$v-win64-mingw/bin" >> "$GITHUB_ENV"
+      # 版は plan が検査した値を渡す（入力の値を直接渡さない）
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: ${{ steps.plan.outputs.toolchain }}
           components: clippy
       # vendoring の quiche の試験の入力（lock の写し・証明書）
       - name: Prepare the vendored quiche tests
         if: inputs.command == 'quiche-lib'
         run: tools/release/quiche-lib-test.sh prepare
-      # shared-key に ci.yml のジョブの id を渡すと、そのジョブが main で保存したキャッシュと同じ鍵になる。
-      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs のどれか。quiche-lib は none でこの段階を
-      # 飛ばす）で、入力そのものではない
+      # shared-key に ci.yml（macos・windows は bindings.yml）のジョブの id を渡すと、そのジョブが main で保存したキャッシュと同じ鍵になる。
+      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs・bindings のどれか。quiche-lib は none で
+      # この段階を飛ばす）で、入力そのものではない
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.plan.outputs.cache != 'none'
         with:
@@ -100,6 +152,7 @@ jobs:
           save-if: "false"
       # kTLS の場合が黙って飛ばされないよう、カーネルの tls モジュールを読み込む（nightly の standalone-e2e と同じ）
       - name: Load the kernel tls module (kTLS cases must run)
+        if: runner.os == 'Linux'
         run: |
           sudo modprobe tls
           echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
@@ -115,7 +168,18 @@ jobs:
           IN_TARGET: ${{ inputs.target }}
           IN_FILTER: ${{ inputs.filter }}
           IN_REPEAT: ${{ inputs.repeat }}
-          # 前提を満たさない試験（Landlock・kTLS）を、飛ばさずに失敗させる（ci.yml・nightly と同じ）
-          VEIL_E2E_REQUIRE_KTLS: "1"
-          VEIL_E2E_REQUIRE_LANDLOCK: "1"
-        run: tools/release/dev-check.sh run
+          IN_OS: ${{ inputs.os }}
+          IN_TOOLCHAIN: ${{ inputs.toolchain }}
+          # python3 の名前が違う環境（Windows）向け（bindings.yml と同じ）
+          PY3: ${{ runner.os == 'Linux' && 'python3' || 'python' }}
+          PYTHON3: ${{ runner.os == 'Linux' && 'python3' || 'python' }}
+          # 前提を満たさない試験（Landlock・kTLS）を、飛ばさずに失敗させる（ci.yml・nightly と同じ）。どちらも
+          # Linux の機能なので、ほかの OS では空にする
+          VEIL_E2E_REQUIRE_KTLS: ${{ runner.os == 'Linux' && '1' || '' }}
+          VEIL_E2E_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          if [ -n "${CURL_BIN:-}" ]; then
+            PATH="$CURL_BIN:$PATH"
+            export PATH
+          fi
+          tools/release/dev-check.sh run

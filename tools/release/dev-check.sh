@@ -4,8 +4,8 @@
 # 入力は環境変数（IN_*）で受け取り、ここで検査してから cargo の引数にする。workflow の式（`${{ inputs.* }}`）を
 # シェルの文へ直接展開しないための入口で、検査を通らない入力では cargo を 1 度も呼ばない。
 #
-#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id。使わないときは none）を
-#                       `cache=<名前>` の形で標準出力へ出す
+#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（main のジョブの id。使わないときは none）と
+#                       ツールチェーンの版を `cache=<名前>`・`toolchain=<版>` の形で標準出力へ出す
 #   dev-check.sh run    入力を検査してから、cargo を 1 種類だけ回す
 #
 # 入力（どれも環境変数）:
@@ -19,6 +19,12 @@
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
 #   IN_FILTER      試験名の絞り込み（空白区切りで複数。空 = 全部）
 #   IN_REPEAT      試験を繰り返す回数（1〜50。最初の失敗で止まる）
+#   IN_OS          linux | macos | windows（回すランナーの OS。F-393）。macos・windows は IN_NO_DEFAULT=true が要り
+#                  （既定の feature は Linux の io_uring 前提）、quiche-lib は使えない
+#   IN_TOOLCHAIN   Rust の版。stable か 1.NN か 1.NN.P（plan が `toolchain=<版>` の形でも出す）
+#
+# Windows の Git Bash と macOS の bash 3.2 でも動かす。bash 4 以降の機能を使わず、空になり得る配列は
+# `${a[@]+"${a[@]}"}` の形で展開する（bash 4.4 より前は、set -u の下で空の配列の展開が失敗する）
 set -euo pipefail
 
 mode="${1:-}"
@@ -28,6 +34,8 @@ no_default="${IN_NO_DEFAULT:-false}"
 target="${IN_TARGET:-}"
 filter="${IN_FILTER:-}"
 repeat="${IN_REPEAT:-1}"
+os="${IN_OS:-linux}"
+toolchain="${IN_TOOLCHAIN:-stable}"
 
 die() {
   echo "::error::dev-check: $*" >&2
@@ -47,6 +55,7 @@ re_features='^[A-Za-z0-9_][A-Za-z0-9_-]*(,[A-Za-z0-9_][A-Za-z0-9_-]*)*$'
 re_target='^[A-Za-z0-9_]+$'
 re_filter='^[A-Za-z0-9_:]+( [A-Za-z0-9_:]+)*$'
 re_repeat='^[0-9]{1,2}$'
+re_toolchain='^(stable|1\.[0-9]{2,3}(\.[0-9]{1,2})?)$'
 
 case "$mode" in
   plan | run) ;;
@@ -60,6 +69,17 @@ case "$no_default" in
   true | false) ;;
   *) die "no_default_features must be true or false" ;;
 esac
+case "$os" in
+  linux | macos | windows) ;;
+  *) die "os must be one of linux, macos, windows" ;;
+esac
+[[ "$toolchain" =~ $re_toolchain ]] || die "toolchain must be 'stable', 1.NN or 1.NN.P"
+if [ "$os" != linux ]; then
+  [ "$command" != quiche-lib ] || die "quiche-lib runs on linux only"
+  if [ "$no_default" != true ]; then
+    die "the default features assume Linux; on $os set features=full-$os and no_default_features=true"
+  fi
+fi
 if [ -n "$features" ] && ! [[ "$features" =~ $re_features ]]; then
   die "features must be a comma-separated list of feature names"
 fi
@@ -112,7 +132,8 @@ if [ -n "$features" ]; then
   feat+=(--features "$features")
 fi
 
-# 読むキャッシュ = 同じ種類のビルドを main で回している ci.yml のジョブの id（rust-cache の鍵の一部）。
+# 読むキャッシュ = 同じ種類のビルドを main で回しているジョブの id（rust-cache の鍵の一部）。linux は ci.yml、
+# macos・windows は bindings.yml の `bindings`。
 # 保存はしない（workflow の側で save-if: false）。`none` はキャッシュを使わない（workflow が rust-cache の段階を飛ばす）
 cache=test
 case "$command" in
@@ -128,26 +149,31 @@ case "$command" in
     fi
     ;;
 esac
+if [ "$os" != linux ]; then
+  cache=bindings
+fi
 
 if [ "$mode" = plan ]; then
+  echo "dev-check: os=$os toolchain=$toolchain bash=$BASH_VERSION" >&2
   echo "dev-check: command=$command features=${features:-<default>} no_default_features=$no_default" \
     "target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
   echo "cache=$cache"
+  echo "toolchain=$toolchain"
   exit 0
 fi
 
 case "$command" in
   quiche-lib)
-    exec tools/release/quiche-lib-test.sh test "$repeat" "${filters[@]}"
+    exec tools/release/quiche-lib-test.sh test "$repeat" ${filters[@]+"${filters[@]}"}
     ;;
   build)
-    exec cargo build "${feat[@]}"
+    exec cargo build ${feat[@]+"${feat[@]}"}
     ;;
   clippy)
-    exec cargo clippy --all-targets "${feat[@]}" -- -D warnings
+    exec cargo clippy --all-targets ${feat[@]+"${feat[@]}"} -- -D warnings
     ;;
   doc)
-    RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps "${feat[@]}"
+    RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps ${feat[@]+"${feat[@]}"}
     ;;
   test-lib)
     sel=(--lib)
@@ -158,11 +184,11 @@ case "$command" in
 esac
 
 log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dev-check.log"
-cargo test "${sel[@]}" "${feat[@]}" --no-run
+cargo test "${sel[@]}" ${feat[@]+"${feat[@]}"} --no-run
 # 絞り込みの語のどれかが 1 件にも当たらないまま、ほかの語の試験だけで緑にしない（綴りの違う語は、足した試験を
 # 20 回回したつもりで 0 回になる）。語ごとに一覧を取り、当たる試験が無ければ止める
-for f in "${filters[@]}"; do
-  n="$(cargo test "${sel[@]}" "${feat[@]}" -- "$f" --list 2>/dev/null | grep -c ': test$' || true)"
+for f in ${filters[@]+"${filters[@]}"}; do
+  n="$(cargo test "${sel[@]}" ${feat[@]+"${feat[@]}"} -- "$f" --list 2>/dev/null | grep -c ': test$' || true)"
   if [ "${n:-0}" -lt 1 ]; then
     die "filter '$f' matches no test"
   fi
@@ -171,7 +197,7 @@ done
 i=1
 while [ "$i" -le "$repeat" ]; do
   echo "::group::dev-check: run $i of $repeat"
-  if ! cargo test "${sel[@]}" "${feat[@]}" -- "${filters[@]}" 2>&1 | tee "$log"; then
+  if ! cargo test "${sel[@]}" ${feat[@]+"${feat[@]}"} -- ${filters[@]+"${filters[@]}"} 2>&1 | tee "$log"; then
     echo "::endgroup::"
     die "run $i of $repeat failed"
   fi
