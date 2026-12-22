@@ -126,7 +126,9 @@
 - clippy（`full,mesh-istio,mesh-linkerd`）50968038774 成功。
 - 単体の全部（`full,mesh-istio,mesh-linkerd`）50968045395: 1908 passed・1 failed。落ちたのは
   `cache::resolve::tests::link_shapes_resolve_beneath_the_root_only`（EAGAIN。この変更は `src/cache` に触れていない。別の問題として
-  報告）。@@RERUN@@
+  報告）。文書と doc コメントだけを足した木での回し直し 50970114073 は全部通過。
+- clippy（`full`）50969834408・doc（`--no-default-features --features full,api,mesh-istio,mesh-linkerd`）50970109238 成功。
+- 20 回（`full,mesh-istio,mesh-linkerd`。`mesh::identity`・`x509_san`）50970119110: 全部通過。
 - 20 回（`full,mesh-istio,mesh-linkerd,epoll`。`mesh::identity`・`x509_san`・SDS・ADS・失効リストの変換の 56 件）50968844441: 全部通過。
 - `mesh_istio_fixtures`（istio-agent の形の秘密でのハンドシェイクを含む）50968851176: 全部通過。
 - 変異（入れない枝）:
