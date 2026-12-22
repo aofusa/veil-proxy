@@ -463,6 +463,7 @@ pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
         match name.map(der_next) {
             Some(Some((0xa0, names, []))) => any_name(names),
             Some(Some((0xa1, rdn, []))) => last_rdn(rdn),
+            None if crl_issuer.is_some() => crl_issuer.is_some_and(any_name),
             _ => true,
         }
     };
