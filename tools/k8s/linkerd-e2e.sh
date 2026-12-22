@@ -412,13 +412,13 @@ EOF
   # まだ無い・ポリシーの購読が遅れて元の宛先へそのまま送った、など。B-710）。失敗する方に届いたと言えるのは 500
   # だけ（接続の失敗〈000〉・プロキシの 502/503 などは届いた証にならないので別に数える）。500 を一度も見なければ
   # 確かめていないので落とす
-  local seen=0 other=0 run=0 tries=0 end=$((SECONDS + 30))
+  local seen=0 other=0 run=0 tries=0 last500=0 end=$((SECONDS + 30))
   while [ $SECONDS -lt $end ]; do
     tries=$((tries+1))
     out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
     case "$out" in
       200) run=$((run+1)) ;;
-      500) seen=$((seen+1)); run=0 ;;
+      500) seen=$((seen+1)); run=0; last500=$SECONDS ;;
       *) other=$((other+1)); run=0 ;;
     esac
     [ $seen -ge 1 ] && [ $run -ge 15 ] && break
@@ -427,12 +427,40 @@ EOF
   for i in $(seq 20); do
     out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
     [ "$out" = 200 ] && n=$((n+1))
+    [ "$out" = 500 ] && last500=$SECONDS
   done
   local warm="warm-up: $tries requests, $seen from the failing endpoint (500), $other other"
   if [ "$seen" -eq 0 ]; then
     bad "failure accrual: the failing endpoint was never reached ($warm)"
   elif [ "$n" -ge 18 ]; then
     ok "failure accrual ejects the failing endpoint ($n/20 ok; $warm)"
+    # B-728: 罰（min-penalty 30 秒と、既定の jitter-ratio 0.5 のゆらぎで 30〜45 秒。最後の 500 が外した失敗）が明けると、
+    # 失敗する方へは探りの 1 要求だけが届き、その失敗で次の罰（倍。既定の max-penalty の 60 秒）に入る。直す前は罰の後に
+    # 全部の要求の候補へ戻し、max-failures の 3 回の失敗をまた客へ返した。眠って待たず、1 秒ごとに送って 500 を待つ
+    # （90 秒まで）
+    local waited=-1 after=0 after_ok=0
+    end=$((last500 + 90))
+    while [ $SECONDS -lt $end ]; do
+      out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
+      if [ "$out" = 500 ]; then waited=$((SECONDS - last500)); break; fi
+      sleep 1
+    done
+    for i in $(seq 20); do
+      out="$(cexec curl -s -m 5 -o /dev/null -w '%{http_code}' http://echo/)" || true
+      case "$out" in
+        500) after=$((after+1)) ;;
+        200) after_ok=$((after_ok+1)) ;;
+      esac
+    done
+    if [ $waited -lt 0 ]; then
+      bad "failure accrual: no probe reached the failing endpoint within 90 s of the ejection"
+    elif [ $waited -lt 28 ]; then
+      bad "failure accrual: the failing endpoint got a request ${waited}s after the ejection (min-penalty 30s)"
+    elif [ $after -eq 0 ] && [ $after_ok -ge 18 ]; then
+      ok "failure accrual: one probe ${waited}s after the ejection, none of the next 20 requests reach the failing endpoint ($after_ok/20 ok)"
+    else
+      bad "failure accrual: of the 20 requests after the failed probe, $after got 500 (want 0) and $after_ok got 200 (want at least 18)"
+    fi
   else
     bad "failure accrual: $n/20 ($warm)"
     # 後から原因を分けるための材料（クライアントのプロキシの再起動・宛先に失敗する方が載ったか・プロキシのログ）
