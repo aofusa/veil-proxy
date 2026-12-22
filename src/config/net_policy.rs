@@ -284,6 +284,9 @@ pub struct IpFilter {
 
 impl IpFilter {
     /// 文字列リストからIpFilterを構築
+    ///
+    /// 読めない項目は閉じる側へ倒す: `denied_ips` に 1 つでもある、または `allowed_ips` の全部が読めないときは、
+    /// どの接続元も拒否する（`allowed_ips` の一部が読めないときは、読めた範囲だけを許可する）
     pub fn from_lists(allowed_ips: &[String], denied_ips: &[String]) -> Self {
         let allowed: Vec<CidrRange> = allowed_ips
             .iter()
@@ -296,8 +299,9 @@ impl IpFilter {
             .collect();
 
         // B-322: 許可リストを書いたのに 1 つも読めなければ全部拒否する（空＝全許可に倒さない。設定の検査が
-        // 先に断るので、ここは検査を通らない経路の安全網。F46）
-        if allowed.is_empty() && !allowed_ips.is_empty() {
+        // 先に断るので、ここは検査を通らない経路の安全網。F46）。B-781: 拒否リストは 1 つでも読めなければ全部拒否する
+        // （黙って落とすと、拒否したい接続元が通る）
+        if denied.len() != denied_ips.len() || (allowed.is_empty() && !allowed_ips.is_empty()) {
             return Self {
                 allowed: vec![CidrRange::DENY_ALL],
                 denied,
@@ -851,6 +855,34 @@ mod tests {
                 "{entry:?}"
             );
         }
+    }
+
+    /// B-781: 拒否リストに読めない項目が 1 つでもあれば、IPv4・IPv6 とも全部拒否する（許可リストがあっても）
+    #[test]
+    fn b781_unparsable_deny_entry_denies_all() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for allowed in [v(&[]), v(&["0.0.0.0/0", "::/0"])] {
+            for bad in ["010.0.0.1", "veil-b781-marker", ""] {
+                let f = IpFilter::from_lists(&allowed, &v(&["192.0.2.1", bad]));
+                for ip in [
+                    "10.0.0.1",
+                    "192.0.2.2",
+                    "::1",
+                    "2001:db8::1",
+                    "::ffff:10.0.0.1",
+                ] {
+                    assert!(!f.is_allowed(ip), "{allowed:?} {bad:?} {ip}");
+                    assert!(
+                        !f.is_allowed_addr(ip.parse().unwrap()),
+                        "{allowed:?} {bad:?} {ip}"
+                    );
+                }
+            }
+        }
+        // 対照: 全部読めれば、挙げた範囲だけを拒否する
+        let f = IpFilter::from_lists(&[], &v(&[" 192.0.2.1 "]));
+        assert!(f.is_allowed("192.0.2.2"));
+        assert!(!f.is_allowed("192.0.2.1"));
     }
 
     /// 区切りの多すぎる IPv6 の表記は範囲として読まず、照合でも一致しない（以前は `8 - 左 - 右` が桁あふれした）
