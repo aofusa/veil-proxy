@@ -100,13 +100,7 @@ const UNEXPECTED_KINDS: &[&str] = &[
 ///
 /// 改行などはエスケープしないので、呼び出し側は [`single_line`] を通す。
 pub(crate) fn without_values(message: &str) -> Cow<'_, str> {
-    let expected = || {
-        let mut found = message.match_indices(", expected ");
-        match (found.next(), found.next()) {
-            (Some((i, _)), None) => &message[i..],
-            _ => "",
-        }
-    };
+    let expected = || message.rfind(", expected ").map_or("", |i| &message[i..]);
     for head in ["invalid type: ", "invalid value: "] {
         if let Some(rest) = message.strip_prefix(head) {
             let kind = UNEXPECTED_KINDS
