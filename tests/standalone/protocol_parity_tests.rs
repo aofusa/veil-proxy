@@ -852,7 +852,7 @@ body = "ok"
         // 壊れた h2c のプリフェース
         b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n",
     ] {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut s = connect(ports.clear).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(input).unwrap();
         let mut got = Vec::new();
@@ -1061,7 +1061,7 @@ fn spawn_endless_upstream() -> (u16, Arc<Mutex<Vec<(String, std::time::Instant)>
 /// 以後は何も読まない（サーバの送信がソケットで詰まる）
 fn h2c_stop_reading(port: u16, path: &str, stop: &std::sync::atomic::AtomicBool) {
     use std::io::Write;
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
     // SETTINGS（INITIAL_WINDOW_SIZE = 2^31-1）
     s.write_all(&[0, 0, 6, 0x4, 0, 0, 0, 0, 0, 0, 0x4, 0x7f, 0xff, 0xff, 0xff])
@@ -2662,7 +2662,7 @@ cacheable_statuses = [200]
     assert_eq!(up.count("/valid"), 1, "{}", veil.log());
     // HTTP/1.1: Host が UTF-8 でない要求は 2 回とも上流へ届き、`X-Cache: HIT` を付けない
     for n in 1..=2 {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut s = connect(ports.clear).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(b"GET /c/raw-h1 HTTP/1.1\r\nHost: \xff\xfe\r\nConnection: close\r\n\r\n")
             .unwrap();
@@ -2675,7 +2675,7 @@ cacheable_statuses = [200]
     }
     // HTTP/2（h2c を直に話す）: `:authority` が UTF-8 でない要求も 2 回とも上流へ届く
     for n in 1..=2 {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+        let mut s = connect(ports.clear).unwrap();
         s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
         // SETTINGS（空）
         s.write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]).unwrap();
@@ -2807,7 +2807,7 @@ stale_if_error = true
     // stale-if-error: 上流に接続できないとき（veil が返す 502）も同じ
     h1.down.store(true, Ordering::SeqCst);
     assert!(
-        wait_until(Duration::from_secs(5), || connect_local(
+        wait_until(Duration::from_secs(5), || connect_once(
             up,
             Duration::from_millis(200)
         )

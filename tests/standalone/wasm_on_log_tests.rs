@@ -255,7 +255,7 @@ fn logged(
 
 /// HTTP/1.1 の要求をそのまま送って応答を読む（`Connection: close`。ヘッダと本文を 1 回で書く）
 fn h1_raw(port: u16, head: &str, body: &[u8]) -> HttpResponse {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let mut req = head.as_bytes().to_vec();
     req.extend_from_slice(body);

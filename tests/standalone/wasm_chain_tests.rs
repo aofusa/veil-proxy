@@ -207,7 +207,7 @@ fn settled(
 /// 届くので、本文のある小さな要求は続けて呼ぶ経路を通る）。`expect_continue` なら本文の前に `100 Continue` を待って
 /// から送り（本文はヘッダの段の後の読み取りで届く）、最終の応答だけを返す
 fn h1_raw(port: u16, head: &str, body: &[u8], expect_continue: bool) -> HttpResponse {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut s = connect(port).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut raw = Vec::new();
     if expect_continue {

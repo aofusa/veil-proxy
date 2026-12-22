@@ -1694,7 +1694,7 @@ body = "ok"
         listeners = listeners_toml(ports, &cert, &key),
     );
     let veil = spawn_config(dir.path(), ports, &config);
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+    let mut s = connect(ports.clear).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
     // SETTINGS（空）
@@ -1837,7 +1837,7 @@ url = "http://127.0.0.1:{up}/p"
         www = tp(&www),
     );
     let veil = spawn_config(dir.path(), ports, &config);
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+    let mut s = connect(ports.clear).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut pending = Vec::new();
     let get = |path: &str, extra: &str| {
@@ -1965,7 +1965,7 @@ url = "http://127.0.0.1:{up}/p"
         listeners = listeners_toml(ports, &cert, &key),
     );
     let veil = spawn_config(dir.path(), ports, &config);
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", ports.clear)).unwrap();
+    let mut s = connect(ports.clear).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     // head だけ先に送り（読み取り済みの本文を小さくして splice の経路に乗せる）、本文の一部を送って送信側を閉じる
     s.write_all(b"POST /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n")
