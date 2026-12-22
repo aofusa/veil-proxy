@@ -292,8 +292,6 @@ pub(crate) async fn flush_tls_writev(
     while conn.sink_wants_write() {
         // B-816: 生の `writev(2)` 1 回ごとに数える（相手が遅れずに読む間は `WouldBlock` が来ず、大きな応答の間ずっと
         // `Pending` を返さない）
-        #[cfg(veil_rt_reactor)]
-        coop_tick().await;
         let mut w = FdVectoredWriter::new(stream.as_raw_fd());
         match conn.sink_write_tls(&mut w) {
             Ok(0) => break,
@@ -378,10 +376,6 @@ impl ClientTlsWrite {
                 }
                 // B-816: [`flush_tls_writev`] と同じく、`writev(2)` 1 回ごとに数える。使い切った時は自分を起こし済みで、
                 // 残りは rustls に在るので次の poll が続きから書く
-                #[cfg(veil_rt_reactor)]
-                if !crate::runtime::executor::coop_proceed(cx) {
-                    return Poll::Pending;
-                }
                 match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
                     Ok(0) => break,
                     Ok(_) => {}
