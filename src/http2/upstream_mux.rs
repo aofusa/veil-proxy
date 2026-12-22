@@ -1615,11 +1615,7 @@ mod tests {
         crate::runtime::shutdown_thread();
     }
 
-    /// B-729: プールに入れた上流の HTTP/2 接続（`H2_MUX_POOL`）と、アイドルのタイマーを待つその接続のアクタのタスクを
-    /// 残したまま、`shutdown_thread` を呼ばずにスレッドを終えても、スレッドは abort せずに終わる（B-729 の発端の mesh の
-    /// 試験と同じ形。reactor の `block_on` は残ったタスクを落とさず、タスクは実行器のスレッドローカルの破棄の中で落ちる）。
-    /// `pool_first` はプールを実行器より先に使う順。直す前の reactor は、どちらの順でもアクタの中の Sleep が破棄済みの
-    /// `TIMERS` に触れて abort した（実行器は必ずタイマーより先に使われ、後に破棄される）
+    /// B-729 の試験: `key` の生きている上流の HTTP/2 接続がこのスレッドのプール（`H2_MUX_POOL`）にあるか
     fn b729_pooled(key: &str) -> bool {
         H2_MUX_POOL.with(|p| {
             p.borrow()
@@ -1628,6 +1624,11 @@ mod tests {
         })
     }
 
+    /// B-729: プールに入れた上流の HTTP/2 接続（`H2_MUX_POOL`）と、アイドルのタイマーを待つその接続のアクタのタスクを
+    /// 残したまま、`shutdown_thread` を呼ばずにスレッドを終えても、スレッドは abort せずに終わる（B-729 の発端の mesh の
+    /// 試験と同じ形。reactor の `block_on` は残ったタスクを落とさず、タスクは実行器のスレッドローカルの破棄の中で落ちる）。
+    /// `pool_first` はプールを実行器より先に使う順。直す前の reactor は、どちらの順でもアクタの中の Sleep が破棄済みの
+    /// `TIMERS` に触れて abort した（実行器は必ずタイマーより先に使われ、後に破棄される）
     fn b729_pooled_mux_left_at_thread_exit(name: &'static str, pool_first: bool) {
         if !runtime_available() {
             eprintln!("skip: async runtime unavailable");

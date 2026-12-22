@@ -42,26 +42,31 @@ B-729 は逆の順（表が先に破棄され、Future が後で落ちる）だ�
 
 1. **`AioTable::reap_detached`**: `Detached` のスロットを順に見て、`aio_error` が `EINPROGRESS` でないものは `complete` の
    `Detached` の枝と同じことをする（`reap` = `aio_error` と `aio_return` を一度だけ、`free_slot`、`cleanup(result)`）。
-   まだ終わっていないものの aiocb を列に入れ、その数を返す。`aio_return` は `reap` の中だけで一度だけ、のまま:
+   まだ終わっていないものの数を返す。`aio_return` は `reap` の中だけで一度だけ、のまま:
    `free_slot` が世代を進めるので、後から同じ token の完了 kevent が届いても `complete` の `resolve` が弾く。
 2. **`reactor::aio::drain_detached(drain)`**: reactor の `shutdown_tasks` が、タスクの本体を全部落としたループの後で
    （`cfg(veil_aio)`）、`shutdown_thread` が渡す上限（500 ms。今まで reactor では使っていなかった引数）で呼ぶ。
-   回収する（`AIO_TABLE.try_with`。スレッドの終わりの破棄の中で表が先に破棄されていたら何もしない）→ 残りが無いか
-   期限を過ぎたら終わる → でなければ、残りの aiocb の列だけで `aio_suspend(2)` して残りの時間まで待つ、を繰り返す。
-   回り直すのは `EINTR` だけ。`EAGAIN`（期限切れ）とほかの誤り（列が `vfs.aio.max_aio_queue_per_proc` より長い・正しく
-   ない要求がある〈`EINVAL`〉など。回り直すと眠らずに回収と呼び出しを期限まで繰り返す）は、debug の行を出してやめ、
-   残りは 3 の表の `Drop` に任せる。`aio_waitcomplete(2)` はプロセスのどの要求でも取り、ほかの
-   ワーカーの完了を奪うので使わない。取り消した要求は `aio_error` がすぐ `ECANCELED` を返すので、普通は待たない。
-   シャットダウンの経路で、上限付きの待ちは io_uring の側（B-223）と同じ。
+   回収する（`AIO_TABLE.try_with`。スレッドの終わりの破棄の中で表が先に破棄されていたら何もしない）→ 残りが無ければ
+   終わる → 期限を過ぎていたら debug の行を出して終わる（残りは 3 の表の `Drop` に任せる）→ でなければ 1 ミリ秒眠る、
+   を繰り返す（ポーリング）。眠りは `server::cap_safe_sleep`（`select(2)`。Capsicum の capability mode では
+   `std::thread::sleep` の `clock_nanosleep` が `ECAPMODE` で失敗して panic する）。AIO の完了を期限つきで待つ syscall を
+   使わないのは、FreeBSD のカーネルがプロセスのどの AIO の要求が終わっても起き、渡した期限の全部で初めから眠り直すため
+   （ほかのワーカーが AIO を終え続けるプロセスでは、待ちが上限で終わらない）。取り消した要求は `aio_error` がすぐ
+   `ECANCELED` を返すので、普通は眠らない。シャットダウンの経路で、上限付きの待ちは io_uring の側（B-223）と同じ
+   （io_uring の側も 1 ミリ秒ずつ眠って見直す）。
 3. **`impl Drop for AioTable`**: カーネルがまだ参照し得るスロットは解放せずに漏らす: `Detached`（aiocb と `cleanup`、
    つまりバッファ）と、結果の無い `Active`（aiocb。バッファは生きている Future が持ち、その drop が B-729 のとおり漏らす）。
-   結果のある `Active`（回収済み）と `Free` は普通に解放する。不変条件（aiocb は `aio_return` まで固定アドレスで生き、
-   バッファは要求が終わるまで生きる）をコメントに書いた。`shutdown_thread` を通ったワーカーでは、2 の待ちで回収しきれ
-   なかったものだけが残る。
+   結果のある `Active`（回収済み）と `Free` は普通に解放する。終わったかは `aio_error` で分かるが、この `Drop` は
+   スレッドローカルの破棄の中で走るので、終わるのを待てず、回収した op の `cleanup` も呼べない（閉包が、もう破棄された
+   スレッドローカルに触れ得る）。なので、カーネルが参照し得るスロットは全部漏らす。不変条件（aiocb は `aio_return` まで
+   固定アドレスで生き、バッファは要求が終わるまで生きる）をコメントに書いた。`shutdown_thread` を通ったワーカーでは、
+   残るのは多くても 2 の期限の時点でまだ終わっていなかった要求だけ。
 
-新しい syscall は `aio_suspend(2)` だけ（FreeBSD に seccomp は無い）。Capsicum の capability mode で `aio_suspend` が
-通ることは、FreeBSD の `sys/kern/capabilities.conf`（`aio_*` の一群）で許されているはずだが、この束では確かめていない
-（FreeBSD の VM の確認で見る）。
+停止の経路で新しく呼ぶ syscall は `aio_error`・`aio_return`（データプレーンの完了の回収で前から呼ぶ）と、眠りの
+`select(2)`（`cap_safe_sleep`。設定の監視などのスレッドが capability mode の中で前から使う）だけ（FreeBSD に seccomp は
+無い）。Capsicum の capability mode でデータプレーンと停止の回収の AIO の呼び出しが断られない（`ECAPMODE` にならない）
+ことは、下の `b730_aio_calls_are_allowed_in_capability_mode` で見る（FreeBSD の `sys/kern/capabilities.conf` は `aio_*` の
+一群を許しているはずで、それを FreeBSD の VM で確かめる）。
 
 ## 試験（`src/runtime/reactor/aio.rs`、`cfg(veil_aio)`。FreeBSD でだけビルドされる）
 
@@ -69,20 +74,23 @@ B-729 は逆の順（表が先に破棄され、Future が後で落ちる）だ�
 |---|---|---|
 | `b730_drain_reaps_detached_reads` | データの無い socketpair へ投げた AIO の読み（落ちたことを記録するバッファ）の Future を落とし、`drain_detached` を呼ぶと、バッファは `cleanup` が解放し、`Detached` のスロットは残らない。これを `vfs.aio.max_aio_queue_per_proc`（`sysctlbyname` で読む）+ 16 回繰り返しても、どの読みも readiness へフォールバックしない（`aio_return` が無いと、取り消した読みの記録が残って上限を数え、上限のあたりで `aio_read` が `EAGAIN` を返し、読みが `Fallback` になる） | `drain_detached` を壊す（`B-730 (the drain): cycle …`） |
 | `b730_table_drop_leaks_detached_buffers` | 別のスレッドで読みを投げて Future を落とし、drain を呼ばずにスレッドを終える。join の後も、バッファの drop の印が立っていない（漏らした。解放していない） | `AioTable` の `Drop` を消す（`B-730 (AioTable's Drop): …`） |
+| `b730_aio_calls_are_allowed_in_capability_mode` | fork した子で、socketpair へ通知なしの AIO の読み（1 番。データは来ないので待ちの列に残る）を投げて `aio_cancel` してから `cap_enter` し、1 番の `aio_error`・`aio_return`、capability mode の中での 2 番の `aio_read`・`aio_cancel`・`aio_error`（終わるまで `cap_safe_sleep` で 1 ミリ秒ずつ、約 2 秒まで見直す）・`aio_return` を呼ぶ。どれも `ECAPMODE` にならない（子は素の libc の呼び出しだけを使い、ランタイムの kqueue を通さない。失敗した呼び出しと errno の 1 行をパイプで親へ返す。`cap_enter` が使えないカーネルでは飛ばす） | 赤にする変更は無い（コードの変更でなく、カーネルが断るかを見る）。断られた呼び出しがあれば、その呼び出しと errno の行で落ちる（`B-730 (capability mode): …`） |
 | `b730_shutdown_thread_reaps_reads_of_dropped_tasks` | AIO の読みを待つタスクを残して `shutdown_thread` を呼ぶと、バッファは解放され、`Detached` のスロットは残らない（実際の経路） | reactor の `shutdown_tasks` の `drain_detached` の呼び出しを消す（`B-730 (the drain call in the reactor's shutdown_tasks): …`） |
 
-どれも開く fd は socketpair の 2 つと kqueue だけ。
+どれも開く fd は socketpair の 2 つと kqueue（capability mode の試験はパイプの 2 つ）だけ。
 
 ## 検査
 
 - この束（aofish の WSL・Linux）では、FreeBSD 向けにはビルドしていない（aofish の Rust に `x86_64-unknown-freebsd` の
   ターゲットが無い。足さない約束）。Linux のビルドでは `aio.rs` はビルドされず、reactor の `shutdown_tasks` の変更は
   `cfg(not(veil_aio))` の側（`drain` を使わない）だけが `--features full,epoll` の clippy と試験で通る。
-- FreeBSD の VM での確認（`aio` あり・なしのビルドと clippy、`aio` ありのランタイムの lib の試験、足した 3 本を 20 回、
+- FreeBSD の VM での確認（`aio` あり・なしのビルドと clippy、`aio` ありのランタイムの lib の試験、足した 4 本を 20 回、
   `Drop` と drain の呼び出しを 1 つずつ戻した赤）は、別に行う。
 
 ## 経緯
 
 - 2026-12-21: B-729 の見直し（2 人の読み手と懐疑役）が、B-729 の `ManuallyDrop` の変更の隣で見つけた。起票・修正。
-  途中の版を読んだ指摘で、`aio_suspend` の誤りのうち `EINTR` だけを回り直すようにした（前の版は `EAGAIN` 以外を全部
-  回り直し、`EINVAL` では期限まで眠らずに回った）。
+- 2026-12-22: 今の木の見直しで、停止の回収の待ちを、AIO の完了を期限つきで待つ syscall から 1 ミリ秒ずつのポーリングに
+  変えた（FreeBSD のカーネルはプロセスのどの AIO の要求の完了でも期限を初めからやり直すので、ほかのワーカーが AIO を
+  終え続けると上限で終わらない）。表の `Drop` の理由（終わったかが分からないからではなく、スレッドローカルの破棄の中では
+  待てず、`cleanup` も呼べないから）を直し、capability mode の試験を足した。
