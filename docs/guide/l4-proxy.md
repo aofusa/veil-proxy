@@ -141,7 +141,11 @@ idle_timeout_secs = 30          # evict a client session after 30s of no traffic
   Connections still open at the deadline are closed. UDP listeners stop at once; their sessions are not waited for.
   Listeners with a native `handler` behave the same way. See [Graceful Shutdown](running.md#graceful-shutdown).
 - HTTP proxy and L4 proxy can coexist — they listen on different ports.
-- TLS termination (`tls = "terminate"`) is reserved for future implementation; currently treated as passthrough.
+- TLS termination (`tls = "terminate"`) uses the certificate in `[tls]` and forwards plaintext to the upstream. Both
+  directions are relayed independently, so protocols in which the server speaks first, or only one side sends, work.
+  When one side finishes sending (a TLS close_notify or the end of the TCP stream), that end is passed on to the other
+  side and the remaining direction keeps flowing until it ends too. The connection is closed when neither direction
+  makes progress for `idle_timeout_secs`; traffic in one direction is enough to keep it open.
 - `protocol = "udp"` does not support TLS/DTLS. A UDP listener with `tls` set to anything other than `none` logs a startup warning and is forced to `none`.
 - UDP health checks reuse the existing TCP-connect-based check; verifying actual UDP reachability is out of scope (protocol-dependent and not generally meaningful for connectionless traffic).
 
