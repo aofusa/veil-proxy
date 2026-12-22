@@ -137,9 +137,15 @@ fn signal_waker<const BIT: u8>(signals: &Arc<Signals>) -> Waker {
 struct Shared {
     /// 上流 → クライアントが、TLS の暗号文を書く空きを待っている
     tls_write_waiting: Cell<bool>,
-    /// 上流への書き込みが、上流のリセットを受け取った。カーネルはリセットを 1 度しか返さず、この後の読みは残りのデータの後に
-    /// EOF になるので、その EOF は正しい終わりではない
-    upstream_reset: Cell<bool>,
+    /// 上流への書き込みが、接続の失敗（リセット・時間切れなど）を受け取った。カーネルは失敗を 1 度しか返さず、この後の読みは
+    /// 残りのデータの後に EOF になるので、その EOF は正しい終わりではない（[`upstream_may_end_cleanly`]）
+    upstream_failed: Cell<bool>,
+}
+
+/// 上流への書き込みの誤り `e` の後の、上流の EOF が正しい終わりであり得るか。上流が応答と FIN を送った後に受け取らなくなった
+/// 形（`BrokenPipe`）だけ。0 バイトの書き込み（`WriteZero`）は相手が閉じた印ではないので、失敗の側に入れる
+fn upstream_may_end_cleanly(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::BrokenPipe
 }
 
 /// 直前の読みがこれ以上なら、続きが在る見込みとみなして待たずに読む（TLS の満杯のレコード 1 つ分の平文）。往復の形の短い読みは
@@ -273,13 +279,13 @@ async fn client_to_upstream<C: RelayClient>(
             Err(_) => return Err(Stop),
         }
         buf = filter.apply(buf).await.ok_or(Stop)?;
+        // 書く物が無い周は書き込みで実行器へ戻らないので、続きが在る見込みでも可読を待つ（もう片方の方向を待たせない）
+        more &= !buf.is_empty();
         buf = match write_socket(|buf| upstream.write(buf), buf).await {
             Ok(buf) => buf,
             Err(e) => {
                 // 上流が要求を読み切らずに応答して閉じた形: 届いている応答は、もう片方の方向が渡し切る
-                shared
-                    .upstream_reset
-                    .set(e.kind() == io::ErrorKind::ConnectionReset);
+                shared.upstream_failed.set(!upstream_may_end_cleanly(&e));
                 let _ = upstream.shutdown(std::net::Shutdown::Write);
                 return Ok(total);
             }
@@ -306,7 +312,7 @@ async fn upstream_to_client<C: RelayClient>(
         let (res, returned) = read_socket(|buf| upstream.read(buf), buf).await;
         buf = returned;
         match res {
-            Ok(0) if !shared.upstream_reset.get() => break,
+            Ok(0) if !shared.upstream_failed.get() => break,
             Ok(n) if n > 0 => total += n as u64,
             _ => {
                 client.borrow().mark_truncated();
@@ -664,6 +670,88 @@ mod tests {
             assert_eq!(n, 1000);
             assert_eq!(bits, if waiting { UPSTREAM_TO_CLIENT } else { 0 });
         }
+    }
+
+    /// 上流への書き込みの誤りの後の EOF を正しい終わりとみなすのは、EPIPE のときだけ
+    #[test]
+    fn b774_only_a_broken_pipe_leaves_a_clean_end() {
+        for (code, clean) in [
+            (libc::EPIPE, true),
+            (libc::ECONNRESET, false),
+            (libc::ETIMEDOUT, false),
+            (libc::EHOSTUNREACH, false),
+            (libc::ENETDOWN, false),
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            assert_eq!(upstream_may_end_cleanly(&e), clean, "{e}");
+        }
+        assert!(!upstream_may_end_cleanly(&io::ErrorKind::WriteZero.into()));
+    }
+
+    /// 呼ばれた方向を記し、`keep` が偽なら全部捨てるフィルタ
+    #[cfg(veil_rt_uring)]
+    struct Recorder<'a> {
+        name: char,
+        keep: bool,
+        calls: &'a RefCell<String>,
+    }
+
+    #[cfg(veil_rt_uring)]
+    impl DataFilter for Recorder<'_> {
+        fn apply(&mut self, mut buf: Vec<u8>) -> impl Future<Output = Option<Vec<u8>>> {
+            self.calls.borrow_mut().push(self.name);
+            if !self.keep {
+                buf.clear();
+            }
+            std::future::ready(Some(buf))
+        }
+    }
+
+    /// フィルタが満杯のレコードを捨て続けても、続きが在る間ずっと回らず、もう片方の方向が進む（reactor は可読の待ちがその場で
+    /// 終わるので、協調の予算で戻る）
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b774_discarded_records_do_not_hold_the_other_direction() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const RECORDS: usize = 6;
+        let (mut client, server, _) = util::handshake(0);
+        let (ours, mut client_sock) = util::plain_pair();
+        let (upstream, mut up) = util::plain_pair();
+        // どちらの方向も、中継を始める前に全部届いている
+        client
+            .writer()
+            .write_all(&vec![7; RECORDS * FULL_RECORD])
+            .unwrap();
+        client.send_close_notify();
+        while client.wants_write() {
+            client.write_tls(&mut client_sock).unwrap();
+        }
+        up.write_all(b"reply").unwrap();
+        up.shutdown(std::net::Shutdown::Write).unwrap();
+        let calls = RefCell::new(String::new());
+        let filter = |name, keep| Recorder {
+            name,
+            keep,
+            calls: &calls,
+        };
+        crate::runtime::block_on(async {
+            let mut client = ServerTls::for_test(ours, server);
+            relay(
+                &mut client,
+                &upstream,
+                Duration::from_secs(20),
+                "test",
+                filter('c', false),
+                filter('u', true),
+            )
+            .await;
+        });
+        let calls = calls.into_inner();
+        assert_eq!(calls.matches('c').count(), RECORDS, "{calls}");
+        assert!(calls.find('u').unwrap() < 3, "{calls}");
     }
 
     /// フィルタが伸ばした `Vec` はプールへ返らない
