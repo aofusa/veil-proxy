@@ -1054,7 +1054,7 @@ fn push_data(queue: &mut VecDeque<UpResp>, data: Bytes) {
         if data.is_empty() {
             return;
         }
-        if queue.len() >= RESP_QUEUE_COMPACT {
+        if !queue.is_empty() {
             if let Some(UpResp::Data(tail)) = queue.back_mut() {
                 if tail.len() + data.len() <= MERGED_DATA_MAX {
                     let mut merged = std::mem::take(tail)
@@ -1543,7 +1543,6 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
                         > CONN_RECV_WINDOW
                     {
                         refuse_connection(&mut g.closing, &mut g.goaway, inner_out, fenc);
-                        conn_window = 0;
                     }
                     break;
                 }
@@ -1610,7 +1609,6 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
     if g.conn_recv_delivered >= CONN_RECV_WINDOW / 2 {
         if g.conn_recv_delivered + backlog > CONN_RECV_WINDOW {
             refuse_connection(&mut g.closing, &mut g.goaway, &mut g.out, &g.fenc);
-            g.conn_send_window = 0;
         }
         let n = g.conn_recv_delivered;
         let frame = g.fenc.encode_window_update(0, n);
