@@ -178,6 +178,14 @@ phase replaces the upstream response. The phase is skipped for `HEAD`, `1xx`, `2
 responses of such routes are not stored in `[route.cache]` (a cache hit would skip the filter). Routes without such a module
 keep streaming responses.
 
+The response phases also run in Proxy-Wasm order (headers, then body) on every protocol, and `on_http_response_headers` sees
+the upstream's `content-length` and no `content-encoding` added by veil when a body phase follows. Its `end_of_stream` tells
+whether one does: it is `false` when `on_http_response_body` runs next for at least one of the route's modules, and `true`
+otherwise. It is therefore `true` even though the response has a body when no module of the route has
+`allow_response_body_read = true`, for gRPC responses over HTTP/2 upstreams, for static files, and for a response spilled to
+`disk_buffer_path`. A filter that returns `Pause` from `on_http_response_headers` to decide on the body must do so only when
+`end_of_stream` is `false`; the body phase then continues, rewrites or rejects the response.
+
 On HTTP/1.1 the connection stays open after a filter's local response (`send_local_response`), and a request that
 was pipelined behind the body is served next. If the `connection` header the filter passes has the token `close`, veil
 sends `Connection: close` and closes the connection after the response instead; other `connection` tokens are dropped,
@@ -545,7 +553,8 @@ Each failure counts in `veil_wasm_failures_total{filter, phase, reason, action}`
 `Pause` is honored when veil can wait for what the filter waits for: a `dispatch_http_call` made in any phase
 (resolved inline, see [External Service Integration](#external-service-integration-http-calls)), or the request body
 when `on_http_request_headers` returns `Pause` before the body (`end_of_stream = false`) and the module reads the body
-(`allow_request_body_read`); the same for the response. A `Pause` that waits for a `proxy_grpc_call`/`proxy_grpc_stream`,
+(`allow_request_body_read`); the same for the response (`on_http_response_headers` with `end_of_stream = false` and
+`allow_response_body_read`). A `Pause` that waits for a `proxy_grpc_call`/`proxy_grpc_stream`,
 or that has nothing to wait for, is an `unsupported_pause` failure. After a `dispatch_http_call`, the request goes on
 only when `proxy_on_http_call_response` resumes it (`resume_http_request`, i.e. `proxy_continue_stream`) or sends a
 local response; a filter that does neither, or that still has calls pending after `max_http_calls` rounds, stays paused
