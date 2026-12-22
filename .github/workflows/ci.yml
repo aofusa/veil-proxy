@@ -175,6 +175,16 @@ jobs:
             docs/guide/migration-nginx.md docs/guide/ja/migration-nginx.md \
             docs/guide/migration-envoy.md docs/guide/ja/migration-envoy.md
           python3 tools/grafana/gen_dashboard.py --check
+      # B-814: crates/ の下の単体。ルートの `cargo test --lib` は本体だけで、`-p` で名指ししないと走らない。単体を持つ
+      # クレートを crates/ に足したら、ここの `-p` と下の行数へ足す（veil-capi・veil-proxy-macros・veil-python は単体が
+      # 無い）。veil の feature は C のライブラリと同じ組（veil-capi-core が決める。Linux は epoll）で、kit は全部の
+      # feature。1 件も走らないクレートがあっても cargo は成功するので、4 つのクレートの結果の行を数える
+      - name: Unit tests (lib, crates/)
+        run: |
+          set -o pipefail
+          cargo test --lib -p veil-capi-core -p veil-capi-helpers -p veil-proxy-kit -p veil-proxy-build \
+            --features veil-proxy-kit/full 2>&1 | tee "$RUNNER_TEMP/crates.log"
+          [ "$(grep -Ec 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/crates.log")" -ge 4 ]
 
   # F-350: メッシュの feature（`full` に入っていない）の単体試験と、istiod の xDS のフィクスチャの変換
   mesh:
