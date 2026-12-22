@@ -176,7 +176,8 @@ impl CrlVerifier {
         if now < first.next_update {
             return Some(first);
         }
-        Some(usable.find(|l| now < l.next_update).unwrap_or(first))
+        let _ = usable.find(|l| now < l.next_update); // MUTANT: the newest started list even if expired
+        Some(first)
     }
 
     /// 葉と中間の証明書のそれぞれについて失効リストを選ぶ。同じ発行者の名前の証明書の選んだものが違う・印を読めない
