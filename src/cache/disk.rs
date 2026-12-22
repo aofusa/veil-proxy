@@ -1057,7 +1057,9 @@ impl Worker {
                     if let (false, Some(file)) = (temp.failed, temp.file.as_ref()) {
                         let r = injected(t, INJECT_WRITE)
                             .and_then(|()| sys::write_at(file, &data, temp.written));
-                        temp.written += n;
+                        if r.is_ok() {
+                            temp.written += n;
+                        }
                         if let Err(e) = r {
                             temp.failed = true;
                             failed = Some(e);
