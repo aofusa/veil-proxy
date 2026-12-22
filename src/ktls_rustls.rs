@@ -1498,7 +1498,6 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
         {
             async move {
                 if self.mode == TlsMode::Rustls {
-                    crate::tls_writev::coop_tick().await;
                 }
                 self.read_plaintext::<false, T>(buf).await
             }
@@ -1596,9 +1595,6 @@ impl KtlsServerStream {
 
             // 平文が無い → 生 TLS を読み足してデコードする
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1820,7 +1816,6 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
         {
             async move {
                 if self.mode == TlsMode::Rustls {
-                    crate::tls_writev::coop_tick().await;
                 }
                 self.read_plaintext::<false, T>(buf).await
             }
@@ -1911,9 +1906,6 @@ impl KtlsClientStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {

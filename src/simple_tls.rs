@@ -812,7 +812,6 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
         {
             async move {
                 if self.mode != TlsMode::Plain {
-                    crate::tls_writev::coop_tick().await;
                 }
                 self.read_plaintext::<false, T>(buf).await
             }
@@ -889,9 +888,6 @@ impl SimpleTlsServerStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1076,7 +1072,6 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
         #[cfg(veil_rt_reactor)]
         {
             async move {
-                crate::tls_writev::coop_tick().await;
                 self.read_plaintext::<false, T>(buf).await
             }
         }
@@ -1135,9 +1130,6 @@ impl SimpleTlsClientStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if WAIT {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
