@@ -2604,3 +2604,28 @@ mod record_tracker_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod b816_size_probe {
+    use super::*;
+    use crate::runtime::io::AsyncReadRent;
+    use std::io::Write;
+
+    fn size<S: 'static, F>(_: impl FnOnce(&'static mut S) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    #[test]
+    fn b816_probe_future_sizes() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "B816SIZE server.read={} server.read_ready={} client.read={} client.read_ready={} h2.fill={}",
+            size(|s: &'static mut KtlsServerStream| s.read(Vec::<u8>::new())),
+            size(|s: &'static mut KtlsServerStream| s.read_ready(Vec::<u8>::new())),
+            size(|s: &'static mut KtlsClientStream| s.read(Vec::<u8>::new())),
+            size(|s: &'static mut KtlsClientStream| s.read_ready(Vec::<u8>::new())),
+            size(|c: &'static mut crate::http2::Http2Connection<KtlsServerStream>| c
+                .fill_read_buf_ready()),
+        );
+    }
+}
