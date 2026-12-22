@@ -3038,15 +3038,20 @@ mod tests {
             if !check_log {
                 continue;
             }
-            // ログの文（SIGHUP のリロード・`[vds]` の読み込み・`veil -t`。起動も同じ読み込み）
+            // ログの文（SIGHUP のリロード・`veil -t`・`[vds]` の読み込み。起動も同じ読み込み）
             let prefix = format!("{}:2:", path.display());
-            for log in [
+            let mut logs = vec![
                 crate::config::reload_config(&path).unwrap_err().to_string(),
-                load_vds_config(&path).map(|_| ()).unwrap_err().to_string(),
                 crate::config::test_config_file(&path)
                     .unwrap_err()
                     .to_string(),
-            ] {
+            ];
+            // `[vds]` の読み込みは `[server]` の型を見ないので、構文の誤りでだけ失敗する
+            match load_vds_config(&path) {
+                Err(e) => logs.push(e.to_string()),
+                Ok(_) => assert!(!want.contains("parse"), "[vds] was read from a broken file"),
+            }
+            for log in logs {
                 assert!(!log.contains(MARKER), "log: {log}");
                 assert!(log.starts_with(&prefix), "log: {log}");
                 assert!(!log.contains('\n'), "log: {log:?}");
