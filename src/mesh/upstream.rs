@@ -537,13 +537,8 @@ fn settle(
                 st.readmitted_ms.fetch_max(v, Ordering::Relaxed);
                 0
             };
-            if st
-                .ejected_until_ms
-                .compare_exchange(v, to, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return (idx, if linkerd { probe_token(st, to) } else { 0 });
-            }
+            st.ejected_until_ms.store(to, Ordering::Relaxed);
+            return (idx, if linkerd { probe_token(st, to) } else { 0 });
         }
         if !eps.healthy.iter().any(|&h| usable(eps, h, exclude)) {
             return (idx, 0);
