@@ -131,6 +131,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "crl_scope"
+path = "fuzz_targets/crl_scope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ws_frame_decode"
 path = "fuzz_targets/ws_frame_decode.rs"
 test = false

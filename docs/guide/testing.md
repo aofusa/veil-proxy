@@ -28,7 +28,8 @@ connection and checks the HPACK table, the number of concurrent streams and the 
 against their limits after every frame; `http_response_parse` checks the upstream response parser and the
 chunked decoder (fed whole and byte by byte, strict and lenient agree on where a body ends); `path_norm` and
 `h3_field_section` check path normalization and the HTTP/3 request field-section check; `h3_priority` checks the
-reader of the HTTP/3 request priority (RFC 9218 `priority` header and PRIORITY_UPDATE value).
+reader of the HTTP/3 request priority (RFC 9218 `priority` header and PRIORITY_UPDATE value); `crl_scope` checks
+the readers that match certificates to certificate revocation lists.
 
 Hot-path discipline (the "no blocking calls on the event loop" rule) is enforced at the AST level
 by clippy `disallowed-methods` in [`clippy.toml`](../../clippy.toml): synchronous `std::fs`,

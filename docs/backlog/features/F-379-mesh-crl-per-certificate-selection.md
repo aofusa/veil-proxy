@@ -1,6 +1,7 @@
 # F-379: メッシュの失効リストを、証明書ごとに BoringSSL（Envoy）と同じ規則で選ぶ
 
-**状態: 未着手（2026-12-20 起票。[F-377](F-377-mesh-certificate-revocation-lists.md) の 3 回目の見直しで分けた。チケットだけ）**
+**状態: 実装済み（2026-12-22、feat/v0120-f379-crl-select。[B-711](../bugs/B-711-mesh-crl-same-name-issuers-refused.md) もこれで解消。
+2026-12-20 起票、[F-377](F-377-mesh-certificate-revocation-lists.md) の 3 回目の見直しで分けた）。kind の上の E2E は統合の後**
 
 ## 背景
 
@@ -27,25 +28,107 @@
   試験（`crl_envoy_difference_` で始まる 3 件）を、同じ結果を確かめる試験に書き換える。期限切れの最も新しい失効リストで失敗する
   差（F-377 の「Envoy との違い」）も、時刻を見て選べば無くなる。
 
-## 案
+## 設計（`src/mesh/crl.rs` の `CrlVerifier`）
 
-- rustls の `WebPkiClientVerifier`・`WebPkiServerVerifier` は失効リストの並びを組み立ての時に固定し、ハンドシェイクごとに変え
-  られない。rustls-webpki の公開の API は、検証のたびに失効リストの参照の並びを渡せる（`RevocationOptionsBuilder::new` は
-  `&[&CertRevocationList]` を取り、`EndEntityCert::verify_for_usage` がそれを使う）。そこで、veil の検証器（`MeshClientVerifier`・
-  `MeshServerVerifier`）が失効リストのある信頼アンカーでは rustls-webpki を直接呼び、検証のたびに、示された連鎖（葉と中間）の
-  各証明書について上の規則で 1 つ選んだ失効リストの参照だけを並べて渡す（各証明書の発行者の名前ごとに、選んだもの 1 つ。webpki
-  の `find` はそれを取る。範囲の外しか無い証明書は、その発行者の失効リストを渡さないので失効の状態が分からずに断る）。
-- 解析は適用の時に 1 回（`OwnedCertRevocationList` と、選ぶための印: 発行者の名前・IDP の配布点の名前・authority key id・
-  `thisUpdate`・`nextUpdate`。木の中の DER の読み手〈`x509_san`〉で読む）。ハンドシェイクでは、証明書の発行者の名前・CRLDP・
-  authority key id を DER から読み、表から選ぶ。
-- 費用: 失効リストの無い信頼アンカーの経路は変えない。失効リストのある経路は、今も rustls がハンドシェイクごとに参照の `Vec` を
-  1 つ確保するので、それを veil の側で作る（確保の数は同じ。連鎖の長さ程度の固定の配列にできれば 0）。証明書の拡張を読む分の
-  CPU が足される（失効リストの署名の確かめ〈約 50 µs〉に比べて小さい）。ロック・共有の書き込みは増えない。
-- 依存: rustls-webpki はロックに在る（rustls が使う）が、veil の直接の依存ではない。直接の依存にするか（新しいクレートは増えない）、
-  rustls の公開の API で同じことができないかは、作業のときに所有者が決める。rustls の名前の検査の順への依存
-  （`crl_server_verifier_checks_name_last`）は、直接呼ぶなら veil の側で名前を最後に見る形に置き換わる。
-- B-711 の案（鍵ごとの検証器の組と、失効リストの署名の誤りのときだけ次を試す）は、この形にすれば要らなくなる（authority key id で
-  選ぶ）。B-711 を先に入れたなら、この作業で外す。
+- 失効リストのある信頼アンカーだけが使う。rustls-webpki を直接呼び、検証のたびに、証明書ごとに選んだ失効リストの参照だけを
+  渡す。連鎖・署名・期限・cRLSign・失効した番号の検査は rustls-webpki のまま（方針は今までと同じ: 連鎖の全部か葉だけ・失効の
+  状態が分からなければ断る・期限切れは断る）。受け側（`Roots::client_verifier`）と送り側（`Roots::crl_server_verifier`）が同じ値を
+  分け合う（解析は適用の時に 1 回）。
+- **選び方**（`CrlVerifier::choose`）: 発行者の名前（DER の中身のバイト）が同じ失効リストのうち、
+  1. 範囲: issuingDistributionPoint（IDP）が無いか、IDP の配布点の名前が証明書の CRL 配布点の名前と合い得るもの（下の「配布点の
+     名前」）。onlyContainsUserCerts・onlyContainsCACerts は葉・中間の役で見る。CRL 配布点の無い証明書には、IDP のある失効
+     リストは範囲の外。
+  2. 鍵: authority key id の keyIdentifier が、**発行者の証明書の subject key id** と同じもの（BoringSSL の `X509_check_akid`。
+     どちらかに無ければ合うとみなし、署名の確かめに任せる）。検査する証明書の authority key id は見ない: 発行者の誤りで違う値が
+     入っていると、正しい鍵の新しい失効リストを外し、authority key id の無い古いもので通し得る（1 回目の見直しで見つけた）。
+  3. 時刻: `thisUpdate` ≤ 今 < `nextUpdate` の最も新しいもの。無ければ期限切れの最も新しいもの（webpki が期限切れとして断る）。
+     まだ始まっていないものは選ばない。
+  どれも無ければ失効の状態が分からないとして断る。BoringSSL の `get_crl_score`（範囲の合うものを時刻より優先し、鍵の合わない
+  ものは候補から外す）と同じ結果になる。
+- **配布点の名前**（`x509_san::crldp_matches`・`parse_idp`）: 新しい失効リストを黙って外すと、古い範囲の広いもので失効した証明書を
+  通し得る（1 回目の見直しで見つけた。directoryName だけの IDP など）。なので、外すのは「証明書の配布点が指していない」と言い切れる
+  ときだけにする。
+  - 適用の時に断る（NACK。理由と `CRL #n` を書く）: IDP の配布点の名前が無い・発行者からの相対の名前
+    （`nameRelativeToCRLIssuer`）・URI が 1 つも無い。webpki が対応を決められるのは URI だけなので、通しても使えない。
+  - 名前は全部の種類を GeneralName の符号化（タグと中身）の一致で比べる。URI 以外の名前だけが合う組は選び、webpki が権限を
+    認めないので断る（失効の状態が分からない）。
+  - 証明書の側の reasons・cRLIssuer のある配布点は名前だけを見て（名前が無ければ cRLIssuer の名前。RFC 5280 6.3.3 (b)(2)(i)）、
+    相対の名前は IDP の directoryName の最後の RDN と比べて、合えば選ぶ。名前の無い配布点・壊れた配布点・空の拡張は何とでも
+    合うとする。どれも webpki は権限を認めないので断る。
+- **発行者**: 1 回目は、示された中間と信頼アンカーのうち、主体の名前が証明書の発行者と同じものの全部を候補とし、subject key id が
+  1 通りならそれを使う（本当の発行者は必ず候補に入る）。違う値が混ざれば決めずに 2 回目へ回し、作れた連鎖の次の証明書（最後は
+  信頼アンカー）で決める。rustls の `TrustAnchor` は subject key id を持たないので、適用の時に CA の証明書から読む。
+- **authorityCertIssuer・authorityCertSerialNumber** は比べない（外す理由にも、適用の時に断る理由にもしない）。BoringSSL は発行者の
+  証明書の発行者・番号と違えば候補から外すが、鍵を保って CA の証明書を出し直すと番号が変わるので、外すと新しい失効リストが消え、
+  古いもので通し得る。適用の時に断ると、OpenSSL の `authorityKeyIdentifier=keyid,issuer` で作った普通の失効リストが使えない。
+  選んでおけば、鍵が違えば失効リストの署名の誤りで断られ、鍵が同じなら正しく検査される（断る側）。
+- **渡す並びには、発行者の名前ごとに高々 1 つ**（この作業で見つけた落とし穴）。webpki は並びから発行者の名前と範囲で最初の 1 つを
+  使い、IDP のある失効リストを CRL 配布点の無い証明書にも当てるので、選んだものを全部並べるだけでは、ある証明書に別の証明書の
+  失効リストが当たる。示された連鎖には相手が何でも混ぜられるので、信頼アンカーの名前を発行者に書き、分けた失効リストの配布点を
+  指す偽の証明書を中間の前に置くと、分けていない失効リストで失効した中間が通ってしまう（変異で確かめた。下の表）。
+  - 1 回目は、示された証明書の全部について選ぶ。1 通りに決まらない（発行者の名前が同じなのに選んだものが違う〈片方だけが
+    選べないときを含む〉・発行者の候補の subject key id が違う・印を読めない証明書がある・中間か発行者の名前が 8 を超える・下の
+    長さの上限を超える）なら、先に失効を見ずに連鎖を作り、その連鎖の証明書だけで選び直して、その連鎖とその信頼アンカーだけで
+    検証する（検証は多くて 2 回）。それでも決まらなければ断り、`debug!` に 1 行出す（失効リストが無いときと見分けるため）。
+  - 葉だけの検査（`only_verify_leaf_cert_crl`）は葉の失効リストだけを渡す。
+- **署名を確かめる前の費用の上限**: 1 回目は、CRL 配布点の拡張の中身が 1 KiB（`MAX_UNVERIFIED_CRLDP`）を超える証明書を突き合わせず、
+  2 回目（連鎖の署名を確かめた後）へ回す。突き合わせは「配布点の名前の数 × 失効リストの数 × その名前の数」の掛け算で、
+  ハンドシェイクの検証はワーカーの上で直に走る（`ktls_rustls.rs` の `process_new_packets`。`offload` には回していない）ので、
+  誰でも作れる証明書にその長さを決めさせない（TLS の証明書のメッセージは 64 KiB まで積める）。普通の証明書の配布点は 1〜2 個の
+  URI（多くて 300 バイトほど）で、1 KiB なら 1 回の検証で済む。時間は測っていない。
+- 印の読み手は `x509_san::parse_crl_scope`・`parse_cert_crl_scope`・`crldp_matches`（木の中の DER の読み手。確保しない）。壊れた拡張・
+  同じ拡張が 2 つ・扱わない範囲は「無い」と読まずに誤りにする（失効リストは適用の時に理由と番号を添えて拒否〈NACK〉、証明書は
+  断る。範囲を狭める印を読み落とすと広く読み違える）。番号はファイルの順（`RevocationLists::from_pem` は並べ替えず、中身の印〈`id`〉
+  を作るときだけ並べる）。
+- 名前の検査は veil が最後に行う（`MeshServerVerifier::verify_with_crls`。規則は失効リストの無い経路と同じ）。誤りは rustls の
+  `pki_error` と同じ対応で写す（alert が変わらない。用途の不一致だけは中身の無い `InvalidPurpose`）。
+- 失効リストの無い信頼アンカーは今までの rustls の検証器と同じ関数のまま（`no_list_roots_keep_the_previous_verifiers_and_path`）。
+- 警告（分けていない失効リストと分けた失効リストの両方を持つ発行者）は外した。
+- 依存: `webpki`（`rustls-webpki`）をメッシュの feature の optional の直接の依存にした。版の指定は rustls 0.23.46 と同じ
+  `0.103.14`、feature は `std` だけ（暗号の feature は付けず、署名のアルゴリズムは rustls のプロバイダの
+  `signature_verification_algorithms`）。ルートの `Cargo.lock` は veil-proxy の依存の一覧に 1 行増えるだけで、パッケージも版も
+  増えない（どの lock も rustls-webpki 0.103.16 の 1 つだけ）。
+
+### 費用
+
+- 失効リストの無い信頼アンカー: 変わらない。
+- 失効リストのある信頼アンカーのハンドシェイク: 示された証明書ごとに DER の拡張の読みと表の引き 1 回が増える。ハンドシェイク
+  ごとの参照の `Vec` は無くなった（固定の配列）。ロック・共有の書き込みは無い。選び方が 1 通りに決まらない連鎖だけ、連鎖の検証が
+  もう 1 回と `Vec` が 1 つ。名前が同じで鍵の違う CA が 2 つとも信頼アンカーにある間（B-711 の構成）は、その CA の証明書の
+  ハンドシェイクが毎回これに当たる。時間は測っていない。
+- 常駐: 解析した失効リストは受け側・送り側で 1 つ（前は検証器ごとに 1 つずつ）。大きさは測っていない。
+
+### 残る差（Envoy と違うもの）
+
+- 1 つの連鎖の中に、名前が同じで鍵の違う発行者が 2 つあり、それぞれの失効リストが要るとき（葉 → 相互に署名した CA の証明書 →
+  同じ名前の新しい鍵の信頼アンカー）: 断る。webpki には発行者の名前ごとに 1 つしか安全に渡せない。Envoy は通す。葉を発行した CA も
+  信頼アンカーなら通る。`crl_same_name_issuers_within_one_chain_fail_closed` が固定する。
+- 配布点の対応は、webpki が権限を認める形（reasons・cRLIssuer の無い配布点の URI）だけで通す。
+  - URI の無い IDP・相対の名前の IDP は適用の時に断る（Envoy は URI 以外の名前も比べる）。
+  - URI 以外の名前だけが合う・reasons か cRLIssuer のある配布点が合う・相対の名前・名前の無い配布点の証明書は断る（Envoy は、
+    ほかの種類の名前と、名前の無い配布点なら使い、reasons・cRLIssuer のある配布点は読み飛ばして範囲の広い失効リストで検査する）。
+    `crl_unverifiable_distribution_point_match_fails_closed` が固定する。
+- 発行者に subject key id が無く、名前が同じ 2 つの CA が失効リストを出すとき: 最も新しいものを選ぶので、違う鍵のものなら署名の
+  誤りで断る。Envoy も鍵の印では区別できない。`crl_certificate_without_authority_key_id_is_checked` が固定する。
+- 同じ名前・同じ鍵で subject key id の値が違う信頼アンカーを並べたとき: 断る（Envoy は連鎖に使った方の値で比べる）。
+- 失効リストの authorityCertIssuer・authorityCertSerialNumber は見ない（上の「設計」。Envoy は合わなければ候補から外す）。
+- 失効リストに署名した鍵が、連鎖の次の証明書でなく、その先の同じ名前の証明書のもの（鍵の入れ替え）なら断る（Envoy は連鎖の先も
+  探す）。
+- **veil の方が緩い組が 2 つある**:
+  - directoryName を符号化の一致で比べる（Envoy は大文字・小文字と文字列の型を揃えて比べる）。IDP に URI と directoryName の両方が
+    あり、証明書の配布点は directoryName だけで、その符号化が IDP と違うと、その失効リストは範囲の外になり、範囲の広い古い失効
+    リストがあればそれで判定する。
+  - 信頼アンカーの keyUsage に cRLSign が無くても、その失効リストを使う（rustls の `TrustAnchor` は keyUsage を持たない。署名は
+    確かめる）。中間は cRLSign を見る。
+
+2 巡目の見直し（2026-12-22）で、緩い組がほかに 2 つ見つかった: 失効リストの発行者名の符号化の違い（`lists.get` が
+バイトの一致で引く）と、配布点の directoryName の符号化の違い。どちらも古い全体の失効リストが同居すると、Envoy が断る
+失効済みの証明書を通し得る。B-776 で塞ぐ。
+
+Envoy の側の振る舞いは、BoringSSL から分かれた AWS-LC（aws-lc-sys 0.48.0・aws-lc-fips-sys 0.14.6 の `crypto/x509/x509_vfy.c`・
+`v3_purp.c`）を読んで書いた。BoringSSL の原典とは突き合わせておらず、Envoy を動かしての比べもしていない。
+aws-lc-sys 0.48.0 は配布点の合う分けた失効リストを、もっと新しい範囲の広いものより優先する（`CRL_SCORE_IDP_MATCH`）。
+aws-lc-fips-sys 0.14.6 にはこの優先が無く、新しい方を使う。veil は後者と同じ。
 
 ## 上流向けの覚え（rustls-webpki 0.103.16。報告・プルリクエストは出していない）
 
@@ -67,6 +150,76 @@
   両方を持つ発行者の警告（F-377）は要らなくなる（外す）。
 - 時刻: 最も新しい失効リストが期限切れで古いものが有効なら、古いものを使って通す（BoringSSL と同じ）。
 - 失効リストの無い信頼アンカーの経路と、F-377 の試験（失効・連鎖の範囲・葉だけ・期限・更新・再開）が全部そのまま通る。
+
+## 試験
+
+`mesh::identity::tests`（受け側・送り側の両方。`verify_at` は時計を渡して検証器を直に呼ぶ）:
+
+- `crl_out_of_scope_lists_are_not_used`（差 1。CRL 配布点の無い証明書・別の配布点の証明書を断る）
+- `crl_newest_list_in_scope_is_used_for_a_matching_distribution_point`（差 2。分けた方・分けていない方のどちらが新しくても、ファイルの
+  両方の順で）
+- `crl_same_name_issuers_use_their_own_lists`（差 3 = B-711）
+- `crl_selection_prefers_lists_valid_now`（期限切れの新しいもの・まだ始まっていないもの・有効なものが無い・範囲の外の有効なもの）
+- `crl_unrelated_presented_certificates_do_not_change_the_choice`（混ぜた偽の証明書。発行者の名前が 8 を超える連鎖・信頼アンカーに
+  つながらない連鎖も）
+- `crl_same_name_issuers_within_one_chain_fail_closed`（残る差）・`crl_certificate_without_authority_key_id_is_checked`
+- 見直しで足したもの: `crl_distribution_point_without_uri_is_rejected_at_apply`・
+  `crl_unverifiable_distribution_point_match_fails_closed`（配布点の名前）、`crl_key_is_matched_against_the_issuer_certificate`
+  （発行者の subject key id）、`crl_same_key_intermediates_are_judged_by_their_own_lists`（2 回目の検証に渡すのは作れた連鎖だけ）、
+  `crl_long_distribution_points_are_compared_after_the_signature`（長さの上限。突き合わせの回数を数える）、
+  `crl_user_only_and_ca_only_lists_apply_to_their_certificates`、`crl_signed_by_an_intermediate_without_crl_sign_is_refused`
+- F-377 の試験（失効・連鎖の範囲・葉だけ・期限・更新・再開）はそのまま。`crl_server_verifier_checks_name_last` は veil の検証器で確かめる。
+  試験の PKI の葉と中間に authority key id を付けた（istiod の証明書と同じ）。
+
+`x509_san::tests::crl_selection_scopes_are_read`（印の読み・手で組んだ DER・壊れた拡張・どこで切っても読めない）。ファジングの
+ターゲット `crl_scope`（`fuzz_api::crl_scope_smoke`。読み手どうしの結論が食い違わないこと）。
+
+## 確かめたこと（GitHub の dev-check。1 回目の見直しの前の木）
+
+- clippy（`full,mesh-istio,mesh-linkerd`）50968038774 成功。
+- 単体の全部（`full,mesh-istio,mesh-linkerd`）50968045395: 1908 passed・1 failed。落ちたのは
+  `cache::resolve::tests::link_shapes_resolve_beneath_the_root_only`（EAGAIN。この変更は `src/cache` に触れていない。別の問題として
+  報告）。文書と doc コメントだけを足した木での回し直し 50970114073 は全部通過。
+- clippy（`full`）50969834408・doc（`--no-default-features --features full,api,mesh-istio,mesh-linkerd`）50970109238 成功。
+- 20 回（`full,mesh-istio,mesh-linkerd`。`mesh::identity`・`x509_san`）50970119110: 全部通過。
+- 20 回（`full,mesh-istio,mesh-linkerd,epoll`。`mesh::identity`・`x509_san`・SDS・ADS・失効リストの変換の 56 件）50968844441: 全部通過。
+- `mesh_istio_fixtures`（istio-agent の形の秘密でのハンドシェイクを含む）50968851176: 全部通過。
+- 変異（入れない枝）:
+
+| 枝・実行 | 変異 | 落ちた試験 | 文 |
+|---|---|---|---|
+| `probe/f379-mut` 50968903035 | 範囲の検査を外す | `crl_complete_list_is_used_before_a_newer_partitioned_list` | `order 0: Ok(())`（失効した相手が通る） |
+| 同上 | 同上 | `crl_out_of_scope_lists_are_not_used` | `34000001 None (inbound): Err(… Revoked)`（範囲の外のものを使う） |
+| 同上 | 同上 | `crl_unrelated_presented_certificates_do_not_change_the_choice` | `chain 0 (inbound): Ok(())` |
+| 同上 | authority key id の比べを外す | `crl_same_name_issuers_use_their_own_lists` | `crl-same-dn-0-0 (inbound): Err(InvalidCertRevocationList(BadSignature))` |
+| 同上 | 時刻の優先を外す（始まっていないものも選ぶ） | `crl_selection_prefers_lists_valid_now` | `order 0 in 2021 (inbound): Err(… Revoked)` |
+| `probe/f379-mut2` 50969646800 | 期限切れでも最も新しいものを選ぶ | `crl_selection_prefers_lists_valid_now` | `order 0 in 2026 (inbound): Err(… ExpiredRevocationListContext …)` |
+| 同上 | 同じ発行者の名前の失効リストを 2 つ渡す | `crl_unrelated_presented_certificates_do_not_change_the_choice` | `chain 1 (inbound): Ok(())`（偽の証明書で失効した中間が通る） |
+| 同上 | 同上 | `crl_same_name_issuers_within_one_chain_fail_closed` | `new anchor only (inbound): Err(… BadSignature)`（断る理由が変わる） |
+
+## 確かめたこと（1 回目の見直しの後）
+
+- コードの先頭は 8bf71ee8（その後のコミットは文書だけ）。
+- clippy（`full`）50977237888・clippy（`full,mesh-istio,mesh-linkerd`）50977248837・doc（`--no-default-features --features
+  full,api,mesh-istio,mesh-linkerd`）50977258646: 成功。
+- 単体の全部（`full,mesh-istio,mesh-linkerd`）50976859064: 1917 passed・0 failed・1 ignored。
+- 20 回（`mesh::identity`・`x509_san`・`fuzz_api`）: epoll 無し 50977547012・有り 50976867707。どちらも 20 回とも通過。
+- `mesh_istio_fixtures` 50977556213: 4 件通過。
+- 途中の失敗: 50975317165（`crl_certificate_without_authority_key_id_fails_closed`。鍵を発行者の証明書と比べるようにして、断って
+  いた組が正しく判定されるようになったため。試験を新しい振る舞いに書き換えた）。
+- 変異（入れない枝 `probe/f379-r2a`〜`r2d`）:
+
+| 枝・実行 | 変異 | 落ちた試験 | 文 |
+|---|---|---|---|
+| r2a 50976406306 | 2 回目の検証に示された全部を渡す（`&used` → `intermediates`） | `crl_same_key_intermediates_are_judged_by_their_own_lists` | `complete first (inbound): Ok(())`（失効した中間が通る） |
+| 同上 | CRL 配布点の長さの上限を外す | `crl_long_distribution_points_are_compared_after_the_signature` | `2 comparisons with 100 more names`（偽の証明書を突き合わせる） |
+| r2b 50976415967 | 配布点を URI だけで比べる | `crl_unverifiable_distribution_point_match_fails_closed` | `directory name (inbound): Ok(())` |
+| 同上 | 鍵を検査する証明書の authority key id と比べる | `crl_key_is_matched_against_the_issuer_certificate` | `other akid (inbound): Ok(())` |
+| r2c 50976426076 | reasons・cRLIssuer・相対の配布点を「合わない」にする | `crl_unverifiable_distribution_point_match_fails_closed` | `reasons (inbound): Ok(())` |
+| 同上 | 発行者の候補の最初の 1 つで決める | `crl_key_is_matched_against_the_issuer_certificate` | `unrelated certificate with the issuer name (inbound): Ok(())` |
+| r2d 50976877875 | onlyContainsUserCerts・onlyContainsCACerts を見ない | `crl_user_only_and_ca_only_lists_apply_to_their_certificates` | `CA-only list, leaf (inbound): Err(… UnknownRevocationStatus)` |
+
+- ファジングのターゲット `crl_scope` のビルドと実行は未確認（dev-check は fuzz のクレートを作らない）。
 
 ## 関連
 

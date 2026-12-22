@@ -1,7 +1,9 @@
 # F-377: メッシュの mTLS で証明書の失効リスト（CRL）を検査する
 
 **状態: 実装済み（2026-12-20、fix/v0120-mesh-crl。[B-704](../bugs/B-704-istio-rootca-empty-crl-rejected.md)・
-[B-705](../bugs/B-705-mesh-tls-resumption-skips-new-trust.md) と一緒。結合した検証の既定の側の失効リストは未対応〈下の「残り」〉）**
+[B-705](../bugs/B-705-mesh-tls-resumption-skips-new-trust.md) と一緒。結合した検証の既定の側の失効リストは未対応〈下の「残り」〉）。
+失効リストの選び方は 2026-12-22 に [F-379](F-379-mesh-crl-per-certificate-selection.md) で証明書ごとに変えた（下の「複数の失効
+リスト」「Envoy との違い」「rustls の振る舞いへの依存」はその後の形）**
 
 ## 背景
 
@@ -22,8 +24,8 @@
 | 壊れた中身 | 拒否: PEM の誤り・`X509 CRL` の無い中身・webpki が解析できない DER（版 1・差分〈delta〉・間接・理由で分けた失効リストを含む。BoringSSL は版 1 を受ける） |
 | 検査の範囲（既定） | 信頼アンカーそのものを除く連鎖の全部。発行者の失効リストが無い証明書は失敗（Envoy・BoringSSL の `X509_V_FLAG_CRL_CHECK_ALL`。rustls の `UnknownStatusPolicy::Deny` と深さ `Chain`） |
 | `only_verify_leaf_cert_crl` | 葉だけ（葉の発行者の失効リストは要る。rustls の `only_check_end_entity_revocation`） |
-| 期限 | 次の更新の時刻（`nextUpdate`）を過ぎた失効リストは失敗（BoringSSL と同じ。rustls の `enforce_revocation_expiration`） |
-| 同じ発行者の失効リストが複数 | 配布点で分けていない失効リストを先に、その中で発行の時刻（`thisUpdate`）の最も新しいものを使う。Envoy と選び方の違う組がある（下の「複数の失効リスト」「Envoy との違い」） |
+| 期限 | 範囲と鍵の合う有効な失効リストが 1 つも無く、次の更新の時刻（`nextUpdate`）を過ぎたものだけなら失敗（BoringSSL と同じ。F-379 の前は、最も新しいものが期限切れなら古いものが有効でも失敗した） |
+| 同じ発行者の失効リストが複数 | 検査する証明書ごとに、範囲・authority key id の合う、今有効な最も新しいもの（下の「複数の失効リスト」。F-379） |
 | 方向 | 受け側（クライアント証明書。`roots.client_verifier`）と送り側（上流のサーバ証明書。`roots.crl_server_verifier`）の両方 |
 | 更新 | 信頼アンカーと失効リストを全部作ってから 1 回で差し替える（`identity::set_roots`）。新しいハンドシェイクから効き、張ってある接続は続く。断った更新は前の信頼アンカーと失効リストを両方残す |
 | セッションの再開 | 中身の変わる適用の後は前のセッションで再開しない（B-705） |
@@ -42,39 +44,16 @@
 
 ## 複数の失効リスト
 
-- rustls-webpki（0.103.16）は、検査する証明書ごとに、並びの最初の「効く」失効リストだけを使う（`crl/mod.rs` の
-  `RevocationOptions::check` の `find`）。「効く」は、発行者の名前が合い、issuingDistributionPoint（IDP）があればその範囲に証明書が
-  入るもの（`crl/types.rs` の `authoritative` と `authoritative_for`）。webpki は IDP の配布点（distributionPoint）で分けた失効リストを、
-  CRL 配布点（CRLDP）の拡張の無い証明書にも効くとみなし（`authoritative_for` の `None => return true`）、authority key id を見ない
-  （`remember_extension` で読み捨てる）。BoringSSL（Envoy）は候補ごとに点数を付ける: 範囲（IDP と証明書の CRLDP。`crl_crldp_check`。
-  CRLDP の無い証明書には配布点で分けた失効リストは範囲の外）・発行者の鍵（`crl_akid_check`）・時刻を見て、同じ点ならその中で
-  `lastUpdate`（`thisUpdate`）の最も新しいものを選ぶ（`crypto/x509/x509_vfy.c` の `get_crl_sk` と `get_crl_score`）。
-- ファイルの順のまま渡すと、同じ発行者の古い失効リストが前にあるとき、新しい失効リストの失効が効かなかった（1 回目の見直し）。
-  `thisUpdate` の新しい順だけで並べると、配布点で分けた新しい失効リストが、発行者の全部の証明書の古い失効リストより前に来て、
-  CRL 配布点の無い証明書（istiod が出す証明書は持たない）にも webpki の最初の一致になり、古い方だけが失効させた相手を通した
-  （2 回目の見直しの後の木。開く側の誤り。Envoy はこの組では分けた方を範囲の外として、古い方で断る）。
-- veil: `RevocationLists::from_pem` が「配布点で分けた失効リストか（偽が先）、`thisUpdate` の新しい順」で並べ替える（安定な
-  並べ替え。同じなら元の順）。どれも捨てない。結果:
-  - 分けていない（IDP が無い・IDP に配布点の名前が無い）失効リストを持つ発行者: その発行者のどの証明書にも、最も新しい分けて
-    いない失効リストを使う。同じ発行者の分けた失効リストは使わない。適用の時に、両方の種類を持つ発行者ごとに 1 行警告する
-    （発行者の名前と、分けていない数・分けた数を名指し、「the partitioned lists of this issuer are not used」。同じ中身では
-    1 回だけ。制御のスレッド）。
-  - 分けた失効リストだけの発行者: CRL 配布点を持つ証明書には、配布点の合う中で最も新しいもの（合うものが無ければ失効の状態が
-    分からず断る。Envoy と同じ）。CRL 配布点の無い証明書には、最も新しい分けた失効リスト（下の「Envoy との違い」）。
-  - 発行者ごとに分けずに全体を並べても、証明書ごとの最初の一致は上のとおり（webpki が発行者の名前と範囲で選ぶ）なので、並べるのに
-    発行者は読まない（警告だけが発行者の名前〈DER〉で数える）。
-- DER は木の中の読み手で読み、依存を足さない。`thisUpdate` は `x509_san::parse_crl_this_update`（`tbs_fields` で `TBSCertList` の
-  項目を分け、版の有無を見て 3 つ目〈署名の方式・発行者の次〉の UTCTime / GeneralizedTime を UNIX 秒にする）。分けたかは
-  `x509_san::parse_crl_partitioned`（`thisUpdate` の後ろの `[0]`〈crlExtensions〉の拡張を 1 つずつ見て、2.5.29.28 の
-  `IssuingDistributionPoint` の最初の要素が `[0]`〈distributionPoint〉なら真）。どちらも長さを確かめる読み手（`der_next`）だけを
-  通り、壊れた DER で panic しない（正しい DER をどこで切っても panic しないことを試験が確かめる）。`thisUpdate` を読めない・拡張を
-  読めない DER は後ろへ置く（その DER は検証器の組み立てが拒否する）。中身の印（`id`）は並べ替えた後の並びで取るので、ファイルの
-  順だけが違う失効リストは同じ印になる。
-- 古い失効リストが期限切れで新しいものが有効なら、新しいものが前に来て通る（BoringSSL と同じ）。
-- 利用者への勧め（ガイドにも書く）: 発行者ごとに、分けていない失効リストを 1 つ置く。配布点で分けた失効リストは、その発行者の全部の
-  証明書が CRL 配布点を持つときだけ使い、その発行者には分けた失効リストだけを置く。
-- 証明書ごとに BoringSSL と同じに選ぶこと（RFC 5280 の 6.3.3 の範囲・使えるものの中で最も新しいもの）は
-  [F-379](F-379-mesh-crl-per-certificate-selection.md)、名前が同じで鍵の違う発行者は [B-711](../bugs/B-711-mesh-crl-same-name-issuers-refused.md)。
+- 検査する証明書ごとに 1 つ選ぶ（[F-379](F-379-mesh-crl-per-certificate-selection.md)。`src/mesh/crl.rs`）。規則・設計・費用は
+  F-379 の「設計」。
+- 経緯: F-379 の前は、適用の時に 1 回「配布点で分けたか（偽が先）、`thisUpdate` の新しい順」で並べ、rustls-webpki（0.103.16）が
+  証明書ごとに並びの最初の「効く」失効リスト（発行者の名前と範囲だけで選ぶ）を使うことに頼っていた。ファイルの順のままでは
+  同じ発行者の古い失効リストが新しい失効を隠し（1 回目の見直し）、`thisUpdate` の順だけでは配布点で分けた新しい失効リストが
+  発行者の全部の証明書の古い失効リストを隠した（2 回目の見直しの後の木）。並びが 1 つなので証明書ごとには選べず、Envoy と
+  違う組が 3 つと、時刻の差が 1 つ残っていた。両方の種類を持つ発行者の警告（「the partitioned lists of this issuer are not used」）も
+  F-379 で外した。
+- `RevocationLists` はファイルの順のまま持つ（誤りの文の番号はこの順）。中身の印（`id`）は `thisUpdate` の新しい順に数え、ファイルの
+  順に依らない。
 
 ## インラインの信頼アンカーの後片付け（xDS の TLS コンテキスト）
 
@@ -126,41 +105,20 @@
 ## Envoy との違い
 
 - (c) の既定の側の失効リスト（未対応・拒否）。
-- 発行の時刻（`thisUpdate`）が未来の失効リスト: rustls-webpki は見ない（BoringSSL は時刻の合わないものとして点を下げる）。受け入れた差。
-- 同じ発行者の失効リストのうち、最も新しいものが期限切れで、古いものがまだ有効なとき: veil は最も新しいもの（期限切れ）を使って
-  失敗する。BoringSSL は時刻の合う古いものを選んで通す。並べ方を時刻に合わせて変えることはできない（並べるのは適用の時で、期限は
-  ハンドシェイクの時に決まる）ので、閉じる側（失敗）に倒した差。
 - 版 1・差分・間接・理由で分けた失効リストは拒否する（webpki の解析。上の表）。
-- CRL 配布点の無い証明書の発行者が、配布点で分けた失効リストだけを持つとき: veil は最も新しい分けた失効リストで検査する（失効して
-  いれば断り、いなければ通す）。Envoy は範囲の外（`X509_V_ERR_DIFFERENT_CRL_SCOPE`）として断る。webpki が分けた失効リストを CRL
-  配布点の無い証明書にも効くとみなすため（上の「複数の失効リスト」）。
-  `crl_envoy_difference_leaf_without_crldp_uses_a_partitioned_only_list` が固定する。
-- CRL 配布点の合う証明書の発行者が、分けていない失効リスト（古い）と、配布点の合う分けた失効リスト（新しい）を両方持つとき: veil は
-  分けていない方で検査する（新しい分けた失効リストだけにある失効は効かない。適用の時に警告する）。Envoy は新しい方を使う。
-  `crl_envoy_difference_leaf_with_crldp_uses_the_complete_list` が固定する。
-- 名前が同じで鍵の違う 2 つの発行者（名前を保った CA の鍵の入れ替え）が、それぞれ失効リストを出すとき: webpki は発行者の名前で
-  最初の（最も新しい）失効リストを選び、その署名を証明書の発行者の鍵で確かめるので、その失効リストを出していない方の CA の証明書は
-  失効リストの署名の誤り（rustls の `InvalidCertRevocationList(BadSignature)`）で断る。通すことはない（閉じる側）。Envoy は
-  authority key id で候補を外すので両方通す。`crl_envoy_difference_same_name_issuers_refuse_by_the_crl_signature` が固定する。直し方の
-  案は [B-711](../bugs/B-711-mesh-crl-same-name-issuers-refused.md)。利用者への勧め: 鍵を入れ替える CA には別の名前を付ける（または
-  重なる間は失効リストを置かない）。
+- 失効リストの選び方で残る差は F-379 の「残る差」: 1 つの連鎖の中に名前が同じで鍵の違う発行者が 2 つあるとき・URI でない配布点の
+  名前など（veil の方が断る側）と、veil の方が緩い 2 つ（符号化の違う directoryName・信頼アンカーの cRLSign）。
 - 見張りは約 5 秒ごとの確かめ（Envoy は inotify の `MovedTo` ですぐ）。
 
 ## rustls の振る舞いへの依存（rustls 0.23.46・rustls-webpki 0.103.16）
 
-- `WebPkiServerVerifier::verify_server_cert` は連鎖と失効を先に（`verify_server_cert_signed_by_trust_anchor_impl` に失効の検査を
-  渡す）、名前（`verify_server_name`）を最後に検査する。webpki が `CertNotValidForName` を返すのは名前の照合
-  （`verify_is_valid_for_subject_name`）だけで、rustls はそれを `NotValidForNameContext` に写す。veil の送り側は、SAN の条件で名前を
-  見る（Istio の SNI は証明書の名前に無い）ので、失効リストのある信頼アンカーでは `verify_with_crls` がこの検証器を呼び、名前の
-  誤りだけを捨てて、名前は失効リストの無い経路と同じ規則（SAN の条件、無ければ SNI の名前。B-323・B-375）で見る。この順への
-  依存は `mesh::identity::tests::crl_server_verifier_checks_name_last` が固定する（rustls を上げたら通ることを確かめる。
-  docs/dev/protocols-and-proxy.md）。
-- 受け側は `WebPkiClientVerifier`（`with_crls`・`allow_unauthenticated`・`enforce_revocation_expiration`・必要なら
-  `only_check_end_entity_revocation`）。
+- 失効リストのある信頼アンカーでは rustls の検証器（`WebPkiClientVerifier`・`WebPkiServerVerifier`）を使わず、rustls-webpki を直接
+  呼ぶ（F-379）。連鎖と失効を先に検査し、名前は veil が最後に見る（`MeshServerVerifier::verify_with_crls`。名前の規則は失効リストの
+  無い経路と同じ: SAN の条件、無ければ SNI の名前。B-323・B-375）。`mesh::identity::tests::crl_server_verifier_checks_name_last`
+  が固定する。
 - webpki は、検査する証明書ごとに、発行者の失効リストの署名をハンドシェイクのたびに確かめる（`crl/mod.rs` の
   `RevocationOptions::check`。「一度だけにできないか」の TODO〈rustls/webpki#81〉）。署名の確かめは失効リスト全体（DER）の
-  ハッシュを取るので、費用は失効リストの大きさに比例する。失効した番号の検索は `BTreeMap`。どちらの検証器も
-  ハンドシェイクごとに失効リストの参照の `Vec` を 1 つ確保する（失効リストのある信頼アンカーだけ）。
+  ハッシュを取るので、費用は失効リストの大きさに比例する。失効した番号の検索は `BTreeMap`。
 
 ## 費用
 
@@ -191,7 +149,11 @@
     （rustls-webpki の `OwnedCertRevocationList`: 失効した番号の `BTreeMap` と、署名した部分の DER の写し）を持つため（計りでは
     試験が持つ元の DER も 1 つ生きている。運用では適用の後に捨てる）。
 
+（上の表は F-379 の前の計り。F-379 の後は受け側・送り側が 1 つの解析を分け合うので、常駐は減る見込み。測っていない）
+
 ## 試験
+
+（失効リストの選び方の試験は F-379 で書き換えた。今の一覧は F-379 の「試験」。下は F-377 の時点の記録）
 
 単体（rcgen 0.14.8 で作る本物の証明書と失効リスト・メモリの中の rustls のハンドシェイク。`mesh::identity::test_pki`）:
 

@@ -23,17 +23,26 @@
 - メッシュの信頼アンカーと失効リストは `mesh::identity::set_roots` で 1 つの値として一緒に差し替える（全部作ってから 1 回で
   入れ替える。誤りなら前の両方が残る）。失効リストの無い信頼アンカーは、失効リストを扱う前と同じ検証器・同じ関数を通す
   （空の失効リストもこれ。データプレーンの命令を増やさない。F-377）。
-- 失効リスト付きの送り側の検証（`MeshServerVerifier::verify_with_crls`）は、rustls の `WebPkiServerVerifier::verify_server_cert`
-  が連鎖と失効を先に・名前を最後に検査し、名前の不一致だけを `NotValidForName(Context)` で返すことに頼る。**rustls・
-  rustls-webpki を上げたら `mesh::identity::tests::crl_server_verifier_checks_name_last` が通ることを確かめる**（通らなければ
-  順が変わった。名前の誤りに見えて失効を飛ばす恐れがある。F-377）。
-- rustls-webpki は証明書ごとに並びの最初の「効く」失効リストだけを使う（`RevocationOptions::check` の `find`）。配布点で分けた
-  失効リスト（issuingDistributionPoint の distributionPoint）を CRL 配布点の無い証明書にも効くとみなし、authority key id を
-  見ない。`RevocationLists::from_pem` は「配布点で分けたか（偽が先）、`thisUpdate` の新しい順」で並べる（新しい順だけだと、分けた
-  新しい失効リストが発行者の全部の証明書の古い失効リストを隠し、古い方の失効を見落とす）。失効リストを検証器へ渡す経路を足すときは
-  `RevocationLists` を通す。**rustls-webpki を上げたら `mesh::identity::tests` の `crl_lists_of_one_issuer_use_the_newest`・
-  `crl_complete_list_is_used_before_a_newer_partitioned_list` と `crl_envoy_difference_` で始まる 3 件が通ることを確かめる**
-  （選び方が変わると失効を見落とすか、Envoy との違いが変わる。違いは F-377 の「Envoy との違い」に書き直す。F-377・F-379・B-711）。
+- 失効リストのある信頼アンカーの検証は `mesh::crl::CrlVerifier` が rustls-webpki を直接呼ぶ（連鎖と失効が先）。名前は
+  `MeshServerVerifier::verify_with_crls` が最後に見る（先に見て名前の誤りで返すと、失効を見ずに済んだように見える。
+  `crl_server_verifier_checks_name_last` が固定する。F-377・F-379）。
+- rustls-webpki は証明書ごとに、渡した並びの最初の「効く」失効リストだけを使い（発行者の名前と範囲だけで選ぶ。配布点で分けた
+  失効リストを CRL 配布点の無い証明書にも効くとみなし、authority key id を見ない）、並びは検証ごとに 1 つ。**並びには発行者の
+  名前ごとに高々 1 つしか入れない**（`mesh::crl` の `Selection`）。証明書ごとに選んだものを全部並べると、ある証明書に別の証明書の
+  範囲の狭い失効リストが当たる。示された連鎖には相手が何でも混ぜられるので、偽の証明書 1 枚で失効した中間が通る
+  （`crl_unrelated_presented_certificates_do_not_change_the_choice`）。1 通りに決まらなければ、作れた連鎖の証明書だけで選び直し、
+  それでも決まらなければ断る。**rustls・rustls-webpki を上げたら `mesh::identity::tests` の `crl_` で始まる試験が通ることと、
+  `mesh::crl::rustls_error` の対応が rustls の `pki_error` と同じことを確かめる**。直接の依存 `webpki` の版の指定は rustls のものに
+  揃える（2 つ目の版を入れない。F-377・F-379・B-711）。
+- 失効リスト・証明書の範囲を狭める印（issuingDistributionPoint・CRL 配布点・key id）の読み手は、壊れた拡張を「無い」と
+  読まずに誤りにする（広く読み違えると失効を見落とす。`x509_san::parse_crl_scope`・`parse_cert_crl_scope`。F-379）。
+- **失効リストを候補から外すのは、範囲の外・違う鍵と言い切れるときだけ**。言い切れないもの（URI 以外の名前だけが合う・reasons・
+  cRLIssuer・相対の名前・壊れた配布点）は選び、rustls-webpki に断らせる。黙って外すと、古い範囲の広い失効リストで失効した証明書が
+  通る（`x509_san::crldp_matches`）。鍵は失効リストの authority key id を**発行者の証明書の** subject key id と比べる。検査する
+  証明書の authority key id は使わない。rustls-webpki が対応を決められない IDP（URI が無い・相対の名前）は適用の時に断る。
+  rustls-webpki を上げて URI 以外の名前にも対応したら、この断りを見直す（F-379）。
+- 署名を確かめる前に、相手が大きさを決められる突き合わせをしない（握手の検証はワーカーの上で直に走る）。CRL 配布点が 1 KiB を
+  超える証明書は、連鎖の署名を確かめてから突き合わせる（`mesh::crl::MAX_UNVERIFIED_CRLDP`。F-379）。
 - メッシュの TLS のセッションの再開は信頼の世代（`mesh::identity::trust_generation`）に結ぶ。信頼アンカー・失効リストの中身を
   変える適用は `set_roots` を通す（世代を進める）。受け側の rustls の設定は `identity::server_config` で作り（`TrustBoundServerSessions`）、
   送り側は `UpstreamTls::config` で取る（`tcp`・`h1`・`h2`・`transport` を接続に直接使わない）。受け口の TLS のハンドシェイクの
