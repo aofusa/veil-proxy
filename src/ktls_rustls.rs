@@ -1484,7 +1484,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<{ crate::tls_writev::READ_WAIT }, T>(buf)
+        self.read_plaintext::<true, T>(buf)
     }
 
     #[inline]
@@ -1492,7 +1492,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<{ crate::tls_writev::READ_READY }, T>(buf)
+        self.read_plaintext::<false, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1502,9 +1502,8 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
 }
 
 impl KtlsServerStream {
-    /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
-    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
-    async fn read_plaintext<const MODE: u8, T: IoBufMut>(
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
+    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
         &mut self,
         mut buf: T,
     ) -> crate::runtime::io::BufResult<usize, T> {
@@ -1581,10 +1580,6 @@ impl KtlsServerStream {
             }
 
             // 平文が無い → 生 TLS を読み足してデコードする
-            #[cfg(veil_rt_reactor)]
-            if MODE != crate::tls_writev::READ_TRY {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1628,7 +1623,7 @@ impl KtlsServerStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
-                    if MODE != crate::tls_writev::READ_WAIT {
+                    if !WAIT {
                         if let Some(conn) = self.conn.as_mut() {
                             crate::tls_writev::answer_records_now(fd, conn);
                         }
@@ -1792,7 +1787,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<{ crate::tls_writev::READ_WAIT }, T>(buf)
+        self.read_plaintext::<true, T>(buf)
     }
 
     #[inline]
@@ -1800,7 +1795,7 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
         &mut self,
         buf: T,
     ) -> impl std::future::Future<Output = crate::runtime::io::BufResult<usize, T>> {
-        self.read_plaintext::<{ crate::tls_writev::READ_READY }, T>(buf)
+        self.read_plaintext::<false, T>(buf)
     }
 
     async fn readv<T: IoVecBufMut>(&mut self, buf: T) -> crate::runtime::io::BufResult<usize, T> {
@@ -1810,9 +1805,8 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
 }
 
 impl KtlsClientStream {
-    /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
-    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
-    async fn read_plaintext<const MODE: u8, T: IoBufMut>(
+    /// `read`（`WAIT` = 真: 平文が出るまで待つ）と `read_ready`（偽: 平文が出なければ `WouldBlock` を返す。B-769）の本体
+    async fn read_plaintext<const WAIT: bool, T: IoBufMut>(
         &mut self,
         mut buf: T,
     ) -> crate::runtime::io::BufResult<usize, T> {
@@ -1882,10 +1876,6 @@ impl KtlsClientStream {
                 return (Ok(len), buf);
             }
 
-            #[cfg(veil_rt_reactor)]
-            if MODE != crate::tls_writev::READ_TRY {
-                crate::tls_writev::coop_tick().await;
-            }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
                     let n = match raw_read(fd, read_buf) {
@@ -1934,7 +1924,7 @@ impl KtlsClientStream {
                     return (Ok(0), buf);
                 }
                 Ok(crate::tls_writev::RxFed::WouldBlock) => {
-                    if MODE != crate::tls_writev::READ_WAIT {
+                    if !WAIT {
                         if let Some(conn) = self.conn.as_mut() {
                             crate::tls_writev::answer_records_now(fd, conn);
                         }
@@ -2049,9 +2039,7 @@ impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
 
     fn try_read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         if self.mode == TlsMode::Rustls || !self.drained_buffer.is_empty() {
-            return crate::http2::upstream_mux::read_at_once(
-                self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
-            );
+            return crate::http2::upstream_mux::read_at_once(self.read_plaintext::<false, _>(buf));
         }
         let fd = self.inner.as_raw_fd();
         let res = crate::http2::upstream_mux::recv_into(fd, &mut buf);
