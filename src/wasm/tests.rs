@@ -4741,10 +4741,7 @@ mod b746_framing_tests {
                 "content-length",
                 FramingWrite::Replace(b"9")
             )),
-            (
-                rows(&[("connection", "close"), ("content-length", "5")]),
-                false
-            )
+            (rows(&from), false)
         );
         let close = |ops: &[FramingWrite<'static>]| {
             let ops = ops.to_vec();

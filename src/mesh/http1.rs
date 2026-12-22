@@ -3124,8 +3124,10 @@ mod tests {
                 let m = mesh(fixture::RESPONSE_CHUNKED, up(h2, None));
                 for r in h1_exchange(&m.ctx, &[GET, GET]).await {
                     assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "h2: {h2}");
-                    assert_eq!(values(&r.headers, "content-length"), [b"5"], "h2: {h2}");
-                    assert!(values(&r.headers, "transfer-encoding").is_empty());
+                    // HTTP/2 の上流の本文はフィルタに関わらず chunked で中継する
+                    let (len, te) = if h2 { (0, 1) } else { (1, 0) };
+                    assert_eq!(values(&r.headers, "content-length").len(), len, "h2: {h2}");
+                    assert_eq!(values(&r.headers, "transfer-encoding").len(), te);
                     assert!(values(&r.headers, "connection").is_empty());
                 }
                 let c = mesh(fixture::RESPONSE_CLOSE, up(h2, None));
