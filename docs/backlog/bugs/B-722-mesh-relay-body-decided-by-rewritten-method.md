@@ -37,13 +37,18 @@
 - `forward`（HTTP/2）: クライアントの `HEAD` への応答は HEADERS に END_STREAM を付け、上流の DATA を読まずにストリームを捨てる。
   上流へ `HEAD` を送ってクライアントは `GET` のときは上流の `content-length` を捨てる。
 - `forward_to_h2`: [B-723](B-723-mesh-h2-upstream-no-body-responses-sent-chunked.md) の修正で `H2Again::head_req` を使う。
+- 見直し（第 9 段）: HTTP/2 の上流の 2 つ（`forward`（HTTP/2）・`forward_to_h2`）は、上流へ `HEAD` を送ってクライアントが `GET`
+  のとき、上流の終わりを待ってから終えていた（HTTP/2 のクライアントへは空の DATA、HTTP/1.1 のクライアントへは空の chunked。
+  上流が `HEAD` に DATA を付ければ中継し、ストリームを終えなければ待ち続けた）。HTTP/1.1 の上流の 2 つと同じく、ヘッダで終える
+  （HTTP/2 は END_STREAM の付いた HEADERS、HTTP/1.1 は `content-length: 0`）。
 
 ## 試験
 
 - `mesh::http1::tests::relay_body_follows_the_method_the_client_sent`・`mesh::h2::tests::relay_body_follows_the_method_the_client_sent`:
   `:method` を `GET` に替えるフィルタと `HEAD` に替えるフィルタ（`mesh::wasm::fixture::TO_GET`・`TO_HEAD`）を、HTTP/1.1 の上流
   （`mesh::testing::h1_upstream`）と HTTP/2 の上流（`h2_upstream`）で。HTTP/1.1 のクライアントはキープアライブで 2 回ずつ送り、
-  応答を厳密に区切って読む。
+  応答を厳密に区切って読む。第 9 段で、`GET` を `HEAD` に替える場合に、`HEAD` にも DATA を付ける上流（`/rude`）と
+  ストリームを終えない上流（`/stream`）を足した（HTTP/2 の上流）。
 
 ## 確かめ
 

@@ -220,7 +220,7 @@ where
                     .await
                     {
                         // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                        Some((st, n)) => Relay::Answered(st, n, reusable, resp.close),
+                        Some((st, n, asked)) => Relay::Answered(st, n, reusable, asked),
                         // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
                         None => Relay::Answered(status_code, 0, false, true),
                     };

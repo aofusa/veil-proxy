@@ -1637,9 +1637,14 @@ where
                 // 終端の 5 バイトが次の応答の先頭として読まれた）。長さは、HEAD と 304 は上流の値（表現の大きさ）を渡し、204 は
                 // 書かない。本文のある応答は今までどおり chunked で送る（上流の `content-length` は捨てる）
                 let no_body = again.head_req || status == 204 || status == 304;
+                // 上流へ送った HEAD（フィルタが GET を替えた要求）への応答も本文を持たない。GET のクライアントへは長さ 0 の
+                // 本文で返して終える（HTTP/1.1 の上流の `forward` の `empty` と同じ。B-722）
+                let empty = !no_body && method.as_ref() == b"HEAD";
                 // HEAD・304 の上流の `content-length` は、どのフィールドも数として読めて全部が同じときだけ 1 つ書く（読めない・
                 // 食い違う値は書かない。R8-2）。本文のある応答はここを通らない
-                let length = if no_body && status != 204 {
+                let length = if empty {
+                    Some(0)
+                } else if no_body && status != 204 {
                     agreed_content_length(&headers)
                 } else {
                     None
@@ -1656,7 +1661,7 @@ where
                     let mut it = itoa::Buffer::new();
                     put_header(&mut hb, b"content-length", it.format(n).as_bytes());
                 }
-                if !no_body {
+                if !no_body && !empty {
                     put_header(&mut hb, b"transfer-encoding", b"chunked");
                 }
                 if !keep {
@@ -1668,7 +1673,7 @@ where
                     break;
                 }
                 head_sent = true;
-                if no_body {
+                if no_body || empty {
                     // 応答はヘッダで終わり。上流のストリームはもう読まずに捨てる（R8-1。後から来る DATA・トレーラ・
                     // RST_STREAM を待たない。HEAD を GET に替えるフィルタの前の流し続ける上流〈SSE 等〉や、204・304 に DATA を
                     // 付ける上流でも、クライアントのキープアライブの接続をすぐ次の要求へ返す。ほかの 3 つの中継と同じ）。
@@ -2818,11 +2823,18 @@ mod tests {
                         assert!(values(&r.headers, "transfer-encoding").is_empty(), "{name}");
                     }
                 } else {
-                    let rs = h1_exchange(&m.ctx, &[GET, GET]).await;
+                    // HTTP/2 の上流は、HEAD にも DATA を付ける（`/rude`）・ストリームを終えない（`/stream`）ものでも、
+                    // 本文を送らず、上流の終わりを待たない
+                    let mut reqs = vec![GET, GET];
+                    if name.starts_with("Http2") {
+                        reqs.extend([req("GET", "/rude"), req("GET", "/stream"), GET]);
+                    }
+                    let rs = h1_exchange(&m.ctx, &reqs).await;
                     for r in &rs {
                         assert_eq!(r.status, 200, "{name}");
                         assert!(r.body.is_empty(), "{name}");
-                        assert_ne!(values(&r.headers, "content-length"), [b"5"], "{name}");
+                        assert_eq!(values(&r.headers, "content-length"), [b"0"], "{name}");
+                        assert!(values(&r.headers, "transfer-encoding").is_empty(), "{name}");
                     }
                 }
             }

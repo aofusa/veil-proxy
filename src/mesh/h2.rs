@@ -844,14 +844,20 @@ async fn forward(
                     // 送っていないので、上流の `content-length` を捨てる（残すと `content-length` と DATA が食い違う。
                     // RFC 9113 §8.1.1）。HEAD を GET に替えた要求への応答の DATA は、接続の層がクライアントの HEAD を見て
                     // 捨てる（B-266）
-                    if !head_req && rq.method.as_ref() == b"HEAD" {
+                    let up_head = rq.method.as_ref() == b"HEAD";
+                    if !head_req && up_head {
                         headers.retain(|(k, _)| k.as_ref() != b"content-length");
                     }
                     // Trailers-Only（grpc-status が HEADERS にある）なら END_STREAM。本文を持たない応答（クライアントが送った HEAD
                     // への応答・204・304）もヘッダで終え、上流の DATA は読まずにストリームを捨てる（B-722・B-723。フィルタが HEAD を
-                    // GET に替えた要求には上流が本文を返し、204・304 に DATA を付ける上流もある。以前は DATA を中継した）
-                    let end =
-                        (grpc.is_some() && is_grpc) || head_req || status == 204 || status == 304;
+                    // GET に替えた要求には上流が本文を返し、204・304 に DATA を付ける上流もある。以前は DATA を中継した）。上流へ
+                    // 送った HEAD（フィルタが GET を替えた要求）への応答も本文を持たないので、上流の終わりを待たずにヘッダで終える
+                    // （HTTP/1.1 の上流の `to_h1` と同じ。以前は上流の終わりの後に空の DATA で終えた）
+                    let end = (grpc.is_some() && is_grpc)
+                        || head_req
+                        || up_head
+                        || status == 204
+                        || status == 304;
                     if !send(
                         tx,
                         notify,
@@ -1821,17 +1827,21 @@ mod tests {
                     assert_eq!((r.status, r.data_frames), (200, 0), "streaming upstream");
                     assert!(r.end_on_headers, "streaming upstream: ends on HEADERS");
                 }
-                let r = h2_frames(&to_head.ctx, b"GET", b"/").await;
-                assert_eq!(
-                    (r.status, r.data_frames),
-                    (200, 0),
-                    "{proto:?}: GET to HEAD"
-                );
-                assert!(r.end_on_headers, "{proto:?}: GET to HEAD ends on HEADERS");
-                assert!(
-                    values(&r.headers, "content-length").is_empty(),
-                    "{proto:?}: GET to HEAD drops the upstream length"
-                );
+                // HTTP/2 の上流は、HEAD にも DATA を付ける（`/rude`）・ストリームを終えない（`/stream`）ものでも同じ
+                let paths: &[&'static [u8]] = match proto {
+                    UpstreamProto::Http2 => &[b"/", b"/rude", b"/stream"],
+                    _ => &[b"/"],
+                };
+                for &path in paths {
+                    let name = format!("{proto:?}: GET to HEAD {}", String::from_utf8_lossy(path));
+                    let r = h2_frames(&to_head.ctx, b"GET", path).await;
+                    assert_eq!((r.status, r.data_frames), (200, 0), "{name}");
+                    assert!(r.end_on_headers, "{name}: ends on HEADERS");
+                    assert!(
+                        values(&r.headers, "content-length").is_empty(),
+                        "{name}: drops the upstream length"
+                    );
+                }
             }
             cases
         });

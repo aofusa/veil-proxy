@@ -316,7 +316,7 @@ pub(super) async fn transfer_response_with_compression(
                         .await
                         {
                             // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                            Some((st, n)) => Relay::Answered(st, total + n, false, resp.close),
+                            Some((st, n, asked)) => Relay::Answered(st, total + n, false, asked),
                             // 書けなかった（書きかけかもしれないので、ほかの応答を続けて書かずに閉じる）
                             None => Relay::Answered(status_code, total, false, true),
                         };
@@ -820,8 +820,8 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                 .await
             {
                 // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                Some((_, n)) => {
-                    Relay::Answered(status_code, n, backend_wants_keep_alive, resp.close)
+                Some((_, n, asked)) => {
+                    Relay::Answered(status_code, n, backend_wants_keep_alive, asked)
                 }
                 // 書けなかった（書きかけかもしれないので閉じる）
                 None => Relay::Answered(status_code, 0, false, true),

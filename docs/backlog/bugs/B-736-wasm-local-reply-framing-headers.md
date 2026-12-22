@@ -39,6 +39,14 @@ HTTP/2・HTTP/3 ではストリームが失敗した。例のフィルタ（`exa
   後に閉じる。応答の段の呼び出し側（`h1.rs` の要求ヘッダの段と要求本文の段のローカル応答・静的配信、`buffered.rs`・`forward.rs`・
   `https.rs`・`sendfile.rs`・`compress.rs` の応答ヘッダ・本文の段）は、今の「閉じるか」の値に `resp.close` を足すだけ
   （`Relay::Answered` の 4 つ目・応答の段の戻り値の 4 つ目）。書いた結果の扱い（B-630・B-615）は変えない。
+- 見直し（第 9 段）: 要求ヘッダの段と要求本文の段（`h1.rs` の `handle_requests` の 2 か所）は、閉じる求めを
+  `client_wants_close` に畳まず別の値（`wants_close`）で持つ。閉じるのは veil なので、閉じる前の読み捨て（`CloseDrain`。
+  送信側を閉じてから読み捨てる）を「クライアントが閉じると言ったか」だけで外す（B-626 の見直し 3 と同じ規則）。第 8 段の形は
+  クライアントが閉じると言った扱いになって読み捨てずに閉じ、veil がまだ読んでいない次の要求（パイプライン）が受信の列に
+  残っていると RST で応答が消え得た（未リリースの間に直した）。応答の段（中継・静的配信）の呼び出し側は、畳む前の値で判定して
+  いたので変わらない。
+- 応答ヘッダの段の書き手（`sendfile.rs` の `write_h1_wasm_local`）は、閉じる求めを戻り値の 3 つ目で返す（呼び出し側は `wasm`
+  の無いビルドでもコンパイルされ、`HeadLocal` に `close` のフィールドが無い）。
 - メッシュ: `LocalReply` に `close`（`wasm` feature のときだけ。`close_requested()` で読む）。`local_reply` が写し、HTTP/1.1 の
   `write_local`・`keep_after_local` が `connection: close` を書いて閉じる。HTTP/2 は見ない。
 - HTTP/2・HTTP/3: 閉じる求めは見ない（接続ごとのヘッダはもう載らない）。
@@ -59,6 +67,9 @@ HTTP/2・HTTP/3 ではストリームが失敗した。例のフィルタ（`exa
   単位で読む）。
 - 自己完結型 E2E の `wasm_attribute_tests::b724_b725_plugin_reply_fields_and_status_on_{http1,h2c,http2,http3}`（`/a/lf`・`/a/lk`）:
   HTTP/1.1 は `Connection` を付けない接続で、`close` の求めに veil が閉じること・ほかの token なら続く要求にも答えること。
+- 自己完結型 E2E の `route_preview_tests::b736_h1_plugin_close_request_is_not_reset_by_a_request_written_while_waiting`
+  （第 9 段）: モジュールが `http_call` の応答を待つ間にクライアントが次の要求を書く。閉じる求めの応答が最後まで届き、EOF で閉じ、
+  RST が届かない。要求ヘッダの段と要求本文の段、平文と TLS。
 
 ## 確かめ
 

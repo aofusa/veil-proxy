@@ -31,6 +31,8 @@
 //!   見出し）は、送り直しの状態で待ってからそのままの形で届く（以前の 502 は届かず、送り直しの見出しは veil の `server` を
 //!   付けた）。
 //! - B-619: 接続ごと閉じた HTTP/3 の要求も 1 回記録し、応答の見出しの前にリセットされた要求は記録しない。
+//! - B-736: Proxy-Wasm のローカル応答の閉じる求め（`connection: close`）で閉じる接続は、クライアントがまだ読まれていない次の
+//!   要求を書いていても、応答が最後まで届く（読み捨ててから閉じる。RST にしない）。
 
 // 理由付き allow: テストのクライアントは同期 I/O・sleep を意図的に使う（データプレーンとは別プロセス）。
 #![allow(clippy::disallowed_methods)]
@@ -4343,6 +4345,184 @@ fn b626_h1_gateway_error_is_not_reset_by_a_request_written_while_waiting() {
         if failures.len() > failed_before {
             failures.push(veil.log());
         }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// 要求ヘッダの段（本文の無い要求）か要求本文の段（本文のある要求）で上流 `hold` へ `http_call` を出して待ち、その応答で
+/// `connection: close` を付けた 200（本文 `answered`）のローカル応答を返すモジュール（B-736 の見直し）
+#[cfg(all(unix, feature = "wasm"))]
+const B736_CLOSE_AFTER_CALL: &str = r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "answered")
+  (data (i32.const 32) "hold")
+  (data (i32.const 64) "\01\00\00\00\0a\00\00\00\05\00\00\00connection\00close\00")
+  (global $bump (mut i32) (i32.const 4096))
+  (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
+    (local $p i32)
+    (if (i32.gt_u (i32.add (global.get $bump) (local.get $n)) (i32.const 65536))
+      (then (global.set $bump (i32.const 4096))))
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $n)))
+    (local.get $p))
+  (func $call
+    (drop (call $http_call (i32.const 32) (i32.const 4) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param $ctx i32) (param $n i32) (param $eos i32) (result i32)
+    (if (i32.eqz (local.get $eos)) (then (return (i32.const 0))))
+    (call $call)
+    (i32.const 1))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32)
+    (call $call)
+    (i32.const 1))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 8)
+      (i32.const 64) (i32.const 29) (i32.const -1))))
+)
+"#;
+
+/// [`b736_h1_plugin_close_request_is_not_reset_by_a_request_written_while_waiting`] の 1 つの場合。要求を書き、モジュールの
+/// `http_call` が `hold` に届いた（veil はクライアントを読まない）のを見てから次の要求を書き、`hold` に答えさせる。
+/// `body` は本文のある要求（見出しと本文を分けて書く。一緒に読まれるとヘッダの段と一度に呼ばれ、要求ヘッダの段と同じ
+/// 閉じ方を通る〈F-329〉）
+#[cfg(all(unix, feature = "wasm"))]
+fn b736_close_request_case(
+    port: u16,
+    tls: bool,
+    body: bool,
+    hold: &TcpListener,
+) -> Result<(), String> {
+    let (mut s, _, mut tcp) = b626r3_connect(port, tls);
+    let failed = |e: std::io::Error| format!("writing the request failed: {e}");
+    if body {
+        s.write_all(b"POST /w/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n")
+            .and_then(|()| s.flush())
+            .map_err(failed)?;
+        std::thread::sleep(Duration::from_millis(200));
+        s.write_all(b"body")
+            .and_then(|()| s.flush())
+            .map_err(failed)?;
+    } else {
+        s.write_all(b"GET /w/x HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .and_then(|()| s.flush())
+            .map_err(failed)?;
+    }
+    let mut call = None;
+    let called = wait_until(Duration::from_secs(10), || {
+        call = hold.accept().ok();
+        call.is_some()
+    });
+    let Some((mut call, _)) = call.filter(|_| called) else {
+        return Err("the module's call did not reach its upstream".to_string());
+    };
+    call.set_nonblocking(false).map_err(|e| e.to_string())?;
+    call.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    b600_read_until(&mut call, &mut head, |r| {
+        r.windows(4).any(|w| w == b"\r\n\r\n")
+    })
+    .map_err(|e| format!("reading the module's call failed: {e}"))?;
+    s.write_all(b"GET /w/next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .and_then(|()| s.flush())
+        .map_err(|e| format!("writing the next request failed: {e}"))?;
+    // 次の要求が veil の受信の列に届くのを待ってから答える
+    std::thread::sleep(Duration::from_millis(100));
+    call.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("answering the module's call failed: {e}"))?;
+    drop(call);
+    let mut raw = Vec::new();
+    let end = b600_read_to_eof(&mut *s, &mut raw);
+    let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    if b599_statuses(&raw) != [200]
+        || end.is_err()
+        || text.matches("\r\nconnection: close\r\n").count() != 1
+        || !text.ends_with("\r\n\r\nanswered")
+    {
+        return Err(format!(
+            "expected one complete answer that says close and a clean end, got {end:?}: {text:?}"
+        ));
+    }
+    // TLS は close_notify で読むのをやめるので、その後の終わりは TCP で見る
+    b626r3_tcp_end(&mut tcp)?;
+    // 閉じずに待つ（veil が読み捨てずに閉じていれば、ここで RST が届いている）
+    std::thread::sleep(B626R3_HOLD);
+    b626r3_not_reset(&tcp)
+}
+
+/// Proxy-Wasm のモジュールがローカル応答で閉じるよう求めた（`connection: close`）とき、閉じるのは veil なので（クライアントは
+/// 閉じると言っていない）、モジュールを待つ間にクライアントが書いた次の要求（veil はまだ読んでいない）があっても、応答は最後まで
+/// 届き、接続は終わり（EOF）で閉じ、RST が届かない（B-736 の見直し: 閉じる求めをクライアントが閉じると言ったことに畳んで
+/// いたので、送信側を閉じて読み捨てる〈B-626 の見直し 3〉ことなく閉じ、受信の列に次の要求が残って RST になった）。
+/// 要求ヘッダの段と要求本文の段、平文と TLS で
+#[cfg(all(unix, feature = "wasm"))]
+#[test]
+fn b736_h1_plugin_close_request_is_not_reset_by_a_request_written_while_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let wat = dir.path().join("close.wat");
+    std::fs::write(&wat, B736_CLOSE_AFTER_CALL).unwrap();
+    let hold = TcpListener::bind("127.0.0.1:0").unwrap();
+    hold.set_nonblocking(true).unwrap();
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "close"
+path = "{wat}"
+[wasm.modules.capabilities]
+allow_send_local_response = true
+allow_request_headers_read = true
+allow_request_body_read = true
+allow_http_calls = true
+
+[upstreams."hold"]
+servers = ["http://127.0.0.1:{hold}"]
+
+[[route]]
+modules = ["close"]
+[route.conditions]
+path = "/w/*"
+[route.action]
+type = "Respond"
+body = "ok"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        wat = tp(&wat),
+        hold = hold.local_addr().unwrap().port(),
+    );
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &config).unwrap();
+    let veil = VeilProcess::spawn(&cfg_path, &[], &[]);
+    assert!(
+        wait_for_port(ports.clear, WASM_STARTUP)
+            && wait_for_port(ports.tls, Duration::from_secs(30)),
+        "{}",
+        veil.log()
+    );
+    let mut failures = Vec::new();
+    for (who, port, tls) in [
+        ("plain client", ports.clear, false),
+        ("TLS client", ports.tls, true),
+    ] {
+        for (phase, body) in [("request headers", false), ("request body", true)] {
+            if let Err(e) = b736_close_request_case(port, tls, body, &hold) {
+                failures.push(format!("{who}, {phase}: {e}"));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        failures.push(veil.log());
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

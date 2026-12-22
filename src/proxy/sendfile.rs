@@ -316,7 +316,7 @@ pub(super) async fn handle_sendfile(
                 return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
                     .await
                     // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                    .map(|(st, n)| (tls_stream, st, n, client_wants_close || resp.close));
+                    .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
             }
         };
     #[cfg(not(feature = "wasm"))]
@@ -1052,19 +1052,20 @@ pub(super) type HeadLocal = std::convert::Infallible;
 
 /// 応答ヘッダの段のローカルレスポンスを、元の応答の代わりに送る（B-300）。元の応答の本文は送らないので、
 /// 接続は続けられる（`client_wants_close` に従う）。`close` は応答の後に閉じるとき（`Connection: close` を付ける。
-/// B-499）。戻り値は `(ステータス, 書いた長さ)`、書けなければ `None`。
+/// B-499）。戻り値は `(ステータス, 書いた長さ, モジュールが閉じるよう求めたか)`、書けなければ `None`。3 つ目が真なら
+/// 呼び出し側は応答の後に閉じる（B-736。[`HeadLocal`] の中身は `wasm` の無いビルドに無いので、ここで取り出して返す）。
 pub(super) async fn write_h1_wasm_local<S: crate::runtime::io::AsyncWriteRentExt>(
     stream: &mut S,
     resp: &HeadLocal,
     head_method: bool,
     close: bool,
-) -> Option<(u16, u64)> {
+) -> Option<(u16, u64, bool)> {
     #[cfg(feature = "wasm")]
     {
         let bytes = super::h1::wasm_local_response_h1(resp, head_method, close);
         let len = bytes.len() as u64;
         match timeout(WRITE_TIMEOUT, stream.write_all(bytes)).await {
-            Ok((Ok(_), _)) => Some((resp.status_code, len)),
+            Ok((Ok(_), _)) => Some((resp.status_code, len, resp.close)),
             _ => None,
         }
     }

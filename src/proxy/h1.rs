@@ -1365,8 +1365,9 @@ pub(super) async fn handle_requests(
                                         .collect()
                                 }
                                 crate::wasm::FilterResult::LocalResponse(mut resp) => {
-                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                                    let client_wants_close = client_wants_close || resp.close;
+                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる。閉じるのは veil なので
+                                    // `client_wants_close` には畳まない（下の読み捨ての判定が見る）
+                                    let wants_close = client_wants_close || resp.close;
                                     // ローカルレスポンスを返送。F-271: 本文を読み切れたら接続を続ける
                                     // （以前は毎回閉じていた）。F-331: アクセスログ・メトリクスが無ければ時刻を読まない
                                     let start_instant = crate::logging::request_start_instant();
@@ -1382,7 +1383,7 @@ pub(super) async fn handle_requests(
                                         &mut tls_stream,
                                         &mut resp,
                                         method_bytes.as_ref() == b"HEAD",
-                                        client_wants_close || is_websocket || expect_waiting,
+                                        wants_close || is_websocket || expect_waiting,
                                         true,
                                         WRITE_TIMEOUT,
                                     )
@@ -1418,8 +1419,7 @@ pub(super) async fn handle_requests(
                                     .await;
                                     accumulated.clear();
                                     // 本文の段まで呼んだ要求は本文を読み終えている（読み捨てるものが無い）
-                                    let closing =
-                                        client_wants_close || is_websocket || expect_waiting;
+                                    let closing = wants_close || is_websocket || expect_waiting;
                                     let drain_failed = !closing
                                         && !body_read
                                         && !matches!(
@@ -1446,7 +1446,8 @@ pub(super) async fn handle_requests(
                                         // B-590 からは `keep-alive` の無い HTTP/1.0 の要求も）
                                         // 集約（F-303）で閉じる接続（印。B-626 の見直し 4）も。B-686: veil から閉じるとき
                                         // （クライアントは閉じると言っていない: WebSocket のアップグレードの要求・
-                                        // 100 Continue を待つ要求へのローカル応答）はいつも（[`refusal_close`] と同じ規則）
+                                        // 100 Continue を待つ要求へのローカル応答・モジュールが閉じるよう求めた
+                                        // 応答〈B-736〉）はいつも（[`refusal_close`] と同じ規則）
                                         if tls_stream.take_body_drain()
                                             || drain_failed
                                             || !pipelined.is_empty()
@@ -1599,8 +1600,9 @@ pub(super) async fn handle_requests(
                                 crate::wasm::http_executor::WasmBodyOutcome::LocalResponse(
                                     mut resp,
                                 ) => {
-                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                                    let client_wants_close = client_wants_close || resp.close;
+                                    // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる（ヘッダの段と同じく
+                                    // `client_wants_close` には畳まない）
+                                    let wants_close = client_wants_close || resp.close;
                                     let start_instant = crate::logging::request_start_instant();
                                     // F-330: ヘッダの段のローカル応答と同じく、パイプラインで次の要求が届いていれば
                                     // 溜める（F-322）
@@ -1608,7 +1610,7 @@ pub(super) async fn handle_requests(
                                         &mut tls_stream,
                                         &mut resp,
                                         method_bytes.as_ref() == b"HEAD",
-                                        client_wants_close,
+                                        wants_close,
                                         true,
                                         WRITE_TIMEOUT,
                                     )
@@ -1640,13 +1642,17 @@ pub(super) async fn handle_requests(
                                     )
                                     .await;
                                     accumulated.clear();
-                                    if client_wants_close {
+                                    if wants_close {
                                         // F-322: 溜めた応答を送ってから閉じる
                                         flush_held_before_close(&mut tls_stream).await;
                                         // 後ろに次の要求が届いていれば、送られてくるその本文を読み捨ててから閉じる
                                         // （本文は読み終えている。B-626 の見直し）。集約（F-303）で閉じる接続（印）も
-                                        // （B-626 の見直し 4）
-                                        if tls_stream.take_body_drain() | !pipelined.is_empty() {
+                                        // （B-626 の見直し 4）。モジュールが閉じるよう求めた応答（B-736。クライアントは閉じると
+                                        // 言っていない）はいつも（まだ読んでいない次の要求が受信の列に残り得る）
+                                        if tls_stream.take_body_drain()
+                                            | !pipelined.is_empty()
+                                            | !client_wants_close
+                                        {
                                             return CloseDrain::later(
                                                 tls_stream,
                                                 connection_metric,
@@ -2613,7 +2619,7 @@ pub(super) async fn handle_backend(
                         )
                         .await
                         // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                        .map(|(st, n)| (tls_stream, st, n, client_wants_close || resp.close));
+                        .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
                     }
                 };
             #[cfg(not(feature = "wasm"))]

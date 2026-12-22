@@ -1609,7 +1609,9 @@ pub(super) async fn proxy_h2c(
                 .await;
                 return match written {
                     // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
-                    Some((st, n)) => Some((client_stream, st, n, client_wants_close || resp.close)),
+                    Some((st, n, asked)) => {
+                        Some((client_stream, st, n, client_wants_close || asked))
+                    }
                     // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
                     None => Some((client_stream, status_code, 0, true)),
                 };
