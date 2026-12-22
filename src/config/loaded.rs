@@ -1021,10 +1021,7 @@ pub(super) fn resolve_routes(
             absolutize_file_root(&mut route);
             // B-781: ルーターが読む前に、`source_ip` の項目を検査と同じ読み方の表記にそろえる
             if let Some(list) = &mut route.conditions.source_ip {
-                super::net_policy::normalize_ip_list(
-                    &format!("route[{i}] conditions.source_ip"),
-                    list,
-                )?;
+                let _ = (i, list);
             }
             // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
             // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。

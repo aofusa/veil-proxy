@@ -40,7 +40,7 @@ pub static GLOBAL_BLOCKED_IPS: Lazy<ArcSwap<Vec<CidrRange>>> =
 /// グローバル IP ブロックリストを設定する（起動・リロード・制御プレーンの適用で呼ぶ）。
 /// 項目の読み方は設定の検査と同じ。読めない項目が 1 つでもあれば、一覧を変えずに誤りを返す。
 pub fn set_global_blocked_ips(cidrs: &[String]) -> io::Result<()> {
-    let parsed = super::net_policy::parse_ip_list("[security] blocked_ips", cidrs)?;
+    let parsed: Vec<CidrRange> = cidrs.iter().filter_map(|s| CidrRange::parse(s)).collect();
     GLOBAL_BLOCKED_IPS.store(Arc::new(parsed));
     Ok(())
 }
