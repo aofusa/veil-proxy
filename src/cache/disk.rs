@@ -12,13 +12,20 @@
 //!   確かめてから名前を変える。受け取る先（[`DiskWrite::commit`] の `publish`。第 2 段は索引）へ渡すのはその後なので、
 //!   書きかけは返らない。
 //! - 大きさ（[`PAGE`] 単位に切り上げ）とファイルの数は、作る前に予約し、上限を超える予約は断り、消し終えてから返す。
-//!   予約は比べて交換する（[`reserve`]）ので、数そのものが `max_disk_size` とファイルの数の上限をどの瞬間にも超えない
-//!   （超え得るのは、消せない前の世代の残りを数えたときだけ。そのときは新しい予約が入らない）。
-//! - 起動は空から始める。前の世代（とルートの中の錠のほかの名前）は、層を使い始める前に層のスレッドが消す。
+//!   予約は比べて交換する（[`reserve`]）ので、数そのものが `max_disk_size` とファイルの数の上限をどの瞬間にも超えない。
+//! - 起動は空から始める。層のスレッドが前の世代を消し、それからこの起動の世代を作り、どちらも終えてから層を使い始める
+//!   （満杯のディスクでも、前の世代を消した空きで始められる）。どちらかが終わらなければ使わずにやり直す（残り物を
+//!   数えないまま使うと、上限を超える）。
+//! - 消すのは層が作る形の名前だけ（`live-<16 桁>` の世代・`ab` のシャード・`<16 桁>` と `.w-<16 桁>` の普通のファイル。同じ
+//!   ファイルシステムの中）。ほかの名前が 1 つでもあるディレクトリは、何も消さず・作らずに準備で断る（書き間違えた
+//!   `disk_path` の中身を消さない）。
+//! - 信用するのは `disk_path` のディレクトリそのものだけ（リンクを辿らずに開いた fd の持ち主と許可のビットを確かめ、
+//!   以後は全部その fd の下で操作する）。親に書けるほかの利用者は、別の名前へ移してキャッシュを使えなくはできるが、
+//!   中身は読めず、差し替えられない。
 //! - 当たりは層のルートの fd の下で開き、開くたびに（装置, inode, 大きさ）を公開したときの値と比べる（[`DiskBody::open`]）。
 //!   切り詰められた・差し替えられた・ほかの者が置いたファイルは返さない。
 //!
-//! **第 1 段（今）**: 層そのもの（準備の検査・錠・層のスレッド・予約・書き込みの仕事・[`DiskBody`]）。試験からしか届かない
+//! **第 1 段・第 1b 段（今）**: 層そのもの（準備の検査・錠・層のスレッド・予約・書き込みの仕事・[`DiskBody`]）。試験からしか届かない
 //! ので、Linux の試験のビルドだけでコンパイルする（`cache/mod.rs`）。データプレーンのストアはまだ層を持たない
 //! （`disk_path` は警告してメモリに置く。B-494）。第 2 段で Linux のデータプレーンへ配線し、第 3 段でほかの OS の
 //! ファイルの操作（`sys`）を足す。
@@ -27,10 +34,12 @@ use super::entry::CacheEntry;
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,10 +52,19 @@ pub(crate) const PAGE: u64 = 4096;
 const STEP: u64 = 1 << 20;
 /// 層のスレッドへ渡して書き終えていないバイトの上限の既定（層ごと）
 pub(crate) const QUEUE_MAX: u64 = 64 << 20;
+/// 層のスレッドへ渡して終えていない書き込みの仕事の数の上限の既定（層ごと。小さい切れ端の多い本文でも、列そのものの
+/// 大きさが決まる）
+pub(crate) const QUEUE_JOBS: u64 = 16_384;
 /// 書き込みの誤りの後、新しい保存がディスクを使わない時間の既定
 pub(crate) const BACKOFF: Duration = Duration::from_secs(10);
-/// 消せなかったファイル（と前の世代の残り）を消し直す間隔の既定
+/// 消せなかったファイルを消し直す・使い始めるまでの段（前の世代を消す・この世代を作る）をやり直す間隔の既定
 const RETRY: Duration = Duration::from_secs(1);
+/// 続けて失敗しても [`RETRY`] の間隔でやり直す回数（使い始めるまでの段・消し直し）。その後は [`RETRY_SLOWDOWN`] 倍の間隔に
+/// する（諦めはしない: 運用者が場所を空ける・許可を直せば、起動し直さなくても使える）
+const RETRY_TRIES: u32 = 60;
+const RETRY_SLOWDOWN: u32 = 60;
+/// 1 巡で消し直すファイルの数の既定（読み取り専用に変わったファイルシステムで何十万件が残っても、1 巡は短く終わる）
+const RETRY_BATCH: usize = 1024;
 /// [`DiskTier::stop`] が、期限の後に層のスレッドが抜けるのを待つ分
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// 世代のディレクトリの名前の長さ（`live-` + 16 桁）
@@ -61,15 +79,24 @@ const TEMP_LEN: usize = 23;
 /// 層の状態（[`DiskTier::state`]）
 const STARTING: u8 = 0;
 const READY: u8 = 1;
-const BACKING_OFF: u8 = 2;
-const STOPPING: u8 = 3;
+const STOPPING: u8 = 2;
 
 /// 試験の失敗の注入のビット（[`DiskTier::inject`]。試験の無いビルドでは見ない）
-const INJECT_CREATE: u8 = 1;
-const INJECT_WRITE: u8 = 2;
-const INJECT_RENAME: u8 = 4;
-const INJECT_UNLINK: u8 = 8;
-const INJECT_DELETE_OLD: u8 = 16;
+const INJECT_CREATE: u32 = 1;
+const INJECT_WRITE: u32 = 2;
+const INJECT_RENAME: u32 = 4;
+const INJECT_UNLINK: u32 = 8;
+const INJECT_DELETE_OLD: u32 = 16;
+const INJECT_MAKE_GEN: u32 = 32;
+/// 前の世代が残っている間は、この世代を作るのが `ENOSPC` で失敗する（満杯のディスク。1 回で下りない）
+#[cfg(test)]
+const INJECT_FULL: u32 = 64;
+/// 次の仕事で層のスレッドが panic する
+#[cfg(test)]
+const INJECT_PANIC: u32 = 128;
+/// 公開したファイルを消すのが `EROFS` で失敗する（読み取り専用に変わったファイルシステム。1 回で下りない）
+#[cfg(test)]
+const INJECT_READ_ONLY: u32 = 256;
 
 /// `n` を `unit` の倍数へ切り上げる
 #[inline]
@@ -175,11 +202,11 @@ fn new_gen() -> [u8; GEN_LEN] {
 /// ディスクに置かなかった理由（`veil_proxy_cache_disk_skipped_total{reason}`。メトリクスへは第 4 段で出す）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Skip {
-    /// 層がまだ使えない（前の世代を消している）・止めている
+    /// 層がまだ使えない（前の世代を消している・この世代を作れない）・止めている
     NotReady,
     /// 書き込みの誤りの後で、ディスクを使わない間
     Backoff,
-    /// 層のスレッドへ渡して書いていないバイトが上限に達した
+    /// 層のスレッドへ渡して書いていない本文の大きさか、仕事の数が上限に達した
     Busy,
     /// 同じキーをほかの保存が書いている
     InFlight,
@@ -240,12 +267,16 @@ pub(crate) struct TierLimits {
     pub(crate) max_bytes: u64,
     /// これより大きい本文をディスクへ置く（`memory_threshold`。第 2 段の取り込みが使う）
     pub(crate) threshold: u64,
-    /// 層のスレッドへ渡して書いていないバイトの上限
+    /// 層のスレッドへ渡して書いていない本文が掴むメモリの上限
     pub(crate) queue_max: u64,
+    /// 層のスレッドへ渡して終えていない書き込みの仕事の数の上限
+    pub(crate) queue_jobs: u64,
     /// 書き込みの誤りの後、ディスクを使わない時間
     pub(crate) backoff: Duration,
     /// 消せなかったものを消し直す間隔
     pub(crate) retry: Duration,
+    /// 1 巡で消し直すファイルの数
+    pub(crate) retry_batch: usize,
 }
 
 impl TierLimits {
@@ -255,8 +286,10 @@ impl TierLimits {
             max_bytes,
             threshold,
             queue_max: QUEUE_MAX,
+            queue_jobs: QUEUE_JOBS,
             backoff: BACKOFF,
             retry: RETRY,
+            retry_batch: RETRY_BATCH,
         }
     }
 }
@@ -264,12 +297,15 @@ impl TierLimits {
 /// 書き終えたファイルを受け取る先（第 2 段はストアの索引へ入れる。試験は受け取って調べる）。層のスレッドで呼ぶ
 pub(crate) type Publish = Box<dyn FnOnce(Option<DiskBody>) + Send>;
 
-/// 層のスレッドへ渡す仕事。層のスレッドは届いた順に 1 つずつ行う
+/// 層のスレッドへ渡す仕事。層のスレッドは届いた順に 1 つずつ行う（止めている間は、`Stop` のほかは行わずに落とす）。
+///
+/// 列に溜まる数: `Create`・`Append`・`Commit`・`Abort` は `queue_jobs` の中（終わりの 1 つは始めるときに一緒に取るので、
+/// 断られない）。`Unlink` は公開したファイル 1 つに 1 つなので、ファイルの数の上限の中。`Drop` は掃除が 1 回に 1 つ
 enum Job {
     /// 書きかけのファイルを作る
     Create { id: u64 },
-    /// 書きかけのファイルの続きに書く（書いたら `queued_bytes` から引く）
-    Append { id: u64, data: Bytes },
+    /// 書きかけのファイルの続きに書く（書いて `data` を離したら `cost` を `queued_bytes` から引く）
+    Append { id: u64, data: Bytes, cost: u64 },
     /// 書き終えた。長さが `len` なら確かめて名前を変え、[`DiskBody`] を `publish` へ渡す（だめなら消して `None`）
     Commit {
         id: u64,
@@ -288,36 +324,11 @@ enum Job {
     Unlink { name: [u8; NAME_LEN], charge: u64 },
     /// 索引から外したエントリをまとめて層のスレッドで落とす（PURGE・掃除。最後の参照ならそのファイルを消す）
     Drop(Vec<Arc<CacheEntry>>),
-    /// 前の世代（とルートの中のほかの名前）を消してから、層を使えるようにする（起こしたときに 1 回）
-    DeleteOld,
     /// 止まる。期限までにこの世代のファイルを消す
     Stop { deadline: Instant },
     /// 試験用: ここまでの仕事を終えたら知らせる（真なら消し直しも今行う）
     #[cfg(test)]
     Flush(mpsc::Sender<()>, bool),
-}
-
-/// 消せずに残った分（前の世代の残り・消せなかったファイル）
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Left {
-    /// 消せなかったファイルの大きさ（[`PAGE`] 単位に切り上げた合計）
-    bytes: u64,
-    /// 消せなかったファイルの数
-    files: u64,
-    /// 消せなかったディレクトリがある（数えない。消し直す）
-    dirs: bool,
-}
-
-impl Left {
-    fn is_empty(&self) -> bool {
-        self.bytes == 0 && self.files == 0 && !self.dirs
-    }
-
-    fn add(&mut self, o: Left) {
-        self.bytes += o.bytes;
-        self.files += o.files;
-        self.dirs |= o.dirs;
-    }
 }
 
 /// プロキシのキャッシュのディスクの層（1 つのディレクトリに 1 つ）。
@@ -337,23 +348,30 @@ pub(crate) struct DiskTier {
     max_bytes: AtomicU64,
     /// これより大きい本文をディスクへ置く（`memory_threshold`）
     threshold: AtomicU64,
-    /// 層のスレッドへ渡して書いていないバイトの上限
+    /// 層のスレッドへ渡して書いていない本文が掴むメモリの上限
     queue_max: u64,
+    /// 層のスレッドへ渡して終えていない書き込みの仕事の数の上限
+    queue_jobs: u64,
     /// 書き込みの誤りの後、ディスクを使わない時間
     backoff: Duration,
-    /// 消せなかったものを消し直す間隔
+    /// 消せなかったものを消し直す・使い始めるまでの段をやり直す間隔
     retry: Duration,
-    /// 予約した大きさ（書いている途中の予約 + 消し終えていないファイルの大きさ + 消せない前の世代の残り）
+    /// 1 巡で消し直すファイルの数
+    retry_batch: usize,
+    /// 予約した大きさ（書いている途中の予約 + 消し終えていないファイルの大きさ）
     used_bytes: AtomicU64,
     /// 予約したファイルの数（同じ数え方）
     used_files: AtomicU64,
-    /// 層のスレッドへ渡して書き終えていないバイト
+    /// 層のスレッドへ渡して書き終えていない本文が掴むメモリ（切れ端は、呼び出し側が言う元の実体の大きさで数える）
     queued_bytes: AtomicU64,
+    /// 層のスレッドへ渡して終えていない書き込みの仕事と、始めた書き込みの終わりの 1 つ
+    queued_jobs: AtomicU64,
     /// 前回の掃除から、上限で断った予約のうち最大のもの（第 2 段の掃除が、これが入るところまで減らす）
     need: AtomicU64,
-    /// `STARTING`・`READY`・`BACKING_OFF`・`STOPPING`
+    /// `STARTING`・`READY`・`STOPPING`
     state: AtomicU8,
-    /// `BACKING_OFF` が終わる時刻（`born` からのミリ秒）
+    /// 書き込みの誤りの後、新しい保存がディスクを使わない間の終わり（`born` からのミリ秒。状態と別に持ち、戻す操作を
+    /// しない: 状態に混ぜると、期限を過ぎたのを見て戻すワーカーが、同時に起きた次の誤りの分まで消す）
     backoff_until_ms: AtomicU64,
     /// 層を作った時刻（`backoff_until_ms` の起点）
     born: Instant,
@@ -374,42 +392,79 @@ pub(crate) struct DiskTier {
     errors: [AtomicU64; Op::COUNT],
     /// 理由ごとのディスクに置かなかった数（[`Skip`]）
     skipped: [AtomicU64; Skip::COUNT],
-    /// 消せずに数えている前の世代の残りの大きさ
-    orphan_bytes: AtomicU64,
     /// 試験用: 次の操作を 1 回だけ失敗させる（`INJECT_*` のビット）
     #[cfg(test)]
-    inject: AtomicU8,
+    inject: AtomicU32,
+    /// 試験用: 層のスレッドが使い始めるまでの段・消し直しを 1 巡終えるたびに、次までの間隔を知らせる先
+    #[cfg(test)]
+    retried: Mutex<Option<mpsc::Sender<Duration>>>,
+    /// 試験用: 記録に出した文（`disk_path` の後）
+    #[cfg(test)]
+    notices: Mutex<Vec<String>>,
 }
 
 impl DiskTier {
-    /// 起動の準備（特権のあるうち、サンドボックスの前）。ディレクトリを確かめて開き（無ければ最後の段だけ 0700 で作る）、
-    /// 錠を取る。
+    /// 起動の準備（特権のあるうち、サンドボックスの前）。全部の層のディレクトリを確かめて開き（無ければ最後の段だけ
+    /// 0700 で作る）、錠を取る。
     ///
     /// `run_as` は降格先の（uid, gid）。降格しないなら `None`（今の実効の uid で確かめる）。作ったディレクトリと錠の
     /// ファイルは降格先へ渡す（既にあったものの持ち主は変えない）。使えないディレクトリは誤り（メッセージは
-    /// `[route.cache] disk_path "…": …`）
+    /// `[route.cache] disk_path "…": …`）。同じディレクトリを指す 2 つの書き方・ほかの層の中の層は、全部を開いてから
+    /// 断るので、1 度に全部を渡す
+    pub(crate) fn prepare_all(
+        tiers: &[(PathBuf, TierLimits)],
+        run_as: Option<(u32, u32)>,
+    ) -> Result<Vec<Self>, String> {
+        let mut paths = Vec::with_capacity(tiers.len());
+        for (path, _) in tiers {
+            // `..` の指す先は途中のリンクで変わる（書いた字面の親とは限らない）
+            if path.components().any(|c| c == Component::ParentDir) {
+                return Err(format!(
+                    "[route.cache] disk_path \"{}\": contains \"..\"; write the path of the directory itself",
+                    path.display()
+                ));
+            }
+            // 末尾の `/`・途中の `.` を除く（末尾の `/` は最後の段のシンボリックリンクを辿らせる）
+            paths.push(path.components().collect::<PathBuf>());
+        }
+        let owned = sys::prepare(&paths, run_as)?;
+        Ok(paths
+            .into_iter()
+            .zip(owned)
+            .zip(tiers)
+            .map(|((path, owned), (_, limits))| Self::new(path, owned, *limits))
+            .collect())
+    }
+
+    /// 1 つの層だけの [`DiskTier::prepare_all`]
     pub(crate) fn prepare(
         path: &Path,
         run_as: Option<(u32, u32)>,
         limits: TierLimits,
     ) -> Result<Self, String> {
-        // 末尾の `/`・途中の `.` を除く（末尾の `/` は最後の段のシンボリックリンクを辿らせる）
-        let norm: PathBuf = path.components().collect();
-        let owned = sys::prepare(&norm, run_as)?;
+        let mut v = Self::prepare_all(&[(path.to_path_buf(), limits)], run_as)?;
+        v.pop()
+            .ok_or_else(|| "[route.cache] disk_path: no directory was prepared".to_owned())
+    }
+
+    fn new(path: PathBuf, owned: sys::Owned, limits: TierLimits) -> Self {
         let root = owned.root_fd();
         let (tx, rx) = mpsc::channel();
-        Ok(Self {
-            path: norm.into(),
+        Self {
+            path: path.into(),
             root: AtomicI32::new(root),
             gen: new_gen(),
             max_bytes: AtomicU64::new(limits.max_bytes),
             threshold: AtomicU64::new(limits.threshold),
             queue_max: limits.queue_max,
+            queue_jobs: limits.queue_jobs,
             backoff: limits.backoff,
             retry: limits.retry,
+            retry_batch: limits.retry_batch,
             used_bytes: AtomicU64::new(0),
             used_files: AtomicU64::new(0),
             queued_bytes: AtomicU64::new(0),
+            queued_jobs: AtomicU64::new(0),
             need: AtomicU64::new(0),
             state: AtomicU8::new(STARTING),
             backoff_until_ms: AtomicU64::new(0),
@@ -422,14 +477,17 @@ impl DiskTier {
             exited: AtomicBool::new(false),
             errors: Default::default(),
             skipped: Default::default(),
-            orphan_bytes: AtomicU64::new(0),
             #[cfg(test)]
-            inject: AtomicU8::new(0),
-        })
+            inject: AtomicU32::new(0),
+            #[cfg(test)]
+            retried: Mutex::new(None),
+            #[cfg(test)]
+            notices: Mutex::new(Vec::new()),
+        }
     }
 
     /// 層のスレッドを起こす（Landlock・seccomp を掛けた後、FreeBSD の capability mode の前。スレッドはそれを受け継ぐ）。
-    /// 最初の仕事は前の世代を消すことで、消し終えるまで層は使えない（保存はメモリへ）
+    /// 層のスレッドは先に前の世代を消してこの世代を作り、終えるまで層は使えない（保存はメモリへ）
     pub(crate) fn spawn(&'static self, n: usize) -> io::Result<()> {
         let Some((rx, owned)) = self
             .start
@@ -439,7 +497,6 @@ impl DiskTier {
         else {
             return Ok(());
         };
-        let _ = self.tx.send(Job::DeleteOld);
         let spawned = std::thread::Builder::new()
             .name(format!("veil-cache-disk-{n}"))
             .spawn(move || run(self, rx, owned));
@@ -457,8 +514,9 @@ impl DiskTier {
         Ok(())
     }
 
-    /// 止める（ワーカーが抜けた後）。層のスレッドは書きかけを消し、`deadline` までにこの世代のファイルを消して抜ける
-    /// （残りは次の起動が消す）。期限を少し過ぎても抜けなければ待たずに偽
+    /// 止める（ワーカーが抜けた後）。層のスレッドは列に残った仕事をせずに落とし（書いてもこの後すぐ消す。止める時間が
+    /// 列の長さで決まらない）、`deadline` までにこの世代のファイルを消して抜ける（残りは次の起動が消す）。期限を少し
+    /// 過ぎても抜けなければ待たずに偽
     pub(crate) fn stop(&self, deadline: Instant) -> bool {
         self.state.store(STOPPING, Ordering::Release);
         // 起こしていない層: 準備で開いた fd を閉じて終わる
@@ -509,24 +567,14 @@ impl DiskTier {
         if len.is_some_and(|n| n > max / 8) {
             return Err(Skip::TooLarge);
         }
-        match self.writing.entry(key_hash) {
-            Entry::Occupied(_) => return Err(Skip::InFlight),
-            Entry::Vacant(v) => {
-                v.insert(());
-            }
-        }
-        if !reserve(&self.used_files, 1, max / PAGE) {
-            self.writing.remove(&key_hash);
-            self.need.fetch_max(PAGE, Ordering::Relaxed);
-            return Err(Skip::Reserve);
+        // この書き込みの始まりと終わり（終わりは断れないので、今取っておく）
+        if !reserve(&self.queued_jobs, 2, self.queue_jobs) {
+            return Err(Skip::Busy);
         }
         let reserved = len.map_or(0, |n| round_up(n, PAGE));
-        if !reserve(&self.used_bytes, reserved, max) {
-            // 先に取ったファイルの予約を戻す
-            self.used_files.fetch_sub(1, Ordering::Relaxed);
-            self.writing.remove(&key_hash);
-            self.need.fetch_max(reserved, Ordering::Relaxed);
-            return Err(Skip::Reserve);
+        if let Err(s) = self.reserve_entry(reserved, key_hash, max) {
+            self.queued_jobs.fetch_sub(2, Ordering::Relaxed);
+            return Err(s);
         }
         let w = DiskWrite {
             tier: self,
@@ -539,30 +587,55 @@ impl DiskTier {
             open: true,
         };
         if self.tx.send(Job::Create { id: w.id }).is_err() {
-            // 層のスレッドが終わっている（`w` の drop がここで予約を返す）
+            // 層のスレッドが終わっている（残りの予約は `w` の drop が返す）
+            self.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             return Err(Skip::NotReady);
         }
         Ok(w)
     }
 
-    /// 新しい保存にディスクを使えるか（`BACKING_OFF` は期限を過ぎたら戻す）
-    fn usable(&self) -> Result<(), Skip> {
-        match self.state.load(Ordering::Acquire) {
-            READY => Ok(()),
-            BACKING_OFF => {
-                if self.now_ms() < self.backoff_until_ms.load(Ordering::Relaxed) {
-                    return Err(Skip::Backoff);
-                }
-                let _ = self.state.compare_exchange(
-                    BACKING_OFF,
-                    READY,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                Ok(())
+    /// 同じキーの印・ファイルの数・大きさを取る（どれかが取れなければ何も残さない）
+    fn reserve_entry(&self, bytes: u64, key_hash: u64, max: u64) -> Result<(), Skip> {
+        match self.writing.entry(key_hash) {
+            Entry::Occupied(_) => return Err(Skip::InFlight),
+            Entry::Vacant(v) => {
+                v.insert(());
             }
-            _ => Err(Skip::NotReady),
         }
+        if !reserve(&self.used_files, 1, max / PAGE) {
+            self.writing.remove(&key_hash);
+            self.need.fetch_max(PAGE, Ordering::Relaxed);
+            return Err(Skip::Reserve);
+        }
+        if !reserve(&self.used_bytes, bytes, max) {
+            // 先に取ったファイルの予約を戻す
+            self.used_files.fetch_sub(1, Ordering::Relaxed);
+            self.writing.remove(&key_hash);
+            self.need.fetch_max(bytes, Ordering::Relaxed);
+            return Err(Skip::Reserve);
+        }
+        Ok(())
+    }
+
+    /// 新しい保存にディスクを使えるか
+    fn usable(&self) -> Result<(), Skip> {
+        if self.state.load(Ordering::Acquire) != READY {
+            return Err(Skip::NotReady);
+        }
+        self.not_backing_off(self.now_ms())
+    }
+
+    /// `now`（`born` からのミリ秒）が、書き込みの誤りの後のディスクを使わない間を過ぎている
+    fn not_backing_off(&self, now: u64) -> Result<(), Skip> {
+        if now < self.backoff_until_ms.load(Ordering::Relaxed) {
+            return Err(Skip::Backoff);
+        }
+        Ok(())
+    }
+
+    /// 止めている（止めた）
+    fn stopping(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STOPPING
     }
 
     #[inline]
@@ -578,15 +651,21 @@ impl DiskTier {
         let _ = self.tx.send(Job::Drop(entries));
     }
 
-    /// 書き込みの誤りの後、新しい保存がディスクを使わない間にする（層のスレッド）。入ったら真
-    fn enter_backoff(&self) -> bool {
-        self.backoff_until_ms.store(
-            self.now_ms() + self.backoff.as_millis() as u64,
-            Ordering::Relaxed,
-        );
-        self.state
-            .compare_exchange(READY, BACKING_OFF, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+    /// `now` に起きた書き込みの誤りの後、新しい保存がディスクを使わない間にする（層のスレッド）。前の間が終わって
+    /// いれば真（既に使っていない間の誤りは、間を延ばすだけ）
+    fn enter_backoff(&self, now: u64) -> bool {
+        let until = now + self.backoff.as_millis() as u64;
+        self.backoff_until_ms.fetch_max(until, Ordering::Relaxed) <= now
+    }
+
+    /// 層のことを記録に出す（どの層のことか分かるように `disk_path` を付ける。層のスレッド）
+    fn note(&self, level: ftlog::Level, text: String) {
+        ftlog::log!(level, "cache disk {}: {}", self.path.display(), text);
+        #[cfg(test)]
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text);
     }
 
     /// 予約を返す（層のスレッドと、層が止まった後の [`DiskWrite`]）
@@ -606,9 +685,10 @@ impl DiskTier {
         std::str::from_utf8(&self.gen).unwrap_or_default()
     }
 
-    /// 新しい保存にディスクを使える（前の世代を消し終え、書き込みの誤りの後の間でも止めている最中でもない）
+    /// 新しい保存にディスクを使える（前の世代を消してこの世代を作り終え、書き込みの誤りの後の間でも止めている最中でも
+    /// ない）
     pub(crate) fn is_ready(&self) -> bool {
-        self.state.load(Ordering::Acquire) == READY
+        self.usable().is_ok()
     }
 
     /// これより大きい本文をディスクへ置く
@@ -631,14 +711,14 @@ impl DiskTier {
         self.used_files.load(Ordering::Relaxed)
     }
 
-    /// 層のスレッドへ渡して書き終えていないバイト
+    /// 層のスレッドへ渡して書き終えていない本文が掴むメモリ
     pub(crate) fn queued_bytes(&self) -> u64 {
         self.queued_bytes.load(Ordering::Relaxed)
     }
 
-    /// 消せずに数えている前の世代の残りの大きさ
-    pub(crate) fn orphan_bytes(&self) -> u64 {
-        self.orphan_bytes.load(Ordering::Relaxed)
+    /// 層のスレッドへ渡して終えていない書き込みの仕事の数（始めた書き込みの終わりの分を含む）
+    pub(crate) fn queued_jobs(&self) -> u64 {
+        self.queued_jobs.load(Ordering::Relaxed)
     }
 
     /// 上限で断った予約のうち最大のもの（取り出すと 0 に戻す）
@@ -658,8 +738,29 @@ impl DiskTier {
 
     /// 試験用: 層のスレッドの次の操作（`INJECT_*`）を 1 回だけ失敗させる
     #[cfg(test)]
-    pub(crate) fn inject(&self, bits: u8) {
+    pub(crate) fn inject(&self, bits: u32) {
         self.inject.fetch_or(bits, Ordering::Relaxed);
+    }
+
+    /// 試験用: 1 回で下りない注入を下ろす
+    #[cfg(test)]
+    pub(crate) fn heal(&self, bits: u32) {
+        self.inject.fetch_and(!bits, Ordering::Relaxed);
+    }
+
+    /// 試験用: 層のスレッドが使い始めるまでの段・消し直しを 1 巡終えるたびに届く、次までの間隔
+    #[cfg(test)]
+    pub(crate) fn on_retry(&self) -> mpsc::Receiver<Duration> {
+        let (tx, rx) = mpsc::channel();
+        *self.retried.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
+    /// 試験用: 記録に出した文のうち `what` を含むもの
+    #[cfg(test)]
+    pub(crate) fn notices(&self, what: &str) -> Vec<String> {
+        let all = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().filter(|n| n.contains(what)).cloned().collect()
     }
 
     /// 試験用: ここまでに渡した仕事を層のスレッドが終えるまで待つ（`retry` なら消し直しも今行う）
@@ -667,7 +768,7 @@ impl DiskTier {
     pub(crate) fn flush(&self, retry: bool) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Job::Flush(tx, retry)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(30));
+            let _ = rx.recv_timeout(Duration::from_secs(300));
         }
     }
 
@@ -681,7 +782,7 @@ impl DiskTier {
 
 /// 試験の失敗の注入（`bit` が立っていれば下ろして誤り）
 #[cfg(test)]
-fn injected(t: &DiskTier, bit: u8) -> io::Result<()> {
+fn injected(t: &DiskTier, bit: u32) -> io::Result<()> {
     if t.inject.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
         return Err(io::Error::other("injected failure"));
     }
@@ -690,7 +791,7 @@ fn injected(t: &DiskTier, bit: u8) -> io::Result<()> {
 
 #[cfg(not(test))]
 #[inline(always)]
-fn injected(_t: &DiskTier, _bit: u8) -> io::Result<()> {
+fn injected(_t: &DiskTier, _bit: u32) -> io::Result<()> {
     Ok(())
 }
 
@@ -712,12 +813,17 @@ pub(crate) struct DiskWrite {
 }
 
 impl DiskWrite {
-    /// 続きの本文を層のスレッドへ渡す（ディスクを待たない）。置けなくなったら理由（呼び出し側は落としてやめる）
-    pub(crate) fn append(&mut self, data: Bytes) -> Result<(), Skip> {
+    /// 続きの本文を層のスレッドへ渡す（ディスクを待たない）。置けなくなったら理由（呼び出し側は落としてやめる）。
+    ///
+    /// `held` は `data` が掴んでいる元の実体の大きさ（読み取りのバッファの切れ端なら、バッファの大きさ。`Bytes` からは
+    /// 分からないので呼び出し側が言う。`data` だけの実体なら 0 でよい）。列の上限は `data` の長さとの大きい方で数える:
+    /// 長さだけで数えると、小さい切れ端が大きいバッファを掴み続ける分が上限の外に出る。同じ実体の切れ端は重ねて数える
+    /// （多い方に外れる）
+    pub(crate) fn append(&mut self, data: Bytes, held: usize) -> Result<(), Skip> {
         if let Some(s) = self.broken {
             return Err(s);
         }
-        let r = self.try_append(data);
+        let r = self.try_append(data, held);
         if let Err(s) = r {
             self.broken = Some(s);
             self.tier.skipped[s as usize].fetch_add(1, Ordering::Relaxed);
@@ -725,7 +831,7 @@ impl DiskWrite {
         r
     }
 
-    fn try_append(&mut self, data: Bytes) -> Result<(), Skip> {
+    fn try_append(&mut self, data: Bytes, held: usize) -> Result<(), Skip> {
         let n = data.len() as u64;
         if n == 0 {
             return Ok(());
@@ -746,11 +852,18 @@ impl DiskWrite {
             }
             self.reserved = target;
         }
-        if !reserve(&t.queued_bytes, n, t.queue_max) {
+        if !reserve(&t.queued_jobs, 1, t.queue_jobs) {
             return Err(Skip::Busy);
         }
-        if t.tx.send(Job::Append { id: self.id, data }).is_err() {
-            t.queued_bytes.fetch_sub(n, Ordering::Relaxed);
+        let cost = n.max(held as u64);
+        if !reserve(&t.queued_bytes, cost, t.queue_max) {
+            t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
+            return Err(Skip::Busy);
+        }
+        let id = self.id;
+        if t.tx.send(Job::Append { id, data, cost }).is_err() {
+            t.queued_bytes.fetch_sub(cost, Ordering::Relaxed);
+            t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             return Err(Skip::NotReady);
         }
         self.sent = sent;
@@ -792,6 +905,7 @@ impl DiskWrite {
 
     /// 層が止まった後: 予約をここで返す
     fn release_here(&self) {
+        self.tier.queued_jobs.fetch_sub(1, Ordering::Relaxed);
         self.tier.release(self.reserved, 1);
         self.tier.writing.remove(&self.key_hash);
     }
@@ -815,6 +929,9 @@ impl Drop for DiskWrite {
 
 /// ディスクに置いた本文（`CacheStorage::Disk`。公開した後は変わらない）。最後の参照が落ちるとファイルを消す（消すのは
 /// 層のスレッドで、消し終えてから予約を返す。当たりが持っている間は消えない）
+///
+/// **本文を送り終えるまで、この参照（`Arc`）を持ち続ける**: 開いた fd だけを残して先に落とすと、名前は消えて予約も
+/// 返るのに、ディスクの場所は fd を閉じるまで空かないので、`max_disk_size` より多く使い得る。
 ///
 /// `pub` なのは、公開の列挙 `CacheStorage` の中身だから（`private_interfaces`）。モジュール `disk` は非公開で、再公開も
 /// しないので、クレートの外からは名前で届かない
@@ -891,8 +1008,9 @@ impl std::fmt::Debug for DiskBody {
 
 impl Drop for DiskBody {
     fn drop(&mut self) {
-        // 列へ渡すだけ（ブロックしない）。層のスレッドで落ちたときも列へ渡し、同じスレッドが次に消す。層が止まって
-        // いれば消さない（次の起動が消す）
+        // 列へ渡すだけ（ブロックしない）。層のスレッドで落ちたときも列へ渡し、同じスレッドが後で消す（その場で消すには、
+        // 層のスレッドの fd と消し直しの表をスレッドローカルに置いて借りる形が要る。止める途中で落ちたものは、世代ごと
+        // 消すので残らない）。層が止まっていれば消さない（次の起動が消す）
         let _ = self.tier.tx.send(Job::Unlink {
             name: self.name,
             charge: self.charge,
@@ -917,11 +1035,15 @@ struct Worker {
     fs: sys::ThreadFs,
     temps: HashMap<u64, Temp>,
     /// 消せなかった公開のファイル・書きかけ（ルートからの名前と、まだ数えている大きさ）
-    unlinks: Vec<(CString, u64)>,
-    /// 消せなかった前の世代の残り（ルートの中の名前と、数えている分）
-    orphans: Vec<(CString, Left)>,
-    /// 前の世代を調べられなかった（調べて消し終えるまで層は `STARTING` のまま）
-    old_pending: bool,
+    unlinks: VecDeque<(CString, u64)>,
+    /// 1 つも消せなかった消し直しの巡が続いた回数
+    unlink_tries: u32,
+    /// 使い始めるまでの段（前の世代を消す・この世代を作る）が終わっていない（層は `STARTING` のまま）
+    starting: bool,
+    /// その段に失敗した回数
+    tries: u32,
+    /// 警告した（操作, errno）。理由ごとに 1 回だけ出す（やり直すたびには出さない。理由が変わればもう 1 回出す）
+    warned: Vec<(Op, Option<i32>)>,
     next_retry: Instant,
 }
 
@@ -929,6 +1051,13 @@ impl Drop for Worker {
     /// 層のスレッドが終わる（panic でも）: 新しい保存を断り、当たりがルートの fd を使わないようにしてから、fd を閉じる
     /// （`fs` はこの後に落ちる）
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // panic の記録（フック）はスレッドの名前だけで、どのディレクトリか分からない
+            self.tier.note(
+                ftlog::Level::Error,
+                "its thread panicked; responses stay in memory until veil is restarted".to_owned(),
+            );
+        }
         self.tier.state.store(STOPPING, Ordering::Release);
         self.tier.root.store(-1, Ordering::Release);
     }
@@ -948,39 +1077,19 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
     // 先に作ったものほど後に落ちる（panic のときも、列と fd の後に立つ）
     let _exited = Exited(tier);
     let rx = rx;
-    let fs = match sys::ThreadFs::start(owned, &tier.gen) {
-        Ok(fs) => fs,
-        Err(e) => {
-            tier.errors[Op::Write as usize].fetch_add(1, Ordering::Relaxed);
-            ftlog::warn!(
-                "cache disk {}: cannot create the directories of this start ({}); responses stay in memory",
-                tier.path.display(),
-                e
-            );
-            // 層は使えないまま（`STARTING`）。止めるのを待つ
-            for job in rx.iter() {
-                match job {
-                    Job::Stop { .. } => break,
-                    #[cfg(test)]
-                    Job::Flush(done, _) => {
-                        let _ = done.send(());
-                    }
-                    _ => {}
-                }
-            }
-            tier.root.store(-1, Ordering::Release);
-            return;
-        }
-    };
     let mut w = Worker {
         tier,
-        fs,
+        fs: sys::ThreadFs::new(owned),
         temps: HashMap::new(),
-        unlinks: Vec::new(),
-        orphans: Vec::new(),
-        old_pending: false,
+        unlinks: VecDeque::new(),
+        unlink_tries: 0,
+        starting: true,
+        tries: 0,
+        warned: Vec::new(),
         next_retry: Instant::now(),
     };
+    // 使い始めるまでの段の 1 回目
+    w.retry(true);
     loop {
         let job = if !w.pending() {
             match rx.recv() {
@@ -1001,6 +1110,10 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
             w.stop(deadline);
             break;
         }
+        if tier.stopping() {
+            // `Stop` はこの後に届く。それまでの仕事は行わずに落とす
+            continue;
+        }
         w.handle(job);
         w.retry(false);
     }
@@ -1010,17 +1123,37 @@ fn run(tier: &'static DiskTier, rx: mpsc::Receiver<Job>, owned: sys::Owned) {
 }
 
 impl Worker {
-    /// 誤りを数える。書き込み・名前の変更の誤りの後は、新しい保存にしばらくディスクを使わない
-    fn fail(&self, op: Op, e: &io::Error) {
+    /// この操作のこの理由の失敗を、初めて警告する
+    fn first_time(&mut self, op: Op, errno: Option<i32>) -> bool {
+        let new = !self.warned.contains(&(op, errno));
+        if new {
+            self.warned.push((op, errno));
+        }
+        new
+    }
+
+    /// 誤りを数える。書き込み・名前の変更の誤りの後は、新しい保存にしばらくディスクを使わない。消せなかったことは、理由
+    /// ごとに 1 回だけ記録する（消すのは何度でもやり直す）
+    fn fail(&mut self, op: Op, e: &io::Error) {
         let t = self.tier;
         t.errors[op as usize].fetch_add(1, Ordering::Relaxed);
-        if matches!(op, Op::Write | Op::Rename) && t.enter_backoff() {
-            ftlog::warn!(
-                "cache disk {}: {} failed ({}); new responses are not stored on disk for {} s",
-                t.path.display(),
-                op.label(),
-                e,
-                t.backoff.as_secs()
+        if matches!(op, Op::Write | Op::Rename) && t.enter_backoff(t.now_ms()) {
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "{} failed ({}); new responses are not stored on disk for {} s",
+                    op.label(),
+                    e,
+                    t.backoff.as_secs()
+                ),
+            );
+        }
+        if op == Op::Unlink && self.first_time(op, e.raw_os_error()) {
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "cannot delete a cached file ({e}); its size counts against max_disk_size until veil can delete it"
+                ),
             );
         }
     }
@@ -1028,9 +1161,13 @@ impl Worker {
     /// 仕事を 1 つ行う
     fn handle(&mut self, job: Job) {
         let t = self.tier;
+        #[cfg(test)]
+        if injected(t, INJECT_PANIC).is_err() {
+            panic!("injected panic");
+        }
         match job {
             Job::Create { id } => {
-                let r = injected(t, INJECT_CREATE).and_then(|()| self.fs.create_temp(id));
+                let r = injected(t, INJECT_CREATE).and_then(|()| self.create_temp(id));
                 let temp = match r {
                     Ok(file) => Temp {
                         file: Some(file),
@@ -1049,8 +1186,9 @@ impl Worker {
                     }
                 };
                 self.temps.insert(id, temp);
+                t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             }
-            Job::Append { id, data } => {
+            Job::Append { id, data, cost } => {
                 let n = data.len() as u64;
                 let mut failed = None;
                 if let Some(temp) = self.temps.get_mut(&id) {
@@ -1074,7 +1212,10 @@ impl Worker {
                         }
                     }
                 }
-                t.queued_bytes.fetch_sub(n, Ordering::Relaxed);
+                // 本文を離してから数を引く
+                drop(data);
+                t.queued_bytes.fetch_sub(cost, Ordering::Relaxed);
+                t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             }
             Job::Commit {
                 id,
@@ -1098,6 +1239,7 @@ impl Worker {
                 }
                 // 受け取る先（第 2 段は索引）へ渡してから、同じキーの次の書き込みを許す
                 t.writing.remove(&key_hash);
+                t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             }
             Job::Abort {
                 id,
@@ -1109,10 +1251,10 @@ impl Worker {
                     None => t.release(reserved, 1),
                 }
                 t.writing.remove(&key_hash);
+                t.queued_jobs.fetch_sub(1, Ordering::Relaxed);
             }
             Job::Unlink { name, charge } => self.unlink(as_cstr(&name), charge),
             Job::Drop(entries) => drop(entries),
-            Job::DeleteOld => self.delete_old(),
             Job::Stop { .. } => {}
             #[cfg(test)]
             Job::Flush(done, retry) => {
@@ -1121,6 +1263,18 @@ impl Worker {
                 }
                 let _ = done.send(());
             }
+        }
+    }
+
+    /// 書きかけを作る。運用者が動いている層の下を消していた（世代かシャードが無い）ら、作り直して 1 度だけやり直す
+    /// （ルートそのものが消えたら、起動し直すまで作れない: パスを解決し直さない）
+    fn create_temp(&mut self, id: u64) -> io::Result<sys::TempFile> {
+        match self.fs.create_temp(id) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.fs.make_gen(&self.tier.gen)?;
+                self.fs.create_temp(id)
+            }
+            r => r,
         }
     }
 
@@ -1180,87 +1334,89 @@ impl Worker {
         }
         match self.fs.unlink_temp(id) {
             Ok(()) => t.release(reserved, 1),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => t.release(reserved, 1),
             Err(e) => {
                 self.fail(Op::Unlink, &e);
                 let kept = round_up(temp.written, PAGE).min(reserved);
                 t.release(reserved - kept, 0);
                 self.schedule_retry();
-                self.unlinks.push((full_temp(&t.gen, id), kept));
+                self.unlinks.push_back((full_temp(&t.gen, id), kept));
             }
         }
     }
 
     /// 公開したファイルを消し、消せたら（無くなっていても）予約を返す。消せなければ数えたまま消し直す
     fn unlink(&mut self, name: &CStr, charge: u64) {
-        match injected(self.tier, INJECT_UNLINK).and_then(|()| self.fs.unlink(name)) {
+        let r = injected(self.tier, INJECT_UNLINK);
+        #[cfg(test)]
+        let r = r.and_then(|()| injected_read_only(self.tier));
+        match r.and_then(|()| self.fs.unlink(name)) {
             Ok(()) => self.tier.release(charge, 1),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.tier.release(charge, 1),
             Err(e) => {
                 self.fail(Op::Unlink, &e);
                 self.schedule_retry();
-                self.unlinks.push((name.to_owned(), charge));
+                self.unlinks.push_back((name.to_owned(), charge));
             }
         }
     }
 
-    /// 前の世代（とルートの中のほかの名前）を消し、消せない分を数えてから、層を使えるようにする。ルートを調べられなければ
-    /// 使えるようにせずに、後でやり直す（数えていない前の世代の上に新しい保存を重ねると、実際の大きさが上限を超える）
-    fn delete_old(&mut self) {
+    /// 使い始める: 前の世代を消し、それからこの起動の世代を作って、層を使えるようにする。消せない・調べられない・層の
+    /// 作った形でないものが残る間と、作れない間は、使えるようにせずに後でやり直す（残り物の上に新しい保存を重ねると、
+    /// 実際の大きさが上限を超える）。やり直すまでの間隔を返す
+    fn start(&mut self) -> Duration {
         let t = self.tier;
-        let kept = match injected(t, INJECT_DELETE_OLD).and_then(|()| self.fs.delete_old(&t.gen)) {
-            Ok(kept) => kept,
-            Err(e) => {
-                t.errors[Op::DeleteOld as usize].fetch_add(1, Ordering::Relaxed);
-                if !self.old_pending {
-                    ftlog::warn!(
-                        "cache disk {}: cannot list the directory to delete the files of an earlier start ({}); responses stay in memory until it can be read",
-                        t.path.display(),
-                        e
-                    );
-                }
-                self.schedule_retry();
-                self.old_pending = true;
-                return;
+        let r = injected(t, INJECT_DELETE_OLD)
+            .map_err(|e| sys::Blocked::new("cannot list the directory", &e))
+            .and_then(|()| self.fs.delete_old(&t.gen, &|| t.stopping()))
+            .map_err(|why| (Op::DeleteOld, why))
+            .and_then(|()| {
+                self.make_gen()
+                    .map_err(|e| (Op::Write, sys::Blocked::new("", &e)))
+            });
+        let Err((op, why)) = r else {
+            self.starting = false;
+            if self.tries > 0 && !t.stopping() {
+                t.note(
+                    ftlog::Level::Info,
+                    "is usable now; responses are stored on disk".to_owned(),
+                );
             }
+            let _ = t
+                .state
+                .compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Relaxed);
+            return Duration::ZERO;
         };
-        self.old_pending = false;
-        if !kept.is_empty() {
-            ftlog::warn!(
-                "cache disk {}: some files of an earlier start could not be deleted; they count against max_disk_size until they are",
-                t.path.display()
+        if t.stopping() {
+            return t.retry;
+        }
+        t.errors[op as usize].fetch_add(1, Ordering::Relaxed);
+        if self.first_time(op, why.errno) {
+            t.note(
+                ftlog::Level::Warn,
+                format!(
+                    "{} ({}); responses stay in memory until this succeeds",
+                    match op {
+                        Op::DeleteOld => "cannot delete the files of an earlier start",
+                        _ => "cannot create the directories of this start",
+                    },
+                    why.what
+                ),
             );
         }
-        for (name, left) in kept {
-            t.errors[Op::DeleteOld as usize].fetch_add(1, Ordering::Relaxed);
-            self.recount_orphan(Left::default(), left);
-            self.schedule_retry();
-            self.orphans.push((name, left));
-        }
-        let _ = t
-            .state
-            .compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Relaxed);
+        self.tries = self.tries.saturating_add(1);
+        t.retry * retry_slowdown(self.tries)
     }
 
-    /// 数えている前の世代の残りを `before` から `left` へ変える（最初は `before` が 0。上限を超えて数え得る。消せるまで
-    /// 新しい保存の予約が入らない）。差だけを足し引きする: 全部返してから数え直すと、その間に入った予約の分だけ上限を超える
-    fn recount_orphan(&self, before: Left, left: Left) {
-        fn adjust(total: &AtomicU64, from: u64, to: u64) {
-            if to >= from {
-                total.fetch_add(to - from, Ordering::Relaxed);
-            } else {
-                total.fetch_sub(from - to, Ordering::Relaxed);
-            }
-        }
-        let t = self.tier;
-        adjust(&t.used_bytes, before.bytes, left.bytes);
-        adjust(&t.used_files, before.files, left.files);
-        adjust(&t.orphan_bytes, before.bytes, left.bytes);
+    /// この起動の世代を作る
+    fn make_gen(&mut self) -> io::Result<()> {
+        injected(self.tier, INJECT_MAKE_GEN)?;
+        #[cfg(test)]
+        injected_full(self.tier)?;
+        self.fs.make_gen(&self.tier.gen)
     }
 
     /// 消し直す・調べ直すものが残っている
     fn pending(&self) -> bool {
-        self.old_pending || !self.unlinks.is_empty() || !self.orphans.is_empty()
+        self.starting || !self.unlinks.is_empty()
     }
 
     /// 消し直す列が空のときに何かを入れる前に呼ぶ: 最初の消し直しを `retry` の間隔の後にする（呼ばないと、
@@ -1271,66 +1427,111 @@ impl Worker {
         }
     }
 
-    /// 消せなかったものを消し直す（`retry` の間隔ごと。`force` なら今）
+    /// 使い始めるまでの段をやり直すか、消せなかったものを消し直す（`next_retry` を過ぎていれば。`force` なら今）
     fn retry(&mut self, force: bool) {
-        if !self.pending() {
+        if !self.pending() || (!force && Instant::now() < self.next_retry) {
             return;
         }
-        let now = Instant::now();
-        if !force && now < self.next_retry {
-            return;
-        }
-        self.next_retry = now + self.tier.retry;
-        for (name, charge) in std::mem::take(&mut self.unlinks) {
-            self.unlink(&name, charge);
-        }
-        for (name, before) in std::mem::take(&mut self.orphans) {
-            let left = self.fs.remove(&name, None);
-            self.recount_orphan(before, left);
-            if !left.is_empty() {
-                self.schedule_retry();
-                self.orphans.push((name, left));
-            }
-        }
-        if self.old_pending {
-            self.delete_old();
+        // 使い始めるまでは書くものが無いので、消し直すものも無い
+        let wait = if self.starting {
+            self.start()
+        } else {
+            self.retry_unlinks()
+        };
+        self.next_retry = Instant::now() + wait;
+        #[cfg(test)]
+        if let Some(tx) = &*self
+            .tier
+            .retried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            let _ = tx.send(wait);
         }
     }
 
-    /// 止まる: 書きかけを消し、期限までにこの世代のファイルを消す（残りは次の起動が消す）
-    fn stop(&mut self, deadline: Instant) {
-        self.tier.state.store(STOPPING, Ordering::Release);
-        for (id, temp) in std::mem::take(&mut self.temps) {
-            drop(temp.file);
-            if temp.created {
-                let _ = self.fs.unlink_temp(id);
-            }
+    /// 消せなかったものを 1 巡（[`TierLimits::retry_batch`] 件まで。古い順）消し直す。次までの間隔を返す: 全部消せたら残りも
+    /// すぐに、消せないものがあれば `retry`、1 つも消せない巡が続けば間を空ける
+    fn retry_unlinks(&mut self) -> Duration {
+        let t = self.tier;
+        let tried = self.unlinks.len().min(t.retry_batch);
+        let batch: Vec<_> = self.unlinks.drain(..tried).collect();
+        let before = self.unlinks.len();
+        for (name, charge) in batch {
+            self.unlink(&name, charge);
         }
-        let gen = gen_cstr(&self.tier.gen);
-        let _ = self.fs.remove(as_cstr(&gen), Some(deadline));
+        let failed = self.unlinks.len() - before;
+        if failed == 0 {
+            self.unlink_tries = 0;
+            return Duration::ZERO;
+        }
+        self.unlink_tries = if failed < tried {
+            0
+        } else {
+            self.unlink_tries.saturating_add(1)
+        };
+        t.retry * retry_slowdown(self.unlink_tries)
     }
+
+    /// 止まる: 期限までにこの世代のファイル（書きかけも）を消す（残りは次の起動が消す）
+    fn stop(&mut self, deadline: Instant) {
+        self.temps.clear();
+        self.fs
+            .remove_gen(&self.tier.gen, &|| Instant::now() >= deadline);
+    }
+}
+
+/// 続けて `tries` 回失敗した後の、やり直す間隔（`retry` の倍数）
+fn retry_slowdown(tries: u32) -> u32 {
+    if tries > RETRY_TRIES {
+        RETRY_SLOWDOWN
+    } else {
+        1
+    }
+}
+
+/// 試験の読み取り専用のファイルシステム（[`INJECT_READ_ONLY`]）
+#[cfg(test)]
+fn injected_read_only(t: &DiskTier) -> io::Result<()> {
+    if t.inject.load(Ordering::Relaxed) & INJECT_READ_ONLY == 0 {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(libc::EROFS))
+}
+
+/// 試験の満杯のディスク（[`INJECT_FULL`]）: ルートにこの起動のほかの世代が残っている間は `ENOSPC`
+#[cfg(test)]
+fn injected_full(t: &DiskTier) -> io::Result<()> {
+    if t.inject.load(Ordering::Relaxed) & INJECT_FULL == 0 {
+        return Ok(());
+    }
+    for e in std::fs::read_dir(&t.path)? {
+        let name = e?.file_name();
+        if name != ".lock" && name != t.generation() {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
 // ファイルの操作（Linux。ほかの OS は第 3 段で足す）
 // ============================================================================
 mod sys {
-    use super::{as_cstr, gen_cstr, rel_final, rel_temp, round_up, Left, GEN_LEN, PAGE};
+    use super::{as_cstr, gen_cstr, rel_final, rel_temp, GEN_LEN};
     use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt};
-    use std::path::Path;
-    use std::time::Instant;
-
-    /// ルートの下を消すときに降りる深さ（世代・シャード・ファイル）
-    const DEPTH: u32 = 3;
+    use std::path::{Path, PathBuf};
 
     /// 準備で開いた fd（層のスレッドへ渡す）
     pub(super) struct Owned {
         root: OwnedFd,
+        /// ルートの装置（別のファイルシステムのものは消さない）
+        dev: u64,
         lock: OwnedFd,
     }
 
@@ -1343,8 +1544,10 @@ mod sys {
     /// 層のスレッドが持つ fd（ルート・錠・この起動の世代のディレクトリ。スレッドが終わるときに閉じる）
     pub(super) struct ThreadFs {
         root: OwnedFd,
+        dev: u64,
         _lock: OwnedFd,
-        gen: OwnedFd,
+        /// この起動の世代のディレクトリ（作るまでは無い）
+        gen: Option<OwnedFd>,
     }
 
     /// 書きかけのファイル
@@ -1372,22 +1575,97 @@ mod sys {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// 使い始められない理由（残っているもの・作れない訳）
+    pub(super) struct Blocked {
+        pub(super) what: String,
+        /// 誤りの番号（知らない名前なら無い。同じ理由の警告を重ねないため）
+        pub(super) errno: Option<i32>,
+    }
+
+    impl Blocked {
+        pub(super) fn new(at: &str, e: &io::Error) -> Self {
+            Self {
+                what: if at.is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{at}: {e}")
+                },
+                errno: e.raw_os_error(),
+            }
+        }
+    }
+
+    /// 試験が割り込む所（ほかの利用者がその間に入れ替える・名前を足す）
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// 無いルートを作った後、開く前
+        Created,
+        /// グループに開いたルートの許可を落とした後、もう一度調べる前
+        Closed,
+    }
+
+    #[cfg(test)]
+    type Hook = (Moment, Box<dyn FnOnce()>);
+
+    #[cfg(test)]
+    thread_local! {
+        /// このスレッドの準備が `Moment` に来たら 1 回呼ぶもの
+        pub(super) static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn reached(at: Moment) {
+        let hook = HOOK.with_borrow_mut(|h| h.take_if(|(m, _)| *m == at));
+        if let Some((_, f)) = hook {
+            f();
+        }
+    }
+
+    /// `dirfd` の下に `name` を 0700 で作る（あれば何もしない）
     fn mkdir_at(dirfd: RawFd, name: &CStr) -> io::Result<()> {
         // SAFETY: name は NUL 終端、dirfd は開いている fd
         if unsafe { libc::mkdirat(dirfd, name.as_ptr(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
         }
         Ok(())
     }
 
-    /// 開いた fd の（種類と許可のビット, 持ち主の uid）
-    fn mode_owner(fd: &OwnedFd) -> io::Result<(u32, u32)> {
-        // SAFETY: 書き込み先の stat はゼロで初期化した値、fd は開いている fd
+    /// 開いた fd の属性
+    fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+        // SAFETY: stat は整数だけの構造体で、全部 0 が正しい値
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd は開いている fd、st は書き込める stat
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((st.st_mode, st.st_uid))
+        Ok(st)
+    }
+
+    /// `dirfd` の中の `name` の属性（シンボリックリンクは辿らない）
+    fn stat_at(dirfd: RawFd, name: &CStr) -> io::Result<libc::stat> {
+        // SAFETY: stat は整数だけの構造体で、全部 0 が正しい値
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: dirfd は開いている fd、name は NUL 終端、st は書き込める stat
+        if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    /// `dirfd` の中の `name` を消す（`flags` は 0 か `AT_REMOVEDIR`。無くなっていれば消えたものとする）
+    fn unlink_at(dirfd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: dirfd は開いている fd、name は NUL 終端
+        if unsafe { libc::unlinkat(dirfd, name.as_ptr(), flags) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// 作ったディレクトリ・ファイルを降格先へ渡す（`acme::hand_over_created` と同じく fd で）
@@ -1402,48 +1680,30 @@ mod sys {
         Ok(())
     }
 
-    /// 親のディレクトリ（実体のパス）の全部の段が、root か実行の利用者の持ち物で、ほかの利用者が書けない（スティッキーの
-    /// ディレクトリは除く）。ほかの利用者がディレクトリを入れ替えられないこと
-    // 理由付き allow: 起動の準備だけ（層を作るとき。ワーカーの外）
-    #[allow(clippy::disallowed_methods)]
-    fn check_parents(path: &Path, uid: u32) -> Result<(), String> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("cannot read the working directory: {e}"))?
-                .join(path)
+    /// 親のディレクトリを 1 回だけ開く（途中のリンクは辿る）。`mkdirat` と `openat` を同じ親に対して行うため: パスで 2 回
+    /// 解決すると、途中のディレクトリに書けるほかの利用者が、その間に別の場所へ向けられる。`O_PATH` なので、中を読めない
+    /// 親（辿れるだけの許可）でもよい
+    fn open_parent(path: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: path は NUL 終端
+        let fd = unsafe {
+            libc::openat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
         };
-        let Some(parent) = abs.parent() else {
-            return Ok(());
-        };
-        let parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("cannot resolve the parent \"{}\": {e}", parent.display()))?;
-        for dir in parent.ancestors() {
-            let m = std::fs::metadata(dir)
-                .map_err(|e| format!("cannot inspect the parent \"{}\": {e}", dir.display()))?;
-            let (owner, mode) = (m.uid(), m.mode());
-            if owner != 0 && owner != uid {
-                return Err(format!(
-                    "the parent \"{}\" is owned by uid {owner}, who could replace the directory; use a parent owned by root or by uid {uid}",
-                    dir.display()
-                ));
-            }
-            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-                return Err(format!(
-                    "the parent \"{}\" is writable by other users",
-                    dir.display()
-                ));
-            }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
-        Ok(())
+        // SAFETY: openat が返した、ほかに持ち主の無い fd
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// 開けなかったディレクトリの理由（`O_DIRECTORY|O_NOFOLLOW` はリンクに ELOOP か ENOTDIR を返す。どちらかは
-    /// メッセージのためだけにリンクの属性で見分ける）
-    fn open_error(path: &Path, e: &io::Error) -> String {
+    /// 開けなかったルートの理由（`O_DIRECTORY|O_NOFOLLOW` はリンクに ELOOP か ENOTDIR を返す。どちらかはメッセージのため
+    /// だけに属性で見分ける）
+    fn open_error(path: &Path, parent: RawFd, name: &CStr, e: &io::Error) -> String {
         if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
-            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            if stat_at(parent, name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFLNK) {
                 return msg(
                     path,
                     "is a symbolic link; set disk_path to the directory itself",
@@ -1456,19 +1716,57 @@ mod sys {
         msg(path, format!("cannot open the directory: {e}"))
     }
 
-    pub(super) fn prepare(path: &Path, run_as: Option<(u32, u32)>) -> Result<Owned, String> {
+    /// 作ったばかりのディレクトリを開いた fd が、作ったものか確かめる（作ってから開くまでの間に、親に書けるほかの利用者が
+    /// 別のものへ入れ替えられる。確かめずに持ち主を変えると、入れ替えたものを実行の利用者へ渡してしまう）
+    pub(super) fn check_created(fd: &OwnedFd, creator: u32) -> io::Result<()> {
+        let st = stat_fd(fd)?;
+        if st.st_uid != creator || st.st_mode & 0o777 != 0o700 || !list_dir(fd)?.is_empty() {
+            return Err(io::Error::other(
+                "another user replaced it while veil created it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 層のルートを（リンクを辿らずに）開き、開いた fd で持ち主と許可のビットを確かめる。無ければ最後の段だけ 0700 で作る。
+    /// 親の持ち主と許可は見ない: k8s のボリューム（root の持ち物で 0777・グループが書ける）の下に置けなくなり、親に
+    /// 書ける利用者も、ここを通るディレクトリ（実行の利用者の持ち物で、ほかの利用者に開いていない）は作れない。
+    ///
+    /// 許可がちょうど [`FS_GROUP_MODE`] なら真も返す（呼び出し側が、中を調べてから 0700 に落とす）
+    fn open_root(path: &Path, run_as: Option<(u32, u32)>) -> Result<(OwnedFd, bool), String> {
         // SAFETY: 引数の無い読み取りだけの呼び出し
-        let uid = run_as.map_or_else(|| unsafe { libc::geteuid() }, |(u, _)| u);
-        let c = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| msg(path, "contains a NUL byte"))?;
+        let euid = unsafe { libc::geteuid() };
+        let uid = run_as.map_or(euid, |(u, _)| u);
+        let c_name = |s: &std::ffi::OsStr| {
+            CString::new(s.as_bytes()).map_err(|_| msg(path, "contains a NUL byte"))
+        };
+        let Some(name) = path.file_name() else {
+            return Err(msg(
+                path,
+                "does not end in the name of a directory; use a directory of its own",
+            ));
+        };
+        let name = c_name(name)?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => c_name(p.as_os_str())?,
+            _ => c_name(".".as_ref())?,
+        };
+        let parent = open_parent(&parent).map_err(|e| {
+            msg(
+                path,
+                format!(
+                    "cannot open the parent directory (veil creates only the last component): {e}"
+                ),
+            )
+        })?;
+        let parent = parent.as_raw_fd();
         let mut created = false;
-        let root = match open_dir(libc::AT_FDCWD, &c) {
+        let root = match open_dir(parent, &name) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                // 作る前に親を確かめる。作るのは最後の段だけ（root で作った 0700 の親は降格した利用者が辿れない）
-                check_parents(path, uid).map_err(|e| msg(path, e))?;
-                // SAFETY: c は NUL 終端
-                if unsafe { libc::mkdir(c.as_ptr(), 0o700) } == 0 {
+                // 作るのは最後の段だけ（root で作った 0700 の親は降格した利用者が辿れない）
+                // SAFETY: parent はこの関数の終わりまで開いている fd、name は NUL 終端
+                if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } == 0 {
                     created = true;
                 } else {
                     let e = io::Error::last_os_error();
@@ -1476,11 +1774,15 @@ mod sys {
                         return Err(msg(path, format!("cannot create the directory: {e}")));
                     }
                 }
-                open_dir(libc::AT_FDCWD, &c).map_err(|e| open_error(path, &e))?
+                #[cfg(test)]
+                reached(Moment::Created);
+                open_dir(parent, &name).map_err(|e| open_error(path, parent, &name, &e))?
             }
-            Err(e) => return Err(open_error(path, &e)),
+            Err(e) => return Err(open_error(path, parent, &name, &e)),
         };
         if created {
+            check_created(&root, euid)
+                .map_err(|e| msg(path, format!("cannot use the created directory: {e}")))?;
             hand_over(&root, run_as).map_err(|e| {
                 msg(
                     path,
@@ -1488,11 +1790,8 @@ mod sys {
                 )
             })?;
         }
-        let (mode, owner) =
-            mode_owner(&root).map_err(|e| msg(path, format!("cannot inspect: {e}")))?;
-        if mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(msg(path, "is not a directory"));
-        }
+        let st = stat_fd(&root).map_err(|e| msg(path, format!("cannot inspect: {e}")))?;
+        let (mode, owner) = (st.st_mode, st.st_uid);
         if owner != uid {
             return Err(msg(
                 path,
@@ -1501,7 +1800,8 @@ mod sys {
                 ),
             ));
         }
-        if mode & 0o077 != 0 {
+        let fs_group = mode & 0o7777 == FS_GROUP_MODE;
+        if mode & 0o077 != 0 && !fs_group {
             return Err(msg(
                 path,
                 format!(
@@ -1510,10 +1810,52 @@ mod sys {
                 ),
             ));
         }
-        if !created {
-            check_parents(path, uid).map_err(|e| msg(path, e))?;
+        Ok((root, fs_group))
+    }
+
+    /// kubelet が、`fsGroup` を付けたボリュームをマウントするたびに 0700 のディレクトリを変える形（グループの読み書きと
+    /// setgid を足す）。veil の作った `disk_path` が、Pod を作り直した後にこの形で見つかる
+    const FS_GROUP_MODE: u32 = 0o2770;
+
+    /// グループに開いたルート（[`FS_GROUP_MODE`]）を 0700 に落とす。ほかの許可は直さずに断る（書き間違えた `disk_path` の、
+    /// ほかの者が使っている許可を壊さない）
+    fn close_to_group(root: &OwnedFd) -> io::Result<()> {
+        // SAFETY: root は開いている fd
+        if unsafe { libc::fchmod(root.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        let lock = open_lock(&root, run_as).map_err(|e| msg(path, e))?;
+        if stat_fd(root)?.st_mode & 0o7777 != 0o700 {
+            return Err(io::Error::other("the file system did not change the mode"));
+        }
+        Ok(())
+    }
+
+    /// 中に層の作った形でない名前があれば断る
+    fn check_names(
+        path: &Path,
+        root: &OwnedFd,
+        dev: u64,
+        roots: &[(u64, u64)],
+    ) -> Result<(), String> {
+        match scan(root, dev, roots) {
+            Ok(None) => Ok(()),
+            Ok(Some(what)) => Err(msg(
+                path,
+                format!(
+                    "holds {what}; use a directory of its own, because veil deletes what an earlier start left in it"
+                ),
+            )),
+            Err(e) => Err(msg(path, format!("cannot list the directory: {e}"))),
+        }
+    }
+
+    /// 錠を取る（1 つのディレクトリを使う veil は 1 つ）
+    fn lock_root(
+        path: &Path,
+        root: &OwnedFd,
+        run_as: Option<(u32, u32)>,
+    ) -> Result<OwnedFd, String> {
+        let lock = open_lock(root, run_as).map_err(|e| msg(path, e))?;
         // SAFETY: lock は開いている fd
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = io::Error::last_os_error();
@@ -1529,7 +1871,66 @@ mod sys {
             }
             return Err(msg(path, format!("cannot lock \"{}\": {e}", at.display())));
         }
-        Ok(Owned { root, lock })
+        Ok(lock)
+    }
+
+    /// 全部の層のルートを開いて確かめ、錠を取る。順は、全部を開く → 全部の中を調べる → グループに開いたものを 0700 に
+    /// 落としてもう一度調べる（落とすまではグループの者が名前を足せた）→ 錠。
+    ///
+    /// 錠より前に断ったときに残り得るのは、無かったルートの空のディレクトリと、落とした許可だけ。錠で断ったときは、それまでの
+    /// 層の `.lock` のファイルも残る（次の起動はそのまま使う。錠は fd と一緒に外れる）
+    pub(super) fn prepare(
+        paths: &[PathBuf],
+        run_as: Option<(u32, u32)>,
+    ) -> Result<Vec<Owned>, String> {
+        let mut roots = Vec::with_capacity(paths.len());
+        let mut ids: Vec<(u64, u64)> = Vec::with_capacity(paths.len());
+        let mut open_to_group = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (root, fs_group) = open_root(path, run_as)?;
+            let st = stat_fd(&root).map_err(|e| msg(path, format!("cannot inspect: {e}")))?;
+            let id = (st.st_dev, st.st_ino);
+            // 書き方の違う同じディレクトリ（途中のリンク・同じ場所のマウント）は、開いた後の番号で分かる
+            if let Some(i) = ids.iter().position(|&x| x == id) {
+                return Err(msg(
+                    path,
+                    format!(
+                        "is the same directory as \"{}\"; write both the same way",
+                        paths[i].display()
+                    ),
+                ));
+            }
+            roots.push(root);
+            ids.push(id);
+            open_to_group.push(fs_group);
+        }
+        // ほかの層のルートの中に作った層も、全部を開いた後なので名前が見える
+        for ((path, root), (dev, _)) in paths.iter().zip(&roots).zip(&ids) {
+            check_names(path, root, *dev, &ids)?;
+        }
+        for (i, path) in paths.iter().enumerate() {
+            if !open_to_group[i] {
+                continue;
+            }
+            close_to_group(&roots[i])
+                .map_err(|e| msg(path, format!("cannot change mode 2770 to 0700: {e}")))?;
+            #[cfg(test)]
+            reached(Moment::Closed);
+            check_names(path, &roots[i], ids[i].0, &ids)?;
+            ftlog::warn!(
+                "{}",
+                msg(
+                    path,
+                    "was open to its group (mode 2770, which a Kubernetes fsGroup sets); veil changed it to 0700"
+                )
+            );
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for ((path, root), (dev, _)) in paths.iter().zip(roots).zip(ids) {
+            let lock = lock_root(path, &root, run_as)?;
+            out.push(Owned { root, dev, lock });
+        }
+        Ok(out)
     }
 
     /// 錠のファイル（`.lock`、0600）を開く（無ければ作って降格先へ渡す）
@@ -1569,8 +1970,9 @@ mod sys {
                 format!("cannot hand the lock file over to the user veil runs as: {e}")
             })?;
         }
-        let (mode, _) =
-            mode_owner(&fd).map_err(|e| format!("cannot inspect the lock file: {e}"))?;
+        let mode = stat_fd(&fd)
+            .map_err(|e| format!("cannot inspect the lock file: {e}"))?
+            .st_mode;
         if mode & libc::S_IFMT != libc::S_IFREG {
             return Err("the lock file is not a regular file".into());
         }
@@ -1650,8 +2052,51 @@ mod sys {
         f.write_all_at(data, off)
     }
 
-    /// ディレクトリの中の名前（`.`・`..` を除く）。fd を複製して読む（元の fd は閉じない）
-    fn list_dir(fd: &OwnedFd) -> io::Result<Vec<CString>> {
+    /// 名前の種類（シンボリックリンク・ソケットなどは `Other`）
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Kind {
+        Dir,
+        File,
+        Other,
+    }
+
+    /// ディレクトリの中の 1 つの名前
+    #[derive(Debug)]
+    pub(super) struct Name {
+        pub(super) name: CString,
+        /// 種類（`readdir` が教えないファイルシステムでは無い）
+        pub(super) kind: Option<Kind>,
+    }
+
+    impl Name {
+        /// 種類（`readdir` が教えなければ属性を読む）
+        fn kind(&self, dirfd: RawFd) -> io::Result<Kind> {
+            if let Some(k) = self.kind {
+                return Ok(k);
+            }
+            Ok(match stat_at(dirfd, &self.name)?.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => Kind::Dir,
+                libc::S_IFREG => Kind::File,
+                _ => Kind::Other,
+            })
+        }
+    }
+
+    /// ディレクトリの中の名前（`.`・`..` を除く）
+    fn list_dir(fd: &OwnedFd) -> io::Result<Vec<Name>> {
+        // SAFETY: libc の readdir は DIR だけを取り、有効な DIR に対して呼べる
+        unsafe { list_dir_with(fd, libc::readdir) }
+    }
+
+    /// [`list_dir`] の本体。fd を複製して読む（元の fd は閉じない）。`readdir` を受け取るのは、試験が途中の誤りを起こすため
+    /// （実物のファイルシステムでは起こせない）
+    ///
+    /// # Safety
+    /// `readdir` は、有効な `DIR` に対して呼ぶと、次に呼ぶまで有効な `dirent`（`d_name` は NUL 終端）か NULL を返すこと
+    pub(super) unsafe fn list_dir_with(
+        fd: &OwnedFd,
+        readdir: unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent,
+    ) -> io::Result<Vec<Name>> {
         // SAFETY: fd は開いているディレクトリの fd
         let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -1675,8 +2120,8 @@ mod sys {
             // 消さず、数えもしない）
             // SAFETY: このスレッドの errno を 0 にするだけ
             unsafe { *libc::__errno_location() = 0 };
-            // SAFETY: dir は有効な DIR。返る dirent は次の readdir まで有効
-            let ent = unsafe { libc::readdir(dir) };
+            // SAFETY: dir は有効な DIR。返る dirent は次の readdir まで有効（この関数の約束）
+            let ent = unsafe { readdir(dir) };
             if ent.is_null() {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() != Some(0) {
@@ -1684,12 +2129,26 @@ mod sys {
                 }
                 break;
             }
-            // SAFETY: d_name は NUL 終端
-            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            // SAFETY: ent は NULL でない有効な dirent で、d_name は NUL 終端。名前はアドレスだけを取って読む（dirent の実体は
+            // 名前の長さまでしか無いことがあり、宣言の長さの配列への参照を作ると、実体の外まで指す）
+            let (name, d_type) = unsafe {
+                (
+                    CStr::from_ptr((&raw const (*ent).d_name).cast()),
+                    (*ent).d_type,
+                )
+            };
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            out.push(name.to_owned());
+            out.push(Name {
+                name: name.to_owned(),
+                kind: match d_type {
+                    libc::DT_DIR => Some(Kind::Dir),
+                    libc::DT_REG => Some(Kind::File),
+                    libc::DT_UNKNOWN => None,
+                    _ => Some(Kind::Other),
+                },
+            });
         }
         // SAFETY: fdopendir が返した DIR（dup も閉じる）
         unsafe { libc::closedir(dir) };
@@ -1699,89 +2158,245 @@ mod sys {
         }
     }
 
-    /// `dirfd` の中の `name` の大きさ（シンボリックリンクは辿らない。調べられなければ 0）
-    fn size_at(dirfd: RawFd, name: &CStr) -> u64 {
-        // SAFETY: 書き込み先の stat はゼロで初期化した値、name は NUL 終端
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return 0;
-        }
-        st.st_size.max(0) as u64
+    fn is_hex(b: &[u8]) -> bool {
+        b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
     }
 
-    /// `dirfd` の中の `name` を消す。ディレクトリなら `depth` 段まで中を消してから消す（リンクは辿らない。期限を過ぎたら
-    /// やめる）。消せなかった分
-    fn remove_tree(dirfd: RawFd, name: &CStr, depth: u32, deadline: Option<Instant>) -> Left {
-        // SAFETY: name は NUL 終端、dirfd は開いている fd
-        if unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) } == 0 {
-            return Left::default();
+    /// 世代のディレクトリの名前の形（`live-<16 桁>`）
+    fn is_gen(n: &[u8]) -> bool {
+        n.len() == GEN_LEN && n.strip_prefix(b"live-").is_some_and(is_hex)
+    }
+
+    /// シャードのディレクトリの名前の形（2 桁）
+    fn is_shard(n: &[u8]) -> bool {
+        n.len() == 2 && is_hex(n)
+    }
+
+    /// 公開したファイル・書きかけの名前の形（`<16 桁>`・`.w-<16 桁>`）
+    fn is_body(n: &[u8]) -> bool {
+        let id = n.strip_prefix(b".w-").unwrap_or(n);
+        id.len() == 16 && is_hex(id)
+    }
+
+    /// ファイルシステムの作る `lost+found`（root の持ち物のディレクトリだけ）。触らない・数えない
+    pub(super) fn is_lost_found(n: &[u8], kind: Kind, owner: u32) -> bool {
+        n == b"lost+found" && kind == Kind::Dir && owner == 0
+    }
+
+    /// 層のルートの中を、層が作る形の名前だけ辿る（世代 → シャード → ファイル。シンボリックリンクは辿らない・別の
+    /// ファイルシステムへは降りない）。知らない名前には触らず、消せないものがあっても、消せるものは全部消す
+    struct Walk<'a> {
+        /// ルートの装置
+        dev: u64,
+        /// 層のルートの（装置, inode）。中にあれば、入れ子の層
+        roots: &'a [(u64, u64)],
+        /// 辿ったものを消す（真を返したらやめる）。`None` なら見るだけで、知らない名前を 1 つ見つけたらやめる
+        delete: Option<&'a dyn Fn() -> bool>,
+        /// 最初の、層の作った形でないもの
+        foreign: Option<String>,
+        /// 最初の、読めない・消せないもの
+        stuck: Option<Blocked>,
+    }
+
+    /// `at` の下の `name`（メッセージ。ルートからの名前）
+    fn below(at: &str, name: &CStr) -> String {
+        let name = name.to_string_lossy();
+        if at.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{at}/{name}")
         }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(libc::ENOENT) => return Left::default(),
-            Some(libc::EISDIR) if depth > 0 => {}
-            Some(libc::EISDIR) => {
-                return Left {
-                    dirs: true,
-                    ..Left::default()
-                }
-            }
-            _ => {
-                return Left {
-                    bytes: round_up(size_at(dirfd, name), PAGE),
-                    files: 1,
-                    dirs: false,
-                }
+    }
+
+    impl Walk<'_> {
+        fn done(&self) -> bool {
+            match self.delete {
+                Some(stop) => stop(),
+                None => self.foreign.is_some(),
             }
         }
-        let mut left = Left::default();
-        match open_dir(dirfd, name).and_then(|d| list_dir(&d).map(|names| (d, names))) {
-            Ok((sub, names)) => {
-                for child in &names {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        left.dirs = true;
-                        break;
+
+        fn foreign(&mut self, at: &str, why: &str) {
+            if self.foreign.is_none() {
+                self.foreign = Some(format!("{at:?}, {why}"));
+            }
+        }
+
+        fn stuck(&mut self, at: &str, e: &io::Error) {
+            if self.stuck.is_none() {
+                self.stuck = Some(Blocked::new(&format!("{at:?}"), e));
+            }
+        }
+
+        /// ルートの中の、錠・`keep`（この起動の世代）・`lost+found` のほか
+        fn root(&mut self, root: &OwnedFd, keep: &[u8]) -> io::Result<()> {
+            let fd = root.as_raw_fd();
+            for e in list_dir(root)? {
+                if self.done() {
+                    break;
+                }
+                let n = e.name.to_bytes();
+                if n == b".lock" || n == keep {
+                    continue;
+                }
+                let at = below("", &e.name);
+                match e.kind(fd) {
+                    Ok(Kind::Dir) if is_gen(n) => {
+                        self.dir(fd, &e.name, &at, true);
                     }
-                    left.add(remove_tree(sub.as_raw_fd(), child, depth - 1, deadline));
+                    Ok(kind)
+                        if stat_at(fd, &e.name)
+                            .is_ok_and(|st| is_lost_found(n, kind, st.st_uid)) => {}
+                    Ok(_) => self.foreign(&at, "which veil did not create"),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => self.stuck(&at, &e),
                 }
             }
-            Err(_) => left.dirs = true,
+            Ok(())
         }
-        if left.is_empty() {
-            // SAFETY: 同上
-            if unsafe { libc::unlinkat(dirfd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0
-                && io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
-            {
-                left.dirs = true;
+
+        /// 世代（`gen`。中はシャード）かシャード（中はファイル）の中と、中が空になったらそのもの。残ったものが無ければ真
+        fn dir(&mut self, parent: RawFd, name: &CStr, at: &str, gen: bool) -> bool {
+            let fd = match open_dir(parent, name) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+                Err(e) => {
+                    self.stuck(at, &e);
+                    return false;
+                }
+            };
+            // 開いた fd で確かめる（名前で確かめると、開くまでに入れ替わり得る）
+            match stat_fd(&fd) {
+                Ok(st) if st.st_dev != self.dev => {
+                    self.foreign(at, "which is on another file system");
+                    return false;
+                }
+                Ok(st) if self.roots.contains(&(st.st_dev, st.st_ino)) => {
+                    self.foreign(at, "which is the directory of another disk_path");
+                    return false;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.stuck(at, &e);
+                    return false;
+                }
+            }
+            let names = match list_dir(&fd) {
+                Ok(names) => names,
+                Err(e) => {
+                    self.stuck(at, &e);
+                    return false;
+                }
+            };
+            let dirfd = fd.as_raw_fd();
+            let mut clean = true;
+            for e in &names {
+                if self.done() {
+                    return false;
+                }
+                let n = e.name.to_bytes();
+                clean &= match e.kind(dirfd) {
+                    Ok(Kind::Dir) if gen && is_shard(n) => {
+                        self.dir(dirfd, &e.name, &below(at, &e.name), false)
+                    }
+                    Ok(Kind::File) if !gen && is_body(n) => match self.remove(dirfd, &e.name, 0) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            self.stuck(&below(at, &e.name), &err);
+                            false
+                        }
+                    },
+                    Ok(_) => {
+                        self.foreign(&below(at, &e.name), "which veil did not create");
+                        false
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(err) => {
+                        self.stuck(&below(at, &e.name), &err);
+                        false
+                    }
+                };
+            }
+            if !clean {
+                return false;
+            }
+            match self.remove(parent, name, libc::AT_REMOVEDIR) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.stuck(at, &e);
+                    false
+                }
             }
         }
-        left
+
+        /// 1 つ消す（見るだけなら何もしない）
+        fn remove(&self, dirfd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+            if self.delete.is_none() {
+                return Ok(());
+            }
+            unlink_at(dirfd, name, flags)
+        }
+    }
+
+    /// 層のルートの中に、層の作った形でない名前があれば 1 つ返す（何も消さない）。読めない世代は飛ばす（実行の利用者で
+    /// 読めなければ、層のスレッドが使い始めずに警告する）
+    pub(super) fn scan(
+        root: &OwnedFd,
+        dev: u64,
+        roots: &[(u64, u64)],
+    ) -> io::Result<Option<String>> {
+        let mut w = Walk {
+            dev,
+            roots,
+            delete: None,
+            foreign: None,
+            stuck: None,
+        };
+        w.root(root, b"")?;
+        Ok(w.foreign)
     }
 
     impl ThreadFs {
-        /// この起動の世代のディレクトリと 256 のシャードを 0700 で作る（層のスレッド。実行の利用者として）
-        pub(super) fn start(owned: Owned, gen: &[u8; GEN_LEN]) -> io::Result<ThreadFs> {
+        pub(super) fn new(owned: Owned) -> ThreadFs {
+            ThreadFs {
+                root: owned.root,
+                dev: owned.dev,
+                _lock: owned.lock,
+                gen: None,
+            }
+        }
+
+        /// この起動の世代のディレクトリと 256 のシャードを 0700 で作る（層のスレッド。実行の利用者として）。途中まで
+        /// 作って失敗した・一部を消された世代は、足りないものだけを作る
+        pub(super) fn make_gen(&mut self, gen: &[u8; GEN_LEN]) -> io::Result<()> {
             let g = gen_cstr(gen);
-            mkdir_at(owned.root.as_raw_fd(), as_cstr(&g))?;
-            let gen_fd = open_dir(owned.root.as_raw_fd(), as_cstr(&g))?;
+            mkdir_at(self.root.as_raw_fd(), as_cstr(&g))?;
+            let gen_fd = open_dir(self.root.as_raw_fd(), as_cstr(&g))?;
             for s in 0..=255u8 {
                 let mut n = [0u8; 3];
                 super::hex2(&mut n[..2], s);
                 mkdir_at(gen_fd.as_raw_fd(), as_cstr(&n))?;
             }
-            Ok(ThreadFs {
-                root: owned.root,
-                _lock: owned.lock,
-                gen: gen_fd,
-            })
+            self.gen = Some(gen_fd);
+            Ok(())
+        }
+
+        /// この起動の世代の fd（作っていなければ `NotFound`）
+        fn gen(&self) -> io::Result<RawFd> {
+            self.gen
+                .as_ref()
+                .map(AsRawFd::as_raw_fd)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
         }
 
         /// 書きかけ（`ab/.w-<16>`）を 0600 で作る。既にある名前（リンクを含む）には書かない
         pub(super) fn create_temp(&self, id: u64) -> io::Result<TempFile> {
             let rel = rel_temp(id);
+            let gen = self.gen()?;
             // SAFETY: rel は NUL 終端、gen は開いている fd
             let fd = unsafe {
                 libc::openat(
-                    self.gen.as_raw_fd(),
+                    gen,
                     as_cstr(&rel).as_ptr(),
                     libc::O_WRONLY
                         | libc::O_CREAT
@@ -1801,7 +2416,7 @@ mod sys {
         /// 書きかけの名前を公開の名前へ変える（同じシャードの中）
         pub(super) fn publish(&self, id: u64) -> io::Result<()> {
             let (from, to) = (rel_temp(id), rel_final(id));
-            let g = self.gen.as_raw_fd();
+            let g = self.gen()?;
             // SAFETY: 名前は NUL 終端、g は開いている fd
             if unsafe { libc::renameat(g, as_cstr(&from).as_ptr(), g, as_cstr(&to).as_ptr()) } != 0
             {
@@ -1810,46 +2425,52 @@ mod sys {
             Ok(())
         }
 
-        /// 書きかけを消す
+        /// 書きかけを消す（無くなっていてもよい）
         pub(super) fn unlink_temp(&self, id: u64) -> io::Result<()> {
-            let rel = rel_temp(id);
-            // SAFETY: rel は NUL 終端、gen は開いている fd
-            if unsafe { libc::unlinkat(self.gen.as_raw_fd(), as_cstr(&rel).as_ptr(), 0) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            unlink_at(self.gen()?, as_cstr(&rel_temp(id)), 0)
         }
 
-        /// ルートからの名前のファイルを消す
+        /// ルートからの名前のファイルを消す（無くなっていてもよい）
         pub(super) fn unlink(&self, name: &CStr) -> io::Result<()> {
-            // SAFETY: name は NUL 終端、root は開いている fd
-            if unsafe { libc::unlinkat(self.root.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            unlink_at(self.root.as_raw_fd(), name, 0)
         }
 
-        /// ルートの中の、錠とこの起動の世代のほかの名前を全部消す（3 段まで。リンクは辿らない）。消せなかったもの
-        /// （ルートを調べられなければ誤り）
-        pub(super) fn delete_old(&self, gen: &[u8; GEN_LEN]) -> io::Result<Vec<(CString, Left)>> {
-            let names = list_dir(&self.root)?;
-            let mut out = Vec::new();
-            for name in names {
-                let b = name.to_bytes();
-                if b == b".lock" || b == &gen[..] {
-                    continue;
-                }
-                let left = remove_tree(self.root.as_raw_fd(), &name, DEPTH, None);
-                if !left.is_empty() {
-                    out.push((name, left));
-                }
+        /// 前の世代（この起動の世代 `gen` のほか）を全部消す。`stop` が真を返したらやめる。残ったもの（消せない・読めない・
+        /// 層の作った形でない）があれば、それを 1 つ書いた誤り
+        pub(super) fn delete_old(
+            &self,
+            gen: &[u8; GEN_LEN],
+            stop: &dyn Fn() -> bool,
+        ) -> Result<(), Blocked> {
+            let mut w = self.walk(stop);
+            w.root(&self.root, gen)
+                .map_err(|e| Blocked::new("cannot list the directory", &e))?;
+            let foreign = |what| Blocked { what, errno: None };
+            if stop() {
+                return Err(foreign("stopped".to_owned()));
             }
-            Ok(out)
+            match w.foreign.map(foreign).or(w.stuck) {
+                Some(b) => Err(b),
+                None => Ok(()),
+            }
         }
 
-        /// ルートの中の `name` を（ディレクトリなら中も）消す。消せなかった分
-        pub(super) fn remove(&self, name: &CStr, deadline: Option<Instant>) -> Left {
-            remove_tree(self.root.as_raw_fd(), name, DEPTH, deadline)
+        /// この起動の世代を消す（`stop` が真を返したらやめる。残りは次の起動が消す）
+        pub(super) fn remove_gen(&self, gen: &[u8; GEN_LEN], stop: &dyn Fn() -> bool) {
+            let g = gen_cstr(gen);
+            let name = as_cstr(&g);
+            self.walk(stop)
+                .dir(self.root.as_raw_fd(), name, &name.to_string_lossy(), true);
+        }
+
+        fn walk<'a>(&self, stop: &'a dyn Fn() -> bool) -> Walk<'a> {
+            Walk {
+                dev: self.dev,
+                roots: &[],
+                delete: Some(stop),
+                foreign: None,
+                stuck: None,
+            }
         }
     }
 }

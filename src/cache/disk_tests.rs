@@ -1,4 +1,4 @@
-//! F-355 第 1 段: ディスクの層の試験（Linux）。
+//! F-355 第 1 段・第 1b 段: ディスクの層の試験（Linux）。
 //!
 //! 層は試験ごとに一時ディレクトリの下に作り、試験の終わりに止める（層のスレッドが fd を閉じる。1 つの試験が開いたままに
 //! する fd は、ルート・錠・世代のディレクトリと書きかけの数件だけ）。
@@ -10,8 +10,12 @@ use super::*;
 use crate::cache::key::CacheableMethod;
 use crate::cache::{CacheKey, CacheManager, CacheStorage, StoreLimits};
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::sync::atomic::AtomicBool;
+
+/// 層のスレッドを待つ上限。順序は知らせ（チャネル）で決まり、壊れたときに止まり続けないためだけの長さ
+const LONG: Duration = Duration::from_secs(300);
 
 /// 試験の上限（掃除・消し直しの間隔は長くして、試験が呼んだときだけ動かす）
 fn limits(max: u64) -> TierLimits {
@@ -19,8 +23,11 @@ fn limits(max: u64) -> TierLimits {
         max_bytes: max,
         threshold: 0,
         queue_max: QUEUE_MAX,
-        backoff: Duration::from_secs(60),
+        queue_jobs: QUEUE_JOBS,
+        // 試験の間に過ぎない長さ
+        backoff: Duration::from_secs(365 * 24 * 3600),
         retry: Duration::from_secs(3600),
+        retry_batch: RETRY_BATCH,
     }
 }
 
@@ -45,7 +52,7 @@ impl TestTier {
 
     /// 止めて一時ディレクトリを返す（同じディレクトリで次の層を起こす試験）
     fn into_dir(mut self) -> tempfile::TempDir {
-        assert!(self.t.stop(Instant::now() + Duration::from_secs(10)));
+        assert!(self.t.stop(Instant::now() + LONG));
         self.dir.take().unwrap()
     }
 }
@@ -59,7 +66,7 @@ impl std::ops::Deref for TestTier {
 
 impl Drop for TestTier {
     fn drop(&mut self) {
-        self.t.stop(Instant::now() + Duration::from_secs(10));
+        self.t.stop(Instant::now() + LONG);
     }
 }
 
@@ -121,17 +128,45 @@ fn body(n: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// 層のスレッドを、公開を受け取る先の中で止める（返した送り手を落とすまで）。列に溜まる様子を決まった順で見る
+fn hold(t: &'static DiskTier) -> mpsc::Sender<()> {
+    let mut w = t.begin(Some(1), u64::MAX).unwrap();
+    w.append(Bytes::from_static(b"x"), 0).unwrap();
+    let (entered, wait) = mpsc::channel();
+    let (gate, held) = mpsc::channel::<()>();
+    w.commit(move |_body| {
+        let _ = entered.send(());
+        let _ = held.recv();
+    });
+    wait.recv_timeout(LONG).unwrap();
+    gate
+}
+
+/// `root` に前の起動の世代（シャード 2 つ・公開したファイルと書きかけが 1 つずつ）を作る
+fn old_generation(root: &Path) -> PathBuf {
+    if !root.exists() {
+        mkdir(root, 0o700);
+    }
+    let old = root.join("live-00000000000000ab");
+    for d in [old.clone(), old.join("00"), old.join("01")] {
+        mkdir(&d, 0o700);
+    }
+    fs::write(old.join("00/0000000000000001"), body(5000, 1)).unwrap();
+    fs::write(old.join("01/.w-0000000000000002"), body(100, 2)).unwrap();
+    old
+}
+
 /// 本文を書いて公開する（受け取る先が受け取ったものを返す）
 fn put(t: &'static DiskTier, key: u64, data: &[u8], known: bool) -> Option<DiskBody> {
     let mut w = t.begin(known.then_some(data.len() as u64), key).ok()?;
     for c in data.chunks(3000) {
-        w.append(Bytes::copy_from_slice(c)).ok()?;
+        w.append(Bytes::copy_from_slice(c), 0).ok()?;
     }
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b);
     });
-    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+    rx.recv_timeout(LONG).unwrap()
 }
 
 /// ルートの下のディレクトリでない名前の全部（ルートからの名前。錠は除く）
@@ -218,7 +253,7 @@ fn files_are_0600_and_directories_0700() {
     }
     // 書きかけも 0600
     let mut w = t.t.begin(Some(10_000), 2).unwrap();
-    w.append(Bytes::from(body(4000, 2))).unwrap();
+    w.append(Bytes::from(body(4000, 2)), 0).unwrap();
     t.flush(false);
     let temp = t.gen_dir().join(format!("01/.w-{:016x}", w.id()));
     assert_eq!(mode_of(&temp), 0o600);
@@ -242,7 +277,8 @@ fn prepare_creates_the_directory_and_the_lock() {
     // 親は作らない
     let deep = dir.path().join("a/b");
     let e = refused(&deep, None);
-    assert!(e.contains("cannot resolve the parent"), "{e}");
+    assert!(e.contains("veil creates only the last component"), "{e}");
+    assert!(!dir.path().join("a").exists());
     drop(t);
 }
 
@@ -304,47 +340,315 @@ fn prepare_refuses_a_directory_of_another_user() {
     );
 }
 
+/// 親の許可は見ない（k8s の emptyDir は 0777、fsGroup の付いたボリュームはグループが書ける）。無ければ作り、あれば使う
 #[test]
-fn prepare_refuses_a_parent_writable_by_others() {
-    let dir = tempfile::tempdir().unwrap();
-    let parent = dir.path().join("p");
-    mkdir(&parent, 0o770);
-    let root = parent.join("c");
-    let want = format!(
-        "[route.cache] disk_path \"{}\": the parent \"{}\" is writable by other users",
-        root.display(),
-        parent.display()
-    );
-    // 無いディレクトリは作る前に、あるディレクトリは自分の検査の後に断る
-    assert_eq!(refused(&root, None), want);
-    assert!(!root.exists());
-    mkdir(&root, 0o700);
-    assert_eq!(refused(&root, None), want);
-    // スティッキーのディレクトリ（/tmp の形）は入れ替えられないので通す
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
-    drop(prepared(&root));
+fn prepare_accepts_a_parent_writable_by_others() {
+    for mode in [0o777, 0o2770, 0o750] {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("volume");
+        mkdir(&parent, mode);
+        let root = parent.join("c");
+        drop(prepared(&root));
+        assert_eq!(mode_of(&root) & 0o777, 0o700, "{mode:o}");
+        drop(prepared(&root));
+    }
 }
 
-/// 親が root でも実行の利用者でもない利用者の持ち物（その利用者がディレクトリを入れ替えられる）
+/// 途中の `..` は断る（何も作らない）
 #[test]
-fn prepare_refuses_a_parent_of_another_user() {
-    let (uid, gid) = uid_gid();
-    if uid == 0 {
-        // root では試験の一時ディレクトリが root の持ち物になり、ほかの利用者の親を作れない
-        eprintln!("F-355: not exercised as root");
-        return;
-    }
+fn prepare_refuses_parent_components() {
+    let dir = tempfile::tempdir().unwrap();
+    mkdir(&dir.path().join("a"), 0o700);
+    let path = dir.path().join("a/../c");
+    assert_eq!(
+        refused(&path, None),
+        format!(
+            "[route.cache] disk_path \"{}\": contains \"..\"; write the path of the directory itself",
+            path.display()
+        )
+    );
+    assert!(!dir.path().join("c").exists());
+}
+
+/// 作った直後に開いたものが作ったものでなければ、持ち主を変える前に断る（空でない・許可が違う・持ち主が違う）
+#[test]
+fn a_created_directory_is_checked_before_it_is_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    mkdir(&made, 0o700);
+    let fd = || OwnedFd::from(fs::File::open(&made).unwrap());
+    let (uid, _) = uid_gid();
+    assert!(sys::check_created(&fd(), uid).is_ok());
+    assert!(sys::check_created(&fd(), uid + 1).is_err());
+    fs::set_permissions(&made, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(sys::check_created(&fd(), uid).is_err());
+    fs::set_permissions(&made, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(made.join("x"), b"x").unwrap();
+    assert!(sys::check_created(&fd(), uid).is_err());
+}
+
+/// 準備が `at` に来たら `f` を 1 回呼ぶ（このスレッド）
+fn interrupt(at: sys::Moment, f: impl FnOnce() + 'static) {
+    sys::HOOK.with_borrow_mut(|h| *h = Some((at, Box::new(f))));
+}
+
+/// 作ってから開くまでの間に、途中のディレクトリを別の場所へのリンクに替えられても、別の場所のディレクトリを使わない
+/// （渡さない）。親は 1 回だけ開き、作るのも開くのも同じ親の下
+#[test]
+fn a_parent_swapped_while_creating_does_not_redirect_the_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
+    mkdir(&base.join("x"), 0o777);
+    mkdir(&base.join("other"), 0o700);
+    // 持ち主・許可・空であることの検査を通る、別の者のディレクトリ
+    let victim = base.join("other/proxy");
+    mkdir(&victim, 0o700);
+    let b = base.clone();
+    interrupt(sys::Moment::Created, move || {
+        fs::rename(b.join("x"), b.join("moved")).unwrap();
+        symlink(b.join("other"), b.join("x")).unwrap();
+    });
+    let t = match DiskTier::prepare(&base.join("x/proxy"), Some(uid_gid()), limits(1 << 20)) {
+        Ok(t) => t,
+        Err(e) => panic!("prepare: {e}"),
+    };
+    assert!(names_in(&victim).is_empty());
+    assert_eq!(
+        names_in(&base.join("moved/proxy")),
+        vec![".lock".to_owned()]
+    );
+    assert!(t.stop(Instant::now()));
+}
+
+/// 作ってから開くまでの間に、作ったディレクトリそのものを（ほかの検査は通る）別のものへ替えられたら断る
+#[test]
+fn a_directory_swapped_while_creating_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
+    let r = root.clone();
+    interrupt(sys::Moment::Created, move || {
+        fs::remove_dir(&r).unwrap();
+        old_generation(&r);
+    });
+    let e = refused(&root, None);
+    assert!(e.contains("another user replaced it"), "{e}");
+    assert_eq!(files_under(&root).len(), 2);
+    assert!(!root.join(".lock").exists());
+}
+
+/// kubelet が `fsGroup` で 0700 に足した形（ちょうど 02770）だけは 0700 に落として使う。ほかの許可は断り、変えない
+#[test]
+fn only_the_mode_a_kubernetes_fs_group_sets_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let set = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    for mode in [0o750, 0o755, 0o777, 0o770, 0o2775, 0o2750, 0o3770] {
+        set(mode);
+        let e = refused(&root, None);
+        assert!(
+            e.contains(&format!("mode {mode:04o} lets other users")),
+            "{e}"
+        );
+        assert_eq!(mode_of(&root), mode);
+    }
+    set(0o2770);
+    // 持ち主が違えば直さない
+    let (uid, gid) = uid_gid();
     let e = refused(&root, Some((uid + 1, gid)));
+    assert!(e.contains(&format!("owned by uid {uid}")), "{e}");
+    assert_eq!(mode_of(&root), 0o2770);
+    // 知らない名前があれば、許可にも触らない
+    fs::write(root.join("notes.txt"), b"user data").unwrap();
+    let e = refused(&root, None);
+    assert!(e.contains("holds \"notes.txt\""), "{e}");
+    assert_eq!(mode_of(&root), 0o2770);
+    fs::remove_file(root.join("notes.txt")).unwrap();
+    drop(prepared(&root));
+    assert_eq!(mode_of(&root), 0o700);
+}
+
+/// 許可を落とすまでの間にグループの者が足した名前も、落とした後にもう一度調べて断る
+#[test]
+fn names_added_before_the_mode_was_repaired_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o2770)).unwrap();
+    let r = root.clone();
+    interrupt(sys::Moment::Closed, move || {
+        fs::write(r.join("notes.txt"), b"user data").unwrap();
+    });
+    let e = refused(&root, None);
+    assert!(e.contains("holds \"notes.txt\""), "{e}");
+    assert!(root.join("notes.txt").exists());
+    assert!(!root.join(".lock").exists());
+}
+
+/// 層の作った形でない名前が 1 つでもあれば、名前を 1 つ書いて断り、何も消さず・作らない（書き間違えた `disk_path` の
+/// 中身を消さない）
+#[test]
+fn prepare_refuses_a_directory_with_names_veil_did_not_create() {
+    const GEN: &str = "live-00000000000000ab";
+    // (ルートからの名前, ディレクトリか)
+    let cases = [
+        ("notes.txt".to_owned(), false),
+        ("acme".to_owned(), true),
+        ("lost+found".to_owned(), false),
+        ("live-00000000000000AC".to_owned(), true),
+        ("live-00000000000000ac0".to_owned(), true),
+        ("live-00000000000000ac".to_owned(), false),
+        (format!("{GEN}/readme"), false),
+        (format!("{GEN}/02"), false),
+        (format!("{GEN}/0g"), true),
+        (format!("{GEN}/00/user.db"), false),
+        (format!("{GEN}/00/.w-000000000000000"), false),
+        (format!("{GEN}/00/0000000000000003"), true),
+    ];
+    for (name, is_dir) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("c");
+        old_generation(&root);
+        let before = files_under(&root);
+        let p = root.join(&name);
+        if is_dir {
+            mkdir(&p, 0o700);
+        } else {
+            fs::write(&p, b"user data").unwrap();
+        }
+        assert_eq!(
+            refused(&root, None),
+            format!(
+                "[route.cache] disk_path \"{}\": holds \"{name}\", which veil did not create; use a directory of \
+                 its own, because veil deletes what an earlier start left in it",
+                root.display()
+            )
+        );
+        assert!(p.exists(), "{name}");
+        assert!(!root.join(".lock").exists(), "{name}");
+        let after = files_under(&root);
+        assert!(before.iter().all(|f| after.contains(f)), "{name}");
+    }
+}
+
+/// 層の名前の形をしたリンクも層のものではない（辿らず、先も消さない）
+#[test]
+fn prepare_refuses_links_with_the_names_of_the_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    mkdir(&outside, 0o700);
+    fs::write(outside.join("0000000000000009"), b"k").unwrap();
+    for name in [
+        "live-00000000000000ac",
+        "live-00000000000000ab/02",
+        "live-00000000000000ab/00/0000000000000009",
+    ] {
+        let root = dir.path().join("c");
+        old_generation(&root);
+        symlink(&outside, root.join(name)).unwrap();
+        let e = refused(&root, None);
+        assert!(e.contains(&format!("holds \"{name}\", which veil")), "{e}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+    assert_eq!(fs::read(outside.join("0000000000000009")).unwrap(), b"k");
+}
+
+/// `lost+found` は root の持ち物のディレクトリだけを無視する
+#[test]
+fn only_the_lost_and_found_of_root_is_ignored() {
+    use sys::{is_lost_found, Kind};
+    assert!(is_lost_found(b"lost+found", Kind::Dir, 0));
+    assert!(!is_lost_found(b"lost+found", Kind::Dir, 1000));
+    assert!(!is_lost_found(b"lost+found", Kind::File, 0));
+    assert!(!is_lost_found(b"lost+found", Kind::Other, 0));
+    assert!(!is_lost_found(b"lost", Kind::Dir, 0));
+}
+
+/// ルートと別の装置のものは層のものではない（マウントを越えない。装置の番号をずらして見る）
+#[test]
+fn another_file_system_is_not_entered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let fd = OwnedFd::from(fs::File::open(&root).unwrap());
+    let dev = fs::metadata(&root).unwrap().dev();
+    assert_eq!(sys::scan(&fd, dev, &[]).unwrap(), None);
+    assert_eq!(
+        sys::scan(&fd, dev + 1, &[]).unwrap().as_deref(),
+        Some("\"live-00000000000000ab\", which is on another file system")
+    );
+}
+
+/// 書き方の違う同じディレクトリと、ほかの層の中の層を断る（名前が層の形をしていても）。別々のディレクトリは通す
+#[test]
+fn prepare_all_refuses_overlapping_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    mkdir(&base.join("a"), 0o700);
+    symlink(base.join("a"), base.join("alias")).unwrap();
+    let all = |names: &[&str]| {
+        let v: Vec<_> = names
+            .iter()
+            .map(|n| (base.join(n), limits(1 << 20)))
+            .collect();
+        DiskTier::prepare_all(&v, None).map(|t| {
+            t.iter().for_each(|t| assert!(t.stop(Instant::now())));
+            t.len()
+        })
+    };
+    let e = all(&["a/same", "alias/same"]).unwrap_err();
     assert!(
         e.contains(&format!(
-            "the parent \"{}\" is owned by uid {uid}, who could replace the directory",
-            fs::canonicalize(dir.path()).unwrap().display()
+            "is the same directory as \"{}\"",
+            base.join("a/same").display()
         )),
         "{e}"
     );
-    assert!(!root.exists());
+    let e = all(&["a/outer", "a/outer/inner"]).unwrap_err();
+    assert!(
+        e.contains("holds \"inner\", which veil did not create"),
+        "{e}"
+    );
+    let e = all(&["a/shaped/live-00000000000000ab", "a/shaped"]);
+    assert!(e.is_err(), "the parent of the first one does not exist");
+    let e = all(&["a/shaped", "a/shaped/live-00000000000000ab"]).unwrap_err();
+    assert!(
+        e.contains("which is the directory of another disk_path"),
+        "{e}"
+    );
+    assert_eq!(all(&["a/one", "a/two"]), Ok(2));
+}
+
+/// 途中の `readdir` の誤りを、終わりと読まない（読んだ分だけを返すと、残った名前を見落とす）
+#[test]
+fn a_readdir_error_is_not_the_end_of_the_directory() {
+    thread_local!(static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    /// 2 つ目の名前の代わりに誤りを返す
+    unsafe extern "C" fn fails_midway(dir: *mut libc::DIR) -> *mut libc::dirent {
+        if CALLS.replace(CALLS.get() + 1) == 0 {
+            // SAFETY: 呼び出し側が渡した有効な DIR
+            return unsafe { libc::readdir(dir) };
+        }
+        // SAFETY: このスレッドの errno を書くだけ
+        unsafe { *libc::__errno_location() = libc::EIO };
+        std::ptr::null_mut()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let fd = OwnedFd::from(fs::File::open(&root).unwrap());
+    // SAFETY: どちらも有効な DIR に対して readdir の約束を守る
+    let (whole, cut) = unsafe {
+        (
+            sys::list_dir_with(&fd, libc::readdir),
+            sys::list_dir_with(&fd, fails_midway),
+        )
+    };
+    let whole = whole.unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].name.to_bytes(), b"live-00000000000000ab");
+    assert_eq!(cut.unwrap_err().raw_os_error(), Some(libc::EIO));
+    assert_eq!(CALLS.get(), 2);
 }
 
 #[test]
@@ -397,86 +701,219 @@ fn a_second_tier_on_the_directory_is_refused_by_the_lock() {
 // 起動の掃除
 // ---------------------------------------------------------------------------
 
-/// 起動は前の世代・書きかけ・ほかの名前を消してから使えるようになる（リンクは辿らない）
+/// 起動は前の世代（公開したファイルと書きかけ）を消してから使えるようになる
 #[test]
-fn start_deletes_earlier_generations_and_leftovers() {
+fn start_deletes_earlier_generations() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
-    mkdir(&root, 0o700);
-    let old = root.join("live-00000000000000ab");
-    mkdir(&old, 0o700);
-    mkdir(&old.join("00"), 0o700);
-    mkdir(&old.join("01"), 0o700);
-    fs::write(old.join("00/0000000000000001"), body(5000, 1)).unwrap();
-    fs::write(old.join("01/.w-0000000000000002"), body(100, 2)).unwrap();
-    fs::write(root.join("stray"), b"x").unwrap();
-    fs::create_dir_all(root.join("straydir/a")).unwrap();
-    fs::write(root.join("straydir/a/f"), b"y").unwrap();
-    let outside = dir.path().join("outside");
-    mkdir(&outside, 0o700);
-    fs::write(outside.join("keep"), b"k").unwrap();
-    symlink(&outside, root.join("link")).unwrap();
+    old_generation(&root);
+    mkdir(&root.join("live-0123456789abcdef"), 0o700);
     let t = start(dir, limits(1 << 20));
     assert_eq!(
         names_in(&t.root()),
         vec![".lock".to_owned(), t.generation().to_owned()]
     );
     assert!(files_under(&t.root()).is_empty());
-    assert_eq!(fs::read(t.base().join("outside/keep")).unwrap(), b"k");
     assert_eq!(usage(&t), (0, 0, 0));
     assert_eq!(t.errors(Op::DeleteOld), 0);
 }
 
-/// 消せなかった前の世代の残りは数え（上限から引かれる）、消せるようになったら消して返す
+/// 前の世代を消してから新しい世代を作る（前の世代がディスクを埋めていても、消した空きで始められる）
 #[test]
-fn start_charges_what_it_cannot_delete_and_retries() {
+fn start_frees_the_disk_before_it_creates_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let t = prepared(&root);
+    t.inject(INJECT_FULL);
+    t.t.spawn(0).unwrap();
+    t.settle();
+    assert!(t.is_ready());
+    assert_eq!(t.errors(Op::Write), 0);
+    assert!(put(t.t, 1, &body(5000, 1), true).is_some());
+    drop(t);
+}
+
+/// 新しい世代を作れなければ使えるようにせず、新しい仕事が来なくても間隔ごとにやり直す
+#[test]
+fn start_retries_to_create_the_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    old_generation(&root);
+    let mut l = limits(1 << 20);
+    let t = prepared(&root);
+    t.inject(INJECT_MAKE_GEN);
+    t.t.spawn(0).unwrap();
+    t.settle();
+    assert_eq!(t.t.begin(Some(1), 1).err(), Some(Skip::NotReady));
+    assert_eq!((t.errors(Op::Write), t.errors(Op::DeleteOld)), (1, 0));
+    assert_eq!(names_in(&root), vec![".lock".to_owned()]);
+    t.flush(true);
+    assert!(t.is_ready());
+    drop(t);
+    l.retry = Duration::from_millis(1);
+    let t = TestTier {
+        t: match DiskTier::prepare(&root, None, l) {
+            Ok(t) => Box::leak(Box::new(t)),
+            Err(e) => panic!("prepare: {e}"),
+        },
+        dir: Some(dir),
+    };
+    let retried = t.on_retry();
+    t.inject(INJECT_MAKE_GEN);
+    t.t.spawn(0).unwrap();
+    // 1 回目は失敗、2 回目で使えるようになる（使えるようになったことも 1 回記録する）
+    assert_eq!(retried.recv_timeout(LONG), Ok(Duration::from_millis(1)));
+    assert_eq!(retried.recv_timeout(LONG), Ok(Duration::ZERO));
+    assert!(t.is_ready());
+    assert_eq!(t.errors(Op::Write), 1);
+    assert_eq!(t.notices("cannot create the directories").len(), 1);
+    assert_eq!(t.notices("is usable now").len(), 1);
+    assert!(tier(1 << 20).notices("is usable now").is_empty());
+}
+
+/// 同じ理由の失敗は 1 回だけ警告し、理由（操作か errno）が変わればもう 1 回警告する
+#[test]
+fn a_new_reason_is_warned_about_again() {
     if uid_gid().0 == 0 {
         eprintln!("F-355: not exercised as root");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
-    mkdir(&root, 0o700);
-    let old = root.join("live-00000000000000ab");
-    mkdir(&old, 0o700);
-    let shard = old.join("00");
-    mkdir(&shard, 0o700);
-    fs::write(shard.join("0000000000000001"), body(10_000, 1)).unwrap();
-    // 書けないシャード（中のファイルを消せない）
-    fs::set_permissions(&shard, fs::Permissions::from_mode(0o500)).unwrap();
-    let t = start(dir, limits(1 << 20));
-    assert_eq!(usage(&t), (12_288, 1, 0));
-    assert_eq!(t.orphan_bytes(), 12_288);
-    assert_eq!(t.errors(Op::DeleteOld), 1);
-    assert!(shard.join("0000000000000001").exists());
-    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+    let t = prepared(&root);
+    let deletes = || {
+        t.notices("cannot delete the files of an earlier start")
+            .len()
+    };
+    // 知らない名前（errno 無し）
+    fs::write(root.join("notes.txt"), b"user data").unwrap();
+    t.t.spawn(0).unwrap();
     t.flush(true);
-    assert_eq!(usage(&t), (0, 0, 0));
-    assert_eq!(t.orphan_bytes(), 0);
-    assert!(!old.exists());
+    t.flush(true);
+    assert_eq!((t.errors(Op::DeleteOld), deletes()), (3, 1));
+    // 読めないシャード（EACCES）
+    fs::remove_file(root.join("notes.txt")).unwrap();
+    let shard = old_generation(&root).join("00");
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
+    t.flush(true);
+    t.flush(true);
+    assert_eq!((t.errors(Op::DeleteOld), deletes()), (5, 2));
+    // 作れない（別の操作）
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+    t.inject(INJECT_MAKE_GEN);
+    t.flush(true);
+    assert_eq!(deletes(), 2);
+    assert_eq!(t.notices("cannot create the directories").len(), 1);
+    t.flush(true);
+    assert!(t.is_ready());
+    assert_eq!(t.notices("is usable now").len(), 1);
 }
 
-/// ルートを調べられないうちは使えるようにしない（数えていない前の世代の上に、新しい保存を重ねない）。調べられたら
-/// 消してから使えるようにする
+/// やり直しは、決まった回数の後は間隔を空ける（諦めはしない）
+#[test]
+fn retries_slow_down() {
+    assert_eq!(retry_slowdown(1), 1);
+    assert_eq!(retry_slowdown(RETRY_TRIES), 1);
+    assert_eq!(retry_slowdown(RETRY_TRIES + 1), RETRY_SLOWDOWN);
+    assert_eq!(retry_slowdown(u32::MAX), RETRY_SLOWDOWN);
+}
+
+/// 消せない・読めない前の世代が残る間は使わない（大きさの分からない残り物の上に保存すると、上限を超える）。消せる
+/// ものは消し、直ったら消し終えて使えるようにする
+#[test]
+fn start_stays_off_while_an_earlier_generation_remains() {
+    if uid_gid().0 == 0 {
+        eprintln!("F-355: not exercised as root");
+        return;
+    }
+    // 0o500: 中のファイルを消せないシャード、0: 中を読めないシャード
+    for mode in [0o500, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("c");
+        let old = old_generation(&root);
+        let shard = old.join("00");
+        fs::set_permissions(&shard, fs::Permissions::from_mode(mode)).unwrap();
+        let t = prepared(&root);
+        t.t.spawn(0).unwrap();
+        t.settle();
+        assert!(!t.is_ready(), "{mode:o}");
+        assert_eq!(t.t.begin(Some(1), 1).err(), Some(Skip::NotReady));
+        assert_eq!(t.errors(Op::DeleteOld), 1);
+        // 消せるものは消した。新しい世代は作っていない
+        assert_eq!(names_in(&old), vec!["00".to_owned()]);
+        assert_eq!(names_in(&root).len(), 2);
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+        t.flush(true);
+        assert!(t.is_ready(), "{mode:o}");
+        assert!(!old.exists());
+        assert_eq!(usage(&t), (0, 0, 0));
+    }
+}
+
+/// 準備の後に現れた知らない名前も消さない（あるうちは使わない）
+#[test]
+fn a_name_that_appears_after_the_checks_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let old = old_generation(&root);
+    let t = prepared(&root);
+    let (top, inner) = (root.join("notes.txt"), old.join("00/user.db"));
+    fs::write(&top, b"user data").unwrap();
+    fs::write(&inner, b"user data").unwrap();
+    t.t.spawn(0).unwrap();
+    t.settle();
+    assert!(!t.is_ready());
+    assert_eq!(
+        files_under(&root),
+        vec![
+            "live-00000000000000ab/00/user.db".to_owned(),
+            "notes.txt".to_owned()
+        ]
+    );
+    fs::remove_file(&top).unwrap();
+    fs::remove_file(&inner).unwrap();
+    t.flush(true);
+    assert!(t.is_ready());
+}
+
+/// ルートを調べられないうちは使えるようにしない。調べられたら消してから使えるようにする
 #[test]
 fn start_is_not_ready_until_the_directory_was_listed() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
-    mkdir(&root, 0o700);
-    fs::write(root.join("stray"), b"x").unwrap();
-    let mut t = prepared(&root);
-    t.dir = Some(dir);
+    let old = old_generation(&root);
+    let t = prepared(&root);
     t.inject(INJECT_DELETE_OLD);
     t.t.spawn(0).unwrap();
     t.settle();
     assert!(!t.is_ready());
     assert_eq!(t.t.begin(Some(1), 1).err(), Some(Skip::NotReady));
     assert_eq!(t.errors(Op::DeleteOld), 1);
-    assert!(root.join("stray").exists());
+    assert!(old.exists());
     t.flush(true);
     assert!(t.is_ready());
     assert!(files_under(&root).is_empty());
     assert!(put(t.t, 1, &body(10, 1), true).is_some());
+}
+
+/// 動いている層の下を運用者が消しても、シャード・世代を作り直して書き続ける
+#[test]
+fn directories_deleted_under_a_running_tier_are_created_again() {
+    let t = tier(1 << 20);
+    fs::remove_dir(t.gen_dir().join("00")).unwrap();
+    let a = put(t.t, 1, &body(5000, 1), true).unwrap();
+    assert_eq!(a.read_all().unwrap(), body(5000, 1));
+    fs::remove_dir_all(t.gen_dir()).unwrap();
+    assert!(a.open().is_err());
+    let b = put(t.t, 2, &body(5000, 2), true).unwrap();
+    assert_eq!(b.read_all().unwrap(), body(5000, 2));
+    assert_eq!(mode_of(&t.gen_dir()), 0o700);
+    assert_eq!(t.errors(Op::Write), 0);
+    // 運用者が消したファイルの予約も返る
+    drop((a, b));
+    t.settle();
+    assert_eq!(usage(&t), (0, 0, 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +922,8 @@ fn start_is_not_ready_until_the_directory_was_listed() {
 
 /// 多くのスレッドが同時に予約・書き込み・公開・やめる・落とす・書き込みの失敗を重ねても、予約の数は上限を一度も超えず
 /// （見張りのスレッドがずっと見る）、全部を落とせば 0 に戻り、ファイルも残らない
-// Reserve の断りの断言は複数のスレッドの予約が同時に残ることに（1 本ずつ順に走ると上限にまず届かない）、samples は見張りが CPU を貰えることに依る
+// スレッドがどう並んでも（1 本ずつ順に走っても）上限に届くように、始める前に上限の 3/4 を埋めておく。見張りが何回見られたかは
+// 問わない（一瞬の超過は `racing_reservations_never_pass_the_limit` が見る）
 #[test]
 fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
     let max = 1 << 20;
@@ -493,18 +931,23 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
     l.backoff = Duration::ZERO;
     let t = start(tempfile::tempdir().unwrap(), l);
     let tier = t.t;
+    let ballast: Vec<DiskBody> = (0..6)
+        .map(|k| put(tier, 1000 + k, &body(1 << 17, k as u8), true).unwrap())
+        .collect();
+    assert_eq!(t.used_bytes(), max / 4 * 3);
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
         let done = Arc::clone(&done);
         std::thread::spawn(move || {
-            let (mut bytes, mut files, mut samples) = (0u64, 0u64, 0u64);
-            while !done.load(Ordering::Relaxed) {
+            let (mut bytes, mut files) = (0u64, 0u64);
+            loop {
                 bytes = bytes.max(tier.used_bytes());
                 files = files.max(tier.used_files());
-                samples += 1;
+                if done.load(Ordering::Relaxed) {
+                    return (bytes, files);
+                }
                 std::hint::spin_loop();
             }
-            (bytes, files, samples)
         })
     };
     let workers: Vec<_> = (0..8u64)
@@ -528,7 +971,7 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
                     let step = 1 + (rng.next() % 40_000) as usize;
                     let complete = data
                         .chunks(step)
-                        .all(|c| wr.append(Bytes::copy_from_slice(c)).is_ok());
+                        .all(|c| wr.append(Bytes::copy_from_slice(c), 0).is_ok());
                     if !complete || rng.next().is_multiple_of(8) {
                         drop(wr);
                     } else {
@@ -536,7 +979,7 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
                         wr.commit(move |b| {
                             let _ = tx.send(b);
                         });
-                        if let Some(b) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                        if let Some(b) = rx.recv_timeout(LONG).unwrap() {
                             assert_eq!(b.len(), n as u64);
                             assert_eq!(b.read_all().unwrap(), data);
                             published += 1;
@@ -558,15 +1001,16 @@ fn concurrent_reservations_stay_within_the_limits_and_return_to_zero() {
         published += p;
         refused += r;
     }
+    drop(ballast);
     t.settle();
+    assert_eq!(t.queued_jobs(), 0);
     done.store(true, Ordering::Relaxed);
-    let (peak_bytes, peak_files, samples) = watcher.join().unwrap();
+    let (peak_bytes, peak_files) = watcher.join().unwrap();
     assert!(peak_bytes <= max, "peak {peak_bytes} > {max}");
     assert!(peak_files <= max / PAGE, "peak files {peak_files}");
-    assert!(samples > 1000, "{samples}");
     // 上限・同じキー・大きすぎる本文で断った書き込みも、公開した書き込みも十分にあった
     assert!(
-        published > 100 && refused > 10,
+        published > 20 && refused > 10,
         "published {published} refused {refused}"
     );
     assert!(t.skipped(Skip::Reserve) > 0 && t.skipped(Skip::TooLarge) > 0);
@@ -630,7 +1074,7 @@ fn refused_reservations_roll_back() {
     // 長さの分からない本文は書くときに予約する
     let mut w = t.t.begin(None, 101).unwrap();
     assert_eq!(usage(&t), (16 * PAGE, 9, 0));
-    assert_eq!(w.append(Bytes::from_static(b"x")), Err(Skip::Reserve));
+    assert_eq!(w.append(Bytes::from_static(b"x"), 0), Err(Skip::Reserve));
     drop(w);
     t.settle();
     assert_eq!(usage(&t), (16 * PAGE, 8, 0));
@@ -647,7 +1091,7 @@ fn refused_reservations_roll_back() {
 fn abort_releases_the_reservation_and_deletes_the_temp() {
     let t = tier(1 << 20);
     let mut w = t.t.begin(Some(10_000), 1).unwrap();
-    w.append(Bytes::from(body(6000, 1))).unwrap();
+    w.append(Bytes::from(body(6000, 1)), 0).unwrap();
     t.flush(false);
     let gen = t.generation().to_owned();
     assert_eq!(
@@ -712,18 +1156,18 @@ fn a_failed_write_that_cannot_be_deleted_stays_charged() {
     }
     let t = tier(1 << 20);
     let mut w = t.t.begin(Some(100_000), 1).unwrap();
-    w.append(Bytes::from(body(5000, 1))).unwrap();
+    w.append(Bytes::from(body(5000, 1)), 0).unwrap();
     t.flush(false);
     // 書けないシャード（名前を消せない。開いてある書きかけには書ける）
     let shard = t.gen_dir().join("00");
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o500)).unwrap();
     t.inject(INJECT_WRITE);
-    w.append(Bytes::from(body(10_000, 2))).unwrap();
+    w.append(Bytes::from(body(10_000, 2)), 0).unwrap();
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
-    assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(!rx.recv_timeout(LONG).unwrap());
     t.settle();
     assert_eq!(usage(&t), (16_384, 1, 0));
     assert_eq!(t.errors(Op::Unlink), 1);
@@ -737,19 +1181,122 @@ fn a_failed_write_that_cannot_be_deleted_stays_charged() {
 #[test]
 fn unlink_is_retried_without_new_jobs() {
     let mut l = limits(1 << 20);
-    l.retry = Duration::from_millis(20);
+    l.retry = Duration::from_millis(1);
     let t = start(tempfile::tempdir().unwrap(), l);
     let b = put(t.t, 1, &body(5000, 3), true).unwrap();
     let path = t.root().join(b.name());
+    let retried = t.on_retry();
     t.inject(INJECT_UNLINK);
     drop(b);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while t.used_files() != 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    retried.recv_timeout(LONG).unwrap();
     assert_eq!(usage(&t), (0, 0, 0));
     assert!(!path.exists());
     assert_eq!(t.errors(Op::Unlink), 1);
+}
+
+/// ファイルシステムが読み取り専用に変わって多くが消せないとき、1 巡の件数に上限があり、続けば間隔を空け、警告は 1 回だけ。
+/// 直れば、残りの全部を続けて消す
+#[test]
+fn unlinks_that_keep_failing_are_bounded_and_slow_down() {
+    let mut l = limits(1 << 20);
+    l.retry_batch = 3;
+    let retry = l.retry;
+    let t = start(tempfile::tempdir().unwrap(), l);
+    let bodies: Vec<DiskBody> = (0..7)
+        .map(|k| put(t.t, k, &body(5000, k as u8), true).unwrap())
+        .collect();
+    let retried = t.on_retry();
+    t.inject(INJECT_READ_ONLY);
+    drop(bodies);
+    t.settle();
+    assert_eq!(t.errors(Op::Unlink), 7);
+    for round in 1..=RETRY_TRIES + 2 {
+        t.flush(true);
+        let wait = retried.recv_timeout(LONG).unwrap();
+        assert_eq!(wait, retry * retry_slowdown(round), "{round}");
+        assert_eq!(t.errors(Op::Unlink), 7 + 3 * u64::from(round));
+    }
+    assert_eq!(usage(&t), (7 * 8192, 7, 0));
+    assert_eq!(t.notices("cannot delete a cached file").len(), 1);
+    // 直ったら、次の巡で始め、残りは間を置かずに（新しい仕事が来なくても）消す
+    t.heal(INJECT_READ_ONLY);
+    t.flush(true);
+    for _ in 0..3 {
+        assert_eq!(retried.recv_timeout(LONG), Ok(Duration::ZERO));
+    }
+    assert_eq!(usage(&t), (0, 0, 0));
+    assert!(files_under(&t.root()).is_empty());
+}
+
+/// 書き込みの誤りの後の間は、過ぎた後の次の誤りで始め直す（間の終わりを見た保存が、次の誤りの分を消さない）
+#[test]
+fn a_later_failure_starts_the_backoff_again() {
+    let mut l = limits(1 << 20);
+    l.backoff = Duration::from_secs(60);
+    let t = start(tempfile::tempdir().unwrap(), l);
+    assert!(t.enter_backoff(1000));
+    assert_eq!(t.not_backing_off(60_999), Err(Skip::Backoff));
+    assert_eq!(t.not_backing_off(61_000), Ok(()));
+    assert!(t.enter_backoff(61_000));
+    assert_eq!(t.not_backing_off(61_000), Err(Skip::Backoff));
+    // 使っていない間の誤りは、間を延ばすだけ（警告を重ねない）
+    assert!(!t.enter_backoff(61_001));
+    assert_eq!(t.not_backing_off(121_000), Err(Skip::Backoff));
+    assert_eq!(t.not_backing_off(121_001), Ok(()));
+}
+
+// ---------------------------------------------------------------------------
+// 列の上限
+// ---------------------------------------------------------------------------
+
+/// 仕事の数にも上限がある（小さい切れ端が続く本文でも、列そのものは大きくならない）
+#[test]
+fn the_queue_is_bounded_in_jobs() {
+    let mut l = limits(1 << 20);
+    l.queue_jobs = 6;
+    let t = start(tempfile::tempdir().unwrap(), l);
+    let gate = hold(t.t);
+    // 止めている公開が 1 つ
+    assert_eq!(t.queued_jobs(), 1);
+    let mut w = t.t.begin(None, 1).unwrap();
+    for _ in 0..3 {
+        w.append(Bytes::from_static(b"abc"), 0).unwrap();
+    }
+    assert_eq!(t.queued_jobs(), 6);
+    assert_eq!(w.append(Bytes::from_static(b"d"), 0), Err(Skip::Busy));
+    assert_eq!(t.t.begin(Some(1), 2).err(), Some(Skip::Busy));
+    assert_eq!((t.queued_jobs(), t.queued_bytes()), (6, 9));
+    // 終わりの分は始めるときに取ってあるので、溢れていてもやめられる
+    drop(w);
+    drop(gate);
+    t.settle();
+    assert_eq!(t.queued_jobs(), 0);
+    assert_eq!(usage(&t), (0, 0, 0));
+    // 断られた始まりは同じキーの印を残さない
+    assert!(put(t.t, 2, &body(10, 1), true).is_some());
+}
+
+/// 切れ端は、掴んでいる元の実体の大きさで数える
+#[test]
+fn the_queue_counts_the_memory_a_slice_keeps_alive() {
+    let mut l = limits(1 << 20);
+    l.queue_max = 100_000;
+    let t = start(tempfile::tempdir().unwrap(), l);
+    let gate = hold(t.t);
+    let before = t.queued_bytes();
+    let buf = Bytes::from(body(65_536, 1));
+    let mut w = t.t.begin(None, 1).unwrap();
+    w.append(buf.slice(..10), buf.len()).unwrap();
+    assert_eq!(t.queued_bytes() - before, 65_536);
+    assert_eq!(w.append(buf.slice(10..20), buf.len()), Err(Skip::Busy));
+    assert_eq!(t.queued_bytes() - before, 65_536);
+    // 言った大きさが本文より小さければ、本文の長さで数える
+    let mut w2 = t.t.begin(None, 2).unwrap();
+    w2.append(Bytes::from(body(100, 1)), 1).unwrap();
+    assert_eq!(t.queued_bytes() - before, 65_636);
+    drop((w, w2, gate));
+    t.settle();
+    assert_eq!((t.queued_jobs(), usage(&t)), (0, (0, 0, 0)));
 }
 
 // ---------------------------------------------------------------------------
@@ -763,14 +1310,16 @@ fn no_partial_file_is_ever_visible() {
     let data = body(20_000, 9);
     let mut w = t.t.begin(Some(20_000), 1).unwrap();
     let id = w.id();
-    w.append(Bytes::copy_from_slice(&data[..12_000])).unwrap();
+    w.append(Bytes::copy_from_slice(&data[..12_000]), 0)
+        .unwrap();
     t.flush(false);
     let shard = t.gen_dir().join(format!("{:02x}", id as u8));
     let temp = shard.join(format!(".w-{id:016x}"));
     let fin = shard.join(format!("{id:016x}"));
     assert!(temp.exists() && !fin.exists());
     assert_eq!(fs::metadata(&temp).unwrap().len(), 12_000);
-    w.append(Bytes::copy_from_slice(&data[12_000..])).unwrap();
+    w.append(Bytes::copy_from_slice(&data[12_000..]), 0)
+        .unwrap();
     let (tx, rx) = mpsc::channel();
     let (fin2, temp2, data2) = (fin.clone(), temp.clone(), data.clone());
     w.commit(move |b| {
@@ -782,7 +1331,7 @@ fn no_partial_file_is_ever_visible() {
         );
         let _ = tx.send((seen, b));
     });
-    let (seen, b) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (seen, b) = rx.recv_timeout(LONG).unwrap();
     assert_eq!(seen, (true, true, false, true));
     assert_eq!(b.unwrap().read_all().unwrap(), data);
 }
@@ -792,21 +1341,21 @@ fn no_partial_file_is_ever_visible() {
 fn a_wrong_length_is_not_published() {
     let t = tier(1 << 20);
     let mut w = t.t.begin(Some(10_000), 1).unwrap();
-    w.append(Bytes::from(body(6000, 1))).unwrap();
+    w.append(Bytes::from(body(6000, 1)), 0).unwrap();
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
-    assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(!rx.recv_timeout(LONG).unwrap());
     let w = t.t.begin(None, 2).unwrap();
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
-    assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(!rx.recv_timeout(LONG).unwrap());
     // 長さを超えて渡そうとすると断る
     let mut w = t.t.begin(Some(10), 3).unwrap();
-    assert_eq!(w.append(Bytes::from(body(11, 1))), Err(Skip::TooLarge));
+    assert_eq!(w.append(Bytes::from(body(11, 1)), 0), Err(Skip::TooLarge));
     drop(w);
     t.settle();
     assert_eq!(usage(&t), (0, 0, 0));
@@ -821,16 +1370,16 @@ fn a_body_with_a_refused_chunk_is_never_published() {
     l.queue_max = 8192;
     let t = start(tempfile::tempdir().unwrap(), l);
     let mut w = t.t.begin(None, 1).unwrap();
-    w.append(Bytes::from(body(100, 1))).unwrap();
-    assert_eq!(w.append(Bytes::from(body(9000, 2))), Err(Skip::Busy));
+    w.append(Bytes::from(body(100, 1)), 0).unwrap();
+    assert_eq!(w.append(Bytes::from(body(9000, 2)), 0), Err(Skip::Busy));
     // 同じ理由を返し続け、数えるのは 1 回だけ
-    assert_eq!(w.append(Bytes::from(body(100, 3))), Err(Skip::Busy));
+    assert_eq!(w.append(Bytes::from(body(100, 3)), 0), Err(Skip::Busy));
     assert_eq!((w.sent(), t.skipped(Skip::Busy)), (100, 1));
     let (tx, rx) = mpsc::channel();
     w.commit(move |b| {
         let _ = tx.send(b.is_some());
     });
-    assert!(!rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(!rx.recv_timeout(LONG).unwrap());
     t.settle();
     assert_eq!(usage(&t), (0, 0, 0));
     assert!(files_under(&t.root()).is_empty());
@@ -855,7 +1404,7 @@ fn create_never_writes_through_a_planted_name() {
     assert_eq!(t.errors(Op::Write), 2);
     t.settle();
     assert_eq!(usage(&t), (0, 0, 0));
-    // 置かれた名前は層のものではないので消さない（止めるときに世代ごと消す）
+    // 置かれた名前は、書けなかった書きかけの後始末では消さない
     assert!(planted.exists());
 }
 
@@ -934,12 +1483,12 @@ fn single_flight_and_skip_reasons() {
     );
     let mut w = t.t.begin(None, 6).unwrap();
     assert_eq!(
-        w.append(Bytes::from(vec![0u8; (1 << 20) / 8 + 1])),
+        w.append(Bytes::from(vec![0u8; (1 << 20) / 8 + 1]), 0),
         Err(Skip::TooLarge)
     );
     drop(w);
     let mut w = t.t.begin(None, 7).unwrap();
-    assert_eq!(w.append(Bytes::from(vec![0u8; 9000])), Err(Skip::Busy));
+    assert_eq!(w.append(Bytes::from(vec![0u8; 9000]), 0), Err(Skip::Busy));
     assert_eq!(w.sent(), 0);
     drop(w);
     assert_eq!(t.skipped(Skip::InFlight), 1);
@@ -979,8 +1528,8 @@ fn labels_and_settings() {
     let given = dir.path().join("./c/");
     let l = TierLimits::new(1 << 20, 65_536);
     assert_eq!(
-        (l.queue_max, l.backoff, l.retry),
-        (QUEUE_MAX, BACKOFF, RETRY)
+        (l.queue_max, l.queue_jobs, l.backoff, l.retry, l.retry_batch),
+        (QUEUE_MAX, QUEUE_JOBS, BACKOFF, RETRY, RETRY_BATCH)
     );
     let t = match DiskTier::prepare(&given, None, l) {
         Ok(t) => t,
@@ -1113,9 +1662,9 @@ fn stop_deletes_this_generation() {
     let t = tier(1 << 20);
     let b = put(t.t, 1, &body(5000, 1), true).unwrap();
     let mut w = t.t.begin(Some(100_000), 9).unwrap();
-    w.append(Bytes::from(body(40_000, 2))).unwrap();
+    w.append(Bytes::from(body(40_000, 2)), 0).unwrap();
     t.flush(false);
-    assert!(t.stop(Instant::now() + Duration::from_secs(10)));
+    assert!(t.stop(Instant::now() + LONG));
     assert_eq!(names_in(&t.root()), vec![".lock".to_owned()]);
     assert!(b.open().is_err());
     assert_eq!(t.t.begin(Some(1), 3).err(), Some(Skip::NotReady));
@@ -1126,28 +1675,91 @@ fn stop_deletes_this_generation() {
     assert_eq!(usage(&again), (0, 0, 0));
 }
 
-/// 期限を過ぎていれば消すのをやめて抜ける（残りは次の起動が消す）
+/// 期限を過ぎていれば消さずに抜ける（残りは次の起動が消す）
 #[test]
-fn stop_keeps_to_its_deadline() {
+fn stop_after_its_deadline_deletes_nothing() {
     let t = tier(1 << 20);
     let shard = t.gen_dir().join("00");
     for i in 0..2000 {
-        fs::write(shard.join(format!("planted-{i}")), b"x").unwrap();
+        fs::write(shard.join(format!("{i:016x}")), b"x").unwrap();
     }
     let gen = t.generation().to_owned();
-    let began = Instant::now();
     // 戻り値は問わない（高負荷では層のスレッドが猶予の間に抜けないことがある。終わったことは下の `into_dir` が確かめる）
     t.stop(Instant::now());
-    // 待たずに戻る。実時計の上限は、高負荷のせいでは越えない大きさにする
-    assert!(
-        began.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        began.elapsed()
-    );
     let dir = t.into_dir();
-    // スレッドが終わった後も、期限の後に消されたものは無い
     assert_eq!(names_in(&shard).len(), 2000);
     let next = start(dir, limits(1 << 20));
     assert!(!next.root().join(&gen).exists());
     assert_eq!(usage(&next), (0, 0, 0));
+}
+
+/// 層のスレッドが戻らない間も、期限（と猶予）の後に待たずに偽を返す
+#[test]
+fn stop_does_not_wait_for_a_busy_thread() {
+    let t = tier(1 << 20);
+    let gate = hold(t.t);
+    // 待ち続けるなら、門を開けるまで戻らない
+    assert!(!t.stop(Instant::now()));
+    drop(gate);
+    drop(t.into_dir());
+}
+
+/// 止め始めたら、列に残った書き込みはせずに落とす（止める時間が列の長さで決まらない）
+#[test]
+fn stop_drops_the_queued_writes() {
+    let t = tier(1 << 20);
+    let tier = t.t;
+    let gate = hold(tier);
+    let mut w = tier.begin(None, 1).unwrap();
+    for _ in 0..20 {
+        w.append(Bytes::from(body(100, 1)), 0).unwrap();
+    }
+    // 列の書き込みを 1 つでも始めれば、誤りとして数えられる
+    tier.inject(INJECT_CREATE | INJECT_WRITE);
+    let stop = std::thread::spawn(move || tier.stop(Instant::now() + LONG));
+    while !tier.stopping() {
+        std::thread::yield_now();
+    }
+    drop(gate);
+    assert!(stop.join().unwrap());
+    assert_eq!(t.errors(Op::Write), 0);
+    assert_eq!(names_in(&t.root()), vec![".lock".to_owned()]);
+    drop(w);
+}
+
+/// 層のスレッドが panic しても、新しい保存を断り、当たりは誤りになり（上流から取り直す）、錠が空いて、止めるのが待たない
+#[test]
+fn a_panic_on_the_tier_thread_turns_the_tier_off() {
+    let t = tier(1 << 20);
+    let b = put(t.t, 1, &body(5000, 1), true).unwrap();
+    let mut w = t.t.begin(None, 2).unwrap();
+    w.append(Bytes::from(body(100, 1)), 0).unwrap();
+    t.settle();
+    t.inject(INJECT_PANIC);
+    t.flush(false);
+    while !t.exited.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    assert!(!t.is_ready());
+    assert_eq!(t.t.begin(Some(1), 3).err(), Some(Skip::NotReady));
+    assert_eq!(w.append(Bytes::from_static(b"x"), 0), Err(Skip::NotReady));
+    assert_eq!(t.t.root.load(Ordering::Acquire), -1);
+    assert_eq!(t.notices("its thread panicked").len(), 1);
+    assert_eq!(b.open().unwrap_err().kind(), io::ErrorKind::NotFound);
+    // 終えられない書き込みは、受け取る先へ「無し」を渡す
+    let (tx, rx) = mpsc::channel();
+    w.commit(move |b| {
+        let _ = tx.send(b.is_some());
+    });
+    assert_eq!(rx.try_recv(), Ok(false));
+    drop(b);
+    // 期限が過ぎていても、終わったスレッドは待たない
+    assert!(t.stop(Instant::now()));
+    let gen = t.generation().to_owned();
+    // 同じディレクトリで次の層を起こせる（錠が空いている）。残った世代は次の起動が消す
+    let dir = t.into_dir();
+    assert!(dir.path().join("c").join(&gen).exists());
+    let next = start(dir, limits(1 << 20));
+    assert!(!next.root().join(&gen).exists());
+    assert!(put(next.t, 1, &body(10, 1), true).is_some());
 }

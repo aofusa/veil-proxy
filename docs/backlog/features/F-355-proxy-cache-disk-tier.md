@@ -1,7 +1,7 @@
 # F-355: プロキシのキャッシュのディスクの層を使えるようにする
 
-**状態: 第 1 段 実装済み（2026-12-22。層の核。Linux の試験のビルドだけにあり、データプレーンは B-494 の警告のまま〈`disk_path` を書いた
-ルートは警告してメモリに置く〉）。第 1b 段（核の直し。第 2 段の前）・第 2〜4 段は未着手（2026-12-07 起票。[B-494](../bugs/B-494-proxy-cache-storage-settings-not-applied.md)
+**状態: 第 1 段・第 1b 段 実装済み（2026-12-22。層の核と、配線する前の核の直し。Linux の試験のビルドだけにあり、データプレーンは B-494 の警告のまま〈`disk_path` を書いた
+ルートは警告してメモリに置く〉）。第 2〜4 段は未着手（2026-12-07 起票。[B-494](../bugs/B-494-proxy-cache-storage-settings-not-applied.md)
 の作業で、ディスクの層をデータプレーンに出さずに警告にしたので分けた）**
 
 設計の検討と決めたこと: `docs/artifacts/v0120-backlog/designs/F-355-design-proposal.md`（main f35b9751 を読んだ検討）と
@@ -43,7 +43,7 @@
 | 段 | 中身 | OS |
 |---|---|---|
 | 1（済み） | `src/cache/disk.rs` の層の核（準備の検査・錠・層のスレッド・予約・書き込みの仕事・`DiskBody`）、メモリの上限を厳密に。試験からだけ使う。[B-715](../bugs/B-715-cacheable-statuses-accepts-206.md) | 切り替え無し（B-494 の警告のまま） |
-| 1b | 第 1 段の核の直し（製品へ配線する前の条件。[下の節](#第-1b-段核の直し製品へ配線する前の条件)）。まだ試験のビルドだけ | 切り替え無し |
+| 1b | 第 1 段の核の直し（製品へ配線する前の条件。[下の節](#第-1b-段核の直し製品へ配線する前の条件)）。まだ試験のビルドだけ。実装済み | 切り替え無し |
 | 2 | Linux のデータプレーン（io_uring・epoll）: 取り込みの状態機械・早めの方針の確かめ・chunked の逐次の解き・PURGE の世代・`admit_disk`・HTTP/1.1（平文・kTLS・ユーザー空間の TLS）・HTTP/2・HTTP/3 の当たり・古いエントリの経路・誤りの扱い・起動の順・Landlock を fd で・seccomp の写しを全部見直す。ワーカーを塞がないファイルの送り方（静的配信も使えるところに置く。[B-714](../bugs/B-714-static-file-body-send-blocks-worker-on-cold-pages.md)）。決めたことの問 3 の計測 | Linux で有効 |
 | 3 | FreeBSD・OpenBSD・NetBSD・macOS・Windows を 1 つずつ（それぞれのゲスト・ホストで試験とセキュリティの E2E）。[B-717](../bugs/B-717-openbsd-unveil-rwc-dirs-created-root-owned.md) は OpenBSD と一緒 | OS ごと |
 | 4 | リロードの規則・検査の文・`veil -t`・メトリクス・`use_async_io`・ガイド（英日）・`examples/config.toml`・docs/dev の規則・B-494 の警告を消す | 全部 |
@@ -53,53 +53,119 @@
 
 ## 第 1b 段（核の直し。製品へ配線する前の条件）
 
-2026-12-22 の第 1 段の見直しの後に決めた（`F-355-decisions.md` の最後の節）。第 2 段で配線する前に、試験のビルドのまま 1 単位で直す。
-次の 1〜7 はどれもまだ直していない。上の「決めたこと」と食い違うところは、この節が優先する。
+2026-12-22 の第 1 段の見直しの後に決め（`F-355-decisions.md` の最後の節）、同じ日に直した。まだ試験のビルドだけで、製品の
+ビルドと要求の経路には何も足していない。上の「決めたこと」・下の「第 1 段で入れたもの」と食い違うところは、この節が優先する。
 
-1. **起動の掃除は、自分が作った名前だけを消す**。消すのは `live-<16 進 16 桁>` のディレクトリと、その中のシャードのディレクトリと、
-   層が作る形の名前（`<16 桁>`・`.w-<16 桁>`）だけで、`st_dev` が根と同じもの（マウントを越えない）。知らない名前が 1 つでもあれば、
-   何も消さずに準備で断る（文に名前を 1 つ出す）。例外は root の持ち物のディレクトリ `lost+found`（触らない・数えない）。
-   - 理由: 今は `.lock` と今の世代のほかの全部の名前を消すので、利用者のデータの入ったディレクトリ・ACME の状態のディレクトリ・
-     入れ子の層を `disk_path` に書き間違えると、中身が消える。
-2. **親（途中）のディレクトリの持ち主・権限の検査をやめる**（検討の 3.1 の「every ancestor owned by root or the runtime uid…」と、
-   5.2 の `the parent … is writable by other users` を取り下げる）。
-   - 代わりに、`disk_path` の最後の成分を `O_DIRECTORY|O_NOFOLLOW` で開き（リンクなら断る）、開いた fd の `fstat` で持ち主（実行時の
-     利用者）と `mode & 0o077 == 0` を確かめる。その後の操作は全部その fd から相対にする（パスを解決し直さない。`canonicalize` の
-     結果を安全の判定に使わない）。無ければ 0700 で作り、作った直後に同じ規則で開いて確かめる（root で作って渡すときは、fd で
-     空・root の持ち物・0700 を確かめてから `fchown`）。
-   - 層どうしの重なり（同じディレクトリを別の書き方で指す・入れ子）は、開いた根の（`st_dev`, `st_ino`）の一致と、1 の「知らない
-     名前で断る」で見つける。字面の検査（検討の 5.2 の入れ子・静的配信の根などとの重なり・`..`）は、設定の誤りを早く言うために残す
-     （`..` を断る検査はこの段で足し、ほかの文は第 4 段）。
-   - ガイドには「専用のサブディレクトリを指定する（例 `/var/cache/veil/proxy`。k8s ではマウントした場所の下）。veil が 0700 で
-     作る。veil が信用するのはそのディレクトリ自身だけで、親に書ける別の利用者はキャッシュを使えなくできる（中身は読めない・
-     差し替えられない）」と書く（第 4 段の文書）。
-   - 理由: k8s のボリューム（emptyDir は root・0777、fsGroup つきの PVC はグループ書き込み可）の下に置けない。配布の
-     `/var/cache/veil`（veil の持ち物・0750）の下も、veil と別の利用者（降格しない root を含む）で動かすと親の持ち主の検査で
-     置けない。1 と fd の規則があれば、親に書ける別の利用者にできるのはキャッシュを使えなくすることだけ。
-3. **順を「前の世代を消す → 新しい世代を作る」にする**。作るのに失敗したら（`ENOSPC`・`EDQUOT` など）`retry` の間隔でやり直す。
-   - 理由: 今は新しい世代を先に作り、失敗すると層は `STARTING` のまま前の世代も消さないので、前の世代がディスクを埋めていると
-     戻れない。
-4. **数えられない残り物があれば READY にしない**。読めない・消せない前の世代が残る間はその層を使わず、何が読めないかを警告に 1 回
-   出す。警告の文「they count against max_disk_size」は事実に合わせる。
-   - 理由: 今は中を読めないディレクトリ・深すぎるディレクトリを大きさに入れずに使い始めるので、`max_disk_size` を超え得る。
-5. **列の上限を、バイトと件数の両方で持つ**。1 件ごとの固定の費用を数えに入れるか、送る前にまとめる（ワーカーの側に確保を足さない
-   形で）。小さい切れ端が大きい実体を掴み続ける分も数える。
-   - 理由: 今の上限は本文のバイトだけなので、仕事の件数と、切れ端が掴む実体のメモリは上限の外にある。
-6. **層のスレッドの panic の後始末と `readdir` の誤りの試験**を足す。
-   - 理由: どちらも第 1 段に試験が無い。
+1. **起動の掃除は、自分が作った名前だけを消す**（`sys::Walk`・`sys::scan`）。消すのは `live-<16 進 16 桁>` のディレクトリと、その
+   中のシャード（2 桁のディレクトリ）と、その中の `<16 桁>`・`.w-<16 桁>` の普通のファイルだけで、開いた fd の `st_dev` が
+   ルートと同じもの。知らない名前（形が同じでも種類が違うもの・リンクを含む）が 1 つでもあれば、何も消さず、錠のファイルも作らずに
+   準備で断る: `holds "notes.txt", which veil did not create; use a directory of its own, because veil deletes what an earlier
+   start left in it`。例外は root の持ち物のディレクトリ `lost+found`。準備の後に現れた名前も消さない（消す側も同じ形の検査を
+   通る。あるうちは 4 で使わない）。
+   - 準備は前の世代の全部の名前を読む（`readdir` だけ。種類を教えないファイルシステムでは 1 つずつ `fstatat`）。普通に止めた後は
+     世代が残らないので、ファイルの数に比例する時間が掛かるのは異常終了の後の起動だけ（測っていない）。
+   - 同じファイルシステムの bind mount は `st_dev` が同じなので見分けない（形の合う名前の中だけの話）。
+2. **親の持ち主・権限を見ない**（`sys::open_root`）。親を `O_PATH|O_DIRECTORY` で 1 回だけ開き、`disk_path` の最後の成分は、
+   その fd の下で作り（`mkdirat`）、`O_DIRECTORY|O_NOFOLLOW` で開く（パスで 2 回解決すると、途中のディレクトリに書ける利用者が、
+   作ってから開くまでの間に別の場所へ向けられる）。開いた fd の `fstat` で持ち主（実行時の利用者）と `mode & 0o077 == 0` を確かめる。以後は全部その fd から相対。`canonicalize` は使わない。
+   - 無ければ最後の成分だけ 0700 で作り、開いた fd で、作った利用者の持ち物・0700・空であることを確かめてから（`check_created`）
+     降格先へ `fchown` し、同じ規則で確かめ直す。
+   - `..` のある `disk_path` は断る。
+   - 許可がちょうど 02770 で、持ち主が自分のときだけ、`fchmod` で 0700 に落として続ける（警告を 1 回）。kubelet が `fsGroup` を
+     付けたボリュームをマウントするたびに 0700 のディレクトリへ足す形で、直さないと Pod を作り直した後に起動を断る。ほかの許可
+     （0750・0755・0770・0777・02775 など）は、書き間違えた `disk_path` のほかの者の許可を壊さないように、今までどおり断る。
+     順は「全部の層の中を調べる → `fchmod` → `fstat` で確かめ直す → もう一度中を調べる → 錠」。実機の kubelet では確かめていない。
+   - 層どうしの重なりは、全部の層を開いてから見る（`DiskTier::prepare_all`。第 2 段はこれを 1 回だけ呼ぶ）: ルートの
+     （`st_dev`, `st_ino`）が同じなら断り、入れ子は 1 の知らない名前か、辿ったディレクトリの番号の一致で断る。
+   - ガイドに書くこと（第 4 段）: 専用のサブディレクトリを指定する（例 `/var/cache/veil/proxy`。k8s ではマウントした場所の下）。
+     veil が 0700 で作る。veil が信用するのはそのディレクトリ自身だけで、親に書ける別の利用者はキャッシュを使えなくできる（中身は
+     読めない・差し替えられない）。
+3. **前の世代を消してから新しい世代を作る**（`Worker::start`）。失敗したら `retry`（1 秒）の間隔でやり直し、60 回の後は 60 倍の
+   間隔にする（諦めない: 場所が空けば、起動し直さなくても使える）。使えるようになったら `info` を 1 回出す。途中まで作った世代は足りないものだけを作る。
+4. **残り物があれば READY にしない**。前の世代の読めないもの・消せないもの・知らない名前が 1 つでも残る間は使わず、消せるものは
+   消し、残ったものの名前と理由を、理由（操作と errno）ごとに 1 回だけ警告してやり直す。消せない残りを数えて使い始める形（第 1 段の `orphans`・
+   `orphan_bytes`）は消したので、使った量は、超えて数えることが無くなり、いつも上限の中。検討の 7 節のメトリクス
+   `veil_proxy_cache_disk_orphan_bytes` は出すものが無い（第 4 段で落とす）。
+5. **列の上限をバイトと件数の両方で持つ**。`Create`・`Append`・`Commit`・`Abort` を `queue_jobs`（16384）で数え、終わりの 1 つは始める
+   ときに一緒に取る（終わりは断れない）。`append(data, held)` の `held` は切れ端が掴む元の実体の大きさ（`Bytes` からは分からない
+   ので呼び出し側が言う）で、バイトは長さとの大きい方で数える。ワーカーの側に確保は足していない。`Unlink` は公開した
+   ファイル 1 つに 1 つなので、ファイルの数の上限の中。
+6. **試験**: 層のスレッドの panic（`a_panic_on_the_tier_thread_turns_the_tier_off`）、`readdir` の途中の誤り
+   （`a_readdir_error_is_not_the_end_of_the_directory`。誤りを返す `readdir` を渡す）、上の 1〜5。
 7. **小さな直し**:
-   - `usable` と `enter_backoff` が競うと backoff が消える（書き込みの誤りの直後でもディスクを使う）。
-   - `ThreadFs::start` が失敗すると準備で開いた fd（錠も）はそこで閉じるのに、`root` を -1 にするのは `Stop` を受けた後。順と
-     コメントを直す。
-   - `stop` は列に残った書き込みを全部してから止まる。期限つきにする（止める時間が列の長さで決まらないように）。
-   - 層の下を運用者が消したときは、シャードを作り直す（今は起動し直すまで書き込みが失敗し続ける）。
-   - 「本文を送る間は `Arc` を持つ」規則を票と docs/dev に書く（先に落とすと、fd が開いている間に予約が返り、上限より多くディスクを
-     使い得る）。
-   - 層のスレッドで落ちた `DiskBody` の扱いを検討（その場で消して返す）に合わせるか決める（今は自分の列へ入れるので、止める途中の
-     ものは消さずに次の起動に任せる）。
-   - `disk_path` の `..` を断る（検討の 5.2 にあるが、今は通る）。
+   - backoff は状態に混ぜず、終わりの時刻だけで持つ（戻す操作が無いので、同時に起きた次の誤りの分を消さない）。
+   - `ThreadFs` を作るのは失敗しない（世代を作るのは 3 の段で、fd と錠を持ったままやり直す）ので、`root` を -1 にするのは
+     スレッドが終わるときの 1 か所だけになった。
+   - この起動のファイルの消し直しも、1 巡の件数に上限（1024）があり、1 つも消せない巡が 60 回続けば 60 倍の間隔にする（読み取り
+     専用に変わったファイルシステムに何十万件が残ると、毎秒全部を試して層のスレッドが 1 コアを使い続けた）。警告は理由ごとに 1 回。
+     1 巡の全部を消せたら、残りは間を置かずに続ける。
+   - 層のスレッドが panic したら、`disk_path` の付いた 1 行を記録に出す。
+   - `stop` を呼んだ後は、列に残った仕事をせずに落とす（書いてもすぐ消す）。前の世代を消している途中でもやめる。
+   - 動いている層の下のシャード・世代を運用者が消したら、次の書き込みで作り直す。ルートそのもの（`disk_path`）を消したときは、
+     起動し直すまで書けない（パスを解決し直さない。10 秒ごとに 1 回試して失敗する）。
+   - **本文を送り終えるまで `Arc<DiskBody>` を持つ**（`DiskBody` のコメント）。開いた fd だけを残して先に落とすと、名前が消えて予約も
+     返るのに、ディスクの場所は fd を閉じるまで空かないので、上限より多く使い得る。第 2 段の送る側が守る。
+   - 層のスレッドで落ちた `DiskBody` は、今のまま列へ入れて後で消す（その場で消して返す形にしない）。その場で消すには、スレッドの fd と
+     消し直しの表をスレッドローカルに置いて借りる形が要る。止める途中のものは世代ごと消えるので、残らない。
+
+### 要るシステムコールと Landlock（第 2 段の配線のため）
+
+seccomp の一覧は、イメージの `docker/assets/security/seccomp.json`・`seccomp-epoll.json` と組み込みの `ALLOWED_SYSCALLS`
+（`src/security.rs`。x86_64・aarch64）。どちらにも在ることを読んで確かめた。
+
+| いつ・どこ | システムコール | 一覧 |
+|---|---|---|
+| 準備（起動のスレッド。組み込みの seccomp・Landlock の前） | `openat`（親は `O_PATH`）・`mkdirat`・`fchmod`（02770 を直すときだけ）・`fstat`・`fcntl(F_DUPFD_CLOEXEC)`・`lseek`・`getdents64`・`newfstatat` | イメージの 2 つに在る |
+| 準備（同じ） | `fchown`（root で作って渡すときだけ）・`flock` | **イメージの 2 つに無い**。組み込みの一覧は準備の後に掛かるので要らない |
+| 層のスレッド | `openat`・`mkdirat`・`unlinkat`・`renameat`・`pwrite64`・`fstat`・`statx`・`newfstatat`・`fcntl(F_DUPFD_CLOEXEC)`・`lseek`・`getdents64`・`close`・`futex` | 全部に在る |
+| 当たり（`DiskBody::open`） | `openat2`（無ければ `openat`）・`statx`・`close` | 全部に在る |
+
+- **第 2 段の宿題**: イメージの 2 つに `flock` を足さないと、その seccomp を掛けたコンテナで準備が断る（`fchown` は root で起動して
+  降格するときに要る）。新しい io_uring のオペコードは無い。
+- Landlock（ルートの fd で許す。ABI 1 で足りる）: `READ_FILE`・`READ_DIR`・`WRITE_FILE`・`MAKE_REG`・`MAKE_DIR`・`REMOVE_FILE`・
+  `REMOVE_DIR`。名前の変更は同じシャードの中なので `REFER` は要らず、切り詰めないので `TRUNCATE` も要らない。
+
+### 第 1b 段の試験と変異
+
+足した試験（`src/cache/disk_tests.rs`）: `prepare_accepts_a_parent_writable_by_others`・`prepare_refuses_parent_components`・
+`a_created_directory_is_checked_before_it_is_handed_over`・`prepare_refuses_a_directory_with_names_veil_did_not_create`・
+`prepare_refuses_links_with_the_names_of_the_tier`・`only_the_lost_and_found_of_root_is_ignored`・`another_file_system_is_not_entered`・
+`prepare_all_refuses_overlapping_directories`・`a_readdir_error_is_not_the_end_of_the_directory`・`start_deletes_earlier_generations`・
+`start_frees_the_disk_before_it_creates_anything`・`start_retries_to_create_the_generation`・`retries_slow_down`・
+`start_stays_off_while_an_earlier_generation_remains`・`a_name_that_appears_after_the_checks_is_not_deleted`・
+`directories_deleted_under_a_running_tier_are_created_again`・`a_later_failure_starts_the_backoff_again`・`the_queue_is_bounded_in_jobs`・
+`the_queue_counts_the_memory_a_slice_keeps_alive`・`stop_does_not_wait_for_a_busy_thread`・`stop_drops_the_queued_writes`・
+`a_panic_on_the_tier_thread_turns_the_tier_off`。独立の見直しの後に足した試験: `a_parent_swapped_while_creating_does_not_redirect_the_tier`・
+`a_directory_swapped_while_creating_is_refused`・`only_the_mode_a_kubernetes_fs_group_sets_is_repaired`・
+`names_added_before_the_mode_was_repaired_are_found`・`unlinks_that_keep_failing_are_bounded_and_slow_down`・
+`a_new_reason_is_warned_about_again`。消した試験は、取り下げた親の検査の 2 つと、消せない残りを数えて使う 1 つ。
+実時間に頼っていた 2 本（`unlink_is_retried_without_new_jobs`、`stop_keeps_to_its_deadline` → `stop_after_its_deadline_deletes_nothing`）は、
+層のスレッドの知らせと門（チャネル）で順を決める形にした。遅い機械で落ちる向きだった 2 本（`concurrent_reservations_…` の見張りの
+回数、`failed_writes_release_everything_and_back_off` の 60 秒）も直した。
+
+変異（書いていない行は `probe/f355s1b-mut-a`・`-b`、`full`。どれも赤。落ちた断言はログの行で確かめた）:
+
+| 変異 | 落ちた試験（断言） |
+|---|---|
+| ルートの知らない名前で断らない（1） | `prepare_refuses_a_directory_with_names_veil_did_not_create`・`prepare_refuses_links_with_the_names_of_the_tier`（断らなかった）・`prepare_all_refuses_overlapping_directories` |
+| 持ち主の検査を外す（2） | `prepare_refuses_a_directory_of_another_user`（持ち主の文でなく、錠のファイルを渡す段の誤りになった） |
+| 新しい世代を先に作る（3） | `start_frees_the_disk_before_it_creates_anything`（使えるようにならない）・`start_stays_off_while_an_earlier_generation_remains` |
+| 件数の上限を外す（5） | `the_queue_is_bounded_in_jobs`（`Busy` のはずが通った） |
+| 切れ端の元の大きさを数えない（5） | `the_queue_counts_the_memory_a_slice_keeps_alive`（65536 のはずが 10） |
+| `readdir` の誤りを終わりと読む（6） | `a_readdir_error_is_not_the_end_of_the_directory` |
+| スレッドが終わるときに `root` を -1 にしない（6） | `a_panic_on_the_tier_thread_turns_the_tier_off`（-1 のはずが 6） |
+| 作った後、親の fd でなくパスで開き直す（2。`probe/f355s1b-mut-c`） | `a_parent_swapped_while_creating_does_not_redirect_the_tier`（別の場所のディレクトリに錠のファイルを作った） |
+| 作ったものの検査（`check_created`）を呼ばない（2。`probe/f355s1b-mut-e`） | `a_directory_swapped_while_creating_is_refused`（断らなかった） |
+| グループ・その他に開いた許可を全部直す（2。`probe/f355s1b-mut-d`） | `only_the_mode_a_kubernetes_fs_group_sets_is_repaired`（0750 を断らなかった）・`prepare_refuses_a_mode_open_to_others` |
+| 止め始めても列の書き込みをする（7） | `stop_drops_the_queued_writes`（誤りの数 0 のはずが 1） |
+
+確かめていないこと: root で起動して降格する経路（`fchown`・root の `lost+found`）は、試験が root でないので関数ごとにしか見ていない。
+本物の満杯のディスク・別のファイルシステムのマウント（どちらも試験の注入・ずらした番号で見た）。性能。Linux 以外では層を
+コンパイルしない（第 1 段と同じ。第 3 段で OS ごとに足す）。
 
 ## 第 1 段で入れたもの（2026-12-22）
+
+準備の検査（親）・起動の掃除と残りの数え方・列の上限・試験の表の一部は、[第 1b 段](#第-1b-段核の直し製品へ配線する前の条件)で変わった。
 
 - **`src/cache/disk.rs` を作り直した**（前の `DiskCache`・`CacheManager::with_disk`・`insert_disk`・`evict_disk`・
   `CacheKey::to_path_components`・`CacheEntry::disk_path` は消した。`hit_body` のディスクの枝も消した）。**試験からしか
@@ -213,7 +279,7 @@
 - 等価な変異: 書きかけを作るときの `O_NOFOLLOW` を外す（`O_CREAT|O_EXCL` は最後の段のリンクを辿らず EEXIST になる）。
 - 未実施: `RESOLVE_NO_SYMLINKS` を外す（同一性の検査が通る同じ inode のリンクで見る試験 `open_refuses_a_symbolic_link` はある）、
   持ち主・親・錠の検査を外す（それぞれを断る試験はある）、`readdir` の誤りを終わりと読む（誤りを起こす手段が無く、試験も無い）、
-  層のスレッドの panic の後始末（試験が無い）。
+  層のスレッドの panic の後始末（試験が無い。どちらも第 1b 段で試験を足した）。
 
 ### `disallowed-methods` の 5 つに付けた `allow`（48 か所。呼び出しは 59 か所ほど）
 
@@ -239,7 +305,7 @@
 - データプレーンへの配線（第 2 段）、Linux 以外の OS（第 3 段）、リロードの規則・メトリクス・`veil -t`・文書（第 4 段）。
 - キャッシュしたエントリへの **Range**（キャッシュした 200 が Range の要求に全体の 200 を返すのは RFC 9110 が許す）と
   **HEAD**（上流へ行く）は F-355 に入れない。票も作らない（どちらも最適化）。
-- `readdir` の誤り（途中の誤りと終わりを errno で見分ける）と、層のスレッドの panic の後始末には試験が無い（第 1b 段で足す）。
+- `readdir` の誤り（途中の誤りと終わりを errno で見分ける）と、層のスレッドの panic の後始末の試験（第 1b 段で足した）。
 
 ## 決めていないこと
 
