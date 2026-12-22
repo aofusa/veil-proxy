@@ -217,6 +217,7 @@ pub struct CertCrlScope<'a> {
     pub issuer: &'a [u8],
     /// 主体（Name の DER の中身。この証明書が発行者として合うかを見る）
     pub subject: &'a [u8],
+    pub akid: Option<&'a [u8]>,
     /// subjectKeyIdentifier（この証明書の鍵の印。無ければ `None`）
     pub skid: Option<&'a [u8]>,
     /// cRLDistributionPoints（2.5.29.31）の `SEQUENCE OF DistributionPoint` の中身（拡張が無ければ `None`）
@@ -243,6 +244,7 @@ pub fn parse_cert_crl_scope(cert: &[u8]) -> Option<CertCrlScope<'_>> {
     let mut out = CertCrlScope {
         issuer,
         subject,
+        akid: None,
         skid: None,
         crldp: None,
     };
@@ -257,7 +259,10 @@ pub fn parse_cert_crl_scope(cert: &[u8]) -> Option<CertCrlScope<'_>> {
                 return None;
             };
             let (oid, value) = extension(ext)?;
-            let twice = if oid == OID_SKID {
+            let twice = if oid == OID_AKID {
+                out.akid = key_identifier(value)?;
+                false
+            } else if oid == OID_SKID {
                 out.skid.replace(der_only(value, 0x04)?).is_some()
             } else if oid == OID_CRLDP {
                 out.crldp.replace(der_only(value, 0x30)?).is_some()
@@ -417,7 +422,7 @@ pub fn crldp_matches(crldp: &[u8], idp_full_name: &[u8]) -> bool {
     let any_name = |names: &[u8]| {
         names.is_empty()
             || DerSeq(names).any(|n| match n {
-                Ok(n) => DerSeq(idp_full_name).flatten().any(|i| i == n),
+                Ok(n) => n.0 == 0x86 && DerSeq(idp_full_name).flatten().any(|i| i == n),
                 Err(()) => true,
             })
     };

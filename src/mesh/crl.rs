@@ -219,7 +219,7 @@ impl CrlVerifier {
     ) -> Option<&List> {
         let mut usable =
             self.lists.get(cert.issuer)?.iter().filter(|l| {
-                l.this_update <= now && l.same_key(issuer_skid) && l.covers(cert, is_ca)
+                l.this_update <= now && l.same_key(issuer_skid.and(cert.akid).or(cert.akid)) && l.covers(cert, is_ca)
             });
         let first = usable.next()?;
         if now < first.next_update {
