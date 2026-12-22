@@ -5,7 +5,8 @@ nightly の `quiche-lib` のジョブで関門にした）**
 
 ## 事象
 
-- `third_party/quiche` の lib の試験（`cargo test --lib --no-default-features --features aws-lc-sys`。1,231 件）は、veil の木
+- `third_party/quiche` の lib の試験（`cargo test --lib --no-default-features --features aws-lc-sys`。1,230 件。起票時の「1,231」は誤記で、当時の実行の
+  記録も 1,155 件通過・75 件失敗）は、veil の木
   （ddceb112 + B-695・B-700・B-708）で 75 件落ちる。B-695 より前の木でも同じ 75 件が落ちる。
   [README.veil.md](../../../third_party/quiche/README.veil.md) の 7 は「aws-lc で動かすと 0-RTT などの 75 件が当てる前から失敗
   する」とだけ書き、なぜ落ちるかは書いていない。
@@ -79,8 +80,9 @@ nightly の `quiche-lib` のジョブで関門にした）**
 | 試験の実行（1,236 件） | 約 15 秒 |
 | ジョブの全体（apt・toolchain・入力の用意を含む） | 約 83〜100 秒 |
 
-rust-cache が効くときの時間は測っていない（キャッシュは `ci.yml` の `quiche-lib` が main で保存してから効く。dev-check は
-保存しない）。aofish の WSL（2026-12-21、load average 20 前後）では空の target から 87 秒 + 実行約 10 秒。
+このジョブは rust-cache を使わない（`ci.yml`・nightly・dev-check とも。リポジトリの Actions のキャッシュが上限の
+10 GB に近く、足すと main のほかのジョブのキャッシュが追い出される。無しでも全体 1 分半ほど）。aofish の WSL
+（2026-12-21、load average 20 前後）では空の target から 87 秒 + 実行約 10 秒。
 
 ## upstream への覚え書き（送らない。この票だけ）
 

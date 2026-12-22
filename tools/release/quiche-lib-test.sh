@@ -27,15 +27,18 @@ die() {
   exit 1
 }
 
-prepare() {
-  local tmp crate name members=()
+# 本体はサブシェル（`( )`）で回す。取得・照合・展開のどこで抜けても（`set -e` の途中の終了を含む）、EXIT の
+# trap が一時ディレクトリを消す
+prepare() (
   tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
   crate="$tmp/quiche-$upstream_version.crate"
-  curl --fail --silent --show-error --location --retry 3 \
+  curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
     --output "$crate" "https://static.crates.io/crates/quiche/quiche-$upstream_version.crate"
   # 照合に失敗したら、何も取り出さずに失敗する
   echo "$upstream_sha256  $crate" | sha256sum --check --status ||
     die "the checksum of quiche-$upstream_version.crate does not match"
+  members=()
   for name in "${certs[@]}"; do
     members+=("quiche-$upstream_version/examples/$name")
   done
@@ -44,16 +47,16 @@ prepare() {
   for name in "${certs[@]}"; do
     cp "$tmp/quiche-$upstream_version/examples/$name" "$crate_dir/examples/$name"
   done
-  rm -rf "$tmp"
   cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
   echo "quiche-lib-test: prepared (certificates from quiche $upstream_version, Cargo.lock from the workspace)"
-}
+)
 
 run_tests() {
   local repeat="${1:-1}" i log
   [ "$#" -gt 0 ] && shift
   local filters=("$@")
-  if ! [[ "$repeat" =~ ^[0-9]{1,2}$ ]] || [ "$((10#$repeat))" -lt 1 ] || [ "$((10#$repeat))" -gt 50 ]; then
+  # 数字は列挙する（`[0-9]` の範囲は UTF-8 のロケールで全角の数字も通し、回数が 0 になる）
+  if ! [[ "$repeat" =~ ^[0123456789]{1,2}$ ]] || [ "$((10#$repeat))" -lt 1 ] || [ "$((10#$repeat))" -gt 50 ]; then
     die "repeat must be a number from 1 to 50"
   fi
   repeat="$((10#$repeat))"
@@ -61,6 +64,15 @@ run_tests() {
   log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/quiche-lib-test.log"
   cd "$crate_dir"
   cargo test "${args[@]}" --no-run
+  # 絞り込みの語のどれかが 1 件にも当たらないまま、ほかの語の試験だけで緑にしない（dev-check.sh と同じ）
+  local f n
+  for f in "${filters[@]}"; do
+    n="$(cargo test "${args[@]}" -- "$f" --list 2>/dev/null | grep -c ': test$' || true)"
+    if [ "${n:-0}" -lt 1 ]; then
+      die "filter '$f' matches no test"
+    fi
+    echo "quiche-lib-test: filter '$f' matches $n test(s)"
+  done
   i=1
   while [ "$i" -le "$repeat" ]; do
     echo "::group::quiche-lib-test: run $i of $repeat"

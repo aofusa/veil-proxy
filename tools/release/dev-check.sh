@@ -4,7 +4,8 @@
 # 入力は環境変数（IN_*）で受け取り、ここで検査してから cargo の引数にする。workflow の式（`${{ inputs.* }}`）を
 # シェルの文へ直接展開しないための入口で、検査を通らない入力では cargo を 1 度も呼ばない。
 #
-#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id）を `cache=<名前>` の形で標準出力へ出す
+#   dev-check.sh plan   入力を検査し、読むキャッシュの名前（ci.yml のジョブの id。使わないときは none）を
+#                       `cache=<名前>` の形で標準出力へ出す
 #   dev-check.sh run    入力を検査してから、cargo を 1 種類だけ回す
 #
 # 入力（どれも環境変数）:
@@ -107,17 +108,13 @@ if [ -n "$features" ]; then
 fi
 
 # 読むキャッシュ = 同じ種類のビルドを main で回している ci.yml のジョブの id（rust-cache の鍵の一部）。
-# 保存はしない（workflow の側で save-if: false）
+# 保存はしない（workflow の側で save-if: false）。`none` はキャッシュを使わない（workflow が rust-cache の段階を飛ばす）
 cache=test
-# rust-cache の workspaces の値。vendoring の quiche は workspace の外なので、その target を読む
-workspaces=". -> target"
 case "$command" in
   clippy) cache=clippy ;;
   doc) cache=docs ;;
-  quiche-lib)
-    cache=quiche-lib
-    workspaces=third_party/quiche
-    ;;
+  # ci.yml の quiche-lib はキャッシュを持たない（リポジトリのキャッシュの上限。無しでも 1 分半ほど）
+  quiche-lib) cache=none ;;
   *)
     if [[ ",$features" == *,mesh* ]]; then
       cache=mesh
@@ -131,7 +128,6 @@ if [ "$mode" = plan ]; then
   echo "dev-check: command=$command features=${features:-<default>} no_default_features=$no_default" \
     "target=${target:-<none>} filters=${#filters[@]} repeat=$repeat cache=$cache" >&2
   echo "cache=$cache"
-  echo "workspaces=$workspaces"
   exit 0
 fi
 

@@ -555,11 +555,9 @@ jobs:
       - name: Install build deps
         run: tools/release/apt-install.sh cmake nasm
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      # rust-cache の鍵が lock を読むので、入力の用意（lock の写し・証明書の取得）を先に置く
+      # rust-cache は置かない（リポジトリの Actions のキャッシュは上限に近く、足すとほかのジョブのものが追い出される。
+      # このジョブはキャッシュ無しでも全体で 1 分半ほど）
       - name: Prepare the vendored quiche tests
         run: tools/release/quiche-lib-test.sh prepare
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: third_party/quiche
       - name: Unit tests (vendored quiche, lib)
         run: tools/release/quiche-lib-test.sh test

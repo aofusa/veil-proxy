@@ -156,10 +156,18 @@ std::thread_local! {
 /// (tests only).
 #[cfg(all(test, feature = "aws-lc-sys"))]
 pub(crate) fn with_default_groups<T>(f: impl FnOnce() -> T) -> T {
+    // `f` がパニックしても旗を戻す（同じスレッドで走る後ろの試験へ残さない）
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DEFAULT_GROUPS.set(false);
+        }
+    }
+
     TEST_DEFAULT_GROUPS.set(true);
-    let out = f();
-    TEST_DEFAULT_GROUPS.set(false);
-    out
+    let _restore = Restore;
+    f()
 }
 
 impl Context {
