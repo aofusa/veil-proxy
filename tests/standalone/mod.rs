@@ -489,7 +489,15 @@ pub fn connect(port: u16) -> std::io::Result<TcpStream> {
 
 /// [`connect_once`] と同じ接続で、**期限で失敗したときだけ** 1 回やり直す（B-823）。拒否などほかの誤りはやり直さない
 /// （veil が落ちた・口が開いていないことを隠さない）。
+///
+/// Windows は閉じた番号への接続が拒まれるまで 2 秒ほどかかり、2 秒の期限では拒否が期限切れに化ける（拒まれることを
+/// 見込んだ `http1_get` がやり直して行を出した）。拒否を拒否として返すために、Windows では期限を 5 秒以上にする。
 pub fn connect_local(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let timeout = if cfg!(windows) {
+        timeout.max(Duration::from_secs(5))
+    } else {
+        timeout
+    };
     retry_connect_on_timeout(
         port,
         timeout,
