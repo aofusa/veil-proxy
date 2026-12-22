@@ -777,7 +777,7 @@ impl DiskWrite {
             reserved: self.reserved,
             // 途中の抜けた本文は、長さの分からないときも公開しない（長さ 0 は公開しない）
             len: match self.broken {
-                Some(_) => 0,
+                Some(_) => self.sent,
                 None => self.len.unwrap_or(self.sent),
             },
             key_hash: self.key_hash,
