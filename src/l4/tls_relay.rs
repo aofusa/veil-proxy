@@ -281,7 +281,7 @@ async fn client_to_upstream<C: RelayClient>(
                     .upstream_reset
                     .set(e.kind() == io::ErrorKind::ConnectionReset);
                 let _ = upstream.shutdown(std::net::Shutdown::Write);
-                return Ok(total);
+                return Err(Stop);
             }
         };
         buf.clear();
