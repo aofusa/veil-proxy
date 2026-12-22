@@ -107,16 +107,21 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   その feature の組でビルドするだけ）。`os=windows` でも `no_default_features` は要らない。
 - 「届いたものを veil が読み終えた後」を作る試験は、socketpair で相手が書き終えた合図を受けた後、veil の側の端の受信の列が
   空になるのを `MSG_PEEK` で待つ（`pool::idle_tls_test_util::wait_until_read`。待つ長さで決めない。B-769）。
+- `socketpair(AF_UNIX)` の偽の相手は、バッファが 8 KiB の OS（macOS・BSD）でも成り立つ形にする。相手が大きい塊を書く間に
+  veil も書くなら、読み取りを別のスレッドで回す（`upstream_mux` の試験の `B836Pumped`）。veil が先に閉じる筋書きでは、
+  相手の書き込みの `EPIPE`・`ECONNRESET` を失敗にしない（B-836）。
 - Wasm のエンジンを試験で作るときは、素の `wasmtime::Config`・`Engine::default()` から作って非同期の呼び出し（ファイバー）を
   使わない。`ModuleRegistry::test_engine`（製品と同じ設定）か `build_conformance_test_engine`（ホスト関数だけを見る最小の
   設定。OpenBSD では Pulley と `MAP_STACK` のスタックを入れる）を使う。素の設定のファイバーは、OpenBSD では切り替えた所で
   SIGSEGV になり、単体試験のバイナリごと落ちる（結果の行が出ず、その後ろの試験は 1 本も走らない。B-52・B-634・B-828）。
+  守りは 2 つ（B-829）: `clippy.toml` の `disallowed-methods`（`Config::new`）と `tools/lint/check-wasmtime-engine.py`（`Config::default`・`Engine::default` と、clippy の allow の範囲の中・`fuzz/`・独立のクレート・`tools/` も見る）。ファイバーを使わない所は、理由つきのコメント `// wasmtime-plain-engine-ok: <理由>` を同じ行か直前の行に置く（`Config::new` には理由つきの `allow` も要る）。
 - BSD のゲストの段の合否は、段の戻り値でなく、集計の行（`ok=`・`bad=`）と `test result` の行の有無で見る。試験のバイナリが
   信号で落ちると `error: test failed, to rerun pass --lib` だけが出る。その時は、終わっていなかった試験（`-- --list` の一覧と、
   結果の出た試験の差）の先頭の数本を `--exact` で 1 本ずつ回すと、数分で特定できる（B-828）。
 - OpenBSD のゲストで、動いているプロセスに lldb を付けない（付けた所で相手が落ちる）。コアを読むデバッガ（egdb）を試験と
   並べて回さない（ゲストが 10 分以上応答しなくなった）。ゲストへ複数行の台本を `bsd-vm.sh run` の引数で渡さない
   （OpenBSD の ksh が引用を読めない。1 行の base64 にして送り、ゲストの中でファイルに戻して回す）。
+  egdb はつながるがスタックは読めない。眠っている場所は `ps -H -o tid,stat,wchan`、接続は `fstat -p` と `netstat -an` で見る（B-823）。
 - 秘密が誤りの文・ログに写らないことを確かめる試験では、秘密の代わりの値を `veil-b<票の番号>-marker` の形にする
   （gitleaks の許可に入っている）。`secret = "…"`・`token: …` の形に、それらしい長い値を書くと、nightly の gitleaks が落ちる。
 - 試験の中の作り物の PEM（`-----BEGIN … PRIVATE KEY-----`）は、ソースの字面がその形にならないように書く（1 文字を `\x4b` の
@@ -251,6 +256,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 自己完結型 E2E の起動の待ちは、ポートが開いたら終わる待ちにして期限を長めに取る（Proxy-Wasm のモジュールを読む構成は
   `WASM_STARTUP`。NetBSD・OpenBSD は常に Pulley で読み込みが遅い。B-637）。起動のログの行はポートが開いた後にロガーのスレッドが
   書くので、ログの行を確かめるときは `wait_until` で待つ（ポートが開いた直後に 1 度だけ読まない。B-638）。
+- E2E の生のクライアントは `standalone::connect(port)`（期限を指定するなら `connect_local`）を使う。期限なしのブロッキングの
+  `TcpStream::connect` を足さない。起動・停止の待ちと、拒まれる・つながらないことを確かめる所は `connect_once`（やり直さない）。
 - クライアントが閉じた HTTP/3 接続の後始末（アクセスログの行・メトリクス）を待つ試験は、veil が接続を片付ける時刻で上限を決める。
   CONNECTION_CLOSE を受けたら draining（3×PTO。混んだ機械では RTT の標本で数秒）の後、取りこぼしたらアイドルの期限（既定 30 秒）の
   後なので、その試験だけ `[http3] max_idle_timeout` を短くして待ちをそれより長く取り、要求の間はクライアントの PING で保つ（B-678）。
