@@ -40,9 +40,12 @@
   cRLIssuer・相対の名前・壊れた配布点）は選び、rustls-webpki に断らせる。黙って外すと、古い範囲の広い失効リストで失効した証明書が
   通る（`x509_san::crldp_matches`）。鍵は失効リストの authority key id を**発行者の証明書の** subject key id と比べる。検査する
   証明書の authority key id は使わない。rustls-webpki が対応を決められない IDP（URI が無い・相対の名前）は適用の時に断る。
-  rustls-webpki を上げて URI 以外の名前にも対応したら、この断りを見直す（F-379）。
-- 署名を確かめる前に、相手が大きさを決められる突き合わせをしない（握手の検証はワーカーの上で直に走る）。CRL 配布点が 1 KiB を
-  超える証明書は、連鎖の署名を確かめてから突き合わせる（`mesh::crl::MAX_UNVERIFIED_CRLDP`。F-379）。
+  rustls-webpki を上げて URI 以外の名前にも対応したら、この断りを見直す（F-379）。名前どうしは
+  `x509_san::names_may_match` で比べる（BoringSSL の `X509_NAME_cmp` は文字列の型・ASCII の大文字と小文字・空白を揃える。バイトの
+  一致で外すと、符号化の違う新しい失効リストを見落とす）。発行者の名前の符号化が違う失効リストは、適用の時に中身の無い印
+  （`List::crl` が `None`）として相手の表にも入れ、それを選んだら断る。rustls-webpki は名前をバイトで比べるので渡せない（B-776）。
+- 署名を確かめる前に、相手が大きさを決められる突き合わせをしない（握手の検証はワーカーの上で直に走る）。示された証明書の CRL 配布点の
+  合計が 1 KiB を超えたら、連鎖の署名を確かめてから突き合わせる（`mesh::crl::MAX_UNVERIFIED_CRLDP`。F-379・B-776）。
 - メッシュの TLS のセッションの再開は信頼の世代（`mesh::identity::trust_generation`）に結ぶ。信頼アンカー・失効リストの中身を
   変える適用は `set_roots` を通す（世代を進める）。受け側の rustls の設定は `identity::server_config` で作り（`TrustBoundServerSessions`）、
   送り側は `UpstreamTls::config` で取る（`tcp`・`h1`・`h2`・`transport` を接続に直接使わない）。受け口の TLS のハンドシェイクの
