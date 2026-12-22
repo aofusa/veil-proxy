@@ -214,7 +214,7 @@ pub(crate) use self::register_read as register_read_hinted;
 pub(crate) fn disown_read_event(fd: RawFd) {
     let _ = FD_TABLE.try_with(|t| {
         if let Some(rec) = t.borrow_mut().get_mut(fd) {
-            rec.read_hint_off |= rec.armed & READ != 0;
+            rec.read_hint_off |= false;
         }
     });
 }
