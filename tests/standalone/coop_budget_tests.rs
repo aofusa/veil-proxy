@@ -259,6 +259,7 @@ fn spawn_server(dir: &std::path::Path, upstream: Option<u16>) -> (VeilProcess, P
     std::fs::write(www.join("big.bin"), vec![b'f'; BIG]).unwrap();
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str("\n[http2]\nmax_concurrent_streams = 512\n");
     config.push_str(PING_ROUTE);
     config.push_str(&format!(
         r#"
