@@ -433,18 +433,19 @@ type CommonTls = (
 
 /// 共通の TLS 設定から（自分の証明書の名前・信頼アンカーの名前・SAN の条件・貸し出し）。
 fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
-    // 参照された秘密（ゲートウェイの credentialName・DestinationRule の credentialName 等）を SDS で購読する
+    // 参照された秘密（ゲートウェイの credentialName・DestinationRule の credentialName 等）を SDS で購読し、
+    // 準備の判定で待つ参照として集める（B-706）
     for sc in &c.tls_certificate_sds_secret_configs {
-        crate::mesh::envoy::sds::want(&sc.name);
+        crate::mesh::envoy::sds::reference(sc);
     }
     use p::common_tls_context::ValidationContextType as V0;
     match &c.validation_context_type {
         Some(V0::CombinedValidationContext(cv)) => {
             if let Some(s) = &cv.validation_context_sds_secret_config {
-                crate::mesh::envoy::sds::want(&s.name);
+                crate::mesh::envoy::sds::reference(s);
             }
         }
-        Some(V0::ValidationContextSdsSecretConfig(s)) => crate::mesh::envoy::sds::want(&s.name),
+        Some(V0::ValidationContextSdsSecretConfig(s)) => crate::mesh::envoy::sds::reference(s),
         _ => {}
     }
     let cert = c
@@ -2010,6 +2011,7 @@ mod tests {
                     default_validation_context: Some(dv),
                     validation_context_sds_secret_config: Some(p::SdsSecretConfig {
                         name: "ROOTCA".into(),
+                        ..Default::default()
                     }),
                 },
             )),

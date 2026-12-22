@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use prost::Message;
+use veil::mesh::envoy::sds;
 use veil::mesh::model::*;
 use veil::mesh::state::Registry;
 use veil::mesh::xds::proto::{self as p, decode_any};
@@ -30,6 +31,8 @@ struct Applied {
     endpoints: HashMap<String, EndpointSet>,
     errors: Vec<String>,
     responses: usize,
+    /// 受け入れた受け口・クラスタが参照する SDS の秘密（名前と待つ上限。B-706）
+    secret_refs: HashMap<String, Vec<sds::SecretRef>>,
 }
 
 fn dir(version: &str, app: &str) -> PathBuf {
@@ -57,20 +60,22 @@ fn apply(version: &str, app: &str) -> Applied {
             let name = r.name.clone();
             match resp.type_url.as_str() {
                 p::TYPE_CLUSTER => match decode_any::<p::Cluster>(any, p::TYPE_CLUSTER) {
-                    Some(c) => match translate::cluster(&c) {
-                        Ok(cfg) => {
+                    Some(c) => match sds::collect_refs(|| translate::cluster(&c)) {
+                        (Ok(cfg), refs) => {
+                            a.secret_refs.insert(format!("cluster {name}"), refs);
                             a.clusters.insert(name, Arc::new(cfg));
                         }
-                        Err(e) => a.errors.push(format!("cluster {}: {}", name, e)),
+                        (Err(e), _) => a.errors.push(format!("cluster {}: {}", name, e)),
                     },
                     None => a.errors.push(format!("cluster {}: cannot decode", name)),
                 },
                 p::TYPE_LISTENER => match decode_any::<p::Listener>(any, p::TYPE_LISTENER) {
-                    Some(l) => match translate::listener(&l, &mut a.reg) {
-                        Ok(ml) => {
+                    Some(l) => match sds::collect_refs(|| translate::listener(&l, &mut a.reg)) {
+                        (Ok(ml), refs) => {
+                            a.secret_refs.insert(format!("listener {name}"), refs);
                             a.listeners.insert(name, Arc::new(ml));
                         }
-                        Err(e) => a.errors.push(format!("listener {}: {}", name, e)),
+                        (Err(e), _) => a.errors.push(format!("listener {}: {}", name, e)),
                     },
                     None => a.errors.push(format!("listener {}: cannot decode", name)),
                 },
@@ -101,15 +106,47 @@ fn apply(version: &str, app: &str) -> Applied {
             match resp.type_url.as_str() {
                 p::TYPE_CLUSTER => {
                     a.clusters.remove(name);
+                    a.secret_refs.remove(&format!("cluster {name}"));
                 }
                 p::TYPE_LISTENER => {
                     a.listeners.remove(name);
+                    a.secret_refs.remove(&format!("listener {name}"));
                 }
                 _ => {}
             }
         }
     }
     a
+}
+
+/// B-706: istiod は、サイドカーの受け口・クラスタの SDS の秘密（`default`・`ROOTCA`）の参照を全部
+/// `initial_fetch_timeout: 0s`（上限なし）で送る。veil の準備の判定は、それらが届くまで LIVE にしない
+#[test]
+fn istio_sidecar_secret_references_wait_without_a_bound() {
+    for v in VERSIONS {
+        for app in ["client", "whoami"] {
+            let a = apply(v, app);
+            assert!(a.errors.is_empty(), "{v} {app}: NACK: {:#?}", a.errors);
+            let mut seen: Vec<&sds::SecretRef> = a.secret_refs.values().flatten().collect();
+            seen.sort();
+            seen.dedup();
+            let want = [("ROOTCA".to_string(), None), ("default".to_string(), None)];
+            assert_eq!(
+                seen,
+                want.iter().collect::<Vec<_>>(),
+                "{v} {app}: secret references and their wait bounds"
+            );
+            // 受け側（受け口）と送り側（クラスタ）の両方が参照する
+            for kind in ["listener ", "cluster "] {
+                assert!(
+                    a.secret_refs
+                        .iter()
+                        .any(|(k, r)| k.starts_with(kind) && !r.is_empty()),
+                    "{v} {app}: no {kind}references a secret"
+                );
+            }
+        }
+    }
 }
 
 fn route_tables(a: &Applied) -> Vec<Arc<RouteTable>> {

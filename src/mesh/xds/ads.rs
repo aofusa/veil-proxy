@@ -10,6 +10,7 @@
 use super::proto::{self as p, decode_any};
 use super::translate;
 use crate::grpc::framing::GrpcFrameDecoder;
+use crate::mesh::envoy::sds;
 use crate::mesh::model::*;
 use crate::mesh::state::{state, ListenerTable};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -434,8 +435,10 @@ fn apply_clusters(
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     for (name, version, c) in items {
-        match translate::cluster(&c) {
+        let (res, refs) = sds::collect_refs(|| translate::cluster(&c));
+        match res {
             Ok(cfg) => {
+                sds::set_refs(sds::RefOwner::Cluster(name.clone()), refs);
                 let slot = reg.cluster_slot(&name);
                 if let Some(eps) = translate::static_endpoints(&c) {
                     slot.replace_endpoints(eps);
@@ -450,6 +453,7 @@ fn apply_clusters(
         }
     }
     for name in &resp.removed_resources {
+        sds::remove_refs(&sds::RefOwner::Cluster(name.clone()));
         raw.clusters.remove(name);
         if let Some(slot) = reg.clusters.get(name) {
             slot.cfg.store(Arc::new(None));
@@ -521,8 +525,10 @@ fn apply_listeners(
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     for (name, version, l) in items {
-        match translate::listener(&l, &mut reg) {
+        let (res, refs) = sds::collect_refs(|| translate::listener(&l, &mut reg));
+        match res {
             Ok(ml) => {
+                sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
                 subs.listeners.insert(name.clone(), Arc::new(ml));
                 raw.listeners.insert(name, (version, l));
             }
@@ -530,6 +536,7 @@ fn apply_listeners(
         }
     }
     for name in &resp.removed_resources {
+        sds::remove_refs(&sds::RefOwner::Listener(name.clone()));
         subs.listeners.remove(name);
         raw.listeners.remove(name);
     }
@@ -954,5 +961,82 @@ mod tests {
             roots(name).is_some(),
             "an SDS secret named inline:... was pruned"
         );
+    }
+
+    /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の
+    /// 参照を外す（B-706）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn ads_passes_secret_references_of_accepted_resources_to_the_readiness() {
+        use crate::mesh::envoy::sds::{refs_of, RefOwner};
+        use p::common_tls_context::ValidationContextType as V;
+        let resp = |name: &str, secret: &str, pinned: bool| {
+            let tls = p::UpstreamTlsContext {
+                common_tls_context: Some(p::CommonTlsContext {
+                    tls_certificate_sds_secret_configs: vec![p::SdsSecretConfig {
+                        name: secret.into(),
+                        sds_config: Some(p::ConfigSource {
+                            initial_fetch_timeout: Some(p::Duration::default()),
+                        }),
+                    }],
+                    // 証明書のピン留めは扱わないので、参照を集めた後に変換が失敗する
+                    validation_context_type: pinned.then(|| {
+                        V::ValidationContext(p::CertificateValidationContext {
+                            verify_certificate_hash: vec!["aa".into()],
+                            ..Default::default()
+                        })
+                    }),
+                    ..Default::default()
+                }),
+                sni: String::new(),
+            };
+            let c = p::Cluster {
+                name: name.into(),
+                transport_socket: Some(p::TransportSocket {
+                    name: "envoy.transport_sockets.tls".into(),
+                    typed_config: Some(p::Any {
+                        type_url: p::T_UPSTREAM_TLS.into(),
+                        value: tls.encode_to_vec(),
+                    }),
+                }),
+                ..Default::default()
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: name.into(),
+                    version: "1".into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_CLUSTER.into(),
+                        value: c.encode_to_vec(),
+                    }),
+                    ..Default::default()
+                }],
+                type_url: p::TYPE_CLUSTER.into(),
+                nonce: "n".into(),
+                ..Default::default()
+            }
+        };
+        let mut subs = Subs::default();
+        let owner = RefOwner::Cluster("b706-ads".into());
+        handle(resp("b706-ads", "b706-a", false), &mut subs);
+        assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
+        // 拒否した版（NACK）の参照は渡さず、前の版の参照が残る
+        let out = handle(resp("b706-ads", "b706-b", true), &mut subs);
+        assert!(out[0].error_detail.is_some());
+        assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
+        // 拒否した新しい資源は何も待たない
+        handle(resp("b706-ads-new", "b706-c", true), &mut subs);
+        assert_eq!(refs_of(&RefOwner::Cluster("b706-ads-new".into())), None);
+        // 消えた資源の参照を外す
+        handle(
+            p::DeltaDiscoveryResponse {
+                type_url: p::TYPE_CLUSTER.into(),
+                removed_resources: vec!["b706-ads".into()],
+                nonce: "n2".into(),
+                ..Default::default()
+            },
+            &mut subs,
+        );
+        assert_eq!(refs_of(&owner), None);
     }
 }

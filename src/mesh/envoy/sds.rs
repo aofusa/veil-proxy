@@ -7,14 +7,15 @@
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::mesh::xds::proto::{self as p, decode_any};
 use bytes::{BufMut, Bytes, BytesMut};
-use ftlog::{debug, info, warn};
+use ftlog::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use prost::Message;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PATH: &str = "/envoy.service.secret.v3.SecretDiscoveryService/StreamSecrets";
 
@@ -77,6 +78,262 @@ pub fn wanted_ads() -> BTreeSet<String> {
         .lock()
         .map(|w| w.iter().filter(|n| via_ads(n)).cloned().collect())
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// 準備の判定（B-706）: 受け口・クラスタが参照する秘密を待つ
+// ---------------------------------------------------------------------------
+
+/// 参照の `sds_config` に `initial_fetch_timeout` が無いときに待つ上限（Envoy の ConfigSource の既定）。
+pub const DEFAULT_INITIAL_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 受け口・クラスタの秘密の参照 1 つ: 秘密の名前と、待つ上限（`None` は上限なし）。
+pub type SecretRef = (String, Option<Duration>);
+
+/// 参照した資源（受け口・クラスタ。xDS の名前）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RefOwner {
+    Listener(String),
+    Cluster(String),
+}
+
+/// 参照の待つ上限（Envoy の warming と同じく参照ごと）: `sds_config.initial_fetch_timeout`。無ければ 15 秒、
+/// 0（と負）は上限なし。istiod は `default`・`ROOTCA` の参照を 0 秒で送り（`tests/fixtures/istio` の全部の参照）、
+/// ゲートウェイの `credentialName` の参照には付けない（無い Kubernetes の秘密でゲートウェイを止めないため。Istio の
+/// `pilot/pkg/security/model/authentication.go` の `SDSAdsConfig`）。
+pub fn wait_bound(sc: &p::SdsSecretConfig) -> Option<Duration> {
+    match sc
+        .sds_config
+        .as_ref()
+        .and_then(|c| c.initial_fetch_timeout.as_ref())
+    {
+        None => Some(DEFAULT_INITIAL_FETCH_TIMEOUT),
+        Some(d) => Some(d.to_std()).filter(|d| !d.is_zero()),
+    }
+}
+
+thread_local! {
+    /// [`collect_refs`] の間に変換が参照した秘密（xDS のスレッドだけ）
+    static COLLECTING: RefCell<Option<Vec<SecretRef>>> = const { RefCell::new(None) };
+}
+
+/// 変換（`translate::common_tls`）が参照した秘密: 購読に足し（[`want`]）、[`collect_refs`] の中なら参照として集める。
+pub fn reference(sc: &p::SdsSecretConfig) {
+    want(&sc.name);
+    let r = (sc.name.clone(), wait_bound(sc));
+    COLLECTING.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            if !v.contains(&r) {
+                v.push(r);
+            }
+        }
+    });
+}
+
+/// `f`（1 つの受け口・クラスタの変換）の間に参照された秘密を集める。受け入れた資源の参照だけを
+/// [`set_refs`] に渡す（拒否した資源は Envoy でも作られず、何も待たない）。
+pub fn collect_refs<T>(f: impl FnOnce() -> T) -> (T, Vec<SecretRef>) {
+    let prev = COLLECTING.with(|c| c.replace(Some(Vec::new())));
+    let out = f();
+    let refs = COLLECTING.with(|c| c.replace(prev)).unwrap_or_default();
+    (out, refs)
+}
+
+/// [`Warmup::poll`] の結果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Poll {
+    /// 待っている秘密がある
+    Waiting,
+    /// 準備ができた。`missing` は、この呼び出しで準備ができたときに上限を過ぎて待つのをやめた秘密（名前の順）
+    Live { missing: Vec<String> },
+}
+
+/// 準備の判定の状態（制御のスレッドと管理の API だけが触る。データプレーンは見ない）。
+///
+/// Envoy は、SDS の秘密を参照する受け口・クラスタを、その秘密が届くか参照の `initial_fetch_timeout` が過ぎるまで
+/// warming にし、その間 `server.state` を LIVE にしない。veil は同じ規則で `/ready` と `server.state` を決める。
+/// 違い（わざと）: Envoy は拒否した秘密でも warming を終える（`SdsApi::onConfigUpdateFailed`）が、veil は拒否した
+/// 秘密を届いていないものとして同じ上限まで待つ（Envoy が受け入れるものを置き換えのデータプレーンが拒否したとき、
+/// 全部のハンドシェイクが断られるポッドを ready にせず、最初のポッドで展開を止める。B-704）。一度準備ができたら
+/// 戻らない（Envoy と同じ）。
+#[derive(Default)]
+pub struct Warmup {
+    /// 受け入れた資源ごとの参照
+    refs: HashMap<RefOwner, Vec<SecretRef>>,
+    /// 参照（名前と上限）ごとに、最初に参照された時刻（上限の数え始め）
+    since: HashMap<SecretRef, Instant>,
+    /// 受け入れた秘密の名前（どの版でも 1 度受け入れたら届いた）
+    arrived: HashSet<String>,
+    /// 拒否した、まだ 1 度も受け入れていない秘密の名前と理由
+    rejected: HashMap<String, String>,
+    /// 拒否を誤りとして書いた名前（名前ごとに 1 行）
+    reported: HashSet<String>,
+    /// 準備ができた（戻らない）
+    live: bool,
+}
+
+impl Warmup {
+    /// 受け入れた資源の参照を差し替える（空なら外す）。
+    pub fn set_refs(&mut self, owner: RefOwner, refs: Vec<SecretRef>, now: Instant) {
+        if self.live {
+            return;
+        }
+        for r in &refs {
+            self.since.entry(r.clone()).or_insert(now);
+        }
+        let names: Vec<String> = refs.iter().map(|(n, _)| n.clone()).collect();
+        if refs.is_empty() {
+            self.refs.remove(&owner);
+        } else {
+            self.refs.insert(owner, refs);
+        }
+        for n in names {
+            self.report(&n);
+        }
+    }
+
+    /// 消えた資源の参照を外す（Envoy でも消えた受け口・クラスタは待たない）。
+    pub fn remove_refs(&mut self, owner: &RefOwner) {
+        if !self.live {
+            self.refs.remove(owner);
+        }
+    }
+
+    /// 秘密を受け入れた。
+    pub fn accepted(&mut self, name: &str) {
+        if !self.live {
+            self.arrived.insert(name.to_string());
+            self.rejected.remove(name);
+        }
+    }
+
+    /// 秘密を拒否した。前の版を受け入れていれば届いたまま（その版が効いている）。
+    pub fn rejected(&mut self, name: &str, reason: &str) {
+        if self.live || self.arrived.contains(name) {
+            return;
+        }
+        self.rejected.insert(name.to_string(), reason.to_string());
+        self.report(name);
+    }
+
+    /// 参照された・拒否した・まだ届いていない秘密を、名前ごとに 1 回だけ誤りとして書く。
+    fn report(&mut self, name: &str) {
+        if self.reported.contains(name) || self.arrived.contains(name) {
+            return;
+        }
+        let Some(reason) = self.rejected.get(name) else {
+            return;
+        };
+        if !self.refs.values().flatten().any(|(n, _)| n == name) {
+            return;
+        }
+        error!(
+            "[sds] secret '{}' was rejected and no version of it has been accepted; not ready until it is accepted or its initial_fetch_timeout passes: {}",
+            name, reason
+        );
+        self.reported.insert(name.to_string());
+    }
+
+    /// 準備ができたか。`pre` は秘密の他の条件（最初の LDS・CDS が届き、ワーカーが動いている）。全部の参照が、秘密が
+    /// 届いたか上限を過ぎたかなら準備ができ、以後は戻らない（覚えた参照を捨てる）。
+    pub fn poll(&mut self, pre: bool, now: Instant) -> Poll {
+        if self.live {
+            return Poll::Live {
+                missing: Vec::new(),
+            };
+        }
+        if !pre {
+            return Poll::Waiting;
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for r in self.refs.values().flatten() {
+            if self.arrived.contains(&r.0) {
+                continue;
+            }
+            let Some(bound) = r.1 else {
+                return Poll::Waiting;
+            };
+            let since = self.since.get(r).copied().unwrap_or(now);
+            if now.saturating_duration_since(since) < bound {
+                return Poll::Waiting;
+            }
+            if !missing.contains(&r.0) {
+                missing.push(r.0.clone());
+            }
+        }
+        missing.sort();
+        *self = Warmup {
+            live: true,
+            ..Default::default()
+        };
+        Poll::Live { missing }
+    }
+}
+
+static WARMUP: Lazy<Mutex<Warmup>> = Lazy::new(|| Mutex::new(Warmup::default()));
+/// 準備ができた（[`Warmup::poll`] が `Live` を返した。以後は錠を取らない）
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+fn warmup() -> std::sync::MutexGuard<'static, Warmup> {
+    WARMUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 受け入れた受け口・クラスタの参照を差し替える（xDS のスレッド）。
+pub fn set_refs(owner: RefOwner, refs: Vec<SecretRef>) {
+    if LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    warmup().set_refs(owner, refs, Instant::now());
+}
+
+/// 消えた受け口・クラスタの参照を外す（xDS のスレッド）。
+pub fn remove_refs(owner: &RefOwner) {
+    if LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    warmup().remove_refs(owner);
+}
+
+/// 資源の今の参照（試験用）。
+#[cfg(test)]
+pub(crate) fn refs_of(owner: &RefOwner) -> Option<Vec<SecretRef>> {
+    warmup().refs.get(owner).cloned()
+}
+
+/// 秘密の適用の結果を準備の判定へ伝える。
+fn note_applied(name: &str, res: &Result<(), String>) {
+    if LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut w = warmup();
+    match res {
+        Ok(()) => w.accepted(name),
+        Err(e) => w.rejected(name, e),
+    }
+}
+
+/// 準備ができたか（`/ready` と `server.state`。管理の API が呼ぶ）。`pre` は秘密の他の条件。上限を過ぎて待つのを
+/// やめた秘密があれば、準備ができたときに 1 回だけ名前を挙げて警告する。
+pub fn live(pre: bool) -> bool {
+    if LIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    if !pre {
+        return false;
+    }
+    match warmup().poll(true, Instant::now()) {
+        Poll::Waiting => false,
+        Poll::Live { missing } => {
+            if !missing.is_empty() {
+                warn!(
+                    "[sds] ready without the secret(s) {}: they did not arrive (or were rejected) within their initial_fetch_timeout; TLS that uses them fails until they are accepted",
+                    missing.join(", ")
+                );
+            }
+            LIVE.store(true, Ordering::Release);
+            true
+        }
+    }
 }
 
 fn frame<M: Message>(m: &M) -> Bytes {
@@ -267,8 +524,14 @@ pub fn apply_response(resp: &p::DiscoveryResponse) -> Option<String> {
 }
 
 /// 秘密を 1 つ適用する。検証コンテキストの秘密は、信頼アンカーと失効リスト（F-377）を読んでから一緒に差し替える
-/// （どちらかが誤りなら何も変えない。前の信頼アンカーと失効リストがそのまま効く）。
+/// （どちらかが誤りなら何も変えない。前の信頼アンカーと失効リストがそのまま効く）。結果は準備の判定へ伝える（B-706）。
 pub fn apply(sec: &p::Secret) -> Result<(), String> {
+    let res = apply_secret(sec);
+    note_applied(&sec.name, &res);
+    res
+}
+
+fn apply_secret(sec: &p::Secret) -> Result<(), String> {
     if let Some(tc) = &sec.tls_certificate {
         let chain = tc
             .certificate_chain
@@ -387,6 +650,7 @@ pub fn poll_crl_files() {
                         pd.applied = file;
                         pd.failed = None;
                         w.accepted = w.pending.take();
+                        note_applied(&name, &Ok(()));
                         continue;
                     }
                     Err(e) => {
@@ -827,5 +1091,243 @@ mod tests {
         for n in ["default", "ROOTCA"] {
             assert_eq!(started.iter().filter(|s| *s == n).count(), 1, "{started:?}");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 準備の判定（B-706）。時計は呼び手が渡す
+    // ------------------------------------------------------------------
+
+    fn sc(name: &str, ift: Option<(i64, i32)>) -> p::SdsSecretConfig {
+        p::SdsSecretConfig {
+            name: name.into(),
+            sds_config: Some(p::ConfigSource {
+                initial_fetch_timeout: ift.map(|(seconds, nanos)| p::Duration { seconds, nanos }),
+            }),
+        }
+    }
+
+    fn r(name: &str, bound: Option<u64>) -> SecretRef {
+        (name.to_string(), bound.map(Duration::from_secs))
+    }
+
+    fn cl(n: &str) -> RefOwner {
+        RefOwner::Cluster(n.into())
+    }
+
+    fn live(missing: &[&str]) -> Poll {
+        Poll::Live {
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    const S: Duration = Duration::from_secs(1);
+
+    /// 参照ごとの待つ上限: 無ければ 15 秒（`sds_config` が無いときも）、0 と負は上限なし、他はその値
+    #[test]
+    fn warmup_bound_is_read_from_each_reference() {
+        let none = p::SdsSecretConfig {
+            name: "a".into(),
+            sds_config: None,
+        };
+        assert_eq!(wait_bound(&none), Some(Duration::from_secs(15)));
+        assert_eq!(wait_bound(&sc("a", None)), Some(Duration::from_secs(15)));
+        assert_eq!(wait_bound(&sc("a", Some((0, 0)))), None);
+        assert_eq!(wait_bound(&sc("a", Some((-1, 0)))), None);
+        assert_eq!(wait_bound(&sc("a", Some((5, 0)))), Some(5 * S));
+        assert_eq!(
+            wait_bound(&sc("a", Some((0, 500_000_000)))),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    /// 上限の無い参照は、秘密が届くまで（どれだけ経っても）待つ。秘密の他の条件が揃うまでも準備はできない
+    #[test]
+    fn warmup_waits_for_referenced_secrets_until_they_arrive() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.set_refs(cl("c"), vec![r("default", None), r("ROOTCA", None)], t0);
+        assert_eq!(w.poll(true, t0), Poll::Waiting);
+        w.accepted("default");
+        assert_eq!(w.poll(true, t0 + 365 * 86_400 * S), Poll::Waiting);
+        w.accepted("ROOTCA");
+        assert_eq!(w.poll(false, t0 + S), Poll::Waiting);
+        assert_eq!(w.poll(true, t0 + S), live(&[]));
+    }
+
+    /// 届く前に受け入れた秘密（サイドカーは `default`・`ROOTCA` を最初から購読する）は、後で参照されても待たない
+    #[test]
+    fn warmup_secret_accepted_before_the_reference_does_not_wait() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.accepted("ROOTCA");
+        w.set_refs(cl("c"), vec![r("ROOTCA", None)], t0);
+        assert_eq!(w.poll(true, t0), live(&[]));
+    }
+
+    /// 上限のある参照は、上限を過ぎたら待つのをやめて準備ができ、その時だけ待つのをやめた秘密の名前を返す
+    #[test]
+    fn warmup_bound_passes_then_ready_with_the_missing_names() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.set_refs(
+            RefOwner::Listener("gw".into()),
+            vec![r("kubernetes://b", Some(15)), r("kubernetes://a", Some(15))],
+            t0,
+        );
+        assert_eq!(
+            w.poll(true, t0 + 15 * S - Duration::from_millis(1)),
+            Poll::Waiting
+        );
+        assert_eq!(
+            w.poll(true, t0 + 15 * S),
+            live(&["kubernetes://a", "kubernetes://b"])
+        );
+        assert_eq!(w.poll(true, t0 + 16 * S), live(&[]));
+    }
+
+    /// 上限は (名前, 上限) の参照が最初に現れた時から数える（後から同じ参照をする資源が来ても延びない）
+    #[test]
+    fn warmup_bound_counts_from_the_first_reference() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.set_refs(cl("a"), vec![r("x", Some(15))], t0);
+        w.set_refs(cl("b"), vec![r("x", Some(15))], t0 + 10 * S);
+        assert_eq!(w.poll(true, t0 + 15 * S), live(&["x"]));
+    }
+
+    /// 同じ秘密を上限の無い参照と上限のある参照がすれば、上限の無い方が決める（Envoy の資源ごとの warming と同じ）。
+    /// 消えた資源の参照は待たない
+    #[test]
+    fn warmup_same_secret_with_two_bounds_and_removed_owners() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.set_refs(cl("a"), vec![r("x", Some(15))], t0);
+        w.set_refs(RefOwner::Listener("b".into()), vec![r("x", None)], t0);
+        assert_eq!(w.poll(true, t0 + 3600 * S), Poll::Waiting);
+        w.remove_refs(&RefOwner::Listener("b".into()));
+        assert_eq!(w.poll(true, t0 + 3600 * S), live(&["x"]));
+
+        // 参照の無い版に替わった資源（空の参照）も待たない
+        let mut w = Warmup::default();
+        w.set_refs(cl("a"), vec![r("x", None)], t0);
+        assert_eq!(w.poll(true, t0), Poll::Waiting);
+        w.set_refs(cl("a"), Vec::new(), t0);
+        assert_eq!(w.poll(true, t0), live(&[]));
+    }
+
+    /// 拒否した秘密は届いていないもの: 上限の無い参照は受け入れるまで待ち、上限のある参照は同じ上限まで待つ。
+    /// 誤りの行は名前ごとに 1 回（参照されてから）。前の版を受け入れた秘密の拒否は、届いたまま
+    #[test]
+    fn warmup_rejected_secret_counts_as_not_arrived() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        // 参照の前の拒否（`ROOTCA` は最初から購読する）: 参照されたときに 1 回書く
+        w.rejected("ROOTCA", "bad crl file");
+        assert!(w.reported.is_empty());
+        w.set_refs(cl("c"), vec![r("ROOTCA", None), r("gw", Some(15))], t0);
+        assert_eq!(w.reported.len(), 1);
+        w.rejected("ROOTCA", "bad crl file again");
+        w.rejected("gw", "no key");
+        w.rejected("gw", "no key");
+        assert_eq!(w.reported.len(), 2);
+        assert_eq!(w.poll(true, t0 + 86_400 * S), Poll::Waiting);
+        w.accepted("ROOTCA");
+        // 上限のある `gw` は拒否されたまま、同じ上限で待つのをやめる
+        assert_eq!(w.poll(true, t0 + 15 * S), live(&["gw"]));
+
+        // 受け入れた後の拒否は届いたまま
+        let mut w = Warmup::default();
+        w.set_refs(cl("c"), vec![r("ROOTCA", None)], t0);
+        w.accepted("ROOTCA");
+        w.rejected("ROOTCA", "later bad");
+        assert!(w.reported.is_empty());
+        assert_eq!(w.poll(true, t0), live(&[]));
+    }
+
+    /// 0 秒（上限なし）の参照は、拒否されたまま何年経っても準備ができない（B-704 の形: 全部のハンドシェイクを
+    /// 断るポッドを ready にしない）
+    #[test]
+    fn warmup_zero_bound_with_a_rejected_secret_never_becomes_ready() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        let bound = wait_bound(&sc("ROOTCA", Some((0, 0))));
+        w.set_refs(cl("c"), vec![("ROOTCA".into(), bound)], t0);
+        w.rejected("ROOTCA", "empty crl");
+        assert_eq!(w.poll(true, t0 + 10 * 365 * 86_400 * S), Poll::Waiting);
+    }
+
+    /// 秘密を参照しない構成は、秘密の他の条件だけで準備ができる（参照されない秘密の拒否・未着は関係ない）
+    #[test]
+    fn warmup_without_references_is_ready_with_the_other_conditions() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        w.rejected("ROOTCA", "bad");
+        assert_eq!(w.poll(false, t0), Poll::Waiting);
+        assert_eq!(w.poll(true, t0), live(&[]));
+        assert!(w.reported.is_empty());
+    }
+
+    /// 一度準備ができたら戻らない: 後から来た待つ参照・拒否・他の条件の偽でも LIVE のまま（Envoy と同じ）
+    #[test]
+    fn warmup_latches() {
+        let t0 = Instant::now();
+        let mut w = Warmup::default();
+        assert_eq!(w.poll(true, t0), live(&[]));
+        w.set_refs(cl("new"), vec![r("late", None)], t0);
+        w.rejected("late", "bad");
+        assert!(w.reported.is_empty());
+        assert_eq!(w.poll(true, t0 + S), live(&[]));
+        assert_eq!(w.poll(false, t0 + S), live(&[]));
+    }
+
+    /// 変換が参照した秘密を、受け口・クラスタごとに上限と一緒に集める（`collect_refs` の外では集めず、入れ子は
+    /// 外側の集めを戻す）
+    #[test]
+    fn warmup_collects_the_references_of_one_translation() {
+        use p::common_tls_context::ValidationContextType as V;
+        let tls = p::UpstreamTlsContext {
+            common_tls_context: Some(p::CommonTlsContext {
+                tls_certificate_sds_secret_configs: vec![sc("b706-default", Some((0, 0)))],
+                validation_context_type: Some(V::CombinedValidationContext(
+                    p::CombinedCertificateValidationContext {
+                        default_validation_context: None,
+                        validation_context_sds_secret_config: Some(sc("b706-ROOTCA", None)),
+                    },
+                )),
+                ..Default::default()
+            }),
+            sni: String::new(),
+        };
+        let c = p::Cluster {
+            name: "b706".into(),
+            transport_socket: Some(p::TransportSocket {
+                name: "envoy.transport_sockets.tls".into(),
+                typed_config: Some(p::Any {
+                    type_url: p::T_UPSTREAM_TLS.into(),
+                    value: tls.encode_to_vec(),
+                }),
+            }),
+            ..Default::default()
+        };
+        let (res, refs) = collect_refs(|| crate::mesh::xds::translate::cluster(&c));
+        assert!(res.is_ok(), "{:?}", res.err());
+        assert_eq!(
+            refs,
+            vec![r("b706-default", None), r("b706-ROOTCA", Some(15))]
+        );
+        // 購読にも足す
+        let w = WANTED.lock().unwrap();
+        assert!(w.contains("b706-default") && w.contains("b706-ROOTCA"));
+        drop(w);
+        // 外では集めない。入れ子は外側へ戻す
+        assert!(crate::mesh::xds::translate::cluster(&c).is_ok());
+        assert!(COLLECTING.with(|c| c.borrow().is_none()));
+        let ((_, inner), outer) = collect_refs(|| {
+            let i = collect_refs(|| crate::mesh::xds::translate::cluster(&c));
+            reference(&sc("b706-outer", None));
+            i
+        });
+        assert_eq!(inner.len(), 2);
+        assert_eq!(outer, vec![r("b706-outer", Some(15))]);
     }
 }

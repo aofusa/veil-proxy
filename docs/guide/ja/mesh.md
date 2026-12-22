@@ -90,6 +90,13 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   `filter_chain_matcher`）。waypoint での L7 の `AuthorizationPolicy` と `HTTPRoute` の振り分けを行います。ztunnel は本家のままです。
 - `istioctl proxy-status` / `proxy-config`（listeners・routes・clusters・endpoints・secrets）。Envoy の管理 API（15000:
   `/config_dump`・`/clusters?format=json`・`/stats`・`/ready`・`/drain_listeners`・`/quitquitquit`）を返します。
+- 準備の判定（`/ready` と、pilot-agent の準備確認が読む `/stats` の `server.state`）: Envoy と同じく、最初のリスナーと
+  クラスタが届き、それらが参照する SDS の秘密（サイドカーの `default`・`ROOTCA`、ゲートウェイの `credentialName`）が全部
+  届くか、参照の `initial_fetch_timeout`（無ければ 15 秒。`0s` は上限なし）が過ぎるまで準備ができません。istiod は
+  `default`・`ROOTCA` を `0s` で送るので、サイドカーはそれらがどれだけ遅れても待ちます。`credentialName` には上限を付けない
+  ので、Kubernetes の秘密が無いゲートウェイは 15 秒で準備ができ、届かなかった秘密の名前を警告に書きます。一度準備ができたら
+  戻りません（後で秘密に問題が起きても準備できていないに戻らない）。SDS の秘密を参照しない構成は、リスナーとクラスタが届いた
+  時点で準備ができます。
 
 ## Linkerd
 
@@ -183,6 +190,11 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   認可します（ポリシー無しで中継しません）。
 - veil が実装していない Envoy のフィルタは、任意（optional）の指定が無ければ拒否（NACK）します。Envoy と同じく前の設定の
   まま動きます。`config_dump` は istioctl が読む項目を返し、全項目ではありません。
+- 準備の判定では、拒否した SDS の秘密を届いていないものとして扱います。受け入れる版が届くまで、同じ
+  `initial_fetch_timeout` の間（`0s` なら受け入れるまで）待ち続け、秘密の名前と理由を誤りとして 1 回書きます。Envoy は秘密を
+  拒否すると待つのをやめ、その秘密の無いまま準備ができます。veil がわざと違えるのは、Envoy が受け入れる秘密を置き換えの
+  データプレーンが拒否したとき、その秘密を使うハンドシェイクが全部失敗するからです。展開の最初のポッドを準備できていない
+  ままにして、流量を受けずに展開を止めます。
 - X.509 v1 のクライアント証明書は受け付けません（webpki）。Envoy（BoringSSL）は受け付けます。メッシュが発行する証明書は v3 です。
 - メッシュのリスナーは要求の本文の大きさを制限しません（Envoy も、本文を貯めるフィルタが無ければ同じです）。
   `[route.security] max_request_body_size` は veil 自身のルートのもので、メッシュのデータプレーンには効きません。

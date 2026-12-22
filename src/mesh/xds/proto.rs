@@ -1534,6 +1534,17 @@ pub struct CombinedCertificateValidationContext {
 pub struct SdsSecretConfig {
     #[prost(string, tag = "1")]
     pub name: String,
+    /// 秘密の取り方。読むのは `initial_fetch_timeout`（準備の判定で待つ上限。B-706）だけ
+    #[prost(message, optional, tag = "2")]
+    pub sds_config: Option<ConfigSource>,
+}
+
+/// `config.core.v3.ConfigSource` のうち `initial_fetch_timeout` だけ（取り方〈ADS・gRPC〉は読まない）。
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConfigSource {
+    /// 最初の取得を待つ上限。無ければ 15 秒、0 は上限なし（Envoy の文書）
+    #[prost(message, optional, tag = "4")]
+    pub initial_fetch_timeout: Option<Duration>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -108,10 +108,9 @@ fn route(method: &str, path: &str, query: &str) -> (u16, &'static str, String) {
     let st = state();
     match path {
         "/ready" => {
-            let ok = st.ready() && super::stats::WORKERS_STARTED.load(Ordering::Relaxed) > 0;
             if st.draining.load(Ordering::Relaxed) {
                 (503, "text/plain", "DRAINING\n".into())
-            } else if ok {
+            } else if st.live() {
                 (200, "text/plain", "LIVE\n".into())
             } else {
                 (503, "text/plain", "PRE_INITIALIZING\n".into())
@@ -141,7 +140,7 @@ fn route(method: &str, path: &str, query: &str) -> (u16, &'static str, String) {
         "/server_info" => {
             let state = if st.draining.load(Ordering::Relaxed) {
                 "DRAINING"
-            } else if st.ready() {
+            } else if st.live() {
                 "LIVE"
             } else {
                 "INITIALIZING"
