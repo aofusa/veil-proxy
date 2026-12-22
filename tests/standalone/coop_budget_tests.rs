@@ -1,7 +1,7 @@
 //! B-816: ユーザー空間の TLS の HTTP/2 で、相手が途切れずに送る間、同じワーカーのほかの接続が進むこと。
 //!
-//! 接続 A に平文を大量に届け（暗号化は先に済ませてから書くので、送る側は veil の受信より速い）、その間、別の接続 B
-//! （平文の HTTP/1.1 の小さな GET）の 1 本ごとの所要時間を測る。ワーカーは 1 本。
+//! 接続 A に大量のレコードを届け（暗号化は先に済ませてから書くので、送る側は veil の受信より速い）、その間、同じ
+//! リスナーの別の接続 B（HTTP/1.1 の小さな GET）の 1 本ごとの所要時間を測る。ワーカーはリスナーごとに 1 本。
 //!
 //! - サーバの側の輪（`proxy/h2.rs`）: クライアントが、溜める経路のルートへ大きな本文を送り続ける／無視されるフレーム
 //!   （未知の種別）を送り続ける
@@ -78,16 +78,75 @@ struct Window {
     result: std::io::Result<()>,
 }
 
-/// B を 50 ms おきに送り、(送り始め, 所要時間) を記録する
+/// B の接続。ワーカーはリスナーごとに別のスレッドなので、B は A と同じリスナーへつなぐ
+#[derive(Clone, Copy)]
+enum ProbeOn {
+    /// 平文のリスナー（要求のたびにつなぐ）
+    Clear(u16),
+    /// TLS のリスナー（HTTP/1.1 の keep-alive の接続 1 本を使い回す。ハンドシェイクは A の前に済ませる）
+    Tls(u16),
+}
+
+/// TLS の HTTP/1.1 の接続
+fn tls_h1(port: u16) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    let _ = veil::tls_provider::provider::default_provider().install_default();
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(tls), name).unwrap();
+    let sock = connect_local(port, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    sock.set_nodelay(true).unwrap();
+    rustls::StreamOwned::new(conn, sock)
+}
+
+/// `GET /ping` を送り、本文の `pong` まで読む（接続は開いたまま）
+fn tls_ping(s: &mut (impl Read + Write)) -> std::io::Result<u16> {
+    s.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    s.flush()?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !got.ends_with(b"pong") {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    Ok(if got.starts_with(b"HTTP/1.1 200") {
+        200
+    } else {
+        0
+    })
+}
+
+/// B を 50 ms おきに送り、(送り始め, 所要時間, ステータス) を記録する
 fn probe(
-    port: u16,
+    on: ProbeOn,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<Vec<(Instant, Duration, u16)>> {
+    let mut keep = match on {
+        ProbeOn::Tls(port) => {
+            let mut s = tls_h1(port);
+            assert_eq!(tls_ping(&mut s).unwrap(), 200);
+            Some(s)
+        }
+        ProbeOn::Clear(_) => None,
+    };
     std::thread::spawn(move || {
         let mut samples = Vec::new();
         while !stop.load(Ordering::SeqCst) {
             let at = Instant::now();
-            let status = http1_get(port, "/ping").map(|r| r.status).unwrap_or(0);
+            let status = match (&mut keep, on) {
+                (Some(s), _) => tls_ping(s).unwrap_or(0),
+                (None, ProbeOn::Clear(port) | ProbeOn::Tls(port)) => {
+                    http1_get(port, "/ping").map(|r| r.status).unwrap_or(0)
+                }
+            };
             samples.push((at, at.elapsed(), status));
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -105,9 +164,9 @@ fn median_max(mut v: Vec<Duration>) -> (Duration, Duration, usize) {
 
 /// B の所要時間を A の無い時と A の送信中とで並べて出し、送信中に [`STALL`] を超えて待たされたら落とす。`flood` は
 /// A を始めて、送り続けた区間を返す
-fn measure(label: &str, veil: &VeilProcess, clear: u16, flood: impl FnOnce() -> Window) {
+fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() -> Window) {
     let stop = Arc::new(AtomicBool::new(false));
-    let prober = probe(clear, stop.clone());
+    let prober = probe(on, stop.clone());
     let base_from = Instant::now();
     std::thread::sleep(Duration::from_secs(1));
     let base_to = Instant::now();
@@ -231,7 +290,7 @@ max_request_body_size = 1000000000
     let done = Arc::new(AtomicBool::new(false));
     drain(sock.try_clone().unwrap(), done.clone());
 
-    measure(label, &veil, ports.clear, || {
+    measure(label, &veil, ProbeOn::Tls(ports.tls), || {
         let start = Instant::now();
         let result = sock.write_all(&cipher);
         Window {
@@ -347,15 +406,20 @@ upstream = "flood"
     let veil = spawn_config(dir.path(), ports, &config);
 
     let mut a = None;
-    measure("upstream/ignored", &veil, ports.clear, || {
-        let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
-        s.write_all(b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let w = rx.recv_timeout(Duration::from_secs(120)).unwrap();
-        a = Some(s);
-        w
-    });
+    measure(
+        "upstream/ignored",
+        &veil,
+        ProbeOn::Clear(ports.clear),
+        || {
+            let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+            s.write_all(b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let w = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+            a = Some(s);
+            w
+        },
+    );
     let mut raw = Vec::new();
     a.unwrap().read_to_end(&mut raw).unwrap();
     assert!(
