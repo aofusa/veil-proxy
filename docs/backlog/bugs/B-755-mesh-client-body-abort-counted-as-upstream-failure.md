@@ -53,6 +53,8 @@
   `b755_body_cut_short_{h1_to_h1,h1_to_h2,h2_to_h1,h2_to_h2}` が、クライアントの切断と上流のリセットを、普通の要求と探り、
   `content-length` と chunked（HTTP/2 は長さの宣言なし）で確かめる。クライアントの切断: 失敗の数え・罰の回数は変わらず、探りは
   返る。上流のリセット: 失敗に 1 足し、探りなら次の罰。応答のステータスも見る。
+  HTTP/2 のクライアントはフレームを直接書く（上流向けの多重化は `content-length` を送らないので、それで書くと長さの検査の順を
+  元に戻しても試験が通る。変異で見つけた）。
 - `b755_route_timeout_while_the_client_sends_the_body`: クライアントが止まったままルートの期限が過ぎる（HTTP/1.1 は 408、HTTP/2 は
   504。どちらも数えない）。
 - `mesh::http1::tests::chunked_end_finds_end_and_rejects_smuggling`: 形の誤りは 400、上流の誤りは `None`。
