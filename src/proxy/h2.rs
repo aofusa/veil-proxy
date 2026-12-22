@@ -448,7 +448,7 @@ where
         // 4. 入力取得 / 待機。
         //
         // (a) TLS 復号済み平文がストリーム内部に滞留している場合は POLLIN では通知されないため、
-        //     待機せず `fill_read_buf` で能動的に読み出して再ループする（さもないと既読データが
+        //     待機せず `fill_read_buf_ready` で能動的に読み出して再ループする（さもないと既読データが
         //     残ったまま POLLIN を待ってデッドロック / CPU スピンする）。
         // (b) 本周でフレームを処理した場合（WINDOW_UPDATE で送信ウィンドウが回復した等）は待機せず
         //     drive へ戻り、回復したウィンドウで pending_body を直ちに送出する。
@@ -505,7 +505,8 @@ where
         };
 
         if need_fill {
-            match conn.fill_read_buf().await {
+            // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
+            match conn.fill_read_buf_ready().await {
                 Ok(_) => {}
                 Err(Http2Error::ConnectionClosed) => break,
                 Err(Http2Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {}

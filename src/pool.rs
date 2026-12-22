@@ -2555,7 +2555,6 @@ pub(crate) mod idle_tls_test_util {
     }
 
     /// B-769: 順序を合図で決める試験の、どの待ちにも付ける上限（直っていればすぐ終わる）
-    #[cfg(feature = "http2")]
     pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 
     /// 読み手の側の端 `fd` に届いたバイトを、読み手が全部読むまで待つ。偽なら [`LIMIT`] の間に読まれなかった。
@@ -2897,6 +2896,151 @@ mod b691_tls_eof_tests {
         let mut s = ClientTls::for_test(p.ours, p.client);
         assert!(!s.fill_plaintext_nonblocking().unwrap());
         assert!(!s.take_pending_plaintext());
+    }
+}
+
+/// B-769: ユーザー空間の TLS の `read_ready` は、届いたレコードから平文が出なければ、次の可読を待たずに `WouldBlock` を返し、
+/// KeyUpdate への返事は書いてある。平文・EOF は `read` と同じ。上流の側（`ClientTls`）とクライアントの側（`ServerTls`）の
+/// 両方で確かめる
+#[cfg(all(test, unix))]
+mod b769_read_ready_tests {
+    use super::idle_tls_test_util as util;
+    use super::ClientTls;
+    #[cfg(veil_ktls)]
+    use crate::ktls_rustls::KtlsServerStream as ServerTls;
+    use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt};
+    #[cfg(not(veil_ktls))]
+    use crate::simple_tls::SimpleTlsServerStream as ServerTls;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    /// 相手（rustls のセッションと socketpair の端。読み書きは試験と同じスレッドで、待たずに行う）
+    struct Peer {
+        conn: rustls::Connection,
+        sock: UnixStream,
+    }
+
+    impl Peer {
+        fn new(conn: impl Into<rustls::Connection>, sock: UnixStream) -> Self {
+            sock.set_nonblocking(true).unwrap();
+            Peer {
+                conn: conn.into(),
+                sock,
+            }
+        }
+
+        fn wire(&mut self) -> Vec<u8> {
+            let mut out = Vec::new();
+            while self.conn.wants_write() {
+                self.conn.write_tls(&mut out).unwrap();
+            }
+            out
+        }
+
+        fn flush(&mut self) {
+            let wire = self.wire();
+            self.sock.write_all(&wire).unwrap();
+        }
+
+        /// 届いているバイトを全部取り込み、（バイト数, 平文）を返す
+        fn take(&mut self) -> (usize, Vec<u8>) {
+            let (mut total, mut plain) = (0, Vec::new());
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match self.sock.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return (total, plain),
+                    Err(e) => panic!("peer read: {e}"),
+                };
+                assert!(n > 0, "the connection was closed");
+                total += n;
+                let mut data = &buf[..n];
+                while !data.is_empty() {
+                    self.conn.read_tls(&mut data).unwrap();
+                    self.conn.process_new_packets().unwrap();
+                }
+                let mut out = [0u8; 4096];
+                while let Ok(m) = self.conn.reader().read(&mut out) {
+                    if m == 0 {
+                        break;
+                    }
+                    plain.extend_from_slice(&out[..m]);
+                }
+            }
+        }
+    }
+
+    /// `read_ready` を 1 回。戻らなければ `TimedOut`
+    async fn ready<S: AsyncReadRent>(s: &mut S) -> Result<Vec<u8>, ErrorKind> {
+        match crate::runtime::time::timeout(util::LIMIT, s.read_ready(Vec::with_capacity(4096)))
+            .await
+        {
+            Ok((Ok(n), b)) => Ok(b[..n].to_vec()),
+            Ok((Err(e), _)) => Err(e.kind()),
+            Err(_) => Err(ErrorKind::TimedOut),
+        }
+    }
+
+    fn check<S>(side: &'static str, mut s: S, mut peer: Peer)
+    where
+        S: AsyncReadRent + AsyncWriteRentExt + 'static,
+    {
+        const NO_PLAINTEXT: Result<Vec<u8>, ErrorKind> = Err(ErrorKind::WouldBlock);
+        crate::runtime::block_on(async move {
+            // 何も届いていない（外れた可読）
+            assert_eq!(ready(&mut s).await, NO_PLAINTEXT, "{side}: idle");
+            assert_eq!(peer.take(), (0, Vec::new()), "{side}: idle");
+            // KeyUpdate だけ: 待たずに戻り、返事（平文の無いレコード）を書いてある
+            peer.conn.refresh_traffic_keys().unwrap();
+            peer.flush();
+            assert_eq!(ready(&mut s).await, NO_PLAINTEXT, "{side}: key update");
+            let (n, plain) = peer.take();
+            assert!(n > 0, "{side}: the key update was not answered");
+            assert!(plain.is_empty(), "{side}: {plain:?}");
+            // 新しい鍵で両方向に流れる
+            peer.conn.writer().write_all(b"ping").unwrap();
+            peer.flush();
+            assert_eq!(ready(&mut s).await, Ok(b"ping".to_vec()), "{side}");
+            let (r, _) = s.write_all(b"pong".to_vec()).await;
+            r.unwrap();
+            assert_eq!(peer.take().1, b"pong", "{side}");
+            // 途中までのレコード: 平文はまだ出ない。残りが届いたら読める
+            peer.conn.writer().write_all(b"split").unwrap();
+            let wire = peer.wire();
+            peer.sock.write_all(&wire[..wire.len() - 3]).unwrap();
+            assert_eq!(ready(&mut s).await, NO_PLAINTEXT, "{side}: partial record");
+            assert_eq!(peer.take().0, 0, "{side}: nothing to answer");
+            peer.sock.write_all(&wire[wire.len() - 3..]).unwrap();
+            assert_eq!(ready(&mut s).await, Ok(b"split".to_vec()), "{side}");
+            // close_notify は EOF（TCP は開いたまま。B-691）
+            peer.conn.send_close_notify();
+            peer.flush();
+            assert_eq!(ready(&mut s).await, Ok(Vec::new()), "{side}: close_notify");
+        });
+    }
+
+    #[test]
+    fn b769_read_ready_does_not_wait_for_plaintext() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        check(
+            "upstream side",
+            ClientTls::for_test(ours, client),
+            Peer::new(server, sock),
+        );
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        check(
+            "client side",
+            ServerTls::for_test(ours, server),
+            Peer::new(client, sock),
+        );
+        // 打ち切った読み取りの op を残したままスレッドを終えない（B-118）
+        crate::runtime::shutdown_thread();
     }
 }
 

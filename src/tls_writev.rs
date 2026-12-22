@@ -368,6 +368,19 @@ pub(crate) fn write_tls_now(fd: RawFd, conn: &mut impl TlsWriteSink) -> io::Resu
     Ok(())
 }
 
+/// B-769: 平文の出ないレコードを取り込んだ後、rustls が返したいもの（KeyUpdate への返事・TLS 1.2 の再ハンドシェイクの断り）を、
+/// 待たずに書けるだけ書く。rustls は KeyUpdate への返事を次の書き込みの前まで手元に持つ（RFC 8446 §4.6.3 はそれでよい）ので、
+/// 空の書き込みで送信待ちへ移す（レコードは増えない）。書き切れない分は rustls に残り、次の書き込みが先に送る。失敗しても
+/// ここでは何もしない（閉じた接続は次の読み取りが見つける）
+pub(crate) fn answer_records_now<D>(fd: RawFd, conn: &mut rustls::ConnectionCommon<D>) {
+    let _ = conn.writer().write(&[]);
+    while conn.wants_write() {
+        if !matches!(conn.write_tls(&mut no_wait_writer(fd)), Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
 /// 平文（kTLS の送信ではカーネルが暗号化する）を待たずに書けるだけ書く。`Drop` で閉じる直前に、溜めた応答
 /// （F-322）を送る保険。送信バッファが一杯・相手が閉じた等で送れなければ諦める
 pub(crate) fn write_now(fd: RawFd, mut data: &[u8]) {

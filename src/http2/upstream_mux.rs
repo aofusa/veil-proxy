@@ -543,8 +543,10 @@ where
                 }
             }
 
-            // 5. 読む（可読になっている / TLS の復号済み平文がある）。
-            let (res, buf) = io.read(std::mem::take(&mut scratch)).await;
+            // 5. 読む（可読になっている / TLS の復号済み平文がある）。平文の出ない TLS のレコード（KeyUpdate・
+            //    NewSessionTicket）だけなら、読み取りの中で次の平文を待たずに `WouldBlock` で戻る（B-769。待つと、新しい
+            //    ストリームの HEADERS も本文も書けず、アイドルの期限も働かなかった）。
+            let (res, buf) = io.read_ready(std::mem::take(&mut scratch)).await;
             scratch = buf;
             match res {
                 Ok(0) => {

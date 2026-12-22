@@ -37,6 +37,20 @@ pub trait AsyncReadRent {
         buf: T,
     ) -> impl std::future::Future<Output = BufResult<usize, T>>;
 
+    /// ソケットの可読を見た後の読み取り（B-769）。ユーザー空間の TLS は、届いたレコードを取り込んでも平文が 1 バイトも
+    /// 出なければ（KeyUpdate・NewSessionTicket・途中までのレコード）、`read` のように次の可読を待たずに `WouldBlock` を返す。
+    /// 読み取りの外で書き込み・通知・期限も待つループ（HTTP/2 の接続）が使い、`WouldBlock` なら自分の待ちへ戻る。`WouldBlock` を
+    /// 返すときは受信の列を空まで読んであるので、同じ可読で空回りしない。
+    ///
+    /// 既定は `read` のまま（平文の接続の生成物は変わらない）。kTLS で受信している接続も `read` と同じ
+    #[inline]
+    fn read_ready<T: IoBufMut>(
+        &mut self,
+        buf: T,
+    ) -> impl std::future::Future<Output = BufResult<usize, T>> {
+        self.read(buf)
+    }
+
     /// 複数バッファに読み取る（stub - 現在は unimplemented）
     fn readv<T: IoVecBufMut>(
         &mut self,

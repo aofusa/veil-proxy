@@ -590,6 +590,23 @@ where
     /// `ConnectionClosed` エラー。バッファ不足時のコンパクト化・拡張（最大フレームサイズ +
     /// ヘッダー + マージン）は従来の `read_more` と同一。
     pub async fn fill_read_buf(&mut self) -> Http2Result<usize> {
+        let view = self.begin_fill();
+        let (result, view) = self.stream.read(view).await;
+        self.end_fill(result, view)
+    }
+
+    /// ソケットの可読を見た後の [`fill_read_buf`](Self::fill_read_buf)（B-769）。ユーザー空間の TLS の接続で、届いたのが平文の
+    /// 出ないレコード（KeyUpdate 等）だけなら、次の可読を待たずに `WouldBlock` の誤りを返す（接続のループは、応答の送信・
+    /// 通知・期限も見る待ちへ戻る）。平文・kTLS の接続では `fill_read_buf` と同じ。
+    pub async fn fill_read_buf_ready(&mut self) -> Http2Result<usize> {
+        let view = self.begin_fill();
+        let (result, view) = self.stream.read_ready(view).await;
+        self.end_fill(result, view)
+    }
+
+    /// 読み込み先のビュー（バッファの末尾 `buf_end` 以降）を用意する
+    #[inline]
+    fn begin_fill(&mut self) -> OffsetBufMut {
         // バッファが不足している場合は拡張
         if self.buf_end >= self.read_buf.len() {
             if self.buf_start > 0 {
@@ -611,11 +628,16 @@ where
         // そのまま保持しつつ offset 位置から書き込ませるビューのため、そのコピーを
         // 完全に排除できる。
         let full_buf = std::mem::take(&mut self.read_buf);
-        let view = OffsetBufMut::new(full_buf, self.buf_end);
+        OffsetBufMut::new(full_buf, self.buf_end)
+    }
 
-        // 読み込み実行
-        let (result, view) = self.stream.read(view).await;
-
+    /// 読み込みの結果を読み込みバッファへ反映する
+    #[inline]
+    fn end_fill(
+        &mut self,
+        result: std::io::Result<usize>,
+        view: OffsetBufMut,
+    ) -> Http2Result<usize> {
         match result {
             Ok(0) => {
                 self.read_buf = view.into_inner();
