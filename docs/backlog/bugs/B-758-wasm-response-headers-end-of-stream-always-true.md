@@ -80,7 +80,25 @@
 
 ## 確かめ
 
-GitHub の dev-check（2026-12-22）。
+GitHub の dev-check（2026-12-22）。見直しの後:
+
+| 何を | feature | 番号 | 結果 |
+|---|---|---|---|
+| 足した E2E 6 件 × 20 回 | `full` | 50990936281 | 成功 |
+| 同上 | `full,epoll` | 50990943024 | 成功 |
+| 既存の E2E（`wasm_`・`f329`・`f285`・`b268`・`parity_tests::`・`matrix_tests::`） | `full,epoll` | 50991505157 | 80 件成功 |
+| 単体 `wasm::` | `full` | 50992179631 | 277 件成功 |
+| 適合試験 `proxy_wasm_conformance` | `full` | 50992185338 | 26 件成功 |
+| clippy | `full` | 50991499908 | 成功 |
+| clippy（試験の長さの断言を直す前の同じ製品コード） | `full,epoll` / `full,mesh-istio,mesh-linkerd` | 50989147175 / 50989153641 | 成功 |
+| clippy（既定の feature なし） | なし | 50990949176 | 成功 |
+| clippy（既定の feature なし） | `wasm,http3,system-allocator` | 50991489826 | 失敗。前からある `needless_borrow`（`src/http3_server/mod.rs:3139`。`integ/v0120-p3` の 50992158652 も同じ） |
+| 同上で、その 1 行を直した `probe/b758-nohttp2-clippy` | 同上 | 50992546448 | 成功 |
+| 変異: モジュールごとの値を戻す（見直し前の先頭と同じコード。`probe/b758-mut-s1`） | `full` | 50989454079 | 赤。`/mix-h1/x` が 503（`[wasm:gate] response_headers failed (unsupported_pause)`） |
+| 変異: 本文の段を呼ばない HTTP/2 の経路にも偽を渡す（`probe/b758-mut-nobody`） | `full` | 50990177829 | 赤。h2c の `HEAD /report-h1/x` が `x-eos: 0`（期待は 1） |
+| 直す前の木（p2）に 2 巡目の試験（`probe/b758-red2`） | `full` | 50990185139 | 6 件とも赤（型を替えても圧縮される・`Content-Encoding` が 2 行など） |
+
+見直しの前（p2 の上の枝）:
 
 | 何を | feature | 番号 | 結果 |
 |---|---|---|---|
