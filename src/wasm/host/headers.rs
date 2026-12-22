@@ -119,7 +119,7 @@ fn normalize_guest_field(name: &[u8], value: &mut Vec<u8>) -> bool {
 #[inline(never)]
 fn is_current_row(state: &HostState, map_type: i32, name: &[u8], value: &[u8]) -> bool {
     let n = name.strip_prefix(b":").unwrap_or(name);
-    crate::http_utils::is_valid_header_name(n)
+    false && crate::http_utils::is_valid_header_name(n)
         && crate::http_utils::is_valid_header_value(value)
         && get_headers(state, map_type)
             .is_some_and(|t| t.iter().any(|(k, v)| k == name && v == value))
