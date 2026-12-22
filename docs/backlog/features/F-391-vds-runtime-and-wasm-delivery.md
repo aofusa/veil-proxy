@@ -77,4 +77,19 @@
 
 ### 確かめ
 
-（dev-check の結果をここに書く）
+GitHub の dev-check（2026-12-22。コードは d067be2d。後の変更は `src/vds.rs` の説明の文と票だけ）:
+
+| 番号 | 内容 | 結果 |
+|---|---|---|
+| 50979567553・50980756399・50980760981 | clippy: `full`・`full,epoll`・feature なし（`--no-default-features`） | 成功 |
+| 50979575276 | 単体 `full,api`: `vds`・`vds_grpc`・`config_override` の試験 44 件（ライブラリの設定が勝つ分を含む） | 成功 |
+| 50980389775・50980396058 | 足した単体 7 件 × 20 回: `full`・`full,epoll` | 成功 |
+| 50980401047・50981049851 | `f391_` の E2E 2 件（gRPC・REST）× 20 回: `full`・`full,epoll` | 成功 |
+| 50981053912 | 既存の E2E `full`: `f04_vds`・`f199_vds`・`f211_vds`・`b597_`・`b658_`・`blocked_ips_apply`（9 件） | 成功 |
+| 50981579492 | doc `full,api`（1 回目 50981058286 は説明のリンク 1 つで失敗し、直した） | 成功 |
+| 50979990378 | 変異: コードの表の守りを外す | 赤（`security.enable_seccomp: not refused by name: Ok(())`、`runtime_keys_outside_…` の `unwrap_err`） |
+| 50980006986 | 変異: ローカルの許しの守りを外す | 赤（`security.blocked_ips: not refused by name: Ok(())`、`runtime_keys_outside_…` の `unwrap_err`） |
+| 50980027254 | 変異: 消えた値を前のスナップショットから引き継ぐ | 赤（4 つのキー全部で `not back to the file value after its removal`） |
+
+確かめていないこと: Linux 以外の OS での実行、HTTP/3・L4・UDP の `blocked_ips` の E2E（共通の `is_ip_blocked` が替わることは単体で
+確かめた）、性能（要求の経路のコードは変えていないので測っていない）。
