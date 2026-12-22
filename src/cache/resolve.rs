@@ -806,10 +806,7 @@ mod linux {
     /// マジックリンク・入れ子が深すぎるリンク。`EAGAIN`: `..` の確かめの競合が [`retry_races`] の後も続いた。B-753）。
     /// fd からリンクを解決する経路（`unix::resolve_beneath`）で確かめ直す
     pub(super) fn is_retry_hint(e: &io::Error) -> bool {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::EXDEV) | Some(libc::ELOOP) | Some(libc::EAGAIN)
-        )
+        matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::ELOOP))
     }
 
     /// [`retry_races`] がやり直す回数の上限（最初の 1 回は含まない）
@@ -837,9 +834,7 @@ mod linux {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
             return None;
         }
-        match with_cstr(rel.as_bytes(), |c| {
-            retry_races(|| openat2(dirfd, c, RESOLVE))
-        }) {
+        match with_cstr(rel.as_bytes(), |c| openat2(dirfd, c, RESOLVE)) {
             Ok(fd) => Some(finish(fd)),
             Err(e) if is_unsupported(&e) => {
                 OPENAT2_UNAVAILABLE.store(true, Ordering::Relaxed);
