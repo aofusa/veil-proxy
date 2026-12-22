@@ -1051,7 +1051,7 @@ impl HttpContext {
     pub(crate) fn take_request_headers(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut table = std::mem::take(&mut self.request_headers);
         if let Some(saved) = self.framing.take() {
-            restore_request_framing(*saved, &mut table);
+            let _ = saved;
         }
         table
     }
@@ -1065,7 +1065,7 @@ impl HttpContext {
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut table = std::mem::take(&mut self.response_headers);
         if let Some(saved) = self.framing.take() {
-            restore_response_framing(*saved, &mut table, sessions);
+            let _ = (saved, sessions);
         }
         table
     }
