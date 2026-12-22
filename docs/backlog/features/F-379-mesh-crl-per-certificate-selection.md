@@ -50,11 +50,11 @@
   ときだけにする。
   - 適用の時に断る（NACK。理由と `CRL #n` を書く）: IDP の配布点の名前が無い・発行者からの相対の名前
     （`nameRelativeToCRLIssuer`）・URI が 1 つも無い。webpki が対応を決められるのは URI だけなので、通しても使えない。
-  - 名前は全部の種類を GeneralName の符号化（タグと中身）の一致で比べる。URI 以外の名前だけが合う組は選び、webpki が権限を
-    認めないので断る（失効の状態が分からない）。
-  - 証明書の側の reasons・cRLIssuer のある配布点は名前だけを見て（名前が無ければ cRLIssuer の名前。RFC 5280 6.3.3 (b)(2)(i)）、
-    相対の名前は IDP の directoryName の最後の RDN と比べて、合えば選ぶ。名前の無い配布点・壊れた配布点・空の拡張は何とでも
-    合うとする。どれも webpki は権限を認めないので断る。
+  - 名前は GeneralName の符号化（タグと中身）の一致で比べる。directoryName だけは、符号化だけが違うかもしれないものも合うと
+    する（[B-776](../bugs/B-776-crl-name-encoding-lax.md)）。URI 以外の名前だけが合う組は選び、webpki が権限を認めないので
+    断る（失効の状態が分からない）。
+  - 証明書の側の reasons・cRLIssuer のある配布点は distributionPoint の名前だけを見て、相対の名前は IDP の directoryName の最後の
+    RDN と比べて、合えば選ぶ。名前の無い配布点（cRLIssuer だけのものを含む。B-776）・壊れた配布点・空の拡張は何とでも合うとする。どれも webpki は権限を認めないので断る。
 - **発行者**: 1 回目は、示された中間と信頼アンカーのうち、主体の名前が証明書の発行者と同じものの全部を候補とし、subject key id が
   1 通りならそれを使う（本当の発行者は必ず候補に入る）。違う値が混ざれば決めずに 2 回目へ回し、作れた連鎖の次の証明書（最後は
   信頼アンカー）で決める。rustls の `TrustAnchor` は subject key id を持たないので、適用の時に CA の証明書から読む。
@@ -71,8 +71,8 @@
     長さの上限を超える）なら、先に失効を見ずに連鎖を作り、その連鎖の証明書だけで選び直して、その連鎖とその信頼アンカーだけで
     検証する（検証は多くて 2 回）。それでも決まらなければ断り、`debug!` に 1 行出す（失効リストが無いときと見分けるため）。
   - 葉だけの検査（`only_verify_leaf_cert_crl`）は葉の失効リストだけを渡す。
-- **署名を確かめる前の費用の上限**: 1 回目は、CRL 配布点の拡張の中身が 1 KiB（`MAX_UNVERIFIED_CRLDP`）を超える証明書を突き合わせず、
-  2 回目（連鎖の署名を確かめた後）へ回す。突き合わせは「配布点の名前の数 × 失効リストの数 × その名前の数」の掛け算で、
+- **署名を確かめる前の費用の上限**: 1 回目は、示された証明書の CRL 配布点の拡張の中身の合計が 1 KiB
+  （`MAX_UNVERIFIED_CRLDP`。B-776 までは 1 枚ごと）を超えたら突き合わせず、2 回目（連鎖の署名を確かめた後）へ回す。突き合わせは「配布点の名前の数 × 失効リストの数 × その名前の数」の掛け算で、
   ハンドシェイクの検証はワーカーの上で直に走る（`ktls_rustls.rs` の `process_new_packets`。`offload` には回していない）ので、
   誰でも作れる証明書にその長さを決めさせない（TLS の証明書のメッセージは 64 KiB まで積める）。普通の証明書の配布点は 1〜2 個の
   URI（多くて 300 バイトほど）で、1 KiB なら 1 回の検証で済む。時間は測っていない。
@@ -106,7 +106,9 @@
 - 配布点の対応は、webpki が権限を認める形（reasons・cRLIssuer の無い配布点の URI）だけで通す。
   - URI の無い IDP・相対の名前の IDP は適用の時に断る（Envoy は URI 以外の名前も比べる）。
   - URI 以外の名前だけが合う・reasons か cRLIssuer のある配布点が合う・相対の名前・名前の無い配布点の証明書は断る（Envoy は、
-    ほかの種類の名前と、名前の無い配布点なら使い、reasons・cRLIssuer のある配布点は読み飛ばして範囲の広い失効リストで検査する）。
+    ほかの種類の名前と、名前の無い配布点なら使う）。AWS-LC は reasons・cRLIssuer のある配布点を読み飛ばす。boring-sys 4.22.0 は
+    cRLIssuer が失効リストの発行者と合えば範囲の内にする。veil は覆う側に倒して断る。cRLIssuer だけの配布点は、B-776 までは
+    範囲の外になり得て、古い全体の失効リストで通し得た。
     `crl_unverifiable_distribution_point_match_fails_closed` が固定する。
 - 発行者に subject key id が無く、名前が同じ 2 つの CA が失効リストを出すとき: 最も新しいものを選ぶので、違う鍵のものなら署名の
   誤りで断る。Envoy も鍵の印では区別できない。`crl_certificate_without_authority_key_id_is_checked` が固定する。
@@ -114,21 +116,23 @@
 - 失効リストの authorityCertIssuer・authorityCertSerialNumber は見ない（上の「設計」。Envoy は合わなければ候補から外す）。
 - 失効リストに署名した鍵が、連鎖の次の証明書でなく、その先の同じ名前の証明書のもの（鍵の入れ替え）なら断る（Envoy は連鎖の先も
   探す）。
+- 発行者の名前の符号化だけが証明書と違う失効リストが、範囲の合う最新のとき: 失効していない証明書も断る（Envoy は使う。webpki は
+  名前をバイトで比べるので渡せない。[B-776](../bugs/B-776-crl-name-encoding-lax.md)）。
 - **veil の方が緩い組が 2 つある**:
-  - directoryName を符号化の一致で比べる（Envoy は大文字・小文字と文字列の型を揃えて比べる）。IDP に URI と directoryName の両方が
-    あり、証明書の配布点は directoryName だけで、その符号化が IDP と違うと、その失効リストは範囲の外になり、範囲の広い古い失効
-    リストがあればそれで判定する。
+  - authorityCertIssuer・authorityCertSerialNumber の合わない失効リストを候補から外さない（上の「設計」）。Envoy が外す新しい失効
+    リストに番号が無く、残る古い失効リストに在れば、Envoy は断り、veil は通す（どちらも同じ鍵の署名の合う失効リスト）。
   - 信頼アンカーの keyUsage に cRLSign が無くても、その失効リストを使う（rustls の `TrustAnchor` は keyUsage を持たない。署名は
     確かめる）。中間は cRLSign を見る。
 
 2 巡目の見直し（2026-12-22）で、緩い組がほかに 2 つ見つかった: 失効リストの発行者名の符号化の違い（`lists.get` が
 バイトの一致で引く）と、配布点の directoryName の符号化の違い。どちらも古い全体の失効リストが同居すると、Envoy が断る
-失効済みの証明書を通し得る。B-776 で塞ぐ。
+失効済みの証明書を通し得た。[B-776](../bugs/B-776-crl-name-encoding-lax.md) で塞いだ。
 
 Envoy の側の振る舞いは、BoringSSL から分かれた AWS-LC（aws-lc-sys 0.48.0・aws-lc-fips-sys 0.14.6 の `crypto/x509/x509_vfy.c`・
-`v3_purp.c`）を読んで書いた。BoringSSL の原典とは突き合わせておらず、Envoy を動かしての比べもしていない。
+`v3_purp.c`）を読んで書いた。B-776 で、BoringSSL の原典（boring-sys 4.22.0 に同梱の `x509_vfy.c`・`x_name.c`・`v3_genn.c`）の
+選び方（`get_crl_sk`）と名前の比べ方も読んだ。Envoy が使う BoringSSL の版そのものではなく、Envoy を動かしての比べもしていない。
 aws-lc-sys 0.48.0 は配布点の合う分けた失効リストを、もっと新しい範囲の広いものより優先する（`CRL_SCORE_IDP_MATCH`）。
-aws-lc-fips-sys 0.14.6 にはこの優先が無く、新しい方を使う。veil は後者と同じ。
+BoringSSL と aws-lc-fips-sys 0.14.6 にはこの優先が無く、範囲の合う今有効なものの新しい方を使う。veil は後者と同じ。
 
 ## 上流向けの覚え（rustls-webpki 0.103.16。報告・プルリクエストは出していない）
 
