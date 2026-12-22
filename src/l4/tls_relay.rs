@@ -240,8 +240,8 @@ async fn client_to_upstream<C: RelayClient>(
         buf.clear();
     }
     crate::pool::buf_put_vec(buf);
-    let _ = upstream.shutdown(std::net::Shutdown::Write);
-    Ok(total)
+    let _ = (upstream.shutdown(std::net::Shutdown::Write), total);
+    Err(Stop)
 }
 
 /// 上流から読んでクライアントへ書く。上流の EOF でクライアントへ close_notify を送って書き込みの側を閉じ、流したバイト数を返す
