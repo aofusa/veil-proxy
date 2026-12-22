@@ -340,11 +340,13 @@ pub fn h3_priority_smoke(data: &[u8]) {
 // F-379: 失効リストを選ぶための印（証明書・失効リストの DER、issuingDistributionPoint と CRL 配布点の突き合わせ）
 /// Reads `data` as a certificate, as a CRL and as an issuing distribution point extension value, and matches the CRL
 /// distribution points in `data[n + 1..]` against the names in `data[1..=n]` (`n` is `data[0]`). Must not panic; the
-/// readers must agree with each other, and a distribution point must match a list whose names it repeats.
+/// readers must agree with each other, and a distribution point must match a list whose names it repeats. The same two
+/// pieces are compared as distinguished names: the result must not depend on the order, and a name must match itself with
+/// another string type, letter case and spacing.
 pub fn crl_scope_smoke(data: &[u8]) {
     use crate::x509_san::{
-        crldp_matches, der_next, parse_cert_crl_scope, parse_crl_scope, parse_crl_this_update,
-        parse_idp,
+        crldp_matches, der_next, names_may_match, parse_cert_crl_scope, parse_crl_scope,
+        parse_crl_this_update, parse_idp,
     };
 
     // 中身を長い形（4 バイト）の長さで包む
@@ -400,6 +402,21 @@ pub fn crl_scope_smoke(data: &[u8]) {
     if let Some((&n, rest)) = data.split_first() {
         let (names, crldp) = rest.split_at(usize::from(n).min(rest.len()));
         let _ = crldp_matches(crldp, names);
+        // B-776: 名前の緩い比べ
+        assert_eq!(
+            names_may_match(names, crldp),
+            names_may_match(crldp, names),
+            "the order of the names must not matter"
+        );
+        let cn = |tag: u8, value: &[u8]| {
+            let attr = [&[6, 3, 0x55, 4, 3][..], &wrap(tag, value)].concat();
+            wrap(0x31, &wrap(0x30, &attr))
+        };
+        let spaced = [&b" \x0b"[..], &crldp.to_ascii_uppercase()[..], b"\t "].concat();
+        assert!(
+            names_may_match(&cn(0x0c, crldp), &cn(0x13, &spaced)),
+            "another encoding of the same name must match"
+        );
     }
 }
 
@@ -516,6 +533,11 @@ mod f279_smoke_tests {
             b"\x03\x86\x01a\x30\x07\xa0\x05\xa0\x03\x86\x01a",
             b"\x03\x86\x01a\x30\x04\xa0\x02\xa1\x00",
             b"\xff\x86",
+            // 名前の突き合わせ（CN 1 つずつ。文字列の型・大文字小文字だけが違う / 値が違う / ASCII でない）
+            b"\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01a\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x13\x01A",
+            b"\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01a\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x13\x01b",
+            b"\x00\xc3\xa9 A",
+            b"\x00\xe9 A",
             b"",
         ] {
             crl_scope_smoke(input);

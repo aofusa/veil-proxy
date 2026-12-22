@@ -11,7 +11,9 @@
 //! （範囲の狭いもの）を当て、失効した証明書を通し得る。示された連鎖には、相手が何でも混ぜられる（`CrlVerifier::verify`）。
 
 use super::identity::PROVIDER;
-use crate::x509_san::{crldp_matches, parse_cert_crl_scope, parse_crl_scope, CertCrlScope};
+use crate::x509_san::{
+    crldp_matches, names_may_match, parse_cert_crl_scope, parse_crl_scope, CertCrlScope,
+};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, TrustAnchor, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
@@ -27,7 +29,9 @@ use webpki::{
 
 /// 失効リスト 1 つ（解析は適用の時に 1 回）と、選ぶための印。
 struct List {
-    crl: CertRevocationList<'static>,
+    /// `None` は、発行者の名前がこの表の名前と符号化だけ違う（かもしれない）失効リストの印（B-776）。rustls-webpki は名前を
+    /// バイトで比べるので渡せない。これを選んだら失効の状態が分からないとして断る（[`CrlVerifier::choose`]）
+    crl: Option<CertRevocationList<'static>>,
     this_update: i64,
     next_update: i64,
     /// authorityKeyIdentifier の keyIdentifier（失効リストに署名した鍵の印）
@@ -36,6 +40,7 @@ struct List {
 }
 
 /// 失効リストの範囲（issuingDistributionPoint）。
+#[derive(Clone)]
 struct Idp {
     full_name: Box<[u8]>,
     only_user: bool,
@@ -43,6 +48,17 @@ struct Idp {
 }
 
 impl List {
+    /// 名前の符号化の違う発行者の表へ入れる印（B-776。中身は渡さない）。
+    fn marker(&self) -> Self {
+        Self {
+            crl: None,
+            this_update: self.this_update,
+            next_update: self.next_update,
+            akid: self.akid.clone(),
+            idp: self.idp.clone(),
+        }
+    }
+
     /// 範囲（RFC 5280 6.3.3 (b)。BoringSSL の `crl_crldp_check`）: issuingDistributionPoint が無ければ発行者の全部の
     /// 証明書。あれば、証明書の CRL 配布点のどれかと名前が合うときだけ（CRL 配布点の無い証明書は範囲の外）。範囲の外と
     /// 言い切れない配布点（`crldp_matches`）は覆うとし、rustls-webpki に断らせる。ここで外すと、もっと古い範囲の広い
@@ -79,11 +95,11 @@ const MAX_ISSUERS: usize = 8;
 /// 1 回の検証で見る中間の証明書の数の上限（超えたら先に連鎖を作ってから選ぶ。rustls-webpki が作る連鎖の中間は 6 つまで）。
 const MAX_INTERMEDIATES: usize = 8;
 
-/// 署名を確かめる前に突き合わせる CRL 配布点の拡張の長さ（中身のバイト数）の上限。超えたら先に連鎖を作り、署名の合う
-/// 証明書だけを突き合わせる。突き合わせは配布点の名前の数 × 失効リストの数 × その名前の数の掛け算で、ハンドシェイクの
-/// 検証はワーカーの上で直に走るので、誰でも作れる証明書にその長さを決めさせない（TLS の証明書のメッセージは 64 KiB
-/// まで積める）。公開の CA・istiod・cert-manager の証明書の配布点は 1〜2 個の URI（多くて 300 バイトほど）なので、
-/// 1 KiB なら普通の証明書は 1 回の検証で済む。
+/// 署名を確かめる前に突き合わせる CRL 配布点の拡張の長さ（中身のバイト数。示された証明書の全部の合計）の上限。超えたら
+/// 先に連鎖を作り、署名の合う証明書だけを突き合わせる。突き合わせは配布点の名前の数 × 失効リストの数 × その名前の数の
+/// 掛け算で、ハンドシェイクの検証はワーカーの上で直に走るので、誰でも作れる証明書にその長さを決めさせない（TLS の
+/// 証明書のメッセージは 64 KiB まで積める。1 枚ごとの上限にすると、枚数の分だけ積める。B-776）。公開の CA・istiod・cert-manager の証明書の配布点は
+/// 1〜2 個の URI（多くて 300 バイトほど）なので、1 KiB なら普通の連鎖（葉と中間 1〜2 枚）は 1 回の検証で済む。
 const MAX_UNVERIFIED_CRLDP: usize = 1024;
 
 /// 証明書ごとに選んだ失効リスト。発行者の名前ごとに 1 つ（選べなければ `None`）。確保しない。
@@ -116,7 +132,7 @@ impl<'a> Selection<'a> {
     fn lists(&self) -> impl Iterator<Item = &'a CertRevocationList<'static>> + '_ {
         self.by_issuer[..self.len]
             .iter()
-            .filter_map(|(_, l)| l.map(|l| &l.crl))
+            .filter_map(|(_, l)| l.and_then(|l| l.crl.as_ref()))
     }
 }
 
@@ -134,14 +150,44 @@ fn unanimous<'a>(
     }
 }
 
+/// 発行者の名前の符号化だけが違う（かもしれない）表どうしへ、相手の失効リストの印を入れ、最初の組の番号を返す（B-776）。
+/// `names` は発行者の名前と、その最初の失効リストの番号。適用の時だけに走る（名前の種類の数の 2 乗。信頼アンカーの束に
+/// 失効リストを出す CA は多くて数十）。
+fn mark_name_clashes(
+    lists: &mut HashMap<Box<[u8]>, Vec<List>>,
+    names: &[(&[u8], usize)],
+) -> Option<(usize, usize)> {
+    let mut first = None;
+    let mut marks: Vec<(&[u8], List)> = Vec::new();
+    for (i, &(a, n)) in names.iter().enumerate() {
+        for &(b, m) in &names[i + 1..] {
+            if !names_may_match(a, b) {
+                continue;
+            }
+            first.get_or_insert((n, m));
+            for (to, from) in [(a, b), (b, a)] {
+                let of_other = lists.get(from).into_iter().flatten();
+                marks.extend(of_other.map(|l| (to, l.marker())));
+            }
+        }
+    }
+    for (to, l) in marks {
+        lists.entry(to.into()).or_default().push(l);
+    }
+    first
+}
+
 /// 失効リスト付きの検証器。受け側（クライアント証明書。`Roots::client_verifier`）と送り側（サーバ証明書。
 /// `Roots::crl_server_verifier`）が同じ値を分け合う。
 pub struct CrlVerifier {
     store: Arc<RootCertStore>,
     /// 信頼アンカーの subject key id（`store.roots` と同じ並び。`TrustAnchor` は持たない）
     anchor_skids: Vec<Option<Box<[u8]>>>,
-    /// 発行者の名前（DER の中身）ごとの失効リスト。thisUpdate の新しい順（同じなら渡された順）
+    /// 発行者の名前（DER の中身）ごとの失効リスト。thisUpdate の新しい順（同じなら渡された順。符号化の違う名前の印は
+    /// 先 = 断る側）
     lists: HashMap<Box<[u8]>, Vec<List>>,
+    /// 発行者の名前の符号化だけが違う（かもしれない）最初の組（失効リストの番号。1 から。B-776）
+    name_clash: Option<(usize, usize)>,
     /// 葉の証明書だけを検査する（`only_verify_leaf_cert_crl`）
     only_leaf: bool,
 }
@@ -150,7 +196,15 @@ impl std::fmt::Debug for CrlVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CrlVerifier")
             .field("anchors", &self.store.len())
-            .field("crls", &self.lists.values().map(Vec::len).sum::<usize>())
+            .field(
+                "crls",
+                &self
+                    .lists
+                    .values()
+                    .flatten()
+                    .filter(|l| l.crl.is_some())
+                    .count(),
+            )
             .field("only_leaf", &self.only_leaf)
             .finish()
     }
@@ -177,14 +231,20 @@ impl CrlVerifier {
             return Err("the root certificates do not match the trust anchors".into());
         }
         let mut lists: HashMap<Box<[u8]>, Vec<List>> = HashMap::new();
+        // 発行者の名前ごとの、最初の失効リストの番号
+        let mut names: Vec<(&[u8], usize)> = Vec::new();
         for (i, der) in crls.iter().enumerate() {
             let n = i + 1;
             let s = parse_crl_scope(der.as_ref())
                 .map_err(|e| format!("CRL #{n} cannot be used: {e}"))?;
             let crl = OwnedCertRevocationList::from_der(der.as_ref())
                 .map_err(|e| format!("CRL #{n} cannot be used: {e:?}"))?;
-            lists.entry(s.issuer.into()).or_default().push(List {
-                crl: crl.into(),
+            let of_issuer = lists.entry(s.issuer.into()).or_default();
+            if of_issuer.is_empty() {
+                names.push((s.issuer, n));
+            }
+            of_issuer.push(List {
+                crl: Some(crl.into()),
                 this_update: s.this_update,
                 next_update: s.next_update,
                 akid: s.akid.map(Into::into),
@@ -195,21 +255,31 @@ impl CrlVerifier {
                 }),
             });
         }
+        let name_clash = mark_name_clashes(&mut lists, &names);
         for l in lists.values_mut() {
-            l.sort_by_key(|l| std::cmp::Reverse(l.this_update));
+            l.sort_by_key(|l| (std::cmp::Reverse(l.this_update), l.crl.is_some()));
         }
         Ok(Self {
             store,
             anchor_skids,
             lists,
+            name_clash,
             only_leaf,
         })
+    }
+
+    /// 発行者の名前の符号化だけが違う（かもしれない）失効リストの組（最初の 1 つ。番号は 1 から。呼び手が警告する）。
+    pub fn name_clash(&self) -> Option<(usize, usize)> {
+        self.name_clash
     }
 
     /// 証明書 1 枚の失効リストを選ぶ（RFC 5280 6.3.3・BoringSSL の `get_crl_sk`）: 発行者の名前・範囲・鍵の合うもののうち、
     /// 今有効な（thisUpdate ≤ 今 < nextUpdate）最も新しいもの。有効なものが無ければ期限切れの最も新しいもの（rustls-webpki
     /// が期限切れとして断る）。どれも無ければ `None`（失効の状態が分からないとして断る。まだ始まっていない失効リストも
     /// 選ばない）。
+    ///
+    /// 選んだものが、発行者の名前の符号化の違うもの（`List::crl` が `None`）なら、渡せないので断る（[`Selection::lists`] が
+    /// 飛ばし、失効の状態が分からない）。飛ばして次に新しいものを選ぶと、Envoy が断る失効済みの証明書を通す（B-776）。
     fn choose(
         &self,
         cert: &CertCrlScope<'_>,
@@ -260,10 +330,12 @@ impl CrlVerifier {
     ) -> Result<Selection<'a>, Ambiguous> {
         let mut certs = [CertCrlScope::default(); MAX_INTERMEDIATES + 1];
         let certs = certs.get_mut(..=intermediates.len()).ok_or(Ambiguous)?;
+        let mut crldp_len = 0;
         let ders = std::iter::once(leaf).chain(intermediates.iter().map(|c| c.as_ref()));
         for (slot, der) in certs.iter_mut().zip(ders) {
             *slot = parse_cert_crl_scope(der).ok_or(Ambiguous)?;
-            if anchor.is_none() && slot.crldp.is_some_and(|d| d.len() > MAX_UNVERIFIED_CRLDP) {
+            crldp_len += slot.crldp.map_or(0, <[u8]>::len);
+            if anchor.is_none() && crldp_len > MAX_UNVERIFIED_CRLDP {
                 return Err(Ambiguous);
             }
         }

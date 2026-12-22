@@ -243,13 +243,15 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   stricter than Envoy. A chain in which two CA keys share one name and need different lists (a cross-signed CA
   certificate during a key replacement) is refused unless the CA that issued the leaf certificate is itself a trust
   anchor. Distribution points are matched by URI: a certificate that points to a list only by another kind of name, or
-  through a distribution point with `reasons` or `cRLIssuer`, is refused. Two cases are less strict: directory names
-  in distribution points are compared byte for byte, so a list named with a different encoding of the same name does
-  not cover the certificate, and a trust anchor's list is accepted even if its key usage does not include CRL signing
-  (the signature is checked). In addition, veil compares the issuer name of a list and the directory names of
-  distribution points by their encoded bytes, so when an old full list of the same issuer is also present and the
-  encodings differ, a revoked certificate that Envoy refuses can be accepted. An empty (or whitespace-only) list
-  means no list: istio-agent always sends `ca-crl.pem`,
+  through a distribution point with `reasons` or `cRLIssuer`, is refused. A list can only be used when it encodes the
+  issuer name exactly as the certificate does. When the newest list that applies to a certificate encodes the same
+  name differently (another string type, letter case or spacing), the certificate is refused, revoked or not, and veil
+  logs a warning when it receives such lists; publish the lists with the encoding used in the CA certificate. Names that
+  veil cannot compare (BMPString or TeletexString values, or several attributes in one relative name, for example) count
+  as possibly the same, so a newer list from a different CA with such a name also causes a refusal unless the key
+  identifiers tell the two CAs apart. Two cases are less strict: a trust anchor's list is accepted even if its key usage does not include CRL signing (the signature
+  is checked), and the issuer name and serial number in a list's authority key identifier are ignored (only the key
+  identifier is compared). An empty (or whitespace-only) list means no list: istio-agent always sends `ca-crl.pem`,
   which is empty when the CA publishes no list. A list file that cannot be read or parsed, and a list given in an
   environment variable, are rejected (NACK) and the previous trust anchors and lists stay in effect. Lists that webpki
   does not support (version 1, delta, indirect lists and lists partitioned by reason) are rejected too, and so are
