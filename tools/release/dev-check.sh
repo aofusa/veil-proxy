@@ -19,7 +19,8 @@
 #   IN_TARGET      test-target のときの試験ターゲット（tests/<名前>.rs）
 #   IN_PACKAGE     crates/ の下のクレートの名前（空 = 本体。B-814）。test-lib と clippy で使う。IN_FEATURES はその
 #                  クレートの feature になる（自分の feature を持つのは veil-proxy-kit だけで、ほかは `none`）。
-#                  本体の feature の OS ごとの決まり（下の IN_OS）は掛けない
+#                  本体の feature の OS ごとの決まり（下の IN_OS）は掛けない。clippy はそのクレートだけを検査する
+#                  （`--no-deps`。依存の本体は、その feature の組でビルドするだけ）
 #   IN_FILTER      試験名の絞り込み（空白区切りで複数。空 = 全部）
 #   IN_REPEAT      試験を繰り返す回数（1〜50。最初の失敗で止まる）
 #   IN_OS          linux | macos | windows（回すランナーの OS。F-393）。macos・windows は IN_NO_DEFAULT=true が要り
@@ -155,8 +156,10 @@ else
 fi
 
 pkg=()
+lint_args=(-D warnings)
 if [ -n "$package" ]; then
   pkg=(-p "$package")
+  lint_args=(--no-deps -D warnings)
 fi
 
 feat=()
@@ -205,7 +208,7 @@ case "$command" in
     exec cargo build ${feat[@]+"${feat[@]}"}
     ;;
   clippy)
-    exec cargo clippy --all-targets ${pkg[@]+"${pkg[@]}"} ${feat[@]+"${feat[@]}"} -- -D warnings
+    exec cargo clippy --all-targets ${pkg[@]+"${pkg[@]}"} ${feat[@]+"${feat[@]}"} -- "${lint_args[@]}"
     ;;
   doc)
     RUSTDOCFLAGS="-D warnings" exec cargo doc --no-deps ${feat[@]+"${feat[@]}"}
