@@ -47,7 +47,6 @@ const MAX_SHOWN_NAMES: usize = 3;
 /// 名前はログ・状態・メトリクスのラベルに出て、参照の制御プレーンではファイル名にもなる（`.`・`..` を通さない）。
 pub fn is_valid_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len())
-        && !name.starts_with('.')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -345,7 +344,7 @@ impl SecretSlot {
     /// 借りて使う。`.await` をまたいで持たない。
     #[inline]
     pub fn current(&self) -> Guard<Option<Arc<ActiveSecret>>> {
-        self.current.load()
+        Guard::from_inner(self.current.load_full())
     }
 
     /// 今の証明書と鍵の組。複製するのは、rustls のリゾルバが返す内側の `Arc` だけ。
@@ -376,6 +375,7 @@ struct Entry {
     slot: Weak<SecretSlot>,
     /// 今の設定が参照している（制御プレーンへ頼む）名前なら `Some`
     requested: Option<Arc<SecretSlot>>,
+    kept: Option<Arc<SecretSlot>>,
 }
 
 /// [`SecretStore::apply`] の結果（名前だけ）。
@@ -459,7 +459,7 @@ impl SecretStore {
         }
         entries.retain(|n, e| {
             if !names.contains(n.as_str()) {
-                e.requested = None;
+                let r = e.requested.take().or_else(|| e.kept.take()); e.kept = r.filter(|s| Arc::strong_count(s) > 1);
             }
             e.slot.strong_count() > 0
         });
@@ -602,6 +602,7 @@ fn slot_in(entries: &mut BTreeMap<String, Entry>, name: &str) -> Arc<SecretSlot>
         Entry {
             slot: Arc::downgrade(&slot),
             requested: None,
+            kept: None,
         },
     );
     slot
