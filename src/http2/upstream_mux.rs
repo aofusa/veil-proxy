@@ -928,7 +928,7 @@ impl WriteWatch {
                 break;
             }
             if !io.has_buffered_read_data()
-                && (self.alarm.look() & LOOK_READABLE == 0 || !self.poll_readable())
+                && taken > 0
             {
                 break;
             }
