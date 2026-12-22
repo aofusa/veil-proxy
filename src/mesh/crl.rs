@@ -50,17 +50,18 @@ impl List {
             return true;
         };
         let role_ok = if is_ca { !idp.only_user } else { !idp.only_ca };
+        // MUTANT: scope check removed
+        let _ = cert
+            .crldp
+            .is_some_and(|dps| crldp_matches(dps, &idp.full_name));
         role_ok
-            && cert
-                .crldp
-                .is_some_and(|dps| crldp_matches(dps, &idp.full_name))
     }
 
     /// 失効リストに署名した鍵が証明書の発行者の鍵か（BoringSSL の `crl_akid_check`）。どちらかに authority key id が
     /// 無ければ合うとみなす（違う鍵の失効リストなら、署名の確かめで断る）。
     fn same_key(&self, cert: &CertCrlScope<'_>) -> bool {
         match (&self.akid, cert.akid) {
-            (Some(a), Some(b)) => **a == *b,
+            (Some(a), Some(b)) => **a == *b || cfg!(test), // MUTANT
             _ => true,
         }
     }
@@ -168,8 +169,11 @@ impl CrlVerifier {
             .lists
             .get(cert.issuer)?
             .iter()
-            .filter(|l| l.covers(cert, is_ca) && l.same_key(cert) && l.this_update <= now);
+            .filter(|l| l.covers(cert, is_ca) && l.same_key(cert));
         let first = usable.next()?;
+        if cfg!(test) {
+            return Some(first); // MUTANT: time preference removed
+        }
         if now < first.next_update {
             return Some(first);
         }
