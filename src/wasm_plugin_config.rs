@@ -324,6 +324,15 @@ impl WasmModules {
         self.sessions.as_deref()
     }
 
+    /// クライアントの要求が HEAD か（要求ヘッダの段が置いた元のメソッド。大文字小文字は区別する〈B-417〉）
+    #[cfg(all(feature = "wasm", feature = "http2"))]
+    pub(crate) fn request_is_head(&self) -> bool {
+        self.sessions
+            .as_deref()
+            .and_then(crate::wasm::RequestSessions::request_line)
+            .is_some_and(|(method, _)| &**method == "HEAD")
+    }
+
     /// ゲストに見せる要求の属性（`:authority`・`:scheme`・プロトコル。B-408）を置く。要求ごとの状態が無い並び
     /// （モジュールが無い・[`Self::shared`]）では何もしない
     ///

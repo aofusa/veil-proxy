@@ -310,7 +310,9 @@ pub(super) async fn handle_sendfile(
     // WASMレスポンスヘッダーフィルタを適用（後段で Connection ヘッダーを追記するため mut）
     #[cfg(feature = "wasm")]
     let mut header_buf =
-        match h1_wasm_response_head::<false>(header_buf, response_status, &wasm_modules).await {
+        match h1_wasm_response_head::<false, false>(header_buf, response_status, &wasm_modules)
+            .await
+        {
             Ok(h) => h,
             Err(resp) => {
                 return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
@@ -980,8 +982,11 @@ pub(super) fn build_h1_static_head(
 ///
 /// モジュールがローカルレスポンスを返した（`send_local_response`、または `failure_policy` で拒否した）ら `Err` で返す。
 /// 呼び出し元は元の応答の代わりにそれを送る（B-300。以前は捨てて元の応答を送っていた）。
+///
+/// `BODY_PHASE` は、この後に応答本文の段を必ず呼ぶか（B-758。呼ぶときだけ `end_of_stream` を偽で渡す。偽を渡して本文の段を
+/// 呼ばないと、本文を待つ Pause を返したフィルタを黙って通す）。値で渡さず型で決めるので、Wasm の無いルートに引数は増えない。
 #[cfg(feature = "wasm")]
-pub(super) async fn h1_wasm_response_head<const UPSTREAM: bool>(
+pub(super) async fn h1_wasm_response_head<const UPSTREAM: bool, const BODY_PHASE: bool>(
     head: Vec<u8>,
     status: u16,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -1016,7 +1021,7 @@ pub(super) async fn h1_wasm_response_head<const UPSTREAM: bool>(
         ));
     }
     let result = wasm_engine
-        .on_response_headers_with_modules_async(wasm_modules, status, current, true)
+        .on_response_headers_with_modules_async(wasm_modules, status, current, !BODY_PHASE)
         .await;
     let modified = match result {
         crate::wasm::FilterResult::Continue { headers, .. } => headers,
