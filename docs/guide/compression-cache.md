@@ -275,9 +275,10 @@ Cache keys are generated from:
 - The limit is kept when a response is stored: a response that does not fit is still sent to the client but not
   stored, and is counted in `veil_proxy_cache_evictions_total{reason="full"}`. Within about a second, the entries
   used least recently are removed until the store is at 90% of its limit (or lower, so that the largest refused
-  response fits), and then new responses are stored again. Expired entries are removed every 60 seconds. Workers
-  that store at the same moment can each go over the limit by one response, so a store holds at most the limit plus
-  one response per worker. A response larger than `max_memory_size` (or 10 MB) is never stored
+  response fits), and then new responses are stored again. Expired entries are removed every 60 seconds. The
+  limit also holds when several workers store at the same moment. Replacing a stored response needs room for the
+  whole new response before the old one is removed; without that room the new response is not stored and the old one
+  stays until it expires or is removed. A response larger than `max_memory_size` (or 10 MB) is never stored
 - A reload keeps the stores of routes whose `max_memory_size` did not change, with their entries. A route whose value
   changed starts with an empty store; the old store is freed once the old configuration and the requests still using
   it are gone

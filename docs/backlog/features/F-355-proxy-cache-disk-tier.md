@@ -1,6 +1,6 @@
 # F-355: プロキシのキャッシュのディスクの層を使えるようにする
 
-**状態: 第 1 段 実装済み（2026-12-21。層の芯。試験からだけ使い、データプレーンは B-494 の警告のまま〈`disk_path` を書いた
+**状態: 第 1 段 実装済み（2026-12-22。層の核。Linux の試験のビルドだけにあり、データプレーンは B-494 の警告のまま〈`disk_path` を書いた
 ルートは警告してメモリに置く〉）。第 2〜4 段は未着手（2026-12-07 起票。[B-494](../bugs/B-494-proxy-cache-storage-settings-not-applied.md)
 の作業で、ディスクの層をデータプレーンに出さずに警告にしたので分けた）**
 
@@ -42,7 +42,7 @@
 
 | 段 | 中身 | OS |
 |---|---|---|
-| 1（済み） | `src/cache/disk.rs` の層の芯（準備の検査・錠・層のスレッド・予約・書き込みの仕事・`DiskBody`）、メモリの上限を厳密に。試験からだけ使う。[B-715](../bugs/B-715-cacheable-statuses-accepts-206.md) | 切り替え無し（B-494 の警告のまま） |
+| 1（済み） | `src/cache/disk.rs` の層の核（準備の検査・錠・層のスレッド・予約・書き込みの仕事・`DiskBody`）、メモリの上限を厳密に。試験からだけ使う。[B-715](../bugs/B-715-cacheable-statuses-accepts-206.md) | 切り替え無し（B-494 の警告のまま） |
 | 2 | Linux のデータプレーン（io_uring・epoll）: 取り込みの状態機械・早めの方針の確かめ・chunked の逐次の解き・PURGE の世代・`admit_disk`・HTTP/1.1（平文・kTLS・ユーザー空間の TLS）・HTTP/2・HTTP/3 の当たり・古いエントリの経路・誤りの扱い・起動の順・Landlock を fd で・seccomp の写しを全部見直す。ワーカーを塞がないファイルの送り方（静的配信も使えるところに置く。[B-714](../bugs/B-714-static-file-body-send-blocks-worker-on-cold-pages.md)）。決めたことの問 3 の計測 | Linux で有効 |
 | 3 | FreeBSD・OpenBSD・NetBSD・macOS・Windows を 1 つずつ（それぞれのゲスト・ホストで試験とセキュリティの E2E）。[B-717](../bugs/B-717-openbsd-unveil-rwc-dirs-created-root-owned.md) は OpenBSD と一緒 | OS ごと |
 | 4 | リロードの規則・検査の文・`veil -t`・メトリクス・`use_async_io`・ガイド（英日）・`examples/config.toml`・docs/dev の規則・B-494 の警告を消す | 全部 |
@@ -50,10 +50,12 @@
 その後: [F-380](F-380-proxy-cache-hit-path-per-worker-index.md)（プロキシのキャッシュの当たりの経路を F-361 の形に）。
 [B-716](../bugs/B-716-proxy-cache-not-invalidated-by-unsafe-requests.md) は第 2 段の後に単独で。
 
-## 第 1 段で入れたもの（2026-12-21）
+## 第 1 段で入れたもの（2026-12-22）
 
 - **`src/cache/disk.rs` を作り直した**（前の `DiskCache`・`CacheManager::with_disk`・`insert_disk`・`evict_disk`・
-  `CacheKey::to_path_components`・`CacheEntry::disk_path` は消した。`hit_body` は `DiskBody` を offload で読む形にした）。
+  `CacheKey::to_path_components`・`CacheEntry::disk_path` は消した。`hit_body` のディスクの枝も消した）。**試験からしか
+  届かないので、モジュールと `CacheStorage::Disk` は `cfg(all(test, feature = "cache", target_os = "linux"))`** にした（`allow(dead_code)` は
+  使わず、型を `cache` から公開もしない。製品のビルドには 1 行も入らない）。第 2 段で `test` を外して配線する。
   - `DiskTier::prepare(path, run_as, limits)`: 起動の準備（特権のあるうち・サンドボックスの前に呼ぶ想定）。正規化した
     ディレクトリを `O_NOFOLLOW|O_DIRECTORY` で開き（無ければ最後の段だけ 0700 で作り、降格先へ渡す）、確かめる: シンボリック
     リンクでない・ディレクトリである・持ち主が実行（降格先）の利用者・グループとほかに書けない・親が root か実行の利用者の
@@ -61,7 +63,8 @@
     「already in use by another veil process」）。誤りの文は `[route.cache] disk_path "…": …`。
   - `DiskTier::spawn`: 層のスレッド（`veil-cache-disk-N`）を起こす。最初の仕事は前の世代・書きかけ・ルートの中のほかの
     名前を消すこと（リンクは辿らない）で、消し終えるまで層は使えない（`not_ready`）。消せなかった分は数え（上限から引かれる）、
-    間隔ごとに消し直す。
+    間隔ごとに消し直す（数え直しは差だけを足し引きする）。ルートを調べられなければ、使えるようにせずに調べ直す。
+    数えられないもの（中を読めないディレクトリ・4 段より深いディレクトリ）は、大きさに入れずに消し直す。
   - 世代のディレクトリ `live-<16 桁>`（OS の乱数）と 256 のシャード `ab/`。公開の名前 `live-…/ab/<16 桁>`・書きかけ
     `ab/.w-<16 桁>`。名前は層の数え上げで、要求のデータから作らない。
   - 層のスレッドの仕事: `Create`・`Append`・`Commit`・`Abort`・`Unlink`・`Drop`（索引から外したエントリをまとめて落とす）・
@@ -71,7 +74,8 @@
     ファイルの数とファイルの分は消し終えてから返す。消せなければ数えたまま消し直す。
   - `DiskWrite`（外れの経路の取り込みが持つ。第 2 段）: `append` は層のスレッドへ渡して戻る（列に溜まったバイトが上限
     〈64 MiB〉に達したら `busy` でやめる）。`commit` は書いた長さを確かめ、閉じて名前を変えてから受け取る先へ `DiskBody` を
-    渡す（書きかけは受け取る先へ渡らない）。落とせばやめる。同じキーの書き込みは 1 つ（`in_flight`）。
+    渡す（書きかけは受け取る先へ渡らない）。落とせばやめる。同じキーの書き込みは 1 つ（`in_flight`）。`append` が 1 度でも
+    断ったら、その書き込みは終えても公開しない（長さの分からない本文は、途中が抜けても渡した分の合計が合ってしまう）。
   - 書き込み・名前の変更の誤りの後は 10 秒ディスクを使わない（`backoff`）。誤りと置かなかった理由は層ごとに数える
     （メトリクスへは第 4 段）。
   - `DiskBody`: 公開したファイル。開くたびに層のルートの fd の下で `O_NOFOLLOW` で開き、（装置, inode, 大きさ）を
@@ -79,15 +83,18 @@
     層のスレッドが名前を消し、消し終えてから予約を返す（当たりが持っている間は消えない）。
   - `DiskTier::stop(deadline)`: 書きかけを消し、期限までにこの世代のファイルを消して抜ける（錠だけ残る。期限を過ぎた分は
     次の起動が消す）。
-  - Linux だけがファイルを扱う。ほかの OS では `prepare` が「the disk cache is not available on this operating system yet」で
-    断る（層を作れない。中途半端に動く形を残さない。第 3 段で OS ごとに足す）。型は全部の OS・feature のビルドで
-    コンパイルする（`cache` から公開する。`allow(dead_code)` を使わない）。
+  - 層のスレッドが終わるとき（panic でも）、新しい保存を断り、当たりがルートの fd を使わないようにしてから fd を閉じる。
+  - ファイルの操作（`sys`）は Linux だけ。ほかの OS は第 3 段で 1 つずつ足す。
 - **メモリの上限を厳密にした**（`CacheIndex`）: 入れる前に `max_memory_size` の中で予約し（比べて交換）、入らなければ
   入れない。同時に入れる応答があっても、使う量が上限を超える瞬間は無い（前は読んでから入れたので、同時に入れたワーカーの
-  数だけ超え得た。B-570）。
+  数だけ超え得た。B-570）。件数も入れる前に足し、`clear` は消した分だけ引く（数が 0 の下へ回らない）。
+  - **置き換えは新しいエントリの全部を先に予約する**（古い分は入れた後に引く）。古い分を先に引くと、断ったときに戻す空きが
+    あるとは限らない。断られた置き換えは古いエントリ（ディスクならそのファイルも）と数に触らない: 古いエントリは期限まで
+    返り続け、断った分は `reason="full"` に数えて掃除を頼む。前は増える分だけの空きで置き換えられたので、満ちたストアでは
+    置き換えが断られやすくなる（掃除が上限の 90% まで減らした後に入る）。
 - **clippy の `disallowed-methods` に足した**: `std::fs::{rename, create_dir, create_dir_all, remove_dir_all}` と
   `std::fs::OpenOptions::open`。今ある呼び出し（起動・リロード・書き込みのスレッド・offload の中・試験）には理由付きの
-  `allow` を付けた。
+  `allow` を最小の項目に付けた（下の一覧）。
 - **[B-715](../bugs/B-715-cacheable-statuses-accepts-206.md)**: `cacheable_statuses` の 206 を検査で断る。
 
 ### 試験（`src/cache/disk_tests.rs`、Linux。開く fd は 1 つの試験で 64 未満）
@@ -97,19 +104,58 @@
 | `names_are_a_counter_under_the_generation` | 名前は世代の下の数え上げで、キーから作らない |
 | `files_are_0600_and_directories_0700` | ファイル 0600、ルート・世代・シャードのディレクトリ 0700（開いた fd の `fstat`） |
 | `prepare_creates_the_directory_and_the_lock` | 無いディレクトリは最後の段だけ 0700 で作り、錠を 0600 で作る |
-| `prepare_refuses_*`（symbolic link・mode open to others・directory of another user・parent writable by others・parent of another user・file・linked lock file） | 準備の検査が 1 つずつ、それぞれの文で断る（ほかの利用者の持ち物は root で走るときだけ作れる） |
+| `prepare_refuses_*`（symbolic link・mode open to others・directory of another user・parent writable by others・parent of another user・file・linked lock file） | 準備の検査が 1 つずつ、それぞれの文で断る（ほかの利用者の持ち物は、降格先の uid をずらして見る。親の試験と、消せない書きかけ・残りの試験は root では飛ばす） |
 | `a_second_tier_on_the_directory_is_refused_by_the_lock` | 1 つのディレクトリに層は 1 つ（錠）。止めれば錠は空く |
-| `start_deletes_earlier_generations_and_leftovers`・`start_charges_what_it_cannot_delete_and_retries` | 起動は前の世代・書きかけ・ほかの名前を消してから使える。消せない分は数え、消せたら返す |
+| `start_deletes_earlier_generations_and_leftovers`・`start_charges_what_it_cannot_delete_and_retries`・`start_is_not_ready_until_the_directory_was_listed` | 起動は前の世代・書きかけ・ほかの名前を消してから使える。消せない分は数え、消せたら返す |
 | `concurrent_reservations_stay_within_the_limits_and_return_to_zero` | 8 本のスレッドが予約・書き込み・公開・やめる・落とす・書き込みの失敗（注入）を重ねても、見張りのスレッドが見る予約の数は上限を一度も超えず、全部を落とせば 0 に戻り、ファイルも残らない |
-| `refused_reservations_roll_back`・`abort_releases_the_reservation_and_deletes_the_temp`・`failed_writes_release_everything_and_back_off`・`a_failed_unlink_stays_charged_until_retried`・`unlink_is_retried_without_new_jobs` | どの経路の後も数えた量が合う |
-| `no_partial_file_is_ever_visible`・`a_wrong_length_is_not_published`・`create_never_writes_through_a_planted_name` | 書きかけは見えない・長さの違う本文は公開しない・書きかけの名前に置かれたファイルやリンクに書かない |
+| `refused_reservations_roll_back`・`abort_releases_the_reservation_and_deletes_the_temp`・`failed_writes_release_everything_and_back_off`・`a_failed_unlink_stays_charged_until_retried`・`a_failed_write_that_cannot_be_deleted_stays_charged`・`unlink_is_retried_without_new_jobs` | どの経路の後も数えた量が合う |
+| `no_partial_file_is_ever_visible`・`a_wrong_length_is_not_published`・`a_body_with_a_refused_chunk_is_never_published`・`create_never_writes_through_a_planted_name` | 書きかけは見えない・長さの違う本文は公開しない・書きかけの名前に置かれたファイルやリンクに書かない |
 | `open_refuses_a_truncated_file`・`open_refuses_a_replaced_or_foreign_file`・`open_refuses_a_symbolic_link` | 同一性の確かめ |
 | `single_flight_and_skip_reasons` | 同じキーの書き込みは 1 つ・置かなかった理由ごとの数 |
 | `every_store_lifecycle_path_releases_the_file`・`release_entries_drops_them_on_the_tier_thread` | ストアのどの消え方（置き換え・期限切れ・上限での追い出し・PURGE・取り直し・ストアの破棄）でも、最後の参照が落ちたところでファイルを消して予約を返す |
 | `stop_deletes_this_generation`・`stop_keeps_to_its_deadline` | 止めるとこの世代を消し、期限を守る |
-| `cache::index` の `concurrent_inserts_never_exceed_the_limit` | メモリの上限を同時の挿入で超えない |
+| `cache::index` の `concurrent_inserts_never_exceed_the_limit`・`a_refused_replacement_keeps_the_old_entry` | メモリの上限を同時の挿入で超えない・断られた置き換えは古いエントリを残す（ディスクのエントリは `every_store_lifecycle_path_releases_the_file` が見る） |
 | `cache::manager` の `store_async_keeps_large_bodies_in_memory` | データプレーンのストアは大きい本文もメモリに置く（層はまだ付かない） |
 | `config::validate` の `b715_tests::cacheable_statuses_reject_206` | B-715 |
+
+### 第 1 段の見直しで直したもの（2026-12-22。前の担当の途中の差分から）
+
+| 直したもの | 前の形で起きたこと |
+|---|---|
+| 書き込みの失敗で、書こうとした分まで数える | 途中まで書いて失敗した書きかけを消せないと、実際より小さく数えた |
+| `append` を断られた書き込みは公開しない | 呼び出し側が続けて渡して終えると、途中の抜けた本文を公開した |
+| 前の世代の残りの数え直しは差だけ | 全部返してから数え直す間に入った予約の分だけ上限を超え得た |
+| ルートを調べられないうちは `not_ready`・`readdir` の誤りと終わりを errno で見分ける | 警告だけして、数えていない前の世代の上で使い始めた |
+| スレッドを起こせなかった・スレッドが panic したときも終わりの印を立てる | `stop` が期限まで待ち、閉じた fd の番号が残った |
+| `CacheIndex::insert` は件数も入れる前に足す | 入れた直後に消されると、件数が 0 の下へ回った |
+
+### 要求の経路で触れたところ（計測はしていない）
+
+- `CacheIndex::insert`（外れで保存するとき）: 使用量の読み取り 1 回と足し算 1 回が、比べて交換 1 回になった。
+- `CacheStorage`: 製品のビルドではメモリだけの列挙になった（`Disk { PathBuf, u64 }` が消えて小さくなる）。
+- `hit_body`（当たり）: 届かなかったディスクの枝（`offload` で全部を読む）を消した。
+
+### 変異（`probe/f355s1-mut-*`、`full`）
+
+MUTANTS
+
+### `disallowed-methods` の 5 つに付けた `allow`（46 か所。呼び出しは 57 か所ほど）
+
+ワーカーの上で走るものは無かった（製品のコードの行は、呼び出し元を辿って確かめた）。
+
+| 場所 | どこで走るか |
+|---|---|
+| `access_log::open_log_file` | アクセスログの書き込みのスレッド（開く・開き直す） |
+| `logging::open_log_append` | ログの書き込みのスレッド（日付の切り替え）・起動 |
+| `api::multipart::temp_file_in`・`windows_delete_on_close` | `offload` の閉包 |
+| `runtime::io::OpenOptions::open` | `offload` の閉包 |
+| `config::sandbox_paths::open_served_file` | 起動・リロードの設定の読み込み |
+| `entry::run_server`（OpenBSD の `create_dir_all`） | 起動（unveil と降格の前） |
+| `security::apply_{bind,tmpfs,proc,dev}_mount` | 起動（ワーカーを起こす前） |
+| `mesh::accesslog::writer` | 書き込みのスレッド（veil-accesslog） |
+| `mesh::xds::translate::open_crl_file` | xDS・SDS の制御のスレッド |
+| `cache::disk` の `check_parents`・`disk_tests.rs` | 起動の準備（第 1 段では試験だけ）・試験 |
+| 試験（`cache::static_file` 5・`config::loaded` 2・`config::sandbox_paths` 1・`security` 5・`static_response` 1・`tls_reload` 1・`vds` 4・`wasm::tests` 12） | 試験の準備・後片付け |
 
 ### 第 1 段でしていないこと
 

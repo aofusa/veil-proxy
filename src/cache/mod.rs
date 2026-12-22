@@ -65,7 +65,7 @@ pub(crate) mod local;
 mod content_cache;
 // プロキシのキャッシュのディスクの層（F-355）。第 1 段は層の核だけで、試験からしか届かないので、試験のビルドだけで
 // コンパイルする（`allow(dead_code)` を使わず、公開もしない）。第 2 段で Linux のデータプレーンへ配線するときに `test` を外す
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, feature = "cache", target_os = "linux"))]
 mod disk;
 #[cfg(feature = "cache")]
 mod file_cache;
