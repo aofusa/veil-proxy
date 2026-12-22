@@ -55,6 +55,7 @@ jobs:
       # （fetch-depth 1）ので git の履歴は見ず、憲章の部分のハッシュを比べる
       - run: python3 tools/lint/check-agents-md.py
       - run: python3 tools/lint/test_check_agents_md.py
+      - run: python3 tools/lint/check-wasmtime-engine.py
       # B-400: vendoring 版の勧告の照合が版の範囲を読み違えて該当を見逃さないこと
       - run: python3 tools/container_security/security/test_vendored_ghsa_audit.py
       # container_security の集計（JSON・JUnit の判定）と h3spec の照合の自己試験（docker は要らない）

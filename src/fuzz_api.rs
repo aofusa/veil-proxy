@@ -67,6 +67,7 @@ pub fn http_request_smuggling_smoke(data: &[u8]) {
 pub fn wasm_module_smoke(bytes: &[u8]) -> bool {
     // 本番 registry と同じく信頼境界の外側。default Config でバイト列を
     // 検証・コンパイルのみ行う（インスタンス化はしない）。
+    // wasmtime-plain-engine-ok: compile only (Module::new); no guest code runs, so no fiber is created
     let engine = wasmtime::Engine::default();
     wasmtime::Module::new(&engine, bytes).is_ok()
 }

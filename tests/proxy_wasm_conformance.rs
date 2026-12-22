@@ -1755,6 +1755,7 @@ async fn wasi_random_get_is_unpredictable() {
 
 #[tokio::test]
 async fn item5_guest_exports_present_in_real_sdk_modules() {
+    // wasmtime-plain-engine-ok: only reads module exports; no guest code runs, so no fiber is created
     let engine = Engine::default();
 
     for file in FIXTURE_WASM_FILES {
