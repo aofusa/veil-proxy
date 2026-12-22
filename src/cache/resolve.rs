@@ -6,6 +6,8 @@
 //!
 //! - **Linux**: `openat2(2)`（`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`）。ワーカーの上では `RESOLVE_CACHED` を足して、
 //!   カーネルのキャッシュで済むときだけ開く（F-304）。`openat2` が使えない（`ENOSYS`・`EPERM`）ときは 1 段ずつ開く。
+//!   `RESOLVE_CACHED` の無い `openat2` の `EAGAIN`（`..` の確かめが名前の付け替え・マウントの変化と重なった）は、その場で
+//!   数回やり直し、続けば下の fd からリンクを解決する経路で開く（B-753）。
 //! - **FreeBSD**: `openat(2)` の `O_RESOLVE_BENEATH`。
 //! - **macOS・OpenBSD・NetBSD**: 1 段ずつ `O_NOFOLLOW` で開く。
 //! - **Windows**: 正規化したルートの下で、正規化したパスを名前で開く（以前と同じ。B-623）。
@@ -767,9 +769,9 @@ mod linux {
     const RESOLVE_CACHED: u64 = 0x20;
     /// 最後の段のフラグ（`O_NONBLOCK` は `unix::LAST_FLAGS` と同じ理由。RESOLVE_NO_MAGICLINKS が `/proc` のリンクを断る）
     const FLAGS: u64 = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
-    const RESOLVE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+    pub(super) const RESOLVE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
 
-    fn openat2(dirfd: RawFd, rel: &std::ffi::CStr, resolve: u64) -> io::Result<OwnedFd> {
+    pub(super) fn openat2(dirfd: RawFd, rel: &std::ffi::CStr, resolve: u64) -> io::Result<OwnedFd> {
         let how = OpenHow {
             flags: FLAGS,
             mode: 0,
@@ -793,7 +795,7 @@ mod linux {
     }
 
     /// `openat2` そのものが使えない（カーネルが古い・seccomp が断る）
-    fn is_unsupported(e: &io::Error) -> bool {
+    pub(super) fn is_unsupported(e: &io::Error) -> bool {
         matches!(
             e.raw_os_error(),
             Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EOPNOTSUPP)
@@ -801,17 +803,43 @@ mod linux {
     }
 
     /// このパスだけ `RESOLVE_BENEATH` が安全側に断った（`EXDEV`: 絶対シンボリックリンクはリンク先によらず断る。`ELOOP`:
-    /// マジックリンク・入れ子が深すぎるリンク）。fd からリンクを解決する経路（`unix::resolve_beneath`）で確かめ直す
+    /// マジックリンク・入れ子が深すぎるリンク。`EAGAIN`: `..` の確かめの競合が [`retry_races`] の後も続いた。B-753）。
+    /// fd からリンクを解決する経路（`unix::resolve_beneath`）で確かめ直す
     pub(super) fn is_retry_hint(e: &io::Error) -> bool {
-        matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::ELOOP))
+        matches!(
+            e.raw_os_error(),
+            Some(libc::EXDEV) | Some(libc::ELOOP) | Some(libc::EAGAIN)
+        )
     }
 
-    /// ルートの fd の下の `rel`（確かめ済み）を `openat2` で開く。`openat2` が使えなければ `None`（1 段ずつ開く）
+    /// [`retry_races`] がやり直す回数の上限（最初の 1 回は含まない）
+    pub(super) const RACE_RETRIES: u32 = 8;
+
+    /// `RESOLVE_CACHED` の無い `openat2`（`open`）を、`EAGAIN` の間だけ [`RACE_RETRIES`] 回までその場でやり直す（B-753）。
+    ///
+    /// `RESOLVE_BENEATH` の解決が `..` を通る間に、システムのどこかで名前の付け替え・マウントの変化があると、カーネルは
+    /// ルートの外へ出ていないと言い切れずに `EAGAIN` を返す（付け替えの世代はシステムに 1 つで、関係の無いディレクトリの
+    /// rename でも起きる）。競合は一瞬なので待たない。続けば `EAGAIN` のまま返し、呼び出し側が [`is_retry_hint`] で
+    /// fd からリンクを解決する経路へ回す（その経路は `..` をカーネルに確かめさせないので、この競合が無い）
+    pub(super) fn retry_races<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut left = RACE_RETRIES;
+        loop {
+            match open() {
+                Err(e) if left > 0 && e.raw_os_error() == Some(libc::EAGAIN) => left -= 1,
+                other => return other,
+            }
+        }
+    }
+
+    /// ルートの fd の下の `rel`（確かめ済み）を `openat2` で開く。`openat2` が使えなければ `None`（1 段ずつ開く）。
+    /// [`is_retry_hint`] の誤りは、呼び出し側が fd からリンクを解決する経路で開き直す
     pub(super) fn open_beneath(dirfd: RawFd, rel: &str) -> Option<io::Result<(File, Metadata)>> {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
             return None;
         }
-        match with_cstr(rel.as_bytes(), |c| openat2(dirfd, c, RESOLVE)) {
+        match with_cstr(rel.as_bytes(), |c| {
+            retry_races(|| openat2(dirfd, c, RESOLVE))
+        }) {
             Ok(fd) => Some(finish(fd)),
             Err(e) if is_unsupported(&e) => {
                 OPENAT2_UNAVAILABLE.store(true, Ordering::Relaxed);
@@ -941,7 +969,8 @@ mod linux {
             Ok(fd) => fd,
             Err(e) => {
                 return match e.raw_os_error() {
-                    // 解決にディスクの読み込み・再検証が要る: offload の経路で開く
+                    // 解決にディスクの読み込み・再検証が要る（`..` の確かめの競合も同じ errno）: ワーカーの上ではやり直さず、
+                    // offload の経路で開く
                     Some(libc::EAGAIN) => None,
                     // RESOLVE_CACHED を知らないカーネル（5.12 未満）。以後は試さない
                     Some(libc::EINVAL) => {
@@ -1509,6 +1538,142 @@ mod tests {
                 ("a file with /", "sibling.txt/", Want::Refused),
                 ("a file with / (no link)", "x.txt/", Want::Refused),
             ],
+        );
+    }
+
+    /// B-753: `openat2` の `EAGAIN`（`..` の確かめの競合）だけを決まった回数までやり直し、続けば fd からリンクを解決する
+    /// 経路へ回す誤りとして返す。ほかの誤りと成功ではやり直さない（成功する経路のシステムコールは 1 回のまま）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openat2_races_are_retried_a_bounded_number_of_times() {
+        use super::linux::{is_retry_hint, retry_races, RACE_RETRIES};
+        let errno = |n: i32| io::Error::from_raw_os_error(n);
+        for races in 0..=RACE_RETRIES {
+            let mut calls = 0;
+            let got = retry_races(|| {
+                calls += 1;
+                if calls <= races {
+                    Err(errno(libc::EAGAIN))
+                } else {
+                    Ok(calls)
+                }
+            });
+            assert_eq!(got.unwrap(), races + 1, "{races} races, then success");
+        }
+        let mut calls = 0;
+        let err = retry_races(|| -> io::Result<()> {
+            calls += 1;
+            Err(errno(libc::EAGAIN))
+        })
+        .unwrap_err();
+        assert_eq!(calls, RACE_RETRIES + 1, "retries are bounded");
+        assert!(
+            is_retry_hint(&err),
+            "a race that does not end must go to the descriptor walk: {err}"
+        );
+        for other in [libc::ENOENT, libc::EXDEV, libc::ELOOP, libc::EACCES] {
+            let mut calls = 0;
+            let err = retry_races(|| -> io::Result<()> {
+                calls += 1;
+                Err(errno(other))
+            })
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(other));
+            assert_eq!(calls, 1, "errno {other} is not a race");
+        }
+    }
+
+    /// B-753: 関係の無いディレクトリで名前の付け替えが続いていても、`..` を通るリンクの先を必ず開ける。生の `openat2` が
+    /// `EAGAIN` を返したことを数え、1 回も起こせなければ失敗にする（競合の無いまま通ったことにしない）。
+    ///
+    /// 長いリンク（`..` を 101 回通る）は解決に時間が掛かるので競合に当たりやすく、やり直しの上限を超えて fd から解決する
+    /// 経路へ回る場合も踏む
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dot_dot_links_open_while_unrelated_names_are_renamed() {
+        use super::linux::{is_retry_hint, is_unsupported, open_beneath, openat2, RESOLVE};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// 落とすときに付け替えのスレッドを止める（断言が落ちたときも。止めないと scope の合流で止まる）
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        const LIMIT: Duration = Duration::from_secs(20);
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("x.txt"), "x").unwrap();
+        symlink("../x.txt", root.join("sub/up.txt")).unwrap();
+        let long = format!("{}../x.txt", "../sub/".repeat(100));
+        symlink(long, root.join("sub/up_long.txt")).unwrap();
+        let dir = open_dir_for_test(&root);
+        let root_fd = fs::File::open(&root).unwrap();
+        let raw = |rel: &std::ffi::CStr| openat2(root_fd.as_raw_fd(), rel, RESOLVE);
+        if let Err(e) = raw(c"x.txt") {
+            assert!(is_unsupported(&e), "{e}");
+            eprintln!("skipped: openat2 is not available here ({e})");
+            return;
+        }
+
+        let stop = AtomicBool::new(false);
+        // 生の openat2 の EAGAIN の数・やり直しの上限を超えた数・開いた回数
+        let (mut raced, mut gave_up, mut opens) = (0u32, 0u32, 0u32);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            let _stop = StopOnDrop(&stop);
+            for i in 0..2 {
+                // 付け替えるのは静的ルートの外の、開くファイルと関係の無いディレクトリ
+                let noise = base.join(format!("noise{i}"));
+                fs::create_dir(&noise).unwrap();
+                fs::write(noise.join("a"), "").unwrap();
+                let stop = &stop;
+                s.spawn(move || {
+                    let (a, b) = (noise.join("a"), noise.join("b"));
+                    while !stop.load(Ordering::Relaxed) {
+                        fs::rename(&a, &b).unwrap();
+                        fs::rename(&b, &a).unwrap();
+                    }
+                });
+            }
+            while (opens < 2000 || raced < 100 || gave_up == 0) && start.elapsed() < LIMIT {
+                for (c, rel) in [
+                    (c"sub/up.txt", "sub/up.txt"),
+                    (c"sub/up_long.txt", "sub/up_long.txt"),
+                ] {
+                    match raw(c) {
+                        Ok(_) => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => raced += 1,
+                        Err(e) => panic!("{rel}: openat2: {e}"),
+                    }
+                    match open_beneath(root_fd.as_raw_fd(), rel).expect("openat2 is available") {
+                        Ok(_) => {}
+                        Err(e) if is_retry_hint(&e) => gave_up += 1,
+                        Err(e) => panic!("{rel}: open_beneath: {e}"),
+                    }
+                    let got = read(&dir, rel);
+                    assert!(
+                        matches!(&got, Ok(s) if s == "x"),
+                        "{rel}: open_file failed during unrelated renames: {got:?} (after {opens} opens, {raced} raw EAGAIN)"
+                    );
+                    opens += 1;
+                }
+            }
+        });
+        eprintln!(
+            "B-753: {opens} opens in {:?}: {raced} raw EAGAIN, {gave_up} past the retries",
+            start.elapsed()
+        );
+        assert!(
+            raced > 0,
+            "not exercised: openat2 never returned EAGAIN in {opens} opens over {LIMIT:?} (the renames must run in parallel with the opens; this needs at least 2 CPUs)"
         );
     }
 
