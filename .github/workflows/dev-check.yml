@@ -30,7 +30,7 @@ on:
       features:
         description: "feature の並び（コンマ区切り。空 = 既定の feature）。例: full / full,epoll / full,mesh-istio,mesh-linkerd"
         type: string
-        default: "full"
+        default: ""
       no_default_features:
         description: "--no-default-features を付ける"
         type: boolean
