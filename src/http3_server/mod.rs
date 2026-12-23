@@ -8510,6 +8510,17 @@ mod tests {
         })
     }
 
+    /// 要求ごとの状態と応答のチャネルの項目は、ファイルの値を足しても大きくならない（要求の表の 1 件・チャネルの 1 件）
+    #[test]
+    fn f408_h3_file_values_do_not_grow_the_request_state() {
+        use std::mem::size_of;
+        assert_eq!(
+            size_of::<BodyPending>(),
+            size_of::<Option<(Bytes, usize, bool)>>()
+        );
+        assert!(size_of::<crate::http3_stream::RespMsg>() <= size_of::<(usize, Bytes)>());
+    }
+
     /// 送れる枠の分だけを読んで送り（枠が尽きたストリームは fd だけを持つ）、枠が開くと続きが届く。ファイルの無い接続は
     /// 表を 1 回回す駆動へ戻る
     #[cfg(unix)]
