@@ -1233,7 +1233,8 @@ struct RawIo {
     /// 刈り取らずに数え直す（park ごとの書き込みを足さない）
     round: Cell<u64>,
     /// 最後に生の書き込みをしようとしたタスク（Waker のデータ。実行器の Waker は「スロットの番号 + 世代」）。指す先は読まない。
-    /// 子ごとの Waker を持つ合成（`l4::tls_relay`・`FuturesUnordered`）の中では、子ごとに別のタスクに見える
+    /// 子ごとの Waker を持つ合成（`l4::tls_relay`・`FuturesUnordered`）の中では、子ごとに別のタスクに見える。このタスクの poll の中で
+    /// 最初の poll を受ける子（`spawn_inline_with`）の書き込みでは替えず、量もこのタスクに足す（[`raw_io_nested`]。B-939）
     task: Cell<*const ()>,
     /// `task` が続けて書き始めた時の `total`
     run: Cell<u64>,
@@ -1269,21 +1270,53 @@ pub(crate) fn raw_io_turn_over(cx: &Context<'_>) -> bool {
     RAW_IO.with(|r| {
         let total = r.total.get();
         let task = cx.waker().data();
-        if r.task.get() != task {
+        if r.task.get() != task
+            && !(std::ptr::eq(cx.waker().vtable(), &INLINE_WAKER_VTABLE)
+                && raw_io_nested(r.task.get()))
+        {
             r.task.set(task);
             r.run.set(total);
         }
-        total >= r.limit.get() && raw_io_limit(r, total)
+        total >= r.limit.get() && raw_io_limit(r, total, task)
     })
 }
 
-/// [`RawIo::limit`] に届いた時の [`raw_io_turn_over`]
+/// その場の最初の poll の書き手（[`INLINE_WAKER_VTABLE`]）が、印のタスク `owner` の poll の中に居るか（B-939）。poll の途中のタスクは
+/// 入れ子に並ぶだけなので、`owner` が poll の途中なら、書き手はその中の子（か孫）。そこで印を子へ替えると、「応答を書く → 要求の子を
+/// 起こす（子が上流へ書く）」を 1 つの poll の中で続ける接続の量が毎回 0 に戻り、上限に届かない。
+///
+/// poll の途中 = スロットの世代が合い、本体が取り出されている。`owner` の指す先は読まない（番号と世代の比べだけ）。実行器の物でない
+/// Waker のデータは、番号と世代に直した値がたまたま poll の途中のスロットに当たり得る（ポインタなら約 2^-32 の見込み。
+/// `Waker::noop()` の null は番号 0・世代 0）が、当たっても印を置き直さないだけ。`EXEC_STATE` は poll の間は借りられていないが、
+/// 借りられなければ偽（置き直す）。
+///
+/// 書き手を [`INLINE_WAKER_VTABLE`] に限るのは、合成が子ごとに作る Waker の子は次の poll も同じタスクの中で受けるため。そこまで
+/// 広げると、外のタスクが自分の `cx` で 1 度書いた後は、子だけが書く間ずっと [`raw_io_limit`] が数えを戻さずに譲らせ、進まない。
+/// その場の子の次の poll は `run_ready_tasks` の Waker なので、印が子へ替わって 0 から書ける
+#[inline(never)]
+fn raw_io_nested(owner: *const ()) -> bool {
+    let (index, generation) = unpack_waker(owner);
+    EXEC_STATE
+        .try_with(|s| {
+            s.try_borrow().is_ok_and(|st| {
+                st.slots
+                    .get(index)
+                    .is_some_and(|slot| slot.generation == generation && slot.body.is_none())
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// [`RawIo::limit`] に届いた時の [`raw_io_turn_over`]。`task` は書き手
 #[cold]
 #[inline(never)]
-fn raw_io_limit(r: &RawIo, total: u64) -> bool {
+fn raw_io_limit(r: &RawIo, total: u64, task: *const ()) -> bool {
     if total - r.run.get() >= RAW_RUN_MAX {
-        // 譲りが刈り取る（`yield_now` の最初の poll・[`raw_io_proceed`]）
-        r.run.set(total);
+        // 譲りが刈り取る（`yield_now` の最初の poll・[`raw_io_proceed`]）。
+        // B-939: 書き手が印のタスクの中の子なら戻さない。子が譲っても印のタスクは実行器へ戻らないので、次の書き込みで譲らせる
+        if r.task.get() == task {
+            r.run.set(total);
+        }
         return true;
     }
     if total - r.reaped.get() < RAW_IO_MAX {
@@ -1625,6 +1658,29 @@ fn make_waker(index: usize, generation: u32) -> Waker {
     unsafe { Waker::from_raw(raw) }
 }
 
+/// その場の最初の poll（[`spawn_body_and_poll`]）に渡す Waker の vtable（B-939）。データと起こし方は [`TASK_WAKER_VTABLE`] と同じで、
+/// 番地だけが「この poll は、ほかのタスクの poll の中で走っていることがある」の印になる（[`raw_io_turn_over`] が見る）。`clone` も
+/// この vtable を保つ。中身が違うので、2 つの `static` が 1 つの番地にまとめられることも無い
+static INLINE_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    inline_waker_clone,
+    task_waker_wake,
+    task_waker_wake_by_ref,
+    task_waker_drop,
+);
+
+// SAFETY: `task_waker_clone` と同じ。data は (index, generation) を埋め込んだ非ポインタ値で、参照カウントを持たないため
+// clone はビットコピー。
+unsafe fn inline_waker_clone(data: *const ()) -> RawWaker {
+    RawWaker::new(data, &INLINE_WAKER_VTABLE)
+}
+
+/// [`make_waker`] の、その場の最初の poll 用。次の poll の Waker とは `will_wake` が偽になる（待ちの登録し直しが 1 回増えるだけ）
+fn make_inline_waker(index: usize, generation: u32) -> Waker {
+    let raw = RawWaker::new(pack_waker(index, generation), &INLINE_WAKER_VTABLE);
+    // SAFETY: vtable は有効な関数ポインタを持ち、clone/wake/drop の契約を満たす。
+    unsafe { Waker::from_raw(raw) }
+}
+
 /// タスクをスラブへ登録し、その場でタスク自身の Waker を使って 1 回だけ poll する。
 ///
 /// `Poll::Ready` まで進めば `true`（ready キューに一度も積まれない）、`Poll::Pending` なら `false`
@@ -1637,7 +1693,7 @@ fn spawn_body_and_poll(body: TaskBody) -> bool {
         .with(|s| s.borrow_mut().slots[index].body.take())
         .expect("slot has no body right after reserve_slot");
 
-    let waker = make_waker(index, generation);
+    let waker = make_inline_waker(index, generation);
     let mut cx = Context::from_waker(&waker);
     let poll = match &mut body {
         TaskBody::Boxed(f) => f.as_mut().poll(&mut cx),
@@ -2362,6 +2418,272 @@ mod executor_tests {
             }
             assert!(raw_io_proceed(&mut yielded, &mut cx));
         }
+    }
+
+    /// B-939 の試験で、譲るまでの 1 回の書き込み
+    const B939_WRITE: usize = 64 * 1024;
+
+    /// 今の poll の Waker で、生の書き込みの前の確かめをする
+    async fn turn_over_here() -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(raw_io_turn_over(cx))).await
+    }
+
+    /// 今のタスクとして `n` 回書く（どれも譲らない）
+    async fn write_here(n: usize) {
+        for i in 0..n {
+            assert!(!turn_over_here().await, "yielded before write {i}");
+            raw_io_done(B939_WRITE);
+        }
+    }
+
+    /// 続けて書いた量
+    fn raw_run() -> u64 {
+        RAW_IO.with(|r| r.total.get() - r.run.get())
+    }
+
+    /// `n` 回書いた量
+    fn b939_volume(n: u64) -> u64 {
+        n * (B939_WRITE as u64 + RAW_IO_CALL)
+    }
+
+    /// 今のタスクの印
+    async fn task_here() -> *const () {
+        std::future::poll_fn(|cx| Poll::Ready(cx.waker().data())).await
+    }
+
+    fn raw_owner() -> *const () {
+        RAW_IO.with(|r| r.task.get())
+    }
+
+    /// B-939: その場で poll した子の書き込みは、親の続けて書いた量に足される。孫の書き込みも同じ
+    #[test]
+    fn b939_an_inline_child_adds_to_the_run_of_its_parent() {
+        init_executor();
+        current_executor().block_on(async {
+            for grandchild in [false, true] {
+                raw_io_waited();
+                let pool = TaskPool::new();
+                let inner = TaskPool::new();
+                // 親と子が交互に 1 回ずつ。31 回で 2 MiB を超える
+                for i in 0..31 {
+                    if i % 2 == 0 {
+                        write_here(1).await;
+                        continue;
+                    }
+                    let inner = inner.clone();
+                    assert!(pool.spawn_inline_with(move || async move {
+                        if grandchild {
+                            assert!(inner.spawn_inline_with(|| write_here(1)));
+                        } else {
+                            write_here(1).await;
+                        }
+                    }));
+                }
+                assert_eq!(raw_owner(), task_here().await);
+                assert_eq!(raw_run(), b939_volume(31));
+                assert!(turn_over_here().await, "the parent never yielded");
+                assert_eq!(raw_run(), 0);
+            }
+        });
+    }
+
+    /// B-939: 子が上限に届いたら、子も親も譲る。譲った子は自分の番で書いて終わる
+    #[test]
+    fn b939_a_child_at_the_limit_makes_the_parent_yield_too() {
+        init_executor();
+        current_executor().block_on(async {
+            raw_io_waited();
+            write_here(31).await;
+            let done = Rc::new(Cell::new(0));
+            let pool = TaskPool::new();
+            for _ in 0..3 {
+                let done = done.clone();
+                assert!(!pool.spawn_inline_with(move || async move {
+                    assert!(turn_over_here().await, "the child did not yield");
+                    yield_once().await;
+                    // 自分の番では、印が替わって 0 から数える
+                    write_here(1).await;
+                    assert_eq!(raw_owner(), task_here().await);
+                    assert_eq!(raw_run(), b939_volume(1));
+                    done.set(done.get() + 1);
+                }));
+                assert_eq!(raw_run(), b939_volume(31), "the child reset the run");
+            }
+            assert!(turn_over_here().await, "the parent did not yield");
+            assert_eq!(raw_run(), 0);
+            yield_once().await;
+            assert_eq!(done.get(), 3);
+            write_here(1).await;
+        });
+    }
+
+    /// B-939: 上限に届いた後に親が 1 度も書かなくても、子は `poll` で書く経路（[`raw_io_proceed`]）で決まった回数のうちに終わる
+    #[test]
+    fn b939_children_finish_when_the_parent_never_writes_again() {
+        const CHILDREN: u32 = 8;
+        const WRITES: u32 = 100;
+        init_executor();
+        let polls = current_executor().block_on(async {
+            // 印は親で、量は上限
+            raw_io_waited();
+            write_here(31).await;
+            let (done, polls) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+            let pool = TaskPool::new();
+            for _ in 0..CHILDREN {
+                let (done, polls) = (done.clone(), polls.clone());
+                let mut left = WRITES;
+                assert!(
+                    !pool.spawn_inline_with(move || std::future::poll_fn(move |cx| {
+                        polls.set(polls.get() + 1);
+                        while left != 0 {
+                            if !raw_io_proceed(&mut false, cx) {
+                                return Poll::Pending;
+                            }
+                            raw_io_done(B939_WRITE);
+                            left -= 1;
+                        }
+                        done.set(done.get() + 1);
+                        Poll::Ready(())
+                    }))
+                );
+            }
+            for _ in 0..100 {
+                if done.get() == CHILDREN {
+                    break;
+                }
+                yield_once().await;
+            }
+            assert_eq!(done.get(), CHILDREN, "the children never finished");
+            polls.get()
+        });
+        // その場の 1 回と、31 回書くごとに 1 回
+        assert_eq!(polls, CHILDREN * (1 + WRITES.div_ceil(31)));
+    }
+
+    /// B-939: 印のタスクが poll の途中でなければ、その場の子の書き込みは印を置き直して 0 から数える
+    #[test]
+    fn b939_a_stale_owner_is_replaced_by_an_inline_child() {
+        init_executor();
+        current_executor().block_on(async {
+            let pool = TaskPool::new();
+            let parked = TaskPool::new();
+            // 印のタスクは、終わったもの（世代が進む）と、残っているもの（本体がスロットに在る）
+            for finished in [true, false] {
+                // 印を親から外す（スロットの無い番号）
+                assert!(!turn_over_as(1));
+                assert_eq!(
+                    parked.spawn_inline_with(move || async move {
+                        write_here(20).await;
+                        if !finished {
+                            yield_once().await;
+                        }
+                    }),
+                    finished
+                );
+                let before = raw_owner();
+                assert_ne!(before, task_here().await);
+                assert!(pool.spawn_inline_with(move || async move {
+                    write_here(1).await;
+                    assert_eq!(raw_owner(), task_here().await);
+                    assert_ne!(raw_owner(), before);
+                    assert_eq!(raw_run(), b939_volume(1));
+                }));
+                // 親が書けば親へ替わり、次の子は親の量に足される
+                write_here(1).await;
+                assert_eq!(raw_run(), b939_volume(1));
+                assert!(pool.spawn_inline_with(|| write_here(1)));
+                assert_eq!(raw_owner(), task_here().await);
+                assert_eq!(raw_run(), b939_volume(2));
+                // 残っているタスクを終わらせる
+                yield_once().await;
+            }
+        });
+    }
+
+    /// B-939: 実行器の物でない Waker の書き手は、印のタスクが poll の途中でも、印を置き直し、上限に届けば戻して譲る
+    #[test]
+    fn b939_a_foreign_waker_still_starts_its_own_run() {
+        /// データは null（番号 0・世代 0 に見える）
+        fn foreign() -> bool {
+            raw_io_turn_over(&Context::from_waker(Waker::noop()))
+        }
+        async fn check(on_slot_0: bool) {
+            assert_eq!(task_here().await.is_null(), on_slot_0);
+            raw_io_waited();
+            write_here(20).await;
+            if on_slot_0 {
+                // 印が同じに見える: 量は続き、上限に届けば戻して譲る
+                assert!(!foreign());
+                assert_eq!(raw_run(), b939_volume(20));
+            } else {
+                assert!(!foreign());
+                assert!(raw_owner().is_null());
+                assert_eq!(raw_run(), 0);
+            }
+            while raw_run() < RAW_RUN_MAX {
+                assert!(!foreign());
+                raw_io_done(B939_WRITE);
+            }
+            assert!(foreign(), "never yielded");
+            assert_eq!(raw_run(), 0);
+            assert!(!foreign());
+            // 印が null の時のその場の子: スロット 0 が poll の途中なら量に足され、そうでなければ置き直す
+            raw_io_done(B939_WRITE);
+            let pool = TaskPool::new();
+            assert!(pool.spawn_inline_with(|| write_here(1)));
+            assert_eq!(raw_owner().is_null(), on_slot_0);
+            assert_eq!(raw_run(), b939_volume(1 + u64::from(on_slot_0)));
+        }
+        init_executor();
+        current_executor().block_on(async {
+            // `block_on` の本体がスロット 0・世代 0
+            check(true).await;
+        });
+        init_executor();
+        current_executor().block_on(async {
+            let done = Rc::new(Cell::new(false));
+            let set = done.clone();
+            spawn(async move {
+                check(false).await;
+                set.set(true);
+            });
+            yield_once().await;
+            assert!(done.get());
+        });
+    }
+
+    /// B-939: その場の最初の poll の Waker は、複製しても同じ印を保ち、起こす相手は同じ。次の poll は普段の Waker
+    #[test]
+    fn b939_the_inline_waker_keeps_its_mark_and_wakes_the_task() {
+        init_executor();
+        let polls = current_executor().block_on(async {
+            let polls = Rc::new(Cell::new(0));
+            let seen = polls.clone();
+            let stored = Rc::new(RefCell::new(None));
+            let keep = stored.clone();
+            let pool = TaskPool::new();
+            assert!(
+                !pool.spawn_inline_with(move || std::future::poll_fn(move |cx| {
+                    let inline = std::ptr::eq(cx.waker().vtable(), &INLINE_WAKER_VTABLE);
+                    assert_eq!(inline, seen.get() == 0);
+                    seen.set(seen.get() + 1);
+                    if !inline {
+                        return Poll::Ready(());
+                    }
+                    let copy = cx.waker().clone();
+                    assert!(copy.will_wake(cx.waker()));
+                    *keep.borrow_mut() = Some(copy);
+                    Poll::Pending
+                }))
+            );
+            yield_once().await;
+            assert_eq!(polls.get(), 1);
+            let waker = stored.borrow_mut().take().unwrap();
+            waker.wake();
+            yield_once().await;
+            polls.get()
+        });
+        assert_eq!(polls, 2);
     }
 
     #[test]
