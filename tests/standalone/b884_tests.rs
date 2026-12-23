@@ -24,6 +24,11 @@ struct Hit {
 
 type Hits = Arc<Mutex<Vec<Hit>>>;
 
+/// 上流が受けた要求がクライアントの `path` の要求か（上流へのパスはルートの接頭辞が落ちるので、末尾で見る。末尾は要求ごとに違う）
+fn is_for(hit: &Hit, path: &str) -> bool {
+    hit.path.rsplit('/').next() == path.rsplit('/').next()
+}
+
 trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}
 
@@ -222,7 +227,7 @@ async fn h2_send_one(
                 .map_err(|e| e.to_string())?;
         }
         if body == Body::Split {
-            while !hits.lock().unwrap().iter().any(|h| h.path == path) {
+            while !hits.lock().unwrap().iter().any(|h| is_for(h, path)) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             stream
@@ -337,7 +342,7 @@ fn b884_h2_client_gets_the_final_response_after_interim_ones() {
         // 流す経路は chunked で、溜める経路は長さを付けて上流へ送る
         let (seen, chunked) = {
             let hits = hits.lock().unwrap();
-            let mine = hits.iter().filter(|h| h.path == path);
+            let mine = hits.iter().filter(|h| is_for(h, &path));
             (mine.clone().count(), mine.clone().any(|h| h.chunked))
         };
         let ok = match &got {
@@ -388,7 +393,7 @@ fn b884_unrequested_101_is_502_and_the_connection_is_not_reused() {
         let got = got.unwrap_or_else(|e| panic!("{e}\n{}", veil.log()));
         let conn_of = |path: &str| {
             let hits = hits.lock().unwrap();
-            hits.iter().find(|h| h.path == path).map(|h| h.conn)
+            hits.iter().find(|h| is_for(h, path)).map(|h| h.conn)
         };
         let switched = conn_of(&first);
         for (path, got) in [&first, &same, &other].into_iter().zip(&got) {
