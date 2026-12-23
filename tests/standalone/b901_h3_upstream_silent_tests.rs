@@ -1,0 +1,538 @@
+//! B-901: HTTP/3 の下流 → HTTP/1.1 の上流の中継で、黙った上流に対して応答の期限（固定の 30 秒）が効くこと。
+//!
+//! 偽の上流は要求の見出しを読み、指定の所で黙り、接続を開いたまま相手が閉じるのを待つ（閉じられた時刻をパスごとに
+//! 記録する）。期限は `[route]` で変えられないので、veil の既定の 30 秒のまま測る。HTTP/3 のクライアントは PING を 5 秒
+//! ごとに送る（QUIC のアイドルの期限で接続が閉じるのと区別する。ブラウザも応答を待つ間は PING を送る）。
+//!
+//! 各場合の秒数と受けた物は、緑の回でも標準エラーへ `b901 ...` の行で出す。
+
+use super::standalone::parity::*;
+use super::standalone::*;
+use bytes::{Buf, Bytes};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// クライアントが応答（か打ち切り）を待つ上限
+const CLIENT_WAIT: Duration = Duration::from_secs(90);
+/// 期限（30 秒）で切れたと認める上限
+const DEADLINE_OK: Duration = Duration::from_secs(45);
+
+/// 上流が見たもの（パス → 要求が届いた時刻・veil が接続を閉じた時刻）
+#[derive(Default)]
+struct Seen {
+    arrived: HashMap<String, Instant>,
+    closed: HashMap<String, Instant>,
+}
+type Shared = Arc<Mutex<Seen>>;
+
+/// 要求を読み、パスが `/half` で終わるなら見出しと本文の半分を返し、黙って相手が閉じるのを待つ
+fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
+    let mut head = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut tmp) {
+            Ok(n) if n > 0 => head.extend_from_slice(&tmp[..n]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+    seen.lock()
+        .unwrap()
+        .arrived
+        .insert(path.clone(), Instant::now());
+    if path.ends_with("/half")
+        && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+            .and_then(|()| s.flush())
+            .is_err()
+    {
+        return;
+    }
+    // 読みの期限（ソケットに設定した 500 ms）ごとに回り、相手が閉じる（EOF・誤り）まで待つ
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(150) {
+        match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    seen.lock().unwrap().closed.insert(path, Instant::now());
+}
+
+fn spawn_silent_upstream(tls: Option<Arc<rustls::ServerConfig>>, seen: Shared) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let (tls, seen) = (tls.clone(), seen.clone());
+            std::thread::spawn(move || match tls {
+                Some(config) => {
+                    if let Ok(c) = rustls::ServerConnection::new(config) {
+                        serve_silent(rustls::StreamOwned::new(c, s), seen);
+                    }
+                }
+                None => serve_silent(s, seen),
+            });
+        }
+    });
+    port
+}
+
+struct Env {
+    ports: Ports,
+    veil: VeilProcess,
+    seen: Shared,
+    _dir: tempfile::TempDir,
+}
+
+/// ルート: `/plain/*`（平文の上流）・`/tls/*`（HTTPS の上流）・`/buf/*`（平文の上流、`buffering = "full"`）
+fn start() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let seen: Shared = Arc::default();
+    let up = spawn_silent_upstream(None, seen.clone());
+    let (tls_config, ca) = upstream_tls_server_config(dir.path());
+    let tls_up = spawn_silent_upstream(Some(tls_config), seen.clone());
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(&format!(
+        r#"
+[upstreams."plain"]
+servers = ["http://127.0.0.1:{up}"]
+[upstreams."tls"]
+servers = ["https://127.0.0.1:{tls_up}"]
+tls_ca = "{ca}"
+"#,
+        ca = tp(&ca),
+    ));
+    for (prefix, upstream, extra) in [
+        ("plain", "plain", ""),
+        ("tls", "tls", ""),
+        ("buf", "plain", "[route.buffering]\nmode = \"full\""),
+    ] {
+        config.push_str(&format!(
+            r#"
+[[route]]
+[route.conditions]
+path = "/{prefix}/*"
+[route.action]
+type = "Proxy"
+upstream = "{upstream}"
+{extra}
+"#
+        ));
+    }
+    let veil = spawn_config(dir.path(), ports, &config);
+    Env {
+        ports,
+        veil,
+        seen,
+        _dir: dir,
+    }
+}
+
+fn report(line: String) {
+    let _ = writeln!(std::io::stderr().lock(), "b901 {line}");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// `path` の上流の接続が閉じられるまで（`since` から数える）最大 `wait` 待つ
+async fn upstream_closed(
+    seen: &Shared,
+    path: &str,
+    since: Instant,
+    wait: Duration,
+) -> Option<Duration> {
+    let end = Instant::now() + wait;
+    loop {
+        if let Some(t) = seen.lock().unwrap().closed.get(path) {
+            return Some(t.saturating_duration_since(since));
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn arrived(seen: &Shared, path: &str) {
+    for _ in 0..1000 {
+        if seen.lock().unwrap().arrived.contains_key(path) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the upstream did not receive {path}");
+}
+
+/// PING を 5 秒ごとに送る HTTP/3 の接続
+async fn h3_keepalive(
+    port: u16,
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+) {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    h3_connect_raw(port, transport).await.expect("h3 connect")
+}
+
+/// 応答の見出しと本文を終わりまで（か失敗まで）読み、起きたことを文にする
+async fn h3_outcome(
+    send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    port: u16,
+    path: &str,
+) -> (String, Option<u16>, bool, Duration) {
+    let start = Instant::now();
+    let mut status = None;
+    let mut failed = false;
+    let result = tokio::time::timeout(CLIENT_WAIT, async {
+        let mut stream = send
+            .send_request(h3_request(port, "GET", path, &[]))
+            .await
+            .map_err(|e| format!("send_request: {e}"))?;
+        stream.finish().await.map_err(|e| format!("finish: {e}"))?;
+        let resp = stream
+            .recv_response()
+            .await
+            .map_err(|e| format!("recv_response: {e}"))?;
+        status = Some(resp.status().as_u16());
+        let mut got = 0;
+        while let Some(chunk) = stream
+            .recv_data()
+            .await
+            .map_err(|e| format!("recv_data after {got} bytes: {e}"))?
+        {
+            got += chunk.remaining();
+        }
+        Ok::<_, String>(format!("complete body of {got} bytes"))
+    })
+    .await;
+    let elapsed = start.elapsed();
+    let text = match result {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            failed = true;
+            e
+        }
+        Err(_) => "nothing more within the client wait".to_string(),
+    };
+    (
+        format!("status={status:?}, {text}, after {elapsed:.1?}"),
+        status,
+        failed,
+        elapsed,
+    )
+}
+
+/// `paths` を並行に HTTP/3 で要求し、クライアントが受けた物と、上流の接続が閉じられた時刻を測る。
+/// 期限で切れなかった場合は、クライアントの接続を閉じた後にも上流の接続を 20 秒待つ
+fn run_silent(paths: &[&'static str]) -> Vec<(&'static str, String, Option<u16>, bool, Duration)> {
+    let env = start();
+    let port = env.ports.tls;
+    let out = runtime().block_on(async {
+        let cases = paths.iter().map(|&path| {
+            let seen = env.seen.clone();
+            async move {
+                let (endpoint, conn, mut send) = h3_keepalive(port).await;
+                let started = Instant::now();
+                let (text, status, failed, elapsed) = h3_outcome(&mut send, port, path).await;
+                let before = upstream_closed(&seen, path, started, Duration::from_secs(5)).await;
+                let text = match before {
+                    Some(t) => format!("{text}; upstream connection closed after {t:.1?}"),
+                    None => {
+                        conn.close(0u32.into(), b"done");
+                        let since = Instant::now();
+                        match upstream_closed(&seen, path, since, Duration::from_secs(20)).await {
+                            Some(t) => format!(
+                                "{text}; upstream connection closed {t:.1?} after the client closed"
+                            ),
+                            None => format!(
+                                "{text}; upstream connection still open 20 s after the client closed"
+                            ),
+                        }
+                    }
+                };
+                drop(endpoint);
+                report(format!("h3 {path}: {text}"));
+                (path, text, status, failed, elapsed)
+            }
+        });
+        futures::future::join_all(cases).await
+    });
+    out
+}
+
+fn assert_504(results: Vec<(&'static str, String, Option<u16>, bool, Duration)>) {
+    let bad: Vec<String> = results
+        .iter()
+        .filter(|(_, _, status, _, elapsed)| *status != Some(504) || *elapsed > DEADLINE_OK)
+        .map(|(path, text, ..)| format!("{path}: {text}"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "expected 504 around the 30 s upstream deadline:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// (a) 黙った上流（平文・流す経路）
+#[test]
+fn b901_h3_silent_plain_upstream_gets_504() {
+    assert_504(run_silent(&["/plain/silent"]));
+}
+
+/// (a) 黙った上流（HTTPS、ユーザー空間の TLS）
+#[test]
+fn b901_h3_silent_tls_upstream_gets_504() {
+    assert_504(run_silent(&["/tls/silent"]));
+}
+
+/// (a) 黙った上流（溜める経路）
+#[test]
+fn b901_h3_silent_upstream_buffered_route_gets_504() {
+    assert_504(run_silent(&["/buf/silent"]));
+}
+
+/// (b) 見出しと本文の半分の後で黙る上流（平文・HTTPS）: ストリームは期限で打ち切られる
+#[test]
+fn b901_h3_stalled_response_body_is_reset() {
+    let results = run_silent(&["/plain/half", "/tls/half"]);
+    let bad: Vec<String> = results
+        .iter()
+        .filter(|(_, _, status, failed, elapsed)| {
+            *status != Some(200) || !*failed || *elapsed > DEADLINE_OK
+        })
+        .map(|(path, text, ..)| format!("{path}: {text}"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "expected the stream to be reset around the 30 s deadline:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// (c) 応答を待つ間（5 秒後）にクライアントがストリームを取り消す・接続を閉じると、上流の接続も閉じる
+#[test]
+fn b901_h3_client_cancel_closes_the_upstream_connection() {
+    let env = start();
+    let port = env.ports.tls;
+    let results = runtime().block_on(async {
+        let cases = [
+            ("/plain/cancel-stream", false),
+            ("/tls/cancel-stream", false),
+            ("/plain/close-conn", true),
+            ("/tls/close-conn", true),
+        ]
+        .into_iter()
+        .map(|(path, close_conn)| {
+            let seen = env.seen.clone();
+            async move {
+                let (endpoint, conn, mut send) = h3_keepalive(port).await;
+                let mut stream = send
+                    .send_request(h3_request(port, "GET", path, &[]))
+                    .await
+                    .expect("send_request");
+                stream.finish().await.expect("finish");
+                arrived(&seen, path).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if close_conn {
+                    conn.close(0u32.into(), b"gone");
+                } else {
+                    stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                }
+                let since = Instant::now();
+                // 応答の期限（30 秒）で閉じる場合も見分けられる長さを待つ
+                let closed = upstream_closed(&seen, path, since, Duration::from_secs(60)).await;
+                report(format!(
+                    "h3 {path}: upstream connection closed after the cancel: {closed:.1?}"
+                ));
+                drop((endpoint, conn, send, stream));
+                (path, closed)
+            }
+        });
+        futures::future::join_all(cases).await
+    });
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(_, closed)| !closed.is_some_and(|t| t < Duration::from_secs(10)))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "upstream connections not closed within 10 s after the client went away: {bad:?}"
+    );
+}
+
+/// 害の大きさ: 1 本の接続で 80 本の要求を黙った上流へ送り、接続を閉じた後に veil の fd が戻る（Linux）
+#[cfg(target_os = "linux")]
+#[test]
+fn b901_h3_cancelled_requests_do_not_keep_fds() {
+    const N: usize = 80;
+    let env = start();
+    let port = env.ports.tls;
+    let pid = env.veil.pid();
+    let fds = || {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let (before, during, after) = runtime().block_on(async {
+        let (endpoint, conn, mut send) = h3_keepalive(port).await;
+        let before = fds();
+        let mut streams = Vec::new();
+        for i in 0..N {
+            let path = format!("/plain/fd{i}");
+            let mut s = send
+                .send_request(h3_request(port, "GET", &path, &[]))
+                .await
+                .expect("send_request");
+            s.finish().await.expect("finish");
+            streams.push(s);
+        }
+        for i in 0..N {
+            arrived(&env.seen, &format!("/plain/fd{i}")).await;
+        }
+        let during = fds();
+        conn.close(0u32.into(), b"gone");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let after = fds();
+        drop((endpoint, send, streams));
+        (before, during, after)
+    });
+    let open = env.seen.lock().unwrap();
+    let closed = open.closed.len();
+    report(format!(
+        "fds: before={before} with {N} requests={during} 10 s after the client closed={after}; \
+         upstream connections closed={closed}/{N}"
+    ));
+    assert!(
+        after <= before + 5,
+        "veil keeps {} fds 10 s after the client closed (before={before}, during={during})",
+        after - before
+    );
+}
+
+/// 比べる相手: 同じ黙った上流へ HTTP/1.1（平文）と HTTP/2（TLS）の下流から送ると、期限で 504 か打ち切りになる
+#[test]
+fn b901_h1_h2_silent_upstream_is_cut_off() {
+    let env = start();
+    let ports = env.ports;
+    let results = runtime().block_on(async {
+        let mut cases = Vec::new();
+        for (prefix, kind) in [
+            ("plain", "silent"),
+            ("tls", "silent"),
+            ("plain", "half"),
+            ("tls", "half"),
+        ] {
+            for h2 in [false, true] {
+                // 上流の記録はパスをキーにするので、下流ごとにパスを分ける
+                let path = format!("/{prefix}/{}/{kind}", if h2 { "h2" } else { "h1" });
+                cases.push(async move {
+                    let start = Instant::now();
+                    let out = if h2 {
+                        h2_outcome(ports.tls, &path).await
+                    } else {
+                        h1_outcome(ports.clear, &path).await
+                    };
+                    let elapsed = start.elapsed();
+                    report(format!(
+                        "{} {path}: {out:?} after {elapsed:.1?}",
+                        if h2 { "h2" } else { "h1" }
+                    ));
+                    (path, out, elapsed)
+                });
+            }
+        }
+        futures::future::join_all(cases).await
+    });
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(path, out, elapsed)| {
+            let ok = if path.ends_with("/half") {
+                // 本文の途中: 接続を閉じる・ストリームを打ち切る（完結した応答にしない）
+                out.0 == Some(200) && !out.1
+            } else {
+                out.0 == Some(504)
+            };
+            !ok || *elapsed > DEADLINE_OK
+        })
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}\nlog:\n{}", env.veil.log());
+}
+
+/// HTTP/1.1: (ステータス, 本文が完結したか)
+async fn h1_outcome(port: u16, path: &str) -> (Option<u16>, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    s.write_all(req.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut status = None;
+    let complete = tokio::time::timeout(CLIENT_WAIT, async {
+        loop {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + len {
+                    return true;
+                }
+            }
+            match s.read(&mut tmp).await {
+                Ok(n) if n > 0 => raw.extend_from_slice(&tmp[..n]),
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    (status, complete)
+}
+
+/// HTTP/2: (ステータス, 本文が完結したか)
+async fn h2_outcome(port: u16, path: &str) -> (Option<u16>, bool) {
+    let mut client = h2_connect(true, port).await.expect("h2 connect");
+    let req = h2_request(true, port, "GET", path, &[]);
+    let (resp, _send) = client.send_request(req, true).expect("send_request");
+    let mut status = None;
+    let complete = tokio::time::timeout(CLIENT_WAIT, async {
+        let Ok(resp) = resp.await else { return false };
+        status = Some(resp.status().as_u16());
+        let mut body = resp.into_body();
+        while let Some(chunk) = body.data().await {
+            let Ok(chunk) = chunk else { return false };
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    (status, complete)
+}
