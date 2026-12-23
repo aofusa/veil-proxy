@@ -39,6 +39,8 @@ File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k
 負荷ツールが結果を出さない回・要求が 0 件の回も外す回にする（F-397）。`--dry-run` は設定と負荷の命令を印字して終わる。
 `--h3-tls-upstream` は上流が HTTPS（HTTP/1.1・ユーザー空間の TLS）の転送のルート（`/ts/`）と `h3_tlsup_*` の行、比べる相手の
 平文の POST の `h3_proxy_post*` の行を足す（HTTP/3 の下流。`--h3load` が要る。POST の行は h2load だけ。F-409）。
+`--static` は veil が自分でファイルを配るルート（`/s/`。本体のキャッシュは無効）と `*_static_{16k..4m}` の行を足し、
+`--static-cache` を重ねると本体のキャッシュを有効にして行の名前に `_cached` を付ける（F-412）。
 """
 
 import argparse
@@ -78,6 +80,8 @@ L4_CLEAR, L4_TLS = 18090, 18091
 # `--h3-tls-upstream` の HTTPS（HTTP/1.1）の上流の nginx の待ち受け（F-409）
 TLS_UPSTREAM = 18085
 POST_BODY_1M = 1048576
+# `--static` の大きさ別のファイル（F-412）。名前 → バイト数
+STATIC_SIZES = {"16k": 16 << 10, "64k": 64 << 10, "100k": 100 << 10, "500k": 500 << 10, "1m": 1 << 20, "4m": 4 << 20}
 # 上流の確かめの要求に付けるヘッダ。nginx はこのヘッダのある要求だけを記録する（計測の間の要求は記録しない）
 PROBE_HEADER = "x-veil-ab-probe"
 PROBE_LOG = "h2probe.log"
@@ -89,7 +93,7 @@ allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "
 denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
-def cases(h2_upstream=False, l4=False, h3_tls_upstream=False):
+def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, static_cache=False):
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
@@ -159,6 +163,16 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False):
                 (f"h3_proxy_{label}", "h3load-post", f"https://127.0.0.1:{TLS}/p/post.html"),
                 (f"h3_tlsup_{label}", "h3load-post", f"https://127.0.0.1:{TLS}/ts/post.html"),
             ]
+    # `--static` のときだけ: veil が自分で配る大きさ別のファイル（F-412）。`h1_static_*` は比べる相手（sendfile の経路）
+    if static:
+        suffix = "_cached" if static_cache else ""
+        for kind, tool, base, sizes in (
+            ("h2c", "h2load", f"http://127.0.0.1:{CLEAR}", STATIC_SIZES),
+            ("h2", "h2load", f"https://127.0.0.1:{TLS}", STATIC_SIZES),
+            ("h1", "wrk", f"http://127.0.0.1:{CLEAR}", ("100k", "1m")),
+            ("h3", "h3load", f"https://127.0.0.1:{TLS}", ("100k", "1m", "4m")),
+        ):
+            out += [(f"{kind}_static_{size}{suffix}", tool, f"{base}/s/{size}.bin") for size in sizes]
     return out
 
 
@@ -192,7 +206,7 @@ def accepts_gzip(name):
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
                  wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False, l4=False,
-                 h3_tls_upstream=False):
+                 h3_tls_upstream=False, static=False, static_cache_rows=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -338,6 +352,30 @@ upstream = "tlsup"
 [route.security]
 allowed_methods = ["HEAD", "GET", "POST"]{ip_rules}
 """ if h3_tls_upstream else ""
+    # `--static`: 大きさ別のファイルのルート（F-412。付けなければ構成は前と同じ）。グローバルの本体のキャッシュは上で有効に
+    # なり得るので、ルートで明示する。`--static-cache` は 4 MiB の行もキャッシュに入る上限にし、当たりの前提の
+    # open_file_cache を `--no-file-caches` でも有効にする
+    content_cache = f"""enabled = true
+valid_duration_secs = 60
+max_entries = 1024
+max_file_size_bytes = {max(STATIC_SIZES.values())}
+""" if static_cache_rows else "enabled = false\n"
+    static_open_cache = """[route.open_file_cache]
+enabled = true
+valid_duration_secs = 60
+max_entries = 1024
+""" if static_cache_rows else route_cache
+    static_route = f"""
+[[route]]
+[route.conditions]
+path = "/s/*"
+[route.action]
+type = "File"
+path = "{work}/sw/"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+{static_open_cache}[route.static_file_cache]
+{content_cache}""" if static else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -374,7 +412,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{buffered_route}{h2_routes}{tls_route}{respond_route}{compressed_route}{precompressed_route}{content_route}
+{buffered_route}{h2_routes}{tls_route}{respond_route}{compressed_route}{precompressed_route}{content_route}{static_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -477,7 +515,13 @@ http {{
 """)
 
 
-def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False, h3_tls_upstream=False):
+def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False, h3_tls_upstream=False,
+            static=False):
+    if static:
+        # 圧縮の効かない乱数（F-412）
+        (work / "sw").mkdir()
+        for name, size in STATIC_SIZES.items():
+            (work / "sw" / f"{name}.bin").write_bytes(os.urandom(size))
     www, up = work / "www", work / "up"
     www.mkdir()
     # 圧縮の効く 54KB の文書（`--compressed`・`--precompressed`）。兄弟は元のファイルの後に書く（古い兄弟は使わない）
@@ -925,7 +969,7 @@ def dry_run(args, selected):
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
                      args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream, args.l4,
-                     args.h3_tls_upstream)
+                     args.h3_tls_upstream, args.static, args.static_cache)
         print(config.read_text().replace(tmp, "{work}"))
         for case in selected:
             cmd, _ = load_cmd(args, *case, args.duration)
@@ -992,12 +1036,19 @@ def main():
     ap.add_argument("--h3-tls-upstream", action="store_true",
                     help="add a proxy route to an HTTPS (HTTP/1.1, userspace TLS) upstream (/ts/) and the HTTP/3 h3_tlsup_* cases, "
                          "plus the plaintext h3_proxy_post* cases to compare with (needs --h3load; the POST cases need h2load)")
+    ap.add_argument("--static", action="store_true",
+                    help="add a File route (/s/, content cache off) with random files of 16k to 4m and the h2c_static_*, "
+                         "h2_static_*, h1_static_* and h3_static_* cases (h3 needs --h3load)")
+    ap.add_argument("--static-cache", action="store_true",
+                    help="with --static: turn the content cache on for /s/ (all sizes fit) and name the cases *_cached")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the veil config and the load commands of the selected cases and exit (nothing is run)")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
         return
+    if args.static_cache and not args.static:
+        ap.error("--static-cache needs --static")
     if not args.dry_run and (not args.base or not args.new):
         ap.error("--base and --new are required")
     try:
@@ -1006,7 +1057,12 @@ def main():
     except ValueError:
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
-    selected = [c for c in cases(args.h2_upstream, args.l4, args.h3_tls_upstream) if re.search(args.cases, c[0])
+    every = cases(args.h2_upstream, args.l4, args.h3_tls_upstream, args.static, args.static_cache)
+    if args.static and not args.h3load:
+        skipped = [c[0] for c in every if c[0].startswith("h3_static_") and re.search(args.cases, c[0])]
+        if skipped:
+            print(f"note: skipping {', '.join(skipped)} (no --h3load)", file=sys.stderr)
+    selected = [c for c in every if re.search(args.cases, c[0])
                 and (c[1] not in ("h3load", "h3load-post") or args.h3load)
                 and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
                 and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
@@ -1041,13 +1097,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
-        prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream, args.h3_tls_upstream)
+        prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream, args.h3_tls_upstream,
+                args.static)
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
                      args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream,
-                     args.l4, args.h3_tls_upstream)
+                     args.l4, args.h3_tls_upstream, args.static, args.static_cache)
         nginx_conf = work / "nginx.conf"
         write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version, args.h3_tls_upstream)
         if args.h2_upstream or args.h3_tls_upstream:

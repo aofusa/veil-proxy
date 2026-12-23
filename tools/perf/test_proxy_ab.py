@@ -338,6 +338,45 @@ class H2UpstreamTest(unittest.TestCase):
         self.assertIsNotNone(proxy_ab.check_probe(["HTTP/2.0 18083 404"], 18083))
 
 
+class StaticSizesTest(unittest.TestCase):
+    """F-412: `--static` の大きさ別の行とルート（付けなければ構成も場合の一覧も前と同じ）。"""
+
+    def config(self, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "veil.toml"
+            proxy_ab.write_config(path, Path(d), 8, False, True, None, **kw)
+            return path.read_text()
+
+    def names(self, **kw):
+        return [n for n, _, _ in proxy_ab.cases(**kw) if "_static_" in n]
+
+    def test_cases_only_with_the_flag(self):
+        self.assertEqual(self.names(), [])
+        sizes = ["16k", "64k", "100k", "500k", "1m", "4m"]
+        want = [f"{p}_static_{s}" for p in ("h2c", "h2") for s in sizes]
+        want += ["h1_static_100k", "h1_static_1m", "h3_static_100k", "h3_static_1m", "h3_static_4m"]
+        self.assertEqual(self.names(static=True), want)
+        self.assertEqual(self.names(static=True, static_cache=True), [n + "_cached" for n in want])
+
+    def test_route_only_with_the_flag(self):
+        self.assertNotIn('"/s/*"', self.config())
+        text = self.config(static=True)
+        s, root = text.index('path = "/s/*"'), text.index('path = "/"\n')
+        self.assertLess(s, root)
+        self.assertIn("[route.static_file_cache]\nenabled = false", text[s:root])
+        self.assertNotIn("[route.compression]", text[s:root])
+
+    def test_static_cache_holds_the_largest_file_even_without_file_caches(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "veil.toml"
+            proxy_ab.write_config(path, Path(d), 8, False, False, None, static=True, static_cache_rows=True)
+            text = path.read_text()
+        route = text[text.index('path = "/s/*"'):text.index('path = "/"\n')]
+        self.assertIn("[route.open_file_cache]\nenabled = true", route)
+        self.assertIn("[route.static_file_cache]\nenabled = true", route)
+        self.assertIn("max_file_size_bytes = 4194304", route)
+
+
 class KernelSideTest(unittest.TestCase):
     """F-413: 核の側の費用の列と集計。"""
 
