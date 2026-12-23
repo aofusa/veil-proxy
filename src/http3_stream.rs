@@ -544,16 +544,6 @@ impl TlsBackend {
         while cell.borrow().wants_write() {
             // 生の書き込みも、上流が遅れずに受け取る間は待たないので、1 塊ごとに数える（B-900。読みと同じ）。塊を取り出す前
             // なので、譲る間にスクラッチも借用も持たず、書きかけの塊も無い
-            #[cfg(veil_rt_reactor)]
-            crate::tls_writev::CoopTick.await;
-            #[cfg(veil_rt_uring)]
-            {
-                if self.raw_run.get() >= RAW_RUN_MAX {
-                    crate::runtime::yield_now().await;
-                    self.raw_run.set(0);
-                }
-                self.raw_run.set(self.raw_run.get() + 1);
-            }
             let mut out = self.write_scratch.take();
             out.clear();
             let res = cell.borrow_mut().write_tls(&mut out);
