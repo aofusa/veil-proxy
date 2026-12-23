@@ -16,7 +16,9 @@
 //! - 有効期間の切れた表のエントリは、探し直した結果で `cached_at` を今にして作り直す（ほかの兄弟は探し直す。F-361 の
 //!   見直し 3: 以前は切れた時刻を写し、切れたまま要求ごとに置き換えていた）
 
+use std::cell::Cell;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::config::{AcceptedEncoding, CompressionConfig, Precompressed};
 use crate::static_response::Validators;
@@ -144,6 +146,14 @@ fn sibling_rel(original: At<'_>, enc: AcceptedEncoding) -> Option<Arc<str>> {
     Some(p.into())
 }
 
+/// `original` の `enc` の兄弟の名前を `f` に渡す（確保する。本体のキャッシュへ入れる時だけ）
+#[cfg(feature = "cache")]
+pub(super) fn with_sibling_at(original: At<'_>, enc: AcceptedEncoding, f: impl FnOnce(At<'_>)) {
+    if let (Some(rel), Some(slot)) = (sibling_rel(original, enc), Precompressed::slot(enc)) {
+        f(sibling_at(original, &rel, slot));
+    }
+}
+
 /// 兄弟の名前の鍵（元のファイルの鍵のハッシュに兄弟の番号を混ぜる。F-361。`cache` の無いビルドでは使わない）
 #[inline]
 fn sibling_at<'a>(original: At<'a>, rel: &'a str, slot: usize) -> At<'a> {
@@ -175,15 +185,104 @@ async fn probe(
 }
 
 fn usable(info: &CachedFileInfo, original_mtime_secs: Option<u64>) -> bool {
-    if !info.is_file {
+    usable_attrs(
+        info.is_file,
+        info.validators.mtime_secs,
+        original_mtime_secs,
+    )
+}
+
+/// 兄弟に使えるか（通常のファイルで、元のファイルより古くない）
+fn usable_attrs(is_file: bool, mtime_secs: Option<u64>, original_mtime_secs: Option<u64>) -> bool {
+    if !is_file {
         return false;
     }
-    match (original_mtime_secs, info.validators.mtime_secs) {
+    match (original_mtime_secs, mtime_secs) {
         (Some(o), Some(s)) => s >= o,
         // 更新時刻が分からなければ新しさを確かめられないので使わない
         (Some(_), None) => false,
         (None, _) => true,
     }
+}
+
+/// 試す方式の並び（先頭から詰める。空は「探さない」）
+pub(super) type Encodings = [Option<AcceptedEncoding>; 3];
+
+/// 元のファイルを開いたのと同じ仕事の中で見つけた兄弟（B-948）。使うかは [`accept_found`] が決める
+pub struct FoundSibling {
+    pub encoding: AcceptedEncoding,
+    pub file: FoundFile,
+    /// 本体。`None` は開いただけ（`file` が fd を持つ。分かれ目は `open_static_file` と同じ）
+    pub data: Option<bytes::Bytes>,
+}
+
+/// [`FoundSibling`] の属性と fd（offload のスレッドから返せる形）
+#[cfg(feature = "cache")]
+pub type FoundFile = super::FileEntry;
+/// [`FoundSibling`] の属性と fd
+#[cfg(not(feature = "cache"))]
+pub type FoundFile = CachedFileInfo;
+
+/// `rel` の兄弟を `encodings` の順に開き、最初の使えるもの（元のファイルより古くない通常のファイル）を返す（B-948）。
+///
+/// `open` は名前を開いて、開いたものと（通常のファイルか, 更新時刻）を返す。`Some(None)` は開けない、`None` は「ここでは
+/// ブロックせずに決められない」で、その時はこの関数も `None`。表を見ず・入れない（open_file_cache の無いルートだけが使う）
+///
+/// 名前はスレッドごとに使い回す領域に作る（兄弟の無い要求で確保しない）
+pub(super) fn find_beside<T>(
+    rel: &str,
+    encodings: Encodings,
+    original_mtime_secs: Option<u64>,
+    mut open: impl FnMut(&str) -> Option<Option<(T, bool, Option<SystemTime>)>>,
+) -> Option<Option<(AcceptedEncoding, T)>> {
+    thread_local! {
+        static NAME: Cell<String> = const { Cell::new(String::new()) };
+    }
+    let mut name = NAME.take();
+    name.clear();
+    name.push_str(rel);
+    let mut result = Some(None);
+    for enc in encodings.into_iter().map_while(|e| e) {
+        let Some(ext) = Precompressed::extension(enc) else {
+            continue;
+        };
+        name.truncate(rel.len());
+        name.push_str(ext);
+        match open(&name) {
+            None => {
+                result = None;
+                break;
+            }
+            Some(Some((file, is_file, modified))) => {
+                let secs = modified
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                if usable_attrs(is_file, secs, original_mtime_secs) {
+                    result = Some(Some((enc, file)));
+                    break;
+                }
+            }
+            Some(None) => {}
+        }
+    }
+    NAME.set(name);
+    result
+}
+
+/// [`find_beside`] の、ブロックし得る版（offload の中で呼ぶ）
+pub(super) fn find_beside_blocking(
+    root: &super::StaticRoot,
+    rel: &str,
+    encodings: Encodings,
+    original_mtime_secs: Option<u64>,
+) -> Option<(AcceptedEncoding, (std::fs::File, std::fs::Metadata))> {
+    find_beside(rel, encodings, original_mtime_secs, |name| {
+        Some(root.open_file(name).ok().map(|(file, meta)| {
+            let (is_file, modified) = (meta.is_file(), meta.modified().ok());
+            ((file, meta), is_file, modified)
+        }))
+    })
+    .flatten()
 }
 
 fn sibling_validators(
@@ -505,6 +604,29 @@ mod imp {
                 drop(adopt(l, l.key_of(original), e));
             }
         });
+    }
+
+    /// 渡した方式の兄弟が全部「無い」と表で分かっているか（引くだけで探さない。有効期間・監視の世代・元のファイルの同一性は
+    /// ふつうの引きと同じに確かめる。B-948）
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    pub(crate) fn known_absent<L: LocalAccess>(
+        l: L,
+        original: At<'_>,
+        ident: FileIdent,
+        encodings: super::Encodings,
+        ofc: Option<&OpenFileCacheConfig>,
+    ) -> bool {
+        let Some((ttl, max_entries, watch_gen)) = file_cache::effective_params(ofc) else {
+            return false;
+        };
+        let max_entries = max_entries.min(file_cache::index_bound());
+        l.with(|l| find(l, original, ident, ttl, watch_gen, max_entries))
+            .is_some_and(|f| {
+                encodings.into_iter().map_while(|e| e).all(|enc| {
+                    Precompressed::slot(enc)
+                        .is_some_and(|i| matches!(f.entry().slots[i], Slot::Absent))
+                })
+            })
     }
 
     pub(super) async fn lookup(
@@ -1299,6 +1421,8 @@ mod imp {
     }
 }
 
+#[cfg(all(feature = "cache", any(feature = "http2", feature = "http3")))]
+pub(crate) use imp::known_absent;
 #[cfg(feature = "cache")]
 pub(crate) use imp::{clear, sweep_ids, LocalTable};
 
@@ -1343,9 +1467,9 @@ pub async fn select_to_stream(
     )
     .await?;
     let at = sib.at(original);
-    // 兄弟の兄弟は無い（`Accept-Encoding` は見込みに入れない）
-    let body_expected = || sreq.body_expected(false);
-    match super::open_static_file(at, ofc, content_cfg, body_expected).await? {
+    // 兄弟の兄弟は無い
+    let need = || sreq.body_need(Precompressed::default());
+    match super::open_static_file(at, ofc, content_cfg, need).await? {
         super::StaticFileOutcome::File(info, data)
             if info.file_size == sib.info.file_size
                 && data.len() as u64 == info.file_size
@@ -1359,6 +1483,56 @@ pub async fn select_to_stream(
             Some(SiblingContent::Open(info, sib))
         }
         _ => None,
+    }
+}
+
+/// 元のファイル `info` と同じ仕事で見つけた兄弟を、応答に使う形にする（B-948）。`None` は使わない（元のファイルを返す）: その場の
+/// 圧縮の方がよい・元のファイルを開く前からルートが変わった（B-584）・読む間に長さが変わった。
+///
+/// 見つけた順は [`precompressed_candidates`](crate::static_response::precompressed_candidates) の順で、その場の圧縮との比べが
+/// 外すのは並びの後ろだけなので、見つけたものが外れるなら、選べる兄弟はほかに無い
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub fn accept_found(
+    original: At<'_>,
+    info: &CachedFileInfo,
+    read: ReadStamp,
+    accept_encoding: Option<&[u8]>,
+    pre: Precompressed,
+    compression: &CompressionConfig,
+    found: FoundSibling,
+) -> Option<SiblingContent> {
+    let FoundSibling {
+        encoding,
+        file,
+        data,
+    } = found;
+    let chosen = !compression.enabled
+        || crate::static_response::precompressed_candidates(
+            accept_encoding,
+            pre,
+            compression,
+            &info.mime_type,
+            info.file_size,
+        )
+        .contains(&Some(encoding));
+    if !chosen || !read.unchanged() {
+        return None;
+    }
+    #[cfg(feature = "cache")]
+    let file = CachedFileInfo::owned(file);
+    let slot = Precompressed::slot(encoding)?;
+    let rel = sibling_rel(original, encoding)?;
+    let validators = sibling_validators(&file, &info.validators, &info.mime_type, encoding);
+    match data {
+        Some(d) if d.len() as u64 != file.file_size => None,
+        Some(d) => Some(SiblingContent::Whole(
+            d,
+            Sibling::owned(file, rel, validators, slot),
+        )),
+        None => Some(SiblingContent::Open(
+            file.clone(),
+            Sibling::owned(file, rel, validators, slot),
+        )),
     }
 }
 

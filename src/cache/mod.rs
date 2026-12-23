@@ -121,6 +121,8 @@ pub use file_cache::{
 };
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+pub(crate) use inflight::exhaust_worker_stream_budget;
 #[cfg(all(test, unix, feature = "http3"))]
 pub(crate) use inflight::worker_stream_held;
 #[cfg(any(feature = "http2", feature = "http3"))]
@@ -506,6 +508,10 @@ pub enum StaticFileOutcome {
     /// 1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている・本体が要らないかもしれない要求の 64 KiB 超の）通常ファイル:
     /// メタデータだけ（必ず開いた fd を持つ。F-408・B-932・B-936）。`open_static_file` だけが返す
     Open(CachedFileInfo),
+    /// `File` と同じで、受ける方式の事前圧縮の兄弟が無いことも確かめた（B-948）。`open_static_file` だけが返す
+    Alone(CachedFileInfo, bytes::Bytes),
+    /// `Open` と同じで、返す候補の兄弟も同じ仕事の中で開いた（B-948）。`open_static_file` だけが返す
+    Sibling(CachedFileInfo, Box<precompressed::FoundSibling>),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
     /// 読み込みの上限に達した（503 相当。B-321）
@@ -518,14 +524,20 @@ pub enum StaticFileOutcome {
 // 丸ごと読み込んで受信窓の閉じた相手を待つ間メモリに置いた
 #[cfg(not(feature = "cache"))]
 fn read_whole_charged<const STREAM: bool>(
-    mut file: std::fs::File,
+    root: &StaticRoot,
+    rel: &str,
+    file: std::fs::File,
     mut info: CachedFileInfo,
-    len: u64,
-    budget: Option<inflight::StreamBudget>,
+    whole: Option<inflight::WholeRead>,
 ) -> Option<StaticFileOutcome> {
-    use std::io::Read;
     // キャッシュが無いので、どの大きさもキャッシュに入らない（上限 0）
-    let reserved = match inflight::read_mode::<STREAM>(len, 0, || budget) {
+    let mut look = None;
+    let mode = inflight::read_mode::<STREAM>(info.file_size, 0, || {
+        let (budget, siblings) = whole?;
+        look = siblings[0].map(|_| (budget, siblings));
+        Some(budget)
+    });
+    let reserved = match mode {
         inflight::ReadMode::Whole(reserved) => reserved,
         inflight::ReadMode::Open => {
             info.shared_file = Some(std::sync::Arc::new(file));
@@ -533,12 +545,56 @@ fn read_whole_charged<const STREAM: bool>(
         }
         inflight::ReadMode::Busy => return Some(StaticFileOutcome::Busy),
     };
+    let Some((budget, siblings)) = look else {
+        let data = read_to_bytes(file, info.file_size)?;
+        return Some(StaticFileOutcome::File(
+            info,
+            inflight::charge(data, reserved),
+        ));
+    };
+    // B-948: 事前圧縮の兄弟を同じ仕事の中で探し、無ければ元のファイルを、有れば兄弟を読む
+    let mtime = info.validators.mtime_secs;
+    let Some((encoding, (sib, meta))) =
+        precompressed::find_beside_blocking(root, rel, siblings, mtime)
+    else {
+        let data = read_to_bytes(file, info.file_size)?;
+        return Some(StaticFileOutcome::Alone(
+            info,
+            inflight::charge(data, reserved),
+        ));
+    };
+    drop(reserved);
+    info.shared_file = Some(std::sync::Arc::new(file));
+    let (len, modified, id) = (meta.len(), meta.modified().ok(), FileId::of(&meta));
+    // 型は元のファイルの名前から決める（兄弟の応答の型は元のファイルの型）
+    let mut entry = CachedFileInfo::from_attrs(rel, len, modified, true, id, None);
+    let data = match inflight::read_mode::<true>(len, 0, || Some(budget)) {
+        inflight::ReadMode::Whole(reserved) => match read_to_bytes(sib, len) {
+            Some(data) => Some(inflight::charge(data, reserved)),
+            // 兄弟が読めない: 開いただけにして、呼び出し側に任せる
+            None => return Some(StaticFileOutcome::Open(info)),
+        },
+        // `STREAM` の `read_mode` は `Busy` を返さない
+        inflight::ReadMode::Open | inflight::ReadMode::Busy => {
+            entry.shared_file = Some(std::sync::Arc::new(sib));
+            None
+        }
+    };
+    let found = precompressed::FoundSibling {
+        encoding,
+        file: entry,
+        data,
+    };
+    Some(StaticFileOutcome::Sibling(info, Box::new(found)))
+}
+
+/// 開いたファイルの全体（大きさは `len`）を読む（offload の中で呼ぶ）
+#[cfg(not(feature = "cache"))]
+fn read_to_bytes(mut file: std::fs::File, len: u64) -> Option<bytes::Bytes> {
+    use std::io::Read;
     let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
     file.read_to_end(&mut buf).ok()?;
-    Some(StaticFileOutcome::File(
-        info,
-        inflight::charge(bytes::Bytes::from(buf), reserved),
-    ))
+    Some(bytes::Bytes::from(buf))
 }
 
 /// B-65: `cache` feature 無効時のスタブ版 `get_static_file_with_content`。キャッシュは持たないため、毎回 1 回の offload
@@ -558,18 +614,24 @@ pub async fn open_static_file(
     at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
-    body_expected: impl Fn() -> bool,
+    need: impl Fn() -> crate::static_response::BodyNeed,
 ) -> Option<StaticFileOutcome> {
+    use crate::static_response::BodyNeed;
+    let siblings = match need() {
+        BodyNeed::Unlikely => None,
+        BodyNeed::Likely => Some(Default::default()),
+        BodyNeed::UnlessSibling(s) => Some(s),
+    };
     // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
-    let budget = body_expected().then(inflight::worker_stream_budget);
-    load_static_file::<true>(at, budget).await
+    let whole = siblings.map(|s| (inflight::worker_stream_budget(), s));
+    load_static_file::<true>(at, whole).await
 }
 
 /// [`get_static_file_with_content`] と `open_static_file`（`STREAM`）の本体
 #[cfg(not(feature = "cache"))]
 async fn load_static_file<const STREAM: bool>(
     at: At<'_>,
-    budget: Option<inflight::StreamBudget>,
+    whole: Option<inflight::WholeRead>,
 ) -> Option<StaticFileOutcome> {
     let (root, rel) = at.owned();
     let outcome = crate::runtime::offload::offload(move || {
@@ -585,7 +647,7 @@ async fn load_static_file<const STREAM: bool>(
         if !info.is_file {
             return Some(StaticFileOutcome::Directory(info));
         }
-        read_whole_charged::<STREAM>(file, info, meta.len(), budget)
+        read_whole_charged::<STREAM>(&root, &rel, file, info, whole)
     })
     .await;
     outcome
@@ -757,6 +819,7 @@ mod nocache_file_info_tests {
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
     #[allow(clippy::disallowed_methods)]
     fn b936_midsize_files_follow_the_expectation_without_cache() {
+        use crate::static_response::BodyNeed;
         let dir = tempfile::tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
         for (len, plain, unlikely) in [
@@ -765,15 +828,15 @@ mod nocache_file_info_tests {
             (256 * 1024 + 1, false, false),
         ] {
             std::fs::write(dir.path().join("f.bin"), vec![b'n'; len]).unwrap();
-            for (expected, whole) in [(true, plain), (false, unlikely)] {
+            for (need, whole) in [(BodyNeed::Likely, plain), (BodyNeed::Unlikely, unlikely)] {
                 let cfg = StaticContentCacheConfig::default();
-                let f = open_static_file(At::new(&root, "f.bin"), None, &cfg, || expected);
+                let f = open_static_file(At::new(&root, "f.bin"), None, &cfg, || need);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => {
                         assert_eq!((data.len(), whole), (len, true))
                     }
                     StaticFileOutcome::Open(info) => {
-                        assert!(info.shared_file().is_some() && !whole, "{len} {expected}")
+                        assert!(info.shared_file().is_some() && !whole, "{len} {need:?}")
                     }
                     _ => panic!("unexpected outcome"),
                 }

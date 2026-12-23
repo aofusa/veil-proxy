@@ -493,19 +493,43 @@ impl<'a> StaticRequest<'a> {
         r
     }
 
-    /// 200 で本体を送ることになりそうか（HTTP/2・HTTP/3 が、ファイルを開く前に要求だけから見込む。B-936）。
+    /// 200 で全体を送ることになりそうか（HTTP/2・HTTP/3 が、ファイルを開く前に要求だけから見込む。B-936）。`pre` はルートの
+    /// 事前圧縮の設定。
     ///
-    /// 偽になるのは、HEAD・範囲つき・条件つきの要求と、`siblings`（ルートに事前圧縮がある）で `Accept-Encoding` のある要求。
     /// 応答そのものは開いた後に [`plan`] が決めるので、外れても読む順が変わるだけ
     #[cfg(any(feature = "http2", feature = "http3"))]
     #[inline]
-    pub fn body_expected(&self, siblings: bool) -> bool {
-        !(self.head
+    pub fn body_need(&self, pre: crate::config::Precompressed) -> BodyNeed {
+        if self.head
             || self.range.is_some()
             || self.if_none_match.is_some()
             || self.if_modified_since.is_some()
-            || (siblings && self.accept_encoding.is_some()))
+        {
+            return BodyNeed::Unlikely;
+        }
+        if pre.is_empty() || self.accept_encoding.is_none() {
+            return BodyNeed::Likely;
+        }
+        // その場の圧縮との比べ（大きさと型が要る）は、兄弟が見つかった時だけ後で行う。ここで外れる方式は、比べても外れる
+        let siblings = precompressed_candidates(self.accept_encoding, pre, no_compression(), "", 0);
+        if siblings[0].is_some() {
+            BodyNeed::UnlessSibling(siblings)
+        } else {
+            BodyNeed::Likely
+        }
     }
+}
+
+/// 静的ファイルの全体を、開くのと同じ仕事の中で読んでおくか（[`StaticRequest::body_need`]）
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyNeed {
+    /// 要らないかもしれない（HEAD・範囲つき・条件つき）
+    Unlikely,
+    /// 要りそう
+    Likely,
+    /// 事前圧縮の兄弟（クライアントが受ける方式を、試す順に）が無ければ要りそう。有ればその兄弟が要る（B-948）
+    UnlessSibling([Option<AcceptedEncoding>; 3]),
 }
 
 /// 返す応答の種類
@@ -1534,6 +1558,36 @@ mod tests {
             1,
         );
         assert_eq!(c, [None; 3]);
+    }
+
+    /// B-936・B-948: 本体の要りそうさは要求だけから決まる
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn b948_body_need_follows_the_request() {
+        let need = |method: &[u8], headers: &[(&[u8], &[u8])], p: &[&str]| {
+            StaticRequest::from_headers(method, headers.iter().copied()).body_need(pre(p))
+        };
+        let ae: (&[u8], &[u8]) = (b"accept-encoding", b"gzip;q=0.5, br");
+        assert_eq!(need(b"GET", &[], &["br"]), BodyNeed::Likely);
+        assert_eq!(need(b"GET", &[ae], &[]), BodyNeed::Likely);
+        // 受ける方式が 1 つも無い
+        assert_eq!(need(b"GET", &[ae], &["zstd"]), BodyNeed::Likely);
+        assert_eq!(
+            need(b"GET", &[ae], &["gzip", "br"]),
+            BodyNeed::UnlessSibling([
+                Some(AcceptedEncoding::Brotli),
+                Some(AcceptedEncoding::Gzip),
+                None
+            ])
+        );
+        assert_eq!(need(b"HEAD", &[ae], &["br"]), BodyNeed::Unlikely);
+        for name in [&b"range"[..], b"if-none-match", b"if-modified-since"] {
+            assert_eq!(
+                need(b"GET", &[(name, b"x"), ae], &["br"]),
+                BodyNeed::Unlikely
+            );
+            assert_eq!(need(b"GET", &[(name, b"x")], &[]), BodyNeed::Unlikely);
+        }
     }
 
     #[test]

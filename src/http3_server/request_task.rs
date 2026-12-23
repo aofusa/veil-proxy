@@ -2297,11 +2297,12 @@ impl H3BufferedTask {
         let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
         // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
         let at = cache::At::new(&root, rel).hashed();
-        // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲・兄弟）では、64 KiB 超のファイルを開くだけにする
+        // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲）では、64 KiB 超のファイルを開くだけにする。B-948: 事前
+        // 圧縮の兄弟があるかもしれない要求では、その大きさのファイルの兄弟を同じ仕事の中で探す
         let force_vary = !precompressed.is_empty();
-        let body_expected = || sreq.body_expected(force_vary);
+        let need = || sreq.body_need(precompressed);
         let first_result =
-            cache::open_static_file(at, open_file_cache_config, &content_cfg, body_expected).await;
+            cache::open_static_file(at, open_file_cache_config, &content_cfg, need).await;
 
         // F-169: `served_at`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
         // キャッシュのキーに使う（h2 側 `h2_sendfile` と同じ方針）。
@@ -2323,11 +2324,17 @@ impl H3BufferedTask {
                 }
             };
         }
-        let (data, info, served_at) = match first_result {
-            Some(cache::StaticFileOutcome::File(info, data)) => (data, info, at),
+        // 最後の値は、事前圧縮の兄弟を（これから）探すか
+        let (data, info, served_at, look) = match first_result {
+            Some(cache::StaticFileOutcome::File(info, data)) => (data, info, at, force_vary),
+            Some(cache::StaticFileOutcome::Alone(info, data)) => (data, info, at, false),
             // F-408: フューチャは箱に置く（小さいファイルの要求のタスクを太らせない）
             Some(cache::StaticFileOutcome::Open(info)) => {
-                return Box::pin(self.send_open_file(static_route!(), sreq, at, info)).await;
+                return Box::pin(self.send_open_file(static_route!(), sreq, at, info, None)).await;
+            }
+            Some(cache::StaticFileOutcome::Sibling(info, found)) => {
+                let route = static_route!();
+                return Box::pin(self.send_open_file(route, sreq, at, info, Some(found))).await;
             }
             // B-321: 丸ごと読む量の上限（`open_static_file` は返さない）
             Some(cache::StaticFileOutcome::Busy) => {
@@ -2348,20 +2355,27 @@ impl H3BufferedTask {
                 };
                 let idx_at = cache::At::new(&root, index_rel).hashed();
                 let idx = if is_dir {
-                    cache::open_static_file(
-                        idx_at,
-                        open_file_cache_config,
-                        &content_cfg,
-                        body_expected,
-                    )
-                    .await
+                    cache::open_static_file(idx_at, open_file_cache_config, &content_cfg, need)
+                        .await
                 } else {
                     None
                 };
                 match idx {
-                    Some(cache::StaticFileOutcome::File(info, data)) => (data, info, idx_at),
+                    Some(cache::StaticFileOutcome::File(info, data)) => {
+                        (data, info, idx_at, force_vary)
+                    }
+                    Some(cache::StaticFileOutcome::Alone(info, data)) => {
+                        (data, info, idx_at, false)
+                    }
                     Some(cache::StaticFileOutcome::Open(info)) => {
-                        return Box::pin(self.send_open_file(static_route!(), sreq, idx_at, info))
+                        let route = static_route!();
+                        return Box::pin(self.send_open_file(route, sreq, idx_at, info, None))
+                            .await;
+                    }
+                    Some(cache::StaticFileOutcome::Sibling(info, found)) => {
+                        let route = static_route!();
+                        let found = Some(found);
+                        return Box::pin(self.send_open_file(route, sreq, idx_at, info, found))
                             .await;
                     }
                     Some(cache::StaticFileOutcome::Busy) => {
@@ -2392,7 +2406,7 @@ impl H3BufferedTask {
         let file_id = info.version().id;
         let mime: &str = &info.mime_type;
         // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
-        if force_vary {
+        if look {
             match cache::precompressed::select_to_stream(
                 served_at,
                 data.len() as u64,
@@ -2544,33 +2558,48 @@ impl H3BufferedTask {
             .collect()))
     }
 
-    /// 開いた大きいファイル（F-408）の応答を送る。事前圧縮の兄弟があればそれを送る
+    /// 開いた大きいファイル（F-408）の応答を送る。事前圧縮の兄弟があればそれを送る（`found` は、`info` を開いた時に見つけた兄弟。
+    /// 無ければここで探す。B-948）
     async fn send_open_file(
         &mut self,
         route: H3StaticRoute<'_>,
         sreq: crate::static_response::StaticRequest<'_>,
         served_at: cache::At<'_>,
         info: cache::CachedFileInfo,
+        found: Option<Box<cache::precompressed::FoundSibling>>,
     ) -> io::Result<(u16, usize)> {
         use cache::precompressed::SiblingContent;
         let id = info.version().id;
         let mime: &str = &info.mime_type;
         let force_vary = !route.precompressed.is_empty();
         if force_vary {
-            let sibling = cache::precompressed::select_to_stream(
-                served_at,
-                info.file_size,
-                &info.validators,
-                id,
-                route.read,
-                mime,
-                &sreq,
-                route.precompressed,
-                route.compression,
-                route.open_file_cache_config,
-                route.content_cfg,
-            )
-            .await;
+            let sibling = match found {
+                Some(found) => cache::precompressed::accept_found(
+                    served_at,
+                    &info,
+                    route.read,
+                    sreq.accept_encoding,
+                    route.precompressed,
+                    route.compression,
+                    *found,
+                ),
+                None => {
+                    cache::precompressed::select_to_stream(
+                        served_at,
+                        info.file_size,
+                        &info.validators,
+                        id,
+                        route.read,
+                        mime,
+                        &sreq,
+                        route.precompressed,
+                        route.compression,
+                        route.open_file_cache_config,
+                        route.content_cfg,
+                    )
+                    .await
+                }
+            };
             match sibling {
                 Some(SiblingContent::Whole(data, sib)) => {
                     return self
@@ -3062,7 +3091,32 @@ mod static_tests {
         headers: &[(&str, &str)],
         precompressed: &[&str],
     ) -> (u16, crate::http3_stream::RespHeaders, Sent) {
-        let run = || {
+        let (status, headers, sent, _) =
+            get_with(slot, method, name, headers, precompressed, false);
+        (status, headers, sent)
+    }
+
+    /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Cost {
+        /// offload の回数
+        #[cfg(feature = "cache")]
+        hops: u64,
+        /// 確保の回数
+        #[cfg(feature = "alloc-stats")]
+        allocs: u64,
+    }
+
+    /// [`get`] の、丸ごと読む枠を使い切っておけて、費用も返す版
+    fn get_with(
+        slot: &Arc<cache::RootSlot>,
+        method: &str,
+        name: &str,
+        headers: &[(&str, &str)],
+        precompressed: &[&str],
+        exhausted: bool,
+    ) -> (u16, crate::http3_stream::RespHeaders, Sent, Cost) {
+        let run_once = || {
             let root = cache::RootBinding::new(Arc::clone(slot));
             let headers: Vec<h3::Header> = headers
                 .iter()
@@ -3093,21 +3147,33 @@ mod static_tests {
                 routed: None,
             };
             let path = format!("/{name}");
+            let security = SecurityConfig::default();
+            let precompressed = crate::config::Precompressed::parse(precompressed).unwrap();
+            #[cfg(feature = "cache")]
+            crate::runtime::offload::reset_offload_call_count();
+            #[cfg(feature = "alloc-stats")]
+            let allocs = crate::alloc_stats::allocs_here();
             let sent = futures::executor::block_on(task.handle_sendfile(SendFileRequest {
                 root: &root,
                 is_dir: true,
                 index_file: None,
                 req_path: path.as_bytes(),
                 prefix: b"/",
-                security: &SecurityConfig::default(),
+                security: &security,
                 compression: crate::static_response::no_compression(),
                 sreq: static_request_h3(method.as_bytes(), &headers),
                 open_file_cache_config: None,
                 static_file_cache_config: Some(&content),
-                precompressed: crate::config::Precompressed::parse(precompressed).unwrap(),
+                precompressed,
                 #[cfg(feature = "wasm")]
                 wasm_modules: None,
             }));
+            let cost = Cost {
+                #[cfg(feature = "cache")]
+                hops: crate::runtime::offload::offload_call_count(),
+                #[cfg(feature = "alloc-stats")]
+                allocs: crate::alloc_stats::allocs_here() - allocs,
+            };
             assert!(sent.is_ok());
             let TryRecv::Item(RespMsg::Head {
                 status, headers, ..
@@ -3121,7 +3187,12 @@ mod static_tests {
                 TryRecv::Item(_) => panic!("unexpected message"),
                 _ => Sent::Nothing,
             };
-            (status, headers, sent)
+            (status, headers, sent, cost)
+        };
+        let run = || {
+            let _held = exhausted.then(cache::exhaust_worker_stream_budget);
+            run_once();
+            run_once()
         };
         std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"))
     }
@@ -3174,5 +3245,87 @@ mod static_tests {
             &["br"],
         );
         check("a range of a sibling", r, 206, Sent::File(0, 10));
+    }
+    /// B-948: 事前圧縮のルートの 64 KiB 超〜256 KiB のファイルは、兄弟を探すのも、返すもの（兄弟か元のファイル）を読むのも、開くのと
+    /// 同じ 1 回の仕事の中で済む（HTTP/2 と同じ）。枠が尽きていれば、503 でなく開いたファイルを渡す
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b948_h3_siblings_are_looked_up_in_the_same_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..100 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let br = vec![b'b'; 90 * 1024];
+        let small = vec![b's'; 3000];
+        let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+        // Linux はワーカーの上で開ける長さを超える名前にして、いつも offload で開かせる（往復の回数が決まる）
+        let deep = if cfg!(target_os = "linux") {
+            format!("{}/", "d".repeat(200)).repeat(6)
+        } else {
+            "d/".to_string()
+        };
+        for dir in [String::new(), deep] {
+            let www = tmp.path().join(&dir);
+            std::fs::create_dir_all(&www).unwrap();
+            for (name, content) in [
+                ("alone.js", &data),
+                ("app.js", &data),
+                ("app.js.br", &br),
+                ("lib.js", &data),
+                ("lib.js.gz", &small),
+            ] {
+                std::fs::write(www.join(name), content).unwrap();
+            }
+            let all: &[&str] = &["br", "gzip", "zstd"];
+            let ask = |name: &str, pre: &[&str], exhausted| {
+                let headers = [("accept-encoding", "gzip, br")];
+                get_with(
+                    &slot,
+                    "GET",
+                    &format!("{dir}{name}"),
+                    &headers,
+                    pre,
+                    exhausted,
+                )
+            };
+            let (status, _, sent, base) = ask("alone.js", &[], false);
+            assert!((status, sent) == (200, Sent::Whole(data.clone())));
+            for (name, pre, body) in [
+                ("alone.js", &["br"][..], &data),
+                ("alone.js", all, &data),
+                ("app.js", all, &br),
+                ("lib.js", all, &small),
+            ] {
+                let (status, headers, sent, cost) = ask(name, pre, false);
+                assert_eq!(status, 200, "{name} {pre:?}");
+                let encoded = headers.iter().any(|(n, _)| &n[..] == b"content-encoding");
+                assert_eq!(encoded, name != "alone.js", "{name} {pre:?}");
+                assert!(headers.iter().any(|(n, _)| &n[..] == b"vary"), "{name}");
+                assert!(sent == Sent::Whole(body.clone()), "{name} {pre:?}");
+                #[cfg(feature = "cache")]
+                if dir.is_empty() {
+                    assert!(cost.hops <= 1, "{name} {pre:?}: {cost:?}");
+                    #[cfg(feature = "alloc-stats")]
+                    if name == "alone.js" && cost.hops == base.hops {
+                        assert_eq!(cost, base, "{pre:?}");
+                    }
+                } else {
+                    assert_eq!((cost.hops, base.hops), (1, 1), "{name} {pre:?}");
+                }
+                let _ = (cost, base);
+            }
+            for (name, pre, want) in [
+                ("alone.js", &[][..], Sent::File(0, 100 * 1024)),
+                ("alone.js", all, Sent::File(0, 100 * 1024)),
+                ("app.js", all, Sent::File(0, 90 * 1024)),
+                ("lib.js", all, Sent::Whole(small.clone())),
+            ] {
+                let (status, _, sent, _) = ask(name, pre, true);
+                assert_eq!(status, 200, "{name} {pre:?}");
+                assert!(
+                    sent == want,
+                    "{name} {pre:?}: the body was sent another way"
+                );
+            }
+        }
     }
 }

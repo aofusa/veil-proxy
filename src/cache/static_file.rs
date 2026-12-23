@@ -20,13 +20,16 @@
 
 // `std::io::Read`（`read_to_end`）は offload の経路（`read_into_bytes`）で使う
 use std::io::Read;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::compressed::FileIdent;
 use super::content_cache::{self, StaticContentCacheConfig};
 use super::file_cache::{self, CachedFileInfo, FileEntry, OpenFileCacheConfig};
-use super::inflight::{charge, read_mode, ReadMode, StreamBudget};
+use super::inflight::{charge, read_mode, ReadMode, StreamBudget, WholeRead};
 use super::local::{LocalAccess, ThisThread};
+use super::precompressed::{self, Encodings, FoundSibling};
 use super::root::{At, StaticRoot};
 
 /// 静的配信の解決結果（B-65 続き: ディレクトリルート対応）。
@@ -38,6 +41,12 @@ pub enum StaticFileOutcome {
     /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932・B-936）。
     /// `open_static_file` だけが返す
     Open(CachedFileInfo),
+    /// `File` と同じで、クライアントが受ける方式の事前圧縮の兄弟が無いことも、同じ仕事の中で確かめた（呼び出し側は探さない。
+    /// B-948）。`open_static_file` だけが返す
+    Alone(CachedFileInfo, Bytes),
+    /// `Open` と同じ（元のファイルは開いただけ）で、返す候補の兄弟も同じ仕事の中で開いた（`precompressed::accept_found` へ
+    /// 渡す。B-948）。`open_static_file` だけが返す
+    Sibling(CachedFileInfo, Box<FoundSibling>),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
     /// キャッシュに入らない大きさのファイルを丸ごと読む量の上限に達した（503 相当。本体は読んでいない）。
@@ -67,39 +76,58 @@ pub async fn get_static_file_with_content(
     content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
     // 塊で送らないので、塊で送る配信の枠は使わない
-    get_static_file_in::<_, _, false>(ThisThread, at, ofc, content_cfg, || None).await
+    get_static_file_in::<_, _, false>(ThisThread, at, ofc, content_cfg, |_| None).await
 }
 
 /// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず 1 単位
 /// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
 /// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない。
 ///
-/// `body_expected` は、要求だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_expected`）。偽なら、64 KiB を超えて
-/// 1 単位までのファイルも読まずに `Open` を返す（呼び出し側が応答を決めてから、要る分だけ読む。B-936）。キャッシュに入る
-/// 大きさ・64 KiB 以下では呼ばない（ディスクを待つときは大きさが分かる前に 1 度呼ぶ）
+/// `need` は、要求だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_need`）。`Unlikely` なら、64 KiB を超えて
+/// 1 単位までのファイルも読まずに `Open` を返す（呼び出し側が応答を決めてから、要る分だけ読む。B-936）。`UnlessSibling` なら、
+/// その大きさのファイルの兄弟を、開くのと同じ仕事の中で探す（B-948。無ければ元のファイルを読んで `Alone`、有れば兄弟を読んで
+/// `Sibling`）。キャッシュに入る大きさ・64 KiB 以下では呼ばない（ディスクを待つときは大きさが分かる前に 1 度呼ぶ）
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
-    body_expected: impl Fn() -> bool,
+    need: impl Fn() -> crate::static_response::BodyNeed,
 ) -> Option<StaticFileOutcome> {
-    let budget = || body_expected().then(super::inflight::worker_stream_budget);
-    get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, budget).await
+    use crate::static_response::BodyNeed;
+    let whole = |original: Option<FileIdent>| {
+        let siblings = match need() {
+            BodyNeed::Unlikely => return None,
+            BodyNeed::Likely => Encodings::default(),
+            // 兄弟の有無を覚える表の無いルート（既定）: 同じ仕事の中で探す
+            BodyNeed::UnlessSibling(s) if file_cache::effective_params(ofc).is_none() => s,
+            // 表のあるルート: 全部「無い」と分かっていれば読む。まだ調べていない・有るなら開くだけにして、`select` に任せる
+            // （開いたファイルが `original` と違っても、`select` が表を引き直して確かめる）
+            BodyNeed::UnlessSibling(s) => {
+                if !precompressed::known_absent(ThisThread, at, original?, s, ofc) {
+                    return None;
+                }
+                Encodings::default()
+            }
+        };
+        Some((super::inflight::worker_stream_budget(), siblings))
+    };
+    get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, whole).await
 }
 
 /// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った
-/// 索引を渡す）。`budget` は、塊で送る配信が丸ごと読む枠（要る時だけ、このスレッドで呼ぶ）
-async fn get_static_file_in<L, B, const STREAM: bool>(
+/// 索引を渡す）。`whole` は、塊で送る配信が、枠の要る大きさのファイルを丸ごと読む条件（要る時だけ、このスレッドで呼ぶ。渡すのは
+/// 分かっている元のファイルの同一性）
+async fn get_static_file_in<L, W, const STREAM: bool>(
     l: L,
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
-    budget: B,
+    whole: W,
 ) -> Option<StaticFileOutcome>
 where
     L: LocalAccess,
-    B: Fn() -> Option<StreamBudget>,
+    W: Fn(Option<FileIdent>) -> Option<WholeRead>,
 {
     // 本体だけ読み直すときに前のエントリの MIME・検証子を引き継ぐ（作り直さない）
     let mut reuse: Option<file_cache::ReusableFileInfo> = None;
@@ -125,7 +153,7 @@ where
     // F-304: 経路・属性・本体がカーネルのキャッシュにあれば、ワーカーの上でブロックせずに開いて読む（offload の往復と、
     // HTTP/3 で応答が 1 周回遅れるのを無くす）。ディスクを待つときだけ下の offload で読む
     #[cfg(target_os = "linux")]
-    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd, &budget);
+    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd, &whole);
     #[cfg(not(target_os = "linux"))]
     let on_worker: Option<Option<Loaded>> = None;
     let loaded = match on_worker {
@@ -133,10 +161,14 @@ where
         None => {
             let (root, rel) = at.owned();
             // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
-            let budget = if STREAM { budget() } else { None };
+            let whole = if STREAM {
+                whole(reuse.as_ref().map(file_cache::ReusableFileInfo::ident))
+            } else {
+                None
+            };
             // offload 専用ワーカースレッド内で開いて読む（イベントループをブロックしない）
             let loaded = crate::runtime::offload::offload(move || {
-                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd, budget)
+                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd, whole)
             })
             .await;
             loaded
@@ -144,7 +176,7 @@ where
     }?;
 
     match loaded {
-        Loaded::File(mut meta, data) => {
+        Loaded::File(mut meta, data, alone) => {
             // 両方のキャッシュへ登録する（各キャッシュの既存の有効化・上限判定をそのまま使う。退いたハンドルで開いた
             // ものは入れない）
             meta.set_stamp(meta_stamp);
@@ -161,12 +193,35 @@ where
                     version,
                 );
             }
-            Some(StaticFileOutcome::File(meta, data))
+            Some(if alone {
+                StaticFileOutcome::Alone(meta, data)
+            } else {
+                StaticFileOutcome::File(meta, data)
+            })
         }
         Loaded::Open(mut meta) => {
             meta.set_stamp(meta_stamp);
             let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
             Some(StaticFileOutcome::Open(meta))
+        }
+        // open_file_cache の無いルートだけ（エントリはどこにも入れない）
+        Loaded::Sibling(meta, found) => {
+            // 兄弟の本体は、`select` の後で開いた時と同じく、入る大きさなら本体のキャッシュへ入れる（HTTP/1.1 が使う）
+            if let Some(data) = found.data.as_ref().filter(|d| d.len() as u64 <= limit) {
+                precompressed::with_sibling_at(at, found.encoding, |sib| {
+                    content_cache::insert_bytes_stamped(
+                        sib,
+                        data.clone(),
+                        content_cfg,
+                        content_stamp,
+                        found.file.version(),
+                    );
+                });
+            }
+            Some(StaticFileOutcome::Sibling(
+                CachedFileInfo::owned(meta),
+                found,
+            ))
         }
         Loaded::Busy => Some(StaticFileOutcome::Busy),
         Loaded::Directory(mut meta) => {
@@ -179,9 +234,12 @@ where
 
 /// 開いて読んだ結果
 enum Loaded {
-    File(FileEntry, Bytes),
+    /// 最後の値は、事前圧縮の兄弟を探して無かったか（探していなければ偽）
+    File(FileEntry, Bytes, bool),
     /// 開いただけ（呼び出し側がエントリの fd から塊で読む。F-408）
     Open(FileEntry),
+    /// 開いただけの元のファイルと、その兄弟（B-948）
+    Sibling(FileEntry, Box<FoundSibling>),
     Directory(FileEntry),
     /// 読む量の上限に達した（B-321。本体は読んでいない）
     Busy,
@@ -199,11 +257,90 @@ fn open_and_read<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
-    budget: Option<StreamBudget>,
+    whole: Option<WholeRead>,
 ) -> Option<Loaded> {
-    let (file, meta) = root.open_file(rel).ok()?;
-    let mode = |len| read_mode::<STREAM>(len, cache_limit, || budget);
-    finish(rel, file, meta, prev, mode, keep_fd)
+    let (mut file, meta) = root.open_file(rel).ok()?;
+    let mut info = FileEntry::from_open_metadata(rel, &meta, prev);
+    if !info.is_file {
+        return Some(Loaded::Directory(info));
+    }
+    // 前のエントリが同じ版の fd を持っていればそれを引き継ぎ、開いた fd はここ（offload）で閉じる
+    let share = |info: &mut FileEntry, file: std::fs::File| {
+        let fd = prev
+            .and_then(|p| {
+                p.fd_of_same_version(meta.len(), meta.modified().ok(), super::FileId::of(&meta))
+            })
+            .unwrap_or_else(|| Arc::new(file));
+        info.set_shared_file(fd);
+    };
+
+    // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
+    let mut look = None;
+    let mode = read_mode::<STREAM>(meta.len(), cache_limit, || {
+        let (budget, siblings) = whole?;
+        look = siblings[0].map(|_| (budget, siblings));
+        Some(budget)
+    });
+    let reserved = match mode {
+        ReadMode::Whole(reserved) => reserved,
+        ReadMode::Open => {
+            share(&mut info, file);
+            return Some(Loaded::Open(info));
+        }
+        ReadMode::Busy => return Some(Loaded::Busy),
+    };
+    if let Some((budget, siblings)) = look {
+        let mtime = info.validators.mtime_secs;
+        if let Some((enc, (sib, sib_meta))) =
+            precompressed::find_beside_blocking(root, rel, siblings, mtime)
+        {
+            // 元のファイルは読まない
+            drop(reserved);
+            share(&mut info, file);
+            // 型は元のファイルの名前から決める（兄弟の応答の型は元のファイルの型）
+            let entry = FileEntry::from_open_metadata(rel, &sib_meta, None);
+            let read = |file: &mut std::fs::File| read_into_bytes(file, &sib_meta);
+            return Some(
+                match read_sibling(enc, entry, sib, cache_limit, budget, read) {
+                    Some(found) => Loaded::Sibling(info, Box::new(found)),
+                    // 兄弟が読めない: 開いただけにして、呼び出し側に任せる
+                    None => Loaded::Open(info),
+                },
+            );
+        }
+    }
+    let data = read_into_bytes(&mut file, &meta)?;
+    // B-348: open_file_cache のエントリには配信に使う fd も持たせる（読み取りはオフセット指定だけなので、読んで位置が
+    // 進んだ fd も共有できる）。本体キャッシュの無いルートは要求ごとにここを通るので、毎回新しい fd に替えると、前の fd を
+    // 閉じる close(2) がワーカーで走る
+    if keep_fd {
+        share(&mut info, file);
+    }
+    Some(Loaded::File(info, charge(data, reserved), look.is_some()))
+}
+
+/// 見つけた兄弟を、`open_static_file` と同じ分かれ目で、丸ごと読むか（`read`）開いただけにする。読めなければ `None`
+fn read_sibling(
+    encoding: crate::config::AcceptedEncoding,
+    mut entry: FileEntry,
+    mut file: std::fs::File,
+    cache_limit: u64,
+    budget: StreamBudget,
+    read: impl FnOnce(&mut std::fs::File) -> Option<Bytes>,
+) -> Option<FoundSibling> {
+    let data = match read_mode::<true>(entry.file_size, cache_limit, || Some(budget)) {
+        ReadMode::Whole(reserved) => Some(charge(read(&mut file)?, reserved)),
+        // `STREAM` の `read_mode` は `Busy` を返さない
+        ReadMode::Open | ReadMode::Busy => {
+            entry.set_shared_file(Arc::new(file));
+            None
+        }
+    };
+    Some(FoundSibling {
+        encoding,
+        file: entry,
+        data,
+    })
 }
 
 /// [`open_and_read`] をワーカーの上で行う（F-304）。経路と属性（`openat2(RESOLVE_CACHED)` と `statx`）と本体
@@ -215,7 +352,7 @@ fn open_and_read_cached<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
-    budget: impl FnOnce() -> Option<StreamBudget>,
+    whole: impl FnOnce(Option<FileIdent>) -> Option<WholeRead>,
 ) -> Option<Option<Loaded>> {
     let (file, st) = match at.root.open_cached(at.rel)? {
         Ok(v) => v,
@@ -226,72 +363,67 @@ fn open_and_read_cached<const STREAM: bool>(
     if !info.is_file {
         return Some(Some(Loaded::Directory(info)));
     }
+    let share = |info: &mut FileEntry, file: std::fs::File| {
+        let fd = prev
+            .and_then(|p| p.fd_of_same_version(st.len, st.modified, st.id))
+            .unwrap_or_else(|| Arc::new(file));
+        info.set_shared_file(fd);
+    };
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する（読めずに offload へ回すときは予約を戻す）
-    let reserved = match read_mode::<STREAM>(st.len, cache_limit, budget) {
+    let mut look = None;
+    let mode = read_mode::<STREAM>(st.len, cache_limit, || {
+        let (budget, siblings) = whole(Some(info.ident()))?;
+        look = siblings[0].map(|_| (budget, siblings));
+        Some(budget)
+    });
+    let reserved = match mode {
         ReadMode::Whole(reserved) => reserved,
         ReadMode::Open => {
-            let fd = prev
-                .and_then(|p| p.fd_of_same_version(st.len, st.modified, st.id))
-                .unwrap_or_else(|| std::sync::Arc::new(file));
-            info.set_shared_file(fd);
+            share(&mut info, file);
             return Some(Some(Loaded::Open(info)));
         }
         ReadMode::Busy => return Some(Some(Loaded::Busy)),
     };
+    // B-948: 兄弟の有無も本体もここで決まれば、往復は 0。1 つでも決まらなければ、開き直しも含めて全部を 1 回の offload で行う
+    if let Some((budget, siblings)) = look {
+        let mtime = info.validators.mtime_secs;
+        let found = precompressed::find_beside(at.rel, siblings, mtime, |name| {
+            let opened = at.root.open_cached(name)?;
+            Some(
+                opened
+                    .ok()
+                    .map(|(file, st)| ((file, st), st.is_file, st.modified)),
+            )
+        })?;
+        if let Some((enc, (sib, sib_st))) = found {
+            // 元のファイルは読まない
+            drop(reserved);
+            let entry = FileEntry::from_open_attrs(
+                at.rel,
+                sib_st.len,
+                sib_st.modified,
+                true,
+                sib_st.id,
+                None,
+            );
+            let len = usize::try_from(sib_st.len).ok()?;
+            let read = |file: &mut std::fs::File| {
+                crate::runtime::io::read_cached_exact(file, len).map(Bytes::from)
+            };
+            let found = read_sibling(enc, entry, sib, cache_limit, budget, read)?;
+            share(&mut info, file);
+            return Some(Some(Loaded::Sibling(info, Box::new(found))));
+        }
+    }
     let data = crate::runtime::io::read_cached_exact(&file, usize::try_from(st.len).ok()?)?;
     if keep_fd {
-        let fd = prev
-            .and_then(|p| p.fd_of_same_version(st.len, st.modified, st.id))
-            .unwrap_or_else(|| std::sync::Arc::new(file));
-        info.set_shared_file(fd);
+        share(&mut info, file);
     }
     Some(Some(Loaded::File(
         info,
         charge(Bytes::from(data), reserved),
+        look.is_some(),
     )))
-}
-
-/// open+fstat 直後・本体を読む前にディレクトリ判定を行い、問題なければ本体を読み込む
-fn finish(
-    rel: &str,
-    mut file: std::fs::File,
-    meta: std::fs::Metadata,
-    prev: Option<&file_cache::ReusableFileInfo>,
-    mode: impl FnOnce(u64) -> ReadMode,
-    keep_fd: bool,
-) -> Option<Loaded> {
-    let mut info = FileEntry::from_open_metadata(rel, &meta, prev);
-    if !info.is_file {
-        return Some(Loaded::Directory(info));
-    }
-
-    // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
-    let reserved = match mode(meta.len()) {
-        ReadMode::Whole(reserved) => reserved,
-        ReadMode::Open => {
-            let fd = prev
-                .and_then(|p| {
-                    p.fd_of_same_version(meta.len(), meta.modified().ok(), super::FileId::of(&meta))
-                })
-                .unwrap_or_else(|| std::sync::Arc::new(file));
-            info.set_shared_file(fd);
-            return Some(Loaded::Open(info));
-        }
-        ReadMode::Busy => return Some(Loaded::Busy),
-    };
-    let data = read_into_bytes(&mut file, &meta)?;
-    // B-348: open_file_cache のエントリには配信に使う fd も持たせる（読み取りはオフセット指定だけなので、読んで位置が
-    // 進んだ fd も共有できる）。前のエントリが同じ版の fd を持っていればそれを引き継ぎ、開いた fd はここ（offload）で閉じる
-    // （本体キャッシュの無いルートは要求ごとにここを通る。毎回新しい fd に替えると、前の fd を閉じる close(2) がワーカーで走る）
-    if keep_fd {
-        let fd = prev
-            .and_then(|p| {
-                p.fd_of_same_version(meta.len(), meta.modified().ok(), super::FileId::of(&meta))
-            })
-            .unwrap_or_else(|| std::sync::Arc::new(file));
-        info.set_shared_file(fd);
-    }
-    Some(Loaded::File(info, charge(data, reserved)))
 }
 
 /// 既に開いている `File` と、それから取得済みの `Metadata` から本体を読む（新規 open を発生させない）。
@@ -307,9 +439,10 @@ fn read_into_bytes(file: &mut std::fs::File, meta: &std::fs::Metadata) -> Option
 mod tests {
     use super::*;
     use crate::runtime::offload::{offload_call_count, reset_offload_call_count};
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    use crate::static_response::BodyNeed;
     use std::io::Write;
     use std::path::Path;
-    use std::sync::Arc;
     use tempfile::tempdir;
 
     fn test_ofc() -> OpenFileCacheConfig {
@@ -393,24 +526,26 @@ mod tests {
         let mut off = test_content_cfg();
         off.enabled = false;
         // 本体の長さか、開いた fd（の番地）
-        let get = |name: &str,
-                   cfg: &StaticContentCacheConfig,
-                   ofc: Option<&OpenFileCacheConfig>| {
-            block_on_fresh_thread(|| {
-                let at = At::new(&root, name);
-                match futures::executor::block_on(open_static_file(at, ofc, cfg, || true)).unwrap()
-                {
-                    StaticFileOutcome::File(info, data) => {
-                        assert_eq!(info.file_size, data.len() as u64);
-                        Ok(data.len())
+        let get =
+            |name: &str, cfg: &StaticContentCacheConfig, ofc: Option<&OpenFileCacheConfig>| {
+                block_on_fresh_thread(|| {
+                    let at = At::new(&root, name);
+                    match futures::executor::block_on(open_static_file(at, ofc, cfg, || {
+                        BodyNeed::Likely
+                    }))
+                    .unwrap()
+                    {
+                        StaticFileOutcome::File(info, data) => {
+                            assert_eq!(info.file_size, data.len() as u64);
+                            Ok(data.len())
+                        }
+                        StaticFileOutcome::Open(info) => {
+                            Err(Arc::as_ptr(info.shared_file().expect("an open fd")) as usize)
+                        }
+                        _ => panic!("unexpected outcome"),
                     }
-                    StaticFileOutcome::Open(info) => {
-                        Err(Arc::as_ptr(info.shared_file().expect("an open fd")) as usize)
-                    }
-                    _ => panic!("unexpected outcome"),
-                }
-            })
-        };
+                })
+            };
         assert_eq!(get("limit.bin", &on, None), Ok(200_000));
         assert_eq!(get("over.bin", &on, None), Ok(200_001));
         assert!(!content_cache::is_cached(At::new(&root, "over.bin")));
@@ -436,12 +571,12 @@ mod tests {
         write_file_in(dir.path(), "band.bin", &vec![7u8; LEN]);
         let mut off = test_content_cfg();
         off.enabled = false;
-        let budget = || Some((&C, LEN as u64 + 1));
+        let whole = |_| Some(((&C, LEN as u64 + 1), Encodings::default()));
         // 本体か、開いた fd だけか
         let get = || {
             block_on_fresh_thread(|| {
                 let at = At::new(&root, "band.bin");
-                let f = get_static_file_in::<_, _, true>(ThisThread, at, None, &off, budget);
+                let f = get_static_file_in::<_, _, true>(ThisThread, at, None, &off, whole);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => Some(data),
                     StaticFileOutcome::Open(info) => {
@@ -461,11 +596,11 @@ mod tests {
         assert!(get().is_some(), "the budget came back");
 
         let blocking = || {
-            open_and_read::<true>(&root, "band.bin", None, 0, false, budget())
+            open_and_read::<true>(&root, "band.bin", None, 0, false, whole(None))
                 .expect("the file opens")
         };
         let held = blocking();
-        assert!(matches!(&held, Loaded::File(_, d) if d.len() == LEN));
+        assert!(matches!(&held, Loaded::File(_, d, false) if d.len() == LEN));
         assert!(matches!(blocking(), Loaded::Open(_)));
         drop(held);
         assert!(matches!(blocking(), Loaded::File(..)));
@@ -490,7 +625,12 @@ mod tests {
         let read = |len: usize, cfg: &StaticContentCacheConfig, expected: bool| {
             block_on_fresh_thread(|| {
                 let name = format!("{len}.bin");
-                let f = open_static_file(At::new(&root, &name), None, cfg, || expected);
+                let need = if expected {
+                    BodyNeed::Likely
+                } else {
+                    BodyNeed::Unlikely
+                };
+                let f = open_static_file(At::new(&root, &name), None, cfg, || need);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => {
                         assert_eq!(data.len(), len);
@@ -521,11 +661,124 @@ mod tests {
         assert!(matches!(opened, Some(Loaded::Open(_))));
     }
 
+    /// B-948: 兄弟の表のあるルートは、受ける方式の兄弟が全部「無い」と分かるまでは開くだけにし（調べるのは `select`）、分かれば
+    /// 元のファイルを開くのと一緒に読む。元のファイルが変わったら、前の結果を使わない
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    #[serial_test::serial]
+    fn b948_a_route_with_the_table_reads_once_the_siblings_are_known_to_be_absent() {
+        use crate::cache::ReadStamp;
+        use crate::config::{AcceptedEncoding, Precompressed};
+        const LEN: usize = 100 * 1024;
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "b948.js", &vec![1u8; LEN]);
+        let mut off = test_content_cfg();
+        off.enabled = false;
+        let ofc = test_ofc();
+        let need = BodyNeed::UnlessSibling([
+            Some(AcceptedEncoding::Brotli),
+            Some(AcceptedEncoding::Gzip),
+            None,
+        ]);
+        // 本体を読んだか。開くだけなら、呼び出し側と同じく兄弟を選ぶ
+        let read = |need: BodyNeed, accept: &[u8]| {
+            block_on_fresh_thread(|| {
+                let at = At::new(&root, "b948.js");
+                let f = open_static_file(at, Some(&ofc), &off, || need);
+                match futures::executor::block_on(f).unwrap() {
+                    StaticFileOutcome::File(_, data) => Some(data.len()),
+                    StaticFileOutcome::Open(info) => {
+                        let sib = futures::executor::block_on(precompressed::select(
+                            at,
+                            info.file_size,
+                            &info.validators,
+                            info.version().id,
+                            ReadStamp::default(),
+                            &info.mime_type,
+                            Some(accept),
+                            Precompressed::parse(&["br", "gzip"]).unwrap(),
+                            crate::static_response::no_compression(),
+                            Some(&ofc),
+                        ));
+                        assert!(sib.is_none());
+                        None
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            })
+        };
+        // `br` だけを調べた表では、`gzip` も受ける要求はまだ分からない
+        let br_only = BodyNeed::UnlessSibling([Some(AcceptedEncoding::Brotli), None, None]);
+        assert_eq!(read(br_only, b"br"), None);
+        assert_eq!(read(br_only, b"br"), Some(LEN));
+        assert_eq!(read(need, b"br, gzip"), None);
+        assert_eq!(read(need, b"br, gzip"), Some(LEN));
+        write_file_in(dir.path(), "b948.js", &vec![2u8; LEN + 1]);
+        assert_eq!(read(need, b"br, gzip"), None);
+        assert_eq!(read(need, b"br, gzip"), Some(LEN + 1));
+    }
+
+    /// B-948: 兄弟が本体のキャッシュに入る大きさなら入れる（元のファイルは入らない大きさ）。監視の世代が進んでいたら、見つけた兄弟を
+    /// 使わない（B-584）
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    #[serial_test::serial]
+    fn b948_a_found_sibling_is_cached_and_checked_against_the_route() {
+        use crate::cache::ReadStamp;
+        use crate::config::{AcceptedEncoding, Precompressed};
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "b948s.js", &vec![1u8; 100 * 1024]);
+        write_file_in(dir.path(), "b948s.js.br", &vec![2u8; 1000]);
+        let gen = crate::cache::watch::WatchGen::for_test();
+        let cfg = StaticContentCacheConfig {
+            max_file_size_bytes: 80 * 1024,
+            watch: true,
+            watch_gen: Some(gen),
+            ..test_content_cfg()
+        };
+        // 使う兄弟の本体の長さ
+        let take = |bump: bool| {
+            block_on_fresh_thread(|| {
+                let at = At::new(&root, "b948s.js");
+                let read = ReadStamp::of_route(None, &cfg);
+                let need = BodyNeed::UnlessSibling([Some(AcceptedEncoding::Brotli), None, None]);
+                let f = open_static_file(at, None, &cfg, || need);
+                let Some(StaticFileOutcome::Sibling(info, found)) = futures::executor::block_on(f)
+                else {
+                    panic!("the sibling is found");
+                };
+                assert!(info.shared_file().is_some());
+                if bump {
+                    gen.bump_for_test();
+                }
+                let pre = Precompressed::parse(&["br"]).unwrap();
+                let none = crate::static_response::no_compression();
+                match precompressed::accept_found(at, &info, read, Some(b"br"), pre, none, *found) {
+                    Some(precompressed::SiblingContent::Whole(data, sib)) => {
+                        assert_eq!(sib.rel(), "b948s.js.br");
+                        assert_eq!(&sib.validators().full_length[..], b"1000");
+                        Some(data.len())
+                    }
+                    Some(_) => panic!("a small sibling is read whole"),
+                    None => None,
+                }
+            })
+        };
+        assert_eq!(take(false), Some(1000));
+        assert!(content_cache::is_cached(At::new(&root, "b948s.js.br")));
+        assert!(!content_cache::is_cached(At::new(&root, "b948s.js")));
+        assert_eq!(take(true), None);
+    }
+
     fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {
         Some(match o? {
             StaticFileOutcome::File(info, data) => Got::File(info.into_entry(), data),
             StaticFileOutcome::Directory(info) => Got::Directory(info.into_entry()),
-            StaticFileOutcome::Open(..) => unreachable!("only `open_static_file` returns it"),
+            StaticFileOutcome::Open(..)
+            | StaticFileOutcome::Alone(..)
+            | StaticFileOutcome::Sibling(..) => {
+                unreachable!("only `open_static_file` returns it")
+            }
             StaticFileOutcome::Busy => Got::Busy,
         })
     }
