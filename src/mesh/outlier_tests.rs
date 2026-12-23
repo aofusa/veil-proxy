@@ -2059,7 +2059,6 @@ fn check_interim(writes: Vec<Vec<u8>>, want: (&'static str, Option<&'static str>
     let addr = interim_then_final(writes, hold_rx);
     let (ctx, st) = mesh(addr, UpstreamProto::Http1, None);
     st.consecutive_5xx.store(1, Ordering::Relaxed);
-    st.consecutive_gateway.store(1, Ordering::Relaxed);
     drive(true, false, ctx, st.clone(), hold, move |c| {
         c.write_all(&h2_request_head(&[], true)).unwrap();
         let (status, body, ended) = h2_whole_response(c);
@@ -2074,9 +2073,10 @@ fn check_interim(writes: Vec<Vec<u8>>, want: (&'static str, Option<&'static str>
         }
     });
     assert_eq!(super::upstream::h1_pooled(), pooled, "pooled");
-    // 2xx は成功（続けての失敗を 0 に戻す）。1xx の洪水の 502 は、大きすぎるヘッダと同じ gateway の失敗
-    let gateway = st.consecutive_gateway.load(Ordering::Relaxed);
-    assert_eq!(gateway, if want.0 == "200" { 0 } else { 2 });
+    // 2xx は成功（続けての失敗を 0 に戻す）。1xx の洪水の 502 は、大きすぎるヘッダと同じ上流の失敗
+    let failures = st.consecutive_5xx.load(Ordering::Relaxed);
+    let expected = if want.0 == "200" { SUCCESS } else { COUNTED };
+    assert_eq!(failures, expected);
 }
 
 const EARLY_HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n";
