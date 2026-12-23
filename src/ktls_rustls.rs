@@ -559,6 +559,18 @@ impl KtlsClientStream {
         }
     }
 
+    /// 可読になったソケットに届いているレコードを待たずに取り込み、未読の平文を見せる（B-911）。空は、平文がまだ無い。
+    /// 平文を残さずに相手が閉じたら誤り。`None` は、カーネルが平文を返す接続（kTLS の受信。ソケットを直に覗く）
+    pub(crate) fn unread_plaintext(&mut self) -> io::Result<Option<&mut Vec<u8>>> {
+        if self.conn.is_none() && self.drained_buffer.is_empty() {
+            return Ok(None);
+        }
+        if self.fill_plaintext_nonblocking()? && self.drained_buffer.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Some(&mut self.drained_buffer))
+    }
+
     /// ALPN で HTTP/2（`h2`）が選ばれたか（F-175）。
     #[inline]
     pub fn negotiated_h2(&self) -> bool {
@@ -1946,8 +1958,23 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
 }
 
 impl KtlsClientStream {
-    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
-    #[cfg(feature = "mesh")]
+    /// 書き込みはカーネルが暗号化する（kTLS の送信）
+    #[inline]
+    pub(crate) fn kernel_encrypts(&self) -> bool {
+        self.mode != TlsMode::Rustls
+    }
+
+    /// kTLS の受信で、`read` の外（B-911 の覗き）で close_notify を取り出した。`read` が取り出したときと同じ印を付け、
+    /// 相手が TCP を開いたままでも後の読みと可読の待ちがすぐ EOF になるよう、受信の側を閉じる（応答の読みに分岐を足さない）
+    #[cfg(target_os = "linux")]
+    #[cold]
+    pub(crate) fn kernel_close_notify_taken(&mut self) {
+        self.close_notify = true;
+        let _ = self.inner.shutdown(std::net::Shutdown::Read);
+    }
+
+    /// ユーザー空間の TLS の状態（メッシュの L4 の中継。B-869。HTTP/1.1 の上流への要求の本文。B-911）。kTLS（カーネルが
+    /// 暗号化・復号する）は `None`
     #[inline]
     pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
         match self.mode {

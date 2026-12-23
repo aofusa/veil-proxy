@@ -367,8 +367,14 @@ max_request_body_size = 268435456
             }
         };
         // 期限は 30 秒。早すぎる打ち切りと、遅すぎる打ち切りを落とす
-        let in_time = row.mode == Mode::Slow
-            || (*elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(45));
+        let in_time = match row.mode {
+            Mode::Slow => true,
+            // B-911 で早い応答はすぐ届く
+            Mode::Early => *elapsed < Duration::from_secs(5),
+            Mode::Silent | Mode::Head => {
+                *elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(45)
+            }
+        };
         let ok = ok && in_time && *get == Ok(200);
         bad += usize::from(!ok);
         table.push_str(&format!(

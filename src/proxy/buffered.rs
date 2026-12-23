@@ -72,6 +72,7 @@ pub(super) async fn proxy_request_buffered<R>(
 where
     R: AsyncReader
         + AsyncWriter
+        + UpstreamSocket
         + Unpin
         + crate::runtime::io::AsyncReadRent
         + crate::runtime::io::AsyncWriteRentExt,
@@ -97,10 +98,17 @@ where
     }
 
     // 3. 残りのリクエストボディを転送
+    // B-911: 送る間も上流の早い応答と切断を見る。HEAD は、早い応答の中継（`answer_early_or_unrelayed`）が本文の有無を知らないので
+    // 見ない。Wasm の応答本文の段のあるルートも、早い応答の中継が段を呼べないので見ない
+    #[cfg(feature = "wasm")]
+    let watch_reply = || !is_head && wasm_body.is_none();
+    #[cfg(not(feature = "wasm"))]
+    let watch_reply = || !is_head;
     if is_chunked {
+        let mut upstream = WatchedUpstream::new(backend_stream, watch_reply());
         match transfer_chunked_body(
             client_stream,
-            backend_stream,
+            &mut upstream,
             initial_body,
             max_chunked_body_size,
             pipelined,
@@ -109,7 +117,11 @@ where
         )
         .await
         {
-            ChunkedTransferResult::Complete => {}
+            ChunkedTransferResult::Complete => {
+                if !upstream.finish().await {
+                    return Relay::Unanswered(504);
+                }
+            }
             // B-627: 上流へ書けなかった（上流の側の失敗。502。chunked の要求は再送しない）
             ChunkedTransferResult::Ended(BodyEnd::Upstream) => return Relay::Dead,
             // B-627: クライアントの側で終わった（チャンクの形の誤りは 400・止まった本文は 408・上限を超えた本文は 413〈B-555〉・
@@ -122,16 +134,21 @@ where
             // B-707: 本文の期限はクライアントの読み取りの待ちごと（届かなくなってから。408）。上流への書き込みの待ちは
             // `WRITE_TIMEOUT`（502）。以前は中継の全体を本文の期限で包み（B-632）、届き続けている長いアップロードを 408 で
             // 切り、読まなくなった上流もクライアントの 408 にしていた
+            let mut upstream = WatchedUpstream::new(backend_stream, watch_reply());
             let end = transfer_exact_bytes(
                 client_stream,
-                backend_stream,
+                &mut upstream,
                 remaining,
                 pipelined,
                 body_idle_timeout(security.client_body_timeout_secs),
             )
             .await;
             match end {
-                BodyEnd::Done => {}
+                BodyEnd::Done => {
+                    if !upstream.finish().await {
+                        return Relay::Unanswered(504);
+                    }
+                }
                 // B-627: 上流へ書けなかった（上流の側の失敗。502）
                 BodyEnd::Upstream => return Relay::Dead,
                 // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は期限切れのほかは 502 で、上流の失敗に数えた

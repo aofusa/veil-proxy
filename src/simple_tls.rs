@@ -564,6 +564,15 @@ impl SimpleTlsClientStream {
         }
     }
 
+    /// 可読になったソケットに届いているレコードを待たずに取り込み、未読の平文を見せる（B-911）。空は、平文がまだ無い。
+    /// 平文を残さずに相手が閉じたら誤り。`None` は、カーネルが平文を返す接続（kTLS の受信。この型には無い）
+    pub(crate) fn unread_plaintext(&mut self) -> io::Result<Option<&mut Vec<u8>>> {
+        if self.fill_plaintext_nonblocking()? && self.drained_buffer.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Some(&mut self.drained_buffer))
+    }
+
     /// ALPN で HTTP/2（`h2`）が選ばれたか（F-175）。
     #[inline]
     pub fn negotiated_h2(&self) -> bool {
@@ -1183,8 +1192,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
 }
 
 impl SimpleTlsClientStream {
-    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
-    #[cfg(feature = "mesh")]
+    /// ユーザー空間の TLS の状態（メッシュの L4 の中継。B-869。HTTP/1.1 の上流への要求の本文。B-911）
     #[inline]
     pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
         Some(&mut self.conn)

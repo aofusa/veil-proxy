@@ -13,6 +13,7 @@
 
 use std::io::{self, IoSlice, Write};
 
+use crate::runtime::buf::IoBuf;
 use crate::runtime::handle::{AsRawFd as _, RawFd};
 use crate::runtime::tcp::TcpStream;
 
@@ -363,13 +364,32 @@ pub(crate) fn read_at_once(
     })
 }
 
-/// ユーザー空間の TLS の書き込み 1 回（上流の HTTP/2。B-833。L4 の TLS 終端の中継のクライアントの側。B-774）。暗号化は
+#[cfg(all(veil_rt_uring, any(feature = "http2", feature = "l4-proxy")))]
+use crate::runtime::executor::raw_io_proceed;
+
+/// `executor::raw_io_proceed` と同じもの（B-908）。あちらは `http2` か `l4-proxy` のあるビルドにしか無いが、[`ClientTlsWrite`] は
+/// HTTP/1.1 の上流への要求の本文にも使う（B-911）
+#[cfg(all(veil_rt_uring, not(any(feature = "http2", feature = "l4-proxy"))))]
+#[inline(always)]
+fn raw_io_proceed(yielded: &mut bool, cx: &mut std::task::Context<'_>) -> bool {
+    if !crate::runtime::executor::raw_io_due() {
+        return true;
+    }
+    *yielded = !*yielded;
+    if *yielded {
+        crate::runtime::executor::reap_ready();
+        cx.waker().wake_by_ref();
+    }
+    !*yielded
+}
+
+/// ユーザー空間の TLS の書き込み 1 回（上流の HTTP/2。B-833。L4 の TLS 終端の中継のクライアントの側。B-774。HTTP/1.1 の
+/// 上流への要求の本文。B-911）。暗号化は
 /// [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を
 /// 読める）。`write` + [`flush_tls_writev`] と同じ順に同じバイトを書く。
-#[cfg(any(feature = "http2", feature = "l4-proxy"))]
-pub(crate) struct ClientTlsWrite {
-    /// 完了で返す平文
-    buf: Vec<u8>,
+pub(crate) struct ClientTlsWrite<T: IoBuf = Vec<u8>> {
+    /// 完了で返す平文（返した後は `None`）
+    buf: Option<T>,
     /// rustls が受け取った平文の長さ
     accepted: io::Result<usize>,
     /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
@@ -380,16 +400,17 @@ pub(crate) struct ClientTlsWrite {
     writable: crate::runtime::tcp::WritableFd,
 }
 
-#[cfg(any(feature = "http2", feature = "l4-proxy"))]
-impl ClientTlsWrite {
+impl<T: IoBuf> ClientTlsWrite<T> {
     /// `buf[at..]` を、rustls が受け取れる分だけ暗号化して送信待ちに積む（残りは呼び出し側が次の書き込みで続ける）
     pub(crate) fn begin<D>(
         fd: RawFd,
         conn: Option<&mut rustls::ConnectionCommon<D>>,
-        buf: Vec<u8>,
+        buf: T,
         at: usize,
     ) -> Self {
-        let plain = &buf[at..];
+        // SAFETY: `IoBuf` の契約で、`read_ptr` は初期化済みの `bytes_init` バイトを指す。`buf` はこの後で動かすまで借りたまま
+        let all = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
+        let plain = &all[at..];
         let accepted = match conn {
             Some(conn) => match conn.writer().write(plain) {
                 Ok(0) if !plain.is_empty() => Err(io::Error::new(
@@ -401,27 +422,8 @@ impl ClientTlsWrite {
             None => Err(io::Error::other("No TLS connection")),
         };
         Self {
-            buf,
+            buf: Some(buf),
             accepted,
-            waiting: false,
-            #[cfg(veil_rt_uring)]
-            yielded: false,
-            writable: crate::runtime::tcp::wait_writable_fd(fd),
-        }
-    }
-
-    /// close_notify を送信待ちに積む（平文は無い。積み済みなら、残りの暗号文を書き切るだけ）
-    #[cfg(feature = "l4-proxy")]
-    pub(crate) fn close_notify<D>(
-        fd: RawFd,
-        conn: Option<&mut rustls::ConnectionCommon<D>>,
-    ) -> Self {
-        if let Some(conn) = conn {
-            conn.send_close_notify();
-        }
-        Self {
-            buf: Vec::new(),
-            accepted: Ok(0),
             waiting: false,
             #[cfg(veil_rt_uring)]
             yielded: false,
@@ -442,7 +444,7 @@ impl ClientTlsWrite {
         fd: RawFd,
         conn: Option<&mut rustls::ConnectionCommon<D>>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
+    ) -> std::task::Poll<(io::Result<usize>, T)> {
         use std::future::Future;
         use std::task::Poll;
         if let (Ok(_), Some(conn)) = (&self.accepted, conn) {
@@ -470,7 +472,7 @@ impl ClientTlsWrite {
                     return Poll::Pending;
                 }
                 #[cfg(veil_rt_uring)]
-                if !crate::runtime::executor::raw_io_proceed(&mut self.yielded, cx) {
+                if !raw_io_proceed(&mut self.yielded, cx) {
                     return Poll::Pending;
                 }
                 match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
@@ -489,8 +491,31 @@ impl ClientTlsWrite {
         }
         Poll::Ready((
             std::mem::replace(&mut self.accepted, Ok(0)),
-            std::mem::take(&mut self.buf),
+            self.buf
+                .take()
+                .expect("ClientTlsWrite polled after completion"),
         ))
+    }
+}
+
+#[cfg(feature = "l4-proxy")]
+impl ClientTlsWrite {
+    /// close_notify を送信待ちに積む（平文は無い。積み済みなら、残りの暗号文を書き切るだけ）
+    pub(crate) fn close_notify<D>(
+        fd: RawFd,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
+    ) -> Self {
+        if let Some(conn) = conn {
+            conn.send_close_notify();
+        }
+        Self {
+            buf: Some(Vec::new()),
+            accepted: Ok(0),
+            waiting: false,
+            #[cfg(veil_rt_uring)]
+            yielded: false,
+            writable: crate::runtime::tcp::wait_writable_fd(fd),
+        }
     }
 }
 
