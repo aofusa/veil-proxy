@@ -1761,14 +1761,18 @@ impl Http3Handler {
         let conn = &mut self.conn;
         for (&id, ps) in self.proxy_streams.iter_mut() {
             // B-901: 上流の待ちの期限。応答のチャネルが満杯なら、待っているのはクライアントの受け取り（下の `send_watch` が
-            // 見る）。応答をもう送らないストリームの満杯は、誰も読まないので数えない
+            // 見る）。応答をもう送らないストリームの満杯は誰も読まないので、上流の種類に関わらず往復を打ち切る（HTTP/2 の
+            // 上流は見張りの期限を使わず、応答を渡す待ちには期限が無い）
             if ps.upstream {
                 watching = true;
-                ps.resp_rx.side().check(
-                    now,
-                    UPSTREAM_STALL_LIMIT,
-                    ps.resp_rx.is_full() && !ps.resp_fin_sent,
-                );
+                let full = ps.resp_rx.is_full();
+                if full && ps.resp_fin_sent {
+                    ps.resp_rx
+                        .side()
+                        .stop(crate::http3_stream::WaitEnd::ClientGone);
+                } else {
+                    ps.resp_rx.side().check(now, UPSTREAM_STALL_LIMIT, full);
+                }
             }
             // B-487: 応答を送れない状態
             if ps.send_blocked() {
@@ -8173,6 +8177,41 @@ mod tests {
         hp.deliver_client();
         hp.turn();
         assert!(hp.h.has_no_requests());
+    }
+
+    /// B-901: 応答をもう送らない（送信の誤りで終えた）のに本文が開いたままのストリームで応答のチャネルが満杯になったら、見回りが
+    /// 往復を打ち切る（誰も読まないので、期限の無い待ちになる）。見張りの期限を使わない HTTP/2 の上流の往復と同じく、
+    /// `begin` を呼ばずに確かめる
+    #[test]
+    fn b901_sweep_ends_an_exchange_whose_response_nobody_reads() {
+        use crate::http3_stream::{RespMsg, WaitEnd};
+        use std::future::Future as _;
+        for (fin_sent, ends) in [(true, true), (false, false)] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            let (_req, resp_tx) = hp.stream(0);
+            let ps = hp.h.proxy_streams.get_mut(&0).unwrap();
+            ps.upstream = true;
+            ps.resp_fin_sent = fin_sent;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let run = std::pin::pin!(std::future::pending::<()>());
+            let mut guard = std::pin::pin!(resp_tx.side().guard(run));
+            // 満杯でなければ打ち切らない
+            assert!(guard.as_mut().poll(&mut cx).is_pending());
+            hp.h.check_stalled_bodies(Instant::now());
+            assert!(guard.as_mut().poll(&mut cx).is_pending(), "{fin_sent}");
+            while resp_tx
+                .try_send(RespMsg::Body(Bytes::from_static(b"x")))
+                .is_ok()
+            {}
+            hp.h.check_stalled_bodies(Instant::now());
+            let end = guard.as_mut().poll(&mut cx);
+            let expected = if ends {
+                std::task::Poll::Ready(Err(WaitEnd::ClientGone))
+            } else {
+                std::task::Poll::Pending
+            };
+            assert_eq!(end, expected, "{fin_sent}");
+        }
     }
 
     /// B-901: 見回りは、上流が進まない要求の往復に打ち切りの印を立て、上流を待つ要求が表にある間は続く

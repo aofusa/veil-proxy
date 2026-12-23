@@ -1656,8 +1656,8 @@ impl H3BufferedTask {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         };
         server.acquire();
-        // HalfOpen のサーキットブレーカーのプローブを使う（下で必ず結果を記録する。クライアントが去ってタスクが落とされたら
-        // 記録も返しもされず、HalfOpen の時計が Open へ戻す。B-651）
+        // HalfOpen のサーキットブレーカーのプローブを使う（往復の後で必ず結果を記録する。クライアントが去って往復を打ち切った
+        // ときは `record_unfinished` で返す。B-651・B-901）
         server.admit();
         if buffering_full {
             crate::metrics::record_buffering_used(&server.target.host);

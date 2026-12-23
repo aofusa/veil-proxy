@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 const CLIENT_WAIT: Duration = Duration::from_secs(90);
 /// 期限（30 秒）で切れたと認める上限
 const DEADLINE_OK: Duration = Duration::from_secs(45);
-/// クライアントが去ってから上流の接続が閉じるまでの上限（その場で打ち切るので、測りの粗さと混んだ機械の遅れだけ）
-const CANCEL_OK: Duration = Duration::from_secs(1);
+/// クライアントが去ってから上流の接続が閉じるまでの上限（その場で打ち切るので実測は数ミリ秒。混んだ機械の停止の
+/// 分を見る）
+const CANCEL_OK: Duration = Duration::from_secs(3);
 /// 読まない上流へ送る本文（ループバックの TCP のバッファに収まらない量）
 const STUCK_BODY: usize = 32 * 1024 * 1024;
 

@@ -358,7 +358,7 @@ impl UpstreamWatch {
 
     /// 打ち切りの印を立て、往復を待っているタスクを起こす
     #[inline]
-    fn stop(&self, end: WaitEnd) {
+    pub(crate) fn stop(&self, end: WaitEnd) {
         self.end.set(Some(end));
         let waker = self.waker.borrow_mut().take();
         if let Some(w) = waker {
