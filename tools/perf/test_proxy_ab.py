@@ -7,8 +7,10 @@
 import contextlib
 import io
 import os
+import struct
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -22,7 +24,8 @@ def tsv(rows, columns=None):
     default = {"rps": "1000", "p99_us": "0", "errors": "0", "wrk_timeouts": "0", "cpu_us_per_req": "5",
                "user_us_per_req": "4", "sys_us_per_req": "1", "insn_per_req": "-", "cycles_per_req": "-",
                "elapsed_s": "5.02", "stretched": "0", "syscr_per_req": "-", "syscw_per_req": "-", "vcsw_per_req": "-",
-               "ivcsw_per_req": "-", "kinsn_per_req": "-"}
+               "ivcsw_per_req": "-", "kinsn_per_req": "-", "littles": "-", "cref_per_req": "-",
+               "cmiss_per_req": "-", "l1dmiss_per_req": "-", "active": "-", "stuck_with_data": "-"}
     lines = ["\t".join(cols)]
     for r in rows:
         d = dict(default, **r)
@@ -382,7 +385,8 @@ class KernelSideTest(unittest.TestCase):
 
     def test_new_columns_are_appended_after_the_old_ones(self):
         self.assertEqual(proxy_ab.COLUMNS[13:], ["stretched", "syscr_per_req", "syscw_per_req", "vcsw_per_req",
-                                                 "ivcsw_per_req", "kinsn_per_req"])
+                                                 "ivcsw_per_req", "kinsn_per_req", "littles", "cref_per_req", "cmiss_per_req",
+                                                 "l1dmiss_per_req", "active", "stuck_with_data"])
 
     def test_cells(self):
         sw0 = {"1": (10, 1), "2": (5, 0)}
@@ -439,6 +443,176 @@ class KernelSideTest(unittest.TestCase):
         out = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:14]))
         self.assertIn("base rps", out)
         self.assertNotIn("per request", out)
+
+
+class LittlesTest(unittest.TestCase):
+    """F-414: 流れていた要求の数（リトルの法則）と、その違いの印。"""
+
+    def test_mean_latency_of_each_tool(self):
+        wrk = ("  Thread Stats   Avg      Stdev     Max   +/- Stdev\n"
+               "    Latency     2.50ms    1.10ms  20.00ms   80.00%\n"
+               "  Latency Distribution\n     50%    2.00ms\n")
+        self.assertEqual(proxy_ab.mean_latency_us("wrk", wrk), 2500)
+        h2 = ("                     min         max         mean         sd        +/- sd\n"
+              "time for request:      109us    164.60ms     17.26ms     13.73ms    84.09%\n")
+        self.assertAlmostEqual(proxy_ab.mean_latency_us("h2load", h2), 17260)
+        longer = ("                     min         max       median        p95         p99         mean         sd        +/- sd\n"
+                  "time for request:      1us         9s          2us         3us         4us       5.00ms       1ms    84.09%\n")
+        self.assertEqual(proxy_ab.mean_latency_us("h2load-post", longer), 5000)
+        h3 = "time for request: min 10us max 2.00ms mean 300us p50 200us p99 1ms\n"
+        self.assertEqual(proxy_ab.mean_latency_us("h3load", h3), 300)
+        for tool in ("wrk", "h2load", "h3load"):
+            self.assertIsNone(proxy_ab.mean_latency_us(tool, "nothing here\n"))
+        self.assertIsNone(proxy_ab.mean_latency_us("h3load", "time for request: min 0us max 0us mean 0us p50 0us p99 0us\n"))
+
+    def test_cell(self):
+        self.assertEqual(proxy_ab.littles_cell(10000, 12800), "128.0")
+        self.assertEqual(proxy_ab.littles_cell(10000, None), "-")
+        self.assertEqual(proxy_ab.littles_cell(0.0, 100), "-")
+
+    def test_table_marks_cases_outside_the_range(self):
+        rows = [row(1, "base", "same", littles="128"), row(1, "new", "same", littles="120"),
+                row(1, "base", "fewer", littles="90"), row(1, "new", "fewer", littles="128"),
+                row(1, "base", "none"), row(1, "new", "none")]
+        out = run(tsv(rows))
+        table = out[out.index("requests in flight (Little"):].split("\n\n")[0]
+        lines = {x.split()[0]: x for x in table.splitlines()[2:] if x.strip()}
+        self.assertEqual(sorted(lines), ["fewer", "same"])  # 値の無い場合は出さない
+        self.assertTrue(lines["fewer"].endswith("!"))
+        self.assertIn("1.422", lines["fewer"])
+        self.assertFalse(lines["same"].endswith("!"))
+        last = out.strip().splitlines()[-1]
+        self.assertIn("for fewer;", last)
+
+    def test_one_side_missing_and_old_tsv(self):
+        out = run(tsv([row(1, "base", littles="10"), row(1, "new")]))
+        line = [x for x in out.split("requests in flight (Little")[1].splitlines() if x.startswith("c1")][0]
+        self.assertEqual(line.split()[1:4], ["10.0", "-", "-"])
+        self.assertNotIn("warning", out)
+        old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:19]))
+        self.assertNotIn("in flight", old)
+
+
+class SyscountTest(unittest.TestCase):
+    """F-414: `--count` の共有ファイルの読み方・要求あたりの値・要約の表。"""
+
+    def image(self, rows):
+        v = [0] * (proxy_ab.SYSCOUNT_ROWS * proxy_ab.SYSCOUNT_COLS)
+        v[0] = len(rows)
+        for r, cells in enumerate(rows, 1):
+            for name, value in cells.items():
+                v[r * proxy_ab.SYSCOUNT_COLS + proxy_ab.SYSCOUNT_NAMES.index(name)] = value
+        return struct.pack(f"{len(v)}Q", *v)
+
+    def test_read_sums_the_thread_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "c"
+            path.write_bytes(self.image([{"sqe": 5, "recv_calls": 2}, {"sqe": 7, "epoll_ctl_eagain": 1}]))
+            got = dict(zip(proxy_ab.SYSCOUNT_NAMES, proxy_ab.read_syscount(path)))
+            self.assertEqual((got["sqe"], got["recv_calls"], got["epoll_ctl_eagain"], got["io_uring_enter"]), (12, 2, 1, 0))
+            path.write_bytes(b"short")
+            self.assertIsNone(proxy_ab.read_syscount(path))
+            self.assertIsNone(proxy_ab.read_syscount(Path(d) / "missing"))
+
+    def test_cells_never_report_zero_for_nothing_counted(self):
+        n = len(proxy_ab.SYSCOUNT_NAMES)
+        self.assertIsNone(proxy_ab.count_cells([1] * n, [1] * n, 100))
+        self.assertIsNone(proxy_ab.count_cells(None, [1] * n, 100))
+        self.assertIsNone(proxy_ab.count_cells([0] * n, [1] * n, 0))
+        cells = proxy_ab.count_cells([0] * n, [50] + [0] * (n - 1), 100)
+        self.assertEqual(cells[:2], ["0.5000", "0.0000"])
+
+    def test_library_loaded_looks_at_the_maps(self):
+        with open("/proc/self/maps") as f:
+            mapped = [x.split()[-1] for x in f if ".so" in x]
+        if not mapped:
+            self.skipTest("no shared library mapped")
+        self.assertTrue(proxy_ab.library_loaded(os.getpid(), mapped[0]))
+        self.assertFalse(proxy_ab.library_loaded(os.getpid(), "/nonexistent/syscount.so"))
+
+    def test_summary(self):
+        def count_row(target, **kw):
+            d = dict({k: "0.0000" for k in proxy_ab.SYSCOUNT_NAMES}, round=1, target=target, case="c1", reqs=100, errors=0)
+            d.update(kw)
+            return d
+        rows = [count_row("base", recv_calls="2.0000", sqe="4.0000"), count_row("new", recv_calls="3.0000", errors=2)]
+        out = run(tsv(rows, proxy_ab.COUNT_COLUMNS))
+        lines = {x[20:42].strip(): x[42:].split() for x in out.splitlines() if x.startswith("c1")}
+        self.assertEqual(lines, {"SQEs": ["4.0000", "0.0000", "0.0000"], "recv calls": ["2.0000", "3.0000", "1.5000"]})
+        self.assertIn("c1 (new) had 2 errors", out)
+        self.assertNotIn("base rps", out)
+
+
+class CacheColumnsTest(unittest.TestCase):
+    """F-414: キャッシュの列と表。"""
+
+    def test_cells(self):
+        before = {"cref": 100, "cmiss": 10}
+        after = {"cref": 1100, "cmiss": 30}
+        self.assertEqual(proxy_ab.cache_cells(before, after, 10), ["100.0", "2.0", "-"])
+        self.assertEqual(proxy_ab.cache_cells(None, None, 10), ["-"] * 3)
+
+    def test_summary_tables(self):
+        out = run(tsv([row(1, "base", cmiss_per_req="10"), row(1, "new", cmiss_per_req="12")]))
+        self.assertIn("user-space cache misses per request", out)
+        self.assertIn("1.2000", out)
+        self.assertNotIn("cache references", out)
+        old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:20]))
+        self.assertNotIn("cache", old)
+
+
+class ActiveTest(unittest.TestCase):
+    """F-414: `ss` の写しの数え方と表。"""
+
+    SS = ("0      0      127.0.0.1:18443   127.0.0.1:50000 cubic bytes_sent:100 bytes_received:7\n"
+          "512    0      127.0.0.1:40000   127.0.0.1:18081 cubic bytes_received:9\n")
+
+    def test_parse(self):
+        got = proxy_ab.parse_ss(self.SS)
+        self.assertEqual(got["127.0.0.1:18443", "127.0.0.1:50000"], (0, 100, 7))
+        self.assertEqual(got["127.0.0.1:40000", "127.0.0.1:18081"], (512, 0, 9))
+
+    def test_counts(self):
+        first = {"a": (0, 100, 1), "b": (0, 100, 1), "c": (5, 0, 9), "d": (5, 0, 9)}
+        second = {"a": (0, 200, 1), "b": (0, 100, 1), "c": (5, 0, 9), "d": (0, 0, 20), "new": (3, 5, 5)}
+        self.assertEqual(proxy_ab.moved_count(first, second), 1)
+        self.assertEqual(proxy_ab.stuck_count(first, second), 1)
+
+    def test_ports(self):
+        ports = {name: proxy_ab.active_ports(name, tool, url)
+                 for name, tool, url in proxy_ab.cases(True, True, True, True)}
+        self.assertEqual(ports["h1_file_3b"], (18080, None))
+        self.assertEqual(ports["h2_proxy_54k"], (18443, 18081))
+        self.assertEqual(ports["h1_h2cup4k_54k"], (18080, 18083))
+        self.assertEqual(ports["l4tls_proxy_54k"], (18091, 18081))
+        self.assertEqual(ports["h3_proxy_post1m"], (None, 18081))
+        self.assertEqual(ports["h3_tlsup_post1m"], (None, 18085))
+        self.assertEqual(ports["h3_static_1m"], (None, None))
+
+    def test_sampler_averages_the_pairs_and_skips_unknown_ports(self):
+        real, gap, at = proxy_ab.snapshot, proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT
+        sent = iter(range(100))
+        proxy_ab.snapshot = lambda f: {"a": (0, next(sent), 0)}
+        proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT = 0.0, (0.0, 0.0)
+        try:
+            sampler = proxy_ab.Sampler((18080, None), 1)
+            sampler.run(threading.Event())
+        finally:
+            proxy_ab.snapshot, proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT = real, gap, at
+        self.assertEqual(sampler.cells(), ["1.0", "-"])
+
+    def test_load_with_sampler_does_not_wait_for_it(self):
+        out, raw, elapsed = proxy_ab.run_load([sys.executable, "-c", "print('ok')"], lambda o: o.strip(),
+                                              during=lambda stop: stop.wait(30))
+        self.assertEqual(out, "ok")
+        self.assertLess(elapsed, 20)
+
+    def test_summary_tables(self):
+        out = run(tsv([row(1, "base", active="90", stuck_with_data="0"), row(1, "new", active="128", stuck_with_data="0")]))
+        self.assertIn("connections whose sent bytes advanced (ss) (median", out)
+        self.assertIn("upstream sockets holding unread data", out)
+        self.assertIn("1.4222", out)
+        self.assertNotIn("advanced", run(tsv([row(1, "base"), row(1, "new")])))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,15 @@ SYSCALL_NUMBERS = {"x86_64": 298, "aarch64": 241}
 PERF_TYPE_HARDWARE = 0
 PERF_COUNT_HW_CPU_CYCLES = 0
 PERF_COUNT_HW_INSTRUCTIONS = 1
+PERF_COUNT_HW_CACHE_REFERENCES = 2
+PERF_COUNT_HW_CACHE_MISSES = 3
+PERF_TYPE_HW_CACHE = 3
+# L1D の読みのミス: cache の id (L1D=0) | 操作 (READ=0) << 8 | 結果 (MISS=1) << 16
+PERF_COUNT_L1D_READ_MISS = 0 | (0 << 8) | (1 << 16)
+# F-414: キャッシュのイベント (名前, type, config)。どれかが開けなくても残りは数える
+CACHE_EVENTS = (("cref", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_REFERENCES),
+                ("cmiss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES),
+                ("l1dmiss", PERF_TYPE_HW_CACHE, PERF_COUNT_L1D_READ_MISS))
 PERF_FORMAT_TOTAL_TIME_ENABLED = 1 << 0
 PERF_FORMAT_TOTAL_TIME_RUNNING = 1 << 1
 # perf_event_attr.flags のビット（先頭から: disabled=0 inherit=1 pinned=2 exclusive=3 exclude_user=4 exclude_kernel=5 exclude_hv=6）
@@ -50,10 +59,10 @@ def syscall_number(machine=None):
     return SYSCALL_NUMBERS.get(machine or platform.machine())
 
 
-def pack_attr(config, kernel=False):
+def pack_attr(config, kernel=False, ptype=PERF_TYPE_HARDWARE):
     """struct perf_event_attr を 128 バイト（ゼロ埋め）に詰める。`kernel` は核の側だけを数える（F-413）。"""
     attr = bytearray(ATTR_SIZE)
-    struct.pack_into("II", attr, 0, PERF_TYPE_HARDWARE, ATTR_SIZE)  # +0 type, +4 size
+    struct.pack_into("II", attr, 0, ptype, ATTR_SIZE)  # +0 type, +4 size
     struct.pack_into("Q", attr, 8, config)  # +8 config
     # +16 sample_period、+24 sample_type は 0（数えるだけで標本は取らない）
     struct.pack_into("Q", attr, 32, PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING)  # +32 read_format
@@ -76,6 +85,7 @@ class Counters:
 
     def _totals(self):
         total = {"insn": 0, "cycles": 0, "kinsn": 0}
+        total.update({kind: 0 for kind, _, _ in CACHE_EVENTS})
         for kind, fd in self.fds:
             data = os.read(fd, 24)
             if len(data) < 24:
@@ -103,6 +113,19 @@ class KernelCounters(Counters):
         return self._totals()["kinsn"]
 
 
+class CacheCounters(Counters):
+    """ユーザー空間のキャッシュのイベントの集まり（F-414）。開けなかったイベントは数えない。"""
+
+    def __init__(self, fds, kinds):
+        super().__init__(fds)
+        self.kinds = kinds  # 開けたイベントの名前
+
+    def read(self):
+        """開けたイベントの名前 → 全スレッドの合計。"""
+        total = self._totals()
+        return {kind: total[kind] for kind in self.kinds}
+
+
 def _threads(pid):
     try:
         return sorted(int(t) for t in os.listdir(f"/proc/{pid}/task"))
@@ -126,7 +149,21 @@ def open_kernel_counters(pid):
     return None if fds is None else KernelCounters(fds)
 
 
-def _open(pid, events, kernel):
+def open_cache_counters(pid):
+    """pid の全スレッドのユーザー空間のキャッシュのイベントを数え始める（F-414）。(CacheCounters か None, {開けなかった
+    名前: 理由}) を返す。イベントごとに別に開くので、対応の無いイベントがあっても残りは数える。`last_reason` は変えない。"""
+    fds, kinds, failed = [], [], {}
+    for kind, ptype, config in CACHE_EVENTS:
+        opened, reason = _open(pid, ((kind, config),), False, ptype)
+        if opened is None:
+            failed[kind] = reason
+        else:
+            fds += opened
+            kinds.append(kind)
+    return (CacheCounters(fds, kinds) if kinds else None), failed
+
+
+def _open(pid, events, kernel, ptype=PERF_TYPE_HARDWARE):
     """(開いた [(kind, fd)], "")、開けなければ (None, 理由)。"""
     nr = syscall_number()
     if nr is None:
@@ -138,7 +175,7 @@ def _open(pid, events, kernel):
     fds = []
     for tid in tids:
         for kind, config in events:
-            attr = pack_attr(config, kernel)
+            attr = pack_attr(config, kernel, ptype)
             buf = (ctypes.c_char * ATTR_SIZE).from_buffer(attr)
             fd = libc.syscall(nr, buf, tid, -1, -1, 0)  # pid=tid, cpu=-1（どの CPU でも）、group=-1、flags=0
             if fd < 0:

@@ -139,6 +139,34 @@ class OpenTest(unittest.TestCase):
             child.wait()
 
 
+class CacheCounterTest(unittest.TestCase):
+    """F-414: キャッシュのイベント。"""
+
+    def test_attr_takes_the_event_type(self):
+        attr = istat.pack_attr(istat.PERF_COUNT_L1D_READ_MISS, ptype=istat.PERF_TYPE_HW_CACHE)
+        self.assertEqual(struct.unpack_from("II", attr, 0), (3, istat.ATTR_SIZE))
+        self.assertEqual(struct.unpack_from("Q", attr, 8)[0], 1 << 16)
+        self.assertEqual(struct.unpack_from("II", istat.pack_attr(1), 0), (0, istat.ATTR_SIZE))
+
+    def test_each_event_opens_on_its_own(self):
+        real = istat._open
+
+        def fake(pid, events, kernel, ptype=0):
+            if events[0][0] == "l1dmiss":
+                return None, "no hardware counters"
+            return [(events[0][0], -1)], ""
+
+        istat._open = fake
+        try:
+            counters, failed = istat.open_cache_counters(1)
+        finally:
+            istat._open = real
+        self.assertEqual(counters.kinds, ["cref", "cmiss"])
+        self.assertEqual(list(failed), ["l1dmiss"])
+        counters.fds = []
+        self.assertEqual(counters.read(), {"cref": 0, "cmiss": 0})
+
+
 class ParserTest(unittest.TestCase):
     def test_wrk(self):
         rps, p99, errs, timeouts, reqs = proxy_ab.parse_wrk(WRK_SAMPLE, 2)
