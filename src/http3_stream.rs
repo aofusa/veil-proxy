@@ -3291,7 +3291,7 @@ mod tests {
             let mut buf = Vec::with_capacity(4 * TLS_SCRATCH);
             for _ in 0..READS {
                 sock.write_all(chunks.next().unwrap()).unwrap();
-                let (res, b) = backend.read_into(buf).await;
+                let (res, b) = b900_within_limit("read_into", backend.read_into(buf)).await;
                 buf = b;
                 let n = res.unwrap();
                 assert!(n > 0 && buf[..n].iter().all(|b| *b == 0x61));
@@ -3331,7 +3331,9 @@ mod tests {
             let arrived = Rc::new(Cell::new(None));
             let neighbor = arrived.clone();
             crate::runtime::spawn(async move { neighbor.set(Some(b900_unread(fd))) });
-            backend.write_all(sent).await.unwrap();
+            b900_within_limit("write_all", backend.write_all(sent))
+                .await
+                .unwrap();
             arrived.get()
         });
         let limit = B900_RUN * (LAP + OVERHEAD);
@@ -3364,12 +3366,22 @@ mod tests {
             let ran = Rc::new(Cell::new(false));
             let neighbor = ran.clone();
             crate::runtime::spawn(async move { neighbor.set(true) });
+            // 相手は 10 秒届かなければ落ちて閉じるので、ここは誤りで終わる（全体の時間は区切らない。遅いホストのため）
             backend.write_all(sent).await.unwrap();
             ran.get()
         });
         // `assert_eq!` は 8 MiB を書き出すので使わない
         assert!(peer.join().unwrap() == data, "the body was changed");
         assert!(ran, "the neighbor did not run before the write finished");
+    }
+
+    /// 試験の読み書きを 10 秒で打ち切る（ソケットのバッファが用意した量より小さい OS で、ハングでなく失敗にする）
+    #[cfg(unix)]
+    async fn b900_within_limit<T>(what: &str, io: impl std::future::Future<Output = T>) -> T {
+        match crate::runtime::time::timeout(Duration::from_secs(10), io).await {
+            Ok(done) => done,
+            Err(_) => panic!("{what} did not finish within 10 s (socket buffer too small?)"),
+        }
     }
 
     /// 位置で決まる中身（欠け・重なり・入れ替わりが比べて分かる）
@@ -3450,7 +3462,7 @@ mod tests {
                 assert!(record.len() > TLS_SCRATCH);
                 let mut record = Some(record);
                 let mut read = std::pin::pin!(backend.read_into(Vec::with_capacity(32 * 1024)));
-                let (res, _) = std::future::poll_fn(|cx| {
+                let step = std::future::poll_fn(|cx| {
                     let waker = std::task::Waker::from(Arc::new(SelfWakes {
                         inner: cx.waker().clone(),
                         polling: polling.clone(),
@@ -3467,8 +3479,8 @@ mod tests {
                         sock.write_all(&record).unwrap();
                     }
                     r
-                })
-                .await;
+                });
+                let (res, _) = b900_within_limit("read_into", step).await;
                 assert_eq!(res.unwrap(), TLS_SCRATCH);
             }
             count.load(Ordering::Relaxed)
@@ -3490,10 +3502,8 @@ mod tests {
             let got = crate::runtime::block_on(async move {
                 if reset {
                     // 相手が読まずに閉じるもの
-                    backend
-                        .write_all(Bytes::from_static(b"unread"))
-                        .await
-                        .unwrap();
+                    let write = backend.write_all(Bytes::from_static(b"unread"));
+                    b900_within_limit("write_all", write).await.unwrap();
                 }
                 let mut sock = Some(sock);
                 let mut read = std::pin::pin!(backend.read_into(Vec::with_capacity(4096)));
