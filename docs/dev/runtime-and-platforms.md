@@ -36,6 +36,10 @@
   素の `wasmtime::Config` は OpenBSD でファイバーへ切り替えた所で SIGSEGV になり、Pulley の OS では計り方の既定（fuel）も違う。
   計り方に頼る試験は `metering` を明示し、ストアには締切を入れる。`fuel` の燃料（約 1M で 1 ms）はネイティブのコードの目安で、
   Pulley では何倍も掛かる。燃料を使い切らせる試験は、実時間の上限（1 秒）より十分早く尽きる量にする（B-634）。
+- 同期の「読めるだけ読む」輪（`WouldBlock` まで）には、量だけでなく読みの回数の上限を置く。相手が途切れずに送る間は
+  `WouldBlock` が来ず、平文などの進みが出ない入力は量の判定に届かない。reactor で可読の待ちから `continue` するだけの腕は
+  `CoopTick` を数える（`ReadableFd` は予算を数えない）（B-858・B-865）。
+
 ### io_uring の実行器・Future の待ち方
 
 - io_uring の TCP・splice の Future は SQE を積むだけで、提出は実行器の park の `submit_and_wait` がまとめて行う（`submit_sqes()` を Future で呼ばない。
@@ -94,12 +98,21 @@
   `forget_stale_fd` で古い記録を消す。タスクは 1 回の poll で I/O を `COOP_BUDGET` までしか進めず（インラインの初回 poll は別の予算。分け合うと束の途中のストリームが落ちる）、実行器は `EVENT_INTERVAL` ごとに
   poller を見る（速い相手の接続が他を飢えさせない。B-332）。待たずに終わり得る読み書きの Future を足すときは、syscall の前に
   `coop_proceed` を呼ぶ（AIO の `EAGAIN` のフォールバックが呼んでいなかった。B-626 の見直し 5）。kqueue の readiness ヒントは維持し、ヒントが無いときの `poll(2)` フォールバックを消さない（F-141）。
+  kqueue の読み取りのヒントは、可読の待ち（`Readable`・`ReadableFd`・`ReadableLazy`）が張った登録のイベントだけが残す。次の poll でヒントを
+  使う待ちは `register_read_hinted`、それ以外（`EAGAIN` の後に待つ読み・`accept` など）は `register_read` で登録する。確認の
+  `poll(2)` で `Ready` を返すときは `disown_read_event` を呼ぶ（張ってあるイベントは、macOS のほかの核では、読み切った後に古い
+  `data` のまま届く）。守らないと、偽の `Ready` の後の待つ読みに閉じ込められる（B-854）。
 - fd ごとの待機者は `WakerSlot`（F-166）。
 - `block_on` は poller を作り直し、タスクは `block_on` をまたいで残らない。fd 表も一緒に空にする（`reset_fd_table`。「武装済み」の
   記録が残ると `epoll_ctl` を呼ばずに永久に待つ。F-297）。
 - 実行器の poller の待ち時間はタイマーまでの時間を切り捨てない（kqueue はナノ秒、epoll・WSAPoll はミリ秒へ切り上げ。
   切り捨てると 1ms 未満の先のタイマーで空回りする。B-152）。
 - Windows の WSAPoll はローカル `shutdown` を通知しないので、`shutdown` 時に読み取り待機者を起こす（B-88）。
+- ソケットを生の `read(2)`・`writev(2)` で読み書きする経路（ユーザー空間の TLS）は、1 回ごとに `coop_proceed` を数える
+  （`tls_writev::CoopTick`）。数えないと、相手が遅れない間、タスクが `Pending` を返さない。1 回だけ poll して終える読み取り
+  （`read_at_once`。`try_read`）の中では数えない（`Pending` を返せない。量の上限は呼び出し側が持つ）（B-816）。
+- その場で終わる syscall（reactor の `splice` 等）を回す輪は、`WouldBlock` を当てにせず、量で譲る（1 MiB ごとに `yield_now`。
+  io_uring の道には足さない）（B-295・B-857）。
 
 ## リスナー・ワーカー
 
