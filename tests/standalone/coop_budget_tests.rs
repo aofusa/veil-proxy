@@ -87,6 +87,7 @@ fn flood_ignored_frames<D>(
             conn.write_tls(sock)?;
         }
         records += 1;
+        std::thread::sleep(Duration::from_millis(5));
     }
     note(format!(
         "encrypted while sending: {records} records, {} frames",
@@ -481,6 +482,7 @@ fn server_side(label: &str, kind: Upload) {
     let reader = drain(sock.try_clone().unwrap(), done);
 
     measure(label, &veil, ProbeOn::Tls(ports.tls), || {
+        std::thread::sleep(Duration::from_secs(35));
         let start = Instant::now();
         let result = match &cipher {
             Some(cipher) => sock.write_all(cipher),
