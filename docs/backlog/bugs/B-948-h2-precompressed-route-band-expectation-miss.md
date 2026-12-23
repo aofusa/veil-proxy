@@ -26,7 +26,11 @@
   - 無ければ元のファイルを読み、`StaticFileOutcome::Alone` を返す。呼び出し側は、事前圧縮の無いルートと同じ道で送る（兄弟を探し直さない）。
   - 有れば、元のファイルは読まず、その兄弟を読んで（64 KiB 以下と、枠が取れた 256 KiB まで。ほかは開くだけ）`StaticFileOutcome::Sibling`
     を返す。使うか（その場の圧縮の方がよいか・ルートが差し替わっていないか）は `precompressed::accept_found` が決め、使わなければ
-    元のファイルの道へ戻る。前は兄弟を 2 回開いていたのが 1 回になる。
+    元のファイルの道へ戻る。前は兄弟を 2 回開いていたのが 1 回になる。兄弟の名前は確保しない（送るのに要るのは検証子だけ。
+    `SiblingHead::Found`）。
+  - その場の圧縮の方をクライアントが好む方式（例 `gzip, br;q=0.5` の `br`）の兄弟は、有っても使わないので開かない。開く前に、要求・
+    設定・名前から決まる型で外す（`body_need`）。`min_size` が 64 KiB を超える設定では、圧縮するかが大きさを見るまで決まらないので
+    外さず、見つけた後に比べる。
 - ワーカーの上で 1 つでも決められなければ（名前か本体がカーネルのキャッシュに無い）、全部を 1 回の offload でやり直す。
 - 兄弟の有無は覚えない（要求ごとに探す。後から置いた・消した兄弟は次の要求から効く。前と同じ）。
 - `open_file_cache` が有効なルートは、兄弟の表で、受ける方式が全部「無い」と分かっている時だけ丸ごと読む（`known_absent`。引くだけ）。
@@ -51,13 +55,20 @@
 | 兄弟なし・前 | +2（箱・`Arc<File>`）+ 2N（名前） | N + 2 | 1 + N（N は失敗） |
 | 兄弟なし・後 | 0 | 1 | 1 + N（N は失敗） |
 | k 番目の方式の兄弟あり・前 | — | k + 2 | 2 + k |
-| k 番目の方式の兄弟あり・後 | 前より少ない（名前を作るのは見つけた 1 つだけ・兄弟の `Arc<File>` とエントリが 1 組減る。箱が 1 つ増える） | 1 | 1 + k |
+| k 番目の方式の兄弟あり・後 | 前より少ない（名前を作らない・兄弟の `Arc<File>` とエントリが 1 組減る。箱が 1 つ増える） | 1 | 1 + k |
 | 受ける方式が無い・後 | 0 | 1 | 1 |
 | HEAD・304・範囲 | 変わらない | 変わらない | 変わらない |
 
+- 兄弟が本体のキャッシュへ入る大きさ（元のファイルは入らない大きさ）の時は、キャッシュの鍵にする名前の確保 2 回が残る。見つけた後の
+  比べで使わないと決まった兄弟も、キャッシュへ入る。
+- その場の圧縮の方が好まれる方式は、上の N に数えない（開かない）。
 - tmpfs のように、無い名前をカーネルが覚えないファイルシステムでは、兄弟の無い要求は Linux でも offload を 1 回使う（前は N 回）。
 - `open_file_cache` が有効で兄弟が無い: 箱が無くなり、Linux 以外と経路がキャッシュに無い時の往復が 2 → 1。表を引く回数は 1 → 2。兄弟が
   有る時も表を引く回数が 1 増える（I/O・確保は増えない）。
+
+### 振る舞いの差
+
+- 兄弟が無く、元のファイルを開けたのに読めない時の応答が、500 から 404 になる（事前圧縮の無いルートと同じ）。
 
 ## 併せて
 
@@ -72,9 +83,11 @@
   1 要求の確保の回数が事前圧縮の無いルートと同じことも）・`b948_h2_an_exhausted_budget_still_answers`・
   `b948_a_route_with_the_table_reads_once_the_siblings_are_known_to_be_absent`・
   `b948_a_found_sibling_is_cached_and_checked_against_the_route`・`b948_body_need_follows_the_request`・
-  `b948_stream_workers_are_the_total_of_all_listeners`・`b948_siblings_are_looked_up_in_the_same_job_without_cache`（`cache` の無いビルド）。
+  `b948_siblings_that_lose_to_on_the_fly_compression_are_not_looked_for`・`b948_h3_siblings_the_client_likes_less_are_not_opened`
+  （HTTP/2 は 1 つ目の試験の中。使わない兄弟を開かない）・`b948_{h2,h3}_an_unreadable_sibling_falls_back_to_the_original`・
+  `b948_{h2,h3}_an_index_file_is_answered_with_its_sibling`・`b948_stream_workers_are_the_total_of_all_listeners`・`b948_siblings_are_looked_up_in_the_same_job_without_cache`（`cache` の無いビルド）。
 - E2E（Linux）: `b948_h2_reads_only_what_it_sends_on_a_precompressed_route`・`b948_h3_…`（兄弟なし・後から置いた・古い・消した兄弟の
-  応答と、veil が読んだバイト数）。
+  応答と、veil が読んだバイト数）。`open_file_cache` が有効なルートの、兄弟なし・ありは `b936_{h2,h3}_answers_…` に足した。
 
 ## 確かめ（dev-check）
 
@@ -84,12 +97,18 @@
   直した形は 6 対 6。
 - 兄弟を見ずに元のファイルを読む形にすると、E2E が赤（100 KiB の兄弟を返すのに 300 KiB を読む。51456471856）。
 
+- 見直しの後: 同じ組をもう 1 度回して緑（E2E の全部 51464367639。確保の比べ 51463585148）。使わない兄弟も開く形に戻すと、開いた回数が
+  1 対 0 で赤（HTTP/2・HTTP/3。51463606258）。見つけた兄弟の名前を確保すると、確保の上限の断言が赤（HTTP/2・HTTP/3。51463915525）。
+
 ## 確かめていないこと
 
 - 命令数・スループット・フューチャの大きさ。
 - BSD での動き。
 
 ## この票で直していないこと
+
+- `open_file_cache` と圧縮が有効で、`min_size` が 64 KiB を超えるルートでは、その場の圧縮の方が好まれる方式を開く前に外せない。`select` も
+  その方式を探さないので、表では「まだ調べていない」のままになり、開くだけの形（B-936）が続く（前より悪くはない）。
 
 - 64 KiB 以下と 256 KiB 超のファイルは、`open_file_cache` が無効なら、今も兄弟を 1 つずつ別の仕事で探す（方式ごとに名前の確保 2 回と、
   カーネルのキャッシュで済まない時の往復 1 回）。帯と同じ形で直せる。
