@@ -348,9 +348,15 @@ max_request_body_size = 268435456
                     && *elapsed > Duration::from_secs(32)
             }
         };
-        // 期限は 30 秒。早すぎる打ち切りと、遅すぎる打ち切りを落とす
+        // 期限は 30 秒。早すぎる打ち切りと、遅すぎる打ち切りを落とす。reactor は満了で起きた時に書き込みをもう一度
+        // 試すので、カーネルが少しでも受け付けると（進みがあったので）もう 1 期間待つ
+        let latest = if cfg!(all(target_os = "linux", not(feature = "epoll"))) {
+            45
+        } else {
+            70
+        };
         let in_time = row.mode == Mode::Slow
-            || (*elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(45));
+            || (*elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(latest));
         let ok = ok && in_time && *get == Ok(200);
         bad += usize::from(!ok);
         table.push_str(&format!(
