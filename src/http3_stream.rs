@@ -386,7 +386,6 @@ impl UpstreamWatch {
         &self,
         mut run: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
     ) -> Result<T, WaitEnd> {
-        use std::future::Future as _;
         use std::task::Poll;
         /// 往復の外では期限を見ず、起こす相手も持たない
         struct Outside<'a>(&'a UpstreamWatch);
@@ -3323,20 +3322,18 @@ mod tests {
     ) -> Result<T, WaitEnd> {
         let (tx, rx) = resp_channel(1);
         let tx = Rc::new(tx);
-        let mut run = run(tx.clone());
+        let run = run(tx.clone());
         // 落とさなかった受信端は往復の終わりまで残す
         let kept = Rc::new(RefCell::new(None));
         let keep = kept.clone();
         crate::runtime::block_on(async move {
+            let run = std::pin::pin!(run);
             crate::runtime::spawn(async move {
                 crate::runtime::time::sleep(Duration::from_millis(200)).await;
                 *keep.borrow_mut() = act(rx);
             });
-            let end = crate::runtime::time::timeout(
-                Duration::from_secs(10),
-                tx.side().guard(run.as_mut()),
-            )
-            .await;
+            let end =
+                crate::runtime::time::timeout(Duration::from_secs(10), tx.side().guard(run)).await;
             drop(kept);
             end.expect("the exchange was not woken")
         })
