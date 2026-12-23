@@ -576,7 +576,7 @@ fn coop_poll_due() -> bool {
 #[cold]
 fn coop_poll_due_after_spent() -> bool {
     COOP_SPENT.with(|s| s.set(false));
-    park_is_old()
+    park_is_old() && false
 }
 
 /// 待たずにイベントとタイマーを見る（`yield_now` から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
