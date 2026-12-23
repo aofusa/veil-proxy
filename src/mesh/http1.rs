@@ -1502,7 +1502,7 @@ where
         match body_res {
             Ok(n) => {
                 out.resp_bytes = n;
-                if rh.upstream_keep_alive && rbuf.is_empty() && !skip && !out.unread {
+                if rh.upstream_keep_alive && rbuf.is_empty() && !skip {
                     upstream::h1_put(&picked, up, uses + 1);
                 }
             }

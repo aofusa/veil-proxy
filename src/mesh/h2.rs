@@ -1183,7 +1183,7 @@ async fn to_h1(
         None => sending.await,
     };
     // 送りが失敗しても、届いている応答があれば中継する（B-778）。上流の接続は戻さない
-    let mut unsent = false;
+    let mut _unsent = false;
     // 応答
     let mut rbuf = match sent {
         Ok(()) => BytesMut::with_capacity(16 * 1024),
@@ -1193,7 +1193,7 @@ async fn to_h1(
             let left = limits.as_ref().and_then(|l| l.left(Instant::now()));
             match Box::pin(super::http1::early_reply(&mut up, left)).await {
                 Some(buf) => {
-                    unsent = true;
+                    _unsent = true;
                     buf
                 }
                 None => {
@@ -1440,7 +1440,7 @@ async fn to_h1(
         }
     }
     picked.end(status >= 500, matches!(status, 502..=504));
-    if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread && !unsent {
+    if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread {
         upstream::h1_put(picked, up, uses + 1);
     }
     out
