@@ -604,10 +604,10 @@ fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>
                 let done = Arc::new(AtomicBool::new(false));
                 drain(s.sock.try_clone()?, done.clone());
                 let start = Instant::now();
-                // probe: 遅いホストの長い送信を真似る（半分を送って 20 秒止め、残りを送る）
+                // probe: 遅いホストの長い送信を真似る（半分を送って 45 秒止め、残りを送る）
                 let (first, second) = cipher.split_at(cipher.len() / 2);
                 let result = s.sock.write_all(first).and_then(|()| {
-                    std::thread::sleep(Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_secs(45));
                     s.sock.write_all(second)
                 });
                 let _ = tx.send(Window {
