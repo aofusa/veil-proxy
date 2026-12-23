@@ -38,8 +38,8 @@
 - io_uring のユーザー空間の TLS の書き込みは、B-908 の譲り（約 1 MiB ごと）でも `Pending` を返す。見張りはこれも「最初の待ち」に
   数える。本文を 1 度も待たず、書き込みも詰まらずに 1 秒を超える上りでも見張りが始まる（`POLL_ADD` が 1〜2 個。1 秒以内なら
   タイマーの登録だけ）。数えない形にするには `UpstreamSocket` に口を足す必要があるので、そのままにした（4 巡目）。
-- `ClientTlsWrite` は `http2` も `l4-proxy` も無いビルドでも使うので、そのビルドの譲りは `src/tls_writev.rs` に同じものを置いた
-  （`executor::raw_io_proceed` は `http2` か `l4-proxy` のときだけ在る。4 巡目）。
+- `ClientTlsWrite` は `http2` も `l4-proxy` も無いビルドでも使うので、譲りの `executor::raw_io_proceed` はどのビルドにも在る
+  （B-937 の 2 巡目で、4 巡目に `src/tls_writev.rs` へ置いた写しを消し、`cfg` を外した）。
 - 残り: 2xx・3xx の早い応答の後にクライアントが送るのを止めると、応答は本文の期限まで返らない（B-931）。
 
 ## 試験

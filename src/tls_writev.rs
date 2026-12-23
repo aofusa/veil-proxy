@@ -331,9 +331,13 @@ pub(crate) async fn flush_tls_writev(
         // `Pending` を返さない）
         #[cfg(veil_rt_reactor)]
         CoopTick.await;
-        // B-908: io_uring でも、リングを通らないので同じ。ワーカーが最後に完了を刈り取った後に書いた量で譲る
+        // B-908・B-937: io_uring でも、リングを通らないので同じ。ワーカーの量でその場で刈り取り、このタスクが続けて書いた量で譲る
         #[cfg(veil_rt_uring)]
-        if crate::runtime::executor::raw_io_due() {
+        if std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(crate::runtime::executor::raw_io_turn_over(cx))
+        })
+        .await
+        {
             crate::runtime::yield_now().await;
         }
         let mut w = FdVectoredWriter::new(stream.as_raw_fd());
@@ -345,6 +349,8 @@ pub(crate) async fn flush_tls_writev(
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 stream.writable().await?;
+                #[cfg(veil_rt_uring)]
+                crate::runtime::executor::raw_io_waited();
             }
             Err(e) => return Err(e),
         }
@@ -364,25 +370,6 @@ pub(crate) fn read_at_once(
     })
 }
 
-#[cfg(all(veil_rt_uring, any(feature = "http2", feature = "l4-proxy")))]
-use crate::runtime::executor::raw_io_proceed;
-
-/// `executor::raw_io_proceed` と同じもの（B-908）。あちらは `http2` か `l4-proxy` のあるビルドにしか無いが、[`ClientTlsWrite`] は
-/// HTTP/1.1 の上流への要求の本文にも使う（B-911）
-#[cfg(all(veil_rt_uring, not(any(feature = "http2", feature = "l4-proxy"))))]
-#[inline(always)]
-fn raw_io_proceed(yielded: &mut bool, cx: &mut std::task::Context<'_>) -> bool {
-    if !crate::runtime::executor::raw_io_due() {
-        return true;
-    }
-    *yielded = !*yielded;
-    if *yielded {
-        crate::runtime::executor::reap_ready();
-        cx.waker().wake_by_ref();
-    }
-    !*yielded
-}
-
 /// ユーザー空間の TLS の書き込み 1 回（上流の HTTP/2。B-833。L4 の TLS 終端の中継のクライアントの側。B-774。HTTP/1.1 の
 /// 上流への要求の本文。B-911）。暗号化は
 /// [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を
@@ -394,7 +381,7 @@ pub(crate) struct ClientTlsWrite<T: IoBuf = Vec<u8>> {
     accepted: io::Result<usize>,
     /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
     waiting: bool,
-    /// 完了の刈り取りのために譲った（`executor::raw_io_proceed`。B-908）
+    /// 続けて書いた量で譲ったことがある（`executor::raw_io_proceed`。B-908・B-937）
     #[cfg(veil_rt_uring)]
     yielded: bool,
     writable: crate::runtime::tcp::WritableFd,
@@ -431,7 +418,7 @@ impl<T: IoBuf> ClientTlsWrite<T> {
         }
     }
 
-    /// 直前の [`Self::poll`] の `Pending` は、完了の刈り取りのための譲りか（偽なら、送信バッファの空き待ち）。譲りの時は書き込みを
+    /// 直前の [`Self::poll`] の `Pending` は、続けて書いた量での譲りか（偽なら、送信バッファの空き待ち）。譲りの時は書き込みを
     /// 試していないので `waiting` は偽、`yielded` が前の譲りから残っている poll は書き込みを試すので、`Pending` なら `waiting` が真
     #[cfg(all(veil_rt_uring, feature = "http2"))]
     pub(crate) fn pending_is_yield(&self) -> bool {
@@ -453,7 +440,11 @@ impl<T: IoBuf> ClientTlsWrite<T> {
                 if self.waiting {
                     match std::pin::Pin::new(&mut self.writable).poll(cx) {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(())) => self.waiting = false,
+                        Poll::Ready(Ok(())) => {
+                            self.waiting = false;
+                            #[cfg(veil_rt_uring)]
+                            crate::runtime::executor::raw_io_waited();
+                        }
                         // SQE が取れなかっただけ（B-24）。誤りで返すと、暗号化済みの平文をもう一度書かせてしまう
                         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                             cx.waker().wake_by_ref();
@@ -472,7 +463,7 @@ impl<T: IoBuf> ClientTlsWrite<T> {
                     return Poll::Pending;
                 }
                 #[cfg(veil_rt_uring)]
-                if !raw_io_proceed(&mut self.yielded, cx) {
+                if !crate::runtime::executor::raw_io_proceed(&mut self.yielded, cx) {
                     return Poll::Pending;
                 }
                 match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
@@ -1434,21 +1425,41 @@ pub(crate) enum RxFed {
     FullWithoutPlaintext,
 }
 
-/// B-908: io_uring で、生の `writev(2)` が続く間も実行器へ戻って完了を刈り取る
+/// B-908・B-937: io_uring で、生の `writev(2)` が続く間も完了を刈り取り、1 つのタスクが続けて書いた量で実行器へ戻る
 #[cfg(all(test, veil_rt_uring))]
 mod raw_io_tests {
     use super::*;
     use crate::pool::idle_tls_test_util as util;
-    use crate::runtime::executor::{raw_io_done, raw_io_due};
+    use crate::runtime::executor::{raw_io_done, raw_io_turn_over, RAW_RUN_MAX};
     use std::cell::Cell;
     use std::io::Read as _;
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
 
-    /// [`raw_io_due`] になるまで、書いたことにする
-    fn spend() {
-        while !raw_io_due() {
-            raw_io_done(64 * 1024);
+    /// `cx` のタスクが、続けて書いてよい量を使い切ったことにする
+    fn spend(cx: &Context<'_>) {
+        let _ = raw_io_turn_over(cx);
+        raw_io_done(RAW_RUN_MAX as usize);
+    }
+
+    /// [`spend`] を今のタスクで
+    async fn spend_own() {
+        std::future::poll_fn(|cx| {
+            spend(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    /// 今のタスクとは別のタスク（起こされた回数を数える）。`Waker::noop()` のデータは null で、実行器の最初のタスク（番号 0・
+    /// 世代 0）と重なるので使わない
+    #[derive(Default)]
+    struct Another(std::sync::atomic::AtomicU32);
+
+    impl std::task::Wake for Another {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1467,39 +1478,47 @@ mod raw_io_tests {
         got
     }
 
-    /// 量を使い切っていれば、`flush_tls_writev` は書く前に譲り（隣のタスクが走る）、続きを書き切る。使い切っていなければ
-    /// 譲らない
+    /// 自分が続けて書いた量を使い切っていれば、`flush_tls_writev` は書く前に譲り（隣のタスクが走る）、続きを書き切る。使い切って
+    /// いなければ譲らない。ほかのタスクが書いた量では譲らない（B-937）
     #[test]
     fn b908_flush_yields_only_when_the_budget_is_spent() {
         if !util::runtime_available() {
             eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
             return;
         }
-        for spent in [false, true] {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Spent {
+            None,
+            ByAnother,
+            Own,
+        }
+        for spent in [Spent::None, Spent::ByAnother, Spent::Own] {
             let (mut client, mut server, _) = util::handshake(0);
             let (ours, sock) = util::plain_pair();
             let ran = crate::runtime::block_on(async move {
                 let ran = Rc::new(Cell::new(false));
                 let neighbor = ran.clone();
                 crate::runtime::spawn(async move { neighbor.set(true) });
-                if spent {
-                    spend();
+                match spent {
+                    Spent::None => {}
+                    Spent::ByAnother => spend(&Context::from_waker(&Waker::from(
+                        std::sync::Arc::new(Another::default()),
+                    ))),
+                    Spent::Own => spend_own().await,
                 }
                 server.writer().write_all(&[7; 20_000]).unwrap();
                 flush_tls_writev(&ours, &mut server).await.unwrap();
                 assert!(!server.wants_write());
                 ran.get()
             });
-            assert_eq!(ran, spent, "whether the neighbor ran during the flush");
+            assert_eq!(ran, spent == Spent::Own, "the neighbor ran: {spent:?}");
             assert!(received(&mut client, &sock) == [7; 20_000]);
         }
     }
 
     /// `poll` で書く形も同じ: 書く前に 1 度だけ `Pending` を返し、譲っている間にほかのタスクが量を使い切っても次の poll で進む
-    #[cfg(any(feature = "http2", feature = "l4-proxy"))]
     #[test]
     fn b908_poll_write_yields_once_and_then_goes_through() {
-        use std::task::{Context, Poll, Waker};
         if !util::runtime_available() {
             eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
             return;
@@ -1508,12 +1527,16 @@ mod raw_io_tests {
         let (ours, sock) = util::plain_pair();
         crate::runtime::block_on(async move {
             let fd = ours.as_raw_fd();
-            let mut cx = Context::from_waker(Waker::noop());
+            let another = std::sync::Arc::new(Another::default());
+            let waker = Waker::from(another.clone());
+            let mut cx = Context::from_waker(&waker);
             let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
-            spend();
+            spend(&cx);
             assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
+            // 譲りは自分を起こす
+            assert_eq!(another.0.load(std::sync::atomic::Ordering::Relaxed), 1);
             assert!(received(&mut client, &sock).is_empty());
-            spend();
+            spend_own().await;
             match write.poll(fd, Some(&mut *server), &mut cx) {
                 Poll::Ready((res, _)) => assert_eq!(res.unwrap(), 20_000),
                 Poll::Pending => panic!("the write did not go through after it had yielded"),
@@ -1526,7 +1549,6 @@ mod raw_io_tests {
     #[cfg(feature = "http2")]
     #[test]
     fn b908_a_pending_write_tells_a_yield_from_a_full_socket() {
-        use std::task::{Context, Waker};
         if !util::runtime_available() {
             eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
             return;
@@ -1539,7 +1561,7 @@ mod raw_io_tests {
             let mut cx = Context::from_waker(Waker::noop());
             let full = (0..1000).any(|_| {
                 let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
-                spend();
+                spend(&cx);
                 assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
                 assert!(write.pending_is_yield());
                 let pending = write.poll(fd, Some(&mut *server), &mut cx).is_pending();
@@ -1548,5 +1570,105 @@ mod raw_io_tests {
             });
             assert!(full, "the socket never filled up");
         });
+    }
+
+    /// B-937: 送信バッファの空きを待って戻った書き込みは、続けて書いた量を 0 から数える（待ちの前の量で譲らない）
+    #[test]
+    fn b937_a_write_that_waited_starts_a_new_run() {
+        use std::future::Future as _;
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (mut client, mut server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let pending = crate::runtime::block_on(async move {
+            for _ in 0..1000 {
+                server.writer().write_all(&[7; 20_000]).unwrap();
+                let mut flush = std::pin::pin!(flush_tls_writev(&ours, &mut server));
+                if std::future::poll_fn(|cx| Poll::Ready(flush.as_mut().poll(cx).is_ready())).await
+                {
+                    continue;
+                }
+                // 相手が読まないので、空きを待っている
+                spend_own().await;
+                received(&mut client, &sock);
+                let mut pending = 0;
+                std::future::poll_fn(|cx| {
+                    let polled = flush.as_mut().poll(cx);
+                    pending += usize::from(polled.is_pending());
+                    polled
+                })
+                .await
+                .unwrap();
+                return pending;
+            }
+            panic!("the socket never filled up");
+        });
+        // 空きの知らせが届く前の poll だけ
+        assert!(pending <= 1, "pending {pending} times");
+    }
+
+    /// B-937: [`b937_a_write_that_waited_starts_a_new_run`] の、`poll` で書く形
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b937_a_polled_write_that_waited_starts_a_new_run() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (mut client, mut server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        crate::runtime::block_on(async move {
+            let fd = ours.as_raw_fd();
+            for _ in 0..1000 {
+                let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
+                let first = std::future::poll_fn(|cx| {
+                    Poll::Ready(write.poll(fd, Some(&mut *server), cx).is_ready())
+                });
+                if first.await {
+                    continue;
+                }
+                assert!(!write.pending_is_yield());
+                spend_own().await;
+                received(&mut client, &sock);
+                let (res, _) = std::future::poll_fn(|cx| {
+                    let polled = write.poll(fd, Some(&mut *server), cx);
+                    assert!(polled.is_ready() || !write.pending_is_yield());
+                    polled
+                })
+                .await;
+                assert_eq!(res.unwrap(), 20_000);
+                return;
+            }
+            panic!("the socket never filled up");
+        });
+    }
+
+    /// B-937: 1 つのタスクが 2 つの接続へ交互に書いても、続けて書いた量（合わせて約 2 MiB）で譲る
+    #[test]
+    fn b937_one_task_writing_to_two_sockets_yields() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let mut conns = [(); 2].map(|_| (util::handshake(0), util::plain_pair()));
+        let writes = crate::runtime::block_on(async move {
+            let ran = Rc::new(Cell::new(false));
+            let neighbor = ran.clone();
+            crate::runtime::spawn(async move { neighbor.set(true) });
+            for i in 0..200 {
+                let ((client, server, _), (ours, sock)) = &mut conns[i % 2];
+                server.writer().write_all(&[7; 20_000]).unwrap();
+                flush_tls_writev(ours, server).await.unwrap();
+                assert!(received(client, sock) == [7; 20_000]);
+                if ran.get() {
+                    return i;
+                }
+            }
+            panic!("the task never yielded");
+        });
+        // 2 MiB / (約 20 KB + 4 KiB) = 約 86
+        assert!((75..95).contains(&writes), "yielded after {writes} writes");
     }
 }

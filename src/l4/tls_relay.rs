@@ -437,7 +437,9 @@ async fn read_tls<C: RelayClient>(
             wait_readable(readable).await;
         }
         // reactor の可読の待ちは、可読なら予算を数えずにその場で終わる。平文の出ない読み・フィルタが捨てた周が続く間も
-        // 実行器へ戻るように、読む前に数える（B-816・B-865。`read_now` の中では数えられない。io_uring は待ちが必ず戻る）
+        // 実行器へ戻るように、読む前に数える（B-816・B-865。`read_now` の中では数えられない。io_uring では、その場の刈り取り
+        // 〈`executor::raw_io_turn_over`〉の後は、持ち越した待ちが同じ poll の中で完了することがある。握り続ける量は、量の上限
+        // 〈同じタスクの 2 MiB〉で止まる。B-937）
         #[cfg(veil_rt_reactor)]
         crate::tls_writev::CoopTick.await;
         let (res, returned) = client.borrow_mut().read_now(buf);

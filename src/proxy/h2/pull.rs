@@ -26,6 +26,10 @@ const _: () = assert!(PULL_UNIT as u64 == cache::STREAM_WHOLE_MAX);
 /// 依らないため（小さいウィンドウのストリームが並ぶと、バイト数の上限ではバッファがストリームの数だけ要る）
 const PULL_UNITS: usize = 2;
 
+/// io_uring で、引き取り式の送りがこの量だけ進むごとに 1 度譲る（[`yield_for_completions`]）。4 単位ごと
+#[cfg(veil_rt_uring)]
+const PULL_YIELD_BYTES: u64 = 4 * PULL_UNIT as u64;
+
 /// ワーカーが取っておく `PULL_UNIT` のバッファの数
 const PULL_BUF_POOL_CAP: usize = 4;
 
@@ -486,6 +490,21 @@ where
         && (conn_window <= 0 || conn.stream_send_window(id) <= 0)
 }
 
+/// ユーザー空間の TLS の接続で、[`PULL_YIELD_BYTES`] を送るごとに、引き取りの区切り（次の読みの前）で 1 度譲る（io_uring だけ）。
+///
+/// 1 つの接続がワーカーを握り続けないことは、生の書き込みの量の譲り（`executor::raw_io_turn_over`）が守る。ここで譲るのは、この
+/// 区切りで譲る方が読み・書きの回数が少ない、という計測の結果による（外すと、100 KiB の静的配信で命令 +1.9%・read 系の
+/// システムコール +15%・write 系 +8%。B-937）
+#[cfg(veil_rt_uring)]
+pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
+    if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
+        scratch.pull_yield_mark = scratch.conn_sent;
+        crate::runtime::yield_now().await;
+        // 実行器へ戻ったので、続けて書いた量を 0 から数え直す（量の譲りを重ねない）
+        crate::runtime::executor::raw_io_waited();
+    }
+}
+
 /// [`h2_select_readable_notify_or_sweep`] の、引き取り式のストリームがある間のもの。可読の待ち（`readable`）を、通知に負けても
 /// 捨てずに次の周回へ持ち越す。
 ///
@@ -588,6 +607,50 @@ mod tests {
         drop(rx);
         assert_eq!(count.0.load(Ordering::Relaxed), 2);
         assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    /// 引き取り式の送りは [`PULL_YIELD_BYTES`] ごとに 1 度だけ譲り、譲った後は、続けて書いた量を 0 から数える。届いていなければ
+    /// 譲らず、数えにも触らない
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b937_pull_yields_once_per_mark_and_starts_a_new_run() {
+        use crate::runtime::executor::{raw_io_done, raw_io_turn_over, RAW_RUN_MAX};
+        use std::future::Future;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::task::Context;
+        #[derive(Default)]
+        struct Count(AtomicU32);
+        impl std::task::Wake for Count {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = std::sync::Arc::new(Count::default());
+        let waker = std::task::Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut scratch = H2DriveScratch::default();
+        for round in 1..=3 {
+            // 1 バイト足りなければ譲らない。使い切った量も残る（次の書き込みの前に譲る）
+            assert!(!raw_io_turn_over(&cx));
+            raw_io_done(RAW_RUN_MAX as usize);
+            scratch.conn_sent += PULL_YIELD_BYTES - 1;
+            let early = std::pin::pin!(yield_for_completions(&mut scratch)).poll(&mut cx);
+            assert!(early.is_ready(), "round {round}: yielded too early");
+            assert!(raw_io_turn_over(&cx), "round {round}: the run was lost");
+
+            raw_io_done(RAW_RUN_MAX as usize);
+            scratch.conn_sent += 1;
+            {
+                let mut wait = std::pin::pin!(yield_for_completions(&mut scratch));
+                let first = wait.as_mut().poll(&mut cx);
+                assert!(first.is_pending(), "round {round}: never yielded");
+                assert_eq!(count.0.load(Ordering::Relaxed), round);
+                assert!(wait.as_mut().poll(&mut cx).is_ready());
+            }
+            assert!(!raw_io_turn_over(&cx), "round {round}: the run went on");
+            let again = std::pin::pin!(yield_for_completions(&mut scratch)).poll(&mut cx);
+            assert!(again.is_ready(), "round {round}: yielded twice");
+        }
     }
 
     /// 送受信をしない接続

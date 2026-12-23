@@ -507,6 +507,10 @@ where
                 let wake = if drive_scratch.pulls.is_empty() {
                     h2_select_readable_notify_or_sweep(conn.raw_fd(), &notify, sweep).await
                 } else {
+                    #[cfg(veil_rt_uring)]
+                    if conn.reads_may_complete_inline() {
+                        pull::yield_for_completions(&mut drive_scratch).await;
+                    }
                     let kept = &mut kept_readable;
                     pull::select_keeping_readable(conn.raw_fd(), &notify, sweep, kept).await
                 };
@@ -1080,6 +1084,9 @@ pub(super) struct H2DriveScratch {
     conn_sent_mark: u64,
     /// 本文を引き取るストリーム（待った順。[`pull::grant`]）
     pulls: pull::Pulls,
+    /// 前に譲った時の `conn_sent`（[`pull::yield_for_completions`]）
+    #[cfg(veil_rt_uring)]
+    pull_yield_mark: u64,
 }
 
 /// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
