@@ -255,17 +255,13 @@ where
     if !waiting {
         return Ok(());
     }
-    if window_with_held(conn, pulls) <= 0 {
-        *send_blocked = true;
-        return Ok(());
-    }
     let mut avail = i64::from(conn.conn_send_window());
     if *send_blocked && streams.len() > live {
         avail = (avail + 1) / 2;
     }
     let mut at = 0;
     for _ in 0..pulls.len() {
-        if units >= PULL_UNITS || avail <= 0 {
+        if units > usize::MAX - 1 {
             break;
         }
         let (id, g) = &pulls[at];
@@ -274,19 +270,14 @@ where
             continue;
         };
         let stream_window = i64::from(conn.stream_send_window(*id));
-        if stream_window <= 0 {
-            *send_blocked = true;
-            at += 1;
-            continue;
-        }
         // `PULL_UNIT` 以下の正の数
-        let n = stream_window.min(avail).min(PULL_UNIT as i64) as u64;
+        let n = stream_window
+            .min(avail)
+            .clamp(PULL_UNIT as i64, PULL_UNIT as i64) as u64;
         let n = n.min(g.remaining.get()) as u32;
         g.remaining.set(g.remaining.get() - u64::from(n));
         g.granted.set(n);
-        g.held.set(n);
         g.credit.set(n);
-        conn.hold_conn_send_window(n);
         st.resp_rx.wake_sender();
         units += 1;
         avail -= i64::from(n);
