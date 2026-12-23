@@ -10,8 +10,12 @@
 
 ## 直し
 
+> **B-937 で変えた**: ワーカーの量（1 MiB）に届いたら、譲らずにその場で刈り取る。譲るのは、同じタスクが、ほかのタスクの生の書き込みを
+> 挟まずに続けて 2 MiB 書いた時だけ。`raw_io_due` は `raw_io_turn_over` になった。下の「超えていれば譲る」「譲った後の 1 回は
+> 数えを確かめ直さない」は B-908 の時の形。
+
 ユーザー空間の TLS の生の `writev(2)` を、**ワーカーが最後に完了を刈り取った（park か `reap_ready`）後に書いた量**で数え、上限を超えていれば
-次の書き込みの前に 1 度譲る（`yield_now` と同じ。`src/runtime/uring/executor.rs` の `raw_io_due`・`raw_io_done`・`raw_io_proceed`）。
+次の書き込みの前に 1 度譲る（`yield_now` と同じ。`src/runtime/uring/executor.rs` の `raw_io_due`・`raw_io_done`・`raw_io_proceed`）（B-937 で `raw_io_turn_over` に変えた）。
 
 - 量 = 書けたバイト数 + 1 回ごとに 4 KiB。上限は 1 MiB。大きい応答（1 回 約 64 KiB）で 16 回（reactor の `COOP_BUDGET` と同じ）、
   1 バイトずつの書き込みでも 256 回。
@@ -36,7 +40,7 @@
 | `ktls_rustls`・`simple_tls` の `read_plaintext`（B-880） | 変えない | 平文の出ない満杯の読みだけが譲る。正規の通信ではまれ（大きい本文の最初の読みなど）なので、替えても費用は減らず、平文の出ないレコードの列で譲るまでの量が 16 KiB から 1 MiB へ延びて弱くなる |
 | `l4::tls_relay::read_tls`・`mesh::tcp::one_way` の可読の後 | 足さない | 可読の待ち（POLL_ADD）か、続く上流への書き込み（リング）が必ず実行器へ戻る |
 | `http3_stream::TlsBackend`（B-881・B-900 の `raw_run`） | 変えない | 量で数えると、B-900 の試験の「16 回の読み・1 KiB の 16 塊のうちに隣のタスクが走る」を満たさない。ワーカーで 1 つの回数にすると、小さい要求が並ぶ時に譲りが増える |
-| F-408 の `pull::yield_for_completions`（約 1 MiB ごと） | **外した** | 接続の書き込みは全部 `flush_tls_writev` を通り、同じ 1 MiB で譲る |
+| F-408 の `pull::yield_for_completions`（約 1 MiB ごと） | **外した**（B-937 の 2 巡目で戻した） | 接続の書き込みは全部 `flush_tls_writev` を通り、同じ 1 MiB で譲る |
 
 `h3_tlsup_post1m` の観測（上の計測の注）は、`http3_stream.rs` を変えていないので、この直しでは良くも悪くもならないはず（未計測）。
 

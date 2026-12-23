@@ -371,6 +371,8 @@ where
 /// 1 つの接続がワーカーを握り続けないことは、生の書き込みの量の譲り（`executor::raw_io_turn_over`）が守る。ここで譲るのは、この
 /// 区切りで譲る方が読み・書きの回数が少ない、という計測の結果による（外すと、100 KiB の静的配信で命令 +1.9%・read 系の
 /// システムコール +15%・write 系 +8%。B-937）
+/// この数は B-932 の前の計測（その時点では 100 KiB が引き取りの道）。今は 64 KiB 超〜256 KiB は枠が取れれば丸ごと読むので、
+/// この譲りを通るのは 256 KiB 超か、枠が尽きた時。
 #[cfg(veil_rt_uring)]
 pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
     if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
