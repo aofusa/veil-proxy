@@ -39,6 +39,9 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 struct OffloadPool {
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
+    /// 試験が自分用に作ったプールを畳む印（列が空になったらスレッドが終わる）。本番のプールは畳まない
+    #[cfg(test)]
+    closed: AtomicBool,
 }
 
 impl OffloadPool {
@@ -64,6 +67,8 @@ impl OffloadPool {
         let pool = Arc::new(OffloadPool {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            closed: AtomicBool::new(false),
         });
         for _ in 0..workers {
             let pool = Arc::clone(&pool);
@@ -73,6 +78,10 @@ impl OffloadPool {
                     let job = {
                         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
                         while q.is_empty() {
+                            #[cfg(test)]
+                            if pool.closed.load(Ordering::Acquire) {
+                                return;
+                            }
                             q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                         q.pop_front()
@@ -102,6 +111,100 @@ static POOL: Lazy<Arc<OffloadPool>> = Lazy::new(|| {
     OffloadPool::spawn("veil-fs-offload", threads, true)
 });
 
+/// 相手の応答を待つ仕事のスレッドの数（全ワーカーで共有。CPU は使わないので、コアの数に合わせない）
+const NET_THREADS: usize = 8;
+
+// B-949: 名前解決（応答の無い DNS で 10 秒以上）と Proxy-Wasm の http_call（既定の上限 60 秒）は、相手の応答を待つ間
+// スレッドを握る。ファイルのプール（2〜8 本）で動かすと、本数だけ止まった時に、全ワーカーのファイルの読み（Linux 以外では
+// 静的配信の塊の全部）が、それが終わるまで止まる。スレッドは最初の利用（か `warmup`）で作る。
+static NET_POOL: Lazy<Arc<OffloadPool>> =
+    Lazy::new(|| OffloadPool::spawn("veil-net-wait", NET_THREADS, true));
+
+/// 仕事を受けるプール
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    /// ファイルの操作（すぐ終わる物）
+    Files,
+    /// 相手の応答を待つ物
+    Network,
+}
+
+impl Pool {
+    #[inline]
+    fn submit(self, job: Job) {
+        #[cfg(test)]
+        let Some(job) = own_pools::submit(self, job) else {
+            return;
+        };
+        match self {
+            Pool::Files => POOL.submit(job),
+            Pool::Network => NET_POOL.submit(job),
+        }
+    }
+}
+
+/// 試験の道具: 呼んだスレッドが [`offload`]・[`offload_network`] で投げる仕事だけを受けるプール。プールを塞ぐ試験が、
+/// 並んで走るほかの試験の仕事を止めない（B-949）
+#[cfg(test)]
+pub(crate) mod own_pools {
+    use super::*;
+
+    thread_local! {
+        static OWN: std::cell::RefCell<Option<[Arc<OffloadPool>; 2]>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 落とすと、このスレッドの次の仕事から共有のプールへ戻る。受けた仕事は全部走る
+    pub(crate) struct OwnPools(());
+
+    impl OwnPools {
+        pub(crate) fn install() -> Self {
+            let pools = [
+                OffloadPool::spawn("own-fs", FS_THREADS_MAX, false),
+                OffloadPool::spawn("own-net", NET_THREADS, false),
+            ];
+            let old = OWN.with(|o| o.borrow_mut().replace(pools));
+            assert!(old.is_none(), "this thread already has its own pools");
+            Self(())
+        }
+    }
+
+    impl Drop for OwnPools {
+        fn drop(&mut self) {
+            for pool in OWN.with(|o| o.borrow_mut().take()).into_iter().flatten() {
+                // 列のロックの中で立てる（印を見てから眠るまでの間に起こしても届かない）
+                let q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                pool.closed.store(true, Ordering::Release);
+                drop(q);
+                pool.cv.notify_all();
+            }
+        }
+    }
+
+    /// 自分のプールが在れば渡す。無ければ仕事を返す
+    pub(super) fn submit(pool: Pool, job: Job) -> Option<Job> {
+        // スレッドの終わりの破棄の中（退避したファイルの削除など）からも呼ばれる
+        let own = OWN.try_with(|o| {
+            let own = o.borrow();
+            own.as_ref().map(|pools| match pool {
+                Pool::Files => Arc::clone(&pools[0]),
+                Pool::Network => Arc::clone(&pools[1]),
+            })
+        });
+        let Ok(Some(own)) = own else {
+            return Some(job);
+        };
+        own.submit(job);
+        None
+    }
+
+    /// 共有のファイルのプールの列で、まだどのスレッドも取っていない仕事の数（読みが終わらない試験の失敗の文に添える）
+    #[cfg(all(feature = "http3", unix))]
+    pub(crate) fn queued_file_jobs() -> usize {
+        POOL.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 /// オフロードワーカープールを事前生成する（スレッド spawn を前倒しする）。
 ///
 /// FreeBSD capability mode（`cap_enter(2)`）へ入った後に初めてオフロードを使うと、
@@ -110,6 +213,7 @@ static POOL: Lazy<Arc<OffloadPool>> = Lazy::new(|| {
 /// 冪等（`Lazy` の初回参照のみが生成を行う）。
 pub fn warmup() {
     Lazy::force(&POOL);
+    Lazy::force(&NET_POOL);
 }
 
 /// テスト専用: FS のプールのスレッドで `f` を実行し、終わるまでこのスレッドを止めて結果を返す（ドライバの無いスレッド
@@ -372,7 +476,7 @@ where
     F: FnOnce() + Send + 'static,
 {
     let job = DetachedJob::start();
-    POOL.submit(Box::new(move || {
+    Pool::Files.submit(Box::new(move || {
         let _job = job;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     }));
@@ -412,11 +516,29 @@ pub fn detached_jobs() -> usize {
     DETACHED_JOBS.load(Ordering::Acquire)
 }
 
-/// ブロッキングなクロージャ `f` を専用スレッドで実行し、結果を非同期に受け取る。
+/// ブロッキングなファイル操作 `f` を専用スレッドで実行し、結果を非同期に受け取る。相手の応答を待つ処理（名前解決・
+/// 通信）は [`offload_network`] で投げる（ここへ投げると、全ワーカーのファイル操作がその後ろに並ぶ）。
 ///
 /// ドライバのあるワーカースレッドでは eventfd で待機して**イベントループをブロックしない**。
 /// ドライバが無い（単体テスト等）場合は同期インライン実行にフォールバックする。
-pub async fn offload<F, R>(f: F) -> R
+pub fn offload<F, R>(f: F) -> impl std::future::Future<Output = R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    offload_to(Pool::Files, f)
+}
+
+/// [`offload`] の、相手の応答を待つ処理（名前解決・通信）の版。ファイル操作とは別のスレッドで動かす。
+pub(crate) fn offload_network<F, R>(f: F) -> impl std::future::Future<Output = R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    offload_to(Pool::Network, f)
+}
+
+async fn offload_to<F, R>(pool: Pool, f: F) -> R
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -441,7 +563,7 @@ where
     let slot_w = Arc::clone(&slot);
     let done_w = Arc::clone(&done);
 
-    POOL.submit(Box::new(move || {
+    pool.submit(Box::new(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         *slot_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         // 結果格納を Release で公開してから通知 fd を叩く（起点スレッドは Acquire で読む）。
@@ -1432,5 +1554,50 @@ mod inbox_tests {
                 assert_eq!(got, Some(1));
             });
         }
+    }
+}
+
+// B-949: 相手の応答を待つ仕事が何本止まっても、ファイルの操作は待たない
+#[cfg(test)]
+mod b949_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn b949_stuck_network_jobs_do_not_hold_up_file_jobs() {
+        #[cfg(all(veil_rt_uring, target_os = "linux"))]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let _own = own_pools::OwnPools::install();
+        crate::runtime::block_on(async {
+            // 応答の来ない相手。`open` を落とすと、全部が一斉に戻る
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let gate = Arc::new(Mutex::new(gate));
+            let jobs = NET_THREADS.max(FS_THREADS_MAX) * 2;
+            let back = std::rc::Rc::new(Cell::new(0));
+            for _ in 0..jobs {
+                let (gate, back) = (Arc::clone(&gate), std::rc::Rc::clone(&back));
+                crate::runtime::spawn(async move {
+                    offload_network(move || {
+                        let _ = gate.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    })
+                    .await;
+                    back.set(back.get() + 1);
+                });
+            }
+            crate::runtime::yield_now().await;
+            let file = crate::runtime::timeout(Duration::from_secs(20), offload(|| 7)).await;
+            assert!(
+                matches!(file, Ok(7)),
+                "a file job waited behind stuck network jobs"
+            );
+            assert_eq!(back.get(), 0, "precondition: the network jobs are stuck");
+            drop(open);
+            while back.get() < jobs {
+                crate::runtime::sleep(Duration::from_millis(1)).await;
+            }
+        });
     }
 }

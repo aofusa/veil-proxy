@@ -1363,7 +1363,7 @@ impl FilterEngine {
         };
 
         // ブロッキング I/O を専用スレッドへ退避（イベントループを塞がない）
-        crate::runtime::offload::offload(move || {
+        crate::runtime::offload::offload_network(move || {
             super::http_executor::execute_http_call_safe(&pending, &host, port, use_tls)
         })
         .await

@@ -154,14 +154,21 @@ pub(crate) mod test_support {
         std::sync::Arc::new(file)
     }
 
-    /// offload のスレッドを全部塞ぐ。落とすと放す（断言で落ちた時も、ほかの試験の offload を止めたままにしない）
-    pub(crate) struct OffloadStall(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    /// このスレッドの offload を受けるスレッドを全部塞ぐ。落とすと放す。塞ぐのは自分用のプールだけ（B-949: 以前は共有の
+    /// プールを塞いだので、この試験が進まない間、並んで走る試験の読みも止まり、そちらが期限で落ちた）
+    pub(crate) struct OffloadStall {
+        open: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        _own: crate::runtime::offload::own_pools::OwnPools,
+    }
 
     impl OffloadStall {
         pub(crate) async fn start() -> Self {
-            let stall = Self(Default::default());
+            let stall = Self {
+                open: Default::default(),
+                _own: crate::runtime::offload::own_pools::OwnPools::install(),
+            };
             for _ in 0..crate::runtime::offload::FS_THREADS_MAX {
-                let open = std::sync::Arc::clone(&stall.0);
+                let open = std::sync::Arc::clone(&stall.open);
                 crate::runtime::spawn(crate::runtime::offload::offload(move || {
                     let mut ok = open.0.lock().unwrap();
                     while !*ok {
@@ -176,8 +183,8 @@ pub(crate) mod test_support {
 
     impl Drop for OffloadStall {
         fn drop(&mut self) {
-            *self.0 .0.lock().unwrap() = true;
-            self.0 .1.notify_all();
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
         }
     }
 }
