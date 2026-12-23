@@ -2424,6 +2424,23 @@ pub(crate) mod idle_tls_test_util {
         })
     }
 
+    /// B-858: `conn` の側が 16 KiB のレコードを 8 つ（128 KiB。`plain_pair` のバッファに入り切る量）、戻る前に書き終える
+    pub(crate) fn write_records(
+        conn: impl Into<rustls::Connection>,
+        mut sock: UnixStream,
+    ) -> UnixStream {
+        let mut conn = conn.into();
+        let mut wire = Vec::new();
+        for _ in 0..8 {
+            conn.writer().write_all(&[0x61; 16384]).unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+        }
+        sock.write_all(&wire).expect("the records did not fit");
+        sock
+    }
+
     /// B-691: 相手がデータの後にどう終えるか（[`Closing::Abrupt`] の他は close_notify を送る）
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Closing {
