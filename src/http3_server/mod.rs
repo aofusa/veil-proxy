@@ -8854,7 +8854,9 @@ mod tests {
         }
         crate::runtime::block_on(async {
             let file = uncached_file();
+            crate::runtime::offload::b949_probe::say("stall: starting".into());
             let stall = OffloadStall::start().await;
+            crate::runtime::offload::b949_probe::say("stall: held".into());
             let mut conns = Vec::new();
             for i in 0..OFFLOAD_READS {
                 let mut p = BlockedPair::new(1 << 20);
@@ -8877,6 +8879,7 @@ mod tests {
                 let reads = 2 * (i + 1);
                 assert_eq!(f408_slots().0, reads.min(OFFLOAD_READS), "connection {i}");
                 conns.push((hp, sids[4]));
+                crate::runtime::offload::b949_probe::say(format!("stall: connection {i} ready"));
             }
             for (hp, sid) in &mut conns {
                 // 読みを出せたストリームは、送れない期限（30 秒）を過ぎても残る
@@ -8890,6 +8893,7 @@ mod tests {
             conns.retain(|(hp, sid)| hp.h.proxy_streams.contains_key(sid));
 
             drop(stall);
+            crate::runtime::offload::b949_probe::say("stall: released".into());
             let deadline = Instant::now() + Duration::from_secs(20);
             while conns.iter().any(|(hp, _)| !hp.h.proxy_streams.is_empty())
                 || f408_slots() != (0, 0)
@@ -8901,6 +8905,7 @@ mod tests {
                 }
                 crate::runtime::yield_now().await;
             }
+            crate::runtime::offload::b949_probe::say("stall: all reads are back".into());
             for (hp, _) in &conns {
                 assert_eq!(hp.h.prio_levels.files.reads(), 0);
             }

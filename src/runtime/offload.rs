@@ -96,7 +96,7 @@ impl OffloadPool {
 
 /// 調べ用（入れない枝）: プールの仕事が待った・走った時間を、投げたスレッド（= 試験の名前）と一緒に標準エラーへ出す
 #[cfg(test)]
-mod b949_probe {
+pub(crate) mod b949_probe {
     use super::Job;
     use std::io::Write;
     use std::sync::Mutex;
@@ -112,12 +112,41 @@ mod b949_probe {
     static WATCH: std::sync::Once = std::sync::Once::new();
     const SLOW: Duration = Duration::from_millis(1000);
 
-    fn say(line: String) {
-        let _ = std::io::stderr().write_all(format!("[b949] {line}\n").as_bytes());
+    pub(crate) fn say(line: String) {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let t = T0.get_or_init(Instant::now).elapsed();
+        let who = std::thread::current().name().unwrap_or("?").to_string();
+        let _ = std::io::stderr().write_all(format!("[b949 {t:?} {who}] {line}\n").as_bytes());
+    }
+
+    /// スレッドごとの状態（NetBSD の `ps -s`）
+    #[allow(clippy::disallowed_methods)]
+    fn threads() {
+        if !cfg!(target_os = "netbsd") {
+            return;
+        }
+        let pid = std::process::id().to_string();
+        for cols in [
+            "lid,cpuid,lstate,pri,ltime,wchan,lname",
+            "lid,lstate,wchan,lname",
+        ] {
+            let out = std::process::Command::new("ps")
+                .args(["-s", "-p", &pid, "-o", cols])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    say(format!("ps:\n{}", String::from_utf8_lossy(&o.stdout)));
+                    return;
+                }
+                Ok(o) => say(format!("ps failed: {}", String::from_utf8_lossy(&o.stderr))),
+                Err(e) => say(format!("ps failed: {e}")),
+            }
+        }
     }
 
     #[allow(clippy::disallowed_methods)]
     fn watch() {
+        let mut dumps = 0;
         loop {
             let before = Instant::now();
             std::thread::sleep(Duration::from_millis(1000));
