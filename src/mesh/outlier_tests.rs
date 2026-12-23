@@ -1981,3 +1981,26 @@ fn b778_early_response_is_followed_by_eof_at_once() {
         assert!(waited < Duration::from_millis(600), "EOF after {waited:?}");
     });
 }
+
+#[test]
+fn b778_rate() {
+    let mut table = String::new();
+    for (status, read_body) in [("401", false), ("413", true)] {
+        for declared in [false, true] {
+            let mut lost = 0;
+            for _ in 0..20 {
+                let (got, _) = refused(
+                    (true, true),
+                    Early::GoawayClose,
+                    status,
+                    read_body,
+                    declared,
+                    false,
+                );
+                lost += usize::from(got.0 != status.parse::<u16>().unwrap());
+            }
+            table.push_str(&format!("RATE {status} declared {declared}: {lost}/20\n"));
+        }
+    }
+    panic!("\n{table}");
+}
