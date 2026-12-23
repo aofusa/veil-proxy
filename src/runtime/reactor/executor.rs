@@ -492,6 +492,8 @@ const COOP_BUDGET: u32 = 16;
 
 thread_local! {
     static COOP: std::cell::Cell<u32> = const { std::cell::Cell::new(COOP_BUDGET) };
+    /// 予算を使い切って戻ったタスクが居た（[`coop_proceed`] が立て、[`coop_poll_due`] が取り下げる。B-862）
+    static COOP_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// I/O の協調的な予算を 1 回分使う（B-332）。`false` なら呼び出し側は `Poll::Pending` を返す（再度起こす登録は済み）。
@@ -500,6 +502,7 @@ pub(crate) fn coop_proceed(cx: &mut std::task::Context<'_>) -> bool {
     COOP.with(|c| {
         let n = c.get();
         if n == 0 {
+            COOP_SPENT.with(|s| s.set(true));
             cx.waker().wake_by_ref();
             false
         } else {
@@ -511,6 +514,70 @@ pub(crate) fn coop_proceed(cx: &mut std::task::Context<'_>) -> bool {
 
 /// ready キューにタスクが残っている間に、待たずにイベントとタイマーを取り込む間隔（タスクの `poll` の回数）。
 const EVENT_INTERVAL: u32 = 61;
+
+/// 予算を使い切るタスクが居る間、前の park からこの時間（ナノ秒）が過ぎたらイベントとタイマーを取り込む（B-862）。
+///
+/// `EVENT_INTERVAL` は回数なので、送り続ける接続の隣の待ちが「61 × 1 回の poll の時間」になり、ホストが遅いほど・
+/// 1 回の読み書きが重いほど伸びた（debug の FreeBSD のゲストで 10 秒）。時間で決めて、ホストの速さによらない上限にする。
+#[cfg(veil_poller_epoll)]
+const COOP_POLL_AFTER_NS: u64 = 250_000;
+
+#[cfg(veil_poller_epoll)]
+thread_local! {
+    /// 前の park が終わった時刻（`active_workers::park_end` が読んだ値。0 = 計測の無いスレッド。B-862）
+    static PARK_ENDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, veil_poller_epoll))]
+thread_local! {
+    /// 試験が差し替える時計（B-862）
+    static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// park が終わった時刻を置く。時計は `park_end` が読んだものを使い、ここでは読まない。
+#[cfg(veil_poller_epoll)]
+#[inline]
+fn note_park_end(ended: u64) {
+    #[cfg(test)]
+    let ended = TEST_CLOCK.with(|c| c.get()).unwrap_or(ended);
+    PARK_ENDED.with(|c| c.set(ended));
+}
+
+/// 前の park から [`COOP_POLL_AFTER_NS`] が過ぎたか。計測の無いスレッドは時刻が無いので、いつも `true`。
+#[cfg(veil_poller_epoll)]
+fn park_is_old() -> bool {
+    let ended = PARK_ENDED.with(|c| c.get());
+    if ended == 0 {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.with(|c| c.get()) {
+        return now.saturating_sub(ended) >= COOP_POLL_AFTER_NS;
+    }
+    crate::active_workers::now_ns().saturating_sub(ended) >= COOP_POLL_AFTER_NS
+}
+
+/// kqueue・WSAPoll には park の計測が無く時刻が無いので、いつも取り込む。
+#[cfg(not(veil_poller_epoll))]
+fn park_is_old() -> bool {
+    true
+}
+
+/// タスクが残っている周の終わりに、待たずにイベントとタイマーを取り込むか（B-862）。
+///
+/// 予算を使い切ったタスクが居なければ、印を 1 回読むだけ。時計を読むのは居た周だけ（その周は I/O を
+/// `COOP_BUDGET` 回以上している）。`coop_proceed` の中で直に取り込まないのは、送り続けるタスクの数だけ
+/// システムコールが増え、I/O の Future の `poll` の途中でイベントが配られるため。
+#[inline]
+fn coop_poll_due() -> bool {
+    COOP_SPENT.with(|s| s.get()) && coop_poll_due_after_spent()
+}
+
+#[cold]
+fn coop_poll_due_after_spent() -> bool {
+    COOP_SPENT.with(|s| s.set(false));
+    park_is_old()
+}
 
 /// 待たずにイベントとタイマーを見る（`yield_now` から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
 /// 何もしない（そこでは `block_on` も park できず、タイマーはもともと起きない）。
@@ -542,7 +609,7 @@ fn park(timeout: Option<Duration>) {
         // F-303: park の時間を測る（ワーカーの使用率。ワーカー以外のスレッドでは何もしない）
         let park_started = crate::active_workers::park_begin();
         let waited = with_poller(|p| p.wait(&mut buf, timeout_ms_ceil(timeout)));
-        crate::active_workers::park_end(park_started);
+        note_park_end(crate::active_workers::park_end(park_started));
         match waited {
             Ok(n) => n,
             Err(e) => {
@@ -1135,9 +1202,10 @@ impl Executor {
                 break;
             }
 
-            // タスクが残っているときは待たない。残っている間もときどきイベントとタイマーを見る（B-332）
+            // タスクが残っているときは待たない。残っている間もときどきイベントとタイマーを見る（B-332。予算を
+            // 使い切るタスクが居る間は、回数を待たずに時間で見る。B-862）
             since_park = since_park.saturating_add(ran);
-            if more && since_park < EVENT_INTERVAL {
+            if more && since_park < EVENT_INTERVAL && !coop_poll_due() {
                 continue;
             }
             since_park = 0;
@@ -1657,5 +1725,176 @@ mod tests {
             })
             .await
         });
+    }
+
+    /// B-862: 予算を使い切り続けるタスクが居る間の、イベントの取り込みの間隔。実時間でなく、隣のタスクが進むまでの
+    /// poll の回数で見る。`aio` の読みは予算を使わない（完了を待つ）ので外す。
+    #[cfg(not(veil_aio))]
+    mod b862 {
+        use super::*;
+        use crate::runtime::TcpStream;
+        use std::io::Write;
+
+        /// 1 回の試験で忙しいタスクを poll する回数の上限（取り込みが無いまま回り続けたら落とす）
+        const MAX_POLLS: u32 = 80;
+
+        /// 忙しいタスクの仕事
+        #[derive(Clone, Copy)]
+        enum Busy {
+            /// いつでも読めるソケットを読み続ける（毎回、予算を使い切って戻る）
+            Reads,
+            /// I/O をせずに自分を起こすだけ（予算を使わない）
+            SelfWakes,
+        }
+
+        /// 実行器の側・相手の側・実行器の側の複製（届いたかを覗く）
+        // 理由付き allow: 試験のソケットの用意（データプレーン外）
+        #[allow(clippy::disallowed_methods)]
+        fn pair() -> (TcpStream, std::net::TcpStream, std::net::TcpStream) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            peer.set_nodelay(true).unwrap();
+            let (ours, _) = listener.accept().unwrap();
+            ours.set_nonblocking(true).unwrap();
+            let probe = ours.try_clone().unwrap();
+            #[cfg(unix)]
+            let fd = std::os::unix::io::IntoRawFd::into_raw_fd(ours);
+            #[cfg(windows)]
+            let fd = std::os::windows::io::IntoRawSocket::into_raw_socket(ours) as RawFd;
+            // SAFETY: 所有権を手放した有効な非ブロッキングのソケット。所有するのは返す TcpStream だけ
+            (unsafe { TcpStream::from_raw_fd(fd) }, peer, probe)
+        }
+
+        /// `n` バイトが受信のバッファに届くまで待つ
+        fn wait_buffered(probe: &std::net::TcpStream, n: usize) {
+            let mut buf = vec![0u8; n];
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !matches!(probe.peek(&mut buf), Ok(got) if got == n) {
+                assert!(Instant::now() < give_up, "the data did not arrive");
+                std::thread::yield_now();
+            }
+        }
+
+        /// 忙しいタスク A が動き出した後に、待っているタスク B のソケットを可読にし、B が進むまでの A の poll の回数を返す。
+        /// `clock_step` は、時計を差し替えて A の poll ごとに進める幅（`None` は計測の無いスレッドのまま）
+        fn polls_until_neighbour_runs(busy: Busy, clock_step: Option<u64>) -> u32 {
+            // スレッドローカル（印・時刻・時計）をほかの試験と分ける
+            std::thread::spawn(move || {
+                init_reactor().unwrap();
+                init_executor();
+                let hot_bytes = (MAX_POLLS * COOP_BUDGET) as usize;
+                let (hot, mut hot_peer, hot_probe) = pair();
+                hot_peer.write_all(&vec![0u8; hot_bytes]).unwrap();
+                wait_buffered(&hot_probe, hot_bytes);
+                let (idle, mut idle_peer, idle_probe) = pair();
+
+                #[cfg(veil_poller_epoll)]
+                if clock_step.is_some() {
+                    TEST_CLOCK.with(|c| c.set(Some(1)));
+                    park(Some(Duration::ZERO));
+                }
+                #[cfg(not(veil_poller_epoll))]
+                assert!(clock_step.is_none(), "this poller has no clock to replace");
+
+                let woke = Rc::new(Cell::new(false));
+                let b_woke = woke.clone();
+                spawn(async move {
+                    let (res, _) = idle.read(Vec::with_capacity(1)).await;
+                    assert_eq!(res.unwrap(), 1);
+                    b_woke.set(true);
+                });
+                let mut work: Pin<Box<dyn Future<Output = ()>>> = match busy {
+                    Busy::Reads => Box::pin(async move {
+                        for _ in 0..hot_bytes {
+                            let (res, _) = hot.read(Vec::with_capacity(1)).await;
+                            assert_eq!(res.unwrap(), 1);
+                        }
+                    }),
+                    Busy::SelfWakes => Box::pin(async {
+                        for _ in 0..=MAX_POLLS {
+                            yield_once().await;
+                        }
+                    }),
+                };
+                let mut polls = 0u32;
+                current_executor().block_on(std::future::poll_fn(move |cx| {
+                    if woke.get() {
+                        return Poll::Ready(polls);
+                    }
+                    assert!(polls < MAX_POLLS, "the neighbour never ran");
+                    if polls == 0 {
+                        idle_peer.write_all(&[1]).unwrap();
+                        wait_buffered(&idle_probe, 1);
+                    }
+                    polls += 1;
+                    #[cfg(veil_poller_epoll)]
+                    if let Some(step) = clock_step {
+                        TEST_CLOCK.with(|c| c.set(c.get().map(|t| t + step)));
+                    }
+                    assert!(work.as_mut().poll(cx).is_pending());
+                    Poll::Pending
+                }))
+            })
+            .join()
+            .expect("the test thread panicked")
+        }
+
+        /// 時刻の無いスレッドでは、予算を使い切った周の終わりに必ず取り込む
+        #[test]
+        fn b862_events_are_taken_after_a_spent_budget() {
+            let polls = polls_until_neighbour_runs(Busy::Reads, None);
+            assert!(polls <= 2, "the neighbour waited for {polls} polls");
+        }
+
+        /// 予算を使い切るタスクが居なければ、取り込みは今までどおり `EVENT_INTERVAL` ごと
+        #[test]
+        fn b862_self_waking_task_does_not_add_event_polls() {
+            assert_eq!(
+                polls_until_neighbour_runs(Busy::SelfWakes, None),
+                EVENT_INTERVAL
+            );
+        }
+
+        /// 前の park から `COOP_POLL_AFTER_NS` が過ぎるまでは取り込まず、過ぎた周の終わりに取り込む
+        #[cfg(veil_poller_epoll)]
+        #[test]
+        fn b862_spent_budget_waits_for_the_time_gate() {
+            // 時計が進まない: 回数の上限まで取り込まない
+            assert_eq!(
+                polls_until_neighbour_runs(Busy::Reads, Some(0)),
+                EVENT_INTERVAL
+            );
+            // 4 回目の poll でちょうど過ぎる: その周の終わりに取り込み、B は A の 5 回目の後に進む
+            assert_eq!(
+                polls_until_neighbour_runs(Busy::Reads, Some(COOP_POLL_AFTER_NS / 4)),
+                5
+            );
+        }
+
+        /// 計測のあるワーカーでは、park が本物の時刻を置き、印は 1 度読むと下りる
+        #[cfg(veil_poller_epoll)]
+        #[test]
+        fn b862_metered_worker_records_when_its_park_ended() {
+            use crate::active_workers::{now_ns, ActiveSet};
+            std::thread::spawn(|| {
+                init_reactor().unwrap();
+                ActiveSet::new(&std::sync::Arc::from("b862"), 3)
+                    .expect("three workers make a set")
+                    .attach_current_worker(0);
+                let before = now_ns();
+                park(Some(Duration::ZERO));
+                let ended = PARK_ENDED.with(|c| c.get());
+                assert!(before <= ended && ended <= now_ns());
+                while now_ns() - ended < COOP_POLL_AFTER_NS {
+                    std::thread::yield_now();
+                }
+                assert!(!coop_poll_due(), "no task spent its budget");
+                COOP_SPENT.with(|s| s.set(true));
+                assert!(coop_poll_due());
+                assert!(!coop_poll_due(), "the mark is taken once");
+            })
+            .join()
+            .expect("the test thread panicked");
+        }
     }
 }

@@ -31,6 +31,10 @@ pub(crate) use imp::{
     note_response, park_begin, park_end, spawn_controller, take_shed, ActiveSet, ConnectionTicket,
 };
 
+// 前の park からの経過を見るのは epoll の実行器だけ（B-862）
+#[cfg(veil_poller_epoll)]
+pub(crate) use imp::now_ns;
+
 // park の計測（`park_begin`・`park_end`）は Linux の実行器（io_uring・epoll）だけが呼ぶので、ここには無い（B-363）
 #[cfg(not(target_os = "linux"))]
 pub(crate) use noop::{note_response, take_shed, ConnectionTicket};
@@ -100,7 +104,7 @@ mod imp {
 
     /// 基点からのナノ秒（0 は「park 中でない」の印なので 1 を足す）
     #[inline]
-    fn now_ns() -> u64 {
+    pub(crate) fn now_ns() -> u64 {
         EPOCH.elapsed().as_nanos() as u64 + 1
     }
 
@@ -117,19 +121,23 @@ mod imp {
         }
     }
 
-    /// ワーカーの park を抜けたときに呼ぶ（`started` は [`park_begin`] の戻り値）
+    /// ワーカーの park を抜けたときに呼ぶ（`started` は [`park_begin`] の戻り値）。戻り値は抜けた時刻（[`now_ns`]。
+    /// 計測の無いスレッドでは 0。B-862）
     #[inline]
-    pub(crate) fn park_end(started: u64) {
+    pub(crate) fn park_end(started: u64) -> u64 {
         if started == 0 {
-            return;
+            return 0;
         }
         if let Some(m) = current_meter() {
             // 書くのはこのワーカーだけ（制御スレッドは読むだけ）なのでロックの要る命令を使わない
             let idle = m.idle_ns.load(Ordering::Relaxed);
+            let ended = now_ns();
             m.idle_ns
-                .store(idle + now_ns().saturating_sub(started), Ordering::Relaxed);
+                .store(idle + ended.saturating_sub(started), Ordering::Relaxed);
             m.parked_since.store(0, Ordering::Relaxed);
+            return ended;
         }
+        0
     }
 
     /// 応答を 1 つ返した（全プロトコルの要求の完了で呼ばれる）
