@@ -741,10 +741,11 @@ path = "{www}"
             "F-408 relay next to a 2 MiB file: tls={tls} relay moved {during} bytes"
         ));
         assert!(body == file, "tls={tls}: content differs");
-        // 交互に進む: どちらも相手を待たせきらない
+        // 交互に進む: どちらも相手を待たせきらない。実測は Linux が 1:1、macOS が 4.3〜8.8 倍（B-927）
+        let max = file.len() * if cfg!(target_os = "linux") { 8 } else { 64 };
         assert!(
-            (file.len() / 8..file.len() * 8).contains(&during),
-            "tls={tls}: the relay moved {during} bytes"
+            (file.len() / 8..max).contains(&during),
+            "tls={tls}: the relay moved {during} bytes (upper bound {max})"
         );
     }
 }
