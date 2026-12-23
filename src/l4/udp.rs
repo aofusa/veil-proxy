@@ -62,6 +62,12 @@ use std::time::{Duration, Instant};
 /// 実用上の UDP ペイロード上限（65507 バイト）を切り上げた値。
 const UDP_BUF_SIZE: usize = 65536;
 
+/// 中継の輪がこの数のデータグラムを続けて捌くごとに実行器へ譲る（B-859）。受信と送信は、データグラムが届いていて
+/// 送信バッファが空いている限り `Pending` を返さないので、譲らないと同じスレッドのほかのセッションと受信の輪が
+/// 走れない。`[http3] recv_drain_max` と同じく、まとめて読み切る数の上限（64 個なら譲りの費用は 1 個あたりに
+/// ならせば小さく、ほかのタスクの待ちは 1 ms に満たない）。
+const UDP_YIELD_EVERY: u32 = 64;
+
 /// セッションテーブルの型（クライアントアドレス → セッション）。
 type SessionTable = Rc<RefCell<HashMap<SocketAddr, Rc<UdpSession>>>>;
 
@@ -109,6 +115,8 @@ pub async fn handle_l4_udp_listener(
         unsafe { b.set_len(UDP_BUF_SIZE) };
         b
     };
+    // 前に譲ってから受けたデータグラムの数（B-859）
+    let mut handled = 0u32;
 
     loop {
         if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -125,6 +133,13 @@ pub async fn handle_l4_udp_listener(
                 }
                 Err(_) => continue, // 1 秒ごとに SHUTDOWN_FLAG を再チェックするための無活動タイムアウト
             };
+
+        // B-859: 後ろの `continue`（捨てるデータグラム）も数に入れるため、受けた直後に数える
+        handled += 1;
+        if handled == UDP_YIELD_EVERY {
+            handled = 0;
+            crate::runtime::yield_now().await;
+        }
 
         let session = match sessions.borrow().get(&client_addr) {
             Some(s) => {
@@ -299,6 +314,8 @@ async fn run_udp_session_upstream_to_client(
         unsafe { b.set_len(UDP_BUF_SIZE) };
         b
     };
+    // 前に譲ってから返したデータグラムの数（B-859）
+    let mut handled = 0u32;
 
     loop {
         match timeout(poll_interval, session.upstream.recv(&mut buf)).await {
@@ -310,6 +327,11 @@ async fn run_udp_session_upstream_to_client(
                         config.name, client_addr, e
                     );
                     break;
+                }
+                handled += 1;
+                if handled == UDP_YIELD_EVERY {
+                    handled = 0;
+                    crate::runtime::yield_now().await;
                 }
             }
             Ok(Err(e)) => {
