@@ -513,7 +513,7 @@ impl<'a> StaticRequest<'a> {
         // その場の圧縮との比べ（大きさと型が要る）は、兄弟が見つかった時だけ後で行う。ここで外れる方式は、比べても外れる
         let siblings = precompressed_candidates(self.accept_encoding, pre, no_compression(), "", 0);
         if siblings[0].is_some() {
-            BodyNeed::UnlessSibling(siblings)
+            BodyNeed::Likely
         } else {
             BodyNeed::Likely
         }
