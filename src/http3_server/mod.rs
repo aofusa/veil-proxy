@@ -8654,6 +8654,94 @@ mod tests {
         });
     }
 
+    /// パケットが落ちた後（quiche にファイルの送り残しが在り続ける）でも、後から始まった小さい応答はファイルの終わりを待たない
+    #[cfg(unix)]
+    #[test]
+    fn f408_h3_small_response_passes_a_file_after_a_loss() {
+        use crate::http3_stream::RespMsg;
+        use std::io::Write;
+        const LEN: usize = 4 << 20;
+        if !runtime_available() {
+            return;
+        }
+        /// サーバが今送れるパケットを、先頭の `lose` 個を除いて渡し、クライアントの ACK を返す
+        fn flight(hp: &mut HandlerPair, lose: usize) {
+            let mut buf = [0u8; 1500];
+            let (c, s) = (hp.c, hp.s);
+            let mut n = 0;
+            while let Ok((len, _)) = hp.h.conn.send(&mut buf) {
+                n += 1;
+                if n > lose {
+                    let info = quiche::RecvInfo { from: s, to: c };
+                    let _ = hp.client.recv(&mut buf[..len], info);
+                }
+            }
+            hp.deliver_client();
+        }
+        /// クライアントが受けた本文の量と終わり
+        fn receive(hp: &mut HandlerPair, got: &mut HashMap<u64, (usize, bool)>) {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match hp.ch3.poll(&mut hp.client) {
+                    Ok((id, h3::Event::Data)) => {
+                        while let Ok(n) = hp.ch3.recv_body(&mut hp.client, id, &mut buf) {
+                            got.entry(id).or_default().0 += n;
+                        }
+                    }
+                    Ok((id, h3::Event::Finished)) => got.entry(id).or_default().1 = true,
+                    Ok(_) => {}
+                    Err(h3::Error::Done) => return,
+                    Err(e) => panic!("client poll: {e:?}"),
+                }
+            }
+        }
+        crate::runtime::block_on(async {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&vec![b'f'; LEN]).unwrap();
+            let file = Arc::new(file);
+            let mut p = BlockedPair::new(10 << 20);
+            let (big, small) = (p.request(), p.request());
+            let mut hp = HandlerPair::new(p);
+            f408_respond(&mut hp, big, &file, 0, LEN as u64);
+            let mut got = HashMap::new();
+            // 5 回目の 3 個を落とし、続きの ACK で落ちたと分かるまで回す
+            for lose in [0, 0, 0, 0, 3, 0, 0] {
+                hp.turn();
+                crate::runtime::yield_now().await;
+                hp.turn();
+                flight(&mut hp, lose);
+                receive(&mut hp, &mut got);
+            }
+            assert!(hp.h.conn.stats().lost > 0, "precondition: nothing was lost");
+            let (_req_rx, resp_tx) = hp.stream(small);
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(resp_tx.try_send(head).is_ok());
+            assert!(resp_tx
+                .try_send(RespMsg::Body(Bytes::from_static(b"small")))
+                .is_ok());
+            drop(resp_tx);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !got.get(&small).is_some_and(|g| g.1) {
+                assert!(Instant::now() < deadline, "timed out: {got:?}");
+                hp.turn();
+                flight(&mut hp, 0);
+                receive(&mut hp, &mut got);
+                // offload の読み（Linux 以外）を進める
+                crate::runtime::yield_now().await;
+            }
+            assert_eq!(got[&small].0, 5);
+            assert!(
+                got[&big].0 < LEN / 2,
+                "the small response waited for {} bytes of the file",
+                got[&big].0
+            );
+        });
+    }
+
     /// B-932: 丸ごと読んだ応答（64 KiB 超〜256 KiB）は、止まったストリームが抱える間も、quiche が ACK を待つ間も、このワーカーの
     /// 枠に数えたまま。届き切る・接続が消えると戻る
     #[cfg(unix)]

@@ -104,6 +104,9 @@ HTTP/3 も第 2 段から同じ版（`open_static_file`）を使う。`STREAM = 
   送り、最後に何かを送れた駆動でほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）。何も送れなかった駆動は
   この印を変えない: パケットを出した接続は枠が開く前にもう 1 回駆動されるので、そこで印を下ろすと、往復の時間のある回線では中継がいつも
   先になり、ファイルが止まる（1 巡目の版の誤り）。メインループは周ごとに譲るので、1 MiB ごとの譲りは要らない。
+- **quiche の中の順**: 優先度の信号の無い要求では、ファイルのストリームを incremental にする。パケットが落ちて quiche に送り残しが在ると、駆動が
+  枠の分を足し続けるので送り残しは無くならず、同じ urgency をストリームの番号の順に出す quiche の中で、後から来た小さい応答がファイルの終わり
+  まで（32 MiB のうち 14〜29 MB）待った。incremental なら、ほかの応答の後・ファイルどうしは交互になる（同じ損失で 5 MB まで）。
 - **256 KiB まで**（B-932）: HTTP/2 と同じく、ワーカーの枠が取れれば丸ごと読み、尽きていれば塊で送る。HTTP/3 のワーカーも枠を分ける本数に
   数える。丸ごと読んだ本文は、止まったストリームが抱える間も、quiche が ACK を待つ間も数えたまま。
 - **ほかの要求の経路**: ファイルを送っているストリームのある接続だけが、urgency ごとの駆動（F-360 の `#[cold]` の関数）を通る。在らない接続の
@@ -124,5 +127,5 @@ HTTP/3 も第 2 段から同じ版（`open_static_file`）を使う。`STREAM = 
   途切れない中継の隣は、往復 20 ms の回線（UDP の中継で遅らせる）でも見る。帯の大きさの応答を 225 MiB 分求められた時のメモリは
   `b893_h3_held_midsize_responses_do_not_block_other_clients`。
 - 単体: `f408_h3_file_body_follows_the_credit`・`f408_h3_file_takes_its_turn_after_an_empty_drive`・
-  `f408_h3_whole_body_stays_charged_until_it_is_delivered`・`f408_h3_offloaded_reads_are_capped`・
+  `f408_h3_small_response_passes_a_file_after_a_loss`・`f408_h3_whole_body_stays_charged_until_it_is_delivered`・`f408_h3_offloaded_reads_are_capped`・
   `f408_h3_file_values_do_not_grow_the_request_state`。

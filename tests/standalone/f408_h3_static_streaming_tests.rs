@@ -337,6 +337,46 @@ fn f408_h3_other_responses_progress_during_a_large_download() {
     });
 }
 
+/// 途中でパケットが落ちても、同じ接続の小さい応答は、大きいファイルの終わりを待たない
+#[test]
+fn f408_h3_small_responses_progress_after_a_packet_loss() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let big = noise(32 * MIB, 51);
+    let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("small.bin", b"small")]);
+    for _ in 0..3 {
+        run(async {
+            let mut path = ports;
+            path.tls = delayed_path(ports.tls, Duration::from_millis(2), 3000).await;
+            let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
+            let got = Cell::new(0usize);
+            let mut stream = ask(&mut send, ports, "/plain/big.bin").await;
+            let (mut small, mut lag) = (0, 0);
+            let others = async {
+                while got.get() < big.len() {
+                    let asked_at = got.get();
+                    let body = finish(&mut ask(&mut send, ports, "/plain/small.bin").await).await;
+                    assert_eq!(body, b"small");
+                    small += 1;
+                    lag = lag.max(got.get() - asked_at);
+                }
+            };
+            tokio::select! {
+                () = receive_all(&mut stream, &got) => {}
+                () = others => {}
+            }
+            assert_eq!(got.get(), big.len(), "{}", veil.log());
+            note(format!(
+                "F-408 h3 small responses after a loss: {small} finished, at most {lag} bytes behind"
+            ));
+            assert!(
+                small > 0 && lag <= LAG_LIMIT,
+                "{small} finished, {lag} bytes behind"
+            );
+        });
+    }
+}
+
 /// 本文を終わりまで受け、受けた量を `got` へ足す
 async fn receive_all(stream: &mut H3Stream, got: &Cell<usize>) {
     assert_eq!(stream.recv_response().await.unwrap().status(), 200);
@@ -393,8 +433,9 @@ fn f408_h3_static_file_progresses_next_to_an_endless_relay_on_a_long_path() {
     check_file_next_to_an_endless_relay(Some(Duration::from_millis(10)));
 }
 
-/// `port` への UDP を、どちらの向きも `delay` だけ遅らせて順に渡す中継のポート（クライアントは 1 つ。実行器と一緒に終わる）
-async fn delayed_path(port: u16, delay: Duration) -> u16 {
+/// `port` への UDP を、どちらの向きも `delay` だけ遅らせて順に渡す中継のポート（クライアントは 1 つ。実行器と一緒に終わる）。
+/// veil からの `lose` 番目からの 3 個は捨てる（0 なら捨てない）
+async fn delayed_path(port: u16, delay: Duration, lose: usize) -> u16 {
     use std::sync::Arc;
     use tokio::net::UdpSocket;
     let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -430,7 +471,12 @@ async fn delayed_path(port: u16, delay: Duration) -> u16 {
         });
         let (near, far, client) = (near.clone(), far.clone(), client.clone());
         tokio::spawn(async move {
+            let mut n = 0;
             while let Some((due, data)) = rx.recv().await {
+                n += 1;
+                if !to_veil && lose > 0 && (lose..lose + 3).contains(&n) {
+                    continue;
+                }
                 tokio::time::sleep_until(due).await;
                 let _ = if to_veil {
                     far.send(&data).await
@@ -476,7 +522,7 @@ path = "{www}"
     let during = run(async {
         let mut path = ports;
         if let Some(delay) = delay {
-            path.tls = delayed_path(ports.tls, delay).await;
+            path.tls = delayed_path(ports.tls, delay, 0).await;
         }
         let (_endpoint, _conn, mut send) = open(path, 64 * KIB, 64 * KIB).await;
         let relayed = Cell::new(0usize);
