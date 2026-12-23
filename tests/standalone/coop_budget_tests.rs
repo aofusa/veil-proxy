@@ -36,9 +36,18 @@ const MIN_FLOOD: Duration = Duration::from_millis(2500);
 
 /// B-908: 大きな応答を遅れずに読む相手へ送る間の、B の待ちの上限（中央値・1 本の最大）。debug のビルドと GitHub のランナーで、
 /// 譲っていれば中央値 0.6〜6 ms・最大 16 ms まで。io_uring で完了の刈り取りを `SUBMIT_INTERVAL` に任せると、中央値も最大も
-/// 260 ms〜1 秒になる
-const DOWNLOAD_MEDIAN: Duration = Duration::from_millis(30);
-const DOWNLOAD_MAX: Duration = Duration::from_millis(150);
+/// 260 ms〜1 秒になる。ほかの OS は [`STALL`] のまま（直したのは io_uring だけで、NetBSD の VM では譲っていても 1 本の最大が
+/// 0.5 秒になる）
+const DOWNLOAD_MEDIAN: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(30)
+} else {
+    STALL
+};
+const DOWNLOAD_MAX: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(150)
+} else {
+    STALL
+};
 
 /// 読み捨てられるフレームを送りながら暗号化して流す時間（[`MIN_FLOOD`] より長く、その半分が [`STALL`] より長い）
 const FLOOD_FOR: Duration = Duration::from_secs(6);
@@ -649,7 +658,7 @@ fn b816_download_h2_file_does_not_starve_the_worker() {
     // 譲っていれば、A が無い時の 2〜15 倍で済む。io_uring で、完了の刈り取りを `SUBMIT_INTERVAL` に任せると 35〜170 倍
     // （ストリームのタスクの poll も数に入るので、ほかの 3 つより短く、[`DOWNLOAD_MEDIAN`] を超えないことがある）
     assert!(
-        during < alone * 50,
+        !cfg!(target_os = "linux") || during < alone * 50,
         "another connection waited {during:?} at the median (without A: {alone:?})"
     );
 }
@@ -782,6 +791,182 @@ upstream = "flood"
         "{text}\n{}",
         veil.log()
     );
+}
+
+/// B-908: 溜めた大きな要求の本文を TLS の HTTP/2 の上流へ送る間、上流のアクターの譲りが空振りしない（譲った poll の中で
+/// WINDOW_UPDATE を読んで書き直さない）こと。上流は遅れずに読み、ウィンドウを細かく返すので、アクターには待つ所が無い。
+///
+/// 本文は `buffering = "full"` で veil が溜め切ってから送る。上流は、[`BODIES`] 本の要求の見出しが揃うまで接続のウィンドウを
+/// 広げないので、全部の本文が 1 本の接続に続けて流れる。溜める量が大きいので Linux だけ
+#[cfg(target_os = "linux")]
+mod h2_upload {
+    use super::*;
+
+    const BODIES: usize = 12;
+    const BODY: usize = 64 * 1024 * 1024;
+    /// 上流が知らせる接続のウィンドウ（veil が 1 度に積む量の上限）
+    const WINDOW: u32 = 8 * 1024 * 1024;
+    /// 上流がこれだけ読むごとにウィンドウを返す（譲りの間隔の 1 MiB より細かい = 譲るたびに読むものが在る）
+    const CREDIT: u32 = 256 * 1024;
+
+    type Upstream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+    /// フレームを 1 つ読み、(種別, フラグ, ストリーム) を返す
+    fn next(s: &mut Upstream) -> std::io::Result<(u8, u8, u32)> {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h)?;
+        let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+        s.read_exact(&mut payload)?;
+        Ok((h[3], h[4], u32::from_be_bytes([h[5], h[6], h[7], h[8]])))
+    }
+
+    fn send(s: &mut Upstream, plain: &[u8]) -> std::io::Result<()> {
+        s.conn.writer().write_all(plain)?;
+        while s.conn.wants_write() {
+            s.conn.write_tls(&mut s.sock)?;
+        }
+        Ok(())
+    }
+
+    /// 本文の無い要求にはすぐ 200 を返す。本文のある要求は [`BODIES`] 本の見出しが揃ってから本文を受け取り（veil の暗号化より
+    /// 速いように、復号せずに暗号文の長さで数える）、全部に 200 を返して接続を閉じる
+    fn serve(sock: TcpStream, config: Arc<rustls::ServerConfig>) -> std::io::Result<()> {
+        sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(60)))?;
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, sock);
+        s.read_exact(&mut [0u8; 24])?;
+        let mut out = Vec::new();
+        // SETTINGS_INITIAL_WINDOW_SIZE を最大にする（止めるのは接続のウィンドウだけ）
+        let mut settings = vec![0, 4];
+        settings.extend_from_slice(&(i32::MAX as u32).to_be_bytes());
+        frame(&mut out, 4, 0, 0, &settings);
+        frame(&mut out, 4, 1, 0, b"");
+        send(&mut s, &out)?;
+        let mut waiting = Vec::new();
+        while waiting.len() < BODIES {
+            let (kind, flags, stream) = next(&mut s)?;
+            if kind != 1 {
+                continue;
+            }
+            if flags & 1 == 0 {
+                waiting.push(stream);
+                continue;
+            }
+            out.clear();
+            // HPACK: `:status: 200`
+            frame(&mut out, 1, 0x5, stream, b"\x88");
+            send(&mut s, &out)?;
+        }
+        out.clear();
+        frame(&mut out, 8, 0, 0, &WINDOW.to_be_bytes());
+        send(&mut s, &out)?;
+        s.sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        // 最初のウィンドウ（65,535 バイト）の分は、上で読んでいるかもしれない
+        let total = BODIES * BODY - 65_535;
+        let mut buf = vec![0u8; CREDIT as usize];
+        let (mut got, mut owed) = (0, 0);
+        loop {
+            match s.sock.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    got += n;
+                    owed += n as u32;
+                    if owed >= CREDIT {
+                        out.clear();
+                        frame(&mut out, 8, 0, 0, &owed.to_be_bytes());
+                        send(&mut s, &out)?;
+                        owed = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if got >= total {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        out.clear();
+        for stream in waiting {
+            frame(&mut out, 1, 0x5, stream, b"\x88");
+        }
+        send(&mut s, &out)
+    }
+
+    #[test]
+    fn b816_h2_upstream_upload_does_not_starve_the_worker() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let (tls, ca) = upstream_tls_server_config(dir.path());
+        let mut tls = (*tls).clone();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = Arc::new(tls);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let tls = tls.clone();
+                std::thread::spawn(move || serve(sock, tls));
+            }
+        });
+        let ports = Ports::alloc();
+        let mut config = listeners_toml(ports, &cert, &key);
+        config.push_str(&format!(
+            r#"
+[upstreams."sink"]
+servers = [{{ url = "https://127.0.0.1:{upstream}", http2 = "on" }}]
+tls_ca = "{ca}"
+{PING_ROUTE}
+[[route]]
+[route.conditions]
+path = "/up"
+[route.action]
+type = "Proxy"
+upstream = "sink"
+[route.security]
+max_request_body_size = 1000000000
+client_body_timeout_secs = 600
+[route.buffering]
+mode = "full"
+"#,
+            ca = tp(&ca),
+        ));
+        let veil = spawn_config(dir.path(), ports, &config);
+        let on = ProbeOn::Clear(ports.clear);
+        measure_within(DOWNLOAD_MAX, "upstream/upload", &veil, on, || {
+            let start = Instant::now();
+            let mut result = Ok(());
+            let mut rounds = 0;
+            while result.is_ok() && start.elapsed() < MIN_FLOOD + Duration::from_millis(500) {
+                rounds += 1;
+                // 先に接続を 1 本作る（同時に始めると、要求ごとに別の接続になる）
+                let warm = h2c_get(ports.clear, "/up").0;
+                let posts: Vec<_> = (0..BODIES)
+                    .map(|_| {
+                        std::thread::spawn(move || {
+                            h2c_post(ports.clear, "/up", BODY, Duration::from_secs(120))
+                        })
+                    })
+                    .collect();
+                let got: Vec<_> = posts.into_iter().map(|t| t.join().unwrap()).collect();
+                if warm != 200 || got.iter().any(|s| *s != Some(200)) {
+                    result = Err(std::io::Error::other(format!("{warm} {got:?}")));
+                }
+                // 上流が閉じたことを veil が見て、次の回が新しい接続を使うように
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            note(format!(
+                "{rounds} rounds of {BODIES} bodies of {BODY} bytes"
+            ));
+            Window {
+                start,
+                end: Instant::now(),
+                result,
+            }
+        });
+    }
 }
 
 /// B-857: L4 の平文の TCP の中継（`splice`）で、A が途切れずに送る間、同じワーカー（同じ `[[l4]]` のリスナー）の

@@ -118,11 +118,13 @@ fn poll_tls_flush<D>(
         }
         match conn.write_tls(&mut crate::tls_writev::FdVectoredWriter::new(fd)) {
             Ok(0) => break,
-            Ok(_n) => {
-                #[cfg(veil_rt_uring)]
-                crate::runtime::executor::raw_io_done(_n);
+            #[cfg(veil_rt_uring)]
+            Ok(n) => {
+                crate::runtime::executor::raw_io_done(n);
                 wait.progressed.set(true);
             }
+            #[cfg(veil_rt_reactor)]
+            Ok(_) => wait.progressed.set(true),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait.waiting = true,
             Err(e) => return Poll::Ready(Err(e)),
         }
