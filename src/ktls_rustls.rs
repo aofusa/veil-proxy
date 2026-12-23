@@ -2653,7 +2653,7 @@ mod b858_fill_plaintext_tests {
     }
 
     #[test]
-    fn b858_server_fill_plaintext_stops_at_first_plaintext() {
+    fn b858_server_fill_plaintext_is_bounded_under_flood() {
         let (client, server, _) = util::handshake(0);
         let (ours, sock) = util::plain_pair();
         let mut s = KtlsServerStream::for_test(ours, server);
@@ -2669,7 +2669,7 @@ mod b858_fill_plaintext_tests {
     }
 
     #[test]
-    fn b858_client_fill_plaintext_stops_at_first_plaintext() {
+    fn b858_client_fill_plaintext_is_bounded_under_flood() {
         let (client, server, _) = util::handshake(0);
         let (ours, sock) = util::plain_pair();
         let mut s = KtlsClientStream::for_test(ours, client);
