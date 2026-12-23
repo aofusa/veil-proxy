@@ -1889,7 +1889,6 @@ impl H3BufferedTask {
             // 応答の受け手が無いので、保存した応答・502 は送らない。相手が要求ごとに起こせるので `debug!`（B-642）
             upstream_group.record_unfinished(server);
             debug!("[HTTP/3] the client left; the backend request was cancelled");
-            return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
         }
         upstream_group.record_request(
             server,
