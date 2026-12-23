@@ -138,6 +138,9 @@ where
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
+        if watch.noticed(backend).await {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         let fd = backend.socket_fd();
         let write = backend.write(buf);
         let written = if B::PLAIN {

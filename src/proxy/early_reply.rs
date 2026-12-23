@@ -283,7 +283,8 @@ impl ReplyWatch {
     }
 
     /// 上流への書き込みを待つ。`None` は、書き込みが待たされている間に早い応答か切断が来た（書き込みは取り消す。接続は使い
-    /// 回さない）。TLS の上流では見ない（書き込みがセッションを借りている）ので、書き込みの期限の後に応答を読む。
+    /// 回さない）。TLS の上流では、書き込みがセッションを借りているので可読になった印だけを
+    /// 付け、次の書き込みか本文の待ちの前に見る（その書き込みが詰まったままなら、書き込みの期限の後に応答を読む）。
     ///
     /// io_uring で張っていない待ちを張るのは、[`Self::WRITES_BEFORE_ARM`] 回書いた後だけ
     pub(super) async fn beside_write<const PLAIN: bool, F: Future>(
@@ -293,23 +294,35 @@ impl ReplyWatch {
     ) -> Option<F::Output> {
         let mut write = pin!(write);
         #[cfg(veil_rt_uring)]
-        if PLAIN && self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
+        if self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
             self.unwatched_writes += 1;
         }
         std::future::poll_fn(|cx| {
             if let Poll::Ready(r) = write.as_mut().poll(cx) {
                 return Poll::Ready(Some(r));
             }
-            if !PLAIN {
-                return Poll::Pending;
-            }
             #[cfg(veil_rt_uring)]
             if self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
                 return Poll::Pending;
             }
-            self.poll_blocked(fd, cx).map(|()| None)
+            if PLAIN {
+                return self.poll_blocked(fd, cx).map(|()| None);
+            }
+            if matches!(self.state, State::Idle | State::Armed) {
+                self.poll_readable(fd, cx);
+            }
+            Poll::Pending
         })
         .await
+    }
+
+    /// TLS の上流が前の書き込みの間に可読になっていれば、次を書く前に見る。真なら上りを止める
+    #[inline]
+    pub(super) async fn noticed<U: UpstreamSocket>(&mut self, upstream: &mut U) -> bool {
+        if U::PLAIN || self.state != State::Ready {
+            return false;
+        }
+        std::future::poll_fn(|cx| Poll::Ready(self.poll_waiting(upstream, cx).is_ready())).await
     }
 
     /// ソケットの待ち（可読・書き込みの空き）と並べて、平文の上流を見る（splice の経路）。`None` は [`Self::beside_write`] と同じ
@@ -366,6 +379,9 @@ impl<'a, U: UpstreamSocket> WatchedUpstream<'a, U> {
 
 impl<U: UpstreamSocket + AsyncWriter> AsyncWriter for WatchedUpstream<'_, U> {
     async fn write_buf(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        if self.watch.noticed(&mut *self.upstream).await {
+            return (Err(io::ErrorKind::ConnectionAborted.into()), buf);
+        }
         let fd = self.upstream.socket_fd();
         let write = self.upstream.write_buf(buf);
         let written = if U::PLAIN {
