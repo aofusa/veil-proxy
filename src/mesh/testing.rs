@@ -313,13 +313,35 @@ pub(crate) fn h2_upstream(n: usize) -> SocketAddr {
     std::thread::spawn(move || {
         for _ in 0..n {
             let Ok((s, _)) = l.accept() else { return };
-            serve_h2_upstream(s);
+            serve_h2_upstream(s, None);
         }
     });
     addr
 }
 
-fn serve_h2_upstream(mut s: std::net::TcpStream) {
+/// 上流が受けた要求の HEADERS（`名前: 値`。擬似ヘッダを含む。受けた順）
+type SeenFields = Vec<String>;
+
+/// [`h2_upstream`] と同じだが、受けた要求の HEADERS を渡す（B-941: 上流に届く要求の形を見る）
+pub(crate) fn recording_h2_upstream(
+    n: usize,
+) -> (SocketAddr, std::sync::mpsc::Receiver<SeenFields>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..n {
+            let Ok((s, _)) = l.accept() else { return };
+            serve_h2_upstream(s, Some(&tx));
+        }
+    });
+    (addr, rx)
+}
+
+fn serve_h2_upstream(
+    mut s: std::net::TcpStream,
+    seen: Option<&std::sync::mpsc::Sender<SeenFields>>,
+) {
     use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
     use crate::http2::hpack::{HpackDecoder, HpackEncoder};
     use crate::http2::settings::defaults;
@@ -361,6 +383,15 @@ fn serve_h2_upstream(mut s: std::net::TcpStream) {
                 let Ok(fields) = hdec.decode(&header_block) else {
                     return;
                 };
+                if let Some(tx) = seen {
+                    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                    let _ = tx.send(
+                        fields
+                            .iter()
+                            .map(|f| format!("{}: {}", text(&f.name), text(&f.value)))
+                            .collect(),
+                    );
+                }
                 let field = |n: &[u8]| {
                     fields
                         .iter()
