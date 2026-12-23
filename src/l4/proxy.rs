@@ -718,6 +718,11 @@ fn release_pipe(pipe: Pipe) {
     });
 }
 
+/// reactor のビルドで、中継の輪が実行器へ譲るまでに動かす量（`proxy/splice.rs` の `SPLICE_YIELD_BYTES` と同じ値。
+/// B-295・B-857）
+#[cfg(all(target_os = "linux", veil_rt_reactor))]
+const SPLICE_YIELD_BYTES: usize = 1024 * 1024;
+
 /// 1 方向の splice ゼロコピー転送ループ（F-30）。
 ///
 /// `src(socket) → pipe → dst(socket)` の 2 段 splice でカーネル内転送する。ユーザースペースの
@@ -734,6 +739,8 @@ async fn forward_direction_splice(
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
     let mut total = 0usize;
+    #[cfg(veil_rt_reactor)]
+    let mut since_yield = 0usize;
 
     'outer: loop {
         // src が読み取り可能になるまで待つ（アイドルタイムアウト付き）。
@@ -770,6 +777,17 @@ async fn forward_direction_splice(
                 }
             }
             total += n;
+            // B-857: reactor の splice はその場で終わるので、送る側と受ける側が途切れない間は `WouldBlock` が来ず、
+            // タスクが 1 度も `Pending` を返さない。同じワーカーのほかの接続を止めないよう、量で譲る（B-295 と同じ）。
+            // 譲るのはパイプを流し切った後なので、ここで落とされてもパイプに残りは無い。io_uring は完了待ちで譲る
+            #[cfg(veil_rt_reactor)]
+            {
+                since_yield += n;
+                if since_yield >= SPLICE_YIELD_BYTES {
+                    since_yield = 0;
+                    crate::runtime::yield_now().await;
+                }
+            }
         }
     }
 
