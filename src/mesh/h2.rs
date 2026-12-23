@@ -1217,9 +1217,81 @@ async fn to_h1(
     };
     // ここでは再試行しないが、前の試行（HTTP/2 の上流）の後にクラスタの設定が HTTP/1.1 に変わって来ることがある
     let mut left = limits.as_mut().and_then(|l| l.sent(attempt));
-    let head = loop {
+    let mut interim_bytes = 0;
+    let (status, mut headers, len, chunked, mut keep) = loop {
         if let Some(i) = memchr::memmem::find(&rbuf, b"\r\n\r\n") {
-            break rbuf.split_to(i + 4).freeze();
+            let head = rbuf.split_to(i + 4).freeze();
+            let mut hb = [httparse::EMPTY_HEADER; 100];
+            let mut resp = httparse::Response::new(&mut hb);
+            if !matches!(resp.parse(&head), Ok(httparse::Status::Complete(_))) {
+                picked.end(false, true);
+                out.status = 502;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(502, ResponseFlag::None),
+                    is_grpc,
+                    head_req,
+                    &c.hcm,
+                )
+                .await;
+                return out;
+            }
+            let status = resp.code.unwrap_or(502);
+            // 上流の 1xx は捨てて次のヘッダを読む（B-872。HTTP/1.1 の下流の `read_resp_head` と同じ。101 はそのまま）。
+            // 続きは `rbuf` に残っている。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る
+            if (100..200).contains(&status) && status != 101 {
+                interim_bytes += head.len();
+                if interim_bytes <= super::http1::MAX_HEAD_BYTES {
+                    continue;
+                }
+                picked.end(false, true);
+                out.status = 502;
+                out.status = local_after_filters(
+                    tx,
+                    notify,
+                    f,
+                    LocalReply::new(502, ResponseFlag::None),
+                    is_grpc,
+                    head_req,
+                    &c.hcm,
+                )
+                .await;
+                return out;
+            }
+            let mut headers = Vec::with_capacity(resp.headers.len());
+            let mut len: Option<u64> = None;
+            let mut chunked = false;
+            let mut keep = resp.version != Some(0);
+            for h in resp.headers.iter() {
+                let name = h.name.to_ascii_lowercase();
+                match name.as_str() {
+                    "content-length" => {
+                        len = std::str::from_utf8(h.value)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                    }
+                    "transfer-encoding" => {
+                        chunked = h
+                            .value
+                            .windows(7)
+                            .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                    }
+                    "connection" => {
+                        if h.value.windows(5).any(|w| w.eq_ignore_ascii_case(b"close")) {
+                            keep = false;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if super::httpcore::is_hop_by_hop(name.as_bytes()) {
+                    continue;
+                }
+                headers.push((Bytes::from(name), Bytes::copy_from_slice(h.value)));
+            }
+            break (status, headers, len, chunked, keep);
         }
         // B-392: 応答のヘッダは HTTP/1.1 の中継と同じ大きさまで（終わらないヘッダを溜め続けない）
         if rbuf.len() > super::http1::MAX_HEAD_BYTES {
@@ -1271,55 +1343,6 @@ async fn to_h1(
             }
         }
     };
-    let mut hb = [httparse::EMPTY_HEADER; 100];
-    let mut resp = httparse::Response::new(&mut hb);
-    if !matches!(resp.parse(&head), Ok(httparse::Status::Complete(_))) {
-        picked.end(false, true);
-        out.status = 502;
-        out.status = local_after_filters(
-            tx,
-            notify,
-            f,
-            LocalReply::new(502, ResponseFlag::None),
-            is_grpc,
-            head_req,
-            &c.hcm,
-        )
-        .await;
-        return out;
-    }
-    let status = resp.code.unwrap_or(502);
-    let mut headers = Vec::with_capacity(resp.headers.len());
-    let mut len: Option<u64> = None;
-    let mut chunked = false;
-    let mut keep = resp.version != Some(0);
-    for h in resp.headers.iter() {
-        let name = h.name.to_ascii_lowercase();
-        match name.as_str() {
-            "content-length" => {
-                len = std::str::from_utf8(h.value)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-            }
-            "transfer-encoding" => {
-                chunked = h
-                    .value
-                    .windows(7)
-                    .any(|w| w.eq_ignore_ascii_case(b"chunked"))
-            }
-            "connection" => {
-                if h.value.windows(5).any(|w| w.eq_ignore_ascii_case(b"close")) {
-                    keep = false;
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if super::httpcore::is_hop_by_hop(name.as_bytes()) {
-            continue;
-        }
-        headers.push((Bytes::from(name), Bytes::copy_from_slice(h.value)));
-    }
     let ums = started.elapsed().as_millis() as u64;
     out.upstream_ms = Some(ums);
     if let Err(lr) = f.response_filters(status, &mut headers).await {
