@@ -2794,11 +2794,7 @@ impl Http3Handler {
         }
         // 何も送れなかった駆動は印を変えない（枠を使い切った駆動の後は、送ったパケット・読みの終わりの通知で、枠が開く前に
         // もう 1 回回る。そこで下ろすと、次の枠もまたほかの応答が先に取る）
-        if file_sent > 0 {
-            levels.files.first = false;
-        } else if progressed > 0 {
-            levels.files.first = true;
-        }
+        levels.files.first = file_sent == 0 && progressed > 0;
         levels.settle_files();
         self.send_progress += progressed + file_sent;
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）

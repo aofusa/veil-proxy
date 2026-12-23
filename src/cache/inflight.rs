@@ -75,7 +75,7 @@ static STREAM_WHOLE_PER_WORKER: AtomicU64 = AtomicU64::new(UNCACHED_INFLIGHT_MAX
 pub(crate) fn add_stream_workers(n: usize) {
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
     let total = WORKERS.fetch_add(n, Ordering::Relaxed) + n;
-    STREAM_WHOLE_PER_WORKER.store(stream_share(total), Ordering::Relaxed);
+    STREAM_WHOLE_PER_WORKER.store(stream_share(total.min(1)), Ordering::Relaxed);
 }
 
 /// 本体の読み方（F-408）
