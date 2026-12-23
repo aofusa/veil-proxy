@@ -80,7 +80,7 @@ pub(crate) enum TunnelOut {
     },
     #[cfg(feature = "http3")]
     H3 {
-        tx: crate::stream_channel::Sender<crate::http3_stream::RespMsg>,
+        tx: crate::http3_stream::RespSender,
         notify: crate::http3_stream::ConnWaker,
     },
 }
@@ -1272,8 +1272,7 @@ Content-Length: 0\r\nX-Powered-By: php\r\n\r\n";
                 use std::collections::VecDeque;
                 use std::rc::Rc;
                 let (req_tx, req_rx) = crate::stream_channel::channel::<Bytes>(8);
-                let (resp_tx, resp_rx) =
-                    crate::stream_channel::channel::<crate::http3_stream::RespMsg>(8);
+                let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(8);
                 let out = TunnelOut::H3 {
                     tx: resp_tx,
                     notify: crate::http3_stream::ConnWaker::new(
@@ -1335,7 +1334,7 @@ Content-Length: 0\r\nX-Powered-By: php\r\n\r\n";
             )),
         };
         assert_eq!(req(None).client_ip(&out), "192.0.2.7");
-        let (tx, _rx) = crate::stream_channel::channel::<crate::http3_stream::RespMsg>(1);
+        let (tx, _rx) = crate::http3_stream::resp_channel(1);
         let out = TunnelOut::H3 {
             tx,
             notify: crate::http3_stream::ConnWaker::new(

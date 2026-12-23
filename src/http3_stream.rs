@@ -57,6 +57,18 @@ pub(crate) use crate::stream_channel::{
     channel, Notify as H3Notify, Receiver, Sender, TryRecv, TrySendError,
 };
 
+/// 応答のチャネルの送信端（要求のタスク）。上流の待ちの見張り [`UpstreamWatch`] をチャネルと同じ確保に持つ（B-901。
+/// 型を分けるのは HTTP/2 と要求の本文のチャネルを太らせないため）
+pub(crate) type RespSender = Sender<RespMsg, UpstreamWatch>;
+/// 応答のチャネルの受信端（メインループのストリーム）。落とすと、その場で上流の往復を打ち切る
+pub(crate) type RespReceiver = Receiver<RespMsg, UpstreamWatch>;
+
+/// 応答のチャネルを作る
+#[inline]
+pub(crate) fn resp_channel(cap: usize) -> (RespSender, RespReceiver) {
+    crate::stream_channel::channel_with_side(cap)
+}
+
 // ============================================================================
 // F-151: バックエンド通知の per-connection 化
 // ============================================================================
@@ -256,12 +268,180 @@ impl BackendIo {
     }
 
     /// 所有バッファ（`Bytes`）を全量書き込む（部分書き込み・EAGAIN を処理）。
-    async fn write_all(&self, data: Bytes) -> io::Result<()> {
+    /// ソケットが受け取るたびに `watch` へ進みを記す（B-901）
+    async fn write_all(&self, data: Bytes, watch: &UpstreamWatch) -> io::Result<()> {
         match self {
-            BackendIo::Plain(s) => write_all_tcp(s, data).await,
-            BackendIo::Tls(t) => t.write_all(data).await,
+            BackendIo::Plain(s) => write_all_tcp(s, data, watch).await,
+            BackendIo::Tls(t) => t.write_all(data, watch).await,
         }
     }
+}
+
+// ============================================================================
+// 上流の待ちの見張り（B-901）
+// ============================================================================
+
+/// 上流との間で何も進まない時間の上限（秒）。見出しは要求を最後に書いてから、本文は最後の断片から数える
+pub(crate) const UPSTREAM_STALL_SECS: u64 = 30;
+
+/// [`UpstreamWatch::guard`] が往復を打ち切った理由
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitEnd {
+    /// 期限の間、上流との間で何も進まなかった
+    Stalled,
+    /// 応答の受け手（メインループのストリーム）が無くなった = クライアントが去った
+    ClientGone,
+}
+
+/// HTTP/3 の下流 → 上流の 1 要求の待ちの見張り（B-901）。応答のチャネルと同じ確保に在り（[`RespSender`]）、要求のタスクと
+/// メインループが共有する。
+///
+/// 以前は期限を上流の読みの前に比べるだけで、読みの待ちそのものは終わらず（黙った上流でタスクと接続が残る）、期限が応答の
+/// 全体に掛かるので進んでいる長い応答を切った。要求ごとのタイマーは持たない: 往復の側は進んだときに粗い時刻を 1 つ書き、
+/// 期限はメインループの 1 秒ごとの見回り（`check_stalled_bodies`）が確かめる。打ち切りは印を立てて起こすだけで、往復を
+/// 落とすのは [`Self::guard`]。クライアントが去ったことは、受信端が落ちたとき（[`crate::stream_channel::Side`]）に
+/// その場で知らせる。
+///
+/// 進みに数えるのは、上流のソケットが要求のバイトを受け取ったことと、見出しがそろった後に本文が届いたこと。見出しの途中の
+/// バイト・1xx は数えない（見出しがそろうまでの全体を、要求を最後に書いてからの期限で抑える。少しずつ送る上流に延ばさせない）
+#[derive(Default)]
+pub(crate) struct UpstreamWatch {
+    /// 最後に進んだ時刻（[`crate::runtime::time::coarse_now`]）。None は期限を見ない間: 往復の外・見出しがそろう前の、
+    /// 上流のせいでない待ち（要求の本文の続きをクライアントから待つ・自分の期限を持つ接続と握手）・HTTP/2 の上流
+    /// （応答の受け取りごとの期限を持つ）
+    last: Cell<Option<std::time::Instant>>,
+    /// 応答の見出しがそろった
+    head_done: Cell<bool>,
+    /// 打ち切りの印
+    end: Cell<Option<WaitEnd>>,
+    /// 往復を待っているタスク（[`Self::guard`] の間だけ）
+    waker: RefCell<Option<std::task::Waker>>,
+}
+
+impl crate::stream_channel::Side for UpstreamWatch {
+    #[inline]
+    fn receiver_dropped(&self) {
+        self.stop(WaitEnd::ClientGone);
+    }
+}
+
+impl UpstreamWatch {
+    #[inline]
+    fn progress(&self) {
+        self.last.set(Some(crate::runtime::time::coarse_now()));
+    }
+
+    /// HTTP/1.1 の往復を始める（再送も）
+    pub(crate) fn begin(&self) {
+        self.head_done.set(false);
+        self.progress();
+    }
+
+    #[inline]
+    fn head_done(&self) {
+        self.head_done.set(true);
+        self.progress();
+    }
+
+    /// 上流のせいでない待ちに入る。見出しがそろった後は期限を止めない（両方向とも動かない応答を残さない）
+    #[inline]
+    fn pause(&self) {
+        if !self.head_done.get() {
+            self.last.set(None);
+        }
+    }
+
+    #[inline]
+    fn resume(&self) {
+        self.progress();
+    }
+
+    /// 打ち切りの印を立て、往復を待っているタスクを起こす
+    #[inline]
+    pub(crate) fn stop(&self, end: WaitEnd) {
+        self.end.set(Some(end));
+        let waker = self.waker.borrow_mut().take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// メインループの見回り。`limit` の間進んでいなければ往復を打ち切る。`client_slow` は応答のチャネルが満杯のとき:
+    /// 待っているのはクライアントの受け取り（メインループの `send_watch` が見る）なので、数え直す
+    pub(crate) fn check(&self, now: std::time::Instant, limit: Duration, client_slow: bool) {
+        let Some(last) = self.last.get() else {
+            return;
+        };
+        if client_slow {
+            self.last.set(Some(now));
+        } else if now.saturating_duration_since(last) >= limit {
+            self.last.set(None);
+            self.stop(WaitEnd::Stalled);
+        }
+    }
+
+    /// 往復 `run` を進め、打ち切りの印が立ったら理由を返す。その後、呼び出し側は `run` を落とす（上流の接続は `run` の中に
+    /// 在り、落とすと閉じる。プールへ返るのは `run` が終わったときだけ）。タイマーは持たない
+    pub(crate) async fn guard<T>(
+        &self,
+        mut run: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    ) -> Result<T, WaitEnd> {
+        use std::task::Poll;
+        /// 往復の外では期限を見ず、起こす相手も持たない
+        struct Outside<'a>(&'a UpstreamWatch);
+        impl Drop for Outside<'_> {
+            fn drop(&mut self) {
+                self.0.last.set(None);
+                self.0.waker.borrow_mut().take();
+                // 期限の印はその往復だけのもの（この後の 504 は送る）。去ったクライアントは戻らない
+                if self.0.end.get() == Some(WaitEnd::Stalled) {
+                    self.0.end.set(None);
+                }
+            }
+        }
+        let _outside = Outside(self);
+        // 始める前にクライアントが去っていれば、上流へつながない
+        if let Some(end) = self.end.get() {
+            return Err(end);
+        }
+        std::future::poll_fn(|cx| {
+            // 印より先に往復を進める: クライアントが去ったことを往復が自分で知って終われるなら（本文の最初の断片の前で
+            // 切れた要求。上流へは何も書いていない）、つないだ接続をプールへ返せる（B-616）
+            if let Poll::Ready(r) = run.as_mut().poll(cx) {
+                return Poll::Ready(Ok(r));
+            }
+            if let Some(end) = self.end.get() {
+                return Poll::Ready(Err(end));
+            }
+            let mut waker = self.waker.borrow_mut();
+            if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// 自分の期限を持つ上流の往復（HTTP/2 の上流の溜める経路）を、クライアントが去ったら打ち切る（`ConnectionAborted`）
+    #[cfg(feature = "http2")]
+    pub(crate) async fn until_client_gone<T>(
+        &self,
+        run: impl std::future::Future<Output = T>,
+    ) -> io::Result<T> {
+        let run = std::pin::pin!(run);
+        let ended = self.guard(run).await;
+        ended.map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
+}
+
+/// 上流が期限の間進まなかった要求の記録（相手が要求ごとに起こせるので間引く）
+#[cold]
+fn log_upstream_stalled() {
+    crate::logging::log_throttled!(
+        warn,
+        "[HTTP/3] upstream made no progress for {} seconds; closing the connection to it",
+        UPSTREAM_STALL_SECS
+    );
 }
 
 /// TLS バックエンドの全二重ラッパー（F-44）。
@@ -511,10 +691,10 @@ impl TlsBackend {
     }
 
     /// 平文を全量書き込む（rustls で暗号化し TLS レコードを全て送出する）。
-    async fn write_all(&self, data: Bytes) -> io::Result<()> {
+    async fn write_all(&self, data: Bytes, watch: &UpstreamWatch) -> io::Result<()> {
         let cell = match &self.session {
             // kTLS 移行済み: カーネルが暗号化するため生ソケット write でよい。
-            None => return write_all_tcp(&self.inner, data).await,
+            None => return write_all_tcp(&self.inner, data, watch).await,
             Some(c) => c,
         };
         let mut off = 0;
@@ -526,7 +706,7 @@ impl TlsBackend {
             };
             off += n;
             // rustls 内部バッファ（既定 64KB）を溢れさせないよう都度フラッシュする。
-            self.flush_tls(cell).await?;
+            self.flush_tls(cell, watch).await?;
             if n == 0 {
                 // フラッシュ後も 1 バイトも受け付けない = 進捗なし。
                 return Err(io::Error::new(
@@ -535,11 +715,15 @@ impl TlsBackend {
                 ));
             }
         }
-        self.flush_tls(cell).await
+        self.flush_tls(cell, watch).await
     }
 
     /// rustls が送出待ちの TLS レコードを全てソケットへ書き出す。
-    async fn flush_tls(&self, cell: &RefCell<rustls::ClientConnection>) -> io::Result<()> {
+    async fn flush_tls(
+        &self,
+        cell: &RefCell<rustls::ClientConnection>,
+        watch: &UpstreamWatch,
+    ) -> io::Result<()> {
         let fd = self.inner.as_raw_fd();
         while cell.borrow().wants_write() {
             // 生の書き込みも、上流が遅れずに受け取る間は待たないので、1 塊ごとに数える（B-900。読みと同じ）。塊を取り出す前
@@ -571,7 +755,10 @@ impl TlsBackend {
                             "backend TLS write returned 0",
                         ));
                     }
-                    Ok(n) => written += n,
+                    Ok(n) => {
+                        written += n;
+                        watch.progress();
+                    }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         if let Err(e) = self.inner.writable().await {
                             self.write_scratch.replace(out);
@@ -854,7 +1041,7 @@ pub(crate) struct BackendTaskParams {
 /// 自分の `server` はメインループが当てる（中継の応答と同じ）
 async fn send_stale(
     cache: &RefCell<Option<Box<crate::metrics::CacheSaveContext>>>,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     no_response_body: bool,
 ) -> bool {
@@ -869,7 +1056,7 @@ async fn send_stale(
 /// [`send_stale`] の当たりを head と本文で送る
 async fn send_stale_hit(
     hit: crate::proxy::cache_lookup::CacheHit,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     no_response_body: bool,
 ) -> bool {
@@ -935,7 +1122,7 @@ pub(crate) struct H2Upstream {
 /// 閉じ込めて `Rc<dyn Fn>` として配布する（クロージャは HTTP/3 ワーカースレッドごとに
 /// 1 回だけ作られ、spawn 呼び出しは動的ディスパッチ 1 回 + プールスロット再利用のみ）。
 pub(crate) type BackendSpawner =
-    Rc<dyn Fn(BackendTaskParams, Receiver<Bytes>, Sender<RespMsg>, ConnWaker)>;
+    Rc<dyn Fn(BackendTaskParams, Receiver<Bytes>, RespSender, ConnWaker)>;
 
 /// HTTP/3 ワーカースレッド用のバックエンドタスクスポーナを作成する。
 pub(crate) fn backend_task_spawner() -> BackendSpawner {
@@ -1047,36 +1234,29 @@ enum RespEnd {
 async fn backend_task(
     mut params: BackendTaskParams,
     req_body_rx: Receiver<Bytes>,
-    resp_tx: Sender<RespMsg>,
+    resp_tx: RespSender,
     notify: ConnWaker,
 ) {
     params.server.acquire();
     let resilience_start = crate::runtime::time::coarse_now();
-    #[cfg(feature = "http2")]
-    let outcome = if params.h2.is_some() {
-        if params.use_tls {
-            // F-175: HTTPS 上流は ALPN で HTTP/2 を試し、HTTP/1.1 なら従来の経路へ。
-            match open_h2_tls(&params).await {
-                Ok(Some(stream)) => {
-                    relay_h2_stream(&params, stream, &req_body_rx, &resp_tx, &notify).await
-                }
-                Ok(None) => {
-                    let mut head = ReqHead::Raw(std::mem::take(&mut params.request_head));
-                    run_backend_task(&params, &mut head, &req_body_rx, &resp_tx, &notify).await
-                }
-                Err(status) => Err(status),
-            }
-        } else {
-            run_h2_task(&params, &req_body_rx, &resp_tx, &notify).await
-        }
-    } else {
-        let mut head = ReqHead::Raw(std::mem::take(&mut params.request_head));
-        run_backend_task(&params, &mut head, &req_body_rx, &resp_tx, &notify).await
-    };
-    #[cfg(not(feature = "http2"))]
+    let head = ReqHead::Raw(std::mem::take(&mut params.request_head));
+    let watch = resp_tx.side();
     let outcome = {
-        let mut head = ReqHead::Raw(std::mem::take(&mut params.request_head));
-        run_backend_task(&params, &mut head, &req_body_rx, &resp_tx, &notify).await
+        // 打ち切った往復は、このブロックを出るときに落ちる（上流の接続・HTTP/2 のストリームはその中に在り、ここで閉じる・
+        // 取り消す。B-901）
+        let run = std::pin::pin!(relay_task(&params, head, &req_body_rx, &resp_tx, &notify));
+        let ended = watch.guard(run).await;
+        match ended {
+            Ok(outcome) => outcome,
+            Err(WaitEnd::Stalled) => {
+                log_upstream_stalled();
+                Err(504)
+            }
+            // クライアントが去った。応答の見出しを受けていれば、送れずに終えたときと同じくそのステータスで記録し、
+            // 受けていなければ上流の成否に数えない（B-651）
+            Err(WaitEnd::ClientGone) if params.resp_status.get() != 0 => Ok(()),
+            Err(WaitEnd::ClientGone) => Err(0),
+        }
     };
     params.server.release();
     if let Some(group) = &params.resilience {
@@ -1101,11 +1281,35 @@ async fn backend_task(
         // head 送出前のエラーはそのステータスで応答し、送出後のエラーはメインループが
         // ストリームをリセットする（切り詰めた本文を fin で閉じて成功に見せない）。
         if !replaced {
-            let _ = resp_tx.send(RespMsg::Error { status }).await;
+            // B-901: 応答をもう送らないストリームのチャネルが満杯なら、空くのを待ち続けない（見回りが打ち切る）。
+            // 受け手が去っていれば送らない
+            let send = std::pin::pin!(resp_tx.send(RespMsg::Error { status }));
+            let _ = watch.guard(send).await;
         }
     }
     // resp_tx / req_body_rx はここで drop → メインループへ fin（EOF）伝播。
     notify.notify();
+}
+
+/// 上流の種類に合わせた往復（[`backend_task`] が見張りで包む）
+async fn relay_task(
+    params: &BackendTaskParams,
+    mut head: ReqHead,
+    req_body_rx: &Receiver<Bytes>,
+    resp_tx: &RespSender,
+    notify: &ConnWaker,
+) -> Result<(), u16> {
+    #[cfg(feature = "http2")]
+    if params.h2.is_some() {
+        if !params.use_tls {
+            return run_h2_task(params, req_body_rx, resp_tx, notify).await;
+        }
+        // F-175: HTTPS 上流は ALPN で HTTP/2 を試し、HTTP/1.1 なら従来の経路へ。
+        if let Some(stream) = open_h2_tls(params).await? {
+            return relay_h2_stream(params, stream, req_body_rx, resp_tx, notify).await;
+        }
+    }
+    run_backend_task(params, &mut head, req_body_rx, resp_tx, notify).await
 }
 
 /// F-171: HTTP/2 上流（多重化接続のストリーム）との全二重中継。
@@ -1119,7 +1323,7 @@ async fn backend_task(
 async fn run_h2_task(
     params: &BackendTaskParams,
     req_body_rx: &Receiver<Bytes>,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
 ) -> Result<(), u16> {
     use crate::http2::upstream_mux::open_h2c;
@@ -1189,7 +1393,7 @@ async fn relay_h2_stream(
     params: &BackendTaskParams,
     mut stream: crate::http2::upstream_mux::UpStream,
     req_body_rx: &Receiver<Bytes>,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
 ) -> Result<(), u16> {
     use crate::http2::upstream_mux::UpResp;
@@ -1376,7 +1580,7 @@ async fn h2_relay_compressed(
     enc: AcceptedEncoding,
     compression: &CompressionConfig,
     read_timeout: Duration,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
 ) -> Result<(), u16> {
     use crate::http2::upstream_mux::UpResp;
     let mut body: Vec<u8> = Vec::new();
@@ -1497,7 +1701,7 @@ async fn run_backend_task(
     params: &BackendTaskParams,
     head: &mut ReqHead,
     req_body_rx: &Receiver<Bytes>,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
 ) -> Result<(), u16> {
     let target = &params.server.target;
@@ -1509,12 +1713,20 @@ async fn run_backend_task(
         crate::http_utils::PoolKeyStr::plain_addr(addr)
     };
 
+    let watch = resp_tx.side();
     let mut pooled = h3_pool_get(pool_key.as_str());
     loop {
         let reused = pooled.is_some();
+        watch.begin();
         let backend = match pooled.take() {
             Some(b) => b,
-            None => connect_backend(params, addr).await?,
+            None => {
+                // 接続と握手は自分の期限を持つ
+                watch.pause();
+                let backend = connect_backend(params, addr).await?;
+                watch.resume();
+                backend
+            }
         };
         let before_head = Cell::new(true);
         let result = exchange(
@@ -1525,6 +1737,7 @@ async fn run_backend_task(
             resp_tx,
             notify,
             &before_head,
+            watch,
         )
         .await;
         match result {
@@ -1578,9 +1791,10 @@ async fn exchange(
     params: &BackendTaskParams,
     head: &mut ReqHead,
     req_body_rx: &Receiver<Bytes>,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     before_head: &Cell<bool>,
+    watch: &UpstreamWatch,
 ) -> Result<RespEnd, u16> {
     // --- リクエスト head + ボディフレーミングの確定 ---
     // `request_head` は末尾空行なし・ボディフレーミングなし（B-104 で `Connection: close` は外した）。
@@ -1588,7 +1802,10 @@ async fn exchange(
     // ため、ボディのない GET でも `more_frames=true`）。そこで **最初のボディ断片が実際に届くか**
     // を見てから framing を確定する: 届けば `Transfer-Encoding: chunked`、届かなければボディなし。
     let first_chunk = if params.has_request_body {
-        req_body_rx.recv().await
+        watch.pause();
+        let first = req_body_rx.recv().await;
+        watch.resume();
+        first
     } else {
         None
     };
@@ -1605,7 +1822,7 @@ async fn exchange(
             backend,
             &params.compression,
             params.client_encoding,
-            params.timeout_secs,
+            watch,
             params.no_response_body,
             resp_tx,
             notify,
@@ -1624,11 +1841,11 @@ async fn exchange(
                 ReqHead::NoBody(b) => b[..b.len().saturating_sub(2)].to_vec(),
             };
             raw.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
-            if let Err(e) = backend.write_all(Bytes::from(raw)).await {
+            if let Err(e) = backend.write_all(Bytes::from(raw), watch).await {
                 warn!("[HTTP/3] streaming backend head write error: {}", e);
                 return Err(502);
             }
-            if let Err(e) = send_backend_chunk(backend, first).await {
+            if let Err(e) = send_backend_chunk(backend, first, watch).await {
                 warn!("[HTTP/3] streaming backend body write error: {}", e);
                 return Err(502);
             }
@@ -1649,9 +1866,14 @@ async fn exchange(
             // 打ち切ってよい（バックエンドが応答を完結させた = 残りボディは不要）。
             let upload = async {
                 // クライアント側 END_STREAM（送信端 drop / 明示クローズ）まで逐次転送。
-                while let Some(chunk) = req_body_rx.recv().await {
+                loop {
+                    // クライアントの本文を待つ間は、上流の見出しの期限を止める（本文の受信の期限はメインループが見る）
+                    watch.pause();
+                    let chunk = req_body_rx.recv().await;
+                    watch.resume();
+                    let Some(chunk) = chunk else { break };
                     // 書き込み完了まで次フレームを読まない（バックプレッシャ）。
-                    send_backend_chunk(backend, chunk).await?;
+                    send_backend_chunk(backend, chunk, watch).await?;
                     notify.notify();
                 }
                 // B-277: fin の前に切れた（ストリームのリセット・切断・上限超過）本文に終端チャンクを送ると、
@@ -1660,7 +1882,9 @@ async fn exchange(
                     return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
                 }
                 // 終端チャンク。
-                backend.write_all(Bytes::from_static(b"0\r\n\r\n")).await?;
+                backend
+                    .write_all(Bytes::from_static(b"0\r\n\r\n"), watch)
+                    .await?;
                 Ok::<(), io::Error>(())
             };
             let respond = respond(backend);
@@ -1707,7 +1931,7 @@ async fn exchange(
                 ReqHead::NoBody(b) => b,
             };
             *head = ReqHead::NoBody(bytes.clone());
-            if let Err(e) = backend.write_all(bytes).await {
+            if let Err(e) = backend.write_all(bytes, watch).await {
                 warn!("[HTTP/3] streaming backend head write error: {}", e);
                 return Err(502);
             }
@@ -1725,9 +1949,9 @@ async fn stream_response(
     backend: &BackendIo,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
-    timeout_secs: u64,
+    watch: &UpstreamWatch,
     no_response_body: bool,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     before_head: &Cell<bool>,
     resp_status: &Cell<u16>,
@@ -1740,14 +1964,10 @@ async fn stream_response(
     // 以前は要求ごとに 32 KiB をゼロで埋めていた）
     let mut read_buf: Vec<u8> = Vec::with_capacity(RESP_READ_CHUNK);
     let mut head_buf: Vec<u8> = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
 
     // --- ヘッダ終端まで読む ---
     let header_end;
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(504);
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -1776,6 +1996,7 @@ async fn stream_response(
         }
     }
 
+    watch.head_done();
     let status = parse_status_code(&head_buf[..header_end]).unwrap_or(502);
     let mut parsed = parse_response_headers(&head_buf[..header_end]);
     if parsed.framing_invalid {
@@ -1825,7 +2046,7 @@ async fn stream_response(
             read_buf,
             enc,
             compression,
-            deadline,
+            watch,
             resp_tx,
         )
         .await?
@@ -1867,18 +2088,16 @@ async fn stream_response(
         match framing {
             Framing::Length(total) => {
                 stream_body_length(
-                    backend, leftover, read_buf, total, deadline, resp_tx, notify, cache,
+                    backend, leftover, read_buf, total, watch, resp_tx, notify, cache,
                 )
                 .await?
             }
             Framing::Chunked => {
-                stream_body_chunked(
-                    backend, leftover, read_buf, deadline, resp_tx, notify, cache,
-                )
-                .await?
+                stream_body_chunked(backend, leftover, read_buf, watch, resp_tx, notify, cache)
+                    .await?
             }
             Framing::Eof => {
-                stream_body_eof(backend, leftover, read_buf, deadline, resp_tx, notify).await?
+                stream_body_eof(backend, leftover, read_buf, watch, resp_tx, notify).await?
             }
         }
     };
@@ -1892,8 +2111,8 @@ async fn stream_body_length(
     leftover: Bytes,
     mut read_buf: Vec<u8>,
     total: usize,
-    deadline: std::time::Instant,
-    resp_tx: &Sender<RespMsg>,
+    watch: &UpstreamWatch,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     cache: &RefCell<Option<Box<crate::metrics::CacheSaveContext>>>,
 ) -> Result<RespEnd, u16> {
@@ -1909,11 +2128,6 @@ async fn stream_body_length(
         sent += take;
     }
     while sent < total {
-        if std::time::Instant::now() >= deadline {
-            // head 送出済み: 短い本文を正常終了（fin）で閉じるとクライアントは切り詰められた
-            // 応答を成功と誤認する。Err を返してストリームをリセットさせる。
-            return Err(504);
-        }
         // 残りの長さ + 1 の容量で読む（読めた分をそのまま渡せる。+1 は宣言長を超えて届いたバイトを見つけるため）
         ensure_read_capacity(&mut read_buf, (total - sent).min(RESP_READ_CHUNK - 1) + 1);
         let (res, buf) = backend.read_into(read_buf).await;
@@ -1927,6 +2141,7 @@ async fn stream_body_length(
                 return Err(502);
             }
             Ok(n) => {
+                watch.progress();
                 let take = n.min(total - sent);
                 overrun |= n > take;
                 let chunk = capture_body(cache, take_read_chunk(&mut read_buf, n, take));
@@ -1966,8 +2181,8 @@ async fn stream_body_chunked(
     backend: &BackendIo,
     leftover: Bytes,
     mut read_buf: Vec<u8>,
-    deadline: std::time::Instant,
-    resp_tx: &Sender<RespMsg>,
+    watch: &UpstreamWatch,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     cache: &RefCell<Option<Box<crate::metrics::CacheSaveContext>>>,
 ) -> Result<RespEnd, u16> {
@@ -1988,9 +2203,6 @@ async fn stream_body_chunked(
     }
 
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(504); // head 送出済み → リセット（切り詰めを成功に見せない）
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -2001,6 +2213,7 @@ async fn stream_body_chunked(
                 return Err(502);
             }
             Ok(n) => {
+                watch.progress();
                 // read_buf の先頭 n バイトを Bytes 化してデコード（span はこの Bytes のスライス）。
                 let data = take_read_chunk(&mut read_buf, n, n);
                 match drain_chunked(&mut decoder, &data, resp_tx, notify, cache).await {
@@ -2034,7 +2247,7 @@ fn reuse_if(exact: bool) -> RespEnd {
 async fn drain_chunked(
     decoder: &mut crate::http_utils::ChunkedDecoder,
     data: &Bytes,
-    resp_tx: &Sender<RespMsg>,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
     cache: &RefCell<Option<Box<crate::metrics::CacheSaveContext>>>,
 ) -> ChunkedProgress {
@@ -2067,17 +2280,14 @@ async fn stream_body_eof(
     backend: &BackendIo,
     leftover: Bytes,
     mut read_buf: Vec<u8>,
-    deadline: std::time::Instant,
-    resp_tx: &Sender<RespMsg>,
+    watch: &UpstreamWatch,
+    resp_tx: &RespSender,
     notify: &ConnWaker,
 ) -> Result<RespEnd, u16> {
     if !leftover.is_empty() && send_body_bytes(resp_tx, notify, leftover).await.is_err() {
         return Ok(RespEnd::Close);
     }
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(504); // head 送出済み → リセット
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -2092,6 +2302,7 @@ async fn stream_body_eof(
                 return Err(502);
             }
             Ok(n) => {
+                watch.progress();
                 let chunk = take_read_chunk(&mut read_buf, n, n);
                 if send_body_bytes(resp_tx, notify, chunk).await.is_err() {
                     return Ok(RespEnd::Close);
@@ -2117,8 +2328,8 @@ async fn stream_response_compressed(
     mut read_buf: Vec<u8>,
     enc: AcceptedEncoding,
     compression: &CompressionConfig,
-    deadline: std::time::Instant,
-    resp_tx: &Sender<RespMsg>,
+    watch: &UpstreamWatch,
+    resp_tx: &RespSender,
 ) -> Result<RespEnd, u16> {
     // ボディ全体を読み取る（圧縮に必要）。
     let mut body: Vec<u8> = Vec::with_capacity(leftover.len().max(RESP_READ_CHUNK));
@@ -2136,10 +2347,6 @@ async fn stream_response_compressed(
         decoder.as_ref().map(|d| d.is_complete()).unwrap_or(false) || remaining == Some(0);
 
     while !done {
-        if std::time::Instant::now() >= deadline {
-            // head 未送出なので 504 をそのまま返せる（欠けた本文を圧縮して返さない）。
-            return Err(504);
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -2155,6 +2362,7 @@ async fn stream_response_compressed(
                 break;
             }
             Ok(n) => {
+                watch.progress();
                 // B-281: 溜める上限を超えたら打ち切る（長さ不明・chunked の応答）
                 if body.len() + n > crate::pool::MAX_COLLECTED_RESPONSE_BODY {
                     warn!("[HTTP/3] upstream response body exceeds the buffering limit");
@@ -2273,9 +2481,33 @@ pub(crate) struct BufferedResponse {
 /// 同期 TLS で接続し、5ms 刻みでポーリングしていた。
 /// F-177: 再利用した接続が応答の 1 バイト目より前に失敗し、要求が冪等なら、要求全体を
 /// 保持しているので新規接続で 1 回だけ再送する。
+/// B-901: 上流が [`UPSTREAM_STALL_SECS`] の間進まなければ `TimedOut`、クライアントが去れば `ConnectionAborted` で終え、
+/// 上流の接続を閉じる（`watch` は応答のチャネルの見張り）。
 pub(crate) async fn exchange_buffered(
     cfg: &BufferedExchange<'_>,
     request: Bytes,
+    watch: &UpstreamWatch,
+) -> io::Result<BufferedResponse> {
+    let run = std::pin::pin!(run_buffered_exchange(cfg, request, watch));
+    let ended = watch.guard(run).await;
+    match ended {
+        Ok(result) => result,
+        Err(WaitEnd::Stalled) => {
+            log_upstream_stalled();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "backend response timeout",
+            ))
+        }
+        Err(WaitEnd::ClientGone) => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+    }
+}
+
+/// [`exchange_buffered`] の往復（接続・再送を含む）
+async fn run_buffered_exchange(
+    cfg: &BufferedExchange<'_>,
+    request: Bytes,
+    watch: &UpstreamWatch,
 ) -> io::Result<BufferedResponse> {
     let target = cfg.target;
     let addr = target.conn_addr();
@@ -2290,28 +2522,39 @@ pub(crate) async fn exchange_buffered(
     let mut pooled = h3_pool_get(pool_key.as_str());
     loop {
         let reused = pooled.is_some();
+        watch.begin();
         let backend = match pooled.take() {
             Some(b) => b,
             None => {
-                connect_backend_io(addr, cfg.timeout_secs, target.use_tls, sni, cfg.tls_profile)
-                    .await
-                    .map_err(|status| {
-                        io::Error::new(
-                            if status == 504 {
-                                io::ErrorKind::TimedOut
-                            } else {
-                                io::ErrorKind::ConnectionRefused
-                            },
-                            "backend connect failed",
-                        )
-                    })?
+                // 接続と握手は自分の期限を持つ
+                watch.pause();
+                let backend = connect_backend_io(
+                    addr,
+                    cfg.timeout_secs,
+                    target.use_tls,
+                    sni,
+                    cfg.tls_profile,
+                )
+                .await
+                .map_err(|status| {
+                    io::Error::new(
+                        if status == 504 {
+                            io::ErrorKind::TimedOut
+                        } else {
+                            io::ErrorKind::ConnectionRefused
+                        },
+                        "backend connect failed",
+                    )
+                })?;
+                watch.resume();
+                backend
             }
         };
         let mut got_response_bytes = false;
         let result = buffered_round_trip(
             &backend,
             request.clone(),
-            cfg.timeout_secs,
+            watch,
             cfg.no_response_body,
             &mut got_response_bytes,
         )
@@ -2343,29 +2586,16 @@ pub(crate) async fn exchange_buffered(
 async fn buffered_round_trip(
     backend: &BackendIo,
     request: Bytes,
-    timeout_secs: u64,
+    watch: &UpstreamWatch,
     no_response_body: bool,
     got_response_bytes: &mut bool,
 ) -> io::Result<(BufferedResponse, RespEnd)> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "backend response timeout");
-    match crate::runtime::time::timeout(
-        Duration::from_secs(timeout_secs),
-        backend.write_all(request),
-    )
-    .await
-    {
-        Ok(r) => r?,
-        Err(_) => return Err(timed_out()),
-    }
+    backend.write_all(request, watch).await?;
 
     // ゼロで埋めない読み取りバッファ（`stream_response` と同じ）
     let mut read_buf: Vec<u8> = Vec::with_capacity(RESP_READ_CHUNK);
     let mut head_buf: Vec<u8> = Vec::new();
     let header_end = loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(timed_out());
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -2393,6 +2623,7 @@ async fn buffered_round_trip(
         }
     };
 
+    watch.head_done();
     let status = parse_status_code(&head_buf[..header_end]).unwrap_or(502);
     let mut parsed = parse_response_headers(&head_buf[..header_end]);
     if parsed.framing_invalid {
@@ -2430,9 +2661,6 @@ async fn buffered_round_trip(
     let mut done =
         decoder.as_ref().map(|d| d.is_complete()).unwrap_or(false) || remaining == Some(0);
     while !done {
-        if std::time::Instant::now() >= deadline {
-            return Err(timed_out());
-        }
         ensure_read_capacity(&mut read_buf, RESP_READ_CHUNK);
         let (res, buf) = backend.read_into(read_buf).await;
         read_buf = buf;
@@ -2446,6 +2674,7 @@ async fn buffered_round_trip(
                 ))
             }
             Ok(n) => {
+                watch.progress();
                 // B-281: 溜める上限を超えたら打ち切る（長さ不明・chunked の応答）
                 if body.len() + n > crate::pool::MAX_COLLECTED_RESPONSE_BODY {
                     return Err(io::Error::new(
@@ -2542,11 +2771,7 @@ fn take_read_chunk(read_buf: &mut Vec<u8>, n: usize, take: usize) -> Bytes {
 
 /// ボディ断片をレスポンスチャネルへ送る（送出後にメインループへ通知）。
 #[inline]
-async fn send_body_bytes(
-    resp_tx: &Sender<RespMsg>,
-    notify: &ConnWaker,
-    chunk: Bytes,
-) -> Result<(), ()> {
+async fn send_body_bytes(resp_tx: &RespSender, notify: &ConnWaker, chunk: Bytes) -> Result<(), ()> {
     resp_tx.send(RespMsg::Body(chunk)).await.map_err(|_| ())?;
     notify.notify();
     Ok(())
@@ -2574,7 +2799,11 @@ async fn read_tcp(backend: &TcpStream, mut buf: Vec<u8>) -> (io::Result<usize>, 
 ///
 /// EAGAIN 時は POLL_ADD（`writable()`）で書き込み可能を待ってからリトライする。**ビジー
 /// スピンしない**（大容量チャンクで送信バッファが埋まってもメインループを starve させない）。
-async fn write_all_tcp(backend: &TcpStream, mut buf: Bytes) -> io::Result<()> {
+async fn write_all_tcp(
+    backend: &TcpStream,
+    mut buf: Bytes,
+    watch: &UpstreamWatch,
+) -> io::Result<()> {
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
@@ -2586,8 +2815,12 @@ async fn write_all_tcp(backend: &TcpStream, mut buf: Bytes) -> io::Result<()> {
                     "backend write returned 0",
                 ))
             }
-            Ok(n) if n >= len => return Ok(()),
+            Ok(n) if n >= len => {
+                watch.progress();
+                return Ok(());
+            }
             Ok(n) => {
+                watch.progress();
                 let mut b = returned;
                 b.advance(n);
                 buf = b;
@@ -2606,15 +2839,21 @@ async fn write_all_tcp(backend: &TcpStream, mut buf: Bytes) -> io::Result<()> {
 ///
 /// チャンクサイズ行と終端 CRLF のみ小バッファを確保し、**ペイロード本体は受信フレームの
 /// 所有バッファ（`Bytes`）をそのまま書き込む（ゼロコピー）**。
-async fn send_backend_chunk(backend: &BackendIo, data: Bytes) -> io::Result<()> {
+async fn send_backend_chunk(
+    backend: &BackendIo,
+    data: Bytes,
+    watch: &UpstreamWatch,
+) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
     let mut header = Vec::with_capacity(18);
     crate::http_utils::push_chunk_size_line(&mut header, data.len());
-    backend.write_all(Bytes::from(header)).await?;
-    backend.write_all(data).await?;
-    backend.write_all(Bytes::from_static(b"\r\n")).await?;
+    backend.write_all(Bytes::from(header), watch).await?;
+    backend.write_all(data, watch).await?;
+    backend
+        .write_all(Bytes::from_static(b"\r\n"), watch)
+        .await?;
     Ok(())
 }
 
@@ -3052,7 +3291,7 @@ mod tests {
             let r: Result<(), String> = crate::runtime::block_on(async move {
                 // `Closing::Reset` の相手が読まずに閉じるもの
                 backend
-                    .write_all(Bytes::from_static(b"unread"))
+                    .write_all(Bytes::from_static(b"unread"), &UpstreamWatch::default())
                     .await
                     .expect("write");
                 let want = peer.send_data();
@@ -3087,6 +3326,178 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-901: `run` を応答のチャネルの見張りで包み、200ms の後に `act`（メインループの代わり）を呼ぶ。`run` の終わり方
+    fn b901_guard<T: 'static>(
+        run: impl FnOnce(Rc<RespSender>) -> std::pin::Pin<Box<dyn std::future::Future<Output = T>>>,
+        act: impl FnOnce(RespReceiver) -> Option<RespReceiver> + 'static,
+    ) -> Result<T, WaitEnd> {
+        let (tx, rx) = resp_channel(1);
+        let tx = Rc::new(tx);
+        let run = run(tx.clone());
+        // 落とさなかった受信端は往復の終わりまで残す
+        let kept = Rc::new(RefCell::new(None));
+        let keep = kept.clone();
+        crate::runtime::block_on(async move {
+            let run = std::pin::pin!(run);
+            crate::runtime::spawn(async move {
+                crate::runtime::time::sleep(Duration::from_millis(200)).await;
+                *keep.borrow_mut() = act(rx);
+            });
+            let end =
+                crate::runtime::time::timeout(Duration::from_secs(10), tx.side().guard(run)).await;
+            drop(kept);
+            end.expect("the exchange was not woken")
+        })
+    }
+
+    /// B-901: 応答の受信端が落ちると、何かを待っている往復はその場で起きて打ち切られる
+    #[test]
+    fn b901_dropping_the_receiver_ends_the_exchange_at_once() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let start = std::time::Instant::now();
+        let end = b901_guard::<()>(
+            |_| Box::pin(std::future::pending()),
+            |rx| {
+                drop(rx);
+                None
+            },
+        );
+        assert_eq!(end, Err(WaitEnd::ClientGone));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        // 往復を始める前に去っていれば、始めない
+        let (tx, rx) = resp_channel(1);
+        drop(rx);
+        let end = crate::runtime::block_on(async move {
+            let run = std::pin::pin!(async { panic!("polled after the client left") });
+            let end: Result<(), _> = tx.side().guard(run).await;
+            end
+        });
+        assert_eq!(end, Err(WaitEnd::ClientGone));
+    }
+
+    /// B-901: 期限で打ち切った後の応答（504）は送れる。去ったクライアントへの送りは始めない
+    #[test]
+    fn b901_the_error_after_a_stall_can_be_sent() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        for (end, sent) in [(WaitEnd::Stalled, true), (WaitEnd::ClientGone, false)] {
+            let (tx, rx) = resp_channel(1);
+            {
+                let run = std::pin::pin!(std::future::pending::<()>());
+                let mut guard = std::pin::pin!(tx.side().guard(run));
+                assert!(guard.as_mut().poll(&mut cx).is_pending());
+                rx.side().stop(end);
+                assert_eq!(guard.as_mut().poll(&mut cx), Poll::Ready(Err(end)));
+            }
+            let send = std::pin::pin!(tx.send(RespMsg::Error { status: 504 }));
+            let sending = std::pin::pin!(tx.side().guard(send)).poll(&mut cx);
+            assert_eq!(matches!(sending, Poll::Ready(Ok(Ok(())))), sent, "{end:?}");
+            assert_eq!(matches!(rx.try_recv(), TryRecv::Item(_)), sent, "{end:?}");
+        }
+    }
+
+    /// B-901・B-616: クライアントが去ったことを往復が自分で知って終われるなら、打ち切らずにその結果を返す（つないだ接続を
+    /// プールへ返せる）
+    #[test]
+    fn b901_an_exchange_that_ends_by_itself_is_not_cut_off() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (req_tx, req_rx) = channel::<Bytes>(1);
+        let end = b901_guard(
+            |_| Box::pin(async move { req_rx.recv().await.is_none() && req_rx.is_cut_off() }),
+            |rx| {
+                // メインループはストリームを捨てると、要求の送信端も一緒に落とす
+                drop(rx);
+                drop(req_tx);
+                None
+            },
+        );
+        assert_eq!(end, Ok(true));
+    }
+
+    /// B-901: 期限が数えるのは上流のせいの待ちだけ（見回りの時刻を渡して確かめる。時刻は待たない）
+    #[test]
+    fn b901_watch_counts_only_waits_on_the_upstream() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const LIMIT: Duration = Duration::from_secs(UPSTREAM_STALL_SECS);
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            /// 要求を書いた後、何も進まない
+            Silent,
+            /// 往復の外（HTTP/2 の上流・始める前）
+            Outside,
+            /// 見出しの前に、クライアントの本文の続き・接続を待つ
+            Paused,
+            /// 見出しの後の、両方向とも動かない待ち
+            PausedAfterHead,
+            /// 再送は見出しの前からやり直す
+            PausedAfterRetry,
+            /// 応答のチャネルが満杯
+            ClientSlow,
+        }
+        for (case, stalls) in [
+            (Case::Silent, true),
+            (Case::Outside, false),
+            (Case::Paused, false),
+            (Case::PausedAfterHead, true),
+            (Case::PausedAfterRetry, false),
+            (Case::ClientSlow, false),
+        ] {
+            let end = b901_guard(
+                move |tx| {
+                    Box::pin(async move {
+                        let watch = tx.side();
+                        if !matches!(case, Case::Outside) {
+                            watch.begin();
+                        }
+                        match case {
+                            Case::Silent | Case::Outside | Case::ClientSlow => {}
+                            Case::Paused => watch.pause(),
+                            Case::PausedAfterHead => {
+                                watch.head_done();
+                                watch.pause();
+                            }
+                            Case::PausedAfterRetry => {
+                                watch.head_done();
+                                watch.begin();
+                                watch.pause();
+                            }
+                        }
+                        crate::runtime::time::sleep(Duration::from_millis(600)).await;
+                    })
+                },
+                move |rx| {
+                    let slow = matches!(case, Case::ClientSlow);
+                    let now = std::time::Instant::now();
+                    // 期限の手前では打ち切らない
+                    rx.side().check(now + LIMIT / 2, LIMIT, slow);
+                    assert_eq!(rx.side().end.get(), None, "{case:?}");
+                    rx.side().check(now + LIMIT, LIMIT, slow);
+                    Some(rx)
+                },
+            );
+            let expected = if stalls {
+                Err(WaitEnd::Stalled)
+            } else {
+                Ok(())
+            };
+            assert_eq!(end, expected, "{case:?}");
+        }
     }
 
     /// B-881: 上流の側が、平文の出ないレコード `len` バイト以上と `last` の書くレコードを、読む前に全部書き終える。
@@ -3331,9 +3742,12 @@ mod tests {
             let arrived = Rc::new(Cell::new(None));
             let neighbor = arrived.clone();
             crate::runtime::spawn(async move { neighbor.set(Some(b900_unread(fd))) });
-            b900_within_limit("write_all", backend.write_all(sent))
-                .await
-                .unwrap();
+            b900_within_limit(
+                "write_all",
+                backend.write_all(sent, &UpstreamWatch::default()),
+            )
+            .await
+            .unwrap();
             arrived.get()
         });
         let limit = B900_RUN * (LAP + OVERHEAD);
@@ -3367,7 +3781,10 @@ mod tests {
             let neighbor = ran.clone();
             crate::runtime::spawn(async move { neighbor.set(true) });
             // 相手は 10 秒届かなければ落ちて閉じるので、ここは誤りで終わる（全体の時間は区切らない。遅いホストのため）
-            backend.write_all(sent).await.unwrap();
+            backend
+                .write_all(sent, &UpstreamWatch::default())
+                .await
+                .unwrap();
             ran.get()
         });
         // `assert_eq!` は 8 MiB を書き出すので使わない
@@ -3502,7 +3919,8 @@ mod tests {
             let got = crate::runtime::block_on(async move {
                 if reset {
                     // 相手が読まずに閉じるもの
-                    let write = backend.write_all(Bytes::from_static(b"unread"));
+                    let watch = UpstreamWatch::default();
+                    let write = backend.write_all(Bytes::from_static(b"unread"), &watch);
                     b900_within_limit("write_all", write).await.unwrap();
                 }
                 let mut sock = Some(sock);
@@ -3756,7 +4174,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(300));
                 peer
             });
-            let (tx, rx) = channel::<RespMsg>(64);
+            let (tx, rx) = resp_channel(64);
             let wake_queue: WakeQueue = Rc::new(RefCell::new(VecDeque::new()));
             let cid: ConnKey = Rc::new(quiche::ConnectionId::from_ref(&[9]).into_owned());
             let waker = ConnWaker::new(cid, wake_queue, H3Notify::new());
@@ -3767,7 +4185,7 @@ mod tests {
                     &backend,
                     &CompressionConfig::default(),
                     crate::config::ClientAccept::NONE,
-                    5,
+                    &UpstreamWatch::default(),
                     false,
                     &tx,
                     &waker,
@@ -3918,7 +4336,7 @@ mod tests {
         let server = upstream.answer_one();
         let got = crate::runtime::block_on(async move {
             crate::runtime::time::timeout(Duration::from_secs(10), async move {
-                io.write_all(Bytes::from_static(util::REQUEST))
+                io.write_all(Bytes::from_static(util::REQUEST), &UpstreamWatch::default())
                     .await
                     .expect("write the request");
                 let mut got = Vec::new();

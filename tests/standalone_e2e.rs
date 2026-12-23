@@ -117,6 +117,11 @@ mod b884_tests;
 #[path = "standalone/b896_tests.rs"]
 mod b896_tests;
 
+// B-901: HTTP/3 の下流 → 黙った上流の応答の期限
+#[cfg(all(unix, feature = "http3"))]
+#[path = "standalone/b901_h3_upstream_silent_tests.rs"]
+mod b901_h3_upstream_silent_tests;
+
 use standalone::*;
 use std::time::Duration;
 

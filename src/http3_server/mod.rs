@@ -155,6 +155,10 @@ const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
 /// 本文の受信が止まった要求を見回る間隔（B-274。打ち切りの秒数はこの粒度）。
 const H3_RECV_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 上流との間で何も進まない時間の上限（B-901。見回りの間隔の分だけ遅れて気づく）
+const UPSTREAM_STALL_LIMIT: Duration =
+    Duration::from_secs(crate::http3_stream::UPSTREAM_STALL_SECS);
+
 /// 本文の受信の見張り（ルートの `client_body_timeout_secs`。B-274）。
 #[derive(Clone, Copy)]
 struct RecvWatch {
@@ -889,7 +893,7 @@ impl Default for Http3ServerConfig {
 struct ProxyStream {
     // ---- レスポンス方向（バックエンドタスク → メインループ） ----
     /// レスポンス断片の受信端。
-    resp_rx: crate::http3_stream::Receiver<crate::http3_stream::RespMsg>,
+    resp_rx: crate::http3_stream::RespReceiver,
     /// `send_response`（head）送出済みか。
     resp_started: bool,
     /// StreamBlocked で送出保留中の head（次回 drive で再送。最初の fin・`server` の扱いも持つ。B-618）。メインループが
@@ -951,11 +955,14 @@ struct ProxyStream {
     /// メインループが代わりに返す決まった応答（413・502・504）を載せた。応答を送り終えるまで内部の urgency 0 の回で
     /// 駆動する（要求の urgency に関わらず先に送る。F-360）
     canned: bool,
+    /// 上流との往復をしうるタスクの応答（本文を待たずに中継する要求・溜める要求）。表にある間、1 秒ごとの見回りが上流の
+    /// 待ちの期限を確かめる（B-901。ネイティブハンドラ・トンネルは偽）
+    upstream: bool,
 }
 
 impl ProxyStream {
     fn new(
-        resp_rx: crate::http3_stream::Receiver<crate::http3_stream::RespMsg>,
+        resp_rx: crate::http3_stream::RespReceiver,
         req_tx: crate::http3_stream::Sender<Bytes>,
         has_body: bool,
         max_request_body: u64,
@@ -986,6 +993,7 @@ impl ProxyStream {
             req_reset: false,
             prio: H3_PRIORITY_DEFAULT,
             canned: false,
+            upstream: false,
         }
     }
 
@@ -1076,7 +1084,7 @@ impl ProxyStream {
     }
 
     /// B-97: バッファ経路の要求（本文は受信済み）。要求方向は最初から閉じている。
-    fn new_buffered(resp_rx: crate::http3_stream::Receiver<crate::http3_stream::RespMsg>) -> Self {
+    fn new_buffered(resp_rx: crate::http3_stream::RespReceiver) -> Self {
         Self {
             resp_rx,
             resp_started: false,
@@ -1103,6 +1111,7 @@ impl ProxyStream {
             req_reset: false,
             prio: H3_PRIORITY_DEFAULT,
             canned: false,
+            upstream: true,
         }
     }
 }
@@ -1113,6 +1122,15 @@ impl ProxyStream {
 fn waits_conn_credit(conn: &mut H3Conn, conn_limited: &mut Option<bool>, id: u64) -> bool {
     *conn_limited.get_or_insert_with(|| conn.writable().next().is_none())
         || conn.stream_capacity(id).unwrap_or(0) > 0
+}
+
+/// クライアントが STOP_SENDING で応答の受け取りをやめたストリームか（B-901）
+#[cold]
+fn response_stopped(conn: &mut H3Conn, stream_id: u64) -> bool {
+    matches!(
+        conn.stream_capacity(stream_id),
+        Err(quiche::Error::StreamStopped(_))
+    )
 }
 
 /// B-648: quiche の `poll` が Finished として返したストリームが、本当はリセットされていないか。DATA フレームの途中で
@@ -1544,6 +1562,9 @@ struct Http3Handler {
     /// 見出しをまだ受けていない要求への PRIORITY_UPDATE の値を quiche に残したことがある（接続の間ずっと立てたまま）。
     /// 立っている接続だけ、`classify` が新しい要求の値を quiche から取り出す（[`Self::take_early_priority`]。F-360）
     prio_early: bool,
+    /// クライアントが STOP_SENDING で止めたストリームの数（quiche の値）を前に見たとき（B-901。
+    /// [`Self::cancel_stopped_requests`]）
+    stopped_seen: u64,
     /// urgency ごとに回す駆動（`drive_proxy_streams_by_urgency`）を呼んだ回数（試験だけ。F-360）
     #[cfg(test)]
     urgency_drives: u32,
@@ -1595,6 +1616,7 @@ impl Http3Handler {
             classify_prio: H3_PRIORITY_DEFAULT,
             ev_prio: Vec::new(),
             prio_early: false,
+            stopped_seen: 0,
             #[cfg(test)]
             urgency_drives: 0,
         }
@@ -1738,6 +1760,20 @@ impl Http3Handler {
         let mut conn_limited = None;
         let conn = &mut self.conn;
         for (&id, ps) in self.proxy_streams.iter_mut() {
+            // B-901: 上流の待ちの期限。応答のチャネルが満杯なら、待っているのはクライアントの受け取り（下の `send_watch` が
+            // 見る）。応答をもう送らないストリームの満杯は誰も読まないので、上流の種類に関わらず往復を打ち切る（HTTP/2 の
+            // 上流は見張りの期限を使わず、応答を渡す待ちには期限が無い）
+            if ps.upstream {
+                watching = true;
+                let full = ps.resp_rx.is_full();
+                if full && ps.resp_fin_sent {
+                    ps.resp_rx
+                        .side()
+                        .stop(crate::http3_stream::WaitEnd::ClientGone);
+                } else {
+                    ps.resp_rx.side().check(now, UPSTREAM_STALL_LIMIT, full);
+                }
+            }
             // B-487: 応答を送れない状態
             if ps.send_blocked() {
                 watching = true;
@@ -2233,6 +2269,17 @@ impl Http3Handler {
         // F-168 P3: `drain(..)` で回すことで `new_headers` 自体の確保容量を維持する
         // （ムーブで回すと Vec の所有権ごと失われ、次回また確保が必要になる）。
         for (stream_id, headers, more_frames, content_length) in new_headers.drain(..) {
+            // B-901: 見出しより先に STOP_SENDING が届いていた要求（もう取り消されている）は始めない。STOP_SENDING を受けた
+            // ことのある接続だけが確かめる（見出しと同じ束で届いたものは、下の数えの比べで分かる）
+            if self.stopped_seen != 0 && response_stopped(&mut self.conn, stream_id) {
+                let _ = self.conn.stream_shutdown(
+                    stream_id,
+                    quiche::Shutdown::Read,
+                    H3_REQUEST_CANCELLED,
+                );
+                self.stream_bodies.remove(&stream_id);
+                continue;
+            }
             // F-99: リクエストストリーム open をメトリクス計上
             self.metric_stream_open(stream_id);
             let decision = self.classify(stream_id, &headers, more_frames, content_length);
@@ -2241,8 +2288,7 @@ impl Http3Handler {
             match decision {
                 Decision::Stream(params) => {
                     let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(REQ_CHAN_CAP);
-                    let (resp_tx, resp_rx) =
-                        crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
+                    let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(RESP_CHAN_CAP);
                     let mut ps =
                         ProxyStream::new(resp_rx, req_tx, more_frames, params.max_request_body);
                     ps.req_declared = content_length;
@@ -2264,6 +2310,8 @@ impl Http3Handler {
                     // 初回バッチで届いていたボディを取り込む（上限を超えていたら上流へ送らずに 413）。
                     let body = self.stream_bodies.remove(&stream_id);
                     if ps.take_first_body(&mut self.conn, stream_id, body) {
+                        ps.upstream = true;
+                        self.arm_body_check();
                         (self.backend_spawner)(params, req_rx, resp_tx, self.notify.clone());
                     } else if let Some(group) = &params.resilience {
                         // 上流へ送らずに断った（大きすぎる・長さの合わない本文。クライアントの側の終わり）: `classify` で
@@ -2275,8 +2323,7 @@ impl Http3Handler {
                 #[cfg(feature = "handler")]
                 Decision::StreamHandler(h) => {
                     let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(REQ_CHAN_CAP);
-                    let (resp_tx, resp_rx) =
-                        crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
+                    let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(RESP_CHAN_CAP);
                     let mut ps = ProxyStream::new(resp_rx, req_tx, more_frames, h.max_request_body);
                     ps.req_declared = content_length;
                     ps.prio = self.classify_prio;
@@ -2340,8 +2387,7 @@ impl Http3Handler {
                     // F-288: 本文（トンネルのバイト列）は上限・受信の見張り無しでチャネルへ流す。中継は別タスク
                     // （長く続くのでバッファ経路の要求のプールには置かない。HTTP/3 のストリーミングのハンドラと同じ）
                     let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(REQ_CHAN_CAP);
-                    let (resp_tx, resp_rx) =
-                        crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
+                    let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(RESP_CHAN_CAP);
                     let mut ps = ProxyStream::new(resp_rx, req_tx, more_frames, 0);
                     ps.prio = self.classify_prio;
                     if let Some(body) = self.stream_bodies.remove(&stream_id) {
@@ -2443,14 +2489,14 @@ impl Http3Handler {
             // B-97: メインループでは await せず、要求 Future をメインループへ渡す（`new_buffered`）。
             // 応答はストリーミング経路と同じ `ProxyStream` で送出し、完了時に
             // `drive_proxy_streams` がメトリクスを閉じる。
-            let (resp_tx, resp_rx) =
-                crate::http3_stream::channel::<crate::http3_stream::RespMsg>(RESP_CHAN_CAP);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(RESP_CHAN_CAP);
             let mut ps = ProxyStream::new_buffered(resp_rx);
             ps.prio = br.prio;
             if let Some(secs) = br.send_timeout {
                 ps.send_watch.set_secs(secs);
             }
             self.insert_proxy_stream(stream_id, ps);
+            self.arm_body_check();
             self.new_buffered.push((
                 H3BufferedTask {
                     stream_id,
@@ -2473,6 +2519,11 @@ impl Http3Handler {
         }
         self.ev_done = ready;
 
+        // B-901: クライアントが STOP_SENDING で取り消した要求がある（周ごとに数えの比べ 1 つ）
+        if self.conn.stopped_stream_count_remote() != self.stopped_seen {
+            did_work |= self.cancel_stopped_requests();
+        }
+
         // 部分的なレスポンスを送信（非ストリーミング経路）。
         if self.flush_partial_responses()? {
             did_work = true;
@@ -2482,6 +2533,49 @@ impl Http3Handler {
         // 確実に進めるため。ここで重複呼び出ししない）。
 
         Ok(did_work)
+    }
+
+    /// B-901: クライアントが STOP_SENDING で応答の受け取りをやめた要求を、RESET_STREAM と同じく全体を取り消す: 要求の側も
+    /// 読むのを止め（RFC 9000 §3.5・RFC 9114 §4.1.1）、表から外して上流の往復をその場で打ち切る。応答の側の RESET_STREAM は
+    /// quiche が相手の値で出す。上りだけを続ける形は作らない（応答を誰も読まない、期限の無い往復が残るため）。
+    ///
+    /// quiche は STOP_SENDING を h3 のイベントにせず、書くか容量を尋ねたときに `StreamStopped` を返すだけなので、上流の応答を
+    /// 待っている（書く物の無い）ストリームでは誰も気づかなかった。1 件でも取り消したら `true`
+    #[cold]
+    #[inline(never)]
+    fn cancel_stopped_requests(&mut self) -> bool {
+        self.stopped_seen = self.conn.stopped_stream_count_remote();
+        let conn = &mut self.conn;
+        let ids: Vec<u64> = self
+            .proxy_streams
+            .keys()
+            .chain(self.buffered_reqs.keys())
+            .copied()
+            .filter(|&id| response_stopped(conn, id))
+            .collect();
+        for &id in &ids {
+            debug!("[HTTP/3] the client cancelled the request on stream {}", id);
+            let _ = self
+                .conn
+                .stream_shutdown(id, quiche::Shutdown::Read, H3_REQUEST_CANCELLED);
+            let ps = self.remove_proxy_stream(id);
+            self.end_reset_request(id, ps);
+        }
+        !ids.is_empty()
+    }
+
+    /// B-901: 相手が接続を閉じた（quiche が片付けを待っている間。何も送れない）。残っている要求の上流の往復を、片付けの
+    /// 終わり（PTO の 3 倍）を待たずに打ち切る
+    #[cold]
+    #[inline(never)]
+    fn cancel_requests_of_closed_connection(&mut self) {
+        let ids: Vec<u64> = self.proxy_streams.keys().copied().collect();
+        for id in ids {
+            if let Some(mut ps) = self.remove_proxy_stream(id) {
+                log_streamed_request(&mut ps, self.client_ip.as_str());
+            }
+            self.metric_stream_close(id);
+        }
     }
 
     /// B-648・B-650: 要求の側がリセットされたストリームを終える。h3 のリセットのイベント（`process_h3_events`）と、pump が
@@ -3166,7 +3260,7 @@ impl Http3Handler {
             has_request_body: more_frames,
             compression,
             client_encoding,
-            timeout_secs: 30,
+            timeout_secs: crate::http3_stream::UPSTREAM_STALL_SECS,
             max_request_body: security.max_request_body_size as u64,
             use_tls,
             sni,
@@ -5769,7 +5863,7 @@ mod tests {
         for (name, case, status, body) in cases {
             let sid = p.request();
             let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
-            let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
             let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
             match case {
                 Case::TaskError(s) => {
@@ -5917,7 +6011,7 @@ mod tests {
         let (a, off) = b617_use_up_credit(&mut p);
         let sid = p.request();
         let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
-        let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+        let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
         let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
         let head = RespMsg::Head {
             status: 200,
@@ -6011,7 +6105,7 @@ mod tests {
                 p.request()
             };
             let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
-            let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
             let mut ps = ProxyStream::new(resp_rx, req_tx, open, 0);
             let head = || RespMsg::Head {
                 status: 200,
@@ -6079,7 +6173,7 @@ mod tests {
         let mut p = BlockedPair::new(10 << 20);
         let sid = p.request();
         let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
-        let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+        let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
         let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
         let trailers = vec![(Bytes::from_static(b"grpc-status"), Bytes::from_static(b"0"))];
         assert!(resp_tx.try_send(RespMsg::Trailers(trailers)).is_ok());
@@ -6211,7 +6305,7 @@ mod tests {
             sid: u64,
         ) -> (
             crate::http3_stream::Receiver<Bytes>,
-            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+            crate::http3_stream::RespSender,
         ) {
             self.stream_with_cap(sid, 16)
         }
@@ -6224,11 +6318,10 @@ mod tests {
             cap: usize,
         ) -> (
             crate::http3_stream::Receiver<Bytes>,
-            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+            crate::http3_stream::RespSender,
         ) {
             let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(cap);
-            let (resp_tx, resp_rx) =
-                crate::http3_stream::channel::<crate::http3_stream::RespMsg>(16);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(16);
             self.h
                 .insert_proxy_stream(sid, ProxyStream::new(resp_rx, req_tx, true, 0));
             (req_rx, resp_tx)
@@ -6975,7 +7068,7 @@ mod tests {
             let mut p = BlockedPair::new(16 * 1024);
             let b = p.request();
             let (req_tx, _req_rx) = crate::http3_stream::channel::<Bytes>(4);
-            let (resp_tx, resp_rx) = crate::http3_stream::channel::<RespMsg>(4);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
             let mut ps = ProxyStream::new(resp_rx, req_tx, false, 0);
             let head = || RespMsg::Head {
                 status: 200,
@@ -7260,11 +7353,10 @@ mod tests {
             prio: u8,
         ) -> (
             crate::http3_stream::Receiver<Bytes>,
-            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+            crate::http3_stream::RespSender,
         ) {
             let (req_tx, req_rx) = crate::http3_stream::channel::<Bytes>(16);
-            let (resp_tx, resp_rx) =
-                crate::http3_stream::channel::<crate::http3_stream::RespMsg>(16);
+            let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(16);
             let mut ps = ProxyStream::new(resp_rx, req_tx, true, 0);
             ps.prio = prio;
             self.h.insert_proxy_stream(sid, ps);
@@ -7963,6 +8055,190 @@ mod tests {
         }
     }
 
+    /// B-901: クライアントが STOP_SENDING だけで取り消した要求は、要求の本文が開いたままでも、応答のチャネルが満杯でも、その周に
+    /// 表から外れ、応答の受け手が落ち（上流の往復が打ち切られる）、要求の側にも STOP_SENDING を返す。以前は veil が次に
+    /// 応答を書くまで誰も気づかず、本文を開けたままの要求は期限も無く残った
+    #[test]
+    fn b901_stop_sending_cancels_the_whole_request() {
+        use crate::http3_stream::RespMsg;
+        for (fin, full) in [(true, false), (false, false), (false, true)] {
+            let ctx = format!("fin {fin}, response channel full {full}");
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let req = [
+                h3::Header::new(b":method", if fin { &b"GET"[..] } else { b"PUT" }),
+                h3::Header::new(b":scheme", b"https"),
+                h3::Header::new(b":authority", b"localhost"),
+                h3::Header::new(b":path", b"/"),
+            ];
+            let mut send = || {
+                let sid = hp.ch3.send_request(&mut hp.client, &req, fin).unwrap();
+                hp.pump();
+                let sh3 = hp.h.h3_conn.as_mut().unwrap();
+                loop {
+                    match sh3.poll(&mut hp.h.conn) {
+                        Ok((id, h3::Event::Headers { .. })) if id == sid => break,
+                        Ok(_) => continue,
+                        Err(e) => panic!("server poll: {e:?}"),
+                    }
+                }
+                sid
+            };
+            let (stopped, other) = (send(), send());
+            let (_req_a, resp_a) = hp.stream(stopped);
+            let (_req_b, resp_b) = hp.stream(other);
+            hp.turn();
+            if full {
+                while resp_a
+                    .try_send(RespMsg::Body(Bytes::from_static(b"x")))
+                    .is_ok()
+                {}
+            }
+            assert!(!resp_a.is_closed() && !resp_b.is_closed(), "{ctx}");
+            hp.client
+                .stream_shutdown(stopped, quiche::Shutdown::Read, 0x10c)
+                .unwrap();
+            hp.deliver_client();
+            hp.turn();
+            assert!(resp_a.is_closed(), "{ctx}");
+            assert!(!hp.h.proxy_streams.contains_key(&stopped), "{ctx}");
+            if !fin {
+                // 要求の側も止めてもらう
+                hp.pump();
+                assert_eq!(
+                    hp.client.stream_capacity(stopped),
+                    Err(quiche::Error::StreamStopped(H3_REQUEST_CANCELLED)),
+                    "{ctx}"
+                );
+            }
+            // 取り消していないストリームは残る
+            assert!(!resp_b.is_closed(), "{ctx}");
+            assert!(hp.h.proxy_streams.contains_key(&other), "{ctx}");
+        }
+    }
+
+    /// B-901: 見出しより先に STOP_SENDING が届いた要求は始めず、本文を受けている途中の溜める要求は STOP_SENDING で捨てる
+    #[test]
+    fn b901_stop_sending_before_the_request_is_complete() {
+        // 見出しより先
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        for _ in 0..4 {
+            hp.pump();
+            hp.turn();
+        }
+        // 前の要求の STOP_SENDING を 1 つ受けた接続にする
+        hp.h.stopped_seen = 1;
+        let req = [
+            h3::Header::new(b":method", b"PUT"),
+            h3::Header::new(b":scheme", b"https"),
+            h3::Header::new(b":authority", b"localhost"),
+            h3::Header::new(b":path", b"/"),
+        ];
+        let sid = hp.ch3.send_request(&mut hp.client, &req, false).unwrap();
+        hp.client
+            .stream_shutdown(sid, quiche::Shutdown::Read, 0x10c)
+            .unwrap();
+        hp.deliver_client();
+        hp.turn();
+        assert_eq!(hp.h.conn.stopped_stream_count_remote(), 1);
+        assert!(hp.h.has_no_requests());
+        assert!(!hp.h.conn.stream_fin_written(sid), "a response was sent");
+
+        // 溜める要求の本文の途中
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        for _ in 0..4 {
+            hp.pump();
+            hp.turn();
+        }
+        let sid = hp.ch3.send_request(&mut hp.client, &req, false).unwrap();
+        hp.pump();
+        let sh3 = hp.h.h3_conn.as_mut().unwrap();
+        while sh3.poll(&mut hp.h.conn).is_ok() {}
+        hp.h.buffered_reqs.insert(
+            sid,
+            BufferedReq {
+                headers: Vec::new(),
+                end: false,
+                declared: None,
+                recv_watch: None,
+                send_timeout: None,
+                #[cfg(feature = "wasm")]
+                trailers: Vec::new(),
+                routed: None,
+                prio: H3_PRIORITY_DEFAULT,
+            },
+        );
+        hp.client
+            .stream_shutdown(sid, quiche::Shutdown::Read, 0x10c)
+            .unwrap();
+        hp.deliver_client();
+        hp.turn();
+        assert!(hp.h.has_no_requests());
+    }
+
+    /// B-901: 応答をもう送らない（送信の誤りで終えた）のに本文が開いたままのストリームで応答のチャネルが満杯になったら、見回りが
+    /// 往復を打ち切る（誰も読まないので、期限の無い待ちになる）。見張りの期限を使わない HTTP/2 の上流の往復と同じく、
+    /// `begin` を呼ばずに確かめる
+    #[test]
+    fn b901_sweep_ends_an_exchange_whose_response_nobody_reads() {
+        use crate::http3_stream::{RespMsg, WaitEnd};
+        use std::future::Future as _;
+        for (fin_sent, ends) in [(true, true), (false, false)] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            let (_req, resp_tx) = hp.stream(0);
+            let ps = hp.h.proxy_streams.get_mut(&0).unwrap();
+            ps.upstream = true;
+            ps.resp_fin_sent = fin_sent;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let run = std::pin::pin!(std::future::pending::<()>());
+            let mut guard = std::pin::pin!(resp_tx.side().guard(run));
+            // 満杯でなければ打ち切らない
+            assert!(guard.as_mut().poll(&mut cx).is_pending());
+            hp.h.check_stalled_bodies(Instant::now());
+            assert!(guard.as_mut().poll(&mut cx).is_pending(), "{fin_sent}");
+            while resp_tx
+                .try_send(RespMsg::Body(Bytes::from_static(b"x")))
+                .is_ok()
+            {}
+            hp.h.check_stalled_bodies(Instant::now());
+            let end = guard.as_mut().poll(&mut cx);
+            let expected = if ends {
+                std::task::Poll::Ready(Err(WaitEnd::ClientGone))
+            } else {
+                std::task::Poll::Pending
+            };
+            assert_eq!(end, expected, "{fin_sent}");
+        }
+    }
+
+    /// B-901: 見回りは、上流が進まない要求の往復に打ち切りの印を立て、上流を待つ要求が表にある間は続く
+    #[test]
+    fn b901_sweep_ends_a_stalled_upstream_wait() {
+        let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+        let (_req, resp_tx) = hp.stream(0);
+        hp.h.proxy_streams.get_mut(&0).unwrap().upstream = true;
+        let run = std::pin::pin!(async {
+            // 往復の代わり: 始めて、期限の後の見回りを受ける
+            resp_tx.side().begin();
+            let now = Instant::now();
+            hp.h.check_stalled_bodies(now + UPSTREAM_STALL_LIMIT / 2);
+            assert!(hp.h.body_check_at.is_some(), "the sweep stopped");
+            hp.h.check_stalled_bodies(now + UPSTREAM_STALL_LIMIT + Duration::from_secs(1));
+            std::future::pending::<()>().await;
+        });
+        let mut guard = std::pin::pin!(resp_tx.side().guard(run));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        use std::future::Future as _;
+        // 往復を進めた後に印を見るので、同じ poll で打ち切られる
+        assert_eq!(
+            guard.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(crate::http3_stream::WaitEnd::Stalled))
+        );
+    }
+
     /// F-360 の試験の舞台（[`f360_fill_then_park`]）: クライアントの MAX_DATA（16 KiB）を使い切った大きな応答 A と、
     /// その後ろで見出しが送り直しを待つ B
     struct F360Parked {
@@ -7973,7 +8249,7 @@ mod tests {
         _keep: (
             crate::http3_stream::Receiver<Bytes>,
             crate::http3_stream::Receiver<Bytes>,
-            crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+            crate::http3_stream::RespSender,
         ),
     }
 

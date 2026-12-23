@@ -111,14 +111,29 @@ struct Shared<T> {
     send_waker: Option<Waker>,
 }
 
+/// チャネルの両端が、チャネルと同じ確保の中で共有する、使う側だけの状態（B-901: HTTP/3 の応答のチャネルの上流の見張り）。
+/// 付けないチャネル（`()`。HTTP/2・要求の本文）は大きさも命令も増えない
+pub trait Side: Default {
+    /// 受信端が落ちた（チャネルの借用の外で呼ぶ）
+    #[inline(always)]
+    fn receiver_dropped(&self) {}
+}
+
+impl Side for () {}
+
+struct Chan<T, S> {
+    queue: RefCell<Shared<T>>,
+    side: S,
+}
+
 /// 送信端。
-pub struct Sender<T> {
-    sh: Rc<RefCell<Shared<T>>>,
+pub struct Sender<T, S: Side = ()> {
+    sh: Rc<Chan<T, S>>,
 }
 
 /// 受信端。
-pub struct Receiver<T> {
-    sh: Rc<RefCell<Shared<T>>>,
+pub struct Receiver<T, S: Side = ()> {
+    sh: Rc<Chan<T, S>>,
 }
 
 /// [`Sender::try_send`] の失敗種別。
@@ -145,25 +160,34 @@ pub enum TryRecv<T> {
 
 /// 容量 `cap`（アイテム数）の有界チャネルを作る。
 pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
-    let sh = Rc::new(RefCell::new(Shared {
-        queue: VecDeque::new(),
-        cap,
-        sender_closed: false,
-        receiver_closed: false,
-        finished: false,
-        answered_status: 0,
-        answered_len: 0,
-        recv_waker: None,
-        send_waker: None,
-    }));
+    channel_with_side(cap)
+}
+
+/// [`channel`] に、同じ確保に相乗りする状態 `S` を付けたもの
+#[inline(always)]
+pub(crate) fn channel_with_side<T, S: Side>(cap: usize) -> (Sender<T, S>, Receiver<T, S>) {
+    let sh = Rc::new(Chan {
+        queue: RefCell::new(Shared {
+            queue: VecDeque::new(),
+            cap,
+            sender_closed: false,
+            receiver_closed: false,
+            finished: false,
+            answered_status: 0,
+            answered_len: 0,
+            recv_waker: None,
+            send_waker: None,
+        }),
+        side: S::default(),
+    });
     (Sender { sh: sh.clone() }, Receiver { sh })
 }
 
-impl<T> Sender<T> {
+impl<T, S: Side> Sender<T, S> {
     /// 非ブロッキング送信。容量満杯なら [`TrySendError::Full`]。
     pub fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
         let waker = {
-            let mut s = self.sh.borrow_mut();
+            let mut s = self.sh.queue.borrow_mut();
             if s.receiver_closed {
                 drop(item);
                 return Err(TrySendError::Closed);
@@ -182,19 +206,19 @@ impl<T> Sender<T> {
 
     /// 受信端が drop 済みか（以後の送信はすべて `Closed` になる）。
     pub fn is_closed(&self) -> bool {
-        self.sh.borrow().receiver_closed
+        self.sh.queue.borrow().receiver_closed
     }
 
     /// キューが容量上限に達しているか（バックプレッシャ判定）。
     pub fn is_full(&self) -> bool {
-        let s = self.sh.borrow();
+        let s = self.sh.queue.borrow();
         s.queue.len() >= s.cap
     }
 
     /// 容量に空きがある（または受信端が閉じた）なら `Ready`。満杯なら `cx` の Waker を登録して
     /// `Pending`（受信側が 1 つ取り出すと起こされる）。送信はしない。
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut s = self.sh.borrow_mut();
+        let mut s = self.sh.queue.borrow_mut();
         if s.receiver_closed || s.queue.len() < s.cap {
             Poll::Ready(())
         } else {
@@ -208,7 +232,7 @@ impl<T> Sender<T> {
         let mut item = Some(item);
         poll_fn(|cx: &mut Context<'_>| {
             let waker = {
-                let mut s = self.sh.borrow_mut();
+                let mut s = self.sh.queue.borrow_mut();
                 if s.receiver_closed {
                     return Poll::Ready(Err(SendClosed));
                 }
@@ -230,27 +254,52 @@ impl<T> Sender<T> {
     }
 }
 
-impl<T> Sender<T> {
+impl<T, S: Side> Sender<T, S> {
     /// 送信を終えて閉じる（受信側の [`Receiver::is_cut_off`] が `false` になる）。drop だけで閉じると
     /// 途中で切れた終わりとして扱う（要求本文の中継で、クライアントのリセット・切断を正常な終わりと
     /// 区別するため。B-187）。
     pub fn finish(self) {
-        self.sh.borrow_mut().finished = true;
+        self.sh.queue.borrow_mut().finished = true;
     }
 
     /// 受信端の持ち主が [`Receiver::set_answered`] でクライアントへ応えたなら、その (ステータス, 本文の長さ)。
     /// 送信端の持ち主（要求のタスク）が、終わるときに 1 回見る（B-586。受信端が応えていれば、タスクの応答は
     /// クライアントへ届いていない）
     pub fn answered(&self) -> Option<(u16, u64)> {
-        let s = self.sh.borrow();
+        let s = self.sh.queue.borrow();
         (s.answered_status != 0).then_some((s.answered_status, u64::from(s.answered_len)))
     }
 }
 
-impl<T> Drop for Sender<T> {
+#[cfg(feature = "http3")]
+impl<T, S: Side> Sender<T, S> {
+    /// 両端で共有する状態
+    #[inline]
+    pub(crate) fn side(&self) -> &S {
+        &self.sh.side
+    }
+}
+
+#[cfg(feature = "http3")]
+impl<T, S: Side> Receiver<T, S> {
+    /// 両端で共有する状態
+    #[inline]
+    pub(crate) fn side(&self) -> &S {
+        &self.sh.side
+    }
+
+    /// 送信端が次を積めない（受け取る側が遅い）
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        let s = self.sh.queue.borrow();
+        s.queue.len() >= s.cap
+    }
+}
+
+impl<T, S: Side> Drop for Sender<T, S> {
     fn drop(&mut self) {
         let waker = {
-            let mut s = self.sh.borrow_mut();
+            let mut s = self.sh.queue.borrow_mut();
             s.sender_closed = true;
             s.recv_waker.take()
         };
@@ -260,7 +309,7 @@ impl<T> Drop for Sender<T> {
     }
 }
 
-impl<T> Receiver<T> {
+impl<T, S: Side> Receiver<T, S> {
     /// 非ブロッキング受信。
     pub fn try_recv(&self) -> TryRecv<T> {
         self.try_recv_inline()
@@ -271,7 +320,7 @@ impl<T> Receiver<T> {
     #[inline(always)]
     pub fn try_recv_inline(&self) -> TryRecv<T> {
         let (item, waker) = {
-            let mut s = self.sh.borrow_mut();
+            let mut s = self.sh.queue.borrow_mut();
             match s.queue.pop_front() {
                 Some(x) => (Some(x), s.send_waker.take()),
                 None => {
@@ -293,28 +342,28 @@ impl<T> Receiver<T> {
     ///
     /// 最後の断片を送るときに終端（fin / END_STREAM）を同じ送出へ載せるための先読みに使う。
     pub fn is_finished(&self) -> bool {
-        let s = self.sh.borrow();
+        let s = self.sh.queue.borrow();
         s.sender_closed && s.queue.is_empty()
     }
 
     /// 今、次の項目を待っているか（空のキューを poll した後で、まだ何も届いていない）。受け取った項目を処理している間は偽。
     #[cfg(feature = "mesh")]
     pub(crate) fn is_awaited(&self) -> bool {
-        self.sh.borrow().recv_waker.is_some()
+        self.sh.queue.borrow().recv_waker.is_some()
     }
 
     /// 受信端の持ち主（メインループ）が、送信端の持ち主（要求のタスク）に代わってクライアントへ応えたことを記す
     /// （HTTP/2 の本文の上限の 413。タスクは [`Sender::answered`] で読んで、アクセスログ・メトリクスに記録する。
     /// B-586）。`body_len` は送った本文の長さ（u16 を超える分は切り詰める）
     pub fn set_answered(&self, status: u16, body_len: usize) {
-        let mut s = self.sh.borrow_mut();
+        let mut s = self.sh.queue.borrow_mut();
         s.answered_status = status;
         s.answered_len = u16::try_from(body_len).unwrap_or(u16::MAX);
     }
 
     /// 送信端が [`Sender::finish`] を呼ばずに閉じたか（途中で切れた終わり。B-187）。
     pub fn is_cut_off(&self) -> bool {
-        let s = self.sh.borrow();
+        let s = self.sh.queue.borrow();
         s.sender_closed && !s.finished
     }
 
@@ -322,7 +371,7 @@ impl<T> Receiver<T> {
     /// 終わりと答えない。読む量は同じ。B-771）。
     #[cfg(feature = "http2")]
     pub(crate) fn is_finished_cleanly(&self) -> bool {
-        let s = self.sh.borrow();
+        let s = self.sh.queue.borrow();
         s.finished && s.queue.is_empty()
     }
 
@@ -349,7 +398,7 @@ impl<T> Receiver<T> {
         cut_off: impl FnOnce() -> Option<T>,
     ) -> Poll<Option<T>> {
         let (item, waker) = {
-            let mut s = self.sh.borrow_mut();
+            let mut s = self.sh.queue.borrow_mut();
             match s.queue.pop_front() {
                 Some(x) => (x, s.send_waker.take()),
                 None => {
@@ -368,16 +417,17 @@ impl<T> Receiver<T> {
     }
 }
 
-impl<T> Drop for Receiver<T> {
+impl<T, S: Side> Drop for Receiver<T, S> {
     fn drop(&mut self) {
         let waker = {
-            let mut s = self.sh.borrow_mut();
+            let mut s = self.sh.queue.borrow_mut();
             s.receiver_closed = true;
             s.send_waker.take()
         };
         if let Some(w) = waker {
             w.wake();
         }
+        self.sh.side.receiver_dropped();
     }
 }
 

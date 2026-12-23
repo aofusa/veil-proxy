@@ -23,7 +23,7 @@ pub(super) struct H3BufferedTask {
     pub(super) client_ip: crate::http_utils::IpStr,
     /// 応答の送信端。応答を送り切った時点で `None`（drop = fin）にし、アクセスログ・
     /// Wasm `on_log` の完了を待たずに fin を出せるようにする。
-    pub(super) resp_tx: Option<crate::http3_stream::Sender<crate::http3_stream::RespMsg>>,
+    pub(super) resp_tx: Option<crate::http3_stream::RespSender>,
     pub(super) notify: crate::http3_stream::ConnWaker,
     /// ルートの `[route.traffic.cors]` の実際の応答に足すヘッダ（F-273。ルートの解決の後に入れ、応答の head に足す）
     pub(super) cors: Option<std::sync::Arc<crate::route_cors::CorsActual>>,
@@ -160,7 +160,7 @@ pub(super) struct H3AccessLog {
 pub(super) async fn h3_tunnel_task(
     mut req: Box<crate::proxy::ws_tunnel::TunnelRequest>,
     req_rx: crate::http3_stream::Receiver<Bytes>,
-    resp_tx: crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+    resp_tx: crate::http3_stream::RespSender,
     notify: crate::http3_stream::ConnWaker,
 ) {
     // 要求は箱に置いたまま `serve` に貸す（B-562: future に写さない）。アクセスログの要求先・時刻・IP は後で箱から読む
@@ -202,7 +202,7 @@ pub(super) async fn h3_tunnel_task(
 pub(super) async fn h3_api_stream_task(
     h: Box<H3HandlerStream>,
     req_rx: crate::http3_stream::Receiver<Bytes>,
-    resp_tx: crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+    resp_tx: crate::http3_stream::RespSender,
     notify: crate::http3_stream::ConnWaker,
 ) {
     let start = Instant::now();
@@ -268,7 +268,7 @@ pub(super) async fn h3_api_respond(
     entry: &crate::api::handler::HandlerEntry,
     comp: Option<&crate::config::CompressionConfig>,
     req: crate::api::request::Request,
-    resp_tx: &crate::http3_stream::Sender<crate::http3_stream::RespMsg>,
+    resp_tx: &crate::http3_stream::RespSender,
     notify: &crate::http3_stream::ConnWaker,
 ) -> (u16, u64) {
     use crate::api::stream::BodyChunk;
@@ -513,6 +513,11 @@ impl H3BufferedTask {
         let r = tx.send(msg).await;
         self.notify.notify();
         r.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "HTTP/3 stream closed"))
+    }
+
+    /// クライアントが去った（ストリームが表から外れた）
+    fn client_gone(&self) -> bool {
+        self.resp_tx.as_ref().is_none_or(|tx| tx.is_closed())
     }
 
     /// 送信端を閉じる（メインループは fin を送る。応答未送出なら 502）。
@@ -1646,9 +1651,13 @@ impl H3BufferedTask {
             }
         };
 
+        // 上流の待ちの見張り（クライアントが去ったら往復をその場で打ち切る。B-901）
+        let Some(watch) = self.resp_tx.as_ref().map(|tx| tx.side()) else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
         server.acquire();
-        // HalfOpen のサーキットブレーカーのプローブを使う（下で必ず結果を記録する。クライアントが去ってタスクが落とされたら
-        // 記録も返しもされず、HalfOpen の時計が Open へ戻す。B-651）
+        // HalfOpen のサーキットブレーカーのプローブを使う（往復の後で必ず結果を記録する。クライアントが去って往復を打ち切った
+        // ときは `record_unfinished` で返す。B-651・B-901）
         server.admit();
         if buffering_full {
             crate::metrics::record_buffering_used(&server.target.host);
@@ -1659,7 +1668,7 @@ impl H3BufferedTask {
 
         // リクエストパス構築
         let path_str = std::str::from_utf8(req_path).unwrap_or("/");
-        let timeout_secs = 30;
+        let timeout_secs = crate::http3_stream::UPSTREAM_STALL_SECS;
 
         // 上流へ送るヘッダソース（WASM 変更後 or 生 H3 ヘッダ）
         #[cfg(feature = "wasm")]
@@ -1726,16 +1735,18 @@ impl H3BufferedTask {
         let proxy_result = if use_h2c {
             #[cfg(feature = "http2")]
             {
-                proxy_to_h2c_backend_async(
-                    target,
-                    method,
-                    final_path.as_bytes(),
-                    &header_pairs,
-                    request_body,
-                    timeout_secs,
-                    security,
-                )
-                .await
+                watch
+                    .until_client_gone(proxy_to_h2c_backend_async(
+                        target,
+                        method,
+                        final_path.as_bytes(),
+                        &header_pairs,
+                        request_body,
+                        timeout_secs,
+                        security,
+                    ))
+                    .await
+                    .and_then(|r| r)
             }
             #[cfg(not(feature = "http2"))]
             {
@@ -1753,7 +1764,7 @@ impl H3BufferedTask {
                     upstream_group.tls_profile(),
                 );
                 let body = (!request_body.is_empty()).then(|| request_body.clone());
-                match crate::http2::upstream_mux::request_https_buffered(
+                let sent = crate::http2::upstream_mux::request_https_buffered(
                     target,
                     key.as_str(),
                     upstream_group.tls_profile(),
@@ -1768,10 +1779,10 @@ impl H3BufferedTask {
                         .map(|(k, v)| (k.as_slice(), v.as_slice())),
                     body,
                     crate::http_utils::is_idempotent_method(method),
-                )
-                .await
-                {
-                    Ok(crate::http2::upstream_mux::HttpsBuffered::H2(r)) => {
+                );
+                match watch.until_client_gone(sent).await {
+                    Err(e) => Some(Err(e)),
+                    Ok(Ok(crate::http2::upstream_mux::HttpsBuffered::H2(r))) => {
                         Some(Ok(BackendProxyResult {
                             status_code: r.status,
                             body: Vec::from(r.body),
@@ -1787,7 +1798,7 @@ impl H3BufferedTask {
                                 .collect(),
                         }))
                     }
-                    Ok(crate::http2::upstream_mux::HttpsBuffered::Http1(conn)) => {
+                    Ok(Ok(crate::http2::upstream_mux::HttpsBuffered::Http1(conn))) => {
                         if let Some(conn) = conn {
                             crate::http3_stream::h3_pool_put_client_tls(
                                 key.as_str(),
@@ -1798,7 +1809,7 @@ impl H3BufferedTask {
                         }
                         None
                     }
-                    Err(status) => Some(Err(if status == 504 {
+                    Ok(Err(status)) => Some(Err(if status == 504 {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream h2 timeout")
                     } else {
                         io::Error::other("upstream h2 request failed")
@@ -1858,7 +1869,7 @@ impl H3BufferedTask {
                         no_response_body: method == b"HEAD",
                         idempotent: crate::http_utils::is_idempotent_method(method),
                     };
-                    crate::http3_stream::exchange_buffered(&cfg, Bytes::from(request))
+                    crate::http3_stream::exchange_buffered(&cfg, Bytes::from(request), watch)
                         .await
                         .map(|r| BackendProxyResult {
                             status_code: r.status,
@@ -1871,6 +1882,15 @@ impl H3BufferedTask {
         };
 
         server.release();
+        if matches!(&proxy_result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted)
+            && self.client_gone()
+        {
+            // クライアントが去ったので往復を打ち切った（上流の成否ではない。HalfOpen のプローブは返す。B-651・B-901）。
+            // 応答の受け手が無いので、保存した応答・502 は送らない。相手が要求ごとに起こせるので `debug!`（B-642）
+            upstream_group.record_unfinished(server);
+            debug!("[HTTP/3] the client left; the backend request was cancelled");
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+        }
         upstream_group.record_request(
             server,
             resilience_start,
@@ -2631,7 +2651,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         // 容量 1: 見出しで埋まり、本文の送信は待つ。見出しを受け取ってから受信端を捨てる（クライアントのリセット）
-        let (tx, rx) = crate::http3_stream::channel::<RespMsg>(1);
+        let (tx, rx) = crate::http3_stream::resp_channel(1);
         let mut t = task(tx);
         let mut fut = std::pin::pin!(t.send_api_stream(200, &[], body()));
         assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -2647,7 +2667,7 @@ mod tests {
         }
 
         // 見出しの前に閉じていたら `Err`
-        let (tx, rx) = crate::http3_stream::channel::<RespMsg>(1);
+        let (tx, rx) = crate::http3_stream::resp_channel(1);
         drop(rx);
         let mut t = task(tx);
         let mut fut = std::pin::pin!(t.send_api_stream(200, &[], body()));

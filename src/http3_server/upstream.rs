@@ -899,6 +899,10 @@ pub async fn run_http3_server_async(
                 if handler.h3_conn.is_some() {
                     did_work |= handler.drive_proxy_streams();
                 }
+                // B-901: 相手が閉じた接続の要求は、片付けの終わりを待たずに打ち切る
+                if handler.conn.is_draining() {
+                    handler.cancel_requests_of_closed_connection();
+                }
 
                 // タイマー再登録（コネクション処理直後）。
                 schedule_timer(handler, &cid, &mut timers);
