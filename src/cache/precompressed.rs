@@ -1551,6 +1551,8 @@ pub fn accept_found(
         return None;
     }
     let validators = sibling_validators(&file, &info.validators, &info.mime_type, encoding);
+    let name: Arc<str> = format!("{}.br", info.mime_type).into();
+    std::hint::black_box(&name);
     let head = SiblingHead::Found(validators);
     Some(match data {
         Some(d) => SiblingContent::Whole(d, head),
