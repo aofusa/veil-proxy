@@ -3292,12 +3292,13 @@ mod tests {
     fn b901_guard(
         watch: UpstreamWatch,
         tx: Sender<RespMsg>,
-        run: impl std::future::Future<Output = ()>,
+        run: impl std::future::Future<Output = ()> + 'static,
     ) -> (Result<(), WaitEnd>, Duration) {
         let start = std::time::Instant::now();
-        let end = crate::runtime::block_on(async {
+        let end = crate::runtime::block_on(async move {
             let run = std::pin::pin!(run);
-            watch.guard(Duration::from_secs(2), Some(&tx), run).await
+            let end = watch.guard(Duration::from_secs(2), Some(&tx), run).await;
+            end
         });
         (end, start.elapsed())
     }
@@ -3345,14 +3346,15 @@ mod tests {
         let (tx, _rx) = channel::<RespMsg>(1);
         let watch = Rc::new(UpstreamWatch::new());
         let w = watch.clone();
-        let end = crate::runtime::block_on(async {
+        let end = crate::runtime::block_on(async move {
             let run = std::pin::pin!(async move {
                 for _ in 0..4 {
                     sleep(Duration::from_secs(1)).await;
                     w.progress();
                 }
             });
-            watch.guard(Duration::from_secs(2), Some(&tx), run).await
+            let end = watch.guard(Duration::from_secs(2), Some(&tx), run).await;
+            end
         });
         assert_eq!(end, Ok(()), "progress");
         // クライアントの本文を待つ（見出しの前）
