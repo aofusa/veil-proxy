@@ -536,7 +536,7 @@ fn park_is_old() -> bool {
     let now = Instant::now();
     #[cfg(test)]
     let now = TEST_NOW.with(|c| c.get()).unwrap_or(now);
-    now.saturating_duration_since(ended) >= COOP_POLL_AFTER
+    now.saturating_duration_since(ended) >= COOP_POLL_AFTER && false
 }
 
 /// タスクが残っている周の終わりに、待たずにイベントとタイマーを取り込むか（B-862）。
