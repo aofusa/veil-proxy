@@ -517,15 +517,28 @@ pub(crate) async fn read_chunk_at(
     offset: u64,
     len: usize,
 ) -> io::Result<bytes::BytesMut> {
-    let start = buf.len();
-    let end = start + len;
+    let n = read_chunk_now(file, &mut buf, offset, len)?;
+    if n == len {
+        return Ok(buf);
+    }
+    read_chunk_offloaded(file, buf, offset + n as u64, len - n).await
+}
+
+/// [`read_chunk_at`] の、待たずに読める分。`len` までの読めた量を返す（Linux 以外では常に 0。残りは [`read_chunk_offloaded`]）
+#[cfg(feature = "http2")]
+pub(crate) fn read_chunk_now(
+    file: &std::fs::File,
+    buf: &mut bytes::BytesMut,
+    offset: u64,
+    len: usize,
+) -> io::Result<usize> {
     buf.reserve(len);
+    let mut done = 0;
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
-        while buf.len() < end {
-            let done = buf.len() - start;
+        while done < len {
             // 空きは `reserve` した残り以上ある（`spare` の長さが足りなければここで panic する）
             let spare = &mut buf.spare_capacity_mut()[..len - done];
             match nowait::pread(
@@ -535,21 +548,34 @@ pub(crate) async fn read_chunk_at(
                 offset + done as u64,
             ) {
                 nowait::Read::Done(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                // SAFETY: カーネルが空きの先頭 n バイト（n <= len - done）を書いた
-                nowait::Read::Done(n) => unsafe { buf.set_len(start + done + n) },
+                nowait::Read::Done(n) => {
+                    done += n;
+                    // SAFETY: カーネルが空きの先頭 n バイト（n <= spare.len()）を書いた
+                    unsafe { buf.set_len(buf.len() + n) };
+                }
                 nowait::Read::Miss | nowait::Read::Unsupported => break,
             }
         }
-        if buf.len() == end {
-            return Ok(buf);
-        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, &mut done);
+    Ok(done)
+}
+
+/// [`read_chunk_at`] の、待つ読み（全部を offload のスレッドで読む）。呼んだタスクが終わりを待つ間、バッファは読みの側が持つ
+#[cfg(feature = "http2")]
+pub(crate) async fn read_chunk_offloaded(
+    file: &std::sync::Arc<std::fs::File>,
+    mut buf: bytes::BytesMut,
+    offset: u64,
+    len: usize,
+) -> io::Result<bytes::BytesMut> {
     let file = std::sync::Arc::clone(file);
     // バッファごと渡す（途中で要求が取り消されても、閉包が持つバッファに書くだけ）
     crate::runtime::offload::offload(move || {
-        let done = buf.len();
-        buf.resize(end, 0);
-        read_exact_at_blocking(&file, &mut buf[done..], offset + (done - start) as u64)?;
+        let at = buf.len();
+        buf.resize(at + len, 0);
+        read_exact_at_blocking(&file, &mut buf[at..], offset)?;
         Ok(buf)
     })
     .await

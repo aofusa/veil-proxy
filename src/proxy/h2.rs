@@ -1066,7 +1066,7 @@ pub(super) struct H2DriveScratch {
     conn_sent: u64,
     conn_sent_mark: u64,
     /// 本文を引き取るストリーム（待った順。[`pull::grant`]）
-    pulls: std::collections::VecDeque<u32>,
+    pulls: pull::Pulls,
     /// 前に譲った時の `conn_sent`（[`pull::yield_for_completions`]）
     #[cfg(veil_rt_uring)]
     pull_yield_mark: u64,
@@ -1332,8 +1332,8 @@ where
                     st.end_sent = true;
                 }
                 H2RespMsg::Pull(gate) => {
+                    pulls.push_back((sid, std::rc::Rc::clone(&gate)));
                     st.pull = Some(gate);
-                    pulls.push_back(sid);
                 }
                 H2RespMsg::SendTimeout(secs) => st.send_watch.set_secs(u64::from(secs)),
                 H2RespMsg::Reset(code) => {

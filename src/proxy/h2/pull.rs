@@ -62,6 +62,9 @@ fn buf_put(mut rest: BytesMut) {
     });
 }
 
+/// 本文を引き取るストリームの番号と口（待った順）。捨てたストリームの口も、出した許しの読みが終わるまで残る
+pub(super) type Pulls = VecDeque<(u32, Rc<PullGate>)>;
+
 /// 接続のループと、本文を送るストリームのタスクが共有する口（同じスレッドの中だけ）
 pub(crate) struct PullGate {
     /// 出した許し（タスクが取ると 0）
@@ -70,6 +73,8 @@ pub(crate) struct PullGate {
     granted: Cell<u32>,
     /// まだ許しを出していない残り
     remaining: Cell<u64>,
+    /// 許しの分を offload で読んでいる（ワーカーの上で読めた分は、タスクが動いた時に終わっているので立てない）
+    reading: Cell<bool>,
     /// 渡した本文を切り出したバッファの残り
     rest: Cell<Option<BytesMut>>,
 }
@@ -80,6 +85,7 @@ impl PullGate {
             credit: Cell::new(0),
             granted: Cell::new(0),
             remaining: Cell::new(len),
+            reading: Cell::new(false),
             rest: Cell::new(None),
         })
     }
@@ -91,6 +97,12 @@ impl PullGate {
             n => std::task::Poll::Ready(Some(n as usize)),
         })
         .await
+    }
+
+    /// 接続がストリームを捨てた後も、出した許しのバッファがまだ在る（か、これから取る）か。タスクは読みの途中で落とされず、
+    /// 読みの終わりまで待つので、数えはこのスレッドの中で閉じる
+    fn is_reading(&self) -> bool {
+        self.credit.get() > 0 || self.reading.get()
     }
 
     /// 許しを待っているか（接続の側）
@@ -105,6 +117,22 @@ impl PullGate {
         if let Some(rest) = self.rest.take() {
             buf_put(rest);
         }
+    }
+}
+
+/// offload の読みの間だけ立てる印
+struct Reading<'a>(&'a Cell<bool>);
+
+impl<'a> Reading<'a> {
+    fn start(flag: &'a Cell<bool>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -128,7 +156,19 @@ pub(super) async fn send_file(
         let Some(take) = gate.credit(resp_tx).await else {
             break;
         };
-        let read = crate::runtime::io::read_chunk_at(file, buf_get(take), start + sent, take).await;
+        let mut buf = buf_get(take);
+        let read = match crate::runtime::io::read_chunk_now(file, &mut buf, start + sent, take) {
+            Ok(n) if n == take => Ok(buf),
+            Ok(n) => {
+                if resp_tx.is_closed() {
+                    break;
+                }
+                let _reading = Reading::start(&gate.reading);
+                let at = start + sent + n as u64;
+                crate::runtime::io::read_chunk_offloaded(file, buf, at, take - n).await
+            }
+            Err(e) => Err(e),
+        };
         let mut buf = match read {
             Ok(b) => b,
             Err(e) => {
@@ -155,22 +195,25 @@ pub(super) async fn send_file(
 /// 引き取り式のストリームへ許しを出す（送信バッファを flush した後に、接続のループが呼ぶ）。
 ///
 /// `pulls` は待った順の列で、許しを出したものは後ろへ回す。ウィンドウの尽きたストリームは順番を保ったまま飛ばす（ほかを
-/// 待たせない）。終わった・捨てたストリームはここで列から落とす。出し済みの量は毎回ストリームから数えるので、リセットで
-/// 捨てた分を戻す所は要らない。
+/// 待たせない）。終わった・捨てたストリームはここで列から落とす。出し済みの量は毎回数え直すので、リセットで捨てた分を
+/// 戻す所は要らない。捨てたストリームでも、offload の読みが終わるまで（列で待つ間も）は 1 単位に数える: 数えないと、要求と
+/// リセットを繰り返すクライアントが、遅いディスクの上で読みとバッファを際限なく積める。読みが終わるとタスクが通知する。
 ///
 /// 許しに下限は置かない: 初期ウィンドウが下限より小さいクライアントが、いつまでも受け取れなくなる
 pub(super) fn grant<S>(
     conn: &http2::Http2Connection<S>,
     streams: &http2::stream::StreamIdMap<H2ActiveStream>,
-    pulls: &mut VecDeque<u32>,
+    pulls: &mut Pulls,
     send_blocked: &mut bool,
 ) where
     S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
 {
-    let gate = |id: &u32| streams.get(id).and_then(|st| st.pull.as_ref());
     let (mut units, mut granted, mut waiting) = (0usize, 0i64, false);
-    pulls.retain(|id| {
-        let Some(g) = gate(id) else { return false };
+    pulls.retain(|(id, g)| {
+        if !streams.contains_key(id) {
+            units += usize::from(g.is_reading());
+            return g.is_reading();
+        }
         waiting |= g.is_waiting();
         units += usize::from(g.granted.get() > 0);
         granted += i64::from(g.granted.get());
@@ -190,16 +233,12 @@ pub(super) fn grant<S>(
         if units >= PULL_UNITS || avail <= 0 {
             break;
         }
-        let id = pulls[at];
-        let Some((st, g)) = streams
-            .get(&id)
-            .and_then(|st| Some((st, st.pull.as_ref()?)))
-            .filter(|(_, g)| g.is_waiting())
-        else {
+        let (id, g) = &pulls[at];
+        let Some(st) = streams.get(id).filter(|_| g.is_waiting()) else {
             at += 1;
             continue;
         };
-        let stream_window = i64::from(conn.stream_send_window(id));
+        let stream_window = i64::from(conn.stream_send_window(*id));
         if stream_window <= 0 {
             *send_blocked = true;
             at += 1;
@@ -214,8 +253,8 @@ pub(super) fn grant<S>(
         st.resp_rx.wake_sender();
         units += 1;
         avail -= i64::from(n);
-        pulls.remove(at);
-        pulls.push_back(id);
+        let entry = pulls.remove(at);
+        pulls.extend(entry);
     }
 }
 
@@ -347,5 +386,134 @@ mod tests {
         drop(rx);
         assert_eq!(count.0.load(Ordering::Relaxed), 2);
         assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    /// 送受信をしない接続
+    struct NullIo;
+
+    impl crate::runtime::io::AsyncReadRent for NullIo {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            (Ok(0), buf)
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for NullIo {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            let len = buf.bytes_init();
+            (Ok(len), buf)
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `Pull` を受け取った後のストリーム
+    fn pulling(
+        resp_rx: crate::stream_channel::Receiver<H2RespMsg>,
+        gate: &Rc<PullGate>,
+    ) -> H2ActiveStream {
+        H2ActiveStream {
+            resp_rx,
+            req_tx: None,
+            req_pending: VecDeque::new(),
+            req_streaming: false,
+            req_eof: true,
+            req_bytes_total: 0,
+            max_request_body: 0,
+            head_sent: true,
+            end_sent: false,
+            pending_body: None,
+            end_with_pending: false,
+            peeked: None,
+            head_req: false,
+            send_watch: crate::l7::SendStallWatch::new(),
+            pull: Some(Rc::clone(gate)),
+        }
+    }
+
+    /// 要求 → 許し → リセットを繰り返しても、offload の列で待つ・走っている読みは 1 接続に [`PULL_UNITS`] まで。読みが
+    /// 終われば、接続へ通知が来て、次の許しが出る
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_reads_of_reset_streams_count_until_they_finish() {
+        use crate::runtime::offload::offload;
+        use std::sync::{Arc, Condvar, Mutex};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            // 読みがページキャッシュに当たらない（`RWF_NOWAIT` を受け付けない）ファイル
+            // 理由付き allow: テストのフィクスチャ（ホットパス外）
+            #[allow(clippy::disallowed_methods)]
+            let file = Arc::new(std::fs::File::open("/proc/version").unwrap());
+            // offload のスレッド（8 本まで）を全部塞ぐ
+            let open = Arc::new((Mutex::new(false), Condvar::new()));
+            for _ in 0..8 {
+                let open = Arc::clone(&open);
+                crate::runtime::spawn(offload(move || {
+                    let mut ok = open.0.lock().unwrap();
+                    while !*ok {
+                        ok = open.1.wait(ok).unwrap();
+                    }
+                }));
+            }
+            crate::runtime::yield_now().await;
+
+            let notify = crate::stream_channel::Notify::new();
+            let mut conn = http2::Http2Connection::new(NullIo, Default::default());
+            let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
+            let (mut pulls, mut send_blocked) = (Pulls::new(), false);
+            let mut reads = Vec::new();
+            for i in 0..20u32 {
+                let id = 1 + 2 * i;
+                conn.open_stream_for_test(id);
+                let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+                let (file, task_notify) = (Arc::clone(&file), notify.clone());
+                crate::runtime::spawn(async move {
+                    send_file(&tx, &task_notify, &file, 0, 10).await;
+                    task_notify.notify();
+                });
+                crate::runtime::yield_now().await;
+                let crate::stream_channel::TryRecv::Item(H2RespMsg::Pull(gate)) = rx.try_recv()
+                else {
+                    panic!("the task must hand over its gate first");
+                };
+                pulls.push_back((id, Rc::clone(&gate)));
+                streams.insert(id, pulling(rx, &gate));
+                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                // 半分は、タスクが動く前（許しを取る前）にリセットする
+                if i % 2 == 0 {
+                    crate::runtime::yield_now().await;
+                }
+                streams.remove(&id);
+                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                crate::runtime::yield_now().await;
+                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                reads.push(gate);
+                let queued = reads.iter().filter(|g| g.reading.get()).count();
+                assert!(
+                    queued <= PULL_UNITS,
+                    "{queued} reads after {} resets",
+                    i + 1
+                );
+            }
+            assert_eq!(pulls.len(), PULL_UNITS, "the queued reads hold the units");
+
+            *open.0.lock().unwrap() = true;
+            open.1.notify_all();
+            while reads.iter().any(|g| g.reading.get()) {
+                notify.wait().await;
+            }
+            grant(&conn, &streams, &mut pulls, &mut send_blocked);
+            assert!(pulls.is_empty(), "finished reads release their units");
+        });
     }
 }

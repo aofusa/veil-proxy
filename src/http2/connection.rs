@@ -1972,6 +1972,13 @@ where
         self.write_buf.len()
     }
 
+    /// 試験用: 要求を受け終えたストリームを 1 本開く
+    #[cfg(test)]
+    pub(crate) fn open_stream_for_test(&mut self, stream_id: u32) {
+        let stream = self.streams.get_or_create_client_stream(stream_id).unwrap();
+        stream.recv_headers(true).unwrap();
+    }
+
     /// 接続の送信ウィンドウ（静的配信の本文を、送れる分だけ読ませるのに使う。F-408）
     pub(crate) fn conn_send_window(&self) -> i32 {
         self.conn_send_window
