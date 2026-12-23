@@ -139,13 +139,9 @@ where
                 // B-865: reactor の可読の待ちは、可読なら最初の poll で `Ready` を返し予算を数えない。平文の出ない読みが
                 // 続く間も実行器へ戻るように数える（io_uring は待ちが必ず戻る）
                 Ready::A if !a.fill_ready() => {
-                    #[cfg(veil_rt_reactor)]
-                    crate::tls_writev::CoopTick.await;
                     continue;
                 }
                 Ready::B if !b.fill_ready() => {
-                    #[cfg(veil_rt_reactor)]
-                    crate::tls_writev::CoopTick.await;
                     continue;
                 }
                 r => r,
