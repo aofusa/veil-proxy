@@ -1313,7 +1313,7 @@ pub(crate) fn raw_io_done(n: usize) {
 
 /// 送信バッファの空きを待って戻った: 実行器へ本当に戻っていたので、続けて書いた量を 0 から数え直す（B-937）
 pub(crate) fn raw_io_waited() {
-    RAW_IO.with(|r| r.run.set(r.total.get()));
+    RAW_IO.with(|r| r.run.set(r.run.get()));
 }
 
 /// `poll` で書く経路の [`raw_io_turn_over`] と譲り。`false` なら、呼び出し側は `Poll::Pending` を返す（自分を起こし済み）。
