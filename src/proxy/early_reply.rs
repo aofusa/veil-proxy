@@ -4,8 +4,10 @@
 //! すると、書き込みが失敗しないまま（FIN で閉じた・別の機械・閉じずに読まない）クライアントが送るのを止めたときに、応答を
 //! 読まずに本文の期限で切っていた。[`ReplyWatch`] は、上りが待つ間だけ上流の可読を見て、読めるようになったら届いたものを覗く:
 //!
-//! - 最終の応答の始まり・EOF・誤り: 上りを止める。応答はソケット（か復号済みの平文）に残したままなので、呼び出し側が
-//!   いつもの応答の中継で読む
+//! - 誤りの最終の応答（4xx・5xx・101 など）の始まり・EOF・誤り: 上りを止める。応答はソケット（か復号済みの平文）に残した
+//!   ままなので、呼び出し側がいつもの応答の中継で読む
+//! - 2xx・3xx の始まり: 上りを続け、もう見ない。見出しを先に返して本文を読み続ける上流への上りを切らず、接続も使い回せる。
+//!   応答は残したままで、上りの後のいつもの応答の中継が読む
 //! - 1xx（101 を除く）: 中継（`drain_interim_responses`・`h2_skip_interim_responses`）と同じく読み捨てて、上りを続ける
 //! - 平文の出ない TLS のレコード（セッションチケットなど）: 取り込んで待ちへ戻る
 //!
@@ -29,8 +31,10 @@ const MAX_INTERIM_TOTAL: usize = 64 * 1024;
 pub(super) enum Look {
     /// 応答はまだ始まっていない（1xx・制御のレコードは読み捨てた）
     Nothing,
-    /// 最終の応答が始まった・上流が閉じた・読みの誤り
+    /// 誤りの最終の応答が始まった・上流が閉じた・読みの誤り
     Stop,
+    /// 誤りでない最終の応答（2xx・3xx）が始まった。上りを続け、もう見ない
+    Carry,
     /// 途中までの 1xx（か、1xx かまだ分からない）。読み捨てられず、残したまま待つと可読のまま回り続ける
     Unclear,
 }
@@ -52,6 +56,7 @@ fn skim(data: &[u8]) -> (usize, Look) {
         match rest.get(9) {
             None => return (at, Look::Unclear),
             Some(b'1') => {}
+            Some(b'2' | b'3') => return (at, Look::Carry),
             Some(_) => return (at, Look::Stop),
         }
         match parse_http_response(rest) {
@@ -253,7 +258,8 @@ impl ReplyWatch {
                 return Poll::Ready(());
             }
             Look::Nothing if self.skipped <= MAX_INTERIM_TOTAL => {}
-            Look::Nothing | Look::Unclear => {
+            // 応答を残したまま見続けると、可読のまま回り続ける
+            Look::Nothing | Look::Unclear | Look::Carry => {
                 self.state = State::Off;
                 return Poll::Pending;
             }
@@ -429,7 +435,12 @@ mod tests {
             (interim.into(), n, Look::Nothing),
             // 最終の応答は、見出しが揃う前でもステータスの 1 桁目で決まる
             ("HTTP/1.1 4".into(), 0, Look::Stop),
+            ("HTTP/1.1 5".into(), 0, Look::Stop),
             (format!("{interim}HTTP/1.1 413 x"), n, Look::Stop),
+            // 誤りでない最終の応答は、上りを止めない
+            ("HTTP/1.1 2".into(), 0, Look::Carry),
+            ("HTTP/1.1 302 ".into(), 0, Look::Carry),
+            (format!("{interim}HTTP/1.1 200 OK\r\n"), n, Look::Carry),
             ("HTTP/1.1 101 Switching\r\n\r\n".into(), 0, Look::Stop),
             ("garbage".into(), 0, Look::Stop),
             ("HTTP/1.1 1\x01\r\n".into(), 0, Look::Stop),
