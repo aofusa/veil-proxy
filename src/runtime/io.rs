@@ -768,6 +768,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f408.bin");
         let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        // 理由付き allow: テストのフィクスチャ（ホットパス外）
+        #[allow(clippy::disallowed_methods)]
         std::fs::write(&path, &data).unwrap();
         // 理由付き allow: テストのフィクスチャ（ホットパス外）
         #[allow(clippy::disallowed_methods)]

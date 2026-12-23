@@ -5224,15 +5224,12 @@ pub(super) async fn h2_sendfile(
             )
         }
         Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
-            return Box::pin(h2_send_file_chunks(
-                &static_route!(),
-                &sreq,
-                &sib_info,
+            return Box::pin(h2_send_open_sibling(
+                static_route!(),
+                sreq,
                 mime_type,
-                sib.validators(),
-                crate::static_response::no_compression(),
-                None,
-                true,
+                sib_info,
+                sib,
             ))
             .await;
         }
@@ -5353,8 +5350,6 @@ async fn h2_send_open_file(
             route.content_cfg,
         )
         .await;
-        // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
-        let plain = crate::static_response::no_compression();
         match sibling {
             Some(SiblingContent::Whole(data, sib)) => {
                 let resp = build_h2_static_response(
@@ -5363,7 +5358,8 @@ async fn h2_send_open_file(
                     mime,
                     sib.validators(),
                     route.security,
-                    plain,
+                    // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+                    crate::static_response::no_compression(),
                     None,
                     None,
                     true,
@@ -5371,17 +5367,7 @@ async fn h2_send_open_file(
                 return route.emit_whole(resp).await;
             }
             Some(SiblingContent::Open(sib_info, sib)) => {
-                return h2_send_file_chunks(
-                    &route,
-                    &sreq,
-                    &sib_info,
-                    mime,
-                    sib.validators(),
-                    plain,
-                    None,
-                    true,
-                )
-                .await;
+                return h2_send_open_sibling(route, sreq, mime, sib_info, sib).await;
             }
             None => {}
         }
@@ -5401,6 +5387,28 @@ async fn h2_send_open_file(
         route.compression,
         Some(static_ctx),
         force_vary,
+    )
+    .await
+}
+
+/// 大きい事前圧縮の兄弟（開いただけの `info`）を塊で送る（値で受けるので、箱の外のフューチャに兄弟が載らない）
+#[cfg(feature = "http2")]
+async fn h2_send_open_sibling(
+    route: H2StaticRoute<'_>,
+    sreq: crate::static_response::StaticRequest<'_>,
+    mime: &str,
+    info: cache::CachedFileInfo,
+    sib: cache::precompressed::Sibling,
+) -> (u16, u64) {
+    h2_send_file_chunks(
+        &route,
+        &sreq,
+        &info,
+        mime,
+        sib.validators(),
+        crate::static_response::no_compression(),
+        None,
+        true,
     )
     .await
 }
