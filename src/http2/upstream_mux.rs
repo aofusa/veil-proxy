@@ -434,6 +434,9 @@ impl H2Mux {
         if !self.has_capacity() {
             return None;
         }
+        if method == b"CONNECT" && !path.is_empty() {
+            return None;
+        }
         let mut g = self.sh.inner.borrow_mut();
         let id = g.next_id;
 
