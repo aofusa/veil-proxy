@@ -5557,3 +5557,8 @@ path = "{www}"
 #[cfg(all(feature = "http2", feature = "http3"))]
 #[path = "standalone/coop_budget_tests.rs"]
 mod coop_budget_tests;
+
+// B-863: HTTP/2 の静的ファイルを 1 本の接続で多数同時に求めても応答は止まらない
+#[cfg(all(feature = "http2", feature = "http3"))]
+#[path = "standalone/b863_h2_many_streams_tests.rs"]
+mod b863_h2_many_streams_tests;
