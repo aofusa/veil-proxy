@@ -1975,3 +1975,155 @@ fn b778_early_response_is_followed_by_eof_at_once() {
         assert!(waited < Duration::from_millis(600), "EOF after {waited:?}");
     });
 }
+
+/// 要求のヘッダが届いたら、`writes` を順に（間を 50 ms 空けて）書き、接続を開けておく上流
+fn interim_then_final(writes: Vec<Vec<u8>>, hold: Receiver<()>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.set_nodelay(true).unwrap();
+        let mut got = Vec::new();
+        let mut byte = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\n") {
+            match s.read(&mut byte) {
+                Ok(1) => got.push(byte[0]),
+                _ => return,
+            }
+        }
+        for (i, w) in writes.iter().enumerate() {
+            if i > 0 {
+                // 理由付き allow: 試験の上流のスレッドで、読みを分けるために待つ（データプレーンの外）
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if s.write_all(w).is_err() {
+                break;
+            }
+        }
+        let _ = hold.recv();
+    });
+    addr
+}
+
+/// ストリーム 1 の応答を END_STREAM まで読む（ステータス, 本文, END_STREAM を見たか）。5 秒届かなければそこまでを返す
+fn h2_whole_response(c: &mut TcpStream) -> (String, String, bool) {
+    use crate::http2::hpack::HpackDecoder;
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let (mut status, mut body) = (String::new(), Vec::new());
+    let mut decoder = HpackDecoder::new(4096);
+    let mut ended = false;
+    'io: while !ended {
+        match c.read(&mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+        while got.len() >= 9 {
+            let len = u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize;
+            if got.len() < 9 + len {
+                break;
+            }
+            let f: Vec<u8> = got.drain(..9 + len).collect();
+            match f[3] {
+                0 => body.extend_from_slice(&f[9..]),
+                1 => {
+                    for h in decoder.decode(&f[9..]).unwrap() {
+                        if h.name.as_ref() == b":status" {
+                            status = String::from_utf8_lossy(&h.value).into_owned();
+                        }
+                    }
+                }
+                3 => break 'io,
+                _ => continue,
+            }
+            if f[3] <= 1 && f[4] & 1 != 0 {
+                ended = true;
+                break 'io;
+            }
+        }
+    }
+    (status, String::from_utf8_lossy(&body).into_owned(), ended)
+}
+
+/// HTTP/2 の下流 → HTTP/1.1 の上流で `writes` を返させ、クライアントが `want`（ステータス, 本文）を END_STREAM 付きで受け、
+/// 上流の成功に数えることを確かめる。`pooled` は上流の接続がプールへ戻る本数
+fn check_interim(writes: Vec<Vec<u8>>, want: (&'static str, Option<&'static str>), pooled: usize) {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let (hold, hold_rx) = std::sync::mpsc::channel::<()>();
+    let addr = interim_then_final(writes, hold_rx);
+    let (ctx, st) = mesh(addr, UpstreamProto::Http1, None);
+    st.consecutive_5xx.store(1, Ordering::Relaxed);
+    st.consecutive_gateway.store(1, Ordering::Relaxed);
+    drive(true, false, ctx, st.clone(), hold, move |c| {
+        c.write_all(&h2_request_head(&[], true)).unwrap();
+        let (status, body, ended) = h2_whole_response(c);
+        assert_eq!(
+            (status.as_str(), ended),
+            (want.0, true),
+            "body: {:?}",
+            body.chars().take(200).collect::<String>()
+        );
+        if let Some(b) = want.1 {
+            assert_eq!(body, b);
+        }
+    });
+    assert_eq!(super::upstream::h1_pooled(), pooled, "pooled");
+    // 2xx は成功（続けての失敗を 0 に戻す）。1xx の洪水の 502 は、大きすぎるヘッダと同じ gateway の失敗
+    let gateway = st.consecutive_gateway.load(Ordering::Relaxed);
+    assert_eq!(gateway, if want.0 == "200" { 0 } else { 2 });
+}
+
+const EARLY_HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n";
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+const FINAL: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+
+#[test]
+fn b872_interim_and_final_in_one_read() {
+    check_interim(
+        vec![[EARLY_HINTS, FINAL].concat()],
+        ("200", Some("hello")),
+        1,
+    );
+}
+
+#[test]
+fn b872_early_hints_then_final() {
+    check_interim(
+        vec![EARLY_HINTS.to_vec(), FINAL.to_vec()],
+        ("200", Some("hello")),
+        1,
+    );
+}
+
+#[test]
+fn b872_continue_then_final() {
+    check_interim(
+        vec![CONTINUE.to_vec(), FINAL.to_vec()],
+        ("200", Some("hello")),
+        1,
+    );
+}
+
+#[test]
+fn b872_two_interim_responses() {
+    // 2 つ目の 1xx と最終の応答の先頭が同じ読みで届き、残りは次の読みになる
+    let (a, b) = FINAL.split_at(20);
+    check_interim(
+        vec![CONTINUE.to_vec(), [EARLY_HINTS, a].concat(), b.to_vec()],
+        ("200", Some("hello")),
+        1,
+    );
+}
+
+/// 終わらない 1xx は、ヘッダの大きさの上限で 502 にする
+#[test]
+fn b872_endless_interim_responses_are_bounded() {
+    let flood = CONTINUE.repeat(super::http1::MAX_HEAD_BYTES / CONTINUE.len() + 100);
+    check_interim(vec![flood], ("502", None), 0);
+}
