@@ -245,7 +245,7 @@ impl ReplyWatch {
             return false;
         }
         self.grace = None;
-        true
+        false
     }
 
     /// 可読か。偽なら待ち（か、待ちを張るまでの猶予）が張ってあり、可読になれば（猶予が終われば）タスクが起きる
