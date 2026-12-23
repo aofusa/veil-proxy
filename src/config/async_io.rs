@@ -34,6 +34,12 @@ pub trait AsyncWriter {
     /// このクライアントへ書いた応答の本文が途中で切れた。TLS のクライアントの接続は close_notify を送らずに閉じる
     /// （`skip_close_notify`。F-284）。TLS 以外は何もしない
     fn response_truncated(&mut self) {}
+
+    /// 要求の本文を送る先の上流に、早い応答か切断が来ていれば `Ready`（B-911。`proxy::early_reply`）。ほかは見ない
+    #[inline]
+    fn poll_early_reply(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::task::Poll::Pending
+    }
 }
 
 // TcpStream用の実装

@@ -559,6 +559,18 @@ impl KtlsClientStream {
         }
     }
 
+    /// 可読になったソケットに届いているレコードを待たずに取り込み、未読の平文を見せる（B-911）。空は、平文がまだ無い。
+    /// 平文を残さずに相手が閉じたら誤り。`None` は、カーネルが平文を返す接続（kTLS の受信。ソケットを直に覗く）
+    pub(crate) fn unread_plaintext(&mut self) -> io::Result<Option<&mut Vec<u8>>> {
+        if self.conn.is_none() && self.drained_buffer.is_empty() {
+            return Ok(None);
+        }
+        if self.fill_plaintext_nonblocking()? && self.drained_buffer.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Some(&mut self.drained_buffer))
+    }
+
     /// ALPN で HTTP/2（`h2`）が選ばれたか（F-175）。
     #[inline]
     pub fn negotiated_h2(&self) -> bool {

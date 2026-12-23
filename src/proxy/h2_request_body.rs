@@ -90,6 +90,34 @@ impl UploadStall {
     }
 }
 
+/// [`next_upload_chunk`] の結果
+#[cfg(feature = "http2")]
+pub(super) enum UploadStep {
+    Chunk(Bytes),
+    /// 本文が終わった（か、途中で切れた）
+    End,
+    /// 上流の早い応答か切断が来た
+    EarlyReply,
+}
+
+/// 要求の本文の次の塊を待つ。塊が先に在れば上流は見ず、待つ間だけ上流の早い応答と切断も見る（B-911）
+#[cfg(feature = "http2")]
+pub(super) async fn next_upload_chunk<B: UpstreamSocket>(
+    req_rx: &crate::stream_channel::Receiver<Bytes>,
+    backend: &mut B,
+    watch: &mut ReplyWatch,
+) -> UploadStep {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| match req_rx.poll_recv(cx) {
+        Poll::Ready(Some(chunk)) => Poll::Ready(UploadStep::Chunk(chunk)),
+        Poll::Ready(None) => Poll::Ready(UploadStep::End),
+        Poll::Pending => watch
+            .poll_waiting(backend, cx)
+            .map(|()| UploadStep::EarlyReply),
+    })
+    .await
+}
+
 /// 所有バッファ（`Bytes`）をバックエンドへ全量書き込む（部分書き込みを正しく処理）。
 ///
 /// 共通の `write_all`（io.rs）は単一 `write` 前提で部分書き込み時に誤動作するため、
@@ -102,15 +130,26 @@ pub(super) async fn backend_write_all_bytes<B>(
     backend: &mut B,
     mut buf: Bytes,
     stall: &mut UploadStall,
+    watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent,
+    B: crate::runtime::io::AsyncWriteRent + UpstreamSocket,
 {
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
-        let Some((res, returned)) = stall.bound(backend.write(buf)).await else {
-            return Err(io::ErrorKind::TimedOut.into());
+        let fd = backend.socket_fd();
+        let write = backend.write(buf);
+        let written = if B::PLAIN {
+            stall.bound(watch.beside_write::<true, _>(fd, write)).await
+        } else {
+            stall.bound(watch.beside_write::<false, _>(fd, write)).await
+        };
+        let (res, returned) = match written {
+            Some(Some(r)) => r,
+            // B-911: 書けない間に、上流の早い応答か切断が来た
+            Some(None) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            None => return Err(io::ErrorKind::TimedOut.into()),
         };
         match res {
             Ok(0) => {
@@ -145,18 +184,19 @@ pub(super) async fn send_backend_chunk<B>(
     backend: &mut B,
     data: Bytes,
     stall: &mut UploadStall,
+    watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent,
+    B: crate::runtime::io::AsyncWriteRent + UpstreamSocket,
 {
     if data.is_empty() {
         return Ok(());
     }
     let mut header = Vec::with_capacity(18);
     push_chunk_size_line(&mut header, data.len());
-    backend_write_all_bytes(backend, Bytes::from(header), stall).await?;
-    backend_write_all_bytes(backend, data, stall).await?;
-    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n"), stall).await?;
+    backend_write_all_bytes(backend, Bytes::from(header), stall, watch).await?;
+    backend_write_all_bytes(backend, data, stall, watch).await?;
+    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n"), stall, watch).await?;
     Ok(())
 }
 

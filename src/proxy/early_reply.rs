@@ -1,0 +1,431 @@
+//! 要求の本文を上流へ送っている間も、上流の早い応答と切断に気づく（B-911）
+//!
+//! 上流は本文の途中で応答（413・401 など）を返して、閉じるか、読むのをやめることがある。本文の書き込みの誤りだけを合図に
+//! すると、書き込みが失敗しないまま（FIN で閉じた・別の機械・閉じずに読まない）クライアントが送るのを止めたときに、応答を
+//! 読まずに本文の期限で切っていた。[`ReplyWatch`] は、上りが待つ間だけ上流の可読を見て、読めるようになったら届いたものを覗く:
+//!
+//! - 最終の応答の始まり・EOF・誤り: 上りを止める。応答はソケット（か復号済みの平文）に残したままなので、呼び出し側が
+//!   いつもの応答の中継で読む
+//! - 1xx（101 を除く）: 中継（`drain_interim_responses`・`h2_skip_interim_responses`）と同じく読み捨てて、上りを続ける
+//! - 平文の出ない TLS のレコード（セッションチケットなど）: 取り込んで待ちへ戻る
+//!
+//! 応答の読み（RECV）そのものを早く出す形にしないのは、TLS の読みがセッションを借りたままになって書き込みと並べられず、
+//! 応答の中継の全部の入口が、途中まで進んだ読みを受け取れなければならないため。
+
+use super::*;
+use std::future::Future;
+use std::pin::pin;
+#[cfg(not(veil_poller_epoll))]
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// 1 回に覗く量。1xx の見出しより十分に大きければよい（最終の応答は先頭の 10 バイトで決まる）
+const PEEK_SIZE: usize = 4096;
+/// 1 つの要求で読み捨てる 1xx の合計の上限。超えたら見るのをやめ、残りは応答の中継の上限に任せる
+const MAX_INTERIM_TOTAL: usize = 64 * 1024;
+
+/// 届いているものの見立て
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    /// 応答はまだ始まっていない（1xx・制御のレコードは読み捨てた）
+    Nothing,
+    /// 最終の応答が始まった・上流が閉じた・読みの誤り
+    Stop,
+    /// 途中までの 1xx（か、1xx かまだ分からない）。読み捨てられず、残したまま待つと可読のまま回り続ける
+    Unclear,
+}
+
+/// 応答のバイト列の先頭から、読み捨ててよい 1xx のバイト数と、その後ろの見立て
+fn skim(data: &[u8]) -> (usize, Look) {
+    const VERSION: &[u8] = b"HTTP/1.";
+    let mut at = 0;
+    loop {
+        let rest = &data[at..];
+        if rest.is_empty() {
+            return (at, Look::Nothing);
+        }
+        let n = rest.len().min(VERSION.len());
+        if rest[..n] != VERSION[..n] {
+            return (at, Look::Stop);
+        }
+        // "HTTP/1.1 " の次がステータスの 1 桁目
+        match rest.get(9) {
+            None => return (at, Look::Unclear),
+            Some(b'1') => {}
+            Some(_) => return (at, Look::Stop),
+        }
+        match parse_http_response(rest) {
+            Some(p) if p.status_code < 200 && p.status_code != 101 => at += p.header_len,
+            Some(_) => return (at, Look::Stop),
+            None if response_head_invalid(rest) => return (at, Look::Stop),
+            None => return (at, Look::Unclear),
+        }
+    }
+}
+
+/// 1xx を捨てた後の見立て（捨てた分があれば、続きは次の可読で見る）
+fn settle(dropped: usize, look: Look) -> Look {
+    if dropped > 0 && look == Look::Unclear {
+        Look::Nothing
+    } else {
+        look
+    }
+}
+
+/// カーネルが平文を返すソケットを覗く。`control` は、覗いた誤りが平文でないレコードのものなら処理して `true` を返す
+fn look_socket(fd: RawFd, skipped: &mut usize, control: impl FnOnce(&io::Error) -> bool) -> Look {
+    crate::tls_writev::with_rx_scratch(|buf| {
+        let n = loop {
+            match crate::pool::peek_now(fd, &mut buf[..PEEK_SIZE]) {
+                Ok(0) => return Look::Stop,
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Look::Nothing,
+                Err(e) => {
+                    return if control(&e) {
+                        Look::Nothing
+                    } else {
+                        Look::Stop
+                    }
+                }
+            }
+        };
+        let (interim, look) = skim(&buf[..n]);
+        *skipped += interim;
+        let mut left = interim;
+        while left > 0 {
+            match crate::pool::recv_now(fd, &mut buf[..left]) {
+                Ok(n) if n > 0 => left -= n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => return Look::Stop,
+            }
+        }
+        settle(interim, look)
+    })
+}
+
+/// HTTP/1.1 の上流の接続（[`ReplyWatch`] が見る）
+pub(super) trait UpstreamSocket {
+    /// ソケットを覗くだけで応答が見える（平文の接続）。偽なら [`look`](Self::look) に接続の `&mut` が要るので、書き込みの間は
+    /// 見ない
+    const PLAIN: bool;
+    fn socket_fd(&self) -> RawFd;
+    /// 可読になった接続に届いているものを、待たずに見る。読み捨てた 1xx の量を `skipped` に足す
+    fn look(&mut self, skipped: &mut usize) -> Look;
+}
+
+impl UpstreamSocket for TcpStream {
+    const PLAIN: bool = true;
+
+    #[inline]
+    fn socket_fd(&self) -> RawFd {
+        self.as_raw_fd()
+    }
+
+    fn look(&mut self, skipped: &mut usize) -> Look {
+        look_socket(self.as_raw_fd(), skipped, |_| false)
+    }
+}
+
+impl UpstreamSocket for ClientTls {
+    const PLAIN: bool = false;
+
+    #[inline]
+    fn socket_fd(&self) -> RawFd {
+        self.get_ref().as_raw_fd()
+    }
+
+    fn look(&mut self, skipped: &mut usize) -> Look {
+        match self.unread_plaintext() {
+            Ok(Some(data)) => {
+                let (interim, look) = skim(data);
+                *skipped += interim;
+                data.drain(..interim);
+                settle(interim, look)
+            }
+            // kTLS の受信: 制御のレコードで EIO になる（読み取りと同じ扱い）。close_notify は、それだけなら切断
+            #[cfg(all(veil_ktls, target_os = "linux"))]
+            Ok(None) => {
+                let fd = self.get_ref().as_raw_fd();
+                look_socket(fd, skipped, |e| {
+                    e.raw_os_error() == Some(libc::EIO)
+                        && matches!(
+                            crate::ktls::consume_control_record(
+                                fd,
+                                io::Error::from_raw_os_error(libc::EIO)
+                            ),
+                            Ok(crate::ktls::ControlRecord::Skipped)
+                        )
+                })
+            }
+            #[cfg(not(all(veil_ktls, target_os = "linux")))]
+            Ok(None) => look_socket(self.get_ref().as_raw_fd(), skipped, |_| false),
+            Err(_) => Look::Stop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// 可読の待ちを張っていない
+    Idle,
+    /// 張ってある（このタスクが起きる）
+    Armed,
+    /// 可読になったが、まだ見ていない
+    Ready,
+    /// もう見ない
+    Off,
+}
+
+/// 上りの間に上流の可読を見る。要求に 1 つ。確保はしない。
+///
+/// 可読の待ちは、上りが初めて待ったときに張り、可読になるまで張ったままにする（塊ごとに張り直さない）。io_uring では
+/// `POLL_ADD` 1 つ、epoll では読みの登録だけ（確認の `poll(2)` を打たない。登録は後の応答の読みが使う）。
+/// 可読の待ちはこの構造体と一緒に落ちて取り消されるので、上流の接続より先に落とす。登録した Waker を使い続けるので、
+/// Waker が変わらない 1 つのタスクからだけ使う（`UploadStall` と同じ）
+pub(super) struct ReplyWatch {
+    state: State,
+    skipped: usize,
+    /// 待ちを張らないまま行った書き込みの数（[`ReplyWatch::WRITES_BEFORE_ARM`] まで数える）
+    #[cfg(veil_rt_uring)]
+    unwatched_writes: u8,
+    #[cfg(not(veil_poller_epoll))]
+    readable: Option<crate::runtime::tcp::ReadableFd>,
+}
+
+impl ReplyWatch {
+    /// io_uring の書き込みは必ず 1 回は待つので、短い上りの `POLL_ADD` を増やさないよう、これだけ書いても本文を 1 度も
+    /// 待たなかった上り（クライアントのほうが速い）で初めて、書き込みの間に張る。上流が読まなくなってもソケットの
+    /// バッファがこの数の書き込みは受けるので、詰まるより前に張れる
+    #[cfg(veil_rt_uring)]
+    const WRITES_BEFORE_ARM: u8 = 16;
+
+    /// `enabled` が偽なら何も見ない（早い応答を中継できない要求）
+    #[inline]
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            state: if enabled { State::Idle } else { State::Off },
+            skipped: 0,
+            #[cfg(veil_rt_uring)]
+            unwatched_writes: 0,
+            #[cfg(not(veil_poller_epoll))]
+            readable: None,
+        }
+    }
+
+    /// 可読か。偽なら待ちが張ってあり、可読になればタスクが起きる
+    fn poll_readable(&mut self, fd: RawFd, cx: &mut Context<'_>) -> bool {
+        #[cfg(veil_poller_epoll)]
+        let ready = crate::runtime::executor::lazy_read_ready(fd, cx.waker());
+        #[cfg(not(veil_poller_epoll))]
+        let ready = {
+            let readable = self
+                .readable
+                .get_or_insert_with(|| crate::runtime::tcp::wait_readable_fd(fd));
+            match Pin::new(readable).poll(cx) {
+                Poll::Pending => false,
+                // 待ちを張れなかった（SQE が取れない。B-24）: 実行器へ戻って張り直す
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    cx.waker().wake_by_ref();
+                    false
+                }
+                // 待ちそのものの誤りは、続く覗きが見る
+                Poll::Ready(_) => true,
+            }
+        };
+        self.state = if ready { State::Ready } else { State::Armed };
+        ready
+    }
+
+    /// 上流に早い応答か切断が来ていれば `Ready`（上りを止める）。`Pending` なら、来たときにタスクが起きる
+    fn poll_look(
+        &mut self,
+        fd: RawFd,
+        cx: &mut Context<'_>,
+        mut look: impl FnMut(&mut usize) -> Look,
+    ) -> Poll<()> {
+        if self.state == State::Off {
+            return Poll::Pending;
+        }
+        if self.state != State::Ready && !self.poll_readable(fd, cx) {
+            return Poll::Pending;
+        }
+        match look(&mut self.skipped) {
+            Look::Stop => {
+                self.state = State::Off;
+                return Poll::Ready(());
+            }
+            Look::Nothing if self.skipped <= MAX_INTERIM_TOTAL => {}
+            Look::Nothing | Look::Unclear => {
+                self.state = State::Off;
+                return Poll::Pending;
+            }
+        }
+        // 続きがもう届いていれば、見るのは 1 回の poll に 1 度だけにして実行器へ戻る（平文の出ないレコードを送り続ける
+        // 上流で回り続けない。B-858・B-865）
+        if self.poll_readable(fd, cx) {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    /// クライアントの本文を待つ間に見る
+    #[inline]
+    pub(super) fn poll_waiting<U: UpstreamSocket>(
+        &mut self,
+        upstream: &mut U,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        let fd = upstream.socket_fd();
+        self.poll_look(fd, cx, |skipped| upstream.look(skipped))
+    }
+
+    /// 平文の上流が書き込みを受け付けるのを待つ間に見る（`&mut` は書き込みが借りているので、ソケットだけを見る）
+    fn poll_blocked(&mut self, fd: RawFd, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_look(fd, cx, |skipped| look_socket(fd, skipped, |_| false))
+    }
+
+    /// 上流への書き込みを待つ。`None` は、書き込みが待たされている間に早い応答か切断が来た（書き込みは取り消す。接続は使い
+    /// 回さない）。TLS の上流では見ない（書き込みがセッションを借りている）ので、書き込みの期限の後に応答を読む。
+    ///
+    /// io_uring で張っていない待ちを張るのは、[`Self::WRITES_BEFORE_ARM`] 回書いた後だけ
+    pub(super) async fn beside_write<const PLAIN: bool, F: Future>(
+        &mut self,
+        fd: RawFd,
+        write: F,
+    ) -> Option<F::Output> {
+        let mut write = pin!(write);
+        #[cfg(veil_rt_uring)]
+        if PLAIN && self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
+            self.unwatched_writes += 1;
+        }
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(r) = write.as_mut().poll(cx) {
+                return Poll::Ready(Some(r));
+            }
+            if !PLAIN {
+                return Poll::Pending;
+            }
+            #[cfg(veil_rt_uring)]
+            if self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
+                return Poll::Pending;
+            }
+            self.poll_blocked(fd, cx).map(|()| None)
+        })
+        .await
+    }
+
+    /// ソケットの待ち（可読・書き込みの空き）と並べて、平文の上流を見る（splice の経路）。`None` は [`Self::beside_write`] と同じ
+    #[cfg(all(veil_ktls, target_os = "linux"))]
+    pub(super) async fn beside_socket_wait<F: Future>(
+        &mut self,
+        fd: RawFd,
+        wait: F,
+    ) -> Option<F::Output> {
+        let mut wait = pin!(wait);
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(r) = wait.as_mut().poll(cx) {
+                return Poll::Ready(Some(r));
+            }
+            self.poll_blocked(fd, cx).map(|()| None)
+        })
+        .await
+    }
+
+    /// 上りを終えた後、張ってある可読の待ちで応答の最初のバイトを待つ（io_uring。取り消しの SQE を出さずに使い切る）。
+    /// 偽は、応答の見出しの期限が切れた。reactor の登録は、続く応答の読みがそのまま使うので何もしない
+    pub(super) async fn finish(self) -> bool {
+        #[cfg(veil_rt_uring)]
+        if self.state == State::Armed {
+            if let Some(readable) = self.readable {
+                return timeout(BACKEND_HEADER_TIMEOUT, readable).await.is_ok();
+            }
+        }
+        true
+    }
+}
+
+/// HTTP/1.1 の下流の要求の本文を送る先。書き込みの間と、[`AsyncWriter::poll_early_reply`] で本文を待つ間に、上流を見る
+pub(super) struct WatchedUpstream<'a, U> {
+    upstream: &'a mut U,
+    watch: ReplyWatch,
+}
+
+impl<'a, U: UpstreamSocket> WatchedUpstream<'a, U> {
+    #[inline]
+    pub(super) fn new(upstream: &'a mut U, enabled: bool) -> Self {
+        Self {
+            upstream,
+            watch: ReplyWatch::new(enabled),
+        }
+    }
+
+    /// [`ReplyWatch::finish`]
+    #[inline]
+    pub(super) async fn finish(self) -> bool {
+        self.watch.finish().await
+    }
+}
+
+impl<U: UpstreamSocket + AsyncWriter> AsyncWriter for WatchedUpstream<'_, U> {
+    async fn write_buf(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        let fd = self.upstream.socket_fd();
+        let write = self.upstream.write_buf(buf);
+        let written = if U::PLAIN {
+            self.watch.beside_write::<true, _>(fd, write).await
+        } else {
+            self.watch.beside_write::<false, _>(fd, write).await
+        };
+        // バッファは、取り消した書き込みと一緒に手放した
+        written.unwrap_or_else(|| (Err(io::ErrorKind::ConnectionAborted.into()), Vec::new()))
+    }
+
+    #[inline]
+    fn poll_early_reply(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.watch.poll_waiting(&mut *self.upstream, cx)
+    }
+}
+
+/// クライアントの本文の読み取りを待つ。待つ間に上流の早い応答か切断が来たら `None`（読み取りは取り消す。クライアントの接続は
+/// 応答の後に閉じる）
+#[inline]
+pub(super) async fn read_or_early_reply<F: Future, W: AsyncWriter>(
+    read: F,
+    writer: &mut W,
+) -> Option<F::Output> {
+    let mut read = pin!(read);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(r) = read.as_mut().poll(cx) {
+            return Poll::Ready(Some(r));
+        }
+        writer.poll_early_reply(cx).map(|()| None)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b911_skim_drops_interim_responses_and_finds_the_final_one() {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+        let n = interim.len();
+        let cases: &[(String, usize, Look)] = &[
+            (String::new(), 0, Look::Nothing),
+            (interim.into(), n, Look::Nothing),
+            // 最終の応答は、見出しが揃う前でもステータスの 1 桁目で決まる
+            ("HTTP/1.1 4".into(), 0, Look::Stop),
+            (format!("{interim}HTTP/1.1 413 x"), n, Look::Stop),
+            ("HTTP/1.1 101 Switching\r\n\r\n".into(), 0, Look::Stop),
+            ("garbage".into(), 0, Look::Stop),
+            ("HTTP/1.1 1\x01\r\n".into(), 0, Look::Stop),
+            ("HTTP/1.1 ".into(), 0, Look::Unclear),
+            ("HTTP/1.1 100 Cont".into(), 0, Look::Unclear),
+            (format!("{interim}HTT"), n, Look::Unclear),
+        ];
+        for (data, dropped, look) in cases {
+            assert_eq!(skim(data.as_bytes()), (*dropped, *look), "{data:?}");
+        }
+    }
+}

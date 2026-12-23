@@ -472,8 +472,28 @@ pub(crate) fn recv_now(
     fd: crate::runtime::handle::RawFd,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
+    recv_flags(fd, buf, 0)
+}
+
+/// 待たずに 1 回覗く（`MSG_PEEK`。バイトはソケットに残る。B-911）。読めるものが無ければ `WouldBlock`
+#[cfg(unix)]
+pub(crate) fn peek_now(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    recv_flags(fd, buf, libc::MSG_PEEK)
+}
+
+#[cfg(unix)]
+#[inline(always)]
+fn recv_flags(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+    flags: libc::c_int,
+) -> std::io::Result<usize> {
+    let flags = flags | libc::MSG_DONTWAIT;
     // SAFETY: buf は buf.len() バイト書き込める可変スライス。fd は呼び出し側が所有する有効なソケット。
-    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), flags) };
     if r < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -488,6 +508,25 @@ pub(crate) fn recv_now(
     fd: crate::runtime::handle::RawFd,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
+    recv_flags(fd, buf, 0)
+}
+
+/// Windows 版の `peek_now`
+#[cfg(windows)]
+pub(crate) fn peek_now(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    recv_flags(fd, buf, windows_sys::Win32::Networking::WinSock::MSG_PEEK)
+}
+
+#[cfg(windows)]
+#[inline(always)]
+fn recv_flags(
+    fd: crate::runtime::handle::RawFd,
+    buf: &mut [u8],
+    flags: i32,
+) -> std::io::Result<usize> {
     use windows_sys::Win32::Networking::WinSock::{recv, WSAGetLastError};
     let len = buf.len().min(i32::MAX as usize) as i32;
     // SAFETY: buf は len バイト書き込める可変スライス。fd は呼び出し側が所有する有効なソケット。
@@ -496,7 +535,7 @@ pub(crate) fn recv_now(
             crate::runtime::handle::win::to_socket(fd),
             buf.as_mut_ptr(),
             len,
-            0,
+            flags,
         )
     };
     if r < 0 {

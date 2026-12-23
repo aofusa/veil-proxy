@@ -34,7 +34,7 @@ use super::*;
 /// 戻り値は（動かしたバイト数, どこで終わったか）。終わりは要求の本文の向き（src = クライアント、dst = 上流）の名前で、
 /// `ClientClosed` は src の EOF・誤り、`ClientStalled` は src の読み取りの待ちが `src_idle` を越えた、`Upstream` は dst へ
 /// 書けなかった（dst の書き込みの待ちは `WRITE_TIMEOUT`）（B-627。要求の本文の中継が、クライアントの側の終わりを上流の失敗と
-/// 見分ける。応答の向きの呼び出し側は使わない）。`src_idle` は要求の本文ではルートの本文の期限（[`body_idle_timeout`]。
+/// 見分ける。応答の向きの呼び出し側は使わない。B-911: 要求の本文は [`splice_upload_body`] が運ぶ）。`src_idle` は要求の本文ではルートの本文の期限（[`body_idle_timeout`]。
 /// 届かなくなってから。B-707）、応答の本文では `READ_TIMEOUT`
 #[cfg(all(veil_ktls, target_os = "linux"))]
 pub(super) async fn splice_body_transfer(
@@ -140,6 +140,81 @@ pub(super) async fn splice_body_transfer(
     }
 
     (total, BodyEnd::Done)
+}
+
+/// 要求の本文（`Content-Length`）を、その場の splice(2) でクライアントから上流へ送る（[`splice_body_transfer`] の `direct` と
+/// 同じ形）。両端の待ちの間、上流の早い応答と切断も見て、来たら `Upstream` で終える（B-911）。応答の本文と共有しないのは、
+/// 見る費用を応答の経路に載せないため
+#[cfg(all(veil_ktls, target_os = "linux"))]
+async fn splice_upload_body(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    pipe: &SplicePipe,
+    mut remaining: usize,
+    client_idle: Duration,
+    watch: &mut ReplyWatch,
+) -> BodyEnd {
+    let client_fd = client.as_raw_fd();
+    let upstream_fd = upstream.as_raw_fd();
+    let mut since_yield = 0usize;
+    let chunk_size_config = {
+        let config = CURRENT_CONFIG.load();
+        match config.performance.chunk_size_mode {
+            ChunkSizeMode::Dynamic => calculate_optimal_chunk_size(remaining as u64),
+            ChunkSizeMode::Manual => config.performance.manual_chunk_size,
+        }
+    };
+    while remaining > 0 {
+        let chunk_size = remaining.min(chunk_size_config);
+        let n = match splice_now(client_fd, pipe.write_fd(), chunk_size, false) {
+            Ok(0) => return BodyEnd::ClientClosed,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let wait = watch.beside_socket_wait(upstream_fd, client.readable());
+                match timeout(client_idle, wait).await {
+                    Ok(Some(Ok(()))) => {}
+                    Ok(Some(Err(_))) => return BodyEnd::ClientClosed,
+                    Ok(None) => return BodyEnd::Upstream,
+                    Err(_) => return BodyEnd::ClientStalled,
+                }
+                continue;
+            }
+            Err(e) => {
+                warn!("splice body transfer error (src→pipe): {}", e);
+                return BodyEnd::ClientClosed;
+            }
+        };
+        // 続きが既に届いている見込みが高いときだけ `SPLICE_F_MORE`（B-25・B-295）
+        let more_follows = remaining > n && n == chunk_size;
+        let mut moved = 0usize;
+        while moved < n {
+            match splice_now(pipe.read_fd(), upstream_fd, n - moved, more_follows) {
+                Ok(0) => return BodyEnd::Upstream,
+                Ok(m) => moved += m,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let wait = watch.beside_socket_wait(upstream_fd, upstream.writable());
+                    match timeout(WRITE_TIMEOUT, wait).await {
+                        Ok(Some(Ok(()))) => {}
+                        _ => return BodyEnd::Upstream,
+                    }
+                }
+                Err(e) => {
+                    warn!("splice body transfer error (pipe→dst): {}", e);
+                    return BodyEnd::Upstream;
+                }
+            }
+        }
+        remaining -= n;
+        // その場の splice は待たずに進み続けるので、一定量ごとに譲る（B-295）
+        if remaining > 0 {
+            since_yield += n;
+            if since_yield >= SPLICE_YIELD_BYTES {
+                since_yield = 0;
+                crate::runtime::yield_now().await;
+            }
+        }
+    }
+    BodyEnd::Done
 }
 
 /// その場の splice で譲るまでに動かす量（B-295。平文の sendfile の 1 回の上限と同じ）
@@ -365,17 +440,23 @@ pub(super) async fn proxy_http_request_splice(
         // （届かなくなってから。ユーザー空間の中継と同じ。B-627・B-707: 以前は固定の `READ_TIMEOUT` で、ルートの値が効かな
         // かった）。上流への書き込みの待ちは `WRITE_TIMEOUT`（502）。途中で終わってパイプに残ったデータは、パイプを返すときの
         // 残りの検査で捨てる（`SplicePipe` の `Drop`）
-        let (_, end) = splice_body_transfer(
+        // B-911: 待つ間は、上流の早い応答と切断も見る（HEAD を除く。早い応答の中継が本文の有無を知らない）
+        let mut watch = ReplyWatch::new(!is_head);
+        let end = splice_upload_body(
             client_tcp,
             backend_stream,
             pipe,
             remaining_body,
-            true,
             body_idle_timeout(security.client_body_timeout_secs),
+            &mut watch,
         )
         .await;
         match end {
-            BodyEnd::Done => {}
+            BodyEnd::Done => {
+                if !watch.finish().await {
+                    return Some(Relay::Unanswered(504));
+                }
+            }
             // B-627: 上流へ書けなかった（上流の側の失敗。502）
             BodyEnd::Upstream => return Some(Relay::Dead),
             // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は 502 で、上流の失敗に数えた

@@ -47,7 +47,8 @@ pub(super) enum BodyEnd {
     ClientClosed,
     /// クライアントの本文が止まった（1 回の読み取りの待ちが本文の期限〈[`body_idle_timeout`]〉を越えた）。408
     ClientStalled,
-    /// 上流へ書けなかった（上流の側の失敗。502）
+    /// 上流へ書けなかった、または本文の途中で上流の早い応答か切断に気づいた（B-911）。呼び出し側は、上流の応答があれば
+    /// 中継し、無ければ上流の側の失敗の 502
     Upstream,
 }
 
@@ -80,10 +81,12 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
 ) -> BodyEnd {
     while remaining > 0 {
         let buf = buf_get();
-        let read_result = timeout(idle, reader.read_buf(buf)).await;
+        // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
+        let read_result = timeout(idle, read_or_early_reply(reader.read_buf(buf), writer)).await;
 
         let (res, mut returned_buf) = match read_result {
-            Ok(result) => result,
+            Ok(Some(result)) => result,
+            Ok(None) => return BodyEnd::Upstream,
             Err(_) => return BodyEnd::ClientStalled,
         };
 
@@ -252,10 +255,12 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
     loop {
         let buf = buf_get();
         // B-697: クライアントの読み取りの待ちごとにルートの本文の期限（届かなくなってから。B-707）
-        let read_result = timeout(idle, reader.read_buf(buf)).await;
+        // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
+        let read_result = timeout(idle, read_or_early_reply(reader.read_buf(buf), writer)).await;
 
         let (res, mut returned_buf) = match read_result {
-            Ok(result) => result,
+            Ok(Some(result)) => result,
+            Ok(None) => return ChunkedTransferResult::Ended(BodyEnd::Upstream),
             Err(_) => return ChunkedTransferResult::Ended(BodyEnd::ClientStalled),
         };
 

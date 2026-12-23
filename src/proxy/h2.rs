@@ -6191,7 +6191,10 @@ pub(super) async fn h2_run_streaming_upload<B>(
     notify: &crate::stream_channel::Notify,
 ) -> (u16, u64, u64)
 where
-    B: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+    B: crate::runtime::io::AsyncReadRent
+        + crate::runtime::io::AsyncWriteRentExt
+        + UpstreamSocket
+        + Unpin,
 {
     // B-245: HEAD への応答は本文を持たない（書く前に判定する）
     let is_head = request_is_head(&request);
@@ -6223,11 +6226,22 @@ where
     // 応答の中継が同じ 502 を返す。残りの本文は読まない（応答の後、接続の側が RST_STREAM(NO_ERROR) で送信を止める）。
     // B-886: 上流が読まなくなって打ち切ったときは、上流がまだ開いているので、応答の最初の読み取りは届いている早い応答の
     // ぶん（`EARLY_REPLY_WAIT`）だけ待つ（無ければ 504。上流の失敗に数える）
+    // B-911: 次の塊と書き込みの空きを待つ間は、上流の早い応答と切断も見て、来たらすぐ抜ける。`watch` は応答の中継の間も持つ
+    // （io_uring の可読の待ちは、応答が届けば終わる。先に落とすと取り消しの SQE とシステムコールが要る）
     let mut head_wait = READ_TIMEOUT;
+    let mut watch = ReplyWatch::new(true);
     'upload: {
-        while let Some(chunk) = req_rx.recv().await {
+        loop {
+            let chunk = match next_upload_chunk(req_rx, backend, &mut watch).await {
+                UploadStep::Chunk(chunk) => chunk,
+                UploadStep::End => break,
+                UploadStep::EarlyReply => {
+                    head_wait = crate::pool::EARLY_REPLY_WAIT;
+                    break 'upload;
+                }
+            };
             req_size = req_size.saturating_add(chunk.len() as u64);
-            if let Err(e) = send_backend_chunk(backend, chunk, &mut stall).await {
+            if let Err(e) = send_backend_chunk(backend, chunk, &mut stall, &mut watch).await {
                 if e.kind() == io::ErrorKind::TimedOut {
                     head_wait = crate::pool::EARLY_REPLY_WAIT;
                 }
@@ -6242,7 +6256,7 @@ where
         }
         // 終端チャンク。書けなくても応答は読む（B-851）。
         let last = Bytes::from_static(b"0\r\n\r\n");
-        if let Err(e) = backend_write_all_bytes(backend, last, &mut stall).await {
+        if let Err(e) = backend_write_all_bytes(backend, last, &mut stall, &mut watch).await {
             if e.kind() == io::ErrorKind::TimedOut {
                 head_wait = crate::pool::EARLY_REPLY_WAIT;
             }
