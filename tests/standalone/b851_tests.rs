@@ -11,6 +11,7 @@ use bytes::Bytes;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,13 +24,13 @@ const REST: usize = 8 * 1024 * 1024;
 /// 偽の上流の閉じ方
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Close {
-    /// 応答を書いてすぐ close（未読の本文が在れば RST）
+    /// 応答を書いてすぐ、どの OS でも RST で close（BSD は未読を残した close で FIN を出すので `SO_LINGER` 0 にする）
     Rst,
     /// 応答を書き、送信側を閉じ、256 KiB まで読み捨ててから、未読を残して close（nginx の lingering close の形）
     Linger,
     /// 応答を書き、送信側を閉じ、相手が閉じるまで全部読み捨てる
     Drain,
-    /// 応答を書かずに close（未読の本文が在れば RST）。502 で、上流の失敗に数える
+    /// 応答を書かずに、どの OS でも RST で close（`Rst` と同じ理由）。502 で、上流の失敗に数える
     Silent,
     /// `connection: close` を付けない応答を書き、接続を開いたまま本文を読まない（veil の書き込みは時間切れになる）
     Stall,
@@ -85,6 +86,29 @@ impl Up {
         }
     }
 
+    /// この後の close で FIN でなく RST を出す（`SO_LINGER` を有効にして待ち時間 0）
+    fn reset_on_close(&self) {
+        let sock = match self {
+            Up::Plain(s) => s,
+            Up::Tls(s) => &s.sock,
+        };
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: fd は借用中の `sock` が開いている。値は呼び出しの間生きる `libc::linger` で、長さはその型の大きさ
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_LINGER: {}", std::io::Error::last_os_error());
+    }
+
     fn shutdown_write(&mut self) {
         match self {
             Up::Plain(s) => {
@@ -134,6 +158,7 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
         return;
     }
     if close == Close::Silent {
+        up.reset_on_close();
         drop(up);
         flags.lock().unwrap().insert(case);
         return;
@@ -154,6 +179,10 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
     }
     match close {
         Close::Rst => {
+            // 200 は本文の無い後続の GET（未読が無く、元から FIN で閉じる筋書き）なので変えない
+            if status != 200 {
+                up.reset_on_close();
+            }
             drop(up);
             flags.lock().unwrap().insert(case);
         }
