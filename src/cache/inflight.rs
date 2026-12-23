@@ -143,7 +143,7 @@ impl UncachedRead {
 
 impl Drop for UncachedRead {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.len, Ordering::Relaxed);
+        let _ = (self.counter, self.len);
     }
 }
 
