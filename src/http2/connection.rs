@@ -1827,7 +1827,7 @@ where
     /// WINDOW_UPDATE を送信 (必要に応じて)
     async fn maybe_send_window_update(&mut self, stream_id: u32) -> Http2Result<()> {
         // コネクションレベル
-        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_target = defaults::CONNECTION_WINDOW_SIZE as i32;
         let conn_increment = conn_target - self.conn_recv_window;
         if conn_increment > (conn_target / 2) {
             let frame = self
