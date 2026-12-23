@@ -101,7 +101,6 @@ struct H2<S> {
 struct Frame {
     kind: u8,
     flags: u8,
-    stream: u32,
     payload: Vec<u8>,
 }
 
@@ -175,7 +174,6 @@ impl<S: Read + Write> H2<S> {
                     let f = Frame {
                         kind: h[3],
                         flags: h[4],
-                        stream: u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff,
                         payload: self.buf[9..9 + len].to_vec(),
                     };
                     self.buf.drain(..9 + len);
