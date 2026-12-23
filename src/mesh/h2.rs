@@ -1239,12 +1239,15 @@ async fn to_h1(
                 return out;
             }
             let status = resp.code.unwrap_or(502);
-            // 上流の 1xx は捨てて次のヘッダを読む（B-872。HTTP/1.1 の下流の `read_resp_head` と同じ。101 はそのまま）。
-            // 続きは `rbuf` に残っている。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る
-            if (100..200).contains(&status) && status != 101 {
-                interim_bytes += head.len();
-                if interim_bytes <= super::http1::MAX_HEAD_BYTES {
-                    continue;
+            // 上流の 1xx は捨てて次のヘッダを読む（B-872。HTTP/1.1 の下流の `read_resp_head` と同じ）。続きは `rbuf` に
+            // 残っている。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る。101 は、HTTP/2 の下流からは
+            // upgrade を求められない（RFC 9113 8.6）ので、上流の誤り（B-876）
+            if (100..200).contains(&status) {
+                if status != 101 {
+                    interim_bytes += head.len();
+                    if interim_bytes <= super::http1::MAX_HEAD_BYTES {
+                        continue;
+                    }
                 }
                 picked.end(false, true);
                 out.status = 502;

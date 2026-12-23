@@ -921,6 +921,18 @@ thread_local! {
     pub(super) static TEST_FAIL_SEND: Cell<bool> = const { Cell::new(false) };
 }
 
+/// 上流の 1xx が、ヘッダの大きさの上限を超えて続いた（502。B-877）。
+#[derive(Debug)]
+struct InterimFlood;
+
+impl std::fmt::Display for InterimFlood {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too many interim responses from the upstream")
+    }
+}
+
+impl std::error::Error for InterimFlood {}
+
 /// 上流の応答のヘッダ。
 struct RespHead {
     status: u16,
@@ -930,6 +942,7 @@ struct RespHead {
 }
 
 async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io::Result<RespHead> {
+    let mut interim_bytes = 0;
     loop {
         if let Some(i) = memchr::memmem::find(buf, b"\r\n\r\n") {
             let head = buf.split_to(i + 4).freeze();
@@ -941,7 +954,11 @@ async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io
             }
             let status = resp.code.unwrap_or(502);
             if (100..200).contains(&status) && status != 101 {
-                // 1xx は捨てて次を待つ
+                // 1xx は捨てて次を待つ。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る（B-877）
+                interim_bytes += head.len();
+                if interim_bytes > MAX_HEAD_BYTES {
+                    return Err(io::Error::other(InterimFlood));
+                }
                 continue;
             }
             let http10 = resp.version == Some(0);
@@ -1383,7 +1400,10 @@ where
                 picked.end(false, true);
                 tried.push(picked.addr);
                 let timed_out = e.kind() == io::ErrorKind::TimedOut;
-                let can_retry = replayable
+                // 1xx の洪水は、切れた接続ではなく上流の誤った応答なので、やり直さず 502（HTTP/2 の下流と同じ。B-877）
+                let flood = e.get_ref().is_some_and(|c| c.is::<InterimFlood>());
+                let can_retry = !flood
+                    && replayable
                     && attempt < max_attempts + (reused && !timed_out) as u32
                     && (reused
                         || retry.as_ref().is_some_and(|r| {
@@ -1392,7 +1412,9 @@ where
                 if can_retry {
                     continue;
                 }
-                let (status, flag) = if timed_out {
+                let (status, flag) = if flood {
+                    (502, ResponseFlag::None)
+                } else if timed_out {
                     (504, ResponseFlag::UpstreamTimeout)
                 } else {
                     (503, ResponseFlag::UpstreamConnectionTermination)
