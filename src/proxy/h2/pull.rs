@@ -499,7 +499,6 @@ where
 pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
     if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
         scratch.pull_yield_mark = scratch.conn_sent;
-        crate::runtime::yield_now().await;
         // 実行器へ戻ったので、続けて書いた量を 0 から数え直す（量の譲りを重ねない）
         crate::runtime::executor::raw_io_waited();
     }
