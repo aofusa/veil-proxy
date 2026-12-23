@@ -257,6 +257,13 @@ pub(crate) fn refresh_now() -> Instant {
     now
 }
 
+/// 前の park が終わった時刻（まだ park していないスレッドでは `None`）。[`refresh_now`] を呼ぶのは各 poller の `park` の
+/// 終わりだけに保つ。ほかで呼ぶと、イベントを取り込んでいないのに実行器の時間の門が閉じる（B-862）。
+#[inline]
+pub(crate) fn last_park_end() -> Option<Instant> {
+    LOOP_NOW.with(|c| c.get())
+}
+
 /// 直近の起床時に読んだ時刻（実行器のループが更新していないスレッドではその場で読む）。
 ///
 /// 1 リクエストあたり何度も作られる長いタイムアウト（I/O の 30〜60 秒）の期限計算で
