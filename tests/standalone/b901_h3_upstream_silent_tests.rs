@@ -110,7 +110,8 @@ struct Env {
     _dir: tempfile::TempDir,
 }
 
-/// ルート: `/plain/*`（平文の上流）・`/tls/*`（HTTPS の上流）・`/buf/*`（平文の上流、`buffering = "full"`）
+/// ルート: `/plain/*`（平文の上流）・`/tls/*`（HTTPS の上流）・`/buf/*`（平文の上流、`buffering = "full"`）。
+/// ルートの接頭辞は外して中継されるので、上流の URL に同じ接頭辞を付け、上流でもクライアントと同じパスで記録する
 fn start() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
@@ -123,17 +124,19 @@ fn start() -> Env {
     config.push_str(&format!(
         r#"
 [upstreams."plain"]
-servers = ["http://127.0.0.1:{up}"]
+servers = ["http://127.0.0.1:{up}/plain"]
 [upstreams."tls"]
-servers = ["https://127.0.0.1:{tls_up}"]
+servers = ["https://127.0.0.1:{tls_up}/tls"]
 tls_ca = "{ca}"
+[upstreams."buf"]
+servers = ["http://127.0.0.1:{up}/buf"]
 "#,
         ca = tp(&ca),
     ));
     for (prefix, upstream, extra) in [
         ("plain", "plain", ""),
         ("tls", "tls", ""),
-        ("buf", "plain", "[route.buffering]\nmode = \"full\""),
+        ("buf", "buf", "[route.buffering]\nmode = \"full\""),
     ] {
         config.push_str(&format!(
             r#"
