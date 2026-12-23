@@ -580,9 +580,17 @@ fn drain_plaintext(dst: &mut Vec<u8>, close_notify: &Cell<bool>, rd: &mut dyn st
     }
 }
 
+#[cfg(all(test, veil_rt_uring))]
+thread_local! {
+    /// [`raw_fd_read`] を呼んだ回数（B-881 の試験）
+    static RAW_READS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// `libc::read` ラッパー（ノンブロッキング fd 用）。
 #[cfg(unix)]
 fn raw_fd_read(fd: crate::runtime::handle::RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(all(test, veil_rt_uring))]
+    RAW_READS.with(|c| c.set(c.get() + 1));
     let n = unsafe {
         libc::read(
             fd as libc::c_int,
@@ -3028,6 +3036,168 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-881: 上流の側が、平文の出ないレコード `len` バイト以上と `last` の書くレコードを、読む前に全部書き終える。
+    /// 上流は開けたまま。戻り値の最後は書いた量
+    #[cfg(unix)]
+    fn b881_backend(
+        len: usize,
+        last: impl FnOnce(&mut rustls::ServerConnection),
+    ) -> (TlsBackend, std::os::unix::net::UnixStream, usize) {
+        use crate::pool::idle_tls_test_util as util;
+        use std::io::Write as _;
+        let (client, mut server) = util::handshake_with_empty_records();
+        let (ours, mut sock) = util::plain_pair();
+        let mut wire = util::records_without_plaintext(&mut server, len);
+        last(&mut server);
+        while server.wants_write() {
+            server.write_tls(&mut wire).unwrap();
+        }
+        sock.write_all(&wire).expect("the records did not fit");
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+        (backend, sock, wire.len())
+    }
+
+    /// B-881: 平文の出ないレコードが途切れずに届いていても、読みが平文を返す前に、同じ実行器の隣のタスクが走る（読み終えた
+    /// 量で見る。実時間に頼らない）。後ろの平文は欠けない
+    #[cfg(unix)]
+    #[test]
+    fn b881_read_without_plaintext_lets_the_neighbor_run() {
+        use std::io::Write as _;
+        /// 実行器へ戻るまでに読んでよい量（`pool::b880_read_without_plaintext_tests` と同じ）
+        const LIMIT: usize = crate::tls_writev::FILL_READS * TLS_SCRATCH;
+        fn unread(fd: crate::runtime::handle::RawFd) -> usize {
+            let mut n: libc::c_int = 0;
+            // SAFETY: fd は開いたソケット。FIONREAD は c_int を 1 つ書くだけ
+            let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+            assert_eq!(rc, 0, "FIONREAD: {}", io::Error::last_os_error());
+            n as usize
+        }
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (backend, sock, total) = b881_backend(96 * 1024, |server| {
+            server.writer().write_all(b"end").unwrap();
+        });
+        let (got, taken) = crate::runtime::block_on(async move {
+            let fd = backend.inner.as_raw_fd();
+            let taken = Rc::new(Cell::new(None));
+            let done = Rc::new(Cell::new(false));
+            let (neighbor, late) = (taken.clone(), done.clone());
+            crate::runtime::spawn(async move {
+                // 読み終えた後は、接続がもう閉じているかもしれない
+                if !late.get() {
+                    neighbor.set(Some(total - unread(fd)));
+                }
+            });
+            // 用意した量は reactor の 1 回の poll の予算（16 回）に届かないので、先に 12 回使っておく
+            #[cfg(veil_rt_reactor)]
+            std::future::poll_fn(|cx| {
+                for _ in 0..12 {
+                    crate::runtime::executor::coop_proceed(cx);
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let (res, mut buf) = backend.read_into(Vec::with_capacity(4096)).await;
+            done.set(true);
+            buf.truncate(res.unwrap());
+            (buf, taken.get())
+        });
+        drop(sock);
+        assert_eq!(got, b"end");
+        assert!(
+            taken.is_some_and(|n| n <= LIMIT),
+            "the neighbor did not run within {LIMIT} bytes (ran after {taken:?} of {total})"
+        );
+    }
+
+    /// B-881: 平文の出ないレコードの後の close_notify は、上流が TCP を開けたままでも EOF になる（可読では通知されないので、
+    /// 待つと止まる。B-691）。1 回の短い読みで届く量と、何回も読む量
+    #[cfg(unix)]
+    #[test]
+    fn b881_close_notify_after_records_without_plaintext_is_eof() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for len in [1024, 96 * 1024] {
+            let (backend, sock, _) = b881_backend(len, |server| server.send_close_notify());
+            let backend = BackendIo::Tls(Box::new(backend));
+            let got = crate::runtime::block_on(async move {
+                let read = backend.read_into(Vec::with_capacity(4096));
+                let res = crate::runtime::time::timeout(Duration::from_secs(10), read).await;
+                res.ok()
+                    .map(|(res, _)| (res.unwrap(), backend.eof_was_clean()))
+            });
+            drop(sock);
+            assert_eq!(got, Some((0, true)), "{len} bytes before the close_notify");
+        }
+        // 打ち切った待ちの op を残したままスレッドを終えない（B-118）
+        crate::runtime::shutdown_thread();
+    }
+
+    /// B-881: レコードの途中までの短い読みでは、譲らず、空振りの `read(2)` もせずに、可読の待ちへ入る
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b881_short_read_waits_for_readable() {
+        use crate::pool::idle_tls_test_util as util;
+        use std::future::Future as _;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (client, mut server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        server.writer().write_all(b"split").unwrap();
+        let mut wire = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut wire).unwrap();
+        }
+        let rest = wire.split_off(wire.len() - 3);
+        sock.write_all(&wire).unwrap();
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+
+        let (pending, woken, first, got, total) = crate::runtime::block_on(async move {
+            let before = RAW_READS.get();
+            let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
+            let mut read = std::pin::pin!(backend.read_into(Vec::with_capacity(4096)));
+            let waker = std::task::Waker::from(wakes.clone());
+            let pending = read
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending();
+            let first = RAW_READS.get() - before;
+            // 自分を起こしていない = 譲っていない（可読の完了はまだ刈り取っていない）
+            let woken = wakes.0.load(Ordering::Relaxed);
+            sock.write_all(&rest).unwrap();
+            let mut got = Vec::new();
+            if pending {
+                let (res, buf) = read.await;
+                got = buf;
+                got.truncate(res.unwrap());
+            }
+            (pending, woken, first, got, RAW_READS.get() - before)
+        });
+        assert!(pending);
+        assert_eq!(got, b"split");
+        assert_eq!(
+            (woken, first, total),
+            (0, 1, 2),
+            "(self-wakes, raw reads in the first poll, raw reads in total)"
+        );
     }
 
     #[test]
