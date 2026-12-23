@@ -1439,7 +1439,7 @@ async fn to_h1(
             }
         }
     }
-    picked.end(status >= 500, matches!(status, 502..=504));
+    picked.end(unsent || status >= 500, matches!(status, 502..=504));
     if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread && !unsent {
         upstream::h1_put(picked, up, uses + 1);
     }

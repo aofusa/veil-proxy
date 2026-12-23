@@ -1498,7 +1498,10 @@ where
         } else {
             copy_resp_body(&mut up, &mut rbuf, io, rh.framing).await
         };
-        picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
+        picked.end(
+            out.unread || rh.status >= 500,
+            matches!(rh.status, 502..=504),
+        );
         match body_res {
             Ok(n) => {
                 out.resp_bytes = n;
@@ -1883,7 +1886,7 @@ where
                     // 付ける上流でも、クライアントのキープアライブの接続をすぐ次の要求へ返す。ほかの 3 つの中継と同じ）。
                     // まだ開いているストリームだけ多重化の層が RST_STREAM(CANCEL) を送り、受けていた・後から来る DATA の
                     // 接続のウィンドウは返す（`crate::http2::upstream_mux` の `pump_streams`・`Frame::Data`）
-                    picked.end(status >= 500, false);
+                    picked.end(out.unread || status >= 500, false);
                     out.keep_alive = keep;
                     return H2Result::Done(out);
                 }
@@ -1910,7 +1913,7 @@ where
                 }
                 c.put_slice(b"\r\n");
                 let _ = io.write_all(c.freeze()).await;
-                picked.end(out.status >= 500, false);
+                picked.end(out.unread || out.status >= 500, false);
                 out.grpc = trailers_grpc;
                 out.keep_alive = keep;
                 return H2Result::Done(out);
@@ -1938,7 +1941,7 @@ where
             }
         }
     }
-    picked.end(out.status >= 500, false);
+    picked.end(out.unread || out.status >= 500, false);
     out.grpc = trailers_grpc;
     out.keep_alive = keep;
     H2Result::Done(out)
