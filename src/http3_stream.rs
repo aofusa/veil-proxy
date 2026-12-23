@@ -3286,7 +3286,7 @@ mod tests {
             let ran_after = Rc::new(Cell::new(None));
             let (seen, neighbor) = (reads.clone(), ran_after.clone());
             crate::runtime::spawn(async move { neighbor.set(Some(seen.get())) });
-            let mut chunks = wire.chunks_exact(TLS_SCRATCH);
+            let mut chunks = wire.chunks(TLS_SCRATCH);
             sock.write_all(chunks.next().unwrap()).unwrap();
             let mut buf = Vec::with_capacity(4 * TLS_SCRATCH);
             for _ in 0..READS {
