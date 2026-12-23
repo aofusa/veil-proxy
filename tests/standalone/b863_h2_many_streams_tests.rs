@@ -97,6 +97,8 @@ struct Seen {
     status: BTreeMap<u16, usize>,
     /// RST_STREAM の誤りコードごとの数
     rst: BTreeMap<u32, usize>,
+    /// RST_STREAM で終わったストリームの数（1 本に RST_STREAM が 2 個届いても 1 と数える）
+    reset_streams: usize,
     /// (誤りコード, last-stream-id)
     goaway: Option<(u32, u32)>,
     frames: BTreeMap<u8, usize>,
@@ -214,6 +216,7 @@ fn run(tls: &mut Tls, veil: &VeilProcess, client: Client, path: &str, size: usiz
                 let code = u32::from_be_bytes(payload[..4].try_into().unwrap());
                 *seen.rst.entry(code).or_default() += 1;
                 if open.remove(&stream).is_some() {
+                    seen.reset_streams += 1;
                     seen.finished += 1;
                 }
             }
@@ -337,7 +340,12 @@ fn b863_h2_streams_over_the_limit_are_refused() {
     );
     assert_eq!(seen.advertised_streams, 100, "{seen:?}");
     let over = TOTAL - 100;
-    assert_eq!(seen.rst.get(&7).copied(), Some(over), "{seen:?}");
+    assert_eq!(seen.reset_streams, over, "{seen:?}");
+    assert_eq!(
+        seen.rst.keys().copied().collect::<Vec<_>>(),
+        [7],
+        "{seen:?}"
+    );
 }
 
 /// 上限が 200 本を超える設定で一度に開く: 64 本が 200、残りは 503（丸ごと読む量の上限）
