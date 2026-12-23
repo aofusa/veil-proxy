@@ -2635,11 +2635,13 @@ mod record_tracker_tests {
     }
 }
 
-/// B-858: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は平文が出た所で戻る（溜めるのは 1 回の読みの分まで）
+/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `pump` の 1 回分（64 KiB）に届く前、または
+/// 決まった回数の読みで戻る
 #[cfg(all(test, unix))]
 mod b858_fill_plaintext_tests {
     use super::{KtlsClientStream, KtlsServerStream};
     use crate::pool::idle_tls_test_util as util;
+    use crate::runtime::handle::AsRawFd;
     use std::io::Write;
 
     use crate::tls_writev::{FILL_MAX, FILL_PER_READ};
@@ -2720,5 +2722,69 @@ mod b858_fill_plaintext_tests {
             len > FILL_MAX - FILL_PER_READ && len < FILL_MAX,
             "{len} bytes buffered"
         );
+    }
+
+    /// B-865: 読みの回数の上限。小さいレコードは大きさの判定に届かなくても、1 回の呼び出しで 64 KiB の暗号文まで
+    #[test]
+    fn b865_server_fill_plaintext_caps_reads_of_small_records() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = KtlsServerStream::for_test(ours, server);
+        let _sock = util::write_small_records(client, sock);
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let len = s.drained_buffer.len();
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 server small records: {len} bytes buffered"
+        );
+        assert!(ready);
+        // 64 KiB の暗号文に入るレコードの数（1 つ 23 バイトで平文 1 バイト）
+        assert!((1..=FILL_MAX / 23).contains(&len), "{len} bytes buffered");
+    }
+
+    /// B-865: 読みの回数の上限。小さいレコードは大きさの判定に届かなくても、1 回の呼び出しで 64 KiB の暗号文まで
+    #[test]
+    fn b865_client_fill_plaintext_caps_reads_of_small_records() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = KtlsClientStream::for_test(ours, client);
+        let _sock = util::write_small_records(server, sock);
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let len = s.drained_buffer.len();
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 client small records: {len} bytes buffered"
+        );
+        assert!(ready);
+        // 64 KiB の暗号文に入るレコードの数（1 つ 23 バイトで平文 1 バイト）
+        assert!((1..=FILL_MAX / 23).contains(&len), "{len} bytes buffered");
+    }
+
+    /// B-865: 平文の出ないレコード（NewSessionTicket）の列でも、決まった回数の読みで戻る
+    #[test]
+    fn b865_client_fill_plaintext_returns_without_plaintext() {
+        let (client, _server, wire) = util::handshake(1500);
+        assert!(wire.len() > 96 * 1024, "{} bytes", wire.len());
+        let (ours, mut sock) = util::plain_pair();
+        let fd = ours.as_raw_fd();
+        let mut s = KtlsClientStream::for_test(ours, client);
+        sock.write_all(&wire).expect("the tickets did not fit");
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let mut byte = 0u8;
+        // SAFETY: fd は `s` が持つ開いたソケット。1 バイトの有効なバッファへ、取り出さずに待たずに読む
+        let unread = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 tickets: ready {ready}, unread {unread}"
+        );
+        assert!(!ready);
+        assert_eq!(unread, 1, "the whole stream was read in one call");
     }
 }

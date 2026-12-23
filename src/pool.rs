@@ -2441,6 +2441,24 @@ pub(crate) mod idle_tls_test_util {
         sock
     }
 
+    /// B-865: `conn` の側が 1 バイトのレコード（暗号文は 1 つ約 23 バイト）を 4400 個（約 100 KiB）、戻る前に書き終える
+    pub(crate) fn write_small_records(
+        conn: impl Into<rustls::Connection>,
+        mut sock: UnixStream,
+    ) -> UnixStream {
+        let mut conn = conn.into();
+        let mut wire = Vec::new();
+        for _ in 0..4400 {
+            conn.writer().write_all(b"a").unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+        }
+        assert!(wire.len() > 96 * 1024, "{} bytes", wire.len());
+        sock.write_all(&wire).expect("the records did not fit");
+        sock
+    }
+
     /// B-691: 相手がデータの後にどう終えるか（[`Closing::Abrupt`] の他は close_notify を送る）
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Closing {
