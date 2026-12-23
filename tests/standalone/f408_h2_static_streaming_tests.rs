@@ -1,4 +1,5 @@
-//! F-408 の第 1 段: HTTP/2 の静的配信は、本体のキャッシュに入らず 64 KiB より大きいファイルを塊で読んで送る。
+//! F-408 の第 1 段: HTTP/2 の静的配信は、本体のキャッシュに入らない大きいファイルを塊で読んで送る（256 KiB までは、ワーカーの枠が
+//! 空いていれば丸ごと読む。B-932）。
 //!
 //! 中身・範囲・条件付き・HEAD・事前圧縮・その場の圧縮が丸ごと読む経路と同じ応答になること、途中で縮んだファイル・読まない
 //! クライアントの扱い、持つメモリがストリームの数に比例しないこと、同じ接続のほかの応答が進むことを確かめる（メモリと枠は `b893_static_large_file_tests`）。
@@ -116,6 +117,8 @@ fn f408_whole_files_of_every_size_match() {
         64 * KIB + 1,
         CACHE_LIMIT,
         CACHE_LIMIT + 1,
+        256 * KIB,
+        256 * KIB + 1,
         5 * MIB,
         64 * MIB,
     ];
@@ -203,6 +206,64 @@ pub(super) fn check_ranges_conditions_and_head(protos: &[Proto]) {
         assert_eq!(r.status, 200);
         assert!(r.body == index);
         assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    }
+}
+
+/// B-932: 1 単位（256 KiB）の前後の大きさの応答が、丸ごと読む道でも塊の道でも同じになる
+#[test]
+fn b932_midsize_files_and_ranges_match() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<(String, Vec<u8>)> = [100 * KIB, 200 * KIB, 256 * KIB, 256 * KIB + 1]
+        .iter()
+        .map(|&n| (format!("m{n}.js"), noise(n, n as u64)))
+        .collect();
+    let br = noise(150 * KIB, 5);
+    let mut refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let sibling = format!("{}.br", files[1].0);
+    refs.push((&sibling, &br));
+    let (veil, ports) = spawn(dir.path(), &refs);
+    for proto in PROTOS {
+        for (name, data) in &files {
+            let size = data.len();
+            for route in ["plain", "cached"] {
+                let path = format!("/{route}/{name}");
+                let get = |method: &str, headers: &[(&str, &str)]| {
+                    fetch(proto, ports, method, &path, headers, b"")
+                };
+                let full = get("GET", &[]);
+                assert_eq!(full.status, 200, "{path}\n{}", veil.log());
+                assert_eq!(full.header("content-length"), Some(&*size.to_string()));
+                assert!(full.body == *data, "{path}: content differs");
+                let etag = full.header("etag").unwrap().to_string();
+                for (start, end) in [(0, 99), (65_530, 65_545), (1000, size - 1)] {
+                    let r = get("GET", &[("range", &format!("bytes={start}-{end}"))]);
+                    assert_eq!(r.status, 206, "{path}");
+                    assert!(r.body == data[start..=end], "{path} {start}-{end}");
+                    assert_eq!(
+                        r.header("content-range"),
+                        Some(&*format!("bytes {start}-{end}/{size}"))
+                    );
+                    assert_eq!(
+                        r.header("content-length"),
+                        Some(&*(end - start + 1).to_string())
+                    );
+                }
+                let r = get("GET", &[("if-none-match", &etag)]);
+                assert_eq!((r.status, r.body.len()), (304, 0), "{path}");
+                let r = get("HEAD", &[]);
+                assert_eq!((r.status, r.body.len()), (200, 0), "{path}");
+                assert_eq!(r.header("content-length"), Some(&*size.to_string()));
+            }
+        }
+        let path = format!("/pre/{}", files[1].0);
+        let ae = [("accept-encoding", "br")];
+        let r = fetch(proto, ports, "GET", &path, &ae, b"");
+        assert_eq!(r.header("content-encoding"), Some("br"));
+        assert!(r.body == br, "{path}: the sibling differs");
     }
 }
 

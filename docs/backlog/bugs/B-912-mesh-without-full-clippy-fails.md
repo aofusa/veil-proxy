@@ -1,6 +1,6 @@
 # B-912: `full` 無しでメッシュだけを入れた組（`--no-default-features --features mesh-istio,mesh-linkerd,system-allocator`）の clippy が、基点（7b59d6fa）から通らない: `src/proxy/h2.rs` の unreachable 4 件・`src/mesh/testing.rs` の dead code 1 件（実行 51310668375 = 基点・51310028847 = M11 の枝
 
-**状態: 修正済み（2026-12-23。枝 `fix/v0120-b895-b912-feature-combo-lint`。未統合）**。優先度 P3。
+**状態: 修正済み（2026-12-23。枝 `fix/v0120-b895-b912-feature-combo-lint`。p19 で統合）**。優先度 P3。
 
 ## 内容
 

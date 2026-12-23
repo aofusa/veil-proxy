@@ -71,7 +71,7 @@
 | `[http2]` | `initial_window_size` | `1048576` | ストリームウィンドウサイズ（1MB） |
 | `[http2]` | `max_frame_size` | `65536` | 最大フレームサイズ（64KB） |
 | `[http2]` | `max_header_list_size` | `65536` | 復号した要求のヘッダリストの大きさの上限（バイト）。`SETTINGS_MAX_HEADER_LIST_SIZE` として広告し、HPACK の復号（1 フィールドにつき 32 バイトを足します。RFC 7541 §4.1）で検査します。超えた接続は `COMPRESSION_ERROR` で閉じます。veil の要求ヘッダの上限（8KB または 64 フィールド）を超えてこれ以下の要求は 431。既定は `[http3] max_field_section_size` と同じ |
-| `[http2]` | `connection_window_size` | `1048576` | コネクションウィンドウ（1MB） |
+| `[http2]` | `connection_window_size` | `1048576` | コネクションウィンドウ（1MB）: 1 つの接続でクライアントが送れる要求の本文の未処理分の上限。65535〜2147483647 の外の値は、近い方の端の値になる |
 | `[http2]` | `max_rst_stream_per_second` | `100` | RST_STREAMレート制限 |
 | `[http2]` | `max_control_frames_per_second` | `500` | 制御フレームレート制限 |
 | `[http2]` | `max_continuation_frames` | `10` | 最大CONTINUATIONフレーム数 |

@@ -17,16 +17,13 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
+// B-932: 1 単位で送り切れるファイルは、枠が空いていれば引き取りにせず丸ごと読む
+const _: () = assert!(PULL_UNIT as u64 == cache::STREAM_WHOLE_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
 /// 2 にするのは、1 本がディスクを待つ間に、もう 1 本を進めるため。バイト数でなく数で抑えるのは、バッファの大きさが読む量に
 /// 依らないため（小さいウィンドウのストリームが並ぶと、バイト数の上限ではバッファがストリームの数だけ要る）
 const PULL_UNITS: usize = 2;
-
-/// io_uring で、引き取り式の送りがこの量だけ進むごとに 1 度譲る。4 単位ごと。譲りは、積まれた SQE も処理を待つ完了も無ければ
-/// カーネルへ入らないので、1 MiB の暗号化（数百 µs）に対して費用にならず、ほかの接続の待ちは 1 MiB を送る時間で止まる
-#[cfg(veil_rt_uring)]
-const PULL_YIELD_BYTES: u64 = 4 * PULL_UNIT as u64;
 
 /// ワーカーが取っておく `PULL_UNIT` のバッファの数
 const PULL_BUF_POOL_CAP: usize = 4;
@@ -365,19 +362,6 @@ where
 {
     gate.as_ref().is_some_and(|g| g.is_waiting())
         && (conn_window <= 0 || conn.stream_send_window(id) <= 0)
-}
-
-/// ユーザー空間の TLS の接続で、[`PULL_YIELD_BYTES`] を送るごとに 1 度譲る（io_uring だけ）。
-///
-/// 読みは `preadv2`、書きは生の `writev(2)`、起こしは通知なので、相手が遅れずに読む間はリングの完了を待つ所が無い。実行可能の
-/// 列も空にならず、同じワーカーのほかの接続の完了・受理・タイマーは `SUBMIT_INTERVAL` 回の poll ごとにしか届かない。
-/// 平文と kTLS の書き込みはリングを通るので、書くたびに完了を待つ。reactor は `writev(2)` ごとに予算を数える
-#[cfg(veil_rt_uring)]
-pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
-    if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
-        scratch.pull_yield_mark = scratch.conn_sent;
-        crate::runtime::yield_now().await;
-    }
 }
 
 /// [`h2_select_readable_notify_or_sweep`] の、引き取り式のストリームがある間のもの。可読の待ち（`readable`）を、通知に負けても
