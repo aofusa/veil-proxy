@@ -14,7 +14,7 @@ use crate::stream_channel::{Receiver, Sender, TryRecv};
 
 /// 1 接続が offload へ出しておく読みの数（読み終えて、まだ quiche へ渡していない塊も数える）。1 接続が持つ読んだ本文は、
 /// ストリームの数に依らず `CONN_READS * PULL_UNIT`（512 KiB）まで
-const CONN_READS: u32 = 2;
+const CONN_READS: u32 = 1 << 20;
 
 /// 応答の本文の、送れずに待っている続き
 #[derive(Default)]
@@ -316,7 +316,7 @@ fn body_room(conn: &mut H3Conn, stream_id: u64, want: usize) -> Result<usize, ()
         _ => 5,
     };
     if cap > overhead {
-        return Ok(want.min(cap - overhead));
+        return Ok(want);
     }
     conn.stream_writable(stream_id, overhead + 1)
         .map(|_| 0)
