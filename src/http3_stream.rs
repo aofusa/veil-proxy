@@ -372,6 +372,9 @@ impl UpstreamWatch {
         let Some(last) = self.last.get() else {
             return;
         };
+        if !self.head_done.get() {
+            return;
+        }
         if client_slow {
             self.last.set(Some(now));
         } else if now.saturating_duration_since(last) >= limit {
