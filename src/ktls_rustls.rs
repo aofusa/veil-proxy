@@ -1658,7 +1658,7 @@ impl KtlsServerStream {
                                 return Ok(crate::tls_writev::RxFed::Eof);
                             }
                             quiet += 1;
-                            if quiet < crate::tls_writev::FILL_READS {
+                            if quiet > 0 {
                                 continue;
                             }
                             return Ok(crate::tls_writev::RxFed::WouldBlock);
@@ -2039,7 +2039,7 @@ impl KtlsClientStream {
                         }
                         if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
                             quiet += 1;
-                            if quiet < crate::tls_writev::FILL_READS {
+                            if quiet > 0 {
                                 continue;
                             }
                             return Ok(crate::tls_writev::RxFed::WouldBlock);
