@@ -759,6 +759,8 @@ pub(crate) fn spawn_http3_listener(
         sockets.len()
     );
     let spawned = sockets.len();
+    // B-932: HTTP/3 のワーカーも、丸ごと読む枠を分け合う
+    crate::cache::add_stream_workers(spawned);
     for (thread_id, socket) in sockets.into_iter().enumerate() {
         let cert_pem = cert_pem.clone();
         let key_pem = key_pem.clone();

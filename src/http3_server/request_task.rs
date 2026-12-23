@@ -2289,7 +2289,7 @@ impl H3BufferedTask {
             }
         };
 
-        // B-65（続き）: まず `get_static_file_with_content` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと
+        // B-65（続き）: まず `open_static_file` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと
         // 本体を 1 回の offload で得る）。h1/h2 と同一方針。
         let content_cfg = cache::effective_static_content_cache_config(static_file_cache_config);
         // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
@@ -2297,19 +2297,36 @@ impl H3BufferedTask {
         let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
         // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
         let at = cache::At::new(&root, rel).hashed();
-        let first_result =
-            cache::get_static_file_with_content(at, open_file_cache_config, &content_cfg).await;
+        let first_result = cache::open_static_file(at, open_file_cache_config, &content_cfg).await;
 
         // F-169: `served_at`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
         // キャッシュのキーに使う（h2 側 `h2_sendfile` と同じ方針）。
         // B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。F-361: エントリ（MIME・
         // 検証子）は要求が持つ参照から借りる
         let idx_rel: String;
+        // F-408: 大きいファイルを塊で送る経路の入口（使うのは `Open` の腕だけ）
+        macro_rules! static_route {
+            () => {
+                H3StaticRoute {
+                    security,
+                    compression,
+                    open_file_cache_config,
+                    content_cfg: &content_cfg,
+                    precompressed,
+                    read,
+                    #[cfg(feature = "wasm")]
+                    wasm_modules,
+                }
+            };
+        }
         let (data, info, served_at) = match first_result {
             Some(cache::StaticFileOutcome::File(info, data)) => (data, info, at),
-            // B-321: 丸ごと読む量の上限
-            // F-408: HTTP/3 はまだ塊で送らない（`Open` は `open_static_file` だけが返すので、ここには来ない）
-            Some(cache::StaticFileOutcome::Busy | cache::StaticFileOutcome::Open(_)) => {
+            // F-408: フューチャは箱に置く（小さいファイルの要求のタスクを太らせない）
+            Some(cache::StaticFileOutcome::Open(info)) => {
+                return Box::pin(self.send_open_file(static_route!(), sreq, at, info)).await;
+            }
+            // B-321: 丸ごと読む量の上限（`open_static_file` は返さない）
+            Some(cache::StaticFileOutcome::Busy) => {
                 self.send_error_response(503, b"Service Unavailable")
                     .await?;
                 return Ok((503, 19));
@@ -2327,18 +2344,17 @@ impl H3BufferedTask {
                 };
                 let idx_at = cache::At::new(&root, index_rel).hashed();
                 let idx = if is_dir {
-                    cache::get_static_file_with_content(
-                        idx_at,
-                        open_file_cache_config,
-                        &content_cfg,
-                    )
-                    .await
+                    cache::open_static_file(idx_at, open_file_cache_config, &content_cfg).await
                 } else {
                     None
                 };
                 match idx {
                     Some(cache::StaticFileOutcome::File(info, data)) => (data, info, idx_at),
-                    Some(cache::StaticFileOutcome::Busy | cache::StaticFileOutcome::Open(_)) => {
+                    Some(cache::StaticFileOutcome::Open(info)) => {
+                        return Box::pin(self.send_open_file(static_route!(), sreq, idx_at, info))
+                            .await;
+                    }
+                    Some(cache::StaticFileOutcome::Busy) => {
                         self.send_error_response(503, b"Service Unavailable")
                             .await?;
                         return Ok((503, 19));
@@ -2368,7 +2384,7 @@ impl H3BufferedTask {
         // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
         let force_vary = !precompressed.is_empty();
         if force_vary {
-            if let Some((sib_data, sib)) = cache::precompressed::select_with_content(
+            match cache::precompressed::select_to_stream(
                 served_at,
                 data.len() as u64,
                 &info.validators,
@@ -2383,22 +2399,30 @@ impl H3BufferedTask {
             )
             .await
             {
-                return self
-                    .send_static_response(
-                        &sreq,
-                        sib_data,
-                        mime,
-                        sib.validators(),
-                        security,
-                        crate::static_response::no_compression(),
-                        // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
-                        None,
-                        None,
-                        true,
-                        #[cfg(feature = "wasm")]
-                        wasm_modules,
-                    )
-                    .await;
+                Some(cache::precompressed::SiblingContent::Whole(sib_data, sib)) => {
+                    return self
+                        .send_static_response(
+                            &sreq,
+                            sib_data,
+                            mime,
+                            sib.validators(),
+                            security,
+                            crate::static_response::no_compression(),
+                            // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+                            None,
+                            None,
+                            true,
+                            #[cfg(feature = "wasm")]
+                            wasm_modules,
+                        )
+                        .await;
+                }
+                Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
+                    let route = static_route!();
+                    return Box::pin(self.send_open_sibling(route, sreq, mime, sib_info, sib))
+                        .await;
+                }
+                None => {}
             }
         }
         self.send_static_response(
@@ -2453,13 +2477,39 @@ impl H3BufferedTask {
         // F-132: h1/h2 と同様、静的配信にも WASM on_response_headers を適用する。
         #[cfg(feature = "wasm")]
         if let Some(modules) = wasm_modules.filter(|m| !m.is_empty()) {
-            let store: Vec<(Vec<u8>, Vec<u8>)> = headers
-                .iter()
-                .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                .collect();
-            let store = match apply_h3_wasm_response_headers::<false, false>(modules, status, store)
-                .await
-            {
+            headers = match self.static_wasm_headers(modules, status, headers).await? {
+                Ok(h) => h,
+                Err(sent) => return Ok(sent),
+            };
+        }
+        self.send_msg(RespMsg::Head {
+            status,
+            headers,
+            own_server: true,
+        })
+        .await?;
+        let len = if self.head_req { 0 } else { body.len() };
+        if !body.is_empty() {
+            self.send_msg(RespMsg::Body(body)).await?;
+        }
+        self.finish();
+        Ok((status, len))
+    }
+
+    /// 静的配信の応答ヘッダを Wasm の応答ヘッダの段に通す（F-132: h1/h2 と同じ）。`Ok(Err(..))` はローカル応答を送った結果
+    #[cfg(feature = "wasm")]
+    async fn static_wasm_headers(
+        &mut self,
+        modules: &crate::wasm_plugin_config::WasmModules,
+        status: u16,
+        headers: crate::http3_stream::RespHeaders,
+    ) -> io::Result<Result<crate::http3_stream::RespHeaders, (u16, usize)>> {
+        let store: Vec<(Vec<u8>, Vec<u8>)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        let store =
+            match apply_h3_wasm_response_headers::<false, false>(modules, status, store).await {
                 Ok(s) => s,
                 // 応答ヘッダの段のローカルレスポンス（B-300）
                 Err(resp) => {
@@ -2476,13 +2526,190 @@ impl H3BufferedTask {
                         Some(Bytes::from(resp.body)),
                     )
                     .await?;
-                    return Ok((resp.status_code, body_len));
+                    return Ok(Err((resp.status_code, body_len)));
                 }
             };
-            headers = store
-                .into_iter()
-                .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
-                .collect();
+        Ok(Ok(store
+            .into_iter()
+            .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
+            .collect()))
+    }
+
+    /// 開いた大きいファイル（F-408）の応答を送る。事前圧縮の兄弟があればそれを送る
+    async fn send_open_file(
+        &mut self,
+        route: H3StaticRoute<'_>,
+        sreq: crate::static_response::StaticRequest<'_>,
+        served_at: cache::At<'_>,
+        info: cache::CachedFileInfo,
+    ) -> io::Result<(u16, usize)> {
+        use cache::precompressed::SiblingContent;
+        let id = info.version().id;
+        let mime: &str = &info.mime_type;
+        let force_vary = !route.precompressed.is_empty();
+        if force_vary {
+            let sibling = cache::precompressed::select_to_stream(
+                served_at,
+                info.file_size,
+                &info.validators,
+                id,
+                route.read,
+                mime,
+                sreq.accept_encoding,
+                route.precompressed,
+                route.compression,
+                route.open_file_cache_config,
+                route.content_cfg,
+            )
+            .await;
+            match sibling {
+                Some(SiblingContent::Whole(data, sib)) => {
+                    return self
+                        .send_static_response(
+                            &sreq,
+                            data,
+                            mime,
+                            sib.validators(),
+                            route.security,
+                            // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+                            crate::static_response::no_compression(),
+                            None,
+                            None,
+                            true,
+                            #[cfg(feature = "wasm")]
+                            route.wasm_modules,
+                        )
+                        .await;
+                }
+                Some(SiblingContent::Open(sib_info, sib)) => {
+                    return self
+                        .send_open_sibling(route, sreq, mime, sib_info, sib)
+                        .await;
+                }
+                None => {}
+            }
+        }
+        let static_ctx = crate::static_response::StaticCtx {
+            at: served_at,
+            cfg: route.content_cfg,
+            id,
+            read: route.read,
+        };
+        self.send_file_body(
+            &route,
+            &sreq,
+            &info,
+            mime,
+            &info.validators,
+            route.compression,
+            Some(static_ctx),
+            force_vary,
+        )
+        .await
+    }
+
+    /// 大きい事前圧縮の兄弟（開いただけの `info`）を送る
+    async fn send_open_sibling(
+        &mut self,
+        route: H3StaticRoute<'_>,
+        sreq: crate::static_response::StaticRequest<'_>,
+        mime: &str,
+        info: cache::CachedFileInfo,
+        sib: cache::precompressed::Sibling,
+    ) -> io::Result<(u16, usize)> {
+        self.send_file_body(
+            &route,
+            &sreq,
+            &info,
+            mime,
+            sib.validators(),
+            crate::static_response::no_compression(),
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// `info` の fd のファイルの応答を送る（F-408）。応答の種類・見出しは丸ごと読む経路と同じ `static_response` で決め、本文
+    /// （全体か 1 つの範囲）は開いたファイルのまま接続の駆動へ渡す。HEAD・304・416 は本体を読まない
+    #[allow(clippy::too_many_arguments)]
+    async fn send_file_body(
+        &mut self,
+        route: &H3StaticRoute<'_>,
+        sreq: &crate::static_response::StaticRequest<'_>,
+        info: &cache::CachedFileInfo,
+        mime: &str,
+        validators: &crate::static_response::Validators,
+        compression: &CompressionConfig,
+        static_ctx: Option<crate::static_response::StaticCtx<'_>>,
+        force_vary: bool,
+    ) -> io::Result<(u16, usize)> {
+        use crate::http3_stream::RespMsg;
+        use crate::static_response::Plan;
+        let size = info.file_size;
+        let Some(file) = info.shared_file() else {
+            // `StaticFileOutcome::Open` は必ず fd を持つ
+            self.send_error_response(500, b"Internal Server Error")
+                .await?;
+            return Ok((500, 21));
+        };
+        let plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
+        let (start, len) = match plan {
+            Plan::Full { encoding: None } => (0, size),
+            Plan::Partial { start, end } => (start, end - start + 1),
+            Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
+            // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
+            Plan::Full { encoding: Some(_) } => {
+                let data = match cache::read_whole_file(file, size).await {
+                    Ok(d) => d,
+                    Err(cache::WholeReadError::Busy) => {
+                        self.send_error_response(503, b"Service Unavailable")
+                            .await?;
+                        return Ok((503, 19));
+                    }
+                    Err(cache::WholeReadError::Failed) => {
+                        self.send_error_response(500, b"Internal Server Error")
+                            .await?;
+                        return Ok((500, 21));
+                    }
+                };
+                return self
+                    .send_static_response(
+                        sreq,
+                        data,
+                        mime,
+                        validators,
+                        route.security,
+                        compression,
+                        static_ctx,
+                        None,
+                        force_vary,
+                        #[cfg(feature = "wasm")]
+                        route.wasm_modules,
+                    )
+                    .await;
+            }
+        };
+        let status = plan.status();
+        let vary =
+            force_vary || crate::static_response::compression_applies(compression, mime, size);
+        let mut headers: crate::http3_stream::RespHeaders = Vec::with_capacity(12);
+        crate::static_response::push_bytes_headers(
+            &mut headers,
+            &plan,
+            size,
+            len,
+            mime,
+            Some(validators),
+            vary,
+            route.security,
+        );
+        #[cfg(feature = "wasm")]
+        if let Some(modules) = route.wasm_modules.filter(|m| !m.is_empty()) {
+            headers = match self.static_wasm_headers(modules, status, headers).await? {
+                Ok(h) => h,
+                Err(sent) => return Ok(sent),
+            };
         }
         self.send_msg(RespMsg::Head {
             status,
@@ -2490,12 +2717,14 @@ impl H3BufferedTask {
             own_server: true,
         })
         .await?;
-        let len = if self.head_req { 0 } else { body.len() };
-        if !body.is_empty() {
-            self.send_msg(RespMsg::Body(body)).await?;
+        let len = if self.head_req { 0 } else { len };
+        if len > 0 {
+            let file = Arc::clone(file);
+            self.send_msg(RespMsg::File { file, start, len }).await?;
         }
         self.finish();
-        Ok((status, len))
+        // 記録する長さは丸ごと読む経路と同じ（送る予定の長さ）
+        Ok((status, len as usize))
     }
 
     /// リダイレクト処理
@@ -2523,6 +2752,19 @@ impl H3BufferedTask {
 
         Ok((status_code, 0))
     }
+}
+
+/// 開いた大きいファイル（F-408）を送る時に要る、静的配信のルートの設定
+struct H3StaticRoute<'a> {
+    security: &'a SecurityConfig,
+    compression: &'a CompressionConfig,
+    open_file_cache_config: Option<&'a cache::OpenFileCacheConfig>,
+    content_cfg: &'a cache::StaticContentCacheConfig,
+    precompressed: crate::config::Precompressed,
+    /// 元のファイルを開く前に読んだ監視の世代（B-584）
+    read: cache::ReadStamp,
+    #[cfg(feature = "wasm")]
+    wasm_modules: Option<&'a crate::wasm_plugin_config::WasmModules>,
 }
 
 /// ネイティブハンドラへ渡す要求のヘッダと本文。

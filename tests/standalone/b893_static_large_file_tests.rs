@@ -1,7 +1,6 @@
 //! B-893: HTTP/2・HTTP/3 の静的配信は、本体のキャッシュに入らない大きさのファイルを丸ごとメモリへ読む。
 //!
-//! 再現と数字（直しは F-408 = 塊で読んで送る）。`assert!` は直した後の上限。HTTP/2 は直した（F-408 の第 1 段）。HTTP/3 の
-//! 3 本は第 2 段まで赤なので `#[ignore]` にしてある（緑の守りは `b893_cacheable_file_is_served_while_budget_is_held`）。
+//! 再現と数字（直しは F-408 = 塊で読んで送る。第 1 段が HTTP/2、第 2 段が HTTP/3）。`assert!` は直した後の上限。
 //!
 //! - 1 つの要求でのメモリの増え: 300 MiB の疎なファイルを 1 本求め、最初の 1 MiB だけ受けて窓を返さない。
 //! - 枠（256 MiB）を持たれた時のほかのクライアント: A が 4 MiB を 64 本求めて読まない（または 1 秒に 1 回だけ少し
@@ -23,6 +22,9 @@ const HUGE: u64 = 300 * MIB as u64;
 const HELD: usize = 64;
 /// 丸ごと読む一番大きいファイル（B-932）
 const BAND: usize = 256 * 1024;
+/// 帯の大きさの応答を 275 MiB 抱えられた時の、メモリの増えの上限（B-932）。枠は `threads = 1` の 3 つのワーカー（TLS・平文・
+/// HTTP/3）で分けて 85 MiB ずつ。分けなければ 1 つのワーカーが 256 MiB まで抱える
+const BAND_GROWTH_LIMIT: u64 = 200 * MIB as u64;
 /// B を求め続ける上限
 const WATCH: Duration = Duration::from_secs(120);
 
@@ -362,6 +364,7 @@ fn b893_b932_held_midsize_responses_do_not_block_other_clients() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path());
+    let before = rss(veil.pid()).0;
     // ストリームの窓は 1 MiB、接続の窓は既定の 65535 のまま（どの応答も途中で止まる）
     let mut held: Vec<_> = (0..CONNS)
         .map(|_| h2_open(ports, true, MIB as u32, 65535))
@@ -385,11 +388,22 @@ fn b893_b932_held_midsize_responses_do_not_block_other_clients() {
             }
         }
     }
+    let growth = rss(veil.pid()).0.saturating_sub(before);
     note(format!(
-        "B-932 {} held responses of 256 KiB: VmRSS={:.1} MiB",
+        "B-932 {} held responses of 256 KiB: VmRSS before={:.1} growth={:.1} MiB",
         CONNS * STREAMS,
-        rss(veil.pid()).0 as f64 / MIB as f64
+        before as f64 / MIB as f64,
+        growth as f64 / MIB as f64
     ));
+    assert!(
+        growth <= BAND_GROWTH_LIMIT,
+        "held 256 KiB responses grew VmRSS by {growth} bytes (limit {BAND_GROWTH_LIMIT})"
+    );
+    fetch_midsize_and_large(ports, &veil);
+}
+
+/// 帯の大きさ・大きいファイルが、どのプロトコルでも 503 にならずに届く
+fn fetch_midsize_and_large(ports: Ports, veil: &VeilProcess) {
     let mut protos = vec![Proto::H2Tls, Proto::H2c];
     if cfg!(feature = "http3") {
         protos.push(Proto::H3);
@@ -459,7 +473,6 @@ mod h3_cases {
     }
 
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
     fn b893_h3_single_request_for_large_file_keeps_memory_bounded() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
@@ -574,14 +587,88 @@ mod h3_cases {
         );
     }
 
+    /// B-932: HTTP/3 でも、丸ごと読む大きさ（256 KiB）の応答を抱えて少しずつしか読まないクライアントが持てるのは、ワーカーの
+    /// 枠（HTTP/3 のワーカーも本数に数えて 85 MiB。数えなければ 128 MiB）まで。別の接続の応答は届く
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
+    fn b893_h3_held_midsize_responses_do_not_block_other_clients() {
+        /// 10 接続 × 90 本 × 256 KiB = 225 MiB
+        const CONNS: usize = 10;
+        const STREAMS: usize = 90;
+        const GROWTH_LIMIT: u64 = 120 * MIB as u64;
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (veil, ports) = spawn_server(dir.path());
+        let before = rss(veil.pid()).0;
+        // 試験が `/proc`・ほかのクライアントを見ている間も ACK を返す
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut held = rt.block_on(async {
+            let mut held = Vec::new();
+            for _ in 0..CONNS {
+                let (endpoint, conn, send) =
+                    h3_connect_raw(ports.tls, transport(MIB as u32, 64 * 1024))
+                        .await
+                        .unwrap();
+                let mut streams = Vec::new();
+                for _ in 0..STREAMS {
+                    let (mut tx, rx) = conn.open_bi().await.unwrap();
+                    tx.write_chunk(Bytes::from(headers_frame(ports.tls, "/nocache/band.bin")))
+                        .await
+                        .unwrap();
+                    tx.finish().unwrap();
+                    streams.push(rx);
+                }
+                held.push((endpoint, conn, send, streams));
+            }
+            held
+        });
+        // 少しずつ読む（どの接続も先頭の 1 本から 4 KiB ずつ）
+        let since = Instant::now();
+        let (mut peak, mut got) = (0, 0);
+        while since.elapsed() < Duration::from_secs(4) {
+            rt.block_on(async {
+                for (_, _, _, streams) in &mut held {
+                    let mut buf = [0u8; 4096];
+                    let read = streams[0].read(&mut buf);
+                    if let Ok(Ok(Some(n))) =
+                        tokio::time::timeout(Duration::from_millis(20), read).await
+                    {
+                        got += n;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            peak = peak.max(rss(veil.pid()).0);
+        }
+        let growth = peak.saturating_sub(before);
+        note(format!(
+            "B-932 h3 {} held responses of 256 KiB: VmRSS before={:.1} growth={:.1} MiB, read {got} bytes",
+            CONNS * STREAMS,
+            before as f64 / MIB as f64,
+            growth as f64 / MIB as f64
+        ));
+        assert!(got > 0, "nothing arrived\n{}", veil.log());
+        // 本当に抱えている（丸ごと読む道を通った）
+        assert!(growth >= 60 * MIB as u64, "only {growth} bytes are held");
+        assert!(
+            growth <= GROWTH_LIMIT,
+            "held 256 KiB responses grew VmRSS by {growth} bytes (limit {GROWTH_LIMIT})"
+        );
+        fetch_midsize_and_large(ports, &veil);
+        for (_, conn, _, _) in &held {
+            assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+        }
+    }
+
+    #[test]
     fn b893_h3_non_reading_client_does_not_block_other_clients() {
         h3_scenario("h3 A=no-read", false);
     }
 
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
     fn b893_h3_slow_reading_client_does_not_block_other_clients() {
         h3_scenario("h3 A=read 8KiB/s", true);
     }

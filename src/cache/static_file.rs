@@ -72,7 +72,7 @@ pub async fn get_static_file_with_content(
 /// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず 1 単位
 /// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
 /// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
@@ -370,7 +370,7 @@ mod tests {
     /// F-408・B-932: 塊で送る呼び出し側は、本体のキャッシュに入る大きさ・1 単位（256 KiB）までは本体を、それより大きければ
     /// 開いた fd を受け取る。キャッシュの上限を超えた本体は、丸ごと読んでもキャッシュに入れない。開いたファイルのキャッシュが
     /// 同じ版の fd を持っていれば、その fd を使い回す
-    #[cfg(feature = "http2")]
+    #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
     fn f408_open_static_file_boundaries_and_fd_reuse() {
         const CHUNK: usize = crate::pool::BUF_SIZE;
@@ -418,7 +418,7 @@ mod tests {
 
     /// B-932: 枠が尽きている間、64 KiB を超えるファイルは `Busy` でなく開いた fd で返る。抱えていた本文を落とすと、次は本体で
     /// 返る。ワーカーの上で読む道（Linux）と offload の道の両方を通す
-    #[cfg(feature = "http2")]
+    #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
     fn b932_an_exhausted_budget_opens_the_file_until_a_body_is_dropped() {
         use std::sync::atomic::{AtomicU64, Ordering};

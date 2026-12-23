@@ -14,15 +14,15 @@ use super::standalone::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const KIB: usize = 1024;
+pub(super) const KIB: usize = 1024;
 /// 小さい応答を求めてから届くまでに、同じ接続の大きい静的配信が進んでよい量。ふつうは 5 MiB までだが、両側のソケットのバッファに
 /// 在る分（10 MiB ほどになり得る）も入る。譲る間隔そのものは `b816_download_h2_file_…` の別の接続の待ちで見る
-const LAG_LIMIT: usize = 16 * MIB;
+pub(super) const LAG_LIMIT: usize = 16 * MIB;
 /// `/cached/` のルートの本体のキャッシュの上限
-const CACHE_LIMIT: usize = 200_000;
+pub(super) const CACHE_LIMIT: usize = 200_000;
 
 /// 位置が 1 つずれても一致しない中身（xorshift64）
-fn noise(len: usize, seed: u64) -> Vec<u8> {
+pub(super) fn noise(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut out = Vec::with_capacity(len + 8);
     while out.len() < len {
@@ -35,7 +35,7 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-fn put(www: &Path, name: &str, data: &[u8]) {
+pub(super) fn put(www: &Path, name: &str, data: &[u8]) {
     let path = www.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, data).unwrap();
@@ -43,7 +43,7 @@ fn put(www: &Path, name: &str, data: &[u8]) {
 
 /// `/plain/`（キャッシュ無し）・`/cached/`（上限 `CACHE_LIMIT`）・`/pre/`（事前圧縮の兄弟）・`/gz/`（その場の圧縮）・
 /// `/one`（1 つのファイル）
-fn spawn(dir: &Path, files: &[(&str, &[u8])]) -> (VeilProcess, Ports) {
+pub(super) fn spawn(dir: &Path, files: &[(&str, &[u8])]) -> (VeilProcess, Ports) {
     let (cert, key) = write_self_signed(dir);
     let www = dir.join("www");
     for (name, data) in files {
@@ -146,13 +146,17 @@ fn f408_whole_files_of_every_size_match() {
 
 #[test]
 fn f408_ranges_conditions_and_head_match() {
+    check_ranges_conditions_and_head(&PROTOS);
+}
+
+pub(super) fn check_ranges_conditions_and_head(protos: &[Proto]) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let big = noise(3 * MIB + 17, 7);
     let index = noise(MIB, 8);
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("sub/index.html", &index)]);
     let size = big.len();
-    for proto in PROTOS {
+    for &proto in protos {
         for path in ["/plain/big.bin", "/cached/big.bin", "/one"] {
             let get = |method: &str, headers: &[(&str, &str)]| {
                 fetch(proto, ports, method, path, headers, b"")
@@ -208,6 +212,10 @@ fn f408_ranges_conditions_and_head_match() {
 /// B-932: 1 単位（256 KiB）の前後の大きさの応答が、丸ごと読む道でも塊の道でも同じになる
 #[test]
 fn b932_midsize_files_and_ranges_match() {
+    check_midsize_files_and_ranges(&PROTOS);
+}
+
+pub(super) fn check_midsize_files_and_ranges(protos: &[Proto]) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let files: Vec<(String, Vec<u8>)> = [100 * KIB, 200 * KIB, 256 * KIB, 256 * KIB + 1]
@@ -222,7 +230,7 @@ fn b932_midsize_files_and_ranges_match() {
     let sibling = format!("{}.br", files[1].0);
     refs.push((&sibling, &br));
     let (veil, ports) = spawn(dir.path(), &refs);
-    for proto in PROTOS {
+    for &proto in protos {
         for (name, data) in &files {
             let size = data.len();
             for route in ["plain", "cached"] {
@@ -265,6 +273,10 @@ fn b932_midsize_files_and_ranges_match() {
 
 #[test]
 fn f408_precompressed_sibling_is_streamed() {
+    check_precompressed_siblings(&PROTOS);
+}
+
+pub(super) fn check_precompressed_siblings(protos: &[Proto]) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let js = noise(2 * MIB, 11);
@@ -283,7 +295,7 @@ fn f408_precompressed_sibling_is_streamed() {
             ("lib.js.br", &small),
         ],
     );
-    for proto in PROTOS {
+    for &proto in protos {
         for (name, sibling) in [("app.js", &br), ("odd.js", &br), ("lib.js", &small)] {
             let path = format!("/pre/{name}");
             let r = fetch(
@@ -310,6 +322,11 @@ fn f408_precompressed_sibling_is_streamed() {
 #[cfg(feature = "compression")]
 #[test]
 fn f408_on_the_fly_compression_is_kept() {
+    check_on_the_fly_compression(&PROTOS);
+}
+
+#[cfg(feature = "compression")]
+pub(super) fn check_on_the_fly_compression(protos: &[Proto]) {
     use std::io::Read;
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
@@ -318,7 +335,7 @@ fn f408_on_the_fly_compression_is_kept() {
         .collect();
     let huge = noise(8 * MIB + 1, 21);
     let (veil, ports) = spawn(dir.path(), &[("big.txt", &text), ("huge.txt", &huge)]);
-    for proto in PROTOS {
+    for &proto in protos {
         let ae = [("accept-encoding", "gzip")];
         let r = fetch(proto, ports, "GET", "/gz/big.txt", &ae, b"");
         assert_eq!(r.status, 200, "{}", veil.log());
@@ -391,7 +408,7 @@ fn f408_truncated_file_resets_the_stream() {
 
 #[cfg(target_os = "linux")]
 /// veil が `name` を開いている fd の数
-fn open_fds(veil: &VeilProcess, name: &str) -> usize {
+pub(super) fn open_fds(veil: &VeilProcess, name: &str) -> usize {
     std::fs::read_dir(format!("/proc/{}/fd", veil.pid()))
         .unwrap()
         .flatten()
@@ -401,7 +418,7 @@ fn open_fds(veil: &VeilProcess, name: &str) -> usize {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_fds(veil: &VeilProcess, want: usize, limit: Duration) {
+pub(super) fn wait_fds(veil: &VeilProcess, want: usize, limit: Duration) {
     let since = Instant::now();
     loop {
         let n = open_fds(veil, "held.bin");
@@ -622,7 +639,7 @@ fn f408_reset_of_waiting_streams_releases_fds() {
 
 #[cfg(target_os = "linux")]
 /// veil が使った CPU 時間（クロックの刻みの数。`/proc/<pid>/stat` の utime + stime）
-fn cpu_ticks(pid: i32) -> u64 {
+pub(super) fn cpu_ticks(pid: i32) -> u64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let rest = stat.rsplit_once(')').unwrap().1;
     let field = |i: usize| {
@@ -695,7 +712,7 @@ fn f408_one_byte_windows_deliver_the_right_bytes() {
 }
 
 /// 要求ごとに、終わらない本文（chunked）を書けるだけ書き続ける上流
-fn endless_upstream() -> u16 {
+pub(super) fn endless_upstream() -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();

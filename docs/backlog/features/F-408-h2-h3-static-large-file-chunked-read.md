@@ -1,6 +1,6 @@
 # F-408: HTTP/2・HTTP/3 の静的配信で、本体のキャッシュに入らない大きさのファイルを、丸ごと読まずに塊で読んで送る（ストリームの送信の窓・QUIC のストリームの空きに合わせて次の塊を読む = 1 ストリームあたりのメモリを塊の大きさの数倍までにする。読みは今の仕組み〈Linux はページキャッシュに在ればワーカーの上の `preadv2(RWF_NOWAIT)`、無ければ offload〉を使い、新しい io_uring のオペコードを足さない）。これで B-893 の (a)(b)(c) が無くなり、256 MiB の枠と 503 は要らなくなる（キャッシュに入る大きさの経路は変えない = 命令を足さない）。設計で決めること: 塊の大きさ・送っている間にファイルが変わった時の扱い（長さ・更新時刻の変化でストリームを切る）・Range・圧縮（大きいファイルの流しながらの圧縮か、大きさで圧縮をやめるか）・HTTP/3 の側の背圧・kTLS の HTTP/2 での扱い
 
-**状態: 第 1 段〈HTTP/2〉は実装済み（独立の見直し 3 巡・止める指摘 0。p18）。第 2 段〈HTTP/3〉・第 3 段〈枠と文書の片付け〉は未着手（2026-12-23）**。優先度 P1（B-893 の再現の結果で上げた）。
+**状態: 第 1 段〈HTTP/2〉は実装済み（独立の見直し 3 巡・止める指摘 0。p18）。第 2 段〈HTTP/3〉は実装済み（独立の見直し 1 巡を反映。BSD・計測の確かめは未）。第 3 段〈枠と文書の片付け〉は未着手（2026-12-23）**。優先度 P1（B-893 の再現の結果で上げた）。
 
 ## 内容
 
@@ -21,7 +21,7 @@
 | 入らず、64 KiB（塊 1 つ）以下 | 丸ごと | 数えない（以前は数えた） |
 | それより大きい | 開くだけ（`StaticFileOutcome::Open`）。塊で読んで送る | 使わない |
 
-HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_content`）を使うので、前と同じ（第 2 段で替える）。
+HTTP/3 も第 2 段から同じ版（`open_static_file`）を使う。`STREAM = false` の版（`get_static_file_with_content`）を呼ぶのは試験だけ。
 
 ### 決めたこと
 
@@ -72,7 +72,7 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 
 ### 試験
 
-- `tests/standalone/b893_static_large_file_tests.rs`: HTTP/2 の 4 本が緑。HTTP/3 の 3 本は第 2 段まで `#[ignore]`。
+- `tests/standalone/b893_static_large_file_tests.rs`: HTTP/2 の 4 本と HTTP/3 の 3 本。
 - `tests/standalone/f408_h2_static_streaming_tests.rs`: 中身（0 バイト〜64 MiB・キャッシュの上限の前後）・範囲・条件付き・HEAD・index・
   兄弟・その場の圧縮・途中の切り詰め・読まないクライアントの後始末・リセット・止まった 64 本と 256 本のメモリ・1 バイトずつの窓・隣のストリーム
   （窓は最大）・途切れない中継の隣（両方の窓 64 KiB）。同じワーカーの別の接続の待ちは `b816_download_h2_file_…`（中央値も見る）。
@@ -83,3 +83,49 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 - 単体: `f408_reads_of_reset_streams_count_until_they_finish`・`f408_trim_write_buf_releases_only_large_empty_buffers`・
   `f408_pull_buffers_are_reused_once_the_body_is_dropped`・`f408_waiting_for_credit_ends_when_the_receiver_goes_away`・
   `f408_read_mode_boundaries`・`f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_chunk_at_returns_the_exact_range`。
+
+## 第 2 段（HTTP/3）の設計と実装
+
+分かれ目・範囲・条件付き・HEAD・兄弟・その場の圧縮・途中で変わったファイルの扱いは第 1 段と同じ（リセットの値は `H3_INTERNAL_ERROR`）。
+
+### 決めたこと
+
+- **読むのは接続の駆動**（`src/http3_server/file_body.rs`）: 要求のタスクは見出しの後に開いたファイル（`RespMsg::File`）を渡して終わる。
+  駆動が `stream_capacity`（ストリームと接続の窓・輻輳窓）を見て、その量だけを `preadv2(RWF_NOWAIT)` で読み、その場で `send_body_zc` へ
+  渡す。QUIC の枠は ACK ごとに少しずつ開くので、HTTP/2 のようにタスクと往復しない。ページキャッシュに在るファイルでは、読んだのに渡して
+  いない本文は無い。
+- **渡した分は全部受け取られる**: 読む量は枠から DATA フレームの見出しの分を引く。余りを持たず、偽の `STREAM_DATA_BLOCKED` も出ない。渡した後の
+  量は quiche の `tx_cap`（輻輳窓と相手の `MAX_DATA`）が抑える。
+- **止まったストリーム**が持つのは fd・位置・残りだけ（`ProxyStream::body_pending` の 3 つ目の値。要求の状態は大きくならない）。リセット・
+  `STOP_SENDING`・送れない期限（B-487）・切断は、本文を持って待つ応答と同じ道で片付き、fd もその場で閉じる。
+- **ページキャッシュに無い塊**（Linux 以外では全部）は、短命のタスクが offload で読む。1 接続は 2 つまで（読み終えて渡していない塊も、リセット
+  された後の読みも数える）= 512 KiB、1 ワーカーは HTTP/2 と合わせて 8 つまで（`src/file_reads.rs`）。読みを待つ間は送れない期限に数えない。
+- **公平**: 1 接続の 1 回の駆動で、ファイルから送るのは合わせて 256 KiB まで。待った順に回し、出した物は列の後ろへ。同じ urgency のほかの応答の後に
+  送り、最後に何かを送れた駆動でほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）。何も送れなかった駆動は
+  この印を変えない: パケットを出した接続は枠が開く前にもう 1 回駆動されるので、そこで印を下ろすと、往復の時間のある回線では中継がいつも
+  先になり、ファイルが止まる（1 巡目の版の誤り）。メインループは周ごとに譲るので、1 MiB ごとの譲りは要らない。
+- **quiche の中の順**: 優先度の信号の無い要求では、ファイルのストリームを incremental にする。パケットが落ちて quiche に送り残しが在ると、駆動が
+  枠の分を足し続けるので送り残しは無くならず、同じ urgency をストリームの番号の順に出す quiche の中で、後から来た小さい応答がファイルの終わり
+  まで（32 MiB のうち 14〜29 MB）待った。incremental なら、ほかの応答の後・ファイルどうしは交互になる（同じ損失で 5 MB まで）。
+- **256 KiB まで**（B-932）: HTTP/2 と同じく、ワーカーの枠が取れれば丸ごと読み、尽きていれば塊で送る。HTTP/3 のワーカーも枠を分ける本数に
+  数える。丸ごと読んだ本文は、止まったストリームが抱える間も、quiche が ACK を待つ間も数えたまま。
+- **ほかの要求の経路**: ファイルを送っているストリームのある接続だけが、urgency ごとの駆動（F-360 の `#[cold]` の関数）を通る。在らない接続の
+  駆動の分岐は増えない（F-360 の `bits` の比較のまま）。
+- **バッファ**は読む量ちょうどを確保する。quiche が ACK まで持つので、大きいバッファの切れ端では全体が残る。
+
+### 残っていること（第 2 段）
+
+- `open_file_cache` が無効のルートでは、fd は送り終えていないストリームの数だけ開く（HTTP/2 も同じ。ストリームの数の上限と、送れない期限で
+  抑える）。
+- 枠が ACK ごとに開くので、1 回の読みが数 KiB になり得る。`preadv2` と offload の往復の数は計測で判断する。
+- offload で読む間は枠を取り分けない（HTTP/2 と違う）ので、途切れない中継の隣では、読みの間に中継が枠を使う。Linux で全部を offload に
+  した確かめでは、2 MiB のファイルを送る間に中継が 15.6 MB・17.7 MB 進んだ（ページキャッシュに在る普通の Linux では 2.7〜3.4 MB）。
+
+### 試験（第 2 段）
+
+- `tests/standalone/f408_h3_static_streaming_tests.rs`（全 unix。`/proc` を読む 4 本は Linux だけ）と `b893_h3_*` の 4 本。
+  途切れない中継の隣は、往復 20 ms の回線（UDP の中継で遅らせる）でも見る。帯の大きさの応答を 225 MiB 分求められた時のメモリは
+  `b893_h3_held_midsize_responses_do_not_block_other_clients`。
+- 単体: `f408_h3_file_body_follows_the_credit`・`f408_h3_file_takes_its_turn_after_an_empty_drive`・
+  `f408_h3_small_response_passes_a_file_after_a_loss`・`f408_h3_whole_body_stays_charged_until_it_is_delivered`・`f408_h3_offloaded_reads_are_capped`・
+  `f408_h3_file_values_do_not_grow_the_request_state`。

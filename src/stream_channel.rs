@@ -229,7 +229,6 @@ impl<T, S: Side> Sender<T, S> {
 
     /// 受信端が閉じたら `Ready`。それまでは `cx` の Waker を登録して `Pending`（[`Receiver::wake_sender`] と、受信側が 1 つ
     /// 取り出したときにも起こされる。呼び出し側は待っている条件を見直す）。
-    #[cfg(feature = "http2")]
     pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut s = self.sh.queue.borrow_mut();
         if s.receiver_closed {

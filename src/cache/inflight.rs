@@ -2,9 +2,9 @@
 //! 無いビルドの静的配信が数えておらず、HTTP/2・HTTP/3 のストリームごとに大きなファイルを丸ごと読み込めた）
 
 use bytes::Bytes;
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 use std::cell::Cell;
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,19 +17,19 @@ const UNCACHED_INFLIGHT_MAX: u64 = 256 * 1024 * 1024;
 const WHOLE_READ_MAX: u64 = crate::pool::BUF_SIZE as u64;
 
 /// 塊で送る配信でも、ワーカーの枠（[`StreamBudget`]）が空いていれば、この大きさまでは丸ごと読む（B-932）。引き取りの 1 単位
-/// （`proxy::h2::pull` の `PULL_UNIT`）と同じ大きさ: 1 回で送り切れるファイルに、許しを待つ往復を払わせない
+/// （`file_reads::PULL_UNIT`）と同じ大きさ: 1 回で送り切れるファイルに、許しを待つ往復を払わせない
 pub(crate) const STREAM_WHOLE_MAX: u64 = 256 * 1024;
 
 /// 塊で送る配信が丸ごと読んでいる量の、ワーカーごとの枠（B-932）。
 ///
-/// 塊で送らない配信の枠（[`UNCACHED_INFLIGHT`]）とは別の数えなので、読まない HTTP/2 のクライアントがこの枠を抱えても、
+/// 塊で送らない配信の枠（[`UNCACHED_INFLIGHT`]）とは別の数えなので、読まない HTTP/2・HTTP/3 のクライアントがこの枠を抱えても、
 /// ほかの配信は `Busy`（503）にならない。尽きた時は塊で送る。中身は（数え, 上限）
 pub(super) type StreamBudget = (&'static AtomicU64, u64);
 
 /// このワーカーの枠。offload のスレッドで予約する時は、渡す前にワーカーの上で取る。
 ///
 /// 数えが原子的なのは、予約が本文（`Send`）の寿命に付くため。書くのはふだんこのワーカーだけ
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 #[inline]
 pub(super) fn worker_stream_budget() -> StreamBudget {
     /// 隣の行と混ざらない 1 ワーカーの数え
@@ -52,8 +52,14 @@ pub(super) fn worker_stream_budget() -> StreamBudget {
     (counter, STREAM_WHOLE_PER_WORKER.load(Ordering::Relaxed))
 }
 
+/// このワーカーの枠から今数えている量
+#[cfg(all(test, unix, feature = "http3"))]
+pub(crate) fn worker_stream_held() -> u64 {
+    worker_stream_budget().0.load(Ordering::Relaxed)
+}
+
 /// `workers` 本で分ける時の 1 ワーカーの上限
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn stream_share(workers: usize) -> u64 {
     /// ワーカーが多くても、256 KiB の応答を 64 本は丸ごと持てる
     const MIN: u64 = 16 * 1024 * 1024;
@@ -61,11 +67,11 @@ fn stream_share(workers: usize) -> u64 {
 }
 
 /// 1 ワーカーの枠の上限（書くのは起動の時だけ）
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 static STREAM_WHOLE_PER_WORKER: AtomicU64 = AtomicU64::new(UNCACHED_INFLIGHT_MAX);
 
 /// 静的配信を塊で送るワーカーを `n` 本足す（起動のスレッドが、リスナーのワーカーを起こす前に呼ぶ）。枠を全部の本数で分け直す
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) fn add_stream_workers(n: usize) {
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
     let total = WORKERS.fetch_add(n, Ordering::Relaxed) + n;
@@ -172,7 +178,7 @@ pub(super) fn charge(data: Bytes, reserved: Option<UncachedRead>) -> Bytes {
 }
 
 /// [`read_whole_file`] が本体を返せなかった理由
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub enum WholeReadError {
     /// 丸ごと読む量の上限に達した（503 相当）
     Busy,
@@ -182,7 +188,7 @@ pub enum WholeReadError {
 
 /// 塊で送る配信のうち、その場で圧縮するファイル（全体が要る）を丸ごと読む（F-408）。読む量は上限に対して予約し、
 /// 予約は返した本文を落とすまで（圧縮し終えるまで）持つ
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn read_whole_file(
     file: &std::sync::Arc<std::fs::File>,
     len: u64,
@@ -257,7 +263,7 @@ mod tests {
     }
 
     /// B-932: 枠はスレッドごとに同じ数えを返し、別のスレッドとは分かれる。本数で分けた上限には下限がある
-    #[cfg(feature = "http2")]
+    #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
     fn b932_each_worker_has_its_own_budget() {
         let mine = worker_stream_budget().0;

@@ -152,6 +152,11 @@ mod b893_static_large_file_tests;
 #[path = "standalone/f408_h2_static_streaming_tests.rs"]
 mod f408_h2_static_streaming_tests;
 
+// F-408: HTTP/3 の静的配信も同じ（道具と、プロトコルによらない確かめは上のモジュールの物を使う）
+#[cfg(all(unix, feature = "http2", feature = "http3"))]
+#[path = "standalone/f408_h3_static_streaming_tests.rs"]
+mod f408_h3_static_streaming_tests;
+
 // B-926: HTTP/2 の受信の接続ウィンドウは設定の値まで補充する
 #[cfg(all(unix, feature = "http2"))]
 #[path = "standalone/b926_h2_conn_window_tests.rs"]
