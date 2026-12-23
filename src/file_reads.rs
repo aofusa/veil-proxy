@@ -158,14 +158,12 @@ pub(crate) mod test_support {
     /// プールを塞いだので、この試験が進まない間、並んで走る試験の読みも止まり、そちらが期限で落ちた）
     pub(crate) struct OffloadStall {
         open: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-        _own: crate::runtime::offload::own_pools::OwnPools,
     }
 
     impl OffloadStall {
         pub(crate) async fn start() -> Self {
             let stall = Self {
                 open: Default::default(),
-                _own: crate::runtime::offload::own_pools::OwnPools::install(),
             };
             for _ in 0..crate::runtime::offload::FS_THREADS_MAX {
                 let open = std::sync::Arc::clone(&stall.open);
