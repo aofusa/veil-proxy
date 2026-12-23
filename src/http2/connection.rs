@@ -1972,6 +1972,11 @@ where
         self.write_buf.len()
     }
 
+    /// 接続の送信ウィンドウ（静的配信の本文を、送れる分だけ読ませるのに使う。F-408）
+    pub(crate) fn conn_send_window(&self) -> i32 {
+        self.conn_send_window
+    }
+
     /// ストリームの送信ウィンドウ（ストリームが無ければ 0）。応答を送れないストリームが、自分のウィンドウを
     /// 待つのか接続のウィンドウを待つのかを送信の止まりの見回りが見分けるのに使う（B-487）
     pub fn stream_send_window(&self, stream_id: u32) -> i32 {

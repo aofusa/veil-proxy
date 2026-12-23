@@ -43,7 +43,7 @@ fn note(line: String) {
 }
 
 /// `/proc/<pid>/status` の `VmRSS`・`VmHWM`（バイト）
-fn rss(pid: i32) -> (u64, u64) {
+pub(super) fn rss(pid: i32) -> (u64, u64) {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let get = |key: &str| {
         status

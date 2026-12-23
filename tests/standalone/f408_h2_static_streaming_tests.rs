@@ -1,7 +1,7 @@
 //! F-408 の第 1 段: HTTP/2 の静的配信は、本体のキャッシュに入らず 64 KiB より大きいファイルを塊で読んで送る。
 //!
 //! 中身・範囲・条件付き・HEAD・事前圧縮・その場の圧縮が丸ごと読む経路と同じ応答になること、途中で縮んだファイル・読まない
-//! クライアントの扱い、同じ接続の小さい応答が進むことを確かめる（メモリと枠は `b893_static_large_file_tests`）。
+//! クライアントの扱い、持つメモリがストリームの数に比例しないこと、同じ接続のほかの応答が進むことを確かめる（メモリと枠は `b893_static_large_file_tests`）。
 
 use super::b893_static_large_file_tests::*;
 use super::standalone::parity::*;
@@ -383,47 +383,39 @@ fn f408_non_reading_client_releases_streams_and_fds() {
     wait_fds(&veil, 0, Duration::from_secs(20));
 }
 
-/// 大きいファイルを送っている間も、同じ接続の小さい応答が進む。ストリームの窓は 1 MiB（ブラウザ程度）で、受けた分を返す。
-/// 窓を最大（2 GiB）にすると、接続のループは窓が尽きるまで 1 つのストリームを送り続ける（上流の応答の中継も同じ。F-408 の
-/// 前から。ここでは見ない）
+/// 大きいファイルを送っている間も、同じ接続の小さい応答と、別の大きいファイルが進む。ウィンドウは最大（2 GiB）で、クライアントは
+/// 返さない: 接続のループが 1 つのストリームを送り続けると、ほかは大きいファイルの後になる
 #[test]
-fn f408_small_responses_progress_during_a_large_download() {
+fn f408_other_responses_progress_during_a_large_download() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let big = noise(64 * MIB, 51);
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("s.txt", b"small")]);
+    let window = i32::MAX as u32;
     for tls in [false, true] {
-        let mut c = h2_open(ports, tls, MIB as u32, i32::MAX as u32);
-        let mut credit = 0usize;
-        c.get(1, "/plain/big.bin");
+        let mut c = h2_open(ports, tls, window, window);
         let deadline = Instant::now() + Duration::from_secs(60);
+        c.get(1, "/plain/big.bin");
         let (mut got, mut small, mut stream) = (0usize, 0usize, 3u32);
-        let mut asked: Option<Instant> = None;
-        let mut slowest = Duration::ZERO;
-        let mut done = false;
-        while !done {
+        let mut asked = false;
+        loop {
             assert!(Instant::now() < deadline, "{got} bytes\n{}", veil.log());
             // 4 MiB ごとに 1 つ
-            if asked.is_none() && got >= (small + 1) * 4 * MIB && got < 48 * MIB {
+            if !asked && got >= (small + 1) * 4 * MIB && got < 48 * MIB {
                 c.get(stream, "/plain/s.txt");
-                asked = Some(Instant::now());
+                asked = true;
             }
             let Some(f) = c.next().unwrap() else { continue };
             match (f.kind, f.stream) {
                 (0, 1) => {
                     got += f.payload.len();
-                    credit += f.payload.len();
-                    if credit >= MIB / 4 {
-                        let mut out = Vec::new();
-                        frame(&mut out, 8, 0, 1, &(credit as u32).to_be_bytes());
-                        c.send(&out);
-                        credit = 0;
+                    if f.flags & 1 != 0 {
+                        break;
                     }
-                    done = f.flags & 1 != 0;
                 }
                 (1, _) => assert_eq!(c.status(&f.payload), 200),
                 (0, s) if s == stream && f.flags & 1 != 0 => {
-                    slowest = slowest.max(asked.take().unwrap().elapsed());
+                    asked = false;
                     small += 1;
                     stream += 2;
                 }
@@ -434,8 +426,181 @@ fn f408_small_responses_progress_during_a_large_download() {
         assert_eq!(got, big.len());
         assert!(
             small >= 3,
-            "tls={tls}: only {small} small responses finished"
+            "tls={tls}: only {small} small responses finished before the large one"
         );
-        assert!(slowest < Duration::from_secs(2), "tls={tls}: {slowest:?}");
+
+        // 同時の 2 本は交互に進む
+        let mut got = [0usize; 2];
+        let ids = [101u32, 103];
+        for id in ids {
+            c.get(id, "/plain/big.bin");
+        }
+        while got.iter().all(|&n| n < big.len()) {
+            assert!(Instant::now() < deadline, "{got:?}\n{}", veil.log());
+            let Some(f) = c.next().unwrap() else { continue };
+            match (f.kind, ids.iter().position(|&id| id == f.stream)) {
+                (0, Some(i)) => got[i] += f.payload.len(),
+                (1, _) => assert_eq!(c.status(&f.payload), 200),
+                (3, _) => panic!("reset\n{}", veil.log()),
+                _ => {}
+            }
+        }
+        assert!(got.iter().all(|&n| n > big.len() / 2), "tls={tls}: {got:?}");
     }
+}
+
+/// 1 接続で `streams` 本が `held.bin` を求め、接続のウィンドウを少しずつ返す間の RSS の増え（最大）
+fn growth_with_held_streams(streams: u32) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(dir.path(), &[("held.bin", &noise(2 * MIB, 61))]);
+    // 起動の後の最初の接続の分を先に払う
+    assert_eq!(raw_get(ports, true, "/plain/held.bin").0, 200);
+    let before = rss(veil.pid()).0;
+    let mut c = h2_open(ports, true, MIB as u32, 65535);
+    for i in 0..streams {
+        c.get(1 + 2 * i, "/plain/held.bin");
+    }
+    wait_fds(&veil, streams as usize, Duration::from_secs(20));
+    let since = Instant::now();
+    let (mut peak, mut got) = (0, 0usize);
+    while since.elapsed() < Duration::from_secs(6) {
+        if let Some(f) = c.next().unwrap() {
+            assert_ne!(f.kind, 3, "reset\n{}", veil.log());
+            if f.kind == 0 {
+                got += f.payload.len();
+            }
+        }
+        let mut out = Vec::new();
+        frame(&mut out, 8, 0, 0, &4096u32.to_be_bytes());
+        c.send(&out);
+        peak = peak.max(rss(veil.pid()).0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got > 65535, "nothing moved after the first window: {got}");
+    assert_eq!(open_fds(&veil, "held.bin"), streams as usize);
+    peak.saturating_sub(before)
+}
+
+/// 1 接続が持つメモリは、止まっている静的配信の数に比例しない
+#[test]
+fn f408_held_streams_do_not_hold_file_contents() {
+    let _serial = serial();
+    let few = growth_with_held_streams(64);
+    let many = growth_with_held_streams(256);
+    eprintln!("F408 RSS growth: 64 streams {few}, 256 streams {many}");
+    assert!(
+        few < 16 * MIB as u64 && many < 16 * MIB as u64,
+        "64 streams: {few}, 256 streams: {many}"
+    );
+    assert!(
+        many < few + 6 * MIB as u64,
+        "64 streams: {few}, 256 streams: {many}"
+    );
+}
+
+/// 許しを待っているストリームをクライアントがリセットすると、すぐ片付く（接続とほかのストリームはそのまま）
+#[test]
+fn f408_reset_of_waiting_streams_releases_fds() {
+    const STREAMS: u32 = 16;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(
+        dir.path(),
+        &[("held.bin", &noise(2 * MIB, 71)), ("ok.bin", b"ok")],
+    );
+    let mut c = h2_open(ports, false, MIB as u32, 65535);
+    for i in 0..STREAMS {
+        c.get(1 + 2 * i, "/plain/held.bin");
+    }
+    wait_fds(&veil, STREAMS as usize, Duration::from_secs(20));
+    let mut out = Vec::new();
+    for i in 0..STREAMS {
+        frame(&mut out, 3, 0, 1 + 2 * i, &8u32.to_be_bytes());
+    }
+    c.send(&out);
+    // 送れない状態の期限（30 秒）を待たずに片付く
+    wait_fds(&veil, 0, Duration::from_secs(10));
+    let mut out = Vec::new();
+    frame(&mut out, 8, 0, 0, &(MIB as u32).to_be_bytes());
+    c.send(&out);
+    c.get(101, "/plain/ok.bin");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "{}", veil.log());
+        if let Some(f) = c.next().unwrap().filter(|f| f.stream == 101 && f.kind == 0) {
+            assert_eq!(f.payload, b"ok");
+            break;
+        }
+    }
+}
+
+/// veil が使った CPU 時間（クロックの刻みの数。`/proc/<pid>/stat` の utime + stime）
+fn cpu_ticks(pid: i32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = stat.rsplit_once(')').unwrap().1;
+    let field = |i: usize| {
+        rest.split_whitespace()
+            .nth(i)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    field(11) + field(12)
+}
+
+/// 1 バイトずつウィンドウを開けるクライアント: 開けた分だけ正しい中身が届き、待つ間 veil は回り続けない
+#[test]
+fn f408_one_byte_windows_deliver_the_right_bytes() {
+    const STEPS: usize = 500;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let data = noise(300 * KIB, 81);
+    let (veil, ports) = spawn(dir.path(), &[("t.bin", &data)]);
+    let mut c = h2_open(ports, false, 0, i32::MAX as u32);
+    c.get(1, "/plain/t.bin");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut got: Vec<u8> = Vec::new();
+    let mut allowed = 0;
+    let mut ended = false;
+    let open = |c: &mut H2<_>, n: usize| {
+        let mut out = Vec::new();
+        frame(&mut out, 8, 0, 1, &(n as u32).to_be_bytes());
+        c.send(&out);
+        n
+    };
+    while !ended {
+        assert!(
+            Instant::now() < deadline,
+            "{} bytes\n{}",
+            got.len(),
+            veil.log()
+        );
+        if got.len() == allowed {
+            if allowed == STEPS {
+                let before = cpu_ticks(veil.pid());
+                std::thread::sleep(Duration::from_secs(2));
+                let used = cpu_ticks(veil.pid()) - before;
+                // 1 刻みは 10 ms: 2 秒のうち 0.5 秒まで
+                assert!(
+                    used < 50,
+                    "veil used {used} ticks while the window was closed"
+                );
+            }
+            let n = if allowed < STEPS { 1 } else { data.len() };
+            allowed += open(&mut c, n);
+        }
+        let Some(f) = c.next().unwrap() else { continue };
+        match f.kind {
+            0 => {
+                got.extend_from_slice(&f.payload);
+                assert!(got.len() <= allowed, "sent past the window");
+                ended = f.flags & 1 != 0;
+            }
+            1 => assert_eq!(c.status(&f.payload), 200),
+            3 => panic!("reset\n{}", veil.log()),
+            _ => {}
+        }
+    }
+    assert_eq!(got.len(), data.len());
+    assert!(got == data);
 }

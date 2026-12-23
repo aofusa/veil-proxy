@@ -203,6 +203,19 @@ impl<T> Sender<T> {
         }
     }
 
+    /// 受信端が閉じたら `Ready`。それまでは `cx` の Waker を登録して `Pending`（[`Receiver::wake_sender`] と、受信側が 1 つ
+    /// 取り出したときにも起こされる。呼び出し側は待っている条件を見直す）。
+    #[cfg(feature = "http2")]
+    pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut s = self.sh.borrow_mut();
+        if s.receiver_closed {
+            Poll::Ready(())
+        } else {
+            s.send_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
     /// 容量が空くまで待ってから送信する。受信端が閉じていれば `Err(SendClosed)`。
     pub async fn send(&self, item: T) -> Result<(), SendClosed> {
         let mut item = Some(item);
@@ -287,6 +300,15 @@ impl<T> Receiver<T> {
         }
         // item は Some 確定。
         TryRecv::Item(item.unwrap())
+    }
+
+    /// 待っている送信端を起こす（[`Sender::poll_closed`] で待つ側へ、チャネルの外の条件が変わったことを知らせる）。
+    #[cfg(feature = "http2")]
+    pub(crate) fn wake_sender(&self) {
+        let waker = self.sh.borrow_mut().send_waker.take();
+        if let Some(w) = waker {
+            w.wake();
+        }
     }
 
     /// 送信端が閉じていて、キューに残りが無いか（= 次の `try_recv` は `Closed`）。

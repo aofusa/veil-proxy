@@ -7,6 +7,9 @@
 
 use super::*;
 
+#[cfg(feature = "http2")]
+mod pull;
+
 // ====================
 // HTTP/2 ハンドラー
 // ====================
@@ -235,12 +238,23 @@ where
     let mut stalled: Vec<u32> = Vec::new();
     // 平文の出なかった読み取りの数（下の 4。ユーザー空間の TLS だけが数える。B-769）
     let mut quiet_reads = 0u8;
+    // 周回をまたいで持つ可読の待ち（本文を引き取るストリームがある間だけ。[`pull::select_keeping_readable`]）
+    let mut kept_readable: Option<crate::runtime::tcp::ReadableFd> = None;
 
     'lap: loop {
         // 1. 各ストリームのレスポンスを送出（HPACK エンコードは送信順にここでのみ行う）。
         drive_h2_streams(conn, &mut streams, &mut drive_scratch).await?;
         // 2. 1 イテレーション 1 回のフラッシュ（複数ストリームの write_buf 合流を 1 回で送出）。
         conn.flush_write_buf().await?;
+        // 送り出した分のウィンドウと枠で、大きい静的配信に次の 1 単位を読ませる（F-408）
+        if !drive_scratch.pulls.is_empty() {
+            pull::grant(
+                conn,
+                &streams,
+                &mut drive_scratch.pulls,
+                &mut drive_scratch.send_blocked,
+            );
+        }
 
         // 3. 読み込みバッファに溜まった完全フレームを I/O なしで連続処理。
         let mut processed_any = false;
@@ -490,13 +504,14 @@ where
                 {
                     recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
                 }
-                match h2_select_readable_notify_or_sweep(
-                    conn.raw_fd(),
-                    &notify,
-                    recv_sweep.as_mut().as_pin_mut(),
-                )
-                .await
-                {
+                let sweep = recv_sweep.as_mut().as_pin_mut();
+                let wake = if drive_scratch.pulls.is_empty() {
+                    h2_select_readable_notify_or_sweep(conn.raw_fd(), &notify, sweep).await
+                } else {
+                    let kept = &mut kept_readable;
+                    pull::select_keeping_readable(conn.raw_fd(), &notify, sweep, kept).await
+                };
+                match wake {
                     H2Wake::Readable => true,
                     H2Wake::Notify => false,
                     H2Wake::Sweep => {
@@ -514,6 +529,7 @@ where
             };
 
             if need_fill {
+                kept_readable = None;
                 // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
                 match conn.fill_read_buf_ready().await {
                     Ok(_) => {}
@@ -572,6 +588,9 @@ pub(crate) enum H2RespMsg {
     },
     /// レスポンスボディ断片（ゼロコピー）。
     Body(Bytes),
+    /// 本文は接続のループが引き取る（head の後に 1 回。大きいファイルの静的配信。F-408）。この後の `Body` は、出した許しの
+    /// 1 回につき 1 つ
+    Pull(std::rc::Rc<pull::PullGate>),
     /// gRPC トレイラー等（END_STREAM 付き HEADERS）。gRPC 経路でのみ生成・送出する。
     #[cfg(feature = "grpc")]
     Trailers(Vec<(Bytes, Bytes)>),
@@ -653,6 +672,8 @@ pub(super) struct H2ActiveStream {
     head_req: bool,
     /// 応答をフロー制御で送れない状態（`pending_body`）の見張り（B-487）。
     send_watch: crate::l7::SendStallWatch,
+    /// 本文を接続のループが引き取るストリームの口（大きいファイルの静的配信だけ。F-408）
+    pull: Option<std::rc::Rc<pull::PullGate>>,
 }
 
 /// per-stream リクエストタスクのスポーナ型（F-46: 型付きタスクプールで Box 確保を回避）。
@@ -848,6 +869,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
             head_req,
             // B-487: WebSocket のトンネルも見張る（HTTP/1.1 の中継の書き込みの時間切れと同じ）
             send_watch: crate::l7::SendStallWatch::new(),
+            pull: None,
         },
     );
 }
@@ -933,7 +955,8 @@ pub(super) async fn h2_select_readable_notify_or_sweep(
 /// 打ち切ったストリーミングの要求は送信端を `finish` せずに捨てるので、上流へは途中で切れた本文として
 /// 伝わる（B-277）。
 ///
-/// 送信（`send_blocked` が立っているときだけ見る）: クライアントが WINDOW_UPDATE を送らず、`pending_body` が
+/// 送信（`send_blocked` が立っているときだけ見る）: クライアントが WINDOW_UPDATE を送らず、`pending_body`（本文を引き取る
+/// ストリームは、出せない許し）が
 /// [`crate::l7::SendStallWatch`] の秒数を超えて進まないストリーム。自分のウィンドウは残っていて接続のウィンドウを
 /// 待つストリームは、接続がほかのストリームで進んでいれば止まっていない。ストリームの表から外すと応答の受信端が
 /// 閉じ、タスクは上流の接続を放す。`send_blocked` は見回りのたびに数え直す。
@@ -960,7 +983,7 @@ where
     stalled.clear();
     let mut still_blocked = false;
     for (&id, st) in streams.iter_mut() {
-        if st.pending_body.is_none() {
+        if st.pending_body.is_none() && !pull::window_blocked(conn, id, st.pull.as_ref()) {
             st.send_watch.clear();
             continue;
         }
@@ -1038,6 +1061,8 @@ pub(super) struct H2DriveScratch {
     /// 接続で送った DATA のバイト数と、前回の送信の止まりの見回りで見た値（B-487）
     conn_sent: u64,
     conn_sent_mark: u64,
+    /// 本文を引き取るストリーム（待った順。[`pull::grant`]）
+    pulls: std::collections::VecDeque<u32>,
 }
 
 /// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
@@ -1104,6 +1129,7 @@ where
         done,
         send_blocked,
         conn_sent,
+        pulls,
         ..
     } = scratch;
     done.clear();
@@ -1171,6 +1197,9 @@ where
                     st.pending_body = Some((buf, new_off));
                     *send_blocked = true;
                     continue;
+                }
+                if let Some(gate) = &st.pull {
+                    gate.unit_queued(buf);
                 }
                 if end {
                     // 最後の断片を送り切った（END_STREAM はその DATA フレームに付けた）
@@ -1260,6 +1289,9 @@ where
                         *send_blocked = true;
                         break;
                     }
+                    if let Some(gate) = &st.pull {
+                        gate.unit_queued(bytes);
+                    }
                     if last {
                         st.end_sent = true;
                         done.push(sid);
@@ -1291,6 +1323,10 @@ where
                     let _ = conn.queue_trailers(sid, &trailers);
                     st.head_sent = true;
                     st.end_sent = true;
+                }
+                H2RespMsg::Pull(gate) => {
+                    st.pull = Some(gate);
+                    pulls.push_back(sid);
                 }
                 H2RespMsg::SendTimeout(secs) => st.send_watch.set_secs(u64::from(secs)),
                 H2RespMsg::Reset(code) => {
@@ -5416,8 +5452,7 @@ async fn h2_send_open_sibling(
 /// `info` の fd のファイルを、塊で読んでは送る（F-408）。応答の種類・見出しは丸ごと読む経路と同じ `static_response` で
 /// 決め、本文（全体か 1 つの範囲）だけを塊にする。HEAD・304・416 は本体を読まない。
 ///
-/// 塊は 1 つずつ読み、応答のチャネルが空くのを待って次を読む（背圧は上流の応答の中継と同じ）。1 ストリームが持つのは
-/// 高々 7 塊: 送る側の 1・チャネルの [`H2_RESP_CHANNEL_CAP`]・先読みの 1・ウィンドウ待ちの 1
+/// 塊は接続のループが送れる分だけ引き取る（[`pull`]）。送れない間は fd と小さい状態だけを持つ
 // B-893: 以前は丸ごと読んで本文を送り終えるまで持った（1 要求でファイルの大きさのメモリ・枠を握る手）
 #[cfg(feature = "http2")]
 #[allow(clippy::too_many_arguments)]
@@ -5493,36 +5528,11 @@ async fn h2_send_file_chunks(
         headers,
         end_stream,
     };
+    // 記録する長さは丸ごと読む経路と同じ（HEAD も送ったはずの本文の長さ。304・416 は 0）
     if h2_send(resp_tx, notify, head).await.is_err() || end_stream {
-        return (status, 0);
+        return (status, len);
     }
-
-    let mut sent = 0u64;
-    while sent < len {
-        let take = (len - sent).min(crate::pool::BODY_CHUNK_SIZE as u64) as usize;
-        let read =
-            crate::runtime::io::read_chunk_at(file, body_buf_get(), start + sent, take).await;
-        let mut buf = match read {
-            Ok(b) => b,
-            Err(e) => {
-                // 見出しで約束した長さを送れない（ファイルが縮んだ・読めない）: 切り詰めを完結した応答に見せない
-                debug!("[HTTP/2] Static file read failed after the response head was sent: {e}");
-                let code = http2::Http2ErrorCode::InternalError as u32;
-                let _ = h2_send(resp_tx, notify, H2RespMsg::Reset(code)).await;
-                return (status, sent);
-            }
-        };
-        let chunk = buf.split_to(take).freeze();
-        let ok = h2_send(resp_tx, notify, H2RespMsg::Body(chunk))
-            .await
-            .is_ok();
-        // 送り終えた塊だけがプールへ戻る（まだ参照されていれば落とす。`h2_stream_body_cl` と同じ）
-        body_buf_put(buf);
-        if !ok {
-            return (status, sent);
-        }
-        sent += take as u64;
-    }
+    let sent = pull::send_file(resp_tx, notify, file, start, len).await;
     (status, sent)
 }
 
