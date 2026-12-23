@@ -1775,15 +1775,9 @@ fn check_refused(down_h2: bool, up_h2: bool, status: &'static str, read_body: bo
         for declared in [true, false] {
             let (got, failures) =
                 refused((down_h2, up_h2), early, status, read_body, declared, false);
-            // HTTP/2 の上流が未読を残して閉じる形（RST）は、多重化の接続が届いた応答を渡せずに 503・失敗になることがある
-            // （B-778 の範囲の外。届いた応答が欠けることは無い）。下流が HTTP/1.1・HTTP/2 のどちらでも起きる
-            let lost = up_h2
-                && early == Early::GoawayClose
-                && got == (503, false, true)
-                && failures == COUNTED;
             // 送りが失敗した上流の接続はプールへ戻さない
             let pooled = super::upstream::h1_pooled();
-            let ok = (lost || got == (want, true, true) && failures == SUCCESS) && pooled == 0;
+            let ok = got == (want, true, true) && failures == SUCCESS && pooled == 0;
             bad += usize::from(!ok);
             let line = format!(
                 "B778 down_h2 {down_h2} up_h2 {up_h2} {status} {early:?} declared {declared}: \

@@ -50,6 +50,7 @@ where
         + AsRawFd
         + BufferedReadState
         + super::tcp::PendingRead
+        + super::tcp::CloseWrite
         + Unpin
         + 'static,
 {
@@ -452,18 +453,28 @@ fn scan_request_headers(
     })
 }
 
-/// 下流が閉じるか [`UNREAD_LINGER`] が過ぎるまで読み捨てる（B-778）。未読を残して閉じると RST になり、書いた応答のうち
-/// まだ送り終えていない分が捨てられる
+/// 送信の側を閉じ（TLS は close_notify の後に FIN）、下流が閉じるか [`UNREAD_LINGER`] が過ぎるまで読み捨てる（B-778）。
+/// 未読を残して閉じると RST になり、書いた応答のうちまだ送り終えていない分が捨てられる
 #[cold]
 #[inline(never)]
-async fn discard_until_closed<S: AsyncReadRent>(io: &mut S) {
-    let mut buf = BytesMut::new();
+async fn discard_until_closed<S: AsyncReadRent + super::tcp::CloseWrite>(io: &mut S) {
     let drain = async {
-        while let Ok(true) = read_more(io, &mut buf, UNREAD_LINGER).await {
-            buf.clear();
+        io.close_write().await;
+        // close_notify を送った後のユーザー空間の TLS は、復号せずにソケットを直に読む（B-687）
+        if let Some(socket) = io.socket_under_user_space_tls() {
+            discard_all(socket).await;
+            return;
         }
+        discard_all(io).await;
     };
     let _ = crate::runtime::timeout(UNREAD_LINGER, drain).await;
+}
+
+async fn discard_all<S: AsyncReadRent>(io: &mut S) {
+    let mut buf = BytesMut::new();
+    while let Ok(true) = read_more(io, &mut buf, UNREAD_LINGER).await {
+        buf.clear();
+    }
 }
 
 /// 読めたら true、EOF・エラー・期限切れは false。
@@ -1406,7 +1417,8 @@ where
             {
                 picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
                 tried.push(picked.addr);
-                // 応答の本文は読まずに接続ごと捨てる
+                // 応答の本文は読まずに接続ごと捨てる。読み残しは次の試行で改めて決める（B-778。`keep_alive` は試行の中の束縛）
+                out.unread = false;
                 continue;
             }
         }

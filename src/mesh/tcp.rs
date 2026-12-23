@@ -107,6 +107,25 @@ impl PendingRead for super::upstream::UpIo {
     }
 }
 
+/// 下流の送信の側だけを閉じる（受信は続けられる）。TLS は close_notify を送ってから FIN
+pub trait CloseWrite {
+    fn close_write(&mut self) -> impl std::future::Future<Output = ()>;
+}
+
+impl CloseWrite for super::server::DownStream {
+    async fn close_write(&mut self) {
+        let _ = crate::runtime::io::AsyncWriteRent::shutdown(self).await;
+    }
+}
+
+/// 試験の下流（素の TCP）。`AsyncWriteRent::shutdown` は両方向を閉じるので使わない
+#[cfg(test)]
+impl CloseWrite for crate::runtime::tcp::TcpStream {
+    async fn close_write(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
 /// 両方向に転送する。戻り値は (a→b のバイト数, b→a のバイト数)。
 pub async fn relay<A, B>(a: &mut A, b: &mut B, idle_timeout: Duration) -> (u64, u64)
 where
