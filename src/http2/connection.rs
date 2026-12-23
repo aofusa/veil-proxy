@@ -205,6 +205,10 @@ const H2_READ_BUF_RETAIN_MAX: usize = 1 << 20;
 /// 閾値未満のため HEADERS + 全 DATA が 1 回の書き込みにまとまる。
 const WRITE_BUF_FLUSH_THRESHOLD: usize = 128 * 1024;
 
+/// 大きい静的配信の 1 単位（256 KiB）と、その DATA フレームの見出し（最小の上限 16 KiB ずつで 16 個）。静的配信の本文は、送信
+/// バッファをこれより太らせない（[`Http2Connection::reserve_unit`]）
+pub(crate) const UNIT_FRAMES_MAX: usize = 256 * 1024 + 16 * FrameHeader::SIZE;
+
 thread_local! {
     static H2_READ_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1970,6 +1974,89 @@ where
         return self.write_buf.len() + self.zc_bytes;
         #[cfg(not(all(target_os = "freebsd", feature = "cache")))]
         self.write_buf.len()
+    }
+
+    /// 試験用: 要求を受け終えたストリームを 1 本開く
+    #[cfg(test)]
+    pub(crate) fn open_stream_for_test(&mut self, stream_id: u32) {
+        let stream = self.streams.get_or_create_client_stream(stream_id).unwrap();
+        stream.recv_headers(true).unwrap();
+    }
+
+    /// 接続の送信ウィンドウ（静的配信の本文を、送れる分だけ読ませるのに使う。F-408）
+    pub(crate) fn conn_send_window(&self) -> i32 {
+        self.conn_send_window
+    }
+
+    /// 大きい静的配信の 1 単位（`len` バイト）を積む前に、置き場所を 1 回で用意する（F-408）。前に積んだ物と合わせて
+    /// [`UNIT_FRAMES_MAX`] を超えるなら、先に flush する。伸ばす時は倍（上限まで）にして、単位の大きさが少しずつ増えても
+    /// 毎回は確保しない
+    pub(crate) async fn reserve_unit(&mut self, len: usize) -> Http2Result<()> {
+        let max_frame = self.remote_settings.max_frame_size as usize;
+        let need = len + len.div_ceil(max_frame) * FrameHeader::SIZE;
+        if self.write_buf.len() + need > UNIT_FRAMES_MAX {
+            self.flush_write_buf().await?;
+        }
+        let (used, cap) = (self.write_buf.len(), self.write_buf.capacity());
+        if cap - used < need {
+            let target = (2 * cap).min(UNIT_FRAMES_MAX).max(used + need);
+            if used == 0 {
+                // 空なら、前の中身を写す伸ばし直しにしない
+                self.write_buf = Vec::new();
+            }
+            self.write_buf.reserve_exact(target - used);
+        }
+        Ok(())
+    }
+
+    /// 大きい静的配信が終わった時に、太った送信バッファを放す（F-408）。静的配信の本文（[`UNIT_FRAMES_MAX`] まで）と、中継の塊
+    /// （flush の閾 + 64 KiB を倍々で積む）で太る大きさは残す: 応答ごとに放すと、次の応答がまた伸ばす
+    pub(crate) fn trim_write_buf(&mut self) {
+        if self.write_buf.is_empty() && self.write_buf.capacity() > 3 * WRITE_BUF_FLUSH_THRESHOLD {
+            self.write_buf = Vec::new();
+        }
+    }
+
+    /// 試験用: 送信バッファの番地と容量
+    #[cfg(test)]
+    pub(crate) fn write_buf_for_test(&self) -> (*const u8, usize) {
+        (self.write_buf.as_ptr(), self.write_buf.capacity())
+    }
+
+    /// 接続の送信ウィンドウから `n` を取り分ける（読み終わった時に、ほかのストリームが使い切っていないように。F-408）
+    pub(crate) fn hold_conn_send_window(&mut self, n: u32) {
+        self.conn_send_window -= n as i32;
+    }
+
+    /// 取り分けた分を戻す。その間の WINDOW_UPDATE と合わせて上限を超えたら、WINDOW_UPDATE で超えた時と同じ誤り（呼び出し側が
+    /// [`Self::fail`] で GOAWAY を送る）
+    pub(crate) fn release_conn_send_window(&mut self, n: u32) -> Http2Result<()> {
+        match self.conn_send_window.checked_add(n as i32) {
+            Some(w) => {
+                self.conn_send_window = w;
+                Ok(())
+            }
+            None => Err(Http2Error::connection_error(
+                Http2ErrorCode::FlowControlError,
+                "Connection window overflow",
+            )),
+        }
+    }
+
+    /// 積んだ物の後に `e` の GOAWAY を送り、`e` を返す（呼び出し側は接続を閉じる）
+    pub(crate) async fn fail(&mut self, e: Http2Error) -> Http2Error {
+        if self.flush_write_buf().await.is_ok() {
+            let _ = self
+                .send_goaway(e.error_code(), e.to_string().as_bytes())
+                .await;
+        }
+        e
+    }
+
+    /// 試験用: GOAWAY を送ったか
+    #[cfg(test)]
+    pub(crate) fn goaway_sent_for_test(&self) -> bool {
+        self.goaway_sent
     }
 
     /// ストリームの送信ウィンドウ（ストリームが無ければ 0）。応答を送れないストリームが、自分のウィンドウを
@@ -3930,6 +4017,48 @@ mod tests {
             }
         ));
         assert!(matches!(conn.try_read_frame_buffered(), Ok(None)));
+    }
+
+    /// F-408: 送信バッファは、空で太っている時だけ放す
+    #[test]
+    fn f408_trim_write_buf_releases_only_large_empty_buffers() {
+        let mut conn = conn_with_open_stream(1);
+        conn.write_buf = Vec::with_capacity(4 * WRITE_BUF_FLUSH_THRESHOLD);
+        conn.write_buf.push(1);
+        conn.trim_write_buf();
+        assert_eq!(conn.write_buf, [1]);
+        conn.write_buf.clear();
+        conn.trim_write_buf();
+        assert_eq!(conn.write_buf.capacity(), 0);
+        conn.write_buf.reserve_exact(UNIT_FRAMES_MAX);
+        conn.trim_write_buf();
+        assert!(conn.write_buf.capacity() >= UNIT_FRAMES_MAX);
+    }
+
+    /// F-408: 前の単位が送信バッファに残っていても、次の単位で [`UNIT_FRAMES_MAX`] より太らない。収まる分は 1 回で書く
+    #[test]
+    fn f408_units_do_not_grow_the_write_buffer_past_one_unit() {
+        futures::executor::block_on(async {
+            let mut conn = conn_with_open_stream(1);
+            conn.conn_send_window = i32::MAX;
+            conn.streams.get(1).unwrap().send_window = i32::MAX;
+            // (単位の大きさ, その単位を積んだ後の書き込みの回数)
+            for (len, writes) in [
+                (60_000, 0),
+                (60_000, 0),
+                (256 * 1024, 1),
+                (1, 2),
+                (256 * 1024, 3),
+            ] {
+                conn.reserve_unit(len).await.unwrap();
+                let at = conn.write_buf_for_test();
+                assert!(at.1 <= UNIT_FRAMES_MAX, "capacity {} for {len}", at.1);
+                let body = bytes::Bytes::from(vec![5; len]);
+                assert_eq!(conn.queue_data_frames_bytes(1, &body, false).unwrap(), len);
+                assert_eq!(conn.write_buf_for_test(), at, "grew while queueing {len}");
+                assert_eq!(conn.stream.writes.len(), writes, "after {len}");
+            }
+        });
     }
 
     #[test]

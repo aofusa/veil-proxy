@@ -122,6 +122,16 @@ mod b896_tests;
 #[path = "standalone/b901_h3_upstream_silent_tests.rs"]
 mod b901_h3_upstream_silent_tests;
 
+// B-893: HTTP/2・HTTP/3 の静的配信が大きいファイルを丸ごと読む（RSS は /proc を読むので Linux だけ）
+#[cfg(all(target_os = "linux", feature = "http2"))]
+#[path = "standalone/b893_static_large_file_tests.rs"]
+mod b893_static_large_file_tests;
+
+// F-408: HTTP/2 の静的配信が大きいファイルを塊で読んで送る（fd の数は /proc を読むので Linux だけ）
+#[cfg(all(target_os = "linux", feature = "http2"))]
+#[path = "standalone/f408_h2_static_streaming_tests.rs"]
+mod f408_h2_static_streaming_tests;
+
 use standalone::*;
 use std::time::Duration;
 

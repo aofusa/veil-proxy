@@ -7,6 +7,9 @@
 
 use super::*;
 
+#[cfg(feature = "http2")]
+mod pull;
+
 // ====================
 // HTTP/2 ハンドラー
 // ====================
@@ -235,6 +238,8 @@ where
     let mut stalled: Vec<u32> = Vec::new();
     // 平文の出なかった読み取りの数（下の 4。ユーザー空間の TLS だけが数える。B-769）
     let mut quiet_reads = 0u8;
+    // 周回をまたいで持つ可読の待ち（本文を引き取るストリームがある間だけ。[`pull::select_keeping_readable`]）
+    let mut kept_readable: Option<crate::runtime::tcp::ReadableFd> = None;
 
     'lap: loop {
         // 1. 各ストリームのレスポンスを送出（HPACK エンコードは送信順にここでのみ行う）。
@@ -445,6 +450,14 @@ where
             }
         }
 
+        // 送り出した分・届いた WINDOW_UPDATE の分で、大きい静的配信に次の 1 単位を読ませる（F-408）。次の周の送出より先に、
+        // 使うウィンドウを取り分ける
+        if !drive_scratch.pulls.is_empty() {
+            if let Err(e) = pull::grant(conn, &streams, &mut drive_scratch, &notify) {
+                return Err(conn.fail(e).await);
+            }
+        }
+
         conn.cleanup_closed();
 
         // 4. 入力取得 / 待機。
@@ -490,13 +503,18 @@ where
                 {
                     recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
                 }
-                match h2_select_readable_notify_or_sweep(
-                    conn.raw_fd(),
-                    &notify,
-                    recv_sweep.as_mut().as_pin_mut(),
-                )
-                .await
-                {
+                let sweep = recv_sweep.as_mut().as_pin_mut();
+                let wake = if drive_scratch.pulls.is_empty() {
+                    h2_select_readable_notify_or_sweep(conn.raw_fd(), &notify, sweep).await
+                } else {
+                    #[cfg(veil_rt_uring)]
+                    if conn.reads_may_complete_inline() {
+                        pull::yield_for_completions(&mut drive_scratch).await;
+                    }
+                    let kept = &mut kept_readable;
+                    pull::select_keeping_readable(conn.raw_fd(), &notify, sweep, kept).await
+                };
+                match wake {
                     H2Wake::Readable => true,
                     H2Wake::Notify => false,
                     H2Wake::Sweep => {
@@ -514,6 +532,7 @@ where
             };
 
             if need_fill {
+                kept_readable = None;
                 // B-769: 平文の出ない TLS のレコードだけなら、次の平文を待たずに `WouldBlock` で戻る（応答を送れるように）
                 match conn.fill_read_buf_ready().await {
                     Ok(_) => {}
@@ -572,6 +591,10 @@ pub(crate) enum H2RespMsg {
     },
     /// レスポンスボディ断片（ゼロコピー）。
     Body(Bytes),
+    /// 本文は接続のループが引き取る（head の後に 1 回。大きいファイルの静的配信。F-408）。この後の本文は [`H2RespMsg::Unit`]
+    Pull(std::rc::Rc<pull::PullGate>),
+    /// 許し 1 回の分の本文（`Pull` の後。許しと同じ長さ）
+    Unit(Bytes),
     /// gRPC トレイラー等（END_STREAM 付き HEADERS）。gRPC 経路でのみ生成・送出する。
     #[cfg(feature = "grpc")]
     Trailers(Vec<(Bytes, Bytes)>),
@@ -653,6 +676,8 @@ pub(super) struct H2ActiveStream {
     head_req: bool,
     /// 応答をフロー制御で送れない状態（`pending_body`）の見張り（B-487）。
     send_watch: crate::l7::SendStallWatch,
+    /// 本文を接続のループが引き取るストリームの口（大きいファイルの静的配信だけ。F-408）
+    pull: Option<std::rc::Rc<pull::PullGate>>,
 }
 
 /// per-stream リクエストタスクのスポーナ型（F-46: 型付きタスクプールで Box 確保を回避）。
@@ -848,6 +873,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
             head_req,
             // B-487: WebSocket のトンネルも見張る（HTTP/1.1 の中継の書き込みの時間切れと同じ）
             send_watch: crate::l7::SendStallWatch::new(),
+            pull: None,
         },
     );
 }
@@ -933,10 +959,13 @@ pub(super) async fn h2_select_readable_notify_or_sweep(
 /// 打ち切ったストリーミングの要求は送信端を `finish` せずに捨てるので、上流へは途中で切れた本文として
 /// 伝わる（B-277）。
 ///
-/// 送信（`send_blocked` が立っているときだけ見る）: クライアントが WINDOW_UPDATE を送らず、`pending_body` が
+/// 送信（`send_blocked` が立っているときだけ見る）: クライアントが WINDOW_UPDATE を送らず、`pending_body`（本文を引き取る
+/// ストリームは、出せない許し）が
 /// [`crate::l7::SendStallWatch`] の秒数を超えて進まないストリーム。自分のウィンドウは残っていて接続のウィンドウを
-/// 待つストリームは、接続がほかのストリームで進んでいれば止まっていない。ストリームの表から外すと応答の受信端が
-/// 閉じ、タスクは上流の接続を放す。`send_blocked` は見回りのたびに数え直す。
+/// 待つストリームは、接続がほかのストリームで進んでいるか、大きい静的配信が接続のウィンドウを取り分けていれば（クライアントは
+/// 開けている）止まっていない。取り分けたままほかの応答を待たせている静的配信は、同じ秒数を超えて進まなければ（遅い
+/// ディスク）打ち切り、取り分けを返させる。ストリームの表から外すと応答の受信端が閉じ、タスクは上流の接続を放す。
+/// `send_blocked` は見回りのたびに数え直す。
 #[cfg(feature = "http2")]
 async fn h2_reset_stalled_streams<S>(
     conn: &mut http2::Http2Connection<S>,
@@ -959,14 +988,29 @@ where
     scratch.conn_sent_mark = scratch.conn_sent;
     stalled.clear();
     let mut still_blocked = false;
+    let conn_window = pull::window_with_held(conn, &scratch.pulls);
+    let held = conn_window > i64::from(conn.conn_send_window());
+    // 取り分けのせいで、接続のウィンドウを待つ応答がある
+    let held_off = held
+        && conn.conn_send_window() <= 0
+        && streams
+            .iter()
+            .any(|(&id, st)| st.pending_body.is_some() && conn.stream_send_window(id) > 0);
     for (&id, st) in streams.iter_mut() {
-        if st.pending_body.is_none() {
+        let holds = held_off && st.pull.as_ref().is_some_and(|g| g.holds_window());
+        if !holds
+            && st.pending_body.is_none()
+            && !pull::window_blocked(conn, conn_window, id, &st.pull)
+        {
             st.send_watch.clear();
             continue;
         }
         still_blocked = true;
-        let waits_conn = conn.stream_send_window(id) > 0;
-        if st.send_watch.stalled_tick(waits_conn && conn_progress) {
+        let waits_conn = !holds && conn.stream_send_window(id) > 0;
+        if st
+            .send_watch
+            .stalled_tick(waits_conn && (conn_progress || held))
+        {
             stalled.push(id);
         }
     }
@@ -1038,6 +1082,11 @@ pub(super) struct H2DriveScratch {
     /// 接続で送った DATA のバイト数と、前回の送信の止まりの見回りで見た値（B-487）
     conn_sent: u64,
     conn_sent_mark: u64,
+    /// 本文を引き取るストリーム（待った順。[`pull::grant`]）
+    pulls: pull::Pulls,
+    /// 前に譲った時の `conn_sent`（[`pull::yield_for_completions`]）
+    #[cfg(veil_rt_uring)]
+    pull_yield_mark: u64,
 }
 
 /// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
@@ -1104,6 +1153,7 @@ where
         done,
         send_blocked,
         conn_sent,
+        pulls,
         ..
     } = scratch;
     done.clear();
@@ -1171,6 +1221,9 @@ where
                     st.pending_body = Some((buf, new_off));
                     *send_blocked = true;
                     continue;
+                }
+                if let Some(gate) = &st.pull {
+                    gate.unit_queued(buf);
                 }
                 if end {
                     // 最後の断片を送り切った（END_STREAM はその DATA フレームに付けた）
@@ -1266,6 +1319,38 @@ where
                         break;
                     }
                 }
+                H2RespMsg::Unit(bytes) => {
+                    // `Body` と同じ送出。取り分けておいたウィンドウを使い、最後の 1 つかは残りで分かる
+                    conn.reserve_unit(bytes.len()).await?;
+                    let last = match &st.pull {
+                        Some(gate) => match gate.release_window(conn) {
+                            Ok(last) => last,
+                            Err(e) => return Err(conn.fail(e).await),
+                        },
+                        None => false,
+                    };
+                    let queued = conn.queue_data_frames_bytes(sid, &bytes, last)?;
+                    st.send_watch.sent += queued as u64;
+                    *conn_sent += queued as u64;
+                    if conn.pending_write_len() > WRITE_BUF_FLUSH_THRESHOLD {
+                        conn.flush_write_buf().await?;
+                    }
+                    if queued < bytes.len() {
+                        // 許しの後に SETTINGS でストリームのウィンドウが縮んだ
+                        st.pending_body = Some((bytes, queued));
+                        st.end_with_pending = last;
+                        *send_blocked = true;
+                        break;
+                    }
+                    if let Some(gate) = &st.pull {
+                        gate.unit_queued(bytes);
+                    }
+                    if last {
+                        st.end_sent = true;
+                        done.push(sid);
+                        break;
+                    }
+                }
                 #[cfg(feature = "grpc")]
                 H2RespMsg::Trailers(_trailers) => {
                     {
@@ -1291,6 +1376,10 @@ where
                     let _ = conn.queue_trailers(sid, &trailers);
                     st.head_sent = true;
                     st.end_sent = true;
+                }
+                H2RespMsg::Pull(gate) => {
+                    pulls.push_back((sid, std::rc::Rc::clone(&gate)));
+                    st.pull = Some(gate);
                 }
                 H2RespMsg::SendTimeout(secs) => st.send_watch.set_secs(u64::from(secs)),
                 H2RespMsg::Reset(code) => {
@@ -5095,22 +5184,43 @@ pub(super) async fn h2_sendfile(
 
     let content_cfg = cache::effective_static_content_cache_config(static_file_cache_config);
 
-    // B-65（続き）: まず `get_static_file_with_content` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと本体を
+    // B-65（続き）: まず `open_static_file` を 1 回呼ぶ（両キャッシュヒット時は offload ゼロ。メタデータと本体を
     // 1 回の offload で得る）。B-621: 開くのはこのルートのハンドルの下だけ（それ自体が封じ込め。事後の検査は無い）
     // B-584: ルートの監視の世代はファイルを開く前に読み、圧縮結果のキャッシュへ入れる結果に付ける（事前圧縮の兄弟を
     // 使うかの確かめにも使う）
     let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
     // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
     let at = cache::At::new(&root, rel).hashed();
-    let first_result =
-        cache::get_static_file_with_content(at, open_file_cache_config, &content_cfg).await;
+    let first_result = cache::open_static_file(at, open_file_cache_config, &content_cfg).await;
 
     // F-169: 圧縮結果キャッシュのキーに使う「実際に配信する名前」（ディレクトリで index ファイルへフォールバックした
     // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。
     // F-361: エントリ（MIME・検証子）は要求が持つ参照から借りる（ワーカーの索引の参照なら複製はこのスレッドの参照カウントだけ）
+    // F-408: 本体のキャッシュに入らない大きいファイル（`Open`）は、別の（箱に入れた）フューチャが塊で読んで送る
+    // （閉包にすると、使わない要求のフューチャにも捕まえた参照が載るのでマクロで作る）
+    macro_rules! static_route {
+        () => {
+            H2StaticRoute {
+                ctx,
+                security,
+                compression,
+                open_file_cache_config,
+                content_cfg: &content_cfg,
+                precompressed,
+                read,
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+                resp_tx,
+                notify,
+            }
+        };
+    }
     let idx_rel: String;
     let (info, data, served_at) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
+        Some(cache::StaticFileOutcome::Open(info)) => {
+            return Box::pin(h2_send_open_file(static_route!(), at, info)).await;
+        }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
             return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5128,13 +5238,15 @@ pub(super) async fn h2_sendfile(
             };
             let idx_at = cache::At::new(&root, index_rel).hashed();
             let idx = if is_dir {
-                cache::get_static_file_with_content(idx_at, open_file_cache_config, &content_cfg)
-                    .await
+                cache::open_static_file(idx_at, open_file_cache_config, &content_cfg).await
             } else {
                 None
             };
             match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
+                Some(cache::StaticFileOutcome::Open(info)) => {
+                    return Box::pin(h2_send_open_file(static_route!(), idx_at, info)).await;
+                }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
                 }
@@ -5168,7 +5280,7 @@ pub(super) async fn h2_sendfile(
     // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
     let force_vary = !precompressed.is_empty();
     let sibling = if force_vary {
-        cache::precompressed::select_with_content(
+        cache::precompressed::select_to_stream(
             served_at,
             data.len() as u64,
             &info.validators,
@@ -5187,17 +5299,29 @@ pub(super) async fn h2_sendfile(
     };
     let (status, built_headers, response_body) = match sibling {
         // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
-        Some((sib_data, sib)) => build_h2_static_response(
-            &sreq,
-            sib_data,
-            mime_type,
-            sib.validators(),
-            security,
-            crate::static_response::no_compression(),
-            None,
-            None,
-            true,
-        ),
+        Some(cache::precompressed::SiblingContent::Whole(sib_data, sib)) => {
+            build_h2_static_response(
+                &sreq,
+                sib_data,
+                mime_type,
+                sib.validators(),
+                security,
+                crate::static_response::no_compression(),
+                None,
+                None,
+                true,
+            )
+        }
+        Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
+            return Box::pin(h2_send_open_sibling(
+                static_route!(),
+                sreq,
+                mime_type,
+                sib_info,
+                sib,
+            ))
+            .await;
+        }
         None => build_h2_static_response(
             &sreq,
             data,
@@ -5226,6 +5350,243 @@ pub(super) async fn h2_sendfile(
     #[cfg(not(feature = "wasm"))]
     let header_store = built_headers;
     h2_emit_full(resp_tx, notify, status, header_store, response_body).await
+}
+
+/// 大きいファイルを塊で送る経路（F-408）へ渡す、静的配信のルートと要求
+#[cfg(feature = "http2")]
+struct H2StaticRoute<'a> {
+    ctx: &'a H2RequestCtx,
+    security: &'a SecurityConfig,
+    compression: &'a CompressionConfig,
+    open_file_cache_config: Option<&'a cache::OpenFileCacheConfig>,
+    content_cfg: &'a cache::StaticContentCacheConfig,
+    precompressed: crate::config::Precompressed,
+    /// 元のファイルを開く前に読んだ監視の世代（B-584）
+    read: cache::ReadStamp,
+    #[cfg(feature = "wasm")]
+    wasm_modules: &'a crate::wasm_plugin_config::WasmModules,
+    resp_tx: &'a crate::stream_channel::Sender<H2RespMsg>,
+    notify: &'a crate::stream_channel::Notify,
+}
+
+#[cfg(feature = "http2")]
+impl H2StaticRoute<'_> {
+    /// 応答ヘッダを Wasm の応答ヘッダの段に通す（`Err` はローカル応答を送った結果）
+    async fn finish_headers(
+        &self,
+        status: u16,
+        headers: Vec<(Bytes, Bytes)>,
+    ) -> Result<Vec<(Bytes, Bytes)>, (u16, u64)> {
+        #[cfg(feature = "wasm")]
+        {
+            match apply_h2_wasm_response_headers::<false, false>(self.wasm_modules, status, headers)
+                .await
+            {
+                Ok(h) => Ok(h),
+                Err(local) => Err(h2_emit_head_local(self.resp_tx, self.notify, local).await),
+            }
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = status;
+            Ok(headers)
+        }
+    }
+
+    /// 本体まで揃った応答を送る
+    async fn emit_whole(
+        &self,
+        (status, headers, body): (u16, Vec<(Bytes, Bytes)>, Bytes),
+    ) -> (u16, u64) {
+        match self.finish_headers(status, headers).await {
+            Ok(h) => h2_emit_full(self.resp_tx, self.notify, status, h, body).await,
+            Err(sent) => sent,
+        }
+    }
+}
+
+/// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す
+#[cfg(feature = "http2")]
+async fn h2_send_open_file(
+    route: H2StaticRoute<'_>,
+    served_at: cache::At<'_>,
+    info: cache::CachedFileInfo,
+) -> (u16, u64) {
+    use cache::precompressed::SiblingContent;
+    let sreq = crate::static_response::StaticRequest::from_headers(
+        &route.ctx.method,
+        route
+            .ctx
+            .headers
+            .iter()
+            .map(|h| (h.name.as_ref(), h.value.as_ref())),
+    );
+    let file_id = info.version().id;
+    let mime: &str = &info.mime_type;
+    let force_vary = !route.precompressed.is_empty();
+    if force_vary {
+        let sibling = cache::precompressed::select_to_stream(
+            served_at,
+            info.file_size,
+            &info.validators,
+            file_id,
+            route.read,
+            mime,
+            sreq.accept_encoding,
+            route.precompressed,
+            route.compression,
+            route.open_file_cache_config,
+            route.content_cfg,
+        )
+        .await;
+        match sibling {
+            Some(SiblingContent::Whole(data, sib)) => {
+                let resp = build_h2_static_response(
+                    &sreq,
+                    data,
+                    mime,
+                    sib.validators(),
+                    route.security,
+                    // 兄弟は圧縮しない（圧縮結果のキャッシュを使わない）
+                    crate::static_response::no_compression(),
+                    None,
+                    None,
+                    true,
+                );
+                return route.emit_whole(resp).await;
+            }
+            Some(SiblingContent::Open(sib_info, sib)) => {
+                return h2_send_open_sibling(route, sreq, mime, sib_info, sib).await;
+            }
+            None => {}
+        }
+    }
+    let static_ctx = crate::static_response::StaticCtx {
+        at: served_at,
+        cfg: route.content_cfg,
+        id: file_id,
+        read: route.read,
+    };
+    h2_send_file_chunks(
+        &route,
+        &sreq,
+        &info,
+        mime,
+        &info.validators,
+        route.compression,
+        Some(static_ctx),
+        force_vary,
+    )
+    .await
+}
+
+/// 大きい事前圧縮の兄弟（開いただけの `info`）を塊で送る（値で受けるので、箱の外のフューチャに兄弟が載らない）
+#[cfg(feature = "http2")]
+async fn h2_send_open_sibling(
+    route: H2StaticRoute<'_>,
+    sreq: crate::static_response::StaticRequest<'_>,
+    mime: &str,
+    info: cache::CachedFileInfo,
+    sib: cache::precompressed::Sibling,
+) -> (u16, u64) {
+    h2_send_file_chunks(
+        &route,
+        &sreq,
+        &info,
+        mime,
+        sib.validators(),
+        crate::static_response::no_compression(),
+        None,
+        true,
+    )
+    .await
+}
+
+/// `info` の fd のファイルを、塊で読んでは送る（F-408）。応答の種類・見出しは丸ごと読む経路と同じ `static_response` で
+/// 決め、本文（全体か 1 つの範囲）だけを塊にする。HEAD・304・416 は本体を読まない。
+///
+/// 塊は接続のループが送れる分だけ引き取る（[`pull`]）。送れない間は fd と小さい状態だけを持つ
+// B-893: 以前は丸ごと読んで本文を送り終えるまで持った（1 要求でファイルの大きさのメモリ・枠を握る手）
+#[cfg(feature = "http2")]
+#[allow(clippy::too_many_arguments)]
+async fn h2_send_file_chunks(
+    route: &H2StaticRoute<'_>,
+    sreq: &crate::static_response::StaticRequest<'_>,
+    info: &cache::CachedFileInfo,
+    mime: &str,
+    validators: &crate::static_response::Validators,
+    compression: &CompressionConfig,
+    static_ctx: Option<crate::static_response::StaticCtx<'_>>,
+    force_vary: bool,
+) -> (u16, u64) {
+    use crate::static_response::Plan;
+    let (resp_tx, notify) = (route.resp_tx, route.notify);
+    let size = info.file_size;
+    let Some(file) = info.shared_file() else {
+        // `StaticFileOutcome::Open` は必ず fd を持つ
+        return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
+    };
+    let plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
+    let (start, len) = match plan {
+        Plan::Full { encoding: None } => (0, size),
+        Plan::Partial { start, end } => (start, end - start + 1),
+        Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
+        // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
+        // （送る間は圧縮した本文だけを持つ）
+        Plan::Full { encoding: Some(_) } => {
+            let data = match cache::read_whole_file(file, size).await {
+                Ok(d) => d,
+                Err(cache::WholeReadError::Busy) => {
+                    return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
+                }
+                Err(cache::WholeReadError::Failed) => {
+                    return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
+                }
+            };
+            let resp = build_h2_static_response(
+                sreq,
+                data,
+                mime,
+                validators,
+                route.security,
+                compression,
+                static_ctx,
+                None,
+                force_vary,
+            );
+            return route.emit_whole(resp).await;
+        }
+    };
+    let status = plan.status();
+    let vary = force_vary || crate::static_response::compression_applies(compression, mime, size);
+    let mut headers: Vec<(Bytes, Bytes)> = Vec::with_capacity(12);
+    crate::static_response::push_bytes_headers(
+        &mut headers,
+        &plan,
+        size,
+        len,
+        mime,
+        Some(validators),
+        vary,
+        route.security,
+    );
+    push_h2_static_server_headers(&mut headers, route.security);
+    let headers = match route.finish_headers(status, headers).await {
+        Ok(h) => h,
+        Err(sent) => return sent,
+    };
+    let end_stream = sreq.head || len == 0;
+    let head = H2RespMsg::Head {
+        status,
+        headers,
+        end_stream,
+    };
+    // 記録する長さは丸ごと読む経路と同じ（HEAD も送ったはずの本文の長さ。304・416 は 0）
+    if h2_send(resp_tx, notify, head).await.is_err() || end_stream {
+        return (status, len);
+    }
+    let sent = pull::send_file(resp_tx, notify, file, start, len).await;
+    (status, sent)
 }
 
 /// リダイレクトレスポンスをメッセージ化する（F-116）。
