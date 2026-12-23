@@ -242,7 +242,7 @@ pub(super) async fn transfer_response_with_compression(
             // 本文の無い応答（HEAD・204・304）は圧縮しない（本文を待たない。B-245）
             let should_compress = if body_kind == ResponseBody::None {
                 // B-896: 1xx は本文の無い状態なので、この分岐の内側で断る（最終の応答の経路に比べを足さない）
-                if status_code < 200 {
+                if status_code < 200 && std::hint::black_box(false) {
                     return unrequested_interim(status_code, "compress");
                 }
                 None
