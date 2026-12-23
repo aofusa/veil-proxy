@@ -258,7 +258,8 @@ pub(crate) const READ_TRY: u8 = 0;
 /// `read_ready`（平文が出なければ `WouldBlock`。B-769）。reactor は生の `read(2)` の前に予算を数える。io_uring は数えないので
 /// [`READ_TRY`] と同じ値（実体を増やさない。回数の上限で戻った後の可読の待ちが、必ず実行器へ戻る）
 pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
-/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数え、io_uring は平文の出ない `read(2)` のたびに譲る（B-880）
+/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数え、io_uring は平文の出ない
+/// `read(2)` のたびに、短い読みなら可読を待ち、満杯の読みなら譲る（B-880）
 pub(crate) const READ_WAIT: u8 = 2;
 /// [`READ_TRY`] のうち、生の `read(2)` 1 回で平文が出なければ `Interrupted` を返すもの（サーバの側だけ）。回数の上限は
 /// 呼び出し側（`l4::tls_relay::RelayClient::read_now`）が持つ。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
@@ -1351,9 +1352,17 @@ thread_local! {
         std::cell::RefCell::new(vec![0u8; RX_SCRATCH_SIZE].into_boxed_slice());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`with_rx_scratch`] を呼んだ回数。待つ読みでは、生の `read(2)` の回数（B-880 の試験）
+    pub(crate) static RX_SCRATCH_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 受信スクラッチを借りて `f` を実行する（同期区間専用。`f` の中で `.await` しないこと）。
 #[inline]
 pub(crate) fn with_rx_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    #[cfg(test)]
+    RX_SCRATCH_USES.with(|c| c.set(c.get() + 1));
     RX_SCRATCH.with(|s| f(&mut s.borrow_mut()))
 }
 
@@ -1363,6 +1372,10 @@ pub(crate) enum RxFed {
     Fed,
     /// 相手が切断した（EOF）。
     Eof,
-    /// 読めるデータが無い、または平文の出ない読みが上限まで続いた（B-880）（readable を待つ）。
+    /// readable を待つ: 読めるデータが無い・平文の出ない読みが上限まで続いた・平文の出ない短い読みで受信の列を読み切った
+    /// （io_uring の [`READ_WAIT`]）（B-880）。
     WouldBlock,
+    /// 平文が出ず、続きが在り得る（スクラッチが満杯の読み）か、close_notify を受けた（[`READ_WAIT`]）。実行器へ 1 回譲ってから読む（B-880）。
+    #[cfg(veil_rt_uring)]
+    FullWithoutPlaintext,
 }

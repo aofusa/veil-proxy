@@ -3405,6 +3405,91 @@ mod b880_read_without_plaintext_tests {
         panic!("the plaintext after the records was lost");
     }
 
+    /// レコードの途中までの短い読みでは、譲らず、空振りの `read(2)` もせずに、可読の待ちへ入る（遅い回線の大きいレコードで
+    /// 断片ごとに譲らない）
+    #[cfg(veil_rt_uring)]
+    fn a_short_read_waits_for_readable<S>((mut s, mut sock, rest): (S, UnixStream, Vec<u8>))
+    where
+        S: AsyncReadRent + 'static,
+    {
+        use crate::tls_writev::RX_SCRATCH_USES;
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (pending, wakes, first, got, total) = crate::runtime::block_on(async move {
+            let before = RX_SCRATCH_USES.get();
+            let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
+            let (pending, first, got) = {
+                let mut read = std::pin::pin!(read_once(&mut s));
+                let waker = std::task::Waker::from(wakes.clone());
+                let pending = read
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending();
+                let first = RX_SCRATCH_USES.get() - before;
+                sock.write_all(&rest).unwrap();
+                (
+                    pending,
+                    first,
+                    if pending { read.await } else { Vec::new() },
+                )
+            };
+            // 自分を起こしていない = 譲っていない（可読の完了はまだ刈り取っていない）
+            let woken = wakes.0.load(Ordering::Relaxed);
+            (pending, woken, first, got, RX_SCRATCH_USES.get() - before)
+        });
+        assert!(pending);
+        assert_eq!(got, b"split");
+        assert_eq!(
+            (wakes, first, total),
+            (0, 1, 2),
+            "(self-wakes, raw reads in the first poll, raw reads in total)"
+        );
+    }
+
+    /// `conn` の側の `split` のレコードを、末尾の 3 バイトを残して送る
+    #[cfg(veil_rt_uring)]
+    fn send_part_of_a_record<D>(
+        conn: &mut rustls::ConnectionCommon<D>,
+        sock: &mut UnixStream,
+    ) -> Vec<u8> {
+        conn.writer().write_all(b"split").unwrap();
+        let mut wire = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut wire).unwrap();
+        }
+        let rest = wire.split_off(wire.len() - 3);
+        sock.write_all(&wire).unwrap();
+        rest
+    }
+
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b880_server_short_read_waits_for_readable() {
+        let (mut client, server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        let rest = send_part_of_a_record(&mut client, &mut sock);
+        a_short_read_waits_for_readable((ServerTls::for_test(ours, server), sock, rest));
+    }
+
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b880_client_short_read_waits_for_readable() {
+        let (client, mut server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        let rest = send_part_of_a_record(&mut server, &mut sock);
+        a_short_read_waits_for_readable((ClientTls::for_test(ours, client), sock, rest));
+    }
+
     /// 上限の回の読みで届いた close_notify を見落とさない（ソケットは空で、次の可読は来ない）
     fn close_notify_at_the_cap<S>((mut s, sock, total): (S, UnixStream, usize))
     where

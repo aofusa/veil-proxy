@@ -956,6 +956,16 @@ impl SimpleTlsServerStream {
                             }
                             return Ok(crate::tls_writev::RxFed::WouldBlock);
                         }
+                        // B-880: 待つ読みで平文が出なかった。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を
+                        // 待つ（待ちは必ず実行器へ戻る）。満杯なら続きが在り得るので、譲ってから読む。close_notify は可読では通知されない
+                        // （B-691）ので、待たずに輪の先頭で見る
+                        #[cfg(veil_rt_uring)]
+                        if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
+                            if n < read_buf.len() && !closed {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock);
+                            }
+                            return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
+                        }
                         return Ok(crate::tls_writev::RxFed::Fed);
                     }
                 },
@@ -967,12 +977,9 @@ impl SimpleTlsServerStream {
                 {
                     return (Err(io::ErrorKind::Interrupted.into()), buf);
                 }
-                // B-880: 続きがあれば次の生の読みも待たないので、平文の出ないレコードの列では読むたびに実行器へ戻る
-                // （reactor は読む前に `CoopTick` で数える）
+                // B-880: 続きがあれば次の生の読みも待たないので、読むたびに実行器へ戻る（reactor は読む前に `CoopTick` で数える）
                 #[cfg(veil_rt_uring)]
-                Ok(crate::tls_writev::RxFed::Fed)
-                    if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
-                {
+                Ok(crate::tls_writev::RxFed::FullWithoutPlaintext) => {
                     crate::runtime::yield_now().await;
                 }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
@@ -1247,17 +1254,24 @@ impl SimpleTlsClientStream {
                             }
                             return Ok(crate::tls_writev::RxFed::WouldBlock);
                         }
+                        // B-880: 待つ読みで平文が出なかった。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を
+                        // 待つ（待ちは必ず実行器へ戻る）。満杯なら続きが在り得るので、譲ってから読む。close_notify は可読では通知されない
+                        // （B-691）ので、待たずに輪の先頭で見る
+                        #[cfg(veil_rt_uring)]
+                        if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
+                            if n < read_buf.len() && !self.close_notify {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock);
+                            }
+                            return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
+                        }
                         return Ok(crate::tls_writev::RxFed::Fed);
                     }
                 },
             );
             match fed {
-                // B-880: 続きがあれば次の生の読みも待たないので、平文の出ないレコードの列では読むたびに実行器へ戻る
-                // （reactor は読む前に `CoopTick` で数える）
+                // B-880: 続きがあれば次の生の読みも待たないので、読むたびに実行器へ戻る（reactor は読む前に `CoopTick` で数える）
                 #[cfg(veil_rt_uring)]
-                Ok(crate::tls_writev::RxFed::Fed)
-                    if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
-                {
+                Ok(crate::tls_writev::RxFed::FullWithoutPlaintext) => {
                     crate::runtime::yield_now().await;
                 }
                 Ok(crate::tls_writev::RxFed::Fed) => {}

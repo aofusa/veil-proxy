@@ -19,7 +19,7 @@
 
 | 読み | 側 | io_uring: 前 → 後 | reactor: 前 → 後 | 実行器への戻り方 |
 |---|---|---|---|---|
-| `read`（`READ_WAIT`） | 両方 | **無制限 → 1** | 16（`CoopTick`）→ 同じ | io_uring: `yield_now`。reactor: 予算 |
+| `read`（`READ_WAIT`） | 両方 | **無制限 → 1** | 16（`CoopTick`）→ 同じ | io_uring: 満杯の読みの後は `yield_now`、短い読みの後は可読の待ち（POLL_ADD）。reactor: 予算 |
 | `read_ready`（`READ_READY`） | 両方 | **無制限 → 4** | 16（`CoopTick`）→ 同じ | io_uring: `WouldBlock` で戻り、呼び出し側の可読の待ち（POLL_ADD は最初の poll で終わらない） |
 | `try_read`（`READ_TRY`） | クライアント | **無制限 → 4** | **無制限 → 4** | 呼び出し側（`upstream_mux` の `attend`）は 4 回の `try_read` で自分を起こして `Pending`（= 生の読み 16 回） |
 | `read_now`（`READ_STEP`） | サーバ | 4（B-774）→ 同じ | 同じ | L4 の `read_tls`: io_uring は可読の待ち、reactor は `CoopTick` |
@@ -41,7 +41,10 @@
 
 ## 直し
 
-- `read`（io_uring だけ）: 生の読みを渡しても平文が出なければ、次の生の読みの前に `yield_now` で 1 回譲る。
+- `read`（io_uring だけ）: 生の読みを渡しても平文が出なかったとき、読みが満杯（16 KiB = 続きが在り得る）なら、次の生の読みの前に
+  `yield_now` で 1 回譲る。短い読みなら受信の列を読み切ったので、そのまま可読の待ちへ入る（空振りの `read(2)` をしない。待ちは
+  必ず実行器へ戻る）。最初の形はどちらでも譲り、細切れに届く 16 KiB のレコード（1,460 バイト刻み）で 1 レコードに最大約 11 回
+  譲っていた（見直しの指摘）。close_notify が同じ読みで届いていたら、可読を待たずに輪の先頭へ戻って EOF を返す（B-691）。
 - 待たない読み（`READ_TRY`。io_uring の `read_ready` も同じ実体）: 平文の出ない生の読みを `FILL_READS`（4）回で止め、
   `WouldBlock` の腕（KeyUpdate への返事を書いて `WouldBlock`）へ進む。
 - 回数は、受信のスクラッチを借りる同期のクロージャの中に置いた。`read_plaintext` は全部の `MODE` で 1 つの `async fn` なので、本体に
@@ -59,8 +62,10 @@
 | `READ_TRY`（io_uring の `read_ready`、両方の `try_read`） | 空かの読み込みと分岐 1 つ、回数の初期化 1 つ。サーバの側は、close_notify の印の書き込み先が捨てる変数から局所の変数に替わった |
 | reactor の `read`・`read_ready`、L4 の `READ_STEP`、kTLS・平文 | なし（`MODE` の定数で消える） |
 
-譲りが正規の通信で起きるのは、途中までのレコードだけを読んだとき（最大のレコードは 16 KiB の読み 1 回より大きいので、大きい本文の
-最初の読みで 1 回）・握手の後のチケット・KeyUpdate。io_uring の `yield_now` は、積まれた SQE が在ればそこで提出する。
+io_uring の `read` で平文が出なかったときは、読みの長さと close_notify の比べが足され、短い読みでは空振りの `read(2)` が 1 回減る
+（生の読み → 空振り → POLL_ADD が、生の読み → POLL_ADD になる）。正規の通信で譲るのは、満杯の読みで平文が出なかったとき（最大の
+レコードは 16 KiB の読み 1 回より大きいので、受信の列が埋まっている大きい本文の最初の読みなど）だけ。`yield_now` は、積まれた SQE が
+在ればそこで提出する。待たない読みと reactor の空振りは変えていない（F-404）。
 
 ## 試験
 
@@ -72,7 +77,10 @@
 | `b880_{server,client}_read_lets_the_neighbor_run` | `read` が `end` を返す前に、隣のタスクが 64 KiB 以内で走る |
 | `b880_{server,client}_read_ready_lets_the_neighbor_run` | `read_ready` と可読の待ちの輪で、同じこと |
 | `b880_try_read_caps_reads_without_plaintext` | 1 回の `try_read` は 64 KiB まで。続きは失われない |
-| `b880_{server,client}_close_notify_at_the_read_cap_is_eof` | 上限ちょうどの読みで届いた close_notify が EOF になる |
+| `b880_{server,client}_close_notify_at_the_read_cap_is_eof` | 上限ちょうどの読みで届いた close_notify が EOF になる。reactor の `read_ready` は上限を通らない（`READ_READY` = 1）ので、上限の確かめになるのは io_uring だけ |
+| `b880_{server,client}_short_read_waits_for_readable`（io_uring だけ） | レコードの途中までの短い読みの後、最初の poll の生の読みは 1 回で、自分を起こさずに（= 譲らずに）待つ。残りが届いて読み終えるまでの生の読みは 2 回 |
+
+生の読みの回数は、試験のときだけ `with_rx_scratch` が数える（待つ読みでは 1 回の生の読みにつき 1 回呼ぶ）。
 
 空のデータのレコードを作る暗号の包み（`EmptyRecords`）は、L4 の試験から `pool::idle_tls_test_util` へ移した（両側で使う）。
 
@@ -83,7 +91,7 @@
 | 直す前（`full`。直しだけを外した枝 `probe/b880-mut-before`） | 51239521575 | 赤 5 件: `read`・`read_ready` の 4 件は「the neighbor did not run within 65536 bytes (ran after None of 98368)」、`try_read` は「98368 bytes were read in one call」 |
 | 直す前（`full,epoll`。試験だけの木） | 51238953865 | 赤 1 件（`try_read`）。`read`・`read_ready` は緑（B-816） |
 | 直す前（`http2` だけ = `simple_tls`。試験だけの木） | 51238958741 | 赤 5 件（`full` と同じ 5 件） |
-| 直した後 × 20（`full`・`full,epoll`） | 51239553600・51239517006 | 緑（`b880_`・`b865_`・`b774_`・`b769_`、epoll は `b816_` も） |
+| 直した後（見直しの前の形。下の「見直し」の行までは同じ） × 20（`full`・`full,epoll`） | 51239553600・51239517006 | 緑（`b880_`・`b865_`・`b774_`・`b769_`、epoll は `b816_` も） |
 | 直した後 × 20（`http2` だけ = `simple_tls`） | 51241098006 | 緑 |
 | 変異: `yield_now` を外す | 51239835311 | 赤 2 件（`read` だけ） |
 | 変異: 待たない読みの上限を外す | 51240119350 | 赤 3 件（`read_ready`・`try_read`） |
@@ -98,7 +106,8 @@
 
 ## 確かめていないこと・残り
 
+- 攻撃に要る帯域は計測していない。
 - 性能（命令数の A/B）・BSD・aarch64 の実機・kTLS の接続（コードの読みだけ）。
 - 本物の接続での E2E は足していない（起票の案。`tests/standalone/` で、握手した A が流し続ける間の B の要求の待ちを見る）。
 - HTTP/3 の下流から HTTPS の上流への読み（`src/http3_stream.rs` の `TlsBackend::read_into`）は、別の実装で同じ輪を持ち、
-  両方のランタイムで上限も予算も無い（送れるのは上流だけ。直していない。起票の案）。
+  両方のランタイムで上限も予算も無い（送れるのは上流だけ。直していない。B-881）。
