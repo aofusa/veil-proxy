@@ -489,7 +489,7 @@ pub async fn relay<A: RelayIo, B: RelayIo>(
                 }
                 if progressed.take() {
                     last_active = now;
-                } else if now.saturating_duration_since(last_active) >= idle_timeout {
+                } else if now.saturating_duration_since(last_active) >= idle_timeout * 1000 {
                     return Poll::Ready("idle timeout");
                 }
                 tick = sleep(TICK);
