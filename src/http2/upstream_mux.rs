@@ -1078,7 +1078,8 @@ impl WriteWatch {
         let mut notified = std::pin::pin!(notified);
         let mut sleep = std::pin::pin!(sleep);
         poll_fn(|cx| {
-            // io_uring は、張ってある待ちが終わるまで見に行かない。reactor は毎回 `poll(2)` で確かめる（B-75・B-769）
+            // io_uring は、張ってある待ちが終わるまで見に行かない。epoll は毎回 `poll(2)` で確かめる（B-75・B-769）。
+            // kqueue は、届いたイベントのヒントが在れば確認を省く。ヒントは、もう読まれたデータを指さない（B-854）
             if (cfg!(not(veil_rt_uring)) || self.alarm.look() & LOOK_READABLE != 0)
                 && self.poll_readable()
             {

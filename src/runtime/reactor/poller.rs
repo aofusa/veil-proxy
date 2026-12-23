@@ -16,6 +16,9 @@ use crate::runtime::handle::RawFd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interest {
     Read,
+    /// 可読の待ち（起床の後に読み取りのヒントを使う側）の登録（kqueue 専用。[`FdRecord::read_hint_off`]）。
+    #[cfg(veil_poller_kqueue)]
+    ReadHinted,
     Write,
 }
 
@@ -152,21 +155,26 @@ pub(crate) struct FdRecord {
     /// 読み取りの待機者を最後に置いた順番（ワーカーごとの通し番号。epoll 専用。起こす順番を決める。B-339）。
     #[cfg(veil_poller_epoll)]
     pub read_wait_seq: u32,
-    /// 直近に届いた読み取り可能イベントのヒント（consume-once、F-141/F-166 A-1）。
-    ///
-    /// - kqueue: `EVFILT_READ` の `data`（読み取り可能バイト数、カーネルが kevent 発火
-    ///   時点で観測した値）をそのまま保持する。
-    /// - epoll: `epoll_event` にバイト数相当のフィールドが無いため、`EPOLLIN`（または
-    ///   `EPOLLERR`/`EPOLLHUP`）を観測したことを示す非ゼロの番兵値
-    ///   （`usize::MAX`、`executor::EPOLL_HINT_SENTINEL`）を保持する。
+    /// 直近に届いた読み取り可能イベントのヒント（kqueue 専用、consume-once、F-141/F-166 A-1）。
+    /// `EVFILT_READ` の `data`（読み取り可能バイト数）をそのまま保持する。
     ///
     /// `reactor::tcp::Readable`/`ReadableFd`（TCP・UDP 双方の `wait_readable_fd` 経路）が
     /// 「直前の起床で readable と判明済みか」を判定し、確認用の `poll(2)`
     /// syscall を省略するために使う（`runtime::executor::take_read_hint` 参照）。
-    /// consume-once（取得時に 0 へリセット）のため、無関係な後続呼び出しへ古い値が
-    /// 漏れることはない。
+    /// 取得時に 0 へリセットする。それだけでは、イベントの後（または前）に別の道で読まれたデータの分が残るので、
+    /// そうなる登録のイベントは `read_hint_off` でヒントを残さない（B-854）。
     #[cfg(veil_poller_kqueue)]
     pub read_hint: usize,
+    /// 張ってある読みの登録のイベントは、ヒントを残さない（B-854）。立っている間は `armed` の READ も立っている。
+    ///
+    /// 立てるのは、そのイベントが届いた後にヒントを使わずに読まれるとき:
+    /// - 可読の待ち以外（`EAGAIN` の後に待つ読み・`accept` など）の登録（`Interest::Read`）
+    /// - 可読の待ちが、イベントより先に確認の `poll(2)` で `Ready` を返したとき（`executor::disown_read_event`）。
+    ///   macOS 以外の核は、配るときに条件を確かめ直さず、張った後に観測した `data` のまま届ける
+    ///
+    /// `dispatch_event` が下ろす。両方の種類の登録が混ざれば立ったままで、失うのはヒント 1 回分（`poll(2)` 1 回）。
+    #[cfg(veil_poller_kqueue)]
+    pub read_hint_off: bool,
     /// 直近に届いた書き込み可能イベントのヒント（consume-once、F-155/F-166 A-1）。
     /// 値の意味は `read_hint` と対称（kqueue はバイト数、epoll は非ゼロ番兵値）。
     ///
