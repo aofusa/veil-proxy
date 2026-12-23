@@ -284,9 +284,7 @@ where
         let n = n.min(g.remaining.get()) as u32;
         g.remaining.set(g.remaining.get() - u64::from(n));
         g.granted.set(n);
-        g.held.set(n);
         g.credit.set(n);
-        conn.hold_conn_send_window(n);
         st.resp_rx.wake_sender();
         units += 1;
         avail -= i64::from(n);
