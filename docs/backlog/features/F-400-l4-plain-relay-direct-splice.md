@@ -1,6 +1,6 @@
 # F-400: L4 の平文の中継（Linux の splice。`src/l4/proxy.rs` の `forward_direction_splice`）は、io_uring のビルドで `IORING_OP_SPLICE` を使う = 毎回カーネルのワーカースレッドへ回る。実測（aofish・dist・`full`）: `l4_proxy_3b` 96.5k rps・CPU 80.7 µs/要求に対し、TLS 終端の `l4tls_proxy_3b` は 250k rps・24.2 µs/要求（ユーザー空間の命令数は同じ 8.5k）。その場の非ブロッキングの `splice(2)` に替える（HTTP の `splice_body_transfer` の `direct` と同じ）
 
-**状態: 第 1 段を実装（枝 `perf/v0120-f400-l4-direct-splice`。性能は未計測。第 2 段は計測の後）。2026-12-23 起票（F-397 の道具の最初の実走で親が見つけた）**。優先度 P1。
+**状態: 第 1 段 完了（2026-12-23）。第 2 段は計測の後に決める。2026-12-23 起票（F-397 の道具の最初の実走で親が見つけた）**。優先度 P1。
 
 ## 内容
 
@@ -58,3 +58,28 @@
 
 - 性能（CPU µs/要求・rps・命令数）。計測は `proxy_ab.py --l4 --cases '^l4_'`（aofish・dist・`full`。前後の 2 木の交互 A/B）。
 - kTLS・BSD・macOS・Windows（Linux だけの関数の変更）。
+
+## 独立の見直し（2026-12-23）
+
+- blocker 0・should-fix 1（`docs/dev` の文。当てた）・nit 4。
+- ブロックしないことの確かめ: `bidirectional_forward` を呼ぶのは `l4/proxy.rs` の 1 か所だけ。クライアントの側は `accept`・`accept_batch`
+  （`SOCK_NONBLOCK`）、上流の側は `connect_l4_endpoint` → `create_nonblocking_socket`、パイプは `Pipe::new`（`O_NONBLOCK`）。
+- seccomp の許可の一覧 4 つと `docker/assets/security/seccomp*.json` の全部に `splice` が在る。
+- 段 1 の時点でパイプは必ず空なので、「パイプが一杯」の `WouldBlock` で止まらない。1 接続の占有は最大でおよそ 2 MiB。
+- nit: `writable()` の `Ok(Err)` で輪を続ける（B-875）。`IORING_OP_SPLICE` は実質使われなくなる（F-401）。`src/security.rs` の splice の注記が
+  「kTLS」だけなので、L4 の平文の中継も使うと書く（seccomp の一覧から誤って外されるのを防ぐ。未対応）。UDS の上流と「dst が先に閉じる」の
+  E2E が無い。
+- 確かめていないこと: seccomp を有効にした L4 だけのビルドの実機の起動（一覧の静的な確認だけ）。
+
+## 計測の結果（2026-12-23。aofish。基準 = 8a083af1・新 = 27c5c0cf。`full`。`--l4` 9 回。カウンタ付き）
+
+| 場合 | rps（基準 → 新） | CPU µs/要求 | 命令数/要求 |
+|---|---|---|---|
+| `l4_proxy_3b` | 93,948 → 257,394（2.74 倍） | 82.38 → 25.75（−69%） | 8,532 → 3,388（0.40 倍） |
+| `l4_proxy_54k` | 93,852 → 165,366（1.76 倍） | 82.78 → 34.23（−59%） | 8,568 → 3,535（0.41 倍） |
+| `l4_proxy_16m`（16 MiB の応答・64 接続。写しの道具にだけ足した場合） | 414 → 1,099 要求/秒（2.66 倍 = 約 6.6 → 17.6 GiB/秒） | 16,971 → 2,669（−84%） | 629,546 → 161,615（0.26 倍） |
+| `l4tls_proxy_3b`（rustls。触っていない道） | 1.008 倍 | 25.09 → 25.03 | 0.998 倍 |
+| `l4tls_proxy_54k`（同上） | 1.040 倍 | 67.77 → 66.92 | 0.9994 倍 |
+
+- 勝ちは 3b 8/8・54k 7/7・16m 5/5。誤り 0。時間切れ・延びは両側に同じ数（計測ホストの乱れ）。
+- 裏付け: 直す前のバイナリでは、平文の L4 の中継の CPU 時間の約 72% が `iou-wrk`（245〜269 本）の側に在った（`l4thr` の plain3b）。

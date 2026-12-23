@@ -38,7 +38,11 @@
   Pulley では何倍も掛かる。燃料を使い切らせる試験は、実時間の上限（1 秒）より十分早く尽きる量にする（B-634）。
 - 同期の「読めるだけ読む」輪（`WouldBlock` まで）には、量だけでなく読みの回数の上限を置く。相手が途切れずに送る間は
   `WouldBlock` が来ず、平文などの進みが出ない入力は量の判定に届かない。reactor で可読の待ちから `continue` するだけの腕は
-  `CoopTick` を数える（`ReadableFd` は予算を数えない）（B-858・B-865）。
+  `CoopTick` を数える（`ReadableFd` は予算を数えない）（B-858・B-865）。平文が出るまで回る `read_plaintext` の輪も同じ形。上限は
+  呼び出し側の輪に置く（`READ_STEP` と `RelayClient::read_now`）。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
+  フューチャまで太る。上限を 1 回にしない（満杯のレコードは 16 KiB の読み 1 回に収まらない）（B-774）。
+- rustls は空のデータを送らないので、空のレコードを送る相手の試験は、暗号の実装（`Tls13AeadAlgorithm`）を包んで作る
+  （`l4::tls_relay` の試験の `EmptyRecords`。B-774）。
 
 ### io_uring の実行器・Future の待ち方
 
@@ -83,6 +87,8 @@
   （`reap_ready` は何も無ければシステムコールを打たないので、要求あたりの `io_uring_enter` が減った）。新しい呼び出し元には使わない。
 - `yield_now` の中から `timer::fire_expired` を直に呼ばない（reactor）。呼び出し元が増えると `park` に埋め込まれていた
   `fire_expired` が別の関数へ出され、park ごとに命令が増える（約 18。B-610 の dist の計測）。タイマーは `park` で起こす。
+- ソケットを相手にする splice は、io_uring のビルドでも `IORING_OP_SPLICE` でなく、その場の非ブロッキングの `splice(2)` で呼ぶ
+  （オペコードは io-wq へ回る）。両端が非ブロッキングであることが条件（F-400・B-857）。
 
 ### ほかの文書にある、この領域の規則
 
@@ -110,9 +116,11 @@
 - Windows の WSAPoll はローカル `shutdown` を通知しないので、`shutdown` 時に読み取り待機者を起こす（B-88）。
 - ソケットを生の `read(2)`・`writev(2)` で読み書きする経路（ユーザー空間の TLS）は、1 回ごとに `coop_proceed` を数える
   （`tls_writev::CoopTick`）。数えないと、相手が遅れない間、タスクが `Pending` を返さない。1 回だけ poll して終える読み取り
-  （`read_at_once`。`try_read`）の中では数えない（`Pending` を返せない。量の上限は呼び出し側が持つ）（B-816）。
-- その場で終わる syscall（reactor の `splice` 等）を回す輪は、`WouldBlock` を当てにせず、量で譲る（1 MiB ごとに `yield_now`。
-  io_uring の道には足さない）（B-295・B-857）。
+  （`read_at_once`。`try_read`）の中では数えない（`Pending` を返せない。量の上限は呼び出し側が持つ）（B-816）。L4 の TLS 終端の中継は、
+  `read_now` の前に `CoopTick` を数える。`WouldBlock` の腕だけでは足りない（フィルタが捨てた周は書き込みが無く、その腕も通らない）（B-774）。
+- その場で終わる syscall（reactor の `splice` 等）を回す輪は、`WouldBlock` を当てにせず、量で譲る（1 MiB ごとに `yield_now`）。
+  `IORING_OP_SPLICE` の完了を待つ道には要らない（完了のたびに実行器へ戻る）。その場の `splice(2)` を回す輪は、io_uring のビルドでも
+  量で譲る（F-400）（B-295・B-857）。
 
 ## リスナー・ワーカー
 

@@ -11,3 +11,5 @@
   （`EIO`／`EINVAL`。`read` と同じに `consume_control_record` で取り出せるか）。送信の側（上流 → クライアント）の `splice` と
   kTLS の `MSG_MORE`（B-25 の罠）。Proxy-Wasm のフィルタの有る接続は対象外（データを見る）。FreeBSD の kTLS には `splice` が無い。
 - 確認: F-397 の L4 の場合（`--ktls`）で命令数の A/B。B-774 の試験が kTLS の組で通る。
+
+B-774 の後、カウンタ付きの計測で 54 KiB の kTLS が CPU +2.4%。調べは F-403。
