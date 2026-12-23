@@ -100,7 +100,7 @@ pub(super) fn read_mode<const STREAM: bool>(
         if len <= WHOLE_READ_MAX {
             return ReadMode::Whole(None);
         }
-        if len <= STREAM_WHOLE_MAX {
+        if len <= WHOLE_READ_MAX && len <= STREAM_WHOLE_MAX {
             let reserved =
                 budget().and_then(|(counter, max)| UncachedRead::reserve_in(counter, max, len));
             if reserved.is_some() {
