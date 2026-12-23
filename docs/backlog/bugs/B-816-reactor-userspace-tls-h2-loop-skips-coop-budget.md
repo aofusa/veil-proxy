@@ -149,3 +149,6 @@ kqueue（BSD・macOS）の実測、命令数（epoll の A/B）、release ビル
 - `reads_may_complete_inline`・`drain_loop!` のコメントを今の動きに合わせた。
 - `try_read` の単体に、平文の出ないレコードが届いている場合を足した。
 
+
+手直しの後の実行（df80e398）: `b816_` の E2E × 20 は epoll 51196673351・io_uring 51199448365、Windows 51197791652。単体は
+`full,epoll` の `b816_ b833_` 51196667477、macOS の全部 51203670933。clippy 51196661370・51197246188・51197787021（1.96.0）。
