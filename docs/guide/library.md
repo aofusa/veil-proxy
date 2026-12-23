@@ -853,7 +853,7 @@ let res = client.get("https://api.example.com/v1/items").bearer_auth(token).send
 let items: Vec<Item> = res.error_for_status()?.json()?;
 ```
 
-It uses the proxy's upstream building blocks: name resolution on the offload pool, the upstream TLS client (trust
+It uses the proxy's upstream building blocks: name resolution on the pool for work that waits on a peer, the upstream TLS client (trust
 anchors from `[tls_client] ca`, or `ClientBuilder::ca`; `client_cert` for mTLS), multiplexed HTTP/2 connections and a
 per-worker HTTP/1.1 pool. `Http2::Auto` (default) negotiates h2 or HTTP/1.1 by ALPN over TLS and uses HTTP/1.1 in
 plain text, `Http2::On` uses h2 and h2c with prior knowledge, `Http2::Off` HTTP/1.1. With

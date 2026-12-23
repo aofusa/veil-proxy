@@ -45,7 +45,7 @@
   （確かめるのは `path` を含む最も深い 1 つの下だけで、先が別の起動時のディレクトリの中でも断るため）。
 - Landlock は、掛けたスレッドと、その後にそのスレッドが作るスレッドにしか掛からない（seccomp は TSYNC で全スレッド）。外からの
   入力を読むスレッド（ACME の HTTP-01 の応答）は、サンドボックスの後に起動のスレッドが作る。先に作るスレッドのうちファイルを
-  使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の FS のプール（誰が先に作るか決まらない）は、
+  使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の 2 つのプール（ファイルの操作・相手の応答を待つ仕事。誰が先に作るか決まらない）は、
   `security::landlock_restrict_current_thread` を自分に掛ける。外に残すスレッドは `docs/guide/security.md` の表に書く（B-219/B-514）。
 - 遠くのサーバの応答を解析する制御のスレッド（VDS・ACME の発行）は、`security::landlock_deny_files_current_thread` でファイルを
   何も許さない ruleset を自分に掛け、ファイルの仕事は Landlock の外の手伝いのスレッド（`veil-vds-files`・`veil-acme-files`）へ
@@ -59,7 +59,7 @@
   掛ける前に `offload::warmup` でプールを作り、制御プレーンの名前解決のスレッド（`veil-ctrl-dns-1`〜`4`、`ctrl_http::start_resolver`）も
   サンドボックスの前（`vds::spawn_if_enabled`・`acme::spawn_file_thread`）と掛ける前に作る（プロセスで 1 回。ファイルを開けなくした
   スレッドからは作らない）。制御プレーン（VDS・ACME）の名前解決は offload のプールでなくこのスレッドで行い（`ctrl_http::resolve`。
-  ワーカーのファイル操作の列に並ばない）。スレッドは 1 つの列を分け合う 4 本で、1 本が止まった名前解決（応答の無い DNS で約 10 秒）を
+  ワーカーの名前解決の列に並ばない）。スレッドは 1 つの列を分け合う 4 本で、1 本が止まった名前解決（応答の無い DNS で約 10 秒）を
   抱えても、ほかの頼みは空いたスレッドが引く（1 本だと、REST の VDS が次のサーバへ移れず、止まった VDS の後ろの ACME も失敗した）。
   呼び手は `ctrl_http::LOOKUP_TIMEOUT`（30 秒。glibc は 5 秒ごとに問い直すので、接続の上限と同じ 5 秒だと 1 回の再送が要る名前解決が
   必ず失敗した）まで待ち、諦めた頼みはスレッドが引かずに捨てる。待つのは VDS・ACME のスレッドだけで、終了は待たない。

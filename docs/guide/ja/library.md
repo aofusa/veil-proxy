@@ -806,7 +806,7 @@ let res = client.get("https://api.example.com/v1/items").bearer_auth(token).send
 let items: Vec<Item> = res.error_for_status()?.json()?;
 ```
 
-プロキシの上流の部品を使います: 名前解決は offload のプール、TLS は上流の TLS クライアント（信頼アンカーは `[tls_client] ca`、
+プロキシの上流の部品を使います: 名前解決は相手の応答を待つ仕事のプール、TLS は上流の TLS クライアント（信頼アンカーは `[tls_client] ca`、
 または `ClientBuilder::ca`。mTLS は `client_cert`）、多重化した HTTP/2 の接続と、ワーカーごとの HTTP/1.1 のプール。
 `Http2::Auto`（既定）は TLS では ALPN で h2 か HTTP/1.1 を選び、平文では HTTP/1.1。`Http2::On` は h2 と prior knowledge の h2c、
 `Http2::Off` は HTTP/1.1。`ClientBuilder::unix_sockets(true)` を付けると `http://unix:/path.sock:/x` で Unix ソケットへ接続します（既定は無効）。応答の本文は全部読みます（`max_response_size`、

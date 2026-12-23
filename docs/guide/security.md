@@ -124,7 +124,8 @@ applies to the thread that installs it and to the threads that thread creates af
 | Main thread, workers (HTTP, HTTP/3, `[[l4]]`), connection concentration controller | Inside: created by the main thread after the sandbox |
 | Static file watcher (`watch = true`) | Inside: created by the main thread after the sandbox, or by the reload thread when a reload first turns on `watch`; it then applies the ruleset to itself. It reopens a static root whose `path` was switched, so on Linux it does not switch to a target outside `landlock_read_paths` ([Compression & Cache](compression-cache.md#static-file-caches-follow-disk-changes)) |
 | ACME HTTP-01 challenge responder | Inside: the listener is bound at startup, the threads that read requests are created after the sandbox |
-| File offload pool (the workers' blocking file operations and name resolution) | Inside: each pool thread applies the ruleset to itself before a job, whichever thread created the pool |
+| File offload pool (the workers' blocking file operations) | Inside: each pool thread applies the ruleset to itself before a job, whichever thread created the pool |
+| Pool for work that waits on a peer (the workers' name resolution and Proxy-Wasm `http_call`) | Inside: in the same way as the file offload pool |
 | Health checks, Proxy-Wasm tick, Proxy-Wasm gRPC and Proxy-Wasm epoch threads | Inside: started earlier, they apply the ruleset to themselves once it exists |
 | Control-plane name lookup threads (four; they resolve the VDS server and the ACME directory) | Their own ruleset, which only lets them read the name-resolution files ([below](#name-resolution-under-landlock)): started before the sandbox, each applies it to itself before its first lookup once it exists |
 | VDS (talks to the control plane) and ACME issuance (talks to the CA) | Cannot open files: they parse what a remote server sends, so they also apply a ruleset under which they cannot open, create, remove or rename any file, and leave their file work to the helper threads below. Landlock does not cover changing a file's permissions, timestamps or extended attributes, `stat`, or descriptors the thread already holds. ACME issuance is created after the sandbox. VDS starts before it (it runs while veil waits for the first snapshot), so the requests it sends until the sandbox exists run outside Landlock; with gRPC it stops opening files within half a second of the sandbox, with REST from its next request |
@@ -161,8 +162,8 @@ files.
 
 ##### Name resolution under Landlock
 
-Name resolution for upstream host names runs on the file offload pool, and health checks resolve names in their own
-thread. Both are inside the ruleset, so they need `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be
+Name resolution for upstream host names runs on the pool for work that waits on a peer (shared with Proxy-Wasm
+`http_call`), and health checks resolve names in their own thread. Both are inside the ruleset, so they need `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf` to be
 readable under Landlock. `/etc` is in the default `landlock_read_paths`; keep it, or list those files, when you narrow
 the paths.
 

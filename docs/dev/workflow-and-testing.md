@@ -350,6 +350,11 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   だけの補助関数を呼ぶ試験は、Linux・macOS では通り、Windows でコンパイルが落ちる（B-901）。
 - 試験の偽の上流を「未読を残して close すれば RST が出る」に頼らせない。Linux・macOS は RST を出すが、FreeBSD は FIN を出す。
   RST が要る試験は `SO_LINGER` を 0 にして閉じる（B-851・B-911）。
+- 試験のクライアントのソケットの設定は、接続の直後に行う。サーバが先に閉じ得る試験で、書いた後に設定すると、BSD では溜まった
+  エラーが設定の呼び出しから返る（B-935）。
+- プロセスで共有の物（offload のプール）を塞ぐ試験は、自分用の物を作って塞ぐ（`offload::own_pools`。`OffloadStall` は済み）。
+  別のスレッドの完了を待つ輪は `yield_now` だけで回らず、眠るか通知を待つ（並んだ試験の数だけ CPU を使い切り、待っている相手と
+  取り合う。B-949）。
 
 ## 計測の原則（交互 A/B）
 
