@@ -132,7 +132,9 @@ fn run(tls: &mut Tls, veil: &VeilProcess, client: Client, path: &str, size: usiz
         let (kind, flags, _, payload) = read_frame(tls).unwrap();
         if kind == 4 && flags & 1 == 0 {
             seen.advertised_streams = payload
-                .chunks_exact(6)
+                .as_chunks::<6>()
+                .0
+                .iter()
                 .find(|c| c[..2] == [0, 3])
                 .map(|c| u32::from_be_bytes([c[2], c[3], c[4], c[5]]))
                 .unwrap_or(u32::MAX);
