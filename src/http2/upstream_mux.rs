@@ -434,20 +434,6 @@ impl H2Mux {
         if !self.has_capacity() {
             return None;
         }
-        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5）
-        #[cfg(feature = "mesh")]
-        let connect = method == b"CONNECT";
-        #[cfg(not(feature = "mesh"))]
-        let connect = false;
-        // B-941: パスの在る CONNECT は下流の入口で断るので来ない。来たら（メソッドを CONNECT に書き換えるフィルタ・パスを足す
-        // ルート）、認可とルートが見たパスを黙って落とさずに、送るのをやめる
-        if connect && !path.is_empty() {
-            crate::logging::log_throttled!(
-                warn,
-                "[h2-upstream] a CONNECT request with a path is not sent to the upstream"
-            );
-            return None;
-        }
         let mut g = self.sh.inner.borrow_mut();
         let id = g.next_id;
 
@@ -467,6 +453,14 @@ impl H2Mux {
             }
         }
         let scheme: &[u8] = if self.sh.https { b"https" } else { b"http" };
+        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5。Envoy の上流の符号化と同じ）。
+        // B-941: クライアントの、パスの在る CONNECT は下流の入口の検査で断る。ここでパスが在るのは、運用者の設定した変換
+        // （ルートの `prefix_rewrite`・メソッドを書き換える Proxy-Wasm のフィルタ）を通った要求だけ。形を理由にここで断らない:
+        // 呼び出し側は `None` を上流の失敗に数えるので、クライアントが健全な上流を外れ値検出で外せるようになる
+        #[cfg(feature = "mesh")]
+        let connect = method == b"CONNECT";
+        #[cfg(not(feature = "mesh"))]
+        let connect = false;
         let mut list: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(lowered.len() + 4);
         list.push((b":method", method, false));
         if !connect {
@@ -2750,19 +2744,25 @@ mod tests {
         crate::runtime::shutdown_thread();
     }
 
-    /// B-941: 素の CONNECT（パスは空）は `:method`・`:authority` だけで送り、パスの在る CONNECT は形を変えて送らずに断る
-    /// （ストリームも使わない。同じ接続の次の要求は続く）
+    /// B-941: CONNECT は、パスの有無によらず `:method`・`:authority` だけで送る（RFC 9113 §8.5）。パスが在ることを理由に断らない
+    /// （`None` は上流の失敗に数えられる）。比べは大文字と小文字を区別する（`connect` は別のメソッドで、形を変えない）
     #[cfg(feature = "mesh")]
     #[test]
-    fn b941_connect_with_a_path_is_not_sent() {
+    fn b941_connect_is_sent_without_scheme_and_path() {
         if !runtime_available() {
             eprintln!("skip: async runtime unavailable");
             return;
         }
+        const REQS: [(&[u8], &[u8]); 3] = [
+            (b"CONNECT", b"/public/x"),
+            (b"CONNECT", b""),
+            (b"connect", b"/public/x"),
+        ];
         let (client, server) = pair();
         let srv = std::thread::spawn(move || {
             let mut p = Peer::new(server, &[]);
-            loop {
+            let mut seen = Vec::new();
+            while seen.len() < REQS.len() {
                 if let Frame::Headers {
                     stream_id,
                     header_block,
@@ -2771,33 +2771,43 @@ mod tests {
                 {
                     let fields = p.hdec.decode(&header_block).unwrap();
                     p.respond(stream_id, b"200", b"");
-                    return (stream_id, fields);
+                    seen.push(fields);
                 }
             }
+            seen
         });
         run(async move {
             let mux = H2Mux::start(client, false, Duration::from_secs(60));
-            assert!(mux
-                .open(b"CONNECT", b"/public/x", b"up:22", std::iter::empty(), true)
-                .is_none());
-            let s = mux
-                .open(b"CONNECT", b"", b"up:22", std::iter::empty(), true)
-                .unwrap();
-            let r = collect_response(&s, true, Duration::from_secs(5)).await;
-            assert!(matches!(r, Ok(r) if r.status == 200));
+            for (method, path) in REQS {
+                let s = mux
+                    .open(method, path, b"up:22", std::iter::empty(), true)
+                    .expect("a stream");
+                let r = collect_response(&s, true, Duration::from_secs(5)).await;
+                assert!(matches!(r, Ok(r) if r.status == 200));
+            }
         });
-        let (id, fields) = srv.join().unwrap();
-        let fields: Vec<(&[u8], &[u8])> = fields
-            .iter()
-            .map(|f| (f.name.as_ref(), f.value.as_ref()))
-            .collect();
-        assert_eq!(id, 1, "the refused request must not use a stream");
+        let seen = srv.join().unwrap();
+        let fields = |i: usize| -> Vec<(&[u8], &[u8])> {
+            seen[i]
+                .iter()
+                .map(|f| (f.name.as_ref(), f.value.as_ref()))
+                .collect()
+        };
+        let connect = [
+            (&b":method"[..], &b"CONNECT"[..]),
+            (&b":authority"[..], &b"up:22"[..]),
+        ];
+        assert_eq!(fields(0), connect, "a CONNECT with a path");
+        assert_eq!(fields(1), connect, "a CONNECT without a path");
         assert_eq!(
-            fields,
+            fields(2),
             [
-                (&b":method"[..], &b"CONNECT"[..]),
-                (&b":authority"[..], &b"up:22"[..])
-            ]
+                (&b":method"[..], &b"connect"[..]),
+                (&b":scheme"[..], &b"http"[..]),
+                (&b":authority"[..], &b"up:22"[..]),
+                (&b":path"[..], &b"/public/x"[..]),
+            ],
+            "another method"
         );
     }
 

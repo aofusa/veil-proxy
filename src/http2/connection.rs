@@ -3415,6 +3415,14 @@ mod tests {
             (b":path", b"/public/x"),
             (b":authority", b"internal:22"),
         ];
+        // メソッドは大文字と小文字を区別する（RFC 9110 §9.1）。`connect` は CONNECT でない普通の要求
+        const LOWER: Fields = &[
+            (b":method", b"connect"),
+            (b":scheme", b"https"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        const LOWER_PLAIN: Fields = &[(b":method", b"connect"), (b":authority", b"internal:22")];
         // 検査の結果: 通れば拡張 CONNECT か、断れば RST_STREAM のコード（接続のエラーなら落ちる）
         let check = |fields: Fields, advertised: bool| {
             let h: Vec<HF> = fields
@@ -3451,6 +3459,8 @@ mod tests {
                 assert_eq!(check(NO_AUTHORITY, advertised), refused, "{at}");
                 let extended = if advertised { Ok(true) } else { refused };
                 assert_eq!(check(EXTENDED, advertised), extended, "{at}");
+                assert_eq!(check(LOWER, advertised), Ok(false), "{at}");
+                assert_eq!(check(LOWER_PLAIN, advertised), refused, "{at}");
             }
         }
     }

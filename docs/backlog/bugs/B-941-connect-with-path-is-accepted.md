@@ -36,7 +36,7 @@ RFC 9113 §8.5 の CONNECT は `:scheme`・`:path` を省き、従わない要�
 
 - 本体の行は、メッシュの feature の無いビルド（`full`）での観測。メッシュの feature を入れたビルドの本体は、上流の側の同じコードで
   `:scheme`・`:path` を落とす（コードの読み）。
-- HTTP/1.1 の下流のメッシュの行は Envoy の形で観測した。Linkerd の形も同じ関数を通る（コードの読み）。
+- HTTP/1.1 の下流のメッシュの行は Envoy の形で観測した。Linkerd の形も同じ関数を通る（直した後の 400 は両方の形の試験で確かめる）。
 - 拡張 CONNECT は、HTTP/2 の上流（`use_h2c`）でも HTTP/1.1 のアップグレードで中継し、パスを落とさない（同じ穴は無い）。
 - HTTP/1.1 の上流が CONNECT に長さの無い 200 を返した時、本体は「閉じるまでの本文」として読み、その後に上流が送ったバイト列を全部
   クライアントへ返した。その上流の接続は次の要求に使わなかった（枠のずれは起きない）。
@@ -44,25 +44,49 @@ RFC 9113 §8.5 の CONNECT は `:scheme`・`:path` を省き、従わない要�
 ## 直し
 
 原則: 下流から受けた要求は、検査・認可・ルートで見た形のまま上流へ送る。端から端まで実装していない形は、入口の検査で断る。
+入口の先の変換（ルートの書き換え・フィルタ）は運用者の設定で、上流の符号化は RFC 9113 §8.5 と Envoy の形に従う（CONNECT は
+`:scheme`・`:path` を送らない）。上流の側で形を理由に断らない（断ると、健全な上流の失敗に数える）。
+
+直したのは入口の検査だけ。
 
 - HTTP/2（`src/http2/connection.rs` の `validate_request_headers`。本体・メッシュの全部の形）: `:protocol` の無い CONNECT は、
   `:method`・`:authority` だけの形を、受けるプロセス（Envoy の形）でだけ通す。ほかは全部ストリームの PROTOCOL_ERROR（接続は続く）。
 - HTTP/1.1（`src/http_utils.rs` の `origin_form_target`。本体・メッシュが共有）: CONNECT は要求先の形によらず 400。authority 形式は
   前から 400 なので、それに揃えた。
 - HTTP/3: 前から正しく断っているので、試験で固定しただけ。
-- 上流の側（`upstream_mux.rs` の `open`）: パスの在る CONNECT は、形を変えて送らずに断る（ストリームを開かない。メッシュの応答は
-  503）。来るのは、Proxy-Wasm のフィルタがメソッドを CONNECT に書き換えた時と、素の CONNECT にパスを足すルート
-  （`prefix_rewrite`）の時だけ。以前はどちらもパスを黙って落として送った。
+- 上流の側（`upstream_mux.rs` の `open`）: 変えていない（CONNECT は `:scheme`・`:path` を送らない）。説明の文だけを足した。
+
+上流の側を変えない理由:
+
+1. クライアントは、パスの在る CONNECT を入口の先へ送れない。認可の境界（認可の見た形と違う要求を上流へ届ける）は入口で閉じている。
+2. 入口の先でパスの在る CONNECT になるのは、運用者の設定した変換だけ: 素の CONNECT の空のパスに接頭辞を足すルート
+   （`prefix_rewrite`）と、メソッドを CONNECT に書き換える Proxy-Wasm のフィルタ。
+3. Envoy と同じ。入口は、nghttp2 の `nghttp2_http_on_request_headers` が `:protocol` の無い CONNECT を、`:scheme` か `:path` が在るか
+   `:authority` が無ければ断る。上流は、`ClientStreamImpl::encodeHeaders` が CONNECT（Upgrade でない）の `:scheme`・`:path`・
+   `:protocol` を消してから送る。
+
+見送った案: 上流の側（`open`）でも、パスの在る CONNECT を断る。`open` の `None` は、呼び出し側が上流の失敗（ゲートウェイの失敗）に
+数えるので、`prefix_rewrite` の在る `/` のルートでは、クライアントが正しい形の素の CONNECT を繰り返すだけで健全な上流を外れ値検出で
+外せる。メソッドを書き換えるフィルタの要求も通らなくなり、フィルタでできることが減る。
 
 ホットパスに足したもの: HTTP/2 は分岐の追加なし（今まで在った `:protocol` の数の分岐に CONNECT を合わせた。メッシュのビルドは分岐が
-1 つ減る）。HTTP/1.1 はメソッドの長さの比べ 1 つ（7 文字のメソッドだけ中身も比べる）。上流の側は、メッシュのビルドに前から在る
-CONNECT の比べの中だけ。確保・複製・ロックは足していない。命令数は測っていない。
+1 つ減る）。HTTP/1.1 はメソッドの長さの比べ 1 つ（7 文字のメソッドだけ中身も比べる）。上流の側は 0。
+確保・複製・ロックは足していない。命令数は測っていない。
 
 ## 試験
 
 - `src/http2/connection.rs`: `b941_connect_request_forms`（形 × 広告 × 素の CONNECT を受けるか）
 - `src/mesh/h2.rs`: `b941_connect_with_a_path_does_not_pass_a_path_rule`（再現。Envoy・Linkerd × 上流 2 種）・`b941_http1_connect_is_refused`
-- `src/http2/upstream_mux.rs`: `b941_connect_with_a_path_is_not_sent`
+- `src/mesh/h2.rs`: `b941_repeated_connect_does_not_eject_the_endpoint`（`prefix_rewrite` のルートへ素の CONNECT を 5 回。1 回の失敗で
+  外す設定で上流が外れず、毎回 `:method`・`:authority` だけが届く）・
+  `b941_filter_rewriting_the_method_to_connect_reaches_the_upstream`（メソッドを CONNECT に書き換えるフィルタ）
+- `src/http2/upstream_mux.rs`: `b941_connect_is_sent_without_scheme_and_path`
 - `src/http_utils.rs`: `b941_origin_form_target_rejects_connect_with_a_path`
 - `src/http3_server/mod.rs`: `b941_h3_connect_with_scheme_or_path_is_malformed`
 - `tests/standalone/b941_connect_tests.rs`: 本体の HTTP/1.1・HTTP/2（平文・TLS）× 上流 2 種、断った後のバイト列
+
+## 見つけた別の問題（直していない）
+
+1. メッシュ（Envoy の形）の素の CONNECT が、CONNECT 用でないルートにも当たる（B-940）。
+2. HTTP/3 の下流は、malformed の要求 1 つで接続ごと閉じる（前からの意図した動き。RFC 9114 §8 は許す）。例外は `content-length` の
+   不正で、そのストリームだけを断る。HTTP/2 はどれもストリームだけを断るので、扱いが揃っていない。

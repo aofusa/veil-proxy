@@ -2511,6 +2511,9 @@ mod idempotent_method_tests {
         for target in [&b"/admin"[..], b"/", b"http://h/admin", b"*", b"h:443"] {
             assert_eq!(super::origin_form_target(b"CONNECT", target), None);
         }
+        // `connect` は CONNECT でない別のメソッド（大文字と小文字を区別する）。authority 形式はどのメソッドでも通らない
+        assert_eq!(super::origin_form_target(b"connect", b"/admin"), Some(0..6));
+        assert_eq!(super::origin_form_target(b"connect", b"h:443"), None);
         assert_eq!(super::origin_form_target(b"OPTIONS", b"/admin"), Some(0..6));
         assert_eq!(
             super::origin_form_target(b"PROPFIND", b"/admin"),

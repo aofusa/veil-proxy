@@ -2510,7 +2510,12 @@ mod tests {
             b"CONNECT http://internal:22/public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
         const AUTHORITY: &[u8] = b"CONNECT internal:22 HTTP/1.1\r\nhost: internal:22\r\n\r\n";
         const GET: &[u8] = b"GET /public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
-        for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
+        for (linkerd, proto) in [
+            (false, UpstreamProto::Http1),
+            (false, UpstreamProto::Http2),
+            (true, UpstreamProto::Http1),
+            (true, UpstreamProto::Http2),
+        ] {
             let h2_up = proto == UpstreamProto::Http2;
             let get: &[&str] = if h2_up {
                 &[
@@ -2529,14 +2534,19 @@ mod tests {
                 (GET, 200, Some(get)),
             ];
             for (req, status, want_seen) in cases {
-                let at = format!("upstream={proto:?}: {}", String::from_utf8_lossy(req));
+                let at = format!(
+                    "linkerd={linkerd} upstream={proto:?}: {}",
+                    String::from_utf8_lossy(req)
+                );
                 let (addr, seen) = Seen::upstream(proto);
-                let m = testing::mesh(Opts {
+                let mut m = testing::mesh(Opts {
                     filters: allow_public_only(),
                     upstream: Some(addr),
                     proto,
                     ..Opts::default()
                 });
+                let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                Arc::get_mut(&mut ctx.hcm).unwrap().linkerd = linkerd;
                 let (r, _m) = crate::runtime::block_on(async move {
                     (testing::h1_exchange(&m.ctx, &[req]).await, m)
                 });
@@ -2547,5 +2557,101 @@ mod tests {
                 assert_eq!(got.as_deref(), want_seen, "{at}");
             }
         }
+    }
+    /// 上流に届く、パスの無い CONNECT（擬似ヘッダだけ）
+    fn tunnel(authority: &str) -> Option<Vec<String>> {
+        Some(vec![
+            ":method: CONNECT".into(),
+            format!(":authority: {authority}"),
+        ])
+    }
+
+    /// B-941: 正しい形の素の CONNECT（入口を通る）が、パスを書き換えるルート（`prefix_rewrite`）に当たっても、HTTP/2 の上流へ
+    /// `:method`・`:authority` だけで送る。形を理由に上流の側で断ると、クライアントは CONNECT を繰り返すだけで健全な上流を外れ値
+    /// 検出で外せる（1 回の失敗で外す設定で、何回送っても外れない）
+    #[test]
+    fn b941_repeated_connect_does_not_eject_the_endpoint() {
+        use crate::mesh::model::{RouteAction, RouteRef};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const N: usize = 5;
+        let _allow = crate::http2::connection::AllowConnectForTest::set(true);
+        let (addr, rx) = testing::recording_h2_upstream(N);
+        let seen = Seen::H2(rx);
+        let mut m = testing::mesh(Opts {
+            upstream: Some(addr),
+            proto: UpstreamProto::Http2,
+            consecutive_5xx: 1,
+            consecutive_gateway: 1,
+            ..Opts::default()
+        });
+        {
+            let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+            let RouteRef::Inline(t) = &mut Arc::get_mut(&mut ctx.hcm).unwrap().routes else {
+                unreachable!()
+            };
+            let route = &mut Arc::get_mut(t).unwrap().vhosts[0].routes[0];
+            let RouteAction::Forward(f) = &mut route.action else {
+                unreachable!()
+            };
+            Arc::get_mut(f).unwrap().prefix_rewrite = Some(Bytes::from_static(b"/v2"));
+        }
+        crate::runtime::block_on(async move {
+            for i in 1..=N {
+                let r = testing::h2_raw(
+                    &m.ctx,
+                    None,
+                    &[(
+                        &[(b":method", b"CONNECT"), (b":authority", b"internal:22")],
+                        true,
+                    )],
+                )
+                .await;
+                assert!(!m.ejected(), "CONNECT {i} counts as an upstream failure");
+                assert_eq!(r.results, [Ok(200)], "CONNECT {i}: the upstream response");
+                assert_eq!(seen.take(), tunnel("internal:22"), "CONNECT {i}");
+            }
+            assert_eq!(seen.take(), None, "one upstream request for each CONNECT");
+            m
+        });
+    }
+
+    /// B-941: メソッドを CONNECT に書き換える Proxy-Wasm のフィルタの要求（下流は HTTP/2・HTTP/1.1 の GET）も、HTTP/2 の上流へ
+    /// `:method`・`:authority` だけで届き、上流の失敗に数えない
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn b941_filter_rewriting_the_method_to_connect_reaches_the_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let (addr, rx) = testing::recording_h2_upstream(2);
+        let seen = Seen::H2(rx);
+        let m = fixture::mesh_with(
+            &[(fixture::TO_CONNECT, fixture::PASS)],
+            Opts {
+                upstream: Some(addr),
+                proto: UpstreamProto::Http2,
+                consecutive_5xx: 1,
+                consecutive_gateway: 1,
+                ..Opts::default()
+            },
+        );
+        crate::runtime::block_on(async move {
+            let r = h2_request(&m.ctx, b"GET", false).await;
+            assert!(!m.ejected(), "HTTP/2 client: counts as an upstream failure");
+            assert_eq!(r.status, 200, "HTTP/2 client");
+            assert_eq!(seen.take(), tunnel("svc"), "HTTP/2 client");
+            let r = testing::h1_exchange(&m.ctx, &[b"GET /x HTTP/1.1\r\nhost: svc\r\n\r\n"]).await;
+            assert!(
+                !m.ejected(),
+                "HTTP/1.1 client: counts as an upstream failure"
+            );
+            assert_eq!(r[0].status, 200, "HTTP/1.1 client");
+            assert_eq!(seen.take(), tunnel("svc"), "HTTP/1.1 client");
+            m
+        });
     }
 }
