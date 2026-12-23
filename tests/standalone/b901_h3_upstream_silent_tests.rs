@@ -491,7 +491,8 @@ fn b901_h3_stop_sending_with_an_open_body_closes_the_upstream_connection() {
                 assert_eq!(resp.status().as_u16(), 200);
                 let (mut tx, mut rx) = stream.split();
                 assert!(rx.recv_data().await.expect("recv_data").is_some());
-                rx.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                // 受信側だけを落とす（quinn が STOP_SENDING を送る。h3-quinn の `stop_sending` は読みが待っている間は panic する）
+                drop(rx);
                 let since = Instant::now();
                 let closed = upstream_closed(&seen, path, since, Duration::from_secs(60)).await;
                 // 本文の側も止められている（送り続けると断られる）
@@ -506,7 +507,7 @@ fn b901_h3_stop_sending_with_an_open_body_closes_the_upstream_connection() {
                     "h3 {path}: upstream connection closed after STOP_SENDING alone: {closed:.1?}; \
                      upload refused: {refused}"
                 ));
-                drop((endpoint, conn, send, tx, rx));
+                drop((endpoint, conn, send, tx));
                 (path, closed, refused)
             }
         });
