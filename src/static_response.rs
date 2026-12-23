@@ -527,7 +527,7 @@ impl<'a> StaticRequest<'a> {
                 .unwrap_or("application/octet-stream");
             let smallest = crate::pool::BUF_SIZE as u64 + 1;
             let fly_q = on_the_fly_q(client, compression, mime, smallest);
-            siblings = order_candidates(client, pre, fly_q);
+            let _ = fly_q;
         }
         if siblings[0].is_some() {
             BodyNeed::UnlessSibling(siblings)
