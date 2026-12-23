@@ -846,6 +846,24 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
 }
 
 impl SimpleTlsServerStream {
+    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
+    #[cfg(feature = "mesh")]
+    #[inline]
+    pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ServerConnection> {
+        match self.mode {
+            TlsMode::Rustls => self.conn.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// メッシュの L4 の中継: 待たずに 1 回読む。ユーザー空間の TLS か、復号済みの平文が残っているときだけ呼ぶ
+    #[cfg(feature = "mesh")]
+    pub(crate) fn read_plaintext_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(
+            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+        )
+    }
+
     /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
     /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない。
     /// `READ_STEP` は `READ_TRY` で、生の読み 1 回で平文が出なければ `Interrupted` を返す（B-774）
@@ -1165,6 +1183,21 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
 }
 
 impl SimpleTlsClientStream {
+    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
+    #[cfg(feature = "mesh")]
+    #[inline]
+    pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
+        Some(&mut self.conn)
+    }
+
+    /// メッシュの L4 の中継: 待たずに 1 回読む。ユーザー空間の TLS か、復号済みの平文が残っているときだけ呼ぶ
+    #[cfg(feature = "mesh")]
+    pub(crate) fn read_plaintext_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(
+            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+        )
+    }
+
     /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
     /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
     async fn read_plaintext<const MODE: u8, T: IoBufMut>(
