@@ -154,14 +154,21 @@ pub(crate) mod test_support {
         std::sync::Arc::new(file)
     }
 
-    /// offload のスレッドを全部塞ぐ。落とすと放す（断言で落ちた時も、ほかの試験の offload を止めたままにしない）
-    pub(crate) struct OffloadStall(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    /// このスレッドの offload を受けるスレッドを全部塞ぐ。落とすと放す。塞ぐのは自分用のプールだけ（B-949: 以前は共有の
+    /// プールを塞いだので、この試験が進まない間、並んで走る試験の読みも止まり、そちらが期限で落ちた）
+    pub(crate) struct OffloadStall {
+        open: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        _own: crate::runtime::offload::own_pools::OwnPools,
+    }
 
     impl OffloadStall {
         pub(crate) async fn start() -> Self {
-            let stall = Self(Default::default());
+            let stall = Self {
+                open: Default::default(),
+                _own: crate::runtime::offload::own_pools::OwnPools::install(),
+            };
             for _ in 0..crate::runtime::offload::FS_THREADS_MAX {
-                let open = std::sync::Arc::clone(&stall.0);
+                let open = std::sync::Arc::clone(&stall.open);
                 crate::runtime::spawn(crate::runtime::offload::offload(move || {
                     let mut ok = open.0.lock().unwrap();
                     while !*ok {
@@ -176,8 +183,33 @@ pub(crate) mod test_support {
 
     impl Drop for OffloadStall {
         fn drop(&mut self) {
-            *self.0 .0.lock().unwrap() = true;
-            self.0 .1.notify_all();
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// B-949: offload を塞ぐ試験は、並んで走るほかの試験（別のスレッド）の offload を止めない
+    #[test]
+    fn b949_a_stalled_offload_stays_with_its_own_test() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let stall = super::test_support::OffloadStall::start().await;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                crate::runtime::block_on(async move {
+                    let _ = tx.send(crate::runtime::offload::offload(|| 7).await);
+                });
+            });
+            let other = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(other, Ok(7), "another thread's offload is stalled too");
+            drop(stall);
+        });
     }
 }

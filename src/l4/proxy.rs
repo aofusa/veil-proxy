@@ -4,7 +4,7 @@
 
 use super::tls_relay;
 use crate::config::{L4LbAlgorithm, L4ListenerConfig, L4TlsMode, CURRENT_CONFIG};
-use crate::runtime::offload::offload;
+use crate::runtime::offload::offload_network;
 // splice(2) は Linux 専用（設計ドキュメント 3.3 節）。BSD は forward_direction の
 // ユーザースペース read/write 転送へフォールバックするため splice/Pipe は使わない。
 #[cfg(target_os = "linux")]
@@ -153,7 +153,7 @@ pub(crate) async fn resolve_upstream_target(target: &L4UpstreamTarget) -> Option
         L4UpstreamTarget::Resolved(addr) => Some(L4Endpoint::Tcp(*addr)),
         L4UpstreamTarget::Unresolved(addr) => {
             let addr = Arc::clone(addr);
-            offload(move || resolve_upstream_addr_sync(&addr))
+            offload_network(move || resolve_upstream_addr_sync(&addr))
                 .await
                 .map(L4Endpoint::Tcp)
         }

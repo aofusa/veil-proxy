@@ -8542,9 +8542,20 @@ mod tests {
             .get(&sid)
             .is_some_and(|ps| ps.body_pending.waits_for_disk())
         {
-            assert!(Instant::now() < deadline, "the read did not finish");
-            crate::runtime::yield_now().await;
+            assert!(
+                Instant::now() < deadline,
+                "the read did not finish ({} jobs still queued)",
+                crate::runtime::offload::own_pools::queued_file_jobs()
+            );
+            f408_wait().await;
         }
+    }
+
+    /// offload の読みを待つ試験の 1 回分の待ち。譲る（`yield_now`）だけで回ると、並んで走る試験の数だけ CPU を使い切り、
+    /// 読むスレッドと CPU を取り合う（B-949）ので、眠る
+    #[cfg(unix)]
+    async fn f408_wait() {
+        crate::runtime::sleep(Duration::from_millis(1)).await;
     }
 
     /// (このワーカーが offload へ出している読み, 空きを待つタスク)
@@ -8592,7 +8603,11 @@ mod tests {
             let mut buf = vec![0u8; 64 * 1024];
             let deadline = Instant::now() + Duration::from_secs(20);
             while got.values().filter(|g| g.1).count() < 2 {
-                assert!(Instant::now() < deadline, "timed out");
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out ({} jobs still queued)",
+                    crate::runtime::offload::own_pools::queued_file_jobs()
+                );
                 hp.turn();
                 hp.pump();
                 loop {
@@ -8610,7 +8625,7 @@ mod tests {
                 }
                 hp.pump();
                 // offload の読み（Linux 以外）を進める
-                crate::runtime::yield_now().await;
+                f408_wait().await;
             }
             for sid in sids {
                 assert!(got[&sid].0 == data[10..90_010], "stream {sid}");
@@ -8899,7 +8914,7 @@ mod tests {
                     hp.turn();
                     hp.pump();
                 }
-                crate::runtime::yield_now().await;
+                f408_wait().await;
             }
             for (hp, _) in &conns {
                 assert_eq!(hp.h.prio_levels.files.reads(), 0);

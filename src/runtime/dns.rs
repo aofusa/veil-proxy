@@ -6,7 +6,7 @@
 //!
 //! - IP アドレスリテラル（`"10.0.0.1:80"` / `"[::1]:443"`）はパースするだけ（syscall なし）。
 //! - ホスト名は、ワーカーごとのキャッシュ（`CACHE_TTL`）に当たればそれを、外れたら
-//!   `runtime::offload`（専用スレッド）で `getaddrinfo` して結果をキャッシュする。
+//!   `runtime::offload` の相手の応答を待つ仕事のプール（`offload_network`）で `getaddrinfo` して結果をキャッシュする。
 //!   イベントループは解決を待つ間も他の接続を進める。
 //! - 接続は解決したアドレスを順に試す（`connect_each`。B-180）。
 
@@ -55,7 +55,8 @@ async fn resolve_all(addr: &str) -> io::Result<Addrs> {
         return Ok(Addrs::Many(v));
     }
     let owned = addr.to_string();
-    let resolved = crate::runtime::offload::offload(move || resolve_blocking(&owned)).await?;
+    let resolved =
+        crate::runtime::offload::offload_network(move || resolve_blocking(&owned)).await?;
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= CACHE_MAX {

@@ -2070,8 +2070,8 @@ pub fn landlock_deny_files_current_thread(name: &str) {
             return;
         }
         DENIED.with(|a| a.set(true));
-        // Landlock はこの後にこのスレッドが作るスレッドへ継がれる。offload のプール（ワーカーのファイル操作と名前解決を
-        // 受ける）と制御プレーンの名前解決のスレッドをこのスレッドが最初に作ると、そのスレッドもファイルを開けなくなる
+        // Landlock はこの後にこのスレッドが作るスレッドへ継がれる。offload の 2 つのプール（ワーカーのファイル操作と、
+        // 名前解決などの相手の応答を待つ仕事）と制御プレーンの名前解決のスレッドをこのスレッドが最初に作ると、そのスレッドもファイルを開けなくなる
         // ので、掛ける前に作っておく（名前解決のスレッドは、ふつうはサンドボックスの前に作り済み）
         crate::runtime::offload::warmup();
         #[cfg(any(feature = "vds", feature = "acme"))]
@@ -6790,7 +6790,7 @@ mod landlock_b230_tests {
     }
 }
 
-// B-514: offload の FS のプールは、Landlock より前に（Landlock の外のスレッドに）作られていても、ruleset が
+// B-514・B-949: offload の 2 つのプール（ファイルの操作・相手の応答を待つ仕事）は、Landlock より前に（Landlock の外のスレッドに）作られていても、ruleset が
 // できた後のジョブを Landlock の中で実行する。Landlock は外せないので、子プロセスの中で確かめる。
 #[cfg(all(test, target_os = "linux"))]
 mod landlock_b514_tests {
@@ -6805,14 +6805,20 @@ mod landlock_b514_tests {
         let allowed = format!("{base}/allowed/f");
         let other = format!("{base}/other/f");
         // プールのスレッドでファイルを読む（少し眠って、続けて積んだジョブがプールの全スレッドへ散るようにする）
-        let read_on_pool = |path: &str| -> io::Result<()> {
+        let read_on_pool = |network: bool, path: &str| -> io::Result<()> {
             let path = path.to_string();
-            crate::runtime::offload::run_on_fs_pool(move || {
+            let read = move || {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 std::fs::read(&path).map(|_| ())
-            })
-            .expect("the fs pool job must send its result")
+            };
+            if network {
+                crate::runtime::offload::run_on_network_pool(read)
+            } else {
+                crate::runtime::offload::run_on_fs_pool(read)
+            }
+            .expect("the pool job must send its result")
         };
+        let pools = [("fs", false), ("network", true)];
         let mut fails = 0;
         let mut check = |ok: bool, what: &str| {
             if !ok {
@@ -6824,8 +6830,14 @@ mod landlock_b514_tests {
         // サンドボックスより前にプールを作る（Landlock の外のスレッドが先に offload を使った場合と同じ）。
         // ruleset ができる前は、プールのスレッドはどこでも読める
         crate::runtime::offload::warmup();
-        check(read_on_pool(&allowed).is_ok(), "allowed before the sandbox");
-        check(read_on_pool(&other).is_ok(), "other before the sandbox");
+        for (pool, network) in pools {
+            for path in [&allowed, &other] {
+                check(
+                    read_on_pool(network, path).is_ok(),
+                    &format!("{pool} pool: {path} before the sandbox"),
+                );
+            }
+        }
 
         let config = SecurityConfig {
             landlock_read_paths: vec![format!("{base}/allowed")],
@@ -6836,13 +6848,18 @@ mod landlock_b514_tests {
             return super::landlock_child::unavailable(&e);
         }
         // ruleset ができた後は、どのスレッドが拾ったジョブも Landlock の中（スレッドは最大 8 本）
-        for i in 0..64 {
-            let r = read_on_pool(&other);
-            check(
-                matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES)),
-                &format!("job {i} read a file outside the allowed paths: {r:?}"),
-            );
-            check(read_on_pool(&allowed).is_ok(), &format!("job {i} allowed"));
+        for (pool, network) in pools {
+            for i in 0..64 {
+                let r = read_on_pool(network, &other);
+                check(
+                    matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES)),
+                    &format!("{pool} pool: job {i} read a file outside the allowed paths: {r:?}"),
+                );
+                check(
+                    read_on_pool(network, &allowed).is_ok(),
+                    &format!("{pool} pool: job {i} allowed"),
+                );
+            }
         }
         fails
     }
@@ -6872,7 +6889,8 @@ mod landlock_b514_tests {
 
 // F-345: ファイルを何も許さない ruleset（`landlock_deny_files_current_thread`）。掛けたスレッドは全体の許可の下も含めて
 // どのファイルも開けず・作れず、掛けていない手伝いのスレッドは今までどおり読める。ネットワークは使える。掛けたスレッドが
-// offload のプールを最初に使っても、プールのジョブは全体の ruleset の中で動く（ファイルを何も使えないプールにならない）
+// offload のプールを最初に使っても、プールのジョブは全体の ruleset の中で動く（ファイルを何も使えないプールにならない）。
+// 相手の応答を待つ仕事のプールも同じで、許可の中の名前解決のファイルを開ける（B-949）
 #[cfg(all(test, target_os = "linux"))]
 mod landlock_f345_tests {
     use super::*;
@@ -6886,6 +6904,9 @@ mod landlock_f345_tests {
         matches!(r, Err(ref e) if e.raw_os_error() == Some(libc::EACCES))
     }
 
+    /// 名前解決（`getaddrinfo`）が読むファイル。`child` が読み取りの許可に足す（試験機に無い物は確かめない）
+    const RESOLVER_FILES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
+
     /// ファイルを開けなくしたスレッドの中の確かめ（結果は（何を, 通ったか））
     // 理由: 試験の子プロセス（データプレーンではない）
     #[allow(clippy::disallowed_methods)]
@@ -6898,7 +6919,29 @@ mod landlock_f345_tests {
         let allowed = format!("{base}/allowed/f");
         let pool_allowed = allowed.clone();
         let pool_outside = format!("{base}/outside/f");
+        let (net_allowed, net_outside) = (pool_allowed.clone(), pool_outside.clone());
         vec![
+            (
+                "the network pool reads the read path".into(),
+                crate::runtime::offload::run_on_network_pool(move || {
+                    std::fs::read(&net_allowed).is_ok()
+                })
+                .unwrap_or(false),
+            ),
+            (
+                "the network pool does not read outside".into(),
+                crate::runtime::offload::run_on_network_pool(move || {
+                    denied(std::fs::read(&net_outside))
+                })
+                .unwrap_or(false),
+            ),
+            (
+                "the network pool reads the name resolution files".into(),
+                crate::runtime::offload::run_on_network_pool(|| {
+                    RESOLVER_FILES.iter().all(|f| !denied(std::fs::read(f)))
+                })
+                .unwrap_or(false),
+            ),
             (
                 "read under the read path".into(),
                 denied(std::fs::read(&allowed)),
@@ -6991,7 +7034,9 @@ mod landlock_f345_tests {
             return 1;
         }
         let config = SecurityConfig {
-            landlock_read_paths: vec![format!("{base}/allowed")],
+            landlock_read_paths: std::iter::once(format!("{base}/allowed"))
+                .chain(RESOLVER_FILES.map(String::from))
+                .collect(),
             landlock_write_paths: vec![format!("{base}/writable")],
             ..SecurityConfig::default()
         };

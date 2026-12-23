@@ -292,8 +292,8 @@ async fn session(
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    // F-345: 名前は制御プレーンの名前解決のスレッドで引く（ワーカーのファイル操作と名前解決を受ける offload のプールを
-    // 使わない）。このスレッドのランタイムは VDS のストリームだけを動かすので、待ち（名前解決の上限まで）の間に止まるのは
+    // F-345: 名前は制御プレーンの名前解決のスレッドで引く（ワーカーのファイル操作・名前解決を受ける offload の 2 つの
+    // プールは使わない）。このスレッドのランタイムは VDS のストリームだけを動かすので、待ち（名前解決の上限まで）の間に止まるのは
     // VDS だけ
     let addrs = crate::ctrl_http::resolve(&url.host, url.port)?;
     let tcp = crate::runtime::time::timeout(CONNECT_TIMEOUT, async {
