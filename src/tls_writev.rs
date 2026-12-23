@@ -330,9 +330,17 @@ pub(crate) async fn flush_tls_writev(
         // `Pending` を返さない）
         #[cfg(veil_rt_reactor)]
         CoopTick.await;
+        // B-908: io_uring でも、リングを通らないので同じ。ワーカーが最後に完了を刈り取った後に書いた量で譲る
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::executor::raw_io_due() {
+            crate::runtime::yield_now().await;
+        }
         let mut w = FdVectoredWriter::new(stream.as_raw_fd());
         match conn.sink_write_tls(&mut w) {
             Ok(0) => break,
+            #[cfg(veil_rt_uring)]
+            Ok(n) => crate::runtime::executor::raw_io_done(n),
+            #[cfg(veil_rt_reactor)]
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 stream.writable().await?;
@@ -366,6 +374,9 @@ pub(crate) struct ClientTlsWrite {
     accepted: io::Result<usize>,
     /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
     waiting: bool,
+    /// 完了の刈り取りのために譲った（`executor::raw_io_proceed`。B-908）
+    #[cfg(veil_rt_uring)]
+    yielded: bool,
     writable: crate::runtime::tcp::WritableFd,
 }
 
@@ -393,6 +404,8 @@ impl ClientTlsWrite {
             buf,
             accepted,
             waiting: false,
+            #[cfg(veil_rt_uring)]
+            yielded: false,
             writable: crate::runtime::tcp::wait_writable_fd(fd),
         }
     }
@@ -410,6 +423,8 @@ impl ClientTlsWrite {
             buf: Vec::new(),
             accepted: Ok(0),
             waiting: false,
+            #[cfg(veil_rt_uring)]
+            yielded: false,
             writable: crate::runtime::tcp::wait_writable_fd(fd),
         }
     }
@@ -447,8 +462,15 @@ impl ClientTlsWrite {
                 if !crate::runtime::executor::coop_proceed(cx) {
                     return Poll::Pending;
                 }
+                #[cfg(veil_rt_uring)]
+                if !crate::runtime::executor::raw_io_proceed(&mut self.yielded, cx) {
+                    return Poll::Pending;
+                }
                 match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
                     Ok(0) => break,
+                    #[cfg(veil_rt_uring)]
+                    Ok(n) => crate::runtime::executor::raw_io_done(n),
+                    #[cfg(veil_rt_reactor)]
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.waiting = true,
                     Err(e) => {
@@ -1378,4 +1400,93 @@ pub(crate) enum RxFed {
     /// 平文が出ず、続きが在り得る（スクラッチが満杯の読み）か、close_notify を受けた（[`READ_WAIT`]）。実行器へ 1 回譲ってから読む（B-880）。
     #[cfg(veil_rt_uring)]
     FullWithoutPlaintext,
+}
+
+/// B-908: io_uring で、生の `writev(2)` が続く間も実行器へ戻って完了を刈り取る
+#[cfg(all(test, veil_rt_uring))]
+mod raw_io_tests {
+    use super::*;
+    use crate::pool::idle_tls_test_util as util;
+    use crate::runtime::executor::{raw_io_done, raw_io_due};
+    use std::cell::Cell;
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+
+    /// [`raw_io_due`] になるまで、書いたことにする
+    fn spend() {
+        while !raw_io_due() {
+            raw_io_done(64 * 1024);
+        }
+    }
+
+    /// 相手の側で、届いているだけの平文を取り出す
+    fn received(client: &mut rustls::ClientConnection, mut sock: &UnixStream) -> Vec<u8> {
+        sock.set_nonblocking(true).unwrap();
+        let mut wire = Vec::new();
+        let _ = sock.read_to_end(&mut wire);
+        let mut got = Vec::new();
+        let mut left = &wire[..];
+        while !left.is_empty() {
+            client.read_tls(&mut left).unwrap();
+            client.process_new_packets().unwrap();
+            let _ = client.reader().read_to_end(&mut got);
+        }
+        got
+    }
+
+    /// 量を使い切っていれば、`flush_tls_writev` は書く前に譲り（隣のタスクが走る）、続きを書き切る。使い切っていなければ
+    /// 譲らない
+    #[test]
+    fn b908_flush_yields_only_when_the_budget_is_spent() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for spent in [false, true] {
+            let (mut client, mut server, _) = util::handshake(0);
+            let (ours, sock) = util::plain_pair();
+            let ran = crate::runtime::block_on(async move {
+                let ran = Rc::new(Cell::new(false));
+                let neighbor = ran.clone();
+                crate::runtime::spawn(async move { neighbor.set(true) });
+                if spent {
+                    spend();
+                }
+                server.writer().write_all(&[7; 20_000]).unwrap();
+                flush_tls_writev(&ours, &mut server).await.unwrap();
+                assert!(!server.wants_write());
+                ran.get()
+            });
+            assert_eq!(ran, spent, "whether the neighbor ran during the flush");
+            assert!(received(&mut client, &sock) == [7; 20_000]);
+        }
+    }
+
+    /// `poll` で書く形も同じ: 書く前に 1 度だけ `Pending` を返し、譲っている間にほかのタスクが量を使い切っても次の poll で進む
+    #[cfg(any(feature = "http2", feature = "l4-proxy"))]
+    #[test]
+    fn b908_poll_write_yields_once_and_then_goes_through() {
+        use std::task::{Context, Poll, Waker};
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (mut client, mut server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        crate::runtime::block_on(async move {
+            let fd = ours.as_raw_fd();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
+            spend();
+            assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
+            assert!(received(&mut client, &sock).is_empty());
+            spend();
+            match write.poll(fd, Some(&mut *server), &mut cx) {
+                Poll::Ready((res, _)) => assert_eq!(res.unwrap(), 20_000),
+                Poll::Pending => panic!("the write did not go through after it had yielded"),
+            }
+            assert!(received(&mut client, &sock) == [7; 20_000]);
+        });
+    }
 }

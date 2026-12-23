@@ -80,6 +80,9 @@ pub struct FlushWait<'a> {
     writable: WritableFd,
     /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
     waiting: bool,
+    /// 完了の刈り取りのために譲った（`executor::raw_io_proceed`。B-908）
+    #[cfg(veil_rt_uring)]
+    yielded: bool,
     progressed: &'a Cell<bool>,
 }
 
@@ -109,9 +112,17 @@ fn poll_tls_flush<D>(
         if !crate::runtime::executor::coop_proceed(cx) {
             return Poll::Pending;
         }
+        #[cfg(veil_rt_uring)]
+        if !crate::runtime::executor::raw_io_proceed(&mut wait.yielded, cx) {
+            return Poll::Pending;
+        }
         match conn.write_tls(&mut crate::tls_writev::FdVectoredWriter::new(fd)) {
             Ok(0) => break,
-            Ok(_) => wait.progressed.set(true),
+            Ok(_n) => {
+                #[cfg(veil_rt_uring)]
+                crate::runtime::executor::raw_io_done(_n);
+                wait.progressed.set(true);
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait.waiting = true,
             Err(e) => return Poll::Ready(Err(e)),
         }
@@ -317,6 +328,8 @@ async fn write_to<W: RelayIo>(
         let mut wait = FlushWait {
             writable: wait_writable_fd(fd),
             waiting: false,
+            #[cfg(veil_rt_uring)]
+            yielded: false,
             progressed,
         };
         if let Err(e) = poll_fn(|cx| to.borrow_mut().poll_flush(&mut wait, cx)).await {

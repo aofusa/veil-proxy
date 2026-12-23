@@ -1031,6 +1031,7 @@ pub static CQ_OVERFLOW_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `timer::fire_expired` で満了分の Waker を起こす。
 pub fn wait_for_completions() -> std::io::Result<()> {
     COMPLETION_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
+    RAW_IO.with(|c| c.set(0));
     arm_kernel_timeout_if_needed();
 
     // F-303: park の時間を測る（ワーカーの使用率。ワーカー以外のスレッドでは何もしない）
@@ -1197,9 +1198,55 @@ fn submit_all_queued_sqes() -> bool {
     })
 }
 
+/// 完了を刈り取らずに続けてよい生の書き込み（リングを通らない `writev(2)`）の量（B-908）。バイト数に、1 回ごとの
+/// [`RAW_IO_CALL`] を足して数える。`flush_tls_writev` の 1 回は 64 KiB ほどなので、大きい応答では約 16 回（reactor の
+/// `COOP_BUDGET` と同じ量）になる
+const RAW_IO_MAX: usize = 1024 * 1024;
+
+/// 生の書き込み 1 回の、バイト数に依らない費用（システムコール）をバイト数に直したもの。1 バイトずつの書き込みが続いても
+/// [`RAW_IO_MAX`] / これ = 256 回で刈り取る
+const RAW_IO_CALL: usize = 4096;
+
+thread_local! {
+    /// 最後に完了を刈り取った（park か [`reap_ready`]）後の、生の書き込みの量（B-908）。
+    ///
+    /// 回数でなく量で、タスクごとでなくワーカーで数える。回数で数えると、小さい応答を返す接続が並ぶだけで周回の途中の提出が
+    /// 増え（F-300: 束ねるほど速い）、タスクごとに数えると、少しずつ書く接続が 2 本在るだけで列が空にならないまま上限に届かない
+    static RAW_IO: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 次の生の書き込みの前に譲る（`yield_now`）か（B-908）。生の書き込みはリングを通らないので、相手が遅れずに読む間は待つ所が
+/// 無く、実行可能の列も空にならない。譲った後は確かめ直さずに 1 回書く（ほかのタスクが量を使い切っていても、必ず進む）
+#[inline(always)]
+pub(crate) fn raw_io_due() -> bool {
+    RAW_IO.with(Cell::get) >= RAW_IO_MAX
+}
+
+/// 生の書き込みで `n` バイト書けた（B-908）
+#[inline(always)]
+pub(crate) fn raw_io_done(n: usize) {
+    RAW_IO.with(|c| c.set(c.get().wrapping_add(n).wrapping_add(RAW_IO_CALL)));
+}
+
+/// `poll` で書く経路の [`raw_io_due`] と譲り。`false` なら、呼び出し側は `Poll::Pending` を返す（自分を起こし済み）。
+/// `yielded` は書き込みごとに持つ印で、譲った後の 1 回を必ず通す
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
+#[inline(always)]
+pub(crate) fn raw_io_proceed(yielded: &mut bool, cx: &mut Context<'_>) -> bool {
+    if !raw_io_due() {
+        return true;
+    }
+    *yielded = !*yielded;
+    if *yielded {
+        reap_ready();
+        cx.waker().wake_by_ref();
+    }
+    !*yielded
+}
+
 /// park せずに、積まれた SQE を提出し、届いた完了を刈り取り、期限の過ぎたタイマーを起こす（B-610）。
 ///
-/// 呼ぶのは `yield_now` の最初の poll と、`run_ready_tasks` の `SUBMIT_INTERVAL` 回ごとの 2 か所だけ（列が空になる
+/// 呼ぶのは譲り（`yield_now` の最初の poll と [`raw_io_proceed`]）と、`run_ready_tasks` の `SUBMIT_INTERVAL` 回ごとだけ（列が空になる
 /// 普段の経路は park がこれを行うので、何も足さない）。カーネルへ入るのは、積まれた SQE があるとき（提出する）か、
 /// 処理を待つ完了があるとき（`IORING_SQ_TASKRUN`。`COOP_TASKRUN` のリングでは完了の後処理はカーネルへ入るまで走らない）
 /// だけで、どちらも無ければ SQ・CQ のメモリを読むだけ。失敗は次の park が受け取る（`submit_enter_error`）。
@@ -1210,6 +1257,7 @@ fn submit_all_queued_sqes() -> bool {
 /// `EXEC_STATE` の列へ積むだけ）と、`OpGuard` の後始末（`RING`・`OP_TABLE` を手放してから走る。B-224）しか呼ばない。
 /// どれも future を poll しないので、ここから再び `reap_ready` へは入らない。
 pub(crate) fn reap_ready() {
+    RAW_IO.with(|c| c.set(0));
     // 刈り取りの前の CQ の head（リングが無い〈実行器だけの単体テスト〉ときは `None`。積まれた SQE も完了も無い）
     let head = RING.with(|r| {
         let r = r.borrow();
@@ -2041,6 +2089,56 @@ mod executor_tests {
             7
         });
         assert_eq!(r, 7);
+    }
+
+    /// B-908: 小さい書き込みが並んでも譲らない。大きい書き込みは約 1 MiB、小さい書き込みは 256 回で譲る時になる
+    #[test]
+    fn b908_raw_io_is_counted_by_volume() {
+        let writes = |n: usize| {
+            reap_ready();
+            let mut count = 0;
+            while !raw_io_due() {
+                raw_io_done(n);
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(writes(64 * 1024), 16);
+        assert_eq!(writes(1), 256);
+        assert!(writes(1024) > 200);
+    }
+
+    /// B-908: 数えは、譲りの刈り取りと park で 0 に戻る
+    #[test]
+    fn b908_raw_io_count_is_reset_by_reaping_and_by_parking() {
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping the B-908 reset test");
+            return;
+        }
+        let (after_yield, after_park) = crate::runtime::block_on(async {
+            raw_io_done(RAW_IO_MAX);
+            assert!(raw_io_due());
+            yield_now().await;
+            let after_yield = raw_io_due();
+            raw_io_done(RAW_IO_MAX);
+            timer::sleep(std::time::Duration::from_millis(1)).await;
+            (after_yield, raw_io_due())
+        });
+        assert_eq!((after_yield, after_park), (false, false));
+    }
+
+    /// B-908: 譲っている間にほかのタスクが量を使い切っても、譲った後の 1 回は必ず通る。その次はまた譲る
+    #[cfg(any(feature = "http2", feature = "l4-proxy"))]
+    #[test]
+    fn b908_a_write_that_yielded_always_goes_through() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut yielded = false;
+        let mut went = Vec::new();
+        for _ in 0..4 {
+            raw_io_done(RAW_IO_MAX);
+            went.push(raw_io_proceed(&mut yielded, &mut cx));
+        }
+        assert_eq!(went, [false, true, false, true]);
     }
 
     #[test]
