@@ -51,6 +51,20 @@ fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
     {
         return;
     }
+    // 途切れずに少しずつ送る応答: 5 秒ごとに 8 回（合計 40 秒。読みの間隔は期限より短い）
+    if path.ends_with("/steady") {
+        if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_secs(5));
+            if s.write_all(b"hello").and_then(|()| s.flush()).is_err() {
+                break;
+            }
+        }
+    }
     // 読みの期限（ソケットに設定した 500 ms）ごとに回り、相手が閉じる（EOF・誤り）まで待つ
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(150) {
@@ -328,6 +342,14 @@ fn b901_h3_stalled_response_body_is_reset() {
         "expected the stream to be reset around the 30 s deadline:\n{}",
         bad.join("\n")
     );
+}
+
+/// 期限より長くかかるが途切れない応答は、HTTP/1.1・HTTP/2 と同じく最後まで届く（期限が全体に掛かっていないこと）
+#[test]
+fn b901_h3_steady_response_longer_than_deadline_completes() {
+    let results = run_silent(&["/plain/steady"]);
+    let (_, text, status, failed, _) = &results[0];
+    assert!(*status == Some(200) && !failed, "{text}");
 }
 
 /// (c) 応答を待つ間（5 秒後）にクライアントがストリームを取り消す・接続を閉じると、上流の接続も閉じる
