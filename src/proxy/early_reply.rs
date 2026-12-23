@@ -281,7 +281,7 @@ pub(super) struct ReplyWatch {
 impl ReplyWatch {
     /// 上りが初めて待ってから、可読の待ちを張るまでの猶予。1 秒未満にしない（タイマーが正確な時刻を読むようになる）
     #[cfg(not(veil_poller_epoll))]
-    const ARM_AFTER: Duration = Duration::from_secs(1);
+    const ARM_AFTER: Duration = Duration::ZERO;
 
     /// `enabled` が偽なら何も見ない（早い応答を中継できない要求）
     #[inline]
