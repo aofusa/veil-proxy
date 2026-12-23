@@ -1318,7 +1318,6 @@ pub(crate) fn raw_io_waited() {
 
 /// `poll` で書く経路の [`raw_io_turn_over`] と譲り。`false` なら、呼び出し側は `Poll::Pending` を返す（自分を起こし済み）。
 /// 譲れば `yielded` を真にする（呼び出し側が、譲りの `Pending` を空き待ちの `Pending` と見分けるための印。ここでは読まない）
-#[cfg(any(feature = "http2", feature = "l4-proxy"))]
 #[inline(always)]
 pub(crate) fn raw_io_proceed(yielded: &mut bool, cx: &mut Context<'_>) -> bool {
     if !raw_io_turn_over(cx) {
@@ -2349,7 +2348,6 @@ mod executor_tests {
     }
 
     /// B-908: 譲っている間にほかのタスクが量を使い切っても、譲った後の 1 回は必ず通る。続けて上限まで書けば、また譲る
-    #[cfg(any(feature = "http2", feature = "l4-proxy"))]
     #[test]
     fn b908_a_write_that_yielded_always_goes_through() {
         let mut cx = Context::from_waker(Waker::noop());

@@ -28,11 +28,14 @@ pub(super) struct UploadStall {
 #[cfg(feature = "http2")]
 impl UploadStall {
     /// 1 回の書き込みを待つ。期限を超えて終わらなければ `None`（書き込みの Future は drop されて取り消される。接続は
-    /// 使い回さない）
-    pub(super) async fn bound<F: std::future::Future>(&mut self, write: F) -> Option<F::Output> {
-        let mut write = std::pin::pin!(write);
+    /// 使い回さない）。`async fn` にしない: 引数の Future が、受け取った場所と `pin!` の場所の 2 か所に置かれて、呼び出し側の
+    /// Future が太る。`Unpin` でない書き込みは、呼び出し側で `pin!` して渡す
+    pub(super) fn bound<'a, F: std::future::Future + Unpin + 'a>(
+        &'a mut self,
+        mut write: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + 'a {
         let mut pending_since = None;
-        std::future::poll_fn(|cx| {
+        std::future::poll_fn(move |cx| {
             let waited = pending_since.map(|since| (since, crate::runtime::time::coarse_now()));
             // 期限を過ぎた書き込みは、試す前に打ち切る。reactor の書き込みは poll のたびに send(2) を試すので、期限の
             // タイマーで起きたときに試すと、カーネルが端数を受け付けて次の書き込みで期限を数え直す（2 期間になる）
@@ -41,7 +44,7 @@ impl UploadStall {
                     return std::task::Poll::Ready(None);
                 }
             }
-            if let std::task::Poll::Ready(r) = write.as_mut().poll(cx) {
+            if let std::task::Poll::Ready(r) = std::pin::Pin::new(&mut write).poll(cx) {
                 return std::task::Poll::Ready(Some(r));
             }
             let (since, now) = waited.unwrap_or_else(|| {
@@ -51,7 +54,6 @@ impl UploadStall {
             });
             self.poll_expired(cx, since, now).map(|()| None)
         })
-        .await
     }
 
     fn poll_expired(
@@ -90,6 +92,34 @@ impl UploadStall {
     }
 }
 
+/// [`next_upload_chunk`] の結果
+#[cfg(feature = "http2")]
+pub(super) enum UploadStep {
+    Chunk(Bytes),
+    /// 本文が終わった（か、途中で切れた）
+    End,
+    /// 上流の早い応答か切断が来た
+    EarlyReply,
+}
+
+/// 要求の本文の次の塊を待つ。塊が先に在れば上流は見ず、待つ間だけ上流の早い応答と切断も見る（B-911）
+#[cfg(feature = "http2")]
+pub(super) async fn next_upload_chunk<B: UpstreamSocket>(
+    req_rx: &crate::stream_channel::Receiver<Bytes>,
+    backend: &mut B,
+    watch: &mut ReplyWatch,
+) -> UploadStep {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| match req_rx.poll_recv(cx) {
+        Poll::Ready(Some(chunk)) => Poll::Ready(UploadStep::Chunk(chunk)),
+        Poll::Ready(None) => Poll::Ready(UploadStep::End),
+        Poll::Pending => watch
+            .poll_waiting(backend, cx)
+            .map(|()| UploadStep::EarlyReply),
+    })
+    .await
+}
+
 /// 所有バッファ（`Bytes`）をバックエンドへ全量書き込む（部分書き込みを正しく処理）。
 ///
 /// 共通の `write_all`（io.rs）は単一 `write` 前提で部分書き込み時に誤動作するため、
@@ -102,15 +132,19 @@ pub(super) async fn backend_write_all_bytes<B>(
     backend: &mut B,
     mut buf: Bytes,
     stall: &mut UploadStall,
+    watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent,
+    B: UpstreamSocket,
 {
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
-        let Some((res, returned)) = stall.bound(backend.write(buf)).await else {
-            return Err(io::ErrorKind::TimedOut.into());
+        let (res, returned) = match stall.bound(watch.write(backend, buf)).await {
+            Some(Some(r)) => r,
+            // B-911: 書けない間に、上流の早い応答か切断が来た
+            Some(None) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            None => return Err(io::ErrorKind::TimedOut.into()),
         };
         match res {
             Ok(0) => {
@@ -145,18 +179,19 @@ pub(super) async fn send_backend_chunk<B>(
     backend: &mut B,
     data: Bytes,
     stall: &mut UploadStall,
+    watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent,
+    B: UpstreamSocket,
 {
     if data.is_empty() {
         return Ok(());
     }
     let mut header = Vec::with_capacity(18);
     push_chunk_size_line(&mut header, data.len());
-    backend_write_all_bytes(backend, Bytes::from(header), stall).await?;
-    backend_write_all_bytes(backend, data, stall).await?;
-    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n"), stall).await?;
+    backend_write_all_bytes(backend, Bytes::from(header), stall, watch).await?;
+    backend_write_all_bytes(backend, data, stall, watch).await?;
+    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n"), stall, watch).await?;
     Ok(())
 }
 

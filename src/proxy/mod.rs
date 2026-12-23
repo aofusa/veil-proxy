@@ -84,6 +84,8 @@ mod https;
 use self::https::*;
 // 裏の取り直し（`server::spawn_background_revalidation`）の TLS の上流への接続（F-257）
 pub(crate) use self::https::connect_https_backend_fresh;
+mod early_reply;
+use self::early_reply::*;
 mod transfer;
 pub(crate) use self::transfer::collect_response_body_raw;
 use self::transfer::*;

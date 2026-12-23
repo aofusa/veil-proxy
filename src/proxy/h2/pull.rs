@@ -18,6 +18,8 @@ use std::rc::Rc;
 /// 1 回の写し（数十 µs）の間しかほかのストリームを待たせない大きさ
 pub(super) const PULL_UNIT: usize = 256 * 1024;
 const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
+// B-932: 1 単位で送り切れるファイルは、枠が空いていれば引き取りにせず丸ごと読む
+const _: () = assert!(PULL_UNIT as u64 == cache::STREAM_WHOLE_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
 /// 2 にするのは、1 本がディスクを待つ間に、もう 1 本を進めるため。バイト数でなく数で抑えるのは、バッファの大きさが読む量に

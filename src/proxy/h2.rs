@@ -5229,7 +5229,7 @@ pub(super) async fn h2_sendfile(
     let (info, data, served_at) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return Box::pin(h2_send_open_file(static_route!(), at, info)).await;
+            return h2_open_file_task(static_route!(), at, info).await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5255,7 +5255,7 @@ pub(super) async fn h2_sendfile(
             match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
                 Some(cache::StaticFileOutcome::Open(info)) => {
-                    return Box::pin(h2_send_open_file(static_route!(), idx_at, info)).await;
+                    return h2_open_file_task(static_route!(), idx_at, info).await;
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5323,14 +5323,7 @@ pub(super) async fn h2_sendfile(
             )
         }
         Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
-            return Box::pin(h2_send_open_sibling(
-                static_route!(),
-                sreq,
-                mime_type,
-                sib_info,
-                sib,
-            ))
-            .await;
+            return h2_open_sibling_task(static_route!(), sreq, mime_type, sib_info, sib).await;
         }
         None => build_h2_static_response(
             &sreq,
@@ -5413,6 +5406,32 @@ impl H2StaticRoute<'_> {
             Err(sent) => sent,
         }
     }
+}
+
+/// [`h2_send_open_file`] を箱に入れる。
+///
+/// 呼び出し側に展開させない: 箱へ移す前のフューチャの置き場所が、塊で送らない要求の poll のスタックにも載る（B-932）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_file_task<'a>(
+    route: H2StaticRoute<'a>,
+    served_at: cache::At<'a>,
+    info: cache::CachedFileInfo,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_file(route, served_at, info))
+}
+
+/// [`h2_send_open_sibling`] を箱に入れる（[`h2_open_file_task`] と同じ理由で展開させない）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_sibling_task<'a>(
+    route: H2StaticRoute<'a>,
+    sreq: crate::static_response::StaticRequest<'a>,
+    mime: &'a str,
+    info: cache::CachedFileInfo,
+    sib: cache::precompressed::Sibling,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_sibling(route, sreq, mime, info, sib))
 }
 
 /// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す
@@ -6197,7 +6216,10 @@ pub(super) async fn h2_run_streaming_upload<B>(
     notify: &crate::stream_channel::Notify,
 ) -> (u16, u64, u64)
 where
-    B: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+    B: crate::runtime::io::AsyncReadRent
+        + crate::runtime::io::AsyncWriteRentExt
+        + UpstreamSocket
+        + Unpin,
 {
     // B-245: HEAD への応答は本文を持たない（書く前に判定する）
     let is_head = request_is_head(&request);
@@ -6208,7 +6230,10 @@ where
     // 書けなければ 502。上流が読まずに打ち切ったときは、本文の打ち切りと同じく 504（上流の失敗に数える。B-886）
     // 期限は `write_all` 全体に掛かる（部分書き込みで数え直さない）。見出しで打ち切ったときは、本文の打ち切りと違い、
     // 上流の早い応答は読まずに 504 を返す
-    let failed = match stall.bound(backend.write_all(request)).await {
+    let failed = match stall
+        .bound(std::pin::pin!(backend.write_all(request)))
+        .await
+    {
         Some((res, returned_request)) => {
             request_buf_put(returned_request);
             res.is_err().then_some(502)
@@ -6229,11 +6254,22 @@ where
     // 応答の中継が同じ 502 を返す。残りの本文は読まない（応答の後、接続の側が RST_STREAM(NO_ERROR) で送信を止める）。
     // B-886: 上流が読まなくなって打ち切ったときは、上流がまだ開いているので、応答の最初の読み取りは届いている早い応答の
     // ぶん（`EARLY_REPLY_WAIT`）だけ待つ（無ければ 504。上流の失敗に数える）
+    // B-911: 次の塊と書き込みの空きを待つ間は、上流の早い応答と切断も見て、来たらすぐ抜ける。`watch` は応答の中継の間も持つ
+    // （io_uring の可読の待ちは、応答が届けば終わる。先に落とすと取り消しの SQE とシステムコールが要る）
     let mut head_wait = READ_TIMEOUT;
+    let mut watch = ReplyWatch::new(true);
     'upload: {
-        while let Some(chunk) = req_rx.recv().await {
+        loop {
+            let chunk = match next_upload_chunk(req_rx, backend, &mut watch).await {
+                UploadStep::Chunk(chunk) => chunk,
+                UploadStep::End => break,
+                UploadStep::EarlyReply => {
+                    head_wait = crate::pool::EARLY_REPLY_WAIT;
+                    break 'upload;
+                }
+            };
             req_size = req_size.saturating_add(chunk.len() as u64);
-            if let Err(e) = send_backend_chunk(backend, chunk, &mut stall).await {
+            if let Err(e) = send_backend_chunk(backend, chunk, &mut stall, &mut watch).await {
                 if e.kind() == io::ErrorKind::TimedOut {
                     head_wait = crate::pool::EARLY_REPLY_WAIT;
                 }
@@ -6248,12 +6284,13 @@ where
         }
         // 終端チャンク。書けなくても応答は読む（B-851）。
         let last = Bytes::from_static(b"0\r\n\r\n");
-        if let Err(e) = backend_write_all_bytes(backend, last, &mut stall).await {
+        if let Err(e) = backend_write_all_bytes(backend, last, &mut stall, &mut watch).await {
             if e.kind() == io::ErrorKind::TimedOut {
                 head_wait = crate::pool::EARLY_REPLY_WAIT;
             }
         }
     }
+    watch.end_upload();
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
     let (status, sent, _reusable) = h2_relay_backend_response(
