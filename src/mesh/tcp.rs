@@ -179,7 +179,7 @@ macro_rules! tls_relay_io {
         }
         #[inline]
         fn fill_ready(&mut self) -> io::Result<bool> {
-            self.fill_plaintext_nonblocking()
+            self.fill_plaintext_nonblocking().or(Ok(true))
         }
         fn read_now(&mut self, mut buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
             // kTLS へ移る前に rustls が復号した分も、ここで返す
