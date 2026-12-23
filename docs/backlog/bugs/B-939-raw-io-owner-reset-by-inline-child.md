@@ -16,7 +16,8 @@ io_uring: B-937 の「同じタスクが続けて書いた量で譲る」は、�
 変えていない。
 
 1. その場の最初の poll（`spawn_body_and_poll`）に、別の vtable（`INLINE_WAKER_VTABLE`）の Waker を渡す。データ（番号 + 世代）と起こし方は
-   同じで、番地だけが「ほかのタスクの poll の中で走っている」の印になる。2 回目からの poll は普段の Waker。
+   同じで、番地だけが「ほかのタスクの poll の中で走っている」の印になる。印はその poll の `cx` の Waker そのものだけに付き、複製と
+   2 回目からの poll は普段の Waker。
 2. `raw_io_turn_over` で印が違う時、書き手の vtable がそれで、かつ印のタスクが poll の途中（`raw_io_nested`: スロットの世代が合い、本体が
    取り出されている）なら、印も量も替えない = 子（孫も）の書いた分は親の量に入る。
 3. 続けて 2 MiB に届いた時（`raw_io_limit`）、量を 0 に戻すのは書き手が印のタスクの時だけ。子が踏んだら子が譲り、親も次の書き込みで
@@ -37,15 +38,34 @@ io_uring: B-937 の「同じタスクが続けて書いた量で譲る」は、�
 
 ### `will_wake` に頼る所
 
-最初の poll と次の poll の Waker は `will_wake` が偽になる。`runtime/offload.rs`・`file_reads.rs`・`http3_stream.rs`・`tokio/waker.rs`・
-`tokio/task.rs` は偽なら新しい Waker へ置き換えるだけ。`wasm/instance_pool.rs` と `tokio/net` の待ちの列は同じタスクが 2 つ並び得るが、
-2 度目の起こしは実行可能の列に積まれない（`scheduled`）。起こしを失う所は無い。
+待ちに保存した複製は、次の poll の Waker と `will_wake` が真になる（B-939 の前と同じ）。最初の poll で待つ HTTP/2・HTTP/3 のハンドラも、
+tokio 互換の包んだ Waker（`poll_with_safe_waker`）を次の poll で使い回す。
+
+1 巡目の形は複製にも印を残していて、ここが偽になり、そのハンドラの要求ごとに `Arc` の確保と `current_injector` のロックが 1 回ずつ
+増えていた（独立の見直しの指摘。「登録し直しが 1 回増えるだけ」という 1 巡目の説明は誤り）。複製を普段の Waker にして直した。
+
+残るのは、その場の最初の poll の中で同じフューチャが 2 度 poll される形だけ（持った複製と `cx` が合わず、置き直す）。
+`poll_with_safe_waker` がその形で 2 度呼ばれる所は、今は無い（コードの読み）:
+
+- `api::dispatch::call` は呼ぶごとに新しい入れ物を使う。溜めた本文の経路（HTTP/2・HTTP/3）は、そのまま `await` する。
+- `h2_api_handler` の本文を流す経路は、`select` の中継の側が先に終わると、同じ poll の中でハンドラをもう 1 度 poll する。その場の最初の
+  poll では、本文のチャネルは空で、送る側は `h2_spawn_for_request` が持ったままなので、中継は終わらない。
+- HTTP/3 の本文を流す経路（`h3_api_stream_task`）・HTTP/1.1・`tokio::spawn` は、その場の poll を受けない（普段の `spawn`）。
+
+### 残り（B-947）
+
+ハンドラが `api::client` でアイドルな HTTP/1.1 の TLS の上流へ書く時、`cx` は tokio 互換の包んだ Waker（vtable が別で、データは `Arc` の
+番地）なので、印が替わって親の量が 0 に戻る。直しの前と同じ動きで、退行ではない。戻る回数はアイドルな接続の数までで、限りが在る。
+包んだ Waker から元のタスクを取り出す形は別の設計になるので、B-947 に分けた。
 
 ### 見送った案
 
 - 実行器が poll ごとに番の通し番号を進め、量を番ごとに数える案。どの合成でも正確で、書き込みの側は軽くなるが、生の書き込みを使わない
   経路（平文・kTLS）の全部の poll に 1 命令を足すので採らない。実行器の物でない Waker の子が 2 つ以上、生の書き込みをする合成を足す
   ことになったら、測って見直す。
+- 印の vtable をやめ、「書き手が実行器の Waker で、印のタスクが poll の途中」だけで決める案。poll の途中のタスクの中で実行器の輪が
+  もう 1 度回る形（入れ子の `block_on`）が在ると、2 度目以降の poll を受けるタスクが、上限に届いた後ずっと譲らされる。
+- 「その場の最初の poll の中のタスク」をスレッドローカルに置く案。`spawn_inline_with` ごとに書き込みが 2 回増える。
 - 実行可能の列の先頭が 2 回続けて同じなら譲る案。接続が 2 本ほどのワーカーで余分に譲る（B-937 が直した費用が戻る）。
 
 ## 試験
@@ -57,11 +77,34 @@ io_uring: B-937 の「同じタスクが続けて書いた量で譲る」は、�
 - `b939_children_finish_when_the_parent_never_writes_again`: 上限の後に親が書かなくても、子 8 つが決まった poll の回数で終わる。
 - `b939_a_stale_owner_is_replaced_by_an_inline_child`: 印のタスクが poll の途中でなければ（終わった・残っている）、置き直す。
 - `b939_a_foreign_waker_still_starts_its_own_run`: `Waker::noop()` の書き手は、スロット 0 が poll の途中でもそうでなくても進む。
-- `b939_the_inline_waker_keeps_its_mark_and_wakes_the_task`: 複製も同じ vtable で、起こす相手は同じ。
+- `b939_a_copy_of_the_inline_waker_is_the_waker_of_the_next_poll`: 複製は普段の vtable で、次の poll の Waker と `will_wake` が真。
+  起こしは届く。
+
+単体（`tokio::waker`。両バックエンド。`tokio-compat` の組だけ）:
+
+- `b939_the_poll_after_an_inline_poll_reuses_the_safe_waker`: 最初の poll で待ったフューチャの次の poll が、同じ包んだ Waker を受ける。
 
 ## 確かめ（dev-check）
 
-ソースは 4131c4b0（変異はこれに 1 か所だけ手を入れた物）。
+### 2 巡目（複製を普段の Waker にした後）
+
+ソースは 2e3dfd9f（変異はこれに 1 か所だけ手を入れた物）。
+
+| 何を | 番号 | 結果 |
+|---|---|---|
+| build（`full`） | 51428563548 | 緑 |
+| 単体 `b939_`・`b937_`・`b908_` × 20（`full`） | 51428569335 | 緑（19 件 × 20） |
+| 単体の全部（`full`） | 51428996954 | 緑（2147 件） |
+| 単体 `b939_` × 20（`full,api`。`tokio::waker` の試験を含む） | 51429007566 | 緑（7 件 × 20） |
+| 単体 `b939_` × 20（`full,api,epoll`。当たるのは `tokio::waker` の試験だけ） | 51431226252 | 緑（1 件 × 20） |
+| E2E の全部（`full`） | 51429517848 | 緑 |
+| clippy `full`（stable・1.96.0） | 51429940515・51430392711 | 緑 |
+| clippy `http2`（既定の feature なし）・`full,api` | 51430186825・51430913274 | 緑 |
+| 変異: 複製を印つきへ戻す（`probe/b939r2-mut-clone`。`full,api`） | 51429509699 | 単体が赤 2 件（`b939_the_poll_after_…` が「the second poll wrapped the waker again」、`b939_a_copy_of_the_inline_waker_…` が複製の vtable の断言） |
+
+### 1 巡目（複製にも印を残していた形）
+
+ソースは 4131c4b0（変異はこれに 1 か所だけ手を入れた物）。変異 i〜iii は、2 巡目で動きが変わらないので取り直していない。
 
 | 何を | 番号 | 結果 |
 |---|---|---|
@@ -78,7 +121,7 @@ io_uring: B-937 の「同じタスクが続けて書いた量で譲る」は、�
 | doc（`full,api`） | 51425081546 | 緑 |
 | 変異 i: 印のタスクが poll の途中かの確かめを外す（`probe/b939-mut-i-nocheck`） | 51420417838 | 単体が赤 5 件（`b939_an_inline_child_…` が親の量「left: 69632 right: 2158592」ほか） |
 | 変異 ii: 届いたらいつも量を戻す（`probe/b939-mut-ii-alwaysreset`） | 51420452914 | 単体が赤 2 件（`b939_a_child_at_the_limit_…` が「the child reset the run」ほか） |
-| 変異 iii: その場の poll にも普段の Waker（`probe/b939-mut-iii-plainwaker`） | 51420862265 | 単体が赤 6 件（変異 i の 5 件と、`b939_the_inline_waker_…`） |
+| 変異 iii: その場の poll にも普段の Waker（`probe/b939-mut-iii-plainwaker`） | 51420862265 | 単体が赤 6 件（変異 i の 5 件と、今の `b939_a_copy_of_the_inline_waker_…`） |
 
 ## 確かめていないこと
 
