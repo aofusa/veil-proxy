@@ -306,7 +306,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10); // バックエンド
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);   // Keep-Aliveアイドルタイムアウト
 ```
 
-> **注意**: ルートごとのセキュリティ設定で `client_body_timeout_secs` や `backend_connect_timeout_secs` を設定することで、一部のタイムアウトはconfig.tomlから個別に調整可能です。要求のヘッダはリスナーの読み込みタイムアウト（`READ_TIMEOUT`）で抑えます（ルートの `client_header_timeout_secs` は使われません）。`WRITE_TIMEOUT` は HTTP/2・HTTP/3 にも効きます。ソケットへの書き込みが進まない HTTP/2 の接続は 30〜60 秒で閉じ、フロー制御のクレジットを出さなくなったストリームは 30 秒進まなければリセットします（応答を溜めるルートは `[route.buffering] client_write_timeout_secs`）。
+> **注意**: ルートごとのセキュリティ設定で `client_body_timeout_secs` や `backend_connect_timeout_secs` を設定することで、一部のタイムアウトはconfig.tomlから個別に調整可能です。要求のヘッダはリスナーの読み込みタイムアウト（`READ_TIMEOUT`）で抑えます（ルートの `client_header_timeout_secs` は使われません）。`WRITE_TIMEOUT` は HTTP/2・HTTP/3 にも効きます。ソケットへの書き込みが進まない HTTP/2 の接続は 30〜60 秒で閉じ、フロー制御のクレジットを出さなくなったストリームは 30 秒進まなければリセットします（応答を溜めるルートは `[route.buffering] client_write_timeout_secs`）。HTTP/3 で受けて HTTP/1.1 のバックエンドへ中継する要求では、要求を送り終えてから 30 秒以内に応答の見出しがそろわなければ `504` を返し、その後は本文が 30 秒進まなければストリームをリセットします（進んでいる応答は、全体の長さでは打ち切りません）。バックエンドが要求を 30 秒受け取らないときも同じです。クライアントが要求を取り消すと、バックエンドへの接続も約 1 秒以内に閉じます。
 
 ### バッファプール設定
 

@@ -56,6 +56,17 @@ fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
     {
         return;
     }
+    // 見出しを 3 秒ごとに 1 バイトずつ、終わらせずに送り続ける
+    if path.ends_with("/trickle") {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nX-Slow: ");
+        let start = Instant::now();
+        while start.elapsed() < CLIENT_WAIT {
+            std::thread::sleep(Duration::from_secs(3));
+            if s.write_all(b"a").and_then(|()| s.flush()).is_err() {
+                break;
+            }
+        }
+    }
     // 見出しだけを読んで本文を読まない。クライアントが期限の応答を受けた後で読み始める（相手が閉じていれば、残りの後に
     // EOF か誤りになる）
     if path.ends_with("/stuck") {
@@ -350,6 +361,12 @@ fn b901_h3_silent_plain_upstream_gets_504() {
 #[test]
 fn b901_h3_silent_tls_upstream_gets_504() {
     assert_504(run_silent(&["/tls/silent"]));
+}
+
+/// 見出しを 1 バイトずつ送る上流: 見出しの全体が期限の内にそろわなければ 504（流す経路・溜める経路）
+#[test]
+fn b901_h3_trickled_response_head_gets_504() {
+    assert_504(run_silent(&["/plain/trickle", "/buf/trickle"]));
 }
 
 /// (a) 黙った上流（溜める経路）
