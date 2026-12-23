@@ -843,4 +843,41 @@ mod nocache_file_info_tests {
             }
         }
     }
+
+    /// B-948: キャッシュの無いビルドでも、帯のファイルの事前圧縮の兄弟は、開くのと同じ仕事の中で探す
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b948_siblings_are_looked_up_in_the_same_job_without_cache() {
+        use crate::config::AcceptedEncoding::{Brotli, Gzip};
+        use crate::static_response::BodyNeed;
+        let dir = tempfile::tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let write = |name: &str, len: usize| {
+            std::fs::write(dir.path().join(name), vec![b'n'; len]).unwrap();
+        };
+        write("f.js", 100 * 1024);
+        let cfg = StaticContentCacheConfig::default();
+        let open = || {
+            let need = BodyNeed::UnlessSibling([Some(Brotli), Some(Gzip), None]);
+            let f = open_static_file(At::new(&root, "f.js"), None, &cfg, || need);
+            futures::executor::block_on(f).unwrap()
+        };
+        let StaticFileOutcome::Alone(_, data) = open() else {
+            panic!("there is no sibling");
+        };
+        assert_eq!(data.len(), 100 * 1024);
+        for (len, whole) in [(1000, true), (100 * 1024, true), (256 * 1024 + 1, false)] {
+            write("f.js.gz", len);
+            let StaticFileOutcome::Sibling(info, found) = open() else {
+                panic!("the sibling is found");
+            };
+            assert!(info.shared_file().is_some());
+            assert_eq!(found.encoding, Gzip);
+            assert_eq!(found.file.file_size, len as u64);
+            assert_eq!(found.data.as_ref().map(|d| d.len()), whole.then_some(len));
+            assert_eq!(found.file.shared_file().is_some(), !whole);
+        }
+    }
 }
