@@ -433,7 +433,7 @@ async fn read_tls<C: RelayClient>(
     mut buf: Vec<u8>,
 ) -> BufResult<usize, Vec<u8>> {
     loop {
-        if !client.borrow_mut().take_unread() && !more {
+        if !more {
             wait_readable(readable).await;
         }
         // reactor の可読の待ちは、可読なら予算を数えずにその場で終わる。平文の出ない読み・フィルタが捨てた周が続く間も
