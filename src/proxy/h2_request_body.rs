@@ -12,11 +12,14 @@ use super::*;
 ///
 /// タイマーは書き込みごとに張らず、要求に 1 つだけ持つ（書き込みが初めて待ったときに張る）。満了したときに、いまの
 /// 書き込みが待ち始めてからの時間を見て、残りで張り直す（`src/l4/tls_relay.rs` の `relay` と同じ）。その場で終わる
-/// 書き込みは時計もタイマーも触らない。待った書き込みは粗い時計を 1 回読む。
+/// 書き込みは時計もタイマーも触らない。待った書き込みは、poll ごとに粗い時計を読んで比べるだけで、満了の時刻より前は
+/// タイマーを poll しない（`Sleep::poll` は poll のたびに Waker を複製して登録し直す）。タイマーに登録した Waker は
+/// 張り直しまで使い続けるので、1 つの `UploadStall` は Waker が変わらない 1 つのタスクからだけ使う
 #[cfg(feature = "http2")]
 #[derive(Default)]
 pub(super) struct UploadStall {
-    sleep: Option<crate::runtime::time::Sleep>,
+    /// 張ってあるタイマーと、その満了の時刻
+    sleep: Option<(crate::runtime::time::Sleep, std::time::Instant)>,
 }
 
 #[cfg(feature = "http2")]
@@ -27,11 +30,23 @@ impl UploadStall {
         let mut write = std::pin::pin!(write);
         let mut pending_since = None;
         std::future::poll_fn(|cx| {
+            let waited = pending_since.map(|since| (since, crate::runtime::time::coarse_now()));
+            // 期限を過ぎた書き込みは、試す前に打ち切る。reactor の書き込みは poll のたびに send(2) を試すので、期限の
+            // タイマーで起きたときに試すと、カーネルが端数を受け付けて次の書き込みで期限を数え直す（2 期間になる）
+            if let Some((since, now)) = waited {
+                if now.saturating_duration_since(since) >= WRITE_TIMEOUT {
+                    return std::task::Poll::Ready(None);
+                }
+            }
             if let std::task::Poll::Ready(r) = write.as_mut().poll(cx) {
                 return std::task::Poll::Ready(Some(r));
             }
-            let since = *pending_since.get_or_insert_with(crate::runtime::time::coarse_now);
-            self.poll_expired(cx, since).map(|()| None)
+            let (since, now) = waited.unwrap_or_else(|| {
+                let now = crate::runtime::time::coarse_now();
+                pending_since = Some(now);
+                (now, now)
+            });
+            self.poll_expired(cx, since, now).map(|()| None)
         })
         .await
     }
@@ -40,19 +55,27 @@ impl UploadStall {
         &mut self,
         cx: &mut std::task::Context<'_>,
         since: std::time::Instant,
+        now: std::time::Instant,
     ) -> std::task::Poll<()> {
         use std::future::Future;
+        // 満了の時刻より前は、登録済みのタイマーが同じタスクを起こす
+        if matches!(self.sleep, Some((_, until)) if now < until) {
+            return std::task::Poll::Pending;
+        }
         loop {
-            let sleep = self
-                .sleep
-                .get_or_insert_with(|| crate::runtime::time::sleep(WRITE_TIMEOUT));
+            let (sleep, _) = self.sleep.get_or_insert_with(|| {
+                (
+                    crate::runtime::time::sleep(WRITE_TIMEOUT),
+                    now + WRITE_TIMEOUT,
+                )
+            });
             if std::pin::Pin::new(sleep).poll(cx).is_pending() {
                 return std::task::Poll::Pending;
             }
-            let idle = crate::runtime::time::coarse_now().saturating_duration_since(since);
+            let idle = now.saturating_duration_since(since);
             match WRITE_TIMEOUT.checked_sub(idle) {
                 Some(rest) if !rest.is_zero() => {
-                    self.sleep = Some(crate::runtime::time::sleep(rest))
+                    self.sleep = Some((crate::runtime::time::sleep(rest), now + rest))
                 }
                 _ => return std::task::Poll::Ready(()),
             }

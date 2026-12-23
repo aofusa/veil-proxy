@@ -20,6 +20,8 @@ const STALL_BODY: usize = 16 * 1024 * 1024;
 const SLOW_BODY: usize = 8 * 1024 * 1024;
 /// 遅い上流が 100 ミリ秒ごとに読む量
 const SLOW_RATE: usize = 20 * 1024;
+/// 見出しで詰まる行で veil が足す要求ヘッダの値の長さ（veil の送信バッファと上流の受信バッファの和を超える）
+const STALL_HEAD: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -29,6 +31,8 @@ enum Mode {
     Early,
     /// 少しずつ読み、読み切ったら 200
     Slow,
+    /// 要求行の後の見出しを読まず、応答もしない
+    Head,
 }
 
 /// 上流の接続が veil の側から閉じられたか（ケースの名前 → 結果）
@@ -42,7 +46,9 @@ impl<T: Read + Write> ReadWrite for T {}
 fn serve(s: &mut dyn ReadWrite, raw: TcpStream, answered: Answered, closed: Closed) {
     let mut head = Vec::new();
     let mut one = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
+    let mut stop_at_line = false;
+    while !head.ends_with(b"\r\n\r\n") && !(stop_at_line && head.ends_with(b"\r\n")) {
+        stop_at_line = stop_at_line || head.ends_with(b"-head ");
         match s.read(&mut one) {
             Ok(1) => head.push(one[0]),
             _ => return,
@@ -211,10 +217,12 @@ async fn run_row(
         answered.lock().unwrap().insert(case.clone(), true);
         (r, elapsed)
     };
-    // 詰まった後（5 秒）に同じ接続で GET を送る
+    // 詰まった後（5 秒）に同じ接続で GET を送る。見出しで詰まる行のルートは大きいヘッダを足すので、GET は 1 行目の
+    // ルートへ送る
+    let get_group = if mode == Mode::Head { 0 } else { group };
     let get = async {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let req = h2_request(client_tls, port, "GET", &format!("/u{group}/get"), &[]);
+        let req = h2_request(client_tls, port, "GET", &format!("/u{get_group}/get"), &[]);
         let fetch = async {
             let mut c = client.clone().ready().await.map_err(|e| e.to_string())?;
             let (response, _) = c.send_request(req, true).map_err(|e| e.to_string())?;
@@ -247,6 +255,7 @@ fn b886_h2_upload_to_a_stalled_upstream_is_cut_by_the_write_deadline() {
         }
     }
     rows.push((true, false, Mode::Slow));
+    rows.push((true, false, Mode::Head));
     let rows: Vec<Row> = rows
         .into_iter()
         .enumerate()
@@ -258,6 +267,7 @@ fn b886_h2_upload_to_a_stalled_upstream_is_cut_by_the_write_deadline() {
                     Mode::Silent => "silent",
                     Mode::Early => "early",
                     Mode::Slow => "slow",
+                    Mode::Head => "head",
                 }
             ),
             client_tls,
@@ -296,6 +306,12 @@ upstream = "b886u{i}"
 max_request_body_size = 268435456
 "#
         ));
+        if row.mode == Mode::Head {
+            config.push_str(&format!(
+                "add_request_headers = {{ \"x-stall\" = \"{}\" }}\n",
+                "a".repeat(STALL_HEAD)
+            ));
+        }
     }
     let veil = spawn_config(dir.path(), ports, &config);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -338,7 +354,9 @@ max_request_body_size = 268435456
         ));
         let closed = closed.lock().unwrap().get(&row.case).copied();
         let ok = match row.mode {
-            Mode::Silent => matches!(post, Ok((504, _))) && opened && closed == Some(true),
+            Mode::Silent | Mode::Head => {
+                matches!(post, Ok((504, _))) && opened && closed == Some(true)
+            }
             Mode::Early => {
                 matches!(post, Ok((413, b)) if b == "early") && !opened && closed == Some(true)
             }
@@ -348,15 +366,9 @@ max_request_body_size = 268435456
                     && *elapsed > Duration::from_secs(32)
             }
         };
-        // 期限は 30 秒。早すぎる打ち切りと、遅すぎる打ち切りを落とす。reactor は満了で起きた時に書き込みをもう一度
-        // 試すので、カーネルが少しでも受け付けると（進みがあったので）もう 1 期間待つ
-        let latest = if cfg!(all(target_os = "linux", not(feature = "epoll"))) {
-            45
-        } else {
-            70
-        };
+        // 期限は 30 秒。早すぎる打ち切りと、遅すぎる打ち切りを落とす
         let in_time = row.mode == Mode::Slow
-            || (*elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(latest));
+            || (*elapsed >= Duration::from_secs(29) && *elapsed < Duration::from_secs(45));
         let ok = ok && in_time && *get == Ok(200);
         bad += usize::from(!ok);
         table.push_str(&format!(

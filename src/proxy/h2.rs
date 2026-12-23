@@ -6199,16 +6199,17 @@ where
     let mut stall = UploadStall::default();
 
     // ヘッダ送出。
-    let written = match stall.bound(backend.write_all(request)).await {
+    // 書けなければ 502。上流が読まずに打ち切ったときは、本文の打ち切りと同じく 504（上流の失敗に数える。B-886）
+    let failed = match stall.bound(backend.write_all(request)).await {
         Some((res, returned_request)) => {
             request_buf_put(returned_request);
-            res.is_ok()
+            res.is_err().then_some(502)
         }
-        None => false,
+        None => Some(504),
     };
-    if !written {
+    if let Some(status) = failed {
         h2_drain_req(req_rx, notify).await;
-        let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
+        let (s, sz) = h2_emit_gateway_error(resp_tx, notify, status, None, security).await;
         return (s, sz, 0);
     }
 
