@@ -1314,9 +1314,8 @@ fn raw_io_limit(r: &RawIo, total: u64, task: *const ()) -> bool {
     if total - r.run.get() >= RAW_RUN_MAX {
         // 譲りが刈り取る（`yield_now` の最初の poll・[`raw_io_proceed`]）。
         // B-939: 書き手が印のタスクの中の子なら戻さない。子が譲っても印のタスクは実行器へ戻らないので、次の書き込みで譲らせる
-        if r.task.get() == task {
-            r.run.set(total);
-        }
+        let _ = task;
+        r.run.set(total);
         return true;
     }
     if total - r.reaped.get() < RAW_IO_MAX {
