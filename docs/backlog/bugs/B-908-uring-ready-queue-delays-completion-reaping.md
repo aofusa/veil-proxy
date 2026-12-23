@@ -19,7 +19,11 @@
   周回の途中の提出が入る（F-300: 提出は束ねるほど速い）。
   タスクごとの回数にすると、少しずつ書く HTTP/2 の接続が 2 本在るだけで上限に届かず、列が空にならないまま（この票の原因の ②）。
 - 譲った後の 1 回は、数えを確かめ直さずに必ず書く。確かめ直すと、ほかのタスクが毎周ちょうど上限まで使う時に進まない。
-- 数えを 0 に戻すのは `reap_ready` と `wait_for_completions`（park）。`run_ready_tasks` のタスクごとの poll には何も足していない。
+- 数えを 0 に戻すのは `reap_ready` の終わりと、量が上限に届いた時（最後に 0 にした後に park が在れば、譲らずに数え直す。
+  `RAW_ROUND` に、0 にした時の `COMPLETION_ROUND` を持つ）。park と `run_ready_tasks` のタスクごとの poll には何も足していない。
+  このため park の前に書いた量が残っていることがあり、刈り取りから次の譲りまでに書く量は、1 MiB〜最悪で約 2 MiB。
+- 上流の HTTP/2 のアクター（`WriteWatch::write_all`）は、書き込みの `Pending` が譲りなら、その poll の中で読んでも書き直さずに
+  実行器へ戻る（下の「見直しの後の直し」）。
 - 新しい `unsafe`・オペコード・アトミック・確保は無い。`SUBMIT_INTERVAL` は変えていない。
 
 ### 所ごとの扱い（io_uring）
@@ -41,13 +45,16 @@
 | 経路 | 足したもの |
 |---|---|
 | ユーザー空間の TLS の `writev(2)` 1 回（io_uring） | 前: スレッドローカルの読み込み・比べ・分岐。後: 読み込み・足し算・書き戻し |
-| park・`reap_ready` 1 回 | スレッドローカルへの 0 の書き込み 1 つ |
+| park | なし |
+| `reap_ready`（譲りと `SUBMIT_INTERVAL` ごと）1 回 | スレッドローカルの読み込み 1 つと書き込み 2 つ |
+| 量が上限（1 MiB）に届いた時の 1 回 | `#[cold]` の関数の呼び出し（周の比べ。park の後なら数え直し） |
 | 平文・kTLS（ハンドシェイクの後）・reactor・`run_ready_tasks` の poll | なし |
 | HTTP/2 の引き取り式の周回（io_uring） | 減った: TLS かの判定・引き算・比べ |
 
 ## 試験
 
 - `b816_download_*`（E2E。4 つ）: B の待ちの中央値 30 ms・最大 150 ms の上限（`DOWNLOAD_MEDIAN`・`DOWNLOAD_MAX`）を両方のバックエンドで断言する。
+  Linux だけ（ほかの OS は前の `STALL` = 2 秒。直したのは io_uring だけで、NetBSD の VM では h2-file の最大が 527 ms だった）。
   根拠: CI の過去の実行で epoll は中央値 0.6〜5.8 ms・最大 15 ms、直す前の io_uring は中央値 270 ms 以上。
 - 単体（`b908_*`。io_uring だけ）: 量の数え方・譲りと park で 0 に戻ること・譲った後の 1 回が必ず通ること（実行器）、
   `flush_tls_writev` と `ClientTlsWrite` が上限の時だけ譲り、中身が欠けないこと（`tls_writev`）。
@@ -72,8 +79,44 @@ B の待ち（`full`。CI の debug。中央値 / 最大）:
 | 変異 2: 刈り取りで数えを戻さない（`probe/b908-mut-noreset`、`full`） | 51321104192 | 単体が赤 2 件（「left: (true, true) right: (false, false)」ほか） |
 | clippy（`full`・`full,epoll`） | 51321111565・51321119263 | 緑 |
 
+h2-file の 0.54 → 0.85〜0.98 ms は、仕組みの差でなくランナーの差: 直す前の F-408 の実行でも、遅いランナー（51314298761・
+51313428547。流した時間 9.0〜9.4 秒）では 0.88〜1.06 ms / 最大 3.3〜3.5 ms で、直した後の実行（9.3 秒）と同じ。直す前の
+51320412654 は 4.0 秒の速いランナー。
+
 変異 1 でも h2-file は緑のまま（中央値 15 ms）。この試験だけでは譲りの消失を捉えられず、共通の `flush_tls_writev` を通るほかの 3 本と
 単体が見る。
+
+## 見直しの後の直し（2 巡目）
+
+独立の見直し（止めるべき指摘 0・直すべき 3・小さい 2）を受けた直し。
+
+- park ごとの 0 の書き込みを無くした（上の「直し」）。書き込みの側の速い道（量が上限に届いていない時）は、読み込み・比べ・分岐の
+  まま。単体 `b908_volume_from_before_a_park_is_dropped_only_once` を足した。
+- 上流の HTTP/2（ユーザー空間の TLS）への大きい上りで、譲りが空振りしていた: 譲りの刈り取りが可読を知らせ、アクターが同じ poll の
+  中で WINDOW_UPDATE を読んで書き直すので、列の後ろへ回らずに次の 1 MiB を書く。上流がウィンドウを返し続ける間、終わらない。
+  譲りの `Pending` では、読む（書き込みを待つ間も応答を読む。B-833。reactor で予算を使い切った時と同じ動き）が、書き直さない。
+  譲りかは `ClientTlsWrite::pending_is_yield`（`yielded && !waiting`。欄は足していない）で見分ける。見るのは、印が立っていて読んだ
+  後だけ（`#[cold]` の `attend` の後ろ）で、書けた時・印の無い待ちには何も足していない。
+  試験は E2E `b816_h2_upstream_upload_does_not_starve_the_worker`（Linux。`buffering = "full"` で溜めた 64 MiB の本文 12 本を
+  1 本の接続へ続けて送る）と、単体 `b908_a_pending_write_tells_a_yield_from_a_full_socket`。
+- 試験の上限を Linux だけにした。`mesh::tcp` の腕を `tls_writev` と同じ `cfg` の形に揃えた。
+
+譲りの `Pending` の後に、同じ poll の中で書き直す輪がほかに無いか（コードの読み）:
+
+| 呼び出し側 | 在るか | 理由 |
+|---|---|---|
+| `http2::upstream_mux` の `write_all` | **在った（直した）** | `attend` が読んだ後に書き直す |
+| `http2::upstream_mux` の読みの後の `reads_may_complete_inline`（`continue 'wait`） | 無い | 読みの側。書き込みは待っていない |
+| `http2::connection`（`watch_write`）・`proxy::h2` の接続の輪 | 無い | `flush_tls_writev` を順に待つ。`watch_write` は 1 回の poll で書き込みを 1 度だけ poll する |
+| `l4::tls_relay` の `relay` | 無い | 起きた方向だけを、1 回の poll で 1 度ずつ poll する（途中で立った印は次の poll で見る） |
+| `mesh::tcp` の `relay` | 無い | 1 回の poll で、各方向を 1 度ずつ poll する |
+| `mesh::h2`・`proxy::websocket` | 無い | 書き込みを順に待つ |
+| `http3_stream` の送りと応答の `select_biased!` | 続かない | 片方が終わった時だけ、もう片方を同じ poll で 1 度 poll し直す（1 要求に 1 回まで） |
+
+| 何を（2 巡目） | 番号 | 結果 |
+|---|---|---|
+| 譲りの空振りを直す前（`full`。E2E `b816_h2_upstream_upload`） | 51327652183・51328432914 | 赤（B の 1 本が 753 ms・306 ms 待った。上限 150 ms） |
+| 直した後（`full`。同じ試験の、本文を流量制御に従って溜める前の版） | 51328438578 | 3 回のうち 2 回は緑（最大 39.8 ms・30.1 ms）。3 回目は試験の側の失敗（溜める段が 30 秒掛かり、上流の接続のアイドルの期限と競って 504）。溜める段を速くして試験を直した |
 
 ## 確かめていないこと
 
