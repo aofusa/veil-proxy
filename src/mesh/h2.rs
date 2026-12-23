@@ -1182,16 +1182,29 @@ async fn to_h1(
         }
         None => sending.await,
     };
-    match sent {
-        Ok(()) => {}
+    // 送りが失敗しても、届いている応答があれば中継する（B-778）。上流の接続は戻さない
+    let mut unsent = false;
+    // 応答
+    let mut rbuf = match sent {
+        Ok(()) => BytesMut::with_capacity(16 * 1024),
         // 上流が途中で切った。本文は宣言した長さに届いていないが、クライアントの誤りではない（B-755。以前は長さを先に見て、
         // 400 を返し上流の失敗に数えなかった）
         Err(Unsent::Upstream) => {
-            picked.end(false, true);
-            out.flag = ResponseFlag::UpstreamConnectionTermination;
-            let lr = LocalReply::new(503, out.flag);
-            out.status = local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
-            return out;
+            let left = limits.as_ref().and_then(|l| l.left(Instant::now()));
+            match Box::pin(super::http1::early_reply(&mut up, left)).await {
+                Some(buf) => {
+                    unsent = true;
+                    buf
+                }
+                None => {
+                    picked.end(false, true);
+                    out.flag = ResponseFlag::UpstreamConnectionTermination;
+                    let lr = LocalReply::new(503, out.flag);
+                    out.status =
+                        local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
+                    return out;
+                }
+            }
         }
         // 宣言より短い・長い本文、途中で切れた本文: 上流の接続は捨てる（プールへ返さない）、クライアントへは 400
         Err(Unsent::Client) => {
@@ -1201,9 +1214,7 @@ async fn to_h1(
             out.status = local_after_filters(tx, notify, f, lr, is_grpc, head_req, &c.hcm).await;
             return out;
         }
-    }
-    // 応答
-    let mut rbuf = BytesMut::with_capacity(16 * 1024);
+    };
     // ここでは再試行しないが、前の試行（HTTP/2 の上流）の後にクラスタの設定が HTTP/1.1 に変わって来ることがある
     let mut left = limits.as_mut().and_then(|l| l.sent(attempt));
     let head = loop {
@@ -1429,7 +1440,7 @@ async fn to_h1(
         }
     }
     picked.end(status >= 500, matches!(status, 502..=504));
-    if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread {
+    if keep && rbuf.is_empty() && (len.is_some() || chunked) && !unread && !unsent {
         upstream::h1_put(picked, up, uses + 1);
     }
     out

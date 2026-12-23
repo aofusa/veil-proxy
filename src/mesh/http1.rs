@@ -28,6 +28,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const RETRY_BODY_LIMIT: usize = 64 * 1024;
 /// 本文の続きが届かないまま待つ上限
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// 上流への本文の送りが失敗した後に、届いている応答を待つ上限（B-778）。失敗した後のソケットは、届いている分か誤りをすぐ返す
+const UNSENT_REPLY_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
@@ -961,6 +963,42 @@ async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io
     }
 }
 
+/// 上流への送りが失敗した後、上流が既に返した最終の応答（200 以上）のヘッダを読む（B-778。本文を読み切る前に 401・413 を
+/// 返して閉じる上流）。返すのは、そのヘッダを先頭にした読み取り済みのバイト列（中間応答は捨てる）。`left` はルートの期限の残り。
+/// 読めなければ（EOF・誤り・時間切れ・壊れたヘッダ）`None`
+#[cold]
+#[inline(never)]
+pub(super) async fn early_reply(up: &mut UpIo, left: Option<(Duration, Over)>) -> Option<BytesMut> {
+    let wait = left.map_or(UNSENT_REPLY_WAIT, |(d, _)| d.min(UNSENT_REPLY_WAIT));
+    let read = async {
+        let mut buf = BytesMut::with_capacity(READ_CHUNK);
+        loop {
+            while let Some(i) = memchr::memmem::find(&buf, b"\r\n\r\n") {
+                let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+                let mut resp = httparse::Response::new(&mut headers);
+                if !matches!(resp.parse(&buf[..i + 4]), Ok(httparse::Status::Complete(_))) {
+                    return None;
+                }
+                match resp.code {
+                    Some(100 | 102..=199) => buf.advance(i + 4),
+                    Some(200..) => return Some(buf),
+                    _ => return None,
+                }
+            }
+            if buf.len() > MAX_HEAD_BYTES {
+                return None;
+            }
+            let b: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+            let (r, b) = up.read(b).await;
+            match r {
+                Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                _ => return None,
+            }
+        }
+    };
+    crate::runtime::timeout(wait, read).await.ok().flatten()
+}
+
 /// 上流への要求ヘッダ部（要求行 + ヘッダ）。
 fn request_head(
     method: &[u8],
@@ -1213,42 +1251,60 @@ where
             },
             None => send.await,
         };
-        if let Err(e) = sent {
-            if let Some((status, flag)) = client_body_fault(&e) {
-                // 下流の本文が不正（B-369）か、途中で終わった（B-755）。途中まで送った上流の接続は捨て、400・408 で
-                // 閉じる（上流の答えが無いので、外れ値検出には成功にも失敗にも数えない）
-                picked.abandon();
-                out.flag = flag;
-                out.keep_alive = false;
-                let lr = f.local_reply(fail(status, flag), is_grpc).await;
-                out.status = lr.status;
-                let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
-                return out;
-            }
-            picked.end(false, true);
-            tried.push(picked.addr);
-            // 再利用した接続が既に切れていた（送信前に気付けない）なら本文を再送できるときだけやり直す
-            if replayable
-                && (reused
-                    || retry
-                        .as_ref()
-                        .is_some_and(|r| r.on_reset || r.on_reset_before_request))
-                && attempt < max_attempts + reused as u32
-            {
-                continue;
-            }
-            ftlog::debug!("[mesh] send to {} failed: {}", picked.addr, e);
-            out.status = 503;
-            out.flag = ResponseFlag::UpstreamConnectionTermination;
-            out.keep_alive = false;
-            let lr = f.local_reply(fail(503, out.flag), is_grpc).await;
-            out.status = lr.status;
-            let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
-            return out;
-        }
-        out.req_bytes = sent.unwrap_or(0);
+        // 送りが失敗しても、届いている応答があれば中継する（B-778）。その後は下流を閉じ、上流の接続は戻さない
+        let mut keep_alive = keep_alive;
+        let mut unsent = false;
         // 応答のヘッダ
-        let mut rbuf = BytesMut::with_capacity(READ_CHUNK);
+        let mut rbuf = match sent {
+            Ok(n) => {
+                out.req_bytes = n;
+                BytesMut::with_capacity(READ_CHUNK)
+            }
+            Err(e) => {
+                if let Some((status, flag)) = client_body_fault(&e) {
+                    // 下流の本文が不正（B-369）か、途中で終わった（B-755）。途中まで送った上流の接続は捨て、400・408 で
+                    // 閉じる（上流の答えが無いので、外れ値検出には成功にも失敗にも数えない）
+                    picked.abandon();
+                    out.flag = flag;
+                    out.keep_alive = false;
+                    let lr = f.local_reply(fail(status, flag), is_grpc).await;
+                    out.status = lr.status;
+                    let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
+                    return out;
+                }
+                // 再利用した接続が既に切れていた（送信前に気付けない）なら本文を再送できるときだけやり直す
+                if replayable
+                    && (reused
+                        || retry
+                            .as_ref()
+                            .is_some_and(|r| r.on_reset || r.on_reset_before_request))
+                    && attempt < max_attempts + reused as u32
+                {
+                    picked.end(false, true);
+                    tried.push(picked.addr);
+                    continue;
+                }
+                ftlog::debug!("[mesh] send to {} failed: {}", picked.addr, e);
+                let left = limits.as_ref().and_then(|l| l.left(Instant::now()));
+                match Box::pin(early_reply(&mut up, left)).await {
+                    Some(buf) => {
+                        keep_alive = false;
+                        unsent = true;
+                        buf
+                    }
+                    None => {
+                        picked.end(false, true);
+                        out.status = 503;
+                        out.flag = ResponseFlag::UpstreamConnectionTermination;
+                        out.keep_alive = false;
+                        let lr = f.local_reply(fail(503, out.flag), is_grpc).await;
+                        out.status = lr.status;
+                        let _ = write_local(io, &lr, is_grpc, head_req, ctx, true).await;
+                        return out;
+                    }
+                }
+            }
+        };
         let per_try = retry.as_ref().and_then(|r| r.per_try_timeout);
         let left = limits.as_mut().and_then(|l| l.sent(attempt));
         let wait = match (per_try, left) {
@@ -1425,7 +1481,7 @@ where
         match body_res {
             Ok(n) => {
                 out.resp_bytes = n;
-                if rh.upstream_keep_alive && rbuf.is_empty() && !skip {
+                if rh.upstream_keep_alive && rbuf.is_empty() && !skip && !unsent {
                     upstream::h1_put(&picked, up, uses + 1);
                 }
             }
@@ -1538,6 +1594,7 @@ where
         + 'static,
 {
     use crate::http2::upstream_mux::UpResp;
+    let mut keep_alive = keep_alive;
     let (mut req_headers, peer_req) =
         l7::upstream_request_headers(ctx, f, headers, again.attempt, false, false);
     if ctx.hcm.linkerd && !matches!(picked.cfg.proto, super::model::UpstreamProto::Http2) {
@@ -1653,28 +1710,26 @@ where
                 }
             }
         };
-        if let Err(e) = sent {
-            // 本文の途中なので終端（END_STREAM）は送らない（`st` を捨てるとリセットになる）。クライアントの側で終わった
-            // 本文は、上流の結果にしない（B-755）
-            let (status, flag) = match client_body_fault(&e) {
-                Some(fault) => {
+        match sent {
+            Ok(()) => st.finish_request(),
+            Err(e) => match client_body_fault(&e) {
+                // クライアントの側で終わった本文は、上流の結果にしない（B-755）。本文の途中なので終端（END_STREAM）は
+                // 送らない（`st` を捨てるとリセットになる）
+                Some((status, flag)) => {
                     picked.abandon();
-                    fault
+                    drop(st);
+                    out.flag = flag;
+                    out.keep_alive = false;
+                    let lr = f.local_reply(LocalReply::new(status, flag), is_grpc).await;
+                    out.status = lr.status;
+                    let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
+                    return H2Result::Done(out);
                 }
-                None => {
-                    picked.end(false, true);
-                    (503, ResponseFlag::UpstreamConnectionTermination)
-                }
-            };
-            drop(st);
-            out.flag = flag;
-            out.keep_alive = false;
-            let lr = f.local_reply(LocalReply::new(status, flag), is_grpc).await;
-            out.status = lr.status;
-            let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
-            return H2Result::Done(out);
+                // 上流がストリームを終えた（B-778）。届いている応答を下の受信で中継する（無ければ 503）。本文を読み残すので
+                // 下流の接続は閉じる
+                None => keep_alive = false,
+            },
         }
-        st.finish_request();
     }
     let left = again.limits.as_mut().and_then(|l| l.sent(again.attempt));
     let mut keep = keep_alive;
