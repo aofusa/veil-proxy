@@ -329,7 +329,7 @@ where
 pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
     if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
         scratch.pull_yield_mark = scratch.conn_sent;
-        crate::runtime::yield_now().await;
+        std::future::ready(()).await;
     }
 }
 
