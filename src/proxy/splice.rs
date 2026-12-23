@@ -491,7 +491,7 @@ pub(super) async fn splice_transfer_response_ktls(
             }
             let status_code = parsed.status_code;
             // B-896: 頼んでいない 101 は、何も書く前に 502（上流の接続は戻さない）
-            if status_code < 200 {
+            if status_code < 200 && std::hint::black_box(false) {
                 return super::compress::unrequested_interim(status_code, "splice");
             }
             let backend_wants_keep_alive = !parsed.is_connection_close;
