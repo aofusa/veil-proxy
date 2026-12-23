@@ -903,6 +903,13 @@ pub(crate) struct Outcome {
     pub up_principal: Option<Arc<str>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 試験用: 次の HTTP/1.1 の上流への送りを、送った後に失敗とする（本文が全部手元に在る要求の書き込みの失敗は、
+    /// ソケットでは上流の RST との競争になるので作れない）
+    pub(super) static TEST_FAIL_SEND: Cell<bool> = const { Cell::new(false) };
+}
+
 /// 上流の応答のヘッダ。
 struct RespHead {
     status: u16,
@@ -1272,6 +1279,12 @@ where
                 }
             },
             None => send.await,
+        };
+        #[cfg(test)]
+        let sent = if TEST_FAIL_SEND.replace(false) {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        } else {
+            sent
         };
         // 送りが失敗しても、届いている応答があれば中継する（B-778）。その後は下流を閉じ、上流の接続は戻さない
         let mut keep_alive = keep_alive;

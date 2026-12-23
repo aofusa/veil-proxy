@@ -1373,6 +1373,8 @@ fn refusing(
     std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
         s.set_read_timeout(Some(WAIT)).unwrap();
+        // Nagle があると、小さい書き込みの直後の応答が送信の列に留まり、未読を残した `close` の RST で捨てられる（届かない）
+        s.set_nodelay(true).unwrap();
         let h2 = matches!(
             early,
             Early::Reset | Early::GoawayClose | Early::GoawayDrain
@@ -1865,4 +1867,117 @@ fn b778_early_401_h2_to_h1() {
 #[test]
 fn b778_early_401_h2_to_h2() {
     check_refused(true, true, "401", false);
+}
+
+/// 早い 503 を返す 1 本目の後は、200 を返し続ける上流（どちらもキープアライブ）
+fn refusing_once() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (i, s) in l.incoming().take(2).enumerate() {
+            let mut s = s.unwrap();
+            std::thread::spawn(move || {
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                let status = if i == 0 { "503 Unavailable" } else { "200 OK" };
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                    if got.ends_with(b"\r\n\r\n") {
+                        got.clear();
+                        if s.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// 早い 5xx を `retry_on` でやり直して成功した要求は、普通の成功と同じ（下流の接続を保ち、上流の接続をプールへ戻す）
+#[test]
+fn b778_retry_after_an_early_response_is_an_ordinary_success() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let retry = Arc::new(RetryPolicy {
+        num_retries: 1,
+        per_try_timeout: None,
+        on_5xx: true,
+        on_gateway_error: false,
+        on_connect_failure: false,
+        on_reset: false,
+        on_refused_stream: false,
+        on_reset_before_request: false,
+        on_retriable_status: false,
+        retriable_status_codes: Vec::new(),
+        grpc_codes: Vec::new(),
+    });
+    let addr = refusing_once();
+    let (ctx, mut states) = mesh_of(&[addr], UpstreamProto::Http1, None, Some(retry));
+    super::http1::TEST_FAIL_SEND.set(true);
+    let got = drive(false, false, ctx, states.remove(0), (), |c| {
+        c.set_read_timeout(Some(WAIT)).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.ends_with(b"\r\n\r\n") {
+            let n = c.read(&mut buf).expect("a response");
+            assert_ne!(n, 0, "closed without a response: {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(got).unwrap()
+    });
+    assert!(
+        !super::http1::TEST_FAIL_SEND.get(),
+        "the send was not failed"
+    );
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    assert!(!got.contains("connection: close"), "{got}");
+    assert_eq!(super::upstream::h1_pooled(), 1, "pooled");
+}
+
+/// 早い応答の後、メッシュは送信の側を先に閉じる: EOF まで読むクライアントは、読み捨ての上限（1 秒）を待たされない
+#[test]
+fn b778_early_response_is_followed_by_eof_at_once() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    // 読み捨ての上限（1 秒）より十分に短い。機械が止まったときだけやり直す
+    crate::test_timing::retry_on_stall(Duration::from_millis(300), || {
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        let (hold, hold_rx) = std::sync::mpsc::channel();
+        let addr = refusing(Early::Linger, "413", true, closed_tx, false, hold_rx);
+        let (ctx, st) = mesh(addr, UpstreamProto::Http1, None);
+        let (got, waited) = drive(false, false, ctx, st, hold, move |c| {
+            c.set_read_timeout(Some(WAIT)).unwrap();
+            let length = PART.len() + LINGER_SEND + REST;
+            let mut first =
+                format!("POST / HTTP/1.1\r\nhost: svc\r\ncontent-length: {length}\r\n\r\n")
+                    .into_bytes();
+            first.extend_from_slice(PART);
+            c.write_all(&first).unwrap();
+            closed.recv_timeout(WAIT).expect("the upstream answers");
+            c.write_all(&vec![b'm'; LINGER_SEND]).unwrap();
+            closed.recv_timeout(WAIT).expect("the upstream closes");
+            let start = Instant::now();
+            // 本文の続きを少し送り（上流への書き込みが失敗する）、送信の側は開けたまま EOF まで読む
+            c.write_all(&vec![b'r'; LINGER_SEND]).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).expect("the response and EOF");
+            (got, start.elapsed())
+        });
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+        assert!(got.ends_with(REFUSED), "{text}");
+        assert!(waited < Duration::from_millis(600), "EOF after {waited:?}");
+    });
 }

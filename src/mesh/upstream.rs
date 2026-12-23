@@ -1010,10 +1010,10 @@ pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
     });
 }
 
-/// このスレッドのプールに在る HTTP/1.1 の接続の数
+/// このスレッドのプールに在る HTTP/1.1 の接続を数えて捨てる（残すとスレッドの終わりに捨てられる）
 #[cfg(test)]
 pub(super) fn h1_pooled() -> usize {
-    H1_POOL.with(|pool| pool.borrow().values().map(Vec::len).sum())
+    H1_POOL.with(|pool| pool.borrow_mut().drain().map(|(_, v)| v.len()).sum())
 }
 
 /// HTTP/2 の多重化接続を得る（空きのある既存の接続か、新しく張る）。
