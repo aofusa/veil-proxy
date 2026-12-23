@@ -25,7 +25,7 @@ use bytes::Bytes;
 
 use super::content_cache::{self, StaticContentCacheConfig};
 use super::file_cache::{self, CachedFileInfo, FileEntry, OpenFileCacheConfig};
-use super::inflight::{charge, read_mode, ReadMode};
+use super::inflight::{charge, read_mode, ReadMode, StreamBudget};
 use super::local::{LocalAccess, ThisThread};
 use super::root::{At, StaticRoot};
 
@@ -33,8 +33,9 @@ use super::root::{At, StaticRoot};
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, Bytes),
-    /// 本体のキャッシュに入らず、塊 1 つ（64 KiB）より大きい通常ファイル: メタデータだけ（本体は読んでいない。必ず開いた
-    /// fd を持つので、呼び出し側はそれから読む。F-408）。`open_static_file` だけが返す
+    /// 本体のキャッシュに入らず、1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている 64 KiB 超の）通常ファイル:
+    /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932）。
+    /// `open_static_file` だけが返す
     Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
@@ -64,29 +65,36 @@ pub async fn get_static_file_with_content(
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
-    get_static_file_in::<_, false>(ThisThread, at, ofc, content_cfg).await
+    // 塊で送らないので、塊で送る配信の枠は使わない
+    get_static_file_in::<_, _, false>(ThisThread, at, ofc, content_cfg, || None).await
 }
 
-/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず塊 1 つ
-/// （64 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。丸ごと読む量の枠は使わない（`Busy` を
-/// 返さない）
+/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず 1 単位
+/// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
+/// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない
 #[cfg(feature = "http2")]
 pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
-    get_static_file_in::<_, true>(ThisThread, at, ofc, content_cfg).await
+    let budget = || Some(super::inflight::worker_stream_budget());
+    get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, budget).await
 }
 
 /// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った
-/// 索引を渡す）
-pub(crate) async fn get_static_file_in<L: LocalAccess, const STREAM: bool>(
+/// 索引を渡す）。`budget` は、塊で送る配信が丸ごと読む枠（要る時だけ、このスレッドで呼ぶ）
+async fn get_static_file_in<L, B, const STREAM: bool>(
     l: L,
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
-) -> Option<StaticFileOutcome> {
+    budget: B,
+) -> Option<StaticFileOutcome>
+where
+    L: LocalAccess,
+    B: Fn() -> Option<StreamBudget>,
+{
     // 本体だけ読み直すときに前のエントリの MIME・検証子を引き継ぐ（作り直さない）
     let mut reuse: Option<file_cache::ReusableFileInfo> = None;
     if let Some(meta) = file_cache::get_file_cache().peek_in(l, at, ofc) {
@@ -111,16 +119,18 @@ pub(crate) async fn get_static_file_in<L: LocalAccess, const STREAM: bool>(
     // F-304: 経路・属性・本体がカーネルのキャッシュにあれば、ワーカーの上でブロックせずに開いて読む（offload の往復と、
     // HTTP/3 で応答が 1 周回遅れるのを無くす）。ディスクを待つときだけ下の offload で読む
     #[cfg(target_os = "linux")]
-    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd);
+    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd, &budget);
     #[cfg(not(target_os = "linux"))]
     let on_worker: Option<Option<Loaded>> = None;
     let loaded = match on_worker {
         Some(loaded) => loaded,
         None => {
             let (root, rel) = at.owned();
+            // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
+            let budget = if STREAM { budget() } else { None };
             // offload 専用ワーカースレッド内で開いて読む（イベントループをブロックしない）
             let loaded = crate::runtime::offload::offload(move || {
-                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd)
+                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd, budget)
             })
             .await;
             loaded
@@ -134,13 +144,17 @@ pub(crate) async fn get_static_file_in<L: LocalAccess, const STREAM: bool>(
             meta.set_stamp(meta_stamp);
             let version = meta.version();
             let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
-            content_cache::insert_bytes_stamped(
-                at,
-                data.clone(),
-                content_cfg,
-                content_stamp,
-                version,
-            );
+            // 入らない大きさ・無効なキャッシュには渡さない（`Vec` から作った `Bytes` は、最初の複製が参照カウントを確保する。
+            // B-932）
+            if data.len() as u64 <= limit {
+                content_cache::insert_bytes_stamped(
+                    at,
+                    data.clone(),
+                    content_cfg,
+                    content_stamp,
+                    version,
+                );
+            }
             Some(StaticFileOutcome::File(meta, data))
         }
         Loaded::Open(mut meta) => {
@@ -179,9 +193,11 @@ fn open_and_read<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
+    budget: Option<StreamBudget>,
 ) -> Option<Loaded> {
     let (file, meta) = root.open_file(rel).ok()?;
-    finish::<STREAM>(rel, file, meta, prev, cache_limit, keep_fd)
+    let mode = |len| read_mode::<STREAM>(len, cache_limit, || budget);
+    finish(rel, file, meta, prev, mode, keep_fd)
 }
 
 /// [`open_and_read`] をワーカーの上で行う（F-304）。経路と属性（`openat2(RESOLVE_CACHED)` と `statx`）と本体
@@ -193,6 +209,7 @@ fn open_and_read_cached<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
+    budget: impl FnOnce() -> Option<StreamBudget>,
 ) -> Option<Option<Loaded>> {
     let (file, st) = match at.root.open_cached(at.rel)? {
         Ok(v) => v,
@@ -204,7 +221,7 @@ fn open_and_read_cached<const STREAM: bool>(
         return Some(Some(Loaded::Directory(info)));
     }
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する（読めずに offload へ回すときは予約を戻す）
-    let reserved = match read_mode::<STREAM>(st.len, cache_limit) {
+    let reserved = match read_mode::<STREAM>(st.len, cache_limit, budget) {
         ReadMode::Whole(reserved) => reserved,
         ReadMode::Open => {
             let fd = prev
@@ -229,12 +246,12 @@ fn open_and_read_cached<const STREAM: bool>(
 }
 
 /// open+fstat 直後・本体を読む前にディレクトリ判定を行い、問題なければ本体を読み込む
-fn finish<const STREAM: bool>(
+fn finish(
     rel: &str,
     mut file: std::fs::File,
     meta: std::fs::Metadata,
     prev: Option<&file_cache::ReusableFileInfo>,
-    cache_limit: u64,
+    mode: impl FnOnce(u64) -> ReadMode,
     keep_fd: bool,
 ) -> Option<Loaded> {
     let mut info = FileEntry::from_open_metadata(rel, &meta, prev);
@@ -243,7 +260,7 @@ fn finish<const STREAM: bool>(
     }
 
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
-    let reserved = match read_mode::<STREAM>(meta.len(), cache_limit) {
+    let reserved = match mode(meta.len()) {
         ReadMode::Whole(reserved) => reserved,
         ReadMode::Open => {
             let fd = prev
@@ -397,6 +414,53 @@ mod tests {
         let first = get("unit1.bin", &on, Some(&ofc));
         assert!(first.is_err());
         assert_eq!(first, get("unit1.bin", &on, Some(&ofc)));
+    }
+
+    /// B-932: 枠が尽きている間、64 KiB を超えるファイルは `Busy` でなく開いた fd で返る。抱えていた本文を落とすと、次は本体で
+    /// 返る。ワーカーの上で読む道（Linux）と offload の道の両方を通す
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b932_an_exhausted_budget_opens_the_file_until_a_body_is_dropped() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static C: AtomicU64 = AtomicU64::new(0);
+        const LEN: usize = 200 * 1024;
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "band.bin", &vec![7u8; LEN]);
+        let mut off = test_content_cfg();
+        off.enabled = false;
+        let budget = || Some((&C, LEN as u64 + 1));
+        // 本体か、開いた fd だけか
+        let get = || {
+            block_on_fresh_thread(|| {
+                let at = At::new(&root, "band.bin");
+                let f = get_static_file_in::<_, _, true>(ThisThread, at, None, &off, budget);
+                match futures::executor::block_on(f).unwrap() {
+                    StaticFileOutcome::File(_, data) => Some(data),
+                    StaticFileOutcome::Open(info) => {
+                        assert!(info.shared_file().is_some());
+                        None
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            })
+        };
+        let held = get().expect("the budget is free");
+        assert_eq!(held.len(), LEN);
+        assert_eq!(C.load(Ordering::Relaxed), LEN as u64);
+        assert!(get().is_none(), "the budget is used up");
+        drop(held);
+        assert_eq!(C.load(Ordering::Relaxed), 0);
+        assert!(get().is_some(), "the budget came back");
+
+        let blocking = || {
+            open_and_read::<true>(&root, "band.bin", None, 0, false, budget())
+                .expect("the file opens")
+        };
+        let held = blocking();
+        assert!(matches!(&held, Loaded::File(_, d) if d.len() == LEN));
+        assert!(matches!(blocking(), Loaded::Open(_)));
+        drop(held);
+        assert!(matches!(blocking(), Loaded::File(..)));
     }
 
     fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {
