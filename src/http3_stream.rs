@@ -370,7 +370,10 @@ impl TlsBackend {
                 return (Ok(n), buf);
             }
 
-            // 暗号文を生ソケットから読み rustls へ供給する。
+            // 暗号文を生ソケットから読み rustls へ供給する。生の読みは待たないので、reactor は読む前に協調の予算で数える
+            // （B-816・B-881）
+            #[cfg(veil_rt_reactor)]
+            crate::tls_writev::CoopTick.await;
             let mut cipher = self.read_scratch.take();
             match raw_fd_read(fd, &mut cipher) {
                 Ok(0) => {
@@ -378,6 +381,9 @@ impl TlsBackend {
                     return (Ok(0), buf); // EOF（close_notify なしも HTTP/1.1 では正常終了扱い）
                 }
                 Ok(n) => {
+                    // この読みで平文が出なかったか（最初の周の前は空。輪の先頭で全部返している）
+                    #[cfg(veil_rt_uring)]
+                    let mut quiet = true;
                     let res = {
                         let mut conn = cell.borrow_mut();
                         let mut consumed = 0;
@@ -410,12 +416,29 @@ impl TlsBackend {
                             // close_notify を受けたかの印（F-282: EOF で区切る応答の完了の判定に使う）も、ここで立つ
                             let mut d = self.drained.borrow_mut();
                             drain_plaintext(&mut d, &self.close_notify, &mut conn.reader());
+                            #[cfg(veil_rt_uring)]
+                            {
+                                quiet = d.is_empty();
+                            }
                         }
                         err
                     };
                     self.read_scratch.replace(cipher);
                     if let Some(e) = res {
                         return (Err(e), buf);
+                    }
+                    // B-881: 平文の出ないレコード（KeyUpdate・空のデータ）が途切れずに届く間も、読むたびに実行器へ戻る
+                    // （B-880 と同じ形）。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を待つ。満杯なら
+                    // 続きが在り得るので、譲ってから読む。close_notify は可読では通知されない（B-691）ので、待たない
+                    #[cfg(veil_rt_uring)]
+                    if quiet {
+                        if n < TLS_SCRATCH && !self.close_notify.get() {
+                            if let Err(e) = self.inner.readable().await {
+                                return (Err(e), buf);
+                            }
+                        } else {
+                            crate::runtime::yield_now().await;
+                        }
                     }
                     // ループ先頭で平文を排出して返す。
                 }
