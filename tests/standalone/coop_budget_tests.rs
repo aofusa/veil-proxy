@@ -806,7 +806,7 @@ mod h2_upload {
     const BODY: usize = 64 * 1024 * 1024;
     /// 上流が知らせる接続のウィンドウ（veil が 1 度に積む量の上限）
     const WINDOW: u32 = 8 * 1024 * 1024;
-    /// 上流がこれだけ読むごとにウィンドウを返す（譲りの間隔の 1 MiB より細かい = 譲るたびに読むものが在る）
+    /// 上流がこれだけ読むごとにウィンドウを返す（譲りの間隔の 2 MiB より細かい = 譲るたびに読むものが在る）
     const CREDIT: u32 = 256 * 1024;
 
     type Upstream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;

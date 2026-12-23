@@ -80,9 +80,6 @@ pub struct FlushWait<'a> {
     writable: WritableFd,
     /// 送信バッファの空きを待っている（真の間は `writev(2)` を試し直さない）
     waiting: bool,
-    /// 完了の刈り取りのために譲った（`executor::raw_io_proceed`。B-908）
-    #[cfg(veil_rt_uring)]
-    yielded: bool,
     progressed: &'a Cell<bool>,
 }
 
@@ -98,7 +95,11 @@ fn poll_tls_flush<D>(
         if wait.waiting {
             match Pin::new(&mut wait.writable).poll(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(())) => wait.waiting = false,
+                Poll::Ready(Ok(())) => {
+                    wait.waiting = false;
+                    #[cfg(veil_rt_uring)]
+                    crate::runtime::executor::raw_io_waited();
+                }
                 // SQE が取れなかっただけ（B-24）
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                     cx.waker().wake_by_ref();
@@ -112,8 +113,9 @@ fn poll_tls_flush<D>(
         if !crate::runtime::executor::coop_proceed(cx) {
             return Poll::Pending;
         }
+        // B-908・B-937: 譲りと空き待ちを見分ける所は無いので、印は捨てる
         #[cfg(veil_rt_uring)]
-        if !crate::runtime::executor::raw_io_proceed(&mut wait.yielded, cx) {
+        if !crate::runtime::executor::raw_io_proceed(&mut false, cx) {
             return Poll::Pending;
         }
         match conn.write_tls(&mut crate::tls_writev::FdVectoredWriter::new(fd)) {
@@ -330,8 +332,6 @@ async fn write_to<W: RelayIo>(
         let mut wait = FlushWait {
             writable: wait_writable_fd(fd),
             waiting: false,
-            #[cfg(veil_rt_uring)]
-            yielded: false,
             progressed,
         };
         if let Err(e) = poll_fn(|cx| to.borrow_mut().poll_flush(&mut wait, cx)).await {
