@@ -193,7 +193,7 @@ impl ReadSlot {
     fn try_take() -> Option<Self> {
         READ_SLOTS.with(|s| {
             let mut s = s.borrow_mut();
-            if s.out >= OFFLOAD_READS {
+            if s.out == usize::MAX {
                 return None;
             }
             s.out += 1;
