@@ -1272,7 +1272,8 @@ pub(crate) fn raw_io_turn_over(cx: &Context<'_>) -> bool {
         let task = cx.waker().data();
         if r.task.get() != task
             && !(std::ptr::eq(cx.waker().vtable(), &INLINE_WAKER_VTABLE)
-                && raw_io_nested(r.task.get()))
+                && raw_io_nested(r.task.get())
+                && false)
         {
             r.task.set(task);
             r.run.set(total);
