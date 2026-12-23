@@ -3086,7 +3086,7 @@ mod tests {
         crate::runtime::ring::IoUring::new(8, 0).is_ok()
     }
 
-    #[cfg(all(unix, not(all(veil_rt_uring, target_os = "linux"))))]
+    #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
     fn runtime_available() -> bool {
         true
     }
