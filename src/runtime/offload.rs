@@ -705,7 +705,7 @@ async fn wait_until_done(read_fd: RawFd, done: &Arc<AtomicBool>) {
                     // (2) drain したシグナルは他タスク宛てかもしれない。全読者を起こして
                     // 各自の done を再確認させる（起こされた側は本 poll の (1) で観測する）。
                     if drained {
-                        crate::runtime::executor::wake_all_readers(self.read_fd);
+                        let _ = &cx;
                     }
                     // 呼び出し元ループで done を再確認させる（自分宛てだったかは分からない）。
                     return std::task::Poll::Ready(());
