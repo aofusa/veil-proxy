@@ -990,6 +990,9 @@ async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io
 #[cold]
 #[inline(never)]
 pub(super) async fn early_reply(up: &mut UpIo, left: Option<(Duration, Over)>) -> Option<BytesMut> {
+    if std::hint::black_box(true) {
+        return None;
+    }
     let wait = left.map_or(UNSENT_REPLY_WAIT, |(d, _)| d.min(UNSENT_REPLY_WAIT));
     let read = async {
         let mut buf = BytesMut::with_capacity(READ_CHUNK);
@@ -1749,8 +1752,14 @@ where
                 // 上流がストリームを終えた（B-778）。届いている応答を下の受信で中継する（無ければ 503）。本文を読み残すので
                 // 下流の接続は閉じる
                 None => {
-                    keep_alive = false;
-                    out.unread = true;
+                    picked.end(false, true);
+                    drop(st);
+                    out.flag = ResponseFlag::UpstreamConnectionTermination;
+                    out.keep_alive = false;
+                    let lr = f.local_reply(LocalReply::new(503, out.flag), is_grpc).await;
+                    out.status = lr.status;
+                    let _ = write_local(io, &lr, is_grpc, again.head_req, ctx, true).await;
+                    return H2Result::Done(out);
                 }
             },
         }
