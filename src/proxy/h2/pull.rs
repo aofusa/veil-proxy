@@ -31,13 +31,26 @@ const PULL_YIELD_BYTES: u64 = 4 * PULL_UNIT as u64;
 /// ワーカーが取っておく `PULL_UNIT` のバッファの数
 const PULL_BUF_POOL_CAP: usize = 4;
 
+/// 1 ワーカーが同時に offload へ出しておく、引き取りの読みの数（接続を閉じても、出した読みは取り消せずに残る）。FS の
+/// スレッドは全ワーカーで `FS_THREADS_MAX` 本までなので、1 ワーカーだけが冷たいファイルを配る時も全部のスレッドを使える
+/// 最小の値。読みのバッファは、接続を切っては繋ぐクライアントが居ても、ワーカーごとにこの数 × `PULL_UNIT`（2 MiB）で止まる
+const OFFLOAD_READS: usize = crate::runtime::offload::FS_THREADS_MAX;
+
 thread_local! {
     /// `PULL_UNIT` のバッファのプール（中身は空で、ほかに参照が無いものだけ。[`crate::pool::body_buf_put`] と同じ規則）
     static PULL_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
 }
 
+// 試験用: [`buf_get`] で取って [`buf_put`] へ返していないバッファの数
+#[cfg(test)]
+thread_local! {
+    static BUFS_OUT: Cell<isize> = const { Cell::new(0) };
+}
+
 /// `len`（[`PULL_UNIT`] まで）バイトを読むバッファ
 fn buf_get(len: usize) -> BytesMut {
+    #[cfg(test)]
+    BUFS_OUT.with(|n| n.set(n.get() + 1));
     if len <= crate::pool::BODY_CHUNK_SIZE {
         return body_buf_get();
     }
@@ -48,6 +61,8 @@ fn buf_get(len: usize) -> BytesMut {
 
 /// `split_to` で本文を切り出した残りを返す（切り出した `Bytes` は捨てた後）
 fn buf_put(mut rest: BytesMut) {
+    #[cfg(test)]
+    BUFS_OUT.with(|n| n.set(n.get() - 1));
     if !rest.is_empty() {
         return;
     }
@@ -151,6 +166,158 @@ impl Drop for Reading<'_> {
     }
 }
 
+/// このワーカーの、offload へ出している引き取りの読みの数と、空きを待つタスクの列
+struct ReadSlots {
+    out: usize,
+    next_ticket: u64,
+    /// 来た順（番号は昇順）。空でない間は `out` が [`OFFLOAD_READS`]（空いた分は減らさずに先頭へ渡す）
+    waiting: VecDeque<(u64, std::task::Waker)>,
+}
+
+thread_local! {
+    static READ_SLOTS: RefCell<ReadSlots> = const {
+        RefCell::new(ReadSlots { out: 0, next_ticket: 0, waiting: VecDeque::new() })
+    };
+}
+
+/// offload へ読みを 1 つ出してよい印（[`OFFLOAD_READS`] まで）。落とすと、待ちの先頭へ渡すか、数えを返す
+struct ReadSlot(());
+
+impl ReadSlot {
+    fn try_take() -> Option<Self> {
+        READ_SLOTS.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.out >= OFFLOAD_READS {
+                return None;
+            }
+            s.out += 1;
+            Some(Self(()))
+        })
+    }
+
+    /// 空くまで来た順に待つ。受信端が閉じたら、空きを待たずに `None`
+    async fn wait(resp_tx: &crate::stream_channel::Sender<H2RespMsg>) -> Option<Self> {
+        let mut place = Place(None);
+        std::future::poll_fn(|cx| {
+            if resp_tx.poll_closed(cx).is_ready() {
+                return std::task::Poll::Ready(None);
+            }
+            place.poll(cx).map(Some)
+        })
+        .await
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        // B-729: スレッドの終わりの破棄の中で落とされることがある（表が先に破棄されていたら何もしない）
+        let next = READ_SLOTS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            let next = s.waiting.pop_front();
+            if next.is_none() {
+                s.out -= 1;
+            }
+            next
+        });
+        if let Ok(Some((_, waker))) = next {
+            waker.wake();
+        }
+    }
+}
+
+/// 待ちの列での自分の番号。落とすと列から抜ける。もう空きを渡されていたら、次へ渡す
+struct Place(Option<u64>);
+
+impl Place {
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<ReadSlot> {
+        use std::task::Poll;
+        let Some(ticket) = self.0 else {
+            if let Some(slot) = ReadSlot::try_take() {
+                return Poll::Ready(slot);
+            }
+            READ_SLOTS.with(|s| {
+                let mut s = s.borrow_mut();
+                self.0 = Some(s.next_ticket);
+                let entry = (s.next_ticket, cx.waker().clone());
+                s.next_ticket += 1;
+                s.waiting.push_back(entry);
+            });
+            return Poll::Pending;
+        };
+        READ_SLOTS.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.waiting.binary_search_by_key(&ticket, |w| w.0) {
+                Ok(i) => {
+                    if !s.waiting[i].1.will_wake(cx.waker()) {
+                        s.waiting[i].1 = cx.waker().clone();
+                    }
+                    Poll::Pending
+                }
+                // 列に無い = 空きを渡された
+                Err(_) => {
+                    self.0 = None;
+                    Poll::Ready(ReadSlot(()))
+                }
+            }
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let Some(ticket) = self.0 else {
+            return;
+        };
+        let left = READ_SLOTS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            match s.waiting.binary_search_by_key(&ticket, |w| w.0) {
+                Ok(i) => s.waiting.remove(i),
+                Err(_) => None,
+            }
+        });
+        // 渡さないと、空きが在るのに誰も起きない
+        if matches!(left, Ok(None)) {
+            drop(ReadSlot(()));
+        }
+    }
+}
+
+/// 許し 1 回の分の続きを offload で読む（`buf` は待たずに読めた `n` バイトまで。`at` は 1 単位の先頭）。接続がストリームを
+/// 捨てたら `None`。
+///
+/// 出している読みが [`OFFLOAD_READS`] に達していたら、バッファを返してから空きを待つ。待つ間に持つのは fd と小さい状態だけで、
+/// 切断されればその場で終わる。待つ間にページキャッシュに載ったかもしれないので、待たない読みからやり直す
+async fn read_missed(
+    resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
+    gate: &PullGate,
+    file: &std::sync::Arc<std::fs::File>,
+    mut buf: BytesMut,
+    at: u64,
+    take: usize,
+    mut n: usize,
+) -> Option<std::io::Result<BytesMut>> {
+    if resp_tx.is_closed() {
+        return None;
+    }
+    let _slot = match ReadSlot::try_take() {
+        Some(slot) => slot,
+        None => {
+            buf.clear();
+            buf_put(buf);
+            let slot = ReadSlot::wait(resp_tx).await?;
+            buf = buf_get(take);
+            n = match crate::runtime::io::read_chunk_now(file, &mut buf, at, take) {
+                Ok(n) if n == take => return Some(Ok(buf)),
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            slot
+        }
+    };
+    let _reading = Reading::start(&gate.reading);
+    Some(crate::runtime::io::read_chunk_offloaded(file, buf, at + n as u64, take - n).await)
+}
+
 /// `file` の `start` から `len` バイトを、許しの分ずつ読んで送る（タスクの側。見出しは送った後）。送った量を返す
 pub(super) async fn send_file(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
@@ -174,14 +341,10 @@ pub(super) async fn send_file(
         let mut buf = buf_get(take);
         let read = match crate::runtime::io::read_chunk_now(file, &mut buf, start + sent, take) {
             Ok(n) if n == take => Ok(buf),
-            Ok(n) => {
-                if resp_tx.is_closed() {
-                    break;
-                }
-                let _reading = Reading::start(&gate.reading);
-                let at = start + sent + n as u64;
-                crate::runtime::io::read_chunk_offloaded(file, buf, at, take - n).await
-            }
+            Ok(n) => match read_missed(resp_tx, &gate, file, buf, start + sent, take, n).await {
+                Some(read) => read,
+                None => break,
+            },
             Err(e) => Err(e),
         };
         let mut buf = match read {
@@ -487,27 +650,34 @@ mod tests {
         }
     }
 
-    /// 要求 → 許し → リセットを繰り返しても、offload の列で待つ・走っている読みは 1 接続に [`PULL_UNITS`] まで。読みが
-    /// 終われば、接続へ通知が来て、次の許しが出る
+    /// io_uring を使えるか（使えない環境では実行器が要る試験を飛ばす。reactor では常に真）
     #[cfg(target_os = "linux")]
-    #[test]
-    fn f408_reads_of_reset_streams_count_until_they_finish() {
-        use crate::runtime::offload::offload;
-        use std::sync::{Arc, Condvar, Mutex};
+    fn runtime_available() -> bool {
         #[cfg(veil_rt_uring)]
-        if crate::runtime::IoUring::new(8, 0).is_err() {
-            return;
-        }
-        crate::runtime::block_on(async {
-            // 読みがページキャッシュに当たらない（`RWF_NOWAIT` を受け付けない）ファイル
-            // 理由付き allow: テストのフィクスチャ（ホットパス外）
-            #[allow(clippy::disallowed_methods)]
-            let file = Arc::new(std::fs::File::open("/proc/version").unwrap());
-            // offload のスレッド（8 本まで）を全部塞ぐ
-            let open = Arc::new((Mutex::new(false), Condvar::new()));
-            for _ in 0..8 {
-                let open = Arc::clone(&open);
-                crate::runtime::spawn(offload(move || {
+        return crate::runtime::IoUring::new(8, 0).is_ok();
+        #[cfg(not(veil_rt_uring))]
+        true
+    }
+
+    /// 読みがページキャッシュに当たらない（`RWF_NOWAIT` を受け付けない）ファイル
+    #[cfg(target_os = "linux")]
+    fn uncached_file() -> std::sync::Arc<std::fs::File> {
+        // 理由付き allow: テストのフィクスチャ（ホットパス外）
+        #[allow(clippy::disallowed_methods)]
+        std::sync::Arc::new(std::fs::File::open("/proc/version").unwrap())
+    }
+
+    /// offload のスレッドを全部塞ぐ。落とすと放す（断言で落ちた時も、ほかの試験の offload を止めたままにしない）
+    #[cfg(target_os = "linux")]
+    struct OffloadStall(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    #[cfg(target_os = "linux")]
+    impl OffloadStall {
+        async fn start() -> Self {
+            let stall = Self(Default::default());
+            for _ in 0..crate::runtime::offload::FS_THREADS_MAX {
+                let open = std::sync::Arc::clone(&stall.0);
+                crate::runtime::spawn(crate::runtime::offload::offload(move || {
                     let mut ok = open.0.lock().unwrap();
                     while !*ok {
                         ok = open.1.wait(ok).unwrap();
@@ -515,6 +685,218 @@ mod tests {
                 }));
             }
             crate::runtime::yield_now().await;
+            stall
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for OffloadStall {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    /// [`send_file`] のタスク 1 つと、その受信端（接続のループの代わり）
+    #[cfg(target_os = "linux")]
+    struct Pulling {
+        rx: crate::stream_channel::Receiver<H2RespMsg>,
+        gate: Rc<PullGate>,
+        ended: Rc<Cell<bool>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Pulling {
+        /// `file` の先頭の 10 バイトを引き取るタスクを起こし、許しを出して 1 度動かす
+        async fn start(
+            file: &std::sync::Arc<std::fs::File>,
+            notify: &crate::stream_channel::Notify,
+        ) -> Self {
+            let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            let (file, notify) = (std::sync::Arc::clone(file), notify.clone());
+            let ended = Rc::new(Cell::new(false));
+            let task_ended = Rc::clone(&ended);
+            crate::runtime::spawn(async move {
+                send_file(&tx, &notify, &file, 0, 10).await;
+                task_ended.set(true);
+                notify.notify();
+            });
+            crate::runtime::yield_now().await;
+            let crate::stream_channel::TryRecv::Item(H2RespMsg::Pull(gate)) = rx.try_recv() else {
+                panic!("the task must hand over its gate first");
+            };
+            gate.remaining.set(0);
+            gate.granted.set(10);
+            gate.credit.set(10);
+            rx.wake_sender();
+            crate::runtime::yield_now().await;
+            Self { rx, gate, ended }
+        }
+
+        /// 本文の 1 単位を受け取る
+        async fn unit(&self) -> Bytes {
+            match self.rx.recv().await {
+                Some(H2RespMsg::Unit(body)) => body,
+                _ => panic!("expected a unit"),
+            }
+        }
+    }
+
+    /// (offload へ出している読み, 空きを待つタスク, 出ているバッファ)
+    #[cfg(target_os = "linux")]
+    fn slots() -> (usize, usize, isize) {
+        let (out, waiting) = READ_SLOTS.with(|s| {
+            let s = s.borrow();
+            (s.out, s.waiting.len())
+        });
+        (out, waiting, BUFS_OUT.with(Cell::get))
+    }
+
+    /// 1 ワーカーが offload へ出す読みは [`OFFLOAD_READS`] まで。そこまでは待たずに出て、それを超えた物はバッファを持たずに待ち、
+    /// 切断されれば offload の空きを待たずに終わる。残りは来た順に読む
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_offloaded_reads_are_capped_per_worker() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let (file, notify) = (uncached_file(), crate::stream_channel::Notify::new());
+            let stall = OffloadStall::start().await;
+            let mut pulls = Vec::new();
+            for i in 1..=OFFLOAD_READS + 4 {
+                let p = Pulling::start(&file, &notify).await;
+                assert_eq!(p.gate.reading.get(), i <= OFFLOAD_READS, "pull {i}");
+                pulls.push(p);
+                let out = i.min(OFFLOAD_READS);
+                assert_eq!(slots(), (out, i - out, out as isize), "after {i} pulls");
+            }
+
+            let gone = pulls.remove(OFFLOAD_READS + 1);
+            let ended = Rc::clone(&gone.ended);
+            drop(gone);
+            crate::runtime::yield_now().await;
+            assert!(ended.get(), "a waiting pull must end once it is closed");
+            assert_eq!(slots(), (OFFLOAD_READS, 3, OFFLOAD_READS as isize));
+
+            drop(stall);
+            for p in &pulls {
+                assert_eq!(p.unit().await[..], b"Linux version"[..10]);
+            }
+            assert_eq!((slots().0, slots().1), (0, 0));
+        });
+    }
+
+    /// 接続を切っては繋ぐクライアントが居ても、出ている読み・バッファ・残るタスクは [`OFFLOAD_READS`] で止まる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_reads_of_closed_connections_are_capped() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let (file, notify) = (uncached_file(), crate::stream_channel::Notify::new());
+            let stall = OffloadStall::start().await;
+            let mut ended = Vec::new();
+            for i in 1..=10 * OFFLOAD_READS {
+                ended.push(Pulling::start(&file, &notify).await.ended);
+                crate::runtime::yield_now().await;
+                let out = i.min(OFFLOAD_READS);
+                assert_eq!(slots(), (out, 0, out as isize), "after {i} connections");
+                let live = ended.iter().filter(|e| !e.get()).count();
+                assert_eq!(live, out, "tasks after {i} connections");
+            }
+            drop(stall);
+            while ended.iter().any(|e| !e.get()) {
+                notify.wait().await;
+            }
+            assert_eq!((slots().0, slots().1), (0, 0));
+        });
+    }
+
+    /// 空きを渡された後に閉じた・落とされた待ちは、空きを次へ渡す
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_a_read_slot_passes_over_closed_waiters() {
+        use std::future::Future;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let (file, notify) = (uncached_file(), crate::stream_channel::Notify::new());
+            let mut taken: Vec<_> = (0..OFFLOAD_READS)
+                .map(|_| ReadSlot::try_take().expect("a free slot"))
+                .collect();
+            assert!(ReadSlot::try_take().is_none());
+
+            // 先頭は、空きを渡された後、動く前に落とす。2 番目は、動く前に受信端を閉じる
+            let (tx, _rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            let mut dropped = Box::pin(ReadSlot::wait(&tx));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(dropped.as_mut().poll(&mut cx).is_pending());
+            let closed = Pulling::start(&file, &notify).await;
+            let next = Pulling::start(&file, &notify).await;
+            assert_eq!(slots(), (OFFLOAD_READS, 3, 0));
+
+            taken.pop();
+            assert_eq!(slots().1, 2, "the first waiter owns the slot");
+            drop(dropped);
+            assert_eq!(slots().1, 1, "the second waiter owns the slot");
+            let ended = Rc::clone(&closed.ended);
+            drop(closed);
+            crate::runtime::yield_now().await;
+            assert!(ended.get());
+            assert_eq!(slots().1, 0, "the third waiter owns the slot");
+            assert_eq!(next.unit().await[..], b"Linux version"[..10]);
+            assert_eq!(slots().0, OFFLOAD_READS - 1);
+            taken.clear();
+            assert_eq!(slots().0, 0);
+        });
+    }
+
+    /// 空きを待つ間にページキャッシュに載った分は、空きを使わずに返す
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_a_waiting_read_starts_over_from_the_page_cache() {
+        use std::io::Write;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&[7; 100]).unwrap();
+            let file = std::sync::Arc::new(file);
+            let mut taken: Vec<_> = (0..OFFLOAD_READS)
+                .map(|_| ReadSlot::try_take().expect("a free slot"))
+                .collect();
+            let (tx, _rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            let gate = PullGate::new(100);
+            // 途中まで（中身の違う 30 バイト）読めていた形
+            let mut part = buf_get(100);
+            part.resize(30, 1);
+            let read = read_missed(&tx, &gate, &file, part, 0, 100, 30);
+            let mut read = std::pin::pin!(read);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(slots(), (OFFLOAD_READS, 1, 0));
+            taken.pop();
+            let buf = read.await.unwrap().unwrap();
+            assert_eq!(buf[..], [7; 100]);
+            assert_eq!(slots(), (OFFLOAD_READS - 1, 0, 1));
+        });
+    }
+
+    /// 要求 → 許し → リセットを繰り返しても、offload の列で待つ・走っている読みは 1 接続に [`PULL_UNITS`] まで。読みが
+    /// 終われば、接続へ通知が来て、次の許しが出る
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_reads_of_reset_streams_count_until_they_finish() {
+        use std::sync::Arc;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = uncached_file();
+            let stall = OffloadStall::start().await;
 
             let notify = crate::stream_channel::Notify::new();
             let mut conn = http2::Http2Connection::new(NullIo, Default::default());
@@ -560,8 +942,7 @@ mod tests {
                 "the queued reads hold the units"
             );
 
-            *open.0.lock().unwrap() = true;
-            open.1.notify_all();
+            drop(stall);
             while reads.iter().any(|g| g.reading.get()) {
                 notify.wait().await;
             }

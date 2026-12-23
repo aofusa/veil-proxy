@@ -92,10 +92,15 @@ impl OffloadPool {
     }
 }
 
-// FS の syscall は短時間なので少数のワーカーで十分。最低 2、最大 8。
+/// FS のプールのスレッドの最大の数（全ワーカーで共有）
+pub(crate) const FS_THREADS_MAX: usize = 8;
+
+// FS の syscall は短時間なので少数のワーカーで十分。最低 2、最大 `FS_THREADS_MAX`。
 // B-514: ワーカーの要求のファイル操作と名前解決を実行するので、Landlock の中で動かす。
-static POOL: Lazy<Arc<OffloadPool>> =
-    Lazy::new(|| OffloadPool::spawn("veil-fs-offload", num_cpus::get().clamp(2, 8), true));
+static POOL: Lazy<Arc<OffloadPool>> = Lazy::new(|| {
+    let threads = num_cpus::get().clamp(2, FS_THREADS_MAX);
+    OffloadPool::spawn("veil-fs-offload", threads, true)
+});
 
 /// オフロードワーカープールを事前生成する（スレッド spawn を前倒しする）。
 ///
