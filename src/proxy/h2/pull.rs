@@ -129,6 +129,11 @@ impl PullGate {
         self.granted.get() == 0 && self.remaining.get() > 0
     }
 
+    /// 接続のウィンドウを取り分けているか（許しを出してから、本文が渡されるまで）
+    pub(super) fn holds_window(&self) -> bool {
+        self.held.get() > 0
+    }
+
     /// 取り分けたウィンドウを戻す（渡された 1 単位を積む直前）。これが最後の 1 単位なら `true`
     pub(super) fn release_window<S>(
         &self,
@@ -666,6 +671,63 @@ mod tests {
             conn.process_frame(frame).await.unwrap();
         }
         conn
+    }
+
+    /// 静的配信が接続のウィンドウを全部取り分けたまま読みが終わらない時、ウィンドウを待つほかの応答は打ち切らない。期限を
+    /// 超えたら取り分けている側を打ち切って返させ、その後は、ほかの応答の期限も普通に働く
+    #[test]
+    fn f408_a_held_window_does_not_time_out_other_responses() {
+        futures::executor::block_on(async {
+            let limit = crate::pool::WRITE_TIMEOUT.as_secs() as usize;
+            let notify = crate::stream_channel::Notify::new();
+            let mut conn = open_conn(&[1, 3]).await;
+            let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
+            let mut scratch = H2DriveScratch::default();
+            let mut stalled = Vec::new();
+
+            let window = conn.conn_send_window() as u32;
+            let gate = PullGate::new(1 << 20);
+            gate.granted.set(1);
+            gate.held.set(window);
+            conn.hold_conn_send_window(window);
+            scratch.pulls.push_back((3, Rc::clone(&gate)));
+            let (_tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            streams.insert(3, pulling(rx, &gate));
+
+            let (_tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            let mut relay = pulling(rx, &gate);
+            relay.pull = None;
+            relay.pending_body = Some((Bytes::from_static(b"relayed"), 0));
+
+            // ほかに待つ応答が無ければ、読みが遅いだけの静的配信は打ち切らない
+            for _ in 0..2 * limit {
+                scratch.send_blocked = true;
+                h2_reset_stalled_streams(&mut conn, &mut streams, &mut stalled, &mut scratch)
+                    .await
+                    .unwrap();
+            }
+            assert!(streams.contains_key(&3), "a slow read alone must not end");
+
+            streams.insert(1, relay);
+            let mut ticks = [0; 2];
+            for (n, id) in ticks.iter_mut().zip([3, 1]) {
+                while streams.contains_key(&id) {
+                    *n += 1;
+                    assert!(*n <= limit + 1, "stream {id} is never reset");
+                    scratch.send_blocked = true;
+                    h2_reset_stalled_streams(&mut conn, &mut streams, &mut stalled, &mut scratch)
+                        .await
+                        .unwrap();
+                    if id == 3 {
+                        assert!(streams.contains_key(&1), "the relay was reset at tick {n}");
+                    }
+                }
+                // 打ち切った静的配信の取り分けは、次の周で戻る
+                grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
+                assert_eq!(conn.conn_send_window() as u32, window);
+            }
+            assert_eq!(ticks, [limit + 1; 2]);
+        });
     }
 
     /// 大きい応答を続けて配っても、送信バッファは最初の応答で用意した物のまま（応答ごと・単位ごとの確保と写しが無い）

@@ -960,8 +960,10 @@ pub(super) async fn h2_select_readable_notify_or_sweep(
 /// 送信（`send_blocked` が立っているときだけ見る）: クライアントが WINDOW_UPDATE を送らず、`pending_body`（本文を引き取る
 /// ストリームは、出せない許し）が
 /// [`crate::l7::SendStallWatch`] の秒数を超えて進まないストリーム。自分のウィンドウは残っていて接続のウィンドウを
-/// 待つストリームは、接続がほかのストリームで進んでいれば止まっていない。ストリームの表から外すと応答の受信端が
-/// 閉じ、タスクは上流の接続を放す。`send_blocked` は見回りのたびに数え直す。
+/// 待つストリームは、接続がほかのストリームで進んでいるか、大きい静的配信が接続のウィンドウを取り分けていれば（クライアントは
+/// 開けている）止まっていない。取り分けたままほかの応答を待たせている静的配信は、同じ秒数を超えて進まなければ（遅い
+/// ディスク）打ち切り、取り分けを返させる。ストリームの表から外すと応答の受信端が閉じ、タスクは上流の接続を放す。
+/// `send_blocked` は見回りのたびに数え直す。
 #[cfg(feature = "http2")]
 async fn h2_reset_stalled_streams<S>(
     conn: &mut http2::Http2Connection<S>,
@@ -985,14 +987,28 @@ where
     stalled.clear();
     let mut still_blocked = false;
     let conn_window = pull::window_with_held(conn, &scratch.pulls);
+    let held = conn_window > i64::from(conn.conn_send_window());
+    // 取り分けのせいで、接続のウィンドウを待つ応答がある
+    let held_off = held
+        && conn.conn_send_window() <= 0
+        && streams
+            .iter()
+            .any(|(&id, st)| st.pending_body.is_some() && conn.stream_send_window(id) > 0);
     for (&id, st) in streams.iter_mut() {
-        if st.pending_body.is_none() && !pull::window_blocked(conn, conn_window, id, &st.pull) {
+        let holds = held_off && st.pull.as_ref().is_some_and(|g| g.holds_window());
+        if !holds
+            && st.pending_body.is_none()
+            && !pull::window_blocked(conn, conn_window, id, &st.pull)
+        {
             st.send_watch.clear();
             continue;
         }
         still_blocked = true;
-        let waits_conn = conn.stream_send_window(id) > 0;
-        if st.send_watch.stalled_tick(waits_conn && conn_progress) {
+        let waits_conn = !holds && conn.stream_send_window(id) > 0;
+        if st
+            .send_watch
+            .stalled_tick(waits_conn && (conn_progress || held))
+        {
             stalled.push(id);
         }
     }
