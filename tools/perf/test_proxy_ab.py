@@ -471,7 +471,7 @@ class LittlesTest(unittest.TestCase):
                 row(1, "base", "fewer", littles="90"), row(1, "new", "fewer", littles="128"),
                 row(1, "base", "none"), row(1, "new", "none")]
         out = run(tsv(rows))
-        table = out[out.index("requests in flight (Little"):out.index("base rps")]
+        table = out[out.index("requests in flight (Little"):].split("\n\n")[0]
         lines = {x.split()[0]: x for x in table.splitlines()[2:] if x.strip()}
         self.assertEqual(sorted(lines), ["fewer", "same"])  # 値の無い場合は出さない
         self.assertTrue(lines["fewer"].endswith("!"))
