@@ -34,6 +34,8 @@ use std::time::Duration;
 // TLS の読み溜めの上限 `tls_writev::FILL_MAX` は、1 回の読みで空になる大きさ（B-858）
 const _: () = assert!(crate::pool::BUF_SIZE == crate::tls_writev::FILL_MAX);
 
+thread_local! { static WRITER: Cell<usize> = const { Cell::new(0) }; }
+
 /// 無通信の期限と停止の印を見る間隔
 const TICK: Duration = Duration::from_secs(1);
 
@@ -413,7 +415,9 @@ async fn one_way<R: RelayIo, W: RelayIo>(
         progressed.set(true);
         // プールのバッファの残り（前の接続のデータ）を書かない。`Vec` の `set_init` は長さを縮めない
         buf.truncate(n);
+        WRITER.set(moved as *const _ as usize);
         let (res, buf) = write_to(to, buf, progressed).await;
+        WRITER.set(0);
         buf_put_vec(buf);
         if res.is_err() {
             break;
@@ -460,6 +464,14 @@ pub async fn relay<A: RelayIo, B: RelayIo>(
     let end = poll_fn(|cx| {
         b_first = !b_first;
         for is_b in [b_first, !b_first] {
+            let own = if is_b {
+                &ba as *const _ as usize
+            } else {
+                &ab as *const _ as usize
+            };
+            if WRITER.get() != 0 && WRITER.get() != own {
+                continue;
+            }
             let (done, polled) = if is_b {
                 if b_done {
                     continue;
