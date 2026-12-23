@@ -188,3 +188,28 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// B-949: offload を塞ぐ試験は、並んで走るほかの試験（別のスレッド）の offload を止めない
+    #[test]
+    fn b949_a_stalled_offload_stays_with_its_own_test() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let stall = super::test_support::OffloadStall::start().await;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                crate::runtime::block_on(async move {
+                    let _ = tx.send(crate::runtime::offload::offload(|| 7).await);
+                });
+            });
+            let other = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(other, Ok(7), "another thread's offload is stalled too");
+            drop(stall);
+        });
+    }
+}
