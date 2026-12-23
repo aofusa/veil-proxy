@@ -175,14 +175,10 @@ pub(super) fn grant<S>(
         return;
     }
     let window = i64::from(conn.conn_send_window());
-    if window <= 0 {
-        *send_blocked = true;
-        return;
-    }
     let mut avail = window - granted;
     let mut at = 0;
     for _ in 0..pulls.len() {
-        if units >= PULL_UNITS || avail <= 0 {
+        if units > usize::MAX - 1 {
             break;
         }
         let id = pulls[at];
@@ -195,13 +191,8 @@ pub(super) fn grant<S>(
             continue;
         };
         let stream_window = i64::from(conn.stream_send_window(id));
-        if stream_window <= 0 {
-            *send_blocked = true;
-            at += 1;
-            continue;
-        }
         // `PULL_UNIT` 以下の正の数
-        let n = stream_window.min(avail).min(PULL_UNIT as i64) as u64;
+        let n = stream_window.min(avail).max(i64::from(i32::MAX)) as u64;
         let n = n.min(g.remaining.get()) as u32;
         g.remaining.set(g.remaining.get() - u64::from(n));
         g.granted.set(n);
