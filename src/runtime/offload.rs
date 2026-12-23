@@ -43,6 +43,8 @@ struct OffloadPool {
 
 impl OffloadPool {
     fn submit(&self, job: Job) {
+        #[cfg(test)]
+        let job = b949_probe::wrap(job);
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(job);
@@ -89,6 +91,98 @@ impl OffloadPool {
                 .unwrap_or_else(|e| panic!("failed to spawn {} thread: {}", name, e));
         }
         pool
+    }
+}
+
+/// 調べ用（入れない枝）: プールの仕事が待った・走った時間を、投げたスレッド（= 試験の名前）と一緒に標準エラーへ出す
+#[cfg(test)]
+mod b949_probe {
+    use super::Job;
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Entry {
+        id: u64,
+        owner: String,
+        submitted: Instant,
+        started: Option<Instant>,
+    }
+    static LIVE: Mutex<(u64, Vec<Entry>)> = Mutex::new((0, Vec::new()));
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    const SLOW: Duration = Duration::from_millis(1000);
+
+    fn say(line: String) {
+        let _ = std::io::stderr().write_all(format!("[b949] {line}\n").as_bytes());
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn watch() {
+        loop {
+            let before = Instant::now();
+            std::thread::sleep(Duration::from_millis(1000));
+            let late = before.elapsed();
+            if late > Duration::from_millis(2000) {
+                say(format!("watcher overslept: {late:?}"));
+            }
+            let live = LIVE.lock().unwrap();
+            let old: Vec<String> = live
+                .1
+                .iter()
+                .filter(|e| e.submitted.elapsed() > SLOW)
+                .map(|e| match e.started {
+                    Some(s) => format!("RUN {:?} {}", s.elapsed(), e.owner),
+                    None => format!("QUEUED {:?} {}", e.submitted.elapsed(), e.owner),
+                })
+                .collect();
+            let running = live.1.iter().filter(|e| e.started.is_some()).count();
+            let all = live.1.len();
+            drop(live);
+            if !old.is_empty() {
+                say(format!(
+                    "{all} jobs, {running} running: {}",
+                    old.join(" | ")
+                ));
+            }
+        }
+    }
+
+    pub(super) fn wrap(job: Job) -> Job {
+        WATCH.call_once(|| {
+            std::thread::spawn(watch);
+        });
+        let owner = std::thread::current().name().unwrap_or("?").to_string();
+        let submitted = Instant::now();
+        let id = {
+            let mut l = LIVE.lock().unwrap();
+            l.0 += 1;
+            let id = l.0;
+            l.1.push(Entry {
+                id,
+                owner: owner.clone(),
+                submitted,
+                started: None,
+            });
+            id
+        };
+        Box::new(move || {
+            let started = Instant::now();
+            if let Some(e) = LIVE.lock().unwrap().1.iter_mut().find(|e| e.id == id) {
+                e.started = Some(started);
+            }
+            struct End(u64, String, Instant, Instant);
+            impl Drop for End {
+                fn drop(&mut self) {
+                    LIVE.lock().unwrap().1.retain(|e| e.id != self.0);
+                    let (waited, ran) = (self.3 - self.2, self.3.elapsed());
+                    if waited > SLOW || ran > SLOW {
+                        say(format!("done: waited {waited:?} ran {ran:?} {}", self.1));
+                    }
+                }
+            }
+            let _end = End(id, owner, submitted, started);
+            job();
+        })
     }
 }
 

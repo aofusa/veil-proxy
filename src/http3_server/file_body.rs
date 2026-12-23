@@ -234,7 +234,7 @@ impl FileBody {
             None => {
                 let mut buf = BytesMut::new();
                 // バッファは読む量ちょうど（quiche が ACK まで持つので、大きいバッファの切れ端では全体が残る）
-                let n = if cfg!(target_os = "linux") {
+                let n = if cfg!(target_os = "linux") && !cfg!(test) {
                     crate::runtime::io::read_chunk_now(&self.file, &mut buf, self.offset, room)
                         .map_err(|e| log_read_error(stream_id, &e))?
                 } else {
