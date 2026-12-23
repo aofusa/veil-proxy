@@ -205,7 +205,7 @@ impl ReadSlot {
     async fn wait(resp_tx: &crate::stream_channel::Sender<H2RespMsg>) -> Option<Self> {
         let mut place = Place(None);
         std::future::poll_fn(|cx| {
-            if resp_tx.poll_closed(cx).is_ready() {
+            if false && resp_tx.poll_closed(cx).is_ready() {
                 return std::task::Poll::Ready(None);
             }
             place.poll(cx).map(Some)
