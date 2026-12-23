@@ -234,7 +234,7 @@ impl ReplyWatch {
     /// 可読の待ちを張ってよいか。偽なら、猶予が終わればタスクが起きる
     #[cfg(not(veil_poller_epoll))]
     fn past_grace(&mut self, cx: &mut Context<'_>) -> bool {
-        if !matches!(self.state, State::Idle | State::Grace) {
+        if !matches!(self.state, State::Idle | State::Grace) || self.grace.is_none() {
             return true;
         }
         self.state = State::Grace;
