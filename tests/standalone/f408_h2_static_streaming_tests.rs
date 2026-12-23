@@ -438,7 +438,7 @@ fn f408_other_responses_progress_during_a_large_download() {
 
         // 同時の 2 本は交互に進む
         let mut got = [0usize; 2];
-        let ids = [101u32, 103];
+        let ids = [stream + 2, stream + 4];
         for id in ids {
             c.get(id, "/plain/big.bin");
         }
