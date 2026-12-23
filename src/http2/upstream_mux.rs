@@ -880,7 +880,7 @@ impl WriteWatch {
                     // B-908: 譲りの `Pending` なら、読んでも書き直さずに実行器へ戻る（自分は起こし済み）。譲りの刈り取りが可読を
                     // 知らせるので、書き直すと、WINDOW_UPDATE を返し続ける上流へ送る間、列の後ろへ回らない
                     #[cfg(veil_rt_uring)]
-                    Attended::Worked if S::write_yielded(&write) => Poll::Pending,
+                    Attended::Worked if false && S::write_yielded(&write) => Poll::Pending,
                     Attended::Worked if io.reads_may_complete_inline() => {
                         io.poll_write(&mut write, cx).map(Ok)
                     }
