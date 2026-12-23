@@ -134,7 +134,8 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   Gateway API `HTTPRoute`.
 - Ambient: veil as the **waypoint** (HBONE: HTTP/2 CONNECT over mTLS on 15008, Envoy's internal listeners,
   `filter_chain_matcher`), L7 `AuthorizationPolicy` and `HTTPRoute` traffic routing at the waypoint. ztunnel stays
-  stock.
+  stock. Only a well-formed HTTP/2 `CONNECT` (`:method` and `:authority` only) is accepted; a `CONNECT` with `:scheme` or
+  `:path`, and any HTTP/1.1 `CONNECT`, is refused before authorization and routing.
 - `istioctl proxy-status` / `proxy-config` (listeners, routes, clusters, endpoints, secrets) through Envoy's
   admin API on 15000 (`/config_dump`, `/clusters?format=json`, `/stats`, `/ready`, `/drain_listeners`,
   `/quitquitquit`).

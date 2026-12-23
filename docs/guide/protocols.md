@@ -382,9 +382,12 @@ enable_connect_protocol = true   # advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (R
   use `websocket_idle_timeout_secs` on the route instead. Each tunnel counts toward the connection's
   `max_concurrent_streams`.
 - `:protocol` values other than `websocket` are answered with 501 on `Proxy` routes, and routes that are not `Proxy`
-  (or a library handler) answer 400. A plain `CONNECT` without `:protocol` is refused with 405.
+  (or a library handler) answer 400.
 - `:protocol` is accepted only on `CONNECT` and only when the setting is advertised; otherwise the stream (HTTP/2) or
   the request (HTTP/3) is rejected as malformed.
+- veil does not relay plain `CONNECT` tunnels, and refuses the request before routing. HTTP/1.1 answers 400 whatever the
+  request target is (`CONNECT host:443`, `CONNECT /path`). HTTP/2 resets the stream with `PROTOCOL_ERROR`. HTTP/3 answers
+  405, and treats a `CONNECT` without `:protocol` that carries `:scheme` or `:path` as malformed.
 
 ### Behavior
 

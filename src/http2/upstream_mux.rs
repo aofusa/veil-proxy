@@ -434,6 +434,20 @@ impl H2Mux {
         if !self.has_capacity() {
             return None;
         }
+        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5）
+        #[cfg(feature = "mesh")]
+        let connect = method == b"CONNECT";
+        #[cfg(not(feature = "mesh"))]
+        let connect = false;
+        // B-941: パスの在る CONNECT は下流の入口で断るので来ない。来たら（メソッドを CONNECT に書き換えるフィルタ・パスを足す
+        // ルート）、認可とルートが見たパスを黙って落とさずに、送るのをやめる
+        if connect && !path.is_empty() {
+            crate::logging::log_throttled!(
+                warn,
+                "[h2-upstream] a CONNECT request with a path is not sent to the upstream"
+            );
+            return None;
+        }
         let mut g = self.sh.inner.borrow_mut();
         let id = g.next_id;
 
@@ -453,11 +467,6 @@ impl H2Mux {
             }
         }
         let scheme: &[u8] = if self.sh.https { b"https" } else { b"http" };
-        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5）
-        #[cfg(feature = "mesh")]
-        let connect = method == b"CONNECT";
-        #[cfg(not(feature = "mesh"))]
-        let connect = false;
         let mut list: Vec<(&[u8], &[u8], bool)> = Vec::with_capacity(lowered.len() + 4);
         list.push((b":method", method, false));
         if !connect {
@@ -2739,6 +2748,57 @@ mod tests {
         // B-118: 試験のスレッドでも、抜けたらランタイムを片付けてからスレッドを終える（残った op・タスクを
         // スレッドローカルの破棄の途中で drop すると、破棄済みの表に触れて abort する）
         crate::runtime::shutdown_thread();
+    }
+
+    /// B-941: 素の CONNECT（パスは空）は `:method`・`:authority` だけで送り、パスの在る CONNECT は形を変えて送らずに断る
+    /// （ストリームも使わない。同じ接続の次の要求は続く）
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn b941_connect_with_a_path_is_not_sent() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[]);
+            loop {
+                if let Frame::Headers {
+                    stream_id,
+                    header_block,
+                    ..
+                } = p.read_frame()
+                {
+                    let fields = p.hdec.decode(&header_block).unwrap();
+                    p.respond(stream_id, b"200", b"");
+                    return (stream_id, fields);
+                }
+            }
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(60));
+            assert!(mux
+                .open(b"CONNECT", b"/public/x", b"up:22", std::iter::empty(), true)
+                .is_none());
+            let s = mux
+                .open(b"CONNECT", b"", b"up:22", std::iter::empty(), true)
+                .unwrap();
+            let r = collect_response(&s, true, Duration::from_secs(5)).await;
+            assert!(matches!(r, Ok(r) if r.status == 200));
+        });
+        let (id, fields) = srv.join().unwrap();
+        let fields: Vec<(&[u8], &[u8])> = fields
+            .iter()
+            .map(|f| (f.name.as_ref(), f.value.as_ref()))
+            .collect();
+        assert_eq!(id, 1, "the refused request must not use a stream");
+        assert_eq!(
+            fields,
+            [
+                (&b":method"[..], &b"CONNECT"[..]),
+                (&b":authority"[..], &b"up:22"[..])
+            ]
+        );
     }
 
     /// B-729 の試験: `key` の生きている上流の HTTP/2 接続がこのスレッドのプール（`H2_MUX_POOL`）にあるか

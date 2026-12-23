@@ -1427,7 +1427,8 @@ where
     /// リクエストヘッダーを検証 (RFC 7540 Section 8.1.2)
     ///
     /// CONNECT（`:scheme`・`:path` なし、`:authority` 必須。RFC 9113 §8.5）は [`ALLOW_CONNECT`] が立っている
-    /// プロセス（メッシュのデータプレーン。ambient の HBONE を受ける waypoint）でだけ受け付ける。
+    /// プロセス（メッシュのデータプレーン。ambient の HBONE を受ける waypoint）でだけ受け付ける。`:scheme`・`:path` の在る
+    /// CONNECT（`:protocol` なし）は、どのプロセスでも断る（B-941）。
     ///
     /// バリデーション項目:
     /// - ヘッダー名の大文字チェック (8.1.2)
@@ -1638,8 +1639,27 @@ where
                     },
                 ));
             }
-            // 拡張 CONNECT（RFC 8441 §4）: CONNECT だけで、:scheme・:path・:authority がそれぞれ 1 つ要る
-            if protocol_count > 0 {
+            // CONNECT か `:protocol` の在る要求。ほかの要求はこの分岐 1 つだけ（2 つの条件を 1 つの分岐にする）
+            if u8::from(is_connect) | protocol_count != 0 {
+                // 素の CONNECT（RFC 9113 §8.5）は `:method`・`:authority` だけ。B-941: `:scheme`・`:path` の在るものは malformed。
+                // 以前は普通の要求として通し、認可とルートはパスで評価するのに、HTTP/2 の上流へはパスの無い CONNECT
+                // （`:authority` へのトンネルの要求）を送った。正しい形も、受けるのは `ALLOW_CONNECT` のプロセスだけ
+                if protocol_count == 0 {
+                    #[cfg(feature = "mesh")]
+                    if scheme_count == 0
+                        && path_count == 0
+                        && authority_count == 1
+                        && ALLOW_CONNECT.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Ok((false, content_length));
+                    }
+                    return Err(Http2Error::stream_error(
+                        stream_id,
+                        Http2ErrorCode::ProtocolError,
+                        "CONNECT is malformed or not accepted",
+                    ));
+                }
+                // 拡張 CONNECT（RFC 8441 §4）: CONNECT だけで、:scheme・:path・:authority がそれぞれ 1 つ要る
                 if protocol_count > 1
                     || !is_connect
                     || scheme_count != 1
@@ -1654,17 +1674,6 @@ where
                 }
                 return Ok((true, content_length));
             }
-            #[cfg(feature = "mesh")]
-            if is_connect
-                && scheme_count == 0
-                && path_count == 0
-                && authority_count == 1
-                && ALLOW_CONNECT.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Ok((false, content_length));
-            }
-            #[cfg(not(feature = "mesh"))]
-            let _ = is_connect;
             if scheme_count != 1 {
                 return Err(Http2Error::stream_error(
                     stream_id,
@@ -3434,9 +3443,9 @@ mod tests {
             for advertised in [false, true] {
                 let at = format!("allow={allow} advertised={advertised}");
                 assert_eq!(check(PLAIN, advertised), plain, "{at}");
-                // 直す前の観測: `:scheme`・`:path` の両方が在る CONNECT は、普通の要求として通る
-                assert_eq!(check(PATH, advertised), Ok(false), "{at}");
-                assert_eq!(check(PATH_WITHOUT_AUTHORITY, advertised), Ok(false), "{at}");
+                // 以前は `:scheme`・`:path` の両方が在る CONNECT が、普通の要求として通った
+                assert_eq!(check(PATH, advertised), refused, "{at}");
+                assert_eq!(check(PATH_WITHOUT_AUTHORITY, advertised), refused, "{at}");
                 assert_eq!(check(ONLY_SCHEME, advertised), refused, "{at}");
                 assert_eq!(check(ONLY_PATH, advertised), refused, "{at}");
                 assert_eq!(check(NO_AUTHORITY, advertised), refused, "{at}");

@@ -282,21 +282,18 @@ fn b941_connect_forms_on_the_proxy() {
         }
     }
     let _ = writeln!(std::io::stderr().lock(), "b941 table:\n{table}");
-    // 直す前の観測: パスの在る CONNECT は、パスで選んだルートの上流へ CONNECT のまま届く
     for (name, result, got) in &rows {
         let at = format!("{name}\n{table}\nlog:\n{}", veil.log());
         let form = name.rsplit(' ').next().unwrap();
         match form {
-            "origin" | "absolute" | "path" | "path-no-authority" => {
-                assert_eq!(got.len(), 1, "{at}");
-                assert!(got[0].contains("CONNECT"), "{at}");
-            }
-            "authority" => {
+            // HTTP/1.1: 要求先の形によらず、ルートを選ぶ前に 400（以前はパスで選んだルートの上流へ CONNECT のまま届いた）
+            "origin" | "absolute" | "authority" | "no-route" => {
                 assert!(result.starts_with("400 "), "{at}");
                 assert!(got.is_empty(), "{at}");
             }
-            "no-route" => {
-                assert!(result.starts_with("404 "), "{at}");
+            // HTTP/2: ストリームの PROTOCOL_ERROR（以前は HTTP/1.1 と同じく上流へ届いた）
+            "path" | "path-no-authority" => {
+                assert_eq!(result, "Err(1)", "{at}");
                 assert!(got.is_empty(), "{at}");
             }
             "plain" => {
@@ -318,30 +315,31 @@ fn b941_connect_forms_on_the_proxy() {
     }
 }
 
-/// 直す前の観測: HTTP/1.1 の上流が CONNECT に長さの無い 200 を返した後の、応答の読みと、上流の接続の再利用
+/// 断った HTTP/1.1 の CONNECT の後ろに続くバイト列（トンネルの中身のつもりの要求）は処理せずに接続を閉じ、別の接続の要求は続く
+/// （直す前は、上流の長さの無い 200 を「閉じるまでの本文」として、トンネルのバイト列ごとクライアントへ返した）
 #[test]
-fn b941_tunnel_reply_of_an_http1_upstream() {
+fn b941_bytes_after_a_refused_http1_connect_are_not_served() {
     let dir = tempfile::tempdir().unwrap();
-    let (ports, _veil, seen) = setup(dir.path());
-    let connect = h1(
-        ports,
-        false,
-        "CONNECT /h1/x HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        Duration::from_secs(3),
-    );
-    let next = h1(
-        ports,
-        false,
-        "GET /h1/next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        Duration::from_secs(3),
-    );
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "b941 tunnel: connect={:?}\nnext={:?}\nseen={:?}",
-        String::from_utf8_lossy(&connect),
-        String::from_utf8_lossy(&next),
-        seen.lock().unwrap()
-    );
-    assert_eq!(status_of(&connect), 200);
-    assert_eq!(status_of(&next), 200);
+    let (ports, veil, seen) = setup(dir.path());
+    for tls in [false, true] {
+        let from = seen.lock().unwrap().len();
+        let next = "GET /h1/next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let raw = h1(
+            ports,
+            tls,
+            &format!("CONNECT /h1/x HTTP/1.1\r\nHost: localhost\r\n\r\n{next}"),
+            Duration::from_secs(3),
+        );
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert_eq!(status_of(&raw), 400, "tls={tls} {text}\n{}", veil.log());
+        assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "tls={tls} {text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "{text}"
+        );
+        assert!(seen_of(&seen, from).is_empty(), "tls={tls}");
+        let raw = h1(ports, tls, next, Duration::from_secs(3));
+        assert_eq!(status_of(&raw), 200, "tls={tls}");
+        assert_eq!(seen_of(&seen, from), ["GET /next HTTP/1.1"], "tls={tls}");
+    }
 }

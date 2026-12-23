@@ -2373,10 +2373,11 @@ mod tests {
         }
     }
 
-    /// B-941: パスだけで許可する認可の下で、CONNECT の形ごとに、応答と、上流へ届く要求の形を見る（Envoy の形は素の CONNECT を
-    /// 受ける。Linkerd の形は受けない）
+    /// B-941: パスだけで許可する認可の下で、`:path` の在る CONNECT は認可の前に断り、上流へ届かない（以前は規則を通り、HTTP/2 の
+    /// 上流へパスの無い CONNECT〈`:authority` へのトンネルの要求〉が届いた）。同じ接続の次の要求は続く。素の CONNECT は Envoy の
+    /// 形だけが受け、形を変えずに送る（Linkerd の形は断る）
     #[test]
-    fn b941_path_rule_and_the_connect_that_reaches_the_upstream() {
+    fn b941_connect_with_a_path_does_not_pass_a_path_rule() {
         #[cfg(veil_rt_uring)]
         if crate::runtime::IoUring::new(8, 0).is_err() {
             return;
@@ -2386,15 +2387,18 @@ mod tests {
             &[(b":method", b"CONNECT"), (b":authority", b"internal:22")],
             true,
         )];
-        const PUBLIC: Reqs = &[(
-            &[
-                (b":method", b"CONNECT"),
-                (b":scheme", b"http"),
-                (b":path", b"/public/x"),
-                (b":authority", b"internal:22"),
-            ],
-            true,
-        )];
+        const PUBLIC: testing::Fields = &[
+            (b":method", b"CONNECT"),
+            (b":scheme", b"http"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        const GET: testing::Fields = &[
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
         const PRIVATE: Reqs = &[(
             &[
                 (b":method", b"CONNECT"),
@@ -2405,18 +2409,25 @@ mod tests {
             true,
         )];
         const REFUSED: Result<u16, u32> = Err(crate::http2::Http2ErrorCode::ProtocolError as u32);
+        const GET_SEEN: &[&str] = &[
+            ":method: GET",
+            ":scheme: http",
+            ":authority: internal:22",
+            ":path: /public/x",
+        ];
         const TUNNEL: &[&str] = &[":method: CONNECT", ":authority: internal:22"];
         for linkerd in [false, true] {
             let _allow = crate::http2::connection::AllowConnectForTest::set(!linkerd);
             for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
                 let h2_up = proto == UpstreamProto::Http2;
                 // （名前, 認可を掛けるか, 要求, 応答, 上流に届く形）
-                let cases: [(&str, bool, Reqs, Result<u16, u32>, Option<&[&str]>); 4] = [
+                type Results = &'static [Result<u16, u32>];
+                let cases: [(&str, bool, Reqs, Results, Option<&[&str]>); 5] = [
                     (
                         "plain, no rule",
                         false,
                         PLAIN,
-                        if linkerd { REFUSED } else { Ok(200) },
+                        if linkerd { &[REFUSED] } else { &[Ok(200)] },
                         match (linkerd, h2_up) {
                             (true, _) => None,
                             (false, true) => Some(TUNNEL),
@@ -2427,22 +2438,28 @@ mod tests {
                         "plain, path rule",
                         true,
                         PLAIN,
-                        if linkerd { REFUSED } else { Ok(403) },
+                        if linkerd { &[REFUSED] } else { &[Ok(403)] },
                         None,
                     ),
-                    // 直す前の観測: `/public/` の規則を通り、HTTP/2 の上流にはパスの無い CONNECT が届く
                     (
                         "with an allowed path",
                         true,
-                        PUBLIC,
-                        Ok(200),
+                        &[(PUBLIC, true), (PUBLIC, false)],
+                        &[REFUSED, REFUSED],
+                        None,
+                    ),
+                    (
+                        "with an allowed path, then GET",
+                        true,
+                        &[(PUBLIC, true), (GET, true)],
+                        &[REFUSED, Ok(200)],
                         Some(if h2_up {
-                            TUNNEL
+                            GET_SEEN
                         } else {
-                            &["connect /public/x http/1.1"]
+                            &["get /public/x http/1.1"]
                         }),
                     ),
-                    ("with a refused path", true, PRIVATE, Ok(403), None),
+                    ("with a refused path", true, PRIVATE, &[REFUSED], None),
                 ];
                 for (name, rule, reqs, want, want_seen) in cases {
                     let at = format!("linkerd={linkerd} upstream={proto:?}: {name}");
@@ -2462,7 +2479,7 @@ mod tests {
                     let (r, _m) = crate::runtime::block_on(async move {
                         (testing::h2_raw(&m.ctx, None, reqs).await, m)
                     });
-                    assert_eq!(r.results, [want], "{at}");
+                    assert_eq!(r.results, want, "{at}");
                     let got = seen.take();
                     let got: Option<Vec<&str>> =
                         got.as_ref().map(|v| v.iter().map(String::as_str).collect());
@@ -2472,9 +2489,10 @@ mod tests {
         }
     }
 
-    /// B-941: HTTP/1.1 の下流の CONNECT。要求の的が origin 形式・絶対形式でも、パスだけで許可する認可の下で上流に何が届くか
+    /// B-941: HTTP/1.1 の下流の CONNECT は、要求先の形によらず 400 で、上流へ届かない（以前は origin 形式・絶対形式がパスの
+    /// 規則を通り、HTTP/2 の上流へパスの無い CONNECT が届いた）
     #[test]
-    fn b941_http1_connect_with_a_path() {
+    fn b941_http1_connect_is_refused() {
         #[cfg(veil_rt_uring)]
         if crate::runtime::IoUring::new(8, 0).is_err() {
             return;
@@ -2486,12 +2504,6 @@ mod tests {
         const GET: &[u8] = b"GET /public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
         for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
             let h2_up = proto == UpstreamProto::Http2;
-            // 直す前の観測: パスの在る CONNECT は通り、HTTP/2 の上流にはパスの無い CONNECT が届く
-            let tunnel: &[&str] = if h2_up {
-                &[":method: CONNECT", ":authority: internal:22"]
-            } else {
-                &["connect /public/x http/1.1"]
-            };
             let get: &[&str] = if h2_up {
                 &[
                     ":method: GET",
@@ -2503,8 +2515,8 @@ mod tests {
                 &["get /public/x http/1.1"]
             };
             let cases: [(&'static [u8], u16, Option<&[&str]>); 4] = [
-                (ORIGIN, 200, Some(tunnel)),
-                (ABSOLUTE, 200, Some(tunnel)),
+                (ORIGIN, 400, None),
+                (ABSOLUTE, 400, None),
                 (AUTHORITY, 400, None),
                 (GET, 200, Some(get)),
             ];

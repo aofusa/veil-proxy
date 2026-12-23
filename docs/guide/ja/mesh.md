@@ -121,6 +121,8 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   Gateway API の `HTTPRoute`。
 - ambient: veil を **waypoint** にします（HBONE: 15008 の mTLS の上の HTTP/2 CONNECT、Envoy の内部リスナー、
   `filter_chain_matcher`）。waypoint での L7 の `AuthorizationPolicy` と `HTTPRoute` の振り分けを行います。ztunnel は本家のままです。
+  受けるのは正しい形の HTTP/2 の `CONNECT`（`:method` と `:authority` だけ）で、`:scheme` か `:path` の在る `CONNECT` と、HTTP/1.1 の
+  `CONNECT` は、認可とルートの前に断ります。
 - `istioctl proxy-status` / `proxy-config`（listeners・routes・clusters・endpoints・secrets）。Envoy の管理 API（15000:
   `/config_dump`・`/clusters?format=json`・`/stats`・`/ready`・`/drain_listeners`・`/quitquitquit`）を返します。
 - 準備の判定（`/ready` と、pilot-agent の準備確認が読む `/stats` の `server.state`）: Envoy と同じく、最初のリスナーと

@@ -1195,14 +1195,18 @@ fn windows_plain_relative(sub: &str) -> bool {
 /// - origin 形式（`/` で始まる）: そのまま
 /// - 絶対形式（`http://host/path`・`https://...`）: authority の後ろのパスの部分（パスの無い絶対形式は `None`）
 /// - OPTIONS の `*`: そのまま
-/// - それ以外（CONNECT の authority 形式を含む）: `None`（呼び出し側は 400）
+/// - それ以外と、CONNECT（要求先の形によらない）: `None`（呼び出し側は 400）
 ///
 /// B-317: HTTP/1.1 の CONNECT のトンネルは持たないので、authority 形式（`host:443`・`x/admin`）を
 /// 通常の要求として通さない（ルートの照合は catch-all にしか合わず、上流は `/admin` と読んでいた。F18）
 ///
+/// B-941: パスの在る CONNECT（`CONNECT /path`・`CONNECT http://host/path`）も通さない（RFC 9112 §3.2.3: CONNECT の要求先は
+/// authority 形式だけ）。以前は、認可とルートはパスで評価するのに、メッシュの HTTP/2 の上流へはパスの無い CONNECT を送った。
+/// 上流の CONNECT への 2xx はトンネルの成立で、長さの無い応答として読むこともできない
+///
 /// B-373: `#` を含む要求先・UTF-8 でない要求先も `None`（[`request_target_is_clean`]）。
 pub(crate) fn origin_form_target(method: &[u8], target: &[u8]) -> Option<std::ops::Range<usize>> {
-    if !request_target_is_clean(target) {
+    if method == b"CONNECT" || !request_target_is_clean(target) {
         return None;
     }
     if target.first() == Some(&b'/') || (target == b"*" && method.eq_ignore_ascii_case(b"OPTIONS"))
@@ -2498,6 +2502,19 @@ mod idempotent_method_tests {
         assert_eq!(
             super::origin_form_target(b"GET", b"http://h/admin"),
             Some(8..14)
+        );
+    }
+
+    /// B-941: CONNECT は、要求先にパスが在っても通さない（ほかのメソッドの同じ要求先は通る）
+    #[test]
+    fn b941_origin_form_target_rejects_connect_with_a_path() {
+        for target in [&b"/admin"[..], b"/", b"http://h/admin", b"*", b"h:443"] {
+            assert_eq!(super::origin_form_target(b"CONNECT", target), None);
+        }
+        assert_eq!(super::origin_form_target(b"OPTIONS", b"/admin"), Some(0..6));
+        assert_eq!(
+            super::origin_form_target(b"PROPFIND", b"/admin"),
+            Some(0..6)
         );
     }
 

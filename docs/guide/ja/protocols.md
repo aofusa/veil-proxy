@@ -361,9 +361,11 @@ enable_connect_protocol = true   # SETTINGS_ENABLE_CONNECT_PROTOCOL を広告す
 - トンネルのストリームには `stream_idle_timeout_secs`・要求本文のタイムアウトを適用しません（そもそもアイドルになるため）。
   ルートの `websocket_idle_timeout_secs` を使ってください。トンネルは接続の `max_concurrent_streams` に数えます。
 - `Proxy` のルートで `:protocol` が `websocket` 以外なら 501、`Proxy` 以外のルート（ライブラリのハンドラを除く）は 400 です。
-  `:protocol` の無い素の `CONNECT` は 405 で断ります。
 - `:protocol` は `CONNECT` にだけ、かつ設定を広告しているときだけ受け付けます。それ以外はストリーム（HTTP/2）・要求（HTTP/3）を
   不正として拒否します。
+- 素の `CONNECT` のトンネルは中継しません。ルートを選ぶ前に断ります。HTTP/1.1 は要求先の形（`CONNECT host:443`・
+  `CONNECT /path`）によらず 400、HTTP/2 はストリームを `PROTOCOL_ERROR` でリセットします。HTTP/3 は 405 で、`:protocol` の無い
+  `CONNECT` に `:scheme` か `:path` が在れば不正な要求として扱います。
 
 ### 動作
 
