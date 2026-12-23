@@ -1417,6 +1417,11 @@ impl crate::http2::upstream_mux::MuxIo for SimpleTlsClientStream {
         write.poll(self.inner.as_raw_fd(), Some(&mut self.conn), cx)
     }
 
+    #[cfg(veil_rt_uring)]
+    fn write_yielded(write: &Self::Write) -> bool {
+        write.yielded()
+    }
+
     fn try_read(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         crate::tls_writev::read_at_once(
             self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),

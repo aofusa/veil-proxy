@@ -700,8 +700,14 @@ fn run_buffered(kind: Kind) {
         check_pattern("sent with Finished", &got);
         let mut c = t.join().unwrap();
 
-        up.write_all(&pattern_chunk(0, BLOCK)).unwrap();
-        c.run_until("a block from the upstream", &log, |c| c.got.len() >= BLOCK);
+        // 塊はソケットのバッファより大きいことがあるので、書きながら読む（B-921）
+        std::thread::scope(|s| {
+            let t = s.spawn(|| (&up).write_all(&pattern_chunk(0, BLOCK)));
+            c.run_until("a block from the upstream", &log, |c| c.got.len() >= BLOCK);
+            t.join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("writing a block from the upstream: {e}\n{}", log()));
+        });
         check_pattern("a block from the upstream", &c.got);
 
         c.conn.writer().write_all(&pattern_chunk(0, early)).unwrap();
@@ -924,18 +930,30 @@ fn run_full_records(kind: Kind) {
     let relay = spawn_relay_with("terminate", l.local_addr().unwrap().port(), kind, "");
     let log = || relay.veil.log();
     let mut c = Duplex::connect(relay.l4, b"");
-    let mut up = accept(&l);
+    let up = accept(&l);
     for len in [RECORD - 1, RECORD, RECORD + 1, 2 * RECORD, 4 * RECORD] {
         for _ in 0..3 {
             c.got.clear();
             c.conn.writer().write_all(&pattern_chunk(0, len)).unwrap();
-            c.run_until("client sends", &log, |c| !c.conn.wants_write());
-            let mut got = vec![0; len];
-            up.read_exact(&mut got)
-                .unwrap_or_else(|e| panic!("{len} bytes: {e}\n{}", log()));
+            // 送る側と受ける側を並行に回す（B-921）
+            let got = std::thread::scope(|s| {
+                let t = s.spawn(|| {
+                    let mut got = vec![0; len];
+                    (&up).read_exact(&mut got).map(|()| got)
+                });
+                c.run_until("client sends", &log, |c| !c.conn.wants_write());
+                t.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{len} bytes: {e}\n{}", log()))
+            });
             check_pattern("full records", &got);
-            up.write_all(&got).unwrap();
-            c.run_until("the echo", &log, |c| c.got.len() >= len);
+            std::thread::scope(|s| {
+                let t = s.spawn(|| (&up).write_all(&got));
+                c.run_until("the echo", &log, |c| c.got.len() >= len);
+                t.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("echoing {len} bytes: {e}\n{}", log()));
+            });
             check_pattern("the echo", &c.got);
         }
     }

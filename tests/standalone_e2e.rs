@@ -55,6 +55,11 @@ mod l4_shutdown_tests;
 #[path = "standalone/l4_tls_relay_tests.rs"]
 mod l4_tls_relay_tests;
 
+// B-859: L4 の UDP の中継で、1 つの送り手が送り続ける間、別のセッションが進む
+#[cfg(all(unix, feature = "l4-proxy"))]
+#[path = "standalone/b859_udp_relay_tests.rs"]
+mod b859_udp_relay_tests;
+
 // B-510・B-511・B-521: 管理 API の応答の長さ・証明書の再読み込み（SIGHUP・管理 API）・アクセスログの status
 #[path = "standalone/admin_reload_tests.rs"]
 mod admin_reload_tests;
@@ -132,15 +137,25 @@ mod b896_tests;
 #[path = "standalone/b901_h3_upstream_silent_tests.rs"]
 mod b901_h3_upstream_silent_tests;
 
+// 素の HTTP/2 のクライアントと、時間・メモリを測る試験の共有の道具（b893_・f408_）
+#[cfg(all(unix, feature = "http2"))]
+#[path = "standalone/h2_raw_client.rs"]
+mod h2_raw_client;
+
 // B-893: HTTP/2・HTTP/3 の静的配信が大きいファイルを丸ごと読む（RSS は /proc を読むので Linux だけ）
 #[cfg(all(target_os = "linux", feature = "http2"))]
 #[path = "standalone/b893_static_large_file_tests.rs"]
 mod b893_static_large_file_tests;
 
-// F-408: HTTP/2 の静的配信が大きいファイルを塊で読んで送る（fd の数は /proc を読むので Linux だけ）
-#[cfg(all(target_os = "linux", feature = "http2"))]
+// F-408: HTTP/2 の静的配信が大きいファイルを塊で読んで送る（全 unix。/proc を読む試験はファイルの中で Linux に限る）
+#[cfg(all(unix, feature = "http2"))]
 #[path = "standalone/f408_h2_static_streaming_tests.rs"]
 mod f408_h2_static_streaming_tests;
+
+// B-926: HTTP/2 の受信の接続ウィンドウは設定の値まで補充する
+#[cfg(all(unix, feature = "http2"))]
+#[path = "standalone/b926_h2_conn_window_tests.rs"]
+mod b926_h2_conn_window_tests;
 
 use standalone::*;
 use std::time::Duration;

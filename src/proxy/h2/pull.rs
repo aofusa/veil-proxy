@@ -18,16 +18,13 @@ use std::rc::Rc;
 /// 1 回の写し（数十 µs）の間しかほかのストリームを待たせない大きさ
 pub(super) const PULL_UNIT: usize = 256 * 1024;
 const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
+// B-932: 1 単位で送り切れるファイルは、枠が空いていれば引き取りにせず丸ごと読む
+const _: () = assert!(PULL_UNIT as u64 == cache::STREAM_WHOLE_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
 /// 2 にするのは、1 本がディスクを待つ間に、もう 1 本を進めるため。バイト数でなく数で抑えるのは、バッファの大きさが読む量に
 /// 依らないため（小さいウィンドウのストリームが並ぶと、バイト数の上限ではバッファがストリームの数だけ要る）
 const PULL_UNITS: usize = 2;
-
-/// io_uring で、引き取り式の送りがこの量だけ進むごとに 1 度譲る。4 単位ごと。譲りは、積まれた SQE も処理を待つ完了も無ければ
-/// カーネルへ入らないので、1 MiB の暗号化（数百 µs）に対して費用にならず、ほかの接続の待ちは 1 MiB を送る時間で止まる
-#[cfg(veil_rt_uring)]
-const PULL_YIELD_BYTES: u64 = 4 * PULL_UNIT as u64;
 
 /// ワーカーが取っておく `PULL_UNIT` のバッファの数
 const PULL_BUF_POOL_CAP: usize = 4;
@@ -489,19 +486,6 @@ where
         && (conn_window <= 0 || conn.stream_send_window(id) <= 0)
 }
 
-/// ユーザー空間の TLS の接続で、[`PULL_YIELD_BYTES`] を送るごとに 1 度譲る（io_uring だけ）。
-///
-/// 読みは `preadv2`、書きは生の `writev(2)`、起こしは通知なので、相手が遅れずに読む間はリングの完了を待つ所が無い。実行可能の
-/// 列も空にならず、同じワーカーのほかの接続の完了・受理・タイマーは `SUBMIT_INTERVAL` 回の poll ごとにしか届かない。
-/// 平文と kTLS の書き込みはリングを通るので、書くたびに完了を待つ。reactor は `writev(2)` ごとに予算を数える
-#[cfg(veil_rt_uring)]
-pub(super) async fn yield_for_completions(scratch: &mut H2DriveScratch) {
-    if scratch.conn_sent.wrapping_sub(scratch.pull_yield_mark) >= PULL_YIELD_BYTES {
-        scratch.pull_yield_mark = scratch.conn_sent;
-        crate::runtime::yield_now().await;
-    }
-}
-
 /// [`h2_select_readable_notify_or_sweep`] の、引き取り式のストリームがある間のもの。可読の待ち（`readable`）を、通知に負けても
 /// 捨てずに次の周回へ持ち越す。
 ///
@@ -759,7 +743,7 @@ mod tests {
     }
 
     /// 大きい応答を続けて配っても、送信バッファは最初の応答で用意した物のまま（応答ごと・単位ごとの確保と写しが無い）
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn f408_write_buffer_is_kept_across_large_responses() {
         const LEN: u64 = 5 * PULL_UNIT as u64 + 1000;
@@ -808,7 +792,7 @@ mod tests {
     }
 
     /// io_uring を使えるか（使えない環境では実行器が要る試験を飛ばす。reactor では常に真）
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn runtime_available() -> bool {
         #[cfg(veil_rt_uring)]
         return crate::runtime::IoUring::new(8, 0).is_ok();
@@ -816,7 +800,8 @@ mod tests {
         true
     }
 
-    /// 読みがページキャッシュに当たらない（`RWF_NOWAIT` を受け付けない）ファイル
+    /// 読みが必ず offload を通るファイル（中身は "Linux version" で始まる）。Linux は `RWF_NOWAIT` を受け付けない
+    /// `/proc/version`
     #[cfg(target_os = "linux")]
     fn uncached_file() -> std::sync::Arc<std::fs::File> {
         // 理由付き allow: テストのフィクスチャ（ホットパス外）
@@ -824,11 +809,20 @@ mod tests {
         std::sync::Arc::new(std::fs::File::open("/proc/version").unwrap())
     }
 
+    /// Linux 以外は待たずに読む経路が無いので、普通の一時ファイル
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn uncached_file() -> std::sync::Arc<std::fs::File> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"Linux version").unwrap();
+        std::sync::Arc::new(file)
+    }
+
     /// offload のスレッドを全部塞ぐ。落とすと放す（断言で落ちた時も、ほかの試験の offload を止めたままにしない）
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     struct OffloadStall(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     impl OffloadStall {
         async fn start() -> Self {
             let stall = Self(Default::default());
@@ -846,7 +840,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     impl Drop for OffloadStall {
         fn drop(&mut self) {
             *self.0 .0.lock().unwrap() = true;
@@ -855,14 +849,14 @@ mod tests {
     }
 
     /// [`send_file`] のタスク 1 つと、その受信端（接続のループの代わり）
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     struct Pulling {
         rx: crate::stream_channel::Receiver<H2RespMsg>,
         gate: Rc<PullGate>,
         ended: Rc<Cell<bool>>,
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     impl Pulling {
         /// `file` の先頭の 10 バイトを引き取るタスクを起こし、許しを出して 1 度動かす
         async fn start(
@@ -900,7 +894,7 @@ mod tests {
     }
 
     /// (offload へ出している読み, 空きを待つタスク, 出ているバッファ)
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn slots() -> (usize, usize, isize) {
         let (out, waiting) = READ_SLOTS.with(|s| {
             let s = s.borrow();
@@ -911,7 +905,7 @@ mod tests {
 
     /// 1 ワーカーが offload へ出す読みは [`OFFLOAD_READS`] まで。そこまでは待たずに出て、それを超えた物はバッファを持たずに待ち、
     /// 切断されれば offload の空きを待たずに終わる。残りは来た順に読む
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn f408_offloaded_reads_are_capped_per_worker() {
         if !runtime_available() {
@@ -945,7 +939,7 @@ mod tests {
     }
 
     /// 接続を切っては繋ぐクライアントが居ても、出ている読み・バッファ・残るタスクは [`OFFLOAD_READS`] で止まる
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn f408_reads_of_closed_connections_are_capped() {
         if !runtime_available() {
@@ -972,7 +966,7 @@ mod tests {
     }
 
     /// 空きを渡された後に閉じた・落とされた待ちは、空きを次へ渡す
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn f408_a_read_slot_passes_over_closed_waiters() {
         use std::future::Future;
@@ -1044,7 +1038,7 @@ mod tests {
 
     /// 要求 → 許し → リセットを繰り返しても、offload の列で待つ・走っている読みは 1 接続に [`PULL_UNITS`] まで。読みが
     /// 終われば、接続へ通知が来て、次の許しが出る
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn f408_reads_of_reset_streams_count_until_they_finish() {
         use std::sync::Arc;

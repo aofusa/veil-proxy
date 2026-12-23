@@ -71,7 +71,7 @@ The following table lists default values for major configuration options:
 | `[http2]` | `initial_window_size` | `1048576` | Stream window size (1MB) |
 | `[http2]` | `max_frame_size` | `65536` | Max frame size (64KB) |
 | `[http2]` | `max_header_list_size` | `65536` | Largest decoded request header list in bytes, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE` and checked while HPACK decodes it (32 bytes added per field, RFC 7541 §4.1). A larger list closes the connection with `COMPRESSION_ERROR`; a request over veil's request header limit (8 KB or 64 fields) but within this one gets 431. Same default as `[http3] max_field_section_size` |
-| `[http2]` | `connection_window_size` | `1048576` | Connection window (1MB) |
+| `[http2]` | `connection_window_size` | `1048576` | Connection window (1MB): how many bytes of request bodies a client may have in flight on one connection. Values outside 65535–2147483647 are raised or lowered to the nearest bound |
 | `[http2]` | `max_rst_stream_per_second` | `100` | RST_STREAM rate limit |
 | `[http2]` | `max_control_frames_per_second` | `500` | Control frame rate limit |
 | `[http2]` | `max_continuation_frames` | `10` | Max CONTINUATION frames |

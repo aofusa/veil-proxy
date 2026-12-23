@@ -507,10 +507,6 @@ where
                 let wake = if drive_scratch.pulls.is_empty() {
                     h2_select_readable_notify_or_sweep(conn.raw_fd(), &notify, sweep).await
                 } else {
-                    #[cfg(veil_rt_uring)]
-                    if conn.reads_may_complete_inline() {
-                        pull::yield_for_completions(&mut drive_scratch).await;
-                    }
                     let kept = &mut kept_readable;
                     pull::select_keeping_readable(conn.raw_fd(), &notify, sweep, kept).await
                 };
@@ -1084,9 +1080,6 @@ pub(super) struct H2DriveScratch {
     conn_sent_mark: u64,
     /// 本文を引き取るストリーム（待った順。[`pull::grant`]）
     pulls: pull::Pulls,
-    /// 前に譲った時の `conn_sent`（[`pull::yield_for_completions`]）
-    #[cfg(veil_rt_uring)]
-    pull_yield_mark: u64,
 }
 
 /// 本文が `max_request_body_size` を超えた要求へ、メインループから 413 を返す（応答をまだ始めていないストリームだけ。
@@ -2106,21 +2099,14 @@ async fn h2_wasm_filter_response(
 }
 
 /// 応答ヘッダの段のローカルレスポンスを元の応答の代わりに送る（B-300）。戻り値 `(status, body_len)`。
-#[cfg(feature = "http2")]
+/// `wasm` の無いビルドは `HeadLocal` が値の無い型なので、呼び出し側が `match local {}` で受ける（B-895）。
+#[cfg(all(feature = "http2", feature = "wasm"))]
 pub(super) async fn h2_emit_head_local(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
     notify: &crate::stream_channel::Notify,
     local: super::sendfile::HeadLocal,
 ) -> (u16, u64) {
-    #[cfg(feature = "wasm")]
-    {
-        h2_emit_wasm_local_response(resp_tx, notify, local).await
-    }
-    #[cfg(not(feature = "wasm"))]
-    {
-        let _ = (resp_tx, notify);
-        match local {}
-    }
+    h2_emit_wasm_local_response(resp_tx, notify, local).await
 }
 
 /// 完結した（頭+本体一括の）レスポンスをメッセージ化して送る。戻り値 `(status, body_len)`。
@@ -4139,7 +4125,11 @@ pub(super) async fn h2_emit_upstream_response(
         .await
         {
             Ok(h) => h,
+            #[cfg(feature = "wasm")]
             Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
+            // `wasm` の無いビルドの `HeadLocal` は値の無い型（B-895）
+            #[cfg(not(feature = "wasm"))]
+            Err(local) => match local {},
         }
     };
 
@@ -4590,10 +4580,13 @@ where
                 {
                     Ok(h) => h,
                     // 上流の本文は読まないので上流の接続は戻さない（B-300）
+                    #[cfg(feature = "wasm")]
                     Err(local) => {
                         let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                         return (s, sz, false);
                     }
+                    #[cfg(not(feature = "wasm"))]
+                    Err(local) => match local {},
                 };
                 // 閉じるまでの本文は保存しない（HTTP/1.1 と同じ）
                 let mut cache = if until_close { None } else { cache };
@@ -4655,10 +4648,13 @@ where
             .await
             {
                 Ok(h) => h,
+                #[cfg(feature = "wasm")]
                 Err(local) => {
                     let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                     return (s, sz, false);
                 }
+                #[cfg(not(feature = "wasm"))]
+                Err(local) => match local {},
             };
             if let Some(ctx) = cache.as_deref_mut() {
                 h2_capture_h1_head(ctx, resp.headers, status);
@@ -4811,10 +4807,13 @@ where
         {
             Ok(h) => h,
             // 本文は読み切っている
+            #[cfg(feature = "wasm")]
             Err(local) => {
                 let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                 return (s, sz, backend_reusable && !parsed.is_connection_close);
             }
+            #[cfg(not(feature = "wasm"))]
+            Err(local) => match local {},
         };
         let (status2, sent) =
             h2_emit_full(resp_tx, notify, status, headers, Bytes::from(response_body)).await;
@@ -5223,7 +5222,7 @@ pub(super) async fn h2_sendfile(
     let (info, data, served_at) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return Box::pin(h2_send_open_file(static_route!(), at, info)).await;
+            return h2_open_file_task(static_route!(), at, info).await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5249,7 +5248,7 @@ pub(super) async fn h2_sendfile(
             match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
                 Some(cache::StaticFileOutcome::Open(info)) => {
-                    return Box::pin(h2_send_open_file(static_route!(), idx_at, info)).await;
+                    return h2_open_file_task(static_route!(), idx_at, info).await;
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5317,14 +5316,7 @@ pub(super) async fn h2_sendfile(
             )
         }
         Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
-            return Box::pin(h2_send_open_sibling(
-                static_route!(),
-                sreq,
-                mime_type,
-                sib_info,
-                sib,
-            ))
-            .await;
+            return h2_open_sibling_task(static_route!(), sreq, mime_type, sib_info, sib).await;
         }
         None => build_h2_static_response(
             &sreq,
@@ -5407,6 +5399,32 @@ impl H2StaticRoute<'_> {
             Err(sent) => sent,
         }
     }
+}
+
+/// [`h2_send_open_file`] を箱に入れる。
+///
+/// 呼び出し側に展開させない: 箱へ移す前のフューチャの置き場所が、塊で送らない要求の poll のスタックにも載る（B-932）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_file_task<'a>(
+    route: H2StaticRoute<'a>,
+    served_at: cache::At<'a>,
+    info: cache::CachedFileInfo,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_file(route, served_at, info))
+}
+
+/// [`h2_send_open_sibling`] を箱に入れる（[`h2_open_file_task`] と同じ理由で展開させない）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_sibling_task<'a>(
+    route: H2StaticRoute<'a>,
+    sreq: crate::static_response::StaticRequest<'a>,
+    mime: &'a str,
+    info: cache::CachedFileInfo,
+    sib: cache::precompressed::Sibling,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_sibling(route, sreq, mime, info, sib))
 }
 
 /// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す

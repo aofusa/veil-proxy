@@ -335,7 +335,13 @@ where
             settings.initial_window_size as i32,
         );
 
-        // コネクションウィンドウサイズを設定から取得
+        // コネクションウィンドウサイズを設定から取得。
+        // B-926: 接続のウィンドウは SETTINGS で縮められない（RFC 9113 §6.9.2。相手は 65,535 まで送ってよい）ので下限は
+        // 65,535、上限は 2^31-1（§6.9.1）。補充（DATA の受信ごと）はこの丸めた値を目標にする
+        let mut settings = settings;
+        settings.connection_window_size = settings
+            .connection_window_size
+            .clamp(defaults::CONNECTION_WINDOW_SIZE, i32::MAX as u32);
         let conn_window = settings.connection_window_size as i32;
 
         // DoS 対策用のタイムスタンプを初期化
@@ -1786,8 +1792,9 @@ where
     /// あり、直接 `write_all` すると順序が壊れるため。送出は次回の `flush_write_buf` で行われる。
     pub fn replenish_recv_window(&mut self, stream_id: u32) {
         // コネクションレベル
-        let conn_increment = defaults::CONNECTION_WINDOW_SIZE as i32 - self.conn_recv_window;
-        if conn_increment > (defaults::CONNECTION_WINDOW_SIZE as i32 / 2) {
+        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_increment = conn_target - self.conn_recv_window;
+        if conn_increment > (conn_target / 2) {
             let frame = self
                 .frame_encoder
                 .encode_window_update(0, conn_increment as u32);
@@ -1820,8 +1827,9 @@ where
     /// WINDOW_UPDATE を送信 (必要に応じて)
     async fn maybe_send_window_update(&mut self, stream_id: u32) -> Http2Result<()> {
         // コネクションレベル
-        let conn_increment = defaults::CONNECTION_WINDOW_SIZE as i32 - self.conn_recv_window;
-        if conn_increment > (defaults::CONNECTION_WINDOW_SIZE as i32 / 2) {
+        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_increment = conn_target - self.conn_recv_window;
+        if conn_increment > (conn_target / 2) {
             let frame = self
                 .frame_encoder
                 .encode_window_update(0, conn_increment as u32);
@@ -4280,6 +4288,74 @@ mod tests {
         conn.recv_data_for_streaming(1, false, 100).expect("recv 2");
         conn.replenish_recv_window(1);
         assert!(conn.write_buf.is_empty(), "閾値未満では補充しない");
+    }
+
+    /// 接続とストリームの受信ウィンドウを 1 MiB にした接続（ストリーム 1 は本文の続きを待つ）。
+    fn b926_conn_with_large_window() -> Http2Connection<RecordingStream> {
+        let settings = Http2Settings {
+            initial_window_size: 1024 * 1024,
+            connection_window_size: 1024 * 1024,
+            ..Http2Settings::default()
+        };
+        let mut conn = Http2Connection::new(RecordingStream::new(), settings);
+        let stream = conn.streams.get_or_create_client_stream(1).expect("create");
+        stream.recv_headers(false).expect("recv_headers");
+        conn
+    }
+
+    /// `frames` の中の接続レベルの WINDOW_UPDATE の増分。
+    fn b926_connection_increments(frames: &[(u8, u8, u32, Vec<u8>)]) -> Vec<u32> {
+        frames
+            .iter()
+            .filter(|(t, _, sid, _)| *t == 0x8 && *sid == 0)
+            .map(|(_, _, _, p)| u32::from_be_bytes([p[0], p[1], p[2], p[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn b926_replenish_restores_the_configured_connection_window() {
+        let mut conn = b926_conn_with_large_window();
+        conn.recv_data_for_streaming(1, false, 600_000)
+            .expect("recv");
+        conn.replenish_recv_window(1);
+        assert_eq!(
+            b926_connection_increments(&parse_frames(&conn.write_buf)),
+            [600_000]
+        );
+        assert_eq!(conn.conn_recv_window, 1024 * 1024);
+
+        // 消費が半分以下なら積まない。
+        conn.write_buf.clear();
+        conn.recv_data_for_streaming(1, false, 100).expect("recv 2");
+        conn.replenish_recv_window(1);
+        assert!(conn.write_buf.is_empty());
+    }
+
+    #[test]
+    fn b926_handle_data_restores_the_configured_connection_window() {
+        let mut conn = b926_conn_with_large_window();
+        let data = vec![0u8; 600_000];
+        drive(conn.handle_data(1, false, &data)).expect("data");
+        let out = conn.stream.concat();
+        assert_eq!(b926_connection_increments(&parse_frames(&out)), [600_000]);
+        assert_eq!(conn.conn_recv_window, 1024 * 1024);
+    }
+
+    #[test]
+    fn b926_connection_window_stays_in_the_protocol_range() {
+        // 接続のウィンドウは SETTINGS で縮められないので、相手は 65,535 まで送ってよい（RFC 9113 §6.9.2）。
+        for (configured, effective) in [(16_384, 65_535), (u32::MAX, i32::MAX)] {
+            let settings = Http2Settings {
+                connection_window_size: configured,
+                ..Http2Settings::default()
+            };
+            let mut conn = Http2Connection::new(RecordingStream::new(), settings);
+            assert_eq!(conn.conn_recv_window, effective, "configured {configured}");
+            let stream = conn.streams.get_or_create_client_stream(1).expect("create");
+            stream.recv_headers(false).expect("recv_headers");
+            conn.recv_data_for_streaming(1, false, 40_000)
+                .expect("within the protocol's initial window");
+        }
     }
 
     #[test]

@@ -593,13 +593,13 @@ mod tests {
     }
 
     /// 1 秒以内の上りには、本文の待ちにも書き込みにも、可読の待ち（io_uring の `POLL_ADD`・kqueue と WSAPoll の `poll(2)` と
-    /// 登録）の費用を載せない。書き込みの回数にもよらない
+    /// 登録）の費用を載せない。書き込みの回数にもよらない（回数は、時計の刻みが 10 ms の OS でも 1 秒に十分収まる数にする）
     #[cfg(not(veil_poller_epoll))]
     #[test]
     fn b911_a_fast_upload_is_not_watched() {
         with_upstream(|mut upstream, peer| async move {
             let mut upstream = WatchedUpstream::new(&mut upstream, true);
-            for _ in 0..24 {
+            for _ in 0..8 {
                 let read = read_or_early_reply(body_after(2), &mut upstream).await;
                 assert!(read.is_some());
                 let (written, _) = upstream.write_buf(vec![b'a'; 512]).await;
