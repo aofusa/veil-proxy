@@ -510,7 +510,7 @@ pub(crate) fn read_cached_exact(file: &std::fs::File, len: usize) -> Option<Vec<
 /// Linux はページキャッシュにある分を `preadv2(RWF_NOWAIT)` でワーカーの上で読み、残り（ディスクを待つ分・`RWF_NOWAIT` を
 /// 受け付けないファイル）と、ほかの OS では全部を offload で読む（ワーカーの上でブロックする読み方をしない）。
 /// `len` に届かずに終わったら（ファイルが縮んだ）`UnexpectedEof`
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) async fn read_chunk_at(
     file: &std::sync::Arc<std::fs::File>,
     mut buf: bytes::BytesMut,
@@ -525,7 +525,7 @@ pub(crate) async fn read_chunk_at(
 }
 
 /// [`read_chunk_at`] の、待たずに読める分。`len` までの読めた量を返す（Linux 以外では常に 0。残りは [`read_chunk_offloaded`]）
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) fn read_chunk_now(
     file: &std::fs::File,
     buf: &mut bytes::BytesMut,
@@ -563,7 +563,7 @@ pub(crate) fn read_chunk_now(
 }
 
 /// [`read_chunk_at`] の、待つ読み（全部を offload のスレッドで読む）。呼んだタスクが終わりを待つ間、バッファは読みの側が持つ
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) async fn read_chunk_offloaded(
     file: &std::sync::Arc<std::fs::File>,
     mut buf: bytes::BytesMut,
@@ -582,13 +582,13 @@ pub(crate) async fn read_chunk_offloaded(
 }
 
 /// `file` の `offset` から `out` を全部読む（offload のスレッドで呼ぶ）
-#[cfg(all(feature = "http2", unix))]
+#[cfg(all(any(feature = "http2", feature = "http3"), unix))]
 fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
 }
 
 /// `file` の `offset` から `out` を全部読む（offload のスレッドで呼ぶ。Windows 版）
-#[cfg(all(feature = "http2", windows))]
+#[cfg(all(any(feature = "http2", feature = "http3"), windows))]
 fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut n = 0;
@@ -788,7 +788,7 @@ mod tests {
     }
 
     /// F-408: 塊の読みは求めた範囲をちょうど返し、前の内容の後ろへ足す。ファイルの終わりに届いたら誤り
-    #[cfg(feature = "http2")]
+    #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
     fn f408_read_chunk_at_returns_the_exact_range() {
         let dir = tempfile::tempdir().unwrap();

@@ -9,14 +9,13 @@
 // B-893: 以前は本文を丸ごと、F-408 の最初の形は 1 ストリームに 7 塊を、送り終えるまで持った
 
 use super::*;
+use crate::file_reads::ReadSlot;
+pub(super) use crate::file_reads::PULL_UNIT;
 use bytes::BytesMut;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-/// 1 回の許しの上限（1 回に読む量・1 周に 1 ストリームが送る量）。ページキャッシュに在る普通の静的ファイルが 1 回の読みで済み、
-/// 1 回の写し（数十 µs）の間しかほかのストリームを待たせない大きさ
-pub(super) const PULL_UNIT: usize = 256 * 1024;
 const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
@@ -31,11 +30,6 @@ const PULL_YIELD_BYTES: u64 = 4 * PULL_UNIT as u64;
 
 /// ワーカーが取っておく `PULL_UNIT` のバッファの数
 const PULL_BUF_POOL_CAP: usize = 4;
-
-/// 1 ワーカーが同時に offload へ出しておく、引き取りの読みの数（接続を閉じても、出した読みは取り消せずに残る）。FS の
-/// スレッドは全ワーカーで `FS_THREADS_MAX` 本までなので、1 ワーカーだけが冷たいファイルを配る時も全部のスレッドを使える
-/// 最小の値。読みのバッファは、接続を切っては繋ぐクライアントが居ても、ワーカーごとにこの数 × `PULL_UNIT`（2 MiB）で止まる
-const OFFLOAD_READS: usize = crate::runtime::offload::FS_THREADS_MAX;
 
 thread_local! {
     /// `PULL_UNIT` のバッファのプール（中身は空で、ほかに参照が無いものだけ。[`crate::pool::body_buf_put`] と同じ規則）
@@ -172,126 +166,10 @@ impl Drop for Reading<'_> {
     }
 }
 
-/// このワーカーの、offload へ出している引き取りの読みの数と、空きを待つタスクの列
-struct ReadSlots {
-    out: usize,
-    next_ticket: u64,
-    /// 来た順（番号は昇順）。空でない間は `out` が [`OFFLOAD_READS`]（空いた分は減らさずに先頭へ渡す）
-    waiting: VecDeque<(u64, std::task::Waker)>,
-}
-
-thread_local! {
-    static READ_SLOTS: RefCell<ReadSlots> = const {
-        RefCell::new(ReadSlots { out: 0, next_ticket: 0, waiting: VecDeque::new() })
-    };
-}
-
-/// offload へ読みを 1 つ出してよい印（[`OFFLOAD_READS`] まで）。落とすと、待ちの先頭へ渡すか、数えを返す
-struct ReadSlot(());
-
-impl ReadSlot {
-    fn try_take() -> Option<Self> {
-        READ_SLOTS.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.out >= OFFLOAD_READS {
-                return None;
-            }
-            s.out += 1;
-            Some(Self(()))
-        })
-    }
-
-    /// 空くまで来た順に待つ。受信端が閉じたら、空きを待たずに `None`
-    async fn wait(resp_tx: &crate::stream_channel::Sender<H2RespMsg>) -> Option<Self> {
-        let mut place = Place(None);
-        std::future::poll_fn(|cx| {
-            if resp_tx.poll_closed(cx).is_ready() {
-                return std::task::Poll::Ready(None);
-            }
-            place.poll(cx).map(Some)
-        })
-        .await
-    }
-}
-
-impl Drop for ReadSlot {
-    fn drop(&mut self) {
-        // B-729: スレッドの終わりの破棄の中で落とされることがある（表が先に破棄されていたら何もしない）
-        let next = READ_SLOTS.try_with(|s| {
-            let mut s = s.borrow_mut();
-            let next = s.waiting.pop_front();
-            if next.is_none() {
-                s.out -= 1;
-            }
-            next
-        });
-        if let Ok(Some((_, waker))) = next {
-            waker.wake();
-        }
-    }
-}
-
-/// 待ちの列での自分の番号。落とすと列から抜ける。もう空きを渡されていたら、次へ渡す
-struct Place(Option<u64>);
-
-impl Place {
-    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<ReadSlot> {
-        use std::task::Poll;
-        let Some(ticket) = self.0 else {
-            if let Some(slot) = ReadSlot::try_take() {
-                return Poll::Ready(slot);
-            }
-            READ_SLOTS.with(|s| {
-                let mut s = s.borrow_mut();
-                self.0 = Some(s.next_ticket);
-                let entry = (s.next_ticket, cx.waker().clone());
-                s.next_ticket += 1;
-                s.waiting.push_back(entry);
-            });
-            return Poll::Pending;
-        };
-        READ_SLOTS.with(|s| {
-            let mut s = s.borrow_mut();
-            match s.waiting.binary_search_by_key(&ticket, |w| w.0) {
-                Ok(i) => {
-                    if !s.waiting[i].1.will_wake(cx.waker()) {
-                        s.waiting[i].1 = cx.waker().clone();
-                    }
-                    Poll::Pending
-                }
-                // 列に無い = 空きを渡された
-                Err(_) => {
-                    self.0 = None;
-                    Poll::Ready(ReadSlot(()))
-                }
-            }
-        })
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let Some(ticket) = self.0 else {
-            return;
-        };
-        let left = READ_SLOTS.try_with(|s| {
-            let mut s = s.borrow_mut();
-            match s.waiting.binary_search_by_key(&ticket, |w| w.0) {
-                Ok(i) => s.waiting.remove(i),
-                Err(_) => None,
-            }
-        });
-        // 渡さないと、空きが在るのに誰も起きない
-        if matches!(left, Ok(None)) {
-            drop(ReadSlot(()));
-        }
-    }
-}
-
 /// 許し 1 回の分の続きを offload で読む（`buf` は待たずに読めた `n` バイトまで。`at` は 1 単位の先頭）。接続がストリームを
 /// 捨てたら `None`。
 ///
-/// 出している読みが [`OFFLOAD_READS`] に達していたら、バッファを返してから空きを待つ。待つ間に持つのは fd と小さい状態だけで、
+/// 出している読みが `file_reads::OFFLOAD_READS` に達していたら、バッファを返してから空きを待つ。待つ間に持つのは fd と小さい状態だけで、
 /// 切断されればその場で終わる。待つ間にページキャッシュに載ったかもしれないので、待たない読みからやり直す
 async fn read_missed(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
@@ -541,6 +419,8 @@ pub(super) async fn select_keeping_readable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::file_reads::{test_support::*, OFFLOAD_READS, READ_SLOTS};
 
     /// 2 単位目からは同じバッファを使う（読みごとの確保が無い）。本文の参照が残っている間はプールへ戻さない
     #[test]
@@ -817,53 +697,6 @@ mod tests {
     }
 
     /// 読みが必ず offload を通るファイル（中身は "Linux version" で始まる）。Linux は `RWF_NOWAIT` を受け付けない
-    /// `/proc/version`
-    #[cfg(target_os = "linux")]
-    fn uncached_file() -> std::sync::Arc<std::fs::File> {
-        // 理由付き allow: テストのフィクスチャ（ホットパス外）
-        #[allow(clippy::disallowed_methods)]
-        std::sync::Arc::new(std::fs::File::open("/proc/version").unwrap())
-    }
-
-    /// Linux 以外は待たずに読む経路が無いので、普通の一時ファイル
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn uncached_file() -> std::sync::Arc<std::fs::File> {
-        use std::io::Write;
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"Linux version").unwrap();
-        std::sync::Arc::new(file)
-    }
-
-    /// offload のスレッドを全部塞ぐ。落とすと放す（断言で落ちた時も、ほかの試験の offload を止めたままにしない）
-    #[cfg(unix)]
-    struct OffloadStall(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
-
-    #[cfg(unix)]
-    impl OffloadStall {
-        async fn start() -> Self {
-            let stall = Self(Default::default());
-            for _ in 0..crate::runtime::offload::FS_THREADS_MAX {
-                let open = std::sync::Arc::clone(&stall.0);
-                crate::runtime::spawn(crate::runtime::offload::offload(move || {
-                    let mut ok = open.0.lock().unwrap();
-                    while !*ok {
-                        ok = open.1.wait(ok).unwrap();
-                    }
-                }));
-            }
-            crate::runtime::yield_now().await;
-            stall
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for OffloadStall {
-        fn drop(&mut self) {
-            *self.0 .0.lock().unwrap() = true;
-            self.0 .1.notify_all();
-        }
-    }
-
     /// [`send_file`] のタスク 1 つと、その受信端（接続のループの代わり）
     #[cfg(unix)]
     struct Pulling {

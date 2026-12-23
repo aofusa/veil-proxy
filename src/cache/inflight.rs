@@ -101,7 +101,7 @@ pub(super) fn charge(data: Bytes, reserved: Option<UncachedRead>) -> Bytes {
 }
 
 /// [`read_whole_file`] が本体を返せなかった理由
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub enum WholeReadError {
     /// 丸ごと読む量の上限に達した（503 相当）
     Busy,
@@ -111,7 +111,7 @@ pub enum WholeReadError {
 
 /// 塊で送る配信のうち、その場で圧縮するファイル（全体が要る）を丸ごと読む（F-408）。読む量は上限に対して予約し、
 /// 予約は返した本文を落とすまで（圧縮し終えるまで）持つ
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn read_whole_file(
     file: &std::sync::Arc<std::fs::File>,
     len: u64,

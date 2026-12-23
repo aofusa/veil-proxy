@@ -217,6 +217,10 @@ pub mod udp;
 #[doc(hidden)]
 pub mod stream_channel;
 
+// F-408: HTTP/2・HTTP/3 の静的配信が共有する、offload の読みの数え
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) mod file_reads;
+
 #[doc(hidden)]
 pub mod buffering;
 #[doc(hidden)]

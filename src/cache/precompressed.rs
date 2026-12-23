@@ -1302,51 +1302,8 @@ mod imp {
 #[cfg(feature = "cache")]
 pub(crate) use imp::{clear, sweep_ids, LocalTable};
 
-/// HTTP/2・HTTP/3 用: 兄弟を選んで本体（`Bytes`）まで読む（静的コンテンツキャッシュを通す）。
-/// 戻り値は本体と兄弟（名前・検証子）。本体を読んだ後にも世代が `read` から進んでいないかを確かめる（B-584）
-#[allow(clippy::too_many_arguments)]
-pub async fn select_with_content(
-    original: At<'_>,
-    original_size: u64,
-    original_validators: &Validators,
-    original_id: FileId,
-    read: ReadStamp,
-    mime: &str,
-    accept_encoding: Option<&[u8]>,
-    pre: Precompressed,
-    compression: &CompressionConfig,
-    ofc: Option<&OpenFileCacheConfig>,
-    content_cfg: &super::StaticContentCacheConfig,
-) -> Option<(bytes::Bytes, Sibling)> {
-    let sib = select(
-        original,
-        original_size,
-        original_validators,
-        original_id,
-        read,
-        mime,
-        accept_encoding,
-        pre,
-        compression,
-        ofc,
-    )
-    .await?;
-    // 兄弟の鍵（open_file_cache と同じ。元のファイルの鍵に兄弟の番号を混ぜた値）で本体を引く
-    let at = sib.at(original);
-    match super::get_static_file_with_content(at, ofc, content_cfg).await? {
-        super::StaticFileOutcome::File(info, data)
-            if info.file_size == sib.info.file_size
-                && data.len() as u64 == info.file_size
-                && read.unchanged() =>
-        {
-            Some((data, sib))
-        }
-        _ => None,
-    }
-}
-
 /// [`select_to_stream`] が選んだ兄弟
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub enum SiblingContent {
     /// 本体まで読んだ
     Whole(bytes::Bytes, Sibling),
@@ -1354,8 +1311,9 @@ pub enum SiblingContent {
     Open(CachedFileInfo, Sibling),
 }
 
-/// [`select_with_content`] の、大きい兄弟を塊で送る呼び出し側の版（F-408。`open_static_file` と同じ分かれ目）
-#[cfg(feature = "http2")]
+/// HTTP/2・HTTP/3 用: 兄弟を選んで、小さければ本体まで読み、大きければ開く（F-408。分かれ目は `open_static_file` と同じ）。
+/// 開いた後にも世代が `read` から進んでいないかを確かめる（B-584）
+#[cfg(any(feature = "http2", feature = "http3"))]
 #[allow(clippy::too_many_arguments)]
 pub async fn select_to_stream(
     original: At<'_>,
