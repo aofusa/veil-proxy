@@ -126,8 +126,8 @@ impl PrioLevels {
 }
 
 impl FileStreams {
-    /// offload の読みの数え
-    #[cfg(test)]
+    /// offload の読みの数え（使う試験は unix だけ）
+    #[cfg(all(test, unix))]
     pub(super) fn reads(&self) -> u32 {
         self.reads.as_ref().map_or(0, |r| r.get())
     }
