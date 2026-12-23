@@ -948,7 +948,7 @@ pub(super) async fn proxy_http_pooled(
             // 再送しない `Dead` は 502（B-629）、要求の本文がクライアントの側で終わった `Client` は上流の接続を戻さず
             // stale-if-error も返さない（B-627）
             unanswered => {
-                Box::pin(answer_early_or_unrelayed(
+                let r = Box::pin(answer_early_or_unrelayed(
                     client_stream,
                     &mut backend_stream,
                     matches!(unanswered, Relay::Dead) && (content_length > 0 || is_chunked),
@@ -960,7 +960,18 @@ pub(super) async fn proxy_http_pooled(
                     cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
                 ))
-                .await
+                .await;
+                if r.is_some() {
+                    HTTP_POOL.with(|p| {
+                        p.borrow_mut().put(
+                            pool_key,
+                            backend_stream,
+                            security.max_idle_connections_per_host,
+                            security.idle_connection_timeout_secs,
+                        )
+                    });
+                }
+                r
             }
         };
     }
