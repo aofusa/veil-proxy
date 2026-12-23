@@ -78,8 +78,6 @@ use crate::proxy::{check_security, SecurityCheckResult};
 
 // F-233: 機能ごとのファイル（子モジュールは `use super::*;` で親の名前を見る）
 mod admission;
-mod file_body;
-use self::file_body::*;
 mod request_task;
 use self::request_task::*;
 mod streaming;
@@ -901,8 +899,9 @@ struct ProxyStream {
     /// StreamBlocked で送出保留中の head（次回 drive で再送。最初の fin・`server` の扱いも持つ。B-618）。メインループが
     /// 代わりに返す決まった応答（413・502・504）の head もここに載せて送る（B-617）。
     head_pending: Option<HeadPending>,
-    /// フロー制御で部分送信になったボディ断片か、ファイルから送っている本文の続き（F-408）
-    body_pending: BodyPending,
+    /// フロー制御で部分送信になったボディ断片（`(buf, 送信済みオフセット, fin)`）。
+    /// `fin` は最後の断片に終端を載せたもの（送り切ったら応答完了）。
+    body_pending: Option<(Bytes, usize, bool)>,
     /// レスポンス終端（EOF）を受信し、fin 送出が必要（フロー制御で保留中）。
     need_fin: bool,
     /// レスポンス fin 送出済み（= レスポンス完了）。
@@ -972,7 +971,7 @@ impl ProxyStream {
             resp_rx,
             resp_started: false,
             head_pending: None,
-            body_pending: BodyPending::None,
+            body_pending: None,
             need_fin: false,
             resp_fin_sent: false,
             resp_status: 0,
@@ -1053,7 +1052,7 @@ impl ProxyStream {
         self.req_pending.clear();
         self.req_readable = false;
         self.head_pending = None;
-        self.body_pending = BodyPending::None;
+        self.body_pending = None;
         self.need_fin = false;
         self.resp_fin_sent = true;
     }
@@ -1090,7 +1089,7 @@ impl ProxyStream {
             resp_rx,
             resp_started: false,
             head_pending: None,
-            body_pending: BodyPending::None,
+            body_pending: None,
             need_fin: false,
             resp_fin_sent: false,
             resp_status: 0,
@@ -1371,14 +1370,7 @@ struct PrioLevels {
     /// 下位 8 ビット: 数が 0 でない urgency（`count`）。[`PRIO_URGENT_WORK`]: 内部の urgency 0 の仕事（送り直しを待つ
     /// 見出し・決まった応答）を残すストリームがあるかもしれない。0 なら表を 1 回回す（信号を送らない接続は普通いつも）
     bits: u16,
-    /// ファイルから本文を送っているストリーム（F-408）
-    files: FileStreams,
 }
-
-/// F-408: [`PrioLevels::bits`] の、ファイルから本文を送っているストリーム（[`BodyPending::File`]）が表に在るビット。立つ間は
-/// urgency ごとに回す駆動（`drive_proxy_streams_by_urgency`）が送る。在らない接続の駆動は変わらない（`bits` が 0 かの比較は
-/// F-360 のまま）
-const PRIO_FILES: u16 = 1 << 9;
 
 /// F-360: [`PrioLevels::bits`] の、内部の urgency 0 の仕事が残っているかもしれないビット。
 ///
@@ -1654,9 +1646,6 @@ impl Http3Handler {
         if let Some(p) = &ps {
             self.prio_levels.sub(p.prio);
         }
-        if self.prio_levels.bits & PRIO_FILES != 0 {
-            self.prio_levels.forget_file(stream_id);
-        }
         ps
     }
 
@@ -1789,10 +1778,7 @@ impl Http3Handler {
             if ps.send_blocked() {
                 watching = true;
                 let moved = conn_progress && waits_conn_credit(conn, &mut conn_limited, id);
-                if ps.body_pending.waits_for_disk() {
-                    // F-408: ディスクの読みを待つ間は、クライアントの受け取りを待っていない
-                    ps.send_watch.clear();
-                } else if ps.send_watch.stalled_tick(moved) {
+                if ps.send_watch.stalled_tick(moved) {
                     send_expired.push(id);
                     continue;
                 }
@@ -2733,26 +2719,8 @@ impl Http3Handler {
             // 内部の urgency 0 の仕事は回しながら数え直す（表を 1 回回すときは立っていない）
             levels.set_urgent(false);
         }
-        // F-408: ファイルから送る本文は、同じ urgency のほかの応答の後に、1 回の駆動で合わせて 1 単位まで送る。前の駆動で
-        // ほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）
-        let mut file_budget = crate::file_reads::PULL_UNIT;
-        let files_first = levels.files.first;
-        let mut file_sent = 0u64;
         loop {
             let level = rest.trailing_zeros() as u8;
-            let file_level = (rest != 0).then_some(level);
-            if files_first && levels.bits & PRIO_FILES != 0 {
-                let driven = levels.files.drive(
-                    h3,
-                    conn,
-                    &mut self.proxy_streams,
-                    &self.notify,
-                    file_level,
-                    &mut file_budget,
-                );
-                did_work |= driven.work;
-                file_sent += driven.sent;
-            }
             for (&stream_id, ps) in self.proxy_streams.iter_mut() {
                 let before = ps.send_watch.sent;
                 if rest != 0 && ps.drive_level() != level {
@@ -2775,26 +2743,12 @@ impl Http3Handler {
                     }
                 }
             }
-            if !files_first && levels.bits & PRIO_FILES != 0 {
-                let driven = levels.files.drive(
-                    h3,
-                    conn,
-                    &mut self.proxy_streams,
-                    &self.notify,
-                    file_level,
-                    &mut file_budget,
-                );
-                did_work |= driven.work;
-                file_sent += driven.sent;
-            }
             rest &= rest.wrapping_sub(1);
             if rest == 0 {
                 break;
             }
         }
-        levels.files.first = file_sent == 0 && progressed > 0;
-        levels.settle_files();
-        self.send_progress += progressed + file_sent;
+        self.send_progress += progressed;
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
         if send_blocked {
             self.arm_body_check();
@@ -5238,7 +5192,7 @@ mod tests {
         crate::runtime::ring::IoUring::new(8, 0).is_ok()
     }
 
-    #[cfg(all(unix, not(all(target_os = "linux", veil_rt_uring))))]
+    #[cfg(all(target_os = "linux", not(veil_rt_uring)))]
     fn runtime_available() -> bool {
         true
     }
@@ -5973,7 +5927,7 @@ mod tests {
             );
             assert!(ps.resp_fin_sent, "{name}");
             assert!(
-                ps.head_pending.is_none() && !ps.body_pending.is_some(),
+                ps.head_pending.is_none() && ps.body_pending.is_none(),
                 "{name}"
             );
             let want: u16 = std::str::from_utf8(status).unwrap().parse().unwrap();
@@ -6175,7 +6129,7 @@ mod tests {
                     });
                 }
                 Site::RetriedBody => {
-                    ps.body_pending = BodyPending::Bytes(Bytes::from_static(b"body"), 0, false);
+                    ps.body_pending = Some((Bytes::from_static(b"body"), 0, false));
                 }
                 Site::RetriedFin => ps.need_fin = true,
                 Site::Body | Site::Fin => {}
@@ -6195,7 +6149,7 @@ mod tests {
             assert!(b617_drive(&mut p, sid, &mut ps), "{name}: not ended");
             assert!(ps.resp_fin_sent && !ps.need_fin, "{name}");
             assert!(ps.head_pending.is_none(), "{name}");
-            assert!(!ps.body_pending.is_some(), "{name}");
+            assert!(ps.body_pending.is_none(), "{name}");
             assert!(!b617_drive(&mut p, sid, &mut ps), "{name}: driven again");
             // veil は相手が止めたストリームに自分のリセットを重ねない（quiche が STOP_SENDING を受けたときに積んだ、
             // 相手の値の RESET_STREAM だけ）
@@ -8471,173 +8425,5 @@ mod tests {
             Some((1, b"small".to_vec(), true)),
             "B did not get the credit first after its PRIORITY_UPDATE"
         );
-    }
-
-    // --------------------
-    // F-408: 大きい静的ファイルを塊で読んで送る
-    // --------------------
-
-    /// `file` の `start` から `len` バイトを本文にする応答を、要求のタスクの代わりに `sid` へ流す
-    #[cfg(unix)]
-    fn f408_respond(
-        hp: &mut HandlerPair,
-        sid: u64,
-        file: &Arc<std::fs::File>,
-        start: u64,
-        len: u64,
-    ) {
-        use crate::http3_stream::RespMsg;
-        let (resp_tx, resp_rx) = crate::http3_stream::resp_channel(4);
-        let head = RespMsg::Head {
-            status: 200,
-            headers: Vec::new(),
-            own_server: false,
-        };
-        assert!(resp_tx.try_send(head).is_ok());
-        let file = Arc::clone(file);
-        assert!(resp_tx.try_send(RespMsg::File { file, start, len }).is_ok());
-        let mut ps = ProxyStream::new_buffered(resp_rx);
-        ps.upstream = false;
-        hp.h.insert_proxy_stream(sid, ps);
-    }
-
-    /// (このワーカーが offload へ出している読み, 空きを待つタスク)
-    #[cfg(unix)]
-    fn f408_slots() -> (usize, usize) {
-        crate::file_reads::READ_SLOTS.with(|s| {
-            let s = s.borrow();
-            (s.out, s.waiting.len())
-        })
-    }
-
-    /// 要求ごとの状態と応答のチャネルの項目は、ファイルの値を足しても大きくならない（要求の表の 1 件・チャネルの 1 件）
-    #[test]
-    fn f408_h3_file_values_do_not_grow_the_request_state() {
-        use std::mem::size_of;
-        assert_eq!(
-            size_of::<BodyPending>(),
-            size_of::<Option<(Bytes, usize, bool)>>()
-        );
-        assert!(size_of::<crate::http3_stream::RespMsg>() <= size_of::<(usize, Bytes)>());
-    }
-
-    /// 送れる枠の分だけを読んで送り（枠が尽きたストリームは fd だけを持つ）、枠が開くと続きが届く。ファイルの無い接続は
-    /// 表を 1 回回す駆動へ戻る
-    #[cfg(unix)]
-    #[test]
-    fn f408_h3_file_body_follows_the_credit() {
-        use std::io::Write;
-        if !runtime_available() {
-            return;
-        }
-        crate::runtime::block_on(async {
-            let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(&data).unwrap();
-            let file = Arc::new(file);
-            let mut p = BlockedPair::new(16 * 1024);
-            let sids = [p.request(), p.request()];
-            let mut hp = HandlerPair::new(p);
-            for sid in sids {
-                f408_respond(&mut hp, sid, &file, 10, 90_000);
-            }
-            assert_eq!(hp.h.prio_levels.bits, 0);
-            let mut got: HashMap<u64, (Vec<u8>, bool)> = HashMap::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while got.values().filter(|g| g.1).count() < 2 {
-                assert!(Instant::now() < deadline, "timed out");
-                hp.turn();
-                hp.pump();
-                loop {
-                    match hp.ch3.poll(&mut hp.client) {
-                        Ok((id, h3::Event::Data)) => {
-                            while let Ok(n) = hp.ch3.recv_body(&mut hp.client, id, &mut buf) {
-                                got.entry(id).or_default().0.extend_from_slice(&buf[..n]);
-                            }
-                        }
-                        Ok((id, h3::Event::Finished)) => got.entry(id).or_default().1 = true,
-                        Ok(_) => {}
-                        Err(h3::Error::Done) => break,
-                        Err(e) => panic!("client poll: {e:?}"),
-                    }
-                }
-                hp.pump();
-                // offload の読み（Linux 以外）を進める
-                crate::runtime::yield_now().await;
-            }
-            for sid in sids {
-                assert!(got[&sid].0 == data[10..90_010], "stream {sid}");
-            }
-            hp.turn();
-            assert!(hp.h.proxy_streams.is_empty());
-            assert_eq!(hp.h.prio_levels.bits, 0);
-            assert_eq!(Arc::strong_count(&file), 1, "a stream kept the file");
-        });
-    }
-
-    /// 応答を求めてはリセットしても、offload の列で待つ・走っている読みは 1 接続に 2 つまで、1 ワーカーに
-    /// `file_reads::OFFLOAD_READS` まで（空きを待つ読みは、ストリームが終わればすぐ消える）。読みを待つ間は送れない期限に
-    /// 数えない。読みが終われば本文が送られる
-    #[cfg(unix)]
-    #[test]
-    fn f408_h3_offloaded_reads_are_capped() {
-        use crate::file_reads::{test_support::*, OFFLOAD_READS};
-        if !runtime_available() {
-            return;
-        }
-        crate::runtime::block_on(async {
-            let file = uncached_file();
-            let stall = OffloadStall::start().await;
-            let mut conns = Vec::new();
-            for i in 0..OFFLOAD_READS {
-                let mut p = BlockedPair::new(1 << 20);
-                let sids: Vec<u64> = (0..5).map(|_| p.request()).collect();
-                let mut hp = HandlerPair::new(p);
-                for &sid in &sids[..4] {
-                    f408_respond(&mut hp, sid, &file, 0, 10);
-                    // 見出しの駆動と、最初の読みを出す駆動
-                    hp.turn();
-                    hp.turn();
-                    crate::runtime::yield_now().await;
-                    assert!(hp.h.prio_levels.files.reads() <= 2);
-                    // リセットされた: 出した読みは終わるまで数えたまま
-                    assert!(hp.h.remove_proxy_stream(sid).is_some());
-                }
-                crate::runtime::yield_now().await;
-                f408_respond(&mut hp, sids[4], &file, 0, 10);
-                hp.turn();
-                hp.turn();
-                let reads = 2 * (i + 1);
-                assert_eq!(f408_slots().0, reads.min(OFFLOAD_READS), "connection {i}");
-                conns.push((hp, sids[4]));
-            }
-            for (hp, sid) in &mut conns {
-                // 読みを出せたストリームは、送れない期限（30 秒）を過ぎても残る
-                let waits = hp.h.proxy_streams[sid].body_pending.waits_for_disk();
-                let now = Instant::now();
-                for tick in 1..=crate::pool::WRITE_TIMEOUT.as_secs() + 5 {
-                    hp.h.check_stalled_bodies(now + Duration::from_secs(tick));
-                }
-                assert_eq!(hp.h.proxy_streams.contains_key(sid), waits);
-            }
-            conns.retain(|(hp, sid)| hp.h.proxy_streams.contains_key(sid));
-
-            drop(stall);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while conns.iter().any(|(hp, _)| !hp.h.proxy_streams.is_empty())
-                || f408_slots() != (0, 0)
-            {
-                assert!(Instant::now() < deadline, "timed out: {:?}", f408_slots());
-                for (hp, _) in &mut conns {
-                    hp.turn();
-                    hp.pump();
-                }
-                crate::runtime::yield_now().await;
-            }
-            for (hp, _) in &conns {
-                assert_eq!(hp.h.prio_levels.files.reads(), 0);
-            }
-        });
     }
 }

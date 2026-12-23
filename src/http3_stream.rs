@@ -976,13 +976,6 @@ pub(crate) enum RespMsg {
     },
     /// レスポンスボディ断片（ゼロコピー）。
     Body(Bytes),
-    /// 本文の全部: 開いたファイルの `start` から `len` バイト（1 以上。最後の項目）。接続の駆動が、送れる量ずつ読んで送る
-    /// （F-408）
-    File {
-        file: std::sync::Arc<std::fs::File>,
-        start: u64,
-        len: u64,
-    },
     /// バックエンドエラー（head 送出前なら指定ステータスを返し、送出後はストリームをリセット）。
     Error { status: u16 },
     /// trailers（gRPC の grpc-status 等）。送出と同時にストリームを fin で閉じる（B-97）。

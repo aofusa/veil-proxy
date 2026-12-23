@@ -599,19 +599,15 @@ pub(super) fn drive_response_flush(
                     BodySend::Partial(off) => {
                         // 送れる量を使い切った（上の body_pending の Partial と同じ理由で再投入しない）
                         ps.send_watch.sent += off as u64;
-                        ps.body_pending = BodyPending::Bytes(b, off, fin);
+                        ps.body_pending = Some((b, off, fin));
                         return did_work;
                     }
                     BodySend::Blocked => {
-                        ps.body_pending = BodyPending::Bytes(b, 0, fin);
+                        ps.body_pending = Some((b, 0, fin));
                         return did_work;
                     }
                     BodySend::Error => return end_stream_on_send_error(conn, stream_id, ps),
                 }
-            }
-            TryRecv::Item(RespMsg::File { file, start, len }) => {
-                levels.start_file(stream_id, ps, file, start, len);
-                return true;
             }
             #[cfg(any(feature = "grpc", feature = "handler"))]
             TryRecv::Item(RespMsg::Trailers(trailers)) => {
@@ -698,40 +694,32 @@ fn flush_pending(
     }
 
     // 2. 部分送信のボディ断片を flush。
-    match std::mem::take(&mut ps.body_pending) {
-        BodyPending::None => {}
-        // F-408: ファイルの続きは、この後で `FileStreams::drive` が送る
-        file @ BodyPending::File(_) => {
-            ps.body_pending = file;
-            return Some(*did_work);
-        }
-        BodyPending::Bytes(buf, off, fin) => {
-            match send_h3_body(h3, conn, stream_id, &buf, off, fin) {
-                BodySend::Done => {
-                    // B-487: 送った量（送れない状態の見張りが進みを見る）
-                    ps.send_watch.sent += (buf.len() - off) as u64;
-                    *did_work = true;
-                    if fin {
-                        ps.resp_fin_sent = true;
-                        return Some(true);
-                    }
+    if let Some((buf, off, fin)) = ps.body_pending.take() {
+        match send_h3_body(h3, conn, stream_id, &buf, off, fin) {
+            BodySend::Done => {
+                // B-487: 送った量（送れない状態の見張りが進みを見る）
+                ps.send_watch.sent += (buf.len() - off) as u64;
+                *did_work = true;
+                if fin {
+                    ps.resp_fin_sent = true;
+                    return Some(true);
                 }
-                BodySend::Partial(new_off) => {
-                    // 一部だけ送れた = ストリームの送れる量（フロー制御・輻輳ウィンドウ）を使い切った。続きは
-                    // ACK・MAX_DATA の受信（受信でダーティになる）かタイマーでしか送れないので、これだけでは
-                    // 再投入しない。以前は進捗ありとして再投入し、送れない周回を sleep 0 で回し続けた
-                    // （FreeBSD の h3_file 54KB で空の kevent が 80 回/要求。v0.8.0）。送った分のパケットは
-                    // この周回の送出で出る（send_targets は did_work に関わらず全部を回る）。
-                    ps.send_watch.sent += (new_off - off) as u64;
-                    ps.body_pending = BodyPending::Bytes(buf, new_off, fin);
-                    return Some(*did_work);
-                }
-                BodySend::Blocked => {
-                    ps.body_pending = BodyPending::Bytes(buf, off, fin);
-                    return Some(*did_work);
-                }
-                BodySend::Error => return Some(end_stream_on_send_error(conn, stream_id, ps)),
             }
+            BodySend::Partial(new_off) => {
+                // 一部だけ送れた = ストリームの送れる量（フロー制御・輻輳ウィンドウ）を使い切った。続きは
+                // ACK・MAX_DATA の受信（受信でダーティになる）かタイマーでしか送れないので、これだけでは
+                // 再投入しない。以前は進捗ありとして再投入し、送れない周回を sleep 0 で回し続けた
+                // （FreeBSD の h3_file 54KB で空の kevent が 80 回/要求。v0.8.0）。送った分のパケットは
+                // この周回の送出で出る（send_targets は did_work に関わらず全部を回る）。
+                ps.send_watch.sent += (new_off - off) as u64;
+                ps.body_pending = Some((buf, new_off, fin));
+                return Some(*did_work);
+            }
+            BodySend::Blocked => {
+                ps.body_pending = Some((buf, off, fin));
+                return Some(*did_work);
+            }
+            BodySend::Error => return Some(end_stream_on_send_error(conn, stream_id, ps)),
         }
     }
     None
@@ -739,11 +727,7 @@ fn flush_pending(
 
 /// quiche が StreamBlocked 以外の誤りで応答の見出し・本文を断った: これ以上は送れないので、送信側をリセットして終える
 /// （以前は印だけを立て、クライアントは FIN もリセットも受けずに自分の期限まで待つことがあった。B-617）。`true` を返す
-pub(super) fn end_stream_on_send_error(
-    conn: &mut H3Conn,
-    stream_id: u64,
-    ps: &mut ProxyStream,
-) -> bool {
+fn end_stream_on_send_error(conn: &mut H3Conn, stream_id: u64, ps: &mut ProxyStream) -> bool {
     reset_after_send_error(conn, stream_id);
     ps.resp_fin_sent = true;
     true
@@ -1052,7 +1036,7 @@ fn park_simple_h3_error(ps: &mut ProxyStream, status: u16, levels: &mut PrioLeve
         fin: false,
         own_server: true,
     });
-    ps.body_pending = BodyPending::Bytes(Bytes::from_static(body), 0, true);
+    ps.body_pending = Some((Bytes::from_static(body), 0, true));
 }
 
 /// 応答の見出しの前に終わった要求へ、決まった応答（`status`）を返す（送り直しの状態に載せて 1・2 段で送る。B-617）。

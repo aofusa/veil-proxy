@@ -121,7 +121,7 @@ pub use file_cache::{
 };
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
-#[cfg(any(feature = "http2", feature = "http3"))]
+#[cfg(feature = "http2")]
 pub use inflight::{read_whole_file, WholeReadError};
 #[cfg(feature = "cache")]
 pub use manager::{
@@ -134,7 +134,7 @@ pub use memory::MemoryCache;
 pub use revalidation::{
     active_revalidations, collapsed_request_count, finish_revalidation, try_start_revalidation,
 };
-#[cfg(all(feature = "cache", any(feature = "http2", feature = "http3")))]
+#[cfg(all(feature = "cache", feature = "http2"))]
 pub use static_file::open_static_file;
 #[cfg(feature = "cache")]
 pub use static_file::{get_static_file_with_content, StaticFileOutcome};
@@ -548,7 +548,7 @@ pub async fn get_static_file_with_content(
 }
 
 /// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（`cache` 版と同じ。F-408）
-#[cfg(all(not(feature = "cache"), any(feature = "http2", feature = "http3")))]
+#[cfg(all(not(feature = "cache"), feature = "http2"))]
 pub async fn open_static_file(
     at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
