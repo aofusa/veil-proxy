@@ -123,6 +123,35 @@ pub use file_cache::{
 pub use index::CacheIndex;
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
 pub(crate) use inflight::exhaust_worker_stream_budget;
+
+/// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数を数える（どちらもこのスレッドだけ。ランタイムの無いスレッドでは
+/// offload もその場で動く）
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    thread_local! {
+        static UNREADABLE: Cell<Option<u64>> = const { Cell::new(None) };
+        static SIBLING_OPENS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// この大きさのファイルの全体の読みを失敗させる
+    pub(crate) fn fail_reads_of(len: Option<u64>) {
+        UNREADABLE.set(len);
+    }
+
+    pub(super) fn unreadable(len: u64) -> bool {
+        UNREADABLE.get() == Some(len)
+    }
+
+    pub(super) fn count_sibling_open() {
+        SIBLING_OPENS.set(SIBLING_OPENS.get() + 1);
+    }
+
+    /// 事前圧縮の兄弟を開いた（開こうとした）回数
+    pub(crate) fn sibling_opens() -> u32 {
+        SIBLING_OPENS.get()
+    }
+}
 #[cfg(all(test, unix, feature = "http3"))]
 pub(crate) use inflight::worker_stream_held;
 #[cfg(any(feature = "http2", feature = "http3"))]
@@ -592,6 +621,10 @@ fn read_whole_charged<const STREAM: bool>(
 #[cfg(not(feature = "cache"))]
 fn read_to_bytes(mut file: std::fs::File, len: u64) -> Option<bytes::Bytes> {
     use std::io::Read;
+    #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+    if test_hooks::unreadable(len) {
+        return None;
+    }
     let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
     file.read_to_end(&mut buf).ok()?;
     Some(bytes::Bytes::from(buf))
@@ -614,10 +647,10 @@ pub async fn open_static_file(
     at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
-    need: impl Fn() -> crate::static_response::BodyNeed,
+    need: impl Fn(&str) -> crate::static_response::BodyNeed,
 ) -> Option<StaticFileOutcome> {
     use crate::static_response::BodyNeed;
-    let siblings = match need() {
+    let siblings = match need(at.rel) {
         BodyNeed::Unlikely => None,
         BodyNeed::Likely => Some(Default::default()),
         BodyNeed::UnlessSibling(s) => Some(s),
@@ -830,7 +863,7 @@ mod nocache_file_info_tests {
             std::fs::write(dir.path().join("f.bin"), vec![b'n'; len]).unwrap();
             for (need, whole) in [(BodyNeed::Likely, plain), (BodyNeed::Unlikely, unlikely)] {
                 let cfg = StaticContentCacheConfig::default();
-                let f = open_static_file(At::new(&root, "f.bin"), None, &cfg, || need);
+                let f = open_static_file(At::new(&root, "f.bin"), None, &cfg, |_| need);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => {
                         assert_eq!((data.len(), whole), (len, true))
@@ -861,7 +894,7 @@ mod nocache_file_info_tests {
         let cfg = StaticContentCacheConfig::default();
         let open = || {
             let need = BodyNeed::UnlessSibling([Some(Brotli), Some(Gzip), None]);
-            let f = open_static_file(At::new(&root, "f.js"), None, &cfg, || need);
+            let f = open_static_file(At::new(&root, "f.js"), None, &cfg, |_| need);
             futures::executor::block_on(f).unwrap()
         };
         let StaticFileOutcome::Alone(_, data) = open() else {

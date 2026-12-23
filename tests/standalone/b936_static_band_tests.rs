@@ -51,14 +51,14 @@ fn check(protos: &[Proto]) {
         assert_eq!(r.status, 200);
         assert!(r.body == data);
         assert!((SIZE..SIZE * 3 / 2).contains(&read), "no match read {read}");
-        let (read, r) = ask("GET", "/pre/band.js", &ae);
-        assert_eq!((r.status, r.header("content-encoding")), (200, None));
-        assert_eq!(r.header("vary"), Some("Accept-Encoding"));
-        assert!(r.body == data);
-        assert!(
-            (SIZE..SIZE * 3 / 2).contains(&read),
-            "no sibling read {read}"
-        );
+        // 兄弟の有無を表で覚えるルート（`/preofc/`）も同じ
+        for path in ["/pre/band.js", "/preofc/band.js"] {
+            let (read, r) = ask("GET", path, &ae);
+            assert_eq!((r.status, r.header("content-encoding")), (200, None));
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+            assert!(r.body == data);
+            assert!((SIZE..SIZE * 3 / 2).contains(&read), "{path} read {read}");
+        }
 
         // 本文を返さない・一部だけ・兄弟を返す応答は、元のファイルを丸ごと読まない（読んだ量は最後にまとめて見る）
         let mut reads = Vec::new();
@@ -79,10 +79,12 @@ fn check(protos: &[Proto]) {
             Some(&*format!("bytes 70000-70099/{size}"))
         );
         reads.push(("a range", read));
-        let (read, r) = ask("GET", "/pre/sib.js", &ae);
-        assert_eq!((r.status, r.header("content-encoding")), (200, Some("br")));
-        assert!(r.body == br);
-        reads.push(("a sibling", read));
+        for path in ["/pre/sib.js", "/preofc/sib.js"] {
+            let (read, r) = ask("GET", path, &ae);
+            assert_eq!((r.status, r.header("content-encoding")), (200, Some("br")));
+            assert!(r.body == br);
+            reads.push((path, read));
+        }
         reads.retain(|&(_, read)| read >= SIZE / 4);
         assert!(reads.is_empty(), "{proto:?} read the whole file: {reads:?}");
     }

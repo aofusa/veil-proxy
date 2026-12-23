@@ -83,7 +83,7 @@ pub async fn get_static_file_with_content(
 /// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
 /// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない。
 ///
-/// `need` は、要求だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_need`）。`Unlikely` なら、64 KiB を超えて
+/// `need` は、要求と名前だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_need`。渡すのは `at` の名前）。`Unlikely` なら、64 KiB を超えて
 /// 1 単位までのファイルも読まずに `Open` を返す（呼び出し側が応答を決めてから、要る分だけ読む。B-936）。`UnlessSibling` なら、
 /// その大きさのファイルの兄弟を、開くのと同じ仕事の中で探す（B-948。無ければ元のファイルを読んで `Alone`、有れば兄弟を読んで
 /// `Sibling`）。キャッシュに入る大きさ・64 KiB 以下では呼ばない（ディスクを待つときは大きさが分かる前に 1 度呼ぶ）
@@ -92,11 +92,11 @@ pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
-    need: impl Fn() -> crate::static_response::BodyNeed,
+    need: impl Fn(&str) -> crate::static_response::BodyNeed,
 ) -> Option<StaticFileOutcome> {
     use crate::static_response::BodyNeed;
     let whole = |original: Option<FileIdent>| {
-        let siblings = match need() {
+        let siblings = match need(at.rel) {
             BodyNeed::Unlikely => return None,
             BodyNeed::Likely => Encodings::default(),
             // 兄弟の有無を覚える表の無いルート（既定）: 同じ仕事の中で探す
@@ -407,27 +407,39 @@ fn open_and_read_cached<const STREAM: bool>(
                 None,
             );
             let len = usize::try_from(sib_st.len).ok()?;
-            let read = |file: &mut std::fs::File| {
-                crate::runtime::io::read_cached_exact(file, len).map(Bytes::from)
-            };
+            let read = |file: &mut std::fs::File| read_cached(file, len);
             let found = read_sibling(enc, entry, sib, cache_limit, budget, read)?;
             share(&mut info, file);
             return Some(Some(Loaded::Sibling(info, Box::new(found))));
         }
     }
-    let data = crate::runtime::io::read_cached_exact(&file, usize::try_from(st.len).ok()?)?;
+    let data = read_cached(&file, usize::try_from(st.len).ok()?)?;
     if keep_fd {
         share(&mut info, file);
     }
     Some(Some(Loaded::File(
         info,
-        charge(Bytes::from(data), reserved),
+        charge(data, reserved),
         look.is_some(),
     )))
 }
 
+/// ファイルの全体（大きさは `len`）を、カーネルのキャッシュからだけ読む
+#[cfg(target_os = "linux")]
+fn read_cached(file: &std::fs::File, len: usize) -> Option<Bytes> {
+    #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+    if super::test_hooks::unreadable(len as u64) {
+        return None;
+    }
+    crate::runtime::io::read_cached_exact(file, len).map(Bytes::from)
+}
+
 /// 既に開いている `File` と、それから取得済みの `Metadata` から本体を読む（新規 open を発生させない）。
 fn read_into_bytes(file: &mut std::fs::File, meta: &std::fs::Metadata) -> Option<Bytes> {
+    #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+    if super::test_hooks::unreadable(meta.len()) {
+        return None;
+    }
     // Metadata::len() で 1 回だけ確保し、リサイズの繰り返しを避ける。
     let mut buf: Vec<u8> = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut buf).ok()?;
@@ -530,7 +542,7 @@ mod tests {
             |name: &str, cfg: &StaticContentCacheConfig, ofc: Option<&OpenFileCacheConfig>| {
                 block_on_fresh_thread(|| {
                     let at = At::new(&root, name);
-                    match futures::executor::block_on(open_static_file(at, ofc, cfg, || {
+                    match futures::executor::block_on(open_static_file(at, ofc, cfg, |_| {
                         BodyNeed::Likely
                     }))
                     .unwrap()
@@ -630,7 +642,7 @@ mod tests {
                 } else {
                     BodyNeed::Unlikely
                 };
-                let f = open_static_file(At::new(&root, &name), None, cfg, || need);
+                let f = open_static_file(At::new(&root, &name), None, cfg, |_| need);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => {
                         assert_eq!(data.len(), len);
@@ -684,7 +696,7 @@ mod tests {
         let read = |need: BodyNeed, accept: &[u8]| {
             block_on_fresh_thread(|| {
                 let at = At::new(&root, "b948.js");
-                let f = open_static_file(at, Some(&ofc), &off, || need);
+                let f = open_static_file(at, Some(&ofc), &off, |_| need);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => Some(data.len()),
                     StaticFileOutcome::Open(info) => {
@@ -742,7 +754,7 @@ mod tests {
                 let at = At::new(&root, "b948s.js");
                 let read = ReadStamp::of_route(None, &cfg);
                 let need = BodyNeed::UnlessSibling([Some(AcceptedEncoding::Brotli), None, None]);
-                let f = open_static_file(at, None, &cfg, || need);
+                let f = open_static_file(at, None, &cfg, |_| need);
                 let Some(StaticFileOutcome::Sibling(info, found)) = futures::executor::block_on(f)
                 else {
                     panic!("the sibling is found");
@@ -753,9 +765,9 @@ mod tests {
                 }
                 let pre = Precompressed::parse(&["br"]).unwrap();
                 let none = crate::static_response::no_compression();
-                match precompressed::accept_found(at, &info, read, Some(b"br"), pre, none, *found) {
+                match precompressed::accept_found(&info, read, Some(b"br"), pre, none, *found) {
                     Some(precompressed::SiblingContent::Whole(data, sib)) => {
-                        assert_eq!(sib.rel(), "b948s.js.br");
+                        assert!(sib.validators().etag.ends_with(b"-br\""));
                         assert_eq!(&sib.validators().full_length[..], b"1000");
                         Some(data.len())
                     }

@@ -5212,7 +5212,7 @@ pub(super) async fn h2_sendfile(
     // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲）では、64 KiB 超のファイルを開くだけにする。B-948: 事前圧縮の
     // 兄弟があるかもしれない要求では、その大きさのファイルの兄弟を同じ仕事の中で探す
     let force_vary = !precompressed.is_empty();
-    let need = || sreq.body_need(precompressed);
+    let need = |rel: &str| sreq.body_need(precompressed, compression, rel);
     let first_result =
         cache::open_static_file(at, open_file_cache_config, &content_cfg, need).await;
 
@@ -5447,7 +5447,7 @@ fn h2_open_sibling_task<'a>(
     sreq: crate::static_response::StaticRequest<'a>,
     mime: &'a str,
     info: cache::CachedFileInfo,
-    sib: cache::precompressed::Sibling,
+    sib: cache::precompressed::SiblingHead,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
     Box::pin(h2_send_open_sibling(route, sreq, mime, info, sib))
 }
@@ -5469,7 +5469,6 @@ async fn h2_send_open_file(
     if force_vary {
         let sibling = match found {
             Some(found) => cache::precompressed::accept_found(
-                served_at,
                 &info,
                 route.read,
                 sreq.accept_encoding,
@@ -5542,7 +5541,7 @@ async fn h2_send_open_sibling(
     sreq: crate::static_response::StaticRequest<'_>,
     mime: &str,
     info: cache::CachedFileInfo,
-    sib: cache::precompressed::Sibling,
+    sib: cache::precompressed::SiblingHead,
 ) -> (u16, u64) {
     h2_send_file_chunks(
         &route,

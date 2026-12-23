@@ -34,11 +34,15 @@ struct Setup {
     exhausted: bool,
     /// その場の圧縮（gzip）のあるルート
     gzip: bool,
+    /// この大きさのファイルの全体の読みを失敗させる
+    unreadable: Option<u64>,
 }
 
 /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Cost {
+    /// 事前圧縮の兄弟を開いた（開こうとした）回数
+    sibling_opens: u32,
     /// offload の回数
     #[cfg(feature = "cache")]
     hops: u64,
@@ -101,6 +105,7 @@ fn get_with(
         let notify = crate::stream_channel::Notify::new();
         #[cfg(feature = "cache")]
         crate::runtime::offload::reset_offload_call_count();
+        let sibling_opens = cache::test_hooks::sibling_opens();
         #[cfg(feature = "alloc-stats")]
         let allocs = crate::alloc_stats::allocs_here();
         {
@@ -127,6 +132,7 @@ fn get_with(
                 .poll(&mut std::task::Context::from_waker(&waker));
         }
         let cost = Cost {
+            sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
             #[cfg(feature = "cache")]
             hops: crate::runtime::offload::offload_call_count(),
             #[cfg(feature = "alloc-stats")]
@@ -155,6 +161,7 @@ fn get_with(
         (status, headers, sent, cost)
     };
     let run = || {
+        cache::test_hooks::fail_reads_of(setup.unreadable);
         let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
         run_once();
         run_once()
@@ -221,6 +228,11 @@ fn offload_only_dir() -> String {
     }
 }
 
+/// 兄弟を返す時に、事前圧縮の無いルートで元のファイルを返す時より多く確保してよい回数（箱 2 つ・元のファイルの `Arc<File>`・
+/// 兄弟の検証子・見出し）
+#[cfg(all(feature = "cache", feature = "alloc-stats"))]
+const SIBLING_ALLOCS: u64 = 0;
+
 /// B-948: 事前圧縮のルートの 64 KiB 超〜256 KiB のファイルは、兄弟を探すのも、返すもの（兄弟か元のファイル）を読むのも、開くのと同じ
 /// 1 回の仕事の中で済む。兄弟が無ければ、事前圧縮の無いルートと同じ費用になる
 #[test]
@@ -285,6 +297,10 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             // 往復の回数が違うのは、無い名前をカーネルが覚えないファイルシステム（tmpfs）で、確保を比べられない
             #[cfg(all(feature = "cache", feature = "alloc-stats"))]
             if cost.hops == base.hops {
+                let cost = Cost {
+                    sibling_opens: 0,
+                    ..cost
+                };
                 assert_eq!(cost, base, "{accept}");
             }
             let _ = (cost, base);
@@ -301,19 +317,32 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             assert!(sent == Sent::Whole(body.clone()), "{name}: {accept}");
             #[cfg(feature = "cache")]
             assert!(cost.hops <= 1, "{name}: {accept}: {cost:?}");
+            // 名前は確保しない（元のファイルを返す時との差の上限。直す前は 2 多い）
+            #[cfg(all(feature = "cache", feature = "alloc-stats"))]
+            if dir.is_empty() && cost.hops == base.hops {
+                let more = cost.allocs - base.allocs;
+                assert!(more <= SIBLING_ALLOCS, "{name}: {more} more: {cost:?}");
+            }
             let _ = cost;
         }
-        // その場の圧縮の方をクライアントが好むなら、見つけた兄弟を使わない
+        // その場の圧縮の方をクライアントが好むなら、兄弟を使わない
         #[cfg(feature = "compression")]
         {
             let gzip = Setup {
                 gzip: true,
                 ..plain
             };
-            let (status, headers, sent, _) = ask("app.js", "gzip, br;q=0.5", all, gzip);
-            assert_eq!(status, 200);
-            assert_eq!(encoding(&headers).as_deref(), Some(&b"gzip"[..]));
-            assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
+            // `br` の兄弟は開かない（同点の `gzip` の兄弟は探す）
+            for (pre, opens) in [(&["br"][..], 0), (all, 1)] {
+                let (status, headers, sent, cost) = ask("app.js", "gzip, br;q=0.5", pre, gzip);
+                assert_eq!(status, 200);
+                assert_eq!(encoding(&headers).as_deref(), Some(&b"gzip"[..]));
+                assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
+                // ワーカーの上で決まらなければ offload で開き直すので、いつも offload の名前で比べる
+                if opens == 0 || !dir.is_empty() {
+                    assert_eq!(cost.sibling_opens, opens, "{pre:?}: {cost:?}");
+                }
+            }
         }
     }
 }
@@ -357,5 +386,77 @@ fn b948_h2_an_exhausted_budget_still_answers() {
             got.2 == sent,
             "{name} {pre:?}: the body was sent another way"
         );
+    }
+}
+
+/// B-948: 兄弟を開けたのに読めなければ、元のファイルを返す。元のファイルが読めなければ、事前圧縮の無いルートと同じ 404
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_an_unreadable_sibling_falls_back_to_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let small = vec![b's'; 3000];
+    for (name, content) in [
+        ("alone.js", &data),
+        ("lib.js", &data),
+        ("lib.js.br", &small),
+    ] {
+        std::fs::write(tmp.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let ask = |name: &str, pre: &[&str], len: u64| {
+        let setup = Setup {
+            unreadable: Some(len),
+            ..Default::default()
+        };
+        get_with(&slot, "GET", name, &[("accept-encoding", "br")], pre, setup)
+    };
+    let (status, headers, sent, cost) = ask("lib.js", &["br"], 3000);
+    assert!(cost.sibling_opens > 0);
+    assert_eq!(status, 200);
+    assert!(!headers.iter().any(|(n, _)| &n[..] == b"content-encoding"));
+    assert!(headers.iter().any(|(n, _)| &n[..] == b"vary"));
+    assert!(sent == Sent::Whole(data.clone()));
+    for pre in [&[][..], &["br"][..]] {
+        assert_eq!(ask("alone.js", pre, 100 * 1024).0, 404, "{pre:?}");
+    }
+}
+
+/// B-948: ディレクトリの索引のファイルも、兄弟を同じ仕事の中で探す
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_an_index_file_is_answered_with_its_sibling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let br = vec![b'b'; 90 * 1024];
+    for dir in ["alone", "site"] {
+        std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        std::fs::write(tmp.path().join(dir).join("index.html"), &data).unwrap();
+    }
+    std::fs::write(tmp.path().join("site/index.html.br"), &br).unwrap();
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let br_ok = [("accept-encoding", "br")];
+    for (path, exhausted, encoded, want) in [
+        ("site/", false, true, Sent::Whole(br.clone())),
+        ("site/", true, true, Sent::Pulled),
+        ("alone/", false, false, Sent::Whole(data.clone())),
+        ("alone/", true, false, Sent::Pulled),
+    ] {
+        let setup = Setup {
+            exhausted,
+            ..Default::default()
+        };
+        let (status, headers, sent, cost) = get_with(&slot, "GET", path, &br_ok, &["br"], setup);
+        assert_eq!(status, 200, "{path}");
+        let has = |name: &[u8]| headers.iter().any(|(n, _)| &n[..] == name);
+        assert_eq!(has(b"content-encoding"), encoded, "{path}");
+        assert!(has(b"vary"), "{path}");
+        assert!(sent == want, "{path}: the body was sent another way");
+        // ディレクトリで 1 回、索引で 1 回まで
+        #[cfg(feature = "cache")]
+        assert!(exhausted || cost.hops <= 2, "{path}: {cost:?}");
+        let _ = cost;
     }
 }

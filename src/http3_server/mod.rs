@@ -8800,7 +8800,7 @@ mod tests {
                     enabled: false,
                     ..Default::default()
                 };
-                let need = || crate::static_response::BodyNeed::Likely;
+                let need = |_: &str| crate::static_response::BodyNeed::Likely;
                 let opened =
                     cache::open_static_file(At::new(&root, "band.bin"), None, &cfg, need).await;
                 let Some(StaticFileOutcome::File(_, body)) = opened else {

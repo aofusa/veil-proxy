@@ -180,6 +180,8 @@ async fn probe(
     original_mtime_secs: Option<u64>,
     ofc: Option<&OpenFileCacheConfig>,
 ) -> Option<CachedFileInfo> {
+    #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+    super::test_hooks::count_sibling_open();
     let info = super::get_file_info_with_config(at, ofc).await?;
     usable(&info, original_mtime_secs).then_some(info)
 }
@@ -248,6 +250,8 @@ pub(super) fn find_beside<T>(
         };
         name.truncate(rel.len());
         name.push_str(ext);
+        #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+        super::test_hooks::count_sibling_open();
         match open(&name) {
             None => {
                 result = None;
@@ -1430,9 +1434,30 @@ pub(crate) use imp::{clear, sweep_ids, LocalTable};
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub enum SiblingContent {
     /// 本体まで読んだ
-    Whole(bytes::Bytes, Sibling),
+    Whole(bytes::Bytes, SiblingHead),
     /// 大きいので開いただけ（[`Sibling::info`] でなく、ここのエントリの fd から塊で読む。F-408）
-    Open(CachedFileInfo, Sibling),
+    Open(CachedFileInfo, SiblingHead),
+}
+
+/// 送る兄弟の検証子のありか
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub enum SiblingHead {
+    /// [`select`] が選んだもの
+    Selected(Sibling),
+    /// 元のファイルを開いた時に見つけたもの（[`accept_found`]。送るのに名前は要らないので、確保して持たない。B-948）
+    Found(Arc<Validators>),
+}
+
+#[cfg(any(feature = "http2", feature = "http3"))]
+impl SiblingHead {
+    /// 兄弟の検証子（`Content-Encoding` を持つ）
+    #[inline]
+    pub fn validators(&self) -> &Validators {
+        match self {
+            SiblingHead::Selected(s) => s.validators(),
+            SiblingHead::Found(v) => v,
+        }
+    }
 }
 
 /// HTTP/2・HTTP/3 用: 兄弟を選んで、小さければ本体まで読み、大きければ開く（F-408。分かれ目は `open_static_file` と同じ）。
@@ -1468,19 +1493,19 @@ pub async fn select_to_stream(
     .await?;
     let at = sib.at(original);
     // 兄弟の兄弟は無い
-    let need = || sreq.body_need(Precompressed::default());
+    let need = |rel: &str| sreq.body_need(Precompressed::default(), compression, rel);
     match super::open_static_file(at, ofc, content_cfg, need).await? {
         super::StaticFileOutcome::File(info, data)
             if info.file_size == sib.info.file_size
                 && data.len() as u64 == info.file_size
                 && read.unchanged() =>
         {
-            Some(SiblingContent::Whole(data, sib))
+            Some(SiblingContent::Whole(data, SiblingHead::Selected(sib)))
         }
         super::StaticFileOutcome::Open(info)
             if info.file_size == sib.info.file_size && read.unchanged() =>
         {
-            Some(SiblingContent::Open(info, sib))
+            Some(SiblingContent::Open(info, SiblingHead::Selected(sib)))
         }
         _ => None,
     }
@@ -1493,7 +1518,6 @@ pub async fn select_to_stream(
 /// 外すのは並びの後ろだけなので、見つけたものが外れるなら、選べる兄弟はほかに無い
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub fn accept_found(
-    original: At<'_>,
     info: &CachedFileInfo,
     read: ReadStamp,
     accept_encoding: Option<&[u8]>,
@@ -1520,20 +1544,18 @@ pub fn accept_found(
     }
     #[cfg(feature = "cache")]
     let file = CachedFileInfo::owned(file);
-    let slot = Precompressed::slot(encoding)?;
-    let rel = sibling_rel(original, encoding)?;
-    let validators = sibling_validators(&file, &info.validators, &info.mime_type, encoding);
-    match data {
-        Some(d) if d.len() as u64 != file.file_size => None,
-        Some(d) => Some(SiblingContent::Whole(
-            d,
-            Sibling::owned(file, rel, validators, slot),
-        )),
-        None => Some(SiblingContent::Open(
-            file.clone(),
-            Sibling::owned(file, rel, validators, slot),
-        )),
+    if data
+        .as_ref()
+        .is_some_and(|d| d.len() as u64 != file.file_size)
+    {
+        return None;
     }
+    let validators = sibling_validators(&file, &info.validators, &info.mime_type, encoding);
+    let head = SiblingHead::Found(validators);
+    Some(match data {
+        Some(d) => SiblingContent::Whole(d, head),
+        None => SiblingContent::Open(file, head),
+    })
 }
 
 #[cfg(all(test, feature = "cache"))]
