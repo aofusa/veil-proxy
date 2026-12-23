@@ -466,9 +466,7 @@ fn run_matrix(kinds: &[Kind], acts: &[Act], ktls: bool) {
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     let hits: Arc<Mutex<Vec<Hit>>> = Arc::default();
-    let up = spawn_upstream(None, hits.clone());
     let (tls_config, ca) = upstream_tls_server_config(dir.path());
-    let tls_up = spawn_upstream(Some(tls_config), hits.clone());
     let rows: Vec<(Kind, Act)> = kinds
         .iter()
         .flat_map(|k| acts.iter().map(move |a| (*k, *a)))
@@ -483,9 +481,11 @@ fn run_matrix(kinds: &[Kind], acts: &[Act], ktls: bool) {
     }
     let mut config = format!("{listeners}\n[prometheus]\nenabled = true\n");
     for (i, (kind, _)) in rows.iter().enumerate() {
+        // 上流のアドレスは行ごとに分ける（接続のプールはアドレスごとなので、同じにするとほかの行の要求が接続を使う）
+        let up = spawn_upstream(kind.upstream_tls.then(|| tls_config.clone()), hits.clone());
         let server = if kind.upstream_tls {
             format!(
-                "servers = [\"https://127.0.0.1:{tls_up}\"]\ntls_ca = \"{}\"",
+                "servers = [\"https://127.0.0.1:{up}\"]\ntls_ca = \"{}\"",
                 tp(&ca)
             )
         } else {
