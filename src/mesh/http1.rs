@@ -345,9 +345,6 @@ where
                     );
                 }
                 if !r.keep_alive {
-                    if r.unread {
-                        Box::pin(discard_until_closed(&mut io)).await;
-                    }
                     return;
                 }
             }
@@ -457,7 +454,7 @@ fn scan_request_headers(
 /// 未読を残して閉じると RST になり、書いた応答のうちまだ送り終えていない分が捨てられる
 #[cold]
 #[inline(never)]
-async fn discard_until_closed<S: AsyncReadRent + super::tcp::CloseWrite>(io: &mut S) {
+async fn _discard_until_closed<S: AsyncReadRent + super::tcp::CloseWrite>(io: &mut S) {
     let drain = async {
         io.close_write().await;
         // close_notify を送った後のユーザー空間の TLS は、復号せずにソケットを直に読む（B-687）
