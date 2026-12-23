@@ -30,11 +30,19 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 - **リセットされた要求の読み**: offload へ出した読みは取り消せないので、ストリームを捨てた後も、終わるまで（列で待つ間も）1 接続の 2 つに数える。
   要求とリセットを繰り返しても、読み込み中のバッファは 1 接続 512 KiB まで。タスクは読みの終わりまで待つので、数えはワーカーのスレッドの中で
   閉じる（原子的な数えは無い）。
+- **接続をまたぐ読みの上限**: 閉じた接続の読みも取り消せずに残るので、1 ワーカーが offload へ出す読みは 8 つまで（`OFFLOAD_READS` = FS の
+  プールのスレッドの最大の数）= バッファは 1 ワーカー 2 MiB まで。達したら、バッファを返してから来た順に待つ。待つ間に切断されればその場で終わり、
+  空いたら待たない読みからやり直す。空きは先頭へ直接渡し、受け取る前に終わった待ちは次へ渡す。数えはスレッドローカルで、ページキャッシュに
+  当たる読みは数えない。
+- **送信バッファ**: 1 単位を積む前に、見出し込みの大きさ（最大 262,288 バイト）を 1 回で確保する。前に積んだ物と合わせてそれを超えるなら先に
+  flush する。応答が終わっても、384 KiB を超えていなければ放さない。
 - **接続の窓が律速の時**（両方の窓が 64 KiB など）: 許しの分の窓を、読む間だけ接続の窓から取り分ける。ほかの応答がフロー制御で待っていれば、
   取り分けるのは半分まで。取り分けないと、途切れない中継が開いた窓を次の周で使い切り、静的配信は中継が終わるまで進まない。
 - **譲り**: io_uring の TLS では、読み（`preadv2`）も書き（`writev(2)`）もリングの完了を待たないので、送った量が 1 MiB 進むごとに 1 度譲る。
 - **許しに下限を置かない**: 初期ウィンドウが下限より小さいクライアントが、いつまでも受け取れなくなる。
-- **送れない状態の期限**: 窓が尽きて許しを出せないストリームも、`pending_body` と同じに数える（約 30 秒で `RST_STREAM(CANCEL)`）。窓を少しずつ
+- **送れない状態の期限**: 窓が尽きて許しを出せないストリームも、`pending_body` と同じに数える（約 30 秒で `RST_STREAM(CANCEL)`）。
+  取り分けられた窓を待つ応答は止まりに数えず、ほかを待たせたまま同じ秒数進まない静的配信の方を打ち切る（遅いディスク）。ほかを待たせて
+  いなければ、遅い読みに期限は無い（前と同じ）。窓を少しずつ
   返すクライアントに期限が無いのは前と同じ（持つのは fd と小さい状態だけになった）。
 - **同じ接続のほかの要求**: 1 周に 1 ストリーム 1 単位なので、窓が最大でも、ほかの応答・別の静的配信が進む。引き取るストリームがある間は、可読の待ちを
   周回をまたいで持つ（io_uring の `POLL_ADD` は最初の poll では必ず待ちになり、毎回作り直すと通知に負け続ける）。
@@ -64,6 +72,10 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 - `tests/standalone/f408_h2_static_streaming_tests.rs`: 中身（0 バイト〜64 MiB・キャッシュの上限の前後）・範囲・条件付き・HEAD・index・
   兄弟・その場の圧縮・途中の切り詰め・読まないクライアントの後始末・リセット・止まった 64 本と 256 本のメモリ・1 バイトずつの窓・隣のストリーム
   （窓は最大）・途切れない中継の隣（両方の窓 64 KiB）。同じワーカーの別の接続の待ちは `b816_download_h2_file_…`（中央値も見る）。
+- 単体（読みの上限・送信バッファ・期限）: `f408_offloaded_reads_are_capped_per_worker`・`f408_reads_of_closed_connections_are_capped`・
+  `f408_a_read_slot_passes_over_closed_waiters`・`f408_a_waiting_read_starts_over_from_the_page_cache`・
+  `f408_units_do_not_grow_the_write_buffer_past_one_unit`・`f408_write_buffer_is_kept_across_large_responses`・
+  `f408_a_held_window_does_not_time_out_other_responses`・`f408_window_overflow_with_a_held_window_sends_goaway`。
 - 単体: `f408_reads_of_reset_streams_count_until_they_finish`・`f408_trim_write_buf_releases_only_large_empty_buffers`・
   `f408_pull_buffers_are_reused_once_the_body_is_dropped`・`f408_waiting_for_credit_ends_when_the_receiver_goes_away`・
   `f408_read_mode_boundaries`・`f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_chunk_at_returns_the_exact_range`。
