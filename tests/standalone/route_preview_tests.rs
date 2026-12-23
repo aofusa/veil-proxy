@@ -7833,6 +7833,9 @@ fn b707_upload(
         B707Body::Pause => (2, 1024, Duration::from_millis(1500)),
     };
     let mut s = connect(port).unwrap();
+    // ソケットの設定は書く前に行う。サーバは本文の期限で先に閉じることがあり、BSD は相手にリセットされた接続への
+    // `setsockopt` に溜まったエラー（ECONNRESET）を返す（B-935）
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let framing = if chunked {
         "Transfer-Encoding: chunked".to_string()
     } else {
@@ -7865,7 +7868,6 @@ fn b707_upload(
         }
     }
     let last_write = std::time::Instant::now();
-    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let (mut raw, mut tmp, mut first) = (Vec::new(), [0u8; 4096], None);
     loop {
         match s.read(&mut tmp) {
@@ -8121,6 +8123,8 @@ tls_ca = "{ca}"
         .map(|group| {
             std::thread::spawn(move || {
                 let s = connect(ports.clear).unwrap();
+                // 書き始める前に設定する（B-935）
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
                 let extra = if group == "su" {
                     "Accept-Encoding: gzip\r\n"
                 } else {
@@ -8141,7 +8145,6 @@ tls_ca = "{ca}"
                 });
                 let started = std::time::Instant::now();
                 let mut s = s;
-                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
                 let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
                 loop {
                     match s.read(&mut tmp) {
