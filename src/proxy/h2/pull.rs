@@ -236,8 +236,7 @@ where
     pulls.retain(|(id, g)| {
         if !streams.contains_key(id) {
             unused += g.held.take();
-            units += usize::from(g.is_reading());
-            return g.is_reading();
+            return false;
         }
         live += 1;
         waiting |= g.is_waiting();
