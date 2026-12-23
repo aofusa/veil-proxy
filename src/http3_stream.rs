@@ -1970,6 +1970,7 @@ async fn stream_response(
                 return Err(502);
             }
         };
+        watch.progress();
         take_into_head(&mut head_buf, &mut read_buf, n);
         // B-11: 1xx 中間応答（101 以外）は読み捨てて最終応答を待つ（バッファ内に後続の
         // 最終応答ヘッドが既に届いている場合があるため、読み取りせずに再検査する）。
@@ -2128,7 +2129,6 @@ async fn stream_body_length(
                 return Err(502);
             }
             Ok(n) => {
-                watch.progress();
                 let take = n.min(total - sent);
                 overrun |= n > take;
                 let chunk = capture_body(cache, take_read_chunk(&mut read_buf, n, take));
@@ -2598,6 +2598,7 @@ async fn buffered_round_trip(
             Err(e) => return Err(e),
         };
         *got_response_bytes = true;
+        watch.progress();
         take_into_head(&mut head_buf, &mut read_buf, n);
         if let Some(pos) = drain_interim_and_find_header_end(&mut head_buf) {
             break pos;
