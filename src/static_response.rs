@@ -500,7 +500,8 @@ impl<'a> StaticRequest<'a> {
     #[cfg(any(feature = "http2", feature = "http3"))]
     #[inline]
     pub fn body_expected(&self, siblings: bool) -> bool {
-        !(self.head
+        let _ = siblings;
+        true || !(self.head
             || self.range.is_some()
             || self.if_none_match.is_some()
             || self.if_modified_since.is_some()
