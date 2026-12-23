@@ -888,99 +888,12 @@ mod tests {
         the_neighbor_runs(true);
     }
 
-    /// [`EMPTY`] の 1 バイトのデータを、空のデータのレコードにして送る暗号（rustls は空のデータを送らない）
-    struct EmptyRecords(&'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm);
-    struct EmptyRecordsEncrypter(Box<dyn rustls::crypto::cipher::MessageEncrypter>);
-
-    const EMPTY: &[u8] = &[0];
-
-    impl rustls::crypto::cipher::Tls13AeadAlgorithm for EmptyRecords {
-        fn encrypter(
-            &self,
-            key: rustls::crypto::cipher::AeadKey,
-            iv: rustls::crypto::cipher::Iv,
-        ) -> Box<dyn rustls::crypto::cipher::MessageEncrypter> {
-            Box::new(EmptyRecordsEncrypter(self.0.encrypter(key, iv)))
-        }
-
-        fn decrypter(
-            &self,
-            key: rustls::crypto::cipher::AeadKey,
-            iv: rustls::crypto::cipher::Iv,
-        ) -> Box<dyn rustls::crypto::cipher::MessageDecrypter> {
-            self.0.decrypter(key, iv)
-        }
-
-        fn key_len(&self) -> usize {
-            self.0.key_len()
-        }
-
-        fn extract_keys(
-            &self,
-            key: rustls::crypto::cipher::AeadKey,
-            iv: rustls::crypto::cipher::Iv,
-        ) -> Result<
-            rustls::ConnectionTrafficSecrets,
-            rustls::crypto::cipher::UnsupportedOperationError,
-        > {
-            self.0.extract_keys(key, iv)
-        }
-    }
-
-    impl rustls::crypto::cipher::MessageEncrypter for EmptyRecordsEncrypter {
-        fn encrypt(
-            &mut self,
-            mut msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
-            seq: u64,
-        ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, rustls::Error> {
-            if msg.typ == rustls::ContentType::ApplicationData && msg.payload.to_vec() == EMPTY {
-                msg.payload = rustls::crypto::cipher::OutboundChunks::new_empty();
-            }
-            self.0.encrypt(msg, seq)
-        }
-
-        fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-            self.0.encrypted_payload_len(payload_len)
-        }
-    }
-
-    /// クライアントが [`EmptyRecords`] で書く接続
-    fn handshake_with_empty_records() -> (rustls::ClientConnection, rustls::ServerConnection) {
-        let mut provider = crate::tls_provider::provider::default_provider();
-        let suite = provider
-            .cipher_suites
-            .iter()
-            .find_map(|suite| suite.tls13())
-            .unwrap();
-        let suite: &'static rustls::Tls13CipherSuite =
-            Box::leak(Box::new(rustls::Tls13CipherSuite {
-                common: rustls::crypto::CipherSuiteCommon {
-                    suite: suite.common.suite,
-                    hash_provider: suite.common.hash_provider,
-                    confidentiality_limit: suite.common.confidentiality_limit,
-                },
-                hkdf_provider: suite.hkdf_provider,
-                aead_alg: Box::leak(Box::new(EmptyRecords(suite.aead_alg))),
-                quic: None,
-            }));
-        provider.cipher_suites = vec![rustls::SupportedCipherSuite::Tls13(suite)];
-        let (client, server, _) = util::handshake_as(0, Arc::new(provider));
-        (client, server)
-    }
-
     /// 平文の出ないレコード（KeyUpdate と空のデータの交互。互いに rustls の回数の制限を戻すので、相手は続けられる）が
     /// 溜まっていても、1 回の `read_now` は決まった回数の読みで戻る。続きは失われない
     #[test]
     fn b774_read_now_caps_reads_without_plaintext() {
-        let (mut client, server) = handshake_with_empty_records();
-        let mut wire = Vec::new();
-        while wire.len() < 96 * 1024 {
-            client.refresh_traffic_keys().unwrap();
-            client.writer().write_all(EMPTY).unwrap();
-            while client.wants_write() {
-                client.write_tls(&mut wire).unwrap();
-            }
-        }
+        let (mut client, server) = util::handshake_with_empty_records();
+        let mut wire = util::records_without_plaintext(&mut client, 96 * 1024);
         client.writer().write_all(b"end").unwrap();
         while client.wants_write() {
             client.write_tls(&mut wire).unwrap();

@@ -933,7 +933,8 @@ impl WriteWatch {
                 Ok(n) => n,
                 Err(end) => return Attended::End(end),
             };
-            // 平文の出ないレコードも、受信のスクラッチ 1 回分に数える（送り続ける上流で終わらなくならないように）
+            // 平文の出ないレコードも 16 KiB に数える（送り続ける上流で終わらなくならないように）。ユーザー空間の TLS の `try_read` は
+            // 1 回で 16 KiB の生の読みを最大 4 回するので、ここの 1 回の poll は最大 16 回・256 KiB（B-880）
             taken += n.max(READ_CHUNK / 4);
             worked = true;
             drive &= n == 0;

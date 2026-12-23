@@ -1618,36 +1618,63 @@ impl KtlsServerStream {
             }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
-                    let n = match raw_read(fd, read_buf) {
-                        Ok(0) => return Ok(crate::tls_writev::RxFed::Eof),
-                        Ok(n) => n,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            return Ok(crate::tls_writev::RxFed::WouldBlock)
+                    // B-880: 待たない読みは、平文の出ない生の読みを `FILL_READS` 回まで続ける。数は同期の区間の中だけに置く
+                    // （待ちをまたぐ変数は `read` のフューチャを太らせる）
+                    let mut quiet = 0;
+                    loop {
+                        let n = match raw_read(fd, read_buf) {
+                            Ok(0) => return Ok(crate::tls_writev::RxFed::Eof),
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock)
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let conn = self
+                            .conn
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("No TLS connection"))?;
+                        let mut closed = false;
+                        let mut consumed = 0;
+                        while consumed < n {
+                            let r = conn.read_tls(&mut &read_buf[consumed..n])?;
+                            if r == 0 {
+                                // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
+                                // 読み続けずに EOF を返す（B-691）
+                                if self.drained_buffer.is_empty() {
+                                    return Ok(crate::tls_writev::RxFed::Eof);
+                                }
+                                break;
+                            }
+                            consumed += r;
+                            conn.process_new_packets()
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            // 各 process 後に平文を退避し received_plaintext を空に保つ。
+                            drain_rustls_into(&mut self.drained_buffer, &mut closed, conn.reader());
                         }
-                        Err(e) => return Err(e),
-                    };
-                    let conn = self
-                        .conn
-                        .as_mut()
-                        .ok_or_else(|| io::Error::other("No TLS connection"))?;
-                    let mut consumed = 0;
-                    while consumed < n {
-                        let r = conn.read_tls(&mut &read_buf[consumed..n])?;
-                        if r == 0 {
-                            // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
-                            // 読み続けずに EOF を返す（B-691）
-                            if self.drained_buffer.is_empty() {
+                        if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
+                            if closed {
+                                // close_notify は次の可読では通知されない（B-691）
                                 return Ok(crate::tls_writev::RxFed::Eof);
                             }
-                            break;
+                            quiet += 1;
+                            if quiet < crate::tls_writev::FILL_READS {
+                                continue;
+                            }
+                            return Ok(crate::tls_writev::RxFed::WouldBlock);
                         }
-                        consumed += r;
-                        conn.process_new_packets()
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        // 各 process 後に平文を退避し received_plaintext を空に保つ（close_notify は次の周の先頭で見る）。
-                        drain_rustls_into(&mut self.drained_buffer, &mut false, conn.reader());
+                        // B-880: 待つ読みで平文が出なかった。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を
+                        // 待つ（待ちは必ず実行器へ戻る）。満杯なら続きが在り得るので、譲ってから読む。close_notify は可読では通知されない
+                        // （B-691）ので、待たずに輪の先頭で見る
+                        #[cfg(veil_rt_uring)]
+                        if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
+                            if n < read_buf.len() && !closed {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock);
+                            }
+                            return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
+                        }
+                        return Ok(crate::tls_writev::RxFed::Fed);
                     }
-                    Ok(crate::tls_writev::RxFed::Fed)
                 },
             );
             match fed {
@@ -1656,6 +1683,11 @@ impl KtlsServerStream {
                     if MODE == crate::tls_writev::READ_STEP && self.drained_buffer.is_empty() =>
                 {
                     return (Err(io::ErrorKind::Interrupted.into()), buf);
+                }
+                // B-880: 続きがあれば次の生の読みも待たないので、読むたびに実行器へ戻る（reactor は読む前に `CoopTick` で数える）
+                #[cfg(veil_rt_uring)]
+                Ok(crate::tls_writev::RxFed::FullWithoutPlaintext) => {
+                    crate::runtime::yield_now().await;
                 }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
@@ -1974,44 +2006,71 @@ impl KtlsClientStream {
             }
             let fed = crate::tls_writev::with_rx_scratch(
                 |read_buf| -> io::Result<crate::tls_writev::RxFed> {
-                    let n = match raw_read(fd, read_buf) {
-                        Ok(0) => return Ok(crate::tls_writev::RxFed::Eof),
-                        Ok(n) => n,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            return Ok(crate::tls_writev::RxFed::WouldBlock)
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let conn = self
-                        .conn
-                        .as_mut()
-                        .ok_or_else(|| io::Error::other("No TLS connection"))?;
-                    let mut consumed = 0;
-                    while consumed < n {
-                        let r = conn.read_tls(&mut &read_buf[consumed..n])?;
-                        if r == 0 {
-                            // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
-                            // 読み続けずに EOF を返す（B-691）
-                            if self.drained_buffer.is_empty() {
-                                return Ok(crate::tls_writev::RxFed::Eof);
+                    // B-880: 待たない読みは、平文の出ない生の読みを `FILL_READS` 回まで続ける。数は同期の区間の中だけに置く
+                    // （待ちをまたぐ変数は `read` のフューチャを太らせる）
+                    let mut quiet = 0;
+                    loop {
+                        let n = match raw_read(fd, read_buf) {
+                            Ok(0) => return Ok(crate::tls_writev::RxFed::Eof),
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock)
                             }
-                            break;
+                            Err(e) => return Err(e),
+                        };
+                        let conn = self
+                            .conn
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("No TLS connection"))?;
+                        let mut consumed = 0;
+                        while consumed < n {
+                            let r = conn.read_tls(&mut &read_buf[consumed..n])?;
+                            if r == 0 {
+                                // rustls は close_notify の後のデータを受け取らない（捨てる）。取り出した平文が無ければ
+                                // 読み続けずに EOF を返す（B-691）
+                                if self.drained_buffer.is_empty() {
+                                    return Ok(crate::tls_writev::RxFed::Eof);
+                                }
+                                break;
+                            }
+                            consumed += r;
+                            conn.process_new_packets()
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            // 各 process 後に平文を退避し received_plaintext を空に保つ。close_notify を受けたかの印
+                            // （F-282: EOF で区切る応答の完了の判定に使う）も、ここで立つ
+                            drain_rustls_into(
+                                &mut self.drained_buffer,
+                                &mut self.close_notify,
+                                conn.reader(),
+                            );
                         }
-                        consumed += r;
-                        conn.process_new_packets()
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        // 各 process 後に平文を退避し received_plaintext を空に保つ。close_notify を受けたかの印
-                        // （F-282: EOF で区切る応答の完了の判定に使う）も、ここで立つ
-                        drain_rustls_into(
-                            &mut self.drained_buffer,
-                            &mut self.close_notify,
-                            conn.reader(),
-                        );
+                        if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
+                            quiet += 1;
+                            if quiet < crate::tls_writev::FILL_READS {
+                                continue;
+                            }
+                            return Ok(crate::tls_writev::RxFed::WouldBlock);
+                        }
+                        // B-880: 待つ読みで平文が出なかった。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を
+                        // 待つ（待ちは必ず実行器へ戻る）。満杯なら続きが在り得るので、譲ってから読む。close_notify は可読では通知されない
+                        // （B-691）ので、待たずに輪の先頭で見る
+                        #[cfg(veil_rt_uring)]
+                        if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
+                            if n < read_buf.len() && !self.close_notify {
+                                return Ok(crate::tls_writev::RxFed::WouldBlock);
+                            }
+                            return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
+                        }
+                        return Ok(crate::tls_writev::RxFed::Fed);
                     }
-                    Ok(crate::tls_writev::RxFed::Fed)
                 },
             );
             match fed {
+                // B-880: 続きがあれば次の生の読みも待たないので、読むたびに実行器へ戻る（reactor は読む前に `CoopTick` で数える）
+                #[cfg(veil_rt_uring)]
+                Ok(crate::tls_writev::RxFed::FullWithoutPlaintext) => {
+                    crate::runtime::yield_now().await;
+                }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
                 // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の
