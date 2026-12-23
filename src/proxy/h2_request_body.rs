@@ -28,11 +28,14 @@ pub(super) struct UploadStall {
 #[cfg(feature = "http2")]
 impl UploadStall {
     /// 1 回の書き込みを待つ。期限を超えて終わらなければ `None`（書き込みの Future は drop されて取り消される。接続は
-    /// 使い回さない）
-    pub(super) async fn bound<F: std::future::Future>(&mut self, write: F) -> Option<F::Output> {
-        let mut write = std::pin::pin!(write);
+    /// 使い回さない）。`async fn` にしない: 引数の Future が、受け取った場所と `pin!` の場所の 2 か所に置かれて、呼び出し側の
+    /// Future が太る。`Unpin` でない書き込みは、呼び出し側で `pin!` して渡す
+    pub(super) fn bound<'a, F: std::future::Future + Unpin + 'a>(
+        &'a mut self,
+        mut write: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + 'a {
         let mut pending_since = None;
-        std::future::poll_fn(|cx| {
+        std::future::poll_fn(move |cx| {
             let waited = pending_since.map(|since| (since, crate::runtime::time::coarse_now()));
             // 期限を過ぎた書き込みは、試す前に打ち切る。reactor の書き込みは poll のたびに send(2) を試すので、期限の
             // タイマーで起きたときに試すと、カーネルが端数を受け付けて次の書き込みで期限を数え直す（2 期間になる）
@@ -41,7 +44,7 @@ impl UploadStall {
                     return std::task::Poll::Ready(None);
                 }
             }
-            if let std::task::Poll::Ready(r) = write.as_mut().poll(cx) {
+            if let std::task::Poll::Ready(r) = std::pin::Pin::new(&mut write).poll(cx) {
                 return std::task::Poll::Ready(Some(r));
             }
             let (since, now) = waited.unwrap_or_else(|| {
@@ -51,7 +54,6 @@ impl UploadStall {
             });
             self.poll_expired(cx, since, now).map(|()| None)
         })
-        .await
     }
 
     fn poll_expired(
@@ -133,22 +135,12 @@ pub(super) async fn backend_write_all_bytes<B>(
     watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent + UpstreamSocket,
+    B: UpstreamSocket,
 {
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
-        if watch.noticed(backend).await {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        let fd = backend.socket_fd();
-        let write = backend.write(buf);
-        let written = if B::PLAIN {
-            stall.bound(watch.beside_write::<true, _>(fd, write)).await
-        } else {
-            stall.bound(watch.beside_write::<false, _>(fd, write)).await
-        };
-        let (res, returned) = match written {
+        let (res, returned) = match stall.bound(watch.write(backend, buf)).await {
             Some(Some(r)) => r,
             // B-911: 書けない間に、上流の早い応答か切断が来た
             Some(None) => return Err(io::ErrorKind::ConnectionAborted.into()),
@@ -190,7 +182,7 @@ pub(super) async fn send_backend_chunk<B>(
     watch: &mut ReplyWatch,
 ) -> io::Result<()>
 where
-    B: crate::runtime::io::AsyncWriteRent + UpstreamSocket,
+    B: UpstreamSocket,
 {
     if data.is_empty() {
         return Ok(());

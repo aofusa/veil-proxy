@@ -11,6 +11,10 @@
 //! - 1xx（101 を除く）: 中継（`drain_interim_responses`・`h2_skip_interim_responses`）と同じく読み捨てて、上りを続ける
 //! - 平文の出ない TLS のレコード（セッションチケットなど）: 取り込んで待ちへ戻る
 //!
+//! 待つのは、クライアントの本文と、上流への書き込み（詰まった書き込みの途中で応答が届くことがある）の 2 つ。どちらの待ちでも、
+//! 平文でも TLS でも同じ形で見る。書き込みは poll の間だけ接続を借りる（[`UpstreamSocket::begin_upload`]）ので、待つ間に同じ
+//! 接続を見られる。
+//!
 //! 速い上りに費用を載せないよう、epoll の外では、上りが初めて待ってから 1 秒（[`ReplyWatch::ARM_AFTER`]）たつまで可読の待ちを
 //! 張らない（io_uring は `POLL_ADD` と応答の前の周回、kqueue・WSAPoll は `poll(2)` と登録が要る）。
 //!
@@ -18,9 +22,9 @@
 //! 応答の中継の全部の入口が、途中まで進んだ読みを受け取れなければならないため。
 
 use super::*;
+use crate::runtime::buf::{IoBuf, SlicedIoBuf};
+use crate::tls_writev::ClientTlsWrite;
 use std::future::Future;
-use std::pin::pin;
-#[cfg(not(veil_poller_epoll))]
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -106,22 +110,50 @@ fn look_socket(fd: RawFd, skipped: &mut usize, failed: impl FnOnce(io::Error) ->
     })
 }
 
+/// 平文と kTLS（カーネルが暗号化する）の書き込み 1 回
+#[cfg(not(veil_aio))]
+type SocketWrite<T> = crate::runtime::tcp::WriteFuture<T>;
+#[cfg(veil_aio)]
+type SocketWrite<T> = crate::runtime::AioWriteFuture<T>;
+
 /// HTTP/1.1 の上流の接続（[`ReplyWatch`] が見る）
 pub(super) trait UpstreamSocket {
-    /// ソケットを覗くだけで応答が見える（平文の接続）。偽なら [`look`](Self::look) に接続の `&mut` が要るので、書き込みの間は
-    /// 見ない
-    const PLAIN: bool;
+    /// 進行中の書き込み 1 回。接続を借りないので、待つ間に [`look`](Self::look) できる
+    type Write<T: IoBuf + Unpin>: Unpin;
+
     fn socket_fd(&self) -> RawFd;
+    /// `buf` の書き込みを始める（部分書き込みでよい）
+    fn begin_upload<T: IoBuf + Unpin>(&mut self, buf: T) -> Self::Write<T>;
+    /// 書き込みを進める。終わったら、書いたバイト数と `buf` を返す（その後は poll しない）
+    fn poll_upload<T: IoBuf + Unpin>(
+        &mut self,
+        write: &mut Self::Write<T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(io::Result<usize>, T)>;
     /// 可読になった接続に届いているものを、待たずに見る。読み捨てた 1xx の量を `skipped` に足す
     fn look(&mut self, skipped: &mut usize) -> Look;
 }
 
 impl UpstreamSocket for TcpStream {
-    const PLAIN: bool = true;
+    type Write<T: IoBuf + Unpin> = SocketWrite<T>;
 
     #[inline]
     fn socket_fd(&self) -> RawFd {
         self.as_raw_fd()
+    }
+
+    #[inline]
+    fn begin_upload<T: IoBuf + Unpin>(&mut self, buf: T) -> SocketWrite<T> {
+        TcpStream::write(self, buf)
+    }
+
+    #[inline]
+    fn poll_upload<T: IoBuf + Unpin>(
+        &mut self,
+        write: &mut SocketWrite<T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(io::Result<usize>, T)> {
+        Pin::new(write).poll(cx)
     }
 
     fn look(&mut self, skipped: &mut usize) -> Look {
@@ -129,12 +161,52 @@ impl UpstreamSocket for TcpStream {
     }
 }
 
+/// TLS の上流への書き込み 1 回（kTLS のある構成）
+#[cfg(veil_ktls)]
+pub(super) enum TlsUpload<T: IoBuf> {
+    /// kTLS（平文をソケットへ書く）
+    Kernel(SocketWrite<T>),
+    /// ユーザー空間の TLS
+    User(ClientTlsWrite<T>),
+}
+
 impl UpstreamSocket for ClientTls {
-    const PLAIN: bool = false;
+    #[cfg(veil_ktls)]
+    type Write<T: IoBuf + Unpin> = TlsUpload<T>;
+    #[cfg(not(veil_ktls))]
+    type Write<T: IoBuf + Unpin> = ClientTlsWrite<T>;
 
     #[inline]
     fn socket_fd(&self) -> RawFd {
         self.get_ref().as_raw_fd()
+    }
+
+    #[inline]
+    fn begin_upload<T: IoBuf + Unpin>(&mut self, buf: T) -> Self::Write<T> {
+        #[cfg(veil_ktls)]
+        if self.kernel_encrypts() {
+            return TlsUpload::Kernel(self.get_ref().write(buf));
+        }
+        let fd = self.socket_fd();
+        let write = ClientTlsWrite::begin(fd, self.user_space_tls().map(|c| &mut **c), buf, 0);
+        #[cfg(veil_ktls)]
+        let write = TlsUpload::User(write);
+        write
+    }
+
+    #[inline]
+    fn poll_upload<T: IoBuf + Unpin>(
+        &mut self,
+        write: &mut Self::Write<T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(io::Result<usize>, T)> {
+        #[cfg(veil_ktls)]
+        let write = match write {
+            TlsUpload::Kernel(write) => return Pin::new(write).poll(cx),
+            TlsUpload::User(write) => write,
+        };
+        let fd = self.socket_fd();
+        write.poll(fd, self.user_space_tls().map(|c| &mut **c), cx)
     }
 
     fn look(&mut self, skipped: &mut usize) -> Look {
@@ -150,15 +222,17 @@ impl UpstreamSocket for ClientTls {
             Ok(None) => {
                 let fd = self.get_ref().as_raw_fd();
                 look_socket(fd, skipped, |e| {
-                    let ticket = e.raw_os_error() == Some(libc::EIO)
-                        && matches!(
-                            crate::ktls::consume_control_record(fd, e),
-                            Ok(crate::ktls::ControlRecord::Skipped)
-                        );
-                    if ticket {
-                        Look::Nothing
-                    } else {
-                        Look::Stop
+                    use crate::ktls::{consume_control_record, ControlRecord};
+                    if e.raw_os_error() != Some(libc::EIO) {
+                        return Look::Stop;
+                    }
+                    match consume_control_record(fd, e) {
+                        Ok(ControlRecord::Skipped) => Look::Nothing,
+                        Ok(ControlRecord::CloseNotify) => {
+                            self.kernel_close_notify_taken();
+                            Look::Stop
+                        }
+                        Err(_) => Look::Stop,
                     }
                 })
             }
@@ -189,30 +263,22 @@ enum State {
 ///
 /// epoll では、上りが初めて待ったときに読みの登録だけをする（確認の `poll(2)` を打たない。登録は後の応答の読みが使う）。
 /// ほかでは、初めて待ったときはタイマーの登録（ユーザー空間のヒープ）だけで、`ARM_AFTER` の後の最初の待ちで可読の待ちを
-/// 張り、可読になるまで張ったままにする（塊ごとに張り直さない。io_uring では `POLL_ADD` 1 つ）。io_uring で
-/// `WRITES_BEFORE_ARM` 回書いた TLS の上りは、`ARM_AFTER` を待たない。
+/// 張り、可読になるまで張ったままにする（塊ごとに張り直さない。io_uring では `POLL_ADD` 1 つ）。待ちは、本文の待ちと
+/// 書き込みの待ちのどちらでもよい。
 /// 可読の待ちはこの構造体と一緒に落ちて取り消されるので、上流の接続より先に落とす。登録した Waker を使い続けるので、
 /// Waker が変わらない 1 つのタスクからだけ使う（`UploadStall` と同じ）
 pub(super) struct ReplyWatch {
     state: State,
     skipped: usize,
-    /// 待ちを張らないまま行った書き込みの数（[`ReplyWatch::WRITES_BEFORE_ARM`] まで数える）
-    #[cfg(veil_rt_uring)]
-    unwatched_writes: u8,
-    /// `Grace` の終わり。満了を見たら `None`（使い切った `Sleep` を poll し直すと、起こされないまま `Pending` になる）
+    /// `Grace` の終わりに起こすタイマーと、その時刻。poll するのは登録の 1 度だけで、後は時刻を比べる（`Sleep::poll` は
+    /// poll のたびに Waker を複製して登録し直す。`UploadStall` と同じ）
     #[cfg(not(veil_poller_epoll))]
-    grace: Option<crate::runtime::time::Sleep>,
+    grace: Option<(crate::runtime::time::Sleep, std::time::Instant)>,
     #[cfg(not(veil_poller_epoll))]
     readable: Option<crate::runtime::tcp::ReadableFd>,
 }
 
 impl ReplyWatch {
-    /// io_uring の書き込みは必ず 1 回は待つので、短い上りの `POLL_ADD` を増やさないよう、これだけ書いても本文を 1 度も
-    /// 待たなかった上り（クライアントのほうが速い）で初めて、書き込みの間に張る。上流が読まなくなってもソケットの
-    /// バッファがこの数の書き込みは受けるので、詰まるより前に張れる
-    #[cfg(veil_rt_uring)]
-    const WRITES_BEFORE_ARM: u8 = 16;
-
     /// 上りが初めて待ってから、可読の待ちを張るまでの猶予。1 秒未満にしない（タイマーが正確な時刻を読むようになる）
     #[cfg(not(veil_poller_epoll))]
     const ARM_AFTER: Duration = Duration::from_secs(1);
@@ -223,8 +289,6 @@ impl ReplyWatch {
         Self {
             state: if enabled { State::Idle } else { State::Off },
             skipped: 0,
-            #[cfg(veil_rt_uring)]
-            unwatched_writes: 0,
             #[cfg(not(veil_poller_epoll))]
             grace: None,
             #[cfg(not(veil_poller_epoll))]
@@ -235,18 +299,28 @@ impl ReplyWatch {
     /// 可読の待ちを張ってよいか。偽なら、猶予が終わればタスクが起きる
     #[cfg(not(veil_poller_epoll))]
     fn past_grace(&mut self, cx: &mut Context<'_>) -> bool {
-        if !matches!(self.state, State::Idle | State::Grace) {
-            return true;
+        use crate::runtime::time::{coarse_now, sleep};
+        match self.state {
+            State::Idle => {
+                let until = coarse_now() + Self::ARM_AFTER;
+                let mut timer = sleep(Self::ARM_AFTER);
+                if Pin::new(&mut timer).poll(cx).is_ready() {
+                    return true;
+                }
+                self.grace = Some((timer, until));
+                self.state = State::Grace;
+                false
+            }
+            // 満了の時刻より前は、登録済みのタイマーが同じタスクを起こす
+            State::Grace => {
+                if matches!(self.grace, Some((_, until)) if coarse_now() < until) {
+                    return false;
+                }
+                self.grace = None;
+                true
+            }
+            _ => true,
         }
-        self.state = State::Grace;
-        let grace = self
-            .grace
-            .get_or_insert_with(|| crate::runtime::time::sleep(Self::ARM_AFTER));
-        if Pin::new(grace).poll(cx).is_pending() {
-            return false;
-        }
-        self.grace = None;
-        true
     }
 
     /// 可読か。偽なら待ち（か、待ちを張るまでの猶予）が張ってあり、可読になれば（猶予が終われば）タスクが起きる
@@ -310,95 +384,47 @@ impl ReplyWatch {
         Poll::Pending
     }
 
-    /// クライアントの本文を待つ間に見る
+    /// 上りが待つ間（クライアントの本文・上流への書き込み）に見る
     #[inline]
     pub(super) fn poll_waiting<U: UpstreamSocket>(
         &mut self,
         upstream: &mut U,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
-        // TLS の上流は、書き込みが詰まるとその間は見られない（書き込みの期限まで待つ）。書き続けている上りは、詰まる前に
-        // 見始められるよう、猶予の途中でも張る
-        #[cfg(veil_rt_uring)]
-        if !U::PLAIN
-            && matches!(self.state, State::Idle | State::Grace)
-            && self.unwatched_writes >= Self::WRITES_BEFORE_ARM
-        {
-            self.grace = None;
-            self.state = State::Armed;
-        }
         let fd = upstream.socket_fd();
         self.poll_look(fd, cx, |skipped| upstream.look(skipped))
     }
 
-    /// 平文の上流が書き込みを受け付けるのを待つ間に見る（`&mut` は書き込みが借りているので、ソケットだけを見る）
-    fn poll_blocked(&mut self, fd: RawFd, cx: &mut Context<'_>) -> Poll<()> {
-        self.poll_look(fd, cx, |skipped| look_socket(fd, skipped, |_| Look::Stop))
-    }
-
-    /// 上流への書き込みを待つ。`None` は、書き込みが待たされている間に早い応答か切断が来た（書き込みは取り消す。接続は使い
-    /// 回さない）。TLS の上流では、書き込みがセッションを借りているので可読になった印だけを
-    /// 付け、次の書き込みか本文の待ちの前に見る（その書き込みが詰まったままなら、書き込みの期限の後に応答を読む）。
-    ///
-    /// io_uring で、本文を 1 度も待っていない上りの待ちを張るのは、[`Self::WRITES_BEFORE_ARM`] 回書いた後だけ（猶予は置かない）
-    pub(super) async fn beside_write<const PLAIN: bool, F: Future>(
-        &mut self,
-        fd: RawFd,
-        write: F,
-    ) -> Option<F::Output> {
-        let mut write = pin!(write);
-        #[cfg(veil_rt_uring)]
-        if matches!(self.state, State::Idle | State::Grace)
-            && self.unwatched_writes < Self::WRITES_BEFORE_ARM
-        {
-            self.unwatched_writes += 1;
-        }
-        std::future::poll_fn(|cx| {
-            if let Poll::Ready(r) = write.as_mut().poll(cx) {
+    /// 上流へ 1 回書く（部分書き込みでよい）。`None` は、書き込みが待たされている間に早い応答か切断が来た（書き込みは
+    /// 取り消す。接続は使い回さない）
+    pub(super) fn write<'a, U: UpstreamSocket, T: IoBuf + Unpin>(
+        &'a mut self,
+        upstream: &'a mut U,
+        buf: T,
+    ) -> impl Future<Output = Option<(io::Result<usize>, T)>> + Unpin + 'a {
+        let mut write = upstream.begin_upload(buf);
+        std::future::poll_fn(move |cx| {
+            if let Poll::Ready(r) = upstream.poll_upload(&mut write, cx) {
                 return Poll::Ready(Some(r));
             }
-            #[cfg(veil_rt_uring)]
-            if self.state == State::Idle {
-                if self.unwatched_writes < Self::WRITES_BEFORE_ARM {
-                    return Poll::Pending;
-                }
-                self.state = State::Armed;
-            }
-            if PLAIN {
-                return self.poll_blocked(fd, cx).map(|()| None);
-            }
-            if !matches!(self.state, State::Ready | State::Off) {
-                self.poll_readable(fd, cx);
-            }
-            Poll::Pending
+            self.poll_waiting(upstream, cx).map(|()| None)
         })
-        .await
     }
 
-    /// TLS の上流が前の書き込みの間に可読になっていれば、次を書く前に見る。真なら上りを止める
-    #[inline]
-    pub(super) async fn noticed<U: UpstreamSocket>(&mut self, upstream: &mut U) -> bool {
-        if U::PLAIN || self.state != State::Ready {
-            return false;
-        }
-        std::future::poll_fn(|cx| Poll::Ready(self.poll_waiting(upstream, cx).is_ready())).await
-    }
-
-    /// ソケットの待ち（可読・書き込みの空き）と並べて、平文の上流を見る（splice の経路）。`None` は [`Self::beside_write`] と同じ
+    /// ソケットの待ち（可読・書き込みの空き）と並べて、平文の上流を見る（splice の経路）。`None` は [`Self::write`] と同じ
     #[cfg(all(veil_ktls, target_os = "linux"))]
-    pub(super) async fn beside_socket_wait<F: Future>(
-        &mut self,
+    pub(super) fn beside_socket_wait<'a, F: Future + Unpin + 'a>(
+        &'a mut self,
         fd: RawFd,
-        wait: F,
-    ) -> Option<F::Output> {
-        let mut wait = pin!(wait);
-        std::future::poll_fn(|cx| {
-            if let Poll::Ready(r) = wait.as_mut().poll(cx) {
+        mut wait: F,
+    ) -> impl Future<Output = Option<F::Output>> + 'a {
+        std::future::poll_fn(move |cx| {
+            if let Poll::Ready(r) = Pin::new(&mut wait).poll(cx) {
                 return Poll::Ready(Some(r));
             }
-            self.poll_blocked(fd, cx).map(|()| None)
+            self.poll_look(fd, cx, |skipped| look_socket(fd, skipped, |_| Look::Stop))
+                .map(|()| None)
         })
-        .await
     }
 
     /// 上りの終わりに、残っている猶予のタイマーを外す（応答の中継の途中でタスクを余計に起こさない）。張ってある可読の待ちは
@@ -413,8 +439,15 @@ impl ReplyWatch {
     }
 
     /// 上りを終えた後、張ってある可読の待ちで応答の最初のバイトを待つ（io_uring。取り消しの SQE を出さずに使い切る）。
-    /// 偽は、応答の見出しの期限が切れた。reactor の登録は、続く応答の読みがそのまま使うので何もしない
-    pub(super) async fn finish(self) -> bool {
+    /// 偽は、応答の見出しの期限が切れた。reactor の登録は、続く応答の読みがそのまま使う。kqueue では、その登録が残す可読の
+    /// ヒントだけを捨てる（応答をその場で読めると使われずに残り、次に使う要求の可読の待ちが空振りする）
+    pub(super) async fn finish(self, fd: RawFd) -> bool {
+        #[cfg(veil_poller_kqueue)]
+        if self.state == State::Armed {
+            let _ = crate::runtime::executor::take_read_hint(fd);
+            crate::runtime::executor::disown_read_event(fd);
+        }
+        let _ = fd;
         #[cfg(veil_rt_uring)]
         if self.state == State::Armed {
             if let Some(readable) = self.readable {
@@ -443,24 +476,44 @@ impl<'a, U: UpstreamSocket> WatchedUpstream<'a, U> {
     /// [`ReplyWatch::finish`]
     #[inline]
     pub(super) async fn finish(self) -> bool {
-        self.watch.finish().await
+        let fd = self.upstream.socket_fd();
+        self.watch.finish(fd).await
     }
 }
 
-impl<U: UpstreamSocket + AsyncWriter> AsyncWriter for WatchedUpstream<'_, U> {
+impl<U: UpstreamSocket> AsyncWriter for WatchedUpstream<'_, U> {
+    /// `AsyncWriteRentExt::write_all` と同じ（部分書き込みの続きは、確保せずに位置を進めて書く）
     async fn write_buf(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        if self.watch.noticed(&mut *self.upstream).await {
-            return (Err(io::ErrorKind::ConnectionAborted.into()), buf);
+        let total = buf.len();
+        let mut written = 0;
+        let mut buf = SlicedIoBuf::new(buf);
+        while written < total {
+            let Some((res, returned)) = self.watch.write(&mut *self.upstream, buf).await else {
+                // バッファは、取り消した書き込みと一緒に手放した
+                return (Err(io::ErrorKind::ConnectionAborted.into()), Vec::new());
+            };
+            buf = returned;
+            match res {
+                Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf.into_inner()),
+                Ok(n) => {
+                    written += n;
+                    buf.advance(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return (Err(e), buf.into_inner()),
+            }
         }
-        let fd = self.upstream.socket_fd();
-        let write = self.upstream.write_buf(buf);
-        let written = if U::PLAIN {
-            self.watch.beside_write::<true, _>(fd, write).await
-        } else {
-            self.watch.beside_write::<false, _>(fd, write).await
-        };
-        // バッファは、取り消した書き込みと一緒に手放した
-        written.unwrap_or_else(|| (Err(io::ErrorKind::ConnectionAborted.into()), Vec::new()))
+        (Ok(written), buf.into_inner())
+    }
+
+    /// 見出しと一緒に揃った本文には、猶予のタイマーの登録と取り消しも載せない（epoll は登録が後の応答の読みに使われるので、
+    /// 見るまま）
+    #[inline]
+    fn body_is_complete(&mut self) {
+        #[cfg(not(veil_poller_epoll))]
+        {
+            self.watch.state = State::Off;
+        }
     }
 
     #[inline]
@@ -470,25 +523,24 @@ impl<U: UpstreamSocket + AsyncWriter> AsyncWriter for WatchedUpstream<'_, U> {
 }
 
 /// クライアントの本文の読み取りを待つ。待つ間に上流の早い応答か切断が来たら `None`（読み取りは取り消す。クライアントの接続は
-/// 応答の後に閉じる）
+/// 応答の後に閉じる）。`async fn` にしないのは、引数の Future を 2 か所に置かないため（`Unpin` でなければ呼び出し側で `pin!`）
 #[inline]
-pub(super) async fn read_or_early_reply<F: Future, W: AsyncWriter>(
-    read: F,
-    writer: &mut W,
-) -> Option<F::Output> {
-    let mut read = pin!(read);
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(r) = read.as_mut().poll(cx) {
+pub(super) fn read_or_early_reply<'a, F: Future + Unpin + 'a, W: AsyncWriter>(
+    mut read: F,
+    writer: &'a mut W,
+) -> impl Future<Output = Option<F::Output>> + 'a {
+    std::future::poll_fn(move |cx| {
+        if let Poll::Ready(r) = Pin::new(&mut read).poll(cx) {
             return Poll::Ready(Some(r));
         }
         writer.poll_early_reply(cx).map(|()| None)
     })
-    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::pin;
 
     #[test]
     fn b911_skim_drops_interim_responses_and_finds_the_final_one() {
@@ -518,7 +570,6 @@ mod tests {
     }
 
     /// つないだ上流のソケットと、相手の端で `f` を走らせる。io_uring を許可しない環境では飛ばす
-    #[cfg(not(veil_poller_epoll))]
     fn with_upstream<F: Future<Output = ()> + 'static>(
         f: impl FnOnce(TcpStream, std::net::TcpStream) -> F + 'static,
     ) {
@@ -541,24 +592,41 @@ mod tests {
         crate::runtime::time::sleep(Duration::from_millis(ms))
     }
 
-    /// 速い上りには可読の待ち（io_uring の `POLL_ADD`・kqueue と WSAPoll の `poll(2)` と登録）の費用を載せない
+    /// 1 秒以内の上りには、本文の待ちにも書き込みにも、可読の待ち（io_uring の `POLL_ADD`・kqueue と WSAPoll の `poll(2)` と
+    /// 登録）の費用を載せない。書き込みの回数にもよらない
     #[cfg(not(veil_poller_epoll))]
     #[test]
     fn b911_a_fast_upload_is_not_watched() {
         with_upstream(|mut upstream, peer| async move {
             let mut upstream = WatchedUpstream::new(&mut upstream, true);
-            for _ in 0..3 {
-                let read = read_or_early_reply(body_after(20), &mut upstream).await;
+            for _ in 0..24 {
+                let read = read_or_early_reply(body_after(2), &mut upstream).await;
                 assert!(read.is_some());
+                let (written, _) = upstream.write_buf(vec![b'a'; 512]).await;
+                assert_eq!(written.unwrap(), 512);
                 assert!(upstream.watch.readable.is_none());
-                assert_ne!(upstream.watch.state, State::Armed);
+                assert_eq!(upstream.watch.state, State::Grace);
             }
             assert!(upstream.finish().await);
             drop(peer);
         });
     }
 
-    /// 1 秒を超えて待った上りは、本文の待ちでも詰まった書き込みでも見張りに入り、早い応答で止まる
+    /// 見出しと一緒に揃った本文は、タイマーの登録もしない
+    #[cfg(not(veil_poller_epoll))]
+    #[test]
+    fn b911_a_complete_body_starts_no_timer() {
+        with_upstream(|mut upstream, peer| async move {
+            let mut upstream = WatchedUpstream::new(&mut upstream, true);
+            upstream.body_is_complete();
+            assert!(upstream.write_buf(vec![b'a'; 512]).await.0.is_ok());
+            assert!(upstream.watch.grace.is_none() && upstream.watch.readable.is_none());
+            assert!(upstream.finish().await);
+            drop(peer);
+        });
+    }
+
+    /// 1 秒を超えて本文を待った上りは見張りに入り、早い応答で止まる
     #[cfg(not(veil_poller_epoll))]
     #[test]
     fn b911_a_slow_upload_is_watched() {
@@ -573,29 +641,22 @@ mod tests {
             let read = read_or_early_reply(body_after(5000), &mut upstream).await;
             assert!(read.is_none(), "the early response was not noticed");
         });
-        with_upstream(|upstream, mut peer| async move {
-            let fd = upstream.as_raw_fd();
-            // 平文の上流は書き込みの間に止め、TLS の上流は可読の印だけを付ける
-            for plain in [true, false] {
-                let mut watch = ReplyWatch::new(true);
-                let mut nothing = |_: &mut usize| Look::Nothing;
-                let first = std::future::poll_fn(|cx| {
-                    Poll::Ready(watch.poll_look(fd, cx, &mut nothing).is_pending())
-                });
-                assert!(first.await);
-                if plain {
-                    let write = body_after(1300);
-                    assert!(watch.beside_write::<true, _>(fd, write).await.is_some());
-                    assert_eq!(watch.state, State::Armed);
-                    peer.write_all(b"HTTP/1.1 413 Early\r\n").unwrap();
-                    let write = body_after(5000);
-                    assert!(watch.beside_write::<true, _>(fd, write).await.is_none());
-                } else {
-                    let write = body_after(1300);
-                    assert!(watch.beside_write::<false, _>(fd, write).await.is_some());
-                    assert_eq!(watch.state, State::Ready);
-                }
-            }
+    }
+
+    /// 書き込みが詰まったまま、本文を 1 度も待たない上りも、早い応答で止まる
+    #[test]
+    fn b911_a_jammed_write_is_watched() {
+        use std::io::Write;
+        with_upstream(|mut upstream, mut peer| async move {
+            peer.write_all(b"HTTP/1.1 413 Early\r\n").unwrap();
+            let mut upstream = WatchedUpstream::new(&mut upstream, true);
+            let write = pin!(upstream.write_buf(vec![b'a'; 64 * 1024 * 1024]));
+            let written = timeout(Duration::from_secs(8), write).await;
+            let (written, _) = written.expect("the early response was not noticed");
+            assert_eq!(
+                written.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
         });
     }
 }

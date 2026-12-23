@@ -453,7 +453,7 @@ pub(super) async fn proxy_http_request_splice(
         .await;
         match end {
             BodyEnd::Done => {
-                if !watch.finish().await {
+                if !watch.finish(backend_stream.as_raw_fd()).await {
                     return Some(Relay::Unanswered(504));
                 }
             }

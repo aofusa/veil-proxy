@@ -1958,8 +1958,23 @@ impl crate::runtime::io::AsyncReadRent for KtlsClientStream {
 }
 
 impl KtlsClientStream {
-    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
-    #[cfg(feature = "mesh")]
+    /// 書き込みはカーネルが暗号化する（kTLS の送信）
+    #[inline]
+    pub(crate) fn kernel_encrypts(&self) -> bool {
+        self.mode != TlsMode::Rustls
+    }
+
+    /// kTLS の受信で、`read` の外（B-911 の覗き）で close_notify を取り出した。`read` が取り出したときと同じ印を付け、
+    /// 相手が TCP を開いたままでも後の読みと可読の待ちがすぐ EOF になるよう、受信の側を閉じる（応答の読みに分岐を足さない）
+    #[cfg(target_os = "linux")]
+    #[cold]
+    pub(crate) fn kernel_close_notify_taken(&mut self) {
+        self.close_notify = true;
+        let _ = self.inner.shutdown(std::net::Shutdown::Read);
+    }
+
+    /// ユーザー空間の TLS の状態（メッシュの L4 の中継。B-869。HTTP/1.1 の上流への要求の本文。B-911）。kTLS（カーネルが
+    /// 暗号化・復号する）は `None`
     #[inline]
     pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
         match self.mode {

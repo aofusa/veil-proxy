@@ -35,6 +35,10 @@ pub trait AsyncWriter {
     /// （`skip_close_notify`。F-284）。TLS 以外は何もしない
     fn response_truncated(&mut self) {}
 
+    /// 次の書き込みで要求の本文が終わり、残りを待つことは無い（見出しと一緒に揃った本文。B-911）。見張りの準備を省く
+    #[inline]
+    fn body_is_complete(&mut self) {}
+
     /// 要求の本文を送る先の上流に、早い応答か切断が来ていれば `Ready`（B-911。`proxy::early_reply`）。ほかは見ない
     #[inline]
     fn poll_early_reply(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {

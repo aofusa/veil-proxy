@@ -1192,8 +1192,7 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
 }
 
 impl SimpleTlsClientStream {
-    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
-    #[cfg(feature = "mesh")]
+    /// ユーザー空間の TLS の状態（メッシュの L4 の中継。B-869。HTTP/1.1 の上流への要求の本文。B-911）
     #[inline]
     pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
         Some(&mut self.conn)

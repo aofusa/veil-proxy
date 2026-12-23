@@ -82,7 +82,11 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
     while remaining > 0 {
         let buf = buf_get();
         // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
-        let read_result = timeout(idle, read_or_early_reply(reader.read_buf(buf), writer)).await;
+        let read_result = timeout(
+            idle,
+            read_or_early_reply(std::pin::pin!(reader.read_buf(buf)), writer),
+        )
+        .await;
 
         let (res, mut returned_buf) = match read_result {
             Ok(Some(result)) => result,
@@ -243,6 +247,9 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
             ChunkedFeedResult::Invalid => return ChunkedTransferResult::Invalid,
             ChunkedFeedResult::Complete | ChunkedFeedResult::Continue => {}
         }
+        if fed == ChunkedFeedResult::Complete {
+            writer.body_is_complete();
+        }
         match timeout(WRITE_TIMEOUT, writer.write_buf(initial_body.to_vec())).await {
             Ok((Ok(_), _)) => {}
             _ => return ChunkedTransferResult::Ended(BodyEnd::Upstream),
@@ -256,7 +263,11 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
         let buf = buf_get();
         // B-697: クライアントの読み取りの待ちごとにルートの本文の期限（届かなくなってから。B-707）
         // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
-        let read_result = timeout(idle, read_or_early_reply(reader.read_buf(buf), writer)).await;
+        let read_result = timeout(
+            idle,
+            read_or_early_reply(std::pin::pin!(reader.read_buf(buf)), writer),
+        )
+        .await;
 
         let (res, mut returned_buf) = match read_result {
             Ok(Some(result)) => result,
