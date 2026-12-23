@@ -75,10 +75,11 @@ where
         + Unpin
         + 'static,
 {
-    let settings = crate::config::CURRENT_CONFIG
+    let mut settings = crate::config::CURRENT_CONFIG
         .load()
         .http2_config
         .to_http2_settings();
+    settings.enable_connect_protocol = true;
     let mut conn = crate::http2::Http2Connection::new_with_initial_buffer(io, settings, initial);
     if let Err(e) = conn.handshake().await {
         ftlog::debug!("[mesh] h2 handshake: {}", e);
