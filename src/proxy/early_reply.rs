@@ -650,13 +650,17 @@ mod tests {
         with_upstream(|mut upstream, mut peer| async move {
             peer.write_all(b"HTTP/1.1 413 Early\r\n").unwrap();
             let mut upstream = WatchedUpstream::new(&mut upstream, true);
-            let write = pin!(upstream.write_buf(vec![b'a'; 64 * 1024 * 1024]));
-            let written = timeout(Duration::from_secs(8), write).await;
-            let (written, _) = written.expect("the early response was not noticed");
-            assert_eq!(
-                written.unwrap_err().kind(),
-                io::ErrorKind::ConnectionAborted
-            );
+            // 塊に分ける（Windows の送信は、バッファに空きがあれば 1 回の書き込みを大きさによらず全部受け取る）
+            let jam = pin!(async {
+                loop {
+                    if let (Err(e), _) = upstream.write_buf(vec![b'a'; 64 * 1024]).await {
+                        break e;
+                    }
+                }
+            });
+            let stopped = timeout(Duration::from_secs(8), jam).await;
+            let e = stopped.expect("the early response was not noticed");
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
         });
     }
 }
