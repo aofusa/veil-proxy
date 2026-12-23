@@ -550,6 +550,29 @@ nginx に平文の HTTP/2 を受けるサーバを 3 つ足し、veil のそれ�
 - **読み方**: HTTP/2 の中継は命令数/要求が 2 つの山に分かれ、同じバイナリどうし（A/A）でも数 % 動くことがある（F-395）。
   A/B の比だけで判定せず、同じ掛け方の A/A（`--base X --new X`）の幅と比べる。
 
+### L4 の中継（`--l4`、F-397）
+
+L4 のストリームプロキシ（`[[l4]]`）を変えたときは `--l4` を付けて測る（`l4-proxy` を含むビルドが要る。`full` は含む）。付けなければ、
+設定・場合の一覧・出力は変わらない。
+
+```bash
+python3 tools/perf/proxy_ab.py --base A --new B --l4 --cases '^l4' --rounds 5 --out r.tsv
+python3 tools/perf/proxy_ab.py --base A --new B --l4 --cases '^l4tls_' --ktls --rounds 5 --out k.tsv   # TLS 終端を kTLS で
+python3 tools/perf/proxy_ab.py --l4 --cases '^l4' --dry-run   # 設定と負荷の命令を印字するだけ
+```
+
+| 場合 | veil のリスナー | クライアント（wrk） |
+|---|---|---|
+| `l4_proxy_3b`・`l4_proxy_54k` | 127.0.0.1:18090（`tls = "none"`） | http |
+| `l4tls_proxy_3b`・`l4tls_proxy_54k` | 127.0.0.1:18091（`tls = "terminate"`。証明書は `[tls]` のもの） | https |
+
+- 上流はどちらも nginx の平文（127.0.0.1:18081）。負荷の CPU は転送の場合（`--proxy-load-*`）を使う。要求あたりの値は、ほかの場合と同じく
+  wrk が数えた要求の数で割る（接続は使い回すので、ハンドシェイクの費用はほぼ含まない）。
+- L4 の行は、負荷ツールが結果を出さない回（接続できないなど。実行は止めない）と要求が 0 件の回も `stretched` にする（要求あたりの列は
+  `-`）。片側の全回がそうなら、表にその場合は `all runs of one side were left out` と出る（測れないのであって、0 ではない）。
+  TLS 終端の中継が両側を順に待つ版（B-774 の前）は、`l4tls_proxy_54k` がこうなる。
+- `--ip-restriction`・`--wasm` などの HTTP のルート向けのオプションは、L4 の場合には効かない。
+
 ## kTLS + HTTP/2 の回帰の手順（`ktls_h2_repro.sh`、B-75・F-297）
 
 reactor の待ち方（武装・確認の `poll(2)`・起こす順番）や kTLS の読み取りに手を入れたら、epoll と io_uring の両方のバイナリで回す。
