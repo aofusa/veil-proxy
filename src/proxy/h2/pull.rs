@@ -71,6 +71,8 @@ pub(crate) struct PullGate {
     credit: Cell<u32>,
     /// 許しを出してから、その本文を全部送信バッファへ積むまでの量（0 = 許しを待っている）
     granted: Cell<u32>,
+    /// 許しと一緒に接続の送信ウィンドウから取り分けた量（本文を積む直前に戻す）
+    held: Cell<u32>,
     /// まだ許しを出していない残り
     remaining: Cell<u64>,
     /// 許しの分を offload で読んでいる（ワーカーの上で読めた分は、タスクが動いた時に終わっているので立てない）
@@ -84,6 +86,7 @@ impl PullGate {
         Rc::new(Self {
             credit: Cell::new(0),
             granted: Cell::new(0),
+            held: Cell::new(0),
             remaining: Cell::new(len),
             reading: Cell::new(false),
             rest: Cell::new(None),
@@ -108,6 +111,18 @@ impl PullGate {
     /// 許しを待っているか（接続の側）
     fn is_waiting(&self) -> bool {
         self.granted.get() == 0 && self.remaining.get() > 0
+    }
+
+    /// 取り分けたウィンドウを戻す（渡された 1 単位を積む直前）。これが最後の 1 単位なら `true`
+    pub(super) fn release_window<S>(
+        &self,
+        conn: &mut http2::Http2Connection<S>,
+    ) -> Result<bool, http2::Http2Error>
+    where
+        S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+    {
+        conn.release_conn_send_window(self.held.take())?;
+        Ok(self.remaining.get() == 0)
     }
 
     /// 1 単位の本文を全部送信バッファへ積んだ（接続の側）。バッファを使い回しに戻す
@@ -181,7 +196,7 @@ pub(super) async fn send_file(
         };
         let body = buf.split_to(take).freeze();
         gate.rest.set(Some(buf));
-        if h2_send(resp_tx, notify, H2RespMsg::Body(body))
+        if h2_send(resp_tx, notify, H2RespMsg::Unit(body))
             .await
             .is_err()
         {
@@ -192,42 +207,59 @@ pub(super) async fn send_file(
     sent
 }
 
-/// 引き取り式のストリームへ許しを出す（送信バッファを flush した後に、接続のループが呼ぶ）。
+/// 引き取り式のストリームへ許しを出す（接続のループが、送信バッファを flush し、溜まったフレームを処理した後に呼ぶ）。
 ///
 /// `pulls` は待った順の列で、許しを出したものは後ろへ回す。ウィンドウの尽きたストリームは順番を保ったまま飛ばす（ほかを
-/// 待たせない）。終わった・捨てたストリームはここで列から落とす。出し済みの量は毎回数え直すので、リセットで捨てた分を
+/// 待たせない）。終わった・捨てたストリームはここで列から落とす。出し済みの数は毎回数え直すので、リセットで捨てた分を
 /// 戻す所は要らない。捨てたストリームでも、offload の読みが終わるまで（列で待つ間も）は 1 単位に数える: 数えないと、要求と
 /// リセットを繰り返すクライアントが、遅いディスクの上で読みとバッファを際限なく積める。読みが終わるとタスクが通知する。
 ///
+/// 許しの分の接続のウィンドウは、読む間に取り分けておく（途切れない中継は、開いた分を次の周ですぐ使い切るので、残りを見るだけ
+/// では順番が来ない）。ほかの応答がフロー制御で待っていれば、取り分けるのは今のウィンドウの半分まで（残りはその応答が使う）。
+///
 /// 許しに下限は置かない: 初期ウィンドウが下限より小さいクライアントが、いつまでも受け取れなくなる
 pub(super) fn grant<S>(
-    conn: &http2::Http2Connection<S>,
+    conn: &mut http2::Http2Connection<S>,
     streams: &http2::stream::StreamIdMap<H2ActiveStream>,
-    pulls: &mut Pulls,
-    send_blocked: &mut bool,
-) where
+    scratch: &mut H2DriveScratch,
+    notify: &crate::stream_channel::Notify,
+) -> Result<(), http2::Http2Error>
+where
     S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
 {
-    let (mut units, mut granted, mut waiting) = (0usize, 0i64, false);
+    let H2DriveScratch {
+        pulls,
+        send_blocked,
+        ..
+    } = scratch;
+    let (mut units, mut live, mut waiting, mut unused) = (0usize, 0usize, false, 0u32);
     pulls.retain(|(id, g)| {
         if !streams.contains_key(id) {
+            unused += g.held.take();
             units += usize::from(g.is_reading());
             return g.is_reading();
         }
+        live += 1;
         waiting |= g.is_waiting();
         units += usize::from(g.granted.get() > 0);
-        granted += i64::from(g.granted.get());
         g.granted.get() > 0 || g.remaining.get() > 0
     });
+    if unused > 0 {
+        // 捨てたストリームの分を戻す。待っているほかの応答が使えるように、もう 1 周させる
+        conn.release_conn_send_window(unused)?;
+        notify.notify();
+    }
     if !waiting {
-        return;
+        return Ok(());
     }
-    let window = i64::from(conn.conn_send_window());
-    if window <= 0 {
+    if window_with_held(conn, pulls) <= 0 {
         *send_blocked = true;
-        return;
+        return Ok(());
     }
-    let mut avail = window - granted;
+    let mut avail = i64::from(conn.conn_send_window());
+    if *send_blocked && streams.len() > live {
+        avail = (avail + 1) / 2;
+    }
     let mut at = 0;
     for _ in 0..pulls.len() {
         if units >= PULL_UNITS || avail <= 0 {
@@ -249,26 +281,40 @@ pub(super) fn grant<S>(
         let n = n.min(g.remaining.get()) as u32;
         g.remaining.set(g.remaining.get() - u64::from(n));
         g.granted.set(n);
+        g.held.set(n);
         g.credit.set(n);
+        conn.hold_conn_send_window(n);
         st.resp_rx.wake_sender();
         units += 1;
         avail -= i64::from(n);
         let entry = pulls.remove(at);
         pulls.extend(entry);
     }
+    Ok(())
 }
 
-/// 許しを待っていて、ウィンドウが尽きているので出せないか（送信の止まりの見回りが数える）
+/// 取り分けた分を足した、接続の送信ウィンドウ（クライアントが開けている量）
+pub(super) fn window_with_held<S>(conn: &http2::Http2Connection<S>, pulls: &Pulls) -> i64
+where
+    S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+{
+    let held: i64 = pulls.iter().map(|(_, g)| i64::from(g.held.get())).sum();
+    i64::from(conn.conn_send_window()) + held
+}
+
+/// 許しを待っていて、ウィンドウが尽きているので出せないか（送信の止まりの見回りが数える。`conn_window` は
+/// [`window_with_held`]）
 pub(super) fn window_blocked<S>(
     conn: &http2::Http2Connection<S>,
+    conn_window: i64,
     id: u32,
-    gate: Option<&Rc<PullGate>>,
+    gate: &Option<Rc<PullGate>>,
 ) -> bool
 where
     S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
 {
-    gate.is_some_and(|g| g.is_waiting())
-        && (conn.conn_send_window() <= 0 || conn.stream_send_window(id) <= 0)
+    gate.as_ref().is_some_and(|g| g.is_waiting())
+        && (conn_window <= 0 || conn.stream_send_window(id) <= 0)
 }
 
 /// ユーザー空間の TLS の接続で、[`PULL_YIELD_BYTES`] を送るごとに 1 度譲る（io_uring だけ）。
@@ -470,7 +516,7 @@ mod tests {
             let notify = crate::stream_channel::Notify::new();
             let mut conn = http2::Http2Connection::new(NullIo, Default::default());
             let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
-            let (mut pulls, mut send_blocked) = (Pulls::new(), false);
+            let mut scratch = H2DriveScratch::default();
             let mut reads = Vec::new();
             for i in 0..20u32 {
                 let id = 1 + 2 * i;
@@ -486,17 +532,17 @@ mod tests {
                 else {
                     panic!("the task must hand over its gate first");
                 };
-                pulls.push_back((id, Rc::clone(&gate)));
+                scratch.pulls.push_back((id, Rc::clone(&gate)));
                 streams.insert(id, pulling(rx, &gate));
-                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
                 // 半分は、タスクが動く前（許しを取る前）にリセットする
                 if i % 2 == 0 {
                     crate::runtime::yield_now().await;
                 }
                 streams.remove(&id);
-                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
                 crate::runtime::yield_now().await;
-                grant(&conn, &streams, &mut pulls, &mut send_blocked);
+                grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
                 reads.push(gate);
                 let queued = reads.iter().filter(|g| g.reading.get()).count();
                 assert!(
@@ -505,15 +551,27 @@ mod tests {
                     i + 1
                 );
             }
-            assert_eq!(pulls.len(), PULL_UNITS, "the queued reads hold the units");
+            assert_eq!(
+                scratch.pulls.len(),
+                PULL_UNITS,
+                "the queued reads hold the units"
+            );
 
             *open.0.lock().unwrap() = true;
             open.1.notify_all();
             while reads.iter().any(|g| g.reading.get()) {
                 notify.wait().await;
             }
-            grant(&conn, &streams, &mut pulls, &mut send_blocked);
-            assert!(pulls.is_empty(), "finished reads release their units");
+            grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
+            assert!(
+                scratch.pulls.is_empty(),
+                "finished reads release their units"
+            );
+            assert_eq!(
+                conn.conn_send_window(),
+                65535,
+                "the held windows are returned"
+            );
         });
     }
 }

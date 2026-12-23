@@ -246,15 +246,6 @@ where
         drive_h2_streams(conn, &mut streams, &mut drive_scratch).await?;
         // 2. 1 イテレーション 1 回のフラッシュ（複数ストリームの write_buf 合流を 1 回で送出）。
         conn.flush_write_buf().await?;
-        // 送り出した分のウィンドウと枠で、大きい静的配信に次の 1 単位を読ませる（F-408）
-        if !drive_scratch.pulls.is_empty() {
-            pull::grant(
-                conn,
-                &streams,
-                &mut drive_scratch.pulls,
-                &mut drive_scratch.send_blocked,
-            );
-        }
 
         // 3. 読み込みバッファに溜まった完全フレームを I/O なしで連続処理。
         let mut processed_any = false;
@@ -459,6 +450,12 @@ where
             }
         }
 
+        // 送り出した分・届いた WINDOW_UPDATE の分で、大きい静的配信に次の 1 単位を読ませる（F-408）。次の周の送出より先に、
+        // 使うウィンドウを取り分ける
+        if !drive_scratch.pulls.is_empty() {
+            pull::grant(conn, &streams, &mut drive_scratch, &notify)?;
+        }
+
         conn.cleanup_closed();
 
         // 4. 入力取得 / 待機。
@@ -592,9 +589,10 @@ pub(crate) enum H2RespMsg {
     },
     /// レスポンスボディ断片（ゼロコピー）。
     Body(Bytes),
-    /// 本文は接続のループが引き取る（head の後に 1 回。大きいファイルの静的配信。F-408）。この後の `Body` は、出した許しの
-    /// 1 回につき 1 つ
+    /// 本文は接続のループが引き取る（head の後に 1 回。大きいファイルの静的配信。F-408）。この後の本文は [`H2RespMsg::Unit`]
     Pull(std::rc::Rc<pull::PullGate>),
+    /// 許し 1 回の分の本文（`Pull` の後。許しと同じ長さ）
+    Unit(Bytes),
     /// gRPC トレイラー等（END_STREAM 付き HEADERS）。gRPC 経路でのみ生成・送出する。
     #[cfg(feature = "grpc")]
     Trailers(Vec<(Bytes, Bytes)>),
@@ -986,8 +984,9 @@ where
     scratch.conn_sent_mark = scratch.conn_sent;
     stalled.clear();
     let mut still_blocked = false;
+    let conn_window = pull::window_with_held(conn, &scratch.pulls);
     for (&id, st) in streams.iter_mut() {
-        if st.pending_body.is_none() && !pull::window_blocked(conn, id, st.pull.as_ref()) {
+        if st.pending_body.is_none() && !pull::window_blocked(conn, conn_window, id, &st.pull) {
             st.send_watch.clear();
             continue;
         }
@@ -1291,6 +1290,31 @@ where
                         conn.flush_write_buf().await?;
                     }
                     if queued < bytes.len() {
+                        st.pending_body = Some((bytes, queued));
+                        st.end_with_pending = last;
+                        *send_blocked = true;
+                        break;
+                    }
+                    if last {
+                        st.end_sent = true;
+                        done.push(sid);
+                        break;
+                    }
+                }
+                H2RespMsg::Unit(bytes) => {
+                    // `Body` と同じ送出。取り分けておいたウィンドウを使い、最後の 1 つかは残りで分かる
+                    let last = match &st.pull {
+                        Some(gate) => gate.release_window(conn)?,
+                        None => false,
+                    };
+                    let queued = conn.queue_data_frames_bytes(sid, &bytes, last)?;
+                    st.send_watch.sent += queued as u64;
+                    *conn_sent += queued as u64;
+                    if conn.pending_write_len() > WRITE_BUF_FLUSH_THRESHOLD {
+                        conn.flush_write_buf().await?;
+                    }
+                    if queued < bytes.len() {
+                        // 許しの後に SETTINGS でストリームのウィンドウが縮んだ
                         st.pending_body = Some((bytes, queued));
                         st.end_with_pending = last;
                         *send_blocked = true;

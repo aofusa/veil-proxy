@@ -1984,6 +1984,25 @@ where
         self.conn_send_window
     }
 
+    /// 接続の送信ウィンドウから `n` を取り分ける（読み終わった時に、ほかのストリームが使い切っていないように。F-408）
+    pub(crate) fn hold_conn_send_window(&mut self, n: u32) {
+        self.conn_send_window -= n as i32;
+    }
+
+    /// 取り分けた分を戻す。その間の WINDOW_UPDATE と合わせて上限を超えたら、WINDOW_UPDATE で超えた時と同じ誤り
+    pub(crate) fn release_conn_send_window(&mut self, n: u32) -> Http2Result<()> {
+        match self.conn_send_window.checked_add(n as i32) {
+            Some(w) => {
+                self.conn_send_window = w;
+                Ok(())
+            }
+            None => Err(Http2Error::connection_error(
+                Http2ErrorCode::FlowControlError,
+                "Connection window overflow",
+            )),
+        }
+    }
+
     /// ストリームの送信ウィンドウ（ストリームが無ければ 0）。応答を送れないストリームが、自分のウィンドウを
     /// 待つのか接続のウィンドウを待つのかを送信の止まりの見回りが見分けるのに使う（B-487）
     pub fn stream_send_window(&self, stream_id: u32) -> i32 {

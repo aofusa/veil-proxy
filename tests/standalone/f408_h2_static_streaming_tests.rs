@@ -618,3 +618,119 @@ fn f408_one_byte_windows_deliver_the_right_bytes() {
     assert_eq!(got.len(), data.len());
     assert!(got == data);
 }
+
+/// 要求ごとに、終わらない本文（chunked）を書けるだけ書き続ける上流
+fn endless_upstream() -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let mut chunk = b"10000\r\n".to_vec();
+                chunk.resize(chunk.len() + 64 * KIB, b'x');
+                chunk.extend_from_slice(b"\r\n");
+                while s.write_all(&chunk).is_ok() {}
+            });
+        }
+    });
+    port
+}
+
+/// 接続のウィンドウが律速（両方 64 KiB）の時、同じ接続で途切れない中継と大きい静的配信がどちらも進む。中継が開いた分を先に
+/// 使い切ると、静的配信は中継が終わるまで始まらない
+#[test]
+fn f408_static_file_progresses_next_to_an_endless_relay() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let file = noise(2 * MIB, 91);
+    let (cert, key) = write_self_signed(dir.path());
+    let www = dir.path().join("www");
+    put(&www, "f.bin", &file);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[http2]
+max_control_frames_per_second = 1000000000
+[[route]]
+[route.conditions]
+path = "/relay"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[[route]]
+[route.conditions]
+path = "/plain/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        up = endless_upstream(),
+        www = tp(&www),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    for tls in [false, true] {
+        let mut c = h2_open(ports, tls, 65535, 65535);
+        c.get(1, "/relay");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut relay, mut asked_at, mut body) = (0usize, None, Vec::new());
+        let mut unreturned = [0usize; 2];
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "tls={tls}: relay {relay} bytes, file {} bytes\n{}",
+                body.len(),
+                veil.log()
+            );
+            if asked_at.is_none() && relay >= MIB {
+                c.get(3, "/plain/f.bin");
+                asked_at = Some(relay);
+            }
+            let Some(f) = c.next().unwrap() else { continue };
+            match f.kind {
+                0 => {
+                    let which = usize::from(f.stream == 3);
+                    if which == 1 {
+                        body.extend_from_slice(&f.payload);
+                        if f.flags & 1 != 0 {
+                            break;
+                        }
+                    } else {
+                        relay += f.payload.len();
+                    }
+                    unreturned[which] += f.payload.len();
+                }
+                1 => assert_eq!(c.status(&f.payload), 200),
+                3 => panic!("reset\n{}", veil.log()),
+                _ => {}
+            }
+            // 受けた分を、ウィンドウの半分ごとに返す（普通のクライアントと同じ）
+            if unreturned.iter().sum::<usize>() >= 32 * KIB {
+                let mut out = Vec::new();
+                let total = unreturned.iter().sum::<usize>() as u32;
+                frame(&mut out, 8, 0, 0, &total.to_be_bytes());
+                for (n, id) in unreturned.iter_mut().zip([1u32, 3]) {
+                    if *n > 0 {
+                        frame(&mut out, 8, 0, id, &(*n as u32).to_be_bytes());
+                        *n = 0;
+                    }
+                }
+                c.send(&out);
+            }
+        }
+        let during = relay - asked_at.unwrap();
+        note(format!(
+            "F-408 relay next to a 2 MiB file: tls={tls} relay moved {during} bytes"
+        ));
+        assert!(body == file, "tls={tls}: content differs");
+        // 交互に進む: どちらも相手を待たせきらない
+        assert!(
+            (file.len() / 8..file.len() * 8).contains(&during),
+            "tls={tls}: the relay moved {during} bytes"
+        );
+    }
+}
