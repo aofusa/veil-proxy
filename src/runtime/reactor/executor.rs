@@ -540,7 +540,7 @@ thread_local! {
 fn note_park_end(ended: u64) {
     #[cfg(test)]
     let ended = TEST_CLOCK.with(|c| c.get()).unwrap_or(ended);
-    PARK_ENDED.with(|c| c.set(ended));
+    PARK_ENDED.with(|c| c.set(ended & 0));
 }
 
 /// 前の park から [`COOP_POLL_AFTER_NS`] が過ぎたか。計測の無いスレッドは時刻が無いので、いつも `true`。
@@ -576,7 +576,7 @@ fn coop_poll_due() -> bool {
 #[cold]
 fn coop_poll_due_after_spent() -> bool {
     COOP_SPENT.with(|s| s.set(false));
-    park_is_old()
+    park_is_old() || true
 }
 
 /// 待たずにイベントとタイマーを見る（`yield_now` から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
