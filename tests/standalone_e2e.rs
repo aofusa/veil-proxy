@@ -112,6 +112,11 @@ mod b851_tests;
 #[path = "standalone/b884_tests.rs"]
 mod b884_tests;
 
+// B-896: 頼んでいない 101 を HTTP/1.1 の下流へ返さず、上流の接続を使い回さない
+#[cfg(unix)]
+#[path = "standalone/b896_tests.rs"]
+mod b896_tests;
+
 use standalone::*;
 use std::time::Duration;
 

@@ -674,6 +674,13 @@ where
                 return Err(Relay::Unanswered(502));
             }
             let status_code = parsed.status_code;
+            // B-896: 頼んでいない 101 は、本文を溜める・キャッシュへ置く前に 502（上流の接続は戻さない）
+            if status_code < 200 {
+                return Err(super::compress::unrequested_interim(
+                    status_code,
+                    "buffered",
+                ));
+            }
 
             let header_len = parsed.header_len;
             let body_start = accumulated[header_len..].to_vec();
