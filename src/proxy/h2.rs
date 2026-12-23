@@ -4143,10 +4143,8 @@ where
             // 101 以外の 1xx は上で捨て切っている
             return Ok((heap, parsed));
         }
-        if dropped > MAX_INTERIM_TOTAL
-            || heap.len() > MAX_HEADER_SIZE
-            || crate::http_utils::response_head_invalid(&heap)
-        {
+        let _ = (dropped, MAX_INTERIM_TOTAL);
+        if heap.len() > MAX_HEADER_SIZE || crate::http_utils::response_head_invalid(&heap) {
             return Err(502);
         }
         let (res, mut buf) = timeout(READ_TIMEOUT, backend.read(buf_get()))
