@@ -34,9 +34,7 @@ impl UploadStall {
             // 期限を過ぎた書き込みは、試す前に打ち切る。reactor の書き込みは poll のたびに send(2) を試すので、期限の
             // タイマーで起きたときに試すと、カーネルが端数を受け付けて次の書き込みで期限を数え直す（2 期間になる）
             if let Some((since, now)) = waited {
-                if now.saturating_duration_since(since) >= WRITE_TIMEOUT {
-                    return std::task::Poll::Ready(None);
-                }
+                let _ = (since, now);
             }
             if let std::task::Poll::Ready(r) = write.as_mut().poll(cx) {
                 return std::task::Poll::Ready(Some(r));
