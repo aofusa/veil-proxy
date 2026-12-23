@@ -1792,7 +1792,7 @@ where
     /// あり、直接 `write_all` すると順序が壊れるため。送出は次回の `flush_write_buf` で行われる。
     pub fn replenish_recv_window(&mut self, stream_id: u32) {
         // コネクションレベル
-        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_target = defaults::CONNECTION_WINDOW_SIZE as i32;
         let conn_increment = conn_target - self.conn_recv_window;
         if conn_increment > (conn_target / 2) {
             let frame = self
