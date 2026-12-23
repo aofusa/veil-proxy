@@ -1322,3 +1322,656 @@ fn b777_grpc_deadline_is_deadline_exceeded() {
         }
     }
 }
+
+// ここから B-778: 要求の本文の途中で、上流が早い応答（413・401）を返して読むのをやめる
+
+/// 上流の早い応答の本文
+const REFUSED: &[u8] = b"refused-by-upstream";
+/// 上流が閉じたと知らせる前に送る埋め草（上流が読まない分が残る大きさ。HTTP/2 のストリームのウィンドウには収まる）
+const FILLER: usize = 32 * 1024;
+/// 上流が閉じたと知らせた後に送る残り
+const REST: usize = 8 * 1024 * 1024;
+
+/// [`Early::Linger`] の上流が、応答の後に読み捨てる量と、閉じるまでの時間
+const LINGER_READ: usize = 64 * 1024;
+const LINGER: Duration = Duration::from_millis(200);
+/// [`Early::Linger`] で、上流が閉じる前にクライアントが送る量
+const LINGER_SEND: usize = 2 * LINGER_READ;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Early {
+    /// HTTP/1.1: 応答を書いて、未読のデータを残したまま `close`（RST になる）
+    Close,
+    /// HTTP/1.1: 応答を書いて `shutdown(Write)` し、読み捨ててから閉じる
+    Drain,
+    /// HTTP/1.1: 応答を書いてしばらく読み捨て（[`LINGER_READ`] と [`LINGER`]）、未読を残して `close`（nginx・Apache の形）
+    Linger,
+    /// HTTP/1.1: 何も書かずに、未読のデータを残したまま `close`
+    Silent,
+    /// HTTP/2: 応答 + RST_STREAM(NO_ERROR)。接続は開けたまま読み続ける
+    Reset,
+    /// HTTP/2: 応答 + GOAWAY を書いて、未読のデータを残したまま `close`
+    GoawayClose,
+    /// HTTP/2: 応答 + GOAWAY を書いて `shutdown(Write)` し、読み捨ててから閉じる
+    GoawayDrain,
+}
+
+/// 早い応答を返す上流。`read_body` なら本文の [`PART`] まで読み、そうでなければ要求のヘッダまでだけ読む。応答を書き終えて
+/// （`close` の形は閉じ終えて。[`Early::Linger`] は書き終えた時と閉じ終えた時の 2 回）から `closed` に知らせる。`second` なら、
+/// 閉じた後に 2 本目の接続を受けて、要求に 200 を返す
+fn refusing(
+    early: Early,
+    status: &'static str,
+    read_body: bool,
+    closed: Sender<()>,
+    second: bool,
+    hold: Receiver<()>,
+) -> SocketAddr {
+    use crate::http2::{frame::FrameEncoder, hpack::HpackEncoder, settings::defaults};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        // Nagle があると、小さい書き込みの直後の応答が送信の列に留まり、未読を残した `close` の RST で捨てられる（届かない）
+        s.set_nodelay(true).unwrap();
+        let h2 = matches!(
+            early,
+            Early::Reset | Early::GoawayClose | Early::GoawayDrain
+        );
+        let mut out = Vec::new();
+        if h2 {
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            s.write_all(&enc.encode_settings(&[], false)).unwrap();
+            let mut preface = [0u8; 24];
+            if s.read_exact(&mut preface).is_err() {
+                return;
+            }
+            loop {
+                let Some((kind, flags, payload)) = read_frame(&mut s) else {
+                    return;
+                };
+                if kind == 4 && flags & 1 == 0 {
+                    s.write_all(&enc.encode_settings_ack()).unwrap();
+                }
+                let done = if read_body {
+                    kind == 0 && memchr::memmem::find(&payload, PART).is_some()
+                } else {
+                    kind == 1
+                };
+                if done {
+                    break;
+                }
+            }
+            let head: [(&[u8], &[u8], bool); 1] = [(b":status", status.as_bytes(), false)];
+            let block = HpackEncoder::new(4096).encode(&head).unwrap();
+            enc.encode_headers_into(&mut out, 1, &block, false, true, None);
+            enc.encode_data_into(&mut out, 1, REFUSED, true);
+            if early == Early::Reset {
+                out.extend_from_slice(&enc.encode_rst_stream(1, 0));
+            } else {
+                out.extend_from_slice(&enc.encode_goaway(1, 0, &[]));
+            }
+        } else {
+            let mut got = Vec::new();
+            let mark: &[u8] = if read_body { PART } else { b"\r\n\r\n" };
+            let mut byte = [0u8; 1];
+            while !got.ends_with(mark) {
+                match s.read(&mut byte) {
+                    Ok(1) => got.push(byte[0]),
+                    _ => return,
+                }
+            }
+            // [`Early::Linger`] はキープアライブの応答（メッシュがプールへ戻さないことを見る）
+            let close = if early == Early::Linger {
+                ""
+            } else {
+                "connection: close\r\n"
+            };
+            out = format!(
+                "HTTP/1.1 {status} Refused\r\ncontent-length: {}\r\n{close}\r\n",
+                REFUSED.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(REFUSED);
+        }
+        if early == Early::Silent {
+            out.clear();
+        }
+        if early == Early::Linger {
+            s.write_all(&out).unwrap();
+            let _ = closed.send(());
+            let mut buf = vec![0u8; LINGER_READ];
+            let _ = s.read_exact(&mut buf);
+            // 理由付き allow: 試験の上流のスレッドで、閉じる前に待つ（データプレーンの外）
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(LINGER);
+            let _ = s.peek(&mut [0u8; 1]);
+            drop(s);
+            let _ = closed.send(());
+            if second {
+                let (mut s, _) = l.accept().unwrap();
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                while !got.ends_with(b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+            let _ = hold.recv();
+            return;
+        }
+        if matches!(early, Early::Close | Early::GoawayClose | Early::Silent) {
+            // 未読のデータが在る所で閉じる（RST になる）
+            let _ = s.peek(&mut [0u8; 1]);
+            s.write_all(&out).unwrap();
+            drop(s);
+            let _ = closed.send(());
+            let _ = hold.recv();
+            return;
+        }
+        s.write_all(&out).unwrap();
+        if early != Early::Reset {
+            let _ = s.shutdown(Shutdown::Write);
+        }
+        let _ = closed.send(());
+        // メッシュが閉じるか、試験が `hold` を捨てるまで読み捨てる
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if matches!(
+                        hold.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    ) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    addr
+}
+
+/// フレーム 1 つ（種類・フラグ・中身）
+fn read_frame(s: &mut TcpStream) -> Option<(u8, u8, Vec<u8>)> {
+    let mut h = [0u8; 9];
+    s.read_exact(&mut h).ok()?;
+    let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+    s.read_exact(&mut payload).ok()?;
+    Some((h[3], h[4], payload))
+}
+
+/// クライアントが受けた応答（無ければステータス 0）・本文が上流のものか・下流が後始末されたか（HTTP/1.1 は `connection:
+/// close` の応答 1 つの後に閉じる、HTTP/2 は応答の後に RST_STREAM(NO_ERROR)。後始末を見ない形では真）
+type Got = (u16, bool, bool);
+
+/// HTTP/1.1 のクライアント: 本文の始まりを送り、上流が応答した知らせの後に残りを別のスレッドで送りながら応答を読む
+fn refused_h1(c: &mut TcpStream, declared: bool, early: Early, closed: Receiver<()>) -> Got {
+    let total = PART.len() + FILLER + REST;
+    let frame = |data: &[u8]| {
+        if declared {
+            data.to_vec()
+        } else {
+            let mut b = format!("{:x}\r\n", data.len()).into_bytes();
+            b.extend_from_slice(data);
+            b.extend_from_slice(b"\r\n");
+            b
+        }
+    };
+    let length = if declared {
+        format!("content-length: {total}")
+    } else {
+        "transfer-encoding: chunked".to_string()
+    };
+    let mut first = format!("POST / HTTP/1.1\r\nhost: svc\r\n{length}\r\n\r\n").into_bytes();
+    first.extend(frame(PART));
+    first.extend(frame(&vec![b'f'; FILLER]));
+    let linger = early == Early::Linger;
+    let middle = linger.then(|| frame(&vec![b'm'; LINGER_SEND]));
+    let mut rest = frame(&vec![b'r'; REST - if linger { LINGER_SEND } else { 0 }]);
+    if !declared {
+        rest.extend_from_slice(b"0\r\n\r\n");
+    }
+    c.set_read_timeout(Some(WAIT)).unwrap();
+    c.set_write_timeout(Some(WAIT)).unwrap();
+    c.write_all(&first).unwrap();
+    closed.recv_timeout(WAIT).expect("the upstream answers");
+    if let Some(middle) = middle {
+        c.write_all(&middle).unwrap();
+        closed.recv_timeout(WAIT).expect("the upstream closes");
+    }
+    let mut w = c.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = w.write_all(&rest);
+    });
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while memchr::memmem::find(&got, REFUSED).is_none() {
+        match c.read(&mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    // 送りが失敗した形（読み捨てる形でない）は、応答の後にメッシュが閉じる
+    let mut ended = early == Early::Drain;
+    if !ended {
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => ended = true,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => ended = e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+            if ended || got.len() > 64 * 1024 {
+                break;
+            }
+        }
+        let responses = memchr::memmem::find_iter(&got, b"HTTP/1.1 ").count();
+        let close = memchr::memmem::find(&got, b"connection: close").is_some();
+        ended &= responses == 1 && close;
+    }
+    let _ = c.shutdown(Shutdown::Both);
+    writer.join().unwrap();
+    let status = got
+        .get(9..12)
+        .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
+        .unwrap_or(0);
+    (status, memchr::memmem::find(&got, REFUSED).is_some(), ended)
+}
+
+/// HTTP/2 のクライアント: [`refused_h1`] と同じ。流量制御のウィンドウを守って送る
+fn refused_h2(
+    c: &mut TcpStream,
+    declared: bool,
+    early: Early,
+    closed: Receiver<()>,
+    mut second: bool,
+) -> Got {
+    use crate::http2::{
+        frame::FrameEncoder, hpack::HpackDecoder, hpack::HpackEncoder, settings::defaults,
+    };
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let total = (PART.len() + FILLER + REST).to_string();
+    let length: [(&[u8], &[u8], bool); 1] = [(b"content-length", total.as_bytes(), false)];
+    let mut first = h2_request_head(if declared { &length } else { &[] }, false);
+    enc.encode_data_into(&mut first, 1, PART, false);
+    for chunk in vec![b'f'; FILLER].chunks(16 * 1024) {
+        enc.encode_data_into(&mut first, 1, chunk, false);
+    }
+    c.set_write_timeout(Some(WAIT)).unwrap();
+    c.write_all(&first).unwrap();
+    closed.recv_timeout(WAIT).expect("the upstream answers");
+    c.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    let mut left = REST;
+    // [`Early::Linger`] は、上流が閉じるまで [`LINGER_SEND`] だけ送る
+    let mut held = if early == Early::Linger {
+        REST - LINGER_SEND
+    } else {
+        0
+    };
+    // 応答の後の RST_STREAM(NO_ERROR) と、2 本目のストリームの応答
+    let (mut answered, mut reset, mut other) = (false, early == Early::Drain, !second);
+    let sent = (PART.len() + FILLER) as i64;
+    let (mut conn, mut stream, mut initial) = (65535 - sent, 65535 - sent, 65535i64);
+    let chunk = vec![b'r'; 16 * 1024];
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let (mut status, mut body) = (0u16, Vec::new());
+    let until = Instant::now() + WAIT / 2;
+    'io: while Instant::now() < until {
+        if held > 0 && closed.try_recv().is_ok() {
+            held = 0;
+        }
+        let n = ((left - held) as i64)
+            .min(conn)
+            .min(stream)
+            .min(chunk.len() as i64);
+        if n > 0 && !answered {
+            let n = n as usize;
+            left -= n;
+            conn -= n as i64;
+            stream -= n as i64;
+            let mut data = Vec::new();
+            enc.encode_data_into(&mut data, 1, &chunk[..n], left == 0);
+            if c.write_all(&data).is_err() {
+                // 相手が閉じても、届いている応答は読む
+                left = 0;
+                held = 0;
+            }
+        }
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        while got.len() >= 9 {
+            let len = u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize;
+            if got.len() < 9 + len {
+                break;
+            }
+            let f: Vec<u8> = got.drain(..9 + len).collect();
+            let (kind, flags, p) = (f[3], f[4], &f[9..]);
+            let id = u32::from_be_bytes([f[5], f[6], f[7], f[8]]);
+            match kind {
+                0 if id == 1 => {
+                    body.extend_from_slice(p);
+                    answered |= flags & 1 != 0;
+                }
+                1 if id == 3 => other = true,
+                1 => {
+                    let fields = HpackDecoder::new(4096).decode(p).unwrap();
+                    let s = fields.iter().find(|f| f.name.as_ref() == b":status");
+                    status = std::str::from_utf8(&s.expect("a status").value)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    answered |= flags & 1 != 0;
+                }
+                3 if id == 1 => {
+                    reset |= p == [0, 0, 0, 0];
+                    if !reset || !answered {
+                        break 'io;
+                    }
+                }
+                4 if flags & 1 == 0 => {
+                    for s in p.chunks(6).filter(|s| s.len() == 6) {
+                        if u16::from_be_bytes([s[0], s[1]]) == 4 {
+                            let v = i64::from(u32::from_be_bytes([s[2], s[3], s[4], s[5]]));
+                            stream += v - initial;
+                            initial = v;
+                        }
+                    }
+                    let _ = c.write_all(&enc.encode_settings_ack());
+                }
+                7 => {}
+                8 => {
+                    let v = i64::from(u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff);
+                    if id == 0 {
+                        conn += v;
+                    } else {
+                        stream += v;
+                    }
+                }
+                _ => {}
+            }
+            if answered && reset {
+                if other {
+                    break 'io;
+                }
+                if second {
+                    second = false;
+                    let fields: [(&[u8], &[u8], bool); 4] = [
+                        (b":method", b"GET", false),
+                        (b":scheme", b"http", false),
+                        (b":path", b"/", false),
+                        (b":authority", b"svc", false),
+                    ];
+                    let block = HpackEncoder::new(4096).encode(&fields).unwrap();
+                    let mut out = Vec::new();
+                    enc.encode_headers_into(&mut out, 3, &block, true, true, None);
+                    c.write_all(&out).unwrap();
+                }
+            }
+        }
+        if answered && early == Early::Drain && other {
+            break;
+        }
+    }
+    (status, body == REFUSED, reset && other)
+}
+
+/// 1 つの要求を通して、（クライアントが受けたもの, 続けての失敗の数）を返す
+fn refused(
+    (down_h2, up_h2): (bool, bool),
+    early: Early,
+    status: &'static str,
+    read_body: bool,
+    declared: bool,
+    second: bool,
+) -> (Got, usize) {
+    let (closed_tx, closed) = std::sync::mpsc::channel();
+    let (hold, hold_rx) = std::sync::mpsc::channel();
+    let addr = refusing(early, status, read_body, closed_tx, second, hold_rx);
+    let (ctx, st) = mesh(addr, proto_of(up_h2), None);
+    st.consecutive_5xx.store(1, Ordering::Relaxed);
+    let got = drive(down_h2, up_h2, ctx, st.clone(), hold, move |c| {
+        if down_h2 {
+            refused_h2(c, declared, early, closed, second)
+        } else {
+            refused_h1(c, declared, early, closed)
+        }
+    });
+    (got, st.consecutive_5xx.load(Ordering::Relaxed))
+}
+
+/// 1 つの組の全部の形を通し、結果を 1 つの表にしてから確かめる: クライアントに上流の応答が届き、上流の成功に数え、下流を
+/// 後始末する
+fn check_refused(down_h2: bool, up_h2: bool, status: &'static str, read_body: bool) {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let forms: &[Early] = if up_h2 {
+        &[Early::Reset, Early::GoawayClose, Early::GoawayDrain]
+    } else {
+        &[Early::Close, Early::Drain, Early::Linger]
+    };
+    let want: u16 = status.parse().unwrap();
+    let mut table = String::new();
+    let mut bad = 0;
+    for &early in forms {
+        for declared in [true, false] {
+            let (got, failures) =
+                refused((down_h2, up_h2), early, status, read_body, declared, false);
+            // 送りが失敗した上流の接続はプールへ戻さない
+            let pooled = super::upstream::h1_pooled();
+            let ok = got == (want, true, true) && failures == SUCCESS && pooled == 0;
+            bad += usize::from(!ok);
+            let line = format!(
+                "B778 down_h2 {down_h2} up_h2 {up_h2} {status} {early:?} declared {declared}: \
+                 status {} upstream_body {} cleanup {} failures {failures} pooled {pooled} {}\n",
+                got.0,
+                got.1,
+                got.2,
+                if ok { "ok" } else { "NG" }
+            );
+            eprint!("{line}");
+            table.push_str(&line);
+        }
+    }
+    assert_eq!(bad, 0, "\n{table}");
+}
+
+/// 応答を書かずに閉じる上流は、今までどおり 503・失敗
+#[test]
+fn b778_close_without_a_response_is_still_a_failure() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    for down_h2 in [false, true] {
+        let (got, failures) = refused((down_h2, false), Early::Silent, "413", true, true, false);
+        assert_eq!(
+            (got.0, got.1, failures),
+            (503, false, COUNTED),
+            "down_h2 {down_h2}"
+        );
+    }
+}
+
+/// HTTP/2 の下流: 早い応答の後のストリームのリセットで、同じ接続のほかのストリームは切れない
+#[test]
+fn b778_h2_connection_survives_the_early_response() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let got = refused((true, false), Early::Linger, "413", true, true, true);
+    assert_eq!(got, ((413, true, true), SUCCESS));
+}
+
+#[test]
+fn b778_early_413_h1_to_h1() {
+    check_refused(false, false, "413", true);
+}
+
+#[test]
+fn b778_early_413_h1_to_h2() {
+    check_refused(false, true, "413", true);
+}
+
+#[test]
+fn b778_early_413_h2_to_h1() {
+    check_refused(true, false, "413", true);
+}
+
+#[test]
+fn b778_early_413_h2_to_h2() {
+    check_refused(true, true, "413", true);
+}
+
+/// 401: 本文を 1 バイトも読まずに断る
+#[test]
+fn b778_early_401_h1_to_h1() {
+    check_refused(false, false, "401", false);
+}
+
+#[test]
+fn b778_early_401_h1_to_h2() {
+    check_refused(false, true, "401", false);
+}
+
+#[test]
+fn b778_early_401_h2_to_h1() {
+    check_refused(true, false, "401", false);
+}
+
+#[test]
+fn b778_early_401_h2_to_h2() {
+    check_refused(true, true, "401", false);
+}
+
+/// 早い 503 を返す 1 本目の後は、200 を返し続ける上流（どちらもキープアライブ）
+fn refusing_once() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (i, s) in l.incoming().take(2).enumerate() {
+            let mut s = s.unwrap();
+            std::thread::spawn(move || {
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                let status = if i == 0 { "503 Unavailable" } else { "200 OK" };
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                    if got.ends_with(b"\r\n\r\n") {
+                        got.clear();
+                        if s.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// 早い 5xx を `retry_on` でやり直して成功した要求は、普通の成功と同じ（下流の接続を保ち、上流の接続をプールへ戻す）
+#[test]
+fn b778_retry_after_an_early_response_is_an_ordinary_success() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    let retry = Arc::new(RetryPolicy {
+        num_retries: 1,
+        per_try_timeout: None,
+        on_5xx: true,
+        on_gateway_error: false,
+        on_connect_failure: false,
+        on_reset: false,
+        on_refused_stream: false,
+        on_reset_before_request: false,
+        on_retriable_status: false,
+        retriable_status_codes: Vec::new(),
+        grpc_codes: Vec::new(),
+    });
+    let addr = refusing_once();
+    let (ctx, mut states) = mesh_of(&[addr], UpstreamProto::Http1, None, Some(retry));
+    super::http1::TEST_FAIL_SEND.set(true);
+    let got = drive(false, false, ctx, states.remove(0), (), |c| {
+        c.set_read_timeout(Some(WAIT)).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.ends_with(b"\r\n\r\n") {
+            let n = c.read(&mut buf).expect("a response");
+            assert_ne!(n, 0, "closed without a response: {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(got).unwrap()
+    });
+    assert!(
+        !super::http1::TEST_FAIL_SEND.get(),
+        "the send was not failed"
+    );
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    assert!(!got.contains("connection: close"), "{got}");
+    assert_eq!(super::upstream::h1_pooled(), 1, "pooled");
+}
+
+/// 早い応答の後、メッシュは送信の側を先に閉じる: EOF まで読むクライアントは、読み捨ての上限（1 秒）を待たされない
+#[test]
+fn b778_early_response_is_followed_by_eof_at_once() {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        return;
+    }
+    // 読み捨ての上限（1 秒）より十分に短い。機械が止まったときだけやり直す
+    crate::test_timing::retry_on_stall(Duration::from_millis(300), || {
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        let (hold, hold_rx) = std::sync::mpsc::channel();
+        let addr = refusing(Early::Linger, "413", true, closed_tx, false, hold_rx);
+        let (ctx, st) = mesh(addr, UpstreamProto::Http1, None);
+        let (got, waited) = drive(false, false, ctx, st, hold, move |c| {
+            c.set_read_timeout(Some(WAIT)).unwrap();
+            let length = PART.len() + LINGER_SEND + REST;
+            let mut first =
+                format!("POST / HTTP/1.1\r\nhost: svc\r\ncontent-length: {length}\r\n\r\n")
+                    .into_bytes();
+            first.extend_from_slice(PART);
+            c.write_all(&first).unwrap();
+            closed.recv_timeout(WAIT).expect("the upstream answers");
+            c.write_all(&vec![b'm'; LINGER_SEND]).unwrap();
+            closed.recv_timeout(WAIT).expect("the upstream closes");
+            let start = Instant::now();
+            // 本文の続きを少し送り（上流への書き込みが失敗する）、送信の側は開けたまま EOF まで読む
+            c.write_all(&vec![b'r'; LINGER_SEND]).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).expect("the response and EOF");
+            (got, start.elapsed())
+        });
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+        assert!(got.ends_with(REFUSED), "{text}");
+        assert!(waited < Duration::from_millis(600), "EOF after {waited:?}");
+    });
+}
