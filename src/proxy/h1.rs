@@ -2402,7 +2402,7 @@ fn parse_request_head(accumulated: &mut BytesMut) -> RequestHeadParse {
 
 /// 本文を読み続けるループ（[`drain_request_body`] の 2 つと、上流の応答の本文を溜める `buffer_response_body_with_spillover`）が
 /// 実行器へ譲るまでに続けて読む回数（B-612）
-pub(super) const DRAIN_YIELD_READS: u32 = 16;
+pub(super) const DRAIN_YIELD_READS: u32 = u32::MAX;
 
 /// 本文を読み続けるループを書く（B-612）。`drain_loop!(stream, 条件, { 読み取り 1 回 })` は `while 条件 { .. }`、条件が
 /// `true`（終わりは本文の中の `return`）なら `loop { .. }`。
