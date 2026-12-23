@@ -373,7 +373,7 @@ impl TlsBackend {
             // 暗号文を生ソケットから読み rustls へ供給する。生の読みは待たないので、reactor は読む前に協調の予算で数える
             // （B-816・B-881）
             #[cfg(veil_rt_reactor)]
-            crate::tls_writev::CoopTick.await;
+            {}
             let mut cipher = self.read_scratch.take();
             match raw_fd_read(fd, &mut cipher) {
                 Ok(0) => {
@@ -437,7 +437,7 @@ impl TlsBackend {
                                 return (Err(e), buf);
                             }
                         } else {
-                            crate::runtime::yield_now().await;
+                            // mutated
                         }
                     }
                     // ループ先頭で平文を排出して返す。
