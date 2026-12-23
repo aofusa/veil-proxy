@@ -573,6 +573,18 @@ python3 tools/perf/proxy_ab.py --l4 --cases '^l4' --dry-run   # 設定と負荷�
   TLS 終端の中継が両側を順に待つ版（B-774 の前）は、`l4tls_proxy_54k` がこうなる。
 - `--ip-restriction`・`--wasm` などの HTTP のルート向けのオプションは、L4 の場合には効かない。
 
+### HTTP/3 の下流 → HTTPS の上流（`--h3-tls-upstream`、F-409）
+
+`src/http3_stream.rs` のユーザー空間の TLS（`TlsBackend`）の読み書きの輪を測る。nginx に HTTPS の HTTP/1.1 の待ち受け（18085。
+TLS モジュールが要る）を足し、`/ts/` の転送（証明書の検証は切る）の `h3_tlsup_proxy_{3b,54k}`・`h3_tlsup_post{100k,1m}` と、比べる
+平文の `h3_proxy_post{100k,1m}`（GET の相手は元からある `h3_proxy_*`）を足す。QUIC 対応の h2load（`--h3load`）が要り、
+`tools/perf/h3load` は GET の行だけ回る。`--ktls` を付けると上流の TLS も kTLS へ移り得るので、この輪を測るときは付けない。
+POST の宛先（`post.html`）は nginx が本文を読み切ってから返す（早く返すと veil が上流の接続を捨てる。B-104）。1 MiB の行が重ければ `--conns`・`--streams` を下げる。
+
+```bash
+python3 tools/perf/proxy_ab.py --base A --new B --h3-tls-upstream --h3load ~/h2load-h3/h2load --cases '^h3_(tlsup|proxy)_' --rounds 5 --out r.tsv
+```
+
 ## kTLS + HTTP/2 の回帰の手順（`ktls_h2_repro.sh`、B-75・F-297）
 
 reactor の待ち方（武装・確認の `poll(2)`・起こす順番）や kTLS の読み取りに手を入れたら、epoll と io_uring の両方のバイナリで回す。
