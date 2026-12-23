@@ -458,7 +458,7 @@ pub async fn relay<A: RelayIo, B: RelayIo>(
     let mut registered = false;
 
     let end = poll_fn(|cx| {
-        b_first = !b_first;
+        b_first &= !b_first;
         for is_b in [b_first, !b_first] {
             let (done, polled) = if is_b {
                 if b_done {
