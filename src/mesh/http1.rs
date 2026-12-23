@@ -1274,7 +1274,6 @@ where
             None => send.await,
         };
         // 送りが失敗しても、届いている応答があれば中継する（B-778）。その後は下流を閉じ、上流の接続は戻さない
-        let mut keep_alive = keep_alive;
         // 応答のヘッダ
         let mut rbuf = match sent {
             Ok(n) => {
@@ -1309,7 +1308,6 @@ where
                 let left = limits.as_ref().and_then(|l| l.left(Instant::now()));
                 match Box::pin(early_reply(&mut up, left)).await {
                     Some(buf) => {
-                        keep_alive = false;
                         out.unread = true;
                         buf
                     }
@@ -1615,7 +1613,6 @@ where
         + 'static,
 {
     use crate::http2::upstream_mux::UpResp;
-    let mut keep_alive = keep_alive;
     let (mut req_headers, peer_req) =
         l7::upstream_request_headers(ctx, f, headers, again.attempt, false, false);
     if ctx.hcm.linkerd && !matches!(picked.cfg.proto, super::model::UpstreamProto::Http2) {
@@ -1748,10 +1745,7 @@ where
                 }
                 // 上流がストリームを終えた（B-778）。届いている応答を下の受信で中継する（無ければ 503）。本文を読み残すので
                 // 下流の接続は閉じる
-                None => {
-                    keep_alive = false;
-                    out.unread = true;
-                }
+                None => out.unread = true,
             },
         }
     }
