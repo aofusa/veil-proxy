@@ -14,6 +14,10 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 （`perf_event_open` を直接呼ぶ。`perf` も Docker も要らない。`tools/perf/istat.py`）。カーネルの中の仕事は含まないので、
 システムコールの費用は `sys_us_per_req` で見る。混んだ機械で同じバイナリの rps が 10〜20% ぶれても、命令数は 1% ほどに収まる。
 カーネルが数えさせないとき（`perf_event_paranoid`・ハードウェアカウンタの無い VM）は理由を 1 回出して `-` を書く。
+核の側の費用の列（F-413。末尾）: `syscr_per_req`・`syscw_per_req`（`/proc/<pid>/io` の read/write 系の syscall の数）、
+`vcsw_per_req`・`ivcsw_per_req`（全スレッドの自発・非自発の文脈の切り替え）、`kinsn_per_req`（核の側の命令数。開けるときだけ）。
+区間は命令数と同じで、読むのは前後の 2 回だけ。読み方と数えない物は README。
+
 要求数は負荷ツール自身の数（wrk の `N requests in`、h2load の `succeeded`）で、rps × 指定の秒数の見積りではない（B-608）。
 
 列 `elapsed_s` は負荷ツールの実行の秒数（単調時計）、`stretched` は外す回の印（1）。指定の秒数の 1.5 倍を越えて走った回、または
@@ -57,7 +61,13 @@ from api_ab import cpu_ticks, port_open, wait_port  # noqa: E402
 import istat  # noqa: E402
 
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
-           "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched"]
+           "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched",
+           "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req"]
+# `--summary` が比の表にする核の側の列（F-413）: (列, 見出し, 小数の桁)。`ivcsw_per_req` は TSV にだけ残す
+KERNEL_SIDE_TABLES = (("syscr_per_req", "read-family syscalls (syscr)", 4),
+                      ("syscw_per_req", "write-family syscalls (syscw)", 4),
+                      ("vcsw_per_req", "voluntary context switches", 4),
+                      ("kinsn_per_req", "kernel-side instructions", 0))
 # 負荷が指定の秒数のこの倍を越えて延びた回は `stretched`（B-677。止まった接続が負荷ツールを待たせた回）
 STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
@@ -673,6 +683,65 @@ def note_no_counters(reason):
               file=sys.stderr, flush=True)
 
 
+_noted_proc = set()
+
+
+def note_no_proc(what, reason):
+    """/proc から取れない理由を種類ごとに 1 回だけ出す（その列は `-`）。"""
+    if what not in _noted_proc:
+        _noted_proc.add(what)
+        print(f"note: {what} unavailable ({reason}); the columns will be '-'", file=sys.stderr, flush=True)
+
+
+def proc_fields(path):
+    """`名前: 値` の行の並ぶ /proc のファイルを辞書にする。"""
+    with open(path) as f:
+        return dict(line.split(":", 1) for line in f if ":" in line)
+
+
+def read_syscalls(pid):
+    """プロセス全体（終わったスレッドの分も含む。子プロセスは含まない）の (syscr, syscw)。取れなければ None。"""
+    try:
+        fields = proc_fields(f"/proc/{pid}/io")
+        return int(fields["syscr"]), int(fields["syscw"])
+    except (OSError, KeyError, ValueError) as e:
+        note_no_proc("syscall counts (syscr_per_req, syscw_per_req)", e)
+        return None
+
+
+def read_switches(pid):
+    """スレッドごとの {tid: (自発, 非自発)} の文脈の切り替えの数。取れなければ None。"""
+    out, error = {}, "no threads"
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError as e:
+        tids, error = [], e
+    for tid in tids:
+        try:
+            fields = proc_fields(f"/proc/{pid}/task/{tid}/status")
+            out[tid] = (int(fields["voluntary_ctxt_switches"]), int(fields["nonvoluntary_ctxt_switches"]))
+        except (OSError, KeyError, ValueError) as e:
+            error = e  # 一覧の後に終わったスレッド
+    if not out:
+        note_no_proc("context switch counts (vcsw_per_req, ivcsw_per_req)", error)
+        return None
+    return out
+
+
+def switch_delta(before, after):
+    """区間の (自発, 非自発) の増え。スレッドごとの差の合計（区間の中で作られたスレッドは 0 からの分。区間の中で
+    終わったスレッドの分は読めないので入らない）。"""
+    return tuple(sum(v[i] - before.get(tid, (0, 0))[i] for tid, v in after.items()) for i in (0, 1))
+
+
+def kernel_side_cells(sys0, sys1, sw0, sw1, k0, k1, n):
+    """末尾の列 `syscr_per_req` … `kinsn_per_req` の値（`n` は要求数。取れなかった物は `-`）。"""
+    cells = ["-", "-"] if sys0 is None or sys1 is None else [f"{(sys1[i] - sys0[i]) / n:.4f}" for i in (0, 1)]
+    cells += ["-", "-"] if sw0 is None or sw1 is None else [f"{d / n:.4f}" for d in switch_delta(sw0, sw1)]
+    cells.append("-" if k0 is None else f"{(k1 - k0) / n:.0f}")
+    return cells
+
+
 def measure(args, binary, config, target, rnd, case, writer):
     name, tool, url = case
     addr = f"127.0.0.1:{CLEAR}"
@@ -700,13 +769,20 @@ def measure(args, binary, config, target, rnd, case, writer):
         counters = istat.open_counters(srv.pid)
         if counters is None:
             note_no_counters(istat.last_reason)
+        # 核の側の命令数（F-413）。開けない機械では黙って `-`
+        kcounters = istat.open_kernel_counters(srv.pid) if counters else None
         u0, s0 = cpu_ticks(srv.pid)
+        sys0, sw0 = read_syscalls(srv.pid), read_switches(srv.pid)
         i0 = counters.read() if counters else None
+        k0 = kcounters.read() if kcounters else None
         (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse, no_result)
         i1 = counters.read() if counters else None
+        k1 = kcounters.read() if kcounters else None
+        sys1, sw1 = read_syscalls(srv.pid), read_switches(srv.pid)
         u1, s1 = cpu_ticks(srv.pid)
-        if counters:
-            counters.close()
+        for c in (counters, kcounters):
+            if c:
+                c.close()
     finally:
         stop(srv)
         if args.access_log:
@@ -716,12 +792,15 @@ def measure(args, binary, config, target, rnd, case, writer):
     insn, cycles = ("-", "-") if i0 is None else (f"{(i1[0] - i0[0]) / n:.0f}", f"{(i1[1] - i0[1]) / n:.0f}")
     row = [rnd, target, name, f"{rps:.0f}", f"{p99:.0f}", errs, timeouts, f"{(u1 - u0 + s1 - s0) * 1e6 / n:.2f}",
            f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}", insn, cycles, f"{elapsed:.2f}"]
+    kernel_side = kernel_side_cells(sys0, sys1, sw0, sw1, k0, k1, n)
     stretched = mark_stretched(elapsed, args.duration, errs, timeouts)
     if is_l4(name) and not reqs:
         # 要求が 0 件の回は、要求あたりの値が無い。エラーの数が 0 でも外す（F-397）
         stretched = True
         row[COLUMNS.index("cpu_us_per_req"):COLUMNS.index("elapsed_s")] = ["-"] * 5
+        kernel_side = ["-"] * len(kernel_side)
     row.append(int(stretched))
+    row += kernel_side
     if stretched:
         # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
         raw_dir = Path(f"{args.out}.raw")
@@ -771,6 +850,28 @@ def summarize_counts(rows, names, cut=()):
         print()
 
 
+def summarize_kernel_side(rows, names, cut=()):
+    """核の側の列（F-413）の中央値・最小値と new/base の比を、列ごとの表にする。両側の値があるケースだけ出し、
+    どのケースにも無い列（古い TSV など）は表ごと出さない。比の分母が 0 なら `-`。"""
+    for key, label, digits in KERNEL_SIDE_TABLES:
+        lines = []
+        for name in names:
+            b, n = ([v for v in (num(r.get(key)) for r in rows if r["case"] == name and r["target"] == t) if v is not None]
+                    for t in ("base", "new"))
+            if not b or not n:
+                continue
+            cells = ""
+            for x, y in ((statistics.median(b), statistics.median(n)), (min(b), min(n))):
+                cells += f"{y / x:>10.4f}" if x else f"{'-':>10}"
+            cb, cn = cut_counts(cut, name)
+            lines.append(f"{name:<20}{statistics.median(b):>12.{digits}f}{statistics.median(n):>12.{digits}f}{cells}"
+                         f"{f'{cb}/{cn}':>9}")
+        if lines:
+            print(f"{label} per request (median / best-of = min; ratio = new/base)")
+            print(f"{'case':<20}{'base':>12}{'new':>12}{'med ratio':>10}{'min ratio':>10}{'cut b/n':>9}")
+            print("\n".join(lines) + "\n")
+
+
 def print_excluded(cut):
     """外した回だけを並べる（`--excluded-only`）。"""
     print(f"{'round':>5} {'target':<6}{'case':<20}{'rps':>10}{'errors':>8}{'timeouts':>9}{'elapsed_s':>10}")
@@ -789,6 +890,7 @@ def summarize(path, excluded_only=False):
         print_excluded(cut)
         return
     summarize_counts(rows, names, cut)
+    summarize_kernel_side(rows, names, cut)
     print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}"
           f"{'cut b/n':>9}")
     for name in names:

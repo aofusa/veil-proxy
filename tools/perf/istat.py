@@ -29,6 +29,7 @@ PERF_FORMAT_TOTAL_TIME_ENABLED = 1 << 0
 PERF_FORMAT_TOTAL_TIME_RUNNING = 1 << 1
 # perf_event_attr.flags のビット（先頭から: disabled=0 inherit=1 pinned=2 exclusive=3 exclude_user=4 exclude_kernel=5 exclude_hv=6）
 FLAG_INHERIT = 1 << 1
+FLAG_EXCLUDE_USER = 1 << 4
 FLAG_EXCLUDE_KERNEL = 1 << 5
 FLAG_EXCLUDE_HV = 1 << 6
 ATTR_SIZE = 128  # PERF_ATTR_SIZE_VER7 以降の大きさ。古いカーネルは知らない後ろの部分がゼロなら受け付ける
@@ -49,15 +50,16 @@ def syscall_number(machine=None):
     return SYSCALL_NUMBERS.get(machine or platform.machine())
 
 
-def pack_attr(config):
-    """struct perf_event_attr を 128 バイト（ゼロ埋め）に詰める。"""
+def pack_attr(config, kernel=False):
+    """struct perf_event_attr を 128 バイト（ゼロ埋め）に詰める。`kernel` は核の側だけを数える（F-413）。"""
     attr = bytearray(ATTR_SIZE)
     struct.pack_into("II", attr, 0, PERF_TYPE_HARDWARE, ATTR_SIZE)  # +0 type, +4 size
     struct.pack_into("Q", attr, 8, config)  # +8 config
     # +16 sample_period、+24 sample_type は 0（数えるだけで標本は取らない）
     struct.pack_into("Q", attr, 32, PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING)  # +32 read_format
-    # +40 flags: disabled=0（開いた時点から数える）、inherit、exclude_kernel、exclude_hv
-    struct.pack_into("Q", attr, 40, FLAG_INHERIT | FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV)
+    # +40 flags: disabled=0（開いた時点から数える）、inherit、exclude_kernel（核の側を数えるときは exclude_user）、exclude_hv
+    exclude = FLAG_EXCLUDE_USER if kernel else FLAG_EXCLUDE_KERNEL
+    struct.pack_into("Q", attr, 40, FLAG_INHERIT | exclude | FLAG_EXCLUDE_HV)
     return attr
 
 
@@ -69,7 +71,11 @@ class Counters:
 
     def read(self):
         """全イベントの合計 (instructions, cycles)。多重化で数えられなかった時間の分は按分で補う。"""
-        total = {"insn": 0, "cycles": 0}
+        total = self._totals()
+        return total["insn"], total["cycles"]
+
+    def _totals(self):
+        total = {"insn": 0, "cycles": 0, "kinsn": 0}
         for kind, fd in self.fds:
             data = os.read(fd, 24)
             if len(data) < 24:
@@ -78,7 +84,7 @@ class Counters:
             if 0 < running < enabled:
                 value = value * enabled // running
             total[kind] += value
-        return total["insn"], total["cycles"]
+        return total
 
     def close(self):
         for _, fd in self.fds:
@@ -87,6 +93,14 @@ class Counters:
             except OSError:
                 pass
         self.fds = []
+
+
+class KernelCounters(Counters):
+    """核の側の命令数のイベントの集まり（F-413）。"""
+
+    def read(self):
+        """全イベントの合計の核の側の命令数。"""
+        return self._totals()["kinsn"]
 
 
 def _threads(pid):
@@ -100,19 +114,31 @@ def open_counters(pid):
     """pid の全スレッドの命令数・サイクル数を数え始める。数え始められたら Counters を返す。カーネルが断った・
     アーキテクチャが未対応・pid が無いときは None を返し、1 行の理由を `last_reason` に残す（呼び出し側が 1 回だけ出す）。"""
     global last_reason
+    events = (("insn", PERF_COUNT_HW_INSTRUCTIONS), ("cycles", PERF_COUNT_HW_CPU_CYCLES))
+    fds, last_reason = _open(pid, events, False)
+    return None if fds is None else Counters(fds)
+
+
+def open_kernel_counters(pid):
+    """pid の全スレッドの核の側の命令数を数え始める（F-413）。開けない（`perf_event_paranoid` が 2 以上で特権が無いなど）
+    ときは None。理由は出さず、`last_reason` も変えない。"""
+    fds, _ = _open(pid, (("kinsn", PERF_COUNT_HW_INSTRUCTIONS),), True)
+    return None if fds is None else KernelCounters(fds)
+
+
+def _open(pid, events, kernel):
+    """(開いた [(kind, fd)], "")、開けなければ (None, 理由)。"""
     nr = syscall_number()
     if nr is None:
-        last_reason = f"unsupported architecture {platform.machine()}"
-        return None
+        return None, f"unsupported architecture {platform.machine()}"
     tids = _threads(pid)
     if not tids:
-        last_reason = f"process {pid} has no threads to count"
-        return None
+        return None, f"process {pid} has no threads to count"
     libc = ctypes.CDLL(None, use_errno=True)
     fds = []
     for tid in tids:
-        for kind, config in (("insn", PERF_COUNT_HW_INSTRUCTIONS), ("cycles", PERF_COUNT_HW_CPU_CYCLES)):
-            attr = pack_attr(config)
+        for kind, config in events:
+            attr = pack_attr(config, kernel)
             buf = (ctypes.c_char * ATTR_SIZE).from_buffer(attr)
             fd = libc.syscall(nr, buf, tid, -1, -1, 0)  # pid=tid, cpu=-1（どの CPU でも）、group=-1、flags=0
             if fd < 0:
@@ -120,11 +146,9 @@ def open_counters(pid):
                 if err == errno.ESRCH and tid != tids[0]:
                     continue  # 数え始める前に終わったスレッド
                 Counters(fds).close()
-                last_reason = REASONS.get(err, f"perf_event_open failed: {os.strerror(err)}")
-                return None
+                return None, REASONS.get(err, f"perf_event_open failed: {os.strerror(err)}")
             fds.append((kind, fd))
-    last_reason = ""
-    return Counters(fds)
+    return fds, ""
 
 
 last_reason = ""
