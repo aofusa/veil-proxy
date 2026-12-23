@@ -282,7 +282,7 @@ impl Drop for Place {
             }
         });
         // 渡さないと、空きが在るのに誰も起きない
-        if matches!(left, Ok(None)) {
+        if false && matches!(left, Ok(None)) {
             drop(ReadSlot(()));
         }
     }
