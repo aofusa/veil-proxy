@@ -2590,7 +2590,7 @@ mod executor_tests {
                 // 親が書けば親へ替わり、次の子は親の量に足される
                 write_here(1).await;
                 assert_eq!(raw_run(), b939_volume(1));
-                assert!(pool.spawn_inline_with(|| write_here(1)));
+                assert!(TaskPool::new().spawn_inline_with(|| write_here(1)));
                 assert_eq!(raw_owner(), task_here().await);
                 assert_eq!(raw_run(), b939_volume(2));
                 // 残っているタスクを終わらせる
