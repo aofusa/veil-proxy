@@ -396,7 +396,8 @@ async fn one_way<R: RelayIo, W: RelayIo>(
             }
             wait_readable(&mut readable).await;
             // B-865: reactor の可読の待ちは、可読なら最初の poll で終わり予算を数えない。平文の出ない読みが続く間も実行器へ
-            // 戻るように数える（io_uring は待ちが必ず戻る）
+            // 戻るように数える（io_uring では、その場の刈り取り〈`executor::raw_io_turn_over`〉の後は、持ち越した待ちが同じ poll の
+            // 中で完了することがある。握り続ける量は、量の上限〈同じタスクの 2 MiB〉で止まる。B-937）
             #[cfg(veil_rt_reactor)]
             crate::tls_writev::CoopTick.await;
             let filled = from.borrow_mut().fill_ready();
