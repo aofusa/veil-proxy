@@ -2,6 +2,7 @@
 //!
 //! `b893_static_large_file_tests`（Linux だけ）と `f408_h2_static_streaming_tests`（全 unix）が使う。
 
+use super::standalone::parity::*;
 use super::standalone::*;
 use std::io::{Read, Write};
 use std::net::TcpStream;
