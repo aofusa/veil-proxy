@@ -843,7 +843,8 @@ mod h2_upload {
         frame(&mut out, 4, 0, 0, &settings);
         frame(&mut out, 4, 1, 0, b"");
         send(&mut s, &out)?;
-        let mut waiting = Vec::new();
+        let accepted = Instant::now();
+        let (mut waiting, mut heads) = (Vec::new(), Vec::new());
         while waiting.len() < BODIES {
             let (kind, flags, stream) = next(&mut s)?;
             if kind != 1 {
@@ -851,6 +852,7 @@ mod h2_upload {
             }
             if flags & 1 == 0 {
                 waiting.push(stream);
+                heads.push(accepted.elapsed().as_millis());
                 continue;
             }
             out.clear();
@@ -866,10 +868,13 @@ mod h2_upload {
         let total = BODIES * BODY - 65_535;
         let mut buf = vec![0u8; CREDIT as usize];
         let (mut got, mut owed) = (0, 0);
+        let (granted, mut last, mut gap) = (Instant::now(), Instant::now(), Duration::ZERO);
         loop {
             match s.sock.read(&mut buf) {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
+                    gap = gap.max(last.elapsed());
+                    last = Instant::now();
                     got += n;
                     owed += n as u32;
                     if owed >= CREDIT {
@@ -887,6 +892,12 @@ mod h2_upload {
                 Err(e) => return Err(e),
             }
         }
+        // 落ちた時に、どの段で時間が掛かったかを見る
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "B816 upstream/upload: heads at {heads:?} ms; {got} bytes in {:?}, longest gap {gap:?}",
+            last - granted
+        );
         out.clear();
         for stream in waiting {
             frame(&mut out, 1, 0x5, stream, b"\x88");
@@ -943,6 +954,7 @@ mode = "full"
                 rounds += 1;
                 // 先に接続を 1 本作る（同時に始めると、要求ごとに別の接続になる）
                 let warm = h2c_get(ports.clear, "/up").0;
+                let warmed = start.elapsed();
                 let posts: Vec<_> = (0..BODIES)
                     .map(|_| {
                         std::thread::spawn(move || {
@@ -954,6 +966,11 @@ mode = "full"
                 if warm != 200 || got.iter().any(|s| *s != Some(200)) {
                     result = Err(std::io::Error::other(format!("{warm} {got:?}")));
                 }
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "B816 upstream/upload: round {rounds} warmed at {warmed:?}, ended at {:?}",
+                    start.elapsed()
+                );
                 // 上流が閉じたことを veil が見て、次の回が新しい接続を使うように
                 std::thread::sleep(Duration::from_millis(100));
             }
