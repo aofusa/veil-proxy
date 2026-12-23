@@ -260,11 +260,15 @@ pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY
 /// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
 pub(crate) const READ_WAIT: u8 = 2;
 
-/// `fill_plaintext_nonblocking` の読み溜めの上限。`mesh::tcp::BUF`（`pump` の 1 回分）と同じ値にする: 次の `pump` の
-/// `read` 1 回で空になり、待ち（可読の待ち）と書き込みの回数を増やさない（B-858）
+/// `fill_plaintext_nonblocking` の読み溜めの上限。`mesh::tcp::BUF`（`pump` の 1 回分）と同じ値で、次の `pump` の `read`
+/// 1 回で空になる。暗号文が溜まっている間は、1 回の `pump` が運ぶ量が約 48 KiB になり、その分の書き込みと可読の待ちが
+/// 増える（未計測。作り直しは F-399）（B-858）
 pub(crate) const FILL_MAX: usize = 64 * 1024;
 /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコード 1 つと、その読みに丸ごと入る分
 pub(crate) const FILL_PER_READ: usize = 2 * 16384;
+/// `fill_plaintext_nonblocking` の 1 回の呼び出しで、生の読み（16 KiB）を行う回数の上限。平文の出ないレコードの列は
+/// 大きさの判定に届かないので、回数でも区切る（B-865）
+pub(crate) const FILL_READS: usize = FILL_MAX / 16384;
 
 /// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
 /// 読み書きが `ReadFuture`・`WriteFuture` で数えるのと同じ。使い切っていれば、自分を起こして 1 度 `Pending` を返す（まだ何も

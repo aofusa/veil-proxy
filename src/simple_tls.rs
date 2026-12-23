@@ -286,8 +286,8 @@ impl SimpleTlsServerStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前に止まる（B-858。続きは
-    /// `read` か次の呼び出しが読む）。
+    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
@@ -303,6 +303,7 @@ impl SimpleTlsServerStream {
         let mut close_notify = false;
         drain_rustls_into(&mut self.drained_buffer, &mut close_notify, conn.reader());
         let mut buf = [0u8; 16384];
+        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -329,6 +330,11 @@ impl SimpleTlsServerStream {
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
                         return Ok(true);
+                    }
+                    // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
+                    reads += 1;
+                    if reads == crate::tls_writev::FILL_READS {
+                        return Ok(!self.drained_buffer.is_empty() || close_notify);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -504,8 +510,8 @@ impl SimpleTlsClientStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前に止まる（B-858。続きは
-    /// `read` か次の呼び出しが読む）。
+    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
@@ -516,6 +522,7 @@ impl SimpleTlsClientStream {
         let fd = self.inner.as_raw_fd();
         let conn = &mut self.conn;
         let mut buf = [0u8; 16384];
+        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -542,6 +549,11 @@ impl SimpleTlsClientStream {
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
                         return Ok(true);
+                    }
+                    // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
+                    reads += 1;
+                    if reads == crate::tls_writev::FILL_READS {
+                        return Ok(!self.drained_buffer.is_empty() || self.close_notify);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
