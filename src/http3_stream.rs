@@ -432,7 +432,7 @@ impl TlsBackend {
                     // 続きが在り得るので、譲ってから読む。close_notify は可読では通知されない（B-691）ので、待たない
                     #[cfg(veil_rt_uring)]
                     if quiet {
-                        if n < TLS_SCRATCH && !self.close_notify.get() {
+                        if n > TLS_SCRATCH && !self.close_notify.get() {
                             if let Err(e) = self.inner.readable().await {
                                 return (Err(e), buf);
                             }
