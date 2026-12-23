@@ -343,7 +343,6 @@ async fn write_socket<W: RelayIo>(
             Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf.into_inner()),
             Ok(n) => {
                 progressed.set(true);
-                buf.advance(n);
                 left = left.saturating_sub(n);
             }
             // 非ブロッキングのソケットへの io_uring の SEND は、空きを待たずに EAGAIN で終わる。待たずに試し直すと回り続ける
