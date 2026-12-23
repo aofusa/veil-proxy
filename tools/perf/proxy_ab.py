@@ -17,6 +17,8 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 核の側の費用の列（F-413。末尾）: `syscr_per_req`・`syscw_per_req`（`/proc/<pid>/io` の read/write 系の syscall の数）、
 `vcsw_per_req`・`ivcsw_per_req`（全スレッドの自発・非自発の文脈の切り替え）、`kinsn_per_req`（核の側の命令数。開けるときだけ）。
 区間は命令数と同じで、読むのは前後の 2 回だけ。読み方と数えない物は README。
+`littles`（F-414）は負荷の道具の「処理量 × 平均の応答時間」= 流れていた要求の数。new/base が 0.9〜1.1 の外の場合は
+`--summary` の末尾で知らせる（その場合の p99・サイクル・処理量はそのまま比べない）。
 
 要求数は負荷ツール自身の数（wrk の `N requests in`、h2load の `succeeded`）で、rps × 指定の秒数の見積りではない（B-608）。
 
@@ -64,7 +66,11 @@ import istat  # noqa: E402
 
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
            "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched",
-           "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req"]
+           "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req",
+           "littles"]
+# `littles` の new/base がこの外の場合は、流れていた要求の数が違う（F-414）
+LITTLES_RANGE = (0.9, 1.1)
+TIME_UNITS_US = {"us": 1, "ms": 1000, "s": 1000000, "m": 60000000}
 # `--summary` が比の表にする核の側の列（F-413）: (列, 見出し, 小数の桁)。`ivcsw_per_req` は TSV にだけ残す
 KERNEL_SIDE_TABLES = (("syscr_per_req", "read-family syscalls (syscr)", 4),
                       ("syscw_per_req", "write-family syscalls (syscw)", 4),
@@ -584,6 +590,33 @@ def parse_h2load(out):
     return rps, 0.0, errs + (sum(int(x) for x in m.groups()) if m else 0), 0, reqs
 
 
+def mean_latency_us(tool, out):
+    """負荷の道具の出力の平均の応答時間（マイクロ秒）。出ていない・0 なら None（F-414）。"""
+    duration = r"([0-9.]+)(us|ms|s|m)"
+    if tool == "wrk":
+        # `Thread Stats` の行（`Latency Distribution` は数が続かないので当たらない）
+        m = re.search(rf"^\s*Latency\s+{duration}\s", out, re.M)
+    else:
+        # tools/perf/h3load は 1 行に `mean X` を書く
+        m = re.search(rf"^time for request: min .*?\bmean {duration}", out, re.M)
+        if not m:
+            # h2load は列の見出しの行を持つ。版で列が増えるので、見出しの `mean` の位置を使う（見出しが無ければ 3 列目）
+            head = re.search(r"^\s+(min\s+max\s.*)$", out, re.M)
+            names = head.group(1).split() if head else []
+            column = names.index("mean") if "mean" in names else 2
+            line = re.search(r"^time for request:\s+(.*)$", out, re.M)
+            values = line.group(1).split() if line else []
+            m = re.fullmatch(duration, values[column]) if column < len(values) else None
+    if not m:
+        return None
+    return float(m.group(1)) * TIME_UNITS_US[m.group(2)] or None
+
+
+def littles_cell(rps, mean_us):
+    """列 `littles` の値（リトルの法則: 処理量 × 平均の応答時間）。"""
+    return "-" if not rps or mean_us is None else f"{rps * mean_us / 1e6:.1f}"
+
+
 def load_cmd(args, name, tool, url, secs):
     # 転送の行は上流に CPU を渡すぶん負荷の CPU を減らす（静的配信の行は上流が眠っているので 12・13 も使える）
     proxied = is_proxied(name)
@@ -845,6 +878,7 @@ def measure(args, binary, config, target, rnd, case, writer):
         kernel_side = ["-"] * len(kernel_side)
     row.append(int(stretched))
     row += kernel_side
+    row.append(littles_cell(rps, mean_latency_us(tool, raw)))
     if stretched:
         # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
         raw_dir = Path(f"{args.out}.raw")
@@ -916,6 +950,31 @@ def summarize_kernel_side(rows, names, cut=()):
             print("\n".join(lines) + "\n")
 
 
+def summarize_littles(rows, names, cut=()):
+    """流れていた要求の数（列 `littles`。F-414）の中央値と new/base の表を出し、比が `LITTLES_RANGE` の外の場合の
+    名前を返す。列の無い古い TSV では何も出さない。"""
+    lines, marked = [], []
+    for name in names:
+        b, n = ([v for v in (num(r.get("littles")) for r in rows if r["case"] == name and r["target"] == t) if v is not None]
+                for t in ("base", "new"))
+        if not b and not n:
+            continue
+        mb, mn = (statistics.median(v) if v else None for v in (b, n))
+        ratio = mn / mb if mb and mn is not None else None
+        mark = ""
+        if ratio is not None and not LITTLES_RANGE[0] <= ratio <= LITTLES_RANGE[1]:
+            mark = "  !"
+            marked.append(name)
+        cells = "".join(f"{'-':>12}" if v is None else f"{v:>12.1f}" for v in (mb, mn))
+        cb, cn = cut_counts(cut, name)
+        lines.append(f"{name:<20}{cells}{'-' if ratio is None else f'{ratio:.3f}':>10}{f'{cb}/{cn}':>9}{mark}")
+    if lines:
+        print("requests in flight (Little's law: req/s x mean latency; median, ratio = new/base)")
+        print(f"{'case':<20}{'base':>12}{'new':>12}{'ratio':>10}{'cut b/n':>9}")
+        print("\n".join(lines) + "\n")
+    return marked
+
+
 def print_excluded(cut):
     """外した回だけを並べる（`--excluded-only`）。"""
     print(f"{'round':>5} {'target':<6}{'case':<20}{'rps':>10}{'errors':>8}{'timeouts':>9}{'elapsed_s':>10}")
@@ -935,6 +994,7 @@ def summarize(path, excluded_only=False):
         return
     summarize_counts(rows, names, cut)
     summarize_kernel_side(rows, names, cut)
+    marked = summarize_littles(rows, names, cut)
     print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}"
           f"{'cut b/n':>9}")
     for name in names:
@@ -958,6 +1018,10 @@ def summarize(path, excluded_only=False):
     if cut:
         print(f"\n{len(cut)} run(s) left out of the medians, ratios and wins (ran longer than {STRETCH_FACTOR}x the duration, "
               f"or had errors/timeouts); list them with --summary FILE --excluded-only")
+    if marked:
+        print(f"\nwarning: the number of requests in flight differs between base and new (ratio outside "
+              f"{LITTLES_RANGE[0]}-{LITTLES_RANGE[1]}) for {', '.join(marked)}; do not compare p99, cycles or throughput of "
+              f"these cases as they are")
 
 
 def dry_run(args, selected):

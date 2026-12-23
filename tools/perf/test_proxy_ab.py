@@ -22,7 +22,7 @@ def tsv(rows, columns=None):
     default = {"rps": "1000", "p99_us": "0", "errors": "0", "wrk_timeouts": "0", "cpu_us_per_req": "5",
                "user_us_per_req": "4", "sys_us_per_req": "1", "insn_per_req": "-", "cycles_per_req": "-",
                "elapsed_s": "5.02", "stretched": "0", "syscr_per_req": "-", "syscw_per_req": "-", "vcsw_per_req": "-",
-               "ivcsw_per_req": "-", "kinsn_per_req": "-"}
+               "ivcsw_per_req": "-", "kinsn_per_req": "-", "littles": "-"}
     lines = ["\t".join(cols)]
     for r in rows:
         d = dict(default, **r)
@@ -382,7 +382,7 @@ class KernelSideTest(unittest.TestCase):
 
     def test_new_columns_are_appended_after_the_old_ones(self):
         self.assertEqual(proxy_ab.COLUMNS[13:], ["stretched", "syscr_per_req", "syscw_per_req", "vcsw_per_req",
-                                                 "ivcsw_per_req", "kinsn_per_req"])
+                                                 "ivcsw_per_req", "kinsn_per_req", "littles"])
 
     def test_cells(self):
         sw0 = {"1": (10, 1), "2": (5, 0)}
@@ -439,6 +439,54 @@ class KernelSideTest(unittest.TestCase):
         out = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:14]))
         self.assertIn("base rps", out)
         self.assertNotIn("per request", out)
+
+
+class LittlesTest(unittest.TestCase):
+    """F-414: 流れていた要求の数（リトルの法則）と、その違いの印。"""
+
+    def test_mean_latency_of_each_tool(self):
+        wrk = ("  Thread Stats   Avg      Stdev     Max   +/- Stdev\n"
+               "    Latency     2.50ms    1.10ms  20.00ms   80.00%\n"
+               "  Latency Distribution\n     50%    2.00ms\n")
+        self.assertEqual(proxy_ab.mean_latency_us("wrk", wrk), 2500)
+        h2 = ("                     min         max         mean         sd        +/- sd\n"
+              "time for request:      109us    164.60ms     17.26ms     13.73ms    84.09%\n")
+        self.assertAlmostEqual(proxy_ab.mean_latency_us("h2load", h2), 17260)
+        longer = ("                     min         max       median        p95         p99         mean         sd        +/- sd\n"
+                  "time for request:      1us         9s          2us         3us         4us       5.00ms       1ms    84.09%\n")
+        self.assertEqual(proxy_ab.mean_latency_us("h2load-post", longer), 5000)
+        h3 = "time for request: min 10us max 2.00ms mean 300us p50 200us p99 1ms\n"
+        self.assertEqual(proxy_ab.mean_latency_us("h3load", h3), 300)
+        for tool in ("wrk", "h2load", "h3load"):
+            self.assertIsNone(proxy_ab.mean_latency_us(tool, "nothing here\n"))
+        self.assertIsNone(proxy_ab.mean_latency_us("h3load", "time for request: min 0us max 0us mean 0us p50 0us p99 0us\n"))
+
+    def test_cell(self):
+        self.assertEqual(proxy_ab.littles_cell(10000, 12800), "128.0")
+        self.assertEqual(proxy_ab.littles_cell(10000, None), "-")
+        self.assertEqual(proxy_ab.littles_cell(0.0, 100), "-")
+
+    def test_table_marks_cases_outside_the_range(self):
+        rows = [row(1, "base", "same", littles="128"), row(1, "new", "same", littles="120"),
+                row(1, "base", "fewer", littles="90"), row(1, "new", "fewer", littles="128"),
+                row(1, "base", "none"), row(1, "new", "none")]
+        out = run(tsv(rows))
+        table = out[out.index("requests in flight (Little"):out.index("base rps")]
+        lines = {x.split()[0]: x for x in table.splitlines()[2:] if x.strip()}
+        self.assertEqual(sorted(lines), ["fewer", "same"])  # 値の無い場合は出さない
+        self.assertTrue(lines["fewer"].endswith("!"))
+        self.assertIn("1.422", lines["fewer"])
+        self.assertFalse(lines["same"].endswith("!"))
+        last = out.strip().splitlines()[-1]
+        self.assertIn("for fewer;", last)
+
+    def test_one_side_missing_and_old_tsv(self):
+        out = run(tsv([row(1, "base", littles="10"), row(1, "new")]))
+        line = [x for x in out.split("requests in flight (Little")[1].splitlines() if x.startswith("c1")][0]
+        self.assertEqual(line.split()[1:4], ["10.0", "-", "-"])
+        self.assertNotIn("warning", out)
+        old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:19]))
+        self.assertNotIn("in flight", old)
 
 
 if __name__ == "__main__":
