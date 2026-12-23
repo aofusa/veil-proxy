@@ -350,15 +350,19 @@ mod tests {
         Busy,
     }
 
-    /// F-408: 塊で送る呼び出し側は、本体のキャッシュに入る大きさ・塊 1 つまでは本体を、それより大きければ開いた fd を
-    /// 受け取る（枠は使わない）。開いたファイルのキャッシュが同じ版の fd を持っていれば、その fd を使い回す
+    /// F-408・B-932: 塊で送る呼び出し側は、本体のキャッシュに入る大きさ・1 単位（256 KiB）までは本体を、それより大きければ
+    /// 開いた fd を受け取る。キャッシュの上限を超えた本体は、丸ごと読んでもキャッシュに入れない。開いたファイルのキャッシュが
+    /// 同じ版の fd を持っていれば、その fd を使い回す
     #[cfg(feature = "http2")]
     #[test]
     fn f408_open_static_file_boundaries_and_fd_reuse() {
         const CHUNK: usize = crate::pool::BUF_SIZE;
+        const UNIT: usize = 256 * 1024;
         let (dir, root) = test_root();
         write_file_in(dir.path(), "limit.bin", &vec![1u8; 200_000]);
         write_file_in(dir.path(), "over.bin", &vec![2u8; 200_001]);
+        write_file_in(dir.path(), "unit.bin", &vec![5u8; UNIT]);
+        write_file_in(dir.path(), "unit1.bin", &vec![6u8; UNIT + 1]);
         write_file_in(dir.path(), "chunk.bin", &vec![3u8; CHUNK]);
         write_file_in(dir.path(), "chunk1.bin", &vec![4u8; CHUNK + 1]);
         let mut on = test_content_cfg();
@@ -383,13 +387,16 @@ mod tests {
                 })
             };
         assert_eq!(get("limit.bin", &on, None), Ok(200_000));
-        assert!(get("over.bin", &on, None).is_err());
+        assert_eq!(get("over.bin", &on, None), Ok(200_001));
+        assert!(!content_cache::is_cached(At::new(&root, "over.bin")));
         assert_eq!(get("chunk.bin", &off, None), Ok(CHUNK));
-        assert!(get("chunk1.bin", &off, None).is_err());
+        assert_eq!(get("chunk1.bin", &off, None), Ok(CHUNK + 1));
+        assert_eq!(get("unit.bin", &off, None), Ok(UNIT));
+        assert!(get("unit1.bin", &off, None).is_err());
         let ofc = test_ofc();
-        let first = get("over.bin", &on, Some(&ofc));
+        let first = get("unit1.bin", &on, Some(&ofc));
         assert!(first.is_err());
-        assert_eq!(first, get("over.bin", &on, Some(&ofc)));
+        assert_eq!(first, get("unit1.bin", &on, Some(&ofc)));
     }
 
     fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {
