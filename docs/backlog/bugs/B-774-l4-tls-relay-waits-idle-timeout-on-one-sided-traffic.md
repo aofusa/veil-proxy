@@ -1,6 +1,6 @@
 # B-774: L4 の TLS 終端の中継の輪は両側を交互に待つ作りで、片側だけが続けて送ると 2 回目以降が `idle_timeout` 待ちになる疑い
 
-**状態: 修正済み（2026-12-22、fix/v0120-b774-l4-tls-relay-full-duplex）**。優先度 P1。
+**状態: 修正済み（2026-12-22、fix/v0120-b774-l4-tls-relay-full-duplex。2026-12-23 に fix/v0120-b774-l4-tls-relay-p13 へ載せ直し）**。優先度 P1。
 
 ## 見つけた所
 
@@ -103,7 +103,7 @@ L4 の TLS の形は `none`・`passthrough`・`terminate` だけ（上流への 
   読み取りごとに増える。1 回の読み取りの平文が 16,384 バイトに届かず、続きが在るかを見分けられないため。
 - 受信のスクラッチ（`tls_writev::RX_SCRATCH_SIZE`）は 16,384 バイトで、満杯のレコード（約 16.4 KB）より小さい。1 つだけ届いた
   満杯のレコードは `read(2)` 2 回で取り出す（直す前も同じ。続けて届く流れでは、ならすと 1 回）。
-- 読む側の協調の予算（`coop_tick`）は、この輪では数えていない（B-816 の後追い）。断片ごとに上流への書き込みが数える。
+- 読む側の協調の予算は、reactor だけ、`read_now` の前に `CoopTick` で 1 回数える（「載せ直し」の節）。io_uring は数えない。
 - 接続ごと: 確保が 4 つ（印と 3 つの Waker）増え、バッファは同時に 2 本（以前は 1 本ずつ）になる。
 - フューチャの大きさ（x86_64 Linux・`full`。試験で測った）: 中継は 512 → 976 バイト。接続の全体（`handle_l4_connection`）は
   2,408 バイトのまま（ほかの段の方が大きい）。箱に入れるフィルタのある中継は 4,936 → 10,368 バイト（フィルタの呼び出しの状態が
@@ -181,6 +181,68 @@ L4 の TLS の形は `none`・`passthrough`・`terminate` だけ（上流への 
 | 途中までのレコードで、書く側をいつも起こす | 51174046853 | 単体（印が立つ） |
 | 切り詰めの印を ECONNRESET だけで立てる | 51186221083 | 単体（ETIMEDOUT が正しい終わりになる） |
 | フィルタが捨てた周も待たずに読む | 51187628620 | 単体（呼ばれた順が `ccccccu` = もう片方向が最後まで進まない） |
+
+## 載せ直しと、書く物の出ない読みの列（2026-12-23）
+
+土台は 27c5c0cf（B-816・B-854・B-856・B-857・B-858・B-865・F-400 第 1 段が入っている）。衝突は `src/ktls_rustls.rs`・
+`src/simple_tls.rs` の、上流の接続の `try_read` の 1 か所ずつ。土台の `READ_TRY`（B-816）を残し、`read_at_once` の置き場所だけを
+`tls_writev.rs` にした（使うのが HTTP/2 の上流と L4 の中継の 2 つで、`http2` の無いビルドの L4 からも届く所に要る。
+`upstream_mux.rs` には残さない）。
+
+**1 回だけ poll する読みと、B-816 の予算**: B-816 は `read_plaintext` の中で、`READ_TRY` 以外のとき生の `read(2)` の前に予算を数える。
+`read_now` が使う形は数えない（予算を使い切った poll の中で呼ばれても `Pending` にならない）。単体
+`b774_read_now_never_pends_when_the_budget_is_spent`（何も届いていない・KeyUpdate だけ・途中までのレコード・その残り）。
+
+数えないので、書く物の出ない読みが続くと、中継の輪は 2 か所で実行器へ戻らなくなる。どちらもここで直した:
+
+1. **中継の輪（reactor だけ）**: `ReadableFd` は、可読なら予算を数えずにその場で `Ready` を返す。平文の出ないレコードを途切れずに送る
+   相手と、Proxy-Wasm のフィルタが平文を捨て続ける間、`read_tls` の輪は `Pending` を返さない（書き込みが無いので、そちらの予算も
+   減らない）。`read_tls` が `read_now` の前に `CoopTick` を数える。`WouldBlock` の腕でなく読む前に置いたのは、フィルタが
+   捨てた周は `WouldBlock` の腕を通らないから。`CoopTick` は TLS のストリームを借りる前に待つ。
+2. **`read_now` の中の輪（両バックエンド）**: `read_plaintext` は平文が出るか `WouldBlock` までソケットを読み続けるので、平文の出ない
+   レコードが途切れなければ 1 回の呼び出しが終わらず、io_uring でもワーカーが止まる。B-865 と同じ `FILL_READS`（16 KiB の読み
+   4 回）で区切り、`WouldBlock` として戻る（続きはソケットに在るので、可読の待ちがすぐ終わる）。1 回で区切らないのは、満杯の
+   レコード（約 16.4 KB）が生の読み 1 回に収まらず、普通の流れで待ちが増えるため。
+   数えるのは `RelayClient::read_now`（`tls_relay.rs`）で、`read_plaintext` は、生の読み 1 回で平文が出なければ `Interrupted` を返す形
+   （`READ_STEP`。サーバの側だけ）を足した。回数の変数を `read_plaintext` の中に置くと、待ちをまたぐ変数になり、HTTP の `read` の
+   フューチャまで太る。
+
+相手（クライアント）が続けられる「平文の出ないレコード」は、KeyUpdate と空のデータの交互（rustls 0.23 は空のデータを連続 32 個、
+KeyUpdate を 32 個で断るが、互いの数を戻す）。
+
+成功の経路に足した命令（コードの読み。計測していない）:
+
+| | io_uring | reactor |
+|---|---|---|
+| `read_now` の生の読み 1 回ごと | `drained_buffer` が空かの分岐 1 つ（平文が出れば素通り） | 同じ |
+| 満杯のレコードが 2 回の生の読みに分かれたとき | `read_step` の入り直し 1 回（入口の分岐と、`Interrupted` の判定） | 同じ |
+| `read_now` 1 回ごと | 無し | `CoopTick` 1 回（スレッドローカルの読み書き） |
+| ほかの `read`・`read_ready`・`try_read` | 無し（`MODE` はコンパイルの時に決まる） | 無し |
+
+試験（`src/l4/tls_relay.rs` の単体）: `b774_records_without_plaintext_let_the_neighbor_run`・`b774_discarded_plaintext_lets_the_neighbor_run`
+（常に可読のクライアントで、同じ実行器のほかのタスクが走る。B-865 と同じ数え方）、`b774_read_now_caps_reads_without_plaintext`
+（KeyUpdate と空のデータの交互 96 KiB で、1 回の呼び出しが未読を残して戻り、続きのデータは失われない。rustls は空のデータを
+送らないので、試験の側は暗号の実装を包んで作る）。
+
+| 対象（be92115c） | 実行（dev-check） | 結果 |
+|---|---|---|
+| 自己完結型 E2E `l4_tls_relay`（16 件。`b774_` の全部を含む）× 20 | 51228283228（`full`）・51228288538（`full,epoll`） | 成功 |
+| 単体 `l4::tls_relay::`（8 件）× 20 | 51228664648（`full`）・51228293746（`full,epoll`） | 成功 |
+| 自己完結型 E2E `b816_` | 51232544053（`full`）・51230772979（`full,epoll`） | 成功 |
+| 単体 `b816_`・`b858_`・`b865_`（`full,epoll,mesh-istio,mesh-linkerd`） | 51230777976 | 成功（9 件） |
+| clippy | 51227554899（`full`）・51227559811（`full,epoll`）・51231645109（`full`・1.96.0）・51231236960（`full,epoll`・1.96.0）・51232383409（`l4-proxy` だけ）・51231494274（Windows） | 成功 |
+| doc（`full,api`） | 51232377728 | 成功 |
+| macOS の clippy | 51232994923 | 成功 |
+| macOS の自己完結型 E2E `l4_tls_relay`・`b816_` | 51233100642 | 未完（この版を書いた時点で実行中） |
+| macOS の単体 `l4::tls_relay::`・`b816_`・`b858_`・`b865_` | 51234031896 | 未完（51229004809・51231489804 はランナーが割り当たらずに終わった。試験は走っていない） |
+
+| 変異（どれも赤） | 実行 | 落ちた断言 |
+|---|---|---|
+| `read_tls` の `CoopTick` を外す（= 直す前の輪） | 51227923961（`full,epoll`） | 隣のタスクの 2 件（`the neighbor did not run within 10000 reads`） |
+| `read_now` の回数の上限を外す（= 直す前の読み） | 51227929093（`full`） | `the whole stream was read in one call: 3` |
+| `read_now` の中で予算を数える | 51227934078（`full,epoll`） | `a read that never waits was left pending` |
+
+54 KiB の応答での退行の調べは、この載せ直しの範囲の外（着手していない）。
 
 ## 確かめていないこと
 
