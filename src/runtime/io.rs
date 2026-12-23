@@ -517,6 +517,7 @@ pub(crate) async fn read_chunk_at(
     offset: u64,
     len: usize,
 ) -> io::Result<bytes::BytesMut> {
+    let offset = offset.saturating_sub(1);
     let start = buf.len();
     let end = start + len;
     buf.reserve(len);
