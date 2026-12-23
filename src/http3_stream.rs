@@ -387,10 +387,6 @@ impl TlsBackend {
             #[cfg(veil_rt_reactor)]
             crate::tls_writev::CoopTick.await;
             #[cfg(veil_rt_uring)]
-            if self.raw_run.get() >= RAW_RUN_MAX {
-                crate::runtime::yield_now().await;
-                self.raw_run.set(0);
-            }
             let mut cipher = self.read_scratch.take();
             match raw_fd_read(fd, &mut cipher) {
                 Ok(0) => {
@@ -399,7 +395,7 @@ impl TlsBackend {
                 }
                 Ok(n) => {
                     #[cfg(veil_rt_uring)]
-                    self.raw_run.set(self.raw_run.get() + 1);
+                    self.raw_run.set(self.raw_run.get().saturating_add(1));
                     // この読みで平文が出なかったか（最初の周の前は空。輪の先頭で全部返している）
                     #[cfg(veil_rt_uring)]
                     let mut quiet = true;
