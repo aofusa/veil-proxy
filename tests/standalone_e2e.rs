@@ -112,6 +112,11 @@ mod b851_tests;
 #[path = "standalone/b884_tests.rs"]
 mod b884_tests;
 
+// B-893: HTTP/2・HTTP/3 の静的配信が大きいファイルを丸ごと読む（RSS は /proc を読むので Linux だけ）
+#[cfg(all(target_os = "linux", feature = "http2"))]
+#[path = "standalone/b893_static_large_file_tests.rs"]
+mod b893_static_large_file_tests;
+
 use standalone::*;
 use std::time::Duration;
 
