@@ -1420,8 +1420,14 @@ fn refusing(
                     _ => return,
                 }
             }
+            // [`Early::Linger`] はキープアライブの応答（メッシュがプールへ戻さないことを見る）
+            let close = if early == Early::Linger {
+                ""
+            } else {
+                "connection: close\r\n"
+            };
             out = format!(
-                "HTTP/1.1 {status} Refused\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 {status} Refused\r\ncontent-length: {}\r\n{close}\r\n",
                 REFUSED.len()
             )
             .into_bytes();
@@ -1773,11 +1779,13 @@ fn check_refused(down_h2: bool, up_h2: bool, status: &'static str, read_body: bo
                 && early == Early::GoawayClose
                 && got == (503, false, true)
                 && failures == COUNTED;
-            let ok = lost || got == (want, true, true) && failures == SUCCESS;
+            // 送りが失敗した上流の接続はプールへ戻さない
+            let pooled = super::upstream::h1_pooled();
+            let ok = (lost || got == (want, true, true) && failures == SUCCESS) && pooled == 0;
             bad += usize::from(!ok);
             let line = format!(
                 "B778 down_h2 {down_h2} up_h2 {up_h2} {status} {early:?} declared {declared}: \
-                 status {} upstream_body {} cleanup {} failures {failures} {}\n",
+                 status {} upstream_body {} cleanup {} failures {failures} pooled {pooled} {}\n",
                 got.0,
                 got.1,
                 got.2,

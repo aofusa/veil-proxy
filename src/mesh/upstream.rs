@@ -1010,6 +1010,12 @@ pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
     });
 }
 
+/// このスレッドのプールに在る HTTP/1.1 の接続の数
+#[cfg(test)]
+pub(super) fn h1_pooled() -> usize {
+    H1_POOL.with(|pool| pool.borrow().values().map(Vec::len).sum())
+}
+
 /// HTTP/2 の多重化接続を得る（空きのある既存の接続か、新しく張る）。
 pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_mux::H2Mux>> {
     let key = pool_key(p);
