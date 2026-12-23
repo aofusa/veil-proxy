@@ -47,6 +47,10 @@
 - 1 タスク = 小粒度（1 PR 1 目的）。feature 変更時は `--no-default-features` と関連 feature の組み合わせで確認する。
 - バックログ: 機能は `docs/backlog/features/`、バグは `docs/backlog/bugs/`（1 件 1 md）。追加・ステータス変更時は
   **必ず同じ変更で [docs/backlog/backlog.md](../backlog/backlog.md) も更新する**。
+- 設計の形を替えた手直しの巡は、E2E の全部（両バックエンド）が出そろうまで「統合してよい」と読まない（B-901 の 2 巡目: 見直しの止める
+  指摘は 0 だったが、E2E の全部が B-616 の退行を見つけた）。
+- 担当の枝は、統合の枝がまとめる前のコミットを含み得る。A/B の基準のバイナリと統合の方法（cherry-pick か 3 者のマージか）は、
+  `git merge-base` と枝の中身で確かめてから決める。
 
 ## 禁止事項
 
@@ -350,6 +354,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 要求の経路のシステムコールを足す・減らす変更は、`insn_per_req`（ユーザー空間だけ）では見えないので、要求あたりのシステム
   コールの表（キャッシュに当たる・ワーカーの上で開く・offload で開くの各経路、変更の前と後）をコードを読んで作り、チケットに
   載せる（B-621 の 2 回目: `fcntl` が 1 回増えたのを命令数の表は示さなかった。計測で数える列は F-362）。
+- 命令数/要求はユーザー空間の分だけで、システムコールの数や種類が変わる退行は見えない。`proxy_ab.py` の `syscr`・`syscw`・`vcsw` の列も
+  並べて読む（F-413）。`syscr`・`syscw` は `recv`・`send`・io_uring の操作を数えない（F-414）。
 - release（`[profile.release]` は cargo 既定の `codegen-units = 16`・thin-local LTO）では、変えていない関数の命令数が要求あたり
   数十〜数百命令動く。コード生成単位の効果で、変えていない関数の間でインライン化が入れ替わる（B-562 の第 2 段の callgrind:
   ランタイムのタイマーの `Sleep::poll` −257 と `TimerState::register` +178 等、HPACK の `StaticTable::find_exact` −622 と `name_range`
