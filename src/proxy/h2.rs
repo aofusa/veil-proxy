@@ -4118,6 +4118,59 @@ pub(super) async fn h2_emit_upstream_response(
     (status, body_len)
 }
 
+/// 読み捨てる 1xx の合計の上限。1 つの見出しの上限（`MAX_HEADER_SIZE`）だけでは、1xx を送り続ける上流を止められない
+#[cfg(feature = "http2")]
+const MAX_INTERIM_TOTAL: usize = 64 * 1024;
+
+/// B-884: `heap` の先頭の 1xx（101 を除く）を捨て、最終の応答の見出しが揃うまで読む。`Ok` の `Vec` の先頭は最終の応答。
+/// `Ok` の状態は 200 以上だけ。101 は、アップグレードを頼んでいない要求への応答で、HTTP/2 の下流へは返せないので 502
+/// （RFC 9113 §8.6。WebSocket の拡張 CONNECT はこの関数を通らない）。
+/// `Err` は下流へ返すステータス（上流が閉じた・不正な見出し・上限超え・101 は 502、読みの時間切れは 504）。
+/// 応答の 1xx が届いた後なので、呼び出し側は新しい接続で再送しない
+#[cfg(feature = "http2")]
+#[cold]
+async fn h2_skip_interim_responses<B>(
+    backend: &mut B,
+    mut heap: Vec<u8>,
+) -> Result<(Vec<u8>, crate::http_utils::ParsedResponse), u16>
+where
+    B: crate::runtime::io::AsyncReadRent + Unpin,
+{
+    let mut dropped = 0usize;
+    loop {
+        let before = heap.len();
+        crate::http_utils::drain_interim_responses(&mut heap);
+        dropped += before - heap.len();
+        if let Some(parsed) = parse_http_response(&heap) {
+            // 101 以外の 1xx は上で捨て切っている。残った 200 未満（101）は中継しない
+            if parsed.status_code < 200 {
+                return Err(502);
+            }
+            return Ok((heap, parsed));
+        }
+        if dropped > MAX_INTERIM_TOTAL
+            || heap.len() > MAX_HEADER_SIZE
+            || crate::http_utils::response_head_invalid(&heap)
+        {
+            return Err(502);
+        }
+        let (res, mut buf) = timeout(READ_TIMEOUT, backend.read(buf_get()))
+            .await
+            .map_err(|_| 504u16)?;
+        match res {
+            Ok(n) if n > 0 => {
+                buf.set_valid_len(n);
+                heap.extend_from_slice(buf.as_valid_slice());
+                buf_put(buf);
+            }
+            _ => {
+                buf_put(buf);
+                return Err(502);
+            }
+        }
+    }
+}
+
 /// バックエンド HTTP/1.1 レスポンスを受信して [`H2RespMsg`] としてメインループへ流す（F-116）。
 ///
 /// 戻り値 `(status, sent, reusable)`。`reusable` はバックエンド接続をプールへ返せるか
@@ -4312,6 +4365,29 @@ where
                 (RespData::Heap(heap), parsed)
             }
         }
+    };
+
+    // B-884: 200 未満は最終の応答にしない（1xx は読み捨て、101 は 502。最終の応答はこの比べ 1 つで通る）
+    let (data, parsed) = if parsed.status_code < 200 {
+        let head = data.as_slice().to_vec();
+        // 元のプールのバッファは、本文の中継の間まで握らずにここで返す
+        drop(data);
+        match h2_skip_interim_responses(backend, head).await {
+            Ok((heap, parsed)) => (RespData::Heap(heap), parsed),
+            Err(error_status) => {
+                let (s, sz) = h2_emit_gateway_error(
+                    resp_tx,
+                    notify,
+                    error_status,
+                    cache.as_deref(),
+                    security,
+                )
+                .await;
+                return (s, sz, false);
+            }
+        }
+    } else {
+        (data, parsed)
     };
 
     // B-246: Content-Length の食い違い・Transfer-Encoding との併記は本文の区切りが決まらないので 502
