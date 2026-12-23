@@ -300,7 +300,12 @@ fn ab_other_responses(round: usize) {
     let big = noise(32 * MIB, 51);
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("small.bin", b"small")]);
     run(async {
-        let (_endpoint, _conn, mut send) = open(ports, 4 * MIB, 64 * MIB).await;
+        let mut path = ports;
+        if round >= 10 {
+            let lose = if round % 4 < 2 { 0 } else { 3 };
+            path.tls = lossy_path(ports.tls, Duration::from_millis(2), lose).await;
+        }
+        let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
         // 1 本を受けながら、小さい応答を続けて求める
         let got = Cell::new(0usize);
         let mut stream = ask(&mut send, ports, "/plain/big.bin").await;
@@ -418,6 +423,10 @@ fn f408_h3_static_file_progresses_next_to_an_endless_relay_on_a_long_path() {
 
 /// `port` への UDP を、どちらの向きも `delay` だけ遅らせて順に渡す中継のポート（クライアントは 1 つ。実行器と一緒に終わる）
 async fn delayed_path(port: u16, delay: Duration) -> u16 {
+    lossy_path(port, delay, 0).await
+}
+
+async fn lossy_path(port: u16, delay: Duration, lose: usize) -> u16 {
     use std::sync::Arc;
     use tokio::net::UdpSocket;
     let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -453,7 +462,12 @@ async fn delayed_path(port: u16, delay: Duration) -> u16 {
         });
         let (near, far, client) = (near.clone(), far.clone(), client.clone());
         tokio::spawn(async move {
+            let mut n = 0usize;
             while let Some((due, data)) = rx.recv().await {
+                n += 1;
+                if !to_veil && lose > 0 && (3000..3000 + lose).contains(&n) {
+                    continue;
+                }
                 tokio::time::sleep_until(due).await;
                 let _ = if to_veil {
                     far.send(&data).await
