@@ -6,6 +6,8 @@
 //! - サーバの側の輪（`proxy/h2.rs`）: クライアントが、溜める経路のルートへ大きな本文を送り続ける／無視されるフレーム
 //!   （未知の種別）を送り続ける
 //! - 上流のアクター（`http2/upstream_mux.rs`）: TLS の HTTP/2 の上流が、応答の途中で未知の種別のフレームを送り続ける
+//!
+//! B-857: L4 の平文の中継（Linux の `splice`）は [`l4_relay`]
 
 use super::standalone::parity::*;
 use super::standalone::*;
@@ -85,6 +87,9 @@ enum ProbeOn {
     Clear(u16),
     /// TLS のリスナー（HTTP/1.1 の keep-alive の接続 1 本を使い回す。ハンドシェイクは A の前に済ませる）
     Tls(u16),
+    /// `[[l4]]` のリスナー（折り返しの上流への接続 1 本を使い回す。接続は A の前に済ませる）
+    #[cfg(all(target_os = "linux", feature = "l4-proxy"))]
+    L4(u16),
 }
 
 /// TLS の HTTP/1.1 の接続
@@ -135,7 +140,12 @@ fn probe(
             assert_eq!(tls_ping(&mut s).unwrap(), 200);
             Some(s)
         }
-        ProbeOn::Clear(_) => None,
+        _ => None,
+    };
+    #[cfg(all(target_os = "linux", feature = "l4-proxy"))]
+    let mut l4 = match on {
+        ProbeOn::L4(port) => Some(l4_relay::echo_conn(port)),
+        _ => None,
     };
     std::thread::spawn(move || {
         let mut samples = Vec::new();
@@ -146,6 +156,8 @@ fn probe(
                 (None, ProbeOn::Clear(port) | ProbeOn::Tls(port)) => {
                     http1_get(port, "/ping").map(|r| r.status).unwrap_or(0)
                 }
+                #[cfg(all(target_os = "linux", feature = "l4-proxy"))]
+                (None, ProbeOn::L4(_)) => l4.as_mut().map_or(0, l4_relay::echo_ping),
             };
             samples.push((at, at.elapsed(), status));
             std::thread::sleep(Duration::from_millis(50));
@@ -651,4 +663,189 @@ upstream = "flood"
         String::from_utf8_lossy(&raw),
         veil.log()
     );
+}
+
+/// B-857: L4 の平文の TCP の中継（`splice`）で、A が途切れずに送る間、同じワーカー（同じ `[[l4]]` のリスナー）の
+/// 別の接続 B の小さな往復が進むこと。上り = クライアントが送り上流が読み捨てる、下り = 上流が送りクライアントが読み捨てる。
+/// 送り手は `sendfile`、受け手は `MSG_TRUNC` で、どちらも中身をコピーしない（中継より速くないと、中継が相手を待って譲る）
+#[cfg(all(target_os = "linux", feature = "l4-proxy"))]
+mod l4_relay {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// A が送り続ける時間
+    const SEND_FOR: Duration = Duration::from_secs(4);
+    const CHUNK: usize = 1024 * 1024;
+
+    /// [`SEND_FOR`] の間、`sock` へ送り続ける
+    fn flood(sock: &TcpStream) -> std::io::Result<()> {
+        // SAFETY: 名前は NUL 終端。返った fd はこの関数だけが持つ
+        let file = unsafe {
+            let fd = libc::memfd_create(c"b857".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        let mut file = std::fs::File::from(file);
+        file.write_all(&vec![b'x'; CHUNK])?;
+        sock.set_write_timeout(Some(Duration::from_secs(60)))?;
+        let start = Instant::now();
+        while start.elapsed() < SEND_FOR {
+            let mut off: libc::off_t = 0;
+            // SAFETY: 両方の fd は生きていて、off はこの呼び出しの間だけ貸す
+            let n = unsafe { libc::sendfile(sock.as_raw_fd(), file.as_raw_fd(), &mut off, CHUNK) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// EOF まで読み捨てて、バイト数を返す
+    fn discard(sock: &TcpStream) -> std::io::Result<u64> {
+        sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut got = 0u64;
+        loop {
+            // SAFETY: buf は CHUNK バイト。`MSG_TRUNC` の TCP はカーネルの中で捨てる
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_TRUNC,
+                )
+            };
+            match n {
+                0 => return Ok(got),
+                n if n > 0 => got += n as u64,
+                _ => return Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+
+    /// 最初の 1 バイトで役を選ぶ上流: `E` = 折り返す、`U` = 読み捨てる、`D` = 送り続けて閉じる
+    fn upstream() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                std::thread::spawn(move || -> std::io::Result<()> {
+                    let mut mode = [0u8; 1];
+                    sock.read_exact(&mut mode)?;
+                    match mode[0] {
+                        b'U' => {
+                            discard(&sock)?;
+                        }
+                        b'D' => flood(&sock)?,
+                        _ => {
+                            let mut buf = [0u8; 8];
+                            loop {
+                                sock.read_exact(&mut buf)?;
+                                sock.write_all(&buf)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        });
+        port
+    }
+
+    fn open(port: u16, mode: u8) -> TcpStream {
+        let mut s = connect_local(port, Duration::from_secs(5)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.write_all(&[mode]).unwrap();
+        s
+    }
+
+    /// B の接続（1 往復できることを確かめて返す）
+    pub(super) fn echo_conn(port: u16) -> TcpStream {
+        let mut s = open(port, b'E');
+        assert_eq!(echo_ping(&mut s), 200);
+        s
+    }
+
+    /// 1 往復する。返ってくれば 200
+    pub(super) fn echo_ping(s: &mut TcpStream) -> u16 {
+        let mut got = [0u8; 8];
+        let ok = s.write_all(b"pingpong").is_ok() && s.read_exact(&mut got).is_ok();
+        if ok && &got == b"pingpong" {
+            200
+        } else {
+            0
+        }
+    }
+
+    fn relay(label: &str, up: bool) {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let echo = upstream();
+        let (http, l4) = (free_port(), free_port());
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[server]
+listen_cleartext = "127.0.0.1:{http}"
+enable_secure_redirect = false
+threads = 1
+graceful_shutdown_timeout_secs = 0
+[logging]
+level = "warn"
+{PING_ROUTE}
+[[l4]]
+name = "relay"
+listen = "127.0.0.1:{l4}"
+  [[l4.upstreams]]
+  addr = "127.0.0.1:{echo}"
+"#
+            ),
+        )
+        .unwrap();
+        let veil = VeilProcess::spawn(&config, &[], &[]);
+        assert!(
+            wait_for_port(http, Duration::from_secs(30))
+                && wait_for_port(l4, Duration::from_secs(30)),
+            "{}",
+            veil.log()
+        );
+        measure(label, &veil, ProbeOn::L4(l4), || {
+            let a = open(l4, if up { b'U' } else { b'D' });
+            let start = Instant::now();
+            let result = if up {
+                // veil が最後まで読んで上流が閉じ、こちらへ EOF が届くまでを区間にする
+                flood(&a)
+                    .and_then(|()| a.shutdown(std::net::Shutdown::Write))
+                    .and_then(|()| discard(&a).map(drop))
+            } else {
+                discard(&a).and_then(|n| {
+                    let _ = writeln!(std::io::stderr().lock(), "B857 {label}: {n} bytes");
+                    match n {
+                        0 => Err(std::io::Error::other("nothing was relayed")),
+                        _ => Ok(()),
+                    }
+                })
+            };
+            Window {
+                start,
+                end: Instant::now(),
+                result,
+            }
+        });
+    }
+
+    #[test]
+    fn b857_l4_upload_does_not_starve_the_worker() {
+        relay("l4/upload", true);
+    }
+
+    #[test]
+    fn b857_l4_download_does_not_starve_the_worker() {
+        relay("l4/download", false);
+    }
 }
