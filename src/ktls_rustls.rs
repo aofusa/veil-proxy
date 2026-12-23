@@ -1652,7 +1652,7 @@ impl KtlsServerStream {
                             // 各 process 後に平文を退避し received_plaintext を空に保つ。
                             drain_rustls_into(&mut self.drained_buffer, &mut closed, conn.reader());
                         }
-                        if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
+                        if false && MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
                             if closed {
                                 // close_notify は次の可読では通知されない（B-691）
                                 return Ok(crate::tls_writev::RxFed::Eof);
@@ -1678,7 +1678,7 @@ impl KtlsServerStream {
                 // （reactor は読む前に `CoopTick` で数える）
                 #[cfg(veil_rt_uring)]
                 Ok(crate::tls_writev::RxFed::Fed)
-                    if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
+                    if false && MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
                 {
                     crate::runtime::yield_now().await;
                 }
@@ -2037,7 +2037,7 @@ impl KtlsClientStream {
                                 conn.reader(),
                             );
                         }
-                        if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
+                        if false && MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
                             quiet += 1;
                             if quiet < crate::tls_writev::FILL_READS {
                                 continue;
@@ -2053,7 +2053,7 @@ impl KtlsClientStream {
                 // （reactor は読む前に `CoopTick` で数える）
                 #[cfg(veil_rt_uring)]
                 Ok(crate::tls_writev::RxFed::Fed)
-                    if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
+                    if false && MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
                 {
                     crate::runtime::yield_now().await;
                 }
