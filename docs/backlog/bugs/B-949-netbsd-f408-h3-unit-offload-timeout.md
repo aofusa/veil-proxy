@@ -40,11 +40,20 @@ Linux 以外では大きい静的ファイルの塊の読みの全部、Linux �
 - 試験: `OffloadStall` は自分用のプール（`offload::own_pools`）を作って、それだけを塞ぐ。読みを待つ輪は、譲るだけで回らず 1 ms 眠る。
   期限（20 秒）と断言は変えていない。期限切れの文に、共有のプールの列に残る仕事の数を添えた（0 でなければプールが進んでいない、
   0 なら走っている途中か、終わりが待つ側へ届いていない）。
-- 試験: `b949_stuck_network_jobs_do_not_hold_up_file_jobs`（応答の来ない仕事 16 本の横で、ファイルの仕事が終わる）。
+- 足した試験: `b949_stuck_network_jobs_do_not_hold_up_file_jobs`（応答の来ない仕事 16 本の横で、ファイルの仕事が終わる）・
+  `b949_a_stalled_offload_stays_with_its_own_test`（塞ぐ試験が、ほかのスレッドの offload を止めない）。
 
 ## 確かめ
 
-@@CHECKS@@
+| 内容 | 実行 | 結果 |
+|---|---|---|
+| 直した木・lib の全部 ×3（`full,epoll`。塞ぐ試験の切り離しの単体を足す前の e244f3f1） | 51453977978 | 緑（2,079 本） |
+| 直した木・lib の全部 ×3（`full` = io_uring） | 51454699777 | 緑（2,156 本） |
+| `f408_ b949_` ×20（`full,epoll`） | 51456106576 | 緑 |
+| clippy 1.96.0（`full,epoll` は e244f3f1・`full`） | 51453554842・51455488658 | 緑 |
+| 変異（`probe/b949-mut`: 相手の応答を待つ仕事をファイルのプールへ・塞ぐ道具を共有のプールへ戻す） | 51454689760 | 赤 2 本（「a file job waited behind stuck network jobs」「another thread's offload is stalled too」） |
+| 直す前の木 + 調べ（`probe/b949-trace`。Linux は HTTP/3 のファイルの読みを全部 offload へ）・lib の全部 | 51452191036（Linux ×6）・51452196640（macOS ×5） | 緑・1 秒以上の仕事は 0 件（再現しない） |
+| 直した木・lib の全部（macOS ×3・Windows） | 51455192805・51456528627 | この文を書いた時点で未完 |
 
 ## 残り
 
