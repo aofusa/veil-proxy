@@ -429,6 +429,13 @@ impl ClientTlsWrite {
         }
     }
 
+    /// 直前の [`Self::poll`] の `Pending` は、完了の刈り取りのための譲りか（偽なら、送信バッファの空き待ち）。譲りの時は書き込みを
+    /// 試していないので `waiting` は偽、`yielded` が前の譲りから残っている poll は書き込みを試すので、`Pending` なら `waiting` が真
+    #[cfg(all(veil_rt_uring, feature = "http2"))]
+    pub(crate) fn pending_is_yield(&self) -> bool {
+        self.yielded && !self.waiting
+    }
+
     /// 送信待ちの暗号文を書き切るまで進める。`Ready` の後は poll しない
     pub(crate) fn poll<D>(
         &mut self,
@@ -1487,6 +1494,34 @@ mod raw_io_tests {
                 Poll::Pending => panic!("the write did not go through after it had yielded"),
             }
             assert!(received(&mut client, &sock) == [7; 20_000]);
+        });
+    }
+
+    /// `Pending` が譲りか空き待ちかを見分ける: 書く前の譲りは真、譲った後の書き込みが送信バッファで止まれば偽
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b908_a_pending_write_tells_a_yield_from_a_full_socket() {
+        use std::task::{Context, Waker};
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (_client, mut server, _) = util::handshake(0);
+        // 相手は読まない
+        let (ours, _sock) = util::plain_pair();
+        crate::runtime::block_on(async move {
+            let fd = ours.as_raw_fd();
+            let mut cx = Context::from_waker(Waker::noop());
+            let full = (0..1000).any(|_| {
+                let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
+                spend();
+                assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
+                assert!(write.pending_is_yield());
+                let pending = write.poll(fd, Some(&mut *server), &mut cx).is_pending();
+                assert!(!pending || !write.pending_is_yield());
+                pending
+            });
+            assert!(full, "the socket never filled up");
         });
     }
 }

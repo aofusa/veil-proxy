@@ -623,6 +623,12 @@ pub(crate) trait MuxIo: AsyncReadRent + BufferedReadState + AsRawFd {
 
     /// 待たずに 1 回読む（`buf` は空で、容量まで）。読めるものが無い・平文の出ないレコードだけだったなら `WouldBlock`
     fn try_read(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>>;
+
+    /// 直前の [`Self::poll_write`] の `Pending` は、空きの待ちでなく、実行器への譲りか（B-908。生の `writev(2)` で書く接続だけ）
+    #[cfg(veil_rt_uring)]
+    fn write_yielded(_write: &Self::Write) -> bool {
+        false
+    }
 }
 
 #[cfg(not(veil_aio))]
@@ -659,6 +665,12 @@ impl MuxWrite {
                 .map(|(res, buf)| (res, buf.into_inner())),
             Self::Tls(write) => write.poll(fd, conn.map(|conn| &mut **conn), cx),
         }
+    }
+
+    /// [`MuxIo::write_yielded`]
+    #[cfg(veil_rt_uring)]
+    pub(crate) fn yielded(&self) -> bool {
+        matches!(self, Self::Tls(write) if write.pending_is_yield())
     }
 }
 
@@ -863,7 +875,12 @@ impl WriteWatch {
                 }
                 match self.attend(io, beside, cx) {
                     // ユーザー空間の TLS だけは、読み取りが残りの暗号文を書き切ることがある（`answer_records_now`）。ほかは
-                    // 書き込みの待ちが張ってあるので、見に行かない（reactor では `send(2)` の空振りになる）
+                    // 書き込みの待ちが張ってあるので、見に行かない（reactor では `send(2)` の空振りになる）。
+                    //
+                    // B-908: 譲りの `Pending` なら、読んでも書き直さずに実行器へ戻る（自分は起こし済み）。譲りの刈り取りが可読を
+                    // 知らせるので、書き直すと、WINDOW_UPDATE を返し続ける上流へ送る間、列の後ろへ回らない
+                    #[cfg(veil_rt_uring)]
+                    Attended::Worked if S::write_yielded(&write) => Poll::Pending,
                     Attended::Worked if io.reads_may_complete_inline() => {
                         io.poll_write(&mut write, cx).map(Ok)
                     }

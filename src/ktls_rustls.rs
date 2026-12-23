@@ -2228,6 +2228,11 @@ impl crate::http2::upstream_mux::MuxIo for KtlsClientStream {
         write.poll(self.inner.as_raw_fd(), self.conn.as_mut(), cx)
     }
 
+    #[cfg(veil_rt_uring)]
+    fn write_yielded(write: &Self::Write) -> bool {
+        write.yielded()
+    }
+
     fn try_read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         if self.mode == TlsMode::Rustls || !self.drained_buffer.is_empty() {
             return crate::tls_writev::read_at_once(

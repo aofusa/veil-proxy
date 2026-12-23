@@ -134,6 +134,11 @@ impl crate::http2::upstream_mux::MuxIo for UpIo {
         }
     }
 
+    #[cfg(veil_rt_uring)]
+    fn write_yielded(write: &Self::Write) -> bool {
+        write.yielded()
+    }
+
     fn try_read(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         match self {
             UpIo::Plain(s) => s.try_read(buf),
