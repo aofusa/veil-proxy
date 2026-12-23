@@ -1,0 +1,8 @@
+# B-895: `http2` が在って `wasm` が無いビルド（`--no-default-features --features http2`）で、rustc の `unreachable_code` の警告が 4 件出る（`src/proxy/h2.rs` の `h2_emit_head_local(resp_tx, notify, local)` の呼び出し 4 か所 = 4051・4425・4490・4646 行付近。`wasm` が無いと `HeadLocal` は値の無い型なので、呼び出しが届かない扱いになる）。`-D warnings` の clippy は失敗する（`dev-check` 51255269197）。ビルドと単体の試験は通る（ci.yml の `cargo test --lib --no-default-features --features http2` は緑）。**main に前から在る**（2026-11-05 の fcde8dd9 が 3 か所・2026-12-22 の f8d8906d が 1 か所。p12〜p14 の退行ではない）。CI の clippy の組（`full`・`full,epoll`・`full,mesh-*`・feature なし）に、この組が無いので見えていなかった。直し = `wasm` が無い時の腕を `match local {}` にする（HTTP/1.1 の側の同じ場面の書き方に合わせる。`allow` で黙らせない）+ ci.yml の lint に `--no-default-features --features http2` を足す（+ `handler,http3` の組も警告が無いかを確かめて、在れば同じ票で直す）
+
+**状態: 未着手（2026-12-23 起票。p14 の確かめで見つけた。定型 = sonnet）**。優先度 P3。
+
+## 内容
+
+- `http2` が在って `wasm` が無いビルド（`--no-default-features --features http2`）で、rustc の `unreachable_code` の警告が 4 件出る（`src/proxy/h2.rs` の `h2_emit_head_local(resp_tx, notify, local)` の呼び出し 4 か所 = 4051・4425・4490・4646 行付近。`wasm` が無いと `HeadLocal` は値の無い型なので、呼び出しが届かない扱いになる）。`-D warnings` の clippy は失敗する（`dev-check` 51255269197）。ビルドと単体の試験は通る（ci.yml の `cargo test --lib --no-default-features --features http2` は緑）。**main に前から在る**（2026-11-05 の fcde8dd9 が 3 か所・2026-12-22 の f8d8906d が 1 か所。p12〜p14 の退行ではない）。CI の clippy の組（`full`・`full,epoll`・`full,mesh-*`・feature なし）に、この組が無いので見えていなかった。直し = `wasm` が無い時の腕を `match local {}` にする（HTTP/1.1 の側の同じ場面の書き方に合わせる。`allow` で黙らせない）+ ci.yml の lint に `--no-default-features --features http2` を足す（+ `handler,http3` の組も警告が無いかを確かめて、在れば同じ票で直す）
+- 見つけた所: p14 の確かめ（2026-12-23）。

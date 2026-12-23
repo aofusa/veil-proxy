@@ -90,6 +90,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   macOS・Windows の単体・E2E は `-f os=<macos|windows> -f features=<full-macos|full-windows> -f no_default_features=true` で回す
   （F-393。この 2 つの OS では、feature の語 `full` は断られる）。BSD のゲストと同じ版の clippy は、統合の枝で先に回す（`-f command=clippy -f toolchain=1.96.0`。版が違うと出る
   指摘が違い、ゲスト試験は 1 巡が数時間かかる）。
+- `dev-check.yml` の絞り込みの語は、そのビルドで 1 つも当たらないと実行が失敗になる。ランタイムの片方にしか無い試験の名前
+  （例: reactor の実行器の `b862_`）を、もう片方のビルド（`features=full`）の絞り込みに入れない。
+- CI の clippy の組に無い feature の組（例: `--no-default-features --features http2`）は、rustc の警告が残っていても見えない（B-895）。
 - `src/` の単体の試験から、`tests/` の下のファイルを `include_str!`・`include_bytes!` で読まない。コンテナのイメージの
   ビルドの文脈（`.dockerignore` はホワイトリスト）に `tests/` が無く、イメージの中の `cargo test --lib` がコンパイル
   できなくなる（`ci.yml` では見えず、nightly のコンテナのジョブで初めて落ちる）。治具は実行時に読み、無ければ飛ばす。
