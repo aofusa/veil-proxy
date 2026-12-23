@@ -138,7 +138,7 @@ impl Pool {
         };
         match self {
             Pool::Files => POOL.submit(job),
-            Pool::Network => NET_POOL.submit(job),
+            Pool::Network => POOL.submit(job),
         }
     }
 }
@@ -188,7 +188,7 @@ pub(crate) mod own_pools {
             let own = o.borrow();
             own.as_ref().map(|pools| match pool {
                 Pool::Files => Arc::clone(&pools[0]),
-                Pool::Network => Arc::clone(&pools[1]),
+                Pool::Network => Arc::clone(&pools[0]),
             })
         });
         let Ok(Some(own)) = own else {
