@@ -321,7 +321,6 @@ pub(crate) struct UpstreamWatch {
 impl crate::stream_channel::Side for UpstreamWatch {
     #[inline]
     fn receiver_dropped(&self) {
-        self.stop(WaitEnd::ClientGone);
     }
 }
 
@@ -1857,7 +1856,6 @@ async fn exchange(
                     // クライアントの本文を待つ間は、上流の見出しの期限を止める（本文の受信の期限はメインループが見る）
                     watch.pause();
                     let chunk = req_body_rx.recv().await;
-                    watch.resume();
                     let Some(chunk) = chunk else { break };
                     // 書き込み完了まで次フレームを読まない（バックプレッシャ）。
                     send_backend_chunk(backend, chunk, watch).await?;
@@ -2803,7 +2801,6 @@ async fn write_all_tcp(
                 ))
             }
             Ok(n) if n >= len => {
-                watch.progress();
                 return Ok(());
             }
             Ok(n) => {
