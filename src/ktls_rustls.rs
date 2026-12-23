@@ -223,8 +223,9 @@ impl KtlsServerStream {
         !self.drained_buffer.is_empty() || close_notify
     }
 
-    /// 可読になったソケットから、ブロックせずに読めるだけ TLS レコードを取り込み、復号した平文を
-    /// ドレインバッファへ移す（メッシュの L4 転送）。`Ok(true)` は「平文がある・相手が閉じた」
+    /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
+    /// （メッシュの L4 転送）。平文が出た所で止まる（B-858。続きは `read` か次の呼び出しが読む）。
+    /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
     pub fn fill_plaintext_nonblocking(&mut self) -> io::Result<bool> {
@@ -258,6 +259,11 @@ impl KtlsServerStream {
                             &mut close_notify,
                             conn.reader(),
                         );
+                    }
+                    // B-858: 平文が出た所で戻る。`WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、
+                    // `drained_buffer` が上限なく伸びる。回り続けるのは、制御レコードだけで平文がまだ無い間だけ
+                    if !self.drained_buffer.is_empty() {
+                        return Ok(true);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -487,8 +493,9 @@ impl KtlsClientStream {
         !self.drained_buffer.is_empty()
     }
 
-    /// 可読になったソケットから、ブロックせずに読めるだけ TLS レコードを取り込み、復号した平文を
-    /// ドレインバッファへ移す（メッシュの L4 転送）。`Ok(true)` は「平文がある・相手が閉じた」
+    /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
+    /// （メッシュの L4 転送）。平文が出た所で止まる（B-858。続きは `read` か次の呼び出しが読む）。
+    /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
     pub fn fill_plaintext_nonblocking(&mut self) -> io::Result<bool> {
@@ -519,6 +526,11 @@ impl KtlsClientStream {
                             &mut self.close_notify,
                             conn.reader(),
                         );
+                    }
+                    // B-858: 平文が出た所で戻る。`WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、
+                    // `drained_buffer` が上限なく伸びる。回り続けるのは、制御レコードだけで平文がまだ無い間だけ
+                    if !self.drained_buffer.is_empty() {
+                        return Ok(true);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
