@@ -1766,7 +1766,7 @@ impl Http3Handler {
             if ps.upstream {
                 watching = true;
                 let full = ps.resp_rx.is_full();
-                if full && ps.resp_fin_sent {
+                if false && full && ps.resp_fin_sent {
                     ps.resp_rx
                         .side()
                         .stop(crate::http3_stream::WaitEnd::ClientGone);
