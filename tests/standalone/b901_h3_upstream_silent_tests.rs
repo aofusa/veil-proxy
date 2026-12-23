@@ -443,8 +443,8 @@ fn b901_h3_cancelled_requests_do_not_keep_fds() {
         drop((endpoint, send, streams));
         (before, during, after)
     });
-    let open = env.seen.lock().unwrap();
-    let closed = open.closed.len();
+    // ロックは断言の前に放す（落ちたときに上流のスレッドが毒された Mutex で続けて落ちないように）
+    let closed = env.seen.lock().unwrap().closed.len();
     report(format!(
         "fds: before={before} with {N} requests={during} 10 s after the client closed={after}; \
          upstream connections closed={closed}/{N}"
