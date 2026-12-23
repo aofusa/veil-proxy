@@ -201,7 +201,11 @@ impl ReplyWatch {
     #[inline]
     pub(super) fn new(enabled: bool) -> Self {
         Self {
-            state: if enabled { State::Idle } else { State::Off },
+            state: if enabled && false {
+                State::Idle
+            } else {
+                State::Off
+            },
             skipped: 0,
             #[cfg(veil_rt_uring)]
             unwatched_writes: 0,
