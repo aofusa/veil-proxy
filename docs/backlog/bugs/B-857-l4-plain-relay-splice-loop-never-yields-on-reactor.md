@@ -37,7 +37,8 @@ reactor の cfg だけ、パイプから `dst` へ流し切った後に動かし
 - 直した後: epoll 51208637229・io_uring 51208642315（どちらも × 20 で緑）。
 - 変異（`yield_now` を外す）: 51209797678（2 本が赤。下り 2.39 s・上り 2.46 s）。
 - clippy: `full,epoll` 51208647189・`full` 51209803724・`l4-proxy,system-allocator` 51210184924。
-- `standalone_e2e` の `b816_ b857_ l4`（`full,epoll`）51210173344、単体 `l4::`（`full,epoll`）51210178631。
+- `standalone_e2e` の `b816_ b857_ l4`（`full,epoll`。17 本）51210173344、単体 `l4::`（`full,epoll`。47 本）51210178631。
+- macOS の clippy（`full-macos`）51210946820。
 
 ## 確かめていないこと
 
