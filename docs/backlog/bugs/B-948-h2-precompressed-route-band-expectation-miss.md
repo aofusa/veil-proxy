@@ -76,6 +76,14 @@
 - E2E（Linux）: `b948_h2_reads_only_what_it_sends_on_a_precompressed_route`・`b948_h3_…`（兄弟なし・後から置いた・古い・消した兄弟の
   応答と、veil が読んだバイト数）。
 
+## 確かめ（dev-check）
+
+- 単体の全部（`full`・`full,epoll`・`http2`・`handler,http3`）・自己完結型 E2E の全部（`full` 51457980530）・足した試験の 20 回
+  （単体と E2E、`full` と `full,epoll`）= 緑。clippy は `full`・`full,epoll`・`http2`・`http2,http3`・`handler,http3`・1.96.0。
+- B-936 の形へ戻すと、兄弟なしの往復が 2 対 1、確保が 10 対 6（`alloc-stats`。受ける方式 1 つ）で赤（51454285239・51454414120）。
+  直した形は 6 対 6。
+- 兄弟を見ずに元のファイルを読む形にすると、E2E が赤（100 KiB の兄弟を返すのに 300 KiB を読む。51456471856）。
+
 ## 確かめていないこと
 
 - 命令数・スループット・フューチャの大きさ。
