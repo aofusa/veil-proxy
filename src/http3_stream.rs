@@ -393,6 +393,10 @@ impl UpstreamWatch {
             fn drop(&mut self) {
                 self.0.last.set(None);
                 self.0.waker.borrow_mut().take();
+                // 期限の印はその往復だけのもの（この後の 504 は送る）。去ったクライアントは戻らない
+                if self.0.end.get() == Some(WaitEnd::Stalled) {
+                    self.0.end.set(None);
+                }
             }
         }
         let _outside = Outside(self);
@@ -1277,7 +1281,10 @@ async fn backend_task(
         // head 送出前のエラーはそのステータスで応答し、送出後のエラーはメインループが
         // ストリームをリセットする（切り詰めた本文を fin で閉じて成功に見せない）。
         if !replaced {
-            let _ = resp_tx.send(RespMsg::Error { status }).await;
+            // B-901: 応答をもう送らないストリームのチャネルが満杯なら、空くのを待ち続けない（見回りが打ち切る）。
+            // 受け手が去っていれば送らない
+            let send = std::pin::pin!(resp_tx.send(RespMsg::Error { status }));
+            let _ = watch.guard(send).await;
         }
     }
     // resp_tx / req_body_rx はここで drop → メインループへ fin（EOF）伝播。
@@ -3375,6 +3382,28 @@ mod tests {
             end
         });
         assert_eq!(end, Err(WaitEnd::ClientGone));
+    }
+
+    /// B-901: 期限で打ち切った後の応答（504）は送れる。去ったクライアントへの送りは始めない
+    #[test]
+    fn b901_the_error_after_a_stall_can_be_sent() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        for (end, sent) in [(WaitEnd::Stalled, true), (WaitEnd::ClientGone, false)] {
+            let (tx, rx) = resp_channel(1);
+            {
+                let run = std::pin::pin!(std::future::pending::<()>());
+                let mut guard = std::pin::pin!(tx.side().guard(run));
+                assert!(guard.as_mut().poll(&mut cx).is_pending());
+                rx.side().stop(end);
+                assert_eq!(guard.as_mut().poll(&mut cx), Poll::Ready(Err(end)));
+            }
+            let send = std::pin::pin!(tx.send(RespMsg::Error { status: 504 }));
+            let sending = std::pin::pin!(tx.side().guard(send)).poll(&mut cx);
+            assert_eq!(matches!(sending, Poll::Ready(Ok(Ok(())))), sent, "{end:?}");
+            assert_eq!(matches!(rx.try_recv(), TryRecv::Item(_)), sent, "{end:?}");
+        }
     }
 
     /// B-901・B-616: クライアントが去ったことを往復が自分で知って終われるなら、打ち切らずにその結果を返す（つないだ接続を

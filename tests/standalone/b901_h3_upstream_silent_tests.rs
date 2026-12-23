@@ -466,6 +466,13 @@ fn b901_h3_client_cancel_closes_the_upstream_connection() {
         bad.is_empty(),
         "upstream connections not closed within {CANCEL_OK:?} after the client went away: {bad:?}"
     );
+    // 取り消しは相手が要求ごとに起こせるので、上流の失敗として記録しない（ログの書き出しを待ってから見る）
+    std::thread::sleep(Duration::from_secs(2));
+    let log = env.veil.log();
+    assert!(
+        !log.contains("backend proxy error"),
+        "a cancelled request was logged as a backend error:\n{log}"
+    );
 }
 
 /// 要求の本文を開けたまま、流れている応答だけを STOP_SENDING で断ったクライアント（PING は続ける）: 要求の全体の取り消しとして
