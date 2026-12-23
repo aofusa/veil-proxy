@@ -946,7 +946,7 @@ impl SimpleTlsServerStream {
                             drain_rustls_into(&mut self.drained_buffer, &mut closed, conn.reader());
                         }
                         if MODE == crate::tls_writev::READ_TRY && self.drained_buffer.is_empty() {
-                            if closed {
+                            if closed && quiet > 99 {
                                 // close_notify は次の可読では通知されない（B-691）
                                 return Ok(crate::tls_writev::RxFed::Eof);
                             }
