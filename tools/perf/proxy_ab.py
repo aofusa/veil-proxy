@@ -33,6 +33,8 @@ File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k
 本当に HTTP/2 で話したことを計測の前に 1 回確かめる（F-395）。
 `--l4` は L4（`[[l4]]`）のリスナー（平文・TLS 終端。上流は同じ nginx の平文）と `l4_proxy_*`・`l4tls_proxy_*` の行を足す。L4 の行は、
 負荷ツールが結果を出さない回・要求が 0 件の回も外す回にする（F-397）。`--dry-run` は設定と負荷の命令を印字して終わる。
+`--h3-tls-upstream` は上流が HTTPS（HTTP/1.1・ユーザー空間の TLS）の転送のルート（`/ts/`）と `h3_tlsup_*` の行、比べる相手の
+平文の POST の `h3_proxy_post*` の行を足す（HTTP/3 の下流。`--h3load` が要る。POST の行は h2load だけ。F-409）。
 """
 
 import argparse
@@ -63,6 +65,9 @@ CLEAR, TLS, BACKEND = 18080, 18443, 18081
 H2_UPSTREAMS = (("h2up", "u", 18082, None), ("h2up4k", "u4k", 18083, "4k"), ("h2up512", "u512", 18084, "512"))
 # `--l4` の L4 のリスナー（F-397）。平文と TLS 終端（証明書は `[tls]` のもの）。上流はどちらも nginx の `BACKEND`（平文）
 L4_CLEAR, L4_TLS = 18090, 18091
+# `--h3-tls-upstream` の HTTPS（HTTP/1.1）の上流の nginx の待ち受け（F-409）
+TLS_UPSTREAM = 18085
+POST_BODY_1M = 1048576
 # 上流の確かめの要求に付けるヘッダ。nginx はこのヘッダのある要求だけを記録する（計測の間の要求は記録しない）
 PROBE_HEADER = "x-veil-ab-probe"
 PROBE_LOG = "h2probe.log"
@@ -74,7 +79,7 @@ allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "
 denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
-def cases(h2_upstream=False, l4=False):
+def cases(h2_upstream=False, l4=False, h3_tls_upstream=False):
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
@@ -134,6 +139,16 @@ def cases(h2_upstream=False, l4=False):
                 (f"l4_proxy_{size}", "wrk", f"http://127.0.0.1:{L4_CLEAR}/{name}"),
                 (f"l4tls_proxy_{size}", "wrk", f"https://127.0.0.1:{L4_TLS}/{name}"),
             ]
+    # `--h3-tls-upstream` のときだけ: HTTP/3 の下流 → HTTPS の上流（F-409）。POST は本文の大きさごとに、平文の上流の行と並べる。
+    # 宛先の `post.html` は、nginx が本文を読み切ってから返す（`nginx_post_location`）
+    if h3_tls_upstream:
+        for size, name in (("3b", "3b.html"), ("54k", "index.html")):
+            out.append((f"h3_tlsup_proxy_{size}", "h3load", f"https://127.0.0.1:{TLS}/ts/{name}"))
+        for label in ("post100k", "post1m"):
+            out += [
+                (f"h3_proxy_{label}", "h3load-post", f"https://127.0.0.1:{TLS}/p/post.html"),
+                (f"h3_tlsup_{label}", "h3load-post", f"https://127.0.0.1:{TLS}/ts/post.html"),
+            ]
     return out
 
 
@@ -149,7 +164,7 @@ def l4_addr(url):
 
 def is_proxied(name):
     """上流の nginx が働くケースか（負荷の CPU を減らす）。"""
-    return "_proxy_" in name or "_h2cup" in name
+    return "_proxy_" in name or "_h2cup" in name or "_tlsup_" in name
 
 
 def h2_upstream_port(url):
@@ -166,7 +181,8 @@ def accepts_gzip(name):
 
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
-                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False, l4=False):
+                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False, l4=False,
+                 h3_tls_upstream=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -189,7 +205,7 @@ file_path = "{access_log}"
 """ if access_log else ""
     ip_rules = IP_RESTRICTION if ip_restriction else ""
     # `--h2-post` の POST は転送のルートだけが受ける（静的配信は GET・HEAD のまま）
-    proxy_methods = '["HEAD", "GET", "POST"]' if h2_post else '["HEAD", "GET"]'
+    proxy_methods = '["HEAD", "GET", "POST"]' if h2_post or h3_tls_upstream else '["HEAD", "GET"]'
     # `--wasm`: 転送のルートと `/baseline11` の `Respond` のルートにモジュールを付ける（静的配信のルートには付けない）
     wasm_section = f"""
 [wasm]
@@ -293,6 +309,25 @@ tls = "{mode}"
   [[l4.upstreams]]
   addr = "127.0.0.1:{BACKEND}"
 """ for name, port, mode in (("l4-clear", L4_CLEAR, "none"), ("l4-tls", L4_TLS, "terminate"))) if l4 else ""
+    # `--h3-tls-upstream`: HTTPS（HTTP/1.1）の upstream と転送のルート（F-409。付けなければ構成は前と同じ）。`http2 = "off"` で
+    # ALPN を `http/1.1` だけにする。証明書は道具が作る自己署名なので検証を切る（計測用）
+    tls_upstream = f"""
+[upstreams."tlsup"]
+algorithm = "round_robin"
+servers = ["https://127.0.0.1:{TLS_UPSTREAM}/"]
+tls_insecure = true
+http2 = "off"
+""" if h3_tls_upstream else ""
+    tls_route = f"""
+[[route]]
+[route.conditions]
+path = "/ts/*"
+[route.action]
+type = "Proxy"
+upstream = "tlsup"
+[route.security]
+allowed_methods = ["HEAD", "GET", "POST"]{ip_rules}
+""" if h3_tls_upstream else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -320,7 +355,7 @@ listen = "127.0.0.1:{TLS}"
 [upstreams."backend"]
 algorithm = "round_robin"
 servers = ["http://127.0.0.1:{BACKEND}/"]
-{h2_upstreams}
+{h2_upstreams}{tls_upstream}
 [[route]]
 {modules}[route.conditions]
 path = "/p/*"
@@ -329,7 +364,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{buffered_route}{h2_routes}{respond_route}{compressed_route}{precompressed_route}{content_route}
+{buffered_route}{h2_routes}{tls_route}{respond_route}{compressed_route}{precompressed_route}{content_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -373,11 +408,41 @@ def h2_servers(work, version, post):
     return out
 
 
-def write_nginx(path, work, workers, h2_post=False, h2_version=None):
+def nginx_post_location():
+    """`--h3-tls-upstream` の POST の宛先（F-409）。静的ファイルへの POST の 405（`--h2-post`）は本文を読む前に返るので、veil は
+    本文を送り切る前に応答を受けて上流の接続を捨てる（B-104）。要求ごとの接続と TLS のハンドシェイクを測らないように、
+    proxy モジュールで本文を読み切ってから、平文のサーバの 3 バイトを返す。"""
+    return f"""
+        location ~ ^/(p/|ts/)?post\\.html$ {{
+            client_max_body_size 2m;
+            client_body_buffer_size 2m;
+            rewrite ^ /3b.html break;
+            proxy_method GET;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_pass http://127.0.0.1:{BACKEND};
+        }}"""
+
+
+def tls_server(work, post):
+    """`--h3-tls-upstream` の HTTPS（HTTP/1.1）の上流のサーバ。証明書は `prepare` の作ったもの。"""
+    return f"""    server {{
+        listen 127.0.0.1:{TLS_UPSTREAM} ssl reuseport;
+        ssl_certificate {work}/cert.pem;
+        ssl_certificate_key {work}/key.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        root {work}/up;{post}{nginx_post_location()}
+    }}
+"""
+
+
+def write_nginx(path, work, workers, h2_post=False, h2_version=None, h3_tls_upstream=False):
     """`h2_version`（nginx の版）を渡すと `--h2-upstream` のサーバを足す。"""
     # `--h2-post`: 静的なファイルへの POST は 405 になるので、本文を読み捨てて同じファイルを返す
     post = "\n        error_page 405 =200 $uri;" if h2_post else ""
     h2 = h2_servers(work, h2_version, post) if h2_version else ""
+    plain_post = nginx_post_location() if h3_tls_upstream else ""
+    tls = tls_server(work, post) if h3_tls_upstream else ""
     path.write_text(f"""worker_processes {workers};
 daemon off;
 pid {work}/nginx.pid;
@@ -396,13 +461,13 @@ http {{
     scgi_temp_path {work}/nginx-tmp;
     server {{
         listen 127.0.0.1:{BACKEND} reuseport;
-        root {work}/up;{post}
+        root {work}/up;{post}{plain_post}
     }}
-{h2}}}
+{h2}{tls}}}
 """)
 
 
-def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False):
+def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False, h3_tls_upstream=False):
     www, up = work / "www", work / "up"
     www.mkdir()
     # 圧縮の効く 54KB の文書（`--compressed`・`--precompressed`）。兄弟は元のファイルの後に書く（古い兄弟は使わない）
@@ -417,6 +482,8 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstr
     (up / "b").mkdir()
     (work / "nginx-tmp").mkdir()
     h2_dirs = [up / prefix for _, prefix, _, _ in H2_UPSTREAMS] if h2_upstream else []
+    if h3_tls_upstream:
+        h2_dirs.append(up / "ts")
     for d in h2_dirs:
         d.mkdir()
     # 静的配信と上流で根を分ける（ルートを間違えると 404 で errs に出る）。上流は接頭辞の有無のどちらでも返す
@@ -428,8 +495,10 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstr
          "-out", work / "cert.pem", "-days", "2", "-subj", "/CN=localhost"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    if h2_post:
+    if h2_post or h3_tls_upstream:
         (work / "post.bin").write_bytes(b"y" * POST_BODY)
+    if h3_tls_upstream:
+        (work / "post1m.bin").write_bytes(b"y" * POST_BODY_1M)
 
 
 def parse_wrk(out, secs):
@@ -477,6 +546,11 @@ def load_cmd(args, name, tool, url, secs):
     if tool == "h2load-post":
         return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), "-d",
                       str(args.post_body), url], parse_h2load
+    if tool == "h3load-post":
+        # `--h3-tls-upstream` の POST（F-409）。本文を送れるのは h2load だけ（`tools/perf/h3load` の `-d` は秒数）
+        body = args.post_body.with_name("post1m.bin") if name.endswith("_post1m") else args.post_body
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs),
+                      "-d", str(body), url], parse_h2load
     if Path(args.h3load).name.startswith("h2load"):
         return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] \
             + gz + [url], parse_h2load
@@ -748,7 +822,8 @@ def dry_run(args, selected):
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
-                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream, args.l4)
+                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream, args.l4,
+                     args.h3_tls_upstream)
         print(config.read_text().replace(tmp, "{work}"))
         for case in selected:
             cmd, _ = load_cmd(args, *case, args.duration)
@@ -812,6 +887,9 @@ def main():
     ap.add_argument("--l4", action="store_true",
                     help="add L4 ([[l4]]) listeners (plain and TLS termination, both relaying to nginx) and the l4_proxy_* and "
                          "l4tls_proxy_* cases (wrk; needs a veil built with l4-proxy)")
+    ap.add_argument("--h3-tls-upstream", action="store_true",
+                    help="add a proxy route to an HTTPS (HTTP/1.1, userspace TLS) upstream (/ts/) and the HTTP/3 h3_tlsup_* cases, "
+                         "plus the plaintext h3_proxy_post* cases to compare with (needs --h3load; the POST cases need h2load)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the veil config and the load commands of the selected cases and exit (nothing is run)")
     args = ap.parse_args()
@@ -826,11 +904,17 @@ def main():
     except ValueError:
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
-    selected = [c for c in cases(args.h2_upstream, args.l4) if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
+    selected = [c for c in cases(args.h2_upstream, args.l4, args.h3_tls_upstream) if re.search(args.cases, c[0])
+                and (c[1] not in ("h3load", "h3load-post") or args.h3load)
                 and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
                 and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
                 and ("_cfile_" not in c[0] or args.content_only)
                 and ("_buffered_" not in c[0] or args.buffered)]
+    if args.h3load and not Path(args.h3load).name.startswith("h2load"):
+        skipped = [c[0] for c in selected if c[1] == "h3load-post"]
+        if skipped:
+            print(f"note: skipping {', '.join(skipped)} (only h2load can send a request body over HTTP/3)", file=sys.stderr)
+            selected = [c for c in selected if c[1] != "h3load-post"]
     if args.dry_run:
         dry_run(args, selected)
         return
@@ -844,6 +928,8 @@ def main():
         for _, _, port, _ in H2_UPSTREAMS:
             if port_open(f"127.0.0.1:{port}"):
                 raise SystemExit(f"127.0.0.1:{port} is already in use")
+    if args.h3_tls_upstream and port_open(f"127.0.0.1:{TLS_UPSTREAM}"):
+        raise SystemExit(f"127.0.0.1:{TLS_UPSTREAM} is already in use")
     if args.l4:
         for port in (L4_CLEAR, L4_TLS):
             if port_open(f"127.0.0.1:{port}"):
@@ -853,16 +939,16 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
-        prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream)
+        prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream, args.h3_tls_upstream)
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
                      args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream,
-                     args.l4)
+                     args.l4, args.h3_tls_upstream)
         nginx_conf = work / "nginx.conf"
-        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version)
-        if args.h2_upstream:
+        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version, args.h3_tls_upstream)
+        if args.h2_upstream or args.h3_tls_upstream:
             # 下の起動は出力を捨てるので、設定の誤りは先に読める形で出す
             r = subprocess.run([args.nginx, "-t", "-p", str(work), "-c", str(nginx_conf)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -877,6 +963,8 @@ def main():
             if args.h2_upstream:
                 for _, _, port, _ in H2_UPSTREAMS:
                     wait_port(f"127.0.0.1:{port}", backend)
+            if args.h3_tls_upstream:
+                wait_port(f"127.0.0.1:{TLS_UPSTREAM}", backend)
             with open(args.out, "w", newline="") as f:
                 writer = csv.writer(f, delimiter="\t", lineterminator="\n")
                 writer.writerow(COLUMNS)
