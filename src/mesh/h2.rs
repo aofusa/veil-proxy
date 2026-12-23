@@ -2422,7 +2422,7 @@ mod tests {
                 let h2_up = proto == UpstreamProto::Http2;
                 // （名前, 認可を掛けるか, 要求, 応答, 上流に届く形）
                 type Results = &'static [Result<u16, u32>];
-                let cases: [(&str, bool, Reqs, Results, Option<&[&str]>); 5] = [
+                let cases: [(&str, bool, Reqs, Results, Option<&[&str]>); 6] = [
                     (
                         "plain, no rule",
                         false,
@@ -2444,8 +2444,16 @@ mod tests {
                     (
                         "with an allowed path",
                         true,
-                        &[(PUBLIC, true), (PUBLIC, false)],
-                        &[REFUSED, REFUSED],
+                        &[(PUBLIC, true)],
+                        &[REFUSED],
+                        None,
+                    ),
+                    // トンネルのクライアントは END_STREAM を付けない
+                    (
+                        "with an allowed path, not ended",
+                        true,
+                        &[(PUBLIC, false)],
+                        &[REFUSED],
                         None,
                     ),
                     (
