@@ -3223,6 +3223,277 @@ mod tests {
         );
     }
 
+    /// B-900: 実行器へ戻らずに続ける生の読み書きの回数の上限（io_uring の `RAW_RUN_MAX`・reactor の協調の予算とも 16）
+    #[cfg(unix)]
+    const B900_RUN: usize = 16;
+
+    /// B-900: 平文が途切れずに届いていて、呼ぶ側がすぐ次を読んでも、[`B900_RUN`] 回の読みのうちに隣のタスクが走る。
+    /// 読む前に、読む量と同じだけ同じタスクから書き足すので、ソケットは空にならない（実時間に頼らない）
+    #[cfg(unix)]
+    #[test]
+    fn b900_plaintext_flood_lets_the_neighbor_run() {
+        use crate::pool::idle_tls_test_util as util;
+        use std::io::Write as _;
+        const READS: usize = 64;
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (client, mut server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        // 1 回の読み（16 KiB）が必ず平文を出すように、小さいレコードにする
+        let mut wire = Vec::new();
+        while wire.len() < (READS + 2) * TLS_SCRATCH {
+            server.writer().write_all(&[0x61; 4096]).unwrap();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+        }
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+        let ran_after = crate::runtime::block_on(async move {
+            let reads = Rc::new(Cell::new(0));
+            let ran_after = Rc::new(Cell::new(None));
+            let (seen, neighbor) = (reads.clone(), ran_after.clone());
+            crate::runtime::spawn(async move { neighbor.set(Some(seen.get())) });
+            let mut chunks = wire.chunks_exact(TLS_SCRATCH);
+            sock.write_all(chunks.next().unwrap()).unwrap();
+            let mut buf = Vec::with_capacity(4 * TLS_SCRATCH);
+            for _ in 0..READS {
+                sock.write_all(chunks.next().unwrap()).unwrap();
+                let (res, b) = backend.read_into(buf).await;
+                buf = b;
+                let n = res.unwrap();
+                assert!(n > 0 && buf[..n].iter().all(|b| *b == 0x61));
+                reads.set(reads.get() + 1);
+            }
+            ran_after.get()
+        });
+        assert!(
+            ran_after.is_some_and(|n| n <= B900_RUN),
+            "the neighbor did not run within {B900_RUN} reads (ran after {ran_after:?} of {READS})"
+        );
+    }
+
+    /// B-900: 上流が遅れずに受け取る間も、書き終える前の [`B900_RUN`] 塊のうちに隣のタスクが走る。全部がソケットの
+    /// バッファに収まる量なので、空きを待つことはない。途中で譲っても中身は欠けず、重ならない
+    #[cfg(unix)]
+    #[test]
+    fn b900_long_write_lets_the_neighbor_run() {
+        use crate::pool::idle_tls_test_util as util;
+        const LAPS: usize = 40;
+        /// 1 塊の平文（rustls の送信待ちの上限で決まる）と、レコードの見出し・種別・タグ
+        const LAP: usize = 1024;
+        const OVERHEAD: usize = 5 + 1 + 16;
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (mut client, server, _) = util::handshake(0);
+        client.set_buffer_limit(Some(LAP));
+        let (ours, sock) = util::plain_pair();
+        let data = b900_pattern(LAPS * LAP);
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+        let sent = Bytes::from(data.clone());
+        let fd = sock.as_raw_fd();
+        let arrived = crate::runtime::block_on(async move {
+            let arrived = Rc::new(Cell::new(None));
+            let neighbor = arrived.clone();
+            crate::runtime::spawn(async move { neighbor.set(Some(b900_unread(fd))) });
+            backend.write_all(sent).await.unwrap();
+            arrived.get()
+        });
+        let limit = B900_RUN * (LAP + OVERHEAD);
+        assert!(
+            arrived.is_some_and(|n| n <= limit),
+            "the neighbor did not run within {limit} bytes (ran after {arrived:?})"
+        );
+        assert!(b900_receive(server, sock, data.len()) == data);
+    }
+
+    /// B-900: 読み続ける上流への大きい書き込み（空きの待ちと譲りが混ざる）は、中身が欠けず、重ならない
+    #[cfg(unix)]
+    #[test]
+    // 理由付き allow: テストの模擬上流（std の同期ソケット・スレッド。データプレーン非経由）
+    #[allow(clippy::disallowed_methods)]
+    fn b900_large_write_is_intact() {
+        use crate::pool::idle_tls_test_util as util;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let data = b900_pattern(8 * 1024 * 1024);
+        let len = data.len();
+        let peer = std::thread::spawn(move || b900_receive(server, sock, len));
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+        let sent = Bytes::from(data.clone());
+        let ran = crate::runtime::block_on(async move {
+            let ran = Rc::new(Cell::new(false));
+            let neighbor = ran.clone();
+            crate::runtime::spawn(async move { neighbor.set(true) });
+            backend.write_all(sent).await.unwrap();
+            ran.get()
+        });
+        // `assert_eq!` は 8 MiB を書き出すので使わない
+        assert!(peer.join().unwrap() == data, "the body was changed");
+        assert!(ran, "the neighbor did not run before the write finished");
+    }
+
+    /// 位置で決まる中身（欠け・重なり・入れ替わりが比べて分かる）
+    #[cfg(unix)]
+    fn b900_pattern(len: usize) -> Vec<u8> {
+        (0..len as u32 / 4).flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// 上流の側で `len` バイトの平文を受け取る（ブロッキング。10 秒届かなければ落ちる）
+    #[cfg(unix)]
+    fn b900_receive(
+        mut server: rustls::ServerConnection,
+        mut sock: std::os::unix::net::UnixStream,
+        len: usize,
+    ) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut got = Vec::with_capacity(len);
+        while got.len() < len {
+            assert!(server.read_tls(&mut sock).unwrap() > 0, "early EOF");
+            server.process_new_packets().unwrap();
+            // 平文が尽きると `WouldBlock`。取り出した分は `got` に残る
+            let _ = server.reader().read_to_end(&mut got);
+        }
+        got
+    }
+
+    /// ソケットに届いていて、まだ読まれていない量
+    #[cfg(unix)]
+    fn b900_unread(fd: crate::runtime::handle::RawFd) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: fd は開いたソケット。FIONREAD は c_int を 1 つ書くだけ
+        let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+        assert_eq!(rc, 0, "FIONREAD: {}", io::Error::last_os_error());
+        n as usize
+    }
+
+    /// B-900: 最大の大きさのレコード（1 回の読みに収まらない）が 1 つずつ届く流れでは、レコードの途中の満杯の読みで
+    /// 譲らない（タスクが自分を起こさない）
+    #[cfg(veil_rt_uring)]
+    #[test]
+    fn b900_full_size_records_one_by_one_do_not_yield() {
+        use crate::pool::idle_tls_test_util as util;
+        use std::future::Future as _;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        /// poll の間に起こされた回数を数え、実行器の Waker へ渡す
+        struct SelfWakes {
+            inner: std::task::Waker,
+            polling: Arc<AtomicBool>,
+            count: Arc<AtomicUsize>,
+        }
+        impl std::task::Wake for SelfWakes {
+            fn wake(self: Arc<Self>) {
+                if self.polling.load(Ordering::Relaxed) {
+                    self.count.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.wake_by_ref();
+            }
+        }
+
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (client, mut server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        let backend = TlsBackend::new(ours, Some(client), Vec::new());
+        let self_wakes = crate::runtime::block_on(async move {
+            let polling = Arc::new(AtomicBool::new(false));
+            let count = Arc::new(AtomicUsize::new(0));
+            for _ in 0..20 {
+                server.writer().write_all(&[0x61; TLS_SCRATCH]).unwrap();
+                let mut record = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut record).unwrap();
+                }
+                assert!(record.len() > TLS_SCRATCH);
+                let mut record = Some(record);
+                let mut read = std::pin::pin!(backend.read_into(Vec::with_capacity(32 * 1024)));
+                let (res, _) = std::future::poll_fn(|cx| {
+                    let waker = std::task::Waker::from(Arc::new(SelfWakes {
+                        inner: cx.waker().clone(),
+                        polling: polling.clone(),
+                        count: count.clone(),
+                    }));
+                    polling.store(true, Ordering::Relaxed);
+                    let r = read
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&waker));
+                    polling.store(false, Ordering::Relaxed);
+                    // 前のレコードを読み切って可読を待ってから、次を書く
+                    if let Some(record) = record.take() {
+                        assert!(r.is_pending());
+                        sock.write_all(&record).unwrap();
+                    }
+                    r
+                })
+                .await;
+                assert_eq!(res.unwrap(), TLS_SCRATCH);
+            }
+            count.load(Ordering::Relaxed)
+        });
+        assert_eq!(self_wakes, 0, "self-wakes in 20 records");
+    }
+
+    /// B-900: 平文の出ない短い読みの後の可読の待ちは、上流が閉じる（FIN・未読を残して閉じる RST）と起きて、EOF・誤りを返す
+    #[cfg(unix)]
+    #[test]
+    fn b900_close_after_a_short_read_without_plaintext_is_reported() {
+        use std::future::Future as _;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for reset in [false, true] {
+            let (backend, sock, _) = b881_backend(1024, |_| {});
+            let got = crate::runtime::block_on(async move {
+                if reset {
+                    // 相手が読まずに閉じるもの
+                    backend
+                        .write_all(Bytes::from_static(b"unread"))
+                        .await
+                        .unwrap();
+                }
+                let mut sock = Some(sock);
+                let mut read = std::pin::pin!(backend.read_into(Vec::with_capacity(4096)));
+                let read = std::future::poll_fn(|cx| {
+                    let r = read.as_mut().poll(cx);
+                    if sock.is_some() {
+                        assert!(r.is_pending());
+                        sock = None;
+                    }
+                    r.map(|(res, _)| res.map_err(|e| e.kind()))
+                });
+                let res = crate::runtime::time::timeout(Duration::from_secs(10), read).await;
+                (res.ok(), backend.close_notify.get())
+            });
+            // 未読を残して閉じた AF_UNIX の相手を誤りで知らせるのは Linux。ほかの OS は EOF でもよい
+            let eof = got == (Some(Ok(0)), false);
+            let error = matches!(got, (Some(Err(_)), false));
+            assert!(
+                if reset {
+                    error || (eof && cfg!(not(target_os = "linux")))
+                } else {
+                    eof
+                },
+                "reset: {reset}, got {got:?}"
+            );
+        }
+        // 打ち切った待ちの op を残したままスレッドを終えない（B-118）
+        crate::runtime::shutdown_thread();
+    }
+
     #[test]
     fn push_chunk_size_line_hex() {
         let mut b = Vec::new();
