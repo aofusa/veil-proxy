@@ -407,6 +407,9 @@ impl ReplyWatch {
             if let Poll::Ready(r) = upstream.poll_upload(&mut write, cx) {
                 return Poll::Ready(Some(r));
             }
+            if self.state != State::Armed && self.state != State::Ready {
+                return Poll::Pending;
+            }
             self.poll_waiting(upstream, cx).map(|()| None)
         })
     }
