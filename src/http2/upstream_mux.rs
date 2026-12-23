@@ -453,7 +453,10 @@ impl H2Mux {
             }
         }
         let scheme: &[u8] = if self.sh.https { b"https" } else { b"http" };
-        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5）
+        // CONNECT（ambient の HBONE。メッシュのみ）は `:scheme`・`:path` を送らない（RFC 9113 §8.5。Envoy の上流の符号化と同じ）。
+        // B-941: クライアントの、パスの在る CONNECT は下流の入口の検査で断る。ここでパスが在るのは、運用者の設定した変換
+        // （ルートの `prefix_rewrite`・メソッドを書き換える Proxy-Wasm のフィルタ）を通った要求だけ。形を理由にここで断らない:
+        // 呼び出し側は `None` を上流の失敗に数えるので、クライアントが健全な上流を外れ値検出で外せるようになる
         #[cfg(feature = "mesh")]
         let connect = method == b"CONNECT";
         #[cfg(not(feature = "mesh"))]
@@ -2739,6 +2742,73 @@ mod tests {
         // B-118: 試験のスレッドでも、抜けたらランタイムを片付けてからスレッドを終える（残った op・タスクを
         // スレッドローカルの破棄の途中で drop すると、破棄済みの表に触れて abort する）
         crate::runtime::shutdown_thread();
+    }
+
+    /// B-941: CONNECT は、パスの有無によらず `:method`・`:authority` だけで送る（RFC 9113 §8.5）。パスが在ることを理由に断らない
+    /// （`None` は上流の失敗に数えられる）。比べは大文字と小文字を区別する（`connect` は別のメソッドで、形を変えない）
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn b941_connect_is_sent_without_scheme_and_path() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        const REQS: [(&[u8], &[u8]); 3] = [
+            (b"CONNECT", b"/public/x"),
+            (b"CONNECT", b""),
+            (b"connect", b"/public/x"),
+        ];
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[]);
+            let mut seen = Vec::new();
+            while seen.len() < REQS.len() {
+                if let Frame::Headers {
+                    stream_id,
+                    header_block,
+                    ..
+                } = p.read_frame()
+                {
+                    let fields = p.hdec.decode(&header_block).unwrap();
+                    p.respond(stream_id, b"200", b"");
+                    seen.push(fields);
+                }
+            }
+            seen
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(60));
+            for (method, path) in REQS {
+                let s = mux
+                    .open(method, path, b"up:22", std::iter::empty(), true)
+                    .expect("a stream");
+                let r = collect_response(&s, true, Duration::from_secs(5)).await;
+                assert!(matches!(r, Ok(r) if r.status == 200));
+            }
+        });
+        let seen = srv.join().unwrap();
+        let fields = |i: usize| -> Vec<(&[u8], &[u8])> {
+            seen[i]
+                .iter()
+                .map(|f| (f.name.as_ref(), f.value.as_ref()))
+                .collect()
+        };
+        let connect = [
+            (&b":method"[..], &b"CONNECT"[..]),
+            (&b":authority"[..], &b"up:22"[..]),
+        ];
+        assert_eq!(fields(0), connect, "a CONNECT with a path");
+        assert_eq!(fields(1), connect, "a CONNECT without a path");
+        assert_eq!(
+            fields(2),
+            [
+                (&b":method"[..], &b"connect"[..]),
+                (&b":scheme"[..], &b"http"[..]),
+                (&b":authority"[..], &b"up:22"[..]),
+                (&b":path"[..], &b"/public/x"[..]),
+            ],
+            "another method"
+        );
     }
 
     /// B-729 の試験: `key` の生きている上流の HTTP/2 接続がこのスレッドのプール（`H2_MUX_POOL`）にあるか

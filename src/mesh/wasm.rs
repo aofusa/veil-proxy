@@ -732,6 +732,11 @@ pub(crate) mod fixture {
     (drop (call $rep (i32.const 0) (i32.const 300) (i32.const 7) (i32.const 320) (i32.const 4)))
     (i32.const 0)";
 
+    /// 要求ヘッダの段で `:method` を `CONNECT` に替える（B-941）
+    pub(crate) const TO_CONNECT: &str = "
+    (drop (call $rep (i32.const 0) (i32.const 300) (i32.const 7) (i32.const 328) (i32.const 7)))
+    (i32.const 0)";
+
     /// 要求ヘッダの段で、本文 [`PLUGIN_BODY`] の 403 のローカル応答を、フィールドとして書けない名前の組（後ろに空白のある
     /// `content-length `・疑似ヘッダの `:status`・`:` を含む `x:y`）と `content-type: application/json` を付けて返す（B-724。
     /// ヘッダの表は [`module`] が 2560 に置く。大きさは [`BAD_HEADERS_LEN`]）
@@ -891,6 +896,7 @@ pub(crate) mod fixture {
   (data (i32.const 300) ":method")
   (data (i32.const 312) "GET")
   (data (i32.const 320) "HEAD")
+  (data (i32.const 328) "CONNECT")
   (data (i32.const 336) "transfer-encoding")
   (data (i32.const 360) "chunked")
   (data (i32.const 368) "upgrade")

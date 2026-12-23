@@ -24,6 +24,31 @@ pub const CONNECTION_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 #[cfg(feature = "mesh")]
 pub static ALLOW_CONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 試験が [`ALLOW_CONNECT`]（プロセス全体の印）を決めて持つ間、同じ印を見るほかの試験を待たせる。捨てると既定（受けない）へ戻す
+#[cfg(all(test, feature = "mesh"))]
+pub(crate) struct AllowConnectForTest {
+    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, feature = "mesh"))]
+impl AllowConnectForTest {
+    pub(crate) fn set(on: bool) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ALLOW_CONNECT.store(on, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            _one_at_a_time: guard,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mesh"))]
+impl Drop for AllowConnectForTest {
+    fn drop(&mut self) {
+        ALLOW_CONNECT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Http2Connection<S> {
     /// TLS ストリーム
     stream: S,
@@ -1402,7 +1427,8 @@ where
     /// リクエストヘッダーを検証 (RFC 7540 Section 8.1.2)
     ///
     /// CONNECT（`:scheme`・`:path` なし、`:authority` 必須。RFC 9113 §8.5）は [`ALLOW_CONNECT`] が立っている
-    /// プロセス（メッシュのデータプレーン。ambient の HBONE を受ける waypoint）でだけ受け付ける。
+    /// プロセス（メッシュのデータプレーン。ambient の HBONE を受ける waypoint）でだけ受け付ける。`:scheme`・`:path` の在る
+    /// CONNECT（`:protocol` なし）は、どのプロセスでも断る（B-941）。
     ///
     /// バリデーション項目:
     /// - ヘッダー名の大文字チェック (8.1.2)
@@ -1613,8 +1639,27 @@ where
                     },
                 ));
             }
-            // 拡張 CONNECT（RFC 8441 §4）: CONNECT だけで、:scheme・:path・:authority がそれぞれ 1 つ要る
-            if protocol_count > 0 {
+            // CONNECT か `:protocol` の在る要求。ほかの要求はこの分岐 1 つだけ（2 つの条件を 1 つの分岐にする）
+            if u8::from(is_connect) | protocol_count != 0 {
+                // 素の CONNECT（RFC 9113 §8.5）は `:method`・`:authority` だけ。B-941: `:scheme`・`:path` の在るものは malformed。
+                // 以前は普通の要求として通し、認可とルートはパスで評価するのに、HTTP/2 の上流へはパスの無い CONNECT
+                // （`:authority` へのトンネルの要求）を送った。正しい形も、受けるのは `ALLOW_CONNECT` のプロセスだけ
+                if protocol_count == 0 {
+                    #[cfg(feature = "mesh")]
+                    if scheme_count == 0
+                        && path_count == 0
+                        && authority_count == 1
+                        && ALLOW_CONNECT.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Ok((false, content_length));
+                    }
+                    return Err(Http2Error::stream_error(
+                        stream_id,
+                        Http2ErrorCode::ProtocolError,
+                        "CONNECT is malformed or not accepted",
+                    ));
+                }
+                // 拡張 CONNECT（RFC 8441 §4）: CONNECT だけで、:scheme・:path・:authority がそれぞれ 1 つ要る
                 if protocol_count > 1
                     || !is_connect
                     || scheme_count != 1
@@ -1629,17 +1674,6 @@ where
                 }
                 return Ok((true, content_length));
             }
-            #[cfg(feature = "mesh")]
-            if is_connect
-                && scheme_count == 0
-                && path_count == 0
-                && authority_count == 1
-                && ALLOW_CONNECT.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Ok((false, content_length));
-            }
-            #[cfg(not(feature = "mesh"))]
-            let _ = is_connect;
             if scheme_count != 1 {
                 return Err(Http2Error::stream_error(
                     stream_id,
@@ -3343,6 +3377,92 @@ mod tests {
             (b":path", b"/"),
         ];
         assert!(matches!(req(get_ok, true), Ok((false, None))));
+    }
+
+    /// B-941: CONNECT の形ごとに検査を通るか。拡張 CONNECT を広告した・しない接続と、素の CONNECT を受ける（Envoy として動く
+    /// メッシュ）・受けない（本体・Linkerd）プロセスの組
+    #[test]
+    fn b941_connect_request_forms() {
+        use crate::http2::hpack::HeaderField as HF;
+        type Fields = &'static [(&'static [u8], &'static [u8])];
+        const PLAIN: Fields = &[(b":method", b"CONNECT"), (b":authority", b"internal:22")];
+        const PATH: Fields = &[
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        const PATH_WITHOUT_AUTHORITY: Fields = &[
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":path", b"/public/x"),
+        ];
+        const ONLY_SCHEME: Fields = &[
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":authority", b"internal:22"),
+        ];
+        const ONLY_PATH: Fields = &[
+            (b":method", b"CONNECT"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        const NO_AUTHORITY: Fields = &[(b":method", b"CONNECT")];
+        const EXTENDED: Fields = &[
+            (b":method", b"CONNECT"),
+            (b":protocol", b"websocket"),
+            (b":scheme", b"https"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        // メソッドは大文字と小文字を区別する（RFC 9110 §9.1）。`connect` は CONNECT でない普通の要求
+        const LOWER: Fields = &[
+            (b":method", b"connect"),
+            (b":scheme", b"https"),
+            (b":path", b"/public/x"),
+            (b":authority", b"internal:22"),
+        ];
+        const LOWER_PLAIN: Fields = &[(b":method", b"connect"), (b":authority", b"internal:22")];
+        // 検査の結果: 通れば拡張 CONNECT か、断れば RST_STREAM のコード（接続のエラーなら落ちる）
+        let check = |fields: Fields, advertised: bool| {
+            let h: Vec<HF> = fields
+                .iter()
+                .map(|(n, v)| HF::new(n.to_vec(), v.to_vec()))
+                .collect();
+            match Http2Connection::<NullIo>::validate_request_headers(&h, 1, false, advertised) {
+                Ok((extended, _)) => Ok(extended),
+                Err(Http2Error::StreamError(id, code, _)) => {
+                    assert_eq!(id, 1);
+                    Err(code)
+                }
+                Err(e) => panic!("not a stream error: {e}"),
+            }
+        };
+        let refused = Err(Http2ErrorCode::ProtocolError);
+        for allow in [false, true] {
+            #[cfg(feature = "mesh")]
+            let _allow = AllowConnectForTest::set(allow);
+            // 素の CONNECT を受けるのは、メッシュの印が立っているときだけ
+            let plain = if allow && cfg!(feature = "mesh") {
+                Ok(false)
+            } else {
+                refused
+            };
+            for advertised in [false, true] {
+                let at = format!("allow={allow} advertised={advertised}");
+                assert_eq!(check(PLAIN, advertised), plain, "{at}");
+                // 以前は `:scheme`・`:path` の両方が在る CONNECT が、普通の要求として通った
+                assert_eq!(check(PATH, advertised), refused, "{at}");
+                assert_eq!(check(PATH_WITHOUT_AUTHORITY, advertised), refused, "{at}");
+                assert_eq!(check(ONLY_SCHEME, advertised), refused, "{at}");
+                assert_eq!(check(ONLY_PATH, advertised), refused, "{at}");
+                assert_eq!(check(NO_AUTHORITY, advertised), refused, "{at}");
+                let extended = if advertised { Ok(true) } else { refused };
+                assert_eq!(check(EXTENDED, advertised), extended, "{at}");
+                assert_eq!(check(LOWER, advertised), Ok(false), "{at}");
+                assert_eq!(check(LOWER_PLAIN, advertised), refused, "{at}");
+            }
+        }
     }
 
     /// 読むと EOF、書いたものは捨てるだけのソケット（フレーム処理の単体テスト用）。
