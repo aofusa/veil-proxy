@@ -508,6 +508,60 @@ fn record_unsuccessful(
     }
 }
 
+/// B-851: 本文のある要求を上流へ送り切れなかった（`try_early` = `Relay::Dead` で本文がある。再送はしない）とき、上流が
+/// 先に書いた応答（413・401 など）があれば中継し、無ければ [`answer_unrelayed`]（502）。上流の接続はプールへ戻さず
+/// （書きかけの本文の接続を次の要求に使わせない）、クライアントの接続は閉じる。応答は通常の中継の関数で返す
+/// （溜める・splice のルートも同じ）。キャッシュへは置かない。応答本文の段を受ける Wasm のモジュールのあるルートは、
+/// この関数が本文の段を呼べないので中継しない（502 のまま）。`is_head` は渡せない（要求は中継の関数へ渡し済み）ので
+/// 偽にする: 本文を持つ HEAD の応答は、見出しを送った後、上流の EOF で閉じる。
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn answer_early_or_unrelayed(
+    mut client_stream: ServerTls,
+    backend_stream: &mut TcpStream,
+    try_early: bool,
+    code: u16,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    security: &SecurityConfig,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+    cache_ctx: Option<&CacheSaveContext>,
+    body_unread: bool,
+) -> Option<(ServerTls, u16, u64, bool)> {
+    #[cfg(feature = "wasm")]
+    let try_early = try_early && !super::compress::wasm_wants_response_body(wasm_modules);
+    if try_early
+        && timeout(
+            crate::pool::EARLY_REPLY_WAIT,
+            backend_stream.readable_confirmed(),
+        )
+        .await
+        .is_ok()
+    {
+        // 未読の本文を残して閉じると RST で応答が消える（[`write_gateway_error`] と同じ）
+        if body_unread {
+            client_stream.defer_body_drain();
+        }
+        if let Relay::Answered(status, total, ..) = transfer_response_with_compression(
+            backend_stream,
+            &mut client_stream,
+            compression,
+            client_encoding,
+            None,
+            security,
+            wasm_modules.clone(),
+            false,
+            true,
+        )
+        .await
+        {
+            return Some((client_stream, status, total, true));
+        }
+    }
+    answer_unrelayed(client_stream, code, cache_ctx, security, body_unread).await
+}
+
 /// 中継がクライアントへ何も書かずに終わった要求に答える。`code` は [`Relay::unrelayed_code`]（[`Relay::Unanswered`] はその
 /// ステータス、[`Relay::Dead`] は 502〈再送しなかった〉、[`Relay::Client`] は [`CLIENT_ENDED`] を足したステータスで
 /// [`answer_client_body_end`] へ）。プールの関数（`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
@@ -891,13 +945,18 @@ pub(super) async fn proxy_http_pooled(
             // 再送しない `Dead` は 502（B-629）、要求の本文がクライアントの側で終わった `Client` は上流の接続を戻さず
             // stale-if-error も返さない（B-627）
             unanswered => {
-                answer_unrelayed(
+                Box::pin(answer_early_or_unrelayed(
                     client_stream,
+                    &mut backend_stream,
+                    matches!(unanswered, Relay::Dead) && (content_length > 0 || is_chunked),
                     unanswered.unrelayed_code(),
-                    cache_ctx.as_deref(),
+                    compression,
+                    client_encoding,
                     security,
+                    &wasm_modules,
+                    cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
-                )
+                ))
                 .await
             }
         };

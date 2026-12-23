@@ -254,17 +254,73 @@ pub(super) async fn proxy_https_pooled(
             // B-602: 応答を書いたかは中継の戻り値で見る（大きさとステータスから推し量らない）。要求の本文がクライアントの側で
             // 終わった `Client` は上流の接続を戻さず stale-if-error も返さない（B-627）
             unanswered => {
-                return super::forward::answer_unrelayed(
+                return Box::pin(answer_early_or_unrelayed_tls(
                     client_stream,
+                    &mut backend_stream,
+                    matches!(unanswered, Relay::Dead) && (content_length > 0 || is_chunked),
                     unanswered.unrelayed_code(),
-                    cache_ctx.as_deref(),
+                    compression,
+                    client_encoding,
                     security,
+                    &wasm_modules,
+                    cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
-                )
+                ))
                 .await;
             }
         }
     }
+}
+
+/// B-851: `forward::answer_early_or_unrelayed` の TLS の上流の版（条件と扱いは同じ）。要求の書き込みは上流から読まないので、
+/// 上流の応答はソケット（か復号済みの未読の平文）にある。
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn answer_early_or_unrelayed_tls(
+    mut client_stream: ServerTls,
+    backend_stream: &mut ClientTls,
+    try_early: bool,
+    code: u16,
+    compression: &CompressionConfig,
+    client_encoding: crate::config::ClientAccept,
+    security: &SecurityConfig,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+    cache_ctx: Option<&CacheSaveContext>,
+    body_unread: bool,
+) -> Option<(ServerTls, u16, u64, bool)> {
+    use crate::runtime::io::BufferedReadState as _;
+    #[cfg(feature = "wasm")]
+    let try_early = try_early && !super::compress::wasm_wants_response_body(wasm_modules);
+    if try_early
+        && (backend_stream.has_buffered_read_data()
+            || timeout(
+                crate::pool::EARLY_REPLY_WAIT,
+                backend_stream.get_ref().readable_confirmed(),
+            )
+            .await
+            .is_ok())
+    {
+        if body_unread {
+            client_stream.defer_body_drain();
+        }
+        if let Relay::Answered(status, total, ..) = transfer_https_response_with_compression(
+            backend_stream,
+            &mut client_stream,
+            compression,
+            client_encoding,
+            security,
+            wasm_modules.clone(),
+            false,
+            true,
+            None,
+        )
+        .await
+        {
+            return Some((client_stream, status, total, true));
+        }
+    }
+    super::forward::answer_unrelayed(client_stream, code, cache_ctx, security, body_unread).await
 }
 
 /// HTTPSリクエストを送信してレスポンスを受信（圧縮対応版）

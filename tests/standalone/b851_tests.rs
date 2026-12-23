@@ -29,6 +29,10 @@ enum Close {
     Linger,
     /// 応答を書き、送信側を閉じ、相手が閉じるまで全部読み捨てる
     Drain,
+    /// 応答を書かずに close（未読の本文が在れば RST）。502 で、上流の失敗に数える
+    Silent,
+    /// `connection: close` を付けない応答を書き、接続を開いたまま本文を読まない（veil の書き込みは時間切れになる）
+    Stall,
 }
 
 impl Close {
@@ -37,6 +41,8 @@ impl Close {
             Close::Rst => "rst",
             Close::Linger => "linger",
             Close::Drain => "drain",
+            Close::Silent => "silent",
+            Close::Stall => "stall",
         }
     }
 }
@@ -119,14 +125,25 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
     let close = match parts.next() {
         Some("linger") => Close::Linger,
         Some("drain") => Close::Drain,
+        Some("silent") => Close::Silent,
+        Some("stall") => Close::Stall,
         _ => Close::Rst,
     };
     let mut tmp = vec![0u8; 4096];
     if status == 413 && !matches!(up.stream().read(&mut tmp), Ok(n) if n > 0) {
         return;
     }
-    let reply =
-        format!("HTTP/1.1 {status} Early\r\nContent-Length: 5\r\nConnection: close\r\n\r\nearly");
+    if close == Close::Silent {
+        drop(up);
+        flags.lock().unwrap().insert(case);
+        return;
+    }
+    let connection = if close == Close::Stall {
+        ""
+    } else {
+        "Connection: close\r\n"
+    };
+    let reply = format!("HTTP/1.1 {status} Early\r\nContent-Length: 5\r\n{connection}\r\nearly");
     if up
         .stream()
         .write_all(reply.as_bytes())
@@ -150,6 +167,11 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
                     _ => break,
                 }
             }
+        }
+        Close::Silent => {}
+        Close::Stall => {
+            flags.lock().unwrap().insert(case);
+            std::thread::sleep(Duration::from_secs(150));
         }
         Close::Drain => {
             up.shutdown_write();
@@ -202,6 +224,8 @@ async fn h1_request(
     path: String,
     case: String,
     flags: Flags,
+    rest: usize,
+    expect_close: bool,
 ) -> Result<(u16, String), String> {
     let port = if kind.client_tls {
         ports.tls
@@ -227,7 +251,7 @@ async fn h1_request(
     let framing = if kind.chunked {
         "Transfer-Encoding: chunked".to_string()
     } else {
-        format!("Content-Length: {}", FIRST + REST)
+        format!("Content-Length: {}", FIRST + rest)
     };
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\n{}{framing}\r\n\r\n",
@@ -252,7 +276,7 @@ async fn h1_request(
         }
         wait_flag(&flags, &case).await;
         let block = frame(64 * 1024);
-        for _ in 0..REST / (64 * 1024) {
+        for _ in 0..rest / (64 * 1024) {
             if wr.write_all(&block).await.is_err() {
                 return wr;
             }
@@ -265,7 +289,8 @@ async fn h1_request(
     });
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
-    let result = tokio::time::timeout(Duration::from_secs(45), async {
+    // veil の期限（書き込み 30 秒）より十分に長く待つ
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
@@ -292,7 +317,26 @@ async fn h1_request(
         }
     })
     .await
-    .unwrap_or_else(|_| Err("no response in 45 s".to_string()));
+    .unwrap_or_else(|_| Err("no response in 90 s".to_string()));
+    // 応答の後、veil はクライアントの接続を閉じる（本文の残りを次の要求として読まない）
+    let result = match result {
+        Ok(response) if expect_close => {
+            let closed = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match rd.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return Ok(()),
+                        Ok(n) => {
+                            return Err(format!("{n} more bytes after the response {response:?}"))
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err(format!("not closed after the response {response:?}")));
+            closed.map(|()| response)
+        }
+        other => other,
+    };
     writer.abort();
     result
 }
@@ -335,19 +379,20 @@ async fn h2_post(
     result
 }
 
-/// 経路 × (ステータス, 閉じ方) を順に試し、全部の行の表を作る。応答が中継されない・上流の失敗に数えた・上流が 2 回
-/// 受けた行があれば、表を出して落ちる
-fn run_matrix(kinds: &[Kind], cases: &[(u16, Close)], ktls: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let (cert, key) = write_self_signed(dir.path());
-    let ports = Ports::alloc();
-    let flags: Flags = Arc::default();
-    let hits: Hits = Arc::default();
-    let up = spawn_early_upstream(None, flags.clone(), hits.clone());
-    let (tls_config, ca) = upstream_tls_server_config(dir.path());
-    let tls_up = spawn_early_upstream(Some(tls_config), flags.clone(), hits.clone());
-
-    let mut listeners = listeners_toml(ports, &cert, &key);
+/// 経路 × (ステータス, 閉じ方) の 1 行ごとに、別のグループ `b851u<N>` とルート `/u<N>/*` を持つ設定と、行の一覧
+#[allow(clippy::too_many_arguments)]
+fn matrix_config(
+    ports: Ports,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    up: u16,
+    tls_up: u16,
+    ca: &std::path::Path,
+    kinds: &[Kind],
+    cases: &[(u16, Close)],
+    ktls: bool,
+) -> (String, Vec<(Kind, u16, Close)>) {
+    let mut listeners = listeners_toml(ports, cert, key);
     if ktls {
         listeners = listeners.replace(
             "ktls_enabled = false",
@@ -362,7 +407,7 @@ fn run_matrix(kinds: &[Kind], cases: &[(u16, Close)], ktls: bool) {
             let server = if kind.upstream_tls {
                 format!(
                     "servers = [\"https://127.0.0.1:{tls_up}\"]\ntls_ca = \"{}\"",
-                    tp(&ca)
+                    tp(ca)
                 )
             } else {
                 format!("servers = [\"http://127.0.0.1:{up}\"]")
@@ -389,6 +434,22 @@ max_chunked_body_size = 268435456
             rows.push((*kind, status, close));
         }
     }
+    (config, rows)
+}
+
+/// 経路 × (ステータス, 閉じ方) を順に試し、全部の行の表を作る。応答が中継されない・上流の失敗に数えた・上流が 2 回
+/// 受けた行があれば、表を出して落ちる
+fn run_matrix(kinds: &[Kind], cases: &[(u16, Close)], ktls: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let flags: Flags = Arc::default();
+    let hits: Hits = Arc::default();
+    let up = spawn_early_upstream(None, flags.clone(), hits.clone());
+    let (tls_config, ca) = upstream_tls_server_config(dir.path());
+    let tls_up = spawn_early_upstream(Some(tls_config), flags.clone(), hits.clone());
+
+    let (config, rows) = matrix_config(ports, &cert, &key, up, tls_up, &ca, kinds, cases, ktls);
     let veil = spawn_config(dir.path(), ports, &config);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -403,7 +464,7 @@ max_chunked_body_size = 268435456
             if kind.h2 {
                 h2_post(ports, path, case, flags).await
             } else {
-                h1_request(kind, ports, path, case, flags).await
+                h1_request(kind, ports, path, case, flags, REST, close != Close::Drain).await
             }
         });
         results.push(got);
@@ -424,7 +485,12 @@ max_chunked_body_size = 268435456
             .iter()
             .filter(|p| p.contains(&case))
             .count();
-        let ok = matches!(got, Ok((s, b)) if s == status && b == "early") && !opened && seen == 1;
+        let ok = if *close == Close::Silent {
+            // 応答が無ければ今のとおり 502 で、上流の失敗に数える
+            matches!(got, Ok((502, _))) && opened && seen == 1
+        } else {
+            matches!(got, Ok((s, b)) if s == status && b == "early") && !opened && seen == 1
+        };
         bad += usize::from(!ok);
         table.push_str(&format!(
             "{} | {} | {status} {} | client={got:?} counted_as_failure={opened} upstream_requests={seen}\n",
@@ -629,5 +695,189 @@ max_request_body_size = 268435456
     assert!(
         !metrics.contains("veil_circuit_breaker_open_total{upstream=\"b851c\"}"),
         "{metrics}"
+    );
+}
+
+/// 上流が本文の途中で応答せずに切る（RST）形は、今のとおり 502 で、上流の失敗に数える
+#[test]
+fn b851_upstream_that_closes_without_a_response_is_still_502() {
+    let mut kinds = h1_kinds();
+    kinds.extend(h2_kinds());
+    run_matrix(&kinds, &[(413, Close::Silent)], false);
+}
+
+/// 上流が `connection: close` の無い早い応答を書いて、接続を閉じずに本文を読まない形: veil の書き込みが時間切れ（30 秒）に
+/// なった後で応答を中継し、書きかけの本文を持つ上流の接続は使い回さない（次の要求は新しい接続で 200）
+#[test]
+fn b851_early_response_connection_is_not_reused() {
+    let kinds = [
+        PLAIN,
+        Kind {
+            name: "h1 plain -> https",
+            upstream_tls: true,
+            ..PLAIN
+        },
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let flags: Flags = Arc::default();
+    let hits: Hits = Arc::default();
+    let up = spawn_early_upstream(None, flags.clone(), hits.clone());
+    let (tls_config, ca) = upstream_tls_server_config(dir.path());
+    let tls_up = spawn_early_upstream(Some(tls_config), flags.clone(), hits.clone());
+    let (config, _) = matrix_config(
+        ports,
+        &cert,
+        &key,
+        up,
+        tls_up,
+        &ca,
+        &kinds,
+        &[(413, Close::Stall)],
+        false,
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // ループバックのバッファを確実に超える大きさ（書けなくなるまで送る）
+    let request = |i: usize| {
+        h1_request(
+            kinds[i],
+            ports,
+            format!("/u{i}/case{i}x-413-stall"),
+            format!("case{i}x"),
+            flags.clone(),
+            128 * 1024 * 1024,
+            false,
+        )
+    };
+    let got = rt.block_on(async { tokio::join!(request(0), request(1)) });
+    for (i, got) in [got.0, got.1].into_iter().enumerate() {
+        assert_eq!(
+            got,
+            Ok((413, "early".to_string())),
+            "{}: {}",
+            kinds[i].name,
+            veil.log()
+        );
+        let next = http1_get(ports.clear, &format!("/u{i}/case{i}y-200-rst")).unwrap();
+        assert_eq!(next.status, 200, "{}: {}", kinds[i].name, veil.log());
+    }
+}
+
+/// HTTP/2 の下流が受けるフレーム: 応答は END_STREAM まで届き、本文を送り切っていないストリームは、その後の
+/// RST_STREAM(NO_ERROR) で送信を止められる（RFC 9113 8.1）
+#[test]
+fn b851_h2_client_frames_end_stream_then_rst_no_error() {
+    const DATA: u8 = 0;
+    const HEADERS: u8 = 1;
+    const RST_STREAM: u8 = 3;
+    const SETTINGS: u8 = 4;
+    fn frame(out: &mut Vec<u8>, ty: u8, flags: u8, stream: u32, payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.push(ty);
+        out.push(flags);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let flags: Flags = Arc::default();
+    let hits: Hits = Arc::default();
+    let up = spawn_early_upstream(None, flags.clone(), hits.clone());
+    let (tls_config, ca) = upstream_tls_server_config(dir.path());
+    let tls_up = spawn_early_upstream(Some(tls_config), flags.clone(), hits.clone());
+    let (config, _) = matrix_config(
+        ports,
+        &cert,
+        &key,
+        up,
+        tls_up,
+        &ca,
+        &h2_kinds(),
+        &[(413, Close::Rst)],
+        false,
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+
+    let tcp = connect(ports.tls).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(tls_client_config(b"h2")), name).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let path = b"/u0/case0x-413-rst";
+    // :method POST・:scheme https・:path・:authority（索引なしのリテラル）
+    let mut block = vec![0x83, 0x87, 0x04, path.len() as u8];
+    block.extend_from_slice(path);
+    block.extend_from_slice(&[0x01, 9]);
+    block.extend_from_slice(b"localhost");
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, SETTINGS, 0, 0, &[]);
+    frame(&mut out, HEADERS, 0x4, 1, &block);
+    frame(&mut out, DATA, 0, 1, &[b'a'; 16 * 1024]);
+    tls.write_all(&out).unwrap();
+    tls.flush().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(30), || flags
+            .lock()
+            .unwrap()
+            .contains("case0x")),
+        "{}",
+        veil.log()
+    );
+    out.clear();
+    for _ in 0..2 {
+        frame(&mut out, DATA, 0, 1, &[b'a'; 8 * 1024]);
+    }
+    tls.write_all(&out).unwrap();
+    tls.flush().unwrap();
+
+    // ストリーム 1 の（種類, フラグの END_STREAM, 本文か誤りコード）
+    let mut seen: Vec<(u8, bool, Vec<u8>)> = Vec::new();
+    loop {
+        let mut head = [0u8; 9];
+        if let Err(e) = tls.read_exact(&mut head) {
+            panic!("{e} after {seen:?}\n{}", veil.log());
+        }
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let (ty, fl) = (head[3], head[4]);
+        let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+        let mut payload = vec![0u8; len];
+        tls.read_exact(&mut payload).unwrap();
+        if ty == SETTINGS && fl & 0x1 == 0 {
+            let mut ack = Vec::new();
+            frame(&mut ack, SETTINGS, 0x1, 0, &[]);
+            let _ = tls.write_all(&ack).and_then(|()| tls.flush());
+        }
+        if stream != 1 || !matches!(ty, DATA | HEADERS | RST_STREAM) {
+            continue;
+        }
+        let end = ty != RST_STREAM && fl & 0x1 != 0;
+        if ty == HEADERS {
+            payload.clear();
+        }
+        seen.push((ty, end, payload));
+        if ty == RST_STREAM {
+            break;
+        }
+    }
+    let body: Vec<u8> = seen
+        .iter()
+        .filter(|f| f.0 == DATA)
+        .flat_map(|f| f.2.clone())
+        .collect();
+    let ended = seen.iter().position(|f| f.1);
+    assert!(
+        seen.first().is_some_and(|f| f.0 == HEADERS)
+            && body == b"early"
+            && ended == Some(seen.len() - 2)
+            && seen.last().is_some_and(|f| f.2 == [0, 0, 0, 0]),
+        "stream 1 frames (type, END_STREAM, payload): {seen:?}\n{}",
+        veil.log()
     );
 }
