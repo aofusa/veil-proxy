@@ -8516,6 +8516,21 @@ mod tests {
         hp.h.insert_proxy_stream(sid, ps);
     }
 
+    /// `sid` のファイルの読みを offload へ出していれば（ページキャッシュに無い塊。Linux 以外では全部）、終わるまで待つ
+    #[cfg(unix)]
+    async fn f408_settle(hp: &HandlerPair, sid: u64) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while hp
+            .h
+            .proxy_streams
+            .get(&sid)
+            .is_some_and(|ps| ps.body_pending.waits_for_disk())
+        {
+            assert!(Instant::now() < deadline, "the read did not finish");
+            crate::runtime::yield_now().await;
+        }
+    }
+
     /// (このワーカーが offload へ出している読み, 空きを待つタスク)
     #[cfg(unix)]
     fn f408_slots() -> (usize, usize) {
@@ -8642,8 +8657,7 @@ mod tests {
                     let before = hp.h.send_progress;
                     hp.turn();
                     hp.pump();
-                    // offload の読み（Linux 以外）を進める
-                    crate::runtime::yield_now().await;
+                    f408_settle(&hp, sid).await;
                     if hp.h.send_progress == before {
                         empty += 1;
                         break;
@@ -8707,7 +8721,7 @@ mod tests {
             // 5 回目の 3 個を落とし、続きの ACK で落ちたと分かるまで回す
             for lose in [0, 0, 0, 0, 3, 0, 0] {
                 hp.turn();
-                crate::runtime::yield_now().await;
+                f408_settle(&hp, big).await;
                 hp.turn();
                 flight(&mut hp, lose);
                 receive(&mut hp, &mut got);
@@ -8728,10 +8742,10 @@ mod tests {
             while !got.get(&small).is_some_and(|g| g.1) {
                 assert!(Instant::now() < deadline, "timed out: {got:?}");
                 hp.turn();
+                f408_settle(&hp, big).await;
+                hp.turn();
                 flight(&mut hp, 0);
                 receive(&mut hp, &mut got);
-                // offload の読み（Linux 以外）を進める
-                crate::runtime::yield_now().await;
             }
             assert_eq!(got[&small].0, 5);
             assert!(
