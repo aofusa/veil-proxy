@@ -2106,21 +2106,14 @@ async fn h2_wasm_filter_response(
 }
 
 /// 応答ヘッダの段のローカルレスポンスを元の応答の代わりに送る（B-300）。戻り値 `(status, body_len)`。
-#[cfg(feature = "http2")]
+/// `wasm` の無いビルドは `HeadLocal` が値の無い型なので、呼び出し側が `match local {}` で受ける（B-895）。
+#[cfg(all(feature = "http2", feature = "wasm"))]
 pub(super) async fn h2_emit_head_local(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
     notify: &crate::stream_channel::Notify,
     local: super::sendfile::HeadLocal,
 ) -> (u16, u64) {
-    #[cfg(feature = "wasm")]
-    {
-        h2_emit_wasm_local_response(resp_tx, notify, local).await
-    }
-    #[cfg(not(feature = "wasm"))]
-    {
-        let _ = (resp_tx, notify);
-        match local {}
-    }
+    h2_emit_wasm_local_response(resp_tx, notify, local).await
 }
 
 /// 完結した（頭+本体一括の）レスポンスをメッセージ化して送る。戻り値 `(status, body_len)`。
@@ -4137,7 +4130,11 @@ pub(super) async fn h2_emit_upstream_response(
         .await
         {
             Ok(h) => h,
+            #[cfg(feature = "wasm")]
             Err(local) => return h2_emit_head_local(resp_tx, notify, local).await,
+            // `wasm` の無いビルドの `HeadLocal` は値の無い型（B-895）
+            #[cfg(not(feature = "wasm"))]
+            Err(local) => match local {},
         }
     };
 
@@ -4586,10 +4583,13 @@ where
                 {
                     Ok(h) => h,
                     // 上流の本文は読まないので上流の接続は戻さない（B-300）
+                    #[cfg(feature = "wasm")]
                     Err(local) => {
                         let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                         return (s, sz, false);
                     }
+                    #[cfg(not(feature = "wasm"))]
+                    Err(local) => match local {},
                 };
                 // 閉じるまでの本文は保存しない（HTTP/1.1 と同じ）
                 let mut cache = if until_close { None } else { cache };
@@ -4651,10 +4651,13 @@ where
             .await
             {
                 Ok(h) => h,
+                #[cfg(feature = "wasm")]
                 Err(local) => {
                     let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                     return (s, sz, false);
                 }
+                #[cfg(not(feature = "wasm"))]
+                Err(local) => match local {},
             };
             if let Some(ctx) = cache.as_deref_mut() {
                 h2_capture_h1_head(ctx, resp.headers, status);
@@ -4807,10 +4810,13 @@ where
         {
             Ok(h) => h,
             // 本文は読み切っている
+            #[cfg(feature = "wasm")]
             Err(local) => {
                 let (s, sz) = h2_emit_head_local(resp_tx, notify, local).await;
                 return (s, sz, backend_reusable && !parsed.is_connection_close);
             }
+            #[cfg(not(feature = "wasm"))]
+            Err(local) => match local {},
         };
         let (status2, sent) =
             h2_emit_full(resp_tx, notify, status, headers, Bytes::from(response_body)).await;

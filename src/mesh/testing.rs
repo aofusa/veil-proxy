@@ -639,7 +639,8 @@ pub(crate) async fn h1_exchange(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> V
 }
 
 /// [`h1_exchange`] と同じだが、最後の応答の後にクライアントは閉じず、メッシュが閉じるのを待つ（10 秒閉じなければ落ちる。
-/// 応答の後に閉じる接続の試験。B-736）
+/// 応答の後に閉じる接続の試験。B-736）。使う試験は Wasm のフィルタのものだけ
+#[cfg(feature = "wasm")]
 pub(crate) async fn h1_exchange_closed(ctx: &Arc<ConnCtx>, reqs: &[&'static [u8]]) -> Vec<H1Resp> {
     exchange(ctx, reqs, false).await
 }
