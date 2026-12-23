@@ -57,8 +57,9 @@ pub trait RelayIo {
     /// （NewSessionTicket 等）だけのことがある。誤りの前に復号した平文は [`Self::pending_read`] に残る
     fn fill_ready(&mut self) -> io::Result<bool>;
 
-    /// 待たずに 1 回読む。`buf` はプールのバッファ（中身は読まない）で、読めたら長さを読んだ分にして返す。`Ok(0)` は
-    /// 相手の終わり、読むものが無ければ `WouldBlock`
+    /// 待たずに 1 回読む。`buf` はプールのバッファで、長さは容量いっぱいのまま。先頭から返したバイト数だけが読んだデータで、
+    /// その後ろは前の接続のデータかもしれない（切り詰めは呼び出し側）。`Ok(0)` は相手の終わり、読むものが無ければ
+    /// `WouldBlock`
     fn read_now(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>>;
 
     /// ユーザー空間の TLS なら、`plain` を受け取れる分だけ暗号化して送信待ちに積み、受け取った長さを返す。平文と kTLS
@@ -119,13 +120,10 @@ fn poll_tls_flush<D>(
 }
 
 /// 平文か kTLS（カーネルが復号する）のソケットから、待たずに 1 回、バッファへ直接読む
-fn read_socket_now(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<usize> {
+fn read_socket_now(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         match crate::pool::recv_now(fd, buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                return Ok(n);
-            }
+            Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // kTLS: 平文以外のレコード（NewSessionTicket・close_notify）では EIO になる（B-259）。読み捨てた後に続きが
             // あれば、次の可読の待ちがすぐ終わる
@@ -397,7 +395,7 @@ async fn one_way<R: RelayIo, W: RelayIo>(
                 }
             }
         }
-        let (res, buf) = from.borrow_mut().read_now(buf_get().into_pool_vec());
+        let (res, mut buf) = from.borrow_mut().read_now(buf_get().into_pool_vec());
         let n = match res {
             Ok(n) => n,
             Err(e) => {
@@ -413,6 +411,8 @@ async fn one_way<R: RelayIo, W: RelayIo>(
             break;
         }
         progressed.set(true);
+        // プールのバッファの残り（前の接続のデータ）を書かない。`Vec` の `set_init` は長さを縮めない
+        buf.truncate(n);
         let (res, buf) = write_to(to, buf, progressed).await;
         buf_put_vec(buf);
         if res.is_err() {
@@ -718,8 +718,7 @@ mod tests {
                 return (Ok(0), buf);
             }
             self.reads += 1;
-            buf.clear();
-            buf.resize(1024, b'f');
+            buf[..1024].fill(b'f');
             (Ok(1024), buf)
         }
         fn encrypt(&mut self, plain: &[u8]) -> Option<io::Result<usize>> {
@@ -1130,7 +1129,7 @@ mod tests {
         record
     }
 
-    /// B-873: 下流（TLS）が壊れたレコードを 1 つ送って黙っても、中継は閉じる。上流の応答は始めから届いている
+    /// B-873: 下流（TLS）が壊れたレコードを 1 つ送って黙っても、中継は（無通信の期限を待たずに）閉じる。上流の応答は始めから届いている
     #[test]
     fn b873_a_broken_downstream_record_does_not_hold_the_relay() {
         if skip() {
@@ -1144,7 +1143,7 @@ mod tests {
         let closed = crate::runtime::block_on(async move {
             let mut a = super::super::server::DownStream::for_test(a_ours, server);
             let mut b = b_ours;
-            let closed = crate::runtime::time::timeout(GIVE_UP, relay(&mut a, &mut b, IDLE))
+            let closed = crate::runtime::time::timeout(GIVE_UP, relay(&mut a, &mut b, GIVE_UP * 2))
                 .await
                 .is_ok();
             // 閉じる前に見る（閉じるときの close_notify・警告を、応答と取り違えない）
@@ -1154,10 +1153,7 @@ mod tests {
             closed
         });
         drop(up);
-        assert!(
-            closed,
-            "the relay was still open after {GIVE_UP:?} with idle_timeout {IDLE:?}"
-        );
+        assert!(closed, "the relay was still open after {GIVE_UP:?}");
     }
 
     /// B-873: 上流（TLS）が壊れたレコードを 1 つ送って黙っても、中継は閉じる
@@ -1174,15 +1170,12 @@ mod tests {
             let mut a = a_ours;
             let tls = super::super::upstream::ClientTls::for_test(b_ours, client);
             let mut b = super::super::upstream::UpIo::Tls(Box::new(tls));
-            crate::runtime::time::timeout(GIVE_UP, relay(&mut a, &mut b, IDLE))
+            crate::runtime::time::timeout(GIVE_UP, relay(&mut a, &mut b, GIVE_UP * 2))
                 .await
                 .is_ok()
         });
         drop((app, up_sock));
-        assert!(
-            closed,
-            "the relay was still open after {GIVE_UP:?} with idle_timeout {IDLE:?}"
-        );
+        assert!(closed, "the relay was still open after {GIVE_UP:?}");
     }
 
     /// B-873: 壊れたレコードの前に届いた平文は、閉じる前に上流へ渡る
