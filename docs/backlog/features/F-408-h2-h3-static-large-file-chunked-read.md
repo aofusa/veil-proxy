@@ -50,11 +50,20 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 - **Wasm**: 静的配信には応答本文の段が無い（見出しの段だけ）ので、例外は無い。
 - **kTLS**: 塊は中継の応答と同じ書き込みの経路を通る（kTLS のための分岐は無い。kTLS での試験はしていない）。
 
+### 残っていること
+
+- 止まった静的配信 1 本は約 19 KiB の RSS を使う（本文ではない）。内訳は未計測（`-Zprint-type-sizes` で見る）。
+- 窓を 4〜32 KiB ずつ返すクライアントでは読みもその量ごとになる。offload の環境（BSD・macOS・Windows・`RWF_NOWAIT` の効かない
+  ファイルシステム）での往復の数は計測で判断する。
+- 許しの後に SETTINGS で窓を縮めたストリームは、送れない状態の期限（約 30 秒）まで 2 枠の 1 つを握る（自分の接続だけ）。
+- 上の E2E は Linux だけで走る（`/proc` を読む）。Linux 以外の offload の道を通る E2E は無い。
+
 ### 試験
 
 - `tests/standalone/b893_static_large_file_tests.rs`: HTTP/2 の 4 本が緑。HTTP/3 の 3 本は第 2 段まで `#[ignore]`。
 - `tests/standalone/f408_h2_static_streaming_tests.rs`: 中身（0 バイト〜64 MiB・キャッシュの上限の前後）・範囲・条件付き・HEAD・index・
   兄弟・その場の圧縮・途中の切り詰め・読まないクライアントの後始末・リセット・止まった 64 本と 256 本のメモリ・1 バイトずつの窓・隣のストリーム
-  （窓は最大）。
-- 単体: `f408_pull_buffers_are_reused_once_the_body_is_dropped`・`f408_waiting_for_credit_ends_when_the_receiver_goes_away`・
+  （窓は最大）・途切れない中継の隣（両方の窓 64 KiB）。同じワーカーの別の接続の待ちは `b816_download_h2_file_…`（中央値も見る）。
+- 単体: `f408_reads_of_reset_streams_count_until_they_finish`・`f408_trim_write_buf_releases_only_large_empty_buffers`・
+  `f408_pull_buffers_are_reused_once_the_body_is_dropped`・`f408_waiting_for_credit_ends_when_the_receiver_goes_away`・
   `f408_read_mode_boundaries`・`f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_chunk_at_returns_the_exact_range`。
