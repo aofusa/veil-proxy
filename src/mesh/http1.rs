@@ -459,7 +459,6 @@ fn scan_request_headers(
 #[inline(never)]
 async fn discard_until_closed<S: AsyncReadRent + super::tcp::CloseWrite>(io: &mut S) {
     let drain = async {
-        io.close_write().await;
         // close_notify を送った後のユーザー空間の TLS は、復号せずにソケットを直に読む（B-687）
         if let Some(socket) = io.socket_under_user_space_tls() {
             discard_all(socket).await;
