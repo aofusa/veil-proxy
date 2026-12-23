@@ -811,13 +811,52 @@ mod h2_upload {
 
     type Upstream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
 
-    /// フレームを 1 つ読み、(種別, フラグ, ストリーム) を返す
-    fn next(s: &mut Upstream) -> std::io::Result<(u8, u8, u32)> {
+    /// フレームを 1 つ読み、(種別, フラグ, ストリーム, 中身) を返す
+    fn next(s: &mut impl Read) -> std::io::Result<(u8, u8, u32, Vec<u8>)> {
         let mut h = [0u8; 9];
         s.read_exact(&mut h)?;
         let mut payload = vec![0u8; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
         s.read_exact(&mut payload)?;
-        Ok((h[3], h[4], u32::from_be_bytes([h[5], h[6], h[7], h[8]])))
+        let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]);
+        Ok((h[3], h[4], stream, payload))
+    }
+
+    /// h2c で [`BODY`] バイトを POST し、200 なら真。veil の受信のウィンドウは本文より大きい設定なので、流量制御を待たずに
+    /// 送り切る（待つと、溜める段だけで 30 秒掛かった）
+    fn post(port: u16) -> std::io::Result<bool> {
+        let mut s = connect_local(port, Duration::from_secs(5))?;
+        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.set_write_timeout(Some(Duration::from_secs(60)))?;
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        frame(&mut out, 4, 0, 0, b"");
+        s.write_all(&out)?;
+        // SETTINGS（ストリームのウィンドウ）の後の、接続のウィンドウの WINDOW_UPDATE まで読む
+        while next(&mut s)?.0 != 8 {}
+        out.clear();
+        frame(&mut out, 4, 1, 0, b"");
+        // HPACK: `:method: POST`・`:scheme: http`・`:path: /up`・`:authority: localhost`
+        let block = b"\x83\x86\x04\x03/up\x01\x09localhost";
+        frame(&mut out, 1, 0x4, 1, block);
+        s.write_all(&out)?;
+        const FRAME: usize = 16 * 1024;
+        const BATCH: usize = 64;
+        out.clear();
+        for _ in 0..BATCH {
+            frame(&mut out, 0, 0, 1, &[b'x'; FRAME]);
+        }
+        for _ in 0..BODY / (BATCH * FRAME) {
+            s.write_all(&out)?;
+        }
+        out.clear();
+        frame(&mut out, 0, 1, 1, b"");
+        s.write_all(&out)?;
+        loop {
+            let (kind, _, _, payload) = next(&mut s)?;
+            if kind == 1 {
+                // HPACK: `:status: 200`
+                return Ok(payload.first() == Some(&0x88));
+            }
+        }
     }
 
     fn send(s: &mut Upstream, plain: &[u8]) -> std::io::Result<()> {
@@ -846,7 +885,7 @@ mod h2_upload {
         let accepted = Instant::now();
         let (mut waiting, mut heads) = (Vec::new(), Vec::new());
         while waiting.len() < BODIES {
-            let (kind, flags, stream) = next(&mut s)?;
+            let (kind, flags, stream, _) = next(&mut s)?;
             if kind != 1 {
                 continue;
             }
@@ -929,6 +968,9 @@ mod h2_upload {
 [upstreams."sink"]
 servers = [{{ url = "https://127.0.0.1:{upstream}", http2 = "on" }}]
 tls_ca = "{ca}"
+[http2]
+initial_window_size = {window}
+connection_window_size = {window}
 {PING_ROUTE}
 [[route]]
 [route.conditions]
@@ -943,6 +985,7 @@ client_body_timeout_secs = 600
 mode = "full"
 "#,
             ca = tp(&ca),
+            window = 2 * BODY,
         ));
         let veil = spawn_config(dir.path(), ports, &config);
         let on = ProbeOn::Clear(ports.clear);
@@ -956,14 +999,10 @@ mode = "full"
                 let warm = h2c_get(ports.clear, "/up").0;
                 let warmed = start.elapsed();
                 let posts: Vec<_> = (0..BODIES)
-                    .map(|_| {
-                        std::thread::spawn(move || {
-                            h2c_post(ports.clear, "/up", BODY, Duration::from_secs(120))
-                        })
-                    })
+                    .map(|_| std::thread::spawn(move || post(ports.clear)))
                     .collect();
                 let got: Vec<_> = posts.into_iter().map(|t| t.join().unwrap()).collect();
-                if warm != 200 || got.iter().any(|s| *s != Some(200)) {
+                if warm != 200 || !got.iter().all(|r| matches!(r, Ok(true))) {
                     result = Err(std::io::Error::other(format!("{warm} {got:?}")));
                 }
                 let _ = writeln!(
