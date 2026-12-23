@@ -3230,6 +3230,33 @@ mod tests {
         );
     }
 
+    /// B-816: 協調の予算を使い切った poll の中でも、ユーザー空間の TLS の上流の `try_read`（1 回だけ poll して終える）は
+    /// 誤りにならない（`Pending` を返すと、接続が誤りで落ちて読み取りのバッファを失う）
+    #[cfg(veil_rt_reactor)]
+    #[test]
+    fn b816_try_read_never_pends_when_the_budget_is_spent() {
+        use crate::pool::idle_tls_test_util as util;
+        // 何も届いていない場合と、平文の出ないレコード（NewSessionTicket）だけが届いている場合
+        for sent in [util::Sent::Nothing, util::Sent::Tickets] {
+            let p = util::prepare(sent);
+            let upstream = p.upstream;
+            let (ours, client) = (p.ours, p.client);
+            run(async move {
+                let mut io = crate::pool::ClientTls::for_test(ours, client);
+                poll_fn(|cx| {
+                    while crate::runtime::executor::coop_proceed(cx) {}
+                    let (res, buf) = MuxIo::try_read(&mut io, Vec::with_capacity(4096));
+                    let err = res.expect_err("the upstream sent no application data");
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+                    assert!(buf.capacity() >= 4096, "the buffer was lost");
+                    Poll::Ready(())
+                })
+                .await;
+            });
+            drop(upstream);
+        }
+    }
+
     /// B-771: 上流が応答を送った後の、接続の終え方
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum End {

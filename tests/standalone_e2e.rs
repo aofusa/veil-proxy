@@ -5548,3 +5548,8 @@ path = "{www}"
     let status = veil.0.wait().unwrap();
     assert!(status.success(), "exit status after SIGTERM: {status:?}");
 }
+
+// B-816: ユーザー空間の TLS の HTTP/2 で相手が送り続ける間、同じワーカーのほかの接続が進む
+#[cfg(all(feature = "http2", feature = "http3"))]
+#[path = "standalone/coop_budget_tests.rs"]
+mod coop_budget_tests;

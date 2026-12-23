@@ -251,6 +251,42 @@ impl TlsWriteSink for rustls::ClientConnection {
     }
 }
 
+/// ユーザー空間の TLS の `read_plaintext` の形（定数引数 `MODE`）: 1 回だけ poll して終える読み取り（`try_read`）。
+/// 協調の予算を数えず、`Pending` を返さない（`read_at_once` が頼っている。B-816）
+pub(crate) const READ_TRY: u8 = 0;
+/// `read_ready`（平文が出なければ `WouldBlock`。B-769）。reactor は生の `read(2)` の前に予算を数える。io_uring は数えないので
+/// [`READ_TRY`] と同じ値（実体を増やさない）
+pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
+/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
+pub(crate) const READ_WAIT: u8 = 2;
+
+/// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
+/// 読み書きが `ReadFuture`・`WriteFuture` で数えるのと同じ。使い切っていれば、自分を起こして 1 度 `Pending` を返す（まだ何も
+/// していないので、失うものは無い）。数えないと、相手が途切れずに送る間、タスクが 1 度も `Pending` を返さない。1 回だけ
+/// poll して終える読み取り（`read_at_once`）の中からは呼ばない
+///
+/// `async fn` にしない: 呼ぶ所が 2 つ以上あるとフューチャの `poll` が展開されず（`#[inline]` は生成される `poll` に届かない）、
+/// 1 回ごとに呼び出しと状態の分岐の命令が掛かる（`proxy::h1` の `drain_loop!` の文書。B-612）
+#[cfg(veil_rt_reactor)]
+pub(crate) struct CoopTick;
+
+#[cfg(veil_rt_reactor)]
+impl std::future::Future for CoopTick {
+    type Output = ();
+
+    #[inline(always)]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if crate::runtime::executor::coop_proceed(cx) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
 // ====================
 // flush_tls_writev
 // ====================
@@ -273,6 +309,10 @@ pub(crate) async fn flush_tls_writev(
     conn: &mut impl TlsWriteSink,
 ) -> io::Result<()> {
     while conn.sink_wants_write() {
+        // B-816: 生の `writev(2)` 1 回ごとに数える（相手が遅れずに読む間は `WouldBlock` が来ず、大きな応答の間ずっと
+        // `Pending` を返さない）
+        #[cfg(veil_rt_reactor)]
+        CoopTick.await;
         let mut w = FdVectoredWriter::new(stream.as_raw_fd());
         match conn.sink_write_tls(&mut w) {
             Ok(0) => break,
@@ -354,6 +394,12 @@ impl ClientTlsWrite {
                             break;
                         }
                     }
+                }
+                // B-816: [`flush_tls_writev`] と同じく、`writev(2)` 1 回ごとに数える。使い切った時は自分を起こし済みで、
+                // 残りは rustls に在るので次の poll が続きから書く
+                #[cfg(veil_rt_reactor)]
+                if !crate::runtime::executor::coop_proceed(cx) {
+                    return Poll::Pending;
                 }
                 match conn.write_tls(&mut FdVectoredWriter::new(fd)) {
                     Ok(0) => break,
