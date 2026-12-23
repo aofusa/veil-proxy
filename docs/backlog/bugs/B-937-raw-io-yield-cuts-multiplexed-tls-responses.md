@@ -72,7 +72,28 @@ E2E の `b816_*`（速い相手への大きい応答の隣で、別の接続が�
 
 ## 確かめ（dev-check）
 
-DEVCHECK
+ソースは 6ed36301（下の 51388546114 だけは f54a70c5。違いは試験のコードだけ）。
+
+| 何を | 番号 | 結果 |
+|---|---|---|
+| 単体 `b908_`・`b937_` × 20（`full`） | 51392065375 | 緑 |
+| 単体の全部（`full`） | 51394764935 | 緑 |
+| 単体 `mesh::tcp::`（`full,mesh-istio,mesh-linkerd`） | 51396665824 | 緑 |
+| E2E `b816_` × 5（`full`） | 51388546114 | 緑。ダウンロードの隣の待ちは中央値 0.54〜1.06 ms・最大 4.9 ms、上流への上りは中央値 1.4 ms・最大 33〜62 ms（上限は 30 ms / 150 ms） |
+| E2E `b816_` × 3（`full,epoll`） | 51393727436 | 緑 |
+| E2E の全部（`full`） | 51397124470 | 未完（この表を書いた時に実行中） |
+| E2E の全部（`full,epoll`） | 51397308786 | 未完（この表を書いた時に実行中） |
+| clippy `full`（stable・1.96.0） | 51393326977・51392621277 | 緑 |
+| clippy `full,epoll`・`full,mesh-istio,mesh-linkerd` | 51392600995・51394461898 | 緑 |
+| clippy `http2`・`http2,wasm`（既定の feature なし） | 51393891748・51394255809 | 緑 |
+| clippy `full-windows`（Windows）・`full-macos`（macOS） | 51395509126・51395547135 | 緑 |
+| doc（`full,api`） | 51395241097 | 緑 |
+| 変異 i: その場の刈り取りを外す（`probe/b937-mut-i-noreap`） | 51391390011 | 単体が赤 4 件（`b937_interleaved_…` が「(completion, timer) left: (false, false) right: (true, true)」、「never reaped」ほか） |
+| 変異 ii: 同じタスクの量で譲らない（`probe/b937-mut-ii-noyield`） | 51391588222・51390886420 | 単体が赤 6 件（「never yielded」「the task never yielded」ほか）、E2E `b816_download_*` が赤 3 件（別の接続が 720〜878 ms 待った） |
+| 変異 iii: ワーカーの量で譲る（B-908 の形。`probe/b937-mut-iii-noowner`） | 51391909511 | 単体が赤（`b937_interleaved_…` と `b908_raw_io_is_counted_by_volume` が「yielded after 16 writes」ほか） |
+| 変異 iv: 待ちから戻っても数え直さない（`probe/b937-mut-iv-nowait`） | 51392452234 | 単体が赤 3 件（「pending 2 times」「left: 11 right: 31」ほか） |
+
+変異 ii でも、E2E の `b816_download_h2_file_…` と `b816_h2_upstream_upload_…` は緑だった（この 2 つは譲りの消失を捉えない）。
 
 ## 確かめていないこと
 
