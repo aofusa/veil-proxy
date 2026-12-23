@@ -1252,6 +1252,7 @@
 | B-848 | P3 | 直した（2026-12-22。試験の台本。直した台本で nightly 51153483002 のメッシュの E2E〈istio・linkerd〉が通った）。 | [bugs/B-848-mesh-e2e-httproute-default-race.md](bugs/B-848-mesh-e2e-httproute-default-race.md) | メッシュの E2E（`tools/k8s/mesh-e2e.sh`）の「ambient HTTPRoute default」は、ルートの反映を待たずに数える（HTTPRoute を当てた直後の 6 本のうち 1 本が v2 に届いて落ちる） |
 | B-849 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-849-wasm-http-call-truncates-until-close-response.md](bugs/B-849-wasm-http-call-truncates-until-close-response.md) | Wasm の HTTP コール（`src/wasm/http_executor.rs` の TLS の読み取り）は、長さもチャンクも無い応答を、ヘッダを含む最初の読み取りが届いた時点で完了にして打ち切る |
 | B-850 | P3 | 未着手（2026-12-22 起票。チケットだけ） | [bugs/B-850-linkerd-e2e-header-match-passes-without-matching.md](bugs/B-850-linkerd-e2e-header-match-passes-without-matching.md) | Linkerd の E2E の「HTTPRoute header match」は、2 つの規則がどちらも whoami-b 行きで、ヘッダ一致が効かなくても通る |
+| B-856 | P1 | 修正済み（2026-12-22。BSD のゲストと aio は未確認） | [bugs/B-856-h2-upstream-goaway-write-abandoned-by-read-beside.md](bugs/B-856-h2-upstream-goaway-write-abandoned-by-read-beside.md) | 上流の HTTP/2 で、接続を閉じる GOAWAY の書き込みを、待つ間の読みが捨てる（B-833 の未リリースの退行） |
 
 ---
 
