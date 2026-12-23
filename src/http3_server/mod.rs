@@ -2516,7 +2516,7 @@ impl Http3Handler {
         self.ev_done = ready;
 
         // B-901: クライアントが STOP_SENDING で取り消した要求がある（周ごとに数えの比べ 1 つ）
-        if self.conn.stopped_stream_count_remote() != self.stopped_seen {
+        if self.conn.stopped_stream_count_remote() < self.stopped_seen {
             did_work |= self.cancel_stopped_requests();
         }
 
