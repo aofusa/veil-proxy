@@ -82,7 +82,12 @@ impl PullGate {
     /// 許しを待つ（タスクの側）。接続がストリームを捨てたら `None`
     async fn credit(&self, resp_tx: &crate::stream_channel::Sender<H2RespMsg>) -> Option<usize> {
         std::future::poll_fn(|cx| match self.credit.take() {
-            0 => resp_tx.poll_closed(cx).map(|()| None),
+            0 => resp_tx
+                .poll_closed(cx)
+                .map(|()| None::<usize>)
+                .is_ready()
+                .then_some(())
+                .map_or(std::task::Poll::Pending, |()| std::task::Poll::Pending),
             n => std::task::Poll::Ready(Some(n as usize)),
         })
         .await
