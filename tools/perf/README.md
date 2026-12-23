@@ -600,6 +600,56 @@ python3 tools/perf/proxy_ab.py --base A --new B --static --cases '_static_(16k|6
 python3 tools/perf/proxy_ab.py --base A --new B --static --cases '_static_(500k|1m|4m)' --conns 8 --streams 4 --rounds 5 --out l.tsv
 ```
 
+### 流れていた要求の数・核の側の仕事・キャッシュ・動いている接続（F-414）
+
+A と B で「動いている接続の数」が違うと、p99・サイクル・処理量の比べは成り立たない（一部の接続が止まる版は、残りの接続が速く見える）。
+
+```bash
+# いつもの A/B（littles とキャッシュの列は指定なしで付く）
+python3 tools/perf/proxy_ab.py --base A --new B --l4 --cases '^l4' --rounds 5 --out r.tsv
+# 要求あたりの io_uring の操作と syscall の数（別の短い実行。処理量は比べない）
+python3 tools/perf/proxy_ab.py --base A --new B --l4 --cases '^l4' --count --duration 3 --out c.tsv
+# 動いている接続と、未読を残して止まっている上流のソケット
+python3 tools/perf/proxy_ab.py --base A --new B --l4 --cases '^l4' --active --rounds 3 --out a.tsv
+```
+
+**`littles`**（TSV の列と要約の表）: 「処理量 × 平均の応答時間」= その時に流れていた要求の数（リトルの法則）。HTTP/2・HTTP/3 では接続ではなく
+ストリームの数（`--conns` × `--streams` が上限）。new/base が 0.9〜1.1 の外の場合は表に `!` が付き、要約の末尾に警告が 1 行出る。
+その場合の p99・サイクル・処理量の比はそのまま読まない。
+
+| 負荷の道具（場合） | 平均の応答時間の出どころ |
+|---|---|
+| wrk（`h1_*`・`h1tls_*`・`l4*`） | `Thread Stats` の `Latency` の平均 |
+| h2load（`h2c_*`・`h2_*`・`*_post*`、`--h3load` に QUIC の h2load を渡した `h3_*`） | `time for request:` の `mean` |
+| `tools/perf/h3load`（`h3_*` の GET） | `time for request:` の `mean` |
+
+道具が平均を出さない回（要求が 0 件など）は `-`。
+
+- wrk の `timeout` の数が、流れていた要求の数（接続の数）とほぼ同じで、処理量に跡が無いときは、計測の機械の時計の飛び（WSL2）で、
+  中継の止まりではない。その行の p99 は使わない（`timeout` のある回は集計から外れる）。
+
+**`cref_per_req`・`cmiss_per_req`・`l1dmiss_per_req`**: ユーザー空間の `cache-references`・`cache-misses`・L1D の読みのミス（要求あたり。
+命令数と同じ `perf_event_open`）。命令が減ってサイクルが増える退行を見分ける。カーネルが数えさせない機械では `-`。イベントごとに開くので、
+対応の無いものだけ `-` になる（理由は 1 回出る）。ハードウェアのカウンタが足りないときは多重化されて按分の値になる。
+
+**`--count`**: A/B の代わりに、場合ごと・側ごとに 1 回（`--rounds` で増やせる）だけ流し、`tools/perf/syscount.c` を `cc` で出力の横
+（`<out>.syscount.so`）にビルドして `LD_PRELOAD` で veil を起こす。要求あたりの `io_uring_enter`（回数・完了を待つ呼び出し・誤り）・
+SQE の数と、`read`・`readv`・`recv`・`recvmsg`・`write`・`writev`・`send`・`sendmsg`・`epoll_wait`・`epoll_ctl` の呼び出し・成功・`EAGAIN`
+（両側とも 0 の行は出さない）。既定の `--out` は `proxy_ab_count.tsv`。`--summary` はこの TSV も読める。`--active` とは併せられない。
+
+- 数えるのは libc のその関数を通る呼び出しだけ（インラインの syscall は見えない）。`syscall()` の直の呼び出しは `io_uring_enter` だけ種類が分かる。
+- 数える分だけ遅くなる。この実行の処理量は A/B の表に入れない。
+- `cc` が無い・ビルドの失敗は理由を出して終わる。ライブラリが読み込まれない（静的リンクのバイナリ）・何も数えられない側は、
+  理由を 1 回出してその行を書かない（0 とは書かない）。片側だけのときは、表のその側が `-`。
+
+**`--active`**: 負荷の 35% と 75% の時点で、`ss -tin` の写しを 0.25 秒あけて 2 回ずつ取り、2 組の平均を TSV の `active`・
+`stuck_with_data` と要約の表に出す。`active` は veil の受け口の接続のうち送信バイト数（`bytes_sent`）が進んだ数、`stuck_with_data` は
+veil から上流へのソケットのうち、未読（`Recv-Q`）を残したまま 2 回の写しの間で何も変わらない数。
+
+- ポートの分からない側は `-`: HTTP/3 の受け口（UDP）、ファイルの配信と `Respond` の上流。
+- 写しは負荷の間に `ss` を起こすので、処理量がわずかに下がり得る（両側に同じだけかかる）。`ss` が無ければ理由を出して `-`。
+- 短い `--duration`（2 秒未満）では、写しが負荷の終わりに間に合わず `-` になる。
+
 ## kTLS + HTTP/2 の回帰の手順（`ktls_h2_repro.sh`、B-75・F-297）
 
 reactor の待ち方（武装・確認の `poll(2)`・起こす順番）や kTLS の読み取りに手を入れたら、epoll と io_uring の両方のバイナリで回す。
