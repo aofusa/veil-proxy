@@ -1418,7 +1418,6 @@ where
                 picked.end(rh.status >= 500, matches!(rh.status, 502..=504));
                 tried.push(picked.addr);
                 // 応答の本文は読まずに接続ごと捨てる。読み残しは次の試行で改めて決める（B-778。`keep_alive` は試行の中の束縛）
-                out.unread = false;
                 continue;
             }
         }
