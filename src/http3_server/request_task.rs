@@ -2288,7 +2288,8 @@ impl H3BufferedTask {
         let (data, info, served_at) = match first_result {
             Some(cache::StaticFileOutcome::File(info, data)) => (data, info, at),
             // B-321: 丸ごと読む量の上限
-            Some(cache::StaticFileOutcome::Busy) => {
+            // F-408: HTTP/3 はまだ塊で送らない（`Open` は `open_static_file` だけが返すので、ここには来ない）
+            Some(cache::StaticFileOutcome::Busy | cache::StaticFileOutcome::Open(_)) => {
                 self.send_error_response(503, b"Service Unavailable")
                     .await?;
                 return Ok((503, 19));
@@ -2317,7 +2318,7 @@ impl H3BufferedTask {
                 };
                 match idx {
                     Some(cache::StaticFileOutcome::File(info, data)) => (data, info, idx_at),
-                    Some(cache::StaticFileOutcome::Busy) => {
+                    Some(cache::StaticFileOutcome::Busy | cache::StaticFileOutcome::Open(_)) => {
                         self.send_error_response(503, b"Service Unavailable")
                             .await?;
                         return Ok((503, 19));

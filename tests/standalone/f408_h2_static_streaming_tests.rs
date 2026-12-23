@@ -1,0 +1,432 @@
+//! F-408 の第 1 段: HTTP/2 の静的配信は、本体のキャッシュに入らず 64 KiB より大きいファイルを塊で読んで送る。
+//!
+//! 中身・範囲・条件付き・HEAD・事前圧縮・その場の圧縮が丸ごと読む経路と同じ応答になること、途中で縮んだファイル・読まない
+//! クライアントの扱い、同じ接続の小さい応答が進むことを確かめる（メモリと枠は `b893_static_large_file_tests`）。
+
+use super::b893_static_large_file_tests::*;
+use super::standalone::parity::*;
+use super::standalone::*;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const KIB: usize = 1024;
+/// `/cached/` のルートの本体のキャッシュの上限
+const CACHE_LIMIT: usize = 200_000;
+
+/// 位置が 1 つずれても一致しない中身（xorshift64）
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn put(www: &Path, name: &str, data: &[u8]) {
+    let path = www.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
+}
+
+/// `/plain/`（キャッシュ無し）・`/cached/`（上限 `CACHE_LIMIT`）・`/pre/`（事前圧縮の兄弟）・`/gz/`（その場の圧縮）・
+/// `/one`（1 つのファイル）
+fn spawn(dir: &Path, files: &[(&str, &[u8])]) -> (VeilProcess, Ports) {
+    let (cert, key) = write_self_signed(dir);
+    let www = dir.join("www");
+    for (name, data) in files {
+        put(&www, name, data);
+    }
+    let ports = Ports::alloc();
+    let mut config = listeners_toml(ports, &cert, &key);
+    let one = www.join(files[0].0);
+    for (path, file, action, extra) in [
+        ("/plain/*", &www, "", String::new()),
+        (
+            "/cached/*",
+            &www,
+            "",
+            format!(
+                "[route.static_file_cache]\nenabled = true\nmax_file_size_bytes = {CACHE_LIMIT}\n\
+                 [route.open_file_cache]\nenabled = true\n"
+            ),
+        ),
+        ("/pre/*", &www, "precompressed = [\"br\"]\n", String::new()),
+        (
+            "/gz/*",
+            &www,
+            "",
+            "[route.compression]\nenabled = true\n".to_string(),
+        ),
+        ("/one", &one, "", String::new()),
+    ] {
+        config.push_str(&format!(
+            "[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n{action}{extra}",
+            tp(file)
+        ));
+    }
+    (spawn_config(dir, ports, &config), ports)
+}
+
+/// 窓を広く取った素のクライアントで 1 つ求め、ステータスと本文を返す
+fn raw_get(ports: Ports, tls: bool, path: &str) -> (u16, Vec<u8>) {
+    let window = i32::MAX as u32;
+    let mut c = h2_open(ports, tls, window, window);
+    c.get(1, path);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut status, mut body) = (0, Vec::new());
+    loop {
+        assert!(Instant::now() < deadline, "{path}: {} bytes", body.len());
+        let Some(f) = c.next().unwrap().filter(|f| f.stream == 1) else {
+            continue;
+        };
+        match f.kind {
+            0 => body.extend_from_slice(&f.payload),
+            1 => status = c.status(&f.payload),
+            3 => panic!("{path}: reset after {} bytes: {:?}", body.len(), f.payload),
+            _ => continue,
+        }
+        if f.flags & 1 != 0 {
+            return (status, body);
+        }
+    }
+}
+
+const PROTOS: [Proto; 2] = [Proto::H2c, Proto::H2Tls];
+
+#[test]
+fn f408_whole_files_of_every_size_match() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sizes = [
+        0,
+        1,
+        64 * KIB,
+        64 * KIB + 1,
+        CACHE_LIMIT,
+        CACHE_LIMIT + 1,
+        5 * MIB,
+        64 * MIB,
+    ];
+    let files: Vec<(String, Vec<u8>)> = sizes
+        .iter()
+        .map(|&n| (format!("f{n}.bin"), noise(n, n as u64 + 1)))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let (veil, ports) = spawn(dir.path(), &refs);
+    for tls in [false, true] {
+        for (name, data) in &files {
+            // 2 回目は（キャッシュのルートでは）キャッシュの当たり・同じ版の fd の使い回し
+            for path in ["plain", "cached", "cached"] {
+                let (status, body) = raw_get(ports, tls, &format!("/{path}/{name}"));
+                assert_eq!(status, 200, "{path}/{name}\n{}", veil.log());
+                assert_eq!(body.len(), data.len(), "{path}/{name} tls={tls}");
+                assert!(body == *data, "{path}/{name} tls={tls}: content differs");
+            }
+        }
+    }
+}
+
+#[test]
+fn f408_ranges_conditions_and_head_match() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let big = noise(3 * MIB + 17, 7);
+    let index = noise(MIB, 8);
+    let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("sub/index.html", &index)]);
+    let size = big.len();
+    for proto in PROTOS {
+        for path in ["/plain/big.bin", "/cached/big.bin", "/one"] {
+            let get = |method: &str, headers: &[(&str, &str)]| {
+                fetch(proto, ports, method, path, headers, b"")
+            };
+            let full = get("GET", &[]);
+            assert_eq!(full.status, 200, "{path}\n{}", veil.log());
+            assert!(full.body == big, "{path}");
+            assert_eq!(full.header("content-length"), Some(&*size.to_string()));
+            let etag = full.header("etag").unwrap().to_string();
+
+            // 先頭・塊の境をまたぐ・途中の長い範囲・末尾
+            for (range, start, end) in [
+                ("bytes=0-99".to_string(), 0, 99),
+                ("bytes=65530-65545".to_string(), 65530, 65545),
+                ("bytes=1000001-2500000".to_string(), 1_000_001, 2_500_000),
+                ("bytes=-100".to_string(), size - 100, size - 1),
+                (format!("bytes={}-", size - 1), size - 1, size - 1),
+            ] {
+                let r = get("GET", &[("range", &range)]);
+                assert_eq!(r.status, 206, "{path} {range}");
+                assert!(r.body == big[start..=end], "{path} {range}");
+                assert_eq!(
+                    r.header("content-range"),
+                    Some(&*format!("bytes {start}-{end}/{size}"))
+                );
+                assert_eq!(
+                    r.header("content-length"),
+                    Some(&*(end - start + 1).to_string())
+                );
+            }
+            let r = get("GET", &[("range", &format!("bytes={size}-"))]);
+            assert_eq!(r.status, 416, "{path}");
+            assert_eq!(r.header("content-range"), Some(&*format!("bytes */{size}")));
+
+            let r = get("GET", &[("range", "bytes=0-9"), ("if-range", &etag)]);
+            assert_eq!((r.status, r.body.len()), (206, 10), "{path}");
+            let r = get("GET", &[("range", "bytes=0-9"), ("if-range", "\"x\"")]);
+            assert_eq!((r.status, r.body.len()), (200, size), "{path}");
+            let r = get("GET", &[("if-none-match", &etag)]);
+            assert_eq!((r.status, r.body.len()), (304, 0), "{path}");
+            let r = get("HEAD", &[]);
+            assert_eq!((r.status, r.body.len()), (200, 0), "{path}");
+            assert_eq!(r.header("content-length"), Some(&*size.to_string()));
+        }
+        // ディレクトリの index
+        let r = fetch(proto, ports, "GET", "/plain/sub/", &[], b"");
+        assert_eq!(r.status, 200);
+        assert!(r.body == index);
+        assert!(r.header("content-type").unwrap().starts_with("text/html"));
+    }
+}
+
+#[test]
+fn f408_precompressed_sibling_is_streamed() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let js = noise(2 * MIB, 11);
+    let br = noise(MIB + 3, 12);
+    let small = noise(1000, 13);
+    let (_veil, ports) = spawn(
+        dir.path(),
+        &[
+            ("app.js", &js),
+            ("app.js.br", &br),
+            // 元のファイルは塊 1 つに収まり、兄弟は収まらない
+            ("odd.js", &small),
+            ("odd.js.br", &br),
+            // 兄弟は塊 1 つに収まる
+            ("lib.js", &js),
+            ("lib.js.br", &small),
+        ],
+    );
+    for proto in PROTOS {
+        for (name, sibling) in [("app.js", &br), ("odd.js", &br), ("lib.js", &small)] {
+            let path = format!("/pre/{name}");
+            let r = fetch(
+                proto,
+                ports,
+                "GET",
+                &path,
+                &[("accept-encoding", "br")],
+                b"",
+            );
+            assert_eq!(r.status, 200, "{path}");
+            assert_eq!(r.header("content-encoding"), Some("br"), "{path}");
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{path}");
+            assert!(r.body == *sibling, "{path}");
+        }
+        let r = fetch(proto, ports, "GET", "/pre/app.js", &[], b"");
+        assert_eq!(r.header("content-encoding"), None);
+        assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+        assert!(r.body == js);
+    }
+}
+
+/// その場の圧縮（8 MiB まで）は残っている。上限を超えるファイルは圧縮せずに送る
+#[cfg(feature = "compression")]
+#[test]
+fn f408_on_the_fly_compression_is_kept() {
+    use std::io::Read;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let text: Vec<u8> = (0..60_000u32)
+        .flat_map(|i| format!("line {i} of the text\n").into_bytes())
+        .collect();
+    let huge = noise(8 * MIB + 1, 21);
+    let (veil, ports) = spawn(dir.path(), &[("big.txt", &text), ("huge.txt", &huge)]);
+    for proto in PROTOS {
+        let ae = [("accept-encoding", "gzip")];
+        let r = fetch(proto, ports, "GET", "/gz/big.txt", &ae, b"");
+        assert_eq!(r.status, 200, "{}", veil.log());
+        assert_eq!(r.header("content-encoding"), Some("gzip"));
+        assert_eq!(r.header("content-length"), Some(&*r.body.len().to_string()));
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&r.body[..])
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert!(plain == text);
+        let r = fetch(proto, ports, "GET", "/gz/huge.txt", &ae, b"");
+        assert_eq!(r.header("content-encoding"), None);
+        assert!(r.body == huge);
+    }
+}
+
+/// 送っている途中でファイルが縮んだら RST_STREAM(INTERNAL_ERROR)（切り詰めた本文を完結した応答に見せない）。接続は使える
+#[test]
+fn f408_truncated_file_resets_the_stream() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let data = noise(8 * MIB, 31);
+    let (veil, ports) = spawn(dir.path(), &[("cut.bin", &data), ("ok.bin", b"ok")]);
+    let mut c = h2_open(ports, true, MIB as u32, i32::MAX as u32);
+    c.get(1, "/plain/cut.bin");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut got = Vec::new();
+    // ストリームの窓（1 MiB）の分だけ届いて止まる
+    while got.len() < MIB {
+        assert!(Instant::now() < deadline, "{}", veil.log());
+        match c.next().unwrap() {
+            Some(f) if f.kind == 1 => assert_eq!(c.status(&f.payload), 200),
+            Some(f) if f.kind == 0 => got.extend_from_slice(&f.payload),
+            _ => {}
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("www/cut.bin"))
+        .unwrap()
+        .set_len(MIB as u64)
+        .unwrap();
+    let mut out = Vec::new();
+    frame(&mut out, 8, 0, 1, &(64 * MIB as u32).to_be_bytes());
+    c.send(&out);
+    let code = loop {
+        assert!(Instant::now() < deadline, "no reset\n{}", veil.log());
+        let Some(f) = c.next().unwrap() else { continue };
+        match f.kind {
+            0 => {
+                got.extend_from_slice(&f.payload);
+                assert_eq!(f.flags & 1, 0, "the truncated body looked complete");
+            }
+            3 => break u32::from_be_bytes(f.payload[..4].try_into().unwrap()),
+            _ => {}
+        }
+    };
+    assert_eq!(code, 2);
+    // 先に読んであった塊までは正しい中身
+    assert!(got.len() < 2 * MIB && got == data[..got.len()]);
+    c.get(3, "/plain/ok.bin");
+    loop {
+        assert!(Instant::now() < deadline, "{}", veil.log());
+        if let Some(f) = c.next().unwrap().filter(|f| f.stream == 3 && f.kind == 0) {
+            assert_eq!(f.payload, b"ok");
+            break;
+        }
+    }
+}
+
+/// veil が `name` を開いている fd の数
+fn open_fds(veil: &VeilProcess, name: &str) -> usize {
+    std::fs::read_dir(format!("/proc/{}/fd", veil.pid()))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter(|p| p.ends_with(name))
+        .count()
+}
+
+fn wait_fds(veil: &VeilProcess, want: usize, limit: Duration) {
+    let since = Instant::now();
+    loop {
+        let n = open_fds(veil, "held.bin");
+        if n == want {
+            return;
+        }
+        assert!(
+            since.elapsed() < limit,
+            "{n} fds are open (want {want})\n{}",
+            veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 読まないクライアント: 切断すればすぐ、つないだままでも送れない状態の期限（30 秒）で、ストリームと fd が片付く
+#[test]
+fn f408_non_reading_client_releases_streams_and_fds() {
+    const STREAMS: usize = 16;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(dir.path(), &[("held.bin", &noise(2 * MIB, 41))]);
+    let hold = || {
+        let mut c = h2_open(ports, true, MIB as u32, 65535);
+        for i in 0..STREAMS as u32 {
+            c.get(1 + 2 * i, "/plain/held.bin");
+        }
+        c
+    };
+    let c = hold();
+    wait_fds(&veil, STREAMS, Duration::from_secs(20));
+    drop(c);
+    wait_fds(&veil, 0, Duration::from_secs(20));
+
+    let mut c = hold();
+    wait_fds(&veil, STREAMS, Duration::from_secs(20));
+    let since = Instant::now();
+    let mut resets = 0;
+    while resets < STREAMS {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "{resets} resets\n{}",
+            veil.log()
+        );
+        if c.next().unwrap().is_some_and(|f| f.kind == 3) {
+            resets += 1;
+        }
+    }
+    wait_fds(&veil, 0, Duration::from_secs(20));
+}
+
+/// 大きいファイルを送っている間も、同じ接続の小さい応答が進む
+#[test]
+fn f408_small_responses_progress_during_a_large_download() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let big = noise(64 * MIB, 51);
+    let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("s.txt", b"small")]);
+    for tls in [false, true] {
+        let window = i32::MAX as u32;
+        let mut c = h2_open(ports, tls, window, window);
+        c.get(1, "/plain/big.bin");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut got, mut small, mut stream) = (0usize, 0usize, 3u32);
+        let mut asked: Option<Instant> = None;
+        let mut slowest = Duration::ZERO;
+        let mut done = false;
+        while !done {
+            assert!(Instant::now() < deadline, "{got} bytes\n{}", veil.log());
+            // 4 MiB ごとに 1 つ
+            if asked.is_none() && got >= (small + 1) * 4 * MIB && got < 48 * MIB {
+                c.get(stream, "/plain/s.txt");
+                asked = Some(Instant::now());
+            }
+            let Some(f) = c.next().unwrap() else { continue };
+            match (f.kind, f.stream) {
+                (0, 1) => {
+                    got += f.payload.len();
+                    done = f.flags & 1 != 0;
+                }
+                (1, _) => assert_eq!(c.status(&f.payload), 200),
+                (0, s) if s == stream && f.flags & 1 != 0 => {
+                    slowest = slowest.max(asked.take().unwrap().elapsed());
+                    small += 1;
+                    stream += 2;
+                }
+                (3, _) => panic!("reset\n{}", veil.log()),
+                _ => {}
+            }
+        }
+        assert_eq!(got, big.len());
+        assert!(
+            small >= 3,
+            "tls={tls}: only {small} small responses finished"
+        );
+        assert!(slowest < Duration::from_secs(2), "tls={tls}: {slowest:?}");
+    }
+}

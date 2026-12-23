@@ -25,7 +25,7 @@ use bytes::Bytes;
 
 use super::content_cache::{self, StaticContentCacheConfig};
 use super::file_cache::{self, CachedFileInfo, FileEntry, OpenFileCacheConfig};
-use super::inflight::{charge, reserve_whole, UncachedRead};
+use super::inflight::{charge, read_mode, ReadMode};
 use super::local::{LocalAccess, ThisThread};
 use super::root::{At, StaticRoot};
 
@@ -33,6 +33,9 @@ use super::root::{At, StaticRoot};
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, Bytes),
+    /// 本体のキャッシュに入らず、塊 1 つ（64 KiB）より大きい通常ファイル: メタデータだけ（本体は読んでいない。必ず開いた
+    /// fd を持つので、呼び出し側はそれから読む。F-408）。`open_static_file` だけが返す
+    Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
     /// キャッシュに入らない大きさのファイルを丸ごと読む量の上限に達した（503 相当。本体は読んでいない）。
@@ -50,14 +53,6 @@ fn cache_limit(cfg: &StaticContentCacheConfig) -> u64 {
     }
 }
 
-/// キャッシュに入らない大きさ（`cache_limit` を超える）なら予約する。`Err` は上限に達した
-fn reserve_uncached(len: u64, cache_limit: u64) -> Result<Option<UncachedRead>, ()> {
-    if len <= cache_limit {
-        return Ok(None);
-    }
-    reserve_whole(len).map(Some).ok_or(())
-}
-
 /// 静的配信用: ルートのハンドルの下の名前 `at`（インデックス解決を終えた配信対象そのもの）のメタデータと本体を取る（B-65）。
 ///
 /// - 両方のキャッシュがヒットする場合は offload を 1 回も呼ばない。
@@ -69,11 +64,24 @@ pub async fn get_static_file_with_content(
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
-    get_static_file_in(ThisThread, at, ofc, content_cfg).await
+    get_static_file_in::<_, false>(ThisThread, at, ofc, content_cfg).await
 }
 
-/// [`get_static_file_with_content`] の、使う索引を選べる版（F-361。試験は自分で作った索引を渡す）
-pub(crate) async fn get_static_file_in<L: LocalAccess>(
+/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず塊 1 つ
+/// （64 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。丸ごと読む量の枠は使わない（`Busy` を
+/// 返さない）
+#[cfg(feature = "http2")]
+pub async fn open_static_file(
+    at: At<'_>,
+    ofc: Option<&OpenFileCacheConfig>,
+    content_cfg: &StaticContentCacheConfig,
+) -> Option<StaticFileOutcome> {
+    get_static_file_in::<_, true>(ThisThread, at, ofc, content_cfg).await
+}
+
+/// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った
+/// 索引を渡す）
+pub(crate) async fn get_static_file_in<L: LocalAccess, const STREAM: bool>(
     l: L,
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
@@ -103,7 +111,7 @@ pub(crate) async fn get_static_file_in<L: LocalAccess>(
     // F-304: 経路・属性・本体がカーネルのキャッシュにあれば、ワーカーの上でブロックせずに開いて読む（offload の往復と、
     // HTTP/3 で応答が 1 周回遅れるのを無くす）。ディスクを待つときだけ下の offload で読む
     #[cfg(target_os = "linux")]
-    let on_worker = open_and_read_cached(at, reuse.as_ref(), limit, keep_fd);
+    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd);
     #[cfg(not(target_os = "linux"))]
     let on_worker: Option<Option<Loaded>> = None;
     let loaded = match on_worker {
@@ -112,7 +120,7 @@ pub(crate) async fn get_static_file_in<L: LocalAccess>(
             let (root, rel) = at.owned();
             // offload 専用ワーカースレッド内で開いて読む（イベントループをブロックしない）
             let loaded = crate::runtime::offload::offload(move || {
-                open_and_read(&root, &rel, reuse.as_ref(), limit, keep_fd)
+                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd)
             })
             .await;
             loaded
@@ -135,6 +143,11 @@ pub(crate) async fn get_static_file_in<L: LocalAccess>(
             );
             Some(StaticFileOutcome::File(meta, data))
         }
+        Loaded::Open(mut meta) => {
+            meta.set_stamp(meta_stamp);
+            let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
+            Some(StaticFileOutcome::Open(meta))
+        }
         Loaded::Busy => Some(StaticFileOutcome::Busy),
         Loaded::Directory(mut meta) => {
             meta.set_stamp(meta_stamp);
@@ -147,6 +160,8 @@ pub(crate) async fn get_static_file_in<L: LocalAccess>(
 /// 開いて読んだ結果
 enum Loaded {
     File(FileEntry, Bytes),
+    /// 開いただけ（呼び出し側がエントリの fd から塊で読む。F-408）
+    Open(FileEntry),
     Directory(FileEntry),
     /// 読む量の上限に達した（B-321。本体は読んでいない）
     Busy,
@@ -158,7 +173,7 @@ enum Loaded {
 /// **名前で開き直してはならない**（fd を捨てて open し直すと 1 回の offload で完結させる意味が無くなり、開いたものと
 /// 読んだものが別のファイルになり得る）。
 // offload 専用ワーカースレッド内から呼ばれる同期 FS 操作（呼び出し元が offload で包む）
-fn open_and_read(
+fn open_and_read<const STREAM: bool>(
     root: &StaticRoot,
     rel: &str,
     prev: Option<&file_cache::ReusableFileInfo>,
@@ -166,14 +181,14 @@ fn open_and_read(
     keep_fd: bool,
 ) -> Option<Loaded> {
     let (file, meta) = root.open_file(rel).ok()?;
-    finish(rel, file, meta, prev, cache_limit, keep_fd)
+    finish::<STREAM>(rel, file, meta, prev, cache_limit, keep_fd)
 }
 
 /// [`open_and_read`] をワーカーの上で行う（F-304）。経路と属性（`openat2(RESOLVE_CACHED)` と `statx`）と本体
 /// （`preadv2(RWF_NOWAIT)`）がカーネルのキャッシュにあるときだけ結果を返し（`Some`。中身は `open_and_read` と同じ意味）、
 /// ディスクを待つ・使えないときは `None`（呼び出し側は offload で `open_and_read` を呼ぶ。開いた fd はここで閉じる）
 #[cfg(target_os = "linux")]
-fn open_and_read_cached(
+fn open_and_read_cached<const STREAM: bool>(
     at: At<'_>,
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
@@ -189,8 +204,16 @@ fn open_and_read_cached(
         return Some(Some(Loaded::Directory(info)));
     }
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する（読めずに offload へ回すときは予約を戻す）
-    let Ok(reserved) = reserve_uncached(st.len, cache_limit) else {
-        return Some(Some(Loaded::Busy));
+    let reserved = match read_mode::<STREAM>(st.len, cache_limit) {
+        ReadMode::Whole(reserved) => reserved,
+        ReadMode::Open => {
+            let fd = prev
+                .and_then(|p| p.fd_of_same_version(st.len, st.modified, st.id))
+                .unwrap_or_else(|| std::sync::Arc::new(file));
+            info.set_shared_file(fd);
+            return Some(Some(Loaded::Open(info)));
+        }
+        ReadMode::Busy => return Some(Some(Loaded::Busy)),
     };
     let data = crate::runtime::io::read_cached_exact(&file, usize::try_from(st.len).ok()?)?;
     if keep_fd {
@@ -206,7 +229,7 @@ fn open_and_read_cached(
 }
 
 /// open+fstat 直後・本体を読む前にディレクトリ判定を行い、問題なければ本体を読み込む
-fn finish(
+fn finish<const STREAM: bool>(
     rel: &str,
     mut file: std::fs::File,
     meta: std::fs::Metadata,
@@ -220,8 +243,18 @@ fn finish(
     }
 
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
-    let Ok(reserved) = reserve_uncached(meta.len(), cache_limit) else {
-        return Some(Loaded::Busy);
+    let reserved = match read_mode::<STREAM>(meta.len(), cache_limit) {
+        ReadMode::Whole(reserved) => reserved,
+        ReadMode::Open => {
+            let fd = prev
+                .and_then(|p| {
+                    p.fd_of_same_version(meta.len(), meta.modified().ok(), super::FileId::of(&meta))
+                })
+                .unwrap_or_else(|| std::sync::Arc::new(file));
+            info.set_shared_file(fd);
+            return Some(Loaded::Open(info));
+        }
+        ReadMode::Busy => return Some(Loaded::Busy),
     };
     let data = read_into_bytes(&mut file, &meta)?;
     // B-348: open_file_cache のエントリには配信に使う fd も持たせる（読み取りはオフセット指定だけなので、読んで位置が
@@ -255,12 +288,6 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use tempfile::tempdir;
-
-    /// B-321: キャッシュに入る大きさの読み込みは数えない（上限は `inflight` の試験）
-    #[test]
-    fn uncached_read_budget() {
-        assert!(matches!(reserve_uncached(10, 100), Ok(None)));
-    }
 
     fn test_ofc() -> OpenFileCacheConfig {
         OpenFileCacheConfig {
@@ -323,10 +350,53 @@ mod tests {
         Busy,
     }
 
+    /// F-408: 塊で送る呼び出し側は、本体のキャッシュに入る大きさ・塊 1 つまでは本体を、それより大きければ開いた fd を
+    /// 受け取る（枠は使わない）。開いたファイルのキャッシュが同じ版の fd を持っていれば、その fd を使い回す
+    #[cfg(feature = "http2")]
+    #[test]
+    fn f408_open_static_file_boundaries_and_fd_reuse() {
+        const CHUNK: usize = crate::pool::BUF_SIZE;
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "limit.bin", &vec![1u8; 200_000]);
+        write_file_in(dir.path(), "over.bin", &vec![2u8; 200_001]);
+        write_file_in(dir.path(), "chunk.bin", &vec![3u8; CHUNK]);
+        write_file_in(dir.path(), "chunk1.bin", &vec![4u8; CHUNK + 1]);
+        let mut on = test_content_cfg();
+        on.max_file_size_bytes = 200_000;
+        let mut off = test_content_cfg();
+        off.enabled = false;
+        // 本体の長さか、開いた fd（の番地）
+        let get =
+            |name: &str, cfg: &StaticContentCacheConfig, ofc: Option<&OpenFileCacheConfig>| {
+                block_on_fresh_thread(|| {
+                    let at = At::new(&root, name);
+                    match futures::executor::block_on(open_static_file(at, ofc, cfg)).unwrap() {
+                        StaticFileOutcome::File(info, data) => {
+                            assert_eq!(info.file_size, data.len() as u64);
+                            Ok(data.len())
+                        }
+                        StaticFileOutcome::Open(info) => {
+                            Err(Arc::as_ptr(info.shared_file().expect("an open fd")) as usize)
+                        }
+                        _ => panic!("unexpected outcome"),
+                    }
+                })
+            };
+        assert_eq!(get("limit.bin", &on, None), Ok(200_000));
+        assert!(get("over.bin", &on, None).is_err());
+        assert_eq!(get("chunk.bin", &off, None), Ok(CHUNK));
+        assert!(get("chunk1.bin", &off, None).is_err());
+        let ofc = test_ofc();
+        let first = get("over.bin", &on, Some(&ofc));
+        assert!(first.is_err());
+        assert_eq!(first, get("over.bin", &on, Some(&ofc)));
+    }
+
     fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {
         Some(match o? {
             StaticFileOutcome::File(info, data) => Got::File(info.into_entry(), data),
             StaticFileOutcome::Directory(info) => Got::Directory(info.into_entry()),
+            StaticFileOutcome::Open(..) => unreachable!("only `open_static_file` returns it"),
             StaticFileOutcome::Busy => Got::Busy,
         })
     }

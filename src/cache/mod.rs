@@ -121,6 +121,8 @@ pub use file_cache::{
 };
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
+#[cfg(feature = "http2")]
+pub use inflight::{read_whole_file, WholeReadError};
 #[cfg(feature = "cache")]
 pub use manager::{
     live_stores, purge_stores, store_for, take_eviction_request, CacheManager, CacheStats,
@@ -132,6 +134,8 @@ pub use memory::MemoryCache;
 pub use revalidation::{
     active_revalidations, collapsed_request_count, finish_revalidation, try_start_revalidation,
 };
+#[cfg(all(feature = "cache", feature = "http2"))]
+pub use static_file::open_static_file;
 #[cfg(feature = "cache")]
 pub use static_file::{get_static_file_with_content, StaticFileOutcome};
 
@@ -495,6 +499,9 @@ pub async fn get_file_info_with_config(
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, bytes::Bytes),
+    /// 塊 1 つ（64 KiB）より大きい通常ファイル: メタデータだけ（必ず開いた fd を持つ。F-408）。`open_static_file`
+    /// だけが返す
+    Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
     /// 読み込みの上限に達した（503 相当。B-321）
@@ -506,20 +513,26 @@ pub enum StaticFileOutcome {
 // B-427: 以前は数えておらず、HTTP/2・HTTP/3 で大きなファイルを多数のストリームから同時に要求すると、ストリームごとに
 // 丸ごと読み込んで受信窓の閉じた相手を待つ間メモリに置いた
 #[cfg(not(feature = "cache"))]
-fn read_whole_charged(
-    file: &mut std::fs::File,
-    info: CachedFileInfo,
+fn read_whole_charged<const STREAM: bool>(
+    mut file: std::fs::File,
+    mut info: CachedFileInfo,
     len: u64,
 ) -> Option<StaticFileOutcome> {
     use std::io::Read;
-    let Some(reserved) = inflight::reserve_whole(len) else {
-        return Some(StaticFileOutcome::Busy);
+    // キャッシュが無いので、どの大きさもキャッシュに入らない（上限 0）
+    let reserved = match inflight::read_mode::<STREAM>(len, 0) {
+        inflight::ReadMode::Whole(reserved) => reserved,
+        inflight::ReadMode::Open => {
+            info.shared_file = Some(std::sync::Arc::new(file));
+            return Some(StaticFileOutcome::Open(info));
+        }
+        inflight::ReadMode::Busy => return Some(StaticFileOutcome::Busy),
     };
     let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
     file.read_to_end(&mut buf).ok()?;
     Some(StaticFileOutcome::File(
         info,
-        inflight::charge(bytes::Bytes::from(buf), Some(reserved)),
+        inflight::charge(bytes::Bytes::from(buf), reserved),
     ))
 }
 
@@ -531,9 +544,25 @@ pub async fn get_static_file_with_content(
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
+    load_static_file::<false>(at).await
+}
+
+/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（`cache` 版と同じ。F-408）
+#[cfg(all(not(feature = "cache"), feature = "http2"))]
+pub async fn open_static_file(
+    at: At<'_>,
+    _ofc: Option<&OpenFileCacheConfig>,
+    _content_cfg: &StaticContentCacheConfig,
+) -> Option<StaticFileOutcome> {
+    load_static_file::<true>(at).await
+}
+
+/// [`get_static_file_with_content`] と `open_static_file`（`STREAM`）の本体
+#[cfg(not(feature = "cache"))]
+async fn load_static_file<const STREAM: bool>(at: At<'_>) -> Option<StaticFileOutcome> {
     let (root, rel) = at.owned();
     let outcome = crate::runtime::offload::offload(move || {
-        let (mut file, meta) = root.open_file(&rel).ok()?;
+        let (file, meta) = root.open_file(&rel).ok()?;
         let info = CachedFileInfo::from_attrs(
             &rel,
             meta.len(),
@@ -545,7 +574,7 @@ pub async fn get_static_file_with_content(
         if !info.is_file {
             return Some(StaticFileOutcome::Directory(info));
         }
-        read_whole_charged(&mut file, info, meta.len())
+        read_whole_charged::<STREAM>(file, info, meta.len())
     })
     .await;
     outcome

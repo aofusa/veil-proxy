@@ -505,6 +505,78 @@ pub(crate) fn read_cached_exact(file: &std::fs::File, len: usize) -> Option<Vec<
     Some(buf)
 }
 
+/// `file` の `offset` から `len` バイトを `buf` の後ろへ読み足して返す（F-408。静的配信が大きいファイルを塊で送る）。
+///
+/// Linux はページキャッシュにある分を `preadv2(RWF_NOWAIT)` でワーカーの上で読み、残り（ディスクを待つ分・`RWF_NOWAIT` を
+/// 受け付けないファイル）と、ほかの OS では全部を offload で読む（ワーカーの上でブロックする読み方をしない）。
+/// `len` に届かずに終わったら（ファイルが縮んだ）`UnexpectedEof`
+#[cfg(feature = "http2")]
+pub(crate) async fn read_chunk_at(
+    file: &std::sync::Arc<std::fs::File>,
+    mut buf: bytes::BytesMut,
+    offset: u64,
+    len: usize,
+) -> io::Result<bytes::BytesMut> {
+    let start = buf.len();
+    let end = start + len;
+    buf.reserve(len);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        while buf.len() < end {
+            let done = buf.len() - start;
+            // 空きは `reserve` した残り以上ある（`spare` の長さが足りなければここで panic する）
+            let spare = &mut buf.spare_capacity_mut()[..len - done];
+            match nowait::pread(
+                fd,
+                spare.as_mut_ptr().cast(),
+                spare.len(),
+                offset + done as u64,
+            ) {
+                nowait::Read::Done(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                // SAFETY: カーネルが空きの先頭 n バイト（n <= len - done）を書いた
+                nowait::Read::Done(n) => unsafe { buf.set_len(start + done + n) },
+                nowait::Read::Miss | nowait::Read::Unsupported => break,
+            }
+        }
+        if buf.len() == end {
+            return Ok(buf);
+        }
+    }
+    let file = std::sync::Arc::clone(file);
+    // バッファごと渡す（途中で要求が取り消されても、閉包が持つバッファに書くだけ）
+    crate::runtime::offload::offload(move || {
+        let done = buf.len();
+        buf.resize(end, 0);
+        read_exact_at_blocking(&file, &mut buf[done..], offset + (done - start) as u64)?;
+        Ok(buf)
+    })
+    .await
+}
+
+/// `file` の `offset` から `out` を全部読む（offload のスレッドで呼ぶ）
+#[cfg(all(feature = "http2", unix))]
+fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
+}
+
+/// `file` の `offset` から `out` を全部読む（offload のスレッドで呼ぶ。Windows 版）
+#[cfg(all(feature = "http2", windows))]
+fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut n = 0;
+    while n < out.len() {
+        match file.seek_read(&mut out[n..], offset + n as u64) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// ページキャッシュにある分だけを読む `preadv2(RWF_NOWAIT)`（F-304。Linux 4.14+）
 #[cfg(target_os = "linux")]
 mod nowait {
@@ -687,6 +759,39 @@ mod tests {
         let (result, _) = futures::executor::block_on(stream.write_all(data.clone()));
         assert_eq!(result.unwrap(), 5);
         assert_eq!(stream.written, data);
+    }
+
+    /// F-408: 塊の読みは求めた範囲をちょうど返し、前の内容の後ろへ足す。ファイルの終わりに届いたら誤り
+    #[cfg(feature = "http2")]
+    #[test]
+    fn f408_read_chunk_at_returns_the_exact_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f408.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // 理由付き allow: テストのフィクスチャ（ホットパス外）
+        #[allow(clippy::disallowed_methods)]
+        let file = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
+        let read = |buf: bytes::BytesMut, off: usize, len: usize| {
+            futures::executor::block_on(read_chunk_at(&file, buf, off as u64, len))
+        };
+        for (off, len) in [(0, 65_536), (65_537, 65_536), (199_999, 1), (0, 200_000)] {
+            let got = read(bytes::BytesMut::new(), off, len).unwrap();
+            assert_eq!(&got[..], &data[off..off + len]);
+        }
+        let got = read(bytes::BytesMut::from(&b"head"[..]), 100, 50).unwrap();
+        assert_eq!(&got[..4], b"head");
+        assert_eq!(&got[4..], &data[100..150]);
+        for (off, len) in [(199_999, 2), (200_000, 1), (300_000, 10)] {
+            let err = read(bytes::BytesMut::new(), off, len).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        // offload のスレッドで使う読み方
+        let mut out = vec![0u8; 100];
+        read_exact_at_blocking(&file, &mut out, 1234).unwrap();
+        assert_eq!(out, &data[1234..1334]);
+        let err = read_exact_at_blocking(&file, &mut out, 199_950).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     /// F-304: `read_at`・`read_exact_at` が位置・長さ・EOF を従来の `pread` と同じに扱うこと（ページキャッシュに

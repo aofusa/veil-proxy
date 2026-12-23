@@ -180,6 +180,17 @@ pub(super) fn build_h2_static_response(
         memory,
         force_vary,
     );
+    push_h2_static_server_headers(&mut header_store, security);
+    (status, header_store, body)
+}
+
+/// 静的応答の `server`・`alt-svc`
+#[cfg(feature = "http2")]
+#[inline(always)]
+pub(super) fn push_h2_static_server_headers(
+    header_store: &mut Vec<(Bytes, Bytes)>,
+    security: &SecurityConfig,
+) {
     if let Some(ref g) = get_server_header_guard() {
         if !security.removes_response_header(b"server") {
             header_store.push((Bytes::from_static(b"server"), g.value_bytes()));
@@ -191,7 +202,6 @@ pub(super) fn build_h2_static_response(
             header_store.push((Bytes::from_static(b"alt-svc"), g.value_bytes()));
         }
     }
-    (status, header_store, body)
 }
 
 /// HTTP/2 用レスポンスボディ圧縮（`static_response::compress_body` と同じ。失敗したら元のまま）

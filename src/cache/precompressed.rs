@@ -1345,6 +1345,62 @@ pub async fn select_with_content(
     }
 }
 
+/// [`select_to_stream`] が選んだ兄弟
+#[cfg(feature = "http2")]
+pub enum SiblingContent {
+    /// 本体まで読んだ
+    Whole(bytes::Bytes, Sibling),
+    /// 大きいので開いただけ（[`Sibling::info`] でなく、ここのエントリの fd から塊で読む。F-408）
+    Open(CachedFileInfo, Sibling),
+}
+
+/// [`select_with_content`] の、大きい兄弟を塊で送る呼び出し側の版（F-408。`open_static_file` と同じ分かれ目）
+#[cfg(feature = "http2")]
+#[allow(clippy::too_many_arguments)]
+pub async fn select_to_stream(
+    original: At<'_>,
+    original_size: u64,
+    original_validators: &Validators,
+    original_id: FileId,
+    read: ReadStamp,
+    mime: &str,
+    accept_encoding: Option<&[u8]>,
+    pre: Precompressed,
+    compression: &CompressionConfig,
+    ofc: Option<&OpenFileCacheConfig>,
+    content_cfg: &super::StaticContentCacheConfig,
+) -> Option<SiblingContent> {
+    let sib = select(
+        original,
+        original_size,
+        original_validators,
+        original_id,
+        read,
+        mime,
+        accept_encoding,
+        pre,
+        compression,
+        ofc,
+    )
+    .await?;
+    let at = sib.at(original);
+    match super::open_static_file(at, ofc, content_cfg).await? {
+        super::StaticFileOutcome::File(info, data)
+            if info.file_size == sib.info.file_size
+                && data.len() as u64 == info.file_size
+                && read.unchanged() =>
+        {
+            Some(SiblingContent::Whole(data, sib))
+        }
+        super::StaticFileOutcome::Open(info)
+            if info.file_size == sib.info.file_size && read.unchanged() =>
+        {
+            Some(SiblingContent::Open(info, sib))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(all(test, feature = "cache"))]
 mod tests {
     use super::*;
