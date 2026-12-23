@@ -8,20 +8,80 @@ use super::*;
 // F-32: HTTP/2 リクエスト方向ストリーミング
 // ====================
 
+/// 流す経路の上流への書き込みの期限（B-886）。進みの無い時間が [`WRITE_TIMEOUT`] を超えたら打ち切る。
+///
+/// タイマーは書き込みごとに張らず、要求に 1 つだけ持つ（書き込みが初めて待ったときに張る）。満了したときに、いまの
+/// 書き込みが待ち始めてからの時間を見て、残りで張り直す（`src/l4/tls_relay.rs` の `relay` と同じ）。その場で終わる
+/// 書き込みは時計もタイマーも触らない。待った書き込みは粗い時計を 1 回読む。
+#[cfg(feature = "http2")]
+#[derive(Default)]
+pub(super) struct UploadStall {
+    sleep: Option<crate::runtime::time::Sleep>,
+}
+
+#[cfg(feature = "http2")]
+impl UploadStall {
+    /// 1 回の書き込みを待つ。期限を超えて終わらなければ `None`（書き込みの Future は drop されて取り消される。接続は
+    /// 使い回さない）
+    pub(super) async fn bound<F: std::future::Future>(&mut self, write: F) -> Option<F::Output> {
+        let mut write = std::pin::pin!(write);
+        let mut pending_since = None;
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(r) = write.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(r));
+            }
+            let since = *pending_since.get_or_insert_with(crate::runtime::time::coarse_now);
+            self.poll_expired(cx, since).map(|()| None)
+        })
+        .await
+    }
+
+    fn poll_expired(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        since: std::time::Instant,
+    ) -> std::task::Poll<()> {
+        use std::future::Future;
+        loop {
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| crate::runtime::time::sleep(WRITE_TIMEOUT));
+            if std::pin::Pin::new(sleep).poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            let idle = crate::runtime::time::coarse_now().saturating_duration_since(since);
+            match WRITE_TIMEOUT.checked_sub(idle) {
+                Some(rest) if !rest.is_zero() => {
+                    self.sleep = Some(crate::runtime::time::sleep(rest))
+                }
+                _ => return std::task::Poll::Ready(()),
+            }
+        }
+    }
+}
+
 /// 所有バッファ（`Bytes`）をバックエンドへ全量書き込む（部分書き込みを正しく処理）。
 ///
 /// 共通の `write_all`（io.rs）は単一 `write` 前提で部分書き込み時に誤動作するため、
 /// ストリーミング経路では本ヘルパーで `write` をループ呼びする。`Bytes` は `advance` で
 /// ゼロコピーに前進できるため、再アロケーション・再コピーは発生しない。
+///
+/// 進みの無い時間が期限を超えたら `TimedOut`（[`UploadStall`]。部分書き込みのたびに数え直す。B-886）。
 #[cfg(feature = "http2")]
-pub(super) async fn backend_write_all_bytes<B>(backend: &mut B, mut buf: Bytes) -> io::Result<()>
+pub(super) async fn backend_write_all_bytes<B>(
+    backend: &mut B,
+    mut buf: Bytes,
+    stall: &mut UploadStall,
+) -> io::Result<()>
 where
     B: crate::runtime::io::AsyncWriteRent,
 {
     use bytes::Buf;
     while !buf.is_empty() {
         let len = buf.len();
-        let (res, returned) = backend.write(buf).await;
+        let Some((res, returned)) = stall.bound(backend.write(buf)).await else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
         match res {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -51,7 +111,11 @@ where
 /// `write` に分かれるが、ストリーミングバックエンドは Nagle 有効（nodelay 未設定）で
 /// カーネルが結合するため実パケット数は抑えられる。
 #[cfg(feature = "http2")]
-pub(super) async fn send_backend_chunk<B>(backend: &mut B, data: Bytes) -> io::Result<()>
+pub(super) async fn send_backend_chunk<B>(
+    backend: &mut B,
+    data: Bytes,
+    stall: &mut UploadStall,
+) -> io::Result<()>
 where
     B: crate::runtime::io::AsyncWriteRent,
 {
@@ -60,9 +124,9 @@ where
     }
     let mut header = Vec::with_capacity(18);
     push_chunk_size_line(&mut header, data.len());
-    backend_write_all_bytes(backend, Bytes::from(header)).await?;
-    backend_write_all_bytes(backend, data).await?;
-    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n")).await?;
+    backend_write_all_bytes(backend, Bytes::from(header), stall).await?;
+    backend_write_all_bytes(backend, data, stall).await?;
+    backend_write_all_bytes(backend, Bytes::from_static(b"\r\n"), stall).await?;
     Ok(())
 }
 
