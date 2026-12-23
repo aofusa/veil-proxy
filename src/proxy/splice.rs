@@ -693,8 +693,7 @@ pub(super) async fn splice_transfer_response_ktls(
                     // Content-Length 転送: splice でゼロコピー
                     let remaining = content_length.saturating_sub(start.send);
                     if remaining > 0 {
-                        // 本文の輪は、見出しを中継する poll の関数へ展開させない（B-945）
-                        let mut body = std::pin::pin!(splice_body_transfer(
+                        let (transferred, _) = splice_body_transfer(
                             backend_stream,
                             client_tcp,
                             pipe,
@@ -703,9 +702,8 @@ pub(super) async fn splice_transfer_response_ktls(
                             // 回る。F-292 の交互 A/B で決めた）
                             true,
                             READ_TIMEOUT,
-                        ));
-                        let (transferred, _) =
-                            std::future::poll_fn(|cx| poll_outlined(body.as_mut(), cx)).await;
+                        )
+                        .await;
                         total += transferred;
                         // B-17: CL 未達のままの終了はクライアントを待たせないようクローズ
                         complete = transferred >= remaining as u64;
