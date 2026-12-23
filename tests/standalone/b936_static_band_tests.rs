@@ -4,6 +4,7 @@
 //! 読んだ量は `/proc/<pid>/io` の `rchar`（read 系のシステムコールが返したバイト数）で見る。
 
 use super::f408_h2_static_streaming_tests::*;
+use super::h2_raw_client::serial;
 use super::standalone::parity::*;
 use super::standalone::*;
 
@@ -59,16 +60,17 @@ fn check(protos: &[Proto]) {
             "no sibling read {read}"
         );
 
-        // 本文を返さない・一部だけ・兄弟を返す応答は、元のファイルを丸ごと読まない
+        // 本文を返さない・一部だけ・兄弟を返す応答は、元のファイルを丸ごと読まない（読んだ量は最後にまとめて見る）
+        let mut reads = Vec::new();
         let (read, r) = ask("HEAD", "/plain/band.js", &[]);
         assert_eq!((r.status, r.body.len()), (200, 0));
         assert_eq!(r.header("content-length"), Some(&*size));
         assert_eq!(r.header("etag"), Some(&*etag));
-        assert!(read < SIZE / 4, "HEAD read {read}");
+        reads.push(("HEAD", read));
         let (read, r) = ask("GET", "/plain/band.js", &[("if-none-match", &etag)]);
         assert_eq!((r.status, r.body.len()), (304, 0));
         assert_eq!(r.header("etag"), Some(&*etag));
-        assert!(read < SIZE / 4, "304 read {read}");
+        reads.push(("304", read));
         let (read, r) = ask("GET", "/plain/band.js", &[("range", "bytes=70000-70099")]);
         assert_eq!(r.status, 206);
         assert!(r.body == data[70_000..70_100]);
@@ -76,11 +78,13 @@ fn check(protos: &[Proto]) {
             r.header("content-range"),
             Some(&*format!("bytes 70000-70099/{size}"))
         );
-        assert!(read < SIZE / 4, "a range read {read}");
+        reads.push(("a range", read));
         let (read, r) = ask("GET", "/pre/sib.js", &ae);
         assert_eq!((r.status, r.header("content-encoding")), (200, Some("br")));
         assert!(r.body == br);
-        assert!(read < SIZE / 4, "a sibling read {read}");
+        reads.push(("a sibling", read));
+        reads.retain(|&(_, read)| read >= SIZE / 4);
+        assert!(reads.is_empty(), "{proto:?} read the whole file: {reads:?}");
     }
 }
 
