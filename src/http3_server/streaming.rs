@@ -614,9 +614,6 @@ pub(super) fn drive_response_flush(
                 // 送り直しなどで quiche に送り残しが在る間も、駆動は枠の分を足し続けるので、送り残しは無くならない。quiche は同じ
                 // urgency をストリームの番号の順に出すので、後から来た小さい応答がファイルの終わりまで待つ。incremental の
                 // ストリームは、ほかの応答の後に、ファイルどうしは交互に出る（クライアントが信号を送った要求はそのまま）
-                if ps.prio == H3_PRIORITY_DEFAULT {
-                    set_stream_priority(conn, stream_id, ps.prio | H3_PRIORITY_INCREMENTAL);
-                }
                 return true;
             }
             #[cfg(any(feature = "grpc", feature = "handler"))]
