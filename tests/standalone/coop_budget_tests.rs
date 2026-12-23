@@ -217,9 +217,14 @@ fn median_max(mut v: Vec<Duration>) -> (Duration, Duration, usize) {
 }
 
 /// B の所要時間を A の無い時と A の送信中とで並べて出し、送信中に [`STALL`] を超えて待たされたら落とす。`flood` は
-/// A を始めて、送り続けた区間を返す
-fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() -> Window) {
-    measure_within(STALL, label, veil, on, flood);
+/// A を始めて、送り続けた区間を返す。戻り値は B の中央値（A の無い時・A の送信中）
+fn measure(
+    label: &str,
+    veil: &VeilProcess,
+    on: ProbeOn,
+    flood: impl FnOnce() -> Window,
+) -> (Duration, Duration) {
+    measure_within(STALL, label, veil, on, flood)
 }
 
 /// [`measure`] と同じで、B の 1 本の上限を `stall` にする
@@ -229,7 +234,7 @@ fn measure_within(
     veil: &VeilProcess,
     on: ProbeOn,
     flood: impl FnOnce() -> Window,
-) {
+) -> (Duration, Duration) {
     let stop = Arc::new(AtomicBool::new(false));
     let prober = probe(on, stop.clone());
     let base_from = Instant::now();
@@ -279,6 +284,7 @@ fn measure_within(
         "{label}: another connection on the same worker waited {max:?} while A was sending \
          (median {med:?}, n={n}; without A: median {base_med:?} max {base_max:?}; flood {flood_time:?})"
     );
+    (base_med, med)
 }
 
 const PING_ROUTE: &str = r#"
@@ -520,7 +526,13 @@ fn b816_h1_upload_relayed_does_not_starve_the_worker() {
 
 /// ダウンロードの向き: A = 大きな応答を `per_round` 本ずつ `rounds` 回要求し、届く暗号文を復号せずに読み捨てる
 /// （veil の暗号化より速い）。次の回の要求は、前の回の本文の分が届いてから送る
-fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) {
+fn download(
+    label: &str,
+    path: &str,
+    h2: bool,
+    per_round: usize,
+    rounds: usize,
+) -> (Duration, Duration) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path(), None);
@@ -597,7 +609,7 @@ fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) 
             end: Instant::now(),
             result,
         }
-    });
+    })
 }
 
 #[test]
@@ -618,7 +630,12 @@ fn b816_download_h2_memory_does_not_starve_the_worker() {
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
     // 1 回に 32 本まで（以前は丸ごと読む量の上限 256 MiB = 64 本を超えた分が 503 になった。B-863。今は塊で送る。F-408）
-    download("download/h2-file", "/file/big.bin", true, 32, 60);
+    let (alone, during) = download("download/h2-file", "/file/big.bin", true, 32, 60);
+    // 譲っていれば、A が無い時の 2〜10 倍で済む。io_uring で、完了の刈り取りを `SUBMIT_INTERVAL` に任せると 170 倍（約 50 ms）
+    assert!(
+        during < alone * 50,
+        "another connection waited {during:?} at the median (without A: {alone:?})"
+    );
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、[`FLOOD_FOR`] の間の未知の種別のフレーム、
