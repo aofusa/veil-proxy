@@ -252,12 +252,13 @@ impl TlsWriteSink for rustls::ClientConnection {
 }
 
 /// ユーザー空間の TLS の `read_plaintext` の形（定数引数 `MODE`）: 1 回だけ poll して終える読み取り（`try_read`）。
-/// 協調の予算を数えず、`Pending` を返さない（`read_at_once` が頼っている。B-816）
+/// 協調の予算を数えず、`Pending` を返さない（`read_at_once` が頼っている。B-816）。平文の出ない生の `read(2)` が [`FILL_READS`]
+/// 回続いたら、続きがソケットに在っても `WouldBlock` を返す（可読の待ちはすぐ終わる。B-880）
 pub(crate) const READ_TRY: u8 = 0;
 /// `read_ready`（平文が出なければ `WouldBlock`。B-769）。reactor は生の `read(2)` の前に予算を数える。io_uring は数えないので
-/// [`READ_TRY`] と同じ値（実体を増やさない）
+/// [`READ_TRY`] と同じ値（実体を増やさない。回数の上限で戻った後の可読の待ちが、必ず実行器へ戻る）
 pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
-/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
+/// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数え、io_uring は平文の出ない `read(2)` のたびに譲る（B-880）
 pub(crate) const READ_WAIT: u8 = 2;
 /// [`READ_TRY`] のうち、生の `read(2)` 1 回で平文が出なければ `Interrupted` を返すもの（サーバの側だけ）。回数の上限は
 /// 呼び出し側（`l4::tls_relay::RelayClient::read_now`）が持つ。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
@@ -271,7 +272,8 @@ pub(crate) const FILL_MAX: usize = 64 * 1024;
 /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコード 1 つと、その読みに丸ごと入る分
 pub(crate) const FILL_PER_READ: usize = 2 * 16384;
 /// `fill_plaintext_nonblocking` の 1 回の呼び出しで、生の読み（16 KiB）を行う回数の上限。平文の出ないレコードの列は
-/// 大きさの判定に届かないので、回数でも区切る（B-865）。L4 の TLS 終端の `read_now` も同じ回数で区切る（B-774）
+/// 大きさの判定に届かないので、回数でも区切る（B-865）。L4 の TLS 終端の `read_now`（B-774）と、待たない読み（[`READ_TRY`]。B-880）も同じ
+/// 回数で区切る
 pub(crate) const FILL_READS: usize = FILL_MAX / 16384;
 
 /// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
@@ -1361,6 +1363,6 @@ pub(crate) enum RxFed {
     Fed,
     /// 相手が切断した（EOF）。
     Eof,
-    /// 読めるデータが無い（readable を待つ）。
+    /// 読めるデータが無い、または平文の出ない読みが上限まで続いた（B-880）（readable を待つ）。
     WouldBlock,
 }
