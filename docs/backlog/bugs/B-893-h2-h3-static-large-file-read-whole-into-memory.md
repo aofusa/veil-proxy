@@ -9,7 +9,7 @@
 
 ## 再現と数字（2026-12-23）
 
-試験は `tests/standalone/b893_static_large_file_tests.rs`（Linux だけ。`standalone_e2e` の `b893_`）。`assert!` は F-408 の後の上限なので、直すまで赤（`#[ignore]` は付けていない）。`features=full` と `full,epoll` の GitHub ランナー（debug ビルド）で同じ結果。
+試験は `tests/standalone/b893_static_large_file_tests.rs`（Linux だけ。`standalone_e2e` の `b893_`）。`assert!` は F-408 の後の上限なので、直すまで赤（`#[ignore]` は付けていない）。`features=full` と `full,epoll` の GitHub ランナー（debug ビルド）で同じ結果（dev-check 51267285073 = `full`、51267328776 = `full,epoll`。どちらも赤 7 本・緑の守り 1 本。clippy `full` は 51267279393 で成功）。
 
 ### 1 つの要求でのメモリの増え（300 MiB の疎なファイル。最初の 1 MiB で窓を返さない）
 
