@@ -2,8 +2,8 @@
 //!
 //! バイダイレクショナルストリーム転送、ロードバランシング、TLS パススルーを実装する。
 
+use super::tls_relay;
 use crate::config::{L4LbAlgorithm, L4ListenerConfig, L4TlsMode, CURRENT_CONFIG};
-use crate::runtime::io::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt};
 use crate::runtime::offload::offload;
 // splice(2) は Linux 専用（設計ドキュメント 3.3 節）。BSD は forward_direction の
 // ユーザースペース read/write 転送へフォールバックするため splice/Pipe は使わない。
@@ -1243,91 +1243,80 @@ async fn accept_l4_tls_client(
     }
 }
 
-/// TLS 終端後のクライアント平文ストリームと upstream 間の双方向転送（Proxy-Wasm のネットワークフィルタの無い接続。フィルタの
-/// ある接続は `bidirectional_forward_tls_terminate_wasm`）。
-///
-/// splice は平文 fd が両端に揃う場合のみ使えるため、TLS 復号後は WebSocket 転送と同様の
-/// ポーリングループで実装する（`&mut` クライアントと `&` upstream の同時借用を避ける）。
-async fn bidirectional_forward_tls_terminate<C>(
-    client: &mut C,
-    upstream: &IoUringTcpStream,
-    idle_timeout: Duration,
-    listener_name: &str,
-) where
-    C: AsyncReadRent + AsyncWriteRent + Unpin,
-{
-    #[allow(clippy::uninit_vec)]
-    let make_buf = || {
-        let mut b = Vec::with_capacity(BUF_SIZE);
-        // SAFETY: read で上書きするため未初期化領域は読まない。
-        unsafe { b.set_len(BUF_SIZE) };
-        b
-    };
+/// TLS 終端の L4 の、Proxy-Wasm のネットワークフィルタ（1 方向分。F-133）。読んだデータをフィルタに通してから書く
+#[cfg(feature = "wasm")]
+struct WasmDataFilter<'a> {
+    engine: Option<&'a crate::wasm::FilterEngine>,
+    modules: &'a [crate::wasm_plugin_config::ModuleRef],
+    conn: Option<&'a Arc<crate::wasm::ConnAddrs>>,
+    listener_name: &'a str,
+    /// クライアント → 上流の方向
+    downstream: bool,
+    /// B-319: Pause したデータ
+    hold: PauseHold,
+}
 
-    'outer: loop {
-        let mut had_activity = false;
-
-        let buf = make_buf();
-        match timeout(idle_timeout, client.read(buf)).await {
-            Ok((Ok(0), _)) => break,
-            Ok((Ok(n), mut b)) => {
-                unsafe { b.set_len(n) };
-                let mut pending = b;
-                let mut remaining = n;
-                while remaining > 0 {
-                    let (wres, returned) = upstream.write(pending).await;
-                    pending = returned;
-                    match wres {
-                        Ok(0) | Err(_) => break 'outer,
-                        Ok(wn) => remaining = shift_unsent(&mut pending, wn),
+#[cfg(feature = "wasm")]
+impl tls_relay::DataFilter for WasmDataFilter<'_> {
+    async fn apply(&mut self, mut buf: Vec<u8>) -> Option<Vec<u8>> {
+        let Some(engine) = self.engine else {
+            return Some(buf);
+        };
+        let data = self.hold.input(&buf);
+        let result = if self.downstream {
+            engine
+                .on_downstream_data_with_modules(self.modules, data.clone(), false, self.conn)
+                .await
+        } else {
+            engine
+                .on_upstream_data_with_modules(self.modules, data.clone(), false, self.conn)
+                .await
+        };
+        buf.clear();
+        match result {
+            // WASM が書き換えた（あるいは未変更の）データ。長さを変えて容量を超えたときだけ再確保する
+            crate::wasm::NetworkFilterResult::Continue { data } => buf.extend_from_slice(&data),
+            crate::wasm::NetworkFilterResult::Close => {
+                debug!(
+                    "[L4:{}] WASM module requested connection close (tls terminate, {})",
+                    self.listener_name,
+                    if self.downstream {
+                        "downstream"
+                    } else {
+                        "upstream"
                     }
-                }
-                had_activity = true;
+                );
+                return None;
             }
-            Ok((Err(_), _)) => break,
-            Err(_) => {}
-        }
-
-        let buf = make_buf();
-        match timeout(idle_timeout, upstream.read(buf)).await {
-            Ok((Ok(0), _)) => break,
-            Ok((Ok(n), mut b)) => {
-                unsafe { b.set_len(n) };
-                if !b.is_empty() {
-                    let (wres, _) = client.write_all(b).await;
-                    if wres.is_err() {
-                        break;
-                    }
+            // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
+            crate::wasm::NetworkFilterResult::Pause => {
+                if !self.hold.hold(data) {
+                    warn!(
+                        "[L4:{}] WASM module paused past the hold limit; closing",
+                        self.listener_name
+                    );
+                    return None;
                 }
-                had_activity = true;
             }
-            Ok((Err(_), _)) => break,
-            Err(_) => {}
         }
-
-        if !had_activity {
-            debug!("[L4:{}] TLS terminate idle timeout", listener_name);
-            break;
-        }
+        Some(buf)
     }
 }
 
-/// TLS 終端の L4 の、Proxy-Wasm のネットワークフィルタのある接続の転送（F-133）。[`bidirectional_forward_tls_terminate`] と
-/// 同じループで、読んだデータをフィルタに通してから書く。`conn` は接続の両端（[`wasm_conn_addrs`]）。
+/// TLS 終端の L4 の、Proxy-Wasm のネットワークフィルタのある接続の転送（F-133）。フィルタの無い接続と同じ中継
+/// （[`tls_relay::relay`]）で、読んだデータをフィルタに通してから書く。`conn` は接続の両端（[`wasm_conn_addrs`]）。
 ///
 /// フィルタの無い接続の転送とは別の関数にして、呼び出し元が接続ごとに 1 回箱に入れる: 同じ関数の分岐にすると、Wasm の段の
 /// future（接続の両端の引数を含む）がフィルタの無い接続の future の大きさにも載る（B-562）
 #[cfg(feature = "wasm")]
-async fn bidirectional_forward_tls_terminate_wasm<C>(
+async fn bidirectional_forward_tls_terminate_wasm<C: tls_relay::RelayClient>(
     client: &mut C,
     upstream: &IoUringTcpStream,
     idle_timeout: Duration,
     listener_name: &str,
     wasm_modules: &[crate::wasm_plugin_config::ModuleRef],
     conn: Option<Arc<crate::wasm::ConnAddrs>>,
-) where
-    C: AsyncReadRent + AsyncWriteRent + Unpin,
-{
+) {
     let conn = conn.as_ref();
     let engine = CURRENT_CONFIG.load().wasm_filter_engine.clone();
 
@@ -1347,137 +1336,23 @@ async fn bidirectional_forward_tls_terminate_wasm<C>(
         }
     }
 
-    #[allow(clippy::uninit_vec)]
-    let make_buf = || {
-        let mut b = Vec::with_capacity(BUF_SIZE);
-        // SAFETY: read で上書きするため未初期化領域は読まない。
-        unsafe { b.set_len(BUF_SIZE) };
-        b
+    let filter = |downstream| WasmDataFilter {
+        engine: engine.as_deref(),
+        modules: wasm_modules,
+        conn,
+        listener_name,
+        downstream,
+        hold: PauseHold::default(),
     };
-
-    // B-319: Pause したデータ（方向ごと）
-    let (mut down_hold, mut up_hold) = (PauseHold::default(), PauseHold::default());
-    'outer: loop {
-        let mut had_activity = false;
-
-        let buf = make_buf();
-        match timeout(idle_timeout, client.read(buf)).await {
-            Ok((Ok(0), _)) => break,
-            Ok((Ok(n), mut b)) => {
-                unsafe { b.set_len(n) };
-
-                // downstream (client → upstream) データを WASM フィルタへ通す
-                let data = down_hold.input(&b[..n]);
-                if let Some(ref engine) = engine {
-                    let result = engine
-                        .on_downstream_data_with_modules(wasm_modules, data.clone(), false, conn)
-                        .await;
-                    match result {
-                        crate::wasm::NetworkFilterResult::Continue { data } => {
-                            // WASM が書き換えた（あるいは未変更の）データで b の内容を
-                            // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
-                            // 変えた場合でも安全なように clear + extend_from_slice で扱う
-                            // （超過時のみ再確保、通常は同容量内で完結）。
-                            b.clear();
-                            b.extend_from_slice(&data);
-                        }
-                        crate::wasm::NetworkFilterResult::Close => {
-                            debug!(
-                                "[L4:{}] WASM module requested connection close (tls terminate, downstream)",
-                                listener_name
-                            );
-                            break 'outer;
-                        }
-                        // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
-                        crate::wasm::NetworkFilterResult::Pause => {
-                            if !down_hold.hold(data) {
-                                warn!(
-                                    "[L4:{}] WASM module paused past the hold limit; closing",
-                                    listener_name
-                                );
-                                break 'outer;
-                            }
-                            b.clear();
-                        }
-                    }
-                }
-
-                let n = b.len();
-                let mut pending = b;
-                let mut remaining = n;
-                while remaining > 0 {
-                    let (wres, returned) = upstream.write(pending).await;
-                    pending = returned;
-                    match wres {
-                        Ok(0) | Err(_) => break 'outer,
-                        Ok(wn) => remaining = shift_unsent(&mut pending, wn),
-                    }
-                }
-                had_activity = true;
-            }
-            Ok((Err(_), _)) => break,
-            Err(_) => {}
-        }
-
-        let buf = make_buf();
-        match timeout(idle_timeout, upstream.read(buf)).await {
-            Ok((Ok(0), _)) => break,
-            Ok((Ok(n), mut b)) => {
-                unsafe { b.set_len(n) };
-
-                // upstream (backend → client) データを WASM フィルタへ通す。
-                let data = up_hold.input(&b[..n]);
-                if let Some(ref engine) = engine {
-                    let result = engine
-                        .on_upstream_data_with_modules(wasm_modules, data.clone(), false, conn)
-                        .await;
-                    match result {
-                        crate::wasm::NetworkFilterResult::Continue { data } => {
-                            // WASM が書き換えた（あるいは未変更の）データで b の内容を
-                            // 置き換える。capacity は BUF_SIZE だが、モジュールが長さを
-                            // 変えた場合でも安全なように clear + extend_from_slice で扱う
-                            // （超過時のみ再確保、通常は同容量内で完結）。
-                            b.clear();
-                            b.extend_from_slice(&data);
-                        }
-                        crate::wasm::NetworkFilterResult::Close => {
-                            debug!(
-                                "[L4:{}] WASM module requested connection close (tls terminate, upstream)",
-                                listener_name
-                            );
-                            break 'outer;
-                        }
-                        // B-319: Pause は転送せずに持ち、次に読んだ分と合わせてもう一度渡す
-                        crate::wasm::NetworkFilterResult::Pause => {
-                            if !up_hold.hold(data) {
-                                warn!(
-                                    "[L4:{}] WASM module paused past the hold limit; closing",
-                                    listener_name
-                                );
-                                break 'outer;
-                            }
-                            b.clear();
-                        }
-                    }
-                }
-
-                if !b.is_empty() {
-                    let (wres, _) = client.write_all(b).await;
-                    if wres.is_err() {
-                        break;
-                    }
-                }
-                had_activity = true;
-            }
-            Ok((Err(_), _)) => break,
-            Err(_) => {}
-        }
-
-        if !had_activity {
-            debug!("[L4:{}] TLS terminate idle timeout", listener_name);
-            break;
-        }
-    }
+    tls_relay::relay(
+        client,
+        upstream,
+        idle_timeout,
+        listener_name,
+        filter(true),
+        filter(false),
+    )
+    .await;
 
     if let Some(ref engine) = engine {
         engine
@@ -1602,8 +1477,15 @@ async fn handle_l4_tls_terminate_connection(
         .await;
         return;
     }
-    bidirectional_forward_tls_terminate(&mut tls_client, &upstream, idle_timeout, &config.name)
-        .await;
+    tls_relay::relay(
+        &mut tls_client,
+        &upstream,
+        idle_timeout,
+        &config.name,
+        tls_relay::PassThrough,
+        tls_relay::PassThrough,
+    )
+    .await;
 }
 
 #[cfg(test)]

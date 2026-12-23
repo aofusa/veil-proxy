@@ -259,6 +259,10 @@ pub(crate) const READ_TRY: u8 = 0;
 pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
 /// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
 pub(crate) const READ_WAIT: u8 = 2;
+/// [`READ_TRY`] のうち、生の `read(2)` 1 回で平文が出なければ `Interrupted` を返すもの（サーバの側だけ）。回数の上限は
+/// 呼び出し側（`l4::tls_relay::RelayClient::read_now`）が持つ。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
+/// フューチャまで太る（B-774）
+pub(crate) const READ_STEP: u8 = 3;
 
 /// `fill_plaintext_nonblocking` の読み溜めの上限。`mesh::tcp::BUF`（`pump` の 1 回分）と同じ値で、次の `pump` の `read`
 /// 1 回で空になる。暗号文が溜まっている間は、1 回の `pump` が運ぶ量が約 48 KiB になり、その分の書き込みと可読の待ちが
@@ -267,7 +271,7 @@ pub(crate) const FILL_MAX: usize = 64 * 1024;
 /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコード 1 つと、その読みに丸ごと入る分
 pub(crate) const FILL_PER_READ: usize = 2 * 16384;
 /// `fill_plaintext_nonblocking` の 1 回の呼び出しで、生の読み（16 KiB）を行う回数の上限。平文の出ないレコードの列は
-/// 大きさの判定に届かないので、回数でも区切る（B-865）
+/// 大きさの判定に届かないので、回数でも区切る（B-865）。L4 の TLS 終端の `read_now` も同じ回数で区切る（B-774）
 pub(crate) const FILL_READS: usize = FILL_MAX / 16384;
 
 /// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の
@@ -336,10 +340,22 @@ pub(crate) async fn flush_tls_writev(
     Ok(())
 }
 
-/// 上流の HTTP/2 の、ユーザー空間の TLS の書き込み 1 回（B-833）。暗号化は [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の
-/// 間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を読める）。`write` + [`flush_tls_writev`] と同じ
-/// 順に同じバイトを書く。
-#[cfg(feature = "http2")]
+/// 待たない読み取り（ユーザー空間の TLS の `read_ready`・復号済みの平文の取り出し）を、その場で終わらせる
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
+pub(crate) fn read_at_once(
+    read: impl std::future::Future<Output = (io::Result<usize>, Vec<u8>)>,
+) -> (io::Result<usize>, Vec<u8>) {
+    use futures::FutureExt;
+    read.now_or_never().unwrap_or_else(|| {
+        let e = io::Error::other("a read that never waits was left pending");
+        (Err(e), Vec::new())
+    })
+}
+
+/// ユーザー空間の TLS の書き込み 1 回（上流の HTTP/2。B-833。L4 の TLS 終端の中継のクライアントの側。B-774）。暗号化は
+/// [`Self::begin`] で済ませ、書き出しは [`Self::poll`] の間だけ rustls の状態を借りる（送信バッファの空きを待つ間に、同じ接続を
+/// 読める）。`write` + [`flush_tls_writev`] と同じ順に同じバイトを書く。
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
 pub(crate) struct ClientTlsWrite {
     /// 完了で返す平文
     buf: Vec<u8>,
@@ -350,12 +366,12 @@ pub(crate) struct ClientTlsWrite {
     writable: crate::runtime::tcp::WritableFd,
 }
 
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "l4-proxy"))]
 impl ClientTlsWrite {
     /// `buf[at..]` を、rustls が受け取れる分だけ暗号化して送信待ちに積む（残りは呼び出し側が次の書き込みで続ける）
-    pub(crate) fn begin(
+    pub(crate) fn begin<D>(
         fd: RawFd,
-        conn: Option<&mut rustls::ClientConnection>,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
         buf: Vec<u8>,
         at: usize,
     ) -> Self {
@@ -378,11 +394,28 @@ impl ClientTlsWrite {
         }
     }
 
+    /// close_notify を送信待ちに積む（平文は無い。積み済みなら、残りの暗号文を書き切るだけ）
+    #[cfg(feature = "l4-proxy")]
+    pub(crate) fn close_notify<D>(
+        fd: RawFd,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
+    ) -> Self {
+        if let Some(conn) = conn {
+            conn.send_close_notify();
+        }
+        Self {
+            buf: Vec::new(),
+            accepted: Ok(0),
+            waiting: false,
+            writable: crate::runtime::tcp::wait_writable_fd(fd),
+        }
+    }
+
     /// 送信待ちの暗号文を書き切るまで進める。`Ready` の後は poll しない
-    pub(crate) fn poll(
+    pub(crate) fn poll<D>(
         &mut self,
         fd: RawFd,
-        conn: Option<&mut rustls::ClientConnection>,
+        conn: Option<&mut rustls::ConnectionCommon<D>>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<(io::Result<usize>, Vec<u8>)> {
         use std::future::Future;
