@@ -249,6 +249,9 @@ where
         conn.release_conn_send_window(unused)?;
         notify.notify();
     }
+    if pulls.is_empty() {
+        conn.trim_write_buf();
+    }
     if !waiting {
         return Ok(());
     }

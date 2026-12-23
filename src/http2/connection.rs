@@ -1984,6 +1984,14 @@ where
         self.conn_send_window
     }
 
+    /// 大きい静的配信の後に、太った送信バッファを放す（F-408）。1 単位 256 KiB を積むと 512 KiB まで太り、アイドルの接続が閉じる
+    /// まで持っていた。中継の応答で太る大きさ（flush の閾の 2 倍）までは残す
+    pub(crate) fn trim_write_buf(&mut self) {
+        if self.write_buf.is_empty() && self.write_buf.capacity() > 2 * WRITE_BUF_FLUSH_THRESHOLD {
+            self.write_buf = Vec::new();
+        }
+    }
+
     /// 接続の送信ウィンドウから `n` を取り分ける（読み終わった時に、ほかのストリームが使い切っていないように。F-408）
     pub(crate) fn hold_conn_send_window(&mut self, n: u32) {
         self.conn_send_window -= n as i32;
@@ -3961,6 +3969,22 @@ mod tests {
             }
         ));
         assert!(matches!(conn.try_read_frame_buffered(), Ok(None)));
+    }
+
+    /// F-408: 送信バッファは、空で太っている時だけ放す
+    #[test]
+    fn f408_trim_write_buf_releases_only_large_empty_buffers() {
+        let mut conn = conn_with_open_stream(1);
+        conn.write_buf = Vec::with_capacity(4 * WRITE_BUF_FLUSH_THRESHOLD);
+        conn.write_buf.push(1);
+        conn.trim_write_buf();
+        assert_eq!(conn.write_buf, [1]);
+        conn.write_buf.clear();
+        conn.trim_write_buf();
+        assert_eq!(conn.write_buf.capacity(), 0);
+        conn.write_buf.reserve_exact(WRITE_BUF_FLUSH_THRESHOLD);
+        conn.trim_write_buf();
+        assert!(conn.write_buf.capacity() >= WRITE_BUF_FLUSH_THRESHOLD);
     }
 
     #[test]
