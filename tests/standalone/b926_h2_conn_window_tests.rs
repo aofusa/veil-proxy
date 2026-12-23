@@ -84,7 +84,7 @@ url = "http://127.0.0.1:{up}/"
         };
         match f.kind {
             4 if f.flags & 1 == 0 => {
-                for s in f.payload.chunks_exact(6) {
+                for s in f.payload.as_chunks::<6>().0 {
                     if u16::from_be_bytes([s[0], s[1]]) == 4 {
                         let v = u32::from_be_bytes([s[2], s[3], s[4], s[5]]);
                         stream_credit += i64::from(v) - 65535;
