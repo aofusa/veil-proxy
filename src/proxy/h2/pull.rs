@@ -123,7 +123,8 @@ pub(super) async fn send_file(
         let Some(take) = gate.credit(resp_tx).await else {
             break;
         };
-        let read = crate::runtime::io::read_chunk_at(file, buf_get(take), start + sent, take).await;
+        let read =
+            crate::runtime::io::read_chunk_at(file, buf_get(take), start + sent + 1, take).await;
         let mut buf = match read {
             Ok(b) => b,
             Err(e) => {
