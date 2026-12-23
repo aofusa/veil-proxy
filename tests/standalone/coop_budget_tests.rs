@@ -36,7 +36,7 @@ const MIN_FLOOD: Duration = Duration::from_millis(2500);
 
 /// B-908: 大きな応答を遅れずに読む相手へ送る間の、B の待ちの上限（中央値・1 本の最大）。debug のビルドと GitHub のランナーで、
 /// 譲っていれば中央値 0.6〜6 ms・最大 16 ms まで。io_uring で完了の刈り取りを `SUBMIT_INTERVAL` に任せると、中央値も最大も
-/// 280 ms〜1 秒になる
+/// 260 ms〜1 秒になる
 const DOWNLOAD_MEDIAN: Duration = Duration::from_millis(30);
 const DOWNLOAD_MAX: Duration = Duration::from_millis(150);
 
@@ -533,7 +533,13 @@ fn b816_h1_upload_relayed_does_not_starve_the_worker() {
 /// ダウンロードの向き: A = 大きな応答を `per_round` 本ずつ `rounds` 回要求し、届く暗号文を復号せずに読み捨てる
 /// （veil の暗号化より速い）。次の回の要求は、前の回の本文の分が届いてから送る。B の待ちは [`DOWNLOAD_MEDIAN`]・
 /// [`DOWNLOAD_MAX`] まで
-fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) {
+fn download(
+    label: &str,
+    path: &str,
+    h2: bool,
+    per_round: usize,
+    rounds: usize,
+) -> (Duration, Duration) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path(), None);
@@ -618,6 +624,7 @@ fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) 
         during < DOWNLOAD_MEDIAN.max(alone * 20),
         "{label}: another connection waited {during:?} at the median (without A: {alone:?})"
     );
+    (alone, during)
 }
 
 #[test]
@@ -638,7 +645,13 @@ fn b816_download_h2_memory_does_not_starve_the_worker() {
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
     // 1 回に 32 本まで（以前は丸ごと読む量の上限 256 MiB = 64 本を超えた分が 503 になった。B-863。今は塊で送る。F-408）
-    download("download/h2-file", "/file/big.bin", true, 32, 60);
+    let (alone, during) = download("download/h2-file", "/file/big.bin", true, 32, 60);
+    // 譲っていれば、A が無い時の 2〜15 倍で済む。io_uring で、完了の刈り取りを `SUBMIT_INTERVAL` に任せると 35〜170 倍
+    // （ストリームのタスクの poll も数に入るので、ほかの 3 つより短く、[`DOWNLOAD_MEDIAN`] を超えないことがある）
+    assert!(
+        during < alone * 50,
+        "another connection waited {during:?} at the median (without A: {alone:?})"
+    );
 }
 
 /// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、[`FLOOD_FOR`] の間の未知の種別のフレーム、
