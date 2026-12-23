@@ -31,6 +31,8 @@ File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k
 `[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す経路）の行を足す（F-374）。
 `--h2-upstream` は上流が HTTP/2（h2c）の転送のルート（`/u/`・`/u4k/`・`/u512/`）と `*_h2cup*` の行を足す。場合ごとに、上流が
 本当に HTTP/2 で話したことを計測の前に 1 回確かめる（F-395）。
+`--l4` は L4（`[[l4]]`）のリスナー（平文・TLS 終端。上流は同じ nginx の平文）と `l4_proxy_*`・`l4tls_proxy_*` の行を足す。L4 の行は、
+負荷ツールが結果を出さない回・要求が 0 件の回も外す回にする（F-397）。`--dry-run` は設定と負荷の命令を印字して終わる。
 """
 
 import argparse
@@ -59,6 +61,8 @@ STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
 # `--h2-upstream` の h2c の上流（F-395）。(upstream の名前, ルートの接頭辞, nginx の待ち受けポート, `http2_chunk_size`。None は既定の 8k)
 H2_UPSTREAMS = (("h2up", "u", 18082, None), ("h2up4k", "u4k", 18083, "4k"), ("h2up512", "u512", 18084, "512"))
+# `--l4` の L4 のリスナー（F-397）。平文と TLS 終端（証明書は `[tls]` のもの）。上流はどちらも nginx の `BACKEND`（平文）
+L4_CLEAR, L4_TLS = 18090, 18091
 # 上流の確かめの要求に付けるヘッダ。nginx はこのヘッダのある要求だけを記録する（計測の間の要求は記録しない）
 PROBE_HEADER = "x-veil-ab-probe"
 PROBE_LOG = "h2probe.log"
@@ -70,7 +74,7 @@ allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "
 denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
-def cases(h2_upstream=False):
+def cases(h2_upstream=False, l4=False):
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
@@ -123,7 +127,24 @@ def cases(h2_upstream=False):
             ("h2c_h2cup512_54k", "h2load", "u512", "index.html"),
         ):
             out.append((name, tool, f"http://127.0.0.1:{CLEAR}/{prefix}/{file}"))
+    # `--l4` のときだけ: L4 の中継（平文・TLS 終端）。クライアントは wrk の HTTP/1.1 の接続の使い回し（F-397）
+    if l4:
+        for size, name in (("3b", "3b.html"), ("54k", "index.html")):
+            out += [
+                (f"l4_proxy_{size}", "wrk", f"http://127.0.0.1:{L4_CLEAR}/{name}"),
+                (f"l4tls_proxy_{size}", "wrk", f"https://127.0.0.1:{L4_TLS}/{name}"),
+            ]
     return out
+
+
+def is_l4(name):
+    """`--l4` の行か。"""
+    return name.startswith(("l4_", "l4tls_"))
+
+
+def l4_addr(url):
+    """L4 のケースの URL が向くリスナーの `host:port`。"""
+    return url.split("://", 1)[1].split("/", 1)[0]
 
 
 def is_proxied(name):
@@ -145,7 +166,7 @@ def accepts_gzip(name):
 
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
-                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False):
+                 wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False, l4=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -263,6 +284,15 @@ upstream = "{name}"
 [route.security]
 allowed_methods = ["HEAD", "GET"]{ip_rules}
 """ for name, prefix, _, _ in H2_UPSTREAMS) if h2_upstream else ""
+    # `--l4`: 平文と TLS 終端の L4 のリスナー（F-397。付けなければ構成は前と同じ）
+    l4_section = "".join(f"""
+[[l4]]
+name = "{name}"
+listen = "127.0.0.1:{port}"
+tls = "{mode}"
+  [[l4.upstreams]]
+  addr = "127.0.0.1:{BACKEND}"
+""" for name, port, mode in (("l4-clear", L4_CLEAR, "none"), ("l4-tls", L4_TLS, "terminate"))) if l4 else ""
     path.write_text(f"""[server]
 listen = "127.0.0.1:{TLS}"
 listen_cleartext = "127.0.0.1:{CLEAR}"
@@ -308,7 +338,7 @@ type = "File"
 path = "{work}/www/"
 [route.security]
 allowed_methods = ["HEAD", "GET"]{ip_rules}
-{route_cache}""")
+{route_cache}{l4_section}""")
 
 
 def nginx_version(binary):
@@ -454,14 +484,18 @@ def load_cmd(args, name, tool, url, secs):
         parse_h2load
 
 
-def run_load(cmd, parse):
-    """負荷を回し、(解析した値, 負荷ツールの出力, 実行の秒数) を返す。秒数は単調時計で測る（壁時計は WSL2 で戻る。B-357）。"""
+def run_load(cmd, parse, no_result=None):
+    """負荷を回し、(解析した値, 負荷ツールの出力, 実行の秒数) を返す。秒数は単調時計で測る（壁時計は WSL2 で戻る。B-357）。
+
+    `no_result` を渡すと、出力を解析できない回（接続できないなど）は実行を止めずにその値を返す（F-397）。"""
     t0 = time.monotonic()
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     elapsed = time.monotonic() - t0
     try:
         return parse(r.stdout), r.stdout, elapsed
     except AttributeError:
+        if no_result is not None:
+            return no_result, r.stdout, elapsed
         raise SystemExit(f"could not parse the load tool output:\n{r.stdout[-1500:]}")
 
 
@@ -577,12 +611,16 @@ def measure(args, binary, config, target, rnd, case, writer):
     )
     try:
         wait_port(addr, srv)
+        if is_l4(name):
+            wait_port(l4_addr(url), srv)
+        # L4 の行は、測れない回（中継が止まるなど）でも実行を続けて、外す回として残す（rps 0・要求 0・エラー 1）
+        no_result = (0.0, 0.0, 1, 0, 0) if is_l4(name) else None
         time.sleep(0.3)
         port = h2_upstream_port(url)
         if port:
             probe_upstream(tool, url, config.parent / PROBE_LOG, port)
         cmd, parse = load_cmd(args, name, tool, url, 1)
-        run_load(cmd, parse)  # 暖機（キャッシュと上流のプールを埋める）
+        run_load(cmd, parse, no_result)  # 暖機（キャッシュと上流のプールを埋める）
         cmd, parse = load_cmd(args, name, tool, url, args.duration)
         # 暖機の後（ワーカーのスレッドが出そろってから）に命令数のカウンタを開く
         counters = istat.open_counters(srv.pid)
@@ -590,7 +628,7 @@ def measure(args, binary, config, target, rnd, case, writer):
             note_no_counters(istat.last_reason)
         u0, s0 = cpu_ticks(srv.pid)
         i0 = counters.read() if counters else None
-        (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse)
+        (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse, no_result)
         i1 = counters.read() if counters else None
         u1, s1 = cpu_ticks(srv.pid)
         if counters:
@@ -605,6 +643,10 @@ def measure(args, binary, config, target, rnd, case, writer):
     row = [rnd, target, name, f"{rps:.0f}", f"{p99:.0f}", errs, timeouts, f"{(u1 - u0 + s1 - s0) * 1e6 / n:.2f}",
            f"{(u1 - u0) * 1e6 / n:.2f}", f"{(s1 - s0) * 1e6 / n:.2f}", insn, cycles, f"{elapsed:.2f}"]
     stretched = mark_stretched(elapsed, args.duration, errs, timeouts)
+    if is_l4(name) and not reqs:
+        # 要求が 0 件の回は、要求あたりの値が無い。エラーの数が 0 でも外す（F-397）
+        stretched = True
+        row[COLUMNS.index("cpu_us_per_req"):COLUMNS.index("elapsed_s")] = ["-"] * 5
     row.append(int(stretched))
     if stretched:
         # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
@@ -698,6 +740,21 @@ def summarize(path, excluded_only=False):
               f"or had errors/timeouts); list them with --summary FILE --excluded-only")
 
 
+def dry_run(args, selected):
+    """選んだケースの veil の設定と負荷の命令を印字する（何も起動しない。`{work}` は実行のときの一時ディレクトリ）。"""
+    with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
+        work = Path(tmp)
+        args.post_body = work / "post.bin"
+        config = work / "config.toml"
+        write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
+                     args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
+                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream, args.l4)
+        print(config.read_text().replace(tmp, "{work}"))
+        for case in selected:
+            cmd, _ = load_cmd(args, *case, args.duration)
+            print(f"# {case[0]}: " + " ".join(str(x) for x in cmd).replace(tmp, "{work}"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", help="the baseline veil binary")
@@ -752,11 +809,16 @@ def main():
     ap.add_argument("--h2-upstream", action="store_true",
                     help="add proxy routes to HTTP/2 (h2c) upstreams (/u/, /u4k/, /u512/: nginx http2_chunk_size 8k, 4k, 512) "
                          "and the *_h2cup* cases")
+    ap.add_argument("--l4", action="store_true",
+                    help="add L4 ([[l4]]) listeners (plain and TLS termination, both relaying to nginx) and the l4_proxy_* and "
+                         "l4tls_proxy_* cases (wrk; needs a veil built with l4-proxy)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the veil config and the load commands of the selected cases and exit (nothing is run)")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
         return
-    if not args.base or not args.new:
+    if not args.dry_run and (not args.base or not args.new):
         ap.error("--base and --new are required")
     try:
         args.side_env = {"new": dict(kv.split("=", 1) for kv in args.new_env),
@@ -764,11 +826,14 @@ def main():
     except ValueError:
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
-    selected = [c for c in cases(args.h2_upstream) if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
+    selected = [c for c in cases(args.h2_upstream, args.l4) if re.search(args.cases, c[0]) and (c[1] != "h3load" or args.h3load)
                 and (c[1] != "h2load-post" or args.h2_post) and ("_wasm_" not in c[0] or args.wasm)
                 and ("_zfile_" not in c[0] or args.compressed) and ("_pcfile_" not in c[0] or args.precompressed)
                 and ("_cfile_" not in c[0] or args.content_only)
                 and ("_buffered_" not in c[0] or args.buffered)]
+    if args.dry_run:
+        dry_run(args, selected)
+        return
     # 前の実行の nginx が残っていると、こちらの起動は bind で失敗しても wait_port は残りの応答で通り、`--backend-*` の効かない
     # 別の上流を測る（B-218 のサーバと同じ）
     if port_open(f"127.0.0.1:{BACKEND}"):
@@ -777,6 +842,10 @@ def main():
     if args.h2_upstream:
         h2_version = nginx_version(args.nginx)
         for _, _, port, _ in H2_UPSTREAMS:
+            if port_open(f"127.0.0.1:{port}"):
+                raise SystemExit(f"127.0.0.1:{port} is already in use")
+    if args.l4:
+        for port in (L4_CLEAR, L4_TLS):
             if port_open(f"127.0.0.1:{port}"):
                 raise SystemExit(f"127.0.0.1:{port} is already in use")
     failed = {}  # ケース名 → 上流の確かめに失敗した理由
@@ -789,7 +858,8 @@ def main():
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
-                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream)
+                     args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream,
+                     args.l4)
         nginx_conf = work / "nginx.conf"
         write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version)
         if args.h2_upstream:
