@@ -55,7 +55,7 @@ fn skim(data: &[u8]) -> (usize, Look) {
             Some(_) => return (at, Look::Stop),
         }
         match parse_http_response(rest) {
-            Some(p) if p.status_code < 200 && p.status_code != 101 => at += p.header_len,
+            Some(p) if p.status_code < 100 => at += p.header_len,
             Some(_) => return (at, Look::Stop),
             None if response_head_invalid(rest) => return (at, Look::Stop),
             None => return (at, Look::Unclear),
