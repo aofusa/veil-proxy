@@ -28,70 +28,71 @@
 
 1. `coop_proceed` の予算切れの道で、スレッドローカルの印 `COOP_SPENT` を立てる。
 2. `block_on` の、タスクが残っていて `EVENT_INTERVAL` に届かない枝でだけ印を読む。無ければ今までどおり続ける。
-3. 在れば取り下げて、前の park が終わった時刻から `COOP_POLL_AFTER_NS`（250 µs）以上なら、待たずに park してイベントとタイマーを
-   取り込む。未満なら続ける。
-4. 時刻は、`active_workers::park_end` がもともと読んでいる値を返させて `PARK_ENDED` に置く（時計の読みは増えない）。計測の無い
-   スレッドは 0 が置かれ、印の在る周ごとに取り込む。
+3. 在れば取り下げて、前の park が終わった時刻から `COOP_POLL_AFTER`（250 µs）以上なら、待たずに park してイベントとタイマーを
+   取り込む。未満なら続ける。時計を読むのはこの周だけ（1 回）。
+4. 前の park の時刻は、3 つの poller の `park` が終わりに必ず呼ぶ `timer::refresh_now` が、もともと置いている `LOOP_NOW` を読む
+   （`timer::last_park_end`）。まだ 1 度も park していないスレッドだけは時刻が無く、取り込む。
 
 - **上限**: 取り込みの遅れは「250 µs + 1 周」。1 周 = その時 ready のタスクが 1 回ずつ進む時間なので、送り続けるタスクが N 本なら
   N スライス。
-- **計測の無いスレッド**は、kqueue・WSAPoll の全部のワーカー、epoll でもワーカーが 2 本以下のリスナー（`ActiveSet::new` が `None`）。
-  そこでは時間の門が無く、予算を使い切る周ごとに取り込む（大きい本文の転送で、読み書き 16 回につき `kevent`・`epoll_wait`・
-  `WSAPoll` が最大 1 回増える。`WSAPoll` は fd の表の列挙も伴う）。費用は測っていない。
-- **案（未実施。採否は親）**: 時刻に `timer::refresh_now` の `LOOP_NOW` を使う。どの OS でも park ごとに既に読んで既に置いて
-  いるので、park ごとに足す格納が 0 になり、`active_workers.rs` の変更も要らず、上の計測の無いワーカーにも時間の門が効く。
+- **門は全部のワーカーに効く**（epoll・kqueue・WSAPoll。ワーカーの本数によらない）。最初の形（88f4cc03）は時刻を
+  `active_workers::park_end` から取っていて、計測の無い kqueue・WSAPoll と、epoll の 2 本以下のワーカーでは門が効かず、周ごとに
+  取り込んでいたので替えた。`active_workers.rs` は基点のまま。
+- **不変条件**: `refresh_now` を呼ぶのは `park` だけに保つ（取り込まずに `LOOP_NOW` を進めると、門が「まだ」と答え続ける）。
+  直した後の木で、reactor の呼び出しは `executor.rs` の 3 つの `park` の終わりだけ、`LOOP_NOW` へ書くのは `refresh_now` だけ。
 
 ### 予算を使い切るタスクが居ない時に足した仕事（ソースの行で数えた。機械語と命令数は測っていない）
 
-- `block_on` の `more && since_park < EVENT_INTERVAL` の枝: スレッドローカルの `bool` の読み 1 つと分岐 1 つ（印が無ければここで終わる）。
-- park ごと（epoll だけ）: スレッドローカルの `u64` への格納 1 つ。kqueue・WSAPoll は 0。
+- `block_on` の `more && since_park < EVENT_INTERVAL` の枝: スレッドローカルの `bool` の読み 1 つと分岐 1 つだけ。
+- park ごとの格納・時計の読みは 0。
 - 確保・ロック・共有の書き込み・新しい `unsafe`（製品のコード）・新しい種類のシステムコールは無い。
 
 ## 確かめ（GitHub の dev-check。結果は下の表）
 
 試験（`executor.rs` の `b862_`）は実時間でなく、隣のタスクが進むまでの忙しいタスクの poll の回数で見る。
-`b862_events_are_taken_after_a_spent_budget`（時刻なし: 2 回以内）、`b862_self_waking_task_does_not_add_event_polls`（予算を使わない
-自己起床: 61 回のまま）、`b862_spent_budget_waits_for_the_time_gate`（差し替えた時計: 進まなければ 61 回・4 回目で 250 µs に届けば 5 回）、
-`b862_metered_worker_records_when_its_park_ended`（計測のあるスレッドで本物の時刻が置かれる）。
+`b862_events_are_taken_after_a_spent_budget`（まだ park していないスレッド: 2 回以内）、`b862_self_waking_task_does_not_add_event_polls`
+（予算を使わない自己起床: 61 回のまま）、`b862_spent_budget_waits_for_the_time_gate`（差し替えた「今」: 進まなければ 61 回・4 回目で
+250 µs に届けば 5 回）、`b862_park_records_the_time_and_the_mark_is_taken_once`（park が本物の時刻を置く・印は 1 度だけ効く）。
 
-| 確かめ（コードのコミット 88f4cc03） | 実行 | 結果 |
+| 確かめ（コードのコミット 32746bb5） | 実行 | 結果 |
 |---|---|---|
-| 単体 `b862_ runtime::`・`full,epoll`・20 回 | 51238325797 | 成功（46 本 × 20） |
-| 変異 1: 印を立てない（= 直す前の動き） | 51238331351 | 赤。`the neighbour waited for 61 polls`、`left: 61 right: 5` |
-| 変異 2: 時間の門を常に「未満」にする | 51238765605 | 赤（3 本。`left: 61 right: 5` など） |
-| 変異 3: 時間の門を外す + park の時刻を 0 にする | 51238770115 | 赤（2 本。`left: 2 right: 61`、`before <= ended`） |
-| 単体の全部・Windows（`full-windows`。WSAPoll） | 51239182185 | 成功（1630 本） |
-| 単体の全部・macOS（`full-macos`。kqueue） | 51239177476 | **走っていない**（GitHub がランナーを割り当てられず 15 分で打ち切り。試験の失敗ではない） |
-| E2E `b816_ b857_`・`full,epoll`・5 回 | 51239187213 | 成功（11 本 × 5） |
-| E2E `b816_ b857_`・`full` | 51241050030 | 成功（11 本） |
-| E2E の全部・`full,epoll` | 51241641172 | 成功（285 本） |
-| clippy `full,epoll`／1.96.0 の `full,epoll`／`full`／macOS | 51238336393／51241645243／51241661945／51242104668 | 成功 |
-| doc `full,api` | 51242110496 | 成功 |
+| 単体 `b862_ runtime::`・`full,epoll`・20 回 | 51243689141 | 成功 |
+| 変異 1: 印を立てない（= 直す前の動き） | 51244058807 | 赤（2 本。`the neighbour waited for 61 polls`、`left: 61 right: 5`） |
+| 変異 2: 門を常に「未満」にする | 51244083662 | 赤（2 本。`left: 61 right: 5`、`coop_poll_due()`） |
+| 変異 3: 門を外す | 51244350136 | 赤（1 本。`left: 2 right: 61`） |
+| 単体の全部・Windows（`full-windows`。WSAPoll） | 51244466583 | 成功（1632 本。`b862_` 4 本を含む） |
+| 単体の全部・macOS（`full-macos`。kqueue） | 51246366589 | 投げた。票を書いた時点でランナー待ち（結果は親が見る） |
+| E2E `b816_ b857_`・`full,epoll`・5 回 | 51243694366 | 成功（11 本 × 5） |
+| E2E `b816_ b857_`・`full`・5 回 | 51245370371 | 成功（11 本 × 5） |
+| clippy `full,epoll`／1.96.0 の `full,epoll` | 51243699376／51244889922 | 成功 |
+| clippy macOS（`full-macos`） | 51245751336 | 成功 |
+| doc `full,api` | 51245409598 | 成功 |
 
-`B during A`（epoll・debug・GitHub の Linux。前 = 変異 1 の枝の 1 回 51240134118、後 = 51239187213 の 5 回の幅）:
+E2E の全部（`full,epoll`。285 本 = 51241641172）と clippy `full`（51241661945）は、最初の形（88f4cc03）で成功。今の形では回していない。
+
+`B during A`（epoll・debug・GitHub の Linux。前 = 直す前と同じ動きの変異の 1 回 51240134118、後 = 51243694366 の 5 回の幅）:
 
 | 筋書き | 前 中央値 / 最大 | 後 中央値 / 最大 |
 |---|---|---|
-| `server/ignored` | 565 ms / 628 ms | 11〜20 ms / 15〜22 ms |
-| `server/body` | 537 ms / 625 ms | 17〜19 ms / 23〜27 ms |
-| `upstream/ignored` | 555 ms / 635 ms | 21〜23 ms / 29〜33 ms |
-| `h1/upload-proxy` | 278 ms / 333 ms | 7.7〜10 ms / 10〜18 ms |
-| `h1/upload-sink` | 1.8 ms / 4.7 ms | 0.9〜2.1 ms / 7.7〜10 ms |
-| `download/h1` | 11 ms / 67 ms | 1.6〜1.7 ms / 2.6〜2.7 ms |
-| `download/h1-file` | 18 ms / 76 ms | 1.8〜1.9 ms / 2.9〜3.5 ms |
-| `download/h2` | 6.1 ms / 61 ms | 1.7〜1.8 ms / 3.1〜6.6 ms |
-| `download/h2-file` | 29 ms / 134 ms | 2.3〜2.4 ms / 69〜76 ms |
+| `server/ignored` | 565 ms / 628 ms | 6.8〜8.7 ms / 8.8〜23 ms |
+| `server/body` | 537 ms / 625 ms | 6.5〜7.6 ms / 13〜18 ms |
+| `upstream/ignored` | 555 ms / 635 ms | 13〜14 ms / 17〜28 ms |
+| `h1/upload-proxy` | 278 ms / 333 ms | 4.1〜5.2 ms / 6.3〜11 ms |
+| `h1/upload-sink` | 1.8 ms / 4.7 ms | 1.5〜3.2 ms / 4.4〜6.0 ms |
+| `download/h1` | 11 ms / 67 ms | 0.8 ms / 1.1〜2.1 ms |
+| `download/h1-file` | 18 ms / 76 ms | 0.9〜1.0 ms / 1.2〜2.3 ms |
+| `download/h2` | 6.1 ms / 61 ms | 0.9〜1.0 ms / 1.4〜3.7 ms |
+| `download/h2-file` | 29 ms / 134 ms | 1.8〜11 ms / 42〜56 ms |
 
-- `h1/upload-sink` の最大は前（1 回）より大きい。もともと 16 回ごとに `yield_now` で取り込む道で、前が 1 回だけなので、差が直しに
-  よるものかは分からない。`download/h2-file` の最大は約 70 ms 残る（原因は調べていない）。
-- E2E の全部を並べた回（51241641172）では、`upstream/ignored` が 中央値 51 ms・最大 98 ms、ほかは最大 23 ms 以下（`download/h2-file` は 69 ms）。
-- この E2E はワーカーがリスナーごとに 1 本で、計測が無い（印の在る周ごとに取り込む）。**時間の門が効く形（epoll・3 本以上のワーカー）の
-  待ちは、単体の差し替えた時計でだけ確かめた。**
+- 後の回のランナーは前の回より約 1.6 倍速い（11 本の合計 163 秒 → 約 99 秒）。最初の形の 5 回（51239187213）は、前と同じ速さのランナーで
+  `server/ignored` の最大が 15〜22 ms だった。2 つの形の差は、ランナーが違うのでこの数字からは言えない。
+- `download/h2-file` の最大は 42〜56 ms 残る（原因は調べていない）。
+- この E2E はワーカーがリスナーごとに 1 本。今の形では 1 本でも時間の門を通る。
 
 ## 確かめていないこと
 
-- macOS の単体（上の表。clippy は通った = コンパイルはできる）と、BSD のゲスト。kqueue で走らせた試験はまだ無い。
+- macOS の単体の結果（上の表）。
+- BSD のゲスト（kqueue の E2E）。
 - FreeBSD の `aio` のビルド: `b862_` の試験は外してある（`aio` の読みは予算を使わず、完了を待つ）。
-- 性能: 命令数・スループット・`epoll_wait`／`kevent`／`WSAPoll` の回数は測っていない（250 µs の値の良し悪しも）。大きい本文の転送
-  （予算を使い切るのが普通）を、ワーカーが 2 本以下の epoll と、3 本以上の epoll の両方で測るとよい。
-- release（dist）のビルドでの待ち。
+- 性能: 命令数・スループット・`epoll_wait`／`kevent`／`WSAPoll` の回数は測っていない（250 µs の値の良し悪しも）。
+- release（dist）のビルドでの待ち。今の形での E2E の全部。
