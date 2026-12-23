@@ -286,10 +286,20 @@ pub(crate) struct TlsBackend {
     write_scratch: RefCell<Vec<u8>>,
     /// 相手の close_notify を受けた（F-282: EOF で区切る応答の切り詰めを見分ける）
     close_notify: Cell<bool>,
+    /// 前に実行器へ戻ってから続けた、生の読み書きの回数（読みと書きの合計。[`RAW_RUN_MAX`]）
+    #[cfg(veil_rt_uring)]
+    raw_run: Cell<u8>,
 }
 
 /// TLS スクラッチバッファサイズ（rustls の最大レコード長 16KB に合わせる）。
 const TLS_SCRATCH: usize = 16 * 1024;
+
+/// io_uring で、実行器へ戻らずに続ける生の読み書きの回数の上限（B-900）。生の `read(2)`・`write(2)` は待たないので、数えないと、
+/// 上流が遅れずに送る・受け取る間、呼ぶ側の輪が 1 度も `Pending` を返さない。値は reactor の協調の予算（`COOP_BUDGET`。
+/// `CoopTick` で数える）とそろえ、隣のタスクを待たせる量をランタイムによらず同じにする。読みは最大 256 KiB の暗号文、書きは
+/// `write_tls` の 16 回ぶん（rustls の送信待ちの上限が 1 回 64 KiB なので、最大 約 1 MiB）
+#[cfg(veil_rt_uring)]
+const RAW_RUN_MAX: u8 = 16;
 
 impl TlsBackend {
     /// ハンドシェイク済みストリームの構成要素からラッパーを構築する。
@@ -315,6 +325,8 @@ impl TlsBackend {
             read_scratch: RefCell::new(vec![0u8; TLS_SCRATCH]),
             write_scratch: RefCell::new(Vec::with_capacity(TLS_SCRATCH)),
             close_notify: Cell::new(false),
+            #[cfg(veil_rt_uring)]
+            raw_run: Cell::new(0),
         }
     }
 
@@ -370,10 +382,15 @@ impl TlsBackend {
                 return (Ok(n), buf);
             }
 
-            // 暗号文を生ソケットから読み rustls へ供給する。生の読みは待たないので、reactor は読む前に協調の予算で数える
-            // （B-816・B-881）
+            // 暗号文を生ソケットから読み rustls へ供給する。生の読みは待たないので、読む前に、続けた回数の上限で実行器へ
+            // 戻る（reactor は協調の予算。B-816・B-881・B-900）。平文が出る・出ないによらず数える
             #[cfg(veil_rt_reactor)]
             crate::tls_writev::CoopTick.await;
+            #[cfg(veil_rt_uring)]
+            if self.raw_run.get() >= RAW_RUN_MAX {
+                crate::runtime::yield_now().await;
+                self.raw_run.set(0);
+            }
             let mut cipher = self.read_scratch.take();
             match raw_fd_read(fd, &mut cipher) {
                 Ok(0) => {
@@ -381,6 +398,8 @@ impl TlsBackend {
                     return (Ok(0), buf); // EOF（close_notify なしも HTTP/1.1 では正常終了扱い）
                 }
                 Ok(n) => {
+                    #[cfg(veil_rt_uring)]
+                    self.raw_run.set(self.raw_run.get() + 1);
                     // この読みで平文が出なかったか（最初の周の前は空。輪の先頭で全部返している）
                     #[cfg(veil_rt_uring)]
                     let mut quiet = true;
@@ -427,18 +446,16 @@ impl TlsBackend {
                     if let Some(e) = res {
                         return (Err(e), buf);
                     }
-                    // B-881: 平文の出ないレコード（KeyUpdate・空のデータ）が途切れずに届く間も、読むたびに実行器へ戻る
-                    // （B-880 と同じ形）。短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を待つ。満杯なら
-                    // 続きが在り得るので、譲ってから読む。close_notify は可読では通知されない（B-691）ので、待たない
+                    // B-881: 平文の出なかった短い読みは受信の列を読み切ったので、空振りの `read(2)` をせずに可読を待つ。満杯なら
+                    // 続きが在り得る（最大の大きさのレコードは 1 回の読みに収まらない）ので、譲らずに読む。平文の出ない
+                    // レコードが途切れずに届く間は、上の回数の上限で戻る（B-900）。close_notify は可読では通知されない
+                    // （B-691）ので、待たない
                     #[cfg(veil_rt_uring)]
-                    if quiet {
-                        if n < TLS_SCRATCH && !self.close_notify.get() {
-                            if let Err(e) = self.inner.readable().await {
-                                return (Err(e), buf);
-                            }
-                        } else {
-                            crate::runtime::yield_now().await;
+                    if quiet && n < TLS_SCRATCH && !self.close_notify.get() {
+                        if let Err(e) = self.inner.readable().await {
+                            return (Err(e), buf);
                         }
+                        self.raw_run.set(0);
                     }
                     // ループ先頭で平文を排出して返す。
                 }
@@ -453,6 +470,8 @@ impl TlsBackend {
                     if let Err(e) = self.inner.readable().await {
                         return (Err(e), buf);
                     }
+                    #[cfg(veil_rt_uring)]
+                    self.raw_run.set(0);
                 }
                 Err(e) => {
                     self.read_scratch.replace(cipher);
@@ -522,19 +541,25 @@ impl TlsBackend {
     /// rustls が送出待ちの TLS レコードを全てソケットへ書き出す。
     async fn flush_tls(&self, cell: &RefCell<rustls::ClientConnection>) -> io::Result<()> {
         let fd = self.inner.as_raw_fd();
-        loop {
+        while cell.borrow().wants_write() {
+            // 生の書き込みも、上流が遅れずに受け取る間は待たないので、1 塊ごとに数える（B-900。読みと同じ）。塊を取り出す前
+            // なので、譲る間にスクラッチも借用も持たず、書きかけの塊も無い
+            #[cfg(veil_rt_reactor)]
+            crate::tls_writev::CoopTick.await;
+            #[cfg(veil_rt_uring)]
+            {
+                if self.raw_run.get() >= RAW_RUN_MAX {
+                    crate::runtime::yield_now().await;
+                    self.raw_run.set(0);
+                }
+                self.raw_run.set(self.raw_run.get() + 1);
+            }
             let mut out = self.write_scratch.take();
             out.clear();
-            {
-                let mut conn = cell.borrow_mut();
-                if !conn.wants_write() {
-                    self.write_scratch.replace(out);
-                    return Ok(());
-                }
-                if let Err(e) = conn.write_tls(&mut out) {
-                    self.write_scratch.replace(out);
-                    return Err(e);
-                }
+            let res = cell.borrow_mut().write_tls(&mut out);
+            if let Err(e) = res {
+                self.write_scratch.replace(out);
+                return Err(e);
             }
             let mut written = 0;
             while written < out.len() {
@@ -552,6 +577,8 @@ impl TlsBackend {
                             self.write_scratch.replace(out);
                             return Err(e);
                         }
+                        #[cfg(veil_rt_uring)]
+                        self.raw_run.set(0);
                     }
                     Err(e) => {
                         self.write_scratch.replace(out);
@@ -561,6 +588,7 @@ impl TlsBackend {
             }
             self.write_scratch.replace(out);
         }
+        Ok(())
     }
 }
 
@@ -3116,7 +3144,9 @@ mod tests {
                     neighbor.set(Some(total - unread(fd)));
                 }
             });
-            // 用意した量は reactor の 1 回の poll の予算（16 回）に届かないので、先に 12 回使っておく
+            // 用意した量は続ける回数の上限（16 回）に届かないので、先に 12 回使っておく
+            #[cfg(veil_rt_uring)]
+            backend.raw_run.set(12);
             #[cfg(veil_rt_reactor)]
             std::future::poll_fn(|cx| {
                 for _ in 0..12 {
