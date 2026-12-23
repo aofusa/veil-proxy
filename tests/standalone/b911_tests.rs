@@ -3,6 +3,8 @@
 //!
 //! クライアントは見出しと本文の 1 塊だけを送って止まる。偽の上流はその塊を**読み切ってから**応答するので、閉じても RST で
 //! なく FIN になり（どの OS でも）、veil の書き込みは失敗しない。気づかなければ、本文の期限（30 秒）で切られる。
+//!
+//! 誤りでない早い応答（2xx・3xx）は上りを止めない: 上流が本文を読み続けるなら、送り切ってから応答を返し、両側の接続を使い回す。
 
 use super::standalone::parity::*;
 use super::standalone::*;
@@ -17,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const FIRST: usize = 16 * 1024;
 /// 続きを送る筋書きで、後から送る本文の量
 const REST: usize = 48 * 1024;
+/// 続きを送るまでの間。veil は 1 秒を超えて待った上りで上流を見る（epoll は直ちに）ので、それより長くする
+const PAUSE: Duration = Duration::from_millis(1500);
 /// 早い応答が届くまでの上限
 const SOON: Duration = Duration::from_secs(5);
 /// クライアントが諦めるまで（本文の期限の 30 秒より短い）
@@ -35,20 +39,44 @@ enum Act {
     InterimThenEarly,
     /// 100・103 を書いて本文の残りを待ち、読み切ったら受けた量を 200 で返す
     InterimThenBody,
+    /// `connection: close` の無い 200 をすぐ書き、本文を最後まで読み、同じ接続で次の要求を待つ
+    EarlyOk,
+    /// 302 で `EarlyOk` と同じ
+    EarlyRedirect,
 }
 
 impl Act {
-    const ALL: [(Act, &'static str); 5] = [
+    const ALL: [(Act, &'static str); 7] = [
         (Act::Fin, "fin"),
         (Act::Stall, "stall"),
         (Act::Gone, "gone"),
         (Act::InterimThenEarly, "interimearly"),
         (Act::InterimThenBody, "interimbody"),
+        (Act::EarlyOk, "earlyok"),
+        (Act::EarlyRedirect, "earlyredirect"),
     ];
 
     fn name(self) -> &'static str {
         Act::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
+
+    /// 上りを止めない早い応答のステータス
+    fn carried(self) -> Option<u16> {
+        match self {
+            Act::EarlyOk => Some(200),
+            Act::EarlyRedirect => Some(302),
+            _ => None,
+        }
+    }
+}
+
+/// 上流が受けた要求
+struct Hit {
+    /// 上流の接続の番号
+    conn: usize,
+    path: String,
+    /// 読み終えた本文の量
+    body: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,8 +185,8 @@ fn read_body(s: &mut dyn ReadWrite, chunked: bool, want: usize, end: bool) -> st
     }
 }
 
-/// パス `…/case<N>x-<動き>` の要求を受ける上流（GET は 200）
-fn serve(s: &mut dyn ReadWrite, hits: &Mutex<Vec<String>>) -> std::io::Result<()> {
+/// パス `…/case<N>x-<動き>` の要求を受ける上流（GET は 200）。真なら同じ接続で次の要求を待つ
+fn serve(s: &mut dyn ReadWrite, conn: usize, hits: &Mutex<Vec<Hit>>) -> std::io::Result<bool> {
     let mut head = Vec::new();
     let mut one = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -167,19 +195,30 @@ fn serve(s: &mut dyn ReadWrite, hits: &Mutex<Vec<String>>) -> std::io::Result<()
     }
     let head = String::from_utf8_lossy(&head).into_owned();
     let path = head.split(' ').nth(1).unwrap_or("").to_string();
-    hits.lock().unwrap().push(path.clone());
+    let hit = {
+        let mut hits = hits.lock().unwrap();
+        hits.push(Hit {
+            conn,
+            path: path.clone(),
+            body: 0,
+        });
+        hits.len() - 1
+    };
+    let got = |n: usize| hits.lock().unwrap()[hit].body += n;
     let send =
         |s: &mut dyn ReadWrite, text: &str| s.write_all(text.as_bytes()).and_then(|()| s.flush());
     if head.starts_with("GET ") {
-        return send(
+        send(
             s,
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-        );
+        )?;
+        return Ok(false);
     }
     let chunked = head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
     read_body(s, chunked, FIRST, false)?;
+    got(FIRST);
     let act = Act::ALL
         .iter()
         .find(|a| path.ends_with(&format!("-{}", a.1)))
@@ -191,51 +230,68 @@ fn serve(s: &mut dyn ReadWrite, hits: &Mutex<Vec<String>>) -> std::io::Result<()
         Act::Fin => send(
             s,
             "HTTP/1.1 413 Early\r\nContent-Length: 5\r\nConnection: close\r\n\r\nearly",
-        ),
-        Act::Gone => Ok(()),
+        )?,
+        Act::Gone => {}
         Act::Stall | Act::InterimThenEarly => {
             if act == Act::InterimThenEarly {
                 send(s, interim)?;
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(PAUSE);
             }
             send(s, "HTTP/1.1 413 Early\r\nContent-Length: 5\r\n\r\nearly")?;
             std::thread::sleep(Duration::from_secs(60));
-            Ok(())
         }
         Act::InterimThenBody => {
             send(s, interim)?;
             read_body(s, chunked, REST, true)?;
+            got(REST);
             send(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull",
-            )
+            )?;
+        }
+        Act::EarlyOk | Act::EarlyRedirect => {
+            let status = if act == Act::EarlyOk {
+                "200 OK"
+            } else {
+                "302 Found\r\nLocation: /elsewhere"
+            };
+            send(
+                s,
+                &format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\n\r\nearly"),
+            )?;
+            read_body(s, chunked, REST, true)?;
+            got(REST);
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
-fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, hits: Arc<Mutex<Vec<String>>>) -> u16 {
+/// 1 つの接続の要求を順に受ける
+fn serve_all(s: &mut dyn ReadWrite, conn: usize, hits: &Mutex<Vec<Hit>>) {
+    while let Ok(true) = serve(s, conn, hits) {}
+}
+
+fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, hits: Arc<Mutex<Vec<Hit>>>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for (conn, s) in l.incoming().enumerate() {
             let Ok(mut s) = s else { continue };
             let _ = s.set_nodelay(true);
             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
             let (tls, hits) = (tls.clone(), hits.clone());
-            std::thread::spawn(move || {
-                let _ = match tls {
-                    Some(config) => {
-                        let Ok(c) = rustls::ServerConnection::new(config) else {
-                            return;
-                        };
-                        let mut s = rustls::StreamOwned::new(c, s);
-                        let r = serve(&mut s, &hits);
-                        s.conn.send_close_notify();
-                        let _ = s.flush();
-                        r
-                    }
-                    None => serve(&mut s, &hits),
-                };
+            std::thread::spawn(move || match tls {
+                Some(config) => {
+                    let Ok(c) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let mut s = rustls::StreamOwned::new(c, s);
+                    serve_all(&mut s, conn, &hits);
+                    s.conn.send_close_notify();
+                    let _ = s.flush();
+                }
+                None => serve_all(&mut s, conn, &hits),
             });
         }
     });
@@ -245,13 +301,49 @@ fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, hits: Arc<Mutex<Vec<St
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// HTTP/1.1 で本文の最初の塊を送って応答を待つ。`rest` なら 500 ミリ秒の後に残りを送る
-async fn h1_post(
-    kind: Kind,
-    ports: Ports,
-    path: String,
+/// クライアントが受けた応答のステータスと本文と、同じ接続で続けた GET のステータス
+type Reply = (u16, String, Option<u16>);
+
+/// クライアントが本文の最初の塊の後にすること
+struct Then {
+    /// 残りの本文を 2 つに分け、それぞれ間（[`PAUSE`]・200 ミリ秒）を空けて送る
     rest: bool,
-) -> Result<(u16, String), String> {
+    /// 応答の後、同じ接続で送る GET のパス
+    next: Option<String>,
+}
+
+/// `Content-Length` の応答を 1 つ読む
+async fn h1_response(rd: &mut (impl AsyncRead + Unpin)) -> Result<(u16, String), String> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if raw.len() >= end + 4 + len {
+                let status = head
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let body = String::from_utf8_lossy(&raw[end + 4..end + 4 + len]).into_owned();
+                return Ok((status, body));
+            }
+        }
+        match rd.read(&mut tmp).await {
+            Ok(0) => return Err(format!("EOF after {} bytes", raw.len())),
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(e) => return Err(format!("{e} after {} bytes", raw.len())),
+        }
+    }
+}
+
+/// HTTP/1.1 で本文の最初の塊を送り、`then` の続きをして応答を待つ
+async fn h1_post(kind: Kind, ports: Ports, path: String, then: Then) -> Result<Reply, String> {
     let port = if kind.client_tls {
         ports.tls
     } else {
@@ -297,45 +389,36 @@ async fn h1_post(
     first.extend_from_slice(&frame(FIRST));
     wr.write_all(&first).await.map_err(|e| e.to_string())?;
     wr.flush().await.map_err(|e| e.to_string())?;
-    if rest {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut tail = frame(REST);
+    if then.rest {
+        tokio::time::sleep(PAUSE).await;
+        wr.write_all(&frame(REST / 2))
+            .await
+            .map_err(|e| e.to_string())?;
+        wr.flush().await.map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut tail = frame(REST - REST / 2);
         if kind.chunked {
             tail.extend_from_slice(b"0\r\n\r\n");
         }
         wr.write_all(&tail).await.map_err(|e| e.to_string())?;
         wr.flush().await.map_err(|e| e.to_string())?;
     }
-    let mut raw = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
-            let len: usize = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-            if raw.len() >= end + 4 + len {
-                let status = head
-                    .split(' ')
-                    .nth(1)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let body = String::from_utf8_lossy(&raw[end + 4..end + 4 + len]).into_owned();
-                return Ok((status, body));
-            }
-        }
-        match rd.read(&mut tmp).await {
-            Ok(0) => return Err(format!("EOF after {} bytes", raw.len())),
-            Ok(n) => raw.extend_from_slice(&tmp[..n]),
-            Err(e) => return Err(format!("{e} after {} bytes", raw.len())),
-        }
+    let (status, body) = h1_response(&mut rd).await?;
+    let mut next = None;
+    if let Some(path) = then.next {
+        let get = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        wr.write_all(get.as_bytes())
+            .await
+            .map_err(|e| format!("next request: {e}"))?;
+        wr.flush().await.map_err(|e| format!("next request: {e}"))?;
+        let r = h1_response(&mut rd).await;
+        next = Some(r.map_err(|e| format!("next request: {e}"))?.0);
     }
+    Ok((status, body, next))
 }
 
 /// [`h1_post`] の HTTP/2（TLS）の版
-async fn h2_post(ports: Ports, path: String, rest: bool) -> Result<(u16, String), String> {
+async fn h2_post(ports: Ports, path: String, then: Then) -> Result<Reply, String> {
     let client = h2_connect(true, ports.tls).await?;
     let req = h2_request(true, ports.tls, "POST", &path, &[]);
     let mut client = client.ready().await.map_err(|e| e.to_string())?;
@@ -343,10 +426,15 @@ async fn h2_post(ports: Ports, path: String, rest: bool) -> Result<(u16, String)
     stream
         .send_data(Bytes::from(vec![b'a'; FIRST]), false)
         .map_err(|e| e.to_string())?;
-    if rest {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    if then.rest {
+        // RST_STREAM が届いていれば `send_data` が失敗する
+        tokio::time::sleep(PAUSE).await;
         stream
-            .send_data(Bytes::from(vec![b'a'; REST]), true)
+            .send_data(Bytes::from(vec![b'a'; REST / 2]), false)
+            .map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream
+            .send_data(Bytes::from(vec![b'a'; REST - REST / 2]), true)
             .map_err(|e| e.to_string())?;
     }
     let response = response.await.map_err(|e| e.to_string())?;
@@ -359,17 +447,25 @@ async fn h2_post(ports: Ports, path: String, rest: bool) -> Result<(u16, String)
         got.extend_from_slice(&chunk);
     }
     drop(stream);
-    Ok((status, String::from_utf8_lossy(&got).into_owned()))
+    let mut next = None;
+    if let Some(path) = then.next {
+        let req = h2_request(true, ports.tls, "GET", &path, &[]);
+        let mut client = client.ready().await.map_err(|e| e.to_string())?;
+        let (response, _) = client.send_request(req, true).map_err(|e| e.to_string())?;
+        let response = response.await.map_err(|e| format!("next request: {e}"))?;
+        next = Some(response.status().as_u16());
+    }
+    Ok((status, String::from_utf8_lossy(&got).into_owned(), next))
 }
 
-type Outcome = (Result<(u16, String), String>, Duration);
+type Outcome = (Result<Reply, String>, Duration);
 
 /// 経路 × 上流の動きの全部の行を並べて流し、表にする。1 行でも期待と違えば表を出して落ちる
 fn run_matrix(kinds: &[Kind], acts: &[Act], ktls: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let hits: Arc<Mutex<Vec<Hit>>> = Arc::default();
     let up = spawn_upstream(None, hits.clone());
     let (tls_config, ca) = upstream_tls_server_config(dir.path());
     let tls_up = spawn_upstream(Some(tls_config), hits.clone());
@@ -426,14 +522,17 @@ max_chunked_body_size = 268435456
             .enumerate()
             .map(|(i, &(kind, act))| {
                 let path = format!("/u{i}/case{i}x-{}", act.name());
-                let rest = act == Act::InterimThenBody;
+                let then = Then {
+                    rest: act == Act::InterimThenBody || act.carried().is_some(),
+                    next: act.carried().map(|_| format!("/u{i}/next{i}x")),
+                };
                 tokio::spawn(async move {
                     let started = Instant::now();
                     let post = async {
                         if kind.h2 {
-                            h2_post(ports, path, rest).await
+                            h2_post(ports, path, then).await
                         } else {
-                            h1_post(kind, ports, path, rest).await
+                            h1_post(kind, ports, path, then).await
                         }
                     };
                     let r = tokio::time::timeout(GIVE_UP, post)
@@ -467,18 +566,31 @@ max_chunked_body_size = 268435456
     let mut bad = 0;
     for (i, ((kind, act), (got, elapsed))) in rows.iter().zip(&results).enumerate() {
         let failed = opened(&metrics, i);
-        let seen = hits
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|p| p.contains(&format!("case{i}x-")))
-            .count();
+        // 要求ごとの（上流の接続, 読み終えた本文の量）
+        let find = |name: String| -> Vec<(usize, usize)> {
+            let hits = hits.lock().unwrap();
+            hits.iter()
+                .filter(|h| h.path.contains(&name))
+                .map(|h| (h.conn, h.body))
+                .collect()
+        };
+        let posts = find(format!("case{i}x-"));
+        let nexts = find(format!("next{i}x"));
         let expected = match act {
             Act::Fin | Act::Stall | Act::InterimThenEarly => {
-                matches!(got, Ok((413, b)) if b == "early") && !failed
+                matches!(got, Ok((413, b, _)) if b == "early") && !failed
             }
-            Act::Gone => matches!(got, Ok((502, _))) && failed,
-            Act::InterimThenBody => matches!(got, Ok((200, b)) if b == "full") && !failed,
+            Act::Gone => matches!(got, Ok((502, ..))) && failed,
+            Act::InterimThenBody => matches!(got, Ok((200, b, _)) if b == "full") && !failed,
+            // 本文は全部届き、クライアントの接続も上流の接続も次の要求に使える（HTTP/2 の下流から本文を流す要求は、上流の
+            // 接続を要求ごとに張るので、上流の側は見ない）
+            Act::EarlyOk | Act::EarlyRedirect => {
+                matches!(got, Ok((status, b, Some(200))) if Some(*status) == act.carried() && b == "early")
+                    && !failed
+                    && matches!(posts[..], [(_, body)] if body == FIRST + REST)
+                    && nexts.len() == 1
+                    && (kind.h2 || nexts[0].0 == posts[0].0)
+            }
         };
         // 本文を送り切っていない上流の接続（閉じておらず、もう読まない）を、次の要求に使い回さない
         let next = (*act == Act::Stall).then(|| {
@@ -486,11 +598,12 @@ max_chunked_body_size = 268435456
                 .map(|r| r.status)
                 .map_err(|e| e.to_string())
         });
-        let ok = expected && *elapsed < SOON && seen == 1 && matches!(next, None | Some(Ok(200)));
+        let ok =
+            expected && *elapsed < SOON && posts.len() == 1 && matches!(next, None | Some(Ok(200)));
         bad += usize::from(!ok);
         table.push_str(&format!(
             "{} | {} | {} | client={got:?} after {elapsed:?} counted_as_failure={failed} \
-             upstream_requests={seen} next={next:?}\n",
+             upstream_requests={posts:?} next_upstream_requests={nexts:?} next={next:?}\n",
             if ok { "ok " } else { "BAD" },
             kind.name,
             act.name(),
@@ -516,6 +629,23 @@ fn b911_interim_responses_do_not_stop_the_upload() {
     run_matrix(&kinds(), &[Act::InterimThenBody], false);
 }
 
+/// 誤りでない早い応答（2xx）では上りを止めない。上流が本文を読み続けるなら、全部届き、接続も使い回せる
+#[test]
+fn b911_early_success_does_not_cut_the_upload() {
+    run_matrix(&kinds(), &[Act::EarlyOk], false);
+}
+
+/// 3xx も同じ
+#[test]
+fn b911_early_redirect_does_not_cut_the_upload() {
+    let kinds: Vec<Kind> = kinds()
+        .into_iter()
+        .filter(|k| k.name == PLAIN.name || k.name == "h2 -> https")
+        .collect();
+    assert_eq!(kinds.len(), 2);
+    run_matrix(&kinds, &[Act::EarlyRedirect], false);
+}
+
 /// kTLS の上流（TLS 1.3 のセッションチケットは制御のレコードとして届く）
 #[test]
 fn b911_ktls_early_and_interim_responses() {
@@ -533,6 +663,7 @@ fn b911_ktls_early_and_interim_responses() {
             Act::Stall,
             Act::InterimThenEarly,
             Act::InterimThenBody,
+            Act::EarlyOk,
         ],
         true,
     );
