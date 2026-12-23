@@ -1680,7 +1680,7 @@ impl KtlsServerStream {
                 Ok(crate::tls_writev::RxFed::Fed)
                     if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
                 {
-                    crate::runtime::yield_now().await;
+                    
                 }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
@@ -2055,7 +2055,7 @@ impl KtlsClientStream {
                 Ok(crate::tls_writev::RxFed::Fed)
                     if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() =>
                 {
-                    crate::runtime::yield_now().await;
+                    
                 }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
