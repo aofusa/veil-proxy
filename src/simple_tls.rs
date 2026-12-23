@@ -1408,3 +1408,54 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
 
     Arc::new(config)
 }
+
+/// B-858: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は平文が出た所で戻る（溜めるのは 1 回の読みの分まで）
+#[cfg(all(test, unix))]
+mod b858_fill_plaintext_tests {
+    use super::{SimpleTlsClientStream, SimpleTlsServerStream};
+    use crate::pool::idle_tls_test_util as util;
+    use std::io::Write;
+
+    /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコードと、その読みに丸ごと入る分
+    const LIMIT: usize = 2 * 16384;
+
+    /// 測った値を残す（`eprintln!` は成功した試験では表示されないので、stderr へ直接書く）
+    fn report(side: &str, took: std::time::Duration, len: usize) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "b858 simple_tls {side}: returned after {took:?} with {len} bytes buffered"
+        );
+    }
+
+    #[test]
+    fn b858_server_fill_plaintext_stops_at_first_plaintext() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = SimpleTlsServerStream::for_test(ours, server);
+        let peer = util::flood(client, sock);
+        let start = std::time::Instant::now();
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let (took, len) = (start.elapsed(), s.drained_buffer.len());
+        drop(s);
+        peer.join().unwrap();
+        report("server", took, len);
+        assert!(ready);
+        assert!((1..=LIMIT).contains(&len), "{len} bytes buffered");
+    }
+
+    #[test]
+    fn b858_client_fill_plaintext_stops_at_first_plaintext() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = SimpleTlsClientStream::for_test(ours, client);
+        let peer = util::flood(server, sock);
+        let start = std::time::Instant::now();
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let (took, len) = (start.elapsed(), s.drained_buffer.len());
+        drop(s);
+        peer.join().unwrap();
+        report("client", took, len);
+        assert!(ready);
+        assert!((1..=LIMIT).contains(&len), "{len} bytes buffered");
+    }
+}

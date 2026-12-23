@@ -2397,6 +2397,33 @@ pub(crate) mod idle_tls_test_util {
         }
     }
 
+    /// B-858: `conn` の側が、途切れずに 16 KiB のレコードを送り続ける。暗号文は先に作っておく（受け手の復号より速く
+    /// 書けるように）。最初の 64 KiB は戻る前に書く。残りは別のスレッドが、受け手が閉じるか、全部（16 MiB）を書き切るか、
+    /// 1 秒たつまで書く
+    pub(crate) fn flood(
+        conn: impl Into<rustls::Connection>,
+        mut sock: UnixStream,
+    ) -> std::thread::JoinHandle<()> {
+        const FIRST: usize = 64 * 1024;
+        let mut conn = conn.into();
+        let mut wire = Vec::new();
+        for _ in 0..1024 {
+            conn.writer().write_all(&[0x61; 16384]).unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+        }
+        sock.write_all(&wire[..FIRST]).unwrap();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            for chunk in wire[FIRST..].chunks(FIRST) {
+                if start.elapsed() >= Duration::from_secs(1) || sock.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     /// B-691: 相手がデータの後にどう終えるか（[`Closing::Abrupt`] の他は close_notify を送る）
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Closing {
