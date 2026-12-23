@@ -2297,7 +2297,11 @@ impl H3BufferedTask {
         let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
         // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
         let at = cache::At::new(&root, rel).hashed();
-        let first_result = cache::open_static_file(at, open_file_cache_config, &content_cfg).await;
+        // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲・兄弟）では、64 KiB 超のファイルを開くだけにする
+        let force_vary = !precompressed.is_empty();
+        let body_expected = || sreq.body_expected(force_vary);
+        let first_result =
+            cache::open_static_file(at, open_file_cache_config, &content_cfg, body_expected).await;
 
         // F-169: `served_at`（実際に配信する名前。ディレクトリで index にフォールバックした場合は index 側）を圧縮結果
         // キャッシュのキーに使う（h2 側 `h2_sendfile` と同じ方針）。
@@ -2344,7 +2348,13 @@ impl H3BufferedTask {
                 };
                 let idx_at = cache::At::new(&root, index_rel).hashed();
                 let idx = if is_dir {
-                    cache::open_static_file(idx_at, open_file_cache_config, &content_cfg).await
+                    cache::open_static_file(
+                        idx_at,
+                        open_file_cache_config,
+                        &content_cfg,
+                        body_expected,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -2382,7 +2392,6 @@ impl H3BufferedTask {
         let file_id = info.version().id;
         let mime: &str = &info.mime_type;
         // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
-        let force_vary = !precompressed.is_empty();
         if force_vary {
             match cache::precompressed::select_to_stream(
                 served_at,
@@ -2391,7 +2400,7 @@ impl H3BufferedTask {
                 file_id,
                 read,
                 mime,
-                sreq.accept_encoding,
+                &sreq,
                 precompressed,
                 compression,
                 open_file_cache_config,
@@ -2555,7 +2564,7 @@ impl H3BufferedTask {
                 id,
                 route.read,
                 mime,
-                sreq.accept_encoding,
+                &sreq,
                 route.precompressed,
                 route.compression,
                 route.open_file_cache_config,
@@ -2631,7 +2640,8 @@ impl H3BufferedTask {
     }
 
     /// `info` の fd のファイルの応答を送る（F-408）。応答の種類・見出しは丸ごと読む経路と同じ `static_response` で決め、本文
-    /// （全体か 1 つの範囲）は開いたファイルのまま接続の駆動へ渡す。HEAD・304・416 は本体を読まない
+    /// （全体か 1 つの範囲）は開いたファイルのまま接続の駆動へ渡す。HEAD・304・416 は本体を読まない。1 単位（256 KiB）までの全体は、
+    /// ワーカーの枠が取れれば丸ごと読んで送る（B-936）
     #[allow(clippy::too_many_arguments)]
     async fn send_file_body(
         &mut self,
@@ -2654,25 +2664,17 @@ impl H3BufferedTask {
             return Ok((500, 21));
         };
         let plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
-        let (start, len) = match plan {
-            Plan::Full { encoding: None } => (0, size),
-            Plan::Partial { start, end } => (start, end - start + 1),
-            Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
+        let whole = match plan {
             // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
-            Plan::Full { encoding: Some(_) } => {
-                let data = match cache::read_whole_file(file, size).await {
-                    Ok(d) => d,
-                    Err(cache::WholeReadError::Busy) => {
-                        self.send_error_response(503, b"Service Unavailable")
-                            .await?;
-                        return Ok((503, 19));
-                    }
-                    Err(cache::WholeReadError::Failed) => {
-                        self.send_error_response(500, b"Internal Server Error")
-                            .await?;
-                        return Ok((500, 21));
-                    }
-                };
+            Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await.map(Some),
+            Plan::Full { encoding: None } if !sreq.head => {
+                cache::read_midsize_file(file, size).await
+            }
+            _ => Ok(None),
+        };
+        match whole {
+            Ok(None) => {}
+            Ok(Some(data)) => {
                 return self
                     .send_static_response(
                         sreq,
@@ -2689,6 +2691,21 @@ impl H3BufferedTask {
                     )
                     .await;
             }
+            Err(cache::WholeReadError::Busy) => {
+                self.send_error_response(503, b"Service Unavailable")
+                    .await?;
+                return Ok((503, 19));
+            }
+            Err(cache::WholeReadError::Failed) => {
+                self.send_error_response(500, b"Internal Server Error")
+                    .await?;
+                return Ok((500, 21));
+            }
+        }
+        let (start, len) = match plan {
+            Plan::Full { .. } => (0, size),
+            Plan::Partial { start, end } => (start, end - start + 1),
+            Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
         };
         let status = plan.status();
         let vary =
@@ -3018,5 +3035,144 @@ fn h3_route_request(
         route,
         #[cfg(feature = "wasm")]
         wasm_engine,
+    }
+}
+
+/// B-936: 静的配信が要求のタスクから渡すもの
+#[cfg(test)]
+mod static_tests {
+    use super::*;
+    use crate::http3_stream::{RespMsg, TryRecv};
+
+    /// 応答の本文の渡し方
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Nothing,
+        /// 丸ごと読んだ本文
+        Whole(Vec<u8>),
+        /// 開いたファイルの範囲（接続の駆動が塊で読む）
+        File(u64, u64),
+    }
+
+    /// `/<name>` を求める（ランタイムの無い新しいスレッドで動かすので offload はその場で終わる）
+    fn get(
+        slot: &Arc<cache::RootSlot>,
+        method: &str,
+        name: &str,
+        headers: &[(&str, &str)],
+        precompressed: &[&str],
+    ) -> (u16, crate::http3_stream::RespHeaders, Sent) {
+        let run = || {
+            let root = cache::RootBinding::new(Arc::clone(slot));
+            let headers: Vec<h3::Header> = headers
+                .iter()
+                .map(|(n, v)| h3::Header::new(n.as_bytes(), v.as_bytes()))
+                .collect();
+            let content = cache::StaticContentCacheRouteConfig {
+                enabled: Some(false),
+                ..Default::default()
+            };
+            let (tx, rx) = crate::http3_stream::resp_channel(4);
+            let mut task = H3BufferedTask {
+                stream_id: 0,
+                peer_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+                client_ip: crate::http_utils::IpStr::new(std::net::IpAddr::from([127, 0, 0, 1])),
+                resp_tx: Some(tx),
+                notify: crate::http3_stream::ConnWaker::new(
+                    std::rc::Rc::new(quiche::ConnectionId::from_ref(&[9]).into_owned()),
+                    std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
+                    crate::http3_stream::H3Notify::new(),
+                ),
+                cors: None,
+                head_req: method == "HEAD",
+                removes_server: false,
+                #[cfg(feature = "wasm")]
+                req_trailers: Vec::new(),
+                #[cfg(feature = "wasm")]
+                sent_status: std::cell::Cell::new(0),
+                routed: None,
+            };
+            let path = format!("/{name}");
+            let sent = futures::executor::block_on(task.handle_sendfile(SendFileRequest {
+                root: &root,
+                is_dir: true,
+                index_file: None,
+                req_path: path.as_bytes(),
+                prefix: b"/",
+                security: &SecurityConfig::default(),
+                compression: crate::static_response::no_compression(),
+                sreq: static_request_h3(method.as_bytes(), &headers),
+                open_file_cache_config: None,
+                static_file_cache_config: Some(&content),
+                precompressed: crate::config::Precompressed::parse(precompressed).unwrap(),
+                #[cfg(feature = "wasm")]
+                wasm_modules: None,
+            }));
+            assert!(sent.is_ok());
+            let TryRecv::Item(RespMsg::Head {
+                status, headers, ..
+            }) = rx.try_recv()
+            else {
+                panic!("the response starts with a head");
+            };
+            let sent = match rx.try_recv() {
+                TryRecv::Item(RespMsg::Body(b)) => Sent::Whole(b.to_vec()),
+                TryRecv::Item(RespMsg::File { start, len, .. }) => Sent::File(start, len),
+                TryRecv::Item(_) => panic!("unexpected message"),
+                _ => Sent::Nothing,
+            };
+            (status, headers, sent)
+        };
+        std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"))
+    }
+
+    /// 64 KiB 超〜256 KiB のファイルを開くだけにした後でも、全体を返す応答は丸ごと読んで送り、範囲は範囲だけを渡し、HEAD・304 は
+    /// 本文を持たない（HTTP/2 と同じ）
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b936_h3_whole_midsize_answers_are_read_in_one_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..100 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let br = vec![b'b'; 90 * 1024];
+        for (name, content) in [("alone.js", &data), ("app.js", &data), ("app.js.br", &br)] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+
+        let (status, headers, sent) = get(&slot, "GET", "alone.js", &[], &[]);
+        assert_eq!(status, 200);
+        assert!(sent == Sent::Whole(data.clone()), "a plain GET");
+        let etag = headers.iter().find(|(n, _)| &n[..] == b"etag").unwrap();
+        let inm = [("if-none-match", std::str::from_utf8(&etag.1).unwrap())];
+
+        let check =
+            |what: &str, got: (u16, crate::http3_stream::RespHeaders, Sent), status, sent| {
+                assert_eq!(got.0, status, "{what}");
+                assert!(got.2 == sent, "{what}: the body was sent another way");
+            };
+        let br_ok = ("accept-encoding", "br");
+        let r = get(&slot, "HEAD", "alone.js", &[], &[]);
+        check("HEAD", r, 200, Sent::Nothing);
+        let r = get(&slot, "GET", "alone.js", &inm, &[]);
+        check("a matching condition", r, 304, Sent::Nothing);
+        let r = get(&slot, "GET", "alone.js", &[("if-none-match", "\"x\"")], &[]);
+        check("no match", r, 200, Sent::Whole(data.clone()));
+        let r = get(&slot, "GET", "alone.js", &[("range", "bytes=5-70000")], &[]);
+        check("a range", r, 206, Sent::File(5, 69_996));
+        let r = get(&slot, "GET", "alone.js", &[br_ok], &["br"]);
+        check("no sibling", r, 200, Sent::Whole(data.clone()));
+        let r = get(&slot, "GET", "app.js", &[br_ok], &["br"]);
+        check("a sibling", r, 200, Sent::Whole(br.clone()));
+        let r = get(&slot, "HEAD", "app.js", &[br_ok], &["br"]);
+        check("HEAD of a sibling", r, 200, Sent::Nothing);
+        let r = get(
+            &slot,
+            "GET",
+            "app.js",
+            &[br_ok, ("range", "bytes=0-9")],
+            &["br"],
+        );
+        check("a range of a sibling", r, 206, Sent::File(0, 10));
     }
 }

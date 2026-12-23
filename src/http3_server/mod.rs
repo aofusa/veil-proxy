@@ -8784,7 +8784,8 @@ mod tests {
                     enabled: false,
                     ..Default::default()
                 };
-                let opened = cache::open_static_file(At::new(&root, "band.bin"), None, &cfg).await;
+                let opened =
+                    cache::open_static_file(At::new(&root, "band.bin"), None, &cfg, || true).await;
                 let Some(StaticFileOutcome::File(_, body)) = opened else {
                     panic!("the budget is free, so the file is read whole");
                 };
