@@ -3325,8 +3325,14 @@ mod b880_read_without_plaintext_tests {
         let (got, taken) = crate::runtime::block_on(async move {
             let fd = s.as_raw_fd();
             let taken = Rc::new(Cell::new(None));
-            let neighbor = taken.clone();
-            crate::runtime::spawn(async move { neighbor.set(Some(total - unread(fd))) });
+            let done = Rc::new(Cell::new(false));
+            let (neighbor, late) = (taken.clone(), done.clone());
+            crate::runtime::spawn(async move {
+                // 読み終えた後は、接続がもう閉じているかもしれない
+                if !late.get() {
+                    neighbor.set(Some(total - unread(fd)));
+                }
+            });
             // 用意した量は reactor の 1 回の poll の予算（16 回）に届かないので、先に 12 回使っておく
             #[cfg(veil_rt_reactor)]
             std::future::poll_fn(|cx| {
@@ -3341,6 +3347,7 @@ mod b880_read_without_plaintext_tests {
             } else {
                 read_once(&mut s).await
             };
+            done.set(true);
             (got, taken.get())
         });
         drop(sock);
