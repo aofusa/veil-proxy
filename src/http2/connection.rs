@@ -2012,7 +2012,7 @@ where
     /// 大きい静的配信が終わった時に、太った送信バッファを放す（F-408）。静的配信の本文（[`UNIT_FRAMES_MAX`] まで）と、中継の塊
     /// （flush の閾 + 64 KiB を倍々で積む）で太る大きさは残す: 応答ごとに放すと、次の応答がまた伸ばす
     pub(crate) fn trim_write_buf(&mut self) {
-        if self.write_buf.is_empty() && self.write_buf.capacity() > 3 * WRITE_BUF_FLUSH_THRESHOLD {
+        if self.write_buf.is_empty() && self.write_buf.capacity() > 2 * WRITE_BUF_FLUSH_THRESHOLD {
             self.write_buf = Vec::new();
         }
     }
