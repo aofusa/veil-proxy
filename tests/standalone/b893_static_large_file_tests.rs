@@ -21,6 +21,8 @@ const RSS_GROWTH_LIMIT: u64 = 16 * MIB as u64;
 const HUGE: u64 = 300 * MIB as u64;
 /// A が持つ本数（4 MiB × 64 = 256 MiB）
 const HELD: usize = 64;
+/// 丸ごと読む一番大きいファイル（B-932）
+const BAND: usize = 256 * 1024;
 /// B を求め続ける上限
 const WATCH: Duration = Duration::from_secs(120);
 
@@ -47,6 +49,7 @@ fn spawn_server(dir: &Path) -> (VeilProcess, Ports) {
         ("huge.bin", HUGE),
         ("four.bin", 4 * MIB as u64),
         ("one.bin", MIB as u64),
+        ("band.bin", BAND as u64),
     ] {
         std::fs::File::create(www.join(name))
             .unwrap()
@@ -68,6 +71,14 @@ path = "/file/*"
 [route.action]
 type = "File"
 path = "{www}"
+[[route]]
+[route.conditions]
+path = "/nocache/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = false
 "#,
         www = tp(&www),
     ));
@@ -339,6 +350,57 @@ fn b893_h2_non_reading_client_does_not_block_other_clients() {
 #[test]
 fn b893_h2_slow_reading_client_does_not_block_other_clients() {
     h2_scenario("h2 A=1KiB/s connection window", true);
+}
+
+/// B-932: 丸ごと読む大きさ（256 KiB）の応答を、枠（256 MiB）の分より多く抱えて読まないクライアントが居ても、別の接続の
+/// 同じ大きさ・大きいファイルは 503 にならずに届く（枠が尽きたら塊で送る）
+#[test]
+fn b893_b932_held_midsize_responses_do_not_block_other_clients() {
+    /// 5 接続 × 220 本 × 256 KiB = 275 MiB
+    const CONNS: usize = 5;
+    const STREAMS: usize = 220;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    // ストリームの窓は 1 MiB、接続の窓は既定の 65535 のまま（どの応答も途中で止まる）
+    let mut held: Vec<_> = (0..CONNS)
+        .map(|_| h2_open(ports, true, MIB as u32, 65535))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    for c in &mut held {
+        for i in 0..STREAMS as u32 {
+            c.get(1 + 2 * i, "/nocache/band.bin");
+        }
+        let mut heads = 0;
+        while heads < STREAMS {
+            assert!(Instant::now() < deadline, "{heads} heads\n{}", veil.log());
+            let Some(f) = c.next().unwrap() else { continue };
+            match f.kind {
+                1 => {
+                    assert_eq!(c.status(&f.payload), 200, "{}", veil.log());
+                    heads += 1;
+                }
+                3 => panic!("reset\n{}", veil.log()),
+                _ => {}
+            }
+        }
+    }
+    note(format!(
+        "B-932 {} held responses of 256 KiB: VmRSS={:.1} MiB",
+        CONNS * STREAMS,
+        rss(veil.pid()).0 as f64 / MIB as f64
+    ));
+    let mut protos = vec![Proto::H2Tls, Proto::H2c];
+    if cfg!(feature = "http3") {
+        protos.push(Proto::H3);
+    }
+    for proto in protos {
+        for (name, len) in [("band.bin", BAND), ("four.bin", 4 * MIB)] {
+            let r = try_fetch(proto, ports, &format!("/nocache/{name}"));
+            let got = r.as_ref().map(|r| (r.status, r.body.len()));
+            assert_eq!(got, Ok((200, len)), "{proto:?} {name}\n{}", veil.log());
+        }
+    }
 }
 
 // ===================== 緑の守り =====================

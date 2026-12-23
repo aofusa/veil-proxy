@@ -122,6 +122,8 @@ pub use file_cache::{
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
 #[cfg(feature = "http2")]
+pub(crate) use inflight::{add_stream_workers, STREAM_WHOLE_MAX};
+#[cfg(feature = "http2")]
 pub use inflight::{read_whole_file, WholeReadError};
 #[cfg(feature = "cache")]
 pub use manager::{
@@ -499,8 +501,8 @@ pub async fn get_file_info_with_config(
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, bytes::Bytes),
-    /// 塊 1 つ（64 KiB）より大きい通常ファイル: メタデータだけ（必ず開いた fd を持つ。F-408）。`open_static_file`
-    /// だけが返す
+    /// 1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている 64 KiB 超の）通常ファイル: メタデータだけ（必ず開いた fd を
+    /// 持つ。F-408・B-932）。`open_static_file` だけが返す
     Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
@@ -517,10 +519,11 @@ fn read_whole_charged<const STREAM: bool>(
     mut file: std::fs::File,
     mut info: CachedFileInfo,
     len: u64,
+    budget: Option<inflight::StreamBudget>,
 ) -> Option<StaticFileOutcome> {
     use std::io::Read;
     // キャッシュが無いので、どの大きさもキャッシュに入らない（上限 0）
-    let reserved = match inflight::read_mode::<STREAM>(len, 0) {
+    let reserved = match inflight::read_mode::<STREAM>(len, 0, || budget) {
         inflight::ReadMode::Whole(reserved) => reserved,
         inflight::ReadMode::Open => {
             info.shared_file = Some(std::sync::Arc::new(file));
@@ -544,7 +547,7 @@ pub async fn get_static_file_with_content(
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
-    load_static_file::<false>(at).await
+    load_static_file::<false>(at, None).await
 }
 
 /// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（`cache` 版と同じ。F-408）
@@ -554,12 +557,16 @@ pub async fn open_static_file(
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
 ) -> Option<StaticFileOutcome> {
-    load_static_file::<true>(at).await
+    // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
+    load_static_file::<true>(at, Some(inflight::worker_stream_budget())).await
 }
 
 /// [`get_static_file_with_content`] と `open_static_file`（`STREAM`）の本体
 #[cfg(not(feature = "cache"))]
-async fn load_static_file<const STREAM: bool>(at: At<'_>) -> Option<StaticFileOutcome> {
+async fn load_static_file<const STREAM: bool>(
+    at: At<'_>,
+    budget: Option<inflight::StreamBudget>,
+) -> Option<StaticFileOutcome> {
     let (root, rel) = at.owned();
     let outcome = crate::runtime::offload::offload(move || {
         let (file, meta) = root.open_file(&rel).ok()?;
@@ -574,7 +581,7 @@ async fn load_static_file<const STREAM: bool>(at: At<'_>) -> Option<StaticFileOu
         if !info.is_file {
             return Some(StaticFileOutcome::Directory(info));
         }
-        read_whole_charged::<STREAM>(file, info, meta.len())
+        read_whole_charged::<STREAM>(file, info, meta.len(), budget)
     })
     .await;
     outcome

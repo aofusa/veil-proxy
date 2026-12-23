@@ -5222,7 +5222,7 @@ pub(super) async fn h2_sendfile(
     let (info, data, served_at) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return Box::pin(h2_send_open_file(static_route!(), at, info)).await;
+            return h2_open_file_task(static_route!(), at, info).await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5248,7 +5248,7 @@ pub(super) async fn h2_sendfile(
             match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
                 Some(cache::StaticFileOutcome::Open(info)) => {
-                    return Box::pin(h2_send_open_file(static_route!(), idx_at, info)).await;
+                    return h2_open_file_task(static_route!(), idx_at, info).await;
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5316,14 +5316,7 @@ pub(super) async fn h2_sendfile(
             )
         }
         Some(cache::precompressed::SiblingContent::Open(sib_info, sib)) => {
-            return Box::pin(h2_send_open_sibling(
-                static_route!(),
-                sreq,
-                mime_type,
-                sib_info,
-                sib,
-            ))
-            .await;
+            return h2_open_sibling_task(static_route!(), sreq, mime_type, sib_info, sib).await;
         }
         None => build_h2_static_response(
             &sreq,
@@ -5406,6 +5399,32 @@ impl H2StaticRoute<'_> {
             Err(sent) => sent,
         }
     }
+}
+
+/// [`h2_send_open_file`] を箱に入れる。
+///
+/// 呼び出し側に展開させない: 箱へ移す前のフューチャの置き場所が、塊で送らない要求の poll のスタックにも載る（B-932）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_file_task<'a>(
+    route: H2StaticRoute<'a>,
+    served_at: cache::At<'a>,
+    info: cache::CachedFileInfo,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_file(route, served_at, info))
+}
+
+/// [`h2_send_open_sibling`] を箱に入れる（[`h2_open_file_task`] と同じ理由で展開させない）
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_open_sibling_task<'a>(
+    route: H2StaticRoute<'a>,
+    sreq: crate::static_response::StaticRequest<'a>,
+    mime: &'a str,
+    info: cache::CachedFileInfo,
+    sib: cache::precompressed::Sibling,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
+    Box::pin(h2_send_open_sibling(route, sreq, mime, info, sib))
 }
 
 /// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す
