@@ -331,6 +331,10 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - 表（`HashMap`）の走査の順で通る枝が変わる試験は、走査の順を読んで相手を選び、通る枝を固定する（B-856）。
 - 閉じた相手への書き込みの失敗を許す試験は、`BrokenPipe`・`ConnectionReset` に加えて `NotConnected` も許す（macOS は `ENOTCONN` を
   返すことがある。B-856）。
+- 票が試験を足すときは、枝の確かめに Windows の単体のビルド（`dev-check.yml` の `os=windows command=test-lib`）を入れる。unix
+  だけの補助関数を呼ぶ試験は、Linux・macOS では通り、Windows でコンパイルが落ちる（B-901）。
+- 試験の偽の上流を「未読を残して close すれば RST が出る」に頼らせない。Linux・macOS は RST を出すが、FreeBSD は FIN を出す。
+  RST が要る試験は `SO_LINGER` を 0 にして閉じる（B-851・B-911）。
 
 ## 計測の原則（交互 A/B）
 
@@ -405,4 +409,7 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   書く）。ファイルを置く呼び出しと、起動する呼び出しを分ける。
 - 標準の場合（GET・100 KB の POST）は協調の予算（B-816）を使い切らない。予算・実行器・TLS の読みの輪を変えた時は、大きい上りの
   場合でも測る（F-405。それまでは道具の写しの `POST_BODY` を書き換えて測る）。
+- A/B の計測は、両側で「動いている接続の数」が同じことを確かめてから、p99・サイクル・処理量を読む。片側が接続を止めていると、
+  その側は順番待ちが短く見える（`proxy_ab.py` の `littles` の列の印と `--active`。B-891）。
+- wrk の timeout の数は、終わった要求の遅延から数える。止まったきりの接続は、エラーにも timeout にも出ない（B-891）。
 - `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。

@@ -249,6 +249,13 @@
 - HTTP/2・HTTP/3 の静的配信は `static_file_cache` と `open_file_cache` をセットで有効にして初めて offload ゼロになる（F-157）。
 - Linux の静的配信の open・`statx`・読み取りは、カーネルのキャッシュで済むときだけワーカーの上で行う（`openat2` の
   `RESOLVE_CACHED`・`preadv2(RWF_NOWAIT)`。`EAGAIN`・非対応はその場で offload へ回す。ブロックし得る形で呼ばない。F-304）。
+- HTTP/2 の静的配信で、本体のキャッシュに入らず 64 KiB より大きいファイルは、開くだけにして送る（`cache::open_static_file` の
+  `Open` → `h2_send_file_chunks`）。本文を送り終えるまでファイルの大きさのメモリ・プロセス全体の枠を持つ作りに戻さない
+  （少しずつ読むクライアント 1 つで、ほかの配信が止まる。B-893・F-408）。
+- その本文は `proxy::h2::pull` の許しの分だけ読む。許しの前にバッファを取らない。1 接続の許しの数の上限をバイト数に替えない
+  （窓の小さいストリームが並ぶと、バッファがストリームの数だけ要る。F-408）。
+- 塊の読みは `runtime::io::read_chunk_at`（待たない読み → `offload()`）を使う。`File::read_at` は `RWF_NOWAIT` を受け付けない
+  ファイルと Linux 以外で、ワーカーの上の `pread` に落ちる（F-408）。
 - FreeBSD の平文 h2c は、静的コンテンツキャッシュの本体（共有メモリ。`cache::shm`）の DATA を `sendfile(2)` + `sf_hdtr`
   で送る（`Http2Connection::enable_zero_copy` は平文の h2c のリスナーだけで呼ぶ。TLS で呼ぶと平文漏洩。F-240）。
 - プロキシのキャッシュのストアの使用量は、入れる前に上限の中で予約し（比べて交換。足してから戻さない）、消したエントリの分だけ
