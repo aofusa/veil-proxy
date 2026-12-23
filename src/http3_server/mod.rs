@@ -3282,7 +3282,7 @@ impl Http3Handler {
         };
         #[cfg(not(feature = "http2"))]
         let request_head = {
-            let final_path = compute_backend_path(&server.target, path, &prefix);
+            let final_path = compute_backend_path(&server.target, path, prefix);
             build_h1_request_head(
                 &server.target,
                 method,
