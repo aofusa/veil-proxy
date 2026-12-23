@@ -1446,13 +1446,15 @@ mod raw_io_tests {
         .await
     }
 
-    /// 今のタスクとは別のタスクの Waker。`Waker::noop()` のデータは null で、実行器の最初のタスク（番号 0・世代 0）と重なる
-    fn another_task() -> Waker {
-        struct Another;
-        impl std::task::Wake for Another {
-            fn wake(self: std::sync::Arc<Self>) {}
+    /// 今のタスクとは別のタスク（起こされた回数を数える）。`Waker::noop()` のデータは null で、実行器の最初のタスク（番号 0・
+    /// 世代 0）と重なるので使わない
+    #[derive(Default)]
+    struct Another(std::sync::atomic::AtomicU32);
+
+    impl std::task::Wake for Another {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Waker::from(std::sync::Arc::new(Another))
     }
 
     /// 相手の側で、届いているだけの平文を取り出す
@@ -1493,7 +1495,9 @@ mod raw_io_tests {
                 crate::runtime::spawn(async move { neighbor.set(true) });
                 match spent {
                     Spent::None => {}
-                    Spent::ByAnother => spend(&Context::from_waker(&another_task())),
+                    Spent::ByAnother => spend(&Context::from_waker(&Waker::from(
+                        std::sync::Arc::new(Another::default()),
+                    ))),
                     Spent::Own => spend_own().await,
                 }
                 server.writer().write_all(&[7; 20_000]).unwrap();
@@ -1518,11 +1522,14 @@ mod raw_io_tests {
         let (ours, sock) = util::plain_pair();
         crate::runtime::block_on(async move {
             let fd = ours.as_raw_fd();
-            let another = another_task();
-            let mut cx = Context::from_waker(&another);
+            let another = std::sync::Arc::new(Another::default());
+            let waker = Waker::from(another.clone());
+            let mut cx = Context::from_waker(&waker);
             let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
             spend(&cx);
             assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
+            // 譲りは自分を起こす
+            assert_eq!(another.0.load(std::sync::atomic::Ordering::Relaxed), 1);
             assert!(received(&mut client, &sock).is_empty());
             spend_own().await;
             match write.poll(fd, Some(&mut *server), &mut cx) {
