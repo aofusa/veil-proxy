@@ -2286,18 +2286,17 @@ pub(crate) mod idle_tls_test_util {
         handshake_as(tickets, provider)
     }
 
-    /// [`handshake`] の、クライアントの暗号の実装を選ぶ形（rustls が自分では送らないレコードを作る試験。B-774）
-    pub(crate) fn handshake_as(
+    /// [`handshake`] の、暗号の実装を選ぶ形（rustls が自分では送らないレコードを作る試験。B-774）
+    fn handshake_as(
         tickets: usize,
-        client_provider: Arc<rustls::crypto::CryptoProvider>,
+        provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> (ClientConnection, ServerConnection, Vec<u8>) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let provider = Arc::new(crate::tls_provider::provider::default_provider());
         let cert_der = ck.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
         );
-        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -2306,7 +2305,7 @@ pub(crate) mod idle_tls_test_util {
         server_cfg.send_tls13_tickets = tickets;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_cfg = rustls::ClientConfig::builder_with_provider(client_provider)
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -2334,6 +2333,103 @@ pub(crate) mod idle_tls_test_util {
             }
             feed!(client, &back);
         }
+    }
+
+    /// [`EMPTY`] の 1 バイトのデータを、空のデータのレコードにして送る暗号（rustls は空のデータを送らない）
+    struct EmptyRecords(&'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm);
+    struct EmptyRecordsEncrypter(Box<dyn rustls::crypto::cipher::MessageEncrypter>);
+
+    const EMPTY: &[u8] = &[0];
+
+    impl rustls::crypto::cipher::Tls13AeadAlgorithm for EmptyRecords {
+        fn encrypter(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Box<dyn rustls::crypto::cipher::MessageEncrypter> {
+            Box::new(EmptyRecordsEncrypter(self.0.encrypter(key, iv)))
+        }
+
+        fn decrypter(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Box<dyn rustls::crypto::cipher::MessageDecrypter> {
+            self.0.decrypter(key, iv)
+        }
+
+        fn key_len(&self) -> usize {
+            self.0.key_len()
+        }
+
+        fn extract_keys(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Result<
+            rustls::ConnectionTrafficSecrets,
+            rustls::crypto::cipher::UnsupportedOperationError,
+        > {
+            self.0.extract_keys(key, iv)
+        }
+    }
+
+    impl rustls::crypto::cipher::MessageEncrypter for EmptyRecordsEncrypter {
+        fn encrypt(
+            &mut self,
+            mut msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
+            seq: u64,
+        ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, rustls::Error> {
+            if msg.typ == rustls::ContentType::ApplicationData && msg.payload.to_vec() == EMPTY {
+                msg.payload = rustls::crypto::cipher::OutboundChunks::new_empty();
+            }
+            self.0.encrypt(msg, seq)
+        }
+
+        fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+            self.0.encrypted_payload_len(payload_len)
+        }
+    }
+
+    /// 両側が [`EmptyRecords`] で書く接続
+    pub(crate) fn handshake_with_empty_records() -> (ClientConnection, ServerConnection) {
+        let mut provider = crate::tls_provider::provider::default_provider();
+        let suite = provider
+            .cipher_suites
+            .iter()
+            .find_map(|suite| suite.tls13())
+            .unwrap();
+        let suite: &'static rustls::Tls13CipherSuite =
+            Box::leak(Box::new(rustls::Tls13CipherSuite {
+                common: rustls::crypto::CipherSuiteCommon {
+                    suite: suite.common.suite,
+                    hash_provider: suite.common.hash_provider,
+                    confidentiality_limit: suite.common.confidentiality_limit,
+                },
+                hkdf_provider: suite.hkdf_provider,
+                aead_alg: Box::leak(Box::new(EmptyRecords(suite.aead_alg))),
+                quic: None,
+            }));
+        provider.cipher_suites = vec![rustls::SupportedCipherSuite::Tls13(suite)];
+        let (client, server, _) = handshake_as(0, Arc::new(provider));
+        (client, server)
+    }
+
+    /// 平文の出ないレコード（KeyUpdate と空のデータの交互。互いに rustls の回数の制限を戻すので、相手は続けられる）を、
+    /// `len` バイト以上（B-774・B-880）。`conn` は [`handshake_with_empty_records`] のもの
+    pub(crate) fn records_without_plaintext<D>(
+        conn: &mut rustls::ConnectionCommon<D>,
+        len: usize,
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        while wire.len() < len {
+            conn.refresh_traffic_keys().unwrap();
+            conn.writer().write_all(EMPTY).unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+        }
+        wire
     }
 
     /// サーバのセッションが送りたいレコードを全部取り出す
@@ -3119,6 +3215,219 @@ mod b769_read_ready_tests {
         );
         // 打ち切った読み取りの op を残したままスレッドを終えない（B-118）
         crate::runtime::shutdown_thread();
+    }
+}
+
+/// B-880: 平文の出ない TLS のレコードが途切れずに届いていても、1 回の poll の中の生の読みの回数に上限が在り、同じ実行器の
+/// ほかのタスクが走る。以前の io_uring は、`WouldBlock` か平文が出るまで実行器へ戻らなかった（reactor の `read`・`read_ready` は
+/// 協調の予算で戻る。B-816）。接続の型は `veil_ktls` で替わる（`ktls_rustls` と `simple_tls`）
+#[cfg(all(test, unix))]
+mod b880_read_without_plaintext_tests {
+    use super::idle_tls_test_util as util;
+    use super::ClientTls;
+    #[cfg(veil_ktls)]
+    use crate::ktls_rustls::KtlsServerStream as ServerTls;
+    use crate::runtime::handle::{AsRawFd, RawFd};
+    use crate::runtime::io::AsyncReadRent;
+    #[cfg(not(veil_ktls))]
+    use crate::simple_tls::SimpleTlsServerStream as ServerTls;
+    use std::cell::Cell;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+
+    /// 実行器へ戻るまでに読んでよい量: 生の読み（16 KiB）`FILL_READS` 回
+    const LIMIT: usize = crate::tls_writev::FILL_READS * 16384;
+    /// [`LIMIT`] を十分超え、`plain_pair` のバッファに入り切る量
+    const FLOOD: usize = 96 * 1024;
+
+    /// ソケットに残っている、まだ読んでいない量
+    fn unread(fd: RawFd) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: fd は開いたソケット。FIONREAD は c_int を 1 つ書くだけ
+        let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+        assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+        n as usize
+    }
+
+    /// `conn` の側が、平文の出ないレコードの後に `last` の書くレコードを、読む前に全部書き終える。相手は開けたまま
+    fn flood<D>(
+        conn: &mut rustls::ConnectionCommon<D>,
+        sock: &mut UnixStream,
+        len: usize,
+        last: impl FnOnce(&mut rustls::ConnectionCommon<D>),
+    ) -> usize {
+        let mut wire = util::records_without_plaintext(conn, len);
+        last(conn);
+        while conn.wants_write() {
+            conn.write_tls(&mut wire).unwrap();
+        }
+        sock.write_all(&wire).expect("the records did not fit");
+        wire.len()
+    }
+
+    fn end<D>(conn: &mut rustls::ConnectionCommon<D>) {
+        conn.writer().write_all(b"end").unwrap();
+    }
+
+    fn server_side(
+        len: usize,
+        last: impl FnOnce(&mut rustls::ConnectionCommon<rustls::client::ClientConnectionData>),
+    ) -> (ServerTls, UnixStream, usize) {
+        let (mut client, server) = util::handshake_with_empty_records();
+        let (ours, mut sock) = util::plain_pair();
+        let total = flood(&mut client, &mut sock, len, last);
+        (ServerTls::for_test(ours, server), sock, total)
+    }
+
+    fn client_side(
+        len: usize,
+        last: impl FnOnce(&mut rustls::ConnectionCommon<rustls::server::ServerConnectionData>),
+    ) -> (ClientTls, UnixStream, usize) {
+        let (client, mut server) = util::handshake_with_empty_records();
+        let (ours, mut sock) = util::plain_pair();
+        let total = flood(&mut server, &mut sock, len, last);
+        (ClientTls::for_test(ours, client), sock, total)
+    }
+
+    /// `read_ready` と可読の待ちの輪（HTTP/2 の接続のループの形）
+    async fn read_ready_loop<S: AsyncReadRent + AsRawFd>(s: &mut S) -> Vec<u8> {
+        let mut readable = crate::runtime::tcp::wait_readable_fd(s.as_raw_fd());
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            let (res, returned) = s.read_ready(buf).await;
+            buf = returned;
+            match res {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => (&mut readable).await.unwrap(),
+                res => {
+                    buf.truncate(res.unwrap());
+                    return buf;
+                }
+            }
+        }
+    }
+
+    async fn read_once<S: AsyncReadRent>(s: &mut S) -> Vec<u8> {
+        let (res, mut buf) = s.read(Vec::with_capacity(4096)).await;
+        buf.truncate(res.unwrap());
+        buf
+    }
+
+    /// 平文が出るまで読む間に、隣のタスクが走った時に読み終えていた量が [`LIMIT`] まで。続きは失われない
+    fn the_neighbor_runs<S>((mut s, sock, total): (S, UnixStream, usize), ready: bool)
+    where
+        S: AsyncReadRent + AsRawFd + 'static,
+    {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (got, taken) = crate::runtime::block_on(async move {
+            let fd = s.as_raw_fd();
+            let taken = Rc::new(Cell::new(None));
+            let neighbor = taken.clone();
+            crate::runtime::spawn(async move { neighbor.set(Some(total - unread(fd))) });
+            // 用意した量は reactor の 1 回の poll の予算（16 回）に届かないので、先に 12 回使っておく
+            #[cfg(veil_rt_reactor)]
+            std::future::poll_fn(|cx| {
+                for _ in 0..12 {
+                    crate::runtime::executor::coop_proceed(cx);
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let got = if ready {
+                read_ready_loop(&mut s).await
+            } else {
+                read_once(&mut s).await
+            };
+            (got, taken.get())
+        });
+        drop(sock);
+        assert_eq!(got, b"end");
+        assert!(
+            taken.is_some_and(|n| n <= LIMIT),
+            "the neighbor did not run within {LIMIT} bytes (ran after {taken:?} of {total})"
+        );
+    }
+
+    #[test]
+    fn b880_server_read_lets_the_neighbor_run() {
+        the_neighbor_runs(server_side(FLOOD, end), false);
+    }
+
+    #[test]
+    fn b880_client_read_lets_the_neighbor_run() {
+        the_neighbor_runs(client_side(FLOOD, end), false);
+    }
+
+    #[test]
+    fn b880_server_read_ready_lets_the_neighbor_run() {
+        the_neighbor_runs(server_side(FLOOD, end), true);
+    }
+
+    #[test]
+    fn b880_client_read_ready_lets_the_neighbor_run() {
+        the_neighbor_runs(client_side(FLOOD, end), true);
+    }
+
+    /// 上流の HTTP/2 の書き込みを待つ間の読み取り（1 回だけ poll して終える）も、決まった回数の読みで戻る
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b880_try_read_caps_reads_without_plaintext() {
+        use crate::http2::upstream_mux::MuxIo;
+        let (mut s, _sock, total) = client_side(FLOOD, end);
+        let fd = s.as_raw_fd();
+        let mut buf = Vec::with_capacity(4096);
+        let mut left = total;
+        // 1 回に少なくとも 1 バイトは読む
+        while left > 0 {
+            let (res, returned) = s.try_read(buf);
+            buf = returned;
+            let taken = left - unread(fd);
+            assert!(taken <= LIMIT, "{taken} bytes were read in one call");
+            left -= taken;
+            match res {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => assert!(taken > 0),
+                res => {
+                    assert_eq!(&buf[..res.unwrap()], b"end");
+                    return;
+                }
+            }
+        }
+        panic!("the plaintext after the records was lost");
+    }
+
+    /// 上限の回の読みで届いた close_notify を見落とさない（ソケットは空で、次の可読は来ない）
+    fn close_notify_at_the_cap<S>((mut s, sock, total): (S, UnixStream, usize))
+    where
+        S: AsyncReadRent + AsRawFd + 'static,
+    {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        // 生の読みちょうど `FILL_READS` 回分
+        assert!((LIMIT - 16384 + 1..=LIMIT).contains(&total), "{total}");
+        let got = crate::runtime::block_on(async move {
+            crate::runtime::time::timeout(util::LIMIT, read_ready_loop(&mut s))
+                .await
+                .ok()
+        });
+        // 打ち切った待ちの op を残したままスレッドを終えない（B-118）
+        crate::runtime::shutdown_thread();
+        drop(sock);
+        assert_eq!(got, Some(Vec::new()), "the close_notify was missed");
+    }
+
+    #[test]
+    fn b880_server_close_notify_at_the_read_cap_is_eof() {
+        close_notify_at_the_cap(server_side(LIMIT - 8192, |c| c.send_close_notify()));
+    }
+
+    #[test]
+    fn b880_client_close_notify_at_the_read_cap_is_eof() {
+        close_notify_at_the_cap(client_side(LIMIT - 8192, |c| c.send_close_notify()));
     }
 }
 
