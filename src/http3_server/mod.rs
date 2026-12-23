@@ -3825,6 +3825,22 @@ mod tests {
         );
     }
 
+    /// B-941: `:protocol` の無い CONNECT は、`:scheme`・`:path` のどちらかが在るか `:authority` が無ければ malformed（RFC 9114
+    /// §4.4。拡張 CONNECT を広告していても同じ）。正しい形の素の CONNECT は検査を通り、要求の分類が 405 で断る
+    #[test]
+    fn b941_h3_connect_with_scheme_or_path_is_malformed() {
+        let m = (":method", "CONNECT");
+        let s = (":scheme", "https");
+        let p = (":path", "/public/x");
+        let a = (":authority", "internal:22");
+        for check in [check, check_ext] {
+            for bad in [&[m, s, p, a][..], &[m, s, a], &[m, p, a], &[m, s, p], &[m]] {
+                assert!(check(bad).is_err(), "{bad:?}");
+            }
+            assert_eq!(check(&[m, a]), Ok(REQUEST));
+        }
+    }
+
     const GOOD: [(&str, &str); 4] = [
         (":method", "GET"),
         (":scheme", "https"),

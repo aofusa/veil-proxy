@@ -2320,4 +2320,212 @@ mod tests {
         assert!(!head.contains("\r\nupgrade:"), "{head}");
         assert!(!head.contains("websocket"), "{head}");
     }
+
+    /// パスが `/public/` で始まる要求だけを許可する認可（メソッドは見ない）
+    fn allow_public_only() -> Vec<crate::mesh::model::HttpFilterCfg> {
+        use crate::mesh::model::*;
+        vec![HttpFilterCfg::Rbac(Arc::new(RbacCfg {
+            action: RbacAction::Allow,
+            policies: vec![(
+                "public".into(),
+                RbacPolicy {
+                    permissions: vec![RbacPermission::Path(StringMatcher {
+                        pattern: StrMatch::Prefix("/public/".into()),
+                        ignore_case: false,
+                    })],
+                    principals: vec![RbacPrincipal::Any],
+                },
+            )],
+            shadow: false,
+        }))]
+    }
+
+    /// 上流が受けた要求の形: HTTP/2 は擬似ヘッダ、HTTP/1.1 は要求の行（小文字）。何も届いていなければ `None`
+    enum Seen {
+        H1(std::sync::mpsc::Receiver<String>),
+        H2(std::sync::mpsc::Receiver<Vec<String>>),
+    }
+
+    impl Seen {
+        fn upstream(proto: UpstreamProto) -> (std::net::SocketAddr, Self) {
+            if proto == UpstreamProto::Http2 {
+                let (addr, rx) = testing::recording_h2_upstream(1);
+                (addr, Self::H2(rx))
+            } else {
+                let (addr, rx) = recording_upstream();
+                (addr, Self::H1(rx))
+            }
+        }
+
+        /// クライアントが応答を受けた後に呼ぶ（届いた要求は、上流が応答の前に渡している）
+        fn take(&self) -> Option<Vec<String>> {
+            match self {
+                Self::H1(rx) => rx
+                    .try_recv()
+                    .ok()
+                    .map(|h| vec![h.lines().next().unwrap_or("").to_string()]),
+                Self::H2(rx) => rx.try_recv().ok().map(|f| {
+                    f.into_iter()
+                        .filter(|l| l.starts_with(':'))
+                        .collect::<Vec<_>>()
+                }),
+            }
+        }
+    }
+
+    /// B-941: パスだけで許可する認可の下で、CONNECT の形ごとに、応答と、上流へ届く要求の形を見る（Envoy の形は素の CONNECT を
+    /// 受ける。Linkerd の形は受けない）
+    #[test]
+    fn b941_path_rule_and_the_connect_that_reaches_the_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        type Reqs = &'static [(testing::Fields, bool)];
+        const PLAIN: Reqs = &[(
+            &[(b":method", b"CONNECT"), (b":authority", b"internal:22")],
+            true,
+        )];
+        const PUBLIC: Reqs = &[(
+            &[
+                (b":method", b"CONNECT"),
+                (b":scheme", b"http"),
+                (b":path", b"/public/x"),
+                (b":authority", b"internal:22"),
+            ],
+            true,
+        )];
+        const PRIVATE: Reqs = &[(
+            &[
+                (b":method", b"CONNECT"),
+                (b":scheme", b"http"),
+                (b":path", b"/private/x"),
+                (b":authority", b"internal:22"),
+            ],
+            true,
+        )];
+        const REFUSED: Result<u16, u32> = Err(crate::http2::Http2ErrorCode::ProtocolError as u32);
+        const TUNNEL: &[&str] = &[":method: CONNECT", ":authority: internal:22"];
+        for linkerd in [false, true] {
+            let _allow = crate::http2::connection::AllowConnectForTest::set(!linkerd);
+            for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
+                let h2_up = proto == UpstreamProto::Http2;
+                // （名前, 認可を掛けるか, 要求, 応答, 上流に届く形）
+                let cases: [(&str, bool, Reqs, Result<u16, u32>, Option<&[&str]>); 4] = [
+                    (
+                        "plain, no rule",
+                        false,
+                        PLAIN,
+                        if linkerd { REFUSED } else { Ok(200) },
+                        match (linkerd, h2_up) {
+                            (true, _) => None,
+                            (false, true) => Some(TUNNEL),
+                            (false, false) => Some(&["connect  http/1.1"]),
+                        },
+                    ),
+                    (
+                        "plain, path rule",
+                        true,
+                        PLAIN,
+                        if linkerd { REFUSED } else { Ok(403) },
+                        None,
+                    ),
+                    // 直す前の観測: `/public/` の規則を通り、HTTP/2 の上流にはパスの無い CONNECT が届く
+                    (
+                        "with an allowed path",
+                        true,
+                        PUBLIC,
+                        Ok(200),
+                        Some(if h2_up {
+                            TUNNEL
+                        } else {
+                            &["connect /public/x http/1.1"]
+                        }),
+                    ),
+                    ("with a refused path", true, PRIVATE, Ok(403), None),
+                ];
+                for (name, rule, reqs, want, want_seen) in cases {
+                    let at = format!("linkerd={linkerd} upstream={proto:?}: {name}");
+                    let (addr, seen) = Seen::upstream(proto);
+                    let mut m = testing::mesh(Opts {
+                        filters: if rule {
+                            allow_public_only()
+                        } else {
+                            Vec::new()
+                        },
+                        upstream: Some(addr),
+                        proto,
+                        ..Opts::default()
+                    });
+                    let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                    Arc::get_mut(&mut ctx.hcm).unwrap().linkerd = linkerd;
+                    let (r, _m) = crate::runtime::block_on(async move {
+                        (testing::h2_raw(&m.ctx, None, reqs).await, m)
+                    });
+                    assert_eq!(r.results, [want], "{at}");
+                    let got = seen.take();
+                    let got: Option<Vec<&str>> =
+                        got.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    assert_eq!(got.as_deref(), want_seen, "{at}");
+                }
+            }
+        }
+    }
+
+    /// B-941: HTTP/1.1 の下流の CONNECT。要求の的が origin 形式・絶対形式でも、パスだけで許可する認可の下で上流に何が届くか
+    #[test]
+    fn b941_http1_connect_with_a_path() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        const ORIGIN: &[u8] = b"CONNECT /public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
+        const ABSOLUTE: &[u8] =
+            b"CONNECT http://internal:22/public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
+        const AUTHORITY: &[u8] = b"CONNECT internal:22 HTTP/1.1\r\nhost: internal:22\r\n\r\n";
+        const GET: &[u8] = b"GET /public/x HTTP/1.1\r\nhost: internal:22\r\n\r\n";
+        for proto in [UpstreamProto::Http1, UpstreamProto::Http2] {
+            let h2_up = proto == UpstreamProto::Http2;
+            // 直す前の観測: パスの在る CONNECT は通り、HTTP/2 の上流にはパスの無い CONNECT が届く
+            let tunnel: &[&str] = if h2_up {
+                &[":method: CONNECT", ":authority: internal:22"]
+            } else {
+                &["connect /public/x http/1.1"]
+            };
+            let get: &[&str] = if h2_up {
+                &[
+                    ":method: GET",
+                    ":scheme: http",
+                    ":authority: internal:22",
+                    ":path: /public/x",
+                ]
+            } else {
+                &["get /public/x http/1.1"]
+            };
+            let cases: [(&'static [u8], u16, Option<&[&str]>); 4] = [
+                (ORIGIN, 200, Some(tunnel)),
+                (ABSOLUTE, 200, Some(tunnel)),
+                (AUTHORITY, 400, None),
+                (GET, 200, Some(get)),
+            ];
+            for (req, status, want_seen) in cases {
+                let at = format!("upstream={proto:?}: {}", String::from_utf8_lossy(req));
+                let (addr, seen) = Seen::upstream(proto);
+                let m = testing::mesh(Opts {
+                    filters: allow_public_only(),
+                    upstream: Some(addr),
+                    proto,
+                    ..Opts::default()
+                });
+                let (r, _m) = crate::runtime::block_on(async move {
+                    (testing::h1_exchange(&m.ctx, &[req]).await, m)
+                });
+                assert_eq!(r[0].status, status, "{at}");
+                let got = seen.take();
+                let got: Option<Vec<&str>> =
+                    got.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                assert_eq!(got.as_deref(), want_seen, "{at}");
+            }
+        }
+    }
 }
