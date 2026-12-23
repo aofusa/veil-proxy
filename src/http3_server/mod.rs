@@ -8670,7 +8670,7 @@ mod tests {
         #[allow(clippy::disallowed_methods)]
         std::fs::write(dir.path().join("band.bin"), vec![b'w'; LEN]).unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
-        crate::runtime::block_on(async {
+        crate::runtime::block_on(async move {
             let before = worker_stream_held();
             let held = || worker_stream_held() - before;
             for finish in [true, false] {
