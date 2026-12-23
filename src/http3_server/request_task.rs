@@ -2667,9 +2667,7 @@ impl H3BufferedTask {
         let whole = match plan {
             // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
             Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await.map(Some),
-            Plan::Full { encoding: None } if !sreq.head => {
-                cache::read_midsize_file(file, size).await
-            }
+            
             _ => Ok(None),
         };
         match whole {

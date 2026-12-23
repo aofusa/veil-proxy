@@ -5559,7 +5559,7 @@ async fn h2_send_file_chunks(
         // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
         // （送る間は圧縮した本文だけを持つ）
         Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await.map(Some),
-        Plan::Full { encoding: None } if !sreq.head => cache::read_midsize_file(file, size).await,
+        
         _ => Ok(None),
     };
     match whole {
