@@ -54,8 +54,9 @@ async fn ask(send: &mut H3Send, ports: Ports, path: &str) -> H3Stream {
     stream
 }
 
-/// 届いている本文を 1 つ受ける
+/// 届いている本文を 1 つ受ける。データが届き続けても、同じタスクのほかの待ち（並ぶストリーム・期限）を止めない
 async fn chunk(stream: &mut H3Stream) -> Result<Option<Bytes>, StreamError> {
+    tokio::task::yield_now().await;
     Ok(stream
         .recv_data()
         .await?
