@@ -221,7 +221,6 @@ pub(crate) mod own_pools {
 /// 使うと、プールのスレッドが ruleset を継いで、ファイルも名前解決のファイルも開けない）。
 pub fn warmup() {
     Lazy::force(&POOL);
-    Lazy::force(&NET_POOL);
 }
 
 /// テスト専用: FS のプールのスレッドで `f` を実行し、終わるまでこのスレッドを止めて結果を返す（ドライバの無いスレッド
