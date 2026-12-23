@@ -452,4 +452,86 @@ mod tests {
             assert_eq!(skim(data.as_bytes()), (*dropped, *look), "{data:?}");
         }
     }
+
+    /// つないだ上流のソケットと、相手の端で `f` を走らせる。io_uring を許可しない環境では飛ばす
+    #[cfg(not(veil_poller_epoll))]
+    fn with_upstream<F: Future<Output = ()> + 'static>(
+        f: impl FnOnce(TcpStream, std::net::TcpStream) -> F + 'static,
+    ) {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::runtime::block_on(async move {
+            let upstream = TcpStream::connect(addr).await.unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            f(upstream, peer).await;
+        });
+    }
+
+    #[cfg(not(veil_poller_epoll))]
+    fn body_after(ms: u64) -> impl Future<Output = ()> {
+        crate::runtime::time::sleep(Duration::from_millis(ms))
+    }
+
+    /// 速い上りには可読の待ち（io_uring の `POLL_ADD`・kqueue と WSAPoll の `poll(2)` と登録）の費用を載せない
+    #[cfg(not(veil_poller_epoll))]
+    #[test]
+    fn b911_a_fast_upload_is_not_watched() {
+        with_upstream(|mut upstream, peer| async move {
+            let mut upstream = WatchedUpstream::new(&mut upstream, true);
+            for _ in 0..3 {
+                let read = read_or_early_reply(body_after(20), &mut upstream).await;
+                assert!(read.is_some());
+                assert!(upstream.watch.readable.is_none());
+                assert_ne!(upstream.watch.state, State::Armed);
+            }
+            assert!(upstream.finish().await);
+            drop(peer);
+        });
+    }
+
+    /// 1 秒を超えて待った上りは、本文の待ちでも詰まった書き込みでも見張りに入り、早い応答で止まる
+    #[cfg(not(veil_poller_epoll))]
+    #[test]
+    fn b911_a_slow_upload_is_watched() {
+        use std::io::Write;
+        with_upstream(|mut upstream, mut peer| async move {
+            let mut upstream = WatchedUpstream::new(&mut upstream, true);
+            let read = read_or_early_reply(body_after(1300), &mut upstream).await;
+            assert!(read.is_some());
+            assert_eq!(upstream.watch.state, State::Armed);
+            assert!(upstream.watch.readable.is_some());
+            peer.write_all(b"HTTP/1.1 413 Early\r\n").unwrap();
+            let read = read_or_early_reply(body_after(5000), &mut upstream).await;
+            assert!(read.is_none(), "the early response was not noticed");
+        });
+        with_upstream(|upstream, mut peer| async move {
+            let fd = upstream.as_raw_fd();
+            // 平文の上流は書き込みの間に止め、TLS の上流は可読の印だけを付ける
+            for plain in [true, false] {
+                let mut watch = ReplyWatch::new(true);
+                let mut nothing = |_: &mut usize| Look::Nothing;
+                let first = std::future::poll_fn(|cx| {
+                    Poll::Ready(watch.poll_look(fd, cx, &mut nothing).is_pending())
+                });
+                assert!(first.await);
+                if plain {
+                    let write = body_after(1300);
+                    assert!(watch.beside_write::<true, _>(fd, write).await.is_some());
+                    assert_eq!(watch.state, State::Armed);
+                    peer.write_all(b"HTTP/1.1 413 Early\r\n").unwrap();
+                    let write = body_after(5000);
+                    assert!(watch.beside_write::<true, _>(fd, write).await.is_none());
+                } else {
+                    let write = body_after(1300);
+                    assert!(watch.beside_write::<false, _>(fd, write).await.is_some());
+                    assert_eq!(watch.state, State::Ready);
+                }
+            }
+        });
+    }
 }
