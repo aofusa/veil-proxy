@@ -1,7 +1,6 @@
 //! B-893: HTTP/2・HTTP/3 の静的配信は、本体のキャッシュに入らない大きさのファイルを丸ごとメモリへ読む。
 //!
-//! 再現と数字（直しは F-408 = 塊で読んで送る）。`assert!` は直した後の上限。HTTP/2 は直した（F-408 の第 1 段）。HTTP/3 の
-//! 3 本は第 2 段まで赤なので `#[ignore]` にしてある（緑の守りは `b893_cacheable_file_is_served_while_budget_is_held`）。
+//! 再現と数字（直しは F-408 = 塊で読んで送る。第 1 段が HTTP/2、第 2 段が HTTP/3）。`assert!` は直した後の上限。
 //!
 //! - 1 つの要求でのメモリの増え: 300 MiB の疎なファイルを 1 本求め、最初の 1 MiB だけ受けて窓を返さない。
 //! - 枠（256 MiB）を持たれた時のほかのクライアント: A が 4 MiB を 64 本求めて読まない（または 1 秒に 1 回だけ少し
@@ -397,7 +396,6 @@ mod h3_cases {
     }
 
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
     fn b893_h3_single_request_for_large_file_keeps_memory_bounded() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
@@ -513,13 +511,11 @@ mod h3_cases {
     }
 
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
     fn b893_h3_non_reading_client_does_not_block_other_clients() {
         h3_scenario("h3 A=no-read", false);
     }
 
     #[test]
-    #[ignore = "F-408 の第 2 段（HTTP/3）で緑にする"]
     fn b893_h3_slow_reading_client_does_not_block_other_clients() {
         h3_scenario("h3 A=read 8KiB/s", true);
     }

@@ -1,0 +1,432 @@
+//! F-408 の第 2 段: HTTP/3 の静的配信も、本体のキャッシュに入らず 64 KiB より大きいファイルを塊で読んで送る。
+//!
+//! 確かめる筋書きは第 1 段（`f408_h2_static_streaming_tests`）と同じで、道具もそこから使う。クライアントは quinn。
+//! veil の `/proc` を読む試験だけは Linux に限る。
+
+#[cfg(target_os = "linux")]
+use super::b893_static_large_file_tests::rss;
+use super::f408_h2_static_streaming_tests::*;
+use super::h2_raw_client::*;
+use super::standalone::parity::*;
+use super::standalone::*;
+use bytes::{Buf, Bytes};
+use h3::error::StreamError;
+use std::cell::Cell;
+use std::future::Future;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
+type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// QUIC の駆動は別のスレッドで動き続ける（試験が `/proc` を待って止まっている間も ACK を返す）
+fn run<T>(f: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(150), f)
+                .await
+                .expect("timed out")
+        })
+}
+
+/// ストリーム・接続の受信の窓を決めた接続
+async fn open(
+    ports: Ports,
+    stream_window: usize,
+    conn_window: usize,
+) -> (quinn::Endpoint, quinn::Connection, H3Send) {
+    let mut t = quinn::TransportConfig::default();
+    t.stream_receive_window((stream_window as u32).into());
+    t.receive_window((conn_window as u32).into());
+    t.keep_alive_interval(Some(Duration::from_secs(5)));
+    h3_connect_raw(ports.tls, t).await.unwrap()
+}
+
+async fn ask(send: &mut H3Send, ports: Ports, path: &str) -> H3Stream {
+    let req = h3_request(ports.tls, "GET", path, &[]);
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    stream
+}
+
+/// 届いている本文を 1 つ受ける
+async fn chunk(stream: &mut H3Stream) -> Result<Option<Bytes>, StreamError> {
+    Ok(stream
+        .recv_data()
+        .await?
+        .map(|mut b| b.copy_to_bytes(b.remaining())))
+}
+
+/// ステータスを確かめて本文を終わりまで受ける
+async fn finish(stream: &mut H3Stream) -> Vec<u8> {
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    let mut body = Vec::new();
+    while let Some(b) = chunk(stream).await.unwrap() {
+        body.extend_from_slice(&b);
+    }
+    body
+}
+
+#[test]
+fn f408_h3_whole_files_of_every_size_match() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sizes = [
+        0,
+        1,
+        64 * KIB,
+        64 * KIB + 1,
+        CACHE_LIMIT,
+        CACHE_LIMIT + 1,
+        5 * MIB,
+        16 * MIB,
+    ];
+    let files: Vec<(String, Vec<u8>)> = sizes
+        .iter()
+        .map(|&n| (format!("f{n}.bin"), noise(n, n as u64 + 1)))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let (veil, ports) = spawn(dir.path(), &refs);
+    run(async {
+        let (_endpoint, _conn, mut send) = open(ports, 2 * MIB, 16 * MIB).await;
+        for (name, data) in &files {
+            // 2 回目は（キャッシュのルートでは）キャッシュの当たり・同じ版の fd の使い回し
+            for path in ["plain", "cached", "cached"] {
+                let body =
+                    finish(&mut ask(&mut send, ports, &format!("/{path}/{name}")).await).await;
+                assert_eq!(body.len(), data.len(), "{path}/{name}\n{}", veil.log());
+                assert!(body == *data, "{path}/{name}: content differs");
+            }
+        }
+    });
+}
+
+#[test]
+fn f408_h3_ranges_conditions_and_head_match() {
+    check_ranges_conditions_and_head(&[Proto::H3]);
+}
+
+#[test]
+fn f408_h3_precompressed_sibling_is_streamed() {
+    check_precompressed_siblings(&[Proto::H3]);
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn f408_h3_on_the_fly_compression_is_kept() {
+    check_on_the_fly_compression(&[Proto::H3]);
+}
+
+/// 送っている途中でファイルが縮んだらリセット（H3_INTERNAL_ERROR。切り詰めた本文を完結した応答に見せない）。接続は使える
+#[test]
+fn f408_h3_truncated_file_resets_the_stream() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let data = noise(8 * MIB, 31);
+    let (veil, ports) = spawn(dir.path(), &[("cut.bin", &data), ("ok.bin", b"ok")]);
+    run(async {
+        let (_endpoint, _conn, mut send) = open(ports, MIB, 64 * MIB).await;
+        let mut stream = ask(&mut send, ports, "/plain/cut.bin").await;
+        assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+        // ストリームの窓（1 MiB）の分だけ送って止まる
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("www/cut.bin"))
+            .unwrap()
+            .set_len(512 * KIB as u64)
+            .unwrap();
+        let mut got = Vec::new();
+        let error = loop {
+            match chunk(&mut stream).await {
+                Ok(Some(b)) => got.extend_from_slice(&b),
+                Ok(None) => panic!("{} bytes looked complete\n{}", got.len(), veil.log()),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            matches!(error, StreamError::RemoteTerminate { code, .. }
+                if code == h3::error::Code::H3_INTERNAL_ERROR),
+            "{error:?}\n{}",
+            veil.log()
+        );
+        // 届いた分は正しい中身
+        assert!(got.len() < 2 * MIB && got == data[..got.len()]);
+        let ok = finish(&mut ask(&mut send, ports, "/plain/ok.bin").await).await;
+        assert_eq!(ok, b"ok");
+    });
+}
+
+/// `held.bin` を `streams` 本求める（どれも読まない）
+#[cfg(target_os = "linux")]
+async fn hold(send: &mut H3Send, ports: Ports, streams: usize) -> Vec<H3Stream> {
+    let mut held = Vec::new();
+    for _ in 0..streams {
+        held.push(ask(send, ports, "/plain/held.bin").await);
+    }
+    held
+}
+
+/// 読まないクライアント: 切断すればすぐ、つないだままでも送れない状態の期限（30 秒）で、ストリームと fd が片付く
+#[cfg(target_os = "linux")]
+#[test]
+fn f408_h3_non_reading_client_releases_streams_and_fds() {
+    const STREAMS: usize = 16;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(dir.path(), &[("held.bin", &noise(2 * MIB, 41))]);
+    run(async {
+        let (_endpoint, conn, mut send) = open(ports, MIB, 64 * KIB).await;
+        let _held = hold(&mut send, ports, STREAMS).await;
+        wait_fds(&veil, STREAMS, Duration::from_secs(20));
+        conn.close(0u32.into(), b"");
+        wait_fds(&veil, 0, Duration::from_secs(20));
+
+        let (_endpoint, _conn, mut send) = open(ports, MIB, 64 * KIB).await;
+        let _held = hold(&mut send, ports, STREAMS).await;
+        wait_fds(&veil, STREAMS, Duration::from_secs(20));
+        wait_fds(&veil, 0, Duration::from_secs(60));
+    });
+}
+
+/// 送れるのを待っているストリームをクライアントが打ち切る（STOP_SENDING）と、すぐ片付く（接続はそのまま使える）
+#[cfg(target_os = "linux")]
+#[test]
+fn f408_h3_reset_of_waiting_streams_releases_fds() {
+    const STREAMS: usize = 16;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(
+        dir.path(),
+        &[("held.bin", &noise(2 * MIB, 71)), ("ok.bin", b"ok")],
+    );
+    run(async {
+        let (_endpoint, _conn, mut send) = open(ports, MIB, 64 * KIB).await;
+        let held = hold(&mut send, ports, STREAMS).await;
+        wait_fds(&veil, STREAMS, Duration::from_secs(20));
+        // 受信側を落とすと quinn が STOP_SENDING を送る。送れない状態の期限（30 秒）を待たずに片付く
+        drop(held);
+        wait_fds(&veil, 0, Duration::from_secs(10));
+        let ok = finish(&mut ask(&mut send, ports, "/plain/ok.bin").await).await;
+        assert_eq!(ok, b"ok");
+    });
+}
+
+/// 1 接続で `streams` 本が `held.bin` を求め、少しずつ読む間の RSS の増え（最大）
+#[cfg(target_os = "linux")]
+fn growth_with_held_streams(streams: usize) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn(dir.path(), &[("held.bin", &noise(2 * MIB, 61))]);
+    run(async {
+        // 起動の後の最初の接続の分を先に払う
+        let (_endpoint, _conn, mut send) = open(ports, MIB, 64 * KIB).await;
+        finish(&mut ask(&mut send, ports, "/plain/held.bin").await).await;
+        let before = rss(veil.pid()).0;
+        let (_endpoint, _conn, mut send) = open(ports, MIB, 64 * KIB).await;
+        let mut held = hold(&mut send, ports, streams).await;
+        wait_fds(&veil, streams, Duration::from_secs(20));
+        let since = Instant::now();
+        let (mut peak, mut got) = (0, 0usize);
+        // 先頭の 1 本だけを少しずつ読む（ほかは窓の中で待つ）
+        let first = &mut held[0];
+        assert_eq!(first.recv_response().await.unwrap().status(), 200);
+        while since.elapsed() < Duration::from_secs(6) {
+            let read = tokio::time::timeout(Duration::from_millis(50), chunk(first)).await;
+            if let Ok(b) = read {
+                got += b.unwrap().expect("the file ended early").len();
+            }
+            peak = peak.max(rss(veil.pid()).0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(got > 0, "nothing moved\n{}", veil.log());
+        assert_eq!(open_fds(&veil, "held.bin"), streams);
+        peak.saturating_sub(before)
+    })
+}
+
+/// 1 接続が持つメモリは、止まっている静的配信の数に比例しない（ストリームの上限は既定の 100）
+#[cfg(target_os = "linux")]
+#[test]
+fn f408_h3_held_streams_do_not_hold_file_contents() {
+    let _serial = serial();
+    let few = growth_with_held_streams(24);
+    let many = growth_with_held_streams(96);
+    note(format!(
+        "F-408 h3 held streams: VmRSS growth 24 streams {few}, 96 streams {many} bytes"
+    ));
+    assert!(
+        few < 16 * MIB as u64 && many < 16 * MIB as u64,
+        "24 streams: {few}, 96 streams: {many}"
+    );
+    assert!(
+        many < few + 6 * MIB as u64,
+        "24 streams: {few}, 96 streams: {many}"
+    );
+}
+
+/// 大きいファイルを送っている間も、同じ接続の小さい応答と、別の大きいファイルが進む
+#[test]
+fn f408_h3_other_responses_progress_during_a_large_download() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let big = noise(32 * MIB, 51);
+    let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("small.bin", b"small")]);
+    run(async {
+        let (_endpoint, _conn, mut send) = open(ports, 4 * MIB, 64 * MIB).await;
+        // 1 本を受けながら、小さい応答を続けて求める
+        let got = Cell::new(0usize);
+        let mut stream = ask(&mut send, ports, "/plain/big.bin").await;
+        let download = async {
+            assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+            while let Some(b) = chunk(&mut stream).await.unwrap() {
+                assert!(b[..] == big[got.get()..got.get() + b.len()]);
+                got.set(got.get() + b.len());
+            }
+        };
+        let (mut small, mut lag) = (0, 0);
+        let others = async {
+            while got.get() < big.len() {
+                let asked_at = got.get();
+                let body = finish(&mut ask(&mut send, ports, "/plain/small.bin").await).await;
+                assert_eq!(body, b"small");
+                small += 1;
+                lag = lag.max(got.get() - asked_at);
+            }
+        };
+        tokio::select! {
+            () = download => {}
+            () = others => {}
+        }
+        assert_eq!(got.get(), big.len(), "{}", veil.log());
+        note(format!(
+            "F-408 h3 small responses during a 32 MiB download: {small} finished, at most {lag} bytes behind"
+        ));
+        assert!(small > 0, "no small response finished before the large one");
+        assert!(lag <= LAG_LIMIT, "a small response was {lag} bytes behind");
+
+        // 同時の 2 本は交互に進む
+        let got = [Cell::new(0usize), Cell::new(0usize)];
+        let mut a = ask(&mut send, ports, "/plain/big.bin").await;
+        let mut b = ask(&mut send, ports, "/plain/big.bin").await;
+        tokio::select! {
+            () = receive_all(&mut a, &got[0]) => {}
+            () = receive_all(&mut b, &got[1]) => {}
+        }
+        assert!(
+            got.iter().all(|n| n.get() > big.len() / 2),
+            "{got:?}\n{}",
+            veil.log()
+        );
+    });
+}
+
+/// 本文を終わりまで受け、受けた量を `got` へ足す
+async fn receive_all(stream: &mut H3Stream, got: &Cell<usize>) {
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    while let Some(b) = chunk(stream).await.unwrap() {
+        got.set(got.get() + b.len());
+    }
+}
+
+/// 小さい窓のクライアント（ストリームの窓・接続の窓）: 正しい中身が届き、窓が閉じている間 veil は回り続けない
+#[test]
+fn f408_h3_small_windows_deliver_the_right_bytes() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let data = noise(300 * KIB, 81);
+    let (veil, ports) = spawn(dir.path(), &[("t.bin", &data)]);
+    for (stream_window, conn_window) in [(1000, MIB), (MIB, 1000), (5000, 7000)] {
+        run(async {
+            let (_endpoint, _conn, mut send) = open(ports, stream_window, conn_window).await;
+            let mut stream = ask(&mut send, ports, "/plain/t.bin").await;
+            assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+            // CPU 時間は `/proc` から読む
+            #[cfg(target_os = "linux")]
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let before = cpu_ticks(veil.pid());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let used = cpu_ticks(veil.pid()) - before;
+                // 1 刻みは 10 ms: 2 秒のうち 0.5 秒まで
+                assert!(
+                    used < 50,
+                    "veil used {used} ticks while the window was closed"
+                );
+            }
+            let mut got = Vec::new();
+            while let Some(b) = chunk(&mut stream).await.unwrap() {
+                got.extend_from_slice(&b);
+            }
+            let ctx = format!("windows {stream_window}/{conn_window}\n{}", veil.log());
+            assert_eq!(got.len(), data.len(), "{ctx}");
+            assert!(got == data, "{ctx}");
+        });
+    }
+}
+
+/// 接続の窓（64 KiB）が律速の時、同じ接続で途切れない中継と大きい静的配信がどちらも進む
+#[test]
+fn f408_h3_static_file_progresses_next_to_an_endless_relay() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let file = noise(2 * MIB, 91);
+    let (cert, key) = write_self_signed(dir.path());
+    let www = dir.path().join("www");
+    put(&www, "f.bin", &file);
+    let ports = Ports::alloc();
+    let config = format!(
+        r#"{listeners}
+[[route]]
+[route.conditions]
+path = "/relay"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{up}/"
+[[route]]
+[route.conditions]
+path = "/plain/*"
+[route.action]
+type = "File"
+path = "{www}"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        up = endless_upstream(),
+        www = tp(&www),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let during = run(async {
+        let (_endpoint, _conn, mut send) = open(ports, 64 * KIB, 64 * KIB).await;
+        let relayed = Cell::new(0usize);
+        let mut relay = ask(&mut send, ports, "/relay").await;
+        let download = async {
+            while relayed.get() < MIB {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let asked_at = relayed.get();
+            let body = finish(&mut ask(&mut send, ports, "/plain/f.bin").await).await;
+            assert!(body == file, "content differs\n{}", veil.log());
+            relayed.get() - asked_at
+        };
+        tokio::select! {
+            () = receive_all(&mut relay, &relayed) => panic!("the relay ended\n{}", veil.log()),
+            during = download => during,
+        }
+    });
+    note(format!(
+        "F-408 h3 relay next to a 2 MiB file: relay moved {during} bytes"
+    ));
+    // 交互に進む: どちらも相手を待たせきらない
+    let max = file.len() * if cfg!(target_os = "linux") { 8 } else { 64 };
+    assert!(
+        (file.len() / 8..max).contains(&during),
+        "the relay moved {during} bytes (upper bound {max})"
+    );
+}
