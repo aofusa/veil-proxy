@@ -11,6 +11,9 @@
 //! - 1xx（101 を除く）: 中継（`drain_interim_responses`・`h2_skip_interim_responses`）と同じく読み捨てて、上りを続ける
 //! - 平文の出ない TLS のレコード（セッションチケットなど）: 取り込んで待ちへ戻る
 //!
+//! 速い上りに費用を載せないよう、epoll の外では、上りが初めて待ってから 1 秒（[`ReplyWatch::ARM_AFTER`]）たつまで可読の待ちを
+//! 張らない（io_uring は `POLL_ADD` と応答の前の周回、kqueue・WSAPoll は `poll(2)` と登録が要る）。
+//!
 //! 応答の読み（RECV）そのものを早く出す形にしないのは、TLS の読みがセッションを借りたままになって書き込みと並べられず、
 //! 応答の中継の全部の入口が、途中まで進んだ読みを受け取れなければならないため。
 
@@ -169,8 +172,11 @@ impl UpstreamSocket for ClientTls {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    /// 可読の待ちを張っていない
+    /// まだ待っていない
     Idle,
+    /// 待ち始めた。[`ReplyWatch::ARM_AFTER`] の間は、可読の待ちを張らない
+    #[cfg(not(veil_poller_epoll))]
+    Grace,
     /// 張ってある（このタスクが起きる）
     Armed,
     /// 可読になったが、まだ見ていない
@@ -181,8 +187,9 @@ enum State {
 
 /// 上りの間に上流の可読を見る。要求に 1 つ。確保はしない。
 ///
-/// 可読の待ちは、上りが初めて待ったときに張り、可読になるまで張ったままにする（塊ごとに張り直さない）。io_uring では
-/// `POLL_ADD` 1 つ、epoll では読みの登録だけ（確認の `poll(2)` を打たない。登録は後の応答の読みが使う）。
+/// epoll では、上りが初めて待ったときに読みの登録だけをする（確認の `poll(2)` を打たない。登録は後の応答の読みが使う）。
+/// ほかでは、初めて待ったときはタイマーの登録（ユーザー空間のヒープ）だけで、`ARM_AFTER` の後の最初の待ちで可読の待ちを
+/// 張り、可読になるまで張ったままにする（塊ごとに張り直さない。io_uring では `POLL_ADD` 1 つ）。
 /// 可読の待ちはこの構造体と一緒に落ちて取り消されるので、上流の接続より先に落とす。登録した Waker を使い続けるので、
 /// Waker が変わらない 1 つのタスクからだけ使う（`UploadStall` と同じ）
 pub(super) struct ReplyWatch {
@@ -191,6 +198,9 @@ pub(super) struct ReplyWatch {
     /// 待ちを張らないまま行った書き込みの数（[`ReplyWatch::WRITES_BEFORE_ARM`] まで数える）
     #[cfg(veil_rt_uring)]
     unwatched_writes: u8,
+    /// `Grace` の終わり。満了を見たら `None`（使い切った `Sleep` を poll し直すと、起こされないまま `Pending` になる）
+    #[cfg(not(veil_poller_epoll))]
+    grace: Option<crate::runtime::time::Sleep>,
     #[cfg(not(veil_poller_epoll))]
     readable: Option<crate::runtime::tcp::ReadableFd>,
 }
@@ -202,6 +212,10 @@ impl ReplyWatch {
     #[cfg(veil_rt_uring)]
     const WRITES_BEFORE_ARM: u8 = 16;
 
+    /// 上りが初めて待ってから、可読の待ちを張るまでの猶予。1 秒未満にしない（タイマーが正確な時刻を読むようになる）
+    #[cfg(not(veil_poller_epoll))]
+    const ARM_AFTER: Duration = Duration::from_secs(1);
+
     /// `enabled` が偽なら何も見ない（早い応答を中継できない要求）
     #[inline]
     pub(super) fn new(enabled: bool) -> Self {
@@ -211,12 +225,35 @@ impl ReplyWatch {
             #[cfg(veil_rt_uring)]
             unwatched_writes: 0,
             #[cfg(not(veil_poller_epoll))]
+            grace: None,
+            #[cfg(not(veil_poller_epoll))]
             readable: None,
         }
     }
 
-    /// 可読か。偽なら待ちが張ってあり、可読になればタスクが起きる
+    /// 可読の待ちを張ってよいか。偽なら、猶予が終わればタスクが起きる
+    #[cfg(not(veil_poller_epoll))]
+    fn past_grace(&mut self, cx: &mut Context<'_>) -> bool {
+        if !matches!(self.state, State::Idle | State::Grace) {
+            return true;
+        }
+        self.state = State::Grace;
+        let grace = self
+            .grace
+            .get_or_insert_with(|| crate::runtime::time::sleep(Self::ARM_AFTER));
+        if Pin::new(grace).poll(cx).is_pending() {
+            return false;
+        }
+        self.grace = None;
+        true
+    }
+
+    /// 可読か。偽なら待ち（か、待ちを張るまでの猶予）が張ってあり、可読になれば（猶予が終われば）タスクが起きる
     fn poll_readable(&mut self, fd: RawFd, cx: &mut Context<'_>) -> bool {
+        #[cfg(not(veil_poller_epoll))]
+        if !self.past_grace(cx) {
+            return false;
+        }
         #[cfg(veil_poller_epoll)]
         let ready = crate::runtime::executor::lazy_read_ready(fd, cx.waker());
         #[cfg(not(veil_poller_epoll))]
@@ -292,7 +329,7 @@ impl ReplyWatch {
     /// 回さない）。TLS の上流では、書き込みがセッションを借りているので可読になった印だけを
     /// 付け、次の書き込みか本文の待ちの前に見る（その書き込みが詰まったままなら、書き込みの期限の後に応答を読む）。
     ///
-    /// io_uring で張っていない待ちを張るのは、[`Self::WRITES_BEFORE_ARM`] 回書いた後だけ
+    /// io_uring で、本文を 1 度も待っていない上りの待ちを張るのは、[`Self::WRITES_BEFORE_ARM`] 回書いた後だけ（猶予は置かない）
     pub(super) async fn beside_write<const PLAIN: bool, F: Future>(
         &mut self,
         fd: RawFd,
@@ -308,13 +345,16 @@ impl ReplyWatch {
                 return Poll::Ready(Some(r));
             }
             #[cfg(veil_rt_uring)]
-            if self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
-                return Poll::Pending;
+            if self.state == State::Idle {
+                if self.unwatched_writes < Self::WRITES_BEFORE_ARM {
+                    return Poll::Pending;
+                }
+                self.state = State::Armed;
             }
             if PLAIN {
                 return self.poll_blocked(fd, cx).map(|()| None);
             }
-            if matches!(self.state, State::Idle | State::Armed) {
+            if !matches!(self.state, State::Ready | State::Off) {
                 self.poll_readable(fd, cx);
             }
             Poll::Pending
@@ -346,6 +386,17 @@ impl ReplyWatch {
             self.poll_blocked(fd, cx).map(|()| None)
         })
         .await
+    }
+
+    /// 上りの終わりに、残っている猶予のタイマーを外す（応答の中継の途中でタスクを余計に起こさない）。張ってある可読の待ちは
+    /// そのまま持つ
+    #[cfg(feature = "http2")]
+    #[inline]
+    pub(super) fn end_upload(&mut self) {
+        #[cfg(not(veil_poller_epoll))]
+        {
+            self.grace = None;
+        }
     }
 
     /// 上りを終えた後、張ってある可読の待ちで応答の最初のバイトを待つ（io_uring。取り消しの SQE を出さずに使い切る）。

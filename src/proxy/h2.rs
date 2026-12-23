@@ -6262,6 +6262,7 @@ where
             }
         }
     }
+    watch.end_upload();
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
     let (status, sent, _reusable) = h2_relay_backend_response(
