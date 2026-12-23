@@ -30,6 +30,8 @@ const RETRY_BODY_LIMIT: usize = 64 * 1024;
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 上流への本文の送りが失敗した後に、届いている応答を待つ上限（B-778）。失敗した後のソケットは、届いている分か誤りをすぐ返す
 const UNSENT_REPLY_WAIT: Duration = Duration::from_secs(1);
+/// 本文を読み残したまま中継した応答の後、下流を閉じる前に届く分を読み捨てる時間の上限（B-778）
+const UNREAD_LINGER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
@@ -342,6 +344,9 @@ where
                     );
                 }
                 if !r.keep_alive {
+                    if r.unread {
+                        Box::pin(discard_until_closed(&mut io)).await;
+                    }
                     return;
                 }
             }
@@ -445,6 +450,20 @@ fn scan_request_headers(
         upgrade,
         expect_continue,
     })
+}
+
+/// 下流が閉じるか [`UNREAD_LINGER`] が過ぎるまで読み捨てる（B-778）。未読を残して閉じると RST になり、書いた応答のうち
+/// まだ送り終えていない分が捨てられる
+#[cold]
+#[inline(never)]
+async fn discard_until_closed<S: AsyncReadRent>(io: &mut S) {
+    let mut buf = BytesMut::new();
+    let drain = async {
+        while let Ok(true) = read_more(io, &mut buf, UNREAD_LINGER).await {
+            buf.clear();
+        }
+    };
+    let _ = crate::runtime::timeout(UNREAD_LINGER, drain).await;
 }
 
 /// 読めたら true、EOF・エラー・期限切れは false。
@@ -867,6 +886,8 @@ pub(crate) struct Outcome {
     pub grpc: Option<u32>,
     pub flag: ResponseFlag,
     pub keep_alive: bool,
+    /// 上流への本文の送りが失敗した後の応答を中継した（下流の本文を読み残している。B-778）
+    pub unread: bool,
     pub req_bytes: u64,
     pub resp_bytes: u64,
     pub peer: Option<Arc<super::peer::Workload>>,
@@ -1067,6 +1088,7 @@ where
         grpc: None,
         flag: ResponseFlag::None,
         keep_alive,
+        unread: false,
         req_bytes: 0,
         resp_bytes: 0,
         peer: None,
@@ -1253,7 +1275,6 @@ where
         };
         // 送りが失敗しても、届いている応答があれば中継する（B-778）。その後は下流を閉じ、上流の接続は戻さない
         let mut keep_alive = keep_alive;
-        let mut unsent = false;
         // 応答のヘッダ
         let mut rbuf = match sent {
             Ok(n) => {
@@ -1289,7 +1310,7 @@ where
                 match Box::pin(early_reply(&mut up, left)).await {
                     Some(buf) => {
                         keep_alive = false;
-                        unsent = true;
+                        out.unread = true;
                         buf
                     }
                     None => {
@@ -1481,7 +1502,7 @@ where
         match body_res {
             Ok(n) => {
                 out.resp_bytes = n;
-                if rh.upstream_keep_alive && rbuf.is_empty() && !skip && !unsent {
+                if rh.upstream_keep_alive && rbuf.is_empty() && !skip && !out.unread {
                     upstream::h1_put(&picked, up, uses + 1);
                 }
             }
@@ -1727,7 +1748,10 @@ where
                 }
                 // 上流がストリームを終えた（B-778）。届いている応答を下の受信で中継する（無ければ 503）。本文を読み残すので
                 // 下流の接続は閉じる
-                None => keep_alive = false,
+                None => {
+                    keep_alive = false;
+                    out.unread = true;
+                }
             },
         }
     }
