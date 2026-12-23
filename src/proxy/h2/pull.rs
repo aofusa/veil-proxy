@@ -357,6 +357,7 @@ pub(super) async fn select_keeping_readable(
             return Poll::Ready(H2Wake::Readable);
         }
         if wait.as_mut().poll(cx).is_ready() {
+            *readable = None;
             return Poll::Ready(H2Wake::Notify);
         }
         if let Some(s) = sweep.as_mut() {
