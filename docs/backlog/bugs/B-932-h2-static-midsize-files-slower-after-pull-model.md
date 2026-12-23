@@ -33,7 +33,8 @@ F-408 の第 1 段は、本体のキャッシュに入らず 64 KiB を超える
 
 - **枠はワーカーごと**（`cache::inflight` の `worker_stream_budget`）: 128 バイトに揃えた静的な配列の 1 つを、スレッドが最初に使う時に割り当てる
   （64 を超えるワーカーは相乗り）。予約は本文の寿命に付くので数えは原子的だが、書くのはふだんそのワーカーだけ。
-- **上限** = 256 MiB ÷ TCP・UDS のリスナーのワーカーの合計（下限 16 MiB）。本数はワーカーを起こす前に数える。
+- **上限** = 256 MiB ÷ TCP・UDS・HTTP/3 のリスナーのワーカーの合計（下限 16 MiB）。本数はワーカーを起こす前に数える（HTTP/3 は F-408 の
+  第 2 段から同じ読み方を使うので、本数にも数える）。
 - **塊で送らない配信の枠（256 MiB）とは別**。読まない HTTP/2 のクライアントがこの枠を抱えても、HTTP/3 などは 503 にならない。尽きても
   503 にせず引き取りへ落とす（B-893 を戻さない）。
 - offload で開く時は、渡す前にワーカーの上で枠を取る（offload のスレッドの枠にしない）。
@@ -69,6 +70,6 @@ p17 と p18 の差をこの道に沿って読んだが、**この数を説明す
 - 単体: `b932_midsize_reads_take_the_worker_budget_and_fall_back_to_open`・`b932_each_worker_has_its_own_budget`・
   `b932_an_exhausted_budget_opens_the_file_until_a_body_is_dropped`（ワーカーの上の道と offload の道）。
 - E2E: `b932_midsize_files_and_ranges_match`（100・200・256 KiB・256 KiB + 1。h2c・TLS。範囲・304・HEAD・事前圧縮の兄弟）、
-  `b893_b932_held_midsize_responses_do_not_block_other_clients`（256 KiB の応答を 1,100 本抱えても、別の接続が 503 にならない）。
+  `b893_b932_held_midsize_responses_do_not_block_other_clients`（256 KiB の応答を 1,100 本抱えても、別の接続が 503 にならず、メモリの増えが 200 MiB まで）。
 - 直した既存の試験: `f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_mode_boundaries`（分かれ目を 256 KiB へ）、
   `f408_whole_files_of_every_size_match`（引き取りを通る一番小さい大きさ 256 KiB + 1 と、256 KiB を足した）。
