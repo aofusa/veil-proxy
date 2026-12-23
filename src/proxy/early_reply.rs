@@ -189,7 +189,8 @@ enum State {
 ///
 /// epoll では、上りが初めて待ったときに読みの登録だけをする（確認の `poll(2)` を打たない。登録は後の応答の読みが使う）。
 /// ほかでは、初めて待ったときはタイマーの登録（ユーザー空間のヒープ）だけで、`ARM_AFTER` の後の最初の待ちで可読の待ちを
-/// 張り、可読になるまで張ったままにする（塊ごとに張り直さない。io_uring では `POLL_ADD` 1 つ）。
+/// 張り、可読になるまで張ったままにする（塊ごとに張り直さない。io_uring では `POLL_ADD` 1 つ）。io_uring で
+/// `WRITES_BEFORE_ARM` 回書いた TLS の上りは、`ARM_AFTER` を待たない。
 /// 可読の待ちはこの構造体と一緒に落ちて取り消されるので、上流の接続より先に落とす。登録した Waker を使い続けるので、
 /// Waker が変わらない 1 つのタスクからだけ使う（`UploadStall` と同じ）
 pub(super) struct ReplyWatch {
@@ -316,6 +317,16 @@ impl ReplyWatch {
         upstream: &mut U,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
+        // TLS の上流は、書き込みが詰まるとその間は見られない（書き込みの期限まで待つ）。書き続けている上りは、詰まる前に
+        // 見始められるよう、猶予の途中でも張る
+        #[cfg(veil_rt_uring)]
+        if !U::PLAIN
+            && matches!(self.state, State::Idle | State::Grace)
+            && self.unwatched_writes >= Self::WRITES_BEFORE_ARM
+        {
+            self.grace = None;
+            self.state = State::Armed;
+        }
         let fd = upstream.socket_fd();
         self.poll_look(fd, cx, |skipped| upstream.look(skipped))
     }
@@ -337,7 +348,9 @@ impl ReplyWatch {
     ) -> Option<F::Output> {
         let mut write = pin!(write);
         #[cfg(veil_rt_uring)]
-        if self.state == State::Idle && self.unwatched_writes < Self::WRITES_BEFORE_ARM {
+        if matches!(self.state, State::Idle | State::Grace)
+            && self.unwatched_writes < Self::WRITES_BEFORE_ARM
+        {
             self.unwatched_writes += 1;
         }
         std::future::poll_fn(|cx| {
