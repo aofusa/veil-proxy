@@ -10,6 +10,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -24,7 +25,7 @@ def tsv(rows, columns=None):
                "user_us_per_req": "4", "sys_us_per_req": "1", "insn_per_req": "-", "cycles_per_req": "-",
                "elapsed_s": "5.02", "stretched": "0", "syscr_per_req": "-", "syscw_per_req": "-", "vcsw_per_req": "-",
                "ivcsw_per_req": "-", "kinsn_per_req": "-", "littles": "-", "cref_per_req": "-",
-               "cmiss_per_req": "-", "l1dmiss_per_req": "-"}
+               "cmiss_per_req": "-", "l1dmiss_per_req": "-", "active": "-", "stuck_with_data": "-"}
     lines = ["\t".join(cols)]
     for r in rows:
         d = dict(default, **r)
@@ -385,7 +386,7 @@ class KernelSideTest(unittest.TestCase):
     def test_new_columns_are_appended_after_the_old_ones(self):
         self.assertEqual(proxy_ab.COLUMNS[13:], ["stretched", "syscr_per_req", "syscw_per_req", "vcsw_per_req",
                                                  "ivcsw_per_req", "kinsn_per_req", "littles", "cref_per_req", "cmiss_per_req",
-                                                 "l1dmiss_per_req"])
+                                                 "l1dmiss_per_req", "active", "stuck_with_data"])
 
     def test_cells(self):
         sw0 = {"1": (10, 1), "2": (5, 0)}
@@ -558,6 +559,60 @@ class CacheColumnsTest(unittest.TestCase):
         self.assertNotIn("cache references", out)
         old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:20]))
         self.assertNotIn("cache", old)
+
+
+class ActiveTest(unittest.TestCase):
+    """F-414: `ss` の写しの数え方と表。"""
+
+    SS = ("0      0      127.0.0.1:18443   127.0.0.1:50000 cubic bytes_sent:100 bytes_received:7\n"
+          "512    0      127.0.0.1:40000   127.0.0.1:18081 cubic bytes_received:9\n")
+
+    def test_parse(self):
+        got = proxy_ab.parse_ss(self.SS)
+        self.assertEqual(got["127.0.0.1:18443", "127.0.0.1:50000"], (0, 100, 7))
+        self.assertEqual(got["127.0.0.1:40000", "127.0.0.1:18081"], (512, 0, 9))
+
+    def test_counts(self):
+        first = {"a": (0, 100, 1), "b": (0, 100, 1), "c": (5, 0, 9), "d": (5, 0, 9)}
+        second = {"a": (0, 200, 1), "b": (0, 100, 1), "c": (5, 0, 9), "d": (0, 0, 20), "new": (3, 5, 5)}
+        self.assertEqual(proxy_ab.moved_count(first, second), 1)
+        self.assertEqual(proxy_ab.stuck_count(first, second), 1)
+
+    def test_ports(self):
+        ports = {name: proxy_ab.active_ports(name, tool, url)
+                 for name, tool, url in proxy_ab.cases(True, True, True, True)}
+        self.assertEqual(ports["h1_file_3b"], (18080, None))
+        self.assertEqual(ports["h2_proxy_54k"], (18443, 18081))
+        self.assertEqual(ports["h1_h2cup4k_54k"], (18080, 18083))
+        self.assertEqual(ports["l4tls_proxy_54k"], (18091, 18081))
+        self.assertEqual(ports["h3_proxy_post1m"], (None, 18081))
+        self.assertEqual(ports["h3_tlsup_post1m"], (None, 18085))
+        self.assertEqual(ports["h3_static_1m"], (None, None))
+
+    def test_sampler_averages_the_pairs_and_skips_unknown_ports(self):
+        real, gap, at = proxy_ab.snapshot, proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT
+        sent = iter(range(100))
+        proxy_ab.snapshot = lambda f: {"a": (0, next(sent), 0)}
+        proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT = 0.0, (0.0, 0.0)
+        try:
+            sampler = proxy_ab.Sampler((18080, None), 1)
+            sampler.run(threading.Event())
+        finally:
+            proxy_ab.snapshot, proxy_ab.SNAPSHOT_GAP, proxy_ab.SNAPSHOT_AT = real, gap, at
+        self.assertEqual(sampler.cells(), ["1.0", "-"])
+
+    def test_load_with_sampler_does_not_wait_for_it(self):
+        out, raw, elapsed = proxy_ab.run_load([sys.executable, "-c", "print('ok')"], lambda o: o.strip(),
+                                              during=lambda stop: stop.wait(30))
+        self.assertEqual(out, "ok")
+        self.assertLess(elapsed, 20)
+
+    def test_summary_tables(self):
+        out = run(tsv([row(1, "base", active="90", stuck_with_data="0"), row(1, "new", active="128", stuck_with_data="0")]))
+        self.assertIn("connections whose sent bytes advanced (ss) (median", out)
+        self.assertIn("upstream sockets holding unread data", out)
+        self.assertIn("1.4222", out)
+        self.assertNotIn("advanced", run(tsv([row(1, "base"), row(1, "new")])))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 `--summary` の末尾で知らせる（その場合の p99・サイクル・処理量はそのまま比べない）。
 `cref_per_req`・`cmiss_per_req`・`l1dmiss_per_req`（F-414）はユーザー空間のキャッシュの参照・ミス・L1D の読みのミス
 （命令数と同じ仕組み。開けないイベントは `-`）。
+`--active` は負荷の間に `ss` の写しを 0.25 秒あけて 2 回ずつ 2 組取り、列 `active`（送信バイト数が進んだ受け口の接続の数）と
+`stuck_with_data`（未読を残したまま動かない上流向きのソケットの数）を足す（F-414。ポートの分からない側と HTTP/3 は `-`）。
 `--count` は A/B の代わりに、場合ごと・側ごとに短く 1 回流して、要求あたりの io_uring_enter・SQE・socket の syscall の数を
 数える（`tools/perf/syscount.c` を `cc` でビルドして `LD_PRELOAD`。処理量は比べない。別のファイルに書く。F-414）。
 
@@ -62,6 +64,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -72,7 +75,7 @@ import istat  # noqa: E402
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
            "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched",
            "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req",
-           "littles", "cref_per_req", "cmiss_per_req", "l1dmiss_per_req"]
+           "littles", "cref_per_req", "cmiss_per_req", "l1dmiss_per_req", "active", "stuck_with_data"]
 # `--count`（F-414）の共有ファイルの形（`tools/perf/syscount.c` と同じ）と、数える列
 SYSCOUNT_ROWS, SYSCOUNT_COLS = 256, 64
 SYSCOUNT_URING = ("io_uring_enter", "io_uring_wait", "io_uring_errors", "sqe")
@@ -92,6 +95,11 @@ KERNEL_SIDE_TABLES = (("syscr_per_req", "read-family syscalls (syscr)", 4),
 CACHE_TABLES = (("cref_per_req", "user-space cache references", 1),
                 ("cmiss_per_req", "user-space cache misses", 1),
                 ("l1dmiss_per_req", "user-space L1D read misses", 1))
+# `--active`（F-414）の表。(列, 見出し, 小数の桁)
+ACTIVE_TABLES = (("active", "connections whose sent bytes advanced (ss)", 1),
+                 ("stuck_with_data", "upstream sockets holding unread data without progress (ss)", 1))
+# `--active` の写しを取り始める時点（指定の秒数に対する割合）と、組の 2 回の間隔（秒）
+SNAPSHOT_AT, SNAPSHOT_GAP = (0.35, 0.75), 0.25
 # 負荷が指定の秒数のこの倍を越えて延びた回は `stretched`（B-677。止まった接続が負荷ツールを待たせた回）
 STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
@@ -661,19 +669,117 @@ def load_cmd(args, name, tool, url, secs):
         parse_h2load
 
 
-def run_load(cmd, parse, no_result=None):
+def active_ports(name, tool, url):
+    """(veil の受け口の番号, veil から上流へのポート番号)。分からない側は None（F-414）。HTTP/3 の受け口は UDP なので数えない。"""
+    listen = None if tool.startswith("h3") else int(url.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[1])
+    if "_tlsup_" in name:
+        upstream = TLS_UPSTREAM
+    else:
+        upstream = h2_upstream_port(url) or (BACKEND if is_l4(name) or "_proxy_" in name or "_buffered_" in name else None)
+    return listen, upstream
+
+
+def parse_ss(out):
+    """`ss -tinHO state established` の出力 → {(手元, 相手): (Recv-Q, bytes_sent, bytes_received)}。"""
+    sockets = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 4 or not f[0].isdigit():
+            continue
+        sent, received = (int(m.group(1)) if (m := re.search(rf"\b{k}:(\d+)", line)) else 0
+                          for k in ("bytes_sent", "bytes_received"))
+        sockets[f[2], f[3]] = (int(f[0]), sent, received)
+    return sockets
+
+
+def snapshot(port_filter):
+    """`ss` の写し 1 回。取れなければ None（理由は 1 回だけ出す）。"""
+    try:
+        r = subprocess.run(["ss", "-tinHO", "state", "established", port_filter], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        note_no_active(f"ss failed: {e}")
+        return None
+    if r.returncode:
+        note_no_active(f"ss failed: {r.stderr.strip()[-200:]}")
+        return None
+    return parse_ss(r.stdout)
+
+
+def moved_count(first, second):
+    """2 回の写しの両方に在り、送信バイト数が進んだ接続の数。"""
+    return sum(k in first and v[1] != first[k][1] for k, v in second.items())
+
+
+def stuck_count(first, second):
+    """未読（Recv-Q）を残したまま、2 回の写しの間で何も変わらないソケットの数。"""
+    return sum(k in first and v[0] > 0 and v == first[k] for k, v in second.items())
+
+
+_noted_active = set()
+
+
+def note_no_active(reason):
+    if reason not in _noted_active:
+        _noted_active.add(reason)
+        print(f"note: {reason}; active and stuck_with_data will be '-'", file=sys.stderr, flush=True)
+
+
+class Sampler:
+    """`--active` の写し（F-414）。`run(stop)` を負荷の間の別スレッドで走らせる。"""
+
+    def __init__(self, ports, duration):
+        listen, upstream = ports
+        self.filters = [None if listen is None else f"( sport = :{listen} )",
+                        None if upstream is None else f"( dport = :{upstream} )"]
+        self.duration = duration
+        self.values = [[], []]  # 組ごとの (受け口の動いた数, 上流の止まった数)
+
+    def run(self, stop):
+        start = time.monotonic()
+        for at in SNAPSHOT_AT:
+            if stop.wait(max(0.0, start + self.duration * at - time.monotonic())):
+                return
+            first = [f and snapshot(f) for f in self.filters]
+            if stop.wait(SNAPSHOT_GAP):
+                return
+            second = [f and snapshot(f) for f in self.filters]
+            if stop.is_set():
+                return  # 2 回目の写しの前に負荷が終わった組は、動きを数えない
+            for i, count in enumerate((moved_count, stuck_count)):
+                if first[i] is not None and second[i] is not None:
+                    self.values[i].append(count(first[i], second[i]))
+
+    def cells(self):
+        return [f"{sum(v) / len(v):.1f}" if v else "-" for v in self.values]
+
+
+def run_load(cmd, parse, no_result=None, during=None):
     """負荷を回し、(解析した値, 負荷ツールの出力, 実行の秒数) を返す。秒数は単調時計で測る（壁時計は WSL2 で戻る。B-357）。
 
-    `no_result` を渡すと、出力を解析できない回（接続できないなど）は実行を止めずにその値を返す（F-397）。"""
+    `no_result` を渡すと、出力を解析できない回（接続できないなど）は実行を止めずにその値を返す（F-397）。
+    `during(stop)` を渡すと、負荷の間の別スレッドで呼ぶ（`stop` は負荷が終わると立つ。秒数には入らない。F-414）。"""
     t0 = time.monotonic()
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    elapsed = time.monotonic() - t0
+    if during is None:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        elapsed = time.monotonic() - t0
+    else:
+        stopped = threading.Event()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        thread = threading.Thread(target=during, args=(stopped,))
+        thread.start()
+        try:
+            out = proc.communicate()[0]
+            elapsed = time.monotonic() - t0
+        finally:
+            stopped.set()
+            thread.join()
     try:
-        return parse(r.stdout), r.stdout, elapsed
+        return parse(out), out, elapsed
     except AttributeError:
         if no_result is not None:
-            return no_result, r.stdout, elapsed
-        raise SystemExit(f"could not parse the load tool output:\n{r.stdout[-1500:]}")
+            return no_result, out, elapsed
+        raise SystemExit(f"could not parse the load tool output:\n{out[-1500:]}")
 
 
 class ProbeError(Exception):
@@ -892,7 +998,8 @@ def measure(args, binary, config, target, rnd, case, writer):
         i0 = counters.read() if counters else None
         k0 = kcounters.read() if kcounters else None
         c0 = ccounters.read() if ccounters else None
-        (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse, no_result)
+        sampler = Sampler(active_ports(name, tool, url), args.duration) if args.active else None
+        (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse, no_result, sampler and sampler.run)
         i1 = counters.read() if counters else None
         k1 = kcounters.read() if kcounters else None
         c1 = ccounters.read() if ccounters else None
@@ -922,6 +1029,7 @@ def measure(args, binary, config, target, rnd, case, writer):
     row += kernel_side
     row.append(littles_cell(rps, mean_latency_us(tool, raw)))
     row += cache_cells(c0, c1, n)
+    row += sampler.cells() if sampler else ["-", "-"]
     if stretched:
         # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
         raw_dir = Path(f"{args.out}.raw")
@@ -1094,7 +1202,7 @@ def summarize_counts(rows, names, cut=()):
         print()
 
 
-def summarize_kernel_side(rows, names, cut=(), tables=KERNEL_SIDE_TABLES):
+def summarize_kernel_side(rows, names, cut=(), tables=KERNEL_SIDE_TABLES, per=" per request"):
     """核の側の列（F-413。`tables` でキャッシュの列〈F-414〉も）の中央値・最小値と new/base の比を、列ごとの表にする。両側の値があるケースだけ出し、
     どのケースにも無い列（古い TSV など）は表ごと出さない。比の分母が 0 なら `-`。"""
     for key, label, digits in tables:
@@ -1111,7 +1219,7 @@ def summarize_kernel_side(rows, names, cut=(), tables=KERNEL_SIDE_TABLES):
             lines.append(f"{name:<20}{statistics.median(b):>12.{digits}f}{statistics.median(n):>12.{digits}f}{cells}"
                          f"{f'{cb}/{cn}':>9}")
         if lines:
-            print(f"{label} per request (median / best-of = min; ratio = new/base)")
+            print(f"{label}{per} (median / best-of = min; ratio = new/base)")
             print(f"{'case':<20}{'base':>12}{'new':>12}{'med ratio':>10}{'min ratio':>10}{'cut b/n':>9}")
             print("\n".join(lines) + "\n")
 
@@ -1165,6 +1273,7 @@ def summarize(path, excluded_only=False):
     summarize_counts(rows, names, cut)
     summarize_kernel_side(rows, names, cut)
     summarize_kernel_side(rows, names, cut, CACHE_TABLES)
+    summarize_kernel_side(rows, names, cut, ACTIVE_TABLES, per="")
     marked = summarize_littles(rows, names, cut)
     print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}"
           f"{'cut b/n':>9}")
@@ -1279,6 +1388,9 @@ def main():
     ap.add_argument("--count", action="store_true",
                     help="instead of the A/B, run each case once per side with a preload library (built from syscount.c with cc) "
                          "and report io_uring_enter, SQEs and socket system calls per request; do not compare throughput")
+    ap.add_argument("--active", action="store_true",
+                    help="take two pairs of ss snapshots during each load and add the columns active (connections whose sent "
+                         "bytes advanced) and stuck_with_data (upstream sockets holding unread data without progress)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the veil config and the load commands of the selected cases and exit (nothing is run)")
     args = ap.parse_args()
@@ -1287,6 +1399,11 @@ def main():
         return
     args.out = args.out or ("proxy_ab_count.tsv" if args.count else "proxy_ab.tsv")
     args.rounds = args.rounds or (1 if args.count else 3)
+    if args.active and args.count:
+        ap.error("--active cannot be combined with --count")
+    if args.active and not shutil.which("ss"):
+        note_no_active("ss was not found")
+        args.active = False
     if args.static_cache and not args.static:
         ap.error("--static-cache needs --static")
     if not args.dry_run and (not args.base or not args.new):
