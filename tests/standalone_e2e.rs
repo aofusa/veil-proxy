@@ -112,6 +112,11 @@ mod b851_tests;
 #[path = "standalone/b886_tests.rs"]
 mod b886_tests;
 
+// B-911: 上りの本文の途中の早い応答・切断に、書き込みの失敗を待たずに気づく
+#[cfg(unix)]
+#[path = "standalone/b911_tests.rs"]
+mod b911_tests;
+
 // B-884: 上流の 1xx を HTTP/2 の下流へ最終の応答として返さない
 #[cfg(unix)]
 #[path = "standalone/b884_tests.rs"]
