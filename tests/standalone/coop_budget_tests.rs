@@ -422,6 +422,10 @@ fn server_side(label: &str, kind: Upload) {
     }
     send_tls(&mut conn, &mut sock, &hello);
     let cipher = encrypt_records(&mut conn, &one);
+    // probe: 遅いホストの暗号化の時間を真似る（要求の見出しと本文の間が、本文の期限 30 秒を超える）
+    if matches!(kind, Upload::H1Sink | Upload::H1Proxy) {
+        std::thread::sleep(Duration::from_secs(35));
+    }
     let done = Arc::new(AtomicBool::new(false));
     let reader = drain(sock.try_clone().unwrap(), done);
 
@@ -600,7 +604,12 @@ fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>
                 let done = Arc::new(AtomicBool::new(false));
                 drain(s.sock.try_clone()?, done.clone());
                 let start = Instant::now();
-                let result = s.sock.write_all(&cipher);
+                // probe: 遅いホストの長い送信を真似る（半分を送って 20 秒止め、残りを送る）
+                let (first, second) = cipher.split_at(cipher.len() / 2);
+                let result = s.sock.write_all(first).and_then(|()| {
+                    std::thread::sleep(Duration::from_secs(20));
+                    s.sock.write_all(second)
+                });
                 let _ = tx.send(Window {
                     start,
                     end: Instant::now(),
