@@ -1200,7 +1200,7 @@ impl Executor {
             // タスクが残っているときは待たない。残っている間もときどきイベントとタイマーを見る（B-332。予算を
             // 使い切るタスクが居る間は、回数を待たずに時間で見る。B-862）
             since_park = since_park.saturating_add(ran);
-            if more && since_park < EVENT_INTERVAL && !coop_poll_due() {
+            if more && since_park < EVENT_INTERVAL && (!coop_poll_due() || true) {
                 continue;
             }
             since_park = 0;
