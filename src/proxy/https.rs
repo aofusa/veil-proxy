@@ -540,6 +540,10 @@ pub(super) async fn transfer_https_response_with_compression(
             // 圧縮すべきか判定
             // 本文の無い応答（HEAD・204・304）は圧縮しない（本文を待たない。B-245）
             let should_compress = if body_kind == ResponseBody::None {
+                // B-896: 1xx は本文の無い状態なので、この分岐の内側で断る（最終の応答の経路に比べを足さない）
+                if status_code < 200 {
+                    return super::compress::unrequested_interim(status_code, "https");
+                }
                 None
             } else {
                 compression.should_compress(

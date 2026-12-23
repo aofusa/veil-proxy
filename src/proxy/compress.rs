@@ -241,6 +241,10 @@ pub(super) async fn transfer_response_with_compression(
             // 圧縮すべきか判定
             // 本文の無い応答（HEAD・204・304）は圧縮しない（本文を待たない。B-245）
             let should_compress = if body_kind == ResponseBody::None {
+                // B-896: 1xx は本文の無い状態なので、この分岐の内側で断る（最終の応答の経路に比べを足さない）
+                if status_code < 200 {
+                    return unrequested_interim(status_code, "compress");
+                }
                 None
             } else {
                 compression.should_compress(
@@ -426,6 +430,18 @@ pub(super) fn head_relay(nothing_read: bool) -> Relay {
     } else {
         Relay::Unanswered(502)
     }
+}
+
+/// 読み捨て（[`drain_interim_responses`]）の後に残った 200 未満の状態（101）は、アップグレードを頼んでいない中継では
+/// 上流の誤り。502 にして上流の接続はプールへ返さない（101 の後ろのバイトが次の要求の応答になる。B-896）。
+/// `relay` はどの中継の経路かを表す語
+#[cold]
+#[inline(never)]
+pub(super) fn unrequested_interim(status_code: u16, relay: &'static str) -> Relay {
+    warn!(
+        "Backend sent status {status_code} to a request that asked for no upgrade ({relay} relay)"
+    );
+    Relay::Unanswered(502)
 }
 
 /// 応答のヘッダの蓄積に使った読み取りバッファをプールへ返す（まだ何も読んでいない空の `Vec` は捨てる）。
