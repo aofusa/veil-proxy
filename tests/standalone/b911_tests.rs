@@ -8,7 +8,7 @@ use super::standalone::parity::*;
 use super::standalone::*;
 use bytes::Bytes;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -168,7 +168,7 @@ fn serve(s: &mut dyn ReadWrite, hits: &Mutex<Vec<String>>) -> std::io::Result<()
     let head = String::from_utf8_lossy(&head).into_owned();
     let path = head.split(' ').nth(1).unwrap_or("").to_string();
     hits.lock().unwrap().push(path.clone());
-    let mut send =
+    let send =
         |s: &mut dyn ReadWrite, text: &str| s.write_all(text.as_bytes()).and_then(|()| s.flush());
     if head.starts_with("GET ") {
         return send(

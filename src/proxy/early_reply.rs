@@ -72,8 +72,8 @@ fn settle(dropped: usize, look: Look) -> Look {
     }
 }
 
-/// カーネルが平文を返すソケットを覗く。`control` は、覗いた誤りが平文でないレコードのものなら処理して `true` を返す
-fn look_socket(fd: RawFd, skipped: &mut usize, control: impl FnOnce(&io::Error) -> bool) -> Look {
+/// カーネルが平文を返すソケットを覗く。`failed` は、覗いた誤りの見立て（平文の接続では `Stop`）
+fn look_socket(fd: RawFd, skipped: &mut usize, failed: impl FnOnce(io::Error) -> Look) -> Look {
     crate::tls_writev::with_rx_scratch(|buf| {
         let n = loop {
             match crate::pool::peek_now(fd, &mut buf[..PEEK_SIZE]) {
@@ -81,13 +81,7 @@ fn look_socket(fd: RawFd, skipped: &mut usize, control: impl FnOnce(&io::Error) 
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Look::Nothing,
-                Err(e) => {
-                    return if control(&e) {
-                        Look::Nothing
-                    } else {
-                        Look::Stop
-                    }
-                }
+                Err(e) => return failed(e),
             }
         };
         let (interim, look) = skim(&buf[..n]);
@@ -123,7 +117,7 @@ impl UpstreamSocket for TcpStream {
     }
 
     fn look(&mut self, skipped: &mut usize) -> Look {
-        look_socket(self.as_raw_fd(), skipped, |_| false)
+        look_socket(self.as_raw_fd(), skipped, |_| Look::Stop)
     }
 }
 
@@ -148,18 +142,21 @@ impl UpstreamSocket for ClientTls {
             Ok(None) => {
                 let fd = self.get_ref().as_raw_fd();
                 look_socket(fd, skipped, |e| {
-                    e.raw_os_error() == Some(libc::EIO)
+                    let ticket = e.raw_os_error() == Some(libc::EIO)
                         && matches!(
-                            crate::ktls::consume_control_record(
-                                fd,
-                                io::Error::from_raw_os_error(libc::EIO)
-                            ),
+                            crate::ktls::consume_control_record(fd, e),
                             Ok(crate::ktls::ControlRecord::Skipped)
-                        )
+                        );
+                    if ticket {
+                        Look::Nothing
+                    } else {
+                        Look::Stop
+                    }
                 })
             }
+            // Linux のほかの kTLS は制御のレコードと本当の誤りを見分けられないので、誤りでは上りを止めない
             #[cfg(not(all(veil_ktls, target_os = "linux")))]
-            Ok(None) => look_socket(self.get_ref().as_raw_fd(), skipped, |_| false),
+            Ok(None) => look_socket(self.get_ref().as_raw_fd(), skipped, |_| Look::Unclear),
             Err(_) => Look::Stop,
         }
     }
@@ -282,7 +279,7 @@ impl ReplyWatch {
 
     /// 平文の上流が書き込みを受け付けるのを待つ間に見る（`&mut` は書き込みが借りているので、ソケットだけを見る）
     fn poll_blocked(&mut self, fd: RawFd, cx: &mut Context<'_>) -> Poll<()> {
-        self.poll_look(fd, cx, |skipped| look_socket(fd, skipped, |_| false))
+        self.poll_look(fd, cx, |skipped| look_socket(fd, skipped, |_| Look::Stop))
     }
 
     /// 上流への書き込みを待つ。`None` は、書き込みが待たされている間に早い応答か切断が来た（書き込みは取り消す。接続は使い
