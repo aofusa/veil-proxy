@@ -438,8 +438,6 @@ async fn read_tls<C: RelayClient>(
         }
         // reactor の可読の待ちは、可読なら予算を数えずにその場で終わる。平文の出ない読み・フィルタが捨てた周が続く間も
         // 実行器へ戻るように、読む前に数える（B-816・B-865。`read_now` の中では数えられない。io_uring は待ちが必ず戻る）
-        #[cfg(veil_rt_reactor)]
-        crate::tls_writev::CoopTick.await;
         let (res, returned) = client.borrow_mut().read_now(buf);
         buf = returned;
         match res {
