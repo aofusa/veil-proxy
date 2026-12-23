@@ -1667,11 +1667,16 @@ fn make_waker(index: usize, generation: u32) -> Waker {
 /// 2 つの `static` は別の物なので番地が違う。仮に同じ番地になっても、実行器が直接 poll するタスクでは [`raw_io_nested`] が偽
 /// （ほかに poll の途中のタスクは無い）なので、動きは同じ
 static INLINE_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-    task_waker_clone,
+    inline_waker_clone,
     task_waker_wake,
     task_waker_wake_by_ref,
     task_waker_drop,
 );
+
+// SAFETY: 変異（入れない枝）。`task_waker_clone` と同じ
+unsafe fn inline_waker_clone(data: *const ()) -> RawWaker {
+    RawWaker::new(data, &INLINE_WAKER_VTABLE)
+}
 
 /// [`make_waker`] の、その場の最初の poll 用
 fn make_inline_waker(index: usize, generation: u32) -> Waker {
