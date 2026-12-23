@@ -528,7 +528,7 @@ const COOP_POLL_AFTER: Duration = Duration::from_micros(250);
 /// する（16 倍）。61 スライス（`EVENT_INTERVAL`）の上限は残るので、数が大きい時は時間で決める前と同じ頻度へ戻る。
 /// 実測はしていない。
 #[cfg(veil_poller_wsapoll)]
-const COOP_POLL_AFTER_PER_SOCKET: Duration = Duration::from_micros(16);
+const COOP_POLL_AFTER_PER_SOCKET: Duration = Duration::from_micros(0);
 
 #[cfg(veil_poller_wsapoll)]
 thread_local! {
