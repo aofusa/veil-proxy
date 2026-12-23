@@ -217,6 +217,62 @@ async fn splice_upload_body(
     BodyEnd::Done
 }
 
+/// 見出しの読み取りに入らなかった要求の本文を上流へ送り、上りの見張りを終える。`None` なら応答の中継へ進む。
+///
+/// 本文の無い要求が通らないコードなので、呼び出し側は [`poll_outlined`] で待つ（B-945）
+#[cfg(all(veil_ktls, target_os = "linux"))]
+async fn relay_remaining_body(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    pipe: &SplicePipe,
+    remaining: usize,
+    is_head: bool,
+    security: &SecurityConfig,
+) -> Option<Relay> {
+    // Content-Length の場合: splice でゼロコピー転送
+    // kTLS クライアント → バックエンド TCP。本文の期限（`client_body_timeout_secs`）はクライアントの読み取りの待ちごと
+    // （届かなくなってから。ユーザー空間の中継と同じ。B-627・B-707: 以前は固定の `READ_TIMEOUT` で、ルートの値が効かな
+    // かった）。上流への書き込みの待ちは `WRITE_TIMEOUT`（502）。途中で終わってパイプに残ったデータは、パイプを返すときの
+    // 残りの検査で捨てる（`SplicePipe` の `Drop`）
+    // B-911: 待つ間は、上流の早い応答と切断も見る（HEAD を除く。早い応答の中継が本文の有無を知らない）
+    let mut watch = ReplyWatch::new(!is_head);
+    let end = splice_upload_body(
+        client,
+        upstream,
+        pipe,
+        remaining,
+        body_idle_timeout(security.client_body_timeout_secs),
+        &mut watch,
+    )
+    .await;
+    match end {
+        BodyEnd::Done => {
+            if watch.finish(upstream.as_raw_fd()).await {
+                None
+            } else {
+                Some(Relay::Unanswered(504))
+            }
+        }
+        // B-627: 上流へ書けなかった（上流の側の失敗。502）
+        BodyEnd::Upstream => Some(Relay::Dead),
+        // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は 502 で、上流の失敗に数えた
+        end => Some(Relay::Client(end.client_status())),
+    }
+}
+
+/// 大きいフューチャの poll を、呼び出し側の poll の関数へ展開させない（B-945）。
+///
+/// `async fn` に付けた `#[inline(never)]` はフューチャを作る関数にだけ効き、poll には効かないので、poll を包む。冷たい枝の
+/// フューチャでも、展開されると呼び出し側の poll が大きくなり、fat LTO の展開の形が受け付けた要求の道ごと変わる
+#[cfg(all(veil_ktls, target_os = "linux"))]
+#[inline(never)]
+fn poll_outlined<F: std::future::Future>(
+    fut: std::pin::Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<F::Output> {
+    fut.poll(cx)
+}
+
 /// その場の splice で譲るまでに動かす量（B-295。平文の sendfile の 1 回の上限と同じ）
 #[cfg(all(veil_ktls, target_os = "linux"))]
 const SPLICE_YIELD_BYTES: usize = 1024 * 1024;
@@ -242,8 +298,10 @@ async fn send_head_more(client_tcp: &TcpStream, head: &[u8]) -> io::Result<()> {
     }
 }
 
-/// 非ブロッキングの splice(2) をその場で 1 回呼ぶ（`splice_body_transfer` の `direct`）
+/// 非ブロッキングの splice(2) をその場で 1 回呼ぶ（`splice_body_transfer` の `direct` と `splice_upload_body`）。本文の輪の
+/// 中で毎回通るので必ず展開する（呼び出しが 4 か所に増えて、展開されなくなった。B-945）
 #[cfg(all(veil_ktls, target_os = "linux"))]
+#[inline(always)]
 fn splice_now(fd_in: RawFd, fd_out: RawFd, len: usize, more: bool) -> io::Result<usize> {
     let mut flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
     if more {
@@ -435,32 +493,18 @@ pub(super) async fn proxy_http_request_splice(
 
     // 3. 残りのリクエストボディを転送
     if remaining_body > 0 {
-        // Content-Length の場合: splice でゼロコピー転送
-        // kTLS クライアント → バックエンド TCP。本文の期限（`client_body_timeout_secs`）はクライアントの読み取りの待ちごと
-        // （届かなくなってから。ユーザー空間の中継と同じ。B-627・B-707: 以前は固定の `READ_TIMEOUT` で、ルートの値が効かな
-        // かった）。上流への書き込みの待ちは `WRITE_TIMEOUT`（502）。途中で終わってパイプに残ったデータは、パイプを返すときの
-        // 残りの検査で捨てる（`SplicePipe` の `Drop`）
-        // B-911: 待つ間は、上流の早い応答と切断も見る（HEAD を除く。早い応答の中継が本文の有無を知らない）
-        let mut watch = ReplyWatch::new(!is_head);
-        let end = splice_upload_body(
+        // 本文の無い要求の道に載せないよう、poll ごと外へ出す（B-945）
+        let mut upload = std::pin::pin!(relay_remaining_body(
             client_tcp,
             backend_stream,
             pipe,
             remaining_body,
-            body_idle_timeout(security.client_body_timeout_secs),
-            &mut watch,
-        )
-        .await;
-        match end {
-            BodyEnd::Done => {
-                if !watch.finish(backend_stream.as_raw_fd()).await {
-                    return Some(Relay::Unanswered(504));
-                }
-            }
-            // B-627: 上流へ書けなかった（上流の側の失敗。502）
-            BodyEnd::Upstream => return Some(Relay::Dead),
-            // B-627: クライアントが閉じた（書かない）・止まった（408）。以前は 502 で、上流の失敗に数えた
-            end => return Some(Relay::Client(end.client_status())),
+            is_head,
+            security,
+        ));
+        let ended = std::future::poll_fn(|cx| poll_outlined(upload.as_mut(), cx)).await;
+        if ended.is_some() {
+            return ended;
         }
     }
 
@@ -649,7 +693,8 @@ pub(super) async fn splice_transfer_response_ktls(
                     // Content-Length 転送: splice でゼロコピー
                     let remaining = content_length.saturating_sub(start.send);
                     if remaining > 0 {
-                        let (transferred, _) = splice_body_transfer(
+                        // 本文の輪は、見出しを中継する poll の関数へ展開させない（B-945）
+                        let mut body = std::pin::pin!(splice_body_transfer(
                             backend_stream,
                             client_tcp,
                             pipe,
@@ -658,8 +703,9 @@ pub(super) async fn splice_transfer_response_ktls(
                             // 回る。F-292 の交互 A/B で決めた）
                             true,
                             READ_TIMEOUT,
-                        )
-                        .await;
+                        ));
+                        let (transferred, _) =
+                            std::future::poll_fn(|cx| poll_outlined(body.as_mut(), cx)).await;
                         total += transferred;
                         // B-17: CL 未達のままの終了はクライアントを待たせないようクローズ
                         complete = transferred >= remaining as u64;
