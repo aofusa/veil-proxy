@@ -1292,17 +1292,14 @@ fn run_keepalive_values(proto: Proto) {
     }
 }
 
-/// `[::]` のソケットへ IPv4 で繋げるか（IPv6 が使えて、IPv4 射影で受けられる）
+/// `[::]` のソケットへ IPv4 で繋げるか（IPv6 が使えて、IPv4 射影で受けられる）。std の `connect_timeout` は NetBSD で
+/// 拒まれた接続にも `Ok` を返すので、`connect_once`（`take_error` で確かめる）を使う（B-892）
 fn dual_stack() -> bool {
     let Ok(l) = std::net::TcpListener::bind("[::]:0") else {
         return false;
     };
     let port = l.local_addr().unwrap().port();
-    std::net::TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_secs(5),
-    )
-    .is_ok()
+    connect_once(port, Duration::from_secs(5)).is_ok()
 }
 
 /// `[::]` で待ち受けるリスナーに IPv4 のクライアントが繋ぐと、両端は IPv4 射影（`::ffff:127.0.0.1`）で届くが、

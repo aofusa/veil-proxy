@@ -609,7 +609,7 @@ fn b816_download_h2_memory_does_not_starve_the_worker() {
 
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
-    // 1 回に 32 本まで（静的ファイルの HTTP/2 で 200 本を同時に求めると、64 本分で応答が止まる。B-816 の前から）
+    // 1 回に 32 本まで（4 MiB のファイルは本体のキャッシュに入らず、丸ごと読む量の上限 256 MiB = 64 本を超えた分は 503 になる。B-863）
     download("download/h2-file", "/file/big.bin", true, 32, 60);
 }
 
