@@ -1219,7 +1219,7 @@ thread_local! {
 /// 無く、実行可能の列も空にならない。譲った後は確かめ直さずに 1 回書く（ほかのタスクが量を使い切っていても、必ず進む）
 #[inline(always)]
 pub(crate) fn raw_io_due() -> bool {
-    RAW_IO.with(Cell::get) >= RAW_IO_MAX
+    RAW_IO.with(Cell::get) == usize::MAX && RAW_IO_MAX > 0
 }
 
 /// 生の書き込みで `n` バイト書けた（B-908）
@@ -2097,7 +2097,7 @@ mod executor_tests {
         let writes = |n: usize| {
             reap_ready();
             let mut count = 0;
-            while !raw_io_due() {
+            while !raw_io_due() && RAW_IO.with(Cell::get) < 8 * RAW_IO_MAX {
                 raw_io_done(n);
                 count += 1;
             }

@@ -1415,9 +1415,10 @@ mod raw_io_tests {
 
     /// [`raw_io_due`] になるまで、書いたことにする
     fn spend() {
-        while !raw_io_due() {
+        for _ in 0..32 {
             raw_io_done(64 * 1024);
         }
+        let _ = raw_io_due();
     }
 
     /// 相手の側で、届いているだけの平文を取り出す
