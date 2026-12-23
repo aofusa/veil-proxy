@@ -906,7 +906,7 @@ impl SimpleTlsServerStream {
             }
 
             #[cfg(veil_rt_reactor)]
-            if MODE != crate::tls_writev::READ_TRY && MODE != crate::tls_writev::READ_STEP {
+            if MODE != crate::tls_writev::READ_TRY {
                 crate::tls_writev::CoopTick.await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
