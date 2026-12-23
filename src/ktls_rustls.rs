@@ -241,7 +241,6 @@ impl KtlsServerStream {
         let mut close_notify = false;
         drain_rustls_into(&mut self.drained_buffer, &mut close_notify, conn.reader());
         let mut buf = [0u8; 16384];
-        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -270,10 +269,6 @@ impl KtlsServerStream {
                         return Ok(true);
                     }
                     // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
-                    reads += 1;
-                    if reads == crate::tls_writev::FILL_READS {
-                        return Ok(!self.drained_buffer.is_empty() || close_notify);
-                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(!self.drained_buffer.is_empty() || close_notify);
@@ -517,7 +512,6 @@ impl KtlsClientStream {
             return Ok(true);
         };
         let mut buf = [0u8; 16384];
-        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -546,10 +540,6 @@ impl KtlsClientStream {
                         return Ok(true);
                     }
                     // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
-                    reads += 1;
-                    if reads == crate::tls_writev::FILL_READS {
-                        return Ok(!self.drained_buffer.is_empty() || self.close_notify);
-                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(!self.drained_buffer.is_empty() || self.close_notify);
