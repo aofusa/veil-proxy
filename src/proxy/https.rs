@@ -274,6 +274,10 @@ pub(super) async fn proxy_https_pooled(
 
 /// B-851: `forward::answer_early_or_unrelayed` の TLS の上流の版（条件と扱いは同じ）。要求の書き込みは上流から読まないので、
 /// 上流の応答はソケット（か復号済みの未読の平文）にある。
+///
+/// `EARLY_REPLY_WAIT`（1 秒）が上限になるのは最初の暗号文のバイトの待ちだけで、届いた後は通常の応答の中継の期限
+/// （見出し 10 秒など）に従う。可読にしたのがセッションチケット（NewSessionTicket）や 1xx だけの時は、502 が最大で
+/// 見出しの期限ぶん遅れる。
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

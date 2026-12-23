@@ -375,6 +375,31 @@ async fn h2_post(
     result
 }
 
+/// グループ `b851u<i>` のブレーカーが開いたことがあるか
+fn breaker_opened(metrics: &str, i: usize) -> bool {
+    metrics.contains(&format!(
+        "veil_circuit_breaker_open_total{{upstream=\"b851u{i}\"}}"
+    ))
+}
+
+/// 中継の結果の記録は応答を書いた後なので、POST の要求が `posts` 件記録され（上流の結果の記録はその前に済む）、`done` が
+/// 真になるまでメトリクスを読み直す。期限が切れたら最後に読んだものを返す（呼び出し側の断言で落ちる）
+fn poll_metrics(port: u16, posts: usize, done: impl Fn(&str) -> bool) -> String {
+    let mut metrics = String::new();
+    wait_until(Duration::from_secs(30), || {
+        metrics = http1_get(port, "/__metrics").unwrap().text();
+        let recorded: f64 = metrics
+            .lines()
+            .filter(|l| {
+                l.starts_with("veil_proxy_http_requests_total{") && l.contains("method=\"POST\"")
+            })
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+            .sum();
+        recorded as usize >= posts && done(&metrics)
+    });
+    metrics
+}
+
 /// 経路 × (ステータス, 閉じ方) の 1 行ごとに、別のグループ `b851u<N>` とルート `/u<N>/*` を持つ設定と、行の一覧
 #[allow(clippy::too_many_arguments)]
 fn matrix_config(
@@ -465,15 +490,15 @@ fn run_matrix(kinds: &[Kind], cases: &[(u16, Close)], ktls: bool) {
         });
         results.push(got);
     }
-    // 中継の結果の記録は応答を書いた後なので、少し待ってから読む
-    std::thread::sleep(Duration::from_secs(1));
-    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    let metrics = poll_metrics(ports.clear, rows.len(), |m| {
+        rows.iter()
+            .enumerate()
+            .all(|(i, (_, _, close))| breaker_opened(m, i) == (*close == Close::Silent))
+    });
     let mut table = String::new();
     let mut bad = 0;
     for (i, ((kind, status, close), got)) in rows.iter().zip(&results).enumerate() {
-        let opened = metrics.contains(&format!(
-            "veil_circuit_breaker_open_total{{upstream=\"b851u{i}\"}}"
-        ));
+        let opened = breaker_opened(&metrics, i);
         let case = format!("case{i}x-");
         let seen = hits
             .lock()
@@ -686,8 +711,7 @@ max_request_body_size = 268435456
         flags,
     ));
     assert_eq!(got, Ok((413, "early".to_string())), "{}", veil.log());
-    std::thread::sleep(Duration::from_secs(1));
-    let metrics = http1_get(ports.clear, "/__metrics").unwrap().text();
+    let metrics = poll_metrics(ports.clear, 1, |_| true);
     assert!(
         !metrics.contains("veil_circuit_breaker_open_total{upstream=\"b851c\"}"),
         "{metrics}"

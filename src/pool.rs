@@ -260,8 +260,10 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // 速やかに 504 を返すため READ_TIMEOUT より短くする。
 pub(crate) const BACKEND_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-// B-851: 要求の本文を上流へ送れなかった後に、上流が先に書いた応答を待つ上限。書き込みの誤りの後はソケットが閉じているので
-// すぐ返る。書き込みの時間切れ（上流が読まない）の後は、これが上限になる。
+// B-851: 要求の本文を上流へ送れなかった後に、上流が先に書いた応答の**最初のバイト**（TLS の上流では最初の暗号文のバイト）を
+// 待つ上限。届いた後は通常の応答の中継の期限（見出しは `BACKEND_HEADER_TIMEOUT` など）に従う。可読にしたのが TLS の
+// チケットや 1xx・途中までの見出しだけの時は、502 が最大で見出しの期限ぶん遅れる。書き込みの誤りの後はソケットが閉じて
+// いるので、ふつうはすぐ返る。
 pub(crate) const EARLY_REPLY_WAIT: Duration = Duration::from_secs(1);
 
 // B-17: バックエンド応答ヘッダーサイズの上限。
