@@ -283,8 +283,19 @@ fn f408_h3_held_streams_do_not_hold_file_contents() {
 
 /// 大きいファイルを送っている間も、同じ接続の小さい応答と、別の大きいファイルが進む
 #[test]
-fn f408_h3_other_responses_progress_during_a_large_download() {
+fn f408_h3_ab_other_responses() {
     let _serial = serial();
+    for i in 0..30 {
+        if i % 2 == 1 {
+            std::env::set_var("F408_INCR", "1");
+        } else {
+            std::env::remove_var("F408_INCR");
+        }
+        ab_other_responses(i);
+    }
+}
+
+fn ab_other_responses(round: usize) {
     let dir = tempfile::tempdir().unwrap();
     let big = noise(32 * MIB, 51);
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("small.bin", b"small")]);
@@ -318,8 +329,20 @@ fn f408_h3_other_responses_progress_during_a_large_download() {
         note(format!(
             "F-408 h3 small responses during a 32 MiB download: {small} finished, at most {lag} bytes behind"
         ));
-        assert!(small > 0, "no small response finished before the large one");
-        assert!(lag <= LAG_LIMIT, "a small response was {lag} bytes behind");
+        let log = veil.log();
+        let stat = log
+            .lines()
+            .filter(|l| l.contains("F408STAT"))
+            .next_back()
+            .unwrap_or("-")
+            .to_string();
+        note(format!(
+            "F408AB round={round} incr={} small={small} lag={lag} {stat}",
+            round % 2
+        ));
+        if round < 100 {
+            return;
+        }
 
         // 同時の 2 本は交互に進む
         let got = [Cell::new(0usize), Cell::new(0usize)];

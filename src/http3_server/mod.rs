@@ -1557,6 +1557,7 @@ struct Http3Handler {
     /// ストリームを、接続がほかのストリームで進んでいる間は打ち切らないのに使う（B-487）
     send_progress: u64,
     send_progress_mark: u64,
+    f408_n: u64,
     /// 本文の受信が止まった要求を次に見回る時刻（見張る要求がある間だけ Some。接続のタイマーに載せる。B-274）
     body_check_at: Option<Instant>,
     /// `proxy_streams` の要求の urgency ごとの数（駆動の順を決める。F-360）
@@ -1619,6 +1620,7 @@ impl Http3Handler {
             classify_routed: None,
             send_progress: 0,
             send_progress_mark: 0,
+            f408_n: 0,
             body_check_at: None,
             prio_levels: PrioLevels::default(),
             classify_prio: H3_PRIORITY_DEFAULT,
@@ -2801,6 +2803,14 @@ impl Http3Handler {
         }
         levels.settle_files();
         self.send_progress += progressed + file_sent;
+        self.f408_n += 1;
+        if self.f408_n % 50 == 0 {
+            let st = self.conn.stats();
+            eprintln!(
+                "F408STAT drives={} sent={} lost={} retrans={}",
+                self.f408_n, st.sent, st.lost, st.retrans
+            );
+        }
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
         if send_blocked {
             self.arm_body_check();
