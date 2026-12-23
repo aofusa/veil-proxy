@@ -961,7 +961,7 @@ impl SimpleTlsServerStream {
                         // （B-691）ので、待たずに輪の先頭で見る
                         #[cfg(veil_rt_uring)]
                         if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
-                            if n < read_buf.len() && !closed {
+                            if n < read_buf.len() {
                                 return Ok(crate::tls_writev::RxFed::WouldBlock);
                             }
                             return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
@@ -1259,7 +1259,7 @@ impl SimpleTlsClientStream {
                         // （B-691）ので、待たずに輪の先頭で見る
                         #[cfg(veil_rt_uring)]
                         if MODE == crate::tls_writev::READ_WAIT && self.drained_buffer.is_empty() {
-                            if n < read_buf.len() && !self.close_notify {
+                            if n < read_buf.len() {
                                 return Ok(crate::tls_writev::RxFed::WouldBlock);
                             }
                             return Ok(crate::tls_writev::RxFed::FullWithoutPlaintext);
