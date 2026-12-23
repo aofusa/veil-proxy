@@ -3720,6 +3720,7 @@ pub(super) async fn h2_proxy_http(
             is_head,
             buffer_full,
             cache.as_deref_mut(),
+            READ_TIMEOUT,
         )
         .await;
         if status == 0 && retry {
@@ -3882,6 +3883,7 @@ pub(super) async fn h2_proxy_https(
             is_head,
             buffer_full,
             cache.as_deref_mut(),
+            READ_TIMEOUT,
         )
         .await;
         if status == 0 && retry {
@@ -4271,6 +4273,8 @@ pub(super) async fn h2_relay_backend_response<B>(
     buffer_full: bool,
     // キャッシュの外れの要求の応答を取り込む（区切りどおりに終わった本文だけ保存する。F-257）
     mut cache: Option<&mut CacheSaveContext>,
+    // 応答の最初の読み取りを待つ上限（ふつうは `READ_TIMEOUT`。B-886）
+    head_wait: Duration,
 ) -> (u16, u64, bool)
 where
     B: crate::runtime::io::AsyncReadRent + Unpin,
@@ -4348,7 +4352,7 @@ where
     // 解析回数を「据え置き」、コピー削減分を無駄にしない）。
     let (data, parsed) = {
         let buf = buf_get();
-        let (res, mut returned_buf) = match timeout(READ_TIMEOUT, backend.read(buf)).await {
+        let (res, mut returned_buf) = match timeout(head_wait, backend.read(buf)).await {
             Ok(r) => r,
             Err(_) => {
                 let (s, sz) =
@@ -6190,12 +6194,23 @@ where
 {
     // B-245: HEAD への応答は本文を持たない（書く前に判定する）
     let is_head = request_is_head(&request);
+    // 上流への書き込みの期限（B-886。進みの無い時間。要求に 1 つ）
+    let mut stall = UploadStall::default();
+
     // ヘッダ送出。
-    let (write_res, returned_request) = backend.write_all(request).await;
-    request_buf_put(returned_request);
-    if write_res.is_err() {
+    // 書けなければ 502。上流が読まずに打ち切ったときは、本文の打ち切りと同じく 504（上流の失敗に数える。B-886）
+    // 期限は `write_all` 全体に掛かる（部分書き込みで数え直さない）。見出しで打ち切ったときは、本文の打ち切りと違い、
+    // 上流の早い応答は読まずに 504 を返す
+    let failed = match stall.bound(backend.write_all(request)).await {
+        Some((res, returned_request)) => {
+            request_buf_put(returned_request);
+            res.is_err().then_some(502)
+        }
+        None => Some(504),
+    };
+    if let Some(status) = failed {
         h2_drain_req(req_rx, notify).await;
-        let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
+        let (s, sz) = h2_emit_gateway_error(resp_tx, notify, status, None, security).await;
         return (s, sz, 0);
     }
 
@@ -6205,10 +6220,16 @@ where
     let mut req_size: u64 = 0;
     // B-851: 本文を送れなかった（上流が早い応答を返して閉じた）ら、502 を返さずにこのブロックを抜けて応答を読む。読めなければ
     // 応答の中継が同じ 502 を返す。残りの本文は読まない（応答の後、接続の側が RST_STREAM(NO_ERROR) で送信を止める）。
+    // B-886: 上流が読まなくなって打ち切ったときは、上流がまだ開いているので、応答の最初の読み取りは届いている早い応答の
+    // ぶん（`EARLY_REPLY_WAIT`）だけ待つ（無ければ 504。上流の失敗に数える）
+    let mut head_wait = READ_TIMEOUT;
     'upload: {
         while let Some(chunk) = req_rx.recv().await {
             req_size = req_size.saturating_add(chunk.len() as u64);
-            if send_backend_chunk(backend, chunk).await.is_err() {
+            if let Err(e) = send_backend_chunk(backend, chunk, &mut stall).await {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    head_wait = crate::pool::EARLY_REPLY_WAIT;
+                }
                 break 'upload;
             }
             notify.notify();
@@ -6219,7 +6240,12 @@ where
             return (0, 0, req_size);
         }
         // 終端チャンク。書けなくても応答は読む（B-851）。
-        let _ = backend_write_all_bytes(backend, Bytes::from_static(b"0\r\n\r\n")).await;
+        let last = Bytes::from_static(b"0\r\n\r\n");
+        if let Err(e) = backend_write_all_bytes(backend, last, &mut stall).await {
+            if e.kind() == io::ErrorKind::TimedOut {
+                head_wait = crate::pool::EARLY_REPLY_WAIT;
+            }
+        }
     }
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
@@ -6237,6 +6263,7 @@ where
         false,
         // 本文を流す要求（GET・HEAD ではない）はキャッシュを使わない
         None,
+        head_wait,
     )
     .await;
     (status, sent, req_size)
