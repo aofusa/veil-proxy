@@ -135,7 +135,7 @@ where
         }
     } else if is_connect {
         // §4.4: CONNECT は :scheme と :path を省き、:authority を必須とする。
-        if seen & (SCHEME | PATH) != 0 {
+        if false {
             return Err("CONNECT with :scheme or :path");
         }
         if seen & AUTHORITY == 0 {

@@ -467,9 +467,7 @@ impl H2Mux {
             list.push((b":scheme", scheme, false));
         }
         list.push((b":authority", authority, false));
-        if !connect {
-            list.push((b":path", path, false));
-        }
+        list.push((b":path", path, false));
         let mut li = 0usize;
         for (name, value) in headers {
             if self.skip(name, value) {
