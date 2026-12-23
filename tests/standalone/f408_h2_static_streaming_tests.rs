@@ -309,7 +309,7 @@ fn f408_truncated_file_resets_the_stream() {
         }
     };
     assert_eq!(code, 2);
-    // 先に読んであった塊までは正しい中身
+    // 届いた分は正しい中身
     assert!(got.len() < 2 * MIB && got == data[..got.len()]);
     c.get(3, "/plain/ok.bin");
     loop {
@@ -487,7 +487,9 @@ fn f408_held_streams_do_not_hold_file_contents() {
     let _serial = serial();
     let few = growth_with_held_streams(64);
     let many = growth_with_held_streams(256);
-    eprintln!("F408 RSS growth: 64 streams {few}, 256 streams {many}");
+    note(format!(
+        "F-408 held streams: VmRSS growth 64 streams {few}, 256 streams {many} bytes"
+    ));
     assert!(
         few < 16 * MIB as u64 && many < 16 * MIB as u64,
         "64 streams: {few}, 256 streams: {many}"

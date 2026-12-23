@@ -21,8 +21,17 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 
 ### 決めたこと
 
-- **塊**: 64 KiB（`BODY_CHUNK_SIZE`）。1 ストリームが持つのは高々 7 塊 = 448 KiB（送る側の 1・応答のチャネルの 4・先読みの 1・
-  ウィンドウ待ちの 1）。64 本を読まないクライアントで RSS の増えは約 32 MiB（GitHub のランナー、debug ビルド）。
+- **接続が引き取る**（`src/proxy/h2/pull.rs`）: ストリームのタスクは、接続のループの許しを待ってから、その量だけ読んで 1 単位で渡す。
+  許しは送信バッファを flush した後に、待った順に出す。量はストリームの窓・接続の窓（出し済みを引いた残り）・256 KiB（`PULL_UNIT`）・
+  残りの最小。1 接続が同時に持つ許しは 2 つまで（`PULL_UNITS`）= 読んだ本文は 512 KiB まで。窓の尽きたストリームは fd と小さい状態だけを
+  持ち、順番を保ったまま飛ばされる。最初の形（タスクが 64 KiB の塊をチャネルへ押し込む）は 1 ストリームに 448 KiB を持ち、窓を少しずつ返す
+  クライアントの 1 接続（256 ストリーム）で 112 MiB まで伸びた。
+- **上限を数で決めた理由**: バッファの大きさは読む量に依らないので、バイト数の上限では、窓の小さいストリームが並ぶとバッファの数が増える。
+- **許しに下限を置かない**: 初期ウィンドウが下限より小さいクライアントが、いつまでも受け取れなくなる。
+- **送れない状態の期限**: 窓が尽きて許しを出せないストリームも、`pending_body` と同じに数える（約 30 秒で `RST_STREAM(CANCEL)`）。窓を少しずつ
+  返すクライアントに期限が無いのは前と同じ（持つのは fd と小さい状態だけになった）。
+- **同じ接続のほかの要求**: 1 周に 1 ストリーム 1 単位なので、窓が最大でも、ほかの応答・別の静的配信が進む。引き取るストリームがある間は、可読の待ちを
+  周回をまたいで持つ（io_uring の `POLL_ADD` は最初の poll では必ず待ちになり、毎回作り直すと通知に負け続ける）。
 - **読み**（`runtime::io::read_chunk_at`）: Linux はワーカーの上の `preadv2(RWF_NOWAIT)`、残りと、ほかの OS では `offload()`。
   新しいオペコード・システムコールは無い。
 - **途中で変わったファイル**: 見出しの長さに足りなければ `RST_STREAM(INTERNAL_ERROR)`。伸びた分は送らない。更新時刻は見ない
@@ -39,5 +48,7 @@ HTTP/3 は同じ関数の `STREAM = false` の版（`get_static_file_with_conten
 
 - `tests/standalone/b893_static_large_file_tests.rs`: HTTP/2 の 4 本が緑。HTTP/3 の 3 本は第 2 段まで `#[ignore]`。
 - `tests/standalone/f408_h2_static_streaming_tests.rs`: 中身（0 バイト〜64 MiB・キャッシュの上限の前後）・範囲・条件付き・HEAD・index・
-  兄弟・その場の圧縮・途中の切り詰め・読まないクライアントの後始末・隣のストリーム。
-- 単体: `f408_read_mode_boundaries`・`f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_chunk_at_returns_the_exact_range`。
+  兄弟・その場の圧縮・途中の切り詰め・読まないクライアントの後始末・リセット・止まった 64 本と 256 本のメモリ・1 バイトずつの窓・隣のストリーム
+  （窓は最大）。
+- 単体: `f408_pull_buffers_are_reused_once_the_body_is_dropped`・`f408_waiting_for_credit_ends_when_the_receiver_goes_away`・
+  `f408_read_mode_boundaries`・`f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_chunk_at_returns_the_exact_range`。

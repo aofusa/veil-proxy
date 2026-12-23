@@ -33,7 +33,7 @@ pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn note(line: String) {
+pub(super) fn note(line: String) {
     let backend = if cfg!(feature = "epoll") {
         "epoll"
     } else {
