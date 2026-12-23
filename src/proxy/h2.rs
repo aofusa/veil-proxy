@@ -4123,7 +4123,9 @@ pub(super) async fn h2_emit_upstream_response(
 const MAX_INTERIM_TOTAL: usize = 64 * 1024;
 
 /// B-884: `heap` の先頭の 1xx（101 を除く）を捨て、最終の応答の見出しが揃うまで読む。`Ok` の `Vec` の先頭は最終の応答。
-/// `Err` は下流へ返すステータス（上流が閉じた・不正な見出し・上限超えは 502、読みの時間切れは 504）。
+/// `Ok` の状態は 200 以上だけ。101 は、アップグレードを頼んでいない要求への応答で、HTTP/2 の下流へは返せないので 502
+/// （RFC 9113 §8.6。WebSocket の拡張 CONNECT はこの関数を通らない）。
+/// `Err` は下流へ返すステータス（上流が閉じた・不正な見出し・上限超え・101 は 502、読みの時間切れは 504）。
 /// 応答の 1xx が届いた後なので、呼び出し側は新しい接続で再送しない
 #[cfg(feature = "http2")]
 #[cold]
@@ -4140,7 +4142,10 @@ where
         crate::http_utils::drain_interim_responses(&mut heap);
         dropped += before - heap.len();
         if let Some(parsed) = parse_http_response(&heap) {
-            // 101 以外の 1xx は上で捨て切っている
+            // 101 以外の 1xx は上で捨て切っている。残った 200 未満（101）は中継しない
+            if parsed.status_code < 200 {
+                return Err(502);
+            }
             return Ok((heap, parsed));
         }
         if dropped > MAX_INTERIM_TOTAL
@@ -4362,9 +4367,12 @@ where
         }
     };
 
-    // B-884: 101 以外の 1xx は最終の応答ではないので読み捨てる（最終の応答がこの比べで通る）
-    let (data, parsed) = if parsed.status_code < 200 && parsed.status_code != 101 {
-        match h2_skip_interim_responses(backend, data.as_slice().to_vec()).await {
+    // B-884: 200 未満は最終の応答にしない（1xx は読み捨て、101 は 502。最終の応答はこの比べ 1 つで通る）
+    let (data, parsed) = if parsed.status_code < 200 {
+        let head = data.as_slice().to_vec();
+        // 元のプールのバッファは、本文の中継の間まで握らずにここで返す
+        drop(data);
+        match h2_skip_interim_responses(backend, head).await {
             Ok((heap, parsed)) => (RespData::Heap(heap), parsed),
             Err(error_status) => {
                 let (s, sz) = h2_emit_gateway_error(
