@@ -429,8 +429,8 @@ fn f408_other_responses_progress_during_a_large_download() {
         note(format!(
             "F-408 small responses during a 64 MiB download: tls={tls} {small} finished, at most {lag} bytes behind"
         ));
-        // 応答は、求めた時にソケットのバッファに在る分（両側で 10 MiB ほどになり得る）の後ろに並ぶ。数はその大きさで決まるので、
-        // 大きいファイルの前に届くことだけを見る
+        // 数と遅れは送信の経路で違う（io_uring の TLS は `writev(2)` で直接書くので、可読の完了は実行器の刈り取りの節目まで届かず、
+        // 10 MiB ほど遅れ得る）。大きいファイルの前に届くことだけを見る
         assert!(
             small > 0,
             "tls={tls}: no small response finished before the large one"
