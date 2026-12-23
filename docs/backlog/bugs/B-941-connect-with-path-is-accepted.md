@@ -87,32 +87,35 @@ RFC 9113 §8.5 の CONNECT は `:scheme`・`:path` を省き、従わない要�
 
 ## 確かめ
 
-`M` = `full,mesh-istio,mesh-linkerd`。特に書かない限りコミット 71fa2ef9。
+`M` = `full,mesh-istio,mesh-linkerd`。コードは bee32f4a（8a41f5dc はこの票だけの変更）。1 巡目（71fa2ef9）の実行は、上流の側の守りが
+在った版の物なので載せない。
 
 | dev-check | 内容 | 結果 |
 |---|---|---|
 | 51407983709・51407989962 | 段 0（56530eb7）の観測: 単体 `M`・E2E `full` の `b941_` | 緑（4 件・2 件） |
-| 51417111624・51410711655・51410221633 | 単体 `b941_` 20 回: `M`・`full`・`M,epoll` | 緑 |
-| 51411188948 | 単体 `M` の `mesh::`・`ws_tunnel`・`http2::` | 緑（439 件） |
-| 51412922744・51412971359・51413302810 | 単体の全部: `full`・`handler,http3`・`http2`（後の 2 つは既定の feature なし） | 緑（2124・1439・1187 件） |
-| 51409689028・51409883591 | E2E `b941_` と、CONNECT・WebSocket・Upgrade の既存の試験 3 回: `full`・`full,epoll`（8b54bdc0。後の 71fa2ef9 はメッシュの単体だけの変更） | 緑（8 件 × 3） |
-| 51413909996・51413961088 | E2E の全部: `full`・`full,epoll` | 緑（349 件ずつ） |
-| 51411317046・51411723330・51411774584・51411969894 | clippy: `full`・`full,epoll`・`http2`・`handler,http3` | 緑 |
-| 51408994474・51412229558 | clippy `M`: stable（8b54bdc0）・1.96.0 | 緑 |
-| 51413435965・51413641872 | build `full`・doc `full,api,mesh-istio,mesh-linkerd` | 緑 |
+| 51420187238・51418286885・51420512741 | 単体 `b941_` 20 回: `full`・`M`・`M,epoll` | 緑（3・8・8 件 × 20） |
+| 51421039051 | 単体 `M` の `mesh::`・`ws_tunnel`・`http2::` | 緑（441 件） |
+| 51422376018・51422554764・51422873389 | 単体の全部: `full`・`handler,http3`・`http2`（後の 2 つは既定の feature なし） | 緑（2144・1458・1200 件） |
+| 51421582351・51421608847 | E2E `b941_` と、CONNECT・WebSocket・Upgrade の既存の試験 3 回: `full`・`full,epoll` | 緑（8 件 × 3） |
+| 51423134575 | E2E の全部: `full` | 緑（376 件） |
+| 51420619252・51422080167・51422178140・51422349492・51420867344 | clippy: `full`・`full,epoll`・`http2`・`handler,http3`・`M`（1.96.0） | 緑 |
+| 51418280982・51422969531 | build `full`・doc `full,api,mesh-istio,mesh-linkerd` | 緑 |
 
-変異（`probe/b941-mut-all`。4 つの拒否をまとめて外し、試験ごとに分かれて落ちることを見た）:
+変異 1（51419384149。`probe/b941r2-mut-all` = dbafb6fe。4 つをまとめて入れ、試験ごとに落ちた断言を見た）:
 
-| dev-check | 外したもの → 落ちた断言 |
+| 変異 | 落ちた断言 |
 |---|---|
-| 51409394410 | HTTP/2 の検査 → `b941_connect_request_forms`（`Ok(false)` ≠ `Err(ProtocolError)`） |
-| 51409394410 | HTTP/1.1 の拒否 → `b941_http1_connect_is_refused`（200 ≠ 400）・`b941_origin_form_target_…`（`Some(0..6)` ≠ `None`） |
-| 51409394410 | HTTP/3 の検査 → `b941_h3_connect_with_scheme_or_path_is_malformed` |
-| 51409394410 | 上流の側の守り → `b941_connect_with_a_path_is_not_sent` |
-| 51416348104 | HTTP/2 の検査 → メッシュの再現の試験（`[Ok(200)]` ≠ `[Err(1)]`: パスの規則を通った） |
-| 51416694803 | HTTP/1.1 の拒否 → E2E の 2 件（200 が返り、上流に CONNECT が届いた。HTTP/2 の行は、先に HTTP/1.1 の行で落ちるので見ていない） |
+| HTTP/2 の検査を外す | `b941_connect_request_forms`（connection.rs:3455。`Ok(false)` ≠ `Err(ProtocolError)`）・メッシュの再現の試験（h2.rs:2490「with an allowed path」。`[Ok(200)]` ≠ `[Err(1)]`。HTTP/1.1 の上流の組で先に落ち、HTTP/2 の上流の組までは進まない） |
+| HTTP/1.1 の拒否を外す | `b941_origin_form_target_…`（http_utils.rs:2512。`Some(0..6)` ≠ `None`）・`b941_http1_connect_is_refused`（h2.rs:2553。200 ≠ 400） |
+| HTTP/3 の検査を外す | `b941_h3_connect_with_scheme_or_path_is_malformed`（http3_server/mod.rs:3838） |
+| CONNECT にも `:path` を送る | `b941_connect_is_sent_without_scheme_and_path`（upstream_mux.rs:2798）・`b941_repeated_connect_…`（h2.rs:2614。`:path: /v2` が届く）・`b941_filter_rewriting_…`（h2.rs:2646） |
 
-確かめていないこと: メッシュの E2E（kind）・h2spec・h3spec・命令数。
+変異 2（51420087681。`probe/b941r2-mut-guard` = aa665b2f。見送った案の、上流の側の守りを戻す）: `b941_repeated_connect_…`（h2.rs:2612
+「CONNECT 1 counts as an upstream failure」= 1 回で上流が外れた）・`b941_filter_rewriting_…`（h2.rs:2644。同じ）・
+`b941_connect_is_sent_…`（upstream_mux.rs:2787。`None`）が赤。
+
+確かめていないこと: メッシュの E2E（kind）・h2spec・h3spec・命令数・リトライの設定が在る時の素の CONNECT（試験のルートにリトライは無い）・
+E2E の全部の `full,epoll`（2 巡目では抜粋だけ）・Linux 以外。
 
 ## 見つけた別の問題（直していない）
 
