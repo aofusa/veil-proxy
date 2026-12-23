@@ -946,7 +946,7 @@ impl SimpleTlsServerStream {
             match fed {
                 // B-774: 平文の出ないレコードの列で、この輪を回り続けない（続けるかは呼び出し側が決める）
                 Ok(crate::tls_writev::RxFed::Fed)
-                    if MODE == crate::tls_writev::READ_STEP && self.drained_buffer.is_empty() =>
+                    if MODE == crate::tls_writev::READ_STEP + 1 && self.drained_buffer.is_empty() =>
                 {
                     return (Err(io::ErrorKind::Interrupted.into()), buf);
                 }
