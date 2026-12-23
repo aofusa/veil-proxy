@@ -335,7 +335,13 @@ where
             settings.initial_window_size as i32,
         );
 
-        // コネクションウィンドウサイズを設定から取得
+        // コネクションウィンドウサイズを設定から取得。
+        // B-926: 接続のウィンドウは SETTINGS で縮められない（RFC 9113 §6.9.2。相手は 65,535 まで送ってよい）ので下限は
+        // 65,535、上限は 2^31-1（§6.9.1）。補充（DATA の受信ごと）はこの丸めた値を目標にする
+        let mut settings = settings;
+        settings.connection_window_size = settings
+            .connection_window_size
+            .clamp(defaults::CONNECTION_WINDOW_SIZE, i32::MAX as u32);
         let conn_window = settings.connection_window_size as i32;
 
         // DoS 対策用のタイムスタンプを初期化
@@ -1786,8 +1792,9 @@ where
     /// あり、直接 `write_all` すると順序が壊れるため。送出は次回の `flush_write_buf` で行われる。
     pub fn replenish_recv_window(&mut self, stream_id: u32) {
         // コネクションレベル
-        let conn_increment = defaults::CONNECTION_WINDOW_SIZE as i32 - self.conn_recv_window;
-        if conn_increment > (defaults::CONNECTION_WINDOW_SIZE as i32 / 2) {
+        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_increment = conn_target - self.conn_recv_window;
+        if conn_increment > (conn_target / 2) {
             let frame = self
                 .frame_encoder
                 .encode_window_update(0, conn_increment as u32);
@@ -1820,8 +1827,9 @@ where
     /// WINDOW_UPDATE を送信 (必要に応じて)
     async fn maybe_send_window_update(&mut self, stream_id: u32) -> Http2Result<()> {
         // コネクションレベル
-        let conn_increment = defaults::CONNECTION_WINDOW_SIZE as i32 - self.conn_recv_window;
-        if conn_increment > (defaults::CONNECTION_WINDOW_SIZE as i32 / 2) {
+        let conn_target = self.local_settings.connection_window_size as i32;
+        let conn_increment = conn_target - self.conn_recv_window;
+        if conn_increment > (conn_target / 2) {
             let frame = self
                 .frame_encoder
                 .encode_window_update(0, conn_increment as u32);
