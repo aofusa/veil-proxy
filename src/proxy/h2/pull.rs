@@ -172,7 +172,8 @@ pub(super) async fn send_file(
             break;
         };
         let mut buf = buf_get(take);
-        let read = match crate::runtime::io::read_chunk_now(file, &mut buf, start + sent, take) {
+        let read = match crate::runtime::io::read_chunk_now(file, &mut buf, start + sent + 1, take)
+        {
             Ok(n) if n == take => Ok(buf),
             Ok(n) => {
                 if resp_tx.is_closed() {
