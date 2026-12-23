@@ -70,7 +70,8 @@ fn stream_share(workers: usize) -> u64 {
 #[cfg(any(feature = "http2", feature = "http3"))]
 static STREAM_WHOLE_PER_WORKER: AtomicU64 = AtomicU64::new(UNCACHED_INFLIGHT_MAX);
 
-/// 静的配信を塊で送るワーカーを `n` 本足す（起動のスレッドが、リスナーのワーカーを起こす前に呼ぶ）。枠を全部の本数で分け直す
+/// 静的配信を塊で送るワーカーを `n` 本足し、枠を全部の本数で分け直す。起動のスレッドが、どのリスナーのワーカーも起こす前に、
+/// 全リスナーの合計で 1 度呼ぶ（リスナーごとに足すと、先に起きたワーカーが大きい取り分を見る。B-936）
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) fn add_stream_workers(n: usize) {
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -91,7 +92,8 @@ pub(super) enum ReadMode {
 /// `len` バイトのファイルの読み方を決める。`cache_limit` 以下（本体のキャッシュに入る）なら数えずに丸ごと読む。
 ///
 /// `STREAM`（呼び出し側が塊で送れる）なら `Busy` にしない: 塊 1 つまでは丸ごと、[`STREAM_WHOLE_MAX`] までは `budget` の枠が
-/// 取れれば丸ごと、ほかは `Open`。`budget` を呼ぶのは、その枠が要る大きさの時だけ
+/// 取れれば丸ごと、ほかは `Open`。`budget` を呼ぶのは、その枠が要る大きさの時だけ（`None` は、本体が要らないかもしれない
+/// 要求。枠を使わずに `Open`。B-936）
 // B-893: 枠は本文を送り終えるまで持つので、少しずつ読むクライアント 1 つがほかの全部の配信を 503 にできた
 #[inline]
 pub(super) fn read_mode<const STREAM: bool>(
@@ -188,12 +190,49 @@ pub enum WholeReadError {
 
 /// 塊で送る配信のうち、その場で圧縮するファイル（全体が要る）を丸ごと読む（F-408）。読む量は上限に対して予約し、
 /// 予約は返した本文を落とすまで（圧縮し終えるまで）持つ
+// B-936: [`STREAM_WHOLE_MAX`] までは先にワーカーの枠から取る（開く時に丸ごと読んでいた大きさなので、プロセス全体の枠が
+// 尽きているだけで 503 にしない）
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn read_whole_file(
     file: &std::sync::Arc<std::fs::File>,
     len: u64,
 ) -> Result<Bytes, WholeReadError> {
-    let reserved = reserve_whole(len).ok_or(WholeReadError::Busy)?;
+    let reserved = reserve_midsize(len)
+        .or_else(|| reserve_whole(len))
+        .ok_or(WholeReadError::Busy)?;
+    read_reserved(file, len, reserved).await
+}
+
+/// 開くだけにしたファイルの全体を送ると決まった時、[`STREAM_WHOLE_MAX`] までならワーカーの枠で丸ごと読む（B-936）。
+/// `Ok(None)` は、それより大きいか枠が尽きている（呼び出し側は塊で送る。`Busy` は返さない）
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) async fn read_midsize_file(
+    file: &std::sync::Arc<std::fs::File>,
+    len: u64,
+) -> Result<Option<Bytes>, WholeReadError> {
+    match reserve_midsize(len) {
+        Some(reserved) => read_reserved(file, len, reserved).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// [`STREAM_WHOLE_MAX`] までの `len` を、このワーカーの枠に対して予約する
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn reserve_midsize(len: u64) -> Option<UncachedRead> {
+    if len > STREAM_WHOLE_MAX {
+        return None;
+    }
+    let (counter, max) = worker_stream_budget();
+    UncachedRead::reserve_in(counter, max, len)
+}
+
+/// 予約した `len` バイトのファイル全体を読む
+#[cfg(any(feature = "http2", feature = "http3"))]
+async fn read_reserved(
+    file: &std::sync::Arc<std::fs::File>,
+    len: u64,
+    reserved: UncachedRead,
+) -> Result<Bytes, WholeReadError> {
     let len = usize::try_from(len).map_err(|_| WholeReadError::Failed)?;
     let buf = bytes::BytesMut::with_capacity(len);
     let data = crate::runtime::io::read_chunk_at(file, buf, 0, len)
@@ -274,6 +313,45 @@ mod tests {
         assert_eq!(stream_share(0), 256 * MIB);
         assert_eq!(stream_share(4), 64 * MIB);
         assert_eq!(stream_share(100), 16 * MIB);
+    }
+
+    /// B-936: 開くだけにしたファイルを丸ごと読むのは 1 単位まで。読んだ量はこのワーカーの枠に数え、枠が尽きていれば `Busy` でなく
+    /// `None`（塊で送る）。全体が要る圧縮は、その時プロセス全体の枠へ回る
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b936_midsize_files_are_read_within_the_worker_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, vec![b'm'; STREAM_WHOLE_MAX as usize + 1]).unwrap();
+        let file = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
+        let midsize = |len| {
+            futures::executor::block_on(read_midsize_file(&file, len))
+                .ok()
+                .expect("the file is readable")
+        };
+        // ランタイムの無い新しいスレッド（offload はその場で動く。枠も自分のもの）
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (counter, max) = worker_stream_budget();
+                let body = midsize(STREAM_WHOLE_MAX).expect("one unit is read whole");
+                assert_eq!(body.len() as u64, STREAM_WHOLE_MAX);
+                assert_eq!(counter.load(Ordering::Relaxed), STREAM_WHOLE_MAX);
+                drop(body);
+                assert_eq!(counter.load(Ordering::Relaxed), 0);
+                assert!(midsize(STREAM_WHOLE_MAX + 1).is_none());
+
+                let held = UncachedRead::reserve_in(counter, max, max).expect("the budget is free");
+                assert!(midsize(WHOLE_READ_MAX + 1).is_none());
+                let whole = futures::executor::block_on(read_whole_file(&file, 100_000));
+                assert!(matches!(whole, Ok(b) if b.len() == 100_000));
+                assert_eq!(counter.load(Ordering::Relaxed), max);
+                drop(held);
+            })
+            .join()
+            .unwrap();
+        });
     }
 
     /// B-321: 読み込みは上限まで。予約は本文を落とすと戻る

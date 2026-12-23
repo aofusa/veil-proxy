@@ -9,6 +9,8 @@ use super::*;
 
 #[cfg(feature = "http2")]
 mod pull;
+#[cfg(all(test, feature = "http2"))]
+mod static_tests;
 
 // ====================
 // HTTP/2 ハンドラー
@@ -5201,7 +5203,17 @@ pub(super) async fn h2_sendfile(
     let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
     // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
     let at = cache::At::new(&root, rel).hashed();
-    let first_result = cache::open_static_file(at, open_file_cache_config, &content_cfg).await;
+    let sreq = crate::static_response::StaticRequest::from_headers(
+        &ctx.method,
+        ctx.headers
+            .iter()
+            .map(|h| (h.name.as_ref(), h.value.as_ref())),
+    );
+    // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲・兄弟）では、64 KiB 超のファイルを開くだけにする
+    let force_vary = !precompressed.is_empty();
+    let body_expected = || sreq.body_expected(force_vary);
+    let first_result =
+        cache::open_static_file(at, open_file_cache_config, &content_cfg, body_expected).await;
 
     // F-169: 圧縮結果キャッシュのキーに使う「実際に配信する名前」（ディレクトリで index ファイルへフォールバックした
     // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。
@@ -5211,7 +5223,6 @@ pub(super) async fn h2_sendfile(
     macro_rules! static_route {
         () => {
             H2StaticRoute {
-                ctx,
                 security,
                 compression,
                 open_file_cache_config,
@@ -5229,7 +5240,7 @@ pub(super) async fn h2_sendfile(
     let (info, data, served_at) = match first_result {
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return h2_open_file_task(static_route!(), at, info).await;
+            return h2_open_file_task(static_route!(), sreq, at, info).await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5248,14 +5259,15 @@ pub(super) async fn h2_sendfile(
             };
             let idx_at = cache::At::new(&root, index_rel).hashed();
             let idx = if is_dir {
-                cache::open_static_file(idx_at, open_file_cache_config, &content_cfg).await
+                cache::open_static_file(idx_at, open_file_cache_config, &content_cfg, body_expected)
+                    .await
             } else {
                 None
             };
             match idx {
                 Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
                 Some(cache::StaticFileOutcome::Open(info)) => {
-                    return h2_open_file_task(static_route!(), idx_at, info).await;
+                    return h2_open_file_task(static_route!(), sreq, idx_at, info).await;
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5281,14 +5293,7 @@ pub(super) async fn h2_sendfile(
     let file_id = info.version().id;
     let mime_type: &str = &info.mime_type;
 
-    let sreq = crate::static_response::StaticRequest::from_headers(
-        &ctx.method,
-        ctx.headers
-            .iter()
-            .map(|h| (h.name.as_ref(), h.value.as_ref())),
-    );
     // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
-    let force_vary = !precompressed.is_empty();
     let sibling = if force_vary {
         cache::precompressed::select_to_stream(
             served_at,
@@ -5297,7 +5302,7 @@ pub(super) async fn h2_sendfile(
             file_id,
             read,
             mime_type,
-            sreq.accept_encoding,
+            &sreq,
             precompressed,
             compression,
             open_file_cache_config,
@@ -5355,10 +5360,9 @@ pub(super) async fn h2_sendfile(
     h2_emit_full(resp_tx, notify, status, header_store, response_body).await
 }
 
-/// 大きいファイルを塊で送る経路（F-408）へ渡す、静的配信のルートと要求
+/// 大きいファイルを塊で送る経路（F-408）へ渡す、静的配信のルート
 #[cfg(feature = "http2")]
 struct H2StaticRoute<'a> {
-    ctx: &'a H2RequestCtx,
     security: &'a SecurityConfig,
     compression: &'a CompressionConfig,
     open_file_cache_config: Option<&'a cache::OpenFileCacheConfig>,
@@ -5415,10 +5419,11 @@ impl H2StaticRoute<'_> {
 #[inline(never)]
 fn h2_open_file_task<'a>(
     route: H2StaticRoute<'a>,
+    sreq: crate::static_response::StaticRequest<'a>,
     served_at: cache::At<'a>,
     info: cache::CachedFileInfo,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
-    Box::pin(h2_send_open_file(route, served_at, info))
+    Box::pin(h2_send_open_file(route, sreq, served_at, info))
 }
 
 /// [`h2_send_open_sibling`] を箱に入れる（[`h2_open_file_task`] と同じ理由で展開させない）
@@ -5438,18 +5443,11 @@ fn h2_open_sibling_task<'a>(
 #[cfg(feature = "http2")]
 async fn h2_send_open_file(
     route: H2StaticRoute<'_>,
+    sreq: crate::static_response::StaticRequest<'_>,
     served_at: cache::At<'_>,
     info: cache::CachedFileInfo,
 ) -> (u16, u64) {
     use cache::precompressed::SiblingContent;
-    let sreq = crate::static_response::StaticRequest::from_headers(
-        &route.ctx.method,
-        route
-            .ctx
-            .headers
-            .iter()
-            .map(|h| (h.name.as_ref(), h.value.as_ref())),
-    );
     let file_id = info.version().id;
     let mime: &str = &info.mime_type;
     let force_vary = !route.precompressed.is_empty();
@@ -5461,7 +5459,7 @@ async fn h2_send_open_file(
             file_id,
             route.read,
             mime,
-            sreq.accept_encoding,
+            &sreq,
             route.precompressed,
             route.compression,
             route.open_file_cache_config,
@@ -5532,7 +5530,8 @@ async fn h2_send_open_sibling(
 }
 
 /// `info` の fd のファイルを、塊で読んでは送る（F-408）。応答の種類・見出しは丸ごと読む経路と同じ `static_response` で
-/// 決め、本文（全体か 1 つの範囲）だけを塊にする。HEAD・304・416 は本体を読まない。
+/// 決め、本文（全体か 1 つの範囲）だけを塊にする。HEAD・304・416 は本体を読まない。1 単位（256 KiB）までの全体は、ワーカーの枠が
+/// 取れれば丸ごと読んで送る（B-936。塊の経路より速い。B-932）。
 ///
 /// 塊は接続のループが送れる分だけ引き取る（[`pull`]）。送れない間は fd と小さい状態だけを持つ
 // B-893: 以前は丸ごと読んで本文を送り終えるまで持った（1 要求でファイルの大きさのメモリ・枠を握る手）
@@ -5556,22 +5555,16 @@ async fn h2_send_file_chunks(
         return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
     };
     let plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
-    let (start, len) = match plan {
-        Plan::Full { encoding: None } => (0, size),
-        Plan::Partial { start, end } => (start, end - start + 1),
-        Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
+    let whole = match plan {
         // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
         // （送る間は圧縮した本文だけを持つ）
-        Plan::Full { encoding: Some(_) } => {
-            let data = match cache::read_whole_file(file, size).await {
-                Ok(d) => d,
-                Err(cache::WholeReadError::Busy) => {
-                    return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
-                }
-                Err(cache::WholeReadError::Failed) => {
-                    return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
-                }
-            };
+        Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await.map(Some),
+        Plan::Full { encoding: None } if !sreq.head => cache::read_midsize_file(file, size).await,
+        _ => Ok(None),
+    };
+    match whole {
+        Ok(None) => {}
+        Ok(Some(data)) => {
             let resp = build_h2_static_response(
                 sreq,
                 data,
@@ -5585,6 +5578,17 @@ async fn h2_send_file_chunks(
             );
             return route.emit_whole(resp).await;
         }
+        Err(cache::WholeReadError::Busy) => {
+            return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
+        }
+        Err(cache::WholeReadError::Failed) => {
+            return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
+        }
+    }
+    let (start, len) = match plan {
+        Plan::Full { .. } => (0, size),
+        Plan::Partial { start, end } => (start, end - start + 1),
+        Plan::NotModified { .. } | Plan::Unsatisfiable => (0, 0),
     };
     let status = plan.status();
     let vary = force_vary || crate::static_response::compression_applies(compression, mime, size);

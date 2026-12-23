@@ -492,6 +492,20 @@ impl<'a> StaticRequest<'a> {
         }
         r
     }
+
+    /// 200 で本体を送ることになりそうか（HTTP/2・HTTP/3 が、ファイルを開く前に要求だけから見込む。B-936）。
+    ///
+    /// 偽になるのは、HEAD・範囲つき・条件つきの要求と、`siblings`（ルートに事前圧縮がある）で `Accept-Encoding` のある要求。
+    /// 応答そのものは開いた後に [`plan`] が決めるので、外れても読む順が変わるだけ
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[inline]
+    pub fn body_expected(&self, siblings: bool) -> bool {
+        !(self.head
+            || self.range.is_some()
+            || self.if_none_match.is_some()
+            || self.if_modified_since.is_some()
+            || (siblings && self.accept_encoding.is_some()))
+    }
 }
 
 /// 返す応答の種類

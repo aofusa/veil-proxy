@@ -33,8 +33,9 @@ use super::root::{At, StaticRoot};
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, Bytes),
-    /// 本体のキャッシュに入らず、1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている 64 KiB 超の）通常ファイル:
-    /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932）。
+    /// 本体のキャッシュに入らず、1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている・本体が要らないかもしれない要求の
+    /// 64 KiB 超の）通常ファイル:
+    /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932・B-936）。
     /// `open_static_file` だけが返す
     Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
@@ -71,14 +72,19 @@ pub async fn get_static_file_with_content(
 
 /// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず 1 単位
 /// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
-/// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない
+/// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない。
+///
+/// `body_expected` は、要求だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_expected`）。偽なら、64 KiB を超えて
+/// 1 単位までのファイルも読まずに `Open` を返す（呼び出し側が応答を決めてから、要る分だけ読む。B-936）。キャッシュに入る
+/// 大きさ・64 KiB 以下では呼ばない（ディスクを待つときは大きさが分かる前に 1 度呼ぶ）
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
     content_cfg: &StaticContentCacheConfig,
+    body_expected: impl Fn() -> bool,
 ) -> Option<StaticFileOutcome> {
-    let budget = || Some(super::inflight::worker_stream_budget());
+    let budget = || body_expected().then(super::inflight::worker_stream_budget);
     get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, budget).await
 }
 
@@ -387,22 +393,24 @@ mod tests {
         let mut off = test_content_cfg();
         off.enabled = false;
         // 本体の長さか、開いた fd（の番地）
-        let get =
-            |name: &str, cfg: &StaticContentCacheConfig, ofc: Option<&OpenFileCacheConfig>| {
-                block_on_fresh_thread(|| {
-                    let at = At::new(&root, name);
-                    match futures::executor::block_on(open_static_file(at, ofc, cfg)).unwrap() {
-                        StaticFileOutcome::File(info, data) => {
-                            assert_eq!(info.file_size, data.len() as u64);
-                            Ok(data.len())
-                        }
-                        StaticFileOutcome::Open(info) => {
-                            Err(Arc::as_ptr(info.shared_file().expect("an open fd")) as usize)
-                        }
-                        _ => panic!("unexpected outcome"),
+        let get = |name: &str,
+                   cfg: &StaticContentCacheConfig,
+                   ofc: Option<&OpenFileCacheConfig>| {
+            block_on_fresh_thread(|| {
+                let at = At::new(&root, name);
+                match futures::executor::block_on(open_static_file(at, ofc, cfg, || true)).unwrap()
+                {
+                    StaticFileOutcome::File(info, data) => {
+                        assert_eq!(info.file_size, data.len() as u64);
+                        Ok(data.len())
                     }
-                })
-            };
+                    StaticFileOutcome::Open(info) => {
+                        Err(Arc::as_ptr(info.shared_file().expect("an open fd")) as usize)
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            })
+        };
         assert_eq!(get("limit.bin", &on, None), Ok(200_000));
         assert_eq!(get("over.bin", &on, None), Ok(200_001));
         assert!(!content_cache::is_cached(At::new(&root, "over.bin")));
@@ -461,6 +469,56 @@ mod tests {
         assert!(matches!(blocking(), Loaded::Open(_)));
         drop(held);
         assert!(matches!(blocking(), Loaded::File(..)));
+    }
+
+    /// B-936: 本体が要らないかもしれない要求では、64 KiB 超〜256 KiB のファイルを読まずに開く。見込みで変わるのはその大きさだけで、
+    /// 本体のキャッシュに入る大きさ・64 KiB 以下は読み、256 KiB 超は開く
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn b936_only_midsize_files_follow_the_expectation() {
+        const CHUNK: usize = crate::pool::BUF_SIZE;
+        const UNIT: usize = 256 * 1024;
+        let (dir, root) = test_root();
+        for len in [CHUNK, CHUNK + 1, UNIT, UNIT + 1] {
+            write_file_in(dir.path(), &format!("{len}.bin"), &vec![1u8; len]);
+        }
+        let mut off = test_content_cfg();
+        off.enabled = false;
+        let mut on = test_content_cfg();
+        on.max_file_size_bytes = CHUNK as u64 + 1;
+        // 本体を読んだか
+        let read = |len: usize, cfg: &StaticContentCacheConfig, expected: bool| {
+            block_on_fresh_thread(|| {
+                let name = format!("{len}.bin");
+                let f = open_static_file(At::new(&root, &name), None, cfg, || expected);
+                match futures::executor::block_on(f).unwrap() {
+                    StaticFileOutcome::File(_, data) => {
+                        assert_eq!(data.len(), len);
+                        true
+                    }
+                    StaticFileOutcome::Open(info) => {
+                        assert!(info.shared_file().is_some());
+                        false
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            })
+        };
+        for (len, cfg, plain, unlikely) in [
+            (CHUNK, &off, true, true),
+            (CHUNK + 1, &off, true, false),
+            (UNIT, &off, true, false),
+            (UNIT + 1, &off, false, false),
+            (CHUNK + 1, &on, true, true),
+            (UNIT, &on, true, false),
+        ] {
+            assert_eq!(read(len, cfg, true), plain, "{len} expected");
+            assert_eq!(read(len, cfg, false), unlikely, "{len} not expected");
+        }
+        // offload の道（枠を渡さない）
+        let name = format!("{UNIT}.bin");
+        let opened = open_and_read::<true>(&root, &name, None, 0, false, None);
+        assert!(matches!(opened, Some(Loaded::Open(_))));
     }
 
     fn sent(o: Option<StaticFileOutcome>) -> Option<Got> {

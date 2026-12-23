@@ -1402,6 +1402,21 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // 置き、ここから後で起きる失敗は、ワーカーの中のログか、プロセスの終了（FreeBSD の cap_enter 等の待ち）で扱う。
     startup_abort.disarm();
 
+    // B-936: 静的配信が丸ごと読む枠（B-932）を分け合うワーカーの本数。最初のワーカーを起こす前に、全リスナーの合計を足す
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    {
+        let mut stream_workers = 0;
+        #[cfg(feature = "http2")]
+        for spec in &loaded_config.listeners {
+            stream_workers += spec.worker_count(num_threads);
+        }
+        #[cfg(feature = "http3")]
+        for sockets in &bound_http3 {
+            stream_workers += sockets.len();
+        }
+        crate::cache::add_stream_workers(stream_workers);
+    }
+
     for ((id, spec), prepared) in loaded_config
         .listeners
         .iter()

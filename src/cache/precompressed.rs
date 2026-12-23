@@ -1312,7 +1312,8 @@ pub enum SiblingContent {
 }
 
 /// HTTP/2・HTTP/3 用: 兄弟を選んで、小さければ本体まで読み、大きければ開く（F-408。分かれ目は `open_static_file` と同じ）。
-/// 開いた後にも世代が `read` から進んでいないかを確かめる（B-584）
+/// 開いた後にも世代が `read` から進んでいないかを確かめる（B-584）。HEAD・範囲つき・条件つきの要求では、64 KiB 超の兄弟も開くだけ
+/// （B-936）
 #[cfg(any(feature = "http2", feature = "http3"))]
 #[allow(clippy::too_many_arguments)]
 pub async fn select_to_stream(
@@ -1322,7 +1323,7 @@ pub async fn select_to_stream(
     original_id: FileId,
     read: ReadStamp,
     mime: &str,
-    accept_encoding: Option<&[u8]>,
+    sreq: &crate::static_response::StaticRequest<'_>,
     pre: Precompressed,
     compression: &CompressionConfig,
     ofc: Option<&OpenFileCacheConfig>,
@@ -1335,14 +1336,16 @@ pub async fn select_to_stream(
         original_id,
         read,
         mime,
-        accept_encoding,
+        sreq.accept_encoding,
         pre,
         compression,
         ofc,
     )
     .await?;
     let at = sib.at(original);
-    match super::open_static_file(at, ofc, content_cfg).await? {
+    // 兄弟の兄弟は無い（`Accept-Encoding` は見込みに入れない）
+    let body_expected = || sreq.body_expected(false);
+    match super::open_static_file(at, ofc, content_cfg, body_expected).await? {
         super::StaticFileOutcome::File(info, data)
             if info.file_size == sib.info.file_size
                 && data.len() as u64 == info.file_size

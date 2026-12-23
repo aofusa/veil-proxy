@@ -162,6 +162,11 @@ mod f408_h3_static_streaming_tests;
 #[path = "standalone/b941_connect_tests.rs"]
 mod b941_connect_tests;
 
+// B-936: 本文を返さない応答のために 64 KiB 超〜256 KiB のファイルを丸ごと読まない（読んだ量は /proc を読むので Linux だけ）
+#[cfg(all(target_os = "linux", feature = "http2"))]
+#[path = "standalone/b936_static_band_tests.rs"]
+mod b936_static_band_tests;
+
 // B-926: HTTP/2 の受信の接続ウィンドウは設定の値まで補充する
 #[cfg(all(unix, feature = "http2"))]
 #[path = "standalone/b926_h2_conn_window_tests.rs"]

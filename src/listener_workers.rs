@@ -358,8 +358,6 @@ fn spawn_workers<S, Fut>(
     S: Fn(TcpStream, SocketAddr) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
-    #[cfg(feature = "http2")]
-    crate::cache::add_stream_workers(workers);
     // Linux の TCP リスナーは接続を負荷に見合う本数のワーカーへ集約する（UDS は SO_REUSEPORT が無い。F-303）
     #[cfg(target_os = "linux")]
     let active_set = match &source {
@@ -759,8 +757,6 @@ pub(crate) fn spawn_http3_listener(
         sockets.len()
     );
     let spawned = sockets.len();
-    // B-932: HTTP/3 のワーカーも、丸ごと読む枠を分け合う
-    crate::cache::add_stream_workers(spawned);
     for (thread_id, socket) in sockets.into_iter().enumerate() {
         let cert_pem = cert_pem.clone();
         let key_pem = key_pem.clone();

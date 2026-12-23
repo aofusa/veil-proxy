@@ -124,7 +124,7 @@ pub use index::CacheIndex;
 #[cfg(all(test, unix, feature = "http3"))]
 pub(crate) use inflight::worker_stream_held;
 #[cfg(any(feature = "http2", feature = "http3"))]
-pub(crate) use inflight::{add_stream_workers, STREAM_WHOLE_MAX};
+pub(crate) use inflight::{add_stream_workers, read_midsize_file, STREAM_WHOLE_MAX};
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub use inflight::{read_whole_file, WholeReadError};
 #[cfg(feature = "cache")]
@@ -503,8 +503,8 @@ pub async fn get_file_info_with_config(
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, bytes::Bytes),
-    /// 1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている 64 KiB 超の）通常ファイル: メタデータだけ（必ず開いた fd を
-    /// 持つ。F-408・B-932）。`open_static_file` だけが返す
+    /// 1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている・本体が要らないかもしれない要求の 64 KiB 超の）通常ファイル:
+    /// メタデータだけ（必ず開いた fd を持つ。F-408・B-932・B-936）。`open_static_file` だけが返す
     Open(CachedFileInfo),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
@@ -558,9 +558,11 @@ pub async fn open_static_file(
     at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
     _content_cfg: &StaticContentCacheConfig,
+    body_expected: impl Fn() -> bool,
 ) -> Option<StaticFileOutcome> {
     // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
-    load_static_file::<true>(at, Some(inflight::worker_stream_budget())).await
+    let budget = body_expected().then(inflight::worker_stream_budget);
+    load_static_file::<true>(at, budget).await
 }
 
 /// [`get_static_file_with_content`] と `open_static_file`（`STREAM`）の本体
@@ -747,5 +749,35 @@ mod nocache_file_info_tests {
             None,
         ));
         assert!(missing.is_none());
+    }
+
+    /// B-936: キャッシュの無いビルドでも、本体が要らないかもしれない要求では 64 KiB 超〜256 KiB のファイルを読まずに開く
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b936_midsize_files_follow_the_expectation_without_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        for (len, plain, unlikely) in [
+            (64 * 1024, true, true),
+            (100 * 1024, true, false),
+            (256 * 1024 + 1, false, false),
+        ] {
+            std::fs::write(dir.path().join("f.bin"), vec![b'n'; len]).unwrap();
+            for (expected, whole) in [(true, plain), (false, unlikely)] {
+                let cfg = StaticContentCacheConfig::default();
+                let f = open_static_file(At::new(&root, "f.bin"), None, &cfg, || expected);
+                match futures::executor::block_on(f).unwrap() {
+                    StaticFileOutcome::File(_, data) => {
+                        assert_eq!((data.len(), whole), (len, true))
+                    }
+                    StaticFileOutcome::Open(info) => {
+                        assert!(info.shared_file().is_some() && !whole, "{len} {expected}")
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            }
+        }
     }
 }
