@@ -17,6 +17,7 @@ use std::rc::Rc;
 /// 1 回の許しの上限（1 回に読む量・1 周に 1 ストリームが送る量）。ページキャッシュに在る普通の静的ファイルが 1 回の読みで済み、
 /// 1 回の写し（数十 µs）の間しかほかのストリームを待たせない大きさ
 pub(super) const PULL_UNIT: usize = 256 * 1024;
+const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
 /// 2 にするのは、1 本がディスクを待つ間に、もう 1 本を進めるため。バイト数でなく数で抑えるのは、バッファの大きさが読む量に
@@ -648,6 +649,72 @@ mod tests {
             send_watch: crate::l7::SendStallWatch::new(),
             pull: Some(Rc::clone(gate)),
         }
+    }
+
+    /// ウィンドウが最大の接続と、受け終えた要求のストリーム `ids`
+    async fn open_conn(ids: &[u32]) -> http2::Http2Connection<NullIo> {
+        let mut conn = http2::Http2Connection::new(NullIo, Default::default());
+        for &id in ids {
+            conn.open_stream_for_test(id);
+        }
+        for &stream_id in [0].iter().chain(ids) {
+            let increment = i32::MAX as u32 - 65535;
+            let frame = http2::frame::Frame::WindowUpdate {
+                stream_id,
+                increment,
+            };
+            conn.process_frame(frame).await.unwrap();
+        }
+        conn
+    }
+
+    /// 大きい応答を続けて配っても、送信バッファは最初の応答で用意した物のまま（応答ごと・単位ごとの確保と写しが無い）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f408_write_buffer_is_kept_across_large_responses() {
+        const LEN: u64 = 5 * PULL_UNIT as u64 + 1000;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(LEN).unwrap();
+            let file = std::sync::Arc::new(file);
+            let notify = crate::stream_channel::Notify::new();
+            let mut conn = open_conn(&[1, 3, 5]).await;
+            let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
+            let mut scratch = H2DriveScratch::default();
+            let mut kept = None;
+            for id in [1, 3, 5] {
+                let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+                let (file, task_notify) = (std::sync::Arc::clone(&file), notify.clone());
+                crate::runtime::spawn(async move {
+                    assert_eq!(send_file(&tx, &task_notify, &file, 0, LEN).await, LEN);
+                });
+                streams.insert(id, pulling(rx, &PullGate::new(0)));
+                while !streams.is_empty() {
+                    drive_h2_streams(&mut conn, &mut streams, &mut scratch)
+                        .await
+                        .unwrap();
+                    conn.flush_write_buf().await.unwrap();
+                    if !scratch.pulls.is_empty() {
+                        grant(&mut conn, &streams, &mut scratch, &notify).unwrap();
+                    }
+                    let buf = conn.write_buf_for_test();
+                    if buf.1 > 0 {
+                        assert_eq!(*kept.get_or_insert(buf), buf, "stream {id}");
+                    }
+                    if !streams.is_empty() {
+                        notify.wait().await;
+                    }
+                }
+                assert!(scratch.pulls.is_empty());
+                let buf = conn.write_buf_for_test();
+                assert_eq!(Some(buf), kept, "after the response on stream {id}");
+                assert!(buf.1 <= http2::connection::UNIT_FRAMES_MAX);
+            }
+            assert_eq!(scratch.conn_sent, 3 * LEN);
+        });
     }
 
     /// io_uring を使えるか（使えない環境では実行器が要る試験を飛ばす。reactor では常に真）

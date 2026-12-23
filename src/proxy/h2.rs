@@ -1303,6 +1303,7 @@ where
                 }
                 H2RespMsg::Unit(bytes) => {
                     // `Body` と同じ送出。取り分けておいたウィンドウを使い、最後の 1 つかは残りで分かる
+                    conn.reserve_unit(bytes.len()).await?;
                     let last = match &st.pull {
                         Some(gate) => gate.release_window(conn)?,
                         None => false,
