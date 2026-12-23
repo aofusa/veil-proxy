@@ -8555,7 +8555,7 @@ mod tests {
     /// 読むスレッドと CPU を取り合う（B-949）ので、眠る
     #[cfg(unix)]
     async fn f408_wait() {
-        crate::runtime::sleep(Duration::from_millis(1)).await;
+        crate::runtime::yield_now().await;
     }
 
     /// (このワーカーが offload へ出している読み, 空きを待つタスク)
