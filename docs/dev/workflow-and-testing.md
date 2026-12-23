@@ -51,6 +51,7 @@
   指摘は 0 だったが、E2E の全部が B-616 の退行を見つけた）。
 - 担当の枝は、統合の枝がまとめる前のコミットを含み得る。A/B の基準のバイナリと統合の方法（cherry-pick か 3 者のマージか）は、
   `git merge-base` と枝の中身で確かめてから決める。
+- 統合の枝を push したら、まず `dev-check.yml` の `command=build`（`features=full`）を 1 本だけ流して緑を見てから、残りを投げる。git が衝突なしで合わせても、片方の枝が型の形を変え、もう片方が古い形のままの行を足していれば、コンパイルで落ちる（p18: B-901 が応答のチャネルの共有状態を `Chan { queue, side }` に変え、F-408 が `self.sh.borrow_mut()` の 2 行を足した。約 30 本の実行が全部コンパイルで落ちた）。両方が変えたファイルは、差分の行だけでなく、合わさった後の前後の行も読む。
 
 ## 禁止事項
 
@@ -112,6 +113,7 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   `features` はそのクレートの feature で、自分の feature を持つのは `veil-proxy-kit` だけ（`features=full`）、ほかは
   `features=none`（既定の `full` のままだと断る）。指定した clippy はそのクレートだけを検査する（`--no-deps`。本体は
   その feature の組でビルドするだけ）。`os=windows` でも `no_default_features` は要らない。
+- E2E の偽の相手は、**相手が読む前に、ソケットのバッファより大きい塊を書き切ろうとしない**（途中のバッファの合計は OS で違う。NetBSD の既定は 32 KiB ずつで、Linux・FreeBSD で通る 300 KiB が期限切れになる）。書く側を別スレッドにして、読む側を並行に回す。（B-921）
 - 「届いたものを veil が読み終えた後」を作る試験は、socketpair で相手が書き終えた合図を受けた後、veil の側の端の受信の列が
   空になるのを `MSG_PEEK` で待つ（`pool::idle_tls_test_util::wait_until_read`。待つ長さで決めない。B-769）。
 - `socketpair(AF_UNIX)` の偽の相手は、バッファが 8 KiB の OS（macOS・BSD）でも成り立つ形にする。相手が大きい塊を書く間に
