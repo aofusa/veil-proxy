@@ -1009,7 +1009,7 @@ where
         let waits_conn = !holds && conn.stream_send_window(id) > 0;
         if st
             .send_watch
-            .stalled_tick(waits_conn && (conn_progress || held))
+            .stalled_tick(waits_conn && conn_progress)
         {
             stalled.push(id);
         }
