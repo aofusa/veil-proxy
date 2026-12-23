@@ -59,7 +59,7 @@ fn skim(data: &[u8]) -> (usize, Look) {
         match rest.get(9) {
             None => return (at, Look::Unclear),
             Some(b'1') => {}
-            Some(b'2' | b'3') => return (at, Look::Carry),
+            Some(b'2' | b'3') => return (at, Look::Stop),
             Some(_) => return (at, Look::Stop),
         }
         match parse_http_response(rest) {
