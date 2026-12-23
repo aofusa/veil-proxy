@@ -372,6 +372,9 @@ impl UpstreamWatch {
         let Some(last) = self.last.get() else {
             return;
         };
+        if self.head_done.get() {
+            return;
+        }
         if client_slow {
             self.last.set(Some(now));
         } else if now.saturating_duration_since(last) >= limit {
@@ -1855,7 +1858,6 @@ async fn exchange(
                 // クライアント側 END_STREAM（送信端 drop / 明示クローズ）まで逐次転送。
                 loop {
                     // クライアントの本文を待つ間は、上流の見出しの期限を止める（本文の受信の期限はメインループが見る）
-                    watch.pause();
                     let chunk = req_body_rx.recv().await;
                     watch.resume();
                     let Some(chunk) = chunk else { break };
