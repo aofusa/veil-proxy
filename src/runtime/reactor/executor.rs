@@ -502,7 +502,6 @@ pub(crate) fn coop_proceed(cx: &mut std::task::Context<'_>) -> bool {
     COOP.with(|c| {
         let n = c.get();
         if n == 0 {
-            COOP_SPENT.with(|s| s.set(true));
             cx.waker().wake_by_ref();
             false
         } else {
