@@ -1433,8 +1433,8 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
 mod b858_fill_plaintext_tests {
     use super::{SimpleTlsClientStream, SimpleTlsServerStream};
     use crate::pool::idle_tls_test_util as util;
-    use crate::runtime::handle::AsRawFd;
     use std::io::Write;
+    use std::os::unix::io::IntoRawFd;
 
     use crate::tls_writev::{FILL_MAX, FILL_PER_READ};
 
@@ -1552,15 +1552,23 @@ mod b858_fill_plaintext_tests {
         assert!((1..=FILL_MAX / 23).contains(&len), "{len} bytes buffered");
     }
 
-    /// B-865: 平文の出ないレコード（NewSessionTicket）の列でも、決まった回数の読みで戻る
+    /// B-865: 平文の出ないレコード（NewSessionTicket）の列でも、決まった回数の読みで戻る。チケットは 1 つの束で、
+    /// 64 KiB を超える束は rustls が断るので、量でなく読みの回数で確かめる: 境目を保つソケットの組で 8 つに分けて
+    /// 送り、1 回の読みで 1 つを取り出させる
     #[test]
     fn b865_client_fill_plaintext_returns_without_plaintext() {
-        let (client, _server, wire) = util::handshake(1500);
-        assert!(wire.len() > 96 * 1024, "{} bytes", wire.len());
-        let (ours, mut sock) = util::plain_pair();
-        let fd = ours.as_raw_fd();
-        let mut s = SimpleTlsClientStream::for_test(ours, client);
-        sock.write_all(&wire).expect("the tickets did not fit");
+        let (client, _server, wire) = util::handshake(8);
+        let (ours, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let fd = ours.into_raw_fd();
+        // SAFETY: 所有権を移す
+        let stream = unsafe { crate::runtime::tcp::TcpStream::from_raw_fd(fd) };
+        let mut s = SimpleTlsClientStream::for_test(stream, client);
+        let chunks: Vec<&[u8]> = wire.chunks(wire.len().div_ceil(8)).collect();
+        assert_eq!(chunks.len(), 8);
+        for chunk in chunks {
+            peer.send(chunk).unwrap();
+        }
         let ready = s.fill_plaintext_nonblocking().unwrap();
         let mut byte = 0u8;
         // SAFETY: fd は `s` が持つ開いたソケット。1 バイトの有効なバッファへ、取り出さずに待たずに読む
