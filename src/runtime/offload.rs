@@ -123,7 +123,7 @@ const NET_THREADS: usize = 8;
 // 静的配信の塊の全部）が、それが終わるまで止まる。スレッドは最初の利用（か `warmup`）で作る。FS のプールと同じく
 // Landlock の中で動かす（ワーカーの要求の名前解決と通信を実行する）。
 static NET_POOL: Lazy<Arc<OffloadPool>> =
-    Lazy::new(|| OffloadPool::spawn("veil-net-wait", NET_THREADS, true));
+    Lazy::new(|| OffloadPool::spawn("veil-net-wait", NET_THREADS, false));
 
 /// 仕事を受けるプール
 #[derive(Clone, Copy, PartialEq, Eq)]
