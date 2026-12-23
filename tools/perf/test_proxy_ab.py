@@ -7,6 +7,7 @@
 import contextlib
 import io
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -487,6 +488,56 @@ class LittlesTest(unittest.TestCase):
         self.assertNotIn("warning", out)
         old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:19]))
         self.assertNotIn("in flight", old)
+
+
+class SyscountTest(unittest.TestCase):
+    """F-414: `--count` の共有ファイルの読み方・要求あたりの値・要約の表。"""
+
+    def image(self, rows):
+        v = [0] * (proxy_ab.SYSCOUNT_ROWS * proxy_ab.SYSCOUNT_COLS)
+        v[0] = len(rows)
+        for r, cells in enumerate(rows, 1):
+            for name, value in cells.items():
+                v[r * proxy_ab.SYSCOUNT_COLS + proxy_ab.SYSCOUNT_NAMES.index(name)] = value
+        return struct.pack(f"{len(v)}Q", *v)
+
+    def test_read_sums_the_thread_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "c"
+            path.write_bytes(self.image([{"sqe": 5, "recv_calls": 2}, {"sqe": 7, "epoll_ctl_eagain": 1}]))
+            got = dict(zip(proxy_ab.SYSCOUNT_NAMES, proxy_ab.read_syscount(path)))
+            self.assertEqual((got["sqe"], got["recv_calls"], got["epoll_ctl_eagain"], got["io_uring_enter"]), (12, 2, 1, 0))
+            path.write_bytes(b"short")
+            self.assertIsNone(proxy_ab.read_syscount(path))
+            self.assertIsNone(proxy_ab.read_syscount(Path(d) / "missing"))
+
+    def test_cells_never_report_zero_for_nothing_counted(self):
+        n = len(proxy_ab.SYSCOUNT_NAMES)
+        self.assertIsNone(proxy_ab.count_cells([1] * n, [1] * n, 100))
+        self.assertIsNone(proxy_ab.count_cells(None, [1] * n, 100))
+        self.assertIsNone(proxy_ab.count_cells([0] * n, [1] * n, 0))
+        cells = proxy_ab.count_cells([0] * n, [50] + [0] * (n - 1), 100)
+        self.assertEqual(cells[:2], ["0.5000", "0.0000"])
+
+    def test_library_loaded_looks_at_the_maps(self):
+        with open("/proc/self/maps") as f:
+            mapped = [x.split()[-1] for x in f if ".so" in x]
+        if not mapped:
+            self.skipTest("no shared library mapped")
+        self.assertTrue(proxy_ab.library_loaded(os.getpid(), mapped[0]))
+        self.assertFalse(proxy_ab.library_loaded(os.getpid(), "/nonexistent/syscount.so"))
+
+    def test_summary(self):
+        def count_row(target, **kw):
+            d = dict({k: "0.0000" for k in proxy_ab.SYSCOUNT_NAMES}, round=1, target=target, case="c1", reqs=100, errors=0)
+            d.update(kw)
+            return d
+        rows = [count_row("base", recv_calls="2.0000", sqe="4.0000"), count_row("new", recv_calls="3.0000", errors=2)]
+        out = run(tsv(rows, proxy_ab.COUNT_COLUMNS))
+        lines = {x[20:42].strip(): x[42:].split() for x in out.splitlines() if x.startswith("c1")}
+        self.assertEqual(lines, {"SQEs": ["4.0000", "0.0000", "0.0000"], "recv calls": ["2.0000", "3.0000", "1.5000"]})
+        self.assertIn("c1 (new) had 2 errors", out)
+        self.assertNotIn("base rps", out)
 
 
 if __name__ == "__main__":

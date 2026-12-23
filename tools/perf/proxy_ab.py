@@ -19,6 +19,8 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 区間は命令数と同じで、読むのは前後の 2 回だけ。読み方と数えない物は README。
 `littles`（F-414）は負荷の道具の「処理量 × 平均の応答時間」= 流れていた要求の数。new/base が 0.9〜1.1 の外の場合は
 `--summary` の末尾で知らせる（その場合の p99・サイクル・処理量はそのまま比べない）。
+`--count` は A/B の代わりに、場合ごと・側ごとに短く 1 回流して、要求あたりの io_uring_enter・SQE・socket の syscall の数を
+数える（`tools/perf/syscount.c` を `cc` でビルドして `LD_PRELOAD`。処理量は比べない。別のファイルに書く。F-414）。
 
 要求数は負荷ツール自身の数（wrk の `N requests in`、h2load の `succeeded`）で、rps × 指定の秒数の見積りではない（B-608）。
 
@@ -54,6 +56,7 @@ import re
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -68,6 +71,13 @@ COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts",
            "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched",
            "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req",
            "littles"]
+# `--count`（F-414）の共有ファイルの形（`tools/perf/syscount.c` と同じ）と、数える列
+SYSCOUNT_ROWS, SYSCOUNT_COLS = 256, 64
+SYSCOUNT_URING = ("io_uring_enter", "io_uring_wait", "io_uring_errors", "sqe")
+SYSCOUNT_KINDS = ("read", "readv", "recv", "recvmsg", "write", "writev", "send", "sendmsg", "epoll_wait", "epoll_ctl")
+SYSCOUNT_RESULTS = ("calls", "ok", "eagain")
+SYSCOUNT_NAMES = SYSCOUNT_URING + tuple(f"{k}_{r}" for k in SYSCOUNT_KINDS for r in SYSCOUNT_RESULTS)
+COUNT_COLUMNS = ["round", "target", "case", "reqs", "errors"] + list(SYSCOUNT_NAMES)
 # `littles` の new/base がこの外の場合は、流れていた要求の数が違う（F-414）
 LITTLES_RANGE = (0.9, 1.1)
 TIME_UNITS_US = {"us": 1, "ms": 1000, "s": 1000000, "m": 60000000}
@@ -888,6 +898,129 @@ def measure(args, binary, config, target, rnd, case, writer):
     print("\t".join(str(x) for x in row), flush=True)
 
 
+def build_syscount(out):
+    """`--count` の計数ライブラリを `out`（絶対パス）へビルドする。できなければ理由を出して終わる（F-414）。"""
+    cc = shutil.which("cc")
+    if not cc:
+        raise SystemExit("note: --count needs a C compiler and `cc` was not found; nothing was counted")
+    source = Path(__file__).resolve().parent / "syscount.c"
+    r = subprocess.run([cc, "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-o", str(out), str(source), "-ldl"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode:
+        raise SystemExit(f"note: building {source.name} failed; nothing was counted\n{r.stdout[-1500:]}")
+
+
+def library_loaded(pid, library):
+    """プロセスが `library` を読み込んでいるか（静的リンクのバイナリには `LD_PRELOAD` が効かない）。"""
+    try:
+        with open(f"/proc/{pid}/maps") as f:
+            return any(line.rstrip("\n").endswith(str(library)) for line in f)
+    except OSError:
+        return False
+
+
+def read_syscount(path):
+    """共有ファイルの全スレッドの合計（`SYSCOUNT_NAMES` の順）。読めなければ None。"""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(raw) != SYSCOUNT_ROWS * SYSCOUNT_COLS * 8:
+        return None
+    v = struct.unpack(f"{len(raw) // 8}Q", raw)
+    return [sum(v[r * SYSCOUNT_COLS + c] for r in range(1, SYSCOUNT_ROWS)) for c in range(len(SYSCOUNT_NAMES))]
+
+
+def count_cells(before, after, reqs):
+    """要求あたりの値の列。数えられていない（読めない・全部 0・要求が 0 件）なら None（0 を出さない）。"""
+    if before is None or after is None or not reqs:
+        return None
+    delta = [a - b for b, a in zip(before, after)]
+    if not any(delta):
+        return None
+    return [f"{d / reqs:.4f}" for d in delta]
+
+
+_noted_count = set()
+
+
+def note_no_count(reason):
+    """数えの表を出せない理由を 1 回だけ出す。"""
+    if reason not in _noted_count:
+        _noted_count.add(reason)
+        print(f"note: {reason}; no syscall counts for it", file=sys.stderr, flush=True)
+
+
+def measure_count(args, binary, library, config, target, rnd, case, writer):
+    """`--count` の 1 回（F-414）。処理量・命令数は取らない。"""
+    name, tool, url = case
+    addr = f"127.0.0.1:{CLEAR}"
+    if port_open(addr):
+        raise SystemExit(f"{addr} is already in use")
+    counter_file = config.parent / "syscount.bin"
+    counter_file.unlink(missing_ok=True)
+    extra = dict(args.side_env.get(target, {}), LD_PRELOAD=str(library), VEIL_SYSCOUNT_FILE=str(counter_file))
+    srv = subprocess.Popen(["taskset", "-c", args.server_cpus, binary, "-c", str(config)], env=dict(os.environ, **extra),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_port(addr, srv)
+        if is_l4(name):
+            wait_port(l4_addr(url), srv)
+        no_result = (0.0, 0.0, 1, 0, 0)
+        time.sleep(0.3)
+        port = h2_upstream_port(url)
+        if port:
+            probe_upstream(tool, url, config.parent / PROBE_LOG, port)
+        cmd, parse = load_cmd(args, name, tool, url, 1)
+        run_load(cmd, parse, no_result)
+        if not library_loaded(srv.pid, library):
+            note_no_count(f"the preload library was not loaded into the {target} server (a statically linked binary?)")
+            return
+        cmd, parse = load_cmd(args, name, tool, url, args.duration)
+        before = read_syscount(counter_file)
+        (_, _, errs, _, reqs), _, _ = run_load(cmd, parse, no_result)
+        after = read_syscount(counter_file)
+    finally:
+        stop(srv)
+        if args.access_log:
+            Path(args.access_log).unlink(missing_ok=True)
+    cells = count_cells(before, after, reqs)
+    if cells is None:
+        note_no_count(f"nothing was counted for {name} on the {target} side (no requests, or no call went through libc)")
+        return
+    row = [rnd, target, name, reqs, errs] + cells
+    writer.writerow(row)
+    print("\t".join(str(x) for x in row), flush=True)
+
+
+def summarize_syscounts(rows):
+    """`--count` の TSV の要約（要求あたりの中央値と new/base の比）。両側とも 0 の行は出さない。"""
+    names = list(dict.fromkeys(r["case"] for r in rows))
+    print("system calls per request (--count: preload library; median; ratio = new/base; do not read throughput from "
+          "these runs)")
+    print(f"{'case':<20}{'counter':<22}{'base':>12}{'new':>12}{'ratio':>10}")
+    labels = {"io_uring_wait": "io_uring_enter wait", "io_uring_errors": "io_uring_enter errors", "sqe": "SQEs"}
+    for name in names:
+        for key in SYSCOUNT_NAMES:
+            med = []
+            for t in ("base", "new"):
+                v = [x for x in (num(r.get(key)) for r in rows if r["case"] == name and r["target"] == t) if x is not None]
+                med.append(statistics.median(v) if v else None)
+            if not any(med):
+                continue
+            b, n = med
+            label = labels.get(key) or key.replace("_calls", " calls").replace("_ok", " ok").replace("_eagain", " EAGAIN")
+            cells = "".join(f"{'-':>12}" if v is None else f"{v:>12.4f}" for v in med)
+            ratio = f"{n / b:.4f}" if b and n is not None else "-"
+            print(f"{name:<20}{label:<22}{cells}{ratio:>10}")
+    errors = {}
+    for r in rows:
+        errors[r["case"], r["target"]] = errors.get((r["case"], r["target"]), 0) + int(r["errors"])
+    for (name, t), n in errors.items():
+        if n:
+            print(f"note: {name} ({t}) had {n} errors during the counted run")
+
+
 def num(value):
     """TSV の値を数にする。無い列・`-`・空は None（新しい列の無い古い TSV も読む）。"""
     try:
@@ -986,7 +1119,11 @@ def print_excluded(cut):
 
 def summarize(path, excluded_only=False):
     with open(path) as f:
-        all_rows = list(csv.DictReader(f, delimiter="\t"))
+        reader = csv.DictReader(f, delimiter="\t")
+        all_rows = list(reader)
+    if "sqe" in (reader.fieldnames or []):
+        summarize_syscounts(all_rows)
+        return
     names = list(dict.fromkeys(r["case"] for r in all_rows))
     rows, cut = split_rows(all_rows)
     if excluded_only:
@@ -1048,12 +1185,12 @@ def main():
                     help="extra environment variable for the --new server (repeatable)")
     ap.add_argument("--base-env", action="append", default=[], metavar="KEY=VALUE",
                     help="extra environment variable for the --base server (repeatable)")
-    ap.add_argument("--out", default="proxy_ab.tsv")
+    ap.add_argument("--out", help="the TSV to write (default proxy_ab.tsv; proxy_ab_count.tsv with --count)")
     ap.add_argument("--summary", help="print the medians of a TSV and exit (runs marked stretched are left out; B-677)")
     ap.add_argument("--excluded-only", action="store_true",
                     help="with --summary: list only the runs that were left out (stretched or with errors/timeouts)")
     ap.add_argument("--cases", default=".", help="regular expression over the case names")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--rounds", type=int, help="default 3; 1 with --count")
     ap.add_argument("--duration", type=int, default=5)
     ap.add_argument("--conns", type=int, default=128)
     ap.add_argument("--streams", type=int, default=10)
@@ -1105,12 +1242,17 @@ def main():
                          "h2_static_*, h1_static_* and h3_static_* cases (h3 needs --h3load)")
     ap.add_argument("--static-cache", action="store_true",
                     help="with --static: turn the content cache on for /s/ (all sizes fit) and name the cases *_cached")
+    ap.add_argument("--count", action="store_true",
+                    help="instead of the A/B, run each case once per side with a preload library (built from syscount.c with cc) "
+                         "and report io_uring_enter, SQEs and socket system calls per request; do not compare throughput")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the veil config and the load commands of the selected cases and exit (nothing is run)")
     args = ap.parse_args()
     if args.summary:
         summarize(args.summary, args.excluded_only)
         return
+    args.out = args.out or ("proxy_ab_count.tsv" if args.count else "proxy_ab.tsv")
+    args.rounds = args.rounds or (1 if args.count else 3)
     if args.static_cache and not args.static:
         ap.error("--static-cache needs --static")
     if not args.dry_run and (not args.base or not args.new):
@@ -1156,6 +1298,11 @@ def main():
         for port in (L4_CLEAR, L4_TLS):
             if port_open(f"127.0.0.1:{port}"):
                 raise SystemExit(f"127.0.0.1:{port} is already in use")
+    library = None
+    if args.count:
+        # 出力の横にビルドする（F-414）
+        library = Path(f"{args.out}.syscount.so").resolve()
+        build_syscount(library)
     failed = {}  # ケース名 → 上流の確かめに失敗した理由
     # kill で止められたときも finally で上流を止める
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1190,7 +1337,7 @@ def main():
                 wait_port(f"127.0.0.1:{TLS_UPSTREAM}", backend)
             with open(args.out, "w", newline="") as f:
                 writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-                writer.writerow(COLUMNS)
+                writer.writerow(COUNT_COLUMNS if args.count else COLUMNS)
                 for rnd in range(1, args.rounds + 1):
                     for i, case in enumerate(selected):
                         order = [("base", args.base), ("new", args.new)]
@@ -1200,7 +1347,10 @@ def main():
                             if case[0] in failed:
                                 break
                             try:
-                                measure(args, os.path.abspath(binary), config, target, rnd, case, writer)
+                                if args.count:
+                                    measure_count(args, os.path.abspath(binary), library, config, target, rnd, case, writer)
+                                else:
+                                    measure(args, os.path.abspath(binary), config, target, rnd, case, writer)
                             except ProbeError as e:
                                 failed[case[0]] = f"{target}: {e}"
                                 print(f"error: case {case[0]} failed ({failed[case[0]]})", file=sys.stderr, flush=True)
