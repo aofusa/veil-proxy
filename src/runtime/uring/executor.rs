@@ -1658,23 +1658,22 @@ fn make_waker(index: usize, generation: u32) -> Waker {
     unsafe { Waker::from_raw(raw) }
 }
 
-/// その場の最初の poll（[`spawn_body_and_poll`]）に渡す Waker の vtable（B-939）。データと起こし方は [`TASK_WAKER_VTABLE`] と同じで、
-/// 番地だけが「この poll は、ほかのタスクの poll の中で走っていることがある」の印になる（[`raw_io_turn_over`] が見る）。`clone` も
-/// この vtable を保つ。中身が違うので、2 つの `static` が 1 つの番地にまとめられることも無い
+/// その場の最初の poll（[`spawn_body_and_poll`]）に渡す Waker の vtable（B-939）。中身は [`TASK_WAKER_VTABLE`] と同じで、番地だけが
+/// 「この poll は、ほかのタスクの poll の中で走っていることがある」の印になる（[`raw_io_turn_over`] が見る）。
+///
+/// 印は、その poll の `cx` の Waker そのものだけに付く。`clone` は普段の Waker を返すので、待ちに保存した複製は次の poll の Waker と
+/// `will_wake` が真になる（印ごと複製すると、`tokio::waker` の包んだ Waker が次の poll で作り直しになり、要求ごとの確保とロックが増える）。
+///
+/// 2 つの `static` は別の物なので番地が違う。仮に同じ番地になっても、実行器が直接 poll するタスクでは [`raw_io_nested`] が偽
+/// （ほかに poll の途中のタスクは無い）なので、動きは同じ
 static INLINE_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-    inline_waker_clone,
+    task_waker_clone,
     task_waker_wake,
     task_waker_wake_by_ref,
     task_waker_drop,
 );
 
-// SAFETY: `task_waker_clone` と同じ。data は (index, generation) を埋め込んだ非ポインタ値で、参照カウントを持たないため
-// clone はビットコピー。
-unsafe fn inline_waker_clone(data: *const ()) -> RawWaker {
-    RawWaker::new(data, &INLINE_WAKER_VTABLE)
-}
-
-/// [`make_waker`] の、その場の最初の poll 用。次の poll の Waker とは `will_wake` が偽になる（待ちの登録し直しが 1 回増えるだけ）
+/// [`make_waker`] の、その場の最初の poll 用
 fn make_inline_waker(index: usize, generation: u32) -> Waker {
     let raw = RawWaker::new(pack_waker(index, generation), &INLINE_WAKER_VTABLE);
     // SAFETY: vtable は有効な関数ポインタを持ち、clone/wake/drop の契約を満たす。
@@ -2652,9 +2651,9 @@ mod executor_tests {
         });
     }
 
-    /// B-939: その場の最初の poll の Waker は、複製しても同じ印を保ち、起こす相手は同じ。次の poll は普段の Waker
+    /// B-939: その場の最初の poll の Waker だけが印を持ち、複製は普段の Waker（次の poll の Waker と同じ）。起こす相手は同じ
     #[test]
-    fn b939_the_inline_waker_keeps_its_mark_and_wakes_the_task() {
+    fn b939_a_copy_of_the_inline_waker_is_the_waker_of_the_next_poll() {
         init_executor();
         let polls = current_executor().block_on(async {
             let polls = Rc::new(Cell::new(0));
@@ -2667,19 +2666,21 @@ mod executor_tests {
                     let inline = std::ptr::eq(cx.waker().vtable(), &INLINE_WAKER_VTABLE);
                     assert_eq!(inline, seen.get() == 0);
                     seen.set(seen.get() + 1);
-                    if !inline {
+                    let mut kept = keep.borrow_mut();
+                    if let Some(kept) = &*kept {
+                        let kept: &Waker = kept;
+                        assert!(kept.will_wake(cx.waker()), "the copy is another waker");
                         return Poll::Ready(());
                     }
                     let copy = cx.waker().clone();
-                    assert!(copy.will_wake(cx.waker()));
-                    *keep.borrow_mut() = Some(copy);
+                    assert!(std::ptr::eq(copy.vtable(), &TASK_WAKER_VTABLE));
+                    *kept = Some(copy);
                     Poll::Pending
                 }))
             );
             yield_once().await;
             assert_eq!(polls.get(), 1);
-            let waker = stored.borrow_mut().take().unwrap();
-            waker.wake();
+            stored.borrow().as_ref().unwrap().wake_by_ref();
             yield_once().await;
             polls.get()
         });

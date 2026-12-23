@@ -429,4 +429,50 @@ mod tests {
         s.wake();
         assert_eq!(c.0.load(Ordering::SeqCst), 1);
     }
+
+    /// B-939: その場の最初の poll（`spawn_inline_with`）で待ったフューチャの次の poll は、包んだ Waker を作り直さない
+    /// （作り直すと、最初の poll で待つハンドラの要求ごとに `Arc` の確保とロックが 1 回ずつ増える）
+    #[test]
+    fn b939_the_poll_after_an_inline_poll_reuses_the_safe_waker() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::task::Poll;
+
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping b939_the_poll_after_an_inline_poll_reuses_the_safe_waker");
+            return;
+        }
+        crate::runtime::block_on(async {
+            // 複製を持ち続けるので、作り直した `Arc` が同じ番地に来ることは無い
+            let seen = Rc::new(RefCell::new(Vec::<Waker>::new()));
+            let keep = seen.clone();
+            let pool = crate::runtime::TaskPool::new();
+            let finished = pool.spawn_inline_with(move || {
+                WithSafeWaker::new(std::future::poll_fn(move |cx| {
+                    let mut seen = keep.borrow_mut();
+                    seen.push(cx.waker().clone());
+                    if seen.len() == 1 {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(())
+                }))
+            });
+            assert!(!finished);
+            for _ in 0..100 {
+                if seen.borrow().len() == 2 {
+                    break;
+                }
+                crate::runtime::yield_now().await;
+            }
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 2, "the second poll never came");
+            assert!(is_safe(&seen[0]));
+            assert!(
+                seen[0].will_wake(&seen[1]),
+                "the second poll wrapped the waker again"
+            );
+        });
+    }
 }
