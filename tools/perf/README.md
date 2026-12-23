@@ -490,6 +490,11 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
   - 数えるのは、暖機の後に開いた時点で在るスレッド全部（`inherit` 付き）。開いた後に作られてまだ動いているスレッドの分は読み取りに出ない
     ので、負荷の中でスレッドを足し続けるサーバの比較には向かない。
   - 古い TSV（新しい列の無いもの）も `--summary` で読める。
+- 命令数はユーザー空間だけ。核の側の変化は末尾の列で見る（F-413。区間は命令数と同じ。`--summary` は中央値と最小値の比の表を足す）。
+  `syscr_per_req`・`syscw_per_req` はサーバのプロセス（全スレッド。子プロセスは含まない）の `/proc/<pid>/io` で、read/write 系だけ。
+  `recv`・`send`・`recvmsg`・`sendmsg`・`splice`・`epoll_wait` や io_uring の操作は数えない = **見えない型が在る**（veil のソケットの
+  送受信の多くはここに出ない）。`vcsw_per_req`（待ちで眠った回数の目安）・`ivcsw_per_req` は全スレッドの文脈の切り替え
+  （区間の中で終わったスレッドの分は入らない）。`kinsn_per_req`（核の側の命令数）は `perf_event_paranoid` が 1 以下か特権があるときだけ。
 - 要求数は負荷ツール自身の数: wrk は `N requests in`、h2load・h3load は `requests: … N succeeded`（B-608）。rps × 指定の秒数の見積りだと、
   負荷が延びた回（接続が止まった回）の要求あたりの値が数倍に出る。`rps` の列は従来どおり（wrk は要求数 ÷ 設定の秒数。B-357）。
 - 小さな変更は、環境変数で前の処理に戻せる一時的なビルド（コミットしない）を 1 つ作り、`--base` と `--new` に同じバイナリを渡して

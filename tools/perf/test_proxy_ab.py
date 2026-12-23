@@ -21,7 +21,8 @@ def tsv(rows, columns=None):
     cols = columns or proxy_ab.COLUMNS
     default = {"rps": "1000", "p99_us": "0", "errors": "0", "wrk_timeouts": "0", "cpu_us_per_req": "5",
                "user_us_per_req": "4", "sys_us_per_req": "1", "insn_per_req": "-", "cycles_per_req": "-",
-               "elapsed_s": "5.02", "stretched": "0"}
+               "elapsed_s": "5.02", "stretched": "0", "syscr_per_req": "-", "syscw_per_req": "-", "vcsw_per_req": "-",
+               "ivcsw_per_req": "-", "kinsn_per_req": "-"}
     lines = ["\t".join(cols)]
     for r in rows:
         d = dict(default, **r)
@@ -335,6 +336,70 @@ class H2UpstreamTest(unittest.TestCase):
         self.assertIsNotNone(proxy_ab.check_probe(["HTTP/1.1 18083 200"], 18083))
         self.assertIsNotNone(proxy_ab.check_probe(["HTTP/2.0 18082 200"], 18083))
         self.assertIsNotNone(proxy_ab.check_probe(["HTTP/2.0 18083 404"], 18083))
+
+
+class KernelSideTest(unittest.TestCase):
+    """F-413: 核の側の費用の列と集計。"""
+
+    def test_new_columns_are_appended_after_the_old_ones(self):
+        self.assertEqual(proxy_ab.COLUMNS[13:], ["stretched", "syscr_per_req", "syscw_per_req", "vcsw_per_req",
+                                                 "ivcsw_per_req", "kinsn_per_req"])
+
+    def test_cells(self):
+        sw0 = {"1": (10, 1), "2": (5, 0)}
+        sw1 = {"1": (30, 2), "3": (4, 1)}  # 2 は区間の中で終わり、3 は作られた
+        self.assertEqual(proxy_ab.switch_delta(sw0, sw1), (24, 2))
+        self.assertEqual(proxy_ab.kernel_side_cells((10, 20), (30, 60), sw0, sw1, 100, 1100, 10.0),
+                         ["2.0000", "4.0000", "2.4000", "0.2000", "100"])
+        self.assertEqual(proxy_ab.kernel_side_cells(None, None, None, None, None, None, 10.0), ["-"] * 5)
+
+    def test_read_own_process(self):
+        before = proxy_ab.read_syscalls(os.getpid())
+        if before is None:
+            self.skipTest("/proc/self/io is not readable")
+        r, w = os.pipe()
+        try:
+            for _ in range(100):
+                os.write(w, b"x")
+                os.read(r, 1)
+        finally:
+            os.close(r)
+            os.close(w)
+        after = proxy_ab.read_syscalls(os.getpid())
+        self.assertGreaterEqual(after[0] - before[0], 100)
+        self.assertGreaterEqual(after[1] - before[1], 100)
+        switches = proxy_ab.read_switches(os.getpid())
+        self.assertIn(str(os.getpid()), switches)
+
+    def test_missing_process_is_noted_once(self):
+        proxy_ab._noted_proc.clear()
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            for _ in range(2):
+                self.assertIsNone(proxy_ab.read_syscalls(2 ** 22 + 12345))
+                self.assertIsNone(proxy_ab.read_switches(2 ** 22 + 12345))
+        self.assertEqual(buf.getvalue().count("note:"), 2)
+
+    def test_summary_tables(self):
+        rows = [row(1, "base", syscr_per_req="2.0", syscw_per_req="0", vcsw_per_req="0.5"),
+                row(1, "new", syscr_per_req="3.0", syscw_per_req="1", vcsw_per_req="0.5")]
+        out = run(tsv(rows))
+        self.assertIn("read-family syscalls (syscr) per request", out)
+        self.assertIn("1.5000", out)
+        self.assertIn("voluntary context switches per request", out)
+        self.assertNotIn("kernel-side instructions", out)  # 値の無い列は表ごと出さない
+        line = [x for x in out.split("(syscw)")[1].splitlines() if x.startswith("c1")][0]
+        self.assertEqual(line.split()[3:5], ["-", "-"])  # 分母が 0
+
+    def test_summary_kinsn_table(self):
+        out = run(tsv([row(1, "base", kinsn_per_req="1000"), row(1, "new", kinsn_per_req="1100")]))
+        self.assertIn("kernel-side instructions per request", out)
+        self.assertIn("1.1000", out)
+
+    def test_old_tsv_without_the_columns(self):
+        out = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:14]))
+        self.assertIn("base rps", out)
+        self.assertNotIn("per request", out)
 
 
 if __name__ == "__main__":
