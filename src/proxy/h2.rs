@@ -4143,9 +4143,6 @@ where
         dropped += before - heap.len();
         if let Some(parsed) = parse_http_response(&heap) {
             // 101 以外の 1xx は上で捨て切っている。残った 200 未満（101）は中継しない
-            if parsed.status_code < 200 {
-                return Err(502);
-            }
             return Ok((heap, parsed));
         }
         if dropped > MAX_INTERIM_TOTAL
@@ -4368,7 +4365,7 @@ where
     };
 
     // B-884: 200 未満は最終の応答にしない（1xx は読み捨て、101 は 502。最終の応答はこの比べ 1 つで通る）
-    let (data, parsed) = if parsed.status_code < 200 {
+    let (data, parsed) = if parsed.status_code < 200 && parsed.status_code != 101 {
         let head = data.as_slice().to_vec();
         // 元のプールのバッファは、本文の中継の間まで握らずにここで返す
         drop(data);
