@@ -263,11 +263,6 @@ impl KtlsServerStream {
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
                     // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
-                    if self.drained_buffer.len()
-                        > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
-                    {
-                        return Ok(true);
-                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(!self.drained_buffer.is_empty() || close_notify);
@@ -533,11 +528,6 @@ impl KtlsClientStream {
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
                     // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
-                    if self.drained_buffer.len()
-                        > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
-                    {
-                        return Ok(true);
-                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(!self.drained_buffer.is_empty() || self.close_notify);
