@@ -304,13 +304,13 @@ fn count(m: &BTreeMap<u16, usize>, k: u16) -> usize {
     m.get(&k).copied().unwrap_or(0)
 }
 
-/// 上限を守るクライアント（既定の上限）: 全部のストリームが応答で終わる
+/// 上限を守るクライアント（上限 100）: 全部のストリームが応答で終わる
 #[test]
 fn b863_h2_honouring_the_stream_limit_finishes_all_4mib_requests() {
     let _serial = serial();
     let seen = scenario(
-        "honour/default/4MiB",
-        None,
+        "honour/100/4MiB",
+        Some(100),
         Client::Honour,
         "/file/four.bin",
         4 * MIB,
@@ -324,18 +324,19 @@ fn b863_h2_honouring_the_stream_limit_finishes_all_4mib_requests() {
     assert!(count(&seen.status, 200) >= 64, "{seen:?}");
 }
 
-/// 上限を守らないクライアント（既定の上限）: 超えた分は REFUSED_STREAM で断られる
+/// 上限を守らないクライアント（上限 100）: 超えた分は REFUSED_STREAM で断られる
 #[test]
 fn b863_h2_streams_over_the_limit_are_refused() {
     let _serial = serial();
     let seen = scenario(
-        "all-at-once/default/4MiB",
-        None,
+        "all-at-once/100/4MiB",
+        Some(100),
         Client::AllAtOnce,
         "/file/four.bin",
         4 * MIB,
     );
-    let over = TOTAL - seen.advertised_streams as usize;
+    assert_eq!(seen.advertised_streams, 100, "{seen:?}");
+    let over = TOTAL - 100;
     assert_eq!(seen.rst.get(&7).copied(), Some(over), "{seen:?}");
 }
 
