@@ -2,8 +2,12 @@
 //!
 //! 中身・範囲・条件付き・HEAD・事前圧縮・その場の圧縮が丸ごと読む経路と同じ応答になること、途中で縮んだファイル・読まない
 //! クライアントの扱い、持つメモリがストリームの数に比例しないこと、同じ接続のほかの応答が進むことを確かめる（メモリと枠は `b893_static_large_file_tests`）。
+//!
+//! 全 unix で回す。veil の `/proc` を読む試験と確かめだけは Linux に限る。
 
-use super::b893_static_large_file_tests::*;
+#[cfg(target_os = "linux")]
+use super::b893_static_large_file_tests::rss;
+use super::h2_raw_client::*;
 use super::standalone::parity::*;
 use super::standalone::*;
 use std::path::Path;
@@ -324,6 +328,7 @@ fn f408_truncated_file_resets_the_stream() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// veil が `name` を開いている fd の数
 fn open_fds(veil: &VeilProcess, name: &str) -> usize {
     std::fs::read_dir(format!("/proc/{}/fd", veil.pid()))
@@ -334,6 +339,7 @@ fn open_fds(veil: &VeilProcess, name: &str) -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_fds(veil: &VeilProcess, want: usize, limit: Duration) {
     let since = Instant::now();
     loop {
@@ -350,6 +356,7 @@ fn wait_fds(veil: &VeilProcess, want: usize, limit: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// 読まないクライアント: 切断すればすぐ、つないだままでも送れない状態の期限（30 秒）で、ストリームと fd が片付く
 #[test]
 fn f408_non_reading_client_releases_streams_and_fds() {
@@ -462,6 +469,7 @@ fn f408_other_responses_progress_during_a_large_download() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// 1 接続で `streams` 本が `held.bin` を求め、接続のウィンドウを少しずつ返す間の RSS の増え（最大）
 fn growth_with_held_streams(streams: u32) -> u64 {
     let dir = tempfile::tempdir().unwrap();
@@ -494,6 +502,7 @@ fn growth_with_held_streams(streams: u32) -> u64 {
     peak.saturating_sub(before)
 }
 
+#[cfg(target_os = "linux")]
 /// 1 接続が持つメモリは、止まっている静的配信の数に比例しない
 #[test]
 fn f408_held_streams_do_not_hold_file_contents() {
@@ -513,6 +522,7 @@ fn f408_held_streams_do_not_hold_file_contents() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// 許しを待っているストリームをクライアントがリセットすると、すぐ片付く（接続とほかのストリームはそのまま）
 #[test]
 fn f408_reset_of_waiting_streams_releases_fds() {
@@ -549,6 +559,7 @@ fn f408_reset_of_waiting_streams_releases_fds() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// veil が使った CPU 時間（クロックの刻みの数。`/proc/<pid>/stat` の utime + stime）
 fn cpu_ticks(pid: i32) -> u64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -591,6 +602,8 @@ fn f408_one_byte_windows_deliver_the_right_bytes() {
             veil.log()
         );
         if got.len() == allowed {
+            // CPU 時間は `/proc` から読む
+            #[cfg(target_os = "linux")]
             if allowed == STEPS {
                 let before = cpu_ticks(veil.pid());
                 std::thread::sleep(Duration::from_secs(2));
