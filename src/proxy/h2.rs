@@ -6200,6 +6200,8 @@ where
 
     // ヘッダ送出。
     // 書けなければ 502。上流が読まずに打ち切ったときは、本文の打ち切りと同じく 504（上流の失敗に数える。B-886）
+    // 期限は `write_all` 全体に掛かる（部分書き込みで数え直さない）。見出しで打ち切ったときは、本文の打ち切りと違い、
+    // 上流の早い応答は読まずに 504 を返す
     let failed = match stall.bound(backend.write_all(request)).await {
         Some((res, returned_request)) => {
             request_buf_put(returned_request);

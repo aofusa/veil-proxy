@@ -47,7 +47,7 @@ fn serve(s: &mut dyn ReadWrite, raw: TcpStream, answered: Answered, closed: Clos
     let mut head = Vec::new();
     let mut one = [0u8; 1];
     let mut stop_at_line = false;
-    while !head.ends_with(b"\r\n\r\n") && !(stop_at_line && head.ends_with(b"\r\n")) {
+    while !(head.ends_with(b"\r\n\r\n") || (stop_at_line && head.ends_with(b"\r\n"))) {
         stop_at_line = stop_at_line || head.ends_with(b"-head ");
         match s.read(&mut one) {
             Ok(1) => head.push(one[0]),

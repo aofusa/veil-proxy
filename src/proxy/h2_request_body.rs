@@ -14,7 +14,10 @@ use super::*;
 /// 書き込みが待ち始めてからの時間を見て、残りで張り直す（`src/l4/tls_relay.rs` の `relay` と同じ）。その場で終わる
 /// 書き込みは時計もタイマーも触らない。待った書き込みは、poll ごとに粗い時計を読んで比べるだけで、満了の時刻より前は
 /// タイマーを poll しない（`Sleep::poll` は poll のたびに Waker を複製して登録し直す）。タイマーに登録した Waker は
-/// 張り直しまで使い続けるので、1 つの `UploadStall` は Waker が変わらない 1 つのタスクからだけ使う
+/// 張り直しまで使い続けるので、1 つの `UploadStall` は Waker が変わらない 1 つのタスクからだけ使う。
+///
+/// 期限を数え直すのは [`bound`](Self::bound) に渡した Future が終わったときだけで、その中の途中の進みでは数え直さない。
+/// 見出しの `write_all` 全体と、ユーザー空間の TLS の `write` 1 回（最大 約 64 KiB）は、30 秒で終わらなければ打ち切る
 #[cfg(feature = "http2")]
 #[derive(Default)]
 pub(super) struct UploadStall {
@@ -77,7 +80,11 @@ impl UploadStall {
                 Some(rest) if !rest.is_zero() => {
                     self.sleep = Some((crate::runtime::time::sleep(rest), now + rest))
                 }
-                _ => return std::task::Poll::Ready(()),
+                _ => {
+                    // 使い切った `Sleep` は残さない（poll し直すと起こされないまま `Pending` になる）
+                    self.sleep = None;
+                    return std::task::Poll::Ready(());
+                }
             }
         }
     }

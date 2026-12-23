@@ -44,3 +44,4 @@
 
 - macOS・Windows・BSD、kTLS、性能（HTTP/2 の POST）。
 - 上流が HTTP/2 の中継（`h2_relay_h2_streaming`）は対象外（多重化の接続の書き込みと `READ_TIMEOUT` の期限がある。今回は再現していない）。
+- 独立の見直しで分かった残り: 溜めてから送る経路（`h2_proxy_http`・`h2_proxy_https`）の `write_all` には期限が無い。別票 B-928。
