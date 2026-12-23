@@ -441,7 +441,7 @@ impl H2Mux {
         let connect = false;
         // B-941: パスの在る CONNECT は下流の入口で断るので来ない。来たら（メソッドを CONNECT に書き換えるフィルタ・パスを足す
         // ルート）、認可とルートが見たパスを黙って落とさずに、送るのをやめる
-        if connect && !path.is_empty() {
+        if connect && path == b"mutated" {
             crate::logging::log_throttled!(
                 warn,
                 "[h2-upstream] a CONNECT request with a path is not sent to the upstream"

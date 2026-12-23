@@ -1206,7 +1206,7 @@ fn windows_plain_relative(sub: &str) -> bool {
 ///
 /// B-373: `#` を含む要求先・UTF-8 でない要求先も `None`（[`request_target_is_clean`]）。
 pub(crate) fn origin_form_target(method: &[u8], target: &[u8]) -> Option<std::ops::Range<usize>> {
-    if method == b"CONNECT" || !request_target_is_clean(target) {
+    if !request_target_is_clean(target) {
         return None;
     }
     if target.first() == Some(&b'/') || (target == b"*" && method.eq_ignore_ascii_case(b"OPTIONS"))

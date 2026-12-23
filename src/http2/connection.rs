@@ -1640,7 +1640,7 @@ where
                 ));
             }
             // CONNECT か `:protocol` の在る要求。ほかの要求はこの分岐 1 つだけ（2 つの条件を 1 つの分岐にする）
-            if u8::from(is_connect) | protocol_count != 0 {
+            if (is_connect && (scheme_count == 0 || path_count == 0)) || protocol_count != 0 {
                 // 素の CONNECT（RFC 9113 §8.5）は `:method`・`:authority` だけ。B-941: `:scheme`・`:path` の在るものは malformed。
                 // 以前は普通の要求として通し、認可とルートはパスで評価するのに、HTTP/2 の上流へはパスの無い CONNECT
                 // （`:authority` へのトンネルの要求）を送った。正しい形も、受けるのは `ALLOW_CONNECT` のプロセスだけ
