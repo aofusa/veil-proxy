@@ -1,7 +1,13 @@
 //! B-816: ユーザー空間の TLS の HTTP/2 で、相手が途切れずに送る間、同じワーカーのほかの接続が進むこと。
 //!
-//! 接続 A に大量のレコードを届け（暗号化は先に済ませてから書くので、送る側は veil の受信より速い）、その間、同じ
-//! リスナーの別の接続 B（HTTP/1.1 の小さな GET）の 1 本ごとの所要時間を測る。ワーカーはリスナーごとに 1 本。
+//! 接続 A に大量のレコード・フレームを届け（送る側は veil の受信より速い）、その間、同じリスナーの別の接続 B
+//! （HTTP/1.1 の小さな GET）の 1 本ごとの所要時間を測る。ワーカーはリスナーごとに 1 本。
+//!
+//! B-879: 遅いホストでも試験の準備や送信が veil の期限（本文・応答の待ち 30 秒など）と競らないように、
+//! - 読み捨てられるフレームを流す筋書きは、フレームを 16 KiB のレコードに詰め、送りながら暗号化して、数でなく時間
+//!   （[`FLOOD_FOR`]）で止める
+//! - レコードの数が要点の筋書きは、先に暗号化する。要求の見出しと本文の間に暗号化の時間が挟まるので、試験の veil の
+//!   本文の期限を長くする
 //!
 //! - サーバの側の輪（`proxy/h2.rs`）: クライアントが、溜める経路のルートへ大きな本文を送り続ける／無視されるフレーム
 //!   （未知の種別）を送り続ける
@@ -19,7 +25,7 @@ use std::time::{Duration, Instant};
 
 /// TLS のレコード 1 つ（フレーム 1 つ）の中身の大きさ
 const PAYLOAD: usize = 32;
-/// 送り続けるレコードの数
+/// 先に暗号化して送り続ける筋書きのレコードの数
 const RECORDS: usize = 3_000_000;
 /// B の 1 本がこれを超えて待たされたら、ワーカーが譲っていない（譲らなければ、B は A の送信の間ずっと = [`MIN_FLOOD`] より
 /// 長く待つ）。譲っていても、実行器がイベントを見るのはタスクの poll 61 回ごとなので、debug のビルドでは B が 0.3〜0.6 秒
@@ -27,6 +33,16 @@ const RECORDS: usize = 3_000_000;
 const STALL: Duration = Duration::from_secs(2);
 /// 送り続ける時間がこれより短いと、待たされないことを確かめたことにならない
 const MIN_FLOOD: Duration = Duration::from_millis(2500);
+
+/// 読み捨てられるフレームを送りながら暗号化して流す時間（[`MIN_FLOOD`] より長く、その半分が [`STALL`] より長い）
+const FLOOD_FOR: Duration = Duration::from_secs(6);
+
+/// `B816` の行に添える送り手の側の値（試験は 1 本ずつなので 1 つでよい）
+static NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn note(text: String) {
+    *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
 
 /// このファイルの試験は 1 本ずつ回す（どれも数百 MB〜数 GB を流すので、並べると互いの遅れが B の所要時間に乗る）
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -51,6 +67,32 @@ fn encrypt_records<D>(conn: &mut rustls::ConnectionCommon<D>, one: &[u8]) -> Vec
         }
     }
     out
+}
+
+/// 未知の種別の小さいフレームを 16 KiB の TLS のレコードに詰め、送りながら暗号化して [`FLOOD_FOR`] の間流す
+/// （受けた側は読み捨てる。前もって暗号化しないので、遅いホストでも送らない時間ができない）
+fn flood_ignored_frames<D>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut TcpStream,
+) -> std::io::Result<()> {
+    let mut one = Vec::new();
+    frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]);
+    let per_record = 16 * 1024 / one.len();
+    let record = one.repeat(per_record);
+    let mut records = 0;
+    let start = Instant::now();
+    while start.elapsed() < FLOOD_FOR {
+        conn.writer().write_all(&record)?;
+        while conn.wants_write() {
+            conn.write_tls(sock)?;
+        }
+        records += 1;
+    }
+    note(format!(
+        "encrypted while sending: {records} records, {} frames",
+        records * per_record
+    ));
+    Ok(())
 }
 
 /// 届くものを読み捨てる（相手の書き込みが止まらないように）。veil が接続を閉じたら終わる
@@ -211,11 +253,12 @@ fn measure_within(
     let (base_med, base_max, base_n) = median_max(base);
     let (med, max, n) = median_max(during);
     let flood_time = w.end - w.start;
+    let note = std::mem::take(&mut *NOTE.lock().unwrap_or_else(|e| e.into_inner()));
     // libtest が捕まえないように標準エラーへ直接書く（緑の実行でも値が残る）
     let _ = writeln!(
         std::io::stderr().lock(),
         "B816 {label} [{}]: flood {flood_time:?} ({:?}); B without A: median {base_med:?} max {base_max:?} n={base_n}; \
-         B during A: median {med:?} max {max:?} n={n}",
+         B during A: median {med:?} max {max:?} n={n}; {note}",
         if cfg!(feature = "epoll") { "epoll" } else { "default backend" },
         w.result.as_ref().map_err(|e| e.to_string()),
     );
@@ -304,6 +347,8 @@ status = 200
 body = "sink"
 [route.security]
 max_request_body_size = 1000000000
+# B-879: 見出しを送った後の、本文の暗号化の時間（遅いホストで 30 秒超）を本文の期限に掛けない
+client_body_timeout_secs = 600
 
 [[route]]
 [route.conditions]
@@ -334,6 +379,7 @@ type = "Proxy"
 url = "http://127.0.0.1:{port}"
 [route.security]
 max_request_body_size = 1000000000
+client_body_timeout_secs = 600
 "#
         ));
     }
@@ -406,7 +452,7 @@ fn server_side(label: &str, kind: Upload) {
             );
             frame(&mut one, 0, 0, 1, &[b'x'; PAYLOAD]);
         }
-        Upload::H2Ignored => frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]),
+        Upload::H2Ignored => {}
         Upload::H1Sink | Upload::H1Proxy => {
             let path = if matches!(kind, Upload::H1Sink) {
                 "/sink"
@@ -421,13 +467,25 @@ fn server_side(label: &str, kind: Upload) {
         }
     }
     send_tls(&mut conn, &mut sock, &hello);
-    let cipher = encrypt_records(&mut conn, &one);
+    // 読み捨てられるフレームは送りながら暗号化する（`one` は空のまま）。ほかはレコードの数が要点なので先に暗号化する
+    let cipher = (!matches!(kind, Upload::H2Ignored)).then(|| {
+        let at = Instant::now();
+        let cipher = encrypt_records(&mut conn, &one);
+        note(format!(
+            "encrypted before sending in {:?}: {RECORDS} records",
+            at.elapsed()
+        ));
+        cipher
+    });
     let done = Arc::new(AtomicBool::new(false));
     let reader = drain(sock.try_clone().unwrap(), done);
 
     measure(label, &veil, ProbeOn::Tls(ports.tls), || {
         let start = Instant::now();
-        let result = sock.write_all(&cipher);
+        let result = match &cipher {
+            Some(cipher) => sock.write_all(cipher),
+            None => flood_ignored_frames(&mut conn, &mut sock),
+        };
         // 書き終えた時刻は veil が読み終えた時刻ではない（Windows のループバックは書いた全部をすぐ受け取る）。送る向きを
         // 閉じ、veil が最後まで読んで接続を閉じるまでを区間にする
         let _ = sock.shutdown(std::net::Shutdown::Write);
@@ -555,8 +613,8 @@ fn b816_download_h2_file_does_not_starve_the_worker() {
     download("download/h2-file", "/file/big.bin", true, 32, 60);
 }
 
-/// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、未知の種別のフレーム [`RECORDS`] 個、END_STREAM の
-/// DATA を送る。送り続けた区間を `tx` へ返す
+/// TLS の HTTP/2 の上流。要求の HEADERS を受けたら、応答の HEADERS、[`FLOOD_FOR`] の間の未知の種別のフレーム、
+/// END_STREAM の DATA を送る。送り続けた区間を `tx` へ返す
 fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>) -> u16 {
     fn next(s: &mut impl Read) -> std::io::Result<u8> {
         let mut h = [0u8; 9];
@@ -588,19 +646,18 @@ fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>
                 frame(&mut out, 1, 0x4, 1, b"\x88");
                 s.write_all(&out)?;
                 s.flush()?;
-                let mut one = Vec::new();
-                frame(&mut one, 0xfa, 0, 0, &[b'x'; PAYLOAD]);
-                let mut cipher = encrypt_records(&mut s.conn, &one);
-                out.clear();
-                frame(&mut out, 0, 1, 1, b"ok");
-                s.conn.writer().write_all(&out)?;
-                while s.conn.wants_write() {
-                    s.conn.write_tls(&mut cipher)?;
-                }
                 let done = Arc::new(AtomicBool::new(false));
                 drain(s.sock.try_clone()?, done.clone());
                 let start = Instant::now();
-                let result = s.sock.write_all(&cipher);
+                let result = flood_ignored_frames(&mut s.conn, &mut s.sock).and_then(|()| {
+                    out.clear();
+                    frame(&mut out, 0, 1, 1, b"ok");
+                    s.conn.writer().write_all(&out)?;
+                    while s.conn.wants_write() {
+                        s.conn.write_tls(&mut s.sock)?;
+                    }
+                    Ok(())
+                });
                 let _ = tx.send(Window {
                     start,
                     end: Instant::now(),
@@ -668,10 +725,20 @@ upstream = "flood"
             }
         },
     );
+    // 応答が最後まで届いたこと（途中で切られれば、最後の DATA の `ok` も正しい終わりも来ない）
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let expected = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        "2\r\nok\r\n0\r\n\r\n"
+    } else {
+        "ok"
+    };
     assert!(
-        raw.starts_with(b"HTTP/1.1 200"),
-        "{}\n{}",
-        String::from_utf8_lossy(&raw),
+        head.starts_with("HTTP/1.1 200") && body == expected,
+        "{text}\n{}",
         veil.log()
     );
 }
