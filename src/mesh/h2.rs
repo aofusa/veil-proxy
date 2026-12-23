@@ -2166,4 +2166,158 @@ mod tests {
         assert_eq!(lines[0], ["200 11", "200 0"]);
         assert_eq!(lines[1], ["204 0", "204 0"]);
     }
+
+    /// 拡張 CONNECT（RFC 8441）の WebSocket の要求
+    const WS_ADMIN: testing::Fields = &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"http"),
+        (b":path", b"/admin/ws"),
+        (b":authority", b"svc"),
+    ];
+    const GET_ADMIN: testing::Fields = &[
+        (b":method", b"GET"),
+        (b":scheme", b"http"),
+        (b":path", b"/admin/ws"),
+        (b":authority", b"svc"),
+    ];
+
+    /// B-920: メッシュは SETTINGS_ENABLE_CONNECT_PROTOCOL を広告せず、`:protocol` 付きの CONNECT をストリームの
+    /// PROTOCOL_ERROR で断る（RFC 8441 §3。認可・ルートの前。同じ接続の次の要求は続く）。メッシュの起動（Envoy・Linkerd）は
+    /// TOML の `[http2]` を読まず、`RuntimeConfig::default()` をそのまま使う
+    #[test]
+    fn b920_extended_connect_is_refused_before_routing() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        assert!(
+            !crate::config::RuntimeConfig::default()
+                .http2_config
+                .enable_connect_protocol
+        );
+        // どの要求にも 200 を返すルート（要求の処理まで届けば 200 になる）
+        let m = testing::mesh(Opts {
+            direct: Some((200, DIRECT_BODY)),
+            ..Opts::default()
+        });
+        crate::runtime::block_on(async move {
+            // トンネルのクライアントは END_STREAM を付けない。付いた形も同じに断る
+            let r = testing::h2_raw(
+                &m.ctx,
+                None,
+                &[(WS_ADMIN, false), (WS_ADMIN, true), (GET_ADMIN, true)],
+            )
+            .await;
+            assert!(!r.connect_protocol, "{r:?}");
+            let refused = Err(crate::http2::Http2ErrorCode::ProtocolError as u32);
+            assert_eq!(r.results, [refused, refused, Ok(200)]);
+            m
+        });
+    }
+
+    /// 1 本だけ受け、要求のヘッダを渡して 200 を返す上流
+    fn recording_upstream() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            while memchr::memmem::find(&buf, b"\r\n\r\n").is_none() {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_ascii_lowercase());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        });
+        (addr, rx)
+    }
+
+    /// B-920 の観測: **もし**メッシュが拡張 CONNECT を広告したら（今の起動では起きない）どう扱うか。`:path` は認可（パスの
+    /// 規則）にもルートの選択にも渡るが、`:protocol` は読まれず、(1) メソッドは CONNECT に見えるので、GET とパスで絞る拒否
+    /// （HTTP/1.1 の WebSocket と、拡張 CONNECT を GET + Upgrade に直してから認可する Envoy では効く）が効かず、(2) HTTP/1.1 の
+    /// 上流へは Upgrade でなく `CONNECT <path>` が届く。広告を有効にする前に、この 2 つを直す（この試験を書き換える）
+    #[test]
+    fn b920_what_an_advertised_extended_connect_would_do() {
+        use crate::mesh::model::*;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let admin = || {
+            RbacPermission::Path(StringMatcher {
+                pattern: StrMatch::Prefix("/admin".into()),
+                ignore_case: false,
+            })
+        };
+        let deny = |p: RbacPermission| {
+            vec![HttpFilterCfg::Rbac(Arc::new(RbacCfg {
+                action: RbacAction::Deny,
+                policies: vec![(
+                    "p".into(),
+                    RbacPolicy {
+                        permissions: vec![p],
+                        principals: vec![RbacPrincipal::Any],
+                    },
+                )],
+                shadow: false,
+            }))]
+        };
+        let get = RbacPermission::Header(HeaderMatch {
+            name: ":method".into(),
+            kind: HeaderMatchKind::Str(StringMatcher::exact("GET")),
+            invert: false,
+            treat_missing_as_empty: false,
+        });
+        let (addr, seen) = recording_upstream();
+        let by_path = testing::mesh(Opts {
+            filters: deny(admin()),
+            ..Opts::default()
+        });
+        let by_get_and_path = testing::mesh(Opts {
+            filters: deny(RbacPermission::And(vec![get, admin()])),
+            upstream: Some(addr),
+            ..Opts::default()
+        });
+        let mut other_route = testing::mesh(Opts::default());
+        {
+            let ctx = Arc::get_mut(&mut other_route.ctx).unwrap();
+            let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+            let RouteRef::Inline(t) = &mut hcm.routes else {
+                unreachable!()
+            };
+            Arc::get_mut(t).unwrap().vhosts[0].routes[0].path = PathMatch::Prefix("/ok".into());
+        }
+        crate::runtime::block_on(async move {
+            let on = || {
+                Some(crate::http2::Http2Settings {
+                    enable_connect_protocol: true,
+                    ..Default::default()
+                })
+            };
+            let r = testing::h2_raw(&by_path.ctx, on(), &[(WS_ADMIN, true)]).await;
+            assert!(r.connect_protocol, "{r:?}");
+            assert_eq!(r.results, [Ok(403)], "a path rule");
+            let r = testing::h2_raw(&other_route.ctx, on(), &[(WS_ADMIN, true)]).await;
+            assert_eq!(r.results, [Ok(404)], "the route is selected by the path");
+            let r = testing::h2_raw(
+                &by_get_and_path.ctx,
+                on(),
+                &[(GET_ADMIN, true), (WS_ADMIN, true)],
+            )
+            .await;
+            assert_eq!(r.results, [Ok(403), Ok(200)], "a GET + path rule");
+            (by_path, other_route, by_get_and_path)
+        });
+        let head = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(head.starts_with("connect /admin/ws http/1.1\r\n"), "{head}");
+        assert!(!head.contains("\r\nupgrade:"), "{head}");
+        assert!(!head.contains("websocket"), "{head}");
+    }
 }

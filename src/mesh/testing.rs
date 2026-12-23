@@ -971,3 +971,146 @@ fn raw_h2_exchange(
         }
     }
 }
+
+/// 要求のヘッダの並び（擬似ヘッダを含む。書いた順に送る）
+pub(crate) type Fields = &'static [(&'static [u8], &'static [u8])];
+
+/// [`h2_raw`] の結果
+#[derive(Debug, Default)]
+pub(crate) struct H2Raw {
+    /// メッシュの SETTINGS が ENABLE_CONNECT_PROTOCOL（0x8）を 1 で広告した
+    pub(crate) connect_protocol: bool,
+    /// 要求ごとの結果（送った順）: `Ok` は応答のステータス、`Err` は RST_STREAM のエラーコード
+    pub(crate) results: Vec<Result<u16, u32>>,
+}
+
+/// HTTP/2 の接続を 1 本張ってメッシュへ要求（擬似ヘッダも自分で決めたヘッダの並びと、END_STREAM を付けるか）を順に
+/// まとめて送り、全部の結果（応答の HEADERS か RST_STREAM）を返す。`settings` が `None` なら製品の入口（`super::h2::serve`）、
+/// `Some` ならその設定で同じ処理をする（製品の入口は設定を選べない）
+pub(crate) async fn h2_raw(
+    ctx: &Arc<ConnCtx>,
+    settings: Option<crate::http2::Http2Settings>,
+    reqs: &'static [(Fields, bool)],
+) -> H2Raw {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (d, ctx) = (done.clone(), ctx.clone());
+    crate::runtime::spawn(async move {
+        match settings {
+            None => super::h2::serve(rt(s), Vec::new(), ctx).await,
+            Some(st) => {
+                let mut conn =
+                    crate::http2::Http2Connection::new_with_initial_buffer(rt(s), st, Vec::new());
+                conn.handshake().await.expect("the HTTP/2 handshake");
+                let mut metric = crate::metrics::ActiveConnectionMetric::new(false);
+                let client = crate::proxy::H2ClientConn::new("127.0.0.1", ctx.peer, conn.raw_fd());
+                let svc = super::h2::MeshH2Service {
+                    ctx: std::cell::RefCell::new(ctx),
+                };
+                let _ = crate::proxy::handle_http2_requests_with(
+                    &mut conn,
+                    client.client(),
+                    &mut metric,
+                    None,
+                    &svc,
+                )
+                .await;
+            }
+        }
+        d.set(true);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(raw_h2_requests(c, reqs));
+    });
+    let r = loop {
+        match rx.try_recv() {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                crate::runtime::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("the HTTP/2 client thread ended without a result")
+            }
+        }
+    };
+    wait_done(&done).await;
+    r.unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`h2_raw`] のクライアント（ブロックするソケット。10 秒読めなければ誤り）
+fn raw_h2_requests(mut s: std::net::TcpStream, reqs: &[(Fields, bool)]) -> Result<H2Raw, String> {
+    use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
+    use crate::http2::hpack::{HpackDecoder, HpackEncoder};
+    use crate::http2::settings::defaults;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let dec = FrameDecoder::new(1 << 20);
+    let mut hdec = HpackDecoder::new(4096);
+    let mut henc = HpackEncoder::new(4096);
+    let mut out = defaults::CONNECTION_PREFACE.to_vec();
+    out.extend_from_slice(&enc.encode_settings(&[], false));
+    for (i, (fields, end)) in reqs.iter().enumerate() {
+        let list: Vec<(&[u8], &[u8], bool)> = fields.iter().map(|&(k, v)| (k, v, false)).collect();
+        let block = henc.encode(&list).map_err(|e| format!("encode: {e:?}"))?;
+        enc.encode_headers_into(&mut out, 1 + 2 * i as u32, &block, *end, true, None);
+    }
+    s.write_all(&out).map_err(|e| e.to_string())?;
+    let mut connect_protocol = false;
+    let mut results: Vec<Option<Result<u16, u32>>> = vec![None; reqs.len()];
+    while results.iter().any(Option::is_none) {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h)
+            .map_err(|e| format!("reading a frame: {e} ({results:?})"))?;
+        let header = dec.decode_header(&h).map_err(|e| format!("{e:?}"))?;
+        let mut payload = vec![0u8; header.length as usize];
+        s.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        let frame = dec
+            .decode(&header, &payload)
+            .map_err(|e| format!("{e:?}"))?;
+        let (id, result) = match frame {
+            Frame::Settings {
+                ack: false,
+                settings,
+            } => {
+                connect_protocol |= settings.contains(&(0x8, 1));
+                s.write_all(&enc.encode_settings_ack())
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+            Frame::Headers {
+                stream_id,
+                header_block,
+                ..
+            } => {
+                let fields = hdec
+                    .decode(&header_block)
+                    .map_err(|e| format!("hpack: {e:?}"))?;
+                let Some(status) = fields.iter().find(|f| f.name.as_ref() == b":status") else {
+                    continue;
+                };
+                let status = std::str::from_utf8(&status.value)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("a bad :status")?;
+                (stream_id, Ok(status))
+            }
+            Frame::RstStream {
+                stream_id,
+                error_code,
+            } => (stream_id, Err(error_code)),
+            Frame::GoAway { .. } => return Err(format!("GOAWAY before the end ({results:?})")),
+            _ => continue,
+        };
+        // 最初の結果だけを残す（応答の後の RST_STREAM で上書きしない）
+        if let Some(slot) = results.get_mut((id as usize).saturating_sub(1) / 2) {
+            slot.get_or_insert(result);
+        }
+    }
+    Ok(H2Raw {
+        connect_protocol,
+        results: results.into_iter().flatten().collect(),
+    })
+}
