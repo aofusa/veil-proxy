@@ -107,6 +107,11 @@ mod wasm_framing_tests;
 #[path = "standalone/b851_tests.rs"]
 mod b851_tests;
 
+// B-884: 上流の 1xx を HTTP/2 の下流へ最終の応答として返さない
+#[cfg(unix)]
+#[path = "standalone/b884_tests.rs"]
+mod b884_tests;
+
 use standalone::*;
 use std::time::Duration;
 
