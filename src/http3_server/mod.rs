@@ -8232,7 +8232,7 @@ mod tests {
         let mut guard = std::pin::pin!(resp_tx.side().guard(run));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         use std::future::Future as _;
-        assert!(guard.as_mut().poll(&mut cx).is_pending());
+        // 往復を進めた後に印を見るので、同じ poll で打ち切られる
         assert_eq!(
             guard.as_mut().poll(&mut cx),
             std::task::Poll::Ready(Err(crate::http3_stream::WaitEnd::Stalled))
