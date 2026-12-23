@@ -12,6 +12,7 @@ use std::future::Future;
 use std::task::Poll;
 use std::time::Duration;
 
+// TLS の読み溜めの上限 `tls_writev::FILL_MAX` と同じ値（B-858）
 const BUF: usize = 64 * 1024;
 
 enum Ready {
