@@ -121,6 +121,8 @@ pub use file_cache::{
 };
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
+#[cfg(all(test, unix, feature = "http3"))]
+pub(crate) use inflight::worker_stream_held;
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) use inflight::{add_stream_workers, STREAM_WHOLE_MAX};
 #[cfg(any(feature = "http2", feature = "http3"))]

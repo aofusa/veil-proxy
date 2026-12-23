@@ -73,7 +73,7 @@ pub(super) struct FileStreams {
     waiting: VecDeque<u64>,
     /// offload の読みの数え（最初に要る時に作る）
     reads: Option<Rc<Cell<u32>>>,
-    /// 次の駆動では、ほかの応答より先に送る（前の駆動で、ほかの応答だけが枠を使った）
+    /// 次の駆動では、ほかの応答より先に送る（最後に何かを送れた駆動で、ほかの応答だけが枠を使った）
     pub(super) first: bool,
 }
 
@@ -241,7 +241,7 @@ impl FileBody {
                     0
                 };
                 if n == 0 {
-                    self.start_read(room, reads, waker);
+                    self.start_read(buf, room, reads, waker);
                     return Ok(NOTHING);
                 }
                 (buf.freeze(), n < room, None)
@@ -263,8 +263,15 @@ impl FileBody {
         Ok(UnitSent { bytes, more })
     }
 
-    /// `len` バイトの読みを offload へ出す（接続の数えが空いていれば）。終わればタスクが接続を起こす
-    fn start_read(&mut self, len: usize, reads: &mut Option<Rc<Cell<u32>>>, waker: &ConnWaker) {
+    /// `len` バイトの読みを offload へ出す（接続の数えが空いていれば）。終わればタスクが接続を起こす。`buf` は空で、待たずに
+    /// 読もうとして確保した物（在れば、ワーカーの空きを待たない読みが使う）
+    fn start_read(
+        &mut self,
+        buf: BytesMut,
+        len: usize,
+        reads: &mut Option<Rc<Cell<u32>>>,
+        waker: &ConnWaker,
+    ) {
         let reads = reads.get_or_insert_with(Rc::default);
         if reads.get() >= CONN_READS {
             return;
@@ -274,32 +281,36 @@ impl FileBody {
         let (tx, rx) = crate::stream_channel::channel(1);
         self.reading = Some(rx);
         let (file, offset, waker) = (Arc::clone(&self.file), self.offset, waker.clone());
+        let ready = ReadSlot::try_take().map(|slot| (slot, buf));
         crate::runtime::spawn(async move {
-            read_offloaded(tx, file, offset, len, permit).await;
+            read_offloaded(tx, file, offset, len, permit, ready).await;
             waker.notify();
         });
     }
 }
 
-/// 読みのタスク。ワーカーの数え（HTTP/2 と共有）が空くのを待つ間は、バッファを持たない。待つ間にストリームが終われば読まない
+/// 読みのタスク。`ready` はワーカーの数え（HTTP/2 と共有）がすぐ取れた時の、印とバッファ。空くのを待つ間は、バッファを
+/// 持たない。待つ間にストリームが終われば読まない
 async fn read_offloaded(
     tx: Sender<FileUnit>,
     file: Arc<std::fs::File>,
     offset: u64,
     len: usize,
     permit: ConnRead,
+    ready: Option<(ReadSlot, BytesMut)>,
 ) {
     if tx.is_closed() {
         return;
     }
-    let slot = match ReadSlot::try_take() {
-        Some(slot) => slot,
+    let (slot, mut buf) = match ready {
+        Some(ready) => ready,
         None => match ReadSlot::wait(&tx).await {
-            Some(slot) => slot,
+            Some(slot) => (slot, BytesMut::new()),
             None => return,
         },
     };
-    let buf = BytesMut::with_capacity(len);
+    // 渡されたバッファには、もう `len` の空きが在る（Linux）
+    buf.reserve(len);
     let read = crate::runtime::io::read_chunk_offloaded(&file, buf, offset, len).await;
     drop(slot);
     let _ = tx.try_send(read.map(|buf| (buf.freeze(), permit)));

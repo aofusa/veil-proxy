@@ -1,4 +1,5 @@
-//! F-408 の第 2 段: HTTP/3 の静的配信も、本体のキャッシュに入らず 64 KiB より大きいファイルを塊で読んで送る。
+//! F-408 の第 2 段: HTTP/3 の静的配信も、本体のキャッシュに入らない大きいファイルを塊で読んで送る（256 KiB までは、ワーカーの枠が
+//! 空いていれば丸ごと読む。B-932）。
 //!
 //! 確かめる筋書きは第 1 段（`f408_h2_static_streaming_tests`）と同じで、道具もそこから使う。クライアントは quinn。
 //! veil の `/proc` を読む試験だけは Linux に限る。
@@ -84,6 +85,8 @@ fn f408_h3_whole_files_of_every_size_match() {
         64 * KIB + 1,
         CACHE_LIMIT,
         CACHE_LIMIT + 1,
+        256 * KIB,
+        256 * KIB + 1,
         5 * MIB,
         16 * MIB,
     ];
@@ -113,6 +116,11 @@ fn f408_h3_whole_files_of_every_size_match() {
 #[test]
 fn f408_h3_ranges_conditions_and_head_match() {
     check_ranges_conditions_and_head(&[Proto::H3]);
+}
+
+#[test]
+fn f408_h3_midsize_files_and_ranges_match() {
+    check_midsize_files_and_ranges(&[Proto::H3]);
 }
 
 #[test]
@@ -376,6 +384,66 @@ fn f408_h3_small_windows_deliver_the_right_bytes() {
 /// 接続の窓（64 KiB）が律速の時、同じ接続で途切れない中継と大きい静的配信がどちらも進む
 #[test]
 fn f408_h3_static_file_progresses_next_to_an_endless_relay() {
+    check_file_next_to_an_endless_relay(None);
+}
+
+/// 往復に 20 ms かかる回線でも同じ。veil が枠を使い切ってから次の ACK が届くまでの間に、何も送れない駆動が必ず挟まる
+#[test]
+fn f408_h3_static_file_progresses_next_to_an_endless_relay_on_a_long_path() {
+    check_file_next_to_an_endless_relay(Some(Duration::from_millis(10)));
+}
+
+/// `port` への UDP を、どちらの向きも `delay` だけ遅らせて順に渡す中継のポート（クライアントは 1 つ。実行器と一緒に終わる）
+async fn delayed_path(port: u16, delay: Duration) -> u16 {
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    far.connect(("127.0.0.1", port)).await.unwrap();
+    let near_port = near.local_addr().unwrap().port();
+    let client = Arc::new(std::sync::OnceLock::new());
+    for to_veil in [true, false] {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let (near_rx, far_rx, seen) = (near.clone(), far.clone(), client.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                // 相手が閉じた後の ICMP の誤りは読み飛ばす
+                let n = if to_veil {
+                    let Ok((n, from)) = near_rx.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    let _ = seen.set(from);
+                    n
+                } else {
+                    let Ok(n) = far_rx.recv(&mut buf).await else {
+                        continue;
+                    };
+                    n
+                };
+                let due = tokio::time::Instant::now() + delay;
+                if tx.send((due, buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+        });
+        let (near, far, client) = (near.clone(), far.clone(), client.clone());
+        tokio::spawn(async move {
+            while let Some((due, data)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                let _ = if to_veil {
+                    far.send(&data).await
+                } else {
+                    near.send_to(&data, *client.get().unwrap()).await
+                };
+            }
+        });
+    }
+    near_port
+}
+
+fn check_file_next_to_an_endless_relay(delay: Option<Duration>) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let file = noise(2 * MIB, 91);
@@ -403,29 +471,41 @@ path = "{www}"
         www = tp(&www),
     );
     let veil = spawn_config(dir.path(), ports, &config);
+    // 交互に進む: どちらも相手を待たせきらない
+    let max = file.len() * if cfg!(target_os = "linux") { 8 } else { 64 };
     let during = run(async {
-        let (_endpoint, _conn, mut send) = open(ports, 64 * KIB, 64 * KIB).await;
+        let mut path = ports;
+        if let Some(delay) = delay {
+            path.tls = delayed_path(ports.tls, delay).await;
+        }
+        let (_endpoint, _conn, mut send) = open(path, 64 * KIB, 64 * KIB).await;
         let relayed = Cell::new(0usize);
+        let asked_at = Cell::new(None);
         let mut relay = ask(&mut send, ports, "/relay").await;
         let download = async {
             while relayed.get() < MIB {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let asked_at = relayed.get();
+            asked_at.set(Some(relayed.get()));
             let body = finish(&mut ask(&mut send, ports, "/plain/f.bin").await).await;
             assert!(body == file, "content differs\n{}", veil.log());
-            relayed.get() - asked_at
+            relayed.get() - asked_at.get().unwrap()
+        };
+        // ファイルが止まった時は、期限でなく中継の進んだ量で終える
+        let starved = async {
+            while asked_at.get().is_none_or(|at| relayed.get() - at < max) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         };
         tokio::select! {
             () = receive_all(&mut relay, &relayed) => panic!("the relay ended\n{}", veil.log()),
             during = download => during,
+            () = starved => panic!("the file did not finish while the relay moved {max} bytes"),
         }
     });
     note(format!(
-        "F-408 h3 relay next to a 2 MiB file: relay moved {during} bytes"
+        "F-408 h3 relay next to a 2 MiB file (one-way delay {delay:?}): relay moved {during} bytes"
     ));
-    // 交互に進む: どちらも相手を待たせきらない
-    let max = file.len() * if cfg!(target_os = "linux") { 8 } else { 64 };
     assert!(
         (file.len() / 8..max).contains(&during),
         "the relay moved {during} bytes (upper bound {max})"

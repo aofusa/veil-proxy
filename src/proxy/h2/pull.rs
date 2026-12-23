@@ -17,8 +17,6 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 const _: () = assert!(PULL_UNIT < http2::connection::UNIT_FRAMES_MAX);
-// B-932: 1 単位で送り切れるファイルは、枠が空いていれば引き取りにせず丸ごと読む
-const _: () = assert!(PULL_UNIT as u64 == cache::STREAM_WHOLE_MAX);
 
 /// 1 接続が同時に出しておく許しの数。1 接続が持つ読んだ本文は、ストリームの数に依らず `PULL_UNITS * PULL_UNIT`（512 KiB）まで。
 /// 2 にするのは、1 本がディスクを待つ間に、もう 1 本を進めるため。バイト数でなく数で抑えるのは、バッファの大きさが読む量に
@@ -680,7 +678,6 @@ mod tests {
         true
     }
 
-    /// 読みが必ず offload を通るファイル（中身は "Linux version" で始まる）。Linux は `RWF_NOWAIT` を受け付けない
     /// [`send_file`] のタスク 1 つと、その受信端（接続のループの代わり）
     #[cfg(unix)]
     struct Pulling {

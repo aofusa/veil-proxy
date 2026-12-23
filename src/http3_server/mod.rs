@@ -2733,8 +2733,8 @@ impl Http3Handler {
             // 内部の urgency 0 の仕事は回しながら数え直す（表を 1 回回すときは立っていない）
             levels.set_urgent(false);
         }
-        // F-408: ファイルから送る本文は、同じ urgency のほかの応答の後に、1 回の駆動で合わせて 1 単位まで送る。前の駆動で
-        // ほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）
+        // F-408: ファイルから送る本文は、同じ urgency のほかの応答の後に、1 回の駆動で合わせて 1 単位まで送る。前に何かを
+        // 送れた駆動で、ほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）
         let mut file_budget = crate::file_reads::PULL_UNIT;
         let files_first = levels.files.first;
         let mut file_sent = 0u64;
@@ -2792,7 +2792,13 @@ impl Http3Handler {
                 break;
             }
         }
-        levels.files.first = file_sent == 0 && progressed > 0;
+        // 何も送れなかった駆動は印を変えない（枠を使い切った駆動の後は、送ったパケット・読みの終わりの通知で、枠が開く前に
+        // もう 1 回回る。そこで下ろすと、次の枠もまたほかの応答が先に取る）
+        if file_sent > 0 {
+            levels.files.first = false;
+        } else if progressed > 0 {
+            levels.files.first = true;
+        }
         levels.settle_files();
         self.send_progress += progressed + file_sent;
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
@@ -5700,6 +5706,12 @@ mod tests {
 
         /// サーバの `max_idle_timeout`（ミリ秒。0 は無し）を置いた [`Self::new`]
         fn with_idle_timeout(max_data: u64, idle_ms: u64) -> Self {
+            Self::with_limits(max_data, idle_ms, None)
+        }
+
+        /// クライアントの接続の窓が `max_window` より大きくならない（往復が短いと quiche が窓を倍にする）
+        /// [`Self::with_idle_timeout`]
+        fn with_limits(max_data: u64, idle_ms: u64, max_window: Option<u64>) -> Self {
             let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
             let mut server_cfg = new_quic_config_with_certs(
                 ck.cert.pem().as_bytes(),
@@ -5722,6 +5734,9 @@ mod tests {
                 .unwrap();
             client_cfg.verify_peer(false);
             client_cfg.set_initial_max_data(max_data);
+            if let Some(max) = max_window {
+                client_cfg.set_max_connection_window(max);
+            }
             client_cfg.set_initial_max_stream_data_bidi_local(10 << 20);
             client_cfg.set_initial_max_streams_uni(10);
             client_cfg.set_initial_max_stream_data_uni(1 << 20);
@@ -8573,6 +8588,138 @@ mod tests {
             assert!(hp.h.proxy_streams.is_empty());
             assert_eq!(hp.h.prio_levels.bits, 0);
             assert_eq!(Arc::strong_count(&file), 1, "a stream kept the file");
+        });
+    }
+
+    /// 途切れない中継が枠を使い切り、枠が開く前に空の駆動が 1 回挟まっても（送ったパケットが接続を起こすので、往復の時間の
+    /// ある回線では毎回そうなる）、次に開いた枠はファイルが使う
+    #[cfg(unix)]
+    #[test]
+    fn f408_h3_file_takes_its_turn_after_an_empty_drive() {
+        use crate::http3_stream::RespMsg;
+        use std::io::Write;
+        const LEN: usize = 40_000;
+        const WINDOW: u64 = 8 * 1024;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&[b'f'; LEN]).unwrap();
+            let file = Arc::new(file);
+            // 接続の枠は最初の輻輳窓より小さい: 1 回の駆動で中継が使い切る
+            let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
+            let (relay, sid) = (p.request(), p.request());
+            let mut hp = HandlerPair::new(p);
+            let (_req_rx, resp_tx) = hp.stream(relay);
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(resp_tx.try_send(head).is_ok());
+            hp.turn();
+            f408_respond(&mut hp, sid, &file, 0, LEN as u64);
+            hp.turn();
+            hp.pump();
+            let endless = Bytes::from(vec![b'r'; 4 << 20]);
+            assert!(resp_tx.try_send(RespMsg::Body(endless)).is_ok());
+
+            let (mut got, mut relayed, mut empty) = (0, 0, 0);
+            for round in 0.. {
+                assert!(
+                    round < 100,
+                    "the file is stuck at {got} bytes while the relay moved {relayed}"
+                );
+                // クライアントが読み、枠が開く
+                got += hp.read_body(sid);
+                relayed += hp.read_body(relay);
+                if got == LEN {
+                    break;
+                }
+                // 送れなくなるまで駆動する。最後の 1 回は何も送らない
+                loop {
+                    let before = hp.h.send_progress;
+                    hp.turn();
+                    hp.pump();
+                    // offload の読み（Linux 以外）を進める
+                    crate::runtime::yield_now().await;
+                    if hp.h.send_progress == before {
+                        empty += 1;
+                        break;
+                    }
+                }
+            }
+            assert!(empty > 0 && relayed > 0, "{empty} {relayed}");
+        });
+    }
+
+    /// B-932: 丸ごと読んだ応答（64 KiB 超〜256 KiB）は、止まったストリームが抱える間も、quiche が ACK を待つ間も、このワーカーの
+    /// 枠に数えたまま。届き切る・接続が消えると戻る
+    #[cfg(unix)]
+    #[test]
+    fn f408_h3_whole_body_stays_charged_until_it_is_delivered() {
+        use crate::cache::{self, worker_stream_held, At, StaticFileOutcome, StaticRoot};
+        use crate::http3_stream::RespMsg;
+        const LEN: usize = 200_000;
+        if !runtime_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(dir.path().join("band.bin"), vec![b'w'; LEN]).unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        crate::runtime::block_on(async {
+            let before = worker_stream_held();
+            let held = || worker_stream_held() - before;
+            for finish in [true, false] {
+                let mut p = BlockedPair::new(16 * 1024);
+                let sid = p.request();
+                let mut hp = HandlerPair::new(p);
+                let (_req_rx, resp_tx) = hp.stream(sid);
+                let cfg = cache::StaticContentCacheConfig {
+                    enabled: false,
+                    ..Default::default()
+                };
+                let opened = cache::open_static_file(At::new(&root, "band.bin"), None, &cfg).await;
+                let Some(StaticFileOutcome::File(_, body)) = opened else {
+                    panic!("the budget is free, so the file is read whole");
+                };
+                assert_eq!(held(), LEN as u64);
+                let head = RespMsg::Head {
+                    status: 200,
+                    headers: Vec::new(),
+                    own_server: false,
+                };
+                assert!(resp_tx.try_send(head).is_ok());
+                assert!(resp_tx.try_send(RespMsg::Body(body)).is_ok());
+                drop(resp_tx);
+                // 枠が尽きて止まる
+                for _ in 0..8 {
+                    hp.turn();
+                    hp.pump();
+                }
+                assert!(hp.h.proxy_streams[&sid].body_pending.is_some());
+                assert_eq!(held(), LEN as u64, "a stalled stream still holds the body");
+                if finish {
+                    let mut got = 0;
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while got < LEN {
+                        assert!(Instant::now() < deadline, "timed out at {got} bytes");
+                        // 最後の枠の分より前は、まだ送り終えていない
+                        if got < LEN - 32 * 1024 {
+                            assert_eq!(held(), LEN as u64, "{got} bytes delivered");
+                        }
+                        got += hp.read_body(sid);
+                        hp.turn();
+                    }
+                    hp.pump();
+                    assert_eq!(held(), 0, "the delivered body is still charged");
+                }
+                drop(hp);
+                assert_eq!(held(), 0, "the closed connection still holds the body");
+            }
         });
     }
 

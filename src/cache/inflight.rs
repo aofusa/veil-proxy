@@ -52,6 +52,12 @@ pub(super) fn worker_stream_budget() -> StreamBudget {
     (counter, STREAM_WHOLE_PER_WORKER.load(Ordering::Relaxed))
 }
 
+/// このワーカーの枠から今数えている量
+#[cfg(all(test, unix, feature = "http3"))]
+pub(crate) fn worker_stream_held() -> u64 {
+    worker_stream_budget().0.load(Ordering::Relaxed)
+}
+
 /// `workers` 本で分ける時の 1 ワーカーの上限
 #[cfg(any(feature = "http2", feature = "http3"))]
 fn stream_share(workers: usize) -> u64 {

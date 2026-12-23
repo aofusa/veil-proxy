@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 /// 1 回の許しの上限（1 回に読む量・1 周に 1 ストリームが送る量）。ページキャッシュに在る普通の静的ファイルが 1 回の読みで済み、
 /// 1 回の写し（数十 µs）の間しかほかのストリームを待たせない大きさ
 pub(crate) const PULL_UNIT: usize = 256 * 1024;
+// B-932: 1 単位で送り切れるファイルは、枠が空いていれば引き取りにせず丸ごと読む
+const _: () = assert!(PULL_UNIT as u64 == crate::cache::STREAM_WHOLE_MAX);
 
 /// 1 ワーカーが同時に offload へ出しておく、引き取りの読みの数（接続を閉じても、出した読みは取り消せずに残る）。FS の
 /// スレッドは全ワーカーで `FS_THREADS_MAX` 本までなので、1 ワーカーだけが冷たいファイルを配る時も全部のスレッドを使える
@@ -135,7 +137,7 @@ impl Drop for Place {
 /// 試験の道具: 待たずには読めないファイルと、offload の停止
 #[cfg(all(test, unix))]
 pub(crate) mod test_support {
-    /// `/proc/version`
+    /// 読みが必ず offload を通るファイル（中身は "Linux version" で始まる）。`/proc` は `RWF_NOWAIT` を受け付けない
     #[cfg(target_os = "linux")]
     pub(crate) fn uncached_file() -> std::sync::Arc<std::fs::File> {
         // 理由付き allow: テストのフィクスチャ（ホットパス外）

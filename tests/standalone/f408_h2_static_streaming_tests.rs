@@ -212,6 +212,10 @@ pub(super) fn check_ranges_conditions_and_head(protos: &[Proto]) {
 /// B-932: 1 単位（256 KiB）の前後の大きさの応答が、丸ごと読む道でも塊の道でも同じになる
 #[test]
 fn b932_midsize_files_and_ranges_match() {
+    check_midsize_files_and_ranges(&PROTOS);
+}
+
+pub(super) fn check_midsize_files_and_ranges(protos: &[Proto]) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let files: Vec<(String, Vec<u8>)> = [100 * KIB, 200 * KIB, 256 * KIB, 256 * KIB + 1]
@@ -226,7 +230,7 @@ fn b932_midsize_files_and_ranges_match() {
     let sibling = format!("{}.br", files[1].0);
     refs.push((&sibling, &br));
     let (veil, ports) = spawn(dir.path(), &refs);
-    for proto in PROTOS {
+    for &proto in protos {
         for (name, data) in &files {
             let size = data.len();
             for route in ["plain", "cached"] {
