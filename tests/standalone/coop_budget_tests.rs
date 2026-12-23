@@ -177,6 +177,17 @@ fn median_max(mut v: Vec<Duration>) -> (Duration, Duration, usize) {
 /// B の所要時間を A の無い時と A の送信中とで並べて出し、送信中に [`STALL`] を超えて待たされたら落とす。`flood` は
 /// A を始めて、送り続けた区間を返す
 fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() -> Window) {
+    measure_within(STALL, label, veil, on, flood);
+}
+
+/// [`measure`] と同じで、B の 1 本の上限を `stall` にする
+fn measure_within(
+    stall: Duration,
+    label: &str,
+    veil: &VeilProcess,
+    on: ProbeOn,
+    flood: impl FnOnce() -> Window,
+) {
     let stop = Arc::new(AtomicBool::new(false));
     let prober = probe(on, stop.clone());
     let base_from = Instant::now();
@@ -221,7 +232,7 @@ fn measure(label: &str, veil: &VeilProcess, on: ProbeOn, flood: impl FnOnce() ->
     );
     // 天井は送り続けた時間の半分（A の無い時の B が遅いランナーで、上限が送信の時間を超えて退行を見逃さないように）
     assert!(
-        max < STALL.max(base_max * 10).min(flood_time / 2),
+        max < stall.max(base_max * 10).min(flood_time / 2),
         "{label}: another connection on the same worker waited {max:?} while A was sending \
          (median {med:?}, n={n}; without A: median {base_med:?} max {base_max:?}; flood {flood_time:?})"
     );
@@ -676,6 +687,9 @@ mod l4_relay {
     /// A が送り続ける時間
     const SEND_FOR: Duration = Duration::from_secs(4);
     const CHUNK: usize = 1024 * 1024;
+    /// B の 1 本の上限。TLS の筋書きの [`STALL`] より短い: 中継は 1 MiB ごとに譲れば B は数 ms で返る。譲らない時の
+    /// 待ちは、相手が偶然途切れるまで（測定で 0.6〜3 秒）と揺れる
+    const L4_STALL: Duration = Duration::from_millis(250);
 
     /// [`SEND_FOR`] の間、`sock` へ送り続ける
     fn flood(sock: &TcpStream) -> std::io::Result<()> {
@@ -757,6 +771,7 @@ mod l4_relay {
     fn open(port: u16, mode: u8) -> TcpStream {
         let mut s = connect_local(port, Duration::from_secs(5)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_nodelay(true).unwrap();
         s.write_all(&[mode]).unwrap();
         s
     }
@@ -764,8 +779,6 @@ mod l4_relay {
     /// B の接続（1 往復できることを確かめて返す）
     pub(super) fn echo_conn(port: u16) -> TcpStream {
         let mut s = open(port, b'E');
-        // B の小さな往復だけ。送り手に付けると小さい区切りで出て、中継より遅くなる
-        s.set_nodelay(true).unwrap();
         assert_eq!(echo_ping(&mut s), 200);
         s
     }
@@ -815,7 +828,7 @@ listen = "127.0.0.1:{l4}"
             "{}",
             veil.log()
         );
-        measure(label, &veil, ProbeOn::L4(l4), || {
+        measure_within(L4_STALL, label, &veil, ProbeOn::L4(l4), || {
             let a = open(l4, if up { b'U' } else { b'D' });
             let start = Instant::now();
             let result = if up {
