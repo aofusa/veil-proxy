@@ -2208,6 +2208,7 @@ mod executor_tests {
                 if REAPS.with(Cell::get) != reaps {
                     return count;
                 }
+                assert!(count < 1000, "never reaped");
                 raw_io_done(n);
                 count += 1;
             }
@@ -2224,6 +2225,7 @@ mod executor_tests {
         let writes = |n: usize| {
             let mut count = 0;
             while !turn_over_as(0) {
+                assert!(count < 1000, "never yielded");
                 raw_io_done(n);
                 count += 1;
             }
