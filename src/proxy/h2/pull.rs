@@ -730,6 +730,34 @@ mod tests {
         });
     }
 
+    /// 取り分けている間の WINDOW_UPDATE で上限を超えたら、本文を積む時に GOAWAY(FLOW_CONTROL_ERROR) で閉じる
+    #[test]
+    fn f408_window_overflow_with_a_held_window_sends_goaway() {
+        futures::executor::block_on(async {
+            let mut conn = open_conn(&[1]).await;
+            let gate = PullGate::new(0);
+            gate.granted.set(10);
+            gate.held.set(10);
+            conn.hold_conn_send_window(10);
+            let frame = http2::frame::Frame::WindowUpdate {
+                stream_id: 0,
+                increment: 10,
+            };
+            conn.process_frame(frame).await.unwrap();
+            let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+            assert!(tx
+                .try_send(H2RespMsg::Unit(Bytes::from_static(&[0; 10])))
+                .is_ok());
+            let mut streams: http2::stream::StreamIdMap<H2ActiveStream> = Default::default();
+            streams.insert(1, pulling(rx, &gate));
+            let e = drive_h2_streams(&mut conn, &mut streams, &mut Default::default())
+                .await
+                .expect_err("the window is over the limit");
+            assert_eq!(e.error_code(), http2::Http2ErrorCode::FlowControlError);
+            assert!(conn.goaway_sent_for_test());
+        });
+    }
+
     /// 大きい応答を続けて配っても、送信バッファは最初の応答で用意した物のまま（応答ごと・単位ごとの確保と写しが無い）
     #[cfg(target_os = "linux")]
     #[test]

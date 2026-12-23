@@ -453,7 +453,9 @@ where
         // 送り出した分・届いた WINDOW_UPDATE の分で、大きい静的配信に次の 1 単位を読ませる（F-408）。次の周の送出より先に、
         // 使うウィンドウを取り分ける
         if !drive_scratch.pulls.is_empty() {
-            pull::grant(conn, &streams, &mut drive_scratch, &notify)?;
+            if let Err(e) = pull::grant(conn, &streams, &mut drive_scratch, &notify) {
+                return Err(conn.fail(e).await);
+            }
         }
 
         conn.cleanup_closed();
@@ -1321,7 +1323,10 @@ where
                     // `Body` と同じ送出。取り分けておいたウィンドウを使い、最後の 1 つかは残りで分かる
                     conn.reserve_unit(bytes.len()).await?;
                     let last = match &st.pull {
-                        Some(gate) => gate.release_window(conn)?,
+                        Some(gate) => match gate.release_window(conn) {
+                            Ok(last) => last,
+                            Err(e) => return Err(conn.fail(e).await),
+                        },
                         None => false,
                     };
                     let queued = conn.queue_data_frames_bytes(sid, &bytes, last)?;

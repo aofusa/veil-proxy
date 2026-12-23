@@ -2028,7 +2028,8 @@ where
         self.conn_send_window -= n as i32;
     }
 
-    /// 取り分けた分を戻す。その間の WINDOW_UPDATE と合わせて上限を超えたら、WINDOW_UPDATE で超えた時と同じ誤り
+    /// 取り分けた分を戻す。その間の WINDOW_UPDATE と合わせて上限を超えたら、WINDOW_UPDATE で超えた時と同じ誤り（呼び出し側が
+    /// [`Self::fail`] で GOAWAY を送る）
     pub(crate) fn release_conn_send_window(&mut self, n: u32) -> Http2Result<()> {
         match self.conn_send_window.checked_add(n as i32) {
             Some(w) => {
@@ -2040,6 +2041,22 @@ where
                 "Connection window overflow",
             )),
         }
+    }
+
+    /// 積んだ物の後に `e` の GOAWAY を送り、`e` を返す（呼び出し側は接続を閉じる）
+    pub(crate) async fn fail(&mut self, e: Http2Error) -> Http2Error {
+        if self.flush_write_buf().await.is_ok() {
+            let _ = self
+                .send_goaway(e.error_code(), e.to_string().as_bytes())
+                .await;
+        }
+        e
+    }
+
+    /// 試験用: GOAWAY を送ったか
+    #[cfg(test)]
+    pub(crate) fn goaway_sent_for_test(&self) -> bool {
+        self.goaway_sent
     }
 
     /// ストリームの送信ウィンドウ（ストリームが無ければ 0）。応答を送れないストリームが、自分のウィンドウを
