@@ -52,6 +52,12 @@
   同じ時刻で決まる（どの経路でも `fire_expired(refresh_now())`）ので、取りこぼさない（B-869）。
 - 待たない生の読み書きを続ける輪は、決まった回数で実行器へ戻る（reactor は `CoopTick`、io_uring は回数を数えて `yield_now`）。
   上流の TLS（`http3_stream::TlsBackend`）にも在る（B-881・B-900）。
+- io_uring のユーザー空間の TLS の書き込みは、回数でなく量で数える（`executor::raw_io_due`・`raw_io_done`。ワーカーが書いたバイト数 +
+  1 回 4 KiB で 1 MiB まで。park では数えに触らず、上限に届いた時に、最後に 0 にした後の park の有無を周で見る〈最悪で約 2 MiB〉）。
+  ワーカーで 1 つの回数で数えると、小さい応答を返す接続が並ぶだけで周回の途中の提出が増え、タスクごとに数えると、少しずつ書く接続が
+  2 本在るだけで上限に届かない。譲った後の 1 回は確かめ直さずに書く（ほかのタスクが毎周上限まで使うと進まない）。生の `writev(2)` の所を
+  足すときは、同じに数える。書き込みの `Pending` の後に同じ poll の中で仕事をして書き直す輪は、譲りの `Pending` では書き直さない
+  （`ClientTlsWrite::pending_is_yield`。譲りの刈り取りが可読の Waker を呼ぶので、書き直すと列の後ろへ回らない）（B-908）。
 - rustls は空のデータを送らないので、空のレコードを送る相手の試験は、暗号の実装（`Tls13AeadAlgorithm`）を包んで作る
   （`pool::idle_tls_test_util` の `handshake_with_empty_records`・`records_without_plaintext`。B-774・B-880）。
 
