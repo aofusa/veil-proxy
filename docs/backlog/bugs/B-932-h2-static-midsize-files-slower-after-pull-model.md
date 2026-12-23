@@ -73,3 +73,7 @@ p17 と p18 の差をこの道に沿って読んだが、**この数を説明す
   `b893_b932_held_midsize_responses_do_not_block_other_clients`（256 KiB の応答を 1,100 本抱えても、別の接続が 503 にならず、メモリの増えが 200 MiB まで）。
 - 直した既存の試験: `f408_open_static_file_boundaries_and_fd_reuse`・`f408_read_mode_boundaries`（分かれ目を 256 KiB へ）、
   `f408_whole_files_of_every_size_match`（引き取りを通る一番小さい大きさ 256 KiB + 1 と、256 KiB を足した）。
+
+## 計測（統合の木）
+
+- aofish `p21std`（p21 と p19）: `h2c_static_100k` rps 1.191・命令 0.867、`h2_static_100k` rps 1.303・命令 0.937。

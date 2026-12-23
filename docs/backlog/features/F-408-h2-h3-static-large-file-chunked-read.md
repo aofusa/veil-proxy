@@ -131,3 +131,7 @@ B-932 で、64 KiB 超〜256 KiB（1 単位）は、ワーカーごとの枠（2
 - 単体: `f408_h3_file_body_follows_the_credit`・`f408_h3_file_takes_its_turn_after_an_empty_drive`・
   `f408_h3_small_response_passes_a_file_after_a_loss`・`f408_h3_whole_body_stays_charged_until_it_is_delivered`・`f408_h3_offloaded_reads_are_capped`・
   `f408_h3_file_values_do_not_grow_the_request_state`。
+
+### 計測（第 2 段）
+
+- aofish `f408s2r2`（第 2 段の 2 巡目 a9eb43ec と直前 74e4c781）。HTTP/3 の中継 8 場合の命令 0.999〜1.008（揺れの中）・16k〜100k の静的配信 0.998〜1.001・**`h3_static_1m` 命令 1.028・`h3_static_4m` 1.032（5 巡とも。利用者空間の命令 +3%）**。CPU 時間/要求は `h3_static_4m` 0.73［0.56..0.92］・`h3_static_1m` 1.00［0.84..1.04］（揺れが大きい）。丸ごと読む形から区切って読む形へ替えた分の帳簿の費用 = 第 3 段の入口の問い（区切りの大きさ・quiche へ渡す回数）。

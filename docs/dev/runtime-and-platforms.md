@@ -65,6 +65,11 @@
   タスクの量を 0 に戻す）。
 - タスクの印は Waker のデータ（`cx.waker().data()`）。`Waker::noop()` のデータは null で、実行器の最初のタスク（番号 0・世代 0）と
   同じになるので、「別のタスク」を装う試験では使わない（B-937）。
+  その場の最初の poll（`spawn_inline_with`）の子は `INLINE_WAKER_VTABLE` の Waker で見分け、印のタスクが poll の途中なら、子の書いた分は
+  印のタスクの量に足す（B-939）。印はその poll の `cx` の Waker そのものだけに付け、複製は普段の Waker にする（印ごと複製すると、次の
+  poll の Waker と `will_wake` が偽になり、包んだ Waker の作り直しで要求ごとの確保とロックが増える）。子ごとに自前の Waker を作る合成
+  （`FuturesUnordered` など）の中で生の書き込みをする子を 2 つ以上にするときは、書き込みに外のタスクの `cx` を渡す（子の Waker の
+  ままだと、印が書くたびに替わって量の譲りが働かない）。
 - 生の `writev(2)` の所を足すときは、書く前に `raw_io_turn_over`（poll の形は `raw_io_proceed`。どのビルドにも在る）、書いた後に
   `raw_io_done`、空きを待って戻ったら `raw_io_waited` を呼ぶ。書き込みの `Pending` の後に同じ poll の中で仕事をして書き直す輪は、譲りの
   `Pending` では書き直さない（`ClientTlsWrite::pending_is_yield`。譲りの刈り取りが可読の Waker を呼ぶので、書き直すと列の後ろへ回らない）

@@ -132,7 +132,7 @@ E2E の `b816_*`（速い相手への大きい応答の隣で、別の接続が�
 | clippy `full,epoll`・`full,mesh-istio,mesh-linkerd` | 51406710758・51409454147 | 緑 |
 | clippy `handler,http3`・`http2`・`http2,wasm`（既定の feature なし） | 51404848431・51405325718・51409570992 | 緑 |
 | doc（`full,api`） | 51409805041 | 緑 |
-| clippy `full-windows`（Windows）・`full-macos`（macOS） | 51412332742・51412574727 | Windows は緑（51412332742）。macOS（51412574727）はランナー待ち |
+| clippy `full-windows`（Windows）・`full-macos`（macOS） | 51412332742・51412574727 | Windows は緑（51412332742）。macOS も緑（clippy 51412574727） |
 | 変異: 引き取り式の譲りを外す（`probe/b937r2-mut-nopullyield`） | 51405573394 | 単体が赤（`b937_pull_yields_once_…`「round 1: never yielded」） |
 
 ## 確かめていないこと
@@ -140,3 +140,7 @@ E2E の `b816_*`（速い相手への大きい応答の隣で、別の接続が�
 - 性能（処理量・サイクル・キャッシュミス）。別に計測する。
 - 1 つのワーカーに大きい応答の接続が並ぶ時の、隣の接続の待ち: 1 つのタスクの番の上限が 1 MiB から 2 MiB になったので、列に並ぶ
   重いタスクの数に比例する待ちは、最悪で 2 倍になり得る。
+
+## 計測（統合の木）
+
+- aofish `p21std`（p21 と p19）: `h2_static_100k`（TLS・64 本）rps 1.291［1.27..1.30］・CPU 0.773・命令 0.938。
