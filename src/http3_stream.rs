@@ -396,12 +396,18 @@ impl UpstreamWatch {
             }
         }
         let _outside = Outside(self);
+        // 始める前にクライアントが去っていれば、上流へつながない
+        if let Some(end) = self.end.get() {
+            return Err(end);
+        }
         std::future::poll_fn(|cx| {
-            if let Some(end) = self.end.get() {
-                return Poll::Ready(Err(end));
-            }
+            // 印より先に往復を進める: クライアントが去ったことを往復が自分で知って終われるなら（本文の最初の断片の前で
+            // 切れた要求。上流へは何も書いていない）、つないだ接続をプールへ返せる（B-616）
             if let Poll::Ready(r) = run.as_mut().poll(cx) {
                 return Poll::Ready(Ok(r));
+            }
+            if let Some(end) = self.end.get() {
+                return Poll::Ready(Err(end));
             }
             let mut waker = self.waker.borrow_mut();
             if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
@@ -3369,6 +3375,27 @@ mod tests {
             end
         });
         assert_eq!(end, Err(WaitEnd::ClientGone));
+    }
+
+    /// B-901・B-616: クライアントが去ったことを往復が自分で知って終われるなら、打ち切らずにその結果を返す（つないだ接続を
+    /// プールへ返せる）
+    #[test]
+    fn b901_an_exchange_that_ends_by_itself_is_not_cut_off() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (req_tx, req_rx) = channel::<Bytes>(1);
+        let end = b901_guard(
+            |_| Box::pin(async move { req_rx.recv().await.is_none() && req_rx.is_cut_off() }),
+            |rx| {
+                // メインループはストリームを捨てると、要求の送信端も一緒に落とす
+                drop(rx);
+                drop(req_tx);
+                None
+            },
+        );
+        assert_eq!(end, Ok(true));
     }
 
     /// B-901: 期限が数えるのは上流のせいの待ちだけ（見回りの時刻を渡して確かめる。時刻は待たない）
