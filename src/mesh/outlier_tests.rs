@@ -2048,9 +2048,47 @@ fn h2_whole_response(c: &mut TcpStream) -> (String, String, bool) {
     (status, String::from_utf8_lossy(&body).into_owned(), ended)
 }
 
+/// HTTP/1.1 の下流の応答を読む（ステータス, 本文, `content-length` の分まで届いたか）。5 秒届かなければそこまでを返す
+fn h1_whole_response(c: &mut TcpStream) -> (String, String, bool) {
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(i) = memchr::memmem::find(&got, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&got[..i]).to_ascii_lowercase();
+            let status = head.split(' ').nth(1).unwrap_or_default().to_string();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            if len.is_some_and(|n| got.len() >= i + 4 + n) {
+                let body = String::from_utf8_lossy(&got[i + 4..]).into_owned();
+                return (status, body, true);
+            }
+        }
+        match c.read(&mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&got).into_owned();
+    let status = text.split(' ').nth(1).unwrap_or_default().to_string();
+    (status, text, false)
+}
+
 /// HTTP/2 の下流 → HTTP/1.1 の上流で `writes` を返させ、クライアントが `want`（ステータス, 本文）を END_STREAM 付きで受け、
 /// 上流の成功に数えることを確かめる。`pooled` は上流の接続がプールへ戻る本数
 fn check_interim(writes: Vec<Vec<u8>>, want: (&'static str, Option<&'static str>), pooled: usize) {
+    check_interim_on(true, writes, want, pooled)
+}
+
+/// [`check_interim`] の、下流の版を選ぶもの（HTTP/1.1 の下流は、本文を `content-length` の分まで受ける）
+fn check_interim_on(
+    down_h2: bool,
+    writes: Vec<Vec<u8>>,
+    want: (&'static str, Option<&'static str>),
+    pooled: usize,
+) {
     #[cfg(veil_rt_uring)]
     if crate::runtime::IoUring::new(8, 0).is_err() {
         return;
@@ -2059,9 +2097,15 @@ fn check_interim(writes: Vec<Vec<u8>>, want: (&'static str, Option<&'static str>
     let addr = interim_then_final(writes, hold_rx);
     let (ctx, st) = mesh(addr, UpstreamProto::Http1, None);
     st.consecutive_5xx.store(1, Ordering::Relaxed);
-    drive(true, false, ctx, st.clone(), hold, move |c| {
-        c.write_all(&h2_request_head(&[], true)).unwrap();
-        let (status, body, ended) = h2_whole_response(c);
+    drive(down_h2, false, ctx, st.clone(), hold, move |c| {
+        let (status, body, ended) = if down_h2 {
+            c.write_all(&h2_request_head(&[], true)).unwrap();
+            h2_whole_response(c)
+        } else {
+            c.write_all(b"POST / HTTP/1.1\r\nhost: svc\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            h1_whole_response(c)
+        };
         assert_eq!(
             (status.as_str(), ended),
             (want.0, true),
@@ -2126,4 +2170,30 @@ fn b872_two_interim_responses() {
 fn b872_endless_interim_responses_are_bounded() {
     let flood = CONTINUE.repeat(super::http1::MAX_HEAD_BYTES / CONTINUE.len() + 100);
     check_interim(vec![flood], ("502", None), 0);
+}
+
+/// HTTP/2 の下流からは upgrade を求められない（RFC 9113 8.6）。上流の 101 は上流の誤りとして 502（B-876）
+#[test]
+fn b876_unsolicited_101_is_not_relayed_to_h2() {
+    let switching: &[u8] =
+        b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n";
+    check_interim(vec![switching.to_vec()], ("502", None), 0);
+}
+
+/// HTTP/1.1 の下流: 100・103 の後の最終の応答は今までどおり届く（B-877）
+#[test]
+fn b877_interim_then_final() {
+    check_interim_on(
+        false,
+        vec![CONTINUE.to_vec(), [EARLY_HINTS, FINAL].concat()],
+        ("200", Some("hello")),
+        1,
+    );
+}
+
+/// HTTP/1.1 の下流: 終わらない 1xx は、ヘッダの大きさの上限で 502 にする（B-877）
+#[test]
+fn b877_endless_interim_responses_are_bounded() {
+    let flood = CONTINUE.repeat(super::http1::MAX_HEAD_BYTES / CONTINUE.len() + 100);
+    check_interim_on(false, vec![flood], ("502", None), 0);
 }
