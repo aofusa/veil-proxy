@@ -1859,3 +1859,26 @@ fn b778_early_401_h2_to_h1() {
 fn b778_early_401_h2_to_h2() {
     check_refused(true, true, "401", false);
 }
+
+#[test]
+fn b778_rate() {
+    let mut table = String::new();
+    for (status, read_body) in [("401", false), ("413", true)] {
+        for declared in [false, true] {
+            let mut lost = 0;
+            for _ in 0..20 {
+                let (got, _) = refused(
+                    (true, true),
+                    Early::GoawayClose,
+                    status,
+                    read_body,
+                    declared,
+                    false,
+                );
+                lost += usize::from(got.0 != status.parse::<u16>().unwrap());
+            }
+            table.push_str(&format!("RATE {status} declared {declared}: {lost}/20\n"));
+        }
+    }
+    panic!("\n{table}");
+}
