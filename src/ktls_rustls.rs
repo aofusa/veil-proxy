@@ -224,7 +224,7 @@ impl KtlsServerStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// （メッシュの L4 転送）。読み溜めが `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または生の読みが
     /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
@@ -263,7 +263,7 @@ impl KtlsServerStream {
                         );
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
-                    // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
+                    // 次の 1 回の読みで `one_way` の 1 回の読みを超え得るようになったら戻る
                     if self.drained_buffer.len()
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
@@ -503,7 +503,7 @@ impl KtlsClientStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// （メッシュの L4 転送）。読み溜めが `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または生の読みが
     /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
@@ -539,7 +539,7 @@ impl KtlsClientStream {
                         );
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
-                    // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
+                    // 次の 1 回の読みで `one_way` の 1 回の読みを超え得るようになったら戻る
                     if self.drained_buffer.len()
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
@@ -2798,7 +2798,7 @@ mod record_tracker_tests {
     }
 }
 
-/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `pump` の 1 回分（64 KiB）に届く前、または
+/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または
 /// 決まった回数の読みで戻る
 #[cfg(all(test, unix))]
 mod b858_fill_plaintext_tests {

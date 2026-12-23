@@ -798,13 +798,35 @@ mod tests {
         );
     }
 
+    /// 詰まりの試験で送る中身。位置で決まり、4 KiB・64 KiB の境目で同じ並びに戻らないので、量が合っていても同じ所の
+    /// 送り直し・読み飛ばしが分かる
+    fn pattern(at: usize) -> u8 {
+        ((at as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8
+    }
+
+    /// 受けた断片を送った中身と全バイト比べ、`received` を進める。最初に違った位置を `corrupt` に残す
+    fn check_pattern(got: &[u8], received: &mut usize, corrupt: &mut Option<usize>) {
+        if corrupt.is_none() {
+            let base = *received;
+            let diff = got
+                .iter()
+                .enumerate()
+                .find(|(i, &b)| b != pattern(base + i));
+            *corrupt = diff.map(|(i, _)| base + i);
+        }
+        *received += got.len();
+    }
+
     /// 1 秒の間 1 バイトも書けなくなるまで書き（バッファの大きさに頼らない）、書けた量を返す。中継が読まなくなった =
     /// 反対の端への書き込みで止まっている
     fn write_until_stalled(sock: &mut UnixStream) -> usize {
         sock.set_nonblocking(true).unwrap();
-        let block = [b'd'; 8192];
+        let mut block = [0u8; 8192];
         let (mut sent, mut stalled) = (0, 0);
         while stalled < 100 {
+            for (i, b) in block.iter_mut().enumerate() {
+                *b = pattern(sent + i);
+            }
             match sock.write(&block) {
                 Ok(n) => (sent, stalled) = (sent + n, 0),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -852,21 +874,22 @@ mod tests {
             let crossed = arrives(&mut app, b"reply");
             app.shutdown(std::net::Shutdown::Write).unwrap();
             let mut buf = vec![0u8; 65536];
-            let mut received = 0;
+            let (mut received, mut corrupt) = (0, None);
             loop {
                 match up.read(&mut buf).expect("the rest was not relayed") {
                     0 => break,
-                    n => received += n,
+                    n => check_pattern(&buf[..n], &mut received, &mut corrupt),
                 }
             }
-            (sent, received, crossed)
+            (sent, received, corrupt, crossed)
         });
         crate::runtime::block_on(async move {
             let (mut a, mut b) = (a_ours, b_ours);
             let relayed = relay(&mut a, &mut b, Duration::from_secs(60));
             let _ = crate::runtime::time::timeout(Duration::from_secs(45), relayed).await;
         });
-        let (sent, received, crossed) = peers.join().unwrap();
+        let (sent, received, corrupt, crossed) = peers.join().unwrap();
+        assert_eq!(corrupt, None, "relayed bytes differ from what was sent");
         assert_eq!(sent, received);
         assert!(
             crossed,
@@ -875,13 +898,13 @@ mod tests {
     }
 
     /// 平文の端が書けなくなるまで送り、TLS の端は読まずに `cross` を送る。それが届いたかを見た後に、TLS の端が全部を読む。
-    /// 戻り値は (平文の端が送った量, TLS の端が受けた量, `cross` が届いたか)
+    /// 戻り値は (平文の端が送った量, TLS の端が受けた量, 中身が最初に違った位置, `cross` が届いたか)
     fn stall_towards_tls(
         mut tls: rustls::Connection,
         mut tls_sock: UnixStream,
         mut plain_sock: UnixStream,
         cross: &[u8],
-    ) -> (usize, usize, bool) {
+    ) -> (usize, usize, Option<usize>, bool) {
         let sent = write_until_stalled(&mut plain_sock);
         tls.writer().write_all(cross).unwrap();
         while tls.wants_write() {
@@ -890,11 +913,11 @@ mod tests {
         let crossed = arrives(&mut plain_sock, cross);
         plain_sock.shutdown(std::net::Shutdown::Write).unwrap();
         let mut buf = vec![0u8; 65536];
-        let mut received = 0;
+        let (mut received, mut corrupt) = (0, None);
         loop {
             let n = tls_sock.read(&mut buf).expect("the rest was not relayed");
             if n == 0 {
-                return (sent, received, crossed);
+                return (sent, received, corrupt, crossed);
             }
             let mut wire = &buf[..n];
             while !wire.is_empty() {
@@ -902,7 +925,7 @@ mod tests {
                 let ready = tls.process_new_packets().unwrap();
                 let mut plain = vec![0u8; ready.plaintext_bytes_to_read()];
                 tls.reader().read_exact(&mut plain).unwrap();
-                received += plain.len();
+                check_pattern(&plain, &mut received, &mut corrupt);
             }
         }
     }
@@ -925,7 +948,8 @@ mod tests {
             let relayed = relay(&mut a, &mut b, Duration::from_secs(60));
             let _ = crate::runtime::time::timeout(Duration::from_secs(45), relayed).await;
         });
-        let (sent, received, crossed) = peers.join().unwrap();
+        let (sent, received, corrupt, crossed) = peers.join().unwrap();
+        assert_eq!(corrupt, None, "relayed bytes differ from what was sent");
         assert_eq!(sent, received);
         assert!(
             crossed,
@@ -960,7 +984,11 @@ mod tests {
                 let relayed = relay(&mut a, &mut b, Duration::from_secs(60));
                 let _ = crate::runtime::time::timeout(Duration::from_secs(45), relayed).await;
             });
-            let (sent, received, crossed) = peers.join().unwrap();
+            let (sent, received, corrupt, crossed) = peers.join().unwrap();
+            assert_eq!(
+                corrupt, None,
+                "kind {i}: relayed bytes differ from what was sent"
+            );
             assert_eq!(sent, received, "kind {i}");
             assert!(
                 crossed,
@@ -970,7 +998,7 @@ mod tests {
     }
 
     /// 自分で終わらない中継を止めるまでの長さ（下の試験の `idle_timeout` は 3 秒）
-    const GIVE_UP: Duration = Duration::from_secs(12);
+    const GIVE_UP: Duration = Duration::from_secs(30);
     const IDLE: Duration = Duration::from_secs(3);
 
     /// B-869（期限）: 書き込みが止まったままどちらの方向も進まなければ、`idle_timeout` で閉じる

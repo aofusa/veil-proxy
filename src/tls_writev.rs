@@ -266,8 +266,8 @@ pub(crate) const READ_WAIT: u8 = 2;
 /// フューチャまで太る（B-774）
 pub(crate) const READ_STEP: u8 = 3;
 
-/// `fill_plaintext_nonblocking` の読み溜めの上限。`mesh::tcp::BUF`（`pump` の 1 回分）と同じ値で、次の `pump` の `read`
-/// 1 回で空になる。暗号文が溜まっている間は、1 回の `pump` が運ぶ量が約 48 KiB になり、その分の書き込みと可読の待ちが
+/// `fill_plaintext_nonblocking` の読み溜めの上限。`pool::BUF_SIZE`（`mesh::tcp::one_way` の 1 回の読み）と同じ値で、次の
+/// 1 回の読みで空になる。暗号文が溜まっている間は、`one_way` の 1 回の読みが運ぶ量が約 48 KiB になり、その分の書き込みと可読の待ちが
 /// 増える（未計測。作り直しは F-399）（B-858）
 pub(crate) const FILL_MAX: usize = 64 * 1024;
 /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコード 1 つと、その読みに丸ごと入る分
