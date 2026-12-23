@@ -4,6 +4,9 @@
 //! クライアントは見出しと本文の 1 塊だけを送って止まる。偽の上流はその塊を**読み切ってから**応答するので、閉じても RST で
 //! なく FIN になり（どの OS でも）、veil の書き込みは失敗しない。気づかなければ、本文の期限（30 秒）で切られる。
 //!
+//! 速いクライアントと読まない上流の組（`jam`・`jamlate`）では、veil は上流への書き込みで詰まり、本文を待たない。詰まった書き込みの
+//! 間に届く応答にも気づくこと（気づかなければ書き込みの期限の 30 秒）。
+//!
 //! 誤りでない早い応答（2xx・3xx）は上りを止めない: 上流が本文を読み続けるなら、送り切ってから応答を返し、両側の接続を使い回す。
 
 use super::standalone::parity::*;
@@ -11,6 +14,7 @@ use super::standalone::*;
 use bytes::Bytes;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,10 +23,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const FIRST: usize = 16 * 1024;
 /// 続きを送る筋書きで、後から送る本文の量
 const REST: usize = 48 * 1024;
+/// 書き込みを詰まらせる筋書きの本文の量（veil の送信バッファと上流の受信バッファの和を超える）
+const JAM: usize = 16 * 1024 * 1024;
 /// 続きを送るまでの間。veil は 1 秒を超えて待った上りで上流を見る（epoll は直ちに）ので、それより長くする
 const PAUSE: Duration = Duration::from_millis(1500);
-/// 早い応答が届くまでの上限
-const SOON: Duration = Duration::from_secs(5);
+/// 早い応答が届くまでの上限（Linux 以外は遅いゲストで回すので余裕を取る。気づかないときは 30 秒なので、どちらでも見分けられる）
+const SOON: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 5 } else { 10 });
 /// クライアントが諦めるまで（本文の期限の 30 秒より短い）
 const GIVE_UP: Duration = Duration::from_secs(12);
 
@@ -33,6 +39,10 @@ enum Act {
     Fin,
     /// `connection: close` の無い 413 を書き、閉じず、読まない
     Stall,
+    /// `Stall` と同じ。クライアントは止まらずに [`JAM`] を送り、上流の受信バッファは小さい（veil は書き込みで詰まる）
+    Jam,
+    /// `Jam` で、413 は書き込みが詰まった後（[`PAUSE`] の後）に書く
+    JamLate,
     /// 応答せずに閉じる（FIN）
     Gone,
     /// 100・103 を書き、しばらくして 413 を書いて止まる
@@ -46,9 +56,11 @@ enum Act {
 }
 
 impl Act {
-    const ALL: [(Act, &'static str); 7] = [
+    const ALL: [(Act, &'static str); 9] = [
         (Act::Fin, "fin"),
         (Act::Stall, "stall"),
+        (Act::Jam, "jam"),
+        (Act::JamLate, "jamlate"),
         (Act::Gone, "gone"),
         (Act::InterimThenEarly, "interimearly"),
         (Act::InterimThenBody, "interimbody"),
@@ -58,6 +70,11 @@ impl Act {
 
     fn name(self) -> &'static str {
         Act::ALL.iter().find(|a| a.0 == self).unwrap().1
+    }
+
+    /// クライアントが止まらずに送る
+    fn jams(self) -> bool {
+        matches!(self, Act::Jam | Act::JamLate)
     }
 
     /// 上りを止めない早い応答のステータス
@@ -232,9 +249,11 @@ fn serve(s: &mut dyn ReadWrite, conn: usize, hits: &Mutex<Vec<Hit>>) -> std::io:
             "HTTP/1.1 413 Early\r\nContent-Length: 5\r\nConnection: close\r\n\r\nearly",
         )?,
         Act::Gone => {}
-        Act::Stall | Act::InterimThenEarly => {
+        Act::Stall | Act::Jam | Act::JamLate | Act::InterimThenEarly => {
             if act == Act::InterimThenEarly {
                 send(s, interim)?;
+            }
+            if matches!(act, Act::InterimThenEarly | Act::JamLate) {
                 std::thread::sleep(PAUSE);
             }
             send(s, "HTTP/1.1 413 Early\r\nContent-Length: 5\r\n\r\nearly")?;
@@ -272,9 +291,28 @@ fn serve_all(s: &mut dyn ReadWrite, conn: usize, hits: &Mutex<Vec<Hit>>) {
     while let Ok(true) = serve(s, conn, hits) {}
 }
 
-fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, hits: Arc<Mutex<Vec<Hit>>>) -> u16 {
+fn spawn_upstream(
+    tls: Option<Arc<rustls::ServerConfig>>,
+    small_window: bool,
+    hits: Arc<Mutex<Vec<Hit>>>,
+) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    if small_window {
+        // 受け付けた接続が引き継ぐ
+        let size: libc::c_int = 16 * 1024;
+        // SAFETY: fd は `l` が開いている。値は呼び出しの間生きる `c_int` で、長さはその型の大きさ
+        let rc = unsafe {
+            libc::setsockopt(
+                l.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_RCVBUF: {}", std::io::Error::last_os_error());
+    }
     std::thread::spawn(move || {
         for (conn, s) in l.incoming().enumerate() {
             let Ok(mut s) = s else { continue };
@@ -308,6 +346,8 @@ type Reply = (u16, String, Option<u16>);
 struct Then {
     /// 残りの本文を 2 つに分け、それぞれ間（[`PAUSE`]・200 ミリ秒）を空けて送る
     rest: bool,
+    /// 残りの本文（[`JAM`]）を止まらずに送り、送りながら応答を待つ
+    jam: bool,
     /// 応答の後、同じ接続で送る GET のパス
     next: Option<String>,
 }
@@ -368,7 +408,8 @@ async fn h1_post(kind: Kind, ports: Ports, path: String, then: Then) -> Result<R
     let framing = if kind.chunked {
         "Transfer-Encoding: chunked".to_string()
     } else {
-        format!("Content-Length: {}", FIRST + REST)
+        let rest = if then.jam { JAM } else { REST };
+        format!("Content-Length: {}", FIRST + rest)
     };
     let frame = |len: usize| {
         let mut out = Vec::with_capacity(len + 16);
@@ -403,7 +444,20 @@ async fn h1_post(kind: Kind, ports: Ports, path: String, then: Then) -> Result<R
         wr.write_all(&tail).await.map_err(|e| e.to_string())?;
         wr.flush().await.map_err(|e| e.to_string())?;
     }
-    let (status, body) = h1_response(&mut rd).await?;
+    let (status, body) = if then.jam {
+        let flood = async {
+            // 応答の後に veil が閉じると失敗する
+            let _ = wr.write_all(&frame(JAM)).await;
+            let _ = wr.flush().await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = h1_response(&mut rd) => r?,
+            () = flood => unreachable!(),
+        }
+    } else {
+        h1_response(&mut rd).await?
+    };
     let mut next = None;
     if let Some(path) = then.next {
         let get = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -435,6 +489,11 @@ async fn h2_post(ports: Ports, path: String, then: Then) -> Result<Reply, String
         tokio::time::sleep(Duration::from_millis(200)).await;
         stream
             .send_data(Bytes::from(vec![b'a'; REST - REST / 2]), true)
+            .map_err(|e| e.to_string())?;
+    }
+    if then.jam {
+        stream
+            .send_data(Bytes::from(vec![b'a'; JAM]), true)
             .map_err(|e| e.to_string())?;
     }
     let response = response.await.map_err(|e| e.to_string())?;
@@ -480,9 +539,13 @@ fn run_matrix(kinds: &[Kind], acts: &[Act], ktls: bool) {
         );
     }
     let mut config = format!("{listeners}\n[prometheus]\nenabled = true\n");
-    for (i, (kind, _)) in rows.iter().enumerate() {
+    for (i, (kind, act)) in rows.iter().enumerate() {
         // 上流のアドレスは行ごとに分ける（接続のプールはアドレスごとなので、同じにするとほかの行の要求が接続を使う）
-        let up = spawn_upstream(kind.upstream_tls.then(|| tls_config.clone()), hits.clone());
+        let up = spawn_upstream(
+            kind.upstream_tls.then(|| tls_config.clone()),
+            act.jams(),
+            hits.clone(),
+        );
         let server = if kind.upstream_tls {
             format!(
                 "servers = [\"https://127.0.0.1:{up}\"]\ntls_ca = \"{}\"",
@@ -524,6 +587,7 @@ max_chunked_body_size = 268435456
                 let path = format!("/u{i}/case{i}x-{}", act.name());
                 let then = Then {
                     rest: act == Act::InterimThenBody || act.carried().is_some(),
+                    jam: act.jams(),
                     next: act.carried().map(|_| format!("/u{i}/next{i}x")),
                 };
                 tokio::spawn(async move {
@@ -577,7 +641,7 @@ max_chunked_body_size = 268435456
         let posts = find(format!("case{i}x-"));
         let nexts = find(format!("next{i}x"));
         let expected = match act {
-            Act::Fin | Act::Stall | Act::InterimThenEarly => {
+            Act::Fin | Act::Stall | Act::Jam | Act::JamLate | Act::InterimThenEarly => {
                 matches!(got, Ok((413, b, _)) if b == "early") && !failed
             }
             Act::Gone => matches!(got, Ok((502, ..))) && failed,
@@ -593,7 +657,7 @@ max_chunked_body_size = 268435456
             }
         };
         // 本文を送り切っていない上流の接続（閉じておらず、もう読まない）を、次の要求に使い回さない
-        let next = (*act == Act::Stall).then(|| {
+        let next = (*act == Act::Stall || act.jams()).then(|| {
             http1_get(ports.clear, &format!("/u{i}/get"))
                 .map(|r| r.status)
                 .map_err(|e| e.to_string())
@@ -623,6 +687,12 @@ fn b911_early_response_is_relayed_while_the_client_pauses() {
     );
 }
 
+/// クライアントが送り続け、上流への書き込みが詰まっている間も気づく。早い応答は詰まる前（`Jam`）と後（`JamLate`）
+#[test]
+fn b911_early_response_is_relayed_while_the_upload_is_jammed() {
+    run_matrix(&kinds(), &[Act::Jam, Act::JamLate], false);
+}
+
 /// 1xx では上りを止めない
 #[test]
 fn b911_interim_responses_do_not_stop_the_upload() {
@@ -646,18 +716,30 @@ fn b911_early_redirect_does_not_cut_the_upload() {
     run_matrix(&kinds, &[Act::EarlyRedirect], false);
 }
 
+fn tls_kinds() -> Vec<Kind> {
+    kinds()
+        .into_iter()
+        .filter(|k| k.client_tls || k.upstream_tls)
+        .collect()
+}
+
+/// kTLS の書き込みが詰まっている間も気づく
+#[test]
+fn b911_ktls_early_response_while_the_upload_is_jammed() {
+    if !ktls_case_runs() {
+        return;
+    }
+    run_matrix(&tls_kinds(), &[Act::Jam, Act::JamLate], true);
+}
+
 /// kTLS の上流（TLS 1.3 のセッションチケットは制御のレコードとして届く）
 #[test]
 fn b911_ktls_early_and_interim_responses() {
     if !ktls_case_runs() {
         return;
     }
-    let kinds: Vec<Kind> = kinds()
-        .into_iter()
-        .filter(|k| k.client_tls || k.upstream_tls)
-        .collect();
     run_matrix(
-        &kinds,
+        &tls_kinds(),
         &[
             Act::Fin,
             Act::Stall,
