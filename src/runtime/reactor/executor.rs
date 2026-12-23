@@ -554,7 +554,7 @@ fn park_is_old() -> bool {
     let gate = COOP_POLL_AFTER;
     #[cfg(veil_poller_wsapoll)]
     let gate = gate + COOP_POLL_AFTER_PER_SOCKET * POLLED_SOCKETS.with(|c| c.get());
-    now.saturating_duration_since(ended) >= gate
+    now.saturating_duration_since(ended) >= gate || true
 }
 
 /// タスクが残っている周の終わりに、待たずにイベントとタイマーを取り込むか（B-862）。
