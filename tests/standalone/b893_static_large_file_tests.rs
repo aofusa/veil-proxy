@@ -75,8 +75,11 @@ fn spawn_server(dir: &Path) -> (VeilProcess, Ports) {
     // どの期限がストリームを打ち切ったかを debug のログの行で見る
     let mut config =
         listeners_toml(ports, &cert, &key).replace("level = \"warn\"", "level = \"debug\"");
+    // 本体のキャッシュは既定で無効。有効にすると 1 MiB 以下（one.bin）だけがキャッシュに入る
     config.push_str(&format!(
         r#"
+[static_file_cache]
+enabled = true
 [[route]]
 [route.conditions]
 path = "/file/*"
