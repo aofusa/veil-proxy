@@ -107,6 +107,11 @@ mod wasm_framing_tests;
 #[path = "standalone/b851_tests.rs"]
 mod b851_tests;
 
+// B-886: HTTP/2 の下流の本文を流す経路の、上流への書き込みの期限
+#[cfg(unix)]
+#[path = "standalone/b886_tests.rs"]
+mod b886_tests;
+
 // B-884: 上流の 1xx を HTTP/2 の下流へ最終の応答として返さない
 #[cfg(unix)]
 #[path = "standalone/b884_tests.rs"]
