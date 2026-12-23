@@ -322,13 +322,9 @@ async fn h1_request(
     let result = match result {
         Ok(response) if expect_close => {
             let closed = tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    match rd.read(&mut tmp).await {
-                        Ok(0) | Err(_) => return Ok(()),
-                        Ok(n) => {
-                            return Err(format!("{n} more bytes after the response {response:?}"))
-                        }
-                    }
+                match rd.read(&mut tmp).await {
+                    Ok(0) | Err(_) => Ok(()),
+                    Ok(n) => Err(format!("{n} more bytes after the response {response:?}")),
                 }
             })
             .await
