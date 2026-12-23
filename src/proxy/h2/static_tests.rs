@@ -234,7 +234,6 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
     let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
     let plain = Setup::default();
     let all: &[&str] = &["br", "gzip", "zstd"];
-    let ae = |v| [("accept-encoding", v)];
     for dir in [String::new(), offload_only_dir()] {
         let www = tmp.path().join(&dir);
         std::fs::create_dir_all(&www).unwrap();
@@ -253,7 +252,7 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
                 &slot,
                 "GET",
                 &format!("{dir}{name}"),
-                &ae(accept),
+                &[("accept-encoding", accept)],
                 pre,
                 setup,
             )
