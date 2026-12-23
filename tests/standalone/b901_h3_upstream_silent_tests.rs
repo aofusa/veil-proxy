@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 const CLIENT_WAIT: Duration = Duration::from_secs(90);
 /// 期限（30 秒）で切れたと認める上限
 const DEADLINE_OK: Duration = Duration::from_secs(45);
-/// クライアントが去ってから上流の接続が閉じるまでの上限（見張りの間隔 1 秒に、QUIC の接続の片付けと測りの粗さを足したもの）
-const CANCEL_OK: Duration = Duration::from_secs(3);
+/// クライアントが去ってから上流の接続が閉じるまでの上限（その場で打ち切るので、測りの粗さと混んだ機械の遅れだけ）
+const CANCEL_OK: Duration = Duration::from_secs(1);
 /// 読まない上流へ送る本文（ループバックの TCP のバッファに収まらない量）
 const STUCK_BODY: usize = 32 * 1024 * 1024;
 
@@ -71,6 +71,19 @@ fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
     // EOF か誤りになる）
     if path.ends_with("/stuck") {
         std::thread::sleep(DEADLINE_OK);
+    }
+    // 要求の本文の終わりを待たずに、終わらない応答を流し続ける（書けなくなるまで）
+    if path.ends_with("/endless") {
+        let mut chunk = b"400\r\n".to_vec();
+        chunk.resize(chunk.len() + 1024, b'd');
+        chunk.extend_from_slice(b"\r\n");
+        let mut ok = s
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .is_ok();
+        while ok {
+            ok = s.write_all(&chunk).and_then(|()| s.flush()).is_ok();
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     // 本文を終わりまで受けてから応える
     if path.ends_with("/upload") {
@@ -451,6 +464,188 @@ fn b901_h3_client_cancel_closes_the_upstream_connection() {
     assert!(
         bad.is_empty(),
         "upstream connections not closed within {CANCEL_OK:?} after the client went away: {bad:?}"
+    );
+}
+
+/// 要求の本文を開けたまま、流れている応答だけを STOP_SENDING で断ったクライアント（PING は続ける）: 要求の全体の取り消しとして
+/// 扱い、上流の接続はその場で閉じ、クライアントにも本文を止めてもらう。以前は、読まれない応答のチャネルが満杯のまま期限も
+/// 数えず、上流の接続が QUIC の接続の終わりまで残った
+#[test]
+fn b901_h3_stop_sending_with_an_open_body_closes_the_upstream_connection() {
+    let env = start();
+    let port = env.ports.tls;
+    let results = runtime().block_on(async {
+        let cases = ["/plain/endless", "/tls/endless"].map(|path| {
+            let seen = env.seen.clone();
+            async move {
+                let (endpoint, conn, mut send) = h3_keepalive(port).await;
+                let mut stream = send
+                    .send_request(h3_request(port, "POST", path, &[]))
+                    .await
+                    .expect("send_request");
+                stream
+                    .send_data(Bytes::from_static(b"part of the body"))
+                    .await
+                    .expect("send_data");
+                let resp = stream.recv_response().await.expect("recv_response");
+                assert_eq!(resp.status().as_u16(), 200);
+                let (mut tx, mut rx) = stream.split();
+                assert!(rx.recv_data().await.expect("recv_data").is_some());
+                rx.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                let since = Instant::now();
+                let closed = upstream_closed(&seen, path, since, Duration::from_secs(60)).await;
+                // 本文の側も止められている（送り続けると断られる）
+                let refused = tokio::time::timeout(Duration::from_secs(5), async {
+                    while tx.send_data(Bytes::from_static(b"more")).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                report(format!(
+                    "h3 {path}: upstream connection closed after STOP_SENDING alone: {closed:.1?}; \
+                     upload refused: {refused}"
+                ));
+                drop((endpoint, conn, send, tx, rx));
+                (path, closed, refused)
+            }
+        });
+        futures::future::join_all(cases).await
+    });
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(_, closed, refused)| !closed.is_some_and(|t| t < CANCEL_OK) || !refused)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "(path, upstream connection closed after, upload refused): {bad:?}\nlog:\n{}",
+        env.veil.log()
+    );
+}
+
+/// HTTP/2 の上流が見たこと（要求のパスごとに、接続の番号と、ストリームが取り消された時刻）
+type H2Seen = Arc<Mutex<HashMap<String, (usize, Option<Instant>)>>>;
+
+/// h2c の偽の上流: `/ok` にはすぐ応え、ほかの要求は応えずに取り消しを待つ
+fn spawn_silent_h2c_upstream(seen: H2Seen) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        runtime().block_on(async move {
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            let mut n = 0;
+            while let Ok((tcp, _)) = l.accept().await {
+                n += 1;
+                let (seen, conn_no) = (seen.clone(), n);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let path = req.uri().path().to_string();
+                        seen.lock().unwrap().insert(path.clone(), (conn_no, None));
+                        if path.ends_with("/ok") {
+                            let _ = respond.send_response(http::Response::new(()), true);
+                            continue;
+                        }
+                        let seen = seen.clone();
+                        tokio::spawn(async move {
+                            let _ = futures::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                            if let Some(e) = seen.lock().unwrap().get_mut(&path) {
+                                e.1 = Some(Instant::now());
+                            }
+                            drop(req);
+                        });
+                    }
+                });
+            }
+        });
+    });
+    port
+}
+
+/// HTTP/2 の上流: 応答を待つ間にクライアントが取り消すと、上流のストリームだけがその場で取り消され、多重化した接続は次の要求に
+/// 使える（流す経路・溜める経路）
+#[test]
+fn b901_h3_cancel_resets_the_h2_upstream_stream_and_keeps_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let seen: H2Seen = Arc::default();
+    let up = spawn_silent_h2c_upstream(seen.clone());
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(&format!(
+        "\n[upstreams.\"h2\"]\nservers = [\"http://127.0.0.1:{up}\"]\n"
+    ));
+    for (prefix, extra) in [
+        ("stream", ""),
+        ("buf", "[route.buffering]\nmode = \"full\"\n"),
+    ] {
+        config.push_str(&format!(
+            r#"
+[[route]]
+[route.conditions]
+path = "/{prefix}/*"
+[route.action]
+type = "Proxy"
+upstream = "h2"
+use_h2c = true
+{extra}"#
+        ));
+    }
+    let veil = spawn_config(dir.path(), ports, &config);
+    let results = runtime().block_on(async {
+        let (endpoint, conn, mut send) = h3_keepalive(ports.tls).await;
+        let mut out = Vec::new();
+        for prefix in ["stream", "buf"] {
+            let req = h3_request(ports.tls, "GET", &format!("/{prefix}/wait-{prefix}"), &[]);
+            let mut stream = send.send_request(req).await.expect("send_request");
+            stream.finish().await.expect("finish");
+            // ルートの接頭辞は外して中継される
+            let path = format!("/wait-{prefix}");
+            let find = |reset: bool| {
+                let seen = seen.lock().unwrap();
+                seen.get(&path).copied().filter(|e| !reset || e.1.is_some())
+            };
+            for _ in 0..500 {
+                if find(false).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(find(false).is_some(), "the upstream did not receive {path}");
+            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            let since = Instant::now();
+            while find(true).is_none() && since.elapsed() < Duration::from_secs(40) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (conn_no, reset) = find(false).unwrap();
+            let reset = reset.map(|t| t.saturating_duration_since(since));
+            // 同じ上流の接続で次の要求が通る
+            let (text, status, ..) =
+                h3_outcome(&mut send, ports.tls, &format!("/{prefix}/ok")).await;
+            let next = seen.lock().unwrap().remove("/ok").map(|e| e.0);
+            report(format!(
+                "h3 {path} (h2c upstream): stream reset after {reset:.1?}; next request: {text}, \
+                 upstream connection {conn_no} then {next:?}"
+            ));
+            out.push((prefix, reset, status, next == Some(conn_no)));
+        }
+        drop((endpoint, conn));
+        out
+    });
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(_, reset, status, same)| {
+            !reset.is_some_and(|t| t < CANCEL_OK) || *status != Some(200) || !same
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "(route, upstream stream reset after, next status, same upstream connection): {bad:?}\n\
+         log:\n{}",
+        veil.log()
     );
 }
 
