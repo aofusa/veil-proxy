@@ -51,6 +51,17 @@ CONNECT のままにせず、同じ形に直してから評価する。
 
 ## 確かめ
 
-（追記文 `addenda/B-920.md` に dev-check の番号と結果）
+`M` = `full,mesh-istio,mesh-linkerd`。
+
+| dev-check | 内容 | 結果 |
+|---|---|---|
+| 51401893225 | `test-lib` `M` `b920_` 20 回 | 緑（2 件 × 20） |
+| 51402652254 | `test-lib` `M,epoll` `b920_ mesh::` 5 回 | 緑（251 件 × 5） |
+| 51401899577 | clippy `M,epoll` 1.96.0 | 緑 |
+| 51402645561 | 変異（`probe/b920-mut-advertise`: `serve` で広告を有効にする） | 赤。`b920_extended_connect_is_refused_before_routing` が `assert!(!r.connect_protocol)` で落ちた（`connect_protocol: true, results: [Ok(200), Ok(200), Ok(200)]`） |
+| 51404419953 | `test-lib` `M,epoll` `b920_` 20 回 | 緑（2 件 × 20） |
+| 51403681292 | `test-lib` `M` の全部（`no_default_features`） | 緑（2372 件） |
+| 51404102578 | clippy `M` stable | 緑 |
+| 51404427345 | clippy `M` 1.96.0 | 緑 |
 
 確かめていないこと: 本物の istiod・Linkerd の下（kind）での動き。素の CONNECT の行は、コードの読みだけ。
