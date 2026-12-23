@@ -451,10 +451,8 @@ impl TlsBackend {
                     // レコードが途切れずに届く間は、上の回数の上限で戻る（B-900）。close_notify は可読では通知されない
                     // （B-691）ので、待たない
                     #[cfg(veil_rt_uring)]
-                    if quiet && n < TLS_SCRATCH && !self.close_notify.get() {
-                        if let Err(e) = self.inner.readable().await {
-                            return (Err(e), buf);
-                        }
+                    if quiet {
+                        crate::runtime::yield_now().await;
                         self.raw_run.set(0);
                     }
                     // ループ先頭で平文を排出して返す。
