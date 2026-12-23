@@ -1,4 +1,5 @@
-//! B-901: HTTP/3 の下流 → HTTP/1.1 の上流の中継で、黙った上流に対して応答の期限（固定の 30 秒）が効くこと。
+//! B-901: HTTP/3 の下流 → HTTP/1.1 の上流の中継で、黙った・読まない上流に対して期限（固定の 30 秒）が効き、進んでいる
+//! 中継は切れず、クライアントが去ると上流の接続が閉じること。
 //!
 //! 偽の上流は要求の見出しを読み、指定の所で黙り、接続を開いたまま相手が閉じるのを待つ（閉じられた時刻をパスごとに
 //! 記録する）。期限は `[route]` で変えられないので、veil の既定の 30 秒のまま測る。HTTP/3 のクライアントは PING を 5 秒
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 const CLIENT_WAIT: Duration = Duration::from_secs(90);
 /// 期限（30 秒）で切れたと認める上限
 const DEADLINE_OK: Duration = Duration::from_secs(45);
+/// クライアントが去ってから上流の接続が閉じるまでの上限（見張りの間隔 1 秒に、QUIC の接続の片付けと測りの粗さを足したもの）
+const CANCEL_OK: Duration = Duration::from_secs(3);
+/// 読まない上流へ送る本文（ループバックの TCP のバッファに収まらない量）
+const STUCK_BODY: usize = 32 * 1024 * 1024;
 
 /// 上流が見たもの（パス → 要求が届いた時刻・veil が接続を閉じた時刻）
 #[derive(Default)]
@@ -50,6 +55,26 @@ fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
             .is_err()
     {
         return;
+    }
+    // 見出しだけを読んで本文を読まない。クライアントが期限の応答を受けた後で読み始める（相手が閉じていれば、残りの後に
+    // EOF か誤りになる）
+    if path.ends_with("/stuck") {
+        std::thread::sleep(DEADLINE_OK);
+    }
+    // 本文を終わりまで受けてから応える
+    if path.ends_with("/upload") {
+        let mut body = Vec::new();
+        let start = Instant::now();
+        while !body.ends_with(b"0\r\n\r\n") && start.elapsed() < CLIENT_WAIT {
+            match s.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(_) => {}
+            }
+        }
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .and_then(|()| s.flush());
     }
     // 途切れずに少しずつ送る応答: 5 秒ごとに 8 回（合計 40 秒。読みの間隔は期限より短い）
     if path.ends_with("/steady") {
@@ -138,6 +163,7 @@ servers = ["http://127.0.0.1:{up}/buf"]
         ("tls", "tls", ""),
         ("buf", "buf", "[route.buffering]\nmode = \"full\""),
     ] {
+        // 本文の上限と受信の期限は、上流の期限の試験に掛からない値にする
         config.push_str(&format!(
             r#"
 [[route]]
@@ -146,6 +172,9 @@ path = "/{prefix}/*"
 [route.action]
 type = "Proxy"
 upstream = "{upstream}"
+[route.security]
+max_request_body_size = 67108864
+client_body_timeout_secs = 60
 {extra}
 "#
         ));
@@ -364,6 +393,7 @@ fn b901_h3_client_cancel_closes_the_upstream_connection() {
         let cases = [
             ("/plain/cancel-stream", false),
             ("/tls/cancel-stream", false),
+            ("/buf/cancel-stream", false),
             ("/plain/close-conn", true),
             ("/tls/close-conn", true),
         ]
@@ -399,11 +429,11 @@ fn b901_h3_client_cancel_closes_the_upstream_connection() {
     });
     let bad: Vec<_> = results
         .iter()
-        .filter(|(_, closed)| !closed.is_some_and(|t| t < Duration::from_secs(10)))
+        .filter(|(_, closed)| !closed.is_some_and(|t| t < CANCEL_OK))
         .collect();
     assert!(
         bad.is_empty(),
-        "upstream connections not closed within 10 s after the client went away: {bad:?}"
+        "upstream connections not closed within {CANCEL_OK:?} after the client went away: {bad:?}"
     );
 }
 
@@ -453,6 +483,94 @@ fn b901_h3_cancelled_requests_do_not_keep_fds() {
         after <= before + 5,
         "veil keeps {} fds 10 s after the client closed (before={before}, during={during})",
         after - before
+    );
+    assert_eq!(closed, N, "upstream connections closed");
+}
+
+/// クライアントの要求の本文を送りながら応答を待つ（`chunks` は (送る前に待つ時間, 大きさ)）
+async fn h3_upload(
+    port: u16,
+    path: &str,
+    chunks: Vec<(Duration, usize)>,
+) -> (Option<u16>, Duration) {
+    let (_endpoint, _conn, mut send) = h3_keepalive(port).await;
+    let start = Instant::now();
+    let stream = send
+        .send_request(h3_request(port, "POST", path, &[]))
+        .await
+        .expect("send_request");
+    let (mut tx, mut rx) = stream.split();
+    let upload = async {
+        for (wait, len) in chunks {
+            tokio::time::sleep(wait).await;
+            if tx.send_data(Bytes::from(vec![b'u'; len])).await.is_err() {
+                // 応答の後に受け取りを止められた
+                return;
+            }
+        }
+        let _ = tx.finish().await;
+    };
+    let respond = async {
+        match tokio::time::timeout(CLIENT_WAIT, rx.recv_response()).await {
+            Ok(Ok(r)) => (Some(r.status().as_u16()), start.elapsed()),
+            Ok(Err(e)) => {
+                report(format!("h3 {path}: recv_response: {e}"));
+                (None, start.elapsed())
+            }
+            Err(_) => (None, start.elapsed()),
+        }
+    };
+    let mut upload = std::pin::pin!(upload);
+    let mut respond = std::pin::pin!(respond);
+    let out = tokio::select! {
+        out = &mut respond => out,
+        () = &mut upload => respond.await,
+    };
+    report(format!("h3 {path}: {out:?}"));
+    out
+}
+
+/// 要求の本文を読まない上流（平文・HTTPS）: 書き込みが期限の間 1 バイトも進まなければ 504 で、上流の接続も閉じる
+#[test]
+fn b901_h3_upload_to_upstream_that_does_not_read_gets_504() {
+    let env = start();
+    let port = env.ports.tls;
+    let results = runtime().block_on(async {
+        let cases = ["/plain/stuck", "/tls/stuck"].map(|path| {
+            let seen = env.seen.clone();
+            async move {
+                let chunks = vec![(Duration::ZERO, 256 * 1024); STUCK_BODY / (256 * 1024)];
+                let (status, elapsed) = h3_upload(port, path, chunks).await;
+                let closed = upstream_closed(&seen, path, Instant::now(), DEADLINE_OK).await;
+                (path, status, elapsed, closed.is_some())
+            }
+        });
+        futures::future::join_all(cases).await
+    });
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(_, status, elapsed, closed)| {
+            *status != Some(504) || *elapsed > DEADLINE_OK || !closed
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "(path, status, elapsed, upstream connection closed): {bad:?}\nlog:\n{}",
+        env.veil.log()
+    );
+}
+
+/// クライアントが要求の本文の途中で上流の期限より長く黙っても（本文の受信の期限の内）、上流のせいにして切らない
+#[test]
+fn b901_h3_client_pause_in_the_upload_is_not_an_upstream_timeout() {
+    let env = start();
+    let chunks = vec![(Duration::ZERO, 5), (Duration::from_secs(36), 5)];
+    let (status, elapsed) = runtime().block_on(h3_upload(env.ports.tls, "/plain/upload", chunks));
+    assert_eq!(
+        status,
+        Some(200),
+        "after {elapsed:?}\nlog:\n{}",
+        env.veil.log()
     );
 }
 

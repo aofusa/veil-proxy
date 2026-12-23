@@ -7489,6 +7489,13 @@ impl<F: BufFactory> Connection<F> {
         }
     }
 
+    /// veil: the number of STOP_SENDING frames that stopped a stream, without
+    /// building the whole `Stats` (B-901, README.veil.md item 19).
+    #[inline]
+    pub fn stopped_stream_count_remote(&self) -> u64 {
+        self.stopped_stream_remote_count
+    }
+
     /// Returns the sum of the durations when each path in the
     /// connection was actively sending bytes or waiting for acks.
     /// Note that this could result in a duration that is longer than

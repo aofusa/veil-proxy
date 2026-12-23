@@ -1858,24 +1858,35 @@ impl H3BufferedTask {
                         no_response_body: method == b"HEAD",
                         idempotent: crate::http_utils::is_idempotent_method(method),
                     };
-                    crate::http3_stream::exchange_buffered(&cfg, Bytes::from(request))
-                        .await
-                        .map(|r| BackendProxyResult {
-                            status_code: r.status,
-                            body: r.body,
-                            headers: r.headers,
-                            trailers: Vec::new(),
-                        })
+                    crate::http3_stream::exchange_buffered(
+                        &cfg,
+                        Bytes::from(request),
+                        self.resp_tx.as_ref(),
+                    )
+                    .await
+                    .map(|r| BackendProxyResult {
+                        status_code: r.status,
+                        body: r.body,
+                        headers: r.headers,
+                        trailers: Vec::new(),
+                    })
                 }
             }
         };
 
         server.release();
-        upstream_group.record_request(
-            server,
-            resilience_start,
-            matches!(&proxy_result, Ok(r) if r.status_code < 500),
-        );
+        if matches!(&proxy_result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted)
+            && self.resp_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        {
+            // クライアントが去ったので往復を打ち切った（上流の成否ではない。HalfOpen のプローブは返す。B-651・B-901）
+            upstream_group.record_unfinished(server);
+        } else {
+            upstream_group.record_request(
+                server,
+                resilience_start,
+                matches!(&proxy_result, Ok(r) if r.status_code < 500),
+            );
+        }
 
         match proxy_result {
             Ok(backend_result) => {

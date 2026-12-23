@@ -1544,6 +1544,9 @@ struct Http3Handler {
     /// 見出しをまだ受けていない要求への PRIORITY_UPDATE の値を quiche に残したことがある（接続の間ずっと立てたまま）。
     /// 立っている接続だけ、`classify` が新しい要求の値を quiche から取り出す（[`Self::take_early_priority`]。F-360）
     prio_early: bool,
+    /// クライアントが STOP_SENDING で止めたストリームの数（quiche の値）を前に見たとき（B-901。
+    /// [`Self::drop_stopped_responses`]）
+    stopped_seen: u64,
     /// urgency ごとに回す駆動（`drive_proxy_streams_by_urgency`）を呼んだ回数（試験だけ。F-360）
     #[cfg(test)]
     urgency_drives: u32,
@@ -1595,6 +1598,7 @@ impl Http3Handler {
             classify_prio: H3_PRIORITY_DEFAULT,
             ev_prio: Vec::new(),
             prio_early: false,
+            stopped_seen: 0,
             #[cfg(test)]
             urgency_drives: 0,
         }
@@ -2473,6 +2477,11 @@ impl Http3Handler {
         }
         self.ev_done = ready;
 
+        // B-901: クライアントが応答の受け取りをやめたストリームがある（周ごとに数えの比べ 1 つ）
+        if self.conn.stopped_stream_count_remote() != self.stopped_seen {
+            did_work |= self.drop_stopped_responses();
+        }
+
         // 部分的なレスポンスを送信（非ストリーミング経路）。
         if self.flush_partial_responses()? {
             did_work = true;
@@ -2482,6 +2491,40 @@ impl Http3Handler {
         // 確実に進めるため。ここで重複呼び出ししない）。
 
         Ok(did_work)
+    }
+
+    /// B-901: クライアントが STOP_SENDING で応答の受け取りをやめたストリームの応答を終える。
+    ///
+    /// quiche は STOP_SENDING を h3 のイベントにせず、書くか容量を尋ねたときに `StreamStopped` を返すだけなので、上流の応答を
+    /// 待っている（書く物の無い）ストリームでは誰も気づかず、上流のタスクと接続が残った。ここでは、書いて `StreamStopped` を
+    /// 受けたときと同じ形（送るものは無い・応答は終わり）にするだけで、表から外すのは直後の `drive_proxy_streams`
+    /// （要求の本文も受け終えていれば、その周に外れる。応答だけを要らないとする送りかけのアップロードは最後まで上流へ流す）。
+    /// 外すと応答の受け手が落ち、上流のタスクが気づいて接続を閉じる。1 件でも終えたら `true`
+    #[cold]
+    #[inline(never)]
+    fn drop_stopped_responses(&mut self) -> bool {
+        self.stopped_seen = self.conn.stopped_stream_count_remote();
+        let mut any = false;
+        for (&id, ps) in self.proxy_streams.iter_mut() {
+            if !ps.resp_fin_sent
+                && matches!(
+                    self.conn.stream_capacity(id),
+                    Err(quiche::Error::StreamStopped(_))
+                )
+            {
+                debug!("[HTTP/3] the client stopped the response on stream {}", id);
+                ps.head_pending = None;
+                ps.body_pending = None;
+                #[cfg(any(feature = "grpc", feature = "handler"))]
+                {
+                    ps.trailers_pending = None;
+                }
+                ps.need_fin = false;
+                ps.resp_fin_sent = true;
+                any = true;
+            }
+        }
+        any
     }
 
     /// B-648・B-650: 要求の側がリセットされたストリームを終える。h3 のリセットのイベント（`process_h3_events`）と、pump が
@@ -7960,6 +8003,58 @@ mod tests {
                 "{ctx}: stream credit and quiche h3 entries after {N} requests"
             );
             assert!(!hp.client.is_closed(), "{:?}", hp.client.peer_error());
+        }
+    }
+
+    /// B-901: 上流の応答を待っている（veil が書く物の無い）ストリームをクライアントが STOP_SENDING だけで取り消すと、要求を
+    /// 受け終えていればその周に表から外れ、応答の受け手が落ちる（上流のタスクが気づく）。本文を送りかけの要求は、本文の
+    /// 終わりまで残る。以前は veil が次に応答を書くまで誰も気づかなかった
+    #[test]
+    fn b901_stop_sending_while_waiting_for_the_upstream_ends_the_stream() {
+        for fin in [true, false] {
+            let mut hp = HandlerPair::new(BlockedPair::new(10 << 20));
+            for _ in 0..4 {
+                hp.pump();
+                hp.turn();
+            }
+            let req = [
+                h3::Header::new(b":method", if fin { &b"GET"[..] } else { b"PUT" }),
+                h3::Header::new(b":scheme", b"https"),
+                h3::Header::new(b":authority", b"localhost"),
+                h3::Header::new(b":path", b"/"),
+            ];
+            let mut send = || {
+                let sid = hp.ch3.send_request(&mut hp.client, &req, fin).unwrap();
+                hp.pump();
+                let sh3 = hp.h.h3_conn.as_mut().unwrap();
+                loop {
+                    match sh3.poll(&mut hp.h.conn) {
+                        Ok((id, h3::Event::Headers { .. })) if id == sid => break,
+                        Ok(_) => continue,
+                        Err(e) => panic!("server poll: {e:?}"),
+                    }
+                }
+                sid
+            };
+            let (stopped, other) = (send(), send());
+            let (_req_a, resp_a) = hp.stream(stopped);
+            let (_req_b, resp_b) = hp.stream(other);
+            hp.turn();
+            assert!(!resp_a.is_closed() && !resp_b.is_closed(), "fin {fin}");
+            hp.client
+                .stream_shutdown(stopped, quiche::Shutdown::Read, 0x10c)
+                .unwrap();
+            hp.deliver_client();
+            hp.turn();
+            assert_eq!(resp_a.is_closed(), fin, "fin {fin}");
+            if !fin {
+                hp.send_client_body(stopped, b"rest", true);
+                hp.turn();
+                assert!(resp_a.is_closed(), "after the end of the body");
+            }
+            // 取り消していないストリームは残る
+            assert!(!resp_b.is_closed(), "fin {fin}");
+            assert!(hp.h.proxy_streams.contains_key(&other), "fin {fin}");
         }
     }
 
