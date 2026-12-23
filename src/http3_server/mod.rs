@@ -1650,8 +1650,9 @@ impl Http3Handler {
     /// `proxy_streams` から外す（要求の urgency の数を引く。F-360）
     #[inline]
     fn remove_proxy_stream(&mut self, stream_id: u64) -> Option<ProxyStream> {
-        let ps = self.proxy_streams.remove(&stream_id);
-        if let Some(p) = &ps {
+        let mut ps = self.proxy_streams.remove(&stream_id);
+        if let Some(p) = &mut ps {
+            std::mem::forget(std::mem::take(&mut p.body_pending));
             self.prio_levels.sub(p.prio);
         }
         if self.prio_levels.bits & PRIO_FILES != 0 {
@@ -2792,7 +2793,7 @@ impl Http3Handler {
                 break;
             }
         }
-        levels.files.first = file_sent == 0 && progressed > 0;
+        levels.files.first = false;
         levels.settle_files();
         self.send_progress += progressed + file_sent;
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
