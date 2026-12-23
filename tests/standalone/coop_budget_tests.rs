@@ -532,7 +532,15 @@ fn download(label: &str, path: &str, h2: bool, per_round: usize, rounds: usize) 
         let mut settings = vec![0, 4];
         settings.extend_from_slice(&max.to_be_bytes());
         frame(&mut hello, 4, 0, 0, &settings);
-        frame(&mut hello, 8, 0, 0, &(max - 65535).to_be_bytes());
+        // 接続のウィンドウは 64 MiB 小さくする。受けた量は暗号文の長さで数える（TLS と枠の分だけ多い）ので、下で返す量が
+        // 受けた本文より少し多く、veil がまだ送っていない分まで返すと最大を超えて FLOW_CONTROL_ERROR になる（F-408）
+        frame(
+            &mut hello,
+            8,
+            0,
+            0,
+            &(max - 65535 - (64 << 20)).to_be_bytes(),
+        );
         frame(&mut hello, 4, 1, 0, b"");
         send_tls(&mut conn, &mut sock, &hello);
     }
@@ -609,7 +617,7 @@ fn b816_download_h2_memory_does_not_starve_the_worker() {
 
 #[test]
 fn b816_download_h2_file_does_not_starve_the_worker() {
-    // 1 回に 32 本まで（4 MiB のファイルは本体のキャッシュに入らず、丸ごと読む量の上限 256 MiB = 64 本を超えた分は 503 になる。B-863）
+    // 1 回に 32 本まで（以前は丸ごと読む量の上限 256 MiB = 64 本を超えた分が 503 になった。B-863。今は塊で送る。F-408）
     download("download/h2-file", "/file/big.bin", true, 32, 60);
 }
 
