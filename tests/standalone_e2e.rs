@@ -102,6 +102,11 @@ mod wasm_attribute_tests;
 #[path = "standalone/wasm_framing_tests.rs"]
 mod wasm_framing_tests;
 
+// B-851: 上流の早い応答（本文の途中で 413・401 を返して閉じる）
+#[cfg(unix)]
+#[path = "standalone/b851_tests.rs"]
+mod b851_tests;
+
 use standalone::*;
 use std::time::Duration;
 

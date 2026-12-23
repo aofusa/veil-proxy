@@ -5767,26 +5767,23 @@ where
     // メインループを起こし、req_pending の残りをチャネルへ補充させる（HTTP/3 と同方針。
     // これが無いとチャネル満杯 + メインループ待機で残ボディが流れずデッドロックする）。
     let mut req_size: u64 = 0;
-    while let Some(chunk) = req_rx.recv().await {
-        req_size = req_size.saturating_add(chunk.len() as u64);
-        if send_backend_chunk(backend, chunk).await.is_err() {
-            let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
-            return (s, sz, req_size);
+    // B-851: 本文を送れなかった（上流が早い応答を返して閉じた）ら、502 を返さずにこのブロックを抜けて応答を読む。読めなければ
+    // 応答の中継が同じ 502 を返す。残りの本文は読まない（応答の後、接続の側が RST_STREAM(NO_ERROR) で送信を止める）。
+    'upload: {
+        while let Some(chunk) = req_rx.recv().await {
+            req_size = req_size.saturating_add(chunk.len() as u64);
+            if send_backend_chunk(backend, chunk).await.is_err() {
+                break 'upload;
+            }
+            notify.notify();
         }
-        notify.notify();
-    }
-    // B-277: END_STREAM の前に切れた（RST_STREAM・本文の受信の打ち切り・切断）本文に終端チャンクを送ると、
-    // 切り詰めた本文が完結して見える（B-187 のハンドラと同じ）。終端を送らずに上流の接続ごと捨てる。
-    if req_rx.is_cut_off() {
-        return (0, 0, req_size);
-    }
-    // 終端チャンク。
-    if backend_write_all_bytes(backend, Bytes::from_static(b"0\r\n\r\n"))
-        .await
-        .is_err()
-    {
-        let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
-        return (s, sz, req_size);
+        // B-277: END_STREAM の前に切れた（RST_STREAM・本文の受信の打ち切り・切断）本文に終端チャンクを送ると、
+        // 切り詰めた本文が完結して見える（B-187 のハンドラと同じ）。終端を送らずに上流の接続ごと捨てる。
+        if req_rx.is_cut_off() {
+            return (0, 0, req_size);
+        }
+        // 終端チャンク。書けなくても応答は読む（B-851）。
+        let _ = backend_write_all_bytes(backend, Bytes::from_static(b"0\r\n\r\n")).await;
     }
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
