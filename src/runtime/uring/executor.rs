@@ -1693,7 +1693,8 @@ fn spawn_body_and_poll(body: TaskBody) -> bool {
         .with(|s| s.borrow_mut().slots[index].body.take())
         .expect("slot has no body right after reserve_slot");
 
-    let waker = make_inline_waker(index, generation);
+    let _ = make_inline_waker;
+    let waker = make_waker(index, generation);
     let mut cx = Context::from_waker(&waker);
     let poll = match &mut body {
         TaskBody::Boxed(f) => f.as_mut().poll(&mut cx),
