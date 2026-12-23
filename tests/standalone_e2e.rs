@@ -55,6 +55,11 @@ mod l4_shutdown_tests;
 #[path = "standalone/l4_tls_relay_tests.rs"]
 mod l4_tls_relay_tests;
 
+// B-859: L4 の UDP の中継で、1 つの送り手が送り続ける間、別のセッションが進む
+#[cfg(all(unix, feature = "l4-proxy"))]
+#[path = "standalone/b859_udp_relay_tests.rs"]
+mod b859_udp_relay_tests;
+
 // B-510・B-511・B-521: 管理 API の応答の長さ・証明書の再読み込み（SIGHUP・管理 API）・アクセスログの status
 #[path = "standalone/admin_reload_tests.rs"]
 mod admin_reload_tests;
