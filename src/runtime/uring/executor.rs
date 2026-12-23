@@ -1289,7 +1289,7 @@ fn raw_io_limit(r: &RawIo, total: u64) -> bool {
     if total - r.reaped.get() < RAW_IO_MAX {
         r.arm();
     } else if r.round.get() == COMPLETION_ROUND.with(Cell::get) {
-        reap_ready();
+        raw_io_reaped();
     } else {
         raw_io_reaped();
     }
