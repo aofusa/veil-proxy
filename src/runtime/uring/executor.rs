@@ -1284,7 +1284,7 @@ fn raw_io_limit(r: &RawIo, total: u64) -> bool {
     if total - r.run.get() >= RAW_RUN_MAX {
         // 譲りが刈り取る（`yield_now` の最初の poll・[`raw_io_proceed`]）
         r.run.set(total);
-        return true;
+        return false;
     }
     if total - r.reaped.get() < RAW_IO_MAX {
         r.arm();
