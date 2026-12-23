@@ -853,6 +853,101 @@ listen = "127.0.0.1:{l4}"
         });
     }
 
+    /// F-400 の試験の 1 方向の大きさ（両端のソケットのバッファの合計より大きく、中継の書く側が `EAGAIN` になる）
+    const SLOW_BYTES: usize = 48 * CHUNK;
+
+    /// 位置で決まるバイト（周期 251。塊の抜け・重複・入れ替わりが分かる）
+    fn pattern(pos: usize) -> u8 {
+        (pos % 251) as u8
+    }
+
+    fn send_pattern(mut sock: &TcpStream) -> std::io::Result<()> {
+        sock.set_write_timeout(Some(Duration::from_secs(60)))?;
+        let mut buf = vec![0u8; CHUNK];
+        for base in (0..SLOW_BYTES).step_by(CHUNK) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = pattern(base + i);
+            }
+            sock.write_all(&buf)?;
+        }
+        sock.shutdown(std::net::Shutdown::Write)
+    }
+
+    /// しばらく読まずに中継を詰まらせてから EOF まで読み、長さと中身を確かめる
+    fn read_pattern_slowly(mut sock: &TcpStream) {
+        sock.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let mut buf = vec![0u8; CHUNK];
+        let mut got = 0usize;
+        loop {
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            let bad = (0..n).find(|&i| buf[i] != pattern(got + i));
+            assert_eq!(bad, None, "corrupted near offset {got}");
+            got += n;
+        }
+        assert_eq!(got, SLOW_BYTES);
+    }
+
+    /// F-400: 受け手が読まない間に送り手が大きく送っても（中継の書く側が `writable()` を待つ）、後で読み切ると
+    /// バイト数と中身が合う。上りと下りの両方
+    #[test]
+    fn f400_l4_slow_receiver_relays_everything() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = listener.local_addr().unwrap().port();
+        let (http, l4) = (free_port(), free_port());
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[server]
+listen_cleartext = "127.0.0.1:{http}"
+enable_secure_redirect = false
+threads = 1
+graceful_shutdown_timeout_secs = 0
+[logging]
+level = "warn"
+{PING_ROUTE}
+[[l4]]
+name = "relay"
+listen = "127.0.0.1:{l4}"
+  [[l4.upstreams]]
+  addr = "127.0.0.1:{upstream}"
+"#
+            ),
+        )
+        .unwrap();
+        let veil = VeilProcess::spawn(&config, &[], &[]);
+        assert!(wait_for_port(l4, Duration::from_secs(30)), "{}", veil.log());
+        // 起動の確かめの接続も上流へ中継されるので、1 バイト目で本番の接続を選ぶ
+        let server = std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                sock.set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
+                let mut mode = [0u8; 1];
+                if sock.read_exact(&mut mode).is_ok() {
+                    let down = sock.try_clone().unwrap();
+                    let sender = std::thread::spawn(move || send_pattern(&down));
+                    read_pattern_slowly(&sock);
+                    sender.join().unwrap().unwrap();
+                    return;
+                }
+            }
+        });
+        let client = open(l4, b'S');
+        let up = client.try_clone().unwrap();
+        let sender = std::thread::spawn(move || send_pattern(&up));
+        read_pattern_slowly(&client);
+        sender.join().unwrap().unwrap();
+        server.join().unwrap();
+    }
+
     #[test]
     fn b857_l4_upload_does_not_starve_the_worker() {
         relay("l4/upload", true);
