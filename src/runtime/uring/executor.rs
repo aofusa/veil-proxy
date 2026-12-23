@@ -1031,7 +1031,6 @@ pub static CQ_OVERFLOW_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `timer::fire_expired` で満了分の Waker を起こす。
 pub fn wait_for_completions() -> std::io::Result<()> {
     COMPLETION_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
-    RAW_IO.with(|c| c.set(0));
     arm_kernel_timeout_if_needed();
 
     // F-303: park の時間を測る（ワーカーの使用率。ワーカー以外のスレッドでは何もしない）
@@ -1257,7 +1256,6 @@ pub(crate) fn raw_io_proceed(yielded: &mut bool, cx: &mut Context<'_>) -> bool {
 /// `EXEC_STATE` の列へ積むだけ）と、`OpGuard` の後始末（`RING`・`OP_TABLE` を手放してから走る。B-224）しか呼ばない。
 /// どれも future を poll しないので、ここから再び `reap_ready` へは入らない。
 pub(crate) fn reap_ready() {
-    RAW_IO.with(|c| c.set(0));
     // 刈り取りの前の CQ の head（リングが無い〈実行器だけの単体テスト〉ときは `None`。積まれた SQE も完了も無い）
     let head = RING.with(|r| {
         let r = r.borrow();
