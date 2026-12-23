@@ -11,6 +11,9 @@
 //! **イベントループをブロックせず** に実行できる。新規 io_uring オペコードは追加しない
 //! （`POLL_ADD` は許可済み）ため、セキュリティサーフェスは変わらない。
 //!
+//! プールは 2 つ: すぐ終わるファイルの操作（`offload`）と、相手の応答を待つ仕事（名前解決・Proxy-Wasm の `http_call`。
+//! `offload_network`）。分けるのは、応答しない相手がファイルの操作を待たせないため（B-949）。
+//!
 //! ## 健全性
 //!
 //! - 待機は起点スレッド自身の `wait_readable_fd(eventfd)`（POLL_ADD）で行う＝同一スレッドで
@@ -35,7 +38,8 @@ use crate::runtime::tcp::wait_readable_fd;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// ブロッキング FS 用スレッドプール（MPMC: `Mutex<VecDeque>` + Condvar）。
+/// ブロッキングな仕事のスレッドプール（MPMC: `Mutex<VecDeque>` + Condvar）。ファイルの操作用と、相手の応答を待つ仕事用の
+/// 2 つを作る。
 struct OffloadPool {
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
@@ -59,9 +63,9 @@ impl OffloadPool {
     ///
     /// `sandboxed` のプールのスレッドは、ジョブの前に自分へ Landlock を掛ける（B-514）。Landlock は
     /// `landlock_restrict_self` を呼んだスレッドと、その後にそのスレッドが作るスレッドにしか掛からない。プールは
-    /// 最初に `offload()` を呼んだスレッドが作るので、それが Landlock の外のスレッド（サンドボックスより前に動き出す
-    /// gRPC の VDS のスレッドの名前解決）だと、ワーカーの静的配信・キャッシュのファイル操作まで Landlock の外で
-    /// 実行されていた。誰が作っても、ruleset ができた後のジョブは Landlock の中で実行する（ruleset ができるまでは
+    /// 最初に使った（か `warmup` を呼んだ）スレッドが作るので、それが Landlock の外のスレッド（サンドボックスより前に
+    /// 動き出すスレッド）だと、ワーカーの仕事（静的配信・キャッシュのファイル操作、上流の名前解決）まで Landlock の外で
+    /// 実行される。誰が作っても、ruleset ができた後のジョブは Landlock の中で実行する（ruleset ができるまでは
     /// 何もしない。掛けた後はスレッドローカルの印を見るだけ）。
     fn spawn(name: &str, workers: usize, sandboxed: bool) -> Arc<OffloadPool> {
         let pool = Arc::new(OffloadPool {
@@ -105,7 +109,7 @@ impl OffloadPool {
 pub(crate) const FS_THREADS_MAX: usize = 8;
 
 // FS の syscall は短時間なので少数のワーカーで十分。最低 2、最大 `FS_THREADS_MAX`。
-// B-514: ワーカーの要求のファイル操作と名前解決を実行するので、Landlock の中で動かす。
+// B-514: ワーカーの要求のファイル操作を実行するので、Landlock の中で動かす。
 static POOL: Lazy<Arc<OffloadPool>> = Lazy::new(|| {
     let threads = num_cpus::get().clamp(2, FS_THREADS_MAX);
     OffloadPool::spawn("veil-fs-offload", threads, true)
@@ -114,9 +118,10 @@ static POOL: Lazy<Arc<OffloadPool>> = Lazy::new(|| {
 /// 相手の応答を待つ仕事のスレッドの数（全ワーカーで共有。CPU は使わないので、コアの数に合わせない）
 const NET_THREADS: usize = 8;
 
-// B-949: 名前解決（応答の無い DNS で 10 秒以上）と Proxy-Wasm の http_call（既定の上限 60 秒）は、相手の応答を待つ間
-// スレッドを握る。ファイルのプール（2〜8 本）で動かすと、本数だけ止まった時に、全ワーカーのファイルの読み（Linux 以外では
-// 静的配信の塊の全部）が、それが終わるまで止まる。スレッドは最初の利用（か `warmup`）で作る。
+// B-949: 名前解決（応答の無い DNS で 10 秒以上）と Proxy-Wasm の http_call（期限は接続と読み書きの 1 回ごとで、既定の
+// 上限 60 秒。少しずつ送る相手はそれより長く握れる）は、相手の応答を待つ間スレッドを握る。ファイルのプール（2〜8 本）で動かすと、本数だけ止まった時に、全ワーカーのファイルの読み（Linux 以外では
+// 静的配信の塊の全部）が、それが終わるまで止まる。スレッドは最初の利用（か `warmup`）で作る。FS のプールと同じく
+// Landlock の中で動かす（ワーカーの要求の名前解決と通信を実行する）。
 static NET_POOL: Lazy<Arc<OffloadPool>> =
     Lazy::new(|| OffloadPool::spawn("veil-net-wait", NET_THREADS, true));
 
@@ -210,7 +215,10 @@ pub(crate) mod own_pools {
 /// FreeBSD capability mode（`cap_enter(2)`）へ入った後に初めてオフロードを使うと、
 /// その時点でワーカースレッドの遅延生成が走る。cap_enter 後のスレッド生成はスタック
 /// ガード設定等で失敗し得るため、**cap_enter 前** に本関数でプールを暖機しておく。
-/// 冪等（`Lazy` の初回参照のみが生成を行う）。
+/// 冪等（`Lazy` の初回参照のみが生成を行う）。ファイルの操作用と、相手の応答を待つ仕事用の両方を作る。
+///
+/// ファイルを開けなくするスレッド（`security::landlock_deny_files_current_thread`）も、掛ける前に呼ぶ（後で最初に
+/// 使うと、プールのスレッドが ruleset を継いで、ファイルも名前解決のファイルも開けない）。
 pub fn warmup() {
     Lazy::force(&POOL);
     Lazy::force(&NET_POOL);
@@ -223,8 +231,24 @@ pub fn warmup() {
 pub(crate) fn run_on_fs_pool<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Option<R> {
+    run_on(&POOL, f)
+}
+
+/// テスト専用: [`run_on_fs_pool`] の、相手の応答を待つ仕事のプールの版（B-949）
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_on_network_pool<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    run_on(&NET_POOL, f)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_on<R: Send + 'static>(
+    pool: &OffloadPool,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
     let (tx, rx) = std::sync::mpsc::channel();
-    POOL.submit(Box::new(move || {
+    pool.submit(Box::new(move || {
         let _ = tx.send(f());
     }));
     rx.recv().ok()
@@ -517,7 +541,7 @@ pub fn detached_jobs() -> usize {
 }
 
 /// ブロッキングなファイル操作 `f` を専用スレッドで実行し、結果を非同期に受け取る。相手の応答を待つ処理（名前解決・
-/// 通信）は [`offload_network`] で投げる（ここへ投げると、全ワーカーのファイル操作がその後ろに並ぶ）。
+/// 通信）は `offload_network` で投げる（ここへ投げると、全ワーカーのファイル操作がその後ろに並ぶ）。
 ///
 /// ドライバのあるワーカースレッドでは eventfd で待機して**イベントループをブロックしない**。
 /// ドライバが無い（単体テスト等）場合は同期インライン実行にフォールバックする。
@@ -1599,5 +1623,44 @@ mod b949_tests {
                 crate::runtime::sleep(Duration::from_millis(1)).await;
             }
         });
+    }
+
+    /// 同じワーカーの待機者は 1 本の通知 fd を分け合い、先に起きた者がほかの者の分の通知まで読み捨てる。それでも全員が
+    /// 完了を受け取る（io_uring の `many_concurrent_offloads_all_complete` の、reactor の版）。4 本のワーカーが共有の
+    /// プールへ同時に投げ、待つ間は眠って口を見る（最後の完了の後に通知は来ないので、起こし損ねた待機者は残る）。
+    #[cfg(veil_rt_reactor)]
+    #[test]
+    fn b949_reactor_waiters_sharing_a_notification_all_complete() {
+        const WAITERS: u32 = 64;
+        let workers: Vec<_> = (0..4u32)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    crate::runtime::block_on(async move {
+                        for round in 0..32u32 {
+                            let finished = std::rc::Rc::new(Cell::new(0u32));
+                            for i in 0..WAITERS {
+                                let finished = std::rc::Rc::clone(&finished);
+                                crate::runtime::spawn(async move {
+                                    assert_eq!(offload(move || i).await, i);
+                                    finished.set(finished.get() + 1);
+                                });
+                            }
+                            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                            while finished.get() < WAITERS && std::time::Instant::now() < deadline {
+                                crate::runtime::sleep(Duration::from_millis(1)).await;
+                            }
+                            assert_eq!(
+                                finished.get(),
+                                WAITERS,
+                                "worker {worker}, round {round}: a waiter never woke up"
+                            );
+                        }
+                    });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("a worker failed");
+        }
     }
 }
