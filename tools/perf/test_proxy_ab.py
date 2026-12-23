@@ -23,7 +23,8 @@ def tsv(rows, columns=None):
     default = {"rps": "1000", "p99_us": "0", "errors": "0", "wrk_timeouts": "0", "cpu_us_per_req": "5",
                "user_us_per_req": "4", "sys_us_per_req": "1", "insn_per_req": "-", "cycles_per_req": "-",
                "elapsed_s": "5.02", "stretched": "0", "syscr_per_req": "-", "syscw_per_req": "-", "vcsw_per_req": "-",
-               "ivcsw_per_req": "-", "kinsn_per_req": "-", "littles": "-"}
+               "ivcsw_per_req": "-", "kinsn_per_req": "-", "littles": "-", "cref_per_req": "-",
+               "cmiss_per_req": "-", "l1dmiss_per_req": "-"}
     lines = ["\t".join(cols)]
     for r in rows:
         d = dict(default, **r)
@@ -383,7 +384,8 @@ class KernelSideTest(unittest.TestCase):
 
     def test_new_columns_are_appended_after_the_old_ones(self):
         self.assertEqual(proxy_ab.COLUMNS[13:], ["stretched", "syscr_per_req", "syscw_per_req", "vcsw_per_req",
-                                                 "ivcsw_per_req", "kinsn_per_req", "littles"])
+                                                 "ivcsw_per_req", "kinsn_per_req", "littles", "cref_per_req", "cmiss_per_req",
+                                                 "l1dmiss_per_req"])
 
     def test_cells(self):
         sw0 = {"1": (10, 1), "2": (5, 0)}
@@ -538,6 +540,24 @@ class SyscountTest(unittest.TestCase):
         self.assertEqual(lines, {"SQEs": ["4.0000", "0.0000", "0.0000"], "recv calls": ["2.0000", "3.0000", "1.5000"]})
         self.assertIn("c1 (new) had 2 errors", out)
         self.assertNotIn("base rps", out)
+
+
+class CacheColumnsTest(unittest.TestCase):
+    """F-414: キャッシュの列と表。"""
+
+    def test_cells(self):
+        before = {"cref": 100, "cmiss": 10}
+        after = {"cref": 1100, "cmiss": 30}
+        self.assertEqual(proxy_ab.cache_cells(before, after, 10), ["100.0", "2.0", "-"])
+        self.assertEqual(proxy_ab.cache_cells(None, None, 10), ["-"] * 3)
+
+    def test_summary_tables(self):
+        out = run(tsv([row(1, "base", cmiss_per_req="10"), row(1, "new", cmiss_per_req="12")]))
+        self.assertIn("user-space cache misses per request", out)
+        self.assertIn("1.2000", out)
+        self.assertNotIn("cache references", out)
+        old = run(tsv([row(1, "base"), row(1, "new")], columns=proxy_ab.COLUMNS[:20]))
+        self.assertNotIn("cache", old)
 
 
 if __name__ == "__main__":

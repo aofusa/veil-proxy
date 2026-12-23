@@ -19,6 +19,8 @@ HTTP/1.1・HTTP/2・h2c・HTTP/3 × 静的配信・上流への転送 × 3B・54
 区間は命令数と同じで、読むのは前後の 2 回だけ。読み方と数えない物は README。
 `littles`（F-414）は負荷の道具の「処理量 × 平均の応答時間」= 流れていた要求の数。new/base が 0.9〜1.1 の外の場合は
 `--summary` の末尾で知らせる（その場合の p99・サイクル・処理量はそのまま比べない）。
+`cref_per_req`・`cmiss_per_req`・`l1dmiss_per_req`（F-414）はユーザー空間のキャッシュの参照・ミス・L1D の読みのミス
+（命令数と同じ仕組み。開けないイベントは `-`）。
 `--count` は A/B の代わりに、場合ごと・側ごとに短く 1 回流して、要求あたりの io_uring_enter・SQE・socket の syscall の数を
 数える（`tools/perf/syscount.c` を `cc` でビルドして `LD_PRELOAD`。処理量は比べない。別のファイルに書く。F-414）。
 
@@ -70,7 +72,7 @@ import istat  # noqa: E402
 COLUMNS = ["round", "target", "case", "rps", "p99_us", "errors", "wrk_timeouts", "cpu_us_per_req", "user_us_per_req",
            "sys_us_per_req", "insn_per_req", "cycles_per_req", "elapsed_s", "stretched",
            "syscr_per_req", "syscw_per_req", "vcsw_per_req", "ivcsw_per_req", "kinsn_per_req",
-           "littles"]
+           "littles", "cref_per_req", "cmiss_per_req", "l1dmiss_per_req"]
 # `--count`（F-414）の共有ファイルの形（`tools/perf/syscount.c` と同じ）と、数える列
 SYSCOUNT_ROWS, SYSCOUNT_COLS = 256, 64
 SYSCOUNT_URING = ("io_uring_enter", "io_uring_wait", "io_uring_errors", "sqe")
@@ -86,6 +88,10 @@ KERNEL_SIDE_TABLES = (("syscr_per_req", "read-family syscalls (syscr)", 4),
                       ("syscw_per_req", "write-family syscalls (syscw)", 4),
                       ("vcsw_per_req", "voluntary context switches", 4),
                       ("kinsn_per_req", "kernel-side instructions", 0))
+# `--summary` が比の表にするキャッシュの列（F-414）。(列, 見出し, 小数の桁)
+CACHE_TABLES = (("cref_per_req", "user-space cache references", 1),
+                ("cmiss_per_req", "user-space cache misses", 1),
+                ("l1dmiss_per_req", "user-space L1D read misses", 1))
 # 負荷が指定の秒数のこの倍を越えて延びた回は `stretched`（B-677。止まった接続が負荷ツールを待たせた回）
 STRETCH_FACTOR = 1.5
 CLEAR, TLS, BACKEND = 18080, 18443, 18081
@@ -829,6 +835,28 @@ def kernel_side_cells(sys0, sys1, sw0, sw1, k0, k1, n):
     return cells
 
 
+_noted_cache = set()
+
+
+def open_cache(pid):
+    """キャッシュのカウンタ（F-414）。開けないイベントは理由を 1 回ずつ出す。"""
+    counters, failed = istat.open_cache_counters(pid)
+    for kind, reason in failed.items():
+        if kind not in _noted_cache:
+            _noted_cache.add(kind)
+            print(f"note: cache counter unavailable ({reason}); {kind}_per_req will be '-'", file=sys.stderr, flush=True)
+    return counters
+
+
+def cache_cells(before, after, n):
+    """列 `cref_per_req`・`cmiss_per_req`・`l1dmiss_per_req`（数えられなかった物は `-`）。"""
+    cells = []
+    for kind, _, _ in istat.CACHE_EVENTS:
+        ok = before is not None and after is not None and kind in before and kind in after
+        cells.append(f"{(after[kind] - before[kind]) / n:.1f}" if ok else "-")
+    return cells
+
+
 def measure(args, binary, config, target, rnd, case, writer):
     name, tool, url = case
     addr = f"127.0.0.1:{CLEAR}"
@@ -858,16 +886,19 @@ def measure(args, binary, config, target, rnd, case, writer):
             note_no_counters(istat.last_reason)
         # 核の側の命令数（F-413）。開けない機械では黙って `-`
         kcounters = istat.open_kernel_counters(srv.pid) if counters else None
+        ccounters = open_cache(srv.pid) if counters else None
         u0, s0 = cpu_ticks(srv.pid)
         sys0, sw0 = read_syscalls(srv.pid), read_switches(srv.pid)
         i0 = counters.read() if counters else None
         k0 = kcounters.read() if kcounters else None
+        c0 = ccounters.read() if ccounters else None
         (rps, p99, errs, timeouts, reqs), raw, elapsed = run_load(cmd, parse, no_result)
         i1 = counters.read() if counters else None
         k1 = kcounters.read() if kcounters else None
+        c1 = ccounters.read() if ccounters else None
         sys1, sw1 = read_syscalls(srv.pid), read_switches(srv.pid)
         u1, s1 = cpu_ticks(srv.pid)
-        for c in (counters, kcounters):
+        for c in (counters, kcounters, ccounters):
             if c:
                 c.close()
     finally:
@@ -886,9 +917,11 @@ def measure(args, binary, config, target, rnd, case, writer):
         stretched = True
         row[COLUMNS.index("cpu_us_per_req"):COLUMNS.index("elapsed_s")] = ["-"] * 5
         kernel_side = ["-"] * len(kernel_side)
+        c0 = None
     row.append(int(stretched))
     row += kernel_side
     row.append(littles_cell(rps, mean_latency_us(tool, raw)))
+    row += cache_cells(c0, c1, n)
     if stretched:
         # 止まり方を後から調べられるよう、外す回の負荷ツールの出力を `--out` の横に残す（やり直しはしない）
         raw_dir = Path(f"{args.out}.raw")
@@ -1061,10 +1094,10 @@ def summarize_counts(rows, names, cut=()):
         print()
 
 
-def summarize_kernel_side(rows, names, cut=()):
-    """核の側の列（F-413）の中央値・最小値と new/base の比を、列ごとの表にする。両側の値があるケースだけ出し、
+def summarize_kernel_side(rows, names, cut=(), tables=KERNEL_SIDE_TABLES):
+    """核の側の列（F-413。`tables` でキャッシュの列〈F-414〉も）の中央値・最小値と new/base の比を、列ごとの表にする。両側の値があるケースだけ出し、
     どのケースにも無い列（古い TSV など）は表ごと出さない。比の分母が 0 なら `-`。"""
-    for key, label, digits in KERNEL_SIDE_TABLES:
+    for key, label, digits in tables:
         lines = []
         for name in names:
             b, n = ([v for v in (num(r.get(key)) for r in rows if r["case"] == name and r["target"] == t) if v is not None]
@@ -1131,6 +1164,7 @@ def summarize(path, excluded_only=False):
         return
     summarize_counts(rows, names, cut)
     summarize_kernel_side(rows, names, cut)
+    summarize_kernel_side(rows, names, cut, CACHE_TABLES)
     marked = summarize_littles(rows, names, cut)
     print(f"{'case':<20}{'base rps':>12}{'new rps':>12}{'new/base':>10}{'wins':>7}{'base cpu':>10}{'new cpu':>9}{'errs':>6}"
           f"{'cut b/n':>9}")
