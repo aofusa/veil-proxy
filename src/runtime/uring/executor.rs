@@ -1281,7 +1281,7 @@ pub(crate) fn raw_io_turn_over(cx: &Context<'_>) -> bool {
 #[cold]
 #[inline(never)]
 fn raw_io_limit(r: &RawIo, total: u64) -> bool {
-    if total - r.run.get() >= RAW_RUN_MAX {
+    if total - r.run.get() >= RAW_RUN_MAX || total - r.reaped.get() >= RAW_IO_MAX {
         // 譲りが刈り取る（`yield_now` の最初の poll・[`raw_io_proceed`]）
         r.run.set(total);
         return true;
