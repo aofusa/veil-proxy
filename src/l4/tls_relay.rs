@@ -1025,17 +1025,17 @@ mod tests {
         };
         let key_update = take(b"", true);
         let data = take(&[7; FULL_RECORD], false);
-        let (first, rest) = data.split_at(1000);
+        // 何も届いていない・平文の出ないレコードだけ・途中までのレコード・残り
+        let steps = [
+            (Vec::new(), 0),
+            (key_update, 0),
+            (data[..1000].to_vec(), 0),
+            (data[1000..].to_vec(), FULL_RECORD),
+        ];
         crate::runtime::block_on(async move {
             let mut server = ServerTls::for_test(ours, server);
-            // 何も届いていない・平文の出ないレコードだけ・途中までのレコード・残り
-            for (sent, plaintext) in [
-                (&[][..], 0),
-                (&key_update[..], 0),
-                (first, 0),
-                (rest, FULL_RECORD),
-            ] {
-                sock.write_all(sent).unwrap();
+            for (sent, plaintext) in steps {
+                sock.write_all(&sent).unwrap();
                 poll_fn(|cx| {
                     while crate::runtime::executor::coop_proceed(cx) {}
                     let (res, buf) = server.read_now(relay_buf());
