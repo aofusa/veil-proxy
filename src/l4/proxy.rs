@@ -8,7 +8,7 @@ use crate::runtime::offload::offload;
 // splice(2) は Linux 専用（設計ドキュメント 3.3 節）。BSD は forward_direction の
 // ユーザースペース read/write 転送へフォールバックするため splice/Pipe は使わない。
 #[cfg(target_os = "linux")]
-use crate::runtime::splice::{splice, Pipe};
+use crate::runtime::splice::Pipe;
 use crate::runtime::tcp::TcpStream as IoUringTcpStream;
 use crate::runtime::time::{coarse_now, sleep, timeout};
 
@@ -718,16 +718,50 @@ fn release_pipe(pipe: Pipe) {
     });
 }
 
-/// reactor のビルドで、中継の輪が実行器へ譲るまでに動かす量（`proxy/splice.rs` の `SPLICE_YIELD_BYTES` と同じ値。
-/// B-295・B-857）
-#[cfg(all(target_os = "linux", veil_rt_reactor))]
+/// 中継の輪が実行器へ譲るまでに動かす量（`proxy/splice.rs` の `SPLICE_YIELD_BYTES` と同じ値。B-295・B-857）
+#[cfg(target_os = "linux")]
 const SPLICE_YIELD_BYTES: usize = 1024 * 1024;
+
+/// 非ブロッキングの `splice(2)` をその場で 1 回呼ぶ（F-400。`EINTR` はやり直し、`EAGAIN` は `WouldBlock`）。
+///
+/// io_uring の `IORING_OP_SPLICE` はソケットが相手でも常にカーネルのワーカースレッドへ回されるので、使わない。
+/// 呼ぶ側は、ソケットが `O_NONBLOCK`（accept・connect の側とも生成時に設定する）で、パイプが `Pipe::new`
+/// （`O_NONBLOCK`）のものだけを渡すこと。`SPLICE_F_NONBLOCK` はパイプの側にしか効かないので、ブロッキングの
+/// ソケットを渡すとワーカーが止まる。`SPLICE_F_MORE` は付けない（B-25）
+#[cfg(target_os = "linux")]
+fn splice_nonblocking(
+    fd_in: crate::runtime::handle::RawFd,
+    fd_out: crate::runtime::handle::RawFd,
+    len: usize,
+) -> io::Result<usize> {
+    loop {
+        // SAFETY: 両方の fd は呼び出し元が借りている持ち主（ストリーム・パイプ）の生きている fd で、呼び出しの間は
+        // 閉じられない。オフセットは null（ソケット・パイプは持たない）なので、ユーザー空間のメモリは渡らない。
+        let r = unsafe {
+            libc::splice(
+                fd_in,
+                std::ptr::null_mut(),
+                fd_out,
+                std::ptr::null_mut(),
+                len,
+                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        if r >= 0 {
+            return Ok(r as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
 
 /// 1 方向の splice ゼロコピー転送ループ（F-30）。
 ///
 /// `src(socket) → pipe → dst(socket)` の 2 段 splice でカーネル内転送する。ユーザースペースの
 /// バッファを一切経由しない（メモリコピー・ヒープ確保なし）。`readable()`/`writable()`
-/// （POLL_ADD）で待機し、ノンブロッキング splice をドレインループで回す（エッジトリガ）。
+/// （io_uring では POLL_ADD）で待機し、ノンブロッキングの `splice(2)` をその場で呼ぶドレインループで回す（F-400）。
 #[cfg(target_os = "linux")]
 async fn forward_direction_splice(
     src: &IoUringTcpStream,
@@ -739,7 +773,6 @@ async fn forward_direction_splice(
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
     let mut total = 0usize;
-    #[cfg(veil_rt_reactor)]
     let mut since_yield = 0usize;
 
     'outer: loop {
@@ -754,7 +787,7 @@ async fn forward_direction_splice(
 
         // 読めるだけ src → pipe → dst へ流す（EAGAIN になるまでドレイン）。
         loop {
-            let n = match splice(src_fd, pipe.write_fd, BUF_SIZE).await {
+            let n = match splice_nonblocking(src_fd, pipe.write_fd, BUF_SIZE) {
                 Ok(0) => break 'outer, // src が EOF（接続クローズ）
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break, // 出尽くした → 再 poll
@@ -764,7 +797,7 @@ async fn forward_direction_splice(
             // pipe にある n バイトを dst へすべて流す（dst のバックプレッシャに対応）。
             let mut moved = 0;
             while moved < n {
-                match splice(pipe.read_fd, dst_fd, n - moved).await {
+                match splice_nonblocking(pipe.read_fd, dst_fd, n - moved) {
                     Ok(0) => break 'outer, // dst クローズ
                     Ok(m) => moved += m,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -777,16 +810,13 @@ async fn forward_direction_splice(
                 }
             }
             total += n;
-            // B-857: reactor の splice はその場で終わるので、送る側と受ける側が途切れない間は `WouldBlock` が来ず、
-            // タスクが 1 度も `Pending` を返さない。同じワーカーのほかの接続を止めないよう、量で譲る（B-295 と同じ）。
-            // 譲るのはパイプを流し切った後なので、ここで落とされてもパイプに残りは無い。io_uring は完了待ちで譲る
-            #[cfg(veil_rt_reactor)]
-            {
-                since_yield += n;
-                if since_yield >= SPLICE_YIELD_BYTES {
-                    since_yield = 0;
-                    crate::runtime::yield_now().await;
-                }
+            // B-857: splice はその場で終わる（F-400 で io_uring のビルドも）ので、送る側と受ける側が途切れない間は
+            // `WouldBlock` が来ず、タスクが 1 度も `Pending` を返さない。同じワーカーのほかの接続を止めないよう、
+            // 量で譲る（B-295 と同じ）。譲るのはパイプを流し切った後なので、ここで落とされてもパイプに残りは無い
+            since_yield += n;
+            if since_yield >= SPLICE_YIELD_BYTES {
+                since_yield = 0;
+                crate::runtime::yield_now().await;
             }
         }
     }
@@ -893,8 +923,8 @@ async fn bidirectional_forward_wasm(
 /// クライアントと upstream の間でバイダイレクショナル転送を行う（Proxy-Wasm のネットワークフィルタの無い接続。フィルタの
 /// ある接続は `bidirectional_forward_wasm`）。
 ///
-/// 各方向に pipe を 1 本割り当て、`splice(2)`（`IORING_OP_SPLICE`）でカーネル内ゼロコピー
-/// 転送する。ユーザースペースのバッファ確保・コピーが発生しない。pipe 作成に失敗した場合
+/// 各方向に pipe を 1 本割り当て、その場の非ブロッキングの `splice(2)` でカーネル内ゼロコピー
+/// 転送する（F-400）。ユーザースペースのバッファ確保・コピーが発生しない。pipe 作成に失敗した場合
 /// （fd 上限等）のみ、従来のユーザースペース read/write フォールバックを使う。
 pub async fn bidirectional_forward(
     client: IoUringTcpStream,
