@@ -38,11 +38,13 @@
   Pulley では何倍も掛かる。燃料を使い切らせる試験は、実時間の上限（1 秒）より十分早く尽きる量にする（B-634）。
 - 同期の「読めるだけ読む」輪（`WouldBlock` まで）には、量だけでなく読みの回数の上限を置く。相手が途切れずに送る間は
   `WouldBlock` が来ず、平文などの進みが出ない入力は量の判定に届かない。reactor で可読の待ちから `continue` するだけの腕は
-  `CoopTick` を数える（`ReadableFd` は予算を数えない）（B-858・B-865）。平文が出るまで回る `read_plaintext` の輪も同じ形。上限は
-  呼び出し側の輪に置く（`READ_STEP` と `RelayClient::read_now`）。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
-  フューチャまで太る。上限を 1 回にしない（満杯のレコードは 16 KiB の読み 1 回に収まらない）（B-774）。
+  `CoopTick` を数える（`ReadableFd` は予算を数えない）（B-858・B-865）。平文が出るまで回る `read_plaintext` の輪も同じ形。上限は、呼び出し側の輪（`READ_STEP` と `RelayClient::read_now`）か、受信のスクラッチを借りる同期のクロージャの中（`READ_TRY`。
+  B-880）に置く。`async fn` の本体に回数の変数を置くと、待ちをまたぐ変数になって `read` のフューチャまで太る。io_uring の `read` は
+  数えずに、平文の出ない読みが満杯なら `yield_now` で譲り、短ければ（受信の列を読み切った）空振りの `read(2)` をせずに可読を待つ
+  （短い読みでも譲ると、細切れに届く大きいレコードで断片ごとに譲る）。上限で `WouldBlock` を返す前に、close_notify を受けていないかを見る
+  （ソケットが空だと、次の可読が来ない。B-880）。上限を 1 回にしない（満杯のレコードは 16 KiB の読み 1 回に収まらない）（B-774）。
 - rustls は空のデータを送らないので、空のレコードを送る相手の試験は、暗号の実装（`Tls13AeadAlgorithm`）を包んで作る
-  （`l4::tls_relay` の試験の `EmptyRecords`。B-774）。
+  （`pool::idle_tls_test_util` の `handshake_with_empty_records`・`records_without_plaintext`。B-774・B-880）。
 
 ### io_uring の実行器・Future の待ち方
 
@@ -101,13 +103,25 @@
 
 - epoll はレベルトリガで、待機のある方向だけを武装したまま使う（`EPOLLET` は使わない。B-75/F-297）。`ReadableFd` は起床後も確認用の
   `poll(2)` を省略しない（HTTP/2 の select で偽の Ready は読み取りの待ちに化ける。ユーザー空間の TLS は `read_ready` で戻る。B-769）。fd は閉じる前に `unregister` し、番号の再利用は
-  `forget_stale_fd` で古い記録を消す。タスクは 1 回の poll で I/O を `COOP_BUDGET` までしか進めず（インラインの初回 poll は別の予算。分け合うと束の途中のストリームが落ちる）、実行器は `EVENT_INTERVAL` ごとに
-  poller を見る（速い相手の接続が他を飢えさせない。B-332）。待たずに終わり得る読み書きの Future を足すときは、syscall の前に
+  `forget_stale_fd` で古い記録を消す。タスクは 1 回の poll で I/O を `COOP_BUDGET` までしか進めず（インラインの初回 poll は別の予算。分け合うと束の途中のストリームが落ちる）、実行器は `EVENT_INTERVAL` ごとに、予算を使い切るタスクが居る間は時間を区切って（`COOP_POLL_AFTER`）
+  poller を見る（速い相手の接続が他を飢えさせない。B-332・B-862）。待たずに終わり得る読み書きの Future を足すときは、syscall の前に
   `coop_proceed` を呼ぶ（AIO の `EAGAIN` のフォールバックが呼んでいなかった。B-626 の見直し 5）。kqueue の readiness ヒントは維持し、ヒントが無いときの `poll(2)` フォールバックを消さない（F-141）。
   kqueue の読み取りのヒントは、可読の待ち（`Readable`・`ReadableFd`・`ReadableLazy`）が張った登録のイベントだけが残す。次の poll でヒントを
   使う待ちは `register_read_hinted`、それ以外（`EAGAIN` の後に待つ読み・`accept` など）は `register_read` で登録する。確認の
   `poll(2)` で `Ready` を返すときは `disown_read_event` を呼ぶ（張ってあるイベントは、macOS のほかの核では、読み切った後に古い
   `data` のまま届く）。守らないと、偽の `Ready` の後の待つ読みに閉じ込められる（B-854）。
+- 予算（`COOP_BUDGET`）を使い切ったタスクが居た周の終わりは、`EVENT_INTERVAL` を待たず、前の park から `COOP_POLL_AFTER` が過ぎていれば
+  イベントとタイマーを取り込む（回数だけで決めると、隣の接続の待ちがホストの遅さに比例する。B-862）。予算切れで `Pending` を返す道は必ず
+  `coop_proceed` を通す（印を立てるのはここだけ）。前の park の時刻は `timer::refresh_now` が置く `LOOP_NOW` を使うので、`refresh_now` は
+  各 poller の `park` の終わり以外から呼ばない（取り込まずに進めると、門が閉じたままになる）。
+  取り込みの遅れの上限は「250 µs + 1 周」で、門の時刻を過ぎた後も予算切れが続く時だけ成り立つ（1 度だけ使い切って以後は自己起床だけの
+  タスクが居る間は `EVENT_INTERVAL` 回ごと）。WSAPoll は park の費用が待機中の接続の数に比例するので、門を前の park が渡したソケット
+  1 つごとに `COOP_POLL_AFTER_PER_SOCKET` 延ばす。
+- 実行器の取り込みの頻度を変える時は、poller ごとの 1 回の費用（epoll・kqueue は定数、WSAPoll は接続の数に比例）を先に確かめる
+  （独立の見直しで、費用が台数に比例する WSAPoll が見つかった）。WSAPoll のビルドだけ、取り込みの間隔を、前の park が渡したソケットの
+  数に比例して延ばす（250 µs + 16 µs × 数。係数は実測していない）（B-862）。
+- FreeBSD の `aio` では、書き込みは必ず 1 回は park をまたぐ（完了が `EVFILT_AIO` でしか届かない）。「小さい書き込みは同じ poll で
+  終わる」前提の試験・設計は `aio` で崩れる（B-883）。
 - fd ごとの待機者は `WakerSlot`（F-166）。
 - `block_on` は poller を作り直し、タスクは `block_on` をまたいで残らない。fd 表も一緒に空にする（`reset_fd_table`。「武装済み」の
   記録が残ると `epoll_ctl` を呼ばずに永久に待つ。F-297）。

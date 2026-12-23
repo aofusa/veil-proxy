@@ -118,6 +118,11 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - BSD のゲストの段の合否は、段の戻り値でなく、集計の行（`ok=`・`bad=`）と `test result` の行の有無で見る。試験のバイナリが
   信号で落ちると `error: test failed, to rerun pass --lib` だけが出る。その時は、終わっていなかった試験（`-- --list` の一覧と、
   結果の出た試験の差）の先頭の数本を `--exact` で 1 本ずつ回すと、数分で特定できる（B-828）。
+- BSD のゲストの台本: NetBSD は wasmtime が path 依存なので lint は `--no-deps`（`clippy-nodeps`）で回す。依存ごと lint すると
+  `third_party/wasmtime` の指摘で落ち、veil のコードが lint されない。OpenBSD のゲストには clippy が無い。
+- 流し続ける E2E は、準備と送信の長さが veil の期限（本文・上流の応答の待ち 30 秒など）と競らないようにする。読み捨てられる
+  フレームのように数が要点でないものは、送りながら暗号化して時間で止める。数が要点で先に暗号化するものは、試験の veil の期限を
+  長くする（遅いホストは Linux の CI の約 10 倍掛かる。B-879）。
 - OpenBSD のゲストで、動いているプロセスに lldb を付けない（付けた所で相手が落ちる）。コアを読むデバッガ（egdb）を試験と
   並べて回さない（ゲストが 10 分以上応答しなくなった）。ゲストへ複数行の台本を `bsd-vm.sh run` の引数で渡さない
   （OpenBSD の ksh が引用を読めない。1 行の base64 にして送り、ゲストの中でファイルに戻して回す）。
@@ -389,4 +394,6 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   入り、別のコミットを黙ってビルドする。道具（`tools/perf`）だけを使う台本は、`git archive` で道具を写して使う。
 - 遠隔のシェルへ 1 行で渡す `A && B && C &` は、AND の列ごと背景になり、その標準入力は `/dev/null` になる（先頭の `cat > file` が 0 バイトを
   書く）。ファイルを置く呼び出しと、起動する呼び出しを分ける。
+- 標準の場合（GET・100 KB の POST）は協調の予算（B-816）を使い切らない。予算・実行器・TLS の読みの輪を変えた時は、大きい上りの
+  場合でも測る（F-405。それまでは道具の写しの `POST_BODY` を書き換えて測る）。
 - `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。
