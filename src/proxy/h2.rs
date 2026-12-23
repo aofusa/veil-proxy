@@ -5773,7 +5773,8 @@ where
         while let Some(chunk) = req_rx.recv().await {
             req_size = req_size.saturating_add(chunk.len() as u64);
             if send_backend_chunk(backend, chunk).await.is_err() {
-                break 'upload;
+                let (s, sz) = h2_emit_error(resp_tx, notify, 502, b"Bad Gateway").await;
+                return (s, sz, req_size);
             }
             notify.notify();
         }

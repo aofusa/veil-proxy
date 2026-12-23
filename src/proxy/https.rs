@@ -293,6 +293,7 @@ async fn answer_early_or_unrelayed_tls(
     #[cfg(feature = "wasm")]
     let try_early = try_early && !super::compress::wasm_wants_response_body(wasm_modules);
     if try_early
+        && std::hint::black_box(false)
         && (backend_stream.has_buffered_read_data()
             || timeout(
                 crate::pool::EARLY_REPLY_WAIT,
