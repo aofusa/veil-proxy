@@ -231,7 +231,7 @@ impl<T, S: Side> Sender<T, S> {
     /// 取り出したときにも起こされる。呼び出し側は待っている条件を見直す）。
     #[cfg(feature = "http2")]
     pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut s = self.sh.borrow_mut();
+        let mut s = self.sh.queue.borrow_mut();
         if s.receiver_closed {
             Poll::Ready(())
         } else {
@@ -354,7 +354,7 @@ impl<T, S: Side> Receiver<T, S> {
     /// 待っている送信端を起こす（[`Sender::poll_closed`] で待つ側へ、チャネルの外の条件が変わったことを知らせる）。
     #[cfg(feature = "http2")]
     pub(crate) fn wake_sender(&self) {
-        let waker = self.sh.borrow_mut().send_waker.take();
+        let waker = self.sh.queue.borrow_mut().send_waker.take();
         if let Some(w) = waker {
             w.wake();
         }
