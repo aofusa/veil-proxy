@@ -1231,7 +1231,7 @@ pub(crate) fn raw_io_due() -> bool {
 #[cold]
 #[inline(never)]
 fn raw_io_unreaped() -> bool {
-    if RAW_ROUND.with(Cell::get) == COMPLETION_ROUND.with(Cell::get) {
+    if RAW_ROUND.with(Cell::get) <= COMPLETION_ROUND.with(Cell::get) {
         return true;
     }
     raw_io_restart();
