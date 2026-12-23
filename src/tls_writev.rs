@@ -259,6 +259,10 @@ pub(crate) const READ_TRY: u8 = 0;
 pub(crate) const READ_READY: u8 = if cfg!(veil_rt_reactor) { 1 } else { READ_TRY };
 /// `read`（平文が出るまで待つ）。reactor は生の `read(2)` の前に予算を数える
 pub(crate) const READ_WAIT: u8 = 2;
+/// [`READ_TRY`] のうち、生の `read(2)` 1 回で平文が出なければ `Interrupted` を返すもの（サーバの側だけ）。回数の上限は
+/// 呼び出し側（`l4::tls_relay::RelayClient::read_now`）が持つ。本体に回数の変数を置くと、待ちをまたぐ変数になって `read` の
+/// フューチャまで太る（B-774）
+pub(crate) const READ_STEP: u8 = 3;
 
 /// `fill_plaintext_nonblocking` の読み溜めの上限。`mesh::tcp::BUF`（`pump` の 1 回分）と同じ値で、次の `pump` の `read`
 /// 1 回で空になる。暗号文が溜まっている間は、1 回の `pump` が運ぶ量が約 48 KiB になり、その分の書き込みと可読の待ちが
@@ -267,7 +271,7 @@ pub(crate) const FILL_MAX: usize = 64 * 1024;
 /// 1 回の読み（16 KiB）で出る平文の上限: 前の読みの残りで揃うレコード 1 つと、その読みに丸ごと入る分
 pub(crate) const FILL_PER_READ: usize = 2 * 16384;
 /// `fill_plaintext_nonblocking` の 1 回の呼び出しで、生の読み（16 KiB）を行う回数の上限。平文の出ないレコードの列は
-/// 大きさの判定に届かないので、回数でも区切る（B-865）
+/// 大きさの判定に届かないので、回数でも区切る（B-865）。L4 の TLS 終端の `read_now` も同じ回数で区切る（B-774）
 pub(crate) const FILL_READS: usize = FILL_MAX / 16384;
 
 /// ソケットを生の `read(2)`・`writev(2)` で読み書きする経路が、協調の予算を 1 回数える（reactor だけ。B-816）。平文・kTLS の

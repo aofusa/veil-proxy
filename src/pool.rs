@@ -2282,13 +2282,22 @@ pub(crate) mod idle_tls_test_util {
     /// TLS 1.3 の握手をメモリの上で済ませ、サーバが握手の後に送る NewSessionTicket（`tickets` 枚）の暗号文を、クライアント
     /// へ渡さずに返す
     pub(crate) fn handshake(tickets: usize) -> (ClientConnection, ServerConnection, Vec<u8>) {
+        let provider = Arc::new(crate::tls_provider::provider::default_provider());
+        handshake_as(tickets, provider)
+    }
+
+    /// [`handshake`] の、クライアントの暗号の実装を選ぶ形（rustls が自分では送らないレコードを作る試験。B-774）
+    pub(crate) fn handshake_as(
+        tickets: usize,
+        client_provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (ClientConnection, ServerConnection, Vec<u8>) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let provider = Arc::new(crate::tls_provider::provider::default_provider());
         let cert_der = ck.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
         );
-        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -2297,7 +2306,7 @@ pub(crate) mod idle_tls_test_util {
         server_cfg.send_tls13_tickets = tickets;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        let client_cfg = rustls::ClientConfig::builder_with_provider(client_provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)

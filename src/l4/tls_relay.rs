@@ -34,7 +34,7 @@ use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::BufResult;
 use crate::runtime::tcp::{wait_readable_fd, wait_writable_fd, ReadableFd, TcpStream};
 use crate::runtime::time::{coarse_now, sleep};
-use crate::tls_writev::ClientTlsWrite;
+use crate::tls_writev::{answer_records_now, ClientTlsWrite, FILL_READS};
 
 /// 中継のクライアントの側（TLS のサーバ側のストリーム）。どの操作も待たず、終わった後に借用を残さない。
 pub(crate) trait RelayClient {
@@ -47,9 +47,31 @@ pub(crate) trait RelayClient {
     /// ソケットの可読では通知されないもの（復号済みの平文・受けた close_notify）が残っているか
     fn take_unread(&mut self) -> bool;
 
-    /// 待たずに 1 回読む（`buf` は空）。平文が出なければ `WouldBlock`。ユーザー空間の TLS か、[`Self::take_unread`] が真のとき
-    /// だけ呼ぶ
-    fn read_now(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>>;
+    /// 待たずに 1 回読む（`buf` は空）。届いているものが無ければ `WouldBlock`、生の読み 1 回分を取り込んで平文が出なければ
+    /// `Interrupted`。協調の予算を数えない（1 回の poll で終わる。B-816）
+    fn read_step(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>>;
+
+    /// 待たずに読む（`buf` は空）。平文が出なければ `WouldBlock`。ユーザー空間の TLS か、[`Self::take_unread`] が真のときだけ呼ぶ
+    ///
+    /// 生の読みは [`FILL_READS`] 回まで。平文の出ないレコード（KeyUpdate と空のデータの交互は、rustls の回数の制限に掛からない）
+    /// を途切れずに送る相手には `WouldBlock` が来ない。上限で戻ったときも、続きはソケットに在るので可読の待ちがすぐ終わる。
+    /// 満杯のレコードは生の読み 1 回（16 KiB）より大きいので、1 回では区切らない
+    fn read_now(&mut self, mut buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
+        for _ in 0..FILL_READS {
+            let (res, returned) = self.read_step(buf);
+            buf = returned;
+            match res {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                res => return (res, buf),
+            }
+        }
+        // `WouldBlock` で戻る読みと同じく、取り込んだ KeyUpdate に答える
+        let fd = self.socket().as_raw_fd();
+        if let Some(conn) = self.tls() {
+            answer_records_now(fd, conn);
+        }
+        (Err(io::ErrorKind::WouldBlock.into()), buf)
+    }
 
     /// kTLS のソケットの読み取りの誤り: 平文以外のレコードなら取り出す。`Ok(true)` は close_notify、`Ok(false)` は読み捨てた
     /// （読み直す）
@@ -414,13 +436,17 @@ async fn read_tls<C: RelayClient>(
         if !client.borrow_mut().take_unread() && !more {
             wait_readable(readable).await;
         }
+        // reactor の可読の待ちは、可読なら予算を数えずにその場で終わる。平文の出ない読み・フィルタが捨てた周が続く間も
+        // 実行器へ戻るように、読む前に数える（B-816・B-865。`read_now` の中では数えられない。io_uring は待ちが必ず戻る）
+        #[cfg(veil_rt_reactor)]
+        crate::tls_writev::CoopTick.await;
         let (res, returned) = client.borrow_mut().read_now(buf);
         buf = returned;
         match res {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 more = false;
-                // 平文の出ないレコードだけだった。rustls が返事と一緒に、待たされていた暗号文も書き切ったかもしれない
-                // （`answer_records_now`）ので、書く空きを待っている側にも見せる
+                // 平文の出ないレコードだけだった（か、読みの回数の上限で戻った）。rustls が返事と一緒に、待たされていた暗号文も
+                // 書き切ったかもしれない（`answer_records_now`）ので、書く空きを待っている側にも見せる
                 if shared.tls_write_waiting.get() {
                     signals.raise(UPSTREAM_TO_CLIENT);
                 }
@@ -708,7 +734,8 @@ mod tests {
     }
 
     /// フィルタが満杯のレコードを捨て続けても、続きが在る間ずっと回らず、もう片方の方向が進む（reactor は可読の待ちがその場で
-    /// 終わるので、協調の予算で戻る）
+    /// 終わるので、協調の予算で戻る。
+    /// [`b774_discarded_plaintext_lets_the_neighbor_run`]）
     #[cfg(veil_rt_uring)]
     #[test]
     fn b774_discarded_records_do_not_hold_the_other_direction() {
@@ -753,6 +780,278 @@ mod tests {
         });
         assert_eq!(calls.matches('c').count(), RECORDS, "{calls}");
         assert!(calls.find('u').unwrap() < 3, "{calls}");
+    }
+
+    /// 常に可読のクライアント。隣のタスクが走るか、安全弁の回数に達したら終わる（EOF）
+    struct AlwaysReadable {
+        sock: TcpStream,
+        conn: rustls::ServerConnection,
+        /// 読むたびに満杯のレコードの平文が出る（偽なら、平文の出ないレコードだけ）
+        plaintext: bool,
+        calls: std::rc::Rc<Cell<u32>>,
+        neighbor_ran: std::rc::Rc<Cell<bool>>,
+    }
+
+    /// 直っていない輪はハングさせずにここで落とす
+    const SAFETY_LIMIT: u32 = 10_000;
+
+    impl RelayClient for AlwaysReadable {
+        fn socket(&self) -> &TcpStream {
+            &self.sock
+        }
+
+        fn tls(&mut self) -> Option<&mut rustls::ServerConnection> {
+            Some(&mut self.conn)
+        }
+
+        fn take_unread(&mut self) -> bool {
+            false
+        }
+
+        fn read_step(&mut self, mut buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
+            if self.neighbor_ran.get() || self.calls.get() >= SAFETY_LIMIT {
+                return (Ok(0), buf);
+            }
+            self.calls.set(self.calls.get() + 1);
+            if !self.plaintext {
+                return (Err(io::ErrorKind::WouldBlock.into()), buf);
+            }
+            buf.resize(FULL_RECORD, 7);
+            (Ok(FULL_RECORD), buf)
+        }
+
+        fn mark_truncated(&self) {}
+    }
+
+    /// 全部捨てるフィルタ
+    struct Discard;
+
+    impl DataFilter for Discard {
+        fn apply(&mut self, mut buf: Vec<u8>) -> impl Future<Output = Option<Vec<u8>>> {
+            buf.clear();
+            std::future::ready(Some(buf))
+        }
+    }
+
+    /// 書く物の出ない可読が続く間も、同じ実行器のほかのタスクが走る（reactor の可読の待ちは予算を数えない）
+    fn the_neighbor_runs(plaintext: bool) {
+        use std::rc::Rc;
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let (_client, conn, _) = util::handshake(0);
+        let (sock, mut peer) = util::plain_pair();
+        // 読まれないまま残るので、ずっと可読
+        peer.write_all(b"x").unwrap();
+        let (upstream, up) = util::plain_pair();
+        drop(up);
+        let (calls, ran) = crate::runtime::block_on(async move {
+            let calls = Rc::new(Cell::new(0));
+            let ran = Rc::new(Cell::new(false));
+            let mut client = AlwaysReadable {
+                sock,
+                conn,
+                plaintext,
+                calls: calls.clone(),
+                neighbor_ran: ran.clone(),
+            };
+            let neighbor = ran.clone();
+            crate::runtime::spawn(async move { neighbor.set(true) });
+            relay(
+                &mut client,
+                &upstream,
+                Duration::from_secs(10),
+                "test",
+                Discard,
+                PassThrough,
+            )
+            .await;
+            (calls.get(), ran.get())
+        });
+        drop(peer);
+        assert!(
+            ran && calls < SAFETY_LIMIT,
+            "the neighbor did not run within {SAFETY_LIMIT} reads (ran: {ran}, reads: {calls})"
+        );
+    }
+
+    /// 平文の出ないレコードの列（B-865 と同じ形）
+    #[test]
+    fn b774_records_without_plaintext_let_the_neighbor_run() {
+        the_neighbor_runs(false);
+    }
+
+    /// フィルタが捨て続ける平文の列
+    #[test]
+    fn b774_discarded_plaintext_lets_the_neighbor_run() {
+        the_neighbor_runs(true);
+    }
+
+    /// [`EMPTY`] の 1 バイトのデータを、空のデータのレコードにして送る暗号（rustls は空のデータを送らない）
+    struct EmptyRecords(&'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm);
+    struct EmptyRecordsEncrypter(Box<dyn rustls::crypto::cipher::MessageEncrypter>);
+
+    const EMPTY: &[u8] = &[0];
+
+    impl rustls::crypto::cipher::Tls13AeadAlgorithm for EmptyRecords {
+        fn encrypter(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Box<dyn rustls::crypto::cipher::MessageEncrypter> {
+            Box::new(EmptyRecordsEncrypter(self.0.encrypter(key, iv)))
+        }
+
+        fn decrypter(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Box<dyn rustls::crypto::cipher::MessageDecrypter> {
+            self.0.decrypter(key, iv)
+        }
+
+        fn key_len(&self) -> usize {
+            self.0.key_len()
+        }
+
+        fn extract_keys(
+            &self,
+            key: rustls::crypto::cipher::AeadKey,
+            iv: rustls::crypto::cipher::Iv,
+        ) -> Result<
+            rustls::ConnectionTrafficSecrets,
+            rustls::crypto::cipher::UnsupportedOperationError,
+        > {
+            self.0.extract_keys(key, iv)
+        }
+    }
+
+    impl rustls::crypto::cipher::MessageEncrypter for EmptyRecordsEncrypter {
+        fn encrypt(
+            &mut self,
+            mut msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
+            seq: u64,
+        ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, rustls::Error> {
+            if msg.typ == rustls::ContentType::ApplicationData && msg.payload.to_vec() == EMPTY {
+                msg.payload = rustls::crypto::cipher::OutboundChunks::new_empty();
+            }
+            self.0.encrypt(msg, seq)
+        }
+
+        fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+            self.0.encrypted_payload_len(payload_len)
+        }
+    }
+
+    /// クライアントが [`EmptyRecords`] で書く接続
+    fn handshake_with_empty_records() -> (rustls::ClientConnection, rustls::ServerConnection) {
+        let mut provider = crate::tls_provider::provider::default_provider();
+        let suite = provider
+            .cipher_suites
+            .iter()
+            .find_map(|suite| suite.tls13())
+            .unwrap();
+        let suite: &'static rustls::Tls13CipherSuite =
+            Box::leak(Box::new(rustls::Tls13CipherSuite {
+                common: rustls::crypto::CipherSuiteCommon {
+                    suite: suite.common.suite,
+                    hash_provider: suite.common.hash_provider,
+                    confidentiality_limit: suite.common.confidentiality_limit,
+                },
+                hkdf_provider: suite.hkdf_provider,
+                aead_alg: Box::leak(Box::new(EmptyRecords(suite.aead_alg))),
+                quic: None,
+            }));
+        provider.cipher_suites = vec![rustls::SupportedCipherSuite::Tls13(suite)];
+        let (client, server, _) = util::handshake_as(0, Arc::new(provider));
+        (client, server)
+    }
+
+    /// 平文の出ないレコード（KeyUpdate と空のデータの交互。互いに rustls の回数の制限を戻すので、相手は続けられる）が
+    /// 溜まっていても、1 回の `read_now` は決まった回数の読みで戻る。続きは失われない
+    #[test]
+    fn b774_read_now_caps_reads_without_plaintext() {
+        let (mut client, server) = handshake_with_empty_records();
+        let mut wire = Vec::new();
+        while wire.len() < 96 * 1024 {
+            client.refresh_traffic_keys().unwrap();
+            client.writer().write_all(EMPTY).unwrap();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+        }
+        client.writer().write_all(b"end").unwrap();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        let (ours, mut sock) = util::plain_pair();
+        // 読む前に全部書き終えている。相手は開けたまま
+        sock.write_all(&wire).expect("the records did not fit");
+        let mut server = ServerTls::for_test(ours, server);
+        let (res, mut buf) = server.read_now(relay_buf());
+        let e = res.expect_err("the whole stream was read in one call");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        let mut calls = 1;
+        let n = loop {
+            let (res, returned) = server.read_now(buf);
+            buf = returned;
+            calls += 1;
+            match res {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && calls < 10 => {}
+                res => break res.unwrap(),
+            }
+        };
+        assert_eq!((n, &buf[..]), (3, &b"end"[..]), "after {calls} calls");
+    }
+
+    /// 協調の予算を使い切った poll の中でも、`read_now`（1 回だけ poll して終える）は誤りにならず、データもバッファも失わない
+    /// （B-816 の `try_read` と同じ）
+    #[cfg(veil_rt_reactor)]
+    #[test]
+    fn b774_read_now_never_pends_when_the_budget_is_spent() {
+        let (mut client, server, _) = util::handshake(0);
+        let (ours, mut sock) = util::plain_pair();
+        let mut take = |data: &[u8], key_update: bool| {
+            if key_update {
+                client.refresh_traffic_keys().unwrap();
+            }
+            client.writer().write_all(data).unwrap();
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            wire
+        };
+        let key_update = take(b"", true);
+        let data = take(&[7; FULL_RECORD], false);
+        let (first, rest) = data.split_at(1000);
+        crate::runtime::block_on(async move {
+            let mut server = ServerTls::for_test(ours, server);
+            // 何も届いていない・平文の出ないレコードだけ・途中までのレコード・残り
+            for (sent, plaintext) in [
+                (&[][..], 0),
+                (&key_update[..], 0),
+                (first, 0),
+                (rest, FULL_RECORD),
+            ] {
+                sock.write_all(sent).unwrap();
+                poll_fn(|cx| {
+                    while crate::runtime::executor::coop_proceed(cx) {}
+                    let (res, buf) = server.read_now(relay_buf());
+                    match res {
+                        Ok(n) => assert_eq!((n, buf.len()), (plaintext, plaintext)),
+                        Err(e) => {
+                            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+                            assert_eq!(plaintext, 0);
+                        }
+                    }
+                    assert_eq!(buf.capacity(), crate::pool::BUF_SIZE, "the buffer was lost");
+                    Poll::Ready(())
+                })
+                .await;
+            }
+        });
     }
 
     /// フィルタが伸ばした `Vec` はプールへ返らない

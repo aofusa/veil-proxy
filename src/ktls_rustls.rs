@@ -1533,7 +1533,8 @@ impl crate::runtime::io::AsyncReadRent for KtlsServerStream {
 
 impl KtlsServerStream {
     /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
-    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
+    /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない。
+    /// `READ_STEP` は `READ_TRY` で、生の読み 1 回で平文が出なければ `Interrupted` を返す（B-774）
     async fn read_plaintext<const MODE: u8, T: IoBufMut>(
         &mut self,
         mut buf: T,
@@ -1612,7 +1613,7 @@ impl KtlsServerStream {
 
             // 平文が無い → 生 TLS を読み足してデコードする
             #[cfg(veil_rt_reactor)]
-            if MODE != crate::tls_writev::READ_TRY {
+            if MODE != crate::tls_writev::READ_TRY && MODE != crate::tls_writev::READ_STEP {
                 crate::tls_writev::CoopTick.await;
             }
             let fed = crate::tls_writev::with_rx_scratch(
@@ -1650,6 +1651,12 @@ impl KtlsServerStream {
                 },
             );
             match fed {
+                // B-774: 平文の出ないレコードの列で、この輪を回り続けない（続けるかは呼び出し側が決める）
+                Ok(crate::tls_writev::RxFed::Fed)
+                    if MODE == crate::tls_writev::READ_STEP && self.drained_buffer.is_empty() =>
+                {
+                    return (Err(io::ErrorKind::Interrupted.into()), buf);
+                }
                 Ok(crate::tls_writev::RxFed::Fed) => {}
                 Ok(crate::tls_writev::RxFed::Eof) => return (Ok(0), buf),
                 // B-691: close_notify を受けていて平文が残っていない: TCP が閉じるのを待たずに EOF を返す（その後の
@@ -1779,9 +1786,9 @@ impl crate::l4::tls_relay::RelayClient for KtlsServerStream {
         self.take_pending_plaintext()
     }
 
-    fn read_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+    fn read_step(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         crate::tls_writev::read_at_once(
-            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+            self.read_plaintext::<{ crate::tls_writev::READ_STEP }, _>(buf),
         )
     }
 
