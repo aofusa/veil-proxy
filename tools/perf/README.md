@@ -590,6 +590,16 @@ POST の宛先（`post.html`）は nginx が本文を読み切ってから返す
 python3 tools/perf/proxy_ab.py --base A --new B --h3-tls-upstream --h3load ~/h2load-h3/h2load --cases '^h3_(tlsup|proxy)_' --rounds 5 --out r.tsv
 ```
 
+### 静的配信の大きさ別（`--static`、F-412）
+
+`--static` は `/s/` の File ルートと乱数のファイル（16k〜4m）、`h2c_static_*`・`h2_static_*`・`h1_static_{100k,1m}`（sendfile。比べる相手）・`h3_static_*`（`--h3load` のときだけ）の行を足す。本体のキャッシュは無効。`--static-cache` を重ねると有効にして行の名前に `_cached` を付ける。大きい行が詰まるときは `--conns`・`--streams` を下げる
+（塊で流す前の版は、キャッシュに入らないファイルを丸ごと読み、合計 256 MiB を超えると 503。500k 以上は `--conns 8 --streams 4`）。
+
+```bash
+python3 tools/perf/proxy_ab.py --base A --new B --static --cases '_static_(16k|64k|100k)' --rounds 5 --out s.tsv
+python3 tools/perf/proxy_ab.py --base A --new B --static --cases '_static_(500k|1m|4m)' --conns 8 --streams 4 --rounds 5 --out l.tsv
+```
+
 ## kTLS + HTTP/2 の回帰の手順（`ktls_h2_repro.sh`、B-75・F-297）
 
 reactor の待ち方（武装・確認の `poll(2)`・起こす順番）や kTLS の読み取りに手を入れたら、epoll と io_uring の両方のバイナリで回す。
