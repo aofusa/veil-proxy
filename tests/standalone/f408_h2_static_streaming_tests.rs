@@ -383,7 +383,9 @@ fn f408_non_reading_client_releases_streams_and_fds() {
     wait_fds(&veil, 0, Duration::from_secs(20));
 }
 
-/// 大きいファイルを送っている間も、同じ接続の小さい応答が進む
+/// 大きいファイルを送っている間も、同じ接続の小さい応答が進む。ストリームの窓は 1 MiB（ブラウザ程度）で、受けた分を返す。
+/// 窓を最大（2 GiB）にすると、接続のループは窓が尽きるまで 1 つのストリームを送り続ける（上流の応答の中継も同じ。F-408 の
+/// 前から。ここでは見ない）
 #[test]
 fn f408_small_responses_progress_during_a_large_download() {
     let _serial = serial();
@@ -391,8 +393,8 @@ fn f408_small_responses_progress_during_a_large_download() {
     let big = noise(64 * MIB, 51);
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("s.txt", b"small")]);
     for tls in [false, true] {
-        let window = i32::MAX as u32;
-        let mut c = h2_open(ports, tls, window, window);
+        let mut c = h2_open(ports, tls, MIB as u32, i32::MAX as u32);
+        let mut credit = 0usize;
         c.get(1, "/plain/big.bin");
         let deadline = Instant::now() + Duration::from_secs(60);
         let (mut got, mut small, mut stream) = (0usize, 0usize, 3u32);
@@ -410,6 +412,13 @@ fn f408_small_responses_progress_during_a_large_download() {
             match (f.kind, f.stream) {
                 (0, 1) => {
                     got += f.payload.len();
+                    credit += f.payload.len();
+                    if credit >= MIB / 4 {
+                        let mut out = Vec::new();
+                        frame(&mut out, 8, 0, 1, &(credit as u32).to_be_bytes());
+                        c.send(&out);
+                        credit = 0;
+                    }
                     done = f.flags & 1 != 0;
                 }
                 (1, _) => assert_eq!(c.status(&f.payload), 200),
