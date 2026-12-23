@@ -286,8 +286,8 @@ impl SimpleTlsServerStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前に止まる（B-858。続きは
-    /// `read` か次の呼び出しが読む）。
+    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
@@ -303,6 +303,7 @@ impl SimpleTlsServerStream {
         let mut close_notify = false;
         drain_rustls_into(&mut self.drained_buffer, &mut close_notify, conn.reader());
         let mut buf = [0u8; 16384];
+        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -329,6 +330,11 @@ impl SimpleTlsServerStream {
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
                         return Ok(true);
+                    }
+                    // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
+                    reads += 1;
+                    if reads == crate::tls_writev::FILL_READS {
+                        return Ok(!self.drained_buffer.is_empty() || close_notify);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -504,8 +510,8 @@ impl SimpleTlsClientStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前に止まる（B-858。続きは
-    /// `read` か次の呼び出しが読む）。
+    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
     /// まだ平文が無い。kTLS で受信している場合はカーネルが平文だけを返すので常に `Ok(true)`。
@@ -516,6 +522,7 @@ impl SimpleTlsClientStream {
         let fd = self.inner.as_raw_fd();
         let conn = &mut self.conn;
         let mut buf = [0u8; 16384];
+        let mut reads = 0;
         loop {
             match raw_read(fd, &mut buf) {
                 Ok(0) => return Ok(true),
@@ -542,6 +549,11 @@ impl SimpleTlsClientStream {
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
                         return Ok(true);
+                    }
+                    // B-865: 平文の出ないレコードの列は大きさの判定に届かないので、読みの回数でも区切る
+                    reads += 1;
+                    if reads == crate::tls_writev::FILL_READS {
+                        return Ok(!self.drained_buffer.is_empty() || self.close_notify);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1427,12 +1439,14 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
-/// B-858: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は平文が出た所で戻る（溜めるのは 1 回の読みの分まで）
+/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `pump` の 1 回分（64 KiB）に届く前、または
+/// 決まった回数の読みで戻る
 #[cfg(all(test, unix))]
 mod b858_fill_plaintext_tests {
     use super::{SimpleTlsClientStream, SimpleTlsServerStream};
     use crate::pool::idle_tls_test_util as util;
     use std::io::Write;
+    use std::os::unix::io::IntoRawFd;
 
     use crate::tls_writev::{FILL_MAX, FILL_PER_READ};
 
@@ -1512,5 +1526,77 @@ mod b858_fill_plaintext_tests {
             len > FILL_MAX - FILL_PER_READ && len < FILL_MAX,
             "{len} bytes buffered"
         );
+    }
+
+    /// B-865: 読みの回数の上限。小さいレコードは大きさの判定に届かなくても、1 回の呼び出しで 64 KiB の暗号文まで
+    #[test]
+    fn b865_server_fill_plaintext_caps_reads_of_small_records() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = SimpleTlsServerStream::for_test(ours, server);
+        let _sock = util::write_small_records(client, sock);
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let len = s.drained_buffer.len();
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 server small records: {len} bytes buffered"
+        );
+        assert!(ready);
+        // 64 KiB の暗号文に入るレコードの数（1 つ 23 バイトで平文 1 バイト）
+        assert!((1..=FILL_MAX / 23).contains(&len), "{len} bytes buffered");
+    }
+
+    /// B-865: 読みの回数の上限。小さいレコードは大きさの判定に届かなくても、1 回の呼び出しで 64 KiB の暗号文まで
+    #[test]
+    fn b865_client_fill_plaintext_caps_reads_of_small_records() {
+        let (client, server, _) = util::handshake(0);
+        let (ours, sock) = util::plain_pair();
+        let mut s = SimpleTlsClientStream::for_test(ours, client);
+        let _sock = util::write_small_records(server, sock);
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let len = s.drained_buffer.len();
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 client small records: {len} bytes buffered"
+        );
+        assert!(ready);
+        // 64 KiB の暗号文に入るレコードの数（1 つ 23 バイトで平文 1 バイト）
+        assert!((1..=FILL_MAX / 23).contains(&len), "{len} bytes buffered");
+    }
+
+    /// B-865: 平文の出ないレコード（NewSessionTicket）の列でも、決まった回数の読みで戻る。チケットは 1 つの束で、
+    /// 64 KiB を超える束は rustls が断るので、量でなく読みの回数で確かめる: 境目を保つソケットの組で 8 つに分けて
+    /// 送り、1 回の読みで 1 つを取り出させる
+    #[test]
+    fn b865_client_fill_plaintext_returns_without_plaintext() {
+        let (client, _server, wire) = util::handshake(8);
+        let (ours, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let fd = ours.into_raw_fd();
+        // SAFETY: 所有権を移す
+        let stream = unsafe { crate::runtime::tcp::TcpStream::from_raw_fd(fd) };
+        let mut s = SimpleTlsClientStream::for_test(stream, client);
+        let chunks: Vec<&[u8]> = wire.chunks(wire.len().div_ceil(8)).collect();
+        assert_eq!(chunks.len(), 8);
+        for chunk in chunks {
+            peer.send(chunk).unwrap();
+        }
+        let ready = s.fill_plaintext_nonblocking().unwrap();
+        let mut byte = 0u8;
+        // SAFETY: fd は `s` が持つ開いたソケット。1 バイトの有効なバッファへ、取り出さずに待たずに読む
+        let unread = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "b865 tickets: ready {ready}, unread {unread}"
+        );
+        assert!(!ready);
+        assert_eq!(unread, 1, "the whole stream was read in one call");
     }
 }

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 // TLS の読み溜めの上限 `tls_writev::FILL_MAX` と同じ値（B-858）
 const BUF: usize = 64 * 1024;
+const _: () = assert!(BUF == crate::tls_writev::FILL_MAX);
 
 enum Ready {
     A,
@@ -135,8 +136,18 @@ where
             Ready::B
         } else {
             match wait_either(a_fd, b_fd, a_open, b_open, Duration::from_secs(1)).await {
-                Ready::A if !a.fill_ready() => continue,
-                Ready::B if !b.fill_ready() => continue,
+                // B-865: reactor の可読の待ちは、可読なら最初の poll で `Ready` を返し予算を数えない。平文の出ない読みが
+                // 続く間も実行器へ戻るように数える（io_uring は待ちが必ず戻る）
+                Ready::A if !a.fill_ready() => {
+                    #[cfg(veil_rt_reactor)]
+                    crate::tls_writev::CoopTick.await;
+                    continue;
+                }
+                Ready::B if !b.fill_ready() => {
+                    #[cfg(veil_rt_reactor)]
+                    crate::tls_writev::CoopTick.await;
+                    continue;
+                }
                 r => r,
             }
         };
@@ -278,5 +289,92 @@ mod tests {
             });
             drop(up_t.join().unwrap());
         }
+    }
+
+    /// B-865: 常に可読で平文の出ない端。隣のタスクが走るか、安全弁の回数に達したら、平文があると答えて EOF を返す
+    struct NoPlaintext {
+        sock: TcpStream,
+        calls: std::rc::Rc<std::cell::Cell<u32>>,
+        neighbor_ran: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    /// 直っていない輪はハングさせずにここで落とす
+    const SAFETY_LIMIT: u32 = 10_000;
+
+    impl AsyncReadRent for NoPlaintext {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            (Ok(0), buf)
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for NoPlaintext {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            (Ok(buf.bytes_init()), buf)
+        }
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawFd for NoPlaintext {
+        fn as_raw_fd(&self) -> crate::runtime::handle::RawFd {
+            self.sock.as_raw_fd()
+        }
+    }
+
+    impl PendingRead for NoPlaintext {
+        fn pending_read(&mut self) -> bool {
+            false
+        }
+        fn fill_ready(&mut self) -> bool {
+            if self.neighbor_ran.get() || self.calls.get() >= SAFETY_LIMIT {
+                return true;
+            }
+            self.calls.set(self.calls.get() + 1);
+            false
+        }
+    }
+
+    /// B-865: 平文の出ない可読が続く間も、`relay` は実行器へ戻って隣のタスクを走らせる（reactor の可読の待ちは
+    /// 予算を数えない）
+    #[test]
+    fn b865_relay_yields_while_no_plaintext() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let (mut peer, a_srv) = pair();
+        // 読まれないまま残るので、ずっと可読
+        peer.write_all(b"x").unwrap();
+        let (b_cli, b_peer) = pair();
+        drop(b_peer);
+        let calls = Rc::new(Cell::new(0u32));
+        let ran = Rc::new(Cell::new(false));
+        let (calls2, ran2) = (calls.clone(), ran.clone());
+        crate::runtime::block_on(async move {
+            let mut a = NoPlaintext {
+                sock: to_rt(a_srv),
+                calls: calls2,
+                neighbor_ran: ran2.clone(),
+            };
+            let mut b = to_rt(b_cli);
+            crate::runtime::spawn(async move { ran2.set(true) });
+            relay(&mut a, &mut b, Duration::from_secs(10)).await;
+        });
+        drop(peer);
+        let _ = writeln!(std::io::stderr(), "b865 relay: {} calls", calls.get());
+        assert!(ran.get());
+        assert!(
+            calls.get() < SAFETY_LIMIT,
+            "the neighbor did not run within {SAFETY_LIMIT} iterations"
+        );
     }
 }
