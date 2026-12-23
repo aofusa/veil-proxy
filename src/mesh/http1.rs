@@ -49,7 +49,7 @@ where
         + AsyncWriteRentExt
         + AsRawFd
         + BufferedReadState
-        + super::tcp::PendingRead
+        + super::tcp::RelayIo
         + super::tcp::CloseWrite
         + Unpin
         + 'static,
@@ -1090,7 +1090,7 @@ where
         + AsyncWriteRentExt
         + AsRawFd
         + BufferedReadState
-        + super::tcp::PendingRead
+        + super::tcp::RelayIo
         + Unpin
         + 'static,
 {
@@ -1635,7 +1635,7 @@ where
         + AsyncWriteRentExt
         + AsRawFd
         + BufferedReadState
-        + super::tcp::PendingRead
+        + super::tcp::RelayIo
         + Unpin
         + 'static,
 {

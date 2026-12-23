@@ -286,7 +286,7 @@ impl SimpleTlsServerStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// （メッシュの L4 転送）。読み溜めが `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または生の読みが
     /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
@@ -325,7 +325,7 @@ impl SimpleTlsServerStream {
                         );
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
-                    // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
+                    // 次の 1 回の読みで `one_way` の 1 回の読みを超え得るようになったら戻る
                     if self.drained_buffer.len()
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
@@ -510,7 +510,7 @@ impl SimpleTlsClientStream {
     }
 
     /// 可読になったソケットから、ブロックせずに TLS レコードを取り込み、復号した平文をドレインバッファへ移す
-    /// （メッシュの L4 転送）。読み溜めが `pump` の 1 回分（64 KiB）に届く前、または生の読みが
+    /// （メッシュの L4 転送）。読み溜めが `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または生の読みが
     /// 決まった回数に達したら止まる（B-858・B-865。続きは `read` か次の呼び出しが読む）。
     /// `Ok(true)` は「平文がある・相手が閉じた」
     /// （`read` が待たずに返る）、`Ok(false)` は制御レコード（TLS 1.3 の NewSessionTicket 等）だけで
@@ -544,7 +544,7 @@ impl SimpleTlsClientStream {
                         );
                     }
                     // B-858: `WouldBlock` まで読むと、相手が途切れずに送る間は戻らず、`drained_buffer` が上限なく伸びる。
-                    // 次の 1 回の読みで `pump` の 1 回分を超え得るようになったら戻る
+                    // 次の 1 回の読みで `one_way` の 1 回の読みを超え得るようになったら戻る
                     if self.drained_buffer.len()
                         > crate::tls_writev::FILL_MAX - crate::tls_writev::FILL_PER_READ
                     {
@@ -846,6 +846,24 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsServerStream {
 }
 
 impl SimpleTlsServerStream {
+    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
+    #[cfg(feature = "mesh")]
+    #[inline]
+    pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ServerConnection> {
+        match self.mode {
+            TlsMode::Rustls => self.conn.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// メッシュの L4 の中継: 待たずに 1 回読む。ユーザー空間の TLS か、復号済みの平文が残っているときだけ呼ぶ
+    #[cfg(feature = "mesh")]
+    pub(crate) fn read_plaintext_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(
+            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+        )
+    }
+
     /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
     /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない。
     /// `READ_STEP` は `READ_TRY` で、生の読み 1 回で平文が出なければ `Interrupted` を返す（B-774）
@@ -1165,6 +1183,21 @@ impl crate::runtime::io::AsyncReadRent for SimpleTlsClientStream {
 }
 
 impl SimpleTlsClientStream {
+    /// メッシュの L4 の中継（`mesh::tcp`。B-869）: ユーザー空間の TLS の状態。平文と kTLS（カーネルが暗号化・復号する）は `None`
+    #[cfg(feature = "mesh")]
+    #[inline]
+    pub(crate) fn user_space_tls(&mut self) -> Option<&mut rustls::ClientConnection> {
+        Some(&mut self.conn)
+    }
+
+    /// メッシュの L4 の中継: 待たずに 1 回読む。ユーザー空間の TLS か、復号済みの平文が残っているときだけ呼ぶ
+    #[cfg(feature = "mesh")]
+    pub(crate) fn read_plaintext_now(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        crate::tls_writev::read_at_once(
+            self.read_plaintext::<{ crate::tls_writev::READ_TRY }, _>(buf),
+        )
+    }
+
     /// `read`・`read_ready`・`try_read` の本体。`MODE` は [`crate::tls_writev`] の `READ_WAIT`（平文が出るまで待つ）か、
     /// `READ_READY`・`READ_TRY`（平文が出なければ `WouldBlock` を返す。B-769）。`READ_TRY` は協調の予算で `Pending` を返さない
     async fn read_plaintext<const MODE: u8, T: IoBufMut>(
@@ -1534,7 +1567,7 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
-/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `pump` の 1 回分（64 KiB）に届く前、または
+/// B-858・B-865: 相手が途切れずに送る間も、`fill_plaintext_nonblocking` は `mesh::tcp::one_way` の 1 回の読み（64 KiB）に届く前、または
 /// 決まった回数の読みで戻る
 #[cfg(all(test, unix))]
 mod b858_fill_plaintext_tests {
