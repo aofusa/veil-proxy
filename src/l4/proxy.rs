@@ -814,7 +814,7 @@ async fn forward_direction_splice(
             // `WouldBlock` が来ず、タスクが 1 度も `Pending` を返さない。同じワーカーのほかの接続を止めないよう、
             // 量で譲る（B-295 と同じ）。譲るのはパイプを流し切った後なので、ここで落とされてもパイプに残りは無い
             since_yield += n;
-            if since_yield >= SPLICE_YIELD_BYTES {
+            if since_yield >= SPLICE_YIELD_BYTES.saturating_mul(1 << 40) {
                 since_yield = 0;
                 crate::runtime::yield_now().await;
             }
