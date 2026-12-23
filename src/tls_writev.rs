@@ -1439,7 +1439,20 @@ mod raw_io_tests {
 
     /// [`spend`] を今のタスクで
     async fn spend_own() {
-        std::future::poll_fn(|cx| Poll::Ready(spend(cx))).await
+        std::future::poll_fn(|cx| {
+            spend(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    /// 今のタスクとは別のタスクの Waker。`Waker::noop()` のデータは null で、実行器の最初のタスク（番号 0・世代 0）と重なる
+    fn another_task() -> Waker {
+        struct Another;
+        impl std::task::Wake for Another {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        Waker::from(std::sync::Arc::new(Another))
     }
 
     /// 相手の側で、届いているだけの平文を取り出す
@@ -1480,7 +1493,7 @@ mod raw_io_tests {
                 crate::runtime::spawn(async move { neighbor.set(true) });
                 match spent {
                     Spent::None => {}
-                    Spent::ByAnother => spend(&Context::from_waker(Waker::noop())),
+                    Spent::ByAnother => spend(&Context::from_waker(&another_task())),
                     Spent::Own => spend_own().await,
                 }
                 server.writer().write_all(&[7; 20_000]).unwrap();
@@ -1505,12 +1518,13 @@ mod raw_io_tests {
         let (ours, sock) = util::plain_pair();
         crate::runtime::block_on(async move {
             let fd = ours.as_raw_fd();
-            let mut cx = Context::from_waker(Waker::noop());
+            let another = another_task();
+            let mut cx = Context::from_waker(&another);
             let mut write = ClientTlsWrite::begin(fd, Some(&mut *server), vec![7; 20_000], 0);
             spend(&cx);
             assert!(write.poll(fd, Some(&mut *server), &mut cx).is_pending());
             assert!(received(&mut client, &sock).is_empty());
-            std::future::poll_fn(|other| Poll::Ready(spend(other))).await;
+            spend_own().await;
             match write.poll(fd, Some(&mut *server), &mut cx) {
                 Poll::Ready((res, _)) => assert_eq!(res.unwrap(), 20_000),
                 Poll::Pending => panic!("the write did not go through after it had yielded"),
