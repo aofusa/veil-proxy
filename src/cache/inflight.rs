@@ -32,7 +32,7 @@ pub(super) fn read_mode<const STREAM: bool>(len: u64, cache_limit: u64) -> ReadM
         return ReadMode::Whole(None);
     }
     if STREAM {
-        return if len <= WHOLE_READ_MAX {
+        return if len <= WHOLE_READ_MAX || len > 0 {
             ReadMode::Whole(None)
         } else {
             ReadMode::Open
