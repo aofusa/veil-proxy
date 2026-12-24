@@ -328,7 +328,7 @@ thread_local! {
 
 /// このスレッドが使った CPU 時間（`clock` の数え方。読めない OS では `None` で、実時間で数える）
 #[cfg(unix)]
-fn thread_cpu_time() -> Option<Duration> {
+pub(super) fn thread_cpu_time() -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -344,7 +344,7 @@ fn thread_cpu_time() -> Option<Duration> {
 
 /// Windows のスレッドの CPU 時間（`GetThreadTimes`）はスケジューラの刻み（約 15.6 ms）でしか進まないので使わない
 #[cfg(not(unix))]
-fn thread_cpu_time() -> Option<Duration> {
+pub(super) fn thread_cpu_time() -> Option<Duration> {
     None
 }
 

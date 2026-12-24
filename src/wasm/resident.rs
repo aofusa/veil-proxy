@@ -731,6 +731,8 @@ impl Abandoned {
         } = self.home;
         let mut guest = done.guest;
         if let Some(e) = done.out.error() {
+            #[cfg(test)]
+            super::resident_tests::note_failure(Some(e));
             let name = &guest.store.data().http_ctx.plugin_name;
             let reason = super::engine::failure_reason(e);
             crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
