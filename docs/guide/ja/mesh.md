@@ -88,7 +88,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
 - 観測: Istio の標準メトリクス（pilot-agent の統合メトリクス経由の `istio_requests_total` 等。ワーカーごとにラベルの組は
   2,048 までで、それを超えた新しい相手はワークロード・プリンシパルを `unknown` にして数える）、Telemetry API の
   アクセスログ（Envoy の既定の書式）、分散トレース（Zipkin・B3）。
-- WasmPlugin（ECDS → veil の Proxy-Wasm。C++ SDK 製のモジュールも動きます）。リソースの `failStrategy`（既定の `FAIL_CLOSE` か
+- WasmPlugin（ECDS → veil の Proxy-Wasm。Rust・Go の SDK で組んだモジュールが動きます）。リソースの `failStrategy`（既定の `FAIL_CLOSE` か
   `FAIL_OPEN`。Envoy の `failure_policy` では `FAIL_CLOSED`・`FAIL_OPEN`・`FAIL_RELOAD`）は veil の `failure_policy` になります
   （[Proxy-Wasm の失敗の扱い](wasm.md#失敗の扱い)）。失敗したフィルタは 503 を返すか、飛ばされます。`FAIL_OPEN` では読み込めない
   モジュールも設定を拒否せずに飛ばします。

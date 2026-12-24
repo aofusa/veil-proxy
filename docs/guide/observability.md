@@ -74,6 +74,7 @@ included.
 | `veil_wasm_filter_duration_seconds` | Histogram | filter, phase | WASM filter execution time |
 | `veil_wasm_fuel_consumed_total` | Counter | filter, phase | Total wasmtime fuel consumed by WASM filters (recorded only when `[wasm] metering` is `fuel`, the default on the Pulley interpreter) |
 | `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm filter failures (`reason`: trap, fuel (the callback ran out of `max_execution_time_ms`, with either `metering`), timeout, instantiate, lifecycle, http_call_resume, unsupported_pause; `action`: rejected, continued per `failure_policy`) |
+| `veil_wasm_http_calls_dropped_total` | Counter | - | Proxy-Wasm HTTP calls dropped because too many calls (4096, or 64 MiB together) waited to be sent in the background |
 
 Label values are kept to a fixed set, so a client cannot create new time series by sending arbitrary values
 (each series stays in memory and in every scrape):

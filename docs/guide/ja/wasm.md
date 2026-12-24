@@ -580,8 +580,19 @@ L4 のネットワークフィルタ（`[[l4]] wasm_modules`）も同じ `failur
 `proxy_on_downstream_data`・`proxy_on_upstream_data` が `Pause` を返すと、veil はそのバイトを転送せずに持ち、次に読んだ
 バイトを後ろに付けて次の呼び出しでもう一度渡します。持つ量が 1 MiB を超えると接続を閉じます。
 
-起動時とリロード時に、各モジュールの `_start`・`proxy_on_vm_start`・`proxy_on_configure` を 1 回走らせます。トラップしたり `false` を
-返したり（プラグインが設定を拒否した等）したら設定を拒否します（起動は失敗し、リロードは前の設定のまま）。
+起動時とリロード時に、各モジュールの `_start`（または `_initialize`）・ルートコンテキストの `proxy_on_context_create`・`proxy_on_vm_start`・
+`proxy_on_configure` を 1 回走らせます（後述の、動いているモジュールをそのまま使うリロードでは走りません）。
+
+- インスタンスを作れないモジュール、`_start`・`_initialize`・`proxy_on_context_create` がトラップする（CPU の上限の超過を含む）モジュールは
+  壊れているので、どの `failure_policy` でも設定を拒否します。
+- `proxy_on_vm_start`・`proxy_on_configure` がトラップするか `false` を返す（プラグインが設定を拒否した等）ときは、モジュールの
+  `failure_policy` で決まります。
+  - `fail_closed`（既定）と `fail_reload`: 設定を拒否します（起動は失敗し、リロードは前の設定のまま）。
+  - `fail_open`: 設定を使います。起動時とリロードのたびにエラーを 1 回ログに出し、起動に失敗するあいだ、要求はそのモジュールを飛ばして通ります。
+    `veil -t` は標準エラーへ警告として出して、成功します。
+
+検査でモジュールに見せるのは `[[wasm.modules]]` の `configuration` です（ルートの `module_configuration` ではありません）。検査の間に
+モジュールが出した HTTP・gRPC の呼び出しは送りません。
 
 リロードは新しい `[wasm]` からモジュールを読み直すので、リロードで足した・変えたモジュール（と `data_files`）は次の要求から効きます
 （処理中の要求は前のモジュールのまま終わります）。ルートと `[[l4]]` のリスナーが挙げられるのは、有効な `[wasm]` で定義したモジュール
@@ -775,6 +786,25 @@ cp target/wasm32-wasip1/release/my_filter.wasm /etc/veil/wasm/
 - **1 回だけの仕事は別の関数へ分けます。** 最初の要求で設定やデータのファイルを解析するコードは、それを持つコールバックを大きくします。
   別の関数（Rust は `#[cold] #[inline(never)]`）に分けて、要求の経路を小さく保ちます。
 
+### ほかの SDK と WASI の関数
+
+Rust の SDK のほかに、Go の SDK のフィルタも使えます。公式の Go（1.24 以降）で組みます:
+
+```bash
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o my_filter.wasm .
+```
+
+`-buildmode=c-shared` は必須です。付けないと、`main` が戻った所でモジュールが終わり、veil は読み込みを拒否します。
+
+WASI の関数は Envoy と同じ物を、`wasi_snapshot_preview1` と `wasi_unstable` の名前で持っています:
+
+- 標準出力・標準エラーは、veil のログの `debug` へ出ます。標準入力を読むと、ファイルの終わりが返ります。
+- 時計と `random_get` は使えます。
+- ファイル・ソケット・環境変数・引数はありません。これらの関数はエラーか空の一覧を返します。
+- 待つ関数はありません。`poll_oneoff`・`sched_yield` はすぐ返ります。そのため、コールバックの中で眠っても待ちません。Go の `time.Sleep` は
+  空回りしてコールバックの CPU の量（`max_execution_time_ms`）を使い、Rust の `std::thread::sleep` は panic し、C の `nanosleep` はすぐ戻ります。
+  何かを待つときは、`proxy_http_call` と `Pause` を使ってください。
+
 ### 外部サービス連携（HTTP呼び出し）
 
 Proxy-Wasmの`dispatch_http_call`を使用して外部HTTPサービス（Redis用Webdis等）を呼び出せます。
@@ -817,6 +847,14 @@ Veil は呼び出しを HTTP/1.1 で送り、`Host`・`Content-Length`・`Connec
 Veil は、その上流へプロキシするときと同じ方法でつなぎます。ホスト名・Unix ドメインソケットの上流と、上流の TLS の設定
 （`sni_name`・`tls_ca`・`expected_san`・`tls_client_cert`・`tls_insecure`）が使えます。フィルタが待たない呼び出し（コールバックが `Continue` を
 返した・`on_log` で出した）は別のスレッドが送り、IP アドレスで書いた上流だけにつながります。
+
+送るのを待てるのは 4096 件（合計 64 MiB）までです。この上限は全部のモジュールで 1 つです。送るために取り出した分は数えないので、
+最大でその 2 倍ほどを持つことがあります。超えた呼び出しは捨て、`veil_wasm_http_calls_dropped_total` で数えます。要求の外（そうした呼び出しの
+コールバックなど）と L4 のフィルタでは、`proxy_http_call` が `InternalFailure` を返します。
+
+そうした呼び出しの応答は、出したインスタンスではなく、モジュールの新しいインスタンスへ届きます。そのインスタンスが起動の間
+（`proxy_on_vm_start`・`proxy_on_configure`・`proxy_on_context_create`）に出した HTTP・gRPC の呼び出しは送りません。応答のコールバックが
+出した呼び出しは送ります。
 
 フィルタには最終の応答が届きます。1xx は飛ばし、chunked の本文は復号してトレーラと一緒に、本文は全部揃ってから渡します。期限までに
 終わらない呼び出し・途中で切れた応答・`http_call_max_response_bytes` を超える本文では、`x-wasm-error: http_call_failed` と理由の本文の付いた

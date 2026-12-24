@@ -630,9 +630,21 @@ L4 network filters (`[[l4]] wasm_modules`) follow the same `failure_policy`: und
 passes them again, followed by the next bytes read, on the next call. If more than 1 MiB is held, the connection is
 closed.
 
-At startup and on reload veil runs each module's `_start`, `proxy_on_vm_start` and `proxy_on_configure` once. If one
-traps or returns `false` (for example the plugin rejects its configuration), the configuration is rejected: startup
-fails, and a reload keeps the previous configuration.
+At startup and on reload veil runs each module's `_start` (or `_initialize`), `proxy_on_context_create` for the root
+context, `proxy_on_vm_start` and `proxy_on_configure` once. (A reload that keeps the running modules, described below,
+does not run this check.)
+
+- A module that cannot be instantiated, or that traps in `_start`, `_initialize` or `proxy_on_context_create`
+  (including exceeding its CPU limit), is broken: the configuration is rejected under every `failure_policy`.
+- When `proxy_on_vm_start` or `proxy_on_configure` traps or returns `false` (for example the plugin rejects its
+  configuration), the result depends on the module's `failure_policy`:
+  - `fail_closed` (the default) and `fail_reload`: the configuration is rejected — startup fails, and a reload keeps the
+    previous configuration.
+  - `fail_open`: the configuration is used. veil logs one error at startup and on each reload, and requests skip the
+    module while it fails to start. `veil -t` prints it as a warning on standard error and succeeds.
+
+The check shows the module its `configuration` from `[[wasm.modules]]` (not the routes' `module_configuration`), and
+does not send the HTTP or gRPC calls the module makes in it.
 
 A reload loads the modules again from the new `[wasm]` section, so modules (and `data_files`) that the reload adds or
 changes take effect from the next request; requests already in progress finish with the previous modules. Routes
@@ -835,6 +847,25 @@ filter's own code. What helps:
   that does it larger. Put it in a function of its own (`#[cold] #[inline(never)]` in Rust) so the request path stays
   small.
 
+### Other SDKs and WASI Functions
+
+Besides the Rust SDK, filters written with the Go SDK work. Build them with the official Go toolchain (1.24 or later):
+
+```bash
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o my_filter.wasm .
+```
+
+`-buildmode=c-shared` is required. Without it the module exits when `main` returns, and veil refuses to load it.
+
+veil provides the same WASI functions as Envoy, under the names `wasi_snapshot_preview1` and `wasi_unstable`:
+
+- Standard output and standard error go to veil's log at the `debug` level. Reading standard input returns the end of the file.
+- The clocks and `random_get` work.
+- There are no files, sockets, environment variables or arguments: those functions return an error or an empty list.
+- Nothing waits: `poll_oneoff` and `sched_yield` return at once. A sleep inside a callback therefore does not wait. In Go,
+  `time.Sleep` spins and uses the CPU budget of the callback (`max_execution_time_ms`); in Rust, `std::thread::sleep`
+  panics; in C, `nanosleep` returns at once. Use `proxy_http_call` with `Pause` to wait for something.
+
 ### External Service Integration (HTTP Calls)
 
 Use Proxy-Wasm's `dispatch_http_call` to call external HTTP services (e.g., Webdis for Redis).
@@ -881,6 +912,15 @@ Veil connects to the upstream the way it does when it proxies to it: host names,
 upstream's TLS settings (`sni_name`, `tls_ca`, `expected_san`, `tls_client_cert`, `tls_insecure`) apply. A call the
 filter does not wait for (its callback returned `Continue`, or it was made in `on_log`) is sent by a separate thread, which
 reaches only upstreams given as IP addresses.
+
+At most 4096 such calls (64 MiB together) wait to be sent. The limit is shared by all modules, and it does not count the
+calls already taken out to be sent, so up to about twice as much can be held. Further calls are dropped and counted in
+`veil_wasm_http_calls_dropped_total`; outside a request (for example in the callback of such a call) and in L4 filters,
+`proxy_http_call` returns `InternalFailure` instead.
+
+The response to such a call goes to a new instance of the module, not to the one that made the call. HTTP and gRPC calls
+that this instance makes while it starts (`proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`) are not
+sent; calls made in the response callback are.
 
 The filter gets the final response: interim (1xx) responses are skipped, a chunked body arrives decoded with its
 trailers, and the body is whole. A call that does not finish within its timeout, a response cut short, and a body over

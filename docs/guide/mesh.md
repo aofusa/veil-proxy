@@ -94,7 +94,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Telemetry: Istio's standard metrics (`istio_requests_total` etc. through pilot-agent's merged metrics; each worker
   keeps at most 2,048 label sets, then counts new peers under `unknown` workload and principal labels),
   Telemetry API access logs (Envoy's default format), distributed tracing (Zipkin / B3).
-- WasmPlugin (ECDS → veil's Proxy-Wasm, including C++ SDK modules). The resource's `failStrategy` (`FAIL_CLOSE`,
+- WasmPlugin (ECDS → veil's Proxy-Wasm, including modules built with the Rust or Go SDK). The resource's `failStrategy` (`FAIL_CLOSE`,
   the default, or `FAIL_OPEN`; Envoy's `failure_policy` `FAIL_CLOSED`/`FAIL_OPEN`/`FAIL_RELOAD`) maps to veil's
   `failure_policy` (see [Proxy-Wasm failure handling](wasm.md#failure-handling)): a failing filter answers 503 or is
   skipped. With `FAIL_OPEN`, a module that cannot be loaded is skipped instead of rejecting the configuration.
