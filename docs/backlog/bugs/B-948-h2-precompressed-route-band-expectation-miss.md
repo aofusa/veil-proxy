@@ -36,6 +36,12 @@
 - `open_file_cache` が有効なルートは、兄弟の表で、受ける方式が全部「無い」と分かっている時だけ丸ごと読む（`known_absent`。引くだけ）。
   まだ調べていない・有る時は B-936 のまま開くだけにして、`select` に任せる。表の有効期間・監視の世代・元のファイルの同一性の
   確かめは、`select` の引きと同じ。
+- **表の知識で決めた丸ごと読みは、引いた版にだけ使う**。offload の道（Linux 以外は常に。Linux もカーネルのキャッシュに無い時）は、開く前に
+  前のエントリの同一性で表を引く。開いたファイルの同一性が違えば、開くだけにする（`open_and_read`）。`Likely` と表の無いルートは版に
+  よらないので確かめない。ワーカーの上の道は、開いたファイルの同一性で引く。
+  - 確かめる前は、書き換えた直後の 1 要求が、OS によって違う道を通った（Linux のワーカーの上は開くだけ、ほかは丸ごと読み）。丸ごと
+    読んだ応答でも、呼び出し側（HTTP/2・HTTP/3）は新しい版の同一性で `select` を引き直すので、応答は誤らない。違いは、新しい版の兄弟が
+    在れば、元のファイルの読みが無駄になることだった。
 - 64 KiB 以下・256 KiB 超・本体のキャッシュに入る大きさのファイルと、HTTP/1.1 は変わらない。
 - `cache` の無いビルドも同じ。
 
@@ -82,6 +88,7 @@
 - 単体: `b948_h2_siblings_are_looked_up_in_the_same_job`・`b948_h3_…`（応答と offload の回数。`alloc-stats` を足したビルドでは、
   1 要求の確保の回数が事前圧縮の無いルートと同じことも）・`b948_h2_an_exhausted_budget_still_answers`・
   `b948_a_route_with_the_table_reads_once_the_siblings_are_known_to_be_absent`・
+  `b948_a_whole_read_decided_by_the_table_holds_only_for_that_version`（offload の道を直接呼ぶので、どの OS でも同じ道を通る）・
   `b948_a_found_sibling_is_cached_and_checked_against_the_route`・`b948_body_need_follows_the_request`・
   `b948_siblings_that_lose_to_on_the_fly_compression_are_not_looked_for`・`b948_h3_siblings_the_client_likes_less_are_not_opened`
   （HTTP/2 は 1 つ目の試験の中。使わない兄弟を開かない）・`b948_{h2,h3}_an_unreadable_sibling_falls_back_to_the_original`・
@@ -99,6 +106,9 @@
 
 - 見直しの後: 同じ組をもう 1 度回して緑（E2E の全部 51464367639。確保の比べ 51463585148）。使わない兄弟も開く形に戻すと、開いた回数が
   1 対 0 で赤（HTTP/2・HTTP/3。51463606258）。見つけた兄弟の名前を確保すると、確保の上限の断言が赤（HTTP/2・HTTP/3。51463915525）。
+- offload の道の版の確かめ（2026-12-24）: 直す前は Windows・macOS の lib が上の表の単体 1 本で赤（51468408109・51468389432）。直した後は
+  Windows の `b948_`・`b936_` を 5 回（51470058526）、Linux の単体の全部 `full`（51471400651）・`full,epoll`（51472024623）、clippy `full`・
+  `full,epoll` が緑。確かめを外すと、足した単体が Linux で赤（51470348136）。
 
 ## 確かめていないこと
 
