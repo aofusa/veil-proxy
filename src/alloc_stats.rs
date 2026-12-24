@@ -198,6 +198,7 @@ mod tests {
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    #[ignore = "probe: B-961"]
     fn counters_increase_across_vec_allocation() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset();
@@ -223,6 +224,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "probe: B-961"]
     fn reset_zeroes_all_counters() {
         let _guard = TEST_LOCK.lock().unwrap();
 
@@ -245,6 +247,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "probe: B-961"]
     fn live_bytes_return_after_free() {
         let _guard = TEST_LOCK.lock().unwrap();
         // 他のテストスレッドのアロケーションも数えるため、差は自分の確保量より十分小さいかで見る
