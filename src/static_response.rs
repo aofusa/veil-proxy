@@ -69,7 +69,7 @@ impl Validators {
             let mut c = c.borrow_mut();
             let set = &mut c[index];
             for (k, v) in set.iter().flatten() {
-                if *k == key && &v.content_type[..] == mime.as_bytes() {
+                if k.0 == key.0 && &v.content_type[..] == mime.as_bytes() {
                     return v.clone();
                 }
             }
