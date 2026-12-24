@@ -323,12 +323,16 @@ impl RequestSessions {
         });
     }
 
-    /// `module` のインスタンスが捨てられていて、その失敗をもう数えたか。捨てられていれば数えた印を付ける（F-425）
-    pub(crate) fn lost_counted(&self, module: usize) -> bool {
+    /// `module` のインスタンスが捨てられていて、その失敗をもう数えたか。捨てられていれば数えた印を付ける（F-425）。
+    /// `failing` は、この要求自身の失敗で、これから捨てるインスタンス
+    pub(crate) fn lost_counted(&self, module: usize, failing: Option<&Rc<InstanceSlot>>) -> bool {
         self.entries
             .borrow_mut()
             .iter_mut()
-            .filter(|e| e.module == module && e.slot.is_dead())
+            .filter(|e| {
+                e.module == module
+                    && (e.slot.is_dead() || failing.is_some_and(|s| Rc::ptr_eq(s, &e.slot)))
+            })
             .fold(false, |counted, e| {
                 counted | std::mem::replace(&mut e.counted, true)
             })

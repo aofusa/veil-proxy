@@ -16,6 +16,13 @@ use crate::wasm_plugin_config::ModuleRef;
 thread_local! {
     /// 立っている間、`http_call` の応答は届かない
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
+    /// 最後に `failure_policy` を当てた失敗の、元のトラップ
+    static LAST_TRAP: Cell<Option<wasmtime::Trap>> = const { Cell::new(None) };
+}
+
+/// 失敗の元のトラップを [`LAST_TRAP`] に残す（メトリクスの理由は、燃料切れと時間切れを分けないことがある）
+pub(super) fn note_failure(e: Option<&anyhow::Error>) {
+    LAST_TRAP.with(|t| t.set(e.and_then(|e| e.downcast_ref().copied())));
 }
 
 /// [`HOLD_HTTP_CALLS`] が下りるまで待つ（エンジンが応答を受け取る前に呼ぶ）
@@ -26,13 +33,17 @@ pub(super) async fn http_call_gate() {
 }
 
 /// 要求ヘッダの数で振る舞いを変えるモジュール。context ごとに「作った」「要求の段を見た」を覚え、作っていない context の
-/// 段・要求の段を見ていない context の応答の段・2 度目の削除でトラップする。
+/// 段・要求の段を見ていない context の応答の段・本文の段・2 度目の削除でトラップする。応答ヘッダが 4 つ・本文が 4 バイトなら、
+/// その段で長く走る。
 ///
-/// 1 つ: 数（context の作成・要求の段・削除・起動・ログ・メトリクスの値）を 6 バイトの本文で返す。2 つ: 続ける。
+/// 1 つ: 数（context の作成・要求の段・削除・起動・ログ・メトリクスの値・要求ヘッダとログ・削除のほかで終えた段）を 7 バイトの
+/// 本文で返す。2 つ: 続ける。
 /// 3 つ: トラップ。4 つ: 長く走って（約 1.8M の燃料。約 1,800 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
 /// 再開する。6 つ: 燃料の約 6 割を使い、`http_call` の応答でまた約 6 割を使う。7 つ: 燃料の約 6 割を使って続ける。
 /// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする。10: 要求・ログ・削除の段で数回ずつ譲り、数を
-/// 返す
+/// 返す。11: ローカル応答（403）を決めてからトラップする。12: 続けるが、ログの段でトラップする。13: 長く走ってからトラップする。
+/// 14: 5 つと同じで、応答のコールバックで長く走る。15・16: 数を返し、ログの段・削除の段でトラップする。17: `clock` でも何度か
+/// 譲るほど長く走って続ける
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -53,6 +64,9 @@ const MODULE: &str = r#"(module
   (global $metric (mut i32) (i32.const 0))
   (global $slow_log (mut i32) (i32.const 0))
   (global $trap_del (mut i32) (i32.const 0))
+  (global $trap_log (mut i32) (i32.const 0))
+  (global $slow_response (mut i32) (i32.const 0))
+  (global $later (mut i32) (i32.const 0))
   (global $burn_response (mut i32) (i32.const 0))
   (global $small (mut i32) (i32.const 0))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
@@ -66,6 +80,12 @@ const MODULE: &str = r#"(module
   (func $value (result i32)
     (if (call $get (global.get $metric) (i32.const 136)) (then unreachable))
     (i32.load (i32.const 136)))
+  ;; 要求ヘッダより後の段（要求の段を見た context だけ）
+  (func $phase (param $c i32) (param $n i32) (result i32)
+    (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
+    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
+    (global.set $later (i32.add (global.get $later) (i32.const 1)))
+    (i32.const 0))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_configure") (param i32 i32) (result i32)
     (global.set $conf (i32.add (global.get $conf) (i32.const 1)))
@@ -85,13 +105,25 @@ const MODULE: &str = r#"(module
     (if (i32.eq (local.get $n) (i32.const 8)) (then (global.set $slow_log (i32.const 1))))
     (if (i32.eq (local.get $n) (i32.const 10))
       (then (global.set $small (local.get $c)) (call $spin (i32.const 500))))
-    (if (i32.eq (local.get $n) (i32.const 9)) (then (global.set $trap_del (local.get $c))))
+    (if (i32.or (i32.eq (local.get $n) (i32.const 9)) (i32.eq (local.get $n) (i32.const 16)))
+      (then (global.set $trap_del (local.get $c))))
+    (if (i32.or (i32.eq (local.get $n) (i32.const 12)) (i32.eq (local.get $n) (i32.const 15)))
+      (then (global.set $trap_log (local.get $c))))
+    (if (i32.eq (local.get $n) (i32.const 11))
+      (then
+        (drop (call $slr (i32.const 403) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+          (i32.const 0) (i32.const 0) (i32.const -1)))
+        unreachable))
+    (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 300000)) unreachable))
+    (if (i32.eq (local.get $n) (i32.const 17)) (then (call $spin (i32.const 60000000))))
     (if (i32.or (i32.eq (local.get $n) (i32.const 6)) (i32.eq (local.get $n) (i32.const 7)))
       (then (call $spin (i32.const 10000000))))
     (i32.store8 (call $at (local.get $c)) (i32.const 2))
     (global.set $reqs (i32.add (global.get $reqs) (i32.const 1)))
     (if (call $inc (global.get $metric) (i64.const 1)) (then unreachable))
-    (if (i32.or (i32.eq (local.get $n) (i32.const 1)) (i32.eq (local.get $n) (i32.const 10)))
+    (if (i32.or
+          (i32.or (i32.eq (local.get $n) (i32.const 1)) (i32.eq (local.get $n) (i32.const 10)))
+          (i32.or (i32.eq (local.get $n) (i32.const 15)) (i32.eq (local.get $n) (i32.const 16))))
       (then
         (i32.store8 (i32.const 0) (global.get $create))
         (i32.store8 (i32.const 1) (global.get $reqs))
@@ -99,11 +131,15 @@ const MODULE: &str = r#"(module
         (i32.store8 (i32.const 3) (global.get $conf))
         (i32.store8 (i32.const 4) (global.get $log))
         (i32.store8 (i32.const 5) (call $value))
-        (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 6)
+        (i32.store8 (i32.const 6) (global.get $later))
+        (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 7)
           (i32.const 0) (i32.const 0) (i32.const -1)))))
-    (if (i32.or (i32.eq (local.get $n) (i32.const 5)) (i32.eq (local.get $n) (i32.const 6)))
+    (if (i32.or
+          (i32.eq (local.get $n) (i32.const 14))
+          (i32.or (i32.eq (local.get $n) (i32.const 5)) (i32.eq (local.get $n) (i32.const 6))))
       (then
         (global.set $burn_response (i32.eq (local.get $n) (i32.const 6)))
+        (global.set $slow_response (i32.eq (local.get $n) (i32.const 14)))
         (if (call $http_call (i32.const 32) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0)
             (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 144))
           (then unreachable))
@@ -111,14 +147,20 @@ const MODULE: &str = r#"(module
     (i32.const 0))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
     (if (global.get $burn_response) (then (call $spin (i32.const 10000000))))
+    (if (global.get $slow_response) (then (call $spin (i32.const 300000))))
+    (global.set $later (i32.add (global.get $later) (i32.const 1)))
     (drop (call $continue (i32.const 0))))
-  (func (export "proxy_on_response_headers") (param $c i32) (param i32 i32) (result i32)
-    (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
-    (i32.const 0))
+  (func (export "proxy_on_response_headers") (param $c i32) (param $n i32) (param i32) (result i32)
+    (call $phase (local.get $c) (local.get $n)))
+  (func (export "proxy_on_request_body") (param $c i32) (param $n i32) (param i32) (result i32)
+    (call $phase (local.get $c) (local.get $n)))
+  (func (export "proxy_on_response_body") (param $c i32) (param $n i32) (param i32) (result i32)
+    (call $phase (local.get $c) (local.get $n)))
   (func (export "proxy_on_log") (param $c i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
     (if (global.get $slow_log)
       (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 300000))))
+    (if (i32.eq (global.get $trap_log) (local.get $c)) (then unreachable))
     (if (i32.eq (global.get $small) (local.get $c)) (then (call $spin (i32.const 500))))
     (global.set $log (i32.add (global.get $log) (i32.const 1))))
   (func (export "proxy_on_delete") (param $c i32)
@@ -129,7 +171,7 @@ const MODULE: &str = r#"(module
     (global.set $del (i32.add (global.get $del) (i32.const 1))))
 )"#;
 
-/// [`MODULE`] が 6 バイトの本文で返した数
+/// [`MODULE`] が 7 バイトの本文で返した数
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 struct Counts {
     created: u8,
@@ -138,6 +180,8 @@ struct Counts {
     configured: u8,
     logged: u8,
     metric: u8,
+    /// 終えた段（`http_call` の応答・応答ヘッダ・本文）
+    later: u8,
 }
 
 /// 同じモジュールを `names` の数だけ持つエンジン。燃料 1,000 ごとに譲る（時計に頼らない）
@@ -151,18 +195,27 @@ fn build_yielding(
     policy: FailurePolicy,
     yield_interval_us: u64,
 ) -> Arc<FilterEngine> {
+    with_module(MODULE, |path| {
+        engine(path, names, reuse, policy, yield_interval_us)
+    })
+}
+
+/// `module` を書いたファイルでエンジンを作る
+fn with_module(module: &str, make: impl FnOnce(&str) -> Arc<FilterEngine>) -> Arc<FilterEngine> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.wat");
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]
-    std::fs::write(&path, MODULE).unwrap();
-    engine(
-        path.to_str().unwrap(),
-        names,
-        reuse,
-        policy,
-        yield_interval_us,
-    )
+    std::fs::write(&path, module).unwrap();
+    make(path.to_str().unwrap())
+}
+
+/// [`MODULE`] の `on_configure` で `spin` 回まわる（作る間に譲る）
+fn slow_start(spin: u32) -> String {
+    let configure = "(global.set $conf (i32.add";
+    assert!(MODULE.contains(configure));
+    let slow = format!("(call $spin (i32.const {spin}))\n    {configure}");
+    MODULE.replacen(configure, &slow, 1)
 }
 
 fn engine(
@@ -171,6 +224,21 @@ fn engine(
     reuse: bool,
     policy: FailurePolicy,
     yield_interval_us: u64,
+) -> Arc<FilterEngine> {
+    let defaults = WasmDefaults {
+        yield_interval_us,
+        ..Default::default()
+    };
+    engine_metered(path, names, reuse, policy, defaults, Metering::Fuel)
+}
+
+fn engine_metered(
+    path: &str,
+    names: &[&str],
+    reuse: bool,
+    policy: FailurePolicy,
+    defaults: WasmDefaults,
+    metering: Metering,
 ) -> Arc<FilterEngine> {
     let modules = names
         .iter()
@@ -182,6 +250,8 @@ fn engine(
                 allow_http_calls: true,
                 allow_metrics: true,
                 allow_request_headers_read: true,
+                allow_request_body_read: true,
+                allow_response_body_read: true,
                 allowed_properties: vec!["request.*".to_string()],
                 ..Default::default()
             },
@@ -192,17 +262,14 @@ fn engine(
         .collect();
     let config = WasmConfig {
         enabled: true,
-        defaults: WasmDefaults {
-            yield_interval_us,
-            ..Default::default()
-        },
+        defaults,
         modules,
         interpreter: false,
         grpc_connect_timeout_ms: super::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
         http_call_max_timeout_ms: super::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
         shared_data_max_keys: super::DEFAULT_SHARED_DATA_MAX_KEYS,
-        metering: Some(Metering::Fuel),
+        metering: Some(metering),
     };
     Arc::new(FilterEngine::new(&config).expect("engine"))
 }
@@ -236,6 +303,11 @@ impl Request {
 
     /// 要求ヘッダの段（ヘッダ `n` 個）
     async fn request(&self, n: usize) -> FilterResult {
+        self.request_in(n, Some(&self.sessions)).await
+    }
+
+    /// 要求ヘッダの段。要求の並びが無ければ、context はこの段の終わりに消える
+    async fn request_in(&self, n: usize, sessions: Option<&RequestSessions>) -> FilterResult {
         self.engine
             .on_request_headers_with_modules(
                 &self.modules(),
@@ -244,21 +316,47 @@ impl Request {
                 headers(n),
                 &Arc::from("127.0.0.1"),
                 true,
-                Some(&self.sessions),
+                sessions,
             )
             .await
     }
 
     async fn response(&self) -> FilterResult {
+        self.response_with(2).await
+    }
+
+    /// 応答ヘッダの段（ヘッダ `n` 個）
+    async fn response_with(&self, n: usize) -> FilterResult {
         self.engine
             .on_response_headers_with_modules(
                 &self.modules(),
                 200,
-                headers(2),
+                headers(n),
                 true,
                 Some(&self.sessions),
             )
             .await
+    }
+
+    /// 長く走る段
+    async fn slow(&self, phase: Phase) {
+        let body = bytes::Bytes::from_static(b"slow");
+        let (modules, sessions) = (self.modules(), Some(&*self.sessions));
+        match phase {
+            Phase::ResponseHeaders => {
+                self.response_with(4).await;
+            }
+            Phase::RequestBody => {
+                self.engine
+                    .on_request_body_with_modules(&modules, body, true, None, sessions)
+                    .await;
+            }
+            Phase::ResponseBody => {
+                self.engine
+                    .on_response_body_with_modules(&modules, body, true, sessions)
+                    .await;
+            }
+        }
     }
 
     async fn log(&self) {
@@ -266,6 +364,14 @@ impl Request {
             .on_log_with_modules(&self.modules(), Some(&self.sessions))
             .await;
     }
+}
+
+/// 要求ヘッダより後の段
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    ResponseHeaders,
+    RequestBody,
+    ResponseBody,
 }
 
 /// 続いた要求のヘッダの数（ローカル応答なら `Err(ステータス)`）
@@ -286,6 +392,7 @@ async fn counts(engine: &Arc<FilterEngine>, module: &'static str) -> Counts {
             configured: r.body[3],
             logged: r.body[4],
             metric: r.body[5],
+            later: r.body[6],
         },
         r => panic!("expected the counts: {:?}", outcome(r)),
     }
@@ -310,7 +417,18 @@ async fn done(order: &Rc<RefCell<Vec<&'static str>>>, n: usize) -> Vec<&'static 
 
 /// `future` を途中まで（`turns` 回）進めて落とす（`select` の負け側・期限切れ）
 async fn abandon(future: impl Future, turns: usize) {
-    let mut future = Box::pin(future);
+    advance(&mut Box::pin(future), turns).await;
+}
+
+/// `turns` 回だけほかのタスクへ譲る
+async fn turns(turns: usize) {
+    for _ in 0..turns {
+        yield_now().await;
+    }
+}
+
+/// `future` を途中まで（`turns` 回）進める
+async fn advance<F: Future>(future: &mut std::pin::Pin<Box<F>>, turns: usize) {
     for _ in 0..turns {
         let finished =
             std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_ready()))
@@ -789,22 +907,30 @@ fn f425_a_lost_instance_is_counted_once_per_request() {
             assert_eq!(outcome(r.response().await), Ok(2));
             r.log().await;
         }
-        let count = |reason: &str| {
-            crate::metrics::gather_metric_families()
-                .into_iter()
-                .filter(|(name, _)| name.ends_with("wasm_failures_total"))
-                .flat_map(|(_, samples)| samples)
-                .filter(|(labels, _)| {
-                    let has =
-                        |key: &str, value: &str| labels.iter().any(|(k, v)| k == key && v == value);
-                    has("filter", NAME) && has("reason", reason)
-                })
-                .map(|(_, value)| value)
-                .sum::<f64>()
-        };
-        assert_eq!(count("instance_lost"), 1.0);
-        assert_eq!(count("trap"), 1.0);
+        assert_eq!(failures(NAME, ANY, "instance_lost"), 1.0);
+        assert_eq!(failures(NAME, ANY, "trap"), 1.0);
     });
+}
+
+/// どの段でも
+#[cfg(feature = "metrics")]
+const ANY: &str = "";
+
+/// モジュール `filter` の、段 `phase` の理由 `reason` の失敗の数（`veil_wasm_failures_total`）
+#[cfg(feature = "metrics")]
+fn failures(filter: &str, phase: &str, reason: &str) -> f64 {
+    crate::metrics::gather_metric_families()
+        .into_iter()
+        .filter(|(name, _)| name.ends_with("wasm_failures_total"))
+        .flat_map(|(_, samples)| samples)
+        .filter(|(labels, _)| {
+            let has = |key: &str, value: &str| {
+                value == ANY || labels.iter().any(|(k, v)| k == key && v == value)
+            };
+            has("filter", filter) && has("phase", phase) && has("reason", reason)
+        })
+        .map(|(_, value)| value)
+        .sum()
 }
 
 /// `http_call` を待つ間にインスタンスを返しても、CPU の上限は 1 つの要求の段を通して数える（待つ前と後の合計が上限を超えれば
@@ -818,6 +944,9 @@ fn f425_the_cpu_budget_survives_an_http_call() {
             // 6 割 + 6 割
             let a = Request::new(&engine, "m");
             assert_eq!(outcome(a.request(6).await), Err(503), "reuse: {reuse}");
+            // 断ったのは CPU の上限（実時間の上限ではない）
+            let trap = LAST_TRAP.with(Cell::take);
+            assert_eq!(trap, Some(wasmtime::Trap::OutOfFuel), "reuse: {reuse}");
             // 待つ間に別の要求が 6 割を使う
             HOLD_HTTP_CALLS.with(|h| h.set(true));
             let order = Rc::new(RefCell::new(Vec::new()));
@@ -893,5 +1022,442 @@ fn f425_a_discarded_slot_wakes_every_waiter() {
         slot.discard();
         assert_eq!(done(&order, 2).await, ["a", "b"]);
         assert!(slot.acquire().await.is_none());
+    });
+}
+
+/// 列で待つ要求 × トラップ: 走っているコールバックがトラップしたら、並んでいた新しい要求が作り直して進み、次の要求も同じ
+/// インスタンスを使う（`fail_reload` でも作り直しは 1 回）
+#[test]
+fn f425_a_trap_recreates_the_instance_once_for_the_waiting_requests() {
+    crate::runtime::block_on(async {
+        for policy in [FailurePolicy::FailClosed, FailurePolicy::FailReload] {
+            let engine = build(&["m"], true, policy);
+            counts(&engine, "m").await;
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let b = Request::new(&engine, "m");
+            run(&order, "b", async move {
+                assert_eq!(outcome(b.request(13).await), Err(503));
+            });
+            turns(3).await;
+            let d = Request::new(&engine, "m");
+            run(&order, "d", async move {
+                assert_eq!(outcome(d.request(2).await), Ok(2));
+            });
+            assert_eq!(done(&order, 2).await, ["b", "d"], "{policy:?}");
+            // もう 1 度作り直していれば、1 から数え直す
+            let e = counts(&engine, "m").await;
+            assert_eq!((e.created, e.configured), (2, 1), "{policy:?}");
+            let reloads = u64::from(policy == FailurePolicy::FailReload);
+            assert_eq!(engine.pool_generation("m"), reloads, "{policy:?}");
+        }
+    });
+}
+
+/// 途中で落とす × トラップ: 落ちた要求のコールバックがトラップしたら、`abandoned` で 1 回数え、並んでいた要求が作り直して
+/// 進む（作り直しは 1 回）。そのインスタンスに context を持つ処理中の要求は `failure_policy` に従う
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_an_abandoned_callback_can_trap() {
+    crate::runtime::block_on(async {
+        for (name, policy) in [
+            ("f425_abandoned_closed", FailurePolicy::FailClosed),
+            ("f425_abandoned_reload", FailurePolicy::FailReload),
+        ] {
+            let count = |phase, reason| failures(name, phase, reason);
+            let before = (
+                count("abandoned", "trap"),
+                count("response_headers", "instance_lost"),
+                count(ANY, ANY),
+            );
+            let engine = build(&[name], true, policy);
+            counts(&engine, name).await;
+            let c = Request::new(&engine, name);
+            assert_eq!(outcome(c.request(2).await), Ok(2), "{name}");
+            let b = Request::new(&engine, name);
+            abandon(async move { b.request(13).await }, 3).await;
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let d = Request::new(&engine, name);
+            run(&order, "d", async move {
+                assert_eq!(outcome(d.request(2).await), Ok(2));
+            });
+            done(&order, 1).await;
+            let e = counts(&engine, name).await;
+            assert_eq!((e.created, e.configured), (2, 1), "{name}");
+            assert_eq!(outcome(c.response().await), Err(503), "{name}");
+            let after = (
+                count("abandoned", "trap"),
+                count("response_headers", "instance_lost"),
+                count(ANY, ANY),
+            );
+            let added = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+            assert_eq!(added, (1.0, 1.0, 2.0), "{name}");
+            let reloads = u64::from(policy == FailurePolicy::FailReload);
+            assert_eq!(engine.pool_generation(name), reloads, "{name}");
+        }
+    });
+}
+
+/// 途中で落とす: `http_call` の応答が来た後、インスタンスの列で待つ途中と、応答のコールバックの途中で要求が落ちても、
+/// インスタンスは替わらず、context は全部消える（要求の並びの無い呼び出しも）
+#[test]
+fn f425_requests_can_be_abandoned_after_the_http_call_response() {
+    crate::runtime::block_on(async {
+        for scoped in [true, false] {
+            let engine = build(&["m"], true, FailurePolicy::FailClosed);
+            counts(&engine, "m").await;
+            let request = |n| {
+                let r = Request::new(&engine, "m");
+                async move { r.request_in(n, scoped.then_some(&*r.sessions)).await }
+            };
+            // 応答は来たが、別の要求が長く走っている
+            HOLD_HTTP_CALLS.with(|h| h.set(true));
+            let mut waiting = Box::pin(request(5));
+            advance(&mut waiting, 3).await;
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let slow = Request::new(&engine, "m");
+            run(&order, "slow", async move { slow.request(4).await });
+            turns(3).await;
+            HOLD_HTTP_CALLS.with(|h| h.set(false));
+            advance(&mut waiting, 5).await;
+            drop(waiting);
+            assert_eq!(done(&order, 1).await, ["slow"]);
+            // 応答のコールバックが長く走っている
+            abandon(request(14), 3).await;
+            counts(&engine, "m").await;
+            let c = counts(&engine, "m").await;
+            // 受け取った応答は、コールバックを始めた 1 つだけ（終わりまで走った）
+            assert_eq!(
+                (c.created, c.deleted, c.configured, c.later),
+                (6, 5, 1, 1),
+                "scoped: {scoped}"
+            );
+        }
+    });
+}
+
+/// 途中で落とす: 応答ヘッダ・要求と応答の本文の段の途中で落ちても、段は終わりまで走り、context は残る（ログの段は同じ
+/// context で 1 回だけ呼べる。呼ばなければ、要求の並びの終わりに消える）
+#[test]
+fn f425_later_phases_can_be_abandoned() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        let mut before = counts(&engine, "m").await;
+        for phase in [
+            Phase::ResponseHeaders,
+            Phase::RequestBody,
+            Phase::ResponseBody,
+        ] {
+            for log in [true, false] {
+                let what = format!("{phase:?}, log: {log}");
+                let r = Request::new(&engine, "m");
+                assert_eq!(outcome(r.request(2).await), Ok(2), "{what}");
+                let r2 = r.clone();
+                abandon(async move { r2.slow(phase).await }, 3).await;
+                if log {
+                    r.log().await;
+                }
+                drop(r);
+                let c = counts(&engine, "m").await;
+                assert_eq!(c.configured, 1, "{what}");
+                assert_eq!(c.created, before.created + 2, "{what}");
+                assert_eq!(c.deleted + 1, c.created, "{what}");
+                assert_eq!(c.later, before.later + 1, "{what}");
+                // 前に数を読んだ要求のログと、この要求のログ
+                assert_eq!(c.logged, before.logged + 1 + u8::from(log), "{what}");
+                before = c;
+            }
+        }
+    });
+}
+
+/// 途中で落とす: 要求の並びの無い呼び出し（context は段の終わりに消える）も、どの譲りで落としても context は 1 回だけ消え、
+/// インスタンスは替わらない
+#[test]
+fn f425_a_one_shot_context_can_be_abandoned_at_every_yield() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        let mut created = counts(&engine, "m").await.created;
+        let mut turns = 1;
+        loop {
+            let r = Request::new(&engine, "m");
+            let request = async move { r.request_in(10, None).await };
+            let finished = finished_within(request, turns).await;
+            let c = counts(&engine, "m").await;
+            created += 2;
+            assert_eq!(c.configured, 1, "after {turns} turns");
+            assert_eq!(c.created, created, "after {turns} turns");
+            assert_eq!(c.requests, created, "after {turns} turns");
+            assert_eq!(c.deleted + 1, created, "after {turns} turns");
+            if finished {
+                break;
+            }
+            turns += 1;
+            assert!(turns < 100, "the request must finish");
+        }
+        assert!(turns > 4, "every phase yields: {turns}");
+    });
+}
+
+/// 途中で落とす: 既定の計り方（`clock`）の譲りで落ちたコールバックも、終わりまで走る
+#[test]
+fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
+    crate::runtime::block_on(async {
+        // 遅い機械でも CPU の上限に当たらない
+        let defaults = WasmDefaults {
+            max_execution_time_ms: 1000,
+            ..Default::default()
+        };
+        let engine = with_module(MODULE, |path| {
+            let policy = FailurePolicy::FailClosed;
+            engine_metered(path, &["m"], true, policy, defaults, Metering::Clock)
+        });
+        counts(&engine, "m").await;
+        for i in 1..=2u8 {
+            let r = Request::new(&engine, "m");
+            abandon(async move { r.request(17).await }, 1).await;
+            let c = counts(&engine, "m").await;
+            assert_eq!((c.created, c.requests), (1 + 2 * i, 1 + 2 * i));
+            assert_eq!((c.deleted, c.configured), (2 * i, 1));
+        }
+    });
+}
+
+/// 交代したインスタンスを処理中の要求が使っている間は、次の交代を待つ（生きているインスタンスは 2 つまで）。使い終われば替わる
+#[test]
+fn f425_a_second_reload_waits_for_the_retired_instance() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailReload);
+        let a = Request::new(&engine, "m");
+        assert_eq!(outcome(a.request(2).await), Ok(2));
+        engine.reload_instances("m");
+        assert_eq!(counts(&engine, "m").await.created, 1);
+        engine.reload_instances("m");
+        assert_eq!(counts(&engine, "m").await.created, 2, "still in use");
+        assert_eq!(outcome(a.response().await), Ok(2));
+        a.log().await;
+        assert_eq!(counts(&engine, "m").await.created, 1);
+        assert_eq!(counts(&engine, "m").await.created, 2, "replaced once");
+    });
+}
+
+/// 並んでいる間に context の ID を使い切ったら、並んでいた要求は新しいインスタンスで進み、前の要求は前のインスタンスで
+/// 終わりまで進む
+#[test]
+fn f425_context_ids_can_run_out_while_requests_wait() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        counts(&engine, "m").await;
+        engine.set_next_context_id("m", i32::MAX - 2);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let last = Request::new(&engine, "m");
+        let last2 = last.clone();
+        run(&order, "last", async move {
+            assert_eq!(outcome(last2.request(4).await), Ok(4));
+        });
+        turns(3).await;
+        let waiting = Request::new(&engine, "m");
+        run(&order, "waiting", async move {
+            assert_eq!(outcome(waiting.request(2).await), Ok(2));
+        });
+        assert_eq!(done(&order, 2).await, ["last", "waiting"]);
+        let c = counts(&engine, "m").await;
+        assert_eq!((c.created, c.configured), (2, 1));
+        assert_eq!(outcome(last.response().await), Ok(2));
+        last.log().await;
+    });
+}
+
+/// ワーカーの終わり: 走っている途中・並んでいる途中・`http_call` を待つ途中・落ちた後に引き継いだ途中・作っている途中の
+/// どれが残っていても、スレッドローカルの破棄より前に全部手放す
+#[test]
+fn f425_a_worker_can_end_with_requests_in_flight() {
+    let engine = with_module(&slow_start(3000), |path| {
+        engine(path, &["m", "n"], true, FailurePolicy::FailClosed, 1)
+    });
+    let shared = Arc::clone(&engine);
+    std::thread::spawn(move || {
+        let worker = Arc::clone(&shared);
+        crate::runtime::block_on(async move {
+            let request = |module, n| {
+                let r = Request::new(&worker, module);
+                async move { r.request(n).await }
+            };
+            let order = Rc::new(RefCell::new(Vec::new()));
+            counts(&worker, "m").await;
+            HOLD_HTTP_CALLS.with(|h| h.set(true));
+            run(&order, "waits for the call", request("m", 5));
+            turns(3).await;
+            abandon(request("m", 4), 3).await;
+            run(&order, "waits for the instance", request("m", 2));
+            run(&order, "waits for the start", request("n", 2));
+            turns(1).await;
+            assert!(order.borrow().is_empty(), "{order:?}");
+            assert_eq!(worker.pooled_instances("n"), 0);
+        });
+        crate::runtime::shutdown_thread();
+        super::resident::release_local();
+        assert_eq!(shared.pooled_instances("m"), 0);
+        // 残ったタスクは全部落ちている
+        assert_eq!(Arc::strong_count(&shared), 2);
+    })
+    .join()
+    .unwrap();
+}
+
+/// ほかの要求の片付けのトラップが続いて、作り直しの上限に達した要求（`fail_open`）の以後の段は、要求の段を見ていない
+/// context で呼ばれない
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_a_request_out_of_cleanup_retries_is_marked_lost() {
+    const NAME: &str = "f425_cleanup_retries";
+    let count = |phase, reason| failures(NAME, phase, reason);
+    let exhausted = count("request_headers", "instance_lost");
+    let unseen = count("response_headers", "trap");
+    for spin in [500, 700, 900, 1100, 1300, 1500, 1700, 1900, 2100, 2300] {
+        crate::runtime::block_on(async move {
+            let engine = with_module(&slow_start(spin), |path| {
+                engine(path, &[NAME], true, FailurePolicy::FailOpen, 1)
+            });
+            // 削除の段でトラップする要求を続ける
+            let trapping = || async {
+                for _ in 0..12 {
+                    let r = Request::new(&engine, NAME);
+                    r.request(9).await;
+                    drop(r);
+                    yield_now().await;
+                }
+            };
+            let x = Request::new(&engine, NAME);
+            let (_, r) = futures::join!(trapping(), async {
+                yield_now().await;
+                x.request(2).await
+            });
+            assert_eq!(outcome(r), Ok(2));
+            assert_eq!(x.sessions.len(), 1, "spin: {spin}");
+            // 新しい context で呼べば、モジュールがトラップする
+            assert_eq!(outcome(x.response().await), Ok(2));
+        });
+    }
+    assert_eq!(count("response_headers", "trap"), unseen);
+    assert!(
+        count("request_headers", "instance_lost") > exhausted,
+        "no request ran out of retries"
+    );
+}
+
+/// ログ・削除の段のトラップは、その段の失敗として 1 回数える（インスタンスが捨てられ、処理中のほかの要求が
+/// `instance_lost` になる原因）
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_a_trap_while_logging_or_deleting_is_counted() {
+    const NAME: &str = "f425_log_delete";
+    /// トラップを起こす呼び方
+    #[derive(Clone, Copy, Debug)]
+    enum Call {
+        /// 続いた要求のログの段
+        Log(usize),
+        /// ローカル応答（ログ・削除の段を続けて呼ぶ）
+        Local(usize),
+        /// 要求の並びの無い呼び出し
+        OneShot,
+        /// ログの段まで行かずに終わった要求の、次の要求での片付け
+        Cleanup,
+        /// 同じで、次に使うのが処理中の要求
+        CleanupInFlight,
+    }
+    crate::runtime::block_on(async {
+        let engine = build(&[NAME], true, FailurePolicy::FailClosed);
+        for (call, phase) in [
+            (Call::Log(12), "log"),
+            (Call::Log(9), "delete"),
+            (Call::Local(15), "log"),
+            (Call::Local(16), "delete"),
+            (Call::OneShot, "delete"),
+            (Call::Cleanup, "delete"),
+            (Call::CleanupInFlight, "delete"),
+        ] {
+            let count = || {
+                [
+                    (phase, "trap"),
+                    (ANY, "trap"),
+                    ("response_headers", "instance_lost"),
+                    (ANY, ANY),
+                ]
+                .map(|(phase, reason)| failures(NAME, phase, reason))
+            };
+            let before = count();
+            let in_flight = Request::new(&engine, NAME);
+            assert_eq!(outcome(in_flight.request(2).await), Ok(2), "{call:?}");
+            let r = Request::new(&engine, NAME);
+            match call {
+                Call::Log(n) => {
+                    assert_eq!(outcome(r.request(n).await), Ok(n), "{call:?}");
+                    r.log().await;
+                }
+                Call::Local(n) => {
+                    // 決めた応答は変わらない
+                    assert_eq!(outcome(r.request(n).await), Err(200), "{call:?}");
+                }
+                Call::OneShot => {
+                    assert_eq!(outcome(r.request_in(9, None).await), Ok(9), "{call:?}");
+                }
+                Call::Cleanup | Call::CleanupInFlight => {
+                    assert_eq!(outcome(r.request(9).await), Ok(9), "{call:?}");
+                    drop(r);
+                }
+            }
+            if !matches!(call, Call::CleanupInFlight) {
+                let next = Request::new(&engine, NAME);
+                assert_eq!(outcome(next.request(2).await), Ok(2), "{call:?}");
+            }
+            assert_eq!(outcome(in_flight.response().await), Err(503), "{call:?}");
+            let after = count();
+            let added: Vec<f64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            assert_eq!(added, [1.0, 1.0, 1.0, 2.0], "{call:?}");
+        }
+    });
+}
+
+/// 使い回さないモジュールのログの段のトラップも数える（要求の段を見ていない context のログの段は、いつもトラップする）
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_a_trap_while_logging_is_counted_without_instance_reuse() {
+    crate::runtime::block_on(async {
+        const NAME: &str = "f425_log_fresh";
+        let before = failures(NAME, "log", "trap");
+        let engine = build(&[NAME], false, FailurePolicy::FailClosed);
+        let r = Request::new(&engine, NAME);
+        assert_eq!(outcome(r.request(2).await), Ok(2));
+        r.log().await;
+        assert_eq!(failures(NAME, "log", "trap") - before, 1.0);
+    });
+}
+
+/// ローカル応答を決めた後に自分でトラップした要求は、決めた応答を返し、自分の段の `trap` として 1 回だけ数える（ほかの要求の
+/// 失敗の `instance_lost` ではない）
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_a_trap_after_a_local_response_is_counted_as_a_trap() {
+    crate::runtime::block_on(async {
+        for (name, reuse) in [("f425_local_trap", true), ("f425_local_trap_fresh", false)] {
+            let count = |phase, reason| failures(name, phase, reason);
+            let before = (
+                count("request_headers", "trap"),
+                count(ANY, "instance_lost"),
+            );
+            let engine = build(&[name], reuse, FailurePolicy::FailClosed);
+            let r = Request::new(&engine, name);
+            assert_eq!(outcome(r.request(11).await), Err(403), "{name}");
+            r.log().await;
+            let after = (
+                count("request_headers", "trap"),
+                count(ANY, "instance_lost"),
+            );
+            assert_eq!(
+                (after.0 - before.0, after.1 - before.1),
+                (1.0, 0.0),
+                "{name}"
+            );
+        }
     });
 }

@@ -982,7 +982,7 @@ impl FilterEngine {
                 );
             }
             // 要求の属性は、ほかの要求の後始末の後に置く
-            let mut lease = self.prepare_reused(lease).await?;
+            let mut lease = self.prepare_reused(module, lease).await?;
             Self::set_request_attrs(lease.ctx_mut(), sessions, true);
             return Ok(lease);
         }
@@ -997,26 +997,19 @@ impl FilterEngine {
             let (slot, inst) = match borrowed {
                 Ok(b) => b,
                 Err(e) => {
-                    if let Some(r) = sessions {
-                        r.insert(module_key, InstanceSlot::lost(Arc::clone(configuration)), 0);
-                    }
+                    Self::mark_lost(module, configuration, sessions);
                     return Err(e);
                 }
             };
             let lease = Lease::new_context(slot, inst, sessions.is_some());
-            match self.prepare_reused(lease).await {
+            match self.prepare_reused(module, lease).await {
                 Ok(lease) => break lease,
                 // ほかの要求の片付けがトラップした: この要求はまだ何も失っていないので、作り直したもので続ける
-                Err(e) if retries < MAX_PREPARE_RETRIES => {
-                    retries += 1;
-                    crate::logging::log_throttled!(
-                        warn,
-                        "[wasm:{}] proxy_on_delete of a finished request failed; the instance is recreated: {:#}",
-                        module.name,
-                        e
-                    );
+                Err(_) if retries < MAX_PREPARE_RETRIES => retries += 1,
+                Err(e) => {
+                    Self::mark_lost(module, configuration, sessions);
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         };
         // ここから作る段を呼ぶまで await を置かない（要求の並びに載せた context が、作られないまま消されないように）
@@ -1040,9 +1033,26 @@ impl FilterEngine {
         Ok(lease)
     }
 
+    /// インスタンスを借りられなかった要求の並びに「失った」印を載せる（以後の段を、要求の段を見ていない新しい context で
+    /// 呼ばない）
+    fn mark_lost(
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+        sessions: Option<&RequestSessions>,
+    ) {
+        if let Some(r) = sessions {
+            let lost = InstanceSlot::lost(Arc::clone(configuration));
+            r.insert(module_key(module), lost, 0);
+        }
+    }
+
     /// 使い回すインスタンスでコールバックを呼ぶ前の準備（上限を入れる・終わった要求の context の後始末）。失敗したら
-    /// インスタンスを捨てる
-    async fn prepare_reused(&self, mut lease: Lease) -> anyhow::Result<Lease> {
+    /// インスタンスを捨てる。後始末のトラップはほかの要求のものなので、ここで数え、この要求には [`INSTANCE_LOST`] を返す
+    async fn prepare_reused(
+        &self,
+        module: &LoadedModule,
+        mut lease: Lease,
+    ) -> anyhow::Result<Lease> {
         let pending = lease
             .slot()
             .map(|slot| slot.take_pending_deletes(MAX_DELETES_PER_USE))
@@ -1055,8 +1065,13 @@ impl FilterEngine {
             return Ok(lease);
         }
         let (mut lease, deleted) = lease.delete_contexts(pending).await;
+        if let Err(e) = deleted {
+            lease.fail();
+            Self::count_without_policy(module, "delete", &e);
+            return Err(instance_lost());
+        }
         // ほかの要求の後始末に使った分を、この要求の上限から引かない
-        if let Err(e) = deleted.and_then(|()| self.arm_store(lease.store_mut())) {
+        if let Err(e) = self.arm_store(lease.store_mut()) {
             lease.fail();
             return Err(e);
         }
@@ -1087,7 +1102,10 @@ impl FilterEngine {
                 let id = lease.context_id;
                 let (l, deleted) = lease.call(Callback::Delete(id)).await;
                 lease = l;
-                ok = !matches!(deleted, Some(Err(_)));
+                if let Some(Err(e)) = deleted {
+                    ok = false;
+                    Self::count_without_policy(module, "delete", &e);
+                }
             }
         }
         Self::release_session(module, lease, ok, sessions, end);
@@ -1131,14 +1149,17 @@ impl FilterEngine {
     ///
     /// - Pause なら保留中の `http_call` をその場で解決して再開する（F-62）。再開の失敗は失敗として返す
     ///   （以前は成功扱いで続けていた）。
-    /// - `send_local_response` 済みなら、その後でトラップしても返す（以前は失敗の側で捨てていた）。
+    /// - `send_local_response` 済みなら、その後でトラップしても返す（以前は失敗の側で捨てていた）。失敗はここで数える
+    ///   （`phase`。以後のログの段で、ほかの要求の失敗〈[`INSTANCE_LOST`]〉として数えない）。
     ///
     /// 戻り値の bool はインスタンスを返してよいか（トラップ・エラーのインスタンスは捨てる）。
     async fn settle(
         &self,
         module: &LoadedModule,
+        phase: &'static str,
         mut lease: Lease,
         run: anyhow::Result<i32>,
+        sessions: Option<&RequestSessions>,
     ) -> (After, bool, Settled) {
         let (mut after, result) = match run.map(FilterAction::from) {
             Ok(FilterAction::Continue) => (After::Lease(lease), Ok(false)),
@@ -1165,6 +1186,15 @@ impl FilterEngine {
         let ok = result.is_ok();
         // 本文を複製しない（コンテキストはこの後返すか捨てるだけ。B-175）
         if let Some(local) = after.ctx_mut().local_response.take() {
+            if let Err(e) = &result {
+                let failing = match &after {
+                    After::Lease(lease) => lease.slot(),
+                    After::Lost(_) => None,
+                };
+                if !sessions.is_some_and(|r| r.lost_counted(module_key(module), failing)) {
+                    Self::count_without_policy(module, phase, e);
+                }
+            }
             return (after, ok, Settled::Local(local));
         }
         let settled = match result {
@@ -1179,6 +1209,21 @@ impl FilterEngine {
             Err(e) => Settled::Failed(e),
         };
         (after, ok, settled)
+    }
+
+    /// 要求の応答を変えない失敗（`proxy_on_log`・`proxy_on_delete`・ローカル応答を決めた後のトラップ）を数えて記録する
+    /// （F-425）。使い回すインスタンスはこの失敗で捨てられ、処理中のほかの要求が [`INSTANCE_LOST`] になるので、原因を残す
+    fn count_without_policy(module: &LoadedModule, phase: &'static str, e: &anyhow::Error) {
+        let reason = failure_reason(e);
+        crate::metrics::inc_wasm_failure(&module.name, phase, reason, "continued");
+        crate::logging::log_throttled!(
+            warn,
+            "[wasm:{}] {} failed ({}) after the response was decided: {:#}",
+            module.name,
+            phase,
+            reason,
+            e
+        );
     }
 
     /// モジュールの失敗を数えて記録し、拒否するなら返す応答を返す（F-293）
@@ -1205,7 +1250,7 @@ impl FilterEngine {
         respond: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
         let reason = failure_reason(e);
-        let counted = request.is_some_and(|r| r.lost_counted(module_key(module)));
+        let counted = request.is_some_and(|r| r.lost_counted(module_key(module), None));
         if counted && reason == INSTANCE_LOST {
             return module
                 .failure_policy
@@ -1242,6 +1287,8 @@ impl FilterEngine {
         err: Option<&anyhow::Error>,
         sessions: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
+        #[cfg(test)]
+        super::resident_tests::note_failure(err);
         let policy = module.failure_policy;
         let rejects = policy.rejects();
         let action = if rejects { "rejected" } else { "continued" };
@@ -1517,7 +1564,9 @@ impl FilterEngine {
             .run_headers_module(module, lease, true, num_headers, end_of_stream)
             .await;
 
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "request_headers", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
@@ -1626,9 +1675,12 @@ impl FilterEngine {
                     true
                 }
                 Some(e) => {
-                    if chain.done == log_at {
-                        ftlog::debug!("[wasm:{}] proxy_on_log error: {}", module.name, e);
-                    }
+                    let phase = if chain.done == log_at {
+                        "log"
+                    } else {
+                        "delete"
+                    };
+                    Self::count_without_policy(module, phase, e);
                     false
                 }
             };
@@ -1644,7 +1696,12 @@ impl FilterEngine {
             Some(e) => Err(e),
             None => Ok(chain.values[body_step.unwrap_or(headers_at)].unwrap_or(0)),
         };
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let phase = if body_step.is_some() {
+            "request_body"
+        } else {
+            "request_headers"
+        };
+        let (mut after, ok, settled) = self.settle(module, phase, lease, run, Some(sessions)).await;
         let (headers, step) = if body_step.is_some() {
             let result = match settled {
                 Settled::Local(r) => {
@@ -1855,7 +1912,9 @@ impl FilterEngine {
             .run_headers_module(module, lease, false, num_headers, end_of_stream)
             .await;
 
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "response_headers", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
@@ -2247,7 +2306,9 @@ impl FilterEngine {
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "request_body", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2404,7 +2465,9 @@ impl FilterEngine {
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "response_body", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2533,7 +2596,7 @@ impl FilterEngine {
                     // F-425: インスタンスを失った要求の `on_log` は呼ばない（要求を見ていない context で記録しない）。
                     // まだ数えていなければ数える
                     INSTANCE_LOST => {
-                        if !sessions.is_some_and(|r| r.lost_counted(module_key(module))) {
+                        if !sessions.is_some_and(|r| r.lost_counted(module_key(module), None)) {
                             crate::metrics::inc_wasm_failure(
                                 &module.name,
                                 "log",
@@ -2550,7 +2613,8 @@ impl FilterEngine {
             }
         };
         if lease.slot().is_some() {
-            return self.log_pooled(module, lease, sessions, status, lent).await;
+            self.log_pooled(module, lease, sessions, status, lent).await;
+            return Ok(());
         }
 
         // Call proxy_on_log
@@ -2568,7 +2632,7 @@ impl FilterEngine {
                 }
                 Err(e) => {
                     ok = false;
-                    ftlog::debug!("[wasm:{}] proxy_on_log error: {}", module.name, e)
+                    Self::count_without_policy(module, "log", &e);
                 }
             }
         }
@@ -2578,8 +2642,8 @@ impl FilterEngine {
     }
 
     /// 使い回すインスタンスの `proxy_on_log`。（作っていなければ `proxy_on_context_create`、）`proxy_on_log`、
-    /// `proxy_on_delete` を 1 回のファイバーの出入りで呼ぶ（F-319。以前は 2〜3 回）。段のエラーの扱いは別々に
-    /// 呼んでいたときと同じ（作る段の失敗はエラーで返し、`proxy_on_log`・`proxy_on_delete` の失敗はインスタンスを捨てる）
+    /// `proxy_on_delete` を 1 回のファイバーの出入りで呼ぶ（F-319。以前は 2〜3 回）。どの段が失敗しても、数えて
+    /// インスタンスを捨てる（F-425）
     async fn log_pooled(
         &self,
         module: &LoadedModule,
@@ -2587,7 +2651,7 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
         status: u16,
         lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> anyhow::Result<()> {
+    ) {
         let mut steps = [exports::Step::Log(lease.context_id); exports::MAX_STEPS];
         let mut n = 0;
         if let Some((context_id, parent)) = lease.create_pending.take() {
@@ -2615,14 +2679,14 @@ impl FilterEngine {
             .await;
         *lent = std::mem::take(&mut chain.log_headers);
         match chain.error {
-            Some(e) if chain.done < log_at => {
-                Self::release_session(module, lease, false, sessions, true);
-                return Err(e);
-            }
+            // 作る段のトラップも、ここではログの段の失敗として数える
             Some(e) => {
-                if chain.done == log_at {
-                    ftlog::debug!("[wasm:{}] proxy_on_log error: {}", module.name, e);
-                }
+                let phase = if chain.done <= log_at {
+                    "log"
+                } else {
+                    "delete"
+                };
+                Self::count_without_policy(module, phase, &e);
                 Self::release_session(module, lease, false, sessions, true);
             }
             None => {
@@ -2634,7 +2698,6 @@ impl FilterEngine {
                 Self::release_session(module, lease, true, sessions, true);
             }
         }
-        Ok(())
     }
 
     /// Execute on_done callback for specified modules
@@ -2847,7 +2910,9 @@ impl FilterEngine {
         let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "request_trailers", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2956,7 +3021,9 @@ impl FilterEngine {
         let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (mut after, ok, settled) = self.settle(module, lease, run).await;
+        let (mut after, ok, settled) = self
+            .settle(module, "response_trailers", lease, run, sessions)
+            .await;
         let result = match settled {
             Settled::Local(r) => Ok(ModuleResult::LocalResponse(r)),
             Settled::Failed(e) => Err(e),
