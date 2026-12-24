@@ -1358,7 +1358,8 @@ impl FilterEngine {
             });
 
         let Some((target, tls)) = resolved else {
-            ftlog::warn!(
+            crate::logging::log_throttled!(
+                warn,
                 "[wasm:http_call] Upstream '{}' not resolvable for module '{}' (inline resume)",
                 call.upstream,
                 module_name
