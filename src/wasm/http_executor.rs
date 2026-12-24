@@ -1118,26 +1118,26 @@ mod tests {
     /// 約 10 秒後に 200 で終わる）
     #[test]
     fn b950_a_trickling_upstream_ends_at_the_overall_deadline() {
-        let url = |a: std::net::SocketAddr| target(&format!("http://{a}/"));
-        let expected = "timed out after 300 ms";
-        let e = call_blocking(
-            &pending(0),
-            &url(trickling_upstream()),
-            TlsProfile::Verify,
-            limits(300, MAX),
-        )
-        .map(|r| r.status_code);
-        assert_eq!(e, Err(expected.to_string()), "blocking");
         if !runtime_available() {
             return;
         }
-        let e = on_worker(
-            url(trickling_upstream()),
-            TlsProfile::Verify,
-            limits(300, MAX),
-        )
-        .map(|r| r.status_code);
-        assert_eq!(e, Err(expected.to_string()), "on a worker");
+        let t = target(&format!("http://{}/", trickling_upstream()));
+        let r = on_worker(t, TlsProfile::Verify, limits(300, MAX));
+        assert_eq!(
+            r.map(|r| r.status_code),
+            Err("timed out after 300 ms".to_string())
+        );
+    }
+
+    /// 同じことを、ブロッキングの経路（tick のスレッド）で
+    #[test]
+    fn b950_a_blocking_call_to_a_trickling_upstream_ends_at_the_overall_deadline() {
+        let t = target(&format!("http://{}/", trickling_upstream()));
+        let r = call_blocking(&pending(0), &t, TlsProfile::Verify, limits(300, MAX));
+        assert_eq!(
+            r.map(|r| r.status_code),
+            Err("timed out after 300 ms".to_string())
+        );
     }
 
     /// 溜める量の上限で止まり、接続を閉じる（終わらない本文を送る相手は、書けなくなって終わる）
