@@ -36,6 +36,9 @@ pub(crate) struct ChainJob {
 }
 
 /// インスタンスで走らせる 1 つの仕事
+// 理由付き allow: 大きい方（段を続けて呼ぶ仕事）が要求の普通の道で、箱に入れると要求ごとの確保が増える。どちらも 1 つずつ
+// 値で渡すだけで、溜めない。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Job {
     /// 終わった要求の context を消す（`proxy_on_delete` を順に。最初のエラーで止める）
     Deletes(Vec<i32>),
@@ -46,6 +49,9 @@ pub(crate) enum Job {
 }
 
 /// [`Job`] の結果
+// 理由付き allow: 大きい方（段を続けて呼ぶ仕事）が要求の普通の道で、箱に入れると要求ごとの確保が増える。どちらも 1 つずつ
+// 値で渡すだけで、溜めない。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum JobOut {
     /// [`Job::Deletes`]・[`Job::Call`]（エクスポートが無ければ `None`。戻り値の無いコールバックは 0）
     Call(Option<anyhow::Result<i32>>),

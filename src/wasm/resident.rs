@@ -128,7 +128,7 @@ impl InstanceSlot {
     }
 
     /// 借りたインスタンスを返す（待つ人がいれば、先頭へ手渡して起こす）
-    fn release(&self, inst: PooledInstance) {
+    pub(crate) fn release(&self, inst: PooledInstance) {
         if self.dead.get() {
             return;
         }

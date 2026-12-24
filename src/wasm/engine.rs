@@ -1435,6 +1435,10 @@ impl FilterEngine {
     ) -> super::types::HttpCallResponse {
         use super::types::HttpCallResponse;
 
+        // 試験で、応答が来るまでの間にほかの要求を進める
+        #[cfg(test)]
+        super::resident_tests::http_call_gate().await;
+
         // 上流解決（ArcSwap ロード、ロックなし。Guard は呼び出しの `.await` へ持ち越さない。B-501）
         let resolved = crate::config::CURRENT_CONFIG
             .load()
@@ -2163,6 +2167,22 @@ impl FilterEngine {
             .get_module(name)
             .map(|m| m.pool.generation())
             .unwrap_or(0)
+    }
+
+    /// テスト用: 次の要求に使う http context の ID を置く（F-425）
+    #[cfg(test)]
+    pub(crate) fn set_next_context_id(&self, name: &str, id: i32) {
+        if let Some(m) = self.registry.loaded_module(name) {
+            m.pool.set_next_context_id(id);
+        }
+    }
+
+    /// テスト用: 使い回しのインスタンスを作り直させる（`fail_reload`）
+    #[cfg(test)]
+    pub(crate) fn reload_instances(&self, name: &str) {
+        if let Some(m) = self.registry.loaded_module(name) {
+            m.pool.reload();
+        }
     }
 
     /// テスト用: 次にインスタンスを使うときに `proxy_on_delete` する context の数（B-177）
@@ -4027,9 +4047,7 @@ mod exec_smoke_tests {
         }
         let r = futures::executor::block_on(async {
             let instance = module.instance_pre.instantiate_async(&mut store).await?;
-            engine
-                .run_lifecycle(&mut store, instance, &module.configuration)
-                .await
+            run_lifecycle(&mut store, instance, &module.configuration).await
         });
         assert!(r.is_ok(), "validation must not trap on a stall: {:?}", r);
     }

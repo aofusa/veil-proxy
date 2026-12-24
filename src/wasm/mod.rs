@@ -45,6 +45,8 @@ pub mod tick_manager;
 mod types;
 
 #[cfg(test)]
+mod resident_tests;
+#[cfg(test)]
 mod tests;
 
 pub use capabilities::{attr_group, CapabilityPreset, ModuleCapabilities};
