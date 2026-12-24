@@ -172,7 +172,7 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
     // Check capability
     // B-1009: `plugin_root_id` は `allowed_properties` に関係なく読める（C++ SDK は root の context を作るときに必ず読み、
     // 失敗を abort にする。Envoy は常に読める。中身は運用者がこのプラグインに書いた設定の値だけ）。名前は断るときにだけ見る
-    if !state.http_ctx.capabilities.is_property_allowed(path) && path != "plugin_root_id" {
+    if !state.http_ctx.capabilities.is_property_allowed(path) {
         return None;
     }
 
