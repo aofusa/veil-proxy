@@ -7802,22 +7802,29 @@ fn b707_spawn_h2c_upstream() -> u16 {
     port
 }
 
+/// B-697・B-707 の試験のルートの本文の期限。本文は送り終えるまでこの 2 倍かかり、片と片の間隔はこの 1/5 以下（重い
+/// ゲストでクライアントが遅れても届き続ける形を保つ。B-972。5 秒未満なので veil は正確な時刻から数える。B-982）
+#[cfg(unix)]
+const B707_LIMIT: Duration = Duration::from_secs(2);
+
 /// B-697・B-707 の試験の本文の送り方
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum B707Body {
-    /// 16 KiB を 50ms ごとに 64 回（約 3.2 秒。本文の期限 1 秒の 3 倍）: 200
+    /// 16 KiB を 65ms ごとに 64 回（約 4 秒。本文の期限 2 秒の 2 倍）: 200
     Steady,
-    /// 1 バイトを 400ms ごとに 8 回（約 3.2 秒。期限より短い間隔で届き続ける）: 200
+    /// 1 バイトを 400ms ごとに 11 回（約 4 秒。期限より短い間隔で届き続ける）: 200
     Trickle,
-    /// 1 回目だけ送って止まる: 期限（1 秒）の後に 408
+    /// 1 回目だけ送って止まる: 期限（2 秒）の後に 408
     Stall,
     /// 1 回目を送り、1.5 秒止まってから残りを送る（期限 0 のルート。0 はルートの値なし〈30 秒〉で、すぐの 408 にしない）: 200
     Pause,
 }
 
 /// B-697・B-707 の試験の要求を 1 つ送る（平文のクライアント。`chunked` なら chunked、そうでなければ `Content-Length`）。
-/// 戻り値は (読めたバイト列, 最後に書いてから応答の最初のバイトまでの時間)
+/// 戻り値は (読めたバイト列, 最後に書いてから応答の最初のバイトまでの時間, 書き込みの間隔の最大)。間隔は前の書き込みの
+/// 始まりから次の書き込みの終わりまで（眠りと write の時間を含む）で、veil の側で本文が届かなかった時間はこれを超えない
+/// と見る。期限の近くまで空いた回は、クライアントの側が遅れたので判定に使わない（B-972）
 #[cfg(unix)]
 fn b707_upload(
     port: u16,
@@ -7825,10 +7832,10 @@ fn b707_upload(
     chunked: bool,
     body: B707Body,
     extra: &str,
-) -> (Vec<u8>, Option<Duration>) {
+) -> (Vec<u8>, Option<Duration>, Duration) {
     let (pieces, size, gap) = match body {
-        B707Body::Steady => (64, 16 * 1024, Duration::from_millis(50)),
-        B707Body::Trickle => (8, 1, Duration::from_millis(400)),
+        B707Body::Steady => (64, 16 * 1024, Duration::from_millis(65)),
+        B707Body::Trickle => (11, 1, Duration::from_millis(400)),
         B707Body::Stall => (8, 1, Duration::ZERO),
         B707Body::Pause => (2, 1024, Duration::from_millis(1500)),
     };
@@ -7857,6 +7864,8 @@ fn b707_upload(
         }
         out
     };
+    let mut previous = std::time::Instant::now();
+    let mut max_gap = Duration::ZERO;
     let mut wrote = s.write_all(head.as_bytes()).is_ok();
     let sends = if body == B707Body::Stall { 1 } else { pieces };
     for i in 0..sends {
@@ -7864,7 +7873,10 @@ fn b707_upload(
             std::thread::sleep(gap);
         }
         if wrote {
+            let started = std::time::Instant::now();
             wrote = s.write_all(&piece(i + 1 == pieces)).is_ok();
+            max_gap = max_gap.max(previous.elapsed());
+            previous = started;
         }
     }
     let last_write = std::time::Instant::now();
@@ -7882,7 +7894,7 @@ fn b707_upload(
             _ => break,
         }
     }
-    (raw, first)
+    (raw, first, max_gap)
 }
 
 /// `raw` が `Content-Length` のある応答 1 つを読み終えたか
@@ -7899,7 +7911,7 @@ fn b707_response_complete(raw: &[u8]) -> bool {
 }
 
 /// B-697・B-707: HTTP/1.1 の要求の本文の期限（ルートの `client_body_timeout_secs`）は、全部の経路で「本文が届かなくなって
-/// から」の期限（利用者の文書・HTTP/2・HTTP/3・nginx の `client_body_timeout` と同じ）。期限の 3 倍かかる本文も、期限より短い
+/// から」の期限（利用者の文書・HTTP/2・HTTP/3・nginx の `client_body_timeout` と同じ）。期限の 2 倍かかる本文も、期限より短い
 /// 間隔で少しずつ届く本文も終わりまで中継し、止まった本文は期限の後に 408 で、上流の失敗に数えない。期限 0 はルートの値なし
 /// （30 秒）で、すぐの 408 にしない。
 ///
@@ -7907,7 +7919,7 @@ fn b707_response_complete(raw: &[u8]) -> bool {
 /// 掛け（B-632 から）、W17a の 3〜4 段目で splice の経路と chunked の本文も全体の期限にした（期限より長いアップロードが 408、
 /// 期限 0 は届くのを待たない 408）。h2c の上流の経路は固定の 30 秒で、止まった本文は 400 だった。
 ///
-/// ルート（期限 1 秒）: `/p/`（平文の上流。`Content-Length` は Linux では splice の経路、chunked はユーザー空間）・`/u/`（圧縮
+/// ルート（期限 2 秒 = `B707_LIMIT`）: `/p/`（平文の上流。`Content-Length` は Linux では splice の経路、chunked はユーザー空間）・`/u/`（圧縮
 /// のあるルート〈`Accept-Encoding: gzip`〉: ユーザー空間の `Content-Length`）・`/b/`（`buffering = "full"`）・`/t/`（TLS の
 /// 上流）・`/c/`（h2c の上流: 本文を全部読んでから送る経路）。それぞれへ `Content-Length`・chunked × 届き続ける・少しずつ
 /// 届く・止まる。`/z/`（期限 0）へ 1.5 秒止まる本文。グループのサーキットブレーカーは `failure_threshold = 1`（1 回でも上流の
@@ -7915,6 +7927,10 @@ fn b707_response_complete(raw: &[u8]) -> bool {
 ///
 /// `/r/`（`Respond` のルート。本文を使わないルートは応える前に本文を読み捨てる）も同じ: 届き続ける本文は 200、止まった本文は
 /// 期限の後に 408（W17a の 6 段目。以前は固定の 30 秒を待って 400）
+///
+/// 408 が来てはいけない場合に 408（か応答なし = 閉じられて読めない）になり、クライアントの書き込みの間隔が期限の 7 割以上
+/// 空いていた回は、判定できないのでその場合だけやり直す（3 回まで。B-972: 重い NetBSD のゲストで間隔が 1.228 秒になり、
+/// 期限 1 秒の veil が正しく 408 にした）
 #[cfg(unix)]
 #[test]
 fn b697_b707_request_body_timeout_is_idle_on_every_h1_path() {
@@ -7926,7 +7942,8 @@ fn b697_b707_request_body_timeout_is_idle_on_every_h1_path() {
     let ca = ca.unwrap();
     let h2c = b707_spawn_h2c_upstream();
     let guard = "circuit_breaker = { enabled = true, failure_threshold = 1, failure_window_secs = 60, open_duration_secs = 120 }";
-    let route = |name: &str, timeout: u32, extra: &str| {
+    let limit = B707_LIMIT.as_secs();
+    let route = |name: &str, timeout: u64, extra: &str| {
         format!(
             r#"
 [[route]]
@@ -7974,19 +7991,19 @@ type = "Respond"
 status = 200
 body = "ok"
 [route.security]
-client_body_timeout_secs = 1
+client_body_timeout_secs = {limit}
 "#,
         listeners = listeners_toml(ports, &cert, &key),
         ca = tp(&ca),
-        p = route("p", 1, ""),
+        p = route("p", limit, ""),
         u = route(
             "u",
-            1,
+            limit,
             "[route.compression]\nenabled = true\npreferred_encodings = [\"gzip\"]\nmin_size = 100"
         ),
-        b = route("b", 1, "[route.buffering]\nmode = \"full\""),
-        t = route("t", 1, ""),
-        c = route("c", 1, ""),
+        b = route("b", limit, "[route.buffering]\nmode = \"full\""),
+        t = route("t", limit, ""),
+        c = route("c", limit, ""),
         z = route("z", 0, ""),
     );
     let veil = spawn_config(dir.path(), ports, &config);
@@ -8009,16 +8026,46 @@ client_body_timeout_secs = 1
                 } else {
                     ""
                 };
+                // これ以上の間隔が空いた回は判定に使わない（期限 0 の `/z/` は 30 秒の 7 割）
+                let late = if group == "z" {
+                    Duration::from_secs(21)
+                } else {
+                    B707_LIMIT * 7 / 10
+                };
                 runs.push(std::thread::spawn(move || {
-                    let (raw, first) = b707_upload(ports.clear, &path, chunked, body, extra);
-                    (path, body, raw, first)
+                    // 判定できなかった回の (ステータス, 書き込みの間隔の最大)
+                    let mut undetermined = Vec::new();
+                    loop {
+                        let (raw, first, max_gap) =
+                            b707_upload(ports.clear, &path, chunked, body, extra);
+                        let statuses = b599_statuses(&raw);
+                        if body != B707Body::Stall
+                            && matches!(statuses.as_slice(), [] | [408])
+                            && max_gap >= late
+                            && undetermined.len() < 2
+                        {
+                            eprintln!("{path}: undetermined {statuses:?} max_gap={max_gap:?}");
+                            undetermined.push((statuses, max_gap));
+                            continue;
+                        }
+                        return (path, body, raw, first, max_gap, undetermined);
+                    }
                 }));
             }
         }
     }
     let mut failures = Vec::new();
+    // 判定できなかった回のうち、408 が見えた数と、応答を読めなかった数（veil が 408 に数えたかは分からない）
+    let (mut late_408, mut late_lost) = (0, 0);
     for run in runs {
-        let (path, body, raw, first) = run.join().unwrap();
+        let (path, body, raw, first, max_gap, undetermined) = run.join().unwrap();
+        for (statuses, _) in &undetermined {
+            if statuses.is_empty() {
+                late_lost += 1;
+            } else {
+                late_408 += 1;
+            }
+        }
         let statuses = b599_statuses(&raw);
         let ok = match body {
             B707Body::Stall => {
@@ -8032,7 +8079,8 @@ client_body_timeout_secs = 1
         };
         if !ok {
             failures.push(format!(
-                "{path} ({body:?}): {statuses:?} after {first:?}: {:?}",
+                "{path} ({body:?}): {statuses:?} after {first:?}, max_gap={max_gap:?}, \
+                 undetermined={undetermined:?}: {:?}",
                 String::from_utf8_lossy(&raw[..raw.len().min(300)])
             ));
         }
@@ -8045,16 +8093,25 @@ client_body_timeout_secs = 1
         let opened = format!("veil_circuit_breaker_open_total{{upstream=\"{group}\"}}");
         assert!(!metrics.contains(&opened), "{group} opened\n{metrics}");
     }
-    assert_eq!(requests_with_status(&metrics, 408), want_408, "{metrics}");
+    let got_408 = requests_with_status(&metrics, 408);
+    let want = want_408 + late_408;
+    assert!(
+        (want..=want + late_lost).contains(&got_408),
+        "408: {got_408}, want {want} (+{late_lost})\n{metrics}"
+    );
     assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
 }
 
-/// B-983: 本文の途中で veil が止まり（`SIGSTOP`。ホストの長い横取りの代わり）、止まっている間に残りが届いて、期限（1 秒）を
+/// B-983: 本文の途中で veil が止まり（`SIGSTOP`。ホストの長い横取りの代わり）、止まっている間に残りが届いて、期限（2 秒）を
 /// 過ぎてから動き出しても、届いている本文は 408 にならない。直す前の io_uring は、刈り取っていない完了より期限が勝つことが
 /// あった（14 回中 2 回）
+///
+/// 前半を送ってから `SIGSTOP` までが期限を超えた回は、止める前の 408 が正しいので判定できない。その時だけやり直す（3 回まで。
+/// B-972）
 #[cfg(unix)]
 #[test]
 fn b983_body_that_arrived_while_veil_was_stopped_is_not_408() {
+    const LIMIT: Duration = Duration::from_secs(2);
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -8072,9 +8129,10 @@ path = "/{name}/*"
 type = "Proxy"
 upstream = "b983{name}"
 [route.security]
-client_body_timeout_secs = 1
+client_body_timeout_secs = {limit}
 {extra}
-"#
+"#,
+            limit = LIMIT.as_secs()
         )
     };
     let config = format!(
@@ -8099,7 +8157,7 @@ type = "Respond"
 status = 200
 body = "ok"
 [route.security]
-client_body_timeout_secs = 1
+client_body_timeout_secs = {limit}
 "#,
         listeners = listeners_toml(ports, &cert, &key),
         ca = tp(&ca),
@@ -8111,64 +8169,80 @@ client_body_timeout_secs = 1
         b = route("b", "[route.buffering]\nmode = \"full\""),
         t = route("t", ""),
         c = route("c", ""),
+        limit = LIMIT.as_secs(),
     );
     let veil = spawn_config(dir.path(), ports, &config);
     let data = vec![b'a'; 1024];
     let chunk = [b"400\r\n".as_slice(), &data, b"\r\n"].concat();
-    let mut conns = Vec::new();
-    for group in ["p", "u", "b", "t", "c", "r"] {
-        for chunked in [false, true] {
-            let mut s = connect(ports.clear).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-            let path = format!("/{group}/b983-{chunked}");
-            let extra = if group == "u" {
-                "Accept-Encoding: gzip\r\n"
-            } else {
-                ""
-            };
-            let framing = if chunked {
-                "Transfer-Encoding: chunked"
-            } else {
-                "Content-Length: 2048"
-            };
-            let head =
-                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{extra}{framing}\r\n\r\n");
-            s.write_all(head.as_bytes()).unwrap();
-            s.write_all(if chunked { &chunk } else { &data }).unwrap();
-            conns.push((path, chunked, s));
-        }
-    }
-    // veil が前半を読んで、次の片を待つ所まで進むのを待つ
-    std::thread::sleep(Duration::from_millis(400));
-    // SAFETY: 自分で起こした veil の子プロセスへ信号を送る
-    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGSTOP) }, 0);
-    let mut wrote = Vec::new();
-    for (_, chunked, s) in &mut conns {
-        let rest = if *chunked {
-            [chunk.as_slice(), b"0\r\n\r\n"].concat()
-        } else {
-            data.clone()
-        };
-        wrote.push(s.write_all(&rest).is_ok());
-    }
-    std::thread::sleep(Duration::from_millis(1500));
-    // SAFETY: 同上
-    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
-    let mut failures = Vec::new();
-    for ((path, _, mut s), wrote) in conns.into_iter().zip(wrote) {
-        let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
-        while !b707_response_complete(&raw) {
-            match s.read(&mut tmp) {
-                Ok(n) if n > 0 => raw.extend_from_slice(&tmp[..n]),
-                _ => break,
+    for attempt in 1.. {
+        let mut conns = Vec::new();
+        let first_sent = std::time::Instant::now();
+        for group in ["p", "u", "b", "t", "c", "r"] {
+            for chunked in [false, true] {
+                let mut s = connect(ports.clear).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let path = format!("/{group}/b983-{chunked}");
+                let extra = if group == "u" {
+                    "Accept-Encoding: gzip\r\n"
+                } else {
+                    ""
+                };
+                let framing = if chunked {
+                    "Transfer-Encoding: chunked"
+                } else {
+                    "Content-Length: 2048"
+                };
+                let head =
+                    format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{extra}{framing}\r\n\r\n");
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(if chunked { &chunk } else { &data }).unwrap();
+                conns.push((path, chunked, s));
             }
         }
-        let statuses = b599_statuses(&raw);
-        if statuses != [200] || !wrote {
-            failures.push(format!("{path}: {statuses:?} wrote={wrote}"));
+        // veil が前半を読んで、次の片を待つ所まで進むのを待つ
+        std::thread::sleep(Duration::from_millis(400));
+        // SAFETY: 自分で起こした veil の子プロセスへ信号を送る
+        assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGSTOP) }, 0);
+        let before_stop = first_sent.elapsed();
+        let mut wrote = Vec::new();
+        for (_, chunked, s) in &mut conns {
+            let rest = if *chunked {
+                [chunk.as_slice(), b"0\r\n\r\n"].concat()
+            } else {
+                data.clone()
+            };
+            wrote.push(s.write_all(&rest).is_ok());
         }
+        std::thread::sleep(Duration::from_millis(2500));
+        // SAFETY: 同上
+        assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
+        let mut failures = Vec::new();
+        // 失敗が 408 か応答なしだけか（クライアントの遅れで説明できる形）
+        let mut only_timeouts = true;
+        for ((path, _, mut s), wrote) in conns.into_iter().zip(wrote) {
+            let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
+            while !b707_response_complete(&raw) {
+                match s.read(&mut tmp) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+            let statuses = b599_statuses(&raw);
+            if statuses != [200] || !wrote {
+                only_timeouts &= matches!(statuses.as_slice(), [] | [408]);
+                failures.push(format!("{path}: {statuses:?} wrote={wrote}"));
+            }
+        }
+        if failures.is_empty() {
+            break;
+        }
+        assert!(
+            only_timeouts && before_stop >= LIMIT && attempt < 3,
+            "{failures:#?}\nfirst half to SIGSTOP: {before_stop:?}, attempt {attempt}\n{}",
+            veil.log()
+        );
+        eprintln!("undetermined: first half to SIGSTOP took {before_stop:?}: {failures:?}");
     }
-    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
 }
 
 /// B-707: 要求の本文（`Content-Length`）を上流が読まなくなったら、上流への書き込みの待ち（`WRITE_TIMEOUT`、30 秒）の後に

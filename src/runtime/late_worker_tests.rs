@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use super::tcp::TcpStream;
 use super::time::{coarse_now, sleep, timeout, timeout_tick, Elapsed, Sleep, COARSE_CLOCK_MIN};
 
-/// 短い期限（ルートの `client_body_timeout_secs = 1` と同じ）
-const IDLE: Duration = Duration::from_secs(1);
+/// 短い期限（`COARSE_CLOCK_MIN` より短い。ルートの `client_body_timeout_secs = 2` と同じ）。止まる長さ・書くまでの時間との
+/// 差は、重い VM やランナーの遅れで偽の赤にならないように 1 秒以上取る（B-972）
+const IDLE: Duration = Duration::from_secs(2);
 
 /// つないだ veil の側のソケットと相手の端で `f` を走らせる
 fn with_pair<F: Future<Output = ()> + 'static>(
@@ -66,13 +67,13 @@ fn worker_blocked_before_the_wait(blocked: Duration, after: Duration) {
 /// 直す前は、待ち始めてすぐ切れた（止まった時間が期限より長い）
 #[test]
 fn b982_a_wait_after_a_stall_longer_than_the_limit_gets_the_whole_limit() {
-    worker_blocked_before_the_wait(Duration::from_millis(1200), Duration::from_millis(200));
+    worker_blocked_before_the_wait(Duration::from_millis(2200), Duration::from_millis(200));
 }
 
-/// 直す前は、300 ms で切れた
+/// 直す前は、500 ms で切れた
 #[test]
 fn b982_a_wait_after_a_shorter_stall_gets_the_whole_limit() {
-    worker_blocked_before_the_wait(Duration::from_millis(700), Duration::from_millis(500));
+    worker_blocked_before_the_wait(Duration::from_millis(1500), Duration::from_millis(1000));
 }
 
 /// 粗い時計を今から `STALE` だけ古くして `f` を走らせる（スレッドローカルなので、専用のスレッドで）
@@ -142,12 +143,12 @@ fn data_arrives_while_the_worker_is_blocked(yields: u32) {
         super::spawn(async move {
             sleep(Duration::from_millis(50)).await;
             (&*writer).write_all(b"x").unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(IDLE + Duration::from_millis(500));
             for _ in 0..yields {
                 super::yield_now().await;
             }
         });
-        let (got, waited) = read_within_limit(&stream, Duration::from_millis(300)).await;
+        let (got, waited) = read_within_limit(&stream, IDLE).await;
         assert_eq!(got, Some(1), "timed out after {waited:?} with data waiting");
         drop(peer);
     });
@@ -175,13 +176,12 @@ fn b983_a_completion_not_reaped_yet_beats_the_expired_timer() {
         let out = Rc::new(Cell::new(None));
         let slot = out.clone();
         super::spawn(async move {
-            let limit = Duration::from_millis(200);
-            slot.set(Some(read_within_limit(&stream, limit).await));
+            slot.set(Some(read_within_limit(&stream, IDLE).await));
         });
         // park して、読みの SQE をカーネルへ渡す
         sleep(Duration::from_millis(50)).await;
         peer.write_all(b"x").unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(IDLE + Duration::from_millis(500));
         super::timer::fire_expired(super::timer::refresh_now());
         // 刈り取らずに実行器へ戻り、起きた読みのタスクを先に poll させる
         let mut returned = false;
