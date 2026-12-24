@@ -541,29 +541,25 @@ impl HeadBuf {
         None
     }
 
-    /// 揃った見出しを解析する（`len` は `data` の中の見出しの終わり）。まだ揃っていなければ `None`。大きさの上限 `max` は
-    /// 解析の前に確かめる（解析へ渡すのは上限の中だけなので、確保する見出しの表の大きさも上限で決まる）
+    /// 変異: 2 巡目の形（空行ごとに先頭から解析し直し、上限は解析の後）
     fn parse(&mut self, max: usize) -> Result<Option<ResponseHead>, String> {
-        const TOO_LARGE: &str = "response header section is too large";
-        self.skip_blank_lines();
-        let Some(end) = self.find_end() else {
-            if self.data.len() - self.base > max {
-                return Err(TOO_LARGE.to_string());
+        loop {
+            let blank = self.find_end().inspect(|&end| self.scanned = end - 1);
+            if blank.is_none() && (self.checked || self.status_end.is_none()) {
+                if self.data.len() - self.base > max {
+                    return Err("response header section is too large".to_string());
+                }
+                return Ok(None);
             }
-            if let (false, Some(line_end)) = (self.checked, self.status_end) {
-                self.checked = true;
-                parse_response_head(&self.data[self.start..line_end])?;
+            self.checked = true;
+            let parsed = parse_response_head(&self.data[self.base..])?;
+            if parsed.is_some() || blank.is_none() {
+                return Ok(parsed.map(|mut h| {
+                    h.len += self.base;
+                    h
+                }));
             }
-            return Ok(None);
-        };
-        if end - self.base > max {
-            return Err(TOO_LARGE.to_string());
         }
-        // 空行で終わる範囲は、解析が終わるか誤りになる（httparse はどの行も `\n` で終え、行の頭の空行で見出しを終える）
-        let mut head = parse_response_head(&self.data[self.start..end])?
-            .ok_or_else(|| "Invalid response: incomplete header section".to_string())?;
-        head.len = end;
-        Ok(Some(head))
     }
 
     /// 読み終えた 1xx の見出し（`end` まで）の次へ進む
