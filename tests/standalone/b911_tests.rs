@@ -34,6 +34,13 @@ const SOON: Duration = Duration::from_secs(10);
 /// クライアントが諦めるまで（本文の期限の 30 秒より短い）
 const GIVE_UP: Duration = Duration::from_secs(12);
 
+/// probe: 共通の起点からの経過を出す
+fn mark(what: &str) {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
+    let _ = writeln!(std::io::stderr().lock(), "b1042 t={ms}ms {what}");
+}
+
 /// 本文の最初の塊を読み切った後の、偽の上流の動き
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
@@ -259,6 +266,7 @@ fn serve(s: &mut dyn ReadWrite, conn: usize, hits: &Mutex<Vec<Hit>>) -> std::io:
                 std::thread::sleep(PAUSE);
             }
             send(s, "HTTP/1.1 413 Early\r\nContent-Length: 5\r\n\r\nearly")?;
+            mark(&format!("upstream sent 413 {path}"));
             std::thread::sleep(Duration::from_secs(60));
         }
         Act::InterimThenBody => {
@@ -449,7 +457,10 @@ async fn h1_post(kind: Kind, ports: Ports, path: String, then: Then) -> Result<R
     let (status, body) = if then.jam {
         let flood = async {
             // 応答の後に veil が閉じると失敗する
-            let _ = wr.write_all(&frame(JAM)).await;
+            let before = Instant::now();
+            let big = frame(JAM);
+            mark(&format!("frame(JAM) took {:?} {path}", before.elapsed()));
+            let _ = wr.write_all(&big).await;
             let _ = wr.flush().await;
             std::future::pending::<()>().await;
         };
@@ -594,6 +605,8 @@ max_chunked_body_size = 268435456
                 };
                 tokio::spawn(async move {
                     let started = Instant::now();
+                    let label = path.clone();
+                    mark(&format!("client start {label}"));
                     let post = async {
                         if kind.h2 {
                             h2_post(ports, path, then).await
@@ -604,6 +617,7 @@ max_chunked_body_size = 268435456
                     let r = tokio::time::timeout(GIVE_UP, post)
                         .await
                         .unwrap_or_else(|_| Err(format!("no response in {GIVE_UP:?}")));
+                    mark(&format!("client done {label}"));
                     (r, started.elapsed())
                 })
             })
