@@ -292,7 +292,7 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
         // B-1008: 設定しないときは空の文字列（Envoy の既定。C++ SDK は `""` で登録したフィルタをこの名前で引く）
         "plugin_root_id" => Some(match &state.http_ctx.plugin_root_id {
             Some(r) => Str(r.clone()),
-            None => Static(b""),
+            None => Static(b"0"),
         }),
 
         // 起動時に読んだファイル（`[[wasm.modules]] data_files`。F-271）。複製しない（B-178）
