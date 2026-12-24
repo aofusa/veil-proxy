@@ -1903,6 +1903,15 @@ impl FilterEngine {
         (headers, result)
     }
 
+    /// モジュールの Proxy-Wasm の root_id（プロパティ `plugin_root_id`）を設定する。Envoy 互換の
+    /// サイドカー（F-222）が ECDS の `PluginConfig.root_id` を渡すのに使う（C++ SDK はこの名前で
+    /// ルートコンテキストのファクトリを選ぶ）。読み込み直後（エンジンを共有する前）だけ効く。
+    /// 設定の `root_id`（`ModuleConfig::root_id`）でも同じ事ができる。このメソッドは互換のために残す。
+    #[cfg(feature = "mesh")]
+    pub fn set_root_id(&mut self, module: &str, root_id: &str) -> bool {
+        self.registry.set_root_id(module, root_id)
+    }
+
     /// 試験用: wasmtime のエンジン（枠を外から握る試験。F-293。その試験は OpenBSD では動かない）
     #[cfg(all(test, not(target_os = "openbsd")))]
     pub(crate) fn registry_engine(&self) -> &wasmtime::Engine {
@@ -5036,5 +5045,20 @@ mod exec_smoke_tests {
             .validate()
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(root_id_engine(Some("named"), "other").validate().is_err());
+    }
+
+    /// B-997: 互換のために残した `set_root_id` は、読み込み直後のモジュールの `root_id` を変え、ゲストに届く。
+    /// 無いモジュールの名前は false
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn b997_set_root_id_changes_the_loaded_module() {
+        let mut engine = root_id_engine(None, "named");
+        assert!(!engine.set_root_id("missing", "named"));
+        assert!(engine.set_root_id("m", "named"));
+        assert_eq!(
+            engine.get_module("m").unwrap().root_id.as_deref(),
+            Some("named")
+        );
+        engine.validate().unwrap_or_else(|e| panic!("{e:#}"));
     }
 }

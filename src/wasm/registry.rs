@@ -175,6 +175,19 @@ impl ModuleRegistry {
         Ok(registry)
     }
 
+    /// 読み込んだモジュールの root_id を設定する（F-222。共有前のみ）。
+    /// 設定の `root_id`（`ModuleConfig::root_id`）でも同じ事ができる。このメソッドは互換のために残す。
+    #[cfg(feature = "mesh")]
+    pub fn set_root_id(&mut self, module: &str, root_id: &str) -> bool {
+        match self.modules.get_mut(module).and_then(Arc::get_mut) {
+            Some(m) => {
+                m.root_id = root_id_value(root_id);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Create Wasmtime engine with pooling allocator
     fn create_engine(wasm_config: &WasmConfig) -> anyhow::Result<Engine> {
         let pooling = &wasm_config.defaults.pooling;
