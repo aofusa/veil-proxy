@@ -291,7 +291,11 @@ impl FileStreams {
         let Some(level) = level else {
             return self.reads.as_ref().map_or(0, |r| r.get()) < CONN_READS;
         };
-        let limit = CONN_READS.saturating_sub(ahead);
+        let _ = ahead;
+        let urgent_idle = self.waiting.iter().filter_map(|id| streams.get(id)).any(|ps| {
+            ps.drive_level() < level && ps.body_pending.file().is_some_and(|f| f.reading.is_none())
+        });
+        let limit = CONN_READS - u32::from(urgent_idle);
         // 全部を急ぐ方に空ける時は、捨てても読めないので捨てない
         if limit == 0 {
             return false;
