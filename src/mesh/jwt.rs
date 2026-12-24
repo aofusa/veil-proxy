@@ -161,6 +161,27 @@ pub struct Provider {
     pub keys: Vec<Jwk>,
 }
 
+impl Provider {
+    /// `name` かその別名（[`same_variable`]）へ値を出す設定か
+    fn outputs(&self, name: &[u8]) -> bool {
+        self.payload_header
+            .iter()
+            .map(|(h, _)| h)
+            .chain(self.claim_to_headers.iter().map(|(h, _)| h))
+            .any(|h| same_variable(h, name))
+    }
+}
+
+/// 上流のアプリが同じヘッダとして読み得る名前か: 長さが同じで、英数字は大小文字を無視して同じ、ほかの字（`-`・`_`・`.` など）
+/// どうしは同じとみなす。ヘッダを変数にするアプリ（RFC 3875 §4.1.18 の `HTTP_X_USER`）には `x-user` と `x_user` の区別が
+/// 無いので、`==` だけで比べると別名の偽の値が検証した値として読まれる（B-1051）
+fn same_variable(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.eq_ignore_ascii_case(y) || !(x.is_ascii_alphanumeric() || y.is_ascii_alphanumeric())
+        })
+}
+
 #[derive(Debug, Clone)]
 pub enum Requirement {
     Provider(String, Vec<String>),
@@ -172,7 +193,8 @@ pub enum Requirement {
 
 #[derive(Debug)]
 pub struct JwtCfg {
-    pub providers: HashMap<String, Arc<Provider>>,
+    /// 名前の順（[`translate`] が並べる）。複数のプロバイダを回す要件は、起動をまたいで同じこの順で見る（B-1052）
+    pub providers: Vec<Arc<Provider>>,
     /// (パスの接頭辞, 要件)。先に一致したものを使う
     pub rules: Vec<(super::model::PathMatch, Requirement)>,
     pub bypass_cors_preflight: bool,
@@ -182,7 +204,14 @@ pub struct JwtCfg {
 }
 
 impl JwtCfg {
-    /// 出力ヘッダの名前のクライアントの値を消し、検証した値を付ける（B-1020）。
+    /// 名前のプロバイダの、[`JwtCfg::providers`] の添字
+    fn provider(&self, name: &str) -> Option<usize> {
+        self.providers
+            .binary_search_by(|p| p.name.as_str().cmp(name))
+            .ok()
+    }
+
+    /// 出力ヘッダの名前（別名も。`same_variable`）のクライアントの値を消し、検証した値を付ける（B-1020・B-1051）。
     ///
     /// フィルタの段で要求のヘッダそのものを直す。後ろの RBAC・Wasm のフィルタ・ルートの照合・ミラーも、クライアントの
     /// 偽の値を見ない（以前は上流へ送る直前に、claim が在った名前だけを消していた）。
@@ -190,12 +219,7 @@ impl JwtCfg {
         if self.output_headers.is_empty() {
             return;
         }
-        headers.retain(|(k, _)| {
-            !self
-                .output_headers
-                .iter()
-                .any(|o| k.eq_ignore_ascii_case(o))
-        });
+        headers.retain(|(k, _)| !self.output_headers.iter().any(|o| same_variable(k, o)));
         headers.extend(add);
     }
 }
@@ -237,14 +261,24 @@ fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
     })
 }
 
-/// 出力ヘッダの名前を確かめて小文字にし、`all` に（重複なしで）足す。ヘッダの名前でない物・要求の区切りや接続に関わる名前は
-/// 断る（NACK。クライアントの値を消す対象なので、`host`・`content-length` 等を許すと要求が壊れる）
+/// 出力ヘッダの名前を確かめて小文字にし、`all` に（重複なしで）足す。次の名前は断る（NACK）:
+/// - ヘッダの名前でない物
+/// - 要求の区切りや接続に関わる名前（クライアントの値を消す対象なので、`host`・`content-length` 等を許すと要求が壊れる）
+/// - 後の段が消す・付け直す・値を足す名前（検証した値がアプリへ届かない。[`super::l7::REWRITTEN_REQUEST_HEADERS`]）
+///
+/// 消す側（[`JwtCfg::apply_headers`]）が別名も消すので、断る側も別名（`content_length` など）で比べる
 fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Bytes, String> {
     let n = name.to_ascii_lowercase();
+    // [`same_variable`] と同じ比較にするために、英数字でない字を `-` に揃える（断る名前の区切りは `-` だけ）
+    let dashed: Vec<u8> = n
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { b } else { b'-' })
+        .collect();
     if !crate::http_utils::is_valid_header_name(n.as_bytes())
-        || n == "host"
-        || n == "content-length"
-        || super::httpcore::is_hop_by_hop(n.as_bytes())
+        || dashed == b"host"
+        || dashed == b"content-length"
+        || super::httpcore::is_hop_by_hop(&dashed)
+        || super::l7::REWRITTEN_REQUEST_HEADERS.contains(&&dashed[..])
     {
         return Err(format!(
             "jwt provider {provider}: {name:?} cannot be used as an output header"
@@ -260,9 +294,12 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
 /// xDS の `JwtAuthentication` を変換する。
 pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
     let ja: JwtAuthentication = p::decode_any(any, T_JWT).ok_or("invalid JwtAuthentication")?;
-    let mut providers = HashMap::new();
+    // B-1052: `HashMap` の順は起動ごとに変わる。ここで名前の順に並べ、要求の経路では並べ替えない
+    let mut by_name: Vec<_> = ja.providers.iter().collect();
+    by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut providers = Vec::with_capacity(by_name.len());
     let mut output_headers = Vec::new();
-    for (name, pp) in &ja.providers {
+    for (name, pp) in by_name {
         if pp.remote_jwks.is_some() {
             return Err(format!(
                 "jwt provider {}: remote_jwks is not supported (istiod inlines JWKS)",
@@ -304,33 +341,30 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
                 c.claim_name.clone(),
             ));
         }
-        providers.insert(
-            name.clone(),
-            Arc::new(Provider {
-                name: name.clone(),
-                issuer: pp.issuer.clone(),
-                audiences: pp.audiences.clone(),
-                require_expiration: pp.require_expiration,
-                forward: pp.forward,
-                from_headers,
-                from_params,
-                from_cookies: pp.from_cookies.clone(),
-                payload_in_metadata: pp.payload_in_metadata.clone(),
-                space_delimited: pp
-                    .normalize_payload_in_metadata
-                    .as_ref()
-                    .map(|n| n.space_delimited_claims.clone())
-                    .unwrap_or_default(),
-                clock_skew: if pp.clock_skew_seconds == 0 {
-                    60
-                } else {
-                    pp.clock_skew_seconds as u64
-                },
-                payload_header,
-                claim_to_headers,
-                keys: parse_jwks(&jwks),
-            }),
-        );
+        providers.push(Arc::new(Provider {
+            name: name.clone(),
+            issuer: pp.issuer.clone(),
+            audiences: pp.audiences.clone(),
+            require_expiration: pp.require_expiration,
+            forward: pp.forward,
+            from_headers,
+            from_params,
+            from_cookies: pp.from_cookies.clone(),
+            payload_in_metadata: pp.payload_in_metadata.clone(),
+            space_delimited: pp
+                .normalize_payload_in_metadata
+                .as_ref()
+                .map(|n| n.space_delimited_claims.clone())
+                .unwrap_or_default(),
+            clock_skew: if pp.clock_skew_seconds == 0 {
+                60
+            } else {
+                pp.clock_skew_seconds as u64
+            },
+            payload_header,
+            claim_to_headers,
+            keys: parse_jwks(&jwks),
+        }));
     }
     let mut rules = Vec::new();
     for r in &ja.rules {
@@ -378,11 +412,23 @@ enum Fail {
     Invalid,
 }
 
+/// 検証できたトークンの payload（RBAC のメタデータ）
+pub struct Verified {
+    /// メタデータのキー（`payload_in_metadata`。空の設定なら発行者）
+    pub key: String,
+    pub payload: serde_json::Value,
+    /// 検証したプロバイダ（そのフィルタの [`JwtCfg::providers`] の添字）
+    provider: usize,
+}
+
 /// 検証の結果（RBAC のメタデータと、要求ヘッダの変更）。
+///
+/// B-1052: 1 つの出力ヘッダの値と、認可が見る payload（[`lookup`]）は、どちらも**最初に成功したプロバイダ**の同じトークンから
+/// 来る。後のプロバイダは、先に成功したプロバイダが出すヘッダへ値を足さない（先のトークンに claim が無くても。[`lookup`] も
+/// 後の payload へ落ちない）。失敗した枝の結果は残さない（`rollback`）
 #[derive(Default)]
 pub struct JwtOutcome {
-    /// (メタデータのキー, payload)
-    pub payloads: Vec<(String, serde_json::Value)>,
+    pub payloads: Vec<Verified>,
     /// 上流へ渡さないトークンのヘッダ
     pub remove_headers: Vec<Bytes>,
     /// 検証した値のヘッダ（名前は [`JwtCfg::output_headers`] のどれか。1 つの名前に 1 つ）。[`JwtCfg::apply_headers`] が付ける
@@ -390,12 +436,33 @@ pub struct JwtOutcome {
 }
 
 impl JwtOutcome {
-    /// 同じ名前は後の値で置き換える（アプリへ届く値を 1 つにする）
+    /// `name` の値を決めるのが、先に成功したプロバイダか（別名も同じヘッダとみなす）
+    fn owned(&self, cfg: &JwtCfg, name: &[u8]) -> bool {
+        self.payloads
+            .iter()
+            .any(|v| cfg.providers[v.provider].outputs(name))
+    }
+
+    /// 1 つのプロバイダの中で同じ名前が重なれば、先の値を残す（アプリへ届く値を 1 つにする）
     fn add_header(&mut self, name: &Bytes, value: Bytes) {
-        match self.add_headers.iter_mut().find(|(n, _)| n == name) {
-            Some((_, v)) => *v = value,
-            None => self.add_headers.push((name.clone(), value)),
+        if !self.add_headers.iter().any(|(n, _)| n == name) {
+            self.add_headers.push((name.clone(), value));
         }
+    }
+
+    fn mark(&self) -> [usize; 3] {
+        [
+            self.payloads.len(),
+            self.remove_headers.len(),
+            self.add_headers.len(),
+        ]
+    }
+
+    /// 失敗した枝が足した物を捨てる（[`JwtOutcome::mark`] の時点へ戻す）
+    fn rollback(&mut self, [payloads, remove, add]: [usize; 3]) {
+        self.payloads.truncate(payloads);
+        self.remove_headers.truncate(remove);
+        self.add_headers.truncate(add);
     }
 }
 
@@ -421,13 +488,15 @@ fn payload_value(token: String, pad: bool) -> Option<Bytes> {
     Some(Bytes::from(v))
 }
 
-/// claim の値をヘッダの値にする。文字列・数・真偽値だけ（配列・オブジェクト・null は付けない）。`name` は、まず最上位の
-/// 名前そのもの（URL の形の claim は `.` を含む）、無ければ `.` 区切りの入れ子として引く
+/// claim の値をヘッダの値にする。文字列・数・真偽値だけ（配列・オブジェクト・null は付けない）。`name` は、まず `.` 区切りの
+/// 入れ子（設定の `.` の意味）、無ければ最上位の名前そのもの（URL の形の claim は `.` を含む）として引く。逆の順だと、
+/// 最上位の claim の名前を利用者が選べる発行者で、`a.b` という名前の claim が本物の入れ子を隠す
 fn claim_value(payload: &serde_json::Value, name: &str) -> Option<Bytes> {
     use serde_json::Value as V;
-    let v = payload
-        .get(name)
-        .or_else(|| name.split('.').try_fold(payload, |v, k| v.get(k)))?;
+    let v = name
+        .split('.')
+        .try_fold(payload, |v, k| v.get(k))
+        .or_else(|| payload.get(name))?;
     match v {
         // B-314: クレームの文字列は JSON のエスケープで CR・LF・NUL を含み得る。そのまま上流の HTTP/1.1 のヘッダに書くと
         // ヘッダ・要求の注入になるので、フィールド値として正しくない値は付けない
@@ -585,6 +654,55 @@ pub fn verify_token(
     Some(payload)
 }
 
+/// 1 つのプロバイダ（[`JwtCfg::providers`] の添字）のトークンを検証し、成功したら結果を `out` へ足す（失敗なら足さない）
+fn verify_with(
+    cfg: &JwtCfg,
+    provider: usize,
+    auds: &[String],
+    header: &dyn Fn(&str) -> Option<Bytes>,
+    query: &[u8],
+    now: u64,
+    out: &mut JwtOutcome,
+) -> Result<(), Fail> {
+    let prov = &cfg.providers[provider];
+    let (tok, hdr) = token_from(prov, header, query).ok_or(Fail::Missing)?;
+    let mut payload = verify_token(prov, &tok, auds, now).ok_or(Fail::Invalid)?;
+    if !prov.forward {
+        if let Some(h) = hdr {
+            // 出力ヘッダと同じ名前なら、トークンは `apply_headers` が消す（上流へ送る段で消すと、付けた値まで消える）
+            if !cfg.output_headers.contains(&h) {
+                out.remove_headers.push(h);
+            }
+        }
+    }
+    if let Some((h, pad)) = &prov.payload_header {
+        if !out.owned(cfg, h) {
+            if let Some(v) = payload_value(tok, *pad) {
+                out.add_header(h, v);
+            }
+        }
+    }
+    for (h, claim) in &prov.claim_to_headers {
+        if !out.owned(cfg, h) {
+            if let Some(v) = claim_value(&payload, claim) {
+                out.add_header(h, v);
+            }
+        }
+    }
+    split_space_delimited(prov, &mut payload);
+    let key = if prov.payload_in_metadata.is_empty() {
+        prov.issuer.clone()
+    } else {
+        prov.payload_in_metadata.clone()
+    };
+    out.payloads.push(Verified {
+        key,
+        payload,
+        provider,
+    });
+    Ok(())
+}
+
 fn eval(
     cfg: &JwtCfg,
     r: &Requirement,
@@ -596,22 +714,15 @@ fn eval(
     match r {
         Requirement::AllowMissingOrFailed => {
             // 検証できるものは検証してメタデータにする（失敗は無視）
-            for prov in cfg.providers.values() {
-                let _ = eval(
-                    cfg,
-                    &Requirement::Provider(prov.name.clone(), Vec::new()),
-                    header,
-                    query,
-                    now,
-                    out,
-                );
+            for i in 0..cfg.providers.len() {
+                let _ = verify_with(cfg, i, &[], header, query, now, out);
             }
             Ok(())
         }
         Requirement::AllowMissing => {
             let any_token = cfg
                 .providers
-                .values()
+                .iter()
                 .any(|p| token_from(p, header, query).is_some());
             if any_token {
                 Err(Fail::Invalid)
@@ -620,43 +731,19 @@ fn eval(
             }
         }
         Requirement::Provider(name, auds) => {
-            let prov = cfg.providers.get(name).ok_or(Fail::Invalid)?;
-            let (tok, hdr) = token_from(prov, header, query).ok_or(Fail::Missing)?;
-            let mut payload = verify_token(prov, &tok, auds, now).ok_or(Fail::Invalid)?;
-            if !prov.forward {
-                if let Some(h) = hdr {
-                    // 出力ヘッダと同じ名前なら、トークンは `apply_headers` が消す（上流へ送る段で消すと、付けた値まで消える）
-                    if !cfg.output_headers.contains(&h) {
-                        out.remove_headers.push(h);
-                    }
-                }
-            }
-            if let Some((h, pad)) = &prov.payload_header {
-                if let Some(v) = payload_value(tok, *pad) {
-                    out.add_header(h, v);
-                }
-            }
-            for (h, claim) in &prov.claim_to_headers {
-                if let Some(v) = claim_value(&payload, claim) {
-                    out.add_header(h, v);
-                }
-            }
-            split_space_delimited(prov, &mut payload);
-            let key = if prov.payload_in_metadata.is_empty() {
-                prov.issuer.clone()
-            } else {
-                prov.payload_in_metadata.clone()
-            };
-            out.payloads.push((key, payload));
-            Ok(())
+            let i = cfg.provider(name).ok_or(Fail::Invalid)?;
+            verify_with(cfg, i, auds, header, query, now, out)
         }
         Requirement::Any(list) => {
             let mut last = Fail::Missing;
             for x in list {
-                match eval(cfg, x, header, query, now, out) {
-                    Ok(()) => return Ok(()),
-                    Err(Fail::Invalid) => last = Fail::Invalid,
-                    Err(Fail::Missing) => {}
+                let mark = out.mark();
+                let Err(e) = eval(cfg, x, header, query, now, out) else {
+                    return Ok(());
+                };
+                out.rollback(mark);
+                if e == Fail::Invalid {
+                    last = e;
                 }
             }
             Err(last)
@@ -702,13 +789,11 @@ pub fn authenticate(
     }
 }
 
-/// payload から RBAC のメタデータの値を取り出す（`path` は ["payload", "iss"] のような列）。
-pub fn lookup<'a>(
-    payloads: &'a [(String, serde_json::Value)],
-    path: &[String],
-) -> Option<&'a serde_json::Value> {
+/// payload から RBAC のメタデータの値を取り出す（`path` は ["payload", "iss"] のような列）。キーが同じ物は、最初に成功した
+/// プロバイダの payload だけを見る（出力ヘッダと同じ向き。[`JwtOutcome`]）。
+pub fn lookup<'a>(payloads: &'a [Verified], path: &[String]) -> Option<&'a serde_json::Value> {
     let (first, rest) = path.split_first()?;
-    let mut v = &payloads.iter().find(|(k, _)| k == first)?.1;
+    let mut v = &payloads.iter().find(|p| p.key == *first)?.payload;
     for k in rest {
         v = v.get(k)?;
     }
@@ -750,10 +835,8 @@ mod tests {
             .iter()
             .map(|(n, _)| n.clone())
             .collect();
-        let mut providers = HashMap::new();
-        providers.insert("origins-0".into(), Arc::new(prov));
         JwtCfg {
-            providers,
+            providers: vec![Arc::new(prov)],
             rules: vec![(
                 super::super::model::PathMatch::Any,
                 Requirement::Any(vec![
@@ -769,7 +852,7 @@ mod tests {
     #[test]
     fn verifies_istio_sample_token() {
         let c = cfg();
-        assert_eq!(c.providers["origins-0"].keys.len(), 1);
+        assert_eq!(c.providers[0].keys.len(), 1);
         let auth = format!("Bearer {}", TOKEN_GROUP);
         let h = |n: &str| (n == "authorization").then(|| Bytes::from(auth.clone()));
         let out = authenticate(&c, b"GET", b"/", &h).unwrap();
@@ -909,7 +992,16 @@ mod tests {
         "x-missing",
         "x-b-payload",
         "x-b-sub",
+        "x_under",
     ];
+
+    /// クライアントが偽の値を書く名前: [`RESERVED`] と、その区切りの字（`-`・`_`・`.`）を替えた別名（B-1051）
+    fn forged_names() -> Vec<String> {
+        RESERVED
+            .iter()
+            .flat_map(|n| ["-", "_", "."].map(|sep| n.replace(['-', '_'], sep)))
+            .collect()
+    }
 
     fn any(ja: &JwtAuthentication) -> p::Any {
         p::Any {
@@ -982,6 +1074,7 @@ mod tests {
                 ("x-bad", "bad"),
                 ("x-scope", "scope"),
                 ("x-missing", "nested.missing"),
+                ("x_under", "sub"),
             ],
         );
         let b = provider("b", &other_jwks, "x-b-payload", &[("x-b-sub", "sub")]);
@@ -1022,20 +1115,87 @@ mod tests {
     }
 
     /// 上流が受けたヘッダのうち `names` の物（名前は小文字。並べ替える）
-    fn picked(seen: &[String], names: &[&str]) -> Vec<String> {
+    fn picked(seen: &[String], names: &[impl AsRef<str>]) -> Vec<String> {
         let mut v: Vec<String> = seen
             .iter()
             .filter_map(|l| l.split_once(": "))
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
-            .filter(|(k, _)| names.contains(&k.as_str()))
+            .filter(|(k, _)| names.iter().map(AsRef::<str>::as_ref).any(|n| n == k))
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
         v.sort();
         v
     }
 
-    /// B-1020: 出力ヘッダの名前にクライアントが書いた値は、トークンの有無・検証の成否・claim の有無・規則に当たるかに
-    /// よらず上流へ届かず、検証した値だけが届く（HTTP/1.1・HTTP/2 の下流と上流）
+    /// 要求を 1 つ通す（`down_h2`・`up_h2` = 下流・上流が HTTP/2 か）。(ステータス, 上流が受けたヘッダ, ミラーの先が受けたヘッダ)。
+    /// 200 でなければ上流とミラーの先には届いていないので、待たずに空を返す
+    fn exchange(
+        filters: Vec<crate::mesh::model::HttpFilterCfg>,
+        (down_h2, up_h2): (bool, bool),
+        method: &'static str,
+        path: &'static str,
+        headers: Vec<(String, String)>,
+    ) -> (u16, Vec<String>, Vec<String>) {
+        use crate::mesh::model::UpstreamProto;
+        let (upstream, seen) = if up_h2 {
+            testing::recording_h2_upstream(1)
+        } else {
+            h1_recorder()
+        };
+        let (mirror, mirrored) = h1_recorder();
+        let m = testing::mesh(Opts {
+            filters,
+            upstream: Some(upstream),
+            mirror: Some(mirror),
+            proto: if up_h2 {
+                UpstreamProto::Http2
+            } else {
+                UpstreamProto::Http1
+            },
+            ..Opts::default()
+        });
+        crate::runtime::block_on(async move {
+            let status = if down_h2 {
+                let fields: Vec<(&[u8], &[u8])> = headers
+                    .iter()
+                    .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                    .collect();
+                testing::h2_request_to(&m.ctx, method.as_bytes(), path.as_bytes(), &fields)
+                    .await
+                    .status
+            } else {
+                let mut req = format!("{method} {path} HTTP/1.1\r\nhost: svc\r\n");
+                for (k, v) in &headers {
+                    // HTTP/1.1 の名前は大文字でも同じ名前
+                    req.push_str(&format!("{}: {v}\r\n", k.to_ascii_uppercase()));
+                }
+                req.push_str("\r\n");
+                let req: &'static str = req.leak();
+                testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
+            };
+            if status != 200 {
+                return (status, Vec::new(), Vec::new());
+            }
+            // ミラーは別のタスクが送るので、ランタイムを回しながら待つ
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut got = Vec::new();
+            for rx in [&seen, &mirrored] {
+                loop {
+                    if let Ok(h) = rx.try_recv() {
+                        got.push(h);
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < until, "no request arrived");
+                    crate::runtime::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            let mirrored = got.pop().unwrap();
+            (status, got.pop().unwrap(), mirrored)
+        })
+    }
+
+    /// B-1020・B-1051: 出力ヘッダの名前（`_`・`.` の別名も）にクライアントが書いた値は、トークンの有無・検証の成否・claim の
+    /// 有無・規則に当たるかによらず上流にもミラーの先にも届かず、検証した値だけが届く（HTTP/1.1・HTTP/2 の下流と上流の 4 組）
     #[test]
     fn b1020_forged_output_headers_never_reach_the_upstream() {
         #[cfg(veil_rt_uring)]
@@ -1052,6 +1212,7 @@ mod tests {
             "x-group: ops".into(),
             "x-role: admin".into(),
             "x-scope: read write".into(),
+            "x_under: alice".into(),
         ];
         verified.sort();
         let nothing = Vec::new();
@@ -1069,68 +1230,35 @@ mod tests {
             // 検証を飛ばす CORS のプリフライト（`origin` の在る OPTIONS）
             ("OPTIONS", "/api", None, &nothing),
         ];
+        let names = forged_names();
         let mut wrong = Vec::new();
-        for h2 in [false, true] {
+        for protocols in [(false, false), (false, true), (true, false), (true, true)] {
             for &(method, path, token, want) in cases {
-                let name = format!("h2={h2} {method} {path} token={}", token.is_some());
-                let (addr, rx) = if h2 {
-                    testing::recording_h2_upstream(1)
-                } else {
-                    h1_recorder()
-                };
-                let m = testing::mesh(Opts {
-                    filters: vec![crate::mesh::model::HttpFilterCfg::Jwt(Arc::new(
-                        output_filter(&jwks),
-                    ))],
-                    upstream: Some(addr),
-                    proto: if h2 {
-                        crate::mesh::model::UpstreamProto::Http2
-                    } else {
-                        crate::mesh::model::UpstreamProto::Http1
-                    },
-                    ..Opts::default()
-                });
-                let mut headers: Vec<(&str, String)> = vec![("x-keep", "1".into())];
-                headers.extend(RESERVED.iter().map(|n| (*n, "forged".to_string())));
+                let name = format!(
+                    "h2 (down, up)={protocols:?} {method} {path} token={}",
+                    token.is_some()
+                );
+                let mut headers = vec![("x-keep".to_string(), "1".to_string())];
+                headers.extend(names.iter().map(|n| (n.clone(), "forged".to_string())));
                 // 同じ名前の 2 つ目も残らない
-                headers.push(("x-sub", "forged2".into()));
+                headers.push(("x-sub".into(), "forged2".into()));
                 if method == "OPTIONS" {
-                    headers.push(("origin", "https://example.com".into()));
+                    headers.push(("origin".into(), "https://example.com".into()));
                 }
                 if let Some(t) = token {
-                    headers.push(("authorization", format!("Bearer {t}")));
+                    headers.push(("authorization".into(), format!("Bearer {t}")));
                 }
-                let status = if h2 {
-                    crate::runtime::block_on(async move {
-                        let fields: Vec<(&[u8], &[u8])> = headers
-                            .iter()
-                            .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
-                            .collect();
-                        let (method, path) = (method.as_bytes(), path.as_bytes());
-                        testing::h2_request_to(&m.ctx, method, path, &fields)
-                            .await
-                            .status
-                    })
-                } else {
-                    let mut req = format!("{method} {path} HTTP/1.1\r\nhost: svc\r\n");
-                    for (k, v) in &headers {
-                        // HTTP/1.1 の名前は大文字でも同じ名前
-                        req.push_str(&format!("{}: {v}\r\n", k.to_ascii_uppercase()));
-                    }
-                    req.push_str("\r\n");
-                    let req: &'static str = req.leak();
-                    crate::runtime::block_on(async move {
-                        testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
-                    })
-                };
+                let filters = vec![crate::mesh::model::HttpFilterCfg::Jwt(Arc::new(
+                    output_filter(&jwks),
+                ))];
+                let (status, seen, mirrored) = exchange(filters, protocols, method, path, headers);
                 assert_eq!(status, 200, "{name}");
-                let seen = rx
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("an upstream request");
-                assert_eq!(picked(&seen, &["x-keep"]), ["x-keep: 1"], "{name}");
-                let got = picked(&seen, RESERVED);
-                if got != *want {
-                    wrong.push(format!("{name}: {got:?}"));
+                for (to, seen) in [("upstream", seen), ("mirror", mirrored)] {
+                    assert_eq!(picked(&seen, &["x-keep"]), ["x-keep: 1"], "{name} {to}");
+                    let got = picked(&seen, &names);
+                    if got != *want {
+                        wrong.push(format!("{name} {to}: {got:?}"));
+                    }
                 }
             }
         }
@@ -1210,6 +1338,23 @@ mod tests {
             "Content-Length",
             "transfer-encoding",
             "connection",
+            // 別名（消す側が別名も消すので、要求の区切りのヘッダまで消える）
+            "content_length",
+            "Transfer_Encoding",
+            "keep.alive",
+            // 後の段が消す・付け直す・値を足す名前
+            "Expect",
+            "x-forwarded-client-cert",
+            "X_Forwarded_Client_Cert",
+            "x-forwarded-for",
+            "x-envoy-attempt-count",
+            "x-envoy-peer-metadata",
+            "x-envoy-peer-metadata-id",
+            "b3",
+            "x-b3-traceid",
+            "x-b3-spanid",
+            "x-b3-parentspanid",
+            "x-b3-sampled",
         ] {
             assert!(with(bad, &[], a()).is_err(), "payload {bad:?}");
             assert!(with("", &[(bad, "sub")], a()).is_err(), "claim {bad:?}");
@@ -1295,5 +1440,244 @@ mod tests {
                 Bytes::from_static(b"read write")
             )]
         );
+    }
+
+    /// 入れ子を先に、無ければ最上位の名前そのもの: 最上位の `nested.group` という claim は本物の入れ子を隠さず、`.` を含む
+    /// 最上位の名前（URL の形）は今までどおり引ける
+    #[test]
+    fn b1020_nested_claim_wins_over_a_dotted_name() {
+        let payload = serde_json::json!({
+            "nested.group": "forged",
+            "nested": {"group": "ops", "list": [1]},
+            "nested.list": "forged",
+            "https://example.com/role": "admin",
+            "a.b": "flat",
+        });
+        let get = |name: &str| claim_value(&payload, name);
+        assert_eq!(get("nested.group"), Some(Bytes::from_static(b"ops")));
+        assert_eq!(
+            get("https://example.com/role"),
+            Some(Bytes::from_static(b"admin"))
+        );
+        assert_eq!(get("a.b"), Some(Bytes::from_static(b"flat")));
+        // 入れ子が在ってヘッダにできない値なら、最上位の名前へ落ちずに付けない
+        assert_eq!(get("nested.list"), None);
+        assert_eq!(get("nested.missing"), None);
+    }
+
+    // ----- B-1052: 複数のプロバイダが成功しても、認可が見る値とアプリへ届く値は同じトークンから来る -----
+
+    /// 3 つのプロバイダ（`p1`〜`p3`。トークンは `x-t1`〜`x-t3`・上流へ渡さない）。どれも `x-user`（`p2` は別名の `x_user`）へ
+    /// `sub` を、自分だけのヘッダ `x-only-N` へ `iss` を出し、payload は同じキーへ置く
+    struct Three {
+        jwks: [String; 3],
+        tokens: [String; 3],
+    }
+
+    impl Three {
+        /// `subs` = 各トークンの `sub`（`None` は claim なし）
+        fn new(subs: [Option<&str>; 3]) -> Self {
+            let made: [(String, String); 3] = std::array::from_fn(|i| {
+                let iss = format!("i{}", i + 1);
+                es256_token(&match subs[i] {
+                    Some(sub) => format!(r#"{{"iss":"{iss}","sub":"{sub}"}}"#),
+                    None => format!(r#"{{"iss":"{iss}"}}"#),
+                })
+            });
+            Three {
+                jwks: std::array::from_fn(|i| made[i].1.clone()),
+                tokens: std::array::from_fn(|i| made[i].0.clone()),
+            }
+        }
+
+        fn filter(&self, requires: JwtRequirement) -> JwtCfg {
+            let providers = (0..3).map(|i| {
+                let n = i + 1;
+                let user = if n == 2 { "x_user" } else { "x-user" };
+                let only = format!("x-only-{n}");
+                let mut pp = provider(
+                    &format!("i{n}"),
+                    &self.jwks[i],
+                    "",
+                    &[(user, "sub"), (only.as_str(), "iss")],
+                );
+                pp.from_headers = vec![JwtHeader {
+                    name: format!("x-t{n}"),
+                    value_prefix: String::new(),
+                }];
+                (format!("p{n}"), pp)
+            });
+            translate(&any(&JwtAuthentication {
+                providers: providers.collect(),
+                rules: vec![rule("/", requires)],
+                ..Default::default()
+            }))
+            .unwrap()
+        }
+
+        /// `send` のトークンを付けて検証する。(認可が見る `sub`, 付けるヘッダ, 上流へ渡さないトークンのヘッダ)
+        fn check(
+            &self,
+            requires: JwtRequirement,
+            send: &[usize],
+        ) -> (Option<String>, Vec<String>, Vec<String>) {
+            let c = self.filter(requires);
+            let header = |n: &str| {
+                let i: usize = n.strip_prefix("x-t")?.parse().ok()?;
+                send.contains(&i)
+                    .then(|| Bytes::from(self.tokens[i - 1].clone()))
+            };
+            let out = authenticate(&c, b"GET", b"/", &header).unwrap();
+            let sub = lookup(&out.payloads, &["payload".into(), "sub".into()])
+                .map(|v| v.as_str().unwrap().to_string());
+            let text = |b: &Bytes| String::from_utf8_lossy(b).into_owned();
+            let removed = out.remove_headers.iter().map(text).collect();
+            let mut headers = Vec::new();
+            c.apply_headers(&mut headers, out.add_headers);
+            let mut headers: Vec<String> = headers
+                .iter()
+                .map(|(k, v)| format!("{}: {}", text(k), text(v)))
+                .collect();
+            headers.sort();
+            (sub, headers, removed)
+        }
+    }
+
+    fn by(name: &str) -> JwtRequirement {
+        need(jwt_requirement::Type::ProviderName(name.into()))
+    }
+
+    fn all_of(requirements: Vec<JwtRequirement>) -> JwtRequirement {
+        need(jwt_requirement::Type::RequiresAll(jwt_requirement::List {
+            requirements,
+        }))
+    }
+
+    fn any_of(requirements: Vec<JwtRequirement>) -> JwtRequirement {
+        need(jwt_requirement::Type::RequiresAny(jwt_requirement::List {
+            requirements,
+        }))
+    }
+
+    fn lenient() -> JwtRequirement {
+        need(jwt_requirement::Type::AllowMissingOrFailed(p::Empty {}))
+    }
+
+    /// 違う claim のトークンが 2 つ以上成功しても、認可の見る `sub` と `x-user` は同じトークンの値（最初に成功した物）。
+    /// `RequiresAll` は書いた順、全部を試す要件は名前の順で、設定を作り直しても（= 起動をまたいでも）変わらない
+    #[test]
+    fn b1052_authorization_and_app_see_the_same_provider() {
+        let t = Three::new([Some("alice"), Some("bob"), Some("carol")]);
+        // 設定ごとに `HashMap` の順が変わるので、繰り返して見る
+        for _ in 0..16 {
+            let (sub, headers, _) = t.check(all_of(vec![by("p3"), by("p1")]), &[1, 2, 3]);
+            assert_eq!(sub.as_deref(), Some("carol"), "RequiresAll");
+            assert_eq!(headers, ["x-only-1: i1", "x-only-3: i3", "x-user: carol"]);
+
+            let (sub, headers, _) = t.check(lenient(), &[1, 2, 3]);
+            assert_eq!(sub.as_deref(), Some("alice"), "AllowMissingOrFailed");
+            assert_eq!(
+                headers,
+                [
+                    "x-only-1: i1",
+                    "x-only-2: i2",
+                    "x-only-3: i3",
+                    "x-user: alice"
+                ]
+            );
+
+            // 別名の `x_user` を出す p2 が先なら、後の p3 は `x-user` を足さない
+            let (sub, headers, _) = t.check(lenient(), &[2, 3]);
+            assert_eq!(sub.as_deref(), Some("bob"), "alias");
+            assert_eq!(headers, ["x-only-2: i2", "x-only-3: i3", "x_user: bob"]);
+        }
+    }
+
+    /// 先に成功したプロバイダのトークンに claim が無ければ、後のトークンの値で埋めない（認可も後の payload を見ない）
+    #[test]
+    fn b1052_a_later_provider_does_not_fill_a_missing_claim() {
+        let t = Three::new([None, Some("bob"), Some("carol")]);
+        for requires in [lenient(), all_of(vec![by("p1"), by("p3")])] {
+            let (sub, headers, _) = t.check(requires, &[1, 3]);
+            assert_eq!(sub, None);
+            assert_eq!(headers, ["x-only-1: i1", "x-only-3: i3"]);
+        }
+    }
+
+    /// `RequiresAny` の失敗した枝で先に成功していたプロバイダの payload・ヘッダ・トークンの削除は残らない
+    #[test]
+    fn b1052_a_failed_branch_leaves_nothing() {
+        let t = Three::new([Some("alice"), Some("bob"), Some("carol")]);
+        let failing = || all_of(vec![by("p1"), by("p2")]);
+        let want = (
+            Some("carol".to_string()),
+            vec!["x-only-3: i3".to_string(), "x-user: carol".to_string()],
+            vec!["x-t3".to_string()],
+        );
+        // p2 のトークンが無いので 1 つ目の枝は落ち、p3 の枝が通る（枝の入れ子でも同じ）
+        assert_eq!(t.check(any_of(vec![failing(), by("p3")]), &[1, 3]), want);
+        assert_eq!(
+            t.check(
+                any_of(vec![any_of(vec![failing(), failing()]), by("p3")]),
+                &[1, 3]
+            ),
+            want
+        );
+        // 枝より前に成功した物は残る
+        let (sub, headers, removed) = t.check(
+            all_of(vec![by("p3"), any_of(vec![failing(), by("p1")])]),
+            &[1, 3],
+        );
+        assert_eq!(sub.as_deref(), Some("carol"));
+        assert_eq!(headers, ["x-only-1: i1", "x-only-3: i3", "x-user: carol"]);
+        assert_eq!(removed, ["x-t3", "x-t1"]);
+    }
+
+    /// 端から端まで: 2 つのトークンが成功する要求で、payload の `sub` で許した相手だけが通り、アプリが受ける `x-user` はその相手
+    #[test]
+    fn b1052_the_authorized_subject_is_the_one_the_app_receives() {
+        use crate::mesh::model::*;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let t = Three::new([Some("alice"), Some("bob"), Some("carol")]);
+        for h2 in [false, true] {
+            for (allowed, status, user) in [
+                ("alice", 200, &["x-user: alice"][..]),
+                ("carol", 403, &[][..]),
+            ] {
+                let allow = RbacCfg {
+                    action: RbacAction::Allow,
+                    policies: vec![(
+                        "sub".into(),
+                        RbacPolicy {
+                            permissions: vec![RbacPermission::Any],
+                            principals: vec![RbacPrincipal::Metadata {
+                                filter: "envoy.filters.http.jwt_authn".into(),
+                                path: vec!["payload".into(), "sub".into()],
+                                value: MetaMatch::Str(StringMatcher::exact(allowed)),
+                            }],
+                        },
+                    )],
+                    shadow: false,
+                };
+                let filters = vec![
+                    HttpFilterCfg::Jwt(Arc::new(t.filter(all_of(vec![by("p1"), by("p3")])))),
+                    HttpFilterCfg::Rbac(Arc::new(allow)),
+                ];
+                let headers = vec![
+                    ("x-t1".to_string(), t.tokens[0].clone()),
+                    ("x-t3".to_string(), t.tokens[2].clone()),
+                ];
+                let (got, seen, mirrored) = exchange(filters, (h2, h2), "GET", "/", headers);
+                assert_eq!(got, status, "h2={h2} allowed={allowed}");
+                for seen in [seen, mirrored] {
+                    assert_eq!(picked(&seen, &["x-user", "x_user"]), user, "h2={h2}");
+                    // 検証に使ったトークンは渡さない
+                    assert!(picked(&seen, &["x-t1", "x-t3"]).is_empty(), "h2={h2}");
+                }
+            }
+        }
     }
 }

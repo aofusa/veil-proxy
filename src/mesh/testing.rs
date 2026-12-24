@@ -47,6 +47,8 @@ pub(crate) struct Opts {
     pub(crate) filters: Vec<HttpFilterCfg>,
     /// クラスタのただ 1 つのエンドポイント（`None` なら空。使える上流が無い 503 になる）
     pub(crate) upstream: Option<SocketAddr>,
+    /// すべての要求をミラーする先（平文の HTTP/1.1。`None` はミラーなし）
+    pub(crate) mirror: Option<SocketAddr>,
     pub(crate) proto: UpstreamProto,
     /// 上流を TLS にする（`None` は平文）
     pub(crate) tls: Option<Arc<UpstreamTls>>,
@@ -66,6 +68,7 @@ impl Default for Opts {
         Opts {
             filters: Vec::new(),
             upstream: None,
+            mirror: None,
             proto: UpstreamProto::Http1,
             tls: None,
             consecutive_5xx: 5,
@@ -132,7 +135,17 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             regex_rewrite: None,
             host_rewrite: None,
             auto_host_rewrite: false,
-            mirrors: Vec::new(),
+            mirrors: o
+                .mirror
+                .into_iter()
+                .map(|addr| {
+                    let m = ClusterSlot::new("mirror");
+                    m.cfg.store(slot.cfg.load_full());
+                    m.endpoints
+                        .store(Arc::new(EndpointSet::new(vec![MeshEndpoint::new(addr)])));
+                    (Arc::new(m), 1_000_000, false)
+                })
+                .collect(),
             hash: Vec::new(),
             websocket: None,
             connect_terminate: false,
