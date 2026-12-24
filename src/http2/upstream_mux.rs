@@ -1604,7 +1604,7 @@ fn credit_connection(g: &mut Inner, writable: bool) {
     if n < CONN_RECV_WINDOW / 2 {
         return;
     }
-    if n > CONN_RECV_WINDOW {
+    if n > CONN_RECV_WINDOW && n == u32::MAX {
         refuse_connection(g);
     } else if writable {
         g.out.extend_from_slice(&g.fenc.encode_window_update(0, n));
