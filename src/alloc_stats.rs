@@ -67,7 +67,68 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TRACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACES: std::cell::RefCell<Vec<std::backtrace::Backtrace>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn trace_start() {
+    BUSY.set(true);
+    TRACES.with(|t| t.borrow_mut().clear());
+    BUSY.set(false);
+    TRACING.set(true);
+}
+
+#[cfg(test)]
+pub(crate) fn trace_stop() -> String {
+    TRACING.set(false);
+    let mut out = String::new();
+    TRACES.with(|t| {
+        for (i, bt) in t.borrow().iter().enumerate() {
+            let text = format!("{bt}");
+            let lines: Vec<&str> = text.lines().collect();
+            out.push_str(&format!("--- alloc {i}:"));
+            let mut kept = 0;
+            let mut n = 0;
+            while n < lines.len() && kept < 5 {
+                let sym = lines[n].trim();
+                if sym.contains("veil::") && !sym.contains("alloc_stats") {
+                    let at = lines.get(n + 1).map(|l| l.trim()).unwrap_or("");
+                    let prev = if kept == 0 && n >= 2 {
+                        lines[n - 2].trim()
+                    } else {
+                        ""
+                    };
+                    if kept == 0 {
+                        out.push_str(&format!(" [from {prev}]"));
+                    }
+                    out.push_str(&format!(
+                        " | {sym} {}",
+                        at.rsplit("src/").next().unwrap_or("")
+                    ));
+                    kept += 1;
+                }
+                n += 1;
+            }
+            out.push('\n');
+        }
+    });
+    out
+}
+
+#[cfg(test)]
 fn count_here() {
+    if BUSY.try_with(|b| b.get()).unwrap_or(false) {
+        return;
+    }
+    if TRACING.try_with(|b| b.get()).unwrap_or(false) {
+        BUSY.set(true);
+        let bt = std::backtrace::Backtrace::force_capture();
+        TRACES.with(|t| t.borrow_mut().push(bt));
+        BUSY.set(false);
+    }
     // スレッドの終わりの破棄の中の確保は数えない
     let _ = HERE.try_with(|n| n.set(n.get() + 1));
 }

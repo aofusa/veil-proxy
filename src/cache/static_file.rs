@@ -161,6 +161,12 @@ where
     // HTTP/3 で応答が 1 周回遅れるのを無くす）。ディスクを待つときだけ下の offload で読む
     #[cfg(target_os = "linux")]
     let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd, &whole);
+    #[cfg(all(test, target_os = "linux", any(feature = "http2", feature = "http3")))]
+    let on_worker = if super::test_hooks::FORCE_OFFLOAD.get() {
+        None
+    } else {
+        on_worker
+    };
     #[cfg(not(target_os = "linux"))]
     let on_worker: Option<Option<Loaded>> = None;
     let loaded = match on_worker {

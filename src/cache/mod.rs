@@ -134,6 +134,11 @@ pub(crate) mod test_hooks {
         static SIBLING_OPENS: Cell<u32> = const { Cell::new(0) };
     }
 
+    thread_local! {
+        pub(crate) static FORCE_OFFLOAD: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static EAGAINS: Cell<u32> = const { Cell::new(0) };
+    }
+
     /// この大きさのファイルの全体の読みを失敗させる
     pub(crate) fn fail_reads_of(len: Option<u64>) {
         UNREADABLE.set(len);

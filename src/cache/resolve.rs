@@ -973,7 +973,12 @@ mod linux {
                 return match e.raw_os_error() {
                     // 解決にディスクの読み込み・再検証が要る（`..` の確かめの競合も同じ errno）: ワーカーの上ではやり直さず、
                     // offload の経路で開く
-                    Some(libc::EAGAIN) => None,
+                    Some(libc::EAGAIN) => {
+                        #[cfg(all(test, any(feature = "http2", feature = "http3")))]
+                        crate::cache::test_hooks::EAGAINS
+                            .set(crate::cache::test_hooks::EAGAINS.get() + 1);
+                        None
+                    }
                     // RESOLVE_CACHED を知らないカーネル（5.12 未満）。以後は試さない
                     Some(libc::EINVAL) => {
                         RESOLVE_CACHED_UNAVAILABLE.store(true, Ordering::Relaxed);

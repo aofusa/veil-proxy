@@ -106,8 +106,11 @@ fn get_with(
         #[cfg(feature = "cache")]
         crate::runtime::offload::reset_offload_call_count();
         let sibling_opens = cache::test_hooks::sibling_opens();
+        cache::test_hooks::EAGAINS.set(0);
         #[cfg(feature = "alloc-stats")]
         let allocs = crate::alloc_stats::allocs_here();
+        #[cfg(feature = "alloc-stats")]
+        crate::alloc_stats::trace_start();
         {
             let mut task = Box::pin(h2_sendfile(
                 &ctx,
@@ -131,6 +134,10 @@ fn get_with(
                 .as_mut()
                 .poll(&mut std::task::Context::from_waker(&waker));
         }
+        #[cfg(feature = "alloc-stats")]
+        let trace = crate::alloc_stats::trace_stop();
+        #[cfg(not(feature = "alloc-stats"))]
+        let trace = String::new();
         let cost = Cost {
             sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
             #[cfg(feature = "cache")]
@@ -138,6 +145,12 @@ fn get_with(
             #[cfg(feature = "alloc-stats")]
             allocs: crate::alloc_stats::allocs_here() - allocs,
         };
+        let trace = format!(
+            "{name} {headers:?} {precompressed:?} eagain={} force={} {cost:?}\n{trace}",
+            cache::test_hooks::EAGAINS.get(),
+            cache::test_hooks::FORCE_OFFLOAD.get(),
+        );
+        LAST_TRACE.with(|t| *t.borrow_mut() = trace);
         let mut msgs = Vec::new();
         while let crate::stream_channel::TryRecv::Item(m) = rx.try_recv() {
             msgs.push(m);
@@ -160,13 +173,71 @@ fn get_with(
         assert_eq!(end_stream, sent == Sent::Nothing);
         (status, headers, sent, cost)
     };
+    let force = FORCE.get();
     let run = || {
         cache::test_hooks::fail_reads_of(setup.unreadable);
         let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
+        cache::test_hooks::FORCE_OFFLOAD.set(force[0]);
         run_once();
-        run_once()
+        cache::test_hooks::FORCE_OFFLOAD.set(force[1]);
+        let second = run_once();
+        let trace2 = LAST_TRACE.with(|t| t.borrow().clone());
+        cache::test_hooks::FORCE_OFFLOAD.set(force[1]);
+        let third = run_once();
+        let trace3 = LAST_TRACE.with(|t| t.borrow().clone());
+        (second, trace2, third.3, trace3)
     };
-    std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"))
+    let (second, trace2, _third, trace3) =
+        std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"));
+    LAST_TRACE.with(|t| *t.borrow_mut() = format!("== 2nd: {trace2}\n== 3rd: {trace3}"));
+    second
+}
+
+thread_local! {
+    static LAST_TRACE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static FORCE: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false, false]) };
+}
+
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b960_probe_forced_offload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..100 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let br = vec![b'b'; 90 * 1024];
+    let small = vec![b's'; 3000];
+    for (name, content) in [
+        ("alone.js", &data),
+        ("app.js", &data),
+        ("app.js.br", &br),
+        ("lib.js", &data),
+        ("lib.js.gz", &small),
+    ] {
+        std::fs::write(tmp.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let all: &[&str] = &["br", "gzip", "zstd"];
+    let mut out = String::new();
+    for force in [[false, false], [true, true], [false, true]] {
+        FORCE.set(force);
+        for (name, accept, pre) in [
+            ("alone.js", "br", &[][..]),
+            ("app.js", "gzip, br", all),
+            ("lib.js", "gzip, br", all),
+        ] {
+            let _ = get_with(
+                &slot,
+                "GET",
+                name,
+                &[("accept-encoding", accept)],
+                pre,
+                Setup::default(),
+            );
+            let t = LAST_TRACE.with(|t| t.borrow().clone());
+            out.push_str(&format!("######## force={force:?} {name}\n{t}\n"));
+        }
+    }
+    panic!("B960PROBE\n{out}");
 }
 
 /// B-936: 64 KiB 超〜256 KiB のファイルを開くだけにした後でも、全体を返す応答は（塊の経路へ回さずに）丸ごと読んで送り、範囲は
@@ -276,6 +347,7 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
 
         let (status, _, sent, base) = ask("alone.js", "br", &[], plain);
         assert!((status, sent) == (200, Sent::Whole(data.clone())));
+        let base_trace = LAST_TRACE.with(|t| t.borrow().clone());
         #[cfg(feature = "cache")]
         assert!(base.hops <= 1, "{base:?}");
         // 兄弟が無い（`.zst` はディレクトリなので使えない）・どの方式も受けない: 費用も同じ
@@ -321,7 +393,11 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             #[cfg(all(feature = "cache", feature = "alloc-stats"))]
             if dir.is_empty() && cost.hops == base.hops {
                 let more = cost.allocs - base.allocs;
-                assert!(more <= SIBLING_ALLOCS, "{name}: {more} more: {cost:?}");
+                let t = LAST_TRACE.with(|t| t.borrow().clone());
+                assert!(
+                    more <= SIBLING_ALLOCS,
+                    "{name}: {more} more: {cost:?}\nB960BASE {base:?}\n{base_trace}\nB960COST\n{t}"
+                );
             }
             let _ = cost;
         }
