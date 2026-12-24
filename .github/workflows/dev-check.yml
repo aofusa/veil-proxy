@@ -87,7 +87,7 @@ permissions:
 
 jobs:
   check:
-    name: check
+    name: probe
     # 入力の値をランナーのラベルに直接使わず、式で決まった名前へ写す
     runs-on: ${{ inputs.os == 'macos' && 'macos-15' || inputs.os == 'windows' && 'windows-2022' || 'ubuntu-latest' }}
     # macOS・Windows はキャッシュが無いとビルドが長い
@@ -96,101 +96,88 @@ jobs:
       run:
         shell: bash
     steps:
-      # 読み取りだけのトークンも、枝のビルドの台本・試験から読める場所（.git/config）に残さない
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Check the inputs
-        id: plan
-        env:
-          IN_COMMAND: ${{ inputs.command }}
-          IN_FEATURES: ${{ inputs.features }}
-          IN_NO_DEFAULT: ${{ inputs.no_default_features }}
-          IN_TARGET: ${{ inputs.target }}
-          IN_PACKAGE: ${{ inputs.package }}
-          IN_FILTER: ${{ inputs.filter }}
-          IN_REPEAT: ${{ inputs.repeat }}
-          IN_OS: ${{ inputs.os }}
-          IN_TOOLCHAIN: ${{ inputs.toolchain }}
-        run: tools/release/dev-check.sh plan >> "$GITHUB_OUTPUT"
-      # 自己完結型 E2E が使う Python（bindings.yml の macOS・Windows と同じ版）。Linux はランナーの python3
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        if: runner.os != 'Linux'
+      - name: Fetch the C++ SDK and emsdk (pinned)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$2" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch sdk https://github.com/proxy-wasm/proxy-wasm-cpp-sdk 19c45f4df062e383a16bc3ac59c62f1948467866
+          fetch emsdk4 https://github.com/emscripten-core/emsdk 404dc1ec13f64fce1af1eaf5c007e18212f63527
+          fetch emsdk7 https://github.com/emscripten-core/emsdk 5ae2b4675db7bf3f066f9b2c74f6e45837e2c0dd
+          ./emsdk4/emsdk install 4.0.13 > emsdk4.log 2>&1 || { tail -50 emsdk4.log; exit 1; }
+          ./emsdk4/emsdk activate 4.0.13 > /dev/null
+          ./emsdk7/emsdk install 7.0.5 > emsdk7.log 2>&1 || { tail -50 emsdk7.log; exit 1; }
+          ./emsdk7/emsdk activate 7.0.5 > /dev/null
+          mkdir out
+      - name: Build with the SDK's Bazel rule (today's default)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter/filter.cc"
+          cd "$RUNNER_TEMP/sdk"
+          cp "$fixture" example/probe.cc
+          printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
+          bazelisk build //example:http_wasm_example.wasm //example:probe.wasm 2>&1 | tail -60
+          cp bazel-bin/example/http_wasm_example.wasm "$RUNNER_TEMP/out/bazel_example.wasm"
+          cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_fixture.wasm"
+      - name: Build with the Makefile flags (with and without -fwasm-exceptions)
+        run: |
+          set -euo pipefail
+          export PROXY_WASM_CPP_SDK="$RUNNER_TEMP/sdk"
+          sdk="$PROXY_WASM_CPP_SDK"
+          out="$RUNNER_TEMP/out"
+          src="$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter"
+          link=(--no-entry --js-library "$sdk/proxy_wasm_intrinsics.js" -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS=_malloc
+            -sALLOW_MEMORY_GROWTH=1 -sINITIAL_HEAP=64KB)
+          for v in 4 7; do
+            (
+              source "$RUNNER_TEMP/emsdk$v/emsdk_env.sh" > /dev/null 2>&1
+              em++ --version | head -1
+              bash "$src/build.sh" "$out/make${v}_fixture.wasm"
+              em++ --std=c++17 -O3 -flto "${link[@]}" -I"$sdk" "$sdk/proxy_wasm_intrinsics.cc" \
+                "$sdk/example/http_wasm_example.cc" -o "$out/make${v}_example.wasm"
+              for f in fixture:"$src/filter.cc" example:"$sdk/example/http_wasm_example.cc"; do
+                em++ --std=c++17 -O3 -DSTANDALONE_WASM -fwasm-exceptions -sSUPPORT_LONGJMP=wasm "${link[@]}" -I"$sdk" \
+                  "$sdk/proxy_wasm_intrinsics.cc" "${f#*:}" -o "$out/eh${v}_${f%%:*}.wasm" || echo "eh$v ${f%%:*} FAILED"
+              done
+              # try/catch を書いたフィルタ（例外の命令が必ず入る形）
+              printf '#include <stdexcept>\n#include <string>\n#include "proxy_wasm_intrinsics.h"\nclass C : public Context {\npublic:\n  using Context::Context;\n  FilterHeadersStatus onRequestHeaders(uint32_t, bool) override {\n    try { if (getRequestHeader("x-mode")->toString() == "probe") throw std::runtime_error("boom"); }\n    catch (const std::exception &e) { LOG_WARN(std::string(e.what())); }\n    return FilterHeadersStatus::Continue;\n  }\n};\nstatic RegisterContextFactory r(CONTEXT_FACTORY(C), ROOT_FACTORY(RootContext));\n' > "$RUNNER_TEMP/trycatch.cc"
+              em++ --std=c++17 -O3 -DSTANDALONE_WASM -fwasm-exceptions "${link[@]}" -I"$sdk" "$sdk/proxy_wasm_intrinsics.cc" \
+                "$RUNNER_TEMP/trycatch.cc" -o "$out/eh${v}_trycatch.wasm" || echo "eh$v trycatch FAILED"
+            )
+          done
+      - name: Dump imports and exception instructions
+        run: |
+          set -euo pipefail
+          dis="$RUNNER_TEMP/emsdk4/upstream/bin/wasm-dis"
+          dis7="$RUNNER_TEMP/emsdk7/upstream/bin/wasm-dis"
+          cd "$RUNNER_TEMP/out"
+          for f in *.wasm; do
+            d="$dis7"
+            echo "=== $f $(stat -c %s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
+            "$d" --all-features "$f" -o /tmp/f.wat || { echo "  wasm-dis failed"; continue; }
+            grep -E '^ \((import|export) ' /tmp/f.wat | grep -E '^ \(import' || true
+            echo "  exception instructions: $(grep -cE '\((try|try_table|throw|throw_ref|rethrow)[ )]' /tmp/f.wat || true)  tags: $(grep -cE '^ \(tag ' /tmp/f.wat || true)"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          python-version: "3.12"
+          name: b997-wasm
+          path: ${{ runner.temp }}/out/*.wasm
       - name: Install build deps (Linux)
-        if: runner.os == 'Linux'
         run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
-      # macOS・Windows の依存は bindings.yml の「install build deps」と同じ内容（理由もそちら）
-      - name: Install build deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install protobuf openssl@3
-          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-      - name: Install build deps (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          choco install nasm protoc -y --no-progress
-          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
-          echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
-          v=8.23.0_1
-          tmp="$(cygpath -u "$RUNNER_TEMP")"
-          curl -fsSL --retry 3 -o "$tmp/curl.zip" "https://curl.se/windows/dl-$v/curl-$v-win64-mingw.zip"
-          # Git Bash に unzip は無い。7z へは Windows の形のパスを渡す（-o の後ろは MSYS が変換しない）
-          7z x -y -bso0 "-o$RUNNER_TEMP\\curl" "$RUNNER_TEMP\\curl.zip"
-          # 試験は h2c を使うので、HTTP/2 の無い curl では進めない（bindings.yml と同じ確かめ）
-          curl_version="$("$tmp/curl/curl-$v-win64-mingw/bin/curl" -V)"
-          grep -q HTTP2 <<<"$curl_version" || { echo "::error::this curl has no HTTP/2 (the h2c checks need it)"; exit 1; }
-          # GITHUB_PATH では Git の /mingw64/bin より前に来ないので、Run の段階で PATH の先頭に置く
-          echo "CURL_BIN=$tmp/curl/curl-$v-win64-mingw/bin" >> "$GITHUB_ENV"
-      # 版は plan が検査した値を渡す（入力の値を直接渡さない）
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: ${{ steps.plan.outputs.toolchain }}
-          components: clippy
-      # vendoring の quiche の試験の入力（lock の写し・証明書）
-      - name: Prepare the vendored quiche tests
-        if: inputs.command == 'quiche-lib'
-        run: tools/release/quiche-lib-test.sh prepare
-      # shared-key に ci.yml（macos・windows は bindings.yml）のジョブの id を渡すと、そのジョブが main で保存したキャッシュと同じ鍵になる。
-      # 値は上の段階が決めた名前（test・clippy・mesh・feature-sets・docs・bindings のどれか。quiche-lib は none で
-      # この段階を飛ばす）で、入力そのものではない
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.plan.outputs.cache != 'none'
         with:
-          shared-key: ${{ steps.plan.outputs.cache }}
+          shared-key: test
           save-if: "false"
-      # kTLS の場合が黙って飛ばされないよう、カーネルの tls モジュールを読み込む（nightly の standalone-e2e と同じ）
-      - name: Load the kernel tls module (kTLS cases must run)
-        if: runner.os == 'Linux'
-        run: |
-          sudo modprobe tls
-          echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
-          if ! tr ' ' '\n' < /proc/sys/net/ipv4/tcp_available_ulp | grep -qx tls; then
-            echo "::error::the kernel tls ULP is not available (tcp_available_ulp lacks tls); kTLS cases would be skipped"
-            exit 1
-          fi
-      - name: Run
-        env:
-          IN_COMMAND: ${{ inputs.command }}
-          IN_FEATURES: ${{ inputs.features }}
-          IN_NO_DEFAULT: ${{ inputs.no_default_features }}
-          IN_TARGET: ${{ inputs.target }}
-          IN_PACKAGE: ${{ inputs.package }}
-          IN_FILTER: ${{ inputs.filter }}
-          IN_REPEAT: ${{ inputs.repeat }}
-          IN_OS: ${{ inputs.os }}
-          IN_TOOLCHAIN: ${{ inputs.toolchain }}
-          # python3 の名前が違う環境（Windows）向け（bindings.yml と同じ）
-          PY3: ${{ runner.os == 'Linux' && 'python3' || 'python' }}
-          PYTHON3: ${{ runner.os == 'Linux' && 'python3' || 'python' }}
-          # 前提を満たさない試験（Landlock・kTLS）を、飛ばさずに失敗させる（ci.yml・nightly と同じ）。どちらも
-          # Linux の機能なので、ほかの OS では空にする
-          VEIL_E2E_REQUIRE_KTLS: ${{ runner.os == 'Linux' && '1' || '' }}
-          VEIL_E2E_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: |
-          if [ -n "${CURL_BIN:-}" ]; then
-            PATH="$CURL_BIN:$PATH"
-            export PATH
-          fi
-          tools/release/dev-check.sh run
+      - name: Load the modules in veil
+        run: B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
