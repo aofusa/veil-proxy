@@ -1733,18 +1733,31 @@ mod tests {
         .filter(|(p, ok)| authenticate(&c, b"GET", p.as_bytes(), &none).is_ok() != *ok)
         .collect();
         assert!(wrong.is_empty(), "wrong decisions: {wrong:?}");
-        // B-1072: 評価できないパスは、次の規則へ進まずに断る（次の規則が無くても素通ししない）
-        let last = JwtCfg {
-            rules: vec![filter("/admin.*").unwrap().rules.remove(0)],
-            ..filter("/admin.*").unwrap()
-        };
-        assert!(authenticate(&last, b"GET", b"/other", &none).is_ok());
-        let r = authenticate(&last, b"GET", b"/admin\xff", &none);
-        assert_eq!(r.map(|_| ()), Err((401, "Jwt verification fails")));
         let accepted: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note"]
             .into_iter()
             .filter(|re| filter(re).is_ok())
             .collect();
         assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// B-1072: 規則の正規表現を評価できないパス（前の Wasm のフィルタが書いた値だけが来得る）は、次の規則へ進まずに断る（規則が
+    /// 残っていなくても素通ししない）
+    #[test]
+    fn b1072_unevaluable_path_does_not_skip_a_rule() {
+        use super::super::model::{FullRegex, PathMatch};
+        let mut c = cfg();
+        c.rules = vec![(
+            PathMatch::Regex(FullRegex::new("/admin.*").unwrap()),
+            Requirement::Provider("origins-0".into(), vec![]),
+        )];
+        let none = |_: &str| None;
+        for (path, want) in [
+            (&b"/other"[..], None),
+            (b"/admin", Some("Jwt is missing")),
+            (b"/admin\xff", Some("Jwt verification fails")),
+        ] {
+            let r = authenticate(&c, b"GET", path, &none);
+            assert_eq!(r.err(), want.map(|m| (401, m)), "{path:?}");
+        }
     }
 }

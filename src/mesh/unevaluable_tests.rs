@@ -10,10 +10,13 @@ use std::sync::Arc;
 /// io_uring を作れない環境（ビルドのサンドボックス）では飛ばす
 fn no_runtime() -> bool {
     #[cfg(veil_rt_uring)]
-    if crate::runtime::IoUring::new(8, 0).is_err() {
-        return true;
+    {
+        crate::runtime::IoUring::new(8, 0).is_err()
     }
-    false
+    #[cfg(not(veil_rt_uring))]
+    {
+        false
+    }
 }
 
 /// 200 を直接返すルートだけのメッシュ（接続の相手は 127.0.0.1）
