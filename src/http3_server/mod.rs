@@ -9624,6 +9624,7 @@ mod tests {
             return;
         }
         crate::runtime::block_on(async {
+            let _all = crate::runtime::io::chunk_reads::AllOffloaded::start();
             let file = b938_file(B938_LONG);
             let mut unfair = Vec::new();
             for first in [File, Whole, Relay] {
