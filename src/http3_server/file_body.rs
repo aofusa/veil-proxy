@@ -286,7 +286,7 @@ impl FileStreams {
                     && ps.body_pending.file().is_some_and(|f| f.reading.is_none())
             })
         });
-        let limit = CONN_READS - u32::from(urgent_idle);
+        let limit = CONN_READS - u32::from(urgent_idle && level > 7);
         while self.reads.as_ref().is_some_and(|r| r.get() >= limit) {
             if others.nothing_to_take {
                 return false;
