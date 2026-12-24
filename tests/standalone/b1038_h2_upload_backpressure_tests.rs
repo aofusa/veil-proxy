@@ -12,6 +12,7 @@ use super::standalone::*;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -30,6 +31,34 @@ fn byte(at: usize) -> u8 {
     (at % 251) as u8
 }
 
+/// 受信バッファと MSS を小さくする。ループバックの既定（MSS 64 KiB・送信バッファ 2.6 MB から）では、上流が少しずつ読んでも、
+/// veil の書き込みは 1 MB 近い固まりで進み、溜まりの分のクレジットまで返す誤りがほとんど見えない（受け継ぐのは accept した側）
+fn shrink_buffers(l: &TcpListener) {
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_RCVBUF, 64 * 1024),
+        (libc::IPPROTO_TCP, libc::TCP_MAXSEG, 1400),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: `l` の開いている fd と、呼び出しの間有効な `c_int` への参照とその大きさを渡すだけ。
+        let rc = unsafe {
+            libc::setsockopt(
+                l.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            // 効かない OS では、溜まりの上限を見る力が弱くなるだけ
+            note(format!(
+                "B1038 socket option {name}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+}
+
 /// 本文の最初の [`TRICKLE`] を少しずつ読んで止まり、`gate` に合図が来たら残りを読む上流（1 要求だけ）。読んだ量を `read` に
 /// 記す。戻り値は受けた本文の長さと、中身が [`byte`] の並びか
 fn spawn_gated_upstream(
@@ -37,6 +66,7 @@ fn spawn_gated_upstream(
     read: Arc<AtomicUsize>,
 ) -> (u16, mpsc::Receiver<(usize, bool)>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    shrink_buffers(&l);
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -238,6 +268,10 @@ max_request_body_size = 100000000
         quiet = if u.step(&veil) { 0 } else { quiet + 1 };
     }
     note(format!("B1038 at most {ahead} bytes ahead of the upstream"));
+    assert!(
+        ahead <= STREAM_WINDOW + SOCKET_BUFFERS,
+        "veil accepted {ahead} bytes that the upstream had not read"
+    );
 
     // その間も、ほかの要求の本文は最後まで進む
     u.open(3, "/fast", FAST_BODY);
@@ -258,10 +292,6 @@ max_request_body_size = 100000000
         "(length, same bytes) at the upstream"
     );
     note(format!("B1038 WINDOW_UPDATE frames {:?}", u.updates));
-    assert!(
-        ahead <= STREAM_WINDOW + SOCKET_BUFFERS,
-        "veil accepted {ahead} bytes that the upstream had not read"
-    );
     for (stream, body) in [(1, SLOW_BODY), (3, FAST_BODY)] {
         let n = u.updates.get(&stream).copied().unwrap_or(0);
         assert!(
