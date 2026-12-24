@@ -23,7 +23,17 @@ public:
     return true;
   }
 
+  // どの登録が選ばれたかの印
+  virtual const char *factory() const { return "default"; }
+
   std::string config;
+};
+
+class NamedRootContext : public FixtureRootContext {
+public:
+  explicit NamedRootContext(uint32_t id, std::string_view root_id) : FixtureRootContext(id, root_id) {}
+
+  const char *factory() const override { return "named"; }
 };
 
 class FixtureContext : public Context {
@@ -48,7 +58,9 @@ public:
                          " last=" + std::string(1, big.back()) +
                          " header-bytes=" + std::to_string(header_bytes) +
                          " log-level=" + std::to_string(static_cast<int>(level)) +
-                         " same-thread=" + std::to_string(same_thread));
+                         " same-thread=" + std::to_string(same_thread) +
+                         " factory=" + fixture->factory() +
+                         " root-id=[" + std::string(fixture->root_id()) + "]");
     return FilterHeadersStatus::Continue;
   }
 
@@ -58,9 +70,9 @@ public:
   }
 };
 
-// SDK は plugin_root_id と同じ名前で登録したファクトリを引き、無ければ何もしない context を作る。Envoy の既定は空の
-// 名前。veil は root_id の設定が無いと "0" を返すので、同じファクトリを両方の名前で登録する
+// SDK は plugin_root_id と同じ名前で登録したファクトリを引き、無ければ何もしない context を作る。名前を付けない登録
+// （空の名前。Envoy の既定）と、"named" の登録の 2 つを持つ
 static RegisterContextFactory register_FixtureContext(CONTEXT_FACTORY(FixtureContext),
                                                       ROOT_FACTORY(FixtureRootContext));
-static RegisterContextFactory register_FixtureContextById(CONTEXT_FACTORY(FixtureContext),
-                                                          ROOT_FACTORY(FixtureRootContext), "0");
+static RegisterContextFactory register_NamedContext(CONTEXT_FACTORY(FixtureContext),
+                                                    ROOT_FACTORY(NamedRootContext), "named");
