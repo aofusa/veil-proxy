@@ -1063,7 +1063,9 @@ mod tests {
                 last = resumed(now);
             }
         });
-        assert_eq!(rounds, [(Decision::OutOfCpu, 10); 2]);
+        for ended in rounds {
+            assert_eq!(ended, (Decision::OutOfCpu, 10));
+        }
     }
 
     // `fuel`: 最初に譲った後に走った時間が上限に届くまで、締切を延ばす。譲っていなければ延ばさない
