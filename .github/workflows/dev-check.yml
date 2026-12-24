@@ -110,11 +110,8 @@ jobs:
           }
           fetch sdk https://github.com/proxy-wasm/proxy-wasm-cpp-sdk 19c45f4df062e383a16bc3ac59c62f1948467866
           fetch emsdk4 https://github.com/emscripten-core/emsdk 404dc1ec13f64fce1af1eaf5c007e18212f63527
-          fetch emsdk7 https://github.com/emscripten-core/emsdk 5ae2b4675db7bf3f066f9b2c74f6e45837e2c0dd
           ./emsdk4/emsdk install 4.0.13 > emsdk4.log 2>&1 || { tail -50 emsdk4.log; exit 1; }
           ./emsdk4/emsdk activate 4.0.13 > /dev/null
-          ./emsdk7/emsdk install 7.0.5 > emsdk7.log 2>&1 || { tail -50 emsdk7.log; exit 1; }
-          ./emsdk7/emsdk activate 7.0.5 > /dev/null
           mkdir out
       - name: Build with the SDK's Bazel rule (today's default)
         continue-on-error: true
@@ -136,7 +133,7 @@ jobs:
           src="$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter"
           link=(--no-entry --js-library "$sdk/proxy_wasm_intrinsics.js" -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS=_malloc
             -sALLOW_MEMORY_GROWTH=1 -sINITIAL_HEAP=64KB)
-          for v in 4 7; do
+          for v in 4; do
             (
               source "$RUNNER_TEMP/emsdk$v/emsdk_env.sh" > /dev/null 2>&1
               em++ --version | head -1
@@ -157,10 +154,9 @@ jobs:
         run: |
           set -euo pipefail
           dis="$RUNNER_TEMP/emsdk4/upstream/bin/wasm-dis"
-          dis7="$RUNNER_TEMP/emsdk7/upstream/bin/wasm-dis"
           cd "$RUNNER_TEMP/out"
           for f in *.wasm; do
-            d="$dis7"
+            d="$dis"
             echo "=== $f $(stat -c %s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
             "$d" --all-features "$f" -o /tmp/f.wat || { echo "  wasm-dis failed"; continue; }
             grep -E '^ \((import|export) ' /tmp/f.wat | grep -E '^ \(import' || true
@@ -179,5 +175,12 @@ jobs:
         with:
           shared-key: test
           save-if: "false"
-      - name: Load the modules in veil
+      - name: Load the modules in veil (before the fix)
         run: B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
+      - name: Load the modules in veil (with the fix)
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 https://github.com/aofusa/veil-proxy fix/v0120-b997-cpp-sdk-emscripten-imports
+          git checkout -q FETCH_HEAD -- src
+          git log -1 --format='fix %h' FETCH_HEAD
+          B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
