@@ -490,8 +490,10 @@ fn f425_the_rust_sdk_survives_abandoned_callbacks() {
                     .await
             }
         };
+        // インスタンスを作る間の譲りを数えない
+        get(Rc::default()).await;
         let mut turns = 1;
-        let mut requests = 0;
+        let mut requests = 1;
         loop {
             let finished = finished_within(get(Rc::default()), turns).await;
             let FilterResult::LocalResponse(r) = get(Rc::default()).await else {
