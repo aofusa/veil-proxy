@@ -8111,7 +8111,7 @@ client_body_timeout_secs = {limit}
 #[cfg(unix)]
 #[test]
 fn b983_body_that_arrived_while_veil_was_stopped_is_not_408() {
-    const LIMIT: Duration = Duration::from_secs(2);
+    const LIMIT: Duration = Duration::from_secs(1);
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -8213,7 +8213,7 @@ client_body_timeout_secs = {limit}
             };
             wrote.push(s.write_all(&rest).is_ok());
         }
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(Duration::from_millis(1500));
         // SAFETY: 同上
         assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
         let mut failures = Vec::new();
