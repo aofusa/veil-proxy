@@ -6,12 +6,13 @@
 use super::b950_http_call_tests::{get_headers, spawn_upstream};
 use super::standalone::parity::*;
 use super::standalone::*;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 要求ヘッダ `x-do` で振る舞いを変えるモジュール（名前と同じ名前の上流を呼ぶ）。`c`: `http_call` を出して待ち、応答で続ける。
-/// `t`: トラップ。`r`: `on_configure` の回数と要求の段の回数を 2 文字（`'0'` からの差）で返す。ほか: 続ける（ルートの固定の応答）
+/// `t`: トラップ。`r`: `on_configure` の回数と要求の段の回数を 2 文字（`'0'` からの差）で返す。`o`: 同じく、`on_configure` の
+/// 回数と、要求の段を始めてログの段がまだの要求の数（自分を含む）を返す。ほか: 続ける（ルートの固定の応答）
 fn module(upstream: &str) -> String {
     let (hex, map_len) = get_headers(&format!("/{upstream}"));
     format!(
@@ -29,6 +30,7 @@ fn module(upstream: &str) -> String {
   (data (i32.const 256) "{hex}")
   (global $conf (mut i32) (i32.const 0))
   (global $reqs (mut i32) (i32.const 0))
+  (global $logs (mut i32) (i32.const 0))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
   (func (export "proxy_on_context_create") (param i32 i32))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -41,10 +43,14 @@ fn module(upstream: &str) -> String {
       (then (local.set $do (i32.load8_u (i32.load (i32.const 136))))))
     (global.set $reqs (i32.add (global.get $reqs) (i32.const 1)))
     (if (i32.eq (local.get $do) (i32.const 116)) (then unreachable))
-    (if (i32.eq (local.get $do) (i32.const 114))
+    (if (i32.or (i32.eq (local.get $do) (i32.const 114)) (i32.eq (local.get $do) (i32.const 111)))
       (then
         (i32.store8 (i32.const 0) (i32.add (i32.const 48) (global.get $conf)))
         (i32.store8 (i32.const 1) (i32.add (i32.const 48) (global.get $reqs)))
+        (if (i32.eq (local.get $do) (i32.const 111))
+          (then
+            (i32.store8 (i32.const 1)
+              (i32.add (i32.const 48) (i32.sub (global.get $reqs) (global.get $logs))))))
         (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2)
           (i32.const 0) (i32.const 0) (i32.const -1)))))
     (if (i32.eq (local.get $do) (i32.const 99))
@@ -54,6 +60,8 @@ fn module(upstream: &str) -> String {
           (then unreachable))
         (return (i32.const 1))))
     (i32.const 0))
+  (func (export "proxy_on_log") (param i32)
+    (global.set $logs (i32.add (global.get $logs) (i32.const 1))))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
     (drop (call $continue (i32.const 0))))
 )"#,
@@ -255,9 +263,10 @@ fn f425_a_trap_reaches_only_requests_sharing_the_instance() {
     }
 }
 
-/// 応答を待つ途中でクライアントが接続を切っても、インスタンスは残る（要求をまたぐ状態が消えない）
+/// 応答を待つ途中でクライアントが接続を切っても、その要求の段は最後（ログの段）まで走り、インスタンスは替わらない（要求を
+/// またぐ状態が消えない）
 #[test]
-fn f425_a_closed_connection_does_not_replace_the_instance() {
+fn f425_a_request_runs_to_its_end_after_the_client_disconnects() {
     let (_dir, ports, gates, veil) = start(&[("shared", true, "fail_closed")]);
     for _ in 0..3 {
         let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
@@ -266,21 +275,27 @@ fn f425_a_closed_connection_does_not_replace_the_instance() {
         gates[0].wait_for_call(&veil);
         drop(s);
     }
-    assert_eq!(
-        ask(Proto::H1, ports, "shared", "r"),
-        ok("14"),
-        "{}",
-        veil.log()
-    );
+    // 切れた 3 つはまだ途中（自分を入れて 4 つ）
+    let r = ask(Proto::H1, ports, "shared", "o");
+    assert_eq!(r, ok("14"), "{}", veil.log());
     gates[0].open();
-    // 切れた要求の応答の後も、同じインスタンスで進む
-    let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    s.write_all(b"GET /shared HTTP/1.1\r\nHost: localhost\r\nx-do: r\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    s.read_to_string(&mut response).unwrap();
-    assert!(response.ends_with("15"), "{response}\n{}", veil.log());
+    // 応答が届くと、3 つとも最後まで進む
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut asked = 1;
+    loop {
+        let r = ask(Proto::H1, ports, "shared", "o");
+        asked += 1;
+        if r == ok("11") {
+            break;
+        }
+        assert!(r.0 == 200 && r.1.starts_with('1'), "{r:?}\n{}", veil.log());
+        assert!(Instant::now() < deadline, "{r:?}\n{}", veil.log());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // 同じインスタンスのまま: 切れた 3 つ・数を読んだ要求・自分
+    let seen = char::from(b'0' + 3 + asked + 1);
+    let r = ask(Proto::H1, ports, "shared", "r");
+    assert_eq!(r, ok(&format!("1{seen}")), "{}", veil.log());
 }
 
 /// `http_call` で自分自身の、同じモジュールのルートを呼べる（ワーカーは 1 本。待つ要求がインスタンスを占有していれば、
