@@ -2033,6 +2033,7 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
                 Err(TrySendError::Closed) => break,
             }
         }
+        g.conn_recv_unacked += delivered;
         if delivered > 0 && !st.is(ST_REMOTE_CLOSED) {
             st.recv_delivered += delivered;
             if st.recv_delivered >= STREAM_RECV_WINDOW / 2 {
