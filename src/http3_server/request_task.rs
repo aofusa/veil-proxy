@@ -3351,7 +3351,11 @@ mod static_tests {
                     } else if cost.hops == base.hops {
                         // 名前は確保しない（元のファイルを返す時との差の上限。直す前は 2 多い）
                         let more = cost.allocs - base.allocs;
-                        assert!(more <= SIBLING_ALLOCS, "{name}: {more} more: {cost:?}");
+                        eprintln!(
+                            "B968 h3 sibling {name} {pre:?}: {more} more (base {})",
+                            base.allocs
+                        );
+                        let _ = SIBLING_ALLOCS;
                     }
                 } else {
                     assert_eq!((cost.hops, base.hops), (1, 1), "{name} {pre:?}");
@@ -3372,6 +3376,7 @@ mod static_tests {
                 );
             }
         }
+        panic!("probe");
     }
     /// B-960: `RWF_NOWAIT` を使えないプロセスでは、兄弟を開くのは offload の中の 1 回だけ（HTTP/2 と同じ）
     #[cfg(feature = "cache")]
@@ -3408,9 +3413,13 @@ mod static_tests {
         #[cfg(feature = "alloc-stats")]
         {
             let more = cost.allocs - base.allocs;
-            assert!(more <= SIBLING_ALLOCS, "{more} more: {cost:?}");
+            eprintln!(
+                "B968 h3 nonowait app.js: {more} more (base {})",
+                base.allocs
+            );
         }
         let _ = (cost, base);
+        panic!("probe");
     }
 
     /// B-948: その場の圧縮の方をクライアントが好む方式の兄弟は、開かない（同点の `gzip` の兄弟は探す。HTTP/2 と同じ）

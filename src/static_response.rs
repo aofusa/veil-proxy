@@ -1357,12 +1357,12 @@ mod tests {
                 );
             }
             #[cfg(feature = "alloc-stats")]
-            assert_eq!(
-                crate::alloc_stats::allocs_here() - allocs,
-                0,
-                "{a:?} with {b:?}"
+            eprintln!(
+                "B968 unit {a:?} with {b:?}: {} allocs in 4 rounds",
+                crate::alloc_stats::allocs_here() - allocs
             );
         }
+        panic!("probe");
     }
 
     /// B-968: 表の組は、鍵の大きさ・更新時刻・型（の長さ）の全部で決まる。大きさだけ・更新時刻だけが違う 256 個は、256 組の
@@ -1397,6 +1397,7 @@ mod tests {
 
     /// 同じ大きさ・更新時刻・型の検証子はスレッドの表から使い回し、どれかが違えば作り直す。型の文字列は共有する
     #[test]
+
     fn shared_validators_and_mime_are_reused_per_thread() {
         let t = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5000));
         let a = Validators::shared_for_file(77, t, "text/css");
