@@ -532,6 +532,10 @@ pub(crate) fn read_chunk_now(
     offset: u64,
     len: usize,
 ) -> io::Result<usize> {
+    #[cfg(all(test, feature = "http3", unix))]
+    if chunk_reads::all_offloaded() {
+        return Ok(0);
+    }
     buf.reserve(len);
     let mut done = 0;
     #[cfg(target_os = "linux")]
@@ -570,6 +574,8 @@ pub(crate) async fn read_chunk_offloaded(
     offset: u64,
     len: usize,
 ) -> io::Result<bytes::BytesMut> {
+    #[cfg(all(test, feature = "http3", unix))]
+    chunk_reads::count(len);
     let file = std::sync::Arc::clone(file);
     // バッファごと渡す（途中で要求が取り消されても、閉包が持つバッファに書くだけ）
     crate::runtime::offload::offload(move || {
@@ -579,6 +585,46 @@ pub(crate) async fn read_chunk_offloaded(
         Ok(buf)
     })
     .await
+}
+
+/// 試験の道具: このスレッドの塊の読みを、Linux でも全部 offload で読ませる・offload で読んだ量を数える
+#[cfg(all(test, feature = "http3", unix))]
+pub(crate) mod chunk_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALL_OFFLOADED: Cell<bool> = const { Cell::new(false) };
+        static OFFLOADED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// 在る間、[`super::read_chunk_now`] は 1 バイトも読まない（Linux 以外・`RWF_NOWAIT` を受け付けないファイルと同じ）
+    pub(crate) struct AllOffloaded(());
+
+    impl AllOffloaded {
+        pub(crate) fn start() -> Self {
+            ALL_OFFLOADED.with(|a| a.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for AllOffloaded {
+        fn drop(&mut self) {
+            ALL_OFFLOADED.with(|a| a.set(false));
+        }
+    }
+
+    pub(super) fn all_offloaded() -> bool {
+        ALL_OFFLOADED.with(Cell::get)
+    }
+
+    pub(super) fn count(len: usize) {
+        OFFLOADED.with(|n| n.set(n.get() + len as u64));
+    }
+
+    /// このスレッドが offload へ出した塊の読みの、バイト数の合計
+    pub(crate) fn offloaded_bytes() -> u64 {
+        OFFLOADED.with(Cell::get)
+    }
 }
 
 /// `file` の `offset` から `out` を全部読む（offload のスレッドで呼ぶ）

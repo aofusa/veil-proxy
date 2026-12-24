@@ -4,13 +4,17 @@
 //! [`FileBody`] だけで、読んだ本文は持たない。QUIC の枠は ACK ごとに少しずつ開くので、HTTP/2（`proxy::h2::pull`）と違って
 //! タスクとの往復を挟まない。
 //!
-//! ページキャッシュに無い塊（Linux 以外では全部の塊）だけは、短命のタスクが offload で読む。
+//! ページキャッシュに無い塊（Linux 以外と、`RWF_NOWAIT` を受け付けない overlayfs などでは全部の塊）だけは、短命のタスクが
+//! offload で読む。読む間に枠が減って送り切れない余りは、読み直さずに、接続の読みの数えごと次の枠まで持つ。数えが
+//! 尽きていれば、急ぐファイル（urgency の小さい方）は、急がないファイルが送れずに持つ塊を捨てさせて読む。
 // B-893: 以前は本文を丸ごと読んで送り終えるまで持った
+// B-934: 以前は余りを捨てて読み直し、急がないファイルの塊が急ぐファイルの読みを止めた
 
 use super::*;
 use crate::file_reads::{ReadSlot, PULL_UNIT};
 use crate::http3_stream::ConnWaker;
 use crate::stream_channel::{Receiver, Sender, TryRecv};
+use bytes::Buf;
 
 /// 1 接続が offload へ出しておく読みの数（読み終えて、まだ quiche へ渡していない塊も数える）。1 接続が持つ読んだ本文は、
 /// ストリームの数に依らず `CONN_READS * PULL_UNIT`（512 KiB）まで
@@ -42,6 +46,22 @@ impl BodyPending {
             _ => false,
         }
     }
+
+    /// 送っている途中のファイル
+    fn file(&self) -> Option<&FileBody> {
+        match self {
+            Self::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// offload で読み終えて、まだ送り切っていない塊を持っている
+    pub(super) fn holds_unit(&self) -> bool {
+        self.file()
+            .and_then(|f| f.reading.as_ref())
+            .and_then(|rx| rx.peek(Result::is_ok))
+            .unwrap_or(false)
+    }
 }
 
 /// 送っている途中のファイル。落とすと fd を閉じる（出した読みは、終わるまで自分の参照を持つ）
@@ -50,14 +70,14 @@ pub(super) struct FileBody {
     offset: u64,
     /// 残り（0 にはならない: 送り切ったら [`BodyPending::None`] にする）
     remaining: u64,
-    /// offload へ出した読み
+    /// offload へ出した読み。読み終えた塊は、送り切るまでこの中に置く（`offset` は塊の先頭）
     reading: Option<Receiver<FileUnit>>,
 }
 
 /// offload で読んだ塊
 type FileUnit = io::Result<(Bytes, ConnRead)>;
 
-/// 接続の offload の読みの数え（[`CONN_READS`]）。リセットの後も、読みが終わるまで数える
+/// 接続の offload の読みの数え（[`CONN_READS`]）。塊を送り切るまで持つ。リセットの後も、読みが終わるまで数える
 struct ConnRead(Rc<Cell<u32>>);
 
 impl Drop for ConnRead {
@@ -84,6 +104,19 @@ pub(super) struct FilesDriven {
     pub(super) work: bool,
     /// 送った量
     pub(super) sent: u64,
+}
+
+/// offload へ出す読み: 待たずに読もうとして確保した空のバッファ（在れば）と、読む量
+type WantedRead = (BytesMut, usize);
+
+/// [`FileStreams::drive`] の 1 回の中で、読みの数えが足りない時に 1 度だけ調べること（ほかの urgency のストリームは、その間
+/// 変わらない）
+#[derive(Default)]
+struct OtherLevels {
+    /// 急ぐ方に、読みを出していないファイルが在る
+    urgent_idle: Option<bool>,
+    /// 急がない方に、捨てられる塊がもう無い
+    nothing_to_take: bool,
 }
 
 impl PrioLevels {
@@ -144,6 +177,8 @@ impl FileStreams {
         budget: &mut usize,
     ) -> FilesDriven {
         let mut driven = FilesDriven::default();
+        let mut wanted = None;
+        let mut others = OtherLevels::default();
         let mut i = 0;
         for _ in 0..self.waiting.len() {
             if *budget == 0 {
@@ -162,7 +197,7 @@ impl FileStreams {
                 self.waiting.remove(i);
                 continue;
             };
-            let Ok(sent) = file.send_unit(h3, conn, id, *budget, &mut self.reads, waker) else {
+            let Ok(sent) = file.send_unit(h3, conn, id, *budget, &mut wanted) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);
                 ps.body_pending = BodyPending::None;
@@ -172,6 +207,9 @@ impl FileStreams {
             };
             driven.work |= sent.more;
             if sent.bytes == 0 {
+                if let Some(read) = wanted.take() {
+                    self.start_read(streams, id, level, &mut others, read, waker);
+                }
                 i += 1;
                 continue;
             }
@@ -190,6 +228,88 @@ impl FileStreams {
         driven.work |= *budget == 0;
         driven
     }
+
+    /// `id` の読みを offload へ出す（接続の数えが空いていれば）。終わればタスクが接続を起こす
+    #[inline(never)]
+    fn start_read(
+        &mut self,
+        streams: &mut StreamMap<ProxyStream>,
+        id: u64,
+        level: Option<u8>,
+        others: &mut OtherLevels,
+        (buf, len): WantedRead,
+        waker: &ConnWaker,
+    ) {
+        if !self.free_a_read(streams, level, others) {
+            return;
+        }
+        let Some(BodyPending::File(file)) = streams.get_mut(&id).map(|ps| &mut ps.body_pending)
+        else {
+            return;
+        };
+        let reads = self.reads.get_or_insert_with(Rc::default);
+        reads.set(reads.get() + 1);
+        let permit = ConnRead(Rc::clone(reads));
+        let (tx, rx) = crate::stream_channel::channel(1);
+        file.reading = Some(rx);
+        let (file, offset, waker) = (Arc::clone(&file.file), file.offset, waker.clone());
+        let ready = ReadSlot::try_take().map(|slot| (slot, buf));
+        crate::runtime::spawn(async move {
+            read_offloaded(tx, file, offset, len, permit, ready).await;
+            waker.notify();
+        });
+    }
+
+    /// 接続の読みの数えに、`level` のファイルが読みを出す空きが在るか。尽きていれば、急がないファイルが送れずに持つ塊を捨てて
+    /// 空ける（捨てたファイルは、後で同じ所から読み直す。同じ urgency からは奪わない）。
+    ///
+    /// 急ぐファイルが読みを出していない間は、1 つを空けておく。空けないと、急ぐファイルが 1 塊を送るたびに急がないファイルが
+    /// 空きを取り、次の塊で捨てられる（読みが無駄になり続ける）
+    fn free_a_read(
+        &mut self,
+        streams: &mut StreamMap<ProxyStream>,
+        level: Option<u8>,
+        others: &mut OtherLevels,
+    ) -> bool {
+        let reads = self.reads.as_ref().map_or(0, |r| r.get());
+        // urgency が 1 つだけの接続
+        let Some(level) = level else {
+            return reads < CONN_READS;
+        };
+        if reads + 1 < CONN_READS {
+            return true;
+        }
+        let waiting = &self.waiting;
+        let urgent_idle = *others.urgent_idle.get_or_insert_with(|| {
+            waiting.iter().filter_map(|id| streams.get(id)).any(|ps| {
+                ps.drive_level() < level
+                    && ps.body_pending.file().is_some_and(|f| f.reading.is_none())
+            })
+        });
+        let limit = CONN_READS - u32::from(urgent_idle);
+        while self.reads.as_ref().is_some_and(|r| r.get() >= limit) {
+            if others.nothing_to_take {
+                return false;
+            }
+            // いちばん急がないもの。同じなら順番がいちばん後のもの
+            let from = waiting
+                .iter()
+                .filter_map(|&id| {
+                    let ps = streams.get(&id)?;
+                    let l = ps.drive_level();
+                    (l > level && ps.body_pending.holds_unit()).then_some((l, id))
+                })
+                .max_by_key(|&(l, _)| l);
+            let Some(ps) = from.and_then(|(_, id)| streams.get_mut(&id)) else {
+                others.nothing_to_take = true;
+                return false;
+            };
+            if let BodyPending::File(file) = &mut ps.body_pending {
+                file.reading = None;
+            }
+        }
+        true
+    }
 }
 
 /// [`FileBody::send_unit`] が送った量
@@ -200,15 +320,15 @@ struct UnitSent {
 }
 
 impl FileBody {
-    /// 送れる量（`max` まで）を読んで送る。`Err` は続けられない（読めない・ファイルが縮んだ・送れない誤り）
+    /// 送れる量（`max` まで）を読んで送る。offload で読む時は、何も送らずに `wanted` へ置く。`Err` は続けられない（読めない・
+    /// ファイルが縮んだ・送れない誤り）
     fn send_unit(
         &mut self,
         h3: &mut h3::Connection,
         conn: &mut H3Conn,
         stream_id: u64,
         max: usize,
-        reads: &mut Option<Rc<Cell<u32>>>,
-        waker: &ConnWaker,
+        wanted: &mut Option<WantedRead>,
     ) -> Result<UnitSent, ()> {
         const NOTHING: UnitSent = UnitSent {
             bytes: 0,
@@ -219,39 +339,78 @@ impl FileBody {
         if room == 0 {
             return Ok(NOTHING);
         }
-        // `more`: offload で読んだ塊は、送ると接続の読みの数えが空く。読めた分が枠より少なければ、続きは offload で読む
-        let (mut data, more, _permit) = match &self.reading {
-            Some(rx) => {
-                let unit = match rx.try_recv() {
-                    TryRecv::Item(unit) => unit,
-                    TryRecv::Empty => return Ok(NOTHING),
-                    TryRecv::Closed => return Err(()),
-                };
-                self.reading = None;
-                let (data, permit) = unit.map_err(|e| log_read_error(stream_id, &e))?;
-                (data, true, Some(permit))
+        if self.reading.is_some() {
+            return self.send_read_unit(h3, conn, stream_id, room);
+        }
+        let mut buf = BytesMut::new();
+        // バッファは読む量ちょうど（quiche が ACK まで持つので、大きいバッファの切れ端では全体が残る）
+        let n = if cfg!(target_os = "linux") {
+            crate::runtime::io::read_chunk_now(&self.file, &mut buf, self.offset, room)
+                .map_err(|e| log_read_error(stream_id, &e))?
+        } else {
+            0
+        };
+        if n == 0 {
+            *wanted = Some((buf, room));
+            return Ok(NOTHING);
+        }
+        let bytes = self.send_data(h3, conn, stream_id, &buf.freeze())?;
+        // 読めた分が枠より少なければ、続きは offload で読む
+        let more = n < room;
+        Ok(UnitSent { bytes, more })
+    }
+
+    /// offload で読んだ塊を `room` まで送る（まだ読み終えていなければ何も送らない）。読む間にほかのストリームが接続の枠を
+    /// 使っていれば余る。余りは接続の読みの数えごと戻し、枠が開いたら読み直さずに送る
+    #[inline(never)]
+    fn send_read_unit(
+        &mut self,
+        h3: &mut h3::Connection,
+        conn: &mut H3Conn,
+        stream_id: u64,
+        room: usize,
+    ) -> Result<UnitSent, ()> {
+        let Some(rx) = self.reading.take() else {
+            return Err(());
+        };
+        let (mut data, permit) = match rx.try_recv() {
+            TryRecv::Item(unit) => unit.map_err(|e| log_read_error(stream_id, &e))?,
+            TryRecv::Empty => {
+                self.reading = Some(rx);
+                return Ok(UnitSent {
+                    bytes: 0,
+                    more: false,
+                });
             }
-            None => {
-                let mut buf = BytesMut::new();
-                // バッファは読む量ちょうど（quiche が ACK まで持つので、大きいバッファの切れ端では全体が残る）
-                let n = if cfg!(target_os = "linux") {
-                    crate::runtime::io::read_chunk_now(&self.file, &mut buf, self.offset, room)
-                        .map_err(|e| log_read_error(stream_id, &e))?
-                } else {
-                    0
-                };
-                if n == 0 {
-                    self.start_read(buf, room, reads, waker);
-                    return Ok(NOTHING);
-                }
-                (buf.freeze(), n < room, None)
-            }
+            TryRecv::Closed => return Err(()),
         };
         debug_assert!(data.len() <= PULL_UNIT);
-        // 読む間に、ほかのストリームが接続の枠を使うことがある。余りは捨てて、枠が開いてから読み直す
-        data.truncate(room);
+        let bytes = if data.len() > room {
+            self.send_data(h3, conn, stream_id, &data.slice(..room))?
+        } else {
+            self.send_data(h3, conn, stream_id, &data)?
+        };
+        data.advance(bytes);
+        // 送り切れば接続の読みの数えが空く（ほかのファイルが進める）
+        let more = data.is_empty();
+        if !more {
+            rx.put_back(Ok((data, permit)));
+            self.reading = Some(rx);
+        }
+        Ok(UnitSent { bytes, more })
+    }
+
+    /// `offset` から読んだ `data` を送り、送った量だけ進める
+    #[inline]
+    fn send_data(
+        &mut self,
+        h3: &mut h3::Connection,
+        conn: &mut H3Conn,
+        stream_id: u64,
+        data: &Bytes,
+    ) -> Result<usize, ()> {
         let fin = data.len() as u64 == self.remaining;
-        let bytes = match send_h3_body(h3, conn, stream_id, &data, 0, fin) {
+        let bytes = match send_h3_body(h3, conn, stream_id, data, 0, fin) {
             BodySend::Done => data.len(),
             BodySend::Partial(n) => n,
             BodySend::Blocked => 0,
@@ -260,32 +419,7 @@ impl FileBody {
         debug_assert_eq!(bytes, data.len(), "read more than the stream could send");
         self.offset += bytes as u64;
         self.remaining -= bytes as u64;
-        Ok(UnitSent { bytes, more })
-    }
-
-    /// `len` バイトの読みを offload へ出す（接続の数えが空いていれば）。終わればタスクが接続を起こす。`buf` は空で、待たずに
-    /// 読もうとして確保した物（在れば、ワーカーの空きを待たない読みが使う）
-    fn start_read(
-        &mut self,
-        buf: BytesMut,
-        len: usize,
-        reads: &mut Option<Rc<Cell<u32>>>,
-        waker: &ConnWaker,
-    ) {
-        let reads = reads.get_or_insert_with(Rc::default);
-        if reads.get() >= CONN_READS {
-            return;
-        }
-        reads.set(reads.get() + 1);
-        let permit = ConnRead(Rc::clone(reads));
-        let (tx, rx) = crate::stream_channel::channel(1);
-        self.reading = Some(rx);
-        let (file, offset, waker) = (Arc::clone(&self.file), self.offset, waker.clone());
-        let ready = ReadSlot::try_take().map(|slot| (slot, buf));
-        crate::runtime::spawn(async move {
-            read_offloaded(tx, file, offset, len, permit, ready).await;
-            waker.notify();
-        });
+        Ok(bytes)
     }
 }
 

@@ -306,6 +306,19 @@ impl<T, S: Side> Receiver<T, S> {
         let s = self.sh.queue.borrow();
         s.queue.len() >= s.cap
     }
+
+    /// 先頭の項目を取り出さずに見る。空なら `None`
+    pub(crate) fn peek<R>(&self, see: impl FnOnce(&T) -> R) -> Option<R> {
+        self.sh.queue.borrow().queue.front().map(see)
+    }
+
+    /// `try_recv` で取り出した項目（の残り）を先頭へ戻す。送信端がもう閉じたチャネルで使う（生きていれば、取り出した時に
+    /// 空きを知らせた送信端が先に積み、容量を超える）
+    pub(crate) fn put_back(&self, item: T) {
+        let mut s = self.sh.queue.borrow_mut();
+        debug_assert!(s.sender_closed);
+        s.queue.push_front(item);
+    }
 }
 
 impl<T, S: Side> Drop for Sender<T, S> {
