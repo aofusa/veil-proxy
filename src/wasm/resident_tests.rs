@@ -279,6 +279,9 @@ fn wasm_config(
     defaults: WasmDefaults,
     metering: Metering,
 ) -> WasmConfig {
+    // `failures` を見る試験が、並んで走る設定の読み込みの試験に数えを止められないようにする
+    #[cfg(feature = "metrics")]
+    crate::metrics::enable_metrics_on_this_thread();
     let modules = names
         .iter()
         .map(|n| ModuleConfig {
