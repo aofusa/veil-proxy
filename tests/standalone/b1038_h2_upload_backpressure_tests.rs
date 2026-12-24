@@ -1,7 +1,10 @@
-//! B-1038: HTTP/2 の要求の本文は、上流が受け取らない間、ストリームの受信ウィンドウの分までしか受け取らない。
+//! B-1038: HTTP/2 の要求の本文は、上流が読んだ分より、ストリームの受信ウィンドウの分までしか先に受け取らない。
 //!
-//! 素の HTTP/2 のクライアント（h2c・`[http2]` は既定の値）で、読まない上流へ大きい本文を上げ、クライアントが送れた量を見る。
-//! 止まっている間も、同じ接続のほかの要求の本文は最後まで進む。
+//! 素の HTTP/2 のクライアント（h2c・`[http2]` は既定の値）で、少しずつしか読まない上流へ大きい本文を上げ、クライアントが
+//! 送れた量と上流が読んだ量の差を見る。上流が止まっている間も、同じ接続のほかの要求の本文は最後まで進む。
+
+// 理由付き allow: 遅い上流のスレッドの sleep（テストだけ。データプレーン非経由）。
+#![allow(clippy::disallowed_methods)]
 
 use super::h2_raw_client::*;
 use super::standalone::parity::*;
@@ -9,7 +12,8 @@ use super::standalone::*;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const SLOW_BODY: usize = 48 * MIB;
@@ -18,14 +22,20 @@ const FAST_BODY: usize = 8 * MIB;
 const STREAM_WINDOW: usize = MIB;
 /// veil の外で溜まる分（veil から上流へのソケットの送信と受信のバッファ。Linux の自動調整の上限は 4 MiB と 6 MiB）の余裕
 const SOCKET_BUFFERS: usize = 16 * MIB;
+/// 上流が最初に少しずつ読む量（最大 [`TRICKLE_CHUNK`] を読むごとに 5 ms 休む）
+const TRICKLE: usize = 8 * MIB;
+const TRICKLE_CHUNK: usize = 64 * 1024;
 
 fn byte(at: usize) -> u8 {
     (at % 251) as u8
 }
 
-/// 要求の見出しを読んだ後、`gate` に合図が来るまで本文を読まない上流（1 要求だけ）。戻り値は受けた本文の長さと、中身が
-/// [`byte`] の並びか
-fn spawn_gated_upstream(gate: mpsc::Receiver<()>) -> (u16, mpsc::Receiver<(usize, bool)>) {
+/// 本文の最初の [`TRICKLE`] を少しずつ読んで止まり、`gate` に合図が来たら残りを読む上流（1 要求だけ）。読んだ量を `read` に
+/// 記す。戻り値は受けた本文の長さと、中身が [`byte`] の並びか
+fn spawn_gated_upstream(
+    gate: mpsc::Receiver<()>,
+    read: Arc<AtomicUsize>,
+) -> (u16, mpsc::Receiver<(usize, bool)>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
@@ -45,20 +55,25 @@ fn spawn_gated_upstream(gate: mpsc::Receiver<()>) -> (u16, mpsc::Receiver<(usize
                 length = Some(v.trim().parse::<usize>().unwrap());
             }
         }
-        gate.recv().unwrap();
         let (mut at, mut same) = (0, true);
+        let mut opened = false;
         let mut take = |r: &mut BufReader<_>, n: usize| {
-            let mut buf = vec![0u8; n];
-            Read::read_exact(r, &mut buf).unwrap();
-            same &= buf.iter().enumerate().all(|(i, &b)| b == byte(at + i));
-            at += n;
+            for start in (0..n).step_by(TRICKLE_CHUNK) {
+                if at < TRICKLE {
+                    std::thread::sleep(Duration::from_millis(5));
+                } else if !opened {
+                    gate.recv().unwrap();
+                    opened = true;
+                }
+                let mut buf = vec![0u8; TRICKLE_CHUNK.min(n - start)];
+                Read::read_exact(r, &mut buf).unwrap();
+                same &= buf.iter().enumerate().all(|(i, &b)| b == byte(at + i));
+                at += buf.len();
+                read.store(at, Ordering::Relaxed);
+            }
         };
         match length {
-            Some(total) => {
-                for start in (0..total).step_by(65536) {
-                    take(&mut r, 65536.min(total - start));
-                }
-            }
+            Some(total) => take(&mut r, total),
             None => loop {
                 let mut line = String::new();
                 r.read_line(&mut line).unwrap();
@@ -86,7 +101,7 @@ struct Uploads<S> {
     credit: HashMap<u32, usize>,
     sent: HashMap<u32, usize>,
     status: HashMap<u32, u16>,
-    /// 増分ごとの WINDOW_UPDATE の数（0 = 接続）
+    /// ストリームごとの WINDOW_UPDATE の数（0 = 接続）
     updates: HashMap<u32, usize>,
 }
 
@@ -174,13 +189,14 @@ impl<S: Read + Write> Uploads<S> {
 }
 
 #[test]
-fn b1038_h2_upload_to_a_stopped_upstream_is_bounded_by_the_window() {
+fn b1038_h2_upload_to_a_slow_upstream_is_bounded_by_the_window() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     let (open_gate, gate) = mpsc::channel();
-    let (slow, slow_seen) = spawn_gated_upstream(gate);
+    let read = Arc::new(AtomicUsize::new(0));
+    let (slow, slow_seen) = spawn_gated_upstream(gate, read.clone());
     let (fast, fast_seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
     let mut config = listeners_toml(ports, &cert, &key);
     for (path, port) in [("/slow", slow), ("/fast", fast)] {
@@ -212,17 +228,16 @@ max_request_body_size = 100000000
     }
     u.updates.clear();
 
-    // 上流が読まない間に、クライアントが送れる量（0.5 秒クレジットが戻らなければ止まったとみなす）
+    // 上流が読んだ量より、クライアントがどれだけ先に送れるか（上流が止まり、0.5 秒クレジットが戻らなくなるまで）
     u.open(1, "/slow", SLOW_BODY);
-    let mut quiet = 0;
-    while quiet < 5 && u.sent[&1] < SLOW_BODY {
+    let (mut quiet, mut ahead) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (quiet < 5 || read.load(Ordering::Relaxed) < TRICKLE) && Instant::now() < deadline {
         u.send_window(1, SLOW_BODY);
+        ahead = ahead.max(u.sent[&1].saturating_sub(read.load(Ordering::Relaxed)));
         quiet = if u.step(&veil) { 0 } else { quiet + 1 };
     }
-    let accepted = u.sent[&1];
-    note(format!(
-        "B1038 accepted {accepted} bytes for a stopped upstream"
-    ));
+    note(format!("B1038 at most {ahead} bytes ahead of the upstream"));
 
     // その間も、ほかの要求の本文は最後まで進む
     u.open(3, "/fast", FAST_BODY);
@@ -244,8 +259,8 @@ max_request_body_size = 100000000
     );
     note(format!("B1038 WINDOW_UPDATE frames {:?}", u.updates));
     assert!(
-        accepted <= STREAM_WINDOW + SOCKET_BUFFERS,
-        "veil accepted {accepted} bytes of a body that the upstream does not read"
+        ahead <= STREAM_WINDOW + SOCKET_BUFFERS,
+        "veil accepted {ahead} bytes that the upstream had not read"
     );
     for (stream, body) in [(1, SLOW_BODY), (3, FAST_BODY)] {
         let n = u.updates.get(&stream).copied().unwrap_or(0);

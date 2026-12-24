@@ -6964,9 +6964,8 @@ mod b1038_tests {
         None
     }
 
-    /// 本文を最後まで読み、204 を返す。読めた本文が送った物と同じか
-    async fn receive(u: Upload) -> bool {
-        let mut at = 0;
+    /// 本文の `at` バイト目から最後まで読み、204 を返す。読めた本文が送った物と同じか
+    async fn receive(u: Upload, mut at: usize) -> bool {
         let mut same = true;
         loop {
             match crate::runtime::time::timeout(util::LIMIT, u.body.recv()).await {
@@ -6989,7 +6988,8 @@ mod b1038_tests {
         sent && same && at == BODY && !u.body.is_cut_off()
     }
 
-    /// 受け手が 1 バイトも読まないストリームでクライアントが送れるのは、ストリームのウィンドウの分まで。その間も、同じ接続の
+    /// 少しずつしか読まない受け手のストリームで、veil が持つ本文は、ストリームのウィンドウとチャネルの分まで（受け手が塊を
+    /// 1 つ読むたびに、溜まっている分のクレジットまで返すと、本文の大きさまで伸びる）。受け手が止まっている間も、同じ接続の
     /// ほかのストリームは最後まで進み、受け手が読み始めれば残りも流れる
     #[test]
     fn b1038_slow_receiver_holds_at_most_one_window() {
@@ -6997,39 +6997,67 @@ mod b1038_tests {
             eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
             return;
         }
-        let (stuck_tx, stuck_rx) = std::sync::mpsc::channel();
-        let received = Rc::new(RefCell::new(Vec::new()));
-        let got = received.clone();
-        let (stuck, updates) = run(
+        const STEPS: usize = 12;
+        const CHUNK: usize = 16 * 1024;
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<usize>();
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        // (veil が持つ本文の最大, 速い方の本文, 遅い方の本文)
+        let seen = Rc::new(RefCell::new((0, false, false)));
+        let got = seen.clone();
+        let updates = run(
             2 * STREAM_WINDOW,
             move |mut c| {
                 c.open(1);
-                let stuck = c.send_until_blocked(1);
+                for _ in 0..STEPS {
+                    let sent = c.send_until_blocked(1);
+                    sent_tx.send(sent).unwrap();
+                    read_rx.recv_timeout(util::LIMIT).unwrap();
+                }
                 c.open(3);
                 c.finish(3);
-                stuck_tx.send(()).unwrap();
+                sent_tx.send(0).unwrap();
                 c.finish(1);
-                (stuck, c.updates)
+                c.updates
             },
             move |uploads| async move {
                 let Some(slow) = next_upload(&uploads).await else {
                     return;
                 };
+                let mut at = 0;
+                for _ in 0..STEPS {
+                    let Some(sent) = util::recv_signal(&sent_rx).await else {
+                        return;
+                    };
+                    let most = got.borrow().0.max(sent - at);
+                    got.borrow_mut().0 = most;
+                    // 塊を 1 つだけ読む
+                    let read = crate::runtime::time::timeout(util::LIMIT, slow.body.recv()).await;
+                    let Ok(Some(chunk)) = read else {
+                        return;
+                    };
+                    at += chunk.len();
+                    slow.notify.notify();
+                    read_tx.send(()).unwrap();
+                }
                 let Some(fast) = next_upload(&uploads).await else {
                     return;
                 };
-                let fast = receive(fast).await;
-                got.borrow_mut().push(fast);
-                if util::recv_signal(&stuck_rx).await.is_none() {
+                let fast = receive(fast, 0).await;
+                got.borrow_mut().1 = fast;
+                if util::recv_signal(&sent_rx).await.is_none() {
                     return;
                 }
-                let slow = receive(slow).await;
-                got.borrow_mut().push(slow);
+                let slow = receive(slow, at).await;
+                got.borrow_mut().2 = slow;
             },
         );
-        eprintln!("B1038 held at most {stuck} bytes; WINDOW_UPDATE frames {updates:?}");
-        assert_eq!(stuck, STREAM_WINDOW, "bytes accepted for a stuck receiver");
-        assert_eq!(*received.borrow(), [true, true], "(fast, slow) bodies");
+        let (held, fast, slow) = *seen.borrow();
+        eprintln!("B1038 held at most {held} bytes; WINDOW_UPDATE frames {updates:?}");
+        assert!(
+            (STREAM_WINDOW..=STREAM_WINDOW + H2_REQ_CHANNEL_CAP * CHUNK).contains(&held),
+            "{held} bytes of the body are held"
+        );
+        assert_eq!((fast, slow), (true, true), "(fast, slow) bodies");
         // 1 つの WINDOW_UPDATE は、ストリームのウィンドウの半分より多くを返す
         let most = BODY / (STREAM_WINDOW / 2);
         for (id, bodies) in [(1, 1), (3, 1), (0, 2)] {
