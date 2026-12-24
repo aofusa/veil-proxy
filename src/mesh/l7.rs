@@ -338,7 +338,7 @@ fn rbac_allows(
     req: &ReqView<'_>,
     cfg: &RbacCfg,
     jwt: &[super::jwt::Verified],
-) -> bool {
+) -> Matched {
     let header = |n: &str| req.header(n);
     let md = |filter: &str, path: &[String]| -> Option<serde_json::Value> {
         if filter == "envoy.filters.http.jwt_authn" {
@@ -354,12 +354,12 @@ fn rbac_allows(
         sni: ctx.sni.as_deref(),
         principal: ctx.peer_principal.as_deref(),
         direct_remote: Some(ctx.peer.ip()),
-        remote: Some(client_address(
+        remote: client_address(
             ctx.peer.ip(),
-            req.header("x-forwarded-for").as_deref(),
+            req.headers,
             ctx.hcm.use_remote_address,
             ctx.hcm.xff_num_trusted_hops,
-        )),
+        ),
         metadata: &md,
         http: true,
     };
@@ -369,38 +369,76 @@ fn rbac_allows(
 /// RBAC の remote_ip に使うクライアントのアドレス（Envoy の「元のクライアントのアドレス」と同じ規則。F-236 の F3）。
 ///
 /// - `use_remote_address` あり: 接続の相手。`xff_num_trusted_hops` が N なら X-Forwarded-For の右から N 番目
-/// - なし: X-Forwarded-For の右端から `xff_num_trusted_hops` だけ左。ヘッダが無い・足りない・読めないなら接続の相手
+/// - なし: X-Forwarded-For の右端から `xff_num_trusted_hops` だけ左
 ///
-/// 左端（クライアントが自由に書ける）は使わない（以前は左端を使い、IP の規則をヘッダ 1 つで回避できた）。
-fn client_address(
+/// ヘッダが無い・項目が足りないなら接続の相手（前段を通っていない要求）。複数の行は書かれた順につないだ 1 つの並びとして数え、
+/// 空の項目は数えない。左端（クライアントが自由に書ける）は使わない（以前は左端を使い、IP の規則をヘッダ 1 つで回避できた）。
+// B-1071: 右から数えて、選んだ 1 項目だけを読む（以前は並びの全体を UTF-8 として読み、左の項目に不正なバイトを 1 つ
+// 入れると、接続の相手 = 前段のアドレスで判定した）。選んだ項目を読めないときも接続の相手には戻さない。確保はしない
+pub(super) fn client_address(
     peer: std::net::IpAddr,
-    xff: Option<&[u8]>,
+    headers: &[(Bytes, Bytes)],
     use_remote_address: bool,
     trusted_hops: u32,
-) -> std::net::IpAddr {
-    let entries: Vec<&str> = xff
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let n = entries.len();
-    let hops = trusted_hops as usize;
-    let pick = if use_remote_address {
-        if hops == 0 || n < hops {
-            None
-        } else {
-            entries.get(n - hops)
+) -> Result<std::net::IpAddr, Unevaluable> {
+    let from_right = if use_remote_address {
+        match trusted_hops.checked_sub(1) {
+            Some(n) => n,
+            None => return Ok(peer),
         }
-    } else if n > hops {
-        entries.get(n - 1 - hops)
     } else {
-        None
+        trusted_hops
     };
-    pick.and_then(|e| e.parse().ok()).unwrap_or(peer)
+    headers
+        .iter()
+        .rev()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(XFF))
+        .flat_map(|(_, v)| v.rsplit(|&b| b == b','))
+        .map(|e| e.trim_ascii())
+        .filter(|e| !e.is_empty())
+        .nth(from_right as usize)
+        .map_or(Ok(peer), forwarded_ip)
+}
+
+/// 元のクライアントのアドレスを運ぶヘッダの名前
+const XFF: &[u8] = b"x-forwarded-for";
+
+/// 複数行の `X-Forwarded-For` を、書かれた順に最初の行（`first`）へまとめる（同名の行は 1 つの並び。RFC 9110 §5.3）。空の行は
+/// 項目を持たないので足さない
+#[cold]
+fn join_forwarded_for(headers: &mut Vec<(Bytes, Bytes)>, first: usize) {
+    let mut joined = BytesMut::new();
+    let mut seen = false;
+    headers.retain(|(k, v)| {
+        if !k.eq_ignore_ascii_case(XFF) {
+            return true;
+        }
+        if !v.trim_ascii().is_empty() {
+            if !joined.is_empty() {
+                joined.extend_from_slice(b", ");
+            }
+            joined.extend_from_slice(v);
+        }
+        !std::mem::replace(&mut seen, true)
+    });
+    headers[first].1 = joined.freeze();
+}
+
+/// `X-Forwarded-For` の項目のアドレス。ポートの付いた形（`1.2.3.4:5678`・`[::1]:5678`）と角括弧だけの形（`[::1]`）も読む
+/// （前段のロードバランサが足す）
+fn forwarded_ip(entry: &[u8]) -> Result<std::net::IpAddr, Unevaluable> {
+    let s = std::str::from_utf8(entry).map_err(|_| Unevaluable)?;
+    if let Ok(ip) = s.parse() {
+        return Ok(ip);
+    }
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(a.ip());
+    }
+    s.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+        .map(std::net::IpAddr::V6)
+        .ok_or(Unevaluable)
 }
 
 fn chance(per_million: u32) -> bool {
@@ -523,19 +561,9 @@ async fn filter_chain(
             }
             HttpFilterCfg::Rbac(r) => {
                 let req = rq.view();
-                if !rbac_allows(ctx, &req, r, &jwt.payloads) {
-                    ftlog::debug!(
-                        "[mesh] RBAC denied {} {} (principal {:?}, peer {})",
-                        String::from_utf8_lossy(req.method),
-                        String::from_utf8_lossy(req.path),
-                        ctx.peer_principal,
-                        ctx.peer
-                    );
-                    let mut lr = LocalReply::new(403, ResponseFlag::RbacDenied);
-                    if req.is_grpc() {
-                        lr.grpc_status = Some(7);
-                    }
-                    return Err(lr);
+                let allowed = rbac_allows(ctx, &req, r, &jwt.payloads);
+                if allowed != Ok(true) {
+                    return Err(rbac_denied(ctx, &req, allowed));
                 }
             }
             #[cfg(feature = "wasm")]
@@ -578,6 +606,7 @@ pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static 
         ResponseFlag::UpstreamOverflow => "upstream_reset_before_response_started{overflow}",
         ResponseFlag::UpstreamTimeout => "response_timeout",
         ResponseFlag::NoCluster => "cluster_not_found",
+        ResponseFlag::UnevaluableValue => "unevaluable_header_value",
         _ => "upstream_reset_before_response_started{connection_failure}",
     }
 }
@@ -593,24 +622,83 @@ async fn wait_ecds(slot: &EcdsSlot) -> Option<Arc<HttpFilterCfg>> {
     None
 }
 
-/// ルートを選び、その認可だけを見る（行き先は使わない）。ルートが無ければ断る。
+/// 認可が断った要求への 403（`allowed` は [`rbac_allows`] の結果。評価できない値に依ったときは、印と間引いた警告で分かる
+/// ようにする）。
+#[cold]
+fn rbac_denied(ctx: &ConnCtx, req: &ReqView<'_>, allowed: Matched) -> LocalReply {
+    let flag = if allowed.is_err() {
+        crate::logging::log_throttled!(
+            warn,
+            "[mesh] request from {} denied with 403: an authorization rule depends on a header value that \
+             cannot be evaluated (invalid UTF-8, or an X-Forwarded-For entry that is not an IP address)",
+            ctx.peer
+        );
+        ResponseFlag::UnevaluableValue
+    } else {
+        ftlog::debug!(
+            "[mesh] RBAC denied {} {} (principal {:?}, peer {})",
+            String::from_utf8_lossy(req.method),
+            String::from_utf8_lossy(req.path),
+            ctx.peer_principal,
+            ctx.peer
+        );
+        ResponseFlag::RbacDenied
+    };
+    let mut lr = LocalReply::new(403, flag);
+    if req.is_grpc() {
+        lr.grpc_status = Some(7);
+    }
+    lr
+}
+
+/// ルート（とそのフォルトの注入）の条件を評価できない要求への 400。
+#[cold]
+fn unevaluable_route(ctx: &ConnCtx, is_grpc: bool) -> LocalReply {
+    crate::logging::log_throttled!(
+        warn,
+        "[mesh] request from {} rejected with 400: a route rule depends on a header value that cannot be \
+         evaluated (invalid UTF-8)",
+        ctx.peer
+    );
+    let mut lr = LocalReply::new(400, ResponseFlag::UnevaluableValue);
+    if is_grpc {
+        lr.grpc_status = Some(3);
+    }
+    lr
+}
+
+/// 要求に一致する最初のルートの添字。候補に一致するかが評価できない値に依るなら、次のルートへ進まずに `Err`（厳しいルートを外れ
+/// させない）。ほかの条件で一致しないと決まる候補は、普通に飛ばす。
+fn select_route(
+    vh: &VirtualHost,
+    req: &ReqView<'_>,
+    is_grpc: bool,
+) -> Result<Option<usize>, Unevaluable> {
+    let (path, query) = req.path_and_query();
+    let header = |n: &str| req.header(n);
+    for (i, r) in vh.routes.iter().enumerate() {
+        match r.matches(path, query, &header, is_grpc) {
+            Ok(false) => {}
+            r => return r.map(|_| Some(i)),
+        }
+    }
+    Ok(None)
+}
+
+/// ルートを選び、その認可だけを見る（行き先は使わない）。ルートが無い・評価できない値に依るなら断る。
 // B-446: Linkerd の管理ポートの要求を、そのポートの Server・HTTPRoute・AuthorizationPolicy で認可する
 pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     let table = ctx.hcm.routes.load();
     let Some(vh) = table.select_vhost(req.authority) else {
         return false;
     };
-    let (path, query) = req.path_and_query();
-    let header = |n: &str| req.header(n);
-    let is_grpc = req.is_grpc();
-    vh.routes
-        .iter()
-        .find(|r| r.matches(path, query, &header, is_grpc))
-        .is_some_and(|r| {
-            r.rbac
-                .as_ref()
-                .is_none_or(|rb| rbac_allows(ctx, req, rb, &[]))
-        })
+    let Ok(Some(ri)) = select_route(vh, req, req.is_grpc()) else {
+        return false;
+    };
+    vh.routes[ri]
+        .rbac
+        .as_ref()
+        .is_none_or(|rb| rbac_allows(ctx, req, rb, &[]) == Ok(true))
 }
 
 /// 要求からルートを選ぶ（フォルト・CORS のプリフライトも含む）。認証・認可は [`request_filters`] で済ませておく。
@@ -632,24 +720,17 @@ pub fn decide(
         .iter()
         .position(|v| std::ptr::eq(v, vh))
         .unwrap_or(0);
-    let (path, query) = req.path_and_query();
-    let header = |n: &str| req.header(n);
-    let Some(ri) = vh
-        .routes
-        .iter()
-        .position(|r| r.matches(path, query, &header, is_grpc))
-    else {
-        return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute));
+    let ri = match select_route(vh, req, is_grpc) {
+        Ok(Some(ri)) => ri,
+        Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
+        Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
     };
     let route = &vh.routes[ri];
     // ルート単位の認可（Linkerd の HTTPRoute を対象にした AuthorizationPolicy）
     if let Some(r) = &route.rbac {
-        if !rbac_allows(ctx, req, r, &jwt.payloads) {
-            let mut lr = LocalReply::new(403, ResponseFlag::RbacDenied);
-            if is_grpc {
-                lr.grpc_status = Some(7);
-            }
-            return Decision::Local(lr);
+        let allowed = rbac_allows(ctx, req, r, &jwt.payloads);
+        if allowed != Ok(true) {
+            return Decision::Local(rbac_denied(ctx, req, allowed));
         }
     }
     // CORS（プリフライト）
@@ -669,7 +750,8 @@ pub fn decide(
                 req.header("origin"),
                 req.header("access-control-request-method"),
             ) {
-                if c.allow_origins.iter().any(|m| m.matches(&origin)) {
+                // 評価できない origin は許さない（CORS のヘッダを付けない）
+                if match_any(&c.allow_origins, |m| m.matches(&origin)) == Ok(true) {
                     let mut lr = LocalReply::new(200, ResponseFlag::None);
                     lr.body = Bytes::new();
                     lr.headers
@@ -728,10 +810,11 @@ pub fn decide(
                 })
             });
         if let Some(f) = fault {
-            if f.headers
-                .iter()
-                .all(|h| h.matches(req.header(&h.name).as_deref()))
-            {
+            let hit = match match_all(&f.headers, |h| h.matches(req.header(&h.name).as_deref())) {
+                Ok(hit) => hit,
+                Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
+            };
+            if hit {
                 if let Some((status, pct)) = f.abort_http {
                     if chance(pct) {
                         let mut lr = LocalReply::new(status, ResponseFlag::FaultInjected);
@@ -1123,18 +1206,26 @@ pub fn upstream_request_headers(
     }
     if ctx.hcm.use_remote_address {
         let ip = ctx.peer.ip().to_string();
-        match out
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(b"x-forwarded-for"))
-        {
-            Some((_, v)) => {
+        let mut lines = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (k, _))| k.eq_ignore_ascii_case(XFF).then_some(i));
+        let (first, second) = (lines.next(), lines.next());
+        // 2 行以上なら 1 行にしてから足す。行を残すと、最初の行・最後の行のどちらに足しても、もう片方の行だけを読む相手には
+        // クライアントの書いた値が一番右 = 足した項目として届き、IP の規則を外せる（B-1081）
+        if let (Some(i), Some(_)) = (first, second) {
+            join_forwarded_for(&mut out, i);
+        }
+        match first {
+            Some(i) => {
+                let v = &mut out[i].1;
                 let mut nv = BytesMut::with_capacity(v.len() + ip.len() + 2);
                 nv.extend_from_slice(v);
                 nv.extend_from_slice(b", ");
                 nv.extend_from_slice(ip.as_bytes());
                 *v = nv.freeze();
             }
-            None => out.push((Bytes::from_static(b"x-forwarded-for"), Bytes::from(ip))),
+            None => out.push((Bytes::from_static(XFF), Bytes::from(ip))),
         }
     }
     if !has_req_id && ctx.hcm.generate_request_id {
@@ -1328,7 +1419,7 @@ pub fn downstream_response_headers(
         f.vhost().response_ops.apply(resp);
         f.table.response_ops.apply(resp);
         if let (Some(c), Some(origin)) = (&f.cors, origin) {
-            if c.allow_origins.iter().any(|m| m.matches(origin)) {
+            if match_any(&c.allow_origins, |m| m.matches(origin)) == Ok(true) {
                 resp.push((
                     Bytes::from_static(b"access-control-allow-origin"),
                     origin.clone(),
@@ -1510,29 +1601,95 @@ mod tests {
         assert_eq!(lr(503).body_sent(true, false), 3);
     }
 
+    fn xff(lines: &[&'static [u8]]) -> Vec<(Bytes, Bytes)> {
+        lines
+            .iter()
+            .map(|v| {
+                (
+                    Bytes::from_static(b"x-forwarded-for"),
+                    Bytes::from_static(v),
+                )
+            })
+            .collect()
+    }
+
+    /// B-1071: `X-Forwarded-For` から選ぶ項目（`-` は接続の相手、`?` は評価できない）。段の数 0〜2 と `use_remote_address` の両方
     #[test]
-    fn client_address_never_uses_leftmost_xff() {
+    fn b1071_client_address_selects_one_entry_from_the_right() {
         let peer: std::net::IpAddr = "10.9.9.9".parse().unwrap();
-        let xff = Some(&b"1.1.1.1, 2.2.2.2, 3.3.3.3"[..]);
-        // 既定: 右端
-        assert_eq!(
-            client_address(peer, xff, false, 0),
-            "3.3.3.3".parse::<std::net::IpAddr>().unwrap()
-        );
-        assert_eq!(
-            client_address(peer, xff, false, 1),
-            "2.2.2.2".parse::<std::net::IpAddr>().unwrap()
-        );
-        // 足りなければ接続の相手
-        assert_eq!(client_address(peer, xff, false, 3), peer);
-        // use_remote_address: 相手、または右から N 番目
-        assert_eq!(client_address(peer, xff, true, 0), peer);
-        assert_eq!(
-            client_address(peer, xff, true, 1),
-            "3.3.3.3".parse::<std::net::IpAddr>().unwrap()
-        );
-        assert_eq!(client_address(peer, None, false, 0), peer);
-        assert_eq!(client_address(peer, Some(&b"junk"[..]), false, 0), peer);
+        // 列は (なし, 0), (なし, 1), (なし, 2), (あり, 0), (あり, 1), (あり, 2)
+        type Case = (&'static [&'static [u8]], [&'static str; 6]);
+        let cases: &[Case] = &[
+            (&[], ["-"; 6]),
+            (&[b""], ["-"; 6]),
+            (&[b" , ,"], ["-"; 6]),
+            (&[b"1.1.1.1"], ["1.1.1.1", "-", "-", "-", "1.1.1.1", "-"]),
+            (
+                &[b"1.1.1.1, 2.2.2.2, 3.3.3.3"],
+                ["3.3.3.3", "2.2.2.2", "1.1.1.1", "-", "3.3.3.3", "2.2.2.2"],
+            ),
+            // 空の項目は数えない
+            (
+                &[b"1.1.1.1,, 2.2.2.2 , ,\t3.3.3.3,"],
+                ["3.3.3.3", "2.2.2.2", "1.1.1.1", "-", "3.3.3.3", "2.2.2.2"],
+            ),
+            // 複数の行は、書かれた順につないだ 1 つの並び
+            (
+                &[b"1.1.1.1", b"", b"2.2.2.2,", b"3.3.3.3"],
+                ["3.3.3.3", "2.2.2.2", "1.1.1.1", "-", "3.3.3.3", "2.2.2.2"],
+            ),
+            // 読めない項目は、選んだときだけ効く
+            (
+                &[b"\xff, 2.2.2.2, 3.3.3.3"],
+                ["3.3.3.3", "2.2.2.2", "?", "-", "3.3.3.3", "2.2.2.2"],
+            ),
+            (
+                &[b"1.1.1.1, junk", b"3.3.3.3"],
+                ["3.3.3.3", "?", "1.1.1.1", "-", "3.3.3.3", "?"],
+            ),
+            // ポート・角括弧
+            (
+                &[b"1.1.1.1:5678, [::2]:443, [::3]"],
+                ["::3", "::2", "1.1.1.1", "-", "::3", "::2"],
+            ),
+            (&[b"::1"], ["::1", "-", "-", "-", "::1", "-"]),
+        ];
+        for (lines, want) in cases {
+            let h = xff(lines);
+            let got: Vec<String> = [
+                (false, 0),
+                (false, 1),
+                (false, 2),
+                (true, 0),
+                (true, 1),
+                (true, 2),
+            ]
+            .into_iter()
+            .map(
+                |(remote, hops)| match client_address(peer, &h, remote, hops) {
+                    Ok(ip) if ip == peer => "-".into(),
+                    Ok(ip) => ip.to_string(),
+                    Err(Unevaluable) => "?".into(),
+                },
+            )
+            .collect();
+            assert_eq!(got, *want, "{lines:?}");
+        }
+        for bad in [
+            &b"1.2.3.4:"[..],
+            b"1.2.3.4:99999",
+            b"1.2.3.4 5.6.7.8",
+            b"[1.2.3.4]",
+            b"[::1",
+            b"::1]",
+            b"[::1]:",
+            b"[]",
+            b"unknown",
+            b"1.2.3",
+            b"1.2.3.4\xff",
+        ] {
+            assert_eq!(forwarded_ip(bad), Err(Unevaluable), "{bad:?}");
+        }
     }
 
     fn loc(r: &RedirectCfg, authority: &str, path: &str, m: &PathMatch) -> String {

@@ -2681,13 +2681,15 @@ mod tests {
                 string_matcher(&regex_string(re))
                     .unwrap()
                     .matches(v.as_bytes())
-                    != *want
+                    != Ok(*want)
             })
             .collect();
         assert!(wrong.is_empty(), "wrong: {wrong:?}");
-        assert!(!string_matcher(&regex_string("(?s).*"))
-            .unwrap()
-            .matches(b"\xff"));
+        // B-1072: UTF-8 でない値は、不一致でなく「評価できない」
+        for re in ["(?s).*", "a", ""] {
+            let m = string_matcher(&regex_string(re)).unwrap();
+            assert_eq!(m.matches(b"a\xff"), Err(Unevaluable), "{re}");
+        }
     }
 
     /// B-1024: 作れない正規表現は、どの欄でもリソースを拒否する（NACK）。括弧が釣り合わない物（包むと別の意味で作れてしまう）と、
@@ -2740,7 +2742,11 @@ mod tests {
             ("/admin/xy", false),
             ("/z/admin/x", false),
         ] {
-            assert_eq!(path.matches(p.as_bytes(), b"", &none, false), want, "{p}");
+            assert_eq!(
+                path.matches(p.as_bytes(), b"", &none, false),
+                Ok(want),
+                "{p}"
+            );
         }
         let m = r.r#match.as_mut().unwrap();
         m.path_specifier = None;
@@ -2761,16 +2767,20 @@ mod tests {
         let role = |v: &'static str| {
             move |n: &str| (n == "x-role").then(|| Bytes::from_static(v.as_bytes()))
         };
-        assert!(both.matches(b"/", b"v=10", &role("ops-admin"), false));
-        assert!(!both.matches(b"/", b"v=100", &role("ops-admin"), false));
-        assert!(!both.matches(b"/", b"v=10", &role("ops-admins"), false));
+        for (query, r, want) in [
+            (&b"v=10"[..], "ops-admin", true),
+            (b"v=100", "ops-admin", false),
+            (b"v=10", "ops-admins", false),
+        ] {
+            assert_eq!(both.matches(b"/", query, &role(r), false), Ok(want), "{r}");
+        }
         let san = san_matchers(Some(&p::CertificateValidationContext {
             match_subject_alt_names: vec![regex_string("spiffe://td/a|spiffe://td/ab")],
             ..Default::default()
         }))
         .unwrap();
-        assert!(san[0].matches(b"spiffe://td/ab"));
-        assert!(!san[0].matches(b"spiffe://td/abc"));
+        assert_eq!(san[0].matches(b"spiffe://td/ab"), Ok(true));
+        assert_eq!(san[0].matches(b"spiffe://td/abc"), Ok(false));
     }
 
     /// `regex_rewrite` の在るルートで書き換えたパス（作れなければ `Err`）

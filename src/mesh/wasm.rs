@@ -573,6 +573,11 @@ mod tests {
             ),
             (404, ResponseFlag::NoRoute, "route_not_found"),
             (
+                403,
+                ResponseFlag::UnevaluableValue,
+                "unevaluable_header_value",
+            ),
+            (
                 503,
                 ResponseFlag::UpstreamConnectFailure,
                 "upstream_reset_before_response_started{connection_failure}",

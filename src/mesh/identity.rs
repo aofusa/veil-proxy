@@ -650,7 +650,8 @@ fn san_matches(sans: &[San], matchers: &[StringMatcher]) -> bool {
             San::Dns(d) => d.as_bytes(),
             San::Ip(_) => return false,
         };
-        matchers.iter().any(|m| m.matches(v))
+        // SAN は文字列なので、評価できない値は無い
+        matchers.iter().any(|m| m.matches(v) == Ok(true))
     })
 }
 

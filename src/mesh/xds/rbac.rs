@@ -492,7 +492,8 @@ pub struct RbacInput<'a> {
     /// mTLS の相手の ID（URI SAN）
     pub principal: Option<&'a str>,
     pub direct_remote: Option<std::net::IpAddr>,
-    pub remote: Option<std::net::IpAddr>,
+    /// 元のクライアントのアドレス。`X-Forwarded-For` の選んだ項目を読めなければ `Err`（それを見る条件だけが評価できなくなる）
+    pub remote: Result<std::net::IpAddr, Unevaluable>,
     /// フィルタのメタデータ（フィルタ名, パス）→ 値（JWT の payload 等）
     pub metadata: &'a dyn Fn(&str, &[String]) -> Option<serde_json::Value>,
     /// HTTP の属性を持つか（TCP の RBAC はヘッダ・パスの条件に一致しない）
@@ -500,53 +501,57 @@ pub struct RbacInput<'a> {
 }
 
 /// 要求のパス（クエリを除く）の照合。TCP の RBAC では一致しない。
-fn path_matches(m: &StringMatcher, i: &RbacInput<'_>) -> bool {
-    i.http && {
-        let p = i.path;
-        let p = p.split(|&b| b == b'?').next().unwrap_or(p);
-        m.matches(p)
+fn path_matches(m: &StringMatcher, i: &RbacInput<'_>) -> Matched {
+    if !i.http {
+        return Ok(false);
     }
+    let p = i.path;
+    m.matches(p.split(|&b| b == b'?').next().unwrap_or(p))
 }
 
-fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> bool {
+/// ヘッダの照合。TCP の RBAC では一致しない。
+fn header_matches(h: &HeaderMatch, i: &RbacInput<'_>) -> Matched {
+    if !i.http {
+        return Ok(false);
+    }
+    h.matches((i.header)(&h.name).as_deref())
+}
+
+// 評価できない値（`Err`）は、否定の下でも評価できないまま上へ返す。AND・OR は [`Matched`] の 3 値の論理で合わせる
+fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> Matched {
     match x {
-        RbacPermission::Any => true,
-        RbacPermission::And(v) => v.iter().all(|p| eval_perm(p, i)),
-        RbacPermission::Or(v) => v.iter().any(|p| eval_perm(p, i)),
-        RbacPermission::Not(p) => !eval_perm(p, i),
-        RbacPermission::Header(h) => i.http && h.matches((i.header)(&h.name).as_deref()),
+        RbacPermission::Any => Ok(true),
+        RbacPermission::And(v) => match_all(v, |p| eval_perm(p, i)),
+        RbacPermission::Or(v) => match_any(v, |p| eval_perm(p, i)),
+        RbacPermission::Not(p) => eval_perm(p, i).map(|m| !m),
+        RbacPermission::Header(h) => header_matches(h, i),
         RbacPermission::Path(m) => path_matches(m, i),
-        RbacPermission::DestIp(c) => i.dst.is_some_and(|d| c.contains(d.ip())),
-        RbacPermission::DestPort(port) => i.dst.is_some_and(|d| d.port() == *port),
-        RbacPermission::Sni(m) => i.sni.is_some_and(|s| m.matches(s.as_bytes())),
+        RbacPermission::DestIp(c) => Ok(i.dst.is_some_and(|d| c.contains(d.ip()))),
+        RbacPermission::DestPort(port) => Ok(i.dst.is_some_and(|d| d.port() == *port)),
+        RbacPermission::Sni(m) => i.sni.map_or(Ok(false), |s| m.matches(s.as_bytes())),
     }
 }
 
-fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
+fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> Matched {
     match x {
-        RbacPrincipal::Any => true,
-        RbacPrincipal::And(v) => v.iter().all(|p| eval_princ(p, i)),
-        RbacPrincipal::Or(v) => v.iter().any(|p| eval_princ(p, i)),
-        RbacPrincipal::Not(p) => !eval_princ(p, i),
+        RbacPrincipal::Any => Ok(true),
+        RbacPrincipal::And(v) => match_all(v, |p| eval_princ(p, i)),
+        RbacPrincipal::Or(v) => match_any(v, |p| eval_princ(p, i)),
+        RbacPrincipal::Not(p) => eval_princ(p, i).map(|m| !m),
         RbacPrincipal::Authenticated(m) => match (i.principal, m) {
-            (Some(_), None) => true,
-            (Some(pr), Some(m)) => {
-                // Istio は "spiffe://" を外した値でも照合する（cluster.local/ns/x/sa/y）
-                m.matches(pr.as_bytes())
-                    || pr
-                        .strip_prefix("spiffe://")
-                        .is_some_and(|s| m.matches(s.as_bytes()))
-            }
-            (None, _) => false,
+            (Some(_), None) => Ok(true),
+            // Istio は "spiffe://" を外した値でも照合する（cluster.local/ns/x/sa/y）
+            (Some(pr), Some(m)) => match (m.matches(pr.as_bytes()), pr.strip_prefix("spiffe://")) {
+                (Ok(false), Some(s)) => m.matches(s.as_bytes()),
+                (r, _) => r,
+            },
+            (None, _) => Ok(false),
         },
         RbacPrincipal::SourceIp(c) | RbacPrincipal::DirectRemoteIp(c) => {
-            i.direct_remote.is_some_and(|ip| c.contains(ip))
+            Ok(i.direct_remote.is_some_and(|ip| c.contains(ip)))
         }
-        RbacPrincipal::RemoteIp(c) => i
-            .remote
-            .or(i.direct_remote)
-            .is_some_and(|ip| c.contains(ip)),
-        RbacPrincipal::Header(h) => i.http && h.matches((i.header)(&h.name).as_deref()),
+        RbacPrincipal::RemoteIp(c) => i.remote.map(|ip| c.contains(ip)),
+        RbacPrincipal::Header(h) => header_matches(h, i),
         RbacPrincipal::Path(m) => path_matches(m, i),
         RbacPrincipal::Metadata {
             filter,
@@ -556,30 +561,47 @@ fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
     }
 }
 
-/// ポリシーの名前（一致したもの）。
-pub fn matched_policy<'c>(cfg: &'c RbacCfg, i: &RbacInput<'_>) -> Option<&'c str> {
-    cfg.policies
-        .iter()
-        .find(|(_, pol)| {
-            pol.permissions.iter().any(|p| eval_perm(p, i))
-                && pol.principals.iter().any(|p| eval_princ(p, i))
-        })
-        .map(|(n, _)| n.as_str())
+/// ポリシー 1 つ（permissions の OR と、principals の OR の AND）に一致するか。
+fn policy_matches(pol: &RbacPolicy, i: &RbacInput<'_>) -> Matched {
+    match_both(match_any(&pol.permissions, |p| eval_perm(p, i)), || {
+        match_any(&pol.principals, |p| eval_princ(p, i))
+    })
 }
 
-/// 許可するか（shadow は常に許可。判定はログだけ）。
-pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
+/// ポリシーの名前（一致したもの）。ポリシーの並びは OR なので、評価できないポリシーが在っても、後ろのどれかに一致すればそれを
+/// 返す（ポリシーは名前の順に並ぶ。結果を名前の付け方に依らせない）。一致する物が無く、評価できない物が在れば `Err`。
+pub fn matched_policy<'c>(
+    cfg: &'c RbacCfg,
+    i: &RbacInput<'_>,
+) -> Result<Option<&'c str>, Unevaluable> {
+    let mut unevaluable = false;
+    for (n, pol) in &cfg.policies {
+        match policy_matches(pol, i) {
+            Ok(false) => {}
+            Ok(true) => return Ok(Some(n)),
+            Err(Unevaluable) => unevaluable = true,
+        }
+    }
+    if unevaluable {
+        return Err(Unevaluable);
+    }
+    Ok(None)
+}
+
+/// 許可するか（shadow と LOG は常に許可。shadow の判定はログだけ）。判定が評価できない値に依って変わり得る
+/// ときだけ、ALLOW・DENY のどちらでも `Err`（呼び出し元は断る）。
+pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> Matched {
     let m = matched_policy(cfg, i);
     let allow = match cfg.action {
-        RbacAction::Allow => m.is_some(),
-        RbacAction::Deny => m.is_none(),
-        RbacAction::Log => true,
+        RbacAction::Allow => m.map(|m| m.is_some()),
+        RbacAction::Deny => m.map(|m| m.is_none()),
+        RbacAction::Log => Ok(true),
     };
     if cfg.shadow {
-        if !allow {
+        if allow != Ok(true) {
             ftlog::debug!("[mesh] RBAC (dry-run) would deny (policy {:?})", m);
         }
-        return true;
+        return Ok(true);
     }
     allow
 }
@@ -587,6 +609,15 @@ pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 評価できない値の無い要求の判定
+    fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
+        super::allowed(cfg, i).unwrap()
+    }
+
+    fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
+        super::eval_princ(x, i).unwrap()
+    }
 
     fn input<'a>(
         principal: Option<&'a str>,
@@ -601,7 +632,7 @@ mod tests {
             sni: None,
             principal,
             direct_remote: Some("10.0.0.2".parse().unwrap()),
-            remote: None,
+            remote: Ok("10.0.0.2".parse().unwrap()),
             metadata: md,
             http: true,
         }
